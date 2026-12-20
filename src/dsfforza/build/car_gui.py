@@ -33,6 +33,7 @@ one-character badge strings at GLYPH_STRING_BASE + code (mod_hud.cpp kGlyphStrin
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from dsfforza.build import _fs
@@ -72,19 +73,48 @@ def languages(game: Path) -> list[str]:
     return sorted(p.name for p in root.iterdir() if (p / "global.fchunk").exists())
 
 
+_STRINGS_CACHE: dict[tuple[str, int, int], dict[int, str]] = {}
+_FONT_STATE_CACHE: dict[tuple[str, int, int], tuple[frozenset[int], bool]] = {}
+
+
+def _stat_key(path: Path) -> tuple[str, int, int]:
+    st = path.stat()
+    return (os.path.normcase(str(path.resolve())), st.st_size, st.st_mtime_ns)
+
+
+def _read_strings_cached(path: Path) -> dict[int, str]:
+    key = _stat_key(path)
+    hit = _STRINGS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    data = _gui().read_strings(path)
+    if len(_STRINGS_CACHE) >= 64:
+        _STRINGS_CACHE.clear()
+    _STRINGS_CACHE[key] = data
+    return data
+
+
 def font_state(fonts: Path) -> tuple[set[int], bool]:
     """(the vehicles_font's glyph codes, whether the font holds an emblem texture: the
     texture UID dsfcars.asi [hud] card_emblem binds, gui_assets.FORZA_LOGO_UID)."""
     g = _gui()
     from dsfforza.formats.vehicle_mesh import child, payload
 
+    key = _stat_key(fonts)
+    hit = _FONT_STATE_CACHE.get(key)
+    if hit is not None:
+        return set(hit[0]), hit[1]
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
         _, pk = g.font_package(root)
-        codes = set(g.read_glyphs(payload(stream, child(child(pk, "NONR"), "FNTD"))))
+        codes = frozenset(g.read_glyphs(payload(stream, child(child(pk, "NONR"), "FNTD"))))
         drsp = child(child(pk, "MDXN"), "DRSP")
         uids = {payload(stream, child(t, "UIDC"))[:8] for t in drsp.children if t.tag == "TEXC"}
-    return codes, g.FORZA_LOGO_UID in uids
+    has_emblem = g.FORZA_LOGO_UID in uids
+    if len(_FONT_STATE_CACHE) >= 16:
+        _FONT_STATE_CACHE.clear()
+    _FONT_STATE_CACHE[key] = (codes, has_emblem)
+    return set(codes), has_emblem
 
 
 class Strings:
@@ -457,11 +487,12 @@ def generate(
     rt_fonts = CAP_HUD_FONTS in caps
 
     langs = languages(base)
-    base_strings = base / LOCALE / ("English" if "English" in langs else langs[0]) / "global.fchunk" if langs else None
-    strings = g.read_strings(base_strings) if base_strings else {}
-    used_strings = set()
-    for lang in langs:
-        used_strings |= set(g.read_strings(base / LOCALE / lang / "global.fchunk"))
+    strings_by_lang = {lang: _read_strings_cached(base / LOCALE / lang / "global.fchunk") for lang in langs}
+    base_lang = ("English" if "English" in langs else langs[0]) if langs else None
+    strings = strings_by_lang[base_lang] if base_lang is not None else {}
+    used_strings: set[int] = set()
+    for lang_strings in strings_by_lang.values():
+        used_strings |= lang_strings.keys()
     codes, has_emblem = font_state(base / FONTS)
     shown, textures, emblem_path = _select_emblem(cars, has_emblem=has_emblem, log=log)
 

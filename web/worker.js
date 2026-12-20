@@ -1,20 +1,36 @@
 // Dedicated ES Module Web Worker running Pyodide 314.0.8 + dsfforza (`worker_py.py`).
-// Supports lazy File.slice() WORKERFS mounts, OPFS shared cache persistence (preserving mtimes),
+// Supports lazy File.slice() WORKERFS mounts (with split /game and /forza mount signatures),
+// packed OPFS shared cache persistence (preserving mtimes), parallel prewarm/backdrop-v3,
 // optional dsff_accel.so WASM accelerator, and optional xma_wasm FSB4/XMA2 decoder.
+
+import {
+  buildForzaMountSignature,
+  buildGameMountSignature,
+  decodeOpfsBundle,
+  encodeOpfsBundle,
+  mapWithConcurrency,
+} from "./fs-bridge.js";
 
 let py = null;
 let siteBaseUrl = null;
 let manifestData = null;
 let runtimeInfo = { xmaWasm: false, accel: "unloaded", pyodideVersion: null };
-let activeMounts = [];
-let lastMountKey = null;
+let activeGameMounts = [];
+let activeForzaMounts = [];
+let lastGameMountKey = null;
+let lastForzaMountKey = null;
 let lastMountedForzaPaths = [];
 let lastOpfsMtimesText = null;
 let lastOpfsEntryCount = 0;
 let hasSyncedOpfs = false;
+const restoredBundleFingerprints = new Map();
 
 const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
 const MTIMES_FILE = ".mtimes.json";
+const OPFS_BUNDLES_DIR = ".bundles";
+const OPFS_RESTORE_CONCURRENCY = 16;
+const DAMAGE_HOST_DIR = "cache/damage-host";
+const DAMAGE_HOST_MAX_ENTRIES = 32;
 
 // Shared cache files/folders synced between OPFS and `/repo/out` across workers & reloads.
 const SHARED_CACHE_FILES = [
@@ -26,6 +42,7 @@ const SHARED_CACHE_FILES = [
   "cache/dsf-fleet.json",
   "cache/forza-roster.json",
   "cache/carbin-doors.json",
+  "cache/car-texts.json",
   "cache/sound/vanilla-banks.json",
   "cache/fh1/gamedb.slt",
   "cache/fm4/gamedb.slt",
@@ -33,6 +50,7 @@ const SHARED_CACHE_FILES = [
 
 const SHARED_CACHE_DIRS = [
   "cache/glass-donors",
+  "cache/damage-host",
   "cache/gui",
   "cache/fh1/strings",
   "cache/fm4/strings",
@@ -41,6 +59,24 @@ const SHARED_CACHE_DIRS = [
   "cache/fh1/trim_media",
   "cache/fm4/trim_media",
 ];
+
+// Multi-file cache dirs packed into 1 uncompressed `dsff-bundle-v1` file each in OPFS.
+export const PACKED_CACHE_DIRS = [
+  "cache/glass-donors",
+  "cache/damage-host",
+  "cache/fh1/dash_media",
+  "cache/fm4/dash_media",
+  "cache/fh1/trim_media",
+  "cache/fm4/trim_media",
+];
+const PACKED_CACHE_DIR_SET = new Set(PACKED_CACHE_DIRS);
+const PACKED_BUNDLE_NAME_TO_DIR = new Map(
+  PACKED_CACHE_DIRS.map((dirRel) => [`${dirRel.replaceAll("/", "__")}.bin`, dirRel]),
+);
+
+export function opfsBundleRelPath(dirRel) {
+  return `${OPFS_BUNDLES_DIR}/${dirRel.replaceAll("/", "__")}.bin`;
+}
 
 function assetUrl(relPath) {
   return new URL(relPath, siteBaseUrl).href;
@@ -76,33 +112,35 @@ function safeUnlinkTree(FS, targetPath) {
   }
 }
 
-function unmountAll(FS) {
-  for (let i = activeMounts.length - 1; i >= 0; i--) {
-    const mp = activeMounts[i];
+function unmountList(FS, mountList) {
+  for (let i = mountList.length - 1; i >= 0; i--) {
+    const mp = mountList[i];
     try {
       FS.unmount(mp);
     } catch {
       // Ignore if already unmounted.
     }
   }
-  activeMounts = [];
-  lastMountKey = null;
+  mountList.length = 0;
+}
+
+export function resetWorkerMountState() {
+  activeGameMounts = [];
+  activeForzaMounts = [];
+  lastGameMountKey = null;
+  lastForzaMountKey = null;
   lastMountedForzaPaths = [];
 }
 
-function mountSignature(gameFiles, forzaFiles) {
-  const gParts = (gameFiles || [])
-    .map((item) => {
-      const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
-      const f = item.file;
-      return `${clean}|${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
-    })
-    .sort();
-  const fParts = (forzaFiles || []).map((item) => {
-    const f = item.file || item;
-    return `${f?.name ?? ""}|${f?.size ?? -1}|${f?.lastModified ?? -1}`;
-  });
-  return `${gParts.join("\n")}\0${fParts.join("\n")}`;
+export function resetWorkerOpfsState() {
+  lastOpfsMtimesText = null;
+  lastOpfsEntryCount = 0;
+  hasSyncedOpfs = false;
+  restoredBundleFingerprints.clear();
+}
+
+export function mountSignature(gameFiles, forzaFiles) {
+  return `${buildGameMountSignature(gameFiles)}\0${buildForzaMountSignature(forzaFiles)}`;
 }
 
 function normalizeFileForMount(file, canonicalName) {
@@ -111,25 +149,16 @@ function normalizeFileForMount(file, canonicalName) {
   return new File([file], canonicalName, { lastModified: file.lastModified });
 }
 
-/**
- * Mount user game files at `/game/...` and Forza disc/DLC files at `/repo/assets/...`
- * via Emscripten WORKERFS (lazy `File.slice()` reads, preserving `lastModified`).
- * Skips unmount/remount when the mounted file set is unchanged in this worker.
- */
-async function mountUserFiles(FS, gameFiles, forzaFiles) {
-  const sig = mountSignature(gameFiles, forzaFiles);
-  if (sig === lastMountKey && activeMounts.length > 0) {
-    return lastMountedForzaPaths.slice();
+async function mountGameFiles(FS, gameFiles) {
+  const gameSig = buildGameMountSignature(gameFiles);
+  if (gameSig === lastGameMountKey && (activeGameMounts.length > 0 || (gameFiles || []).length === 0)) {
+    return false;
   }
-  unmountAll(FS);
+  unmountList(FS, activeGameMounts);
   safeUnlinkTree(FS, "/game");
-  safeUnlinkTree(FS, "/repo/assets");
   FS.mkdirTree("/game");
-  FS.mkdirTree("/repo/assets");
 
   const WORKERFS = FS.filesystems.WORKERFS;
-
-  // Separate leaf directories (mounted via WORKERFS) from directories that also hold subdirs.
   const dirHasSubdirs = new Set();
   const byDir = new Map();
   for (const item of gameFiles || []) {
@@ -164,11 +193,25 @@ async function mountUserFiles(FS, gameFiles, forzaFiles) {
     } else {
       const mountFiles = entries.map(({ baseName, file }) => normalizeFileForMount(file, baseName));
       FS.mount(WORKERFS, { files: mountFiles }, mountPath);
-      activeMounts.push(mountPath);
+      activeGameMounts.push(mountPath);
     }
   }
 
-  // Mount Forza ISOs and DLC STFS packs under `/repo/assets/s<N>/` to avoid filename collisions.
+  lastGameMountKey = gameSig;
+  return true;
+}
+
+function mountForzaFiles(FS, forzaFiles) {
+  const forzaSig = buildForzaMountSignature(forzaFiles);
+  if (forzaSig === lastForzaMountKey && (activeForzaMounts.length > 0 || (forzaFiles || []).length === 0)) {
+    return lastMountedForzaPaths.slice();
+  }
+  unmountList(FS, activeForzaMounts);
+  safeUnlinkTree(FS, "/repo/assets");
+  FS.mkdirTree("/repo/assets");
+
+  const WORKERFS = FS.filesystems.WORKERFS;
+  // Mount Forza ISOs and DLC STFS packs under `/repo/assets/main/` (and `extra_<N>/` on name collision).
   const mountedForzaPaths = [];
   const usedNames = new Set();
   const rootBatch = [];
@@ -186,7 +229,7 @@ async function mountUserFiles(FS, gameFiles, forzaFiles) {
       const subDir = `/repo/assets/extra_${collisionIdx++}`;
       FS.mkdirTree(subDir);
       FS.mount(WORKERFS, { files: [file] }, subDir);
-      activeMounts.push(subDir);
+      activeForzaMounts.push(subDir);
       mountedForzaPaths.push(`${subDir}/${name}`);
     }
   }
@@ -194,18 +237,31 @@ async function mountUserFiles(FS, gameFiles, forzaFiles) {
   if (rootBatch.length) {
     FS.mkdirTree("/repo/assets/main");
     FS.mount(WORKERFS, { files: rootBatch }, "/repo/assets/main");
-    activeMounts.push("/repo/assets/main");
+    activeForzaMounts.push("/repo/assets/main");
   }
 
-  lastMountKey = sig;
+  lastForzaMountKey = forzaSig;
   lastMountedForzaPaths = mountedForzaPaths.slice();
   return mountedForzaPaths;
 }
 
-// --- OPFS shared cache sync (with mtime preservation) ---------------------------------------
+/**
+ * Mount user game files at `/game/...` and Forza disc/DLC files at `/repo/assets/...`
+ * via Emscripten WORKERFS with independent mount signatures so remounting `/game`
+ * (e.g. for `applyManager`) never unmounts or remounts `/forza` ISOs.
+ */
+export async function mountUserFiles(FS, gameFiles, forzaFiles, { preserveForza = false } = {}) {
+  await mountGameFiles(FS, gameFiles);
+  if (preserveForza || forzaFiles === null || forzaFiles === undefined) {
+    return lastMountedForzaPaths.slice();
+  }
+  return mountForzaFiles(FS, forzaFiles);
+}
+
+// --- OPFS shared cache sync (packed bundles + parallel restore + mtime preservation) --------
 
 async function getOpfsRoot(create = false) {
-  if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") {
+  if (typeof navigator === "undefined" || !navigator.storage || typeof navigator.storage.getDirectory !== "function") {
     return null;
   }
   try {
@@ -224,6 +280,18 @@ async function opfsEnsureDir(root, parts) {
   return cur;
 }
 
+async function opfsGetDir(root, parts) {
+  let cur = root;
+  for (const p of parts) {
+    try {
+      cur = await cur.getDirectoryHandle(p, { create: false });
+    } catch {
+      return null;
+    }
+  }
+  return cur;
+}
+
 async function opfsWriteFile(root, relPath, bytes) {
   const parts = relPath.split("/").filter(Boolean);
   const name = parts.pop();
@@ -233,8 +301,23 @@ async function opfsWriteFile(root, relPath, bytes) {
     const sync = await fh.createSyncAccessHandle();
     try {
       sync.truncate(0);
-      sync.write(bytes, { at: 0 });
-      sync.flush();
+      const written = sync.write(bytes, { at: 0 });
+      if (typeof written === "number" && written !== bytes.byteLength) {
+        try {
+          sync.truncate(0);
+        } catch {
+          // Ignore cleanup error.
+        }
+        throw new Error(`OPFS short write for ${relPath}: wrote ${written} of ${bytes.byteLength} bytes`);
+      }
+      if (typeof sync.getSize === "function" && sync.getSize() !== bytes.byteLength) {
+        try {
+          sync.truncate(0);
+        } catch {
+          // Ignore cleanup error.
+        }
+        throw new Error(`OPFS size mismatch for ${relPath}: size ${sync.getSize()} != ${bytes.byteLength}`);
+      }
     } finally {
       sync.close();
     }
@@ -258,73 +341,192 @@ function hasMemfsFile(FS, path) {
 
 function parseOpfsMetaEntry(raw) {
   if (typeof raw === "number") {
-    return { mtimeMs: raw, size: null };
+    return { mtimeMs: raw, size: null, fingerprint: null };
   }
   if (raw && typeof raw === "object" && typeof raw.mtimeMs === "number") {
-    return { mtimeMs: raw.mtimeMs, size: typeof raw.size === "number" ? raw.size : null };
+    return {
+      mtimeMs: raw.mtimeMs,
+      size: typeof raw.size === "number" ? raw.size : null,
+      fingerprint: typeof raw.fingerprint === "string" ? raw.fingerprint : null,
+    };
   }
   return null;
 }
 
-async function opfsWalkRestore(dirHandle, prefix, FS, mtimes) {
-  for await (const [name, handle] of dirHandle.entries()) {
-    if (!prefix && name === MTIMES_FILE) continue;
-    const rel = prefix ? `${prefix}/${name}` : name;
-    if (handle.kind === "directory") {
-      FS.mkdirTree(`/repo/out/${rel}`);
-      await opfsWalkRestore(handle, rel, FS, mtimes);
-    } else {
-      try {
-        const target = `/repo/out/${rel}`;
-        const meta = parseOpfsMetaEntry(mtimes[rel]);
-        if (meta) {
-          try {
-            const st = FS.stat(target);
-            const sameMtime = st.mtime instanceof Date && Math.abs(st.mtime.getTime() - meta.mtimeMs) < 1;
-            const sameSize = meta.size === null || st.size === meta.size;
-            if (FS.isFile(st.mode) && sameMtime && sameSize) {
-              continue;
-            }
-          } catch {
-            // Not yet in MEMFS; restore below.
-          }
-        }
-        const file = await handle.getFile();
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const parent = target.slice(0, target.lastIndexOf("/"));
-        FS.mkdirTree(parent);
-        FS.writeFile(target, bytes);
-        if (meta) {
-          try {
-            FS.utime(target, meta.mtimeMs, meta.mtimeMs);
-          } catch {
-            // Ignore.
-          }
-        }
-      } catch {
-        // Skip unreadable cache entry.
-      }
+function isMemfsUpToDate(FS, target, mtimeMs, size) {
+  try {
+    const st = FS.stat(target);
+    const sameMtime = st.mtime instanceof Date && Math.abs(st.mtime.getTime() - mtimeMs) < 1;
+    const sameSize = size === null || st.size === size;
+    return FS.isFile(st.mode) && sameMtime && sameSize;
+  } catch {
+    return false;
+  }
+}
+
+function writeMemfsWithMtime(FS, target, bytes, mtimeMs) {
+  const parent = target.slice(0, target.lastIndexOf("/"));
+  if (parent) FS.mkdirTree(parent);
+  FS.writeFile(target, bytes);
+  if (typeof mtimeMs === "number" && Number.isFinite(mtimeMs)) {
+    try {
+      FS.utime(target, mtimeMs, mtimeMs);
+    } catch {
+      // Ignore.
     }
   }
 }
 
-async function syncFromOpfs(FS) {
-  const root = await getOpfsRoot(false);
+function dirFingerprint(entries) {
+  return entries.map((e) => `${e.rel}|${e.mtimeMs}|${e.size}`).join("\n");
+}
+
+function pruneDamageHostMemfs(FS, maxEntries = DAMAGE_HOST_MAX_ENTRIES) {
+  const entries = [];
+  listMemfsFilesRecursive(FS, `/repo/out/${DAMAGE_HOST_DIR}`, DAMAGE_HOST_DIR, entries);
+  if (entries.length <= maxEntries) return 0;
+  entries.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.rel.localeCompare(b.rel));
+  let removed = 0;
+  for (const doomed of entries.slice(maxEntries)) {
+    try {
+      FS.unlink(doomed.full);
+      removed++;
+    } catch {
+      // Ignore.
+    }
+  }
+  return removed;
+}
+
+async function restoreOpfsBundles(root, FS, mtimes) {
+  const restoredDirs = new Set();
+  const bundlesDir = await opfsGetDir(root, [OPFS_BUNDLES_DIR]);
+  if (!bundlesDir) return restoredDirs;
+
+  const bundleHandles = [];
+  for await (const [name, handle] of bundlesDir.entries()) {
+    if (handle.kind !== "file") continue;
+    const dirRel = PACKED_BUNDLE_NAME_TO_DIR.get(name);
+    if (!dirRel) continue;
+    bundleHandles.push({ name, dirRel, handle, bundleRel: `${OPFS_BUNDLES_DIR}/${name}` });
+  }
+
+  await mapWithConcurrency(bundleHandles, OPFS_RESTORE_CONCURRENCY, async ({ name, dirRel, handle, bundleRel }) => {
+    try {
+      const meta = parseOpfsMetaEntry(mtimes[bundleRel]);
+      const fpKey = meta?.fingerprint || (meta ? `${meta.mtimeMs}|${meta.size}` : null);
+      if (fpKey && restoredBundleFingerprints.get(dirRel) === fpKey) {
+        restoredDirs.add(dirRel);
+        return;
+      }
+      const file = await handle.getFile();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const decoded = decodeOpfsBundle(bytes);
+      if (!decoded) {
+        restoredBundleFingerprints.delete(dirRel);
+        if (typeof bundlesDir.removeEntry === "function") {
+          await bundlesDir.removeEntry(name).catch(() => {});
+        }
+        return;
+      }
+      FS.mkdirTree(`/repo/out/${dirRel}`);
+      for (const entry of decoded) {
+        const target = `/repo/out/${dirRel}/${entry.rel}`;
+        if (isMemfsUpToDate(FS, target, entry.mtimeMs, entry.bytes.byteLength)) {
+          continue;
+        }
+        writeMemfsWithMtime(FS, target, entry.bytes, entry.mtimeMs);
+      }
+      if (fpKey) restoredBundleFingerprints.set(dirRel, fpKey);
+      restoredDirs.add(dirRel);
+    } catch {
+      // Invalidate cached fingerprint and fall back to any unpacked legacy files when unreadable.
+      restoredBundleFingerprints.delete(dirRel);
+      if (typeof bundlesDir.removeEntry === "function") {
+        await bundlesDir.removeEntry(name).catch(() => {});
+      }
+    }
+  });
+  return restoredDirs;
+}
+
+function isInsideRestoredPackedDir(rel, restoredBundleDirs) {
+  for (const dirRel of restoredBundleDirs) {
+    // Allow loose per-host damage-host/*.z files written mid-build by sibling workers to layer over the bundle.
+    if (dirRel === DAMAGE_HOST_DIR) continue;
+    if (rel === dirRel || rel.startsWith(`${dirRel}/`)) return true;
+  }
+  return false;
+}
+
+async function collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, out) {
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (!prefix && (name === MTIMES_FILE || name === OPFS_BUNDLES_DIR)) continue;
+    const rel = prefix ? `${prefix}/${name}` : name;
+    if (isInsideRestoredPackedDir(rel, restoredBundleDirs)) continue;
+    if (handle.kind === "directory") {
+      await collectOpfsFiles(handle, rel, restoredBundleDirs, out);
+    } else {
+      out.push({ rel, handle });
+    }
+  }
+}
+
+async function opfsWalkRestore(
+  dirHandle,
+  prefix,
+  FS,
+  mtimes,
+  restoredBundleDirs = new Set(),
+  requireCommittedMeta = false,
+) {
+  const fileTasks = [];
+  await collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, fileTasks);
+  await mapWithConcurrency(fileTasks, OPFS_RESTORE_CONCURRENCY, async ({ rel, handle }) => {
+    try {
+      const target = `/repo/out/${rel}`;
+      const meta = parseOpfsMetaEntry(mtimes[rel]);
+      const isLooseDamageHost = rel === DAMAGE_HOST_DIR || rel.startsWith(`${DAMAGE_HOST_DIR}/`);
+      if (requireCommittedMeta && !meta && !isLooseDamageHost) {
+        return;
+      }
+      if (meta && isMemfsUpToDate(FS, target, meta.mtimeMs, meta.size)) {
+        return;
+      }
+      const file = await handle.getFile();
+      if (!meta && isMemfsUpToDate(FS, target, file.lastModified, file.size)) {
+        return;
+      }
+      if (meta && meta.size !== null && file.size !== meta.size) {
+        return;
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      writeMemfsWithMtime(FS, target, bytes, meta ? meta.mtimeMs : file.lastModified);
+    } catch {
+      // Skip unreadable cache entry.
+    }
+  });
+}
+
+export async function syncFromOpfs(FS, rootOverride = null) {
+  const root = rootOverride || (await getOpfsRoot(false));
   if (!root) return 0;
   let mtimesText = null;
   let mtimes = {};
   try {
     const mf = await root.getFileHandle(MTIMES_FILE);
     mtimesText = await (await mf.getFile()).text();
-    if (hasSyncedOpfs && mtimesText === lastOpfsMtimesText) {
+    if (!rootOverride && hasSyncedOpfs && mtimesText === lastOpfsMtimesText) {
       return lastOpfsEntryCount;
     }
     mtimes = JSON.parse(mtimesText);
   } catch {
     mtimes = {};
   }
-  await opfsWalkRestore(root, "", FS, mtimes);
-  if (mtimesText !== null) {
+  const restoredBundleDirs = await restoreOpfsBundles(root, FS, mtimes);
+  await opfsWalkRestore(root, "", FS, mtimes, restoredBundleDirs, mtimesText !== null);
+  pruneDamageHostMemfs(FS);
+  if (mtimesText !== null && !rootOverride) {
     lastOpfsMtimesText = mtimesText;
     lastOpfsEntryCount = Object.keys(mtimes).length;
     hasSyncedOpfs = true;
@@ -354,8 +556,130 @@ function listMemfsFilesRecursive(FS, rootPath, basePrefix, out) {
   }
 }
 
-async function syncToOpfs(FS) {
-  const root = await getOpfsRoot(true);
+function snapshotDamageHostFiles(FS) {
+  const entries = [];
+  listMemfsFilesRecursive(FS, `/repo/out/${DAMAGE_HOST_DIR}`, DAMAGE_HOST_DIR, entries);
+  return new Map(entries.map((e) => [e.rel, e]));
+}
+
+async function syncDamageHostFromOpfs(FS, rootOverride = null) {
+  const root = rootOverride || (await getOpfsRoot(false));
+  if (!root) return 0;
+  const dhDir = await opfsGetDir(root, DAMAGE_HOST_DIR.split("/"));
+  if (!dhDir) return 0;
+  const fileTasks = [];
+  await collectOpfsFiles(dhDir, DAMAGE_HOST_DIR, new Set(), fileTasks);
+  let restored = 0;
+  await mapWithConcurrency(fileTasks, OPFS_RESTORE_CONCURRENCY, async ({ rel, handle }) => {
+    const target = `/repo/out/${rel}`;
+    if (hasMemfsFile(FS, target)) return;
+    try {
+      const file = await handle.getFile();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      writeMemfsWithMtime(FS, target, bytes, file.lastModified);
+      restored++;
+    } catch {
+      // Skip if locked by sibling worker currently writing it.
+    }
+  });
+  pruneDamageHostMemfs(FS);
+  return restored;
+}
+
+async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) {
+  const afterMap = snapshotDamageHostFiles(FS);
+  const created = [];
+  for (const [rel, entry] of afterMap.entries()) {
+    const prev = beforeMap.get(rel);
+    if (!prev || prev.mtimeMs !== entry.mtimeMs || prev.size !== entry.size) {
+      created.push(entry);
+    }
+  }
+  if (!created.length) {
+    pruneDamageHostMemfs(FS);
+    return 0;
+  }
+  const root = rootOverride || (await getOpfsRoot(true));
+  if (!root) {
+    pruneDamageHostMemfs(FS);
+    return 0;
+  }
+  let written = 0;
+  for (const entry of created) {
+    try {
+      const bytes = FS.readFile(entry.full);
+      await opfsWriteFile(root, entry.rel, bytes);
+      written++;
+    } catch {
+      // Content-addressed key: if a sibling worker holds an exclusive lock on the same host file, skip cleanly.
+    }
+  }
+  pruneDamageHostMemfs(FS);
+  return written;
+}
+
+async function removeLooseDamageHostDir(root) {
+  try {
+    const cacheDir = await opfsGetDir(root, ["cache"]);
+    if (cacheDir && typeof cacheDir.removeEntry === "function") {
+      await cacheDir.removeEntry("damage-host", { recursive: true });
+    }
+  } catch {
+    // Ignore if loose damage-host dir does not exist.
+  }
+}
+
+async function opfsGetFileSize(root, relPath) {
+  const parts = relPath.split("/").filter(Boolean);
+  const name = parts.pop();
+  const dir = await opfsGetDir(root, parts);
+  if (!dir) return null;
+  try {
+    const fh = await dir.getFileHandle(name);
+    const file = await fh.getFile();
+    return typeof file.size === "number" ? file.size : null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncPackedDirToOpfs(root, FS, dirRel, mtimes) {
+  if (dirRel === DAMAGE_HOST_DIR) {
+    pruneDamageHostMemfs(FS);
+  }
+  const entries = [];
+  listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, "", entries);
+  if (!entries.length) return null;
+  entries.sort((a, b) => a.rel.localeCompare(b.rel));
+  const fp = dirFingerprint(entries);
+  const bundleRel = opfsBundleRelPath(dirRel);
+  const prev = parseOpfsMetaEntry(mtimes[bundleRel]);
+  if (prev && prev.fingerprint === fp) {
+    const existingSize = await opfsGetFileSize(root, bundleRel);
+    if (existingSize !== null && (prev.size === null || existingSize === prev.size)) {
+      return null;
+    }
+  }
+  const bundleEntries = entries.map((e) => ({
+    rel: e.rel,
+    mtimeMs: e.mtimeMs,
+    bytes: FS.readFile(e.full),
+  }));
+  const bundleBytes = encodeOpfsBundle(bundleEntries);
+  await opfsWriteFile(root, bundleRel, bundleBytes);
+  const metaEntry = {
+    mtimeMs: Date.now(),
+    size: bundleBytes.byteLength,
+    fingerprint: fp,
+    entryCount: entries.length,
+  };
+  mtimes[bundleRel] = metaEntry;
+  restoredBundleFingerprints.set(dirRel, fp);
+  return { [bundleRel]: metaEntry };
+}
+
+export async function syncToOpfs(FS, rootOverride = null) {
+  const root = rootOverride || (await getOpfsRoot(true));
   if (!root) return 0;
 
   let mtimes = {};
@@ -384,6 +708,7 @@ async function syncToOpfs(FS) {
     }
   }
   for (const dirRel of SHARED_CACHE_DIRS) {
+    if (PACKED_CACHE_DIR_SET.has(dirRel)) continue;
     listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, dirRel, toSync);
   }
 
@@ -411,27 +736,128 @@ async function syncToOpfs(FS) {
     written++;
   }
 
+  let damageHostBundled = false;
+  for (const dirRel of PACKED_CACHE_DIRS) {
+    const res = await syncPackedDirToOpfs(root, FS, dirRel, mtimes);
+    if (res) {
+      written++;
+      if (dirRel === DAMAGE_HOST_DIR) damageHostBundled = true;
+    }
+  }
+
   if (written > 0) {
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
-    lastOpfsMtimesText = mtimesText;
-    lastOpfsEntryCount = Object.keys(mtimes).length;
-    hasSyncedOpfs = true;
+    if (damageHostBundled) {
+      await removeLooseDamageHostDir(root);
+    }
+    if (!rootOverride) {
+      lastOpfsMtimesText = mtimesText;
+      lastOpfsEntryCount = Object.keys(mtimes).length;
+      hasSyncedOpfs = true;
+    }
   }
   return written;
 }
 
+export async function syncSubsetToOpfsNoMtimes(FS, cacheFiles = [], cacheDirs = [], rootOverride = null) {
+  const root = rootOverride || (await getOpfsRoot(true));
+  if (!root) {
+    throw new Error("OPFS storage became unavailable while saving prewarm task caches");
+  }
+  const metaUpdates = {};
+  for (const rel of cacheFiles) {
+    const full = `/repo/out/${rel}`;
+    let st;
+    let bytes;
+    try {
+      st = FS.stat(full);
+      if (!FS.isFile(st.mode)) continue;
+      bytes = FS.readFile(full);
+    } catch {
+      // Absent in MEMFS.
+      continue;
+    }
+    // Propagate OPFS persistence failures (e.g. short write / quota error) rather than treating as absent.
+    await opfsWriteFile(root, rel, bytes);
+    metaUpdates[rel] = {
+      mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now(),
+      size: bytes.byteLength,
+    };
+  }
+  for (const dirRel of cacheDirs) {
+    if (PACKED_CACHE_DIR_SET.has(dirRel)) {
+      const res = await syncPackedDirToOpfs(root, FS, dirRel, {});
+      if (res) Object.assign(metaUpdates, res);
+    } else {
+      const entries = [];
+      listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, dirRel, entries);
+      for (const entry of entries) {
+        const bytes = FS.readFile(entry.full);
+        await opfsWriteFile(root, entry.rel, bytes);
+        metaUpdates[entry.rel] = { mtimeMs: entry.mtimeMs, size: bytes.byteLength };
+      }
+    }
+  }
+  return metaUpdates;
+}
+
+export async function mergeOpfsMeta(FS, metaUpdates = {}, rootOverride = null) {
+  const keys = Object.keys(metaUpdates || {});
+  // Require an existing OPFS root when committing metadata so a cleared cache directory is
+  // never silently recreated as an empty folder with dangling metadata entries.
+  const root = rootOverride || (await getOpfsRoot(false));
+  if (!root) {
+    if (keys.length > 0) {
+      throw new Error("OPFS cache root disappeared before committing shared cache metadata");
+    }
+    return 0;
+  }
+  for (const rel of keys) {
+    const meta = parseOpfsMetaEntry(metaUpdates[rel]);
+    const actualSize = await opfsGetFileSize(root, rel);
+    if (actualSize === null || (meta && meta.size !== null && actualSize !== meta.size)) {
+      throw new Error(`OPFS task output missing or truncated before metadata commit: ${rel}`);
+    }
+  }
+  let mtimes = {};
+  try {
+    const mf = await root.getFileHandle(MTIMES_FILE);
+    mtimes = JSON.parse(await (await mf.getFile()).text());
+  } catch {
+    mtimes = {};
+  }
+  if (keys.length > 0) {
+    Object.assign(mtimes, metaUpdates);
+    const mtimesText = JSON.stringify(mtimes, null, 1);
+    await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
+    if (Object.prototype.hasOwnProperty.call(metaUpdates, opfsBundleRelPath(DAMAGE_HOST_DIR))) {
+      await removeLooseDamageHostDir(root);
+    }
+    lastOpfsMtimesText = null; // Force this worker to pull sibling workers' newly written entries below.
+  }
+  await syncFromOpfs(FS, rootOverride);
+  return keys.length;
+}
+
 async function clearOpfsCache() {
-  lastOpfsMtimesText = null;
-  lastOpfsEntryCount = 0;
-  hasSyncedOpfs = false;
+  resetWorkerOpfsState();
+  if (py) {
+    try {
+      py.runPython("import worker_py; worker_py.clear_caches()");
+    } catch {
+      // Ignore if worker_py wasn't imported yet.
+    }
+  }
   if (py?.FS) {
     safeUnlinkTree(py.FS, "/repo/out/cache");
     safeUnlinkTree(py.FS, "/repo/out/db");
     safeUnlinkTree(py.FS, "/repo/out/lua-src");
     py.FS.mkdirTree("/repo/out/cache");
   }
-  if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") return false;
+  if (typeof navigator === "undefined" || !navigator.storage || typeof navigator.storage.getDirectory !== "function") {
+    return false;
+  }
   try {
     const storageRoot = await navigator.storage.getDirectory();
     await storageRoot.removeEntry(OPFS_ROOT_NAME, { recursive: true });
@@ -506,8 +932,8 @@ async function initPyodide(id, { manifest, baseUrl }) {
     stderr: (line) => self.postMessage({ type: "log", id, stream: "stderr", line }),
   });
 
-  sendProgress(id, "packages", "Loading NumPy, Pillow, threadpoolctl...");
-  await py.loadPackage(["numpy", "pillow", "threadpoolctl"]);
+  sendProgress(id, "packages", "Loading NumPy, Pillow...");
+  await py.loadPackage(["numpy", "pillow"]);
 
   const FS = py.FS;
   FS.mkdirTree("/repo/web");
@@ -524,12 +950,26 @@ async function initPyodide(id, { manifest, baseUrl }) {
 
   sendProgress(id, "unpack", "Unpacking converter bundle into /repo...");
   py.runPython(`
-import sys, zipfile
+import sys, types, zipfile
 with zipfile.ZipFile("/tmp/dsfforza.zip") as z:
     z.extractall("/repo")
 for p in ("/repo/src", "/repo/web"):
     if p not in sys.path:
         sys.path.insert(0, p)
+# Single-threaded WASM has no native BLAS threadpool; register a pure-Python no-op stub before dsfforza imports.
+if "threadpoolctl" not in sys.modules:
+    class _NoOpLimits:
+        def __init__(self, limits=None, user_api=None):
+            self.limits = limits
+            self.user_api = user_api
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def restore_original_limits(self): return None
+        def unregister(self): return None
+    _tpc = types.ModuleType("threadpoolctl")
+    _tpc.threadpool_limits = _NoOpLimits
+    _tpc.threadpool_info = list
+    sys.modules["threadpoolctl"] = _tpc
 `);
   try {
     FS.unlink("/tmp/dsfforza.zip");
@@ -630,8 +1070,12 @@ json.dumps(res)
   py.globals.delete("_dsff_include_backdrop");
 
   sendProgress(id, "cache", "Persisting shared caches to OPFS...");
-  await syncToOpfs(py.FS);
-  return { ...JSON.parse(jsonResult), mountedForza };
+  const opfsRoot = await getOpfsRoot(true);
+  const opfsAvailable = Boolean(opfsRoot);
+  if (opfsAvailable) {
+    await syncToOpfs(py.FS);
+  }
+  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza };
 }
 
 async function handlePrepareBuild(id, payload) {
@@ -653,9 +1097,217 @@ function pushTransferableBuffer(transfer, seen, arr) {
   }
 }
 
+async function handlePrewarmPlan(id, payload) {
+  sendProgress(id, "mount", "Mounting game folder and Forza sources...");
+  await syncFromOpfs(py.FS);
+  const mountedForza = await mountUserFiles(py.FS, payload.gameFiles, payload.forzaFiles);
+
+  sendProgress(id, "prewarm", "Preparing shared game data and checking cache status...");
+  py.globals.set("_dsff_forza_files", py.toPy(mountedForza));
+  py.globals.set("_dsff_include_backdrop", payload.includeBackdrop !== false);
+  const jsonResult = py.runPython(`
+import json, worker_py
+res = worker_py.prewarm_plan(
+    "/game",
+    list(_dsff_forza_files),
+    "/repo/out/cache",
+    include_backdrop=bool(_dsff_include_backdrop),
+)
+json.dumps(res)
+`);
+  py.globals.delete("_dsff_forza_files");
+  py.globals.delete("_dsff_include_backdrop");
+
+  const opfsRoot = await getOpfsRoot(true);
+  const opfsAvailable = Boolean(opfsRoot);
+  if (opfsAvailable) {
+    await syncToOpfs(py.FS);
+  }
+  return { ...JSON.parse(jsonResult), opfsAvailable, mountedForza };
+}
+
+async function handlePrewarmTask(id, payload) {
+  const { task } = payload;
+  sendProgress(id, "prewarm", `Building cache (${task})...`);
+  py.globals.set("_dsff_forza_files", py.toPy(lastMountedForzaPaths));
+  py.globals.set("_dsff_prewarm_task", String(task));
+  const jsonResult = py.runPython(`
+import json, worker_py
+res = worker_py.prewarm_task("/game", list(_dsff_forza_files), "/repo/out/cache", str(_dsff_prewarm_task))
+json.dumps(res)
+`);
+  py.globals.delete("_dsff_forza_files");
+  py.globals.delete("_dsff_prewarm_task");
+
+  const res = JSON.parse(jsonResult);
+  const opfsMeta = await syncSubsetToOpfsNoMtimes(py.FS, res.cache_files || [], res.cache_dirs || []);
+  return { ...res, opfsMeta };
+}
+
+async function handleBackdropPrepare(id) {
+  sendProgress(id, "prewarm", "Preparing vanilla backdrop pictures...");
+  const proxy = py.runPython(`
+import json, worker_py
+res = worker_py.backdrop_prepare("/game", "/repo/out/cache")
+dds_blob = res.pop("dds_blob", None)
+glyph_bits = res.pop("glyph_bits", None)
+ref_rgb = res.pop("ref_rgb_bytes", None)
+ref_known = res.pop("ref_known_bytes", None)
+(json.dumps(res), dds_blob, glyph_bits, ref_rgb, ref_known)
+`);
+
+  let metaJson;
+  let ddsBlob = null;
+  let glyphBits = null;
+  let refRgb = null;
+  let refKnown = null;
+  try {
+    metaJson = proxy.get(0);
+    const takeBytes = (idx) => {
+      const raw = proxy.get(idx);
+      if (!raw) return null;
+      const arr = raw.toJs({ create_proxies: false });
+      raw.destroy?.();
+      return arr;
+    };
+    ddsBlob = takeBytes(1);
+    glyphBits = takeBytes(2);
+    refRgb = takeBytes(3);
+    refKnown = takeBytes(4);
+  } finally {
+    proxy.destroy?.();
+  }
+
+  const meta = JSON.parse(metaJson);
+  const transfer = [];
+  const seen = new Set();
+  pushTransferableBuffer(transfer, seen, ddsBlob);
+  pushTransferableBuffer(transfer, seen, glyphBits);
+  pushTransferableBuffer(transfer, seen, refRgb);
+  pushTransferableBuffer(transfer, seen, refKnown);
+  return {
+    result: {
+      ...meta,
+      dds_blob: ddsBlob,
+      glyph_bits: glyphBits,
+      ref_rgb_bytes: refRgb,
+      ref_known_bytes: refKnown,
+    },
+    transfer,
+  };
+}
+
+export async function handleBackdropChunk(id, payload, pyOverride = null) {
+  const pyRt = pyOverride || py;
+  const { indices, sids_list, dds_blob, dds_lengths, glyph_bits, width, height, ref_rgb_bytes, ref_known_bytes, ref_id } =
+    payload;
+  sendProgress(id, "prewarm", `Fitting ${indices.length} vanilla backdrop silhouettes...`);
+  const hasRefRgb = ref_rgb_bytes != null;
+  const hasRefKnown = ref_known_bytes != null;
+  pyRt.globals.set(
+    "_dsff_bd_meta",
+    JSON.stringify({
+      indices,
+      sids_list,
+      dds_lengths,
+      width,
+      height,
+      ref_id: ref_id ?? null,
+      has_ref_rgb: hasRefRgb,
+      has_ref_known: hasRefKnown,
+    }),
+  );
+  pyRt.globals.set("_dsff_bd_dds", dds_blob);
+  pyRt.globals.set("_dsff_bd_glyphs", glyph_bits);
+  // Pass undefined (not null) when omitted so Pyodide binds Python None rather than pyodide.ffi.jsnull.
+  pyRt.globals.set("_dsff_bd_ref_rgb", hasRefRgb ? ref_rgb_bytes : undefined);
+  pyRt.globals.set("_dsff_bd_ref_known", hasRefKnown ? ref_known_bytes : undefined);
+
+  let proxy;
+  try {
+    proxy = pyRt.runPython(`
+import json, worker_py
+meta = json.loads(_dsff_bd_meta)
+res = worker_py.backdrop_chunk(
+    "/game",
+    "/repo/out/cache",
+    meta["indices"],
+    meta["sids_list"],
+    _dsff_bd_dds.to_bytes(),
+    meta["dds_lengths"],
+    _dsff_bd_glyphs.to_bytes(),
+    int(meta["width"]),
+    int(meta["height"]),
+    ref_rgb_bytes=_dsff_bd_ref_rgb.to_bytes() if meta["has_ref_rgb"] else None,
+    ref_known_bytes=_dsff_bd_ref_known.to_bytes() if meta["has_ref_known"] else None,
+    ref_id=meta["ref_id"],
+)
+packed = res.pop("packed_masks", None)
+(json.dumps(res), packed)
+`);
+  } finally {
+    pyRt.globals.delete("_dsff_bd_meta");
+    pyRt.globals.delete("_dsff_bd_dds");
+    pyRt.globals.delete("_dsff_bd_glyphs");
+    pyRt.globals.delete("_dsff_bd_ref_rgb");
+    pyRt.globals.delete("_dsff_bd_ref_known");
+  }
+
+  let metaJson;
+  let packedMasks = null;
+  try {
+    metaJson = proxy.get(0);
+    const raw = proxy.get(1);
+    if (raw) {
+      packedMasks = raw.toJs({ create_proxies: false });
+      raw.destroy?.();
+    }
+  } finally {
+    proxy.destroy?.();
+  }
+
+  const meta = JSON.parse(metaJson);
+  const transfer = [];
+  pushTransferableBuffer(transfer, new Set(), packedMasks);
+  return {
+    result: { ...meta, packed_masks: packedMasks },
+    transfer,
+  };
+}
+
+async function handleBackdropFinalize(id, payload) {
+  sendProgress(id, "prewarm", "Finalizing backdrop-v3 median...");
+  py.globals.set("_dsff_bdf_meta", JSON.stringify({ indices: payload.indices, recalls: payload.recalls }));
+  py.globals.set("_dsff_bdf_masks", payload.packed_masks);
+  let jsonResult;
+  try {
+    jsonResult = py.runPython(`
+import json, worker_py
+meta = json.loads(_dsff_bdf_meta)
+res = worker_py.backdrop_finalize(meta["indices"], meta["recalls"], _dsff_bdf_masks.to_bytes())
+json.dumps(res)
+`);
+  } finally {
+    py.globals.delete("_dsff_bdf_meta");
+    py.globals.delete("_dsff_bdf_masks");
+  }
+  sendProgress(id, "cache", "Persisting backdrop-v3 to OPFS...");
+  await syncToOpfs(py.FS);
+  return JSON.parse(jsonResult);
+}
+
+async function handleBackdropAbort() {
+  py.runPython("import worker_py; worker_py.backdrop_abort()");
+  return { ok: true };
+}
+
 async function handleBuildCar(id, payload) {
   const { job } = payload;
   sendProgress(id, "convert", `Converting ${job.media}...`);
+
+  // Pick up any damage-host cache files written mid-build by sibling workers.
+  await syncDamageHostFromOpfs(py.FS);
+  const damageBefore = snapshotDamageHostFiles(py.FS);
 
   py.globals.set("_dsff_job_json", JSON.stringify(job));
   const proxy = py.runPython(`
@@ -712,6 +1364,9 @@ member_values = [members[k] for k in member_names] if isinstance(members, dict) 
     proxy.destroy?.();
   }
 
+  // Persist any newly computed damage-host/*.z files to OPFS so sibling workers & reloads reuse them.
+  const damageSynced = await syncNewDamageHostFilesToOpfs(py.FS, damageBefore);
+
   // Clean per-car extracted folder under `/repo/out/cache/<game>/<media>` to keep MEMFS lean.
   if (job.game && job.media) {
     safeUnlinkTree(py.FS, `/repo/out/cache/${String(job.game).toLowerCase()}/${job.media}`);
@@ -731,6 +1386,7 @@ member_values = [members[k] for k in member_names] if isinstance(members, dict) 
   return {
     result: {
       ...meta,
+      damage_host_synced: damageSynced,
       dsfcar_bytes: dsfcarBytes,
       members,
       picture_png_bytes: picturePngBytes,
@@ -744,7 +1400,7 @@ async function handleApplyManager(id, payload) {
   if (!hasMemfsFile(py.FS, "/repo/out/lua-src/LuaScripts.copy/vehiclestats/vehiclestats.lua")) {
     await syncFromOpfs(py.FS);
   }
-  await mountUserFiles(py.FS, payload.gameFiles, []);
+  await mountUserFiles(py.FS, payload.gameFiles, null, { preserveForza: true });
 
   const FS = py.FS;
   safeUnlinkTree(FS, "/stage");
@@ -812,39 +1468,66 @@ json.dumps(res)
 
 // --- Message dispatcher ---------------------------------------------------------------------
 
-self.onmessage = async (event) => {
-  const { id, type, payload } = event.data || {};
-  try {
-    if (type === "init") {
-      const result = await initPyodide(id, payload);
-      self.postMessage({ type: "result", id, result });
-    } else if (type === "discover") {
-      const result = await handleDiscover(id, payload);
-      self.postMessage({ type: "result", id, result });
-    } else if (type === "prewarm") {
-      const result = await handlePrewarm(id, payload);
-      self.postMessage({ type: "result", id, result });
-    } else if (type === "prepareBuild") {
-      const result = await handlePrepareBuild(id, payload);
-      self.postMessage({ type: "result", id, result });
-    } else if (type === "buildCar") {
-      const { result, transfer } = await handleBuildCar(id, payload);
-      self.postMessage({ type: "result", id, result }, transfer);
-    } else if (type === "applyManager") {
-      const { result, transfer } = await handleApplyManager(id, payload);
-      self.postMessage({ type: "result", id, result }, transfer);
-    } else if (type === "clearCache") {
-      const cleared = await clearOpfsCache();
-      self.postMessage({ type: "result", id, result: { ok: true, cleared } });
-    } else {
-      throw new Error(`Unknown worker message type: ${type}`);
+if (typeof self !== "undefined") {
+  self.onmessage = async (event) => {
+    const { id, type, payload } = event.data || {};
+    try {
+      if (type === "init") {
+        const result = await initPyodide(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "discover") {
+        const result = await handleDiscover(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "prewarm") {
+        const result = await handlePrewarm(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "prewarmPlan") {
+        const result = await handlePrewarmPlan(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "prewarmTask") {
+        const result = await handlePrewarmTask(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "mergeOpfsMeta") {
+        const merged = await mergeOpfsMeta(py.FS, payload?.meta || {});
+        self.postMessage({ type: "result", id, result: { ok: true, merged } });
+      } else if (type === "backdropPrepare") {
+        const { result, transfer } = await handleBackdropPrepare(id);
+        self.postMessage({ type: "result", id, result }, transfer);
+      } else if (type === "backdropChunk") {
+        const { result, transfer } = await handleBackdropChunk(id, payload);
+        self.postMessage({ type: "result", id, result }, transfer);
+      } else if (type === "backdropFinalize") {
+        const result = await handleBackdropFinalize(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "backdropAbort") {
+        const result = await handleBackdropAbort();
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "syncDamageHostBundle") {
+        await syncDamageHostFromOpfs(py.FS);
+        const written = await syncToOpfs(py.FS);
+        self.postMessage({ type: "result", id, result: { ok: true, written } });
+      } else if (type === "prepareBuild") {
+        const result = await handlePrepareBuild(id, payload);
+        self.postMessage({ type: "result", id, result });
+      } else if (type === "buildCar") {
+        const { result, transfer } = await handleBuildCar(id, payload);
+        self.postMessage({ type: "result", id, result }, transfer);
+      } else if (type === "applyManager") {
+        const { result, transfer } = await handleApplyManager(id, payload);
+        self.postMessage({ type: "result", id, result }, transfer);
+      } else if (type === "clearCache") {
+        const cleared = await clearOpfsCache();
+        self.postMessage({ type: "result", id, result: { ok: true, cleared } });
+      } else {
+        throw new Error(`Unknown worker message type: ${type}`);
+      }
+    } catch (err) {
+      self.postMessage({
+        type: "error",
+        id,
+        error: err?.message || String(err),
+        stack: err?.stack || "",
+      });
     }
-  } catch (err) {
-    self.postMessage({
-      type: "error",
-      id,
-      error: err?.message || String(err),
-      stack: err?.stack || "",
-    });
-  }
-};
+  };
+}

@@ -171,10 +171,16 @@ class Grid:
         self.points, self.values = points, values
         self._keys = None  # occupied cells as an array (nearest)
         self._arrays = None  # the grid as arrays (nearest_many)
+        self._accel_handle = None
         fl = math.floor
         cells = self.cells
         for n, p in enumerate(points):
             cells[(fl(p[0] / cell), fl(p[1] / cell), fl(p[2] / cell))].append(n)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_accel_handle"] = None
+        return state
 
     def _key(self, p):
         return (int(math.floor(p[0] / self.cell)), int(math.floor(p[1] / self.cell)), int(math.floor(p[2] / self.cell)))
@@ -354,9 +360,10 @@ class Grid:
         if not diff_pos.any():
             return
         pts = self.points
+        is_arr = isinstance(ps, np.ndarray)
         for i in np.unique(rows[diff_pos]).tolist():
             c = int(out_c[i]) if out_c is not None else out_d.shape[1]
-            p = ps[i]
+            p = tuple(ps[i].tolist()) if is_arr else ps[i]
             ranked = sorted((math.dist(p, pts[int(n)]), int(n)) for n in out_i[i, :c].tolist())
             for col_j, (dv, nv) in enumerate(ranked):
                 out_d[i, col_j] = dv
@@ -478,7 +485,8 @@ class Grid:
         return slow_out, undec_out
 
     def _nearest_arrays_few(self, ps, k: int):
-        hits = [self.nearest(p, k) for p in ps]
+        is_arr = isinstance(ps, np.ndarray)
+        hits = [self.nearest(tuple(p) if is_arr else p, k) for p in (ps.tolist() if is_arr else ps)]
         lens = np.array([len(h) for h in hits], dtype=np.intp)
         total_h = int(lens.sum())
         if not total_h:
@@ -487,17 +495,37 @@ class Grid:
         idxs = np.fromiter((n for h in hits for _, n in h), dtype=np.intp, count=total_h)
         return dists, idxs, lens
 
+    def accel_handle(self):
+        from dsfforza import _accel
+
+        if not self.points or _accel.load() is None:
+            return None
+        handle = getattr(self, "_accel_handle", None)
+        if handle is None or handle.closed:
+            _, _, _, _, pts, _, accel_meta = self._ensure_arrays()
+            handle = _accel.grid_create(pts, accel_meta, self.cell)
+            self._accel_handle = handle
+        return handle
+
     def _nearest_arrays_accel(self, ps, q: np.ndarray, k: int, pts: np.ndarray, accel_meta: tuple):
         from dsfforza import _accel
 
-        fast = _accel.grid_nearest(pts, accel_meta, q, k, self.cell, NEAREST_SLACK)
+        handle = getattr(self, "_accel_handle", None)
+        if handle is None or handle.closed:
+            handle = _accel.grid_create(pts, accel_meta, self.cell)
+            self._accel_handle = handle
+        if handle is not None:
+            fast = _accel.grid_nearest_handle(handle, q, k, NEAREST_SLACK)
+        else:
+            fast = _accel.grid_nearest(pts, accel_meta, q, k, self.cell, NEAREST_SLACK)
         if fast is None:
             return None
         out_d, out_i, out_c, out_slow = fast
         want = out_d.shape[1]
         if out_slow.any():
+            is_arr = isinstance(ps, np.ndarray)
             for i in np.flatnonzero(out_slow).tolist():
-                h = self.nearest(ps[i], k)
+                h = self.nearest(tuple(ps[i].tolist()) if is_arr else ps[i], k)
                 out_c[i] = len(h)
                 for col_j, (dv, nv) in enumerate(h):
                     out_d[i, col_j] = dv

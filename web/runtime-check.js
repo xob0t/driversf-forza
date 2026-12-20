@@ -54,15 +54,47 @@ function parseCapabilities(bytes) {
   return { found: true, legacy: false, caps };
 }
 
+const SHA256_CACHE_STORAGE_KEY = "dsfforza.sha256Cache.v1";
+// Memoize immutable File snapshots strictly by object identity so replacing a file with identical
+// (name, size, lastModified) metadata can never falsely verify a modified archive.
+let _sha256FileCache = new WeakMap();
+
+function getCachedSha256(file) {
+  if (!file || (typeof file !== "object" && typeof file !== "function")) return null;
+  return _sha256FileCache.get(file) ?? null;
+}
+
+function setCachedSha256(file, hex) {
+  if (!file || (typeof file !== "object" && typeof file !== "function") || !hex) return;
+  _sha256FileCache.set(file, hex);
+}
+
+export function clearSha256Cache() {
+  _sha256FileCache = new WeakMap();
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      localStorage.removeItem(SHA256_CACHE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore.
+  }
+}
+
 async function sha256File(file) {
   // Vanilla dngvehicles.sp is 483 MiB; Web Crypto handles <= 650 MiB natively via SHA-NI.
   // Larger modified archives (> 650 MiB) cannot match vanilla and would risk transient RAM spikes.
   if (file.size > 650 * 1024 * 1024) {
     return null;
   }
+  const cached = getCachedSha256(file);
+  if (cached) {
+    return cached;
+  }
   const buf = await file.arrayBuffer();
   const digest = await crypto.subtle.digest("SHA-256", buf);
-  return hexFromBuffer(digest);
+  const hex = hexFromBuffer(digest);
+  setCachedSha256(file, hex);
+  return hex;
 }
 
 function hasPackagesEnabledInIni(text) {
@@ -122,19 +154,49 @@ function isOurBootstrapText(text) {
  */
 export async function checkGameRuntime(gameSource, manifest, onProgress = null) {
   const items = [];
-  const legacyPaths = [];
-  for (const rel of LEGACY_PATHS) {
-    if (await gameSource.pathExists(rel)) {
-      legacyPaths.push(rel);
-    }
-  }
+  const asiCfg = manifest?.runtime?.dsfcars_asi || {};
+  const asiPath = asiCfg.path || "plugins/dsfcars.asi";
+  const loaderCfg = manifest?.runtime?.asi_loader || {};
+  const loaderNames = Array.isArray(loaderCfg.names)
+    ? loaderCfg.names
+    : ["dinput8.dll", "winmm.dll", "version.dll", "d3d9.dll", "dsound.dll", "xinput1_3.dll", "wininet.dll", "winhttp.dll", "dinput.dll", "vorbisFile.dll", "binkw32.dll.asi"];
 
-  // 0. Driver.exe sanity check
-  const hasExe = await gameSource.exists("Driver.exe");
+  onProgress?.("Checking game files and runtime...");
+  const [
+    legacyHits,
+    hasExe,
+    spFile,
+    asiFile,
+    hasLegacyAsi,
+    loaderChecks,
+    iniFile,
+    bootFile,
+    regFile,
+  ] = await Promise.all([
+    Promise.all(LEGACY_PATHS.map(async (rel) => ((await gameSource.pathExists(rel)) ? rel : null))),
+    gameSource.exists("Driver.exe"),
+    gameSource.getFile("Install/dngvehicles.sp"),
+    gameSource.getFile(asiPath),
+    gameSource.exists("plugins/dsfforza.asi"),
+    Promise.all(
+      loaderNames.map(async (name) => {
+        const f = await gameSource.getFile(name);
+        if (!f) return null;
+        // Check for ASI loader binary markers like install_ops.find_asi_loader.
+        const probeBytes = new Uint8Array(await f.slice(0, Math.min(f.size, 2 * 1024 * 1024)).arrayBuffer());
+        const text = new TextDecoder("latin1").decode(probeBytes);
+        const verified = text.includes("InitializeASI") || text.toLowerCase().includes("asi-loader");
+        return { name, verified };
+      }),
+    ),
+    gameSource.getFile("plugins/dsfcars.ini"),
+    gameSource.getFile("Common/UserLuaScripts/bootstrap.lua"),
+    gameSource.getFile("Common/UserLuaScripts/dsfcars/register.lua"),
+  ]);
 
-  // 1. Vanilla Install/dngvehicles.sp SHA-256
-  onProgress?.("Hashing Install/dngvehicles.sp...");
-  const spFile = await gameSource.getFile("Install/dngvehicles.sp");
+  const legacyPaths = legacyHits.filter(Boolean);
+
+  // 1. Vanilla Install/dngvehicles.sp SHA-256 (memoized by immutable File snapshot identity)
   const expectedSpSha = manifest?.vanilla?.dngvehicles_sha256?.toUpperCase() || null;
   if (!spFile) {
     items.push({
@@ -147,6 +209,9 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         : "Not a Driver: San Francisco folder (Driver.exe and Install/dngvehicles.sp missing).",
     });
   } else {
+    if (!getCachedSha256(spFile)) {
+      onProgress?.("Hashing Install/dngvehicles.sp...");
+    }
     const actualSha = await sha256File(spFile);
     if (expectedSpSha && actualSha === expectedSpSha) {
       items.push({
@@ -187,8 +252,6 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
 
   // 2. plugins/dsfcars.asi capability + SHA-256 check
   onProgress?.("Checking plugins/dsfcars.asi...");
-  const asiCfg = manifest?.runtime?.dsfcars_asi || {};
-  const asiPath = asiCfg.path || "plugins/dsfcars.asi";
   const reqCaps = Array.isArray(asiCfg.required_capabilities)
     ? asiCfg.required_capabilities
     : [
@@ -207,8 +270,6 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
         "archive.vehicle_buffer_v1",
       ];
   const expectedAsiSha = asiCfg.sha256 ? asiCfg.sha256.toUpperCase() : null;
-  const asiFile = await gameSource.getFile(asiPath);
-  const hasLegacyAsi = await gameSource.exists("plugins/dsfforza.asi");
   let asiPresent = false;
   let asiLegacy = hasLegacyAsi;
   let asiCapabilities = [];
@@ -273,24 +334,16 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
     }
   }
 
-  // 3. ASI loader DLL in game root
-  const loaderCfg = manifest?.runtime?.asi_loader || {};
-  const loaderNames = Array.isArray(loaderCfg.names)
-    ? loaderCfg.names
-    : ["dinput8.dll", "winmm.dll", "version.dll", "d3d9.dll", "dsound.dll", "xinput1_3.dll", "wininet.dll", "winhttp.dll", "dinput.dll", "vorbisFile.dll", "binkw32.dll.asi"];
+  // 3. ASI loader DLL in game root (checked in parallel, priority matches loaderNames order)
   let foundLoader = null;
   let foundLoaderUnverified = null;
-  for (const name of loaderNames) {
-    const f = await gameSource.getFile(name);
-    if (!f) continue;
-    // Check for ASI loader binary markers like install_ops.find_asi_loader.
-    const probeBytes = new Uint8Array(await f.slice(0, Math.min(f.size, 2 * 1024 * 1024)).arrayBuffer());
-    const text = new TextDecoder("latin1").decode(probeBytes);
-    if (text.includes("InitializeASI") || text.toLowerCase().includes("asi-loader")) {
-      foundLoader = name;
+  for (const hit of loaderChecks) {
+    if (!hit) continue;
+    if (hit.verified) {
+      foundLoader = hit.name;
       break;
     }
-    foundLoaderUnverified = foundLoaderUnverified || name;
+    foundLoaderUnverified = foundLoaderUnverified || hit.name;
   }
   if (foundLoader) {
     items.push({
@@ -322,12 +375,11 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
 
   // 4. Text runtime files (dsfcars.ini with packages=1, bootstrap.lua, register.lua)
   onProgress?.("Checking Lua & INI runtime files...");
-  const iniFile = await gameSource.getFile("plugins/dsfcars.ini");
-  const bootFile = await gameSource.getFile("Common/UserLuaScripts/bootstrap.lua");
-  const regFile = await gameSource.getFile("Common/UserLuaScripts/dsfcars/register.lua");
-
-  const iniOk = iniFile ? hasPackagesEnabledInIni(await iniFile.text()) : false;
-  const bootText = bootFile ? await bootFile.text() : null;
+  const [iniText, bootText] = await Promise.all([
+    iniFile ? iniFile.text() : Promise.resolve(null),
+    bootFile ? bootFile.text() : Promise.resolve(null),
+  ]);
+  const iniOk = iniText !== null ? hasPackagesEnabledInIni(iniText) : false;
   const bootIsOurs = bootText ? isOurBootstrapText(bootText) : false;
   const regOk = regFile !== null;
 

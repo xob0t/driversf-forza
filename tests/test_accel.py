@@ -120,6 +120,103 @@ def _lzx_xmem(chunks: list[tuple[int, bytes]]) -> bytes:
     return b"".join(b"\xff" + struct.pack(">HH", frame, len(data)) + data for frame, data in chunks)
 
 
+def _dot_nofma(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return (a[:, 0] * b[0] + a[:, 1] * b[1]) + a[:, 2] * b[2]
+
+
+def _exposed_ray_step_nofma(
+    origins: np.ndarray,
+    tri_idx: np.ndarray,
+    nrms: np.ndarray,
+    d: np.ndarray,
+    occ_verts: np.ndarray,
+    occ_zid: np.ndarray,
+    best_miss: np.ndarray,
+    best_panel: np.ndarray,
+) -> None:
+    from dsfforza.convert.damage import exposed
+
+    dots = _dot_nofma(nrms, d)
+    p_ids = np.flatnonzero((dots > 1e-3)[tri_idx])
+    if not len(p_ids):
+        return
+    ref_v = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
+    u_v = np.cross(ref_v, d)
+    u_v /= np.sqrt((u_v[0] ** 2 + u_v[1] ** 2) + u_v[2] ** 2)
+    v_v = np.cross(d, u_v)
+    op = origins[p_ids]
+    pu, pv, pd = _dot_nofma(op, u_v), _dot_nofma(op, v_v), _dot_nofma(op, d)
+    tu = _dot_nofma(occ_verts, u_v).reshape(-1, 3)
+    tv = _dot_nofma(occ_verts, v_v).reshape(-1, 3)
+    td = _dot_nofma(occ_verts, d).reshape(-1, 3)
+    tu_min, tu_max = tu.min(1), tu.max(1)
+    tv_min, tv_max = tv.min(1), tv.max(1)
+    om = (
+        (tu_max >= pu.min())
+        & (tu_min <= pu.max())
+        & (tv_max >= pv.min())
+        & (tv_min <= pv.max())
+        & (td.max(1) > pd.min() + exposed.RAY_EPS)
+    )
+    oidx = np.flatnonzero(om)
+    if not len(oidx):
+        t_ids = tri_idx[p_ids]
+        np.maximum.at(best_miss, t_ids, dots[t_ids])
+        return
+    tu, tv, td = tu[oidx], tv[oidx], td[oidx]
+    oz = occ_zid[oidx]
+    e1u, e1v = tu[:, 1] - tu[:, 0], tv[:, 1] - tv[:, 0]
+    e2u, e2v = tu[:, 2] - tu[:, 0], tv[:, 2] - tv[:, 0]
+    det = e1u * e2v - e1v * e2u
+    valid = np.abs(det) > 1e-12
+    inv_det = np.where(valid, 1.0 / np.where(valid, det, 1.0), 0.0)
+    p_cell, cell_tris = exposed._ray_cell_grid(pu, pv, tu_min[oidx], tu_max[oidx], tv_min[oidx], tv_max[oidx], valid)
+    for ck, loc_list in p_cell.items():
+        lp = np.array(loc_list, dtype=np.int64)
+        t_ids = tri_idx[p_ids[lp]]
+        tlist = cell_tris.get(ck)
+        if not tlist:
+            np.maximum.at(best_miss, t_ids, dots[t_ids])
+            continue
+        tarr = np.array(tlist, dtype=np.int64)
+        ru = pu[lp][:, None] - tu[tarr, 0][None, :]
+        rv = pv[lp][:, None] - tv[tarr, 0][None, :]
+        b1 = (ru * e2v[tarr][None, :] - rv * e2u[tarr][None, :]) * inv_det[tarr][None, :]
+        b2 = (e1u[tarr][None, :] * rv - e1v[tarr][None, :] * ru) * inv_det[tarr][None, :]
+        inside = (b1 >= -1e-6) & (b2 >= -1e-6) & (b1 + b2 <= 1.0 + 1e-6)
+        hit_d = (
+            td[tarr, 0][None, :] + b1 * (td[tarr, 1] - td[tarr, 0])[None, :] + b2 * (td[tarr, 2] - td[tarr, 0])[None, :]
+        )
+        dist = np.where(inside & (hit_d > pd[lp][:, None] + exposed.RAY_EPS), hit_d - pd[lp][:, None], np.inf)
+        best_j = np.argmin(dist, axis=1)
+        is_miss = np.isinf(dist[np.arange(len(lp)), best_j])
+        if is_miss.any():
+            mt = t_ids[is_miss]
+            np.maximum.at(best_miss, mt, dots[mt])
+        hit_z = np.where(is_miss, -1, oz[tarr[best_j]])
+        hit_panel = hit_z >= 0
+        if hit_panel.any():
+            pt, pz = t_ids[hit_panel], hit_z[hit_panel]
+            np.maximum.at(best_panel, (pt, pz), dots[pt])
+
+
+def _exposed_ray_nofma_ref(tris: np.ndarray, occ_tris: np.ndarray, occ_zid: np.ndarray, dirs: np.ndarray, n_zones: int):
+    from dsfforza.convert.damage import exposed
+
+    n_tris = len(tris)
+    ref_miss = np.zeros(n_tris, dtype=np.float64)
+    ref_panel = np.zeros((n_tris, n_zones), dtype=np.float64)
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    clen = np.sqrt((cr[:, 0] ** 2 + cr[:, 1] ** 2) + cr[:, 2] ** 2)
+    nrms = cr / np.maximum(clen, 1e-12)[:, None]
+    origins = exposed._ray_probes(tris).reshape(-1, 3)
+    tri_idx = np.repeat(np.arange(n_tris, dtype=np.int64), 7)
+    occ_verts = occ_tris.reshape(-1, 3)
+    for d in dirs:
+        _exposed_ray_step_nofma(origins, tri_idx, nrms, d, occ_verts, occ_zid, ref_miss, ref_panel)
+    return ref_miss, ref_panel, origins, tri_idx, nrms
+
+
 class AccelParityTest(unittest.TestCase):
     def setUp(self):
         if _accel.load() is None:
@@ -1186,6 +1283,809 @@ class AccelParityTest(unittest.TestCase):
         self.assertEqual(acc_m[1:], py_m[1:])
         self.assertAlmostEqual(acc_m[0], py_m[0], places=5)
         self.assertEqual(acc_m[1:], (22, 15))
+
+    def test_body_sky_bvh_handle_and_ray_hits_parity(self):
+        rng = np.random.default_rng(1101)
+        tris = rng.uniform(-1.5, 1.5, (140, 3, 3))
+        pts = rng.uniform(-1.0, 1.0, (45, 3))
+        nrm = rng.normal(size=(45, 3))
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        hemi = rng.normal(size=(32, 3))
+        hemi[:, 2] = np.abs(hemi[:, 2]) + 0.05
+        hemi /= np.linalg.norm(hemi, axis=1, keepdims=True)
+
+        # Persistent BVH sky query matches one-shot body_sky bit-for-bit.
+        ref_sky = _accel.body_sky(pts, nrm, tris, hemi, 1e-4)
+        with _accel.body_sky_bvh_create(tris) as bvh:
+            self.assertIsNotNone(bvh)
+            got_sky = bvh.query(pts, nrm, hemi, 1e-4)
+            self.assertTrue(np.array_equal(got_sky, ref_sky))
+
+            # Batch ray_hits_bvh vs _geom.ray_hit and cockpit.visibility._ray_hit.
+            origins = rng.uniform(-1.2, 1.2, (80, 3))
+            dirs = rng.normal(size=(80, 3))
+            dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+            # Add edge cases: zero dir, NaN origin, large coords (> 1e4).
+            dirs[0] = [0.0, 0.0, 0.0]
+            origins[1] = [np.nan, 0.0, 0.0]
+            origins[2] = [2e4, 0.0, 0.0]
+            dirs[2] = [-1.0, 0.0, 0.0]
+            tmax_arr = rng.uniform(0.2, 3.0, 80)
+            tri_list = tris.tolist()
+
+            for comp_dot, fn in ((False, _geom.ray_hit), (True, visibility._ray_hit)):
+                # Unbounded t_max=None
+                got_unb = bvh.ray_hits(origins, dirs, compensated_dot=comp_dot)
+                exp_unb = np.array(
+                    [
+                        any(fn(o, d, t) is not None for t in tri_list)
+                        for o, d in zip(origins.tolist(), dirs.tolist(), strict=True)
+                    ],
+                    dtype=bool,
+                )
+                self.assertTrue(np.array_equal(got_unb, exp_unb), f"unbounded mismatch comp_dot={comp_dot}")
+
+                # Scalar t_max
+                reach = 1.15
+                got_sc = bvh.ray_hits(origins, dirs, t_max=reach, compensated_dot=comp_dot)
+                exp_sc = np.array(
+                    [
+                        any((h := fn(o, d, t)) is not None and h < reach for t in tri_list)
+                        for o, d in zip(origins.tolist(), dirs.tolist(), strict=True)
+                    ],
+                    dtype=bool,
+                )
+                self.assertTrue(np.array_equal(got_sc, exp_sc), f"scalar t_max mismatch comp_dot={comp_dot}")
+
+                # Per-ray t_max
+                got_arr = bvh.ray_hits(origins, dirs, t_max=tmax_arr, compensated_dot=comp_dot)
+                exp_arr = np.array(
+                    [
+                        any((h := fn(o, d, t)) is not None and h < lim for t in tri_list)
+                        for o, d, lim in zip(origins.tolist(), dirs.tolist(), tmax_arr.tolist(), strict=True)
+                    ],
+                    dtype=bool,
+                )
+                self.assertTrue(np.array_equal(got_arr, exp_arr), f"array t_max mismatch comp_dot={comp_dot}")
+
+        # Empty BVH handle works cleanly.
+        with _accel.body_sky_bvh_create(np.empty((0, 3, 3), dtype=np.float64)) as empty_bvh:
+            self.assertIsNotNone(empty_bvh)
+            self.assertTrue(np.array_equal(empty_bvh.ray_hits(origins[:5], dirs[:5]), np.zeros(5, dtype=bool)))
+
+    def test_grid_handle_parity(self):
+        from dsfforza.convert.damage.core import NEAREST_SLACK, Grid
+
+        rng = np.random.default_rng(1102)
+        for n_pts in (48, 460):
+            pts = rng.uniform(-1.0, 1.0, (n_pts, 3))
+            pts[1] = pts[0]
+            g = Grid([tuple(p) for p in pts.tolist()], list(range(n_pts)), cell=0.25)
+            _, _, _, _, pts_arr, _, accel_meta = g._ensure_arrays()
+            q = rng.uniform(-1.5, 1.5, (80, 3))
+            q[0] = pts[0]
+            q[1] = [4.0, -4.0, 4.0]
+            q[2] = [np.nan, 0.0, 0.0]
+
+            ref = _accel.grid_nearest(pts_arr, accel_meta, q, 6, g.cell, NEAREST_SLACK)
+            self.assertIsNotNone(ref)
+            with _accel.grid_create(pts_arr, accel_meta, g.cell) as gh:
+                self.assertIsNotNone(gh)
+                got1 = gh.nearest(q, 6, NEAREST_SLACK)
+                got2 = _accel.grid_nearest_handle(gh, q, 6, NEAREST_SLACK)
+                self.assertIsNotNone(got1)
+                self.assertIsNotNone(got2)
+                for got in (got1, got2):
+                    self.assertTrue(np.array_equal(ref[2], got[2]))
+                    self.assertTrue(np.array_equal(ref[3], got[3]))
+                    ok = ref[3] == 0
+                    self.assertTrue(np.array_equal(ref[0][ok], got[0][ok]))
+                    self.assertTrue(np.array_equal(ref[1][ok], got[1][ok]))
+
+    def test_car_render_top_left_alpha_coverage_and_iou_parity(self):
+        rng = np.random.default_rng(1103)
+        w, h = 64, 48
+        # 1. Top-left fragments parity including shared edges right through pixel centers (x+0.5, y+0.5).
+        sx = np.concatenate(
+            [
+                np.array(
+                    [
+                        [10.5, 30.5, 10.5],
+                        [30.5, 30.5, 10.5],  # shares diagonal (30.5,10.5)-(10.5,30.5)
+                        [10.5, 30.5, 20.5],  # horizontal edge at y=10.5
+                        [10.5, 20.5, 30.5],  # reversed winding
+                    ],
+                    dtype=np.float64,
+                ),
+                rng.uniform(-4.0, w + 4.0, (40, 3)),
+            ]
+        )
+        sy = np.concatenate(
+            [
+                np.array(
+                    [
+                        [10.5, 10.5, 30.5],
+                        [10.5, 30.5, 30.5],
+                        [10.5, 10.5, 20.5],
+                        [20.5, 30.5, 20.5],
+                    ],
+                    dtype=np.float64,
+                ),
+                rng.uniform(-4.0, h + 4.0, (40, 3)),
+            ]
+        )
+        sw = rng.uniform(0.1, 2.0, (len(sx), 3))
+        for tl in (False, True):
+            ka, wa, ta = _accel.car_render_fragments(sx, sy, sw, w, h, top_left=tl)
+            with _no_accel():
+                kp, wp, tp = car_render._fragments(sx, sy, sw, w, h, top_left=tl)
+            # Compare multiset of (t, k, w) sorted by (t, k).
+            oa = np.lexsort((ka, ta))
+            op = np.lexsort((kp, tp))
+            self.assertTrue(np.array_equal(ta[oa], tp[op]), f"top_left={tl} tri mismatch")
+            self.assertTrue(np.array_equal(ka[oa], kp[op]), f"top_left={tl} pixel mismatch")
+            self.assertTrue(np.array_equal(wa[oa], wp[op]), f"top_left={tl} depth mismatch")
+
+        # 2. car_render_opaque_alpha vs car_render._raster_opaque with alpha_test=True and bias_ctx.
+        n_tris = 70
+        centers = rng.uniform(-0.7, 0.7, (n_tris, 3)).astype(np.float32)
+        pos = centers[:, None, :] + rng.uniform(-0.3, 0.3, (n_tris, 3, 3)).astype(np.float32)
+        nrm = rng.normal(size=(n_tris, 3, 3)).astype(np.float32)
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=2, keepdims=True), 1e-6)
+        uv = rng.uniform(-0.5, 1.5, (n_tris, 3, 2)).astype(np.float32)
+        uv[0] = [[-1e-17, 0.2], [0.5, -1e-17], [1.0, 1.0]]
+        ao = np.ones((n_tris, 3), dtype=np.float32)
+        tex_at = rng.random((16, 16, 4), dtype=np.float32)
+        tex_at[:, :, 3] = (rng.random((16, 16)) > 0.45).astype(np.float32)
+        tex_u8 = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
+        tex_u8[:, :, 3] = np.array([0, 64, 127, 128, 200, 255], dtype=np.uint8)[rng.integers(0, 6, size=(16, 16))]
+        mats = [
+            car_render.Material("paint", None, np.array([0.5, 0.2, 0.2], np.float32)),
+            car_render.Material("textured", tex_at, np.array([1.0, 1.0, 1.0], np.float32), alpha_test=True),
+            car_render.Material("textured_u8", tex_u8, np.array([1.0, 1.0, 1.0], np.float32), alpha_test=True),
+        ]
+        mat = (np.arange(n_tris) % 3).astype(np.int32)
+        scene = car_render.Scene(pos=pos, nrm=nrm, uv=uv, ao=ao, mat=mat, materials=mats)
+        view = car_render._View(scene, car_render.VANILLA_CAMERA, w, h)
+        sx_s, sy_s, sw_s, ok_s, back_s = _accel.car_render_project(
+            scene.pos, scene.nrm, view.eye, view.fwd, view.right, view.up, w, h, view.focal
+        )
+        tri_ids = np.flatnonzero(ok_s)
+        bias_ctx = (
+            rng.uniform(-1.0, 2.0, w * h).astype(np.float32),
+            rng.uniform(-1.0, 2.0, w * h).astype(np.float32),
+            rng.random(w * h) < 0.3,
+        )
+        for bctx in (None, bias_ctx):
+            d_acc = np.full(w * h, -np.inf, dtype=np.float32)
+            t_acc = np.full(w * h, -1, dtype=np.int64)
+            alpha_tex = [m.texture if (m.alpha_test and m.texture is not None) else None for m in scene.materials]
+            ok_call = _accel.car_render_opaque_alpha(
+                sx_s,
+                sy_s,
+                sw_s,
+                tri_ids,
+                back_s,
+                w,
+                h,
+                car_render.BACK_FACE_BIAS,
+                d_acc,
+                t_acc,
+                scene.uv,
+                scene.mat,
+                alpha_tex,
+                bias_ctx=bctx,
+                int_bias=car_render.INTERIOR_BIAS,
+                lens_bias=car_render.INTERIOR_LENS_BIAS,
+            )
+            self.assertTrue(ok_call)
+            d_py = np.full(w * h, -np.inf, dtype=np.float32)
+            t_py = np.full(w * h, -1, dtype=np.int64)
+            with _no_accel():
+                car_render._raster_opaque(
+                    scene, view, sx_s, sy_s, sw_s, tri_ids, back_s, d_py, t_py, has_alpha_test=True, bias_ctx=bctx
+                )
+            self.assertTrue(np.array_equal(d_acc, d_py))
+            self.assertTrue(np.array_equal(t_acc, t_py))
+
+        # 3. car_render_coverage parity vs car_render.coverage
+        cov_acc = _accel.car_render_coverage(scene.pos, view.eye, view.fwd, view.right, view.up, w, h, view.focal)
+        with _no_accel():
+            cov_py = car_render.coverage(scene, car_render.VANILLA_CAMERA, w, h)
+        self.assertTrue(np.array_equal(cov_acc, cov_py))
+
+        # 4. cov_iou_grid parity vs gui_assets._cov_iou_scorer
+        obs_valid = rng.random((120, 180)) > 0.2
+        obs_car = rng.random((120, 180)) > 0.5
+        obs_car_valid = obs_car & obs_valid
+        b_sum = int(obs_car_valid.sum())
+        scorer = gui_assets._cov_iou_scorer(cov_py, obs_valid, obs_car_valid, b_sum)
+        tx1s = np.array([50, 90, 120, 170, 220, -10, 120], dtype=np.int32)
+        ty1s = np.array([60, 80, 100, 110, 130, 10, 100], dtype=np.int32)
+        heights = np.array([40, 40, 65, 65, 95, 30, 0], dtype=np.int32)
+        got_iou = _accel.cov_iou_grid(cov_py, obs_valid, obs_car_valid, b_sum, tx1s, ty1s, heights)
+        exp_iou = np.array(
+            [scorer(int(x), int(y), int(hh)) if hh > 0 else 0.0 for x, y, hh in zip(tx1s, ty1s, heights, strict=True)],
+            dtype=np.float64,
+        )
+        self.assertTrue(np.array_equal(got_iou, exp_iou))
+        # Empty coverage mask yields all zeros.
+        empty_iou = _accel.cov_iou_grid(
+            np.zeros((20, 30), dtype=bool), obs_valid, obs_car_valid, b_sum, tx1s, ty1s, heights
+        )
+        self.assertTrue(np.array_equal(empty_iou, np.zeros(len(tx1s), dtype=np.float64)))
+
+    def test_dds_simd_uniform_inset_and_downsample_parity(self):
+        rng = np.random.default_rng(1104)
+        # Include uniform blocks, exact half-to-even inset steps (delta=8), and random blocks.
+        rgba = rng.integers(0, 256, (64, 64, 4), dtype=np.uint8)
+        rgba[0:4, 0:4] = [123, 45, 200, 180]  # uniform RGB + alpha
+        rgba[0:4, 4:8] = [0, 0, 0, 0]
+        rgba[0:4, 8:12] = [255, 255, 255, 255]
+        # Half-to-even inset test block: values 10 and 18 (diff=8 -> inset=0.5) and 11 and 19.
+        rgba[4:8, 0:4, :3] = 10
+        rgba[4, 0, :3] = [18, 19, 26]
+        rgba[4:8, 0:4, 3] = 20
+        rgba[4, 0, 3] = 27
+        raw = rgba.tobytes()
+
+        d1_acc = dds.encode_dxt1(raw, 64, 64)
+        d5_acc = dds.encode_dxt5(raw, 64, 64)
+        with _no_accel():
+            d1_py = dds.encode_dxt1(raw, 64, 64)
+            d5_py = dds.encode_dxt5(raw, 64, 64)
+        self.assertEqual(d1_acc, d1_py)
+        self.assertEqual(d5_acc, d5_py)
+
+        # Downsample parity across even, odd, small, and large dimensions.
+        for w, h in ((2, 2), (3, 2), (6, 4), (15, 17), (33, 25), (64, 48)):
+            img = rng.integers(0, 256, (h, w, 4), dtype=np.uint8).tobytes()
+            got = _accel.dds_downsample_rgba(img, w, h)
+            exp = dds.downsample(img, w, h)
+            self.assertIsNotNone(got)
+            self.assertEqual(got, exp, f"downsample mismatch for {w}x{h}")
+        self.assertIsNone(_accel.dds_downsample_rgba(b"\x00" * 16, 1, 4))
+        self.assertIsNone(_accel.dds_downsample_rgba(b"\x00" * 16, 4, 1))
+
+    def test_ima_lookahead_blocks_parity(self):
+        rng = np.random.default_rng(1105)
+        # Mix smooth waves, steep step edges (triggering lookahead), and an empty sound length.
+        s1 = np.zeros(64 * 6, dtype=np.int64)
+        s1[100:140] = 28000
+        s1[140:200] = -26000
+        s1[240:300] = rng.integers(-30000, 30000, 60)
+        s2 = rng.integers(-25000, 25000, 64 * 4, dtype=np.int64)
+        lengths = [6, 0, 4]
+        x = np.concatenate([s1, s2]).reshape(-1, 64)
+        starts = rng.integers(0, 40, len(x), dtype=np.int64)
+        blocks_acc = wwise_bank._pack_blocks(x, starts)
+        blocks_py = blocks_acc.copy()
+
+        self.assertTrue(_accel.ima_lookahead_blocks(x, blocks_acc, lengths))
+        wwise_bank._lookahead_blocks(x, blocks_py, lengths)
+        self.assertTrue(np.array_equal(blocks_acc, blocks_py))
+        # Invalid start index (> 88) rejected cleanly without mutation.
+        bad = blocks_acc.copy()
+        bad[0, 2] = 99
+        self.assertFalse(_accel.ima_lookahead_blocks(x, bad, lengths))
+
+        # Verify sound_sweep_loop with xf_grid=None and NaN bank_rpm non-mutation guard.
+        rpm = np.linspace(900.0, 8000.0, 500)
+        grid = np.linspace(1000.0, 7500.0, 12)
+        vol_grid = np.linspace(0.4, 1.1, 12)
+        step_grid = np.linspace(0.5, 1.7, 12)
+        src = np.cos(np.linspace(0.0, 15.0, 256))
+        out_a = np.zeros(len(rpm), dtype=np.float64)
+        self.assertTrue(_accel.sound_sweep_loop(rpm, grid, None, vol_grid, step_grid, src, out_a))
+        cum = np.cumsum(np.interp(rpm, grid, step_grid))
+        pos = np.fmod(cum, len(src))
+        i0 = pos.astype(np.int64)
+        frac = pos - i0
+        i1 = np.where(i0 + 1 == len(src), 0, i0 + 1)
+        out_p = np.interp(rpm, grid, vol_grid) * (src[i0] * (1.0 - frac) + src[i1] * frac)
+        self.assertTrue(np.array_equal(out_a, out_p))
+        bad_rpm = rpm.copy()
+        bad_rpm[-1] = np.nan
+        guard = np.full(len(rpm), 7.0, dtype=np.float64)
+        self.assertFalse(_accel.sound_sweep_loop(bad_rpm, grid, None, vol_grid, step_grid, src, guard))
+        self.assertTrue(np.array_equal(guard, np.full(len(rpm), 7.0, dtype=np.float64)))
+
+    def test_xds_untile_parity(self):
+        import struct
+
+        from dsfforza.formats import xds
+
+        rng = np.random.default_rng(1106)
+        for fmt, (_, bsize) in sorted(xds.FORMATS.items()):
+            for w, h in ((4, 4), (8, 8), (10, 6), (16, 12), (64, 32), (132, 76)):
+                bw, bh = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
+                aw, ah = (bw + 31) & ~31, (bh + 31) & ~31
+                payload = rng.integers(0, 256, aw * ah * bsize, dtype=np.uint8).tobytes()
+                hdr = bytearray(xds.HEADER_SIZE)
+                dword1 = fmt & 0x3F
+                dword2 = ((w - 1) & 0x1FFF) | (((h - 1) & 0x1FFF) << 13)
+                struct.pack_into(">II", hdr, 0x1C + 4, dword1, dword2)
+                exp_blocks, exp_w, exp_h, _ = xds.untile(bytes(hdr) + payload)
+                self.assertEqual((exp_w, exp_h), (w, h))
+                got_blocks = _accel.xds_untile(payload, bw, bh, bsize)
+                self.assertEqual(got_blocks, exp_blocks, f"xds_untile mismatch fmt={fmt} {w}x{h}")
+        # Truncated payload parity
+        short_pay = rng.integers(0, 256, 70, dtype=np.uint8).tobytes()
+        hdr = bytearray(xds.HEADER_SIZE)
+        struct.pack_into(">II", hdr, 0x1C + 4, 20, (31 & 0x1FFF) | ((31 & 0x1FFF) << 13))
+        exp_short, _, _, _ = xds.untile(bytes(hdr) + short_pay)
+        self.assertEqual(_accel.xds_untile(short_pay, 8, 8, 16), exp_short)
+
+    def test_exposed_ray_visibility_parity(self):
+        from dsfforza.convert.damage import exposed
+
+        rng = np.random.default_rng(1107)
+        n_tris = 45
+        centers = rng.uniform(-0.8, 0.8, (n_tris, 3))
+        tris = centers[:, None, :] + rng.uniform(-0.15, 0.15, (n_tris, 3, 3))
+        n_occ = 120
+        occ_c = rng.uniform(-1.0, 1.0, (n_occ, 3))
+        occ_c[:, 1] += 0.35
+        occ_tris = occ_c[:, None, :] + rng.uniform(-0.22, 0.22, (n_occ, 3, 3))
+        occ_zid = rng.integers(-1, 4, n_occ, dtype=np.int8)
+        dirs = np.stack(exposed._ray_directions(), axis=0)
+
+        got_miss, got_panel = _accel.exposed_ray_visibility(
+            tris, occ_tris, occ_zid, dirs, 4, ray_eps=exposed.RAY_EPS, ray_cell=exposed.RAY_CELL
+        )
+        ref_miss, ref_panel, origins, tri_idx, nrms = _exposed_ray_nofma_ref(tris, occ_tris, occ_zid, dirs, 4)
+        self.assertTrue(np.array_equal(got_miss, ref_miss))
+        self.assertTrue(np.array_equal(got_panel, ref_panel))
+
+        # Agreement against exposed._ray_view_step directly (allowing <= 2 ULP BLAS FMA diff).
+        py_miss = np.zeros(n_tris, dtype=np.float64)
+        py_panel = np.zeros((n_tris, 4), dtype=np.float64)
+        occ_verts = occ_tris.reshape(-1, 3)
+        for d in dirs:
+            exposed._ray_view_step(origins, tri_idx, nrms, d, occ_verts, occ_zid, py_miss, py_panel)
+        self.assertTrue(np.allclose(got_miss, py_miss, rtol=0, atol=1e-14))
+        self.assertTrue(np.allclose(got_panel, py_panel, rtol=0, atol=1e-14))
+
+        # Empty occluders sets best_miss to 1.0 and best_panel to 0.0.
+        em, ep = _accel.exposed_ray_visibility(
+            tris[:4], np.zeros((0, 3, 3), dtype=np.float64), np.zeros(0, dtype=np.int8), dirs, 4
+        )
+        self.assertTrue(np.array_equal(em, np.ones(4, dtype=np.float64)))
+        self.assertTrue(np.array_equal(ep, np.zeros((4, 4), dtype=np.float64)))
+
+    def test_zbuffer_fragments_parity(self):
+        from dsfforza.convert import dsf_materials
+
+        rng = np.random.default_rng(1108)
+        x0, y0 = -0.2, -0.2
+        step_x, step_y = 0.01, 0.01
+        w, h = 48, 40
+        pos = rng.uniform(-0.25, 0.35, (60, 3, 3))
+        # Include shared-edge triangles on exact grid centers and triangles straddling x < 0 (gx = -0.5 -> ix = 0).
+        pos[0] = [[x0 - 0.012, y0 - 0.012, 0.5], [x0 + 0.05, y0 - 0.012, 0.6], [x0 - 0.012, y0 + 0.05, 0.7]]
+        pos[1] = [[x0 + 0.105, y0 + 0.105, 0.3], [x0 + 0.205, y0 + 0.105, 0.4], [x0 + 0.105, y0 + 0.205, 0.5]]
+        pos[2] = [[x0 + 0.205, y0 + 0.105, 0.4], [x0 + 0.205, y0 + 0.205, 0.6], [x0 + 0.105, y0 + 0.205, 0.5]]
+        uvs = rng.uniform(0.0, 1.0, (60, 3, 2))
+
+        for cull_sign in (-1, 0, 1):
+            got = _accel.zbuffer_fragments(pos, uvs, x0, y0, w, h, cull_sign=cull_sign, step_x=step_x, step_y=step_y)
+            exp = dsf_materials._zbuffer_fragments(
+                pos, uvs, x0, y0, w, h, cull_sign=cull_sign, step_x=step_x, step_y=step_y
+            )
+            self.assertIsNotNone(got)
+            for a, b in zip(got, exp, strict=True):
+                self.assertTrue(np.array_equal(a, b), f"zbuffer_fragments mismatch cull_sign={cull_sign}")
+
+        # Non-finite input returns None cleanly so Python raises ValueError.
+        bad_pos = pos[:2].copy()
+        bad_pos[0, 1, 0] = np.nan
+        self.assertIsNone(_accel.zbuffer_fragments(bad_pos, uvs[:2], x0, y0, w, h, step_x=step_x, step_y=step_y))
+
+    def test_refine_box_and_cov_iou_simd_parity(self):
+        from dsfforza.game import gui_assets as ga
+
+        rng = np.random.default_rng(1201)
+        cov = np.zeros((94, 140), dtype=bool)
+        cov[18:76, 15:125] = True
+        cov[18:35, 15:40] = False  # sloped hood cutout
+        cov[55:76, 30:48] = False  # wheel arch cutout
+
+        obs_valid = rng.random((256, 512)) > 0.1
+        obs_car = np.zeros((256, 512), dtype=bool)
+        obs_car[75:205, 130:410] = True
+        obs_car_valid = obs_car & obs_valid
+        b_sum = int(obs_car_valid.sum())
+
+        for box, sxy, sh, iters in (
+            ((405, 208, 126), 4, 4, 8),
+            ((415, 200, 134), 2, 2, 6),
+            ((410, 205, 81), 1, 4, 6),  # clamps at ch=80
+            ((410, 205, 254), 1, 4, 6),  # clamps at ch=255
+            ((410, 205, 260), 1, 2, 4),  # fallback slot h > 255
+            ((10, 10, 90), 2, 2, 4),  # partial off-screen clip
+        ):
+            ref = ga._refine_box(cov, box, obs_car, obs_valid, sxy, sh, iters, obs_car_valid=obs_car_valid, b_sum=b_sum)
+            got = _accel.refine_box(cov, box, obs_valid, obs_car_valid, b_sum, sxy, sh, iters)
+            self.assertIsNotNone(got)
+            self.assertEqual(got[:3], ref[:3])
+            self.assertEqual(got[3], ref[3])
+
+        # Empty coverage mask returns initial box and 0.0.
+        empty_cov = np.zeros((32, 48), dtype=bool)
+        self.assertEqual(
+            _accel.refine_box(empty_cov, (200, 150, 100), obs_valid, obs_car_valid, b_sum, 2, 2, 4),
+            ga._refine_box(
+                empty_cov, (200, 150, 100), obs_car, obs_valid, 2, 2, 4, obs_car_valid=obs_car_valid, b_sum=b_sum
+            ),
+        )
+
+        # Non-0/1 uint8 masks & alternating heights exercise SSE2 != 0 handling and per-height cache.
+        v_u8 = obs_valid.astype(np.uint8) * 173
+        cv_u8 = obs_car_valid.astype(np.uint8) * 255
+        cands = [(tx, 205, h) for tx in (406, 410, 414) for h in (110, 126, 142, 260)]
+        scorer = ga._cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
+        ref_scores = np.array([scorer(*c) for c in cands], dtype=np.float64)
+        got_scores = _accel.cov_iou_grid(
+            cov.astype(np.uint8) * 7,
+            v_u8,
+            cv_u8,
+            b_sum,
+            np.array([c[0] for c in cands], dtype=np.int32),
+            np.array([c[1] for c in cands], dtype=np.int32),
+            np.array([c[2] for c in cands], dtype=np.int32),
+        )
+        self.assertIsNotNone(got_scores)
+        np.testing.assert_array_equal(got_scores, ref_scores)
+
+    def test_body_sky_mt_parity(self):
+        from dsfforza.convert.forza2dsf import vertices as f2v
+
+        rng = np.random.default_rng(1202)
+        tc = rng.uniform(-1.5, 1.5, (400, 1, 3))
+        tris = np.ascontiguousarray(tc + rng.uniform(-0.18, 0.18, (400, 3, 3)), dtype=np.float64)
+        # Add sliver and tiny triangles to stress tight LeafQuad tolerances.
+        sliver = np.array([[[0.0, 0.5, 0.0], [0.2, 0.5, 0.0], [0.1, 0.5 + 1e-4, 1e-4]]], dtype=np.float64)
+        tris = np.ascontiguousarray(np.concatenate((tris, sliver), axis=0))
+
+        n_pts = 1200  # > 512 so multi-threaded path activates
+        pts = np.ascontiguousarray(rng.uniform(-1.5, 1.5, (n_pts, 3)), dtype=np.float64)
+        nrm = rng.normal(size=(n_pts, 3))
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        nrm[0] = [0.0, 0.0, 0.0]
+        pts[1, 0] = np.nan
+        hemi = f2v._body_hemisphere(16)
+
+        ref = f2v._body_sky_py(pts, nrm, tris, hemi, 1e-4)
+        with _accel.body_sky_bvh_create(tris) as bvh:
+            self.assertIsNotNone(bvh)
+            s1 = bvh.query(pts, nrm, hemi, 1e-4, threads=1)
+            s2 = bvh.query(pts, nrm, hemi, 1e-4, threads=2)
+            s4 = bvh.query(pts, nrm, hemi, 1e-4, threads=4)
+            s8 = bvh.query(pts, nrm, hemi, 1e-4, threads=8)
+            self.assertIsNotNone(s1)
+            np.testing.assert_array_equal(s1, ref)
+            np.testing.assert_array_equal(s2, ref)
+            np.testing.assert_array_equal(s4, ref)
+            np.testing.assert_array_equal(s8, ref)
+        s_mt = _accel.body_sky(pts, nrm, tris, hemi, 1e-4, threads=4)
+        self.assertIsNotNone(s_mt)
+        np.testing.assert_array_equal(s_mt, ref)
+
+    def test_dash_quad_layer_box_and_tjunction_parity(self):
+        from dsfforza.convert import dash_scene as ds
+        from dsfforza.convert import digital_dash as dd
+
+        rng = np.random.default_rng(1203)
+        cv = ds.Canvas(320, 2)
+        img = rng.random((48, 64, 4), dtype=np.float32)
+        img[:8, :, 3] = 0.0  # transparent margins to test tight alpha crop
+        img[:, -6:, 3] = 0.0
+        img_xf = ("tex", img, (0.067, -0.04, 1.8, 1.4))
+
+        cases = [
+            # Axis-aligned textured (op_a == 1.0 and < 1.0, plain & xform)
+            (80, 260, 60, 200, np.array([[1.4, 0.0], [0.0, 0.9]]), (10.0, -5.0), (0.9, 0.5, 0.2, 1.0), 1.0, img),
+            (80, 260, 60, 200, np.array([[1.4, 0.0], [0.0, 0.9]]), (10.0, -5.0), (0.9, 0.5, 0.2, 0.8), 0.75, img_xf),
+            # Axis-aligned untextured
+            (80, 260, 60, 200, np.array([[1.2, 0.0], [0.0, 0.7]]), (0.0, 0.0), (0.4, 0.8, 1.0, 0.6), 0.9, None),
+            # Axis-aligned zero alpha & empty
+            (80, 260, 60, 200, np.array([[1.2, 0.0], [0.0, 0.7]]), (0.0, 0.0), (0.4, 0.8, 1.0, 0.0), 1.0, img),
+            (0, 10, 0, 10, np.array([[1.0, 0.0], [0.0, 1.0]]), (999.0, 999.0), (1.0, 1.0, 1.0, 1.0), 1.0, img),
+            # Rotated textured (plain & xform) and untextured
+            (60, 320, 40, 260, np.array([[1.2, -0.35], [0.55, 0.9]]), (5.0, -10.0), (1.0, 0.7, 0.3, 0.9), 0.8, img),
+            (60, 320, 40, 260, np.array([[0.15, -1.8], [1.6, 0.2]]), (-4.0, 8.0), (0.8, 0.9, 0.4, 1.0), 1.0, img_xf),
+            (60, 320, 40, 260, np.array([[0.8, 0.4], [-0.4, 0.8]]), (0.0, 0.0), (0.2, 0.6, 0.9, 0.5), 0.7, None),
+        ]
+        for x0, x1, y0, y1, mat, t, col, op, tex in cases:
+            ref = cv._quad_layer_box(x0, x1, y0, y1, mat, t, col, op, tex)
+            got = _accel.dash_quad_layer_box(x0, x1, y0, y1, mat, t, cv.ox, cv.oy, cv.scale, col, op, tex)
+            self.assertIsNotNone(got)
+            self.assertEqual(len(got), len(ref))
+            if ref[0] == "empty":
+                self.assertEqual(got, ("empty",))
+            else:
+                self.assertEqual(got[0], ref[0])
+                self.assertEqual(got[1], ref[1])
+                np.testing.assert_array_equal(got[2], ref[2])
+                np.testing.assert_array_equal(got[3], ref[3])
+
+        # Batch T-junction hits vs _edge_tjunction_hits (horizontal, vertical, diagonal, duplicates, degenerate).
+        pts = [(float(x), float(y)) for x, y in rng.uniform(0.0, 20.0, (120, 2))]
+        # Inject exact collinear interior points on horizontal, vertical, and diagonal edges + tie points.
+        pts.extend([(5.0, 2.0), (10.0, 2.0), (10.0, 2.0), (2.0, 5.0), (2.0, 9.0), (4.0, 4.0), (6.0, 6.0)])
+        ix = sorted(((x, y, i) for i, (x, y) in enumerate(pts)), key=lambda it: it[0])
+        xs, ys, oid = [it[0] for it in ix], [it[1] for it in ix], [it[2] for it in ix]
+        iy = sorted(((y, x, i) for i, (x, y) in enumerate(pts)), key=lambda it: it[0])
+        yidx = ([it[0] for it in iy], [it[1] for it in iy], [it[2] for it in iy])
+        edges = [
+            (0.0, 2.0, 15.0, 2.0),
+            (2.0, 0.0, 2.0, 15.0),
+            (0.0, 0.0, 10.0, 10.0),
+            (5.0, 5.0, 5.0, 5.0),  # degenerate
+            *[(pts[i][0], pts[i][1], pts[(i + 7) % len(pts)][0], pts[(i + 7) % len(pts)][1]) for i in range(60)],
+        ]
+        for use_y in (True, False):
+            got_tj = _accel.dash_tjunction_hits(
+                np.array(edges, dtype=np.float64),
+                np.array(xs, dtype=np.float64),
+                np.array(ys, dtype=np.float64),
+                np.array(oid, dtype=np.int32),
+                (
+                    np.array(yidx[0], dtype=np.float64),
+                    np.array(yidx[1], dtype=np.float64),
+                    np.array(yidx[2], dtype=np.int32),
+                )
+                if use_y
+                else None,
+            )
+            self.assertIsNotNone(got_tj)
+            offs, hx, hy = got_tj
+            for ei, (ax, ay, bx, by) in enumerate(edges):
+                ref_h = dd._edge_tjunction_hits(ax, ay, bx, by, xs, ys, oid, yidx if use_y else None)
+                got_h = list(
+                    zip(hx[offs[ei] : offs[ei + 1]].tolist(), hy[offs[ei] : offs[ei + 1]].tolist(), strict=True)
+                )
+                self.assertEqual(got_h, ref_h)
+
+    def test_uv1_lookup_handle_and_damage_votes_handle_parity(self):
+        from dsfforza.convert.damage import core as dcore
+
+        rng = np.random.default_rng(1204)
+        for n_tris in (80, 600):  # exercises both n_pts <= 256 direct and > 256 grid+dense paths
+            centers = rng.uniform(-1.0, 1.0, (n_tris, 3))
+            tri = centers[:, None, :] + rng.uniform(-0.07, 0.07, (n_tris, 3, 3))
+            corners = np.ascontiguousarray(tri.reshape(n_tris, 9), dtype=np.float64)
+            edges = np.ascontiguousarray(np.hstack((tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])), dtype=np.float64)
+            tnrm = rng.normal(size=(n_tris, 3))
+            tnrm /= np.linalg.norm(tnrm, axis=1, keepdims=True)
+            tnrm = np.ascontiguousarray(tnrm, dtype=np.float64)
+            tuvs = np.ascontiguousarray(rng.uniform(0.0, 1.0, (n_tris, 6)), dtype=np.float64)
+            tri_pack = (corners, edges, tnrm, tuvs)
+
+            grid = dcore.Grid([tuple(row) for row in centers.tolist()], list(range(n_tris)), 0.15)
+            _, _, _, _, pts_arr, _, accel_meta = grid._ensure_arrays()
+            vals = np.array(grid.values, dtype=np.int64)
+
+            n_q = 120
+            q_pts = np.ascontiguousarray(rng.uniform(-1.1, 1.1, (n_q, 3)), dtype=np.float64)
+            has_nrm = rng.random(n_q) > 0.25
+            nrm_pts = rng.normal(size=(n_q, 3))
+            nrm_pts /= np.linalg.norm(nrm_pts, axis=1, keepdims=True)
+            nrm_pts = np.ascontiguousarray(nrm_pts, dtype=np.float64)
+
+            with _accel.grid_create(pts_arr, accel_meta, 0.15) as gh:
+                self.assertIsNotNone(gh)
+                got = _accel.uv1_lookup_handle(gh, vals, tri_pack, q_pts, has_nrm, nrm_pts, 16, 1e-9, 0.08)
+                self.assertIsNotNone(got)
+                gu, gv, gtri, gbad = got
+
+                _, n_idx, lens = grid.nearest_arrays([tuple(r) for r in q_pts.tolist()], 16)
+                ref = _accel.uv1_lookup(tri_pack, q_pts, has_nrm, nrm_pts, vals[n_idx], lens, 0.08)
+                self.assertIsNotNone(ref)
+                ru, rv, rtri, rbad = ref
+                ok = ~gbad
+                np.testing.assert_array_equal(gtri[ok], rtri[ok])
+                np.testing.assert_array_equal(gu[ok], ru[ok])
+                np.testing.assert_array_equal(gv[ok], rv[ok])
+                self.assertFalse(rbad[ok].any())
+
+        # Persistent DamageVotesHandle parity against stateless damage_votes across multiple queries and reach modes.
+        n_vt = 800
+        v_tri = rng.uniform(-1.0, 1.0, (n_vt, 1, 3)) + rng.uniform(-0.08, 0.08, (n_vt, 3, 3))
+        v_corners = np.ascontiguousarray(v_tri.reshape(n_vt, 9), dtype=np.float64)
+        v_edges = np.ascontiguousarray(
+            np.hstack((v_tri[:, 1] - v_tri[:, 0], v_tri[:, 2] - v_tri[:, 0])), dtype=np.float64
+        )
+        v_nrm = rng.normal(size=(n_vt, 3))
+        v_nrm /= np.linalg.norm(v_nrm, axis=1, keepdims=True)
+        v_nrm = np.ascontiguousarray(v_nrm, dtype=np.float64)
+        v_lo = np.ascontiguousarray(np.floor(v_tri.min(axis=1) / 0.1).astype(np.int64))
+        v_hi = np.ascontiguousarray(np.floor(v_tri.max(axis=1) / 0.1).astype(np.int64))
+        v_rank = np.arange(n_vt, dtype=np.int32)
+        v_pid = rng.integers(0, 6, size=n_vt, dtype=np.int32)
+        v_pack = (v_corners, v_edges, v_nrm, v_lo, v_hi, v_rank, v_pid)
+
+        q_v = np.ascontiguousarray(rng.uniform(-1.0, 1.0, (250, 3)), dtype=np.float64)
+        h_v = rng.random(250) > 0.2
+        n_v = rng.normal(size=(250, 3))
+        n_v /= np.linalg.norm(n_v, axis=1, keepdims=True)
+        n_v = np.ascontiguousarray(n_v, dtype=np.float64)
+
+        with _accel.damage_votes_create(v_pack) as vh:
+            self.assertIsNotNone(vh)
+            for reach in (None, 0.15):
+                ref_p, ref_s = _accel.damage_votes(v_pack, q_v, h_v, n_v, 0.1, 0.08, reach)
+                got_p, got_s = vh.query(q_v, h_v, n_v, 0.1, 0.08, reach)
+                np.testing.assert_array_equal(got_p, ref_p)
+                np.testing.assert_array_equal(got_s, ref_s)
+
+    def test_exposed_smooth_labels_parity(self):
+        from dsfforza.convert.damage import exposed as dexp
+
+        corners = []
+        labels = []
+        areas = []
+        for y in range(20):
+            for x in range(20):
+                c00, c10, c01, c11 = (x, y, 0), (x + 1, y, 0), (x, y + 1, 0), (x + 1, y + 1, 0)
+                corners.append((c00, c10, c11))
+                corners.append((c00, c11, c01))
+                lbl = 0 if x < 10 else 1
+                if (x, y) in ((3, 3), (4, 3), (15, 12)):
+                    lbl = 2  # small island
+                elif (x, y) == (12, 5):
+                    lbl = 3  # single-cell island with equal-weight ties
+                labels.extend([lbl, lbl])
+                areas.extend([0.01, 0.01])
+        # Add disconnected triangle, degenerate edge triangle, and 5-way non-manifold edge.
+        corners.append(((99, 99, 0), (100, 99, 0), (99, 100, 0)))
+        labels.append(4)
+        areas.append(0.005)
+        corners.append(((50, 50, 0), (50, 50, 0), (51, 50, 0)))
+        labels.append(5)
+        areas.append(0.005)
+        for k in range(5):
+            corners.append(((70, 70, 0), (71, 70, 0), (70, 71, k + 1)))
+            labels.append(k % 2)
+            areas.append(0.005)
+
+        lbl_arr = np.array(labels, dtype=np.int32)
+        area_arr = np.array(areas, dtype=np.float64)
+        cor_arr = np.array(corners, dtype=np.int64)
+        for passes in (0, 1, 2, 3):
+            ref_lbl, ref_m = dexp.smooth_labels(labels, areas, corners, passes=passes)
+            got = _accel.exposed_smooth_labels(lbl_arr, area_arr, cor_arr, passes=passes)
+            self.assertIsNotNone(got)
+            got_lbl, got_m = got
+            self.assertEqual(got_m, ref_m)
+            self.assertEqual(got_lbl.tolist(), ref_lbl)
+
+    def test_encode_vertices_parity(self):
+        from dsfforza.convert.forza2dsf import vertices as f2v
+
+        rng = np.random.default_rng(1205)
+        n = 512
+        pos = np.ascontiguousarray(rng.uniform(-9.0, 9.0, (n, 3)), dtype=np.float64)
+        uv0 = np.ascontiguousarray(rng.uniform(-2.0, 2.0, (n, 2)), dtype=np.float64)
+        uv1 = np.ascontiguousarray(rng.uniform(-2.0, 2.0, (n, 2)), dtype=np.float64)
+        nrm = np.ascontiguousarray(rng.normal(size=(n, 3)), dtype=np.float64)
+        s9 = rng.integers(0, 256, size=(n, 4), dtype=np.uint8)
+        sky = np.ascontiguousarray(rng.uniform(-0.2, 1.2, n), dtype=np.float64)
+
+        # Edge cases: zero normal, poles, clamp extremes, float16 subnormals/midpoints/overflows/-0.0/Inf.
+        nrm[0] = [0.0, 0.0, 0.0]
+        nrm[1] = [0.0, 1.0, 0.0]
+        nrm[2] = [0.0, -1.0, 0.0]
+        nrm[3] = [-1.0, 0.0, -1e-12]
+        pos[4] = [-20.0, 20.0, 0.0]
+        sky[4] = -0.5
+        sky[5] = 2.0
+        f16_edges = [
+            0.0,
+            -0.0,
+            2.0**-25,  # exact half of smallest subnormal -> rounds to 0 (even)
+            2.0**-25 + 2.0**-40,  # slightly above -> rounds to smallest subnormal 2^-24
+            2.0**-24,
+            2.0**-15,
+            2.0**-14 - 2.0**-25,  # rounds up to smallest normal 2^-14
+            1.0 + 2.0**-11,  # exact tie -> rounds to even (1.0)
+            1.0 + 2.0**-11 + 2.0**-35,  # > midpoint -> rounds up (double-rounding trap if via f32!)
+            1.0 + 3.0 * 2.0**-11,  # exact tie with odd LSB -> rounds up
+            65519.0,  # largest finite f16
+            65520.0,  # overflows to +Inf
+            -65520.0,  # overflows to -Inf
+            float("inf"),
+            float("-inf"),
+        ]
+        for idx_e, val in enumerate(f16_edges):
+            uv0[idx_e, 0] = val
+            uv0[idx_e, 1] = -val
+            uv1[idx_e, 0] = val * 0.5
+            pos[10 + idx_e, 0] = val if abs(val) < 1e4 else 1.5
+
+        for stride in (32, 28, 20):
+            ref = f2v.encode_vertices_batch(stride, pos, uv0, uv1 if stride == 32 else None, nrm, s9, sky)
+            got = _accel.encode_vertices(stride, pos, uv0, uv1 if stride == 32 else None, nrm, s9, sky)
+            self.assertIsNotNone(got)
+            self.assertEqual(got, ref)
+            # Also verify bytes and list[bytes] s9 input formats.
+            s9_bytes = s9.tobytes()
+            self.assertEqual(
+                _accel.encode_vertices(
+                    stride, pos[:16], uv0[:16], uv1[:16] if stride == 32 else None, nrm[:16], s9_bytes[:64], sky[:16]
+                ),
+                f2v.encode_vertices_batch(
+                    stride, pos[:16], uv0[:16], uv1[:16] if stride == 32 else None, nrm[:16], s9_bytes[:64], sky[:16]
+                ),
+            )
+            s9_list = [bytes(row) for row in s9[:16]]
+            self.assertEqual(
+                _accel.encode_vertices(
+                    stride, pos[:16], uv0[:16], uv1[:16] if stride == 32 else None, nrm[:16], s9_list, sky[:16]
+                ),
+                f2v.encode_vertices_batch(
+                    stride, pos[:16], uv0[:16], uv1[:16] if stride == 32 else None, nrm[:16], s9_list, sky[:16]
+                ),
+            )
+
+        # Non-finite inputs (including signaling NaN 0x7ff0000000000001) fall back cleanly so
+        # encode_vertices_batch preserves exact NumPy bit patterns without UB.
+        import struct
+
+        snan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
+        uv0_snan = uv0[:4].copy()
+        uv0_snan[0, 0] = snan
+        self.assertIsNone(_accel.encode_vertices(32, pos[:4], uv0_snan, uv1[:4], nrm[:4], s9[:4], sky[:4]))
+        with _no_accel():
+            ref_snan = f2v.encode_vertices_batch(32, pos[:4], uv0_snan, uv1[:4], nrm[:4], s9[:4], sky[:4])
+        got_snan = f2v.encode_vertices_batch(32, pos[:4], uv0_snan, uv1[:4], nrm[:4], s9[:4], sky[:4])
+        self.assertEqual(got_snan, ref_snan)
+
+        for field_idx in range(3):
+            bad_pos = pos[:4].copy()
+            bad_pos[0, field_idx] = float("nan")
+            self.assertIsNone(_accel.encode_vertices(32, bad_pos, uv0[:4], uv1[:4], nrm[:4], s9[:4], sky[:4]))
+        bad_sky = sky[:4].copy()
+        bad_sky[0] = float("nan")
+        self.assertIsNone(_accel.encode_vertices(32, pos[:4], uv0[:4], uv1[:4], nrm[:4], s9[:4], bad_sky))
+        bad_nrm = nrm[:4].copy()
+        bad_nrm[0, 0] = float("inf")
+        self.assertIsNone(_accel.encode_vertices(32, pos[:4], uv0[:4], uv1[:4], bad_nrm, s9[:4], sky[:4]))
+
+    def test_native_handle_malformed_inputs_rejected(self):
+        # grid_create rejects out-of-range corder and cell ranges without OOB reads.
+        pts = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+        ck = np.array([[0, 0, 0]], dtype=np.int64)
+        co = np.array([0], dtype=np.int64)
+        cs = np.array([0], dtype=np.int64)
+        cc = np.array([1], dtype=np.int64)
+        bad_ord = np.array([1], dtype=np.int64)
+        self.assertIsNone(_accel.grid_create(pts, ((0, 0, 0), (1, 1, 1), ck, co, cs, cc, bad_ord), 1.0))
+        neg_ord = np.array([-1], dtype=np.int64)
+        self.assertIsNone(_accel.grid_create(pts, ((0, 0, 0), (1, 1, 1), ck, co, cs, cc, neg_ord), 1.0))
+        bad_cc = np.array([2], dtype=np.int64)
+        self.assertIsNone(_accel.grid_create(pts, ((0, 0, 0), (1, 1, 1), ck, co, cs, bad_cc, np.array([0])), 1.0))
+
+        # damage_votes_create normalizes dtypes safely and rejects shape mismatches.
+        corners_f32 = np.zeros((2, 9), dtype=np.float32)
+        edges_f32 = np.zeros((2, 6), dtype=np.float32)
+        tnormals_f32 = np.zeros((2, 3), dtype=np.float32)
+        lo_i32 = np.zeros((2, 3), dtype=np.int32)
+        hi_i32 = np.zeros((2, 3), dtype=np.int32)
+        rank_i64 = np.zeros((2,), dtype=np.int64)
+        pair_i64 = np.zeros((2,), dtype=np.int64)
+        h = _accel.damage_votes_create((corners_f32, edges_f32, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
+        self.assertIsNotNone(h)
+        h.close()
+        # Mismatched companion lengths / wrong shapes must return None safely.
+        bad_edges = np.zeros((1, 6), dtype=np.float64)
+        self.assertIsNone(
+            _accel.damage_votes_create((corners_f32, bad_edges, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
+        )
+        bad_corners = np.zeros((2, 5), dtype=np.float64)
+        self.assertIsNone(
+            _accel.damage_votes_create((bad_corners, edges_f32, tnormals_f32, lo_i32, hi_i32, rank_i64, pair_i64))
+        )
 
 
 class AccelLoaderTest(unittest.TestCase):

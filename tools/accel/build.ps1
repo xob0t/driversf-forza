@@ -29,10 +29,11 @@ if (-not (Test-Path -LiteralPath $VcVars)) {
 New-Item -ItemType Directory -Force -Path $out, $obj | Out-Null
 
 $sources = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + $_.FullName + '"' }
-$opt = if ($DebugBuild) { '/Od /Zi' } else { '/O2 /Oi /Ot /fp:precise' }
+$opt = if ($DebugBuild) { '/Od /Zi' } else { '/O2 /Oi /Ot /GL /Gw /fp:precise' }
+$linkOpt = if ($DebugBuild) { '' } else { '/LTCG /OPT:REF /OPT:ICF' }
 $cl = "cl /nologo /c /std:c++17 /EHsc- /GR- /MT /W3 /Brepro $opt /DWIN32 /DNDEBUG /Fo`"$obj\\`" " + ($sources -join ' ')
 $objs = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + (Join-Path $obj ($_.BaseName + '.obj')) + '"' }
-$link = "link /nologo /DLL /Brepro /MACHINE:X64 /INCREMENTAL:NO /OUT:`"$out\dsff_accel.dll`" /DEBUG:NONE " + ($objs -join ' ')
+$link = "link /nologo /DLL /Brepro /MACHINE:X64 /INCREMENTAL:NO $linkOpt /OUT:`"$out\dsff_accel.dll`" /DEBUG:NONE " + ($objs -join ' ')
 $cmd = "`"$VcVars`" >nul 2>nul && $cl && $link"
 
 $self = [Diagnostics.Process]::GetCurrentProcess()

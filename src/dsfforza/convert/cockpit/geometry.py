@@ -287,31 +287,36 @@ def _sample_subsection_rgb(
         w, h, rgba = atlases.get(m.family)
     except (FileNotFoundError, KeyError, ValueError):
         return None
+    import numpy as np
+
     pool = section.vertices_for(sub)
-    tris = sub.triangles()
-    if not tris:
+    t_arr = carbin.sub_tri_array(sub)
+    if not len(t_arr):
         return None
-    wrap = m.kind == "tiling"
-    acc = [0, 0, 0]
-    n = 0
-    for tri in tris:
-        uvs = [m.uv(pool[i].uv0) for i in tri]
-        centre = (sum(u for u, _ in uvs) / 3.0, sum(v for _, v in uvs) / 3.0)
-        for u, v in (*uvs, centre):
-            if not (math.isfinite(u) and math.isfinite(v)):
-                continue
-            cu = (u % 1.0) if wrap else min(1.0, max(0.0, u))
-            cv = (v % 1.0) if wrap else min(1.0, max(0.0, v))
-            x = min(w - 1, max(0, int(cu * w)))
-            y = min(h - 1, max(0, int(cv * h)))
-            o = (y * w + x) * 4
-            acc[0] += rgba[o]
-            acc[1] += rgba[o + 1]
-            acc[2] += rgba[o + 2]
-            n += 1
-    if not n:
+    uv = m.uv_array(carbin.pool_arrays(pool)[2])[t_arr]  # (T, 3, 2)
+    centre = (uv[:, 0, :] + uv[:, 1, :] + uv[:, 2, :]) / 3.0
+    pts_uv = np.concatenate((uv.reshape(-1, 2), centre), axis=0)
+    finite = np.isfinite(pts_uv[:, 0]) & np.isfinite(pts_uv[:, 1])
+    if not finite.any():
         return None
-    return (acc[0] / n, acc[1] / n, acc[2] / n)
+    u = pts_uv[finite, 0]
+    v = pts_uv[finite, 1]
+    if m.kind == "tiling":
+        cu = np.mod(u, 1.0)
+        cv = np.mod(v, 1.0)
+    else:
+        cu = np.minimum(1.0, np.maximum(0.0, u))
+        cv = np.minimum(1.0, np.maximum(0.0, v))
+    xs = np.clip((cu * w).astype(np.int64), 0, w - 1)
+    ys = np.clip((cv * h).astype(np.int64), 0, h - 1)
+    px = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
+    sampled = px[ys, xs, :3]
+    n = len(sampled)
+    return (
+        int(sampled[:, 0].sum(dtype=np.int64)) / n,
+        int(sampled[:, 1].sum(dtype=np.int64)) / n,
+        int(sampled[:, 2].sum(dtype=np.int64)) / n,
+    )
 
 
 def _scale_srgb_rgb(rgb: tuple[float, float, float], scales: tuple[float, float, float]) -> tuple[int, int, int, int]:
@@ -558,9 +563,11 @@ def section_points(section: carbin.Section, materials: set[str] | None = None) -
     for sub in section.subsections:
         if materials is not None and sub.material not in materials:
             continue
-        pool = section.vertices_for(sub)
-        for tri in sub.triangles():
-            pts.extend(pool[i].position for i in tri)
+        t_arr = carbin.sub_tri_array(sub)
+        if not len(t_arr):
+            continue
+        pos = carbin.pool_arrays(section.vertices_for(sub))[0][t_arr.ravel()]
+        pts.extend(zip(pos[:, 0].tolist(), pos[:, 1].tolist(), pos[:, 2].tolist(), strict=True))
     return pts
 
 

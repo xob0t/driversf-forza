@@ -180,7 +180,9 @@ def scan_disc_zips(image: XIso, game: str, where: str) -> list[Source]:
         name = parts[2][:-4]
         with zipfile.ZipFile(image.open(entry)) as archive:
             files = archive.namelist()
-        sources.append(Source(game, where, entry.path, entry.size, len(files), classify(name, files)))
+        src = Source(game, where, entry.path, entry.size, len(files), classify(name, files))
+        src._file_names = frozenset(n.replace("\\", "/").lower() for n in files if not n.endswith("/"))
+        sources.append(src)
     return sources
 
 
@@ -216,17 +218,17 @@ def package_sources(package: Stfs, game: str, where: str, path: str) -> list[Sou
                     groups[p[2]].append(info)
         for name, infos in groups.items():
             files = ["/".join(i.filename.split("/")[3:]) for i in infos]
-            sources.append(
-                Source(
-                    game,
-                    where,
-                    f"{inner.path}::media/cars/{name}/",
-                    sum(i.compress_size for i in infos),
-                    len(infos),
-                    classify(name, files),
-                    package=path,
-                )
+            src = Source(
+                game,
+                where,
+                f"{inner.path}::media/cars/{name}/",
+                sum(i.compress_size for i in infos),
+                len(infos),
+                classify(name, files),
+                package=path,
             )
+            src._file_names = frozenset(n.replace("\\", "/").lower() for n in files if n and not n.endswith("/"))
+            sources.append(src)
     return sources
 
 
@@ -342,6 +344,9 @@ def unique_packages(packages: list[Package]) -> list[Package]:
 def source_files(source: Source) -> set[str]:
     """The files of a car source (its zip, or its folder in a pack), relative and lower case;
     only the zip directories are read."""
+    cached = getattr(source, "_file_names", None)
+    if cached is not None:
+        return set(cached)
     if source.package:
         handle, package = open_package(source)
         inner, folder = source.path.split("::", 1)
@@ -355,7 +360,9 @@ def source_files(source: Source) -> set[str]:
             names = [n.replace("\\", "/").lower() for n in archive.namelist()]
     finally:
         handle.close()
-    return {n[len(prefix) :] for n in names if n.startswith(prefix) and not n.endswith("/")}
+    found = {n[len(prefix) :] for n in names if n.startswith(prefix) and not n.endswith("/")}
+    source._file_names = frozenset(found)
+    return found
 
 
 def choose_source(
@@ -486,6 +493,24 @@ def _roster_cache_key(isos: list[Path], packages: list[Package] | None) -> str |
     return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:24]
 
 
+def _source_from_cache(raw: dict) -> Source:
+    data = dict(raw)
+    file_names = data.pop("file_names", None)
+    src = Source(**data)
+    if isinstance(file_names, list):
+        src._file_names = frozenset(str(n) for n in file_names)
+    return src
+
+
+def _source_to_cache(src: Source, *, keep_files: bool) -> dict:
+    out = dataclasses.asdict(src)
+    if keep_files:
+        file_names = getattr(src, "_file_names", None)
+        if file_names is not None:
+            out["file_names"] = sorted(file_names)
+    return out
+
+
 def _load_roster_cache(key: str) -> tuple[dict[str, Car], list[str]] | None:
     path = REPO / "out" / "cache" / "forza-roster.json"
     try:
@@ -493,7 +518,10 @@ def _load_roster_cache(key: str) -> tuple[dict[str, Car], list[str]] | None:
         entry = blob.get(key)
         if not isinstance(entry, dict):
             return None
-        cars = {k: Car(v["name"], [Source(**s) for s in v["sources"]], v.get("year")) for k, v in entry["cars"].items()}
+        cars = {
+            k: Car(v["name"], [_source_from_cache(s) for s in v["sources"]], v.get("year"))
+            for k, v in entry["cars"].items()
+        }
         return cars, list(entry["notes"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -513,7 +541,11 @@ def _save_roster_cache(key: str, cars: dict[str, Car], notes: list[str]) -> None
         blob = {}
     blob[key] = {
         "cars": {
-            k: {"name": c.name, "year": c.year, "sources": [dataclasses.asdict(s) for s in c.sources]}
+            k: {
+                "name": c.name,
+                "year": c.year,
+                "sources": [_source_to_cache(s, keep_files=len(c.sources) > 1) for s in c.sources],
+            }
             for k, c in cars.items()
         },
         "notes": notes,

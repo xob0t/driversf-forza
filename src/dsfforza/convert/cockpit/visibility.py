@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert._geom import ray_hit
 from dsfforza.convert.cockpit.geometry import CockpitFit, Wheel, _cross, _dot, _norm, _scale, _sub
@@ -75,21 +77,7 @@ def _decimate_empty_pool(section: carbin.Section) -> carbin.Section:
     return out
 
 
-def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
-    """Vertex clustering: snap LOD0 vertices to a `cell` grid per (subsection
-    material, rounded normal), keep one representative each, drop collapsed
-    triangles. Crude, but keeps UVs per material."""
-    import copy
-
-    import numpy as np
-
-    if cell <= 0:
-        return section
-    pool = section.lod0_vertices
-    if not pool:
-        return _decimate_empty_pool(section)
-    out = copy.copy(section)
-    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+def _decimate_pool_keys(pos: np.ndarray, nrm: np.ndarray, cell: float) -> np.ndarray | None:
     pos_scaled = np.rint(pos / cell)
     nrm_scaled = np.rint(nrm * 2.0)
     max_i64 = float(1 << 52)
@@ -99,14 +87,13 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
         and float(np.abs(pos_scaled).max()) <= max_i64
         and float(np.abs(nrm_scaled).max()) <= max_i64
     ):
-        return _decimate_section_scalar(section, cell)
+        return None
     qpos = pos_scaled.astype(np.int64)
     qnrm = nrm_scaled.astype(np.int64)
-    # Pack (px, py, pz, nx, ny, nz) into a single int64 when within bounds (18 bits/pos, 3 bits/nrm).
     pos_ok = bool((qpos >= -131072).all() and (qpos < 131072).all())
     nrm_ok = bool((qnrm >= -4).all() and (qnrm < 4).all())
     if pos_ok and nrm_ok:
-        pool_keys = (
+        return (
             ((qpos[:, 0] + 131072) << 45)
             | ((qpos[:, 1] + 131072) << 27)
             | ((qpos[:, 2] + 131072) << 9)
@@ -114,9 +101,26 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
             | ((qnrm[:, 1] + 4) << 3)
             | (qnrm[:, 2] + 4)
         )
-    else:
-        packed = np.ascontiguousarray(np.concatenate((qpos, qnrm), axis=1))
-        pool_keys = packed.view(np.dtype((np.void, packed.dtype.itemsize * 6))).ravel()
+    packed = np.ascontiguousarray(np.concatenate((qpos, qnrm), axis=1))
+    return packed.view(np.dtype((np.void, packed.dtype.itemsize * 6))).ravel()
+
+
+def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
+    """Vertex clustering: snap LOD0 vertices to a `cell` grid per (subsection
+    material, rounded normal), keep one representative each, drop collapsed
+    triangles. Crude, but keeps UVs per material."""
+    import copy
+
+    if cell <= 0:
+        return section
+    pool = section.lod0_vertices
+    if not pool:
+        return _decimate_empty_pool(section)
+    out = copy.copy(section)
+    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+    pool_keys = _decimate_pool_keys(pos, nrm, cell)
+    if pool_keys is None:
+        return _decimate_section_scalar(section, cell)
     chosen_parts: list[np.ndarray] = []
     subs = []
     base = 0
@@ -150,7 +154,6 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
         subs.append(s2)
     if chosen_parts:
         chosen = chosen_parts[0] if len(chosen_parts) == 1 else np.concatenate(chosen_parts)
-        new_verts = [pool[i] for i in chosen.tolist()]
         new_arrays = (
             pos[chosen],
             nrm[chosen],
@@ -158,7 +161,19 @@ def decimate_section(section: carbin.Section, cell: float) -> carbin.Section:
             uv1[chosen],
             ao[chosen] if ao is not None else None,
         )
-        out.lod0_vertices = carbin._VertexPool(new_verts, new_arrays)
+        if isinstance(pool, carbin._VertexPool) and pool._items is None:
+            extra_arr = pool._extra_arr[chosen] if pool._extra_arr is not None else None
+            quats = pool.quaternions[chosen] if pool.quaternions is not None else None
+            out.lod0_vertices = carbin._VertexPool(
+                None,
+                new_arrays,
+                extra_arr=extra_arr,
+                position_step=pool._position_step,
+                quaternions=quats,
+            )
+        else:
+            new_verts = [pool[i] for i in chosen.tolist()]
+            out.lod0_vertices = carbin._VertexPool(new_verts, new_arrays)
     else:
         out.lod0_vertices = []
     out.subsections = subs
@@ -185,18 +200,50 @@ def _ray_hit(origin, direction, tri) -> float | None:
 WINDSCREEN_RAYS = [_norm((x, y, -1.0)) for x in (-0.3, 0.0, 0.3) for y in (0.0, 0.1, 0.2)]
 
 
+def _shell_lod_tris_array(shell: list[carbin.Section], lod: int, *, skip_glass: bool) -> np.ndarray:
+    chunks = []
+    for s in shell:
+        for sub in s.subsections:
+            if sub.lod != lod:
+                continue
+            if skip_glass and fm.classify(sub.material)[0] == fm.GLASS:
+                continue
+            pool = s.vertices_for(sub)
+            if hasattr(sub, "tri_array"):
+                idx = sub.tri_array()
+                if len(idx):
+                    pos, *_ = carbin.pool_arrays(pool)
+                    chunks.append(pos[idx])
+            else:
+                ts = sub.triangles()
+                if ts:
+                    chunks.append(np.array([[pool[i].position for i in t] for t in ts], dtype=np.float64))
+    if not chunks:
+        return np.empty((0, 3, 3), dtype=np.float64)
+    return np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float64)
+
+
 def shell_blocks_view(shell: list[carbin.Section], lod: int, eye, reach: float = 2.5) -> bool:
     """Does the shell at `lod` close the windscreen (two thirds of the rays
     from the eye stopped within `reach`)? Some main carbins close the window
     openings at their coarsest LOD (FH1 Dodge Durango, Chevrolet Express:
     LOD 5 body)."""
-    tris = [
-        [s.vertices_for(sub)[i].position for i in t]
-        for s in shell
-        for sub in s.subsections
-        if sub.lod == lod and fm.classify(sub.material)[0] != fm.GLASS
-        for t in sub.triangles()
-    ]
+    from dsfforza import _accel
+
+    tri_arr = _shell_lod_tris_array(shell, lod, skip_glass=True)
+    if not len(tri_arr):
+        return False
+    bvh = _accel.body_sky_bvh_create(tri_arr)
+    if bvh is not None:
+        try:
+            origins = np.broadcast_to(np.asarray(eye, dtype=np.float64), (len(WINDSCREEN_RAYS), 3))
+            dirs = np.asarray(WINDSCREEN_RAYS, dtype=np.float64)
+            hits = bvh.ray_hits(origins, dirs, t_max=reach, two_sided=True, compensated_dot=True, inclusive_max=False)
+        finally:
+            bvh.close()
+        if hits is not None:
+            return int(hits.sum()) * 3 >= len(WINDSCREEN_RAYS) * 2
+    tris = tri_arr.tolist()
     stopped = sum(
         1 for ray in WINDSCREEN_RAYS if any((d := _ray_hit(eye, ray, tri)) is not None and d < reach for tri in tris)
     )
@@ -221,24 +268,42 @@ def shell_lids_cockpit(shell: list[carbin.Section], lod: int, eye, wheel: Wheel,
     carbins close the cockpit with a lid at their coarsest LOD (Audi R10, R15:
     a flat body panel at the height of the wheel's top), which the
     windscreen rays pass over."""
+    from dsfforza import _accel
+
     targets = wheel_targets(wheel)
-    lo = [min(p[k] for p in [eye, *targets]) for k in range(3)]
-    hi = [max(p[k] for p in [eye, *targets]) for k in range(3)]
-    tris = [
-        tri
-        for s in shell
-        for sub in s.subsections
-        if sub.lod == lod
-        for t in sub.triangles()
-        for tri in [[s.vertices_for(sub)[i].position for i in t]]
-        if all(min(p[k] for p in tri) <= hi[k] and max(p[k] for p in tri) >= lo[k] for k in range(3))
-    ]
-    stopped = 0
+    lo = np.array([min(p[k] for p in [eye, *targets]) for k in range(3)], dtype=np.float64)
+    hi = np.array([max(p[k] for p in [eye, *targets]) for k in range(3)], dtype=np.float64)
+    tri_arr = _shell_lod_tris_array(shell, lod, skip_glass=False)
+    if not len(tri_arr):
+        return 0
+    in_box = ((tri_arr.min(axis=1) <= hi) & (tri_arr.max(axis=1) >= lo)).all(axis=1)
+    tri_arr = np.ascontiguousarray(tri_arr[in_box], dtype=np.float64)
+    if not len(tri_arr):
+        return 0
+    rays_list = []
+    tmax_list = []
     for p in targets:
         d = _sub(p, eye)
         length = math.sqrt(_dot(d, d))
-        ray = _scale(d, 1 / length)
-        if any((h := _ray_hit(eye, ray, tri)) is not None and h < length - margin for tri in tris):
+        rays_list.append(_scale(d, 1 / length))
+        tmax_list.append(length - margin)
+    bvh = _accel.body_sky_bvh_create(tri_arr)
+    if bvh is not None:
+        try:
+            origins = np.broadcast_to(np.asarray(eye, dtype=np.float64), (len(targets), 3))
+            dirs = np.asarray(rays_list, dtype=np.float64)
+            tmax_arr = np.asarray(tmax_list, dtype=np.float64)
+            hits = bvh.ray_hits(
+                origins, dirs, t_max=tmax_arr, two_sided=True, compensated_dot=True, inclusive_max=False
+            )
+        finally:
+            bvh.close()
+        if hits is not None:
+            return int(hits.sum())
+    tris = tri_arr.tolist()
+    stopped = 0
+    for ray, tmax in zip(rays_list, tmax_list, strict=True):
+        if any((h := _ray_hit(eye, ray, tri)) is not None and h < tmax for tri in tris):
             stopped += 1
     return stopped
 

@@ -3,18 +3,73 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_DDS_SSE2 1
+#else
+#define DSFF_DDS_SSE2 0
+#endif
+
+namespace {
+
+// Exact RGB565 quantization LUTs: (v * 31 + 127) / 255 and (v * 63 + 127) / 255 for v in 0..255.
+struct QuantLuts {
+    uint8_t q5[256];
+    uint8_t q6[256];
+    constexpr QuantLuts() : q5{}, q6{} {
+        for (int v = 0; v < 256; ++v) {
+            q5[v] = static_cast<uint8_t>((v * 31 + 127) / 255);
+            q6[v] = static_cast<uint8_t>((v * 63 + 127) / 255);
+        }
+    }
+};
+
+static constexpr QuantLuts QUANT_LUTS{};
+
+// Exact IEEE-754 round-half-to-even for (15 * a + b) / 16.0 where a, b in [0, 255].
+// Verified across all 65,536 (a, b) pairs against np.clip(np.rint(a - (a - b) / 16.0), 0, 255).
+static inline int inset_round_even(int a, int b) {
+    const int n = 15 * a + b;
+    return (n + 7 + ((n >> 4) & 1)) >> 4;
+}
+
+}  // namespace
+
 static inline void encode_colour_block_16(const uint8_t rgb[16][3], uint8_t out[8]) {
     int lo[3] = {255, 255, 255};
     int hi[3] = {0, 0, 0};
     int sums[3] = {0, 0, 0};
     for (int i = 0; i < 16; ++i) {
-        for (int c = 0; c < 3; ++c) {
-            const int v = rgb[i][c];
-            if (v < lo[c]) lo[c] = v;
-            if (v > hi[c]) hi[c] = v;
-            sums[c] += v;
-        }
+        const int r = rgb[i][0], g = rgb[i][1], b = rgb[i][2];
+        if (r < lo[0]) lo[0] = r;
+        if (r > hi[0]) hi[0] = r;
+        sums[0] += r;
+        if (g < lo[1]) lo[1] = g;
+        if (g > hi[1]) hi[1] = g;
+        sums[1] += g;
+        if (b < lo[2]) lo[2] = b;
+        if (b > hi[2]) hi[2] = b;
+        sums[2] += b;
     }
+
+    // Fast path for uniform blocks: c0 == c1 and all 16 selector bits are 0.
+    if (lo[0] == hi[0] && lo[1] == hi[1] && lo[2] == hi[2]) {
+        const int c0 = (static_cast<int>(QUANT_LUTS.q5[lo[0]]) << 11) |
+                       (static_cast<int>(QUANT_LUTS.q6[lo[1]]) << 5) |
+                       static_cast<int>(QUANT_LUTS.q5[lo[2]]);
+        const uint8_t b0 = static_cast<uint8_t>(c0 & 0xFF);
+        const uint8_t b1 = static_cast<uint8_t>((c0 >> 8) & 0xFF);
+        out[0] = b0;
+        out[1] = b1;
+        out[2] = b0;
+        out[3] = b1;
+        out[4] = 0;
+        out[5] = 0;
+        out[6] = 0;
+        out[7] = 0;
+        return;
+    }
+
     int axis = 0;
     int span = hi[0] - lo[0];
     if (hi[1] - lo[1] > span) {
@@ -39,15 +94,16 @@ static inline void encode_colour_block_16(const uint8_t rgb[16][3], uint8_t out[
         const bool flip = (cov16 < 0) && (c != axis);
         const int a = flip ? lo[c] : hi[c];
         const int b = flip ? hi[c] : lo[c];
-        const double inset = static_cast<double>(a - b) / 16.0;
-        int r0 = static_cast<int>(std::nearbyint(static_cast<double>(a) - inset));
-        int r1 = static_cast<int>(std::nearbyint(static_cast<double>(b) + inset));
-        e0[c] = r0 < 0 ? 0 : (r0 > 255 ? 255 : r0);
-        e1[c] = r1 < 0 ? 0 : (r1 > 255 ? 255 : r1);
+        e0[c] = inset_round_even(a, b);
+        e1[c] = inset_round_even(b, a);
     }
 
-    int c0 = ((e0[0] * 31 + 127) / 255) << 11 | ((e0[1] * 63 + 127) / 255) << 5 | ((e0[2] * 31 + 127) / 255);
-    int c1 = ((e1[0] * 31 + 127) / 255) << 11 | ((e1[1] * 63 + 127) / 255) << 5 | ((e1[2] * 31 + 127) / 255);
+    int c0 = (static_cast<int>(QUANT_LUTS.q5[e0[0]]) << 11) |
+             (static_cast<int>(QUANT_LUTS.q6[e0[1]]) << 5) |
+             static_cast<int>(QUANT_LUTS.q5[e0[2]]);
+    int c1 = (static_cast<int>(QUANT_LUTS.q5[e1[0]]) << 11) |
+             (static_cast<int>(QUANT_LUTS.q6[e1[1]]) << 5) |
+             static_cast<int>(QUANT_LUTS.q5[e1[2]]);
     if (c0 < c1) {
         int tmp = c0;
         c0 = c1;
@@ -66,6 +122,65 @@ static inline void encode_colour_block_16(const uint8_t rgb[16][3], uint8_t out[
             {(2 * p0[0] + p1[0]) / 3, (2 * p0[1] + p1[1]) / 3, (2 * p0[2] + p1[2]) / 3},
             {(p0[0] + 2 * p1[0]) / 3, (p0[1] + 2 * p1[1]) / 3, (p0[2] + 2 * p1[2]) / 3},
         };
+#if DSFF_DDS_SSE2
+        const __m128i rg_pal0 = _mm_set1_epi32((pal[0][1] << 16) | pal[0][0]);
+        const __m128i b_pal0 = _mm_set1_epi32(pal[0][2]);
+        const __m128i rg_pal1 = _mm_set1_epi32((pal[1][1] << 16) | pal[1][0]);
+        const __m128i b_pal1 = _mm_set1_epi32(pal[1][2]);
+        const __m128i rg_pal2 = _mm_set1_epi32((pal[2][1] << 16) | pal[2][0]);
+        const __m128i b_pal2 = _mm_set1_epi32(pal[2][2]);
+        const __m128i rg_pal3 = _mm_set1_epi32((pal[3][1] << 16) | pal[3][0]);
+        const __m128i b_pal3 = _mm_set1_epi32(pal[3][2]);
+        const __m128i vk1 = _mm_set1_epi32(1);
+        const __m128i vk2 = _mm_set1_epi32(2);
+        const __m128i vk3 = _mm_set1_epi32(3);
+        for (int g = 0; g < 16; g += 4) {
+            const __m128i rg_pix = _mm_set_epi16(
+                static_cast<short>(rgb[g + 3][1]), static_cast<short>(rgb[g + 3][0]),
+                static_cast<short>(rgb[g + 2][1]), static_cast<short>(rgb[g + 2][0]),
+                static_cast<short>(rgb[g + 1][1]), static_cast<short>(rgb[g + 1][0]),
+                static_cast<short>(rgb[g + 0][1]), static_cast<short>(rgb[g + 0][0])
+            );
+            const __m128i b_pix = _mm_set_epi16(
+                0, static_cast<short>(rgb[g + 3][2]),
+                0, static_cast<short>(rgb[g + 2][2]),
+                0, static_cast<short>(rgb[g + 1][2]),
+                0, static_cast<short>(rgb[g + 0][2])
+            );
+            __m128i drg = _mm_sub_epi16(rg_pix, rg_pal0);
+            __m128i db = _mm_sub_epi16(b_pix, b_pal0);
+            __m128i best_d = _mm_add_epi32(_mm_madd_epi16(drg, drg), _mm_madd_epi16(db, db));
+            __m128i best_k = _mm_setzero_si128();
+
+            drg = _mm_sub_epi16(rg_pix, rg_pal1);
+            db = _mm_sub_epi16(b_pix, b_pal1);
+            __m128i dk = _mm_add_epi32(_mm_madd_epi16(drg, drg), _mm_madd_epi16(db, db));
+            __m128i cmp = _mm_cmpgt_epi32(best_d, dk);
+            best_d = _mm_or_si128(_mm_and_si128(cmp, dk), _mm_andnot_si128(cmp, best_d));
+            best_k = _mm_or_si128(_mm_and_si128(cmp, vk1), _mm_andnot_si128(cmp, best_k));
+
+            drg = _mm_sub_epi16(rg_pix, rg_pal2);
+            db = _mm_sub_epi16(b_pix, b_pal2);
+            dk = _mm_add_epi32(_mm_madd_epi16(drg, drg), _mm_madd_epi16(db, db));
+            cmp = _mm_cmpgt_epi32(best_d, dk);
+            best_d = _mm_or_si128(_mm_and_si128(cmp, dk), _mm_andnot_si128(cmp, best_d));
+            best_k = _mm_or_si128(_mm_and_si128(cmp, vk2), _mm_andnot_si128(cmp, best_k));
+
+            drg = _mm_sub_epi16(rg_pix, rg_pal3);
+            db = _mm_sub_epi16(b_pix, b_pal3);
+            dk = _mm_add_epi32(_mm_madd_epi16(drg, drg), _mm_madd_epi16(db, db));
+            cmp = _mm_cmpgt_epi32(best_d, dk);
+            best_k = _mm_or_si128(_mm_and_si128(cmp, vk3), _mm_andnot_si128(cmp, best_k));
+
+            alignas(16) int32_t ks[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(ks), best_k);
+            const uint32_t packed = static_cast<uint32_t>(ks[0]) |
+                                    (static_cast<uint32_t>(ks[1]) << 2) |
+                                    (static_cast<uint32_t>(ks[2]) << 4) |
+                                    (static_cast<uint32_t>(ks[3]) << 6);
+            bits |= packed << (2 * g);
+        }
+#else
         for (int i = 0; i < 16; ++i) {
             const int pr = rgb[i][0], pg = rgb[i][1], pb = rgb[i][2];
             int best_k = 0;
@@ -83,6 +198,7 @@ static inline void encode_colour_block_16(const uint8_t rgb[16][3], uint8_t out[
             }
             bits |= static_cast<uint32_t>(best_k) << (2 * i);
         }
+#endif
     }
 
     out[0] = static_cast<uint8_t>(c0 & 0xFF);
@@ -113,6 +229,25 @@ static inline void encode_alpha_block_16(const uint8_t alpha[16], uint8_t out[8]
             (2 * a0 + 5 * a1) / 7,
             (1 * a0 + 6 * a1) / 7,
         };
+#if DSFF_DDS_SSE2
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(alpha));
+        const __m128i vsign = _mm_set1_epi8(static_cast<char>(0x80));
+        const __m128i vp0 = _mm_set1_epi8(static_cast<char>(pal[0]));
+        __m128i best_d = _mm_xor_si128(_mm_or_si128(_mm_subs_epu8(va, vp0), _mm_subs_epu8(vp0, va)), vsign);
+        __m128i best_k = _mm_setzero_si128();
+        for (int k = 1; k < 8; ++k) {
+            const __m128i vpk = _mm_set1_epi8(static_cast<char>(pal[k]));
+            const __m128i dk = _mm_xor_si128(_mm_or_si128(_mm_subs_epu8(va, vpk), _mm_subs_epu8(vpk, va)), vsign);
+            const __m128i cmp = _mm_cmpgt_epi8(best_d, dk);
+            best_d = _mm_or_si128(_mm_and_si128(cmp, dk), _mm_andnot_si128(cmp, best_d));
+            best_k = _mm_or_si128(_mm_and_si128(cmp, _mm_set1_epi8(static_cast<char>(k))), _mm_andnot_si128(cmp, best_k));
+        }
+        alignas(16) uint8_t ks[16];
+        _mm_store_si128(reinterpret_cast<__m128i*>(ks), best_k);
+        for (int i = 0; i < 16; ++i) {
+            bits |= static_cast<uint64_t>(ks[i]) << (3 * i);
+        }
+#else
         for (int i = 0; i < 16; ++i) {
             const int v = alpha[i];
             int best_k = 0;
@@ -126,6 +261,7 @@ static inline void encode_alpha_block_16(const uint8_t alpha[16], uint8_t out[8]
             }
             bits |= static_cast<uint64_t>(best_k) << (3 * i);
         }
+#endif
     }
     out[0] = static_cast<uint8_t>(a0);
     out[1] = static_cast<uint8_t>(a1);
@@ -311,4 +447,52 @@ DSFF_API void dsff_dds_decode_rgba(
             }
         }
     }
+}
+
+// Exact bit-for-bit match with formats/dds.py:downsample (2x2 box filter for width >= 2, height >= 2).
+DSFF_API int32_t dsff_dds_downsample_rgba(
+    const uint8_t* rgba,
+    int32_t width,
+    int32_t height,
+    uint8_t* out
+) {
+    if (width < 2 || height < 2 || !rgba || !out) return -2;
+    const int32_t w2 = width / 2;
+    const int32_t h2 = height / 2;
+    const int64_t src_stride = static_cast<int64_t>(width) * 4;
+    const int64_t dst_stride = static_cast<int64_t>(w2) * 4;
+
+#if DSFF_DDS_SSE2
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i vtwo = _mm_set1_epi16(2);
+#endif
+    for (int32_t y = 0; y < h2; ++y) {
+        const uint8_t* row0 = rgba + static_cast<int64_t>(2 * y) * src_stride;
+        const uint8_t* row1 = row0 + src_stride;
+        uint8_t* dst = out + static_cast<int64_t>(y) * dst_stride;
+        int32_t x = 0;
+#if DSFF_DDS_SSE2
+        for (; x + 1 < w2; x += 2) {
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + static_cast<int64_t>(x) * 8));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + static_cast<int64_t>(x) * 8));
+            const __m128i s_lo = _mm_add_epi16(_mm_unpacklo_epi8(r0, vzero), _mm_unpacklo_epi8(r1, vzero));
+            const __m128i s_hi = _mm_add_epi16(_mm_unpackhi_epi8(r0, vzero), _mm_unpackhi_epi8(r1, vzero));
+            const __m128i left_pair = _mm_unpacklo_epi64(s_lo, s_hi);
+            const __m128i right_pair = _mm_unpackhi_epi64(s_lo, s_hi);
+            const __m128i sum4 = _mm_add_epi16(_mm_add_epi16(left_pair, right_pair), vtwo);
+            const __m128i avg = _mm_srli_epi16(sum4, 2);
+            const __m128i packed = _mm_packus_epi16(avg, avg);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + static_cast<int64_t>(x) * 4), packed);
+        }
+#endif
+        for (; x < w2; ++x) {
+            const uint8_t* a = row0 + static_cast<int64_t>(x) * 8;
+            const uint8_t* b = row1 + static_cast<int64_t>(x) * 8;
+            uint8_t* o = dst + static_cast<int64_t>(x) * 4;
+            for (int c = 0; c < 4; ++c) {
+                o[c] = static_cast<uint8_t>((a[c] + a[4 + c] + b[c] + b[4 + c] + 2) >> 2);
+            }
+        }
+    }
+    return 0;
 }

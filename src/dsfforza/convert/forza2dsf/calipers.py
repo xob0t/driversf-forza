@@ -263,7 +263,14 @@ def add_parts(builder, lods, mask, binding, brakes: Brakes, *, exterior):
     """Skinned body draw plus corresponding individual parts. Preserve seams at
     region boundaries even when the source triangles shared a pool index."""
     from dsfforza.convert import decals
-    from dsfforza.convert.forza2dsf.vertices import encode_vertices_batch, vertex_sky
+    from dsfforza.convert.forza2dsf.vertices import (
+        DEFAULT_AO,
+        FORZA_AO_FULL,
+        SKY_FLOOR,
+        SKY_RANGE,
+        _pool_has_ao,
+        encode_vertices_batch,
+    )
 
     for corner, hub in brakes.mounts.items():
         section = brakes.sections[corner]
@@ -279,14 +286,24 @@ def add_parts(builder, lods, mask, binding, brakes: Brakes, *, exterior):
             pool = section.vertices_for(sub)
             indices = sub.tri_array().reshape(-1)
             uv = route.uv.reshape(-1, 2)
-            keys = np.column_stack((indices, uv.astype("<f2")))
-            _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+            uv_f2 = uv.astype("<f2")
+            keys_rec = np.empty(len(indices), dtype=[("i", "<i4"), ("u", "<f2"), ("v", "<f2")])
+            keys_rec["i"] = indices
+            keys_rec["u"] = uv_f2[:, 0]
+            keys_rec["v"] = uv_f2[:, 1]
+            _, first, inverse = np.unique(keys_rec, return_index=True, return_inverse=True)
             pick = indices[first]
-            pos, nrm = carbin.pool_arrays(pool)[:2]
+            pos, nrm, _, _, p_ao = carbin.pool_arrays(pool)
             # wheel_point without radial or axial tyre scaling, as on the rotor.
             xyz = pos[pick] * (-1, 1, -1) + centre
             normals = nrm[pick] * (-1, 1, -1)
-            sky = [vertex_sky(pool[i], pool, n) for i, n in zip(pick, normals, strict=True)]
+            ao = (
+                np.minimum(1.0, p_ao[pick].astype(np.float64) / FORZA_AO_FULL)
+                if (_pool_has_ao(pool) and p_ao is not None)
+                else DEFAULT_AO
+            )
+            length = np.sqrt(normals[:, 0] ** 2 + normals[:, 1] ** 2 + normals[:, 2] ** 2)
+            sky = ao * (SKY_FLOOR + SKY_RANGE * ((1.0 + normals[:, 1] / np.where(length == 0.0, 1.0, length)) / 2.0))
             raw = encode_vertices_batch(32, xyz, uv[first], uv[first], normals, panel * len(first), sky)
             draw = builder.add_flat(material, raw, inverse.ravel().tolist())
             lods[0][mask].append(draw)

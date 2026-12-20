@@ -460,7 +460,30 @@ class ThumbWorkerPool {
     this.queue = []; // Array<{ buffer, resolve, reject }>
     this.nextId = 1;
     this.disabled = false;
+    this.paused = false;
+    this.maxConcurrency = null;
     this.idleTimer = null;
+  }
+
+  _effectivePoolSize() {
+    const base = desiredPoolSize();
+    return this.maxConcurrency === null ? base : Math.max(1, Math.min(base, this.maxConcurrency));
+  }
+
+  pause() {
+    this.paused = true;
+    this._clearIdleTimer();
+  }
+
+  resume() {
+    if (!this.paused) return;
+    this.paused = false;
+    this._drain();
+  }
+
+  setMaxConcurrency(limit) {
+    this.maxConcurrency = limit == null ? null : Math.max(1, limit | 0);
+    if (!this.paused) this._drain();
   }
 
   canUseWorkers() {
@@ -556,17 +579,21 @@ class ThumbWorkerPool {
   }
 
   _pickSlot() {
+    const cap = this._effectivePoolSize();
+    const busyCount = this.workers.reduce((n, s) => n + (s.busy ? 1 : 0), 0);
+    if (busyCount >= cap) return null;
     const idle = this.workers.find((s) => !s.busy);
     if (idle) return idle;
-    if (this.workers.length < desiredPoolSize()) {
+    if (this.workers.length < cap) {
       return this._spawnSlot();
     }
     return null;
   }
 
   _drain() {
+    if (this.paused) return;
     while (this.queue.length > 0) {
-      if (this.disabled) {
+      if (!this.canUseWorkers()) {
         const queued = this.queue.splice(0);
         for (const item of queued) {
           decodeDdsToBlobMainThread(item.buffer).then(item.resolve, item.reject);
@@ -575,7 +602,7 @@ class ThumbWorkerPool {
       }
       const slot = this._pickSlot();
       if (!slot) {
-        if (this.disabled) continue;
+        if (!this.canUseWorkers()) continue;
         return;
       }
       const item = this.queue.shift();
@@ -594,13 +621,13 @@ class ThumbWorkerPool {
   }
 
   decodeToBlob(buffer) {
-    if (!this.canUseWorkers()) {
+    if (!this.paused && !this.canUseWorkers()) {
       return decodeDdsToBlobMainThread(buffer);
     }
     this._clearIdleTimer();
     return new Promise((resolve, reject) => {
       this.queue.push({ buffer, resolve, reject });
-      this._drain();
+      if (!this.paused) this._drain();
     });
   }
 
@@ -650,6 +677,34 @@ export async function ddsFileToBlob(file) {
 export async function ddsFileToObjectUrl(file) {
   const blob = await ddsFileToBlob(file);
   return URL.createObjectURL(blob);
+}
+
+/**
+ * Pause starting new thumbnail decodes (queues incoming requests until `resumeThumbWorkers()`).
+ */
+export function pauseThumbWorkers() {
+  thumbWorkerPool.pause();
+}
+
+/**
+ * Resume queued thumbnail decodes immediately.
+ */
+export function resumeThumbWorkers() {
+  thumbWorkerPool.resume();
+}
+
+/**
+ * Cap active thumbnail worker concurrency (pass `null` to restore default pool sizing).
+ */
+export function setThumbWorkerConcurrency(limit) {
+  thumbWorkerPool.setMaxConcurrency(limit);
+}
+
+/**
+ * Return whether the thumbnail worker pool is currently paused.
+ */
+export function isThumbPoolPaused() {
+  return thumbWorkerPool.paused;
 }
 
 /**

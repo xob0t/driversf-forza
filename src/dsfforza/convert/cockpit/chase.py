@@ -334,38 +334,125 @@ def _flat_key(section, sub) -> tuple:
     return (section.name, sub.material, sub.uv_transform)
 
 
+def _chase_flat_scalar(t, m, s, sub, w: int, h: int, rgba):
+    from dsfforza.convert import dsf_materials as dm
+
+    pool = s.vertices_for(sub)
+    acc, n = [0, 0, 0, 0], 0
+    for tri in sub.triangles():
+        uvs = dm.triangle_uv(m, [pool[i].uv0 for i in tri])
+        if region_of(t, m.family, uvs) is not None:
+            continue
+        centre = (sum(u for u, _ in uvs) / 3, sum(v for _, v in uvs) / 3)
+        for u, v in [*uvs, centre]:
+            x = min(w - 1, max(0, int(min(1.0, max(0.0, u)) * w)))
+            y = min(h - 1, max(0, int(min(1.0, max(0.0, v)) * h)))
+            o = (y * w + x) * 4
+            for c in range(4):
+                acc[c] += rgba[o + c]
+            n += 1
+    if not n:
+        return None
+    return ("flat", *t._convert_texel(m.family, *(round(a / n) for a in acc)))
+
+
+def _chase_flat_unmatched_uvs(t, fam: str, u, v, w: int, h: int, reg_cache: dict):
+    import numpy as np
+
+    if fam not in reg_cache:
+        regions = t.regions.get(fam, ())
+        if regions:
+            reg_cache[fam] = (
+                np.array([r.src[0] for r in regions], dtype=np.float64),
+                np.array([r.src[1] for r in regions], dtype=np.float64),
+                np.array([r.src[2] for r in regions], dtype=np.float64),
+                np.array([r.src[3] for r in regions], dtype=np.float64),
+            )
+        else:
+            reg_cache[fam] = None
+    reg = reg_cache[fam]
+    if reg is None:
+        return u, v
+    rx0, ry0, rx1, ry1 = reg
+    cu = np.clip(u, 0.0, 1.0) * w
+    cv = np.clip(v, 0.0, 1.0) * h
+    lo_x, hi_x = cu.min(axis=1), cu.max(axis=1)
+    lo_y, hi_y = cv.min(axis=1), cv.max(axis=1)
+    hits = (
+        (rx0[None, :] <= lo_x[:, None])
+        & (hi_x[:, None] <= rx1[None, :])
+        & (ry0[None, :] <= lo_y[:, None])
+        & (hi_y[:, None] <= ry1[None, :])
+    ).any(axis=1)
+    if hits.all():
+        return None
+    unmatched = ~hits
+    return u[unmatched], v[unmatched]
+
+
 def chase_flats(t, sections) -> dict:
     """id(subsection) (and (section.name, sub.material, sub.uv_transform) for lazy culled
     copies) -> its flat cell key ("flat", r, g, b, a): the converted mean of the source texels
     at the corners and centre of each triangle no planned region holds, for every chase
     subsection that has such triangles. `t` is planned for the head view."""
+    import numpy as np
+
     from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats import carbin
 
     out = {}
+    img_cache: dict[str, tuple[int, int, np.ndarray, object]] = {}
+    reg_cache: dict[str, tuple | None] = {}
     for s in sections:
         for sub in s.subsections:
             m = _atlas_textured(t, s, sub)
             if m is None:
                 continue
-            w, h, rgba = t.atlases.get(m.family)
-            pool = s.vertices_for(sub)
-            acc, n = [0, 0, 0, 0], 0
-            for tri in sub.triangles():
-                uvs = dm.triangle_uv(m, [pool[i].uv0 for i in tri])
-                if region_of(t, m.family, uvs) is not None:
-                    continue
-                centre = (sum(u for u, _ in uvs) / 3, sum(v for _, v in uvs) / 3)
-                for u, v in [*uvs, centre]:
-                    x = min(w - 1, max(0, int(min(1.0, max(0.0, u)) * w)))
-                    y = min(h - 1, max(0, int(min(1.0, max(0.0, v)) * h)))
-                    o = (y * w + x) * 4
-                    for c in range(4):
-                        acc[c] += rgba[o + c]
-                    n += 1
-            if n:
-                val = ("flat", *t._convert_texel(m.family, *(round(a / n) for a in acc)))
-                out[id(sub)] = val
-                out[_flat_key(s, sub)] = val
+            fam = m.family
+            cached = img_cache.get(fam)
+            if cached is None:
+                w, h, rgba = t.atlases.get(fam)
+                img = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
+                cached = (w, h, img, rgba)
+                img_cache[fam] = cached
+            else:
+                w, h, img, rgba = cached
+            if isinstance(m, dm.TileWrapped):
+                val = _chase_flat_scalar(t, m, s, sub, w, h, rgba)
+                if val is not None:
+                    out[id(sub)] = val
+                    out[_flat_key(s, sub)] = val
+                continue
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            uv0_arr = carbin.pool_arrays(s.vertices_for(sub))[2]
+            raw = uv0_arr[t_arr]
+            x_off, x_scale, y_off, y_scale = m.uv_transform
+            u = raw[:, :, 0] * x_scale + x_off
+            v = raw[:, :, 1] * y_scale + y_off
+            unmatched_uv = _chase_flat_unmatched_uvs(t, fam, u, v, w, h, reg_cache)
+            if unmatched_uv is None:
+                continue
+            u_m, v_m = unmatched_uv
+            # Match Python's compensated sum()/3 on exact integer texel boundaries.
+            cu_mid = ((u_m[:, 0] + u_m[:, 1]) + u_m[:, 2]) / 3.0
+            cv_mid = ((v_m[:, 0] + v_m[:, 1]) + v_m[:, 2]) / 3.0
+            amb_u = np.flatnonzero(np.abs(cu_mid * w - np.rint(cu_mid * w)) < 1e-11)
+            for idx in amb_u.tolist():
+                cu_mid[idx] = sum(u_m[idx].tolist()) / 3.0
+            amb_v = np.flatnonzero(np.abs(cv_mid * h - np.rint(cv_mid * h)) < 1e-11)
+            for idx in amb_v.tolist():
+                cv_mid[idx] = sum(v_m[idx].tolist()) / 3.0
+            all_u = np.concatenate((u_m.ravel(), cu_mid))
+            all_v = np.concatenate((v_m.ravel(), cv_mid))
+            xs = np.clip((np.clip(all_u, 0.0, 1.0) * w).astype(np.int64), 0, w - 1)
+            ys = np.clip((np.clip(all_v, 0.0, 1.0) * h).astype(np.int64), 0, h - 1)
+            acc = img[ys, xs].sum(axis=0, dtype=np.int64)
+            n = len(xs)
+            val = ("flat", *t._convert_texel(fam, *(round(int(a) / n) for a in acc)))
+            out[id(sub)] = val
+            out[_flat_key(s, sub)] = val
     return out
 
 

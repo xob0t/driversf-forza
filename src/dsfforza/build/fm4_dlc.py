@@ -233,14 +233,29 @@ def car_names(media: list[str], isos: list[Path] | None = None, cache: Path | No
         return {}
     cache_root = Path(cache) if cache else REPO / "out" / "cache"
     disc_db = cache_root / "fm4" / "gamedb.slt"
+    has_db = disc_db.is_file()
+    strings_dir = cache_root / "fm4" / "strings"
     try:
-        disc_strings = forza_strings.Strings("fm4", cache=cache_root / "fm4" / "strings", isos=isos)
+        disc_strings = forza_strings.Strings("fm4", cache=strings_dir, isos=isos)
     except LookupError:  # no FM4 disc: the packs' own tables only
         disc_strings = None
+    db_arg = disc_db if has_db else None
+    if has_db:
+        st_db = disc_db.stat()
+        db_key = (os.path.normcase(str(disc_db.resolve())), st_db.st_size, st_db.st_mtime_ns)
+    else:
+        db_key = None
+    disc_key = (db_key, os.path.normcase(str(strings_dir.resolve())), disc_strings is not None)
     wanted = {m.lower(): m for m in media}
     out = {}
     for pack in packs:
-        info = forza_roster.pack_info(pack, disc_db if disc_db.is_file() else None, disc_strings)
+        try:
+            st = pack.path.stat()
+            pack_key = (os.path.normcase(str(pack.path.resolve())), st.st_size, st.st_mtime_ns)
+        except OSError:
+            info = forza_roster.pack_info(pack, db_arg, disc_strings)
+        else:
+            info = _pack_info_cached(pack, pack_key, db_arg, disc_strings, disc_key)
         out.update({wanted[k]: v for k, v in info.items() if k in wanted and wanted[k] not in out})
     return out
 

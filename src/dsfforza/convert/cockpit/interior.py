@@ -35,6 +35,7 @@ from dsfforza.convert.cockpit.visibility import (
     shell_closes,
     visible_triangles,
 )
+from dsfforza.formats import carbin
 from dsfforza.formats.vehicle_spool import STATIC_READ_BUFFER, read_size
 
 # --- the interior entry ---------------------------------------------------------------
@@ -421,6 +422,22 @@ def _collect_flat_colours(
     return flat_map, fallback_colours
 
 
+def _zero_sky_map(sections, lod: int) -> dict[int, object]:
+    """Zero sky-visibility arrays per vertex pool for size-only ladder probes (sky only fills s0.w)."""
+    import numpy as np
+
+    out: dict[int, object] = {}
+    for sec in sections:
+        for sub in sec.subsections:
+            if sub.lod != lod:
+                continue
+            pool = sec.vertices_for(sub)
+            pid = id(pool)
+            if pool and pid not in out:
+                out[pid] = np.zeros(len(pool), dtype=np.float64)
+    return out
+
+
 def _needle_colour(atlases, section, sub) -> tuple[int, int, int, int]:
     if getattr(sub, "needle_rgba", None) is not None:  # a dash scene's needle (dash_needles)
         return sub.needle_rgba
@@ -547,9 +564,9 @@ def convert_interior(
         # head-movement volume around it.
         e = cf.camera or cf.eye
         eyes = [_add(e, o) for o in cull_offsets(vo3d_data)] + ([cf.eye] if cf.camera else [])
-        before = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
+        before = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         sections = cull_sections(sections, visible_triangles(sections, eyes, opts.cull_resolution))
-        after = sum(len(sub.triangles()) for s in sections for sub in s.subsections if sub.lod == 0)
+        after = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         culled_report = {"triangles_before": before, "triangles_after": after}
         log(f"cockpit visibility: {after} of {before} triangles seen from the head")
 
@@ -564,7 +581,7 @@ def convert_interior(
             f"(the LOD-1 cabin had {r['lod1_cabin_triangles']})"
         )
 
-    atlases = fm.AtlasCache(car.folder, lod0=cf.lod0_atlases)
+    atlases = fm.AtlasCache(car.folder, lod0=cf.lod0_atlases, read_only=True)
     needle_colours = {
         ("needle",) + c: c
         for g in animated.values()
@@ -693,81 +710,46 @@ def convert_interior(
                 break
     dds_placeholder = bytes(dds_placeholder_len)
     replaced_occ = _replaced_display_occluders(cf.static, replaced_displays)
-    attempts = []
-    chase_sky = None
-    for cell, shell_lod in ladder:
+
+    def texturing():
+        return dm.Texturing(
+            car.folder,
+            size=opts.atlas_size or (width, height),
+            mips=mips,
+            lod0=cf.lod0_atlases,
+            classifier=classifier,
+            families=families,
+            weights=dict(opts.atlas_weights),
+            fourcc=opts.atlas_format.encode(),
+            # TODO(fit, #507): single global backing colour for alpha-tested cabin labels
+            # in Texturing (varies per surface across the cabin; needs per-region backing).
+            cutout_colour=(34, 34, 36, 0),
+            gloss_enabled=lights_template is not None,
+            gloss_filter=gloss_filter,
+            gloss_max=COCKPIT_GLOSS_MATERIALS,
+            atlases=atlases,
+        )
+
+    def build_pass(t_cur, current_secs, lod_cur, shared_cur, host_left, cur_sky, shell_sky):
         drsp.children = list(original_children)
-        current = [decimate_section(s, cell) for s in sections] if cell > 0 else sections
-        chase_current = [decimate_section(s, cell) for s in chase_whole] if cell > 0 else chase_whole
-
-        def texturing():
-            return dm.Texturing(
-                car.folder,
-                size=opts.atlas_size or (width, height),
-                mips=mips,
-                lod0=cf.lod0_atlases,
-                classifier=classifier,
-                families=families,
-                weights=dict(opts.atlas_weights),
-                fourcc=opts.atlas_format.encode(),
-                # TODO(fit, #507): single global backing colour for alpha-tested cabin labels
-                # in Texturing (varies per surface across the cabin; needs per-region backing).
-                cutout_colour=(34, 34, 36, 0),
-                gloss_enabled=lights_template is not None,
-                gloss_filter=gloss_filter,
-                gloss_max=COCKPIT_GLOSS_MATERIALS,
-            )
-
-        # Planned for the head view alone: the chase cabin maps into those regions or draws
-        # flat (chase.chase_flats) and resolves its swatches (chase.chase_swatches), so it
-        # never costs the cockpit view resolution.
-        t = texturing()
-        t.plan(current, {0}, extra_solids=needle_colours)
-        flats, swatches = {}, {}
-        if chase_current:
-            from dsfforza.convert.cockpit.chase import chase_flats, chase_swatches
-
-            flats = chase_flats(t, chase_current)
-            swatches = chase_swatches(t, chase_current)
-            extra = {
-                k: k[1:]
-                for k in (*flats.values(), *(v for v in swatches.values() if v is not None))
-                if k not in t.solids
-            }
-            if extra and not t.add_extra_solids(extra):
-                t = texturing()
-                t.plan(current, {0}, extra_solids={**needle_colours, **extra})
         child(texc, "DXTC").payload = dds_placeholder
         gloss = {}
-        if t.gloss_materials:
+        if t_cur.gloss_materials:
             template, template_tex = lights_template
             prefix = seed[:3] + bytes([seed[3] ^ 0x2B])
-            gloss = dm.add_gloss(stream, drsp, template, t.gloss_materials, prefix, {template_tex: mats.texture})
+            gloss = dm.add_gloss(stream, drsp, template, t_cur.gloss_materials, prefix, {template_tex: mats.texture})
             layout.update(dict.fromkeys(gloss.values(), dm.STRIDES[dm.LIGHTS_MAT]))
-        binding = CockpitBinding(t, mats, paint_uv, gloss, outside, flat_map=flat_map)
-        builder = forza2dsf.Builder(seed[:3] + bytes([seed[3] ^ 0x55]), layout=layout)
-        # Each vanilla window to one converted window, cockpit sections first; side glass
-        # behind the driver's eye takes none (glass.InteriorGlass._kind).
-        host_left = host_glass.fresh(place.point(cf.eye)[2])
-        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
-        sky_groups = [(current, 0)]
-        if shell:
-            sky_groups.append((shell, lod))
-        if chase is not None and chase_current:
-            sky_groups.append((chase_current, 0))
-        skies_all = forza2dsf.body_skies_multi(sky_groups, occluders=cockpit_occluders)
-        cur_sky = skies_all[0]
-        shell_sky = skies_all[1] if shell else {}
-        chase_sky = skies_all[-1] if (chase is not None and chase_current) else None
+        binding_cur = CockpitBinding(t_cur, mats, paint_uv, gloss, outside, flat_map=flat_map)
+        builder_cur = forza2dsf.Builder(seed[:3] + bytes([seed[3] ^ 0x55]), layout=layout)
         cabin = forza2dsf.add_geometry(
-            builder,
-            current,
+            builder_cur,
+            current_secs,
             0,
             place,
             wheel=False,
-            textures=binding,
+            textures=binding_cur,
             merge=True,
-            shared=mats.shared,
+            shared=shared_cur,
             skin={**(glass_skin or {}), "steering_wheel": wheel_skin},
             glass_links=glass_links,
             glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
@@ -776,21 +758,21 @@ def convert_interior(
         )
         if shell:
             cabin += forza2dsf.add_geometry(
-                builder,
+                builder_cur,
                 shell,
-                lod,
+                lod_cur,
                 place,
                 wheel=False,
-                textures=binding,
+                textures=binding_cur,
                 merge=True,
-                shared=mats.shared,
+                shared=shared_cur,
                 glass_links=glass_links,
                 glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
                 skin=glass_skin,
                 host_glass=host_left,
                 sky_map=shell_sky,
             )
-        needle_subs = []
+        n_subs = []
         for family, g in animated.items():
             verts, tris, remap = [], [], {}
             pool = g.rest.lod0_vertices
@@ -798,7 +780,7 @@ def convert_interior(
             # The engine draws the rest pose at 0 rpm / 0 mph: turn the min pose there.
             turn = cal.rest_deg if cal is not None else 0.0
             for sub in g.rest.subsections:
-                uv = t.solid_uv(("needle",) + _needle_colour(atlases, g.rest, sub))
+                uv = t_cur.solid_uv(("needle",) + _needle_colour(atlases, g.rest, sub))
                 for tri in sub.triangles():
                     out = []
                     for i in tri:
@@ -816,13 +798,11 @@ def convert_interior(
                         out.append(remap[(i, uv)])
                     tris.append(tuple(out))
             if tris:
-                needle_subs.append(builder.add(mats.needles, verts, tris))
-        digital_report, digital_templates = None, None
-        if "skipped" in cf.digital_displays:
-            log(f"digital displays: not drawn ({cf.digital_displays['skipped']})")
+                n_subs.append(builder_cur.add(mats.needles, verts, tris))
+        d_report, d_templates = None, None
         if digital_pre is not None:
-            dplan, d_dds, d_mat, d_tex, stride, d_flag, digital_templates, verts, tris = digital_pre
-            tex_uid, mat_uid = builder.new_uid(), builder.new_uid()
+            dplan, d_dds, d_mat, d_tex, stride, d_flag, d_templates, verts, tris = digital_pre
+            tex_uid, mat_uid = builder_cur.new_uid(), builder_cur.new_uid()
             drsp.children.append(dm.texture_entry(texc, d_dds, tex_uid))
             material = dm.retarget_material(stream, d_mat, {d_tex: tex_uid}, mat_uid)
             if dplan.tracks or dplan.report.get("tach"):
@@ -833,25 +813,103 @@ def convert_interior(
             # The digital-dials shaders are drawn from the Volt's own buffer layout (no
             # normal): a buffer of their own, stride 16 (hosts 250 and 293 draw their
             # needles from that layout too, so they share it).
-            builder.layout[mat_uid] = (stride, d_flag)
+            builder_cur.layout[mat_uid] = (stride, d_flag)
             if tris:
-                needle_subs.append(builder.add(mat_uid, verts, tris))
-            digital_report = {
+                n_subs.append(builder_cur.add(mat_uid, verts, tris))
+            d_report = {
                 **cf.digital_displays,
                 "quads": len(dplan.quads),
                 "texture": [dplan.width, dplan.height],
                 "material": mat_uid.hex(),
             }
-        forza2dsf.rebuild_drsp(stream, drsp, builder, keep_host_materials=True, templates=digital_templates)
+        forza2dsf.rebuild_drsp(stream, drsp, builder_cur, keep_host_materials=True, templates=d_templates)
         part_lods = {mats.cabin_part: {INTERIOR_MASK: cabin}}
         if mats.needle_part is not None:
-            part_lods[mats.needle_part] = {INTERIOR_MASK: needle_subs}
+            part_lods[mats.needle_part] = {INTERIOR_MASK: n_subs}
         else:
-            part_lods[mats.cabin_part][INTERIOR_MASK] = cabin + needle_subs
+            part_lods[mats.cabin_part][INTERIOR_MASK] = cabin + n_subs
         modl.payload = forza2dsf.rebuild_modl(host_modl, part_lods)
-        size = entry_size(mdxn)
-        read_size = vehc_read_size(interior)
-        over = _interior_over(size, read_size, opts)
+        sz = entry_size(mdxn)
+        rsz = vehc_read_size(interior)
+        return builder_cur, sz, rsz, _interior_over(sz, rsz, opts), d_report, binding_cur, n_subs
+
+    shared_noglass = {**mats.shared, "glass": None}
+    attempts = []
+    chase_sky = None
+    chase_current = chase_whole
+    flats, swatches = {}, {}
+    digital_report = None
+    for idx, (cell, shell_lod) in enumerate(ladder):
+        is_last = idx == len(ladder) - 1
+        current = [decimate_section(s, cell) for s in sections] if cell > 0 else sections
+        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
+        # Planned for the head view alone: the chase cabin maps into those regions or draws
+        # flat (chase.chase_flats) and resolves its swatches (chase.chase_swatches), so it
+        # never costs the cockpit view resolution.
+        t = texturing()
+        t.plan(current, {0}, extra_solids=needle_colours, pack=is_last)
+        if "skipped" in cf.digital_displays:
+            log(f"digital displays: not drawn ({cf.digital_displays['skipped']})")
+        # Size-only probe without sky ray tracing, chase_flats, atlas packing, or InteriorGlass:
+        # if non-glass geometry alone exceeds the budget, adding glass can only increase size.
+        if not is_last:
+            p_builder, p_size, p_read, p_over, _, _, p_needles = build_pass(
+                t,
+                current,
+                lod,
+                shared_noglass,
+                None,
+                _zero_sky_map(current, 0),
+                _zero_sky_map(shell, lod) if shell else {},
+            )
+            if p_over:
+                attempts.append(
+                    {"decimate": cell, "shell_lod": lod if shell else None, "mdxn": p_size, "vehc_read": p_read}
+                )
+                vertex_bytes = sum(len(b) for b in p_builder.buffers.values())
+                log(
+                    f"interior entry: {len(p_builder.subs)} submodels ({len(current)} cockpit sections, {len(shell)} shell "
+                    f"sections at LOD {lod}, {len(p_needles)} needles), {vertex_bytes // 1024} KiB vertices, "
+                    f"{len(p_builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {p_size:#x}, "
+                    f"VEHC read {p_read:#x} ({'; '.join(p_over)}, retrying)"
+                )
+                continue
+        chase_current = [decimate_section(s, cell) for s in chase_whole] if cell > 0 else chase_whole
+        flats, swatches = {}, {}
+        packed = is_last
+        if chase_current:
+            from dsfforza.convert.cockpit.chase import chase_flats, chase_swatches
+
+            flats = chase_flats(t, chase_current)
+            swatches = chase_swatches(t, chase_current)
+            extra = {
+                k: k[1:]
+                for k in (*flats.values(), *(v for v in swatches.values() if v is not None))
+                if k not in t.solids
+            }
+            if extra:
+                if not t.add_extra_solids(extra):
+                    t = texturing()
+                    t.plan(current, {0}, extra_solids={**needle_colours, **extra})
+                packed = True
+        if not packed:
+            t.solids = {}
+            t._pack()
+        # Each vanilla window to one converted window, cockpit sections first; side glass
+        # behind the driver's eye takes none (glass.InteriorGlass._kind).
+        host_left = host_glass.fresh(place.point(cf.eye)[2])
+        sky_groups = [(current, 0)]
+        if shell:
+            sky_groups.append((shell, lod))
+        if chase is not None and chase_current:
+            sky_groups.append((chase_current, 0))
+        skies_all = forza2dsf.body_skies_multi(sky_groups, occluders=cockpit_occluders)
+        cur_sky = skies_all[0]
+        shell_sky = skies_all[1] if shell else {}
+        chase_sky = skies_all[-1] if (chase is not None and chase_current) else None
+        builder, size, read_size, over, digital_report, binding, needle_subs = build_pass(
+            t, current, lod, mats.shared, host_left, cur_sky, shell_sky
+        )
         attempts.append({"decimate": cell, "shell_lod": lod if shell else None, "mdxn": size, "vehc_read": read_size})
         vertex_bytes = sum(len(b) for b in builder.buffers.values())
         log(

@@ -12,9 +12,44 @@ of a mounted file passes.
 import json
 import sys
 import time
+import types
 from pathlib import Path
 
 sys.path.insert(0, "/repo/src")
+
+
+class _NoOpThreadpoolLimits:
+    def __init__(self, limits=None, user_api=None):
+        self.limits = limits
+        self.user_api = user_api
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def restore_original_limits(self):
+        return None
+
+    def unregister(self):
+        return None
+
+
+def _install_threadpoolctl_stub() -> None:
+    if "threadpoolctl" in sys.modules:
+        return
+    try:
+        import threadpoolctl  # noqa: F401
+    except ImportError:
+        mod = types.ModuleType("threadpoolctl")
+        mod.threadpool_limits = _NoOpThreadpoolLimits  # type: ignore[attr-defined]
+        mod.threadpool_info = list  # type: ignore[attr-defined]
+        sys.modules["threadpoolctl"] = mod
+
+
+if sys.platform == "emscripten":
+    _install_threadpoolctl_stub()
 
 
 def _proxy_to_bytes(obj) -> bytes:

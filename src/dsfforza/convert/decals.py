@@ -146,10 +146,48 @@ def _layout(uv, w, h):
     return None
 
 
+_UNTILED_CACHE: dict[tuple[str, int, int], tuple[bytes, int, int, bytes]] = {}
+_UNTILED_KEEP = 16
+_REPEAT_PACK_CACHE: dict[tuple[str, int, int, bool], bytes] = {}
+_REPEAT_PACK_KEEP = 16
+
+
+def _path_stat_key(path) -> tuple[str, int, int]:
+    st = path.stat()
+    return (str(path.resolve()), st.st_size, st.st_mtime_ns)
+
+
+def _untiled(path) -> tuple[bytes, int, int, bytes]:
+    """Untile an XDS file once per process while unchanged (pack() reads nodamage.xds 4-8x/car)."""
+    key = _path_stat_key(path)
+    hit = _UNTILED_CACHE.get(key)
+    if hit is not None:
+        _UNTILED_CACHE[key] = _UNTILED_CACHE.pop(key)
+        return hit
+    val = xds.untile(path.read_bytes())
+    _UNTILED_CACHE[key] = val
+    while len(_UNTILED_CACHE) > _UNTILED_KEEP:
+        del _UNTILED_CACHE[next(iter(_UNTILED_CACHE))]
+    return val
+
+
 def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
     """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
+    cache_key = None
+    if repeat and layout is None:
+        try:
+            cache_key = (*_path_stat_key(path), bool(opaque))
+        except OSError:
+            cache_key = None
+        if cache_key is not None and cache_key in _REPEAT_PACK_CACHE:
+            _REPEAT_PACK_CACHE[cache_key] = _REPEAT_PACK_CACHE.pop(cache_key)
+            return _REPEAT_PACK_CACHE[cache_key]
     h, w = image.shape[:2]
-    uv = np.concatenate([r.uv[r.selected] for r in routes])
+    uv = (
+        np.concatenate([r.uv[r.selected] for r in routes])
+        if (not repeat and layout is None) or layout is not None
+        else None
+    )
     # A wrapping, non-block-sized source (512 x 249 in the cache) needs a
     # whole number of BC3 blocks in D3D9. Sample normalized texel centres
     # on the next complete block grid for the mip chain, keeping a period of one.
@@ -177,7 +215,7 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
             r.uv[r.selected] = mapped[start:end]
             start = end
     rgba = np.zeros((height, width, 4), np.uint8)
-    blocks, sw, sh, fmt = xds.untile(path.read_bytes())
+    blocks, sw, sh, fmt = _untiled(path)
     src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" and (sw, sh) == (w, h) else None
     for (x, y), (dx, dy), (u, v) in rects:
         rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
@@ -193,7 +231,12 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
             dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4, :8] = src[
                 np.arange(y // 4, (y + dy) // 4)[:, None] % (h // 4), np.arange(x // 4, (x + dx) // 4) % (w // 4), :8
             ]
-    return bytes(data)
+    out_bytes = bytes(data)
+    if cache_key is not None:
+        _REPEAT_PACK_CACHE[cache_key] = out_bytes
+        while len(_REPEAT_PACK_CACHE) > _REPEAT_PACK_KEEP:
+            del _REPEAT_PACK_CACHE[next(iter(_REPEAT_PACK_CACHE))]
+    return out_bytes
 
 
 def prepare_body(car, lods, *, for_plates=False):
@@ -205,7 +248,7 @@ def prepare_body(car, lods, *, for_plates=False):
     """
     from dsfforza.convert import cutout, trim_art
 
-    atlases = fm.AtlasCache(car.folder)
+    atlases = fm.AtlasCache(car.folder, read_only=True)
     available = trims.settings(car.folder).keys()
     # Without the shared map, keep #797's nodamage cutout for atlas-range UVs.
     body, cut = cutout.cut_alpha_tested(car.body, atlases, lods=lods, native=CUTOUT | (trims.CLIPPED & available))
@@ -230,7 +273,7 @@ def classified_body(body, folder, lods):
     if not lods or not (native := trims.settings(folder).keys()):
         return body
     skip = {sub.material.lower() for s in body for sub in s.subsections if sub.lod in lods} - native
-    return trim_art.split_trim_art(body, fm.AtlasCache(folder), lods=lods, native=skip)[0]
+    return trim_art.split_trim_art(body, fm.AtlasCache(folder, read_only=True), lods=lods, native=skip)[0]
 
 
 def _eligible(section, sub, tech, native):
@@ -333,7 +376,7 @@ def _pack_family(result, folder, family, groups, image, routes):
 
 def plan(folder, sections, lods, wheels, *, encode=True):
     result = Plan()
-    atlases = fm.AtlasCache(folder)
+    atlases = fm.AtlasCache(folder, read_only=True)
     body_settings = fm.shader_settings(folder)
     native = trims.settings(folder)
     root = folder.parent / trims.FOLDER

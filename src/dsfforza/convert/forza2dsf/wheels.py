@@ -363,21 +363,18 @@ def wheel_has_rim(sections, lod: int, centre=(0.0, 0.0, 0.0)) -> bool:
     from dsfforza.convert import forza_materials as fm
 
     rim = whole = 0.0
+    cy, cz = centre[1], centre[2]
     for s in sections:
         for sub in s.subsections:
             n = sub.material.lower()
             role, family = fm.classify_wheel(n)
             if sub.lod != lod or role == fm.TYRE or is_blur_disc(sub):
                 continue
-            pool = s.vertices_for(sub)
-            reach = max(
-                (
-                    math.hypot(pool[i].position[1] - centre[1], pool[i].position[2] - centre[2])
-                    for t in sub.triangles()
-                    for i in t
-                ),
-                default=0.0,
-            )
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            pos = carbin.pool_arrays(s.vertices_for(sub))[0][np.unique(t_arr)]
+            reach = float(np.hypot(pos[:, 1] - cy, pos[:, 2] - cz).max())
             whole = max(whole, reach)
             if role == fm.TEXTURED and family == fm.WHEEL and "inner" not in n:
                 rim = max(rim, reach)
@@ -410,9 +407,10 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
                 if sub.lod != lod or "shadow" in n or n.startswith("ghost"):
                     continue
                 pool = s.vertices_for(sub)
-                tris = np.array([[pool[i].position for i in t] for t in sub.triangles()], dtype=np.float64)
-                if not len(tris):
+                t_arr = carbin.sub_tri_array(sub)
+                if not len(t_arr):
                     continue
+                tris = carbin.pool_arrays(pool)[0][t_arr]
                 if wheel_role(sub.material) == "tyre":
                     tr = np.hypot(tris[..., 1] - cy, tris[..., 2] - cz)
                     # its inner radius; DOD_ViperSRT10_03's tyre mesh also closes the wheel at r 0
@@ -596,10 +594,12 @@ def wheel_blur_skies(sections, lod: int, skies_at, drawn, albedo=None, *, sectio
                 source = min(rims, default=lod)
             src_sections = sections if source == lod or sections_at is None else sections_at(source)
             pool = disc_section.vertices_for(sub)
-            ids = sorted({i for t in sub.triangles() for i in t})
-            if not ids:
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
                 continue
-            yz = np.array([pool[i].position[1:] for i in ids], dtype=np.float64)
+            ids_arr = np.unique(t_arr)
+            ids = ids_arr.tolist()
+            yz = carbin.pool_arrays(pool)[0][ids_arr, 1:]
             centre = yz.mean(0)  # the dish is rings of evenly spaced vertices round the axle
             radius = np.hypot(yz[:, 0] - centre[0], yz[:, 1] - centre[1])
             knots, ring_of = np.unique(np.round(radius, 9), return_inverse=True)
@@ -1639,6 +1639,10 @@ def _wheel_directions(nrm):
     ).reshape(-1, 3)
 
 
+_ARCH_BODY_CACHE: dict[tuple, tuple] = {}
+_ARCH_TREE_CACHE: dict[tuple, tuple] = {}
+
+
 @dataclass(frozen=True)
 class WheelArches:
     """The unsteered hubs that share one bake, in Forza body coordinates."""
@@ -1651,7 +1655,10 @@ class WheelArches:
         # Keep the sections alive for as long as their IDs are in the bake cache.
         object.__setattr__(self, "body_ids", tuple(map(id, self.sections)))
 
-    def frames(self):
+    def _body_tris(self) -> np.ndarray:
+        hit = _ARCH_BODY_CACHE.get(self.body_ids)
+        if hit is not None and len(hit[0]) == len(self.sections) and all(a is b for a, b in zip(hit[0], self.sections)):
+            return hit[1]
         from dsfforza.convert import forza_materials as fm
 
         # The same finest exterior geometry for every wheel LOD (as in car._arch_fit_wheels).
@@ -1663,8 +1670,40 @@ class WheelArches:
             if sub.lod == lod and fm.classify(sub.material)[0] not in (fm.SKIP, fm.GLASS)
         ]
         body = np.concatenate(parts) if parts else np.empty((0, 3, 3))
+        if len(_ARCH_BODY_CACHE) >= 8:
+            _ARCH_BODY_CACHE.clear()
+        _ARCH_BODY_CACHE[self.body_ids] = (self.sections, body)
+        return body
+
+    def frames(self):
+        body = self._body_tris()
         # Placement turns about y. The negative DSF side turns back again (UPVH).
         return tuple((body - hub) * (side, 1, side) for hub, side in self.hubs)
+
+    def trees(self):
+        """Cached (_arch_tree(tri)) per hub (pre-filtered for finite triangles)."""
+        out = []
+        body = None
+        for hub, side in self.hubs:
+            tkey = (self.body_ids, hub, side)
+            hit = _ARCH_TREE_CACHE.get(tkey)
+            if (
+                hit is not None
+                and len(hit[0]) == len(self.sections)
+                and all(a is b for a, b in zip(hit[0], self.sections))
+            ):
+                out.append(hit[1])
+                continue
+            if body is None:
+                body = self._body_tris()
+            tri = (body - hub) * (side, 1, side)
+            tri = tri[np.isfinite(tri).all((1, 2))]
+            tree = _arch_tree(tri) if len(tri) else None
+            if len(_ARCH_TREE_CACHE) >= 16:
+                _ARCH_TREE_CACHE.clear()
+            _ARCH_TREE_CACHE[tkey] = (self.sections, tree)
+            out.append(tree)
+        return tuple(out)
 
 
 def wheel_arches(body, place, front, rear):
@@ -1786,11 +1825,18 @@ def _blocked_turn(rays, tri):
     """Measure the union of blocked intervals on each ray's upper half-turn."""
     from dsfforza import _accel
 
-    tri = tri[np.isfinite(tri).all((1, 2))]
-    tri = tri[tri[:, :, 0].max(1) >= rays[:, 0].min()]
-    if not len(tri):
+    if tri is None:
         return np.zeros(len(rays))
-    bounds, faces = _arch_tree(tri)
+    if isinstance(tri, tuple) and len(tri) == 2:
+        bounds, faces = tri
+        if not len(faces):
+            return np.zeros(len(rays))
+    else:
+        tri = tri[np.isfinite(tri).all((1, 2))]
+        tri = tri[tri[:, :, 0].max(1) >= rays[:, 0].min()]
+        if not len(tri):
+            return np.zeros(len(rays))
+        bounds, faces = _arch_tree(tri)
     blocked = _accel.wheel_turn(rays, bounds, faces)
     if blocked is not None:
         return blocked
@@ -1887,7 +1933,8 @@ def wheel_skies(sections, lod: int, fit=(1.0, 1.0), *, arches=None) -> dict:
     if arches is None:
         skies = wheel_sky(points, normals, tris)
     else:
-        skies = wheel_sky(points, normals, tris, arches=arches.frames())
+        arch_data = arches.trees() if hasattr(arches, "trees") else arches.frames()
+        skies = wheel_sky(points, normals, tris, arches=arch_data)
     out = dict(zip(keys, skies))
     if len(_wheel_sky_cache) > 32:
         _wheel_sky_cache.clear()
@@ -2014,31 +2061,143 @@ def rest_offsets(params: dict[int, float], front_z: float, rear_z: float) -> dic
     return out
 
 
+def _tri_max_edges(tris: np.ndarray) -> np.ndarray:
+    e0 = tris[:, 1] - tris[:, 0]
+    e1 = tris[:, 2] - tris[:, 1]
+    e2 = tris[:, 0] - tris[:, 2]
+    return np.sqrt(
+        np.maximum(
+            np.maximum((e0 * e0).sum(axis=1), (e1 * e1).sum(axis=1)),
+            (e2 * e2).sum(axis=1),
+        )
+    )
+
+
 def near_points(
-    body: np.ndarray, hub: np.ndarray, reach: float, step: float = SAMPLE_STEP, *, bounds=None
+    body: np.ndarray, hub: np.ndarray, reach: float, step: float = SAMPLE_STEP, *, bounds=None, tri_edges=None
 ) -> np.ndarray:
     """Points on the body triangles within ``reach`` of the hub (box test), sampled about
     every ``step`` metres."""
     lo, hi = hub - reach, hub + reach
     tmin, tmax = bounds if bounds is not None else (body.min(axis=1), body.max(axis=1))
-    sel = body[np.all((tmax >= lo) & (tmin <= hi), axis=1)]
+    mask = np.all((tmax >= lo) & (tmin <= hi), axis=1)
+    sel = body[mask]
     if not len(sel):
         return np.zeros((0, 3))
-    edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
+    edges = tri_edges[mask] if tri_edges is not None else _tri_max_edges(sel)
     ns = np.clip(np.ceil(edges / step).astype(int), 1, 80)
     out = []
-    for n in np.unique(ns):
-        tri = sel[ns == n]
-        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
-        keep = i + j <= n
-        a, b = i[keep] / n, j[keep] / n
-        w = np.stack((1 - a - b, a, b), axis=1)  # (S, 3)
-        # Single BLAS dgemm: same weighted sums as einsum("sk,tkc->tsc", w, tri)
+    order = np.argsort(ns, kind="mergesort")
+    s_ns = ns[order]
+    cuts = np.flatnonzero(s_ns[1:] != s_ns[:-1]) + 1
+    starts = np.r_[0, cuts]
+    stops = np.r_[cuts, len(s_ns)]
+    for a, b in zip(starts.tolist(), stops.tolist(), strict=True):
+        n = int(s_ns[a])
+        tri = sel[order[a:b]]
+        w = _bary_weights(n)
         b_mat = np.ascontiguousarray(tri.transpose(1, 0, 2).reshape(3, -1))
         pts_n = (w @ b_mat).reshape(len(w), len(tri), 3).transpose(1, 0, 2).reshape(-1, 3)
         out.append(pts_n)
-    pts = np.concatenate(out)
+    pts = out[0] if len(out) == 1 else np.concatenate(out)
     return pts[np.all((pts >= lo) & (pts <= hi), axis=1)]
+
+
+def _arch_wheel_gap(
+    body: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+    width: float,
+    _outboard: float,
+    reach: float,
+    *,
+    bounds=None,
+    tri_edges=None,
+) -> float:
+    """Exact equivalent of ``wheel_clearance.gap(near_points(body, centre, reach), Wheel(...))``
+    for an unsteered wheel at ``centre`` with zero offset, pre-culling triangles strictly inboard
+    of ``centre[0]`` or strictly inside ``TYRE_CORE * radius`` before sampling."""
+    from dsfforza.convert.wheel_clearance import TYRE_CORE
+
+    lo, hi = centre - reach, centre + reach
+    tmin, tmax = bounds if bounds is not None else (body.min(axis=1), body.max(axis=1))
+    cx, cy, cz = float(centre[0]), float(centre[1]), float(centre[2])
+    mask = (
+        (tmax[:, 0] >= lo[0])
+        & (tmin[:, 0] <= hi[0])
+        & (tmax[:, 1] >= lo[1])
+        & (tmin[:, 1] <= hi[1])
+        & (tmax[:, 2] >= lo[2])
+        & (tmin[:, 2] <= hi[2])
+    )
+    # Only points with (pt_x - cx) * outboard >= 0 contribute to wc.gap (convex combination).
+    if cx > 0.0:
+        mask &= tmax[:, 0] >= cx - 1e-12
+    else:
+        mask &= tmin[:, 0] <= cx + 1e-12
+    sel_idx = np.flatnonzero(mask)
+    if not len(sel_idx):
+        return math.inf
+    sel = body[sel_idx]
+    core_r = TYRE_CORE * radius
+    # Distance to axis (cy, cz) is convex, so its max on a triangle is at one of the 3 corners.
+    r2_max = ((sel[:, :, 1] - cy) ** 2 + (sel[:, :, 2] - cz) ** 2).max(axis=1)
+    keep_core = r2_max > (core_r - 1e-9) ** 2
+    if not keep_core.any():
+        return math.inf
+    if not keep_core.all():
+        sel_idx = sel_idx[keep_core]
+        sel = sel[keep_core]
+    edges = tri_edges[sel_idx] if tri_edges is not None else _tri_max_edges(sel)
+    ns = np.clip(np.ceil(edges / SAMPLE_STEP).astype(int), 1, 80)
+    tri_all_in = (
+        (tmin[sel_idx, 0] >= lo[0])
+        & (tmax[sel_idx, 0] <= hi[0])
+        & (tmin[sel_idx, 1] >= lo[1])
+        & (tmax[sel_idx, 1] <= hi[1])
+        & (tmin[sel_idx, 2] >= lo[2])
+        & (tmax[sel_idx, 2] <= hi[2])
+    )
+    half_w = width / 2.0
+    best = math.inf
+    order = np.argsort(ns, kind="mergesort")
+    s_ns = ns[order]
+    cuts = np.flatnonzero(s_ns[1:] != s_ns[:-1]) + 1
+    starts = np.r_[0, cuts]
+    stops = np.r_[cuts, len(s_ns)]
+    for a, b in zip(starts.tolist(), stops.tolist(), strict=True):
+        n = int(s_ns[a])
+        grp = order[a:b]
+        tri = sel[grp]
+        w = _bary_weights(n)
+        b_mat = np.ascontiguousarray(tri.transpose(1, 0, 2).reshape(3, -1))
+        pts = (w @ b_mat).reshape(len(w), len(tri), 3).transpose(1, 0, 2).reshape(-1, 3)
+        if not bool(tri_all_in[grp].all()):
+            pts = pts[
+                (pts[:, 0] >= lo[0])
+                & (pts[:, 0] <= hi[0])
+                & (pts[:, 1] >= lo[1])
+                & (pts[:, 1] <= hi[1])
+                & (pts[:, 2] >= lo[2])
+                & (pts[:, 2] <= hi[2])
+            ]
+            if not len(pts):
+                continue
+        dx = pts[:, 0] - cx
+        out = dx if cx > 0.0 else -dx
+        keep_x = out >= 0.0
+        if not keep_x.any():
+            continue
+        r = np.hypot(pts[keep_x, 1] - cy, pts[keep_x, 2] - cz)
+        keep_r = r > core_r
+        if not keep_r.any():
+            continue
+        q1 = r[keep_r] - radius
+        q2 = out[keep_x][keep_r] - half_w
+        sdf = np.minimum(np.maximum(q1, q2), 0.0) + np.hypot(np.maximum(q1, 0.0), np.maximum(q2, 0.0))
+        val = float(sdf.min())
+        best = min(best, val)
+    return best
 
 
 def in_band(measure: str, axle: str, value_mm) -> bool:
@@ -2095,12 +2254,18 @@ def _bary_weights(n: int) -> np.ndarray:
 
 def _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid):
     fi0, fi1, ui0, ui1 = tri_bounds
-    keep = [
-        ti
-        for ti in idx_n.tolist()
-        if tri_max_x[ti] > float(depth_grid[fi0[ti] : fi1[ti] + 1, ui0[ti] : ui1[ti] + 1].min())
-    ]
-    return np.array(keep, dtype=np.intp)
+    f0, f1, u0, u1 = fi0[idx_n], fi1[idx_n], ui0[idx_n], ui1[idx_n]
+    single = (f0 == f1) & (u0 == u1)
+    if single.all():
+        return idx_n[tri_max_x[idx_n] > depth_grid[f0, u0]]
+    keep = np.zeros(len(idx_n), dtype=bool)
+    if single.any():
+        keep[single] = tri_max_x[idx_n[single]] > depth_grid[f0[single], u0[single]]
+    for pos in np.flatnonzero(~single).tolist():
+        ti = int(idx_n[pos])
+        if tri_max_x[ti] > float(depth_grid[fi0[ti] : fi1[ti] + 1, ui0[ti] : ui1[ti] + 1].min()):
+            keep[pos] = True
+    return idx_n[keep]
 
 
 def _scatter_depth_needed(tc, w, *, all_in: bool, depth_flat, needed_flat, params) -> None:
@@ -2194,11 +2359,63 @@ def _scatter_depth_full(tc, w, *, all_in: bool, depth_flat, params) -> int:
     return cnt
 
 
-def _filter_needed_tris(sel, fi0, fi1, ui0, ui1, needed, n_grid: int):
+def _filter_needed_tris(sel, fi0, fi1, ui0, ui1, needed, n_grid: int, sel_edges=None):
     sat = np.zeros((n_grid + 1, n_grid + 1), dtype=np.int32)
     sat[1:, 1:] = needed.cumsum(axis=0).cumsum(axis=1)
     touches = (sat[fi1 + 1, ui1 + 1] - sat[fi0, ui1 + 1] - sat[fi1 + 1, ui0] + sat[fi0, ui0]) > 0
-    return sel[touches], fi0[touches], fi1[touches], ui0[touches], ui1[touches]
+    edges_out = sel_edges[touches] if sel_edges is not None else None
+    return sel[touches], fi0[touches], fi1[touches], ui0[touches], ui1[touches], edges_out
+
+
+def _scatter_side_depth_pass(
+    p_idx,
+    *,
+    cull_upfront: bool,
+    cull_groups: bool,
+    sel,
+    ns,
+    tri_max_x,
+    tri_bounds,
+    tri_all_in,
+    depth_grid,
+    depth_flat,
+    needed_flat,
+    params,
+    total_pts: int,
+) -> int:
+    if not len(p_idx):
+        return total_pts
+    if cull_upfront and total_pts >= 20:
+        p_idx = _cull_occluded_tris(p_idx, tri_max_x, tri_bounds, depth_grid)
+        if not len(p_idx):
+            return total_pts
+    p_ns = ns[p_idx]
+    order = np.argsort(-p_ns, kind="mergesort")
+    s_idx = p_idx[order]
+    s_ns = p_ns[order]
+    cuts = np.flatnonzero(s_ns[1:] != s_ns[:-1]) + 1
+    starts = np.r_[0, cuts]
+    stops = np.r_[cuts, len(s_ns)]
+    for a, b in zip(starts.tolist(), stops.tolist(), strict=True):
+        n = int(s_ns[a])
+        idx_n = s_idx[a:b]
+        if cull_groups and total_pts >= 20:
+            idx_n = _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid)
+            if not len(idx_n):
+                continue
+        tri, all_in_n = sel[idx_n], tri_all_in[idx_n]
+        w = _bary_weights(n)
+        chunk_t = max(1, 200_000 // max(1, len(w)))
+        for start in range(0, len(tri), chunk_t):
+            tc = tri[start : start + chunk_t]
+            all_in = bool(all_in_n[start : start + chunk_t].all())
+            if needed_flat is not None:
+                _scatter_depth_needed(
+                    tc, w, all_in=all_in, depth_flat=depth_flat, needed_flat=needed_flat, params=params
+                )
+            else:
+                total_pts += _scatter_depth_full(tc, w, all_in=all_in, depth_flat=depth_flat, params=params)
+    return total_pts
 
 
 def _side_depth_from_tris(
@@ -2211,6 +2428,7 @@ def _side_depth_from_tris(
     *,
     bounds=None,
     needed: np.ndarray | None = None,
+    tri_edges=None,
 ):
     """Exact equivalent of near_points + side_depth, streaming each triangle-subdivision
     group straight into the depth grid without materialising the full point cloud.
@@ -2218,9 +2436,11 @@ def _side_depth_from_tris(
     touches `needed` are rasterized and `depth_grid[~needed]` is left NaN."""
     lo, hi = centre - extent, centre + extent
     tmin, tmax = bounds if bounds is not None else (body.min(axis=1), body.max(axis=1))
-    sel = body[np.all((tmax >= lo) & (tmin <= hi), axis=1)]
-    if not len(sel):
+    box_mask = np.all((tmax >= lo) & (tmin <= hi), axis=1)
+    sel_idx = np.flatnonzero(box_mask)
+    if not len(sel_idx):
         return None
+    sel = body[sel_idx]
     n_grid = int(math.ceil(2 * extent / ARCH_CELL))
     origin = np.array([centre[2] - extent, centre[1] - extent])
     inv_cell, r2 = 1.0 / ARCH_CELL, radius * radius
@@ -2232,8 +2452,9 @@ def _side_depth_from_tris(
     fi1 = np.clip(np.floor((sel[:, :, 2].max(axis=1) - oz) * inv_cell).astype(np.int32), 0, n_grid - 1)
     ui0 = np.clip(np.floor((sel[:, :, 1].min(axis=1) - oy) * inv_cell).astype(np.int32), 0, n_grid - 1)
     ui1 = np.clip(np.floor((sel[:, :, 1].max(axis=1) - oy) * inv_cell).astype(np.int32), 0, n_grid - 1)
+    sel_edges = tri_edges[sel_idx] if tri_edges is not None else None
     if use_needed:
-        sel, fi0, fi1, ui0, ui1 = _filter_needed_tris(sel, fi0, fi1, ui0, ui1, needed, n_grid)
+        sel, fi0, fi1, ui0, ui1, sel_edges = _filter_needed_tris(sel, fi0, fi1, ui0, ui1, needed, n_grid, sel_edges)
     gf = origin[0] + (np.arange(n_grid) + 0.5) * ARCH_CELL
     gu = origin[1] + (np.arange(n_grid) + 0.5) * ARCH_CELL
     in_circ = (gf[:, None] - cz) ** 2 + (gu[None, :] - cy) ** 2 < r2
@@ -2248,31 +2469,28 @@ def _side_depth_from_tris(
         needed_flat = None
     params = (n_grid, oz, oy, inv_cell, cz, cy, r2, face, outboard, box)
     if len(sel):
-        edges = np.linalg.norm(sel[:, [1, 2, 0]] - sel, axis=2).max(axis=1)
+        edges = sel_edges if sel_edges is not None else _tri_max_edges(sel)
         ns = np.clip(np.ceil(edges / (ARCH_CELL / 2)).astype(int), 1, 80)
         tri_max_x = (sel[:, :, 0] * outboard).max(axis=1)
         tri_bounds = (fi0, fi1, ui0, ui1)
         tri_all_in = (sel.min(axis=1) >= lo).all(axis=1) & (sel.max(axis=1) <= hi).all(axis=1)
         outer = tri_max_x >= face - 0.05
-        for pass_mask in (outer, ~outer):
-            for n in np.unique(ns[pass_mask])[::-1]:
-                idx_n = np.flatnonzero(pass_mask & (ns == n))
-                if total_pts >= 20 and n >= 2:
-                    idx_n = _cull_occluded_tris(idx_n, tri_max_x, tri_bounds, depth_grid)
-                if not len(idx_n):
-                    continue
-                tri, all_in_n = sel[idx_n], tri_all_in[idx_n]
-                w = _bary_weights(int(n))
-                chunk_t = max(1, 200_000 // max(1, len(w)))
-                for start in range(0, len(tri), chunk_t):
-                    tc = tri[start : start + chunk_t]
-                    all_in = bool(all_in_n[start : start + chunk_t].all())
-                    if needed_flat is not None:
-                        _scatter_depth_needed(
-                            tc, w, all_in=all_in, depth_flat=depth_flat, needed_flat=needed_flat, params=params
-                        )
-                    else:
-                        total_pts += _scatter_depth_full(tc, w, all_in=all_in, depth_flat=depth_flat, params=params)
+        for pass_i, pass_mask in enumerate((outer, ~outer)):
+            total_pts = _scatter_side_depth_pass(
+                np.flatnonzero(pass_mask),
+                cull_upfront=pass_i == 1,
+                cull_groups=pass_i == 0,
+                sel=sel,
+                ns=ns,
+                tri_max_x=tri_max_x,
+                tri_bounds=tri_bounds,
+                tri_all_in=tri_all_in,
+                depth_grid=depth_grid,
+                depth_flat=depth_flat,
+                needed_flat=needed_flat,
+                params=params,
+                total_pts=total_pts,
+            )
     if total_pts < 20:
         return None
     depth_grid[(~needed | np.isinf(depth_grid)) if use_needed else np.isinf(depth_grid)] = np.nan
@@ -2464,6 +2682,7 @@ def arch_fit_wheel(
     outboard: float,
     *,
     bounds=None,
+    tri_edges=None,
 ) -> tuple[float, float | None, float | None]:
     """Physical wheel-to-arch readings for one wheel at ``centre`` on ``body`` (metres):
     ``(gap, lateral, dy)`` where ``gap`` is the 3D clearance from the tyre's outboard half to
@@ -2471,12 +2690,8 @@ def arch_fit_wheel(
     outer sidewall minus the arch's fender crest (positive = protrudes outside fender), and
     ``dy`` is the vertical offset of the arch opening's centre from the tyre's centre
     (``arch_vertical_offset``; 0 = concentric)."""
-    from dsfforza.convert import wheel_clearance as wc
-
     reach = math.hypot(radius, width / 2) + 0.08
-    pts = near_points(body, centre, reach, bounds=bounds)
-    wheel = wc.Wheel("W", np.asarray(centre, dtype=np.float64), True, radius, width, np.zeros(3))
-    gap = wc.gap(pts, wheel)
+    gap = _arch_wheel_gap(body, centre, radius, width, outboard, reach, bounds=bounds, tri_edges=tri_edges)
 
     extent = ARCH_REACH * radius + 0.05
     c0 = np.array([centre[2], centre[1]])
@@ -2491,7 +2706,15 @@ def arch_fit_wheel(
     needed = np.zeros((n_grid, n_grid), dtype=bool)
     needed[ii[ok], jj[ok]] = True
     got = _side_depth_from_tris(
-        body, centre, outboard, extent, radius, abs(centre[0]) + width / 2, bounds=bounds, needed=needed
+        body,
+        centre,
+        outboard,
+        extent,
+        radius,
+        abs(centre[0]) + width / 2,
+        bounds=bounds,
+        needed=needed,
+        tri_edges=tri_edges,
     )
     if got is None:
         return gap, None, None

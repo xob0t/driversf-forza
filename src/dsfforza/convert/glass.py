@@ -1346,7 +1346,17 @@ class Donors:
         return self._windows[key]
 
 
-_LIBRARY: dict = {}  # cache key -> (DonorSets, {car: interior entry}, {car: exterior entry})
+_LIBRARY: dict = {}  # cache key -> (DonorSets, {car: interior entry}, {car: exterior entry}, OrderedDict loaded)
+_LOADED_HOSTS_MAX = 32
+_GLASS_SOURCE_DIGEST_CACHE: list[bytes] = []
+
+
+def _glass_source_digest() -> bytes:
+    if not _GLASS_SOURCE_DIGEST_CACHE:
+        import hashlib
+
+        _GLASS_SOURCE_DIGEST_CACHE.append(hashlib.blake2b(Path(__file__).read_bytes(), digest_size=16).digest())
+    return _GLASS_SOURCE_DIGEST_CACHE[0]
 
 
 def _donor_cache_dir() -> Path | None:
@@ -1374,6 +1384,7 @@ def donor_library(stream) -> Donors:
     import hashlib
     import os
     import pickle
+    from collections import OrderedDict
 
     from dsfforza.formats.chnk import parse_entry
     from dsfforza.formats.vehicles import open_shallow
@@ -1381,7 +1392,7 @@ def donor_library(stream) -> Donors:
     st = os.fstat(stream.fileno())
     h = hashlib.blake2b(digest_size=12)
     h.update(f"{DONOR_CACHE_VERSION} {sys.version_info[:2]} {st.st_size} {st.st_mtime_ns}".encode())
-    h.update(Path(__file__).read_bytes())
+    h.update(_glass_source_digest())
     key = h.hexdigest()
     if key not in _LIBRARY:
         # Shallow depth=0 root + SSIC only: avoids duplicating a 60 MiB parsed tree of the
@@ -1412,12 +1423,14 @@ def donor_library(stream) -> Donors:
 
                 with contextlib.suppress(OSError):
                     _fs.write_atomic(path, pickle.dumps(sets))
-        _LIBRARY[key] = (sets, interiors, exteriors, {})
+        _LIBRARY[key] = (sets, interiors, exteriors, OrderedDict())
     sets, interiors, exteriors, loaded = _LIBRARY[key]
 
     def load(car, s9):
         hit = loaded.get(car)
-        if hit is None:
+        if hit is not None:
+            loaded.move_to_end(car)
+        else:
             ext_orig = exteriors.get(car)
             windows = host_windows(
                 stream,
@@ -1427,6 +1440,8 @@ def donor_library(stream) -> Donors:
             )
             hit = {tuple(w.s9): w for w in windows}
             loaded[car] = hit
+            while len(loaded) > _LOADED_HOSTS_MAX:
+                loaded.popitem(last=False)
         return hit[s9]
 
     return Donors(sets=list(sets), load=load)

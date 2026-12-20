@@ -20,9 +20,11 @@ import {
   probePickedForzaFiles,
   queryHandlePermission,
   readStoredZipMember,
+  recommendedWorkerCount,
   requestHandlePermission,
   saveGameHandle,
   scanForzaDirectoryHandle,
+  syncManagerFilesToGameSource,
   triggerDownload,
 } from "./fs-bridge.js";
 import {
@@ -30,9 +32,16 @@ import {
   canWriteUnpackedPackage,
   checkGameRuntime,
   checkPluginCapabilitiesForRequires,
+  clearSha256Cache,
   installTextRuntimeFiles,
 } from "./runtime-check.js";
-import { ddsBufferToBlob, ddsFileToBlob, terminateThumbWorkers } from "./dds-decode.js";
+import {
+  ddsBufferToBlob,
+  ddsFileToBlob,
+  pauseThumbWorkers,
+  resumeThumbWorkers,
+  terminateThumbWorkers,
+} from "./dds-decode.js";
 import { PersistentThumbCache, ViewportThumbQueue, seedThumbFromDds } from "./thumb-queue.js";
 import { wireRosterSelection } from "./roster-selection.js";
 
@@ -47,6 +56,8 @@ class PyodideWorkerClient {
     this.nextId = 1;
     this.pending = new Map();
     this.initialized = false;
+    this._initPromise = null;
+    this._initResult = null;
     this.terminated = false;
     this.crashed = false;
     this.lastPrepareSig = null;
@@ -81,6 +92,7 @@ class PyodideWorkerClient {
     this.worker.onerror = (err) => {
       this.crashed = true;
       this.terminated = true;
+      this._initPromise = null;
       for (const { reject } of this.pending.values()) {
         reject(new Error(err?.message || "Web Worker crashed"));
       }
@@ -106,15 +118,25 @@ class PyodideWorkerClient {
   }
 
   async ensureInit(manifest) {
-    if (this.initialized) return;
+    if (this.initialized) return this._initResult;
+    if (this._initPromise) return this._initPromise;
     const baseUrl = new URL("./", window.location.href).href;
-    const res = await this.call("init", { manifest, baseUrl });
-    this.initialized = true;
-    return res;
+    this._initPromise = this.call("init", { manifest, baseUrl })
+      .then((res) => {
+        this.initialized = true;
+        this._initResult = res;
+        return res;
+      })
+      .catch((err) => {
+        this._initPromise = null;
+        throw err;
+      });
+    return this._initPromise;
   }
 
   terminate() {
     this.terminated = true;
+    this._initPromise = null;
     for (const { reject } of this.pending.values()) {
       reject(new Error("Worker terminated"));
     }
@@ -140,6 +162,7 @@ const state = {
   currentBuilder: null,
   discoveryWorker: null,
   lastPrewarmSig: null,
+  opfsAvailable: true,
   opfsVersion: 0,
   buildGeneration: 0,
   discovering: false,
@@ -429,19 +452,29 @@ async function getDiscoveryWorker() {
       },
     );
   }
-  if (!state.discoveryWorker.initialized) {
+  const worker = state.discoveryWorker;
+  if (!worker.initialized) {
     setIndicator(dom.pillPyodide, "warn", "Loading…");
     try {
-      const initRes = await state.discoveryWorker.ensureInit(state.manifest);
+      const initRes = await worker.ensureInit(state.manifest);
       updateRuntimePills(initRes?.runtime);
     } catch (err) {
       setIndicator(dom.pillPyodide, "warn", "Failed to start");
-      state.discoveryWorker.terminate();
-      state.discoveryWorker = null;
+      if (state.discoveryWorker === worker) {
+        worker.terminate();
+        state.discoveryWorker = null;
+      }
       throw err;
     }
   }
-  return state.discoveryWorker;
+  return worker;
+}
+
+function prebootDiscoveryWorker() {
+  if (!state.manifest) return;
+  getDiscoveryWorker().catch((err) => {
+    appendLog(`[pyodide] Background pre-boot deferred: ${err?.message || err}`);
+  });
 }
 
 // --- Step 1: Game folder & Forza sources ----------------------------------------------------
@@ -535,6 +568,7 @@ async function rescan() {
   state.lastPrewarmSig = null;
   state.gameSource?.invalidateCarHandleCache?.();
   clearCarThumbs();
+  prebootDiscoveryWorker();
   const [checklist, autoForza] = await Promise.all([
     runRuntimeChecklist(),
     state.gameSource.scanForzaSources(),
@@ -1356,16 +1390,11 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
   }
 
   if (state.gameSource.writable) {
-    for (const rel of res.deletes || []) {
-      await state.gameSource.removePath(rel);
-    }
-    // Replace dsfcars/generated cleanly before writing updated generated files.
-    if ((res.files || []).some((f) => f.path.startsWith("dsfcars/generated/"))) {
-      await state.gameSource.removePath("dsfcars/generated");
-    }
-    for (const file of res.files || []) {
-      await state.gameSource.writeFile(file.path, file.bytes);
-    }
+    await syncManagerFilesToGameSource(state.gameSource, {
+      deletes: res.deletes || [],
+      files: res.files || [],
+      concurrency: 6,
+    });
     return { mode: "direct", written: res.files?.length || 0, warnings: res.warnings || [], status: res.status || null };
   }
 
@@ -1602,6 +1631,298 @@ function appendBuildCard(res) {
   dom.buildFeed.prepend(card);
 }
 
+const BACKDROP_CHUNK_SIZE = 6;
+
+async function runParallelPrewarm({
+  workers,
+  workerInitPromises,
+  gameFiles,
+  forzaFiles,
+  buildSig,
+  slotStates,
+}) {
+  const discovery = workers[0];
+  const startedAt = Date.now();
+  if (workers.length <= 1) {
+    slotStates[0] = { busy: true, text: "prewarming shared caches..." };
+    renderWorkerSlots(slotStates);
+    const prewarmRes = await discovery.call("prewarm", {
+      gameFiles,
+      forzaFiles,
+      includeBackdrop: true,
+    });
+    state.opfsAvailable = prewarmRes.opfsAvailable !== false;
+    state.lastPrewarmSig = buildSig;
+    state.opfsVersion++;
+    discovery.lastPrepareSig = buildSig;
+    discovery.lastPrepareOpfsVersion = state.opfsVersion;
+    discovery.lastMountedForza = prewarmRes.mountedForza || [];
+    appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
+    return;
+  }
+
+  // Phase 0: Plan & extract base game_data on Worker 0 while extra workers boot in parallel.
+  slotStates[0] = { busy: true, text: "checking shared caches..." };
+  renderWorkerSlots(slotStates);
+  const plan = await discovery.call("prewarmPlan", {
+    gameFiles,
+    forzaFiles,
+    includeBackdrop: true,
+  });
+  state.opfsVersion++;
+  discovery.lastPrepareSig = buildSig;
+  discovery.lastPrepareOpfsVersion = state.opfsVersion;
+  discovery.lastMountedForza = plan.mountedForza || [];
+
+  if (state.cancelRequested) return;
+
+  if (!plan.opfsAvailable) {
+    // Without OPFS, workers cannot share written caches via storage; fall back cleanly to Worker 0
+    // for both prewarm and subsequent car conversion (including warm builds).
+    state.opfsAvailable = false;
+    slotStates[0] = { busy: true, text: "prewarming shared caches..." };
+    renderWorkerSlots(slotStates);
+    const prewarmRes = await discovery.call("prewarm", {
+      gameFiles,
+      forzaFiles,
+      includeBackdrop: true,
+    });
+    state.opfsAvailable = false;
+    state.lastPrewarmSig = buildSig;
+    state.opfsVersion++;
+    discovery.lastPrepareSig = buildSig;
+    discovery.lastPrepareOpfsVersion = state.opfsVersion;
+    discovery.lastMountedForza = prewarmRes.mountedForza || [];
+    appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
+    return;
+  }
+  state.opfsAvailable = true;
+
+  // Ensure all extra workers are booted, OPFS-synced, and mounted so every worker helps prewarm.
+  dom.buildSummaryText.textContent = `Preparing ${workers.length} workers for parallel cache setup...`;
+  let prepFirstErr = null;
+  await Promise.allSettled(
+    workers.map(async (w, idx) => {
+      if (idx === 0) return;
+      try {
+        const initRes = await workerInitPromises[idx];
+        if (!initRes.ok) throw initRes.err;
+        if (prepFirstErr || state.cancelRequested) return;
+        if (
+          w.lastPrepareSig === buildSig &&
+          w.lastPrepareOpfsVersion === state.opfsVersion &&
+          Array.isArray(w.lastMountedForza)
+        ) {
+          slotStates[idx] = { busy: false, text: "ready" };
+          renderWorkerSlots(slotStates);
+          return;
+        }
+        slotStates[idx] = { busy: true, text: "mounting sources..." };
+        renderWorkerSlots(slotStates);
+        const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
+        w.lastPrepareSig = buildSig;
+        w.lastPrepareOpfsVersion = state.opfsVersion;
+        w.lastMountedForza = prep.mountedForza || [];
+        slotStates[idx] = { busy: false, text: "ready" };
+        renderWorkerSlots(slotStates);
+      } catch (err) {
+        if (!prepFirstErr) prepFirstErr = err;
+        if (w.crashed) buildWorkerPool.evict(w);
+        slotStates[idx] = { busy: false, text: "failed" };
+        renderWorkerSlots(slotStates);
+      }
+    }),
+  );
+  if (prepFirstErr) throw prepFirstErr;
+
+  if (state.cancelRequested) return;
+
+  // Phase 1: Fan out independent cache tasks across all workers without racing on .mtimes.json.
+  const builtCaches = [];
+  const taskQueue = [...(plan.tasks || [])];
+  if (taskQueue.length > 0) {
+    dom.buildSummaryText.textContent = `Prewarming ${taskQueue.length} shared caches across ${workers.length} workers...`;
+    const mergedMeta = {};
+    let taskFirstErr = null;
+    const runPrewarmSlot = async (w, slotIdx) => {
+      try {
+        while (!taskFirstErr && !state.cancelRequested && taskQueue.length > 0 && !w.crashed && !w.terminated) {
+          const task = taskQueue.shift();
+          slotStates[slotIdx] = { busy: true, text: `cache: ${task}` };
+          renderWorkerSlots(slotStates);
+          const res = await w.call("prewarmTask", { task });
+          if (res.built) builtCaches.push(task);
+          if (res.opfsMeta && typeof res.opfsMeta === "object") {
+            Object.assign(mergedMeta, res.opfsMeta);
+          }
+        }
+      } catch (err) {
+        if (!taskFirstErr) taskFirstErr = err;
+        if (slotIdx > 0 && w.crashed) buildWorkerPool.evict(w);
+      } finally {
+        slotStates[slotIdx] = { busy: false, text: w.crashed ? "crashed" : "ready" };
+        renderWorkerSlots(slotStates);
+      }
+    };
+    await Promise.allSettled(workers.map((w, idx) => runPrewarmSlot(w, idx)));
+    if (Object.keys(mergedMeta).length > 0) {
+      if (taskFirstErr) {
+        try {
+          await discovery.call("mergeOpfsMeta", { meta: mergedMeta });
+          state.opfsVersion++;
+          discovery.lastPrepareOpfsVersion = state.opfsVersion;
+        } catch {
+          // Best-effort commit of completed tasks before rethrowing taskFirstErr.
+        }
+      } else {
+        await discovery.call("mergeOpfsMeta", { meta: mergedMeta });
+        state.opfsVersion++;
+        discovery.lastPrepareOpfsVersion = state.opfsVersion;
+      }
+    }
+    if (taskFirstErr) throw taskFirstErr;
+  }
+
+  if (state.cancelRequested) return;
+
+  // Phase 2: Parallelize cold backdrop-v3 silhouette fitting across all workers via dynamic chunks.
+  if (plan.backdrop_needed) {
+    dom.buildSummaryText.textContent = "Preparing vanilla backdrop pictures...";
+    slotStates[0] = { busy: true, text: "preparing backdrop-v3..." };
+    renderWorkerSlots(slotStates);
+    const bdPrep = await discovery.call("backdropPrepare", {});
+    if (!bdPrep.cached && bdPrep.count > 0) {
+      const count = bdPrep.count;
+      const width = bdPrep.width;
+      const height = bdPrep.height;
+      const maskStride = Math.ceil((width * height) / 8);
+      const ddsOffsets = new Array(count);
+      let ddsPos = 0;
+      for (let i = 0; i < count; i++) {
+        ddsOffsets[i] = ddsPos;
+        ddsPos += bdPrep.dds_lengths[i];
+      }
+
+      const chunks = [];
+      for (let start = 0; start < count; start += BACKDROP_CHUNK_SIZE) {
+        const end = Math.min(count, start + BACKDROP_CHUNK_SIZE);
+        const indices = [];
+        const sidsList = [];
+        const ddsLengths = [];
+        for (let i = start; i < end; i++) {
+          indices.push(i);
+          sidsList.push(bdPrep.sids_list[i]);
+          ddsLengths.push(bdPrep.dds_lengths[i]);
+        }
+        const ddsStart = ddsOffsets[start];
+        const ddsEnd = ddsOffsets[end - 1] + bdPrep.dds_lengths[end - 1];
+        const ddsSlice = bdPrep.dds_blob.slice(ddsStart, ddsEnd);
+        const glyphSlice = bdPrep.glyph_bits.slice(start * maskStride, end * maskStride);
+        chunks.push({ indices, sidsList, ddsLengths, ddsSlice, glyphSlice });
+      }
+
+      const allIndices = [];
+      const allRecalls = [];
+      const allPackedChunks = [];
+      let completedCars = 0;
+      const workersWithRef = new Set();
+      let backdropFirstErr = null;
+
+      const updateBackdropProgress = () => {
+        dom.buildSummaryText.textContent = `Building backdrop cache (${completedCars} / ${count} vanilla cars across ${workers.length} workers)...`;
+      };
+      updateBackdropProgress();
+
+      const runBackdropSlot = async (w, slotIdx) => {
+        try {
+          while (!backdropFirstErr && !state.cancelRequested && chunks.length > 0 && !w.crashed && !w.terminated) {
+            const ch = chunks.shift();
+            slotStates[slotIdx] = {
+              busy: true,
+              text: `backdrop ${ch.indices[0] + 1}-${ch.indices[ch.indices.length - 1] + 1}/${count}`,
+            };
+            renderWorkerSlots(slotStates);
+            const needsRef = !workersWithRef.has(w);
+            const refRgbCopy = needsRef ? bdPrep.ref_rgb_bytes.slice() : undefined;
+            const refKnownCopy = needsRef ? bdPrep.ref_known_bytes.slice() : undefined;
+            const transfer = [ch.ddsSlice.buffer, ch.glyphSlice.buffer];
+            if (refRgbCopy) transfer.push(refRgbCopy.buffer);
+            if (refKnownCopy) transfer.push(refKnownCopy.buffer);
+            const res = await w.call(
+              "backdropChunk",
+              {
+                indices: ch.indices,
+                sids_list: ch.sidsList,
+                dds_blob: ch.ddsSlice,
+                dds_lengths: ch.ddsLengths,
+                glyph_bits: ch.glyphSlice,
+                width,
+                height,
+                ref_id: bdPrep.ref_id,
+                ref_rgb_bytes: refRgbCopy,
+                ref_known_bytes: refKnownCopy,
+              },
+              transfer,
+            );
+            workersWithRef.add(w);
+            for (let k = 0; k < res.indices.length; k++) {
+              allIndices.push(res.indices[k]);
+              allRecalls.push(res.recalls[k]);
+            }
+            allPackedChunks.push(res.packed_masks);
+            completedCars += res.indices.length;
+            updateBackdropProgress();
+          }
+        } catch (err) {
+          if (!backdropFirstErr) backdropFirstErr = err;
+          if (slotIdx > 0 && w.crashed) buildWorkerPool.evict(w);
+        } finally {
+          slotStates[slotIdx] = { busy: false, text: w.crashed ? "crashed" : "ready" };
+          renderWorkerSlots(slotStates);
+        }
+      };
+
+      await Promise.allSettled(workers.map((w, idx) => runBackdropSlot(w, idx)));
+      if (backdropFirstErr) {
+        await discovery.call("backdropAbort", {}).catch(() => {});
+        throw backdropFirstErr;
+      }
+
+      if (state.cancelRequested) {
+        await discovery.call("backdropAbort", {}).catch(() => {});
+        return;
+      }
+
+      const mergedPacked = new Uint8Array(count * maskStride);
+      let outOff = 0;
+      for (const chunkArr of allPackedChunks) {
+        mergedPacked.set(chunkArr, outOff);
+        outOff += chunkArr.byteLength;
+      }
+      dom.buildSummaryText.textContent = "Finalizing backdrop-v3 median...";
+      slotStates[0] = { busy: true, text: "finalizing backdrop-v3..." };
+      renderWorkerSlots(slotStates);
+      await discovery.call(
+        "backdropFinalize",
+        { indices: allIndices, recalls: allRecalls, packed_masks: mergedPacked },
+        [mergedPacked.buffer],
+      );
+      builtCaches.push("gui/backdrop-v3");
+    } else if (bdPrep.cached) {
+      builtCaches.push("gui/backdrop-v3 (cached)");
+    }
+  } else if (plan.backdrop_cached) {
+    builtCaches.push("gui/backdrop-v3 (cached)");
+  }
+
+  state.lastPrewarmSig = buildSig;
+  state.opfsVersion++;
+  discovery.lastPrepareSig = buildSig;
+  discovery.lastPrepareOpfsVersion = state.opfsVersion;
+  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  appendLog(`[prewarm] Built caches in parallel (${builtCaches.join(", ")}) in ${elapsedSec}s`);
+}
+
 async function startBuild() {
   if (state.building || !state.gameSource || !state.selectedKeys.size) return;
 
@@ -1665,14 +1986,21 @@ async function startBuild() {
     dom.buildEtaText.textContent = `Elapsed ${formatDuration(elapsed)}${eta}`;
   };
   const timer = setInterval(updateClock, 1000);
+  let buildActive = true;
   const onProgress = (slot, stage, detail) => {
-    if (!slotStates[slot]) return;
+    if (!buildActive || !slotStates[slot]) return;
     slotStates[slot] = { ...slotStates[slot], busy: true, text: stage === "convert" ? "Converting" : detail || stage };
     renderWorkerSlots(slotStates);
   };
   let discovery = null;
   let originalProgress = null;
   let poolAcquired = false;
+  let pendingInitPromises = [];
+  let anyDamageHostSynced = false;
+
+  // Pause background thumbnail decoding while Pyodide workers use CPU cores.
+  thumbQueue.pause();
+  pauseThumbWorkers();
 
   try {
     discovery = await getDiscoveryWorker();
@@ -1701,6 +2029,7 @@ async function startBuild() {
     poolAcquired = true;
     const workers = [discovery, ...extraWorkers];
     const workerInitPromises = [Promise.resolve({ ok: true })];
+    pendingInitPromises = workerInitPromises;
     for (let i = 1; i < workers.length; i++) {
       const w = workers[i];
       const idx = i;
@@ -1714,8 +2043,10 @@ async function startBuild() {
         workerInitPromises.push(
           w.ensureInit(state.manifest).then(
             () => {
-              slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
-              renderWorkerSlots(slotStates);
+              if (buildActive) {
+                slotStates[idx] = { busy: false, text: "ready (waiting for caches)" };
+                renderWorkerSlots(slotStates);
+              }
               return { ok: true };
             },
             (err) => {
@@ -1739,19 +2070,14 @@ async function startBuild() {
       renderWorkerSlots(slotStates);
       appendLog("[prewarm] Skipping prewarm (shared caches already warm for current sources)");
     } else {
-      slotStates[0] = { busy: true, text: "prewarming shared caches..." };
-      renderWorkerSlots(slotStates);
-      const prewarmRes = await discovery.call("prewarm", {
+      await runParallelPrewarm({
+        workers,
+        workerInitPromises,
         gameFiles,
         forzaFiles,
-        includeBackdrop: true,
+        buildSig,
+        slotStates,
       });
-      state.lastPrewarmSig = buildSig;
-      state.opfsVersion++;
-      discovery.lastPrepareSig = buildSig;
-      discovery.lastPrepareOpfsVersion = state.opfsVersion;
-      discovery.lastMountedForza = prewarmRes.mountedForza || [];
-      appendLog(`[prewarm] Built caches (${(prewarmRes.caches || []).join(", ")}) in ${prewarmRes.seconds}s`);
     }
     if (state.cancelRequested) {
       dom.buildSummaryText.textContent = "Build cancelled before conversion started.";
@@ -1760,36 +2086,46 @@ async function startBuild() {
 
     // Wait for any still-booting extra workers, then sync OPFS caches and mount sources
     // (skipped completely on warm workers whose mount signature & OPFS version match).
-    dom.buildSummaryText.textContent = `Preparing ${poolSize} Pyodide worker${poolSize > 1 ? "s" : ""}...`;
-    const mountedForzaPerSlot = await Promise.all(
-      workers.map(async (w, idx) => {
-        const initRes = await workerInitPromises[idx];
-        if (!initRes.ok) throw initRes.err;
-        if (
-          w.lastPrepareSig === buildSig &&
-          w.lastPrepareOpfsVersion === state.opfsVersion &&
-          Array.isArray(w.lastMountedForza)
-        ) {
-          slotStates[idx] = { busy: false, text: "idle (warm)" };
-          renderWorkerSlots(slotStates);
-          return w.lastMountedForza;
-        }
-        slotStates[idx] = { busy: true, text: "mounting sources..." };
-        renderWorkerSlots(slotStates);
+    // When OPFS is unavailable, only Worker 0 holds the prepared caches/vehiclestats.lua.
+    const activeWorkers = state.opfsAvailable ? workers : [discovery];
+    const activeCount = activeWorkers.length;
+    dom.buildSummaryText.textContent = `Preparing ${activeCount} Pyodide worker${activeCount > 1 ? "s" : ""}...`;
+    let mountFirstErr = null;
+    const mountedForzaPerSlot = new Array(activeCount);
+    await Promise.allSettled(
+      activeWorkers.map(async (w, idx) => {
         try {
+          const initRes = await workerInitPromises[idx];
+          if (!initRes.ok) throw initRes.err;
+          if (mountFirstErr || state.cancelRequested) return;
+          if (
+            w.lastPrepareSig === buildSig &&
+            w.lastPrepareOpfsVersion === state.opfsVersion &&
+            Array.isArray(w.lastMountedForza)
+          ) {
+            slotStates[idx] = { busy: false, text: "idle (warm)" };
+            renderWorkerSlots(slotStates);
+            mountedForzaPerSlot[idx] = w.lastMountedForza;
+            return;
+          }
+          slotStates[idx] = { busy: true, text: "mounting sources..." };
+          renderWorkerSlots(slotStates);
           const prep = await w.call("prepareBuild", { gameFiles, forzaFiles });
           w.lastPrepareSig = buildSig;
           w.lastPrepareOpfsVersion = state.opfsVersion;
           w.lastMountedForza = prep.mountedForza || [];
           slotStates[idx] = { busy: false, text: "idle" };
           renderWorkerSlots(slotStates);
-          return w.lastMountedForza;
+          mountedForzaPerSlot[idx] = w.lastMountedForza;
         } catch (err) {
+          if (!mountFirstErr) mountFirstErr = err;
           if (idx > 0 && w.crashed) buildWorkerPool.evict(w);
-          throw err;
+          slotStates[idx] = { busy: false, text: "failed" };
+          renderWorkerSlots(slotStates);
         }
       }),
     );
+    if (mountFirstErr) throw mountFirstErr;
 
     const mountedForza = mountedForzaPerSlot[0] || [];
     const mountedIsos = mountedForza.filter((_, idx) => forzaFiles[idx]?.kind === "xiso");
@@ -1839,6 +2175,7 @@ async function startBuild() {
         let res;
         try {
           res = await worker.call("buildCar", { job });
+          if (res?.damage_host_synced > 0) anyDamageHostSynced = true;
         } catch (err) {
           if (slotIdx > 0 && worker.crashed) buildWorkerPool.evict(worker);
           res = {
@@ -1955,13 +2292,28 @@ async function startBuild() {
     };
 
     try {
-      await Promise.all(workers.map((w, idx) => runSlot(w, idx)));
+      const slotResults = await Promise.allSettled(activeWorkers.map((w, idx) => runSlot(w, idx)));
+      const rejected = slotResults.find((r) => r.status === "rejected");
+      if (rejected) throw rejected.reason;
     } finally {
       if (writePipeline) {
         if (writePipeline.pendingCount > 0) {
           dom.buildSummaryText.textContent = "Finishing disk writes…";
         }
         await writePipeline.drain();
+      }
+      // Resume thumbnail decoding immediately now that Pyodide conversion workers are idle.
+      resumeThumbWorkers();
+      thumbQueue.resume();
+    }
+
+    // Pack any newly created damage-host/*.z entries into a single OPFS bundle for fast reloads.
+    if (anyDamageHostSynced && discovery && !discovery.crashed && !discovery.terminated) {
+      try {
+        await discovery.call("syncDamageHostBundle", {});
+        state.opfsVersion++;
+      } catch (err) {
+        appendLog(`[cache] Warning: could not pack damage-host OPFS bundle (${err.message})`);
       }
     }
 
@@ -2010,6 +2362,12 @@ async function startBuild() {
     showBanner(dom.globalBanner, `Build failed: ${err.message}`, "err");
     dom.buildSummaryText.textContent = `Build error: ${err.message}`;
   } finally {
+    buildActive = false;
+    resumeThumbWorkers();
+    thumbQueue.resume();
+    if (pendingInitPromises.length) {
+      await Promise.allSettled(pendingInitPromises);
+    }
     if (poolAcquired) buildWorkerPool.release();
     clearInterval(timer);
     conversionStart = null;
@@ -2124,7 +2482,7 @@ async function reopenSavedSession() {
 }
 
 function wireEvents() {
-  dom.workerCount.value = String(Math.min(Math.max(1, (navigator.hardwareConcurrency || 4) - 1), 4));
+  dom.workerCount.value = String(recommendedWorkerCount());
   dom.workerCount.addEventListener("change", () => {
     buildWorkerPool.trimTo(Math.max(0, (Number(dom.workerCount.value) || 1) - 1));
     updateBuildButton();
@@ -2247,7 +2605,10 @@ function wireEvents() {
     if (state.checklist?.gameValid) await runDiscover();
   }));
   dom.btnRescan.addEventListener("click", () => runOperation(rescan));
-  dom.btnRecheck.addEventListener("click", () => recheck().catch(err => showFeedback(err.message, "err")));
+  dom.btnRecheck.addEventListener("click", () => {
+    clearSha256Cache();
+    recheck().catch(err => showFeedback(err.message, "err"));
+  });
   dom.alertRuntimeOpen.addEventListener("click", () => dom.sectionChecklist.showModal());
   dom.btnReinstallTextRuntime.addEventListener("click", () => handleInstallTextRuntime());
   dom.checklistGrid.addEventListener("click", e => {
@@ -2256,8 +2617,10 @@ function wireEvents() {
 
   dom.btnClearCache.addEventListener("click", async () => {
     try {
+      clearSha256Cache();
       buildWorkerPool.terminateAll();
       state.lastPrewarmSig = null;
+      state.opfsAvailable = true;
       state.opfsVersion++;
       state.discoveryWorker?.invalidateMount();
       if (state.discoveryWorker?.initialized) {
@@ -2399,4 +2762,5 @@ function wireEvents() {
 
 await loadManifest();
 wireEvents();
+prebootDiscoveryWorker();
 await restoreSavedFoldersOnBoot();

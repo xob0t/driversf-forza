@@ -413,6 +413,11 @@ def _lookahead_blocks(x, blocks, lengths):
     """
     import numpy as np
 
+    from dsfforza import _accel
+
+    if _accel.ima_lookahead_blocks(x, blocks, lengths):
+        return
+
     diff, steps, adjust = np.asarray(_DIFF), np.asarray(STEPS), np.asarray(INDEX_ADJ)
     slopes = np.abs(np.diff(x, axis=1))
     need = np.searchsorted(diff[:, -1], slopes).clip(max=len(steps) - 1)

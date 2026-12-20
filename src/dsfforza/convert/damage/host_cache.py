@@ -59,20 +59,29 @@ def _host_code() -> bytes:
     return _HOST_CODE["digest"]
 
 
-def _canonical(data: bytes, renewed: set, order: dict) -> bytes:
+def _compile_uid_pattern(renewed: set):
+    import re
+
+    if not renewed:
+        return None
+    return re.compile(b"|".join(re.escape(u) for u in renewed))
+
+
+def _canonical(data: bytes, renewed: set, order: dict, _pattern=None) -> bytes:
     """`data` with each 8-byte UID of `renewed` replaced by a token of its number in
     `order` (numbered on its first appearance; clone_vehicle._remap's scan)."""
-    out = bytearray(data)
-    i, end = 0, len(data) - 7
-    while i < end:
-        uid = data[i : i + 8]
-        if uid not in renewed:
-            i += 1
-            continue
+    if not renewed or len(data) < 8:
+        return data
+    pat = _pattern if _pattern is not None else _compile_uid_pattern(renewed)
+    if pat is None:
+        return data
+
+    def _repl(m):
+        uid = m.group(0)
         n = order.setdefault(uid, len(order))
-        out[i : i + 8] = b"\xffUID" + n.to_bytes(4, "little")
-        i += 8
-    return bytes(out)
+        return b"\xffUID" + n.to_bytes(4, "little")
+
+    return pat.sub(_repl, data)
 
 
 def host_key(stream, entries) -> tuple[str, list]:
@@ -89,6 +98,7 @@ def host_key(stream, entries) -> tuple[str, list]:
     renewed = {u for e in present for u in cv.defined_uids(stream, e)} | {
         u for e in present for u in cv.part_uids(stream, e)
     }
+    uid_pat = _compile_uid_pattern(renewed)
     order: dict = {}
     h = hashlib.blake2b(digest_size=20)
     h.update(_host_code())
@@ -117,7 +127,7 @@ def host_key(stream, entries) -> tuple[str, list]:
             for n in lod.submodels:
                 sub = mesh.submodels[n]
                 put(b"local", b"1" if sub.material in local else b"0")
-                put(b"SBBH", _canonical(sbbh[n], renewed, order))
+                put(b"SBBH", _canonical(sbbh[n], renewed, order, uid_pat))
                 for uid in (sub.vertex_buffer, sub.index_buffer):
                     if uid in done:
                         continue
@@ -128,7 +138,7 @@ def host_key(stream, entries) -> tuple[str, list]:
                             data = payload(stream, k)
                             put(
                                 k.tag.encode(),
-                                _canonical(data, renewed, order) if k.tag in HOST_CACHE_HEADERS else data,
+                                _canonical(data, renewed, order, uid_pat) if k.tag in HOST_CACHE_HEADERS else data,
                             )
     return h.hexdigest(), list(order)
 
@@ -150,15 +160,22 @@ def _swap_uv1(u: Uv1Field | None, swap) -> Uv1Field | None:
                 mat_map[m] = nm
                 if nm != m:
                     changed = True
-    for _, _, _, m, _, _ in u.tris:
-        if m not in mat_map:
-            nm = swap(m)
-            mat_map[m] = nm
-            if nm != m:
+    new_tris = []
+    mat_get = mat_map.get
+    tris_changed = False
+    for a, b, c, d, e, f in u.tris:
+        nd = mat_get(d)
+        if nd is None:
+            nd = swap(d)
+            mat_map[d] = nd
+            if nd != d:
                 changed = True
+        if nd is not d and nd != d:
+            tris_changed = True
+        new_tris.append((a, b, c, nd, e, f))
     if not changed:
         return out
-    out.tris = [(a, b, c, mat_map[d], e, f) for a, b, c, d, e, f in u.tris]
+    out.tris = new_tris if tris_changed else u.tris
     out.groups = {((k[0], k[1], mat_map[k[2]]) if k[0] == "pm" else k): g for k, g in u.groups.items()}
     return out
 

@@ -1010,5 +1010,279 @@ class RenderCacheTest(unittest.TestCase):
             self.assertEqual(m_png.call_count, 5)  # + badge + plate + preview PNG
 
 
+class PerformanceAndParityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-perf-"))
+        self.game = self.tmp / "game"
+        self.cache = self.tmp / "out" / "cache"
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 62])
+        plugin(self.game)
+        worker_py.clear_caches()
+
+    def tearDown(self) -> None:
+        worker_py.clear_caches()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_configure_runtime_sets_both_glass_donor_and_damage_cache_envs(self) -> None:
+        import os
+
+        saved = {
+            k: os.environ.get(k) for k in ("DSFF_GLASS_DONOR_CACHE", "DSFFORZA_GLASS_DONOR_CACHE", "DSFF_DAMAGE_CACHE")
+        }
+        try:
+            worker_py.configure_runtime(self.game, self.cache)
+            self.assertEqual(os.environ.get("DSFF_GLASS_DONOR_CACHE"), str(self.cache / "glass-donors"))
+            self.assertEqual(os.environ.get("DSFFORZA_GLASS_DONOR_CACHE"), str(self.cache / "glass-donors"))
+            self.assertEqual(os.environ.get("DSFF_DAMAGE_CACHE"), str(self.cache / "damage-host"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_threadpoolctl_noop_stub_supports_one_blas_thread(self) -> None:
+        import sys
+
+        saved = sys.modules.get("threadpoolctl")
+        try:
+            sys.modules.pop("threadpoolctl", None)
+            self.assertTrue(worker_py.install_threadpoolctl_stub(force=True))
+            limiter = gui_assets.one_blas_thread()
+            limiter.restore_original_limits()
+            with limiter:
+                pass
+            import threadpoolctl
+
+            self.assertEqual(threadpoolctl.threadpool_info(), [])
+        finally:
+            if saved is not None:
+                sys.modules["threadpoolctl"] = saved
+            else:
+                sys.modules.pop("threadpoolctl", None)
+
+    def test_discover_preserves_caches_when_inputs_unchanged_and_seeds_car_texts(self) -> None:
+        fake_iso = self.tmp / "FH1.iso"
+        fake_iso.write_bytes(b"\0" * 32)
+        fake_roster = {
+            "vw_beetle_04": forza_roster.Car(
+                "VW_Beetle_04",
+                [forza_roster.Source("FH1", "FH1", "media/cars/VW_Beetle_04.zip", 1000, 10, "car", iso=str(fake_iso))],
+                year=2004,
+            ),
+            "bmw_m3_08": forza_roster.Car(
+                "BMW_M3_08",
+                [forza_roster.Source("FH1", "FH1", "media/cars/BMW_M3_08.zip", 1000, 10, "car", iso=str(fake_iso))],
+                year=2008,
+            ),
+        }
+        texts_map = {
+            "VW_Beetle_04": {"make": "VOLKSWAGEN", "model": "BEETLE", "family": None, "year": 2004},
+            "BMW_M3_08": {"make": "BMW", "model": "M3", "family": "M3", "year": 2008},
+        }
+        with (
+            mock.patch.object(
+                worker_py,
+                "classify_forza_files",
+                return_value=([fake_iso], [], [{"file": "FH1.iso", "game": "FH1", "where": "FH1"}], [], []),
+            ),
+            mock.patch("dsfforza.build.forza_roster.roster", return_value=(fake_roster, [])),
+            mock.patch("dsfforza.game.gui_assets.car_texts", return_value=texts_map),
+            mock.patch("dsfforza.build.builder_version.read", return_value="release v0.5.0"),
+        ):
+            worker_py.discover(self.game, [fake_iso], self.cache)
+
+            # Populate sentinel entries in _EMBLEM_CACHE and _CLASSIFY_CACHE and re-run discover with SAME inputs.
+            worker_py._EMBLEM_CACHE[("sentinel", 1, 1)] = b"x"
+            worker_py._CLASSIFY_CACHE[("sentinel",)] = ([], [], [], [], [])
+            worker_py.discover(self.game, [fake_iso], self.cache)
+            self.assertIn(("sentinel", 1, 1), worker_py._EMBLEM_CACHE)
+            self.assertIn(("sentinel",), worker_py._CLASSIFY_CACHE)
+
+            # Verify car-texts.json was persisted and a fresh worker's _RenderAssetsCache hits it with 0 car_texts calls!
+            self.assertTrue((self.cache / worker_py.CAR_TEXTS_CACHE_FILE).is_file())
+            fresh_cache = worker_py._RenderAssetsCache()
+            ui_key = worker_py._ui_cache_key([fake_iso])
+            with mock.patch.object(gui_assets, "car_texts", side_effect=AssertionError("should hit car-texts.json")):
+                t1 = fresh_cache.get_car_text(
+                    {"game": "FH1", "media": "VW_Beetle_04"}, [fake_iso], ui_key, cache_dir=self.cache
+                )
+                t2 = fresh_cache.get_car_text(
+                    {"game": "FH1", "media": "BMW_M3_08"}, [fake_iso], ui_key, cache_dir=self.cache
+                )
+            self.assertEqual(t1, texts_map["VW_Beetle_04"])
+            self.assertEqual(t2, texts_map["BMW_M3_08"])
+
+            # Mutating the mounted ISO invalidates caches on the next discover().
+            fake_iso.write_bytes(b"\1" * 64)
+            worker_py.discover(self.game, [fake_iso], self.cache)
+            self.assertNotIn(("sentinel", 1, 1), worker_py._EMBLEM_CACHE)
+            self.assertNotIn(("sentinel",), worker_py._CLASSIFY_CACHE)
+
+    def test_assemble_car_package_parses_car_sp_and_hashes_once(self) -> None:
+        from dsfforza.formats import chnk
+
+        sp_bytes = car_sp(self.tmp / "single-parse.sp", car=1, host=205)
+        entry = {
+            "game": "FH1",
+            "media": "VW_Beetle_04",
+            "spool_id": 1,
+            "host": 205,
+            "name": "Volkswagen Beetle (2004)",
+            "year": 2004,
+            "handling": {"bars": {"Speed": 0.4, "Strength": 0.5, "Drift": 0.6}},
+            "sound": {"sound_host": 205},
+        }
+        t_info = {"make": "VOLKSWAGEN", "model": "BEETLE", "family": None, "year": 2004}
+        images = {dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34), dsfcar.PICTURE: dds()}
+
+        with (
+            mock.patch.object(chnk, "read_chunk", wraps=chnk.read_chunk) as m_read,
+            mock.patch.object(dsfcar, "sha256", wraps=dsfcar.sha256) as m_sha,
+        ):
+            m, members = worker_py._assemble_car_package(
+                entry, t_info, "VOLKSWAGEN", sp_bytes, images, version=1, builder="release v0.5.0"
+            )
+
+        self.assertEqual(m_read.call_count, 1, f"expected 1 CHNK parse of car.sp, got {m_read.call_count}")
+        self.assertEqual(m_sha.call_count, 1, f"expected 1 sha256 of car.sp, got {m_sha.call_count}")
+
+        # Packed ZIP passes full dsfcar.validate() with zero problems.
+        pkg_path = self.tmp / "checked.dsfcar"
+        with zipfile.ZipFile(pkg_path, "w", zipfile.ZIP_STORED) as zf:
+            for name, data in members.items():
+                zf.writestr(name, data)
+        self.assertEqual(dsfcar.validate(pkg_path), [])
+        self.assertEqual(m["car"]["sha256"], dsfcar.sha256(sp_bytes))
+
+        # Tampered manifest sha256 is still rejected by _validate_car_members.
+        bad_m = json.loads(json.dumps(m))
+        bad_m["car"]["sha256"] = "0" * 64
+        probs = worker_py._validate_car_members(bad_m, sp_bytes, members)
+        self.assertTrue(any("SHA-256" in p for p in probs), probs)
+
+    def _make_synthetic_backdrop_inputs(self, count: int) -> tuple[dict, list, object, object, object]:
+        import numpy as np
+
+        from dsfforza.formats import dds as dds_fmt
+
+        w, h = gui_assets.PICTURE_SIZE
+        fake_stats = {
+            i + 1: {"Picture1": f'"car_{i}"', "Manufacturer": str(10 + i), "Model": str(100 + i)} for i in range(count)
+        }
+        pics = []
+        for i in range(count):
+            arr = np.zeros((h, w, 4), dtype=np.uint8)
+            arr[..., 0] = (40 + i * 25) & 255
+            arr[..., 1] = (90 + i * 15) & 255
+            arr[..., 2] = (140 + i * 10) & 255
+            arr[..., 3] = 255
+            dds_bytes = dds_fmt.dds_file(arr.tobytes(), w, h, mips=1, fourcc=b"DXT5")
+            _, _, px = dds_fmt.decode_dds(dds_bytes)
+            im = np.frombuffer(bytes(px), dtype=np.uint8).reshape(h, w, 4)
+            pics.append((f"car_{i}", dds_bytes, im))
+        ref_rgb = np.full((h, w, 3), 100, dtype=np.int16)
+        ref_known = np.ones((h, w), dtype=bool)
+        glyph_masks = np.zeros((count, h, w), dtype=bool)
+        for i in range(count):
+            glyph_masks[i, 20 : 40 + i, 10:50] = True
+        return fake_stats, pics, ref_rgb, ref_known, glyph_masks
+
+    def test_parallel_backdrop_chunks_match_single_worker_bit_for_bit(self) -> None:
+        import numpy as np
+
+        w, h = gui_assets.PICTURE_SIZE
+        (self.game / "Install").mkdir(parents=True, exist_ok=True)
+        (self.game / "media").mkdir(parents=True, exist_ok=True)
+        gui_sp = self.game / "Install" / "gui.sp"
+        fonts = self.game / "media" / "Fonts.fchunk"
+        gui_sp.write_bytes(b"fake-gui-sp")
+        fonts.write_bytes(b"fake-fonts")
+
+        out_a, out_b = self.tmp / "single" / "out", self.tmp / "parallel" / "out"
+        for root in (out_a, out_b):
+            lua = root / "lua-src" / "LuaScripts.copy" / "vehiclestats" / "vehiclestats.lua"
+            lua.parent.mkdir(parents=True, exist_ok=True)
+            lua.write_text("-- stats\n", encoding="utf-8")
+
+        fake_stats, pics, ref_rgb, ref_known, glyph_masks = self._make_synthetic_backdrop_inputs(6)
+
+        def fake_fit(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[np.ndarray, float]:
+            sids, _im, _gm = task
+            sid = sids[0] if sids else 0
+            mask = np.zeros((h, w), dtype=bool)
+            mask[60:180, 200 + sid * 15 : 240 + sid * 15] = True
+            return mask, 0.99
+
+        with (
+            mock.patch.object(gui_assets, "_vanilla_picture_records", return_value=pics),
+            mock.patch.object(gui_assets, "vanilla_stats", return_value=fake_stats),
+            mock.patch.object(gui_assets, "_multi_maker_dxt5_ref", return_value=(ref_rgb, ref_known)),
+            mock.patch.object(gui_assets, "_vanilla_glyph_masks", return_value=(glyph_masks, 6, 6)),
+            mock.patch.object(gui_assets, "_fit_backdrop_car", side_effect=fake_fit),
+            mock.patch.object(gui_assets.game_paths, "vanilla", return_value=self.game / "Install" / "dngvehicles.sp"),
+        ):
+            with worker_py._with_out_paths(out_a / "cache"):
+                gui_assets.vanilla_backdrop(gui_sp, jobs=1, rebuild=True)
+
+            prep = worker_py.backdrop_prepare(self.game, out_b / "cache")
+            self.assertFalse(prep["cached"])
+            self.assertEqual(prep["count"], 6)
+
+            mask_stride = (w * h + 7) // 8
+            dds_offsets, pos = [], 0
+            for ln in prep["dds_lengths"]:
+                dds_offsets.append(pos)
+                pos += ln
+
+            def run_slice(idxs: list[int], *, send_ref: bool) -> dict:
+                dds_part = b"".join(
+                    prep["dds_blob"][dds_offsets[i] : dds_offsets[i] + prep["dds_lengths"][i]] for i in idxs
+                )
+                glyph_part = b"".join(prep["glyph_bits"][i * mask_stride : (i + 1) * mask_stride] for i in idxs)
+                return worker_py.backdrop_chunk(
+                    self.game,
+                    out_b / "cache",
+                    idxs,
+                    [prep["sids_list"][i] for i in idxs],
+                    dds_part,
+                    [prep["dds_lengths"][i] for i in idxs],
+                    glyph_part,
+                    w,
+                    h,
+                    ref_rgb_bytes=prep["ref_rgb_bytes"] if send_ref else None,
+                    ref_known_bytes=prep["ref_known_bytes"] if send_ref else None,
+                    ref_id=prep["ref_id"],
+                )
+
+            chunks = [
+                run_slice([4, 5], send_ref=True),
+                run_slice([0, 1], send_ref=False),
+                run_slice([2, 3], send_ref=False),
+            ]
+            fin = worker_py.backdrop_finalize(
+                [i for c in chunks for i in c["indices"]],
+                [r for c in chunks for r in c["recalls"]],
+                b"".join(c["packed_masks"] for c in chunks),
+            )
+            self.assertTrue(fin["ok"])
+            self.assertEqual((fin["count"], fin["kept"]), (6, 6))
+
+            plan = worker_py.prewarm_plan(self.game, [], out_b / "cache", include_backdrop=True)
+            self.assertTrue(plan["ok"] and plan["backdrop_cached"] and not plan["backdrop_needed"])
+
+        for fname in (
+            gui_assets.BACKDROP_CACHE,
+            gui_assets.BACKDROP_COV_CACHE,
+            gui_assets.BACKDROP_FILLED_CACHE,
+            gui_assets.BACKDROP_FILLED_META_CACHE,
+        ):
+            self.assertEqual(
+                (out_b / "cache" / "gui" / fname).read_bytes(),
+                (out_a / "cache" / "gui" / fname).read_bytes(),
+                f"{fname} differed between single-worker and parallel backdrop!",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

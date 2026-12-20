@@ -3,6 +3,13 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_HAS_SSE2 1
+#else
+#define DSFF_HAS_SSE2 0
+#endif
+
 // Stream _surface_points of `tris` directly into all `n_views` depth buffers without allocating
 // intermediate point arrays. Matches trim_art._fill_occ_views bit-for-bit.
 // view_axes_idx: (n_views, 3) int32 [di, ri, ui]
@@ -65,8 +72,9 @@ DSFF_API void dsff_trim_fill_views(
         views[vi].buf = view_bufs[vi];
     }
 
-    double px_row[401], py_row[401], pz_row[401];
-    double ax_rows[32][401];
+    alignas(16) double ex_row[402], ey_row[402], ez_row[402];
+    alignas(16) double px_row[402], py_row[402], pz_row[402];
+    alignas(16) double ax_rows[32][402];
     const double* ax_ptr[32];
     for (int32_t ai = 0; ai < n_axes; ++ai) {
         if (ax_kind[ai] == 0) ax_ptr[ai] = px_row;
@@ -107,23 +115,57 @@ DSFF_API void dsff_trim_fill_views(
         const double k1_d = static_cast<double>(k1);
         const double k2_d = static_cast<double>(k2);
 
+        // Hoist edge-AB points (ab * (rem / k1_d) + a) out of the q loop: eliminates k2*k1 divisions.
+        const int32_t n_base = k1 + 1;
+        const double ax0 = a[0], ay0 = a[1], az0 = a[2];
+        for (int32_t rem = 0; rem < n_base; ++rem) {
+            const double sv = static_cast<double>(rem) / k1_d;
+            ex_row[rem] = abx * sv + ax0;
+            ey_row[rem] = aby * sv + ay0;
+            ez_row[rem] = abz * sv + az0;
+        }
+
         for (int32_t q = 0; q <= k2; ++q) {
             const double tv = static_cast<double>(q) / k2_d;
             const double omt = 1.0 - tv;
             const double ctx = c[0] * tv, cty = c[1] * tv, ctz = c[2] * tv;
-            const int32_t n_rem = (q == k2) ? 1 : (k1 + 1);
-            for (int32_t rem = 0; rem < n_rem; ++rem) {
-                const double sv = static_cast<double>(rem) / k1_d;
-                px_row[rem] = (abx * sv + a[0]) * omt + ctx;
-                py_row[rem] = (aby * sv + a[1]) * omt + cty;
-                pz_row[rem] = (abz * sv + a[2]) * omt + ctz;
+            const int32_t n_rem = (q == k2) ? 1 : n_base;
+            int32_t rem = 0;
+#if DSFF_HAS_SSE2
+            const __m128d vomt = _mm_set1_pd(omt);
+            const __m128d vctx = _mm_set1_pd(ctx);
+            const __m128d vcty = _mm_set1_pd(cty);
+            const __m128d vctz = _mm_set1_pd(ctz);
+            for (; rem + 2 <= n_rem; rem += 2) {
+                _mm_storeu_pd(px_row + rem, _mm_add_pd(_mm_mul_pd(_mm_loadu_pd(ex_row + rem), vomt), vctx));
+                _mm_storeu_pd(py_row + rem, _mm_add_pd(_mm_mul_pd(_mm_loadu_pd(ey_row + rem), vomt), vcty));
+                _mm_storeu_pd(pz_row + rem, _mm_add_pd(_mm_mul_pd(_mm_loadu_pd(ez_row + rem), vomt), vctz));
+            }
+#endif
+            for (; rem < n_rem; ++rem) {
+                px_row[rem] = ex_row[rem] * omt + ctx;
+                py_row[rem] = ey_row[rem] * omt + cty;
+                pz_row[rem] = ez_row[rem] * omt + ctz;
             }
             for (int32_t ai = 0; ai < n_axes; ++ai) {
                 if (ax_kind[ai] != 3) continue;
                 const double vx = ax_vx[ai], vy = ax_vy[ai], vz = ax_vz[ai];
                 double* dst = ax_rows[ai];
-                for (int32_t rem = 0; rem < n_rem; ++rem) {
-                    dst[rem] = (px_row[rem] * vx + py_row[rem] * vy) + pz_row[rem] * vz;
+                int32_t r = 0;
+#if DSFF_HAS_SSE2
+                const __m128d vvx = _mm_set1_pd(vx);
+                const __m128d vvy = _mm_set1_pd(vy);
+                const __m128d vvz = _mm_set1_pd(vz);
+                for (; r + 2 <= n_rem; r += 2) {
+                    const __m128d pxy = _mm_add_pd(
+                        _mm_mul_pd(_mm_loadu_pd(px_row + r), vvx),
+                        _mm_mul_pd(_mm_loadu_pd(py_row + r), vvy)
+                    );
+                    _mm_storeu_pd(dst + r, _mm_add_pd(pxy, _mm_mul_pd(_mm_loadu_pd(pz_row + r), vvz)));
+                }
+#endif
+                for (; r < n_rem; ++r) {
+                    dst[r] = (px_row[r] * vx + py_row[r] * vy) + pz_row[r] * vz;
                 }
             }
             for (int32_t vi = 0; vi < n_views; ++vi) {
@@ -137,15 +179,61 @@ DSFF_API void dsff_trim_fill_views(
                 double* buf = vw.buf;
                 int64_t prev_flat = -1;
                 double cur_min = 0.0;
-                for (int32_t rem = 0; rem < n_rem; ++rem) {
-                    int32_t ix = static_cast<int32_t>((sr * r_arr[rem] - x0) * inv_px);
-                    int32_t iy = static_cast<int32_t>((su * u_arr[rem] - y0) * inv_px);
+                int32_t r = 0;
+#if DSFF_HAS_SSE2
+                const __m128d vsr = _mm_set1_pd(sr);
+                const __m128d vsu = _mm_set1_pd(su);
+                const __m128d vnsd = _mm_set1_pd(neg_sd);
+                const __m128d vx0 = _mm_set1_pd(x0);
+                const __m128d vy0 = _mm_set1_pd(y0);
+                const __m128d vinv = _mm_set1_pd(inv_px);
+                for (; r + 2 <= n_rem; r += 2) {
+                    const __m128d vix_d = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsr, _mm_loadu_pd(r_arr + r)), vx0), vinv);
+                    const __m128d viy_d = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsu, _mm_loadu_pd(u_arr + r)), vy0), vinv);
+                    const __m128d vz_d = _mm_mul_pd(vnsd, _mm_loadu_pd(d_arr + r));
+                    const __m128i vix = _mm_cvttpd_epi32(vix_d);
+                    const __m128i viy = _mm_cvttpd_epi32(viy_d);
+                    alignas(16) double zv[2];
+                    _mm_store_pd(zv, vz_d);
+                    int32_t ix0 = _mm_cvtsi128_si32(vix);
+                    int32_t ix1 = _mm_cvtsi128_si32(_mm_srli_si128(vix, 4));
+                    int32_t iy0 = _mm_cvtsi128_si32(viy);
+                    int32_t iy1 = _mm_cvtsi128_si32(_mm_srli_si128(viy, 4));
+                    if (ix0 < 0) ix0 = 0;
+                    else if (ix0 >= w) ix0 = w - 1;
+                    if (iy0 < 0) iy0 = 0;
+                    else if (iy0 >= h) iy0 = h - 1;
+                    const int64_t f0 = static_cast<int64_t>(iy0) * w + ix0;
+                    if (f0 == prev_flat) {
+                        if (zv[0] < cur_min) cur_min = zv[0];
+                    } else {
+                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                        prev_flat = f0;
+                        cur_min = zv[0];
+                    }
+                    if (ix1 < 0) ix1 = 0;
+                    else if (ix1 >= w) ix1 = w - 1;
+                    if (iy1 < 0) iy1 = 0;
+                    else if (iy1 >= h) iy1 = h - 1;
+                    const int64_t f1 = static_cast<int64_t>(iy1) * w + ix1;
+                    if (f1 == prev_flat) {
+                        if (zv[1] < cur_min) cur_min = zv[1];
+                    } else {
+                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                        prev_flat = f1;
+                        cur_min = zv[1];
+                    }
+                }
+#endif
+                for (; r < n_rem; ++r) {
+                    int32_t ix = static_cast<int32_t>((sr * r_arr[r] - x0) * inv_px);
+                    int32_t iy = static_cast<int32_t>((su * u_arr[r] - y0) * inv_px);
                     if (ix < 0) ix = 0;
                     else if (ix >= w) ix = w - 1;
                     if (iy < 0) iy = 0;
                     else if (iy >= h) iy = h - 1;
                     const int64_t flat = static_cast<int64_t>(iy) * w + ix;
-                    const double z_val = neg_sd * d_arr[rem];
+                    const double z_val = neg_sd * d_arr[r];
                     if (flat == prev_flat) {
                         if (z_val < cur_min) cur_min = z_val;
                     } else {

@@ -89,6 +89,8 @@ def _texc(entry: chnk.Entry) -> chnk.Entry:
 
 def read_tables(stream, root) -> dict:
     ssic = next(e for e in root.entries if e.tag == "SSIC")
+    if ssic.children is None:
+        ssic = chnk.parse_entry(stream, ssic)
     nonr = child(ssic, "NONR")
     uidl, spol, sslp = (payload(stream, child(nonr, t)) for t in ("UIDL", "SPOL", "SSLP"))
     n = struct.unpack_from("<I", uidl)[0]
@@ -106,11 +108,14 @@ def _find_picture_in_tables(stream, root, t: dict, name: str) -> bytes | None:
         return None
     index = t["order"].index(uid)
     root_index = next(r[1] for r in t["records"] if r[0] == index)
-    drsp = child(child(root.entries[root_index], "MDXN"), "DRSP")
+    entry = root.entries[root_index]
+    if entry.children is None:
+        entry = chnk.parse_entry(stream, entry)
+    drsp = child(child(entry, "MDXN"), "DRSP")
     for texc in (c for c in drsp.children if c.tag == "TEXC"):  # several when pictures share a SPOI
         if payload(stream, child(texc, "UIDC"))[:8] == uid:
             return payload(stream, child(texc, "DXTC"))
-    return payload(stream, child(_texc(root.entries[root_index]), "DXTC"))
+    return payload(stream, child(_texc(entry), "DXTC"))
 
 
 def find_picture(stream, root, name: str) -> bytes | None:
@@ -190,9 +195,10 @@ def add_pictures(
     vanilla reader; dsfcars.asi [archive] reads more); more raise ValueError.
     Returns a report."""
     with source.open("rb") as stream:
-        root = chnk.read_chunk(stream, 0)
+        root = chnk.read_chunk(stream, 0, depth=0)
         t = read_tables(stream, root)
-        template = next(e for e in root.entries if e.tag == "SPOI")
+        template_raw = next(e for e in root.entries if e.tag == "SPOI")
+        template = chnk.parse_entry(stream, template_raw) if template_raw.children is None else template_raw
         ssic_index = next(i for i, e in enumerate(root.entries) if e.tag == "SSIC")
         data = bytearray(source.read_bytes())
     used_uids = set(t["order"]) | set(t["names"].values())
@@ -439,16 +445,25 @@ class Image:
         x1, y1 = min(self.w, left + other.w), min(self.h, top + other.h)
         if x0 >= x1 or y0 >= y1:
             return
-        src = other.array()[y0 - top : y1 - top, x0 - left : x1 - left].astype(np.float64)
+        src_u8 = other.array()[y0 - top : y1 - top, x0 - left : x1 - left]
         dst = self.array()[y0:y1, x0:x1]
-        a, b = src[..., 3] / 255, dst[..., 3] / 255
+        sa = src_u8[..., 3]
+        opaque = sa == 255
+        if opaque.any():
+            dst[opaque] = src_u8[opaque]
+        partial = (sa > 0) & ~opaque
+        if not partial.any():
+            return
+        s = src_u8[partial].astype(np.float64)
+        d = dst[partial]
+        a = s[:, 3] / 255
+        b = d[:, 3] / 255
         out_a = a + b * (1 - a)
-        rgb = (src[..., :3] * a[..., None] + dst[..., :3] * (b * (1 - a))[..., None]) / np.where(out_a > 0, out_a, 1)[
-            ..., None
-        ]
-        on = a > 0
-        dst[..., :3] = np.where(on[..., None], np.floor(rgb + 0.5), dst[..., :3])
-        dst[..., 3] = np.where(on, np.floor(out_a * 255 + 0.5), dst[..., 3])
+        rgb = (s[:, :3] * a[:, None] + d[:, :3] * (b * (1 - a))[:, None]) / out_a[:, None]
+        out_px = np.empty((len(s), 4), dtype=np.uint8)
+        out_px[:, :3] = np.floor(rgb + 0.5)
+        out_px[:, 3] = np.floor(out_a * 255 + 0.5)
+        dst[partial] = out_px
 
 
 def _area_weights(size: int, out: int):
@@ -893,7 +908,7 @@ def _vanilla_picture_records(gui: Path) -> list[tuple[str, bytes, np.ndarray]]:
     """[(name, dds_bytes, (H, W, 4) uint8 RGBA)] for every 512 x 256 vanilla Picture1 in `gui`."""
     out = []
     with gui.open("rb") as stream:
-        root = chnk.read_chunk(stream, 0)
+        root = chnk.read_chunk(stream, 0, depth=0)
         tables = read_tables(stream, root)
         for name in vanilla_picture_names():
             dds = _find_picture_in_tables(stream, root, tables, name)
@@ -914,12 +929,27 @@ def _dilate_rect(mask: np.ndarray, pad: tuple[int, int, int, int]) -> np.ndarray
     """Asymmetric box dilation: a True pixel at (y, x) marks [y-top..y+bottom, x-left..x+right]."""
     left, top, right, bottom = pad
     h, w = mask.shape
-    cs_x = np.cumsum(np.pad(mask.astype(np.int32), ((0, 0), (1, 0))), axis=1)
-    xs = np.arange(w)
-    horiz = (cs_x[:, np.minimum(w, xs + left + 1)] - cs_x[:, np.maximum(0, xs - right)]) > 0
+    ys_nz = np.flatnonzero(mask.any(axis=1))
+    if not len(ys_nz):
+        return np.zeros((h, w), dtype=bool)
+    xs_nz = np.flatnonzero(mask.any(axis=0))
+    y0 = max(0, int(ys_nz[0]) - top)
+    y1 = min(h, int(ys_nz[-1]) + 1 + bottom)
+    x0 = max(0, int(xs_nz[0]) - left)
+    x1 = min(w, int(xs_nz[-1]) + 1 + right)
+    sub = mask[y0:y1, x0:x1]
+    sh, sw = sub.shape
+    cs_x = np.cumsum(np.pad(sub.astype(np.int32), ((0, 0), (1, 0))), axis=1)
+    xs = np.arange(sw)
+    horiz = (cs_x[:, np.minimum(sw, xs + left + 1)] - cs_x[:, np.maximum(0, xs - right)]) > 0
     cs_y = np.cumsum(np.pad(horiz.astype(np.int32), ((1, 0), (0, 0))), axis=0)
-    ys = np.arange(h)
-    return (cs_y[np.minimum(h, ys + top + 1), :] - cs_y[np.maximum(0, ys - bottom), :]) > 0
+    ys = np.arange(sh)
+    dil = (cs_y[np.minimum(sh, ys + top + 1), :] - cs_y[np.maximum(0, ys - bottom), :]) > 0
+    if y0 == 0 and y1 == h and x0 == 0 and x1 == w:
+        return dil
+    out = np.zeros((h, w), dtype=bool)
+    out[y0:y1, x0:x1] = dil
+    return out
 
 
 def _harmonic_init(rgb: np.ndarray, known: np.ndarray) -> np.ndarray:
@@ -994,6 +1024,41 @@ def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, to
     return np.clip(np.round(p[1:-1, 1:-1]), 0, 255).astype(np.uint8)
 
 
+def _best_maker_block(
+    row_b: np.ndarray,
+    row_v: np.ndarray,
+    row_ord: np.ndarray,
+    maker_arr: np.ndarray,
+    maker_bits: np.ndarray | None,
+    min_makers: int,
+    min_pics: int,
+) -> int | None:
+    diff_pos = np.flatnonzero(row_b[1:] != row_b[:-1]) + 1
+    starts = np.concatenate(([0], diff_pos))
+    ends = np.concatenate((diff_pos, [len(row_b)]))
+    best_b = None
+    best_key = (-1, -1, 0)
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        if e - s < min_makers:
+            continue
+        sub_v = row_v[s:e]
+        cnt = int(sub_v.sum())
+        if cnt < min_makers:
+            continue
+        orig_idx = row_ord[s:e][sub_v]
+        if maker_bits is not None:
+            n_mk = int(np.bitwise_or.reduce(maker_bits[orig_idx])).bit_count()
+        else:
+            n_mk = len(set(maker_arr[orig_idx].tolist()))
+        if n_mk < min_makers:
+            continue
+        cand_key = (n_mk, cnt, -int(orig_idx[0]))
+        if cand_key > best_key:
+            best_key = cand_key
+            best_b = int(row_b[s])
+    return best_b if (best_b is not None and best_key[1] >= min_pics) else None
+
+
 def _multi_maker_dxt5_ref(
     dds_list: list[bytes], makers: list[int], *, min_makers: int = 5, min_pics: int = 10
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1003,30 +1068,40 @@ def _multi_maker_dxt5_ref(
     Returns (ref_rgb int16 (H, W, 3), ref_known bool (H, W))."""
     w, h = PICTURE_SIZE
     bw, bh = w // 4, h // 4
+    n_pics = len(dds_list)
     blocks = np.stack([np.frombuffer(d[dds_fmt.DDS_HEADER_SIZE :], np.uint8).reshape(bh, bw, 16) for d in dds_list])
     col = np.ascontiguousarray(blocks[:, :, :, 8:16])
-    blk64 = col.view(np.uint64).reshape(len(dds_list), bh, bw)
-    c01 = col[:, :, :, :4].view("<u2").reshape(len(dds_list), bh, bw, 2)
-    c0, c1 = c01[..., 0], c01[..., 1]
-    valid = ~((c0 == c1) & ((c0 == 0x0000) | (c0 == 0xFFFF)))
-    valid_counts = valid.sum(axis=0)
+    blk64 = col.view(np.uint64).reshape(n_pics, bh, bw)
+    c01 = col[:, :, :, :4].view("<u2").reshape(n_pics, bh, bw, 2)
+    valid = ~((c01[..., 0] == c01[..., 1]) & ((c01[..., 0] == 0x0000) | (c01[..., 0] == 0xFFFF)))
     ref_blocks = np.zeros((bh, bw, 16), np.uint8)
     ref_known = np.zeros((h, w), bool)
     px0, py0, px1, py1 = PANEL
-    for by in range(py0 // 4, (py1 + 3) // 4):
-        for bx in range(px0 // 4, (px1 + 3) // 4):
-            if int(valid_counts[by, bx]) < min_pics:
-                continue
-            v = valid[:, by, bx]
-            by_blk: dict[int, set[int]] = {}
-            counts: dict[int, int] = {}
-            for b, maker in zip(blk64[v, by, bx].tolist(), itertools.compress(makers, v.tolist())):
-                counts[b] = counts.get(b, 0) + 1
-                by_blk.setdefault(b, set()).add(maker)
-            best = max(by_blk, key=lambda b: (len(by_blk[b]), counts[b]))
-            if len(by_blk[best]) >= min_makers and counts[best] >= min_pics:
+    by0, by1 = py0 // 4, (py1 + 3) // 4
+    bx0, bx1 = px0 // 4, (px1 + 3) // 4
+
+    p_valid = valid[:, by0:by1, bx0:bx1]
+    p_blk = blk64[:, by0:by1, bx0:bx1]
+    cand_y, cand_x = np.nonzero(p_valid.sum(axis=0) >= min_pics)
+    if len(cand_y) and n_pics >= min_pics:
+        v_mat = np.ascontiguousarray(p_valid[:, cand_y, cand_x].T)
+        b_mat = np.ascontiguousarray(p_blk[:, cand_y, cand_x].T)
+        order = np.argsort(b_mat, axis=1, kind="stable")
+        rows_idx = np.arange(len(cand_y))[:, None]
+        sb = b_mat[rows_idx, order]
+        sv = v_mat[rows_idx, order]
+        step = min_pics - 1
+        has_dup = ((sb[:, : n_pics - step] == sb[:, step:]) & (sv[:, : n_pics - step] | sv[:, step:])).any(axis=1)
+        uniq_makers = {mk: idx for idx, mk in enumerate(dict.fromkeys(makers))}
+        maker_arr = np.array([uniq_makers[mk] for mk in makers], dtype=np.int32)
+        maker_bits = (np.uint64(1) << maker_arr.astype(np.uint64)) if len(uniq_makers) <= 64 else None
+        for idx in np.flatnonzero(has_dup).tolist():
+            best_b = _best_maker_block(sb[idx], sv[idx], order[idx], maker_arr, maker_bits, min_makers, min_pics)
+            if best_b is not None:
+                by = by0 + int(cand_y[idx])
+                bx = bx0 + int(cand_x[idx])
                 ref_blocks[by, bx, 0:8] = (255, 255, 0, 0, 0, 0, 0, 0)
-                ref_blocks[by, bx, 8:16] = np.frombuffer(best.to_bytes(8, sys.byteorder), np.uint8)
+                ref_blocks[by, bx, 8:16] = np.frombuffer(best_b.to_bytes(8, sys.byteorder), np.uint8)
                 ref_known[max(py0, by * 4) : min(py1, (by + 1) * 4), max(px0, bx * 4) : min(px1, (bx + 1) * 4)] = True
     tpl = bytearray(dds_list[0])
     tpl[dds_fmt.DDS_HEADER_SIZE :] = ref_blocks.tobytes()
@@ -1144,6 +1219,39 @@ def _cov_iou_scorer(cov: np.ndarray, obs_valid: np.ndarray, obs_car_valid: np.nd
     return score
 
 
+def _bool_u8(arr: np.ndarray) -> np.ndarray:
+    """Zero-copy C-contiguous uint8 view of a bool array when possible."""
+    if arr.dtype == np.uint8 and arr.flags.c_contiguous:
+        return arr
+    if arr.dtype == np.bool_ and arr.flags.c_contiguous:
+        return arr.view(np.uint8)
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _refine_box_cands(tx1: int, ty1: int, ch: int, step_xy: int, step_h: int) -> tuple[tuple[int, int, int], ...]:
+    return (
+        (tx1 - step_xy, ty1, ch),
+        (tx1 + step_xy, ty1, ch),
+        (tx1, ty1 - step_xy, ch),
+        (tx1, ty1 + step_xy, ch),
+        (tx1, ty1, max(80, ch - step_h)),
+        (tx1, ty1, min(255, ch + step_h)),
+    )
+
+
+def _refine_box_accel(
+    cov_u8: np.ndarray,
+    v_u8: np.ndarray,
+    cv_u8: np.ndarray,
+    b_sum: int,
+    box: tuple[int, int, int],
+    step_xy: int,
+    step_h: int,
+    max_iters: int,
+) -> tuple[int, int, int, float] | None:
+    return _accel.refine_box(cov_u8, box, v_u8, cv_u8, b_sum, step_xy, step_h, max_iters)
+
+
 def _refine_box(
     cov: np.ndarray,
     box: tuple[int, int, int],
@@ -1155,30 +1263,74 @@ def _refine_box(
     *,
     obs_car_valid: np.ndarray | None = None,
     b_sum: int | None = None,
+    obs_valid_u8: np.ndarray | None = None,
+    obs_car_valid_u8: np.ndarray | None = None,
 ) -> tuple[int, int, int, float]:
     tx1, ty1, ch = box
     if obs_car_valid is None:
         obs_car_valid = obs_car & obs_valid
     if b_sum is None:
         b_sum = int(obs_car_valid.sum())
+    if _accel.load() is not None:
+        res = _refine_box_accel(
+            _bool_u8(cov),
+            _bool_u8(obs_valid) if obs_valid_u8 is None else obs_valid_u8,
+            _bool_u8(obs_car_valid) if obs_car_valid_u8 is None else obs_car_valid_u8,
+            b_sum,
+            box,
+            step_xy,
+            step_h,
+            max_iters,
+        )
+        if res is not None:
+            return res
     score = _cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
     best_s = score(tx1, ty1, ch)
     for _ in range(max_iters):
         improved = False
-        for nx, ny, nh in (
-            (tx1 - step_xy, ty1, ch),
-            (tx1 + step_xy, ty1, ch),
-            (tx1, ty1 - step_xy, ch),
-            (tx1, ty1 + step_xy, ch),
-            (tx1, ty1, max(80, ch - step_h)),
-            (tx1, ty1, min(255, ch + step_h)),
-        ):
+        for nx, ny, nh in _refine_box_cands(tx1, ty1, ch, step_xy, step_h):
             s = score(nx, ny, nh)
             if s > best_s + 1e-5:
                 best_s, tx1, ty1, ch, improved = s, nx, ny, nh, True
         if not improved:
             break
     return tx1, ty1, ch, best_s
+
+
+def _eval_silhouette_grid(
+    cov: np.ndarray,
+    grid_cands: list[tuple[int, int, int]],
+    inv_perm: list[int],
+    grid_tx: np.ndarray,
+    grid_ty: np.ndarray,
+    grid_h: np.ndarray,
+    obs_valid: np.ndarray,
+    obs_car_valid: np.ndarray,
+    obs_valid_u8: np.ndarray,
+    obs_car_valid_u8: np.ndarray,
+    b_sum: int,
+    *,
+    use_accel: bool,
+) -> tuple[float, tuple[int, int, int]] | None:
+    if not grid_cands:
+        return None
+    if use_accel:
+        scores = _accel.cov_iou_grid(_bool_u8(cov), obs_valid_u8, obs_car_valid_u8, b_sum, grid_tx, grid_ty, grid_h)
+        if scores is not None:
+            s_list = scores.tolist()
+            best_s, best_box = -1.0, grid_cands[0]
+            for orig_i, box_try in enumerate(grid_cands):
+                s = s_list[inv_perm[orig_i]]
+                if s > best_s:
+                    best_s, best_box = s, box_try
+            return best_s, best_box
+    score = _cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
+    best_s, best_box = -1.0, grid_cands[0]
+    for box_try in grid_cands:
+        s = score(*box_try)
+        if s > best_s:
+            best_s, best_box = s, box_try
+    return best_s, best_box
 
 
 def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -> tuple[float, np.ndarray]:
@@ -1189,11 +1341,28 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
     shape = obs_car.shape
     obs_car_valid = obs_car & obs_valid
     b_sum = int(obs_car_valid.sum())
+    obs_valid_u8 = _bool_u8(obs_valid)
+    obs_car_valid_u8 = _bool_u8(obs_car_valid)
     ys = np.flatnonzero(obs_car.sum(axis=1) >= 5)
     xs = np.flatnonzero(obs_car.sum(axis=0) >= 5)
     ty0_i, ty1_i = (int(ys[0]), int(ys[-1]) + 1) if len(ys) else (_BACKDROP_SEED[1], _BACKDROP_SEED[3])
     tx1_i = int(xs[-1]) + 1 if len(xs) else _BACKDROP_SEED[2]
     h_i = max(100, ty1_i - ty0_i)
+
+    grid_cands = [
+        (tx_try, ty1_i, h_try)
+        for tx_try in (tx1_i - 4, tx1_i, tx1_i + 4)
+        for h_try in (h_i - 16, h_i, h_i + 16)
+        if 80 <= h_try <= 255
+    ]
+    by_h = sorted(range(len(grid_cands)), key=lambda i: grid_cands[i][2])
+    inv_perm = [0] * len(grid_cands)
+    for pos_i, orig_i in enumerate(by_h):
+        inv_perm[orig_i] = pos_i
+    grid_tx = np.array([grid_cands[i][0] for i in by_h], dtype=np.int32)
+    grid_ty = np.array([grid_cands[i][1] for i in by_h], dtype=np.int32)
+    grid_h = np.array([grid_cands[i][2] for i in by_h], dtype=np.int32)
+    use_accel_iou = _accel.load() is not None and bool(grid_cands)
 
     best_s, best_cam, best_box = -1.0, cr.VANILLA_CAMERA, (tx1_i, ty1_i, h_i)
     for yaw in (28.0, 33.0, 37.0, 41.0):
@@ -1201,19 +1370,37 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
             for dist in (1.0, 1.3, 1.7):
                 cam = cr.Camera(yaw, pitch, dist)
                 cov = cr.coverage(scene, cam, 140, 94)
-                score = _cov_iou_scorer(cov, obs_valid, obs_car_valid, b_sum)
-                for tx_try in (tx1_i - 4, tx1_i, tx1_i + 4):
-                    for h_try in (h_i - 16, h_i, h_i + 16):
-                        if not (80 <= h_try <= 255):
-                            continue
-                        s = score(tx_try, ty1_i, h_try)
-                        if s > best_s:
-                            best_s, best_cam, best_box = s, cam, (tx_try, ty1_i, h_try)
+                hit = _eval_silhouette_grid(
+                    cov,
+                    grid_cands,
+                    inv_perm,
+                    grid_tx,
+                    grid_ty,
+                    grid_h,
+                    obs_valid,
+                    obs_car_valid,
+                    obs_valid_u8,
+                    obs_car_valid_u8,
+                    b_sum,
+                    use_accel=use_accel_iou,
+                )
+                if hit is not None and hit[0] > best_s:
+                    best_s, best_cam, best_box = hit[0], cam, hit[1]
 
     cy, cp, cd = best_cam.yaw, best_cam.pitch, best_cam.distance
     cur_cov = cr.coverage(scene, best_cam, 260, 174)
     tx1, ty1, ch, best_s = _refine_box(
-        cur_cov, best_box, obs_car, obs_valid, 4, 4, 8, obs_car_valid=obs_car_valid, b_sum=b_sum
+        cur_cov,
+        best_box,
+        obs_car,
+        obs_valid,
+        4,
+        4,
+        8,
+        obs_car_valid=obs_car_valid,
+        b_sum=b_sum,
+        obs_valid_u8=obs_valid_u8,
+        obs_car_valid_u8=obs_car_valid_u8,
     )
     for dyaw, dpitch, ddist, sxy, sh in ((2.0, 2.0, 0.14, 2, 2), (1.0, 1.0, 0.07, 1, 1)):
         for _ in range(4):
@@ -1226,7 +1413,17 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
             for nyaw, npitch, ndist in candidates:
                 cov = cr.coverage(scene, cr.Camera(nyaw, npitch, ndist), 260, 174)
                 nx, ny, nh, s = _refine_box(
-                    cov, (tx1, ty1, ch), obs_car, obs_valid, sxy, sh, 6, obs_car_valid=obs_car_valid, b_sum=b_sum
+                    cov,
+                    (tx1, ty1, ch),
+                    obs_car,
+                    obs_valid,
+                    sxy,
+                    sh,
+                    6,
+                    obs_car_valid=obs_car_valid,
+                    b_sum=b_sum,
+                    obs_valid_u8=obs_valid_u8,
+                    obs_car_valid_u8=obs_car_valid_u8,
                 )
                 if s > best_s + 1e-5:
                     best_s, cy, cp, cd, tx1, ty1, ch, improved = s, nyaw, npitch, ndist, nx, ny, nh, True
@@ -1237,6 +1434,21 @@ def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -
 
 
 _BACKDROP_WORKER: dict = {}
+_PANEL_OUTSIDE_CACHE: dict[tuple[int, int, tuple[int, int, int, int]], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _panel_outside(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    """Cached `(outside, inside)` boolean masks for `(h, w)` against `PANEL`."""
+    key = (h, w, PANEL)
+    hit = _PANEL_OUTSIDE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    yy, xx = np.mgrid[0:h, 0:w]
+    outside = (xx < PANEL[0]) | (yy < PANEL[1]) | (xx >= PANEL[2]) | (yy >= PANEL[3])
+    inside = ~outside
+    hit = (outside, inside)
+    _PANEL_OUTSIDE_CACHE[key] = hit
+    return hit
 
 
 def _init_backdrop_worker(vanilla_sp: Path, ref_rgb: np.ndarray, ref_known: np.ndarray) -> None:
@@ -1256,12 +1468,11 @@ def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[n
     ref_rgb: np.ndarray = _BACKDROP_WORKER["ref_rgb"]
     ref_known: np.ndarray = _BACKDROP_WORKER["ref_known"]
     h, w = im.shape[:2]
-    yy, xx = np.mgrid[0:h, 0:w]
-    outside = (xx < PANEL[0]) | (yy < PANEL[1]) | (xx >= PANEL[2]) | (yy >= PANEL[3])
+    outside, inside = _panel_outside(h, w)
     diff = np.abs(im[..., :3].astype(np.int16) - ref_rgb).max(axis=2)
     obs_valid = outside | (ref_known & ~glyph_m)
     # TODO(fit, #552): RGB difference threshold 15 and early-exit IoU 0.88 are mask-fitting heuristics.
-    obs_car = (outside & (im[..., 3] >= 250)) | ((~outside) & ref_known & ~glyph_m & (diff > 15))
+    obs_car = (outside & (im[..., 3] >= 250)) | (inside & ref_known & ~glyph_m & (diff > 15))
     best_iou, best_placed = -1.0, np.zeros((h, w), bool)
     for sid in sids[:3]:
         try:
@@ -1459,6 +1670,114 @@ def _filled_backdrop(cdir: Path, img: Image, coverage: np.ndarray, *, rebuild: b
     return filled
 
 
+def _prepare_vanilla_backdrop_inputs(
+    gui: Path | None = None,
+    *,
+    vanilla_sp: Path | None = None,
+    fonts: Path | None = None,
+):
+    """Resolve vanilla files and compute the shared DXT5 anchor reference and glyph masks."""
+    gui_path = gui or vanilla_file("Install/gui.sp")
+    if not gui_path.exists():
+        raise FileNotFoundError(gui_path)
+    if not VEHICLE_STATS_LUA.exists():
+        raise FileNotFoundError(
+            f"{VEHICLE_STATS_LUA} missing; run `uv run dsff game_data prepare` before backdrop recovery"
+        )
+    sp_path = vanilla_sp or game_paths.vanilla(None)
+    fonts_path = fonts or vanilla_file("media/Fonts.fchunk")
+    pics = _vanilla_picture_records(gui_path)
+    if not pics:
+        w, h = PICTURE_SIZE
+        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui_path}")
+    if not sp_path.exists():
+        raise FileNotFoundError(sp_path)
+
+    by_pic_sids: dict[str, list[int]] = {}
+    by_pic_glyph: dict[str, tuple[int, int]] = {}
+    for sid, fields in sorted(vanilla_stats().items()):
+        name = str(fields.get("Picture1", "")).strip('"')
+        if not name:
+            continue
+        by_pic_sids.setdefault(name, []).append(sid)
+        if fields.get("Manufacturer", "").isdigit() and fields.get("Model", "").isdigit():
+            by_pic_glyph.setdefault(name, (int(fields["Manufacturer"]), int(fields["Model"])))
+
+    makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
+    ref_rgb, ref_known = _multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
+    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts_path)
+    return gui_path, sp_path, fonts_path, pics, by_pic_sids, ref_rgb, ref_known, glyph_masks
+
+
+def vanilla_backdrop_car_keys(gui: Path | None = None) -> list[str]:
+    """Ordered list of vanilla picture keys in `gui.sp` for partitioning backdrop mask fitting."""
+    gui_path = gui or vanilla_file("Install/gui.sp")
+    if not gui_path.exists():
+        raise FileNotFoundError(gui_path)
+    return [name for name, _, _ in _vanilla_picture_records(gui_path)]
+
+
+def vanilla_backdrop_masks_subset(
+    gui: Path | None = None,
+    *,
+    car_keys: list[str] | tuple[str, ...] | set[str] | None = None,
+    vanilla_sp: Path | None = None,
+    fonts: Path | None = None,
+) -> dict[str, tuple[np.ndarray, float]]:
+    """Compute combined `(exclusion_mask_bool_256x512, recall)` for a subset of vanilla garage
+    pictures (`car_keys`; default all). Designed for worker fan-out (e.g. Web Workers) paired
+    with `vanilla_backdrop_finalize` for bit-exact parity with `vanilla_backdrop_with_coverage`."""
+    _gui_path, sp_path, _fonts_path, pics, by_pic_sids, ref_rgb, ref_known, glyph_masks = (
+        _prepare_vanilla_backdrop_inputs(gui, vanilla_sp=vanilla_sp, fonts=fonts)
+    )
+    wanted = set(car_keys) if car_keys is not None else None
+    _init_backdrop_worker(sp_path, ref_rgb, ref_known)
+    out: dict[str, tuple[np.ndarray, float]] = {}
+    for i, (name, _, im) in enumerate(pics):
+        if wanted is not None and name not in wanted:
+            continue
+        car_m, recall = _fit_backdrop_car((by_pic_sids.get(name, []), im, glyph_masks[i]))
+        out[name] = (car_m | glyph_masks[i], recall)
+    return out
+
+
+def vanilla_backdrop_finalize(
+    masks: dict[str, tuple[np.ndarray, float]],
+    gui: Path | None = None,
+    *,
+    vanilla_sp: Path | None = None,
+    fonts: Path | None = None,
+    cache_dir: Path | None = None,
+    fill_unknown: bool = False,
+    save_cache: bool = True,
+) -> tuple[Image, np.ndarray]:
+    """Recover the shared vanilla backdrop and coverage from combined per-car `(mask, recall)`
+    results produced by `vanilla_backdrop_masks_subset`, optionally persisting the backdrop cache."""
+    gui_path = gui or vanilla_file("Install/gui.sp")
+    if not gui_path.exists():
+        raise FileNotFoundError(gui_path)
+    sp_path = vanilla_sp or game_paths.vanilla(None)
+    fonts_path = fonts or vanilla_file("media/Fonts.fchunk")
+    pics = _vanilla_picture_records(gui_path)
+    if not pics:
+        w, h = PICTURE_SIZE
+        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui_path}")
+    missing = [name for name, _, _ in pics if name not in masks]
+    if missing:
+        raise ValueError(f"vanilla_backdrop_finalize: missing {len(missing)} car mask(s), e.g. {missing[:3]}")
+    arr = np.stack([im for _, _, im in pics])
+    keep = np.array([masks[name][1] >= BACKDROP_FIT_RECALL for name, _, _ in pics], bool)
+    if not keep.any():
+        raise RuntimeError(f"no vanilla picture reached backdrop fit recall >= {BACKDROP_FIT_RECALL}")
+    mask_arr = np.stack([np.asarray(masks[name][0], dtype=bool) for name, _, _ in pics])
+    img, coverage = recover_backdrop_from_masks(arr[keep], mask_arr[keep], PANEL, fill_unknown=False)
+    cdir = cache_dir if cache_dir is not None else CACHE
+    if save_cache:
+        expected_meta = _backdrop_cache_meta(gui_path, sp_path, fonts_path)
+        _save_backdrop_cache(cdir, img, coverage, expected_meta)
+    return (_filled_backdrop(cdir, img, coverage, rebuild=True) if fill_unknown else img), coverage
+
+
 def vanilla_backdrop_with_coverage(
     gui: Path | None = None,
     *,
@@ -1499,26 +1818,9 @@ def vanilla_backdrop_with_coverage(
             img, cov = cached
             return (_filled_backdrop(cdir, img, cov) if fill_unknown else img), cov
 
-    pics = _vanilla_picture_records(gui)
-    if not pics:
-        w, h = PICTURE_SIZE
-        raise RuntimeError(f"no {w}x{h} vanilla pictures found in {gui}")
-    if not vanilla_sp.exists():
-        raise FileNotFoundError(vanilla_sp)
-
-    by_pic_sids: dict[str, list[int]] = {}
-    by_pic_glyph: dict[str, tuple[int, int]] = {}
-    for sid, fields in sorted(vanilla_stats().items()):
-        name = str(fields.get("Picture1", "")).strip('"')
-        if not name:
-            continue
-        by_pic_sids.setdefault(name, []).append(sid)
-        if fields.get("Manufacturer", "").isdigit() and fields.get("Model", "").isdigit():
-            by_pic_glyph.setdefault(name, (int(fields["Manufacturer"]), int(fields["Model"])))
-
-    makers = [by_pic_glyph.get(name, (-1, -1))[0] for name, _, _ in pics]
-    ref_rgb, ref_known = _multi_maker_dxt5_ref([dds for _, dds, _ in pics], makers)
-    glyph_masks, _, _ = _vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts)
+    gui, vanilla_sp, fonts, pics, by_pic_sids, ref_rgb, ref_known, glyph_masks = _prepare_vanilla_backdrop_inputs(
+        gui, vanilla_sp=vanilla_sp, fonts=fonts
+    )
 
     tasks = [(by_pic_sids.get(name, []), im, glyph_masks[i]) for i, (name, _, im) in enumerate(pics)]
     n_jobs = min(8, os.cpu_count() or 1) if jobs is None else max(1, jobs)
@@ -1684,13 +1986,20 @@ def vanilla_glyph(sheet: Image, records: dict, code: int, kind: str) -> Image | 
     return img
 
 
+_PREVIEW_GREY_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
 def preview_rgba(picture: Image) -> bytearray:
     """The picture over a grey checkerboard (16-pixel squares of 140 and 90), opaque: the
     PNG preview. Per channel int(value * a + grey * (1 - a)), a = alpha / 255, in numpy."""
     rgba = picture.array()
+    key = (picture.h, picture.w)
+    grey = _PREVIEW_GREY_CACHE.get(key)
+    if grey is None:
+        ys, xs = np.indices(key)
+        grey = np.where((xs // 16 + ys // 16) % 2, 90, 140)
+        _PREVIEW_GREY_CACHE[key] = grey
     a = rgba[..., 3] / 255
-    ys, xs = np.indices((picture.h, picture.w))
-    grey = np.where((xs // 16 + ys // 16) % 2, 90, 140)
     out = np.full_like(rgba, 255)
     out[..., :3] = (rgba[..., :3] * a[..., None] + (grey * (1 - a))[..., None]).astype(np.int64)
     return bytearray(out.tobytes())
@@ -2016,10 +2325,20 @@ def read_glyphs(fntd: bytes) -> dict[int, list[int]]:
     }
 
 
+_GLYPH_IMAGES_CACHE: dict[tuple[str, int, int], tuple[Image, dict[int, list[int]]]] = {}
+
+
 def glyph_images(fonts: Path | None = None) -> tuple[Image, dict]:
-    fonts = fonts or vanilla_file("media/Fonts.fchunk")
     """The vehicles_font texture pages stacked top to bottom (page order), and
     the glyph records (y within its page)."""
+    import os
+
+    fonts = fonts or vanilla_file("media/Fonts.fchunk")
+    st = fonts.stat()
+    key = (os.path.normcase(str(fonts.resolve())), st.st_size, st.st_mtime_ns)
+    hit = _GLYPH_IMAGES_CACHE.get(key)
+    if hit is not None:
+        return hit[0], {k: list(v) for k, v in hit[1].items()}
     with fonts.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
         _, pk = font_package(root)
@@ -2036,7 +2355,11 @@ def glyph_images(fonts: Path | None = None) -> tuple[Image, dict]:
     for img in images:
         sheet.px[y * sheet.w * 4 : (y + img.h) * sheet.w * 4] = img.px
         y += img.h
-    return sheet, read_glyphs(fntd)
+    records = read_glyphs(fntd)
+    if len(_GLYPH_IMAGES_CACHE) >= 4:
+        _GLYPH_IMAGES_CACHE.clear()
+    _GLYPH_IMAGES_CACHE[key] = (sheet, records)
+    return sheet, {k: list(v) for k, v in records.items()}
 
 
 # Vanilla glyph metrics (vehicles_font, 186 glyphs; research/gui-assets.md, "Badge glyphs"):
@@ -2085,19 +2408,8 @@ def _font_uid(n: int, used: set) -> bytes:
 
 
 def _dxt5_sparse(img: Image) -> bytes:
-    """DXT5 of an image that is mostly transparent: empty 4 x 4 blocks get one
-    precomputed block, the rest dds.encode_dxt5."""
-    empty = dds_fmt.encode_dxt5(bytes(64), 4, 4)
-    out = bytearray()
-    w = img.w
-    for by in range(0, img.h, 4):
-        for bx in range(0, w, 4):
-            rows = [img.px[((by + y) * w + bx) * 4 : ((by + y) * w + bx + 4) * 4] for y in range(4)]
-            if not any(r[3::4].count(0) != 4 for r in rows):
-                out += empty
-            else:
-                out += dds_fmt.encode_dxt5(b"".join(rows), 4, 4)
-    return bytes(out)
+    """DXT5 of a font atlas page (bit-exact with blockwise encoding, using vectorized/native DXT5)."""
+    return dds_fmt.encode_dxt5(img.px, img.w, img.h)
 
 
 def _shelf_pack(fitted: dict[int, Image], width: int, height: int | None, top: int = 1):
@@ -2117,7 +2429,32 @@ def _shelf_pack(fitted: dict[int, Image], width: int, height: int | None, top: i
     return placed, y + shelf + 1
 
 
-def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[bytes, bytes] | None = None) -> dict:
+_VANILLA_FONT_PAGE0: dict[tuple[str, int, int], Image] = {}
+
+
+def _decode_vanilla_font_page0(fonts: Path, dds: bytes) -> Image:
+    import os
+
+    st = fonts.stat()
+    key = (os.path.normcase(str(fonts.resolve())), st.st_size, st.st_mtime_ns)
+    hit = _VANILLA_FONT_PAGE0.get(key)
+    if hit is not None:
+        return hit
+    img = Image(*dds_fmt.decode_dds(dds))
+    if len(_VANILLA_FONT_PAGE0) >= 4:
+        _VANILLA_FONT_PAGE0.clear()
+    _VANILLA_FONT_PAGE0[key] = img
+    return img
+
+
+def add_glyphs(
+    fonts: Path,
+    out: Path,
+    glyphs: dict[int, Image],
+    textures: dict[bytes, bytes] | None = None,
+    *,
+    sheet_out: list[Image] | None = None,
+) -> dict:
     """Write a copy of Fonts.fchunk whose vehicles_font has `glyphs` (code ->
     image, at most 98 x 98). Codes below 256 go in new rows under the vanilla
     atlas (page 0; the vanilla DXT blocks are kept, only the new rows are
@@ -2161,6 +2498,7 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
 
     # Page 0: the vanilla atlas plus rows below it for one-byte codes.
     new_height = height
+    extra_dxt5 = b""
     if narrow:
         placed0, bottom = _shelf_pack(narrow, width, None, height + 1)
         new_height = (bottom + 3) // 4 * 4
@@ -2179,11 +2517,12 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
                 CELL,
                 0,
             ]
+        extra_dxt5 = dds_fmt.encode_dxt5(extra.px, width, extra.h)
         new_dds = bytearray(dds[: dds_fmt.DDS_HEADER_SIZE])
         struct.pack_into("<I", new_dds, 12, new_height)
         struct.pack_into("<I", new_dds, 20, width * new_height)  # linear size (DXT5: 1 byte per texel)
         new_dds += dds[dds_fmt.DDS_HEADER_SIZE : dds_fmt.DDS_HEADER_SIZE + width * height]
-        new_dds += dds_fmt.encode_dxt5(extra.px, width, extra.h)
+        new_dds += extra_dxt5
         dxtc.payload = bytes(new_dds)
     else:
         placed0 = {}
@@ -2191,6 +2530,7 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
     # Pages 1..n for 16-bit codes, the size of page 0, and the plugin's slot records.
     page_uids = [uid0]
     placed_wide = {}
+    wide_dxt5_blocks: list[bytes] = []
     if wide:
         placed_wide, _ = _shelf_pack(wide, width, new_height)
         n_pages = max(p for p, _, _ in placed_wide.values()) + 1
@@ -2216,7 +2556,9 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
             page_dds = bytearray(dds[: dds_fmt.DDS_HEADER_SIZE])
             struct.pack_into("<I", page_dds, 12, new_height)
             struct.pack_into("<I", page_dds, 20, width * new_height)
-            page_dds += _dxt5_sparse(sheet)
+            encoded = _dxt5_sparse(sheet)
+            wide_dxt5_blocks.append(encoded)
+            page_dds += encoded
             t = copy.deepcopy(texc)
             child(t, "UIDC").payload = uid
             child(t, "DXTC").payload = bytes(page_dds)
@@ -2249,6 +2591,20 @@ def add_glyphs(fonts: Path, out: Path, glyphs: dict[int, Image], textures: dict[
     fntd_e.payload = bytes(header) + table + body + tail
     data = append_patch(fonts, data, root, {index: pk}, [])
     out.write_bytes(data)
+    if sheet_out is not None:
+        base_img = _decode_vanilla_font_page0(fonts, dds)
+        total_pages = 1 + len(wide_dxt5_blocks)
+        stacked = Image(width, new_height * total_pages)
+        stacked.px[: width * height * 4] = base_img.px
+        if extra_dxt5:
+            extra_px = xds.decode_rgba(extra_dxt5, width, new_height - height, b"DXT5")
+            stacked.px[width * height * 4 : width * new_height * 4] = extra_px
+        y = new_height
+        for blocks in wide_dxt5_blocks:
+            page_px = xds.decode_rgba(blocks, width, new_height, b"DXT5")
+            stacked.px[y * width * 4 : (y + new_height) * width * 4] = page_px
+            y += new_height
+        sheet_out.append(stacked)
     glyph_report = {str(c): list(placed0[c][1:]) for c in placed0}
     glyph_report.update(
         {str(c): [placed_wide[c][1], placed_wide[c][2], f"page {placed_wide[c][0] + 1}"] for c in placed_wide}
@@ -2307,7 +2663,7 @@ def emblem_texture(isos: list[Path] | None = None, gui: Path | None = None) -> b
     the header of `gui` (default the vanilla gui.sp)'s nissan_370z picture, as build's."""
     gui = gui or vanilla_file("Install/gui.sp")
     with gui.open("rb") as stream:
-        template = find_picture(stream, chnk.read_chunk(stream, 0), "nissan_370z")
+        template = find_picture(stream, chnk.read_chunk(stream, 0, depth=0), "nissan_370z")
     ui = ForzaUI.of(isos)
     try:
         return emblem_dds(ui, template)[0]
@@ -2334,20 +2690,39 @@ def font_texture(fonts: Path, uid: bytes) -> bytes | None:
 # 0-terminated. "ID:242768" in Lua is string 242768 ("NISSAN").
 
 
+_STRINGS_CACHE: dict[tuple[str, int, int], dict[int, str]] = {}
+
+
 def read_strings(path: Path | None = None) -> dict[int, str]:
+    import os
+
     path = path or vanilla_file("Locale/English/global.fchunk")
+    st = path.stat()
+    key = (os.path.normcase(str(path.resolve())), st.st_size, st.st_mtime_ns)
+    hit = _STRINGS_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
     with path.open("rb") as stream:
         root = chnk.read_chunk(stream, 0)
         slrr = child(child(root.entries[0], "NONR"), "SLRR")
         lookup, text = payload(stream, child(slrr, "SLRC")), payload(stream, child(slrr, "SLRS"))
-    out = {}
-    for i in range(len(lookup) // 8):
-        offset, sid = struct.unpack_from("<II", lookup, 8 * i)
-        end = offset
-        while end + 1 < len(text) and text[end : end + 2] != b"\0\0":  # bounded: the last string may lack its 0
-            end += 2
-        out[sid] = text[offset:end].decode("utf-16-le")
-    return out
+    out: dict[int, str] = {}
+    tlen = len(text)
+    decoded = text[: tlen & ~1].decode("utf-16-le")
+    for offset, sid in struct.iter_unpack("<II", lookup[: len(lookup) & ~7]):
+        if (offset & 1) == 0:
+            c0 = offset >> 1
+            c1 = decoded.find("\0", c0)
+            out[sid] = decoded[c0:] if c1 < 0 else decoded[c0:c1]
+        else:
+            end = offset
+            while end + 1 < tlen and text[end : end + 2] != b"\0\0":  # bounded: the last string may lack its 0
+                end += 2
+            out[sid] = text[offset:end].decode("utf-16-le")
+    if len(_STRINGS_CACHE) >= 8:
+        _STRINGS_CACHE.clear()
+    _STRINGS_CACHE[key] = out
+    return dict(out)
 
 
 # New strings for ported makers and models: IDs from here up (vanilla IDs run
@@ -2492,18 +2867,38 @@ def pretty_model(model: str) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z0-9])|(?<=[A-Z])(?=[A-Z][a-z])", " ", model).upper().strip()
 
 
-def forza_car_id(media: str) -> int | None:
+_FORZA_CAR_IDS: dict[tuple[str, int, int], dict[str, int]] = {}
+
+
+def _forza_car_id_map() -> dict[str, int]:
+    """Batch-load `{lower(MediaName): Id}` from FH1's gamedb once per file version."""
+    import os
     import sqlite3
 
     db_path = REPO / "out" / "cache" / "fh1" / "gamedb.slt"
     if not db_path.exists():
-        return None
+        return {}
+    st = db_path.stat()
+    key = (os.path.normcase(str(db_path.resolve())), st.st_size, st.st_mtime_ns)
+    hit = _FORZA_CAR_IDS.get(key)
+    if hit is not None:
+        return hit
     db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
     try:
-        row = db.execute("SELECT Id FROM Data_Car WHERE lower(MediaName) = lower(?)", (media,)).fetchone()
+        rows = db.execute("SELECT lower(MediaName), Id FROM Data_Car WHERE MediaName IS NOT NULL").fetchall()
     finally:
         db.close()
-    return row[0] if row else None
+    mapping: dict[str, int] = {}
+    for name, cid in rows:
+        mapping.setdefault(name, cid)
+    if len(_FORZA_CAR_IDS) >= 4:
+        _FORZA_CAR_IDS.clear()
+    _FORZA_CAR_IDS[key] = mapping
+    return mapping
+
+
+def forza_car_id(media: str) -> int | None:
+    return _forza_car_id_map().get(media.lower())
 
 
 # --- names and glyph codes for a batch -----------------------------------------------------
@@ -2821,13 +3216,24 @@ def _picture_task(archive: Path, spool_id: int, logo, plate, png: Path):
     return finish_picture(image, logo, plate, _PICTURE["backdrop"], _PICTURE["template"], png)
 
 
+_THREAD_RENDER_MAX = 16  # small batches use ThreadPoolExecutor (avoids ~0.8s ProcessPool startup on Windows)
+
+
+def _picture_task_threaded(archive, spool_id: int, logo, plate, png: Path, backdrop: Image, template: bytes | None):
+    """In a render thread: render_car and finish_picture using explicit backdrop/template."""
+    image = render_car(archive, spool_id)
+    return finish_picture(image, logo, plate, backdrop, template, png)
+
+
 class _Renders:
     """The garage pictures of the cars build() renders (all, or with `thumbnails` those
-    without an FH1 thumbnail; not the `cached` spool IDs) made in `jobs` processes: each
+    without an FH1 thumbnail; not the `cached` spool IDs) made in `jobs` workers: each
     renders the car and finishes the picture (finish_picture: the DDS returned, the
     preview written). submit() hands them every car at once, its logo and nameplate drawn
-    here, so they render while build() draws the HUD's plates. With jobs 1 (or a car not
-    foreseen, e.g. an empty thumbnail) build() makes the picture itself."""
+    here, so they render while build() draws the HUD's plates. Small batches (<= 16 cars)
+    use a ThreadPoolExecutor backed by jobpool slots (ctypes/NumPy/BLAS/PIL release the GIL
+    without ProcessPool spawn overhead); larger batches use ProcessPoolExecutor. With jobs 1
+    (or a car not foreseen, e.g. an empty thumbnail) build() makes the picture itself."""
 
     def __init__(
         self,
@@ -2841,33 +3247,54 @@ class _Renders:
         template: bytes | None = None,
     ):
         self.archive_of, self.futures, self.pool = archive_of, {}, None
+        self.backdrop, self.template = backdrop, template
+        self._threaded = False
+        self._slots: list = []
         self.order = []  # the cars (manifest entries) that will need a render
         if jobs > 1:
+            car_ids = _forza_car_id_map() if thumbnails else {}
             for car in cars:
                 if car["spool_id"] in cached:
                     continue
-                car_id = forza_car_id(car["media"])
+                car_id = car_ids.get(car["media"].lower()) if thumbnails else None
                 if not thumbnails or not car_id or f"thumbnails/thumbnail_{car_id}.xds" not in ui.names:
                     self.order.append(car)
         if len(self.order) > 1:
             from dsfforza.build import jobpool
             from dsfforza.build.port_batch import RENDER_RAM
 
-            # Each process on a slot of the machine's job pool (src/dsfforza/build/jobpool.py).
-            self.pool = jobpool.executor(
-                min(jobs, len(self.order)),
-                "garage pictures",
-                RENDER_RAM,
-                initializer=_start_render_process,
-                initargs=(backdrop, template),
-            )
+            wanted = min(jobs, len(self.order))
+            if len(self.order) <= _THREAD_RENDER_MAX:
+                from concurrent.futures import ThreadPoolExecutor
+
+                slots = jobpool.lease("garage pictures", wanted, RENDER_RAM)
+                try:
+                    self.pool = ThreadPoolExecutor(max_workers=max(1, len(slots)))
+                except BaseException:
+                    for slot in slots:
+                        slot.release()
+                    raise
+                self._slots = slots
+                self._threaded = True
+            else:
+                # Each process on a slot of the machine's job pool (src/dsfforza/build/jobpool.py).
+                self.pool = jobpool.executor(
+                    wanted,
+                    "garage pictures",
+                    RENDER_RAM,
+                    initializer=_start_render_process,
+                    initargs=(backdrop, template),
+                )
 
     def prefetch(self, plate_keys, makes, isos) -> tuple[dict, dict]:
-        """({text_plate key: plate}, {make: logo or None}) drawn in the render processes
+        """({text_plate key: plate}, {make: logo or None}) drawn in the render workers
         (text_plate and logos are the same wherever they run); empty without them."""
         if self.pool is None:
             return {}, {}
         plate_keys, makes = list(dict.fromkeys(plate_keys)), list(dict.fromkeys(makes))
+        if self._threaded:
+            plates = list(self.pool.map(_plate_task, plate_keys)) if plate_keys else []
+            return dict(zip(plate_keys, plates, strict=True)), {}
         plates = list(self.pool.map(_plate_task, plate_keys, chunksize=8))
         logos = list(self.pool.map(_logo_task, [isos] * len(makes), makes))
         return dict(zip(plate_keys, plates, strict=True)), dict(zip(makes, logos, strict=True))
@@ -2879,9 +3306,21 @@ class _Renders:
             return
         for car in self.order:
             logo, plate = parts(car)
-            self.futures[car["spool_id"]] = self.pool.submit(
-                _picture_task, self.archive_of(car["spool_id"]), car["spool_id"], logo, plate, png(car)
-            )
+            if self._threaded:
+                self.futures[car["spool_id"]] = self.pool.submit(
+                    _picture_task_threaded,
+                    self.archive_of(car["spool_id"]),
+                    car["spool_id"],
+                    logo,
+                    plate,
+                    png(car),
+                    self.backdrop,
+                    self.template,
+                )
+            else:
+                self.futures[car["spool_id"]] = self.pool.submit(
+                    _picture_task, self.archive_of(car["spool_id"]), car["spool_id"], logo, plate, png(car)
+                )
 
     def picture(self, sid: int) -> bytes | None:
         """The DDS of a submitted car's picture (its preview is written), or None."""
@@ -2890,9 +3329,23 @@ class _Renders:
             return None
         return future.result()
 
+    def __enter__(self) -> _Renders:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
     def close(self) -> None:
-        if self.pool is not None:
-            self.pool.shutdown(cancel_futures=True)
+        pool = self.pool
+        self.pool = None
+        try:
+            if pool is not None:
+                pool.shutdown(cancel_futures=True)
+        finally:
+            slots = list(self._slots)
+            self._slots.clear()
+            for slot in slots:
+                slot.release()
 
 
 def build(*args, **kwargs) -> dict:
@@ -2967,7 +3420,7 @@ def _build(
     fonts = fonts or vanilla_file("media/Fonts.fchunk")
     backdrop = vanilla_backdrop(gui, jobs=jobs)
     with gui.open("rb") as stream:
-        template = find_picture(stream, chnk.read_chunk(stream, 0), "nissan_370z")
+        template = find_picture(stream, chnk.read_chunk(stream, 0, depth=0), "nissan_370z")
     texts = car_texts(data["cars"], isos)
     for media, text in names.items():
         if media in texts:
@@ -3022,85 +3475,87 @@ def _build(
         archive_of = where.__getitem__
     else:
         archive_of = lambda _sid: archive  # noqa: E731 - the one archive of every car
-    renders = _Renders(archive_of, data["cars"], ui, jobs, thumbnails, set(cached), backdrop, template)
-    # The pictures' nameplates and the logos, drawn in the render processes first.
-    wanted = [k for t in texts.values() for k in picture_plate_keys(t["model"]) if k not in _TEXT_PLATES]
-    logo_makes = [m for t in texts.values() for m in (t["dsf_make"], t["make"]) if m not in logo_cache]
-    plates, found = renders.prefetch(wanted, logo_makes, isos)
-    _TEXT_PLATES.update(plates)
-    logo_cache.update(found)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    renders.submit(parts, preview_path)  # they render while the plates below are drawn
-    planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos)
-    pictures, hud, report = {}, {}, {"_codes": notes}
-    # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
-    undrawn = {
-        text: missing
-        for t in texts.values()
-        for text in (t["model"], t.get("family") or "", t.get("dsf_make") or "")
-        if (missing := missing_glyphs(text))
-    }
-    if undrawn:
-        report["_undrawn_characters"] = undrawn
-        log(f"warning: the nameplate font has no strokes for {''.join(sorted(set(''.join(undrawn.values()))))!r}")
-    if wide_glyphs:
-        wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(data["cars"], texts, makes, models, logos)
-        for media, fields in wide.items():
-            planned[media].update(fields)
-        glyphs.update(wide_glyph_images)
-    for car in data["cars"]:
-        media, sid = car["media"], car["spool_id"]
-        t = texts[media]
-        model_text = t["model"]
-        entry = dict(planned[media])
-        name = f"dsfforza_{media.lower()}"
-        if sid in cached:  # the same picture as an earlier build's (pack_reuse.PictureCache)
-            dds, preview, source = cached[sid]
+    with _Renders(archive_of, data["cars"], ui, jobs, thumbnails, set(cached), backdrop, template) as renders:
+        # The pictures' nameplates and the logos, drawn in the render processes first.
+        wanted = [k for t in texts.values() for k in picture_plate_keys(t["model"]) if k not in _TEXT_PLATES]
+        logo_makes = [m for t in texts.values() for m in (t["dsf_make"], t["make"]) if m not in logo_cache]
+        plates, found = renders.prefetch(wanted, logo_makes, isos)
+        _TEXT_PLATES.update(plates)
+        logo_cache.update(found)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        renders.submit(parts, preview_path)  # they render while the plates below are drawn
+        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos)
+        pictures, hud, report = {}, {}, {"_codes": notes}
+        # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
+        undrawn = {
+            text: missing
+            for t in texts.values()
+            for text in (t["model"], t.get("family") or "", t.get("dsf_make") or "")
+            if (missing := missing_glyphs(text))
+        }
+        if undrawn:
+            report["_undrawn_characters"] = undrawn
+            log(f"warning: the nameplate font has no strokes for {''.join(sorted(set(''.join(undrawn.values()))))!r}")
+        if wide_glyphs:
+            wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(data["cars"], texts, makes, models, logos)
+            for media, fields in wide.items():
+                planned[media].update(fields)
+            glyphs.update(wide_glyph_images)
+        for car in data["cars"]:
+            media, sid = car["media"], car["spool_id"]
+            t = texts[media]
+            model_text = t["model"]
+            entry = dict(planned[media])
+            name = f"dsfforza_{media.lower()}"
+            if sid in cached:  # the same picture as an earlier build's (pack_reuse.PictureCache)
+                dds, preview, source = cached[sid]
+                pictures[name] = dds
+                entry["Picture1"] = name
+                entry[EMBLEM_FIELD] = 1
+                hud[sid] = entry
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target = out_dir / f"{name}.png"
+                target.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
+                target.write_bytes(preview)
+                report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
+                wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
+                log(
+                    f"{sid} {media}: picture {name} ({source}, unchanged), Manufacturer {entry.get('Manufacturer')}, "
+                    f"Model {entry.get('Model')} ({model_text}){wide_text}"
+                )
+                continue
+            # Picture: a render of the converted car (or, with thumbnails, Forza's own).
+            dds, source = renders.picture(sid), "render"
+            if dds is None:
+                car_id = forza_car_id(media) if thumbnails else None
+                image = forza_car_image(ui, car_id) if car_id else None
+                source = "FH1 thumbnail"
+                if image is None:
+                    image, source = render_car(archive_of(sid), sid), "render"
+                dds = finish_picture(image, *parts(car), backdrop, template, preview_path(car))
             pictures[name] = dds
             entry["Picture1"] = name
-            entry[EMBLEM_FIELD] = 1
+            entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
             hud[sid] = entry
-            out_dir.mkdir(parents=True, exist_ok=True)
-            target = out_dir / f"{name}.png"
-            target.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
-            target.write_bytes(preview)
+            if cache is not None:
+                cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], source)
             report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
             wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
             log(
-                f"{sid} {media}: picture {name} ({source}, unchanged), Manufacturer {entry.get('Manufacturer')}, "
+                f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
                 f"Model {entry.get('Model')} ({model_text}){wide_text}"
             )
-            continue
-        # Picture: a render of the converted car (or, with thumbnails, Forza's own).
-        dds, source = renders.picture(sid), "render"
-        if dds is None:
-            car_id = forza_car_id(media) if thumbnails else None
-            image = forza_car_image(ui, car_id) if car_id else None
-            source = "FH1 thumbnail"
-            if image is None:
-                image, source = render_car(archive_of(sid), sid), "render"
-            dds = finish_picture(image, *parts(car), backdrop, template, preview_path(car))
-        pictures[name] = dds
-        entry["Picture1"] = name
-        entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
-        hud[sid] = entry
-        if cache is not None:
-            cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], source)
-        report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
-        wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
-        log(
-            f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
-            f"Model {entry.get('Model')} ({model_text}){wide_text}"
-        )
-    renders.close()
     emblem, emblem_img = emblem_dds(ui, template)
     ui.close()
     out_dir.mkdir(parents=True, exist_ok=True)
     xds.write_png(out_dir / "garage_emblem.png", emblem_img.w, emblem_img.h, emblem_img.px)
     report["_gui"] = add_pictures(gui, out_dir / "gui.sp", pictures, root_limit=root_limit)
     # Fonts.fchunk: new glyphs, plus the garage card emblem texture (always).
-    report["_fonts"] = add_glyphs(fonts, out_dir / "Fonts.fchunk", glyphs, {FORZA_LOGO_UID: emblem})
-    sheet, _records = glyph_images(out_dir / "Fonts.fchunk")
+    font_sheets: list[Image] = []
+    report["_fonts"] = add_glyphs(
+        fonts, out_dir / "Fonts.fchunk", glyphs, {FORZA_LOGO_UID: emblem}, sheet_out=font_sheets
+    )
+    sheet = font_sheets[0] if font_sheets else glyph_images(out_dir / "Fonts.fchunk")[0]
     xds.write_png(out_dir / "vehicles_font.png", sheet.w, sheet.h, sheet.px)
     # Plain-text maker and model names don't show in the garage: give them new
     # string IDs in copies of every installed language's global.fchunk (the

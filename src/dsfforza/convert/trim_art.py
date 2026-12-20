@@ -176,7 +176,8 @@ def uv_charts(pool, tris) -> list[list[int]]:
     if not len(index):
         return []
     used, inverse = np.unique(index, return_inverse=True)
-    corners = np.array([(*pool[i].position, *pool[i].uv0) for i in used.tolist()], dtype=np.float64)
+    pos_arr, _, uv0_arr, *_ = carbin.pool_arrays(pool)
+    corners = np.column_stack((pos_arr[used], uv0_arr[used]))
     _, weld = np.unique(np.round(corners / CHART_WELD).astype(np.int64), axis=0, return_inverse=True)
     vid = weld.reshape(-1)[inverse].reshape(-1, 3)
     parent = list(range(int(vid.max()) + 1))
@@ -421,7 +422,7 @@ def _ordered_views():
 
 
 _OCCLUDER_CACHE: dict = {}
-_OCCLUDER_CACHE_MAX = 4
+_OCCLUDER_CACHE_MAX = 8
 _OCC_TRI_CHUNK = 4096
 _OCC_MIX1 = (
     0x9E3779B97F4A7C15,
@@ -532,13 +533,13 @@ def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
     vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
     extreme = np.zeros(n_tris, dtype=bool)
     for vec in axis_vecs:
-        vp = _project_axis(verts, vcols, vec).reshape(n_tris, 3)
-        tmin = vp.min(axis=1)
-        tmax = vp.max(axis=1)
-        gmin = float(tmin.min())
-        gmax = float(tmax.max())
+        vp = _project_axis(verts, vcols, vec)
+        gmin = float(vp.min())
+        gmax = float(vp.max())
         tol = 1e-6 * max(1.0, abs(gmin), abs(gmax))
-        extreme |= (tmin <= gmin + tol) | (tmax >= gmax - tol)
+        hit_v = np.flatnonzero((vp <= gmin + tol) | (vp >= gmax - tol))
+        if len(hit_v):
+            extreme[hit_v // 3] = True
     ext_tris = occ_c[extreme] if extreme.any() else occ_c
     lo = [math.inf] * len(axis_vecs)
     hi = [-math.inf] * len(axis_vecs)
@@ -758,21 +759,12 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
         use_cached = False
         if occ_entry is not None:
-            hit = occ_entry["views"].get(vi)
-            if hit is not None:
-                occ_buf, x0, x1, y0, y1, w, h = hit
-                if ep_x0 >= x0 and ep_x1 <= x1 and ep_y0 >= y0 and ep_y1 <= y1:
-                    use_cached = True
-            else:
-                ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
-                (_di, _sd), (ri, sr), (ui, su) = view_ax
-                rx_min, rx_max = ax_minmax[ri]
-                uy_min, uy_max = ax_minmax[ui]
-                ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
-                oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
-                if ep_x0 >= ox0 and ep_x1 <= ox1 and ep_y0 >= oy0 and ep_y1 <= oy1:
-                    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
-                    use_cached = True
+            cached = _try_cached_occ_view(
+                occ_entry, vi, view_ax, view_axes, axis_vecs, ep_x0, ep_x1, ep_y0, ep_y1, inv_px
+            )
+            if cached is not None:
+                occ_buf, x0, _x1, y0, _y1, w, h = cached
+                use_cached = True
         if use_cached:
             pp = probes[todo].reshape(-1, 3) @ basis_t
             px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
@@ -790,6 +782,75 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
         visible = p_depth <= b + VIEW_SLACK
         seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen
+
+
+def _try_cached_occ_view(
+    occ_entry,
+    vi: int,
+    view_ax,
+    view_axes,
+    axis_vecs,
+    ep_x0: float,
+    ep_x1: float,
+    ep_y0: float,
+    ep_y1: float,
+    inv_px: float,
+):
+    hit = occ_entry["views"].get(vi)
+    if hit is not None:
+        occ_buf, x0, x1, y0, y1, w, h = hit
+        if ep_x0 < x0 or ep_y0 < y0:
+            return None
+        return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+    (_di, _sd), (ri, sr), (ui, su) = view_ax
+    rx_min, rx_max = ax_minmax[ri]
+    uy_min, uy_max = ax_minmax[ui]
+    ox0 = rx_min if sr > 0.0 else -rx_max
+    oy0 = uy_min if su > 0.0 else -uy_max
+    if ep_x0 < ox0 or ep_y0 < oy0:
+        return None
+    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
+    return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+
+
+def _pad_occ_view_for_extra(
+    occ_buf, x0: float, x1: float, y0: float, y1: float, w: int, h: int, ep_x1: float, ep_y1: float, inv_px: float
+):
+    import numpy as np
+
+    if ep_x1 > x1 or ep_y1 > y1:
+        x1 = max(x1, ep_x1)
+        y1 = max(y1, ep_y1)
+        nw = int((x1 - x0) * inv_px) + 1
+        nh = int((y1 - y0) * inv_px) + 1
+        padded = np.full((nh, nw), np.inf)
+        padded[:h, :w] = occ_buf
+        return padded, x0, x1, y0, y1, nw, nh
+    return occ_buf, x0, x1, y0, y1, w, h
+
+
+def _try_cached_occ_view_with_extra(
+    occ_entry, vi: int, view_axes, axis_vecs, inv_px: float, ep_x0: float, ep_x1: float, ep_y0: float, ep_y1: float
+):
+    if occ_entry is None:
+        return None
+    cached_view = occ_entry["views"].get(vi)
+    if cached_view is not None:
+        occ_buf, x0, x1, y0, y1, w, h = cached_view
+        if ep_x0 >= x0 and ep_y0 >= y0:
+            return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+        return None
+    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+    (_di, _sd), (ri, sr), (ui, su) = view_axes[vi]
+    rx_min, rx_max = ax_minmax[ri]
+    uy_min, uy_max = ax_minmax[ui]
+    ox0 = rx_min if sr > 0.0 else -rx_max
+    oy0 = uy_min if su > 0.0 else -uy_max
+    if ep_x0 >= ox0 and ep_y0 >= oy0:
+        occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
+        return _pad_occ_view_for_extra(occ_buf, x0, x1, y0, y1, w, h, ep_x1, ep_y1, inv_px)
+    return None
 
 
 def _is_dynamic_section(name: str) -> bool:
@@ -835,6 +896,24 @@ def lod_triangles(sections, lod):
     return np.concatenate(out) if out else np.zeros((0, 3, 3))
 
 
+_SPLIT_TRIM_CACHE: dict = {}
+_SPLIT_TRIM_CACHE_MAX = 8
+
+
+def _split_trim_key(sections, atlases, lods, settings, native):
+    car_dir = getattr(atlases, "car_dir", None)
+    if car_dir is None or settings is not None:
+        return None
+    if not isinstance(atlases, fm.AtlasCache):
+        return None
+    sec_ids = tuple(
+        (id(s), tuple((id(u), len(u.indices) if u.indices is not None else -1) for u in s.subsections))
+        for s in sections
+    )
+    lod_key = frozenset(lods) if lods is not None else None
+    return (str(car_dir), getattr(atlases, "lod0", False), sec_ids, lod_key, frozenset(native))
+
+
 def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict | None = None, *, native=()):
     """Sections with every trim triangle that classify_charts sends off the shared
     trim and that is seen from outside (seen_from_outside) moved into a subsection
@@ -851,6 +930,17 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
 
     from dsfforza.convert import dsf_materials
 
+    cache_key = _split_trim_key(sections, atlases, lods, settings, native)
+    if cache_key is not None:
+        hit = _SPLIT_TRIM_CACHE.get(cache_key)
+        if (
+            hit is not None
+            and len(hit[0]) == len(sections)
+            and all(a is b for a, b in zip(hit[0], sections, strict=True))
+        ):
+            _SPLIT_TRIM_CACHE[cache_key] = _SPLIT_TRIM_CACHE.pop(cache_key)
+            return list(hit[1]), {k: dict(v) for k, v in hit[2].items()}
+
     car_dir = getattr(atlases, "car_dir", None)
     fm4 = car_dir is not None and dsf_materials.fm4_car(car_dir)
     if settings is None:
@@ -859,7 +949,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
         except OSError:
             settings = {}
     images = {}
-    # (section index, subsection index) -> (family, scale, [triangle index], [triangle], {triangle index: class})
+    # (section index, subsection index) -> (family, scale, [triangle index], np.ndarray (M,3,3), {triangle index: class})
     found: dict = {}
     for si, section in enumerate(sections):
         for ui, sub in enumerate(section.subsections):
@@ -878,36 +968,42 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
                 except (FileNotFoundError, OSError):
                     images[m.family] = None
                 else:
-                    images[m.family] = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(height, width, 4)
+                    images[m.family] = np.frombuffer(rgba, dtype=np.uint8).reshape(height, width, 4)
             image = images[m.family]
             if image is None:
                 continue
             scale = fm.texel_scale(settings, sub.material, fm4=fm4)
             height, width = image.shape[:2]
             pool = section.vertices_for(sub)
-            tris = sub.triangles()
-            every, offsets = triangles_texels(image, texel_points(m, pool, tris, width, height))
+            t_arr = carbin.sub_tri_array(sub)
+            every, offsets = triangles_texels(image, texel_points(m, pool, t_arr, width, height))
             # One colour per source swatch or deferred gloss subsection.
             swatch = m.kind == "swatch" or sub.material.lower() in GLOSS_ATLAS_FALLBACK
-            charts = [list(range(len(tris)))] if swatch else uv_charts(pool, tris)
+            charts = [list(range(len(t_arr)))] if swatch else uv_charts(pool, t_arr)
             classes = classify_charts(
                 charts, every, offsets, scale, flat=swatch, glossy=has_gloss(settings, sub.material)
             )
-            for k, tri in enumerate(tris):
-                kind = classes[k]
-                if kind is None:
-                    continue
-                entry = found.setdefault((si, ui), (m.family, scale, [], [], {}))
-                entry[2].append(k)
-                entry[3].append([pool[i].position for i in tri])
-                # flat colours: a subsection (a colour cell) per colour
-                entry[4][k] = kind
+            k_keep = [k for k, kind in enumerate(classes) if kind is not None]
+            if k_keep:
+                pos_arr = carbin.pool_arrays(pool)[0]
+                found[(si, ui)] = (
+                    m.family,
+                    scale,
+                    k_keep,
+                    pos_arr[t_arr[np.asarray(k_keep, dtype=np.intp)]],
+                    {k: classes[k] for k in k_keep},
+                )
     if not found:
-        return list(sections), {}
+        res_out, res_rep = list(sections), {}
+        if cache_key is not None:
+            _SPLIT_TRIM_CACHE[cache_key] = (tuple(sections), tuple(res_out), res_rep)
+            while len(_SPLIT_TRIM_CACHE) > _SPLIT_TRIM_CACHE_MAX:
+                del _SPLIT_TRIM_CACHE[next(iter(_SPLIT_TRIM_CACHE))]
+        return res_out, res_rep
     moved: dict = {}  # (si, ui) -> set of triangle indices
     for lod in sorted({sections[si].subsections[ui].lod for si, ui in found}):
         keys = [key for key in found if sections[key[0]].subsections[key[1]].lod == lod]
-        candidates = np.array([t for key in keys for t in found[key][3]], dtype=np.float64).reshape(-1, 3, 3)
+        candidates = np.concatenate([found[key][3] for key in keys], axis=0)
         static_occ, dyn_occ = lod_triangles_split(sections, lod)
         seen = seen_from_outside(static_occ, candidates, extra_occluders=dyn_occ)
         n = 0
@@ -969,4 +1065,8 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             stats["gloss"] += counts[GLOSS]
             stats["area"] += area
         out.append(dataclasses.replace(section, subsections=subs))
+    if cache_key is not None:
+        _SPLIT_TRIM_CACHE[cache_key] = (tuple(sections), tuple(out), {k: dict(v) for k, v in report.items()})
+        while len(_SPLIT_TRIM_CACHE) > _SPLIT_TRIM_CACHE_MAX:
+            del _SPLIT_TRIM_CACHE[next(iter(_SPLIT_TRIM_CACHE))]
     return out, report

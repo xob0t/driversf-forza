@@ -326,8 +326,18 @@ BODY_SIMILAR = {
 }
 
 
+_RE_NON_ALNUM = re.compile(r"[^a-z0-9]")
+_RE_ENGINE = re.compile(r"([VLHWI])\s*(\d+)\s*(.*)")
+_RE_UNLICENSED = re.compile(r"^unlicensed_")
+_RE_PIC_SUFFIX = re.compile(r"_(civ|cop|taxi|drift|rally|tow|old|onew|ambulance)$")
+_RE_YEAR4 = re.compile(r"(19|20)\d\d")
+_RE_DRIFT_RALLY = re.compile(r"_(drift|rally)$", re.I)
+_RE_GLASS_LEFT = re.compile(r"glassl[fmr]")
+_SORTED_MAKE_NAMES = tuple(sorted(set(MAKE_NAMES.values()) | set(MAKE_ALIASES), key=len, reverse=True))
+
+
 def norm(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+    return _RE_NON_ALNUM.sub("", text.lower())
 
 
 def body_similarity(a: str, b: str) -> float:
@@ -357,13 +367,13 @@ class Engine:
         )
 
 
-def dsf_engine(stats: dict) -> Engine:
-    """vehicleStats Cylinders ("V8 S/Chgr", "L6 TD", "H6 BiTurbo", "Electric") and PowerMetric (kW)."""
-    text = stats.get("Cylinders", "").strip()
-    power = _float(stats.get("PowerMetric"))
+@functools.lru_cache(maxsize=512)
+def _dsf_engine_cached(cylinders_raw: str, power_raw) -> Engine:
+    text = cylinders_raw.strip()
+    power = _float(power_raw)
     if text.lower().startswith("electric"):
         return Engine(0, "E", "electric", power)
-    m = re.match(r"([VLHWI])\s*(\d+)\s*(.*)", text)
+    m = _RE_ENGINE.match(text)
     if not m:
         return Engine(None, None, "na", power)
     layout = {"L": "I", "H": "F"}.get(m.group(1), m.group(1))
@@ -376,6 +386,11 @@ def dsf_engine(stats: dict) -> Engine:
     elif "s/c" in rest:
         aspiration = "sc"
     return Engine(int(m.group(2)), layout, aspiration, power)
+
+
+def dsf_engine(stats: dict) -> Engine:
+    """vehicleStats Cylinders ("V8 S/Chgr", "L6 TD", "H6 BiTurbo", "Electric") and PowerMetric (kW)."""
+    return _dsf_engine_cached(stats.get("Cylinders", ""), stats.get("PowerMetric"))
 
 
 def _float(value) -> float | None:
@@ -528,14 +543,14 @@ def _survey(dsf: Path, lua: Path | None) -> list[dict]:
     from dsfforza.convert import cockpit, forza2dsf
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats import upvh
-    from dsfforza.formats.chnk import read_chunk
+    from dsfforza.formats.chnk import read_root
     from dsfforza.formats.vehicle_mesh import child, payload
     from dsfforza.formats.vehicles import expand, parse_binf, parse_vsct
 
     stats = handling.lua_stats(lua) if lua else {}
     out = []
     with dsf.open("rb") as stream:
-        root = read_chunk(stream, 0)
+        root = read_root(stream)
         entries = root.entries
         records = cv.sslp_records(stream, entries)
         nonr = child(next(e for e in entries if e.tag == "SSIC"), "NONR")
@@ -709,27 +724,57 @@ class ForzaInfo:
 
 
 _GAMEDB_ROWS: dict[tuple[str, int, int], tuple[dict[str, dict], dict[int, dict]]] = {}
+_GAMEDB_CAR_COLS = (
+    "Id",
+    "MediaName",
+    "EngineConfigID",
+    "AspirationTypeId",
+    "SimPeakPower",
+    "DriveTypeID",
+    "CurbWeight",
+    "Year",
+    "FamilyBodyID",
+)
+_GAMEDB_BODY_COLS = (
+    "Id",
+    "ModelWheelbase",
+    "ModelFrontTrackOuter",
+    "BottomCenterWheelbasePosZ",
+    "PristineBoundingBoxMaxZ",
+    "PristineBoundingBoxMinZ",
+    "PristineBoundingBoxMaxY",
+    "PristineBoundingBoxMinY",
+)
 
 
 def _gamedb_tables(path: Path) -> tuple[dict[str, dict], dict[int, dict]]:
-    """Load Data_Car (+ List_Cylinders) and Data_CarBody once per gamedb file version."""
+    """Load the Data_Car (+ List_Cylinders) and Data_CarBody columns host_select uses, once per gamedb version."""
     st = path.stat()
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
     hit = _GAMEDB_ROWS.get(key)
     if hit is not None:
         return hit
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
     try:
+        have_car = {r[1] for r in con.execute("PRAGMA table_info(Data_Car)")}
+        car_cols = [c for c in _GAMEDB_CAR_COLS if c in have_car]
+        car_keys = [*car_cols, "CylNumber"]
+        media_idx = car_cols.index("MediaName")
+        car_select = ", ".join(f"c.{c}" for c in car_cols) + ", cy.Number"
         cars: dict[str, dict] = {}
         for r in con.execute(
-            "SELECT c.*, cy.Number AS CylNumber, cy.Rotors AS CylRotors FROM Data_Car c "
-            "LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID"
+            f"SELECT {car_select} FROM Data_Car c LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID"
         ):
-            m = r["MediaName"]
+            m = r[media_idx]
             if m:
-                cars.setdefault(m.lower(), dict(r))
-        bodies = {r["Id"]: dict(r) for r in con.execute("SELECT * FROM Data_CarBody")}
+                cars.setdefault(m.lower(), dict(zip(car_keys, r)))
+        have_body = {r[1] for r in con.execute("PRAGMA table_info(Data_CarBody)")}
+        body_cols = [c for c in _GAMEDB_BODY_COLS if c in have_body]
+        body_id_idx = body_cols.index("Id")
+        body_select = ", ".join(body_cols)
+        bodies = {
+            r[body_id_idx]: dict(zip(body_cols, r)) for r in con.execute(f"SELECT {body_select} FROM Data_CarBody")
+        }
     finally:
         con.close()
     if len(_GAMEDB_ROWS) >= 8:
@@ -747,6 +792,7 @@ def forza_info(
     doors_memo=None,
     *,
     car=None,
+    dims=None,
 ) -> ForzaInfo:
     """What host selection needs about a Forza car, from gamedb.slt ({game: path}, the
     game the car is taken from first; None: out/db). `folder`: the extracted car, for a
@@ -819,7 +865,7 @@ def forza_info(
         engine.aspiration = "diesel"
     doors = None
     if car is not None:
-        doors = _carbin_doors_from_car(car, b)
+        doors = _carbin_doors_from_car(car, b, dims=dims)
     elif folder is not None and doors_memo is not None and b in DOOR_RULE_BODIES:
         doors = doors_memo.get(door_key(folder, media, b), lambda: _carbin_doors(folder, media, b))
     elif folder is not None:
@@ -940,16 +986,46 @@ def _carbin_doors(folder: Path, media: str, body: str | None = None) -> int | No
     touches the front one is still a rear door (2004 WRX STi, S204, Carlton, Rapide)."""
     if body not in DOOR_RULE_BODIES:
         return None  # vans, buses, trucks: their glass and doors don't follow a car's
-    path_key = (str(Path(folder)), media, body)
+    folder_p = Path(folder)
+    path_key = (str(folder_p), media, body)
     if path_key in _CARBIN_DOORS_BY_PATH:
         return _CARBIN_DOORS_BY_PATH[path_key]
     try:
         from dsfforza.convert import forza2dsf
 
-        car = forza2dsf.load_car(Path(folder), media)
+        fast = _carbin_doors_fast(folder_p, media, body)
+        if fast is not _DOOR_CACHE_MISS:
+            if len(_CARBIN_DOORS_BY_PATH) >= 32:
+                _CARBIN_DOORS_BY_PATH.clear()
+            _CARBIN_DOORS_BY_PATH[path_key] = fast
+            return fast
+        car = forza2dsf.load_car(folder_p, media)
     except (OSError, ValueError):
         return None
     return _carbin_doors_from_car(car, body)
+
+
+def _carbin_doors_fast(folder: Path, media: str, body: str | None):
+    """Fast path for `_carbin_doors` when the cached gamedb already has `(wheelbase, mid_z)`:
+    parses only the main carbin (no `vanilla_sections`, wheel carbin, or rotor carbins)."""
+    from dsfforza.convert import forza2dsf
+    from dsfforza.formats import carbin
+
+    db = forza2dsf.cached_gamedb(folder)
+    if db is None or not db.exists():
+        return _DOOR_CACHE_MISS
+    cars, bodies = _gamedb_tables(db)
+    row = cars.get(media.lower())
+    body_row = bodies.get(row["Id"] * 1000) if row is not None else None
+    wb = body_row.get("ModelWheelbase") if body_row is not None else None
+    mid_z = body_row.get("BottomCenterWheelbasePosZ") if body_row is not None else None
+    if not wb or mid_z is None:
+        return _DOOR_CACHE_MISS
+    path = forza2dsf.find_file(folder, f"{media}.carbin")
+    if path is None:
+        return None
+    sections = carbin.parse(path.read_bytes())
+    return _carbin_doors_from_sections(sections, float(wb), float(mid_z), body)
 
 
 _CARBIN_DOORS_CACHE: dict[tuple[int, str | None], tuple[object, int | None]] = {}
@@ -982,26 +1058,14 @@ def _doors_cache_put(car, body: str | None, result: int | None) -> None:
         _CARBIN_DOORS_BY_PATH[(str(Path(folder)), name, body)] = result
 
 
-def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
-    """_carbin_doors using an already-loaded ForzaCar (avoids re-parsing the carbin)."""
-    if body not in DOOR_RULE_BODIES:
-        return None
-    cached = _doors_cache_get(car, body)
-    if cached is not _DOOR_CACHE_MISS:
-        return cached
-    try:
-        from dsfforza.convert import forza2dsf
-        from dsfforza.convert.forza_materials import glass_name
-
-        dims = forza2dsf.car_dims(car, fit_arches=False)
-    except (OSError, ValueError):
-        return None
+def _carbin_doors_from_sections(sections, wheelbase: float, mid_z: float, body: str | None) -> int | None:
+    from dsfforza.convert.forza_materials import glass_name
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
     sign = 0.0
     panes = []
-    for s in car.sections:
-        if not re.fullmatch(r"glassl[fmr]", glass_name(s.name)):  # lexanLF..: race cars' (#439)
+    for s in sections:
+        if not _RE_GLASS_LEFT.fullmatch(glass_name(s.name)):  # lexanLF..: race cars' (#439)
             continue
         subs = [sub for sub in s.subsections if sub.lod > 0]
         if not subs:
@@ -1024,12 +1088,28 @@ def _carbin_doors_from_car(car, body: str | None = None) -> int | None:
             sign += float(pts[:, 0].sum())
         if any_pts:
             # Forza's front is -z; measure backwards from the wheelbase midpoint.
-            panes.append((z_lo - dims.mid_z, z_hi - dims.mid_z))
+            panes.append((z_lo - mid_z, z_hi - mid_z))
     if not panes:
-        result = None
-    else:
-        panels, handles = _side_parts(car, dims, 1.0 if sign >= 0 else -1.0)
-        result = door_count(panes, panels, handles, dims.wheelbase, body)
+        return None
+    panels, handles = _side_parts_sections(sections, mid_z, 1.0 if sign >= 0 else -1.0)
+    return door_count(panes, panels, handles, wheelbase, body)
+
+
+def _carbin_doors_from_car(car, body: str | None = None, *, dims=None) -> int | None:
+    """_carbin_doors using an already-loaded ForzaCar (avoids re-parsing the carbin)."""
+    if body not in DOOR_RULE_BODIES:
+        return None
+    cached = _doors_cache_get(car, body)
+    if cached is not _DOOR_CACHE_MISS:
+        return cached
+    if dims is None:
+        try:
+            from dsfforza.convert import forza2dsf
+
+            dims = forza2dsf.car_dims(car, fit_arches=False)
+        except (OSError, ValueError):
+            return None
+    result = _carbin_doors_from_sections(car.sections, dims.wheelbase, dims.mid_z, body)
     _doors_cache_put(car, body, result)
     return result
 
@@ -1065,22 +1145,45 @@ def door_count(panes: list, panels: list, handles: list, wheelbase: float, body:
     return None
 
 
-def _side_parts(car, dims, sign: float) -> tuple[list, list]:
-    """The `body` section's pieces on the carbin's left side (finest LOD past 0), as
-    triangles joined through shared vertices (damage.part_components): panels, side-facing
-    paint skins of at least 0.12 m2, as (z0, z1, y0, y1); and door handles, small pieces
-    (0.08 to 0.4 m long, at most 0.15 m tall, 12 triangles or more) at the side, as their
-    centre (z, y). z from the wheelbase midpoint backwards."""
+def _vertex_roots(v0: list[int], v1: list[int], v2: list[int], n_verts: int) -> list[int]:
+    """Union-Find over vertex indices joined by triangle triples `(v0, v1, v2)`."""
+    parent = list(range(n_verts))
+    for a, b, c in zip(v0, v1, v2):
+        ra = a
+        while parent[ra] != ra:
+            parent[ra] = parent[parent[ra]]
+            ra = parent[ra]
+        rb = b
+        while parent[rb] != rb:
+            parent[rb] = parent[parent[rb]]
+            rb = parent[rb]
+        if ra != rb:
+            parent[rb] = ra
+        rc = c
+        while parent[rc] != rc:
+            parent[rc] = parent[parent[rc]]
+            rc = parent[rc]
+        if ra != rc:
+            parent[rc] = ra
+    for v in range(n_verts):
+        r = v
+        while parent[r] != r:
+            r = parent[r]
+        parent[v] = r
+    return parent
+
+
+def _side_parts_collect(body, lod: int):
+    import numpy as np
+
     from dsfforza.convert import forza_materials as fm
-    from dsfforza.convert.damage import part_components
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
-    body = next((s for s in car.sections if s.name == "body"), None)
-    lods = [sub.lod for sub in body.subsections if sub.lod > 0] if body is not None else []
-    if not lods:
-        return [], []
-    lod = min(lods)
-    keys, tris = [], []
+    pool_offsets: dict[int, int] = {}
+    pos_chunks: list[np.ndarray] = []
+    tri_chunks: list[np.ndarray] = []
+    paint_chunks: list[np.ndarray] = []
+    n_verts = 0
     for sub in body.subsections:
         if sub.lod != lod:
             continue
@@ -1089,61 +1192,132 @@ def _side_parts(car, dims, sign: float) -> tuple[list, list]:
             continue
         pool = body.vertices_for(sub)
         pid = id(pool)
-        paint = fm.classify(sub.material)[0] == fm.PAINT
-        pos_l = pool_arrays(pool)[0][t_arr].tolist()
-        for t, p in zip(t_arr.tolist(), pos_l, strict=True):
-            keys.append([(pid, t[0]), (pid, t[1]), (pid, t[2])])
-            tris.append(
-                ([(p[0][0], p[0][1], p[0][2]), (p[1][0], p[1][1], p[1][2]), (p[2][0], p[2][1], p[2][2])], paint)
-            )
-    groups: dict[int, list] = {}
-    for c, tri in zip(part_components(keys), tris):
-        groups.setdefault(c, []).append(tri)
+        base = pool_offsets.get(pid)
+        if base is None:
+            pos = pool_arrays(pool)[0]
+            base = n_verts
+            pool_offsets[pid] = base
+            pos_chunks.append(pos)
+            n_verts += len(pos)
+        tri_chunks.append(t_arr.astype(np.int32, copy=False) + base)
+        paint_chunks.append(np.full(len(t_arr), fm.classify(sub.material)[0] == fm.PAINT, dtype=bool))
+    if not tri_chunks:
+        return None
+    return (
+        np.concatenate(pos_chunks, axis=0).astype(np.float64, copy=False),
+        np.concatenate(tri_chunks, axis=0),
+        np.concatenate(paint_chunks, axis=0),
+        n_verts,
+    )
+
+
+def _side_parts_paint_areas(all_pos, all_tri_v, all_paint, tri_comp, n_comps: int, sign: float) -> tuple:
+    import numpy as np
+
+    paint_tris = all_tri_v[all_paint]
+    if not len(paint_tris):
+        z = np.zeros(n_comps, dtype=np.float64)
+        return z, z
+    p0 = all_pos[paint_tris[:, 0]]
+    a = all_pos[paint_tris[:, 1]] - p0
+    b = all_pos[paint_tris[:, 2]] - p0
+    nx = a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1]
+    ny = a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2]
+    nz = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    area = np.sqrt((nx * nx + ny * ny) + nz * nz) * 0.5
+    is_side = (area > 0.0) & ((nx * sign) / np.where(area > 0.0, 2.0 * area, 1.0) > 0.5)
+    p_comp = tri_comp[all_paint]
+    return (
+        np.bincount(p_comp, weights=area, minlength=n_comps),
+        np.bincount(p_comp, weights=np.where(is_side, area, 0.0), minlength=n_comps),
+    )
+
+
+def _side_parts_sections(sections, mid_z: float, sign: float) -> tuple[list, list]:
+    import numpy as np
+
+    body = next((s for s in sections if s.name == "body"), None)
+    lods = [sub.lod for sub in body.subsections if sub.lod > 0] if body is not None else []
+    if not lods:
+        return [], []
+    collected = _side_parts_collect(body, min(lods))
+    if collected is None:
+        return [], []
+    all_pos, all_tri_v, all_paint, n_verts = collected
+
+    roots = np.asarray(
+        _vertex_roots(all_tri_v[:, 0].tolist(), all_tri_v[:, 1].tolist(), all_tri_v[:, 2].tolist(), n_verts),
+        dtype=np.int32,
+    )
+    tri_roots = roots[all_tri_v[:, 0]]
+    uniq_roots, first_idx = np.unique(tri_roots, return_index=True)
+    ordered_roots = uniq_roots[np.argsort(first_idx)]
+    n_comps = len(ordered_roots)
+    root_to_cid = np.full(n_verts, -1, dtype=np.int32)
+    root_to_cid[ordered_roots] = np.arange(n_comps, dtype=np.int32)
+    tri_comp = root_to_cid[tri_roots]
+    comp_counts = np.bincount(tri_comp, minlength=n_comps)
+
+    used_verts = np.unique(all_tri_v)
+    v_comp = root_to_cid[roots[used_verts]]
+    pts = all_pos[used_verts]
+    min_xs = np.full(n_comps, np.inf)
+    min_zs, max_zs = np.full(n_comps, np.inf), np.full(n_comps, -np.inf)
+    min_ys, max_ys = np.full(n_comps, np.inf), np.full(n_comps, -np.inf)
+    np.minimum.at(min_xs, v_comp, pts[:, 0] * sign)
+    zs, ys = pts[:, 2] - mid_z, pts[:, 1]
+    np.minimum.at(min_zs, v_comp, zs)
+    np.maximum.at(max_zs, v_comp, zs)
+    np.minimum.at(min_ys, v_comp, ys)
+    np.maximum.at(max_ys, v_comp, ys)
+    comp_total, comp_side = _side_parts_paint_areas(all_pos, all_tri_v, all_paint, tri_comp, n_comps, sign)
+
     panels, handles = [], []
-    for members in groups.values():
-        pts = [q for p, _ in members for q in p]
-        zs = [q[2] - dims.mid_z for q in pts]
-        ys = [q[1] for q in pts]
-        at_side = min(q[0] * sign for q in pts) >= 0.5 and len(members) >= 12
-        if at_side and 0.08 <= max(zs) - min(zs) <= 0.4 and max(ys) - min(ys) <= 0.15:
-            handles.append(((min(zs) + max(zs)) / 2, (min(ys) + max(ys)) / 2))
+    for c in range(n_comps):
+        z0, z1 = float(min_zs[c]), float(max_zs[c])
+        y0, y1 = float(min_ys[c]), float(max_ys[c])
+        if min_xs[c] >= 0.5 and comp_counts[c] >= 12 and 0.08 <= z1 - z0 <= 0.4 and y1 - y0 <= 0.15:
+            handles.append(((z0 + z1) / 2, (y0 + y1) / 2))
             continue
-        side = total = 0.0
-        for p, paint in members:
-            if not paint:
-                continue
-            a = [p[1][k] - p[0][k] for k in range(3)]
-            b = [p[2][k] - p[0][k] for k in range(3)]
-            n = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-            area = math.sqrt(sum(c * c for c in n)) / 2
-            total += area
-            if area and n[0] * sign / (2 * area) > 0.5:
-                side += area
-        if side >= 0.12 and side >= 0.5 * total:
-            panels.append((min(zs), max(zs), min(ys), max(ys)))
+        if comp_side[c] >= 0.12 and comp_side[c] >= 0.5 * comp_total[c]:
+            panels.append((z0, z1, y0, y1))
     return sorted(panels), handles
+
+
+def _side_parts(car, dims, sign: float) -> tuple[list, list]:
+    """The `body` section's pieces on the carbin's left side (finest LOD past 0), as
+    triangles joined through shared vertices (damage.part_components): panels, side-facing
+    paint skins of at least 0.12 m2, as (z0, z1, y0, y1); and door handles, small pieces
+    (0.08 to 0.4 m long, at most 0.15 m tall, 12 triangles or more) at the side, as their
+    centre (z, y). z from the wheelbase midpoint backwards."""
+    return _side_parts_sections(car.sections, dims.mid_z, sign)
 
 
 # --- scoring ------------------------------------------------------------------------
 
 
-def _model_parts(host: dict) -> tuple[str, str, int | None, str]:
-    """(make, normalised model, year, model family) of a vanilla host, from vehicleStats
-    Picture1 ("ford_mustang_shelby_gt500_old": ford, mustangshelbygt500, 1967, mustang)."""
-    pic = host["stats"].get("Picture1", "").lower()
-    pic = re.sub(r"^unlicensed_", "", pic)
-    pic = re.sub(r"_(civ|cop|taxi|drift|rally|tow|old|onew|ambulance)$", "", pic)
+@functools.lru_cache(maxsize=512)
+def _model_parts_cached(pic_raw: str, year_raw, model_raw: str) -> tuple[str, str, int | None, str]:
+    pic = _RE_UNLICENSED.sub("", pic_raw.lower())
+    pic = _RE_PIC_SUFFIX.sub("", pic)
     make = ""
-    for name in sorted(set(MAKE_NAMES.values()) | set(MAKE_ALIASES), key=len, reverse=True):
+    for name in _SORTED_MAKE_NAMES:
         if pic.startswith(name + "_"):
             make, pic = MAKE_ALIASES.get(name, name), pic[len(name) + 1 :]
             break
-    year = _float(host["stats"].get("Year"))
+    year = _float(year_raw)
     if year is None:
-        m = re.search(r"(19|20)\d\d", host["model"])
+        m = _RE_YEAR4.search(model_raw)
         year = float(m.group(0)) if m else None
     family = _alias(norm(pic.split("_")[0])) if make else ""
     return make, norm(pic), int(year) if year else None, family
+
+
+def _model_parts(host: dict) -> tuple[str, str, int | None, str]:
+    """(make, normalised model, year, model family) of a vanilla host, from vehicleStats
+    Picture1 ("ford_mustang_shelby_gt500_old": ford, mustangshelbygt500, 1967, mustang)."""
+    stats = host["stats"]
+    return _model_parts_cached(stats.get("Picture1", ""), stats.get("Year"), host["model"])
 
 
 def _alias(model: str) -> str:
@@ -1265,13 +1439,18 @@ def same_vehicle_for(
     return same_vehicle(host, forza_info(media, gamedbs, game, folder, car=car)) if host else None
 
 
-def make_parts_raw(host: dict) -> str:
-    """The host's make as its vehicleStats picture names it, before MAKE_ALIASES."""
-    pic = re.sub(r"^unlicensed_", "", host["stats"].get("Picture1", "").lower())
-    for name in sorted(set(MAKE_NAMES.values()) | set(MAKE_ALIASES), key=len, reverse=True):
+@functools.lru_cache(maxsize=512)
+def _make_parts_raw_cached(pic_raw: str) -> str:
+    pic = _RE_UNLICENSED.sub("", pic_raw.lower())
+    for name in _SORTED_MAKE_NAMES:
         if pic.startswith(name + "_"):
             return name
     return ""
+
+
+def make_parts_raw(host: dict) -> str:
+    """The host's make as its vehicleStats picture names it, before MAKE_ALIASES."""
+    return _make_parts_raw_cached(host["stats"].get("Picture1", ""))
 
 
 def score_host(host: dict, car: ForzaInfo, mode: str = "host") -> tuple[float, list[str]]:
@@ -1323,7 +1502,7 @@ def score_host(host: dict, car: ForzaInfo, mode: str = "host") -> tuple[float, l
     if not {1, 2} <= set(host.get("gauges", [])):
         total -= 3
         why.append("-3 not both gauges (speed 2, tach 1)")
-    if re.search(r"_(drift|rally)$", host["model"], re.I):  # the civilian sibling is a better base
+    if _RE_DRIFT_RALLY.search(host["model"]):  # the civilian sibling is a better base
         total -= 8
         why.append("-8 drift/rally variant of a vanilla car")
     if host["category"] in HEAVY_CATEGORIES and car.body not in ("bus", "truck", "van"):

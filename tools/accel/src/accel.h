@@ -7,10 +7,10 @@
 #ifdef _WIN32
 #define DSFF_API extern "C" __declspec(dllexport)
 #else
-#define DSFF_API extern "C"
+#define DSFF_API extern "C" __attribute__((visibility("default")))
 #endif
 
-constexpr int32_t DSFF_ACCEL_ABI_VERSION = 10;
+constexpr int32_t DSFF_ACCEL_ABI_VERSION = 12;
 
 DSFF_API int32_t dsff_accel_abi_version(void);
 DSFF_API void dsff_accel_free(void* ptr);

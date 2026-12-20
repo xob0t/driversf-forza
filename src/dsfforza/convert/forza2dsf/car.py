@@ -75,16 +75,18 @@ def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
     if not wheel:
         # Minis (`AUS_MiniCooperS_65`, `AUS_ShowCaseMiniCooperS_65`) store `wheela`/`wheelb`.
         wheel = [s for s in sections if s.name.lower() == "wheela"]
+    wheel_archive: Path | None = None
     if not _has_tyre(wheel):
         archive = find_file(folder, WHEEL_CARBIN)
         if archive is not None:
             own = [s for s in carbin.parse(archive.read_bytes()) if s.name == "wheel"]
             if own and (not wheel or _has_tyre(own)):
                 wheel = own
+                wheel_archive = archive
     if not wheel:
         raise ValueError(f"{name}: no wheel section (main carbin or {WHEEL_CARBIN})")
     taken = {id(s) for s in wheel}
-    return ForzaCar(
+    car = ForzaCar(
         name,
         Path(folder),
         sections,
@@ -92,6 +94,20 @@ def load_car(folder: Path, name: str, gamedb: Path | None = None) -> ForzaCar:
         wheel,
         load_rotors(folder),
     )
+    try:
+        st = path.stat()
+        car._carbin_stat = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    except OSError:
+        pass
+    if wheel_archive is not None:
+        try:
+            wst = wheel_archive.stat()
+            car._wheel_carbin_stat = (str(wheel_archive.resolve()), wst.st_size, wst.st_mtime_ns)
+        except OSError:
+            car._wheel_carbin_stat = False
+    else:
+        car._wheel_carbin_stat = None
+    return car
 
 
 def load_rotors(folder: Path) -> dict:
@@ -152,6 +168,28 @@ class CarDims:
         return self.track_outer - self.tyre_width
 
 
+def _tyre_bounds(wheel_sections) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    import numpy as np
+
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+    subs = [(s, sub) for s in wheel_sections for sub in s.subsections if sub.lod > 0]
+    tyres = [(s, sub) for s, sub in subs if sub.material in ("tire", "tyre")] or subs
+    lod = min(sub.lod for _, sub in tyres)
+    lo = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+    hi = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+    for s, sub in tyres:
+        if sub.lod != lod:
+            continue
+        t_arr = sub_tri_array(sub)
+        if not len(t_arr):
+            continue
+        pos = pool_arrays(s.vertices_for(sub))[0][np.unique(t_arr)]
+        np.minimum(lo, pos.min(axis=0), out=lo)
+        np.maximum(hi, pos.max(axis=0), out=hi)
+    return (float(lo[0]), float(lo[1]), float(lo[2])), (float(hi[0]), float(hi[1]), float(hi[2]))
+
+
 def _tyre_points(wheel_sections) -> list:
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
@@ -172,8 +210,8 @@ def _tyre_points(wheel_sections) -> list:
 
 def tyre_size(wheel_sections) -> tuple[float, float]:
     """(radius, width) of the tyre in the wheel model's lowest non-zero LOD."""
-    pts = _tyre_points(wheel_sections)
-    return ((max(p[1] for p in pts) - min(p[1] for p in pts)) / 2, max(p[0] for p in pts) - min(p[0] for p in pts))
+    lo, hi = _tyre_bounds(wheel_sections)
+    return ((hi[1] - lo[1]) / 2, hi[0] - lo[0])
 
 
 def tyre_centre(wheel_sections) -> tuple[float, float, float]:
@@ -182,8 +220,8 @@ def tyre_centre(wheel_sections) -> tuple[float, float, float]:
     TOY_6_Supra_05's sits 49 mm out and 80 mm down (its section offset), so drawn about
     the origin it hung 80 mm into the road and wobbled as it turned. Coordinates under
     1 mm count as 0."""
-    pts = _tyre_points(wheel_sections)
-    centre = [(max(p[k] for p in pts) + min(p[k] for p in pts)) / 2 for k in range(3)]
+    lo, hi = _tyre_bounds(wheel_sections)
+    centre = [(hi[k] + lo[k]) / 2 for k in range(3)]
     return tuple(0.0 if abs(c) < 0.001 else c for c in centre)
 
 
@@ -222,6 +260,9 @@ def cached_gamedb(folder: Path) -> Path | None:
 
 
 _FIT_CACHE: dict = {}
+_FIT_CACHE_MAX = 128
+_DIMS_CACHE: dict = {}
+_DIMS_CACHE_MAX = 32
 
 
 def better_arch_fit(there: tuple[float, float], here: tuple[float, float]) -> bool:
@@ -267,7 +308,7 @@ def _arch_fit_wheels(
         return _FIT_CACHE[key]
     cached_body = car.__dict__.get("_arch_body_cache")
     if cached_body is not None and cached_body[0] == body_key:
-        _, tris, bounds, fits = cached_body
+        _, tris, bounds, tri_edges, fits, wheel_cache = cached_body
     else:
         from dsfforza.formats import carbin
 
@@ -283,17 +324,39 @@ def _arch_fit_wheels(
                     parts.append(pos[t])
         tris = np.concatenate(parts) if parts else np.zeros((0, 3, 3), dtype=np.float64)
         bounds = (tris.min(axis=1), tris.max(axis=1)) if len(tris) else None
+        if len(tris):
+            e0 = tris[:, 1] - tris[:, 0]
+            e1 = tris[:, 2] - tris[:, 1]
+            e2 = tris[:, 0] - tris[:, 2]
+            tri_edges = np.sqrt(
+                np.maximum(
+                    np.maximum((e0 * e0).sum(axis=1), (e1 * e1).sum(axis=1)),
+                    (e2 * e2).sum(axis=1),
+                )
+            )
+        else:
+            tri_edges = np.empty(0, dtype=np.float64)
         fits = axle_fits(radius, width, axle_tyres(car.name, [gamedb] if gamedb else []))
-        car.__dict__["_arch_body_cache"] = (body_key, tris, bounds, fits)
+        wheel_cache: dict = {}
+        car.__dict__["_arch_body_cache"] = (body_key, tris, bounds, tri_edges, fits, wheel_cache)
     readings = []
     for k, axle in enumerate(("front", "rear")):
         r, w = radius * fits[axle][1], width * fits[axle][0]
         z = mid_z + (-1 if axle == "front" else 1) * wheelbase / 2  # Forza's front is at -z
         for side in (1.0, -1.0):
-            centre = np.array([side * (track[k] - w) / 2, -ride_height + r, z])
-            readings.append(arch_fit_wheel(tris, centre, r, w, side, bounds=bounds))
+            cx = side * (track[k] - w) / 2
+            cy = -ride_height + r
+            wkey = (cx, cy, z, r, w, side)
+            reading = wheel_cache.get(wkey)
+            if reading is None:
+                centre = np.array([cx, cy, z])
+                reading = arch_fit_wheel(tris, centre, r, w, side, bounds=bounds, tri_edges=tri_edges)
+                wheel_cache[wkey] = reading
+            readings.append(reading)
     result = tuple(readings)
     _FIT_CACHE[key] = result
+    while len(_FIT_CACHE) > _FIT_CACHE_MAX:
+        del _FIT_CACHE[next(iter(_FIT_CACHE))]
     return result
 
 
@@ -367,6 +430,53 @@ def arch_fit(
 _DEFAULT_ARCH_FIT = arch_fit
 
 
+def _maxdata_and_db_keys(car: ForzaCar, gamedb: Path | None):
+    db_key = None
+    if gamedb is not None:
+        try:
+            p = Path(gamedb)
+            st = p.stat()
+            db_key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+        except OSError:
+            db_key = str(gamedb)
+    md_path = find_file(car.folder, "Physics/MAXData.xml")
+    if md_path is not None:
+        try:
+            md_key = md_path.read_bytes()
+        except OSError:
+            md_key = None
+    else:
+        md_key = None
+    return db_key, md_key
+
+
+def _lookup_dims_cache(car: ForzaCar, gamedb: Path | None, *, fit_arches: bool):
+    db_key, md_key = _maxdata_and_db_keys(car, gamedb)
+    inst_key = (id(car.body), id(car.wheel), db_key, md_key, bool(fit_arches))
+    inst_cache = car.__dict__.get("_car_dims_cache")
+    if inst_cache is not None and inst_key in inst_cache:
+        return inst_cache[inst_key], inst_key, None
+    stat = car.__dict__.get("_carbin_stat")
+    wheel_stat = car.__dict__.get("_wheel_carbin_stat")
+    mod_key = (
+        (stat, wheel_stat, db_key, md_key, bool(fit_arches), len(car.body), len(car.wheel))
+        if (stat is not None and wheel_stat is not False)
+        else None
+    )
+    if mod_key is not None and mod_key in _DIMS_CACHE:
+        _DIMS_CACHE[mod_key] = _DIMS_CACHE.pop(mod_key)
+        return _DIMS_CACHE[mod_key], inst_key, mod_key
+    return None, inst_key, mod_key
+
+
+def _store_dims_cache(car: ForzaCar, inst_key, mod_key, result: CarDims) -> None:
+    car.__dict__.setdefault("_car_dims_cache", {})[inst_key] = result
+    if mod_key is not None:
+        _DIMS_CACHE[mod_key] = result
+        while len(_DIMS_CACHE) > _DIMS_CACHE_MAX:
+            del _DIMS_CACHE[next(iter(_DIMS_CACHE))]
+
+
 def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = True) -> CarDims:
     """Wheel placement data. `gamedb`: the car's game's gamedb.slt (default: the cached
     one, cached_gamedb).
@@ -401,9 +511,17 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = Tr
     the tyre's centre (tyre_centre), so it takes the hubs to the tyres. Across (x) and up (y)
     the tyre stays on the hub: TOY_6_Supra_05's, MER_ML63AMG_09's and VW_BEETLE_68's arches
     centre on the hub, not on their models' offsets."""
-    radius, width = tyre_size(car.wheel)
-    centre = tyre_centre(car.wheel)
     gamedb = gamedb if gamedb is not None else cached_gamedb(car.folder)
+    use_cache = arch_fit is _DEFAULT_ARCH_FIT
+    if use_cache:
+        cached, inst_key, mod_key = _lookup_dims_cache(car, gamedb, fit_arches=fit_arches)
+        if cached is not None:
+            return cached
+    else:
+        inst_key = mod_key = None
+    lo, hi = _tyre_bounds(car.wheel)
+    radius, width = (hi[1] - lo[1]) / 2, hi[0] - lo[0]
+    centre = tuple(0.0 if abs(c) < 0.001 else c for c in ((hi[k] + lo[k]) / 2 for k in range(3)))
     body = gamedb_body(gamedb, car.name) if gamedb is not None and Path(gamedb).exists() else None
     maxdata = find_file(car.folder, "Physics/MAXData.xml")
     if maxdata is not None:
@@ -441,11 +559,15 @@ def car_dims(car: ForzaCar, gamedb: Path | None = None, *, fit_arches: bool = Tr
                     )
         else:
             wheelbase, mid_z, source = m_wheelbase, m_mid_z, "MAXData.xml"
-        return CarDims(wheelbase, mid_z, track[0], radius, width, source, ride_height, track[1], centre)
-    if body is not None:
+        result = CarDims(wheelbase, mid_z, track[0], radius, width, source, ride_height, track[1], centre)
+    elif body is not None:
         wheelbase, track, mid_z, y, ride, rear = body
         source = f"{Path(gamedb).name} Data_CarBody"
-        return CarDims(
+        result = CarDims(
             wheelbase, mid_z, track, radius, width, source, (ride or 0.0) - min(0.0, y or 0.0), rear, tyre_centre=centre
         )
-    raise ValueError(f"{car.name}: no Physics/MAXData.xml and no gamedb Data_CarBody row")
+    else:
+        raise ValueError(f"{car.name}: no Physics/MAXData.xml and no gamedb Data_CarBody row")
+    if use_cache:
+        _store_dims_cache(car, inst_key, mod_key, result)
+    return result

@@ -818,6 +818,8 @@ def forza_sound_plan(
     spool_id: int,
     log,
     package: str = "",
+    *,
+    info=None,
 ):
     """(engine_sound.Plan or None, report) for the car's own Forza engine sound
     (src/dsfforza/convert/engine_sound.py, research/engine-sound.md): its Forza loops, its engine
@@ -832,8 +834,9 @@ def forza_sound_plan(
 
     try:
         index = engine_sound.vanilla_index(args.dsf)
-        db = gamedb or extract_gamedb(isos, game, args.cache)
-        info = host_select.forza_info(media, {game: db} if db else None, game, folder)
+        if info is None:
+            db = gamedb or extract_gamedb(isos, game, args.cache)
+            info = host_select.forza_info(media, {game: db} if db else None, game, folder)
         ranking = host_select.rank(info, host_select.survey(args.dsf), allow_special=True, mode="sound")
         templates = engine_sound.template_order(
             index, [r.id for r in ranking], [sound] if isinstance(sound, int) else []
@@ -967,6 +970,31 @@ def _apply_post_convert(
     return forza_report
 
 
+_SHARED_MACOS_CACHE: dict[tuple[int, int, int], tuple[object, dict, dict]] = {}
+
+
+def _shared_build_materials(stream, entries) -> tuple[dict, dict]:
+    """`(blur_materials, glass_materials)` from the archive's SSIC, scanned once per SSIC object."""
+    import weakref
+
+    ssic = next((e for e in entries if e.tag == "SSIC"), None)
+    key = (id(ssic), getattr(ssic, "offset", -1), getattr(ssic, "size", -1)) if ssic is not None else None
+    if key is not None:
+        hit = _SHARED_MACOS_CACHE.get(key)
+        if hit is not None and hit[0]() is ssic:
+            return hit[1], hit[2]
+    all_uids = (*dsf_materials.SPOKE_DISC_MATERIALS, *dsf_materials.GLASS_TEMPLATES)
+    found = dsf_materials.shared_macos(stream, entries, all_uids)
+    blur = {u: found[u] for u in dsf_materials.SPOKE_DISC_MATERIALS if u in found}
+    glass = {u: found[u] for u in dsf_materials.GLASS_TEMPLATES if u in found}
+    if key is not None:
+        if len(_SHARED_MACOS_CACHE) >= 4:
+            _SHARED_MACOS_CACHE.clear()
+        with contextlib.suppress(TypeError):
+            _SHARED_MACOS_CACHE[key] = (weakref.ref(ssic), blur, glass)
+    return blur, glass
+
+
 def build_car(
     stream,
     entries,
@@ -1014,8 +1042,7 @@ def build_car(
     rotor_mode: bool | str = not getattr(args, "no_brake_rotors", False)
     retry_cache: dict = {}
     interior_ok = exterior_ok = False
-    blur_materials = dsf_materials.shared_macos(stream, entries, dsf_materials.SPOKE_DISC_MATERIALS)
-    glass_materials = dsf_materials.shared_macos(stream, entries, dsf_materials.GLASS_TEMPLATES)
+    blur_materials, glass_materials = _shared_build_materials(stream, entries)
     host_rig = cockpit.vsct_rig(stream, entries, host)
     while True:
         probe = len(attempts) < probes  # the full entry alone (see above)
@@ -1123,7 +1150,10 @@ def build_car(
             log(f"{car.name}: checking artwork and cabin budgets without calipers")
             use_calipers = False
             interior_ok = exterior_ok = False
-            retry_cache.clear()  # cached interior and body carry the previous UPVH panel numbering
+            # Drop only entries carrying UPVH panel numbering or UPVH byte offsets; keep
+            # caliper-independent work (blur disc, cutout/trim split, cockpit fit, plates,
+            # textures/DDS, damage geometry grids/boxes).
+            _drop_caliper_retry_entries(retry_cache)
             continue
         if candidate is not None:
             trial, trial_report, trial_checks, _ = candidate
@@ -1255,21 +1285,73 @@ def apply_handling(
     return {"source": gamedb.name, "changed": len(changes), "mass": round(forza.mass, 1), "drive": forza.drive}
 
 
-def uid_clashes(stream, entries, new_indices: set[int]) -> dict[int, list[str]]:
+_CALIPER_RETRY_KEEP = frozenset(
+    {
+        "blur_disc",
+        "_cut_trim_sets",
+        "cockpit_fit",
+        "_pe_sets",
+        "tex_plan",
+        "tex_dds",
+        "dmg_boxes",
+        "_dmg_grids",
+        "_dmg_disp_cache",
+        "_dmg_uv1_cache",
+    }
+)
+
+
+def _drop_caliper_retry_entries(retry_cache: dict) -> None:
+    """Keep only caliper-independent retry_cache entries; drop everything tied to UPVH panel
+    numbering, UPVH byte offsets, or unknown per-attempt state."""
+    for key in list(retry_cache):
+        tag = key[0] if isinstance(key, tuple) and key else key
+        if tag not in _CALIPER_RETRY_KEEP:
+            del retry_cache[key]
+
+
+def uid_clashes(
+    stream,
+    entries,
+    new_indices: set[int],
+    *,
+    base_uids: frozenset[bytes] | None = None,
+) -> dict[int, list[str]]:
     """For each new VEHC, the resource and MODL part UIDs it defines that another
     VEHC defines too (both are keys of global tables in the game)."""
+    from dsfforza.build import car_manager
 
-    def defined(e):
-        return clone_vehicle.defined_uids(stream, e) + clone_vehicle.part_uids(stream, e)
+    def defined(e) -> set[bytes]:
+        if e.children is None:
+            return car_manager._vehc_defined_uids(stream, e)
+        return set(clone_vehicle.defined_uids(stream, e)) | set(clone_vehicle.part_uids(stream, e))
+
+    if base_uids is not None:
+        new_defs = {index: defined(entries[index]) for index in new_indices}
+        new_counts: dict[bytes, int] = {}
+        for uids in new_defs.values():
+            for uid in uids:
+                new_counts[uid] = new_counts.get(uid, 0) + 1
+        out = {}
+        for index, uids in new_defs.items():
+            bad = sorted(u.hex() for u in uids if u in base_uids or new_counts[u] > 1)
+            if bad:
+                out[index] = bad
+        return out
 
     owners: dict[bytes, set[int]] = {}
+    cached_new: dict[int, set[bytes]] = {}
     for index, e in enumerate(entries):
         if e.tag == "VEHC":
-            for uid in defined(e):
+            uids = defined(e)
+            if index in new_indices:
+                cached_new[index] = uids
+            for uid in uids:
                 owners.setdefault(uid, set()).add(index)
     out = {}
     for index in new_indices:
-        bad = sorted({u.hex() for u in defined(entries[index]) if len(owners[u]) > 1})
+        uids = cached_new[index] if index in cached_new else defined(entries[index])
+        bad = sorted(u.hex() for u in uids if len(owners[u]) > 1)
         if bad:
             out[index] = bad
     return out
@@ -1364,22 +1446,27 @@ def host_arg(text: str) -> int | str:
     return "auto" if text.lower() == "auto" else int(text)
 
 
-def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, isos, log, *, car=None) -> tuple:
-    """(host, sound host or None, report) for one car: --host/--sound-host as given,
-    or src/dsfforza/build/host_select.py's best vanilla car for "auto"."""
+def _pick_hosts(
+    args, media: str, game: str, folder: Path, gamedb: Path | None, isos, log, *, car=None, dims=None
+) -> tuple:
+    """(host, sound host or None, report, ForzaInfo) for one car, reading the survey and
+    ForzaInfo once across host/sound selection and same-vehicle checks."""
     from dsfforza.build import host_select
 
     choice: dict = {"mode": "forced" if args.host != "auto" else "auto"}
     host, sound = args.host, args.sound_host
+    db = gamedb or extract_gamedb(isos, game, args.cache)
+    dbs = {game: db} if db else None
+    hosts = host_select.survey(args.dsf)
+    info = host_select.forza_info(media, dbs, game, folder, car=car, dims=dims)
     if "auto" in (host, sound):
-        db = gamedb or extract_gamedb(isos, game, args.cache)
-        dbs = {game: db} if db else None
         for mode in ("host", "sound"):
             if (host if mode == "host" else sound) != "auto":
                 continue
-            best, ranking, info = host_select.choose(
-                media, args.dsf, game, folder, dbs, allow_special=args.allow_special_hosts, mode=mode, car=car
-            )
+            ranking = host_select.rank(info, hosts, args.allow_special_hosts, mode)
+            if ranking[0].excluded:
+                raise SystemExit(f"{media}: no usable host")
+            best = ranking[0].id
             if mode == "host":
                 host = best
             else:
@@ -1394,11 +1481,18 @@ def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, i
             log(f"  {host_select.describe(info)}")
             log("  next: " + ", ".join(f"{r.id} {r.host['model']} {r.score:.0f}" for r in ranking[1:4]))
     # Is the host this very vehicle (same model or a badge twin)? The cockpit uses it.
-    db = gamedb or extract_gamedb(isos, game, args.cache)
-    same = host_select.same_vehicle_for(media, host, args.dsf, game, folder, {game: db} if db else None, car=car)
+    host_rec = next((h for h in hosts if h["id"] == host), None)
+    same = host_select.same_vehicle(host_rec, info) if host_rec else None
     if same:
         choice["same_vehicle"] = same
         log(f"{media}: host {host} is the same vehicle: {same}")
+    return host, sound, choice, info
+
+
+def pick_hosts(args, media: str, game: str, folder: Path, gamedb: Path | None, isos, log, *, car=None) -> tuple:
+    """(host, sound host or None, report) for one car: --host/--sound-host as given,
+    or src/dsfforza/build/host_select.py's best vanilla car for "auto"."""
+    host, sound, choice, _ = _pick_hosts(args, media, game, folder, gamedb, isos, log, car=car)
     return host, sound, choice
 
 
@@ -1415,6 +1509,7 @@ class PreparedCar:
     host: int
     sound: int | None
     choice: dict
+    info: object | None = None
 
 
 class _BorrowedHandle:
@@ -1469,8 +1564,8 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
             lambda rel, _written: (folder / "badge2.xds", "badge2.xds") if rel.lower() == "badge2.xds" else None,
         )
     dims = forza2dsf.car_dims(car, gamedb)
-    host, sound, choice = pick_hosts(args, media, source.game, folder, gamedb, isos, log, car=car)
-    return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice)
+    host, sound, choice, info = _pick_hosts(args, media, source.game, folder, gamedb, isos, log, car=car, dims=dims)
+    return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice, info=info)
 
 
 def convert_car(
@@ -1506,6 +1601,7 @@ def convert_car(
         spool_id,
         log,
         package=prep.source.package if prep.source.dlc else "",
+        info=prep.info,
     )
     clones, report = build_car(
         stream,

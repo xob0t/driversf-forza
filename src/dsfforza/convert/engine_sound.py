@@ -1954,12 +1954,12 @@ def build_sound(
             struct.pack_into("<I", vsvh, off, mapping[v])
             patched.append(f"+{off:02X}")
     raw = bank.build()
-    problems = wb.Bank.parse(raw).validate()
-    problems += same_structure(wb.Bank.parse(structure), wb.Bank.parse(raw), mapping, old_bank)
-    problems += lint_bank(wb.Bank.parse(raw), bytes(vsvh))
+    new = wb.Bank.parse(raw)
+    problems = new.validate()
+    problems += same_structure(wb.Bank.parse(structure), new, mapping, old_bank)
+    problems += lint_bank(new, bytes(vsvh))
     if problems:
         raise RuntimeError("rebuilt bank invalid: " + "; ".join(problems[:5]))
-    new = wb.Bank.parse(raw)
     report.update(
         bank_id=f"{new_bank:08x}",
         template_bank_id=f"{old_bank:08x}",

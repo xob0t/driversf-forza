@@ -651,6 +651,16 @@ class SubMaterial:
         x_off, x_scale, y_off, y_scale = self.uv_transform
         return raw[0] * x_scale + x_off, raw[1] * y_scale + y_off
 
+    def uv_array(self, raw):
+        import numpy as np
+
+        x_off, x_scale, y_off, y_scale = self.uv_transform
+        arr = np.asarray(raw, dtype=np.float64)
+        out = np.empty_like(arr)
+        out[..., 0] = arr[..., 0] * x_scale + x_off
+        out[..., 1] = arr[..., 1] * y_scale + y_off
+        return out
+
 
 def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify) -> SubMaterial:
     if getattr(classifier, "section_aware", False):
@@ -988,38 +998,51 @@ def family_scale(family: str) -> float:
 
 class AtlasCache:
     """Decoded Forza atlases (RGBA, top mip) for one car folder. Each cache has
-    its own copy of the texels (callers change them: fill_transparent); the
+    its own copy of the texels (callers change them: fill_transparent), unless
+    `read_only=True` (returns the shared immutable bytes directly); the
     decoding is shared by every cache of the process (_decoded). A scaled family
     (scaled_family) is its base family's atlas with the RGB scaled (alpha kept).
     LIGHTS_RAW reads the untouched decoded Lights atlas independently of any
     in-place edits made to LIGHTS."""
 
-    def __init__(self, car_dir: Path, lod0: bool = False):
-        self.car_dir, self.lod0, self._cache = car_dir, lod0, {}
+    def __init__(self, car_dir: Path, lod0: bool = False, *, read_only: bool = False):
+        self.car_dir, self.lod0, self.read_only, self._cache = car_dir, lod0, read_only, {}
 
-    def get(self, family: str) -> tuple[int, int, bytearray]:
+    def get(self, family: str) -> tuple[int, int, bytearray | bytes]:
         if family not in self._cache:
             if family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))
-                self._cache[family] = (width, height, bytearray(rgba))
+                self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
             else:
                 base = base_family(family)
                 if base != family:
-                    import numpy as np
+                    try:
+                        base_path = texture_path(self.car_dir, base, self.lod0)
+                    except FileNotFoundError:
+                        base_path = None
+                    use_cached = base_path is not None and (base not in self._cache or self.read_only)
+                    if base_path is not None and not use_cached:
+                        _, _, raw_base = _decoded(base_path)
+                        use_cached = memoryview(self._cache[base][2]) == memoryview(raw_base)
+                    if use_cached and base_path is not None:
+                        width, height, rgba = _decoded_scaled(base_path, family_scale(family))
+                        self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
+                    else:
+                        import numpy as np
 
-                    width, height, rgba = self.get(base)
-                    px = np.frombuffer(bytes(rgba), dtype=np.uint8).reshape(-1, 4).copy()
-                    lut = scale_texels(np.arange(256), family_scale(family)).astype(np.uint8)
-                    px[:, :3] = lut[px[:, :3]]
-                    self._cache[family] = (width, height, bytearray(px.tobytes()))
+                        width, height, rgba = self.get(base)
+                        lut = scale_texels(np.arange(256), family_scale(family)).astype(np.uint8)
+                        out = bytearray(bytes(rgba).translate(lut.tobytes()))
+                        np.frombuffer(out, dtype=np.uint8)[3::4] = np.frombuffer(rgba, dtype=np.uint8)[3::4]
+                        self._cache[family] = (width, height, out)
                 else:
                     width, height, rgba = _decoded(texture_path(self.car_dir, family, self.lod0))
-                    self._cache[family] = (width, height, bytearray(rgba))
+                    self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
         return self._cache[family]
 
 
-_DECODED: dict = {}  # (path, size, mtime) -> (width, height, RGBA bytes), most recent last
-DECODED_KEEP = 8  # textures kept decoded (a car's exterior, wheel and cockpit atlases)
+_DECODED: dict = {}  # (path, size, mtime[, scale]) -> (width, height, RGBA bytes), most recent last
+DECODED_KEEP = 16  # textures kept decoded (a car's exterior, wheel, scaled and cockpit atlases)
 
 
 def _decoded(path: Path) -> tuple[int, int, bytes]:
@@ -1038,6 +1061,26 @@ def _decoded(path: Path) -> tuple[int, int, bytes]:
         while len(_DECODED) > DECODED_KEEP:
             del _DECODED[next(iter(_DECODED))]
     return _DECODED[key]
+
+
+def _decoded_scaled(path: Path, scale: float) -> tuple[int, int, bytes]:
+    """Cached RGB-scaled RGBA bytes of `path` inside `_DECODED` (keyed by path, stat, scale)."""
+    import numpy as np
+
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, scale_key(scale))
+    if key in _DECODED:
+        _DECODED[key] = _DECODED.pop(key)
+        return _DECODED[key]
+    width, height, rgba = _decoded(path)
+    lut = scale_texels(np.arange(256), scale).astype(np.uint8)
+    out = bytearray(rgba.translate(lut.tobytes()))
+    np.frombuffer(out, dtype=np.uint8)[3::4] = np.frombuffer(rgba, dtype=np.uint8)[3::4]
+    val = (width, height, bytes(out))
+    _DECODED[key] = val
+    while len(_DECODED) > DECODED_KEEP:
+        del _DECODED[next(iter(_DECODED))]
+    return val
 
 
 def footprint_colour(atlas: tuple[int, int, bytearray], bounds) -> tuple[int, int, int, int]:
