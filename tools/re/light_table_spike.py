@@ -1,240 +1,143 @@
-"""Spike (research/host-free.md, stage 1): a ported car's light table generated from its
-Forza lamps instead of the host's entries. Throwaway: it wraps port_car at run time and
-changes no converter code.
+"""Build paired experimental archives with port_batch, without changing production defaults.
 
-What it does differently from the converter (convert/lights.py keeps the host's table:
-its size, ids and type-17 records, and lamps share entries when the host has too few):
+uv run python tools/re/light_table_spike.py build --out out/after --car MAZ_Miata_94 --jobs 2
+uv run python tools/re/light_table_spike.py check out/after/dngvehicles.sp --id 1
 
-- every lamp the plan lights gets an entry of its own (light id = its rank in the lamp
-  plan's priority order, at most MAX_LAMPS), so no lamp shares one and none stays unlit
-  for want of an entry;
-- after the conversion, the host's type-17 records and light table are dropped and new
-  ones written: one record per lamp, a leaf placed as the first child of its parent
-  (every vanilla parent lists its lights first), the table in record order (as in all
-  150 vanilla hierarchies), id at +0x28 the lamp's light id, pi, pi and the host's
-  constant tail;
-- the parent comes from roles, not from the host's light records: front lamps under the
-  head lamp part of their side (role 50 at +x, 51 at -x; centre: front structure 37,
-  front bumper 35), rear lamps under the chassis part (role 38), a centre stop lamp under
-  the boot lid (role 5) when there is one: the vanilla majorities (`host_free.py rules`,
-  light_parents);
-- the header's record and light counts, every ancestor's subtree size and the tree fields
-  (+0x0C bit 0, +0x16, +0x18; damage._tree_fields) are written again.
-
-    uv run python tools/re/light_table_spike.py build --out out/spike/after/dngvehicles.sp \
-        --car SHE_Series1_99 --car MAZ_Miata_94 [--first-id 1] [--normal]
-    uv run python tools/re/light_table_spike.py show out/spike/after/dngvehicles.sp --id 1
-
---normal builds the same cars with the converter as it is (the "before").
+Add --normal for the same batch with donor tables. Both runs bypass the car store.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import importlib.util
+import json
 import math
-import shlex
 import struct
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from dsfforza import REPO
-from dsfforza.convert import forza2dsf, lights
-from dsfforza.convert.damage import _tree_fields
+from dsfforza.convert import damage, forza2dsf, generated_lights, lights
 from dsfforza.formats import upvh as U
 from dsfforza.formats.vehicle_mesh import child, payload
 
-MAX_LAMPS = 27  # the vanilla maximum; the engine holds 32 lamp objects and 32 shader colours (id + 1)
-LIGHT_TYPE = 17
-STATE: dict = {}
+
+class SpikePlan(lights.LampPlan):
+    entries: list | None = None
+    reason: str | None = None
+
+    def assign(self, upvh: bytes):
+        if self.entries is None:
+            return super().assign(upvh)
+        return self
 
 
-# --- the lamp plan: one entry per lamp --------------------------------------------------
-
-
-def _order(plan) -> list:
-    drawn = set(plan.tri_lamp.values())
-    return sorted(
-        (l for k, l in plan.lamps.items() if l.area and k in drawn),
-        key=lambda l: (lights.PRIORITY.get(l.function, 9) + 10 * min(l.cluster, 1), not l.front, l.side),
-    )
-
-
-def assign_own_entries(plan, upvh: bytes):
-    """LampPlan.assign with an entry per lamp: the converter's assign first (it also ranks
-    the lamps), then light ids 0..n-1 in that order and the day-time head lamp rule again
-    with every lamp entered."""
-    ORIGINAL_ASSIGN(plan, upvh)
-    order = _order(plan)
-    for lamp in plan.lamps.values():
-        lamp.light_id = None
-    for i, lamp in enumerate(order[:MAX_LAMPS]):
-        lamp.light_id = i
-    plan.unlit = [l.key for l in order[MAX_LAMPS:]]
-    plan.slots = [(None, l.light_id, l) for l in order[:MAX_LAMPS]]
-
-    def area(functions):
-        return sum(l.area for l in order if l.front and l.function in functions)
-
-    # per car, as LampPlan.assign decides it (#573)
-    daytime = area((lights.POSITION, lights.DRL_IND)) < lights.DAYTIME_SHARE * area((lights.HEAD,))
-    for lamp in order:
-        if lamp.function == lights.HEAD and lamp.front:
-            lamp.daytime = daytime
-    STATE["plan"] = plan
-    return plan
-
-
-def keep_host_table(_plan, upvh: bytes) -> bytes:
-    """LampPlan.patch_upvh during the conversion: the table is rebuilt after it."""
-    return upvh
-
-
-# --- the hierarchy: new type-17 records and light table ----------------------------------
-
-
-class Node:
-    def __init__(self, raw: bytes):
-        self.raw = bytearray(raw)
-        self.kids: list[Node] = []
-
-    @property
-    def type(self) -> int:
-        return struct.unpack_from("<H", self.raw, 0x08)[0]
-
-    @property
-    def role(self) -> int:
-        return struct.unpack_from("<H", self.raw, 0x0A)[0]
-
-
-def tree(h) -> Node:
-    nodes = [Node(r.raw) for r in h.records]
-    stack: list[tuple[int, int]] = []
-    for r in h.records:
-        while stack and stack[-1][1] <= r.index:
-            stack.pop()
-        if stack:
-            nodes[stack[-1][0]].kids.append(nodes[r.index])
-        stack.append((r.index, r.index + r.subtree))
-    return nodes[0]
-
-
-def flatten(node: Node) -> list[Node]:
-    out = [node]
-    for k in node.kids:
-        out += flatten(k)
-    struct.pack_into("<H", node.raw, 0x14, len(out))
-    return out
-
-
-def walk(node: Node):
-    yield node
-    for k in node.kids:
-        yield from walk(k)
-
-
-def parent_for(lamp, parts: dict[int, Node]) -> Node:
-    """The record a lamp hangs under (it breaks when that part is damaged)."""
-    if lamp.front:
-        side = {"L": 50, "R": 51}.get(lamp.side)
-        roles = ([side] if side else []) + [37, 35, 38]
-    elif lamp.function == lights.BRAKE and lamp.side == "C":
-        roles = [5, 38]
-    else:
-        roles = [38]
-    return next(parts[r] for r in roles if r in parts)
-
-
-def rebuild_light_table(data: bytes, lamps: list) -> tuple[bytes, list]:
-    """The UPVH with the host's type-17 records and light table replaced by one record and
-    entry per lamp (lamp.light_id set). Returns (UPVH, [(table index, id, parent role,
-    lamp key)])."""
-    h = U.parse(data)
-    host_lights = [r for r in h.records if r.type == LIGHT_TYPE]
-    if not host_lights:
-        raise ValueError("the host has no light record to copy the record layout from")
-    template = bytearray(host_lights[0].raw)
-    tail = h.table("lights")[0][0x30:0x40]
-    root = tree(h)
-    for node in walk(root):
-        node.kids = [k for k in node.kids if k.type != LIGHT_TYPE]
-    parts: dict[int, Node] = {}
-    for node in walk(root):
-        if node.type == 1:
-            parts.setdefault(node.role, node)
-    lamps = sorted(lamps, key=lambda l: l.light_id)
-    by_parent: dict[int, list] = {}
-    for lamp in lamps:
-        by_parent.setdefault(id(parent_for(lamp, parts)), []).append(lamp)
-    owner = {}
-    for node in walk(root):
-        mine = by_parent.get(id(node), [])
-        new = []
-        for lamp in mine:
-            rec = Node(template)
-            owner[id(rec)] = (lamp, node.role)
-            new.append(rec)
-        node.kids = new + node.kids
-    records = flatten(root)
-    table, report = [], []
-    for rec in records:
-        if rec.type != LIGHT_TYPE:
-            continue
-        lamp, role = owner[id(rec)]
-        struct.pack_into("<h", rec.raw, 0x30, len(table))
-        entry = bytearray(0x40)
-        struct.pack_into("<4f", entry, 0x00, *lamp.position, 1.0)
-        struct.pack_into("<4f", entry, 0x10, *lamp.direction, 0.0)
-        struct.pack_into("<2fII", entry, 0x20, math.pi, math.pi, lamp.light_id, lamp.flags)
-        entry[0x30:0x40] = tail
-        report.append((len(table), lamp.light_id, role, lamp.key, f"{lamp.flags:#010x}"))
-        table.append(bytes(entry))
-    raws = [r.raw for r in records]
-    for r, fields in zip(raws, _tree_fields(raws), strict=True):
-        struct.pack_into("<H", r, 0x0C, (struct.unpack_from("<H", r, 0x0C)[0] & ~1) | fields[0])
-        struct.pack_into("<HH", r, 0x16, *fields[1:])
-    start = h.offsets["lights"]
-    end = start + h.counts["lights"] * 0x40
-    tables_start = U.HEADER_SIZE + len(h.records) * U.RECORD_SIZE
-    out = bytearray(data[: U.HEADER_SIZE])
-    out += b"".join(bytes(r) for r in raws)
-    out += data[tables_start:start] + b"".join(table) + data[end:]
-    struct.pack_into("<I", out, 0x10, len(raws))
-    struct.pack_into("<H", out, 0x32, len(table))
-    U.parse(bytes(out))  # the layout still parses: tables end where the PDL starts
-    return bytes(out), report
-
-
-def convert_then_rebuild(stream, full, exterior, car, dims, opts, log=print, interior=None):
-    STATE.pop("plan", None)
-    report = ORIGINAL_CONVERT(stream, full, exterior, car, dims, opts, log=log, interior=interior)
-    plan = STATE.get("plan")
-    if plan is not None and not opts.skip_full:
-        upvh = child(child(full, "NONR"), "UPVH")
-        lit = [l for l in plan.lamps.values() if l.light_id is not None]
-        upvh.payload, table = rebuild_light_table(payload(stream, upvh), lit)
-        log(f"spike: light table generated, {len(table)} entries (one per lamp)")
-        for row in table:
-            log(f"  spike light {row[0]:2d}: id {row[1]:2d} under role {row[2]:3d}, {row[3]} {row[4]}")
-        report["spike_lights"] = [list(map(str, row)) for row in table]
-    return report
-
-
-ORIGINAL_ASSIGN = lights.LampPlan.assign
 ORIGINAL_CONVERT = forza2dsf.convert
 
 
-def cmd_build(args) -> None:
-    from dsfforza.build import port_batch, port_car
+def convert_then_rebuild(stream, full, exterior, car, dims, opts, log=print, interior=None):
+    """Temporary adapter. Resolve damage on the post-plate, post-split body before
+    optics installation. Delay leaf edits until after mirror/gauge/exhaust edits.
+    Capture the plan at patch time so a LOD retry reusing native materials also
+    reuses exactly the IDs those materials were built with.
+    """
+    if not opts.damage or opts.skip_full or not opts.lights:
+        raise ValueError("the light spike requires damage, lights and a full entry")
+    active = None
+    original_build = SpikePlan.build
+    original_geometry = damage.DamagePlan._geometry
 
-    if not args.normal:
-        lights.LampPlan.assign = assign_own_entries
-        lights.LampPlan.patch_upvh = keep_host_table
-        forza2dsf.convert = convert_then_rebuild
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    argv = ["--dsf", str(args.dsf), "--out", str(args.out), "--first-id", str(args.first_id)]
+    def geometry(dmg, builder, sections, lod, *args, **kwargs):
+        plan = kwargs.get("lamps")
+        if plan and plan.entries is not None:
+            # Check the actual full/exterior assignment too. The chase cabin
+            # can replace sections and compute a separate assignment.
+            assignment = dmg.assignment(sections, lod)
+            subs = {id(sub) for s in sections for sub in s.subsections if sub.lod == lod}
+            for tri, key in plan.tri_lamp.items():
+                lid = plan.lamps[key].light_id
+                if lid is None or tri[0] not in subs:
+                    continue
+                panel = dmg.panels[assignment[tri]]
+                if len(panel.records) != 1 or generated_lights.identity(panel.record) != plan.entries[lid].parent:
+                    raise ValueError(f"damage assignment changed for {key} on LOD {lod}")
+        return original_geometry(dmg, builder, sections, lod, *args, **kwargs)
+
+    def build(sections, place, *args, **kwargs):
+        plan = original_build(sections, place, *args, **kwargs)
+        dmg = damage.DamagePlan(
+            stream,
+            full,
+            exterior,
+            dataclasses.replace(car, body=sections),
+            place,
+            opts.damage_opts,
+            log=log,
+            interior=interior,
+            engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
+        )
+        try:
+            if not U.parse(dmg.upvh).counts["lights"]:
+                raise generated_lights.UnsupportedError("no donor light record template")
+            plan.entries = generated_lights.allocate(plan, generated_lights.parents(plan, dmg))
+        except generated_lights.UnsupportedError as error:
+            plan.reason = str(error)
+        return plan
+
+    def capture(plan, data):
+        nonlocal active
+        active = plan
+        return data if plan.entries is not None else super(SpikePlan, plan).patch_upvh(data)
+
+    with (
+        patch.object(damage.DamagePlan, "_geometry", geometry),
+        patch.object(lights, "LampPlan", SpikePlan),
+        patch.object(SpikePlan, "build", staticmethod(build)),
+        patch.object(SpikePlan, "patch_upvh", capture),
+    ):
+        report = ORIGINAL_CONVERT(stream, full, exterior, car, dims, opts, log=log, interior=interior)
+    if active is None:
+        raise ValueError("missing light plan")
+    if active.entries is None:
+        log(f"spike: kept donor lights: {active.reason}")
+        report["spike_lights"] = {"donor": active.reason}
+        return report
+    upvh = child(child(full, "NONR"), "UPVH")
+    upvh.payload = generated_lights.rebuild(payload(stream, upvh), active.entries)
+    log(f"spike: {len(active.entries)} generated lights, {len(active.optics_tri_lamp)} shatter bindings")
+    report["spike_lights"] = {
+        "parent_by_id": [e.parent[1:] for e in active.entries],
+        "shatter_triangles": len(active.optics_tri_lamp),
+    }
+    return report
+
+
+def cmd_build(args) -> None:
+    """Send only port_batch's two conversion worker commands through this script."""
+    from dsfforza.build import port_batch
+
+    if not args.normal and importlib.util.find_spec("dsfforza.formats.upvh_writer") is None:
+        raise SystemExit("The experiment requires the separate UPVH hierarchy writer (research/lights.md).")
+    popen = subprocess.Popen
+
+    def launch(cmd, *pos, **kw):
+        if (
+            not args.normal
+            and len(cmd) >= 4
+            and cmd[1:3] == ["-m", "dsfforza.build.port_batch"]
+            and cmd[3] in ("_worker", "_worker_loop")
+        ):
+            cmd = [cmd[0], str(Path(__file__).resolve()), *cmd[3:]]
+        return popen(cmd, *pos, **kw)
+
+    argv = ["build", "--dsf", str(args.dsf), "--out", str(args.out), "--jobs", str(args.jobs), "--no-store"]
     for car in args.car:
         argv += ["--car", car]
-    port_car.main(argv + shlex.split(port_batch.DEFAULT_PORT_OPTIONS) + (args.port or []))
+    with patch.object(subprocess, "Popen", launch):
+        port_batch.main(argv)
 
 
 def cmd_show(args) -> None:
@@ -244,18 +147,11 @@ def cmd_show(args) -> None:
         root = read_chunk(stream, 0)
         full = U.entries_for(stream, root.entries, args.id, None)[0]
         h = U.parse(payload(stream, child(child(full, "NONR"), "UPVH")))
-    par: dict[int, int] = {}
-    stack: list[tuple[int, int]] = []
-    for r in h.records:
-        while stack and stack[-1][1] <= r.index:
-            stack.pop()
-        if stack:
-            par[r.index] = stack[-1][0]
-        stack.append((r.index, r.index + r.subtree))
+    par = U.parents(h)
     table = h.table("lights")
     print(f"{len(h.records)} records, {len(table)} lights")
     for r in h.records:
-        if r.type == LIGHT_TYPE:
+        if r.type == generated_lights.LIGHT:
             e = table[r.light]
             pos = struct.unpack_from("<3f", e)
             lid, flags = struct.unpack_from("<II", e, 0x28)
@@ -277,6 +173,12 @@ def cmd_check(args) -> None:
         kinds = U.entries_for(stream, root.entries, args.id, None)
         h = U.parse(payload(stream, child(child(kinds[0], "NONR"), "UPVH")))
     entries = {struct.unpack_from("<I", e, 0x28)[0]: struct.unpack_from("<3f", e) for e in h.table("lights")}
+    if (
+        len(entries) != h.counts["lights"]
+        or set(entries) != set(range(len(entries)))
+        or len(entries) > generated_lights.MAX_LIGHTS
+    ):
+        raise ValueError("invalid light table IDs")
     for kind in (0, 2):
         _, mesh = vm.load(args.archive, root.entries.index(kinds[kind]), root.entries)
         sums: dict[int, list] = {}
@@ -286,8 +188,11 @@ def cmd_check(args) -> None:
             if s9 is None:
                 continue
             for _, tri in vm.triangles(mesh, sub):
+                codes = {vb.read(s9, v)[2] for v in tri}
+                if len(codes) != 1:
+                    raise ValueError(f"kind {kind}: mixed light bytes on a triangle: {codes}")
+                b = codes.pop()
                 for v in tri:
-                    b = vb.read(s9, v)[2]
                     if b:
                         acc = sums.setdefault(b, [0, 0.0, 0.0, 0.0])
                         p = vm.position(vb, v)
@@ -300,11 +205,97 @@ def cmd_check(args) -> None:
             e = entries.get(b - 1)
             worst.append((round(math.dist(c, e), 3) if e else None, b - 1))
         missing = [lid for d, lid in worst if d is None]
+        if missing:
+            raise ValueError(f"kind {kind}: missing light IDs {missing}")
         far = sorted((d, lid) for d, lid in worst if d is not None)[-3:]
         print(
             f"kind {kind}: {len(sums)} light ids on vertices, {len(entries)} table entries; "
             f"ids without an entry {missing}; farthest centroid-entry distances {far}"
         )
+
+
+def _counts(report):
+    ids = [l["light_id"] for l in report["lamps"] if l["light_id"] is not None]
+    return {
+        "groups": len(report["lamps"]),
+        "used": len(set(ids)),
+        "shared": len(ids) != len(set(ids)),
+        "entries": len(set(ids)) + report["spare_entries"],
+        "unlit": report["unlit"],
+    }
+
+
+def _replay_parents(plan, dmg, finished):
+    """The old port renewed UIDs and inserted hubs. Match the same MODL
+    part and role before resolving its final identity, never its old slot."""
+    by_key = generated_lights.parents(plan, dmg)
+    source = {generated_lights.identity(p.record): p for p in dmg.panels.values()}
+    result = {}
+    for key, parent in by_key.items():
+        old = source[parent]
+        matches = [p for p in finished.values() if p.role == old.role and p.part == old.part]
+        if len(matches) != 1 or len(matches[0].records) != 1:
+            raise generated_lights.UnsupportedError(f"{key} has no unique final panel")
+        result[key] = generated_lights.identity(matches[0].record)
+    return result
+
+
+def _signature(report):
+    # Placement in the manifest is rounded. Test grouping and switches
+    # independently of sub-millimetre differences in the centres.
+    return [(l["function"], l["side"], l["front"], l["triangles"], l["flags"], l["light_id"]) for l in report["lamps"]]
+
+
+def _survey_car(batch, c, stream, root):
+    from dsfforza.convert import forza_materials
+    from dsfforza.convert.damage.host import host_panels
+    from dsfforza.formats.chnk import read_chunk
+
+    name = c["media"]
+    folder = REPO / "out" / "cache" / c["game"].lower() / name
+    car = forza2dsf.load_car(folder, name)
+    host = U.entries_for(stream, root.entries, c["host"], None)
+    pl = c["placement"]
+    place = forza2dsf.Placement(dy=pl["dy"], dz=pl["dz"])
+    texel = lights.texel_sampler(forza_materials.AtlasCache(folder, read_only=True))
+    plan = lights.LampPlan.build(car.body, place, pl["host_axle_mid"], texel, fh1=car.game == "FH1")
+    dmg = damage.DamagePlan(stream, host[0], host[2], car, place, log=lambda *_: None)
+    original = c["lights"]
+    before = _counts(original)
+    result = {"media": name, "before": before, "after": before}
+    # Assign a shallow copy of each lamp so a mismatch cannot silently
+    # count as a generated car or pollute the fresh plan.
+    donor = lights.LampPlan(lamps={k: dataclasses.replace(l) for k, l in plan.lamps.items()}, tri_lamp=plan.tri_lamp)
+    if _signature(donor.assign(dmg.upvh).report()) != _signature(original):
+        return {**result, "donor": "source plan differs from batch"}
+    with (batch / "work" / f"{name}.chnk").open("rb") as f:
+        nonr = child(read_chunk(f, 0).entries[0], "NONR")
+        data = payload(f, child(nonr, "UPVH"))
+        finished = host_panels(data, payload(f, child(nonr, "MODL")))
+    try:
+        parents = _replay_parents(plan, dmg, finished)
+        entries = generated_lights.allocate(plan, parents)
+    except generated_lights.UnsupportedError as error:
+        return {**result, "donor": str(error)}
+    rewritten = generated_lights.rebuild(data, entries)
+    return {
+        **result,
+        "after": _counts(plan.report()),
+        "animated": bool(U.parse(data).counts["anim"]),
+        "delta": len(rewritten) - len(data),
+    }
+
+
+def cmd_survey(args):
+    """Static replay only. Rebuilds no meshes and writes no game data."""
+    from dsfforza.formats.chnk import read_chunk
+
+    cars = json.loads((args.batch / "dngvehicles.json").read_text(encoding="utf8"))["cars"]
+    with (REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp").open("rb") as stream:
+        root = read_chunk(stream, 0)
+        for c in cars:
+            if not args.car or c["media"] in args.car:
+                print(json.dumps(_survey_car(args.batch, c, stream, root)), flush=True)
 
 
 def main(argv=None) -> None:
@@ -314,18 +305,35 @@ def main(argv=None) -> None:
     b.add_argument("--out", type=Path, required=True)
     b.add_argument("--car", action="append", required=True)
     b.add_argument("--dsf", type=Path, default=REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp")
-    b.add_argument("--first-id", type=int, default=1)
+    b.add_argument("--jobs", type=int, default=2)
     b.add_argument("--normal", action="store_true", help="the converter as it is (the before build)")
-    b.add_argument("--port", action="append", help="extra port_car options")
     s = sub.add_parser("show")
     s.add_argument("archive", type=Path)
     s.add_argument("--id", type=int, required=True)
     c = sub.add_parser("check")
     c.add_argument("archive", type=Path)
     c.add_argument("--id", type=int, required=True)
+    survey = sub.add_parser(
+        "survey", help="Read existing batch work/*.chnk and cached Forza cars, emit one JSON row per car"
+    )
+    survey.add_argument("batch", type=Path)
+    survey.add_argument("--car", action="append")
     args = ap.parse_args(argv)
-    {"build": cmd_build, "show": cmd_show, "check": cmd_check}[args.cmd](args)
+    if args.cmd == "build":
+        cmd_build(args)
+        return
+    from dsfforza.build import gentle, jobpool
+
+    gentle.set_idle()
+    with jobpool.acquire("light table " + args.cmd):
+        {"show": cmd_show, "check": cmd_check, "survey": cmd_survey}[args.cmd](args)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    if sys.argv[1:2] in (["_worker"], ["_worker_loop"]):
+        from dsfforza.build import port_batch
+
+        forza2dsf.convert = convert_then_rebuild
+        port_batch.main()
+    else:
+        main(sys.argv[1:])

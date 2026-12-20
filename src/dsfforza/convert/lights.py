@@ -1076,6 +1076,14 @@ class LampPlan:
                     lamp.measure(r.lod, r.area, r.centre, r.normal)
                 self.tri_lamp[(id(r.sub), r.k)] = lamp.key
 
+    def drawn_lamps(self) -> list[Lamp]:
+        """Nonempty groups with emitting triangles, in existing entry priority order (#264)."""
+        drawn = set(self.tri_lamp.values())
+        return sorted(
+            (l for k, l in self.lamps.items() if l.area and k in drawn),
+            key=lambda l: (PRIORITY.get(l.function, 9) + 10 * min(l.cluster, 1), not l.front, l.side),
+        )
+
     # -- host light entries --
     def assign(self, upvh: bytes) -> LampPlan:
         """Give lamps the host's light entries, most important first, each an
@@ -1097,13 +1105,7 @@ class LampPlan:
             entries.append((o, struct.unpack_from("<I", h.data, o + 40)[0]))
         at = entry_places(h.data, [e[0] for e in entries])
         place = {e: at[e[0]] for e in entries}
-        # Lamps the red-drawn texel move emptied (_place_clear: the BMW M3 E30's, Audi RS6's and
-        # Peugeot 207s' reverse lamps, all their triangles red) take no entry (#264).
-        drawn = set(self.tri_lamp.values())
-        order = sorted(
-            (l for k, l in self.lamps.items() if l.area and k in drawn),
-            key=lambda l: (PRIORITY.get(l.function, 9) + 10 * min(l.cluster, 1), not l.front, l.side),
-        )
+        order = self.drawn_lamps()
         free = list(entries)
         taken = {}
 
@@ -1151,6 +1153,11 @@ class LampPlan:
                 else:
                     self.unlit.append(lamp.key)
         self.slots = [(o, lid, taken.get((o, lid))) for o, lid in entries]
+        self.set_daytime(order, [l for _, _, l in self.slots if l is not None])
+        return self
+
+    @staticmethod
+    def set_daytime(order: list[Lamp], owners: list[Lamp]) -> None:
         # Day-time running: a front without lamps of its own that light with
         # DaytimeRunning gets head lamps that do (0x1D, Headlights +
         # DaytimeRunning), as 31 vanilla vehicles draw theirs; the other vanilla
@@ -1167,16 +1174,12 @@ class LampPlan:
         # left `drlinrwhite` (a side named by the indicator it follows: right, in
         # Forza's shader) and the Bugatti EB110 SS's right-only LOD 5 `drlwhite`
         # lit one head lamp by day and not the other (#573).
-        entered = {id(l) for _, _, l in self.slots if l is not None}
-
-        def area(functions, own=False):
-            return sum(l.area for l in order if l.front and l.function in functions and (not own or id(l) in entered))
-
-        daytime = area((POSITION, DRL_IND), own=True) < DAYTIME_SHARE * area((HEAD,))
+        entered = {id(l) for l in owners}
+        running = sum(l.area for l in order if l.front and l.function in (POSITION, DRL_IND) and id(l) in entered)
+        daytime = running < DAYTIME_SHARE * sum(l.area for l in order if l.front and l.function == HEAD)
         for lamp in order:
             if lamp.function == HEAD and lamp.front:
                 lamp.daytime = daytime
-        return self
 
     def _assigned_lamp_surfaces(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]):
         """Collect (surface_cache, own, by_end_side) of already-assigned backing lamps."""
