@@ -113,9 +113,99 @@ class DecalTests(unittest.TestCase):
             m.paint = replace(p, reflection=reflection)
             expected = bounded[2] * (1 - reflection * (1 - 0.45141343))
             np.testing.assert_allclose(cr._decal_base(m, t, m.paint.at(ndv), ndv)[2], expected, atol=1e-6)
-        for m.alpha_test, m.program, power in [(True, "paint", 5), (False, "decal", 5), (False, "paint", 10)]:
+        for m.alpha_test, m.program, power in [(False, "decal", 5), (False, "paint", 10)]:
             m.paint = replace(p, power=power)
             np.testing.assert_allclose(cr._decal_base(m, t, m.paint.at(ndv), ndv)[2], bare[2])
+
+    def test_stripe_badge_clearcoat_transmission_and_overrides(self):
+        # Xenos replay of stripe_badge (FH1 0xDDABC, FM4 0x3F4F4), opaque
+        # (222, 194, 139) and fractional coverage, default CTAB (1.65, 1.0)
+        # vs FresnelScalar=0 (Raptor override).
+        f0 = (0.65 / 2.65) ** 2
+        s_def = decals.spec("stripe_badge", {})
+        self.assertEqual(s_def.clip, 0.5)
+        self.assertEqual(s_def.mode, (1.0, 1.0, 1.0, 1.0))
+        self.assertAlmostEqual(s_def.gloss[2], f0)
+        self.assertEqual((s_def.gloss[0], s_def.gloss[1], s_def.gloss[3]), (0.0, 1.0, 1.0))
+
+        raptor_ss = {"stripe_badge": {"PaintScale": 0.1, "FresnelIndex": 1.0, "FresnelScalar": 0.0}}
+        s_raptor = decals.spec("stripe_badge", raptor_ss)
+        self.assertEqual(s_raptor.mode, (1.0, 0.1, 1.0, 1.0))
+        self.assertEqual(s_raptor.gloss, (0.0, 1.0, 0.0, 0.0))
+
+        p = cr.Paint((0.01,) * 3, (0.001,) * 3, 5.0, (0.55 / 2.55) ** 2, reflection=1.0)
+
+        def _mat(spec_val, paint_val):
+            m = cr.Material("textured", None, (0, 0, 0))
+            info = {
+                "vec4s": {
+                    "g_v4DecalMode": spec_val.mode,
+                    "g_v4DecalTint": spec_val.tint,
+                    "g_v4DecalGloss": spec_val.gloss,
+                },
+                "floats": {"g_fAlphaClip": spec_val.clip},
+                "path": "FORZA_Decal_stripe_badge",
+            }
+            cr._configure_vehicle_material(m, bytes(8), info, "stripe_badge", None, paint_val, physical=True)
+            m.pwl = True
+            return m
+
+        m_def = _mat(s_def, p)
+        self.assertTrue(m_def.alpha_test)
+        self.assertEqual(m_def.program, "paint")
+        self.assertFalse(m_def.shading.paint)
+        self.assertAlmostEqual(m_def.shading.f0, f0)
+        self.assertEqual(m_def.shading.reflect, 1.0)
+        self.assertEqual(m_def.shading.highlight, 0.0)
+
+        m_zero = _mat(decals.spec("stripe_badge", {"stripe_badge": {"FresnelScalar": 0.0}}), p)
+        t = np.array([[222 / 255, 194 / 255, 139 / 255, a] for a in (0.5, 0.75, 1.0)], np.float32)
+        bare = cr._decal_rgb(m_def, t)
+        bounded = bare * 0.63004984
+        for x, ratio in ((1.0, 0.93983624), (0.3, 0.78187826), (0.1, 0.38487211)):
+            ndv = np.full(3, x, np.float32)
+            expected = (bounded * t[:, 3:] + 0.01 * (1 - t[:, 3:])) * ratio
+            got_def = cr._decal_base(m_def, t, p.at(ndv), ndv)
+            got_zero = cr._decal_base(m_zero, t, p.at(ndv), ndv)
+            np.testing.assert_allclose(got_def, expected, atol=1e-6)
+            np.testing.assert_allclose(got_def / got_zero, ratio, atol=1e-6)
+            # Separate from the underlying live body palette's reflection/power.
+            for refl in (0.0, 0.5, 1.0):
+                m_def.paint = replace(p, reflection=refl)
+                np.testing.assert_allclose(cr._decal_base(m_def, t, m_def.paint.at(ndv), ndv), expected, atol=1e-6)
+            m_def.paint = replace(p, c3=p.c2, power=10.0, reflection=0.0)
+            np.testing.assert_allclose(cr._decal_base(m_def, t, m_def.paint.at(ndv), ndv), expected, atol=1e-6)
+            m_def.paint = p
+
+        # Verify _shade_physical applies (1 - F) once (no double transmission) and
+        # reflects via stripe_badge's own F (zero on matte Raptor over glossy body).
+        tex = np.full((2, 2, 4), [222 / 255, 194 / 255, 139 / 255, 1.0], np.float32)
+        m_def.texture = tex
+        m_raptor = _mat(s_raptor, p)
+        m_raptor.texture = tex
+        from types import SimpleNamespace
+
+        view = SimpleNamespace(eye_dir=np.array([0.0, 0.0, -1.0]))
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        nn = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], np.float32)
+        rr = np.array(
+            [[0.0, 0.0, -1.0], [np.sqrt(1 - 0.3**2), 0.0, -0.3], [np.sqrt(1 - 0.1**2), 0.0, -0.1]], np.float32
+        )
+        uv = np.full((3, 2), 0.5, np.float32)
+        occ = np.ones(3, np.float32)
+        # Diffuse-only lighting (no env): ratio between default and matte matches (1 - F) once.
+        diff_only = cr.Lighting(ambient=1.0, key=0.0, env=0.0)
+        out_def, _ = cr._shade_physical(m_def, view, light, nn, uv, occ, rr, diff_only)
+        out_rap, _ = cr._shade_physical(m_raptor, view, light, nn, uv, occ, rr, diff_only)
+        np.testing.assert_allclose(
+            out_def / out_rap, [[r] * 3 for r in (0.93983624, 0.78187826, 0.38487211)], atol=1e-6
+        )
+        # Env-only lighting: matte Raptor reflects 0 despite glossy body paint; default reflects F > 0.
+        env_only = cr.Lighting(ambient=0.0, key=0.0, env=1.0)
+        env_def, _ = cr._shade_physical(m_def, view, light, nn, uv, occ, rr, env_only)
+        env_rap, _ = cr._shade_physical(m_raptor, view, light, nn, uv, occ, rr, env_only)
+        np.testing.assert_allclose(env_rap, 0.0, atol=1e-7)
+        self.assertTrue(np.all(env_def > 0.0))
 
     def test_body_shader_and_palette_share_diffuse_budget(self):
         from dsfforza.convert import paint

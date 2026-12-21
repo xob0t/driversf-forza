@@ -799,6 +799,75 @@ The separate garage path (`gui_assets.render_car`, default camera and
 87, 108, 114, 2 and zero. All alpha images and crop dimensions matched
 (`out/garage.jpg`). Authored thumbnails bypass this render.
 
+## 8. Clipped `stripe_badge` clear-coat transmission (#806)
+
+### Source shader and defaults (confirmed-static)
+
+Disassembling and replaying `stripe_badge` in `shaders_v16.fxobj`
+(FH1 `0xDDABC`, FM4 `0x3F4F4`) with `tools/re/forza_lens.py Forza.run`
+confirms that its pixel program shares the exact `body` shading equations
+and CTAB defaults, differing only in writing `oC0.w = T.a * alphaDirtAmount.x`
+for alpha clipping/blending. Unlike `body`, `stripe_badge` has no entry in
+any `Shared.zip` XML (`Normal.xml`, `Metallic.xml`, `Matte.xml`, `Slod.xml`)
+in either game. Its defaults therefore come strictly from the CTAB:
+`FresnelIndex = 1.65` (`F0 = (0.65 / 2.65)^2 = 0.06016376`),
+`FresnelScalar = 1.0`, `PaintScale = 1.0`, `SpecularAmount2 = 1.0`
+(masked by `1 - T.a` when `specular2Everywhere == false`, so zero on opaque
+ink), and `SpecularAmount3 = 0.0`.
+
+Replaying opaque `(222, 194, 139)` and fractional coverages (`0, 0.5, 0.75, 1.0`)
+with unit ambient, zero sun and environment, and `PaintScale = 1`, dividing
+squared linear RGB at default `(1.65, 1.0)` by `FresnelScalar = 0`, gives
+the exact `1 - saturate(FresnelScalar * (F0 + (1 - F0) * (1 - N·E)^5))`
+transmission curve on both games at every coverage:
+
+| N·E | Default `(1.65, 1.0)` / `FresnelScalar = 0` | `F` reflection |
+| ---: | ---: | ---: |
+| 1.0 | 0.93984 | 0.06016 |
+| 0.5 | 0.91047 | 0.08953 |
+| 0.3 | 0.78188 | 0.21812 |
+| 0.1 | 0.38487 | 0.61513 |
+
+### Roster overrides and DSF separation
+
+Scanning all 723 cached car folders finds 14 source models (3 FH1, 11 FM4)
+with 4,765 selected `stripe_badge` triangles across LODs 1, 3, 4 and 5:
+13 use the CTAB defaults (`f0 = 0.060164`, `scalar = 1.0`), and 1
+(`FOR_SVTRaptor_12`) overrides `<stripe_badge>` in `ShaderSettings.xml` with
+`PaintScale = 0.1`, `FresnelIndex = 1.0` (`f0 = 0.0`), `FresnelScalar = 0.0`.
+(`POR_CarreraRS_73` sets only `MinShadowValue = 0`; `FOR_RS200Evolution_87`
+and `RUF_Rt12R_11` set colour tags without Fresnel overrides.)
+
+`decals.spec` now populates `g_v4DecalGloss = (0, 1, f0, scalar)` from
+`stripe_badge`'s CTAB defaults and per-car overrides. In `FORZA_Decal_Full`
+(PS `F9C6585B`, 176 slots, +7) and `FORZA_Decal_LOD1` (PS `2CE12909`, 287
+slots, +7), clipped paint-mode submodels (`g_v4DecalMode.w && g_fAlphaClip >= 0`)
+share `inkScale(ink)` with §7, transmit both `ink` and the underlying
+untransmitted live pigment (`g_vec3TintColour2` when `g_fresnelpower == 5`)
+by `1 - F`, and reflect with `reflected * F` instead of the body's live
+`coat`. `car_render._decal_base` and `_shade_physical` mirror this split.
+Alpha clipping (`g_fAlphaClip = 0.5`) and `FORZA_DecalDepth` depth/shadow
+coverage are unchanged.
+
+### Verification (confirmed-runtime, PC 1.04)
+
+- `render_compare diff` (`out/rc/stripe-clearcoat-806`, 6 cars: 5 affected +
+  control `PON_FirebirdTransAm_77`): 4 chunk-changed, 2 unchanged
+  (`FOR_SVTRaptor_12`, control `PON_FirebirdTransAm_77`). Only the `badges`
+  region changed: `BMW_M5_95` error improved `0.633 -> 0.515` (`front3q`
+  structure `0.564 -> 0.872`, `front` `0.488 -> 0.750`); `POR_CarreraRS_73`
+  `badges` improved structure across `front` (`0.981 -> 0.983`), `rear`
+  (`0.990 -> 0.994`), `rear3q` (`0.980 -> 0.990`), and `front3q`
+  (`0.919 -> 0.924`).
+- Paired headless VM2 runs (`vm2-20261221-052037` before vs
+  `vm2-20261221-052358` after, `IDs 1–4`, `-Palette 0`, `-Views left,front`):
+  0 crashes, Driver.exe private peaks 1,277 / 1,276 MB, GPU 401 / 392 MB.
+  On `POR_CarreraRS_73` chase (`observe-15.png`), the 506 dark pixels of the
+  rear `P O R S C H E` `stripe_badge` lifted from mean RGB `(68.7, 70.3, 74.3)`
+  to `(83.9, 84.2, 87.1)` from its own `1.65 / 1.0` clear-coat reflection,
+  matching `render_compare`'s predicted lift (`L 8.6 -> 13.7`). `FOR_SVTRaptor_12`,
+  `BMW_M5_95`, and `CIT_DS4_11` rendered cleanly with zero artefacts.
+
 For a prediction at the actual view, project the hood UVs with frame
 3171's panel transforms, bilinearly sample s0 and apply the two factors
 per pixel. Gold at UV (0.22261, 0.55569) has mean byte RGBA

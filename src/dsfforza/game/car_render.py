@@ -160,6 +160,7 @@ class Material:
     paint_scale: float = 1.0
     ink_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
     cube_tint: float = 0.0
+    decal_coat: tuple[float, float] = (0.0, 0.0)  # (f0, FresnelScalar) for clipped stripe_badge
     alpha_test: bool = False  # texels with alpha under one half are holes
     emissive: bool = False  # glows by texel alpha x the triangle's lamp colour (lit modes)
     lens: Lens | None = None  # kind "lens": see-through lamp glass, opacity from the texel
@@ -1534,10 +1535,11 @@ def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, ph
         m.paint_blend, m.decal = bool(mode[2]), True
         m.ink_tint, m.cube_tint = tint[:3], tint[3]
         m.alpha_test = info["floats"]["g_fAlphaClip"] >= 0
+        m.decal_coat = (f0, scalar)
         if not mode[3]:
             m.shading = Shading(1.0, f0, scalar, 1.0, DSF_SPECULAR * spec, power, True)
         elif physical:
-            m.shading = dsf_shading("paint")
+            m.shading = Shading(1.0, f0, scalar, 1.0, 0.0, 1.0, True) if m.alpha_test else dsf_shading("paint")
     elif physical:
         _physical(m, uid, info, name, texture_of)
 
@@ -2527,7 +2529,19 @@ def _decal_base(mat: Material, t, paint, cos_v):
     tint = np.array(mat.ink_tint, np.float32)
     ink = _decal_rgb(mat, t) * mat.scale * (tint + alpha * (1 - tint))
     p = mat.paint
-    if mat.program == "paint" and not mat.alpha_test and p is not None and p.power == 5:
+    if mat.program == "paint" and mat.alpha_test:
+        from dsfforza.convert.paint import diffuse_scales
+
+        # FH1 0xDDABC / FM4 0x3F4F4: clipped stripe_badge carries its own coat,
+        # separate from the underlying live body palette (#806).
+        f0, scalar = mat.decal_coat
+        f = np.clip(scalar * (f0 + (1 - f0) * (1 - np.clip(cos_v, 0, 1)) ** 5), 0, 1)
+        trans = (1 - f)[:, None]
+        ink = ink * diffuse_scales(ink)[:, None] * trans
+        if p is not None and p.power == 5:
+            paint = np.broadcast_to(np.asarray(p.c2, np.float32), (len(t), 3))
+        paint = paint * trans
+    elif mat.program == "paint" and not mat.alpha_test and p is not None and p.power == 5:
         from dsfforza.convert.paint import diffuse_scales
 
         # Same diffuse budget and transmission as FORZA_Decal.
@@ -2620,7 +2634,10 @@ def _shade_physical(mat: Material, view: _View, light, nn, uv, occlusion, rr, li
         reflected = np.clip(env, 0, 1) * np.clip(occ * 1.6, 0, 1)
         lit = base * (ambient + lambert * np.clip(occ * 1.6, 0, 1)) + spec[:, None] * occ
         lit += reflected * _decal_rgb(mat, t) * mat.cube_tint
-        out = lit + np.clip(r[:, None], 0, 1) * (reflected - lit)
+        if mat.program == "paint" and mat.alpha_test:
+            out = lit + np.clip(r[:, None], 0, 1) * reflected
+        else:
+            out = lit + np.clip(r[:, None], 0, 1) * (reflected - lit)
     return out, f
 
 

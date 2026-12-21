@@ -249,13 +249,22 @@ float4 mainPS(Pixel i) : COLOR0 {
     float f = g_fresnelbias + g_OneMinusFresnelbias*pow(max(edge,0.0001),g_fresnelpower);
     float3 paint = g_vec3TintColour2 + f*g_vec3TintColour3MinusTintColour2;
     float3 ink = t.rgb*lerp(g_v4DecalTint.rgb,1,t.a)*g_v4DecalMode.x;
-    // FH1 0x7a3e8 / FM4 0x16600 put the artwork under the coat.
+    float e2 = edge*edge;
+    float F = saturate(g_v4DecalGloss.w*lerp(g_v4DecalGloss.z,1,e2*e2*edge));
+    bool liveBody = g_v4DecalMode.w && g_fAlphaClip < 0 && g_fresnelpower == 5;
+    bool stripe = g_v4DecalMode.w && g_fAlphaClip >= 0;
+    // FH1 0x7a3e8 / FM4 0x16600 put body artwork under the live coat.
     // paint.shade already transmits the pigment. Recover the live scalar
     // from clear_coat's reflection units (Normal.xml 0.9 = DSF 1).
-    // Only solid body programs use that palette contract. Clipped
-    // stripe_badge has its own coat, and layered tints use a different f.
-    if (g_v4DecalMode.w && g_fAlphaClip < 0 && g_fresnelpower == 5)
-        ink *= inkScale(ink)*(1-saturate(0.9*g_hCustomReflectionAmount*f));
+    // FH1 0xddabc / FM4 0x3f4f4 give clipped stripe_badge its own coat
+    // (CTAB FresnelIndex 1.65, FresnelScalar 1, plus per-car overrides),
+    // separate from the underlying live body palette (#806).
+    if (liveBody || stripe) {
+        float trans = 1 - (stripe ? F : saturate(0.9*g_hCustomReflectionAmount*f));
+        ink *= inkScale(ink)*trans;
+        if (stripe)
+            paint = (g_fresnelpower == 5 ? g_vec3TintColour2 : paint)*trans;
+    }
     float3 A = lerp(ink,lerp(paint*g_v4DecalMode.y,ink,t.a),g_v4DecalMode.z);
     float surface = wear(i,A);
     float2 lm = tex2D(g_samLightMap,i.lmUV).xy;
@@ -276,8 +285,7 @@ float4 mainPS(Pixel i) : COLOR0 {
     float3 trim = base + sun*g_v4DecalGloss.x*pow(s,g_v4DecalGloss.y);
     float3 reflected = saturate(env)*shadow*surface;
     trim += reflected*t.rgb*g_v4DecalTint.w;
-    float F = saturate(g_v4DecalGloss.w*lerp(g_v4DecalGloss.z,1,pow(edge,5)));
-    float3 rgb = lerp(lerp(trim,reflected,F),base+coat,g_v4DecalMode.w);
+    float3 rgb = stripe ? base+reflected*F : lerp(lerp(trim,reflected,F),base+coat,g_v4DecalMode.w);
     rgb = lerp(rgb,s_FogColour.rgb,i.eye.w);
     rgb = lerp(rgb,g_vec4FinalTintColour.rgb,g_vec4FinalTintColour.a);
     return float4(clamp(rgb,0,6),1-i.zw.x/i.zw.y);
