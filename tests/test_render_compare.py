@@ -695,3 +695,52 @@ def test_render_compare_warns_once_when_accel_unavailable():
             ):
                 render_diff.run(build, build, root / "diff2")
             assert err_same.getvalue() == ""
+
+
+def test_render_compare_run_and_rescore_submit_one_car_per_task():
+    """#618: render_compare run and rescore hand one car per task to jobpool.executor so
+    workers can yield their slot and RAM between cars when a VM RAM hold waits."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.build import jobpool
+
+    seen_calls: list[list] = []
+
+    class FakePool:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def map(self, fn, *iterables):
+            items = list(zip(*iterables))
+            seen_calls.append(items)
+            if fn is rc._worker:
+                return [[{"media": args[0][0]["media"], "score": 0.0}] for (args,) in items]
+            return [{"media": Path(path).stem, "score": 0.0} for path, _stamp in items]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "out").mkdir()
+        cars = [{"media": f"CAR_{i}", "spool_id": i, "archive": str(root / "a.sp")} for i in range(5)]
+        with mock.patch.object(jobpool, "executor", return_value=FakePool()):
+            rc._run(
+                root, root / "out", cars, jobs=2, views=("front",), size=(64, 64), entries=("exterior",), keep=False
+            )
+        assert len(seen_calls) == 1
+        assert len(seen_calls[0]) == 5  # 1 car per task, not 2 monolithic chunks
+        assert all(len(args[0]) == 1 for (args,) in seen_calls[0])
+
+        seen_calls.clear()
+        cars_dir = root / "run" / "cars"
+        cars_dir.mkdir(parents=True)
+        for i in range(5):
+            (cars_dir / f"CAR_{i}.json").write_text(json.dumps({"media": f"CAR_{i}", "score": 0.0}), encoding="utf-8")
+        with mock.patch.object(jobpool, "executor", return_value=FakePool()):
+            rc.rescore(root / "run", jobs=2)
+        assert len(seen_calls) == 1
+        assert len(seen_calls[0]) == 5  # 1 car per task

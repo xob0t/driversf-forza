@@ -1375,9 +1375,8 @@ def run_audit(
         from dsfforza.build import jobpool
 
         os.environ.setdefault("OMP_NUM_THREADS", "1")
-        chunks = [cars[i::jobs] for i in range(jobs)]
         with jobpool.executor(jobs, "lamp_audit", port_batch.COMPARE_RAM) as pool:
-            parts = pool.map(_audit_worker, [(str(build), str(out), c, size, resume) for c in chunks])
+            parts = pool.map(_audit_worker, [(str(build), str(out), [c], size, resume) for c in cars])
             results = [r for part in parts for r in part]
 
     # Merge any pre-existing per-car results on resume.

@@ -276,10 +276,43 @@ on a held pool (#619; `test_one_task_processes_take_slots_per_task_and_shut_down
   unmet `VM_RAM` (7.7 GiB while off -> 10.7 GiB; 3 GiB once up and in game, as `vmware-vmx`
   7.0–7.2 GB + `mksSandbox` 0.5 GB are then in used RAM). `SPARE` = 3 GiB is a policy
   choice matching idle host app variance (24–27 GB available; `in-game-tests.md`, "Host cost").
-- **RAM gate wait:** bounded by the longest running job when the hold begins
-  (`WORKER_TIMEOUT` = 45 min = `-RamGateSeconds` 2700 s). Checked under concurrent 60-car
-  `render_compare diff --jobs 16` + 12-car `--no-store` build against a 10.7 GB VM RAM hold
-  floor: host available RAM never fell below 16.8 GB, max 6 slots busy, 0 failures.
+- **RAM gate wait:** bounded by the longest single item running when the hold begins
+  (conversion worker up to `WORKER_TIMEOUT`, ~1–12 s for long-lived pool steps; capped by
+  `-RamGateSeconds` 2700 s). Checked under concurrent 60-car `render_compare diff --jobs 16`
+  + 12-car `--no-store` build against a 10.7 GB VM RAM hold floor: host available RAM never
+  fell below 16.8 GB, max 6 slots busy, 0 failures.
+
+#### Yielding between items (#618)
+
+Previously, long-lived pool workers (garage pictures, `render_compare run`/`rescore`,
+`cockpit_survey`, `plates_survey`, `lamp_audit`, `decal_audit`, `memo`) held their slot and
+OS RAM for the whole step (up to ~33 min for full-roster garage pictures). Measured per-process
+spawn + import costs on Windows (2026-12-21, 16-thread host):
+
+| kind | spawn + import / init | notes |
+| --- | --- | --- |
+| bare `ProcessPoolExecutor` respawn | 0.166 s (first 0.147 s) | CPython 3.13 spawn |
+| garage pictures (`gui_assets._start_render_process`) | 0.385 s respawn (in-proc init 2.9 ms; `import gui_assets` 0.251 s; backdrop 512 KiB + template 128 KiB) | ~38% overhead if respawned every ~1 s picture |
+| `render_compare` / `cockpit_survey` / `plates_survey` / `memo` / `decal_audit` / `lamp_audit` | 0.169–0.384 s per fresh process | large relative overhead on sub-second items (`memo`, `rescore`, surveys) |
+
+Because unconditional `max_tasks_per_child=1` would add 17–38% overhead on fast items,
+`jobpool.executor` returns `jobpool.PoolExecutor`, which keeps workers persistent with **zero
+respawn overhead** whenever no hold blocks them:
+
+- **Fast check between items (`jobpool.should_yield`):** after each task, a worker checks
+  whether `holds/` contains any hold file (a single `os.scandir`, no lock). When holds exist,
+  it returns `True` only if an active VM RAM hold cannot pass `vm_gate` (`budget(..., vm_holds,
+  spare())["headroom"] < 0`) or active CPU holds put `capacity()` below busy slots.
+- **Process exit & RAM release:** when `should_yield()` is `True`, the worker releases its
+  slot and exits cleanly so Windows immediately reclaims its OS working set; remaining items
+  pause without spawning replacement workers until `_can_grant()` allows a slot (and never
+  spawn a replacement after the last task, preserving #619's clean shutdown).
+- **Per-item granularity:** `render_compare` (`run` and `rescore`) and `lamp_audit` submit
+  one car per task instead of one monolithic chunk per worker, `plates_survey` uses
+  `jobpool.executor` + `as_completed` instead of `mp_pool`, and `cockpit_survey` uses
+  `jobpool.executor` for multi-car `--jobs 1` runs as well. Garage pictures (`_Renders`),
+  `vanilla_backdrop_with_coverage`, `decal_audit`, and `builder_version.Memo.fill` (`memo`,
+  `chunksize=4`) already submit per-item / small-chunk tasks to `jobpool.executor`.
 
 #### Small PCs (#654)
 
