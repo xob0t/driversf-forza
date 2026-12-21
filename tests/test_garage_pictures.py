@@ -749,7 +749,9 @@ def test_vanilla_backdrop_cache_rejects_missing_gui_and_all_failed_fits():
             g._save_backdrop_cache(cdir, img0, cov0, meta)
             assert g._load_backdrop_cache(cdir, meta) is not None
             # Changing recovery constants invalidates cache metadata.
-            with mock.patch.object(g, "BACKDROP_GLYPH_PAD", (9, 9, 9, 9)):
+            with mock.patch.object(cr, "GARAGE_SHADOW", (-1, 1, 1, 50, 200)):
+                assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
+            with mock.patch.object(g, "DXT5_BLOCK", 8):
                 assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
             with mock.patch.object(g, "BACKDROP_FIT_RECALL", 0.5):
                 assert g._load_backdrop_cache(cdir, g._backdrop_cache_meta(fake_gui, fake_sp, fake_fonts)) is None
@@ -818,11 +820,55 @@ def test_match_one_glyph_locates_and_masks_shifted_glyph():
 
 
 def test_backdrop_has_no_synthetic_fog_or_text_blend_constants():
-    """Issue #552: synthetic fog and text-area blend constants are removed; PANEL matches vanilla alpha."""
-    assert not hasattr(g, "FOG_FROM")
-    assert not hasattr(g, "FOG_BLEND")
-    assert not hasattr(g, "BACKDROP_TEXT_AREA")
+    """Issue #552: synthetic fog/text-blend and heuristic pad/fallback constants are removed;
+    PANEL matches vanilla alpha."""
+    for removed in (
+        "FOG_FROM",
+        "FOG_BLEND",
+        "BACKDROP_TEXT_AREA",
+        "BACKDROP_SHADOW_PAD",
+        "BACKDROP_GLYPH_PAD",
+        "BACKDROP_BADGE_FALLBACK",
+        "BACKDROP_PLATE_FALLBACK",
+    ):
+        assert not hasattr(g, removed), removed
     assert g.PANEL == (1, 1, 470, 200)
+
+
+def test_backdrop_derived_dxt5_greyscale_shadow_and_glyph_helpers():
+    """Issue #552: DXT5 4x4 block snap, exact RGB565 greyscale invariant, GARAGE_SHADOW pad,
+    and dynamic matched glyph cell-origin union behave deterministically."""
+    # 1. _snap_dxt5_blocks snaps any touched pixel to its full aligned 4x4 block.
+    m = np.zeros((12, 16), bool)
+    m[5, 9] = True  # block (1, 2) -> rows 4..8, cols 8..12
+    snapped = g._snap_dxt5_blocks(m)
+    want = np.zeros((12, 16), bool)
+    want[4:8, 8:12] = True
+    np.testing.assert_array_equal(snapped, want)
+
+    # 2. _is_greyscale_rgb565 accepts all 256 RGB565-quantized grey levels and rejects colour leaks.
+    v = np.arange(256)
+    r5 = np.round(v * 31 / 255).astype(int)
+    g6 = np.round(v * 63 / 255).astype(int)
+    r8 = ((r5 << 3) | (r5 >> 2)).astype(np.uint8)
+    g8 = ((g6 << 2) | (g6 >> 4)).astype(np.uint8)
+    grey_line = np.stack([r8, g8, r8], axis=-1)[None, :, :]
+    assert g._is_greyscale_rgb565(grey_line).all()
+    samples = np.array([[[120, 22, 24], [80, 80, 88], [80, 89, 80], [80, 88, 80]]], dtype=np.uint8)
+    np.testing.assert_array_equal(g._is_greyscale_rgb565(samples), [[False, False, False, True]])
+
+    # 3. _backdrop_shadow_pad derives left/bottom support from GARAGE_SHADOW and keeps top/right tight.
+    left, top, right, bottom = g._backdrop_shadow_pad(int(cr.GARAGE_SHADOW[4]))
+    assert left == 13 and bottom == 16 and top == 2 and right == 2
+    s_left, _, _, s_bottom = g._backdrop_shadow_pad(int(cr.GARAGE_SHADOW[4]) // 2)
+    assert s_left < left and s_bottom < bottom
+
+    # 4. _glyph_cell_fallback aligns the union of matched CELL x CELL origins to DXT5 blocks inside PANEL.
+    fb = g._glyph_cell_fallback([(18, 42), (25, 50)], g.BADGE_CELL, (256, 512))
+    assert fb[40:152, 16:124].all()
+    assert not fb[:40].any() and not fb[:, :16].any()
+    fb_default = g._glyph_cell_fallback([], g.BADGE_CELL, (256, 512))
+    assert fb_default[52:148, 20:116].all()
 
 
 def test_render_car_loads_exterior_without_kind_1_interior():
