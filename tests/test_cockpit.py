@@ -3672,3 +3672,119 @@ def test_popup_panels_reads_only_popup_kind_from_upvh():
     assert all(abs(a - b) < 1e-6 for a, b in zip(p.pivot, (0.55, 0.65, 1.85), strict=True))
     assert p.track.kind == panel_animation.POPUP_HEADLAMP
     assert abs(p.track.pose(1.0)[1][0] - 0.9) < 1e-6
+
+
+def test_popup_swap_panels_reads_down_up_and_high_model_32():
+    """popup_swap_panels extracts paired DOWN (vmask != 0) and UP (vmask == 0) 0x4C53
+    records including model == 32 (hosts 146/175) and ignores 0x4C48 tracks."""
+    from dsfforza.formats import panel_animation
+
+    def _rec(idx, rec_type, slot, model, vmask, desc_first, desc_count, subtree):
+        raw = bytearray(upvh.RECORD_SIZE)
+        struct.pack_into("<I", raw, 0x00, idx + 1)
+        struct.pack_into("<H", raw, 0x08, rec_type)
+        struct.pack_into("<H", raw, 0x14, subtree)
+        struct.pack_into("<h", raw, 0x1C, -1)  # hinge-less POPUP_SWAP
+        raw[0x28] = desc_first
+        raw[0x29] = desc_count
+        struct.pack_into("<h", raw, 0x2A, model)
+        struct.pack_into("<H", raw, 0x32, vmask)
+        struct.pack_into("<h", raw, 0x34, slot)
+        return bytes(raw)
+
+    r0 = _rec(0, 1, 0, 0, 0xFFFF, 0xFF, 0, 3)
+    r1 = _rec(1, 1, 25, 31, 0xFFFF, 0, 1, 1)  # DOWN
+    r2 = _rec(2, 1, 26, 32, 0x0000, 1, 1, 1)  # UP (model 32 in upper 64-bit dword)
+    d0 = struct.pack("<5H6s", panel_animation.POPUP_SWAP, 0, 2, 2, 2, b"\x00" * 6)
+    d1 = struct.pack("<5H6s", panel_animation.POPUP_SWAP, 4, 2, 6, 2, b"\x00" * 6)
+    keys = b"".join(struct.pack("<4f", 0.0, 0.0, 0.0, 0.0 if i % 2 == 0 else 1.0 / 120.0) for i in range(8))
+    hdr = bytearray(upvh.HEADER_SIZE)
+    hdr[0:4] = b"AWHF"
+    struct.pack_into("<I", hdr, 0x0C, 26)
+    struct.pack_into("<I", hdr, 0x10, 3)
+    struct.pack_into("<H", hdr, 0x26, 8)
+    struct.pack_into("<H", hdr, 0x2E, 2)
+    blob = bytes(hdr) + r0 + r1 + r2 + d0 + d1 + keys
+
+    swap = cockpit.popup_swap_panels(blob)
+    assert swap is not None
+    assert (swap.down_slot, swap.down_model) == (25, 31)
+    assert (swap.up_slot, swap.up_model) == (26, 32)
+    assert swap.down_skin == bytes((25, 31, 0, 1))
+    assert swap.up_skin == bytes((26, 32, 0, 1))
+    assert cockpit.popup_panels(blob) == ()
+
+
+def test_swap_classifier_and_cull_swap_up_isolate_down_and_main_atlases():
+    """FM4 0x4C53 UP sections resolve against main-carbin atlases (MAIN_NODAMAGE /
+    MAIN_LIGHTS), never interior_LOD0; visibility culling excludes DOWN occluders so
+    raised pods stay visible while hidden covers behind the nose cull to 0."""
+    from dsfforza.convert.cockpit import interior as ci
+
+    cls = ci._swap_classifier(fm.classify_cockpit, {"headlightLup", "glassLHLup"}, lod0_atlases=True)
+    # Main-carbin UP sections route nodamage/lights to MAIN_NODAMAGE / MAIN_LIGHTS, chrome to CHROME.
+    assert cls("body", "headlightLup") == (fm.PAINT, ci.MAIN_NODAMAGE)
+    assert cls("black", "headlightLup") == (fm.TEXTURED, ci.MAIN_NODAMAGE)
+    assert cls("plastic2", "headlightLup") == (fm.TEXTURED, ci.MAIN_NODAMAGE)
+    assert cls("chrome", "headlightLup") == (fm.CHROME, ci.MAIN_NODAMAGE)
+    assert cls("head_light", "headlightLup") == (fm.TEXTURED, ci.MAIN_LIGHTS)
+    assert cls("detail_glass_clear", "glassLHLup") == (fm.TEXTURED, ci.MAIN_LIGHTS)
+    assert cls("glass", "headlightLup") == (fm.GLASS, ci.MAIN_LIGHTS)
+    # Cabin sections still route to interior_LOD0 untouched.
+    assert cls("plastic", "interior") == (fm.TEXTURED, fm.INTERIOR)
+    assert cls("plastic2", "hooda") == (fm.TEXTURED, fm.NODAMAGE)
+
+    def _v(p):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0))
+
+    # Bonnet at y = 0.0, z in [-2.5, -0.5]
+    hood = carbin.Section(
+        "hooda",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=[
+            _v((-1.0, 0.0, -0.5)),
+            _v((1.0, 0.0, -0.5)),
+            _v((1.0, 0.0, -2.5)),
+            _v((-1.0, 0.0, -2.5)),
+        ],
+        subsections=[carbin.SubSection("body", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    # Giant DOWN blocker in shell sitting right in front of the eye — MUST be excluded when culling UP!
+    down_shell = carbin.Section(
+        "headlightLdown",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[
+            _v((-2.0, -1.0, -0.3)),
+            _v((2.0, -1.0, -0.3)),
+            _v((2.0, 2.0, -0.3)),
+            _v((-2.0, 2.0, -0.3)),
+        ],
+        subsections=[carbin.SubSection("body", 5, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    # Raised pod above bonnet at y = 0.25..0.45, z = -1.8 -> visible.
+    up_vis = carbin.Section(
+        "headlightLup",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=[_v((-0.3, 0.25, -1.8)), _v((0.3, 0.25, -1.8)), _v((0.0, 0.45, -1.8))],
+        subsections=[carbin.SubSection("head_light", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    # Hidden grille cover tucked below bonnet at y = -0.3..-0.1 -> culled to 0.
+    up_hid = carbin.Section(
+        "headlightRup",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=[_v((-0.3, -0.3, -1.8)), _v((0.3, -0.3, -1.8)), _v((0.0, -0.1, -1.8))],
+        subsections=[carbin.SubSection("matte_colors", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    eyes = [(0.0, 0.4, 0.0)]
+    kept = ci._cull_swap_up([up_vis, up_hid], [hood], [down_shell], 5, frozenset({"headlightLdown"}), eyes, 128)
+    assert [s.name for s in kept] == ["headlightLup"]
+    assert ci._sections_need_family(kept, {"headlightLup"}, cls, ci.MAIN_LIGHTS) is True
+    assert ci._sections_need_family(kept, {"headlightLup"}, cls, ci.MAIN_NODAMAGE) is False

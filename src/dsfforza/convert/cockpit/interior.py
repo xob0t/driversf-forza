@@ -27,6 +27,7 @@ from dsfforza.convert.cockpit.geometry import (
     flat_colour,
     parked_needle,
     parse_shader_colours,
+    promote_lod,
     rotate_about,
 )
 from dsfforza.convert.cockpit.visibility import (
@@ -580,6 +581,131 @@ def _resolve_popup_panels(car, cf: CockpitFit, place) -> dict[str, PopupPanel]:
     return resolved
 
 
+# Main-carbin (`lod0=False`) virtual families for FM4 0x4C53 pop-up swap sections pulled
+# from <car>.carbin into kind 1: their UVs belong to nodamage.xds / Lights.xds, whose atlas
+# packing differs from nodamage_LOD0.xds / lights_LOD0.xds (e.g. ACU_NSX_97, FER_355Berlinetta_94,
+# POR_914_70). MAIN_NODAMAGE uses SCALED_SEP so fm.base_family(MAIN_NODAMAGE) == fm.NODAMAGE
+# (paint-through and gloss), and MAIN_LIGHTS reuses fm.LIGHTS_RAW (PWL-to-sRGB LUT, disjoint
+# from cockpit-carbin lights_LOD0).
+MAIN_NODAMAGE = f"{fm.NODAMAGE}{fm.SCALED_SEP}main"
+MAIN_LIGHTS = fm.LIGHTS_RAW
+
+
+class _CockpitAtlasCache(fm.AtlasCache):
+    """AtlasCache serving LOD-0 atlases for cockpit-carbin sections and main-carbin
+    (`lod0=False`) nodamage/Lights atlases for promoted FM4 0x4C53 pop-up sections."""
+
+    def __init__(self, car_dir, *, lod0: bool = True, read_only: bool = True):
+        super().__init__(car_dir, lod0=lod0, read_only=read_only)
+        self._main = fm.AtlasCache(car_dir, lod0=False, read_only=read_only) if lod0 else None
+
+    def get(self, family: str):
+        if self._main is not None:
+            if family == MAIN_NODAMAGE:
+                return self._main.get(fm.NODAMAGE)
+            if family == MAIN_LIGHTS:
+                return self._main.get(fm.LIGHTS)
+        return super().get(family)
+
+
+def _resolve_popup_swap(car, cf: CockpitFit) -> tuple[tuple[str, ...], tuple[str, ...], list[carbin.Section]]:
+    """Pair FM4 0x4C53 DOWN/UP section names and promote LOD-1 UP sections from raw
+    `car.sections` for kind-1 cockpit rendering. Returns (down_names, up_names, up_sections)."""
+    swap = cf.popup_swap
+    if swap is None:
+        return (), (), []
+    if swap.down_sections and swap.up_sections:
+        down_names, up_names = swap.down_sections, swap.up_sections
+    else:
+        from dsfforza.convert import active_aero
+
+        down_names, up_names = active_aero.popup_swap_pairs(
+            getattr(car, "sections", car.body), car.body, getattr(car, "folder", None)
+        )
+    if not down_names or not up_names:
+        return (), (), []
+    by_name = {s.name: s for s in getattr(car, "sections", car.body)}
+    up_sections: list[carbin.Section] = []
+    for name in up_names:
+        if name in cf.static:
+            continue
+        sec = by_name.get(name)
+        if sec is None:
+            continue
+        promoted = promote_lod(sec, 1) or promote_lod(sec)
+        if promoted is not None:
+            up_sections.append(promoted)
+    return down_names, up_names, up_sections
+
+
+def _cull_swap_up(
+    swap_up_sections: list[carbin.Section],
+    uncropped_sections: list[carbin.Section],
+    shell: list[carbin.Section],
+    shell_lod: int,
+    swap_down_set: frozenset[str],
+    eyes: list[tuple],
+    resolution: int,
+) -> list[carbin.Section]:
+    """Visibility-cull FM4 0x4C53 UP sections against stationary cockpit + shell occluders
+    with DOWN sections excluded, so raised pods are never occluded by stowed lids and never
+    occlude stationary cockpit geometry at rest."""
+    from dsfforza.convert.cockpit.visibility import visible_triangles
+
+    if not swap_up_sections:
+        return []
+    shell_occ = [
+        p
+        for s in shell
+        if s.name not in swap_down_set and (p := promote_lod(s, shell_lod) or promote_lod(s)) is not None
+    ]
+    occluders = [*uncropped_sections, *shell_occ]
+    base = len(occluders)
+    vis = visible_triangles([*occluders, *swap_up_sections], eyes, resolution)
+    kept = {(si - base, ui): tris for (si, ui), tris in vis.items() if si >= base}
+    culled = cull_sections(swap_up_sections, kept)
+    return [s for s in culled if any(sub.lod == 0 and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
+
+
+def _swap_classifier(base_classifier, swap_up_names: set[str], *, lod0_atlases: bool):
+    """Wrap `base_classifier` so promoted main-carbin FM4 UP sections resolve with main
+    exterior techniques and sample main-carbin (`lod0=False`) nodamage/Lights atlases."""
+    if not swap_up_names:
+        return base_classifier
+
+    def classify_with_swap(name: str, section: str | None = None):
+        if section in swap_up_names:
+            role, family = fm.classify(name)
+            if role == fm.TRIM and family is not None:
+                role = fm.TEXTURED
+            if lod0_atlases:
+                if family == fm.NODAMAGE:
+                    family = MAIN_NODAMAGE
+                elif family == fm.LIGHTS:
+                    family = MAIN_LIGHTS
+            return role, family
+        if getattr(base_classifier, "section_aware", False):
+            return base_classifier(name, section)
+        return base_classifier(name)
+
+    classify_with_swap.section_aware = True
+    return classify_with_swap
+
+
+def _sections_need_family(sections, target_names: set[str], classifier, family: str) -> bool:
+    """True when any kept section in `target_names` packs a textured/swatch subsection on `family`."""
+    for s in sections:
+        if s.name not in target_names:
+            continue
+        for sub in s.subsections:
+            if sub.lod != 0 or not sub.triangles() or FORCE_FLAT.match(sub.material):
+                continue
+            m = fm.resolve(s, sub, classifier)
+            if m.role == fm.TEXTURED and m.family == family and m.kind in ("textured", "swatch"):
+                return True
+    return False
+
+
 def _sections_need_lights(sections, popup_names: set[str], classifier) -> bool:
     """True when any kept animated pop-up section draws a non-glass lights_LOD0 subsection."""
     for s in sections:
@@ -592,6 +718,57 @@ def _sections_need_lights(sections, popup_names: set[str], classifier) -> bool:
             if m.role not in (fm.SKIP, fm.GLASS, fm.PAINT) and m.family == fm.LIGHTS:
                 return True
     return False
+
+
+def _merge_swap_up_sky(cur_sky: dict, current: list, swap_up_names: set[str], swap_up_occluders: tuple) -> None:
+    """Bake vertex sky AO for FM4 0x4C53 UP sections without stowed DOWN lids occluding them."""
+    from dsfforza.convert import forza2dsf
+
+    swap_secs = [s for s in current if s.name in swap_up_names and s.lod0_vertices]
+    if not swap_secs:
+        return
+    cur_sky.update(forza2dsf.body_skies(swap_secs, 0, occluders=swap_up_occluders))
+
+
+def _shell_plan(car, cf: CockpitFit, opts: CockpitOptions, log) -> tuple[list, list[int], set[int], int]:
+    """Select main-carbin outer shell sections and finest needed shell LOD."""
+    shell = []
+    if opts.shell:
+        skip = (
+            {n.lower() for n in cf.static}
+            | {n.lower() for n in cf.shell_skip}
+            | {p.name.lower() for poses in cf.needles.values() for p in poses.values()}
+        )
+        shell = [s for s in car.body if s.name.lower() not in skip and not SHELL_SKIP.match(s.name)]
+    shell_lods = sorted({sub.lod for s in shell for sub in s.subsections if sub.lod > 0})
+    shell_ids = {id(s) for s in shell}
+    shell_lod = opts.shell_lod
+    while shell and shell_lod > 1:
+        closed = shell_closes(shell, max((l for l in shell_lods if l <= shell_lod), default=shell_lod), cf)
+        if not closed:
+            break
+        log(f"cockpit shell: LOD {shell_lod} closes the {closed}; trying LOD {shell_lod - 1}")
+        shell_lod -= 1
+    return shell, shell_lods, shell_ids, shell_lod
+
+
+def _popup_swap_report(cf: CockpitFit, current: list, swap_down_names: tuple[str, ...], kept_swap_up: set[str]) -> dict:
+    """Summary of FM4 0x4C53 swap bindings and kept kind-1 UP triangle counts."""
+    swap = cf.popup_swap
+    if swap is None or not swap_down_names:
+        return {}
+    return {
+        "down_slot": swap.down_slot,
+        "down_model": swap.down_model,
+        "up_slot": swap.up_slot,
+        "up_model": swap.up_model,
+        "down_sections": list(swap_down_names),
+        "up_sections": {
+            s.name: sum(len(sub.triangles()) for sub in s.subsections if sub.lod == 0)
+            for s in current
+            if s.name in kept_swap_up
+        },
+    }
 
 
 def _merge_popup_open_sky(cur_sky: dict, current: list, open_mats: dict, open_occluders: tuple) -> None:
@@ -672,6 +849,8 @@ def convert_interior(
     replaced_displays = getattr(cf.digital_plan, "replaced_subsections", None)
     popup_map = _resolve_popup_panels(car, cf, place)
     popup_names = set(popup_map)
+    swap_down_names, _swap_up_names, swap_up_raw = _resolve_popup_swap(car, cf)
+    swap_down_set = frozenset(swap_down_names)
     static = _restore_unrendered_displays(
         {
             n: s
@@ -693,6 +872,7 @@ def convert_interior(
     uncropped_sections = [static[n] for n in names]
     sections = list(uncropped_sections)
     popup_open_mats = {n: popup_forza_matrix(p, place, 1.0) for n, p in popup_map.items()}
+    shell, shell_lods, shell_ids, shell_lod = _shell_plan(car, cf, opts, log)
     culled_report = None
     if opts.cull:
         # From the head camera (cf.camera if overridden, else cf.eye) and a
@@ -703,13 +883,23 @@ def convert_interior(
         popup_poses = {
             n: tuple(popup_forza_matrix(p, place, f) for f in POPUP_CULL_FRACS) for n, p in popup_map.items()
         }
-        before = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
+        before = sum(
+            len(carbin.sub_tri_array(sub)) for s in (*sections, *swap_up_raw) for sub in s.subsections if sub.lod == 0
+        )
         sections = cull_sections(
             sections, visible_triangles_animated(sections, eyes, opts.cull_resolution, popup_poses)
         )
+        culled_up = _cull_swap_up(
+            swap_up_raw, uncropped_sections, shell, shell_lod, swap_down_set, eyes, opts.cull_resolution
+        )
+        sections.extend(culled_up)
         after = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         culled_report = {"triangles_before": before, "triangles_after": after}
         log(f"cockpit visibility: {after} of {before} triangles seen from the head")
+    else:
+        culled_up = list(swap_up_raw)
+        sections.extend(culled_up)
+    kept_swap_up = {s.name for s in culled_up}
 
     chase_whole: list = []  # the whole cabin; ring/rear cullings run lazily only if the exterior overflows
     if chase is not None:
@@ -722,7 +912,7 @@ def convert_interior(
             f"(the LOD-1 cabin had {r['lod1_cabin_triangles']})"
         )
 
-    atlases = fm.AtlasCache(car.folder, lod0=cf.lod0_atlases, read_only=True)
+    atlases = _CockpitAtlasCache(car.folder, lod0=cf.lod0_atlases, read_only=True)
     needle_colours = {
         ("needle",) + c: c
         for g in animated.values()
@@ -730,28 +920,33 @@ def convert_interior(
         for c in [_needle_colour(atlases, g.rest, sub)]
     }
     needle_colours[("display",) + DISPLAY_COLOUR] = DISPLAY_COLOUR
-    classifier = fm.classify_cockpit
+    base_classifier = fm.classify_cockpit
     if not cf.lod0_atlases:
         # Main-carbin techniques, not the cockpit_ variants: no section rule.
-        def classifier(name):
+        def base_classifier(name):
             role, family = fm.classify_cockpit(name)
             return role, fm.NODAMAGE if family == fm.INTERIOR else family
 
+    classifier = _swap_classifier(base_classifier, kept_swap_up, lod0_atlases=cf.lod0_atlases)
     need_lights = opts.headlights or _sections_need_lights(sections, popup_names, classifier)
-    families = ((fm.NODAMAGE, fm.INTERIOR) if cf.lod0_atlases else (fm.NODAMAGE,)) + (
-        (fm.LIGHTS,) if need_lights else ()
+    need_main_nd = cf.lod0_atlases and _sections_need_family(sections, kept_swap_up, classifier, MAIN_NODAMAGE)
+    need_main_lt = (
+        _sections_need_family(sections, kept_swap_up, classifier, MAIN_LIGHTS if cf.lod0_atlases else fm.LIGHTS)
+        if kept_swap_up
+        else False
     )
+    families = (
+        ((fm.NODAMAGE, fm.INTERIOR) if cf.lod0_atlases else (fm.NODAMAGE,))
+        + ((fm.LIGHTS,) if need_lights or (not cf.lod0_atlases and need_main_lt) else ())
+        + ((MAIN_NODAMAGE,) if need_main_nd else ())
+        + ((MAIN_LIGHTS,) if cf.lod0_atlases and need_main_lt else ())
+    )
+    atlas_weights = dict(opts.atlas_weights)
+    if need_main_nd:
+        atlas_weights[MAIN_NODAMAGE] = atlas_weights.get(fm.NODAMAGE, 1.0)
+    if cf.lod0_atlases and need_main_lt:
+        atlas_weights[MAIN_LIGHTS] = atlas_weights.get(fm.LIGHTS, 1.0)
 
-    shell = []
-    if opts.shell:
-        skip = (
-            {n.lower() for n in cf.static}
-            | {n.lower() for n in cf.shell_skip}
-            | {p.name.lower() for poses in cf.needles.values() for p in poses.values()}
-        )
-        shell = [s for s in car.body if s.name.lower() not in skip and not SHELL_SKIP.match(s.name)]
-    shell_lods = sorted({sub.lod for s in shell for sub in s.subsections if sub.lod > 0})
-    shell_ids = {id(s) for s in shell}
     from dsfforza.convert.cockpit.chase import LOD1_CABIN
 
     # Complete uncropped car occluders (exterior body minus coarse LOD-1 cabin & wheels,
@@ -760,6 +955,21 @@ def convert_interior(
     cockpit_occluders = (
         *(s for s in car.body if s.name.lower() not in LOD1_CABIN and not s.name.lower().startswith(("wheel", "blur"))),
         *uncropped_sections,
+    )
+    swap_up_occluders = (
+        (
+            *(
+                s
+                for s in car.body
+                if s.name.lower() not in LOD1_CABIN
+                and not s.name.lower().startswith(("wheel", "blur"))
+                and s.name not in swap_down_set
+            ),
+            *uncropped_sections,
+            *swap_up_raw,
+        )
+        if kept_swap_up
+        else ()
     )
     popup_open_occluders = (
         (
@@ -779,6 +989,13 @@ def convert_interior(
         else ()
     )
     popup_skin = {n: p.skin for n, p in popup_map.items()}
+    if cf.popup_swap is not None:
+        for n in kept_swap_up:
+            popup_skin[n] = cf.popup_swap.up_skin
+    shell_skin = {
+        **(glass_skin or {}),
+        **(dict.fromkeys(swap_down_names, cf.popup_swap.down_skin) if cf.popup_swap else {}),
+    }
 
     def outside(section) -> bool:
         """The parts of the car's outside the interior entry draws: the cockpit carbin's
@@ -795,14 +1012,6 @@ def convert_interior(
     # archive): each converted window takes the set of the one it matches best
     # (glass.InteriorGlass, glass.donor_library, #459).
     host_glass = glass.donor_library(stream)
-    shell_lod = opts.shell_lod
-    # Step to finer shell LODs while the shell closes the windscreen or the cockpit.
-    while shell and shell_lod > 1:
-        closed = shell_closes(shell, max((l for l in shell_lods if l <= shell_lod), default=shell_lod), cf)
-        if not closed:
-            break
-        log(f"cockpit shell: LOD {shell_lod} closes the {closed}; trying LOD {shell_lod - 1}")
-        shell_lod -= 1
     ladder = [(cell, shell_lod) for cell in ([opts.decimate] if opts.decimate else DECIMATE_LADDER)]
     if shell_lods and max(shell_lods) > shell_lod and not shell_closes(shell, max(shell_lods), cf):
         ladder.append((ladder[-1][0], max(shell_lods)))
@@ -878,7 +1087,7 @@ def convert_interior(
             lod0=cf.lod0_atlases,
             classifier=classifier,
             families=families,
-            weights=dict(opts.atlas_weights),
+            weights=dict(atlas_weights),
             fourcc=opts.atlas_format.encode(),
             # TODO(fit, #507): single global backing colour for alpha-tested cabin labels
             # in Texturing (varies per surface across the cabin; needs per-region backing).
@@ -927,7 +1136,7 @@ def convert_interior(
                 shared=shared_cur,
                 glass_links=glass_links,
                 glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
-                skin=glass_skin,
+                skin=shell_skin,
                 host_glass=host_left,
                 sky_map=shell_sky,
             )
@@ -1057,7 +1266,8 @@ def convert_interior(
         # Each vanilla window to one converted window, cockpit sections first; side glass
         # behind the driver's eye takes none (glass.InteriorGlass._kind).
         host_left = host_glass.fresh(place.point(cf.eye)[2])
-        sky_groups = [(current, 0)]
+        stationary_cur = [s for s in current if s.name not in kept_swap_up] if kept_swap_up else current
+        sky_groups = [(stationary_cur, 0)]
         if shell:
             sky_groups.append((shell, lod))
         if chase is not None and chase_current:
@@ -1066,6 +1276,8 @@ def convert_interior(
         cur_sky = skies_all[0]
         if popup_open_mats:
             _merge_popup_open_sky(cur_sky, current, popup_open_mats, popup_open_occluders)
+        if kept_swap_up:
+            _merge_swap_up_sky(cur_sky, current, kept_swap_up, swap_up_occluders)
         shell_sky = skies_all[1] if shell else {}
         chase_sky = skies_all[-1] if (chase is not None and chase_current) else None
         builder, size, read_size, over, digital_report, binding, needle_subs = build_pass(
@@ -1134,6 +1346,7 @@ def convert_interior(
         for s in current
         if s.name in popup_map
     }
+    swap_report = _popup_swap_report(cf, current, swap_down_names, kept_swap_up)
     return {
         "glass_windows": glass_windows,
         "submodels": len(builder.subs),
@@ -1148,6 +1361,7 @@ def convert_interior(
         **({"no_host_gauge": cf.unturned} if cf.unturned else {}),
         **({"digital_displays": digital_report} if digital_report else {}),
         **({"popup_lamps": popup_report} if popup_report else {}),
+        **({"popup_swap": swap_report} if swap_report else {}),
         "atlas": t.summary(),
         **({"gloss": {k: sum(v.values()) for k, v in t.gloss_report.items()}} if t.gloss_materials else {}),
         "chrome_triangles": sum(

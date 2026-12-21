@@ -1464,7 +1464,10 @@ def _build_scene(
                 fibre = [] if materials[m].weave is not None else None
                 pos, nrm, uvs, ao = _submodel_triangles(mesh, sub, cache, fibre=fibre)
                 s9 = _submodel_s9(mesh, sub, cache) if (physical or hidden_models) else None
-                if hidden_models and s9 is not None and not wheel and kind != 1:
+                # Driver.exe 008A456B / 008A3D6E zeroes g_PanelTransforms[slot] for every
+                # vmask==0 model and uploads that exact table to kind 0, kind 1 (0x40), and
+                # kind 2 draws (008AA570 / 008A8180), so hidden models stay hidden at rest in kind 1 too.
+                if hidden_models and s9 is not None and not wheel:
                     keep = ~np.isin(s9[:, 0, 1], list(hidden_models))
                     if not keep.any():
                         continue
