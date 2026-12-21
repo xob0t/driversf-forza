@@ -840,6 +840,7 @@ def cull_sections(sections: list[carbin.Section], kept: dict[tuple[int, int], se
     out = []
     for si, s in enumerate(sections):
         s2 = copy.copy(s)
+        s2._source_section = getattr(s, "_source_section", s)
         subs = []
         for ui, sub in enumerate(s.subsections):
             if sub.lod != 0:
@@ -850,6 +851,7 @@ def cull_sections(sections: list[carbin.Section], kept: dict[tuple[int, int], se
             if not tris:
                 continue
             sub2 = copy.copy(sub)
+            sub2._source_sub = getattr(sub, "_source_sub", sub)
             sub2.index_type = 4
             sub2.indices = [i for t in tris for i in t]
             subs.append(sub2)
