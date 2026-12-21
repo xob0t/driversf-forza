@@ -1,7 +1,8 @@
-"""Compare bound speed panels in batch work chunks with original indexed GR2 poses."""
+"""Compare bound active-aero panels in batch work chunks with original indexed GR2 poses."""
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -41,17 +42,32 @@ def _points(draws, sections, name):
     return mesh, np.vstack(points), {d.lod: d.triangles for d in selected}
 
 
+def _rotation_matrix(rv: tuple[float, float, float]) -> np.ndarray:
+    """Exact 3D Rodrigues rotation matrix matching Driver.exe 00514150."""
+    angle = math.hypot(*rv)
+    if angle == 0.0:
+        return np.eye(3)
+    ux, uy, uz = (c / angle for c in rv)
+    s = math.sin(angle * 0.5)
+    c = math.cos(angle * 0.5)
+    x, y, z = ux * s, uy * s, uz * s
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * c), 2 * (x * z + y * c)],
+            [2 * (x * y + z * c), 1 - 2 * (x * x + z * z), 2 * (y * z - x * c)],
+            [2 * (x * z - y * c), 2 * (y * z + x * c), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
 def _compare(track, pivot, place, points, matrices):
     """Sample tick and midpoint separately. Include native rotation suppression."""
     relative = place.points_array(points) - pivot
     errors = []
     for phase, matrix in matrices:
         expected = place.points_array(points @ matrix[:3, :3].T + matrix[:3, 3])
-        displacement, (pitch, y, z) = track.pose(phase * track.translation[-1].time)
-        if y or z:
-            raise ValueError("expected transverse hinge")
-        c, s = np.cos(pitch), np.sin(pitch)
-        rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+        displacement, rv = track.pose(phase * track.translation[-1].time)
+        rotation = _rotation_matrix(rv)
         actual = relative @ rotation.T + pivot + displacement
         errors.append(float(np.linalg.norm(expected - actual, axis=1).max() * 1000))
     return {"tick_mm": max(errors[::2]), "half_tick_mm": max(errors[1::2]), "deployed_mm": errors[-1]}
@@ -84,11 +100,17 @@ def _verify_plan(stream, row, source, sections, place, animation):
     data = chnk.leaf_bytes(stream, chnk.child(chnk.child(donor, "NONR"), "UPVH"))
     groups = active_aero.groups(source, sections, place, data)
     original = panel_animation.read(data)
-    tracks = original.tracks + tuple(group.tracks[0] for group in groups)
+    tracks = original.tracks + tuple(t for group in groups for t in group.tracks)
     encoded = panel_animation.write(data, panel_animation.Animation(tracks, {}))
-    if animation.tracks != panel_animation.read(encoded).tracks or len(animation.bindings) != len(groups):
-        raise ValueError("serialized tracks or binding count differ from plan")
-    return {group.sections[0]: (i, group.pivot) for i, group in enumerate(groups, len(original.tracks))}
+    if animation.tracks != panel_animation.read(encoded).tracks:
+        raise ValueError("serialized tracks differ from plan")
+    plan = {}
+    cursor = len(original.tracks)
+    for group in groups:
+        span = range(cursor, cursor + len(group.tracks))
+        cursor += len(group.tracks)
+        plan[group.sections[0]] = (span, group.pivot)
+    return plan
 
 
 def _ownership(merged, chase, group, lods, triangles):
@@ -111,8 +133,9 @@ def _ownership(merged, chase, group, lods, triangles):
 
 def panels(path, row, vanilla):
     source, sections = _original(row)
-    clip = active_aero.opening(source)
-    model = source.models[clip.root]
+    stage_by_kind = {stage.kind: stage for stage in active_aero.stages(source)}
+    root = next(iter(stage_by_kind.values())).clip.root
+    model = source.models[root]
     draws = forza_animation.draws(model, sections)
     place = Placement(row["placement"]["dy"], row["placement"]["dz"])
     with path.open("rb") as stream:
@@ -129,11 +152,10 @@ def panels(path, row, vanilla):
     for group in groups:
         (name,) = group["sections"]
         (record,) = [r for r in hierarchy.records if r.type == 1 and [r.slot, r.model] == group["pair"]]
-        (index,) = animation.bindings[record.index]
-        track = animation.tracks[index]
-        expected_index, origin = plan.pop(name)
-        if record.hinge < 0 or index != expected_index:
-            raise ValueError(f"{name}: speed track without hinge or wrong binding")
+        bound = animation.bindings[record.index]
+        expected_span, origin = plan.pop(name)
+        if record.hinge < 0 or bound != expected_span:
+            raise ValueError(f"{name}: panel track without hinge or wrong binding")
         pivot = np.array(hierarchy.vec4s("hinges")[record.hinge][:3])
         # The manifest rounds dy and dz to four decimals. Allow half a
         # decimal step plus float32 packing error at the stored coordinate.
@@ -141,9 +163,22 @@ def panels(path, row, vanilla):
         if np.any(np.abs(pivot - origin) > tolerance):
             raise ValueError(f"{name}: pivot differs from placed source")
         mesh, points, triangles = _points(draws, sections, name)
-        duration = track.translation[-1].time
-        phases = np.linspace(0, 1, 2 * (len(track.translation) - 1) + 1)
-        matrices = ((p, source.sample(clip, p)[mesh]) for p in phases)
+        track_reports = []
+        for idx in bound:
+            track = animation.tracks[idx]
+            clip = stage_by_kind[track.kind].clip
+            duration = track.translation[-1].time
+            phases = np.linspace(0, 1, 2 * (len(track.translation) - 1) + 1)
+            matrices = ((p, source.sample(clip, p)[mesh]) for p in phases)
+            track_reports.append(
+                {
+                    "kind": track.kind,
+                    "seconds": duration,
+                    "keys": len(track.translation),
+                    "poses": [track.pose(t * duration) for t in (0, 0.25, 0.5, 0.75, 1)],
+                    **_compare(track, pivot, place, points, matrices),
+                }
+            )
         yield {
             "section": name,
             "triangles": triangles,
@@ -153,10 +188,7 @@ def panels(path, row, vanilla):
             "record": record.index,
             "hinge": record.hinge,
             "pivot": pivot.tolist(),
-            "seconds": duration,
-            "keys": len(track.translation),
-            "poses": [track.pose(t * duration) for t in (0, 0.25, 0.5, 0.75, 1)],
-            **_compare(track, pivot, place, points, matrices),
+            "tracks": track_reports,
         }
 
 
