@@ -51,7 +51,7 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   segments (#188). No virtual dials are generated where no Forza needle or scene
   drives a readout (removed 2026-11-19). Steering-wheel-only displays move live
   onto a virtual pod on the dash or open-cockpit cowl, clear of DSF's HUD (#147).
-  Open: #172 (stray hundreds digit), #195 (1-pixel specks).
+  Open: #195 (1-pixel specks).
 - **Head camera:** VO3D `p430..435` from Forza's `CarPartPositions[PartId=9]`
   anchor + `CameraOverrides` (falling back to `CameraSettings.ini`'s
   `(0, 0.21, -0.51)` when all seven cockpit override fields are zero), with
@@ -908,8 +908,74 @@ off-wheel LOD-0 `digital_gauge` (`DisplayPatch` barycentric UV0 -> 3D) into one
 | Lit pixels omitted | 0 | 2.0% (sub-pixel lines) |
 
 Confirmed-runtime on S2000 (107 mph frame-to-frame delta 5.78 -> 3.50), Devon
-GTX and R8 LMS. Open: **#172** (transient stray `1` in hundreds place and
-doubled gear glyph immediately after probe speed hold).
+GTX and R8 LMS.
+
+- **Transient hundreds digit & doubled gear check (#172, confirmed-static;
+  confirmed-runtime — no defect on current `master`):**
+  Static RE of `Driver.exe` 1.04 rules out any engine speed-source mismatch,
+  digit-math rounding bug, temporal snapshot interpolation, or post-process
+  frame-accumulation ghosting:
+  - **Same speed source as HUD:** Both `FUN_00891670` case `1` (`0x008917C7`,
+    digital speedometer) and the HUD speedometer (`0x006C5A80`, vtable
+    `0x00E189F8`, `0x006C5AD3`) call the same `0x008D6A70` (`GetDisplayedSpeed`),
+    which reads the cached rigid-body `|velocity|` (`0x008D5030` -> `0x008D4470`)
+    and applies `0x008994F0` (`InflateSpeed`: identity for `v <= 22.0 m/s` =
+    `49.2 mph`; `v * min(1.3, 1 + ((v - 22.0) * 0.00995)^1.7)` above). The
+    digital dash never reads wheel angular velocity or a separate drivetrain
+    speed. Lua `gameVehicle.speed = v` (`0x00650900`) scales forward row
+    `matrix[2]` by `v` and writes the physics velocity and cache directly
+    (`0x008D69D0 -> 0x008D49F0 -> 0x008DC1B0`).
+  - **Exact digit & gear maths (`FUN_00891670`, `0x008917A1..0x008918E0`):**
+    Clamps `|v| * 2.23704` (`DAT_00DE2EB4`) to `[p606, p605]` (`[0, 255]` on
+    both `PAN_51_Esperante_05` and `ACU_66_ARX01b_08`), then loops `esi = 3..0`
+    computing `digit = fmod((int)(mph / 10^esi), 10.0)` (`0x00891590`,
+    `0x00C28630` `_ftol2_sse` truncating toward zero, `0x00C28F2A` `_CIfmod`)
+    multiplied by `DAT_00E39EDC` (`23/256`), setting `offset_add = 23/256` only
+    after the first nonzero digit. For every `0 <= mph < 100.0f`, both
+    `int(mph / 1000)` and `int(mph / 100)` are `0`, so `g_fDigiData[1][2]`
+    (hundreds) is strictly `0.0f` (blank cell 0). Case `5` (`0x00891896`, gear)
+    converts integer `[drivetrain + 0x98]` (`0x008AD620`) via `cvtsi2ss` ×
+    `DAT_00DDEABC` (`1/7`).
+  - **Verbatim upload & shaders:** `FUN_0087A8E0` (`0x0087AA49..0x0087AA86`)
+    copies all 28 `g_fDigiData` floats verbatim (`rep movsd`) into render
+    snapshot `+0x110`, and `FUN_008A4660` (`0x008A48BC`) / `FUN_008A4970`
+    (`0x008A4BBB`) upload `+0x110` directly to `g_fDigiData` (`0x00F40104`,
+    hash `0xFFD93511`) with no temporal interpolation. `GPCH 163` (Volt),
+    `FORZA_Dashboard.fxb`, and `FORZA_Dashboard2K.fxb` all compute
+    `a0.x = floor((id - 1) * 4 + comp)` and add `g_fDigiData[a0.x]` directly
+    to `v`. In every converted single-mip (`mipMapCount = 1`) DXT5 strip,
+    cell 0 (blank) and cell 2 (`1`) are separated by cell 1 (`0`, 46 texels at
+    512 / 184 texels at 2K), with `CELL_MARGIN = 2` repeated edges and 4×4
+    cell-clamped quadrature in `FORZA_Dashboard2K`, so UV/bilinear filtering
+    cannot leak `1` into a blank cell. `media/SfxMisc.fchunk`
+    `PixelMotionblur/PPPixelShader.hlsl` (`ps DFC4F775`) is a plain 1-tap
+    `texld` + HDR clamp with no temporal frame-accumulation ghosting.
+  - **Confirmed-runtime (current `master`, 1600×900, `-Ui`,
+    `-ProbeIds '225,1,2,250'`):** Tested `PAN_51_Esperante_05` (ID 1, Volt
+    shader), `ACU_66_ARX01b_08` (ID 2, `FORZA_Dashboard*`), and vanilla
+    digital-dash controls `225` (McLaren MP4-12C) and `250` (Chevrolet Volt) in
+    three headless VM runs: `vm2-20261221-082202` (2K `--vehicle-buffer --damage`,
+    `-HoldMph '40,100'`, `-ShotSeconds 2 -BurstShots 3`), `vm1-20261221-083852`
+    (512 stock `--damage`, `-HoldMph '40,100,40'`, `-ShotSeconds 1 -BurstShots 3`),
+    and `vm1-20261221-084133` (2K `--vehicle-buffer --damage`, same flags).
+    Frame-by-frame `FUN_00891670` telemetry logged via a temporary hook in
+    `mod_dash.cpp` during `083852` (`f=1..2072`) and `084133` (`f=1..1838`)
+    recorded **0 anomalies** (`d[6] != 0` with `mph < 100`: `0`), **0 speed
+    spikes above `40.000 mph`** during any `40 mph` hold (both `0 -> 40` and
+    `100 -> 40` snap cleanly in one frame to `40.000 mph` with `d[6] = 0.0000`
+    and integer gear), and `d[6] = 0.1797` (`2 × 23/256`) only at the
+    `100 mph` hold (`107.982 mph` inflated). Across all captured cockpit frames
+    — including exact `cockpit t2` (`0 -> 40`) on Panoz (`084133` `observe-14`
+    burst: `40`/`39`/`39`), ARX-01b (`084133` `observe-23` burst: `39`/`39`/`39`),
+    and Volt `250` (`084133` `observe-32` burst: `39`/`40`/`39`), plus `100 -> 40`
+    (`observe-17`, `observe-26`, `observe-35`) and 512 ARX-01b (`083852`
+    `observe-24`, `observe-27`) — **0 stray `1`s and 0 doubled gears** appeared.
+    The benign 1-mph `39`/`40` difference between dash and HUD occurs identically
+    on vanilla `225` and `250` from integer truncation around `40.000 mph`
+    (`2.23704` vs `2.23694`). The original 2026-10-28 PR #171 (`af1c1ef2`)
+    sightings predate coplanar partitioning (#195), derived sRGB/font/track
+    rendering (#506), 2K filtered dashboards (#850/#851), and `ported.lua` HUD
+    registration (#184) and do not reproduce on `master`.
 
 - **World-space `float32` z-fighting (#195, confirmed-static; confirmed-runtime):**
   Disassembly of `Chevrolet_Volt_2011_Digital_Dials` (`gpus_volt_colour.bin`
@@ -2422,6 +2488,6 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 6. **Interior door cards:** Left on the chassis record rather than skinned to
    door records (full-entry door cards follow Forza door parts, `damage.md`).
 7. **Label cut-out colour:** Chosen by eye (#507).
-8. **Open issues:** #172 (transient hundreds digit),
+8. **Open issues:**
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
    #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
