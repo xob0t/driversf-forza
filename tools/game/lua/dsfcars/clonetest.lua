@@ -4,7 +4,8 @@
 --
 -- Per ID, once per session:
 --   1. TrafficSpooler.RequestMissionVehicle(id), poll IsMissionVehicleLoaded(id)
---   2. driving: Spawn.Spawn the vehicle in front of the player
+--   2. driving: GameVehicleResource.create at a deterministic road-aligned slot
+--      ahead along Atlas's road network (fixed lane, anchored to car 1's road)
 --      in Shift view (inZap, no car): GameVehicleResource.create it under the
 --      Shift camera with SnapToTerrain
 --   3. zap the player into it and report what currentVehicle becomes
@@ -197,18 +198,207 @@ local function shaderParams()
 	return PALETTE and { [0] = PALETTE } or nil
 end
 
-local function spawnInFront(id, playerGameVehicle)
-	local vehicles = Spawn.Spawn({
-		type = "InFrontOfVehicle",
-		distanceInFront = SPAWN_DISTANCE,
-		vehicle = playerGameVehicle,
-		direction = "with",
-		position = "randomLane",
-		heading = playerGameVehicle.heading,
-		desiredSpeed = 0,
-		vehicles = { { modelID = id, shaderParams = shaderParams() } },
+-- Deterministic road-aligned placement for cars after the first (issue #311).
+-- Spawn.Spawn{ type = "InFrontOfVehicle" } (Driver.exe 0x6717f0) ignores its
+-- `position` ("randomLane", ...) and `heading` fields: 0x7f7a90 collects every
+-- lane in the road direction and 0x7f8a50 breaks ties between equally clear
+-- lanes via RNG (0x8662a0). Query Atlas for the road centerline and lane count
+-- instead, and place each vehicle at a deterministic (road, dist, lane) via
+-- GameVehicleResource.create.
+local MIN_CLEARANCE = 12      -- metres ahead of the current car required to reuse the anchored slot
+local MAX_ANCHOR_SPAN = 200   -- metres: beyond this (long drive, -Dyno/-Lights teleport) re-anchor near the car
+
+local function makePoint(x, y, z)
+	local ok, p = pcall(function() return vec.vector(x, y, z, 1) end)
+	if ok and p ~= nil then return p end
+	return { x = x, y = y, z = z }
+end
+
+local function vehicleForward(car)
+	local okM, m = pcall(function() return car.matrix end)
+	if okM and m ~= nil and m[2] ~= nil then
+		local fx, fz = tonumber(m[2].x) or 0, tonumber(m[2].z) or 0
+		local n = math.sqrt(fx * fx + fz * fz)
+		if n > 1e-4 then return fx / n, fz / n end
+	end
+	local okH, h = pcall(function() return car.heading end)
+	h = (okH and tonumber(h)) or 0
+	return math.sin(h), math.cos(h)
+end
+
+-- Lateral offset (metres along the road matrix's +x / left axis) for a fixed
+-- driving lane in `dir` (+1 "with", -1 "against"). Picks a middle/inner lane so
+-- both sides stay clear of barriers and curbs for -Views and -DamageSide.
+local function laneAcross(roadIndex, dir)
+	local width = Atlas.AverageRoadWidth(roadIndex) or 0
+	local nWith = Atlas.NumberOfDrivingLanes(roadIndex, "with") or 0
+	local nAgainst = Atlas.NumberOfDrivingLanes(roadIndex, "against") or 0
+	local nTotal = nWith + nAgainst
+	local nDir = dir > 0 and nWith or nAgainst
+	if nTotal <= 0 or width <= 0 or nDir <= 0 then
+		return 0, width, nWith, nAgainst
+	end
+	local laneW = width / nTotal
+	local laneIdx = math.floor(nDir / 2)
+	local across
+	if dir > 0 then
+		across = -width * 0.5 + (laneIdx + 0.5) * laneW
+	else
+		across = width * 0.5 - (laneIdx + 0.5) * laneW
+	end
+	return across, width, nWith, nAgainst
+end
+
+local function roadPose(roadIndex, dist, dir)
+	local m = Atlas.RoadTransformationAtDistanceAlongAndDistanceAcross(roadIndex, dist, 0)
+	local fx, fz = m[2].x * dir, m[2].z * dir
+	local n = math.sqrt(fx * fx + fz * fz)
+	if n > 1e-4 then fx, fz = fx / n, fz / n end
+	local across, width, nWith, nAgainst = laneAcross(roadIndex, dir)
+	local p = m[3]
+	local pos = makePoint(p.x + m[0].x * across, p.y + m[0].y * across, p.z + m[0].z * across)
+	return {
+		road = roadIndex,
+		dist = dist,
+		dir = dir,
+		pos = pos,
+		heading = math.atan2(fx, fz),
+		fx = fx,
+		fz = fz,
+		across = across,
+		width = width,
+		nWith = nWith,
+		nAgainst = nAgainst,
+	}
+end
+
+local function roadAnchorAt(pos, fx, fz)
+	local roadIndex, dist = Atlas.ClosestRoadIndexAndDistanceAlong(pos)
+	if roadIndex == nil or dist == nil then return nil end
+	local m = Atlas.RoadTransformationAtDistanceAlongAndDistanceAcross(roadIndex, dist, 0)
+	local dot = fx * m[2].x + fz * m[2].z
+	local dir = dot >= 0 and 1 or -1
+	return { road = roadIndex, dist = dist, dir = dir }
+end
+
+local function advanceRoad(roadIndex, dist, dir, distance)
+	local remaining = distance
+	for _ = 1, 16 do
+		local len = Atlas.RoadLength(roadIndex)
+		if not len or len <= 0 then break end
+		local target = dist + dir * remaining
+		if target >= 0 and target <= len then
+			dist = target
+			remaining = 0
+			break
+		end
+		local extremity = dir > 0 and "End" or "Start"
+		local edgeDist = dir > 0 and len or 0
+		remaining = remaining - math.abs(edgeDist - dist)
+		local em = Atlas.RoadTransformationAtDistanceAlongAndDistanceAcross(roadIndex, edgeDist, 0)
+		local tx, tz = em[2].x * dir, em[2].z * dir
+		local exits = Atlas.TableOfExitsAtExtremityOfRoadIndex(roadIndex, extremity)
+		local best = nil
+		for _, e in pairs(exits or {}) do
+			if e.roadIndex ~= nil and e.roadIndex ~= roadIndex then
+				local nlen = Atlas.RoadLength(e.roadIndex)
+				if nlen and nlen > 0 then
+					local ndir = (e.extremity == "Start") and 1 or -1
+					local nstart = (e.extremity == "Start") and 0 or nlen
+					local nm = Atlas.RoadTransformationAtDistanceAlongAndDistanceAcross(e.roadIndex, nstart, 0)
+					local dot = (nm[2].x * ndir) * tx + (nm[2].z * ndir) * tz
+					local hasLanes = (Atlas.NumberOfDrivingLanes(e.roadIndex, ndir > 0 and "with" or "against") or 0) > 0
+					local better = false
+					if best == nil then
+						better = true
+					elseif hasLanes ~= best.hasLanes then
+						better = hasLanes
+					elseif dot > best.dot + 1e-4 then
+						better = true
+					elseif math.abs(dot - best.dot) <= 1e-4 and e.roadIndex < best.road then
+						better = true
+					end
+					if better then
+						best = { road = e.roadIndex, dist = nstart, dir = ndir, dot = dot, hasLanes = hasLanes }
+					end
+				end
+			end
+		end
+		if best == nil then
+			dist = edgeDist
+			break
+		end
+		roadIndex, dist, dir = best.road, best.dist, best.dir
+	end
+	return roadPose(roadIndex, dist, dir)
+end
+
+local function spawnInFront(id, playerGameVehicle, slotIndex, useAnchor)
+	local stepDistance = SPAWN_DISTANCE * (slotIndex or 1)
+	if useAnchor == nil then useAnchor = true end
+	local cp = playerGameVehicle.position
+	local cfx, cfz = vehicleForward(playerGameVehicle)
+	local pose = nil
+	if Atlas ~= nil then
+		local ok, resolved = pcall(function()
+			if Atlas.ClosestRoadIndexAndDistanceAlong == nil then return nil end
+			local candidate = nil
+			if useAnchor and state.roadAnchor ~= nil then
+				local slot = advanceRoad(
+					state.roadAnchor.road, state.roadAnchor.dist, state.roadAnchor.dir,
+					(state.roadSlot + 1) * stepDistance
+				)
+				local dx, dz = slot.pos.x - cp.x, slot.pos.z - cp.z
+				local ahead = dx * slot.fx + dz * slot.fz
+				if ahead >= MIN_CLEARANCE and dx * dx + dz * dz <= MAX_ANCHOR_SPAN * MAX_ANCHOR_SPAN then
+					state.roadSlot = state.roadSlot + 1
+					candidate = slot
+				end
+			end
+			if candidate == nil then
+				local anchor = roadAnchorAt(cp, cfx, cfz)
+				if anchor ~= nil then
+					candidate = advanceRoad(anchor.road, anchor.dist, anchor.dir, stepDistance)
+					if useAnchor then
+						state.roadAnchor = { road = candidate.road, dist = candidate.dist, dir = candidate.dir }
+						state.roadSlot = 0
+					end
+				end
+			end
+			return candidate
+		end)
+		if ok then
+			pose = resolved
+		else
+			log(string.format("id %d: Atlas road placement failed (%s); using forward offset", id, tostring(resolved)))
+		end
+	end
+	local pos, heading
+	if pose ~= nil then
+		pos, heading = pose.pos, pose.heading
+		log(string.format(
+			"id %d: spawning on road %d dist %.2f dir %d (w=%.1f lanes=%d/%d across=%.2f) at (%.2f, %.2f, %.2f) heading %.4f",
+			id, pose.road, pose.dist, pose.dir, pose.width, pose.nWith, pose.nAgainst, pose.across,
+			pos.x, pos.y, pos.z, heading
+		))
+	else
+		pos = makePoint(cp.x + cfx * stepDistance, cp.y, cp.z + cfz * stepDistance)
+		heading = math.atan2(cfx, cfz)
+		log(string.format(
+			"id %d: spawning %.1f m ahead at (%.2f, %.2f, %.2f) heading %.4f",
+			id, stepDistance, pos.x, pos.y, pos.z, heading
+		))
+	end
+	return GameVehicleResource.create({
+		SnapToTerrain = true,
+		Model_Id = id,
+		ShaderParams = shaderParams(),
+		Position = pos,
+		Heading = heading,
+		InitialVelocity = 0,
+		DisableHandbrake = false,
+		NoOccupants = true,
 	})
-	return vehicles and vehicles[1]
 end
 
 -- zapcontroller.ZapCameraGetTargetPos(): "Will return the position (Vector)
@@ -244,6 +434,16 @@ end
 local function spawnUnderCamera(id)
 	local position = zapTargetPosition() or localPlayer.position
 	log("spawning under the Shift camera at " .. describe(position))
+	state.roadAnchor, state.roadSlot = nil, 0
+	if Atlas ~= nil then
+		local ok, anchor = pcall(function()
+			if Atlas.ClosestRoadIndexAndDistanceAlong == nil then return nil end
+			return roadAnchorAt(position, 0, 1)
+		end)
+		if ok and anchor ~= nil then
+			state.roadAnchor = anchor
+		end
+	end
 	return GameVehicleResource.create({
 		SnapToTerrain = true,
 		Model_Id = id,
@@ -887,10 +1087,10 @@ local function step()
 	if id == nil then
 		-- All IDs spawned: LOD report, then the optional traffic test.
 		if state.phase == "request" then
-			for _, ahead in ipairs(AHEAD_IDS) do
+			for i, ahead in ipairs(AHEAD_IDS) do
 				local current = playerVehicle()
 				if current ~= nil then
-					local ok, spawned = pcall(spawnInFront, ahead, current)
+					local ok, spawned = pcall(spawnInFront, ahead, current, i, false)
 					log(string.format("ahead id %d: spawned %s", ahead, ok and describe(spawned) or tostring(spawned)))
 				end
 			end

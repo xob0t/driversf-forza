@@ -301,10 +301,15 @@ off unless `-LuaFiles` overrides it). If a probe or `-AheadIds` car still has no
   is `(0,0,0)`). The harness sends 5 Up presses (scan code `0x48`), then writes
   `dsfcars\go.lua`; `clonetest.lua` waits for `zapcontroller.getZapLevel() <= 1` and
   `go.lua` before spawning car 1 so its chase/`-Views` shots are never missed.
-- **Placement & paint (#227):** `GameVehicleResource.create{SnapToTerrain = true, Position =
-  zapcontroller.ZapCameraGetTargetPos(), ShaderParams = { [0] = N }}` spawns the car with
+- **Placement & paint (#227, #311):** `GameVehicleResource.create{SnapToTerrain = true, Position =
+  zapcontroller.ZapCameraGetTargetPos(), ShaderParams = { [0] = N }}` spawns the first car with
   deterministic palette entry `N` (`-Palette`), then `SetZapLevel(1, ...)` +
-  `ZapIntoVehicle(..., {disableZapFlash = true})` possess it.
+  `ZapIntoVehicle(..., {disableZapFlash = true})` possess it. Cars after the first also spawn
+  via `GameVehicleResource.create` at deterministic `Atlas` road slots (25 m steps anchored to
+  car 1's road in a fixed middle/inner lane, re-anchoring 25 m ahead of the current car after
+  driving or teleports): confirmed-static in `Driver.exe`, `Spawn.Spawn{type =
+  "InFrontOfVehicle"}` (`0x6717f0`) ignores `position`/`heading` and breaks ties between clear
+  lanes via RNG (`0x7f8a50` -> `0x8662a0`).
 - **Traffic clearing:** by default `clonetest.lua` disables traffic, parked cars and
   interesting vehicles (`civilianTraffic.setTrafficOnOff(false)`, `ParkedVehicles.SetEnabled(false)`,
   `InterestingVehicleManager.Enable(false)`) and clears 150 m around each probe car
