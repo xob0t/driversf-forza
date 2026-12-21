@@ -31,9 +31,10 @@ def validate_groups(groups: tuple[PanelGroup, ...], body) -> None:
     for group in groups:
         if not group.sections or len(group.pivot) != 3 or not all(map(math.isfinite, group.pivot)):
             raise ValueError("empty panel group or invalid pivot")
-        # Speed alone or speed and air brake. Other triggers have different
-        # controllers and are outside this path (research/panel-playback.md).
-        if tuple(t.kind for t in group.tracks) not in ((1,), (1, 0)):
+        # Speed alone, speed-gated air brake (vanilla 224), or staged speed and
+        # air brake (225, 226). 0087D6C9 sets +C50 above 27 m/s whenever +2E > 0,
+        # enabling kind 0 at 0087D710. Other triggers are outside this path.
+        if tuple(t.kind for t in group.tracks) not in ((1,), (0,), (1, 0)):
             raise ValueError("unsupported panel tracks")
         for name in group.sections:
             if available[name] != 1 or name in used:
@@ -96,7 +97,13 @@ def _spoiler(tree: Tree) -> Node:
         raise ValueError("expected one spoiler")
     node = candidates[0]
     r = node.record
-    if r.slot <= 0 or r.body < 0 or node.collision is None or node.children or r.lod_link >= 0:
+    if (
+        r.slot <= 0
+        or r.body < 0
+        or node.collision is None
+        or any(c.record.type != 17 for c in node.children)
+        or r.lod_link >= 0
+    ):
         raise ValueError("expected independent spoiler leaf with a collision body")
     if any(
         n is not node and (n.record.uid == r.uid or (n.record.type == 1 and n.record.model == r.model))
@@ -204,15 +211,19 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
     targets = [owner]
     if count:
         # Reserve a separate Builder namespace, independent of wheels,
-        # calipers and the full and exterior submodel counters.
+        # calipers and the full and exterior submodel counters. Keep any
+        # existing type-17 light children first under the spoiler owner.
         ids = Builder(seed[:3] + bytes([seed[3] ^ 0x31]))
+        added = []
         for i in range(1, count + 1):
             uid = ids.new_uid()
             if uid in parts:
                 raise ValueError("duplicate panel part UID")
             modl, _ = add_modl_part(modl, parts.index(r.uid), uid)
-            owner.children.append(_child(owner, uid, i))
-        targets = owner.children
+            child = _child(owner, uid, i)
+            owner.children.append(child)
+            added.append(child)
+        targets = added
     section_pairs, by_pair = {}, {}
     for node, group in zip(targets, groups, strict=True):
         _hinge(node, group)

@@ -51,6 +51,7 @@ class IndependentPanels(unittest.TestCase):
         body = [SimpleNamespace(name=name) for name in ("blade", "base", "arm")]
         arm = replace(_GROUP, sections=("arm", "base"), tracks=(_SPEED, replace(_SPEED, kind=0)))
         validate_groups((_GROUP, arm), body)
+        validate_groups((replace(_GROUP, tracks=(replace(_SPEED, kind=0),)),), body)
         for bad in (
             _GROUP,
             replace(arm, sections=()),
@@ -132,6 +133,20 @@ class IndependentPanels(unittest.TestCase):
         self.assertEqual(
             [n.collision for n in Tree.decode(a.hierarchy).root.walk()][6:], [_model(1), None, None, _model(2)]
         )
+        # Spoiler with an existing type-17 CHMSL light child (hosts 225, 274, 275):
+        # lights stay first under the owner, new type-1 children follow after.
+        tree_l, modl_l = _fixture()
+        spoiler_l = tree_l.root.children[0].children[-2]
+        spoiler_l.children.append(_node(17, 0, lights=bytes(64)))
+        al = allocate(tree_l.encode(), modl_l, (_GROUP, _ARM), b"seed")
+        hl = upvh.parse(al.hierarchy)
+        self.assertEqual([r.type for r in hl.records[6:10]], [1, 17, 1, 1])
+        self.assertEqual(pa.read(al.hierarchy).bindings, {8: range(1), 9: range(1, 2)})
+        # Single-mesh reuse on a spoiler with a type-17 light child adds a hinge to the owner.
+        al1 = allocate(tree_l.encode(), modl_l, (_GROUP,), b"seed")
+        hl1 = upvh.parse(al1.hierarchy)
+        self.assertGreaterEqual(hl1.records[6].hinge, 0)
+        self.assertEqual(pa.read(al1.hierarchy).bindings, {6: range(1)})
         # An earlier insertion cannot change which pivots are restored.
         later = Tree.decode(a.hierarchy)
         later.root.children[0].children.insert(0, _node(17, 0, lights=bytes(64)))

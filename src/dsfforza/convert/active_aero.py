@@ -1,7 +1,10 @@
-"""Rigid speed spoilers. Forza supplies poses, DSF the clock and controller.
+"""Rigid active-aero rear wings. Forza supplies poses and durations, DSF the triggers and 120 Hz clock.
 
-See research/active-aero.md for the supported linkage, timing and VM checks.
+See research/active-aero.md for the supported linkages, 3D rotation encoding,
+descriptor padding proof and VM checks.
 """
+
+from __future__ import annotations
 
 import math
 from dataclasses import dataclass
@@ -12,49 +15,32 @@ from dsfforza.convert.damage.independent import PanelGroup
 from dsfforza.convert.dsf_common import Placement
 from dsfforza.formats import forza_animation, panel_animation, upvh
 
-# 00899E50 advances by DAT_00DD6D80 per evaluation (panel-playback.md).
+# 00538270 steps at 120 Hz, calling 00889800 -> 008890E0 -> 0087D920 -> 008795C0
+# -> 008788F0 -> 00899E50 once per tick, advancing elapsed by DAT_00DD6D80 (1/120 s).
 _TICKS = 120
+# All 11 references to spec+0x4884 in Driver.exe read only u16 fields +00..+08;
+# +0A..+0F is unread exporter padding (identical to the last mirror vec4 tail on 12/12
+# vanilla cars with mirrors).
+_ZERO_TAIL = b"\x00" * 6
+# Float32 bind/inverse_world residual reaches 2.61e-5 in art space (forza-animation.md);
+# rigid GR2 deltas across all 54 in-race models satisfy max|R^T R - I| <= 1.52e-6.
+_ORTHO_TOL = 1e-4
+# Carbin-to-DSF linear map A = diag(-1, 1, -1) (Placement negates x and z).
+_AXES = np.diag((-1.0, 1.0, -1.0))
+
+_SPEED_OPEN = frozenset({("SpeedMPH", "GreaterOrEqual")})
+_SPEED_CLOSE = frozenset({("SpeedMPH", "StrictlyLess")})
+_BRAKE_OPEN = frozenset({("SpeedMPH", "GreaterOrEqual"), ("BrakeInput", "GreaterOrEqual")})
+_BRAKE_RELEASE = ("BrakeInput", "StrictlyLess")
 
 
-def _edge(state, target, operator):
-    if state.kind != "state" or len(state.children) != 1:
-        return None
-    trigger = state.children[0]
-    if trigger.kind != "trigger" or trigger.attributes.get("target") != target or len(trigger.children) != 1:
-        return None
-    condition = trigger.children[0]
-    if (
-        condition.kind != "condition"
-        or condition.children
-        or condition.attributes.get("inputtype") != "SpeedMPH"
-        or condition.attributes.get("operator") != operator
-    ):
-        return None
-    return trigger.attributes.get("animationname")
+@dataclass(frozen=True)
+class Stage:
+    """One native DSF descriptor stage backed by a Forza in-race clip."""
 
-
-def opening(source: forza_animation.Source) -> forza_animation.Clip | None:
-    """Require a single reversible speed state. Names alone also match throttle vents."""
-    if len(source.events) != 1 or len(source.clips) != 2:
-        return None
-    part = source.events[0]
-    if part.kind != "part" or part.attributes.get("name") != "RearWing" or len(part.children) != 2:
-        return None
-    states = {s.attributes.get("name"): s for s in part.children}
-    default = part.attributes.get("defaultstate")
-    if len(states) != 2 or None in states or default not in states:
-        return None
-    rest = states.pop(default)
-    name, raised = states.popitem()
-    up = _edge(rest, name, "GreaterOrEqual")
-    down = _edge(raised, default, "StrictlyLess")
-    clips = {c.name: c for c in source.clips}
-    if up == down or set(clips) != {up, down}:
-        return None
-    a, b = clips[up], clips[down]
-    if a.root != b.root or not 0 <= a.start < a.end <= source.animation.duration:
-        return None
-    return a
+    kind: int  # 1 = speed (27/24.3 m/s), 0 = speed-gated air brake (brake > 0.1)
+    clip: forza_animation.Clip
+    duration: float  # Forza Trigger/@Duration in wall seconds
 
 
 @dataclass(frozen=True)
@@ -63,7 +49,130 @@ class Timing:
     tail: bytes
 
 
-def _timing(track):
+def _conditions(trigger: forza_animation.Event) -> frozenset[tuple[str | None, str | None]] | None:
+    if trigger.kind != "trigger" or not trigger.children:
+        return None
+    if any(c.kind != "condition" or c.children for c in trigger.children):
+        return None
+    return frozenset((c.attributes.get("inputtype"), c.attributes.get("operator")) for c in trigger.children)
+
+
+def _duration(trigger: forza_animation.Event) -> float | None:
+    raw = trigger.attributes.get("duration")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _clip_index(source: forza_animation.Source) -> dict[str, forza_animation.Clip | None]:
+    """Map clip names to unique clips; repeated names map to None."""
+    index: dict[str, forza_animation.Clip | None] = {}
+    for clip in source.clips:
+        index[clip.name] = None if clip.name in index else clip
+    return index
+
+
+def _valid_clip(
+    clips: dict[str, forza_animation.Clip | None], name: str | None, duration: float
+) -> forza_animation.Clip | None:
+    if name is None:
+        return None
+    clip = clips.get(name)
+    if clip is None or not 0 <= clip.start < clip.end <= duration:
+        return None
+    return clip
+
+
+def _staged_brake(
+    source: forza_animation.Source,
+    states: dict[str, forza_animation.Event],
+    clips: dict[str, forza_animation.Clip | None],
+    rest_name: str,
+    speed_name: str,
+    root: str,
+) -> Stage | None:
+    """Optional air-brake stage triggered from the deployed speed state."""
+    openers = [t for t in states[speed_name].children if _conditions(t) == _BRAKE_OPEN]
+    if len(openers) != 1:
+        return None
+    trigger = openers[0]
+    target = trigger.attributes.get("target")
+    if target not in states or target in (rest_name, speed_name):
+        return None
+    returns = [
+        t
+        for t in states[target].children
+        if t.attributes.get("target") == speed_name and _BRAKE_RELEASE in (_conditions(t) or ())
+    ]
+    clip = _valid_clip(clips, trigger.attributes.get("animationname"), source.animation.duration)
+    seconds = _duration(trigger)
+    if not returns or clip is None or seconds is None or clip.root != root:
+        return None
+    return Stage(0, clip, seconds)
+
+
+def stages(source: forza_animation.Source) -> tuple[Stage, ...]:
+    """Extract DSF-compatible RearWing stages (speed, air-brake, or staged speed + air-brake)."""
+    parts = [e for e in source.events if e.kind == "part" and e.attributes.get("name") == "RearWing"]
+    if len(parts) != 1:
+        return ()
+    part = parts[0]
+    default = part.attributes.get("defaultstate")
+    states = {s.attributes.get("name"): s for s in part.children if s.kind == "state"}
+    if default is None or default not in states or None in states or len(states) != len(part.children):
+        return ()
+    clips = _clip_index(source)
+    rest = states[default]
+
+    # 1. Reversible speed stage (kind 1), with optional staged air-brake (kind 0).
+    speed_open = [t for t in rest.children if _conditions(t) == _SPEED_OPEN]
+    if len(speed_open) == 1:
+        trigger = speed_open[0]
+        target = trigger.attributes.get("target")
+        if target in states and target != default:
+            speed_close = [
+                t
+                for t in states[target].children
+                if t.attributes.get("target") == default and _conditions(t) == _SPEED_CLOSE
+            ]
+            clip = _valid_clip(clips, trigger.attributes.get("animationname"), source.animation.duration)
+            seconds = _duration(trigger)
+            if len(speed_close) == 1 and clip is not None and seconds is not None:
+                down_clip = _valid_clip(
+                    clips, speed_close[0].attributes.get("animationname"), source.animation.duration
+                )
+                if down_clip is not None and down_clip != clip and down_clip.root == clip.root:
+                    result = [Stage(1, clip, seconds)]
+                    brake = _staged_brake(source, states, clips, default, target, clip.root)
+                    if brake is not None:
+                        result.append(brake)
+                    return tuple(result)
+
+    # 2. Pure speed-gated air-brake (kind 0 only, matching vanilla 224).
+    brake_open = [t for t in rest.children if _conditions(t) == _BRAKE_OPEN]
+    if len(brake_open) == 1 and len(rest.children) == 1:
+        trigger = brake_open[0]
+        target = trigger.attributes.get("target")
+        if target in states and target != default:
+            returns = [_conditions(t) for t in states[target].children if t.attributes.get("target") == default]
+            clip = _valid_clip(clips, trigger.attributes.get("animationname"), source.animation.duration)
+            seconds = _duration(trigger)
+            if frozenset({_BRAKE_RELEASE}) in returns and clip is not None and seconds is not None:
+                return (Stage(0, clip, seconds),)
+    return ()
+
+
+def opening(source: forza_animation.Source) -> forza_animation.Clip | None:
+    """First active-aero stage clip, if any."""
+    found = stages(source)
+    return found[0].clip if found else None
+
+
+def _timing(track: panel_animation.Track) -> Timing | None:
     seconds = track.translation[-1].time
     ticks = round(seconds * _TICKS)
     if ticks <= 0 or seconds != track.rotation[-1].time or float(np.float32(ticks / _TICKS)) != seconds:
@@ -71,85 +180,143 @@ def _timing(track):
     return Timing(ticks, track.tail)
 
 
-def _controller(data):
+def _controller(data: bytes) -> dict[int, Timing] | None:
+    """Native timings bound to the unique role-124 spoiler, or empty dict on a trackless host."""
     spoilers = [r for r in upvh.parse(data).records if r.type == 1 and r.role == 124]
     if len(spoilers) != 1:
         return None
     spoiler = spoilers[0]
     animation = panel_animation.read(data)
-    # Replacing a staged or shared controller would also change unrelated panels.
-    if spoiler.hinge < 0 or animation.bindings != {spoiler.index: range(1)} or len(animation.tracks) != 1:
+    bound = animation.bindings.get(spoiler.index, range(0))
+    if bound and spoiler.hinge < 0:
         return None
-    track = animation.tracks[0]
-    return _timing(track) if track.kind == 1 else None
+    timings: dict[int, Timing] = {}
+    for index in bound:
+        track = animation.tracks[index]
+        if track.kind not in (0, 1) or track.kind in timings:
+            return None
+        timing = _timing(track)
+        if timing is None:
+            return None
+        timings[track.kind] = timing
+    return timings
 
 
-def _varies(curve):
-    return np.any(curve.controls != curve.controls[0])
+def _varies(curve) -> bool:
+    return bool(np.any(curve.controls != curve.controls[0]))
 
 
-def _pivots(source, clip, body):
-    """Each supported rigid leaf sits directly on a translating pivot.
-    Reject the entire assembly if any visible member needs a rotary linkage,
-    local deformation or an ambiguous mesh binding.
-    """
-    model = source.models[clip.root]
-    tracks = source.animation.groups[clip.root]
-    draws = forza_animation.draws(model, body)
-    owners = {d.mesh: d.section_index for d in draws}
-    visible = {name for name in model.meshes if not name.casefold().startswith("damage_")}
-    if owners.keys() != visible or any(d.section_index != owners[d.mesh] for d in draws):
+def _pivots(source: forza_animation.Source, root: str, body) -> dict[str, tuple[str, np.ndarray]]:
+    """Resolve every drawn non-damage mesh under root to its carbin section and bind pivot."""
+    model = source.models[root]
+    tracks = source.animation.groups[root]
+    draws = [d for d in forza_animation.draws(model, body) if not d.mesh.casefold().startswith("damage_")]
+    if not draws:
+        return {}
+    owners: dict[str, int] = {}
+    for draw in draws:
+        prev = owners.setdefault(draw.mesh, draw.section_index)
+        if prev != draw.section_index:
+            return {}
+    if len(set(owners.values())) != len(owners):
         return {}
     world = model.world()
-    result = {}
+    result: dict[str, tuple[str, np.ndarray]] = {}
     for mesh, index in owners.items():
         path = model.meshes[mesh].split("|")
-        if len(path) < 2 or not _varies(tracks[path[-2]].position):
+        if any(_varies(tracks[name].scale) for name in path):
             return {}
-        if _varies(tracks[mesh].position) or _varies(tracks[mesh].orientation):
-            return {}
-        for name in path:
-            track = tracks[name]
-            q = track.orientation.controls
-            if _varies(track.scale) or np.any((q[1:] * q[:-1]).sum(axis=1) < 0):
-                return {}
-        pivot = (model.basis @ world[path[-2]])[:3, 3]
+        pivot_bone = path[-2] if len(path) >= 2 else mesh
+        pivot = (model.basis @ world[pivot_bone])[:3, 3]
         result[mesh] = (body[index].name, pivot)
     return result
 
 
-def _pitch(matrix):
-    """Only transverse-axis rigid poses. Check all entries against Rx."""
-    angle = math.atan2(matrix[2, 1] - matrix[1, 2], matrix[1, 1] + matrix[2, 2])
-    c, s = math.cos(angle), math.sin(angle)
-    rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
-    # Float32 dot-product roundoff bound gamma(4) for the homogeneous
-    # world * inverse bind product. Do not turn scale/shear into a pose.
-    u = np.finfo(np.float32).eps / 2
-    if np.max(np.abs(matrix[:3, :3] - rotation)) > 4 * u / (1 - 4 * u):
+def _rotvec(matrix: np.ndarray) -> np.ndarray | None:
+    """Exact singularity-free 3D DSF rotation vector log(A R A) via Shepperd's method."""
+    rotation = matrix[:3, :3]
+    if np.max(np.abs(rotation.T @ rotation - np.eye(3))) > _ORTHO_TOL or float(np.linalg.det(rotation)) <= 0:
         return None
-    return angle
+    r = _AXES @ rotation @ _AXES
+    tr = float(r[0, 0] + r[1, 1] + r[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w, x, y, z = 0.25 * s, (r[2, 1] - r[1, 2]) / s, (r[0, 2] - r[2, 0]) / s, (r[1, 0] - r[0, 1]) / s
+    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        s = math.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2]) * 2.0
+        w, x, y, z = (r[2, 1] - r[1, 2]) / s, 0.25 * s, (r[0, 1] + r[1, 0]) / s, (r[0, 2] + r[2, 0]) / s
+    elif r[1, 1] > r[2, 2]:
+        s = math.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2]) * 2.0
+        w, x, y, z = (r[0, 2] - r[2, 0]) / s, (r[0, 1] + r[1, 0]) / s, 0.25 * s, (r[1, 2] + r[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1]) * 2.0
+        w, x, y, z = (r[1, 0] - r[0, 1]) / s, (r[0, 2] + r[2, 0]) / s, (r[1, 2] + r[2, 1]) / s, 0.25 * s
+    if w < 0.0:
+        x, y, z, w = -x, -y, -z, -w
+    v = np.array([x, y, z], dtype=float)
+    vn = float(np.linalg.norm(v))
+    if vn < 1e-12:
+        return np.zeros(3)
+    return (v / vn) * (2.0 * math.atan2(vn, w))
 
 
-def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:
-    """One rigid mesh and its own host's single bound speed controller."""
-    clip = opening(source)
-    if clip is None or (timing := _controller(donor)) is None:
-        return ()
-    pivots = _pivots(source, clip, body)
-    if len(pivots) != 1:
-        return ()
-    ((mesh, (section, pivot)),) = pivots.items()
+def _align_rotvec(prev: np.ndarray, cur: np.ndarray) -> np.ndarray:
+    """Keep consecutive SO(3) rotation vectors on a continuous branch near pi without drifting."""
+    angle = float(np.linalg.norm(cur))
+    if angle < 1e-12:
+        return cur
+    alt = (cur / angle) * (angle - 2.0 * math.pi)
+    return alt if float(np.linalg.norm(alt - prev)) < float(np.linalg.norm(cur - prev)) else cur
+
+
+def _sample_track(
+    source: forza_animation.Source,
+    stage: Stage,
+    timing: Timing,
+    mesh: str,
+    pivot: np.ndarray,
+) -> panel_animation.Track | None:
     translations, rotations = [], []
+    prev_rv = np.zeros(3)
     for i in range(timing.ticks + 1):
-        matrix = source.sample(clip, i / timing.ticks)[mesh]
-        if not np.isfinite(matrix).all() or (pitch := _pitch(matrix)) is None:
-            return ()
+        matrix = source.sample(stage.clip, i / timing.ticks)[mesh]
+        if not np.isfinite(matrix).all() or (rv := _rotvec(matrix)) is None:
+            return None
+        rv = _align_rotvec(prev_rv, rv)
+        prev_rv = rv
         # P M P^-1 evaluated at the placed pivot, minus the pivot.
-        # Translation of P cancels. P maps both +x and +z to negatives.
+        # Translation of P cancels; P negates x and z.
         dx, dy, dz = matrix[:3, :3] @ pivot + matrix[:3, 3] - pivot
         time = i / _TICKS
         translations.append(panel_animation.Key(-dx, dy, -dz, time))
-        rotations.append(panel_animation.Key(-pitch, 0, 0, time))
-    track = panel_animation.Track(1, tuple(translations), tuple(rotations), timing.tail)
-    return (PanelGroup((section,), place.point(pivot), (track,)),)
+        rotations.append(panel_animation.Key(float(rv[0]), float(rv[1]), float(rv[2]), time))
+    return panel_animation.Track(stage.kind, tuple(translations), tuple(rotations), timing.tail)
+
+
+def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:
+    """Rigid active-aero panel groups on any host with a role-124 spoiler."""
+    plan = stages(source)
+    if not plan or (native := _controller(donor)) is None:
+        return ()
+    pivots = _pivots(source, plan[0].clip.root, body)
+    if not pivots:
+        return ()
+    stage_timings: list[tuple[Stage, Timing]] = []
+    for stage in plan:
+        timing = native.get(stage.kind)
+        if timing is None:
+            ticks = round(stage.duration * _TICKS)
+            if ticks <= 0:
+                return ()
+            timing = Timing(ticks, _ZERO_TAIL)
+        stage_timings.append((stage, timing))
+    result = []
+    for mesh, (section, pivot) in pivots.items():
+        tracks = []
+        for stage, timing in stage_timings:
+            track = _sample_track(source, stage, timing, mesh, pivot)
+            if track is None:
+                return ()
+            tracks.append(track)
+        result.append(PanelGroup((section,), place.point(pivot), tuple(tracks)))
+    return tuple(result)
