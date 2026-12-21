@@ -30,6 +30,20 @@ TUNING = {
     "chevrolet_camaro_ss",
     "chevrolet_corvette",
 }
+# Deterministic 7-parameter studio search: [w_sky, w_key, w_spec, w_env, tint_r, tint_b, gamma].
+STUDIO_X0 = np.array([0.45, 1.50, 1.50, 2.00, 1.22, 0.68, 1.35], np.float64)
+STUDIO_STEPS = np.array([0.20, 0.40, 0.50, 0.50, 0.12, 0.12, 0.16], np.float64)
+STUDIO_BOUNDS = (
+    (0.0, 3.0),
+    (0.2, 6.0),
+    (0.0, 6.0),
+    (0.0, 8.0),
+    (0.8, 1.6),
+    (0.4, 1.2),
+    (0.8, 2.0),
+)
+# Legacy pre-#550 paint override thresholds kept strictly for the held-out ablation control.
+LEGACY_LOW_POWER_FLOOR, LEGACY_LOW_POWER_BIAS = 2.0, 0.05
 
 
 def split(names):
@@ -75,8 +89,7 @@ def placement(studio, ink, coeff):
     return place
 
 
-# Coarse powers-of-two search, equal weights for RGB and tone MAE.
-# Occlusion lift 0 leaves the current sky estimate intact, 1 fills every cavity.
+# Legacy coarse grid kept for unit test compatibility (test_grid_objective_matches_rgb_and_picture_tone).
 LIGHT_GRID = np.array(list(product((0.5, 1, 2, 4), (0.5, 1, 2), (0.5, 1, 2), (0.5, 1, 2), (0, 0.5, 1))))
 
 
@@ -87,15 +100,6 @@ def occlusion_lift(lift):
         return lift + (1 - lift) * sky(ao, ny)
 
     return patch.object(cr, "_sky_occlusion", lifted)
-
-
-def basis(scene, frame, lift):
-    # Through-glass coefficients are independent of the light in studio mode.
-    # This also scales the haze with ambient and the specular with the key.
-    with occlusion_lift(lift):
-        return np.stack(
-            [cr.shade(scene, frame, cr.Lighting("basis", *weights), shadow=False)[0] for weights in np.eye(3)]
-        )
 
 
 def grid_loss(linear, target):
@@ -114,33 +118,153 @@ def grid_loss(linear, target):
     return diff + np.abs(values - tone(target)[:, None]).mean(axis=0)
 
 
-def sample_grid(task):
+def studio_lighting(params) -> cr.Lighting:
+    """Convert fitted 7-tuple (w_sky, w_key, w_spec, w_env, tint_r, tint_b, gamma) to a Lighting."""
+    w_sky, w_key, w_spec, w_env, tint_r, tint_b, gamma = (round(float(v), 4) for v in params)
+    return cr.Lighting(
+        "garage",
+        env=w_env,
+        ambient=round(w_sky / cr.SKY_AMBIENT, 6),
+        key=round(w_key / cr.KEY_POWER, 6),
+        spec=w_spec,
+        tint=(tint_r, 1.0, tint_b),
+        gamma=gamma,
+        ground=0.0,
+        haze=0.0,
+        ao_direct=True,
+    )
+
+
+def _area_weights(src_n: int, dst_n: int) -> np.ndarray:
+    scale = src_n / dst_n
+    mat = np.zeros((dst_n, src_n), np.float32)
+    for i in range(dst_n):
+        f0, f1 = i * scale, (i + 1) * scale
+        for j in range(int(f0), min(src_n, int(math.ceil(f1)))):
+            mat[i, j] = min(f1, j + 1) - max(f0, j)
+        mat[i] /= max(float(mat[i].sum()), 1e-9)
+    return mat
+
+
+def _resize_linear_stack(ch_hw3: np.ndarray, crop, w: int, h: int, x: int, y: int) -> np.ndarray:
+    x0, y0, x1, y1 = crop
+    sub = ch_hw3[:, y0:y1, x0:x1, :]
+    c, sh, sw, _ = sub.shape
+    tmp = np.einsum("ij,cjkl->cikl", _area_weights(sh, h), sub)
+    res = np.einsum("cikl,mk->ciml", tmp, _area_weights(sw, w))
+    out = np.zeros((c, g.PICTURE_SIZE[1], g.PICTURE_SIZE[0], 3), np.float32)
+    dx0, dy0 = max(0, x), max(0, y)
+    dx1, dy1 = min(g.PICTURE_SIZE[0], x + w), min(g.PICTURE_SIZE[1], y + h)
+    if dx0 < dx1 and dy0 < dy1:
+        out[:, dy0:dy1, dx0:dx1, :] = res[:, dy0 - y : dy1 - y, dx0 - x : dx1 - x, :]
+    return out
+
+
+def _basis_4(scene: cr.Scene, frame: cr.Frame) -> tuple[np.ndarray, np.ndarray]:
+    """Four linear studio basis images (sky, key, spec, env) via production cr.shade."""
+    lt_basis = (
+        cr.Lighting(
+            "b_sky", env=0.0, ambient=1.0 / cr.SKY_AMBIENT, key=0.0, spec=0.0, ground=0.0, haze=0.0, ao_direct=True
+        ),
+        cr.Lighting(
+            "b_key", env=0.0, ambient=0.0, key=1.0 / cr.KEY_POWER, spec=0.0, ground=0.0, haze=0.0, ao_direct=True
+        ),
+        cr.Lighting("b_spec", env=0.0, ambient=0.0, key=0.0, spec=1.0, ground=0.0, haze=0.0, ao_direct=True),
+        cr.Lighting("b_env", env=1.0, ambient=0.0, key=0.0, spec=0.0, ground=0.0, haze=0.0, ao_direct=True),
+    )
+    h, w = frame.view.height, frame.view.width
+    ch = np.empty((4, h, w, 3), np.float32)
+    alpha = None
+    for idx, lt in enumerate(lt_basis):
+        col, a = cr.shade(scene, frame, lt, shadow=False)
+        ch[idx] = col.reshape(h, w, 3)
+        alpha = a.reshape(h, w)
+    return ch, alpha
+
+
+def sample_basis(task):
     archive, sid, ink, rgba, training = task
-    scene = cr.load_scene(archive, sid)
-    size = g.PICTURE_SIZE[1]
+    scene = cr.load_scene(archive, sid, interior=False)
+    size = 512
     frame = cr.rasterize(scene, cr._View(scene, cr.VANILLA_CAMERA, size, size))
-    solid = (frame.tri >= 0).reshape(size, size)
-    box = g._mask_box(solid)
-    samples = {}
+    ch, alpha = _basis_4(scene, frame)
+    rgba_dummy = np.zeros((size, size, 4), np.uint8)
+    rgba_dummy[..., 3] = np.clip(alpha * 255 + 0.5, 0, 255).astype(np.uint8)
+    img_dummy = g.Image.from_array(rgba_dummy)
+    crop = img_dummy.bbox(4)
+    car = img_dummy.crop(*crop)
+    box = car.bbox(250)
+    solid_crop = car.array()[..., 3] > 250
+    placed_cache = {}
+    out = {}
     for key, (coeff, mask) in training.items():
-        w, h, x, y = g._picture_fit(solid, box, ink, coeff)
-        yy, xx = np.nonzero(mask)
-        sx = np.floor((xx + 0.5 - x) * size / w).astype(int)
-        sy = np.floor((yy + 0.5 - y) * size / h).astype(int)
-        ok = (sx >= 0) & (sx < size) & (sy >= 0) & (sy < size)
-        idx = np.flatnonzero(ok)
-        idx = idx[solid[sy[idx], sx[idx]]]
-        idx = idx[np.linspace(0, len(idx) - 1, 512, dtype=int)]
-        samples[key] = (sy[idx] * size + sx[idx], rgba[yy[idx], xx[idx], :3])
-    losses = {key: np.empty(len(LIGHT_GRID)) for key in samples}
-    for lift in np.unique(LIGHT_GRID[:, 4]):
-        channels = basis(scene, frame, lift)
-        sel = LIGHT_GRID[:, 4] == lift
-        scales = LIGHT_GRID[sel, :3] * LIGHT_GRID[sel, 3:4]
-        for key, (k, target) in samples.items():
-            pred = (scales @ channels[:, k].reshape(3, -1)).reshape(len(scales), -1, 3)
-            losses[key][sel] = grid_loss(pred, target)
-    return losses
+        ckey = tuple(np.round(coeff, 6).ravel().tolist())
+        if ckey not in placed_cache:
+            w, h, x, y = g._picture_fit(solid_crop, box, ink, coeff)
+            placed = _resize_linear_stack(ch, crop, w, h, x, y)
+            a_img = g.Image(*g.PICTURE_SIZE)
+            a_img.paste(img_dummy.crop(*crop).resize(w, h), x, y)
+            placed_cache[ckey] = (placed, a_img.array()[..., 3] >= 250)
+        placed, am = placed_cache[ckey]
+        yy, xx = np.nonzero(mask & am)
+        sel = np.linspace(0, len(yy) - 1, 1024, dtype=int)
+        out[key] = (
+            placed[:, yy[sel], xx[sel], :].transpose(1, 0, 2).astype(np.float16),
+            rgba[yy[sel], xx[sel], :3],
+        )
+    return out
+
+
+def _tone_batch(rgb_cp3: np.ndarray) -> np.ndarray:
+    high = rgb_cp3.max(axis=2) / 255.0
+    low = rgb_cp3.min(axis=2) / 255.0
+    sat = (high - low) / np.maximum(high, 1e-6)
+    return np.column_stack(
+        (
+            np.percentile(high, [10, 50, 90, 99], axis=1).T,
+            np.percentile(sat, [25, 50, 75], axis=1).T,
+            ((high > 0.8) & (sat < 0.25)).mean(axis=1),
+        )
+    )
+
+
+def studio_loss(basis_cp43: np.ndarray, tgt_cp3: np.ndarray, tgt_tone: np.ndarray, params: np.ndarray) -> float:
+    w_sky, w_key, w_spec, w_env, tint_r, tint_b, gamma = params
+    lin = np.tensordot(basis_cp43, np.array([w_sky, w_key, w_spec, w_env], np.float32), axes=([2], [0]))
+    lin = np.maximum(lin * np.array([tint_r, 1.0, tint_b], np.float32), 0.0)
+    if abs(gamma - 1.0) > 1e-4:
+        lin = np.power(lin, np.float32(gamma))
+    pred = np.clip(cr._linear_to_srgb(np.clip(lin, 0.0, 1.0)) * 255.0 + 0.5, 0.0, 255.0)
+    rgb_mae = float(np.abs(pred - tgt_cp3).mean() / 255.0)
+    tone_mae = float(np.abs(_tone_batch(pred) - tgt_tone).mean())
+    return rgb_mae + tone_mae
+
+
+def fit_studio(basis_cp43: np.ndarray, tgt_cp3: np.ndarray) -> np.ndarray:
+    """Deterministic coordinate search over the 7 studio light/tone parameters."""
+    b32 = basis_cp43.astype(np.float32)
+    t32 = tgt_cp3.astype(np.float32)
+    tgt_tone = _tone_batch(t32)
+    x = STUDIO_X0.copy()
+    best = studio_loss(b32, t32, tgt_tone, x)
+    steps = STUDIO_STEPS.copy()
+    for _ in range(5):
+        improved = True
+        while improved:
+            improved = False
+            for j, (lo, hi) in enumerate(STUDIO_BOUNDS):
+                for sgn in (1.0, -1.0):
+                    cand = x.copy()
+                    cand[j] = np.clip(x[j] + sgn * steps[j], lo, hi)
+                    if cand[j] == x[j]:
+                        continue
+                    val = studio_loss(b32, t32, tgt_tone, cand)
+                    if val < best - 1e-5:
+                        best, x = val, cand
+                        improved = True
+                        break
+        steps *= 0.5
+    return np.round(x, 4)
 
 
 def training_mask(rgba, ref, known):
@@ -167,9 +291,10 @@ def train_lights(pics, stats, archive, inks):
         shapes = list(pool.map(framing.silhouette, tasks))
     training = [{} for _ in pics]
     fits = {}
+    splits = [*study_splits(names), (("all", -1), np.arange(len(names)), np.array([], int))]
     with jobpool.acquire("tone", 800_000_000):
         aspects = np.array([c.shape[1] / c.shape[0] for c, _, _ in shapes])
-        for key, train, _ in study_splits(names):
+        for key, train, _ in splits:
             makers = [stats[names[i]][1] for i in train]
             ref, known = g._multi_maker_dxt5_ref([pics[i][1] for i in train], makers)
             masks = [training_mask(pics[i][2], ref, known) for i in train]
@@ -179,21 +304,73 @@ def train_lights(pics, stats, archive, inks):
                 training[i][key] = (fits[key], mask)
     tasks = [(archive, stats[n][0], inks[i], rgba, training[i]) for i, (n, _, rgba) in enumerate(pics)]
     with jobpool.executor(4, "light grid", 700_000_000, initializer=framing.init) as pool:
-        rows = list(pool.map(sample_grid, tasks))
+        rows = list(pool.map(sample_basis, tasks))
     choices = {}
-    for key, train, test in study_splits(names):
-        loss = np.mean([rows[i][key] for i in train], axis=0)
-        winner = LIGHT_GRID[loss.argmin()]
-        print(key, len(train), len(test), winner, loss.min(), flush=True)
-        choices[key] = winner
+    with jobpool.acquire("tone", 800_000_000):
+        for key, train, test in splits:
+            tr_b = np.stack([rows[i][key][0] for i in train])
+            tr_t = np.stack([rows[i][key][1] for i in train])
+            winner = fit_studio(tr_b, tr_t)
+            print("studio", key, len(train), len(test), winner.tolist(), flush=True)
+            choices[key] = winner
+    full_lt = studio_lighting(choices[("all", -1)])
+    if full_lt != cr.GARAGE_STUDIO:
+        raise ValueError(f"update GARAGE_STUDIO to {full_lt}")
     return fits, choices
 
 
-def selected_light(scene, frame, params):
-    env, ambient, key, exposure, lift = map(float, params)
-    with occlusion_lift(lift):
-        colour, alpha = cr.shade(scene, frame, cr.Lighting("refit", env, ambient, key))
-    return g.Image.from_array(cr.to_rgba(colour * exposure, alpha, *g.RENDER_SIZE))
+def _legacy_scene(archive, sid):
+    """Pre-#550 studio scene: untextured chrome swatch [0.85, 0.86, 0.88] and LOW_POWER override."""
+    scene = cr.load_scene(archive, sid, interior=False)
+    for mat in scene.materials:
+        if mat.kind == "chrome":
+            mat.texture, mat.packed = None, False
+            mat.colour = np.array([0.85, 0.86, 0.88], np.float32)
+        if mat.paint is not None and (
+            mat.paint.power < LEGACY_LOW_POWER_FLOOR or mat.paint.bias > LEGACY_LOW_POWER_BIAS
+        ):
+            p = mat.paint
+            mat.paint = cr.Paint(
+                p.c2,
+                p.c3,
+                max(p.power, LEGACY_LOW_POWER_FLOOR),
+                min(p.bias, LEGACY_LOW_POWER_BIAS),
+                p.metallic,
+                p.reflection,
+            )
+    return scene
+
+
+def _paint_override_scene(scene: cr.Scene) -> tuple[cr.Scene, bool]:
+    """Copy `scene` with only the legacy LOW_POWER_FLOOR/LOW_POWER_BIAS override restored."""
+    p0 = scene.info["paint"]
+    affected = p0.power < LEGACY_LOW_POWER_FLOOR or p0.bias > LEGACY_LOW_POWER_BIAS
+    if not affected:
+        return scene, False
+    p_ov = cr.Paint(
+        p0.c2,
+        p0.c3,
+        max(p0.power, LEGACY_LOW_POWER_FLOOR),
+        min(p0.bias, LEGACY_LOW_POWER_BIAS),
+        p0.metallic,
+        p0.reflection,
+    )
+    mats = [cr.Material(**{**m.__dict__, "paint": p_ov}) if m.paint is not None else m for m in scene.materials]
+    return cr.Scene(
+        scene.pos,
+        scene.nrm,
+        scene.uv,
+        scene.ao,
+        scene.mat,
+        mats,
+        scene.inside,
+        scene.lamp,
+        scene.lamps,
+        scene.tag,
+        scene.info,
+        scene.trans_order,
+        scene.fibre,
+    ), True
 
 
 def inputs():
@@ -217,7 +394,6 @@ PEAKS = np.arange(70, 121, 2)
 
 def peak_losses(model, target):
     """Mean |target - peak * model| for each peak, without a pixels x peaks temporary."""
-    # Start with positive residuals and flip their sign as each crosses zero.
     pivot = np.full_like(target, np.inf)
     np.divide(target, model, out=pivot, where=model > 0)
     bins = np.searchsorted(PEAKS, pivot)
@@ -236,14 +412,12 @@ def shadow_loss(alpha):
     strip = alpha[g.PANEL[3] :]
     solid = strip >= 250
     edge = len(strip) - 1 - solid[::-1].argmax(axis=0)
-    # The first row includes edge antialiasing. Fit on d >= 2, score on d >= 1.
     y, x = np.nonzero(solid.any(axis=0) & (np.arange(len(strip))[:, None] >= edge + 2))
     mask = Image.fromarray(solid.astype(np.uint8) * 255)
     target = strip[y, x].astype(float)
     blurred = {s: np.asarray(mask.filter(ImageFilter.GaussianBlur(s))) for s in {shape[0] for shape in SHAPES}}
     rows = []
     for sigma, dx, dy in SHAPES:
-        # Extend the first visible row up under the panel.
         model = blurred[sigma][np.maximum(y - dy, 0), np.clip(x - dx, 0, len(edge) - 1)] / 255
         rows.append(peak_losses(model, target))
     return np.array(rows)
@@ -266,32 +440,31 @@ def shadow_card(alpha, ink, coeff, params):
 
 def render(task):
     archive, sid, ink, plans, shadow = task
-    scene = cr.load_scene(archive, sid)
+    scene = cr.load_scene(archive, sid, interior=False)
     frame = cr.rasterize(scene, cr._View(scene, cr.VANILLA_CAMERA, *g.RENDER_SIZE))
-    studio = g.Image.from_array(cr.to_rgba(*cr.shade(scene, frame), *g.RENDER_SIZE))
+    old_scene = _legacy_scene(archive, sid)
+    studio = g.Image.from_array(cr.to_rgba(*cr.shade(old_scene, frame, cr.DAY), *g.RENDER_SIZE, cr.DAY))
     base = g.Image.from_array(albedo(scene, frame))
     places = {group: placement(studio, ink, coeff) for group, (coeff, _) in plans.items()}
     images = {}
+    ov_scene, affected = _paint_override_scene(scene)
+    images["affected"] = affected
     for group, place in places.items():
+        lt = studio_lighting(plans[group][1])
+        gar_img = g.Image.from_array(cr.to_rgba(*cr.shade(scene, frame, lt), *g.RENDER_SIZE, lt))
         images[group + "studio"] = place(studio)
         images[group + "albedo"] = place(base)
-        images[group + "refit"] = place(selected_light(scene, frame, plans[group][1]))
-    # Actual garage pipeline, with its own tight crop and overflow strips.
-    bare = cr.to_rgba(*cr.shade(scene, frame, shadow=False), *g.RENDER_SIZE)
+        images[group + "garage"] = place(gar_img)
+        if affected:
+            ov_img = g.Image.from_array(cr.to_rgba(*cr.shade(ov_scene, frame, lt), *g.RENDER_SIZE, lt))
+            images[group + "override"] = place(ov_img)
+        else:
+            images[group + "override"] = images[group + "garage"]
+    bare = cr.to_rgba(*cr.shade(scene, frame, cr.GARAGE_STUDIO, shadow=False), *g.RENDER_SIZE, cr.GARAGE_STUDIO)
     images["floor"] = shadow_card(bare[..., 3], ink, plans[""][0], shadow)
     missing = {m.kind for m in scene.materials if m.texture is None and m.kind not in (*cr.PAINT_KINDS, "glass")}
-    # Change only the two picture overrides. Keep entry zero, materials,
-    # geometry, exposure and even the rasterized samples fixed.
-    with patch.object(cr, "picture_paint", cr.Paint):
-        raw = cr.load_scene(archive, sid)
-    images["affected"] = scene.info["paint"] != raw.info["paint"]
-    images["raw"] = (
-        places[""](g.Image.from_array(cr.to_rgba(*cr.shade(raw, frame), *g.RENDER_SIZE)))
-        if images["affected"]
-        else images["studio"]
-    )
-    del scene, raw, frame
-    scene = cr.load_scene(archive, sid, physical=True)
+    del scene, old_scene, ov_scene, frame
+    scene = cr.load_scene(archive, sid, interior=False, physical=True)
     frame = cr.rasterize(scene, cr._View(scene, cr.VANILLA_CAMERA, *g.RENDER_SIZE))
     lamps = cr.dsf_lamp_rgb(scene.lamps, cr.DAY_LIT)
     colour, alpha = cr.shade(scene, frame, cr.DAY_LIT, lamps)
@@ -398,8 +571,6 @@ def median_profiles(actual, folds):
 
 
 def shadow_scores(names, profiles):
-    # Compare at common offsets, aligned to each image's own lower contour.
-    # Preserve unpaired profiles too, including all observable vanilla tails.
     with (OUT / "shadow.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["picture", "mode", "offset", "columns", "mean", "p50", "p90", "max"])
@@ -423,8 +594,6 @@ def shadow_scores(names, profiles):
     def means(mask, errors):
         return np.column_stack([np.nanmean(np.where(mask, d, np.nan), axis=(1, 2)) for d in errors])
 
-    # The tight crop can move the last solid sample. Reproduce #698 first,
-    # then score every method on exactly the same three-way support.
     print("original shadow / absent / median", means(paired, losses[:3]).mean(axis=0))
     paired &= np.isfinite(floor)
     if not paired.any(axis=(1, 2)).all():
@@ -458,7 +627,7 @@ def report(names, scores, shadows, affected):
             for mode, rows in scores.items():
                 if np.isfinite(rows[i, 0]):
                     writer.writerow([name, folds[i], holdout[i], unseen[i], affected[i], mode, *rows[i], *shadows[i]])
-    strict = np.isfinite(scores["strict_studio"][:, 0])
+    strict = np.isfinite(scores["strict_garage"][:, 0])
     for label, subset in (
         ("all", np.ones(len(names), bool)),
         ("held out", holdout),
@@ -467,16 +636,17 @@ def report(names, scores, shadows, affected):
         ("affected strict", affected & strict),
         ("strict", strict),
     ):
-        modes = {k: v for k, v in scores.items() if k.startswith("strict_") == (label == "strict")}
+        use_strict = label in ("strict", "affected strict")
+        modes = {k: v for k, v in scores.items() if k.startswith("strict_") == use_strict}
         for f in range(5):
             sel = subset & (folds == f)
             if sel.any():
                 print(label, f, sel.sum(), {k: np.round(v[sel, :2].mean(axis=0), 5).tolist() for k, v in modes.items()})
         print(label, subset.sum(), "RGB tone", *g.TONE_KEYS, "pixels")
-        base = modes["strict_studio" if label == "strict" else "studio"]
+        base = modes["strict_garage" if use_strict else "garage"]
         for mode, rows in modes.items():
             wins = np.sum(base[subset, :2] < rows[subset, :2], axis=0)
-            print(mode, rows[subset].mean(axis=0).round(5), "studio wins", wins)
+            print(mode, rows[subset].mean(axis=0).round(5), "garage wins", wins)
         wins = np.sum(shadows[subset, 3:] < shadows[subset, :3], axis=0)
         print("shadow / absent / median / fitted", shadows[subset].mean(axis=0), "fit wins", wins)
 
@@ -487,10 +657,10 @@ def evaluate(pics):
         rows, profiles, missing, affected = [], [], Counter(), []
         for name, _, rgba in pics:
             with np.load(OUT / f"{name}.npz") as data:
-                modes = ("studio", "day_lit", "albedo", "refit")
-                images = {mode: data[mode] for mode in (*modes, "raw")}
+                modes = ("studio", "day_lit", "albedo", "garage", "override")
+                images = {mode: data[mode] for mode in modes}
                 row = errors(rgba, images, backdrop)
-                if "strict_studio" in data:
+                if "strict_garage" in data:
                     strict = {"strict_" + mode: data["strict_" + mode] for mode in modes}
                     row.update(errors(rgba, strict, backdrop))
                 rows.append(row)

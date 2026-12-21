@@ -461,14 +461,14 @@ ENTRY = {
 
 
 def test_paint_entry_is_drawn_as_stored():
-    """A low-power entry shows colour 3 almost everywhere, as the game draws it (#291): no
-    picture-model floor on the power in the compare renders."""
+    """A low-power entry shows colour 3 almost everywhere, as GPCH 26 draws it (#291, #550):
+    both compare renders and garage pictures pass through the stored Fresnel power and bias."""
     p = cr.Paint.entry(ENTRY)
     facing = p.at(np.array([0.9]))[0]
     assert facing[0] > 0.3  # mostly colour 3 (0.494) even facing the camera
     assert (p.reflection, p.reflection_power, p.sheen, p.sheen_power) == (0.5, 1.0, 0.1, 5.0)
     picture = cr.picture_paint(p.c2, p.c3, p.power, p.bias, False)
-    assert picture.at(np.array([0.9]))[0][0] < 0.12  # the garage picture keeps its model
+    assert np.allclose(picture.at(np.array([0.9])), facing)
 
 
 def _paint_terms(p, cos_v):
