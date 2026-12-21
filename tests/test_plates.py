@@ -526,3 +526,91 @@ def test_degenerate_and_non_finite_plate_dimensions_rejected():
             pass
         else:
             raise AssertionError(f"accepted invalid forza_mesh {label}")
+
+
+def _lamp_section(tris_pts, normal, name="bumperRa"):
+    """Build a minimal Forza-space carbin.Section with technique `numplate` at LOD 1."""
+    from dsfforza.formats import carbin
+
+    verts = []
+    idx = []
+    for tri in tris_pts:
+        for p in tri:
+            idx.append(len(verts))
+            verts.append(carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), normal, b"\x00\x00\x00\x00"))
+    sub = carbin.SubSection("numplate", 1, 4, (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0), idx)
+    return carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, verts, [sub], 3)
+
+
+def test_lamp_aim_reads_down_up_inward_and_closed_housing():
+    from types import SimpleNamespace
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    # Rear in Forza coords has +z (DSF -z < z_mid = 0.0); view s = +x_forza, ns = +nx_forza.
+    down = _lamp_section([[(-0.15, 0.5, 2.0), (0.15, 0.5, 2.0), (0.0, 0.5, 1.95)]], (0.0, -1.0, 0.0))
+    assert P.lamp_aim([down], "rear", place, 0.0) == "down"
+    assert abs(P.lamp_height([(-0.15, 0.15, 0.50, 0.51)], 0.12, "down") - (0.50 - 0.06 - P.PX)) < 1e-9
+
+    # Upward bumper-mounted plate lamps (BMW_2002Turbo_73): plate goes ABOVE the lamp.
+    up = _lamp_section([[(-0.15, 0.2, 2.0), (0.15, 0.2, 2.0), (0.0, 0.2, 1.95)]], (0.0, 0.85, 0.2))
+    assert P.lamp_aim([up], "rear", place, 0.0) == "up"
+    assert abs(P.lamp_height([(-0.15, 0.15, 0.20, 0.21)], 0.12, "up") - (0.21 + 0.06 + P.PX)) < 1e-9
+
+    # Flanking side lamps in one subsection (RUF_Yellowbird_87 / EAE_Speedster_12):
+    # left lamp at s = -0.25 shines +s (+nx_forza), right lamp at s = +0.25 shines -s (-nx_forza).
+    left = _lamp_section([[(-0.25, 0.30, 2.0), (-0.25, 0.34, 2.0), (-0.25, 0.32, 1.95)]], (0.98, 0.0, 0.0))
+    right = _lamp_section([[(0.25, 0.30, 2.0), (0.25, 0.34, 2.0), (0.25, 0.32, 1.95)]], (-0.98, 0.0, 0.0))
+    assert P.lamp_aim([left, right], "rear", place, 0.0) == "inward"
+    assert abs(P.lamp_height([(-0.25, 0.25, 0.30, 0.34)], 0.12, "inward") - 0.32) < 1e-9
+
+    # Closed 3D housing whose opposing faces cancel out falls back to box aspect.
+    closed = [
+        _lamp_section([[(-0.1, 0.5, 2.0), (0.1, 0.5, 2.0), (0.0, 0.5, 1.95)]], (0.0, 1.0, 0.0)),
+        _lamp_section([[(-0.1, 0.5, 2.0), (0.1, 0.5, 2.0), (0.0, 0.5, 1.95)]], (0.0, -1.0, 0.0)),
+    ]
+    assert P.lamp_aim(closed, "rear", place, 0.0) == ""
+    assert abs(P.lamp_height([(-0.1, 0.1, 0.50, 0.51)], 0.12, "") - (0.50 - 0.06 - P.PX)) < 1e-9
+
+
+def test_emblem_blocked_pocket_rejected_while_keyhole_pocket_kept():
+    # Pocket (0.54 x 0.13 m) with a large central emblem (> POCKET_EMBLEM_DROP) cannot be
+    # cleared inside the pocket (BMW_Z4GT3_10 / FER_FXX_05); it is rejected and falls
+    # through to the clean face below.
+    pocket = boot_lid_pocket(width=0.54, y0=0.72, y1=0.85)
+    big_badge = rear_quad(-0.06, 0.06, 0.74, 0.83, -1.988, cls=4, feat=P.FEAT_BADGE)
+    host = P.HostPlate("rear", (0.0, 0.45, -2.1), SIZE, (0, 0), 2)
+    plate = P.plan_end(pocket + big_badge, "rear", host, 0.45, 0.0, 0.9)
+    assert plate.source != "pocket" and plate.centre[1] < 0.65, plate
+
+    # Real plate pocket with a small internal keyhole/bezel (<= POCKET_EMBLEM_DROP, e.g.
+    # CHE_CorvetteZR1_70 / FOR_Pinto_71) stays full-sized in its pocket.
+    small_badge = rear_quad(-0.02, 0.02, 0.77, 0.80, -1.988, cls=4, feat=P.FEAT_BADGE)
+    plate_kept = P.plan_end(pocket + small_badge, "rear", host, 0.45, 0.0, 0.9)
+    assert plate_kept.source == "pocket" and abs(plate_kept.centre[1] - 0.785) < 0.02, plate_kept
+
+
+def test_pocket_shrinks_above_vanilla_min_to_clear_protruding_upper_badge():
+    # A large host plate (0.35 x 0.15 m) filling a 0.56 x 0.17 m pocket whose upper lip
+    # holds a protruding badge 5 cm closer than the floor (BMW_M5_12): shrinking slightly
+    # (staying >= VANILLA_MIN_PLATE) clears the badge and keeps the plate flush on the floor.
+    pocket = boot_lid_pocket(depth=0.05, width=0.56, y0=0.70, y1=0.87)
+    upper_badge = rear_quad(-0.04, 0.04, 0.85, 0.91, -2.005, cls=4, feat=P.FEAT_BADGE)
+    host = P.HostPlate("rear", (0.0, 0.78, -2.0), (0.35, 0.15), (0, 0), 2)
+    plate = P.plan_end(pocket + upper_badge, "rear", host, 0.78, 0.0, 0.9)
+    assert plate.source == "pocket", plate
+    assert plate.size[0] >= P.VANILLA_MIN_PLATE[0] and plate.size[1] >= P.VANILLA_MIN_PLATE[1], plate
+    assert plate.centre[1] + plate.size[1] / 2 <= 0.852, plate
+    # Flush with the pocket floor (-1.95 - PROUD), not pushed 5 cm out by the upper badge (-2.005).
+    assert abs(plate.depth - (-1.95 - P.PROUD)) < 0.005, plate
+
+
+def test_pocket_exact_cells_ignore_protruding_side_walls_outside_plate():
+    # Narrow deep pocket (0.22 x 0.14 m, walls 12 cm deep; PAG_ZondaCinque_09): the
+    # 0.20 m plate fits inside the walls, so cells just outside the plate rectangle must
+    # not pull its depth 12 cm out into mid-air.
+    floor = rear_quad(-0.11, 0.11, 0.30, 0.44, -2.00, name="bumperRa")
+    walls = framed(-0.11, 0.11, 0.30, 0.44, -2.12, outer=(-0.8, 0.8, 0.10, 0.70), name="bumperRa")
+    host = P.HostPlate("rear", (0.0, 0.37, -2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(floor + walls, "rear", host, 0.37, 0.0, 0.9)
+    assert plate.source == "pocket", plate
+    assert abs(plate.depth - (-2.00 - P.PROUD)) < 0.005, plate
