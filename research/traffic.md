@@ -652,8 +652,8 @@ each of ED, EF and model audio** with no crash or map-storage refusal (player dr
 + 2 vanilla). Each map past 45 commits one 4 KiB page (reused on reset). A scripted
 release/reload follow-up stalled in Shift overview at 43 nodes (below the boundary; tracked
 under VM pause `#589`). Unverified: `#586` garage-swap reproduction, live release/reload,
-Epilogue (`#584`), 60-slot coverage (`#566`), and audible engine-sound check (VM audio is
-muted).
+60-slot coverage (`#566`), and audible engine-sound check (VM audio is muted). Epilogue
+switching (`#584`) had a separate cause in `TrafficSpooler`, documented below.
 
 ### Vehicle spec manager map
 
@@ -982,3 +982,100 @@ Verified end to end via `dsff car_manager traffic` CLI on VM 2 (24-package overl
 | vanilla (`ambient --off`) | 48.1 | 20.8 ms | 38.1% | 23.2% | 7.3% | 53.6 | 1131 MB | 0.3% (IV) |
 
 No measurable frame-time cost (+27 MB peak private memory).
+
+## 8. Mid-world traffic set switches with live owners (#584)
+
+**Confirmed-static, 2026-12-21** (`Driver.exe` 1.04 as above). When a vehicle is
+built (`008D1380 -> 008D1475`), swapped (`008D8A9C` / `008D8A75`), or requested
+by Lua (`0066E67C` / `0066E6BC`), it registers ownership through
+`TrafficSpooler::Request(id)` (`005A7860`) and releases through
+`TrafficSpooler::Release(id)` (`005A78D0`). Both functions scan the resident
+traffic list at `[spooler + 0x330]` first (`005A786D..005A7892`,
+`005A78DC..005A7902`): whenever `id` is already in `+0x330`, **both return
+immediately without recording or decrementing a reference in the non-traffic
+resident list `+0x5A4` (`+0x998`)**.
+
+When `civilianTraffic.setTrafficSettingsName` (`0076FDF0`) switches sets
+mid-world, it calls `RequestTrafficVehicles` (`005A79F0`) -> `ApplyTrafficList`
+(`005A7490`; only two callers in the binary: `005A7A39` and the queue-drain
+tail jump `005A7B63`). In `005A7490`:
+
+1. **Retiring models are unloaded regardless of live vehicles (`005A76AD..005A774A`).**
+   Every model in old `+0x330` that is absent from the new list (`+0x000..+0xC8`)
+   is passed straight to `0059DB20` (unload kind-0 slot) and `005A8660` (unload
+   LODs), unless `id == [spooler + 0xDB4]` (`SetAsPlayerVehicle`, `005A6250` —
+   which is not updated automatically when the player spawns or zaps into a
+   traffic car). Unloading destroys its class-`0xF8` vehicle spec (`0086BB40`)
+   and frees its kind-0 slot; incoming models from the new set overwrite its
+   `NONR` / `UPVH` buffer while the live vehicle continues rendering:
+   - Render worker crash (`008A37CD` / `008A37D6` / `00408F7C` under
+     `008A21C6` / `008A2197 <- ShiftRenderCache_FinalizeEntry 00BB7306`):
+     `008A37BA` reads part types from `[spec + 0x4850] + 0x60` (`NONR` UPVH
+     parts) and indexes stack/heap with the corrupted word.
+   - Lighting crash (`008E6B83 <- 008E7D7C <- 008C5431 <- 0049B8B0`):
+     `VehicleLights::Init` (`008E82B0`) caches `[spec + 0x488C]` (UPVH light
+     flares in `NONR`) at `[vehicle_lights + 0x2B8]`; `008E7C3C` dereferences
+     a corrupted flare entry into `008E6B80`.
+2. **Incoming models strip `+0x5A4` refcounts (`005A776E..005A77DF`).** Any
+   model entering `+0x330` from `+0x5A4` is erased from `+0x5A4` with its
+   reference count discarded, so a second switch away would unload it too.
+3. **Re-adopting a tag-1 model traps (`005A756D..005A759B`).** Traffic models
+   load with spooler tag `1` (`0059DB40(0, id, 0, 1)`), non-traffic models with
+   tag `0` (`prio 2`). `UnloadNonTraffic` (`005A7250`) already checks
+   `0059CD20(0, id)` and passes `tag ? 1 : 2` to `0059DB20`, so a retiring
+   traffic model retained in `+0x5A4` unloads cleanly once its last owner
+   releases. However, if a later switch re-includes that model while it is
+   still in `+0x5A4` (outside `+0x330`) with tag `1` and `id != [spooler + 0xDB4]`,
+   `005A7490` executes `int3` at `005A759B`.
+
+This accounts for every observation in #584: with the car manager's fixed
+port-filled sets (`runtime_pool=0`), Chapter 7 and Epilogue carry disjoint port
+subsets at 41 slots (and port 10/6/12 are in Chapter 7 but not Epilogue at 50
+slots, whereas Chapter 1 keeps port 10), so driving a Chapter-7-only port (or
+leaving any Chapter-7-only vehicle alive when `ClearAreaOfVehicles` is skipped
+while traffic is off) across an Epilogue switch unloads its model out from
+under it. Vanilla Epilogue and `-ProbeIds 136` (in both Chapter 7 and Epilogue)
+keep the player's car in `+0x330`; live pools (`runtime_pool=1`) hold ports in
+`+0x5A4` with native refcounts instead of `+0x330`.
+
+**Implementation (`tools/asi/src/mod_traffic.cpp`).** The `TrafficSpooler`
+transition guards now install whenever `[traffic] enabled=1`, independent of
+`runtime_pool` and `pools.bin` (extending the `#677` guards at `005A7C62` and
+`005A7A39` to fixed sets as well):
+
+- `request_hook` (`005A7860`) and `release_hook` (`005A78D0`) track live
+  references in `g_traffic_refs[id]` whenever `id` is in `+0x330` (and reset on
+  `005A6D20` construct and `005A7360` clear).
+- `apply_traffic_set` (reached from both `005A7A39` via `start_traffic_set` and
+  `005A7B63` tail-jump from `PopQueue`):
+  1. Moves retiring `+0x330` models with `g_traffic_refs[id] > 0` into `+0x5A4`
+     (`005A7E30`, unlinking from `+0x330` as at `005A771C`) so `005A7490` leaves
+     them loaded; when their remaining owners call `005A78D0`, `+0x5A4` drains
+     and unloads them through `005A7250`.
+  2. Re-adopts any `+0x5A4` model entering the new list that is already loaded
+     with `0059CD20(0, id) != 0` back into `+0x330` before `005A7490` runs, so
+     loop 1 (`005A7520`) keeps it without reaching `005A759B: int3`.
+  3. Preserves positive `+0x5A4` refcounts of tag-0 models stripped by
+     `005A776E` into `g_traffic_refs[id]`.
+
+**Verification (offline & runtime, 2026-12-21).** `tools/asi/build.ps1 -Test`
+exercises the real `005A7860`, `005A78D0`, `005A79F0`, `005A7490`, `005A7A50`
+(`005A7B63`), and `005A7360` paths on a fixture spooler (guard install without
+`pools.bin`, byte-mismatch rollback, retiring live vs 0-ref models, tag-1
+round-trip re-adoption without `int3`, tag-0 entry refcount preservation,
+deferred queue-drain switch, and final release queueing native unload).
+
+In game (headless VMs, 24-package overlay, fixed port-filled traffic sets with
+`runtime_pool=0`, `crash_log=1`, Chapter 7 save switching mid-world to Epilogue
+via `civilianTraffic.setTrafficSettingsName("Epilogue", 0)`):
+
+| Run | Slots | Build | Player car & script | Outcome |
+| --- | ---: | --- | --- | --- |
+| `vm1-20261221-083425` | 41 | before | model 136 (in both Ch7 & Epilogue), clear | passed (`finished`, 0 faults, 12 Epilogue ports) |
+| `vm2-20261221-083741` | 50 | before | model 136 (in both Ch7 & Epilogue), clear | passed (`finished`, 0 faults, 21 Epilogue ports) |
+| `vm1-20261221-084657` | 50 | before | model 136 (in both Ch7 & Epilogue), no clear | passed (`finished`, 0 faults) |
+| `vm1-20261221-084429` | 41 | before | port 10 (Ch7 only, not in Epilogue), clear | **crashed** 1 s after switch: `C0000005` at `008A37D6` (`008A21C6 <- 00BB7306`) on both render threads after ports 5 & 24 overwrote slot |
+| `vm1-20261221-090428` | 50 | before | port 10 (Ch7 only, not in Epilogue), clear | **crashed** 118 ms after switch: `C0000005` at `00408F7C` (`008A32E3 <- 008A3C2B <- 008A44C2 <- 008A2197 <- 00BB7306`) on both render threads after port 18 overwrote slot |
+| `vm2-20261221-090431` | 41 | **after** | port 10, round-trip `Ch7 -> Epilogue -> Ch7 -> Epilogue` (160 s) | **passed** (`finished`, 0 faults, top 124.1 mph): retained model 10 (2 refs), re-adopted (2 refs, no `int3`), retained again (2 refs); all 12 Epilogue ports spawned |
+| `vm1-20261221-090716` | 50 | **after** | port 10, round-trip `Ch7 -> Epilogue -> Ch7 -> Epilogue` (160 s) | **passed** (`finished`, 0 faults, top 103.9 mph): retained model 10 (2 refs), re-adopted (2 refs, no `int3`), retained again (2 refs); all 21 Epilogue ports spawned |
+| `vm1-20261221-091208` | 50 | **after** | port 10, no clear / no `Busy()` wait (90 s) | **passed** (`finished`, 0 faults, top 101.3 mph): deferred 36-model switch until 1 queued op drained (`005A7A39`), then `PopQueue` tail-jump (`005A7B63`) retained model 10 (2 refs); all 21 Epilogue ports spawned |
