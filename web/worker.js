@@ -23,6 +23,7 @@ let lastMountedForzaPaths = [];
 let lastOpfsMtimesText = null;
 let lastOpfsEntryCount = 0;
 let hasSyncedOpfs = false;
+let lastDamageHostGen = -1;
 const restoredBundleFingerprints = new Map();
 
 const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
@@ -136,6 +137,7 @@ export function resetWorkerOpfsState() {
   lastOpfsMtimesText = null;
   lastOpfsEntryCount = 0;
   hasSyncedOpfs = false;
+  lastDamageHostGen = -1;
   restoredBundleFingerprints.clear();
 }
 
@@ -1302,11 +1304,17 @@ async function handleBackdropAbort() {
 }
 
 async function handleBuildCar(id, payload) {
-  const { job } = payload;
+  const { job, damageHostGen } = payload;
   sendProgress(id, "convert", `Converting ${job.media}...`);
 
   // Pick up any damage-host cache files written mid-build by sibling workers.
-  await syncDamageHostFromOpfs(py.FS);
+  // Skip the OPFS directory walk when no sibling has written a new damage-host entry since our last sync.
+  if (typeof damageHostGen !== "number" || damageHostGen !== lastDamageHostGen) {
+    await syncDamageHostFromOpfs(py.FS);
+    if (typeof damageHostGen === "number") {
+      lastDamageHostGen = damageHostGen;
+    }
+  }
   const damageBefore = snapshotDamageHostFiles(py.FS);
 
   py.globals.set("_dsff_job_json", JSON.stringify(job));

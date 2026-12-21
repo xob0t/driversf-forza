@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 14
+ABI_VERSION = 15
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -1140,6 +1140,101 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
             _C_DBL_P,
             _C_I32_P,
             _C_I32_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_emblem_cluster_3d": (
+        [_C_DBL_P, _C_I64, _C_DBL, _C_I32_P],
+        _C_I32,
+    ),
+    "dsff_emblem_rasterize": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_U8_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_U8_P,
+            _C_FLT_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_car_render_shade_studio": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_FLT_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I64,
+            _C_DBL_P,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_DBL,
+            _C_I32,
+            _C_I32,
+            _C_FLT_P,
+            _C_I32,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_DBL,
+            _C_DBL,
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_FLT_P,
+            _C_FLT_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_paint_solve": (
+        [_C_DBL_P, _C_DBL, _C_DBL, _C_I32, _C_DBL_P, _C_DBL_P, _C_I32, _C_DBL_P],
+        _C_I32,
+    ),
+    "dsff_dash_edram_to_srgb_u8": (
+        [_C_FLT_P, _C_I64, _C_I32, _C_I64, _C_U8_P, _C_I32, _C_U8_P, _C_I64],
+        _C_I32,
+    ),
+    "dsff_dash_downsample_2x2": (
+        [_C_FLT_P, _C_I64, _C_I32, _C_I32, _C_I32, _C_FLT_P],
+        _C_I32,
+    ),
+    "dsff_gr2_deltas": (
+        [
+            _C_I32,
+            _C_I32_P,
+            _C_U8_P,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32_P,
+            _C_DBL_P,
+            _C_DBL,
+            _C_DBL_P,
         ],
         _C_I32,
     ),
@@ -2380,11 +2475,26 @@ def wheel_side_depth_scatter(
     ng = int(n_grid)
     if ng <= 0 or depth_flat.size != ng * ng:
         return None
-    tc_c = np.ascontiguousarray(tc, dtype=np.float64).reshape(-1, 3, 3)
-    w_c = np.ascontiguousarray(w, dtype=np.float64).reshape(-1, 3)
+    tc_c = (
+        tc
+        if (tc.dtype == np.float64 and tc.flags.c_contiguous and tc.ndim == 3 and tc.shape[1:] == (3, 3))
+        else np.ascontiguousarray(tc, dtype=np.float64).reshape(-1, 3, 3)
+    )
+    w_c = (
+        w
+        if (w.dtype == np.float64 and w.flags.c_contiguous and w.ndim == 2 and w.shape[1] == 3)
+        else np.ascontiguousarray(w, dtype=np.float64).reshape(-1, 3)
+    )
     lo0, lo1, lo2, hi0, hi1, hi2 = box
     if needed_flat is not None:
-        nf_c = np.ascontiguousarray(needed_flat, dtype=np.uint8).ravel()
+        if (
+            isinstance(needed_flat, np.ndarray)
+            and needed_flat.dtype in (np.uint8, np.bool_)
+            and needed_flat.flags.c_contiguous
+        ):
+            nf_c = needed_flat.view(np.uint8).ravel()
+        else:
+            nf_c = np.ascontiguousarray(needed_flat, dtype=np.uint8).ravel()
         if nf_c.size != ng * ng:
             return None
         nf_p = nf_c.ctypes.data_as(_C_U8_P)
@@ -4497,10 +4607,26 @@ def uv1_lookup_handle(
         return None
     corners_p, edges_p, tnormals_p, tuvs_p = tri_data
     n_tris = len(corners_p)
-    vals_c = np.ascontiguousarray(grid_values, dtype=np.int64).ravel()
-    q_c = np.ascontiguousarray(q_pts, dtype=np.float64).reshape(-1, 3)
-    has_c = np.ascontiguousarray(has_nrm, dtype=np.uint8).ravel()
-    nrm_c = np.ascontiguousarray(nrm_pts, dtype=np.float64).reshape(-1, 3)
+    vals_c = (
+        grid_values
+        if (grid_values.dtype == np.int64 and grid_values.flags.c_contiguous and grid_values.ndim == 1)
+        else np.ascontiguousarray(grid_values, dtype=np.int64).ravel()
+    )
+    q_c = (
+        q_pts
+        if (q_pts.dtype == np.float64 and q_pts.flags.c_contiguous and q_pts.ndim == 2 and q_pts.shape[1] == 3)
+        else np.ascontiguousarray(q_pts, dtype=np.float64).reshape(-1, 3)
+    )
+    has_c = (
+        has_nrm.view(np.uint8).ravel()
+        if (isinstance(has_nrm, np.ndarray) and has_nrm.dtype in (np.uint8, np.bool_) and has_nrm.flags.c_contiguous)
+        else np.ascontiguousarray(has_nrm, dtype=np.uint8).ravel()
+    )
+    nrm_c = (
+        nrm_pts
+        if (nrm_pts.dtype == np.float64 and nrm_pts.flags.c_contiguous and nrm_pts.ndim == 2 and nrm_pts.shape[1] == 3)
+        else np.ascontiguousarray(nrm_pts, dtype=np.float64).reshape(-1, 3)
+    )
     n_q = len(q_c)
     if len(vals_c) != handle.n_pts or len(has_c) != n_q or len(nrm_c) != n_q or n_tris <= 0 or k <= 0:
         return None
@@ -4707,19 +4833,63 @@ def encode_vertices(
     lib = load()
     if lib is None or stride not in (32, 28, 20):
         return None
-    pos_c = np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+    pos_c = (
+        pos
+        if (
+            isinstance(pos, np.ndarray)
+            and pos.dtype == np.float64
+            and pos.flags.c_contiguous
+            and pos.ndim == 2
+            and pos.shape[1] == 3
+        )
+        else np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 3)
+    )
     n = len(pos_c)
     if n == 0:
         return b""
-    uv0_c = np.ascontiguousarray(uv0, dtype=np.float64).reshape(-1, 2)
-    nrm_c = np.ascontiguousarray(normal, dtype=np.float64).reshape(-1, 3)
-    sky_c = np.ascontiguousarray(sky, dtype=np.float64).ravel()
+    uv0_c = (
+        uv0
+        if (
+            isinstance(uv0, np.ndarray)
+            and uv0.dtype == np.float64
+            and uv0.flags.c_contiguous
+            and uv0.ndim == 2
+            and uv0.shape[1] == 2
+        )
+        else np.ascontiguousarray(uv0, dtype=np.float64).reshape(-1, 2)
+    )
+    nrm_c = (
+        normal
+        if (
+            isinstance(normal, np.ndarray)
+            and normal.dtype == np.float64
+            and normal.flags.c_contiguous
+            and normal.ndim == 2
+            and normal.shape[1] == 3
+        )
+        else np.ascontiguousarray(normal, dtype=np.float64).reshape(-1, 3)
+    )
+    sky_c = (
+        sky
+        if (isinstance(sky, np.ndarray) and sky.dtype == np.float64 and sky.flags.c_contiguous and sky.ndim == 1)
+        else np.ascontiguousarray(sky, dtype=np.float64).ravel()
+    )
     if len(uv0_c) != n or len(nrm_c) != n or len(sky_c) != n:
         return None
     if stride == 32:
         if uv1 is None:
             return None
-        uv1_c = np.ascontiguousarray(uv1, dtype=np.float64).reshape(-1, 2)
+        uv1_c = (
+            uv1
+            if (
+                isinstance(uv1, np.ndarray)
+                and uv1.dtype == np.float64
+                and uv1.flags.c_contiguous
+                and uv1.ndim == 2
+                and uv1.shape[1] == 2
+            )
+            else np.ascontiguousarray(uv1, dtype=np.float64).reshape(-1, 2)
+        )
         if len(uv1_c) != n:
             return None
         uv1_p = uv1_c.ctypes.data_as(_C_DBL_P)
@@ -4747,3 +4917,374 @@ def encode_vertices(
         out.ctypes.data_as(_C_U8_P),
     )
     return out.tobytes() if rc == 0 else None
+
+
+def emblem_cluster_3d(tri_p: np.ndarray, gap: float) -> np.ndarray | None:
+    """Exact C++ spatial-grid union-find clustering matching `gui_assets._cluster_triangles_3d`."""
+    lib = load()
+    if lib is None:
+        return None
+    tp = np.ascontiguousarray(tri_p, dtype=np.float64)
+    if tp.ndim != 3 or tp.shape[1:] != (3, 3):
+        return None
+    n = int(tp.shape[0])
+    out = np.empty(n, dtype=np.int32)
+    if n == 0:
+        return out
+    rc = lib.dsff_emblem_cluster_3d(
+        tp.ctypes.data_as(_C_DBL_P),
+        n,
+        float(gap),
+        out.ctypes.data_as(_C_I32_P),
+    )
+    return out if rc == 0 else None
+
+
+def emblem_rasterize(
+    px_x: np.ndarray,
+    px_y: np.ndarray,
+    z2: np.ndarray,
+    f_uv: np.ndarray,
+    f_cn: np.ndarray,
+    is_chrome: np.ndarray,
+    normal: np.ndarray,
+    tex_rgba: np.ndarray,
+    img_w: int,
+    img_h: int,
+    alpha_cut: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Exact C++ orthographic badge rasterizer matching `gui_assets._rasterize_emblem_cluster`."""
+    lib = load()
+    if lib is None or img_w <= 0 or img_h <= 0:
+        return None
+    x_c = np.ascontiguousarray(px_x, dtype=np.float64)
+    y_c = np.ascontiguousarray(px_y, dtype=np.float64)
+    z_c = np.ascontiguousarray(z2, dtype=np.float64)
+    uv_c = np.ascontiguousarray(f_uv, dtype=np.float64)
+    cn_c = np.ascontiguousarray(f_cn, dtype=np.float64)
+    ch_c = np.ascontiguousarray(is_chrome, dtype=np.uint8)
+    nrm_c = np.ascontiguousarray(normal, dtype=np.float64).ravel()
+    tex_c = np.ascontiguousarray(tex_rgba, dtype=np.uint8)
+    n_tris = int(x_c.shape[0])
+    if (
+        x_c.shape != (n_tris, 3)
+        or y_c.shape != (n_tris, 3)
+        or z_c.shape != (n_tris, 3)
+        or uv_c.shape != (n_tris, 3, 2)
+        or cn_c.shape != (n_tris, 3)
+        or ch_c.shape != (n_tris,)
+        or nrm_c.shape != (3,)
+        or tex_c.ndim != 3
+        or tex_c.shape[2] != 4
+    ):
+        return None
+    out_rgba = np.empty((img_h, img_w, 4), dtype=np.uint8)
+    out_ndot = np.empty((img_h, img_w), dtype=np.float32)
+    rc = lib.dsff_emblem_rasterize(
+        x_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P),
+        y_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P),
+        z_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P),
+        uv_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P),
+        cn_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P),
+        ch_c.ctypes.data_as(_C_U8_P) if n_tris else ctypes.cast(0, _C_U8_P),
+        n_tris,
+        nrm_c.ctypes.data_as(_C_DBL_P),
+        tex_c.ctypes.data_as(_C_U8_P),
+        int(tex_c.shape[0]),
+        int(tex_c.shape[1]),
+        int(img_w),
+        int(img_h),
+        int(alpha_cut),
+        out_rgba.ctypes.data_as(_C_U8_P),
+        out_ndot.ctypes.data_as(_C_FLT_P),
+    )
+    return (out_rgba, out_ndot) if rc == 0 else None
+
+
+def car_render_shade_studio(
+    nn: np.ndarray,
+    uv: np.ndarray,
+    occ_1d: np.ndarray,
+    rr: np.ndarray,
+    ao_1d: np.ndarray | None,
+    light: np.ndarray,
+    sh,
+    lighting,
+    mat_mode: int,
+    base_col: np.ndarray,
+    paint,
+    tex_u8: np.ndarray | None,
+    u8_srgb_lin: np.ndarray,
+    u8_f32: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Exact C++ studio shader matching `car_render._shade_studio`."""
+    lib = load()
+    if lib is None:
+        return None
+    nn_c = np.ascontiguousarray(nn, dtype=np.float64)
+    rr_c = np.ascontiguousarray(rr, dtype=np.float64)
+    occ_c = np.ascontiguousarray(occ_1d, dtype=np.float32).ravel()
+    light_c = np.ascontiguousarray(light, dtype=np.float64).ravel()
+    base_c = np.ascontiguousarray(base_col, dtype=np.float32).ravel()
+    n = int(nn_c.shape[0])
+    if nn_c.shape != (n, 3) or rr_c.shape != (n, 3) or len(occ_c) != n or len(light_c) != 3 or len(base_c) != 3:
+        return None
+    out_rgb = np.empty((n, 3), dtype=np.float32)
+    out_f = np.empty(n, dtype=np.float32)
+    if n == 0:
+        return out_rgb, out_f
+    if ao_1d is not None and lighting.ao_direct:
+        ao_c = np.ascontiguousarray(ao_1d, dtype=np.float64).ravel()
+        if len(ao_c) != n:
+            return None
+        ao_p = ao_c.ctypes.data_as(_C_DBL_P)
+    else:
+        ao_p = ctypes.cast(0, _C_DBL_P)
+    if tex_u8 is not None:
+        if tex_u8.dtype != np.uint8 or tex_u8.ndim != 3 or tex_u8.shape[2] != 4:
+            return None
+        uv_c = np.ascontiguousarray(uv, dtype=np.float64)
+        if uv_c.shape != (n, 2):
+            return None
+        tex_c = np.ascontiguousarray(tex_u8, dtype=np.uint8)
+        srgb_c = np.ascontiguousarray(u8_srgb_lin, dtype=np.float32)
+        f32_c = np.ascontiguousarray(u8_f32, dtype=np.float32)
+        uv_p = uv_c.ctypes.data_as(_C_DBL_P)
+        tex_p = tex_c.ctypes.data_as(_C_U8_P)
+        th, tw = int(tex_c.shape[0]), int(tex_c.shape[1])
+        srgb_p = srgb_c.ctypes.data_as(_C_FLT_P)
+        f32_p = f32_c.ctypes.data_as(_C_FLT_P)
+    else:
+        uv_p = ctypes.cast(0, _C_DBL_P)
+        tex_p = ctypes.cast(0, _C_U8_P)
+        th, tw = 0, 0
+        srgb_p = ctypes.cast(0, _C_FLT_P)
+        f32_p = ctypes.cast(0, _C_FLT_P)
+    if paint is not None:
+        c2_c = np.asarray(paint.c2, dtype=np.float32)
+        c3_c = np.asarray(paint.c3, dtype=np.float32)
+        has_paint = 1
+        c2_p = c2_c.ctypes.data_as(_C_FLT_P)
+        c3_p = c3_c.ctypes.data_as(_C_FLT_P)
+        p_pow = float(paint.power)
+        p_bias = float(paint.bias)
+    else:
+        has_paint = 0
+        c2_p = ctypes.cast(0, _C_FLT_P)
+        c3_p = ctypes.cast(0, _C_FLT_P)
+        p_pow = 1.0
+        p_bias = 0.0
+    spec_scale = float(lighting.key if lighting.spec is None else lighting.spec)
+    rc = lib.dsff_car_render_shade_studio(
+        nn_c.ctypes.data_as(_C_DBL_P),
+        uv_p,
+        occ_c.ctypes.data_as(_C_FLT_P),
+        rr_c.ctypes.data_as(_C_DBL_P),
+        ao_p,
+        n,
+        light_c.ctypes.data_as(_C_DBL_P),
+        float(sh.diffuse),
+        float(sh.f0),
+        float(sh.reflect),
+        float(sh.gloss),
+        float(sh.highlight),
+        float(sh.power),
+        float(lighting.env),
+        float(lighting.ambient),
+        float(lighting.key),
+        spec_scale,
+        float(lighting.ground),
+        1 if (lighting.ao_direct and ao_1d is not None) else 0,
+        int(mat_mode),
+        base_c.ctypes.data_as(_C_FLT_P),
+        has_paint,
+        c2_p,
+        c3_p,
+        p_pow,
+        p_bias,
+        tex_p,
+        th,
+        tw,
+        srgb_p,
+        f32_p,
+        out_rgb.ctypes.data_as(_C_FLT_P),
+        out_f.ctypes.data_as(_C_FLT_P),
+    )
+    return (out_rgb, out_f) if rc == 0 else None
+
+
+def paint_solve(t_lin: np.ndarray, light: float, la: float, iters: int, black, lut: np.ndarray) -> np.ndarray | None:
+    """Exact C++ paint albedo solver matching `convert/paint.py:_solve`."""
+    lib = load()
+    if lib is None:
+        return None
+    tl_c = np.ascontiguousarray(t_lin, dtype=np.float64).ravel()
+    if tl_c.shape != (3,):
+        return None
+    blk_arr = np.broadcast_to(np.asarray(black, dtype=np.float64), (3,))
+    blk_c = np.ascontiguousarray(blk_arr, dtype=np.float64)
+    lut_c = np.ascontiguousarray(lut, dtype=np.float64)
+    if lut_c.ndim != 4 or lut_c.shape[0] != lut_c.shape[1] or lut_c.shape[0] != lut_c.shape[2] or lut_c.shape[3] != 3:
+        return None
+    out = np.empty(3, dtype=np.float64)
+    rc = lib.dsff_paint_solve(
+        tl_c.ctypes.data_as(_C_DBL_P),
+        float(light),
+        float(la),
+        int(iters),
+        blk_c.ctypes.data_as(_C_DBL_P),
+        lut_c.ctypes.data_as(_C_DBL_P),
+        int(lut_c.shape[0]),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out if rc == 0 else None
+
+
+def dash_edram_to_srgb_u8(src: np.ndarray, lut: np.ndarray, dst: np.ndarray | None = None) -> np.ndarray | None:
+    """Exact C++ replacement for `dash_scene.edram_to_srgb_u8` (supports strided 3D RGB slices)."""
+    lib = load()
+    if lib is None:
+        return None
+    lut_c = (
+        lut
+        if (lut.dtype == np.uint8 and lut.flags.c_contiguous and lut.ndim == 1)
+        else np.ascontiguousarray(lut, dtype=np.uint8).ravel()
+    )
+    if (
+        src.dtype == np.float32
+        and src.ndim == 3
+        and src.strides[2] == 4
+        and src.strides[1] == src.shape[2] * 4
+        and src.strides[0] >= src.shape[1] * src.shape[2] * 4
+        and src.strides[0] % 4 == 0
+    ):
+        h = int(src.shape[0])
+        row_elems = int(src.shape[1] * src.shape[2])
+        src_row_stride = int(src.strides[0] // 4)
+        if (
+            dst is not None
+            and dst.dtype == np.uint8
+            and dst.shape == src.shape
+            and dst.flags.writeable
+            and dst.strides[2] == 1
+            and dst.strides[1] == dst.shape[2]
+            and dst.strides[0] >= row_elems
+        ):
+            out = dst
+            dst_row_stride = int(dst.strides[0])
+        else:
+            out = np.empty(src.shape, dtype=np.uint8)
+            dst_row_stride = row_elems
+        rc = lib.dsff_dash_edram_to_srgb_u8(
+            src.ctypes.data_as(_C_FLT_P),
+            src_row_stride,
+            h,
+            row_elems,
+            lut_c.ctypes.data_as(_C_U8_P),
+            int(lut_c.size),
+            out.ctypes.data_as(_C_U8_P),
+            dst_row_stride,
+        )
+        if rc != 0:
+            return None
+        if dst is not None and out is not dst:
+            dst[:] = out
+            return dst
+        return out
+    src_c = src if (src.dtype == np.float32 and src.flags.c_contiguous) else np.ascontiguousarray(src, dtype=np.float32)
+    out = (
+        dst
+        if (dst is not None and dst.dtype == np.uint8 and dst.shape == src_c.shape and dst.flags["C_CONTIGUOUS"])
+        else np.empty(src_c.shape, dtype=np.uint8)
+    )
+    rc = lib.dsff_dash_edram_to_srgb_u8(
+        src_c.ctypes.data_as(_C_FLT_P),
+        int(src_c.size),
+        1,
+        int(src_c.size),
+        lut_c.ctypes.data_as(_C_U8_P),
+        int(lut_c.size),
+        out.ctypes.data_as(_C_U8_P),
+        int(src_c.size),
+    )
+    if rc != 0:
+        return None
+    if dst is not None and out is not dst:
+        dst[:] = out
+        return dst
+    return out
+
+
+def dash_downsample_2x2(buf: np.ndarray, rows: int, w: int) -> np.ndarray | None:
+    """Exact C++ 2x2 float32 box downsample matching `dash_scene._downsample_canvas` (ss=2)."""
+    lib = load()
+    if lib is None or buf.dtype != np.float32 or rows < 0 or w < 0:
+        return None
+    if buf.ndim == 3:
+        ch = int(buf.shape[2])
+        if buf.strides[2] != 4 or buf.strides[1] != ch * 4 or buf.strides[0] % (ch * 4) != 0:
+            return None
+        stride_px = int(buf.strides[0] // (ch * 4))
+        out = np.empty((rows, w, ch), dtype=np.float32)
+    elif buf.ndim == 2:
+        ch = 1
+        if buf.strides[1] != 4 or buf.strides[0] % 4 != 0:
+            return None
+        stride_px = int(buf.strides[0] // 4)
+        out = np.empty((rows, w), dtype=np.float32)
+    else:
+        return None
+    if rows == 0 or w == 0:
+        return out
+    rc = lib.dsff_dash_downsample_2x2(
+        buf.ctypes.data_as(_C_FLT_P),
+        stride_px,
+        int(rows),
+        int(w),
+        ch,
+        out.ctypes.data_as(_C_FLT_P),
+    )
+    return out if rc == 0 else None
+
+
+def gr2_deltas(
+    parents: np.ndarray,
+    is_const: np.ndarray,
+    const_mats: np.ndarray,
+    knot_offs: np.ndarray,
+    ctrl_offs: np.ndarray,
+    knots: np.ndarray,
+    controls: np.ndarray,
+    basis: np.ndarray,
+    basis_inv: np.ndarray,
+    mesh_bone_idx: np.ndarray,
+    inverse_world: np.ndarray,
+    time: float,
+) -> np.ndarray | None:
+    """Exact C++ GR2 skeleton evaluation matching `formats/forza_gr2.py:Model.deltas`."""
+    lib = load()
+    if lib is None:
+        return None
+    n_bones = int(parents.shape[0])
+    n_mesh = int(mesh_bone_idx.shape[0])
+    out = np.empty((n_mesh, 4, 4), dtype=np.float64)
+    if n_mesh == 0:
+        return out
+    rc = lib.dsff_gr2_deltas(
+        n_bones,
+        parents.ctypes.data_as(_C_I32_P),
+        is_const.ctypes.data_as(_C_U8_P),
+        const_mats.ctypes.data_as(_C_DBL_P),
+        knot_offs.ctypes.data_as(_C_I32_P),
+        ctrl_offs.ctypes.data_as(_C_I32_P),
+        knots.ctypes.data_as(_C_DBL_P) if knots.size else ctypes.cast(0, _C_DBL_P),
+        controls.ctypes.data_as(_C_DBL_P) if controls.size else ctypes.cast(0, _C_DBL_P),
+        basis.ctypes.data_as(_C_DBL_P),
+        basis_inv.ctypes.data_as(_C_DBL_P),
+        n_mesh,
+        mesh_bone_idx.ctypes.data_as(_C_I32_P),
+        inverse_world.ctypes.data_as(_C_DBL_P),
+        float(time),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out if rc == 0 else None

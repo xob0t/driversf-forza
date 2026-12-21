@@ -1,6 +1,6 @@
 # Batch porting, model IDs and the installer
 
-Updated: 2026-12-13
+Updated: 2026-12-21
 
 How many Forza cars one `dngvehicles.sp` (or car-package install) can take, which model IDs
 they get, what the save and the garage can hold, and how `src/dsfforza/build/port_batch.py`,
@@ -542,3 +542,43 @@ Resumable install/uninstall invariants:
   304-slot lists (overflowing to `dsfcars-garage.dat` if full); IDs 304..999 are recorded in
   `dsfcars-garage.dat` next to `autosave.dat`. Without `-WriteProfile`, cars show in the
   garage as unowned and can still be possessed via Shift in traffic.
+
+## Builder & installer speedup measurements (2026-12-21, ABI v15)
+
+Measured on the 8-car benchmark set (`VW_Beetle_04`, `VIP_Viper_13`, `BMW_M3GTR_05`,
+`POR_Panamera_10`, `FER_F40_87`, `LAM_LP7004_12`, `PAG_ZondaR_10`, `TOY_6_Supra_05`) with
+`--no-store --no-pack-reuse --no-archive --gui --packages --wide-glyphs --id-policy asi
+--root-limit 3003 --jobs 8`, comparing base `79670ec9` (ABI v14) vs ABI v15:
+
+| Phase / Benchmark | Before (ABI v14) | After (ABI v15) | Speedup | Parity |
+| --- | ---: | ---: | ---: | --- |
+| `gui_assets.build` (8 cars, 1 thread) | 19.87 s | 4.71 s | **4.22x** | 15/15 files byte-identical |
+| `gui` phase (8-car batch) | 9.6 s | 3.0 s | **3.20x** | 15/15 files byte-identical |
+| `dsfcar.pack` (8 cars, standalone) | 4.09 s | 1.80 s | **2.27x** | 7/8 exact (1-ULP UPVH on `LAM_LP7004_12`) |
+| `packages_s` phase (8-car batch) | 2.8 s | 1.1 s | **2.55x** | `DEFLATE_LEVEL = 6` preserved |
+| `install_ops._install_car_packages` (8 cars) | 2.66 s | 0.216 s | **12.3x** | identical staging & rollback |
+| Single-car convert: `VW_Beetle_04` | 5.35 s | 3.53 s | **1.51x** | `.chnk` byte-identical |
+| Single-car convert: `POR_Panamera_10` | 12.69 s | 8.35 s | **1.52x** | `.chnk` byte-identical (`forza_gr2` 2.61 s -> <0.01 s) |
+| Single-car convert: `BMW_M3GTR_05` | 8.20 s | 6.27 s | **1.31x** | `.chnk` byte-identical |
+| Single-car convert: `VIP_Viper_13` | 11.60 s | 9.14 s | **1.27x** | `.chnk` byte-identical |
+| `render_compare diff` (8 cars) | — | 0 drawn differently | — | 7 unchanged, 1 alike (`LAM_LP7004_12` `0.716 -> 0.716`) |
+
+What drove each speedup:
+
+- **ABI v15 C++17 kernels** (`tools/accel/`, native MSVC x64 + portable WASM SIMD128):
+  `dsff_emblem_cluster_3d`, `dsff_emblem_rasterize`, `dsff_car_render_shade_studio`,
+  `dsff_car_render_opaque[_alpha]` scanline/early-z optimizations, `dsff_paint_solve`,
+  `dsff_gr2_deltas`, 8-wide AVX2 `ONode`/`LeafOct` BVH in `body_sky` (and 4-wide `LeafQuad`
+  in `any_hit_ray`), 8-slot `TurnBvh` LRU + 4-wide float32 `TurnQNode`/`TurnLeaf` in `wheels`,
+  `trim_art` AVX2 + `DIV_TBL`, `visibility` deferred divides + SSE2, and `dash` EDRAM/2x2
+  downsample/border-inward box/SSE2 RPM diff skip.
+- **Pack, install, store & batch pool**: parallel `dsfcar.pack` via `ThreadPoolExecutor`
+  for small batches, single-pass `inspect_car_sp` UID/sound extraction + `read_for_install`,
+  parallel `install_ops` staging and backup cleanup, `Store.items()` parallel scan,
+  `<cache>/fm4/pack-info.json` persistent DLC index, `WORKER_RECYCLE_JOBS` 15 -> 64,
+  `threading.Event` worker wakeup, and `Slot.relabel()` / `jobpool.can_reuse()`.
+- **Projected 721-car desktop `[pack] + [install]`**: drops from ~442 s (`gui` 187 s +
+  `packages` 38 s + `install` 191 s + `lint` 26 s) to ~100–115 s (**~4x faster**). Remaining
+  single-car `[build]` convert hot spots (~50–55% on heavy cars like `VIP_Viper_13`) live in
+  `convert/dsf_materials.py`, `convert/damage/`, `convert/forza2dsf/`, `convert/cockpit/`,
+  and `convert/digital_dash.py` (untouched here to avoid conflicts with concurrent PRs).

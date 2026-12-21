@@ -2145,6 +2145,159 @@ class AccelParityTest(unittest.TestCase):
         self.assertIsNone(_accel.plate_coverage(np.zeros((2, 3), dtype=np.float64), 4, 4, 3, 1.0, 1.0, 2.0))
         self.assertIsNone(_accel.plate_coverage(np.array([[np.nan, 0.0, 1.0, 1.0]]), 4, 4, 3, 1.0, 1.0, 2.0))
 
+    def test_emblem_cluster_and_rasterize_parity(self):
+        from dsfforza.game import gui_assets
+
+        rng = np.random.default_rng(1501)
+        # Build 3 spatial clusters of triangles separated by > gap and connected within gap.
+        c0 = rng.uniform(0.0, 0.04, (18, 1, 3)) + rng.uniform(-0.008, 0.008, (18, 3, 3))
+        c1 = rng.uniform(0.50, 0.54, (12, 1, 3)) + rng.uniform(-0.008, 0.008, (12, 3, 3))
+        c2 = rng.uniform(-0.54, -0.50, (10, 1, 3)) + rng.uniform(-0.008, 0.008, (10, 3, 3))
+        tri_p = np.ascontiguousarray(np.concatenate([c0, c1, c2], axis=0), dtype=np.float64)
+        got_clusters = gui_assets._cluster_triangles_3d(tri_p, 0.03)
+        with _no_accel():
+            ref_clusters = gui_assets._cluster_triangles_3d(tri_p, 0.03)
+        self.assertEqual([sorted(g) for g in got_clusters], [sorted(g) for g in ref_clusters])
+        self.assertEqual(len(_accel.emblem_cluster_3d(np.zeros((0, 3, 3), dtype=np.float64), 0.03)), 0)
+
+        # Emblem rasterizer parity (chrome & textured, alpha cutoff, depth test).
+        n_tris = 40
+        w, h = 48, 36
+        px_x = rng.uniform(-2.0, w + 2.0, (n_tris, 3))
+        px_y = rng.uniform(-2.0, h + 2.0, (n_tris, 3))
+        z2 = rng.uniform(-1.0, 1.0, (n_tris, 3))
+        f_uv = rng.uniform(-0.2, 1.2, (n_tris, 3, 2))
+        f_cn = rng.normal(size=(n_tris, 3))
+        f_cn /= np.linalg.norm(f_cn, axis=1, keepdims=True)
+        is_chrome = rng.random(n_tris) > 0.5
+        f_meta = [(None, "badge_chrome" if c else "badge") for c in is_chrome]
+        normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        tex = rng.integers(0, 256, size=(32, 32, 4), dtype=np.uint8)
+        tex[:12, :, 3] = 0
+        got_rgba, got_ndot = gui_assets._rasterize_emblem_cluster(px_x, px_y, z2, f_uv, f_cn, f_meta, normal, tex, w, h)
+        with _no_accel():
+            ref_rgba, ref_ndot = gui_assets._rasterize_emblem_cluster(
+                px_x, px_y, z2, f_uv, f_cn, f_meta, normal, tex, w, h
+            )
+        np.testing.assert_array_equal(got_rgba, ref_rgba)
+        np.testing.assert_array_equal(got_ndot, ref_ndot)
+
+    def test_car_render_shade_studio_parity(self):
+        rng = np.random.default_rng(1502)
+        n = 256
+        nn = rng.normal(size=(n, 3))
+        nn /= np.linalg.norm(nn, axis=1, keepdims=True)
+        rr = rng.normal(size=(n, 3))
+        rr /= np.linalg.norm(rr, axis=1, keepdims=True)
+        uv = rng.uniform(-0.5, 1.5, (n, 2))
+        occ = rng.uniform(0.0, 1.0, n).astype(np.float32)
+        ao = rng.uniform(0.2, 1.0, n)
+        light = np.array([0.3, 0.85, 0.43], dtype=np.float64)
+        light /= np.linalg.norm(light)
+        tex_u8 = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
+        paint = car_render.Paint(
+            c2=np.array([0.6, 0.1, 0.05], dtype=np.float32),
+            c3=np.array([0.9, 0.4, 0.2], dtype=np.float32),
+            power=2.2,
+            bias=0.15,
+        )
+        mats = [
+            car_render.Material("metallic", None, np.array([0.4, 0.1, 0.1], np.float32), paint=paint),
+            car_render.Material("paint", None, np.array([0.3, 0.5, 0.2], np.float32)),
+            car_render.Material("textured", tex_u8, np.array([0.9, 0.9, 0.9], np.float32)),
+            car_render.Material("chrome", None, np.array([0.85, 0.85, 0.88], np.float32)),
+        ]
+        for mat in mats:
+            for lighting in (car_render.GARAGE_STUDIO, car_render.DAY):
+                for use_ao in (ao, None):
+                    got_rgb, got_f = car_render._shade_studio(mat, light, nn, uv, occ, rr, lighting, use_ao)
+                    with _no_accel():
+                        ref_rgb, ref_f = car_render._shade_studio(mat, light, nn, uv, occ, rr, lighting, use_ao)
+                    np.testing.assert_allclose(got_rgb, ref_rgb, rtol=0, atol=1e-6)
+                    np.testing.assert_allclose(got_f, ref_f, rtol=0, atol=1e-6)
+
+    def test_paint_solve_parity(self):
+        from dsfforza.convert import paint
+
+        rng = np.random.default_rng(1503)
+        lut = paint.grade_lut()
+        black = np.array([0.008, 0.009, 0.011], dtype=np.float64)
+        for _ in range(12):
+            t_lin = rng.uniform(0.001, 0.95, 3)
+            light = float(rng.uniform(0.4, 2.5))
+            la = float(rng.uniform(0.15, 0.9))
+            got = paint._solve(t_lin, light, la, 12, black)
+            with _no_accel():
+                ref = paint._solve(t_lin, light, la, 12, black)
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-14)
+        self.assertIsNone(_accel.paint_solve(np.zeros(2), 1.0, 0.5, 8, black, lut))
+
+    def test_dash_edram_and_downsample_parity(self):
+        from dsfforza.convert import dash_scene as ds
+
+        rng = np.random.default_rng(1504)
+        buf = rng.uniform(-0.2, 1.2, (40, 64, 3)).astype(np.float32)
+        # Contiguous and strided slices + dst write-through.
+        for view in (buf, buf[4:30, 8:52], buf[:, :25]):
+            got = ds.edram_to_srgb_u8(view)
+            with _no_accel():
+                ref = ds.edram_to_srgb_u8(view)
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-14)
+        dst_a = np.zeros((26, 44, 3), dtype=np.uint8)
+        dst_p = np.zeros((26, 44, 3), dtype=np.uint8)
+        ds.edram_to_srgb_u8(buf[4:30, 8:52], dst_a)
+        with _no_accel():
+            ds.edram_to_srgb_u8(buf[4:30, 8:52], dst_p)
+        np.testing.assert_array_equal(dst_a, dst_p)
+
+        # 2x2 downsample parity (3D RGB & 2D alpha, including strided row slices).
+        for arr, rows, w in ((buf, 20, 32), (buf[:, :32], 20, 16), (buf[:, :, 0], 20, 32)):
+            got_ds = ds._downsample_canvas(arr, rows, w, 2)
+            with _no_accel():
+                ref_ds = ds._downsample_canvas(arr, rows, w, 2)
+            np.testing.assert_array_equal(got_ds, ref_ds)
+
+    def test_gr2_deltas_parity(self):
+        from dsfforza.formats import forza_gr2 as gr2
+
+        rng = np.random.default_rng(1505)
+        basis = np.eye(4, dtype=np.float64)
+        basis[:3, :3] = rng.normal(size=(3, 3)) * 0.01
+        basis[:3, 3] = rng.uniform(-0.5, 0.5, 3)
+
+        bones = []
+        tracks = {}
+        knots = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float64)
+        for idx, parent in enumerate((-1, 0, 1, 1, 2)):
+            name = f"bone_{idx}"
+            local = gr2.transform(rng.uniform(-1, 1, 3), rng.normal(size=4), np.eye(3).ravel())
+            iw = np.linalg.inv(local if parent == -1 else bones[parent].local @ local)
+            bones.append(gr2.Bone(name, parent, local, iw))
+            if idx % 2 == 0:
+                tracks[name] = gr2.Track(
+                    gr2.Curve(2, np.zeros(1), np.array([[0.0, 0.0, 0.0, 1.0]])),
+                    gr2.Curve(2, np.zeros(1), rng.uniform(-0.5, 0.5, (1, 3))),
+                    gr2.Curve(2, np.zeros(1), np.array([np.eye(3).ravel()])),
+                )
+            else:
+                ori_ctrl = rng.normal(size=(len(knots), 4))
+                ori_ctrl /= np.linalg.norm(ori_ctrl, axis=1, keepdims=True)
+                pos_ctrl = rng.uniform(-1.0, 1.0, (len(knots), 3))
+                scl_ctrl = np.repeat(np.eye(3).ravel()[None, :], len(knots), axis=0)
+                tracks[name] = gr2.Track(
+                    gr2.Curve(1, knots, ori_ctrl),
+                    gr2.Curve(1, knots, pos_ctrl),
+                    gr2.Curve(1, knots, scl_ctrl),
+                )
+        model = gr2.Model("test_rig", bones, {"bone_2": "m2", "bone_4": "m4"}, basis)
+        for t in (-0.1, 0.0, 0.12, 0.25, 0.5, 0.63, 1.0, 1.5):
+            got = model.deltas(tracks, t)
+            with _no_accel():
+                ref = model.deltas(tracks, t)
+            self.assertEqual(set(got.keys()), set(ref.keys()))
+            for k in ref:
+                np.testing.assert_allclose(got[k], ref[k], rtol=0, atol=1e-13)
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):

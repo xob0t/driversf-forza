@@ -173,16 +173,22 @@ DSFF_API int32_t dsff_visible_triangles_eye(
         const bool pos_area = area > 0.0;
         const double area_lim = area * (1.0 + 1e-12);
         const double w_max_pad = w_max * (1.0 + 1e-12);
-        const bool use_scan = (x1 - x0 >= 4);
-        const double a0 = qy - r_y;
-        const double a1 = r_y - py;
-        const double a2 = py - qy;
-        const double sgn = pos_area ? 1.0 : -1.0;
-        const double sa0 = sgn * a0, sa1 = sgn * a1, sa2 = sgn * a2;
-        const double inv_a0 = std::fabs(sa0) > 1e-12 ? 1.0 / a0 : 0.0;
-        const double inv_a1 = std::fabs(sa1) > 1e-12 ? 1.0 / a1 : 0.0;
-        const double inv_a2 = std::fabs(sa2) > 1e-12 ? 1.0 / a2 : 0.0;
-        const double edge_eps = 1e-9 * std::fabs(area);
+        const bool use_scan = (x1 - x0 >= 8 && y1 - y0 >= 2);
+        double sgn = 0.0, sa0 = 0.0, sa1 = 0.0, sa2 = 0.0;
+        double inv_a0 = 0.0, inv_a1 = 0.0, inv_a2 = 0.0, edge_eps = 0.0;
+        if (use_scan) {
+            const double a0 = qy - r_y;
+            const double a1 = r_y - py;
+            const double a2 = py - qy;
+            sgn = pos_area ? 1.0 : -1.0;
+            sa0 = sgn * a0;
+            sa1 = sgn * a1;
+            sa2 = sgn * a2;
+            inv_a0 = std::fabs(sa0) > 1e-12 ? 1.0 / a0 : 0.0;
+            inv_a1 = std::fabs(sa1) > 1e-12 ? 1.0 / a1 : 0.0;
+            inv_a2 = std::fabs(sa2) > 1e-12 ? 1.0 / a2 : 0.0;
+            edge_eps = 1e-9 * std::fabs(area);
+        }
 #if DSFF_HAS_SSE2
         const __m128d varea = _mm_set1_pd(area);
 #endif
@@ -306,11 +312,24 @@ DSFF_API int32_t dsff_visible_triangles_eye(
                     (v0 > zm0 && v1 > zm1 && v2 > zm2)) {
                     continue;
                 }
+#if DSFF_HAS_SSE2
+                const __m128d vhalf = _mm_set1_pd(half);
+                const __m128d uv0 = _mm_div_pd(_mm_mul_pd(vhalf, _mm_set_pd(v0, u0)), _mm_set1_pd(z0));
+                const __m128d uv1 = _mm_div_pd(_mm_mul_pd(vhalf, _mm_set_pd(v1, u1)), _mm_set1_pd(z1));
+                const __m128d uv2 = _mm_div_pd(_mm_mul_pd(vhalf, _mm_set_pd(v2, u2)), _mm_set1_pd(z2));
+                const __m128d w01 = _mm_div_pd(_mm_set1_pd(1.0), _mm_set_pd(z1, z0));
+                double p[3][3] = {
+                    {half + _mm_cvtsd_f64(uv0), half - _mm_cvtsd_f64(_mm_unpackhi_pd(uv0, uv0)), _mm_cvtsd_f64(w01)},
+                    {half + _mm_cvtsd_f64(uv1), half - _mm_cvtsd_f64(_mm_unpackhi_pd(uv1, uv1)), _mm_cvtsd_f64(_mm_unpackhi_pd(w01, w01))},
+                    {half + _mm_cvtsd_f64(uv2), half - _mm_cvtsd_f64(_mm_unpackhi_pd(uv2, uv2)), 1.0 / z2},
+                };
+#else
                 double p[3][3] = {
                     {half + half * u0 / z0, half - half * v0 / z0, 1.0 / z0},
                     {half + half * u1 / z1, half - half * v1 / z1, 1.0 / z1},
                     {half + half * u2 / z2, half - half * v2 / z2, 1.0 / z2},
                 };
+#endif
                 raster_one(p, t);
             } else {
                 // Near-plane Sutherland-Hodgman clip, exact match to _clip_near_many.

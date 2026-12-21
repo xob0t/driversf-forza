@@ -866,7 +866,7 @@ def say_pool_wait(why: dict, said: dict, log, progress) -> dict:
     return {"text": text, "reason": reason}
 
 
-WORKER_RECYCLE_JOBS = 15
+WORKER_RECYCLE_JOBS = 64
 WORKER_RECYCLE_BYTES = 500 << 20
 WORKER_GC_BYTES = 350 << 20  # run Gen-2 GC between cars only when private bytes exceed this
 GLASS_DONOR_KEEP = 64  # cap cached immutable vanilla glass donors per persistent worker
@@ -1023,7 +1023,7 @@ def worker_loop() -> int:
 class _PoolWorker:
     """One persistent _worker_loop subprocess managed by run_workers."""
 
-    def __init__(self, flags: int) -> None:
+    def __init__(self, flags: int, wake=None) -> None:
         import queue
         import threading
 
@@ -1041,6 +1041,7 @@ class _PoolWorker:
         self.jobs_done = 0
         self.last_private_bytes = 0
         self._done: queue.Queue[tuple[int, int] | None] = queue.Queue()
+        self._wake = wake
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -1055,7 +1056,11 @@ class _PoolWorker:
                     self._done.put((code, priv))
                 except (ValueError, IndexError):
                     self._done.put((1, 0))
+                if self._wake is not None:
+                    self._wake.set()
         self._done.put(None)  # EOF: process exited
+        if self._wake is not None:
+            self._wake.set()
 
     def send(self, job: dict, work: Path) -> None:
         job_path = work / f"{job['media']}.job.json"
@@ -1137,16 +1142,18 @@ def _close_idle(idle: list[_PoolWorker]) -> None:
         idle.pop().close()
 
 
-def _take_idle_worker(idle: list[_PoolWorker], flags: int) -> _PoolWorker:
+def _take_idle_worker(idle: list[_PoolWorker], flags: int, wake=None) -> _PoolWorker:
     while idle:
         cand = idle.pop()
         if cand.alive():
             return cand
         cand.close()
-    return _PoolWorker(flags)
+    return _PoolWorker(flags, wake=wake)
 
 
-def _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, log, progress) -> None:
+def _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, log, progress, parallel=0) -> None:
+    from dsfforza.build import jobpool
+
     for media, (pw, started) in list(running.items()):
         done, code = pw.poll_done()
         timed_out = not done and time.time() - started >= WORKER_TIMEOUT
@@ -1154,16 +1161,46 @@ def _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, l
             continue
         del running[media]
         slot = slots.pop(media)
+        reused_slot = False
         try:
             if timed_out:
                 pw.kill()
                 code = None
+            elif (
+                isinstance(pw, _PoolWorker)
+                and pw.alive()
+                and pending
+                and not pw.should_recycle()
+                and (parallel <= 0 or len(running) < parallel)
+                and jobpool.can_reuse(slot, pending[0]["media"], len(running) + 1)
+            ):
+                nxt = pending.pop(0)
+                try:
+                    pw.send(nxt, work)
+                    running[nxt["media"]] = (pw, time.time())
+                    slots[nxt["media"]] = slot
+                    reused_slot = True
+                    log(f"  start {nxt['media']} (ID {nxt['spool_id']}); {len(running)} running, {len(pending)} queued")
+                    emit(
+                        progress,
+                        "car_start",
+                        media=nxt["media"],
+                        spool_id=nxt["spool_id"],
+                        fallback=nxt.get("fallback"),
+                        verify=bool(nxt.get("verify")),
+                    )
+                except OSError as error:
+                    pw.kill()
+                    results[nxt["media"]] = start_failure(nxt, error)
+                    log(f"  FAILED to start {nxt['media']}: {error}")
+                    emit(progress, "car_done", media=nxt["media"], report=results[nxt["media"]], log=None)
             elif pw.alive() and pending and not pw.should_recycle():
                 idle.append(pw)
             else:
                 pw.close()
         finally:
-            slot.release()
+            if not reused_slot:
+                slot.release()
         job = jobs_by_media[media]
         report = finished_report(work, job, code, started)
         retry = retry_job(job, report, work)
@@ -1188,6 +1225,8 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
     batches reuse persistent `_worker_loop` processes (closing idle workers whenever no slot
     or queued car remains); single-car runs use a one-shot `_worker` process. A worker that
     can't start, times out or dies is a failed car, not a failed batch."""
+    import threading
+
     from dsfforza.build import jobpool
 
     persistent = len(jobs) > 1
@@ -1198,6 +1237,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
     slots: dict[str, jobpool.Slot] = {}
     results: dict[str, dict] = {}
     flags = gentle.creation_flags(gentle.IDLE if os.name == "nt" else 0)
+    wake = threading.Event() if persistent else None
     said: dict = {}
     try:
         while pending or running:
@@ -1212,7 +1252,7 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                 pw: _PoolWorker | _OneShotWorker | None = None
                 try:
                     if persistent:
-                        pw = _take_idle_worker(idle, flags)
+                        pw = _take_idle_worker(idle, flags, wake=wake)
                         pw.send(job, work)
                     else:
                         pw = _OneShotWorker(job, work, flags)
@@ -1238,8 +1278,12 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                 )
             if not pending:
                 _close_idle(idle)
-            time.sleep(0.02)
-            _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, log, progress)
+            if wake is not None and running:
+                wake.wait(timeout=0.05)
+                wake.clear()
+            else:
+                time.sleep(0.02)
+            _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, log, progress, parallel=parallel)
     finally:
         _close_idle(idle)
         for pw, _ in running.values():

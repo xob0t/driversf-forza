@@ -2432,6 +2432,35 @@ def _shade_studio(
     ao_1d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     sh = SHADING[("metallic" if mat.paint.metallic else "paint") if mat.decal else mat.kind]
+    if not mat.decal and (mat.texture is None or mat.texture.dtype == np.uint8):
+        from dsfforza import _accel
+
+        if mat.kind in PAINT_KINDS:
+            mat_mode = 1
+        elif mat.kind == "chrome":
+            mat_mode = 4 if (mat.packed and mat.texture is not None) else 3
+        elif mat.packed and mat.texture is not None:
+            mat_mode = 2
+        else:
+            mat_mode = 0
+        fast = _accel.car_render_shade_studio(
+            nn,
+            uv_sel,
+            occ_1d,
+            rr,
+            ao_1d,
+            light,
+            sh,
+            lighting,
+            mat_mode,
+            mat.colour,
+            mat.paint if mat.kind in PAINT_KINDS else None,
+            mat.texture,
+            _U8_SRGB_LIN,
+            _U8_F32,
+        )
+        if fast is not None:
+            return fast
     dot_rn = (rr[:, 0] * nn[:, 0] + rr[:, 1] * nn[:, 1]) + rr[:, 2] * nn[:, 2]
     cos_v = np.clip(-dot_rn, 0, 1)
     base, chrome_mask = _studio_base(mat, uv_sel, cos_v, len(nn))

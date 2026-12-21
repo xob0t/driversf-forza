@@ -312,12 +312,19 @@ class Store:
 
     def items(self) -> list[tuple[float, int, Path]]:
         """(last used, bytes, folder or file stem) of every car entry, picture and image."""
-        out = []
-        for media in _dirs(self.root / "cars"):
-            for sub in _dirs(media):
-                meta = read_json(sub / "meta.json") or {}
-                size = meta.get("size") if isinstance(meta.get("size"), int) else _tree_size(sub)
-                out.append((Entry(sub, meta).used(), size, sub))
+        car_subs = [sub for media in _dirs(self.root / "cars") for sub in _dirs(media)]
+
+        def _car_item(sub: Path) -> tuple[float, int, Path]:
+            meta = read_json(sub / "meta.json") or {}
+            size = meta.get("size") if isinstance(meta.get("size"), int) else _tree_size(sub)
+            return Entry(sub, meta).used(), size, sub
+
+        if len(car_subs) > 8:
+            workers = min(8, os.cpu_count() or 4, len(car_subs))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                out = list(pool.map(_car_item, car_subs))
+        else:
+            out = [_car_item(sub) for sub in car_subs]
         for folder, suffixes in (("pictures", {".dds", ".png", ".json"}), ("images", {".bin", ".json"})):
             sizes: dict[str, int] = {}
             infos: list[tuple[str, float, Path]] = []

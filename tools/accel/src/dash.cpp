@@ -1013,7 +1013,86 @@ DSFF_API int32_t dsff_dash_rpm_diff(
 ) {
     int32_t has_ov = 0;
     const int th = static_cast<int>(thresh);
-    for (int64_t i = 0; i < n; ++i) {
+    int64_t i = 0;
+#if DSFF_HAS_SSE2
+    const __m128i vzero_i = _mm_setzero_si128();
+    while (i + 16 <= n) {
+        // Fast-skip 16-pixel runs where ov_flags[i..i+15]==0 and crop[3*i..3*i+47]==prev[3*i..3*i+47].
+        const __m128i ov16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ov_flags + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(ov16, vzero_i)) == 0xFFFF) {
+            const int64_t b = i * 3;
+            const __m128i eq0 = _mm_cmpeq_epi8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(crop + b)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + b))
+            );
+            const __m128i eq1 = _mm_cmpeq_epi8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(crop + b + 16)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + b + 16))
+            );
+            const __m128i eq2 = _mm_cmpeq_epi8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(crop + b + 32)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + b + 32))
+            );
+            if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(eq0, eq1), eq2)) == 0xFFFF) {
+                i += 16;
+                continue;
+            }
+        }
+        const int64_t end = i + 16;
+        for (; i < end; ++i) {
+            const int64_t i3 = i * 3;
+            const uint8_t c0 = crop[i3 + 0];
+            const uint8_t c1 = crop[i3 + 1];
+            const uint8_t c2 = crop[i3 + 2];
+            const uint8_t was_ov = ov_flags[i];
+            if (!was_ov && c0 == prev[i3 + 0] && c1 == prev[i3 + 1] && c2 == prev[i3 + 2]) {
+                continue;
+            }
+            if (was_ov) ov_flags[i] = 0;
+
+            const uint8_t b0 = base[i3 + 0];
+            const uint8_t b1 = base[i3 + 1];
+            const uint8_t b2 = base[i3 + 2];
+            const int db0 = c0 > b0 ? (c0 - b0) : (b0 - c0);
+            const int db1 = c1 > b1 ? (c1 - b1) : (b1 - c1);
+            const int db2 = c2 > b2 ? (c2 - b2) : (b2 - c2);
+            const bool on = (db0 >= th) || (db1 >= th) || (db2 >= th);
+            const int32_t cnt = count[i];
+            if (cnt > 0 && !on) {
+                flicker[i] = 1;
+            }
+            const uint8_t u0 = cur[i3 + 0];
+            const uint8_t u1 = cur[i3 + 1];
+            const uint8_t u2 = cur[i3 + 2];
+            const int du0 = c0 > u0 ? (c0 - u0) : (u0 - c0);
+            const int du1 = c1 > u1 ? (c1 - u1) : (u1 - c1);
+            const int du2 = c2 > u2 ? (c2 - u2) : (u2 - c2);
+            const bool chg = on && ((du0 >= th) || (du1 >= th) || (du2 >= th));
+            if (chg) {
+                if (cnt < changes) {
+                    ev_step[static_cast<int64_t>(cnt) * n + i] = k;
+                    float* ec = ev_col + (static_cast<int64_t>(cnt) * n + i) * 3;
+                    ec[0] = static_cast<float>(c0) * inv255;
+                    ec[1] = static_cast<float>(c1) * inv255;
+                    ec[2] = static_cast<float>(c2) * inv255;
+                    count[i] = cnt + 1;
+                } else {
+                    ov_flags[i] = 1;
+                    has_ov = 1;
+                }
+                cur[i3 + 0] = c0;
+                cur[i3 + 1] = c1;
+                cur[i3 + 2] = c2;
+            } else if (on && cnt > 0) {
+                float* ec = ev_col + (static_cast<int64_t>(cnt - 1) * n + i) * 3;
+                ec[0] = static_cast<float>(c0) * inv255;
+                ec[1] = static_cast<float>(c1) * inv255;
+                ec[2] = static_cast<float>(c2) * inv255;
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         const int64_t i3 = i * 3;
         const uint8_t c0 = crop[i3 + 0];
         const uint8_t c1 = crop[i3 + 1];
@@ -1250,25 +1329,62 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
             gy[j] = 1.0f - fy[j];
         }
         const bool op_is_one = (op_a == 1.0f);
-        // Pass 1: find tight bounding box of nonzero alpha.
-        int32_t cy0 = nv, cy1 = 0, cx0 = nu, cx1 = 0;
-        for (int32_t j = 0; j < nv; ++j) {
+        // Pass 1: find tight bounding box of nonzero alpha by scanning inwards from all 4 borders.
+        auto pixel_nz = [&](int32_t j, int32_t i) -> bool {
             const float* r0 = img + static_cast<int64_t>(sy0[j]) * iw * 4;
             const float* r1 = img + static_cast<int64_t>(sy1[j]) * iw * 4;
-            const float fyj = fy[j], gyj = gy[j];
+            const float fxi = fx[i], gxi = gx[i];
+            const float h0a = r0[sx0[i] + 3] * gxi + r0[sx1[i] + 3] * fxi;
+            const float h1a = r1[sx0[i] + 3] * gxi + r1[sx1[i] + 3] * fxi;
+            const float sa = h0a * gy[j] + h1a * fy[j];
+            return (op_is_one ? sa : (sa * op_a)) != 0.0f;
+        };
+        int32_t cy0 = nv, cy1 = 0, cx0 = nu, cx1 = 0;
+        for (int32_t j = 0; j < nv; ++j) {
+            bool found = false;
             for (int32_t i = 0; i < nu; ++i) {
-                const float fxi = fx[i], gxi = gx[i];
-                const float h0a = r0[sx0[i] + 3] * gxi + r0[sx1[i] + 3] * fxi;
-                const float h1a = r1[sx0[i] + 3] * gxi + r1[sx1[i] + 3] * fxi;
-                const float sa = h0a * gyj + h1a * fyj;
-                const float av = op_is_one ? sa : (sa * op_a);
-                if (av != 0.0f) {
-                    if (j < cy0) cy0 = j;
+                if (pixel_nz(j, i)) {
+                    cy0 = j;
+                    if (i < cx0) cx0 = i;
+                    if (i + 1 > cx1) cx1 = i + 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        if (cy0 >= nv) {
+            free_sep();
+            free_wxy();
+            return 0;
+        }
+        for (int32_t j = nv - 1; j >= cy0; --j) {
+            bool found = false;
+            for (int32_t i = nu - 1; i >= 0; --i) {
+                if (pixel_nz(j, i)) {
                     cy1 = j + 1;
                     if (i < cx0) cx0 = i;
                     if (i + 1 > cx1) cx1 = i + 1;
+                    found = true;
+                    break;
                 }
             }
+            if (found) break;
+        }
+        for (int32_t j = cy0; j < cy1; ++j) {
+            for (int32_t i = 0; i < cx0; ++i) {
+                if (pixel_nz(j, i)) {
+                    cx0 = i;
+                    break;
+                }
+            }
+            for (int32_t i = nu - 1; i >= cx1; --i) {
+                if (pixel_nz(j, i)) {
+                    cx1 = i + 1;
+                    break;
+                }
+            }
+            if (cx0 == 0 && cx1 == nu) break;
         }
         if (cy0 >= cy1 || cx0 >= cx1) {
             free_sep();
@@ -1640,4 +1756,96 @@ DSFF_API int64_t dsff_dash_tjunction_hits(
     *hit_x_out = hx.release();
     *hit_y_out = hy.release();
     return total;
+}
+
+// 16. Exact bit-for-bit replacement for dash_scene.edram_to_srgb_u8 (supports strided 3D RGB slices).
+// src: (h, w, ch) with row stride src_row_stride_elems; lut: (lut_size,) uint8; dst: (h, w, ch) with dst_row_stride_elems.
+DSFF_API int32_t dsff_dash_edram_to_srgb_u8(
+    const float* src,
+    int64_t src_row_stride_elems,
+    int32_t h,
+    int64_t row_elems,
+    const uint8_t* lut,
+    int32_t lut_size,
+    uint8_t* dst,
+    int64_t dst_row_stride_elems
+) {
+    if (h < 0 || row_elems < 0 || lut_size <= 0) return -2;
+    if (h == 0 || row_elems == 0) return 0;
+    if (!src || !lut || !dst) return -2;
+    const float scale = static_cast<float>(lut_size - 1);
+#if DSFF_HAS_SSE2
+    const __m128 vzero = _mm_setzero_ps();
+    const __m128 vone = _mm_set1_ps(1.0f);
+    const __m128 vscale = _mm_set1_ps(scale);
+    const __m128 vhalf = _mm_set1_ps(0.5f);
+#endif
+    for (int32_t y = 0; y < h; ++y) {
+        const float* s = src + static_cast<int64_t>(y) * src_row_stride_elems;
+        uint8_t* d = dst + static_cast<int64_t>(y) * dst_row_stride_elems;
+        int64_t i = 0;
+#if DSFF_HAS_SSE2
+        for (; i + 4 <= row_elems; i += 4) {
+            __m128 v = _mm_loadu_ps(s + i);
+            v = _mm_min_ps(_mm_max_ps(v, vzero), vone);
+            const __m128i idx = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v, vscale), vhalf));
+            alignas(16) int32_t iv[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(iv), idx);
+            d[i + 0] = lut[iv[0]];
+            d[i + 1] = lut[iv[1]];
+            d[i + 2] = lut[iv[2]];
+            d[i + 3] = lut[iv[3]];
+        }
+#endif
+        for (; i < row_elems; ++i) {
+            float v = s[i];
+            if (!(v >= 0.0f)) v = 0.0f;
+            else if (v > 1.0f) v = 1.0f;
+            const int32_t idx = static_cast<int32_t>(v * scale + 0.5f);
+            d[i] = lut[idx];
+        }
+    }
+    return 0;
+}
+
+// 17. Exact 2x2 box-filter float32 downsample matching digital_dash._downsample_canvas (ss=2).
+// src: (out_h*2, out_w*2, ch) with row stride src_row_stride_px * ch; dst: (out_h, out_w, ch) contiguous.
+DSFF_API int32_t dsff_dash_downsample_2x2(
+    const float* src,
+    int64_t src_row_stride_px,
+    int32_t out_h,
+    int32_t out_w,
+    int32_t ch,
+    float* dst
+) {
+    if (out_h < 0 || out_w < 0 || ch <= 0) return -2;
+    if (out_h == 0 || out_w == 0) return 0;
+    if (!src || !dst) return -2;
+    const int64_t stride = src_row_stride_px * ch;
+    for (int32_t y = 0; y < out_h; ++y) {
+        const float* r0 = src + static_cast<int64_t>(y * 2) * stride;
+        const float* r1 = r0 + stride;
+        float* d = dst + static_cast<int64_t>(y) * out_w * ch;
+        if (ch == 3) {
+            for (int32_t x = 0; x < out_w; ++x) {
+                const int64_t sx0 = static_cast<int64_t>(x * 2) * 3;
+                const int64_t sx1 = sx0 + 3;
+                const int64_t dx = static_cast<int64_t>(x) * 3;
+                // Match dash_scene._downsample_canvas (tail != ()): (((r00 + r01) + r10) + r11) * 0.25f
+                d[dx + 0] = (((r0[sx0 + 0] + r0[sx1 + 0]) + r1[sx0 + 0]) + r1[sx1 + 0]) * 0.25f;
+                d[dx + 1] = (((r0[sx0 + 1] + r0[sx1 + 1]) + r1[sx0 + 1]) + r1[sx1 + 1]) * 0.25f;
+                d[dx + 2] = (((r0[sx0 + 2] + r0[sx1 + 2]) + r1[sx0 + 2]) + r1[sx1 + 2]) * 0.25f;
+            }
+        } else {
+            for (int32_t x = 0; x < out_w; ++x) {
+                const int64_t sx0 = static_cast<int64_t>(x * 2) * ch;
+                const int64_t sx1 = sx0 + ch;
+                const int64_t dx = static_cast<int64_t>(x) * ch;
+                for (int32_t c = 0; c < ch; ++c) {
+                    d[dx + c] = ((r0[sx0 + c] + r0[sx1 + c]) + (r1[sx0 + c] + r1[sx1 + c])) * 0.25f;
+                }
+            }
+        }
+    }
+    return 0;
 }

@@ -1088,8 +1088,9 @@ class ManagerTest(unittest.TestCase):
         with mock.patch.object(car_manager, "_stream_defined_uids", side_effect=spy_stream_uids):
             m2.install(pkg_b)
             self.assertEqual(m2.verify(), [])
-        # Only the incoming package bytes were parsed; neither dngvehicles.sp nor CAR_A_10/car.sp.
-        self.assertEqual(parsed_files, ["<bytes>"])
+        # Incoming package UIDs are extracted in-pass by dsfcar.read_for_install; neither
+        # dngvehicles.sp nor CAR_A_10/car.sp nor a second parse of CAR_B_10 runs.
+        self.assertEqual(parsed_files, [])
         # Staged Web Builder scenario: CAR_A_10/car.sp is absent on disk, only manager.json is present.
         (self.game / car_manager.CARS_DIR / a / "car.sp").unlink()
         m3 = self.manager()

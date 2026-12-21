@@ -1,7 +1,29 @@
 #include "accel.h"
+#include "body_sky_internal.h"
 
 #include <algorithm>
 #include <cmath>
+
+#if defined(_MSC_VER) && defined(_M_X64)
+namespace dsff_trim {
+void trim_fill_views_avx2(
+    const double* tris,
+    int64_t n_tris,
+    double spacing,
+    double inv_px,
+    int32_t n_axes,
+    const double* axis_vecs,
+    int32_t n_views,
+    const int32_t* view_axes_idx,
+    const double* view_axes_sgn,
+    const double* view_x0,
+    const double* view_y0,
+    const int32_t* view_w,
+    const int32_t* view_h,
+    double* const* view_bufs
+);
+}  // namespace dsff_trim
+#endif
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
 #include <emmintrin.h>
@@ -33,6 +55,15 @@ DSFF_API void dsff_trim_fill_views(
     const int32_t* view_h,
     double* const* view_bufs
 ) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (dsff_sky::cpu_has_avx2()) {
+        dsff_trim::trim_fill_views_avx2(
+            tris, n_tris, spacing, inv_px, n_axes, axis_vecs, n_views,
+            view_axes_idx, view_axes_sgn, view_x0, view_y0, view_w, view_h, view_bufs
+        );
+        return;
+    }
+#endif
     const double inv_sp = 1.0 / spacing;
     int8_t ax_kind[32];
     double ax_vx[32], ax_vy[32], ax_vz[32];
@@ -115,6 +146,113 @@ DSFF_API void dsff_trim_fill_views(
         const double k1_d = static_cast<double>(k1);
         const double k2_d = static_cast<double>(k2);
 
+        // Fast path for tiny triangles (k1 == 1 && k2 == 1): only the 3 vertices (a, b, c) are sampled.
+        if (k1 == 1 && k2 == 1) {
+            const double pxs[3] = {a[0], b[0], c[0]};
+            const double pys[3] = {a[1], b[1], c[1]};
+            const double pzs[3] = {a[2], b[2], c[2]};
+            double ax3[32][3];
+            const double* ap3[32];
+            for (int32_t ai = 0; ai < n_axes; ++ai) {
+                if (ax_kind[ai] == 0) ap3[ai] = pxs;
+                else if (ax_kind[ai] == 1) ap3[ai] = pys;
+                else if (ax_kind[ai] == 2) ap3[ai] = pzs;
+                else {
+                    const double vx = ax_vx[ai], vy = ax_vy[ai], vz = ax_vz[ai];
+                    ax3[ai][0] = (pxs[0] * vx + pys[0] * vy) + pzs[0] * vz;
+                    ax3[ai][1] = (pxs[1] * vx + pys[1] * vy) + pzs[1] * vz;
+                    ax3[ai][2] = (pxs[2] * vx + pys[2] * vy) + pzs[2] * vz;
+                    ap3[ai] = ax3[ai];
+                }
+            }
+            for (int32_t vi = 0; vi < n_views; ++vi) {
+                const ViewInfo& vw = views[vi];
+                const double* r_arr = ap3[vw.ri];
+                const double* u_arr = ap3[vw.ui];
+                const double* d_arr = ap3[vw.di];
+                const double sr = vw.sr, su = vw.su, neg_sd = vw.neg_sd;
+                const double x0 = vw.x0, y0 = vw.y0;
+                const int32_t w = vw.w, h = vw.h;
+                double* buf = vw.buf;
+                for (int r = 0; r < 3; ++r) {
+                    int32_t ix = static_cast<int32_t>((sr * r_arr[r] - x0) * inv_px);
+                    int32_t iy = static_cast<int32_t>((su * u_arr[r] - y0) * inv_px);
+                    if (ix < 0) ix = 0;
+                    else if (ix >= w) ix = w - 1;
+                    if (iy < 0) iy = 0;
+                    else if (iy >= h) iy = h - 1;
+                    const int64_t flat = static_cast<int64_t>(iy) * w + ix;
+                    const double z_val = neg_sd * d_arr[r];
+                    if (z_val < buf[flat]) buf[flat] = z_val;
+                }
+            }
+            continue;
+        }
+
+        // Check per-view single-pixel convexity: if all 3 vertices map strictly inside the same pixel
+        // (with 1e-6 margin away from integer boundaries), every convex sample lands on that exact
+        // pixel and the linear depth attains its minimum at one of the 3 vertices.
+        int32_t active_views[64];
+        int32_t n_active = 0;
+        bool use_active = false;
+        if (n_views <= 64 && k1 * k2 >= 12) {
+            use_active = true;
+            const double pxs[3] = {a[0], b[0], c[0]};
+            const double pys[3] = {a[1], b[1], c[1]};
+            const double pzs[3] = {a[2], b[2], c[2]};
+            double ax3[32][3];
+            const double* ap3[32];
+            for (int32_t ai = 0; ai < n_axes; ++ai) {
+                if (ax_kind[ai] == 0) ap3[ai] = pxs;
+                else if (ax_kind[ai] == 1) ap3[ai] = pys;
+                else if (ax_kind[ai] == 2) ap3[ai] = pzs;
+                else {
+                    const double vx = ax_vx[ai], vy = ax_vy[ai], vz = ax_vz[ai];
+                    ax3[ai][0] = (pxs[0] * vx + pys[0] * vy) + pzs[0] * vz;
+                    ax3[ai][1] = (pxs[1] * vx + pys[1] * vy) + pzs[1] * vz;
+                    ax3[ai][2] = (pxs[2] * vx + pys[2] * vy) + pzs[2] * vz;
+                    ap3[ai] = ax3[ai];
+                }
+            }
+            for (int32_t vi = 0; vi < n_views; ++vi) {
+                const ViewInfo& vw = views[vi];
+                const double* r_arr = ap3[vw.ri];
+                const double* u_arr = ap3[vw.ui];
+                const double fx0 = (vw.sr * r_arr[0] - vw.x0) * inv_px;
+                const double fx1 = (vw.sr * r_arr[1] - vw.x0) * inv_px;
+                const double fx2 = (vw.sr * r_arr[2] - vw.x0) * inv_px;
+                const double fy0 = (vw.su * u_arr[0] - vw.y0) * inv_px;
+                const double fy1 = (vw.su * u_arr[1] - vw.y0) * inv_px;
+                const double fy2 = (vw.su * u_arr[2] - vw.y0) * inv_px;
+                const double lo_x = std::min(std::min(fx0, fx1), fx2);
+                const double hi_x = std::max(std::max(fx0, fx1), fx2);
+                const double lo_y = std::min(std::min(fy0, fy1), fy2);
+                const double hi_y = std::max(std::max(fy0, fy1), fy2);
+                auto clamp_i = [](double v, int32_t lim) -> int32_t {
+                    int32_t i = static_cast<int32_t>(v);
+                    return i < 0 ? 0 : (i >= lim ? lim - 1 : i);
+                };
+                const int32_t ix_lo = clamp_i(lo_x - 1e-6, vw.w);
+                const int32_t ix_hi = clamp_i(hi_x + 1e-6, vw.w);
+                const int32_t iy_lo = clamp_i(lo_y - 1e-6, vw.h);
+                const int32_t iy_hi = clamp_i(hi_y + 1e-6, vw.h);
+                if (ix_lo == ix_hi && iy_lo == iy_hi && lo_x > 1e-6 && lo_y > 1e-6) {
+                    const double* d_arr = ap3[vw.di];
+                    const double z0 = vw.neg_sd * d_arr[0];
+                    const double z1 = vw.neg_sd * d_arr[1];
+                    const double z2 = vw.neg_sd * d_arr[2];
+                    const double zmin = std::min(std::min(z0, z1), z2);
+                    const int64_t flat = static_cast<int64_t>(iy_lo) * vw.w + ix_lo;
+                    if (zmin < vw.buf[flat]) vw.buf[flat] = zmin;
+                } else {
+                    active_views[n_active++] = vi;
+                }
+            }
+            if (n_active == 0) continue;
+        } else {
+            n_active = n_views;
+        }
+
         // Hoist edge-AB points (ab * (rem / k1_d) + a) out of the q loop: eliminates k2*k1 divisions.
         const int32_t n_base = k1 + 1;
         const double ax0 = a[0], ay0 = a[1], az0 = a[2];
@@ -123,6 +261,16 @@ DSFF_API void dsff_trim_fill_views(
             ex_row[rem] = abx * sv + ax0;
             ey_row[rem] = aby * sv + ay0;
             ez_row[rem] = abz * sv + az0;
+        }
+
+        uint32_t active_ax_mask = 0;
+        if (use_active) {
+            for (int32_t av = 0; av < n_active; ++av) {
+                const ViewInfo& vw = views[active_views[av]];
+                active_ax_mask |= (1u << vw.di) | (1u << vw.ri) | (1u << vw.ui);
+            }
+        } else {
+            active_ax_mask = ~0u;
         }
 
         for (int32_t q = 0; q <= k2; ++q) {
@@ -148,7 +296,7 @@ DSFF_API void dsff_trim_fill_views(
                 pz_row[rem] = ez_row[rem] * omt + ctz;
             }
             for (int32_t ai = 0; ai < n_axes; ++ai) {
-                if (ax_kind[ai] != 3) continue;
+                if (ax_kind[ai] != 3 || !(active_ax_mask & (1u << ai))) continue;
                 const double vx = ax_vx[ai], vy = ax_vy[ai], vz = ax_vz[ai];
                 double* dst = ax_rows[ai];
                 int32_t r = 0;
@@ -168,8 +316,8 @@ DSFF_API void dsff_trim_fill_views(
                     dst[r] = (px_row[r] * vx + py_row[r] * vy) + pz_row[r] * vz;
                 }
             }
-            for (int32_t vi = 0; vi < n_views; ++vi) {
-                const ViewInfo& vw = views[vi];
+            for (int32_t av = 0; av < n_active; ++av) {
+                const ViewInfo& vw = views[use_active ? active_views[av] : av];
                 const double* r_arr = ax_ptr[vw.ri];
                 const double* u_arr = ax_ptr[vw.ui];
                 const double* d_arr = ax_ptr[vw.di];

@@ -641,3 +641,392 @@ DSFF_API int32_t dsff_plate_coverage(
     std::free(offsets);
     return status;
 }
+
+namespace {
+
+struct EmblemCellItem {
+    int64_t gx;
+    int64_t gy;
+    int64_t gz;
+    int32_t tri;
+};
+
+struct EmblemCellSlot {
+    int64_t gx;
+    int64_t gy;
+    int64_t gz;
+    int32_t start;
+    int32_t count;
+    uint8_t used;
+};
+
+inline uint64_t hash_cell_3i(int64_t x, int64_t y, int64_t z) {
+    uint64_t h = static_cast<uint64_t>(x) * 0x9E3779B185EBCA87ULL;
+    h ^= static_cast<uint64_t>(y) * 0xC2B2AE3D27D4EB4FULL;
+    h ^= static_cast<uint64_t>(z) * 0x165667B19E3779F9ULL;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    return h;
+}
+
+inline int32_t uf_find(int32_t* parent, int32_t a) {
+    int32_t r = a;
+    while (parent[r] != r) {
+        r = parent[r];
+    }
+    while (parent[a] != r) {
+        int32_t next = parent[a];
+        parent[a] = r;
+        a = next;
+    }
+    return r;
+}
+
+inline void uf_union(int32_t* parent, int32_t a, int32_t b) {
+    const int32_t ra = uf_find(parent, a);
+    const int32_t rb = uf_find(parent, b);
+    if (ra != rb) {
+        if (ra < rb) parent[rb] = ra;
+        else parent[ra] = rb;
+    }
+}
+
+inline double emblem_py_mod1(double x) {
+    double r = std::fmod(x, 1.0);
+    if (r < 0.0) r += 1.0;
+    else if (r == 0.0) r = 0.0;
+    return r;
+}
+
+}  // namespace
+
+// 5. Exact replacement for gui_assets._cluster_triangles_3d.
+// tri_p: (n_tris, 3, 3) float64; writes canonical root id per triangle into parent_out (n_tris,).
+DSFF_API int32_t dsff_emblem_cluster_3d(
+    const double* tri_p,
+    int64_t n_tris,
+    double gap,
+    int32_t* parent_out
+) {
+    if (n_tris < 0 || !std::isfinite(gap) || gap <= 0.0) return -2;
+    if (n_tris == 0) return 0;
+    if (!tri_p || !parent_out || n_tris > INT32_MAX) return -2;
+
+    const int32_t nt = static_cast<int32_t>(n_tris);
+    double* bmin = static_cast<double*>(std::malloc(static_cast<size_t>(nt) * 3u * sizeof(double)));
+    double* bmax = static_cast<double*>(std::malloc(static_cast<size_t>(nt) * 3u * sizeof(double)));
+    if (!bmin || !bmax) {
+        std::free(bmin);
+        std::free(bmax);
+        return -1;
+    }
+
+    for (int32_t i = 0; i < nt; ++i) {
+        parent_out[i] = i;
+        const double* p = tri_p + static_cast<size_t>(i) * 9u;
+        for (int k = 0; k < 3; ++k) {
+            const double v0 = p[k], v1 = p[3 + k], v2 = p[6 + k];
+            bmin[static_cast<size_t>(i) * 3u + k] = std::min(std::min(v0, v1), v2);
+            bmax[static_cast<size_t>(i) * 3u + k] = std::max(std::max(v0, v1), v2);
+        }
+    }
+
+    PodBuf<EmblemCellItem> items;
+    for (int32_t i = 0; i < nt; ++i) {
+        const double* lo = bmin + static_cast<size_t>(i) * 3u;
+        const double* hi = bmax + static_cast<size_t>(i) * 3u;
+        const int64_t x0 = static_cast<int64_t>(std::floor(lo[0] / gap));
+        const int64_t y0 = static_cast<int64_t>(std::floor(lo[1] / gap));
+        const int64_t z0 = static_cast<int64_t>(std::floor(lo[2] / gap));
+        const int64_t x1 = static_cast<int64_t>(std::floor(hi[0] / gap));
+        const int64_t y1 = static_cast<int64_t>(std::floor(hi[1] / gap));
+        const int64_t z1 = static_cast<int64_t>(std::floor(hi[2] / gap));
+        if ((x1 - x0) > 24 || (y1 - y0) > 24 || (z1 - z0) > 24) continue;
+        for (int64_t gx = x0; gx <= x1; ++gx) {
+            for (int64_t gy = y0; gy <= y1; ++gy) {
+                for (int64_t gz = z0; gz <= z1; ++gz) {
+                    if (!items.push({gx, gy, gz, i})) {
+                        items.destroy();
+                        std::free(bmin);
+                        std::free(bmax);
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (items.len > 0) {
+        std::sort(items.data, items.data + items.len, [](const EmblemCellItem& a, const EmblemCellItem& b) {
+            if (a.gx != b.gx) return a.gx < b.gx;
+            if (a.gy != b.gy) return a.gy < b.gy;
+            if (a.gz != b.gz) return a.gz < b.gz;
+            return a.tri < b.tri;
+        });
+
+        // Count unique cells and union triangles sharing a cell.
+        int64_t n_cells = 0;
+        for (int64_t s = 0; s < items.len;) {
+            const int64_t gx = items.data[s].gx;
+            const int64_t gy = items.data[s].gy;
+            const int64_t gz = items.data[s].gz;
+            const int32_t first_tri = items.data[s].tri;
+            int64_t e = s + 1;
+            while (e < items.len && items.data[e].gx == gx && items.data[e].gy == gy && items.data[e].gz == gz) {
+                uf_union(parent_out, first_tri, items.data[e].tri);
+                ++e;
+            }
+            ++n_cells;
+            s = e;
+        }
+
+        size_t cap = 64;
+        while (cap < static_cast<size_t>(n_cells) * 2u + 16u) cap <<= 1;
+        const size_t mask = cap - 1u;
+        EmblemCellSlot* table = static_cast<EmblemCellSlot*>(std::calloc(cap, sizeof(EmblemCellSlot)));
+        int32_t* cell_list = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_cells) * sizeof(int32_t)));
+        if (!table || !cell_list) {
+            std::free(table);
+            std::free(cell_list);
+            items.destroy();
+            std::free(bmin);
+            std::free(bmax);
+            return -1;
+        }
+
+        int64_t ci = 0;
+        for (int64_t s = 0; s < items.len;) {
+            const int64_t gx = items.data[s].gx;
+            const int64_t gy = items.data[s].gy;
+            const int64_t gz = items.data[s].gz;
+            int64_t e = s + 1;
+            while (e < items.len && items.data[e].gx == gx && items.data[e].gy == gy && items.data[e].gz == gz) {
+                ++e;
+            }
+            size_t slot = static_cast<size_t>(hash_cell_3i(gx, gy, gz)) & mask;
+            while (table[slot].used) slot = (slot + 1u) & mask;
+            table[slot] = {gx, gy, gz, static_cast<int32_t>(s), static_cast<int32_t>(e - s), 1};
+            cell_list[ci++] = static_cast<int32_t>(slot);
+            s = e;
+        }
+
+        constexpr int32_t offsets[13][3] = {
+            {0, 0, 1},
+            {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+            {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
+            {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
+            {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
+        };
+
+        for (int64_t idx = 0; idx < n_cells; ++idx) {
+            const EmblemCellSlot& c = table[cell_list[idx]];
+            const int32_t a0 = items.data[c.start].tri;
+            for (int oi = 0; oi < 13; ++oi) {
+                const int64_t nx = c.gx + offsets[oi][0];
+                const int64_t ny = c.gy + offsets[oi][1];
+                const int64_t nz = c.gz + offsets[oi][2];
+                size_t slot = static_cast<size_t>(hash_cell_3i(nx, ny, nz)) & mask;
+                while (table[slot].used) {
+                    if (table[slot].gx == nx && table[slot].gy == ny && table[slot].gz == nz) {
+                        const EmblemCellSlot& nb = table[slot];
+                        const int32_t b0 = items.data[nb.start].tri;
+                        // All triangles inside cell c share root(a0) and all in nb share root(b0).
+                        if (uf_find(parent_out, a0) != uf_find(parent_out, b0)) {
+                            bool merged = false;
+                            for (int32_t ia = 0; ia < c.count && !merged; ++ia) {
+                                const int32_t ta = items.data[c.start + ia].tri;
+                                const double* alo = bmin + static_cast<size_t>(ta) * 3u;
+                                const double* ahi = bmax + static_cast<size_t>(ta) * 3u;
+                                const double ahi0 = ahi[0] + gap;
+                                const double ahi1 = ahi[1] + gap;
+                                const double ahi2 = ahi[2] + gap;
+                                for (int32_t ib = 0; ib < nb.count; ++ib) {
+                                    const int32_t tb = items.data[nb.start + ib].tri;
+                                    const double* blo = bmin + static_cast<size_t>(tb) * 3u;
+                                    const double* bhi = bmax + static_cast<size_t>(tb) * 3u;
+                                    if (alo[0] <= bhi[0] + gap && alo[1] <= bhi[1] + gap && alo[2] <= bhi[2] + gap &&
+                                        blo[0] <= ahi0 && blo[1] <= ahi1 && blo[2] <= ahi2) {
+                                        uf_union(parent_out, ta, tb);
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    slot = (slot + 1u) & mask;
+                }
+            }
+        }
+
+        std::free(table);
+        std::free(cell_list);
+    }
+
+    for (int32_t i = 0; i < nt; ++i) {
+        parent_out[i] = uf_find(parent_out, i);
+    }
+
+    items.destroy();
+    std::free(bmin);
+    std::free(bmax);
+    return 0;
+}
+
+// 6. Exact bit-for-bit replacement for gui_assets._rasterize_emblem_cluster.
+DSFF_API int32_t dsff_emblem_rasterize(
+    const double* px_x,
+    const double* px_y,
+    const double* z2,
+    const double* f_uv,
+    const double* f_cn,
+    const uint8_t* is_chrome,
+    int64_t n_tris,
+    const double* normal,
+    const uint8_t* tex_rgba,
+    int32_t th,
+    int32_t tw,
+    int32_t img_w,
+    int32_t img_h,
+    int32_t alpha_cut,
+    uint8_t* out_rgba,
+    float* out_ndot
+) {
+    if (img_w <= 0 || img_h <= 0 || n_tris < 0 || !normal || !out_rgba || !out_ndot) return -2;
+    const size_t npix = static_cast<size_t>(img_h) * static_cast<size_t>(img_w);
+    std::memset(out_rgba, 0, npix * 4u);
+    for (size_t i = 0; i < npix; ++i) out_ndot[i] = 1.0f;
+    if (n_tris == 0) return 0;
+    if (!px_x || !px_y || !z2 || !f_uv || !f_cn || !is_chrome) return -2;
+
+    float* zbuf = static_cast<float*>(std::malloc(npix * sizeof(float)));
+    if (!zbuf) return -1;
+    for (size_t i = 0; i < npix; ++i) zbuf[i] = -1e9f;
+
+    const double nx = normal[0], ny = normal[1], nz = normal[2];
+    const double tw_d = static_cast<double>(tw);
+    const double th_d = static_cast<double>(th);
+
+    for (int64_t ti = 0; ti < n_tris; ++ti) {
+        const double* xs = px_x + ti * 3;
+        const double* ys = px_y + ti * 3;
+        const double* zs = z2 + ti * 3;
+        const double x_min = std::min(std::min(xs[0], xs[1]), xs[2]);
+        const double x_max = std::max(std::max(xs[0], xs[1]), xs[2]);
+        const double y_min = std::min(std::min(ys[0], ys[1]), ys[2]);
+        const double y_max = std::max(std::max(ys[0], ys[1]), ys[2]);
+        const int32_t bx0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(x_min)));
+        const int32_t bx1 = std::min<int32_t>(img_w, static_cast<int32_t>(std::ceil(x_max)) + 1);
+        const int32_t by0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(y_min)));
+        const int32_t by1 = std::min<int32_t>(img_h, static_cast<int32_t>(std::ceil(y_max)) + 1);
+        const double area2d = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (ys[1] - ys[0]) * (xs[2] - xs[0]);
+        if (bx0 >= bx1 || by0 >= by1 || std::fabs(area2d) < 1e-9) continue;
+
+        const double* cn = f_cn + ti * 3;
+        double tri_ndot = (cn[0] * nx + cn[1] * ny) + cn[2] * nz;
+        if (tri_ndot < 0.0) tri_ndot = 0.0;
+        else if (tri_ndot > 1.0) tri_ndot = 1.0;
+        const float tri_ndot_f = static_cast<float>(tri_ndot);
+        const bool chrome = is_chrome[ti] != 0;
+        const uint8_t chrome_shade = chrome
+            ? static_cast<uint8_t>(std::nearbyint(170.0 + 55.0 * tri_ndot))
+            : 0u;
+        const double* uv = f_uv + ti * 6;
+        const double u0 = uv[0], v0 = uv[1];
+        const double u1 = uv[2], v1 = uv[3];
+        const double u2 = uv[4], v2 = uv[5];
+
+        for (int32_t py = by0; py < by1; ++py) {
+            const double gy = static_cast<double>(py) + 0.5;
+            const double y2_gy = ys[2] - gy;
+            const double y1_gy = ys[1] - gy;
+            const double y0_gy = ys[0] - gy;
+            const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(img_w);
+            for (int32_t px = bx0; px < bx1; ++px) {
+                const double gx = static_cast<double>(px) + 0.5;
+                const double w0 = ((xs[1] - gx) * y2_gy - y1_gy * (xs[2] - gx)) / area2d;
+                if (!(w0 >= -1e-4)) continue;
+                const double w1 = ((xs[2] - gx) * y0_gy - y2_gy * (xs[0] - gx)) / area2d;
+                if (!(w1 >= -1e-4)) continue;
+                const double w2 = (1.0 - w0) - w1;
+                if (!(w2 >= -1e-4)) continue;
+
+                const double z = (w0 * zs[0] + w1 * zs[1]) + w2 * zs[2];
+                const size_t idx = row_off + static_cast<size_t>(px);
+                if (!(z >= static_cast<double>(zbuf[idx]) - 1e-4)) continue;
+
+                uint8_t sr, sg, sb, sa;
+                if (chrome) {
+                    sr = sg = sb = chrome_shade;
+                    sa = 255u;
+                } else {
+                    const double u = (w0 * u0 + w1 * u1) + w2 * u2;
+                    const double v = (w0 * v0 + w1 * v1) + w2 * v2;
+                    const double fx = emblem_py_mod1(u) * tw_d - 0.5;
+                    const double fy = emblem_py_mod1(v) * th_d - 0.5;
+                    const double fx_fl = std::floor(fx);
+                    const double fy_fl = std::floor(fy);
+                    const int32_t ix0 = static_cast<int32_t>(fx_fl);
+                    const int32_t iy0 = static_cast<int32_t>(fy_fl);
+                    const double dx = fx - static_cast<double>(ix0);
+                    const double dy = fy - static_cast<double>(iy0);
+                    const int32_t ix0c = ix0 < 0 ? 0 : (ix0 >= tw ? tw - 1 : ix0);
+                    const int32_t ix1c = (ix0 + 1) < 0 ? 0 : ((ix0 + 1) >= tw ? tw - 1 : (ix0 + 1));
+                    const int32_t iy0c = iy0 < 0 ? 0 : (iy0 >= th ? th - 1 : iy0);
+                    const int32_t iy1c = (iy0 + 1) < 0 ? 0 : ((iy0 + 1) >= th ? th - 1 : (iy0 + 1));
+                    const uint8_t* p00 = tex_rgba + (static_cast<size_t>(iy0c) * tw + ix0c) * 4u;
+                    const uint8_t* p10 = tex_rgba + (static_cast<size_t>(iy0c) * tw + ix1c) * 4u;
+                    const uint8_t* p01 = tex_rgba + (static_cast<size_t>(iy1c) * tw + ix0c) * 4u;
+                    const uint8_t* p11 = tex_rgba + (static_cast<size_t>(iy1c) * tw + ix1c) * 4u;
+                    const double b00 = (1.0 - dx) * (1.0 - dy);
+                    const double b10 = dx * (1.0 - dy);
+                    const double b01 = (1.0 - dx) * dy;
+                    const double b11 = dx * dy;
+                    const double a00 = static_cast<double>(static_cast<float>(p00[3]));
+                    const double a10 = static_cast<double>(static_cast<float>(p10[3]));
+                    const double a01 = static_cast<double>(static_cast<float>(p01[3]));
+                    const double a11 = static_cast<double>(static_cast<float>(p11[3]));
+                    const double w00 = b00 * a00;
+                    const double w10 = b10 * a10;
+                    const double w01 = b01 * a01;
+                    const double w11 = b11 * a11;
+                    const double a_out = ((w00 + w10) + w01) + w11;
+                    double a_r = std::nearbyint(a_out);
+                    if (a_r < 0.0) a_r = 0.0;
+                    else if (a_r > 255.0) a_r = 255.0;
+                    sa = static_cast<uint8_t>(a_r);
+                    if (static_cast<int32_t>(sa) < alpha_cut) continue;
+                    const double wsum = a_out > 1e-6 ? a_out : 1e-6;
+                    auto mix_ch = [&](int ch) -> uint8_t {
+                        const double num =
+                            ((w00 * static_cast<double>(static_cast<float>(p00[ch])) +
+                              w10 * static_cast<double>(static_cast<float>(p10[ch]))) +
+                             w01 * static_cast<double>(static_cast<float>(p01[ch]))) +
+                            w11 * static_cast<double>(static_cast<float>(p11[ch]));
+                        double r = std::nearbyint(num / wsum);
+                        if (r < 0.0) r = 0.0;
+                        else if (r > 255.0) r = 255.0;
+                        return static_cast<uint8_t>(r);
+                    };
+                    sr = mix_ch(0);
+                    sg = mix_ch(1);
+                    sb = mix_ch(2);
+                }
+
+                if (static_cast<int32_t>(sa) >= alpha_cut) {
+                    zbuf[idx] = static_cast<float>(z);
+                    out_rgba[idx * 4u + 0] = sr;
+                    out_rgba[idx * 4u + 1] = sg;
+                    out_rgba[idx * 4u + 2] = sb;
+                    out_rgba[idx * 4u + 3] = sa;
+                    out_ndot[idx] = tri_ndot_f;
+                }
+            }
+        }
+    }
+
+    std::free(zbuf);
+    return 0;
+}
