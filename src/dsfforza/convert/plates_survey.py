@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import pickle
 import subprocess
 import sys
@@ -102,7 +103,12 @@ def load(folder: Path, spool: int, cache: Path):
     """(body sections, Placement, ground) as `plates plan` sees them, cached."""
     path = cache / f"{folder.name}-decal-v2.pkl"
     if path.exists():
-        return pickle.loads(path.read_bytes())
+        out = pickle.loads(path.read_bytes())
+        for s in out[0]:
+            for pool in (s.lod0_vertices, s.lod_vertices):
+                if hasattr(pool, "_arrays") and not hasattr(pool, "_reads"):
+                    pool._reads = 0
+        return out
     import dataclasses
 
     from dsfforza.convert import decals, forza2dsf
@@ -128,8 +134,8 @@ def measure(pm, plate, dm) -> dict:
     s, y = plate.centre
     w, h = plate.size
     height, width = dm.depth.shape
-    r0, r1 = max(0, int(round(dm.row(y + h / 2)))), min(height, int(round(dm.row(y - h / 2))) + 1)
-    c0, c1 = max(0, int(round(dm.col(s - w / 2)))), min(width, int(round(dm.col(s + w / 2))) + 1)
+    r0, r1 = max(0, math.ceil(dm.row(y + h / 2))), min(height, math.floor(dm.row(y - h / 2)) + 1)
+    c0, c1 = max(0, math.ceil(dm.col(s - w / 2))), min(width, math.floor(dm.col(s + w / 2)) + 1)
     if r1 <= r0 or c1 <= c0:
         return {}
     rows, cols = slice(r0, r1), slice(c0, c1)
@@ -159,6 +165,32 @@ def measure(pm, plate, dm) -> dict:
     }
 
 
+def _end_tris(pm, body, lod: int, place):
+    """Return (by_end, y_min, y_max, z_mid, hw) using vectorized arrays when available."""
+    if hasattr(pm, "_body_triangles_arrays"):
+        pack = pm._body_triangles_arrays(body, lod, place)
+        corners = pack[0]
+        y_min = float(corners[:, :, 1].min())
+        y_max = float(corners[:, :, 1].max())
+        z_mid = float((corners[:, :, 2].max() + corners[:, :, 2].min()) / 2)
+        hw = min(0.9, float(np.abs(corners[:, :, 0]).max()) + 0.02)
+        z_cent = ((corners[:, 0, 2] + corners[:, 1, 2]) + corners[:, 2, 2]) / 3
+        by_end = {
+            "front": pm._body_tris_slice(pack, z_cent > z_mid),
+            "rear": pm._body_tris_slice(pack, z_cent <= z_mid),
+        }
+        return by_end, y_min, y_max, z_mid, hw
+    tris = pm.body_triangles(body, lod, place)
+    pts = [p for t, *_ in tris for p in t]
+    ys, zs = [p[1] for p in pts], [p[2] for p in pts]
+    z_mid = (max(zs) + min(zs)) / 2
+    hw = min(0.9, max(abs(p[0]) for p in pts) + 0.02)
+    by_end = {
+        end: [t for t in tris if (sum(q[2] for q in t[0]) / 3 > z_mid) == (end == "front")] for end in ("front", "rear")
+    }
+    return by_end, min(ys), max(ys), z_mid, hw
+
+
 def plan_with(pm, body, place, ground, hp, lods) -> dict:
     """{end: plate report + measure} of one plates module."""
     pm.lod_depths = lambda *_a, **_k: None  # the per-LOD push: not measured
@@ -167,15 +199,10 @@ def plan_with(pm, body, place, ground, hp, lods) -> dict:
         {e: pm.HostPlate(**{k: v for k, v in vars(q).items() if k in fields}) for e, q in hp.plates.items()}, hp.body_y
     )
     pp = pm.plan(body, place, ground, hps, lods, log=lambda *_a: None)
-    tris = pm.body_triangles(body, 1 if 1 in lods else min(lods), place)
-    pts = [p for t, *_ in tris for p in t]
-    zs = [p[2] for p in pts]
-    z_mid = (max(zs) + min(zs)) / 2
-    hw = min(0.9, max(abs(p[0]) for p in pts) + 0.02)
+    by_end, _, _, _, hw = _end_tris(pm, body, 1 if 1 in lods else min(lods), place)
     out = {}
     for p in pp.plates:
-        part = [t for t in tris if (sum(q[2] for q in t[0]) / 3 > z_mid) == (p.end == "front")]
-        dm = pm.depth_map(part, p.end, (-hw, hw), (ground + 0.05, ground + 1.6))
+        dm = pm.depth_map(by_end[p.end], p.end, (-hw, hw), (ground + 0.05, ground + 1.6))
         out[p.end] = {**p.report(), **measure(pm, p, dm)}
     for end, r in pp.report["plates"].items():
         out.setdefault(end, {"source": r.get("source", "none"), "note": r.get("note", "")})
@@ -191,28 +218,24 @@ def forza_plates(body, place, ground, hp) -> dict:
     (POCKET_ENDS); every pocket and lamp is listed."""
     from dsfforza.convert import plates as pm
 
-    tris = pm.body_triangles(body, 1, place)
-    pts = [p for t, *_ in tris for p in t]
-    ys, zs = [p[1] for p in pts], [p[2] for p in pts]
-    z_mid = (max(zs) + min(zs)) / 2
-    hw = min(0.9, max(abs(p[0]) for p in pts) + 0.02)
+    by_end, y_min, y_max, z_mid, hw = _end_tris(pm, body, 1, place)
     out = {}
     for end in ("rear", "front"):
-        part = [t for t in tris if (sum(q[2] for q in t[0]) / 3 > z_mid) == (end == "front")]
-        dm = pm.depth_map(part, end, (-hw, hw), (ground + 0.05, ground + 1.6))
+        dm = pm.depth_map(by_end[end], end, (-hw, hw), (ground + 0.05, ground + 1.6))
         hplate = hp.plates.get(end)
         prior = None
         if hplate is not None:
             hy0, hy1 = hp.body_y
-            prior = min(ys) + (hplate.centre[1] - hy0) / max(1e-6, hy1 - hy0) * (max(ys) - min(ys))
+            prior = y_min + (hplate.centre[1] - hy0) / max(1e-6, hy1 - hy0) * (y_max - y_min)
         found = pm.pockets(dm, ground, max(pm.FACE_DOWN, -hplate.tilt) if hplate else pm.FACE_DOWN)
         lamps = pm.plate_lamps(body, end, place, z_mid)
         mesh = pm._forza_mesh(body, end, place, z_mid)
         kind, centre, size = "none", None, None
         base = hplate.size if hplate is not None else pm.VANILLA_MIN_PLATE
         usable = pm.usable_pockets(found)
+        aim = pm.lamp_aim(body, end, place, z_mid) if lamps and hasattr(pm, "lamp_aim") else ""
         if lamps and end in pm.POCKET_ENDS:
-            prior = pm.lamp_height(lamps, hplate.size[1] if hplate is not None else base[1])
+            prior = pm.lamp_height(lamps, hplate.size[1] if hplate is not None else base[1], aim)
         if mesh is not None:
             v = np.array([pm.view_coords(end, q) for t in mesh[1] for q in t])
             kind = "quad"
@@ -224,7 +247,7 @@ def forza_plates(body, place, ground, hp) -> dict:
             chosen = pm.choose_pocket(usable, prior if prior is not None else 0.0, lamps)
             centre, size = list(chosen.centre), list(chosen.size)
         elif lamps:
-            kind, centre = "lamp", [0.0, pm.lamp_height(lamps, base[1])]
+            kind, centre = "lamp", [0.0, pm.lamp_height(lamps, base[1], aim)]
         out[end] = {
             "kind": kind,
             "centre_s_y": centre and [round(c, 4) for c in centre],

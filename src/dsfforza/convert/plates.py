@@ -88,8 +88,8 @@ PX = 0.01  # depth-map cell (m)
 # choose_pocket's most-rows rule, the window search's score and walks, the 0.15..1.45 m height band,
 # face_cells' 0.3 m) were set on named cars and show continuous distributions across the 721-car
 # roster without clean physical gaps. FACE_DOWN, MAX_TILT, BEND_MAX, MIN_WIDTH, PROUD and PLATE_AO
-# are vanilla's plates; LAMP_REACH and POCKET_DEEP sit in measured 721-car roster gaps
-# (research/plates.md, "Fitted-rule audit").
+# are vanilla's plates; LAMP_REACH, POCKET_DEEP, POCKET_EMBLEM_DROP and LAMP_AIM_MIN sit in
+# measured 721-car roster gaps (research/plates.md, "Fitted-rule audit").
 FLAT_RMS = 0.003  # plane-fit RMS of a usable mounting face
 COPLANAR = 0.004  # recess region: within this of the plane
 PROUD = 0.003  # plate in front of the face
@@ -583,6 +583,23 @@ POCKET_DEEP = 0.2
 # unrelated horizontal offset is dx = 0.0376 m; (0.025, 0.05) is the midpoint of those
 # empty gaps.
 LAMP_REACH = (0.025, 0.05)
+# Minimum area-weighted normal bias of Forza's numplate emitter triangles to read their
+# shining direction (down, up, or inward from flanking side lamps). Across all 64 rear
+# numplate cars (721-car roster): 53 downward cars have ny in [-1.000, -0.300]
+# (inw <= 0.047), 4 upward cars (BMW_2002Turbo_73, FER_250GT_60, LAN_DeltaS4_86,
+# NIS_Skyline2000GTR_71) have ny in [+0.350, +0.995] (inw <= 0.007), 4 inward side-lamp
+# cars (EAE_Speedster_12, JAG_Etype_61, PON_FirebirdTransAm_77, RUF_Yellowbird_87) have
+# inw in [+0.543, +0.989] (|ny| <= 0.060), and 3 closed 3D housings cancel to
+# max(inw, |ny|) <= 0.064; 0.2 is the midpoint of the empty 0.064..0.350 gap (#446).
+LAMP_AIM_MIN = 0.2
+# A pocket whose best in-pocket plate still covers more than this share of an emblem or
+# lamp is an emblem/grille recess, not a plate pocket. Across all 465 rear-pocket cars
+# (721-car roster, exact inside-plate cells): 457 cover 0.0%, 6 real pockets sit at
+# 0.37%..6.06% (keyholes/bezels: BMW_M5_12 0.37%, BMW_M635CSi_84 0.64%, MER_300SEL_72
+# 2.80%, CHE_CorvetteZR1_70 4.17%, FOR_Pinto_71 6.06%), and the 2 emblem-blocked
+# non-pockets sit at 13.29% (FER_FXX_05) and 21.21% (BMW_Z4GT3_10); 0.10 sits at the
+# midpoint of the empty 6.1%..13.3% gap (#446).
+POCKET_EMBLEM_DROP = 0.10
 
 
 @dataclass
@@ -706,25 +723,74 @@ def pockets(dm: DepthMap, ground: float, face_down: float = FACE_DOWN) -> list[P
     return found
 
 
+def _plate_cells(dm: DepthMap, centre: tuple[float, float], size: tuple[float, float]) -> tuple[slice, slice]:
+    """Depth-map slices of cells whose centres lie inside the plate rectangle."""
+    (s, y), (w, h) = centre, size
+    height, width = dm.depth.shape
+    r0 = max(0, math.ceil(dm.row(y + h / 2)))
+    r1 = min(height, math.floor(dm.row(y - h / 2)) + 1)
+    c0 = max(0, math.ceil(dm.col(s - w / 2)))
+    c1 = min(width, math.floor(dm.col(s + w / 2)) + 1)
+    return slice(r0, max(r0, r1)), slice(c0, max(c0, c1))
+
+
+def _pocket_hidden(dm: DepthMap) -> np.ndarray:
+    badge = dm.feat == FEAT_BADGE
+    return (badge & (run_widths(badge) * PX < BADGE_BAND)) | (dm.feat == FEAT_LAMP)
+
+
+def _slide_in_pocket(
+    dm: DepthMap, pocket: Pocket, size: tuple[float, float], hidden: np.ndarray
+) -> tuple[float, float, float]:
+    """(s, y, hidden_share) for a plate of `size` slid vertically inside `pocket`."""
+    (s, y), (_, h) = pocket.centre, size
+    free = max(0.0, (pocket.size[1] - POCKET_ROOM[1] - h) / 2)
+    best = None
+    for dy in np.arange(-free, free + 1e-9, PX) if free > 0 else (0.0,):
+        cy = y + float(dy)
+        rows, cols = _plate_cells(dm, (s, cy), size)
+        hid = float(hidden[rows, cols].mean()) if rows.stop > rows.start and cols.stop > cols.start else 0.0
+        key = (round(hid, 3), abs(float(dy)))
+        if best is None or key < best[0]:
+            best = (key, cy, hid)
+    return s, best[1], best[2]
+
+
 def place_in_pocket(dm: DepthMap, pocket: Pocket, size: tuple[float, float]) -> tuple[float, float]:
     """(s, y) of the plate in its pocket: centred, or moved up or down within the
     pocket's room to the height that covers the least of an emblem or lamp in it (the
     ix20's tailgate pocket holds its badge above the plate's place, the CLK55's its
     third brake lamp's foot)."""
-    (s, y), (w, h) = pocket.centre, size
-    height, width = dm.depth.shape
-    free = max(0.0, (pocket.size[1] - POCKET_ROOM[1] - h) / 2)
-    badge = dm.feat == FEAT_BADGE
-    hidden = (badge & (run_widths(badge) * PX < BADGE_BAND)) | (dm.feat == FEAT_LAMP)
-    cols = slice(max(0, int(round(dm.col(s - w / 2)))), min(width, int(round(dm.col(s + w / 2))) + 1))
-    best = None
-    for dy in np.arange(-free, free + 1e-9, PX) if free > 0 else (0.0,):
-        cy = y + float(dy)
-        rows = slice(max(0, int(round(dm.row(cy + h / 2)))), min(height, int(round(dm.row(cy - h / 2))) + 1))
-        key = (round(float(hidden[rows, cols].mean()), 3) if rows.stop > rows.start else 0.0, abs(float(dy)))
-        if best is None or key < best[0]:
-            best = (key, cy)
-    return s, best[1]
+    s, cy, _ = _slide_in_pocket(dm, pocket, size, _pocket_hidden(dm))
+    return s, cy
+
+
+def _fit_in_pocket(
+    dm: DepthMap, pocket: Pocket, base: tuple[float, float], hidden: np.ndarray
+) -> tuple[tuple[float, float], tuple[float, float], float]:
+    """((s, y), size, hidden_share) of a plate in `pocket`. Shrinks (never below
+    VANILLA_MIN_PLATE or MIN_FIT) only when doing so clears an edge emblem/lamp
+    completely, stopping a protruding upper badge from pushing the plate out of the
+    pocket while keeping plates over flush internal bezels/keyholes full-sized."""
+    size0 = _fit_size(base, (pocket.size[0] - POCKET_ROOM[0], pocket.size[1] - POCKET_ROOM[1]))
+    s, cy0, hid0 = _slide_in_pocket(dm, pocket, size0, hidden)
+    if hid0 == 0.0:
+        return (s, cy0), size0, 0.0
+    k0 = size0[0] / base[0]
+    k_min = max(MIN_FIT, VANILLA_MIN_PLATE[0] / base[0], VANILLA_MIN_PLATE[1] / base[1])
+    if k0 > k_min:
+        scales = []
+        k = k0 - 0.05
+        while k > k_min + 1e-6:
+            scales.append(k)
+            k -= 0.05
+        scales.append(k_min)
+        for k in scales:
+            cand_size = (base[0] * k, base[1] * k)
+            cs, cy, hid = _slide_in_pocket(dm, pocket, cand_size, hidden)
+            if hid == 0.0:
+                return (cs, cy), cand_size, 0.0
+    return (s, cy0), size0, hid0
 
 
 def lamp_beside(pocket: Pocket, lamps) -> bool:
@@ -777,13 +843,62 @@ def plate_lamps(sections, end: str, place, z_mid: float, lod: int = 1) -> list[t
     return out
 
 
-def lamp_height(lamps, plate_height: float) -> float:
-    """The plate's height by Forza's plate lamps: just under a strip across (in the
-    pocket's upper wall on every car with both, shining down), or level with
-    upright strips beside it (the Firebird's)."""
+def lamp_aim(sections, end: str, place, z_mid: float, lod: int = 1) -> str:
+    """Shining direction of Forza's plate lamps (technique numplate) at `end`, from
+    their area-weighted vertex normals: 'down' (overhead strip), 'up' (bumper lamp
+    shining up at the plate), 'inward' (flanking side lamps shining towards x = 0),
+    or '' for closed 3D housings whose opposing faces cancel out (LAMP_AIM_MIN)."""
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.formats.carbin import pool_arrays, sub_tri_array
+
+    sum_inw = sum_ny = sum_a = 0.0
+    dy, dz = place.dy, place.dz
+    rear = end == "rear"
+    for s in sections:
+        for sub in s.subsections:
+            if sub.lod != lod or fm.technique_source(sub.material) != "numplate":
+                continue
+            t_arr = sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            pos_arr, nrm_arr, *_ = pool_arrays(s.vertices_for(sub))
+            pts = pos_arr[t_arr]
+            dsf = np.empty_like(pts)
+            dsf[:, :, 0] = -pts[:, :, 0]
+            dsf[:, :, 1] = pts[:, :, 1] + dy
+            dsf[:, :, 2] = -pts[:, :, 2] + dz
+            if (float(dsf[:, :, 2].mean()) > z_mid) != (not rear):
+                continue
+            area = 0.5 * np.linalg.norm(np.cross(dsf[:, 1] - dsf[:, 0], dsf[:, 2] - dsf[:, 0]), axis=1)
+            nrms = nrm_arr[t_arr].mean(axis=1)
+            # Placement turns 180 deg about y: DSF normal = (-nx, ny, -nz).
+            # In view_coords: rear s = -x_dsf = +x_forza (ns = +nx_forza),
+            # front s = +x_dsf = -x_forza (ns = -nx_forza).
+            s_c = -dsf[:, :, 0].mean(axis=1) if rear else dsf[:, :, 0].mean(axis=1)
+            ns = nrms[:, 0] if rear else -nrms[:, 0]
+            inw = np.where(s_c < -2 * PX, ns, np.where(s_c > 2 * PX, -ns, 0.0))
+            sum_inw += float((inw * area).sum())
+            sum_ny += float((nrms[:, 1] * area).sum())
+            sum_a += float(area.sum())
+    if sum_a <= 0.0:
+        return ""
+    inw_m, ny_m = sum_inw / sum_a, sum_ny / sum_a
+    if max(inw_m, abs(ny_m)) < LAMP_AIM_MIN:
+        return ""
+    if inw_m >= abs(ny_m):
+        return "inward"
+    return "up" if ny_m > 0 else "down"
+
+
+def lamp_height(lamps, plate_height: float, aim: str = "") -> float:
+    """The plate's height by Forza's plate lamps: below an overhead strip ('down'),
+    above a bumper-mounted upward lamp ('up'), or level with flanking side lamps
+    ('inward'). Without normal bias (closed 3D housings), falls back to box aspect."""
     s0, s1, y0, y1 = max(lamps, key=lambda b: (b[1] - b[0]) * max(b[3] - b[2], PX))
-    if y1 - y0 > s1 - s0:
+    if aim == "inward" or (not aim and y1 - y0 > s1 - s0):
         return (y0 + y1) / 2
+    if aim == "up":
+        return y1 + plate_height / 2 + PX
     return y0 - plate_height / 2 - PX
 
 
@@ -1129,6 +1244,26 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
     return source, (cs, cy), b, size, note
 
 
+def _plan_pocket(dm: DepthMap, base: tuple[float, float], prior_y: float, ground: float, face_down: float, lamps):
+    """Best usable, emblem-clear rear pocket placement ((cs, cy), size, tilt, note) or None."""
+    usable = usable_pockets(pockets(dm, ground, face_down))
+    if not usable:
+        return None
+    hidden = _pocket_hidden(dm)
+    fits = [(p, _fit_in_pocket(dm, p, base, hidden)) for p in usable]
+    clear = [(p, f) for p, f in fits if f[2] <= POCKET_EMBLEM_DROP]
+    pocket = choose_pocket([p for p, _ in clear], prior_y, lamps)
+    if pocket is None:
+        return None
+    (cs, cy), size, _ = next(f for p, f in clear if p is pocket)
+    note = (
+        f"pocket {pocket.size[0]:.2f} x {pocket.size[1]:.2f}, walls "
+        + "/".join("-" if w == 0 else f"{w * 100:.0f}" for w in pocket.walls)
+        + " cm"
+    )
+    return (cs, cy), size, pocket.tilt, note
+
+
 def plan_end(
     tris, end: str, host: HostPlate, prior_y: float, ground: float, half_width: float, forza_mesh=None, lamps=()
 ) -> Plate:
@@ -1156,19 +1291,11 @@ def plan_end(
     dm = depth_map(tris, end, (-half_width, half_width), (ground + 0.05, ground + 1.6))
     height, width = dm.depth.shape
     face_down = max(FACE_DOWN, -host.tilt)
-    pocket = None
-    if end in POCKET_ENDS:
-        pocket = choose_pocket(usable_pockets(pockets(dm, ground, face_down)), prior_y, lamps)
+    pocket = _plan_pocket(dm, base, prior_y, ground, face_down, lamps) if end in POCKET_ENDS else None
     found = window_search(dm, base, prior_y, ground, face_down) if pocket is None else None
     if pocket is not None:
-        source, b = "pocket", pocket.tilt
-        size = _fit_size(base, (pocket.size[0] - POCKET_ROOM[0], pocket.size[1] - POCKET_ROOM[1]))
-        cs, cy = place_in_pocket(dm, pocket, size)
-        note = (
-            f"pocket {pocket.size[0]:.2f} x {pocket.size[1]:.2f}, walls "
-            + "/".join("-" if w == 0 else f"{w * 100:.0f}" for w in pocket.walls)
-            + " cm"
-        )
+        source = "pocket"
+        (cs, cy), size, b, note = pocket
     elif found is not None:
         source, (cs, cy), b, size, note = found
     else:
@@ -1176,9 +1303,16 @@ def plan_end(
         b = 0.0
         cy, size, note = fallback_height(dm, prior_y, base)
     # Final plane over the plate's own cells: tilt from the fit, then out to the
-    # nearest surface so no cell pokes through.
-    rows = slice(max(0, int(round(dm.row(cy + size[1] / 2)))), min(height, int(round(dm.row(cy - size[1] / 2))) + 1))
-    cols = slice(max(0, int(round(dm.col(cs - size[0] / 2)))), min(width, int(round(dm.col(cs + size[0] / 2))) + 1))
+    # nearest surface so no cell pokes through. Pocket plates use exact inside-plate
+    # cell centres (matching lod_depths's window) so a sloping side wall or overhang
+    # just outside the plate never pushes it out into mid-air.
+    if source == "pocket":
+        rows, cols = _plate_cells(dm, (cs, cy), size)
+    else:
+        rows = slice(
+            max(0, int(round(dm.row(cy + size[1] / 2)))), min(height, int(round(dm.row(cy - size[1] / 2))) + 1)
+        )
+        cols = slice(max(0, int(round(dm.col(cs - size[0] / 2)))), min(width, int(round(dm.col(cs + size[0] / 2))) + 1))
     if fit_plane(dm, rows, cols) is None:
         raise ValueError(f"{end} plate: no body surface at y {cy:.2f}")
     win = dm.depth[rows, cols]
@@ -1293,7 +1427,7 @@ def plan(car_body, place, ground: float, host: HostPlates, lods, log=print) -> P
         lamps = plate_lamps(car_body, end, place, z_mid, first)
         host_y = prior_y
         if lamps and end in POCKET_ENDS:
-            prior_y = lamp_height(lamps, hp.size[1])
+            prior_y = lamp_height(lamps, hp.size[1], lamp_aim(car_body, end, place, z_mid, first))
         try:
             p = plan_end(by_end[end], end, hp, prior_y, ground, half_width, mesh, lamps)
         except ValueError as error:
