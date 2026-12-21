@@ -213,7 +213,10 @@ how Forza classifies and draws badge/emblem/grille/stitching geometry:
     explicitly forces **`ZWRITEENABLE = 1`**!
   - **Bucket `0x29`** (`grille1_alpha`, `grille2_alpha`, `stitching`, `0x82DAAACC`):
     sets `0x2E4 |= 0x80` (`ALPHABLENDENABLE = 1`) and leaves `0x2E7 & 0x08 == 0`,
-    which at `0x82DA13DC`–`0x82DA13EC` sets **`ZWRITEENABLE = 0`**.
+    which at `0x82DA13DC`–`0x82DA13EC` clears `ZWRITEENABLE = 0`; immediately
+    afterward (`FH1 0x82DA13F0`–`0x82DA143C`, `FM4 0x828FAB1C`–`0x828FAB68`),
+    techniques matching `stristr(name, "grille") || stristr(name, "blur_rim")`
+    override `ZWRITEENABLE = 1` (see §9).
   - **Shadow-map pass substitution (`FH1 0x82DA0168`–`0x82DA019C`)**: swaps
     `"badge"` -> `"shadowMap_badge"` (`FH1 ps=0xE22D0`), whose pixel shader is
     two instructions (`tfetch r0._w__, r0.xyx, tf0; mulsc0 oC0.___w, alphaDirtAmount.x, r0.y`)
@@ -904,3 +907,138 @@ The gap kept a zero bright-pass weight. The light received there from
 the surrounding feathers fell by 82% and its displayed RGB went from
 (217,191,136) to (89,81,69). Both views show the dark gaps again.
 See [matched images and measurements](https://github.com/xob0t/driversf-forza/issues/804#issuecomment-7876893068).
+
+## 9. Bucket `0x29` (`grille1_alpha` / `grille2_alpha`) render states and fractional coverage (#795)
+
+### 9.1 Static RE of FH1 & FM4 `default.xex` and `shaders_v16.fxobj` (`confirmed-static`)
+
+Disassembling both decrypted `default.xex` images (`out/re3b/{fh1,fm4}/image.bin`)
+against each game's D3D9 render-state setter table (`FH1 0x8328CE00`,
+`FM4 0x82D74820`) and both `shaders_v16.fxobj` archives resolves the two open
+items in #795:
+
+| Render State | FH1 setter (default) | FM4 setter (default) | Bucket `0x29` (`grille1_alpha` / `grille2_alpha`) |
+|---|---|---|---|
+| `D3DRS_CULLMODE (0x38)` | `0x8244CE10` (`6`) | `0x823505F8` (`6`) | **`2` (`D3DCULL_CW`, single-sided back-face culled)** |
+| `D3DRS_ALPHABLENDENABLE (0x3C)` | `0x8244CCD8` (`0`) | `0x82350618` (`0`) | **`1`** (`FH1 0x82DA8E74`, `FM4 0x82901128`) |
+| `D3DRS_HIGHPRECISIONBLENDENABLE (0x134)` | `0x8244CD80` (`0`) | `0x82350568` (`0`) | **`1`** (`FH1 0x82DA8E80`, `FM4 0x82901134`) |
+| `D3DRS_SRCBLEND (0x48)` / `DESTBLEND (0x4C)` / `BLENDOP (0x50)` | `0x824562C8` / `0x82456348` / `0x823EE5E0` | `0x823676F0` / `0x822D2E40` / `0x82392680` | **`6` (`SRCALPHA`) / `7` (`INVSRCALPHA`) / `0` (`ADD`)** |
+| `D3DRS_ALPHATESTENABLE (0x60)` | `0x824565D0` (`0`) | `0x8235B148` (`0`) | **`0`** |
+| `D3DRS_ALPHATOMASKENABLE (0x150)` | `0x8244E2E0` (`0`) | `0x8235C5E0` (`0`) | **`0`** (`1` is set only for `"defrost_lines"`) |
+| `D3DRS_ZWRITEENABLE (0x30)` | `0x824551C0` (`1`) | `0x823548A8` (`1`) | **`1`** (bucket `0x29` clears to `0` at `FH1 0x82DA13DC` / `FM4 0x828FAB08`, then immediately restores `1` for `stristr(name, "grille") \|\| stristr(name, "blur_rim")` at `FH1 0x82DA13F0`–`0x82DA143C` / `FM4 0x828FAB1C`–`0x828FAB68`) |
+
+1. **Per-technique effect blocks & microcode**: `grille1_alpha`
+   (`FH1 ps=0xD803C`, `FM4 ps=0x39888`) and `grille2_alpha` (`FH1 ps=0xD8AF4`,
+   `FM4 ps=0x3A640`) have empty pass render-state blocks (`rs={}`) and zero
+   `kill`/`clip` instructions in Xenos microcode. They write
+   `oC0.rgb = sqrt(lit)` and `oC0.w = tex.a * GrilleColor.a * alphaDirtAmount.x`,
+   where `GrilleColor.a = 1.0` and `alphaDirtAmount.x = 1.0` across `Normal.xml`
+   and all 30 car `ShaderSettings.xml` overrides.
+2. **Exact source cull state (`D3DCULL_CW`, single-sided)**:
+   - Main camera pass setup (`FH1 0x82DA8CB0`, cull LUT `0x8223EBD0`;
+     `FM4 0x82900F58`, cull LUT `0x8214FC20`) binds `D3DRS_CULLMODE = 2`
+     (`D3DCULL_CW`); `6` (`CCW`) is used only for mirrored reflections and `0`
+     (`NONE`) only for shadow/depth passes.
+   - Bucket `0x29` setup (`FH1 0x82DAA960` at `0x82DAAACC`, jump table
+     `0x8223EBE8`; `FM4 0x82902500` at `0x82902660`, jump table `0x8214FC30`)
+     sets only the alpha-blend bit (`0x2E4 |= 0x80` in FH1; `0x24C |= 0x80` in
+     FM4), leaving the two-pass glass flag (`0x2E7 & 0x04` / `0x24F & 0x10`) at
+     `0`. Inside the per-submesh draw loop (`FH1 0x82DA1148`, `FM4 0x828FA8A8`),
+     the inside-out glass draw (`CULLMODE=6`, draw, `CULLMODE=2` at
+     `FH1 0x82DA1450`–`0x82DA1578`, `FM4 0x828FAB7C`–`0x828FAC80`) does not
+     execute for bucket `0x29`.
+   - The sole two-sided override in the submesh draw loop (`CULLMODE = 0`,
+     `ALPHATOMASKENABLE (0x150) = 1`, `ALPHABLENDENABLE = 0` at
+     `FH1 0x82DA15F0`–`0x82DA161C`, `FM4 0x828FACF8`–`0x828FAD24`) is gated
+     exclusively on `"defrost_lines"` (material flag `+0x85` at `FH1 0x82D93E18`,
+     `+0x75` at `FM4 0x828EE9B8`), not `grille1_alpha` / `grille2_alpha` (flag
+     `+0x86` at `FH1 0x82D93F68`, `+0x76` at `FM4 0x828EEB08`).
+   - All remaining car-renderer `CULLMODE = 0` calls are unrelated
+     (`FH1 0x82D951E0` / `FM4 0x828F5F20` occlusion-box query; `FH1 0x82D970E0`
+     / `FM4 0x828F0CD8` caliper tint).
+   - Both games therefore draw `grille1_alpha` and `grille2_alpha`
+     **single-sided back-face culled (`D3DCULL_CW`)**, matching DSF's
+     `rs_cullmode = RS_CULL_CW (2)`.
+
+### 9.2 Shared texture mipmaps and 723-car roster survey
+
+Both games ship byte-identical 64×64 BC3 4-mip sheets:
+- `grille1_alpha.xds`: mean alpha `0.324`; fractional texels (`1..254`): mip 0
+  `18.4%`, mip 1 `25.8%`, mip 2 `50.8%`, mip 3 `75.0%` (max `226`).
+- `grille2_alpha.xds`: mean alpha `0.238`; fractional texels (`1..254`): mip 0
+  `13.0%`, mip 1 `19.7%`, mip 2 `41.4%`, mip 3 `68.8%` (max `161`).
+
+Binary `clip(t.a - 0.5)` dropped almost the entire mesh on mip 2–3 (chase
+distance), leaving sparse speckles over the intake covers on `POR_CarreraGT_03`
+and harsh moiré on `RUF_Yellowbird_87` and `AST_DBS_09`.
+
+Surveying all 723 cached car folders (`175` FH1 + `548` FM4):
+- **34** cars contain `grille1_alpha` / `grille2_alpha` in the main `.carbin`
+  (all 34 on race LODs 1/3/4/5; 33 at LOD 1; **30** stock cars after
+  `vanilla_sections` excludes upgrade-only sections on `SCI_FRS_13`,
+  `POR_911Turbo_82`, `POR_CarreraRS_73`, and `TOY_CelicaST185_90`).
+- **108** cars contain `grille1_alpha` / `grille2_alpha` in non-body
+  (`*_cockpit.carbin`) meshes.
+- **0** reversed triangles (`dot(face_n, vert_n) < 0`) across all 33 LOD 1 cars.
+- **Transparent submodel headroom (`T < 16`, §2.3)**: across all 34 built cars
+  in the roster, peak pre-change `T` is `9` (full: `AST_VantageV600_98`) / `8`
+  (exterior: `POR_911Turbo_82`). Adding 1–2 alpha-grille submodels yields
+  `T <= 10` (**>= 5 slots headroom**, 0 overflows).
+
+### 9.3 DSF engine mapping and shader encoding (`confirmed-static`)
+
+- `Driver.exe` 1.04 (`0x00BC2200`) has no `D3DRS_ADAPTIVETESS_Y` / ATOC state.
+  When `rs_alphablendenable = 1` (`0x00BC2308`), it sets
+  `D3DRS_SEPARATEALPHABLENDENABLE (0xCE) = 1`, and `0x00BBC420` automatically
+  restores RGB/alpha blend states, cull mode, `rs_zwriteenable`, and
+  `rs_alphablendenable` after each draw.
+- Colour passes of `grille1_alpha` / `grille2_alpha` now route as transparent
+  (`MODL` `extra = 0x7`, `optics_order = -3` strictly before lamp optics
+  `-2..3` and outer glass `4`, matching Forza bucket `0x29 < 0x2A..0x3E`) with
+  MARP render states `rs_alphablendenable = 1`, `rs_srcblend = RS_BLEND_SRCALPHA (4)`,
+  `rs_destblend = RS_BLEND_INVSRCALPHA (5)`, `rs_blendfunction = RS_BLENDOP_ADD (0)`,
+  `rs_srcblendalpha = RS_BLEND_ZERO (0)`, `rs_destblendalpha = RS_BLEND_ONE (1)`,
+  `rs_blendfunctionalpha = RS_BLENDOP_ADD (0)` (preserving the underlying opaque
+  surface's depth-in-alpha `RT.a = 1 - z/w`), `rs_cullmode = RS_CULL_CW (2)`,
+  `rs_zwriteenable = 0`, and `SortMode = 1`.
+- Keeping `rs_zwriteenable = 0` in DSF's transparent pass prevents `t.a == 0`
+  mesh holes from writing depth that would occlude transparent lamps or glass
+  behind the grille, while opaque intake/engine/backing geometry is already
+  present in the Z-buffer from `extra = 0x5` and outer glass/lamps draw after.
+- Depth/shadow passes (`0xC41D2DA4`, `0x55B3FEFD`) still run on `extra = 0x7`
+  submodels (`Driver.exe 0x006C2625`–`0x006C2666`), so they retain
+  `FORZA_DecalDepth` with `g_fAlphaClip = 0.5` and `SortMode = 0`.
+- `FORZA_Trim_Full` (PS `E661D3C2`, 123 slots, +52 B) and `FORZA_Trim_LOD1`
+  (PS `2E73B320`, 231 slots, +52 B) use a 3-way backward-compatible
+  `g_fAlphaClip` contract: `< 0` = opaque trim (`RT.a = 1 - z/w`), `== 0` =
+  fractional alpha-blended coverage (`RT.a = t.a`, no `clip`), `> 0` = legacy
+  binary alpha clip (`clip(t.a - g_fAlphaClip)`, `RT.a = 1 - z/w`) so
+  pre-existing `.dsfcar` packages continue to work unchanged.
+
+### 9.4 Verification (`confirmed-runtime`, PC 1.04)
+
+- **`render_compare diff`** (`out/rc/grille-alpha-795`, 6 cars: 4 exterior
+  `grille*_alpha` + 2 controls `FER_F50_95` and `BMW_M3E30_91`): 4 drawn
+  differently, both controls alike:
+  - `AST_DBS_09`: `cabin front day/day_lit 61%`, `cabin front3q day 24%`
+  - `POR_CarreraGT_03`: `cabin rear3q day/day_lit 56%`, `cabin rear day 14%`
+  - `HEN_VenomGT_12`: `cabin rear3q day/day_lit 11%`, `rear_lamps rear3q day 8%`
+  - `RUF_Yellowbird_87`: `trims rear3q day/day_lit 4%`, `trims side day 3%`
+  - Diff outlines land strictly on the alpha-grille meshes; `FER_F50_95` and
+    `BMW_M3E30_91` are pixel-identical.
+- **Paired headless VM2 runs** (`vm2-20261221-083014` before vs
+  `vm2-20261221-083334` after, `IDs 1–4`, `-Palette 0`, `-Views left,front`,
+  `-ShotSeconds 3`): 0 crashes; peak Driver.exe private 1,281 / 1,276 MB, GPU
+  395 / 394 MB.
+  - `POR_CarreraGT_03` (`observe-02.png`): sparse black speckles over the bare
+    rear-deck intake domes are replaced by continuous, anti-aliased woven wire
+    mesh with the intake covers visible underneath.
+  - `RUF_Yellowbird_87` (`observe-22.png` / `observe-23.png`): jagged moiré on
+    the rear fender intake becomes uniform fine mesh.
+  - `AST_DBS_09` (`observe-17.png`): spotted hood vent aliasing becomes smooth
+    mesh.
+  - `HEN_VenomGT_12` (`observe-08.png`): smooth fine mesh across the rear deck
+    louvers and CHMSL (`trunk/tail_light` `FORZA_LampBacking_Full` opaque behind
+    `trunk/grille2_alpha` transparent), eliminating fake binary polka-dot holes
+    over the glowing brake light with zero sorting or culling defects.
+

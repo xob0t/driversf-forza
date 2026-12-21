@@ -302,7 +302,9 @@ sampler2D g_samWeaveMap = sampler_state { Texture = <g_texWeaveMap>; };
 float4 mainPS(Pixel i) : COLOR0 {
     float4 uv = float4(i.uv.xy,0,g_v4TrimTint.w);
     float4 t = tex2Dbias(g_samDiffuseMap,uv);
-    clip(t.a - g_fAlphaClip);
+    // g_fAlphaClip == 0: fractional alpha-blended coverage (grille1_alpha / grille2_alpha, Forza bucket 0x29).
+    // g_fAlphaClip > 0: legacy binary alpha-clip; g_fAlphaClip < 0: opaque trim.
+    clip(g_fAlphaClip > 0 ? t.a - g_fAlphaClip : 1);
     float3 N = normalize(i.normal.xyz), E = normalize(i.eye.xyz);
     float3 A = g_v4TrimTint.rgb * lerp(1,t.rgb,g_v4TrimMode.x)*lerp(1,t.a,g_v4TrimMode.y);
     float3 D = A, bump = N;
@@ -331,7 +333,7 @@ float4 mainPS(Pixel i) : COLOR0 {
     float3 rgb = lerp(lit,saturate(env)*shadow*surface,F);
     rgb = lerp(rgb,s_FogColour.rgb,i.eye.w);
     rgb = lerp(rgb,g_vec4FinalTintColour.rgb,g_vec4FinalTintColour.a);
-    return float4(clamp(rgb,0,6),1-i.zw.x/i.zw.y);
+    return float4(clamp(rgb,0,6), g_fAlphaClip == 0 ? t.a : 1-i.zw.x/i.zw.y);
 }
 """
 

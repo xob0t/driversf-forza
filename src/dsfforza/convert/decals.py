@@ -446,7 +446,8 @@ def plan(folder, sections, lods, wheels, *, encode=True):
 def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
     program = fx.EXTERIOR if lod1 else fx.FULL
     texture = ls.marp_tex("g_texDiffuseMap", tex)
-    clip = ls.marp_float("g_fAlphaClip", s.clip)
+    blended_trim = isinstance(s, trims.Surface) and s.clip >= 0
+    clip = ls.marp_float("g_fAlphaClip", 0.0 if blended_trim else s.clip)
     if isinstance(s, trims.Surface):
         program = fx.TRIM_EXTERIOR if lod1 else fx.TRIM_FULL
         material = [
@@ -470,15 +471,36 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
         ls.marp_tex("g_texDecalNormalMap", ls.SHARED_DECAL_NORMAL_UID),
         # GLOBAL_Chassis(_LOD1) shared dirt/rust sampler.
         ls.marp_tex("g_texDirtinessDecalMap", bytes.fromhex("001251560b05e528")),
-        ls.marp_sortmode(0),
     ]
     if not lod1:
         params.append(ls.marp_tex("g_texCubeMap", ls.SHARED_CUBEMAP_UID))
+    if blended_trim:
+        # Forza bucket 0x29 (FH1 0x82da8cb0/0x82da1148, FM4 0x82900f58/0x828fa8a8):
+        # single-sided back-face culled (D3DCULL_CW) with fractional SRCALPHA/INVSRCALPHA
+        # blending (no ALPHATEST/ALPHATOMASK). Keep z-write off in DSF's transparent pass so
+        # a==0 mesh holes never occlude glass/lamps behind the grille, and preserve RT depth-in-alpha.
+        params.extend(
+            [
+                ls.marp_rs("rs_alphablendenable", 1),
+                ls.marp_rs("rs_srcblend", ls.RS_BLEND_SRCALPHA),
+                ls.marp_rs("rs_destblend", ls.RS_BLEND_INVSRCALPHA),
+                ls.marp_rs("rs_blendfunction", ls.RS_BLENDOP_ADD),
+                ls.marp_rs("rs_srcblendalpha", ls.RS_BLEND_ZERO),
+                ls.marp_rs("rs_destblendalpha", ls.RS_BLEND_ONE),
+                ls.marp_rs("rs_blendfunctionalpha", ls.RS_BLENDOP_ADD),
+                ls.marp_rs("rs_cullmode", ls.RS_CULL_CW),
+                ls.marp_rs("rs_zwriteenable", 0),
+                ls.marp_sortmode(1),
+            ]
+        )
+    else:
+        params.append(ls.marp_sortmode(0))
     maco = ls.build_optics_maco(
         stream, template, uid, PREFIX + name, (fx.UIDS | fx.TRIM_UIDS)[program], params, opaque=True
     )
     if s.clip < 0:
         return maco  # solid panel, keep vanilla depth programs
+    depth_clip = ls.marp_float("g_fAlphaClip", s.clip)
     sample = next(p for m in maco.children if m.tag == "MARC" for p in m.children if p.tag == "MARP")
     for marc in maco.children:
         if marc.tag != "MARC":
@@ -488,7 +510,7 @@ def _maco(stream, template, uid, name, tex, s, lod1, normal=None):
         if mh[0] in (fx.DAMAGED_DEPTH, fx.CLEAN_DEPTH):
             values = [
                 texture,
-                clip,
+                depth_clip,
                 ls.marp_float("g_fDamageEnabled", float(mh[0] == fx.DAMAGED_DEPTH)),
                 ls.marp_sortmode(0),
             ]
@@ -531,7 +553,12 @@ def install(stream, full, exterior, bindings, data, seed, *, trim_lods):
             )
             dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", key, maco)
             binding.installed.materials[PREFIX + name] = key
-            binding.installed.layout[key] = (32, 5)
+            if isinstance(s, trims.Surface) and s.clip >= 0:
+                binding.installed.layout[key] = (32, 7)
+                # Forza bucket 0x29 draws after opaques and strictly before lamp optics & glass (0x2a..0x3e).
+                binding.installed.optics_order[key] = -3
+            else:
+                binding.installed.layout[key] = (32, 5)
     return {name: uid.hex() for name, uid in tex_uids.items()}
 
 
