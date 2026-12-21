@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../src/patch.h"
+#include "../src/shared.h"
 
 void dsf_core_init();
 #define DSF_MODULE(name) void mod_##name##_init();
@@ -216,6 +217,8 @@ static int mismatch_test()
     *(BYTE*)0x00BB5A96 ^= 0xFF;   // render: the trap branch (checked after both push calls)
     static const BYTE kFakeSubmodelHook[5] = {0xE8, 0x44, 0x33, 0x22, 0x11};
     memcpy((void*)0x00BBBE9B, kFakeSubmodelHook, 5);   // render: submodel table already patched (e.g. DSF Enhanced)
+    static const BYTE kFakeResArenaHook[5] = {0xE9, 0x55, 0x44, 0x33, 0x22};
+    memcpy((void*)0x00BAEDB6, kFakeResArenaHook, 5);   // render: resource arena already patched (e.g. DSF Enhanced)
     static const BYTE kFakeHook[5] = {0xE8, 0x11, 0x22, 0x33, 0x44};
     memcpy((void*)0x005E7E04, kFakeHook, 5);   // lua: OpenScriptLoader call already patched (e.g. DriverNGHook)
 #define DSF_MODULE(name) printf("init %s (changed sites)\n", #name); mod_##name##_init();
@@ -237,6 +240,9 @@ static int mismatch_test()
           *(int*)0x00BB5BB6 == (int)(0x00BB5710 - 0x00BB5BBA) &&
           *(int*)0x00BB7302 == (int)(0x00BB5710 - 0x00BB7306));        // render: the pushes vanilla
     CHECK(memcmp((void*)0x00BBBE9B, kFakeSubmodelHook, 5) == 0);       // render: submodel table stood down
+    CHECK(memcmp((void*)0x00BAEDB6, kFakeResArenaHook, 5) == 0);       // render: resource arena stood down
+    CHECK(*(BYTE*)0x00BAEDB2 == 0x85 && *(BYTE*)0x00BAEEF5 == 0x8B);   // render: both resource arena sites untouched
+    CHECK(!render_resource_arena_stats().active);
     printf("%s (%d failures, changed sites)\n", failures ? "FAILED" : "ok", failures);
     return failures ? 1 : 0;
 }
@@ -255,6 +261,7 @@ static int dsfe_test()
           *(int*)0x00BB5BB6 == (int)(0x00BB5710 - 0x00BB5BBA) &&
           *(int*)0x00BB7302 == (int)(0x00BB5710 - 0x00BB7306));                // the pushes vanilla
     CHECK(*(BYTE*)0x00BBBE9B == 0xE8 && *(int*)0x00BBBE9C != (int)(0x008CCAA0 - 0x00BBBEA0));  // submodel table still active
+    CHECK(render_resource_arena_stats().active && *(BYTE*)0x00BAEDB2 == 0x51 && *(BYTE*)0x00BAEEF5 == 0x89);  // resource arena still active
     CloseHandle(ev);
     printf("%s (%d failures, DSF Enhanced guard)\n", failures ? "FAILED" : "ok", failures);
     return failures ? 1 : 0;
@@ -574,6 +581,99 @@ int main(int argc, char** argv)
             CHECK(node && *(void**)((uint8_t*)node + 0x10) == (void*)(uintptr_t)(0x20000000u + total - 1));
         }
         printf("render submodel table selftest: 16000 insert/find/remove/recycle ok\n");
+    }
+    // Global resource hash arena (issue #678): drive Driver.exe's real ctor (0x00BAEE50),
+    // Acquire (0x00BAED90), Find (0x00BAEE00) and Remove (0x00BAEEA0) past the 45,000
+    // inline node limit, verifying bump_cursor parks at +0x127AC0 without touching
+    // deferred_ptrs (+0x127AC8), overflow slabs allocate cleanly, and all 50,000 nodes
+    // recycle through free_head with zero extra slab allocations.
+    {
+        CHECK(render_resource_arena_stats().active);
+        CHECK(*(BYTE*)0x00BAEDB2 == 0x51 && *(BYTE*)0x00BAEDB4 == 0xE8);
+        CHECK(*(BYTE*)0x00BAEEF5 == 0x89 && *(BYTE*)0x00BAEEF7 == 0xE8);
+        // 0x00BAEDB6 must differ from vanilla (8B 81 C4 7A 12 00) so DSF Enhanced stands down too.
+        static const BYTE kVanillaResBump[6] = {0x8B, 0x81, 0xC4, 0x7A, 0x12, 0x00};
+        CHECK(memcmp((void*)0x00BAEDB6, kVanillaResBump, sizeof kVanillaResBump) != 0);
+
+        typedef void*(__fastcall * ResCtorFn)(void* hash, void*);
+        typedef void*(__fastcall * ResAcquireFn)(void* hash, void*, uint32_t uid_lo, uint32_t uid_hi, const uint32_t* val3);
+        typedef uint32_t*(__fastcall * ResFindFn)(void* hash, void*, uint32_t uid_lo, uint32_t uid_hi);
+        typedef void(__fastcall * ResRemoveFn)(void* hash, void*, uint32_t uid_lo, uint32_t uid_hi);
+
+        static uint8_t res_hash[0x127AC8 + 0x40];
+        memset(res_hash, 0xCC, sizeof res_hash);
+        // Canary immediately after bump_cursor (+0x127AC8 = deferred_ptrs[0..15]).
+        for (uint32_t i = 0; i < 16; i++) *(uint32_t*)(res_hash + 0x127AC8 + i * 4) = 0xDEADBEEFu ^ i;
+
+        ((ResCtorFn)0x00BAEE50)(res_hash, nullptr);
+        CHECK(*(uint32_t*)(res_hash + 0x127AC0) == 0);
+        CHECK(*(uint32_t*)(res_hash + 0x127AC4) == (uint32_t)(uintptr_t)(res_hash + 0x20000));
+
+        ResAcquireFn acquire = (ResAcquireFn)0x00BAED90;
+        ResFindFn find = (ResFindFn)0x00BAEE00;
+        ResRemoveFn remove = (ResRemoveFn)0x00BAEEA0;
+        const uint32_t total = 50000;
+        ResourceArenaStats before = render_resource_arena_stats();
+
+        for (uint32_t i = 0; i < total; i++) {
+            uint32_t val[3] = {0x30000000u + i, 0x5445585Fu, 0};
+            acquire(res_hash, nullptr, 0x10000000u + i * 7u, 0x5F544558u ^ (i >> 8), val);
+        }
+        // Cursor parked at +0x127AC0, free_head null, deferred_ptrs canary completely intact.
+        CHECK(*(uint32_t*)(res_hash + 0x127AC0) == 0);
+        CHECK(*(uint32_t*)(res_hash + 0x127AC4) == (uint32_t)(uintptr_t)(res_hash + 0x127AC0));
+        bool canary_ok = true;
+        for (uint32_t i = 0; i < 16; i++)
+            canary_ok &= *(uint32_t*)(res_hash + 0x127AC8 + i * 4) == (0xDEADBEEFu ^ i);
+        CHECK(canary_ok);
+
+        ResourceArenaStats after_ins = render_resource_arena_stats();
+        CHECK(after_ins.overflow_issued == before.overflow_issued + (total - 45000));
+        CHECK(after_ins.overflow_slabs == before.overflow_slabs + 2);
+        CHECK(after_ins.live == before.live + total);
+        CHECK(after_ins.live_peak >= total);
+
+        bool all_found = true;
+        for (uint32_t i = 0; i < total; i++) {
+            uint32_t* slot = find(res_hash, nullptr, 0x10000000u + i * 7u, 0x5F544558u ^ (i >> 8));
+            if (!slot || slot[0] != 0x30000000u + i || slot[1] != 0x5445585Fu || slot[2] != 0) {
+                all_found = false;
+                break;
+            }
+        }
+        CHECK(all_found);
+
+        // Removing an absent key must not touch free list or counters.
+        remove(res_hash, nullptr, 0x99999999u, 0x11111111u);
+        CHECK(render_resource_arena_stats().frees == after_ins.frees);
+
+        // Remove all 50,000 nodes through Driver.exe's real Remove (0x00BAEEA0).
+        for (uint32_t i = 0; i < total; i++)
+            remove(res_hash, nullptr, 0x10000000u + i * 7u, 0x5F544558u ^ (i >> 8));
+        ResourceArenaStats after_rem = render_resource_arena_stats();
+        CHECK(after_rem.live == before.live);
+        CHECK(after_rem.free_count == before.free_count + total);
+        CHECK(after_rem.frees == after_ins.frees + total);
+        CHECK(*(uint32_t*)(res_hash + 0x127AC0) != 0);
+        CHECK(find(res_hash, nullptr, 0x10000000u, 0x5F544558u) == nullptr);
+        CHECK(find(res_hash, nullptr, 0x10000000u + 45000u * 7u, 0x5F544558u ^ (45000u >> 8)) == nullptr);
+
+        // Re-inserting 50,000 new keys must reuse all 50,000 recycled nodes with zero new overflow allocs.
+        for (uint32_t i = 0; i < total; i++) {
+            uint32_t val[3] = {0x40000000u + i, 0x5F545256u, 0};
+            acquire(res_hash, nullptr, 0x20000000u + i * 11u, 0xAA55AA55u ^ (i >> 7), val);
+        }
+        ResourceArenaStats after_rec = render_resource_arena_stats();
+        CHECK(after_rec.overflow_issued == after_ins.overflow_issued);
+        CHECK(after_rec.overflow_slabs == after_ins.overflow_slabs);
+        CHECK(after_rec.recycled_pops == after_rem.recycled_pops + total);
+        CHECK(after_rec.free_count == before.free_count);
+        CHECK(after_rec.live == before.live + total);
+        CHECK(*(uint32_t*)(res_hash + 0x127AC0) == 0);
+        CHECK(*(uint32_t*)(res_hash + 0x127AC4) == (uint32_t)(uintptr_t)(res_hash + 0x127AC0));
+        uint32_t* last_slot = find(res_hash, nullptr, 0x20000000u + (total - 1) * 11u, 0xAA55AA55u ^ ((total - 1) >> 7));
+        CHECK(last_slot && last_slot[0] == 0x40000000u + (total - 1) && last_slot[1] == 0x5F545256u);
+        printf("render resource hash arena selftest: 50000 insert/find/remove/recycle ok\n");
     }
     CHECK(mod_traffic_selftest() == 0);
     CHECK(mod_rear_hubs_selftest() == 0);
