@@ -843,3 +843,64 @@ def test_exterior_matches_keeps_steeply_tumbled_side_glass():
     side_strip = (((0.70, 0.0, 0.99), (0.70, 0.0, 1.01), (0.70, 0.7, 1.01)),)
     assert glass._exterior_matches(_quad(-0.7, 0.7, 0.0, 0.7, 1.0)[0], w_front)
     assert not glass._exterior_matches(side_strip[0], w_front)
+
+
+def test_host_kinds_ignores_one_sided_pieces_ahead_of_windscreen():
+    """One-sided non-sideways pieces ahead of the windscreen (headlights on 216,
+    spotlight/mirror glass on 302) do not steal kind="front" from the centreline-spanning
+    windscreen, so the windscreen enters the front donor pool instead of rear (#855)."""
+    ws_shard = (((0.60, 0.48, 0.85), (0.58, 0.48, 0.85), (0.60, 0.46, 0.85)), SHARD_UV, (0.5,) * 3)
+    rear_shard = (((0.35, 0.42, -1.1), (0.33, 0.42, -1.1), (0.35, 0.40, -1.1)), SHARD_UV, (0.5,) * 3)
+    # One-sided headlight/mirror pieces strictly on x < 0 or x > 0 ahead of windscreen
+    headlight_r = glass.HostWindow(
+        (10, 12), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(-0.80, -0.47, -0.05, 0.10, 1.82)], [], car=216
+    )
+    headlight_l = glass.HostWindow(
+        (11, 13), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(0.47, 0.80, -0.05, 0.10, 1.82)], [], car=216
+    )
+    windscreen = _host_window((0, 3), 1.4, 0.3, 0.84, [ws_shard])
+    windscreen.car = 216
+    rear = _host_window((17, 22), 0.8, 0.2, -1.1, [rear_shard])
+    rear.car = 216
+    spotlight = glass.HostWindow(
+        (0, 0), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(0.79, 0.94, 0.35, 0.50, 0.71)], [], car=302
+    )
+    monaco_ws = _host_window((0, 9), 1.6, 0.45, 0.65, [ws_shard])
+    monaco_ws.car = 302
+
+    glass.host_kinds([headlight_r, headlight_l, windscreen, rear])
+    assert windscreen.kind == "front"
+    assert rear.kind == "rear"
+    assert headlight_r.kind == "rear" and headlight_l.kind == "rear"
+
+    glass.host_kinds([spotlight, monaco_ws])
+    assert monaco_ws.kind == "front"
+    assert spotlight.kind == "rear"
+
+    # Donors: windscreen is front-only (never offered to a rear window)
+    donors = glass.Donors(windows=[headlight_r, headlight_l, windscreen, spotlight, monaco_ws])
+    assert {(d.car, d.s9, d.kind) for d in donors.sets} == {
+        (216, (0, 3), "front"),
+        (302, (0, 9), "front"),
+    }
+
+
+def test_host_kinds_keeps_overlay_free_spanning_windscreen_and_fallback():
+    """An overlay-free centreline-spanning windscreen (like vanilla 161 (2, 2)) stays
+    kind="front", and if an interior has only one-sided non-sideways windows, host_kinds
+    falls back to the frontmost of them (#855)."""
+    ov0_ws = glass.HostWindow(
+        (2, 2), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(-0.45, 0.45, 0.28, 0.52, -0.89)], [], car=161
+    )
+    rear_ov = _host_window(
+        (0, 20), 0.8, 0.3, -1.5, [(((0.3, 0.2, -1.5), (0.28, 0.2, -1.5), (0.3, 0.18, -1.5)), SHARD_UV, (0.5,) * 3)]
+    )
+    rear_ov.car = 161
+    glass.host_kinds([ov0_ws, rear_ov])
+    assert ov0_ws.kind == "front" and rear_ov.kind == "rear"
+
+    # Fallback when no non-sideways window spans x = 0
+    only_a = glass.HostWindow((0, 1), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(0.1, 0.5, 0.2, 0.5, 0.8)], [])
+    only_b = glass.HostWindow((0, 2), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(0.1, 0.5, 0.2, 0.5, -0.8)], [])
+    glass.host_kinds([only_a, only_b])
+    assert only_a.kind == "front" and only_b.kind == "rear"
