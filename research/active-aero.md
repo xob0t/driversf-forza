@@ -80,7 +80,10 @@ from #837 for trackless hosts and newly added descriptors:
    during scripted speed holds.)
 4. **Timing source.** When the host's own role-124 spoiler already binds a
    matching native `kind 1` or `kind 0` track, its native tick count and
-   padding tail are preserved (keeping the #837 ports byte-identical).
+   padding tail are preserved (keeping the #837 ports' native timings,
+   pivots, and bindings unchanged; switching from `atan2` to Shepperd's
+   SO(3) log changes only 1 float32 ULP, `1.78e-15 rad`, on `POR_997Turbo_07`'s
+   near-zero rotation keys).
    When the host has no native track of that kind (trackless hosts and
    `BUG_Veyron_09`'s added `kind 0` air brake on host 279), the tick count
    is derived directly from Forza's `Trigger/@Duration` in wall seconds:
@@ -215,6 +218,49 @@ uv run python -m tools.re.active_aero out/after
 Previous #837 verification (`vm1-20261220-201148`, `vm1-20261220-201456`,
 `vm1-20261220-202208`, `vm1-20261220-203043`) confirmed `POR_997Turbo_07`,
 `POR_BoxsterS_10`, and `MER_SL65AMG_09` stow/deploy/stow cycles and
-post-removal retention. Verification runs for the newly enabled multi-arm,
-staged air-brake, and trackless-host assemblies are recorded below after
-the paired builds complete.
+post-removal retention.
+
+Paired builds at `e03ea49f` (`out/before`) and `37bef61f` (`out/after`)
+covering 8 active-aero cars and 2 fixed-wing controls (`RUF_Rt12R_11`,
+`FER_F40_87`) passed `upvh lint` on all 10 cars, `tools.re.active_aero`
+on all 8 active-aero cars (`max_tick_mm <= 0.2284 mm`,
+`max_deployed_mm <= 0.0682 mm`), byte-identity on both fixed controls
+(`RUF_Rt12R_11`, `FER_F40_87`), and `render_compare diff`
+(`out/rc/active-aero-823`: 8 changed with `0 drawn differently, 8 alike`;
+2 unchanged).
+
+Two paired headless VM series verified runtime playback with zero crashes:
+
+* **Speed hysteresis (`0 / 57 / 62 / 57 / 52 mph`)** —
+  `vm1-20261221-093530` (`before`) vs `vm1-20261221-094016` (`after`) on
+  IDs `1,2,3,4,5,7`:
+  * `BEN_Continental_04` (279, 4 panels), `MER_SLSAMG_11` (226, 4 panels,
+    `arm3` LookAt flip), `BUG_Veyron_09` (279, 4 panels), and trackless
+    `LEX_LFA_10` (182, 4 panels): flush across all speeds in `before`; in
+    `after`, flush at `0` and `57 mph`, cleanly deployed with all support
+    arms attached at `62 mph`, held deployed at `57 mph`, and cleanly
+    stowed flush at `52 mph`.
+  * `AUD_R8_08` (139, 5 panels, `arm3` LookAt flip): `before` raised only
+    the blade on host 139's donor track leaving an empty gap underneath;
+    `after` deploys to Forza's exact height with all arms attached and
+    stows flush at `52 mph`.
+  * `MCL_MP412C_11` (225, 3 panels, CHMSL light child): `after` cleanly
+    raises the wing and both telescoping struts at `62 mph`, holds at
+    `57 mph`, and returns to its rest pedestals at `52 mph`.
+* **Air-brake playback (`panel_playback.lua`, 20 m/s vs 30 m/s braking)** —
+  `vm1-20261221-094821` (`before`) vs `vm1-20261221-095155` (`after`) on
+  IDs `4,5,6`:
+  * `BUG_Veyron_09` (279, added `kind 0` on speed-only host): flush in
+    all phases in `before`; in `after`, flush at `20 m/s` braking
+    (`d2brake`), raised to speed pose at `30 m/s` idle (`n0idle`),
+    pitched steeply into air-brake at `30 m/s` braking (`n2brake`), and
+    returned to speed pose on brake release (`n5idle`).
+  * `MCL_MP412C_11` (225, staged `kind 1` + `kind 0`): in `after`,
+    telescoping struts stay planted in their sockets through both speed
+    (`n0idle`) and steep air-brake (`n2brake`) with the CHMSL brake bar
+    lit on the moving wing, returning to speed pose in `n5idle`.
+  * `SSC_UltimateAero_10` (225, pure `kind 0`): flush in all phases in
+    `before`; in `after`, flush during `20 m/s` braking (`d2brake`) and
+    `30 m/s` idle (`n0idle`), both `body_ventL`/`body_ventR` flaps pop up
+    under `30 m/s` braking (`n2brake`), and both retract flush on brake
+    release (`n5idle`).
