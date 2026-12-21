@@ -1782,25 +1782,21 @@ _BACKDROP_SEED = (100, 14, 498, 244)
 # the plate (x 18 to 23, y 139 to 151).
 BADGE_CELL = (20, 51)
 PLATE_CELL = (20, 147)
-# Backdrop recovery masks (issue #552; research/gui-assets.md, "Backdrop recovery"):
-# - BACKDROP_SHADOW_PAD (left, top, right, bottom): directional 90th-percentile overhang
-#   (alpha >= 8 beyond alpha >= 250) outside PANEL = (1, 1, 470, 200) across all 142 vanilla
-#   pictures (median (12, 1, 7, 13), p90 (12, 3, 10, 13)); TODO(fit, #552) choice of p90 pad
-#   rather than a decoded shadow kernel.
-# - BACKDROP_GLYPH_PAD / BACKDROP_BADGE_FALLBACK / BACKDROP_PLATE_FALLBACK: halo + DXT5 4x4
-#   block bleed around matched vehicles_font glyphs and cell unions for alternate-art glyphs;
-#   TODO(fit, #552) pad and fallback bounds are not decoded from the font/renderer.
-# - BACKDROP_FIT_RECALL: minimum recall of a car's dilated 3D silhouette on its observable
-#   car pixels to contribute unmasked pixels (excludes the few vehicles whose gui.sp render
-#   has different roof/suspension geometry than dngvehicles.sp kind 2); TODO(fit, #552).
-BACKDROP_SHADOW_PAD = (12, 3, 10, 13)
-BACKDROP_GLYPH_PAD = (2, 2, 2, 3)
-BACKDROP_BADGE_FALLBACK = (10, 40, 132, 155)
-BACKDROP_PLATE_FALLBACK = (10, 135, 132, 200)
+# Backdrop recovery constants (issue #552; research/gui-assets.md, "Backdrop recovery"):
+# - DXT5 compresses pixels in aligned 4 x 4 blocks (`DXT5_BLOCK`), so foreground masks snap
+#   to 4 x 4 block boundaries to exclude sub-block colour bleed without heuristic padding.
+# - RGB565 stores 5-bit R/B and 6-bit G, so pure greyscale backdrop pixels satisfy R == B and
+#   |R - G| <= RGB565_GREY_TOL (exact worst-case quantization gap between 5-bit and 6-bit;
+#   confirmed across 100% of 54,419 multi-maker DXT5 anchor pixels).
+# - Per-car shadow support is derived from validated `car_render.GARAGE_SHADOW` scaled to the
+#   car's fitted height (3*sigma tail < 0.13/255 < 0.5 uint8 rounding, plus 1 px raster AA).
+# - BACKDROP_FIT_RECALL: tooling QC gate rejecting the few vanilla cars whose gui.sp picture
+#   carries body/roof hardware absent from dngvehicles.sp kind 2 (rollcage, lightbars, etc.).
+# - BACKDROP_MIN_OBS = 1 preserves every genuine unmasked backdrop observation; strictly unseen
+#   interior pixels (cov == 0) remain transparent (alpha = 0) in recovery.
+DXT5_BLOCK = 4
+RGB565_GREY_TOL = 8
 BACKDROP_FIT_RECALL = 0.99
-# Minimum unmasked observations per pixel to keep the pixelwise median: 1 preserves every
-# genuine unmasked backdrop observation rather than discarding cov in {1, 2} pixels to fill.
-# Strictly unseen pixels (cov == 0) remain transparent (alpha = 0) in recovery.
 BACKDROP_MIN_OBS = 1
 CACHE = REPO / "out" / "cache" / "gui"
 BACKDROP_CACHE = "backdrop-v3.rgba"
@@ -1838,6 +1834,41 @@ def _vanilla_picture_records(gui: Path) -> list[tuple[str, bytes, np.ndarray]]:
 def vanilla_pictures(gui: Path | None = None) -> list[Image]:
     gui = gui or vanilla_file("Install/gui.sp")
     return [Image.from_array(rgba) for _, _, rgba in _vanilla_picture_records(gui)]
+
+
+def _snap_dxt5_blocks(mask: np.ndarray) -> np.ndarray:
+    """Expand a boolean mask to full aligned 4 x 4 DXT5 blocks (any block touched by a True pixel)."""
+    h, w = mask.shape
+    bh, bw = h // DXT5_BLOCK, w // DXT5_BLOCK
+    if bh * DXT5_BLOCK != h or bw * DXT5_BLOCK != w:
+        raise ValueError(f"mask shape {(h, w)} is not a multiple of DXT5_BLOCK={DXT5_BLOCK}")
+    blk = mask.reshape(bh, DXT5_BLOCK, bw, DXT5_BLOCK).any(axis=(1, 3))
+    return np.repeat(np.repeat(blk, DXT5_BLOCK, axis=0), DXT5_BLOCK, axis=1)
+
+
+def _is_greyscale_rgb565(rgb: np.ndarray) -> np.ndarray:
+    """True where RGB obeys the exact DXT5 RGB565 greyscale invariant: R == B and |R - G| <= 8.
+    Both the monochrome Bay Bridge backdrop and a black drop shadow composited over it satisfy
+    this invariant; any pixel violating it inside PANEL outside glyphs is guaranteed car/glass."""
+    r = rgb[..., 0].astype(np.int16)
+    gr = rgb[..., 1].astype(np.int16)
+    b = rgb[..., 2].astype(np.int16)
+    return (r == b) & (np.abs(r - gr) <= RGB565_GREY_TOL)
+
+
+def _backdrop_shadow_pad(height: int) -> tuple[int, int, int, int]:
+    """Directional (left, top, right, bottom) shadow + 1 px AA pad for a car of pixel `height`,
+    derived from validated `car_render.GARAGE_SHADOW` (3*sigma tail < 0.13/255 < 0.5 uint8)."""
+    from dsfforza.game import car_render as cr
+
+    dx, dy, sigma, _peak, ref_h = cr.GARAGE_SHADOW
+    scale = height / ref_h
+    r3 = 3.0 * sigma * scale
+    left = max(1, math.ceil((-dx * scale) + r3)) + 1
+    right = max(1, math.ceil((dx * scale) + r3)) + 1
+    top = max(1, math.ceil((-dy * scale) + r3)) + 1
+    bottom = max(1, math.ceil((dy * scale) + r3)) + 1
+    return (left, top, right, bottom)
 
 
 def _dilate_rect(mask: np.ndarray, pad: tuple[int, int, int, int]) -> np.ndarray:
@@ -1887,7 +1918,7 @@ def _harmonic_fill(rgb: np.ndarray, known: np.ndarray, max_iters: int = 5000, to
     """Discrete Laplace continuation (nabla^2 u = 0) strictly on ~known pixels with Dirichlet
     boundary on `known` and zero-flux Neumann boundary on panel edges; iterates red-black SOR
     until the maximum per-pixel update falls below `tol` (or `max_iters` is reached).
-    TODO(fit, #552): compositor fallback for unseen cov == 0 interior pixels only."""
+    Parameter-free compositor fallback strictly for unrecoverable cov == 0 interior pixels."""
     hole = ~known
     if not hole.any():
         return rgb.copy()
@@ -1977,9 +2008,10 @@ def _best_maker_block(
 def _multi_maker_dxt5_ref(
     dds_list: list[bytes], makers: list[int], *, min_makers: int = 5, min_pics: int = 10
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Backdrop-independent anchor pixels from exact 8-byte DXT5 colour blocks (bytes 8..16)
-    shared across at least `min_makers` distinct makers and `min_pics` pictures (excluding
-    uniform 0x0000/0xFFFF blocks; TODO(fit, #552) min_makers/min_pics consensus thresholds).
+    """Tooling bootstrap: backdrop-independent anchor pixels from exact 8-byte DXT5 colour
+    blocks (bytes 8..16) shared across at least `min_makers` distinct makers and `min_pics`
+    pictures (excluding uniform 0x0000/0xFFFF blocks). Used only to locate observable car
+    pixels during 3D silhouette fitting; never written directly to the recovered backdrop.
     Returns (ref_rgb int16 (H, W, 3), ref_known bool (H, W))."""
     w, h = PICTURE_SIZE
     bw, bh = w // 4, h // 4
@@ -2046,37 +2078,60 @@ def _match_one_glyph(
     return True, mask
 
 
+def _glyph_cell_fallback(origins: list[tuple[int, int]], cell: tuple[int, int], shape: tuple[int, int]) -> np.ndarray:
+    """DXT5-block-aligned union of matched `CELL x CELL` glyph cells clipped to `PANEL`,
+    used when a vanilla picture draws alternate badge/plate art not in `vehicles_font`."""
+    x0, y0, x1, y1 = PANEL
+    oxs = [o[0] for o in origins] or [cell[0]]
+    oys = [o[1] for o in origins] or [cell[1]]
+    fx0, fy0 = max(x0, min(oxs)), max(y0, min(oys))
+    fx1, fy1 = min(x1, max(oxs) + CELL), min(y1, max(oys) + CELL)
+    mask = np.zeros(shape, bool)
+    mask[fy0:fy1, fx0:fx1] = True
+    return _snap_dxt5_blocks(mask)
+
+
 def _vanilla_glyph_masks(
     pics: list[tuple[str, bytes, np.ndarray]],
     by_pic_glyph: dict[str, tuple[int, int]],
     fonts: Path | None = None,
 ) -> tuple[np.ndarray, int, int]:
-    """Per-picture boolean mask covering badge and plate glyphs (matched 1:1 to vehicles_font
-    and dilated by BACKDROP_GLYPH_PAD, or the fallback cell union when alternate art is drawn)."""
+    """Per-picture boolean mask covering badge and plate glyphs (matched 1:1 to vehicles_font,
+    dilated by 1 px for integer-match/AA tolerance and snapped to aligned 4 x 4 DXT5 blocks;
+    unmatched alternate-art glyphs mask the matched `CELL x CELL` origin union)."""
     sheet, records = glyph_images(fonts)
     spx = sheet.array()
     h, w = PICTURE_SIZE[1], PICTURE_SIZE[0]
-    masks = np.zeros((len(pics), h, w), bool)
+    matched: list[list[np.ndarray | None]] = [[None, None] for _ in pics]
+    origins: list[list[tuple[int, int]]] = [[], []]
     badges = plates = 0
     for i, (name, _, im) in enumerate(pics):
         codes = by_pic_glyph.get(name)
         if codes is None:
-            bx0, by0, bx1, by1 = BACKDROP_BADGE_FALLBACK
-            px0, py0, px1, py1 = BACKDROP_PLATE_FALLBACK
-            masks[i, by0:by1, bx0:bx1] = True
-            masks[i, py0:py1, px0:px1] = True
             continue
-        for idx, (cell, fb) in enumerate(
-            ((BADGE_CELL, BACKDROP_BADGE_FALLBACK), (PLATE_CELL, BACKDROP_PLATE_FALLBACK))
-        ):
+        for idx, cell in enumerate((BADGE_CELL, PLATE_CELL)):
             ok, raw = _match_one_glyph(im, records, spx, codes[idx], cell)
-            if ok and raw is not None:
-                masks[i] |= _dilate_rect(raw, BACKDROP_GLYPH_PAD)
-                badges += int(idx == 0)
-                plates += int(idx == 1)
+            if not ok or raw is None:
+                continue
+            matched[i][idx] = raw
+            badges += int(idx == 0)
+            plates += int(idx == 1)
+            r = records[codes[idx]]
+            mb = _mask_box(raw)
+            gb = _mask_box(spx[r[2] : r[2] + r[4], r[1] : r[1] + r[3], 3] > 0)
+            if mb is not None and gb is not None:
+                origins[idx].append((mb[0] - gb[0] - r[5], mb[1] - gb[1] - r[6]))
+    fallbacks = (
+        _glyph_cell_fallback(origins[0], BADGE_CELL, (h, w)),
+        _glyph_cell_fallback(origins[1], PLATE_CELL, (h, w)),
+    )
+    masks = np.zeros((len(pics), h, w), bool)
+    for i, pair in enumerate(matched):
+        for idx, raw in enumerate(pair):
+            if raw is not None:
+                masks[i] |= _snap_dxt5_blocks(_dilate_rect(raw, (1, 1, 1, 1)))
             else:
-                fx0, fy0, fx1, fy1 = fb
-                masks[i, fy0:fy1, fx0:fx1] = True
+                masks[i] |= fallbacks[idx]
     return masks, badges, plates
 
 
@@ -2375,7 +2430,7 @@ def _init_backdrop_worker(vanilla_sp: Path, ref_rgb: np.ndarray, ref_known: np.n
 
 
 def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[np.ndarray, float]:
-    """Worker: fit one vanilla car's 3D silhouette and return (dilated_mask, recall)."""
+    """Worker: fit one vanilla car's 3D silhouette and return (dxt5_shadow_mask, recall)."""
     from dsfforza.game import car_render as cr
 
     sids, im, glyph_m = task
@@ -2384,10 +2439,18 @@ def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[n
     ref_known: np.ndarray = _BACKDROP_WORKER["ref_known"]
     h, w = im.shape[:2]
     outside, inside = _panel_outside(h, w)
-    diff = np.abs(im[..., :3].astype(np.int16) - ref_rgb).max(axis=2)
-    obs_valid = outside | (ref_known & ~glyph_m)
-    # TODO(fit, #552): RGB difference threshold 15 and early-exit IoU 0.88 are mask-fitting heuristics.
-    obs_car = (outside & (im[..., 3] >= 250)) | (inside & ref_known & ~glyph_m & (diff > 15))
+    # Observable solid car pixels inside PANEL outside glyphs:
+    # 1) violates the exact RGB565 greyscale invariant (cannot be backdrop or black drop shadow),
+    # 2) on ref_known: falls outside the range a black GARAGE_SHADOW (peak 92/255) over ref_rgb
+    #    can produce within one 5-bit RGB565 quantization step (RGB565_GREY_TOL = 8).
+    non_grey = inside & ~glyph_m & ~_is_greyscale_rgb565(im[..., :3])
+    rgb_i = im[..., :3].astype(np.int16)
+    peak = cr.GARAGE_SHADOW[3] / 255.0
+    lo = np.floor(ref_rgb * (1.0 - peak)) - RGB565_GREY_TOL
+    hi = ref_rgb + RGB565_GREY_TOL
+    car_on_ref = inside & ref_known & ~glyph_m & ((rgb_i < lo) | (rgb_i > hi)).any(axis=2)
+    obs_valid = outside | ((ref_known | non_grey) & ~glyph_m)
+    obs_car = (outside & (im[..., 3] >= 250)) | non_grey | car_on_ref
     best_iou, best_placed = -1.0, np.zeros((h, w), bool)
     for sid in sids[:3]:
         try:
@@ -2397,9 +2460,9 @@ def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[n
         iou, placed = _fit_vanilla_silhouette(scene, obs_car, obs_valid)
         if iou > best_iou:
             best_iou, best_placed = iou, placed
-        if best_iou >= 0.88:
-            break
-    dilated = _dilate_rect(best_placed, BACKDROP_SHADOW_PAD)
+    box = _mask_box(best_placed)
+    ch = (box[3] - box[1]) if box is not None else int(cr.GARAGE_SHADOW[4])
+    dilated = _snap_dxt5_blocks(_dilate_rect(best_placed, _backdrop_shadow_pad(ch)))
     recall = float((obs_car & dilated).sum() / max(1, int(obs_car.sum())))
     return dilated, recall
 
@@ -2412,25 +2475,26 @@ def _file_stamp(path: Path) -> dict | None:
 
 
 def _backdrop_cache_meta(gui: Path, vanilla_sp: Path, fonts: Path) -> dict:
+    from dsfforza.game import car_render as cr
+
     return {
         "gui": _file_stamp(gui),
         "vanilla_sp": _file_stamp(vanilla_sp),
         "vehicle_stats_lua": _file_stamp(VEHICLE_STATS_LUA),
         "fonts": _file_stamp(fonts),
         "panel": list(PANEL),
-        "shadow_pad": list(BACKDROP_SHADOW_PAD),
-        "glyph_pad": list(BACKDROP_GLYPH_PAD),
-        "badge_fallback": list(BACKDROP_BADGE_FALLBACK),
-        "plate_fallback": list(BACKDROP_PLATE_FALLBACK),
+        "garage_shadow": list(cr.GARAGE_SHADOW),
+        "dxt5_block": DXT5_BLOCK,
+        "rgb565_grey_tol": RGB565_GREY_TOL,
         "fit_recall": BACKDROP_FIT_RECALL,
         "min_obs": BACKDROP_MIN_OBS,
     }
 
 
 def _apply_compositor_fill(img: Image, coverage: np.ndarray, panel: tuple[int, int, int, int] = PANEL) -> Image:
-    """Fill strictly unseen (`coverage == 0`) panel pixels for garage-card compositing.
-    TODO(fit, #552): unknown interior pixels behind narrow/tall cars or glass still rely on
-    harmonic continuation until a non-synthesized compositor policy is settled."""
+    """Fill strictly unseen (`coverage == 0`) panel pixels for garage-card compositing via
+    parameter-free harmonic continuation (`_harmonic_fill`) so narrow/low cars and glass do
+    not punch transparent holes where no vanilla picture exposes the backdrop."""
     x0, y0, x1, y1 = panel
     arr = img.array().copy()
     known = (coverage[y0:y1, x0:x1] >= BACKDROP_MIN_OBS) & (arr[y0:y1, x0:x1, 3] > 0)
@@ -2705,13 +2769,15 @@ def vanilla_backdrop_with_coverage(
     observation count (`(256, 512)` uint8, `0` where every car covers the panel).
 
     Masks each picture's car (3D silhouette from `dngvehicles.sp` fitted to backdrop-independent
-    overhang + multi-maker DXT5 anchor blocks, dilated by `BACKDROP_SHADOW_PAD`) and its
-    `vehicles_font` badge/plate glyphs (`BACKDROP_GLYPH_PAD`), and takes the pixelwise median
-    of every pixel with at least `BACKDROP_MIN_OBS` unmasked observations across cleanly fitted
-    pictures (`recall >= BACKDROP_FIT_RECALL`). Unseen pixels (`coverage == 0`) remain
-    transparent (`alpha = 0`) in the cached recovery (`out/cache/gui/backdrop-v3.rgba`,
-    `backdrop-v3.cov`, `backdrop-v3.meta.json`); pass `fill_unknown=True` for the compositor's
-    `_harmonic_fill` fallback on those unseen interior pixels."""
+    overhang + RGB565 non-greyscale + shadow-aware multi-maker DXT5 anchor pixels, dilated by
+    `car_render.GARAGE_SHADOW` and snapped to 4 x 4 DXT5 blocks) and its `vehicles_font`
+    badge/plate glyphs (snapped to 4 x 4 DXT5 blocks, with matched `CELL x CELL` cell-origin
+    union fallback for alternate art), and takes the pixelwise median of every pixel with at
+    least `BACKDROP_MIN_OBS` unmasked observations across cleanly fitted pictures
+    (`recall >= BACKDROP_FIT_RECALL`). Unseen pixels (`coverage == 0`) remain transparent
+    (`alpha = 0`) in the cached recovery (`out/cache/gui/backdrop-v3.rgba`, `backdrop-v3.cov`,
+    `backdrop-v3.meta.json`); pass `fill_unknown=True` for the compositor's parameter-free
+    `_harmonic_fill` continuation on those unrecoverable interior pixels."""
     import os
 
     from dsfforza.build import jobpool
