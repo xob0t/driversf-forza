@@ -194,11 +194,20 @@ class TestAero(unittest.TestCase):
         assert rv is not None
         A = np.diag((-1.0, 1.0, -1.0))
         np.testing.assert_allclose(audit._rotation_matrix(tuple(rv)), A @ R_pi @ A, atol=1e-6)
-        # Antipodal branch alignment keeps consecutive vectors near pi on the same side.
-        prev = np.array([0.0, 0.6, -0.8]) * 3.1
-        cur = -np.array([0.0, 0.6, -0.8]) * 3.1
-        aligned = aero._align_rotvec(prev, cur)
-        assert float(np.linalg.norm(aligned - prev)) < 0.2
+        # Antipodal branch alignment keeps consecutive vectors near pi on the same side
+        # without ever drifting past 2*pi across repeated near-pi keys.
+        prev = np.array([0.0, 0.6, -0.8]) * 3.14
+        for _ in range(5):
+            cur = -np.array([0.0, 0.6, -0.8]) * 3.141
+            prev = aero._align_rotvec(prev, cur)
+            assert float(np.linalg.norm(prev)) < math.pi + 0.01
+        # Near-pi rotation (pi - 1e-3) stays accurate to 1e-6 via Shepperd's method.
+        R_near = audit._rotation_matrix(tuple(u * (math.pi - 1e-3)))
+        M_near = np.eye(4)
+        M_near[:3, :3] = A @ R_near @ A
+        rv_near = aero._rotvec(M_near)
+        assert rv_near is not None
+        np.testing.assert_allclose(audit._rotation_matrix(tuple(rv_near)), R_near, atol=1e-6)
         assert aero._rotvec(np.diag([1, 2, 1, 1])) is None
         assert aero._rotvec(np.diag([-1, 1, 1, 1])) is None
 

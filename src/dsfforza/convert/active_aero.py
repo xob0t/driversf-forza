@@ -233,46 +233,40 @@ def _pivots(source: forza_animation.Source, root: str, body) -> dict[str, tuple[
 
 
 def _rotvec(matrix: np.ndarray) -> np.ndarray | None:
-    """Exact 3D DSF rotation vector log(A R A) for Driver.exe 00514150."""
+    """Exact singularity-free 3D DSF rotation vector log(A R A) via Shepperd's method."""
     rotation = matrix[:3, :3]
     if np.max(np.abs(rotation.T @ rotation - np.eye(3))) > _ORTHO_TOL or float(np.linalg.det(rotation)) <= 0:
         return None
-    r_dsf = _AXES @ rotation @ _AXES
-    cos_angle = max(-1.0, min(1.0, (float(np.trace(r_dsf)) - 1.0) * 0.5))
-    angle = math.acos(cos_angle)
-    if angle < 1e-7:
-        return np.zeros(3)
-    skew = np.array([r_dsf[2, 1] - r_dsf[1, 2], r_dsf[0, 2] - r_dsf[2, 0], r_dsf[1, 0] - r_dsf[0, 1]])
-    if angle < math.pi - 1e-4:
-        axis = skew / (2.0 * math.sin(angle))
+    r = _AXES @ rotation @ _AXES
+    tr = float(r[0, 0] + r[1, 1] + r[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w, x, y, z = 0.25 * s, (r[2, 1] - r[1, 2]) / s, (r[0, 2] - r[2, 0]) / s, (r[1, 0] - r[0, 1]) / s
+    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        s = math.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2]) * 2.0
+        w, x, y, z = (r[2, 1] - r[1, 2]) / s, 0.25 * s, (r[0, 1] + r[1, 0]) / s, (r[0, 2] + r[2, 0]) / s
+    elif r[1, 1] > r[2, 2]:
+        s = math.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2]) * 2.0
+        w, x, y, z = (r[0, 2] - r[2, 0]) / s, (r[0, 1] + r[1, 0]) / s, 0.25 * s, (r[1, 2] + r[2, 1]) / s
     else:
-        # Near pi: largest-norm column of R + I lies along the unit rotation axis.
-        plus = r_dsf + np.eye(3)
-        axis = plus[:, int(np.argmax(np.linalg.norm(plus, axis=0)))]
-        norm = float(np.linalg.norm(axis))
-        if norm < 1e-7:
-            return None
-        axis = axis / norm
-        if float(np.dot(axis, skew)) < 0:
-            axis = -axis
-    return axis * angle
+        s = math.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1]) * 2.0
+        w, x, y, z = (r[1, 0] - r[0, 1]) / s, (r[0, 2] + r[2, 0]) / s, (r[1, 2] + r[2, 1]) / s, 0.25 * s
+    if w < 0.0:
+        x, y, z, w = -x, -y, -z, -w
+    v = np.array([x, y, z], dtype=float)
+    vn = float(np.linalg.norm(v))
+    if vn < 1e-12:
+        return np.zeros(3)
+    return (v / vn) * (2.0 * math.atan2(vn, w))
 
 
 def _align_rotvec(prev: np.ndarray, cur: np.ndarray) -> np.ndarray:
-    """Keep consecutive SO(3) rotation vectors on a continuous branch across pi."""
+    """Keep consecutive SO(3) rotation vectors on a continuous branch near pi without drifting."""
     angle = float(np.linalg.norm(cur))
-    if angle < 1e-7:
+    if angle < 1e-12:
         return cur
-    axis = cur / angle
-    best = cur
-    best_dist = float(np.linalg.norm(cur - prev))
-    for shift in (-2.0 * math.pi, 2.0 * math.pi):
-        cand = axis * (angle + shift)
-        dist = float(np.linalg.norm(cand - prev))
-        if dist < best_dist:
-            best = cand
-            best_dist = dist
-    return best
+    alt = (cur / angle) * (angle - 2.0 * math.pi)
+    return alt if float(np.linalg.norm(alt - prev)) < float(np.linalg.norm(cur - prev)) else cur
 
 
 def _sample_track(
