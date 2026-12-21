@@ -1,6 +1,6 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated 2026-12-20. See “Electric and hybrid cars” for the shared motor event (#497).
+Updated 2026-12-21. See “Electric and hybrid cars” for the shared motor event (#497) and “FM4 DLC cars” for FM4 VFS mount priority (#495).
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
@@ -195,23 +195,86 @@ packs"). The survey scripts were in the #457 PR's scratch folder and are not kep
 **The packs rely on the disc.** At L0, 374 of the DLC cars' HT references resolve in their
 own pack and 152 only on the disc. Of the banks, 220 come from the own pack and 303 from the
 disc only. 59 cars take every bank from the disc and 80 mix both. No car names an HT or bank
-that is only in another pack. So FM4 must load those from the disc, and the converter
-does the same: a DLC car's sources are its pack, then the FM4 discs.
+that is only in another pack.
 
-**Same name, different bytes.** The converter takes the car's own pack's copy (the pack
-comes first), and a disc car never reads a pack. Four cars are affected, and each one's pack
-carries the copy it names:
-- `12T1_Bently_{Exh,Int}_HT.xml`: the ALMS pack's differs from disc 1's in its loop volumes
-  (0 to 1 per loop; the disc's are 0.8 throughout) and some rpm_min/rpm_max, with the same 10
-  rpm_sample points. BEN_PMContinental_11 uses them; no disc car's ET names them.
-- `4N1_944_EngAmb_HT.xml`: the September Pennzoil pack's differs from the December IGN and
-  Meguiar's packs' (two rpm_sample values and a DSP curve). Used by AH_Sprite_58,
-  ALF_Spider_86 and MG_MGA_58.
-- `4N3_Miata_MG_Int_HT.xml`: Meguiar's and Pennzoil differ in their DSP curves only, which
-  the converter doesn't read. Used by MG_MGA_58 and AH_Sprite_58.
+**VFS mount priority and collision resolution (confirmed-static, FM4 `default.xex`, #495).**
+All audio tuning opens (`CarModelTuning`, `EngineTuning`, `HarmonicTuning` at
+`0x82a82330..0x82a82658` via `VFS::OpenFile` `0x829604a0`) and engine soundbank path lookups
+(`0x82a82794..0x82a827ac` via `VFS::ResolvePhysicalPath` `0x829686b0`) go through
+`VFS::ResolveMount` (`0x82968318`, vtable `0x82017e4c` `+0xcc`):
 
-Which copy FM4 itself plays when every pack is installed (the `_pri_65` suffix looks like a
-mount priority) is not confirmed. It would need the xex's file lookup (#495).
+- **Mount comparator and sort (`0x8296d0a0` → `0x8296b2e8`, comparator `0x82960b00`):**
+  Each 0x24-byte mount entry stores `(uint32 priority, IFileSystem* fs, std::string mountPoint)`.
+  `0x82960b00` computes `subfc`/`subfe`/`clrlwi` on `(a.priority, b.priority)` =
+  `(uint32)a.priority > (uint32)b.priority` with **no secondary tie-breaker**. `0x8296b2e8` is
+  Dinkumware `std::sort` (unstable IntroSort: quicksort partition `0x8296a230` above 32 items,
+  heapsort fallback `0x82969368`/`0x8296a9a8`, insertion sort `0x829693e0` at ≤ 32). Higher
+  priority sorts first.
+- **First-match lookup (`0x82968318`):** scans the sorted mount vector linearly from index 0
+  (highest priority), checks `_strnicmp(path, mountPoint, len) == 0` (`0x829684c4`), strips
+  `mountPoint`, and returns immediately on the first mount where `fs->FileExists(relPath)`
+  (`vtable+0x54`, `0x82968588`) is true. Mount-point prefix length is not ranked.
+- **Retail mount priorities:**
+  - `Config::SetDefaults` (`0x823e7a10`, vtable `0x8200ed8c+0x00`, called via
+    `0x826d142c..0x826d1434` → `0x8293eea0` → `0x8293ee20`): sets `findzips` (`+0xb0b`) = `0`
+    and `zipprioritybias` (`+0xb0c`) = **`50`** (`0x32` at `0x823e7db4`/`0x823e7df4`; only
+    overridden by `GAME:\cmdline.txt`, absent on retail disc 1).
+  - `InitVFS` (`0x8240be20`, called at `0x826d1448`): mounts loose `game:\` at priority **`100`**
+    (`0x64` at `0x8240bee4`), `cache:\` at **`50`** (`0x32` at `0x8240bfc0`), and if present
+    `update:\media.zip` at `"game:\media\"` with priority **`10000`** (`0x2710` at `0x82400d80`).
+  - Disc zips (`0x824253f0`, called at `0x826d14d4`): with `findzips == 0`, reads
+    `game:\media\zipmanifest.xml` (`0x82d5cd0c` → `0x8200e9c8`) and adds `zipprioritybias` (`+50`
+    at `0x82425900`) to each manifest priority (unless `_pri_<N>` overrides it). On disc 1,
+    `enginetuning.zip`, `harmonictuning.zip` and `carmodeltuning.zip` have manifest priority `95`
+    → **`145`** (and even without bias, `95 > 65`); disc 1 car and stringtable zips have `80` →
+    **`130`**.
+  - DLC packages (`0x8242ef30`, called via `0x826d1340`): enumerates marketplace STFS packages via
+    `XContentCreateEnumerator` (`0x82757a18`) / `XEnumerate` (`0x82758e88`) in `0x8242b498`
+    (storage/FATX enumeration order, deduplicated by `<N>.puboffer`, not sorted), parses
+    `zipmount.xml` (`0x8242b8b0`), and mounts every `media\dlczips\*` entry containing `_pri_<N>`
+    at `atoi(N)` (`0x8242f334`, **no `zipprioritybias` added**; default mount `"game:\"` at
+    `0x8242f444`), calling `Mount` with `bSortNow = 1` (`0x8242f4c4`) after each entry.
+  - Across all 16 FM4 DLC packs and all 4 disc 2 packs, every car pack main zip
+    (`<N>_pri_65.zip`) and loose audio directory (`<N>_pri_65/`) mounts at priority **`65`**
+    (omitted from `zipmount.xml`). Only non-engine overrides (`StringTables_pri_171..25039.zip`,
+    `cameras_pri_25026..25039.zip`, `CarModelTuning_pri_25034..25035.zip`, etc.) carry higher
+    priorities (`171..25039 > 10000 > 145 > 130 > 100 > 65`).
+- **Full collision survey (offline-checked 2026-12-21 across FM4 disc 1, disc 2, and all 16 DLC
+  packs):**
+  - `_ET.xml`: 677 unique / 684 copies (501 disc 1, 0 disc 2, 183 DLC): 7 shared names, **0
+    differing**.
+  - `_HT.xml`: 1,123 unique / 1,185 copies (832 disc 1, 0 disc 2, 353 DLC): 52 shared names,
+    **4 differing**:
+    - `12T1_Bently_Exh_HT.xml` and `12T1_Bently_Int_HT.xml` (disc 1 `harmonictuning.zip` pri `145`
+      vs ALMS `29_pri_65.zip` pri `65`): **disc 1 wins (`145 > 65`)**; ALMS's copies are shadowed
+      in retail FM4 even when ALMS is the only DLC installed. Disc 1's `12T1_Bently_Exh_HT.xml`
+      keeps all 10 loops active at `volume="0.800000"`, whereas ALMS's shadowed copy muted loops
+      1–2 (`volume="0.000000"`) and varied volumes `0.65..1.0`. Referenced by `BEN_PMContinental_11`
+      (ALMS; Exhaust L3 and EngineIntake L3) and disc 2's `BEN_Continental_04`.
+    - `4N1_944_EngAmb_HT.xml` (December IGN `26_pri_65.zip` and Meguiar's `35_pri_65.zip` vs
+      September Pennzoil `39_pri_65.zip`; all pri `65`, absent from disc): two `rpm_sample`
+      values (`5637/6156` vs `5629/6140`) and DSP curve (overridden by ET `EmissionGroup1` on all
+      three cars: `ALF_Spider_86`, `MG_MGA_58`, `AH_Sprite_58`).
+    - `4N3_Miata_MG_Int_HT.xml` (Meguiar's `35_pri_65.zip` vs September Pennzoil `39_pri_65.zip`;
+      both pri `65`, absent from disc): DSP curves only (overridden by ET `EmissionGroup0` on
+      both `MG_MGA_58` and `AH_Sprite_58`; `EngineIntake` is also unused when `EngineAmbient` and
+      `Exhaust` are present).
+  - Engine `.fsb`: 509 unique / 613 copies (359 disc 1, 68 disc 2, 186 DLC): 62 shared names,
+    **0 differing**.
+  - Other `.fsb`/`.fev` under `audio/`: 642 unique paths (191 disc 1, 420 disc 2, 31 DLC):
+    **0 shared, 0 differing**.
+- **Converter rule (`engine_sound._engine_tuning`, `forza_engine`):** order sources as
+  `[disc 1, car's own DLC pack, disc 2]` (`145/100 > 65 == 65`), and disc cars never read a pack.
+  Disc 1 therefore shadows `_pri_65` pack files as in FM4 (`BEN_PMContinental_11` is the sole car
+  of the 676 FM4 cars whose resolved tuning bytes change: its `12T1_Bently_{Exh,Int}_HT.xml` now
+  come from disc 1, expanding its Set B `Exhaust` loops from 8 to 10 active recordings `[889, 1088,
+  1458, 3033, 3862, 4631, 5132, 6040]`, narrowing `pitch_main` from `0.649..2.198` to
+  `0.743..1.538` and `pitch` from `0.302..3.384` to `0.486..2.064`, verified offline in paired
+  5-car `out/before` vs `out/after` builds with 0 visual diffs and byte-identical controls
+  `BEN_Continental_04`, `AH_Sprite_58`, `ALF_Spider_86`, `POR_959_87`). For equal-priority (`65 ==
+  65`) pack-vs-pack collisions (`4N1_944_EngAmb_HT`, `4N3_Miata_MG_Int_HT`), FM4's unstable
+  `std::sort` over `XEnumerate` order has no deterministic cross-pack winner, so each car keeps
+  its own pack's copy (matching FM4 when that pack is installed alone).
 
 **Built offline** (`engine_sound.forza_engine(..., package=)` and `build_sound` on the 370Z
 template, as `engine_sound convert --package` does): 174 of 176 cars get 8+8 loops, and
