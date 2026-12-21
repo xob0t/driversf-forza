@@ -629,6 +629,81 @@ Two real geometric features explain the sunlit regions seen on the R10:
    and pylon-mounted rear wing (`h = 96 cm`), creating the 3-slot sunlit band `[   ] [ ] [   ]`
    matching the exact ClearDay geometric projection within `2.7%`.
 
+## Character and occupant visibility culling (confirmed-static, confirmed-runtime)
+
+Audited for issue #155 (historical `v0.1.2` report on 3440×1440 21:9 with DSF Enhanced
+`[Ultrawide] FOVScaling=1`, where the driver disappeared at some chase-camera angles on
+`AUD_14_R10_10` and `PAN_51_Esperante_05`).
+
+### Submission and frustum-culling path (confirmed-static)
+
+`Driver.exe` 1.04 submits all dynamic scene objects—vehicles (`0x008C7430`), vehicle occupants,
+pedestrians, and ravens—to the same `SceneVisQueue::Submit` (`0x006B6D20`, on
+`[[0x00FE7228] + 0x14] + 0x40`) during `0x0055AA10`:
+
+| Type | Pool walk -> submitter | Callback / vtable | Batch -> per-item draw | Submitted OBB & LOD category (`0x006A5180`) |
+| --- | --- | --- | --- | --- |
+| Occupant | `0x0055B6E0` (stride `0x39C`) -> `0x00568220` | `0x00F07FA8` / `0x00DE3D78` | `0x00569100` -> `0x00568590` | Fixed **1.0 × 1.0 × 1.0 m** world-axis cube centered at `[occ + 0xB0]` (`±0.5 m` from `[0x00EC8638]`, `[0x00DD6414]`, flag `0x10`); category `4` (`Driver`), bypassed (forced mask `0xC`) for upgraded player occupants (`[occ + 0x328] != 0`) |
+| Pedestrian | `0x0055B670` -> `0x00569650` | `0x00F07FBC` / `0x00DE3E34` | `0x00569A50` -> `0x005696B0` | Pedestrian's own `0x40`-byte OBB (`[ped + 0x34C]`, flag `0x10`); category `3` (`Pedestrian`) |
+| Raven / flock | `0x0055B750` (stride `0x360`) -> `0x0056F470` | `0x00F07FE8` / `0x00DE3EBC` | `0x0056FAF0` -> `0x0056F730` | `1 × 2 × 1 m` (single) or `40 × 4 × 40 m` (flock) OBB; category `5` (`Raven`) |
+
+Key findings from the engine code:
+
+- **Occupant bounds never read vehicle geometry or MODL boxes:** `0x005683F0`–`0x00568536` builds
+  the occupant's `1 m³` world-axis cube solely from `[occ + 0xB0]` (derived from the vehicle's
+  UPVH driver-seat transform). Submission guards in `0x00568220` check only
+  `[vehicle + 0x5D8] == 0`, `[occ + 0x38F] == 0` (driven by seat-draw bitmask `[vehicle + 0x5D4]`
+  via `0x008DB070`), and either `is_player_vehicle` or vehicle LOD mask (`0x008CE130`) in
+  `{2, 4, 8}` (or `{1, 16}` when `[occ + 0x328] != 0`). In `0x00568590`, drawing is skipped only
+  when `vehicle == player_vehicle[view]` and camera mode (`0x005AB6D0`, `[cam + 0x1F0]`) is `3`
+  or `4` (in-car/cockpit views).
+- **No vehicle occlusion culling exists:** `0x0049BA00` extracts the 6 view-frustum planes
+  (`0x0049A5A0` -> `0x00BA7640` -> `0x0069D590` -> `0x0069A470` -> `0x00B9F010`) from the exact
+  camera `fov` (`0x005AB5C0`, `[cam + 0x1E0]`), `aspect` (`0x005AB640`, `[cam + 0x1E8]`), `near`
+  (`0x005AB670`), and `far` (`0x005AB6A0`) used by D3D9 rendering. `0x006B8E10` -> `0x006B8150`
+  dispatches dynamic culling (`0x006BA4A0` -> `0x006BA220`) **before** the static-world
+  PVS/portal walk (`0x006B8267`–`0x006B85A1`, `0x00580xxx`). `0x006BA220` runs only a bitmask
+  check (`0x006B62B0`), an OBB-vs-6-frustum-planes test (`0x00B9FBB0`), and an OBB-vs-frustum-
+  edge separating-axis test (`0x00BA4D90` -> `0x00BA0CB0` -> `0x00BA5E90` -> `0x00BA4F40`).
+  Vehicles never register occluders, so a ported car cannot occlude or cull its driver or nearby
+  pedestrians.
+- **Audit of all 45 `.text` readers of `DAT_00DD9A80` (`RVA 0x009D9A80`, `0.017453292` = pi/180):**
+  Across 34 functions, **zero** readers sit in frustum extraction, `SceneVisQueue` culling,
+  occupant submission/draw, or pedestrian submission/draw:
+  - **19 camera-FOV sites** (redirected individually to a plugin FOV scalar by current
+    `dsf_enhanced.asi`, leaving `RVA 0x009D9A80` at `0.017453` for all other readers):
+    `0x005AF95B`, `0x005B4F10`, `0x005B4F78`, `0x005B5787`, `0x005B65F2`, `0x005B7A3C`,
+    `0x005B8973`, `0x005CD679`, `0x005CE4FF`, `0x005CE5B0`, `0x005D0598`, `0x005D0623`,
+    `0x005D06A7`, `0x005D072C`, `0x006604B6`, `0x007B1A32`, `0x007B44CD`, `0x007B4F02`,
+    `0x007B50DD`.
+  - **26 non-FOV sites** (formerly scaled `1.344×` by the legacy global patch; untouched in
+    current `dsf_enhanced.asi`): 11 chase/rig camera orbit/deadzone/pitch angles (`0x005B5110`,
+    `0x005B699C`, `0x005B6D68`, `0x005B7D29`, `0x005B8165`, `0x005B83E3`, `0x005B8A01`,
+    `0x005BC848`, `0x005D3742`, `0x005D4622`, `0x005D61B2`), 10 gameplay/vehicle/foliage/math
+    angles (`0x00487DD7`, `0x00487E71`, `0x00695CB4`, `0x007E3BF1`, `0x007E3C95`, `0x007E9CB1`,
+    `0x008525DA`, `0x008A2631` gauge needle sweep, `0x008BE186` visual wheel steer,
+    `0x00C578BD`), and 5 Wwise speaker azimuth angles (`0x00CC83B4`, `0x00CC83FA`, `0x00CC8550`,
+    `0x00CC8898`, `0x00CC88D5`).
+- **UPVH driver-seat markers (`role 10`):** In `out/test155/dngvehicles.sp`, `AUD_14_R10_10`
+  (ID `1`, seat `(0.201, -0.489, 0.052)` vs host `232` `(0.318, -0.399, 0.121)`) and
+  `PAN_51_Esperante_05` (ID `2`, seat `(0.398, -0.463, -0.489)`, identical to host `162`) both
+  place Tanner's `1 m³` cube squarely inside the cabin.
+
+### Chase-camera yaw sweep at 16:9 and 21:9 (confirmed-runtime)
+
+Verified in headless VM runs comparing `AUD_14_R10_10` (ID `1`, host `232`) and
+`PAN_51_Esperante_05` (ID `2`, host `162`) against their vanilla hosts across `Normal` chase
+plus a full 360° yaw sweep (`y000..y330` every 30°, radius `4.5 m`, height `1.55 m`, matching
+`game_camera.fov`):
+
+| Run | Mode / Aspect / FOV | Cars & Views | Driver & Pedestrian Result |
+| --- | --- | --- | --- |
+| `vm1-20261221-112027` | 16:9 `1600×900`, `asp=1.7778`, `FOVScaling=1` (`fov=60.0°`) | `232, 1, 162, 2` × `chase` + yaw sweep | Tanner visible in every captured view; ports match vanilla hosts. |
+| `vm2-20261221-112033` | 16:9 `1600×900`, `asp=1.7778`, `FOVScaling=0` (`fov=60.0°`) | `232, 1, 162, 2` × `chase` + yaw sweep | Tanner visible in every captured view; identical to `FOVScaling=1`. |
+| `vm1-20261221-112545` | 21:9 `TargetAspect=2.388889`, `FOVScaling=1` (`0.017453 -> 0.023453`, `fov=80.63°`) | `232, 1, 162, 2` × 13 views (`52/52`) | **52/52 views show Tanner** across all 12 yaw angles (`y000..y330`) and `Normal` chase on both ports and both vanilla hosts; zero disappearances. |
+| `vm2-20261221-112557` | 21:9 `TargetAspect=2.388889`, `FOVScaling=0` (`fov=60.0°`) | `232, 1, 162, 2` × 13 views (`52/52`) | **52/52 views show Tanner** across all 12 yaw angles and `Normal` chase; identical to `FOVScaling=1`. |
+| `vm1-20261221-114138` | Downtown SF (`377, 30.3, 2103`), 21:9 `TargetAspect=2.388889`, `FOVScaling=1` (`fov=80.63°`) | `232, 1, 162, 2` × `chase`, `y000`, `y180` | **Tanner and surrounding sidewalk pedestrians remain visible in every view** on both ports and both vanilla hosts, including straight behind the Panoz (`chase` and `y000`). |
+
 ## Open
 
 1. What raises `g_v4PerPanelData[s9.byte1].y` (glass crack state) on the CPU side, including
