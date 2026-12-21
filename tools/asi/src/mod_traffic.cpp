@@ -36,6 +36,8 @@ uint8_t g_packages[kModels], g_valid[kModels], g_seen[kModels];
 uint32_t g_unique;
 uint8_t g_pending[kModels], g_retiring[kModels];
 volatile uint8_t g_spec_failed[kModels];  // our lease's model loaded with no spec (spec_register)
+uint32_t g_traffic_refs[kModels];  // live Request/Release refs on models currently in traffic list +330
+uint8_t* g_guard_owner;
 int g_selected = -1;
 bool g_rotate_selected;
 uint8_t* g_owner;
@@ -56,10 +58,15 @@ using Ctor = void*(__thiscall*)(void*);
 using Clear = void(__thiscall*)(void*);
 using Capture = void(__thiscall*)(void*, uint32_t*);
 using EraseNode = void*(__thiscall*)(void*, void*, void*);
+using InsertNode = void(__thiscall*)(void*, const uint32_t*);
+using SpoolLoaded = bool(__thiscall*)(void*, uint32_t, uint32_t);
+using SpoolTag = uint32_t(__thiscall*)(void*, uint32_t, uint32_t);
 using RequestTraffic = void(__thiscall*)(void*, const uint32_t*, int);
 Ctor g_ctor;
 Clear g_clear, g_restore;
 Set g_set;
+Request g_request_orig;
+Release g_release_orig;
 
 uint8_t* engine() { return *(uint8_t**)dsf_addr::kEngine; }
 uint8_t* spooler() { uint8_t* e = engine(); return e ? *(uint8_t**)(e + 0x214) : nullptr; }
@@ -472,13 +479,108 @@ uint32_t __fastcall capture_refs(void* s, void*, uint32_t id)
     return refs && s == g_owner && id < kModels && g_pending[id] ? refs - 1 : refs;
 }
 
+void reset_traffic_refs(uint8_t* owner)
+{
+    memset(g_traffic_refs, 0, sizeof g_traffic_refs);
+    g_guard_owner = owner;
+}
+
+void bind_guard_owner(uint8_t* s)
+{
+    if (g_guard_owner != s) reset_traffic_refs(s);
+}
+
+bool in_traffic_list(uint8_t* s, uint32_t id)
+{
+    uint8_t* head = s + 0x330;
+    uint8_t* p = *(uint8_t**)(head + 4);
+    for (uint32_t count = 0; p != head && count < kNodes; p = *(uint8_t**)(p + 4), ++count)
+        if (*(uint16_t*)(p + 8) == id) return true;
+    return false;
+}
+
+uint8_t* find_nontraffic(uint8_t* s, uint32_t id)
+{
+    uint8_t* head = s + 0x998;
+    uint8_t* p = *(uint8_t**)(head + 4);
+    for (uint32_t count = 0; p != head && count < kNodes; p = *(uint8_t**)(p + 4), ++count)
+        if (*(uint32_t*)(p + 8) == id) return p;
+    return nullptr;
+}
+
+// Unlinks a 12-byte node from the traffic list (+330) and returns it to the +CC
+// free list, matching 005A771C..005A7740.
+void unlink_traffic_node(uint8_t* s, uint8_t* node)
+{
+    uint8_t* prev = *(uint8_t**)(node + 0);
+    uint8_t* next = *(uint8_t**)(node + 4);
+    *(uint8_t**)(prev + 4) = next;
+    *(uint8_t**)(next + 0) = prev;
+    *(uint8_t**)(node + 0) = *(uint8_t**)(s + 0xCC);
+    ++*(uint32_t*)(s + 0xD0);
+    --*(uint32_t*)(s + 0xD4);
+    *(uint8_t**)(s + 0xCC) = node;
+}
+
+// Allocates a 12-byte node from +CC (+D8..+330 inline pool) and appends it to +330,
+// matching 005A75BB..005A7613.
+bool push_traffic_node(uint8_t* s, uint16_t id)
+{
+    if (*(uint32_t*)(s + 0xD4) >= kNodes) return false;
+    uint32_t free_count = *(uint32_t*)(s + 0xD0);
+    uint8_t* free_ptr = *(uint8_t**)(s + 0xCC);
+    uint8_t* node = free_ptr;
+    if (free_count) {
+        *(uint8_t**)(s + 0xCC) = *(uint8_t**)node;
+        *(uint32_t*)(s + 0xD0) = free_count - 1;
+    } else {
+        uintptr_t pool_off = (uintptr_t)free_ptr - (uintptr_t)(s + 0xD8);
+        if (pool_off >= kNodes * 12 || pool_off % 12) return false;
+        *(uint8_t**)(s + 0xCC) = free_ptr + 12;
+    }
+    *(uint16_t*)(node + 8) = id;
+    uint8_t* head = s + 0x330;
+    uint8_t* tail = *(uint8_t**)(head + 0);
+    *(uint8_t**)(node + 0) = tail;
+    *(uint8_t**)(node + 4) = head;
+    *(uint8_t**)(tail + 4) = node;
+    *(uint8_t**)(head + 0) = node;
+    ++*(uint32_t*)(s + 0xD4);
+    return true;
+}
+
+// 005A7860 and 005A78D0 return early when `id` is in the traffic list (+330)
+// without recording or decrementing a reference in +5A4 (005A786D..005A7892,
+// 005A78DC..005A7902). Track those owners in g_traffic_refs so a mid-world
+// traffic switch (005A7490) does not unload a model still owned by a live
+// vehicle (issue #584).
+bool __fastcall request_hook(uint8_t* s, void*, uint32_t id)
+{
+    if (*(uint32_t*)(s + kSpoolState) != kStateReset && id < kModels && in_traffic_list(s, id)) {
+        bind_guard_owner(s);
+        ++g_traffic_refs[id];
+    }
+    return g_request_orig(s, id);
+}
+
+void __fastcall release_hook(uint8_t* s, void*, uint32_t id)
+{
+    if (*(uint32_t*)(s + kSpoolState) != kStateReset && id < kModels && in_traffic_list(s, id)) {
+        bind_guard_owner(s);
+        if (g_traffic_refs[id]) --g_traffic_refs[id];
+    }
+    g_release_orig(s, id);
+}
+
 void __fastcall restore(void* self, void*) { forget("replay restore", true); g_restore(self); }
 void* __fastcall construct(void* self, void*)
 {
+    reset_traffic_refs((uint8_t*)self);
     forget("spooler constructed", false); memset(g_valid, 0, sizeof g_valid); g_validation_logged=false; return g_ctor(self);
 }
 void __fastcall clear(void* self, void*)
 {
+    if (self == g_guard_owner || self == spooler()) reset_traffic_refs((uint8_t*)self);
     if (self == g_owner || self == spooler()) forget("native reset", false);
     memset(g_valid, 0, sizeof g_valid); g_validation_logged=false; g_clear(self);
 }
@@ -496,11 +598,98 @@ void* __fastcall erase_resident(void* list, void*, void* out, void* node)
     uint8_t* sentinel = (uint8_t*)list + 0x3F4;
     if (node == sentinel) {
         uint32_t id = *(uint32_t*)((uint8_t*)list - 0x5A4 + kActiveId);
-        dsf_log("live-pool: skip unload erase of absent resident %u", id);
+        dsf_log("traffic-guard: skip unload erase of absent resident %u", id);
         *(void**)out = sentinel;
         return out;
     }
     return ((EraseNode)0x006D2710)(list, out, node);
+}
+
+// Re-adopt any model in +5A4 that is entering the new traffic set and is already
+// loaded with the traffic spooler tag (0059CD20(0, id) != 0): 005A7490 executes
+// int3 at 005A759B when a tag-1 model is outside +330 and not [s+DB4]. Moving it
+// back to +330 lets loop 1 (005A7520) keep it cleanly. When record_entering is
+// set, also records positive +5A4 refcounts for tag-0 models that 005A7490 will
+// strip from +5A4 at 005A776E so their live owners survive a later switch away.
+void scan_entering_nontraffic(uint8_t* s, const uint8_t* in_new, uint32_t* entering_refs, bool record_entering)
+{
+    uint8_t* head = s + 0x998;
+    uint8_t* p = *(uint8_t**)(head + 4);
+    void* low = *(void**)(s + 0xDA8);
+    for (uint32_t count = 0; p != head && count < kNodes; ++count) {
+        uint8_t* next = *(uint8_t**)(p + 4);
+        uint32_t id = *(uint32_t*)(p + 8);
+        if (id < kModels && in_new[id]) {
+            uint32_t refs = *(int*)(p + 16) > 0 ? *(uint32_t*)(p + 16) : 0;
+            if (!in_traffic_list(s, id) && low && ((SpoolLoaded)0x0059CFC0)(low, 0, id) &&
+                ((SpoolTag)0x0059CD20)(low, 0, id) != 0) {
+                if (push_traffic_node(s, (uint16_t)id)) {
+                    void* out = nullptr;
+                    ((EraseNode)0x006D2710)(s + 0x5A4, &out, p);
+                    g_traffic_refs[id] += refs;
+                    dsf_log("traffic-guard: re-adopt model %u (%u live refs) into traffic list", id, refs);
+                    p = next;
+                    continue;
+                }
+            } else if (record_entering && refs) {
+                entering_refs[id] += refs;
+            }
+        }
+        p = next;
+    }
+}
+
+// Preserve live owners across ApplyTrafficList (005A7490, called only from
+// 005A7A39 and 005A7B63). Any model leaving +330 with live refs moves to +5A4
+// instead of being unloaded under live vehicles (005A76AD..005A771A); when its
+// last owner releases through 005A78D0, 005A7250 checks 0059CD20 and unloads it
+// with its original traffic tag.
+void __fastcall apply_traffic_set(uint8_t* s, void*)
+{
+    bind_guard_owner(s);
+    uint8_t in_new[kModels] = {};
+    uint32_t count = *(uint32_t*)(s + 0xC8);
+    if (count > kNodes) count = kNodes;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t id = ((uint32_t*)s)[i];
+        if (id < kModels) in_new[id] = 1;
+    }
+    uint32_t entering_refs[kModels] = {};
+    // Pass 1: re-adopt tag-1 models from +5A4 -> +330 (frees +5A4 slots first).
+    scan_entering_nontraffic(s, in_new, entering_refs, false);
+    // Pass 2: move retiring models with live owners from +330 -> +5A4 (frees +330 slots).
+    uint8_t* head = s + 0x330;
+    uint8_t* p = *(uint8_t**)(head + 4);
+    for (uint32_t seen = 0; p != head && seen < kNodes; ++seen) {
+        uint8_t* next = *(uint8_t**)(p + 4);
+        uint32_t id = *(uint16_t*)(p + 8);
+        if (id < kModels && !in_new[id] && g_traffic_refs[id] > 0) {
+            uint32_t refs = g_traffic_refs[id];
+            if (uint8_t* existing = find_nontraffic(s, id)) {
+                *(int*)(existing + 16) += (int)refs;
+                unlink_traffic_node(s, p);
+                g_traffic_refs[id] = 0;
+                dsf_log("traffic-guard: retain retiring model %u (+%u live refs) in resident list", id, refs);
+            } else if (*(uint32_t*)(s + 0x5AC) < kNodes) {
+                unlink_traffic_node(s, p);
+                uint32_t entry[3] = { id, 0, refs };
+                ((InsertNode)0x005A7E30)(s + 0x5A4, entry);
+                g_traffic_refs[id] = 0;
+                dsf_log("traffic-guard: retain retiring model %u (%u live refs) across traffic switch", id, refs);
+            } else {
+                dsf_log("traffic-guard: resident list full (%u); cannot retain retiring model %u (%u refs)",
+                        *(uint32_t*)(s + 0x5AC), id, refs);
+            }
+        }
+        p = next;
+    }
+    // Pass 3: re-adopt any remaining tag-1 models (if +330 was full in pass 1)
+    // and record tag-0 +5A4 refcounts before 005A7490 strips them at 005A776E.
+    scan_entering_nontraffic(s, in_new, entering_refs, true);
+    ((Clear)0x005A7490)(s);
+    for (uint32_t id = 0; id < kModels; ++id)
+        if (entering_refs[id] && in_traffic_list(s, id) && !find_nontraffic(s, id))
+            g_traffic_refs[id] += entering_refs[id];
 }
 
 // 005A79F0 enters 005A7490 whenever state +DAC == 0, without checking pending
@@ -516,11 +705,11 @@ void __fastcall start_traffic_set(uint8_t* s, void*)
     uint32_t ops = *(uint32_t*)(s + 0x9A8);
     uint32_t count = *(uint32_t*)(s + 0xC8);
     if (ops && count) {
-        dsf_log("live-pool: defer traffic switch (%u models) until %u queued spool ops drain", count, ops);
+        dsf_log("traffic-guard: defer traffic switch (%u models) until %u queued spool ops drain", count, ops);
         ((Clear)0x005A6BE0)(s);
         return;
     }
-    ((Clear)0x005A7490)(s);
+    apply_traffic_set(s, nullptr);
 }
 
 bool bind_file(void* bytes, size_t size)
@@ -576,16 +765,24 @@ bool read_file()
 }
 
 struct Site { uint32_t address; uint8_t bytes[10]; unsigned size; void* hook; bool call; void** original; };
-Site g_sites[] = {
-    {0x0077ADCB,{0xE8,0xA0,0xBA,0x19,0x00},5,(void*)primary_pick,true,nullptr},
-    {0x008D1475,{0xE8,0xE6,0x63,0xCD,0xFF},5,(void*)retain,true,nullptr},
+// TrafficSpooler transition guards: installed whenever [traffic] enabled=1,
+// independent of runtime_pool and pools.bin (fixes #584 and #677).
+Site g_guard_sites[] = {
     {0x005A6D20,{0x51,0x53,0x56,0x8B,0xF1},5,(void*)construct,false,(void**)&g_ctor},
     {0x005A7360,{0x56,0x8B,0xF1,0x83,0xBE,0xAC,0x0D,0x00,0x00,0x05},10,(void*)clear,false,(void**)&g_clear},
+    {0x005A7860,{0x56,0x8B,0xF1,0x83,0xBE,0xAC,0x0D,0x00,0x00,0x05},10,(void*)request_hook,false,(void**)&g_request_orig},
+    {0x005A78D0,{0x56,0x8B,0xF1,0x83,0xBE,0xAC,0x0D,0x00,0x00,0x05},10,(void*)release_hook,false,(void**)&g_release_orig},
+    {0x005A7C62,{0xE8,0xA9,0xAA,0x12,0x00},5,(void*)erase_resident,true,nullptr},
+    {0x005A7A39,{0xE8,0x52,0xFA,0xFF,0xFF},5,(void*)start_traffic_set,true,nullptr},
+    {0x005A7B63,{0xE9,0x28,0xF9,0xFF,0xFF},5,(void*)apply_traffic_set,false,nullptr},
+};
+// Live-pool selection hooks: installed only when runtime_pool=1 and pools.bin loads.
+Site g_pool_sites[] = {
+    {0x0077ADCB,{0xE8,0xA0,0xBA,0x19,0x00},5,(void*)primary_pick,true,nullptr},
+    {0x008D1475,{0xE8,0xE6,0x63,0xCD,0xFF},5,(void*)retain,true,nullptr},
     {0x0076FDF0,{0x81,0xEC,0xA0,0x00,0x00,0x00},6,(void*)set,false,(void**)&g_set},
     {0x0074B8B6,{0xE8,0x45,0xB2,0xE5,0xFF},5,(void*)capture_refs,true,nullptr},
     {0x0074BA20,{0x81,0xEC,0x74,0x02,0x00,0x00},6,(void*)restore,false,(void**)&g_restore},
-    {0x005A7C62,{0xE8,0xA9,0xAA,0x12,0x00},5,(void*)erase_resident,true,nullptr},
-    {0x005A7A39,{0xE8,0x52,0xFA,0xFF,0xFF},5,(void*)start_traffic_set,true,nullptr},
 };
 
 void* trampoline(const Site& site)
@@ -597,35 +794,52 @@ void* trampoline(const Site& site)
     return p;
 }
 
-bool install()
+template <size_t N>
+bool install_sites(Site (&sites)[N])
 {
-    const uint8_t capture[] = {0x81,0xEC,0xD8,0x04,0x00,0x00};
-    if (!check_bytes(0x0074B7A0, capture, sizeof capture)) return false;
-    if (*(uint32_t*)kSpecRegisterSlot != kSpecRegister) return false;
-    for (const Site& s : g_sites) if (!check_bytes(s.address, s.bytes, s.size)) return false;
-    for (const Site& s : g_sites) {
+    for (const Site& s : sites) if (!check_bytes(s.address, s.bytes, s.size)) return false;
+    for (const Site& s : sites) {
         if (!s.original) continue;
         *s.original = trampoline(s);
         if (!*s.original) return false;
     }
-    for (const Site& s : g_sites) {
+    for (size_t i = 0; i < N; ++i) {
+        const Site& s = sites[i];
         bool ok = s.call ? patch_call(s.address, s.hook, s.bytes) : patch_jmp(s.address, s.hook, s.size, s.bytes);
-        if (!ok) { for (const Site& saved : g_sites) patch_bytes(saved.address, saved.bytes, saved.size); return false; }
+        if (!ok) {
+            for (size_t j = 0; j < i; ++j) patch_bytes(sites[j].address, sites[j].bytes, sites[j].size);
+            return false;
+        }
     }
+    return true;
+}
+
+bool install_guards() { return install_sites(g_guard_sites); }
+
+bool install_live_pool()
+{
+    const uint8_t capture[] = {0x81,0xEC,0xD8,0x04,0x00,0x00};
+    if (!check_bytes(0x0074B7A0, capture, sizeof capture)) return false;
+    if (*(uint32_t*)kSpecRegisterSlot != kSpecRegister) return false;
+    if (!install_sites(g_pool_sites)) return false;
     uint32_t hook = (uint32_t)(uintptr_t)spec_register, original = kSpecRegister;
     if (!patch_bytes(kSpecRegisterSlot, &hook, 4, &original)) {
-        for (const Site& saved : g_sites) patch_bytes(saved.address, saved.bytes, saved.size);
+        for (const Site& saved : g_pool_sites) patch_bytes(saved.address, saved.bytes, saved.size);
         return false;
     }
     return true;
 }
 
 #ifdef DSF_OFFLINE_TEST
-void uninstall()
+void uninstall_live_pool()
 {
-    for (const Site& saved : g_sites) patch_bytes(saved.address, saved.bytes, saved.size);
+    for (const Site& saved : g_pool_sites) patch_bytes(saved.address, saved.bytes, saved.size);
     uint32_t original = kSpecRegister;
     patch_bytes(kSpecRegisterSlot, &original, 4);
+}
+void uninstall_guards()
+{
+    for (const Site& saved : g_guard_sites) patch_bytes(saved.address, saved.bytes, saved.size);
 }
 #endif
 } // namespace
@@ -633,6 +847,7 @@ void uninstall()
 void mod_traffic_init()
 {
     dsf_log("%s", kFeatureMarker);
+    dsf_log("traffic-guard: spooler transition guards installed %d", install_guards());
     if (!cfg_bool("traffic", "runtime_pool", true)) {
         dsf_log("live-pool: [traffic] runtime_pool=0; traffic unchanged");
         return;
@@ -643,12 +858,44 @@ void mod_traffic_init()
         dsf_log("live-pool: the game will have %u vehicle slots, pools.bin was planned for %u; streaming caps "
                 "follow %u slots", slots, g_header->slots, slots);
     g_logged_slots = slots;
-    dsf_log("live-pool: native runtime selection installed %d", install());
+    dsf_log("live-pool: native runtime selection installed %d", install_live_pool());
 }
 
 #ifdef DSF_OFFLINE_TEST
 static bool __fastcall fixture_exists(void*, void*, uint32_t, uint32_t) { return true; }
 static uint32_t __fastcall fixture_capacity(void*, void*, uint32_t, uint32_t) { return 60; }
+struct FixtureLowSpool {
+    uint8_t loaded[kModels];
+    uint8_t tag[kModels];
+    uint32_t load_calls[kModels];
+    uint32_t unload_calls[kModels];
+    uint32_t retag_calls[kModels];
+    uint32_t lod_unloads[kModels];
+} g_low_spool;
+static bool __fastcall fixture_loaded(void*, void*, uint32_t, uint32_t id)
+{
+    return id < kModels && g_low_spool.loaded[id] != 0;
+}
+static uint32_t __fastcall fixture_tag(void*, void*, uint32_t, uint32_t id)
+{
+    return id < kModels ? g_low_spool.tag[id] : 0;
+}
+static void __fastcall fixture_load(void*, void*, uint32_t, uint32_t id, uint32_t, uint32_t prio)
+{
+    if (id < kModels) { g_low_spool.loaded[id] = 1; g_low_spool.tag[id] = prio == 1 ? 1 : 0; ++g_low_spool.load_calls[id]; }
+}
+static void __fastcall fixture_unload(void*, void*, uint32_t, uint32_t id, uint32_t, uint32_t)
+{
+    if (id < kModels) { g_low_spool.loaded[id] = 0; g_low_spool.tag[id] = 0; ++g_low_spool.unload_calls[id]; }
+}
+static void __fastcall fixture_retag(void*, void*, uint32_t, uint32_t id, uint32_t tag)
+{
+    if (id < kModels) { g_low_spool.tag[id] = tag ? 1 : 0; ++g_low_spool.retag_calls[id]; }
+}
+static void __fastcall fixture_lod_unload(void*, void*, uint32_t id)
+{
+    if (id < kModels) ++g_low_spool.lod_unloads[id];
+}
 
 int mod_traffic_selftest()
 {
@@ -954,12 +1201,21 @@ int mod_traffic_selftest()
     captured[153]=0xAABBCCDD;
     ((Capture)0x0074B7A0)(snapshot,captured);
     LIVE_CHECK(captured[0x33]==2 && captured[0x34]==700 && captured[0x35]==1 && captured[0x37]==1);
+    // mod_traffic_init() installs spooler transition guards even without pools.bin.
+    const bool guards_preinstalled = !bytes_equal(g_guard_sites[0].address, g_guard_sites[0].bytes, g_guard_sites[0].size);
+    LIVE_CHECK(guards_preinstalled);
+    if (guards_preinstalled) uninstall_guards();
+    *(uint8_t*)0x005A7B63 ^= 1;
+    LIVE_CHECK(!install_guards());
+    *(uint8_t*)0x005A7B63 ^= 1;
+    for (const Site& site : g_guard_sites) LIVE_CHECK(bytes_equal(site.address, site.bytes, site.size));
+    LIVE_CHECK(install_guards());
     *(uint8_t*)0x0074B7A0 ^= 1;
-    LIVE_CHECK(!install());
-    for(const Site& site:g_sites) LIVE_CHECK(bytes_equal(site.address,site.bytes,site.size));
-    LIVE_CHECK(*(uint32_t*)kSpecRegisterSlot==kSpecRegister);
+    LIVE_CHECK(!install_live_pool());
+    for (const Site& site : g_pool_sites) LIVE_CHECK(bytes_equal(site.address, site.bytes, site.size));
+    LIVE_CHECK(*(uint32_t*)kSpecRegisterSlot == kSpecRegister);
     *(uint8_t*)0x0074B7A0 ^= 1;
-    LIVE_CHECK(install());
+    LIVE_CHECK(install_live_pool());
     ((Capture)0x0074B7A0)(snapshot,captured);
     LIVE_CHECK(captured[0x33]==2 && captured[0x34]==700 && captured[0x35]==0 && node[4]==1);
     LIVE_CHECK(captured[0x36]==701 && captured[0x37]==0 && node2[4]==1);
@@ -1056,6 +1312,124 @@ int mod_traffic_selftest()
                    *(uint32_t*)(s+0x5AC)==1 && *(uint32_t*)(s+0x9A8)==1);
         memcpy(s, saved_spool, sizeof s);
     }
+    // Issue #584: live vehicles owning a model in +330 must not have their model
+    // unloaded by ApplyTrafficList (005A7490) on a traffic set switch, and a
+    // round-trip back to a set containing that retained tag-1 model must
+    // re-adopt it into +330 without hitting the int3 at 005A759B.
+    {
+        uint8_t saved_spool[sizeof s];
+        memcpy(saved_spool, s, sizeof s);
+        memset(&g_low_spool, 0, sizeof g_low_spool);
+        struct Stub { uint32_t va; void* fn; uint8_t saved[5]; } stubs[] = {
+            {0x0059CFC0, (void*)fixture_loaded, {}},
+            {0x0059CD20, (void*)fixture_tag, {}},
+            {0x0059DB40, (void*)fixture_load, {}},
+            {0x0059DB20, (void*)fixture_unload, {}},
+            {0x0059DB60, (void*)fixture_retag, {}},
+            {0x005A8660, (void*)fixture_lod_unload, {}},
+        };
+        for (Stub& st : stubs) {
+            memcpy(st.saved, (void*)st.va, 5);
+            LIVE_CHECK(patch_jmp(st.va, st.fn, 5, st.saved));
+        }
+        uint8_t dummy_low[8] = {}, dummy_lod[8] = {};
+        void* savedLod = *(void**)(e + 0x218);
+        *(void**)(e + 0x218) = dummy_lod;
+        // Initialise a clean spooler matching 005A6D20's list headers without
+        // invoking Lua/factory registration at 005A6E59, and test reset via clear.
+        memset(s, 0, sizeof s);
+        *(uint32_t*)(s + 0xCC) = (uint32_t)(s + 0xD8);
+        ((uint32_t*)(s + 0x330))[0] = ((uint32_t*)(s + 0x330))[1] = (uint32_t)(s + 0x330);
+        *(uint32_t*)(s + 0x338) = (uint32_t)(s + 0x344);
+        ((uint32_t*)(s + 0x59C))[0] = ((uint32_t*)(s + 0x59C))[1] = (uint32_t)(s + 0x59C);
+        *(uint32_t*)(s + 0x5A4) = (uint32_t)(s + 0x5B0);
+        ((uint32_t*)(s + 0x998))[0] = ((uint32_t*)(s + 0x998))[1] = (uint32_t)(s + 0x998);
+        *(uint32_t*)(s + 0x9A0) = (uint32_t)(s + 0x9AC);
+        ((uint32_t*)(s + 0xD94))[0] = ((uint32_t*)(s + 0xD94))[1] = (uint32_t)(s + 0xD94);
+        *(int*)(s + 0xDB0) = *(int*)(s + 0xDB4) = *(int*)(s + 0xDB8) = *(int*)(s + 0xDBC) = *(int*)(s + 0xDC0) = -1;
+        *(void**)(s + 0xDA8) = dummy_low;
+        *(uint32_t*)(s + 0xDAC) = 0;
+        *(uint32_t*)(s + 0xDC4) = 1;
+        reset_traffic_refs(s);
+        // Initial traffic set {10, 20, 30}: all three load with traffic tag 1.
+        uint32_t setA[3] = {10, 20, 30};
+        ((RequestTraffic)0x005A79F0)(s, setA, 3);
+        LIVE_CHECK(*(uint32_t*)(s + 0xD4) == 3 && in_traffic_list(s, 10) && in_traffic_list(s, 20) &&
+                   in_traffic_list(s, 30));
+        LIVE_CHECK(g_low_spool.loaded[10] && g_low_spool.tag[10] == 1 && g_low_spool.loaded[20] &&
+                   g_low_spool.loaded[30]);
+        *(uint32_t*)(s + 0xDAC) = 0;
+        // Spawn vehicles: two on model 10 (retiring), one on model 20 (kept),
+        // one spawned & destroyed on model 30 (net 0 refs, retiring).
+        LIVE_CHECK(((Request)0x005A7860)(s, 10));
+        LIVE_CHECK(((Request)0x005A7860)(s, 10));
+        LIVE_CHECK(((Request)0x005A7860)(s, 20));
+        LIVE_CHECK(((Request)0x005A7860)(s, 30));
+        ((Release)0x005A78D0)(s, 30);
+        LIVE_CHECK(g_traffic_refs[10] == 2 && g_traffic_refs[20] == 1 && g_traffic_refs[30] == 0);
+        // Also place a native non-traffic model 40 (tag 0, refcount 2) in +5A4.
+        g_low_spool.loaded[40] = 1; g_low_spool.tag[40] = 0;
+        uint32_t entry40[3] = {40, 0, 2};
+        ((InsertNode)0x005A7E30)(s + 0x5A4, entry40);
+        // Switch to Epilogue-like set {20, 40, 50}:
+        //   - 10 leaves +330 with 2 live refs -> moved to +5A4 (refcount 2), NOT unloaded!
+        //   - 30 leaves +330 with 0 live refs -> unloaded normally!
+        //   - 20 stays in +330 -> g_traffic_refs[20] stays 1!
+        //   - 40 enters +330 from +5A4 (tag 0) -> retagged 0->1, stripped from +5A4, g_traffic_refs[40] == 2!
+        //   - 50 loads fresh with tag 1.
+        uint32_t setB[3] = {20, 40, 50};
+        ((RequestTraffic)0x005A79F0)(s, setB, 3);
+        *(uint32_t*)(s + 0xDAC) = 0;
+        LIVE_CHECK(!in_traffic_list(s, 10) && !in_traffic_list(s, 30));
+        LIVE_CHECK(in_traffic_list(s, 20) && in_traffic_list(s, 40) && in_traffic_list(s, 50));
+        LIVE_CHECK(g_low_spool.loaded[10] && g_low_spool.unload_calls[10] == 0 && g_low_spool.lod_unloads[10] == 0);
+        LIVE_CHECK(!g_low_spool.loaded[30] && g_low_spool.unload_calls[30] == 1 && g_low_spool.lod_unloads[30] == 1);
+        LIVE_CHECK(((RefCount)0x005A6B00)(s, 10) == 2 && g_traffic_refs[10] == 0);
+        LIVE_CHECK(g_traffic_refs[20] == 1 && g_traffic_refs[40] == 2 && !find_nontraffic(s, 40));
+        LIVE_CHECK(g_low_spool.tag[40] == 1 && g_low_spool.retag_calls[40] == 1 && g_low_spool.loaded[50]);
+        // Round-trip BACK to {10, 20} while model 10 is still in +5A4 with tag 1 and 2 live refs,
+        // and model 40 (originally tag 0, now tag 1 in +330 with 2 live refs) retires!
+        // Must NOT hit int3 at 005A759B for 10, must preserve 40 in +5A4 with refcount 2,
+        // and must unload 50 (0 refs).
+        uint32_t setC[2] = {10, 20};
+        ((RequestTraffic)0x005A79F0)(s, setC, 2);
+        *(uint32_t*)(s + 0xDAC) = 0;
+        LIVE_CHECK(in_traffic_list(s, 10) && !find_nontraffic(s, 10) && g_traffic_refs[10] == 2);
+        LIVE_CHECK(g_low_spool.loaded[10] && g_low_spool.unload_calls[10] == 0);
+        LIVE_CHECK(!in_traffic_list(s, 40) && ((RefCount)0x005A6B00)(s, 40) == 2 && g_low_spool.loaded[40]);
+        LIVE_CHECK(!g_low_spool.loaded[50] && g_low_spool.unload_calls[50] == 1);
+        // Deferred path (005A7A50 -> 005A7B63 jmp apply_traffic_set): switch to {20}
+        // while a non-traffic release of 40 (x2) is queued, then drain via 005A7A50.
+        ((Release)0x005A78D0)(s, 40);
+        LIVE_CHECK(((RefCount)0x005A6B00)(s, 40) == 1 && *(uint32_t*)(s + 0x9A8) == 0);
+        ((Release)0x005A78D0)(s, 40);
+        LIVE_CHECK(((RefCount)0x005A6B00)(s, 40) == 0 && *(uint32_t*)(s + 0x9A8) == 1);
+        uint32_t setD[1] = {20};
+        ((RequestTraffic)0x005A79F0)(s, setD, 1);
+        // Deferred because +9A8 == 1; 10 still in +330 until queue drains.
+        LIVE_CHECK(*(uint32_t*)(s + 0xC8) == 1 && in_traffic_list(s, 10));
+        // Clear the queued op and invoke 005A7A50 -> 005A7B63 to verify the PopQueue tail-jump path!
+        *(uint32_t*)(s + 0x9A8) = 0;
+        ((uint32_t*)(s + 0xD94))[0] = ((uint32_t*)(s + 0xD94))[1] = (uint32_t)(s + 0xD94);
+        ((Clear)0x005A7A50)(s);
+        *(uint32_t*)(s + 0xDAC) = 0;
+        LIVE_CHECK(!in_traffic_list(s, 10) && ((RefCount)0x005A6B00)(s, 10) == 2 && g_low_spool.loaded[10]);
+        // Releasing both remaining vehicles on model 10 queues native unload in +9A0.
+        ((Release)0x005A78D0)(s, 10);
+        LIVE_CHECK(((RefCount)0x005A6B00)(s, 10) == 1 && *(uint32_t*)(s + 0x9A8) == 0);
+        ((Release)0x005A78D0)(s, 10);
+        LIVE_CHECK(((RefCount)0x005A6B00)(s, 10) == 0 && *(uint32_t*)(s + 0x9A8) == 1);
+        uint32_t* unloadOp = *(uint32_t**)(s + 0xD98);
+        LIVE_CHECK(unloadOp[2] == 10 && unloadOp[3] == 1 && unloadOp[4] == 1);
+        // Clear resets g_traffic_refs.
+        LIVE_CHECK(g_traffic_refs[20] == 1);
+        ((Clear)0x005A7360)(s);
+        LIVE_CHECK(g_traffic_refs[20] == 0);
+        *(void**)(e + 0x218) = savedLod;
+        for (const Stub& st : stubs) LIVE_CHECK(patch_bytes(st.va, st.saved, 5));
+        memcpy(s, saved_spool, sizeof s);
+        reset_traffic_refs(nullptr);
+    }
     // Execute the real spawn prologue and failure epilogue, proving the
     // no-ready-model path balances its four stack arguments and out pointer.
     using Spawn = uint32_t*(__thiscall*)(void*,uint32_t*,uint32_t,const Range*,int);
@@ -1069,9 +1443,12 @@ int mod_traffic_selftest()
     LIVE_CHECK(g_retiring[700] && g_retiring[701]);
     memset(g_retiring,0,sizeof g_retiring);
     LIVE_CHECK(*(uint32_t*)kSpecRegisterSlot==(uint32_t)(uintptr_t)spec_register);
-    uninstall();
-    for(const Site& site:g_sites) LIVE_CHECK(bytes_equal(site.address,site.bytes,site.size));
+    uninstall_live_pool();
+    uninstall_guards();
+    for (const Site& site : g_pool_sites) LIVE_CHECK(bytes_equal(site.address, site.bytes, site.size));
+    for (const Site& site : g_guard_sites) LIVE_CHECK(bytes_equal(site.address, site.bytes, site.size));
     LIVE_CHECK(*(uint32_t*)kSpecRegisterSlot==kSpecRegister);
+    if (guards_preinstalled) LIVE_CHECK(install_guards());
     *(void**)kSpecAllocator=savedAllocator;
     LIVE_CHECK(patch_bytes(0x0059C620,existsBytes,5));
     LIVE_CHECK(patch_bytes(0x0059C5C0,capacityBytes,5));
