@@ -10,8 +10,11 @@ fixed image base. See research/spool-limits.md for where they come from.
   {slot array, slot count}; slot = 0x60 bytes, SYS range at +0x00, GPU range
   at +0x2C; range: +0x08 node capacity, +0x14 nodes used, +0x18 byte capacity,
   +0x1C bytes used). Pools 8-11 are Vehicle Global / Spooled / Int / Ext.
-- The write-only UID list counter at 0x0188A6B8 (capacity 16384, reset only by
+- The deferred resource-reference list at 0x0188A6B8 (ResourceManager +0x157AC8,
+  capacity 16384; resolved and swap-removed every frame by FUN_00BAE790, reset by
   FUN_004A20C0).
+- The pending-submodel hash table ([0x019BBA74] + 0x30: +0x00 cursor/free head,
+  +0x04 free count, +0x08 live count; 15000 inline nodes ending at +0x57E50).
 - The shared spool read buffer: owner 0x016DA7D0, heap buffer 0x016DA7D4 and
   its size 0x016DA7D8 (non-zero only while an entry over 0x280000 is loading).
 
@@ -74,10 +77,18 @@ function Show-Once([int]$processId) {
         $lines += ('pool {0,2} {1,-20} slots {2,2} busy {3,2}  SYS bytes max {4,8:N0} / {5,8:N0}  nodes max {6,5} / {7,5}' -f
             $pool, $names[$pool], $count, $busy, $peakBytes, $capBytes, $peakNodes, $capNodes)
     }
-    $uid = U32 ([DsfMemory]::Read($processId, 0x0188A6B8, 4)) 0
+    $deferred = U32 ([DsfMemory]::Read($processId, 0x0188A6B8, 4)) 0
     $spool = [DsfMemory]::Read($processId, 0x016DA7D0, 12)
-    $lines += ('UID list {0} / 16384    spool buffer owner 0x{1:X8} heap 0x{2:X8} size 0x{3:X}' -f
-        $uid, (U32 $spool 0), (U32 $spool 4), (U32 $spool 8))
+    $subMgr = U32 ([DsfMemory]::Read($processId, 0x019BBA74, 4)) 0
+    $subLine = 'submodel table: not initialised'
+    if ($subMgr -ne 0) {
+        $sub = [DsfMemory]::Read($processId, $subMgr + 0x30, 12)
+        $subLine = ('submodel table live {0} / 15000  free {1}  head 0x{2:X8}' -f
+            (U32 $sub 8), (U32 $sub 4), (U32 $sub 0))
+    }
+    $lines += ('deferred refs {0} / 16384    {1}' -f $deferred, $subLine)
+    $lines += ('spool buffer owner 0x{0:X8} heap 0x{1:X8} size 0x{2:X}' -f
+        (U32 $spool 0), (U32 $spool 4), (U32 $spool 8))
     (Get-Date -Format 'HH:mm:ss') + "`n  " + ($lines -join "`n  ")
 }
 

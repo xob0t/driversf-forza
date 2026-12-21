@@ -24,7 +24,8 @@ modes) against the `-b` project copy. Outputs are in `out/ghidra/spool-*`,
 | Graphics pool slot, kind 0 | 239,664 bytes, 1872 range nodes | only with far more render objects (about 1800) | code: `.data` table |
 | Graphics pool slot, kind 1/2 | 4 MiB, 32768 nodes | no | not needed |
 | Vertex and index buffers | exact size, D3D9 managed pool | no fixed cap; indices are always 16-bit | not needed |
-| Global UID list | 16384 entries, write-only | fills faster with more submodels | code: NOP the counter (hypothesis that it matters) |
+| Deferred resource-reference list | 16384 entries (`ResourceManager +0x157AC8`, resolved every frame by `0x00BAE790`) | no: vanilla + 721 cars peak under 1800; worldlod exceeds it | not needed for vanilla world (DSF Enhanced's `PendingResourceReferences` raises it; **do not** NOP the increments — `0x00BAE790` reads the list) |
+| Pending-submodel hash table | 15,000 inline nodes (`[0x019BBA74] + 0x30`), no bounds check in `0x008CCAA0` | no on vanilla world (7,564 peak during `GEGR`); worldlod's 21,988 `GEGR` SBMCs overflow into the bucket array at `+0x57E50` (#542) | code: `dsfcars.asi` `[render] submodel_table` allocates overflow slabs at `0x00BBBE9B` (stands down if DSF Enhanced's `SubmodelTableExtraNodes` patched it first) |
 | Resource hash arena | 45,000 nodes, global | more buffers/textures per car use more | not needed: nodes are recycled through a free list when a resource is released, so only what is resident counts ("Global lists") |
 | Slots per kind | SSLP +0x18: 35, 2, 2 | not for detail; yes for how many models are held at once (traffic) | `dsfcars.asi` `[archive] vehicle_slots` (default 50, at most 60, the slot handler arrays' 64 less the other kinds' 4; it raises the SSLP byte, graphics pool 9, the spool object's ID pools, the scene-model providers' wrapper storage and object pool 0x16, the MODL provider's records, the sound manager's bank list, Wwise's default pool; `traffic.md`, "The spool slot limit", #566) |
 | Draw queue | 16384 draws per frame, all objects together (not per car) | no: no ported car comes near the vanilla per-car maximum; dsf_enhanced's worldlod world fills it, and an unchecked replay then overruns the queue (an `INT3` or a write to address 0) | code: `dsfcars.asi` `[render]` drops the extra draws; DSF Enhanced's `DrawQueueEntries` raises it ("Draw queue" below) |
@@ -988,27 +989,89 @@ buffer.
 
 ## Global lists
 
-**UID list, 16384 entries (confirmed-static that it is unbounded;
-hypothesis that it matters).** FUN_006A58F0 (MODL LOD fixup), FUN_00BAA300
-(SBMC), FUN_00BAA290, FUN_00BA9FD0 and FUN_006CC640 append `{u64 uid}` to
-0x0186A6B8 and a pointer to 0x0185A6B8, then `INC [0x0188A6B8]`. Both arrays
-hold 16384 entries; the UID array ends at the counter, so entry 16384
-overwrites the counter and the next write goes anywhere. No code reads the
-arrays (no refs, no scalar hits outside the writers). Only FUN_004A20C0
-(loading screen) resets the counter. A full car spool appends about two
-entries per submodel: about 530 for the Desanne, 760 for VEHC 144, 830 for
-e5-big. Whether normal play ever gets near 16384 is unknown; the dump
-script prints the counter. If it climbs, NOP the six increments (each is
-`FF 05 B8 A6 88 01`), which pins every write to entry 0:
+**Deferred resource-reference list, 16,384 entries (confirmed-static; NOT
+write-only).** Earlier notes mistook `0x0185A6B8` / `0x0186A6B8` / `0x0188A6B8`
+for a write-only UID list because nothing references those absolute addresses as
+readers. In fact they are fields of `ResourceManager` (`0x01732BF0`):
+`+0x127AC8` (`0x0185A6B8`, 16,384 handle-slot pointers), `+0x137AC8`
+(`0x0186A6B8`, 16,384 `u64` UIDs) and `+0x157AC8` (`0x0188A6B8`, pending count).
+The six writers (`0x006A5963`, `0x006A5A3D`, `0x006CC68A`, `0x00BAA05C`,
+`0x00BAA2EE`, `0x00BAA365`) append unresolved handle slots without a bounds
+check, and **every frame** `FUN_00699250` (`0x00699267`) calls `FUN_00BAE790`
+(`ECX = 0x01732BF0`), which looks up each pending UID, binds resolved handles,
+and swap-removes them by decrementing `[0x0188A6B8]` (`0x00BAE8CD..0x00BAE8FD`).
+`FUN_004A20C0` (`0x004A2153`) zeroes the counter on loading-screen resets.
+**Never NOP the six increments**: that breaks deferred material/submodel/texture
+binding. On vanilla `san_francisco.dngc` with 60 vehicle slots and 721 Forza
+packages, the counter stays well below 16,384 (peak 1,782 vanilla, 1,316 with
+721 packages; runtime table below).
 
-| VA | RVA |
+**Pending-submodel hash table, 15,000 inline nodes (confirmed-static and
+confirmed-runtime; issue #542).** `GraphicsManager_Construct` (`0x00BADCD7`)
+allocates a `0x66928`-byte `SubmodelMgr` (`FUN_00BBB7D0`, stored in
+`[0x019BBA74]`, freed at `0x00BACD1F`). Offset `+0x30` embeds a chained hash
+table (`SubmodelHash`, size `0x668E8`) holding submodels between `SBMC` parse
+(DRSP pass 3 of the 7-pass table at `0x00FD285C`: `TEXC`, `GPCH`, `MACO`,
+`SBMC`, `VXCK`, `IXCK`, `MDID`) and `VXCK`/`IXCK` finalisation (`FUN_00BBAB50`,
+which registers the submodel in `ResourceManager` under `_SML` and removes it
+from `SubmodelHash` via `FUN_00BBBCA0`):
+
+| Offset from `[0x019BBA74] + 0x30` | Field |
 | --- | --- |
-| 0x006A5963 | 0x002A5963 |
-| 0x006A5A3D | 0x002A5A3D |
-| 0x00BAA05C | 0x007AA05C |
-| 0x00BAA2EE | 0x007AA2EE |
-| 0x00BAA365 | 0x007AA365 |
-| 0x006CC68A | 0x002CC68A |
+| `+0x00` | `head`: LIFO free-list head when `free_count > 0`, else bump cursor (initialised to `+0x10`) |
+| `+0x04` | `free_count` |
+| `+0x08` | `live_count` |
+| `+0x10 .. +0x57E4F` | `nodes[15000]` (`0x3A98` × 24-byte `{next, global_next, uid_lo, uid_hi, value, pad}`) |
+| `+0x57E50 .. +0x668E3` | `buckets[0x3AA5]` (15,013 bucket heads; hash `(uid_hi ^ uid_lo) % 0x3AA5`) |
+| `+0x668E4` | `global_head` (singly-linked list through `[node + 4]`) |
+
+`SubmodelHash_FindOrInsert` (`0x00BBBE40`) is the only inserter; it allocates
+nodes through a single call to `Pool24_Alloc` (`0x008CCAA0`) at `0x00BBBE9B`
+(`E8 00 0C D1 FF`). `Pool24_Alloc` has no capacity check: once 15,000 submodels
+are pending at once, the bump cursor crosses `+0x57E50` and writes 24-byte nodes
+over the bucket head pointers. Both crash dumps in issue #542
+(`Driver_20261030_072242.dmp` and `Driver_20261105_065653.dmp`, loaded with
+`worldlod`'s `san_francisco.dngc` and without `dsf_enhanced.asi`) hit this
+deterministically at `live_count = 0x3B29` (15,145) during `SceneModelType1`
+(`0x00858370`) loading `GEGR -> MDXN`: vanilla `san_francisco.dngc` has 7,564
+`SBMC`s in `GEGR` (`DRSP[12..19]`), while `worldlod` has 21,988 (`DRSP[12..19]`
+and `DRSP[34..47]`), leaving 1,097 vanilla + 14,048 worldlod = 15,145 live
+pending submodels at `DRSP[46]` entry 880. Node #15,010 (`DRSP[46]` entry 745,
+UID `0x2D574C44_03EC12F0`) landed at `+0x57E50 + 10 * 0x18`, writing
+`0x03EC12F0` into bucket `#0x3E` (`+0x57E50 + 0xF8`, `esi = 0x17AB7FC0`) and
+the uninitialized 4th stack dword `0x00BBB6AF` (the return address of
+`CALL 0x00BAA300` at `0x00BBB6AA`) into `+0x14`. Exactly 135 entries later,
+`DRSP[46]` entry 880 (`0x2D574C44_03F61280`) hashed to bucket `#0x3E`, read
+`0x03EC12F0` as a node pointer, and faulted at `0x00BBBE70` reading
+`[0x03EC12F0 + 8] = 0x03EC12F8`.
+
+Every accessor (`0x00BBBE40`, `0x00BBBD50`, `0x00BBBCA0`, and the inlined
+lookups at `0x00BBAF4A`, `0x00BBB200`, `0x00BBB398`) follows node pointers only,
+and `0x00BBBCA0` pushes freed nodes back onto `[this + 0]`. `dsfcars.asi`
+`[render] submodel_table=1` (`tools/asi/src/mod_render.cpp`) replaces the call
+at `0x00BBBE9B` with an allocator that keeps the 15,000 inline nodes and free
+list untouched, parks `head` at `+0x57E50` when full, and serves nodes past
+15,000 from lazy 4,096-node (96 KiB) overflow slabs whose removed nodes recycle
+through `0x00BBBCA0`. When `dsf_enhanced.asi` (`SubmodelTableExtraNodes`)
+already patched `0x00BBBE9B`, `dsfcars.asi` detects the non-vanilla bytes and
+stands down.
+
+* **Offline verification** (`tools/asi/build.ps1 -Test`): calls `Driver.exe`'s
+  real `0x00BBB7D0`, `0x00BBBE40`, `0x00BBBD50` and `0x00BBBCA0` for 16,000
+  entries (including `0x2D574C44_03EC12F0` at #15,010 and `0x2D574C44_03F61280`
+  at #15,145): `head` stays parked at `+0x57E50`, all 16,000 look up and remove
+  cleanly, and re-inserting 16,000 new UIDs reuses all 16,000 recycled nodes
+  with zero extra slab allocations.
+* **Confirmed-runtime (VM1, 2026-12-21):**
+  - `vm1-20261221-073908` (standalone `dsfcars.asi`, no `dsf_enhanced.asi`,
+    vanilla archive, traffic on, cars 266/248/250, `-SpoolTrace`): `0x00BBBE9B`
+    hook active; `spool.log` recorded `submodel table live 0 / 15000 free 7564`
+    after `GEGR` (matching the 7,564 vanilla `GEGR` SBMCs exactly), recycling
+    those nodes across all subsequent vehicle spools, `deferred refs 0 / 16384`,
+    zero crashes.
+  - `vm1-20261221-074217` (with host `dsf_enhanced.asi` + `dsfcars.asi`,
+    same probe): `dsfcars.asi` detected `0x00BBBE9B` already patched and stood
+    down cleanly; same `free 7564` / `deferred refs 0`, zero crashes.
 
 **Resource hash arena, 45,000 nodes.** FUN_00BAEA10 registers each vertex
 buffer (`_TRV`), index buffer (`_XDI`), texture (`_TEX`), shader (`_UPG`)
@@ -1044,6 +1107,8 @@ out-of-range hash bump cursor. All addresses confirmed-static against
   nodes are reused before bumping).
 - Deferred fixup list (`00BAE790`): count at `0x01732BF0 + 0x157AC8` (capacity
   16,384).
+- Pending-submodel hash table (`00BBBE40` / `00BBBCA0`): `[0x019BBA74] + 0x30`,
+  free count at `+0x34`, live count at `+0x38` (15,000 stock inline nodes).
 - `TrafficSpooler` (`[Engine+0x214]`, `005A6D20`): list counts at `+0xD4`
   (traffic), `+0x340` (retiring), `+0x5AC` (retained), `+0x9A8` (operations),
   50 nodes each.

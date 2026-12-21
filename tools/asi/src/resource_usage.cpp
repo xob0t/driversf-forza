@@ -20,14 +20,18 @@ constexpr uint32_t kHashNodes = (kHashEnd - kHashBegin) / kHashStride;
 // 00BAE790 deferred fixups, pointer array followed by the matching UID array.
 constexpr uint32_t kDeferredCount = kManager + 0x157AC8;
 constexpr uint32_t kDeferred = (0x0186A6B8 - 0x0185A6B8) / sizeof(void*);
+// 00BADCD7 SubmodelMgr ([0x019BBA74]), SubmodelHash embedded at +0x30:
+// +0x30 head/cursor, +0x34 free_count, +0x38 live_count, +0x40 nodes[15000].
+constexpr uint32_t kSubmodelMgrPtr = 0x019BBA74;
+constexpr uint32_t kSubmodelStockNodes = 15000;
 
 struct Usage {
-    uint32_t ids, hashIssued, deferred;
+    uint32_t ids, hashIssued, deferred, submodelLive, submodelFree;
     uint32_t traffic, retiring, retained, operations, vehicleKeys, maxKeys;
-    uint32_t uidFull, hashFull, invalidCursor, spoolSamples, keySamples;
+    uint32_t uidFull, hashFull, invalidCursor, submodelOverStock, spoolSamples, keySamples;
 
     void sample(uint32_t count, uint32_t uidFree, uint32_t cursor, uint32_t hashFree,
-                uint32_t pending, const uint8_t* spool)
+                uint32_t pending, const uint8_t* submodelMgr, const uint8_t* spool)
     {
         if (count > ids) ids = count;
         // 00494334 terminates the UID free chain with -1. 00BAEDB2
@@ -42,6 +46,13 @@ struct Usage {
                 uint32_t issued = (cursor - kHashBegin) / kHashStride;
                 if (issued > hashIssued) hashIssued = issued;
             }
+        }
+        if (patch_readable(submodelMgr, 0x40)) {
+            uint32_t sFree = *(const uint32_t*)(submodelMgr + 0x34);
+            uint32_t sLive = *(const uint32_t*)(submodelMgr + 0x38);
+            if (sLive > submodelLive) submodelLive = sLive;
+            if (sFree > submodelFree) submodelFree = sFree;
+            if (sLive > kSubmodelStockNodes) ++submodelOverStock;
         }
         // 005A6D20 initializes four lists. Only read the in-object counts.
         if (!patch_readable(spool, 0xDAC)) return;
@@ -75,14 +86,19 @@ void sample_resource_usage(bool summary)
     const uint8_t* engine = *(const uint8_t**)dsf_addr::kEngine;
     // 0074BA44 obtains the current world's traffic spooler here.
     const uint8_t* spool = patch_readable(engine, 0x218) ? *(const uint8_t* const*)(engine + 0x214) : nullptr;
+    const uint8_t* submodelMgr = *(const uint8_t* const*)kSubmodelMgrPtr;
     bool uidWasFull = usage.uidFull != 0, hashWasFull = usage.hashFull != 0, hadInvalid = usage.invalidCursor != 0;
+    bool hadSubmodelOver = usage.submodelOverStock != 0;
     usage.sample(*(uint32_t*)kUidCount, *(uint32_t*)kUidFree, *(uint32_t*)(kHashEnd + 4),
-                 *(uint32_t*)kHashEnd, *(uint32_t*)kDeferredCount, spool);
+                 *(uint32_t*)kHashEnd, *(uint32_t*)kDeferredCount, submodelMgr, spool);
     bool firstLimit = (!uidWasFull && usage.uidFull) || (!hashWasFull && usage.hashFull) ||
-                      (!hadInvalid && usage.invalidCursor);
+                      (!hadInvalid && usage.invalidCursor) || (!hadSubmodelOver && usage.submodelOverStock);
     if (!summary && !firstLimit) return;
-    dsf_log("resources: sampled peaks uid %u/%u hash-issued %u/%u deferred %u/%u invalid-cursor samples %u",
-            usage.ids, kUids, usage.hashIssued, kHashNodes, usage.deferred, kDeferred, usage.invalidCursor);
+    dsf_log("resources: sampled peaks uid %u/%u hash-issued %u/%u deferred %u/%u submodel-live %u/%u "
+            "(free-peak %u, over-stock %u) invalid-cursor samples %u",
+            usage.ids, kUids, usage.hashIssued, kHashNodes, usage.deferred, kDeferred,
+            usage.submodelLive, kSubmodelStockNodes, usage.submodelFree, usage.submodelOverStock,
+            usage.invalidCursor);
     dsf_log("resources: samples without free nodes uid %u hash %u", usage.uidFull, usage.hashFull);
     dsf_log("resources: sampled peaks traffic %u retiring %u retained %u operations %u (50 each, %u samples) "
             "keys vehicle %u max %u (256 each, %u samples)", usage.traffic, usage.retiring, usage.retained,
@@ -94,10 +110,14 @@ int resource_usage_selftest()
 {
     Usage u = {};
     uint8_t spool[0xDAC] = {};
+    uint8_t submodelMgr[0x40] = {};
     static uint8_t manager[0xC + 14 * 0xC18];
-    u.sample(0, 0, 0, 0, 0, nullptr);
-    u.sample(85000, UINT32_MAX, kHashBegin + 24, 0, 16384, spool);
+    u.sample(0, 0, 0, 0, 0, nullptr, nullptr);
+    *(uint32_t*)(submodelMgr + 0x34) = 123;
+    *(uint32_t*)(submodelMgr + 0x38) = 7564;
+    u.sample(85000, UINT32_MAX, kHashBegin + 24, 0, 16384, submodelMgr, spool);
     int fails = u.hashIssued != 1 || u.invalidCursor || u.spoolSamples != 1 || u.keySamples;
+    fails += u.submodelLive != 7564 || u.submodelFree != 123 || u.submodelOverStock != 0;
     *(uint8_t**)(spool + 0xDA8) = manager;
     *(uint32_t*)(spool + 0xD4) = 18;
     *(uint32_t*)(spool + 0x340) = 7;
@@ -105,11 +125,12 @@ int resource_usage_selftest()
     *(uint32_t*)(spool + 0x9A8) = 50;
     *(uint32_t*)(manager + 0x14) = 59;
     *(uint32_t*)(manager + 0x14 + 13 * 0xC18) = 256;
-    u.sample(1, 0, kHashEnd, kHashBegin, 2, spool);
-    fails += u.hashFull != 0;
-    u.sample(0, 0, kHashEnd, 0, 0, nullptr);
-    u.sample(0, 0, kHashBegin + 1, 0, 0, nullptr);
-    u.sample(0, 0, kHashEnd + 24, 0, 0, nullptr);
+    *(uint32_t*)(submodelMgr + 0x38) = 15145;
+    u.sample(1, 0, kHashEnd, kHashBegin, 2, submodelMgr, spool);
+    fails += u.hashFull != 0 || u.submodelLive != 15145 || u.submodelOverStock != 1;
+    u.sample(0, 0, kHashEnd, 0, 0, nullptr, nullptr);
+    u.sample(0, 0, kHashBegin + 1, 0, 0, nullptr, nullptr);
+    u.sample(0, 0, kHashEnd + 24, 0, 0, nullptr, nullptr);
     fails += u.hashFull != 1 || u.uidFull != 1;
     fails += u.ids != 85000 || u.hashIssued != 45000 || u.deferred != 16384 || u.invalidCursor != 2;
     fails += u.traffic != 18 || u.retiring != 7 || u.retained != 41 || u.operations != 50;
