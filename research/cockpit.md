@@ -1398,6 +1398,70 @@ and palette thresholds are still fitted. The native path handles at most
 whole. The Forza render-target transfer and exact cross-game brightness
 remain unproven. Undriven fields are tracked separately in #513.
 
+### Picture gear gauges (`METER_GEAR`, #807, confirmed-static)
+
+`CDigitalGauge::Init` (FH1 `0x826a59b0..0x826a60fc`, FM4
+`0x824f4430..0x824f4b38`) binds two gear-meter contracts guarded by
+boolean tag-4 flags (FH1 `0x82e5d2b0` / `0x82e73470`):
+
+- `BOOLEAN_PROGRESS_BAR_GEAR_EXISTS` (`0xf77f3b`) +
+  `CONTROL_PROGRESS_BAR_GEAR` (`0x8ec7d5`, `METER_GEAR`), a
+  `CProgressBar` with interpolation disabled (`+0xdc = 0`);
+- `BOOLEAN_ANALOG_GEARED_RPM_TACH_EXISTS` (`0xf59520`) +
+  `CONTROL_GEARED_RPM_PROGRESS_BAR` (`0xffb820`).
+
+When either exists, `Init` reads signed int32 `LONG_MIN_GEAR` (`0x946c81`)
+and `LONG_MAX_GEAR` (`0xb42f93`, previously named `GEAR_COUNT`) and sets
+`CProgressBar`'s `m_minValue` (`+0xd4`) and `m_maxValue` (`+0xd8`) to
+those floats.
+
+`CDigitalGauge::Update` (FH1 `0x826ade64..0x826adf28`, FM4
+`0x82368d78..0x82368e30`) reads the car's raw gear byte (`0` = R, `9` = N,
+`1..8` = forward), maps it to signed `g` (`R -> -1`, `N -> 0`,
+`1..8 -> 1..8`), and clamps `g` to `[LONG_MIN_GEAR, LONG_MAX_GEAR]`.
+For `CONTROL_PROGRESS_BAR_GEAR`, `CProgressBar::Update` (FH1 `0x82807be0`,
+FM4 `0x822a6d80`) computes `frac = (g - min) / (max - min)` and calls
+`SetProgress` (FH1 `0x82e74c20`, FM4 `0x82383420`), which sets the
+`PROGRESS` slide time to `int(dur * frac + 0.5)` ms. For
+`CONTROL_GEARED_RPM_PROGRESS_BAR`, `CGearedRpmProgressBar::SetGear` (FH1
+`0x827d8380`, FM4 `0x82637498`) selects the gear's own slide (`R`, `N`,
+`1..6`) and drives its `PROGRESS` time with RPM.
+
+**Fleet survey (415 cached FH1/FM4 scenes):** 62 scenes bind a gear meter
+(60 `PROGRESS_BAR`, 2 `GEARED_RPM_PROGRESS_BAR`: `LAM_Reventon_08` and
+`LAM_ReventonRoadster_09`, both with `BOOLEAN_PROGRESS_BAR_GEAR_EXISTS =
+False`). The `PROGRESS_BAR` scenes split cleanly into `[min, max] = [-1, 6]`
+/ `[-1, 7]` / `[-1, 5]` (single-window pictures such as `FER_599XX_10`,
+multi-digit strips such as `JAG_XKRS_12`, and dual `R/N/D` + gear cars
+such as `BEN_Continental_04`), `[1, 6]` / `[1, 7]` (forward-only rollovers
+such as `LAM_Gallardo*` and `MER_C63AMG_12`), and `[-1, 1]` (automatic
+`R/N/D` indicators). Across all 60 `PROGRESS_BAR` scenes, the exact
+disassembled time `int(dur * (clamp(g, min, max) - min) / (max - min) + 0.5)`
+aligns with every authored opacity/position/colour keyframe (`FER_599XX_10`:
+`R=0, N=100, 1..6=200..700 ms`, so gear 3 lands on `400 ms` instead of
+the old `280 ms`).
+
+In `digital_dash.build_plan`, all **54/54** `PROGRESS_BAR` scenes whose
+`METER_GEAR` changes appear on cockpit `DisplayPatch`es (53 static, 1
+wheel-only `MAS_MC12Corsa_08`; 0 overlap live RPM/shift layers) now emit
+7-cell live strips (`R, 1..6`) on DSF's native `GEAR` (`id 6, comp 0`,
+`gear / 7`) channel — one column per disjoint changed indicator region,
+rendered against the static scene so opacity, position, scale, and diffuse
+colour tracks all work identically at both 2K and 512. Because DSF's gear
+channel has no neutral slot, cell 0 is Reverse (`-1`) and cells 1..6 are
+forward gears `1..6`. On the 14 scenes that bind both `TEXT_GEAR` and
+`METER_GEAR`, `TEXT_GEAR` partitions first so hollow selection frames
+(such as `fm4/DOD_Challenger392_12`) wrap around the live text digit
+without overlap. The two `GEARED_RPM_PROGRESS_BAR` Reventon scenes remain
+outside 1D gear strips because their white `Strands` couple gear and RPM
+simultaneously (`f(gear, rpm)`).
+
+**Confirmed-runtime (VM 1, 2K `--vehicle-buffer`, `vm1-20261221-050623`
+before vs `vm1-20261221-051436` after; `-HoldMph '62,140'`):**
+- `FER_599XX_10` (`observe-03`, 169 mph): `GEAR R` -> `GEAR 6`, matching the live speed and RPM ramp.
+- `LAM_LP7004_12` (`observe-08`, 274 km/h): yellow `R` -> yellow `5` on `RN1234567`.
+- `PAG_Huayra_12` (`observe-17` before vs `observe-13` after, 140 mph): magenta `R` highlight -> magenta `6`, matching `TEXT_GEAR` (`6`).
+
 ### Dash textures with a side of 16 px or less (confirmed-static, 2026-11-19)
 
 Xenos packed mip tail rule (`xds.packed_base_offset`): when the XDS fetch

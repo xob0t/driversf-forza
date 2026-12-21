@@ -74,6 +74,11 @@ F = {
     "METER_GEAR": 0x8EC7D5,
     "TEXT_GEAR": 0x4405FF,
     "GEAR_COUNT": 0xB42F93,
+    "LONG_MIN_GEAR": h24("LONG_MIN_GEAR"),
+    "LONG_MAX_GEAR": h24("LONG_MAX_GEAR"),
+    "BOOLEAN_PROGRESS_BAR_GEAR_EXISTS": h24("BOOLEAN_PROGRESS_BAR_GEAR_EXISTS"),
+    "BOOLEAN_ANALOG_GEARED_RPM_TACH_EXISTS": h24("BOOLEAN_ANALOG_GEARED_RPM_TACH_EXISTS"),
+    "CONTROL_GEARED_RPM_PROGRESS_BAR": h24("CONTROL_GEARED_RPM_PROGRESS_BAR"),
     "METER_FUEL": 0x01B14E,
     "TEXT_FUEL": 0xB6EF78,
     "METER_SPEED": 0x2D5B95,
@@ -236,6 +241,27 @@ def track_value(keys, t: float) -> float:
     return keys[-1][1]
 
 
+def parse_gear(gear) -> int | None:
+    """Convert a gear label ('R', 'N', '1'..'8') or int into Forza's signed gear
+    index (-1 = R, 0 = N, 1..8 = forward; FH1 0x826ade94..0x826adeb0, FM4
+    0x82368d9c..0x82368db8). Returns None for blank/unrecognized inputs."""
+    if isinstance(gear, bool):
+        return None
+    if isinstance(gear, int):
+        return gear
+    s = str(gear).strip().upper()
+    if not s:
+        return None
+    if s == "R":
+        return -1
+    if s == "N":
+        return 0
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
 class Dash:
     def __init__(self, folder: Path, media: Path):
         base, files = find_files(folder)
@@ -320,6 +346,65 @@ class Dash:
             return y if math.isfinite(y) else 0.0
         return 0.0
 
+    def flag(self, key: str, *, default: bool = False) -> bool:
+        """Read a boolean UIContract property (tag 4; FH1 0x82e5d2b0 / 0x82e73470)."""
+        v = self.field(key)
+        if not v:
+            return default
+        top, raw = v
+        if ((top >> 3) & 0x7) != 4:
+            return default
+        return u32(raw) != 0
+
+    def gear_range(self) -> tuple[int, int]:
+        """(LONG_MIN_GEAR, LONG_MAX_GEAR) as read by CDigitalGauge::Init
+        (FH1 0x826a6088..0x826a60bc, FM4 0x824f4ac4..0x824f4af8)."""
+        lo = int(self.number("LONG_MIN_GEAR")) if self.field("LONG_MIN_GEAR") else 1
+        hi = int(self.number("LONG_MAX_GEAR")) if self.field("LONG_MAX_GEAR") else 6
+        return lo, hi
+
+    def _apply_gear(self, gear, rpm: float, tmax: float) -> None:
+        """Drive CONTROL_PROGRESS_BAR_GEAR and CONTROL_GEARED_RPM_PROGRESS_BAR
+        matching CDigitalGauge::Update (FH1 0x826ade64..0x826adf28, FM4
+        0x82368d78..0x82368e30) and CProgressBar::Update / SetProgress
+        (FH1 0x82807be0 / 0x82e74c20, FM4 0x822a6d80 / 0x82383420)."""
+        g = self.bound("METER_GEAR")
+        grpm = self.bound("CONTROL_GEARED_RPM_PROGRESS_BAR")
+        if grpm is None and g is not None and self.behaviours.get(g) == "GEARED_RPM_PROGRESS_BAR":
+            grpm = g
+        use_pb = g is not None and self.flag(
+            "BOOLEAN_PROGRESS_BAR_GEAR_EXISTS",
+            default=self.behaviours.get(g) != "GEARED_RPM_PROGRESS_BAR",
+        )
+        use_grpm = grpm is not None and self.flag(
+            "BOOLEAN_ANALOG_GEARED_RPM_TACH_EXISTS",
+            default=self.behaviours.get(grpm) == "GEARED_RPM_PROGRESS_BAR",
+        )
+        if not use_pb and not use_grpm:
+            return
+        gi = parse_gear(gear)
+        if gi is None:
+            gi = 1
+        lo, hi = self.gear_range()
+        clamped = max(lo, min(hi, gi))
+        if use_pb:
+            names = [s["name"] for s in self.slides.get(g, [])]
+            self.log.append(f"METER_GEAR -> {self.ename(g)} slides {names} range=[{lo},{hi}]")
+            frac = (clamped - lo) / (hi - lo) if hi > lo else 0.0
+            frac = max(0.0, min(1.0, frac))
+            for i, s in enumerate(self.slides.get(g, [])):
+                if s["name"].upper() == "PROGRESS":
+                    t = float(int(s["dur"] * frac + 0.5))
+                    self.comp_state[g] = (i, t)
+                    self.log.append(f"METER_GEAR -> {self.ename(g)} PROGRESS t={t:.0f}/{s['dur']} ms (gear {clamped})")
+                    break
+        if use_grpm:
+            slide_name = "R" if clamped == -1 else ("N" if clamped == 0 else str(clamped))
+            if self.set_slide(grpm, slide_name, frac=rpm / tmax if tmax > 0 else 0.0):
+                self.log.append(
+                    f"METER_GEAR/TACH -> {self.ename(grpm)} slide {slide_name} t={self.comp_state[grpm][1]:.0f}"
+                )
+
     # -- control
     def set_slide(self, comp: int, name: str, frac: float | None = None, t: float | None = None):
         sl = self.slides.get(comp, [])
@@ -377,22 +462,7 @@ class Dash:
         if smax > 0:
             self.progress("METER_SPEED", speed / smax)
         self.text("TEXT_GEAR", str(gear))
-        g = self.bound("METER_GEAR")
-        if g is not None:
-            n = self.number("GEAR_COUNT") or 6
-            names = [s["name"] for s in self.slides.get(g, [])]
-            self.log.append(f"METER_GEAR -> {self.ename(g)} slides {names} gears={n:g}")
-            # Gear-picture gauges (Audi TT/RS6, Bentley, Gallardo...): PROGRESS keys show gear k on
-            # [100(k-1), 100k) ms of a 100(n-1) ms slide, so fraction = (gear - 1) / (n - 1).
-            # N and R: not in the data (shown as gear 1 here).
-            # Two scenes (Reventon, Reventon Roadster) have one slide per gear: R, N, 1..6.
-            if self.behaviours.get(g) == "GEARED_RPM_PROGRESS_BAR":
-                # Reventon: one slide per gear (R, N, 1..6), each an rpm sweep
-                self.set_slide(g, str(gear), frac=rpm / tmax)
-                self.log.append(f"METER_GEAR/TACH -> {self.ename(g)} slide {gear} t={self.comp_state[g][1]:.0f}")
-            elif not self.set_slide(g, str(gear)):
-                gi = int(gear) if str(gear).isdigit() else 1
-                self.set_slide(g, "PROGRESS", frac=(gi - 1) / max(1.0, n - 1))
+        self._apply_gear(gear, rpm, tmax)
         # TODO(fit, #506): DSF has no fuel, temperature, oil, odometer, clock or boost value
         # (g_fDigiData holds rpm, speed and gear: FUN_00891670). These placeholders stay until
         # a derived rule replaces them; blanking them looked worse (#513).
