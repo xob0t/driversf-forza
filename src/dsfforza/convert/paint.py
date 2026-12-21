@@ -39,6 +39,7 @@ research/paint-re.md ("From a Forza colour to the palette"):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import functools
 import json
@@ -55,6 +56,7 @@ import numpy as np
 
 from dsfforza import REPO
 from dsfforza.formats.chnk import Entry, child, entry_size, leaf_bytes
+from dsfforza.game import game_paths
 
 # Driver.exe 1.04, 0x88c1e0: the SPSS reader stops at 16 SPSPs (paint-re.md section 7).
 MAX_COLOURS = 16
@@ -297,25 +299,154 @@ LIGHT_REF, LIGHT_SUN, LIGHT_AWAY = 2.13, 3.0, 0.8
 LA_REF = 0.2
 
 # The colour grade: ClearDay's 16^3 A8R8G8B8 volume in the game's media/SfxMisc.fchunk, the
-# DDS after the chunk with GRADE_UID; without the game, the fit across channels from dumped
-# frame pairs (src/dsfforza/data/paint_grade.json, within 10 / 255 of it on the grey axis).
+# DDS after the chunk with GRADE_UID. Without the game's SfxMisc.fchunk (CI / offline), the
+# fallback uses the monotone neutral diagonal [i, i, i] of src/dsfforza/data/paint_grade.json
+# applied separably per channel: the 98-frame 3D fit sampled neutrals densely, whereas its
+# unsampled off-diagonal octants extrapolated to grey under Laplacian smoothing (#811).
 GRADE_UID = bytes.fromhex("0012e109a4d88c2d")
 GRADE_FIT = REPO / "src" / "dsfforza" / "data" / "paint_grade.json"
 
+_GRADE_STATE: dict[str, object] = {"override": None, "active_key": None}
+
+
+def _child_ci(folder: Path, name: str, *, want_dir: bool) -> Path | None:
+    """Case-insensitive child lookup so media/SfxMisc.fchunk resolves on Linux and WASM too."""
+    direct = folder / name
+    if direct.is_dir() if want_dir else direct.is_file():
+        return direct
+    if not folder.is_dir():
+        return None
+    want = name.lower()
+    for entry in folder.iterdir():
+        if entry.name.lower() == want and (entry.is_dir() if want_dir else entry.is_file()):
+            return entry
+    return None
+
+
+def find_grade_file(path: Path | str | None) -> Path | None:
+    """Locate media/SfxMisc.fchunk from a game folder, backup folder, archive inside it,
+    or direct path to SfxMisc.fchunk; None if absent."""
+    if not path:
+        return None
+    p = Path(path)
+    if p.is_file():
+        if p.name.lower() == "sfxmisc.fchunk":
+            return p
+        game = game_paths.game_dir_of(p)
+        if game is not None:
+            p = game
+        else:
+            for parent in p.resolve().parents[:3]:
+                media = _child_ci(parent, "media", want_dir=True)
+                if media is not None:
+                    found = _child_ci(media, "SfxMisc.fchunk", want_dir=False)
+                    if found is not None:
+                        return found
+            return None
+    if not p.is_dir():
+        return None
+    candidates = [p.parent, p] if p.name in game_paths.BACKUPS else [p]
+    for root in candidates:
+        media = _child_ci(root, "media", want_dir=True)
+        if media is not None:
+            found = _child_ci(media, "SfxMisc.fchunk", want_dir=False)
+            if found is not None:
+                return found
+    return None
+
+
+def read_game_grade(path: Path) -> np.ndarray | None:
+    """Read ClearDay's 16^3 display-linear grade LUT from a DSF SfxMisc.fchunk file."""
+    data = path.read_bytes()
+    at = data.find(GRADE_UID)
+    dds = data.find(b"DDS ", at) if at >= 0 else -1
+    if 0 <= dds - at <= 64 and dds + 128 + 16 * 16 * 16 * 4 <= len(data):
+        vol = np.frombuffer(data, np.uint8, 16 * 16 * 16 * 4, dds + 128).reshape(16, 16, 16, 4)  # [b, g, r, BGRA]
+        return np.transpose(vol[..., [2, 1, 0]], (2, 1, 0, 3)).astype(np.float64) / 255
+    return None
+
 
 @functools.cache
+def fallback_grade_lut() -> np.ndarray:
+    """Offline fallback 16^3 grade LUT from paint_grade.json's monotone neutral diagonal.
+
+    The 98-frame 3D fit in paint_grade.json collapsed unsampled green/cyan/magenta octants
+    toward grey (max(G-R) = 0.238, 839 non-monotonic axis steps), driving pastel green
+    swatches such as MG_MGA_58 seq 2 (163, 237, 189) to the 1e-4 solver floor (#811).
+    Restricting the fallback to the densely sampled neutral diagonal [i, i, i], monotonised
+    per channel and applied separably, removes all off-diagonal extrapolation while keeping
+    copyrighted DSF assets out of the repository.
+    """
+    raw = np.array(json.loads(GRADE_FIT.read_text())["lut"], np.float64)
+    n = raw.shape[0]
+    idx = np.arange(n)
+    diag = np.maximum.accumulate(raw[idx, idx, idx], axis=0)
+    lut = np.empty((n, n, n, 3), np.float64)
+    lut[..., 0] = diag[:, 0][:, None, None]
+    lut[..., 1] = diag[:, 1][None, :, None]
+    lut[..., 2] = diag[:, 2][None, None, :]
+    return lut
+
+
+@functools.cache
+def _load_grade_for_key(key: tuple[str, str]) -> tuple[str, np.ndarray]:
+    override, env_dir = key
+    for candidate in (override, env_dir):
+        found = find_grade_file(candidate)
+        if found is not None:
+            lut = read_game_grade(found)
+            if lut is not None:
+                return "game", lut
+    return "fallback", fallback_grade_lut()
+
+
+def _current_grade_key() -> tuple[str, str]:
+    override = _GRADE_STATE["override"]
+    return (str(override) if override else "", os.environ.get("DSF_GAME_DIR") or "")
+
+
+def _sync_grade_cache() -> tuple[str, str]:
+    key = _current_grade_key()
+    if key != _GRADE_STATE["active_key"]:
+        _swatch_albedo_cached.cache_clear()
+        _bounded_swatch_cached.cache_clear()
+        _GRADE_STATE["active_key"] = key
+    return key
+
+
+def _clear_grade_caches() -> None:
+    _load_grade_for_key.cache_clear()
+    fallback_grade_lut.cache_clear()
+    _swatch_albedo_cached.cache_clear()
+    _bounded_swatch_cached.cache_clear()
+    _GRADE_STATE["active_key"] = None
+
+
+@contextlib.contextmanager
+def use_grade(path: Path | str | None):
+    """Temporarily point grade_lut() at a DSF game folder or SfxMisc.fchunk path."""
+    saved = _GRADE_STATE["override"]
+    _GRADE_STATE["override"] = str(path) if path else None
+    _sync_grade_cache()
+    try:
+        yield
+    finally:
+        _GRADE_STATE["override"] = saved
+        _sync_grade_cache()
+
+
+def grade_source() -> str:
+    """'game' when ClearDay's LUT is loaded from SfxMisc.fchunk, else 'fallback'."""
+    return _load_grade_for_key(_sync_grade_cache())[0]
+
+
 def grade_lut() -> np.ndarray:
-    """The grade as [r, g, b, 3] display-linear floats: the game's, else the fit."""
-    root = os.environ.get("DSF_GAME_DIR")
-    path = Path(root, "media", "SfxMisc.fchunk") if root else None
-    if path is not None and path.exists():
-        data = path.read_bytes()
-        at = data.find(GRADE_UID)
-        dds = data.find(b"DDS ", at) if at >= 0 else -1
-        if 0 <= dds - at <= 64:
-            vol = np.frombuffer(data, np.uint8, 16 * 16 * 16 * 4, dds + 128).reshape(16, 16, 16, 4)  # [b, g, r, BGRA]
-            return np.transpose(vol[..., [2, 1, 0]], (2, 1, 0, 3)).astype(np.float64) / 255
-    return np.array(json.loads(GRADE_FIT.read_text())["lut"], np.float64)
+    """The grade as [r, g, b, 3] display-linear floats: ClearDay from SfxMisc.fchunk, else fallback."""
+    return _load_grade_for_key(_sync_grade_cache())[1]
+
+
+_DEFAULT_GRADE_LUT = grade_lut
+grade_lut.cache_clear = _clear_grade_caches  # type: ignore[attr-defined]
 
 
 def grade3d(c, lut: np.ndarray | None = None) -> np.ndarray:
@@ -453,9 +584,20 @@ def albedo_for(
 
 
 @functools.cache
+def _swatch_albedo_cached(rgb: tuple[int, int, int], *, relative: bool) -> tuple[float, float, float]:
+    return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255, relative=relative))
+
+
 def swatch_albedo(rgb: tuple[int, int, int], *, relative: bool = True) -> tuple[float, float, float]:
     """albedo_for of an sRGB byte swatch, rounded to the palette's precision."""
-    return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255, relative=relative))
+    if grade_lut is not _DEFAULT_GRADE_LUT:
+        return tuple(round(float(x), 5) for x in albedo_for(np.array(rgb) / 255, relative=relative))
+    _sync_grade_cache()
+    return _swatch_albedo_cached(rgb, relative=relative)
+
+
+swatch_albedo.cache_clear = _swatch_albedo_cached.cache_clear  # type: ignore[attr-defined]
+swatch_albedo.cache_info = _swatch_albedo_cached.cache_info  # type: ignore[attr-defined]
 
 
 # --- Forza's clear coat ----------------------------------------------------------------
@@ -654,8 +796,19 @@ def diffuse_scales(base: np.ndarray) -> np.ndarray:
 
 
 @functools.cache
-def _bounded_swatch(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+def _bounded_swatch_cached(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
     return tuple(map(float, albedo_for(np.array(rgb) / 255, bloom=True)))
+
+
+def _bounded_swatch(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    if grade_lut is not _DEFAULT_GRADE_LUT:
+        return tuple(map(float, albedo_for(np.array(rgb) / 255, bloom=True)))
+    _sync_grade_cache()
+    return _bounded_swatch_cached(rgb)
+
+
+_bounded_swatch.cache_clear = _bounded_swatch_cached.cache_clear  # type: ignore[attr-defined]
+_bounded_swatch.cache_info = _bounded_swatch_cached.cache_info  # type: ignore[attr-defined]
 
 
 def _transmitted_finish(albedo: tuple, body: dict, rgb: tuple[int, int, int]) -> tuple:
@@ -725,6 +878,17 @@ def shows(params: dict, light: float = LIGHT_REF) -> tuple[int, int, int]:
 # --- installing -----------------------------------------------------------------------
 
 
+def _stream_grade_context(stream):
+    """If no game grade is active yet, try locating SfxMisc.fchunk beside stream's game folder."""
+    if grade_lut is _DEFAULT_GRADE_LUT and grade_source() != "game":
+        name = getattr(stream, "name", None)
+        if isinstance(name, (str, os.PathLike)):
+            found = find_grade_file(name)
+            if found is not None:
+                return use_grade(found)
+    return contextlib.nullcontext()
+
+
 def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | None = None) -> dict:
     """Replace the full entry's palette with the Forza colours (up to
     MAX_COLOURS, fewer if NONR would outgrow nonr_limit). The host's first
@@ -736,41 +900,44 @@ def install(stream, full: Entry, colours: list[ForzaColour], nonr_limit: int | N
     template = spss.children[0]
     host_count = len(spss.children)
     built = []
-    for colour in pick_colours(colours):
-        params = shade(colour)
-        spsp = copy.deepcopy(template)
-        for p in spsp.children:
-            if p.tag != "MARP":
-                continue
-            data = _current(stream, p)
-            name = parse_marp(data)[0]
-            p.payload = set_marp(data, params[name]) if name in params else data
-        built.append((colour, params, spsp))
-    nonr = child(full, "NONR")
-    while True:
-        spss.children = [b[2] for b in built]
-        if nonr_limit is None or entry_size(nonr) <= nonr_limit or len(built) <= 1:
-            break
-        built.pop()
-    return {
-        "installed": len(built),
-        "host_count": host_count,
-        "nonr": entry_size(nonr),
-        "colours": [
-            {
-                "sequence": c.sequence,
-                "rgb": "#{:02x}{:02x}{:02x}".format(*c.rgb),
-                "metallic": c.metallic,
-                "class": c.colour_class,
-                "colour2": [round(x, 3) for x in p["g_vec3TintColour2"][:3]],
-                "colour3": [round(x, 3) for x in p["g_vec3TintColour3"][:3]],
-                "reflection": p["g_hCustomReflectionAmount"],
-                "sheen": [p["g_hSecondSpecularIntensity"], p["g_hSecondSpecularPower"]],
-                "shows": "#{:02x}{:02x}{:02x}".format(*shows(p)),
-            }
-            for c, p, _ in built
-        ],
-    }
+    with _stream_grade_context(stream):
+        active_grade = grade_source() if grade_lut is _DEFAULT_GRADE_LUT else "custom"
+        for colour in pick_colours(colours):
+            params = shade(colour)
+            spsp = copy.deepcopy(template)
+            for p in spsp.children:
+                if p.tag != "MARP":
+                    continue
+                data = _current(stream, p)
+                name = parse_marp(data)[0]
+                p.payload = set_marp(data, params[name]) if name in params else data
+            built.append((colour, params, spsp))
+        nonr = child(full, "NONR")
+        while True:
+            spss.children = [b[2] for b in built]
+            if nonr_limit is None or entry_size(nonr) <= nonr_limit or len(built) <= 1:
+                break
+            built.pop()
+        return {
+            "installed": len(built),
+            "host_count": host_count,
+            "nonr": entry_size(nonr),
+            "grade": active_grade,
+            "colours": [
+                {
+                    "sequence": c.sequence,
+                    "rgb": "#{:02x}{:02x}{:02x}".format(*c.rgb),
+                    "metallic": c.metallic,
+                    "class": c.colour_class,
+                    "colour2": [round(x, 3) for x in p["g_vec3TintColour2"][:3]],
+                    "colour3": [round(x, 3) for x in p["g_vec3TintColour3"][:3]],
+                    "reflection": p["g_hCustomReflectionAmount"],
+                    "sheen": [p["g_hSecondSpecularIntensity"], p["g_hSecondSpecularPower"]],
+                    "shows": "#{:02x}{:02x}{:02x}".format(*shows(p)),
+                }
+                for c, p, _ in built
+            ],
+        }
 
 
 def find_gamedb(car_folder: Path) -> Path | None:
@@ -881,6 +1048,7 @@ def survey(cars: list[str], cache: Path, build: Path | None = None) -> dict:
     groups = sorted({r["group"] for r in rows})
     return {
         "cars": len({r["car"] for r in rows}),
+        "grade": grade_source() if grade_lut is _DEFAULT_GRADE_LUT else "custom",
         "all": stats(rows),
         "groups": {g: stats([r for r in rows if r["group"] == g]) for g in groups},
         "rows": rows,
@@ -893,49 +1061,54 @@ def main(argv: list[str] | None = None) -> None:
     c = sub.add_parser("colours", help="a car's factory colours and the palette entry each gets")
     c.add_argument("gamedb", type=Path)
     c.add_argument("media")
+    c.add_argument("--game", type=Path, default=None, help="DSF game folder or SfxMisc.fchunk (default: $DSF_GAME_DIR)")
     v = sub.add_parser("survey", help="what each roster colour's entry shows against Forza's swatch")
     v.add_argument("--list", type=Path, default=REPO / "tools" / "batches" / "all.txt")
     v.add_argument("--build", type=Path, default=None, help="a build's palettes instead of this code's")
     v.add_argument("--out", type=Path, default=None, help="the per-entry rows as JSON")
+    v.add_argument("--game", type=Path, default=None, help="DSF game folder or SfxMisc.fchunk (default: $DSF_GAME_DIR)")
     p = sub.add_parser("palette", help="print a vehicle's palette")
     p.add_argument("archive", type=Path)
     p.add_argument("--id", type=int, required=True)
+    p.add_argument("--game", type=Path, default=None, help="DSF game folder or SfxMisc.fchunk (default: $DSF_GAME_DIR)")
     args = parser.parse_args(argv)
 
-    if args.cmd == "palette":
-        from dsfforza.formats import upvh as uv
-        from dsfforza.formats.chnk import read_chunk
+    grade_path = args.game or (args.archive if args.cmd == "palette" and grade_source() != "game" else None)
+    with use_grade(grade_path) if grade_path else contextlib.nullcontext():
+        if args.cmd == "palette":
+            from dsfforza.formats import upvh as uv
+            from dsfforza.formats.chnk import read_chunk
 
-        with args.archive.open("rb") as stream:
-            root = read_chunk(stream, 0)
-            full = uv.entries_for(stream, root.entries, args.id, None)[0]
-            spss = palette_set(stream, full)
-            for n, spsp in enumerate(spss.children if spss else []):
-                q = spsp_params(stream, spsp)
-                print(
-                    f"{n:2} shows #{'{:02x}{:02x}{:02x}'.format(*shows(q))} metallic {is_metallic(q)!s:5} "
-                    f"c2 {tuple(round(x, 3) for x in q['g_vec3TintColour2'][:3])} "
-                    f"c3 {tuple(round(x, 3) for x in q['g_vec3TintColour3'][:3])} power {q['g_fresnelpower']:.2f} "
-                    f"refl {q.get('g_hCustomReflectionAmount', 0):.2f} sheen {q.get('g_hSecondSpecularIntensity', 0):.2f}"
-                )
-        return
-    if args.cmd == "survey":
-        cars = [x.split("#")[0].strip() for x in args.list.read_text(encoding="utf-8").splitlines()]
-        result = survey([c for c in cars if c], REPO / "out" / "cache", args.build)
-        if args.out:
-            args.out.write_text(json.dumps(result, indent=1))
-        print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=1))
-        return
-    for colour in pick_colours(forza_colours(args.gamedb, args.media, args.gamedb.parent / args.media)):
-        q = shade(colour)
-        print(
-            f"{colour.sequence:2} #{'{:02x}{:02x}{:02x}'.format(*colour.rgb)} {'metallic' if colour.metallic else 'solid   '} "
-            f"{colour.colour_class:8} shows #{'{:02x}{:02x}{:02x}'.format(*shows(q))} "
-            f"(sun #{'{:02x}{:02x}{:02x}'.format(*shows(q, LIGHT_SUN))}) "
-            f"c2 {tuple(round(x, 3) for x in q['g_vec3TintColour2'][:3])} "
-            f"refl {q['g_hCustomReflectionAmount']:.2f} sheen {q['g_hSecondSpecularIntensity']:.2f} "
-            f"power {q['g_hSecondSpecularPower']:.1f}"
-        )
+            with args.archive.open("rb") as stream:
+                root = read_chunk(stream, 0)
+                full = uv.entries_for(stream, root.entries, args.id, None)[0]
+                spss = palette_set(stream, full)
+                for n, spsp in enumerate(spss.children if spss else []):
+                    q = spsp_params(stream, spsp)
+                    print(
+                        f"{n:2} shows #{'{:02x}{:02x}{:02x}'.format(*shows(q))} metallic {is_metallic(q)!s:5} "
+                        f"c2 {tuple(round(x, 3) for x in q['g_vec3TintColour2'][:3])} "
+                        f"c3 {tuple(round(x, 3) for x in q['g_vec3TintColour3'][:3])} power {q['g_fresnelpower']:.2f} "
+                        f"refl {q.get('g_hCustomReflectionAmount', 0):.2f} sheen {q.get('g_hSecondSpecularIntensity', 0):.2f}"
+                    )
+            return
+        if args.cmd == "survey":
+            cars = [x.split("#")[0].strip() for x in args.list.read_text(encoding="utf-8").splitlines()]
+            result = survey([c for c in cars if c], REPO / "out" / "cache", args.build)
+            if args.out:
+                args.out.write_text(json.dumps(result, indent=1))
+            print(json.dumps({k: v for k, v in result.items() if k != "rows"}, indent=1))
+            return
+        for colour in pick_colours(forza_colours(args.gamedb, args.media, args.gamedb.parent / args.media)):
+            q = shade(colour)
+            print(
+                f"{colour.sequence:2} #{'{:02x}{:02x}{:02x}'.format(*colour.rgb)} {'metallic' if colour.metallic else 'solid   '} "
+                f"{colour.colour_class:8} shows #{'{:02x}{:02x}{:02x}'.format(*shows(q))} "
+                f"(sun #{'{:02x}{:02x}{:02x}'.format(*shows(q, LIGHT_SUN))}) "
+                f"c2 {tuple(round(x, 3) for x in q['g_vec3TintColour2'][:3])} "
+                f"refl {q['g_hCustomReflectionAmount']:.2f} sheen {q['g_hSecondSpecularIntensity']:.2f} "
+                f"power {q['g_hSecondSpecularPower']:.1f}"
+            )
 
 
 if __name__ == "__main__":
