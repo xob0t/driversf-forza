@@ -1,6 +1,6 @@
 # Vehicle model format (VEHC -> MDXN/NONR)
 
-Updated: 2026-11-19
+Updated: 2026-12-21
 
 Decoded from `Saloon 15` (ASYM Desanne, spool ID 266, VEHC 3–5) with
 `src/dsfforza/formats/vehicle_mesh.py` and verified across all 150 vanilla vehicles.
@@ -550,7 +550,84 @@ Common parameters: `g_hSpecularIntensity`, `g_hSpecularPower`, `g_shadowCastOffs
 
 `NONR/SPSR`: `SPID` (vehicle ID) followed by shader parameter sets. In Saloon 15, set 0 has
 10 palette entries of `g_vec4TintColour1_Alpha` and `g_vec3TintColour2`; other sets hold
-`g_shadowDepthOffset` and `g_vec4WheelBlurColour`.
+`g_shadowDepthOffset` (`-0.004` on 144 of 150 vanilla vehicles; `-0.003`/`-0.0035` on 3 vans/cop
+cars; `-0.009` on 3 buses/trucks) and `g_vec4WheelBlurColour`.
+
+## Shadows (confirmed-static, confirmed-runtime)
+
+Vehicle shadows in `Driver.exe` 1.04 come from the drawn vehicle mesh itself (the clean exterior
+`kind 2` for the player car; `kind 0` mask `1` is the distant hull, not a shadow mesh —
+`draw-distance.md`).
+
+### PSSM sun direction and depth-pass maths (confirmed-static)
+
+- **Sun & shadow direction:** Both the scene sun uniform `s_LightDirectionalDirection`
+  (`0x0049D84B` -> `0x00498410`) and the PSSM shadow-split builder (`0x0049BF41` ->
+  `0x00498440` -> `0x006ACBB0` -> `0x006AC8E0` -> `0x006AC3C0`) read the exact same light
+  vector `[ecx + 0x4C8]` (both getters are `lea eax, [ecx + 0x4C8]; ret`) and normalize it via
+  `0x0040B760` (`0x0049D855`, `0x006AC919`). In `ClearDay` (`ScriptsLuaScripts.fchunk`),
+  `lighting.directionalLightDirection = (-1.25, -3.80, +3.00)` normalizes to
+  `(-0.25, -0.76, +0.60)` (elevation `49.46°`, horizontal shift `0.855 m` per metre of height;
+  matches `s_LightDirectionalDirection` in `paint-re.md`).
+- **Cascade splits & pullback:** `0x006A94F7` splits the view frustum with Practical Split
+  Scheme weights `0.25` log / `0.75` linear (`0x00DD6A18`, `0x00DD6968`). `0x006AC655`–
+  `0x006AC74D` pulls the orthographic light camera back by a 20×20 city-wide height grid
+  (`[shadow_mgr + 0..0x63F]`, default `75.0 m` at `0x0049C9FB`).
+- **Front-face culling & `PC\DepthPass.hlsl`:** Disassembling vanilla depth/shadow programs
+  (`0xC35EB493`/`0xE1AD7789`, `0xBAA9927E`/`0x84D72294`, `0xF3E5FCAB`, `0x3551B2FC`/`0x1F3B0CFE`)
+  and surveying all 149 vanilla vehicles (648/648 local MACO shadow passes) plus all shared solid
+  `GLOBAL_*` materials shows identical settings on both pass 2 (`0xC41D2DA4`, damaged) and pass 7
+  (`0x55B3FEFD`, undamaged):
+  - `rs_cullmode = 1` (`0x00E98600[1] = 3 = D3DCULL_CCW`, **front-face culling**): only
+    back-facing triangles turned away from the sun (the car's downward-facing underside) write to
+    the shadow map.
+  - Vertex shader (`PC\DepthPass.hlsl:109`):
+    `viewPos.z += (1.0 - viewPos.z) * g_shadowCastOffset` with `g_shadowCastOffset = -0.0005`
+    (pushes shadow depth deeper away from the light proportionally to light-camera distance).
+  - Pixel shader (`PC\DepthPass.hlsl:62, 137`): rescales `-v.z/v.w` into `[g_vDepthBounds.x, y]`,
+    adds `g_vBiasSetting.x * (|ddx(z)| + |ddy(z)|) + g_vBiasSetting.y` (defaults `-0.0004` at
+    `0x006ACF19`), and encodes to `R8G8B8A8`.
+
+### Audi R10 shadow audit (`AUD_14_R10_10`, #156, confirmed-runtime)
+
+Static inspection of `AUD_14_R10_10` (host `232`, `Pagani_Zonda_Cinque_2009`) confirms every
+solid exterior material (`FORZA_Decal_*`, `FORZA_Trim_*`, `GLOBAL_Paint*`, `GLOBAL_Chassis*`)
+carries the exact vanilla shadow passes, `rs_cullmode = 1`, and `g_shadowCastOffset = -0.0005`.
+Mesh winding is 99.7% outward-consistent (438/438 rear-low triangles agree with vertex normals),
+and both `kind 0` mask 4 (16,071 tris / 7,183 back-faces) and `kind 2` mask 2 (56,263 tris /
+26,539 back-faces) produce 100.0% back-face ground coverage behind the rear diffuser at heading
+`180°`.
+
+In Forza's `aud_14_r10_10.carbin`, the central rear diffuser keel (`trunk/bottom` LOD 1 tris
+28–31, `0.128 m²`, `ny = -0.998`) is a V-shaped downward wedge (`x ∈ [-0.226, +0.225]`,
+`z ∈ [-2.196, -1.638]`) at `h = 8.09..9.49 cm` above ground with hollow space above it up to the
+upward-facing engine cover (`h = 41 cm`, front-face culled). Removing back-faces below ~12 cm in
+an offline shadow simulation reproduces the exact V-shaped lit patch from the historical `v0.1.2`
+report (#156, luma `51.4` vs adjacent shadow `35.0`).
+
+Across six headless VM runs on current `master` (comparing `AUD_14_R10_10` against vanilla `232`),
+the V-shaped lit patch under the diffuser keel **no longer reproduces**, and every remaining lit
+area matches exact ClearDay geometric sunlight:
+
+| Run | Setting / Location | Headings / Views | Result under R10 keel vs shadow |
+| --- | --- | --- | --- |
+| `vm1-20261221-100120` | Highway, `3072²` | `h=0°` `chase`, `rear`, `right`, `left` | Sun from rear-left shines under open rear overhang (`h=8.1..27.9 cm`, up to `22 cm` forward); matches exact geometric projection. |
+| `vm1-20261221-101608` | Highway, `3072²` | `h=0°/90°/180°` `chasehi`, `rear`, `exhaust` | Solid dark shadow under keel (`52.0` vs adjacent `62.0`, lit road `115.1`); only 3-slot wing gap lit. |
+| `vm2-20261221-102443` | Highway, vanilla `1536²` | `h=0°/180°` `chasehi`, `rear`, `exhaust` | Solid dark shadow under keel (`51.0..63.7` vs left/right `52.6..70.8`, lit road `143`); 3-slot wing gap `[0.377, 0.063, 0.076, 0.079, 0.405]` matches ClearDay projection `[0.368, 0.090, 0.063, 0.088, 0.391]` within `2.7%`. |
+| `vm1-20261221-103417` | Highway, vanilla `1536²` | `h=165°/180°/195°` `Normal` chase | Solid dark shadow under keel across all headings. |
+| `vm1-20261221-104637` | Downtown SF (`377, 30, 2103`), `1536²` | `h=150°/180°/210°` `chasehi`, `rear` | Solid dark shadow under keel beside skyscrapers (`67.5` vs adjacent `69.4`, lit road `100.3`). |
+| `vm1-20261221-105659` | Highway, `512²` | `h=180°` `chasehi`, `rear` | Solid dark shadow under keel even at 3× coarser texels. |
+
+Two real geometric features explain the sunlit regions seen on the R10:
+1. At `h = 0°` (the probe's first-car spawn spot), ClearDay light `(-0.25, -0.76, +0.60)` shines
+   from rear-left forward beneath the open rear diffuser overhang (`h = 8.1..27.9 cm`), reaching
+   `0.22 m` forward under the diffuser between the fins (which is why adding an internal floor
+   plate above the diffuser in the earlier `02829d09` experiment changed nothing: `73.9 -> 74.6`).
+   Vanilla `232` spawns at heading `21.4°` and has a closed low diffuser lip (`10.6 cm`), keeping
+   its underside dark in the same views.
+2. At `h = 180°`, sunlight passes through the open air between the low rear deck (`h = 41 cm`)
+   and pylon-mounted rear wing (`h = 96 cm`), creating the 3-slot sunlit band `[   ] [ ] [   ]`
+   matching the exact ClearDay geometric projection within `2.7%`.
 
 ## Open
 
