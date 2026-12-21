@@ -1190,3 +1190,132 @@ def test_meter_gear_live_strip_roundtrip():
         rgb = tuple(int(c) for c in im[55, 65])
         exp = colours[forza_gear]
         assert max(abs(a - b) for a, b in zip(rgb, exp, strict=True)) <= 4, (dsf_gear, rgb, exp)
+
+
+def _make_undriven_dash(contract_nums: dict[str, tuple[int, float | int]]) -> ds.Dash:
+    """Minimal synthetic Dash binding every undriven progress bar and text readout."""
+    import struct
+
+    dash = object.__new__(ds.Dash)
+    bar_keys = (
+        "METER_FUEL",
+        "METER_WATER_TEMP",
+        "METER_OIL_TEMP",
+        "METER_OIL_PRESSURE",
+        "METER_BOOST",
+        "METER_G_ACCEL_X",
+        "METER_G_ACCEL_Y",
+    )
+    text_keys = (
+        "TEXT_FUEL",
+        "TEXT_WATER_TEMP",
+        "TEXT_OIL_TEMP",
+        "TEXT_OIL_PRESSURE",
+        "TEXT_EXT_TEMP",
+        "TEXT_ODOMETER",
+        "TRIP",
+        "TEXT_G_ACCEL",
+        "TEXT_BOOST",
+    )
+    dash.E = [anark.Elem(0, 0, 0, -1, 0, 0, 0, 0, 0, [])]
+    dash.S = []
+    dash.objs = {}
+    dash.nodes = {}
+    dash.children = {0: []}
+    dash.contract = {}
+    dash.slides = {}
+    dash.comp_state = {}
+    dash.behaviours = {}
+    dash.text_override = {}
+    dash.log = []
+    for k in bar_keys:
+        idx = len(dash.E)
+        s_idx = len(dash.S)
+        dash.E.append(anark.Elem(idx, 0, 0, 0, idx, 7, 0, 0, 0, []))
+        dash.objs[idx] = anark.Obj(7, idx, k, 0, {})
+        dash.children[0].append(idx)
+        dash.S.append(f"parent.{k}")
+        dash.contract[ds.F[k]] = (0xA8, struct.pack(">I", s_idx))
+        dash.slides[idx] = [
+            {"name": "Master Slide", "dur": 1000, "entries": []},
+            {"name": "PROGRESS", "dur": 1000, "entries": []},
+        ]
+        dash.comp_state[idx] = (1, 0.0)
+        dash.behaviours[idx] = "PROGRESS_BAR"
+    for k in text_keys:
+        idx = len(dash.E)
+        s_idx = len(dash.S)
+        dash.E.append(anark.Elem(idx, 0, 0, 0, idx, 4, 0, 0, 0, []))
+        dash.objs[idx] = anark.Obj(4, idx, k, 0, {"text": "authored"})
+        dash.children[0].append(idx)
+        dash.S.append(f"parent.{k}")
+        dash.contract[ds.F[k]] = (0xA8, struct.pack(">I", s_idx))
+    for k, (kind, val) in contract_nums.items():
+        top = (kind << 3) | 0x80
+        raw = struct.pack(">i", int(val)) if kind == 1 else struct.pack(">f", float(val))
+        dash.contract[ds.F[k]] = (top, raw)
+    return dash
+
+
+def test_undriven_readouts_derived_from_forza_xex():
+    # Celsius temp ranges (e.g. Reventon 50..130 C), km speed unit, C external temp,
+    # FLOAT_MAX_FUEL = 15.0 (599XX), signed boost range [-1.0, 2.0] (Agera).
+    d = _make_undriven_dash(
+        {
+            "FLOAT_MAX_FUEL": (3, 15.0),
+            "WATER_TEMP_MIN": (3, 50.0),
+            "WATER_TEMP_MAX": (3, 130.0),
+            "OIL_TEMP_MIN": (3, 50.0),
+            "OIL_TEMP_MAX": (3, 170.0),
+            "FLOAT_MIN_BOOST": (3, -1.0),
+            "FLOAT_MAX_BOOST": (3, 2.0),
+            "LIST_SPEED_UNIT": (1, 1),
+            "LIST_EXTERNAL_TEMP_UNITS": (1, 1),
+        }
+    )
+    d.apply_state()
+
+    def bar_t(key: str) -> float:
+        return d.comp_state[d.bound(key)][1]
+
+    # Full tank at spawn (#504); TEXT_FUEL uses FLOAT_MAX_FUEL to 1 decimal.
+    assert bar_t("METER_FUEL") == 1000.0
+    assert d.text_override[d.bound("TEXT_FUEL")] == "15.0"
+    # Water/oil/oil-pressure bars stay at Forza's [0.45, 0.60] midpoint (0.525),
+    # ignoring Celsius *_TEMP_MIN/MAX rather than pegging to 100%.
+    assert abs(bar_t("METER_WATER_TEMP") - 525.0) < 1e-6
+    assert abs(bar_t("METER_OIL_TEMP") - 525.0) < 1e-6
+    assert abs(bar_t("METER_OIL_PRESSURE") - 525.0) < 1e-6
+    # Neither FM4 nor FH1 binds TEXT_WATER_TEMP / OIL_TEMP / OIL_PRESSURE -> never overwritten.
+    assert d.bound("TEXT_WATER_TEMP") not in d.text_override
+    assert d.bound("TEXT_OIL_TEMP") not in d.text_override
+    assert d.bound("TEXT_OIL_PRESSURE") not in d.text_override
+    # G-accel bars centred at 0 g (0.5) and formatted to 2 decimals.
+    assert bar_t("METER_G_ACCEL_X") == 500.0
+    assert bar_t("METER_G_ACCEL_Y") == 500.0
+    assert d.text_override[d.bound("TEXT_G_ACCEL")] == "0.00"
+    # Boost 0.0 clamped onto [-1.0, 2.0] -> 1/3; text formatted to 1 decimal.
+    assert abs(bar_t("METER_BOOST") - 1000.0 / 3.0) < 1e-4
+    assert d.text_override[d.bound("TEXT_BOOST")] == "0.0"
+    # External temp: 72 F -> 22.2 C; odometer: 1207008 m -> 001207.0 km; trip -> 000.0.
+    assert d.text_override[d.bound("TEXT_EXT_TEMP")] == "22.2"
+    assert d.text_override[d.bound("TEXT_ODOMETER")] == "001207.0"
+    assert d.text_override[d.bound("TRIP")] == "000.0"
+
+    # Imperial units (LIST_SPEED_UNIT = 0, LIST_EXTERNAL_TEMP_UNITS = 0), positive-only
+    # boost range [0.5, 2.0] clamps 0.0 to 0.0, FLOAT_MAX_FUEL = 0 -> "0.0".
+    imp = _make_undriven_dash(
+        {
+            "FLOAT_MAX_FUEL": (3, 0.0),
+            "FLOAT_MIN_BOOST": (3, 0.5),
+            "FLOAT_MAX_BOOST": (3, 2.0),
+            "LIST_SPEED_UNIT": (1, 0),
+            "LIST_EXTERNAL_TEMP_UNITS": (1, 0),
+        }
+    )
+    imp.apply_state()
+    assert imp.comp_state[imp.bound("METER_BOOST")][1] == 0.0
+    assert imp.text_override[imp.bound("TEXT_FUEL")] == "0.0"
+    assert imp.text_override[imp.bound("TEXT_EXT_TEMP")] == "72.0"
+    assert imp.text_override[imp.bound("TEXT_ODOMETER")] == "000750.0"
+    assert imp.text_override[imp.bound("TRIP")] == "000.0"

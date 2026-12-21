@@ -1143,6 +1143,76 @@ leave the other glyphs in their source positions. Guard both properties
 and the unit before emitting. The centred Audi #3 R18 TDI, Audi #2 R15
 without a redline and McLaren #59 without a usable viewport had no strips.
 
+### Undriven digital-dash readouts (#506, confirmed-static)
+
+Disassembly of `CDigitalGauge::CDigitalGauge`, `CDigitalGauge::Init` and
+`CDigitalGauge::Update` in both retail XEXes (`FM4 0x824ed214`, `0x824f494c..55b0`,
+`0x82369100..9ca8`; `FH1 0x8269fa90`, `0x826a60d8..68c0`, `0x826ae39c..e994`)
+plus the unit table (`FM4 0x829a36a8`, `FH1 0x82ca81a0`) and number formatter
+(`FM4 0x829a9c58`/`0x822d08e0`/`0x822cfd98`/`0x822cff20`, `FH1 0x82cadfe8`/`0x82cae140`)
+replaces the fitted placeholders in `dash_scene.Dash.apply_state`:
+
+- **Water temp, oil temp and oil pressure bars (`METER_WATER_TEMP` 24 scenes,
+  `METER_OIL_TEMP` 17, `METER_OIL_PRESSURE` 12):** Neither game simulates these
+  bars. `Init` sets each range to `[0.0, 1.0]` and writes `0.45 + (rand() / 32767) * 0.15`
+  once (`FM4 0x824f4e1c..4f44`, `FH1 0x826a63b4..64c8`), never updating them or
+  reading `WATER_TEMP_MIN/MAX` or `OIL_TEMP_MIN/MAX`. Using the exact expected value
+  `SIM_BAR_MIDPOINT = 0.525` also fixes 17/24 water-temp and 12/17 oil-temp Celsius
+  scenes (e.g. `LAM_Reventon_08` `50..130 °C`) that the old `190 °F` placeholder
+  pegged to 100% overheat.
+- **Water temp, oil temp and oil pressure text (`TEXT_WATER_TEMP` 17,
+  `TEXT_OIL_TEMP` 9, `TEXT_OIL_PRESSURE` 5):** All three contract strings are
+  absent from both FM4 and FH1 XEXes. `CDigitalGauge` never binds or writes them,
+  so leaving their `.fbf` text untouched matches Forza and restores the authored
+  values (e.g. `LAM_SestoElemento_11` `'83.5'` / `'90.5'`, `NIS_GTR_12` `'90.0'`,
+  `MAS_MC12Corsa_08` `'90'` / `'5'`, `AST_V12Zagato_12` `'129.5'`).
+- **Fuel (`METER_FUEL` 81, `TEXT_FUEL` 34):** Spawn fuel fraction is `1.0`
+  (`FuelLoad=1.0`, `TuneGasTankFillMax=1.0`, #504). `TEXT_FUEL` multiplies the
+  fuel fraction by contract float `FLOAT_MAX_FUEL` (non-zero on 33/34 scenes:
+  `10..99.9`; `0.0` on `MER_35_SLSAMG_11`) and formats to 1 decimal
+  (`FM4 0x824f5268`/`0x8236937c`, `FH1 0x826a671c`/`0x826ae420`), e.g. `"15.0"`
+  on `FER_599XX_10` instead of `"75"`.
+- **External temperature (`TEXT_EXT_TEMP` 134):** `CDigitalGauge` reads the track's
+  `EnvironmentTimeOfDay.Temperature` (`Id=0` = `72 °F` in both `fm4_gamedb.slt`
+  and `fh1_gamedb.slt`, fallback `65 + rand*10 °F` at `FM4 0x824ed2e8..d348`,
+  `FH1 0x8269fb40..fb9c`), converts via `LIST_EXTERNAL_TEMP_UNITS` (`0` = °F
+  unit `0x2b`, `1` = °C unit `0x2d` `(T - 32) * 5/9` at `FM4 0x829a3670`) and
+  formats to 1 decimal (`FM4 0x824f5564`): `"72.0"` °F (285 scenes) or `"22.2"` °C
+  (105 scenes, fixing °C dashboards like `LOT_EvoraS_11` that previously showed `"72"`).
+- **Odometer and tripmeter (`TEXT_ODOMETER` 232, `TRIP` 160):** Ctor sets default
+  odometer to `Uniform(0, 2414016.0)` m (`0..1500 mi`; expected value
+  `DEFAULT_ODOMETER_M = 1207008.0` m, `FM4 0x824ed2b8..d2e4`, `FH1 0x8269fb14..fb3c`)
+  and trip starts at `0.0` m. `LIST_SPEED_UNIT` selects miles (`0x0f`, `0.0006213711`)
+  or km (`0x0c`, `0.001`); the formatter zero-pads odometer to 6 integer digits + 1
+  decimal (`"000750.0"` mi / `"001207.0"` km) and trip to 3 integer digits + 1
+  decimal (`"000.0"`) (`FM4 0x824f53f8..548c`, `FH1 0x826a6844..68c0`).
+- **G-acceleration (`METER_G_ACCEL_X` 3, `METER_G_ACCEL_Y` 3, `TEXT_G_ACCEL` 6):**
+  `Init` maps `[-2, 2]` g (X) and `[2, -2]` g (Y) onto `[0, 1]` (`0.5` at rest) and
+  formats `TEXT_G_ACCEL` to 2 decimals (`"0.00"`; `FM4 0x824f4b38..4b94`, `0x824f5210`).
+- **Boost (`METER_BOOST` 12, `TEXT_BOOST` 21):** `Init` binds `FLOAT_MIN_BOOST`,
+  `FLOAT_MAX_BOOST` and `LIST_BOOST_UNIT` (`0` = bar `0x25`, `1` = psi `0x24`),
+  with pressure formatter default 1 decimal (`FM4 0x829a3f40`). At `0.0` gauge boost
+  (NA / atmospheric), `METER_BOOST` clamps `(0 - lo) / (hi - lo)` onto `[0, 1]` and
+  `TEXT_BOOST` displays `"0.0"` (`FM4 0x823693b8..9538`, `FH1 0x826ae448..e5b4`).
+- **Still fitted:** `TEXT_CLOCK` (`"12:00"`, 125 scenes: FM4 reads `GetLocalTime`
+  `0x8238d700`, FH1 reads in-game time of day `0x825c6ac8`; DSF has no live clock
+  input) and standalone `apply_state` race-session defaults (`TEXT_CURRENT_LAP`,
+  `TEXT_MAX_LAPS`, `PLACE`, `PLACE_OF`, `TEXT_*_LAP_TIME`, which `digital_dash.py`
+  blanks via `BLANK_TEXT`).
+
+**415-scene survey & confirmed-runtime (`vm1-20261221-111258` before vs
+`vm1-20261221-111606` after, `-HoldMph '40,100'`):** 302/415 cached scenes
+changed rest state (300/415 changed rendered pixels; 17 water-temp and 11
+oil-temp overheat bars un-pegged to 52.5%; 74 Celsius `TEXT_EXT_TEMP` scenes
+fixed `72 -> 22.2`; mean display luma `10.30 -> 10.38`). Offline `render_compare diff`
+(`out/rc/digital-dash-506`) across `LAM_SestoElemento_11`, `HON_S2000_03`,
+`FER_599XX_10`, `LOT_EVORAS_11`, `LAM_Reventon_08` and non-digital control
+`BMW_M3E30_91` confirmed 5 changed (0 non-display regions drawn differently) and
+1 unchanged. Both headless VM runs finished with 0 crashes, verifying restored
+`90.5`/`83.5` on `LAM_SestoElemento_11`, `FUEL 15.0` on `FER_599XX_10`,
+`22.2` °C + `000750.0` on `LOT_EVORAS_11`, and centred `0.00 G` + normal
+water/oil temp bars on `LAM_Reventon_08` alongside live speed, gear and RPM.
+
 ### Live Anark display tracks (#506, confirmed-static)
 
 The private Volt material retains GPCH 157 for depth. Both 157 and the
@@ -2353,8 +2423,8 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `geometry.PARK_MID` | fuel/oil/water/temp/volt at `mid`, others at `min` | derived (#504) | replaced by `eval_gauge_ticks` + `parked_gauge_param` + `parked_needle` from FM4/FH1 XEX (`GasTankSize`, `FuelLoad=1.0`, idle intake `3.675 - 14.7 = -11.025 psi`, `GetMaxBoost`, `0 HP`, `MaxRotation × param`) | #504 |
 | `POD_LIFT` (4 mm), `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_BACK_EXTEND` (5 mm), `POD_MAX_RANGE` (1.1 m), `POD_BELOW_EYE` (-0.05), `POD_COWL_SUPPORT` (0.5), `POD_COWL_BASE_FRAC` (0.25), Enhanced 4:3 (`52.5°`/`60°` hFOV) | | design (TODO) | pure design parameters not determined by DSF/Forza data, plus Enhanced 4:3 narrowed-FOV viewport crossings; projection (`DSF_HFOV_DEG` 70°, `DSF_ASPECT` 16:9, active `DSF_NEAR_CLIP` 0.1604 m), `HUD_RECTS` (`SDFF[0]` `SDF4`, incl. `~ HINT`), 3D IK arms (`cockpit/arms.py`, `POD_WHEEL_CLEAR` 0.0506 m), planar size-to-distance scaling, open-cockpit detection, and axial `far` bound derived (#505) | #505 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
-| Dash-scene undriven readouts (`dash_scene.apply_state`): fuel 75%, water 190 (ranges 100–260 / 100–300), oil = water + 10, oil press 0.5; texts `"1234"`, `"56.7"`, `"12:00"`, `"50"`, `"200"`, `"72"`, `"0.0"` | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); blanking (#513) looked worse; 308/415 scenes bind >=1 | #506 |
-| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 113 `METER_TACH` scenes mix 350+ continuous rotating/sliding/scaling/UV-scroll mask tracks and 283 diffuse ramps occluded by static overlays; sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, and `NEEDLE_ASPECT` derived (`digital_gauge` colour transfer still open) | #506 |
+| Dash-scene clock & standalone race counters (`dash_scene.apply_state`): `TEXT_CLOCK` `"12:00"`, lap/place/lap-time defaults (blanked in DSF via `BLANK_TEXT`) | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); fuel, water/oil/oil-pressure bars & texts, external temp (°F/°C), odometer/trip (mi/km), G-accel and boost are now derived from FM4/FH1 XEX (`Undriven digital-dash readouts` above) | #506 |
+| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS` scenes use transforms, masks or nested flashing sub-components not yet covered by `dash_tracks`; `_shown_box` now serves legacy `edge_pieces()` only (digit/gear cells clip via exact triangle partition); sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT` and undriven readouts derived (`digital_gauge` EDRAM blend/resolve tracked in #813) | #506 |
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards; `CULL_OFFSETS` / `HEAD_OFFSETS` derived from `Driver.exe` 1.04 cockpit head sway + speed pullback (`0x005b84c2..0x005b8b06`), and per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped from the un-culled LOD-5 shell so coarse shell headlights do not poke through exterior LOD-1 headlights when kind 1 renders inside kind 2 (#507) | #507 |
@@ -2441,6 +2511,12 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `(top >> 3) & 7` (`FM4 0x82aa6df4..0x82aa6e1c`, `FH1 0x82f2683c..0x82f26864`), Xenos `vfont` `abs(x)` + `sign(x)`
   curves (`FM4 0x82216220`/`0x82215f00`/`0x822166c8`), `VFont` header metrics
   `header[0]/[1]/[9]/[10]/[12]` (`FM4 0x820058dc`/`0x8234c890`/`0x823555bc`),
+  undriven digital-dash readouts (`SIM_BAR_MIDPOINT = 0.525`, `fuel = 1.0` ×
+  `FLOAT_MAX_FUEL`, `DEFAULT_EXT_TEMP_F = 72.0` + `LIST_EXTERNAL_TEMP_UNITS`,
+  `DEFAULT_ODOMETER_M = 1207008.0` + `LIST_SPEED_UNIT` `000750.0`/`001207.0` &
+  trip `000.0`, `G_ACCEL_REST = 0.5`/`0.00`, `METER_BOOST`/`TEXT_BOOST` at 0.0,
+  unwritten `TEXT_WATER_TEMP`/`TEXT_OIL_TEMP`/`TEXT_OIL_PRESSURE`; FM4/FH1
+  `CDigitalGauge`),
   needle swatch
   `(252, 45, 8)`, unscaled Forza wheel size, `DEFAULT_EYE_OFFSET`
   `(0, 0.21, -0.51)` (`CameraSettings.ini`), all-7-zero override fallback
