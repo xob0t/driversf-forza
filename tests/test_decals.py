@@ -49,6 +49,61 @@ class DecalTests(unittest.TestCase):
         masks = decals.paint_mask(np.concatenate((uv, uv + [0.125, 0], uv - 1)), summed)
         np.testing.assert_equal(masks, [True, False, True])
 
+    def test_paint_mask_excludes_aabb_false_positive_and_keeps_edge_bilinear(self):
+        alpha = np.zeros((32, 32), int)
+        # Single nonzero texel at (24, 6), centre (24.5, 6.5): well inside the
+        # AABB of the diagonal triangle below, but far from the triangle itself.
+        alpha[6, 24] = 1
+        summed = np.pad(alpha, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        # Triangle along the bottom-left corner: (4, 4), (4, 28), (28, 28)
+        tri_miss = np.array([[[4 / 32, 4 / 32], [4 / 32, 28 / 32], [28 / 32, 28 / 32]]])
+        # Move the diagonal hypotenuse to pass within 0.5 texels of (24.5, 6.5):
+        # edge from (4, 4) to (28, 8) passes through (24.5, 7.417) -> |dy| = 0.917 < 1.0.
+        tri_edge = np.array([[[4 / 32, 4 / 32], [4 / 32, 28 / 32], [28 / 32, 8 / 32]]])
+        masks = decals.paint_mask(np.concatenate((tri_miss, tri_edge)), summed)
+        np.testing.assert_equal(masks, [False, True])
+
+    def test_wrapped_layout_packs_seam_straddling_and_tile_shifted_uvs(self):
+        image = np.zeros((128, 128, 4), np.uint8)
+        image[32:64, 120:128] = [40, 80, 120, 200]
+        image[32:64, 0:16] = [40, 80, 120, 210]
+        native = dds.dds_file(image.tobytes(), 128, 128)
+        # One triangle straddles u = 0 (like caliper UVs at -0.0001..0.08),
+        # another sits shifted by +2 tiles in v.
+        uv = np.array(
+            [
+                [[-0.01, 0.25], [0.08, 0.25], [0.08, 0.45]],
+                [[0.02, 2.25], [0.08, 2.25], [0.08, 2.45]],
+            ]
+        )
+        route = decals.Route("caliper", uv.copy(), np.ones(2, bool))
+        with mock.patch.object(decals.xds, "untile", return_value=(native[128 : 128 + 128**2], 128, 128, b"DXT5")):
+            data = decals.pack(mock.Mock(), image, [route])
+        h, w = struct.unpack_from("<II", data, 12)
+        self.assertLess(w * h, 128**2)
+        # Both triangles keep exact 1:1 UV derivatives and distinct vertex-key offsets.
+        np.testing.assert_allclose(np.diff(route.uv, axis=1) * (w, h), np.diff(uv, axis=1) * 128)
+        self.assertIsNotNone(route.regions)
+        self.assertFalse(np.array_equal(route.regions[0], route.regions[1]))
+        # Alpha block copied across the wrap seam preserves byte 200 at x = -4 % 128 = 124.
+        u_neg, v_neg = route.uv[0, 0] * (w, h)
+        blk = 128 + int(v_neg) // 4 * w * 4 + int(u_neg) // 4 * 16
+        self.assertEqual(data[blk], 200)
+        # A triangle spanning >= 1 full period cannot be reduced.
+        wide = np.array([[[0.0, 0.1], [1.05, 0.1], [0.5, 0.2]]])
+        self.assertIsNone(decals._layout(wide, 128, 128))
+
+    def test_layout_splits_strip_exceeding_target_dimension(self):
+        # Two orthogonal strips of small triangles: one horizontal > 64 wide,
+        # one vertical > 64 tall. Together their area fits in 64x128 once the
+        # horizontal strip splits along X.
+        horiz = np.array([[[i * 0.1, 0.05], [(i + 1) * 0.1, 0.05], [i * 0.1 + 0.05, 0.12]] for i in range(6)])
+        vert = np.array([[[0.8, 0.1 + i * 0.1], [0.85, 0.1 + i * 0.1], [0.8, 0.1 + (i + 1) * 0.1]] for i in range(6)])
+        uv = np.concatenate((horiz, vert))
+        lay = decals._layout(uv, 128, 128)
+        self.assertIsNotNone(lay)
+        self.assertLess(lay[0] * lay[1], 128 * 128)
+
     def test_transparent_body_only_returns_to_vanilla_at_identity_scale(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

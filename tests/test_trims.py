@@ -282,3 +282,82 @@ class TrimTests(unittest.TestCase):
         self.assertFalse(check(full))
         self.assertEqual(textures[0].payload, blobs[0])
         self.assertEqual(report["mips_skipped"], {"undercarriage.xds": 1})
+
+    def test_triangle_level_coarse_split_and_overhead_gate(self):
+        from dsfforza.convert import dsf_materials as dm
+
+        # Mixed far-LOD subsection: 1 triangle fits in the near frame footprint,
+        # 1 triangle spans > 1 tile. Only the outlier triangle routes to .coarse.
+        near_tri = np.array([[[0.25, 0.25], [0.25, 0.375], [0.375, 0.375]]])
+        wrap_tri = near_tri * 16 - 3
+        mixed_uv = np.concatenate((near_tri, wrap_tri))
+        r_near = decals.Route("frame", near_tri.copy(), np.ones(1, bool), lod=1)
+        r_mix = decals.Route("frame", mixed_uv.copy(), np.ones(2, bool), lod=3)
+        image = np.full((128, 128, 4), 127, np.uint8)
+        data = dds.dds_file(image.tobytes(), 128, 128)
+        result = decals.Plan(
+            routes={1: r_near, 2: r_mix},
+            materials={"frame": ("nodamage", trims.Surface(-1.0, *[(0.0,) * 4] * 4, 0.0, 1.0))},
+        )
+        with (
+            mock.patch.object(fm, "texture_path", return_value=mock.Mock()),
+            mock.patch.object(xds, "untile", return_value=(data[128 : 128 + 128**2], 128, 128, b"DXT5")),
+        ):
+            decals._pack_body(result, Path(), image, [r_near, r_mix])
+        self.assertEqual(r_mix.name, "frame")
+        self.assertIsNotNone(r_mix.coarse)
+        np.testing.assert_array_equal(r_mix.coarse, [False, True])
+        np.testing.assert_array_equal(r_mix.uv[0], r_near.uv[0])
+        np.testing.assert_equal(r_mix.uv[1], wrap_tri[0])
+        self.assertEqual(result.report()["triangles"], {"frame": 2, "frame.coarse": 1})
+        # for_lods activates both frame and frame.coarse at LOD 3, only frame at LOD 1.
+        _, mats_ext = result.for_lods({1})
+        _, mats_full = result.for_lods({3})
+        self.assertEqual([name for _, name, _, _ in mats_ext], ["frame"])
+        self.assertEqual([name for _, name, _, _ in mats_full], ["frame", "frame.coarse"])
+        # Binding.sub_tri_materials splits the mixed subsection without slicing geometry.
+        sub = SimpleNamespace()
+        installed = dm.Installed(
+            {decals.PREFIX + "frame": b"N" * 8, decals.PREFIX + "frame.coarse": b"C" * 8}, b"T" * 8, {}
+        )
+        binding = dm.Binding(SimpleNamespace(), installed, decals={id(sub): r_mix})
+        routed = binding.sub_tri_materials(None, sub, b"N" * 8, None)
+        self.assertEqual(list(routed.keys()), [b"N" * 8, b"C" * 8])
+        np.testing.assert_array_equal(routed[b"N" * 8], [0])
+        np.testing.assert_array_equal(routed[b"C" * 8], [1])
+        # sub_uv_fn preserves region vertex-key tags for detachable panels.
+        uv_fn = binding.sub_uv_fn(None, sub)
+        self.assertEqual(uv_fn(0, None)[1], tuple(r_mix.regions[0].tolist()))
+
+        # Overhead gate: tiny split (16x16 + 16x16 vs 16x32) cannot free a 4 KiB
+        # spool read sector after overhead, so it stays unified.
+        tiny1 = np.array([[[0.05, 0.05], [0.05, 0.08], [0.08, 0.08]]])
+        tiny2 = np.array([[[0.25, 0.05], [0.25, 0.08], [0.28, 0.08]]])
+        t1 = decals.Route("misc", tiny1.copy(), np.ones(1, bool), lod=1)
+        t2 = decals.Route("misc", tiny2.copy(), np.ones(1, bool), lod=3)
+        maps = list(decals._trim_maps([t1, t2], 128, 128, opaque=True))
+        self.assertEqual([s for s, _, _ in maps], [""])
+
+    def test_restore_mips_prioritizes_primary_artwork_over_secondary(self):
+        # Primary nodamage (64x64 DXT5) vs two smaller secondary tiles (32x32 DXT1).
+        # Spare budget fits nodamage's top mip only if the smaller secondaries do
+        # not reclaim it first.
+        nodamage = dds.dds_file(bytes(64 * 64 * 4), 64, 64, fourcc=b"DXT5")
+        tile_a = dds.dds_file(bytes(32 * 32 * 4), 32, 32, fourcc=b"DXT1")
+        tile_b = dds.dds_file(bytes(32 * 32 * 4), 32, 32, fourcc=b"DXT1")
+        nd_drop = decals._next_mip(nodamage)
+        a_min = decals._next_mip(decals._next_mip(decals._next_mip(tile_a)))
+        b_min = decals._next_mip(decals._next_mip(decals._next_mip(tile_b)))
+        names = ["nodamage", "bumper_frame.xds", "trim_misc.coarse"]
+        textures = [_leaf("DXTC", p) for p in (nd_drop, a_min, b_min)]
+        stacks = {
+            "nodamage": [nodamage],
+            "bumper_frame.xds": [tile_a],
+            "trim_misc.coarse": [tile_b],
+        }
+        limit = len(nodamage) + len(a_min) + len(b_min)
+        tex_map = dict(zip(names, textures))
+        decals._restore_mips(tex_map, stacks, lambda: sum(len(t.payload) for t in textures) > limit)
+        self.assertEqual(textures[0].payload, nodamage)
+        self.assertEqual(textures[1].payload, a_min)
+        self.assertEqual(textures[2].payload, b_min)
