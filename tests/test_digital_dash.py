@@ -990,3 +990,203 @@ def test_coplanar_partition_drops_redundant_subsheet_overlay():
     dd._emit_partitioned_quads(plan, [p], [], [], rows, 20, lambda x, y: (x / 1280.0, y / 720.0))
     zs = {round(pt[2], 4) for q in plan.quads for pt in q.corners}
     assert zs == {-0.7}
+
+
+def _make_gear_dash(
+    *,
+    min_gear: int = -1,
+    max_gear: int = 6,
+    dur: int = 700,
+    pb_exists: bool = True,
+    grpm_exists: bool = False,
+    behaviour: str = "PROGRESS_BAR",
+):
+    dash = object.__new__(ds.Dash)
+    dash.E = [
+        anark.Elem(0, 0, 0, -1, 0, 0, 0, 0, 0, []),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0, 0, 0, []),
+    ]
+    dash.S = ["parent.GAUGE_GEAR"]
+    dash.objs = {1: anark.Obj(7, 1, "GAUGE_GEAR", 0, {})}
+    dash.nodes = {}
+    dash.children = {0: [1]}
+    if behaviour == "GEARED_RPM_PROGRESS_BAR":
+        dash.slides = {
+            1: [{"name": "Master", "dur": 0}]
+            + [{"name": s, "dur": 1000} for s in ("R", "N", "1", "2", "3", "4", "5", "6")]
+        }
+    else:
+        dash.slides = {1: [{"name": "Master", "dur": 0}, {"name": "PROGRESS", "dur": dur}]}
+    dash.contract = {
+        ds.F["METER_GEAR"]: (0xA8, (0).to_bytes(4, "big")),
+        ds.F["CONTROL_GEARED_RPM_PROGRESS_BAR"]: (0xA8, (0).to_bytes(4, "big")),
+        ds.F["LONG_MIN_GEAR"]: (0x08, min_gear.to_bytes(4, "big", signed=True)),
+        ds.F["LONG_MAX_GEAR"]: (0x08, max_gear.to_bytes(4, "big", signed=True)),
+        ds.F["BOOLEAN_PROGRESS_BAR_GEAR_EXISTS"]: (0x20, int(pb_exists).to_bytes(4, "big")),
+        ds.F["BOOLEAN_ANALOG_GEARED_RPM_TACH_EXISTS"]: (0x20, int(grpm_exists).to_bytes(4, "big")),
+        ds.F["TACH_MAX"]: (0x08, (8000).to_bytes(4, "big")),
+    }
+    dash.behaviours = {1: behaviour}
+    dash.comp_state = {1: (1, 0.0)}
+    dash.text_override = {}
+    dash.log = []
+    return dash
+
+
+def test_meter_gear_min_max_range_and_rounding():
+    # Confirmed-static FH1 0x826ade64..0x826adf28 / 0x82807be0 / 0x82e74c20
+    # and FM4 0x82368d78..0x82368e30 / 0x822a6d80 / 0x82383420.
+    dash = _make_gear_dash(min_gear=-1, max_gear=6, dur=700)
+    for g, expected_ms in [("R", 0.0), ("N", 100.0), ("1", 200.0), ("3", 400.0), ("6", 700.0), ("7", 700.0)]:
+        dash.apply_state(gear=g)
+        assert dash.comp_state[1] == (1, expected_ms), (g, dash.comp_state[1])
+
+    # Automatic R/N/D indicator (min=-1, max=1, dur=200): forward gears clamp to 1 -> 200 ms.
+    rnd = _make_gear_dash(min_gear=-1, max_gear=1, dur=200)
+    for g, expected_ms in [("R", 0.0), ("N", 100.0), ("1", 200.0), ("4", 200.0)]:
+        rnd.apply_state(gear=g)
+        assert rnd.comp_state[1] == (1, expected_ms)
+
+    # 1..6 rollover (min=1, max=6, dur=500): R and N clamp to 1 -> 0 ms.
+    fwd = _make_gear_dash(min_gear=1, max_gear=6, dur=500)
+    for g, expected_ms in [("R", 0.0), ("N", 0.0), ("1", 0.0), ("3", 200.0), ("6", 500.0)]:
+        fwd.apply_state(gear=g)
+        assert fwd.comp_state[1] == (1, expected_ms)
+
+    # Non-multiple duration rounds half-up via int(dur * frac + 0.5) (SetProgress).
+    bmw = _make_gear_dash(min_gear=-1, max_gear=6, dur=639)
+    bmw.apply_state(gear="3")
+    assert bmw.comp_state[1] == (1, 365.0)
+
+    # Reventon GEARED_RPM_PROGRESS_BAR: BOOLEAN_PROGRESS_BAR_GEAR_EXISTS=False,
+    # BOOLEAN_ANALOG_GEARED_RPM_TACH_EXISTS=True selects slide R/N/1..6 and scrubs RPM.
+    rev = _make_gear_dash(pb_exists=False, grpm_exists=True, behaviour="GEARED_RPM_PROGRESS_BAR")
+    rev.apply_state(rpm=4000.0, gear="3")
+    assert rev.comp_state[1] == (5, 500.0)  # slides[5] == "3", 4000/8000 = 0.5 -> 500 ms
+    rev.apply_state(rpm=2000.0, gear="R")
+    assert rev.comp_state[1] == (1, 250.0)
+
+
+def test_meter_gear_boxes_and_pack_budget():
+    mask = np.zeros((100, 300), bool)
+    mask[10:30, 20:50] = True
+    mask[10:30, 200:230] = True
+    boxes = dd._meter_gear_boxes(mask)
+    assert boxes == [(20, 50, 10, 30), (200, 230, 10, 30)]
+
+    # Wide region at 512x512 must shrink to fit without starving MIN_ARTWORK.
+    wide_cells = [np.full((40, 400, 3), i * 30, np.uint8) for i in range(7)]
+    mg_cols, x_left = dd._pack_meter_gear([((0, 400, 0, 40), wide_cells)], 400, 512)
+    assert len(mg_cols) == 1
+    assert x_left >= dd.MIN_ARTWORK
+    cx, cw, th, _, _ = mg_cols[0]
+    assert (
+        cx == x_left and cw <= (400 - dd.MIN_ARTWORK) // 2 + 4 and th <= int(dd.GEAR_PITCH * 512) - 2 * dd.CELL_MARGIN
+    )
+
+
+class _FakeMeterGearDash:
+    def __init__(self):
+        self.behaviours = {1: "PROGRESS_BAR"}
+        self.E = [
+            anark.Elem(0, 0, 0, -1, 0, 0, 0, 0, 0, []),
+            anark.Elem(1, 0, 0, 0, 1, 7, 0, 0, 0, []),
+            anark.Elem(2, 0, 0, 1, 2, 1, 0, 0, 0, []),
+        ]
+        self.children = {0: [1], 1: [2]}
+        self.slides = {1: [{"name": "Master", "dur": 0}, {"name": "PROGRESS", "dur": 700}]}
+        self.fbf = {"objects": []}
+        self.text_override: dict = {}
+        self.quad_cache = None
+        self.gear = 1
+
+    def field(self, _key):
+        return None
+
+    def flag(self, key, *, default=False):
+        return True if key == "BOOLEAN_PROGRESS_BAR_GEAR_EXISTS" else default
+
+    def gear_range(self):
+        return (-1, 6)
+
+    def number(self, key):
+        return 9000.0 if key == "TACH_MAX" else 0.0
+
+    def bound(self, key):
+        return 1 if key == "METER_GEAR" else None
+
+    def text(self, _key, _value):
+        pass
+
+    def apply_state(self, _mph=0.0, _rpm=0.0, gear="N", **_kw):
+        g = ds.parse_gear(gear)
+        self.gear = 1 if g is None else max(-1, min(6, g))
+
+    def _apply_gear(self, gear, _rpm, _tmax):
+        g = ds.parse_gear(gear)
+        self.gear = 1 if g is None else max(-1, min(6, g))
+
+    def drawables(self):
+        return []
+
+
+def test_meter_gear_live_strip_roundtrip():
+    # End-to-end build_plan + preview check on a synthetic PROGRESS_BAR gear gauge:
+    # each of the 7 DSF gear values (0=R, 1..6) must display its own authored colour.
+    from unittest import mock
+
+    from PIL import Image
+
+    colours = {
+        -1: (255, 40, 40),
+        1: (40, 255, 40),
+        2: (40, 120, 255),
+        3: (255, 255, 40),
+        4: (255, 40, 255),
+        5: (40, 255, 255),
+        6: (255, 140, 40),
+    }
+
+    def fake_render(dash, width=1280, keep=None, _only=None, *, alpha=False, _ss=2, view=None):
+        vx0, vx1, vy0, vy1 = view or (0, dd.RT_W, 0, dd.RT_H)
+        sc = width / dd.RT_W
+        w, h = int(round((vx1 - vx0) * sc)), int(round((vy1 - vy0) * sc))
+        arr = np.zeros((h, w, 4 if alpha else 3), np.uint8)
+        if not alpha:
+            arr[..., :3] = (20, 20, 20)
+        if keep is None or keep(2):
+            gx0, gx1 = max(0, int(round((140 - vx0) * sc))), min(w, int(round((190 - vx0) * sc)))
+            gy0, gy1 = max(0, int(round((130 - vy0) * sc))), min(h, int(round((180 - vy0) * sc)))
+            if gx1 > gx0 and gy1 > gy0:
+                arr[gy0:gy1, gx0:gx1, :3] = colours[dash.gear]
+                if alpha:
+                    arr[gy0:gy1, gx0:gx1, 3] = 255
+        return Image.fromarray(arr, "RGBA" if alpha else "RGB")
+
+    def fake_iter_diffs(_dash, _frames, _width=1280, view=None):
+        vx0, vx1, vy0, vy1 = view or (0, dd.RT_W, 0, dd.RT_H)
+        yield 0, np.full((vy1 - vy0, vx1 - vx0, 3), 20, np.uint8)
+
+    t = (100 / 1280, 200 / 1280, 100 / 720, 150 / 720)
+    uv = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+    pts4 = [(0.0, 0.0, -0.7), (0.2, 0.0, -0.7), (0.2, 0.15, -0.7), (0.0, 0.15, -0.7)]
+    tris = [(0, 1, 2), (0, 2, 3)]
+    patch = dd.DisplayPatch(
+        "interior",
+        0,
+        t,
+        [[pts4[i] for i in tr] for tr in tris],
+        [[uv[i] for i in tr] for tr in tris],
+        (0.0, 0.0, 1.0),
+    )
+
+    with mock.patch.object(ds, "render", fake_render), mock.patch.object(ds, "iter_frame_diffs_rgb", fake_iter_diffs):
+        plan = dd.build_plan(_FakeMeterGearDash(), [patch], 9000.0, hd_dash=True)
+    assert plan is not None
+    assert plan.report["gear"] == 1
+    assert plan.report["meter_gear"] == 1
+    for dsf_gear, forza_gear in [(0, -1), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)]:
+        im = np.asarray(dd.preview(plan, 62, 5400, dsf_gear, 9000, label=False))
+        rgb = tuple(int(c) for c in im[55, 65])
+        exp = colours[forza_gear]
+        assert max(abs(a - b) for a, b in zip(rgb, exp, strict=True)) <= 4, (dsf_gear, rgb, exp)

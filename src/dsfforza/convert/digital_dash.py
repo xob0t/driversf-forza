@@ -2341,6 +2341,161 @@ def _emit_partitioned_quads(
                 plan.quads.append(q)
 
 
+def _meter_gear_boxes(mask: np.ndarray, cell: int = 8) -> list[tuple[int, int, int, int]]:
+    """Disjoint tight bounding boxes of changed pixels in a gear-picture mask,
+    merging pixels within `cell` RT pixels into one indicator region."""
+    h, w = mask.shape
+    gh, gw = (h + cell - 1) // cell, (w + cell - 1) // cell
+    grid = np.zeros((gh, gw), bool)
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return []
+    grid[ys // cell, xs // cell] = True
+    seen = np.zeros_like(grid)
+    boxes = []
+    for r in range(gh):
+        for c in range(gw):
+            if not grid[r, c] or seen[r, c]:
+                continue
+            stack = [(r, c)]
+            seen[r, c] = True
+            r0 = r1 = r
+            c0 = c1 = c
+            while stack:
+                cr, cc = stack.pop()
+                r0, r1 = min(r0, cr), max(r1, cr)
+                c0, c1 = min(c0, cc), max(c1, cc)
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < gh and 0 <= nc < gw and grid[nr, nc] and not seen[nr, nc]:
+                            seen[nr, nc] = True
+                            stack.append((nr, nc))
+            sub = mask[r0 * cell : (r1 + 1) * cell, c0 * cell : (c1 + 1) * cell]
+            sy, sx = np.nonzero(sub)
+            boxes.append(
+                (
+                    c0 * cell + int(sx.min()),
+                    c0 * cell + int(sx.max()) + 1,
+                    r0 * cell + int(sy.min()),
+                    r0 * cell + int(sy.max()) + 1,
+                )
+            )
+    return boxes
+
+
+def _meter_gear_strips(dash, view, shown: np.ndarray, keep_static, tach_max: float) -> list:
+    """Render live 7-cell gear strips (GEAR_CHARS = R, 1..6) for PROGRESS_BAR
+    CONTROL_PROGRESS_BAR_GEAR gauges (FH1 0x826ade64..0x826adf28, FM4
+    0x82368d78..0x82368e30). Returns [(rect_scale, [7 RGB uint8 cell images])]."""
+    from dsfforza.convert import dash_scene as ds
+
+    mg = dash.bound("METER_GEAR")
+    if mg is None or dash.behaviours.get(mg) != "PROGRESS_BAR":
+        return []
+    if not dash.flag("BOOLEAN_PROGRESS_BAR_GEAR_EXISTS", default=True):
+        return []
+    sub = {i for i in _subtree(dash, mg) if keep_static(i)}
+    if not sub:
+        return []
+    lo, hi = dash.gear_range()
+    clamped = [max(lo, min(hi, ds.parse_gear(ch))) for ch in GEAR_CHARS]
+    uniq_gears = list(dict.fromkeys(clamped))
+    if len(uniq_gears) < 2:
+        return []
+    sub_renders: dict[int, np.ndarray] = {}
+    for gi in uniq_gears:
+        _rest_state(dash, tach_max)
+        dash._apply_gear(gi, 0.0, tach_max)
+        sub_renders[gi] = np.asarray(
+            ds.render(dash, RT_W, keep=lambda i, s=sub: i in s, alpha=True, view=view),
+            np.uint8,
+        )
+    stack = np.stack([sub_renders[gi] for gi in uniq_gears], axis=0)
+    diff = (stack != stack[0:1]).any(axis=(0, 3)) & shown
+    if not diff.any():
+        _rest_state(dash, tach_max)
+        return []
+    ux0, ux1, uy0, uy1 = view
+    vw, vh = ux1 - ux0, uy1 - uy0
+    strips = []
+    for rx0, rx1, ry0, ry1 in _meter_gear_boxes(diff):
+        bx0, bx1 = max(0, rx0 - 1), min(vw, rx1 + 1)
+        by0, by1 = max(0, ry0 - 1), min(vh, ry1 + 1)
+        sub_view = (ux0 + bx0, ux0 + bx1, uy0 + by0, uy0 + by1)
+        full_renders: dict[int, np.ndarray] = {}
+        for gi in uniq_gears:
+            _rest_state(dash, tach_max)
+            dash._apply_gear(gi, 0.0, tach_max)
+            full_renders[gi] = np.asarray(ds.render(dash, RT_W * SCALE, keep=keep_static, view=sub_view), np.uint8)
+        cells = [full_renders[gi] for gi in clamped]
+        strips.append(((bx0 * SCALE, bx1 * SCALE, by0 * SCALE, by1 * SCALE), cells))
+    _rest_state(dash, tach_max)
+    return strips
+
+
+def _pack_meter_gear(mg_strips: list, x: int, height: int) -> tuple[list, int]:
+    """Pack METER_GEAR region columns into the atlas right-to-left starting at `x`,
+    preserving each region's aspect ratio within one GEAR_PITCH band without starving
+    artwork width."""
+    if not mg_strips:
+        return [], x
+    pitch = int(GEAR_PITCH * height)
+    ch = pitch - 2 * CELL_MARGIN
+    budget = max(0, (x - MIN_ARTWORK) // 2)
+    sizes = []
+    for r, _ in mg_strips:
+        rw, rh = max(1, r[1] - r[0]), max(1, r[3] - r[2])
+        s = min(1.0, ch / rh)
+        tw = max(4, int(math.ceil(rw * s / 4.0)) * 4)
+        th = max(1, min(ch, int(round(rh * s))))
+        sizes.append((rw, rh, tw, th))
+    total_w = sum(tw + 2 * CELL_MARGIN for _, _, tw, _ in sizes)
+    if total_w > budget >= len(sizes) * (4 + 2 * CELL_MARGIN):
+        shrink = (budget - len(sizes) * 2 * CELL_MARGIN) / max(1, sum(tw for _, _, tw, _ in sizes))
+        sizes = [
+            (
+                rw,
+                rh,
+                max(4, int(math.floor(tw * shrink / 4.0)) * 4),
+                max(1, min(ch, int(round(th * shrink)))),
+            )
+            for rw, rh, tw, th in sizes
+        ]
+    elif total_w > budget:
+        return [], x
+    out = []
+    for (r, cells), (_, _, tw, th) in zip(mg_strips, sizes, strict=True):
+        cw = tw + 2 * CELL_MARGIN
+        if x - cw < MIN_ARTWORK:
+            break
+        x -= cw
+        out.append((x, cw, th, r, cells))
+    return out, x
+
+
+def _blit_meter_gear(plan: DigitalPlan, mg_cols: list, view: tuple, width: int, height: int, digs: list) -> None:
+    """Blit 7-cell METER_GEAR strips onto the atlas and append their RT rectangles to `digs`."""
+    from PIL import Image
+
+    ux0, _, uy0, _ = view
+    pitch = GEAR_PITCH * height
+    for cx, cw, th, r, cells in mg_cols:
+        tw = cw - 2 * CELL_MARGIN
+        for n, img in enumerate(cells):
+            tile = Image.fromarray(img).convert("RGBA").resize((tw, th), Image.LANCZOS)
+            y = int(round(n * pitch)) + CELL_MARGIN
+            plan.blit(cx + CELL_MARGIN, y, tile)
+            t = np.asarray(tile)
+            for m in range(CELL_MARGIN):
+                plan.blit(cx + CELL_MARGIN, y - 1 - m, Image.fromarray(t[:1]))
+                plan.blit(cx + CELL_MARGIN, y + th + m, Image.fromarray(t[-1:]))
+        u0, u1 = (cx + CELL_MARGIN) / width, (cx + cw - CELL_MARGIN) / width
+        v0, v1 = CELL_MARGIN / height, (CELL_MARGIN + th) / height
+        rr = (ux0 + r[0] / SCALE, ux0 + r[1] / SCALE, uy0 + r[2] / SCALE, uy0 + r[3] / SCALE)
+        digs.append((*rr, (u0, v0, u1, v1), GEAR))
+
+
 def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) -> DigitalPlan | None:
     """Build native needles, glyph strips and live opacity layers for a scene.
     Partition all of them against the display geometry in render-target space."""
@@ -2422,6 +2577,7 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
                 max(b[3] for b in boxes),
             )
             columns.append(("gear", _pack_cell_crops(raw_cells, cell), cell, [cell]))
+    mg_strips = _meter_gear_strips(dash, view, shown, keep_static, tach_max)
 
     # 3. What the rpm changes: per pixel up to two changes (white -> green -> orange on
     # the LFA's ring), the step each happens at and the colour it brings. A pixel that
@@ -2505,6 +2661,7 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
             if start == 0:
                 x -= w
             cols.append((kind, j, x, w, start))
+    mg_cols, x = _pack_meter_gear(mg_strips, x, H)
     # Bar columns: one per (rest, first, second colour, steps between the changes).
     signatures, sig_img = {}, None
     if lit.any() or edges:
@@ -2619,6 +2776,9 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
         slot = {"speed": digits, "tach": TACH_DIGITS, "gear": [GEAR]}[kind][j]
         rr = (ux0 + a / SCALE, ux0 + b / SCALE, uy0 + row0 / SCALE, uy0 + row1 / SCALE)
         digs.append((*rr, uvbox, slot))
+    _blit_meter_gear(plan, mg_cols, view, W, H, digs)
+    if mg_cols:
+        report["meter_gear"] = len(mg_cols)
 
     # Bar pieces: runs of cells along a row with one step and one column. A piece's v puts
     # its first change at its rpm (share of the redline), the column the later one the
