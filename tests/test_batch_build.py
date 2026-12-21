@@ -75,8 +75,11 @@ def test_resume_takes_a_car_built_the_same_way():
         # The options it was asked for count, not those of a fallback.
         _earlier(work, first, ok, port_options=[], requested_options=["--damage"])
         assert port_batch.resumed_report(first, work) == ok
+        # Different spool ID still resumes and marks new_id for merge (#635).
+        _earlier(work, first, {**ok, "spool_id": 1}, spool_id=1)
+        resumed = port_batch.resumed_report(first, work)
+        assert resumed == {**ok, "spool_id": 1, "new_id": 304}
         for changed in (
-            {"spool_id": 1},
             {"source": {"game": "FH1"}},
             {"dsf": "other.sp"},
             {"port_options": []},
@@ -98,7 +101,7 @@ def test_take_earlier_resumes_and_clears_the_rest():
         first, second = _jobs(_picks(), Path("v.sp"), [], Path("c"), ["--damage"], out)
         ok = {"media": "AAA_ONE_01", "ok": True}
         _earlier(work, first, ok)
-        _earlier(work, second, {"media": "BBB_TWO_02", "ok": True}, spool_id=1)  # another ID then
+        _earlier(work, second, {"media": "BBB_TWO_02", "ok": True}, port_options=[])  # different options then
         (work / "BBB_TWO_02.json.tmp").write_text("half", encoding="utf-8")
         assert port_batch.take_earlier([first, second], work, resume=True, reuse=None) == {"AAA_ONE_01": ok}
         assert sorted(p.name for p in work.iterdir()) == ["AAA_ONE_01.chnk", "AAA_ONE_01.job.json", "AAA_ONE_01.json"]

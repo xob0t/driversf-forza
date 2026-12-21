@@ -362,6 +362,15 @@ class PackBuilderVersionTest(unittest.TestCase):
         self.assertEqual(m2["source"]["builder"], "release v0.3.2")
         self.assertEqual(sp1, sp2)
 
+    def test_pack_uses_chunks_embedded_model_id_when_manifest_spool_id_differs(self):
+        """A car reused from the store at ID 42 whose chunk still holds ID 1 packs with
+        car.model_id == 1 (matching car.sp) and passes validation (#635)."""
+        self.dng["cars"][0]["spool_id"] = 42
+        (self.build / "dngvehicles.json").write_text(json.dumps(self.dng), encoding="utf-8")
+        m, sp = self.pack_once("reused-id", builder="release v0.3.2")
+        self.assertEqual(m["car"]["model_id"], 1)
+        self.assertEqual(dsfcar.car_sp_problems(sp, model_id=1, host=205), [])
+
     def test_reads_builder_from_build_folder_and_falls_back_to_current(self):
         # Default fallback to builder_version.current() when the build folder records none.
         with mock.patch.object(builder_version, "current", return_value="git aaaa1111"):

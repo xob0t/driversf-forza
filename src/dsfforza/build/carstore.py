@@ -1,8 +1,8 @@
 """The shared car store: converted cars kept in one folder all worktrees use, by the reuse
 rule (src/dsfforza/build/builder_version.py: the builder version, the media and options,
-the build ID and the car's own source), so a build anywhere on the PC at a commit someone
-already built takes those cars instead of converting them again (research/batch.md, "Car
-store").
+and the car's own source), so a build anywhere on the PC at a commit someone already built
+takes those cars under any model ID instead of converting them again (research/batch.md,
+"Car store").
 
     <store>/cars/<media>/<key>/      a car: work/<media>.chnk, .json, .job.json, .log
                                      (and .first-try.*), sound/<media>/, meta.json
@@ -46,7 +46,7 @@ from dsfforza.build import _fs, builder_version
 STORE_ENV = "DSFFORZA_STORE"
 CAP_ENV = "DSFFORZA_STORE_GB"
 DEFAULT_CAP_GB = 25  # a full build's cars are about 4.4 GiB (721 cars, 2026-11-04): five or so builds
-FORMAT = 2  # 2: keyed by the builder version (#634); format-1 entries (fingerprints) are not read
+FORMAT = 3  # 3: ID-neutral chunks, spool_id dropped from car_key (#635); older entries are not read
 WORK_FILES = ("chnk", "json", "job.json", "log", "first-try.json", "first-try.log")
 LINK_FROM = 1 << 20  # files from 1 MiB are hard-linked, smaller ones copied
 _UNSET = object()

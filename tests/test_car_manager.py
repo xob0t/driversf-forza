@@ -37,13 +37,17 @@ def _vehc_with_uids(
     *,
     resources: dict[str, list[bytes]] | None = None,
     parts: list[bytes] | None = None,
+    sbak: bytes | None = None,
 ) -> object:
-    """Synthetic VEHC with optional DRSP resource UIDs and MODL part UIDs."""
+    """Synthetic VEHC with optional DRSP resource UIDs, MODL part UIDs, and SBAK bank."""
     nonr_kids = [leaf("MODL", _modl_bytes(parts or []))]
     if car is not None:
+        vsrt_kids = [leaf("VSVH", struct.pack("<I12x", car))]
+        if sbak is not None:
+            vsrt_kids.append(leaf("SBAK", sbak))
         nonr_kids.extend(
             [
-                node("VSRT", [leaf("VSVH", struct.pack("<I12x", car))], align=4),
+                node("VSRT", vsrt_kids, align=4),
                 leaf("VO3D", struct.pack("<I4sII", car, b"VO3D", 1, 0)),
                 leaf("UPVH", struct.pack("<20sI8x", b"UPVH", car)),
                 node("SPSR", [leaf("SPID", struct.pack("<I12x", car))], align=4),
@@ -71,10 +75,11 @@ def _car_sp_with_uids(
     v1_parts: list[bytes] | None = None,
     v2_resources: dict[str, list[bytes]] | None = None,
     v2_parts: list[bytes] | None = None,
+    sbak: bytes | None = None,
 ) -> bytes:
     records = b"".join(VSCT_RECORD.pack(host, 1, 2, 3, b"host", *range(6)) for _ in range(3))
     entries = [
-        _vehc_with_uids(car, resources=v0_resources, parts=v0_parts),
+        _vehc_with_uids(car, resources=v0_resources, parts=v0_parts, sbak=sbak),
         _vehc_with_uids(None, resources=v1_resources, parts=v1_parts),
         _vehc_with_uids(None, resources=v2_resources, parts=v2_parts),
         leaf("VSCT", records),
@@ -84,17 +89,32 @@ def _car_sp_with_uids(
     return path.read_bytes()
 
 
+def _synthetic_sbak(bank_id: int, event_id: int, *, name: str) -> bytes:
+    """Minimal valid Wwise v48 SBAK with one Event and STID bank name."""
+    from dsfforza.formats import wwise_bank as wb
+
+    bkhd = struct.pack("<IIII", wb.VERSION, bank_id, 0, 0)
+    stid_b = name.encode("ascii")
+    stid = struct.pack("<IIIB", 1, 1, bank_id, len(stid_b)) + stid_b
+    ev = wb.HircObject(4, event_id, struct.pack("<I", 0))
+    bank = wb.Bank([["BKHD", bkhd], ["HIRC", b""], ["STID", stid]], [], [ev])
+    bank.reparse()
+    return bank.build()
+
+
 def archive(
     path: Path,
     ids: list[int],
     *,
     vehcs: list[tuple[dict[str, list[bytes]] | None, list[bytes] | None]] | None = None,
+    sbaks: list[bytes] | None = None,
 ) -> None:
     """A vehicle archive whose SSLP has kind 0, 1 and 2 records for each base ID,
-    plus optional VEHC entries defining resource/part UIDs."""
+    plus optional VEHC entries defining resource/part UIDs and/or SBAK banks."""
     records = b"".join(SSLP_RECORD.pack(i + 1000 * k, 3 * n + k, k) for n, i in enumerate(ids) for k in range(3))
     head = struct.pack("<HH", 0, 3 * len(ids)) + struct.pack("<III", 0x6D000, 0x1000, 0x1000) + b"\0" * 12
     entries = [_vehc_with_uids(None, resources=res, parts=pts) for res, pts in (vehcs or [])]
+    entries += [_vehc_with_uids(62 + i, sbak=sbak) for i, sbak in enumerate(sbaks or [])]
     entries.append(node("SSIC", [node("NONR", [leaf("SSLP", head + records)], align=4)]))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
@@ -120,7 +140,9 @@ class ManagerTest(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.addCleanup(car_manager._ARCHIVE_UIDS_CACHE.clear)
+        self.addCleanup(car_manager._ARCHIVE_SOUND_IDS_CACHE.clear)
         car_manager._ARCHIVE_UIDS_CACHE.clear()
+        car_manager._ARCHIVE_SOUND_IDS_CACHE.clear()
         archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 4, 62])
         plugin(self.game)
         self.lines = []
@@ -852,6 +874,7 @@ class ManagerTest(unittest.TestCase):
         v1_parts: list[bytes] | None = None,
         v2_resources: dict[str, list[bytes]] | None = None,
         v2_parts: list[bytes] | None = None,
+        sbak: bytes | None = None,
         tag: str = "",
     ) -> Path:
         sp = _car_sp_with_uids(
@@ -864,6 +887,7 @@ class ManagerTest(unittest.TestCase):
             v1_parts=v1_parts,
             v2_resources=v2_resources,
             v2_parts=v2_parts,
+            sbak=sbak,
         )
         m = manifest(key=f"forza.fh1.{media}", version=version)
         m["car"].update(model_id=car, host=host)
@@ -1102,6 +1126,50 @@ class ManagerTest(unittest.TestCase):
         c = m3.install(self.uid_package("CAR_C_10", v0_resources={"TEXC": [u2]}))
         self.assertIn(c, m3.state["cars"])
         self.assertTrue(any(a in line and "skipped in UID clash check" in line for line in self.lines))
+
+    def test_wwise_sound_id_clashes_refused_on_install_and_flagged_on_verify(self):
+        """Forza sound banks must not collide with the base archive or another installed
+        package; non-Forza (vanilla host sound) banks intentionally share vanilla IDs (#635)."""
+        van_sbak = _synthetic_sbak(0x11110001, 0x11110002, name="vanilla_205")
+        archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 4, 62], sbaks=[van_sbak])
+        m = self.manager()
+        # Two non-Forza (vanilla host sound) packages sharing vanilla's IDs install cleanly.
+        h1 = m.install(self.uid_package("HOST_A_10", sbak=van_sbak))
+        h2 = m.install(self.uid_package("HOST_B_10", sbak=van_sbak))
+        self.assertEqual(m.verify(), [])
+        # A Forza bank colliding with vanilla's archive sound ID is refused (even with --force).
+        bad_van = _synthetic_sbak(0x22220001, 0x11110002, name="dsfforza_fh1_BAD_VAN")
+        with self.assertRaises(SystemExit) as refused:
+            m.install(self.uid_package("BAD_VAN_10", sbak=bad_van), force=True)
+        self.assertIn("Wwise sound ID clash", str(refused.exception))
+        self.assertIn("11110002", str(refused.exception))
+        # A Forza bank with fresh IDs installs cleanly; a second Forza bank sharing an ID is refused.
+        f_a = _synthetic_sbak(0x33330001, 0x33330002, name="dsfforza_fh1_FORZA_A")
+        f_b_clash = _synthetic_sbak(0x44440001, 0x33330002, name="dsfforza_fh1_FORZA_B")
+        f_b_ok = _synthetic_sbak(0x44440001, 0x44440002, name="dsfforza_fh1_FORZA_B")
+        a = m.install(self.uid_package("FORZA_A_10", sbak=f_a))
+        for force in (False, True):
+            with self.assertRaises(SystemExit) as refused:
+                m.install(self.uid_package("FORZA_B_10", sbak=f_b_clash), force=force)
+            self.assertIn(a, str(refused.exception))
+            self.assertIn("33330002", str(refused.exception))
+        # Same-key upgrade with the same sound IDs succeeds.
+        m.install(self.uid_package("FORZA_A_10", version=2, sbak=f_a))
+        b = m.install(self.uid_package("FORZA_B_10", sbak=f_b_ok))
+        self.assertEqual(m.verify(), [])
+        # Manually replacing B's car.sp on disk with A's clashing bank is caught by verify().
+        bad_sp = _car_sp_with_uids(self.tmp / "manual_sound_clash.sp", sbak=f_b_clash)
+        (self.game / car_manager.CARS_DIR / b / "car.sp").write_bytes(bad_sp)
+        problems = m.verify()
+        self.assertTrue(any(a in p and b in p and "33330002" in p for p in problems), problems)
+        # Removing A releases its sound IDs and cleans up manager.json when all cars are removed.
+        m.remove(h1)
+        m.remove(h2)
+        m.remove(b)
+        m.remove(a)
+        self.assertNotIn("sound_ids", self.state_on_disk())
+        m.install(self.uid_package("FORZA_C_10", sbak=f_a))
+        self.assertEqual(m.verify(), [])
 
 
 if __name__ == "__main__":

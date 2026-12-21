@@ -31,10 +31,11 @@ layers, load and speed RTPCs) and replaces the loops of both sets:
 4. Bank ID, every HIRC object, layer and media ID get fresh IDs (Wwise
    indexes them globally: a copy with the template's IDs would play the
    template's media whenever that car is loaded first), and the VSVH event
-   fields follow. Fresh IDs are (spool ID << 22) | 22 bits of an FNV-1 hash of
-   the old ID, rehashed while they hit an ID of the vanilla fleet's banks, of
-   WWiseDefault.pck or of the bank itself: deterministic, and two cars of one
-   build (different spool IDs) can't collide (`fresh_ids`).
+   fields follow. Fresh IDs live in a deterministic 23-bit car namespace
+   derived from the car's Wwise bank name (`car_namespace`: `fnv1` of
+   `dsfforza_<game>_<media>`), with 9 bits (512 slots) per bank: independent
+   of build-time spool ID, avoiding all vanilla/WWiseDefault.pck reserved IDs
+   (`fresh_ids`).
 
 Templates (`template_order`): vanilla sample banks with the 370Z layout (two
 loop sets of 6 to 8 loops, no granular GRBK), in the order of
@@ -120,7 +121,11 @@ ENGINE_TYPE_FIELD = 0x4C
 # (v6, vr6, h6, v12, il6), i.e. 1, 1.25 and 1.5 times the crank frequency.
 ENGINE_TYPES = {1: "v6", 2: "v8", 3: "v10", 4: "v12", 5: "vr6", 6: "h4", 7: "h6", 8: "il4", 9: "il5", 10: "il5"}
 TEMPLATE_SLOTS = range(6, 9)  # loops per set of a usable template ("370Z layout")
-ID_NAMESPACE_BITS = 22
+# Each Forza bank gets its own 512-ID slice (9 local bits; largest vanilla template is 237 IDs,
+# plus at most ~30 electric/hybrid motor IDs) under a 23-bit car namespace (8,388,607 buckets).
+ID_LOCAL_BITS = 9
+ID_NAMESPACE_BITS = 32 - ID_LOCAL_BITS
+ID_NAMESPACE_MAX = (1 << ID_NAMESPACE_BITS) - 1
 MAX_SECONDS = (1.1, 0.8, 0.6)  # loop lengths tried in turn against the NONR budget
 EMISSION_GROUP = {"Exhaust": "ExhaustL", "EngineAmbient": "EngineAmbient", "EngineIntake": "EngineIntake"}
 # FH1 default.xex 0x824d688c..0x824d68ac -> 0x82bccac4..0x82bccaec -> 0x82bcb180..0x82bcb1d0;
@@ -548,24 +553,35 @@ def vanilla_index(
     return data
 
 
+def car_namespace(game: str, media: str) -> int:
+    """Deterministic 23-bit Wwise ID namespace (1..ID_NAMESPACE_MAX) from the car's
+    Wwise bank name (`dsfforza_<game>_<media>`, hashed with Wwise's own 32-bit FNV-1).
+    Independent of build-time spool ID so converted chunks stay ID-neutral (#635)."""
+    return 1 + (fnv1(f"dsfforza_{game.lower()}_{media}") % ID_NAMESPACE_MAX)
+
+
 def fresh_ids(namespace: int, tag: str, olds, reserved: set[int]) -> dict[int, int]:
-    """old -> new ID: (namespace << 22) | 22 bits of FNV-1("tag:old:salt"), the salt
-    counting up while the value is 0, reserved, one of the old IDs or already given.
-    Deterministic; the namespace (the car's spool ID) keeps cars apart."""
-    if not 0 < namespace < 1 << (32 - ID_NAMESPACE_BITS):
-        raise ValueError(f"ID namespace {namespace} out of range")
+    """old -> new ID: `(namespace << ID_LOCAL_BITS) | local` within the namespace's
+    512-ID slice, starting from `fnv1("tag:old") & mask` and linearly probing until
+    the value is non-zero, not reserved, not one of the old IDs and not already given.
+    Deterministic; distinct namespaces occupy disjoint slices and can never collide."""
+    if not 0 < namespace <= ID_NAMESPACE_MAX:
+        raise ValueError(f"ID namespace {namespace} out of range (1..{ID_NAMESPACE_MAX})")
     olds = set(olds)
-    mask = (1 << ID_NAMESPACE_BITS) - 1
+    slots = 1 << ID_LOCAL_BITS
+    mask = slots - 1
+    base = namespace << ID_LOCAL_BITS
     out, given = {}, set()
     for old in sorted(olds):
-        salt = 0
-        while True:
-            new = (namespace << ID_NAMESPACE_BITS) | (fnv1(f"{tag}:{old:08x}:{salt}") & mask)
+        start = fnv1(f"{tag}:{old:08x}") & mask
+        for step in range(slots):
+            new = base | ((start + step) & mask)
             if new and new not in reserved and new not in olds and new not in given:
+                out[old] = new
+                given.add(new)
                 break
-            salt += 1
-        out[old] = new
-        given.add(new)
+        else:
+            raise ValueError(f"Wwise ID namespace {namespace} exhausted ({len(olds)} IDs)")
     return out
 
 
@@ -2004,16 +2020,18 @@ class Plan:
         entries,
         media: str,
         game: str,
-        spool_id: int,
         forza: dict,
         templates: list[int],
         reserved: set[int],
         engine: int | None,
         engine_text: str,
         log=print,
+        *,
+        namespace: int | None = None,
     ):
         self.stream, self.entries = stream, entries
-        self.media, self.game, self.spool_id = media, game.lower(), spool_id
+        self.media, self.game = media, game.lower()
+        self.namespace = car_namespace(self.game, self.media) if namespace is None else namespace
         self.forza, self.templates, self.reserved = forza, templates, reserved
         self.engine, self.engine_text, self.log = engine, engine_text, log
         self.engine_rpm: tuple[float, float, float] | None = None  # (p40, p42, p364), see build_sound
@@ -2046,7 +2064,7 @@ class Plan:
                     sbak,
                     vsvh,
                     self.forza,
-                    namespace=self.spool_id,
+                    namespace=self.namespace,
                     reserved=self.reserved,
                     tag=f"dsfforza:{template}",
                     max_seconds=seconds,
@@ -2186,6 +2204,12 @@ def is_forza_bank(bank: wb.Bank) -> bool:
         return any(name.startswith("dsfforza") for bid, name in bank.stid() if bid == bank.bank_id)
     except StopIteration:
         return False
+
+
+def bank_defined_ids(raw_sbak: bytes) -> tuple[bool, frozenset[int]]:
+    """`(is_forza, defined_ids)` of a raw SBAK Wwise bank (bank, HIRC objects, layers, media)."""
+    bank = wb.Bank.parse(raw_sbak)
+    return is_forza_bank(bank), frozenset(bank_ids(bank, references=False))
 
 
 def _vsrt_children(stream, vehc):
@@ -2416,7 +2440,12 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("--car", required=True, help="Forza media name, e.g. MAZ_RX7_97")
     c.add_argument("--game", choices=("fh1", "fm4"), required=True)
     c.add_argument("--host", type=int, default=227, help="vanilla sample-bank vehicle whose bank is the template")
-    c.add_argument("--spool", type=int, default=1, help="spool ID the sound is for (the fresh-ID namespace)")
+    c.add_argument(
+        "--spool",
+        type=int,
+        default=None,
+        help="explicit Wwise ID namespace (default: derived from --game and --car)",
+    )
     c.add_argument("--out", type=Path, required=True)
     c.add_argument("--dsf", type=Path, default=DEFAULT_DSF)
     c.add_argument(
@@ -2463,7 +2492,7 @@ def main(argv: list[str] | None = None) -> None:
             sbak,
             vsvh,
             forza,
-            namespace=args.spool,
+            namespace=car_namespace(args.game, args.car) if args.spool is None else args.spool,
             reserved=reserved,
             tag=f"dsfforza:{args.host}",
             emissions={"A": args.set_a, "B": args.set_b},

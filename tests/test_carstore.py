@@ -48,7 +48,9 @@ def _built(build: Path, job: dict, chunk: bytes = b"CHNK" + bytes(2 << 20)) -> N
     media = job["media"]
     work = build / "work"
     work.mkdir(parents=True, exist_ok=True)
-    (work / f"{media}.json").write_text(json.dumps({"media": media, "ok": True, "host": 198, "entry": {}}))
+    (work / f"{media}.json").write_text(
+        json.dumps({"media": media, "spool_id": job["spool_id"], "ok": True, "host": 198, "entry": {}})
+    )
     (work / f"{media}.chnk").write_bytes(chunk)
     (work / f"{media}.job.json").write_text(json.dumps(job))
     (work / f"{media}.log").write_text("log")
@@ -87,8 +89,20 @@ def test_a_car_put_by_one_build_is_taken_by_another():
         assert (work / f"{MEDIA}.chnk").read_bytes()[:4] == b"CHNK"
         assert (worktree / "out" / "sound" / MEDIA / "sweep_new.wav").exists()
         assert store.stats["hits"] == 1
-        # Another version (another commit), ID or options: not the store's car.
-        for changed in ({"builder": "git fedcba9876543210"}, {"spool_id": 8}, {"port_options": []}):
+        # A different spool ID reuses the same store entry and sets new_id for merge (#635).
+        other_id_job = {**job, "spool_id": 42}
+        found, why = store.find(other_id_job)
+        assert found is not None and why is None
+        work2 = folder / "worktree2" / "out" / "work"
+        work2.mkdir(parents=True)
+        reuse2 = port_batch.Reuse(_args(), work2, store)
+        rep2 = reuse2.take({**other_id_job, "sound_dir": str(folder / "worktree2" / "out" / "sound")})
+        assert rep2 is not None and rep2["spool_id"] == 7 and rep2["new_id"] == 42
+        # On disk, work/<media>.json keeps spool_id matching the chunk (no transient new_id).
+        on_disk = json.loads((work2 / f"{MEDIA}.json").read_text())
+        assert on_disk["spool_id"] == 7 and "new_id" not in on_disk
+        # Another version (another commit) or options: not the store's car.
+        for changed in ({"builder": "git fedcba9876543210"}, {"port_options": []}):
             found, why = store.find({**job, **changed})
             assert found is None and why == "not in the store", changed
 

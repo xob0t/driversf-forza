@@ -1601,6 +1601,7 @@ def _assemble_car_package(
     *,
     version: int,
     builder: str | None,
+    model_id: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build, finalize, validate, and return `(manifest, members)` without ZIP packing."""
     from dsfforza.build import dsfcar
@@ -1624,7 +1625,7 @@ def _assemble_car_package(
         "car": {
             "file": dsfcar.CAR,
             "sha256": parsed.sha256,
-            "model_id": entry["spool_id"],
+            "model_id": entry["spool_id"] if model_id is None else model_id,
             "host": entry["host"],
         },
         "names": {
@@ -1670,6 +1671,7 @@ def _pack_single_dsfcar(
     *,
     version: int,
     builder: str | None,
+    model_id: int | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Assemble, validate, pack into a stored `.dsfcar` ZIP, and return `(manifest, dsfcar_bytes)`."""
     final_manifest, members = _assemble_car_package(
@@ -1680,6 +1682,7 @@ def _pack_single_dsfcar(
         images,
         version=version,
         builder=builder,
+        model_id=model_id,
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
@@ -1776,7 +1779,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
             entry = report["entry"]
             if fallback:
                 entry["batch_fallback"] = fallback
-            _, car_sp = car_package.make_bytes(chunk_path, None, entry["host"], dsf)
+            car_model_id, car_sp = car_package.make_bytes(chunk_path, None, entry["host"], dsf)
             if compression != "off":
                 car_sp = car_compression.compress_car_sp(car_sp, compression)
             t, group, images, preview_png = _render_car_images(
@@ -1800,6 +1803,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                     images,
                     version=version,
                     builder=resolved_builder,
+                    model_id=car_model_id,
                 )
                 dsfcar_size = sum(len(v) for v in members.values())
             else:
@@ -1812,6 +1816,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                     None,
                     version=version,
                     builder=resolved_builder,
+                    model_id=car_model_id,
                 )
                 dsfcar_size = len(dsfcar_bytes)
 

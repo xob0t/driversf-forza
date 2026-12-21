@@ -1118,7 +1118,7 @@ def _gui_sp_pictures(gui_sp: Path, media_list: list[str]) -> dict[str, bytes]:
 
 
 PACKAGE_INDEX = "packages.index.json"
-PACKAGE_INDEX_FORMAT = 2
+PACKAGE_INDEX_FORMAT = 3
 
 
 def _load_package_reuse_candidates(
@@ -1191,7 +1191,6 @@ def _package_input_fp(
         "game": car["game"],
         "media": car["media"],
         "name": car["name"],
-        "spool_id": car["spool_id"],
         "host": car["host"],
         "sound_host": (car.get("sound") or {}).get("sound_host"),
         "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
@@ -1288,9 +1287,8 @@ def _pack_one_car(
     if pic_bytes is not None:
         images[PICTURE] = pic_bytes
     images[EMBLEM] = emblem
-    model_id = car["spool_id"]
     raw_sha_box: list[str] | None = [] if (record_index and fp is None and chunk_digest is None) else None
-    _, car_sp = car_package.make_bytes(
+    model_id, car_sp = car_package.make_bytes(
         chnk_path, None, car["host"], vanilla, as_bytearray=True, raw_sha256_out=raw_sha_box
     )
     if record_index and fp is None:

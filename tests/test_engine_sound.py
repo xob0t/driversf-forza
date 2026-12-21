@@ -534,3 +534,37 @@ def test_decoded_and_forza_engine_use_cached_wavs_without_vgmstream():
                 assert "vgmstream-cli not found" in str(err)
             else:
                 raise AssertionError("expected LookupError when cached WAV is removed")
+
+
+def test_car_namespace_and_fresh_ids_are_id_neutral_and_disjoint():
+    ns_fh1 = es.car_namespace("FH1", "NIS_370Z_10")
+    ns_fm4 = es.car_namespace("FM4", "NIS_370Z_10")
+    ns_other = es.car_namespace("FH1", "MAZ_RX7_97")
+    assert 1 <= ns_fh1 <= es.ID_NAMESPACE_MAX
+    assert ns_fh1 == es.car_namespace("fh1", "NIS_370Z_10")
+    assert len({ns_fh1, ns_fm4, ns_other}) == 3
+
+    olds = [0x1000 + i for i in range(250)]
+    m_a = es.fresh_ids(ns_fh1, "dsfforza:227", olds, reserved=set())
+    m_b = es.fresh_ids(ns_fm4, "dsfforza:227", olds, reserved=set())
+    assert len(set(m_a.values())) == len(olds)
+    assert set(m_a.values()).isdisjoint(set(m_b.values()))
+    assert all((v >> es.ID_LOCAL_BITS) == ns_fh1 for v in m_a.values())
+    # Reserved IDs inside the slice are skipped cleanly.
+    hit = next(iter(m_a.values()))
+    m_avoid = es.fresh_ids(ns_fh1, "dsfforza:227", olds, reserved={hit})
+    assert hit not in set(m_avoid.values()) and len(set(m_avoid.values())) == len(olds)
+    # Out-of-range namespace or exhausted slice raises ValueError.
+    for bad_ns in (0, -1, es.ID_NAMESPACE_MAX + 1):
+        try:
+            es.fresh_ids(bad_ns, "t", [1], set())
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for namespace {bad_ns}")
+    try:
+        es.fresh_ids(1, "t", list(range(1, (1 << es.ID_LOCAL_BITS) + 2)), set())
+    except ValueError as err:
+        assert "exhausted" in str(err)
+    else:
+        raise AssertionError("expected ValueError when slice is exhausted")

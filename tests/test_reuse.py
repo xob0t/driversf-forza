@@ -79,7 +79,8 @@ def test_same_version_is_reused_another_converts():
         assert builder_version.why_not(job, {**job, "builder": "git fedcba9876543210"}) == "builder version"
         assert builder_version.why_not(job, {**job, "builder": "release v0.3.0"}) == "builder version"
         assert builder_version.why_not(job, {**job, "port_options": []}) == "options"
-        assert builder_version.why_not(job, {**job, "spool_id": 8}) == "build ID"
+        # Converted chunks are ID-neutral (#635): a different spool ID still reuses.
+        assert builder_version.why_not(job, {**job, "spool_id": 8}) is None
         assert builder_version.why_not(job, {**job, "media": "TEST_Other_10"}) == "media"
         assert builder_version.why_not(None, job) == "no job record"
         # A build from before the builder version (no "builder" in its job) converts.
@@ -391,6 +392,34 @@ def test_a_reused_cars_manifest_entry_follows_this_job():
         assert entry["batch_fallback"] == "x" and entry["spool_id"] == 7  # the rest is the build's
         assert report["entry"]["games_available"] == "FH1"  # the earlier report stays as it was
         assert builder_version.why_not(job, now) is None
+        # Reusing under a different spool ID keeps report["spool_id"] as the chunk ID and sets new_id.
+        moved_id = port_batch.refresh_entry({**report, "spool_id": 7}, {**now, "spool_id": 42})
+        assert moved_id["spool_id"] == 7 and moved_id["new_id"] == 42
+        same_id = port_batch.refresh_entry({**moved_id}, {**now, "spool_id": 7})
+        assert same_id["spool_id"] == 7 and "new_id" not in same_id
+
+
+def test_chunks_equal_id_neutral():
+    """Two 3-VEHC chunks differing only in VEHC 0's four ID_FIELDS compare equal (#635)."""
+    from tests.test_dsfcar import vehc
+
+    from dsfforza.formats.chnk import write_chunk
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        a, b, c = root / "a.chnk", root / "b.chnk", root / "c.chnk"
+        for path, sid, pad in ((a, 1, 0), (b, 42, 0), (c, 42, 16)):
+            with path.open("wb") as f:
+                write_chunk(f, None, [vehc(sid, nonr_pad=pad), vehc(None), vehc(None)])
+        assert a.read_bytes() != b.read_bytes()
+        assert port_batch.chunks_equal_id_neutral(a, b)
+        assert not port_batch.chunks_equal_id_neutral(a, c)
+        # Mutating a single non-ID byte breaks equality.
+        raw_b = bytearray(b.read_bytes())
+        raw_b[-1] ^= 0xFF
+        mut = root / "mut.chnk"
+        mut.write_bytes(bytes(raw_b))
+        assert not port_batch.chunks_equal_id_neutral(a, mut)
 
 
 # --- results kept per version --------------------------------------------------------------------
