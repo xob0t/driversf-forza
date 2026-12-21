@@ -824,28 +824,30 @@ def test_executor_yields_slot_and_ram_on_blocked_ram_hold_and_resumes():
 
             # Phase 2: write a VM RAM hold whose vm_gate cannot pass while workers hold slots.
             hold = _hold(folder, cpus=0, vmx="C:/nonexistent/yield_test.vmx")
-            assert not jobpool.vm_gate(hold.name, folder)["ok"]
+            try:
+                assert not jobpool.vm_gate(hold.name, folder)["ok"]
 
-            # Submit more items than live workers: each alive worker finishes 1 item, sees
-            # should_yield() == True, releases its slot and exits; remaining items wait!
-            f_finish = [pool.submit(m._pid_and_state, 10 + i, 0.08) for i in range(len(pids_before))]
-            f_queued = [pool.submit(m._pid_and_state, 20 + i, 0.0) for i in range(4)]
-            fin_res = [f.result(timeout=30) for f in f_finish]
-            assert {r[1] for r in fin_res} <= pids_before
+                # Submit more items than live workers: each alive worker finishes 1 item, sees
+                # should_yield() == True, releases its slot and exits; remaining items wait!
+                f_finish = [pool.submit(m._pid_and_state, 10 + i, 0.08) for i in range(len(pids_before))]
+                f_queued = [pool.submit(m._pid_and_state, 20 + i, 0.0) for i in range(4)]
+                fin_res = [f.result(timeout=30) for f in f_finish]
+                assert {r[1] for r in fin_res} <= pids_before
 
-            # Wait until all yielded workers have exited and released every slot.
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if not jobpool.status(folder)["busy"] and not pool._workers:
-                    break
-                time.sleep(0.05)
-            assert jobpool.status(folder)["busy"] == []
-            assert not pool._workers
-            assert all(not jobpool._alive(pid) for pid in pids_before)
-            assert all(not f.done() for f in f_queued)  # queued items stay paused behind the hold
+                # Wait until all yielded workers have exited and released every slot.
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if not jobpool.status(folder)["busy"] and not pool._workers:
+                        break
+                    time.sleep(0.05)
+                assert jobpool.status(folder)["busy"] == []
+                assert not pool._workers
+                assert all(not jobpool._alive(pid) for pid in pids_before)
+                assert all(not f.done() for f in f_queued)  # queued items stay paused behind the hold
+            finally:
+                # Phase 3: always clear the hold before __exit__ so a failure never blocks shutdown.
+                hold.unlink(missing_ok=True)
 
-            # Phase 3: hold clears -> fresh workers spawn, re-run initializer, finish remaining items.
-            hold.unlink()
             resumed = [f.result(timeout=30) for f in f_queued]
             pids_after = {r[1] for r in resumed}
             assert pids_after.isdisjoint(pids_before)

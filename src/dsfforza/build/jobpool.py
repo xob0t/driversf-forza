@@ -1235,15 +1235,21 @@ class PoolExecutor:
         elif kind == "stopped":
             wid = msg[1]
             self._starting.discard(wid)
-            proc = self._workers.pop(wid, None)
+            proc = self._workers.get(wid)
             if proc is not None:
                 proc.join()
+                with contextlib.suppress(ValueError):
+                    proc.close()
+            self._workers.pop(wid, None)
         elif kind == "init_error":
             wid, exc = msg[1], msg[2]
             self._starting.discard(wid)
-            proc = self._workers.pop(wid, None)
+            proc = self._workers.get(wid)
             if proc is not None:
                 proc.join()
+                with contextlib.suppress(ValueError):
+                    proc.close()
+            self._workers.pop(wid, None)
             self._fail_all(BrokenProcessPool(f"A process in the process pool failed to initialize: {exc}"))
         elif kind == "result":
             _, work_id, ok, payload, yielding, wid = msg
@@ -1257,9 +1263,12 @@ class PoolExecutor:
                 else:
                     future.set_exception(payload)
             if yielding:
-                proc = self._workers.pop(wid, None)
+                proc = self._workers.get(wid)
                 if proc is not None:
                     proc.join()
+                    with contextlib.suppress(ValueError):
+                        proc.close()
+                self._workers.pop(wid, None)
 
     def _reap_dead(self) -> None:
         from concurrent.futures.process import BrokenProcessPool
