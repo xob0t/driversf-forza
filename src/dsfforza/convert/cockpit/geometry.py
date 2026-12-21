@@ -1674,6 +1674,21 @@ def transform_cockpit_wheel(
     return out
 
 
+@dataclass(frozen=True)
+class PopupPanel:
+    """One UPVH POPUP_HEADLAMP (0x4C48) panel binding read from the full entry's UPVH."""
+
+    slot: int
+    model: int
+    pivot: tuple[float, float, float]  # DSF placed vehicle metres (from UPVH hinge)
+    track: object  # panel_animation.Track (kind == POPUP_HEADLAMP)
+    section: str | None = None  # optional explicit Forza section name (resolved in convert_interior if None)
+
+    @property
+    def skin(self) -> bytes:
+        return bytes((self.slot & 0xFF, self.model & 0xFF, 0, 1))
+
+
 @dataclass
 class CockpitFit:
     wheel: Wheel
@@ -1700,6 +1715,7 @@ class CockpitFit:
     wheel_offset: tuple[float, float, float] = _ZERO_VEC3  # CockpitWheelPositionOffset (Forza +z fwd)
     wheel_rotation: float = 0.0  # CockpitWheelRotationOffset (rad)
     parked_params: dict[str, float] = field(default_factory=dict)  # undriven needle family -> Forza idle param
+    popup_panels: tuple[PopupPanel, ...] = ()  # UPVH POPUP_HEADLAMP panels from patch_hierarchy
 
 
 # Main-carbin sections that make a cockpit when the cockpit carbin is a stub.
