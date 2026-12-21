@@ -292,19 +292,34 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
 # --- mapping ---------------------------------------------------------------------------
 # Fits from the 45 vanilla DSF vehicles that have a Forza counterpart (research/handling.md):
 #   p160 ~ 50.83 + 0.477 * Forza TopSpeed-mph  (residual sd 8.3 mph; DSF caps at 160)
-#   p18  ~ 14.735 * peak_Nm ** 0.621           (DSF torque is "game" torque, compressed)
+#   p18  ~ exp(3.2354) * peak_Nm^0.1211 * peak_kW^0.4497 (held out below, TORQUE_POWER_FIT)
 #   inertia ~ k * box inertia from Forza's BlockDim (k = 2.30, 2.36, 2.70; held out below)
 #   torque at idle / redline ~ 0.92 / 0.87 x Forza's value
 # and the fleet's 5-95% ranges, used as clamps.
 TOP_SPEED_FIT = (50.83, 0.477)  # forza mode only; the DSF-first p160 is dsf_top_speed (#462)
 TOP_SPEED_CAP = 160.0
-# Legacy --handling forza torque-only fit (superseded by handling_dsf.TORQUE_POWER_FIT).
-# TODO(fit, #516): held out (research/handling.md, "Held-out validation of the handling
-# fits"), MAD error is 0.812 / 0.802 (48 / 47 multi-gear pairs) vs 0.874 host; on the
-# zero-leakage nested handling_sim base, 60-100 loses to the host on win/loss (19+/26- for
-# T48, 18+/28- for T47; matched mean 0.183 / 0.202 vs 0.187, full-completion 0.212 / 0.231)
-# and trails TP on parameter error, 60-100 and v20 (T48 edges TP48 on v60: 5.450 vs 5.505).
-TORQUE_FIT = (14.735, 0.621)
+# p18 from peak torque and power (Forza curve, Nm and kW): fitted on the pre-#688 45 pairs
+# (Volt, F-350 and Q7 left out; refitting the current 45 pairs after #688's Challenger and
+# Jaguar fixes gives 3.2699, 0.1023, 0.4639). Shared by --handling dsf (rule TP) and
+# --handling forza (replaces the retired torque-only TORQUE_FIT, which failed held-out
+# validation against TP and lost to the host on handling_sim 60-100 win/loss). Handling
+# values are an authored domain (AGENTS.md). Held out (research/handling.md, "Held-out
+# validation of the handling fits", #516): refitted without each pair's model over all 48
+# pairs / 47 multi-gear pairs (p282 > 1) / 45 pairs, |log error| median 0.0758 / 0.0727 /
+# 0.0633 (mean 0.1370 / 0.1183 / 0.1193, MAD 0.709 / 0.642 / 0.652, nearer than host on
+# 32 / 33 / 34 of 48; shipped in-sample 0.0570 / 0.1147 / 0.633), against 0.0835 / 0.1683 /
+# 0.888 for the host, 0.0980 / 0.1546 / 0.835 for fleet prediction A, 0.6044 / 2.357 for
+# Forza-derived torque, and 0.1018 / 0.980 for pace; on the zero-leakage nested handling_sim
+# base, 60-100 mean 0.168 / 0.165 / 0.170 (matched 0.145 / 0.165 / 0.162 vs 0.192 host) and
+# v20 5.2 / 6.0 / 5.7 mph vs 6.3 for the host.
+TORQUE_POWER_FIT = (3.2354, 0.1211, 0.4497)
+
+
+def torque_power_rule(car: ForzaCar) -> float:
+    a, b, c = TORQUE_POWER_FIT
+    return math.exp(a + b * math.log(car.peak_torque[0]) + c * math.log(car.peak_power[0]))
+
+
 # Inertia p15..p17 = k x the box inertia of Forza's BlockDim and mass: k the median ratio of
 # Reflections' values to the box over the 48 vanilla/Forza pairs (an authored domain,
 # AGENTS.md). Held out (research/handling.md, "Held-out validation of the handling fits",
@@ -456,9 +471,10 @@ def build_vo3d(
 
     # Engine.
     peak_nm, peak_rpm = car.peak_torque
+    peak_kw, _ = car.peak_power
     if torque_scale is None:
-        torque = TORQUE_FIT[0] * peak_nm ** TORQUE_FIT[1]
-        rule = f"fit 14.7 x {peak_nm:.0f} Nm ^ 0.621"
+        torque = torque_power_rule(car)
+        rule = f"fit exp(3.235) x {peak_nm:.0f} Nm ^ 0.121 x {peak_kw:.0f} kW ^ 0.450"
     else:
         torque = torque_scale * peak_nm
         rule = f"{torque_scale} x {peak_nm:.0f} Nm"

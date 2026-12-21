@@ -48,6 +48,9 @@ from dsfforza.build import host_select as HS
 
 VARIANTS = ("civ", "cop", "taxi", "drift", "rally", "towtruck", "jackedup", "ambulance", "fast")
 INERTIA = (15, 16, 17)
+# Retired --handling forza torque-only fit (14.735 * Nm^0.621, replaced by TORQUE_POWER_FIT
+# in #516); kept here solely to reproduce the historical held-out ablation table.
+LEGACY_TORQUE_FIT = (14.735, 0.621)
 # Parameters outside the rule-table selection: Forza fields (mass, redline, top speed, lock,
 # tyre radius, shift time, wheelbase), the joint rules (gearing, CoG, drive split), the
 # torque curve (#516: p522..p524 use fleet-fitted clamps/scales in handling.py), and the
@@ -1115,7 +1118,7 @@ class Study:
             "TP shipped (in)": [D.torque_power_rule(p.car) for p in self.pairs],
             "T held-out (48)": t48,
             "T held-out (47)": t47,
-            "T shipped (in)": [H.TORQUE_FIT[0] * p.car.peak_torque[0] ** H.TORQUE_FIT[1] for p in self.pairs],
+            "T legacy (in)": [LEGACY_TORQUE_FIT[0] * p.car.peak_torque[0] ** LEGACY_TORQUE_FIT[1] for p in self.pairs],
             "host (H)": [],
             "host x mass (M)": [],
             "fleet shift (F)": [],
@@ -1164,7 +1167,7 @@ class Study:
             "TP shipped (in)",
             "T held-out (48)",
             "T held-out (47)",
-            "T shipped (in)",
+            "T legacy (in)",
             "host (H)",
             "host x mass (M)",
             "fleet shift (F)",

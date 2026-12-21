@@ -480,24 +480,10 @@ COG_HEIGHT_OFFSET = 0.052
 SAME_MODEL_RULES: dict[int, str] = {361: "GH", 32: "CH", 298: "Z"}
 
 
-# p18 from peak torque and power (Forza curve, Nm and kW): fitted on the pre-#688 45 pairs
-# (Volt, F-350 and Q7 left out; refitting the current 45 pairs after #688's Challenger and
-# Jaguar fixes gives 3.2699, 0.1023, 0.4639). Handling values are an authored domain
-# (AGENTS.md). Held out (research/handling.md, "Held-out validation of the handling fits",
-# #516): refitted without each pair's model over all 48 pairs / 47 multi-gear pairs
-# (p282 > 1) / 45 pairs, |log error| median 0.0758 / 0.0727 / 0.0633 (mean 0.1370 / 0.1183 /
-# 0.1193, MAD 0.709 / 0.642 / 0.652, nearer than host on 32 / 33 / 34 of 48; shipped
-# in-sample 0.0570 / 0.1147 / 0.633), against 0.0835 / 0.1659 / 0.874 for the host,
-# 0.0980 / 0.1546 / 0.835 for fleet prediction A, 0.6044 / 2.351 for Forza-derived torque,
-# and 0.1018 / 0.983 for pace; on the zero-leakage nested handling_sim base, 60-100 mean
-# 0.168 / 0.165 / 0.171 (matched 0.145 / 0.165 / 0.163 vs 0.187 host) and v20 5.1 / 5.9 /
-# 5.6 mph vs 6.2 for the host.
-TORQUE_POWER_FIT = (3.2354, 0.1211, 0.4497)
-
-
-def torque_power_rule(car: H.ForzaCar) -> float:
-    a, b, c = TORQUE_POWER_FIT
-    return math.exp(a + b * math.log(car.peak_torque[0]) + c * math.log(car.peak_power[0]))
+# Re-exported from handling.py (single held-out-validated definition shared by rule TP
+# and --handling forza; research/handling.md, "Held-out validation of the handling fits", #516).
+TORQUE_POWER_FIT = H.TORQUE_POWER_FIT
+torque_power_rule = H.torque_power_rule
 
 
 # vehicleStats stat bars (the HUD's Speed / Strength / Drift, Reflections' summary of a

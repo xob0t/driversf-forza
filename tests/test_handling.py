@@ -87,6 +87,23 @@ def test_steering_lock_is_forzas():
     assert 298 in D.FEEL_GROUPS["steering"]
 
 
+def test_forza_mode_uses_validated_torque_power_fit():
+    # Issue #516: legacy --handling forza retires the unvalidated torque-only TORQUE_FIT
+    # and shares the held-out-validated TORQUE_POWER_FIT (rule TP) with handling_dsf.
+    assert not hasattr(H, "TORQUE_FIT")
+    assert H.TORQUE_POWER_FIT == D.TORQUE_POWER_FIT
+    assert H.torque_power_rule is D.torque_power_rule
+    host = H.Host(200, H.VO3D(200, {0: 1300.0, 40: 700.0, 298: 40.0}), 2.5, 1.5, -0.35, 0.0)
+    car = _forza_car(42.0)
+    vo3d, changes = H.build_vo3d(host, car)
+    expected = H.torque_power_rule(car)
+    assert math.isclose(vo3d.params[18], expected, rel_tol=1e-6)
+    assert any(c.pid == 18 and math.isclose(c.new, expected, rel_tol=1e-6) for c in changes)
+    # Explicit --torque-scale CLI override still applies when requested.
+    vo3d_scaled, _ = H.build_vo3d(host, car, torque_scale=1.5)
+    assert math.isclose(vo3d_scaled.params[18], 1.5 * car.peak_torque[0], rel_tol=1e-6)
+
+
 def test_top_speed_and_shift_time_are_the_cars():
     # Issue #462: p160 is the world speed DSF shows as Forza's top speed (FUN_008994F0,
     # x 1.3 from 160 mph on), with no cap at 160; p516 is Forza's shift time.
