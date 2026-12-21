@@ -142,6 +142,22 @@ def parse_lods(text: str) -> dict[int, int]:
     return {int(m): int(lod) for m, lod in (pair.split(":") for pair in text.split(","))}
 
 
+def _remap_panel_bindings(moved, brakes, host_cp, skin: dict[str, bytes], report: dict) -> None:
+    """Update pre-DamagePlan panel bindings (brake calipers, steering wheel and
+    section skins) after DamagePlan.plan_mirrors renumbers UPVH part records."""
+    if brakes is not None:
+        brakes.mounts = {
+            corner: replace(hub, slot=int(moved[0, hub.slot]), model=int(moved[1, hub.model]))
+            for corner, hub in brakes.mounts.items()
+        }
+        report["brake_calipers"] = brakes.report()
+    if host_cp is not None:
+        ws = host_cp.wheel_skin
+        host_cp.wheel_skin = bytes((int(moved[0, ws[0]]), int(moved[1, ws[1]]), ws[2], ws[3]))
+    for name, raw in list(skin.items()):
+        skin[name] = bytes((int(moved[0, raw[0]]), int(moved[1, raw[1]]), raw[2], raw[3]))
+
+
 def convert(
     stream,
     full: Entry,
@@ -620,6 +636,10 @@ def convert(
             groups = opts.active_aero(car.body, place, dmg.upvh)
             if groups and dmg.bind_panels(groups, seed=seed):
                 skin = dmg.panel_skin(skin)
+        if not opts.skip_full:
+            moved_mirrors = dmg.plan_mirrors()
+            if moved_mirrors is not None:
+                _remap_panel_bindings(moved_mirrors, brakes, host_cp, skin, report)
         report["damage"] = dmg.report
 
     from dsfforza.convert import generated_lights

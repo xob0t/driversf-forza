@@ -693,6 +693,7 @@ equals the number of records with a collision offset.
 | SBBH v3/v4 parse: two vertex stream UIDs (+0x10, +0x18; the second is 0 in all 43,790 vanilla SBBHs), base vertex, first index, index count / 3, +0x40 copied into the submodel | FUN_00BB9990, FUN_00BB9A60 | confirmed-static |
 | Submodel objects live in a UID hash table (0x3AA5 buckets) | FUN_00BBBE40 | confirmed-static |
 | MDID is copied as a plain array of `size / 8` UIDs | FUN_00BB9F00 | confirmed-static |
+| UPVH record walk builds reverse index-to-record lookup maps on the vehicle spec for markers (`+0x4554`), rigid bodies (`+0x46D4`), and hinges (`+0x4754`), and skips any subtree whose `+0x0C` dword is 0. Across all 150 vanilla hierarchies, all 11 record-index fields (`slot`, `model`, `body`, `hinge`, `mirror`, `marker`, `seat`, `light`, `lod_link`, `attachment`, `wheel`) are monotonic in record preorder; renumbering part `slot`/`model` with preorder `bodies`/`mirrors` and reverse-preorder PDL while preserving `hinges`/`markers`/`seats`/`lod_links`/`wheels` indices passes `forceOpenPanels`, `removeAllPanels`, and wheel/hub spin in game (`vm2-20261221-075801` vs `vm2-20261221-080148`, #269) | FUN_0088E310 | confirmed-static and confirmed-runtime |
 
 Not traced yet: what the spec manager does with UPVH, and how it links
 records to MODL parts at runtime. The data side says it goes by UID. The

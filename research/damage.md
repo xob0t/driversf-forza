@@ -324,20 +324,21 @@ engine-bay textures over them.
   detached hood bay / open boot tub, `BMW_M5_12`'s open boot, and `FER_512TR_91`'s detached
   rear-bumper beam remain intact and properly textured.
 
-## Mirrors that hang beside the car (#187, #193)
+## Mirrors that hang beside the car (#187, #193, #269)
 
 Confirmed-static and confirmed-runtime. Vanilla hangs 253/277 mirror records (roles 40/41) under
 the door record; Forza mirrors frequently mount on the A-pillar sail or a held door, so the host
 door swinging ajar carried the mirror off into mid-air (Devon GTX, Lancer Evo X, DBR9 under
 bonnet).
 
-**Fix (`DamagePlan._remount_mirrors`, `move_subtree`, `_blockers`, `_move_in_turn`):**
+**Fix (`DamagePlan._remount_mirrors`, `DamagePlan.plan_mirrors`, `move_subtree`, `move_subtrees_renumber`, `_blockers`, `_move_in_turn`):**
 - Find the panel with the most mirror vertices within `MOUNT_TOUCH = 2 cm` (else nearest within
   `MOUNT_REACH = 6 cm`) and target the record whose transform slot draws it (`bound`).
 - Move the mirror record and its marker (role 73/74) under that record (or under chassis if slot
-  ordering forbids the target). Every vanilla hierarchy orders part transform slots (`+0x34`) and
-  panel-data indices (`+0x2A`) monotonically in record order; violating this crashes
-  `forceOpenPanels`.
+  ordering forbids the target). Every vanilla hierarchy orders part transform slots (`+0x34`),
+  panel-data indices (`+0x2A`), rigid bodies (`+0x1E`), and mirrors (`+0x27`) monotonically in
+  record preorder (confirmed across all 150 vanilla UPVHs); violating part slot/index order
+  crashes `forceOpenPanels`.
 - **UPVH tree fields (`_tree_fields`, `upvh.md`, #201):** `move_subtree` recomputes three
   engine-checked fields (stale values crash `forceOpenPanels`/`fullVisualDamage` or drop child
   transforms):
@@ -349,11 +350,36 @@ bonnet).
   cars), an unused role-8 door-glass record follows the mirror inside the door subtree.
   `_blockers`/`_move_in_turn` moves non-mirror, non-drawn sibling part subtrees after the mirror
   to the chassis first (last-to-first), then moves the mirror in order.
+- **Cross-record renumbering (#269):** When Pass 1 (`_remount`) still leaves a mirror blocked
+  (`kept: host parent`), `DamagePlan.plan_mirrors` runs right after `DamagePlan` / `bind_panels`
+  (before `generated_lights`, `full_lod`, `exterior`, `interior_glass_skin`, `exhaust`, and
+  `calipers.add_parts`), calling `move_subtrees_renumber` via `upvh_writer.Tree`. It inserts each
+  blocked mirror subtree at the child position that minimizes crossed records (never splitting
+  shared-`model` siblings), renumbers part `slot` (`+0x34`) and `model` (`+0x2A`) in strict
+  preorder, reindexes `bodies` and `mirrors` (plus any carried `lights`/`attachments`) into strict
+  preorder while preserving `hinges`/`markers`/`seats`/`lod_links`/`wheels` table indices, keeps
+  PDL collision models in reverse record order, rebinds donor fields (`panel_binding.rebind_fields`),
+  and updates pre-`DamagePlan` bindings (`_remap_panel_bindings`: brake calipers, steering wheel,
+  section skins, active-aero bindings). When Pass 1 leaves no blocked mirrors, `plan_mirrors` is a
+  no-op.
 
-**Roster simulation (566 cars, 292 with mirror entries):** 473 -> 510 mirrors moved cleanly to
-chassis; only 3 remain blocked (BMW V12 LMR `-x` mirror ahead of `+x` mirror under bonnet;
-Radical SR8 mirrors under front structure ahead of headlights/exhausts — require s9 renumbering,
-#269). Confirmed in game across Devon GTX, Evo X, Civic, DBR9, DB9, Z4, 2-Eleven, Elise, Cougar.
+**Roster survey (723 cached FH1/FM4 cars including DLC, 0 errors):**
+- Before `#269`: 238 cars with mirror moves/kept (433 Pass 1 moved mirrors), **3 kept mirrors on
+  2 cars** (`BMW_15_LMR_99` host 232: `8,12 mirror -x` mounted on `0,0 chassis`; `RAD_SR8LM_10`
+  host 248: `5,9 mirror -x` and `8,12 mirror +x` mounted on `14,19 front bumper`).
+- After `#269`: **0 kept mirrors** across all 723 cars. Only those 2 cars change:
+  - `BMW_15_LMR_99`: `-x` mirror moves `bonnet -> chassis`, renumbering 2 records (`8,12 -> 9,13`,
+    `+x` mirror `9,13 -> 8,12`).
+  - `RAD_SR8LM_10`: both mirrors move `front structure -> front bumper`, renumbering 11 records
+    (`5,9 -> 13,18`, `8,12 -> 14,19`; front hubs `12,17 -> 10,15` and `13,18 -> 11,16`).
+- **Confirmed-runtime (VM):** Paired runs `vm2-20261221-075801` (before) and `vm2-20261221-080148`
+  (after) with `-Damage -DamagePanels -Views front,left,right,wheels,wheels+mph60` on
+  `BMW_15_LMR_99`, `RAD_SR8LM_10`, and control `AST_DB9_05`. Zero crashes in `fullVisualDamage`,
+  `forceOpenPanels`, and `removeAllPanels`; `BMW_15_LMR_99`'s `-x` mirror stays on the chassis
+  when the bonnet and `+x` mirror detach; `RAD_SR8LM_10`'s both mirrors detach cleanly with the
+  front bumper instead of floating in mid-air, and its front wheels and brake calipers on the
+  renumbered hubs spin normally at 60 mph. Earlier `#187`/`#193` remounts confirmed in game across
+  Devon GTX, Evo X, Civic, DBR9, DB9, Z4, 2-Eleven, Elise, Cougar.
 
 ## Collision hull (#210)
 
@@ -449,8 +475,9 @@ Full-roster audit on master `d99e5b4d` (721 cached cars: 573 disc + 148 FM4 DLC;
 7. **Coarse Forza under-structure:** Trims outside cover/bumper zones (or cars without
    `hood*`/`trunk*`/`bumper*`) keep `TRIM_UV`; single vertical Forza boot walls catch less sun
    than vanilla horizontal boot floors.
-8. **Blocked mirror remounts (#269):** 3 mirrors (BMW V12 LMR `-x`, Radical SR8 both) need UPVH
-   slot/index renumbering to remount.
+8. **Blocked mirror remounts (#269, resolved):** Resolved by `DamagePlan.plan_mirrors` /
+   `move_subtrees_renumber` (`3 -> 0` kept mirrors across all 723 cached cars; see "Mirrors that
+   hang beside the car").
 
 ## Mixed lamp sections (#842)
 
