@@ -97,24 +97,23 @@ REAR_REACH = 0.08  # forward of the rearmost opening: 0.0621 to 0.0979
 MAX_GAP = 1.0  # absolute inset from the local body: 0.9202 to 1.0482
 MIN_SIZE, MAX_SIZE = 0.03, 0.45  # larger side: 0.0234 to 0.0337 and 0.4412 to 0.4850
 MIN_THICK = 0.01  # smaller side: 0.0037 to 0.0191
-# TODO(fit, #529): no clear separation of twins from ovals.
-TWIN_ASPECT = 1.8  # an opening this many times wider than tall can take two markers
-# TODO(fit, #529): triangle depths, body vertex distances and side gaps are continuous here.
+# Geometric packing of two side-by-side circular pipes of diameter h: width >= 2h.
+TWIN_ASPECT = 2.0  # an opening this many times wider than tall can take two markers
+# TODO(fit, #529): continuous trade-off on the 99 unrefined box tips and muffler
+# Y-junctions (DEPTH count flips at 38/42 mm, BOX_DEPTH plateau 110..120 mm).
 DEPTH = 0.04  # m: the rear end of a piece that counts as its opening
 BOX_DEPTH = 0.12  # m: the part of the opening's triangles that gives its cross-section
-BODY_WINDOW = 0.2  # m vertically around the piece
-HORIZONTAL_WINDOW = 0.1  # m laterally at the rear or longitudinally at the side
-SIDE_GAP = 0.08  # m: how close to the body's side a side exit ends
+# Side-exit inset measured against lower-half body triangles (window-free):
+# exhaust sections gap 0.0818 to 0.0990 m (fallback pipes 0.0633 to 0.1498 m).
+SIDE_GAP = 0.09  # m: how close to the body's side a side exit ends
 BACK = (0.0, 0.0, -1.0)  # DSF model space: +z forward, so the flow of a rear pipe is -z
-# find_pipes: 46 models reach this fallback. Gaps below are for trim and chrome on those bodies.
+# find_pipes: 47 models reach this fallback. Gaps below are for trim and chrome on those bodies.
 PIPE_MAX_SIZE = 0.25  # m: larger side 0.2025 to 0.3165
 PIPE_REAR = 0.3  # m from the back: 0.2533 to 3.0800 (0.2784 to 0.3559 on the other bodies)
 PIPE_MAX_SIDE_HEIGHT = 0.25  # lower quarter of the body: centre heights 0.2088 to 0.2672
-# TODO(fit, #529): no clear angular scale for the wall and coverage tests.
-PIPE_WALL = 0.5  # |normal . axis| below this: a wall triangle of a tube along the axis
-PIPE_SECTORS = 12  # directions round the axis the walls' normals are counted in
-PIPE_SECTOR_SHARE = 0.02  # of the wall area a direction needs
-PIPE_SECTORS_MISSED = 2  # directions a tube may miss
+PIPE_WALL = math.sqrt(0.5)  # cos(45 deg): wall triangles face closer to radial than axial
+PIPE_MEAN_WALL = 0.5  # max area-weighted mean |normal . axis| on walls: tubes <= 0.426, 45-deg cones >= 0.504
+PIPE_MAX_GAP = math.pi / 4  # 45 deg: max empty angular gap round axis (tubes <= 36.5 deg, next >= 46.4 deg)
 # Forza's names exclude wheels, the cabin, suspension tubes and door seals.
 PIPE_SKIP_SECTIONS = ("wheel", "interior")
 PIPE_SKIP_TECHNIQUES = frozenset({"undercarriage", "weatherstrip"})
@@ -244,25 +243,56 @@ def _pieces_of(vid: np.ndarray, subset: np.ndarray) -> list[np.ndarray]:
     return [subset[p] for p in _pieces(vid[subset])]
 
 
-def _outward(pts: np.ndarray, body: np.ndarray) -> list[tuple[tuple[float, float, float], float]]:
+def _body_profile(others: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Lower-half body triangle AABBs `(t_lo, t_hi)` and `(floor, top)` y bounds.
+    Using the lower half excludes upper-body overhangs (rear wings, door mirrors)
+    while measuring the bumper and sill surface across a piece's own extent with
+    no padding window. Accepts `(n, 3, 3)` triangles or `(m, 3)` points."""
+    if not len(others):
+        empty = np.empty((0, 3), dtype=np.float64)
+        return empty, empty, 0.0, 0.0
+    pts = others.reshape(-1, 3)
+    floor, top = float(pts[:, 1].min()), float(pts[:, 1].max())
+    mid_y = (floor + top) / 2
+    if others.ndim == 3:
+        t_lo = others.min(axis=1)
+        t_hi = others.max(axis=1)
+    else:
+        t_lo = t_hi = others
+    low = t_lo[:, 1] <= mid_y
+    return t_lo[low], t_hi[low], floor, top
+
+
+def _gaps(pts: np.ndarray, t_lo: np.ndarray, t_hi: np.ndarray) -> tuple[float, float | None, bool, float]:
+    """`(rear_gap, side_gap, crosses_centre, side_sign)` from `pts` to lower-half body AABBs."""
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    centre = (lo + hi) / 2
+    behind = (t_hi[:, 0] >= lo[0]) & (t_lo[:, 0] <= hi[0])
+    rear_gap = max(0.0, float(lo[2] - t_lo[behind, 2].min())) if behind.any() else 0.0
+    crosses = bool(lo[0] <= 0 <= hi[0])
+    side = 1.0 if centre[0] > 0 else -1.0
+    beside = (t_hi[:, 2] >= lo[2]) & (t_lo[:, 2] <= hi[2])
+    if beside.any():
+        outer = float(t_hi[beside, 0].max()) if side > 0 else float((-t_lo[beside, 0]).max())
+        side_gap: float | None = max(0.0, outer - float((side * pts[:, 0]).max()))
+    else:
+        side_gap = None
+    return rear_gap, side_gap, crosses, side
+
+
+def _outward(pts: np.ndarray, t_lo: np.ndarray, t_hi: np.ndarray) -> list[tuple[tuple[float, float, float], float]]:
     """A piece's flow directions to try, each with how far the piece's end
     stays inside the body that way: straight back (always last), or first out of the side
     it is on when its outer end is nearer the body's side there than its rear
     end is to the body's back (GT1 cars' pipes behind the front wheels)."""
-    lo, hi = pts.min(axis=0), pts.max(axis=0)
-    centre = (lo + hi) / 2
-    tall = (body[:, 1] >= lo[1] - BODY_WINDOW) & (body[:, 1] <= hi[1] + BODY_WINDOW)
-    behind = body[tall & (body[:, 0] >= lo[0] - HORIZONTAL_WINDOW) & (body[:, 0] <= hi[0] + HORIZONTAL_WINDOW)]
-    rear_gap = max(0.0, float(lo[2] - behind[:, 2].min())) if len(behind) else 0.0
+    rear_gap, side_gap, crosses, side = _gaps(pts, t_lo, t_hi)
     # A piece spanning the centre line has no unique outward side. All 213
     # side candidates lie wholly on one side (at least 0.248 m clear).
-    if lo[0] <= 0 <= hi[0]:
+    if crosses:
         return [(BACK, rear_gap)]
-    side = 1.0 if centre[0] > 0 else -1.0
-    beside = body[tall & (body[:, 2] >= lo[2] - HORIZONTAL_WINDOW) & (body[:, 2] <= hi[2] + HORIZONTAL_WINDOW)]
-    side_gap = max(0.0, float((side * beside[:, 0]).max() - (side * pts[:, 0]).max())) if len(beside) else 0.0
-    if side_gap < min(rear_gap, SIDE_GAP):
-        return [((side, 0.0, 0.0), side_gap), (BACK, rear_gap)]
+    sg = 0.0 if side_gap is None else side_gap
+    if sg < min(rear_gap, SIDE_GAP):
+        return [((side, 0.0, 0.0), sg), (BACK, rear_gap)]
     return [(BACK, rear_gap)]
 
 
@@ -300,12 +330,12 @@ def find_tips(body, place) -> list[Tip]:
     in x order; without any, those of the pipes modelled in other sections
     (find_pipes)."""
     others = [s for s in body if not SECTION.match(s.name)]
-    points = _triangles(others, place).reshape(-1, 3)
-    tips = _tips(_triangles(exhaust_sections(body), place), points)
+    other_tris = _triangles(others, place)
+    tips = _tips(_triangles(exhaust_sections(body), place), other_tris)
     if tips:
         return tips
-    pipes = find_pipes(others, place)
-    return _tips(pipes, points) if len(pipes) else []
+    pipes = find_pipes(others, place, body_tris=other_tris)
+    return _tips(pipes, other_tris) if len(pipes) else []
 
 
 def _section_triangles(section, sub, place) -> np.ndarray:
@@ -317,10 +347,19 @@ def _section_triangles(section, sub, place) -> np.ndarray:
     return _place_pool(section.vertices_for(sub), place)[t_arr]
 
 
-def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float, top: float) -> bool:
+def _is_pipe(
+    tris: np.ndarray,
+    t_lo: np.ndarray,
+    t_hi: np.ndarray,
+    rear_min_z: float,
+    lamps: np.ndarray,
+    floor: float,
+    top: float,
+) -> bool:
     """Whether a connected piece is a tailpipe (find_pipes): a tube round the
     flow, back or out of the side it is on."""
-    lo, hi = tris.reshape(-1, 3).min(axis=0), tris.reshape(-1, 3).max(axis=0)
+    pts = tris.reshape(-1, 3)
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
     if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
         return False
     centre = (lo + hi) / 2
@@ -332,8 +371,7 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
     if area.sum() < 1e-8:
         return False
     n /= np.maximum(area, 1e-12)[:, None]
-    side = 1.0 if centre[0] > 0 else -1.0
-    near = body[(body[:, 1] >= lo[1] - BODY_WINDOW) & (body[:, 1] <= hi[1] + BODY_WINDOW)]
+    _, side_gap, crosses, _ = _gaps(pts, t_lo, t_hi)
     for axis, across in ((2, (0, 1)), (0, (2, 1))):
         size = (hi - lo)[list(across)]
         # MIN_SIZE also separates both dimensions of tubes from narrow
@@ -344,48 +382,50 @@ def _is_pipe(tris: np.ndarray, body: np.ndarray, lamps: np.ndarray, floor: float
         # trim rings end at 0.0054 m and tubes start at 0.0152 m.
         if (hi - lo)[axis] < MIN_THICK:
             continue
-        wall = np.abs(n[:, axis]) < PIPE_WALL
-        # More wall than end face (wall shares 0.408 to 0.568 under 10 mm MIN_THICK).
-        if area[wall].sum() <= area.sum() / 2:
+        an = np.abs(n[:, axis])
+        wall = an < PIPE_WALL
+        w_area = area[wall]
+        w_sum = float(w_area.sum())
+        # More wall than end face, and cylindrical on average (not a 45-degree cone).
+        if w_sum <= area.sum() / 2 or float((w_area * an[wall]).sum()) / w_sum >= PIPE_MEAN_WALL:
             continue
-        # The walls face every way round the axis: a tube, not a half-pipe, a
-        # scoop or a ring of louvres.
-        angle = np.arctan2(n[wall, across[1]], n[wall, across[0]])
-        sectors = np.bincount(
-            ((angle + np.pi) / (2 * np.pi) * PIPE_SECTORS).astype(int) % PIPE_SECTORS,
-            weights=area[wall],
-            minlength=PIPE_SECTORS,
-        )
-        if (sectors > PIPE_SECTOR_SHARE * area[wall].sum()).sum() < PIPE_SECTORS - PIPE_SECTORS_MISSED:
+        # The walls wrap round the axis with no wide angular gap: a rounded tube,
+        # not a half-pipe, scoop, or 90-degree rectangular box/frame.
+        u, v = n[wall, across[0]], n[wall, across[1]]
+        valid = np.hypot(u, v) > 1e-9
+        if valid.sum() < 3:
+            continue
+        ang = np.sort(np.arctan2(v[valid], u[valid]))
+        if float(max(np.diff(ang).max(), (ang[0] + 2 * math.pi) - ang[-1])) > PIPE_MAX_GAP + 1e-6:
             continue
         if axis == 2:
-            if len(near) and lo[2] - near[:, 2].min() > PIPE_REAR:
+            if len(t_lo) and lo[2] - rear_min_z > PIPE_REAR:
                 continue
         else:
-            beside = near[(near[:, 2] >= lo[2] - HORIZONTAL_WINDOW) & (near[:, 2] <= hi[2] + HORIZONTAL_WINDOW)]
-            if lo[0] <= 0 <= hi[0] or not len(beside):
+            if crosses or side_gap is None:
                 continue
             if centre[1] > floor + PIPE_MAX_SIDE_HEIGHT * (top - floor):
                 continue
-            if (side * beside[:, 0]).max() - (side * tris[:, :, 0]).max() > SIDE_GAP:
+            if side_gap > SIDE_GAP:
                 continue
         # A bezel surrounds a lamp in all three dimensions. All 19 such
-        # pieces contain a lamp centre, none of the 69 tubes do.
+        # pieces contain a lamp centre, none of the tubes do.
         return not ((lamps > lo) & (lamps < hi)).all(axis=1).any()
     return False
 
 
-def find_pipes(sections, place, *, sources=None) -> np.ndarray:
+def find_pipes(sections, place, *, sources=None, body_tris: np.ndarray | None = None) -> np.ndarray:
     """Triangles (n, 3, 3), DSF space, of the tailpipes a car without exhaust
     sections models in its bumper or body: the F40's three centre pipes are
     chrome tubes of `bumperRa`, the 360's four sit in its bumper, the Cerbera's
     and the Astra V8's exit under the doors. Each connected piece of a trim or
     chrome subsection (its finest LOD) is a pipe when it is a tube round the
-    flow (its walls, the triangles facing across the axis, face every way
-    round it), pipe-sized across, in the lower part of the body, and ends at
-    the body's rear (PIPE_REAR) or flush with its side (SIDE_GAP); with no lamp
-    or glass inside (a lamp's bezel). The underbody (`undercarriage`: springs
-    and dampers) and the door seals are no pipes."""
+    flow (its walls, the triangles facing closer to radial than axial, wrap
+    round the axis with no gap wider than PIPE_MAX_GAP), pipe-sized across, in
+    the lower part of the body, and ends at the body's rear (PIPE_REAR) or
+    flush with its side (SIDE_GAP); with no lamp or glass inside (a lamp's
+    bezel). The underbody (`undercarriage`: springs and dampers) and the door
+    seals are no pipes."""
     parts, lamps = [], []
     for section in sections:
         lods = {sub.lod for sub in section.subsections}
@@ -400,16 +440,18 @@ def find_pipes(sections, place, *, sources=None) -> np.ndarray:
                 lamps.append(tris.mean(axis=1))
             elif role in (fm.TRIM, fm.CHROME) and sub.material.lower() not in PIPE_SKIP_TECHNIQUES:
                 parts.append((id(section), id(sub), tris))
-    body = _triangles(sections, place).reshape(-1, 3)
-    if not parts or not len(body):
+    if body_tris is None:
+        body_tris = _triangles(sections, place)
+    t_lo, t_hi, floor, top = _body_profile(body_tris)
+    if not parts or not len(t_lo):
         return np.zeros((0, 3, 3))
-    floor, top = float(body[:, 1].min()), float(body[:, 1].max())
+    rear_min_z = float(t_lo[:, 2].min())
     lamp_centres = np.concatenate(lamps) if lamps else np.zeros((0, 3))
     found = []
     for section_id, sub_id, tris in parts:
         vid = _welded(tris)
         for p in _pieces(vid):
-            if _is_pipe(tris[p], body, lamp_centres, floor, top):
+            if _is_pipe(tris[p], t_lo, t_hi, rear_min_z, lamp_centres, floor, top):
                 found.append(tris[p])
                 if sources is not None:
                     sources.extend((section_id, sub_id, int(k)) for k in p)
@@ -723,7 +765,7 @@ def _refine_tip(tip: Tip, loops: list[_RimLoop], part_vids: set[int], end: float
 
 def _tips(tris: np.ndarray, others: np.ndarray) -> list[Tip]:
     """The openings of exhaust mesh `tris` against the rest of the body (`others`,
-    points), in x order."""
+    triangles or points), in x order."""
     return [tip for tip, _ in _tip_parts(tris, others)]
 
 
@@ -732,7 +774,8 @@ def _tip_parts(tris: np.ndarray, others: np.ndarray) -> list[tuple[Tip, np.ndarr
     if not len(tris):
         return []
     vid = _welded(tris)
-    pieces = [(p, _outward(tris[p].reshape(-1, 3), others)) for p in _pieces(vid)]
+    t_lo, t_hi, _, _ = _body_profile(others)
+    pieces = [(p, _outward(tris[p].reshape(-1, 3), t_lo, t_hi)) for p in _pieces(vid)]
     selected = _select_tips(tris, vid, pieces)
     # All three mixed sets in the roster are rear exits. A sill pipe can
     # run flush with the side on its way back. Recut along -z to recover

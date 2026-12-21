@@ -632,18 +632,42 @@ pipe), `CIT_DS4_11` (`-34.1 mm`, 88.0°), `FOR_MustangKingCobra_78` (`-32.6 mm`,
 
 
 
-**Fitted-rule audit (2026-11-05, updated 2026-12-18).** Classes as in
+**Window-free body profile, angular tube rules and circle-packing twin ratio (#529, 2026-12-21, confirmed-static).**
+Surveyed all 723 cached FH1/FM4 models (178 FH1 + 545 FM4) after #684 open-rim refinement to resolve eight of the ten remaining fitted constants:
+
+* **Body windows removed (`BODY_WINDOW`, `HORIZONTAL_WINDOW`):** replacing the padded vertex point-cloud filter with 2D AABB overlap against lower-half body triangles (`t_lo[:, 1] <= (floor + top) / 2`, excluding rear wings and door mirrors while spanning large bumper/sill triangles across the piece's own `[lo, hi]` extent) eliminates both window constants. Across all 723 models, 722 are unchanged at 80 mm `SIDE_GAP` and all 723 are unchanged at 90 mm `SIDE_GAP`.
+* **Side-exit inset (`SIDE_GAP = 0.09` m):** under the window-free lower-half triangle profile, fallback side pipes end at `63.30 mm` (`NIS_3_FairladyZ_03` / `NIS_46_FairladyZ_05`) and the next inner piece starts at `149.80 mm` (an `86.5 mm` gap). In `_outward`, real side exits reach `81.80 mm` (`FOR_SVTRaptor_12` second side pipe), `TVR_Sagaris_05`'s recessed rear-corner side pipes sit at `99.00` and `101.24 mm`, and false inner sill brackets start at `105.73 mm` (`SHE_CobraDaytona_65`). `0.09 m` sits in both the `81.80–99.00 mm` (`_outward`) and `63.30–149.80 mm` (`find_pipes`) gaps with zero regressions (`TVR_Sagaris_05` stays a miss).
+* **Fallback tube walls and enclosure (`PIPE_WALL`, `PIPE_MEAN_WALL`, `PIPE_MAX_GAP`):** replaces the fitted `0.5` wall threshold and 12-sector histogram (`PIPE_SECTORS`, `PIPE_SECTOR_SHARE`, `PIPE_SECTORS_MISSED`) on the 47 fallback bodies:
+  * Wall triangles: `|n · axis| < sqrt(0.5)` (`45°`, exact geometric boundary between radial walls and axial end faces), with wall majority `> 50%`.
+  * Cylindrical wall mean (`PIPE_MEAN_WALL = 0.5`, `cos 60°`): area-weighted mean `|n · axis|` over wall triangles separates all real tubes (`<= 0.426`, `OPE_5_AstraV8_03`; flared side exits `AUD_8_TTR_04` `0.372`, `NIS_12_Skyline_03` `0.382`) from 45° cones and countersunk fasteners (`>= 0.504`; `MER_1_CClass_11` `trunk/frame` at `0.597`).
+  * Angular enclosure (`PIPE_MAX_GAP = pi / 4` = `45°`): largest empty angular gap between radial wall normals around the axis. Real round/flared tubes end at `36.47°` (`HYU_VelosterRMR_11`), leaving a `10°` gap to `46.39°` (`FER_360_99` outer surround; `46.58°` `BEN_Continental_04` wide oval; `49.24°` `HYU_GenesisCoupeRMR_10` false `body/frame` struts; `70.74°` `LEX_CT200h_11` bumper frame; `>= 89.22°` rectangular boxes/rails).
+* **Twin-opening aspect (`TWIN_ASPECT = 2.0`):** exact geometric packing of two tangent circular pipes of diameter `h` side by side (`width >= 2h`) so quarter-width splits place two non-overlapping plumes inside the mouth. Across all 723 models, all ten distinct cars in `[1.8, 2.0)` are single oval/trapezoid/hexagonal outlets (or the F40's single outer oval pipe); four have 2-marker hosts and drop their spurious split (`2 → 1`).
+* **Still fitted (`DEPTH = 0.04`, `BOX_DEPTH = 0.12`):** decision-level sweeps across all 723 models confirm `DEPTH` has no clean gap (`38 mm` adds a piece on `SHE_Cobra427_65`, `42 mm` flips `AUD_2_R15TDI_09`, `MAS_300S_57` and `MIT_FTO_98`, and unrefined box tips drift continuously). `BOX_DEPTH` has an 18 mm zero-diff plateau (`110–120 mm`; `105 mm` drops `CHE_ImpalaSS_96` and shifts Vipers, `125 mm` recovers `CHE_ImpalaSS_96`'s second pipe, `135 mm` merges `HOL_*_CommodoreVE_11`), coupled to `DEPTH` for the 99 unrefined tips without planar rim loops. Both keep `TODO(fit, #529)`.
+
+Across all 723 cached models (`exhaust_mounts._bands` matches `find_tips` on 723/723), tips per car `0/1/2/3/4` move from `20/181/412/6/104` (1,439 tips) to `18/181/413/7/104` (1,444 tips). Exactly seven cars change markers (all visually reviewed):
+
+| Car | Tips / markers | What the views show |
+| --- | --- | --- |
+| `fm4/AUD_8_TTR_04` | `0 → 2` tips (`0 → 2` markers) | Both chrome side-exit exhausts ahead of the rear wheels recovered |
+| `fm4/NIS_12_Skyline_03` | `0 → 2` tips (`0 → 2` markers) | Both side-exit exhausts behind the front wheels recovered |
+| `fm4/BEN_7_Speed8_03` | `2 → 3` tips (`2 → 3` markers) | Missing right tailpipe recovered (existing centre diffuser socket at `x = 0` stays) |
+| `fm4/FOR_TransitSSV_11` | `1` tip (`2 → 1` markers) | Single oval tailpipe (`1.867`) no longer split |
+| `fm4/LAM_MurcielagoLP640_07` | `1` tip (`2 → 1` markers) | Single centre hexagonal outlet (`1.911`) no longer split |
+| `fm4/REN_MeganeRS250_10` | `1` tip (`2 → 1` markers) | Single centre trapezoid outlet (`1.993`) no longer split |
+| `fm4/SEA_LeonCupra_07` | `1` tip (`2 → 1` markers) | Single oval tailpipe (`1.839`) no longer split |
+
+**Fitted-rule audit (2026-11-05, updated 2026-12-21).** Classes as in
 `wheels.md`, with the roster evidence above for #529 and #684.
 
 | Rule | Class | Note | Issue |
 | --- | --- | --- | --- |
 | `ROLE` 0x4D, `MAX_MARKERS` 4, `MARKER_TYPE` 3, the flow along the marker's -z, `quaternion` | derived | FUN_0088E310, FUN_00881DD0; vanilla markers (139/289 tilted to rim normal) | |
 | `SECTION` (`exhaus*`) | derived | Forza's section names | |
-| Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_refine_tip`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; roster gaps for `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #684 |
-| Opening size, thickness, relative / absolute body inset and rear stagger | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
-| `DEPTH`, `BOX_DEPTH`, `BODY_WINDOW`, `HORIZONTAL_WINDOW`, `SIDE_GAP`, `TWIN_ASPECT` | fitted | No clear separation in the measured distributions | #529 |
-| Trim tube dimensions, wall majority, height and rear position, lamp containment, `PIPE_SKIP_*` | choice | Roster gaps, containment in the piece itself and Forza part names | #529 |
-| `PIPE_WALL`, `PIPE_SECTORS`, `PIPE_SECTOR_SHARE`, `PIPE_SECTORS_MISSED` | fitted | Wall direction and angular sampling unresolved | #529 |
+| Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_refine_tip`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; lower-half body-triangle profile (window-free); roster gaps for `SIDE_GAP`, `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #529, #684 |
+| Opening size, thickness, relative / absolute body inset, rear stagger, `SIDE_GAP` | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
+| `DEPTH`, `BOX_DEPTH` | fitted | Continuous trade-off on the 99 unrefined box tips and muffler Y-junctions | #529 |
+| `TWIN_ASPECT` (2.0) | derived | Geometric packing of two tangent circles of diameter `h` side by side (`w >= 2h`) | #529 |
+| Trim tube dimensions, wall majority, `PIPE_WALL` (`cos 45°`), `PIPE_MEAN_WALL`, `PIPE_MAX_GAP`, height and rear/side position, lamp containment, `PIPE_SKIP_*` | derived / choice | 45° radial/axial wall boundary, roster gaps for cylindrical mean (`0.426–0.504`) and angular enclosure (`36.5–46.4°`), containment in the piece itself and Forza part names | #529 |
 | Markers per tip, the twin split at the quarter widths, neighbour merging, outside-in doubling (`targets`, `set_count`) | choice | geometric definitions over Forza's tips and the host's records | |
 | No tip: the damage plan's body box map | choice | | |
 | `WELD` 1 mm | numeric | | |

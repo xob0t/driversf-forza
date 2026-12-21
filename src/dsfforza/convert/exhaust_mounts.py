@@ -43,14 +43,14 @@ def _template(tree):
 
 def _bands(body, place):
     others = [s for s in body if not exhaust.SECTION.match(s.name)]
-    points = exhaust._triangles(others, place).reshape(-1, 3)
+    other_tris = exhaust._triangles(others, place)
     sources = []
     tris = exhaust._triangles(exhaust.exhaust_sections(body), place, sources=sources)
-    found = exhaust._tip_parts(tris, points)
+    found = exhaust._tip_parts(tris, other_tris)
     if not found:
         sources.clear()
-        tris = exhaust.find_pipes(others, place, sources=sources)
-        found = exhaust._tip_parts(tris, points)
+        tris = exhaust.find_pipes(others, place, sources=sources, body_tris=other_tris)
+        found = exhaust._tip_parts(tris, other_tris)
     for tip, part in found:
         yield _entry(tip), [sources[i] for i in part]
 
