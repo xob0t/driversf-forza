@@ -41,6 +41,33 @@ constexpr uint32_t kRenderSnap = 0x0087A8E0;
 constexpr Byte kOriginalSnapMain[5] = {0xE8, 0x2C, 0xCE, 0xFF, 0xFF};
 constexpr Byte kOriginalSnapQueue[5] = {0xE8, 0xA5, 0xCB, 0xFF, 0xFF};
 
+// 008A3410 builds g_v4PerPanelData[64] (called from 0087DB6B main thread and
+// 008A21C1 render thread). It zero-fills all 64 slots to (0,0,0,0), then when
+// snapshot[+0x18C] == 0 (non-clean: any damage or displaced hinge such as a
+// raised 0x4C48 pop-up headlamp) loops over UPVH records and writes
+// (0,0,0,500.5f) for undamaged body >= 0 records, but skips body == -1 records
+// at 008A353B. In Vehicles_Functions.hlsl UnpackData_VS, data.w == 0 unpacks
+// damage.x = +0.5*x and damage.y = 2 - x (instead of 0 and 2 for 500.5f),
+// causing fake left-side (+x > 0) scratch/bare-metal bleed on bodyless panels
+// (pop-up headlamps, active aero, hubs/calipers; issue #916).
+using PanelDataBuildFn = void(__cdecl*)(
+    const Byte* snapshot,
+    const Byte* veh_visual,
+    float* out_panel_data,
+    uint32_t panel_count,
+    float* out_wheel_data,
+    uint32_t wheel_count,
+    const Byte* upvh_header,
+    const int32_t* traversal_list,
+    const void* body_state_ptrs);
+
+constexpr uint32_t kPanelDataCallMain = 0x0087DB6B;
+constexpr uint32_t kPanelDataCallRender = 0x008A21C1;
+constexpr uint32_t kPanelDataBuild = 0x008A3410;
+constexpr Byte kOriginalPanelDataMain[5] = {0xE8, 0xA0, 0x58, 0x02, 0x00};
+constexpr Byte kOriginalPanelDataRender[5] = {0xE8, 0x4A, 0x12, 0x00, 0x00};
+constexpr float kNeutralPanelDataW = 500.5f;  // Driver.exe [0x00E39B88] / 008A3636..008A3675
+
 // Private 16-bit descriptor kinds ("HL" animated, "LS" static mesh-pair swap),
 // matching panel_animation.POPUP_HEADLAMP and panel_animation.POPUP_SWAP.
 // Outside stock kinds 0..4: ignored by 00876C70 (wing audio), 0087D310 (tow),
@@ -204,6 +231,65 @@ void __fastcall hook_render_snapshot(
     apply_popup_visibility(vehicle);
 }
 
+void init_bodyless_panel_data(
+    const Byte* snapshot,
+    float* out_panel_data,
+    uint32_t panel_count,
+    float* out_wheel_data,
+    uint32_t wheel_count,
+    const Byte* upvh_header,
+    const int32_t* traversal_list)
+{
+    if (!snapshot || !out_panel_data || !upvh_header || !traversal_list || panel_count == 0) return;
+    // Matches 008A34DE: clean pass (snapshot[+0x18C] != 0) runs with g_fDamageEnabled == 0.
+    if (snapshot[0x18C] != 0) return;
+
+    const uint32_t record_count = read_field<uint32_t>(upvh_header, 0x10);
+    if (record_count == 0) return;
+    const Byte* records = upvh_header + 0x60;
+
+    // Traversal list holds (rec_idx, depth_delta) pairs terminated by rec_idx == -1 (008A350E).
+    const uint32_t max_steps = record_count < 256u ? record_count * 2u + 16u : 512u;
+    for (uint32_t step = 0; step < max_steps; ++step) {
+        const int32_t rec_idx = traversal_list[step * 2];
+        if (rec_idx == -1) break;
+        if (rec_idx < 0 || static_cast<uint32_t>(rec_idx) >= record_count) continue;
+
+        const Byte* rec = records + static_cast<uint32_t>(rec_idx) * 0x50;
+        if (read_field<uint16_t>(rec, 0x08) != 1) continue;       // type-1 panels only (wheels are 2/7)
+        if (read_field<int16_t>(rec, 0x1E) != -1) continue;       // body >= 0 already handled by 008A3410
+        const int16_t model = read_field<int16_t>(rec, 0x2A);
+        if (model < 0) continue;
+
+        const int16_t att = read_field<int16_t>(rec, 0x42);
+        if (att >= 0) {
+            if (out_wheel_data && static_cast<uint32_t>(att) < wheel_count) {
+                out_wheel_data[static_cast<uint32_t>(att) * 4u + 3u] = kNeutralPanelDataW;
+            }
+        } else if (static_cast<uint32_t>(model) < panel_count) {
+            out_panel_data[static_cast<uint32_t>(model) * 4u + 3u] = kNeutralPanelDataW;
+        }
+    }
+}
+
+void __cdecl hook_panel_data_build(
+    const Byte* snapshot,
+    const Byte* veh_visual,
+    float* out_panel_data,
+    uint32_t panel_count,
+    float* out_wheel_data,
+    uint32_t wheel_count,
+    const Byte* upvh_header,
+    const int32_t* traversal_list,
+    const void* body_state_ptrs)
+{
+    reinterpret_cast<PanelDataBuildFn>(kPanelDataBuild)(
+        snapshot, veh_visual, out_panel_data, panel_count, out_wheel_data, wheel_count,
+        upvh_header, traversal_list, body_state_ptrs);
+    init_bodyless_panel_data(
+        snapshot, out_panel_data, panel_count, out_wheel_data, wheel_count, upvh_header, traversal_list);
+}
+
 }  // namespace
 
 void mod_popup_lamps_init()
@@ -219,9 +305,16 @@ void mod_popup_lamps_init()
     if (!snap_main_ok || !snap_queue_ok) {
         dsf_log("popup_lamps: incompatible snapshot call sites (main=%d queue=%d)", snap_main_ok, snap_queue_ok);
     }
-    if (anim_ok || (snap_main_ok && snap_queue_ok)) {
-        dsf_log("popup_lamps: active for UPVH animation kinds 0x%04X (anim) and 0x%04X (swap)",
-                kPopupKind, kPopupSwapKind);
+    const bool pdata_main_ok =
+        patch_call(kPanelDataCallMain, reinterpret_cast<void*>(hook_panel_data_build), kOriginalPanelDataMain);
+    const bool pdata_render_ok =
+        patch_call(kPanelDataCallRender, reinterpret_cast<void*>(hook_panel_data_build), kOriginalPanelDataRender);
+    if (!pdata_main_ok || !pdata_render_ok) {
+        dsf_log("popup_lamps: incompatible panel-data call sites (main=%d render=%d)", pdata_main_ok, pdata_render_ok);
+    }
+    if (anim_ok || (snap_main_ok && snap_queue_ok) || (pdata_main_ok && pdata_render_ok)) {
+        dsf_log("popup_lamps: active for UPVH animation kinds 0x%04X (anim) and 0x%04X (swap), neutral bodyless panel data=%d",
+                kPopupKind, kPopupSwapKind, (pdata_main_ok && pdata_render_ok) ? 1 : 0);
     }
 }
 
@@ -233,12 +326,67 @@ namespace {
 int g_beacon_calls = 0;
 int g_dispatch_calls = 0;
 int g_snap_calls = 0;
+int g_pdata_calls = 0;
 int g_last_kind = -1;
 int g_last_reverse = -1;
 int g_last_queue = -1;
 int g_last_flag4 = -1;
 int g_last_flag5 = -1;
 Byte* g_alloc_states = nullptr;
+
+void __cdecl stub_panel_data_build(
+    const Byte* snapshot,
+    const Byte*,
+    float* out_panel_data,
+    uint32_t panel_count,
+    float* out_wheel_data,
+    uint32_t wheel_count,
+    const Byte* upvh_header,
+    const int32_t* traversal_list,
+    const void*)
+{
+    ++g_pdata_calls;
+    if (out_panel_data) memset(out_panel_data, 0, panel_count * 4u * sizeof(float));
+    if (out_wheel_data) memset(out_wheel_data, 0, wheel_count * 4u * sizeof(float));
+    if (!snapshot || snapshot[0x18C] != 0 || !upvh_header || !traversal_list) return;
+    const uint32_t record_count = read_field<uint32_t>(upvh_header, 0x10);
+    const Byte* records = upvh_header + 0x60;
+    for (uint32_t step = 0; step < 32u; ++step) {
+        const int32_t rec_idx = traversal_list[step * 2];
+        if (rec_idx == -1) break;
+        if (rec_idx < 0 || static_cast<uint32_t>(rec_idx) >= record_count) continue;
+        const Byte* rec = records + static_cast<uint32_t>(rec_idx) * 0x50;
+        const uint16_t type = read_field<uint16_t>(rec, 0x08);
+        const int16_t model = read_field<int16_t>(rec, 0x2A);
+        if (type == 2 && out_wheel_data && model >= 0 && static_cast<uint32_t>(model) < wheel_count) {
+            // Wheel blur/damage slot written by 008A3410.
+            out_wheel_data[static_cast<uint32_t>(model) * 4u + 3u] = 77.0f;
+            continue;
+        }
+        // Mirror 008A353B: skip body == -1 records; populate body >= 0 with a non-zero sentinel.
+        if (read_field<int16_t>(rec, 0x1E) == -1) continue;
+        if (out_panel_data && model >= 0 && static_cast<uint32_t>(model) < panel_count) {
+            out_panel_data[static_cast<uint32_t>(model) * 4u + 0u] = 0.25f;
+            out_panel_data[static_cast<uint32_t>(model) * 4u + 3u] = 123.0f;
+        }
+    }
+}
+
+void call_patched_pdata(
+    uint32_t site,
+    const Byte* snapshot,
+    float* out_panel_data,
+    uint32_t panel_count,
+    float* out_wheel_data,
+    uint32_t wheel_count,
+    const Byte* upvh_header,
+    const int32_t* traversal_list)
+{
+    const int32_t rel = *reinterpret_cast<const int32_t*>(site + 1);
+    auto fn = reinterpret_cast<PanelDataBuildFn>(site + 5 + rel);
+    fn(snapshot, nullptr, out_panel_data, panel_count, out_wheel_data, wheel_count,
+       upvh_header, traversal_list, nullptr);
+}
 
 void __fastcall stub_beacon(Byte*, void*) { ++g_beacon_calls; }
 
@@ -303,12 +451,17 @@ int mod_popup_lamps_selftest()
     if (kSnapCallMain + 5 + *reinterpret_cast<const int32_t*>(kSnapCallMain + 1) == kRenderSnap) return 4;
     if (*reinterpret_cast<const Byte*>(kSnapCallQueue) != 0xE8) return 5;
     if (kSnapCallQueue + 5 + *reinterpret_cast<const int32_t*>(kSnapCallQueue + 1) == kRenderSnap) return 6;
+    if (*reinterpret_cast<const Byte*>(kPanelDataCallMain) != 0xE8) return 7;
+    if (kPanelDataCallMain + 5 + *reinterpret_cast<const int32_t*>(kPanelDataCallMain + 1) == kPanelDataBuild) return 8;
+    if (*reinterpret_cast<const Byte*>(kPanelDataCallRender) != 0xE8) return 9;
+    if (kPanelDataCallRender + 5 + *reinterpret_cast<const int32_t*>(kPanelDataCallRender + 1) == kPanelDataBuild) return 10;
 
-    // Temporarily redirect 0087B920, 00876F20, and 0087A8E0 to stubs in the offline Driver.exe image.
-    Byte saved_beacon[5], saved_dispatch[5], saved_snap[5];
+    // Temporarily redirect 0087B920, 00876F20, 0087A8E0, and 008A3410 to stubs in the offline Driver.exe image.
+    Byte saved_beacon[5], saved_dispatch[5], saved_snap[5], saved_pdata[5];
     memcpy(saved_beacon, reinterpret_cast<void*>(kBeaconUpdate), 5);
     memcpy(saved_dispatch, reinterpret_cast<void*>(kPanelDispatch), 5);
     memcpy(saved_snap, reinterpret_cast<void*>(kRenderSnap), 5);
+    memcpy(saved_pdata, reinterpret_cast<void*>(kPanelDataBuild), 5);
     auto write_jmp = [](uint32_t va, void* dst) {
         *reinterpret_cast<Byte*>(va) = 0xE9;
         *reinterpret_cast<int32_t*>(va + 1) = static_cast<int32_t>(reinterpret_cast<uintptr_t>(dst) - (va + 5));
@@ -316,6 +469,7 @@ int mod_popup_lamps_selftest()
     write_jmp(kBeaconUpdate, reinterpret_cast<void*>(stub_beacon));
     write_jmp(kPanelDispatch, reinterpret_cast<void*>(stub_dispatch));
     write_jmp(kRenderSnap, reinterpret_cast<void*>(stub_render_snap));
+    write_jmp(kPanelDataBuild, reinterpret_cast<void*>(stub_panel_data_build));
 
     int errors = 0;
     auto check = [&](bool cond) {
@@ -537,9 +691,64 @@ int mod_popup_lamps_selftest()
     call_patched_snap(kSnapCallMain, vehicle, 1);
     check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == fh1_mask);
 
+    // 11. Bodyless panel data neutral .w (issue #916): test both 0087DB6B (main) and 008A21C1 (render).
+    static Byte upvh_buf[0x60 + 5 * 0x50];
+    static Byte snapshot[0x198];
+    static float panel_data[64 * 4];
+    static float wheel_data[8 * 4];
+    static const int32_t trav[12] = {0, 0, 1, 1, 2, 1, 3, 1, 4, 1, -1, 0};
+
+    memset(upvh_buf, 0, sizeof upvh_buf);
+    *reinterpret_cast<uint32_t*>(upvh_buf + 0x10) = 5;
+    auto set_pdata_rec = [&](int idx, uint16_t type, int16_t body, int16_t model, int16_t att) {
+        Byte* rec = upvh_buf + 0x60 + idx * 0x50;
+        *reinterpret_cast<uint16_t*>(rec + 0x08) = type;
+        *reinterpret_cast<int16_t*>(rec + 0x1E) = body;
+        *reinterpret_cast<int16_t*>(rec + 0x2A) = model;
+        *reinterpret_cast<int16_t*>(rec + 0x42) = att;
+    };
+    set_pdata_rec(0, 1, 0, 0, -1);     // body >= 0 panel -> stub writes (0.25, 0, 0, 123.0), hook must keep it
+    set_pdata_rec(1, 1, -1, 22, -1);   // bodyless pop-up panel -> hook sets .w = 500.5f
+    set_pdata_rec(2, 1, -1, 32, -1);   // bodyless high-index FM4 UP panel -> hook sets .w = 500.5f
+    set_pdata_rec(3, 1, -1, 5, 2);     // bodyless wheel-attached hub/caliper -> hook sets wheel_data[2].w = 500.5f
+    set_pdata_rec(4, 2, -1, 1, -1);    // wheel record (type 2) -> stub writes wheel_data[1].w = 77.0, hook must keep it
+
+    // 11a. Non-clean pass (snapshot[+0x18C] == 0) via main site (0087DB6B).
+    memset(snapshot, 0, sizeof snapshot);
+    g_pdata_calls = 0;
+    call_patched_pdata(kPanelDataCallMain, snapshot, panel_data, 64, wheel_data, 8, upvh_buf, trav);
+    check(g_pdata_calls == 1);
+    check(panel_data[0 * 4 + 0] == 0.25f && panel_data[0 * 4 + 3] == 123.0f);
+    check(panel_data[22 * 4 + 0] == 0.0f && panel_data[22 * 4 + 3] == kNeutralPanelDataW);
+    check(panel_data[32 * 4 + 0] == 0.0f && panel_data[32 * 4 + 3] == kNeutralPanelDataW);
+    check(panel_data[5 * 4 + 3] == 0.0f);  // att >= 0 wrote to wheel_data, not panel_data
+    check(wheel_data[2 * 4 + 3] == kNeutralPanelDataW);
+    check(wheel_data[1 * 4 + 3] == 77.0f);
+
+    // 11b. Non-clean pass via render site (008A21C1).
+    call_patched_pdata(kPanelDataCallRender, snapshot, panel_data, 64, wheel_data, 8, upvh_buf, trav);
+    check(g_pdata_calls == 2);
+    check(panel_data[22 * 4 + 3] == kNeutralPanelDataW);
+    check(panel_data[32 * 4 + 3] == kNeutralPanelDataW);
+    check(wheel_data[2 * 4 + 3] == kNeutralPanelDataW);
+
+    // 11c. Clean pass (snapshot[+0x18C] == 1): zero-filled by stub, hook leaves untouched.
+    snapshot[0x18C] = 1;
+    call_patched_pdata(kPanelDataCallMain, snapshot, panel_data, 64, wheel_data, 8, upvh_buf, trav);
+    check(g_pdata_calls == 3);
+    check(panel_data[0 * 4 + 3] == 0.0f && panel_data[22 * 4 + 3] == 0.0f && wheel_data[2 * 4 + 3] == 0.0f);
+
+    // 11d. Null pointer / small count guards do not crash.
+    snapshot[0x18C] = 0;
+    call_patched_pdata(kPanelDataCallRender, snapshot, panel_data, 10, nullptr, 0, upvh_buf, trav);
+    check(g_pdata_calls == 4 && panel_data[0 * 4 + 3] == 123.0f);
+    call_patched_pdata(kPanelDataCallMain, nullptr, panel_data, 64, wheel_data, 8, nullptr, nullptr);
+    check(g_pdata_calls == 5);
+
     memcpy(reinterpret_cast<void*>(kBeaconUpdate), saved_beacon, 5);
     memcpy(reinterpret_cast<void*>(kPanelDispatch), saved_dispatch, 5);
     memcpy(reinterpret_cast<void*>(kRenderSnap), saved_snap, 5);
+    memcpy(reinterpret_cast<void*>(kPanelDataBuild), saved_pdata, 5);
     return errors;
 }
 #endif

@@ -216,6 +216,43 @@ safe since `_split_seams` isolates charts) restores clean upper surfaces across 
 Confirmed in game on Range Rover 2012, X6 M, Express, TT RS (and vanilla 239 confirmed bare-metal
 door scrapes on dark paint are vanilla behaviour).
 
+**Keeping non-lamp paint and decals off the broken-lamp shatter tile (#916, confirmed-static, confirmed-runtime):**
+On SSIC `00122b6db3fa1227` (`1024x1024` DXT5), the dedicated bordered broken-lamp shatter tile
+lies at `x = [631..694], y = [201..445]` (`u ∈ [0.6162, 0.6777], v ∈ [0.1963, 0.4346]`),
+holding three solid broken-lamp blobs where both `B < 128` and `A < 128` (e.g. `B = 19, A = 18`).
+Two things previously let non-lamp paint/decal triangles inherit UV1 from this tile:
+
+1. `Uv1Field._keys` jumped from `("pc", pair, local)` straight to `("c", local)` with no
+   `("m", material)` step, pooling shared paint (`10122b9653b14e2a` / `001283358afd1027`) with
+   shared `GLOBAL_Chrome` (`00128338d7fd1027`, vanilla headlamp reflectors mapped onto the
+   shatter blobs). Any synthetic panel with no host triangles of its own (e.g. pop-up headlamps)
+   fell through to `("c", False)` and matched nearer headlamp reflectors.
+2. 19 of 150 vanilla hosts also map fixed headlight housing paint (roles 50/51) onto the shatter
+   tile (`1,028` / `1,197` triangles across all 150 hosts).
+
+A 721-car roster survey found **119 / 721 cars** (4,603 exterior paint triangles) with paint
+triangles on the shatter blobs — including 5 / 16 FH1 `0x4C48` pop-up cars (`MAZ_RX7_97` 138
+ext / 63 full, `FER_355Challenge_95` 19 / 18, `LAM_DiabloSV_97`, `FER_F40_87`, `FER_GTO_84`)
+and 16 / 30 FM4 `0x4C53` pop-up cars (`FER_512TR_91` 278 / 50, `LOT_Esprit_02`,
+`DOD_ChargerDaytona_69`, `MAZ_RX7SpiritR_02` 142 / 89, etc.).
+
+Fix (`src/dsfforza/convert/damage/uv.py`, `host_cache.py`, `plan.py`):
+- Decode both blue and alpha channels of `00122b6db3fa1227` (`_decal_ba`) and exclude charts
+  sampling a shatter blob (`B < 128` and `A < 128` inside `[631..694] × [201..445]`) from
+  non-lamp groups (`pm`, `pc`, `m`, `c`) while keeping them in `lamp_p`/`lamp` and `all`.
+  Across all 150 vanilla hosts this filters 5.31% of host triangles (`70,577 / 1,330,231`),
+  and every host retains >= 378 clean paint triangles.
+- Insert `("m", material)` before `("c", local)` in `Uv1Field._keys` (and remap `("m", ...)`
+  UIDs in `host_cache._swap_uv1`), and resolve exterior local decals (`FORZA_Decal_*`) via
+  `DamagePlan._paint_mat(f)` (`SHARED_EXTERIOR["paint"]` when present).
+- On the 5-car test batch (`MAZ_RX7_97`, `FER_355Challenge_95`, `FER_512TR_91`,
+  `MAZ_RX7SpiritR_02`, `POR_997Turbo_07`), non-lamp paint triangles on the shatter tile drop to
+  **0 / 0** (ext / full) on all 5 cars while lit-lamp shatter triangles stay unchanged and
+  `render_compare diff` (`out/rc/popup-decal-uv1`) reports `0 drawn differently, 5 alike`.
+- Confirmed in game in paired headless VM runs `vm1-20261222-010800` (before) vs
+  `vm1-20261222-011215` (after) on `MAZ_RX7_97`, `FER_355Challenge_95`, `FER_512TR_91`, and
+  `MAZ_RX7SpiritR_02`.
+
 ### 4. MODL parts and UPVH patching
 
 Each panel's triangles go into its own MODL part (masks 4, 8, 16) and merged per material into
