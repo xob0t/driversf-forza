@@ -93,6 +93,9 @@ param(
     [string]$GameRootFrom, # folder whose files replace the game folder's root files of the same name (run-series.ps1 -Vm:
                          # the host game folder's current dsf_enhanced.asi and .ini); -Override wins. result.json
                          # "dsfEnhanced" records the .asi and .ini used, "gameRoot" the game folder's root file hashes.
+    [string]$SaveIn,     # -Vm only: guest folder whose savegames files replace Documents\...\reloaded\savegames before
+                         # launching Driver.exe (autosave.dat + optional side file; run-series.ps1 -Vm -SaveIn)
+    [switch]$CopySave,   # copy Documents\...\reloaded\savegames into <RunDir>\save after Driver.exe exits (also on with -Asi or -SaveIn)
     [string]$GameDir = 'C:\Game',
     [string]$RepoDir = 'C:\Repo',
     [string]$OutputDir = 'C:\Output',
@@ -793,6 +796,25 @@ try {
     $result.archiveSize = (Get-Item $Archive).Length
     Note 'run folder built'
 
+    # -SaveIn (-Vm only): replace the guest's savegames folder with the staged files before launch.
+    $saves = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Ubisoft\Driver San Francisco\reloaded\savegames'
+    if ($SaveIn) {
+        if ($OnHost) { throw '-SaveIn is for -Vm only (never overwrite the host profile savegames)' }
+        if (-not (Test-Path -LiteralPath (Join-Path $SaveIn 'autosave.dat') -PathType Leaf)) {
+            throw "-SaveIn has no autosave.dat: $SaveIn"
+        }
+        New-Item -ItemType Directory -Force -Path $saves | Out-Null
+        Get-ChildItem -LiteralPath $saves -File -ErrorAction SilentlyContinue | Remove-Item -Force
+        foreach ($file in Get-ChildItem -LiteralPath $SaveIn -File) {
+            $dest = Join-Path $saves $file.Name
+            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+            [IO.File]::SetAttributes($dest, 'Normal')
+        }
+        $staged = @(Get-ChildItem -LiteralPath $saves -File | ForEach-Object Name | Sort-Object)
+        $result.saveIn = $staged
+        Note "save staged from ${SaveIn}: $($staged -join ', ')"
+    }
+
     # Launch and wait for the window.
     $result.stage = 'launch'
     # A guest Start menu left open (run 20261022-223030: a Windows key stuck down from an
@@ -1292,16 +1314,18 @@ catch {
     Note "error: $($result.error)"
 }
 finally {
+    if (-not $KeepRunning) { Get-Process Driver -ErrorAction SilentlyContinue | Stop-Process -Force; Wait-Process -Name Driver -Timeout 15 -ErrorAction SilentlyContinue }
     foreach ($path in (Join-Path $RunPath 'Driver.log'), (Join-Path $RunPath 'dsf_enhanced.log')) {
         if (Test-Path $path) { Copy-Item $path $RunDir }
     }
     if ($Asi) { Get-ChildItem (Join-Path $RunPath 'plugins') -Filter *.log -ErrorAction SilentlyContinue | Copy-Item -Destination $RunDir }
-    # The guest's save folder (the host profile's copy, kept until the sandbox restarts): autosave.dat
+    # The guest's save folder (the host profile's copy, or -SaveIn): autosave.dat
     # and dsfcars.asi's side file dsfcars-garage.dat (research/asi.md).
     $saves = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Ubisoft\Driver San Francisco\reloaded\savegames'
-    if ($Asi -and (Test-Path $saves)) {
+    if (($Asi -or $CopySave -or $SaveIn) -and (Test-Path $saves)) {
         $saveOut = New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'save')
-        Get-ChildItem $saves -File -ErrorAction SilentlyContinue | Copy-Item -Destination $saveOut.FullName
+        Get-ChildItem $saves -File -ErrorAction SilentlyContinue | Copy-Item -Destination $saveOut.FullName -Force
+        $result.saveOut = @(Get-ChildItem -LiteralPath $saveOut.FullName -File -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
     }
     # DriverNGHook's crash handler writes a minidump next to the exe.
     Get-ChildItem $RunPath -Filter *.dmp -ErrorAction SilentlyContinue |
@@ -1316,7 +1340,6 @@ finally {
         $result.probeLines = @(Select-String -LiteralPath (Join-Path $RunDir 'Driver.log') -Pattern '\[dsfforza\] ' |
             ForEach-Object { $_.Line.Trim() })
     }
-    if (-not $KeepRunning) { Get-Process Driver -ErrorAction SilentlyContinue | Stop-Process -Force; Wait-Process -Name Driver -Timeout 15 -ErrorAction SilentlyContinue }
     $memorySummary = Stop-MemorySampler
     if ($memorySummary) { $result.memory = $memorySummary }
     $result.running = [bool](Get-Process Driver -ErrorAction SilentlyContinue)

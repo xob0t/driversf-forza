@@ -94,6 +94,9 @@ param(
     [switch]$OnHost,
     [switch]$Vm,
     [string]$VmId,                # with -Vm: this VM only (1, 2, or a name; vm-common.ps1)
+    [string]$SaveIn,              # -Vm: host savegames folder (autosave.dat + optional side file) staged into the guest instead of the host profile's savegames
+    [string]$SaveOut,             # -Vm: copy the guest's savegames folder here after a finished run (the run folder also keeps its copy in <runDir>\save\)
+    [switch]$CopySave,            # copy the savegames folder into <runDir>\save even without -Asi (set automatically by -SaveIn / -SaveOut)
     [string]$GamePath = $env:DSF_GAME_DIR,
     [string]$HostRunPath,          # default: <game drive>\dsfforza-run (same volume, for hard links)
     [string]$Resolution = '1280x720'
@@ -110,6 +113,22 @@ $hostState = Join-Path $outputHost 'host-session'
 $pauseFlag = Join-Path $repo 'out\wsb-pause'
 if ($OnHost -and $Vm) { throw '-OnHost and -Vm exclude each other' }
 if (-not $OnHost) { $Vm = $true }
+if ($OnHost -and ($SaveIn -or $SaveOut)) { throw '-SaveIn and -SaveOut are for -Vm only (never overwrite the host profile savegames)' }
+$saveInFull = $null
+if ($SaveIn) {
+    $saveInFull = if ([IO.Path]::IsPathRooted($SaveIn)) { [IO.Path]::GetFullPath($SaveIn) } else { [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $SaveIn)) }
+    if (-not (Test-Path -LiteralPath $saveInFull -PathType Container)) { throw "-SaveIn: no folder $SaveIn" }
+    if (-not (Test-Path -LiteralPath (Join-Path $saveInFull 'autosave.dat') -PathType Leaf)) { throw "-SaveIn: no autosave.dat in $SaveIn" }
+}
+$saveOutFull = $null
+if ($SaveOut) {
+    $saveOutFull = if ([IO.Path]::IsPathRooted($SaveOut)) { [IO.Path]::GetFullPath($SaveOut) } else { [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $SaveOut)) }
+    $hostProfileDir = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Ubisoft\Driver San Francisco')).TrimEnd('\')
+    $saveOutNorm = $saveOutFull.TrimEnd('\')
+    if ($saveOutNorm -eq $hostProfileDir -or $saveOutNorm.StartsWith("$hostProfileDir\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "-SaveOut must not point into the host Driver profile ($hostProfileDir)"
+    }
+}
 if ($Labels -and $Labels.Count -ne $Archives.Count) { throw "-Labels has $($Labels.Count) names for $($Archives.Count) archives" }
 if ($Overlay -and $Overlay.Count -ne 1 -and $Overlay.Count -ne $Archives.Count) { throw "-Overlay has $($Overlay.Count) folders for $($Archives.Count) archives" }
 foreach ($folder in @($Overlay | Where-Object { $_ })) { if (-not (Test-Path -LiteralPath $folder -PathType Container)) { throw "-Overlay: no folder $folder" } }
@@ -147,7 +166,7 @@ if (-not $Asi -and -not $NoAsi) {
 $seriesArgs = $PSBoundParameters
 $ownParameters = $MyInvocation.MyCommand.Parameters
 $passThrough = @((Get-Command $runTest).Parameters.Keys | Where-Object {
-    $ownParameters.ContainsKey($_) -and $_ -notin 'Archive', 'Asi', 'Override', 'LuaFiles', 'Overlay', 'OnHost' })
+    $ownParameters.ContainsKey($_) -and $_ -notin 'Archive', 'Asi', 'Override', 'LuaFiles', 'Overlay', 'OnHost', 'SaveIn' })
 
 # One series at a time: the guest runs one game and runs\latest.txt names the
 # newest run, so concurrent series would read each other's results. Callers
@@ -527,6 +546,14 @@ try {
                 Copy-Item -LiteralPath $overlayDir -Destination (Join-Path $runDir 'overlay') -Recurse
                 $guestValues.Overlay = "C:\Output\runs\$stamp\overlay"
             }
+            # -SaveIn: copy into the run folder so the guest stages it before Driver.exe starts
+            # (also across a VM restart or load retry), leaving the host profile untouched.
+            if ($saveInFull) {
+                $stageSave = New-Item -ItemType Directory -Force -Path (Join-Path $runDir 'save-in')
+                Get-ChildItem -LiteralPath $saveInFull -File | Copy-Item -Destination $stageSave.FullName -Force
+                $guestValues.SaveIn = "C:\Output\runs\$stamp\save-in"
+            }
+            if ($saveOutFull -or $saveInFull) { $guestValues.CopySave = $true }
             # The VM's settings as its session runs with them (vmware.log), beside the run's results.
             $script:vmSession = Get-VmSessionSettings
             $script:vmSession | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDir 'vm.json') -Encoding ASCII
@@ -585,9 +612,24 @@ try {
                 $(if ($mem) { "; peaks: GPU $($mem.maxGpuSharedMB) MB, Driver.exe private $($mem.driverPeakPrivateMB) MB, guest used $($mem.peakUsedMB) MB (min available $($mem.minAvailableMB) MB)" } else { '' })
         }
         Show-GpuMemory $r
+        $retrying = $false
         if ((Test-LoadFailure $r) -and -not $queue[$qi].Retry) {
             "  the world didn't load; retrying once"
             $queue.Insert($qi + 1, [pscustomobject]@{ Archive = $archive; Index = $queue[$qi].Index; Retry = $true })
+            $retrying = $true
+        }
+        if ($Vm -and $saveOutFull -and -not $retrying) {
+            $runSave = Join-Path $runDir 'save'
+            if ($r.stage -eq 'finished' -and -not $r.crashed -and -not $r.error -and
+                (Test-Path -LiteralPath (Join-Path $runSave 'autosave.dat') -PathType Leaf)) {
+                New-Item -ItemType Directory -Force -Path $saveOutFull | Out-Null
+                Get-ChildItem -LiteralPath $saveOutFull -File -ErrorAction SilentlyContinue | Remove-Item -Force
+                Get-ChildItem -LiteralPath $runSave -File | Copy-Item -Destination $saveOutFull -Force
+                $exported = @(Get-ChildItem -LiteralPath $saveOutFull -File | ForEach-Object Name | Sort-Object)
+                "  save exported -> $saveOutFull ($($exported -join ', '))"
+            } else {
+                "  WARNING: -SaveOut not exported (stage=$($r.stage), crashed=$([bool]$r.crashed), error=$($r.error))"
+            }
         }
         $r.probeLines | Where-Object { $_ -match 'id \d+:' -and $_ -notmatch 'cockpit t\d+ speed' -and $_ -notmatch '\] dy \d' } | ForEach-Object { "  $_" }
         $speeds = @($r.probeLines | Where-Object { $_ -match 'cockpit t\d+ speed ([\d.]+) m/s ([\d.]+) mph' } |

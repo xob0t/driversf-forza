@@ -1,5 +1,4 @@
-"""tools/wsb/run-series.ps1: an archive past the vanilla reader (1100 root entries, 2 GiB)
-without -Asi stops before the series waits for a VM (issue #224). Offline, a few seconds.
+"""tools/wsb/run-series.ps1 offline argument checks (reader limits, VM save carryover).
 
 uv run python -m tests run_series
 """
@@ -15,6 +14,7 @@ from pathlib import Path
 from dsfforza import REPO
 
 SCRIPT = REPO / "tools" / "wsb" / "run-series.ps1"
+GARAGE_TESTS = REPO / "tools" / "asi" / "test" / "garage-tests.ps1"
 
 
 def _run_series(archive: Path, *extra: str, vm_flag: bool = True) -> subprocess.CompletedProcess:
@@ -65,3 +65,67 @@ def test_archive_past_the_vanilla_reader_needs_asi():
             assert "root entries" not in output and "no-such-vm" in output, output
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_save_carryover_argument_guards():
+    (REPO / "out").mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix="test-run-series-save-", dir=REPO / "out"))
+    try:
+        archive = _archive(folder, 1100)
+        empty_dir = folder / "empty"
+        empty_dir.mkdir()
+        valid_save = folder / "save-in"
+        valid_save.mkdir()
+        (valid_save / "autosave.dat").write_bytes(b"\x00" * 16)
+        save_out = folder / "save-out"
+
+        # -SaveIn / -SaveOut are refused with -OnHost.
+        for extra in (("-OnHost", "-SaveIn", str(valid_save)), ("-OnHost", "-SaveOut", str(save_out))):
+            res = _run_series(archive, *extra, vm_flag=False)
+            assert res.returncode != 0
+            out = res.stdout + res.stderr
+            assert "for -Vm only" in out, out
+
+        # Missing folder or missing autosave.dat in -SaveIn fails before touching the VM pool.
+        res = _run_series(archive, "-SaveIn", str(folder / "missing"))
+        assert res.returncode != 0
+        assert "no folder" in res.stdout + res.stderr, res.stdout + res.stderr
+
+        res = _run_series(archive, "-SaveIn", str(empty_dir))
+        assert res.returncode != 0
+        assert "no autosave.dat" in res.stdout + res.stderr, res.stdout + res.stderr
+
+        # -SaveOut inside the host Driver profile is refused.
+        docs = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-Command", "[Environment]::GetFolderPath('MyDocuments')"],
+            text=True,
+            timeout=30,
+        ).strip()
+        host_profile = Path(docs) / "Ubisoft" / "Driver San Francisco" / "reloaded" / "savegames"
+        res = _run_series(archive, "-SaveOut", str(host_profile))
+        assert res.returncode != 0
+        assert "host Driver profile" in res.stdout + res.stderr, res.stdout + res.stderr
+
+        # Valid -SaveIn and -SaveOut pass validation and reach the VM pool.
+        res = _run_series(archive, "-SaveIn", str(valid_save), "-SaveOut", str(save_out))
+        assert res.returncode != 0
+        assert "no-such-vm" in res.stdout + res.stderr, res.stdout + res.stderr
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_garage_tests_requires_savedir_for_vm_vanilla():
+    args = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(GARAGE_TESTS),
+        "-Only",
+        "vanilla",
+        "-Vm",
+    ]
+    res = subprocess.run(args, check=False, capture_output=True, text=True, timeout=60)
+    assert res.returncode != 0
+    assert "-SaveDir" in res.stdout + res.stderr, res.stdout + res.stderr
