@@ -423,3 +423,56 @@ def test_slash_cut_straight_pipe_places_marker_on_rim_plane():
     assert abs(tip.centre[2] + 2.10) < 1e-3, tip  # rim plane centre, not overhang at -2.123
     expected = (0.0, -math.sin(rad), -math.cos(rad))
     assert sum(a * b for a, b in zip(tip.direction, expected)) > 0.999, tip
+
+
+def test_pipe_angular_gap_and_cone_rejection():
+    body = _body()
+    # A 4-sided rectangular box along z has 90-degree normal gaps (> PIPE_MAX_GAP = 45 deg): rejected.
+    box = _tube((0.0, 0.2), 0.04, 1.95, 2.12, n=4)
+    assert exhaust.find_tips([body, _section("bumperRa", box)], Placement(0, 0)) == []
+    # An 8-sided (45-deg gap) tube passes.
+    oct_tube = _tube((0.0, 0.2), 0.04, 1.95, 2.12, n=8)
+    assert len(exhaust.find_tips([body, _section("bumperRa", oct_tube)], Placement(0, 0))) == 1
+    # A 55-deg cone (|n . z| ~ 0.57 > PIPE_MEAN_WALL = 0.5, like a countersunk mount) is rejected.
+    n = 16
+    r0, r1, z0, z1 = 0.005, 0.025, 2.085, 2.115  # slope dr/dz = 0.02/0.03 -> |n_z| = 0.555
+    cone = []
+    for k in range(n):
+        a0, a1 = 2 * math.pi * k / n, 2 * math.pi * (k + 1) / n
+        p00 = (r0 * math.cos(a0), 0.2 + r0 * math.sin(a0), z0)
+        p01 = (r0 * math.cos(a1), 0.2 + r0 * math.sin(a1), z0)
+        p10 = (r1 * math.cos(a0), 0.2 + r1 * math.sin(a0), z1)
+        p11 = (r1 * math.cos(a1), 0.2 + r1 * math.sin(a1), z1)
+        cone += [(p00, p10, p01), (p01, p10, p11)]
+    assert exhaust.find_tips([body, _section("trunk", cone)], Placement(0, 0)) == []
+    # A mildly flared side pipe (slope ~20 deg, |n_x| ~ 0.34 < PIPE_MEAN_WALL) passes.
+    flared = []
+    for k in range(n):
+        a0, a1 = 2 * math.pi * k / n, 2 * math.pi * (k + 1) / n
+        p00 = (0.85, 0.15 + 0.035 * math.sin(a0), 0.6 + 0.035 * math.cos(a0))
+        p01 = (0.85, 0.15 + 0.035 * math.sin(a1), 0.6 + 0.035 * math.cos(a1))
+        p10 = (0.90, 0.15 + 0.053 * math.sin(a0), 0.6 + 0.053 * math.cos(a0))
+        p11 = (0.90, 0.15 + 0.053 * math.sin(a1), 0.6 + 0.053 * math.cos(a1))
+        flared += [(p00, p10, p01), (p01, p10, p11)]
+    (tip,) = exhaust.find_tips([body, _section("body", flared)], Placement(0, 0))
+    assert tip.direction[0] < -0.9
+
+
+def test_twin_aspect_uses_circle_packing_ratio():
+    # Width/height = 1.9 (< 2.0): single wide oval takes 1 marker even on a 2-marker host.
+    oval = exhaust.Tip((0.0, 0.2, -2.1), exhaust.BACK, (0.19, 0.10))
+    out, report = exhaust.patch_upvh(_host(TWIN_HOST), [oval])
+    assert report["count"] == [2, 1] and len(exhaust.host_markers(out)) == 1
+    # Width/height = 2.0: fits two tangent circles side by side, keeps both host markers.
+    twin = exhaust.Tip((0.0, 0.2, -2.1), exhaust.BACK, (0.20, 0.10))
+    out, report = exhaust.patch_upvh(_host(TWIN_HOST), [twin])
+    assert "count" not in report and len(exhaust.host_markers(out)) == 2
+
+
+def test_body_profile_ignores_upper_wing_overhang():
+    # A high rear wing hanging 1.5 m past the rear bumper must not inflate rear_gap
+    # and reject the real tailpipe (window-free lower-half body profile).
+    wing = _section("winga", [((-0.8, 1.25, 3.6), (0.8, 1.25, 3.6), (0.0, 1.25, 3.4))])
+    pipe = _section("exhausta", _tube((0.45, 0.2), 0.04, 1.8, 2.12))
+    (tip,) = exhaust.find_tips([_body(), wing, pipe], Placement(0.0, 0.0))
+    assert abs(tip.centre[2] + 2.12) < 1e-3 and tip.gap < 0.01
