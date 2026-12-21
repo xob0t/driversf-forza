@@ -288,13 +288,44 @@ Vantage '77 and Barracuda '68: `glass*F` ahead of eye on 1,094/1,094, `glass*R` 
 871/905, `glass*M` ahead on 133/280), eligibility uses eye position (`Donors.eye_z`).
 
 **Rule (`glass.donor_library`, `glass.mismatch`, `InteriorGlass._kind`, `_match`):** All 527
-single-pane vanilla donor windows (143 windscreen, 113 rear, 142 left side, 129 right side;
-previously 141 windscreen / 115 rear before #855 and 117 rear / 141 left / 128 right before
-#775) form the donor pool. Each converted
+single-pane vanilla donor windows (143 windscreen, 112 rear, 142 left side, 130 right side;
+previously 113 rear / 129 right before #856, 141 windscreen / 115 rear before #855, and 117
+rear / 141 left / 128 right before #775) form the donor pool. Each converted
 windscreen, rear window, or side window whose front edge is at or ahead of `Donors.eye_z`
 picks the donor of its kind/side minimising the RMS corner move
 `sqrt(mean(|d|^2 + 2(1 - cos phi) * mean|r|^2))` relative to box centres (best pairs first,
 each donor used at most once per car). Side glass behind the eye and roof glass take none.
+
+**Overlay-only vanilla windows (`HostWindow._pane_tris`, `_build_host_window`, #856):** Across
+all 150 vanilla interiors (682 `HostWindow`s), 9 `ov > 0` windows lack `"surface"` smear
+triangles: 5 carry interior exterior-slot glass (`196 (8, 9)/(10, 11)`, `201 (0, 17)/(0, 19)/
+(12, 18)`), 2 are overlay-only with no exterior glass (`231 (0, 0)` rear, `278 (7, 9)` side),
+and 2 are overlay-only with exterior glass on the same panel record — vanilla Cobra `248`'s
+right and left wind-wings (`(0, 4)`, 82 tris; `(0, 6)`, 101 tris; each 60 exterior tris on
+`side_front`/`side_rear` with `ext_proj=(0.165, 0.061, 0.055)`). Because `host_windows()`
+classified `HostWindow.sideways` on `self.tris` alone (perpendicular crack/shard fins) before
+attaching `exterior`, `248 (0, 4)` (`int_proj=(0.0042, 0.0039, 0.0046)`, `az > ax`) entered
+the `"rear"` donor pool framed along `x` with its 32 edge-strip exterior triangles kept
+instead of the 34 pane triangles, and both `(0, 4)` and `(0, 6)` framed on normals skewed
+`49.8°` and `37.5°` off the physical glass (`n=(±0.916, 0.299, 0.268)`). Building each
+`HostWindow` with record-matched exterior glass before `host_kinds()` (probing overlay-only
+windows from `ext`, restricted to the overlay's side of `x = 0` when one-sided so shared
+multi-pane `(0, 0)` records stay isolated) and classifying/framing overlay-only windows from
+`_pane_tris()` (`self.exterior` when interior surface is absent, else `self.tris`) moves
+`248 (0, 4)` to `kind="side", side=-1` (`34/60` exterior pane tris, mirror-symmetric with
+`(0, 6)` at `half=(0.140, 0.145)`), leaves all other 680 `HostWindow`s (525 donors) unchanged,
+and preserves `0 / 215,734` identity-move drops across all 527 donors (pool `113 -> 112` rear,
+`129 -> 130` right side). Roster survey (712 converted cached cockpits, 2,779 matched windows;
+693 `lod0`, 2,699 windows): 28 windows across 22 cars change (18 donor changes on 17 cars plus
+10 windows keeping `248 (0, 6)` with its un-skewed frame) — 2 rear windows leave `248 (0, 4)`
+for genuine rear donors (`fh1/FOR_GT40_66` `glassr/rear` -> `125 (19, 21)`, `fm4/KOE_CCX_06`
+`glassr/rear` -> `200 (20, 24)`), 13 right vent windows newly select `248 (0, 4)` (all
+improving RMS by `-0.6..-18.1 mm`, e.g. `PLY_Barracuda_68` `23.5 -> 11.0 mm`, `BMW_30CSL_71`
+`55.9 -> 39.0 mm`, `ALF_Spider_86` `18.1 -> 0.0 mm`), 1 left vent window newly selects
+`248 (0, 6)` (`BEN_7_Speed8_03`), and `CHE_2_MonteCarloSS_11`'s left A-pillar/body panes
+re-rank off `248 (0, 6)`. Confirmed in game via paired headless VM `-GlassLadder`
+(`vm2-20261221-073353` before vs `vm2-20261221-073721` after on `FOR_GT40_66`, `KOE_CCX_06`,
+`PLY_Barracuda_68`, `BMW_30CSL_71`, `BMW_M3E30_91`: `stage=finished, crashed=False`).
 
 **Centreline-spanning windscreen selection (`host_kinds`, `_spans_centre`, #855):** Across all
 150 vanilla interiors (144 with glass, 6 without), every windscreen spans the car's `x = 0`

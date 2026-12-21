@@ -1012,6 +1012,17 @@ class HostWindow:
         pts = [p for t in self.tris for p in t[0]]
         return tuple(sum(p[a] for p in pts) / len(pts) for a in range(3))
 
+    def _pane_tris(self) -> list:
+        """Pane geometry for classifying and framing this window: its interior
+        triangles when it carries interior glass surface (smear or exterior-slot
+        pane), else its record's exterior glass when present (for overlay-only
+        windows like Cobra 248's wind-wings, whose interior mesh consists purely
+        of perpendicular crack/shard fins), else its interior triangles (#856)."""
+        layers = {id(t) for t in self.overlay}
+        if any(id(t) not in layers for t in self.tris) or not self.exterior:
+            return [t[0] for t in self.tris]
+        return list(self.exterior)
+
     @cached_property
     def sideways(self) -> bool:
         """Whether this window faces sideways rather than fore/aft.
@@ -1021,8 +1032,9 @@ class HostWindow:
         (vanilla Countach 210 doors at 52.7 deg, Diablo 211 quarter lights at
         48.4 deg, #775) satisfy `_sloped_side`: `ax > az` on one side of
         `x = 0`, while wraparound windscreens/rear windows span `x = 0` and
-        split rear doors face aft (`az > ax`)."""
-        tris = [t[0] for t in self.tris]
+        split rear doors face aft (`az > ax`). Overlay-only windows with
+        exterior glass on their record classify from `self.exterior` (#856)."""
+        tris = self._pane_tris()
         return _sideways(tris) or _sloped_side(tris)
 
     @cached_property
@@ -1041,11 +1053,13 @@ class HostWindow:
     def frame(self) -> tuple:
         """(u axis, v axis, outward normal, _Pane) of the window, framed like a
         converted window of its kind (SlotMapper: u along x for windscreens and
-        rear windows, along -z for side glass; v down the glass)."""
+        rear windows, along -z for side glass; v down the glass). Overlay-only
+        windows with exterior glass frame from their exterior pane rather than
+        perpendicular crack/shard fins (#856)."""
         frames = SlotMapper()
         section = "glasslf" if self.sideways else "glassf"
-        for tri in self.tris:
-            group = frames.add(section, tri[0])
+        for pts in self._pane_tris():
+            group = frames.add(section, pts)
         _, a_axis, b_axis, *_ = frames._frame(group)
         outward = frames.normal(group)
         items = [(tri[0], (outward,) * 3, tri[2], b"") for tri in self.tris]
@@ -1165,11 +1179,39 @@ def host_kinds(windows: list[HostWindow]) -> list[HostWindow]:
     mirror glass (`302 (0, 0)`) while keeping overlay-free windscreens (`161 (2, 2)`,
     #855)."""
     ahead = [w for w in windows if not w.sideways]
-    candidates = [w for w in ahead if _spans_centre([t[0] for t in w.tris])] or ahead
+    candidates = [w for w in ahead if _spans_centre(w._pane_tris())] or ahead
     front = max(candidates, key=lambda w: w.centre[2], default=None)
     for w in windows:
         w.kind = "side" if w.sideways else "front" if w is front else "rear"
     return windows
+
+
+def _build_host_window(s9: tuple[int, int], tris: list, ext: list, car: int | None) -> HostWindow:
+    """Build one HostWindow from its interior triangles and optional same-record
+    exterior triangles, filtering `ext` to match the window's facing and side.
+
+    When an interior window carries only crack/shard overlay geometry (zero
+    interior surface triangles, like Cobra 248's wind-wings), its interior mesh
+    is mostly perpendicular fins whose projected areas don't reflect the pane;
+    probe facing from `ext` (restricted to the overlay's side of `x = 0` when
+    the overlay is one-sided, so a multi-pane chassis record cannot pull in the
+    opposite side) before filtering edge strips and constructing the window (#856)."""
+    overlay = [t for t in tris if interior_block(t[1]) not in (None, "surface")]
+    if ext and len(overlay) == len(tris):
+        raw_pts = [t[0] for t in tris]
+        probe_ext = ext
+        if not _spans_centre(raw_pts):
+            cx = sum(p[0] for tri in raw_pts for p in tri) / (3 * len(raw_pts))
+            same_side = [pts for pts in ext if (sum(p[0] for p in pts) > 0) == (cx > 0)]
+            if same_side:
+                probe_ext = same_side
+        probe = HostWindow(s9, tris, overlay, car=car, exterior=probe_ext)
+        matched = [pts for pts in ext if _exterior_matches(pts, probe)]
+        return HostWindow(s9, tris, overlay, car=car, exterior=matched)
+    w = HostWindow(s9, tris, overlay, car=car)
+    if ext:
+        w.exterior = [pts for pts in ext if _exterior_matches(pts, w)]
+    return w
 
 
 def host_windows(stream, vehc, car: int | None = None, exterior=None) -> list[HostWindow]:
@@ -1247,19 +1289,13 @@ def host_windows(stream, vehc, car: int | None = None, exterior=None) -> list[Ho
                         None,
                     )
                 )
-    windows = host_kinds(
-        [
-            HostWindow(s9, tris, [t for t in tris if interior_block(t[1]) not in (None, "surface")], car=car)
-            for s9, tris in sorted(groups.items())
-        ]
-    )
+    outside: dict[tuple, list] = defaultdict(list)
     if exterior is not None:
-        outside: dict[tuple, list] = defaultdict(list)
         for _, s9s, pts in _glass_triangles(stream, exterior, (2,)):
             outside[tuple(s9s[0])].append(tuple(pts))
-        for w in windows:
-            w.exterior = [pts for pts in outside.get(tuple(w.s9), ()) if _exterior_matches(pts, w)]
-    return windows
+    return host_kinds(
+        [_build_host_window(s9, tris, outside.get(tuple(s9), []), car) for s9, tris in sorted(groups.items())]
+    )
 
 
 # --- donors: the vanilla windows whose crack and shard sets ports take (#459) ---------

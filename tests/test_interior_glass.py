@@ -904,3 +904,94 @@ def test_host_kinds_keeps_overlay_free_spanning_windscreen_and_fallback():
     only_b = glass.HostWindow((0, 2), [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(0.1, 0.5, 0.2, 0.5, -0.8)], [])
     glass.host_kinds([only_a, only_b])
     assert only_a.kind == "front" and only_b.kind == "rear"
+
+
+def test_overlay_only_host_window_uses_exterior_for_classification_and_framing():
+    """An overlay-only side window whose interior mesh is perpendicular crack/shard
+    fins with `az > ax` (like vanilla Cobra 248 right wind-wing (0, 4)) classifies
+    as sideways (`kind="side", side=-1`) and frames from its record's exterior pane
+    instead of entering the rear donor pool (#856)."""
+    # Right wind-wing exterior pane at x = -0.66, tilted slightly outward/up/forward
+    ext_right = [
+        ((-0.68, 0.40, -0.28), (-0.64, 0.40, -0.02), (-0.62, 0.68, -0.02)),
+        ((-0.68, 0.40, -0.28), (-0.62, 0.68, -0.02), (-0.66, 0.68, -0.28)),
+    ]
+    # Perpendicular fins rooted on the right wind-wing whose projected area has az > ax
+    fin_z = ((-0.67, 0.50, -0.06), (-0.63, 0.50, -0.06), (-0.63, 0.55, -0.06))
+    fin_z2 = ((-0.67, 0.50, -0.06), (-0.63, 0.55, -0.06), (-0.67, 0.55, -0.06))
+    fin_x = ((-0.66, 0.52, -0.08), (-0.66, 0.52, -0.05), (-0.66, 0.54, -0.05))
+    overlay = [
+        (fin_z, CRACK_UV, (0.5,) * 3),
+        (fin_z2, SHARD_UV, (0.5,) * 3),
+        (fin_x, SHARD_UV, (0.5,) * 3),
+    ]
+    ax, _, az = glass._projected_areas([t[0] for t in overlay])
+    assert az > ax  # interior fins alone would misclassify as non-sideways ("rear")
+
+    front = _host_window((0, 15), 1.2, 0.4, 0.0, [])
+    front.car = 248
+    right_wing = glass.HostWindow((0, 4), list(overlay), overlay, car=248, exterior=ext_right)
+    glass.host_kinds([front, right_wing])
+
+    assert (front.sideways, front.kind, front.side) == (False, "front", 0)
+    assert (right_wing.sideways, right_wing.kind, right_wing.side) == (True, "side", -1)
+    # Framed along -z from the exterior pane rather than the perpendicular fins
+    assert abs(right_wing.frame[0][2]) > 0.9
+    assert right_wing.frame[2][0] < -0.9
+
+    ds = glass.donor_set(right_wing)
+    assert ds is not None and (ds.kind, ds.side) == ("side", -1)
+
+    # Identity placement onto own exterior glass drops 0 triangles
+    ig_id = glass.InteriorGlass(host=[])
+    assert len(ig_id._overlay(right_wing.glass, right_wing, b"\x00\x04\x00\x01")) == len(overlay)
+
+    # A converted rear window does NOT pick 248 (0, 4); a matching right vent window does.
+    donors = glass.Donors(windows=[front, right_wing], eye_z=-0.3)
+    g = glass.InteriorGlass(host=donors)
+    for pts in _quad(-0.3, 0.3, 0.4, 0.65, -0.8):
+        g.add("glassR", pts, [(0.0, 0.0, -1.0)] * 3, [0.5] * 3, b"\x00\x16\x00\x01")
+    for pts in ext_right:
+        g.add("glassRF", pts, [(-1.0, 0.0, 0.0)] * 3, [0.5] * 3, b"\x00\x04\x00\x01")
+    g.triangles()
+    assert g.report["glassr/rear"].get("host_window") is None
+    assert g.report["glassrf/side_front"]["host_window"] == [0, 4]
+    assert g.report["glassrf/side_front"]["donor_rms_mm"] == 0.0
+
+
+def test_build_host_window_filters_overlay_only_and_preserves_multi_window_records():
+    """_build_host_window strips fore/aft edge strips on overlay-only windows, isolates
+    one-sided overlay-only windows from opposite-side panes on shared (0, 0) records,
+    keeps multi-window (0, 0) records with interior surface unaffected, and falls back
+    when no exterior glass exists (#856)."""
+    ext_right = [
+        ((-0.68, 0.40, -0.28), (-0.64, 0.40, -0.02), (-0.62, 0.68, -0.02)),
+        ((-0.68, 0.40, -0.28), (-0.62, 0.68, -0.02), (-0.66, 0.68, -0.28)),
+    ]
+    ext_left = [
+        ((0.68, 0.40, -0.28), (0.64, 0.40, -0.02), (0.62, 0.68, -0.02)),
+        ((0.68, 0.40, -0.28), (0.62, 0.68, -0.02), (0.66, 0.68, -0.28)),
+    ]
+    edge_strip = _quad(-0.68, -0.66, 0.40, 0.68, -0.02)
+    fin_z = (((-0.67, 0.50, -0.06), (-0.63, 0.50, -0.06), (-0.63, 0.55, -0.06)), CRACK_UV, (0.5,) * 3)
+
+    # 1. Overlay-only right wind-wing with pane + fore/aft edge strips on (0, 4)
+    w_wing = glass._build_host_window((0, 4), [fin_z], ext_right + edge_strip, car=248)
+    assert w_wing.sideways and w_wing.side == -1
+    assert len(w_wing.exterior) == len(ext_right)
+
+    # 2. One-sided overlay-only window on shared (0, 0) record holding both left and right panes
+    w_shared = glass._build_host_window((0, 0), [fin_z], ext_right + ext_left, car=999)
+    assert w_shared.sideways and w_shared.side == -1
+    assert len(w_shared.exterior) == len(ext_right)
+
+    # 3. Multi-window (0, 0) record WITH interior surface (rear window while (0, 0) exterior has side panes)
+    rear_surf = [(p, SMEAR_UV, (0.5,) * 3) for p in _quad(-0.6, 0.6, 0.3, 0.6, -1.2)]
+    rear_ov = [(((0.2, 0.4, -1.2), (0.22, 0.4, -1.2), (0.22, 0.42, -1.2)), SHARD_UV, (0.5,) * 3)]
+    w_rear = glass._build_host_window((0, 0), rear_surf + rear_ov, ext_right + ext_left, car=221)
+    assert not w_rear.sideways and w_rear.side == 0
+    assert w_rear.exterior == []
+
+    # 4. Overlay-only window with NO exterior glass (like 231 (0, 0) and 278 (7, 9))
+    w_no_ext = glass._build_host_window((0, 0), [fin_z], [], car=231)
+    assert not w_no_ext.sideways and w_no_ext.side == 0 and w_no_ext.exterior == []
