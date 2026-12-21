@@ -1119,20 +1119,47 @@ def _fallback_note(
     return note
 
 
-def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> tuple[float, tuple, str]:
+def _in_bounds_window(
+    dm: DepthMap, centre: tuple[float, float], size: tuple[float, float], y_min: float
+) -> tuple[slice, slice] | None:
+    """Depth-map slices for a plate wholly inside `dm` and above `y_min`, or None.
+
+    Prevents a candidate plate from sliding past the bottom (below ground) or top/side
+    edges of `dm`, where clamping `slice(max(0, ...), min(height, ...))` would score
+    only the few remaining in-bounds rows (#878)."""
+    (s, y), (w, h) = centre, size
+    height, width = dm.depth.shape
+    dm_y0 = dm.y1 - height * PX
+    dm_s1 = dm.s0 + width * PX
+    if y - h / 2 < max(y_min, dm_y0) or y + h / 2 > dm.y1 or s - w / 2 < dm.s0 or s + w / 2 > dm_s1:
+        return None
+    r0 = int(round(dm.row(y + h / 2)))
+    r1 = int(round(dm.row(y - h / 2))) + 1
+    c0 = int(round(dm.col(s - w / 2)))
+    c1 = int(round(dm.col(s + w / 2))) + 1
+    if r0 < 0 or r1 > height or r1 <= r0 or c0 < 0 or c1 > width or c1 <= c0:
+        return None
+    return slice(r0, r1), slice(c0, c1)
+
+
+def fallback_height(
+    dm: DepthMap, prior_y: float, base: tuple[float, float], ground: float | None = None
+) -> tuple[float, tuple, str]:
     """(height, size, note) of a plate with no face to sit on, at s = 0 (step 3).
 
-    Within PRIOR_BAND of the host's height: where the plate covers the car's
-    face and hugs it best once rested on it (rest: a plate on a mounting pad or
-    bracket, near-vertical, bent round a curved bumper), on one panel, and hiding
-    no badge, lamp, glass or exhaust; shrunk (FALLBACK_SCALES, at least MIN_WIDTH
-    wide) where that fits it between them. A grille may sit behind it, as
+    Within PRIOR_BAND of the host's height: where the plate stays wholly inside `dm`
+    and above `ground` (never clipping below ground or off the depth map's top/bottom
+    edge, #878), covers the car's face and hugs it best once rested on it (rest: a plate
+    on a mounting pad or bracket, near-vertical, bent round a curved bumper), on one
+    panel, and hiding no badge, lamp, glass or exhaust; shrunk (FALLBACK_SCALES, at
+    least MIN_WIDTH wide) where that fits it between them. A grille may sit behind it, as
     on the real cars (the Mazda 2's lower bumper grille); the emblem slot above it
     may not (the host's height alone put the plate over the Mazda's emblem
     and bonnet edge). It keeps LAMP_MARGIN clear of lamps unless that only moves it
     onto lettering (EMBLEM_AREA); still over a lamp by more than LAMP_DROP, the end
     gets no plate (ValueError)."""
-    height, width = dm.depth.shape
+    height, _width = dm.depth.shape
+    y_min = dm.y1 - height * PX if ground is None else ground
     face = face_cells(dm)
     # Badge cells in a run wider than BADGE_BAND are grille artwork drawn with a badge
     # technique (the BMW M1's nose band), not an emblem.
@@ -1153,12 +1180,12 @@ def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> 
         if k < 1.0 and base[0] * k < MIN_WIDTH:
             continue
         size = (base[0] * k, base[1] * k)
-        c_ = slice(max(0, int(round(dm.col(-size[0] / 2)))), min(width, int(round(dm.col(size[0] / 2))) + 1))
         for dy in np.arange(-PRIOR_BAND, PRIOR_BAND + 0.001, PX):
             y = prior_y + float(dy)
-            r = slice(max(0, int(round(dm.row(y + size[1] / 2)))), min(height, int(round(dm.row(y - size[1] / 2))) + 1))
-            if r.stop <= r.start:
+            win = _in_bounds_window(dm, (0.0, y), size, y_min)
+            if win is None:
                 continue
+            r, c_ = win
             ok = face[r, c_]
             cover = float(ok.mean())
             gap, mixed = 1.0, 1.0
@@ -1325,7 +1352,12 @@ def _rest_fallback(
     plane = depth + b * (dm.y_of(ii) - centre[1]) + bend * np.abs(dm.s_of(jj) - centre[0])
     p_open = ~p_ok | (p_win - plane > OPENING)
     p_blocked = (dm.feat[pr, pc] == FEAT_LAMP) | non_mount[pr, pc] | (dm.cls[pr, pc] == CLASS["glass"]) | ~face[pr, pc]
-    unbacked = float((p_open | p_blocked).mean()) if p_win.size else 1.0
+    (cs, cy), (w, h) = centre, size
+    raw_r = max(0, math.floor(dm.row(cy - h / 2)) + 1 - math.ceil(dm.row(cy + h / 2)))
+    raw_c = max(0, math.floor(dm.col(cs + w / 2)) + 1 - math.ceil(dm.col(cs - w / 2)))
+    total = raw_r * raw_c
+    backed = int((~(p_open | p_blocked)).sum()) if p_win.size else 0
+    unbacked = 1.0 - backed / total if total else 1.0
     if unbacked >= UNBACKED_DROP:
         raise ValueError(f"{dm.end} plate: no solid mounting face near y {centre[1]:.2f} ({unbacked:.0%} unbacked)")
     return b, bend, depth, (on_face if on_face.sum() >= 6 else ok)
@@ -1368,7 +1400,7 @@ def plan_end(
     else:
         source, cs = "host", 0.0
         b = 0.0
-        cy, size, note = fallback_height(dm, prior_y, base)
+        cy, size, note = fallback_height(dm, prior_y, base, ground)
     # Final plane over the plate's own cells: tilt from the fit, then out to the
     # nearest surface so no cell pokes through. Pocket plates use exact inside-plate
     # cell centres (matching lod_depths's window) so a sloping side wall or overhang

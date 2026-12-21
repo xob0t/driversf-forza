@@ -693,3 +693,54 @@ def test_body_triangles_marks_wing_and_exhaust_preserving_lamps():
     arr_feats = P._body_triangles_arrays(secs, 1, place)[3].tolist()
     expected = [P.FEAT_WING, P.FEAT_WING, P.FEAT_LAMP, P.FEAT_EXHAUST, 0]
     assert feats == expected and arr_feats == expected, (feats, arr_feats)
+
+
+def test_fallback_does_not_clip_below_ground_or_off_bottom_of_depth_map():
+    # #878: a flat 2 cm splitter lip at y_gnd 5..7 cm below an intake and curved nose
+    # (AUD_2_R8_06 / RAD_SR8LM_10) must not beat the nose by sliding off the bottom of
+    # dm and clipping below ground.
+    tris = (
+        quad(-0.5, 0.5, 0.04, 0.07, 2.05, name="bumperFa")  # flat front splitter lip
+        + quad(-0.5, 0.5, 0.07, 0.17, 1.85, cls=2, name="bumperFa", feat=P.FEAT_GRILLE)
+        + curved_bumper(1.5, y0=0.17, y1=0.45, z=2.02)
+    )
+    host = P.HostPlate("front", (0.0, 0.25, 2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(tris, "front", host, 0.25, 0.0, 0.6)
+    assert plate.source == "host", plate
+    assert plate.centre[1] - plate.size[1] / 2 >= 0.05, plate
+    assert plate.centre[1] > 0.17, plate
+
+
+def test_fallback_does_not_slide_off_top_of_depth_map():
+    # Mirror of #878 at the top edge of dm: a 2 cm strip at y 0.98..1.00 (top of dm)
+    # must not beat a sloped panel below by clamping r0 to 0.
+    tris = quad(-0.5, 0.5, 0.98, 1.00, 2.05, name="body") + slope(-0.5, 0.5, 0.60, 0.98, 2.00, 1.80, name="body")
+    dm = P.depth_map(tris, "front", (-0.6, 0.6), (0.0, 1.0))
+    y, size, _ = P.fallback_height(dm, 0.90, SIZE, ground=0.0)
+    assert y + size[1] / 2 <= 1.0 + 1e-9, (y, size)
+
+
+def test_fallback_respects_explicit_ground_above_dm_bottom():
+    # Even when dm extends below ground, fallback_height keeps the plate bottom >= ground.
+    tris = quad(-0.5, 0.5, -0.05, 0.03, 2.05, name="bumperFa") + slope(
+        -0.5, 0.5, 0.03, 0.40, 2.00, 1.85, name="bumperFa"
+    )
+    dm = P.depth_map(tris, "front", (-0.6, 0.6), (-0.10, 1.0))
+    y, size, _ = P.fallback_height(dm, 0.15, SIZE, ground=0.05)
+    assert y - size[1] / 2 >= 0.05 - 1e-9, (y, size)
+
+
+def test_rest_fallback_counts_out_of_bounds_plate_cells_as_unbacked():
+    # If a plate hangs off the bottom of dm so only 2 of 12 rows remain in bounds,
+    # _rest_fallback must count the missing rows as unbacked (>= UNBACKED_DROP).
+    tris = quad(-0.5, 0.5, 0.05, 0.07, 2.05, name="bumperFa")
+    dm = P.depth_map(tris, "front", (-0.6, 0.6), (0.05, 1.60))
+    rows = slice(dm.depth.shape[0] - 2, dm.depth.shape[0])
+    cols = slice(int(round(dm.col(-SIZE[0] / 2))), int(round(dm.col(SIZE[0] / 2))) + 1)
+    ok = np.isfinite(dm.depth[rows, cols])
+    try:
+        P._rest_fallback(dm, rows, cols, (0.0, 0.01), SIZE, ok)
+    except ValueError as error:
+        assert "unbacked" in str(error), error
+    else:
+        raise AssertionError("accepted a plate hanging 83% off the bottom of dm")
