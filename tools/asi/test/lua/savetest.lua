@@ -13,6 +13,8 @@
 --          the player buys there.
 --   set    once in a car: SetVehicleUnlocked/Owned/Driven/DrivenInTakeARide for
 --          each ID, then TriggerAutoSave.
+--   save   once in a car (after check): call TriggerAutoSave even without set/fill
+--          (used by the unmodded vanilla round-trip step).
 --   check  once in a car (before set): log every flag of each ID.
 -- Output: Driver.log "[dsfforza.savetest] ...".
 
@@ -120,7 +122,7 @@ addUserUpdateFunction("dsfforza_savetest", function()
 		end
 		log("take-a-ride count " .. call(P.GetNumVehiclesDrivenTakeARide))
 	end
-	if cfg.set or (type(cfg.fill) == "table" and (cfg.fill.own or 0) > 0) then
+	if cfg.save or cfg.set or (type(cfg.fill) == "table" and (cfg.fill.own or 0) > 0) then
 		log("TriggerAutoSave: " .. call(P.TriggerAutoSave))
 	end
 	log("profile checks done")

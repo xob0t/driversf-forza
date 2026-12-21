@@ -564,17 +564,41 @@ bootstrap, `savetest.lua` and `out/garagefix/cfg_full.lua`), `-MenuKeys`
 Enter, Down × 110, Enter, Right, Esc, Esc, Enter, Up × 3, Esc
 (`out/garagefix/keys-full.txt`).
 
-**Pending** (issue #197). The host runs above cover the save round trip
-with the plugin. `garage-tests.ps1 -Vm` runs in the headless VM, but the VM
-copies the host profile into the guest at the start of every series, so
-`vanilla` and `check` need a host series that keeps the save:
+**Save round trip through an unmodded session (confirmed-runtime, headless VM,
+issue #197).** `run-series.ps1 -Vm` accepts `-SaveIn` and `-SaveOut` to carry
+a guest `savegames` folder between series without touching the host profile,
+and `garage-tests.ps1 -Only set,vanilla,check` seeds from a read-only copy of
+the host's `autosave.dat` (without any existing side file), chains `set` →
+`vanilla` → `check`, and runs `dsff savecheck` after each step:
 
-- `vanilla`: the same save without the plugin loads and reaches Story, added
-  IDs read false.
-- `check`: with the plugin again the five IDs read back true from the side
-  file (persistence across a session, and across an unmodded one).
+- `set` (run `vm2-20261221-105612`, with `dsfcars.asi`): starts with 0
+  added-car entries ("no ...dsfcars-garage.dat"), `take-a-ride count 19`, sets
+  unlocked/owned/driven/take-a-ride for IDs 305, 320, 500, 650, 999 (all read
+  back `true`, `take-a-ride count 24`), `TriggerAutoSave` writes
+  `autosave.dat` (19704 bytes, version 1, OK; no new IDs ≥ 304 in the vanilla
+  block) and `dsfcars-garage.dat` (56 bytes, 5 entries with flags, bits and
+  owned-list entries).
+- `vanilla` (run `vm2-20261221-110136`, **without** `dsfcars.asi`): loads the
+  `set` save folder, reaches Story and spawns a car with 0 crashes;
+  `savetest.lua` reports `asi: save false, garage false, groups none, max
+  listed id none`, `take-a-ride count 19`, and `unlocked false owned false new
+  false` for all five IDs (`driven` reads `false` for 320, 500, 650, 999; 305
+  reads `true` from a pre-existing legacy bit in the host seed's
+  `autosave.dat`; note vanilla `GetVehicleDriven` at 0x0067C320 indexes
+  `[profile+0x20B0]` without a range check). `TriggerAutoSave` in the unmodded
+  session rewrites `autosave.dat` (19704 bytes, version 1, OK; SHA-256
+  `D15695EB5AB2` → `637A3A4F6D80`, zero new IDs ≥ 304) while
+  `dsfcars-garage.dat` survives untouched (same 56 bytes, SHA-256
+  `E47F0A49994C`).
+- `check` (run `vm1-20261221-110637`, with `dsfcars.asi` back): loads the
+  post-unmodded save folder, reaches Story with 0 crashes; `dsfcars.log` logs
+  "loaded 5 added-car entries from ...\dsfcars-garage.dat" and "profile loaded,
+  5 added cars with flags"; `savetest.lua` reads `take-a-ride count 24` and
+  `unlocked true owned true new true driven true` for all five IDs (305, 320,
+  500, 650, 999). `savecheck` confirms `autosave.dat` (19704 bytes, OK, no new
+  IDs ≥ 304) and `dsfcars-garage.dat` (5 entries) remain intact.
 
-The third, `garage` (a ported car at 304+ picked in the garage and driven
+The fourth test, `garage` (a ported car at 304+ picked in the garage and driven
 out), was run with the card window: run `vm-20261024-222016`, model 393
 ("Maker groups past 20 cars" below).
 
