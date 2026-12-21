@@ -32,14 +32,22 @@ def _original(row):
 
 
 def _points(draws, sections, name):
+    from dsfforza.convert import forza_materials as fm
+
     selected = [d for d in draws if sections[d.section_index].name == name]
     (mesh,) = {d.mesh for d in selected}
     points = []
+    glass_extra = {}
     for draw in selected:
         section = sections[draw.section_index]
         pool = section.lod_vertices if draw.lod else section.lod0_vertices
         points.append(carbin.pool_arrays(pool)[0][draw.vertices])
-    return mesh, np.vstack(points), {d.lod: d.triangles for d in selected}
+        glass_extra[draw.lod] = sum(
+            len(sub.tri_array())
+            for sub in section.subsections
+            if sub.lod == draw.lod and fm.classify(sub.material) == (fm.TEXTURED, "lights")
+        )
+    return mesh, np.vstack(points), {d.lod: d.triangles for d in selected}, glass_extra
 
 
 def _rotation_matrix(rv: tuple[float, float, float]) -> np.ndarray:
@@ -113,21 +121,30 @@ def _verify_plan(stream, row, source, sections, place, animation):
     return plan
 
 
-def _ownership(merged, chase, group, lods, triangles):
+def _ownership(merged, chase, group, lods, triangles, glass_extra):
     pair = group["pair"]
-    full = {int(mask): triangles.get(lod, 0) for mask, lod in lods["full"].items()}
-    expected = {
-        "chase": {2: triangles.get(lods["exterior"], 0)},
-        "merged": {**full, 1: triangles.get(lods["shadow"], 0)},
-        "damage_part": {**full, 1: 0},
-    }
     actual = {
         "chase": _bound(chase, 0, pair),
         "merged": _bound(merged, 0, pair),
         "damage_part": _bound(merged, group["part"], pair),
     }
-    if actual != expected:
-        raise ValueError(f"wrong triangle ownership for {pair}: {actual} vs {expected}")
+    for kind, lod_map in (
+        ("chase", {2: lods["exterior"]}),
+        ("merged", {**{int(m): lod for m, lod in lods["full"].items()}, 1: lods["shadow"]}),
+        ("damage_part", {int(m): lod for m, lod in lods["full"].items()}),
+    ):
+        for mask, lod in lod_map.items():
+            base = triangles.get(lod, 0)
+            extra = glass_extra.get(lod, 0)
+            got = actual[kind].get(mask, 0)
+            if not base <= got <= base + extra:
+                raise ValueError(f"wrong triangle ownership for {pair} ({kind} mask {mask}): {got} vs {base}(+{extra})")
+    if actual["damage_part"].get(1, 0) != 0:
+        raise ValueError(f"unexpected shadow triangles on damage_part for {pair}: {actual['damage_part']}")
+    if {k: v for k, v in actual["merged"].items() if k != 1} != {
+        k: v for k, v in actual["damage_part"].items() if k != 1
+    }:
+        raise ValueError(f"merged and damage_part disagree for {pair}: {actual}")
     return actual
 
 
@@ -162,7 +179,7 @@ def panels(path, row, vanilla):
         tolerance = np.array([0, 0.00005, 0.00005]) + np.abs(np.spacing(pivot.astype(np.float32))) / 2
         if np.any(np.abs(pivot - origin) > tolerance):
             raise ValueError(f"{name}: pivot differs from placed source")
-        mesh, points, triangles = _points(draws, sections, name)
+        mesh, points, triangles, glass_extra = _points(draws, sections, name)
         track_reports = []
         for idx in bound:
             track = animation.tracks[idx]
@@ -184,7 +201,7 @@ def panels(path, row, vanilla):
             "triangles": triangles,
             "vertices": len(points),
             "pair": group["pair"],
-            **_ownership(merged, chase, group, row["lods"], triangles),
+            **_ownership(merged, chase, group, row["lods"], triangles, glass_extra),
             "record": record.index,
             "hinge": record.hinge,
             "pivot": pivot.tolist(),
