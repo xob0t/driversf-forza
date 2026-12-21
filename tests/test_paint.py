@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import struct
 import tempfile
@@ -139,7 +140,8 @@ class ClearCoat(unittest.TestCase):
         # FER_360_99 pale blue and cream, MG_MGA_58 pastel green.
         # A post-solve scale would move these off the swatch ray through
         # the grade's shoulder. Compare in linear light before the coat.
-        fallback = np.array_equal(paint.grade_lut(), json.loads(paint.GRADE_FIT.read_text())["lut"])
+        # Both the real ClearDay grade and the monotone neutral-diagonal
+        # fallback must reproduce all three targets without floor collapse (#811).
         for rgb in ((220, 231, 237), (226, 220, 207), (163, 237, 189)):
             with self.subTest(rgb=rgb):
                 entry = paint.shade(paint.ForzaColour(1, rgb, False, ""))
@@ -148,13 +150,99 @@ class ClearCoat(unittest.TestCase):
                 shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)))
                 self.assertLess(shown.max(), target.max())
                 self.assertAlmostEqual(a.max(), paint.knee(a, bloom=True))
-                # The fitted fallback already loses pastel green before
-                # the bloom limit (#811). Check the change in hue there.
-                # The actual game grade must reproduce all three targets.
-                if fallback and rgb == (163, 237, 189):
-                    old = np.array(paint.swatch_albedo(rgb))
-                    target = paint.grade3d(paint.tonemap(paint.LIGHT_REF * old, paint.exposure(paint.LA_REF)))
+                self.assertGreater(a.min(), 0.1)
                 np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
+
+    def test_fallback_grade_is_monotone_and_preserves_mga_pastel_green(self):
+        # Offline fallback without DSF SfxMisc.fchunk (#811): the neutral diagonal
+        # of paint_grade.json is monotonised and applied separably so unsampled
+        # octants (green/cyan/magenta) never collapse toward grey.
+        lut = paint.fallback_grade_lut()
+        self.assertEqual(lut.shape, (16, 16, 16, 3))
+        for axis in range(3):
+            self.assertGreaterEqual(float(np.diff(lut, axis=axis)[..., axis].min()), 0.0)
+        # Pure green corner keeps green dominant instead of diffusing to grey.
+        self.assertGreater(lut[0, 15, 0, 1] - lut[0, 15, 0, 0], 0.7)
+        self.assertGreater(lut[0, 15, 0, 1] - lut[0, 15, 0, 2], 0.7)
+
+        rgb = (163, 237, 189)
+        target = np.array([paint.srgb_to_linear(c / 255) for c in rgb])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DSF_GAME_DIR", None)
+            self.assertEqual(paint.grade_source(), "fallback")
+            a_pre = np.array(paint.swatch_albedo(rgb))
+            self.assertGreater(a_pre.min(), 0.2)
+            q = paint.shade(paint.ForzaColour(2, rgb, False, ""))
+            a = np.array(q["g_vec3TintColour2"][:3])
+            self.assertGreater(a.min(), 0.15)
+            shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)))
+            np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
+
+    def test_grade_switches_dynamically_and_reads_sfxmisc_from_stream_folder(self):
+        # Build a synthetic SfxMisc.fchunk with a distinct ClearDay 16^3 LUT (blue-tinted)
+        # so we can verify DSF_GAME_DIR changes, case-insensitive Media/ lookup, backup-parent
+        # lookup, and paint.install(stream, ...) discovery without depending on installed files.
+        axis = np.linspace(0, 255, 16).round().astype(np.uint8)
+        r_g, g_g, b_g = np.meshgrid(axis, axis, axis, indexing="ij")
+        # Stored as [b, g, r, BGRA]: swap R and B slightly via distinct black point (12, 8, 4).
+        vol = np.zeros((16, 16, 16, 4), dtype=np.uint8)
+        vol[..., 2] = np.maximum(r_g.transpose(2, 1, 0), 12)  # R
+        vol[..., 1] = np.maximum(g_g.transpose(2, 1, 0), 8)  # G
+        vol[..., 0] = np.maximum(b_g.transpose(2, 1, 0), 4)  # B
+        vol[..., 3] = 255
+        sfx_bytes = b"HEAD" + paint.GRADE_UID + b"\x00" * 8 + b"DDS " + b"\x00" * 124 + vol.tobytes()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            media = root / "Media"
+            media.mkdir()
+            (media / "sfxmisc.fchunk").write_bytes(sfx_bytes)
+            (root / "Install").mkdir()
+            sp = root / "Install" / "dngvehicles.sp"
+            sp.write_bytes(b"")
+            backup_inst = root / "dsfcars-backup" / "Install"
+            backup_inst.mkdir(parents=True)
+            backup_sp = backup_inst / "dngvehicles.sp"
+            backup_sp.write_bytes(b"")
+
+            self.assertEqual(paint.find_grade_file(root), media / "sfxmisc.fchunk")
+            self.assertEqual(paint.find_grade_file(sp), media / "sfxmisc.fchunk")
+            self.assertEqual(paint.find_grade_file(root / "dsfcars-backup"), media / "sfxmisc.fchunk")
+            self.assertEqual(paint.find_grade_file(backup_sp), media / "sfxmisc.fchunk")
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DSF_GAME_DIR", None)
+                self.assertEqual(paint.grade_source(), "fallback")
+                a_fb = paint.swatch_albedo((153, 153, 153))
+
+                # Changing DSF_GAME_DIR in-process switches immediately with no stale cache.
+                os.environ["DSF_GAME_DIR"] = str(root)
+                self.assertEqual(paint.grade_source(), "game")
+                np.testing.assert_allclose(paint.grade_lut()[0, 0, 0], [12 / 255, 8 / 255, 4 / 255])
+                a_game = paint.swatch_albedo((153, 153, 153))
+                self.assertNotEqual(a_fb, a_game)
+
+                # Unsetting DSF_GAME_DIR again reverts cleanly to fallback; install(stream)
+                # still discovers media/SfxMisc.fchunk from stream.name!
+                os.environ.pop("DSF_GAME_DIR", None)
+                self.assertEqual(paint.grade_source(), "fallback")
+                self.assertEqual(paint.swatch_albedo((153, 153, 153)), a_fb)
+
+                def chunk(tag, *children):
+                    return Entry(tag, 0, 0, 0, 2, None, children=list(children))
+
+                tint = struct.pack("<32s4fI", b"g_vec3TintColour2", 0, 0, 0, 1, 3)
+                template = chunk("SPSP", Entry("MARP", 0, len(tint), 0, 2, None, payload=tint))
+                full = chunk("VEHC", chunk("NONR", chunk("SPSR", chunk("SPSS", template))))
+                with sp.open("rb") as stream:
+                    report = paint.install(stream, full, [GREY])
+                self.assertEqual(report["grade"], "game")
+                installed_c2 = paint.marp_value(
+                    full.children[0].children[0].children[0].children[0].children[0].payload
+                )
+                np.testing.assert_allclose(installed_c2[:3], a_game, atol=1e-5)
+                # After install(), outside the stream context, source returns to fallback.
+                self.assertEqual(paint.grade_source(), "fallback")
 
     def test_green_with_known_nonlinear_grade(self):
         # Exercise the full green target even on CI without the game's LUT.

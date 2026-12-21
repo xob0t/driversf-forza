@@ -875,8 +875,8 @@ def save_overlay(px: dict, path: Path) -> None:
 
 def fit_grade(pairs: list[tuple[np.ndarray, np.ndarray]], n: int = 16, smooth: float = 0.05) -> np.ndarray:
     """Least-squares 3D LUT (n^3 nodes, trilinear) from (tone-mapped input, display-linear output)
-    samples, with a Laplacian smoothness term so that nodes no sample reaches follow their
-    neighbours."""
+    samples, with a Laplacian smoothness term on the offset from identity (y - x) so that nodes
+    no sample reaches preserve chromaticity instead of diffusing toward grey (#811)."""
     m = n**3
     ata = np.zeros((m, m))
     atb = np.zeros((m, 3))
@@ -899,7 +899,8 @@ def fit_grade(pairs: list[tuple[np.ndarray, np.ndarray]], n: int = 16, smooth: f
             np.add.at(atb, idx[:, a], wts[:, a, None] * y)
             for b in range(8):
                 np.add.at(ata, (idx[:, a], idx[:, b]), wts[:, a] * wts[:, b])
-    # smoothness: each node near the mean of its axis neighbours
+    # smoothness on the offset from identity (y - x): unsampled octants follow the
+    # neighbouring grade shift without collapsing their own channel axis toward grey.
     lap = np.zeros((m, m))
     g = np.arange(m).reshape(n, n, n)
     for axis in range(3):
@@ -910,7 +911,9 @@ def fit_grade(pairs: list[tuple[np.ndarray, np.ndarray]], n: int = 16, smooth: f
         np.add.at(lap, (a0, a1), -1)
         np.add.at(lap, (a1, a0), -1)
     scale = np.trace(ata) / m
-    sol = np.linalg.solve(ata + smooth * scale * lap + 1e-9 * np.eye(m), atb)
+    axis_pts = np.linspace(0.0, 1.0, n)
+    grid = np.stack(np.meshgrid(axis_pts, axis_pts, axis_pts, indexing="ij"), axis=-1).reshape(m, 3)
+    sol = grid + np.linalg.solve(ata + smooth * scale * lap + 1e-9 * np.eye(m), atb - ata @ grid)
     return sol.reshape(n, n, n, 3)
 
 

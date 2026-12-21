@@ -367,21 +367,48 @@ copy. This answers round 1's open item ("the exact 3D colour-grade LUTs were not
 Which `idColourGrading` picks which of the 64 was not traced.
 
 Before the dump, `paint_model.py grade` fitted a 16³ table from 98 dumped frame pairs (Reinhard
-output against the back buffer, central three quarters of the frame; `src/dsfforza/data/paint_grade.json`,
-used when `DSF_GAME_DIR` isn't set). Where the frames had colours it agrees with the game's:
-the grey diagonal within 10 / 255 and the red axis within 2 ((211, 27, 31) against
-(209, 27, 31) at full red). Elsewhere in the cube it is extrapolation (mean 21 / 255 off in
-sRGB over all nodes). On 24 held-out frames' saturated pixels it gave 4.5, 3.0, 3.4 / 255
-against round 1's per-channel fit's 17.8, 20.5, 17.9 (`out/re/grade1.txt`).
+output against the back buffer, central three quarters of the frame; `src/dsfforza/data/paint_grade.json`).
+Where the frames had colours it agrees with the game's: the grey diagonal within 10 / 255 and
+the red axis within 2 ((211, 27, 31) against (209, 27, 31) at full red). Elsewhere in the cube
+it is extrapolation (mean 21 / 255 off in sRGB over all nodes, 1,598 of 4,096 nodes > 40 / 255
+off, and 839 non-monotonic axis steps). Because the original `fit_grade` regularised the
+Laplacian of `y` (`L y = 0`, whose nullspace is a constant colour) instead of the offset from
+identity (`L(y - x) = 0`), the unsampled green, cyan, yellow and magenta octants diffused to
+grey: pure green `[0, 15, 0]` collapsed to `(0.481, 0.495, 0.377)` (`R/G = 0.973`, `B/G = 0.763`,
+cube-wide `max(G - R) = 0.238` vs `0.702` in ClearDay). On 24 held-out frames' saturated pixels
+it gave 4.5, 3.0, 3.4 / 255 against round 1's per-channel fit's 17.8, 20.5, 17.9 (`out/re/grade1.txt`).
 
-One extrapolation failure is MG_MGA_58 sequence 2, sRGB (163,237,189).
-Before section 9's bloom limit, the fitted grade drives both red and
-blue to the solver floor. It gives pre-coat albedo (0.00010,0.56435,0.00010)
-where the game grade gives (0.25910,0.71611,0.37126). With the limit,
-the game grade reproduces the normalized linear target (0.4325,1,0.6009)
-within 0.00003 per channel. The fit gives (0.9664,1,0.7590). See #811
-for the two-process reproduction. The roster results in section 9 use
-the game grade.
+On MG_MGA_58 sequence 2, sRGB (163, 237, 189) (linear `(0.3663, 0.8469, 0.5089)`), the old
+3D extrapolation could not produce green chroma (`R/G = 0.4325`), driving both red and blue to
+the `0.00010` solver floor: pre-coat albedo `(0.00010, 0.56435, 0.00010)` before section 9's
+bloom limit (game grade `(0.25910, 0.71611, 0.37126)`) and `(0.00010, 0.53493, 0.00010)` with it
+(game grade `(0.18571, 0.42570, 0.26584)`). Rendered through ClearDay's real LUT that turned
+pastel mint `(145, 216, 168)` into neon green `(85, 222, 90)` (ΔE76 = 47.3). Across all 721
+cars (4,204 picked finishes), rendered through ClearDay's real LUT, the old 3D fit caused
+**332 spurious floor collapses** (`t2 <= 0.00011` where ClearDay gives `> 0.01`, including
+153 of 260 greens and 124 of 701 blues), 160 finishes with ΔE > 20 and 44 with ΔE > 40 (max
+63.65 on `HUD_Hornet_52` [5] `(156, 181, 154)`, 54.97 on `SSC_UltimateAero_10` [8] lilac
+`(193, 165, 206)`).
+
+Fixed in #811 without shipping any DSF game asset:
+
+- **`paint.grade_lut` / `paint.install` discovery and cache sync:** `grade_lut()` resolves
+  `media/SfxMisc.fchunk` dynamically from `DSF_GAME_DIR` (case-insensitively and across
+  `dsfcars-backup` parents) and invalidates swatch caches when the grade source changes.
+  `paint.install(stream, ...)` also locates `media/SfxMisc.fchunk` from `stream.name` when
+  `DSF_GAME_DIR` is unset (e.g., standalone `port_car --dsf`), and `dsff paint` accepts `--game`.
+  `paint.grade_source()` reports `"game"` vs `"fallback"` explicitly.
+- **Offline fallback (`paint.fallback_grade_lut`):** when no `SfxMisc.fchunk` is supplied (CI /
+  offline), `paint.py` restricts `paint_grade.json` to its densely sampled neutral diagonal
+  `[i, i, i]`, monotonised per channel (`np.maximum.accumulate`) and applied separably across
+  R, G and B — discarding the unsupported 3D off-diagonal extrapolation with zero new fitting.
+  Across all 4,204 picked finishes rendered through ClearDay's real LUT: spurious floor
+  collapses drop **332 → 0**, finishes with ΔE > 20 drop **160 → 0** (ΔE > 40: **44 → 0**),
+  p90 ΔE drops **7.89 → 6.73**, p99 **40.20 → 10.79**, max **63.65 → 18.06**, and whole-cube
+  sRGB error drops **21.29 → 9.98** mean (`99.35 → 54.77` max). On MG_MGA_58 sequence 2,
+  `Tint2` moves to `(0.20850, 0.41604, 0.27158)` (normalized linear shown `(0.43252, 1, 0.60096)`
+  within 0.00007 of target, real-game ΔE **47.3 → 4.9**). `tools/re/paint_model.py:fit_grade`
+  also now regularises `y - x` rather than `y`. The roster results in section 9 use the game grade.
 
 ## 5. Forza's paint data
 
@@ -1353,7 +1380,7 @@ numeric, budget, tooling).
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | `g_hCustomFresnelPower` | 1.0 | choice | matches GPCH 14's hardcoded linear reflection term `max(0.025, 0.5 - N.E)` (890 of 946 vanilla entries); on GPCH 26 alone, area-weighted L2 against Forza's Schlick (`n = 1.55`) is `1.44` (RMSE `0.027` vs `0.059`) | none |
-| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json`) | | fitted (fallback) | used when the game's grade cannot be read from `SfxMisc.fchunk` | #811 |
+| The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json` monotone neutral diagonal) | | fitted (offline fallback only) | used only when DSF's `media/SfxMisc.fchunk` is unavailable (CI / offline); ClearDay's 16³ LUT is a copyrighted game asset that cannot be shipped in the repo. Restricted to the densely sampled monotone neutral diagonal `[i, i, i]` in #811 (0 floor collapses across 4,204 finishes; real builds read `SfxMisc.fchunk`) | #811 (resolved) |
 
 ### Derived or choice (kept)
 

@@ -234,6 +234,22 @@ class Target(unittest.TestCase):
         shown = pm.screen(pm.LIGHT_REF * a, la=pm.LA_REF)
         np.testing.assert_allclose(shown, swatch, atol=3 / 255)
 
+    def test_fit_grade_preserves_unsampled_green_axis(self):
+        # Fitting with only grey, red and blue samples (as in the 98 dumped frames)
+        # must regularise the offset (y - x) rather than y, so unsampled green nodes
+        # stay chromatic instead of diffusing to grey (#811).
+        rng = np.random.default_rng(0)
+        t = rng.random(600)
+        x = np.vstack(
+            [np.stack([t, t, t], 1), np.stack([t, 0.05 * t, 0.05 * t], 1), np.stack([0.05 * t, 0.2 * t, t], 1)]
+        )
+        s = 0.02 + 0.90 * (x**0.8)
+        y = 0.85 * s + 0.15 * s.mean(axis=-1, keepdims=True)
+        lut = np.clip(pm.fit_grade([(x, y)], n=8, smooth=0.05), 0, 1)
+        green_corner = lut[0, -1, 0]
+        self.assertGreater(green_corner[1] - green_corner[0], 0.5)
+        self.assertGreater(green_corner[1] - green_corner[2], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
