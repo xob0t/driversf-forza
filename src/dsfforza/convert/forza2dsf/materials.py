@@ -103,8 +103,14 @@ INNER_TECHNIQUE = "dsf_inner"
 
 
 def material_for(name: str) -> bytes | None:
+    from dsfforza.convert import forza_materials as fm
+
     n = name.lower()
-    if "blur" in n:  # blur_rim, blur_lip, chrome_blur_lip: Forza's spinning-wheel discs
+    if n in fm.BODY_WHEEL_BLUR_TECHNIQUES or n == "missing":
+        # CCarBodyModel replaces wheel-blur techniques with `missing` (opaque flat dark trim;
+        # FH1 0x82da0c58 / FM4 0x828fa3b0). Wheel sections use wheel_material / wheel_role.
+        return TRIM
+    if "blur" in n:
         return None
     if n.startswith("body") or n in (PLATE_TECHNIQUE, INNER_TECHNIQUE):
         return PAINT

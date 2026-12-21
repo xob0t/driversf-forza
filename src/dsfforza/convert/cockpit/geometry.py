@@ -167,6 +167,9 @@ UNICOLOR_CARBON_COLOR = (0.10, 0.10, 0.10)  # cockpit_unicolor_carbon_fiber (Nor
 CARBON_NO_ENV_LINEAR = (0.20, 0.20, 0.20)  # cockpit_carbon_fiber_no_env CTAB (FH1 0xb0194 / FM4 0x30468, linear)
 HEADLINER_COLOR = (0.24, 0.24, 0.24)  # cockpit_headliner (FH1 0xa9530, FM4 0x2ca5c)
 BLACK_COLOR = (0.20, 0.20, 0.20)  # black (FH1 0x8adf4, FM4 0x1c9cc)
+# Confirmed-static (FH1 ps 0xf5490, FM4 ps 0x1c9cc CTAB; Normal.xml <missing> omits BlackColor):
+# CCarBodyModel fallback technique `missing` uses compiled CTAB default (0.001, 0.001, 0.001) linear.
+MISSING_BLACK_LINEAR = (0.001, 0.001, 0.001)
 RUBBER_TRIM_COLOR = (0.15, 0.15, 0.15)  # rubber_trim (FH1 0x89034, FM4 0x1c1a0)
 GRILLE_COLOR = (0.80, 0.80, 0.80)  # grille{1,2}{,_alpha} (Normal.xml, sRGB)
 # Confirmed-static (FH1 & FM4 Shared.zip/textures.xml): Grille1Sampler -> grille1_alpha.xds,
@@ -372,6 +375,7 @@ def _procedural_flat_colour(
 ) -> tuple[int, int, int, int] | None:
     """Forza-derived RGBA for procedural / shared-texture shaders with no car-atlas diffuse
     fetch in shaders_v16.fxobj; None for car-atlas shaders."""
+    from dsfforza.convert import forza_materials as fm
     from dsfforza.convert.paint import srgb_to_linear
 
     if "carbon_fiber" in tech:
@@ -390,6 +394,11 @@ def _procedural_flat_colour(
     if tech == "black":
         rgb = _rgb_param(cc, ("black",), "BlackColor", BLACK_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
+    if tech == "missing" or tech in fm.BODY_WHEEL_BLUR_TECHNIQUES:
+        own_missing = cc.get("missing", {}).get("BlackColor")
+        if own_missing is not None:
+            return tuple(max(0, min(255, round(c * 255))) for c in own_missing) + (255,)
+        return tuple(_srgb_byte(c) for c in MISSING_BLACK_LINEAR) + (255,)
     if tech.startswith("rubber_trim"):
         rgb = _rgb_param(cc, (tech,), "DiffuseColor", RUBBER_TRIM_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
@@ -1715,11 +1724,6 @@ def promote_lod(section: carbin.Section, lod: int | None = None) -> carbin.Secti
         if sub.lod == lod:
             sub2 = copy.copy(sub)
             sub2.lod = 0
-            if section.name.lower() == "steering_wheel" and sub2.material.lower().startswith("blur"):
-                # TODO(fit, #431, #507): 1/722 cars (FH1 FOR_TaurusSHO_10, stub cockpit) uses
-                # blur_lip on its main steering_wheel (202 tris with nodamage UVs); mapped to
-                # black until #431 handles that wheel's texture directly.
-                sub2.material = "black"
             subs.append(sub2)
     out.subsections = subs
     return out

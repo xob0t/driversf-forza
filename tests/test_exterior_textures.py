@@ -73,6 +73,135 @@ class ClassifyWheel(unittest.TestCase):
             self.assertEqual(fm.classify_wheel(name)[0], fm.SKIP, name)
 
 
+class BodyWheelBlurFallback(unittest.TestCase):
+    """Confirmed-static (FH1 0x82da0c58 / FM4 0x828fa3b0): CCarBodyModel replaces wheel-blur
+    techniques (blur_lip, blur_rim, chrome_blur_*, *_V2) with `missing` (FH1 ps 0xf5490 /
+    FM4 ps 0x1c9cc, opaque flat dark trim), while CTireModel keeps skipping them (#431)."""
+
+    def test_body_vs_wheel_classification(self):
+        for name in (
+            "blur_lip",
+            "blur_lip_V2",
+            "BLUR_LIP",
+            "blur_rim",
+            "blur_rim_V2",
+            "chrome_blur_lip",
+            "chrome_blur_lip_V2",
+            "chrome_blur_rim",
+            "chrome_blur_rim_V2",
+            "missing",
+        ):
+            self.assertEqual(fm.classify(name), (fm.TRIM, None), name)
+            self.assertEqual(forza2dsf.materials.material_for(name), forza2dsf.TRIM, name)
+            if name != "missing":
+                self.assertEqual(fm.classify_wheel(name), (fm.SKIP, None), name)
+                self.assertIsNone(forza2dsf.wheel_role(name), name)
+        # Non-wheel-blur skip techniques remain skipped on body models.
+        for name in ("blur", "ghostRim", "dropShadowRim", "geoShadow"):
+            self.assertEqual(fm.classify(name), (fm.SKIP, None), name)
+
+    def test_resolve_all_distinguishes_wheel_and_body_sections(self):
+        verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (0.25, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+            carbin.Vertex((0.1, 0.0, 0.0), (0.35, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+            carbin.Vertex((0.1, 0.1, 0.0), (0.35, 0.35), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+        ]
+        tr = (0.0, 1.0, 0.0, 1.0)
+        steering = carbin.Section(
+            "steering_wheel",
+            (0, 0, 0),
+            (0, 0, 0),
+            (1, 1, 1),
+            verts,
+            [],
+            [carbin.SubSection("blur_lip", 1, 4, tr, [0, 1, 2])],
+        )
+        wheel = carbin.Section(
+            "wheel", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [carbin.SubSection("blur_lip", 1, 4, tr, [0, 1, 2])]
+        )
+        resolved = {sec.name: mat for sec, _, mat in fm.resolve_all([steering, wheel], lod=1)}
+        self.assertEqual((resolved["steering_wheel"].role, resolved["steering_wheel"].family), (fm.TRIM, None))
+        self.assertEqual((resolved["wheel"].role, resolved["wheel"].family), (fm.SKIP, None))
+
+    def test_blur_lip_steering_wheel_drawn_and_skinned(self):
+        verts = [
+            carbin.Vertex((-0.15, 0.0, 0.0), (0.25, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+            carbin.Vertex((0.15, 0.0, 0.0), (0.35, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+            carbin.Vertex((0.0, 0.15, 0.0), (0.30, 0.35), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+        ]
+        tr = (0.0, 1.0, 0.0, 1.0)
+        steering = carbin.Section(
+            "steering_wheel",
+            (0, 0, 0),
+            (0, 0, 0),
+            (1, 1, 1),
+            verts,
+            [],
+            [carbin.SubSection("blur_lip", 1, 4, tr, [0, 1, 2])],
+        )
+        wheel_skin = bytes((1, 1, 0, 1))
+        place = forza2dsf.Placement(0.0, 0.0)
+        # Untextured body conversion (full and exterior shared maps)
+        for shared, want_mat in (
+            (forza2dsf.SHARED, forza2dsf.TRIM),
+            (forza2dsf.SHARED_EXTERIOR, forza2dsf.TRIM_LOD1),
+        ):
+            builder = forza2dsf.Builder(b"\x01\x02\x03\x04")
+            added = forza2dsf.add_geometry(
+                builder, [steering], 1, place, wheel=False, shared=shared, skin={"steering_wheel": wheel_skin}
+            )
+            self.assertEqual([s.material for s in added], [want_mat])
+            buf = builder.buffers[added[0].stride]
+            for v in range(3):
+                # stride 28: pos (8) + uv0 (4) + s9 (4) at offset 12
+                self.assertEqual(buf[v * 28 + 12 : v * 28 + 16], wheel_skin)
+        # Textured body conversion via Texturing + Binding (no atlas family needed for blur_lip)
+        t = dm.Texturing(Path(), families=())
+        t.plan([steering], {1})
+        self.assertEqual(t.material(steering, steering.subsections[0]), fm.TRIM)
+        binding = dm.Binding(t, dm.Installed({dm.CHASSIS: b"C" * 8}, b"T" * 8, {}))
+        builder = forza2dsf.Builder(b"\x01\x02\x03\x04")
+        added = forza2dsf.add_geometry(
+            builder,
+            [steering],
+            1,
+            place,
+            wheel=False,
+            textures=binding,
+            shared=forza2dsf.SHARED_EXTERIOR,
+            skin={"steering_wheel": wheel_skin},
+        )
+        self.assertEqual([s.material for s in added], [forza2dsf.TRIM_LOD1])
+        buf = builder.buffers[added[0].stride]
+        for v in range(3):
+            self.assertEqual(buf[v * 28 + 12 : v * 28 + 16], wheel_skin)
+
+    def test_promote_lod_and_cockpit_consistency(self):
+        from dsfforza.convert.cockpit.geometry import derived_flat_colour, promote_lod
+
+        verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (0.25, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+            carbin.Vertex((0.1, 0.0, 0.0), (0.35, 0.25), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+            carbin.Vertex((0.1, 0.1, 0.0), (0.35, 0.35), (0.0, 0.0), (0.0, 0.0, 1.0), bytes((90, 0, 0, 0))),
+        ]
+        tr = (0.0, 1.0, 0.0, 1.0)
+        steering = carbin.Section(
+            "steering_wheel",
+            (0, 0, 0),
+            (0, 0, 0),
+            (1, 1, 1),
+            verts,
+            [],
+            [carbin.SubSection("blur_lip", 1, 4, tr, [0, 1, 2])],
+        )
+        promoted = promote_lod(steering)
+        self.assertIsNotNone(promoted)
+        self.assertEqual(promoted.subsections[0].material, "blur_lip")
+        self.assertEqual(fm.classify_cockpit("blur_lip", "steering_wheel"), (fm.TRIM, None))
+        # Forza `missing` CTAB BlackColor = (0.001, 0.001, 0.001) linear -> sRGB 3.
+        self.assertEqual(derived_flat_colour(promoted, promoted.subsections[0]), (3, 3, 3, 255))
+
+
 class ChromeTrim(unittest.TestCase):
     """Forza's chrome techniques go to DSF's shared chrome materials (vanilla: GLOBAL_LOD_Chrome
     in full entries, GLOBAL_Chassis_Chrome in clean exteriors), not the flat dark trim: the

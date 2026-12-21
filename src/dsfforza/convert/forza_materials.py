@@ -232,6 +232,35 @@ def technique_source(name: str) -> str:
 # cells of the interior atlas, no Forza texture behind them.
 _add(TRIM, None, "dsf_dial_display dsf_dial_bezel")
 _add(TRIM, None, "dsf_needle")
+# Confirmed-static (FH1 default.xex 0x82da0c58 at 0x82da0dd0..0x82da0f68, FM4 default.xex
+# 0x828fa3b0 at 0x828fa4f0..0x828fa67c): on a car body model (CCarBodyModel, GetModelType() == 3,
+# FH1 0x8309fb30 / FM4 0x82859198), any wheel-blur technique matched by IsWheelTechnique
+# (FH1 0x82d92020, FM4 0x828ece18) fails the model-type == 1 check and is unconditionally
+# replaced by CCarBodyModel::GetMissingTechnique() = "missing" (FH1 0x82db4568, FM4 0x8290ad30).
+# Forza's `missing` pixel shader (FH1 0xf5490, FM4 0x1c9cc; identical microcode to `black`,
+# sharing 0x1c9cc in FM4) computes SH_ambient * BlackColor(0.001) with oC0.w = alphaDirtAmount.x
+# = 1.0 (opaque), with no baseSampler fetch and no blurRimGeomTexBlend: opaque flat dark trim.
+# Actual wheel models (CTireModel, GetModelType() == 1) use classify_wheel(), which continues
+# to skip every blur* technique as wheel motion blur (research/forza-materials.md, "Wheel blur
+# techniques on body models (#431)").
+BODY_WHEEL_BLUR_TECHNIQUES: frozenset[str] = frozenset(
+    {
+        "blur_lip",
+        "blur_lip_v2",
+        "blur_rim",
+        "blur_rim_v2",
+        "chrome_blur_lip",
+        "chrome_blur_lip_v2",
+        "chrome_blur_rim",
+        "chrome_blur_rim_v2",
+    }
+)
+_add(
+    TRIM,
+    None,
+    "missing blur_lip blur_lip_V2 blur_rim blur_rim_V2 "
+    "chrome_blur_lip chrome_blur_lip_V2 chrome_blur_rim chrome_blur_rim_V2",
+)
 # Livery decal slots: their raw UV0 spans the whole unit square, i.e. a texture of
 # their own (the player's livery), squeezed by m_UVOffsetScale onto an arbitrary patch
 # of the car atlases. The KOE_Agera_11's rear-wing pair lands on a 3-texel column at the
@@ -359,6 +388,8 @@ def classify(name: str) -> tuple[str, str | None]:
     if name.startswith("dsf_") and any(s in name for s in (SCALE_SUFFIX, SOURCE_SUFFIX, GREY_SUFFIX)):  # trim_art's
         return classify(technique_scale(name)[0])
     n = name.lower()
+    if n in BODY_WHEEL_BLUR_TECHNIQUES or n == "missing":
+        return TRIM, None
     if n.startswith(("blur", "chrome_blur", "ghost")) or "shadow" in n:
         return SKIP, None
     if n.startswith("body") or n.endswith(("_paint", "paint")):
@@ -738,9 +769,10 @@ def resolve(section: carbin.Section, sub: carbin.SubSection, classifier=classify
 def resolve_all(sections: list[carbin.Section], lod: int | None = None):
     """Yield (section, subsection, SubMaterial) for every subsection (at `lod`)."""
     for section in sections:
+        classifier = classify_wheel if section.name.lower().startswith("wheel") else classify
         for sub in section.subsections:
             if lod is None or sub.lod == lod:
-                yield section, sub, resolve(section, sub)
+                yield section, sub, resolve(section, sub, classifier)
 
 
 def texture_path(car_dir: Path, family: str, lod0: bool = False, damaged: bool = False) -> Path:
