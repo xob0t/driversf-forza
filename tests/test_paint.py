@@ -193,7 +193,7 @@ class ClearCoat(unittest.TestCase):
         sfx_bytes = b"HEAD" + paint.GRADE_UID + b"\x00" * 8 + b"DDS " + b"\x00" * 124 + vol.tobytes()
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             media = root / "Media"
             media.mkdir()
             (media / "sfxmisc.fchunk").write_bytes(sfx_bytes)
