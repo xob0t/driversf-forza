@@ -64,7 +64,7 @@ def default_gamedbs() -> dict[str, Path]:
 
 
 SURVEY_CACHE = REPO / "out" / "cache" / "host-survey.json"
-SURVEY_VERSION = 7
+SURVEY_VERSION = 8
 
 # VSCT record, last byte: vehicle category (research/hosts.md). Not a bit mask:
 # the Desanne's three entries are 0x10 civilian saloon, 0x02 cop, 0x04 taxi.

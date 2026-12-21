@@ -45,7 +45,7 @@ class HostCockpit:
     mirror_slots: list[int]
     # Every steering marker, in record order. FUN_0088E310 keeps the last one for the
     # wheel, the cockpit arms and the chase views' driver; the head camera reads the
-    # first. Host 132 has two (research/cockpit.md, "Hosts with two steering markers").
+    # first. Hosts 132 and 243 have two (research/cockpit.md, "Hosts with two steering markers").
     wheel_markers: tuple[int, ...] = ()
 
     @property
@@ -90,7 +90,9 @@ def host_cockpit(upvh_data: bytes) -> HostCockpit:
     if not markers:
         raise ValueError("no steering marker (record type 3, role 0x2F) in the hierarchy")
     marker = markers[0].marker
-    mpos = struct.unpack_from("<3f", h.table("markers")[marker])
+    # FUN_0088E310 overwrites spec+0x37E0 at every role-0x2F record, so the last marker
+    # is the one at the steering wheel (host 243 puts its first one 3 m above the car).
+    mpos = struct.unpack_from("<3f", h.table("markers")[markers[-1].marker])
     best = None
     for r in h.records:
         if r.hinge < 0 or r.type not in (1, 5):
@@ -617,11 +619,16 @@ def camera_params(eye_dsf, marker_x: float) -> dict[int, float]:
 
 
 def head_camera(upvh_data: bytes, vo3d_data: bytes) -> tuple[tuple, tuple]:
-    """(eye, steering marker) in DSF model space, as the engine computes them."""
+    """(eye, steering marker) in DSF model space, as the engine computes them:
+    eye from the first role-0x2F marker's x (FUN_0088D3B0), steering marker from the
+    last (FUN_0088E310)."""
     from dsfforza.formats import upvh
 
     h = upvh.parse(upvh_data)
-    marker = next(r for r in h.records if r.type == 3 and r.role == STEERING_MARKER_ROLE and r.marker >= 0)
-    m = struct.unpack_from("<3f", h.table("markers")[marker.marker])
+    markers = [r for r in h.records if r.type == 3 and r.role == STEERING_MARKER_ROLE and r.marker >= 0]
+    if not markers:
+        raise ValueError("no steering marker (record type 3, role 0x2F) in the hierarchy")
+    first = struct.unpack_from("<3f", h.table("markers")[markers[0].marker])
+    last = struct.unpack_from("<3f", h.table("markers")[markers[-1].marker])
     v = VO3D.parse(vo3d_data)
-    return (m[0] - v.get(430), v.get(431), -v.get(432)), m
+    return (first[0] - v.get(430), v.get(431), -v.get(432)), last

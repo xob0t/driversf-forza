@@ -710,6 +710,54 @@ def test_every_steering_marker_moves_to_the_wheel():
     assert abs(eye[0] - last[0]) < 1e-6 and marker == first[:3]
 
 
+def test_host_cockpit_finds_hinge_at_last_steering_marker():
+    # Vanilla 243 (RUF RT12, issue #334) has two role-0x2F steering markers: the first
+    # 3 m above the car, the second at the steering wheel hinge. FUN_0088E310 overwrites
+    # spec+0x37E0 at every role-0x2F record, so the last marker is the engine's wheel
+    # marker while FUN_0088D3B0 reads only the first marker's x for the head camera.
+    dummy_pos = (0.3366, 3.1523, 0.2141)
+    wheel_pos = (0.3366, 0.1523, 0.2141)
+    column_q = (0.2079, 0.0, 0.0, 0.9781)
+    head = bytearray(upvh.HEADER_SIZE)
+    head[:4] = b"AWHF"
+    struct.pack_into("<6I", head, 4, 0, 0, 26, 3, 1, 0)
+    head[0x2A] = 1  # one hinge
+    struct.pack_into("<H", head, 0x28, 2)  # two markers
+    records = bytearray()
+    for kind, role, marker, hinge in ((1, 1, -1, 0), (3, 47, 0, -1), (3, 47, 1, -1)):
+        rec = bytearray(upvh.RECORD_SIZE)
+        rec[:8] = upvh.NONE_UID
+        struct.pack_into("<HH", rec, 0x08, kind, role)
+        struct.pack_into("<hhh", rec, 0x1A, marker, hinge, -1)
+        struct.pack_into("<hh", rec, 0x2A, 1 if kind == 1 else -1, 0)
+        struct.pack_into("<h", rec, 0x34, 1 if kind == 1 else -1)
+        records += rec
+    hinges = struct.pack("<3f4x3f4x16x", *wheel_pos, 0.0, 0.341, -0.940)
+    markers = struct.pack("<3f4x4f", *dummy_pos, *column_q) + struct.pack("<3f4x4f", *wheel_pos, *column_q)
+    data = bytes(head + records + hinges + markers)
+
+    host = cockpit.host_cockpit(data)
+    assert host.wheel_record == 0 and host.wheel_hinge == 0
+    assert host.wheel_markers == (0, 1) and host.wheel_marker == 0 and host.engine_marker == 1
+    assert host.wheel_skin == bytes((1, 1, 0, 1))
+
+    from dsfforza.build import handling
+
+    vo3d = handling.VO3D(1, {430: 0.0, 431: 0.39, 432: 0.25}).build()
+    eye, marker = cockpit.head_camera(data, vo3d)
+    assert abs(eye[0] - dummy_pos[0]) < 1e-6
+    assert max(abs(a - b) for a, b in zip(marker, wheel_pos)) < 1e-6
+
+    wheel = cockpit.Wheel((-0.34, 0.45, 0.20), (0.0, 0.35, 0.94), 0.165)
+    cf = types.SimpleNamespace(wheel=wheel, gauges={}, calibration={}, mirrors={})
+    place = types.SimpleNamespace(point=lambda p: (-p[0], p[1], -p[2]), normal=lambda n: (-n[0], n[1], -n[2]))
+    out, report = cockpit.patch_hierarchy(data, host, place, cf)
+    h = upvh.parse(out)
+    first, last = (struct.unpack_from("<3f4x4f", m) for m in h.table("markers"))
+    assert first == last and abs(first[0] - 0.34) < 1e-6
+    assert report["steering"]["markers"] == [0, 1]
+
+
 def _shell(quads: dict[int, list]) -> carbin.Section:
     """A main-carbin body section: per LOD, quads given by their four corners."""
     verts, subs = [], []
