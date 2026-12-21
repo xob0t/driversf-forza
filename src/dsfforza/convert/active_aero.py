@@ -7,6 +7,7 @@ descriptor padding proof and VM checks.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -440,6 +441,104 @@ def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ..
             tracks.append(track)
         result.append(PanelGroup((section,), place.point(pivot), tuple(tracks)))
     return tuple(result)
+
+
+def popup_swap_pairs(sections, body, folder=None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Paired (<base>down, <base>up) section names for static mesh-pair pop-up cars (FM4).
+
+    FH1 cars with in-race headlight GR2 clips keep smooth POPUP_HEADLAMP playback.
+    Requires an explicit `<base>down` in `body` beside `<base>up` in `sections`, both
+    with positive-LOD geometry: preserves fixed `<base>` lamps (BMW_850CSi_96), includes
+    paired pop-up glass (MIT_Starion_88), and skips orphan `<base>up` with no `<base>down`
+    counterpart (ALF_Montreal_70, whose closed eyelids are fused into `body`).
+    """
+    if folder is not None:
+        from dsfforza.convert.damage.host import headlight_articulated
+
+        if headlight_articulated(folder) is True:
+            return (), ()
+
+    def _has_pos_lod_tris(sec) -> bool:
+        return any(sub.lod > 0 and len(sub.tri_array()) for sub in sec.subsections)
+
+    body_down = {
+        s.name[:-4].lower(): s.name
+        for s in body
+        if s.name.lower().endswith("down") and len(s.name) > 4 and _has_pos_lod_tris(s)
+    }
+    if not body_down:
+        return (), ()
+    body_names = {s.name for s in body}
+    down_out: list[str] = []
+    up_out: list[str] = []
+    seen_bases: set[str] = set()
+    for sec in sections:
+        if sec.name in body_names or not _has_pos_lod_tris(sec):
+            continue
+        m = re.fullmatch(r"(.+)up", sec.name, re.I)
+        if not m:
+            continue
+        base = m.group(1).lower()
+        down_name = body_down.get(base)
+        if down_name is None or base in seen_bases:
+            continue
+        seen_bases.add(base)
+        down_out.append(down_name)
+        up_out.append(sec.name)
+    if not down_out:
+        return (), ()
+    return tuple(sorted(down_out)), tuple(sorted(up_out))
+
+
+def popup_swap_groups(down_names: tuple[str, ...], up_names: tuple[str, ...], donor: bytes) -> tuple[PanelGroup, ...]:
+    """Bodyless hinge-less DOWN (vmask 0xFFFF) and UP (vmask 0x0000) swap groups under role 37."""
+    if not down_names or not up_names:
+        return ()
+    front = [r for r in upvh.parse(donor).records if r.type == 1 and r.role == 37]
+    if len(front) != 1:
+        return ()
+    # Minimal canonical 2-key identity descriptor tagged POPUP_SWAP (0x4C53).
+    # Never played by 00876F20 (hinge == -1); read by dsfcars.asi [popup_lamps]
+    # after 0087A8E0 to toggle DOWN/UP bits in the 64-bit render snapshot mask.
+    zero0 = panel_animation.Key(0.0, 0.0, 0.0, 0.0)
+    zero1 = panel_animation.Key(0.0, 0.0, 0.0, 1.0 / _TICKS)
+    track = panel_animation.Track(panel_animation.POPUP_SWAP, (zero0, zero1), (zero0, zero1), _ZERO_TAIL)
+    return (
+        PanelGroup(
+            down_names,
+            (0.0, 0.0, 0.0),
+            (track,),
+            owner_role=37,
+            reuse_owner=False,
+            vmask=0xFFFF,
+            needs_hinge=False,
+        ),
+        PanelGroup(
+            up_names,
+            (0.0, 0.0, 0.0),
+            (track,),
+            owner_role=37,
+            reuse_owner=False,
+            vmask=0x0000,
+            needs_hinge=False,
+        ),
+    )
+
+
+def popup_swap_sets(allocation) -> tuple[frozenset[str], frozenset[str]]:
+    """(stowed_down_sections, raised_up_sections) bound as POPUP_SWAP groups."""
+    if allocation is None:
+        return frozenset(), frozenset()
+    stowed: set[str] = set()
+    raised: set[str] = set()
+    for group in allocation.groups.values():
+        if not any(t.kind == panel_animation.POPUP_SWAP for t in group.tracks):
+            continue
+        if group.vmask == 0:
+            raised.update(group.sections)
+        else:
+            stowed.update(group.sections)
+    return frozenset(stowed), frozenset(raised)
 
 
 def all_groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:

@@ -352,6 +352,37 @@ def convert(
     )
     if brakes:
         report["brake_calipers"] = brakes.report()
+
+    # Static FM4 mesh-pair pop-up headlamps (<base>down / <base>up, #122):
+    # attach the raised <base>up sections before texture/material planning so
+    # their textures and native lamp shaders are built alongside the rest of
+    # the car, while keeping plates, exposed undersides, collision hull,
+    # shadows, cameras, and stowed AO strictly on the stowed geometry.
+    swap_down_names: tuple[str, ...] = ()
+    swap_up_names: tuple[str, ...] = ()
+    if opts.damage and not opts.skip_full and car.body:
+        from dsfforza.convert import active_aero
+        from dsfforza.formats import upvh as _upvh
+
+        cand_down, cand_up = active_aero.popup_swap_pairs(car.sections, car.body, car.folder)
+        if cand_down and cand_up:
+            donor_h = _upvh.parse(payload(stream, child(child(full, "NONR"), "UPVH")))
+            has_front = sum(1 for r in donor_h.records if r.type == 1 and r.role == 37) == 1
+            max_slot = max((r.slot for r in donor_h.records), default=-1)
+            max_vis_model = max(
+                (r.model for r in donor_h.records if r.type == 1 and struct.unpack_from("<H", r.raw, 0x32)[0] != 0),
+                default=-1,
+            )
+            if has_front and max_slot + 2 < 32 and max_vis_model + 1 < 32:
+                up_by_name = {s.name: s for s in car.sections if s.name in cand_up}
+                up_secs = [up_by_name[n] for n in cand_up if n in up_by_name]
+                if len(up_secs) == len(cand_up):
+                    swap_down_names, swap_up_names = cand_down, cand_up
+                    car = replace(car, body=[*car.body, *up_secs])
+                    log(f"pop-up swap: paired {list(swap_down_names)} <-> {list(swap_up_names)}")
+    swap_down_set = frozenset(swap_down_names)
+    swap_up_set = frozenset(swap_up_names)
+
     tex_full = tex_ext = None
     layout = dict(MATERIAL_LAYOUT)  # this conversion's materials (no state shared between cars)
     if opts.textures:
@@ -363,8 +394,8 @@ def convert(
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
         cut_trim_hit = None
         if rcache is not None:
-            for prev_lods, val in rcache.get("_cut_trim_sets", ()):
-                if lods <= prev_lods:
+            for prev_lods, prev_up, val in rcache.get("_cut_trim_sets", ()):
+                if lods <= prev_lods and prev_up == swap_up_set:
                     cut_trim_hit = val
                     break
         if cut_trim_hit is not None:
@@ -375,7 +406,7 @@ def convert(
             if cut or art:
                 car = dataclasses.replace(car, body=body)
             if rcache is not None:
-                rcache.setdefault("_cut_trim_sets", []).append((frozenset(lods), (car.body, cut, art)))
+                rcache.setdefault("_cut_trim_sets", []).append((frozenset(lods), swap_up_set, (car.body, cut, art)))
         if cut:
             report["cutout"] = {k: {**v, "area": round(v["area"], 5)} for k, v in cut.items()}
             log(
@@ -539,6 +570,7 @@ def convert(
         bool(cf),
         bool(skin),
         bool(opts.textures),
+        swap_up_set,
     )
     pe_hit = None
     if rcache is not None:
@@ -557,7 +589,9 @@ def convert(
             report["exposed"] = exposed_rep
     else:
         plate_rep = exposed_rep = None
-        if opts.plates and car.body:
+        up_tail = [s for s in car.body if s.name in swap_up_set] if swap_up_set else []
+        stowed_now = [s for s in car.body if s.name not in swap_up_set] if swap_up_set else car.body
+        if opts.plates and stowed_now:
             # Read the host's plates before its geometry is replaced; the plates
             # join the body as synthetic sections, so damage, LODs and the shadow
             # treat them like Forza geometry.
@@ -566,15 +600,16 @@ def convert(
             from dsfforza.convert import plates
 
             host = plates.host_plates(stream, full)
-            planning_body = decals.plate_body(car.body, car.folder, lods) if opts.textures else None
-            body, plate_plan = plates.apply(
-                car, place, hw.hub_y - front_radius, host, log=log, planning_body=planning_body
+            stowed_car = dataclasses.replace(car, body=stowed_now) if up_tail else car
+            planning_body = decals.plate_body(stowed_now, car.folder, lods) if opts.textures else None
+            stowed_now, plate_plan = plates.apply(
+                stowed_car, place, hw.hub_y - front_radius, host, log=log, planning_body=planning_body
             )
-            car = dataclasses.replace(car, body=body)
+            car = dataclasses.replace(car, body=[*stowed_now, *up_tail])
             plate_rep = plate_plan.report
             report["plates"] = plate_rep
 
-        if opts.damage and car.body:
+        if opts.damage and stowed_now:
             # Bonnet/boot undersides and the trims under the bonnet into their own
             # subsections (before the lamp plan, which keys on subsections), so
             # DamagePlan can texture what a missing bonnet exposes like vanilla.
@@ -584,10 +619,10 @@ def convert(
 
             engine = damage.engine_placement(car.name, opts.gamedbs, car.folder)
             native_bay = trims.RGB & trims.settings(car.folder).keys() if opts.textures else ()
-            body, exposed = damage.split_exposed(
-                car.body, place, log=log, engine=engine, lods=set(exp_lods), native_bay=native_bay
+            stowed_now, exposed = damage.split_exposed(
+                stowed_now, place, log=log, engine=engine, lods=set(exp_lods), native_bay=native_bay
             )
-            car = dataclasses.replace(car, body=body)
+            car = dataclasses.replace(car, body=[*stowed_now, *up_tail])
             exposed_rep = exposed
             report["exposed"] = exposed_rep
             from dsfforza.convert import trim_art as _trim_art
@@ -631,12 +666,25 @@ def convert(
             interior=interior,
             engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
             host_cache=rcache,
+            exclude_box_sections=swap_up_set,
         )
-        if opts.active_aero is not None and not opts.skip_full:
-            groups = opts.active_aero(car.body, place, dmg.upvh)
+        if not opts.skip_full:
+            groups = opts.active_aero(car.body, place, dmg.upvh) if opts.active_aero is not None else ()
+            if swap_up_names:
+                from dsfforza.convert import active_aero
+
+                groups = tuple(groups) + active_aero.popup_swap_groups(swap_down_names, swap_up_names, dmg.upvh)
             if groups and dmg.bind_panels(groups, seed=seed):
                 _remap_panel_bindings(dmg.independent.moved, brakes, host_cp, skin, report)
                 skin = dmg.panel_skin(skin)
+            elif swap_up_set:
+                # Fallback if panel allocation failed: never draw raised and stowed overlapping.
+                car = replace(car, body=[s for s in car.body if s.name not in swap_up_set])
+                full_body = [s for s in full_body if s.name not in swap_up_set]
+                stock_body = [s for s in stock_body if s.name not in swap_up_set]
+                dmg.car = replace(dmg.car, body=full_body)
+                swap_down_names = swap_up_names = ()
+                swap_down_set = swap_up_set = frozenset()
         if not opts.skip_full:
             moved_mirrors = dmg.plan_mirrors()
             if moved_mirrors is not None:
@@ -663,10 +711,13 @@ def convert(
         fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
         native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
         popup_transforms = {}
+        popup_stowed: frozenset[str] = frozenset()
+        popup_raised: frozenset[str] = frozenset()
         if dmg is not None and dmg.independent is not None:
             from dsfforza.convert import active_aero
 
             popup_transforms = active_aero.popup_open_transforms(dmg.independent)
+            popup_stowed, popup_raised = active_aero.popup_swap_sets(dmg.independent)
         lamps = lights.LampPlan.build(
             car.body,
             place,
@@ -675,6 +726,8 @@ def convert(
             fh1=fh1,
             native_lenses=native_lenses,
             popup_transforms=popup_transforms,
+            popup_stowed=popup_stowed,
+            popup_raised=popup_raised,
         )
         data = payload(stream, child(child(full, "NONR"), "UPVH"))
         light_entries, reason = generated_lights.assign(lamps, data, None if opts.skip_full else dmg, chase_body)
@@ -742,8 +795,22 @@ def convert(
 
     if stock_body is not car.body:
         car = replace(car, body=stock_body)
-    sky_body = body_skies(car.body, (*opts.lods.values(), opts.shadow_lod, opts.exterior_lod))
-    full_sky = sky_body if full_body is car.body else body_skies(full_body, tuple(opts.lods.values()))
+
+    def _bake_skies(body_secs, target_lods):
+        if not swap_up_set:
+            return body_skies(body_secs, target_lods)
+        # Bake stowed geometry occluded only by stowed geometry (zero AO change
+        # when closed) and raised pods occluded by stationary + raised geometry.
+        stowed = [s for s in body_secs if s.name not in swap_up_set]
+        raised = [s for s in body_secs if s.name in swap_up_set]
+        raised_occ = [s for s in body_secs if s.name not in swap_down_set]
+        return {
+            **body_skies(stowed, target_lods, occluders=stowed),
+            **body_skies(raised, target_lods, occluders=raised_occ),
+        }
+
+    sky_body = _bake_skies(car.body, (*opts.lods.values(), opts.shadow_lod, opts.exterior_lod))
+    full_sky = sky_body if full_body is car.body else _bake_skies(full_body, tuple(opts.lods.values()))
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
@@ -789,9 +856,10 @@ def convert(
                     ),
                     textures=tex_full,
                 )
+        shadow_sections = [s for s in car.body if s.name not in swap_up_set] if swap_up_set else car.body
         part_lods[0][SHADOW_MASK] = add_geometry(
             builder,
-            car.body,
+            shadow_sections,
             opts.shadow_lod,
             place,
             wheel=False,
@@ -1070,7 +1138,7 @@ def convert(
         # seat vertically by that exact depth.
         cabin = {n.lower() for n in cockpit.geometry.MAIN_CABIN}
         roof_tris = vehicle_cameras.section_triangles(
-            [s for s in car.body if s.name.lower() not in cabin], place, opts.exterior_lod
+            [s for s in car.body if s.name.lower() not in cabin and s.name not in swap_up_set], place, opts.exterior_lod
         )
         upvh.payload, hier["seats"] = cockpit.patch_seats(upvh.payload, eye, roof_tris, rig=opts.occupant_rig)
         # FUN_0088DF80 case 0x14 places eye relative to the role-0x2F steering marker
@@ -1097,7 +1165,8 @@ def convert(
             cam_report["kept"] = f"no {vehicle_cameras.WINDSCREEN_SECTION} section"
             log(f"bonnet camera: no {vehicle_cameras.WINDSCREEN_SECTION}; the host's stays")
         else:
-            body = vehicle_cameras.section_triangles(car.body, place, opts.exterior_lod)
+            cam_body = [s for s in car.body if s.name not in swap_up_set] if swap_up_set else car.body
+            body = vehicle_cameras.section_triangles(cam_body, place, opts.exterior_lod)
             cam, rays = vehicle_cameras.bonnet_position(windscreen, body)
             cam_report.update({"windscreen": [round(c, 4) for c in windscreen], "rays": rays})
             if rays["above"] is not None or rays["ahead"] is not None:
@@ -1175,11 +1244,16 @@ def convert(
         from dsfforza.convert import cockpit
 
         vo3d_data = payload(stream, child(child(full, "NONR"), "VO3D"))
+        # Kind-1 interior shell and chase-cabin occluders use stowed geometry only,
+        # so hidden raised pop-up pods (vmask == 0) never bake statically onto the hood.
+        stowed_car = replace(car, body=[s for s in car.body if s.name not in swap_up_set]) if swap_up_set else car
         if not exterior_first:
             from dsfforza.convert.cockpit.chase import ChaseCabin, chase_camera
 
             chase_dist, chase_h = chase_camera(vo3d_data)
-            chase = ChaseCabin(place, car.body, opts.exterior_lod, chase_distance=chase_dist, chase_height=chase_h)
+            chase = ChaseCabin(
+                place, stowed_car.body, opts.exterior_lod, chase_distance=chase_dist, chase_height=chase_h
+            )
         if opts.full_only:  # the interior entry stays the host's (a size check of the full entry)
             interior_report = {"skipped": "full_only"}
         else:
@@ -1206,7 +1280,7 @@ def convert(
                 interior_report = cockpit.convert_interior(
                     stream,
                     interior,
-                    car,
+                    stowed_car,
                     cf,
                     place,
                     seed,

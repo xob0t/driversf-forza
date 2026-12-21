@@ -165,19 +165,46 @@ def _best_insert_index(
     return best[1] if best is not None else None
 
 
+def _assign_deferred_models(
+    deferred: list[Node], next_model: int, model_map: dict[int, int], moved: np.ndarray
+) -> int | None:
+    if deferred and next_model >= 32:
+        return None
+    for node in deferred:
+        r = node.record
+        if r.model in model_map:
+            new_model = model_map[r.model]
+        else:
+            next_model += 1
+            new_model = next_model
+            model_map[r.model] = new_model
+        moved[1, r.model] = new_model
+        node.record = replace(r, model=new_model)
+    return next_model
+
+
 def _renumber_part_nodes(nodes: list[Node]) -> np.ndarray | None:
     """Renumber type-1 transform slots (+0x34) and panel-data indices (+0x2A) in
-    preorder. Returns the 2x256 uint8 remap table (old -> new), or None on invalid input."""
+    preorder. vmask == 0 hidden swap panels take model indices after all vmask != 0
+    records (< 32). Returns the 2x256 uint8 remap table, or None on invalid input."""
     moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
-    next_slot = 0
-    next_model = -1
+    next_slot, next_model = 0, -1
     model_map: dict[int, int] = {}
+    deferred_hidden: list[Node] = []
     for node in nodes:
         r = node.record
         if r.type != 1:
             continue
         if r.model < 0:
             return None
+        new_slot = next_slot if r.slot >= 0 else -1
+        if r.slot >= 0:
+            moved[0, r.slot] = new_slot
+            next_slot += 1
+        if struct.unpack_from("<H", r.raw, 0x32)[0] == 0:
+            node.record = replace(r, slot=new_slot)
+            deferred_hidden.append(node)
+            continue
         if r.model in model_map:
             new_model = model_map[r.model]
             if new_model != next_model:
@@ -186,16 +213,11 @@ def _renumber_part_nodes(nodes: list[Node]) -> np.ndarray | None:
             next_model += 1
             new_model = next_model
             model_map[r.model] = new_model
-        if r.slot >= 0:
-            new_slot = next_slot
-            next_slot += 1
-            moved[0, r.slot] = new_slot
-        else:
-            new_slot = -1
         moved[1, r.model] = new_model
         node.record = replace(r, slot=new_slot, model=new_model)
+    final_model = _assign_deferred_models(deferred_hidden, next_model, model_map, moved)
     # Shader arrays g_PanelTransforms[32] and g_v4PerPanelData[64]; chassis stays (0, 0).
-    if next_slot >= 32 or next_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
+    if final_model is None or next_slot >= 32 or final_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
         return None
     return moved
 

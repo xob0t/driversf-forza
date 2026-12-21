@@ -89,6 +89,7 @@ def _check_order(nodes: list[Node], tracks: int) -> None:
     # buffers already refer to these numbers. Never sort or renumber them.
     slot, model = 0, -1
     exhausts = 0
+    deferred_models: list[tuple[int, int]] = []
     for i, node in enumerate(nodes):
         r = node.record
         if (i == 0) != (r.type == 4):
@@ -96,15 +97,26 @@ def _check_order(nodes: list[Node], tracks: int) -> None:
         if not (-1 <= r.slot < 32 and -1 <= r.model < 64):
             raise ValueError(f"record {i}: panel index outside shader arrays")
         if r.type == 1:
-            if r.model < 0 or r.model not in (model, model + 1):
+            if r.model < 0:
                 raise ValueError(f"record {i}: panel data out of order")
-            model = r.model
+            if struct.unpack_from("<H", r.raw, 0x32)[0] == 0:
+                # vmask == 0 records (hidden pop-up swap panels, #122) take model indices
+                # after all vmask != 0 records so 0088CD89's 32-bit shift never wraps.
+                deferred_models.append((i, r.model))
+            else:
+                if r.model not in (model, model + 1):
+                    raise ValueError(f"record {i}: panel data out of order")
+                model = r.model
             if r.slot >= 0:
                 if r.slot != slot:
                     raise ValueError(f"record {i}: transform out of order")
                 slot += 1
         exhausts += r.type == 3 and r.role == 77
         _check_node(node)
+    for i, m in deferred_models:
+        if m != model + 1:
+            raise ValueError(f"record {i}: panel data out of order")
+        model = m
     if exhausts > 4:  # FUN_0088E310 spec+0x39A0..0x3A50, upvh.md
         raise ValueError("more than four exhaust markers")
     _check_bindings(nodes, tracks)

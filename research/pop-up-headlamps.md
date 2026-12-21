@@ -255,6 +255,175 @@ the transform assignment from the damage owner. For the 31 FM4 cars
 investigate switching the relevant draw surfaces without reinitialising
 the car's variant state.
 
+## FM4 mesh-pair pop-up swap (confirmed-static, confirmed-runtime)
+
+The 31 FM4 pop-up cars have no in-race `.anim`/`.gr2` headlight clips;
+they ship separate static `<base>down` and `<base>up` meshes whose
+topology often differs across states (e.g. `HON_NSXR_92` has 196 LOD1
+triangles down vs 1,026 up; `CHE_CamaroZ28_69` has 300 down vs 4 up).
+Driving them without reinitialising the car's variant state uses DSF's
+existing 64-bit per-panel visibility mask in the render snapshot.
+
+### Visibility mask pipeline (`Driver.exe` PC 1.04, confirmed-static)
+
+* **Variant initial mask (`0088CC50`, `0088CD83..0088CD93`)**: builds a
+  32-bit `variant_initial_mask` per chassis variant by testing
+  `record.vmask & (1 << variant)` (`record + 0x32`). `0088CD83` skips
+  any record with `vmask == 0x0000`, and `0088CD89` shifts a 32-bit
+  register (`shl ebx, cl`), so every record with `vmask != 0` must keep
+  `model < 32`. Only `0088CD83` and `00871F53` (collision shape setup
+  for `collision >= 0`) read `record + 0x32`.
+* **Damage state (`008E63E0`, `008E6360`, `008E63B0`)**: `[vehicle + 0x1300]`
+  holds a 64-bit panel visibility mask initialised from the 32-bit
+  `variant_initial_mask` (`+0x00`) with the upper dword zeroed (`+0x04 = 0`).
+  `008E63B0` (`is_damaged`) compares `[damage_obj + 0x00..0x07]` against
+  `variant_initial_mask`, so mutating `[vehicle + 0x1300]` directly would
+  falsely flag an intact car as damaged.
+* **Render snapshot copy (`0087A8E0`, `0087ABBD..0087ABE9`)**: `__thiscall`
+  (`ret 0x20`) called from exactly two sites — `0087DAAF` (`E8 2C CE FF FF`,
+  passing `vehicle + 0x850` straight into `008A3F40`) and `0087DD36`
+  (`E8 A5 CB FF FF`, copying `0x198` bytes of `vehicle + 0x850` into the
+  render-thread queue read by `008A2192` -> `008A3F40`). Copies the full
+  64-bit `[vehicle + 0x1300]` into `[vehicle + 0x850 + 0xA0..0xA7]`.
+* **64-bit panel visibility cull (`008A3F40` at `008A456B` clean exterior
+  kind 2, and `008A3820` at `008A3D6E` damaged full kind 0)**: both loops
+  test the full 64-bit `[snapshot + 0xA0..0xA7]` against
+  `1ULL << record.model` (`call 00C28F60` `__allshl`). When the bit is 0,
+  `0049A440` zeroes the panel's 4×4 transform matrix, collapsing hidden
+  geometry to degenerate zero-area triangles across all LODs.
+* **Traversal, physics, and lights**: `0088E310` does not filter on
+  `vmask`, so `vmask == 0` records remain in `vehicle + 0xAC0`.
+  `008A3410` skips `body == -1` records. `008E82B0` / `008E84A0` walk
+  type-17 light records independently on left/right by light X coordinate
+  (`[ebp]`), so grouping both sides into a single `(DOWN, UP)` pair
+  preserves independent L/R headlamp breakage.
+
+### Converter and ASI design
+
+* **Pairing rule (`active_aero.popup_swap_pairs`)**: pairs every
+  `<base>up` section with an explicit `<base>down` section present in
+  the stowed body (case-insensitive, excluding `damage_*`). Only FM4
+  mesh-pair cars without `headlight_articulated` enter this path; all 16
+  FH1 animated cars stay on `0x4C48` (`POPUP_HEADLAMP`).
+* **Why `ALF_Montreal_70` is excluded (data-derived)**: inspecting
+  `ALF_Montreal_70.carbin` shows no `<base>down` sections — its closed
+  upper eyelids are permanently fused into `body`, `headlightL`/`headlightR`
+  are the four fixed quad headlamps, and `headlightLup`/`headlightRup`
+  are only the lowered eyelid trays. Swapping out `headlightL`/`R` would
+  remove its headlamps; adding `headlightLup`/`Rup` would draw double
+  eyelids. Requiring an explicit `<base>down` counterpart handles this
+  with zero per-car exceptions.
+* **UPVH allocation (`POPUP_SWAP = 0x4C53` `"LS"`)**: allocates two
+  bodyless (`body = -1`), hinge-less (`hinge = -1`) type-1 children
+  under role 37 (`chassis`): `DOWN` with `vmask = 0xFFFF` and `UP` with
+  `vmask = 0x0000`, adding `+1` visible model, `+2` transform slots, and
+  `0` hinges. `_renumber_with_new` (and `tree._renumber_part_nodes`)
+  assigns all `vmask != 0` models strictly monotonically `< 32` first,
+  then defers `vmask == 0` models to `N..` (`< 64`), so max-model hosts
+  146 (`CHE_CamaroZ28_69`) and 175 (`DOD_ChargerDaytona_69`,
+  `MRC_CougarEliminator_70`) keep `maxVisM == 31` and place `UP` at
+  `model = 32` without wrapping `0088CD89`. Without `dsfcars.asi`,
+  `vmask == 0` stays masked out in `variant_initial_mask` and cars fall
+  back cleanly to stowed pods.
+* **Lamps, AO, collision, and static renders**: `LampPlan` suppresses
+  stowed `<base>down` `HEAD` emitters so closed pods never glow or
+  create duplicate lights, clusters `UP` emitters separately as `0x01`
+  (`Headlights`-only), and keeps covered front `HEAD` bulbs `0x01` on
+  cover-only swaps (`CHE_CamaroZ28_69`). `DamagePlan` collision/damage
+  boxes, shadow mask, bonnet camera, `ChaseCabin`, and
+  `cockpit.convert_interior` see only stowed geometry; `body_skies` AO
+  bakes stowed and raised states separately. `car_render.py` filters out
+  triangles whose `s9.byte1` belongs to a model whose type-1 records all
+  have `vmask == 0`, keeping static garage pictures and `render_compare`
+  at rest clean.
+* **Runtime hook (`tools/asi/src/mod_popup_lamps.cpp`)**: hooks both
+  `0087DAAF` and `0087DD36` (`call 0087A8E0`). After the original copy,
+  when `[lights + 0x220] & 1` (`Headlights` bit 0) is set and the
+  snapshot still has any `DOWN` bit set (`(mask & down_bits) != 0`), it
+  clears `down_bits` and sets `up_bits` in `[vehicle + 0x850 + 0xA0..0xA7]`
+  without touching `[vehicle + 0x1300]` or triggering `008E63B0` damage
+  state. Works identically on clean exterior (`kind 2`) and damaged full
+  (`kind 0`) across all LODs.
+
+### 31-car FM4 audit (built and archive-linted)
+
+All 31 FM4 candidates built and passed archive lint (`out/popup-after` +
+`out/popup-fm4-rest`). 30 of 31 bind with `0x4C53` (`0` added hinges,
+`maxSlot <= 29`, `maxVisM <= 31`); `ALF_Montreal_70` stays fixed.
+
+| Car | Host | Pairs | LOD1 tris (down/up) | Mode | Max slot | Max vis model | Swap models (down/up) | `0x01` lamps | `0x1D` lamps |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | ---: |
+| ACU_NSX_97 | 227 | 2 | 204/560 | `0x4C53` | 25 | 26 | 20/27 | 2 | 2 |
+| ALF_Montreal_70 | 161 | 0 | 0/0 | fixed | 22 | 24 | - | 0 | 2 |
+| BMW_850CSi_96 | 135 | 2 | 772/772 | `0x4C53` | 24 | 27 | 20/28 | 2 | 2 |
+| BMW_M1Design_81 | 205 | 2 | 756/756 | `0x4C53` | 22 | 24 | 18/25 | 2 | 2 |
+| CHE_CamaroZ28_69 | 146 | 2 | 300/4 | `0x4C53` | 29 | 31 | 25/32 | 4 | 0 |
+| CHE_CorvetteGrandSport_96 | 161 | 2 | 248/852 | `0x4C53` | 24 | 25 | 19/26 | 2 | 2 |
+| CHE_CorvetteZ06_02 | 161 | 2 | 232/688 | `0x4C53` | 24 | 25 | 19/26 | 2 | 2 |
+| CHE_CorvetteZR1_70 | 161 | 2 | 980/980 | `0x4C53` | 24 | 25 | 19/26 | 2 | 2 |
+| DET_Pantera_71 | 161 | 2 | 1292/1292 | `0x4C53` | 24 | 25 | 19/26 | 2 | 0 |
+| DOD_ChargerDaytona_69 | 175 | 2 | 1464/1464 | `0x4C53` | 25 | 31 | 27/32 | 2 | 0 |
+| FER_355Berlinetta_94 | 125 | 2 | 500/500 | `0x4C53` | 24 | 25 | 20/26 | 2 | 2 |
+| FER_512TR_91 | 135 | 2 | 1372/1372 | `0x4C53` | 24 | 27 | 20/28 | 2 | 2 |
+| HON_NSXR_92 | 227 | 2 | 196/1026 | `0x4C53` | 25 | 26 | 20/27 | 2 | 2 |
+| JAG_XJ220_93 | 240 | 2 | 404/1226 | `0x4C53` | 25 | 26 | 20/27 | 2 | 0 |
+| LOT_EspritTurbo_80 | 195 | 2 | 1232/1554 | `0x4C53` | 20 | 22 | 18/23 | 2 | 0 |
+| LOT_Esprit_02 | 151 | 2 | 1972/1972 | `0x4C53` | 23 | 27 | 22/28 | 2 | 2 |
+| MAZ_RX7SpiritR_02 | 278 | 2 | 616/700 | `0x4C53` | 25 | 27 | 22/28 | 2 | 2 |
+| MAZ_RX7_85 | 130 | 2 | 858/858 | `0x4C53` | 25 | 29 | 21/30 | 2 | 0 |
+| MAZ_RX7_90 | 278 | 2 | 756/756 | `0x4C53` | 25 | 27 | 22/28 | 2 | 0 |
+| MIT_Starion_88 | 278 | 4 | 904/904 | `0x4C53` | 25 | 27 | 22/28 | 2 | 0 |
+| MRC_CougarEliminator_70 | 175 | 2 | 1086/1086 | `0x4C53` | 25 | 31 | 27/32 | 2 | 0 |
+| PON_FieroGT_88 | 171 | 2 | 1020/1020 | `0x4C53` | 25 | 28 | 20/29 | 2 | 0 |
+| PON_TransAmGTA_87 | 238 | 2 | 1170/1170 | `0x4C53` | 25 | 29 | 23/30 | 2 | 0 |
+| PON_TransAm_02 | 238 | 2 | 884/884 | `0x4C53` | 25 | 29 | 23/30 | 2 | 0 |
+| POR_914_70 | 171 | 2 | 188/540 | `0x4C53` | 25 | 28 | 20/29 | 2 | 2 |
+| POR_944Turbo_89 | 278 | 2 | 170/760 | `0x4C53` | 25 | 27 | 22/28 | 2 | 2 |
+| TOY_2000GT_69 | 205 | 2 | 288/936 | `0x4C53` | 22 | 24 | 18/25 | 2 | 2 |
+| TOY_CelicaSupra_84 | 171 | 2 | 770/770 | `0x4C53` | 25 | 28 | 20/29 | 2 | 0 |
+| TOY_MR2GT_95 | 278 | 2 | 584/584 | `0x4C53` | 25 | 27 | 22/28 | 2 | 2 |
+| TOY_MR2SC_89 | 195 | 2 | 128/848 | `0x4C53` | 20 | 22 | 18/23 | 2 | 0 |
+| TOY_Supra20GT_92 | 229 | 2 | 128/372 | `0x4C53` | 25 | 29 | 20/30 | 2 | 2 |
+
+### Verification (`render_compare` + headless VM, confirmed-runtime)
+
+* **`render_compare diff` (`out/rc/popup-fm4-v2`, `out/popup-before` at
+  `79670ec9` vs `out/popup-after`)**: 8 cars tested — 6 FM4 swap cars
+  (`DET_Pantera_71`, `LOT_Esprit_02`, `FER_355Berlinetta_94`,
+  `BMW_850CSi_96`, `MIT_Starion_88`, `CHE_CamaroZ28_69`) plus 2
+  unchanged controls (`MAZ_RX7_97` FH1 `0x4C48`, `POR_997Turbo_07`
+  active aero). Both controls were byte-identical (`unchanged: 2`). Four
+  FM4 cars rendered identically at rest (`renders_alike: 4`); the two
+  differing regions were solely `front_lamps` in `day_lit` on
+  `CHE_CamaroZ28_69` (eliminating daytime glow bleed behind closed RS
+  doors) and `FER_355Berlinetta_94` (suppressing stowed `down` emitters
+  so fixed bumper DRLs light cleanly in `day_lit`). Zero body, cabin,
+  cockpit, or AO diffs.
+* **Headless VM Series 1 (`vm1-20261221-205635`)**: `after` on IDs
+  `1,2,4,5,6,7` (including FH1 `MAZ_RX7_97` as regression check),
+  `stage=finished crashed=False`. Confirmed `popup_lamps: active for
+  UPVH animation kinds 0x4C48 (anim) and 0x4C53 (swap)` alongside
+  `dsf_enhanced.asi` and `[headlights]`, with `MAZ_RX7_97` still
+  animating smoothly OFF -> ON -> OFF.
+* **Headless VM Series 2 (`vm1-20261221-210554` before vs
+  `vm1-20261221-210931` after)**: paired before/after on IDs `1,2,4,5,6`
+  (`DET_Pantera_71`, `LOT_Esprit_02`, `BMW_850CSi_96`, `MIT_Starion_88`,
+  `CHE_CamaroZ28_69`) with `-Views 'nose,nose+lit,nose'`. All 5 cars sit
+  flush shut OFF, raise pods / retract doors and emit bright white
+  headlamps ON (including `model = 32` high bit on `CHE_CamaroZ28_69`,
+  fixed lower lamps intact on `BMW_850CSi_96`, separate glass on
+  `MIT_Starion_88`), stow flush shut again on OFF return, and show clean
+  stowed hoods in cockpit view.
+* **Headless VM Series 3 (`vm1-20261221-211340`, damage & panel
+  removal)**: `after` on IDs `1,2,5,6` (`DET_Pantera_71`,
+  `LOT_Esprit_02`, `MIT_Starion_88`, `CHE_CamaroZ28_69`) with
+  `-Damage -DamagePanels -Views 'nose+lit,nose+lit+hitrear,nose+lit+hitfront'`,
+  `stage=finished crashed=False`. Verified `fullVisualDamage`,
+  `forceOpenPanels`, `removeAllPanels`, `hitrear`, and `hitfront`:
+  pop-up pods and RS hideaway doors continue swapping cleanly on the
+  damaged full entry (`kind 0` via `008A3D6E`) with no floating or
+  duplicated covers.
+
 ## Reproduction
 
 Use a build folder with the 721-car manifest for `$roster`. The survey
