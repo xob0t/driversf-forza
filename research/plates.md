@@ -508,16 +508,94 @@ all changed cars visually reviewed on 3D contact sheet
   front plates clipped visibly into the asphalt below the front splitter; after, both sit
   cleanly on the nose well above the splitter and ground with zero clipping or z-fighting.
 
+### 721-car `trim_art` pocket-ray & remaining #527 bounds survey
+
+Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 cached Forza cars
+(FH1 + FM4, `plates_survey --ref master=origin/master`, 0 errors; all 22 changed rear plates
+visually reviewed on 3D before/after contact sheets
+`out/plates-survey/review-527-v2/sheet_v2_{1..3}.jpg`):
+
+- **Why `LAM_Gallardo_05` shifted 76 mm while `DOD_ChallengerSRT8_09` needed `trim_art`:**
+  In `forza_materials.TECHNIQUES`, the only exterior techniques mapping to
+  `cls == CLASS["textured"]` (4) with `feat == 0` are `dsf_trim_art` (3D trim geometry whose
+  UV chart has varying RGB565 texels) and cabin `interior`/`gauge_*`. `pocket_ray()` previously
+  skipped `feat == FEAT_BADGE or (cls == CLASS["textured"] and feat == 0)`, assuming textured
+  `feat == 0` cells were flat decals. That blinded `pocket_ray()` to both 3D walls and 3D gaps
+  formed by `dsf_trim_art` trim:
+  - On `LAM_Gallardo_05`, the protruding 3.4 cm lower diffuser/bumper trim (`body`
+    `dsf_trim_art@0.25~misc`/`~frame`) was skipped for 16 consecutive cells, stretching the
+    yellow `bumperRa` recess (`0.70 x 0.13 m`, walls 4/4/7/3 cm) into a `0.70 x 0.29 m`
+    pocket (`walls 4/4/7/- cm`) that dropped the plate 76.5 mm below its recess (`gap_med`
+    35.7 mm).
+  - On `TES_RoadsterS_11` (4.1 cm recessed `body` `dsf_trim_art` diffuser) and `fer_f142_10` /
+    `FER_458Spider_12` (2.2 cm recessed `bumperRa` `dsf_trim_art` surround above the triple
+    exhausts), skipping the drop hid the lower `"gap"`, losing or truncating the real pocket.
+  - Meanwhile, keeping `dsf_trim_art` at `cls = 4` (outside `SURFACE_CLASSES = (1, 2)`) keeps
+    `window_search()` off recessed textured grilles such as `DOD_ChallengerSRT8_09`'s front
+    upper grille (`dsf_trim_art@0.75~plastic2`); globally dropping `split_trim_art` tags moves
+    140 front plates (89 by >= 2 cm) and 64 rear plates (40 by >= 2 cm) across the 721-car
+    roster.
+  - Removing `or (cls == CLASS["textured"] and feat == 0)` from `pocket_ray()` lets flush
+    textured trim naturally continue across the floor while 3D trim walls and gaps bound the
+    pocket.
+- **`POCKET_OFF_CENTRE = VANILLA_MIN_PLATE[0] / 2` (`0.113 m`, derived):** A plate of
+  vanilla's smallest rear width (`0.226 m`, vanilla 199) centred at `s = centre[0]` still
+  straddles `x = 0` iff `|centre[0]| <= 0.113 m`. Across all 150 vanilla vehicles, centred
+  plates sit at `|x| <= 0.0059 m` (front, 121/131) / `<= 0.0145 m` (rear, 131/141) vs
+  side-mounted plates at `>= 0.3145 m` (front) / `>= 0.3330 m` (rear); across all 721 Forza
+  cars (555 usable rear pockets), `|centre[0]|` peaks at `0.0750 m` (`GMC_YukonXL_01`, uses
+  `forza-mesh`; max pocket-placed `0.0453 m` on `SHE_Cobra427_65`, `0.0446 m` on
+  `LOT_Cortina_66`, 551/555 `<= 0.010 m`) with 0 pockets in `(0.075, 0.45)`. Changes 0/721 cars.
+- **`VANILLA_PLATE_GROUND = (0.1186, 1.5514)` m replaces magic `0.15..1.45 m` (derived):**
+  Uses the exact physical plate ground-clearance envelope across all 150 vanilla vehicles
+  (lowest bottom `+11.86 cm` on sid 142 `Rally 01`, highest top `+155.14 cm` on sid 167
+  `Bus 02`; #878). In `window_search()`, checking `cy - base[1]/2 - ground >= 0.1186` and
+  `cy + base[1]/2 - ground <= 1.5514` naturally rejects `SHE_CobraDaytona_65`'s `0.145 m` nose
+  lip (bottom `+8.65 cm`); in `pockets()`, checking `centre[1] - VANILLA_MIN_PLATE[1]/2 - ground
+  >= 0.1186` rejects `TOY_6_Supra_05`'s `0.16 m` rear diffuser slot (min-plate bottom
+  `+10.95 cm`). Changes 0/721 cars.
+- **`choose_pocket` flat centre-line floor height (`p.seeds`, roster-verified choice rule):**
+  `p.seeds * PX` is the usable flat centre-line floor span (rows passing flat-floor, tilt, and
+  4-wall checks). Across all 721 cars (57 multi-pocket rears: 6 lamp-lit, 51 unlit), the real
+  plate pocket has median `11` seed rows (p10 `3`, max `19`) vs runner-up creases/valances at
+  median `2` rows (p90 `7`), with only 2 ties (`JOS_JT1_10` 2 vs 2, `TOY_YarisS_08` 7 vs 7,
+  both broken cleanly by `prior_y`). All 57/57 multi-pocket rears land on the real pocket (all
+  51 master multi-pocket rears audited in #446 + 8 newly multi-pocket rears audited here, 0
+  misses).
+- **Roster diff (`plates_survey`, 721 cars, `origin/master` vs working tree, 0 errors):**
+  Exactly **22 rear plates change** (0 front plates change): `pocket` 463 -> 468 (`recess`
+  107 -> 105, `host` 73 -> 70), `floating` 17 -> 15, `corner off > 3 cm` 37 -> 33, `across
+  sections` 41 -> 38, `over a badge` 6 -> 7. Visual review of all 22/22 cars on 3D contact
+  sheets (`out/plates-survey/review-527-v2/sheet_v2_{1..3}.jpg`): **21/22 clean improvements
+  or refinements** (`LAM_Gallardo_05` +76.5 mm, gap 35.7 -> 4.0 mm; `HON_NSXR_05` +40.0 mm,
+  gap 31.2 -> 3.5 mm; `TES_RoadsterS_11` host -> pocket -127.4 mm; `fer_f142_10` /
+  `FER_458Spider_12` -52 mm into full 20 cm recess; `NIS_3_FairladyZ_03` -50 mm below twin
+  vents; `DET_Pantera_71` +91.4 mm, `ALF_Montreal_70` +70.0 mm, `SAL_S331Supercab_08` +40.0 mm,
+  `SUB_S204_06` +30.0 mm, `FER_612_04` -25.4 mm, `POR_914_70` -20.0 mm, `FER_512TR_91` +20.0 mm,
+  plus 8 <= 10 mm centring refinements), **1 miss**: `FER_83_F430GT_10` (race car whose dark
+  plain-trim rear fascia becomes a `0.80 x 0.15 m` pocket covering `6.41%` of its central
+  Ferrari prancing-horse emblem, below `POCKET_EMBLEM_DROP = 0.10`, with `25.4 mm` median gap).
+- **Remaining continuous-distribution fits (keep `TODO(fit, #527)`):** `BRACKET_TILT = 0.25`
+  is hit by 183/443 front (101 at `+0.25`, 82 at `-0.25`) and 28/73 rear (12 / 16) fallbacks;
+  `prior_y` (`host_box_prior` vs direct `host_y` on 485 ground-truth rears: p50 `10.4` vs
+  `10.3 cm`, p90 `30.9` vs `30.5 cm`, max `65.2` vs `48.8 cm`) remains a vanilla-host prior
+  because Forza carries no plate-height field on unplated/unlit cars; window/fallback/pocket
+  weights and `LOD_PUSH_LIMIT` retain smooth distributions with no clean physical gap.
+- **Paired `render_compare diff` (`out/rc/plates-527`, 7 cars vs `origin/master`):** 5 changed
+  cars drawn differently in `plates` only with 0 new findings (`LAM_Gallardo_05` `1.0 -> 1.0`,
+  `TES_RoadsterS_11` `7.261 -> 7.261`, `HON_NSXR_05` `3.645 -> 3.645`, `fer_f142_10`
+  `4.464 -> 4.464`, `NIS_3_FairladyZ_03` `0 -> 0`) and 2 controls byte-identical
+  (`DOD_ChallengerSRT8_09`, `BMW_M3E30_91`).
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | Fallback costs (`fallback_height`): `GAP_COST`, `HIDE_COST`, `HIDE_STEP` / `HIDE_NONE`, `MIX_COST`, `SHRINK_COST`, 0.1 x distance from prior, `FALLBACK_SCALES` | 2, 1, 0.02 / 0.005, 0.1, 0.05, 0.1, (1, 0.9, 0.8) | fitted | weights of a sum set on named cars (Delta S4, Cougar Eliminator, Evora) | #527 |
 | `LAMP_MARGIN`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 15%, 0.4 m, 0.1 m, 0.3 m | fitted | continuous 721-car distributions, no clean physical gap | #527 |
-| `rest`: `BRACKET_TILT` | 0.25 | fitted | hit by 180/445 front and 38/95 rear fallbacks; not vanilla's tilt limit | #527 |
+| `rest`: `BRACKET_TILT` | 0.25 | fitted | hit by 183/443 front and 28/73 rear fallbacks; not vanilla's tilt limit | #527 |
 | Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `MIN_FIT` | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
-| Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_OFF_CENTRE`, `POCKET_ROOM`; `choose_pocket`'s most-rows rule | 3, 2 cm, 8, 0.80 / 0.32 m, 8 cm, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m; `POCKET_OFF_CENTRE` inactive on all 721 cars (retained as guard); all 51 multi-pocket rears audited (#446, sole miss `BMW_Z4GT3_10` fixed via `POCKET_EMBLEM_DROP`) | #527 |
-| Height band of pockets and windows | 0.15..1.45 m over the ground | fitted | lower bound still protects `SHE_CobraDaytona_65` front (0.145 m lip) | #527 |
+| Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_ROOM` | 3, 2 cm, 8, 0.80 / 0.32 m, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m | #527 |
 | Height prior (`plan`) | host plate's share of host body box mapped onto Forza body box | fitted | vanilla geometry as prior for Forza plate location (replaced by rear plate lamp when present) | #527 |
 | `LOD_PUSH_LIMIT` | 8 cm | unknown | LOD 3 max 4.27 cm across 721 cars; LOD 5 tail smooth to 21.2 cm | #527 |
 
@@ -526,20 +604,24 @@ all changed cars visually reviewed on 3D contact sheet
 - **Vanilla parts:** `PLATE_UV` (exact face rect in `host_plates`, eliminating `DEFAULT_SIZE`),
   `SHARED_ATLAS_MATERIALS`, host plate presence/size, orientation, winding, material, panel
   and crush (`plate_section`, `damage.section_rule`), `VANILLA_MIN_PLATE` (0.226 x 0.101 m),
-  `MIN_WIDTH` (0.23 m), `PROUD` (3 mm), `PLATE_AO` (~0.5), `FACE_DOWN` and `MAX_TILT`
-  (vanilla tilts; host tilt where lower), `BEND_MAX` (0.21, vanilla 158's per-half bend).
+  `VANILLA_PLATE_GROUND` (0.1186..1.5514 m, sid 142 bottom / sid 167 top; #527, #878),
+  `POCKET_OFF_CENTRE` (`VANILLA_MIN_PLATE[0] / 2` = 0.113 m; #527), `MIN_WIDTH` (0.23 m),
+  `PROUD` (3 mm), `PLATE_AO` (~0.5), `FACE_DOWN` and `MAX_TILT` (vanilla tilts; host tilt
+  where lower), `BEND_MAX` (0.21, vanilla 158's per-half bend).
 - **Forza data:** `numberplate` quads and their exact size (`FORZA_PLATE_TECHNIQUES`),
   `numplate` plate lamps (`plate_lamps`, `lamp_aim`, `lamp_height`, `LAMP_AIM_MIN = 0.2`),
-  technique classes (`CLASS`, `feature`).
+  technique classes (`CLASS`, `feature`), `pocket_ray()` preserving 3D `dsf_trim_art` walls
+  and gaps while keeping `dsf_trim_art` out of `SURFACE_CLASSES` (#527).
 - **Roster-surveyed choices:** `POCKET_DEEP` 0.2 m (#445), `POCKET_ENDS` rear only (#408),
   `LAMP_REACH` (0.025, 0.05) m (#527, midpoint of measured 721-car gap),
-  `POCKET_EMBLEM_DROP` 0.10 (#446, midpoint of measured 721-car gap), exact inside-plate
-  pocket cells (`_plate_cells`), lamp-lit pocket first, `FEAT_WING` + `FEAT_EXHAUST` excluded
-  from fallback `face_cells` and obstruction drop `LAMP_DROP = 0.10` (`lamp | wing | exhaust`,
-  empty `5.3%..10.4%` gap; #277), `UNBACKED_DROP = 0.50` majority-backed fallback rule (empty
-  `20.0%..50.0%` rear road-car margin, `47.0%..63.6%` front gap; #277), in-bounds depth-map /
-  ground-clearance check (`_in_bounds_window`, unclamped cell denominator in `_rest_fallback`;
-  #878).
+  `POCKET_EMBLEM_DROP` 0.10 (#446, midpoint of measured 721-car gap), `choose_pocket()` flat
+  centre-line floor row count (`p.seeds`, 57/57 multi-pocket rears across 721 cars; #446,
+  #527), exact inside-plate pocket cells (`_plate_cells`), lamp-lit pocket first, `FEAT_WING`
+  + `FEAT_EXHAUST` excluded from fallback `face_cells` and obstruction drop `LAMP_DROP = 0.10`
+  (`lamp | wing | exhaust`, empty `5.3%..10.4%` gap; #277), `UNBACKED_DROP = 0.50`
+  majority-backed fallback rule (empty `20.0%..50.0%` rear road-car margin, `47.0%..63.6%`
+  front gap; #277), in-bounds depth-map / ground-clearance check (`_in_bounds_window`,
+  unclamped cell denominator in `_rest_fallback`; #878).
 - **Numeric / tooling:** `PX` 1 cm, `DEPTH_CHUNK`, `POCKET_REACH`, `POCKET_MERGE`, depth-map
   range, `half_width` 0.9 m; `plates_survey` (`NEAR` 5 cm, flags).
 
