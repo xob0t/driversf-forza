@@ -1281,6 +1281,14 @@ def _build_scene(
     car_paint = paint_colour(stream, kinds[0], 0 if physical else None)
     metallic = car_paint.metallic
     h = uv.parse(payload(stream, child(child(kinds[0], "NONR"), "UPVH")))
+    # Models whose type-1 records all have vmask (+0x32) == 0 are hidden at rest
+    # by Driver.exe 0088CD83 / 008A456B / 008A3D6E (e.g. FM4 raised pop-up pods
+    # when Headlights are off, #122). Skip them in static stowed renders.
+    model_vmasks: dict[int, int] = {}
+    for r in h.records:
+        if r.type == 1 and r.model >= 0:
+            model_vmasks[r.model] = model_vmasks.get(r.model, 0) | struct.unpack_from("<H", r.raw, 0x32)[0]
+    hidden_models = frozenset(m for m, vm_bits in model_vmasks.items() if vm_bits == 0)
     hubs = []
     for i in range(h.counts["wheels"]):
         o = h.offsets["wheels"] + i * 0x20
@@ -1455,9 +1463,23 @@ def _build_scene(
                 m = material(sub.material, kind == 1, wheel)
                 fibre = [] if materials[m].weave is not None else None
                 pos, nrm, uvs, ao = _submodel_triangles(mesh, sub, cache, fibre=fibre)
+                s9 = _submodel_s9(mesh, sub, cache) if (physical or hidden_models) else None
+                if hidden_models and s9 is not None and not wheel and kind != 1:
+                    keep = ~np.isin(s9[:, 0, 1], list(hidden_models))
+                    if not keep.any():
+                        continue
+                    if not keep.all():
+                        pos = pos[keep]
+                        nrm = None if nrm is None else nrm[keep]
+                        uvs = uvs[keep]
+                        ao = ao[keep]
+                        s9 = s9[keep]
+                        if fibre:
+                            fibre[0] = fibre[0][keep]
                 if fibre:
                     fibres[len(parts_pos)] = fibre[0]
-                s9 = _submodel_s9(mesh, sub, cache) if physical else None
+                if not physical:
+                    s9 = None
                 if wheel:
                     for hub, q in on:
                         r = _quat_matrix(q)

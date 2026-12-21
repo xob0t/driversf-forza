@@ -14,7 +14,7 @@ from dsfforza.formats.upvh_writer import Node, Tree
 
 _OWNER_ROLES = frozenset({124, 37})
 _SPOILER_KINDS = frozenset({(1,), (0,), (1, 0)})
-_HEADLAMP_KINDS = frozenset({(panel_animation.POPUP_HEADLAMP,)})
+_HEADLAMP_KINDS = frozenset({(panel_animation.POPUP_HEADLAMP,), (panel_animation.POPUP_SWAP,)})
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,8 @@ class PanelGroup:
     tracks: tuple[panel_animation.Track, ...]
     owner_role: int = 124
     reuse_owner: bool = True
+    vmask: int = 0xFFFF
+    needs_hinge: bool = True
 
 
 def validate_groups(groups: tuple[PanelGroup, ...], body) -> None:
@@ -44,12 +46,17 @@ def validate_groups(groups: tuple[PanelGroup, ...], body) -> None:
             # Speed alone, speed-gated air brake (vanilla 224), or staged speed and
             # air brake (225, 226). 0087D6C9 sets +C50 above 27 m/s whenever +2E > 0,
             # enabling kind 0 at 0087D710. Other triggers are outside this path.
-            if kinds not in _SPOILER_KINDS:
+            if kinds not in _SPOILER_KINDS or group.vmask != 0xFFFF or not group.needs_hinge:
                 raise ValueError("unsupported panel tracks")
-        elif group.owner_role == 37 and (kinds not in _HEADLAMP_KINDS or group.reuse_owner):
+        elif group.owner_role == 37:
             # Pop-up / hidden headlamps under front structure (role 37): always
             # bodyless children so stationary front-end geometry stays fixed (#122).
-            raise ValueError("unsupported pop-up headlamp panel tracks")
+            if kinds not in _HEADLAMP_KINDS or group.reuse_owner:
+                raise ValueError("unsupported pop-up headlamp panel tracks")
+            if kinds == (panel_animation.POPUP_HEADLAMP,) and (group.vmask != 0xFFFF or not group.needs_hinge):
+                raise ValueError("animated pop-up headlamp must be active and hinged")
+            if kinds == (panel_animation.POPUP_SWAP,) and (group.vmask not in (0x0000, 0xFFFF) or group.needs_hinge):
+                raise ValueError("mesh-swap pop-up headlamp must be hinge-less with vmask 0 or 0xFFFF")
         for name in group.sections:
             if available[name] != 1 or name in used:
                 raise ValueError(f"missing or ambiguous panel section {name!r}")
@@ -87,10 +94,15 @@ class Allocation:
         out = bytearray(data)
         for pair, group in self.groups.items():
             r = records[pair]
-            if r.hinge < 0 or r.raw[0x29] != len(group.tracks):
+            if r.raw[0x29] != len(group.tracks):
                 raise ValueError("lost independent panel binding")
-            at = h.offsets["hinges"] + r.hinge * 0x30
-            struct.pack_into("<3f", out, at, *group.pivot)
+            if group.needs_hinge:
+                if r.hinge < 0:
+                    raise ValueError("lost independent panel binding")
+                at = h.offsets["hinges"] + r.hinge * 0x30
+                struct.pack_into("<3f", out, at, *group.pivot)
+            elif r.hinge >= 0:
+                raise ValueError("unexpected hinge on hinge-less swap panel")
         return bytes(out)
 
 
@@ -166,16 +178,18 @@ def _owner(tree: Tree, role: int) -> Node:
     raise ValueError(f"unsupported panel owner role {role}")
 
 
-def _child(parent: Node, uid: bytes) -> Node:
+def _child(parent: Node, uid: bytes, *, vmask: int = 0xFFFF) -> Node:
     # Vanilla 160 record 55: type 1, role 0, independent transform and
     # panel data under a hinged or structural part. No body, collision or
-    # indexed payload except the hinge. Variant mask +0x32 is 0xFFFF (active
-    # in all chassis variants). Retain the donor's opaque +44..4F exporter tail.
+    # indexed payload except an optional hinge. Variant mask +0x32 is 0xFFFF
+    # (active in all chassis variants) or 0x0000 (hidden at spawn in 0088CD83
+    # for FM4 raised pop-up swap panels, #122). Retain the donor's opaque +44..4F tail.
     r = parent.record
     raw = bytearray(r.raw)
     struct.pack_into("<4H", raw, 0x0C, 0, 0, 3, 8)
     raw[0x1A:0x44] = b"\xff" * (0x44 - 0x1A)
     struct.pack_into("<HHHH", raw, 0x28, 0xFF, 0, 0x401, 0xFFFF)
+    struct.pack_into("<H", raw, 0x32, vmask)
     struct.pack_into("<H", raw, 0x3C, 0)
     return Node(replace(r, uid=uid, role=0, raw=bytes(raw), slot=0, model=0, hinge=-1, body=-1, collision=-1))
 
@@ -189,11 +203,18 @@ def _hinge(node: Node, group: PanelGroup) -> None:
 
 def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
     """Renumber type-1 transform slots (+0x34) and panel-data indices (+0x2A) in
-    preorder, keeping shared-model variant groups contiguous and chassis at (0, 0)."""
+    preorder, keeping shared-model variant groups contiguous and chassis at (0, 0).
+
+    Driver.exe 0088CD89 builds the spawn variant_initial_mask with a 32-bit shift
+    (`1u << model`) for records whose vmask (+0x32) is non-zero, while 0088CD83 skips
+    vmask == 0 records and 008A3D6E/008A456B test the full 64-bit snapshot mask.
+    Assign all vmask != 0 models first (strictly < 32), then any vmask == 0 new
+    records afterwards (< 64), so hidden swap panels never wrap a visible panel past 31."""
     moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
     next_slot = 0
     next_model = -1
     model_map: dict[int, int] = {}
+    deferred_hidden: list[Node] = []
     for node in tree.root.walk():
         r = node.record
         if r.type != 1:
@@ -201,6 +222,10 @@ def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
         if node in new_nodes:
             new_slot = next_slot
             next_slot += 1
+            if struct.unpack_from("<H", r.raw, 0x32)[0] == 0:
+                node.record = replace(r, slot=new_slot, model=0)
+                deferred_hidden.append(node)
+                continue
             next_model += 1
             new_model = next_model
             node.record = replace(r, slot=new_slot, model=new_model)
@@ -223,6 +248,11 @@ def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
             new_slot = -1
         moved[1, r.model] = new_model
         node.record = replace(r, slot=new_slot, model=new_model)
+    if deferred_hidden and next_model >= 32:
+        raise ValueError("visible panel model exceeds 32-bit variant mask limit")
+    for node in deferred_hidden:
+        next_model += 1
+        node.record = replace(node.record, model=next_model)
     if next_slot >= 32 or next_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
         raise ValueError("independent panel exceeds slot or damage limit")
     return moved
@@ -253,9 +283,9 @@ def _bind(
     Tree.decode(result)
     h = upvh.parse(result)
     parents = upvh.parents(h)
-    for node, _ in targets:
+    for node, group in targets:
         idx = nodes.index(node)
-        if struct.unpack_from("<H", h.records[idx].raw, 0x32)[0] != 0xFFFF:
+        if struct.unpack_from("<H", h.records[idx].raw, 0x32)[0] != group.vmask:
             raise ValueError("variant-restricted independent panel")
         i = parents[idx]
         while i is not None:
@@ -282,7 +312,10 @@ def _plan_owners(tree: Tree, parts: list[bytes], groups: tuple[PanelGroup, ...])
         reuse = len(role_groups) == 1 and role_groups[0].reuse_owner
         count = 0 if reuse else len(role_groups)
         total_children += count
-        total_added_hinges += count if count else int(r.hinge < 0)
+        if reuse:
+            total_added_hinges += int(role_groups[0].needs_hinge and r.hinge < 0)
+        else:
+            total_added_hinges += sum(1 for g in role_groups if g.needs_hinge)
         plan_roles.append((role, owner, role_groups, reuse))
     return plan_roles, total_children, total_added_hinges
 
@@ -335,10 +368,11 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
                 raise ValueError("duplicate panel part UID")
             modl, _ = add_modl_part(modl, parts.index(owner.record.uid), uid)
             parts = upvh.modl_part_uids(modl)
-            child = _child(owner, uid)
-            child.record = replace(child.record, hinge=next_hinge)
-            next_hinge += 1
-            _hinge(child, group)
+            child = _child(owner, uid, vmask=group.vmask)
+            if group.needs_hinge:
+                child.record = replace(child.record, hinge=next_hinge)
+                next_hinge += 1
+                _hinge(child, group)
             owner.children.append(child)
             new_nodes.add(child)
             targets.append((owner, child, group))

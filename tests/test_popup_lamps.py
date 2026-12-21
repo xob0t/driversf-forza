@@ -264,6 +264,114 @@ class TestPopupLamps(unittest.TestCase):
         for rng in anim.bindings.values():
             self.assertEqual([anim.tracks[i].kind for i in rng], [pa.POPUP_HEADLAMP])
 
+    def test_popup_swap_pairs_general_rules_and_edge_cases(self):
+        # Standard L/R down+up + extra plain headlightL/R (BMW 850CSi) + glass pairs (Starion).
+        body = [
+            _lamp_section("headlightL", "head_light", (-0.5, 0.35, -2.0)),
+            _lamp_section("headlightR", "head_light", (0.5, 0.35, -2.0)),
+            _lamp_section("headlightLdown", "body", (-0.5, 0.5, -1.9)),
+            _lamp_section("headlightRdown", "body", (0.5, 0.5, -1.9)),
+            _lamp_section("glassLHLdown", "detail_glass_clear", (-0.5, 0.4, -1.9)),
+            _lamp_section("glassRHLdown", "detail_glass_clear", (0.5, 0.4, -1.9)),
+        ]
+        ups = [
+            _lamp_section("headlightLUp", "head_light", (-0.5, 0.6, -1.9)),
+            _lamp_section("headlightRUp", "head_light", (0.5, 0.6, -1.9)),
+            _lamp_section("glassLHLup", "detail_glass_clear", (-0.5, 0.55, -1.9)),
+            _lamp_section("glassRHLup", "detail_glass_clear", (0.5, 0.55, -1.9)),
+        ]
+        down_names, up_names = aero.popup_swap_pairs(body + ups, body)
+        self.assertEqual(down_names, ("glassLHLdown", "glassRHLdown", "headlightLdown", "headlightRdown"))
+        self.assertEqual(up_names, ("glassLHLup", "glassRHLup", "headlightLUp", "headlightRUp"))
+        # Plain headlightL/R without down counterpart beside headlightLup/Rup (ALF Montreal) -> skipped.
+        orphan_body = [_lamp_section("headlightL", "head_light", (-0.5, 0.35, -1.9))]
+        orphan_up = [_lamp_section("headlightLup", "body", (-0.5, 0.25, -1.9))]
+        self.assertEqual(aero.popup_swap_pairs(orphan_body + orphan_up, orphan_body), ((), ()))
+
+    def test_popup_swap_allocation_defers_hidden_model_past_31_and_adds_zero_hinges(self):
+        # Build a host with max_model == 30 (like host 175 for Daytona / Cougar):
+        # DOWN (vmask 0xFFFF) must keep all visible models <= 31 (Driver.exe 0088CD89),
+        # while UP (vmask 0x0000) is deferred to model 32 (< 64) with zero hinges added.
+        tree, _ = _front_fixture()
+        body = tree.root.children[0]
+        # _front_fixture has models 0..4 (body=0, two template nodes 1..2, front=3, gauge=4).
+        # Add 26 slot-less type-1 glass/panel nodes so max_model reaches 30.
+        for m in range(5, 31):
+            body.children.append(_node(1, 8, -1, m, bodies=bytes(176)))
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        data = tree.encode()
+        h_before = upvh.parse(data)
+        self.assertEqual(max(r.model for r in h_before.records), 30)
+
+        groups = aero.popup_swap_groups(("headlightLdown", "headlightRdown"), ("headlightLup", "headlightRup"), data)
+        self.assertEqual(len(groups), 2)
+        alloc = independent.allocate(data, bytes(modl), groups, b"seed")
+        h_after = upvh.parse(alloc.hierarchy)
+        # Zero new hinges added.
+        self.assertEqual(h_after.counts["hinges"], h_before.counts["hinges"])
+        # Every vmask != 0 type-1 record has model <= 31; UP (vmask == 0) has model == 32.
+        vis_models = [r.model for r in h_after.records if r.type == 1 and struct.unpack_from("<H", r.raw, 0x32)[0] != 0]
+        hid_models = [r.model for r in h_after.records if r.type == 1 and struct.unpack_from("<H", r.raw, 0x32)[0] == 0]
+        self.assertEqual(max(vis_models), 31)
+        self.assertEqual(hid_models, [32])
+        # finish() succeeds for hinge-less POPUP_SWAP records.
+        finished = alloc.finish(alloc.hierarchy)
+        anim = pa.read(finished)
+        self.assertEqual([t.kind for t in anim.tracks], [pa.POPUP_SWAP, pa.POPUP_SWAP])
+        # popup_swap_sets recovers exact stowed/raised section sets.
+        stowed, raised = aero.popup_swap_sets(alloc)
+        self.assertEqual(stowed, frozenset({"headlightLdown", "headlightRdown"}))
+        self.assertEqual(raised, frozenset({"headlightLup", "headlightRup"}))
+
+    def test_lamp_plan_popup_swap_suppresses_stowed_and_handles_cover_only(self):
+        # 1. Standard pod swap: stowed down head_light suppressed, raised up head_light stays 0x01,
+        #    fixed bumper head_light remains 0x1D.
+        bumper = _lamp_section("bumperFa", "head_light", (-0.55, 0.35, -1.95))
+        down = _lamp_section("headlightLdown", "head_light", (-0.55, 0.48, -1.85))
+        up = _lamp_section("headlightLup", "head_light", (-0.55, 0.62, -1.85))
+        plan = lights.LampPlan.build(
+            [bumper, down, up],
+            PLACE,
+            0.0,
+            fh1=False,
+            popup_stowed=frozenset({"headlightLdown"}),
+            popup_raised=frozenset({"headlightLup"}),
+        )
+        lamps = plan.drawn_lamps()
+        self.assertEqual(len(lamps), 2)
+        self.assertIsNone(plan.emit_light_map(down.subsections[0]))
+        plan.set_daytime(lamps, lamps)
+        pop = next(l for l in lamps if l.popup)
+        fixed = next(l for l in lamps if not l.popup)
+        self.assertEqual(pop.type, 0x01)
+        self.assertEqual(fixed.type, 0x1D)
+
+        # 2. Cover-only hideaway swap (CHE_CamaroZ28_69): fixed bulbs in body behind moving doors
+        #    stay 0x01 so they never glow behind closed doors in daytime.
+        body_bulb = _lamp_section("body", "head_light", (-0.6, 0.45, -2.1))
+        door_down = _lamp_section("headlightLdown", "body", (-0.6, 0.45, -2.2))
+        door_up = _lamp_section("headlightLup", "matte_colors", (-0.5, 0.45, -2.13))
+        plan2 = lights.LampPlan.build(
+            [body_bulb, door_down, door_up],
+            PLACE,
+            0.0,
+            fh1=False,
+            popup_stowed=frozenset({"headlightLdown"}),
+            popup_raised=frozenset({"headlightLup"}),
+        )
+        lamps2 = plan2.drawn_lamps()
+        self.assertEqual(len(lamps2), 1)
+        plan2.set_daytime(lamps2, lamps2)
+        self.assertEqual(lamps2[0].type, 0x01)
+
 
 if __name__ == "__main__":
     unittest.main()

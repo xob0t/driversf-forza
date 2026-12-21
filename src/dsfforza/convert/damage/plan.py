@@ -669,6 +669,7 @@ class DamagePlan:
         engine: str | None = None,
         *,
         host_cache: dict | None = None,
+        exclude_box_sections: frozenset[str] = frozenset(),
     ):
         from dsfforza.convert import forza2dsf
 
@@ -707,11 +708,12 @@ class DamagePlan:
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
         self._host_cache = host_cache
+        box_body = [s for s in car.body if s.name not in exclude_box_sections] if exclude_box_sections else car.body
         if host_cache is not None:
-            box_key = ("dmg_boxes", tuple(id(s) for s in car.body), place.dy, place.dz, engine)
+            box_key = ("dmg_boxes", tuple(id(s) for s in box_body), place.dy, place.dz, engine)
             boxes_hit = host_cache.get(box_key)
             if boxes_hit is None:
-                boxes_hit = _body_boxes(car.body, place, engine)
+                boxes_hit = _body_boxes(box_body, place, engine)
                 host_cache[box_key] = boxes_hit
             self.forza_box, self.forza_hull_box, self.exposed_boxes = boxes_hit
             self._grids = host_cache.setdefault("_dmg_grids", {})
@@ -720,7 +722,7 @@ class DamagePlan:
             self._disp_cache = host_cache.setdefault(("_dmg_disp_cache", box_ns, self.opts.k), {})
             self._uv1_cache = host_cache.setdefault(("_dmg_uv1_cache", box_ns), {})
         else:
-            self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(car.body, place, engine)
+            self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(box_body, place, engine)
             self._grids: dict[tuple, Grid] = {}
             self._motion: dict = {}  # id(HostField) -> {frozenset of roles: median host border crush}
         self._assign: dict[tuple, dict] = {}
@@ -782,11 +784,20 @@ class DamagePlan:
         return True
 
     def _allocate_panels(self, groups, modl, seed):
+        from dsfforza.formats import panel_animation
+
         roles = {g.owner_role for g in groups}
         if 124 in roles and wing_articulated(self.car.folder) is not True:
             raise ValueError("no in-race source wing")
-        if 37 in roles and headlight_articulated(self.car.folder) is not True:
+        r37_groups = [g for g in groups if g.owner_role == 37]
+        if (
+            any(t.kind == panel_animation.POPUP_HEADLAMP for g in r37_groups for t in g.tracks)
+            and headlight_articulated(self.car.folder) is not True
+        ):
             raise ValueError("no in-race source headlight")
+        swap_groups = [g for g in r37_groups if any(t.kind == panel_animation.POPUP_SWAP for t in g.tracks)]
+        if swap_groups and not (any(g.vmask == 0xFFFF for g in swap_groups) and any(g.vmask == 0 for g in swap_groups)):
+            raise ValueError("mesh-swap pop-up requires both stowed (0xFFFF) and raised (0x0000) groups")
         panel_binding.validate_groups(groups, self.car.body)
         allocation = panel_binding.allocate(self.upvh, modl, groups, seed)
         for owner in set(allocation.owners.values()):
@@ -796,6 +807,20 @@ class DamagePlan:
 
     def _bodyless_child(self, pair):
         return bool(self.independent and pair in self.independent.groups and pair != self.independent.owners[pair])
+
+    def _box_owner(self, pair):
+        """Damage-box owner for `pair`, or None for hidden raised pop-up swap panels (vmask == 0)."""
+        if not self.independent:
+            return pair
+        group = self.independent.groups.get(pair)
+        if group is not None and group.vmask == 0:
+            return None
+        return self.independent.owners[pair] if pair in self.independent.groups else pair
+
+    def _record_box(self, pair, pts) -> None:
+        owner = self._box_owner(pair)
+        if owner is not None:
+            self.boxes[owner] += pts
 
     def panel_skin(self, skin: dict[str, bytes] | None) -> dict[str, bytes]:
         """Also bind the shadow pass, which bypasses _geometry."""
@@ -1916,9 +1941,7 @@ class DamagePlan:
             )
             pts = self._finish(builder, subs, pair, f, record_box=record_box)
             if record_box:
-                # The assembly has a single body and collision model.
-                owner = self.independent.owners[pair] if self._bodyless_child(pair) else pair
-                self.boxes[owner] += pts
+                self._record_box(pair, pts)
             if subs:
                 out[pair] = subs
                 self.drawn.add(pair)
@@ -3601,8 +3624,9 @@ class DamagePlan:
                     if pr is not None:
                         by_p[pr].append(k)
                 for pr, ks in by_p.items():
-                    owner = self.independent.owners[pr] if self._bodyless_child(pr) else pr
-                    chunks[owner].append(placed[np.unique(t_arr[ks])])
+                    owner = self._box_owner(pr)
+                    if owner is not None:
+                        chunks[owner].append(placed[np.unique(t_arr[ks])])
         return {pr: (arrs[0] if len(arrs) == 1 else np.concatenate(arrs, axis=0)) for pr, arrs in chunks.items()}
 
     def _remap_independent(self, moved: np.ndarray, new_upvh: bytes) -> None:

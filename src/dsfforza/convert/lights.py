@@ -980,6 +980,8 @@ class LampPlan:
         fh1: bool = False,
         native_lenses: frozenset = frozenset(),
         popup_transforms: dict | None = None,
+        popup_stowed: frozenset[str] = frozenset(),
+        popup_raised: frozenset[str] = frozenset(),
     ) -> LampPlan:
         """Native v4 GPU lamp planning: use Forza's emitting techniques as ground truth.
 
@@ -1041,6 +1043,10 @@ class LampPlan:
                     if function == HEAD and not front:
                         # Rear `oldhead`/`head_light` (e.g. AUS_MiniCooperS_65 boot plate lamp, #264).
                         continue
+                    if function == HEAD and section.name in popup_stowed:
+                        # Stowed FM4 pop-up pod (`<base>down`): its raised `<base>up` counterpart
+                        # carries the live headlamp emitter; never emit or place flares on closed pods.
+                        continue
                     side = named_side or ("C" if on_centre[k] is not None else ("L" if centre[0] > 0 else "R"))
                     c = (WHITE if front else RED) if function == POSITION else colour
                     records.append(
@@ -1056,34 +1062,48 @@ class LampPlan:
         else:
             cabin_subs = {id(sub) for s in sections if s.name.lower() == "interior" for sub in s.subsections}
             _high_brake(records, cabin_subs)
-        plan._cluster(records, popup_transforms=popup_transforms)
+        plan._cluster(records, popup_transforms=popup_transforms, popup_raised=popup_raised)
         return plan
 
-    def _cluster(self, records, *, popup_transforms: dict | None = None) -> None:
+    def _cluster(
+        self,
+        records,
+        *,
+        popup_transforms: dict | None = None,
+        popup_raised: frozenset[str] = frozenset(),
+    ) -> None:
         """Group triangles by (function, side, end) and split each group into
         lamps CLUSTER_GAP apart on its finest LOD: a side repeater is not the
         headlamp's indicator, a bumper driving lamp not the headlamp. Other
         LODs' triangles join the nearest lamp of their group.
 
-        When `popup_transforms` is supplied, triangles on moving pop-up headlamp
-        sections are clustered separately from stationary sections so they keep
-        their own damage parent and record their open-pose table position (#122).
+        When `popup_transforms` or `popup_raised` is supplied, triangles on moving
+        or swapped pop-up headlamp sections are clustered separately from stationary
+        sections so they keep their own damage parent, stay 0x01 (Headlights-only),
+        and record their open-pose table position (#122).
         """
         popups = popup_transforms or {}
+        raised = popup_raised or frozenset()
+        has_raised_head = any(r.function == HEAD and r.front and r.section in raised for r in records)
+        # Hideaway cover-only swap (e.g. CHE_CamaroZ28_69): `<base>up` holds only the
+        # retracted doors, while fixed `HEAD` emitters sit behind `<base>down` in `body`.
+        # Keep those covered front `HEAD` emitters 0x01 (never glowing through closed doors).
+        cover_only_swap = bool(raised) and not has_raised_head
         groups: dict[tuple, list] = {}
         for r in records:
             groups.setdefault((r.function, r.side, r.front), []).append(r)
         for (function, side, front), rs in groups.items():
             sub_groups: dict[str | None, list] = {}
             for r in rs:
-                tag = r.section if r.section in popups else None
+                tag = r.section if (r.section in popups or r.section in raised) else None
                 sub_groups.setdefault(tag, []).append(r)
             lamps_with_tag: list[tuple[Lamp, str | None]] = []
             for tag, srs in sub_groups.items():
                 finest = min(r.lod for r in srs)
                 base = [r for r in srs if r.lod == finest]
+                is_popup = tag is not None or (cover_only_swap and function == HEAD and front)
                 for members in _single_link([r.centre for r in base], CLUSTER_GAP):
-                    lamp = Lamp(function, side, front, base[members[0]].colour, popup=tag is not None)
+                    lamp = Lamp(function, side, front, base[members[0]].colour, popup=is_popup)
                     for m in members:
                         lamp.measure(finest, base[m].area, base[m].centre, base[m].normal)
                     lamps_with_tag.append((lamp, tag))
@@ -1104,7 +1124,7 @@ class LampPlan:
                         lamp.measure(r.lod, r.area, r.centre, r.normal)
                     self.tri_lamp[(id(r.sub), r.k)] = lamp.key
             for lamp, tag in lamps_with_tag:
-                if tag is not None:
+                if tag is not None and tag in popups:
                     mat = popups[tag]
                     px, py, pz = lamp.position
                     ox = float(mat[0, 0] * px + mat[0, 1] * py + mat[0, 2] * pz + mat[0, 3])

@@ -1,16 +1,25 @@
 // Pop-up / hidden headlamp controller (issue #122).
 //
-// In Driver.exe 1.04, 0087D540 updates panel triggers for every active vehicle
-// (player and traffic, called from 00889021) when the UPVH has at least one
-// animation descriptor (0087D693). At 0087D7F3 it invokes the rotating-beacon
-// update (0087B920). We wrap that call to inspect the live light mask at
-// [vehicle + 0x12E0] + 0x220 (written by 008E7AD0; bit 0 = Headlights) and
-// dispatch the native panel animator 00876F20 for private 16-bit kind 0x4C48
-// ("HL") once per Headlights edge.
+// Two data-derived modes, both driven by [vehicle + 0x12E0] + 0x220 bit 0
+// (Headlights, written by 008E7AD0):
 //
-// All state lives in DSF's native hinge state pool ([vehicle + 0xC08], stride
-// 0x8C, reset by 0089A850 on vehicle reset and lazily allocated by 00876F20 on
-// first trigger), so vehicle resets, swaps, and pool reuse need no side table.
+// 1. Animated pods/covers (FH1 GR2 clips, UPVH animation kind 0x4C48 "HL"):
+//    0087D540 updates panel triggers for every active vehicle when header+0x2E > 0
+//    (0087D693) and calls the beacon update (0087B920) at 0087D7F3. Wrapping that
+//    call dispatches the native panel animator 00876F20 once per Headlights edge.
+//    All state lives in DSF's hinge state pool ([vehicle + 0xC08], stride 0x8C).
+//
+// 2. Static mesh-pair swap (FM4 <base>down / <base>up, UPVH kind 0x4C53 "LS"):
+//    Both DOWN (vmask 0xFFFF) and UP (vmask 0x0000) are bodyless, hinge-less
+//    children of front structure (role 37). 0088CD83 skips vmask == 0 so UP's bit
+//    starts 0 in [vehicle + 0x1300] (graceful closed fallback without this ASI).
+//    0087A8E0 (called at 0087DAAF and 0087DD36) copies the 64-bit panel visibility
+//    mask from [vehicle + 0x1300] into the render snapshot [vehicle + 0x850 + 0xA0],
+//    which both the normal (008A3D6E) and clean (008A456B) matrix loops test via
+//    1ULL << record.model, zeroing hidden matrices via 0049A440. Wrapping both
+//    0087A8E0 call sites swaps DOWN/UP bits in the snapshot mask only, leaving
+//    [vehicle + 0x1300] intact so is_damaged() (008E63B0), clean exterior rendering,
+//    resets (008E6360), and detachment state are completely preserved.
 #include "patch.h"
 
 namespace {
@@ -18,17 +27,29 @@ namespace {
 using Byte = uint8_t;
 using BeaconUpdateFn = void(__thiscall*)(Byte*);
 using PanelDispatchFn = uint16_t(__thiscall*)(Byte*, int, int, int, int, int);
+using RenderSnapFn = void(__thiscall*)(
+    Byte*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 constexpr uint32_t kCallSite = 0x0087D7F3;
 constexpr uint32_t kBeaconUpdate = 0x0087B920;
 constexpr uint32_t kPanelDispatch = 0x00876F20;
 constexpr Byte kOriginalCall[5] = {0xE8, 0x28, 0xE1, 0xFF, 0xFF};
 
-// Private 16-bit descriptor kind ("HL"), matching panel_animation.POPUP_HEADLAMP.
+constexpr uint32_t kSnapCallMain = 0x0087DAAF;
+constexpr uint32_t kSnapCallQueue = 0x0087DD36;
+constexpr uint32_t kRenderSnap = 0x0087A8E0;
+constexpr Byte kOriginalSnapMain[5] = {0xE8, 0x2C, 0xCE, 0xFF, 0xFF};
+constexpr Byte kOriginalSnapQueue[5] = {0xE8, 0xA5, 0xCB, 0xFF, 0xFF};
+
+// Private 16-bit descriptor kinds ("HL" animated, "LS" static mesh-pair swap),
+// matching panel_animation.POPUP_HEADLAMP and panel_animation.POPUP_SWAP.
 // Outside stock kinds 0..4: ignored by 00876C70 (wing audio), 0087D310 (tow),
 // and 0088EF71 (rotating beacon), and safely inert if this module is absent.
 constexpr uint16_t kPopupKind = 0x4C48;
+constexpr uint16_t kPopupSwapKind = 0x4C53;
 constexpr int kMaxHinges = 32;  // 0089A850 initialises 32 states of stride 0x8C
+constexpr int kMaxModels = 64;  // 008A3D6E / 008A456B test 64-bit mask (1ULL << model)
+constexpr int kSnapshotMaskOffset = 0x850 + 0xA0;  // 0087ABCC / 0087ABD5
 
 template <class T>
 inline T read_field(const Byte* base, int offset)
@@ -36,7 +57,7 @@ inline T read_field(const Byte* base, int offset)
     return *reinterpret_cast<const T*>(base + offset);
 }
 
-bool record_has_popup(const Byte* rec, const Byte* descriptors, uint16_t desc_count)
+bool record_has_kind(const Byte* rec, const Byte* descriptors, uint16_t desc_count, uint16_t want_kind)
 {
     const uint8_t first = rec[0x28];
     const uint8_t count = rec[0x29];
@@ -44,7 +65,15 @@ bool record_has_popup(const Byte* rec, const Byte* descriptors, uint16_t desc_co
     const unsigned end = static_cast<unsigned>(first) + static_cast<unsigned>(count);
     const unsigned limit = end < desc_count ? end : desc_count;
     for (unsigned d = first; d < limit; ++d) {
-        if (read_field<uint16_t>(descriptors, static_cast<int>(d * 16)) == kPopupKind) return true;
+        if (read_field<uint16_t>(descriptors, static_cast<int>(d * 16)) == want_kind) return true;
+    }
+    return false;
+}
+
+bool has_descriptor_kind(const Byte* descriptors, uint16_t desc_count, uint16_t want_kind)
+{
+    for (uint16_t d = 0; d < desc_count; ++d) {
+        if (read_field<uint16_t>(descriptors, static_cast<int>(d * 16)) == want_kind) return true;
     }
     return false;
 }
@@ -77,14 +106,7 @@ void update_popup_lamps(Byte* vehicle)
     if (desc_count == 0 || raw_hinges == 0 || !descriptors) return;
 
     // Fast path: vehicles without any kPopupKind descriptor return immediately.
-    bool has_popup = false;
-    for (uint16_t d = 0; d < desc_count; ++d) {
-        if (read_field<uint16_t>(descriptors, static_cast<int>(d * 16)) == kPopupKind) {
-            has_popup = true;
-            break;
-        }
-    }
-    if (!has_popup) return;
+    if (!has_descriptor_kind(descriptors, desc_count, kPopupKind)) return;
 
     const bool want_open = (read_field<uint32_t>(lights, 0x220) & 1u) != 0;
     const Byte* states = read_field<const Byte*>(vehicle, 0xC08);
@@ -96,7 +118,7 @@ void update_popup_lamps(Byte* vehicle)
         const int32_t rec_idx = hinge_records[i];
         if (rec_idx < 0 || static_cast<uint32_t>(rec_idx) >= record_count) continue;
         const Byte* rec = records + rec_idx * 0x50;
-        if (!record_has_popup(rec, descriptors, desc_count)) continue;
+        if (!record_has_kind(rec, descriptors, desc_count, kPopupKind)) continue;
         if (panel_body_detached(rec, bodies, body_count)) continue;
 
         bool deployed = false;
@@ -122,21 +144,85 @@ void update_popup_lamps(Byte* vehicle)
     }
 }
 
+void apply_popup_visibility(Byte* vehicle)
+{
+    if (!vehicle) return;
+    const Byte* lights = read_field<const Byte*>(vehicle, 0x12E0);
+    const Byte* damage = read_field<const Byte*>(vehicle, 0x1300);
+    const Byte* spec = read_field<const Byte*>(vehicle, 0xAA4);
+    const Byte* header = read_field<const Byte*>(vehicle, 0xAA8);
+    const Byte* records = read_field<const Byte*>(vehicle, 0xAAC);
+    if (!lights || !damage || !spec || !header || !records) return;
+
+    const uint16_t desc_count = read_field<uint16_t>(header, 0x2E);
+    const uint32_t record_count = read_field<uint32_t>(header, 0x10);
+    const Byte* descriptors = read_field<const Byte*>(spec, 0x4884);
+    if (desc_count == 0 || record_count == 0 || !descriptors) return;
+
+    // Fast path: vehicles without any kPopupSwapKind descriptor return immediately.
+    if (!has_descriptor_kind(descriptors, desc_count, kPopupSwapKind)) return;
+
+    uint64_t down_bits = 0;
+    uint64_t up_bits = 0;
+    for (uint32_t r = 0; r < record_count; ++r) {
+        const Byte* rec = records + r * 0x50;
+        if (read_field<uint16_t>(rec, 0x08) != 1) continue;
+        if (!record_has_kind(rec, descriptors, desc_count, kPopupSwapKind)) continue;
+        const int16_t model = read_field<int16_t>(rec, 0x2A);
+        if (model < 0 || model >= kMaxModels) continue;
+        const uint64_t bit = 1ULL << static_cast<unsigned>(model);
+        if (read_field<uint16_t>(rec, 0x32) == 0) {
+            up_bits |= bit;
+        } else {
+            down_bits |= bit;
+        }
+    }
+    if (down_bits == 0 || up_bits == 0) return;
+
+    const uint64_t base_mask = read_field<uint64_t>(damage, 0x00);
+    const bool want_open = (read_field<uint32_t>(lights, 0x220) & 1u) != 0;
+    auto* snap = reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset);
+    if (want_open && (base_mask & down_bits) != 0) {
+        *snap = (*snap & ~down_bits) | up_bits;
+    } else {
+        *snap = (*snap & ~up_bits) | (base_mask & down_bits);
+    }
+}
+
 void __fastcall hook_beacon_and_popups(Byte* vehicle, void*)
 {
     reinterpret_cast<BeaconUpdateFn>(kBeaconUpdate)(vehicle);
     update_popup_lamps(vehicle);
 }
 
+void __fastcall hook_render_snapshot(
+    Byte* vehicle, void*,
+    uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+    uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8)
+{
+    reinterpret_cast<RenderSnapFn>(kRenderSnap)(vehicle, a1, a2, a3, a4, a5, a6, a7, a8);
+    apply_popup_visibility(vehicle);
+}
+
 }  // namespace
 
 void mod_popup_lamps_init()
 {
-    if (!patch_call(kCallSite, reinterpret_cast<void*>(hook_beacon_and_popups), kOriginalCall)) {
+    const bool anim_ok = patch_call(kCallSite, reinterpret_cast<void*>(hook_beacon_and_popups), kOriginalCall);
+    if (!anim_ok) {
         dsf_log("popup_lamps: incompatible call site at 0x%08X, leaving it unchanged", kCallSite);
-        return;
     }
-    dsf_log("popup_lamps: active for UPVH animation kind 0x%04X", kPopupKind);
+    const bool snap_main_ok =
+        patch_call(kSnapCallMain, reinterpret_cast<void*>(hook_render_snapshot), kOriginalSnapMain);
+    const bool snap_queue_ok =
+        patch_call(kSnapCallQueue, reinterpret_cast<void*>(hook_render_snapshot), kOriginalSnapQueue);
+    if (!snap_main_ok || !snap_queue_ok) {
+        dsf_log("popup_lamps: incompatible snapshot call sites (main=%d queue=%d)", snap_main_ok, snap_queue_ok);
+    }
+    if (anim_ok || (snap_main_ok && snap_queue_ok)) {
+        dsf_log("popup_lamps: active for UPVH animation kinds 0x%04X (anim) and 0x%04X (swap)",
+                kPopupKind, kPopupSwapKind);
+    }
 }
 
 #ifdef DSF_OFFLINE_TEST
@@ -146,6 +232,7 @@ namespace {
 
 int g_beacon_calls = 0;
 int g_dispatch_calls = 0;
+int g_snap_calls = 0;
 int g_last_kind = -1;
 int g_last_reverse = -1;
 int g_last_queue = -1;
@@ -154,6 +241,26 @@ int g_last_flag5 = -1;
 Byte* g_alloc_states = nullptr;
 
 void __fastcall stub_beacon(Byte*, void*) { ++g_beacon_calls; }
+
+void __fastcall stub_render_snap(
+    Byte* vehicle, void*,
+    uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t update_pose)
+{
+    ++g_snap_calls;
+    if (update_pose) {
+        const Byte* damage = read_field<const Byte*>(vehicle, 0x1300);
+        *reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) =
+            damage ? read_field<uint64_t>(damage, 0x00) : 0ULL;
+    }
+}
+
+void call_patched_snap(uint32_t site, Byte* vehicle, uint32_t update_pose)
+{
+    const int32_t rel = *reinterpret_cast<const int32_t*>(site + 1);
+    auto fn = reinterpret_cast<RenderSnapFn>(site + 5 + rel);
+    fn(vehicle, 0, 0, 0, 0, 0, 0, 0, update_pose);
+}
 
 uint16_t __fastcall stub_dispatch(Byte* vehicle, void*, int kind, int reverse, int queue, int flag4, int flag5)
 {
@@ -192,30 +299,37 @@ int mod_popup_lamps_selftest()
     if (*reinterpret_cast<const Byte*>(kCallSite) != 0xE8) return 1;
     const int32_t rel = *reinterpret_cast<const int32_t*>(kCallSite + 1);
     if (kCallSite + 5 + rel == kBeaconUpdate) return 2;
+    if (*reinterpret_cast<const Byte*>(kSnapCallMain) != 0xE8) return 3;
+    if (kSnapCallMain + 5 + *reinterpret_cast<const int32_t*>(kSnapCallMain + 1) == kRenderSnap) return 4;
+    if (*reinterpret_cast<const Byte*>(kSnapCallQueue) != 0xE8) return 5;
+    if (kSnapCallQueue + 5 + *reinterpret_cast<const int32_t*>(kSnapCallQueue + 1) == kRenderSnap) return 6;
 
-    // Temporarily redirect 0087B920 and 00876F20 to stubs in the offline Driver.exe image.
-    Byte saved_beacon[5], saved_dispatch[5];
+    // Temporarily redirect 0087B920, 00876F20, and 0087A8E0 to stubs in the offline Driver.exe image.
+    Byte saved_beacon[5], saved_dispatch[5], saved_snap[5];
     memcpy(saved_beacon, reinterpret_cast<void*>(kBeaconUpdate), 5);
     memcpy(saved_dispatch, reinterpret_cast<void*>(kPanelDispatch), 5);
+    memcpy(saved_snap, reinterpret_cast<void*>(kRenderSnap), 5);
     auto write_jmp = [](uint32_t va, void* dst) {
         *reinterpret_cast<Byte*>(va) = 0xE9;
         *reinterpret_cast<int32_t*>(va + 1) = static_cast<int32_t>(reinterpret_cast<uintptr_t>(dst) - (va + 5));
     };
     write_jmp(kBeaconUpdate, reinterpret_cast<void*>(stub_beacon));
     write_jmp(kPanelDispatch, reinterpret_cast<void*>(stub_dispatch));
+    write_jmp(kRenderSnap, reinterpret_cast<void*>(stub_render_snap));
 
     int errors = 0;
     auto check = [&](bool cond) {
         if (!cond) ++errors;
     };
 
-    static Byte vehicle[0x1300];
+    static Byte vehicle[0x1310];
     static Byte spec[0x4900];
     static Byte header[0x60];
     static Byte records[4 * 0x50];
     static int32_t hinge_records[4];
     static Byte descriptors[3 * 16];
     static Byte lights[0x240];
+    static Byte damage[0x40];
     static Byte states[32 * 0x8C + 0x20];
     static Byte bodies[4 * 0x3C];
 
@@ -355,8 +469,77 @@ int mod_popup_lamps_selftest()
     call_patched_site(vehicle);
     check(g_dispatch_calls == 0);
 
+    // 10. FM4 mesh-pair swap (kPopupSwapKind 0x4C53): test both 0x0087DAAF and 0x0087DD36,
+    //     high 64-bit model index (model 32 in upper dword), idempotency, damage preservation,
+    //     and non-mutation of [vehicle + 0x1300].
+    auto setup_swap_fixture = [&](int16_t down_model, int16_t up_model) {
+        reset_fixture();
+        memset(damage, 0, sizeof damage);
+        *reinterpret_cast<Byte**>(vehicle + 0x1300) = damage;
+        const uint64_t initial = 0x1ULL | (1ULL << static_cast<unsigned>(down_model));
+        *reinterpret_cast<uint64_t*>(damage) = initial;
+        // Record 2 = DOWN (type 1, vmask 0xFFFF), Record 3 = UP (type 1, vmask 0x0000), both hinge=-1.
+        for (int r = 0; r < 4; ++r) {
+            *reinterpret_cast<uint16_t*>(records + r * 0x50 + 0x08) = 1;
+            *reinterpret_cast<int16_t*>(records + r * 0x50 + 0x1C) = -1;
+            *reinterpret_cast<int16_t*>(records + r * 0x50 + 0x2A) = static_cast<int16_t>(r);
+            *reinterpret_cast<uint16_t*>(records + r * 0x50 + 0x32) = 0xFFFF;
+        }
+        *reinterpret_cast<int16_t*>(records + 2 * 0x50 + 0x2A) = down_model;
+        *reinterpret_cast<uint16_t*>(records + 2 * 0x50 + 0x32) = 0xFFFF;
+        *reinterpret_cast<int16_t*>(records + 3 * 0x50 + 0x2A) = up_model;
+        *reinterpret_cast<uint16_t*>(records + 3 * 0x50 + 0x32) = 0x0000;
+        *reinterpret_cast<uint16_t*>(descriptors + 16) = kPopupSwapKind;
+        *reinterpret_cast<uint16_t*>(descriptors + 32) = kPopupSwapKind;
+        g_snap_calls = 0;
+        return initial;
+    };
+
+    // 10a. Headlights OFF -> DOWN visible, UP (model 32) hidden; [vehicle+0x1300] untouched.
+    const uint64_t init_mask = setup_swap_fixture(31, 32);
+    *reinterpret_cast<uint32_t*>(lights + 0x220) = 4;  // DRL only
+    call_patched_snap(kSnapCallMain, vehicle, 1);
+    check(g_snap_calls == 1);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == init_mask);
+    check(*reinterpret_cast<uint64_t*>(damage) == init_mask);
+
+    // 10b. Headlights ON via main site -> DOWN (bit 31) cleared, UP (bit 32) set; damage untouched.
+    *reinterpret_cast<uint32_t*>(lights + 0x220) = 5;
+    call_patched_snap(kSnapCallMain, vehicle, 1);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == (0x1ULL | (1ULL << 32)));
+    check(*reinterpret_cast<uint64_t*>(damage) == init_mask);
+
+    // 10c. Second pass same frame (update_pose=0) via queue site -> idempotent.
+    call_patched_snap(kSnapCallQueue, vehicle, 0);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == (0x1ULL | (1ULL << 32)));
+
+    // 10d. Headlights OFF again (even with update_pose=0) -> restores DOWN, hides UP.
+    *reinterpret_cast<uint32_t*>(lights + 0x220) = 4;
+    call_patched_snap(kSnapCallQueue, vehicle, 0);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == init_mask);
+
+    // 10e. Damage guard: if DOWN bit is cleared in [vehicle+0x1300], Headlights ON must keep both hidden.
+    *reinterpret_cast<uint64_t*>(damage) = 0x1ULL;
+    *reinterpret_cast<uint32_t*>(lights + 0x220) = 5;
+    call_patched_snap(kSnapCallMain, vehicle, 1);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == 0x1ULL);
+
+    // 10f. Null damage pointer guard -> no crash, zeroed snapshot mask untouched.
+    *reinterpret_cast<Byte**>(vehicle + 0x1300) = nullptr;
+    call_patched_snap(kSnapCallMain, vehicle, 1);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == 0ULL);
+
+    // 10g. Non-swap vehicle (FH1 kPopupKind only) -> snapshot mask untouched even with Headlights ON.
+    const uint64_t fh1_mask = setup_swap_fixture(20, 21);
+    *reinterpret_cast<uint16_t*>(descriptors + 16) = kPopupKind;
+    *reinterpret_cast<uint16_t*>(descriptors + 32) = kPopupKind;
+    *reinterpret_cast<uint32_t*>(lights + 0x220) = 5;
+    call_patched_snap(kSnapCallMain, vehicle, 1);
+    check(*reinterpret_cast<uint64_t*>(vehicle + kSnapshotMaskOffset) == fh1_mask);
+
     memcpy(reinterpret_cast<void*>(kBeaconUpdate), saved_beacon, 5);
     memcpy(reinterpret_cast<void*>(kPanelDispatch), saved_dispatch, 5);
+    memcpy(reinterpret_cast<void*>(kRenderSnap), saved_snap, 5);
     return errors;
 }
 #endif
