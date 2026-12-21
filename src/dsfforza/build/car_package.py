@@ -28,7 +28,7 @@ import struct
 import sys
 from pathlib import Path
 
-from dsfforza.build import _fs, dsfcar
+from dsfforza.build import _fs, car_compression, dsfcar
 from dsfforza.build.clone_vehicle import ID_FIELDS, patch_ids, read_leaf
 from dsfforza.formats import vehicle_spool
 from dsfforza.formats.chnk import ENTRY, FILL, HEADER, MAGIC, Entry, read_chunk, walk, write_chunk
@@ -300,10 +300,12 @@ def make_bytes(
         return old_id, (bytearray(data) if as_bytearray else data)
 
 
-def make(chnk: Path, new_id: int | None, host: int, archive: Path, out: Path) -> int:
+def make(chnk: Path, new_id: int | None, host: int, archive: Path, out: Path, *, compression: str = "off") -> int:
     """Write the package; returns the ID the car had in chnk. new_id None keeps that ID
     (a distributed package: dsfcars.asi writes the listed ID in memory)."""
     old_id, data = make_bytes(chnk, new_id, host, archive)
+    if car_compression.normalize_mode(compression) != "off":
+        data = car_compression.compress_car_sp(data, compression)
     _fs.write_atomic(out, data)
     return old_id
 
@@ -328,7 +330,23 @@ def show(package: Path) -> None:
             for info in z.infolist():
                 print(f"{info.filename}: {info.file_size} bytes")
         return
-    with package.open("rb") as stream:
+    raw = package.read_bytes()
+    if car_compression.is_compressed(raw):
+        info = car_compression.parse_dsfz(raw)
+        print(f"DSFZ v{info.format_version} codec={info.codec} root=v{info.root_version} ({len(raw)} bytes)")
+        for i, e in enumerate(info.entries):
+            note = ""
+            if i == 0:
+                payload = car_compression.inflate_entry(raw, e)
+                with io.BytesIO(payload) as ps:
+                    note = f"id {car_id(ps, read_chunk(ps, 0))}"
+            print(
+                f"{i}: {e.tag} stored {e.stored_size:#x}@{e.stored_offset:#x} "
+                f"unpacked {e.size:#x} (span {e.unpacked_size:#x}) align {1 << e.align_log2} {note}"
+            )
+        print(f"3: VSCT offset {info.vsct_offset:#x} size {info.vsct_size:#x}")
+        return
+    with io.BytesIO(raw) as stream:
         root = read_chunk(stream, 0)
         for i, e in enumerate(root.entries):
             note = f"id {car_id(stream, e)}" if i == 0 and e.tag == "VEHC" else ""
@@ -345,6 +363,12 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--dsf", type=Path, default=Path("out/vanilla/Install/dngvehicles.sp"), help="vanilla archive")
     m.add_argument("--out", type=Path, required=True)
     m.add_argument("--list", type=Path, help="list file to add the package to (<game>/dsfcars/cars/cars.txt)")
+    m.add_argument(
+        "--car-compression",
+        choices=car_compression.CHOICES,
+        default="off",
+        help="compress car.sp as DSFZ v1 (default: off for direct make)",
+    )
     s = sub.add_parser("show", help="list a package's entries (.sp) or its manifest and members (.dsfcar)")
     s.add_argument("package", type=Path)
     p = sub.add_parser("pack", help="distributed packages (.dsfcar) from a port_batch build")
@@ -354,12 +378,21 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--version", type=int, default=1, help="the packages' version (higher replaces lower)")
     p.add_argument("--iso", type=Path, action="append", help="Forza disc images (names, logos); default assets/")
     p.add_argument("--builder", help="builder version recorded in source.builder (default: from the build or checkout)")
+    car_compression.add_option(p)
     v = sub.add_parser("validate", help="check .dsfcar packages")
     v.add_argument("packages", type=Path, nargs="+")
     args = parser.parse_args(argv)
     if args.cmd == "pack":
         media = args.media or [c["media"] for c in json.loads((args.build / "dngvehicles.json").read_text())["cars"]]
-        dsfcar.pack(args.build, media, args.out, args.version, args.iso, builder=args.builder)
+        dsfcar.pack(
+            args.build,
+            media,
+            args.out,
+            args.version,
+            args.iso,
+            builder=args.builder,
+            compression=args.car_compression,
+        )
         return
     if args.cmd == "validate":
         bad = 0
@@ -371,7 +404,7 @@ def main(argv: list[str] | None = None) -> None:
             bad += bool(problems)
         sys.exit(1 if bad else 0)
     if args.cmd == "make":
-        old = make(args.chnk, args.id, args.host, args.dsf, args.out)
+        old = make(args.chnk, args.id, args.host, args.dsf, args.out, compression=args.car_compression)
         print(f"{args.out}: ID {old} -> {args.id}, host {args.host}")
         if args.list:
             add_to_list(args.list, args.id, args.out)

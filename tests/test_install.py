@@ -217,10 +217,16 @@ def test_space_needed_counts_converted_cars_more():
     build_reuse, game = install.space_needed(573, reusing=True)
     build_new, game2 = install.space_needed(573, reusing=False)
     assert build_new > build_reuse and game == game2
-    assert 10 * install.GIB < build_reuse < 11 * install.GIB
-    assert 31 * install.GIB < build_new < 33 * install.GIB
-    # Packages-only install copies unpacked packages (~18 MiB/car), no merged archive or vanilla backup.
-    assert 10 * install.GIB < game < 11 * install.GIB
+    # Compressed default: ~4 MiB/car for packages, plus 38 MiB/car for fresh work/extraction.
+    assert 2 * install.GIB < build_reuse < 4 * install.GIB
+    assert 23 * install.GIB < build_new < 26 * install.GIB
+    assert 2 * install.GIB < game < 3 * install.GIB
+    # Uncompressed opt-out reserves ~18 MiB/car for packages and installed cars.
+    build_off, game_off = install.space_needed(573, reusing=True, compression="off")
+    build_off_new, _ = install.space_needed(573, reusing=False, compression="off")
+    assert 10 * install.GIB < build_off < 11 * install.GIB
+    assert 31 * install.GIB < build_off_new < 33 * install.GIB
+    assert 10 * install.GIB < game_off < 11 * install.GIB
 
 
 # --- preflight ----------------------------------------------------------------------------------------
@@ -844,7 +850,16 @@ def test_port_batch_argv():
                 "--packages",
                 "--no-archive",
             ),
-            *("--id-policy", "asi", "--root-limit", "3003", "--wide-glyphs", "--no-fm4-dlc"),
+            *(
+                "--id-policy",
+                "asi",
+                "--root-limit",
+                "3003",
+                "--wide-glyphs",
+                "--car-compression",
+                "deflate",
+                "--no-fm4-dlc",
+            ),
             *("--car", "AAA_X_01@fm4", "--iso", str(root / "a.iso"), "--reuse", str(root / "old")),
             *("--jobs", "1", "--verify-reuse", "2", "--verify-mismatch", "rebuild", "--verify-pack"),
         ]

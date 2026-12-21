@@ -180,6 +180,13 @@ const state = {
       return "grid";
     }
   })(),
+  carCompression: (() => {
+    try {
+      return localStorage.getItem("dsfforza.carCompression") === "off" ? "off" : "deflate";
+    } catch {
+      return "deflate";
+    }
+  })(),
   carThumbs: new Map(), // key -> { stamp, url } | { stamp, missing: true }
   wakeLock: null,
   overlayBlob: null,
@@ -196,6 +203,7 @@ const dom = {
   pillPyodide: $("pill-pyodide"),
   pillAccel: $("pill-accel"),
   pillXma: $("pill-xma"),
+  settingCarCompression: $("setting-car-compression"),
   btnClearCache: $("btn-clear-cache"),
   globalBanner: $("global-banner"),
 
@@ -2170,6 +2178,7 @@ async function startBuild() {
           render_preview_png: false,
           unpack_only: writable,
           check_plugin: writable,
+          car_compression: state.carCompression,
         };
 
         let res;
@@ -2614,6 +2623,18 @@ function wireEvents() {
   dom.checklistGrid.addEventListener("click", e => {
     if (e.target.closest("[data-install-text]")) handleInstallTextRuntime();
   });
+
+  if (dom.settingCarCompression) {
+    dom.settingCarCompression.value = state.carCompression;
+    dom.settingCarCompression.addEventListener("change", () => {
+      state.carCompression = dom.settingCarCompression.value === "off" ? "off" : "deflate";
+      try {
+        localStorage.setItem("dsfforza.carCompression", state.carCompression);
+      } catch {
+        // ignore storage restrictions
+      }
+    });
+  }
 
   dom.btnClearCache.addEventListener("click", async () => {
     try {

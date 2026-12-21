@@ -1701,7 +1701,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
     When `job_dict["render_preview_png"]` is false, skips redundant Pillow PNG encoding of the
     garage picture when `picture.dds` is already produced.
     """
-    from dsfforza.build import builder_version, car_package, dsfcar, port_batch
+    from dsfforza.build import builder_version, car_compression, car_package, dsfcar, port_batch
 
     started = time.time()
     media = str(job_dict["media"])
@@ -1718,6 +1718,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
     render_picture = bool(job_dict.get("render_picture", True))
     render_preview_png = bool(job_dict.get("render_preview_png", True))
     unpack_only = bool(job_dict.get("unpack_only", False))
+    compression = car_compression.normalize_mode(job_dict.get("car_compression"))
 
     configure_runtime(game_dir, cache_dir)
     classified_isos, packages, _, _, _ = classify_forza_files([*isos, *dlc_paths])
@@ -1776,6 +1777,8 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
             if fallback:
                 entry["batch_fallback"] = fallback
             _, car_sp = car_package.make_bytes(chunk_path, None, entry["host"], dsf)
+            if compression != "off":
+                car_sp = car_compression.compress_car_sp(car_sp, compression)
             t, group, images, preview_png = _render_car_images(
                 entry,
                 dsf,

@@ -76,6 +76,12 @@
             <span id="pill-accel" class="dot" title="Idle">Accel</span>
             <span id="pill-xma" class="dot" title="Idle">XMA2</span>
           </div>
+          <label class="setting-label" for="setting-car-compression">Car compression</label>
+          <select id="setting-car-compression">
+            <option value="deflate">DEFLATE (smallest, lossless)</option>
+            <option value="off">Off (uncompressed)</option>
+          </select>
+          <p>Compresses built <code>car.sp</code> files directly (~82% smaller for direct installs, ZIPs, and .dsfcar).</p>
           <strong>Browser storage</strong>
           <p>Clear cached game data to rebuild it on the next scan. Installed cars stay in place.</p>
           <button id="btn-clear-cache">Clear cache</button>
