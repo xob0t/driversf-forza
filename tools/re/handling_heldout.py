@@ -520,11 +520,13 @@ class Study:
         counts, active pair subset, or scored parameter scope change."""
         active_pairs = [(p.sid, p.media) for p in self.pairs] if pairs is None else list(pairs)
         return {
-            "version": 3,
+            "version": 4,
             "scope": scope,
             "f_limit": D.F_LIMIT,
             "feel_donor_count": D.FEEL_DONOR_COUNT,
             "feel_year_window": D.FEEL_YEAR_WINDOW,
+            "drag_donor_count": D.DRAG_DONOR_COUNT,
+            "feel_groups": sorted(D.FEEL_GROUPS.keys()),
             "rules": sorted(D.RULES.items()),
             "pairs": sorted(active_pairs),
         }
@@ -1266,6 +1268,7 @@ class Study:
         tp47 = self._fold_p18.get("TP47") or self._fold_tp("TP47")[0]
         nested = self._nested_sim_choices()
         preds: dict[str, list[float]] = {
+            "engine fit (#462)": [],
             "donor x p18": [],
             "donor unscaled": [],
             "host (H)": [],
@@ -1279,7 +1282,8 @@ class Study:
             "fleet pred (A)": [],
             "fleet median": [],
         }
-        for p, p18 in zip(self.pairs, tp47):
+        bases = self._clean_bases()
+        for p, p18, base in zip(self.pairs, tp47, bases):
             ctx = self.context(p)
             best_lim, _, (_, fn, fyears) = nested[p.sid]
             rows = [r for r in ctx.model.rows if D.value(r["params"], 18) > 0]
@@ -1307,6 +1311,8 @@ class Study:
             p18_d = D.value(drv["params"], 18)
             p18_h = D.value(ctx.host["params"], 18)
             p18_m = D.value(eng_nest["params"], 18)
+            p358_fit = ctx.model.predict_p358(p18, p.car.redline, p.car.mass, D.value(base, 523), ctx.specs.power)
+            preds["engine fit (#462)"].append(p358_fit if p358_fit is not None else cand["H"])
             preds["donor x p18"].append(D.value(drv["params"], 358) * p18 / p18_d if p18_d > 0 else cand["H"])
             preds["donor unscaled"].append(D.value(drv["params"], 358))
             preds["host (H)"].append(cand["H"])
@@ -1330,9 +1336,10 @@ class Study:
         print("handling_sim behaviour (48 pairs, varying p358 on zero-leakage nested base):")
         sims = {k: self._sim_metrics_for(358, vals) for k, vals in preds.items()}
         beh_med = self._beh_compare(sims, "engine medoid (nested)")
-        print("donor x p18 matched head-to-head against each baseline:")
+        print("engine fit (#462) matched head-to-head against each baseline:")
         h2h = {}
         for ref_name in (
+            "donor x p18",
             "host (H)",
             "donor unscaled",
             "engine medoid (nested)",
@@ -1343,9 +1350,9 @@ class Study:
             "R (fleet ratio)",
             "fleet median",
         ):
-            h2h[ref_name] = self._beh_compare({"donor x p18": sims["donor x p18"], ref_name: sims[ref_name]}, ref_name)[
-                "donor x p18"
-            ]
+            h2h[ref_name] = self._beh_compare(
+                {"engine fit (#462)": sims["engine fit (#462)"], ref_name: sims[ref_name]}, ref_name
+            )["engine fit (#462)"]
         self.out["p358"] = {"params_48": p48, "params_47": p47, "sim_vs_medoid": beh_med, "head_to_head": h2h}
 
     def drag(self) -> None:
@@ -1354,6 +1361,7 @@ class Study:
         preds: dict[str, list[float]] = {
             "host x mass (M)": [],
             "host (H)": [],
+            "3-host median (N3, fam)": [],
             "3-host median (N)": [],
             "fleet shift (F)": [],
             "fleet pred (A)": [],
@@ -1366,8 +1374,12 @@ class Study:
             cand = D.candidates(ctx, 509, {0: p.car.mass})
             hv = cand["H"]
             nbs3 = self._feel_neighbors(ctx, p, frozenset(), 3, 10, keep_family=False)
+            nbs3_fam = self._feel_neighbors(ctx, p, frozenset(), 3, 20, keep_family=True)
             preds["host x mass (M)"].append(cand.get("M", hv))
             preds["host (H)"].append(hv)
+            preds["3-host median (N3, fam)"].append(
+                statistics.median(D.value(nb["params"], 509) for nb in nbs3_fam) if len(nbs3_fam) >= 3 else hv
+            )
             preds["3-host median (N)"].append(statistics.median(D.value(nb["params"], 509) for nb in nbs3))
             preds["fleet shift (F)"].append(self.f_values(ctx, 509, hv)[best_lim])
             preds["fleet pred (A)"].append(cand.get("A", hv))
@@ -1402,6 +1414,8 @@ class Study:
         eff: dict[int, str],
         p355_r: str,
         p358_r: str,
+        torque_curve_medoid: bool = True,
+        drag_n: int = 1,
     ) -> dict[int, float]:
         """Assemble one VO3D using only data outside `excl | p.group` (zero leakage)."""
         hide = excl | p.group
@@ -1453,12 +1467,16 @@ class Study:
             else:
                 merged[pid] = hv
         if fn > 1 and not ctx.family:
-            for gpids in D.FEEL_GROUPS.values():
+            for gname, gpids in D.FEEL_GROUPS.items():
+                if gname == "torque_curve" and not torque_curve_medoid:
+                    continue
                 donor = D.feel_donor(c2, gpids)
                 if donor["id"] != ctx.host["id"]:
                     for pid in gpids:
                         if pid != 298 and eff.get(pid, "H") == "H":
                             merged[pid] = D.value(donor["params"], pid)
+            if drag_n >= 3 and eff.get(509, "H") == "H" and len(nbs) >= drag_n:
+                merged[509] = statistics.median(D.value(nb["params"], 509) for nb in nbs[:drag_n])
         drv = ctx.drive_donor or ctx.host
         p18_d = D.value(drv["params"], 18)
         p18_h = D.value(ctx.host["params"], 18)
@@ -1478,7 +1496,11 @@ class Study:
         elif p355_r == "medoid":
             eng = ctx.host if ctx.family else D.feel_donor(c2, D.FEEL_GROUPS["engine"])
             merged[355] = D.value(eng["params"], 355)
-        if p358_r == "donor_x_p18" and p18_d > 0:
+        if p358_r == "engine_fit":
+            pred358 = ctx.model.predict_p358(p18, p.car.redline, p.car.mass, D.value(merged, 523), ctx.specs.power)
+            if pred358 is not None:
+                merged[358] = pred358
+        elif p358_r == "donor_x_p18" and p18_d > 0:
             merged[358] = D.value(drv["params"], 358) * p18 / p18_d
         elif p358_r == "host_x_p18" and p18_h > 0:
             merged[358] = D.value(ctx.host["params"], 358) * p18 / p18_h
@@ -1690,8 +1712,15 @@ class Study:
         fixed_before = {1: "M", 2: "M", 13: "F", 345: "W", 366: "A", 367: "A", 368: "M", 369: "F", 505: "W", 509: "M"}
         fixed_after = {1: "A", 2: "A", 13: "F", 345: "W", 366: "A", 367: "A", 368: "M", 369: "F", 505: "W", 509: "H"}
         pipelines = [
-            ("host (H, no feel/table)", lambda _p: (0.22, 1, None, {509: "H"}, "H", "host_x_p18")),
-            ("before (fixed: 0.22, 3h/10y, M, R)", lambda _p: (0.22, 3, 10, fixed_before, "R", "donor_x_p18")),
+            ("host (H, no feel/table)", lambda _p: (0.22, 1, None, {509: "H"}, "H", "host_x_p18", False, 1)),
+            (
+                "before #516/#522 (0.22, 3h/10y, M, R)",
+                lambda _p: (0.22, 3, 10, fixed_before, "R", "donor_x_p18", False, 1),
+            ),
+            (
+                "before #462 (0.5, 5h/20y, A, H, don358)",
+                lambda _p: (0.5, 5, 20, fixed_after, "A", "donor_x_p18", False, 1),
+            ),
             (
                 "nested (strict OOF, p355 best-MAD)",
                 lambda p: (
@@ -1700,22 +1729,15 @@ class Study:
                     nested_choices[p.sid]["feel"][2],
                     nested_choices[p.sid]["rules"],
                     nested_choices[p.sid]["p355_best"],
-                    "donor_x_p18",
+                    "engine_fit",
+                    True,
+                    3,
                 ),
             ),
             (
-                "nested (strict OOF, p355 10%-gated)",
-                lambda p: (
-                    nested_choices[p.sid]["f_lim"],
-                    nested_choices[p.sid]["feel"][1],
-                    nested_choices[p.sid]["feel"][2],
-                    nested_choices[p.sid]["rules"],
-                    nested_choices[p.sid]["p355_gated"],
-                    "donor_x_p18",
-                ),
+                "shipped (#462: fit358, curv_med, N3)",
+                lambda _p: (0.5, 5, 20, fixed_after, "A", "engine_fit", True, 3),
             ),
-            ("shipped (fixed: 0.5, 5h/20y, A, H)", lambda _p: (0.5, 5, 20, fixed_after, "A", "donor_x_p18")),
-            ("shipped (fixed, p355=donor*p18)", lambda _p: (0.5, 5, 20, fixed_after, "donor_x_p18", "donor_x_p18")),
         ]
         sims_by: dict[str, list[dict[str, float | None]]] = {}
         res_out: dict[str, dict] = {}
@@ -1724,7 +1746,7 @@ class Study:
             sims: list[dict[str, float | None]] = []
             stalls = 0
             for idx, (p, p18) in enumerate(zip(self.pairs, tp47)):
-                f_lim, fn, fy, eff, p355_r, p358_r = spec_fn(p)
+                f_lim, fn, fy, eff, p355_r, p358_r, tc_med, drag_n = spec_fn(p)
                 merged = self._build_zero_leakage_vo3d(
                     idx,
                     p,
@@ -1738,6 +1760,8 @@ class Study:
                     eff=eff,
                     p355_r=p355_r,
                     p358_r=p358_r,
+                    torque_curve_medoid=tc_med,
+                    drag_n=drag_n,
                 )
                 scales = self.fold_scales(p.group)
                 truth = self.truth(p)
@@ -1751,10 +1775,10 @@ class Study:
             sims_by[label] = sims
             res_out[label] = {"mad": summary(per_car_mad), "stalls_90pct": stalls}
             print(
-                f"  {label:38s} weighted MAD ({len(self.pids)} pids): {fmt(summary(per_car_mad))}; v60<0.9*p160: {stalls}"
+                f"  {label:40s} weighted MAD ({len(self.pids)} pids): {fmt(summary(per_car_mad))}; v60<0.9*p160: {stalls}"
             )
-        print("handling_sim behaviour vs previous shipped rules:")
-        beh = self._beh_compare(sims_by, "before (fixed: 0.22, 3h/10y, M, R)")
+        print("handling_sim behaviour vs before #462:")
+        beh = self._beh_compare(sims_by, "before #462 (0.5, 5h/20y, A, H, don358)")
         for k, entry in res_out.items():
             entry["sim"] = beh[k]
         self.out["combined"] = res_out
