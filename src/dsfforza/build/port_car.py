@@ -1090,11 +1090,20 @@ def build_car(
     fi = ei = 0
     attempts = []
     use_cockpit = not args.no_cockpit
-    use_calipers = not getattr(args, "no_brake_calipers", False)
+    want_calipers = not getattr(args, "no_brake_calipers", False)
+    use_calipers = want_calipers
     candidate = None
     rotor_mode: bool | str = not getattr(args, "no_brake_rotors", False)
     retry_cache: dict = {}
     interior_ok = exterior_ok = False
+
+    def _retry_calipers() -> None:
+        nonlocal use_calipers, interior_ok, exterior_ok
+        if want_calipers and rotor_mode:
+            use_calipers = True
+            interior_ok = exterior_ok = False
+            _drop_caliper_retry_entries(retry_cache)
+
     blur_materials, glass_materials = _shared_build_materials(stream, entries)
     host_rig = cockpit.vsct_rig(stream, entries, host)
     uid_key = f"{game.lower()}:{car.name}" if game else car.name
@@ -1174,10 +1183,15 @@ def build_car(
                 report,
                 retry_cache,
             )
+        caliper_blob = None
         if not early_over and "brake_calipers" in report:
             calipers.settle(stream, clones[0], None if probe else clones[2], report["brake_calipers"])
+            if "decals" in report:
+                caliper_blob = calipers.texture_blob(clones[0], report["decals"])
             if check(clones[0], 0)[1]:
                 spool_limits.compact_materials(child(child(clones[0], "MDXN"), "DRSP"))
+                if "decals" in report and check(clones[0], 0)[1]:
+                    calipers.fit_texture(clones[0], report["decals"], lambda vehc: check(vehc, 0)[1], log)
         if "decals" in report:
             from dsfforza.convert import decals
 
@@ -1211,7 +1225,7 @@ def build_car(
         over = {kind for kind, (_, problems) in checks.items() if problems}
         if report.get("brake_calipers") and (over or calipers.needs_comparison(report)):
             if not over:
-                candidate = (clones, report, checks, forza_report)
+                candidate = (clones, report, checks, forza_report, caliper_blob)
             log(f"{car.name}: checking artwork and cabin budgets without calipers")
             use_calipers = False
             interior_ok = exterior_ok = False
@@ -1221,16 +1235,24 @@ def build_car(
             _drop_caliper_retry_entries(retry_cache)
             continue
         if candidate is not None:
-            trial, trial_report, trial_checks, _ = candidate
+            trial, trial_report, trial_checks, trial_sound, trial_blob = candidate
             if not over:
-                calipers.restore_artwork(trial[0], trial_report, clones[0], report, lambda v: check(v, 0)[1], log)
+                calipers.restore_artwork(
+                    trial[0],
+                    trial_report,
+                    clones[0],
+                    report,
+                    lambda v: check(v, 0)[1],
+                    log,
+                    caliper_blob=trial_blob,
+                )
                 trial_checks[0] = check(trial[0], 0)
             # Only the trial may have compacted full-entry materials. A
             # larger reference must not force a lower LOD if the trial
             # already fits and preserves all the reference detail.
             if not trial_checks[0][1] and calipers.keeps_detail(trial_report, report, rotor_mode=rotor_mode):
                 attempts.pop()  # the reference build was only a comparison
-                clones, report, checks, forza_report = candidate
+                clones, report, checks, forza_report = trial, trial_report, trial_checks, trial_sound
                 log(f"{car.name}: kept calipers with the same cabin, rotors and artwork")
                 break
             log(f"{car.name}: omitted calipers to preserve the original detail")
@@ -1240,6 +1262,7 @@ def build_car(
                 # keep the LOD-0 chase cabin over heavy rotor detail behind the spokes
                 log(f"{car.name}: full brake rotors crowded out the chase cabin; retrying with plain brake rotors")
                 rotor_mode = "plain"
+                _retry_calipers()
                 continue
             break
         if 1 in over:
@@ -1247,11 +1270,13 @@ def build_car(
                 raise SystemExit(f"{car.name}: the interior entry is over the limits; it is the host's own")
             log(f"{car.name}: the converted interior is over the limits; keeping the host's interior")
             use_cockpit = False
+            _retry_calipers()
             continue
         if rotor_mode is True and over & {0, 2} and report.get("brake_rotors_simplifiable"):
             # simplify heavy rotors to plain discs (rebuilding the matching blur ramp) before dropping them
             log(f"{car.name}: over the limits; retrying with plain brake rotors")
             rotor_mode = "plain"
+            _retry_calipers()
             continue
         if rotor_mode and over & {0, 2} and report.get("brake_rotors"):
             # the brake rotors give way before the body's detail does
@@ -1266,6 +1291,7 @@ def build_car(
         if not stepped:
             raise SystemExit(f"{car.name}: over the size limits at the coarsest LODs; see the log above")
         log(f"{car.name}: over the limits, retrying with coarser LODs")
+        _retry_calipers()
     chosen = forza_report.pop("_sound", None)
     # Release conversion retry/texture/pool caches before optional audio WAV preview writes
     # so audio buffers do not stack on top of geometry/texture peak RAM.
