@@ -3455,3 +3455,220 @@ def test_chase_ensure_culled_uses_already_decimated_sections():
         assert c.ensure_culled(rear=False) == [sec_dec]
         assert c.ensure_culled(rear=True) == [sec_dec]
     assert seen_sources == [([sec_dec], False), ([sec_dec], True)]
+
+
+def test_popup_forza_matrix_matches_dsf_rodrigues():
+    """popup_forza_matrix reproduces DSF's Rodrigues transform around the hinge pivot in Forza space."""
+    import numpy as np
+
+    from dsfforza.convert import active_aero
+    from dsfforza.convert.dsf_common import Placement
+    from dsfforza.formats import panel_animation
+
+    place = Placement(dy=0.32, dz=-0.11)
+    pivot_dsf = (0.55, 0.78, 1.85)
+    disp = (0.02, 0.04, -0.03)
+    rv = (0.85, -0.15, 0.07)
+    track = panel_animation.Track(
+        panel_animation.POPUP_HEADLAMP,
+        (panel_animation.Key(0.0, 0.0, 0.0, 0.0), panel_animation.Key(*disp, 1.0)),
+        (panel_animation.Key(0.0, 0.0, 0.0, 0.0), panel_animation.Key(*rv, 1.0)),
+        b"\x00" * 6,
+    )
+    panel = cockpit.PopupPanel(slot=17, model=20, pivot=pivot_dsf, track=track)
+    assert panel.skin == bytes((17, 20, 0, 1))
+
+    m0 = cockpit.popup_forza_matrix(panel, place, 0.0)
+    assert np.allclose(m0, np.eye(4), atol=1e-12)
+
+    m1 = cockpit.popup_forza_matrix(panel, place, 1.0)
+    rot_dsf = active_aero.rodrigues_matrix(rv)
+    piv_arr = np.array(pivot_dsf, dtype=np.float64)
+    disp_arr = np.array(disp, dtype=np.float64)
+    for pt_forza in [(-0.55, 0.46, -1.96), (-0.70, 0.55, -2.10), (-0.42, 0.40, -1.80)]:
+        moved_forza = m1[:3, :3] @ np.array(pt_forza) + m1[:3, 3]
+        got_dsf = np.array(place.point(tuple(moved_forza)))
+        pt_dsf = np.array(place.point(pt_forza))
+        want_dsf = piv_arr + disp_arr + rot_dsf @ (pt_dsf - piv_arr)
+        assert np.allclose(got_dsf, want_dsf, atol=1e-12)
+
+
+def test_visible_triangles_animated_keeps_raised_and_mid_sweep_pods():
+    """Pop-up pods hidden beneath the bonnet at rest survive visibility culling when
+    raised (or rolled mid-sweep); covers hidden throughout travel cull to zero."""
+    import numpy as np
+
+    def _v(p):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0))
+
+    # Bonnet plane at y = 0.0, z in [-2.5, -0.5], x in [-1.0, 1.0] (driver eye at (0, 0.4, 0)).
+    bonnet_v = [
+        _v((-1.0, 0.0, -0.5)),
+        _v((1.0, 0.0, -0.5)),
+        _v((1.0, 0.0, -2.5)),
+        _v((-1.0, 0.0, -2.5)),
+    ]
+    bonnet = carbin.Section(
+        "hooda",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=bonnet_v,
+        subsections=[carbin.SubSection("body", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    # Pod tucked below bonnet at y = -0.30, z = -1.8 (completely occluded at rest).
+    pod_v = [
+        _v((-0.3, -0.3, -1.8)),
+        _v((0.3, -0.3, -1.8)),
+        _v((0.0, -0.1, -1.8)),
+    ]
+    pod = carbin.Section(
+        "headlightL",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=pod_v,
+        subsections=[carbin.SubSection("body", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    eyes = [(0.0, 0.4, 0.0)]
+
+    # Static rest pose culls the tucked pod completely.
+    vis_static = cockpit.visible_triangles([bonnet, pod], eyes, 128)
+    assert (1, 0) not in vis_static
+
+    # Raising the pod +0.60 m in Y at frame 1 exposes it above the bonnet.
+    m_rest = np.eye(4)
+    m_open = np.eye(4)
+    m_open[1, 3] = 0.60
+    vis_open = cockpit.visible_triangles_animated([bonnet, pod], eyes, 128, {"headlightL": (m_rest, m_open)})
+    assert vis_open.get((1, 0)) == {0}
+
+    # Mid-sweep exposure (e.g. rolling drum): hidden at t=0 and t=1, exposed only at t=0.5.
+    vis_mid = cockpit.visible_triangles_animated([bonnet, pod], eyes, 128, {"headlightL": (m_rest, m_open, m_rest)})
+    assert vis_mid.get((1, 0)) == {0}
+
+    # Hidden grille cover staying below bonnet throughout travel stays culled to 0 triangles.
+    m_still_hidden = np.eye(4)
+    m_still_hidden[1, 3] = -0.05
+    vis_hidden = cockpit.visible_triangles_animated([bonnet, pod], eyes, 128, {"headlightL": (m_rest, m_still_hidden)})
+    assert (1, 0) not in vis_hidden
+
+
+def test_resolve_popup_panels_and_lights_family():
+    """_resolve_popup_panels handles explicit section names, strict 1-to-1 fallback, and
+    never guesses when extra stationary headlight sections exist; _sections_need_lights
+    enables lights_LOD0 only when kept pop-up geometry draws non-glass lights subsections."""
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.convert.dsf_common import Placement
+    from dsfforza.formats import panel_animation
+
+    def _v(p):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 1.0, 0.0))
+
+    def _sec(name, x, mat):
+        verts = [_v((x, 0.5, -2.0)), _v((x + 0.1, 0.5, -2.0)), _v((x, 0.6, -2.0))]
+        return carbin.Section(
+            name,
+            (0, 0, 0),
+            (0, 0, 0),
+            (0, 0, 0),
+            lod0_vertices=verts,
+            subsections=[carbin.SubSection(mat, 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+        )
+
+    place = Placement(dy=0.0, dz=0.0)
+    track = panel_animation.Track(
+        panel_animation.POPUP_HEADLAMP,
+        (panel_animation.Key(0.0, 0.0, 0.0, 0.0), panel_animation.Key(0.0, 0.1, 0.0, 1.0)),
+        (panel_animation.Key(0.0, 0.0, 0.0, 0.0), panel_animation.Key(0.5, 0.0, 0.0, 1.0)),
+        b"\x00" * 6,
+    )
+    hl_l = _sec("headlightL", -0.6, "body")
+    hl_r = _sec("headlightR", 0.6, "detail_glass_clear")
+    p_l = cockpit.PopupPanel(slot=18, model=20, pivot=place.point((-0.6, 0.5, -2.0)), track=track)
+    p_r = cockpit.PopupPanel(slot=17, model=19, pivot=place.point((0.6, 0.5, -2.0)), track=track)
+    dummy_car = types.SimpleNamespace(folder=None, body=[])
+
+    cf = cockpit.CockpitFit(
+        None, {}, (0, 0, 0), (0, 0, 0), "", {}, {"headlightL": hl_l, "headlightR": hl_r}, {}, popup_panels=(p_l, p_r)
+    )
+    resolved = ci._resolve_popup_panels(dummy_car, cf, place)
+    assert resolved == {"headlightL": p_l, "headlightR": p_r}
+
+    # Ambiguous extra stationary headlight sections without GR2 animation must not guess.
+    cf_ambig = cockpit.CockpitFit(
+        None,
+        {},
+        (0, 0, 0),
+        (0, 0, 0),
+        "",
+        {},
+        {"headlightL": hl_l, "headlightR": hl_r, "headlightL_Cover": _sec("headlightL_Cover", -0.65, "chrome")},
+        {},
+        popup_panels=(p_l, p_r),
+    )
+    assert ci._resolve_popup_panels(dummy_car, cf_ambig, place) == {}
+
+    # _sections_need_lights: True for detail_glass_clear (lights_LOD0), False for paint/nodamage/glass.
+    assert ci._sections_need_lights([hl_l], {"headlightL"}, fm.classify_cockpit) is False
+    assert ci._sections_need_lights([hl_r], {"headlightR"}, fm.classify_cockpit) is True
+    hl_glass = _sec("headlightL", -0.6, "glass")
+    assert ci._sections_need_lights([hl_glass], {"headlightL"}, fm.classify_cockpit) is False
+
+
+def test_popup_panels_reads_only_popup_kind_from_upvh():
+    """popup_panels extracts POPUP_HEADLAMP (0x4C48) records with exact slot, model and
+    hinge pivot, ignoring speed-wing (kind 0/1) tracks."""
+    from dsfforza.formats import panel_animation
+
+    # Minimal valid UPVH with 2 type-1 records: record 0 = chassis, record 1 = wing (kind 1),
+    # record 2 = popup headlamp (kind 0x4C48).
+    def _rec(idx, rec_type, slot, model, hinge, desc_first, desc_count, subtree):
+        raw = bytearray(upvh.RECORD_SIZE)
+        struct.pack_into("<I", raw, 0x00, idx + 1)  # uid low
+        struct.pack_into("<H", raw, 0x08, rec_type)
+        struct.pack_into("<H", raw, 0x14, subtree)
+        struct.pack_into("<h", raw, 0x1C, hinge)
+        raw[0x28] = desc_first
+        raw[0x29] = desc_count
+        struct.pack_into("<h", raw, 0x2A, model)
+        struct.pack_into("<h", raw, 0x34, slot)
+        return bytes(raw)
+
+    r0 = _rec(0, 1, 0, 0, -1, 0xFF, 0, 3)
+    r1 = _rec(1, 1, 10, 12, 0, 0, 1, 1)
+    r2 = _rec(2, 1, 18, 21, 1, 1, 1, 1)
+    records = r0 + r1 + r2
+    hinge0 = struct.pack("<12f", 0.0, 0.8, -2.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    hinge1 = struct.pack("<12f", 0.55, 0.65, 1.85, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    # Two descriptors: 0 = kind 1 (wing), 1 = kind POPUP_HEADLAMP (2 trans + 2 rot keys each = 8 keys total).
+    d0 = struct.pack("<5H6s", 1, 0, 2, 2, 2, b"\x00" * 6)
+    d1 = struct.pack("<5H6s", panel_animation.POPUP_HEADLAMP, 4, 2, 6, 2, b"\x00" * 6)
+    keys = b"".join(
+        [
+            struct.pack("<4f", 0.0, 0.0, 0.0, 0.0),
+            struct.pack("<4f", 0.0, 0.1, 0.0, 1.0),
+            struct.pack("<4f", 0.0, 0.0, 0.0, 0.0),
+            struct.pack("<4f", 0.2, 0.0, 0.0, 1.0),
+            struct.pack("<4f", 0.0, 0.0, 0.0, 0.0),
+            struct.pack("<4f", 0.0, 0.05, 0.0, 1.0),
+            struct.pack("<4f", 0.0, 0.0, 0.0, 0.0),
+            struct.pack("<4f", 0.9, 0.0, 0.0, 1.0),
+        ]
+    )
+    hdr = bytearray(upvh.HEADER_SIZE)
+    hdr[0:4] = b"AWHF"
+    struct.pack_into("<I", hdr, 0x0C, 26)  # vehicle UPVH type
+    struct.pack_into("<I", hdr, 0x10, 3)  # record count
+    struct.pack_into("<H", hdr, 0x26, 8)  # anim_keys count
+    hdr[0x2A] = 2  # hinge count
+    struct.pack_into("<H", hdr, 0x2E, 2)  # anim_descriptors count
+    blob = bytes(hdr) + records + hinge0 + hinge1 + d0 + d1 + keys
+
+    found = cockpit.popup_panels(blob)
+    assert len(found) == 1
+    p = found[0]
+    assert (p.slot, p.model) == (18, 21)
+    assert all(abs(a - b) < 1e-6 for a, b in zip(p.pivot, (0.55, 0.65, 1.85), strict=True))
+    assert p.track.kind == panel_animation.POPUP_HEADLAMP
+    assert abs(p.track.pose(1.0)[1][0] - 0.9) < 1e-6

@@ -21,6 +21,7 @@ from dsfforza.convert.cockpit.geometry import (
     SHELL_SKIP,
     SKIP_SECTIONS,
     CockpitFit,
+    PopupPanel,
     _add,
     derived_flat_colour,
     flat_colour,
@@ -29,11 +30,14 @@ from dsfforza.convert.cockpit.geometry import (
     rotate_about,
 )
 from dsfforza.convert.cockpit.visibility import (
+    POPUP_CULL_FRACS,
     cull_offsets,
     cull_sections,
     decimate_section,
+    popup_forza_matrix,
     shell_closes,
-    visible_triangles,
+    transform_section_lod0,
+    visible_triangles_animated,
 )
 from dsfforza.formats import carbin
 from dsfforza.formats.vehicle_spool import STATIC_READ_BUFFER, read_size
@@ -482,6 +486,134 @@ def _replaced_display_occluders(static: dict, replaced_displays: dict | None) ->
     return out
 
 
+def _load_popup_pivots(car) -> dict[str, tuple[float, float, float]]:
+    """Map each Forza animated headlight section name to its GR2 bind pivot (Forza space),
+    reading the cached animation files extracted by port_car.extract_animation."""
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+
+    from dsfforza.convert import active_aero
+    from dsfforza.formats import forza_animation
+
+    folder = getattr(car, "folder", None)
+    if folder is None:
+        return {}
+    adir = Path(folder) / "animation"
+    members = ("carattribs.xml", "caranimationevents.xml", "car_skeleton_lod05.gr2", "car_animations_lod05.gr2")
+    paths = [adir / m for m in members]
+    if not all(p.is_file() for p in paths):
+        return {}
+    try:
+        source = forza_animation.read(*(p.read_bytes() for p in paths))
+    except (ET.ParseError, KeyError, ValueError, struct.error):
+        return {}
+    stage = active_aero.popup_stage(source)
+    if stage is None:
+        return {}
+    model = source.models[stage.clip.root]
+    draws = [d for d in forza_animation.draws(model, car.body) if not d.mesh.casefold().startswith("damage_")]
+    if not draws:
+        return {}
+    owners: dict[str, int] = {}
+    for draw in draws:
+        prev = owners.setdefault(draw.mesh, draw.section_index)
+        if prev != draw.section_index:
+            return {}
+    world = model.world()
+    out: dict[str, tuple[float, float, float]] = {}
+    for mesh, index in owners.items():
+        path = model.meshes[mesh].split("|")
+        pivot_bone = path[-2] if len(path) >= 2 else mesh
+        pivot = (model.basis @ world[pivot_bone])[:3, 3]
+        out[car.body[index].name] = (float(pivot[0]), float(pivot[1]), float(pivot[2]))
+    return out
+
+
+def _resolve_popup_panels(car, cf: CockpitFit, place) -> dict[str, PopupPanel]:
+    """Match UPVH POPUP_HEADLAMP panels (`cf.popup_panels`) to their cockpit carbin
+    section names in `cf.static`. Prefers exact GR2 pivot matching from car.folder/animation
+    (float32 hinge roundtrip < 1e-6 m), falling back to a strict 1-to-1 LIGHT_SECTIONS
+    vertex-proximity match only when no animation folder is present (unit tests)."""
+    import math
+
+    import numpy as np
+
+    if not cf.popup_panels:
+        return {}
+    resolved: dict[str, PopupPanel] = {}
+    pending: list[PopupPanel] = []
+    for panel in cf.popup_panels:
+        if panel.section is not None:
+            if panel.section in cf.static:
+                resolved[panel.section] = panel
+        else:
+            pending.append(panel)
+    if not pending:
+        return resolved
+    gr2_pivots = _load_popup_pivots(car)
+    if gr2_pivots:
+        remaining = {n: piv for n, piv in gr2_pivots.items() if n not in resolved}
+        for panel in pending:
+            p_forza = place.forza(panel.pivot)
+            best_name = min(remaining, key=lambda n: math.dist(p_forza, remaining[n]), default=None)
+            if best_name is not None and math.dist(p_forza, remaining[best_name]) <= 1e-3:
+                remaining.pop(best_name)
+                if best_name in cf.static:
+                    resolved[best_name] = panel
+        return resolved
+    candidates = [n for n in cf.static if LIGHT_SECTIONS.search(n) and n not in resolved]
+    if len(candidates) != len(pending):
+        return resolved
+    cand_pts = {n: carbin.pool_arrays(cf.static[n].lod0_vertices)[0] for n in candidates if cf.static[n].lod0_vertices}
+    pairs = []
+    for pi, panel in enumerate(pending):
+        p_forza = np.asarray(place.forza(panel.pivot), dtype=np.float64)
+        for n, pts in cand_pts.items():
+            pairs.append((float(np.linalg.norm(pts - p_forza, axis=1).min()), pi, n))
+    used_p: set[int] = set()
+    used_n: set[str] = set()
+    for _, pi, n in sorted(pairs):
+        if pi not in used_p and n not in used_n:
+            used_p.add(pi)
+            used_n.add(n)
+            resolved[n] = pending[pi]
+    return resolved
+
+
+def _sections_need_lights(sections, popup_names: set[str], classifier) -> bool:
+    """True when any kept animated pop-up section draws a non-glass lights_LOD0 subsection."""
+    for s in sections:
+        if s.name not in popup_names:
+            continue
+        for sub in s.subsections:
+            if sub.lod != 0 or not sub.triangles():
+                continue
+            m = fm.resolve(s, sub, classifier)
+            if m.role not in (fm.SKIP, fm.GLASS, fm.PAINT) and m.family == fm.LIGHTS:
+                return True
+    return False
+
+
+def _merge_popup_open_sky(cur_sky: dict, current: list, open_mats: dict, open_occluders: tuple) -> None:
+    """Pop-up pods stowed inside the nose have near-zero closed-pose sky AO; combine with
+    their raised open-pose sky AO so pods lifted above the bonnet match outdoor lighting."""
+    import numpy as np
+
+    from dsfforza.convert import forza2dsf
+
+    paired = [
+        (s, transform_section_lod0(s, open_mats[s.name])) for s in current if s.name in open_mats and s.lod0_vertices
+    ]
+    if not paired:
+        return
+    open_sky = forza2dsf.body_skies([o for _, o in paired], 0, occluders=open_occluders)
+    for orig, posed in paired:
+        orig_id = id(orig.lod0_vertices)
+        posed_id = id(posed.lod0_vertices)
+        if orig_id in cur_sky and posed_id in open_sky:
+            cur_sky[orig_id] = np.maximum(cur_sky[orig_id], open_sky[posed_id])
+
+
 def convert_interior(
     stream,
     interior,
@@ -538,11 +670,13 @@ def convert_interior(
     host_modl = dm.current(stream, modl)
 
     replaced_displays = getattr(cf.digital_plan, "replaced_subsections", None)
+    popup_map = _resolve_popup_panels(car, cf, place)
+    popup_names = set(popup_map)
     static = _restore_unrendered_displays(
         {
             n: s
             for n, s in cf.static.items()
-            if n not in SKIP_SECTIONS and (opts.headlights or not LIGHT_SECTIONS.search(n))
+            if n not in SKIP_SECTIONS and (opts.headlights or n in popup_names or not LIGHT_SECTIONS.search(n))
         },
         replaced_displays,
         mats.needles,
@@ -558,14 +692,21 @@ def convert_interior(
     names = list(static)
     uncropped_sections = [static[n] for n in names]
     sections = list(uncropped_sections)
+    popup_open_mats = {n: popup_forza_matrix(p, place, 1.0) for n, p in popup_map.items()}
     culled_report = None
     if opts.cull:
         # From the head camera (cf.camera if overridden, else cf.eye) and a
-        # head-movement volume around it.
+        # head-movement volume around it. Animated pop-up headlamps are evaluated across
+        # their UPVH travel (POPUP_CULL_FRACS) so pods hidden flush at rest survive culling.
         e = cf.camera or cf.eye
         eyes = [_add(e, o) for o in cull_offsets(vo3d_data)] + ([cf.eye] if cf.camera else [])
+        popup_poses = {
+            n: tuple(popup_forza_matrix(p, place, f) for f in POPUP_CULL_FRACS) for n, p in popup_map.items()
+        }
         before = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
-        sections = cull_sections(sections, visible_triangles(sections, eyes, opts.cull_resolution))
+        sections = cull_sections(
+            sections, visible_triangles_animated(sections, eyes, opts.cull_resolution, popup_poses)
+        )
         after = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         culled_report = {"triangles_before": before, "triangles_after": after}
         log(f"cockpit visibility: {after} of {before} triangles seen from the head")
@@ -589,17 +730,17 @@ def convert_interior(
         for c in [_needle_colour(atlases, g.rest, sub)]
     }
     needle_colours[("display",) + DISPLAY_COLOUR] = DISPLAY_COLOUR
-    families = (fm.NODAMAGE, fm.INTERIOR) + ((fm.LIGHTS,) if opts.headlights else ())
     classifier = fm.classify_cockpit
     if not cf.lod0_atlases:
-        # The main carbin's cabin (stub cockpit carbin): main atlases, whose
-        # dial faces are in nodamage, not interior_LOD0.
-        families = (fm.NODAMAGE,) + ((fm.LIGHTS,) if opts.headlights else ())
-
         # Main-carbin techniques, not the cockpit_ variants: no section rule.
         def classifier(name):
             role, family = fm.classify_cockpit(name)
             return role, fm.NODAMAGE if family == fm.INTERIOR else family
+
+    need_lights = opts.headlights or _sections_need_lights(sections, popup_names, classifier)
+    families = ((fm.NODAMAGE, fm.INTERIOR) if cf.lod0_atlases else (fm.NODAMAGE,)) + (
+        (fm.LIGHTS,) if need_lights else ()
+    )
 
     shell = []
     if opts.shell:
@@ -620,6 +761,24 @@ def convert_interior(
         *(s for s in car.body if s.name.lower() not in LOD1_CABIN and not s.name.lower().startswith(("wheel", "blur"))),
         *uncropped_sections,
     )
+    popup_open_occluders = (
+        (
+            *(
+                s
+                for s in car.body
+                if s.name.lower() not in LOD1_CABIN
+                and not s.name.lower().startswith(("wheel", "blur"))
+                and s.name not in popup_open_mats
+            ),
+            *(
+                transform_section_lod0(s, popup_open_mats[s.name]) if s.name in popup_open_mats else s
+                for s in uncropped_sections
+            ),
+        )
+        if popup_open_mats
+        else ()
+    )
+    popup_skin = {n: p.skin for n, p in popup_map.items()}
 
     def outside(section) -> bool:
         """The parts of the car's outside the interior entry draws: the cockpit carbin's
@@ -750,7 +909,7 @@ def convert_interior(
             textures=binding_cur,
             merge=True,
             shared=shared_cur,
-            skin={**(glass_skin or {}), "steering_wheel": wheel_skin},
+            skin={**(glass_skin or {}), **popup_skin, "steering_wheel": wheel_skin},
             glass_links=glass_links,
             glass_rect=forza2dsf.INTERIOR_GLASS_RECT,
             host_glass=host_left,
@@ -905,6 +1064,8 @@ def convert_interior(
             sky_groups.append((chase_current, 0))
         skies_all = forza2dsf.body_skies_multi(sky_groups, occluders=cockpit_occluders)
         cur_sky = skies_all[0]
+        if popup_open_mats:
+            _merge_popup_open_sky(cur_sky, current, popup_open_mats, popup_open_occluders)
         shell_sky = skies_all[1] if shell else {}
         chase_sky = skies_all[-1] if (chase is not None and chase_current) else None
         builder, size, read_size, over, digital_report, binding, needle_subs = build_pass(
@@ -964,6 +1125,15 @@ def convert_interior(
             for g, w in sorted(glass_windows.items())
         )
     )
+    popup_report = {
+        s.name: {
+            "slot": popup_map[s.name].slot,
+            "model": popup_map[s.name].model,
+            "triangles": sum(len(sub.triangles()) for sub in s.subsections if sub.lod == 0),
+        }
+        for s in current
+        if s.name in popup_map
+    }
     return {
         "glass_windows": glass_windows,
         "submodels": len(builder.subs),
@@ -977,6 +1147,7 @@ def convert_interior(
         "display_face_triangles": cf.display_faces,
         **({"no_host_gauge": cf.unturned} if cf.unturned else {}),
         **({"digital_displays": digital_report} if digital_report else {}),
+        **({"popup_lamps": popup_report} if popup_report else {}),
         "atlas": t.summary(),
         **({"gloss": {k: sum(v.values()) for k, v in t.gloss_report.items()}} if t.gloss_materials else {}),
         "chrome_triangles": sum(

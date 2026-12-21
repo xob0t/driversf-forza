@@ -9,7 +9,7 @@ import numpy as np
 
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert._geom import ray_hit
-from dsfforza.convert.cockpit.geometry import CockpitFit, Wheel, _cross, _dot, _norm, _scale, _sub
+from dsfforza.convert.cockpit.geometry import CockpitFit, PopupPanel, Wheel, _cross, _dot, _norm, _scale, _sub
 from dsfforza.formats import carbin
 
 
@@ -858,3 +858,66 @@ def cull_sections(sections: list[carbin.Section], kept: dict[tuple[int, int], se
         s2.subsections = subs
         out.append(s2)
     return out
+
+
+# Fractions along a UPVH POPUP_HEADLAMP track sampled during cockpit visibility culling:
+# stowed (0.0), intermediate sweep (0.25/0.5/0.75, needed for 180-deg rolling drums such
+# as CHE_CorvetteStingray_67), and fully raised (1.0).
+POPUP_CULL_FRACS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def transform_section_lod0(section: carbin.Section, matrix: np.ndarray) -> carbin.Section:
+    """Shallow copy of `section` with LOD-0 vertex positions and normals transformed by 4x4 `matrix`."""
+    import copy
+
+    out = copy.copy(section)
+    pool = section.lod0_vertices
+    if not pool:
+        return out
+    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+    rot = matrix[:3, :3]
+    trans = matrix[:3, 3]
+    new_pos = (pos @ rot.T) + trans
+    new_nrm = nrm @ rot.T
+    out.lod0_vertices = carbin._VertexPool(None, (new_pos, new_nrm, uv0, uv1, ao))
+    return out
+
+
+def popup_forza_matrix(panel: PopupPanel, place, frac: float) -> np.ndarray:
+    """Forza-space 4x4 transform matrix of a UPVH POPUP_HEADLAMP panel at `frac` in [0, 1]."""
+    from dsfforza.convert import active_aero
+
+    end_t = panel.track.translation[-1].time
+    disp, rv = panel.track.pose(end_t * frac)
+    rot_dsf = active_aero.rodrigues_matrix(rv)
+    axes = np.diag((-1.0, 1.0, -1.0))
+    rot_forza = axes @ rot_dsf @ axes
+    pivot_forza = np.asarray(place.forza(panel.pivot), dtype=np.float64)
+    disp_forza = axes @ np.asarray(disp, dtype=np.float64)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot_forza
+    mat[:3, 3] = pivot_forza + disp_forza - rot_forza @ pivot_forza
+    return mat
+
+
+def visible_triangles_animated(
+    sections: list[carbin.Section],
+    eyes: list[tuple],
+    resolution: int,
+    animated: dict[str, tuple[np.ndarray, ...]],
+) -> dict[tuple[int, int], set[int]]:
+    """Union of `visible_triangles` across all pose frames in `animated`
+    (section name -> tuple of equal-length 4x4 Forza-space pose matrices)."""
+    if not animated:
+        return visible_triangles(sections, eyes, resolution)
+    n_frames = len(next(iter(animated.values())))
+    kept: dict[tuple[int, int], set[int]] = {}
+    for frame in range(n_frames):
+        posed = [transform_section_lod0(s, animated[s.name][frame]) if s.name in animated else s for s in sections]
+        vis = visible_triangles(posed, eyes, resolution)
+        for key, tris in vis.items():
+            if key in kept:
+                kept[key].update(tris)
+            else:
+                kept[key] = set(tris)
+    return kept

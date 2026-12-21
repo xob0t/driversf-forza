@@ -12,6 +12,7 @@ from dsfforza.convert.cockpit.geometry import (
     GAUGE_UNITS,
     STEERING_MARKER_ROLE,
     CockpitFit,
+    PopupPanel,
     Wheel,
     _add,
     _dot,
@@ -331,6 +332,34 @@ def grip_params(steering: dict) -> dict[int, float]:
     return {GRIP_RADIUS_PARAM: float(steering["radius"]), GRIP_ALONG_PARAM: _dot(shift, axis)}
 
 
+def popup_panels(upvh_data: bytes) -> tuple[PopupPanel, ...]:
+    """Read every type-1 UPVH panel bound to a POPUP_HEADLAMP (0x4C48) animation track.
+
+    Confirmed-static (Driver.exe 1.04 0x008A5C90 -> 0x008A5220 -> 0x008AA570 and
+    0x008A8A50 -> 0x008A8180): kind 1 (mask 0x40) uploads the exact same 32
+    g_PanelTransforms (0x00F400F4) as kind 0 and kind 2, so skinning kind-1 pop-up
+    vertices to these (slot, model) bindings animates them live with mod_popup_lamps.
+    """
+    from dsfforza.formats import panel_animation, upvh
+
+    h = upvh.parse(upvh_data)
+    if not h.counts["anim_descriptors"]:
+        return ()
+    anim = panel_animation.read(upvh_data)
+    hinges = h.table("hinges")
+    out: list[PopupPanel] = []
+    for r in h.records:
+        if r.type != 1 or r.slot <= 0 or r.model < 0 or not 0 <= r.hinge < len(hinges):
+            continue
+        bound = anim.bindings.get(r.index, ())
+        track = next((anim.tracks[i] for i in bound if anim.tracks[i].kind == panel_animation.POPUP_HEADLAMP), None)
+        if track is None or not track.translation:
+            continue
+        pivot = struct.unpack_from("<3f", hinges[r.hinge])
+        out.append(PopupPanel(r.slot, r.model, pivot, track))
+    return tuple(out)
+
+
 def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) -> tuple[bytes, dict]:
     """Move the steering hinge and marker, the gauges and the mirrors to the
     Forza cockpit (all in DSF model space through `place`). The hinge and
@@ -432,6 +461,12 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         if side in cf.mirrors:
             struct.pack_into("<3f", data, at, *place.point(cf.mirrors[side]))
             report.setdefault("mirrors", {})[side] = [round(c, 4) for c in place.point(cf.mirrors[side])]
+    popups = popup_panels(upvh_data)
+    cf.popup_panels = popups
+    if popups:
+        report["popup_lamps"] = [
+            {"slot": p.slot, "model": p.model, "pivot": [round(c, 4) for c in p.pivot]} for p in popups
+        ]
     return bytes(data), report
 
 
