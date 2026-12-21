@@ -673,6 +673,104 @@ mip relative to #797. This can soften stripes and badges. No additional
 nodamage mip is lost on the other eleven. Further work on atlas storage
 and independent chart packing is tracked under #315.
 
+#### Atlas packing, triangle-level coarse splits, and mip recovery (#315)
+
+Confirmed-static across all 721 cached unique stock cars (FH1 first, 0 errors)
+and confirmed-runtime in paired headless VM runs (`vm1-20261221-153803` before
+vs `vm1-20261221-154141` after, stock 2.5 MiB archives, `-ProbeIds '1,2,3,4'
+-Views 'front,left'`).
+
+After #805 raised the default vehicle read buffer to 4 MiB (v4 CHNK), default
+`--vehicle-buffer` builds already keep `mips_skipped = None` and 1:1 Forza
+engine-bay chart density on all five `#315` target cars (`FOR_GT_05`,
+`POR_CarreraGT_03`, `LAM_Murcielago_05`, `PAG_ZondaR_10`, `LAM_Gallardo_05`),
+and zero engine/trim pictures remain in `dsf_materials.Texturing` across the
+721-car roster. Five geometry- and container-derived defects still wasted
+392.04 MB of kind-0 texture bytes across the roster and caused `nodamage` mip
+loss and dropped calipers under the stock 2.5 MiB (`0x280000`) read limit:
+
+1. **Exact triangle bilinear support in `decals.paint_mask`:** The summed-area
+   AABB check admitted `42,819` pure-paint `body` triangles whose AABB touched
+   opaque artwork even though the triangle itself never did (e.g., 268 of 375
+   `body` triangles on `POR_CarreraGT_03`, quadrupling `nodamage` from 174 KiB
+   to 696 KiB). After the AABB broad phase and an O(1) vertex/centroid
+   bilinear check, exact 2D separating-axis intersection against each opaque
+   texel's D3D9 bilinear support `[i - 0.5, i + 1.5] x [j - 0.5, j + 1.5]`
+   excludes only triangles guaranteed to sample alpha `0` everywhere.
+2. **Wrapped-box UV packing and axis splitting in `decals._layout`:**
+   Previously any UV outside `[0, 1]` caused `_layout` to fall back to the full
+   uncropped source atlas (e.g., `u = -0.0001` on `LAM_Murcielago_05` calipers
+   kept `caliper_lod0` at 5.57 MiB instead of 348 KiB, forcing calipers to drop
+   in stock mode). Under `D3DTADDRESS_WRAP`, shifting each triangle with span
+   `< 1.0` by its box midpoint's integer tile `floor(0.5 * (lo + hi))` is exact;
+   `_pack_slices` already copies wrapped texels (`% w, % h`) and BC3 alpha
+   blocks (`% (w // 4), % (h // 4)`). When a merged region exceeds a candidate
+   power-of-two dimension even though total area and every individual triangle
+   fit (e.g., `PON_GTOJudge_69`), `_split_to_fit` splits that region along the
+   overflowing axis at the median triangle box centre. Any route whose
+   per-triangle translation offsets vary records `route.regions` for the vertex
+   key (including `Binding.sub_uv_fn`).
+3. **Triangle-level `.coarse` splitting (`decals._share_detail`, `Route.coarse`,
+   `Binding.sub_tri_materials`):** Instead of sending an entire far-LOD
+   subsection onto a `.coarse` map because of a few wrapping or oversized
+   triangles, `_split_route_triangles` and `_absorb_candidates` route only the
+   outlier triangles (and any remaining triangles outside the near packed
+   rectangles) to `.coarse` via `Binding.sub_tri_materials`, keeping normal
+   triangles on the crisp near map without slicing carbin geometry (e.g.,
+   `PAG_ZondaR_10` `bumperFa/misc` drops from 247 to 29 `.coarse` triangles).
+4. **Serialized CHNK overhead gating (`decals._worth_splitting`):** Measured
+   from built VEHC kind-0 chunks, a full `FORZA_Decal_*` trim `MACO` costs
+   `_TRIM_MACO_BYTES = 9952` bytes and its `TEXC` header wrapper around `DXTC`
+   costs `_TEXC_OVERHEAD_BYTES = 80` bytes (`vehicle_spool.SECTOR = 0x1000`).
+   A `.coarse` split is emitted only when the combined layout cannot pack, the
+   split saves kind-0 bytes immediately, or shedding `.coarse` mips can free at
+   least one 4 KiB read sector after paying the container overhead.
+5. **Priority-ordered mip restoration (`decals._restore_mips`):** Matching the
+   shedding order in `decals.fit`, spare space after the serialized size check
+   restores primary near artwork (`nodamage`, `trim_*`) before secondary
+   `.coarse` and `trims.SHARED.values()` (`bumper_frame.xds`,
+   `undercarriage.xds`) textures.
+
+**721-car paired roster survey (0 errors; 0 `nodamage` or `caliper` regressions, 573 cars smaller overall):**
+
+| Metric | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| `nodamage` bytes (449 smaller, 0 bigger) | 482.58 MB | 206.21 MB | -276.37 MB |
+| `nodamage` selected `body` triangles | 387,961 | 345,142 | -42,819 |
+| `trims.RGB` `.coarse` maps | 474 | 312 | -162 |
+| `trims.RGB` `.coarse` triangles (`534` tri-split subs) | 154,651 | 13,538 | -91.2% |
+| `trims.RGB` uncropped near maps | 56 | 7 | -49 |
+| `trims.RGB` texture + MACO bytes | 189.05 MB | 143.13 MB | -45.92 MB |
+| `calipers` bytes (53 smaller, 0 bigger) | 292.89 MB | 223.15 MB | -69.74 MB |
+| **Total kind-0 decal/trim/caliper bytes** | **964.52 MB** | **572.48 MB** | **-392.04 MB (-40.6%)** |
+
+**Six-car paired verification (`FOR_GT_05`, `POR_CarreraGT_03`,
+`LAM_Murcielago_05`, `PAG_ZondaR_10`, `LAM_Gallardo_05`, `NIS_370Z_10`):**
+
+- **Default (`--vehicle-buffer`, 32 MiB / 2K):** All 6 cars keep `mips_skipped
+  = None` and 1:1 Forza engine chart density (`engine_charts.py`: Ford GT 121.7,
+  Murciélago 95.3/102.5, Gallardo 150.4/151.1, Zonda R wing 155.0 & exhaust
+  134.6). Kind-0 VEHC shrinks on all 6: `FOR_GT_05` `-24 KiB`, `POR_CarreraGT_03`
+  `-528 KiB` (`nodamage` 696->174 KiB), `LAM_Murcielago_05` `-5,292 KiB`
+  (`caliper_lod0` 5,571->348 KiB, `nodamage` 348->174 KiB), `PAG_ZondaR_10`
+  `-4 KiB` (`coarse_tris` 641->37), `LAM_Gallardo_05` `-200 KiB`, `NIS_370Z_10`
+  `-176 KiB`. `render_compare diff` (`out/rc/atlas-315`) has 0 new flags,
+  identical scores on all 6 (`FOR_GT_05` and `LAM_Murcielago_05` render
+  pixel-identical; other 4 show `dE 0.1-0.9` on 2-4% of badge pixels from
+  repacked UV rounding, with `POR_CarreraGT_03` badge structure `0.921 -> 0.935`).
+- **Stock (`--mdxn-limit 0x2C0000`, 2.5 MiB / 512):** `POR_CarreraGT_03`
+  recovers its lost `nodamage` mip (`mips_skipped: {'nodamage': 1} -> None`,
+  front badge structure `0.844 -> 0.935`, `dE 7.5/8.7`); `LAM_Murcielago_05`
+  regains all 4 brake calipers (`brake_calipers: [] -> ['LF','LR','RF','RR']`,
+  `bumper_frame.xds` mip `1 -> 0`); `NIS_370Z_10` recovers `undercarriage.xds`
+  (`mips_skipped: None`); `LAM_Gallardo_05` recovers `bumper_frame.xds`;
+  `FOR_GT_05` recovers `trim_misc.coarse` and improves front badge/stripe
+  structure `0.750 -> 0.776` (`nodamage` still skips 2 mips in stock 2.5 MiB
+  mode because 11 LOD-1 `body/matte_colors` artist seam-jump triangles spanning
+  790x882 texels keep `trim_matte_colors` at 1024x1024; default 32 MiB mode
+  skips 0 mips). `render_compare diff` (`out/rc/atlas-315-stock`) reports 0 new
+  flags.
+
 ## Flat black grilles
 
 Confirmed-static and confirmed-runtime (#58, #91). Textured dark trims such as grille slats and

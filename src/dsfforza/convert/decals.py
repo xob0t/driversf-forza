@@ -11,8 +11,14 @@ from dsfforza.convert import decal_shaders as fx
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import lamp_shaders as ls
 from dsfforza.convert import trims
-from dsfforza.formats import carbin, dds, xds
+from dsfforza.formats import carbin, dds, vehicle_spool, xds
 from dsfforza.formats.chnk import child, leaf_bytes
+
+# Exact kind-0 serialized CHNK container overhead for split trim maps (measured
+# from built VEHC chunks: full FORZA_Decal_* trim MACO = 9,952 B; TEXC container
+# headers around DXTC = 80 B; research/forza-materials.md).
+_TRIM_MACO_BYTES = 9952
+_TEXC_OVERHEAD_BYTES = 80
 
 BODY = frozenset({"body", "body_2", "body_3"})
 TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
@@ -76,15 +82,68 @@ def source_uv(section, sub):
     return uv * (xs, ys) + (xo, yo)
 
 
-def paint_mask(uv, summed):
-    """Conservative bilinear support. Only boxes proven entirely alpha zero
-    can use the shared DSF paint block. Never threshold fractional paint."""
+def _tri_intersects_boxes(tri: np.ndarray, x0: np.ndarray, y0: np.ndarray, x1: np.ndarray, y1: np.ndarray) -> bool:
+    """Exact 2D SAT: whether triangle `tri` (3, 2) intersects any box [x0, x1] x [y0, y1]."""
+    tx0, ty0 = float(tri[:, 0].min()), float(tri[:, 1].min())
+    tx1, ty1 = float(tri[:, 0].max()), float(tri[:, 1].max())
+    hit = (x1 >= tx0) & (x0 <= tx1) & (y1 >= ty0) & (y0 <= ty1)
+    if not hit.any():
+        return False
+    for i in range(3):
+        v0, v1 = tri[i], tri[(i + 1) % 3]
+        nx, ny = float(-(v1[1] - v0[1])), float(v1[0] - v0[0])
+        if nx == 0.0 and ny == 0.0:
+            continue
+        p = tri[:, 0] * nx + tri[:, 1] * ny
+        tmin, tmax = float(p.min()), float(p.max())
+        bx_min = (x0 if nx >= 0 else x1) * nx + (y0 if ny >= 0 else y1) * ny
+        bx_max = (x1 if nx >= 0 else x0) * nx + (y1 if ny >= 0 else y0) * ny
+        hit &= (bx_max >= tmin) & (bx_min <= tmax)
+        if not hit.any():
+            return False
+    return True
+
+
+def _bilinear_quick_hit(pts: np.ndarray, alpha_pos: np.ndarray, w: int, h: int) -> np.ndarray:
+    """Fast O(1) bilinear 2x2 footprint check at each triangle's 3 vertices and centroid."""
+    probes = np.concatenate((pts, pts.mean(axis=1, keepdims=True)), axis=1)
+    px0 = np.clip(np.floor(probes[:, :, 0] - 0.5).astype(np.int64), 0, w - 1)
+    py0 = np.clip(np.floor(probes[:, :, 1] - 0.5).astype(np.int64), 0, h - 1)
+    px1 = np.clip(px0 + 1, 0, w - 1)
+    py1 = np.clip(py0 + 1, 0, h - 1)
+    return (alpha_pos[py0, px0] | alpha_pos[py0, px1] | alpha_pos[py1, px0] | alpha_pos[py1, px1]).any(axis=1)
+
+
+def paint_mask(uv, summed, alpha_pos=None):
+    """Exact conservative bilinear support of each UV triangle. Only triangles
+    proven entirely alpha zero across their D3D9 bilinear footprint can use the
+    shared DSF paint block. Never threshold fractional paint."""
     h, w = np.subtract(summed.shape, 1)
     lo = np.floor(uv.min(1) * (w, h) - 0.5).astype(np.int64)
     hi = np.floor(uv.max(1) * (w, h) - 0.5).astype(np.int64) + 2
     x, y = np.clip(lo, 0, (w, h)).T
     X, Y = np.clip(hi, 0, (w, h)).T
-    return ((summed[Y, X] - summed[y, X] - summed[Y, x] + summed[y, x]) > 0) | (lo < 0).any(1) | (hi > (w, h)).any(1)
+    oob = (lo < 0).any(1) | (hi > (w, h)).any(1)
+    broad = ((summed[Y, X] - summed[y, X] - summed[Y, x] + summed[y, x]) > 0) | oob
+    check = np.flatnonzero(broad & ~oob)
+    if not len(check):
+        return broad
+    if alpha_pos is None:
+        alpha_pos = (summed[1:, 1:] - summed[:-1, 1:] - summed[1:, :-1] + summed[:-1, :-1]) > 0
+    out = broad.copy()
+    pts = uv[check] * (w, h)
+    quick = _bilinear_quick_hit(pts, alpha_pos, w, h)
+    for idx_pos in np.flatnonzero(~quick):
+        k = int(check[idx_pos])
+        x0_i, y0_i, x1_i, y1_i = int(x[k]), int(y[k]), int(X[k]), int(Y[k])
+        ys, xs = np.nonzero(alpha_pos[y0_i:y1_i, x0_i:x1_i])
+        if not len(xs):
+            out[k] = False
+            continue
+        cx = xs.astype(np.float64) + (x0_i + 0.5)
+        cy = ys.astype(np.float64) + (y0_i + 0.5)
+        out[k] = _tri_intersects_boxes(pts[idx_pos], cx - 1.0, cy - 1.0, cx + 1.0, cy + 1.0)
+    return out
 
 
 @dataclass
@@ -95,6 +154,7 @@ class Route:
     origin: tuple | None = None
     lod: int = 0
     regions: np.ndarray | None = None
+    coarse: np.ndarray | None = None  # bool mask over len(uv) routed to `name + ".coarse"`
 
 
 @dataclass
@@ -110,33 +170,153 @@ class Plan:
         Wheel LOD selection is independent of body LODs, so leave the old
         decal and wheel routes alone.
         """
-        active = {r.name for r in self.routes.values() if r.lod in lods}
+        active = set()
+        for r in self.routes.values():
+            if r.lod not in lods:
+                continue
+            if r.coarse is None or not r.coarse.all():
+                active.add(r.name)
+            if r.coarse is not None and r.coarse.any():
+                active.add(r.name + ".coarse")
         materials = [
             (i, name, family, spec)
             for i, (name, (family, spec)) in enumerate(self.materials.items())
             if name in active or not isinstance(spec, trims.Surface)
         ]
         names = {name for _, name, _, _ in materials}
-        return {k: r for k, r in self.routes.items() if r.name in names}, materials
+        routes = {
+            k: r
+            for k, r in self.routes.items()
+            if r.name in names or (r.coarse is not None and (r.name + ".coarse") in names)
+        }
+        return routes, materials
 
     def report(self):
         counts = dict.fromkeys(self.materials, 0)
         for r in self.routes.values():
-            counts[r.name] += int(r.selected.sum())
+            if r.coarse is not None:
+                counts[r.name] += int((r.selected & ~r.coarse).sum())
+                counts[r.name + ".coarse"] += int((r.selected & r.coarse).sum())
+            else:
+                counts[r.name] += int(r.selected.sum())
         return {"triangles": counts, "bytes": {k: len(v) for k, v in self.textures.items()}}
 
 
-def _layout(uv, w, h):
-    """Pack at 1:1 with block-aligned real borders. Use the original atlas
-    for wrapping UVs or when packing cannot reduce storage."""
+def _dds_sizes(w: int, h: int, *, opaque: bool) -> tuple[int, int]:
+    """(full DDS bytes, 1-mip minimum DDS bytes) matching dds.dds_file."""
+    div = 2 if opaque else 1
+    total = dds.DDS_HEADER_SIZE
+    last = 0
+    cw, ch = w, h
+    for n in range(dds.DEFAULT_MIPS):
+        last = cw * ch // div
+        total += last
+        if n + 1 < dds.DEFAULT_MIPS:
+            cw, ch = cw // 2, ch // 2
+            if cw < 4 or ch < 4:
+                break
+    return total, dds.DDS_HEADER_SIZE + last
+
+
+def _find_wrapped_regions(uv: np.ndarray, w: int, h: int):
+    """Shift each triangle by its box midpoint's integer tile (exact under
+    D3DTADDRESS_WRAP) and return (uv_shifted, boxes, rects, owners), or None if
+    any triangle spans a full period (>= 1 in U or V)."""
     from dsfforza.convert import dsf_materials as dm
 
-    if (uv < 0).any() or (uv > 1).any():
+    if (uv >= 0).all() and (uv <= 1).all():
+        uv_s = uv
+        u_px, v_px = uv_s[:, :, 0] * w, uv_s[:, :, 1] * h
+        boxes = np.stack(
+            (
+                np.maximum(0, np.floor(u_px.min(axis=1)).astype(np.int64) - 1),
+                np.maximum(0, np.floor(v_px.min(axis=1)).astype(np.int64) - 1),
+                np.minimum(w, np.ceil(u_px.max(axis=1)).astype(np.int64) + 1),
+                np.minimum(h, np.ceil(v_px.max(axis=1)).astype(np.int64) + 1),
+            ),
+            axis=1,
+        )
+        rects, owners = dm._find_regions_np_arr(boxes)
+        return uv_s, boxes, rects, owners
+    lo, hi = uv.min(axis=1), uv.max(axis=1)
+    if ((hi - lo) >= 1.0).any():
         return None
-    rects, owners = dm.find_regions(uv, (w, h))
-    boxes = np.asarray(rects)
-    origin = boxes[:, :2] // 4 * 4 - 4
-    sizes = (boxes[:, 2:] + 3) // 4 * 4 + 4 - origin
+    uv_s = uv - np.floor(0.5 * (lo + hi))[:, None, :]
+    u_px, v_px = uv_s[:, :, 0] * w, uv_s[:, :, 1] * h
+    if (uv_s >= 0).all() and (uv_s <= 1).all():
+        boxes = np.stack(
+            (
+                np.maximum(0, np.floor(u_px.min(axis=1)).astype(np.int64) - 1),
+                np.maximum(0, np.floor(v_px.min(axis=1)).astype(np.int64) - 1),
+                np.minimum(w, np.ceil(u_px.max(axis=1)).astype(np.int64) + 1),
+                np.minimum(h, np.ceil(v_px.max(axis=1)).astype(np.int64) + 1),
+            ),
+            axis=1,
+        )
+    else:
+        boxes = np.stack(
+            (
+                np.floor(u_px.min(axis=1)).astype(np.int64) - 1,
+                np.floor(v_px.min(axis=1)).astype(np.int64) - 1,
+                np.ceil(u_px.max(axis=1)).astype(np.int64) + 1,
+                np.ceil(v_px.max(axis=1)).astype(np.int64) + 1,
+            ),
+            axis=1,
+        )
+    rects, owners = dm._find_regions_np_arr(boxes)
+    return uv_s, boxes, rects, owners
+
+
+def _padded_boxes(rects):
+    arr = np.asarray(rects)
+    origin = arr[:, :2] // 4 * 4 - 4
+    sizes = (arr[:, 2:] + 3) // 4 * 4 + 4 - origin
+    return origin, sizes
+
+
+def _split_to_fit(boxes: np.ndarray, rects: list, owners: np.ndarray, width: int, height: int):
+    """Split any region whose padded size exceeds (width, height) along its
+    overflowing axis at the median triangle box centre, if every single
+    triangle's own padded box fits within (width, height)."""
+    _, t_sizes = _padded_boxes(boxes)
+    if (t_sizes[:, 0] > width).any() or (t_sizes[:, 1] > height).any():
+        return None
+    new_rects = []
+    new_owners = np.empty_like(owners)
+    stack = [np.flatnonzero(owners == i) for i in range(len(rects) - 1, -1, -1)]
+    while stack:
+        ids = stack.pop()
+        b = boxes[ids]
+        r = (int(b[:, 0].min()), int(b[:, 1].min()), int(b[:, 2].max()), int(b[:, 3].max()))
+        ox, oy = r[0] // 4 * 4 - 4, r[1] // 4 * 4 - 4
+        dx, dy = (r[2] + 3) // 4 * 4 + 4 - ox, (r[3] + 3) // 4 * 4 + 4 - oy
+        if dx <= width and dy <= height:
+            new_owners[ids] = len(new_rects)
+            new_rects.append(r)
+            continue
+        if len(ids) < 2:
+            return None
+        axis = 0 if dx > width else 1
+        order = ids[np.argsort(b[:, axis] + b[:, axis + 2], kind="stable")]
+        mid = len(order) // 2
+        stack.append(order[mid:])
+        stack.append(order[:mid])
+    return new_rects, new_owners
+
+
+def _layout(uv, w, h):
+    """Pack at 1:1 with block-aligned real borders, shifting wrapped triangles
+    by whole tile periods under D3DTADDRESS_WRAP. Use the original atlas when a
+    triangle spans a full period or packing cannot reduce storage."""
+    from dsfforza.convert import dsf_materials as dm
+
+    if not len(uv):
+        return None
+    found = _find_wrapped_regions(uv, w, h)
+    if found is None:
+        return None
+    uv_s, boxes, rects, owners = found
+    origin, sizes = _padded_boxes(rects)
     dims = [
         (x, y)
         for x in (1 << n for n in range(2, w.bit_length()))
@@ -145,13 +325,23 @@ def _layout(uv, w, h):
     ]
     area = int((sizes[:, 0] * sizes[:, 1]).sum())
     for width, height in sorted(dims, key=lambda t: (t[0] * t[1], max(t))):
-        if width * height < area or (sizes > (width, height)).any():
+        if width * height < area:
             continue
-        pos = dm.skyline_pack(sizes.tolist(), width, height)
+        if (sizes > (width, height)).any():
+            split = _split_to_fit(boxes, rects, owners, width, height)
+            if split is None:
+                continue
+            r_use, own_use = split
+            orig_use, sz_use = _padded_boxes(r_use)
+            if int((sz_use[:, 0] * sz_use[:, 1]).sum()) > width * height:
+                continue
+        else:
+            orig_use, sz_use, own_use = origin, sizes, owners
+        pos = dm.skyline_pack(sz_use.tolist(), width, height)
         if pos is not None:
-            offsets = (np.asarray(pos) - origin)[owners]
-            mapped = (uv * (w, h) + offsets[:, None, :]) / (width, height)
-            return width, height, mapped, list(zip(origin, sizes, pos))
+            offsets = (np.asarray(pos) - orig_use)[own_use]
+            mapped = (uv_s * (w, h) + offsets[:, None, :]) / (width, height)
+            return width, height, mapped, list(zip(orig_use, sz_use, pos))
     return None
 
 
@@ -180,7 +370,28 @@ def _untiled(path) -> tuple[bytes, int, int, bytes]:
     return val
 
 
-def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
+def _apply_layout(slices, uv, w: int, h: int, layout):
+    """Rewrite each slice's UVs into the packed atlas and record per-triangle vertex-key offsets."""
+    width, height, mapped, rects = layout
+    start = 0
+    for r, mask in slices:
+        count = int(mask.sum())
+        end = start + count
+        if count:
+            # XY-cut and wrapped tile shifts can give two triangles sharing
+            # one vertex different translations. Include the translation in
+            # the vertex key whenever it varies (and always for RGB trims).
+            offsets = np.rint(mapped[start:end, 0] * (width, height) - uv[start:end, 0] * (w, h)).astype(np.int32)
+            if r.name.split(".")[0] in trims.RGB or (offsets != offsets[0]).any():
+                if r.regions is None:
+                    r.regions = np.zeros((len(r.uv), 2), dtype=np.int32)
+                r.regions[mask] = offsets
+            r.uv[mask] = mapped[start:end]
+        start = end
+    return width, height, rects
+
+
+def _pack_slices(path, image, slices, *, repeat=False, layout=None, opaque=False):
     """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
     cache_key = None
     if repeat and layout is None:
@@ -193,7 +404,7 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
             return _REPEAT_PACK_CACHE[cache_key]
     h, w = image.shape[:2]
     uv = (
-        np.concatenate([r.uv[r.selected] for r in routes])
+        np.concatenate([r.uv[mask] for r, mask in slices])
         if (not repeat and layout is None) or layout is not None
         else None
     )
@@ -212,17 +423,7 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
     if layout is None:
         width, height, rects = w, h, [((0, 0), (w, h), (0, 0))]
     else:
-        width, height, mapped, rects = layout
-        start = 0
-        for r in routes:
-            end = start + int(r.selected.sum())
-            if r.name.split(".")[0] in trims.RGB:
-                # XY-cut may give two triangles sharing one vertex different
-                # translations. Include the translation in the vertex key.
-                offsets = mapped[start:end, 0] * (width, height) - uv[start:end, 0] * (w, h)
-                r.regions = np.rint(offsets).astype(np.int32)
-            r.uv[r.selected] = mapped[start:end]
-            start = end
+        width, height, rects = _apply_layout(slices, uv, w, h, layout)
     rgba = np.zeros((height, width, 4), np.uint8)
     blocks, sw, sh, fmt = _untiled(path)
     src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" and (sw, sh) == (w, h) else None
@@ -246,6 +447,11 @@ def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
         while len(_REPEAT_PACK_CACHE) > _REPEAT_PACK_KEEP:
             del _REPEAT_PACK_CACHE[next(iter(_REPEAT_PACK_CACHE))]
     return out_bytes
+
+
+def pack(path, image, routes, *, repeat=False, layout=None, opaque=False):
+    """PWL to DSF sRGB, preserving the original BC3 alpha block bits at mip zero."""
+    return _pack_slices(path, image, [(r, r.selected) for r in routes], repeat=repeat, layout=layout, opaque=opaque)
 
 
 def prepare_body(car, lods, *, for_plates=False):
@@ -293,13 +499,91 @@ def _eligible(section, sub, tech, native):
     return len(carbin.sub_tri_array(sub)) > 0
 
 
-def _share_detail(near, far, detail, w, h):
-    """Reuse the nearest chart at later LODs whenever its area suffices.
+def _inside_rects(uv: np.ndarray, rects: list, w: int, h: int) -> np.ndarray:
+    """Boolean mask of triangles whose tile-shifted UVs lie inside any packed rect's core."""
+    lo, hi = uv.min(axis=1), uv.max(axis=1)
+    if ((hi - lo) >= 1.0).any():
+        ok_span = ~((hi - lo) >= 1.0).any(axis=1)
+    else:
+        ok_span = np.ones(len(uv), dtype=bool)
+    uv_s = uv - np.floor(0.5 * (lo + hi))[:, None, :]
+    u_px, v_px = uv_s[:, :, 0] * w, uv_s[:, :, 1] * h
+    u_lo, u_hi = u_px.min(axis=1), u_px.max(axis=1)
+    v_lo, v_hi = v_px.min(axis=1), v_px.max(axis=1)
+    hit = np.zeros(len(uv), dtype=bool)
+    for orig, sz, _ in rects:
+        x0, y0 = int(orig[0]) + 4, int(orig[1]) + 4
+        x1, y1 = int(orig[0] + sz[0]) - 4, int(orig[1] + sz[1]) - 4
+        hit |= ok_span & (u_lo >= x0) & (u_hi <= x1) & (v_lo >= y0) & (v_hi <= y1)
+    return hit
 
-    A wrapping or oversized triangle cannot be translated into the cropped
-    map. Keep the entire subsection containing it on the coarse material,
-    without penalizing other panels in the same LOD.
-    """
+
+def _split_route_triangles(r: Route, w: int, h: int, area: int):
+    """Split `r`'s selected triangles into (packable_mask, outlier_mask) at triangle level."""
+    sel = r.selected
+    u = r.uv[sel]
+    span = np.ptp(u, axis=1)
+    ext = span * (w, h)
+    bad = (span >= 1.0).any(axis=1) | ((ext[:, 0] * ext[:, 1]) > area)
+    if bad.all():
+        return None, sel.copy()
+    if not bad.any():
+        return sel.copy(), None
+    idx = np.flatnonzero(sel)
+    good_m = np.zeros(len(r.uv), dtype=bool)
+    bad_m = np.zeros(len(r.uv), dtype=bool)
+    good_m[idx[~bad]] = True
+    bad_m[idx[bad]] = True
+    return good_m, bad_m
+
+
+def _merge_slices(slices: list[tuple[Route, np.ndarray]]) -> list[tuple[Route, np.ndarray]]:
+    """Combine multiple masks for the same Route preserving first-seen order."""
+    merged: dict[int, tuple[Route, np.ndarray]] = {}
+    for r, mask in slices:
+        key = id(r)
+        if key in merged:
+            merged[key] = (r, merged[key][1] | mask)
+        else:
+            merged[key] = (r, mask.copy())
+    return list(merged.values())
+
+
+def _absorb_candidates(near, candidates, detail, w, h, area):
+    """Absorb candidate (Route, mask) slices into `near` when `detail`'s area suffices."""
+    near_uv = np.concatenate([r.uv[m] for r, m in near + candidates])
+    layout = _layout(near_uv, w, h)
+    if layout and layout[0] * layout[1] <= area:
+        near.extend(candidates)
+        return layout, []
+    rejected = []
+    for r, mask in candidates:
+        trial = _layout(np.concatenate([x.uv[xm] for x, xm in near] + [r.uv[mask]]), w, h)
+        if trial and trial[0] * trial[1] <= area:
+            near.append((r, mask))
+            detail = trial
+            continue
+        in_rect = _inside_rects(r.uv[mask], detail[3], w, h)
+        if in_rect.any():
+            idx = np.flatnonzero(mask)
+            in_m = np.zeros(len(r.uv), dtype=bool)
+            out_m = np.zeros(len(r.uv), dtype=bool)
+            in_m[idx[in_rect]] = True
+            out_m[idx[~in_rect]] = True
+            trial2 = _layout(np.concatenate([x.uv[xm] for x, xm in near] + [r.uv[in_m]]), w, h)
+            if trial2 and trial2[0] * trial2[1] <= area:
+                near.append((r, in_m))
+                detail = trial2
+                if out_m.any():
+                    rejected.append((r, out_m))
+                continue
+        rejected.append((r, mask))
+    return detail, rejected
+
+
+def _share_detail(near, far, detail, w, h):
+    """Reuse the nearest chart at later LODs whenever its area suffices,
+    separating wrapping or oversized outliers at the triangle level."""
     area = detail[0] * detail[1]
     remaining = []
     for lod in sorted({r.lod for r in far}):
@@ -307,36 +591,54 @@ def _share_detail(near, far, detail, w, h):
         for r in far:
             if r.lod != lod:
                 continue
-            extent = np.ptp(r.uv, axis=1) * (w, h)
-            if r.uv.min() < 0 or r.uv.max() > 1 or (extent.prod(axis=1) > area).any():
-                remaining.append(r)
-            else:
-                candidates.append(r)
+            good_m, bad_m = _split_route_triangles(r, w, h, area)
+            if bad_m is not None:
+                remaining.append((r, bad_m))
+            if good_m is not None:
+                candidates.append((r, good_m))
         if candidates:
-            layout = _layout(np.concatenate([r.uv for r in near + candidates]), w, h)
-            if layout and layout[0] * layout[1] <= area:
-                near.extend(candidates)
-                detail = layout
-            else:
-                remaining.extend(candidates)
-    return detail, remaining
+            detail, rejected = _absorb_candidates(near, candidates, detail, w, h, area)
+            remaining.extend(rejected)
+    return detail, _merge_slices(remaining)
 
 
-def _trim_maps(group, w, h):
+def _worth_splitting(layout, detail, coarse_layout, w, h, *, opaque: bool, near_in_full: bool) -> bool:
+    """Only emit a separate .coarse map when it saves serialized kind-0 bytes
+    immediately, isolates an unpackable combined layout, or frees at least one
+    VEHC read sector under mip shedding after accounting for MACO/TEXC overhead."""
+    if layout is None:
+        return True
+    b_comb, _ = _dds_sizes(layout[0], layout[1], opaque=opaque)
+    b_near, _ = _dds_sizes(detail[0], detail[1], opaque=opaque)
+    cw, ch = (coarse_layout[0], coarse_layout[1]) if coarse_layout is not None else (w, h)
+    b_coarse, b_coarse_min = _dds_sizes(cw, ch, opaque=opaque)
+    overhead = (_TRIM_MACO_BYTES + _TEXC_OVERHEAD_BYTES) if near_in_full else _TEXC_OVERHEAD_BYTES
+    if b_near + b_coarse + overhead < b_comb:
+        return True
+    return b_comb - (b_near + b_coarse_min + overhead) >= vehicle_spool.SECTOR
+
+
+def _trim_maps(group, w, h, *, opaque: bool = True):
     """Keep lower LOD outliers from expanding the nearest LOD's source footprint."""
-    layout = _layout(np.concatenate([r.uv for r in group]), w, h)
+    all_slices = [(r, r.selected) for r in group]
+    layout = _layout(np.concatenate([r.uv[m] for r, m in all_slices]), w, h)
     first = min(r.lod for r in group)
-    near = [r for r in group if r.lod == first]
+    near = [(r, r.selected.copy()) for r in group if r.lod == first]
     if len(near) != len(group):
-        detail = _layout(np.concatenate([r.uv for r in near]), w, h)
+        detail = _layout(np.concatenate([r.uv[m] for r, m in near]), w, h)
         if detail and (not layout or detail[0] * detail[1] < layout[0] * layout[1]):
             far = [r for r in group if r.lod != first]
-            detail, far = _share_detail(near, far, detail, w, h)
-            yield "", near, detail
-            if far:
-                yield ".coarse", far, _layout(np.concatenate([r.uv for r in far]), w, h)
-            return
-    yield "", group, layout
+            detail, coarse = _share_detail(near, far, detail, w, h)
+            if not coarse:
+                yield "", near, detail
+                return
+            coarse_layout = _layout(np.concatenate([r.uv[m] for r, m in coarse]), w, h)
+            near_in_full = any(r.lod != first for r, _ in near)
+            if _worth_splitting(layout, detail, coarse_layout, w, h, opaque=opaque, near_in_full=near_in_full):
+                yield "", near, detail
+                yield ".coarse", coarse, coarse_layout
+                return
+    yield "", all_slices, layout
 
 
 def _pack_body(result, folder, image, routes):
@@ -348,27 +650,36 @@ def _pack_body(result, folder, image, routes):
     """
     path = fm.texture_path(folder, fm.NODAMAGE)
     h, w = image.shape[:2]
-    shared = []
-    groups = {}
+    shared: list[tuple[Route, np.ndarray]] = []
+    groups: dict[str, list[Route]] = {}
     for r in routes:
         if r.name in trims.RGB:
             groups.setdefault(r.name, []).append(r)
         else:
-            shared.append(r)
+            shared.append((r, r.selected))
     for name, group in groups.items():
-        for suffix, parts, layout in _trim_maps(group, w, h):
+        opaque = name != "frame"
+        maps = list(_trim_maps(group, w, h, opaque=opaque))
+        near_ids = {id(r) for suffix, parts, _ in maps if not suffix for r, _ in parts}
+        for suffix, parts, layout in maps:
             key = name + suffix
-            for r in parts:
-                r.name = key
+            for r, mask in parts:
+                if suffix:
+                    if id(r) in near_ids:
+                        r.coarse = mask
+                    else:
+                        r.name = key
+                else:
+                    r.name = key
             family = "trim_" + key
             if layout is None and name == "frame":
                 shared.extend(parts)
                 family = fm.NODAMAGE
             else:
-                result.textures[family] = pack(path, image, parts, layout=layout, opaque=name != "frame")
+                result.textures[family] = _pack_slices(path, image, parts, layout=layout, opaque=opaque)
             result.materials[key] = (family, result.materials[name][1])
     if shared:
-        result.textures[fm.NODAMAGE] = pack(path, image, shared)
+        result.textures[fm.NODAMAGE] = _pack_slices(path, image, shared)
 
 
 def _pack_family(result, folder, family, groups, image, routes):
@@ -400,7 +711,7 @@ def plan(folder, sections, lods, wheels, *, encode=True):
         (fm.WHEEL, *wheels, WHEEL, fm.wheel_shader_settings(folder)),
     ):
         routes = []
-        summed = image = None
+        alpha_pos = summed = image = None
         for section in parts:
             for sub in section.subsections:
                 tech = sub.material.lower()
@@ -419,12 +730,9 @@ def plan(folder, sections, lods, wheels, *, encode=True):
                 # Shared DSF paint can replace it only for the identity scale.
                 if tech in BODY and settings.get(tech, {}).get("PaintScale", 1.0) == 1:
                     if summed is None:
-                        summed = (
-                            np.pad(image[:, :, 3] > 0, ((1, 0), (1, 0)))
-                            .cumsum(0, dtype=np.int32)
-                            .cumsum(1, dtype=np.int32)
-                        )
-                    chosen = paint_mask(uv, summed)
+                        alpha_pos = image[:, :, 3] > 0
+                        summed = np.pad(alpha_pos, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+                    chosen = paint_mask(uv, summed, alpha_pos)
                     if not chosen.any():
                         continue
                 else:
@@ -616,10 +924,14 @@ def _next_mip(blob):
     return dds.dds_header(w // 2, h // 2, levels - 1, blob, fourcc=fourcc) + blob[128 + size :]
 
 
+def _is_secondary(name: str) -> bool:
+    return name.endswith(".coarse") or name in trims.SHARED.values()
+
+
 def _restore_mips(textures, stacks, overflow):
     candidates = {name for name, stack in stacks.items() if stack}
     while candidates:
-        name = min(candidates, key=lambda n: (len(stacks[n][-1]), n))
+        name = min(candidates, key=lambda n: (_is_secondary(n), len(stacks[n][-1]), n))
         tex = textures[name]
         previous, tex.payload = tex.payload, stacks[name][-1]
         if overflow():

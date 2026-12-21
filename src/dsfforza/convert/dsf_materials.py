@@ -3944,33 +3944,38 @@ class Binding:
     _lod1: bool = False
     decals: dict = field(default_factory=dict)
 
+    @staticmethod
+    def _split_tri_mask(mask: np.ndarray, ks, true_uid: bytes, false_uid: bytes) -> dict[bytes, object]:
+        if ks is None:
+            if not len(mask):
+                return {}
+            t_ks, f_ks, first_true = np.flatnonzero(mask), np.flatnonzero(~mask), bool(mask[0])
+        else:
+            k_arr = np.asarray(ks, dtype=np.int64)
+            if not len(k_arr):
+                return {}
+            sel = mask[k_arr]
+            t_ks, f_ks, first_true = k_arr[sel], k_arr[~sel], bool(sel[0])
+        order = ((true_uid, t_ks), (false_uid, f_ks)) if first_true else ((false_uid, f_ks), (true_uid, t_ks))
+        return {uid: arr for uid, arr in order if len(arr)}
+
     def sub_tri_materials(self, section, sub, material: bytes, lamps, ks=None) -> dict[bytes, object] | None:
         """Per-triangle material routing for the rare subsections whose triangles map to >1
-        material UID without slicing geometry: (a) dual-end `lights_glass` covers (3 cars) and
-        (b) backing/glass subsections whose triangles span >1 DSF `(b3, b2)` `BackingSpec`."""
+        material UID without slicing geometry: (a) triangle-split trim/decal routes,
+        (b) dual-end `lights_glass` covers (3 cars) and (c) backing/glass subsections whose
+        triangles span >1 DSF `(b3, b2)` `BackingSpec`."""
         sid = id(sub)
         route = self.decals.get(sid)
+        if route is not None and route.coarse is not None and route.coarse.any() and not route.coarse.all():
+            from dsfforza.convert.decals import PREFIX
+
+            coarse_uid = self.installed.materials[PREFIX + route.name + ".coarse"]
+            return self._split_tri_mask(route.coarse, ks, coarse_uid, material)
         if route is not None and not route.selected.all():
             from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1
 
             paint = PAINT_LOD1 if self._lod1 else PAINT
-            if ks is None:
-                sel = route.selected
-                if not len(sel):
-                    return {}
-                m_ks = np.flatnonzero(sel)
-                p_ks = np.flatnonzero(~sel)
-                first_is_mat = bool(sel[0])
-            else:
-                k_arr = np.asarray(ks, dtype=np.int64)
-                if not len(k_arr):
-                    return {}
-                mask = route.selected[k_arr]
-                m_ks = k_arr[mask]
-                p_ks = k_arr[~mask]
-                first_is_mat = bool(mask[0])
-            order = ((material, m_ks), (paint, p_ks)) if first_is_mat else ((paint, p_ks), (material, m_ks))
-            return {uid: arr for uid, arr in order if len(arr)}
+            return self._split_tri_mask(route.selected, ks, material, paint)
         dual = self.texturing.optics_cov_dual_end.get(sid)
         if dual is not None:
             f_uid = self.installed.materials.get(f"{OPTICS_COV_TEX_PREFIX}{dual[0]}")
@@ -4008,7 +4013,8 @@ class Binding:
         if route := self.decals.get(id(sub)):
             from dsfforza.convert.decals import PREFIX
 
-            return self.installed.materials[PREFIX + route.name]
+            name = route.name + ".coarse" if route.coarse is not None and route.coarse.all() else route.name
+            return self.installed.materials[PREFIX + name]
         kind = self.texturing.material(section, sub)
         if kind in self.installed.materials:
             return self.installed.materials[kind]
@@ -4024,6 +4030,8 @@ class Binding:
 
     def sub_uv_fn(self, section, sub):
         if route := self.decals.get(id(sub)):
+            if route.regions is not None:
+                return lambda k, _raw: (route.uv[k].tolist(), tuple(route.regions[k].tolist()))
             return lambda k, _raw: (route.uv[k].tolist(), "decal")
         return self.texturing.sub_uv_fn(section, sub)
 
