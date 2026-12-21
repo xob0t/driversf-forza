@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "deflate.h"
 #include "font_virtual.h"
 #include "game_addrs.h"
 #include "gui_virtual.h"
@@ -327,8 +328,14 @@ struct Pkg {
     uint16_t id;
     bool listed;      // its SSLP records are in (no ID clash, NONR fits)
     bool ids_logged;  // pkg_set_ids has logged this package's fields once
-    Entry e[3];       // offsets relative to the package file
+    bool compressed;  // DSFZ v1 container with raw-DEFLATE VEHC payloads
+    Entry e[3];       // offsets relative to the package file (plain) or original CHNK (DSFZ)
     uint32_t nonr[3];  // NONR size of each VEHC (the slot's buffer must hold it)
+    uint32_t stored_offset[3];
+    uint32_t stored_size[3];
+    uint32_t unpacked_size[3];
+    uint32_t name_offset[3];
+    uint32_t crc32[3];
     uint8_t vsct[3][28];
     char path[MAX_PATH];
 };
@@ -422,6 +429,33 @@ const uint32_t kFNTD = 0x44544E46;
 constexpr uint32_t kStockRead = 0x280000;  // 008FC92B
 constexpr uint32_t kSector = 0x800;        // 00857665
 constexpr uint32_t kVehicleRoot = 4;
+constexpr uint32_t kDSFZ = 0x5A465344;     // "DSFZ": compressed car.sp container
+constexpr uint32_t kDsfzVersion = 1;
+constexpr uint32_t kDsfzCodecDeflate = 1;  // raw DEFLATE (RFC 1951)
+
+#pragma pack(push, 1)
+struct DsfzHeader {
+    uint32_t magic;
+    uint32_t format_version;
+    uint32_t codec;
+    uint32_t root_version;
+    uint32_t entry_count;
+    uint32_t flags;
+    uint32_t vsct_offset;
+    uint32_t vsct_size;
+};
+struct DsfzEntry {
+    Entry chnk;
+    uint32_t nonr_size;
+    uint32_t stored_offset;
+    uint32_t stored_size;
+    uint32_t unpacked_size;
+    uint32_t name_offset;
+    uint32_t crc32;
+};
+#pragma pack(pop)
+static_assert(sizeof(DsfzHeader) == 32, "DSFZ header size");
+static_assert(sizeof(DsfzEntry) == 40, "DSFZ entry size");
 alignas(4096) uint8_t g_vehicle_buffer[0x2000000];  // v2 capacity, one shared BSS block
 bool g_buffer_installed = false;
 char g_vehicle_archive[MAX_PATH] = {};  // optional staged merged root, never installed over stock
@@ -535,15 +569,80 @@ Pkg* pkg_of(Reader* r, uint32_t i, uint32_t* kind)
     return &g_pkgs[k / 3];
 }
 
-// Reads one package and checks it: a CHNK (version 3 or 4, not compressed) of four
-// root entries, three VEHC (kinds 0, 1, 2) and a VSCT of three 28-byte records,
-// each inside the file; each VEHC a CHNK whose NONR size is noted (the slot
-// copies it into a fixed buffer). The VSCT is required: FUN_0086C5B0 looks a
-// model ID up in it, and two of its callers (0x0080942B, 0x00890949) use the
-// result without a NULL check, so a car without records would crash there.
+// Reads one package and checks it: either a plain CHNK (version 3 or 4, not
+// compressed) of four root entries (three VEHC + VSCT), or a DSFZ v1 container
+// holding the same three raw-DEFLATE VEHC payloads, uncompressed VSCT and
+// uncompressed entry names. The VSCT is required: FUN_0086C5B0 looks a model
+// ID up in it, and two of its callers (0x0080942B, 0x00890949) use the result
+// without a NULL check, so a car without records would crash there.
 // Logs why a package is refused.
+bool pkg_open_dsfz(Pkg* p, uint64_t file_size)
+{
+    DsfzHeader dh = {};
+    uint32_t got = 0;
+    if (!pread(p->file, 0, &dh, sizeof dh, &got) || got != sizeof dh || dh.magic != kDSFZ ||
+        dh.format_version != kDsfzVersion || dh.codec != kDsfzCodecDeflate || dh.entry_count != 3 ||
+        dh.flags != 0 || (dh.root_version != 3 && dh.root_version != kVehicleRoot)) {
+        dsf_log("packages: %s: unsupported DSFZ header (ver %u codec %u entries %u root v%u flags %#x); left out",
+                p->path, dh.format_version, dh.codec, dh.entry_count, dh.root_version, dh.flags);
+        return false;
+    }
+    if (dh.vsct_size != sizeof p->vsct || (uint64_t)dh.vsct_offset + dh.vsct_size > file_size ||
+        !pread(p->file, dh.vsct_offset, p->vsct, sizeof p->vsct, &got) || got != sizeof p->vsct) {
+        dsf_log("packages: %s: DSFZ VSCT span invalid; left out", p->path);
+        return false;
+    }
+    DsfzEntry desc[3] = {};
+    if (!pread(p->file, sizeof dh, desc, sizeof desc, &got) || got != sizeof desc) {
+        dsf_log("packages: %s: DSFZ entry table cut short; left out", p->path);
+        return false;
+    }
+    uint32_t largest = 0;
+    for (int k = 0; k < 3; k++) {
+        const Entry& e = desc[k].chnk;
+        if (e.tag != kVEHC || e.size < 16 || e.name_len > 252 || e.align_log2 > 31) {
+            dsf_log("packages: %s: DSFZ entry %d is not a valid VEHC; left out", p->path, k);
+            return false;
+        }
+        uint64_t mask = (1ull << e.align_log2) - 1;
+        uint64_t span = ((uint64_t)e.size + align_up(e.name_len, 4) + mask) & ~mask;
+        if (span > sizeof g_vehicle_buffer || desc[k].unpacked_size != span || desc[k].nonr_size > e.size) {
+            dsf_log("packages: %s: DSFZ entry %d span/NONR mismatch; left out", p->path, k);
+            return false;
+        }
+        if (desc[k].stored_size < 2 || (uint64_t)desc[k].stored_offset + desc[k].stored_size > file_size) {
+            dsf_log("packages: %s: DSFZ entry %d compressed payload out of bounds; left out", p->path, k);
+            return false;
+        }
+        if (e.name_len == 0 ? desc[k].name_offset != 0
+                            : ((uint64_t)desc[k].name_offset + e.name_len > file_size)) {
+            dsf_log("packages: %s: DSFZ entry %d name span out of bounds; left out", p->path, k);
+            return false;
+        }
+        uint32_t read = align_up((uint32_t)span, kSector);
+        if (read > largest) largest = read;
+        p->e[k] = e;
+        p->nonr[k] = desc[k].nonr_size;
+        p->stored_offset[k] = desc[k].stored_offset;
+        p->stored_size[k] = desc[k].stored_size;
+        p->unpacked_size[k] = desc[k].unpacked_size;
+        p->name_offset[k] = desc[k].name_offset;
+        p->crc32[k] = desc[k].crc32;
+    }
+    bool ver_ok = largest > kStockRead ? (dh.root_version == kVehicleRoot && vehicle_buffer_ready())
+                                       : (dh.root_version == 3);
+    if (!ver_ok) {
+        dsf_log("packages: %s: DSFZ root v%u does not match peak read %#x (buffer %#x); left out", p->path,
+                dh.root_version, largest, g_buffer_installed ? (unsigned)sizeof g_vehicle_buffer : kStockRead);
+        return false;
+    }
+    p->compressed = true;
+    return true;
+}
+
 bool pkg_open(Pkg* p)
 {
+    p->compressed = false;
     p->file = CreateFileA(p->path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                           nullptr);
     if (p->file == INVALID_HANDLE_VALUE) {
@@ -558,9 +657,25 @@ bool pkg_open(Pkg* p)
     uint64_t file_size = (uint64_t)fsize.QuadPart;
     uint32_t hdr[4];
     uint32_t got = 0;
-    if (!pread(p->file, 0, hdr, sizeof hdr, &got) || got != sizeof hdr || hdr[0] != kCHNK || hdr[2] != 4 ||
-        (hdr[3] != 3 && hdr[3] != kVehicleRoot)) {
-        dsf_log("packages: %s: not an uncompressed CHNK of four entries (version 3 or 4); left out", p->path);
+    if (!pread(p->file, 0, hdr, sizeof hdr, &got) || got != sizeof hdr) {
+        dsf_log("packages: %s: header cut short; left out", p->path);
+        return false;
+    }
+    if (hdr[0] == kDSFZ) {
+        if (!pkg_open_dsfz(p, file_size)) return false;
+        if (g_read_uncached) {
+            p->raw = CreateFileA(p->path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+            if (p->raw == INVALID_HANDLE_VALUE) {
+                dsf_log("packages: %s: no unbuffered handle (error %lu); its reads are cached", p->path, GetLastError());
+                p->raw = nullptr;
+            }
+        }
+        return true;
+    }
+    if (hdr[0] != kCHNK || hdr[2] != 4 || (hdr[3] != 3 && hdr[3] != kVehicleRoot)) {
+        dsf_log("packages: %s: not an uncompressed CHNK of four entries (version 3 or 4) or DSFZ v1; left out",
+                p->path);
         return false;
     }
     Entry all[4];
@@ -717,24 +832,79 @@ bool pread_raw(HANDLE h, uint32_t pos, void* buf, uint32_t n, uint32_t* got)
     return ok;
 }
 
+// Reusable compressed-input staging buffer for DSFZ reads.
+uint8_t* g_comp_buf = nullptr;
+uint32_t g_comp_cap = 0;
+SRWLOCK g_comp_lock = SRWLOCK_INIT;
+
+bool pkg_read_dsfz(Pkg* p, uint32_t kind, void* buf, uint32_t size, uint32_t* out_got)
+{
+    *out_got = 0;
+    if (kind >= 3) return false;
+    uint32_t src_off = p->stored_offset[kind];
+    uint32_t src_len = p->stored_size[kind];
+    uint32_t want = p->unpacked_size[kind];
+    if (want > size || want < 16) {
+        dsf_log("packages: %u: DSFZ VEHC %u unpacked size %u exceeds buffer %u", p->id, kind, want, size);
+        memset(buf, 0, size);
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_comp_lock);
+    if (g_comp_cap < src_len) {
+        if (g_comp_buf) VirtualFree(g_comp_buf, 0, MEM_RELEASE);
+        g_comp_buf = (uint8_t*)VirtualAlloc(nullptr, src_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        g_comp_cap = g_comp_buf ? src_len : 0;
+    }
+    uint32_t raw_got = 0;
+    bool read_ok = false;
+    if (g_comp_buf) {
+        read_ok = p->raw && pread_raw(p->raw, src_off, g_comp_buf, src_len, &raw_got);
+        if (!read_ok) read_ok = pread(p->file, src_off, g_comp_buf, src_len, &raw_got);
+    }
+    size_t decoded = 0;
+    bool ok = read_ok && raw_got == src_len && inflate_raw(g_comp_buf, src_len, (uint8_t*)buf, want, &decoded) &&
+              decoded == want;
+    ReleaseSRWLockExclusive(&g_comp_lock);
+    if (!ok) {
+        dsf_log("packages: %u: DSFZ VEHC %u read/inflate failed (read %u/%u, decoded %u/%u)", p->id, kind, raw_got,
+                src_len, (unsigned)decoded, want);
+        memset(buf, 0, size);
+        return false;
+    }
+    uint32_t crc = crc32_ieee((const uint8_t*)buf, want);
+    if (crc != p->crc32[kind] || *(const uint32_t*)buf != kCHNK) {
+        dsf_log("packages: %u: DSFZ VEHC %u integrity check failed (crc %08x != %08x, magic %08x)", p->id, kind, crc,
+                p->crc32[kind], *(const uint32_t*)buf);
+        memset(buf, 0, size);
+        return false;
+    }
+    if (want < size) memset((uint8_t*)buf + want, 0, size - want);
+    *out_got = want;
+    return true;
+}
+
 // Reads package entry e of p (offset relative to the package file) into buf:
 // size bytes, the caller's sector-aligned read size; what the file doesn't
 // hold is zeroed. Synchronous, on the plugin's own handle; timed for the log,
 // with the thread it runs on (read_log: every read). Returns bytes read.
-uint32_t pkg_read(Pkg* p, const Entry* e, void* buf, uint32_t size)
+uint32_t pkg_read(Pkg* p, uint32_t kind, const Entry* e, void* buf, uint32_t size)
 {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     uint32_t got = 0;
-    // The optional uncached path uses a separate, dynamically sized bounce
-    // buffer. Its allocation must never be required for a vehicle to load.
-    bool ok = p->raw && pread_raw(p->raw, e->offset, buf, size, &got);
-    if (!ok) ok = pread(p->file, e->offset, buf, size, &got);
-    DWORD err = ok ? 0 : GetLastError();
-    if (!ok || got < entry_span(e))
-        dsf_log("packages: %u: read at %#x came short: %u of %u bytes, entry %u (error %lu)", p->id, e->offset, got,
-                size, entry_span(e), err);
-    if (got < size) memset((uint8_t*)buf + got, 0, size - got);
+    if (p->compressed) {
+        pkg_read_dsfz(p, kind, buf, size, &got);
+    } else {
+        // The optional uncached path uses a separate, dynamically sized bounce
+        // buffer. Its allocation must never be required for a vehicle to load.
+        bool ok = p->raw && pread_raw(p->raw, e->offset, buf, size, &got);
+        if (!ok) ok = pread(p->file, e->offset, buf, size, &got);
+        DWORD err = ok ? 0 : GetLastError();
+        if (!ok || got < entry_span(e))
+            dsf_log("packages: %u: read at %#x came short: %u of %u bytes, entry %u (error %lu)", p->id, e->offset, got,
+                    size, entry_span(e), err);
+        if (got < size) memset((uint8_t*)buf + got, 0, size - got);
+    }
     QueryPerformanceCounter(&t1);
     uint32_t us = qpc_us(t0, t1);
     if (us > g_pkg_read_max_us) g_pkg_read_max_us = us;
@@ -744,13 +914,15 @@ uint32_t pkg_read(Pkg* p, const Entry* e, void* buf, uint32_t size)
     InterlockedIncrement(&g_frame_reads);
     InterlockedExchangeAdd(&g_frame_read_us, (LONG)us);
     if (main) InterlockedExchangeAdd(&g_frame_main_us, (LONG)us);
+    uint32_t log_off = (p->compressed && kind < 3) ? p->stored_offset[kind] : e->offset;
     if (g_read_log)
-        dsf_log("pkg_read: id %u, %u bytes at %#x, %u.%03u ms, thread %lu (%s), at %u ms%s (read %ld)", p->id, got,
-                e->offset, us / 1000, us % 1000, tid, main ? "main" : "not main", qpc_us(g_qpc0, t0) / 1000,
-                p->raw ? ", unbuffered" : "", n);
+        dsf_log("pkg_read: id %u, %u bytes at %#x, %u.%03u ms, thread %lu (%s), at %u ms%s%s (read %ld)", p->id, got,
+                log_off, us / 1000, us % 1000, tid, main ? "main" : "not main", qpc_us(g_qpc0, t0) / 1000,
+                p->compressed ? ", dsfz" : "", p->raw ? ", unbuffered" : "", n);
     else if (n <= 64 || us > 50000)
-        dsf_log("packages: %u: %u bytes at %#x read from its package in %u.%03u ms (read %ld, slowest %u.%03u ms)",
-                p->id, got, e->offset, us / 1000, us % 1000, n, g_pkg_read_max_us / 1000, g_pkg_read_max_us % 1000);
+        dsf_log("packages: %u: %u bytes at %#x read from its package in %u.%03u ms%s (read %ld, slowest %u.%03u ms)",
+                p->id, got, log_off, us / 1000, us % 1000, p->compressed ? " (dsfz)" : "", n, g_pkg_read_max_us / 1000,
+                g_pkg_read_max_us % 1000);
     return got;
 }
 
@@ -2182,7 +2354,7 @@ volatile LONG g_async_count = 0;
 void CALLBACK pkg_read_work(PTP_CALLBACK_INSTANCE, void* ctx)
 {
     PendingRead* q = (PendingRead*)ctx;
-    pkg_read(q->pkg, &q->entry, q->buf, q->size);
+    pkg_read(q->pkg, q->kind, &q->entry, q->buf, q->size);
     pkg_set_ids(q->pkg, q->kind, q->buf, q->entry.size);
     // The last touch of q: once the event is seen set, pkg_settle clears it and
     // pkg_read_async may reuse it for the next read.
@@ -2349,9 +2521,13 @@ void __fastcall h_name(Reader* r, void*, uint32_t i, char* buf)
             return;
         }
     }
-    if (Pkg* p = pkg_of(r, i, nullptr)) {
+    uint32_t kind = 0;
+    if (Pkg* p = pkg_of(r, i, &kind)) {
         uint32_t got = 0;
-        pread(p->file, e->offset + size, buf, len, &got);
+        if (len > 0) {
+            uint32_t pos = p->compressed ? p->name_offset[kind] : e->offset + size;
+            pread(p->file, pos, buf, len, &got);
+        }
         buf[got] = 0;
         return;
     }
@@ -2422,7 +2598,7 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         bool async = g_async_reads && _ReturnAddress() == (void*)(uintptr_t)kSlotReadReturn &&
                      pkg_read_async(r, p, kind, e, buf, size);
         if (!async) {
-            pkg_read(p, e, buf, size);
+            pkg_read(p, kind, e, buf, size);
             pkg_set_ids(p, kind, (uint8_t*)buf, e->size);
         }
         if (store == 1) *P(r, i) = buf;
@@ -4145,7 +4321,7 @@ void st_archive(uint32_t base)
     // read entry: the sector-aligned size, the tail zeroed
     static uint8_t buf[0x800];
     memset(buf, 0xAA, sizeof buf);
-    uint32_t got = pkg_read(p, e, buf, 0x800);
+    uint32_t got = pkg_read(p, 1, e, buf, 0x800);
     ST_CHECK(got == 0x300 && buf[0x7FF] == 0 && *(uint32_t*)buf == kCHNK && *(uint32_t*)(buf + 0x20) == (0xC0DE0000u | (1 * 4 + 1)));
     ST_CHECK(buf[0x80] == 'P' && buf[0x83] == '1');
     // These test VEHCs have no ID fields: nothing written.
@@ -4157,7 +4333,7 @@ void st_archive(uint32_t base)
     Entry far_e = *e;
     far_e.offset = 0x480;
     memset(buf, 0xAA, sizeof buf);
-    got = pkg_read(p, &far_e, buf, 0x800);
+    got = pkg_read(p, 1, &far_e, buf, 0x800);
     ST_CHECK(got == 0x80 && buf[0x80] == 0 && buf[0x7FF] == 0);
     // The same read without the system cache (read_uncached): through the bounce buffer.
     p->raw = CreateFileA(p->path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -4165,7 +4341,7 @@ void st_archive(uint32_t base)
     ST_CHECK(p->raw != INVALID_HANDLE_VALUE);
     if (p->raw == INVALID_HANDLE_VALUE) p->raw = nullptr;
     memset(buf, 0xAA, sizeof buf);
-    got = pkg_read(p, e, buf, 0x800);
+    got = pkg_read(p, 1, e, buf, 0x800);
     ST_CHECK(got == 0x300 && buf[0x7FF] == 0 && *(uint32_t*)(buf + 0x20) == (0xC0DE0000u | (1 * 4 + 1)));
     if (p->raw) CloseHandle(p->raw);
     p->raw = nullptr;
@@ -4268,6 +4444,153 @@ void st_archive(uint32_t base)
     g_pkg_failed = false;
     g_sslp_done = false;
     g_pkg_sites = false;
+}
+
+void st_dsfz()
+{
+    int before = g_st_fail;
+    // Standard IEEE CRC-32 check vector.
+    ST_CHECK(crc32_ieee((const uint8_t*)"123456789", 9) == 0xCBF43926u);
+    ST_CHECK(crc32_ieee(nullptr, 0) == 0u);
+
+    // 1. Stored block (BFINAL=1, BTYPE=0, LEN=5, NLEN=~5, "HELLO").
+    static const uint8_t stored[] = {0x01, 0x05, 0x00, 0xFA, 0xFF, 'H', 'E', 'L', 'L', 'O'};
+    uint8_t out[1024] = {};
+    size_t n = 0;
+    ST_CHECK(inflate_raw(stored, sizeof stored, out, sizeof out, &n) && n == 5 && memcmp(out, "HELLO", 5) == 0);
+    uint8_t bad_stored[sizeof stored];
+    memcpy(bad_stored, stored, sizeof stored);
+    bad_stored[3] ^= 1;
+    ST_CHECK(!inflate_raw(bad_stored, sizeof bad_stored, out, sizeof out, &n));
+    ST_CHECK(!inflate_raw(stored, sizeof stored - 1, out, sizeof out, &n));
+    ST_CHECK(!inflate_raw(stored, sizeof stored, out, 4, &n));
+    uint8_t trail[sizeof stored + 1];
+    memcpy(trail, stored, sizeof stored);
+    trail[sizeof stored] = 0;
+    ST_CHECK(!inflate_raw(trail, sizeof trail, out, sizeof out, &n));
+
+    // 2. Fixed Huffman block ("Hello DSFZ deflate!").
+    static const uint8_t fixed[] = {0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0x70, 0x09, 0x76, 0x8B, 0x52,
+                                    0x48, 0x49, 0x4D, 0xCB, 0x49, 0x2C, 0x49, 0x55, 0x04, 0x00};
+    ST_CHECK(inflate_raw(fixed, sizeof fixed, out, sizeof out, &n) && n == 19 &&
+             memcmp(out, "Hello DSFZ deflate!", 19) == 0);
+
+    // 3. Dynamic Huffman block (BTYPE=2) with back-references and RLE (880 bytes, crc 0x307ad5b6).
+    static const uint8_t dyn[] = {
+        0xED, 0xCF, 0xD9, 0x5A, 0x41, 0x01, 0x00, 0x85, 0xD1, 0x63, 0x48, 0xE6, 0x42, 0x89, 0x22, 0x19,
+        0x8E, 0x21, 0x44, 0x28, 0x53, 0xF2, 0x1A, 0xF2, 0xFE, 0x0F, 0x62, 0xBD, 0x44, 0x1F, 0x17, 0xF6,
+        0xBE, 0x5B, 0x77, 0x7F, 0x10, 0xA6, 0x27, 0xCD, 0xC4, 0xF0, 0x3E, 0xDA, 0xCB, 0x7E, 0xB6, 0x93,
+        0xE3, 0x62, 0x7C, 0x90, 0x9F, 0xA3, 0x07, 0xF4, 0x85, 0xCA, 0x68, 0x89, 0x2A, 0x68, 0x8D, 0x9E,
+        0xD1, 0x16, 0xD5, 0xD0, 0x0E, 0xBD, 0xA2, 0x3D, 0x7A, 0x43, 0x11, 0xD4, 0x42, 0x31, 0xD4, 0x41,
+        0x37, 0xA8, 0x8B, 0x6E, 0x51, 0x1F, 0xA5, 0xD0, 0x3B, 0xCA, 0xA0, 0x11, 0xCA, 0xA1, 0x0F, 0x74,
+        0x87, 0xA6, 0xA8, 0x80, 0x66, 0xA8, 0x84, 0x16, 0xE8, 0x11, 0x7D, 0xA3, 0x27, 0xB4, 0x42, 0x55,
+        0xB4, 0x41, 0x2F, 0xE8, 0x07, 0xD5, 0xD1, 0x2F, 0x6A, 0xA0, 0x00, 0x35, 0x51, 0x14, 0xB5, 0x51,
+        0x1C, 0x85, 0x28, 0x81, 0x7A, 0x28, 0x89, 0x06, 0x28, 0x8D, 0x86, 0x28, 0x8B, 0xC6, 0x28, 0x1F,
+        0x5C, 0xFB, 0xFF, 0xA5, 0xFF, 0x78, 0xA6, 0x1D, 0xFE, 0x2E, 0xFB, 0x27,
+    };
+    ST_CHECK(inflate_raw(dyn, sizeof dyn, out, sizeof out, &n) && n == 880 && crc32_ieee(out, n) == 0x307AD5B6u);
+    ST_CHECK(!inflate_raw(dyn, sizeof dyn - 1, out, sizeof out, &n));
+    ST_CHECK(!inflate_raw(dyn, sizeof dyn, out, 879, &n));
+
+    // 4. End-to-end DSFZ v1 package: open, sync read, uncached read, h_name, corrupt-CRC rejection.
+    static const uint8_t vehc_comp[] = {
+        0x73, 0xF6, 0xF0, 0xF3, 0x6E, 0x60, 0x80, 0x00, 0x66, 0x06, 0x4C, 0xB0, 0x6F, 0xD7, 0xBF,
+        0x53, 0x58, 0x84, 0xE1, 0xC0, 0x98, 0x42, 0xE0, 0x12, 0xEC, 0x66, 0x80, 0x6C, 0x1E, 0x00,
+    };
+    char path[MAX_PATH];
+    GetTempPathA(sizeof path, path);
+    strcat_s(path, "dsfforza-st-dsfz.sp");
+
+    uint8_t file_buf[512] = {};
+    DsfzHeader dh = {};
+    dh.magic = kDSFZ;
+    dh.format_version = kDsfzVersion;
+    dh.codec = kDsfzCodecDeflate;
+    dh.root_version = 3;
+    dh.entry_count = 3;
+    dh.flags = 0;
+    dh.vsct_offset = sizeof(DsfzHeader) + 3 * sizeof(DsfzEntry);
+    dh.vsct_size = 3 * 28;
+    memcpy(file_buf, &dh, sizeof dh);
+
+    uint32_t name_off = dh.vsct_offset + dh.vsct_size;
+    memcpy(file_buf + name_off, "DSF0", 4);
+    uint32_t comp_off = name_off + 4;
+    memcpy(file_buf + comp_off, vehc_comp, sizeof vehc_comp);
+    uint32_t total_len = comp_off + sizeof vehc_comp;
+
+    DsfzEntry desc[3] = {};
+    for (int k = 0; k < 3; k++) {
+        desc[k].chnk.offset = 0x100 + k * 0x100;
+        desc[k].chnk.size = 0x80;
+        desc[k].chnk.tag = kVEHC;
+        desc[k].chnk.name_len = 4;
+        desc[k].chnk.flag = 0;
+        desc[k].chnk.align_log2 = 4;
+        desc[k].nonr_size = 0x20;
+        desc[k].stored_offset = comp_off;
+        desc[k].stored_size = sizeof vehc_comp;
+        desc[k].unpacked_size = 0x90;
+        desc[k].name_offset = name_off;
+        desc[k].crc32 = 0xC53701EDu;
+    }
+    memcpy(file_buf + sizeof dh, desc, sizeof desc);
+    for (int k = 0; k < 3; k++) *(uint16_t*)(file_buf + dh.vsct_offset + k * 28) = 205;
+
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD wr = 0;
+    ST_CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, file_buf, total_len, &wr, nullptr) && wr == total_len);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+
+    Pkg pkg = {};
+    pkg.id = 708;
+    strcpy_s(pkg.path, path);
+    ST_CHECK(pkg_open(&pkg) && pkg.compressed && pkg.nonr[0] == 0x20 && *(uint16_t*)pkg.vsct[0] == 205);
+
+    static uint8_t rbuf[0x800];
+    memset(rbuf, 0xAA, sizeof rbuf);
+    uint32_t got = pkg_read(&pkg, 0, &pkg.e[0], rbuf, 0x800);
+    ST_CHECK(got == 0x90 && *(uint32_t*)rbuf == kCHNK && *(uint32_t*)(rbuf + 0x20) == 0xCAFEBABEu &&
+             memcmp(rbuf + 0x80, "DSF0", 4) == 0 && rbuf[0x90] == 0 && rbuf[0x7FF] == 0);
+
+    // Uncached read through bounce buffer.
+    pkg.raw = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+    ST_CHECK(pkg.raw != INVALID_HANDLE_VALUE);
+    if (pkg.raw == INVALID_HANDLE_VALUE) pkg.raw = nullptr;
+    memset(rbuf, 0xAA, sizeof rbuf);
+    got = pkg_read(&pkg, 2, &pkg.e[2], rbuf, 0x800);
+    ST_CHECK(got == 0x90 && *(uint32_t*)(rbuf + 0x20) == 0xCAFEBABEu && rbuf[0x7FF] == 0);
+    if (pkg.raw) CloseHandle(pkg.raw);
+    pkg.raw = nullptr;
+
+    // h_name reads the uncompressed name without inflating.
+    StSpool sp = st_spool();
+    Reader* r = sp.root;
+    r->mode = 1;
+    r->count = 1;
+    r->ptr_count = 1;
+    g_veh_reader = r;
+    g_pkgs = &pkg;
+    g_pkg_count = 1;
+    g_pkg_first = 0;
+    pkg_inject(r);
+    char name[64] = {};
+    h_name(r, nullptr, 1, name);
+    ST_CHECK(strcmp(name, "DSF0") == 0);
+    g_pkgs = nullptr;
+    g_pkg_count = g_pkg_first = 0;
+    g_veh_reader = nullptr;
+
+    // Corrupt CRC must fail and zero the destination buffer.
+    pkg.crc32[0] ^= 1;
+    memset(rbuf, 0xAA, sizeof rbuf);
+    got = pkg_read(&pkg, 0, &pkg.e[0], rbuf, 0x800);
+    ST_CHECK(got == 0 && *(uint32_t*)rbuf == 0 && rbuf[0x7FF] == 0);
+
+    CloseHandle(pkg.file);
+    DeleteFileA(path);
+    printf("archive DSFZ selftest: %d failures\n", g_st_fail - before);
 }
 
 }  // namespace
@@ -4564,6 +4887,7 @@ int mod_archive_pkg_selftest(const char* dir)
     ST_CHECK(*(uint8_t*)0x0085AC1E == 0xE8 && *(uint8_t*)0x0085AC23 == 0x90 &&
              *(int32_t*)0x0085AC1F == (int32_t)((uint32_t)(uintptr_t)h_create_file - 0x0085AC23));
     ST_CHECK(!patch_redirect_site());  // patched already: not the vanilla bytes
+    st_dsfz();
     g_redirect_count = 0;
     printf("archive packages selftest: %d failures\n", g_st_fail);
     return g_st_fail + slot_failures;

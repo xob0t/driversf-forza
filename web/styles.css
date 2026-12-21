@@ -96,6 +96,8 @@ details[open] > summary use[href="#down"] { transform: rotate(180deg); transform
 }
 .popup p { margin: 6px 0 12px; font-size: 13px; color: var(--muted); }
 .popup button { width: 100%; }
+.popup .setting-label { display: block; font-size: 13px; font-weight: 700; margin: 10px 0 6px; }
+.popup select { width: 100%; }
 .topbar {
   min-height: 72px;
   padding: 0 var(--gutter);

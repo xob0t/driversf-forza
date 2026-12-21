@@ -95,6 +95,35 @@ the shader for its atlas size, `archive.dash_shaders_v1` for 512 or
 `archive.dash_shaders_v2` for 2048. The writer infers these requirements
 from the actual reads and shader IDs, even for repackaged cars.
 
+### Compressed `car.sp` (`DSFZ` v1, `archive.compressed_packages`)
+
+Format-level lossless compression shrinks 2K `car.sp` files directly inside
+`.dsfcar` packages, desktop installs, and browser Web Builder direct installs
+and ZIP overlays (works on every OS and filesystem, with no OS-level
+compression step). `src/dsfforza/build/car_compression.py` writes `DSFZ` v1 by
+default (`--car-compression deflate`; `--car-compression off` writes plain
+`CHNK`), and `dsfcars.asi` (`tools/asi/src/deflate.cpp`, `mod_archive.cpp`)
+advertises `archive.compressed_packages` while continuing to accept plain
+`CHNK` v3/v4 packages:
+
+- **Header (32 B, little-endian, packed):** `magic="DSFZ"`, `format_version=1`,
+  `codec=1` (raw DEFLATE, RFC 1951), `root_version` (`3` or `4`),
+  `entry_count=3`, `flags=0`, `vsct_offset`, `vsct_size=84`.
+- **Entry descriptors (3 × 40 B):** original Reflections 16 B `Entry`,
+  `nonr_size`, `stored_offset`, `stored_size`, `unpacked_size`
+  (`== vehicle_spool.entry_span`), `name_offset` (0 if `name_len == 0`), and
+  IEEE 802.3 `crc32` of the `unpacked_size` bytes.
+- **Body:** uncompressed 84 B `VSCT`, uncompressed entry names (if any), and
+  three raw-DEFLATE VEHC streams (level 6).
+- **Startup and streaming:** `pkg_open` validates the header, VSCT, spans, and
+  `nonr_size` without inflating; `h_name` reads uncompressed names directly;
+  `pkg_read` inflates on demand into the caller's spool buffer (on the existing
+  background thread pool for slot loads), verifies exact decoded length,
+  CRC-32, and `CHNK` magic, and zeroes the destination buffer on any error.
+- **Measured 25-car sample of the 721-car 2K roster:** 17.80% of plain size
+  (~2.21 GiB vs 12.41 GiB plain, 82.2% reduction), ~310 ms/car encode,
+  ~11.9 ms/VEHC average decode (19.0 ms max).
+
 Nested chunks keep their own versions. The manifest check prevents installing
 a large car with an old plugin. The root version lets older readers reject it
 even if a stale list points straight to the file. The package reader supplies

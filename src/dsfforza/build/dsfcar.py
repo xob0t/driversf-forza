@@ -47,12 +47,12 @@ import os
 import re
 import struct
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from dsfforza.build import _fs, builder_version
+from dsfforza.build import _fs, builder_version, car_compression
 from dsfforza.formats import vehicle_spool
-from dsfforza.formats.chnk import ENTRY, HEADER, read_chunk
+from dsfforza.formats.chnk import ENTRY, HEADER, Chunk, Entry, read_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD
 
 FORMAT = "dsfforza-car"
@@ -111,6 +111,7 @@ CAPABILITIES = {
     "archive.rear_hubs_v1",
     vehicle_spool.CAPABILITY,
     vehicle_spool.CAPABILITY_V2,
+    car_compression.CAPABILITY,
     "archive.trim_shaders_v1",
     "archive.dash_shaders_v1",
     "archive.dash_shaders_v2",
@@ -196,6 +197,7 @@ class CarSpSummary:
     shader_uids: frozenset[bytes]
     needs_rear_hubs: bool
     buffer_capability: str | None = None
+    compressed: bool = False
 
 
 def _parse_raw_chnk(mv: memoryview, base: int, limit: int) -> list[tuple[bytes, int, int]] | None:
@@ -410,11 +412,70 @@ def _scan_full_nonr_ref(stream: io.BytesIO, mv: memoryview, vehc_off: int) -> tu
     return tuple(found_ids), needs_rear_hubs
 
 
-def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
-    """Shallow single-pass inspection of `car.sp` for reuse across `car_sp_problems`,
-    `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
-    from dsfforza.convert import lamp_shaders
+def _inspect_dsfz(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> CarSpSummary:
+    """Validate and inspect a DSFZ v1 compressed `car.sp`."""
+    try:
+        info = car_compression.parse_dsfz(car_sp)
+        payloads = [car_compression.inflate_entry(car_sp, entry) for entry in info.entries]
+    except ValueError as error:
+        return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False, compressed=True)
 
+    synth_entries: list[Entry] = []
+    vehc_children: list[list | None] = []
+    shader_uids: set[bytes] = set()
+    found_ids: tuple[tuple[str, int], ...] = ()
+    needs_rear_hubs = False
+
+    for idx, (entry, payload) in enumerate(zip(info.entries, payloads, strict=True)):
+        synth_entries.append(
+            Entry(
+                tag="VEHC",
+                offset=0,
+                size=entry.size,
+                version=entry.version,
+                align_log2=entry.align_log2,
+                name=entry.name_raw.decode("ascii", "replace") if entry.name_raw else None,
+                name_raw=entry.name_raw,
+                reserved=entry.flag,
+            )
+        )
+        with memoryview(payload) as pmv, io.BytesIO(payload) as pstream:
+            kids: list | None = None
+            try:
+                kids = read_chunk(pstream, 0, depth=0).entries
+            except (ValueError, struct.error):
+                kids = None
+            vehc_children.append(kids)
+            if kids:
+                if idx == 0:
+                    found_ids, needs_rear_hubs, ok_nonr = _scan_full_nonr_mv(pmv, 0, entry.size)
+                    if not ok_nonr:
+                        found_ids, needs_rear_hubs = _scan_full_nonr_ref(pstream, pmv, 0)
+                v_uids: set[bytes] = set()
+                if _scan_vehc_shader_uids_mv(pmv, 0, entry.size, known, v_uids):
+                    shader_uids |= v_uids
+                else:
+                    _scan_vehc_shaders_ref(pstream, pmv, 0, known, shader_uids)
+
+    synth_entries.append(
+        Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
+    )
+    root = Chunk(offset=0, total_size=len(car_sp), version=info.root_version, compressed=False, entries=synth_entries)
+    return CarSpSummary(
+        root=root,
+        parse_error=None,
+        version=info.root_version,
+        buffer_capability=vehicle_spool.buffer_capability(info.peak_read),
+        version_error=None,
+        vehc_children=tuple(vehc_children),
+        id_fields=found_ids,
+        shader_uids=frozenset(shader_uids),
+        needs_rear_hubs=needs_rear_hubs,
+        compressed=True,
+    )
+
+
+def _inspect_plain_car_sp(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> CarSpSummary:
     with memoryview(car_sp) as mv, io.BytesIO(car_sp) as stream:
         n_sp = len(mv)
         try:
@@ -428,7 +489,6 @@ def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
             version, buffer_capability = _vehicle_version(mv, root)
         except ValueError as error:
             version_error = str(error)
-        known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
         shader_uids: set[bytes] = set()
         vehc_children: list[list | None] = []
         found_ids: tuple[tuple[str, int], ...] = ()
@@ -472,6 +532,17 @@ def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
             shader_uids=frozenset(shader_uids),
             needs_rear_hubs=needs_rear_hubs,
         )
+
+
+def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
+    """Shallow single-pass inspection of `car.sp` for reuse across `car_sp_problems`,
+    `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
+    from dsfforza.convert import lamp_shaders
+
+    known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
+    if car_compression.is_compressed(car_sp):
+        return _inspect_dsfz(car_sp, known)
+    return _inspect_plain_car_sp(car_sp, known)
 
 
 def _vehc_problems(k: int, e, kids: list | None = None) -> list[str]:
@@ -854,6 +925,24 @@ def _load_cached_image(gui, path: Path):
         return None
 
 
+def _feature_require_problems(info: CarSpSummary, requires) -> list[str]:
+    from dsfforza.convert.forza2dsf import hubs
+
+    req = set(requires) if isinstance(requires, list) else set()
+    out: list[str] = []
+    if info.parse_error is not None:
+        out.append(f"{CAR}: {info.parse_error}")
+    elif info.version_error is not None:
+        out.append(f"{CAR}: {info.version_error}")
+    elif info.buffer_capability and info.buffer_capability not in req:
+        out.append(f"{CAR}: extended vehicle reads require '{info.buffer_capability}' in manifest.requires")
+    if info.compressed and car_compression.CAPABILITY not in req:
+        out.append(f"{CAR}: compressed car.sp requires '{car_compression.CAPABILITY}' in manifest.requires")
+    if info.needs_rear_hubs and hubs.CAPABILITY not in req:
+        out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
+    return out
+
+
 def _shader_problems(
     car_sp: bytes,
     requires=None,
@@ -872,23 +961,13 @@ def _shader_problems(
     - Live dashboard colour passes require the matching dashboard shader.
     - Type-1 rear hub records require `archive.rear_hubs_v1`, including after ID remapping.
     - Extended reads require the v4 root and a buffer capability covering the largest read.
+    - Compressed DSFZ packages require `archive.compressed_packages`.
     """
     from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
 
     info = inspect_car_sp(car_sp) if summary is None else summary
     uids = info.shader_uids
-    out: list[str] = []
-    if requires is not None:
-        from dsfforza.convert.forza2dsf import hubs
-
-        if info.parse_error is not None:
-            out.append(f"{CAR}: {info.parse_error}")
-        elif info.version_error is not None:
-            out.append(f"{CAR}: {info.version_error}")
-        elif info.buffer_capability and (not isinstance(requires, list) or info.buffer_capability not in requires):
-            out.append(f"{CAR}: extended vehicle reads require '{info.buffer_capability}' in manifest.requires")
-        if info.needs_rear_hubs and (not isinstance(requires, list) or hubs.CAPABILITY not in requires):
-            out.append(f"{CAR}: rear hubs require '{hubs.CAPABILITY}' in manifest.requires")
+    out: list[str] = _feature_require_problems(info, requires) if requires is not None else []
     if include_retired:
         retired = sorted(uids & lamp_shaders.RETIRED_GPCH_UIDS)
         if retired:
@@ -948,6 +1027,8 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         raise ValueError(info.version_error)
     if info.buffer_capability:
         requires.append(info.buffer_capability)
+    if info.compressed:
+        requires.append(car_compression.CAPABILITY)
     return requires
 
 
@@ -1098,11 +1179,13 @@ def _package_input_fp(
     badge_sha256: str,
     plate_sha256: str,
     emblem_sha256: str,
+    compression: str = car_compression.DEFAULT,
 ) -> str:
     bars = (car.get("handling") or {}).get("bars") or {}
     payload = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
+        "car_compression": compression,
         "chunk": chunk_sha256,
         "vsct": vsct_sha256,
         "game": car["game"],
@@ -1148,9 +1231,11 @@ def _pack_one_car(
     chunk_digest: str | None = None,
     reuse_candidate: tuple[Path, str, list[int], int, list[str], str] | None = None,
     record_index: bool = False,
+    compression: str = car_compression.DEFAULT,
 ) -> tuple[Path, int, list[str], dict | None]:
     from dsfforza.build import car_package
 
+    comp_mode = car_compression.normalize_mode(compression)
     key = key_of(car["game"], car["media"])
     out_path = out_dir / f"{key}{SUFFIX}"
     car_builder = builder if builder is not None else (_car_job_builder(build, car["media"]) or fallback_builder)
@@ -1172,6 +1257,7 @@ def _pack_one_car(
             badge_sha256=badge_sha256 if badge_sha256 is not None else sha256(badge_png),
             plate_sha256=plate_sha256 if plate_sha256 is not None else sha256(plate_png),
             emblem_sha256=emblem_sha256 if emblem_sha256 is not None else sha256(emblem),
+            compression=comp_mode,
         )
 
     fp: str | None = None
@@ -1215,6 +1301,9 @@ def _pack_one_car(
         )
         fp = package_fingerprint(c_digest)
     summary = inspect_car_sp(car_sp)
+    if comp_mode != "off":
+        car_sp = car_compression.compress_car_sp(car_sp, comp_mode)
+        summary = replace(summary, compressed=True)
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     requires.extend(shader_requirements(car_sp, summary=summary))
@@ -1387,6 +1476,7 @@ def pack(
     reuse_dirs: list[Path] | None = None,
     reuse_index_path: Path | None = None,
     chunk_digests: dict[str, str] | None = None,
+    compression: str = car_compression.DEFAULT,
 ) -> list[Path]:
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
     pack/pictures or gui/gui.sp, and pack/images): car.sp with the build's model ID, the garage
@@ -1459,6 +1549,7 @@ def pack(
                 chunk_digest=(chunk_digests or {}).get(car["media"]),
                 reuse_candidate=reuse_candidates.get(k),
                 record_index=record_index,
+                compression=compression,
             )
 
         if pool is not None and len(unique_tasks) > 1:

@@ -36,6 +36,7 @@ built. Everything the tools print goes to `out\logs\install-<date-time>.log`.
 | `--no-fm4-dlc` | leave out the FM4 DLC packs under `assets` ([below](#forza-motorsport-4-dlc-packages)) |
 | `--jobs N` | cars built at a time (default: up to one per logical CPU as RAM allows, budgeting 800 MiB per conversion worker) |
 | `--build-only`, `--install-only` | only build, or only install the last build |
+| `--car-compression deflate` or `off` | lossless `DSFZ` compression of built `car.sp` files (default `deflate`, ~82% smaller; `off` writes plain `CHNK`) |
 | `--no-write-profile` | don't mark the new garage cars owned in the save (below) |
 | `--status` | what is installed |
 | `--migrate` | move an install from before the rename to dsfcars to the new names ([below](#installs-from-before-the-rename-to-dsfcars)) |

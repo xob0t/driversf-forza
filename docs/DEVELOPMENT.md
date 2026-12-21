@@ -63,6 +63,7 @@ The same command a player runs through `install.cmd`
 $env:DSF_GAME_DIR = 'X:\path\to\Driver San Francisco'
 uv run dsff install                                  # every car (tools/batches/all.txt), then install
 uv run dsff install --build-only --list tools/batches/testdrive.txt --jobs 2
+uv run dsff install --car-compression off            # build plain uncompressed car.sp packages
 uv run dsff install --install-only                   # install out/build as it is
 uv run dsff install --status
 uv run dsff install --uninstall

@@ -18,6 +18,13 @@ Zero-build-step static browser app that converts Xbox 360 Forza (FH1 / FM4 / FM4
 
 3. Open `http://localhost:8080` in Chromium (Chrome, Edge, or Brave for direct game-folder installs via File System Access API; Firefox and Safari work in read-only mode with ZIP overlay downloads).
 
+## Car compression
+
+Built `car.sp` files use lossless format-level `DSFZ` (DEFLATE) compression by
+default (~82% smaller for direct installs, ZIP overlays, and `.dsfcar` exports,
+decompressed on the fly by `dsfcars.asi`). Open **Settings** -> **Car
+compression** to switch between **DEFLATE** and **Off (uncompressed)**.
+
 ## Architecture
 
 - `index.html`, `styles.css`, `app.js` — UI, roster filtering, Screen Wake Lock, and Pyodide Web Worker pool orchestration.

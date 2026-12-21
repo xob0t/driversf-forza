@@ -3339,6 +3339,7 @@ def write_packages(
             reuse_dirs=reuse_dirs,
             reuse_index_path=reuse_index_path,
             chunk_digests=chunk_digests,
+            compression=getattr(args, "car_compression", None),
         )
         shutil.rmtree(folder, ignore_errors=True)
         staged.replace(folder)
@@ -3368,6 +3369,7 @@ def pack_all(
     reuse_dirs: list[Path] | None = None,
     reuse_index_path: Path | None = None,
     chunk_digests: dict[str, str] | None = None,
+    compression: str | None = None,
 ) -> list[Path]:
     """dsfcar.pack for every car, or ValueError when a car got no package."""
     from dsfforza.build import dsfcar
@@ -3379,6 +3381,8 @@ def pack_all(
         kwargs["reuse_index_path"] = reuse_index_path
     if chunk_digests is not None:
         kwargs["chunk_digests"] = chunk_digests
+    if compression is not None:
+        kwargs["compression"] = compression
     written = dsfcar.pack(out_dir, media, folder, isos=isos, builder=builder, **kwargs)
     if len(written) != len(media):
         raise ValueError(f"{len(written)} packages for {len(media)} cars")
@@ -3689,6 +3693,9 @@ def build_parser() -> argparse.ArgumentParser:
                 help="also write one car package per car to <out>/packages (<key>.dsfcar; with --gui for "
                 "their garage pictures; what install.ps1 installs; research/car-packages.md)",
             )
+            from dsfforza.build import car_compression
+
+            car_compression.add_option(p)
             p.add_argument(
                 "--no-archive",
                 action="store_true",

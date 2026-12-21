@@ -50,7 +50,7 @@ import zlib
 from copy import deepcopy
 from pathlib import Path
 
-from dsfforza.build import _fs, dsfcar
+from dsfforza.build import _fs, car_compression, dsfcar
 
 STATE_FORMAT = 2  # 2: a car's manifest is its car.json only, no longer copied into the state
 CAR_FIELDS = ("id", "version", "enabled", "sha256")  # what the state keeps of an installed car
@@ -393,12 +393,34 @@ def _bytes_defined_uids(data: bytes | bytearray | memoryview) -> frozenset[bytes
         return frozenset(uids)
 
 
+def _dsfz_defined_uids(data: bytes | bytearray | memoryview) -> frozenset[bytes]:
+    """Scan resource and MODL part UIDs inside a DSFZ v1 compressed `car.sp`."""
+    from dsfforza.formats import upvh
+
+    info = car_compression.parse_dsfz(data)
+    uid_hdr_b = {tag.encode("ascii"): val for tag, val in upvh._UID_HEADER_BYTES.items()}
+    uids: set[bytes] = set()
+    for entry in info.entries:
+        payload = car_compression.inflate_entry(data, entry)
+        with memoryview(payload) as pmv:
+            if not _vehc_bytes_uids(pmv, 0, entry.size, uid_hdr_b, uids):
+                return _stream_defined_uids(io.BytesIO(car_compression.decompress_car_sp(data)))
+    return frozenset(uids)
+
+
 def sp_uids(source: bytes | bytearray | memoryview | Path) -> frozenset[bytes]:
     """All resource and MODL part UIDs defined by a car.sp (bytes or file path),
     matching port_car.uid_clashes (clone_vehicle.defined_uids + part_uids)."""
     if isinstance(source, (bytes, bytearray, memoryview)):
+        if car_compression.is_compressed(source):
+            return _dsfz_defined_uids(source)
         return _stream_defined_uids(io.BytesIO(source))
-    with Path(source).open("rb") as stream:
+    path = Path(source)
+    with path.open("rb") as stream:
+        head = stream.read(4)
+        stream.seek(0)
+        if head == car_compression.MAGIC_DSFZ:
+            return _dsfz_defined_uids(stream.read())
         return _stream_defined_uids(stream)
 
 

@@ -67,7 +67,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dsfforza import REPO, _accel
-from dsfforza.build import gentle, install_ops
+from dsfforza.build import car_compression, gentle, install_ops
 from dsfforza.build.install_display import (
     GIB,
     MIB,
@@ -407,18 +407,22 @@ def promote(dirs: BuildDirs) -> Path:
     return dirs.out
 
 
-def space_needed(cars: int, *, reusing: bool) -> tuple[int, int]:
+def space_needed(cars: int, *, reusing: bool, compression: str = car_compression.DEFAULT) -> tuple[int, int]:
     """(bytes on the build drive, bytes on the game drive) for a package build (--no-archive).
 
     The 721-car projection in research/spool-limits.md averages 17.63 MiB for
-    the three reads and 0.27 MiB for the other package files. Round up to 18 MiB
-    for an unpacked car or a stored package. Build costs include 1 MiB/car for
-    GUI, pack and reports, plus 18 for fresh work files and 20 for sound and
-    extraction (2.9 + 13.9 + 2.2 + 0.7 MiB/car in earlier full builds).
+    the three uncompressed reads and 0.27 MiB for the other package files.
+    With DSFZ DEFLATE compression (default), the 25-car survey averages 3.1 MiB
+    for car.sp plus 0.27 MiB for images (round up to 4 MiB); with compression
+    off, round up to 18 MiB. Build costs include 1 MiB/car for GUI, pack and
+    reports, plus 18 MiB for fresh uncompressed work files and 20 MiB for sound
+    and extraction (2.9 + 13.9 + 2.2 + 0.7 MiB/car in earlier full builds).
     The fixed allowances cover the vanilla GUI base and game support files.
     """
-    package = 18 * MIB
-    fresh = 0 if reusing else package + 20 * MIB
+    compressed = car_compression.normalize_mode(compression) != "off"
+    package = (4 if compressed else 18) * MIB
+    work = 18 * MIB
+    fresh = 0 if reusing else work + 20 * MIB
     build = GIB // 10 + cars * (package + MIB + fresh)
     game = GIB // 5 + cars * package
     return build, game
@@ -798,7 +802,9 @@ class Run:
         folder's drive and the game's, added up when they are one drive."""
         args, problems, info = self.args, [], []
         reusing = bool(reuse_sources(BuildDirs.of(args.out), args.reuse or [], no_reuse=args.no_reuse))
-        need_build, need_game = space_needed(cars, reusing=reusing)
+        need_build, need_game = space_needed(
+            cars, reusing=reusing, compression=getattr(args, "car_compression", car_compression.DEFAULT)
+        )
         needs: dict[str, tuple[Path, int]] = {}
         if self.building:
             needs[drive_of(args.out)] = (args.out, need_build)
@@ -1063,6 +1069,7 @@ class Run:
             "--no-archive",
         ]
         argv += ["--id-policy", "asi", "--root-limit", str(ASI_ROOT_LIMIT), "--wide-glyphs"]
+        argv += ["--car-compression", getattr(args, "car_compression", car_compression.DEFAULT)]
         for path in self.lists():
             argv += ["--list", str(path)]
         if self.dlc_use() == "off":
@@ -1430,6 +1437,7 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument(
         "--rebuild-plugin", action="store_true", help="build dsfcars.asi here (needs Visual Studio Build Tools)"
     )
+    car_compression.add_option(build)
     inst = parser.add_argument_group("install")
     inst.add_argument("--build", type=Path, help="with --install-only: the build folder to install")
     inst.add_argument("--save-dir", type=Path, help="the savegames folder to back up (default: the game's)")
