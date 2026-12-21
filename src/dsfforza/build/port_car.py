@@ -520,10 +520,10 @@ def _extract_stamped(
 
 
 def extract_animation(source: Source, folder: Path, log=print) -> forza_animation.Source | None:
-    """Optional stock wing data. Keep this out of the WANTED source-selection vote."""
-    from dsfforza.convert.damage.host import wing_articulated
+    """Optional stock wing/headlight data. Keep this out of the WANTED source-selection vote."""
+    from dsfforza.convert.damage.host import headlight_articulated, wing_articulated
 
-    if not wing_articulated(folder):
+    if not (wing_articulated(folder) or headlight_articulated(folder)):
         return None
     # Read the declaration from the same ZIP too. A cached CarAttribs.xml can
     # outlive a change to a package without that member. Never consume a file
@@ -1162,7 +1162,7 @@ def build_car(
             if animation is not None:
                 from dsfforza.convert import active_aero
 
-                opts.active_aero = lambda body, place, donor: active_aero.groups(animation, body, place, donor)
+                opts.active_aero = lambda body, place, donor: active_aero.all_groups(animation, body, place, donor)
         report = forza2dsf.convert(stream, clones[0], clones[2], car, dims, opts, log=log, interior=clones[1])
         early_over = bool(report.pop("full_already_over", False))
         forza_report = dict(forza_sound_report or {"ok": False, "reason": "disabled (--no-forza-sound)"})

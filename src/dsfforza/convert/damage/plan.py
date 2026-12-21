@@ -46,7 +46,15 @@ from dsfforza.convert.damage.exposed import (
     smooth_labels,
     smooth_labels_arrays,
 )
-from dsfforza.convert.damage.host import HostField, Panel, host_panels, mirror_key, section_rule, wing_articulated
+from dsfforza.convert.damage.host import (
+    HostField,
+    Panel,
+    headlight_articulated,
+    host_panels,
+    mirror_key,
+    section_rule,
+    wing_articulated,
+)
 from dsfforza.convert.damage.host_cache import DamageOptions, host_setup
 from dsfforza.convert.damage.markers import FRONT_BUMPER_ROLE, patch_markers
 from dsfforza.convert.damage.parts import (
@@ -741,7 +749,8 @@ class DamagePlan:
         try:
             allocation = self._allocate_panels(groups, payload(stream, modl), seed)
             panels = host_panels(allocation.hierarchy, allocation.modl)
-            if len(groups) > 1:
+            identity = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+            if not np.array_equal(allocation.moved, identity):
                 fields = panel_binding.rebind_fields(stream, (full, exterior, interior), allocation.moved)
                 self.full_field, self.ext_field, self.int_uv1 = fields
         except (ValueError, OverflowError) as exc:
@@ -755,12 +764,15 @@ class DamagePlan:
         # Do not read or populate assignment or field caches for another plan.
         self._host_cache = None
         self._motion, self._grids, self._disp_cache, self._uv1_cache = {}, {}, {}, {}
+        unique_owners = sorted(set(allocation.owners.values()))
         self.report["independent_panels"] = {
-            "owner": allocation.owner,
+            "owner": unique_owners[0] if len(unique_owners) == 1 else unique_owners,
             "groups": [
                 {
                     "sections": group.sections,
                     "pair": pair,
+                    "owner": allocation.owners[pair],
+                    "owner_role": group.owner_role,
                     "part": panels[pair].part,
                     "hinge": panels[pair].record.hinge,
                 }
@@ -770,16 +782,20 @@ class DamagePlan:
         return True
 
     def _allocate_panels(self, groups, modl, seed):
-        if wing_articulated(self.car.folder) is not True:
+        roles = {g.owner_role for g in groups}
+        if 124 in roles and wing_articulated(self.car.folder) is not True:
             raise ValueError("no in-race source wing")
+        if 37 in roles and headlight_articulated(self.car.folder) is not True:
+            raise ValueError("no in-race source headlight")
         panel_binding.validate_groups(groups, self.car.body)
         allocation = panel_binding.allocate(self.upvh, modl, groups, seed)
-        if allocation.owner not in self.full_field.by_pair:
-            raise ValueError("no donor geometry for spoiler collision")
+        for owner in set(allocation.owners.values()):
+            if owner not in self.full_field.by_pair:
+                raise ValueError(f"no donor geometry for panel collision owner {owner}")
         return allocation
 
     def _bodyless_child(self, pair):
-        return self.independent and pair in self.independent.groups and pair != self.independent.owner
+        return bool(self.independent and pair in self.independent.groups and pair != self.independent.owners[pair])
 
     def panel_skin(self, skin: dict[str, bytes] | None) -> dict[str, bytes]:
         """Also bind the shadow pass, which bypasses _geometry."""
@@ -793,8 +809,8 @@ class DamagePlan:
 
     # -- panel lookup --
     def panels_with(self, roles) -> list[Panel]:
-        # Keep stationary geometry out of both the moving parts and their shared collision box.
-        reserved = (*self.independent.groups, self.independent.owner) if self.independent else ()
+        # Keep stationary geometry out of moving panels and reserved spoiler boxes.
+        reserved = (*self.independent.groups, *self.independent.reserved_owners) if self.independent else ()
         return [p for p in self.panels.values() if p.role in roles and p.pair not in reserved]
 
     def _partner(self, pair) -> tuple | None:
@@ -1901,7 +1917,7 @@ class DamagePlan:
             pts = self._finish(builder, subs, pair, f, record_box=record_box)
             if record_box:
                 # The assembly has a single body and collision model.
-                owner = self.independent.owner if self._bodyless_child(pair) else pair
+                owner = self.independent.owners[pair] if self._bodyless_child(pair) else pair
                 self.boxes[owner] += pts
             if subs:
                 out[pair] = subs
@@ -3583,12 +3599,12 @@ class DamagePlan:
                     if pr is not None:
                         by_p[pr].append(k)
                 for pr, ks in by_p.items():
-                    owner = self.independent.owner if self._bodyless_child(pr) else pr
+                    owner = self.independent.owners[pr] if self._bodyless_child(pr) else pr
                     chunks[owner].append(placed[np.unique(t_arr[ks])])
         return {pr: (arrs[0] if len(arrs) == 1 else np.concatenate(arrs, axis=0)) for pr, arrs in chunks.items()}
 
     def _remap_independent(self, moved: np.ndarray, new_upvh: bytes) -> None:
-        """Keep active-aero independent panel bindings aligned after mirror renumbering."""
+        """Keep independent panel bindings aligned after mirror renumbering."""
         ind = self.independent
         if ind is None:
             return
@@ -3597,15 +3613,19 @@ class DamagePlan:
             return (int(moved[0, pair[0]]), int(moved[1, pair[1]]))
 
         ind.hierarchy = new_upvh
-        ind.owner = mp(ind.owner)
+        ind.owners = {mp(pair): mp(owner) for pair, owner in ind.owners.items()}
+        ind.reserved_owners = frozenset(mp(owner) for owner in ind.reserved_owners)
         ind.sections = {name: mp(pair) for name, pair in ind.sections.items()}
         ind.groups = {mp(pair): group for pair, group in ind.groups.items()}
+        unique_owners = sorted(set(ind.owners.values()))
         self.report["independent_panels"] = {
-            "owner": ind.owner,
+            "owner": unique_owners[0] if len(unique_owners) == 1 else unique_owners,
             "groups": [
                 {
                     "sections": group.sections,
                     "pair": pair,
+                    "owner": ind.owners[pair],
+                    "owner_role": group.owner_role,
                     "part": self.panels[pair].part,
                     "hinge": self.panels[pair].record.hinge,
                 }

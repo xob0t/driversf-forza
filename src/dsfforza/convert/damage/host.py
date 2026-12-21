@@ -213,8 +213,7 @@ def host_panels(upvh_data: bytes, modl_data: bytes) -> dict[tuple, Panel]:
 # --- section rules ----------------------------------------------------------------
 
 
-def wing_articulated(folder: Path) -> bool | None:
-    """Forza's in-race wing tracks, independent of showroom and headlight animations."""
+def _rootbone_articulated(folder: Path, token: str) -> bool | None:
     from dsfforza.convert.forza2dsf import find_file
 
     path = find_file(folder, "CarAttribs.xml")
@@ -227,9 +226,19 @@ def wing_articulated(folder: Path) -> bool | None:
     return any(
         track.tag.lower() == "animation"
         and track.get("inrace", "").lower() in ("1", "true")
-        and "wing" in track.get("rootbone", "").lower()
+        and token in track.get("rootbone", "").lower()
         for track in animations
     )
+
+
+def wing_articulated(folder: Path) -> bool | None:
+    """Forza's in-race wing tracks, independent of showroom and headlight animations."""
+    return _rootbone_articulated(folder, "wing")
+
+
+def headlight_articulated(folder: Path) -> bool | None:
+    """Forza's in-race pop-up / hidden headlamp tracks, independent of wing animations."""
+    return _rootbone_articulated(folder, "headlight")
 
 
 def section_rule(name: str) -> tuple[str, tuple]:

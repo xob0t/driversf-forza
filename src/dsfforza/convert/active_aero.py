@@ -32,6 +32,8 @@ _SPEED_OPEN = frozenset({("SpeedMPH", "GreaterOrEqual")})
 _SPEED_CLOSE = frozenset({("SpeedMPH", "StrictlyLess")})
 _BRAKE_OPEN = frozenset({("SpeedMPH", "GreaterOrEqual"), ("BrakeInput", "GreaterOrEqual")})
 _BRAKE_RELEASE = ("BrakeInput", "StrictlyLess")
+_HEADLIGHT_OPEN = frozenset({("Headlight", "GreaterOrEqual")})
+_HEADLIGHT_CLOSE = frozenset({("Headlight", "LessOrEqual")})
 
 
 @dataclass(frozen=True)
@@ -275,10 +277,20 @@ def _sample_track(
     timing: Timing,
     mesh: str,
     pivot: np.ndarray,
+    *,
+    rest_identity: bool = False,
 ) -> panel_animation.Track | None:
     translations, rotations = [], []
     prev_rv = np.zeros(3)
     for i in range(timing.ticks + 1):
+        if i == 0 and rest_identity:
+            # The carbin's parked geometry is already identity. Writing exact
+            # identity at t=0 ensures Driver.exe 0089A7EC sets state[+0x84] = 1
+            # when closing finishes, even when GR2 B-spline quantization has a
+            # small residual at clip start.
+            translations.append(panel_animation.Key(0.0, 0.0, 0.0, 0.0))
+            rotations.append(panel_animation.Key(0.0, 0.0, 0.0, 0.0))
+            continue
         matrix = source.sample(stage.clip, i / timing.ticks)[mesh]
         if not np.isfinite(matrix).all() or (rv := _rotvec(matrix)) is None:
             return None
@@ -291,6 +303,114 @@ def _sample_track(
         translations.append(panel_animation.Key(-dx, dy, -dz, time))
         rotations.append(panel_animation.Key(float(rv[0]), float(rv[1]), float(rv[2]), time))
     return panel_animation.Track(stage.kind, tuple(translations), tuple(rotations), timing.tail)
+
+
+def popup_stage(source: forza_animation.Source) -> Stage | None:
+    """Extract a DSF-compatible pop-up / hidden headlamp stage from CarAnimationEvents."""
+    parts = [
+        e for e in source.events if e.kind == "part" and (e.attributes.get("name") or "").casefold() == "headlight"
+    ]
+    if len(parts) != 1:
+        return None
+    part = parts[0]
+    default = part.attributes.get("defaultstate")
+    states = {s.attributes.get("name"): s for s in part.children if s.kind == "state"}
+    if default is None or default not in states or None in states or len(states) != len(part.children):
+        return None
+    clips = _clip_index(source)
+    rest = states[default]
+    openers = [t for t in rest.children if _conditions(t) == _HEADLIGHT_OPEN]
+    if len(openers) != 1:
+        return None
+    trigger = openers[0]
+    target = trigger.attributes.get("target")
+    if target not in states or target == default:
+        return None
+    closers = [
+        t
+        for t in states[target].children
+        if t.attributes.get("target") == default and _conditions(t) == _HEADLIGHT_CLOSE
+    ]
+    if len(closers) != 1:
+        return None
+    open_clip = _valid_clip(clips, trigger.attributes.get("animationname"), source.animation.duration)
+    seconds = _duration(trigger)
+    if open_clip is None or seconds is None:
+        return None
+    # On MAZ_RX7_97 the closing clip XML endtime (3.33 s) slightly exceeds the GR2
+    # animation duration (3.266667 s). DSF plays the opening clip in reverse to close,
+    # so only the opening clip's end must fit within animation.duration.
+    close_clip = clips.get(closers[0].attributes.get("animationname"))
+    if close_clip is None or close_clip == open_clip or close_clip.root != open_clip.root:
+        return None
+    if not 0 <= close_clip.start < close_clip.end:
+        return None
+    return Stage(panel_animation.POPUP_HEADLAMP, open_clip, seconds)
+
+
+def popup_groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:
+    """Rigid pop-up / hidden headlamp panel groups mounted as children of front structure (role 37)."""
+    stage = popup_stage(source)
+    if stage is None:
+        return ()
+    front = [r for r in upvh.parse(donor).records if r.type == 1 and r.role == 37]
+    if len(front) != 1:
+        return ()
+    pivots = _pivots(source, stage.clip.root, body)
+    if not pivots:
+        return ()
+    ticks = round(stage.duration * _TICKS)
+    if ticks <= 0:
+        return ()
+    timing = Timing(ticks, _ZERO_TAIL)
+    result = []
+    for mesh, (section, pivot) in pivots.items():
+        track = _sample_track(source, stage, timing, mesh, pivot, rest_identity=True)
+        if track is None:
+            return ()
+        end_disp, end_rot = track.pose(track.translation[-1].time)
+        if math.hypot(*end_disp) < 1e-4 and math.hypot(*end_rot) < 1e-3:
+            return ()
+        result.append(PanelGroup((section,), place.point(pivot), (track,), owner_role=37, reuse_owner=False))
+    return tuple(result)
+
+
+def rodrigues_matrix(rv: tuple[float, float, float]) -> np.ndarray:
+    """Exact 3D rotation matrix matching Driver.exe 00514150..00514328."""
+    angle = math.hypot(*rv)
+    if angle == 0.0:
+        return np.eye(3)
+    ux, uy, uz = (c / angle for c in rv)
+    s = math.sin(angle * 0.5)
+    c = math.cos(angle * 0.5)
+    x, y, z = ux * s, uy * s, uz * s
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * c), 2 * (x * z + y * c)],
+            [2 * (x * y + z * c), 1 - 2 * (x * x + z * z), 2 * (y * z - x * c)],
+            [2 * (x * z - y * c), 2 * (y * z + x * c), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def popup_open_transforms(allocation) -> dict[str, np.ndarray]:
+    """Map each bound pop-up headlamp section name to its 4x4 DSF vehicle-space open pose."""
+    if allocation is None:
+        return {}
+    out: dict[str, np.ndarray] = {}
+    for group in allocation.groups.values():
+        track = next((t for t in group.tracks if t.kind == panel_animation.POPUP_HEADLAMP), None)
+        if track is None:
+            continue
+        disp, rv = track.pose(track.translation[-1].time)
+        rot = rodrigues_matrix(rv)
+        pivot = np.array(group.pivot, dtype=float)
+        mat = np.eye(4)
+        mat[:3, :3] = rot
+        mat[:3, 3] = pivot + np.array(disp, dtype=float) - rot @ pivot
+        for name in group.sections:
+            out[name] = mat
+    return out
 
 
 def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:
@@ -320,3 +440,8 @@ def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ..
             tracks.append(track)
         result.append(PanelGroup((section,), place.point(pivot), tuple(tracks)))
     return tuple(result)
+
+
+def all_groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:
+    """Combined active-aero wing and pop-up headlamp panel groups."""
+    return groups(source, body, place, donor) + popup_groups(source, body, place, donor)
