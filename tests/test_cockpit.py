@@ -1046,8 +1046,131 @@ def test_pod_projection_hud_frustum_near_clip_and_arms():
         "POD_HAND_CLEAR",
         "WHEEL_DISPLAY_SCALES",
         "WHEEL_DISPLAY_SMALL_SCALES",
+        "POD_LIFT",
+        "POD_BACK_EXTEND",
+        "POD_BELOW_EYE",
+        "POD_MAX_RANGE",
     ):
         assert not hasattr(cockpit, dead) and not hasattr(displays, dead), dead
+
+
+def test_pod_swept_speed_fov_hud_keepout():
+    # Driver.exe 0x005b7a57..0x005b89eb widens cockpit hFOV from p436 (70 deg) to p540
+    # (100 deg) with speed, pulling screen coordinates toward (0.5, 0.5). A pod sitting
+    # right of the interior vehicle_brand_driving badge at rest sweeps through that badge
+    # at ~73 deg: static in_hud/_quad_hits_hud miss it, swept checks catch it.
+    import numpy as np
+
+    assert cockpit.DSF_SPEED_HFOV_DEG == 100.0
+    # Point right of brand badge at rest (u=0.86, v=0.79): clear at 70 deg, hits badge at ~74 deg.
+    assert not bool(cockpit.in_hud([0.86], [0.79])[0])
+    assert bool(cockpit.in_hud_swept([0.86], [0.79])[0])
+    # Point well above the badge trajectory (u=0.90, v=0.66): clear across 70..100 deg.
+    assert not bool(cockpit.in_hud_swept([0.90], [0.66])[0])
+
+    # Quad right of brand badge: misses static SAT, caught by swept SAT.
+    cu_sweep = np.array([0.85, 0.94, 0.94, 0.85])
+    cv_sweep = np.array([0.74, 0.74, 0.79, 0.79])
+    assert not displays._quad_hits_hud(cu_sweep, cv_sweep)
+    assert displays._quad_hits_hud_swept(cu_sweep, cv_sweep)
+
+    # Quad high on right dash: clear across 70..100 deg at both 16:9 and vanilla 4:3.
+    cu_hi = np.array([0.85, 0.95, 0.95, 0.85])
+    cv_hi = np.array([0.60, 0.60, 0.68, 0.68])
+    assert not displays._quad_hits_hud_swept(cu_hi, cv_hi)
+    cv_43 = 0.5 + 0.75 * (cv_hi - 0.5)
+    assert not displays._quad_hits_hud_swept(cu_hi, cv_43)
+
+
+def test_pod_horizon_bulkhead_and_exact_frustum_clearance():
+    # Issue #505 derived bounds replacing POD_BELOW_EYE, POD_MAX_RANGE, POD_LIFT, POD_BACK_EXTEND:
+    # 1. Level forward sightline (CCamCockpit::vt[29] / DSF p434 = eye.y): every bezel corner <= 0.
+    import numpy as np
+
+    assert cockpit.DSF_POS_STEP == 1.0 / 4096.0
+    assert cockpit.POD_QUANT_GUARD == 4.0 * cockpit.DSF_POS_STEP
+    assert cockpit.POD_BEZEL_INSET == 4.0 * cockpit.DSF_POS_STEP
+    assert cockpit.POD_SCREEN_LIFT == cockpit.POD_BEZEL_INSET + cockpit.POD_QUANT_GUARD
+
+    eye = (0.0, 0.0, 0.0)
+    axis = cockpit._norm((0.0, 0.36, 0.93))
+    wheel = cockpit.Wheel((0.0, -0.25, -0.45), axis, 0.15)
+    # Tall dashboard reaching well above eye level (+0.25 m): pod bezel must stay at y <= 0.
+    tall_dash = _quad_section(
+        "interior", [(-0.7, -0.6, -0.85), (0.7, -0.6, -0.85), (0.7, 0.25, -0.85), (-0.7, 0.25, -0.85)]
+    )
+    d_h, housing_h, _ = cockpit.pod_display(
+        {"interior": tall_dash, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)},
+        eye,
+        wheel,
+        {},
+        2,
+        sizes=((0.10, 0.05),),
+    )
+    assert d_h is not None
+    bez_pts = cockpit.section_points(housing_h, {"dsf_dial_bezel"})
+    assert max(p[1] for p in bez_pts) <= 1e-6, max(p[1] for p in bez_pts)
+
+    # 2. Closed cockpit cabin beyond 1.1 m (no artificial POD_MAX_RANGE cap on interior).
+    deep_dash = _quad_section(
+        "interior", [(-0.9, -0.7, -1.25), (0.9, -0.7, -1.25), (0.9, -0.02, -1.25), (-0.9, -0.02, -1.25)]
+    )
+    d_deep, _, _ = cockpit.pod_display(
+        {"interior": deep_dash, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)},
+        eye,
+        wheel,
+        {},
+        2,
+        sizes=((0.12, 0.06),),
+    )
+    assert d_deep is not None and abs(d_deep.centre[2]) > 1.15, d_deep
+
+    # 3. Open-cockpit cabin bulkhead (_cabin_front_z): exterior hood past interior's front
+    # bulkhead is rejected, while cowl aft of the bulkhead succeeds.
+    tub = _quad_section("interior", [(-0.5, -0.6, -0.95), (0.5, -0.6, -0.95), (0.5, -0.5, -0.95), (-0.5, -0.5, -0.95)])
+    far_bonnet = _quad_section("hooda", [(-0.8, -0.7, -1.6), (0.8, -0.7, -1.6), (0.8, -0.1, -1.6), (-0.8, -0.1, -1.6)])
+    assert abs(displays._cabin_front_z([tub, far_bonnet], eye) - 0.95) < 1e-9
+    d_far, _, _ = cockpit.pod_display(
+        {"interior": tub, "hooda": far_bonnet, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)},
+        eye,
+        wheel,
+        {},
+        2,
+        sizes=((0.10, 0.05),),
+        cowl=True,
+    )
+    assert d_far is None
+
+    # 4. Exact frustum triangle clipping: a thin rib protruding 12 mm in front of the dash
+    # pushes the pod forward so the front bezel clears the rib by >= POD_QUANT_GUARD.
+    rib = _quad_section(
+        "interior", [(-0.6, -0.6, -0.85), (0.6, -0.6, -0.85), (0.6, -0.02, -0.85), (-0.6, -0.02, -0.85)]
+    )
+    # Add a thin 0.5 mm-wide horizontal rib at z = -0.838 (12 mm proud of the -0.85 dash)
+    # right across the upper-dash band where the pod lands (thin enough to slip between raster centres).
+    base_i = len(rib.lod0_vertices)
+    for x, y in ((-0.6, -0.070), (0.6, -0.070), (0.6, -0.0695), (-0.6, -0.0695)):
+        rib.lod0_vertices.append(carbin.Vertex((x, y, -0.838), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0)))
+    rib.subsections[0].indices += [base_i, base_i + 1, base_i + 2, base_i, base_i + 2, base_i + 3]
+    d_rib, housing_rib, _ = cockpit.pod_display(
+        {"interior": rib, "steering_wheel": _wheel_disc(wheel.centre, axis, wheel.radius)},
+        eye,
+        wheel,
+        {},
+        2,
+        sizes=((0.16, 0.08),),
+    )
+    assert d_rib is not None
+    # Verify exact bezel plane clearance in front of the rib (z = -0.838) along d_rib.normal.
+    bez_sub = next(u for u in housing_rib.subsections if u.material == "dsf_dial_bezel")
+    pool = housing_rib.vertices_for(bez_sub)
+    front_bez = np.array([pool[i].position for i in range(4, 8)])
+    n_vec = np.array(d_rib.normal, dtype=np.float64)
+    bez_axial = float((front_bez @ n_vec).max())
+    # If the pod overlaps y=-0.070, the rib's axial depth there must be >= bez_axial + POD_QUANT_GUARD.
+    if front_bez[:, 1].min() <= -0.070 <= front_bez[:, 1].max():
+        rib_pt = np.array([d_rib.centre[0], -0.070, -0.838])
+        assert float(rib_pt @ n_vec) >= bez_axial + cockpit.POD_QUANT_GUARD - 1e-4
 
 
 def test_pod_non_monotonic_alpha_and_degenerate_inputs():
