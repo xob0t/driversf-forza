@@ -848,6 +848,892 @@ def nameplate(text: str, max_w: int = 98, max_h: int = 34, min_h: int = 18) -> I
     return stacked.fit(max_w, max_h)
 
 
+# --- Forza model-script emblem nameplates (issue #139, research/gui-assets.md) ----------
+#
+# Vanilla DSF vehicles_font nameplates are each car's own logotype (141 plates: width
+# median 97 px, p90 99, max 100; height 8..47, median 21, p90 37; luminance p50 median 186,
+# p90 median 238, top/mid/bottom median 198/192/171). Most Forza cars carry their own
+# exterior model-script badge in `<media>.carbin` (`emblem`, `badge`, `badge_chrome`, plus
+# adjacent trunk/bumper `chrome` lettering like BMW M6) textured from `nodamage.xds`
+# (Forza's main-carbin atlas; `nodamage_LOD0.xds` is for `_lod0`/`_cockpit` carbins and can
+# have different UV packing). Criteria below were measured across all 721 cached Forza cars
+# (zero per-car exceptions): 286/672 non-vanilla cars extract an authentic Forza script; the
+# remaining 386 (and offline/Web Builder builds without cached carbin/nodamage) fall back
+# cleanly to `nameplate()` while vanilla-matched cars keep their stock DSF plate.
+
+EMBLEM_MATERIALS = frozenset({"emblem", "badge", "badge_chrome"})
+EMBLEM_CHROME_SECTIONS = frozenset({"trunk", "bumperra"})
+EMBLEM_EXCLUDE_SECTIONS = (
+    "headlight",
+    "taillight",
+    "interior",
+    "wheel",
+    "caliper",
+    "rotor",
+    "seat",
+    "steering",
+    "dash",
+    "engine",
+    "exhaust",
+    "undercarriage",
+    "mirror",
+    "cage",
+    "glass",
+    "lexan",
+)
+EMBLEM_ALPHA_CUT = 128  # Forza alpha-test threshold (forza_materials.py)
+EMBLEM_CLUSTER_GAP_M = 0.022  # 2.2 cm 3D bbox proximity: merges multi-letter scripts, separates keyholes/bezels
+EMBLEM_PLATE_BOX = (98, 34)  # CELL - 1 x dsfcar.image_limits()["plate.png"][1] (vanilla median 97 x 21, p90 99 x 37)
+_EMBLEM_WORD_CACHE: dict[tuple[str, float], np.ndarray | None] = {}
+
+
+def _emblem_blur3(img: np.ndarray) -> np.ndarray:
+    p = np.pad(img, 1, mode="edge")
+    return (
+        p[:-2, :-2]
+        + 2 * p[:-2, 1:-1]
+        + p[:-2, 2:]
+        + 2 * p[1:-1, :-2]
+        + 4 * p[1:-1, 1:-1]
+        + 2 * p[1:-1, 2:]
+        + p[2:, :-2]
+        + 2 * p[2:, 1:-1]
+        + p[2:, 2:]
+    ) / 16.0
+
+
+def _emblem_sobel(img: np.ndarray) -> np.ndarray:
+    p = np.pad(img, 1, mode="edge")
+    gx = (p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:]) - (p[:-2, :-2] + 2 * p[1:-1, :-2] + p[2:, :-2])
+    gy = (p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:]) - (p[:-2, :-2] + 2 * p[:-2, 1:-1] + p[:-2, 2:])
+    return np.hypot(gx, gy)
+
+
+def _emblem_ncc(a: np.ndarray, b: np.ndarray) -> float:
+    fa, fb = a - a.mean(), b - b.mean()
+    denom = float(np.linalg.norm(fa) * np.linalg.norm(fb))
+    return float((fa * fb).sum() / denom) if denom > 1e-6 else 0.0
+
+
+def _emblem_gray_alpha(rgba: np.ndarray, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
+    im = Image.from_array(rgba).resize(w, h).array().astype(np.float32)
+    alpha = im[..., 3] / 255.0
+    gray = (0.299 * im[..., 0] + 0.587 * im[..., 1] + 0.114 * im[..., 2]) / 255.0
+    return gray, alpha
+
+
+def _emblem_foreground_ink(rgba: np.ndarray, w: int, h: int) -> tuple[np.ndarray, bool]:
+    """Letter ink map: alpha for alpha-cutout badges, luminance deviation from border for solid plates."""
+    gray, alpha = _emblem_gray_alpha(rgba, w, h)
+    if (alpha >= 0.45).mean() < 0.78:
+        return alpha, False
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    diff = np.abs(gray - float(np.median(border)))
+    mx = float(diff.max())
+    return (np.clip(diff / mx, 0.0, 1.0), True) if mx > 0.08 else (alpha, True)
+
+
+def _emblem_crop_runs(mask: np.ndarray, arr: np.ndarray, *, axis: int, min_span: int, gap_merge: int = 0) -> list:
+    on = mask.any(axis=1 - axis)
+    padded = np.concatenate([[False], on, [False]])
+    starts = np.flatnonzero(~padded[:-1] & padded[1:])
+    ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+    if len(starts) < 2:
+        return []
+    runs = [[int(starts[0]), int(ends[0])]]
+    for s, e in zip(starts[1:], ends[1:]):
+        if gap_merge and int(s) - runs[-1][1] <= gap_merge:
+            runs[-1][1] = int(e)
+        else:
+            runs.append([int(s), int(e)])
+    if len(runs) < 2:
+        return []
+    parts = []
+    for s, e in runs:
+        if e - s < min_span:
+            continue
+        sub_m = mask[s:e, :] if axis == 0 else mask[:, s:e]
+        sub_a = arr[s:e, :] if axis == 0 else arr[:, s:e]
+        ys, xs = np.nonzero(sub_m)
+        if not len(ys):
+            continue
+        crop = sub_a[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+        if crop.shape[1] >= 12 and crop.shape[0] >= 10:
+            parts.append(crop)
+    return parts
+
+
+def _split_logo_parts(img: Image) -> list[np.ndarray]:
+    """Whole maker logo plus cleanly separated horizontal/vertical bands (symbol and wordmark)."""
+    arr = img.array()
+    mask = arr[..., 3] > 32
+    parts = [arr]
+    parts.extend(_emblem_crop_runs(mask, arr, axis=0, min_span=10))
+    parts.extend(_emblem_crop_runs(mask, arr, axis=1, min_span=15, gap_merge=max(8, int(arr.shape[1] * 0.04))))
+    return parts
+
+
+def _logo_similarity(cand: np.ndarray, logo_part: np.ndarray) -> float:
+    """Visual similarity between an extracted emblem and a Forza maker logo (or logo band)."""
+    ah, aw = cand.shape[:2]
+    bh, bw = logo_part.shape[:2]
+    asp_a, asp_b = aw / max(1, ah), bw / max(1, bh)
+    if max(asp_a, asp_b) / max(min(asp_a, asp_b), 1e-6) > 1.95:
+        return 0.0
+    tw = 48
+    th = max(14, min(48, int(round(48.0 / max(0.5, 0.5 * (asp_a + asp_b))))))
+    ga, aa = _emblem_gray_alpha(cand, tw, th)
+    gb, ab = _emblem_gray_alpha(logo_part, tw, th)
+    ea = _emblem_blur3(_emblem_sobel(ga * aa) + 0.5 * _emblem_sobel(aa))
+    eb = _emblem_blur3(_emblem_sobel(gb * ab) + 0.5 * _emblem_sobel(ab))
+    edge_ncc = _emblem_ncc(ea, eb)
+    alpha_ncc = _emblem_ncc(_emblem_blur3(aa), _emblem_blur3(ab))
+    gray_ncc = abs(_emblem_ncc(ga * aa, gb * ab))
+    ba, bb = aa >= 0.45, ab >= 0.45
+    iou = float((ba & bb).sum()) / max(1, int((ba | bb).sum()))
+    if ba.mean() > 0.72 and bb.mean() > 0.72:
+        return float(0.45 * edge_ncc + 0.35 * gray_ncc + 0.20 * iou) if max(edge_ncc, gray_ncc) > 0.30 else 0.0
+    ink_ncc = 0.0
+    if ba.mean() > 0.78 and bb.mean() <= 0.72:
+        fc, _ = _emblem_foreground_ink(cand, tw, th)
+        ink_ncc = max(
+            _emblem_ncc(_emblem_blur3(fc), _emblem_blur3(ab)), _emblem_ncc(_emblem_blur3(1.0 - fc), _emblem_blur3(ab))
+        )
+    return float(max(alpha_ncc, ink_ncc, 0.5 * alpha_ncc + 0.5 * edge_ncc, 0.65 * edge_ncc + 0.35 * iou))
+
+
+def _clean_word_mask(text: str, italic: float = 0.0) -> np.ndarray | None:
+    """Core-only stroke mask (no dark outline) used for shift-tolerant wordmark comparison."""
+    key = (text, italic)
+    if key in _EMBLEM_WORD_CACHE:
+        return _EMBLEM_WORD_CACHE[key]
+    folded = text.upper().translate(TEXT_FOLD)
+    height = 36
+    cell = height / 9.0
+    stroke, advance = cell * 0.85, 5.4 * cell
+    widths = [advance * (0.6 if ch == " " else NARROW.get(CHAR_FOLD.get(ch, ch), 1)) for ch in folded]
+    glyphs = [glyph_strokes(ch) or [] for ch in folded]
+    segs = []
+    x = stroke + 2.0
+    for lines, w in zip(glyphs, widths):
+        for line in lines:
+            pts = [(x + gx * cell + italic * (6 - gy) * cell, 1.5 * cell + gy * cell) for gx, gy in line]
+            segs.extend(itertools.pairwise(pts))
+        x += w
+    result: np.ndarray | None = None
+    if segs:
+        width = int(sum(widths) + 2 * stroke + italic * 6 * cell + 4)
+        core, _ = _plate_coverage(segs, width, height, 2, stroke, 0.0, stroke + 1.0)
+        ys, xs = np.nonzero(core > 0)
+        if len(ys):
+            result = (core[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1] > 0).astype(np.float32)
+    _EMBLEM_WORD_CACHE[key] = result
+    return result
+
+
+def _resize_mask_f32(arr: np.ndarray, w: int, h: int) -> np.ndarray:
+    u8 = np.zeros((*arr.shape, 4), np.uint8)
+    u8[..., 3] = np.clip(np.round(arr * 255), 0, 255).astype(np.uint8)
+    return Image.from_array(u8).resize(w, h).array()[..., 3].astype(np.float32) / 255.0
+
+
+def _word_ncc(cand_rgba: np.ndarray, text: str) -> float:
+    clean = "".join(ch for ch in text.upper() if ch.isalnum() or ch in " -&/").strip()
+    if len(clean) < 2:
+        return 0.0
+    ah, aw = cand_rgba.shape[:2]
+    asp_c = aw / max(1, ah)
+    best = 0.0
+    for italic in (0.0, 0.20):
+        tpl = _clean_word_mask(clean, italic)
+        if tpl is None:
+            continue
+        asp_t = tpl.shape[1] / max(1, tpl.shape[0])
+        if max(asp_c, asp_t) / max(min(asp_c, asp_t), 1e-6) > 2.8:
+            continue
+        th = 20
+        tw = max(24, min(96, int(round(th * asp_c))))
+        raw_fc, is_solid = _emblem_foreground_ink(cand_rgba, tw, th)
+        fc, ft = _emblem_blur3(raw_fc), _emblem_blur3(_resize_mask_f32(tpl, tw, th))
+        s = max(
+            _emblem_ncc(fc[:, max(0, dx) : tw + min(0, dx)], ft[:, max(0, -dx) : tw + min(0, -dx)])
+            for dx in (-2, -1, 0, 1, 2)
+        )
+        if is_solid:
+            s_inv = max(
+                _emblem_ncc(1.0 - fc[:, max(0, dx) : tw + min(0, dx)], ft[:, max(0, -dx) : tw + min(0, -dx)])
+                for dx in (-2, -1, 0, 1, 2)
+            )
+            s = max(s, s_inv)
+        best = max(best, s)
+    return best
+
+
+def _word_match_score(cand_rgba: np.ndarray, text: str, *, allow_subcrop: bool = False) -> float:
+    s = _word_ncc(cand_rgba, text)
+    if allow_subcrop and len(text) >= 5:
+        ah, aw = cand_rgba.shape[:2]
+        if aw / max(1, ah) >= 3.5:
+            sub = cand_rgba[:, int(round(aw * 0.18)) :]
+            if sub.shape[1] >= 16:
+                s = max(s, _word_ncc(sub, text))
+    return s
+
+
+def _make_word_candidates(make: str) -> list[str]:
+    up = make.upper().strip()
+    out = [up]
+    if "-" in up:
+        out.append(up.split("-")[0])
+    if " " in up:
+        out.extend(w for w in up.split() if len(w) >= 3)
+    return [w for w in dict.fromkeys(out) if len(w) >= 3]
+
+
+def _model_word_candidates(model: str, make_words: list[str], family: str | None = None) -> list[str]:
+    up = model.upper().strip()
+    mk_set = set(make_words)
+    raw_words = [w for w in up.split() if w and not w.startswith("#")]
+    filtered = [w for w in raw_words if w not in mk_set and not (len(w) == 4 and w.isdigit())]
+    cands = [" ".join(filtered)] if filtered else []
+    split_words = [w for w in up.replace("-", " ").split() if w]
+    cands.extend(w for w in raw_words + split_words if len(w) >= 2 and not w.startswith("#") and w not in mk_set)
+    for a, b in itertools.pairwise(filtered):
+        cands.extend((f"{a} {b}", f"{a}{b}"))
+    if family:
+        fup = family.upper().strip()
+        if len(fup) >= 2 and fup not in mk_set:
+            cands.append(fup)
+    return list(dict.fromkeys(cands))
+
+
+def _pca_surface_normal(tri_p: np.ndarray, vn_unit: np.ndarray, areas: np.ndarray) -> np.ndarray | None:
+    """Outward plane normal of a shallow/3D-extruded badge via smallest-variance PCA axis."""
+    mean_vn = (vn_unit * areas[:, None]).sum(axis=0)
+    vn_len = float(np.linalg.norm(mean_vn))
+    if vn_len < 1e-6:
+        return None
+    mean_vn = mean_vn / vn_len
+    pts = tri_p.reshape(-1, 3)
+    w = np.repeat(areas, 3)
+    w_sum = float(w.sum())
+    if w_sum <= 1e-12:
+        return mean_vn
+    center = (pts * w[:, None]).sum(axis=0) / w_sum
+    rel = pts - center[None, :]
+    eigvals, eigvecs = np.linalg.eigh((rel * w[:, None]).T @ rel / w_sum)
+    if eigvals[1] > 1e-8 and eigvals[0] / eigvals[1] < 0.25:
+        n = eigvecs[:, 0]
+        if float(np.dot(n, mean_vn)) < 0:
+            n = -n
+        if float(np.dot(n, mean_vn)) > 0.3:
+            return n / float(np.linalg.norm(n))
+    return mean_vn
+
+
+def _style_emblem_plate(
+    cropped: np.ndarray, normal_dot: np.ndarray | None = None, *, is_flat_chrome: bool = False
+) -> np.ndarray:
+    """Lift dark/unlit Forza `emblem` cubemap-dependent pixels into vanilla vehicles_font
+    luminance range (measured on 141 stock plates: LumP50=186, LumP90=238, top->bot 198->171)
+    while keeping authentic colours and bright shading intact."""
+    out = cropped.copy()
+    mask = out[..., 3] >= EMBLEM_ALPHA_CUT
+    if not mask.any():
+        return out
+    rgb = out[..., :3].astype(np.float32)
+    lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    val_ch = rgb.max(axis=-1)
+    chroma = val_ch - rgb.min(axis=-1)
+    lum_p50, lum_p90 = float(np.percentile(lum[mask], 50)), float(np.percentile(lum[mask], 90))
+    val_p90 = float(np.percentile(val_ch[mask], 90))
+    lum_std, chroma_p90 = float(np.std(lum[mask])), float(np.percentile(chroma[mask], 90))
+    chrome_ramp = 230.0 - 56.0 * np.linspace(0.0, 1.0, out.shape[0], dtype=np.float32)[:, None]
+
+    if is_flat_chrome or (chroma_p90 < 28.0 and (lum_p90 < 145.0 or lum_p50 < 90.0)):
+        if lum_std > 12.0 and lum_p90 > 35.0:
+            p10 = float(np.percentile(lum[mask], 10))
+            norm = np.clip((lum - p10) / max(lum_p90 - p10, 15.0), 0.0, 1.0)
+            target = 0.65 * chrome_ramp + 0.35 * (120.0 + 125.0 * norm)
+        else:
+            bevel = (0.72 + 0.28 * np.clip(normal_dot, 0.0, 1.0)) if normal_dot is not None else 1.0
+            target = chrome_ramp * bevel
+        val = np.clip(np.round(target), 0, 255).astype(np.uint8)
+        for c in range(3):
+            out[..., c] = np.where(mask, val, 0)
+    elif val_p90 < 190.0:
+        # Scale by max-channel value (not Rec.601 luma) so saturated reds/blues lift cleanly without clipping to pink.
+        gain = min(2.4, 220.0 / max(val_p90, 45.0))
+        lifted = np.clip(np.round(rgb * gain), 0, 255).astype(np.uint8)
+        out[..., :3] = np.where(mask[..., None], lifted, 0)
+
+    out[..., 3] = np.where(mask, 255, 0).astype(np.uint8)
+    out[~mask, :3] = 0
+    return out
+
+
+def _emblem_visible_mask(tri_uv: np.ndarray, tri_meta: list[tuple[str, str]], alpha_ch: np.ndarray) -> np.ndarray:
+    """Keep triangles that have at least one texel passing Forza's alpha >= 128 test (or badge_chrome)."""
+    th, tw = alpha_ch.shape
+    u_s = np.concatenate([tri_uv[:, :, 0], tri_uv[:, :, 0].mean(axis=1, keepdims=True)], axis=1)
+    v_s = np.concatenate([tri_uv[:, :, 1], tri_uv[:, :, 1].mean(axis=1, keepdims=True)], axis=1)
+    iu = np.clip(np.floor((u_s % 1.0) * tw).astype(np.int32), 0, tw - 1)
+    iv = np.clip(np.floor((v_s % 1.0) * th).astype(np.int32), 0, th - 1)
+    keep = np.zeros(len(tri_uv), dtype=bool)
+    for ti in range(len(tri_uv)):
+        if tri_meta[ti][1] == "badge_chrome" or (alpha_ch[iv[ti], iu[ti]] >= EMBLEM_ALPHA_CUT).any():
+            keep[ti] = True
+            continue
+        us, vs = (tri_uv[ti, :, 0] % 1.0) * tw, (tri_uv[ti, :, 1] % 1.0) * th
+        x0, x1 = max(0, int(math.floor(us.min()))), min(tw, int(math.ceil(us.max())) + 1)
+        y0, y1 = max(0, int(math.floor(vs.min()))), min(th, int(math.ceil(vs.max())) + 1)
+        if 0 < x1 - x0 < 512 and 0 < y1 - y0 < 512 and (alpha_ch[y0:y1, x0:x1] >= EMBLEM_ALPHA_CUT).any():
+            keep[ti] = True
+    return keep
+
+
+def _collect_adjacent_chrome(
+    tri_p: np.ndarray,
+    tri_meta: list[tuple[str, str]],
+    chrome_by_sec: dict[str, tuple[np.ndarray, np.ndarray]],
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[tuple[str, str]]]:
+    """Pull in small badge-sized rear trunk/bumper chrome lettering adjacent (< 2.2 cm) to an
+    emblem subsection (e.g. BMW M6's chrome 'M6' touching the colored '///' emblem)."""
+    extra_p, extra_n, extra_uv, extra_meta = [], [], [], []
+    for sec_name, (ch_p, ch_n) in chrome_by_sec.items():
+        sec_idx = [i for i, (sn, _) in enumerate(tri_meta) if sn == sec_name]
+        if not sec_idx:
+            continue
+        small = ((ch_p.max(axis=1) - ch_p.min(axis=1)) < 0.06).all(axis=1)
+        if not small.any():
+            continue
+        ch_p_s, ch_n_s = ch_p[small], ch_n[small]
+        emb_min, emb_max = tri_p[sec_idx].min(axis=1), tri_p[sec_idx].max(axis=1)
+        for grp in _cluster_triangles_3d(ch_p_s):
+            idx = np.array(grp, dtype=np.int32)
+            gp = ch_p_s[idx]
+            gmin, gmax = gp.min(axis=(0, 1)), gp.max(axis=(0, 1))
+            bspan = sorted((gmax - gmin).tolist())
+            if bspan[2] > 0.16 or bspan[1] > 0.06:
+                continue
+            touch = ((emb_min <= gmax + EMBLEM_CLUSTER_GAP_M) & (emb_max >= gmin - EMBLEM_CLUSTER_GAP_M)).all(axis=1)
+            if not touch.any():
+                continue
+            # Require the chrome letters to share the touching emblem's vertical baseline (drops trunk molding strips).
+            e_y0, e_y1 = float(emb_min[touch, 1].min()), float(emb_max[touch, 1].max())
+            if gmin[1] >= e_y0 - 0.015 and gmax[1] <= e_y1 + 0.015:
+                extra_p.append(gp)
+                extra_n.append(ch_n_s[idx])
+                extra_uv.append(np.zeros((len(idx), 3, 2), dtype=np.float64))
+                extra_meta.extend([(sec_name, "badge_chrome")] * len(idx))
+    return extra_p, extra_n, extra_uv, extra_meta
+
+
+def _emblem_grid_hash(bmin: np.ndarray, bmax: np.ndarray, gap: float) -> dict[tuple[int, int, int], list[int]]:
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    for i in range(len(bmin)):
+        c0, c1 = np.floor(bmin[i] / gap).astype(int), np.floor(bmax[i] / gap).astype(int)
+        if np.any(c1 - c0 > 24):
+            continue
+        for gx in range(int(c0[0]), int(c1[0]) + 1):
+            for gy in range(int(c0[1]), int(c1[1]) + 1):
+                for gz in range(int(c0[2]), int(c1[2]) + 1):
+                    grid.setdefault((gx, gy, gz), []).append(i)
+    return grid
+
+
+def _cluster_triangles_3d(tri_p: np.ndarray, gap: float = EMBLEM_CLUSTER_GAP_M) -> list[list[int]]:
+    """Group triangles whose 3D bounding boxes are within `gap` metres via spatial grid union-find."""
+    n_t = len(tri_p)
+    bmin, bmax = tri_p.min(axis=1), tri_p.max(axis=1)
+    parent = list(range(n_t))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    grid = _emblem_grid_hash(bmin, bmax, gap)
+    offsets = [(dx, dy, dz) for dx in (0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) > (0, 0, 0)]
+    for (cx, cy, cz), lst in grid.items():
+        for other in lst[1:]:
+            union(lst[0], other)
+        for dx, dy, dz in offsets:
+            nb = grid.get((cx + dx, cy + dy, cz + dz))
+            if nb is None:
+                continue
+            for a in lst:
+                for b in nb:
+                    if np.all(bmin[a] <= bmax[b] + gap) and np.all(bmin[b] <= bmax[a] + gap):
+                        union(a, b)
+    groups: dict[int, list[int]] = {}
+    for i in range(n_t):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
+def _rasterize_emblem_cluster(
+    px_x: np.ndarray,
+    px_y: np.ndarray,
+    z2: np.ndarray,
+    f_uv: np.ndarray,
+    f_cn: np.ndarray,
+    f_meta: list[tuple[str, str]],
+    normal: np.ndarray,
+    tex_rgba: np.ndarray,
+    img_w: int,
+    img_h: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Orthographically rasterize front-facing badge triangles with z-buffer and alpha-weighted RGB."""
+    th, tw = tex_rgba.shape[:2]
+    out = np.zeros((img_h, img_w, 4), np.uint8)
+    ndot = np.ones((img_h, img_w), np.float32)
+    zbuf = np.full((img_h, img_w), -1e9, np.float32)
+    for ti in range(len(px_x)):
+        xs, ys, zs = px_x[ti], px_y[ti], z2[ti]
+        bx0, bx1 = max(0, int(math.floor(xs.min()))), min(img_w, int(math.ceil(xs.max())) + 1)
+        by0, by1 = max(0, int(math.floor(ys.min()))), min(img_h, int(math.ceil(ys.max())) + 1)
+        area2d = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (ys[1] - ys[0]) * (xs[2] - xs[0])
+        if bx0 >= bx1 or by0 >= by1 or abs(area2d) < 1e-9:
+            continue
+        gy, gx = np.mgrid[by0:by1, bx0:bx1] + 0.5
+        w0 = ((xs[1] - gx) * (ys[2] - gy) - (ys[1] - gy) * (xs[2] - gx)) / area2d
+        w1 = ((xs[2] - gx) * (ys[0] - gy) - (ys[2] - gy) * (xs[0] - gx)) / area2d
+        w2 = 1.0 - w0 - w1
+        inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        if not inside.any():
+            continue
+        z = w0[inside] * zs[0] + w1[inside] * zs[1] + w2[inside] * zs[2]
+        tri_ndot = float(np.clip(np.dot(f_cn[ti], normal), 0.0, 1.0))
+        if f_meta[ti][1] == "badge_chrome":
+            shade = int(round(170 + 55 * tri_ndot))
+            sample = np.full((len(z), 4), (shade, shade, shade, 255), np.uint8)
+        else:
+            u = w0[inside] * f_uv[ti, 0, 0] + w1[inside] * f_uv[ti, 1, 0] + w2[inside] * f_uv[ti, 2, 0]
+            v = w0[inside] * f_uv[ti, 0, 1] + w1[inside] * f_uv[ti, 1, 1] + w2[inside] * f_uv[ti, 2, 1]
+            fx, fy = (u % 1.0) * tw - 0.5, (v % 1.0) * th - 0.5
+            ix0, iy0 = np.floor(fx).astype(np.int32), np.floor(fy).astype(np.int32)
+            dx, dy = fx - ix0, fy - iy0
+            ix0c, ix1c = np.clip(ix0, 0, tw - 1), np.clip(ix0 + 1, 0, tw - 1)
+            iy0c, iy1c = np.clip(iy0, 0, th - 1), np.clip(iy0 + 1, 0, th - 1)
+            c00, c10 = tex_rgba[iy0c, ix0c].astype(np.float32), tex_rgba[iy0c, ix1c].astype(np.float32)
+            c01, c11 = tex_rgba[iy1c, ix0c].astype(np.float32), tex_rgba[iy1c, ix1c].astype(np.float32)
+            b00, b10, b01, b11 = (1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy
+            a_out = b00 * c00[:, 3] + b10 * c10[:, 3] + b01 * c01[:, 3] + b11 * c11[:, 3]
+            w00, w10, w01, w11 = b00 * c00[:, 3], b10 * c10[:, 3], b01 * c01[:, 3], b11 * c11[:, 3]
+            wsum = np.maximum(w00 + w10 + w01 + w11, 1e-6)
+            rgb_out = (
+                w00[:, None] * c00[:, :3]
+                + w10[:, None] * c10[:, :3]
+                + w01[:, None] * c01[:, :3]
+                + w11[:, None] * c11[:, :3]
+            ) / wsum[:, None]
+            sample = np.empty((len(z), 4), np.uint8)
+            sample[:, :3] = np.clip(np.round(rgb_out), 0, 255).astype(np.uint8)
+            sample[:, 3] = np.clip(np.round(a_out), 0, 255).astype(np.uint8)
+        ys_i, xs_i = np.nonzero(inside)
+        py_i, px_i = by0 + ys_i, bx0 + xs_i
+        better = (sample[:, 3] >= EMBLEM_ALPHA_CUT) & (z >= zbuf[py_i, px_i] - 1e-4)
+        if better.any():
+            zbuf[py_i[better], px_i[better]] = z[better]
+            out[py_i[better], px_i[better]] = sample[better]
+            ndot[py_i[better], px_i[better]] = tri_ndot
+    return out, ndot
+
+
+def _build_cluster_candidate(
+    cp: np.ndarray,
+    cn: np.ndarray,
+    cfn: np.ndarray,
+    cuv: np.ndarray,
+    ca: np.ndarray,
+    cmeta: list[tuple[str, str]],
+    tex_rgba: np.ndarray,
+) -> dict | None:
+    if float(ca.sum()) < 1e-6:
+        return None
+    normal = _pca_surface_normal(cp, cn, ca)
+    if normal is None:
+        return None
+    front = ((cfn * normal[None, :]).sum(axis=1) > 0.05) | ((cn * normal[None, :]).sum(axis=1) > 0.15)
+    if not front.any():
+        return None
+    world_up = np.array([0.0, 0.0, -1.0]) if abs(float(normal[1])) > 0.92 else np.array([0.0, 1.0, 0.0])
+    right = np.cross(world_up, normal)
+    right /= np.linalg.norm(right)
+    up = np.cross(normal, right)
+    up /= np.linalg.norm(up)
+
+    centroid = (cp[front].mean(axis=1) * ca[front, None]).sum(axis=0) / float(ca[front].sum())
+    x, y, z = float(centroid[0]), float(centroid[1]), float(centroid[2])
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    if nz > 0.35 and z > 0.5:
+        zone = "rear_center" if abs(x) < 0.10 else ("rear_left" if x < 0 else "rear_right")
+    elif abs(nx) > 0.65:
+        zone = "side_fender" if z < 0.0 else "side_rear"
+    else:
+        return None
+
+    rel = cp[front] - centroid[None, None, :]
+    x2, y2, z2 = (
+        (rel * right[None, None, :]).sum(axis=2),
+        -(rel * up[None, None, :]).sum(axis=2),
+        (rel * normal[None, None, :]).sum(axis=2),
+    )
+    x0, x1, y0, y1 = float(x2.min()), float(x2.max()), float(y2.min()), float(y2.max())
+    w_m, h_m = x1 - x0, y1 - y0
+    if not (0.015 <= w_m <= 0.65 and 0.005 <= h_m <= 0.25):
+        return None
+
+    f_uv, f_cn = cuv[front], cn[front]
+    f_meta = [m for m, k in zip(cmeta, front) if k]
+    scale = min(294.0 / w_m, 108.0 / h_m)
+    img_w, img_h = max(8, int(math.ceil(w_m * scale)) + 2), max(8, int(math.ceil(h_m * scale)) + 2)
+    out, ndot = _rasterize_emblem_cluster(
+        (x2 - x0) * scale + 1.0, (y2 - y0) * scale + 1.0, z2, f_uv, f_cn, f_meta, normal, tex_rgba, img_w, img_h
+    )
+    on = out[..., 3] >= EMBLEM_ALPHA_CUT
+    if not on.any():
+        return None
+    ys_on, xs_on = np.nonzero(on)
+    cy0, cy1, cx0, cx1 = int(ys_on.min()), int(ys_on.max()) + 1, int(xs_on.min()), int(xs_on.max()) + 1
+    cropped, c_ndot = out[cy0:cy1, cx0:cx1], ndot[cy0:cy1, cx0:cx1]
+    ow_m, oh_m = (cx1 - cx0) / scale, (cy1 - cy0) / scale
+    aspect = ow_m / max(oh_m, 1e-6)
+    if not (0.052 <= ow_m <= 0.55 and 0.008 <= oh_m <= 0.14 and 1.4 <= aspect <= 10.5):
+        return None
+
+    mask = cropped[..., 3] >= EMBLEM_ALPHA_CUT
+    fill, col_cov = float(mask.mean()), float(mask.any(axis=0).mean())
+    if fill < 0.12 or col_cov < 0.55:
+        return None
+    rgb_on = cropped[mask, :3].astype(np.float32)
+    lum_std = float(np.std(0.299 * rgb_on[:, 0] + 0.587 * rgb_on[:, 1] + 0.114 * rgb_on[:, 2]))
+    if fill > 0.94 and lum_std < 12.0:
+        return None
+
+    th, tw = tex_rgba.shape[:2]
+    non_ch = [i for i, (_, m) in enumerate(f_meta) if m != "badge_chrome"]
+    uv_max = 0.0
+    if non_ch:
+        uv_flat = f_uv[non_ch].reshape(-1, 2)
+        uv_w = float((uv_flat[:, 0].max() - uv_flat[:, 0].min()) * tw) * (ow_m / max(w_m, 1e-6))
+        uv_h = float((uv_flat[:, 1].max() - uv_flat[:, 1].min()) * th) * (oh_m / max(h_m, 1e-6))
+        uv_max = max(uv_w, uv_h)
+    is_3d_modeled = len(f_meta) >= 20 and (uv_max < 16.0 or not non_ch)
+    if not is_3d_modeled and uv_max < 24.0 and len(f_meta) < 20:
+        return None
+
+    styled = _style_emblem_plate(cropped, c_ndot, is_flat_chrome=is_3d_modeled and lum_std < 10.0)
+    return {
+        "img": styled,
+        "raw": cropped,
+        "zone": zone,
+        "w_cm": ow_m * 100.0,
+        "h_cm": oh_m * 100.0,
+        "aspect": aspect,
+        "pos": (x, y, z),
+        "nrm": (nx, ny, nz),
+    }
+
+
+def _collect_carbin_badge_tris(sections: list) -> tuple[list, list, list, list, dict]:
+    from dsfforza.formats import carbin
+
+    tri_p_list, tri_n_list, tri_uv_list, tri_meta = [], [], [], []
+    chrome_by_sec: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for sec in sections:
+        sn = sec.name.lower()
+        if sn.startswith(EMBLEM_EXCLUDE_SECTIONS):
+            continue
+        cand_subs = [s for s in sec.subsections if s.material.lower() in EMBLEM_MATERIALS]
+        if not cand_subs:
+            continue
+        best_lod = min(s.lod for s in cand_subs)
+        for sub in cand_subs:
+            if sub.lod != best_lod:
+                continue
+            tris = carbin.sub_tri_array(sub)
+            if len(tris) == 0:
+                continue
+            pos, nrm, uv0, _, _ = carbin.pool_arrays(sec.vertices_for(sub))
+            xo, xs, yo, ys = sub.uv_transform[:4]
+            uv = uv0 * (xs, ys) + (xo, yo)
+            tri_p_list.append(pos[tris])
+            tri_n_list.append(nrm[tris])
+            tri_uv_list.append(uv[tris])
+            tri_meta.extend([(sec.name, sub.material.lower())] * len(tris))
+        if sn in EMBLEM_CHROME_SECTIONS:
+            cp_l, cn_l = [], []
+            for sub in sec.subsections:
+                if sub.lod == best_lod and sub.material.lower() == "chrome":
+                    tris = carbin.sub_tri_array(sub)
+                    if len(tris):
+                        pos, nrm, _, _, _ = carbin.pool_arrays(sec.vertices_for(sub))
+                        cp_l.append(pos[tris])
+                        cn_l.append(nrm[tris])
+            if cp_l:
+                chrome_by_sec[sec.name] = (np.concatenate(cp_l, axis=0), np.concatenate(cn_l, axis=0))
+    return tri_p_list, tri_n_list, tri_uv_list, tri_meta, chrome_by_sec
+
+
+def _extract_emblem_clusters(car_dir: Path, media: str, gamedbs: list[Path] | None = None) -> list[dict]:
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert.forza2dsf import materials as f2d_mat
+    from dsfforza.formats import carbin
+
+    if not car_dir.is_dir():
+        return []
+    cb = next((p for p in car_dir.iterdir() if p.is_file() and p.name.lower() == f"{media.lower()}.carbin"), None)
+    if cb is None:
+        return []
+    try:
+        tex_path = fm.texture_path(car_dir, fm.NODAMAGE)
+        w, h, px = read_xds_rgba(tex_path.read_bytes())
+        all_sections = carbin.parse(cb.read_bytes())
+    except (OSError, ValueError, carbin.CarbinError):
+        return []
+    tex_rgba = np.frombuffer(bytes(px), np.uint8).reshape(h, w, 4)
+    sections = f2d_mat.vanilla_sections(all_sections, name=media, gamedb=gamedbs or None)
+    tri_p_list, tri_n_list, tri_uv_list, tri_meta, chrome_by_sec = _collect_carbin_badge_tris(sections)
+    if not tri_p_list:
+        return []
+    tri_p, tri_n, tri_uv = np.concatenate(tri_p_list), np.concatenate(tri_n_list), np.concatenate(tri_uv_list)
+    keep_vis = _emblem_visible_mask(tri_uv, tri_meta, tex_rgba[..., 3])
+    tri_p, tri_n, tri_uv = tri_p[keep_vis], tri_n[keep_vis], tri_uv[keep_vis]
+    tri_meta = [m for m, k in zip(tri_meta, keep_vis) if k]
+    if not len(tri_p):
+        return []
+    extra_p, extra_n, extra_uv, extra_meta = _collect_adjacent_chrome(tri_p, tri_meta, chrome_by_sec)
+    if extra_p:
+        tri_p = np.concatenate([tri_p, *extra_p])
+        tri_n = np.concatenate([tri_n, *extra_n])
+        tri_uv = np.concatenate([tri_uv, *extra_uv])
+        tri_meta.extend(extra_meta)
+
+    fn = np.cross(tri_p[:, 1] - tri_p[:, 0], tri_p[:, 2] - tri_p[:, 0])
+    areas = 0.5 * np.linalg.norm(fn, axis=1)
+    keep = areas > 1e-9
+    tri_p, tri_n, tri_uv, areas, fn = tri_p[keep], tri_n[keep], tri_uv[keep], areas[keep], fn[keep]
+    tri_meta = [m for m, k in zip(tri_meta, keep) if k]
+    if not len(tri_p):
+        return []
+    fn_unit = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-9)
+    vn_mean = tri_n.mean(axis=1)
+    vn_len = np.linalg.norm(vn_mean, axis=1, keepdims=True)
+    vn_unit = np.where(vn_len > 1e-6, vn_mean / np.maximum(vn_len, 1e-6), fn_unit)
+
+    out = []
+    for idxs in _cluster_triangles_3d(tri_p):
+        idx = np.array(idxs, dtype=np.int32)
+        cand = _build_cluster_candidate(
+            tri_p[idx], vn_unit[idx], fn_unit[idx], tri_uv[idx], areas[idx], [tri_meta[i] for i in idxs], tex_rgba
+        )
+        if cand is not None:
+            out.append(cand)
+    return out
+
+
+def _are_mirror_symmetric(a: dict, b: dict) -> bool:
+    ax, ay, az = a["pos"]
+    bx, by, bz = b["pos"]
+    if ax * bx >= 0 or abs(ax + bx) > 0.08 or abs(ay - by) > 0.06 or abs(az - bz) > 0.08:
+        return False
+    if abs(a["w_cm"] - b["w_cm"]) / max(a["w_cm"], b["w_cm"]) > 0.18:
+        return False
+    if abs(a["h_cm"] - b["h_cm"]) / max(a["h_cm"], b["h_cm"]) > 0.18:
+        return False
+    ga, aa = _emblem_gray_alpha(a["raw"], 32, 16)
+    gb, ab = _emblem_gray_alpha(b["raw"], 32, 16)
+    sim = max(
+        _emblem_ncc(aa, ab),
+        _emblem_ncc(aa, ab[:, ::-1]),
+        _emblem_ncc(ga * aa, gb * ab),
+        _emblem_ncc(ga * aa, (gb * ab)[:, ::-1]),
+    )
+    return sim >= 0.72
+
+
+def _combine_emblems_side_by_side(left_img: np.ndarray, right_img: np.ndarray) -> np.ndarray:
+    h = min(max(left_img.shape[0], right_img.shape[0], 34), 68)
+    im_l, im_r = Image.from_array(left_img).fit(240, h), Image.from_array(right_img).fit(240, h)
+    gap = max(4, round(min(im_l.h, im_r.h) * 0.28))
+    out_h = max(im_l.h, im_r.h)
+    out = Image(im_l.w + gap + im_r.w, out_h)
+    out.paste(im_l, 0, (out_h - im_l.h) // 2)
+    out.paste(im_r, im_l.w + gap, (out_h - im_r.h) // 2)
+    return out.array()
+
+
+def _pick_emblem_from_kept(kept: list[dict]) -> np.ndarray | None:
+    def _rank_rear(c: dict) -> float:
+        return -(c["mod_sim"] * 2.0 + min(c["w_cm"], 25.0) / 25.0)
+
+    rl = sorted((c for c in kept if c["zone"] == "rear_left"), key=_rank_rear)
+    rr = sorted((c for c in kept if c["zone"] == "rear_right"), key=_rank_rear)
+    rc = sorted((c for c in kept if c["zone"] == "rear_center"), key=lambda c: -c["mod_sim"])
+    sd = sorted((c for c in kept if c["zone"].startswith("side_")), key=lambda c: -c["mod_sim"])
+    best_rc = rc[0] if rc and rc[0]["mod_sim"] >= 0.44 else None
+
+    if rl or rr:
+        best_off_mod = max((c["mod_sim"] for c in rl[:1] + rr[:1]), default=0.0)
+        if best_rc is not None and best_rc["mod_sim"] >= max(0.48, best_off_mod + 0.15):
+            return best_rc["img"]
+        if rl and rr:
+            a, b = rl[0], rr[0]
+            comb = _combine_emblems_side_by_side(a["img"], b["img"])
+            if abs(a["pos"][1] - b["pos"][1]) <= 0.20 and comb.shape[1] / max(1, comb.shape[0]) <= 9.0:
+                return comb
+            return (a if (a["mod_sim"], a["w_cm"]) >= (b["mod_sim"], b["w_cm"]) else b)["img"]
+        return (rl[0] if rl else rr[0])["img"]
+    if best_rc is not None:
+        return best_rc["img"]
+    if sd and sd[0]["mod_sim"] >= 0.46:
+        return sd[0]["img"]
+    return None
+
+
+def _select_emblem_plate(
+    clusters: list[dict],
+    make: str,
+    model: str,
+    *,
+    family: str | None = None,
+    logo_parts: list[np.ndarray] = (),
+    max_w: int = EMBLEM_PLATE_BOX[0],
+    max_h: int = EMBLEM_PLATE_BOX[1],
+) -> Image | None:
+    if not clusters:
+        return None
+    sym_ids = {
+        cid
+        for a in clusters
+        if a["zone"] == "rear_left"
+        for b in clusters
+        if b["zone"] == "rear_right" and _are_mirror_symmetric(a, b)
+        for cid in (id(a), id(b))
+    }
+    mk_words = _make_word_candidates(make)
+    mod_words = _model_word_candidates(model, mk_words, family)
+    kept = []
+    for c in clusters:
+        if id(c) in sym_ids:
+            continue
+        l_sim = max((_logo_similarity(c["raw"], lp) for lp in logo_parts), default=0.0)
+        if l_sim >= 0.46:
+            continue
+        mk_sim = max((_word_match_score(c["raw"], w, allow_subcrop=True) for w in mk_words), default=0.0)
+        mod_sim = max((_word_match_score(c["raw"], w) for w in mod_words), default=0.0)
+        if (mk_sim >= 0.29 and mk_sim >= mod_sim + 0.12) or (l_sim >= 0.34 and mk_sim >= 0.20 and mk_sim > mod_sim):
+            continue
+        if c["w_cm"] < 6.0 and c["aspect"] < 2.2 and mod_sim < 0.45:
+            continue
+        kept.append({**c, "mod_sim": mod_sim})
+    chosen = _pick_emblem_from_kept(kept) if kept else None
+    if chosen is None:
+        return None
+    plate = Image.from_array(chosen).fit(max_w, max_h)
+    plate.kind = "plate"
+    return plate
+
+
+def _forza_car_cache_dir(media: str, game: str | None = None, cache_root: Path | None = None) -> Path | None:
+    import os
+
+    root = cache_root
+    if root is None:
+        env = os.environ.get("DSFFORZA_CACHE_DIR")
+        root = Path(env) if env else REPO / "out" / "cache"
+    order = ([game.lower()] if game else []) + [g for g in ("fh1", "fm4") if not game or g != game.lower()]
+    for gname in order:
+        cand = root / gname / media
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _default_gamedbs() -> list[Path]:
+    return [p for p in (REPO / "out" / "db" / "fh1_gamedb.slt", REPO / "out" / "db" / "fm4_gamedb.slt") if p.is_file()]
+
+
+def emblem_nameplate(
+    car_dir: Path | None,
+    media: str,
+    make: str,
+    model: str,
+    *,
+    family: str | None = None,
+    logo: Image | None = None,
+    gamedbs: list[Path] | None = None,
+    max_w: int = EMBLEM_PLATE_BOX[0],
+    max_h: int = EMBLEM_PLATE_BOX[1],
+) -> Image | None:
+    """Extract and style a Forza car's exterior model-script emblem as a `vehicles_font`
+    nameplate, or return None to fall back to `nameplate()`. Safe when `car_dir`, `.carbin`,
+    `nodamage.xds`, `gamedb.slt` or `logo` is missing (returns None without raising)."""
+    if car_dir is None or not Path(car_dir).is_dir():
+        return None
+    clusters = _extract_emblem_clusters(Path(car_dir), media, gamedbs=gamedbs)
+    if not clusters:
+        return None
+    logo_parts = _split_logo_parts(logo) if logo is not None else []
+    return _select_emblem_plate(clusters, make, model, family=family, logo_parts=logo_parts, max_w=max_w, max_h=max_h)
+
+
+def _emblem_plate_task(args: tuple) -> tuple[str, Image | None]:
+    car_dir, media, make, model, family, logo_rgba, gamedbs = args
+    logo = Image(*logo_rgba) if logo_rgba is not None else None
+    return media, emblem_nameplate(car_dir, media, make, model, family=family, logo=logo, gamedbs=gamedbs)
+
+
+def _collect_emblem_plates(
+    cars: list[dict],
+    texts: dict[str, dict],
+    models: dict,
+    norm_models: dict,
+    overrides: dict[str, str],
+    logos,
+    *,
+    jobs: int = 1,
+    cache_root: Path | None = None,
+) -> dict[str, Image]:
+    """Extract Forza emblem nameplates for cars without a vanilla stock plate or `--name` override."""
+    gamedbs = _default_gamedbs()
+    tasks = []
+    for car in cars:
+        media = car["media"]
+        if media in overrides:
+            continue
+        t = texts[media]
+        key = t.get("dsf_make") or dsf_make(t["make"], t["model"])
+        if stock_model(models, key, t["model"], norm_models) is not None:
+            continue
+        car_dir = _forza_car_cache_dir(media, car.get("game"), cache_root=cache_root)
+        if car_dir is None:
+            continue
+        logo = logos(key) or logos(t["make"])
+        logo_rgba = (logo.w, logo.h, bytes(logo.px)) if logo is not None else None
+        tasks.append((car_dir, media, t["make"], t["model"], t.get("family"), logo_rgba, gamedbs))
+    if not tasks:
+        return {}
+    if jobs > 1 and len(tasks) > 3:
+        from dsfforza.build import jobpool
+
+        with jobpool.executor(
+            min(jobs, len(tasks)), "emblem plates", 250_000_000, initializer=_start_render_process
+        ) as ex:
+            results = list(ex.map(_emblem_plate_task, tasks, chunksize=max(1, min(8, len(tasks) // max(1, jobs)))))
+    else:
+        results = [_emblem_plate_task(task) for task in tasks]
+    return {media: img for media, img in results if img is not None}
+
+
 # A text badge's height in the glyph cell (logo badges fill BADGE_BOX). TODO(fit, #139): chosen by
 # eye; vanilla's lettered badges (DODGE, SHELBY, MCLAREN, GMC, ...) are 10 to 35 high at the cell's width.
 TEXT_BADGE_H = 30
@@ -3097,10 +3983,19 @@ def car_texts(cars: list[dict], isos: list[Path] | None = None) -> dict[str, dic
 
 
 def plan_glyphs(
-    cars: list[dict], texts: dict[str, dict], makes: dict, models: dict, free: list[int], logos
+    cars: list[dict],
+    texts: dict[str, dict],
+    makes: dict,
+    models: dict,
+    free: list[int],
+    logos,
+    *,
+    plates: dict[str, Image] | None = None,
 ) -> tuple[dict, dict, dict]:
     """Assign Manufacturer/Model codes. Returns ({media: entry fields},
     {code: Image}, notes). `logos(make)` gives the Forza logo Image or None.
+    `plates`, when given, maps `media -> Image` for Forza emblem nameplates
+    (cars without an entry fall back to `nameplate()`).
 
     Vanilla badges and plates are reused where DSF has the maker or the model
     (or its family) under that maker. New badges are one per maker, new
@@ -3111,7 +4006,16 @@ def plan_glyphs(
     rest (the HUD then shows nothing there, rather than the host's)."""
     entries: dict[str, dict] = {car["media"]: {} for car in cars}
     glyphs: dict[int, Image] = {}
-    notes = {"badges": {}, "plates": {}, "family_plates": [], "blank_plate": [], "blank_badge": [], "no_logo": []}
+    notes = {
+        "badges": {},
+        "plates": {},
+        "emblem_plates": [],
+        "family_plates": [],
+        "blank_plate": [],
+        "blank_badge": [],
+        "no_logo": [],
+    }
+    emblem_map = plates or {}
     free = list(free)
     new_makes: dict[str, list[str]] = {}
     for car in cars:
@@ -3180,9 +4084,14 @@ def plan_glyphs(
             for media in new_makes[key]:
                 entries[media]["Manufacturer"] = code
         else:
-            glyphs[code] = nameplate(key)
+            emblem_hit = next(
+                (emblem_map[m] for m in plate_cars[key] if m in emblem_map and texts[m]["model"] == key), None
+            )
+            glyphs[code] = emblem_hit if emblem_hit is not None else nameplate(key)
             glyphs[code].kind = "plate"
             notes["plates"][key] = code
+            if emblem_hit is not None:
+                notes["emblem_plates"].extend(plate_cars[key])
             for media in plate_cars[key]:
                 entries[media]["Model"] = code
     blanks = {}
@@ -3203,21 +4112,30 @@ def plan_glyphs(
 
 
 def plan_wide_glyphs(
-    cars: list[dict], texts: dict[str, dict], makes: dict, models: dict, logos, first: int = WIDE_FIRST
+    cars: list[dict],
+    texts: dict[str, dict],
+    makes: dict,
+    models: dict,
+    logos,
+    first: int = WIDE_FIRST,
+    *,
+    plates: dict[str, Image] | None = None,
 ) -> tuple[dict, dict, dict]:
     """16-bit codes for dsfcars.asi [hud]: {media: {ManufacturerGlyph,
     ModelGlyph}}, {code: Image}, notes. Run after plan_glyphs (which sets
     texts[media]["dsf_make"]). A car whose maker DSF has keeps the vanilla badge
     (no ManufacturerGlyph), else one new badge per maker from the Forza logo;
-    a car whose exact model DSF has keeps the vanilla plate, else one plate per
-    name (its full name, no family fallback). No budget: codes from `first`
+    a car whose exact model DSF has keeps the vanilla plate, else its Forza
+    emblem script from `plates` (when present) or a typeset plate per name
+    (its full name, no family fallback). No budget: codes from `first`
     up, badges then plates, each sorted by name. Manufacturer/Model from
     plan_glyphs stay as the fallback for a game without the plugin."""
     entries: dict[str, dict] = {car["media"]: {} for car in cars}
     glyphs: dict[int, Image] = {}
-    notes = {"badges": {}, "plates": {}, "no_logo": [], "first": first}
+    notes = {"badges": {}, "plates": {}, "emblem_plates": [], "no_logo": [], "first": first}
+    emblem_map = plates or {}
     badge_cars: dict[str, list[str]] = {}
-    plate_cars: dict[str, list[str]] = {}
+    plate_groups: dict[tuple[str, bytes | None], tuple[Image | None, list[str]]] = {}
     norm_models = normalized_models(models)
     for car in cars:
         media, t = car["media"], texts[car["media"]]
@@ -3225,7 +4143,11 @@ def plan_wide_glyphs(
         if key not in makes:
             badge_cars.setdefault(key, []).append(media)
         if stock_model(models, key, t["model"], norm_models) is None:
-            plate_cars.setdefault(t["model"], []).append(media)
+            emblem = emblem_map.get(media)
+            pkey = (t["model"], bytes(emblem.px) if emblem is not None else None)
+            if pkey not in plate_groups:
+                plate_groups[pkey] = (emblem, [])
+            plate_groups[pkey][1].append(media)
     code = first
     for key in sorted(badge_cars):
         logo = logos(key) or logos(texts[badge_cars[key][0]]["make"])
@@ -3237,11 +4159,14 @@ def plan_wide_glyphs(
         for media in badge_cars[key]:
             entries[media]["ManufacturerGlyph"] = code
         code += 1
-    for text in sorted(plate_cars):
-        glyphs[code] = nameplate(text)
+    for (text, _sig), (emblem, medias) in sorted(plate_groups.items(), key=lambda kv: (kv[0][0], kv[1][1][0])):
+        glyphs[code] = emblem if emblem is not None else nameplate(text)
         glyphs[code].kind = "plate"
-        notes["plates"][text] = code
-        for media in plate_cars[text]:
+        note_key = text if text not in notes["plates"] else f"{text} ({medias[0]})"
+        notes["plates"][note_key] = code
+        if emblem is not None:
+            notes["emblem_plates"].extend(medias)
+        for media in medias:
             entries[media]["ModelGlyph"] = code
         code += 1
     if code > 0xD800:
@@ -3541,21 +4466,30 @@ def _build(
 
     for t in texts.values():  # plan_glyphs sets the same; the pictures' logos need it first
         t["dsf_make"] = dsf_make(t["make"], t["model"])
+    font_sheet, font_records = glyph_images(fonts)
+    norm_models = normalized_models(models)
+    emblem_plates = _collect_emblem_plates(data["cars"], texts, models, norm_models, names, logos, jobs=jobs)
+    import hashlib
+
+    plate_digests = {m: hashlib.sha256(bytes(img.px)).hexdigest() for m, img in emblem_plates.items()}
+
+    def _cache_inputs(media: str) -> dict:
+        return {"text": texts[media], "thumbnails": thumbnails, "plate": plate_digests.get(media, "text")}
+
     cached = {}
     if cache is not None:
         for car in data["cars"]:
-            hit = cache.get(car, {"text": texts[car["media"]], "thumbnails": thumbnails})
+            hit = cache.get(car, _cache_inputs(car["media"]))
             if hit is not None:
                 cached[car["spool_id"]] = hit
-
-    font_sheet, font_records = glyph_images(fonts)
-    norm_models = normalized_models(models)
 
     def parts(car: dict):
         """The picture's badge and plate: the glyphs the HUD shows with dsfcars.asi
         (compose_picture), the vanilla badge of a maker DSF has, else badge_glyph of the Forza
-        logo (plan_wide_glyphs); the vanilla plate of a model DSF has, else nameplate()."""
-        t = texts[car["media"]]
+        logo (plan_wide_glyphs); the vanilla plate of a model DSF has, else the Forza emblem
+        script when available, else nameplate()."""
+        media = car["media"]
+        t = texts[media]
         key = t["dsf_make"]
         badge = vanilla_glyph(font_sheet, font_records, makes[key][0], "badge") if key in makes else None
         if badge is None:
@@ -3563,7 +4497,7 @@ def _build(
         stock = stock_model(models, key, t["model"], norm_models)
         plate = vanilla_glyph(font_sheet, font_records, stock[0], "plate") if stock else None
         if plate is None:
-            plate = nameplate(t["model"])
+            plate = emblem_plates.get(media) or nameplate(t["model"])
             plate.kind = "plate"
         return badge, plate
 
@@ -3577,14 +4511,20 @@ def _build(
         archive_of = lambda _sid: archive  # noqa: E731 - the one archive of every car
     with _Renders(archive_of, data["cars"], ui, jobs, thumbnails, set(cached), backdrop, template) as renders:
         # The pictures' nameplates and the logos, drawn in the render processes first.
-        wanted = [k for t in texts.values() for k in picture_plate_keys(t["model"]) if k not in _TEXT_PLATES]
+        wanted = [
+            k
+            for media, t in texts.items()
+            if media not in emblem_plates
+            for k in picture_plate_keys(t["model"])
+            if k not in _TEXT_PLATES
+        ]
         logo_makes = [m for t in texts.values() for m in (t["dsf_make"], t["make"]) if m not in logo_cache]
         plates, found = renders.prefetch(wanted, logo_makes, isos)
         _TEXT_PLATES.update(plates)
         logo_cache.update(found)
         out_dir.mkdir(parents=True, exist_ok=True)
         renders.submit(parts, preview_path)  # they render while the plates below are drawn
-        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos)
+        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos, plates=emblem_plates)
         pictures, hud, report = {}, {}, {"_codes": notes}
         # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
         undrawn = {
@@ -3597,7 +4537,9 @@ def _build(
             report["_undrawn_characters"] = undrawn
             log(f"warning: the nameplate font has no strokes for {''.join(sorted(set(''.join(undrawn.values()))))!r}")
         if wide_glyphs:
-            wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(data["cars"], texts, makes, models, logos)
+            wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(
+                data["cars"], texts, makes, models, logos, plates=emblem_plates
+            )
             for media, fields in wide.items():
                 planned[media].update(fields)
             glyphs.update(wide_glyph_images)
@@ -3638,8 +4580,19 @@ def _build(
             entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
             hud[sid] = entry
             if cache is not None:
-                cache.put(car, {"text": t, "thumbnails": thumbnails}, pictures[name], source)
-            report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
+                cache.put(car, _cache_inputs(media), pictures[name], source)
+            plate_source = (
+                "vanilla"
+                if stock_model(models, t["dsf_make"], t["model"], norm_models) is not None
+                else ("emblem" if media in emblem_plates else "text")
+            )
+            report[media] = {
+                "spool_id": sid,
+                "picture": name,
+                "picture_source": source,
+                "plate_source": plate_source,
+                **entry,
+            }
             wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
             log(
                 f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "

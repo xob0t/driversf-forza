@@ -1,6 +1,6 @@
 # Garage pictures, HUD badge and model name
 
-Updated: 2026-12-17
+Updated: 2026-12-21
 
 How DSF shows a car's picture, maker badge and model name, and how ported cars get their
 own. Code: `src/dsfforza/game/gui_assets.py`, `src/dsfforza/game/car_render.py`,
@@ -435,6 +435,112 @@ names remain byte-identical (`tests/test_speed.py`, `tests/test_nameplates.py`);
 remaining undrawn characters are logged in `_undrawn_characters`. Confirmed-runtime on HUD
 and garage cards (`REVENTÓN`, `MURCIÉLAGO`, `TT COUPÉ / S-LINE`, `#02 AUDI A4`).
 
+### Model-script nameplates from Forza emblems (`#139`)
+
+**Vanilla `vehicles_font` plate measurements (confirmed-static, 128 mapped / 141 total model
+plates, codes `67..251`):**
+
+- **Geometry in the `99 x 99` cell:** width `19..100` px (median `97`, p90 `99`), height
+  `8..47` px (p10 `12`, median `21`, p75 `30`, p90 `37`), aspect `0.45..12.25` (p10 `2.46`,
+  median `4.57`, p90 `8.17`), vertical centre `17.5..33.5` (median `25.0`).
+- **Luminance & colour (opaque pixels, `alpha >= 128`):** `LumP10` median `85.7`, `LumP50`
+  median `186.0` (p25 `157.4`, p75 `211.8`), `LumP90` median `238.0` (p10 `211.2`, p25
+  `229.4`); top/mid/bottom thirds median luminance `197.5 / 192.1 / 171.4`; neutral pixel
+  blue/red ratio `1.00`. `31 / 128` plates carry authentic colour accents (`SatP90 > 0.25`,
+  e.g. red `Ti`, `RS`, `R/T`, `Z06`, `F1`, blue `ZR1`, gold `TRANS AM`).
+
+**Forza emblem source (confirmed-static across 721 unique cached Forza cars: 175 FH1, 546 FM4):**
+
+- Exterior model badges live on stock sections (`forza2dsf.materials.vanilla_sections`,
+  excluding `headlight*`, `taillight*`, `interior*`, `wheel*`, `caliper*`, `rotor*`,
+  `seat*`, `steering*`, `dash*`, `engine*`, `exhaust*`, `undercarriage*`, `mirror*`,
+  `cage*`, `glass*`, `lexan*`) at each section's finest LOD in `<media>.carbin` under
+  techniques `emblem` (`643` cars), `badge` (`704` cars), and `badge_chrome` (`11` cars),
+  plus small rear `trunk`/`bumperRa` `chrome` lettering within `2.2 cm` of visible emblem
+  triangles (per-component bounded `<= 16 x 6 cm` with `+-1.5 cm` vertical Y-baseline
+  overlap, capturing hybrid emblems such as `BMW_M6_13`'s chrome `M6` touching the
+  coloured `///` `emblem` while excluding chrome trunk moldings).
+- **Atlas pairing:** main-carbin (`LOD1+`) UVs always sample `nodamage.xds`
+  (`forza_materials.texture_path(folder, NODAMAGE)`), never `nodamage_LOD0.xds` (which
+  belongs to `_lod0`/`_cockpit` carbins and has different UV layouts on several cars, e.g.
+  `AUD_A4Avant_04` and `DOD_Durango_99`). Forza's alpha-test cutoff is `alpha >= 128`.
+
+**Roster-wide selection and rendering rules (`gui_assets.emblem_nameplate`, zero per-car
+exceptions):**
+
+1. **3D spatial clustering & orthographic projection:** visible triangles (`alpha >= 128`
+   or `badge_chrome`) are grouped by `2.2 cm` 3D bounding-box proximity (merges 3D-extruded
+   multi-letter scripts like `370Z`, `S 2000`, `SLS`, `///AMG`, `M3`, `M5`, `M6`, `RX-7`
+   while separating adjacent trunk keyholes and trim bezels). Each cluster's outward surface
+   normal is its smallest-variance 3D PCA principal axis (oriented outward by area-weighted
+   mean vertex normal, avoiding bevel skew) and rasterized orthographically at 3x
+   supersampling with z-buffering and alpha-weighted bilinear RGB interpolation (preventing
+   alpha-0 filler bleed).
+2. **Physical & geometric filters:** width `5.2..55 cm`, height `0.8..14 cm`, aspect
+   `1.4..10.5`, alpha fill `>= 0.12`, horizontal column coverage `>= 0.55` (drops scattered
+   rivets), non-uniform luminance on solid blocks (`fill <= 0.94` or `std >= 12`), minimum UV
+   span `>= 24` texels unless 3D-modeled (`>= 20` triangles), and mirror-symmetric rear
+   hardware pairs (`x1 * x2 < 0`, `|x1 + x2| <= 8 cm`, size within `18%`, NCC `>= 0.72`)
+   removed.
+3. **Maker logo & wordmark exclusion:** every candidate is compared against the car's
+   `ForzaUI.logo(make)` plus its transparent-gap-separated horizontal/vertical symbol and
+   wordmark bands (alpha/Sobel/grayscale NCC `>= 0.46` rejected) and against clean-stroke
+   silhouettes of `make` tokens (including right-82% sub-crops for `[icon] MAKER` badges;
+   rejected when `mk_sim >= 0.29` and `mk_sim >= mod_sim + 0.12`, with `make` words excluded
+   from `model` matches so `"1999 LOTUS ELISE SPORT"` still rejects standalone `LOTUS`).
+   Unverified single-letter fragments (`w < 6 cm`, `aspect < 2.2`, `mod_sim < 0.45`) are
+   dropped before rear pairing.
+4. **Zone priority & compositing:**
+   - *Tier 1 — rear off-center* (`nz > 0.35`, `z > 0.5`, `|x| >= 0.10`): primary model
+     badge zone; when both `rear_left` and `rear_right` survive at similar height
+     (`|dy| <= 20 cm`) and combined aspect `<= 9.0`, they are composited left-to-right
+     (e.g. `FOCUS ST`, `CIVIC Si`, `C 63 ///AMG`, `SLS ///AMG`, `300 SEL 6.3`).
+   - *Tier 2 — rear center* (`|x| < 0.10`): accepted only when model-verified (`mod_sim >=
+     0.44`; overrides off-center when `>= 0.48` and `+0.15` above off-center, e.g. `MR2`
+     over `GT`, `240SX` over `SE`).
+   - *Tier 3 — side fender / rear* (`|nx| > 0.65`): accepted only when strongly
+     model-verified (`mod_sim >= 0.46`, rejecting coachbuilder `pininfarina`/`Bertone`/`Zagato`
+     and engine badges while keeping `S 2000`, `NSX-R`, `PUNTO`, `CODATRONCA`).
+5. **DSF `vehicles_font` styling & fallback:** Forza's `emblem` shader gets its metallic
+   brightness from environment cubemap reflection (`CubeScale`, `decals.py`), so dark
+   monochrome emblems (`chroma_p90 < 28` and `lum_p90 < 145` or `lum_p50 < 90`, e.g.
+   `DeLorean`, `countach`, `TRANSIT`, `GT3`, `GTO`) are lifted to vanilla's vertical studio
+   chrome profile (`230 -> 174`, preserving internal relief/3D bevels); dim coloured emblems
+   (`max-channel value p90 < 190`) scale toward `220` (`<= 2.4x`) preserving hue without
+   clipping saturated reds/blues. Final glyphs
+   fit aspect-preserving into `EMBLEM_PLATE_BOX = (98, 34)` (`dsfcar.image_limits`). Cars
+   matching a vanilla stock plate keep their vanilla stock plate; cars without a clean
+   emblem script (and offline/Web Builder builds without cached `.carbin`/`nodamage.xds`)
+   fall back cleanly to `nameplate()` (`_text_plate`).
+
+**721-car roster survey (49 vanilla-matched + 672 non-vanilla cars):**
+
+Production `gui_assets._collect_emblem_plates` extracts **289 / 672 (43.0%)** non-vanilla
+cars as authentic Forza model-script nameplates and falls back cleanly to `_text_plate` on
+**383 / 672 (57.0%)** (49 exact vanilla-matched cars keep their stock plates untouched).
+Diagnostic tier breakdown across the 672 non-vanilla cars (prior to the final adjacent-chrome
+Y-baseline guard that cleanly added 3 hybrid badges):
+
+| Bucket (672 non-vanilla cars) | Cars | Share |
+| --- | ---: | ---: |
+| Extracted — rear off-center single (`rear_one`) | 208 | 31.0% |
+| Extracted — rear left + right combined (`rear_both_combined`) | 42 | 6.3% |
+| Extracted — rear left + right single pick (`rear_both_one`) | 24 | 3.6% |
+| Extracted — model-verified side (`side_verified`) | 7 | 1.0% |
+| Extracted — model-verified rear center (`rear_center` / override) | 5 | 0.7% |
+| **Production extracted Forza model scripts (final)** | **289** | **43.0%** |
+| **Production fallback to `_text_plate` (final)** | **383** | **57.0%** |
+
+On the 49 vanilla/Forza ground-truth pairs (which retain their vanilla plates in production),
+17/49 extracted a Forza script (all 17 authentic: 16 exact model scripts like `370Z`,
+`Cygnet`, `RAPIDE`, `V12 Vantage`, `TT RS`, `DeLorean`, `Challenger R/T`, `HORNET`,
+`F1 McLaren`, plus Cadillac's `V` crest on `CAD_CTSV_09`), with zero maker logos, zero
+coachbuilder badges, and zero hardware false positives. Every one of the 286 non-vanilla
+extracted scripts was visually reviewed on contact sheets (`~268/286` clean authentic scripts;
+~18 residual misses from framed maker wordmarks/keyhole proximity/trim-only badges such as
+`ALF_Montreal_70`, `FIA_Coupe_00`, `GMC_Typhoon_93`, `HUM_H1Alpha_06`, `JOS_JT1_10`,
+`KEN_T440_12`, `NIS_Fairlady432Z_69`, `NIS_Micra_11`, `TOY_CelicaSSI_03`, `SUB_WRXSTi_05`).
+
 ### Names from Forza's string tables (confirmed-static)
 
 `src/dsfforza/formats/forza_strings.py` decodes `media/stringtables/EN.zip` (`LSB2`) and
@@ -778,8 +884,9 @@ and mesh mismatches. No per-model correction is applied.
 | cell 99; free, spare, slot codes; blank 32; wide `0x100..0xD7FF` | `CELL`, `FREE_CODES`, `SPARE_CODES`, `UNTESTED_CODES`, `HUD_SLOT_CODES`, `BLANK_CODE`, `WIDE_FIRST` | derived | font; confirmed-static and -runtime |
 | control codes 1..31 | `CONTROL_CODES` | unknown | untested; behind `--control-codes` |
 | one-byte code budget: family plates, by car count, blanks | `plan_glyphs` | tooling | allocation without plugin |
-| plate width 98 | `nameplate` | derived | cell; vanilla plates fill it |
-| plate height cap 34, two lines under 18 | `nameplate` | fitted | `#139` |
+| plate width 98 | `nameplate`, `EMBLEM_PLATE_BOX` | derived | cell; vanilla plates fill it (median 97, p90 99) |
+| Forza model-script emblem extraction, maker exclusion & chrome luminance lift | `emblem_nameplate`, `_select_emblem_plate`, `_style_emblem_plate` | **derived (`#139`)** | Forza stock `emblem`/`badge`/`badge_chrome` + `nodamage.xds` (`alpha >= 128`), `ForzaUI.logo`, vanilla `vehicles_font` luminance; 721-car roster survey (289/672 non-vanilla) |
+| fallback plate height cap 34, two lines under 18 | `nameplate` | fitted | `#139` (fallback for cars without usable Forza emblem script) |
 | text badge height 30 | `TEXT_BADGE_H` | fitted | `#139` |
 | stroke font, marks, punctuation advances | `STROKES`, `MARKS_*`, `NARROW`, `MARK_STACK` | fitted | `#139`: car script or Forza UI font |
 | chrome look: stroke 0.95, outline 0.55, italic 0.22, gradient 235/150/40, outline 20, blue x 1.03 | `_text_plate` | fitted | `#139` |
