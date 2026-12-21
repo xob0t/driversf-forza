@@ -48,6 +48,7 @@ from dsfforza.convert.damage.exposed import (
 )
 from dsfforza.convert.damage.host import HostField, Panel, host_panels, mirror_key, section_rule, wing_articulated
 from dsfforza.convert.damage.host_cache import DamageOptions, host_setup
+from dsfforza.convert.damage.markers import FRONT_BUMPER_ROLE, patch_markers
 from dsfforza.convert.damage.parts import (
     PART_MIN_AREA,
     PART_SHARE,
@@ -3269,6 +3270,8 @@ class DamagePlan:
 
     def full_lod(self, builder, part_lods: dict, mask: int, lod: int, **kwargs) -> None:
         """Full entry, one detail mask: per-panel MODL parts plus the merged part 0."""
+        if kwargs.get("lamps") is not None:
+            self._lamps = kwargs["lamps"]
         panel_subs = self._geometry(builder, self.car.body, lod, self.full_field, record_box=True, **kwargs)
         for pair, subs in panel_subs.items():
             part = self.panels[pair].part if pair in self.panels else None
@@ -3510,9 +3513,29 @@ class DamagePlan:
                 }
                 if raised:
                     report["hull"]["bottom_raised"] = round(raised, 3)
-        self.report["upvh"] = report
         data = bytes(out)
-        return (self.independent.finish(data) if self.independent else data), report
+        data = self.independent.finish(data) if self.independent else data
+        data = self._patch_markers(data, report)
+        self.report["upvh"] = report
+        return data, report
+
+    def _patch_markers(self, data: bytes, report: dict) -> bytes:
+        car = getattr(self, "car", None)
+        place = getattr(self, "place", None)
+        if car is None or place is None:
+            return data
+        bumper_boxes = None
+        for pair, pts in sorted(self.boxes.items()):
+            panel = self.panels.get(pair)
+            if panel is not None and panel.role == FRONT_BUMPER_ROLE:
+                hb, fb = self._host_box(pair), robust_box(pts)
+                if hb is not None and fb is not None:
+                    bumper_boxes = (hb, fb)
+                    break
+        data, markers = patch_markers(data, car, place, bumper_boxes=bumper_boxes, lamps=getattr(self, "_lamps", None))
+        if markers:
+            report["markers"] = markers
+        return data
 
     # A side mirror's record hangs under the record of what the mirror is mounted on,
     # and moves with it: vanilla mirrors sit on the door skin and hang under the door
