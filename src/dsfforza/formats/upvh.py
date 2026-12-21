@@ -933,6 +933,7 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
     from dsfforza.convert import lamp_shaders as ls
 
     tech = name.removeprefix(decals.PREFIX).split(".")[0]
+    blended_grille = tech in trims.CLIPPED
     clipped = tech in decals.CUTOUT | decals.WHEEL | trims.CLIPPED
     if tech in trims.TECHNIQUES:
         colour = fx.TRIM_UIDS[fx.TRIM_EXTERIOR if kind == 2 else fx.TRIM_FULL]
@@ -950,6 +951,18 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
     expected = dict.fromkeys(ls.COLOUR_PASSES, colour)
     if clipped:
         expected.update(dict.fromkeys((fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH), fx.UIDS[fx.DEPTH]))
+    want_grille_rs = {
+        "rs_alphablendenable": 1,
+        "rs_srcblend": ls.RS_BLEND_SRCALPHA,
+        "rs_destblend": ls.RS_BLEND_INVSRCALPHA,
+        "rs_blendfunction": ls.RS_BLENDOP_ADD,
+        "rs_srcblendalpha": ls.RS_BLEND_ZERO,
+        "rs_destblendalpha": ls.RS_BLEND_ONE,
+        "rs_blendfunctionalpha": ls.RS_BLENDOP_ADD,
+        "rs_cullmode": ls.RS_CULL_CW,
+        "rs_zwriteenable": 0,
+        "SortMode": 1,
+    }
     missing, bad = [], []
     textures, normals = set(), set()
     for marc in maco.children:
@@ -972,12 +985,21 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
         if uid == colour and tech in trims.CARBON:
             normals.add(params.get("g_texWeaveMap"))
         damage = pass_id in ls.DAMAGED_COLOUR_PASSES or pass_id == fx.DAMAGED_DEPTH
+        is_colour = uid == colour
+        want_clip = 0.0 if (blended_grille and is_colour) else (0.5 if clipped else -1.0)
+        if blended_grille and is_colour:
+            got_rs = {
+                k: struct.unpack_from("<II", v)[1] for k, v in params.items() if k.startswith("rs_") or k == "SortMode"
+            }
+            rs_bad = got_rs != want_grille_rs
+        else:
+            rs_bad = any(k.startswith("rs_") for k in params)
         if (
             uid != expected.pop(pass_id)
-            or params.get("g_fAlphaClip", b"")[:4] != struct.pack("<f", 0.5 if clipped else -1)
+            or params.get("g_fAlphaClip", b"")[:4] != struct.pack("<f", want_clip)
             or params.get("g_fDamageEnabled", b"")[:4] != struct.pack("<f", float(damage))
-            or (uid == colour and not required <= params.keys())
-            or any(k.startswith("rs_") for k in params)
+            or (is_colour and not required <= params.keys())
+            or rs_bad
         ):
             bad.append(f"kind {kind} {name} pass {pass_id:#x}: decal program, parameters or states")
     if tech in trims.CARBON and (len(normals) != 1 or None in normals or normals & textures):
@@ -1053,12 +1075,16 @@ def _check_optics_maco(
 
 
 def _valid_transparent_role_order(roles: list[str]) -> bool:
-    """Valid transparent pass order: optional inner lamp_glass/covers before `mul`, all `mul`
-    before all `refl`, optional outer lamp_glass/covers after `refl`, and `glass` strictly last."""
-    # Phase state machine: 0=inner lamp_glass/cover, 1=mul, 2=refl, 3=outer lamp_glass/cover, 4=glass.
+    """Valid transparent pass order: optional alpha-blended grilles (`grille_alpha`), optional
+    inner lamp_glass/covers before `mul`, all `mul` before all `refl`, optional outer
+    lamp_glass/covers after `refl`, and `glass` strictly last."""
+    # Phase state machine: 0=grille_alpha/inner lamp_glass/cover, 1=mul, 2=refl, 3=outer lamp_glass/cover, 4=glass.
     phase = 0
     for role in roles:
-        if role in ("cover", "lamp_glass"):
+        if role == "grille_alpha":
+            if phase > 0:
+                return False
+        elif role in ("cover", "lamp_glass"):
             if phase == 1 or phase > 3:
                 return False
             if phase == 2:
@@ -1155,7 +1181,10 @@ def _check_optics_modl(
 
 def _optics_role(name: str, ls) -> str | None:
     if name.startswith("FORZA_Decal_"):
-        return "decal"
+        from dsfforza.convert import trims
+
+        tech = name.removeprefix("FORZA_Decal_").split(".")[0]
+        return "grille_alpha" if tech in trims.CLIPPED else "decal"
     if name.startswith(ls.MAT_PREFIX_MUL):
         return "mul"
     if name.startswith(ls.MAT_PREFIX_REFL):
@@ -1214,7 +1243,7 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
                     continue
                 custom_count += 1
                 uid_role[leaf_bytes(stream, child(entry, "MAHE"))[:8]] = role
-                check = _check_decal_maco if role == "decal" else _check_optics_maco
+                check = _check_decal_maco if role in ("decal", "grille_alpha") else _check_optics_maco
                 miss, bad = check(stream, kind, name, entry, gpch_uids, mdid_uids)
                 missing_gpch.extend(miss)
                 bad_marps.extend(bad)

@@ -343,3 +343,113 @@ class DecalTests(unittest.TestCase):
         self.assertEqual(tex.payload[128:], data[128 + w * h :])
         self.assertTrue(struct.unpack_from("<I", tex.payload, 108)[0] & 0x8000)
         self.assertEqual(report["mips_skipped"], {"nodamage": 1})
+
+    def test_grille_alpha_blended_render_states_and_order(self):
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import trims
+
+        uids = set(fx.UIDS.values()) | set(fx.TRIM_UIDS.values())
+        s = trims.Surface(0.5, (1.0, 0.0, 0.0, 0.0), (0.6, 0.6, 0.6, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0,) * 4, 0.0, 1.0)
+        for kind in (0, 2):
+            for name in ("grille1_alpha", "grille2_alpha"):
+                maco = decals._maco(io.BytesIO(), _template(), bytes(8), name, b"T" * 8, s, kind == 2)
+                self.assertEqual(upvh._check_decal_maco(None, kind, decals.PREFIX + name, maco, uids, uids), ([], []))
+                for marc in maco.children:
+                    if marc.tag != "MARC":
+                        continue
+                    pass_id = struct.unpack_from("<I", chnk.child(marc, "MARH").payload)[0]
+                    params = {
+                        p.name: p.value for e in marc.children if e.tag == "MARP" for p in (dm.parse_marp(e.payload),)
+                    }
+                    if pass_id in ls.COLOUR_PASSES:
+                        self.assertEqual(struct.unpack_from("<f", params["g_fAlphaClip"])[0], 0.0)
+                        rs = {
+                            k: struct.unpack_from("<II", v)[1]
+                            for k, v in params.items()
+                            if k.startswith("rs_") or k == "SortMode"
+                        }
+                        self.assertEqual(
+                            rs,
+                            {
+                                "rs_alphablendenable": 1,
+                                "rs_srcblend": ls.RS_BLEND_SRCALPHA,
+                                "rs_destblend": ls.RS_BLEND_INVSRCALPHA,
+                                "rs_blendfunction": ls.RS_BLENDOP_ADD,
+                                "rs_srcblendalpha": ls.RS_BLEND_ZERO,
+                                "rs_destblendalpha": ls.RS_BLEND_ONE,
+                                "rs_blendfunctionalpha": ls.RS_BLENDOP_ADD,
+                                "rs_cullmode": ls.RS_CULL_CW,
+                                "rs_zwriteenable": 0,
+                                "SortMode": 1,
+                            },
+                        )
+                    elif pass_id in (fx.CLEAN_DEPTH, fx.DAMAGED_DEPTH):
+                        self.assertEqual(struct.unpack_from("<f", params["g_fAlphaClip"])[0], 0.5)
+                        self.assertFalse(any(k.startswith("rs_") for k in params))
+        self.assertEqual(upvh._optics_role("FORZA_Decal_grille1_alpha", ls), "grille_alpha")
+        self.assertEqual(upvh._optics_role("FORZA_Decal_grille2_alpha", ls), "grille_alpha")
+        self.assertEqual(upvh._optics_role("FORZA_Decal_grille1", ls), "decal")
+        self.assertTrue(upvh._valid_transparent_role_order(["grille_alpha", "mul", "refl", "cover", "glass"]))
+        self.assertTrue(upvh._valid_transparent_role_order(["grille_alpha", "lamp_glass", "glass"]))
+        self.assertFalse(upvh._valid_transparent_role_order(["mul", "grille_alpha", "refl"]))
+        self.assertFalse(upvh._valid_transparent_role_order(["glass", "grille_alpha"]))
+
+    def test_grille_alpha_fractional_blend_and_single_sided_cull_in_car_render(self):
+        from dsfforza.convert import trims
+
+        # Blended grille (g_fAlphaClip == 0.0) vs legacy binary-clipped grille (g_fAlphaClip == 0.5).
+        s = trims.Surface(0.0, (1.0, 0.0, 0.0, 0.0), (1.0, 1.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0,) * 4, 0.0, 1.0)
+        m_blend = cr.Material("textured", np.full((2, 2, 4), [1.0, 1.0, 1.0, 0.25], np.float32), np.zeros(3))
+        info = {
+            "vec4s": {
+                "g_v4TrimMode": s.mode,
+                "g_v4TrimTint": s.tint,
+                "g_v4TrimGloss": s.gloss,
+                "g_v4TrimThread": s.thread,
+            },
+            "floats": {"g_fAlphaClip": 0.0, "g_fTrimReflection": 0.0},
+            "path": "FORZA_Decal_grille2_alpha",
+        }
+        cr._configure_vehicle_material(m_blend, bytes(8), info, "grille2_alpha", None, None, physical=True)
+        self.assertEqual(m_blend.kind, "trim_alpha")
+        self.assertFalse(m_blend.alpha_test)
+
+        m_legacy = cr.Material("textured", m_blend.texture, np.zeros(3))
+        info_legacy = {**info, "floats": {"g_fAlphaClip": 0.5, "g_fTrimReflection": 0.0}}
+        cr._configure_vehicle_material(m_legacy, bytes(8), info_legacy, "grille2_alpha", None, None, physical=True)
+        self.assertEqual(m_legacy.kind, "textured")
+        self.assertTrue(m_legacy.alpha_test)
+
+        # Render a front-facing and a back-facing grille quad in front of a dark opaque quad.
+        # Back-facing grille must be culled (D3DCULL_CW); front-facing grille blends at a=0.25.
+        m_bg = cr.Material("textured", None, np.array([0.0, 0.0, 0.0], np.float32))
+        m_bg.shading = cr.Shading(1.0, 0.0, 0.0, 1.0, 0.0, 1.0, True)
+        cam = cr.Camera(0.0, 0.0, 1.0, eye=(0.0, 0.0, 2.0), look=(0.0, 0.0, -1.0), fov=60.0)
+        bg_pos = np.array([[[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0]]], np.float32)
+        # CCW in camera view (looking -Z): front-facing in DSF / D3DCULL_CW.
+        fg_front = np.array([[[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0]]], np.float32)
+        # CW in camera view: back-facing -> culled.
+        fg_back = fg_front[:, ::-1, :].copy()
+        nrm = np.broadcast_to(np.array([0.0, 0.0, 1.0], np.float32), (1, 3, 3)).copy()
+        uv = np.full((1, 3, 2), 0.5, np.float32)
+        ao = np.ones((1, 3), np.float32)
+
+        def render_fg(fg_pos):
+            scene = cr.Scene(
+                np.concatenate([bg_pos, fg_pos]),
+                np.concatenate([nrm, nrm]),
+                np.concatenate([uv, uv]),
+                np.concatenate([ao, ao]),
+                np.array([0, 1], np.int32),
+                [m_bg, m_blend],
+                trans_order=np.array([-1, 0], np.int32),
+            )
+            view = cr._View(scene, cam, 32, 32)
+            frame = cr.rasterize(scene, view)
+            col, _ = cr.shade(scene, frame, cr.Lighting(ambient=1.0, key=0.0, env=0.0), shadow=False)
+            return col.reshape(32, 32, 3)[16, 16]
+
+        px_front = render_fg(fg_front)
+        px_back = render_fg(fg_back)
+        self.assertGreater(float(px_front.mean()), 0.05)
+        np.testing.assert_allclose(px_back, 0.0, atol=1e-6)

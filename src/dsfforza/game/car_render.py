@@ -241,8 +241,16 @@ class Lens:
 PAINT_KINDS = ("paint", "metallic")
 OPTICS_KINDS = ("optics_mul", "optics_refl", "optics_cover", "optics_glass")
 OPAQUE_OPTICS_KINDS = ("optics_backing",)
-TRANSPARENT_KINDS = ("glass", "lens", *OPTICS_KINDS)
-_OPTICS_RANK = {"optics_mul": 0, "optics_refl": 1, "optics_glass": 2, "optics_cover": 2, "lens": 2, "glass": 3}
+TRANSPARENT_KINDS = ("glass", "lens", "trim_alpha", *OPTICS_KINDS)
+_OPTICS_RANK = {
+    "trim_alpha": 0,
+    "optics_mul": 1,
+    "optics_refl": 2,
+    "optics_glass": 3,
+    "optics_cover": 3,
+    "lens": 3,
+    "glass": 4,
+}
 
 
 @dataclass
@@ -1512,9 +1520,11 @@ def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, ph
         from dsfforza.convert import trims
 
         v = info["vec4s"]
-        m.name, m.uid, m.program, m.kind = info["path"], uid, "trim", "textured"
+        clip = info["floats"]["g_fAlphaClip"]
+        m.name, m.uid, m.program = info["path"], uid, "trim"
+        m.kind = "trim_alpha" if clip == 0.0 else "textured"
         m.trim = trims.Surface(
-            info["floats"]["g_fAlphaClip"],
+            clip,
             v["g_v4TrimMode"],
             v["g_v4TrimTint"],
             v["g_v4TrimGloss"],
@@ -1522,7 +1532,7 @@ def _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, *, ph
             info["floats"]["g_fTrimReflection"],
             1.0,
         )
-        m.alpha_test = m.trim.clip >= 0
+        m.alpha_test = clip > 0.0
     elif "g_v4DecalMode" in info.get("vec4s", {}):
         mode = info["vec4s"]["g_v4DecalMode"]
         tint = info["vec4s"]["g_v4DecalTint"]
@@ -2180,15 +2190,17 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     size = width * height
     glass = scene.transparent
     is_optics_mat = np.array([m.kind in OPTICS_KINDS for m in scene.materials])
-    has_optics = bool(is_optics_mat.any())
+    is_trim_alpha = np.array([m.kind == "trim_alpha" for m in scene.materials])
+    has_optics = bool(is_optics_mat.any() or is_trim_alpha.any())
     is_forza_trans = np.array([m.forza_lamp is not None and m.kind in TRANSPARENT_KINDS for m in scene.materials])
     has_forza_trans = bool(is_forza_trans.any())
     opaque_t = np.flatnonzero(ok & ~glass)
-    # Native FORZA_* lamp optics shaders and Forza race lens/cover layers render with D3DCULL_CW
-    # (rs_cullmode = 2): CCW front-facing meshes have negative signed area in Y-down screen space.
+    # Native FORZA_* lamp optics shaders, alpha-blended grilles (Forza bucket 0x29), and Forza
+    # race lens/cover layers render with D3DCULL_CW (rs_cullmode = 2): CCW front-facing meshes
+    # have negative signed area in Y-down screen space.
     if has_optics or has_forza_trans:
         proj_area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
-        cull_mat = is_optics_mat | is_forza_trans
+        cull_mat = is_optics_mat | is_trim_alpha | is_forza_trans
         glass_keep = ok & glass & ~(cull_mat[scene.mat] & (proj_area >= 0))
     else:
         glass_keep = ok & glass
@@ -2310,7 +2322,7 @@ def _peel_transparent(
             return _peel_modl_ordered(gord, gk, gw, gt, size, layers)
     if not has_optics:
         return _peel_simple(gk, gw, gt, size, layers)
-    mat_rank = np.array([_OPTICS_RANK.get(m.kind, 3) for m in scene.materials], np.int32)
+    mat_rank = np.array([_OPTICS_RANK.get(m.kind, 4) for m in scene.materials], np.int32)
     out = []
     for _ in range(max(layers, 5)):
         if not len(gk):
@@ -3212,6 +3224,11 @@ def _shade_transparent_mat(
     lighting: Lighting,
     lamp_rgb,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if mat.kind == "trim_alpha":
+        occ = _sky_occlusion(ao, n[:, 1])
+        rgb, _ = _shade_trim(mat, view, light, n, uv, occ, ray, lighting, None)
+        a = _sample(mat.texture, uv)[:, 3:4] if mat.texture is not None else np.ones((len(n), 1), np.float32)
+        return (rgb * a).astype(np.float32), np.repeat((1.0 - a).astype(np.float32), 3, axis=1)
     if mat.kind == "optics_glass":
         occ = _sky_occlusion(ao, n[:, 1])
         lamp = scene.lamp[tri_sel] if scene.lamp is not None else None

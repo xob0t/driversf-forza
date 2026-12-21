@@ -1175,14 +1175,14 @@ class _Materials:
         elif t in trims.RGB:
             tex = self.atlases.get(fm.NODAMAGE)
         m = cr.Material(
-            "textured",
+            "trim_alpha" if t in trims.CLIPPED else "textured",
             tex,
             np.zeros(3),
             program="forza_trim",
             name=t,
             trim=surface,
             pwl=True,
-            alpha_test=t in trims.CLIPPED,
+            alpha_test=False,
         )
         if t in trims.CARBON:
             m.weave = trims.normal_image(self.trim_root / trims.NORMAL).astype(np.float32) / 255
