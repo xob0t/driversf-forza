@@ -238,6 +238,32 @@ class TestPopupLamps(unittest.TestCase):
         self.assertAlmostEqual(pop.table_position[1] - pop.position[1], 0.15, places=6)
         self.assertEqual(fixed.table_position, fixed.position)
 
+    def test_fixed_spoiler_unbind_after_popup_finish(self):
+        # A fixed-wing pop-up car on a host with a stock spoiler track (e.g.
+        # FER_F40_87 on host 225) unbinds role 124 without failing finish().
+        tree, modl = _front_fixture(with_spoiler=True)
+        spoiler_idx = next(r.index for r in upvh.parse(tree.encode()).records if r.role == 124)
+        stock_track = replace(test_panel_animation.TRACK, kind=1, tail=b"\x00" * 6)
+        data = pa.write(tree.encode(), pa.Animation((stock_track,), {spoiler_idx: range(1)}))
+        pop_track = replace(test_panel_animation.TRACK, kind=pa.POPUP_HEADLAMP, tail=b"\x00" * 6)
+        groups = (
+            independent.PanelGroup(("headlightL",), (0.6, 0.0, 1.75), (pop_track,), owner_role=37, reuse_owner=False),
+            independent.PanelGroup(("headlightR",), (-0.6, 0.0, 1.75), (pop_track,), owner_role=37, reuse_owner=False),
+        )
+        alloc = independent.allocate(data, modl, groups, b"seed")
+        finished = alloc.finish(alloc.hierarchy)
+        out = bytearray(finished)
+        h_fin = upvh.parse(finished)
+        spoiler_rec = next(r for r in h_fin.records if r.role == 124)
+        self.assertEqual(spoiler_rec.raw[0x29], 1)
+        # Unbinding fixed spoiler after finish leaves pop-up bindings intact.
+        at = upvh.HEADER_SIZE + spoiler_rec.index * upvh.RECORD_SIZE + 0x28
+        out[at : at + 2] = b"\xff\x00"
+        anim = pa.read(bytes(out))
+        self.assertEqual(len(anim.bindings), 2)
+        for rng in anim.bindings.values():
+            self.assertEqual([anim.tracks[i].kind for i in rng], [pa.POPUP_HEADLAMP])
+
 
 if __name__ == "__main__":
     unittest.main()

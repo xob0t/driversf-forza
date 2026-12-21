@@ -3508,7 +3508,6 @@ class DamagePlan:
                     _scale_collision(out, pdl + 0x10 + r.collision, scale)
                     entry["collision_scale"] = [round(s, 3) for s in scale]
                 report[f"record {r.index}"] = entry
-        self._unbind_fixed_spoiler(h, out, report)
         out, mirrors = self._remount_mirrors(bytes(out))
         planned_mirrors = self.__dict__.get("_mirror_plan_report")
         if planned_mirrors:
@@ -3531,6 +3530,9 @@ class DamagePlan:
                     report["hull"]["bottom_raised"] = round(raised, 3)
         data = bytes(out)
         data = self.independent.finish(data) if self.independent else data
+        out = bytearray(data)
+        self._unbind_fixed_spoiler(upvh_mod.parse(data), out, report)
+        data = bytes(out)
         data = self._patch_markers(data, report)
         self.report["upvh"] = report
         return data, report
