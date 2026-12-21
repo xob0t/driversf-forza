@@ -1,6 +1,6 @@
 # Traffic: what decides which cars the player meets
 
-Updated: 2026-12-15
+Updated: 2026-12-21
 
 What spawns on the street in free roam, which of it a mod can change, and
 how the ported cars get in. This is the ground for the car manager's
@@ -503,10 +503,11 @@ and how `dsfcars.asi` raises it (`[archive] vehicle_slots`, `mod_archive.cpp`).
 
 **Why 50, and the hang.** 60 is the most the slot handler arrays hold, and
 every structure section 5 found sized for fewer is handled up to it. 60 loads
-and drives; but with a 40-model set (what 60 gives every story chapter) the
-game crashed in 2 of 4 Chapter 7 runs as the player entered the world (section
-5, open in #566). 50 (Chapter 7: 36 models) passed every run, so it is the
-default: the most tested, not a derived limit. Past 60 the
+and drives; with a 40-model set (what 60 gives every story chapter) the
+Nov 8 build crashed in 2 of 4 Chapter 7 runs as the player entered the world
+(section 5, split out as #640; fixed by #590, verified in section 9). 50
+(Chapter 7: 36 models) passed every Nov 8 run, so it became the temporary
+default before #587 returned the default to 35. Past 60 the
 arrays (about 90 instructions address them in place) and the set selector's
 40-ID buffer would both have to move, and no set gains from it: the budget
 below reaches the selector's 40 at 59 slots for the largest pot (18). The
@@ -547,7 +548,7 @@ scene model takes one wrapper from each resource provider
 | `vm1-20261108-015739` | 60 | All 64 handlers' slots made up to the 63rd; fault reading 0x9D at 0x00858E0B. Provider 6 (MODL, vtable 0x00DDA2C8, creator 0x00494240, 0x774 bytes) makes **157 records** in place (fill 0x00494150: push 0x9D) and stacks pointers to them (`+0x4FC`, count `+0x770`); acquire 0x00493FD0 pops with no empty check, so the empty stack pops its record count | acquire and release replaced: past the 157, records made as the fill makes them (game operator new; vtable 0x00DDA2B0) and kept in the plugin when the stack is full |
 | `vm1-20261108-020144` | 60 | Loads and drives (vanilla traffic, no packages): all 64 handlers, the MODL provider past its 157 records, no object pool past its end | |
 | `vm1-20261108-021206` | 60 | Chapter 7, 40-model set: loads, drives, starts the mission. Wwise's default pool (5731 KiB) is **full** from 30 s on (5990 to 6048 KiB counted, block headers included); 41 slots peaked at 4971 | the pool gets each slot's vanilla share, `ceil(0x599999 × slots / 35)` (0x0084A64D) |
-| `vm1-20261108-020511`, `-021803` | 60 | Chapter 7, 40-model set (the second with the Wwise pool raised): fault reading 0x17B / 0x13B at 0x00AB607F, at the zap into the world (game time 0.04 s). FUN_00AB5EB0, the "[2D Zone]" page pass, walks 17 entity lists (`[this+0x280]` vtable +0x24) and calls +0x98 on an entity whose vtable is 0xE3 / 0xA3. Not reproduced in `-021206` and `-022007` (same set), nor at 41 or 50 | **open** (#566) |
+| `vm1-20261108-020511`, `-021803` | 60 | Chapter 7, 40-model set (the second with the Wwise pool raised): fault reading 0x17B / 0x13B at 0x00AB607F, at the zap into the world (game time 0.04 s). FUN_00AB5EB0, the "[2D Zone]" page pass, walks 17 MenuMaster GUI resource lists (`[this+0x280]` vtable +0x24) and calls +0x98 on a resource whose vtable is 0xE3 / 0xA3. Not reproduced in `-021206` and `-022007` (same set), nor at 41 or 50 | fixed by #590 (ED/EF 45-node map overflow; section 9, #640) |
 
 **41, 50 and 60 in Chapter 7** (VM 1, 2 to 8 % competing host CPU at
 launch; the 24-package overlay with the car manager's default for that slot
@@ -1079,3 +1080,127 @@ via `civilianTraffic.setTrafficSettingsName("Epilogue", 0)`):
 | `vm2-20261221-090431` | 41 | **after** | port 10, round-trip `Ch7 -> Epilogue -> Ch7 -> Epilogue` (160 s) | **passed** (`finished`, 0 faults, top 124.1 mph): retained model 10 (2 refs), re-adopted (2 refs, no `int3`), retained again (2 refs); all 12 Epilogue ports spawned |
 | `vm1-20261221-090716` | 50 | **after** | port 10, round-trip `Ch7 -> Epilogue -> Ch7 -> Epilogue` (160 s) | **passed** (`finished`, 0 faults, top 103.9 mph): retained model 10 (2 refs), re-adopted (2 refs, no `int3`), retained again (2 refs); all 21 Epilogue ports spawned |
 | `vm1-20261221-091208` | 50 | **after** | port 10, no clear / no `Busy()` wait (90 s) | **passed** (`finished`, 0 faults, top 101.3 mph): deferred 36-model switch until 1 queued op drained (`005A7A39`), then `PopQueue` tail-jump (`005A7B63`) retained model 10 (2 refs); all 21 Epilogue ports spawned |
+
+## 9. The 0x00AB607F ("[2D Zone]") crash at 60 slots (#640)
+
+**Confirmed-static, 2026-12-21** (`Driver.exe` 1.04, SHA256
+`847224a7df8536e653a6d39c65d9a242e7a42f4e9d87f14a3d02dcabcf5dc34b`,
+`dsff xref dis` and `call`). The Nov 8 crash at `0x00AB607F`
+(`vm1-20261108-020511`, `-021803`; `fault C0000005` reading `0x17B` and
+`0x13B`) was a CRT-heap overwrite from the unpatched 45-node ED/EF vehicle
+provider maps fixed one day later in `#590` (`tools/asi/src/vehicle_maps.cpp`),
+not a capacity limit or lifecycle bug in `[2D Zone]`.
+
+### What `FUN_00AB5EB0` and `[this + 0x280]`'s 17 lists are
+
+`FUN_00AB5EB0` is `MmDk::CMenu`'s `"[2D Zone]"` pass (string at `0x00E84360`;
+vtable `0x00E84494`, constructor `0x00AB4650`), called from `0x006C9FB1` in the
+HUD/GUI render chain (`006C9EF0 <- 006CFDB5 <- 006C8F0E <- 00717196 <-
+006995D6 <- 0085D4FC`; the `00BBE54A` and `005E0F1B` entries reported above
+`006C9FB6` on the raw stack dump were stale return addresses from earlier calls
+`00BBE545: call __chkstk` and `005E0F16: call 005E11A0` left inside
+`00AB5EB0`'s `0xC4`-byte stack frame).
+
+In `00AB5FF3..00AB60AA`, `FUN_00AB5EB0` loops `i = 0..16` (`cmp [ebp-0x78],
+0x11`), fetches `[CMenu + 0x280]` via `0x006C9210` — an `MmDk::CResList*`
+(vtable `0x00E867E0`, constructor `0x00AE7CB0`) — and calls `vtable +0x24`
+(`0x00AD6D10`), which returns `m_pHead[i]` at `[this + i*4 + 0x50]`. Each of
+the 17 lists is a singly-linked chain of `MmDk::IResNode` (vtable `0x00E84908`,
+next at `+0x18` via `0x009C4730`, `MmDk::IResBase*` at `+0x1C` via `0x006C91E0`,
+u16 refcount at `+0x20` via `0x006C91F0`). For every non-null resource,
+`00AB607F` loads `vtable[+0x98]` (`mov edx, [eax + 0x98]`) and calls it; when
+non-zero, `00AB60A0` calls `vtable[+0x9C]` (only `CResVideo` `0x00ADF8C0` /
+`0x00ADF910` and `CResCamera` `0x00ADF8C0` / `0x00ADFAB0` return 1; the other
+15 types inherit `IResBase`'s `0x00488A30` `xor eax, eax; ret 4`).
+
+The 17 lists hold **MenuMaster 2D/3D GUI resources**, not vehicles or world
+entities. During menu load (`0x006C8299 -> 0x006CC4F0 -> 0x00AE38F0 ->
+0x00AE3D30`), `0x006CC437..0x006CC4D5` hydrates each `IResNode` through the
+global resource factory (`0x00AD7130`, vtable `0x00E18ED0`, slots
+`+0x08..+0x88`). Every one of the 17 factories allocates its `CRes*` object
+individually via **CRT `operator new` (`0x00C28780`)** with no fixed-size pool
+and no dependence on vehicle or model counts:
+
+| List | Class | Factory | Size | Vtable |
+| ---: | --- | --- | ---: | --- |
+| 0 | `MmDk::CResFont` | `0x006C9370` | `0x34` | `0x00E868E4` |
+| 1 | `MmDk::CResSprite` | `0x006C93B0` | `0x6C` | `0x00E849AC` |
+| 2 | `MmDk::CResText` | `0x006C93D0` | `0x38` | `0x00E84B3C` |
+| 3 | `MmDk::CLocalize` | `0x006C93F0` | `0x30` | `0x00E84A6C` |
+| 4 | `MmDk::CResMesh3D` | `0x006C9410` | `0x34` | `0x00E84CC4` |
+| 5 | `MmDk::CResMesh2D` | `0x006C9430` | `0x50` | `0x00E84D84` |
+| 6 | `MmDk::CResSound` | `0x006C9450` | `0x38` | `0x00E84E84` |
+| 7 | `MmDk::CResLines` | `0x006C9470` | `0xA0` | `0x00E84F4C` |
+| 8 | `MmDk::CResStillImage` | `0x006C9490` | `0x38` | `0x00E85044` |
+| 9 | `MmDk::CResSpecialTexture` | `0x006C94B0` | `0x30` | `0x00E850FC` |
+| 10 | `MmDk::CResVideo` | `0x006C94D0` | `0x40` | `0x00E851BC` |
+| 11 | `MmDk::CResCamera` | `0x006C94F0` | `0x34` | `0x00E85294` |
+| 12 | `MmDk::CResRenderTarget` | `0x006C9510` | `0x30` | `0x00E8535C` |
+| 13 | `MmDk::CResLight3D` | `0x006C9530` | `0x34` | `0x00E8541C` |
+| 14 | `MmDk::CResCamera3D` | `0x006C9550` | `0x34` | `0x00E854CC` |
+| 15 | `MmDk::CResMaterial` | `0x006C9570` | `0x34` | `0x00E8557C` |
+| 16 | `MmDk::CResData` | `0x006C9590` | `0x2C` | `0x00E8562C` |
+
+### Exact corruption mechanism (fixed by #590)
+
+Both the ED (`0x0086C4A0`, `push 0x524; call 0x00C28780`) and EF (`0x0086B7D0`,
+`push 0x524; call 0x00C28780`) vehicle providers live on the same Win32 CRT
+heap as `MmDk::CRes*`. On 2026-11-08 (before `#590` landed on 2026-11-09),
+each provider's 45-node inline map (`+0x248..+0x517`, sentinel `+0x518..+0x523`)
+bumped past `+0x518` by 16 bytes per node `{prev, next, key = model ID, value}`
+with no end check:
+
+- On 32-bit Windows heap, a `0x524`-byte allocation rounds up to `0x528`,
+  followed by an 8-byte `_HEAP_ENTRY` header (`+0x528..+0x52F`), so the
+  immediately adjacent heap object begins at **`provider + 0x530`**.
+- **Node 46** (index 45, `+0x518..+0x527`) overwrites the sentinel and the
+  4-byte alignment tail at `+0x524`, not yet reaching the next object's payload.
+- **Node 47** (index 46, `+0x528..+0x537`) overwrites the next chunk's
+  `_HEAP_ENTRY` (`+0x528..+0x52F`) and writes its 32-bit **`key` (vehicle model
+  ID) directly at `provider + 0x530` — offset `+0x00` (the vtable pointer)** of
+  the adjacent heap object (and any further node `46 + k` writes its `key` at
+  `+0x530 + 16*k`, hitting `+0x00` of any subsequent 16-byte-stride `CRes*`
+  block such as `0x38`-byte `CResText`/`CResSound`/`CResStillImage` whose chunk
+  stride is `0x38 + 8 = 0x40`).
+- With Chapter 7's 40-model set (`18` vanilla + `22` ports), chapter load
+  registers **46** models (`40` traffic + `6` mission-pot models), reaching node
+  46 before zap-in. **Model 47** loads ~1.9 s later right at the zap into the
+  world when `InterestingVehicleManager::Update` (`0x007ECDF0`, initial timer
+  `+0x2998 = 0`, cooldown `+0x299C = 0`) requests the first Interesting Vehicle.
+  Both `0xE3` (`227`) and `0xA3` (`163`) are vanilla vehicle model IDs in
+  Chapter 7's IV lists (`ScriptsChapter7.fchunk` `traffic\trafficSpoolingData.lua`:
+  region 1 index 0 = `163`, region 2 index 2 = `227`, region 9 contains both).
+  When a live `MmDk::CRes*` occupied `provider + 0x530` (or `+0x530 + 16*k`),
+  model 47's IV ID replaced its vtable pointer, and `00AB607F`
+  (`mov edx, [eax + 0x98]`) faulted reading `0xE3 + 0x98 = 0x17B` or
+  `0xA3 + 0x98 = 0x13B`.
+- At 50 slots (36-model set), `36 + 6 + 1 = 43 <= 45`, so the zap-in load
+  stayed inside the 45 inline nodes; at 41 slots (27-model set), `27 + 6 + 1 =
+  34 <= 45`.
+
+Auditing the remaining callers of `0x007D7270` (60 callers), `0x008CCAA0` (18
+callers), `0x0086B6B0` (2 callers), and all `0x2DC`/`0x2E0` 45-node inline map
+sites in `Driver.exe` found no other unpatched vehicle-model-count overflow.
+
+### Runtime verification at 60 slots (confirmed-runtime, 2026-12-21)
+
+Headless VM runs on `origin/master` (with `#590`, `#592`, `#673`, `#868`,
+`#877`; 24-package overlay, `vehicle_slots=60`, `crash_log=1`,
+`slots_trace=1`, Chapter 7, driving probe IDs `1,2,3` with `-Traffic`):
+
+| Run | Mode | AI / Pool | `ED` 46 -> 47 vs `story ready` | Map peaks (`ED`/`EF`/`EC`/`A0`) | Peak private | Outcome |
+| --- | --- | --- | --- | --- | ---: | --- |
+| `vm2-20261221-100400` | static 40-model (`runtime_pool=0`) | redirected 40-model Ch7 (`22` ports) | `+2.50 s` -> `+4.41 s` (`+1.91 s`) | `48 / 48 / 48 / 48` | 1250 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm2-20261221-100721` | static 40-model (`runtime_pool=0`) | redirected 40-model Ch7 (`22` ports) | `+3.59 s` -> `+5.62 s` (`+2.03 s`) | `48 / 48 / 48 / 48` | 1249 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm2-20261221-101011` | static 40-model (`runtime_pool=0`) | redirected 40-model Ch7 (`22` ports) | `+2.58 s` -> `+4.53 s` (`+1.95 s`) | `48 / 48 / 48 / 48` | 1248 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm2-20261221-101303` | static 40-model (`runtime_pool=0`) | redirected 40-model Ch7 (`22` ports) | `+2.84 s` -> `+4.78 s` (`+1.94 s`) | `49 / 49 / 49 / 49` | 1251 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm2-20261221-101548` | static 40-model (`runtime_pool=0`) | redirected 40-model Ch7 (`22` ports) | `+2.67 s` -> `+4.58 s` (`+1.90 s`) | `48 / 48 / 48 / 48` | 1243 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm2-20261221-101857` | static 40-model (`runtime_pool=0`) | redirected 40-model Ch7 (`22` ports) | `+2.72 s` -> `+4.61 s` (`+1.89 s`) | `49 / 49 / 49 / 49` | 1248 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm1-20261221-100548` | live pool (`runtime_pool=1`) | `pools.bin` (24/24 valid, 50 reqs) | stayed `<= 45` | `45 / 45 / 45 / 45` | 1234 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+| `vm1-20261221-100921` | live pool (`runtime_pool=1`) | `pools.bin` (24/24 valid, 68 reqs) | stayed `<= 45` | `44 / 44 / 44 / 44` | 1230 MB | **passed** (`finished`, 0 faults, 0 pool overflows) |
+
+All 6 consecutive static 40-model runs crossed node 46 during chapter load and
+node 47 ~1.9 s later at zap-in (confirming the exact Nov 8 trigger timing) and
+drove cleanly past 48–49 nodes across all four provider maps (`0xED`, `0xEF`,
+`0xEC`, `0xA0`) with zero faults. Both 60-slot live-pool runs also passed with
+zero faults. The default `vehicle_slots=35` remains unchanged.
