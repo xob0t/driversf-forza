@@ -101,6 +101,7 @@ from dsfforza.convert.damage.tree import (
     _read_tree_fields,
     _tree_fields,
     move_subtree,
+    move_subtrees_renumber,
     trimmed_box,
 )
 from dsfforza.convert.damage.uv import (
@@ -152,6 +153,7 @@ __all__ = [
     "load_mesh",
     "main",
     "move_subtree",
+    "move_subtrees_renumber",
     "part_components",
     "part_relabel",
     "part_stats",

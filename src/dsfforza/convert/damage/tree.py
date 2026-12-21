@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 
 import numpy as np
 
@@ -17,6 +18,7 @@ from dsfforza.formats.upvh import (
 from dsfforza.formats.upvh import (
     tree_fields as _tree_fields,
 )
+from dsfforza.formats.upvh_writer import Node, Tree
 
 
 def _move_in_turn(data: bytes, records: list, parent) -> bytes | None:
@@ -112,6 +114,169 @@ def move_subtree(data: bytes, index: int, parent: int) -> bytes | None:
             struct.pack_into("<HH", r, 0x16, *fields[1:])
     start, end = upvh_mod.HEADER_SIZE, upvh_mod.HEADER_SIZE + len(raw) * size
     return data[:start] + b"".join(bytes(r) for r in new_raw) + data[end:]
+
+
+def _splits_shared_model(nodes: list[Node]) -> bool:
+    """True if two type-1 records sharing one panel-data index are no longer adjacent."""
+    seen: set[int] = set()
+    last: int | None = None
+    for node in nodes:
+        if node.record.type != 1:
+            continue
+        m = node.record.model
+        if m != last:
+            if m in seen:
+                return True
+            seen.add(m)
+            last = m
+    return False
+
+
+def _best_insert_index(
+    tree: Tree,
+    src: Node,
+    dst: Node,
+    orig_pos: dict[Node, int],
+    *,
+    dst_is_ancestor: bool,
+) -> int | None:
+    """Valid child index in `dst.children` (after leading lights and gauges) that
+    keeps shared-model groups contiguous and crosses the fewest type-1 records."""
+    first_other = 0
+    while first_other < len(dst.children) and dst.children[first_other].record.type in (17, 18):
+        first_other += 1
+    src_p = orig_pos[src]
+    src_sub = set(src.walk())
+    best: tuple[tuple[int, int, int], int] | None = None
+    for k in range(first_other, len(dst.children) + 1):
+        dst.children.insert(k, src)
+        cand = list(tree.root.walk())
+        dst.children.pop(k)
+        if _splits_shared_model(cand):
+            continue
+        new_idx = cand.index(src)
+        before_src = set(cand[:new_idx])
+        crossed = [n for n in cand if n not in src_sub and ((orig_pos[n] < src_p) != (n in before_src))]
+        c_type1 = sum(1 for n in crossed if n.record.type == 1)
+        c_hinged = sum(1 for n in crossed if n.record.type == 1 and n.record.hinge >= 0)
+        score = (c_type1, c_hinged, len(crossed) if dst_is_ancestor else -k)
+        if best is None or score < best[0]:
+            best = (score, k)
+    return best[1] if best is not None else None
+
+
+def _renumber_part_nodes(nodes: list[Node]) -> np.ndarray | None:
+    """Renumber type-1 transform slots (+0x34) and panel-data indices (+0x2A) in
+    preorder. Returns the 2x256 uint8 remap table (old -> new), or None on invalid input."""
+    moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    next_slot = 0
+    next_model = -1
+    model_map: dict[int, int] = {}
+    for node in nodes:
+        r = node.record
+        if r.type != 1:
+            continue
+        if r.model < 0:
+            return None
+        if r.model in model_map:
+            new_model = model_map[r.model]
+            if new_model != next_model:
+                return None
+        else:
+            next_model += 1
+            new_model = next_model
+            model_map[r.model] = new_model
+        if r.slot >= 0:
+            new_slot = next_slot
+            next_slot += 1
+            moved[0, r.slot] = new_slot
+        else:
+            new_slot = -1
+        moved[1, r.model] = new_model
+        node.record = replace(r, slot=new_slot, model=new_model)
+    # Shader arrays g_PanelTransforms[32] and g_v4PerPanelData[64]; chassis stays (0, 0).
+    if next_slot >= 32 or next_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
+        return None
+    return moved
+
+
+def _is_ancestor(parent_of: dict[Node, Node | None], node: Node, candidate: Node) -> bool:
+    anc = parent_of[node]
+    while anc is not None:
+        if anc is candidate:
+            return True
+        anc = parent_of[anc]
+    return False
+
+
+def _resolve_moves(tree: Tree, orig_nodes: list[Node], moves: list[tuple[int, int]]) -> list[tuple[Node, Node]] | None:
+    resolved: list[tuple[Node, Node]] = []
+    for src_idx, dst_idx in moves:
+        src, dst = orig_nodes[src_idx], orig_nodes[dst_idx]
+        if src is tree.root or src is dst:
+            return None
+        sub_nodes = list(src.walk())
+        if dst in sub_nodes or any(n.record.type == 2 for n in sub_nodes):
+            return None
+        resolved.append((src, dst))
+    return resolved
+
+
+def move_subtrees_renumber(
+    data: bytes,
+    moves: list[tuple[int, int]],
+) -> tuple[bytes, np.ndarray] | None:
+    """Move each `(src_index, dst_parent_index)` subtree under its new parent and
+    renumber part transform slots (+0x34) and panel-data indices (+0x2A) in preorder.
+
+    Uses `upvh_writer.Tree` so PDL collision models stay in reverse record order,
+    `bodies` (+0x1E) and `mirrors` (+0x27) stay in preorder (plus `lights`/
+    `attachments` if carried by a moved subtree), and `+0x0C` / `+0x14` / `+0x16` /
+    `+0x18` match the new tree. Hinges, markers, seats, lod_links and wheels keep
+    their existing table indices so pre-read cockpit/hub indices remain valid.
+    Returns `(new_upvh, moved)` where `moved[0, old_slot] = new_slot` and
+    `moved[1, old_model] = new_model`, or None if a move is invalid."""
+    if not moves:
+        return data, np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    try:
+        tree = Tree.decode(data)
+    except ValueError:
+        return None
+    orig_nodes = list(tree.root.walk())
+    orig_pos = {n: i for i, n in enumerate(orig_nodes)}
+    parent_of: dict[Node, Node | None] = {tree.root: None}
+    for node in orig_nodes:
+        for child_node in node.children:
+            parent_of[child_node] = node
+
+    resolved = _resolve_moves(tree, orig_nodes, moves)
+    if resolved is None:
+        return None
+
+    reindex: set[str] = {"bodies", "mirrors"}
+    for src, dst in resolved:
+        dst_is_ancestor = _is_ancestor(parent_of, src, dst)
+        old_parent = parent_of[src]
+        if old_parent is None:
+            return None
+        old_parent.children.remove(src)
+        for n in src.walk():
+            reindex.update(t for t in ("lights", "attachments") if t in n.entries)
+        at = _best_insert_index(tree, src, dst, orig_pos, dst_is_ancestor=dst_is_ancestor)
+        if at is None:
+            return None
+        dst.children.insert(at, src)
+        parent_of[src] = dst
+
+    moved = _renumber_part_nodes(list(tree.root.walk()))
+    if moved is None:
+        return None
+    try:
+        out = tree.encode(reindex=reindex)
+        Tree.decode(out)
+    except ValueError:
+        return None
+    return out, moved
 
 
 def robust_box(points, trim: float = 0.02) -> Box | None:

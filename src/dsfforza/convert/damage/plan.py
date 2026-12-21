@@ -73,6 +73,7 @@ from dsfforza.convert.damage.tree import (
     _parents,
     _scale_collision,
     compact,
+    move_subtrees_renumber,
     robust_box,
     trimmed_box,
 )
@@ -725,6 +726,7 @@ class DamagePlan:
         self._pin_near: dict = {}  # pair -> {cell: [pinned seam points in 27-cell neighborhood]}
         self.swinging: set = set()  # doors/wings that are Forza parts (assignment): own transform slot
         self.report: dict = {"panels": {}}
+        self._mirror_plan_report: dict = {}
 
     def bind_panels(self, groups: tuple[panel_binding.PanelGroup, ...], *, seed: bytes) -> bool:
         """Install the complete plan before the first lighting or geometry assignment."""
@@ -3488,7 +3490,11 @@ class DamagePlan:
                     entry["collision_scale"] = [round(s, 3) for s in scale]
                 report[f"record {r.index}"] = entry
         self._unbind_fixed_spoiler(h, out, report)
-        out, report["mirrors"] = self._remount_mirrors(bytes(out))
+        out, mirrors = self._remount_mirrors(bytes(out))
+        planned_mirrors = self.__dict__.get("_mirror_plan_report")
+        if planned_mirrors:
+            mirrors = {**planned_mirrors, **mirrors}
+        report["mirrors"] = mirrors
         out = bytearray(out)
         if self.opts.hull:
             root = h.records[0]
@@ -3518,20 +3524,215 @@ class DamagePlan:
     # body (Devon GTX, Lancer Evo X). Such a mirror goes under the record
     # that moves its mount as drawn.
 
-    def _mirror_mount(self, pair) -> tuple | None:
+    def _finest_panel_points(self) -> dict[tuple, np.ndarray]:
+        """Placed, quantised vertex points per assigned panel at the finest body LOD
+        (matching _finish's self.boxes without building DSF buffers)."""
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats.carbin import pool_arrays
+
+        lods = [sub.lod for s in self.car.body for sub in s.subsections if sub.lod > 0]
+        if not lods:
+            return {}
+        finest = min(lods)
+        assign = self.assignment(self.car.body, finest)
+        dy, dz = self.place.dy, self.place.dz
+        chunks: dict[tuple, list[np.ndarray]] = defaultdict(list)
+        pool_pos: dict[int, np.ndarray] = {}
+        for section in self.car.body:
+            for sub in section.subsections:
+                if sub.lod != finest or fm.classify(sub.material)[0] == fm.SKIP:
+                    continue
+                t_arr = sub.tri_array()
+                if not len(t_arr):
+                    continue
+                pool = section.vertices_for(sub)
+                pid = id(pool)
+                placed = pool_pos.get(pid)
+                if placed is None:
+                    p = pool_arrays(pool)[0]
+                    raw = np.column_stack((-p[:, 0], p[:, 1] + dy, -p[:, 2] + dz))
+                    placed = np.clip(np.rint(raw * POSITION_UNITS), -32768.0, 32767.0) / POSITION_UNITS
+                    pool_pos[pid] = placed
+                sid = id(sub)
+                by_p: dict[tuple, list[int]] = defaultdict(list)
+                for k in range(len(t_arr)):
+                    pr = assign.get((sid, k))
+                    if pr is not None:
+                        by_p[pr].append(k)
+                for pr, ks in by_p.items():
+                    owner = self.independent.owner if self._bodyless_child(pr) else pr
+                    chunks[owner].append(placed[np.unique(t_arr[ks])])
+        return {pr: (arrs[0] if len(arrs) == 1 else np.concatenate(arrs, axis=0)) for pr, arrs in chunks.items()}
+
+    def _remap_independent(self, moved: np.ndarray, new_upvh: bytes) -> None:
+        """Keep active-aero independent panel bindings aligned after mirror renumbering."""
+        ind = self.independent
+        if ind is None:
+            return
+
+        def mp(pair: tuple[int, int]) -> tuple[int, int]:
+            return (int(moved[0, pair[0]]), int(moved[1, pair[1]]))
+
+        ind.hierarchy = new_upvh
+        ind.owner = mp(ind.owner)
+        ind.sections = {name: mp(pair) for name, pair in ind.sections.items()}
+        ind.groups = {mp(pair): group for pair, group in ind.groups.items()}
+        self.report["independent_panels"] = {
+            "owner": ind.owner,
+            "groups": [
+                {
+                    "sections": group.sections,
+                    "pair": pair,
+                    "part": self.panels[pair].part,
+                    "hinge": self.panels[pair].record.hinge,
+                }
+                for pair, group in ind.groups.items()
+            ],
+        }
+
+    def _plan_renumber_moves(self, data: bytes, pending: dict) -> list[tuple[int, int, tuple, tuple, int, int]]:
+        """Resolve `(mirror_rec_idx, target_rec_idx, pair, mount, from_role, to_role)` for
+        each mirror still blocked after the order-preserving remount pass."""
+        h = upvh_mod.parse(data)
+        par = _parents(h)
+        chassis = next((r for r in h.records if r.type == 1 and r.role == 38), None)
+        moves: list[tuple[int, int, tuple, tuple, int, int]] = []
+        for pair, mount in pending.items():
+            slot = self.bound(mount)[0]
+            mirror = next((r for r in h.records if r.type == 1 and (r.slot, r.model) == pair), None)
+            if mirror is None or par[mirror.index] is None:
+                continue
+            parent = h.records[par[mirror.index]]
+            parent_slot = parent.slot if parent.slot >= 0 else self.chassis[0]
+            if parent_slot == slot:
+                continue
+            target = next((r for r in h.records if r.type == 1 and (r.slot, r.model) == mount), None)
+            if target is None or target.slot != slot:
+                target = chassis if slot == self.chassis[0] else None
+            if target is None and chassis is not None and parent_slot != self.chassis[0]:
+                target = chassis
+            if target is None or target.index == parent.index:
+                continue
+            moves.append((mirror.index, target.index, pair, mount, parent.role, target.role))
+        moves.sort(key=lambda item: item[0])
+        return moves
+
+    def _commit_renumbered_mirrors(
+        self,
+        old_upvh: bytes,
+        new_upvh: bytes,
+        moved: np.ndarray,
+        pass1_moves: dict[tuple, tuple[tuple, dict]],
+        moves: list[tuple[int, int, tuple, tuple, int, int]],
+    ) -> None:
+        stream, full, exterior, interior = self._entries
+        nonr = child(full, "NONR")
+        modl_data = payload(stream, child(nonr, "MODL"))
+        new_panels = host_panels(new_upvh, modl_data)
+        fields = panel_binding.rebind_fields(stream, (full, exterior, interior), moved)
+        self.upvh = child(nonr, "UPVH").payload = new_upvh
+        self.panels = new_panels
+        self.full_field, self.ext_field, self.int_uv1 = fields
+        self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
+        self._host_cache = None
+        self._assign.clear()
+        self._members.clear()
+        self.swinging.clear()
+        self._motion, self._grids, self._disp_cache, self._uv1_cache = {}, {}, {}, {}
+        self.__dict__.pop("_mixed_mounts", None)
+        self.__dict__.pop("_int_field", None)
+        ind_report = self.report.get("independent_panels")
+        self.report.clear()
+        self.report["panels"] = {}
+        if ind_report is not None:
+            self.report["independent_panels"] = ind_report
+        self._remap_independent(moved, new_upvh)
+
+        def remap_pair(p: tuple[int, int]) -> tuple[int, int]:
+            return (int(moved[0, p[0]]), int(moved[1, p[1]]))
+
+        n_renumbered = sum(
+            1
+            for r in upvh_mod.parse(old_upvh).records
+            if r.type == 1
+            and ((r.slot >= 0 and moved[0, r.slot] != r.slot) or (r.model >= 0 and moved[1, r.model] != r.model))
+        )
+        plan_rep: dict[str, dict] = {}
+        for old_pair, (old_mount, entry) in pass1_moves.items():
+            plan_rep[self.label(remap_pair(old_pair))] = {**entry, "mount": self.label(remap_pair(old_mount))}
+        for _, _, old_pair, old_mount, from_role, to_role in moves:
+            new_pair = remap_pair(old_pair)
+            new_mount = remap_pair(old_mount)
+            plan_rep[self.label(new_pair)] = {
+                "mount": self.label(new_mount),
+                "from": role_name(from_role),
+                "to": role_name(to_role),
+                "renumbered": {
+                    "from": list(old_pair),
+                    "to": list(new_pair),
+                    "records": n_renumbered,
+                },
+            }
+        self._mirror_plan_report = plan_rep
+
+    def plan_mirrors(self) -> np.ndarray | None:
+        """Remount any mirror blocked by record-slot order before lights and geometry are
+        built, renumbering UPVH part records and rebinding donor fields so every vertex
+        buffer, caliper and generated light uses the final (slot, model) pairs (#269).
+
+        When every mirror moves without renumbering (or needs no move), returns None and
+        leaves the hierarchy untouched for patch_upvh._remount_mirrors."""
+        if not any(p.role in MIRRORS for p in self.panels.values()):
+            return None
+        boxes = self._finest_panel_points()
+        pending = {
+            pair: mount
+            for pair, panel in sorted(self.panels.items())
+            if panel.role in MIRRORS and pair in boxes and (mount := self._mirror_mount(pair, boxes=boxes)) is not None
+        }
+        if not pending:
+            return None
+        trial = self.upvh
+        drawn = set(boxes)
+        pass1_moves: dict[tuple, tuple[tuple, dict]] = {}
+        while pending:
+            moved_any = False
+            for pair, mount in list(pending.items()):
+                out, entry = self._remount(trial, pair, mount, drawn=drawn)
+                if out is not None:
+                    trial, moved_any = out, True
+                    del pending[pair]
+                    if entry:
+                        pass1_moves[pair] = (mount, entry)
+            if not moved_any:
+                break
+        if not pending:
+            return None
+        moves = self._plan_renumber_moves(trial, pending)
+        if not moves:
+            return None
+        res = move_subtrees_renumber(trial, [(m_idx, t_idx) for m_idx, t_idx, *_ in moves])
+        if res is None:
+            return None
+        new_upvh, moved = res
+        self._commit_renumbered_mirrors(trial, new_upvh, moved, pass1_moves, moves)
+        return moved
+
+    def _mirror_mount(self, pair, *, boxes=None) -> tuple | None:
         """The panel a mirror panel is mounted on: the one with the most mirror points
         within MOUNT_TOUCH of its own (finest full-entry LOD), else the nearest within
         MOUNT_REACH; None if no panel is that close."""
-        pts = np.array(self.boxes.get(pair, ()), dtype=float).reshape(-1, 3)
+        src = self.boxes if boxes is None else boxes
+        pts = np.asarray(src.get(pair, ()), dtype=float).reshape(-1, 3)
         if not len(pts):
             return None
         lo, hi = pts.min(0) - MOUNT_REACH, pts.max(0) + MOUNT_REACH
         best = None
-        for other, opts in self.boxes.items():
+        for other, opts in src.items():
             panel = self.panels.get(other)
             if other == pair or panel is None or panel.role in MIRRORS:
                 continue
-            q = np.array(opts, dtype=float).reshape(-1, 3)
+            q = np.asarray(opts, dtype=float).reshape(-1, 3)
             q = q[((q >= lo) & (q <= hi)).all(1)]
             if not len(q):
                 continue
@@ -3576,7 +3777,7 @@ class DamagePlan:
             report[self.label(pair)] = {"mount": self.label(mount), "kept": "host parent"}
         return data, report
 
-    def _remount(self, data: bytes, pair, mount) -> tuple[bytes | None, dict | None]:
+    def _remount(self, data: bytes, pair, mount, *, drawn=None) -> tuple[bytes | None, dict | None]:
         """One mirror of _remount_mirrors: (the hierarchy, what moved), the hierarchy
         unchanged and None if its parent already moves its mount, (None, None) if it
         can't move in slot order (yet)."""
@@ -3588,16 +3789,17 @@ class DamagePlan:
             return data, None
         parent = h.records[par[mirror.index]]
         # A record without a slot of its own (the front structure) moves with the chassis.
-        if (parent.slot if parent.slot >= 0 else self.chassis[0]) == slot:
+        parent_slot = parent.slot if parent.slot >= 0 else self.chassis[0]
+        if parent_slot == slot:
             return data, None
         chassis = next((r for r in h.records if r.type == 1 and r.role == 38), None)
         target = next((r for r in h.records if r.type == 1 and (r.slot, r.model) == mount), None)
         if target is None or target.slot != slot:
             target = chassis if slot == self.chassis[0] else None
         targets = [target] if target is not None else []
-        if chassis is not None and target is not chassis and parent is not chassis:
+        if chassis is not None and target is not chassis and parent_slot != self.chassis[0]:
             targets.append(chassis)
-        blockers = self._blockers(h, par, mirror)
+        blockers = self._blockers(h, par, mirror, drawn=drawn)
         for to in targets:
             for k in range(len(blockers) + 1 if to is chassis else 1):
                 out = _move_in_turn(data, blockers[:k][::-1] + [mirror], to)
@@ -3616,12 +3818,13 @@ class DamagePlan:
     # first, last one first, then the mirror between the door and them. Markers (the
     # door's role 65/67) stay where they are.
 
-    def _blockers(self, h, par, mirror) -> list:
+    def _blockers(self, h, par, mirror, *, drawn=None) -> list:
         """The part records after a mirror among its siblings that may leave with it, in
         record order: up to the first that is a mirror, holds a record other than parts
         and markers, or has a part drawn through its own transform slot. They only go
         under the chassis."""
-        drawn = set(self.boxes) | self.drawn
+        if drawn is None:
+            drawn = set(self.boxes) | self.drawn
         out = []
         c = mirror.index + mirror.subtree
         stop = par[mirror.index] + h.records[par[mirror.index]].subtree

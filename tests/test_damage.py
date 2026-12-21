@@ -789,6 +789,327 @@ class MirrorMount(unittest.TestCase):
         self.assertEqual([damage._read_tree_fields(r.raw) for r in h.records], fields)
 
 
+def _w_node(kind: int, role: int, slot: int = -1, model: int = -1, *, collision_tag: int | None = None, **entries):
+    from dsfforza.formats.upvh_writer import Node
+
+    header = bytearray(upvh.HEADER_SIZE)
+    struct.pack_into("<4s8xII", header, 0, b"AWHF", 26, 1)
+    raw = bytearray(b"\xff" * upvh.RECORD_SIZE)
+    raw[12:20] = bytes(8)
+    raw[68:] = bytes(range(12))
+    struct.pack_into("<HH", raw, 8, kind, role)
+    struct.pack_into("<bBh", raw, 40, -1, 0, model)
+    struct.pack_into("<h", raw, 52, slot)
+    if kind in (1, 2):
+        raw[:8] = struct.pack("<Q", 0x2D00000000120001 + role * 0x100 + max(model, 0))
+    node = Node(upvh.parse(bytes(header + raw)).records[0], entries)
+    if collision_tag is not None:
+        pdl = bytearray(16 + 96)
+        struct.pack_into("<IIfI", pdl, 0, 16 + 96, 96, float(collision_tag), 1)
+        node.collision = bytes(pdl)
+    return node
+
+
+def _body_bytes(tag: int) -> bytes:
+    return struct.pack("<I", tag) + bytes(0xB0 - 4)
+
+
+def _mirror_bytes(x: float) -> bytes:
+    return struct.pack("<4f", x, 0.3, 0.5, 1.0)
+
+
+def _hinge_bytes(tag: int) -> bytes:
+    return struct.pack("<I", tag) + bytes(0x30 - 4)
+
+
+def _marker_bytes(tag: int) -> bytes:
+    return struct.pack("<I", tag) + bytes(0x20 - 4)
+
+
+def _lmr_like_upvh() -> bytes:
+    """Host 232-like tree: bonnet holds mirror -x then mirror +x,
+    followed by rear suspension and boot."""
+    from dsfforza.formats.upvh_writer import Tree
+
+    root = _w_node(4, 0, collision_tag=100)
+    chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+    steer = _w_node(1, 1, 1, 1, hinges=_hinge_bytes(1))
+    front = _w_node(1, 37, -1, 2, collision_tag=2, bodies=_body_bytes(2))
+    bonnet = _w_node(1, 4, 2, 3, collision_tag=3, bodies=_body_bytes(3), hinges=_hinge_bytes(2))
+    m_neg = _w_node(1, 41, 3, 4, collision_tag=4, bodies=_body_bytes(4), mirrors=_mirror_bytes(-0.8))
+    m_neg.children.append(_w_node(3, 73, markers=_marker_bytes(1)))
+    m_pos = _w_node(1, 40, 4, 5, collision_tag=5, bodies=_body_bytes(5), mirrors=_mirror_bytes(0.8))
+    m_pos.children.append(_w_node(3, 74, markers=_marker_bytes(2)))
+    bonnet.children = [m_neg, m_pos]
+    front.children = [bonnet]
+    seat_m = _w_node(3, 10, markers=_marker_bytes(3))
+    rear_susp = _w_node(1, 190, 5, 6, hinges=_hinge_bytes(3))
+    rear_susp.children.append(
+        _w_node(2, 30, 0, 0, collision_tag=6, bodies=_body_bytes(6), hinges=_hinge_bytes(4), wheels=bytes(32))
+    )
+    boot = _w_node(1, 5, 6, 7, collision_tag=7, bodies=_body_bytes(7), hinges=_hinge_bytes(5))
+    chassis.children = [steer, front, seat_m, rear_susp, boot]
+    root.children = [chassis]
+    return Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+
+
+def _radical_like_upvh() -> bytes:
+    """Host 248-like tree: front structure holds mirror -x, headlight -x, mirror +x,
+    headlight +x, slotless glass, front suspension + hubs + wheels, front bumper, bonnet."""
+    from dsfforza.formats.upvh_writer import Tree
+
+    root = _w_node(4, 0, collision_tag=200)
+    chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+    steer = _w_node(1, 1, 1, 1, hinges=_hinge_bytes(1))
+    front = _w_node(1, 37, -1, 2, collision_tag=2, bodies=_body_bytes(2))
+    m_neg = _w_node(1, 41, 2, 3, collision_tag=3, bodies=_body_bytes(3), mirrors=_mirror_bytes(-0.8))
+    m_neg.children.append(_w_node(3, 73, markers=_marker_bytes(1)))
+    hl_neg = _w_node(1, 51, 3, 4, collision_tag=4, bodies=_body_bytes(4))
+    m_pos = _w_node(1, 40, 4, 5, collision_tag=5, bodies=_body_bytes(5), mirrors=_mirror_bytes(0.8))
+    m_pos.children.append(_w_node(3, 74, markers=_marker_bytes(2)))
+    hl_pos = _w_node(1, 50, 5, 6, collision_tag=6, bodies=_body_bytes(6))
+    glass = _w_node(1, 8, -1, 7, collision_tag=7, bodies=_body_bytes(7))
+    fsusp = _w_node(1, 188, 6, 8, hinges=_hinge_bytes(2))
+    hub_neg = _w_node(1, 156, 7, 9, hinges=_hinge_bytes(3))
+    hub_neg.children.append(
+        _w_node(2, 28, 0, 0, collision_tag=8, bodies=_body_bytes(8), hinges=_hinge_bytes(4), wheels=bytes(32))
+    )
+    hub_pos = _w_node(1, 155, 8, 10, hinges=_hinge_bytes(5))
+    hub_pos.children.append(
+        _w_node(2, 27, 0, 0, collision_tag=9, bodies=_body_bytes(9), hinges=_hinge_bytes(6), wheels=bytes(32))
+    )
+    fsusp.children = [hub_neg, hub_pos]
+    bumper = _w_node(1, 35, 9, 11, collision_tag=10, bodies=_body_bytes(10))
+    bumper.children.append(_w_node(3, 46, markers=_marker_bytes(3)))
+    bonnet = _w_node(1, 4, 10, 12, collision_tag=11, bodies=_body_bytes(11), hinges=_hinge_bytes(7))
+    front.children = [m_neg, hl_neg, m_pos, hl_pos, glass, fsusp, bumper, bonnet]
+    chassis.children = [steer, front]
+    root.children = [chassis]
+    return Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+
+
+class MirrorRenumber(unittest.TestCase):
+    def test_move_subtrees_renumber_swaps_mirrors_and_keeps_tables_ordered(self):
+        from dsfforza.formats.upvh_writer import Tree
+
+        data = _lmr_like_upvh()
+        h0 = upvh.parse(data)
+        m_neg_idx = next(r.index for r in h0.records if r.role == 41)
+        chassis_idx = next(r.index for r in h0.records if r.role == 38)
+        res = damage.move_subtrees_renumber(data, [(m_neg_idx, chassis_idx)])
+        self.assertIsNotNone(res)
+        out, moved = res
+        Tree.decode(out)  # asserts PDL reverse order, preorder slot/model, valid tree fields
+        h = upvh.parse(out)
+        par = damage._parents(h)
+        # mirror +x stays under bonnet taking (3, 4); mirror -x moves under chassis taking (4, 5).
+        m_pos = next(r for r in h.records if r.role == 40)
+        m_neg = next(r for r in h.records if r.role == 41)
+        self.assertEqual(h.records[par[m_pos.index]].role, 4)
+        self.assertEqual(h.records[par[m_neg.index]].role, 38)
+        self.assertEqual((m_pos.slot, m_pos.model), (3, 4))
+        self.assertEqual((m_neg.slot, m_neg.model), (4, 5))
+        self.assertEqual((int(moved[0, 3]), int(moved[1, 4])), (4, 5))
+        self.assertEqual((int(moved[0, 4]), int(moved[1, 5])), (3, 4))
+        # Later records (rear suspension, boot) and hinges/markers keep their original numbers.
+        self.assertEqual((int(moved[0, 5]), int(moved[1, 6])), (5, 6))
+        self.assertEqual((int(moved[0, 6]), int(moved[1, 7])), (6, 7))
+        self.assertEqual(h.table("hinges"), h0.table("hinges"))
+        self.assertEqual(h.table("markers"), h0.table("markers"))
+        # Bodies and mirrors tables are permuted in strict preorder and carry their owner's payload.
+        for attr in ("slot", "model", "body", "mirror", "hinge"):
+            vals = [
+                getattr(r, attr)
+                for r in h.records
+                if getattr(r, attr) >= 0 and (attr not in ("slot", "model") or r.type == 1)
+            ]
+            self.assertEqual(vals, sorted(vals), attr)
+        self.assertEqual(h.table("bodies")[m_pos.body], _body_bytes(5))
+        self.assertEqual(h.table("bodies")[m_neg.body], _body_bytes(4))
+        self.assertEqual(h.table("mirrors")[m_pos.mirror], _mirror_bytes(0.8))
+        self.assertEqual(h.table("mirrors")[m_neg.mirror], _mirror_bytes(-0.8))
+
+    def test_move_subtrees_renumber_both_mirrors_across_hubs_and_wheels(self):
+        from dsfforza.formats.upvh_writer import Tree
+
+        data = _radical_like_upvh()
+        h0 = upvh.parse(data)
+        m_neg_idx = next(r.index for r in h0.records if r.role == 41)
+        m_pos_idx = next(r.index for r in h0.records if r.role == 40)
+        bumper_idx = next(r.index for r in h0.records if r.role == 35)
+        res = damage.move_subtrees_renumber(data, [(m_neg_idx, bumper_idx), (m_pos_idx, bumper_idx)])
+        self.assertIsNotNone(res)
+        out, moved = res
+        Tree.decode(out)
+        h = upvh.parse(out)
+        par = damage._parents(h)
+        bumper = next(r for r in h.records if r.role == 35)
+        m_neg = next(r for r in h.records if r.role == 41)
+        m_pos = next(r for r in h.records if r.role == 40)
+        hub_neg = next(r for r in h.records if r.role == 156)
+        hub_pos = next(r for r in h.records if r.role == 155)
+        glass = next(r for r in h.records if r.role == 8)
+        bonnet = next(r for r in h.records if r.role == 4)
+        self.assertEqual(h.records[par[m_neg.index]].role, 35)
+        self.assertEqual(h.records[par[m_pos.index]].role, 35)
+        self.assertEqual(bumper.raw[0x0C] & 1, 1)  # bumper now has part children
+        # Front hubs shifted down by 2; glass stayed slotless and shifted model down by 2; bonnet untouched.
+        self.assertEqual((hub_neg.slot, hub_neg.model), (5, 7))
+        self.assertEqual((hub_pos.slot, hub_pos.model), (6, 8))
+        self.assertEqual((int(moved[0, 7]), int(moved[1, 9])), (5, 7))
+        self.assertEqual((int(moved[0, 8]), int(moved[1, 10])), (6, 8))
+        self.assertEqual((glass.slot, glass.model), (-1, 5))
+        self.assertEqual(int(moved[1, 7]), 5)
+        self.assertEqual((bumper.slot, bumper.model), (7, 9))
+        self.assertEqual((m_neg.slot, m_neg.model), (8, 10))
+        self.assertEqual((m_pos.slot, m_pos.model), (9, 11))
+        self.assertEqual((bonnet.slot, bonnet.model), (10, 12))
+        self.assertEqual(h.table("hinges"), h0.table("hinges"))
+        for attr in ("slot", "model", "body", "mirror", "hinge"):
+            vals = [
+                getattr(r, attr)
+                for r in h.records
+                if getattr(r, attr) >= 0 and (attr not in ("slot", "model") or r.type == 1)
+            ]
+            self.assertEqual(vals, sorted(vals), attr)
+        self.assertEqual(h.table("bodies")[bumper.body], _body_bytes(10))
+        self.assertEqual(h.table("bodies")[m_neg.body], _body_bytes(3))
+        self.assertEqual(h.table("bodies")[m_pos.body], _body_bytes(5))
+
+    def test_move_subtrees_renumber_rejects_invalid_and_wheel_subtrees(self):
+        data = _radical_like_upvh()
+        h = upvh.parse(data)
+        chassis_idx = next(r.index for r in h.records if r.role == 38)
+        fsusp_idx = next(r.index for r in h.records if r.role == 188)
+        bonnet_idx = next(r.index for r in h.records if r.role == 4)
+        self.assertIsNone(damage.move_subtrees_renumber(data, [(0, chassis_idx)]))  # root
+        self.assertIsNone(damage.move_subtrees_renumber(data, [(chassis_idx, bonnet_idx)]))  # into own subtree
+        self.assertIsNone(damage.move_subtrees_renumber(data, [(fsusp_idx, bonnet_idx)]))  # contains wheels
+
+    def test_remap_panel_bindings_updates_calipers_and_skins(self):
+        import numpy as np
+
+        from dsfforza.convert.forza2dsf.calipers import Brakes
+        from dsfforza.convert.forza2dsf.conversion import _remap_panel_bindings
+        from dsfforza.convert.forza2dsf.hubs import Hub
+
+        moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+        moved[0, 12], moved[1, 17] = 10, 15
+        moved[0, 13], moved[1, 18] = 11, 16
+        brakes = Brakes(
+            sections={},
+            mounts={"RF": Hub(0, 12, 17, 13, 6), "LF": Hub(1, 13, 18, 11, 7)},
+            centres={"RF": (-0.8, 0.0, 1.2), "LF": (0.8, 0.0, 1.2)},
+            tyre_x=0.0,
+            rgb=None,
+        )
+        host_cp = SimpleNamespace(wheel_skin=bytes((1, 1, 0, 1)))
+        skin = {"steering_wheel": bytes((1, 1, 0, 1)), "front_part": bytes((12, 17, 0, 1))}
+        report: dict = {}
+        _remap_panel_bindings(moved, brakes, host_cp, skin, report)
+        self.assertEqual((brakes.mounts["RF"].slot, brakes.mounts["RF"].model), (10, 15))
+        self.assertEqual((brakes.mounts["LF"].slot, brakes.mounts["LF"].model), (11, 16))
+        self.assertEqual(report["brake_calipers"]["RF"]["slot"], 10)
+        self.assertEqual(report["brake_calipers"]["RF"]["model"], 15)
+        self.assertEqual(skin["front_part"], bytes((10, 15, 0, 1)))
+        self.assertEqual(host_cp.wheel_skin, bytes((1, 1, 0, 1)))
+
+    def test_move_subtrees_renumber_rejects_splitting_shared_model(self):
+        from dsfforza.formats.upvh_writer import Tree
+
+        root = _w_node(4, 0, collision_tag=100)
+        chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+        m_neg = _w_node(1, 41, 1, 1, collision_tag=2, bodies=_body_bytes(2), mirrors=_mirror_bytes(-0.8))
+        # Two sibling records sharing model index 2 under bonnet: cannot be split apart.
+        bonnet = _w_node(1, 4, 2, 2, collision_tag=3, bodies=_body_bytes(3), hinges=_hinge_bytes(1))
+        extra = _w_node(1, 0, 3, 2, collision_tag=4, bodies=_body_bytes(4))
+        bonnet.children = [extra]
+        chassis.children = [m_neg, bonnet]
+        root.children = [chassis]
+        data = Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+        # Moving m_neg under bonnet: inserting at k=0 (before extra) would split bonnet(2) & extra(2),
+        # so _best_insert_index must choose k=1 (after extra), keeping both model-2 records contiguous.
+        res = damage.move_subtrees_renumber(data, [(2, 3)])
+        self.assertIsNotNone(res)
+        out, _ = res
+        h = upvh.parse(out)
+        models = [r.model for r in h.records if r.type == 1]
+        self.assertEqual(models, [0, 1, 1, 2])
+
+    def test_plan_mirrors_remounts_and_renumbers_blocked_mirror(self):
+        import io
+        from unittest.mock import patch
+
+        import numpy as np
+
+        from dsfforza.formats.chnk import Entry
+
+        data = _lmr_like_upvh()
+        h0 = upvh.parse(data)
+        # Minimal MODL matching every part UID in h0.
+        part_uids = [r.uid for r in h0.records if r.uid is not None]
+        modl = bytearray(0x10 + len(part_uids) * 0x60)
+        struct.pack_into("<I", modl, 0, len(part_uids))
+        for i, uid in enumerate(part_uids):
+            modl[0x10 + i * 0x60 + 0x40 : 0x10 + i * 0x60 + 0x48] = uid
+
+        upvh_entry = Entry("UPVH", 0, len(data), 0, 0, None, payload=data)
+        modl_entry = Entry("MODL", 0, len(modl), 0, 0, None, payload=bytes(modl))
+        nonr = Entry("NONR", 0, 0, 0, 0, None, children=[upvh_entry, modl_entry])
+        full = Entry("VEHC", 0, 0, 0, 0, None, children=[nonr])
+
+        plan = object.__new__(damage.DamagePlan)
+        plan._entries = (io.BytesIO(), full, None, None)
+        plan.upvh = data
+        plan.panels = damage.host.host_panels(data, bytes(modl))
+        plan.chassis = (0, 0)
+        plan.swinging = set()
+        plan.independent = None
+        plan._host_cache = None
+        plan._assign = {}
+        plan._members = {}
+        plan._motion = {}
+        plan._grids = {}
+        plan._disp_cache = {}
+        plan._uv1_cache = {}
+        plan.report = {"panels": {}}
+        plan._mirror_plan_report = {}
+        plan.boxes = {}
+        plan.drawn = set()
+
+        # mirror -x (3, 4) sits on chassis (0, 0); mirror +x (4, 5) sits on bonnet (2, 3) (already its parent).
+        fake_pts = {
+            (0, 0): np.array([[-0.75, 0.3, 0.1]]),
+            (2, 3): np.array([[0.75, 0.3, 0.5]]),
+            (3, 4): np.array([[-0.76, 0.3, 0.1]]),
+            (4, 5): np.array([[0.76, 0.3, 0.5]]),
+        }
+        dummy_field = damage.HostField([], [], [], damage.Box((0, 0, 0), (1, 1, 1)))
+        with (
+            patch.object(plan, "_finest_panel_points", return_value=fake_pts),
+            patch("dsfforza.convert.damage.independent.rebind_fields", return_value=(dummy_field, dummy_field, None)),
+        ):
+            moved = plan.plan_mirrors()
+        self.assertIsNotNone(moved)
+        self.assertEqual((int(moved[0, 3]), int(moved[1, 4])), (4, 5))
+        self.assertEqual((int(moved[0, 4]), int(moved[1, 5])), (3, 4))
+        self.assertIn("4,5 mirror -x", plan._mirror_plan_report)
+        entry = plan._mirror_plan_report["4,5 mirror -x"]
+        self.assertEqual(entry["from"], "bonnet")
+        self.assertEqual(entry["to"], "chassis")
+        self.assertEqual(entry["mount"], "0,0 chassis")
+        self.assertEqual(entry["renumbered"], {"from": [3, 4], "to": [4, 5], "records": 2})
+        # Second call on the already-remounted hierarchy is a no-op.
+        fake_pts_after = {
+            (0, 0): np.array([[-0.75, 0.3, 0.1]]),
+            (2, 3): np.array([[0.75, 0.3, 0.5]]),
+            (4, 5): np.array([[-0.76, 0.3, 0.1]]),
+            (3, 4): np.array([[0.76, 0.3, 0.5]]),
+        }
+        with patch.object(plan, "_finest_panel_points", return_value=fake_pts_after):
+            self.assertIsNone(plan.plan_mirrors())
+
+
 def _flipped(model, p) -> bytearray:
     """One primitive of a PDL model upside down (y negated), so its top is a bottom."""
     out = bytearray(model[p : p + 0x60])
