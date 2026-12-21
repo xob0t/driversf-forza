@@ -9,6 +9,7 @@ of it through the subsection's first UV transform (uv_transform[0:4]) applied to
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 import re
@@ -156,11 +157,97 @@ def u32(raw: bytes) -> int:
 # ------------------------------------------------------------------ assets
 
 
-def decode_xds(d: bytes) -> np.ndarray:
-    """RGBA float image. A texture with a side of 16 px or less keeps its top level in the
-    packed mip tail, 4 blocks into the tiled surface (xds.packed_base_offset: the Omni
-    GLHS's 8 x 90 needle, 16 x 256 strips, 32 x 8 labels); dsfforza's untile reads
-    them as empty, so the blocks are taken from there."""
+# Confirmed-static Xenos EDRAM colour pipeline (#813):
+# - All 1,678/1,678 dashboard .xds textures use fetch sign (3,3,3,0) = GPUSIGN_GAMMA
+#   (PWLGammaToLinear) on RGB and linear unsigned on A.
+# - SetMaterial (FM4 0x82346df8->0x82346b90, FH1 0x82c521e0->0x8244d220) and text D3DCOLOR
+#   (FM4 0x8234c6c8->0x82346b90) apply exact IEC sRGB->linear (XMColorSRGBToRGB) to RGB, alpha linear.
+# - FixedFunction PS (FM4 0x820db328, FH1 0x82185bb8) and vfont PS (FM4 0x82215f00/66c8,
+#   FH1 0x82247548..8ab8) output oC0.rgb = sqrt(|C_lin|) into COLOR_FORMAT_8_8_8_8 EDRAM
+#   (0x18280186, SRC_ALPHA / INV_SRC_ALPHA, HIGHPRECISIONBLENDENABLE no-op on format 0).
+# - Alpha difference: FM4 FixedFunction PS squares oC0.w = (tex.a * fOpacity)^2 on every pass p0..p9;
+#   FH1 FixedFunction PS and both games' vfont PS keep linear oC0.w.
+# - Resolve (0x300, expAdjust=0) copies EDRAM verbatim to DigitalGaugeTexture (0x18280186, unsigned);
+#   cockpit_digital_gauge PS squares tf1 RGB (L = E^2), which DSF's sRGB DDS encodes as linear_to_srgb(E^2).
+def _pwl_gamma_to_linear(byte_val: int) -> float:
+    from dsfforza.convert import lamp_shaders as ls
+
+    return ls._pwl_gamma_to_linear(byte_val)
+
+
+def _iec_srgb_to_linear(v: float) -> float:
+    v = max(0.0, min(1.0, float(v)))
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _iec_linear_to_srgb(lin: float) -> float:
+    lin = max(0.0, min(1.0, float(lin)))
+    return lin * 12.92 if lin <= 0.0031308 else 1.055 * (lin ** (1.0 / 2.4)) - 0.055
+
+
+def srgb_to_edram(c: float) -> float:
+    """Convert an authored sRGB material/text channel into Forza's EDRAM register value E = sqrt(linear)."""
+    return math.sqrt(_iec_srgb_to_linear(c))
+
+
+_EDRAM_LUT_SIZE = 16384
+_LIN_SQRT_LUT = np.sqrt(np.arange(256, dtype=np.float32) / np.float32(255.0))
+_SRGB_U8_TO_EDRAM_LUT = np.array([srgb_to_edram(i / 255.0) for i in range(256)], dtype=np.float32)
+_EDRAM_TO_SRGB_U8_LUT = np.array(
+    [
+        int(max(0, min(255, round(255.0 * _iec_linear_to_srgb((i / (_EDRAM_LUT_SIZE - 1)) ** 2)))))
+        for i in range(_EDRAM_LUT_SIZE)
+    ],
+    dtype=np.uint8,
+)
+
+
+@functools.cache
+def _pwl_sqrt_lut() -> np.ndarray:
+    return np.array([math.sqrt(_pwl_gamma_to_linear(i)) for i in range(256)], dtype=np.float32)
+
+
+def edram_to_srgb_u8(e: np.ndarray) -> np.ndarray:
+    """Encode EDRAM float32 E = sqrt(linear) in [0, 1] to DSF sRGB DDS uint8 = round(255 * linear_to_srgb(E^2))."""
+    idx = (np.clip(e, np.float32(0.0), np.float32(1.0)) * np.float32(_EDRAM_LUT_SIZE - 1) + np.float32(0.5)).astype(
+        np.int32
+    )
+    return _EDRAM_TO_SRGB_U8_LUT[idx]
+
+
+def _rgb_to_u8(src: np.ndarray, dst: np.ndarray | None = None, *, srgb: bool = False) -> np.ndarray:
+    """Convert float32 RGB canvas slice to uint8 (EDRAM raw or DSF sRGB via linear_to_srgb(E^2))."""
+    if srgb:
+        out = edram_to_srgb_u8(src)
+        if dst is not None:
+            dst[:] = out
+            return dst
+        return out
+    from dsfforza import _accel
+
+    fast = _accel.dash_rgb_to_u8(src, dst)
+    if fast is not None:
+        return fast
+    scaled = np.clip(src, np.float32(0.0), np.float32(1.0))
+    scaled *= np.float32(255.0)
+    scaled += np.float32(0.5)
+    out = scaled.astype(np.uint8)
+    if dst is not None:
+        dst[:] = out
+        return dst
+    return out
+
+
+def srgb_u8_to_edram(u8: np.ndarray) -> np.ndarray:
+    """Inverse of edram_to_srgb_u8: decode DSF sRGB DDS uint8 back to EDRAM float32 E = sqrt(srgb_to_linear(u))."""
+    return _SRGB_U8_TO_EDRAM_LUT[u8]
+
+
+def _decode_xds_u8(d: bytes) -> np.ndarray:
+    """Untiled uint8 RGBA image (H, W, 4). A texture with a side of 16 px or less keeps its top level
+    in the packed mip tail, 4 blocks into the tiled surface (xds.packed_base_offset: the Omni GLHS's
+    8 x 90 needle, 16 x 256 strips, 32 x 8 labels); dsfforza's untile reads them as empty, so the
+    blocks are taken from there."""
     fmt, w, h = xds.parse_header(d)
     fourcc, bs = xds.FORMATS[fmt]
     bw, bh = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
@@ -176,7 +263,24 @@ def decode_xds(d: bytes) -> np.ndarray:
     dst = (yy * bw + xx)[ok]
     out[dst] = raw[ok].reshape(-1, bs // 2, 2)[:, :, ::-1].reshape(-1, bs)
     rgba = xds.decode_rgba(out.tobytes(), w, h, fourcc)
-    return np.array(rgba, dtype=np.float32).reshape(h, w, 4) / 255.0
+    return np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
+
+
+def decode_xds(d: bytes) -> np.ndarray:
+    """Raw decoded RGBA float image in [0, 1]."""
+    return _decode_xds_u8(d).astype(np.float32) / np.float32(255.0)
+
+
+def decode_xds_edram(d: bytes) -> np.ndarray:
+    """Decode an Anark dashboard .xds into Xenos EDRAM-input space: RGB = sqrt(T_lin) using
+    the XDS fetch constant's GPUSIGN_GAMMA (PWL) vs unsigned bits at +0x1C; A stays linear."""
+    u8 = _decode_xds_u8(d)
+    dword0 = struct.unpack_from(">I", d, 0x1C)[0]
+    rgb_lut = _pwl_sqrt_lut() if ((dword0 >> 2) & 0x3F) == 0x3F else _LIN_SQRT_LUT
+    out = np.empty(u8.shape, dtype=np.float32)
+    out[..., :3] = rgb_lut[u8[..., :3]]
+    out[..., 3] = u8[..., 3].astype(np.float32) * np.float32(1.0 / 255.0)
+    return out
 
 
 class Assets:
@@ -202,7 +306,7 @@ class Assets:
         img = None
         for c in cands:
             if c.is_file() and c.stem.lower() == stem and c.suffix.lower() == ".xds":
-                img = decode_xds(c.read_bytes())
+                img = decode_xds_edram(c.read_bytes())
                 break
         if img is None:
             self.missing.add(game_path)
@@ -288,9 +392,14 @@ def parse_gear(gear) -> int | None:
 
 
 class Dash:
-    def __init__(self, folder: Path, media: Path):
+    def __init__(self, folder: Path, media: Path, *, is_fm4: bool | None = None):
         base, files = find_files(folder)
         self.name = files[".bsg"].stem
+        self.is_fm4 = (
+            bool(is_fm4)
+            if is_fm4 is not None
+            else ("fm4" in {p.lower() for p in (*Path(folder).parts, *Path(media).parts)})
+        )
         self.bsg = anark.parse_bsg(files[".bsg"].read_bytes())
         self.fbf = anark.parse_fbf(files[".fbf"].read_bytes())
         self.bgf = anark.parse_bgf(files[".bgf"].read_bytes())
@@ -697,6 +806,9 @@ class Dash:
                     for j, ch in enumerate("rgba"):
                         if f"diffuse.{ch}" in mv:
                             colour[j] = mv[f"diffuse.{ch}"] / 255.0
+                    # SetMaterial (FM4 0x82346df8, FH1 0x82c521e0) converts RGB via XMColorSRGBToRGB,
+                    # and FixedFunction PS exports sqrt(|T_lin * M_lin|) = sqrt(T_lin) * sqrt(M_lin).
+                    colour = [srgb_to_edram(colour[0]), srgb_to_edram(colour[1]), srgb_to_edram(colour[2]), colour[3]]
                     img = next((self.E[c] for c in self.children.get(mat.index, []) if self.E[c].type == 6), None)
                     if img is not None and img.id in self.objs:
                         tex = self.assets.texture(self.objs[img.id].props["path"])
@@ -715,6 +827,8 @@ class Dash:
                 text = self.text_override.get(i, o.props["text"])
                 tv = {k: v[k] for k in v}
                 tcol = [tv.get(f"textcolor.{c}", 255.0) / 255.0 for c in "rgba"]
+                # Text D3DCOLOR helper (FM4 0x8234c6c8->0x82346b90) + vfont PS sqrt(linear); alpha stays linear.
+                tcol = [srgb_to_edram(tcol[0]), srgb_to_edram(tcol[1]), srgb_to_edram(tcol[2]), tcol[3]]
                 out.append(("text", m, tcol, op, text, o, v, i, len(out)))
             for c in self.children.get(i, []):
                 walk(c, m, op, vis)
@@ -839,13 +953,17 @@ class Canvas:
         track_alpha: bool = True,
         band_y: tuple[int, int] | None = None,
         buf_rect: tuple[int, int, int, int] | None = None,
+        square_mesh_alpha: bool = False,
     ):
         """`width` pixels for the whole presentation; `view` (x0, x1, y0, y1, in
         presentation pixels from the top left) draws only that part. `cache`: quad
         layers of earlier renders of the scene (QuadCache). `band_y`: optional
         (y0, y1) backing-buffer slice in canvas pixels (same ox/oy/scale/W/H).
-        `buf_rect`: optional (x0, x1, y0, y1) backing-buffer slice in canvas pixels."""
+        `buf_rect`: optional (x0, x1, y0, y1) backing-buffer slice in canvas pixels.
+        `square_mesh_alpha`: True for FM4 FixedFunction PS (0x820db328), which squares
+        oC0.w = (tex.a * opacity)^2 on meshes/quads (never on vfont text)."""
         self.cache = cache
+        self.square_mesh_alpha = square_mesh_alpha
         self.scale = width / PRES_W * ss
         self.ss = ss
         self.view = view or (0, PRES_W, 0, PRES_H)
@@ -1021,6 +1139,7 @@ class Canvas:
             self.oy,
             self.W,
             self.H,
+            self.square_mesh_alpha,
         )
         layer = self.cache.get(key, image)
         if layer is None:
@@ -1098,7 +1217,9 @@ class Canvas:
         crop = _crop_sep_uv_by_alpha(tex, u_f, v_f)
         if crop is None:
             return True
-        ux0, ux1, uy0, uy1, _ = crop
+        ux0, ux1, uy0, uy1, all_opaque = crop
+        if self.square_mesh_alpha and not (op_a == 1.0 and all_opaque):
+            return False
         if ux0 > 0 or ux1 < len(u_f):
             u_f = u_f[ux0:ux1]
             nx0 += ux0
@@ -1159,7 +1280,7 @@ class Canvas:
         return self._quad_layer_box(x0, x1, y0, y1, mat, t, colour, op, tex)
 
     @staticmethod
-    def _quad_layer_axis_aligned_tex(ny0: int, nx0: int, u_f, v_f, col, op_a, tex):
+    def _quad_layer_axis_aligned_tex(ny0: int, nx0: int, u_f, v_f, col, op_a, tex, *, square_alpha: bool = False):
         crop = _crop_sep_uv_by_alpha(tex, u_f, v_f)
         if crop is None:
             return ("empty",)
@@ -1171,7 +1292,8 @@ class Canvas:
             v_f = v_f[uy0:uy1]
             ny0 += uy0
         op_af = float(op_a)
-        if 0.0 < op_af <= 1.0:
+        need_sq = square_alpha and not (op_a == np.float32(1.0) and all_opaque)
+        if not need_sq and 0.0 < op_af <= 1.0:
             from dsfforza import _accel
 
             if isinstance(tex, tuple):
@@ -1206,9 +1328,13 @@ class Canvas:
         unit_tint = float(col[0]) == 1.0 and float(col[1]) == 1.0 and float(col[2]) == 1.0
         if all_opaque:
             a = np.array(s[..., 3], copy=True, order="C") if op_a == np.float32(1.0) else (s[..., 3] * op_a)
+            if need_sq:
+                a = a * a
             rgb = s[..., :3] * a[..., None] if unit_tint else (s[..., :3] * col[:3]) * a[..., None]
             return ny0, nx0, rgb, a
         a = s[..., 3] if op_a == np.float32(1.0) else (s[..., 3] * op_a)
+        if need_sq:
+            a = a * a
         row_any = a.any(axis=1)
         if not row_any.any():
             return ("empty",)
@@ -1273,17 +1399,21 @@ class Canvas:
 
     def _quad_layer_box(self, x0: int, x1: int, y0: int, y1: int, mat, t, colour, op, tex):
         """(y0, x0, rgb, a) for blend over [x0:x1, y0:y1], or ("empty",)."""
-        from dsfforza import _accel
-
-        fast = _accel.dash_quad_layer_box(
-            x0, x1, y0, y1, mat, t, self.ox, self.oy, self.scale, colour, op, tex, pres_w=PRES_W, pres_h=PRES_H
-        )
-        if fast is not None:
-            return fast
         col = np.array(colour, np.float32)
         op_a = np.float32(col[3] * op)
         if op_a == 0.0:
             return ("empty",)
+        can_accel = not self.square_mesh_alpha or (
+            op_a == np.float32(1.0) and (tex is None or _tex_alpha_info(tex[1] if isinstance(tex, tuple) else tex)[2])
+        )
+        if can_accel:
+            from dsfforza import _accel
+
+            fast = _accel.dash_quad_layer_box(
+                x0, x1, y0, y1, mat, t, self.ox, self.oy, self.scale, colour, op, tex, pres_w=PRES_W, pres_h=PRES_H
+            )
+            if fast is not None:
+                return fast
         a00, a01 = float(mat[0, 0]), float(mat[0, 1])
         a10, a11 = float(mat[1, 0]), float(mat[1, 1])
         inv_det = 1.0 / (a00 * a11 - a01 * a10)
@@ -1304,9 +1434,12 @@ class Canvas:
             u_f = u_1d[ix0:ix1].astype(np.float32)
             v_f = v_1d[iy0:iy1].astype(np.float32)
             if tex is not None:
-                return self._quad_layer_axis_aligned_tex(ny0, nx0, u_f, v_f, col, op_a, tex)
+                return self._quad_layer_axis_aligned_tex(
+                    ny0, nx0, u_f, v_f, col, op_a, tex, square_alpha=self.square_mesh_alpha
+                )
+            eff_a = np.float32(op_a * op_a) if self.square_mesh_alpha else op_a
             h, w = len(v_f), len(u_f)
-            return ny0, nx0, np.broadcast_to(col[:3] * op_a, (h, w, 3)), np.broadcast_to(op_a, (h, w))
+            return ny0, nx0, np.broadcast_to(col[:3] * eff_a, (h, w, 3)), np.broadcast_to(eff_a, (h, w))
         rot = self._quad_layer_rotated_pixels(wx_1d, wy_1d, i00, i01, i10, i11)
         if rot is None:
             return ("empty",)
@@ -1316,6 +1449,8 @@ class Canvas:
         if tex is not None:
             s = tex_sample(tex, u_in.astype(np.float32), v_in.astype(np.float32))
             ai = s[:, 3] * op_a
+            if self.square_mesh_alpha:
+                ai = ai * ai
             nz = np.flatnonzero(ai)
             if not len(nz):
                 return ("empty",)
@@ -1323,7 +1458,8 @@ class Canvas:
                 py, px, s, ai = py[nz], px[nz], s[nz], ai[nz]
             rgb_val = ((s[:, :3] * col[:3]) * ai[:, None]).astype(np.float32)
             return ("sparse", py, px, rgb_val, ai.astype(np.float32))
-        return ("sparse", py, px, (col[:3] * op_a).astype(np.float32), np.float32(op_a))
+        eff_a = np.float32(op_a * op_a) if self.square_mesh_alpha else op_a
+        return ("sparse", py, px, (col[:3] * eff_a).astype(np.float32), eff_a)
 
     def mesh(self, m, colour, op, tex, mesh):
         """A non-rectangle model mesh (FH1 Zagato tach arc, old Celica needle): triangles with
@@ -1343,6 +1479,7 @@ class Canvas:
                 float(op),
                 id(img),
                 xf,
+                self.square_mesh_alpha,
             )
             hit_b = self._band_meshes.get(key) if self._band_meshes is not None else None
             layer = hit_b[0] if hit_b is not None else None
@@ -1416,7 +1553,7 @@ class Canvas:
         col = np.array(colour, np.float32)
         op_a = np.float32(col[3] * op)
         col3 = col[:3]
-        return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a)
+        return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a, square_alpha=self.square_mesh_alpha)
 
     def triangles(self, tris_px, uv, rgb, a_total, curved):
         """Glyph triangles in pixel space -> coverage mask (inside: u*u - v <= 0, Loop-Blinn style)."""
@@ -1460,7 +1597,14 @@ class Canvas:
         cov = cov.reshape(y1 - y0, k, x1 - x0, k).mean((1, 3))
         self.blend(y0, x0, np.broadcast_to(np.array(rgb, np.float32), cov.shape + (3,)), cov * a_total)
 
-    def _write_image(self, out: np.ndarray, *, alpha: bool = False, out_offset: tuple[int, int] = (0, 0)) -> None:
+    def _write_image(
+        self,
+        out: np.ndarray,
+        *,
+        alpha: bool = False,
+        out_offset: tuple[int, int] = (0, 0),
+        srgb: bool = False,
+    ) -> None:
         ss = self.ss
         ox_out, oy_out = out_offset
         w = self.rgb.shape[1] // ss
@@ -1474,7 +1618,7 @@ class Canvas:
         c0 = self.buf_x0 // ss - ox_out
         c1 = c0 + w
         by0 = self.buf_y0
-        if not alpha and ss in (1, 2):
+        if not alpha and not srgb and ss in (1, 2):
             from dsfforza import _accel
 
             src_view = self.rgb[r0 * ss - by0 : r1 * ss - by0]
@@ -1488,41 +1632,41 @@ class Canvas:
         for s0 in range(r0, r1, strip_rows):
             s1 = min(r1, s0 + strip_rows)
             src0, src1 = s0 * ss - by0, s1 * ss - by0
-            if ss == 1:
-                img = self.rgb[src0:src1]
-            elif ss == 2:
-                b = self.rgb[src0:src1].reshape(s1 - s0, 2, w, 2, 3)
-                img = b[:, 0, :, 0] + b[:, 0, :, 1]
-                img += b[:, 1, :, 0]
-                img += b[:, 1, :, 1]
-                img *= np.float32(0.25)
-            else:
-                img = self.rgb[src0:src1].reshape(s1 - s0, ss, w, ss, 3).mean((1, 3))
+            img = _downsample_canvas(self.rgb[src0:src1], s1 - s0, w, ss)
+            dst_band = out[s0 - oy_out : s1 - oy_out, c0:c1]
             if not alpha:
-                scaled = np.clip(img, np.float32(0.0), np.float32(1.0))
-                scaled *= np.float32(255.0)
-                scaled += np.float32(0.5)
-                out[s0 - oy_out : s1 - oy_out, c0:c1] = scaled.astype(np.uint8)
+                _rgb_to_u8(img, dst_band, srgb=srgb)
                 continue
-            if ss == 1:
-                a = self.alpha[src0:src1]
-            elif ss == 2:
-                ba = self.alpha[src0:src1].reshape(s1 - s0, 2, w, 2)
-                a = (ba[:, 0, :, 0] + ba[:, 0, :, 1]) + (ba[:, 1, :, 0] + ba[:, 1, :, 1])
-                a *= np.float32(0.25)
-            else:
-                a = self.alpha[src0:src1].reshape(s1 - s0, ss, w, ss).mean((1, 3))
+            a = _downsample_canvas(self.alpha[src0:src1], s1 - s0, w, ss)
             rgb = np.where(a[..., None] > 1e-6, img / np.maximum(a[..., None], 1e-6), 0.0)
-            band = np.concatenate([np.clip(rgb, 0, 1), np.clip(a, 0, 1)[..., None]], -1)
-            out[s0 - oy_out : s1 - oy_out, c0:c1] = (band * 255 + 0.5).astype(np.uint8)
+            dst_band[..., :3] = edram_to_srgb_u8(rgb) if srgb else (np.clip(rgb, 0, 1) * 255 + 0.5).astype(np.uint8)
+            dst_band[..., 3] = (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)
 
-    def image(self, alpha: bool = False):
+    def image(self, alpha: bool = False, *, srgb: bool = False):
         """The canvas, box-filtered down by the supersampling. With `alpha`, RGBA with
-        straight (unpremultiplied) colour over a transparent background."""
+        straight (unpremultiplied) colour over a transparent background. With `srgb`,
+        encodes EDRAM E = sqrt(linear) via linear_to_srgb(E^2) for DSF's sRGB DDS."""
         h, w = self.H // self.ss, self.W // self.ss
         out = np.zeros((h, w, 4 if alpha else 3), np.uint8)
-        self._write_image(out, alpha=alpha)
+        self._write_image(out, alpha=alpha, srgb=srgb)
         return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
+
+
+def _downsample_canvas(buf: np.ndarray, rows: int, w: int, ss: int) -> np.ndarray:
+    if ss == 1:
+        return buf
+    tail = (buf.shape[2],) if buf.ndim == 3 else ()
+    if ss == 2:
+        b = buf.reshape(rows, 2, w, 2, *tail)
+        if tail:
+            out = b[:, 0, :, 0] + b[:, 0, :, 1]
+            out += b[:, 1, :, 0]
+            out += b[:, 1, :, 1]
+        else:
+            out = (b[:, 0, :, 0] + b[:, 0, :, 1]) + (b[:, 1, :, 0] + b[:, 1, :, 1])
+        out *= np.float32(0.25)
+        return out
+    return buf.reshape(rows, ss, w, ss, *tail).mean((1, 3))
 
 
 def _raster_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
@@ -1606,16 +1750,19 @@ def _dedup_mesh_fragments(tri_arr, px, py, uv, bounds, *, need_uv: bool):
     return ly, lx, u, v, mx0, my0
 
 
-def _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a):
+def _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a, *, square_alpha: bool = False):
     """Shade deduplicated mesh fragments into a sparse layer."""
     if tex is not None:
-        from dsfforza import _accel
+        if not square_alpha:
+            from dsfforza import _accel
 
-        fast = _accel.dash_shade_mesh(ly, lx, u, v, mx0, my0, tex, col3, float(op_a))
-        if fast is not None:
-            return fast
+            fast = _accel.dash_shade_mesh(ly, lx, u, v, mx0, my0, tex, col3, float(op_a))
+            if fast is not None:
+                return fast
         smp = tex_sample(tex, u, v)
         cov_val = smp[:, 3] * op_a
+        if square_alpha:
+            cov_val = cov_val * cov_val
         rgb_val = (smp[:, :3] * col3) * cov_val[:, None]
         nz = np.flatnonzero(cov_val)
         if not len(nz):
@@ -1626,8 +1773,9 @@ def _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a):
     else:
         if op_a == 0.0:
             return ()
-        cov_val = np.float32(op_a)
-        rgb_val = (col3 * op_a).astype(np.float32)
+        eff_a = np.float32(op_a * op_a) if square_alpha else np.float32(op_a)
+        cov_val = eff_a
+        rgb_val = (col3 * eff_a).astype(np.float32)
     # Return sparse covered pixels directly so large curved arcs (e.g. Zagato tach) avoid
     # allocating dense (H, W, 3) float32 bounding-box layers and blending empty space.
     return ("sparse", (ly + my0).astype(np.int32), (lx + mx0).astype(np.int32), rgb_val, cov_val)
@@ -2023,7 +2171,7 @@ def _dynamic_span_and_box(cv: Canvas, frames: list[list], keys: list[list]):
     return prefix, suffix, dirty
 
 
-def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None):
+def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None, *, edram: bool = False):
     """Yield frame 0 as (None, full_u8) and subsequent frames as (dirty_box, crop_u8)
     at ss=1, where `dirty_box` is (x0, x1, y0, y1) covering every dynamic drawable between
     the common static prefix and common static suffix (all pixels outside `dirty_box` are
@@ -2034,7 +2182,8 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
         return
     keys = [[_drawable_key(d) for d in fr] for fr in frames]
     cache = getattr(dash, "quad_cache", None)
-    base_cv = Canvas(width, 1, view, cache, track_alpha=False)
+    sq = bool(getattr(dash, "is_fm4", False))
+    base_cv = Canvas(width, 1, view, cache, track_alpha=False, square_mesh_alpha=sq)
     prefix, suffix, dirty = _dynamic_span_and_box(base_cv, frames, keys)
     if prefix:
         _draw_list(base_cv, dash, frames[0][:prefix])
@@ -2044,12 +2193,10 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
     base_rows = base_cv.rows
     if prefix < len(frames[0]):
         _draw_list(base_cv, dash, frames[0][prefix:])
-    from dsfforza import _accel
-
     base_img = np.zeros((base_cv.H, base_cv.W, 3), np.uint8)
     r0, r1 = min(base_cv.rows[0], base_cv.H), min(base_cv.rows[1], base_cv.H)
-    if r1 > r0 and _accel.dash_rgb_to_u8(base_cv.rgb[r0:r1], base_img[r0:r1]) is None:
-        base_img[r0:r1] = (np.clip(base_cv.rgb[r0:r1], 0, 1) * 255 + 0.5).astype(np.uint8)
+    if r1 > r0:
+        _rgb_to_u8(base_cv.rgb[r0:r1], base_img[r0:r1], srgb=not edram)
     yield None, base_img
     if len(frames) == 1:
         return
@@ -2058,7 +2205,7 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
             yield None, None
         return
     dx0, dx1, dy0, dy1 = dirty
-    cv = Canvas(width, 1, view, cache, track_alpha=False, buf_rect=dirty)
+    cv = Canvas(width, 1, view, cache, track_alpha=False, buf_rect=dirty, square_mesh_alpha=sq)
     prev_mid = tuple(keys[0][prefix : len(keys[0]) - suffix])
     prev_crop: np.ndarray | None = base_img[dy0:dy1, dx0:dx1]
     for fr, ks in zip(frames[1:], keys[1:], strict=True):
@@ -2074,22 +2221,20 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
             cv.rows = (cv.H, 0)
         if prefix < len(fr):
             _draw_list(cv, dash, fr[prefix:])
-        crop = _accel.dash_rgb_to_u8(cv.rgb)
-        if crop is None:
-            crop = (np.clip(cv.rgb, 0, 1) * 255 + 0.5).astype(np.uint8)
+        crop = _rgb_to_u8(cv.rgb, srgb=not edram)
         prev_mid = mid_key
         prev_crop = crop
         yield dirty, crop
 
 
-def iter_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None):
+def iter_frames_rgb(dash: Dash, frames: list[list], width: int = 1280, view=None, *, edram: bool = False):
     """Yield uint8 RGB arrays for each pre-filtered drawable list at ss=1.
     Drawables identical across all frames in the prefix and suffix are shared,
     and consecutive frames with identical dynamic drawables yield the same array reference
     without retaining all frames in memory at once."""
     if not frames:
         return
-    it = iter_frame_diffs_rgb(dash, frames, width, view=view)
+    it = iter_frame_diffs_rgb(dash, frames, width, view=view, edram=edram)
     _, base_img = next(it)
     yield base_img
     prev_crop = None
@@ -2162,6 +2307,8 @@ def render_cropped(
     ss: int = 2,
     view=None,
     threshold: float = 0.02,
+    *,
+    edram: bool = False,
 ):
     """Render `keep` drawables with alpha=True and return (box, crop_rgba_u8) tightly cropped
     to pixels with alpha/255 > threshold, without allocating a full-screen canvas for small glyphs."""
@@ -2187,13 +2334,14 @@ def render_cropped(
     bx1 = min(w_cv, -(-ux1 // ss) * ss)
     by0 = (uy0 // ss) * ss
     by1 = min(h_cv, -(-uy1 // ss) * ss)
+    sq = bool(getattr(dash, "is_fm4", False))
     if (bx1 - bx0) * (by1 - by0) <= 4_000_000:
         cache = getattr(dash, "quad_cache", None)
-        cv = Canvas(width, ss, view, cache, track_alpha=True, buf_rect=(bx0, bx1, by0, by1))
+        cv = Canvas(width, ss, view, cache, track_alpha=True, buf_rect=(bx0, bx1, by0, by1), square_mesh_alpha=sq)
         _draw_list(cv, dash, items, only)
         tw, th = (bx1 - bx0) // ss, (by1 - by0) // ss
         tile = np.zeros((th, tw, 4), np.uint8)
-        cv._write_image(tile, alpha=True, out_offset=(bx0 // ss, by0 // ss))
+        cv._write_image(tile, alpha=True, out_offset=(bx0 // ss, by0 // ss), srgb=not edram)
         ys, xs = np.nonzero((tile[..., 3] / 255.0) > threshold)
         if not len(xs):
             return None, None
@@ -2201,7 +2349,7 @@ def render_cropped(
         ly0, ly1 = int(ys.min()), int(ys.max()) + 1
         gx0, gy0 = bx0 // ss, by0 // ss
         return (gx0 + lx0, gx0 + lx1, gy0 + ly0, gy0 + ly1), tile[ly0:ly1, lx0:lx1].copy()
-    img = np.asarray(render(dash, width, keep=keep, only=only, alpha=True, ss=ss, view=view))
+    img = np.asarray(render(dash, width, keep=keep, only=only, alpha=True, ss=ss, view=view, edram=edram))
     ys, xs = np.nonzero((img[..., 3] / 255.0) > threshold)
     if not len(xs):
         return None, None
@@ -2211,16 +2359,27 @@ def render_cropped(
 
 
 def render(
-    dash: Dash, width: int = 1280, keep=None, only=None, alpha: bool = False, ss: int = 2, view=None
+    dash: Dash,
+    width: int = 1280,
+    keep=None,
+    only=None,
+    alpha: bool = False,
+    ss: int = 2,
+    view=None,
+    *,
+    edram: bool = False,
 ) -> Image.Image:
     """The scene in its current state. `keep(element index)` picks the drawables (all by
     default); `only` maps a text element to the character indices drawn; with `alpha`
-    an RGBA image over a transparent background; `view` (Canvas) a part of it."""
+    an RGBA image over a transparent background; `view` (Canvas) a part of it.
+    With `edram=True`, returns raw Xenos EDRAM E = sqrt(linear); otherwise encodes
+    linear_to_srgb(E^2) for DSF's sRGB DDS."""
     vx0, vx1, vy0, vy1 = view or (0, PRES_W, 0, PRES_H)
     w_out = int(round((vx1 - vx0) * width / PRES_W))
     h_out = int(round((vy1 - vy0) * width / PRES_W))
     w_cv, h_cv = w_out * ss, h_out * ss
     cache = getattr(dash, "quad_cache", None)
+    sq = bool(getattr(dash, "is_fm4", False))
     items = [d for d in dash.drawables() if keep is None or keep(d[-2])]
     # Band huge canvases (> 4M supersampled pixels, e.g. 5120x2880 ss=2 = 225 MiB) into
     # <= 4M-pixel horizontal buffer strips (~48-64 MiB) using the exact same canvas coordinates.
@@ -2242,16 +2401,16 @@ def render(
             ]
             if not band_items:
                 continue
-            cv = Canvas(width, ss, view, cache, track_alpha=alpha, band_y=(by0, by1))
+            cv = Canvas(width, ss, view, cache, track_alpha=alpha, band_y=(by0, by1), square_mesh_alpha=sq)
             cv._band_meshes = band_meshes
             cv._band_meshes_bytes = band_meshes_bytes
             _draw_list(cv, dash, band_items, only)
-            cv._write_image(out, alpha=alpha)
+            cv._write_image(out, alpha=alpha, srgb=not edram)
             # Evict meshes that cannot intersect any remaining lower band.
             for mk in [k for k, (_, py_max, _) in band_meshes.items() if py_max < by1]:
                 _, _, sz = band_meshes.pop(mk)
                 band_meshes_bytes[0] -= sz
         return Image.fromarray(out, "RGBA") if alpha else Image.fromarray(out)
-    cv = Canvas(width, ss, view, cache, track_alpha=alpha)
+    cv = Canvas(width, ss, view, cache, track_alpha=alpha, square_mesh_alpha=sq)
     _draw_list(cv, dash, items, only)
-    return cv.image(alpha)
+    return cv.image(alpha, srgb=not edram)

@@ -1356,10 +1356,12 @@ def _needles(dash, view, patches, tach_max: float, top_rpm: float) -> tuple[list
 
 def _layer_cropped(dash, element: int, view, only=None):
     """Render one element layer tightly cropped to its non-empty alpha bounding box so
-    we never allocate or scan full-screen 2560x1440x4 transparent buffers for small glyphs."""
+    we never allocate or scan full-screen 2560x1440x4 transparent buffers for small glyphs.
+    Returns raw EDRAM E = sqrt(linear) so build_plan composites glyphs over the background
+    in Forza's EDRAM space before encoding linear_to_srgb(E^2)."""
     from dsfforza.convert import dash_scene as ds
 
-    return ds.render_cropped(dash, RT_W * SCALE, keep=lambda i: i == element, only=only, view=view)
+    return ds.render_cropped(dash, RT_W * SCALE, keep=lambda i: i == element, only=only, view=view, edram=True)
 
 
 def _pack_cell_crops(items: list[tuple], cell: tuple[int, int, int, int]) -> list:
@@ -2740,14 +2742,16 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
         y0, y1 = max(0, r[2]), min(base_img.shape[0], r[3])
         if x1 <= x0 or y1 <= y0:
             continue
-        under = base_img[y0:y1, x0:x1, :3].astype(np.float32)
+        under_e = ds.srgb_u8_to_edram(base_img[y0:y1, x0:x1, :3])
         for n, img in enumerate(cells):
-            out = under.copy()
-            if img is not None:
-                g = img[y0 - r[2] : y1 - r[2], x0 - r[0] : x1 - r[0]].astype(np.float32)
-                a = g[..., 3:4] / 255.0
-                out[: g.shape[0], : g.shape[1]] = out[: g.shape[0], : g.shape[1]] * (1 - a) + g[..., :3] * a
-            tile = Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8)).convert("RGBA")
+            if img is None:
+                tile = Image.fromarray(base_img[y0:y1, x0:x1, :3]).convert("RGBA")
+            else:
+                out_e = under_e.copy()
+                g = img[y0 - r[2] : y1 - r[2], x0 - r[0] : x1 - r[0]].astype(np.float32) * np.float32(1.0 / 255.0)
+                a = g[..., 3:4]
+                out_e[: g.shape[0], : g.shape[1]] = out_e[: g.shape[0], : g.shape[1]] * (1 - a) + g[..., :3] * a
+                tile = Image.fromarray(ds.edram_to_srgb_u8(out_e)).convert("RGBA")
             tile = tile.resize((cw - 2 * CELL_MARGIN, ch), Image.LANCZOS)
             y = start + int(round(n * pitch)) + CELL_MARGIN
             plan.blit(cx + CELL_MARGIN, y, tile)
@@ -2913,9 +2917,8 @@ def _axis_coverage(centre, width, lo, hi):
 
 def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent):
     from dsfforza.convert import dash_tracks
-    from dsfforza.convert import forza_materials as fm
 
-    rgb = fm.linear_to_srgb(texel[..., :3])
+    rgb = np.sqrt(np.maximum(texel[..., :3], 0.0))
     last, first = divmod(-slot[0] - 1, dash_tracks.ROW)
     area = None
     if (
@@ -2929,7 +2932,9 @@ def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent):
         rx, fx = _axis_coverage(rx, extent[0], left, right)
         ry, fy = _axis_coverage(ry, extent[1], top, bottom)
         area = (fx * fy)[..., None]
-    for (left, right, top, bottom), (u0, u1, v0, v1), index in plan.layers[first : last + 1]:
+    for j, ((left, right, top, bottom), (u0, u1, v0, v1), index) in enumerate(
+        plan.layers[first : last + 1], start=first
+    ):
         hit = (rx >= left) & (rx < right) & (ry >= top) & (ry < bottom)
         if not hit.any():
             continue
@@ -2937,8 +2942,11 @@ def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent):
         v = v0 + (ry[hit] - top) * (v1 - v0) / (bottom - top)
         colour = _sample(tex, u, v)
         a = colour[:, 3:4]
-        rgb[hit] += weights[index] * (np.minimum(colour[:, :3], a) - rgb[hit] * a)
-    linear = fm.srgb_to_linear(np.clip(rgb, 0, 1))
+        w = weights[index]
+        if plan.width >= dash_shader.SIZE and tex[j // 2 * 4 + 1, j % 2 * 256 + 2 * 61, 3] > 0:
+            w *= w
+        rgb[hit] += w * (np.minimum(colour[:, :3], a) - rgb[hit] * a)
+    linear = np.clip(rgb, 0.0, 1.0) ** 2
     if area is not None:
         linear = texel[..., :3] + area * (linear - texel[..., :3])
     texel[..., :3] = linear

@@ -37,10 +37,15 @@ class Track:
     progress: Slide
     flash: Slide | None
     tach_max: int
+    square_alpha: bool = False
 
     def pack(self) -> bytes:
+        # Byte 60: guard coverage flag (set by Layers.encode).
+        # Byte 61: 255 for FM4 opacity tracks (FixedFunction PS 0x820db328 squares oC0.w = (tex.a * op)^2);
+        #          0 for FH1 tracks (0x82185bb8 linear alpha) and colour-ramp tracks.
         return (
-            self.progress.pack()[:-2]
+            self.progress.pack()[:-3]
+            + bytes((255 if self.square_alpha else 0,))
             + struct.pack("<H", self.tach_max)
             + (self.flash.pack() if self.flash else bytes(HALF))
         )
@@ -126,17 +131,21 @@ def _tracks(dash, key, tach_max):
     finally:
         dash.comp_state[comp] = saved
     curves = _flatten_groups(dash, curves)
-    return {i: Track(pair["PROGRESS"], pair.get("FLASH"), 0 if shift else int(tach_max)) for i, pair in curves.items()}
+    sq = bool(getattr(dash, "is_fm4", False))
+    return {
+        i: Track(pair["PROGRESS"], pair.get("FLASH"), 0 if shift else int(tach_max), square_alpha=sq)
+        for i, pair in curves.items()
+    }
 
 
 def _layer(dash, item, view):
-    """The non-transparent support of this model alone, in scene coordinates."""
+    """The non-transparent support of this model alone, in scene coordinates (EDRAM E = sqrt(linear))."""
     x, end, y, bottom = view
     box = ds._item_bbox_canvas(1, x, y, end - x, bottom - y, dash, item)
     if not box:
         return None
     x0, x1, y0, y1 = box
-    cv = ds.Canvas(ds.PRES_W, ss=1, view=view, buf_rect=box)
+    cv = ds.Canvas(ds.PRES_W, ss=1, view=view, buf_rect=box, square_mesh_alpha=bool(getattr(dash, "is_fm4", False)))
     ds._draw_list(cv, dash, [item])
     yy, xx = np.nonzero(cv.alpha)
     if not len(xx):
@@ -166,10 +175,11 @@ def _filtered_tile(image, size):
 
     from dsfforza.convert import forza_materials as fm
 
-    # TODO(fit, #813): match Canvas's numeric RGB blend. DigitalGaugeTexture
-    # is 0x18280186 in both games, but EDRAM blend/resolve is still unproven.
-    # The atlas is sRGB. Pre-encode these premultiplied values so hardware
-    # decode yields model RGB * coverage for the bilinear fetch.
+    # Confirmed-static (#813): Anark FixedFunction PS (FM4 0x820db328, FH1 0x82185bb8)
+    # blends E = sqrt(linear) directly in 8-bit unsigned COLOR_FORMAT_8_8_8_8 EDRAM
+    # (0x18280186), resolved verbatim into DigitalGaugeTexture and squared in
+    # cockpit_digital_gauge PS. The DSF atlas is sRGB, so pre-encode premultiplied
+    # E * coverage with linear_to_srgb so D3DSAMP_SRGBTEXTURE decode yields E * coverage.
     tile = Image.fromarray(image).convert("RGBa").resize(size, Image.LANCZOS)
     rgba = np.array(tile)
     rgb = np.minimum(rgba[:, :, :3], rgba[:, :, 3:4])
@@ -373,7 +383,9 @@ def _colour_layers(dash, view, tach_max, shown, layers, key):
     saved = dash.comp_state[comp]
 
     def composite():
-        return np.asarray(ds.render(dash, ds.PRES_W, keep=lambda i: i not in layers.elements, ss=1, view=view))
+        return np.asarray(
+            ds.render(dash, ds.PRES_W, keep=lambda i: i not in layers.elements, ss=1, view=view, edram=True)
+        )
 
     try:
         dash.set_slide(comp, "PROGRESS", frac=0)
@@ -440,7 +452,13 @@ def _opacity_layers(dash, view, layers, models, exclude):
             foreground = None
         elif i in models:
             if foreground is None:
-                foreground = ds.Canvas(ds.PRES_W, ss=1, view=view, cache=dash.quad_cache)
+                foreground = ds.Canvas(
+                    ds.PRES_W,
+                    ss=1,
+                    view=view,
+                    cache=dash.quad_cache,
+                    square_mesh_alpha=bool(getattr(dash, "is_fm4", False)),
+                )
                 above = [d for d in items[j + 1 :] if d[-2] not in layers.elements and d[-2] not in exclude]
                 ds._draw_list(foreground, dash, above)
             _, _, image, rect = models[i]

@@ -1269,15 +1269,17 @@ For static foreground F, `F(C) = premultipliedRGB + (1 - alpha) * C`.
 Thus `mix(F(B), F(M), t) = F(mix(B, M, t))` for background B and
 model opacity times coverage t. In painter order this also holds for
 successive live layers. Before resizing, premultiply by coverage. Encode
-that product as sRGB so the sampler returns covered numeric RGB after
-decode and filtering. Blend into the recovered Canvas RGB, then convert
-the result back to DSF linear colour once. A half-covered white edge
-on black contributes half white before grading. Multiplying by coverage
-again after filtering would give a quarter. The choice of Canvas RGB
-remains marked `TODO(fit, #813)` pending the source blend trace.
+that product as sRGB so the sampler returns covered EDRAM `E = sqrt(linear)`
+after decode and filtering. Blend into the recovered EDRAM register `sqrt(L)`,
+squaring track opacity when byte 61 is set (FM4 `FixedFunction` PS `0x820db328`),
+then square back to linear light (`rgb *= rgb`, matching `cockpit_digital_gauge`
+PS `r * r`; see "Anark EDRAM blend and resolve (#813)" below). A half-covered
+white edge on black contributes half in EDRAM space before squaring. Multiplying
+by coverage again after filtering would give a quarter.
 
-The compiled shader uses 39 VS instruction slots and 365 PS slots
-(36 texture, 329 arithmetic, Shader Model 3). The VS uses c0..27 for
+The compiled `FORZA_Dashboard` shader uses 39 VS instruction slots and 357 PS
+slots (37 texture, 320 arithmetic, Shader Model 3; `FORZA_Dashboard2K` uses 60
+VS and 434 PS slots, 40 texture and 394 arithmetic). The VS uses c0..27 for
 the 28 digital values. Both matrices follow those constants. The dynamic
 loop runs only on marked polygons and covers the overlapping model range.
 The packaged interior declares `archive.dash_shaders_v1` for this GPCH.
@@ -1313,11 +1315,122 @@ sampler rule above.
 
 The race DigitalGaugeTexture allocations in FH1 `0x824cc458..c47c` and
 FM4 `0x823cb73c..b75c` both set r4=512, r5=288 and r6=0x18280186
-(low six bits 6, Xenos 8_8_8_8). FH1 `0x82c38828` stores the format at
-descriptor +0x28 at `0x82c38878`. The allocation leaves the EDRAM blend
-and resolve into the sampled texture undecided (#813). For 30% white
-over black, numeric Canvas blending gives about 77/255 before display
-grading. Blending after sRGB decode would give about 149/255 encoded.
+(low six bits 6, Xenos `GPUTEXTUREFORMAT_8_8_8_8`, unsigned). FH1 `0x82c38828`
+stores the format at descriptor +0x28 at `0x82c38878`.
+
+### Anark EDRAM blend and resolve (#813, confirmed-static)
+
+Full static trace of the retail FH1 and FM4 executables (`out/re3b/{fh1,fm4}/image.bin`),
+embedded `FixedFunction` FXL shaders, standalone `vfont` shaders, `shaders_v16.fxobj`,
+and all 1,678 cached dashboard `.xds` textures settles every stage between Anark's
+authored scene and `cockpit_digital_gauge`:
+
+1. **Dashboard `.xds` texture fetch (`1,678 / 1,678` cached files: 499 FH1 + 1,179 FM4):**
+   Every dashboard `.xds` uses `fmt = 51` (`DXT1_AS_16_16_16_16`, 52 FH1 + 54 FM4) or
+   `fmt = 53` (`DXT4_5_AS_16_16_16_16`, 447 FH1 + 1,125 FM4) with fetch constant
+   `dword0` (`+0x1C`) low byte `0xFE` -> `sign = (3, 3, 3, 0)`: Xenos
+   `GPUSIGN_GAMMA` (`PWLGammaToLinear`, `lamp_shaders._pwl_gamma_to_linear`) on RGB
+   and `GPUSIGN_UNSIGNED` (linear `[0, 1]`) on A, with zero exceptions.
+2. **CPU material and text colour conversion (`SetMaterial`, `D3DCOLOR`):**
+   `CFixedFunctionRendererX360::SetMaterial` (`FM4 0x82346df8 -> 0x82346d80 -> 0x82346b90`,
+   `FH1 0x82c521e0 -> 0x8244d220`) and the text `D3DCOLOR` helper (`FM4 0x8234c6c8 -> 0x82346b90`),
+   guarded by `"lineargammaout"` (`FM4 0x82dfda5c` at `0x823e2638..0x823e2658`,
+   `FH1 0x83444ba0` at `0x824e4888`, default `0`), convert authored material and text
+   RGB via exact IEC sRGB-to-linear (`XMColorSRGBToRGB`, VMX128 constants
+   `0.04045`, `1/12.92 = 0.07739938`, `0.055`, `1/1.055 = 0.94786733`, `2.4`) while
+   leaving alpha untouched (`a^1.0`). `CRenderEngineForza::RenderMesh`
+   (`FM4 0x8233e7b8..0x8233e7d0`, `FH1 0x82e643b4..0x82e643c8`) multiplies
+   `layer_op * mat_op * obj_op` with plain `fmuls` and passes `fOpacity` verbatim into
+   `g_Material.fOpacity` (`FM4 c5.x` via `0x8234a508`, `FH1 c4.y`).
+3. **Anark pixel shaders (`FixedFunction` FXL and `vfont`):**
+   - **RGB (identical in both games):** Every pass `p0..p9` of all three techniques
+     (`RenderScene`, `RenderSceneBlur`, `RenderSceneBasicLighting`) in the single
+     embedded `FixedFunction` FXL (`FM4 0x820db328`, `FH1 0x82185bb8`) multiplies
+     linear texture RGB by linear material RGB (`C_lin = T_lin * M_lin`, or `M_lin`
+     untextured) and exports gamma-2.0 (`+sqrt oC0.x, |r|.x`, `+sqrt oC0.y, |r|.y`,
+     `+sqrt oC0.z, |r|.z` -> `oC0.rgb = sqrt(|C_lin|)`). Both games' standalone `vfont`
+     pixel shaders (`FM4 0x82215f00 / 0x822166c8`, `FH1 0x82247548..0x82248ab8`) also
+     export `oC0.rgb = sqrt(|textColour_lin|)`.
+   - **Alpha (FM4 vs FH1 divergence):**
+     - **FM4 `FixedFunction` (`0x820db328`, all passes `p0..p9`):** `p0` executes
+       `mul oC0.___w, r0.w, r0.w` and `p1..p9` execute `mul oC0.___w, r1.w, r1.w`,
+       outputting **squared alpha `oC0.a = (tex.a * fOpacity)^2`**.
+     - **FH1 `FixedFunction` (`0x82185bb8`, all passes `p0..p9`):** `p0` executes
+       `mov oC0.___w, r0.w`, `p1..p8` `mad oC0.___w, ...`, `p9` `mul oC0.___w, r0.w, c4.y`,
+       outputting **linear alpha `oC0.a = tex.a * fOpacity`**.
+     - **`vfont` PS (both FM4 and FH1):** outputs **linear alpha** (`textColour.a * aa_coverage`),
+       never squared in either game.
+4. **EDRAM surface and blend state (`mode == 3`, `rt_type = 2`):**
+   The gauge render pass (`FH1 0x82480d38..0f94`, `FM4 0x822b99c8..9c24`) calls
+   `BeginRenderModeInternal(3, 0)` (`FH1 0x82462ab0`, `FM4 0x822d8130`), renders
+   `CUserInterface4::Render` into a `512×288` viewport, and finishes with
+   `EndRenderModeInternal(3, DigitalGaugeTexture)` (`FH1 0x8245aef8`, `FM4 0x822d78f0`).
+   `CreateEDRAMSurfaces` (`FH1 0x82c3ee70`, `FM4 0x82882278`, format table `[2]` at
+   `FH1 0x832a6070` / `FM4 0x82d89bd0`) creates EDRAM surface `0x18280186` =
+   `D3DFMT_A8R8G8B8` (`COLOR_FORMAT_8_8_8_8`, format `0`, cleared to `(0,0,0,0)`): plain
+   8-bit unsigned with no hardware sRGB/PWL write conversion. Across all `8,230 / 8,230`
+   cached dashboard materials (`1,786` FH1 + `6,444` FM4), `srcBlend = 6` and
+   `dstBlend = 7`. `CRenderEngineForza::RenderMesh` (`FM4 0x8233ec38..ece0`,
+   `FH1 0x82e65248..5398`; verified against FH1's stride-12 `D3DRS` dispatch table at
+   `0x8328ceb8`) sets `ALPHABLENDENABLE (0x3c) = 1`, `SRCBLEND (0x48) = 6`
+   (`BLEND_SRC_ALPHA`), `DESTBLEND (0x4c) = 7` (`BLEND_ONE_MINUS_SRC_ALPHA`),
+   `SEPARATEALPHABLENDENABLE (0x40) = 1`, `SRCBLENDALPHA (0x54) = 6`,
+   `DESTBLENDALPHA (0x58) = 7`, and `HIGHPRECISIONBLENDENABLE (0x134) = 1` — which
+   `0x8244cd80` (`0x8244cd94..b4`) proves is a hardware no-op on `COLOR_FORMAT_8_8_8_8`
+   (it checks `RB_COLOR_INFO[0].color_format` against `{2, 3, 0xa, 0xc}` and returns via
+   `bnelr` for format `0`). Blending therefore happens directly in EDRAM `E = sqrt(linear)`
+   space: `E_new = a_ps * sqrt(C_lin) + (1 - a_ps) * E_old`.
+5. **`Resolve` and `cockpit_digital_gauge` fetch (`tf1`):**
+   `EndRenderModeInternal(3)` (`FH1 0x8245b654 -> 0x823f12e4 -> 0x824079b8`,
+   `FM4 0x822d7c24 -> 0x82377154 -> 0x822e2120`) calls `IDirect3DDevice9::Resolve` with
+   `Flags = 0x300` (`RENDERTARGET0 | CLEARRENDERTARGET | CLEARDEPTHSTENCIL`),
+   `expAdjust = 0`, `{0, 0, 512, 288}`, `DestLevel = 0` into `DigitalGaugeTexture`
+   (`0x18280186`, `sign = (0,0,0,0)` unsigned — exact identity copy; FH1 then generates
+   mips 1..3 via `0x82c3ce58`). `cockpit_digital_gauge` PS binds `digitalGaugeSampler`
+   (`FM4 0x828f3e7c`, `FH1 0x82d9be90`, wrap/filter/aniso only), fetches raw `r = E`,
+   and squares RGB (`L = E^2`).
+6. **Exact DSF mapping (`dash_scene.py`, `dash_tracks.py`, `dash_shader.py`, `digital_dash.py`):**
+   - `dash_scene.Canvas` blends in Forza's EDRAM space `E = sqrt(linear)`:
+     `decode_xds_edram()` decodes `.xds` RGB via `sqrt(PWLGammaToLinear(u8))` (checking
+     `dword0` `+0x1C` `GPUSIGN_GAMMA` bits), `Dash.drawables()` converts material and
+     text RGB via `sqrt(srgb_to_linear(c))`, and FM4 scenes (`is_fm4=(version == 2)`)
+     square `(tex.a * opacity)^2` on quads/meshes (never on `vfont` text).
+   - Finished DSF sRGB DDS pixels (`DDS_CAPS_SRGB = 0x8000`) encode `linear_to_srgb(E^2)`
+     (`edram_to_srgb_u8`), so DSF's `D3DSAMP_SRGBTEXTURE = 1` hardware decode recovers
+     `L = E^2` directly (an opaque untinted `.xds` texel maps to `PWL_TO_SRGB_LUT[u8]`,
+     and an opaque material/text colour round-trips identically).
+   - `FORZA_Dashboard` / `FORZA_Dashboard2K` enter EDRAM space via `sqrt(max(rgb, 0))`,
+     square track opacity when control-row byte 61 is `255` (set by `dash_tracks.Track`
+     for FM4 opacity tracks only; `0` for FH1 and all colour-ramp tracks), and exit via
+     `rgb = saturate(rgb); rgb *= rgb;`.
+7. **Prediction check & roster survey (`415` cached scenes: `94` FH1 + `321` FM4):**
+   - **Evora 30%/100% FLASH slide (`fm4/LOT_EvoraType124_10`, `Light_Texture`):** All 10
+     cars in the roster with a 30%/40% "unlit" `FLASH` keyframe are FM4 cars (0 in FH1).
+     On FM4, `opacity = 0.30` -> `oC0.a = 0.09` -> `E = 0.09` -> `L = 0.0081` -> DSF sRGB
+     **`22/255`** (mean `20.6` across the 1,716-px lamp at `t = 100 ms`), vs peak `255/255`
+     (mean `242.2`) at `100%` (`123:1` linear contrast vs the old `77/255` = `0.073` linear,
+     which was `9×` too bright). Under FH1 linear alpha, `30%` white over black encodes to
+     `85/255` (`L = 0.09`).
+   - **Roster impact:** **414 / 415** scenes change at rest (`94 / 94` FH1, `320 / 321`
+     FM4; `413 / 415` by `>= 4/255`, max `80/255` on FM4 static partial-alpha overlays like
+     `MAS_Quattroporte_12`, `SCI_tC_12`, `LAM_Reventon_08`). **119** live opacity scenes
+     (`13` FH1 / `216` models linear; `106` FM4 / `1,175` models with byte 61 squared alpha)
+     and **5** live colour-ramp scenes (`4` FH1 / `156` models + `1` FM4 / `55` models,
+     all byte 61 = `0`) use the decoded EDRAM shader math.
+   - **5-car `render_compare diff` (`out/rc/gauge-edram-813`):** `LOT_EvoraType124_10`,
+     `PAN_050_Abruzzi_11`, `LAM_SestoElemento_11`, `FER_599XX_10` changed strictly inside
+     cockpit displays (`4` changed, `0` exterior or non-display cockpit regions changed);
+     analog control `FOR_MustangBOSS429_70` unchanged (`0` bytes changed).
+   - **Confirmed-runtime (VM 2, 1600×900, `-HoldMph '60,120' -BurstShots 3`,
+     `vm2-20261221-144129` before vs `vm2-20261221-144407` after, 0 crashes across all 4
+     digital-dash cars):** On FM4 `LOT_EvoraType124_10` (`observe-02`/`observe-03`), the
+     30% dim shift-light housing and translucent unlit tach bars drop from bright grey
+     (upper unlit tach `(65.9, 54.6, 56.0)`) into the dark display bezel (`(37.1, 39.9, 47.3)`),
+     while the 100% FLASH peak (`max 240` vs `239`) and lit tach banks stay full bright.
+     On FM4 `PAN_050_Abruzzi_11` (`observe-06`/`observe-07`), the 30% dim MoTeC shift-light
+     bar dims cleanly instead of glowing mid-grey. FH1 `LAM_SestoElemento_11` (`observe-10`)
+     and `FER_599XX_10` (`observe-14`) render crisp linear-alpha shift lights and
+     colour-ramp tach with zero regressions.
 
 ### Checking the live dashboard (#506)
 
@@ -2424,7 +2537,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `POD_LIFT` (4 mm), `POD_BEZEL` (6 mm), `POD_DEPTH` (15 cm), `POD_BACK_EXTEND` (5 mm), `POD_MAX_RANGE` (1.1 m), `POD_BELOW_EYE` (-0.05), `POD_COWL_SUPPORT` (0.5), `POD_COWL_BASE_FRAC` (0.25), Enhanced 4:3 (`52.5°`/`60°` hFOV) | | design (TODO) | pure design parameters not determined by DSF/Forza data, plus Enhanced 4:3 narrowed-FOV viewport crossings; projection (`DSF_HFOV_DEG` 70°, `DSF_ASPECT` 16:9, active `DSF_NEAR_CLIP` 0.1604 m), `HUD_RECTS` (`SDFF[0]` `SDF4`, incl. `~ HINT`), 3D IK arms (`cockpit/arms.py`, `POD_WHEEL_CLEAR` 0.0506 m), planar size-to-distance scaling, open-cockpit detection, and axial `far` bound derived (#505) | #505 |
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene clock & standalone race counters (`dash_scene.apply_state`): `TEXT_CLOCK` `"12:00"`, lap/place/lap-time defaults (blanked in DSF via `BLANK_TEXT`) | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); fuel, water/oil/oil-pressure bars & texts, external temp (°F/°C), odometer/trip (mi/km), G-accel and boost are now derived from FM4/FH1 XEX (`Undriven digital-dash readouts` above) | #506 |
-| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS` scenes use transforms, masks or nested flashing sub-components not yet covered by `dash_tracks`; `_shown_box` now serves legacy `edge_pieces()` only (digit/gear cells clip via exact triangle partition); sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT` and undriven readouts derived (`digital_gauge` EDRAM blend/resolve tracked in #813) | #506 |
+| `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS` scenes use transforms, masks or nested flashing sub-components not yet covered by `dash_tracks`; `_shown_box` now serves legacy `edge_pieces()` only (digit/gear cells clip via exact triangle partition); sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT`, undriven readouts, and Anark Xenos EDRAM blend/resolve (#813) derived | #506 |
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards; `CULL_OFFSETS` / `HEAD_OFFSETS` derived from `Driver.exe` 1.04 cockpit head sway + speed pullback (`0x005b84c2..0x005b8b06`), and per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped from the un-culled LOD-5 shell so coarse shell headlights do not poke through exterior LOD-1 headlights when kind 1 renders inside kind 2 (#507) | #507 |
