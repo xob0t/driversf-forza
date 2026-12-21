@@ -364,3 +364,89 @@ revision keeps the front points through the rear hit. The front
 hit still extinguishes them. Measurements use the second capture
 per phase (`out/measure844.log`). These are observations of the
 drawn lights. They do not isolate individual damage bits.
+
+## Separating non-headlight markers on mixed FH1 assemblies (#847)
+
+**Confirmed-static.** After #842 split mixed FH1 lamp sections at `z = 0`,
+every forward triangle in a mixed section (`taillight*`, `glass*TL` / `glass*HL`
+holding both ends) still went to headlight roles 50/51 (`DamagePlan._assign_side_tris`).
+Across the 150 vanilla vehicles in `dngvehicles.sp`, DSF mounts non-headlight
+forward lamps on their physical body panel rather than headlights 50/51:
+20 vanilla vehicles (including F350 host 252) mount mirror indicators on
+mirrors 40/41; Van 07 (Kenworth host 197) mounts roof clearance lamp `0x12`
+on chassis 38; Bus 01 (tour bus host 246) mounts forward flank indicators
+`0x04`/`0x05` on chassis 38; 33 vanilla cars mount side repeaters on front
+wings 33/34; and 130 front lamps mount on front bumper 35.
+
+**Physical mount rule (`damage/plan.py`):**
+1. At the finest body LOD, build connected components (`lights.CLEAR_PIECE_SNAP`
+   = 1 mm) across mixed and headlight (`headlight*`, `glassLHL`, `glassRHL`)
+   sections (`_head_assembly_boxes`), seeded from emitting `HEAD` triangles
+   (`FH1_HEAD_EMITTERS | {"fullbeam"}` when FH1 emitters exist, else
+   `TECHNIQUE_FUNCTION == HEAD`) and closed transitively over exact 3D AABB
+   overlap so floating bulbs, reflectors, bezels and covers inside a headlamp
+   housing stay with the headlamp.
+2. Build an exterior mounting surface database (`_mount_surface_db`) from
+   finest-LOD non-mixed exterior sections (excluding `interior`, `steering_wheel`,
+   `cagerace`, `seat*`, `undercarriage*`, and window glass role 8) using their
+   final `DamagePlan` panel assignments. Using finest-LOD surfaces across all
+   LODs keeps coarser LODs consistent when mirrors/bumpers drop or coarse body
+   triangles shift panels (e.g. `NIS_Leaf_11` LOD 3–4 wings).
+3. For each forward connected component in a mixed lamp section at any LOD
+   (`_assign_mixed_front`): if its AABB overlaps any headlamp assembly box,
+   keep the normal left/right headlight split (`50/51`). Otherwise find its
+   physical mounting panel via exact point-to-triangle distance to the exterior
+   surface database (`_nearest_mount_panel`, reusing `MOUNT_TOUCH = 0.02` m and
+   `MOUNT_REACH = 0.06` m from `_mirror_mount`). If that panel's role is not
+   in `{37, 50, 51}` (`front structure` is the hierarchy parent of headlights
+   `50/51`), assign the component to that mounting panel; otherwise keep it on
+   the headlight split.
+
+**Roster survey (734 cached cars: 178 FH1 + 556 FM4):**
+- 0 non-mixed cars change (0 non-mixed headlight sections touch mirrors or
+  span cab/side markers).
+- 20 cars have `_mixed_lamps()` non-empty (all FH1); **10 cars change** and
+  the other 10 mixed cars (including `CHE_Express2500Cargo_05`, `DOD_Durango_99`,
+  `FOR_FocusZX4_05`, `FOR_TaurusSHO_10`, `GMC_YukonXL_01`, `HON_CRXsi_91`,
+  `TOY_Camry_07`, `TOY_CorollaDX_95`, `TOY_RAV4Sport_04`, `VW_RabbitGTI_84`)
+  have 0 triangles moved:
+
+| Car | Host | Forward mixed tris moved (`50/51 -> target`) | Light entries moved (`50/51 -> target`) |
+| --- | ---: | --- | --- |
+| `FOR_F350SuperDuty_08` | 252 | 264 (LOD 1–3) -> mirrors 40/41 | 4 (indicator L/R, position L/R) -> mirrors 40/41 |
+| `VOL_XC70_12` | 203 | 74 (LOD 1–3) -> mirrors 40/41 | — |
+| `KEN_T440_12` | 197 | 208 (LOD 1–3) -> chassis 38 (5 roof, 2 cab fender, 6 box) | — (centre roof position resolves cleanly to 38; donor partition kept) |
+| `BUS_TOUR_12` | 246 | 96 (LOD 1–4) -> chassis 38 (6 forward flank markers) | — (donor partition kept) |
+| `AUD_A4Avant_04` | 136 | 56 (LOD 1–2) -> wings 33/34; 144 (LOD 1–5) -> front bumper 35 | 2 (front fog L/R) -> front bumper 35 |
+| `NIS_Leaf_11` | 127 | 72 (LOD 1–4) -> wings 33/34 | 2 (wing repeater L/R) -> wings 33/34 |
+| `TOY_Prius_11` | 128 | 694 (LOD 1–5) -> front bumper 35 | 4 (fog L/R, indicator L/R) -> front bumper 35 |
+| `VW_Beetle_04` | 258 | 457 (LOD 1–5) -> front bumper 35 | 4 (indicator L/R, position L/R) -> front bumper 35 |
+| `CHR_PTCruiser_04` | 127 | 122 (LOD 1–5) -> front bumper 35 | — |
+| `FOR_Explorer_10` | 203 | 47 (LOD 2–5) -> front bumper 35 | — |
+
+**Paired builds and `render_compare diff`:** Built 6 cars with `--port="--damage"`
+before (`out/before847`, `d937c1e2`) and after (`out/after847`, `df1dd1dc`):
+`FOR_F350SuperDuty_08`, `KEN_T440_12`, `BUS_TOUR_12`, `AUD_A4Avant_04`, and
+controls `BMW_M5_12` (non-mixed) and `CHE_Express2500Cargo_05` (mixed). All 6
+passed lint and `damage check` (0 problems). Both controls have byte-identical
+`.chnk` files; the 4 changed cars report identical intact renders in
+`render_compare diff` (`out/rc/marker-damage-847`: 4 changed, 0 drawn differently,
+2 unchanged). UPVH headlight rigid-body centres move back onto the physical
+headlamps (`FOR_F350SuperDuty_08` z 1.917 -> 2.648 m, `BUS_TOUR_12` z 4.715 ->
+7.357 m, `KEN_T440_12` role 51 z 3.509 -> 5.290 m; role 50 still includes Forza's
+origin placeholder octahedron in non-mixed `glassLHL`).
+
+**Confirmed-runtime (VM):**
+- Damage + panel removal + side hits (`vm1-20261221-053350` before vs
+  `vm1-20261221-054137` after, IDs 1–5, `-Palette 0 -Damage -DamagePanels
+  -DamageSide -Views 'grille+lit,wheels+lit'`): on `KEN_T440_12` (`grille+lit`),
+  the cab fender marker pulled off the fender with headlight 50 before and stays
+  flush on `chassis 38` after (and cab roof/box markers remain seated on the
+  chassis); on `BUS_TOUR_12` (`grille+lit`), all three forward left-flank side
+  markers vanished with headlights 50/51 before and stay seated on `chassis 38`
+  after; `AUD_A4Avant_04` and `BMW_M5_12` deform and detach cleanly.
+- Front impact on `FOR_F350SuperDuty_08` (`vm1-20261221-055506` before vs
+  `vm1-20261221-055719` after, ID 1, `-Palette 0 -Views 'grille+night,
+  grille+night+hitfront,grille+lit+hitfront'`): before, `hitfront` crushed the
+  front and extinguished the mirror marker (parented to headlight 50); after,
+  the mirror marker stays lit and seated on mirror 40 while the headlights break.
