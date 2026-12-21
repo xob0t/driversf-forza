@@ -2,6 +2,8 @@
 // exactly one module and a safe answer when that module is off.
 #pragma once
 
+#include <stdint.h>
+
 // mod_garage: the number of car cards the vehicles screen's car list fills at
 // most for the group it shows (vanilla 20; 19 while a group of 20 or more cars
 // is shown through a window, which keeps card 20's Header_Sprite_20 free).
@@ -19,3 +21,21 @@ bool archive_packages_active();
 // mod_archive: the car package listed for model `id` is loaded (kept at start
 // and, once the vehicle SSLP is loaded, given its records there).
 bool archive_package_loaded(int id);
+
+// mod_render: live counters for the global resource hash arena (0x01732BF0,
+// 45,000 stock nodes + lazy 4,096-node overflow slabs, issue #678).
+struct ResourceArenaStats {
+    bool active;
+    uint32_t stock_cap;
+    uint32_t overflow_issued;
+    uint32_t overflow_slabs;
+    uint32_t slab_nodes;
+    uint32_t overflow_failed;
+    uint32_t live;
+    uint32_t live_peak;
+    uint32_t free_count;
+    uint32_t free_peak;
+    uint32_t recycled_pops;
+    uint32_t frees;
+};
+ResourceArenaStats render_resource_arena_stats();

@@ -26,7 +26,7 @@ modes) against the `-b` project copy. Outputs are in `out/ghidra/spool-*`,
 | Vertex and index buffers | exact size, D3D9 managed pool | no fixed cap; indices are always 16-bit | not needed |
 | Deferred resource-reference list | 16384 entries (`ResourceManager +0x157AC8`, resolved every frame by `0x00BAE790`) | no: vanilla + 721 cars peak under 1800; worldlod exceeds it | not needed for vanilla world (DSF Enhanced's `PendingResourceReferences` raises it; **do not** NOP the increments — `0x00BAE790` reads the list) |
 | Pending-submodel hash table | 15,000 inline nodes (`[0x019BBA74] + 0x30`), no bounds check in `0x008CCAA0` | no on vanilla world (7,564 peak during `GEGR`); worldlod's 21,988 `GEGR` SBMCs overflow into the bucket array at `+0x57E50` (#542) | code: `dsfcars.asi` `[render] submodel_table` allocates overflow slabs at `0x00BBBE9B` (stands down if DSF Enhanced's `SubmodelTableExtraNodes` patched it first) |
-| Resource hash arena | 45,000 nodes, global | more buffers/textures per car use more | not needed: nodes are recycled through a free list when a resource is released, so only what is resident counts ("Global lists") |
+| Resource hash arena | 45,000 inline nodes (`ResourceManager` `0x01732BF0` `+0x20000..+0x127AC0`), no bounds check in `0x00BAED90` | reached 41,578 / 45,000 (92.4%) at 60 slots with 721 packages; node #45,001 overwrites `free_head` (`+0x127AC0`), `bump_cursor` (`+0x127AC4`), and `deferred_ptrs[0..3]` (`+0x127AC8`) (#678) | code: `dsfcars.asi` `[render] resource_arena=1` allocates lazy 4,096-node overflow slabs at `0x00BAEDB2` / `0x00BAEEF5` (stands down if DSF Enhanced's `ResourceArenaExtraNodes` patched `0x00BAEDB6` first) |
 | Slots per kind | SSLP +0x18: 35, 2, 2 | not for detail; yes for how many models are held at once (traffic) | `dsfcars.asi` `[archive] vehicle_slots` (default 50, at most 60, the slot handler arrays' 64 less the other kinds' 4; it raises the SSLP byte, graphics pool 9, the spool object's ID pools, the scene-model providers' wrapper storage and object pool 0x16, the MODL provider's records, the sound manager's bank list, Wwise's default pool; `traffic.md`, "The spool slot limit", #566) |
 | Draw queue | 16384 draws per frame, all objects together (not per car) | no: no ported car comes near the vanilla per-car maximum; dsf_enhanced's worldlod world fills it, and an unchecked replay then overruns the queue (an `INT3` or a write to address 0) | code: `dsfcars.asi` `[render]` drops the extra draws; DSF Enhanced's `DrawQueueEntries` raises it ("Draw queue" below) |
 
@@ -1073,20 +1073,101 @@ stands down.
     same probe): `dsfcars.asi` detected `0x00BBBE9B` already patched and stood
     down cleanly; same `free 7564` / `deferred refs 0`, zero crashes.
 
-**Resource hash arena, 45,000 nodes.** FUN_00BAEA10 registers each vertex
-buffer (`_TRV`), index buffer (`_XDI`), texture (`_TEX`), shader (`_UPG`)
-and material through ResourceHashPool_Acquire (0x00BAED90), a bump arena
-with no end check (known from the driver-sf-mods terrain work). It is
-shared by everything resident, so only cars with many more buffers and
-materials than vanilla matter. Not patched here.
+**Resource hash arena, 45,000 inline nodes (confirmed-static and
+confirmed-runtime; issue #678).** `ResourceManager` is a single static `.bss`
+object at `0x01732BF0` (size `0x27E098`, `0x01732BF0..0x019B0C87`), constructed
+once at CRT startup (`0x00DC3F55` -> `0x00BAE930` -> `0x00BAEE50`) with a no-op
+`atexit` stub (`0x00DC7F30`: `ret`). Its embedded chained hash table occupies
+`+0x000000..+0x127AC7`:
 
-The arena recycles its nodes (confirmed-static, `out/ghidra/arena1..3`).
-Acquire pops the free list at owner +0x127AC0 before it bumps +0x127AC4.
-When a resource's reference count reaches zero,
-ResourceManager_ReleaseHandlePair (0x00BAECA0) calls ResourceHashPool_Remove
-(0x00BAEEA0), which pushes the node back onto that list. So the bound is
-the number of resources resident at once, not the number of distinct cars
-in the archive or seen in a session (`batch.md`, "Full roster").
+| Offset from `0x01732BF0` | VA | Size | Field |
+| --- | --- | --- | --- |
+| `+0x000000 .. +0x01FFFF` | `0x01732BF0` | `0x020000` | `buckets[0x8000]` (32,768 bucket heads; hash `((u ^ (u >> 16)) & 0x7FFF)` where `u = uid_hi ^ uid_lo`) |
+| `+0x020000 .. +0x127ABF` | `0x01752BF0` | `0x107AC0` | `nodes[45000]` (`0xAFC8` × 24-byte `{uid_lo, uid_hi, next, handle_slot, resource_type, ref_list_head}`) |
+| `+0x127AC0` | `0x0185A6B0` | `0x000004` | `free_head`: LIFO free list linked via `node->next` (`+0x08`), initialised to `nullptr` |
+| `+0x127AC4` | `0x0185A6B4` | `0x000004` | `bump_cursor`: initialised to `0x01752BF0` (`+0x20000`), bumped by `+0x18` with no end check |
+| `+0x127AC8 .. +0x157AC8` | `0x0185A6B8` | `0x030004` | deferred resource-reference arrays (`deferred_ptrs`, `deferred_uids`, `deferred_count`) immediately following `bump_cursor` |
+
+Full-binary xref audit (`dsff xref` across all of `Driver.exe` 1.04 `.text`):
+every one of the 134 references to `0x01732BF0` is `mov ecx, 0x01732BF0`
+calling one of 14 `ResourceManager` methods (`0x00BAE930`, `0x00BAEA10`,
+`0x00BAECA0`, `0x00BAE770`, `0x00BAE790`, `0x00BAE9B0`, `0x00BAEA80`,
+`0x00BAEBE0`, `0x00BADFB0`, `0x006BBA80`, `0x006BDCA0`, `0x00BAE610`,
+`0x00BAE6B0`, `0x006A51B0`). `ResourceHash_Construct` (`0x00BAEE50`) is called
+only once (`0x00BAE934`), `ResourceHashPool_Acquire` (`0x00BAED90`) only from
+`0x00BAEA4B` (`0x00BAEA10`), and `ResourceHashPool_Remove` (`0x00BAEEA0`) only
+from `0x00BAED7B` (`0x00BAECA0`). No other code references `+0x127AC0`
+(`0x00BAEDA6`, `0x00BAEDCA`, `0x00BAEE87`, `0x00BAEEF5`, `0x00BAEEFE`),
+`+0x127AC4` (`0x00BAEDB6`, `0x00BAEDBF`, `0x00BAEE80`), `0xAFC7` (`0x00BAEE5A`),
+or `0x107AC0` (0 hits). Every lookup (`0x00BAEE00` from 6 callers plus the
+inlined bucket walk at `0x00BAE7EF..0x00BAE835` inside `0x00BAE790`), insert,
+and remove follows `node->next` pointers directly with zero pointer-range or
+array-index assumptions.
+
+The arena recycles its nodes: `ResourceHashPool_Acquire` pops `free_head`
+(`+0x127AC0`) before bumping `bump_cursor` (`+0x127AC4`), and
+`ResourceHashPool_Remove` pushes freed nodes back onto `free_head`. However,
+once 45,000 resources are live simultaneously (`free_head == nullptr` and
+`bump_cursor == 0x0185A6B0`), vanilla node #45,001 writes `uid_lo` over
+`free_head` (`+0x127AC0`), `uid_hi` over `bump_cursor` (`+0x127AC4`), and its
+bucket/value fields over `deferred_ptrs[0..3]` (`+0x127AC8..+0x127AD7`); the
+very next `Acquire` sees a non-null `free_head == uid_lo` and faults reading
+`[uid_lo + 8]`.
+
+**Patch (`[render] resource_arena=1`, `tools/asi/src/mod_render.cpp`).**
+Replaces the 30-byte free-list/bump block at `0x00BAEDB2..0x00BAEDCF` inside
+`ResourceHashPool_Acquire` (which spans `0x00BAEDB6`, the site DSF Enhanced's
+`ResourceArenaExtraNodes` patches) and the 15-byte free-list push at
+`0x00BAEEF5..0x00BAEF03` inside `ResourceHashPool_Remove` (preflight-checked
+all-or-nothing alongside `0x00BAEA4B` and `0x00BAED90`):
+
+- Below 45,000 nodes (or an optional test-only `[render] resource_arena_stock_nodes`
+  cap in `[1, 45000]`), behaviour matches vanilla with zero extra memory.
+- Once the stock inline pool is full, `bump_cursor` stays parked at
+  `+0x127AC0` (never overwriting `free_head` or `deferred_ptrs`) and further
+  nodes come from lazy 4,096-node (96 KiB) `VirtualAlloc` slabs.
+- Removed stock and overflow nodes both recycle through `free_head`, and live /
+  peak / free / recycled-pop / remove counters feed `[archive] read_log=1`
+  (`tools/asi/src/resource_usage.cpp`).
+- Because `0x00BAEDB2..0x00BAEDCF` covers `0x00BAEDB6`, coexistence with DSF
+  Enhanced (`ResourceArenaExtraNodes`) works in both load orders: whichever
+  plugin loads second sees non-vanilla bytes at `0x00BAEDB6` and stands down
+  cleanly.
+
+* **Offline verification** (`tools/asi/build.ps1 -Test`): drives `Driver.exe`'s
+  real `0x00BAEE50`, `0x00BAED90`, `0x00BAEE00` and `0x00BAEEA0` across 50,000
+  entries with a canary at `+0x127AC8` (`deferred_ptrs`): `bump_cursor` parks
+  at `+0x127AC0`, the canary is untouched, 5,000 overflow nodes allocate across
+  2 slabs, all 50,000 look up and remove cleanly, and re-inserting 50,000 new
+  keys reuses all 50,000 recycled nodes with zero extra slab allocations. Also
+  verifies all-or-nothing stand-down when `0x00BAEDB6` is pre-patched,
+  independence from `DSFEnhanced.DrawQueue`, and `resource_usage_selftest`
+  accounting.
+* **Confirmed-runtime (headless VM, 60 vehicle slots, `read_log=1`, `-SpoolTrace`,
+  `-Traffic`, 2026-12-21):**
+  - `vm2-20261221-114245` (standalone `dsfcars.asi`, no `dsf_enhanced.asi`,
+    default 45,000 stock nodes, 6 probe cars driven 8 s each across SF):
+    `stage=finished crashed=False`; hooks active at `00BAEDB2, 00BAEEF5`;
+    `hash-issued 37775/45000`, `overflow 0 (0 slabs, 0 failed)`, `live 37470
+    (peak 37775)`, `free 305 (peak 3558)`, `recycled 40476`, `frees 40781`
+    (`live + free == 37775`, `frees - recycled == 305`), `invalid-cursor 0`,
+    `hashFull 0`; `spool.log` matched `stock-issued 37775 / 45000 cursor
+    0x01830158`.
+  - `vm1-20261221-114705` (standalone `dsfcars.asi`, no `dsf_enhanced.asi`,
+    overflow test `resource_arena_stock_nodes=25000`, same 6-car drive):
+    `stage=finished crashed=False` (72 cockpit speed samples, top 100.8 mph);
+    allocated 4 overflow slabs lazily at live 25,001 / 29,097 / 33,193 /
+    37,289; final sample `hash-issued 37771/41384`, `stock 25000/25000`,
+    `overflow 12771 (4 slabs, 0 failed, over-stock 7507)`, `live 37181 (peak
+    37771)`, `free 590 (peak 3558)`, `recycled 40054`, `frees 40644`,
+    `invalid-cursor 0`, `hashFull 0`; `spool.log` showed `bump_cursor` parked
+    at `0x017E53B0` (`25000 / 45000`) with `free_head 0x20AB3338` pointing into
+    an overflow slab (confirming overflow node recycling).
+  - `vm1-20261221-115112` (with host `dsf_enhanced.asi` + `dsfcars.asi`, 60
+    slots, cars 266/248/250): `stage=finished crashed=False`; `dsf_enhanced.log`
+    activated `ResourceArena` first (`45000 stock + 135000 extension`);
+    `dsfcars.asi` detected `00BAEDB6` already patched, stood down cleanly, and
+    logged `resources: hash-arena expansion inactive (stock 36009/45000)`.
 
 **MODL part index**, 85,000 UIDs (FUN_00494390), global.
 
@@ -1103,8 +1184,11 @@ out-of-range hash bump cursor. All addresses confirmed-static against
   (`-1` when exhausted), live count at `+4` (capacity 85,000).
 - Resource hash arena (`00BAED90` / `00BAEEA0`): owner `0x01732BF0`, 45,000
   24-byte nodes from `+0x20000` to `+0x127AC0`, recycled free list head at
-  `+0x127AC0`, bump cursor at `+0x127AC4` (tracks peak issued nodes; recycled
-  nodes are reused before bumping).
+  `+0x127AC0`, bump cursor at `+0x127AC4`. When `[render] resource_arena=1` is
+  active, also logs `resources: hash-arena` with stock issued, overflow issued
+  and slab count, live/peak, free/peak, recycled pops, and frees; `hashFull`
+  only counts actual overflow allocation failures (while inactive, it retains
+  the vanilla `cursor == kHashEnd && !hashFree` check).
 - Deferred fixup list (`00BAE790`): count at `0x01732BF0 + 0x157AC8` (capacity
   16,384).
 - Pending-submodel hash table (`00BBBE40` / `00BBBCA0`): `[0x019BBA74] + 0x30`,
@@ -1127,9 +1211,8 @@ At 60 slots with rotating live pools, `uid` stayed at 38.5% of 85,000 and
 (92.4%) when `retained` reached 34 alongside 18 traffic models, then plateaued
 at 41,578 across 50+ subsequent Forza model turnovers and both traffic switches
 (all later allocations satisfied from recycled nodes; `hashFull = 0`). The
-45,000-node hash arena is therefore the tightest shared limit (3,422 nodes of
-headroom at 60 slots) and the first global table to watch before raising
-residency past 60 slots.
+45,000-node hash arena was therefore the tightest shared limit (3,422 nodes of
+headroom at 60 slots), now lifted by `[render] resource_arena=1` (above).
 
 ## Slot counts (for completeness)
 
