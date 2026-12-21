@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from dsfforza.convert import damage, forza2dsf
+from dsfforza.convert.dsf_common import SHARED_EXTERIOR
 from dsfforza.formats import carbin, upvh
 
 
@@ -1170,6 +1171,94 @@ class Hull(unittest.TestCase):
         for p, top in zip((0x10, 0x70), top_before, strict=True):
             self.assertGreaterEqual(damage._primitive_bottom(model, p)[0], floor - 1e-5)
             self.assertAlmostEqual(-damage._primitive_bottom(_flipped(model, p), 0)[0], top, places=5)
+
+
+class Uv1DecalProtection(unittest.TestCase):
+    """Issue #916: non-lamp paint/decal surfaces must stay off the broken-lamp shatter tile."""
+
+    def test_material_group_beats_nearer_shared_chrome_on_synthetic_panel(self):
+        # Synthetic pop-up panel (19, 22) has no host triangles of its own. Host paint
+        # (shared exterior paint) lies further back on bonnet (1, 1); host chrome lies
+        # right at the headlamp position on (12, 15). Paint queries must pick ("m", paint)
+        # over ("c", False) so paint never inherits chrome's UV1.
+        paint = SHARED_EXTERIOR["paint"]
+        chrome = b"\x00\x12\x83\x38\xd7\xfd\x10\x27"
+        up = (0.0, 1.0, 0.0)
+        chrome_tri = (
+            ((0.5, 0.4, 1.7), (0.7, 0.4, 1.7), (0.6, 0.5, 1.8)),
+            ((0.64, 0.30), (0.65, 0.30), (0.64, 0.31)),
+            (12, 15),
+            chrome,
+            False,
+            up,
+        )
+        paint_tri = (
+            ((0.5, 0.4, 1.0), (0.7, 0.4, 1.0), (0.6, 0.5, 1.1)),
+            ((0.97, 0.02), (0.98, 0.02), (0.97, 0.03)),
+            (1, 1),
+            paint,
+            False,
+            up,
+        )
+        field = damage.Uv1Field([chrome_tri, paint_tri], damage.Box((-1, -1, -2), (1, 1, 2)))
+        hit = field.lookup((0.6, 0.45, 1.75), (19, 22), paint, False, normal=up)
+        self.assertIsNotNone(hit)
+        self.assertGreater(hit[0][0], 0.9)
+
+    def test_shatter_tile_charts_excluded_for_non_lamps_and_kept_for_lamps(self):
+        import numpy as np
+
+        paint = SHARED_EXTERIOR["paint"]
+        up = (0.0, 1.0, 0.0)
+        # Synthetic 64x64 decal atlas: clean (255) everywhere except a shatter blob
+        # (B=20, A=20) inside _LAMP_SHATTER_TILE_U / _LAMP_SHATTER_TILE_V.
+        blue = np.full((64, 64), 255, dtype=np.uint8)
+        alpha = np.full((64, 64), 255, dtype=np.uint8)
+        blue[15:25, 40:43] = 20
+        alpha[15:25, 40:43] = 20
+
+        # A host paint triangle (like fixed headlamp housing on 19 vanilla hosts) on the
+        # shatter blob right next to the query, plus clean bonnet paint slightly further.
+        shatter_paint = (
+            ((0.5, 0.4, 1.7), (0.7, 0.4, 1.7), (0.6, 0.5, 1.8)),
+            ((0.64, 0.30), (0.65, 0.30), (0.64, 0.31)),
+            (12, 15),
+            paint,
+            False,
+            up,
+        )
+        clean_paint = (
+            ((0.5, 0.4, 1.0), (0.7, 0.4, 1.0), (0.6, 0.5, 1.1)),
+            ((0.97, 0.02), (0.98, 0.02), (0.97, 0.03)),
+            (1, 1),
+            paint,
+            False,
+            up,
+        )
+        field = damage.Uv1Field(
+            [shatter_paint, clean_paint],
+            damage.Box((-1, -1, -2), (1, 1, 2)),
+            lamp_tris={0},
+            decal_alpha=alpha,
+            decal_blue=blue,
+        )
+        # Non-lamp paint query on (12, 15) must skip the shatter-blob chart and land on clean paint.
+        paint_hit = field.lookup((0.6, 0.45, 1.75), (12, 15), paint, False, normal=up, lamp=False)
+        self.assertIsNotNone(paint_hit)
+        self.assertGreater(paint_hit[0][0], 0.9)
+        # Lit-lamp query still gets the shatter-blob chart so broken lamps show cracks.
+        lamp_hit = field.lookup((0.6, 0.45, 1.75), (12, 15), paint, False, normal=up, lamp=True)
+        self.assertIsNotNone(lamp_hit)
+        self.assertAlmostEqual(lamp_hit[0][0], 0.643, delta=0.01)
+
+    def test_paint_mat_prefers_shared_exterior_paint_when_present(self):
+        plan = object.__new__(damage.DamagePlan)
+        plan.f2d = forza2dsf
+        ext_paint = SHARED_EXTERIOR["paint"]
+        ext_field = SimpleNamespace(uv1=SimpleNamespace(groups={("m", ext_paint): object()}))
+        full_field = SimpleNamespace(uv1=SimpleNamespace(groups={("m", plan.f2d.PAINT): object()}))
+        self.assertEqual(plan._paint_mat(ext_field), ext_paint)
+        self.assertEqual(plan._paint_mat(full_field), plan.f2d.PAINT)
 
 
 if __name__ == "__main__":

@@ -2713,6 +2713,13 @@ class DamagePlan:
     _PACK_3E = struct.Struct("<3e").pack_into
     _PACK_2E = struct.Struct("<2e").pack_into
 
+    def _paint_mat(self, f: HostField) -> bytes:
+        """Host paint material UID for `f` (exterior uses SHARED_EXTERIOR['paint'] when present)."""
+        ext_paint = self.f2d.SHARED_EXTERIOR["paint"]
+        if f.uv1 is not None and ("m", ext_paint) in f.uv1.groups:
+            return ext_paint
+        return self.f2d.PAINT
+
     def _prefetch(self, builder, subs, pair, f: HostField) -> list:
         """Fill the _disp and _uv1 caches with what _finish asks of them, at once, and
         return per-sub parsed vertex data so _finish doesn't unpack each vertex twice."""
@@ -2722,7 +2729,7 @@ class DamagePlan:
         disp, uv1 = [], []
         parsed = []
         has_uv1 = f.uv1 is not None
-        paint_mat = self.f2d.PAINT
+        paint_mat = self._paint_mat(f)
         check_seam = rigid and bool(seam)
         for sub in subs:
             if sub.stride not in LAYOUT:
@@ -2780,7 +2787,7 @@ class DamagePlan:
         return parsed
 
     def _group_uv1_subs(self, builder, parsed_subs: list, f: HostField):
-        paint_mat = self.f2d.PAINT
+        paint_mat = self._paint_mat(f)
         groups: dict[tuple[bytes, bool], list] = defaultdict(list)
         sub_sizes: dict[int, int] = {}
         o9, o5, _ = LAYOUT[32]
@@ -2871,7 +2878,7 @@ class DamagePlan:
         return results
 
     def _collect_panel_seams(self, builder, parsed_subs: list, uv1_results: dict, f: HostField):
-        paint_mat = self.f2d.PAINT
+        paint_mat = self._paint_mat(f)
         stride = 32
         o9, o5, _ = LAYOUT[32]
         o9_2 = o9 + 2
@@ -3216,7 +3223,7 @@ class DamagePlan:
                     is_lamp = buf[v * stride + o9_2] > 0
                     material = sub.material
                     if not is_lamp and self._is_local(f, material):
-                        material = self.f2d.PAINT
+                        material = self._paint_mat(f)
                     asks[(v, chart)] = (
                         pos[v],
                         pair,
@@ -3242,7 +3249,7 @@ class DamagePlan:
                     is_lamp = buf[v * stride + o9_2] > 0
                     material = sub.material
                     if not is_lamp and self._is_local(f, material):
-                        material = self.f2d.PAINT  # as in _finish: non-lamp Lights triangles
+                        material = self._paint_mat(f)  # as in _finish: non-lamp Lights triangles
                     hit = self._uv1(
                         f, pos[v], pair, material, normal=stored_normal(buf, v * stride + o5), chart=chart, lamp=is_lamp
                     )

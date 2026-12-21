@@ -429,6 +429,53 @@ All 31 FM4 candidates built and passed archive lint (`out/popup-after` +
   damaged full entry (`kind 0` via `008A3D6E`) with no floating or
   duplicated covers.
 
+## Bodyless panel `g_v4PerPanelData.w` initialisation (`Driver.exe` PC 1.04, confirmed-static, confirmed-runtime, #916)
+
+When any hinge is displaced from identity (such as raising an FH1
+`0x4C48` pop-up headlamp) or any damage is present on the car, the
+render snapshot sets `snapshot[+0x18C] = 0` (the non-clean path, where
+`g_fDamageEnabled = 1`). `008A3410` builds `g_v4PerPanelData[64]`
+(called from `0087DB6B` on the main thread and `008A21C1` on the render
+thread):
+
+* `008A3414..008A3461` zero-fills all 64 `float4` slots of
+  `out_panel_data` (`(0, 0, 0, 0)`).
+* When `snapshot[+0x18C] == 0` (`008A34DE`), `008A3517..008A367D` walks
+  the UPVH traversal list (`(rec_idx, depth_delta)` pairs terminated by
+  `rec_idx == -1` at `008A350E`). For undamaged `body >= 0` panels,
+  `008A3636..008A3675` packs `(0, 0, 0, 500.5f)` using the constant at
+  `[0x00E39B88] = 500.5f`.
+* `008A3533..008A353B` skips every record with `record.body == -1`
+  (`+0x1E`), leaving its `g_v4PerPanelData[model]` at `(0, 0, 0, 0)`.
+* In `Vehicles_Functions.hlsl` `UnpackData_VS` (`GPCH 15/17/27/29`),
+  `data.w = 500.5f` unpacks `iScratch = 50`, `fDamageOffset = 0`,
+  `damage = (0, 2.0)` (`mask = 1.0`), whereas `data.w = 0.0f` unpacks
+  `iScratch = 0`, `fDamageOffset = -0.5`, giving
+  `damage.x = +0.5 * p.x` and `damage.y = 2.0 - p.x`.
+* For left-side (`p.x > 0`) vertices on any bodyless panel — all 16 FH1
+  `0x4C48` pop-up headlamps when raised, all 30 FM4 `0x4C53` swap pods
+  when the car has any damage, active aero wings, and hubs/calipers —
+  `damage.y = 2.0 - p.x < 2.0` drops `fDecalTintMask = saturate(mark.b +
+  damage.y - 1)` below `1.0` wherever `00122b6db3fa1227`'s blue channel
+  is `< 1.0 - (damage.y - 1)` (bleeding bare silver-grey metal `mark.g`
+  and shifting dent normals). Right-side (`p.x < 0`) vertices get
+  `damage.y > 2.0` and clamp to `mask = 1.0`, explaining the strict
+  left-side-only asymmetry.
+
+`tools/asi/src/mod_popup_lamps.cpp` hooks both `008A3410` call sites
+(`0087DB6B` and `008A21C1`) and, after the original builder returns with
+`snapshot[+0x18C] == 0`, writes `500.5f` (`kNeutralPanelDataW`) into
+`out_panel_data[model * 4 + 3]` (or `out_wheel_data[att * 4 + 3]` when
+`record.attachment >= 0`) for every `type == 1, body == -1` UPVH record.
+
+Verified in paired headless VM runs `vm1-20261222-010800` (before) vs
+`vm1-20261222-011215` (after) on `MAZ_RX7_97` (ID 1),
+`FER_355Challenge_95` (ID 2), `FER_512TR_91` (ID 3), and
+`MAZ_RX7SpiritR_02` (ID 4): the left-side bare-metal/dent-normal
+patches on intact raised FH1 pods (`MAZ_RX7_97`, `FER_355Challenge_95`)
+and rear-damaged raised FM4 pods (`MAZ_RX7SpiritR_02`) are completely
+eliminated.
+
 ## Reproduction
 
 Use a build folder with the 721-car manifest for `$roster`. The survey
