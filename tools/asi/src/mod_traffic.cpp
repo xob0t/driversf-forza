@@ -75,7 +75,7 @@ uint8_t* spooler() { uint8_t* e = engine(); return e ? *(uint8_t**)(e + 0x214) :
 // 3 = unloading +D9C (005A7AFD), 5 = reset, no requests or releases (005A6DED, 005A7480;
 // 005A7860 and 005A78D0 return at once). +D9C is the active operation's model ID and +DA4 its
 // reference count, both copied from the queue head by 005A7A50 (005A7A69, 005A7A7E).
-constexpr uint32_t kSpoolState = 0xDAC, kActiveId = 0xD9C;
+constexpr uint32_t kSpoolState = 0xDAC, kActiveId = 0xD9C, kReplayListener = 0xE68;
 constexpr uint32_t kStateLoading = 2, kStateUnloading = 3, kStateReset = 5;
 
 uint32_t fnv(const void* data, size_t size, uint32_t hash = 2166136261u)
@@ -83,6 +83,31 @@ uint32_t fnv(const void* data, size_t size, uint32_t hash = 2166136261u)
     const uint8_t* p = (const uint8_t*)data;
     while (size--) hash = (hash ^ *p++) * 16777619u;
     return hash;
+}
+
+// 005A78A7 / 005A7913 notify [spooler + 0xE68] (ReplayTrafficSpoolerClient,
+// 00754D10 / 00754D80), recording Request/Release into the replay stream during
+// Mode_Recording. Because capture_refs (0074B8B6) excludes our transient
+// prefetch lease from seek points, recording our lease Request/Release in the
+// event stream desynchronizes playback across seek points (a lease transfer
+// Release right after 008D1475's Request cancels the load before
+// VehicleClient::CreateVehicle 00755194 runs). Null +0xE68 around our own
+// transient lease calls so replay sees only real vehicle/mission owners.
+bool quiet_request(uint8_t* s, uint32_t id)
+{
+    void* listener = *(void**)(s + kReplayListener);
+    *(void**)(s + kReplayListener) = nullptr;
+    bool ok = ((Request)0x005A7860)(s, id);
+    *(void**)(s + kReplayListener) = listener;
+    return ok;
+}
+
+void quiet_release(uint8_t* s, uint32_t id)
+{
+    void* listener = *(void**)(s + kReplayListener);
+    *(void**)(s + kReplayListener) = nullptr;
+    ((Release)0x005A78D0)(s, id);
+    *(void**)(s + kReplayListener) = listener;
 }
 
 void forget(const char* reason, bool release)
@@ -95,6 +120,7 @@ void forget(const char* reason, bool release)
     // the resident lists (005A6EA0's tests), as after a native reset.
     for (uint32_t id = 0; id < kModels; ++id) if (g_pending[id]) {
         g_pending[id] = 0;
+        g_spec_failed[id] = 0;
         if (release && owner && owner == spooler() && *(uint32_t*)(owner + kSpoolState) != kStateReset) {
             // 005A6B00 prefers a resident node, even a zero-ref unloading one,
             // over its queued reload. Release exactly our known ownership.
@@ -102,7 +128,7 @@ void forget(const char* reason, bool release)
             // queued-load release helper 005A66E0 cancels that reload explicitly.
             if (*(uint32_t*)(owner + kSpoolState) == kStateUnloading && *(uint32_t*)(owner + kActiveId) == id)
                 ((Request)0x005A66E0)(owner, id);
-            ((Release)0x005A78D0)(owner, id);
+            quiet_release(owner, id);
             dsf_log("live-pool: cancel %u (%s)", id, reason);
         } else dsf_log("live-pool: drop %u (%s)", id, reason);
     }
@@ -268,7 +294,7 @@ void release_specless(uint8_t* s)
         g_pending[id] = 0;
         if (*(uint32_t*)(s + kSpoolState) == kStateUnloading && *(uint32_t*)(s + kActiveId) == id)
             ((Request)0x005A66E0)(s, id);
-        ((Release)0x005A78D0)(s, id);
+        quiet_release(s, id);
         dsf_log("live-pool: release %u: it loaded with no spec (%d of the spec pool free)", id, spec_free());
     }
 }
@@ -400,7 +426,7 @@ int __fastcall decide(const Range* range, void*, uint32_t seed)
         spec_room()) {
         // +9A0 owns fifty pending nodes, independent of the single active
         // loader at +D9C. 005A6FD0 admits multiple queued model requests.
-        if (lease_room(s, retained) && ((Request)0x005A7860)(s, chosen->id)) {
+        if (lease_room(s, retained) && quiet_request(s, chosen->id)) {
             g_pending[chosen->id] = 1; g_owner = s;
             dsf_log("live-pool: request %u, %u choices, package cache %u/%u, thread %lu", chosen->id,
                     row->size, occupied, cap, g_thread);
@@ -455,7 +481,8 @@ bool __fastcall retain(void* s, void*, uint32_t id)
     if (GetCurrentThreadId() == g_thread && result && id < kModels && g_pending[id] && g_owner == s) {
         unsigned before = ((RefCount)0x005A6B00)(s, id);
         g_pending[id] = 0;
-        ((Release)0x005A78D0)(s, id);
+        g_spec_failed[id] = 0;
+        quiet_release((uint8_t*)s, id);
         dsf_log("live-pool: transfer %u to vehicle, refs %u -> %u", id, before, ((RefCount)0x005A6B00)(s, id));
     }
     if (GetCurrentThreadId() == g_thread && result && id < kModels && g_selected == (int)id) {
@@ -572,7 +599,88 @@ void __fastcall release_hook(uint8_t* s, void*, uint32_t id)
     g_release_orig(s, id);
 }
 
-void __fastcall restore(void* self, void*) { forget("replay restore", true); g_restore(self); }
+// 0074BA20 (DoRestore) releases every currently positive nontraffic model
+// (pushing unloads into +9A0) and then requests every saved nontraffic model
+// (pushing disjoint loads into +9A0) in one call. +9A0 holds 50 inline 20-byte
+// nodes at +9AC..+D94 with no bounds check in 0083B170; node 51 overwrites the
+// sentinel +D94 and active/low-spool fields +D9C..+DAC. At raised slots with
+// live-pool rotation, current + disjoint saved models exceed 50. Pre-drain
+// disjoint current models (and any ops queued by forget()) while setting
+// [self+8] = 1 so 0074BB40 (UpdateRestore) waits for 0074B9D0 (spooler idle)
+// and re-enters 0074BA20 safely.
+void __fastcall restore(void* self, void*)
+{
+    forget("replay restore", true);
+    uint8_t* s = spooler();
+    if (s && *(uint32_t*)(s + kSpoolState) == 0) {
+        uint8_t keep[kModels] = {};
+        uint8_t in_saved_traffic[kModels] = {};
+        uint32_t saved_traffic_count = *(uint32_t*)((uint8_t*)self + 0x0C);
+        if (saved_traffic_count > kNodes) saved_traffic_count = kNodes;
+        const uint32_t* saved_traffic = (const uint32_t*)((uint8_t*)self + 0x10);
+        for (uint32_t i = 0; i < saved_traffic_count; ++i)
+            if (saved_traffic[i] < kModels) in_saved_traffic[saved_traffic[i]] = 1;
+
+        uint32_t saved_count = *(uint32_t*)((uint8_t*)self + 0xD8);
+        if (saved_count > kNodes) saved_count = kNodes;
+        const uint32_t* saved_pairs = (const uint32_t*)((uint8_t*)self + 0xDC);
+        for (uint32_t i = 0; i < saved_count; ++i) {
+            uint32_t id = saved_pairs[i * 2];
+            uint32_t refs = saved_pairs[i * 2 + 1];
+            if (refs > 0 && id < kModels) keep[id] = 1;
+        }
+
+        uint8_t cur_pos[kModels] = {};
+        uint32_t cur_positive = 0;
+        uint32_t cur_in_saved_traffic = 0;
+        uint8_t* head = s + 0x998;
+        uint8_t* p = *(uint8_t**)(head + 4);
+        for (uint32_t count = 0; p != head && count < kNodes; p = *(uint8_t**)(p + 4), ++count) {
+            uint32_t id = *(uint32_t*)(p + 8);
+            if (*(int*)(p + 16) > 0) {
+                ++cur_positive;
+                if (id < kModels) {
+                    cur_pos[id] = 1;
+                    if (in_saved_traffic[id]) ++cur_in_saved_traffic;
+                }
+            }
+        }
+        uint32_t disjoint_saved = 0;
+        for (uint32_t id = 0; id < kModels; ++id)
+            if (keep[id] && !cur_pos[id] && !in_saved_traffic[id] && !in_traffic_list(s, id)) ++disjoint_saved;
+
+        uint32_t ops_now = *(uint32_t*)(s + 0x9A8);
+        // When ops_now == 0, 005A7490 runs synchronously at 0074BA58 and strips
+        // in_saved_traffic models from +5A4 before 0074BA8C enumerates +998.
+        uint32_t cur_for_loop1 = ops_now ? cur_positive : (cur_positive - cur_in_saved_traffic);
+        if (ops_now + cur_for_loop1 + disjoint_saved > kNodes) {
+            uint32_t to_drain[kNodes];
+            uint32_t n_drain = 0;
+            p = *(uint8_t**)(head + 4);
+            for (uint32_t count = 0; p != head && count < kNodes; p = *(uint8_t**)(p + 4), ++count) {
+                uint32_t id = *(uint32_t*)(p + 8);
+                if (*(int*)(p + 16) > 0 && id < kModels && !keep[id] && !in_saved_traffic[id])
+                    to_drain[n_drain++] = id;
+            }
+            uint32_t drained = 0;
+            for (uint32_t i = 0; i < n_drain && *(uint32_t*)(s + 0x9A8) < kNodes; ++i) {
+                uint32_t id = to_drain[i];
+                uint32_t refs = ((RefCount)0x005A6B00)(s, id);
+                while (refs--) quiet_release(s, id);
+                ++drained;
+            }
+            if (drained || ops_now) {
+                ((Clear)0x005A6BE0)(s);
+                *(uint32_t*)((uint8_t*)self + 8) = 1;
+                dsf_log("traffic-guard: pre-drain %u disjoint models (%u queued ops) before replay restore "
+                        "(%u current, %u saved-disjoint)",
+                        drained, *(uint32_t*)(s + 0x9A8), cur_positive, disjoint_saved);
+                return;
+            }
+        }
+    }
+    g_restore(self);
+}
 void* __fastcall construct(void* self, void*)
 {
     reset_traffic_refs((uint8_t*)self);
@@ -775,6 +883,7 @@ Site g_guard_sites[] = {
     {0x005A7C62,{0xE8,0xA9,0xAA,0x12,0x00},5,(void*)erase_resident,true,nullptr},
     {0x005A7A39,{0xE8,0x52,0xFA,0xFF,0xFF},5,(void*)start_traffic_set,true,nullptr},
     {0x005A7B63,{0xE9,0x28,0xF9,0xFF,0xFF},5,(void*)apply_traffic_set,false,nullptr},
+    {0x0074BA20,{0x81,0xEC,0x74,0x02,0x00,0x00},6,(void*)restore,false,(void**)&g_restore},
 };
 // Live-pool selection hooks: installed only when runtime_pool=1 and pools.bin loads.
 Site g_pool_sites[] = {
@@ -782,7 +891,6 @@ Site g_pool_sites[] = {
     {0x008D1475,{0xE8,0xE6,0x63,0xCD,0xFF},5,(void*)retain,true,nullptr},
     {0x0076FDF0,{0x81,0xEC,0xA0,0x00,0x00,0x00},6,(void*)set,false,(void**)&g_set},
     {0x0074B8B6,{0xE8,0x45,0xB2,0xE5,0xFF},5,(void*)capture_refs,true,nullptr},
-    {0x0074BA20,{0x81,0xEC,0x74,0x02,0x00,0x00},6,(void*)restore,false,(void**)&g_restore},
 };
 
 void* trampoline(const Site& site)
@@ -814,7 +922,26 @@ bool install_sites(Site (&sites)[N])
     return true;
 }
 
-bool install_guards() { return install_sites(g_guard_sites); }
+// 005A6F20 (TrafficSpooler::IsRequestedOrLoaded, called only from VehicleClient
+// CreateVehicle at 007551B4 via 0074B910) walks the +9A0 pending-ops list with
+// sentinel edx (+D94), but at 005A6F9C compares eax against esi (+998, the +5A4
+// resident sentinel) instead of edx. When a model is absent, eax == +D94 != +998,
+// so 005A6FA2 reads [s+DA0] (current_op) and returns true whenever the last op was
+// a load (0), deadlocking replay playback at 007551CC (and making 005A6FAF dead code).
+const uint32_t kIsReqCmpAddr = 0x005A6F9C;
+const uint8_t kIsReqCmpOrig[2] = {0x3B, 0xC6};   // cmp eax, esi
+const uint8_t kIsReqCmpFixed[2] = {0x3B, 0xC2};  // cmp eax, edx
+
+bool install_guards()
+{
+    if (!check_bytes(kIsReqCmpAddr, kIsReqCmpOrig, sizeof kIsReqCmpOrig)) return false;
+    if (!install_sites(g_guard_sites)) return false;
+    if (!patch_bytes(kIsReqCmpAddr, kIsReqCmpFixed, sizeof kIsReqCmpFixed, kIsReqCmpOrig)) {
+        for (const Site& saved : g_guard_sites) patch_bytes(saved.address, saved.bytes, saved.size);
+        return false;
+    }
+    return true;
+}
 
 bool install_live_pool()
 {
@@ -839,6 +966,7 @@ void uninstall_live_pool()
 }
 void uninstall_guards()
 {
+    patch_bytes(kIsReqCmpAddr, kIsReqCmpOrig, sizeof kIsReqCmpOrig);
     for (const Site& saved : g_guard_sites) patch_bytes(saved.address, saved.bytes, saved.size);
 }
 #endif
@@ -1261,6 +1389,119 @@ int mod_traffic_selftest()
         for (uint32_t i=0; i<41; i++) LIVE_CHECK(((RefCount)0x005A6B00)(s,700+i)==1);
         memcpy(s, saved_spool, sizeof s);
     }
+    // Replay listener (+E68) suppression: live-pool prefetch Request and lease
+    // Release (retain handoff, forget cancel, release_specless) must not record
+    // stream events, while real vehicle Request (008D1475) and Release
+    // (005A78D0) still notify the replay listener.
+    {
+        uint8_t saved_spool[sizeof s];
+        memcpy(saved_spool, s, sizeof s);
+        static uint32_t listener_req, listener_rel;
+        listener_req = listener_rel = 0;
+        struct FakeListener {
+            void** vtbl;
+            static void __fastcall on_traffic(void*, void*, void*, uint32_t) {}
+            static void __fastcall on_req(void*, void*, uint32_t) { ++listener_req; }
+            static void __fastcall on_rel(void*, void*, uint32_t) { ++listener_rel; }
+            static void __fastcall on_forced(void*, void*, uint32_t) {}
+        };
+        static void* vtbl[5] = {nullptr, (void*)FakeListener::on_traffic, (void*)FakeListener::on_req,
+                                (void*)FakeListener::on_rel, (void*)FakeListener::on_forced};
+        FakeListener listener = {vtbl};
+        *(void**)(s + kReplayListener) = &listener;
+        residentHead[0] = residentHead[1] = (uint32_t)residentHead;
+        *(uint32_t*)(s + 0x5AC) = 0;
+        head[0] = head[1] = (uint32_t)head;
+        *(uint32_t*)(s + 0x9A0) = (uint32_t)(s + 0x9AC);
+        *(uint32_t*)(s + 0x9A4) = *(uint32_t*)(s + 0x9A8) = 0;
+        *(uint32_t*)(s + 0xDAC) = 0;
+        file.row.live_cap = 2;
+        memset(g_retiring, 0, sizeof g_retiring);
+        // 1. decide() prefetch Request(700): 0 listener Request events.
+        LIVE_CHECK(decide(&range, nullptr, seeds[0]) < 700 && g_pending[700]);
+        LIVE_CHECK(listener_req == 0 && listener_rel == 0 && *(void**)(s + kReplayListener) == &listener);
+        // 2. forget() cancels prefetch lease: 0 listener Release events.
+        forget("listener cancel fixture", true);
+        LIVE_CHECK(!g_pending[700] && listener_req == 0 && listener_rel == 0);
+        // 3. retain() on resident prefetched model: 1 real Request, 0 Release (handoff quiet).
+        uint32_t* rnode = (uint32_t*)(s + 0x5B0);
+        residentHead[0] = residentHead[1] = (uint32_t)rnode;
+        rnode[0] = rnode[1] = (uint32_t)residentHead; rnode[2] = 700; rnode[4] = 1;
+        *(uint32_t*)(s + 0x5AC) = 1;
+        g_pending[700] = 1; g_owner = s;
+        LIVE_CHECK(retain(s, nullptr, 700));
+        LIVE_CHECK(!g_pending[700] && rnode[4] == 1 && listener_req == 1 && listener_rel == 0);
+        // 4. Native vehicle destroy Release(700): 1 real Release event.
+        ((Release)0x005A78D0)(s, 700);
+        LIVE_CHECK(rnode[4] == 0 && listener_req == 1 && listener_rel == 1);
+        // 5. release_specless() cancels lease quietly: 0 additional Release events.
+        rnode[4] = 1; g_pending[700] = 1; g_spec_failed[700] = 1; g_owner = s;
+        head[0] = head[1] = (uint32_t)head;
+        *(uint32_t*)(s + 0x9A0) = (uint32_t)(s + 0x9AC);
+        *(uint32_t*)(s + 0x9A4) = *(uint32_t*)(s + 0x9A8) = 0;
+        release_specless(s);
+        LIVE_CHECK(!g_pending[700] && !g_spec_failed[700] && rnode[4] == 0 && listener_rel == 1);
+        LIVE_CHECK(*(void**)(s + kReplayListener) == &listener);
+        memcpy(s, saved_spool, sizeof s);
+    }
+    // Replay restore +9A0 50-node overflow pre-drain: 35 current resident
+    // models (100..134) + 35 disjoint saved models (200..234) = 70 ops > 50.
+    // 0074BA20 must pre-drain the 35 disjoint models first and leave [self+8]=1
+    // without overflowing +9A0 into sentinel +D94 / low_spool +DA8, then
+    // 0074BB40 (UpdateRestore) re-enters 0074BA20 once idle and queues all 35.
+    {
+        uint8_t saved_spool[sizeof s];
+        memcpy(saved_spool, s, sizeof s);
+        trafficHead[0] = trafficHead[1] = (uint32_t)trafficHead;
+        *(uint32_t*)(s + 0xD4) = 0;
+        *(uint32_t*)(s + 0xC8) = 0;
+        uint32_t* prev = residentHead;
+        for (uint32_t i = 0; i < 35; ++i) {
+            uint32_t* entry = (uint32_t*)(s + 0x5B0 + 20 * i);
+            entry[0] = (uint32_t)prev;
+            entry[1] = (uint32_t)residentHead;
+            entry[2] = 100 + i;
+            entry[4] = 1;
+            prev[1] = (uint32_t)entry;
+            residentHead[0] = (uint32_t)entry;
+            prev = entry;
+        }
+        *(uint32_t*)(s + 0x5A4) = (uint32_t)(s + 0x5B0 + 20 * 35);
+        *(uint32_t*)(s + 0x5A8) = 0;
+        *(uint32_t*)(s + 0x5AC) = 35;
+        head[0] = head[1] = (uint32_t)head;
+        *(uint32_t*)(s + 0x9A0) = (uint32_t)(s + 0x9AC);
+        *(uint32_t*)(s + 0x9A4) = *(uint32_t*)(s + 0x9A8) = 0;
+        *(uint32_t*)(s + 0xDA8) = 0x55AA1234u;  // canary in low_spool
+        *(uint32_t*)(s + 0xDAC) = 0;
+        *(uint32_t*)(s + 0xDC4) = 1;
+        uint32_t snap_ovf[156] = {};
+        snap_ovf[0x36] = 35;  // +0xD8 saved_nontraffic_count
+        for (uint32_t i = 0; i < 35; ++i) {
+            snap_ovf[0x37 + i * 2] = 200 + i;
+            snap_ovf[0x37 + i * 2 + 1] = 1;
+        }
+        snap_ovf[0x9B] = 0xFFFFFFFFu;  // +0x26C forced_id = -1
+        // Phase 1: 0074BA20 pre-drains the 35 disjoint current models only.
+        ((Clear)0x0074BA20)(snap_ovf);
+        LIVE_CHECK(snap_ovf[2] == 1 && *(uint32_t*)(s + 0x9A8) == 35);
+        LIVE_CHECK(*(uint32_t*)(s + 0xDA8) == 0x55AA1234u);
+        for (uint32_t i = 0; i < 35; ++i) LIVE_CHECK(((RefCount)0x005A6B00)(s, 100 + i) == 0);
+        // Simulate TrafficSpooler draining those 35 unloads to idle.
+        residentHead[0] = residentHead[1] = (uint32_t)residentHead;
+        *(uint32_t*)(s + 0x5A4) = (uint32_t)(s + 0x5B0);
+        *(uint32_t*)(s + 0x5A8) = *(uint32_t*)(s + 0x5AC) = 0;
+        head[0] = head[1] = (uint32_t)head;
+        *(uint32_t*)(s + 0x9A0) = (uint32_t)(s + 0x9AC);
+        *(uint32_t*)(s + 0x9A4) = *(uint32_t*)(s + 0x9A8) = 0;
+        *(uint32_t*)(s + 0xDAC) = 0;
+        // Phase 2: real 0074BB40 (UpdateRestore) sees spooler idle and re-enters 0074BA20.
+        ((Clear)0x0074BB40)(snap_ovf);
+        LIVE_CHECK(snap_ovf[2] == 2 && *(uint32_t*)(s + 0x9A8) == 35);
+        LIVE_CHECK(*(uint32_t*)(s + 0xDA8) == 0x55AA1234u);
+        for (uint32_t i = 0; i < 35; ++i) LIVE_CHECK(((RefCount)0x005A6B00)(s, 200 + i) == 1);
+        memcpy(s, saved_spool, sizeof s);
+    }
     // Finish an unload after its resident node has already gone (005A7C62),
     // and defer RequestTrafficVehicles (005A7A39) while +9A8 > 0. DB4
     // matches the active ID to take 005A7C0B without a disk operation.
@@ -1425,6 +1666,38 @@ int mod_traffic_selftest()
         LIVE_CHECK(g_traffic_refs[20] == 1);
         ((Clear)0x005A7360)(s);
         LIVE_CHECK(g_traffic_refs[20] == 0);
+        // 005A6F20 (IsRequestedOrLoaded) sentinel bug fix (005A6F9C cmp eax, edx):
+        // when absent from +330/+5A4/+9A0 with current_op (+DA0) == 0, must return
+        // false (vanilla 3B C6 returned true and deadlocked 007551CC); when active
+        // load (state==2, +D9C==id), must return true even if +DA0 != 0.
+        {
+            using IsReq = bool(__thiscall*)(void*, uint32_t);
+            uint8_t rs[0x1000] = {};
+            for (uint32_t off : {0x330u, 0x998u, 0xD94u}) {
+                uint32_t* h = (uint32_t*)(rs + off);
+                h[0] = h[1] = (uint32_t)h;
+            }
+            *(uint32_t*)(rs + 0x9A0) = (uint32_t)(rs + 0x9AC);
+            *(void**)(rs + 0xDA8) = &g_low_spool;
+            *(uint32_t*)(rs + 0xDAC) = 0;
+            *(uint32_t*)(rs + 0xDA0) = 0;  // last op was LOAD
+            LIVE_CHECK(!((IsReq)0x005A6F20)(rs, 856));
+            // Active load (state == 2, +D9C == 856) reaches 005A6FAF and returns true.
+            *(uint32_t*)(rs + 0xDAC) = 2;
+            *(uint32_t*)(rs + 0xD9C) = 856;
+            *(uint32_t*)(rs + 0xDA0) = 1;
+            LIVE_CHECK(((IsReq)0x005A6F20)(rs, 856));
+            LIVE_CHECK(!((IsReq)0x005A6F20)(rs, 857));
+            // Queued load (op == 0) -> true; queued unload (op == 1) -> false.
+            *(uint32_t*)(rs + 0xDAC) = 0;
+            uint32_t qLoad[3] = {857, 0, 1};
+            uint32_t qUnload[3] = {858, 1, 1};
+            ((InsertNode)0x005A7E30)(rs + 0x9A0, qLoad);
+            ((InsertNode)0x005A7E30)(rs + 0x9A0, qUnload);
+            LIVE_CHECK(((IsReq)0x005A6F20)(rs, 857));
+            LIVE_CHECK(!((IsReq)0x005A6F20)(rs, 858));
+            LIVE_CHECK(!((IsReq)0x005A6F20)(rs, 859));
+        }
         *(void**)(e + 0x218) = savedLod;
         for (const Stub& st : stubs) LIVE_CHECK(patch_bytes(st.va, st.saved, 5));
         memcpy(s, saved_spool, sizeof s);
