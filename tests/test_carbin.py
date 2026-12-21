@@ -250,3 +250,108 @@ def test_decode_pool_matches_the_vertex_loop():
         assert _bits(carbin._decode_pool(raw, count, size, section)) == _bits(
             _decode_pool_reference(raw, count, size, section)
         ), trial
+
+
+# --- carbin._VertexPool pickling --------------------------------------------------------
+
+
+def _sample_lazy_pool(position_step: tuple[float, float, float] | None = (1e-4, 2e-4, 3e-4)):
+    import numpy as np
+
+    pos = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=np.float64)
+    nrm = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    uv0 = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]], dtype=np.float64)
+    uv1 = np.array([[0.6, 0.5], [0.4, 0.3], [0.2, 0.1]], dtype=np.float64)
+    extra = np.array([[10, 20, 30, 40], [50, 60, 70, 80], [90, 100, 110, 120]], dtype=np.uint8)
+    ao = np.ascontiguousarray(extra[:, 0])
+    quats = np.array([[0, 0, 0, 32767], [0, 0, 0, 32767], [0, 0, 0, 32767]], dtype=np.int16)
+    return carbin._VertexPool(
+        None,
+        (pos, nrm, uv0, uv1, ao),
+        extra_arr=extra,
+        position_step=position_step,
+        quaternions=quats,
+    )
+
+
+def test_vertex_pool_pickle_roundtrip_lazy():
+    import pickle
+
+    for step in (None, (1e-4, 2e-4, 3e-4)):
+        pool = _sample_lazy_pool(position_step=step)
+        assert pool[0].position == (1.0, 2.0, 3.0)
+        assert pool._items is None and pool._reads == 1
+
+        restored = pickle.loads(pickle.dumps(pool))
+        for slot in carbin._VertexPool.__slots__:
+            getattr(restored, slot)
+        assert restored._items is None
+        assert restored._reads == 0
+        assert restored.position_step == step
+        assert len(restored) == 3 and bool(restored)
+
+        v0 = restored[0]
+        assert v0 == carbin.Vertex((1.0, 2.0, 3.0), (0.1, 0.2), (0.6, 0.5), (0.0, 1.0, 0.0), bytes([10, 20, 30, 40]))
+        assert restored._reads == 1
+        assert restored._items is None
+
+        v_last = restored[-1]
+        assert v_last.position == (7.0, 8.0, 9.0)
+        assert restored._reads == 2
+
+        sliced = restored[0:2]
+        assert [v.position for v in sliced] == [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]
+        assert restored.position_step == step
+        assert restored == pool
+
+    # End-to-end parsed Section round-trip (matches cached carbin pickles).
+    result = carbin.parse_full(_carbin([_section("body", 4, 0, BOX)]))
+    section = result.sections[0]
+    assert isinstance(section.lod_vertices, carbin._VertexPool)
+    assert section.lod_vertices._items is None
+    expected_step = section.lod_vertices.position_step
+    assert expected_step is not None
+    restored_section = pickle.loads(pickle.dumps(section))
+    verts = restored_section.lod_vertices
+    assert verts._items is None and verts._reads == 0
+    assert verts.position_step == expected_step
+    assert len(verts) == 4
+    assert verts[0] == section.lod_vertices[0]
+    assert verts._reads == 1
+
+
+def test_vertex_pool_unpickle_legacy_state_tuples():
+    pool = _sample_lazy_pool(position_step=(1e-4, 2e-4, 3e-4))
+    items, arrays, extra_arr, n, quats, _step = pool.__getstate__()
+
+    # Legacy 5-tuple from cached pickles created before _position_step was serialized.
+    legacy5 = carbin._VertexPool.__new__(carbin._VertexPool)
+    legacy5.__setstate__((items, arrays, extra_arr, n, quats))
+    for slot in carbin._VertexPool.__slots__:
+        getattr(legacy5, slot)
+    assert legacy5._items is None
+    assert legacy5._reads == 0
+    assert legacy5.position_step is None
+    assert legacy5.quaternions is quats
+    assert len(legacy5) == 3
+    assert legacy5[0].position == (1.0, 2.0, 3.0)
+    assert legacy5._reads == 1
+    assert [v.position for v in legacy5[1:3]] == [(4.0, 5.0, 6.0), (7.0, 8.0, 9.0)]
+
+    # Legacy 4-tuple (before quaternions and _position_step) and dict/fallback states.
+    for state in (
+        (items, arrays, extra_arr, n),
+        {"_arrays": arrays, "_extra_arr": extra_arr},
+        None,
+    ):
+        legacy = carbin._VertexPool.__new__(carbin._VertexPool)
+        legacy.__setstate__(state)
+        for slot in carbin._VertexPool.__slots__:
+            getattr(legacy, slot)
+        assert legacy._reads == 0
+        assert legacy.position_step is None
+        assert legacy.quaternions is None
+        if isinstance(state, tuple):
+            assert legacy._items is None and len(legacy) == 3
+            assert legacy[0].position == (1.0, 2.0, 3.0)
+            assert legacy._reads == 1

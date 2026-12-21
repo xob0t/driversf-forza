@@ -296,11 +296,15 @@ class _VertexPool:
         return list(self._materialize())
 
     def __getstate__(self):
-        return (self._items, self._arrays, self._extra_arr, self._n, self.quaternions)
+        return (self._items, self._arrays, self._extra_arr, self._n, self.quaternions, self._position_step)
 
     def __setstate__(self, state):
         self.quaternions = None
-        if isinstance(state, tuple) and len(state) == 5:
+        self._position_step = None
+        self._reads = 0
+        if isinstance(state, tuple) and len(state) == 6:
+            self._items, self._arrays, self._extra_arr, self._n, self.quaternions, self._position_step = state
+        elif isinstance(state, tuple) and len(state) == 5:
             self._items, self._arrays, self._extra_arr, self._n, self.quaternions = state
         elif isinstance(state, tuple) and len(state) == 4:
             self._items, self._arrays, self._extra_arr, self._n = state
