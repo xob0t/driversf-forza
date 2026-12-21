@@ -84,12 +84,13 @@ FORZA_PLATE_TECHNIQUES = ("numberplate",)
 PX = 0.01  # depth-map cell (m)
 # TODO(fit, #527): the search's remaining thresholds, bands and costs below (FLAT_RMS, COPLANAR,
 # RECESS_STEP, BRACKET_TILT, OPENING, PRIOR_BAND..FLAT_BAND, MIN_FIT, fallback costs and margins,
-# LOD_PUSH_LIMIT, POCKET_RISE/GAP/WALL/ROOM, POCKET_OFF_CENTRE, upper bounds of POCKET_WIDTH/HEIGHT,
-# choose_pocket's most-rows rule, the window search's score and walks, the 0.15..1.45 m height band,
-# face_cells' 0.3 m) were set on named cars and show continuous distributions across the 721-car
-# roster without clean physical gaps. FACE_DOWN, MAX_TILT, BEND_MAX, MIN_WIDTH, PROUD and PLATE_AO
-# are vanilla's plates; LAMP_REACH, POCKET_DEEP, POCKET_EMBLEM_DROP, LAMP_AIM_MIN, LAMP_DROP
-# and UNBACKED_DROP sit in measured 721-car roster gaps (research/plates.md, "Fitted-rule audit").
+# LOD_PUSH_LIMIT, POCKET_RISE/GAP/WALL/ROOM, upper bounds of POCKET_WIDTH/HEIGHT, the window
+# search's score and walks, face_cells' 0.3 m) were set on named cars and show continuous
+# distributions across the 721-car roster without clean physical gaps. FACE_DOWN, MAX_TILT,
+# BEND_MAX, MIN_WIDTH, VANILLA_MIN_PLATE, VANILLA_PLATE_GROUND, POCKET_OFF_CENTRE, PROUD and
+# PLATE_AO are derived from vanilla's plates; LAMP_REACH, POCKET_DEEP, POCKET_EMBLEM_DROP,
+# LAMP_AIM_MIN, LAMP_DROP, UNBACKED_DROP and choose_pocket's flat-floor row count sit in
+# measured 721-car roster gaps/distributions (research/plates.md, "Fitted-rule audit").
 FLAT_RMS = 0.003  # plane-fit RMS of a usable mounting face
 COPLANAR = 0.004  # recess region: within this of the plane
 PROUD = 0.003  # plate in front of the face
@@ -573,10 +574,20 @@ POCKET_REACH = (0.45, 0.3)  # rays across and up / down (m)
 # average (half a cell at each wall): it holds the plate from one cell under its size.
 # The C5R's lower valance slot and the Chevelle's bumper slot (0.08 m) hold none; the
 # Skyline R32's bumper pad (0.40 x 0.10) does.
+# Physical ground-clearance envelope across all 150 vanilla DSF vehicles (272 plates,
+# research/plates.md, #878): lowest plate bottom +0.1186 m (sid 142 Rally 01 front;
+# rear min +0.2709 m sid 156 Pick Up 06), highest plate top +1.5514 m (sid 167 Bus 02
+# front; rear max +1.3055 m sid 290).
+VANILLA_PLATE_GROUND = (0.1186, 1.5514)
 VANILLA_MIN_PLATE = (0.226, 0.101)
 POCKET_WIDTH = (VANILLA_MIN_PLATE[0] - PX, 0.80)
 POCKET_HEIGHT = (VANILLA_MIN_PLATE[1] - PX, 0.32)
-POCKET_OFF_CENTRE = 0.08  # pocket centre within this of x = 0; TODO(fit, #527): inactive on all 721 cars
+# A centred plate pocket must keep a plate of vanilla's smallest rear width
+# (VANILLA_MIN_PLATE[0] = 0.226 m) straddling x = 0: |centre_s| <= 0.113 m. Across all
+# 150 vanilla vehicles, centred plates sit at |x| <= 0.0145 m vs side-mounted plates at
+# >= 0.3145 m; across all 721 Forza cars (555 usable rear pockets), max |s| is 0.0750 m
+# (GMC_YukonXL_01, forza-mesh; max pocket-placed 0.0453 m on SHE_Cobra427_65; 0 above).
+POCKET_OFF_CENTRE = VANILLA_MIN_PLATE[0] / 2
 POCKET_MERGE = 0.03  # seeds whose pockets agree within this are one pocket
 # Rear plates only: at the front the closed openings are air intakes and grilles whose
 # mesh is texture, not geometry (the RSX's and F40's lower intakes, the 135i's kidneys,
@@ -642,8 +653,10 @@ def pocket_ray(dm: DepthMap, start: tuple[int, int], step: tuple[int, int], limi
     surface comes RECESS_STEP nearer within POCKET_RISE cells, the plane of `tilt`
     taken off; rise: how much nearer its top is, within POCKET_WALL cells), "gap" (a
     hole, or a cell POCKET_GAP farther than the last), "stop" (a lamp, glass, grille or
-    exhaust: no pocket wall) or "open" (none within `limit`). Badges and artwork decals
-    are seen past."""
+    exhaust: no pocket wall) or "open" (none within `limit`). Badges are seen past;
+    varying-texel trims (`dsf_trim_art`, cls=textured, feat=0) keep their true geometry
+    so 3D diffuser/bumper walls and gaps still bound the pocket (LAM_Gallardo_05,
+    HON_NSXR_05, TES_RoadsterS_11, fer_f142_10; #527)."""
     height, width = dm.depth.shape
     i0, j0 = start
     y0 = float(dm.y_of(i0))
@@ -659,7 +672,7 @@ def pocket_ray(dm: DepthMap, start: tuple[int, int], step: tuple[int, int], limi
         r, feat, cls = residual(k)
         if r is None:
             return k, "open", 0.0
-        if feat == FEAT_BADGE or (cls == CLASS["textured"] and feat == 0):
+        if feat == FEAT_BADGE:
             floor.append(floor[-1])
             continue
         if feat in (FEAT_LAMP, FEAT_GRILLE, FEAT_EXHAUST) or cls == CLASS["glass"]:
@@ -691,7 +704,7 @@ def pockets(dm: DepthMap, ground: float, face_down: float = FACE_DOWN) -> list[P
     seeds: list = []  # (pocket, top row, bottom row)
     for i in range(2, height - 2):
         y = float(dm.y_of(i))
-        if not 0.15 <= y - ground <= 1.45:
+        if not VANILLA_PLATE_GROUND[0] <= y - ground <= VANILLA_PLATE_GROUND[1]:
             continue
         if dm.cls[i, j0] not in SURFACE_CLASSES or dm.feat[i, j0] in (FEAT_LAMP, FEAT_GRILLE, FEAT_EXHAUST):
             continue
@@ -714,6 +727,11 @@ def pockets(dm: DepthMap, ground: float, face_down: float = FACE_DOWN) -> list[P
         if not (POCKET_WIDTH[0] <= size[0] <= POCKET_WIDTH[1] and POCKET_HEIGHT[0] <= size[1] <= POCKET_HEIGHT[1]):
             continue
         if abs(centre[0]) > POCKET_OFF_CENTRE:
+            continue
+        if (
+            centre[1] - VANILLA_MIN_PLATE[1] / 2 - ground < VANILLA_PLATE_GROUND[0]
+            or centre[1] + VANILLA_MIN_PLATE[1] / 2 - ground > VANILLA_PLATE_GROUND[1]
+        ):
             continue
         inside = dm.cls[i - ku + 1 : i + kd, j0 - kl + 1 : j0 + kr]
         pocket = Pocket(
@@ -834,7 +852,10 @@ def choose_pocket(found: list[Pocket], prior_y: float, lamps=()) -> Pocket | Non
     if not found:
         return None
     lit = [p for p in found if lamp_beside(p, lamps)]
-    # TODO(fit, #527): most centre-line seed rows ranking was set on multi-pocket rears (#408, #446).
+    # Roster-verified physical choice rule across all 721 cars (57 multi-pocket rears,
+    # 57/57 on the real pocket; research/plates.md, #446, #527): p.seeds * PX is the
+    # usable flat centre-line floor height (real pocket median 11 rows vs 2 for false
+    # creases/valances; 2 ties broken cleanly by prior_y).
     return max(lit or found, key=lambda p: (p.seeds, -abs(p.centre[1] - prior_y)))
 
 
@@ -1231,7 +1252,11 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
     cands = []
     for top in range(height - wrows):
         cy = float(dm.y_of(top + (wrows - 1) / 2))
-        if cy - ground < 0.15 or cy - ground > 1.45 or abs(cy - prior_y) > WIDE_BAND:
+        if (
+            cy - base[1] / 2 - ground < VANILLA_PLATE_GROUND[0]
+            or cy + base[1] / 2 - ground > VANILLA_PLATE_GROUND[1]
+            or abs(cy - prior_y) > WIDE_BAND
+        ):
             continue
         for off in (-4, -2, 0, 2, 4):
             c0 = int(round(centre_col - (wcols - 1) / 2)) + off

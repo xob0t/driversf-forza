@@ -744,3 +744,48 @@ def test_rest_fallback_counts_out_of_bounds_plate_cells_as_unbacked():
         assert "unbacked" in str(error), error
     else:
         raise AssertionError("accepted a plate hanging 83% off the bottom of dm")
+
+
+def test_pocket_ray_sees_trim_art_lower_wall_and_gap():
+    # #527 (LAM_Gallardo_05): varying-texel trim (dsf_trim_art -> cls=textured, feat=0)
+    # protruding 3.4 cm below the yellow bumper recess is a real lower wall, not a flat
+    # decal to skip past.
+    floor = rear_quad(-0.35, 0.35, 0.25, 0.38, -1.94, cls=1, name="bumperRa")
+    upper_and_sides = (
+        rear_quad(-0.8, 0.8, 0.38, 0.60, -2.01, cls=1, name="bumperRa")
+        + rear_quad(-0.8, -0.35, 0.25, 0.38, -1.98, cls=1, name="bumperRa")
+        + rear_quad(0.35, 0.8, 0.25, 0.38, -1.98, cls=1, name="bumperRa")
+    )
+    lower_trim_wall = rear_quad(-0.8, 0.8, 0.12, 0.25, -1.974, cls=P.CLASS["textured"], name="body", feat=0)
+    host = P.HostPlate("rear", (0.0, 0.32, -2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(floor + upper_and_sides + lower_trim_wall, "rear", host, 0.32, 0.0, 0.9)
+    assert plate.source == "pocket" and plate.surface == "bumperRa", plate
+    assert abs(plate.centre[1] - 0.315) < 0.015, plate
+    assert abs(plate.depth - (-1.94 - P.PROUD)) < 0.005, plate
+
+    # #527 (TES_RoadsterS_11): a 4 cm recessed dsf_trim_art diffuser below the bumper
+    # pocket is a real lower gap, so the pocket is found instead of walking off the car.
+    lower_trim_gap = rear_quad(-0.8, 0.8, 0.05, 0.25, -1.90, cls=P.CLASS["textured"], name="body", feat=0)
+    plate_gap = P.plan_end(floor + upper_and_sides + lower_trim_gap, "rear", host, 0.32, 0.0, 0.9)
+    assert plate_gap.source == "pocket" and plate_gap.surface == "bumperRa", plate_gap
+    assert abs(plate_gap.centre[1] - 0.315) < 0.015, plate_gap
+
+
+def test_pocket_off_centre_derived_from_vanilla_min_width():
+    assert abs(P.POCKET_OFF_CENTRE - P.VANILLA_MIN_PLATE[0] / 2) < 1e-12
+
+
+def test_vanilla_plate_ground_rejects_low_diffuser_pocket_and_low_nose_window():
+    # #527: a low rear diffuser slot (y_gnd = 0.15 m, min-plate bottom 0.0995 m < 0.1186 m,
+    # TOY_6_Supra_05) is rejected by VANILLA_PLATE_GROUND, while a valid pocket above stays.
+    low_diffuser = rear_quad(-0.35, 0.35, 0.10, 0.20, -1.95, cls=2, name="body") + framed(
+        -0.35, 0.35, 0.10, 0.20, -2.02, outer=(-0.8, 0.8, 0.06, 0.30), name="body"
+    )
+    dm_rear = P.depth_map(low_diffuser, "rear", (-0.9, 0.9), (0.05, 1.60))
+    assert P.pockets(dm_rear, 0.0) == []
+
+    # Low front nose lip at y_gnd = 0.145 m (plate bottom 0.085 m < 0.1186 m,
+    # SHE_CobraDaytona_65) is rejected by window_search's VANILLA_PLATE_GROUND check.
+    low_nose = quad(-0.5, 0.5, 0.07, 0.22, 2.0)
+    dm_front = P.depth_map(low_nose, "front", (-0.6, 0.6), (0.05, 1.60))
+    assert P.window_search(dm_front, SIZE, 0.15, 0.0, P.FACE_DOWN) is None
