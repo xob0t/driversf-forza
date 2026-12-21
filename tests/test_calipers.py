@@ -258,7 +258,7 @@ def test_native_material_and_draws():
         mock.patch.object(calipers.fm, "texture_path", return_value=Path("nodamage_LOD0.xds")),
         mock.patch.object(calipers.fm, "AtlasCache") as atlas,
         mock.patch.object(calipers.fm, "shader_settings", return_value={"caliper": {"PaintScale": 0.25}}),
-        mock.patch.object(decals, "pack", return_value=b"packed") as pack,
+        mock.patch.object(calipers, "_pack_clamped", return_value=b"packed") as pack,
     ):
         atlas.return_value.get.return_value = (4, 4, pixels)
         calipers.plan(art, Path(), brakes)
@@ -377,10 +377,188 @@ def test_paired_build_keeps_fitting_trial_when_reference_is_larger():
 
 def test_paired_build_preserves_crowded_cabin_retry():
     calls, report, restored = _paired_build(crowded=True)
-    assert calls == [(False, True, True), (False, False, True), (False, False, "plain")]
-    assert restored == 1 and "brake_calipers" not in report
+    # After full rotors crowd out the cabin on the no-caliper baseline, stepping to
+    # plain rotors re-enables calipers and keeps them alongside the plain rotors.
+    assert calls == [
+        (False, True, True),
+        (False, False, True),
+        (False, True, "plain"),
+        (False, False, "plain"),
+    ]
+    assert restored == 2 and report["brake_calipers"] == {"LF": {}}
     assert report["brake_rotors"]["mode"] == "plain"
     assert report["chase_cabin"]["cabin"] == "chase ring"
+
+
+def test_retry_ladder_reenables_calipers_across_ordinary_steps():
+    """Stepping down interior, rotors or LODs re-enables calipers; dropping rotors keeps them off."""
+    car = SimpleNamespace(
+        name="TEST",
+        body=[SimpleNamespace(subsections=[SimpleNamespace(lod=3), SimpleNamespace(lod=4), SimpleNamespace(lod=1)])],
+    )
+    args = SimpleNamespace(
+        lods=None,
+        exterior_lod=None,
+        no_cockpit=False,
+        no_chase_cabin=False,
+        vehc_name=None,
+        share_host_uids=True,
+        textures="replace",
+        glass_links=None,
+        damage=None,
+        probe_attempts=1,
+    )
+
+    def run_scenario(fail_fn):
+        calls = []
+
+        def convert(_stream, full, _exterior, _car, _dims, opts, **kwargs):
+            interior = kwargs["interior"]
+            calls.append((opts.cockpit, opts.brake_rotors, opts.lods[4], opts.brake_calipers))
+            over_kinds = fail_fn(opts)
+            full["over"] = 0 in over_kinds
+            interior["over"] = 1 in over_kinds
+            _exterior["over"] = 2 in over_kinds
+            report = {"chase_cabin": {"cabin": "whole cockpit cabin"}, "brake_rotors": bool(opts.brake_rotors)}
+            if opts.brake_rotors is True:
+                report["brake_rotors_simplifiable"] = True
+            if opts.brake_calipers and opts.brake_rotors:
+                report["brake_calipers"] = {"LF": {}}
+            return report
+
+        def check(entry, _kind, *_args):
+            return {}, ["over"] if entry.get("over") else []
+
+        with (
+            mock.patch.object(port_car.clone_vehicle, "make_clones", side_effect=lambda *_: [{}, {}, {}]),
+            mock.patch.object(port_car.dsf_materials, "shared_macos"),
+            mock.patch.object(port_car.cockpit, "vsct_rig"),
+            mock.patch.object(port_car.forza2dsf, "convert", convert),
+            mock.patch.object(port_car, "_apply_post_convert", return_value={}),
+            mock.patch.object(port_car, "check_entry", check),
+            mock.patch.object(port_car, "child", return_value=None),
+            mock.patch.object(port_car.spool_limits, "compact_materials"),
+            mock.patch.object(calipers, "settle"),
+        ):
+            _, report = port_car.build_car(None, [], 1, 2, car, None, args, {}, {1: 1}, lambda _: None)
+        return calls, report
+
+    # 1. Converted cockpit overflows -> drops to host interior -> re-enables calipers and keeps them.
+    calls, report = run_scenario(lambda o: {1} if o.cockpit else set())
+    assert calls == [(True, True, 3, True), (True, True, 3, False), (False, True, 3, True)]
+    assert report["brake_calipers"] == {"LF": {}}
+
+    # 2. Full rotors overflow -> simplifies to plain rotors -> re-enables calipers and keeps them.
+    calls, report = run_scenario(lambda o: {0} if o.brake_rotors is True else set())
+    assert calls == [(True, True, 3, True), (True, True, 3, False), (True, "plain", 3, True)]
+    assert report["brake_calipers"] == {"LF": {}}
+
+    # 3. Full + plain rotors overflow -> drops rotors -> calipers stay off even after LOD step.
+    calls, report = run_scenario(lambda o: {0} if (o.brake_rotors or o.lods[4] == 3) else set())
+    assert calls == [
+        (True, True, 3, True),
+        (True, True, 3, False),
+        (True, "plain", 3, True),
+        (True, "plain", 3, False),
+        (True, False, 3, False),
+        (True, False, 4, False),
+    ]
+    assert "brake_calipers" not in report
+
+
+def test_clip_clamp_uv_and_add_parts():
+    # One triangle wholly inside, one wholly outside (v < 0), one straddling u = 0.
+    tris = np.array([[0, 1, 2], [0, 1, 2], [0, 1, 2]], dtype=np.int32)
+    uv = np.array(
+        [
+            [[0.2, 0.2], [0.4, 0.2], [0.2, 0.4]],
+            [[0.3, -0.8], [0.5, -0.8], [0.3, -0.6]],
+            [[-0.25, 0.25], [0.75, 0.25], [0.75, 0.75]],
+        ],
+        dtype=np.float64,
+    )
+    clamped, clip = calipers._clip_clamp_uv(tris, uv)
+    assert clip is not None
+    assert (clamped >= 0.0).all() and (clamped <= 1.0).all()
+    # In-bounds triangle untouched; wholly outside triangle clamped to v=0 without splitting.
+    np.testing.assert_allclose(clamped[0], uv[0])
+    np.testing.assert_allclose(clamped[1], [[0.3, 0.0], [0.5, 0.0], [0.3, 0.0]])
+    # Straddling triangle split along u=0 into inside (>=0) + outside (clamped to u=0): 3 tris total -> 5 total.
+    assert len(clamped) == 5
+    # Barycentric weights sum to 1 and lie in [0, 1].
+    np.testing.assert_allclose(clip.bary.sum(axis=2), 1.0)
+    assert (clip.bary >= -1e-12).all() and (clip.bary <= 1.0 + 1e-12).all()
+    # Inside sub-triangles preserve the exact interior UV gradient (u=0..0.75); outside piece clamps u=0.
+    split_u = clamped[2:, :, 0]
+    assert any(np.allclose(row, 0.0) for row in split_u)
+    assert any(np.isclose(row.max(), 0.75) and np.isclose(row.min(), 0.0) for row in split_u)
+
+    # Wholly outside submesh clamps without needing a ClippedMesh.
+    clamped_only, clip_none = calipers._clip_clamp_uv(tris[1:2], uv[1:2])
+    assert clip_none is None
+    np.testing.assert_allclose(clamped_only, [[[0.3, 0.0], [0.5, 0.0], [0.3, 0.0]]])
+
+    # Clipped add_parts interpolates positions, normals and sky via barycentric weights.
+    s = _section()
+    s.subsections[0].indices = [0, 1, 2]
+    s.subsections[0].uv_transform = (-0.5, 1.0, 0.0, 1.0) * 2  # u in [-0.5, 0.5], straddles u=0
+    mount = hubs.Hub(1, 7, 8, 20, 6)
+    brakes = calipers.Brakes({"LF": s}, {"LF": mount}, {"LF": (0.0, 0.0, 0.0)}, 0.0, None)
+    art = decals.Plan()
+    with (
+        mock.patch.object(calipers.fm, "texture_path", return_value=Path("nodamage_LOD0.xds")),
+        mock.patch.object(calipers.fm, "AtlasCache") as atlas,
+        mock.patch.object(calipers.fm, "shader_settings", return_value={}),
+        mock.patch.object(calipers, "_pack_clamped", return_value=b"packed"),
+    ):
+        atlas.return_value.get.return_value = (4, 4, bytes(64))
+        calipers.plan(art, Path(), brakes)
+    assert id(s.subsections[0]) in brakes.clips
+    brakes.skies[id(s.lod0_vertices)] = np.array([0.0, 1.0, 0.5, 0.0])
+    uid = b"material"
+    binding = SimpleNamespace(decals=art.routes, installed=SimpleNamespace(materials={decals.PREFIX + "caliper": uid}))
+    builder = Builder(b"test", layout={uid: (32, 5)})
+    lods = {0: {4: []}}
+    calipers.add_parts(builder, lods, 4, binding, brakes, exterior=False)
+    assert len(builder.indices) == len(brakes.clips[id(s.subsections[0])].tri_indices) * 3
+    # The midpoint cut vertex at u=0 lies halfway between v0=(0,0,0) and v1=(1,0,0) -> x=-0.5 in DSF, sky=0.5.
+    data = builder.buffers[32]
+    nverts = len(data) // 32
+    xyz = np.ndarray((nverts, 3), "<i2", data, 0, (32, 2)) / 4096
+    sky = np.ndarray(nverts, "<i2", data, 6, (32,)) / 4096
+    cut_mask = np.isclose(xyz[:, 0], -0.5, atol=1e-3) & np.isclose(xyz[:, 1], 0.0, atol=1e-3)
+    assert cut_mask.any() and np.allclose(sky[cut_mask], 0.5, atol=1e-3)
+
+
+def test_pack_clamped_replicates_edge_not_wrap():
+    # 64x64 image: left column (x=0) is bright red (255,0,0,200), right column (x=63) is bright blue (0,0,255,40).
+    # A triangle touching x=0 gets a 4-texel guard border x=-4..-1: CLAMP_TO_EDGE must fill it red (alpha 200),
+    # NOT wrap blue (alpha 40) from x=60..63!
+    h, w = 64, 64
+    img = np.zeros((h, w, 4), dtype=np.uint8)
+    img[:, :4] = (255, 0, 0, 200)
+    img[:, -4:] = (0, 0, 255, 40)
+    uv = np.array([[[0.0, 0.0], [0.06, 0.0], [0.0, 0.06]]], dtype=np.float64)
+    route = decals.Route("caliper", uv.copy(), np.ones(1, dtype=bool))
+    src_dxt5 = dds.encode_dxt5(img.tobytes(), w, h)
+    with mock.patch.object(decals, "_untiled", return_value=(src_dxt5, w, h, b"DXT5")):
+        blob = calipers._pack_clamped(Path("dummy.xds"), img, [route])
+    ph, pw = struct.unpack_from("<II", blob, 12)
+    assert pw < w and ph < h
+    # Decode mip-0 DXT5 blocks and verify the top-left guard block (u=0..3, v=0..3, source x=-4..-1, y=-4..-1)
+    # is clamped red with alpha ~200, not wrapped blue with alpha ~40.
+    a0, a1 = blob[128], blob[129]
+    c0, _ = struct.unpack_from("<HH", blob, 128 + 8)
+    assert a0 >= 190 and a1 >= 190
+    r0, b0 = (c0 >> 11) & 31, c0 & 31
+    assert r0 >= 28 and b0 <= 2
+    # Full-sheet fallback insets boundary UVs to [0.5/w, 1-0.5/w].
+    full_uv = np.array([[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]], dtype=np.float64)
+    full_route = decals.Route("caliper", full_uv.copy(), np.ones(1, dtype=bool))
+    with mock.patch.object(decals, "_untiled", return_value=(src_dxt5, w, h, b"DXT5")):
+        calipers._pack_clamped(Path("dummy.xds"), img, [full_route])
+    assert full_route.uv.min() >= 0.5 / w - 1e-12
+    assert full_route.uv.max() <= 1.0 - 0.5 / w + 1e-12
 
 
 def test_badge_alias():
@@ -393,7 +571,7 @@ def test_badge_alias():
         mock.patch.object(calipers.fm, "texture_path", return_value=Path("nodamage_LOD0.xds")),
         mock.patch.object(calipers.fm, "AtlasCache") as atlas,
         mock.patch.object(calipers.fm, "shader_settings", return_value={}),
-        mock.patch.object(decals, "pack", return_value=b"packed"),
+        mock.patch.object(calipers, "_pack_clamped", return_value=b"packed"),
     ):
         atlas.return_value.get.return_value = (4, 4, bytes(64))
         calipers.plan(art, Path(), brakes)
@@ -437,6 +615,45 @@ def test_restore_artwork():
     assert after["decals"]["mips_skipped"] == {calipers.FAMILY: 2}
     assert after["decals"]["bytes"]["nodamage"] == len(large)
     assert not check(new)
+
+    # Also verify syncing an under-shrunk non-caliper family down to baseline + resetting caliper_blob,
+    # and fit_texture spending only caliper mips (reverting cleanly if still over).
+    aux = b"B" * 8
+    old2 = full(texture(art, large), texture(aux, tiny))
+    art2, aux2, cal2 = texture(art, tiny), texture(aux, large), texture(part, tiny)
+    new2 = full(art2, aux2, cal2)
+    before2 = {
+        "decals": {
+            "uids": {"nodamage": art.hex(), "undercarriage.xds": aux.hex()},
+            "bytes": {"nodamage": len(large), "undercarriage.xds": len(tiny)},
+            "mips_skipped": {"undercarriage.xds": 2},
+        }
+    }
+    after2 = {
+        "decals": {
+            "uids": {"nodamage": art.hex(), "undercarriage.xds": aux.hex(), calipers.FAMILY: part.hex()},
+            "bytes": {"nodamage": len(tiny), "undercarriage.xds": len(large), calipers.FAMILY: len(tiny)},
+            "mips_skipped": {"nodamage": 1, "undercarriage.xds": 1, calipers.FAMILY: 2},
+        }
+    }
+    # With aux synced down to tiny, full-res `large` caliper fits with 0 mips skipped!
+    calipers.restore_artwork(new2, after2, old2, before2, lambda _: [], lambda _: None, caliper_blob=large)
+    assert chnk.child(art2, "DXTC").payload == large
+    assert chnk.child(aux2, "DXTC").payload == tiny
+    assert chnk.child(cal2, "DXTC").payload == large
+    assert after2["decals"]["mips_skipped"] == {"undercarriage.xds": 2}
+    # fit_texture: reverts cleanly when shrinking caliper alone cannot fix overflow.
+    assert not calipers.fit_texture(new2, after2["decals"], lambda _: ["VEHC read size exceeded"], lambda _: None)
+    assert chnk.child(cal2, "DXTC").payload == large
+    # fit_texture: succeeds when shrinking caliper alone fixes overflow.
+    assert calipers.fit_texture(
+        new2,
+        after2["decals"],
+        lambda _: ["VEHC read size exceeded"] if chnk.child(cal2, "DXTC").payload == large else [],
+        lambda _: None,
+    )
+    assert chnk.child(cal2, "DXTC").payload != large
+    assert after2["decals"]["mips_skipped"][calipers.FAMILY] >= 1
 
 
 def test_vertex_bindings():
