@@ -690,3 +690,229 @@ def test_runner_cleans_up_temp_pool_dir_only_when_created():
         assert runner.main(["--no-lint", "nonexistent_test_file_name_xyz"]) == 1
         assert Path(caller_pool).is_dir()
         assert os.environ["DSFFORZA_POOL"] == caller_pool
+
+
+# --- yielding executor (#618) -------------------------------------------------------------------
+
+_INIT_STATE: dict[str, int] = {}
+
+
+def _init_counter(tag: int) -> None:
+    _INIT_STATE["tag"] = tag
+    _INIT_STATE["calls"] = _INIT_STATE.get("calls", 0) + 1
+
+
+def _init_boom() -> None:
+    raise RuntimeError("init failed")
+
+
+def _pid_and_state(x: int, delay: float = 0.0) -> tuple[int, int, int, int]:
+    if delay:
+        time.sleep(delay)
+    return (x, os.getpid(), jobpool.held(), _INIT_STATE.get("tag", -1))
+
+
+def _add_pair(a: int, b: int) -> int:
+    return a + b
+
+
+def _raise_on_zero(x: int) -> int:
+    if x == 0:
+        raise ValueError("zero not allowed")
+    return x * 2
+
+
+def _write_cpu_hold_task(folder_str: str, owner_pid: int, trigger: bool) -> int:  # noqa: FBT001 - worker helper
+    held = jobpool.held()
+    if trigger:
+        now = time.time()
+        hold = {"pid": owner_pid, "since": now, "until": now + 600, "cpus": 999}
+        holds_dir = Path(folder_str) / "holds"
+        holds_dir.mkdir(exist_ok=True)
+        (holds_dir / "series-test-last.json").write_text(json.dumps(hold), encoding="utf-8")
+    return held
+
+
+def test_should_yield_only_when_a_hold_is_blocked():
+    """should_yield() is False when holds/ is empty or all holds pass their gates, and True
+    only when an active VM RAM hold fails vm_gate or a CPU hold puts capacity below busy slots."""
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        assert not jobpool.should_yield(folder, free=lambda: 1 * GB, procs=dict, total=4)
+        # Active RAM hold with plenty of headroom: vm_gate passes, workers stay warm.
+        ram_hold = _hold(folder, cpus=0, vmx="C:/VMs/test/test.vmx")
+        slot = jobpool.try_acquire(
+            "worker", ram=1 * GB, free=lambda: 20 * GB, procs=dict, folder=folder, total=4, vm_holds=[]
+        )
+        assert slot is not None
+        assert not jobpool.should_yield(folder, free=lambda: 20 * GB, procs=dict, total=4)
+        # Tight RAM: 11 GB avail - 1 GB growing - 7.7 GB VM - 3 GB spare = -0.7 GB < 0 -> yield!
+        assert jobpool.should_yield(folder, free=lambda: 11 * GB, procs=dict, total=4)
+        # Once the slot is freed: 11 GB - 0 - 7.7 - 3 = +0.3 GB >= 0 -> no longer blocked.
+        slot.release()
+        assert not jobpool.should_yield(folder, free=lambda: 11 * GB, procs=dict, total=4)
+        ram_hold.unlink()
+
+        # Excess CPU hold (capacity < busy) triggers yield even when RAM checks are off.
+        s1 = jobpool.try_acquire("w1", folder=folder, total=4)
+        s2 = jobpool.try_acquire("w2", folder=folder, total=4)
+        assert s1 is not None and s2 is not None
+        cpu_hold = _hold(folder, cpus=3)  # capacity = 4 - 3 = 1 < 2 busy
+        saved_ram = os.environ.get(jobpool.RAM_ENV)
+        os.environ[jobpool.RAM_ENV] = "off"
+        try:
+            assert jobpool.should_yield(folder, total=4)
+            s1.release()  # now 1 busy <= capacity 1
+            assert not jobpool.should_yield(folder, total=4)
+        finally:
+            if saved_ram is None:
+                os.environ.pop(jobpool.RAM_ENV, None)
+            else:
+                os.environ[jobpool.RAM_ENV] = saved_ram
+            s2.release()
+            cpu_hold.unlink()
+
+
+def test_executor_zero_respawns_when_no_hold_blocks():
+    """With no blocking hold, PoolExecutor keeps workers persistent (zero respawns), runs the
+    initializer once per worker, and supports multi-iterable map() with chunksize."""
+    from tests import test_jobpool as m
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        with jobpool.executor(2, "test", folder=folder, initializer=m._init_counter, initargs=(42,)) as pool:
+            rows = list(pool.map(m._pid_and_state, range(16)))
+            sums = list(pool.map(m._add_pair, range(12), range(100, 112), chunksize=4))
+        assert [r[0] for r in rows] == list(range(16))
+        assert all(r[2] == 1 and r[3] == 42 for r in rows)
+        assert len({r[1] for r in rows}) <= 2  # at most 2 worker PIDs: zero respawns
+        assert sums == [i + 100 + i for i in range(12)]
+        assert jobpool.status(folder)["busy"] == []
+
+
+def test_executor_yields_slot_and_ram_on_blocked_ram_hold_and_resumes():
+    """Real worker processes yield both their jobpool slot and OS process between items when a
+    VM RAM hold fails vm_gate, wait until the hold clears without spawning idle replacements,
+    and then resume remaining tasks on fresh workers (#618)."""
+    from tests import test_jobpool as m
+
+    from dsfforza.build import port_batch
+
+    avail = port_batch.free_ram()
+    if avail is None or avail < 5 * GB:
+        return  # host too tight to set a synthetic spare ceiling safely
+    # Pick SPARE so 2 * 1 GB workers easily fit with no hold (~4 GB headroom), while adding an
+    # off-VM RAM hold (VM_RAM = 7.7 GB) pushes headroom well below 0 (~-3.7 GB).
+    spare_gb = max(0.0, (avail - 4 * GB) / GB)
+    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        os.environ[jobpool.SPARE_ENV] = f"{spare_gb:.3f}"
+        with jobpool.executor(
+            2, "yield-test", ram=1 * GB, folder=folder, poll=0.05, initializer=m._init_counter, initargs=(7,)
+        ) as pool:
+            # Phase 1: warm up persistent workers with no hold -> 0 respawns.
+            warm = [pool.submit(m._pid_and_state, i, 0.08) for i in range(4)]
+            warm_res = [f.result(timeout=30) for f in warm]
+            deadline = time.monotonic() + 15
+            while pool._starting and time.monotonic() < deadline:
+                time.sleep(0.05)
+            pids_before = {proc.pid for proc in pool._workers.values() if proc.pid is not None}
+            assert 1 <= len(pids_before) <= 2
+            assert {r[1] for r in warm_res} <= pids_before
+            assert all(r[2] == 1 and r[3] == 7 for r in warm_res)
+            assert len(jobpool.status(folder)["busy"]) == len(pids_before)
+
+            # Phase 2: write a VM RAM hold whose vm_gate cannot pass while workers hold slots.
+            hold = _hold(folder, cpus=0, vmx="C:/nonexistent/yield_test.vmx")
+            try:
+                assert not jobpool.vm_gate(hold.name, folder)["ok"]
+
+                # Submit more items than live workers: each alive worker finishes 1 item, sees
+                # should_yield() == True, releases its slot and exits; remaining items wait!
+                f_finish = [pool.submit(m._pid_and_state, 10 + i, 0.08) for i in range(len(pids_before))]
+                f_queued = [pool.submit(m._pid_and_state, 20 + i, 0.0) for i in range(4)]
+                fin_res = [f.result(timeout=30) for f in f_finish]
+                assert {r[1] for r in fin_res} <= pids_before
+
+                # Wait until all yielded workers have exited and released every slot.
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if not jobpool.status(folder)["busy"] and not pool._workers:
+                        break
+                    time.sleep(0.05)
+                assert jobpool.status(folder)["busy"] == []
+                assert not pool._workers
+                assert all(not jobpool._alive(pid) for pid in pids_before)
+                assert all(not f.done() for f in f_queued)  # queued items stay paused behind the hold
+            finally:
+                # Phase 3: always clear the hold before __exit__ so a failure never blocks shutdown.
+                hold.unlink(missing_ok=True)
+
+            resumed = [f.result(timeout=30) for f in f_queued]
+            pids_after = {r[1] for r in resumed}
+            assert pids_after.isdisjoint(pids_before)
+            assert all(r[2] == 1 and r[3] == 7 for r in resumed)
+        assert jobpool.status(folder)["busy"] == []
+
+
+def test_executor_shuts_down_cleanly_after_last_task_under_hold():
+    """Regression for #619: when the last task triggers a hold that blocks all further grants,
+    PoolExecutor does not spawn an extra replacement worker and shuts down immediately."""
+    from tests import test_jobpool as m
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        with jobpool.executor(2, "test", folder=folder, poll=0.05) as pool:
+            res = list(pool.map(m._write_cpu_hold_task, [str(folder)] * 3, [os.getpid()] * 3, [False, False, True]))
+        assert res == [1, 1, 1]
+        assert jobpool.status(folder)["busy"] == []
+
+
+def test_executor_cancel_futures_while_paused_behind_hold():
+    """shutdown(cancel_futures=True) returns promptly even when all workers yielded and pending
+    tasks are paused behind an active hold."""
+    from tests import test_jobpool as m
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        pool = jobpool.executor(1, "test", folder=folder, poll=0.05)
+        first = pool.submit(m._write_cpu_hold_task, str(folder), os.getpid(), True)
+        pending = [pool.submit(m._pid_and_state, i) for i in range(4)]
+        assert first.result(timeout=30) == 1
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and (jobpool.status(folder)["busy"] or pool._workers):
+            time.sleep(0.05)
+        assert not pool._workers
+        pool.shutdown(wait=True, cancel_futures=True)
+        assert all(f.cancelled() for f in pending)
+        assert jobpool.status(folder)["busy"] == []
+
+
+def test_executor_propagates_task_and_initializer_errors():
+    """Task exceptions keep their type without breaking the pool; initializer failures surface
+    as BrokenProcessPool."""
+    from concurrent.futures.process import BrokenProcessPool
+
+    from tests import test_jobpool as m
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        with jobpool.executor(1, "test", folder=folder, poll=0.05) as pool:
+            bad = pool.submit(m._raise_on_zero, 0)
+            good = pool.submit(m._raise_on_zero, 5)
+            try:
+                bad.result(timeout=30)
+            except ValueError as err:
+                assert "zero not allowed" in str(err)
+            else:
+                raise AssertionError("expected ValueError")
+            assert good.result(timeout=30) == 10
+
+        with jobpool.executor(1, "test", folder=folder, poll=0.05, initializer=m._init_boom) as pool:
+            fut = pool.submit(m._raise_on_zero, 1)
+            try:
+                fut.result(timeout=30)
+            except BrokenProcessPool:
+                pass
+            else:
+                raise AssertionError("expected BrokenProcessPool")

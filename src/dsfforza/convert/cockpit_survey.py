@@ -177,9 +177,9 @@ def main(argv: list[str] | None = None) -> None:
     from dsfforza.build.port_batch import COCKPIT_SURVEY_RAM
 
     tasks = [_task(cars, key, args.work, dbs) for key in names]
-    if args.jobs > 1 and len(tasks) > 1:
+    if len(tasks) > 1:
         pool = jobpool.executor(
-            min(args.jobs, len(tasks)), "cockpit_survey", COCKPIT_SURVEY_RAM, initializer=_idle_priority
+            min(max(1, args.jobs), len(tasks)), "cockpit_survey", COCKPIT_SURVEY_RAM, initializer=_idle_priority
         )
         results = pool.map(_survey_task, tasks)
     else:

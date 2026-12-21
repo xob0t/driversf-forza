@@ -791,11 +791,15 @@ def try_acquire(
     return None
 
 
-def acquire(label: str, ram: int = 0, poll: float = POLL, log=None, **kwargs) -> Slot:
+def acquire(label: str, ram: int = 0, poll: float = POLL, log=None, *, stop=None, **kwargs) -> Slot | None:
     """A slot, waiting for one as long as it takes. `log`: told when it has to wait (and
-    again when what it waits for changes kind), and when it goes past the RAM budget."""
+    again when what it waits for changes kind), and when it goes past the RAM budget. `stop`:
+    an Event; if set while waiting, leaves the queue and returns None."""
     said = None
     while True:
+        if stop is not None and stop.is_set():
+            leave_queue()
+            return None
         why: dict = {}
         slot = try_acquire(label, ram, why=why, **kwargs)
         if slot is not None:
@@ -805,7 +809,12 @@ def acquire(label: str, ram: int = 0, poll: float = POLL, log=None, **kwargs) ->
         if log is not None and why.get("reason") != said:
             log(f"job pool: {label}: {wait_text(why)} (uv run dsff jobpool status)")
             said = why.get("reason")
-        time.sleep(poll)
+        if stop is not None:
+            if stop.wait(poll):
+                leave_queue()
+                return None
+        else:
+            time.sleep(poll)
 
 
 def lease(label: str, want: int, ram: int = 0, log=None, *, child: bool = False) -> list[Slot]:
@@ -819,6 +828,82 @@ def lease(label: str, want: int, ram: int = 0, log=None, *, child: bool = False)
             break
         out.append(slot)
     return out
+
+
+# --- yielding between items for waiting holds (#618) ------------------------------------------
+
+
+def _has_hold_files(folder: Path) -> bool:
+    """Fast check (< 0.1 ms, no lock): whether holds/ currently contains any .json file."""
+    try:
+        with os.scandir(folder / "holds") as entries:
+            return any(e.name.endswith(".json") for e in entries)
+    except OSError:
+        return False
+
+
+def should_yield(
+    folder: Path | None = None,
+    free=None,
+    procs=None,
+    total: int | None = None,
+    lock_timeout: float = 5.0,
+) -> bool:
+    """Whether a long-lived pool worker should release its slot and exit between items so a
+    waiting test run's gate can pass (#618):
+
+    - RAM hold: any active VM RAM hold (ram_holds()) cannot pass vm_gate right now
+      (budget(..., vm_holds, spare())["headroom"] < 0), while RAM checks are on;
+    - CPU hold: active CPU holds put capacity() below the number of busy slots.
+
+    Fast path: returns False immediately (no pool.lock, no process scan) when holds/ is empty.
+    """
+    folder = folder if folder is not None else root()
+    if folder is None or not _has_hold_files(folder):
+        return False
+    if not holds(folder):
+        return False
+    total = size() if total is None else total
+    with _pool_lock(folder, lock_timeout) as locked:
+        if not locked:
+            return False
+        slots = _slot_infos(folder, total)
+        if len(slots) > capacity(folder, total):
+            return True
+        if not _ram_off():
+            vm_holds = ram_holds(folder)
+            if vm_holds:
+                avail, table = _host(free, procs)
+                room = budget(slots, avail, table, vm_holds, spare())
+                if room["headroom"] is not None and room["headroom"] < 0:
+                    return True
+    return False
+
+
+def _can_grant(
+    ram: int = 0,
+    folder: Path | None = None,
+    free=None,
+    procs=None,
+    total: int | None = None,
+) -> bool:
+    """Whether a new worker could be granted a slot right now (without taking one or joining
+    the queue). Used by PoolExecutor before spawning a replacement worker while holds exist."""
+    folder = folder if folder is not None else root()
+    if folder is None:
+        return True
+    total = size() if total is None else total
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with _pool_lock(folder, timeout=5.0) as locked:
+            checked = bool(ram) and not _ram_off()
+            if checked and not locked:
+                return False
+            paths = [folder / f"slot-{i:02d}.lock" for i in range(total)]
+            _, verdict = _verdict(folder, paths, ram, checked=checked, free=free, procs=procs, vm_holds=None)
+            return verdict.get("reason") in (None, "over")
+    except OSError:
+        return True
 
 
 # --- process pools ----------------------------------------------------------------------------
@@ -844,16 +929,445 @@ def on_slot(label: str, ram: int, fn, *args):
         return fn(*args)
 
 
-def executor(jobs: int, label: str, ram: int = 0, initializer=None, initargs: tuple = (), **kwargs):
-    """A ProcessPoolExecutor of up to `jobs` processes, each holding a pool slot for its
-    life: a process waits for its slot before it takes work, and its slot goes with it.
-    Not with max_tasks_per_child (on_slot instead)."""
+def _remote_error(exc: BaseException) -> BaseException:
+    import traceback
+
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    with contextlib.suppress(Exception):
+        exc.add_note(f"Remote worker traceback:\n{tb}")
+    return exc
+
+
+def _send_result(result_queue, work_id: int, *, ok: bool, payload, yielding: bool, wid: int) -> None:
+    try:
+        result_queue.put(("result", work_id, ok, payload, yielding, wid))
+    except Exception as error:  # noqa: BLE001 - unpicklable worker result/exception
+        err = RuntimeError(f"Unpicklable worker {'result' if ok else 'exception'}: {error}")
+        result_queue.put(("result", work_id, False, err, yielding, wid))
+
+
+def _run_chunk(fn, chunk: list[tuple]) -> list:
+    return [fn(*args) for args in chunk]
+
+
+def _pool_worker(
+    wid: int,
+    label: str,
+    ram: int,
+    folder: Path | None,
+    poll: float,
+    init,
+    initargs: tuple,
+    call_queue,
+    result_queue,
+    stop_event,
+) -> None:
+    """Worker process for PoolExecutor: takes a pool slot, runs `init(*initargs)` once, then
+    handles tasks until sentinel (None) or `should_yield(folder)` returns True (releasing its
+    slot and exiting cleanly so the OS reclaims its RAM for a waiting VM RAM hold, #618)."""
+    slot = acquire(label, ram, poll=poll, folder=folder, stop=stop_event)
+    if slot is None:
+        result_queue.put(("stopped", wid))
+        return
+    try:
+        if init is not None:
+            try:
+                init(*initargs)
+            except BaseException as exc:  # noqa: BLE001 - propagated to parent as BrokenProcessPool
+                try:
+                    result_queue.put(("init_error", wid, _remote_error(exc)))
+                except Exception:  # noqa: BLE001 - unpicklable initializer exception
+                    result_queue.put(("init_error", wid, RuntimeError(f"{type(exc).__name__}: {exc}")))
+                return
+        result_queue.put(("ready", wid))
+        while True:
+            try:
+                item = call_queue.get()
+            except (EOFError, OSError):
+                break
+            if item is None:
+                break
+            work_id, fn, args, kwargs = item
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - forwarded to caller's Future
+                ok, payload = False, _remote_error(exc)
+            else:
+                ok, payload = True, res
+            del item, fn, args, kwargs
+            yielding = should_yield(folder)
+            if yielding:
+                slot.release()
+            _send_result(result_queue, work_id, ok=ok, payload=payload, yielding=yielding, wid=wid)
+            del payload
+            if yielding:
+                return
+    finally:
+        slot.release()
+
+
+class PoolExecutor:
+    """Process pool whose workers hold a jobpool slot and stay persistent when no hold blocks
+    them (zero respawn overhead), but release their slot and exit between items whenever
+    `should_yield()` is True (a waiting VM RAM hold or excess CPU hold, #618).
+
+    Replacement workers are only spawned when pending tasks remain and `_can_grant()` allows
+    them (never spawning idle workers against a blocking hold and never deadlocking on shutdown
+    after the last task, #619). Implements the `concurrent.futures.Executor` protocol
+    (`submit`, `map` with `chunksize`, `shutdown`, context manager)."""
+
+    def __init__(
+        self,
+        max_workers: int,
+        label: str,
+        ram: int = 0,
+        initializer=None,
+        initargs: tuple = (),
+        *,
+        folder: Path | None = None,
+        poll: float = POLL,
+        mp_context=None,
+    ) -> None:
+        import collections
+        import multiprocessing
+        import threading
+
+        if max_workers <= 0:
+            raise ValueError("max_workers must be greater than 0")
+        self._max_workers = max_workers
+        self._label = label
+        self._ram = ram
+        self._folder = root() if folder is None else folder
+        self._initializer = initializer
+        self._initargs = tuple(initargs)
+        self._poll = poll
+        self._ctx = multiprocessing.get_context() if mp_context is None else mp_context
+        self._call_queue = self._ctx.SimpleQueue()
+        self._result_queue = self._ctx.SimpleQueue()
+        self._stop_event = self._ctx.Event()
+        self._wake_r, self._wake_w = self._ctx.Pipe(duplex=False)
+        self._lock = threading.Lock()
+        self._wake_pending = False
+        self._next_work_id = 0
+        self._next_worker_id = 0
+        self._pending: collections.deque = collections.deque()
+        self._in_flight: dict = {}
+        self._workers: dict = {}
+        self._starting: set[int] = set()
+        self._ready_idle = 0
+        self._shutdown = False
+        self._broken: str | None = None
+        self._manager: threading.Thread | None = None
+
+    def _wake_locked(self) -> None:
+        if not self._wake_pending:
+            self._wake_pending = True
+            with contextlib.suppress(OSError, ValueError):
+                self._wake_w.send_bytes(b"x")
+
+    def _ensure_manager_locked(self) -> None:
+        if self._manager is None:
+            import threading
+
+            self._manager = threading.Thread(target=self._manage, name=f"jobpool-{self._label}", daemon=True)
+            self._manager.start()
+
+    def submit(self, fn, /, *args, **kwargs):
+        from concurrent.futures import Future
+        from concurrent.futures.process import BrokenProcessPool
+
+        with self._lock:
+            if self._broken is not None:
+                raise BrokenProcessPool(self._broken)
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            future: Future = Future()
+            work_id = self._next_work_id
+            self._next_work_id += 1
+            self._pending.append((work_id, future, fn, args, kwargs))
+            self._ensure_manager_locked()
+            self._wake_locked()
+            return future
+
+    def map(self, fn, *iterables, timeout: float | None = None, chunksize: int = 1):
+        import itertools
+
+        if chunksize < 1:
+            raise ValueError("chunksize must be >= 1.")
+        end_time = None if timeout is None else timeout + time.monotonic()
+        if chunksize == 1:
+            fs = [self.submit(fn, *args) for args in zip(*iterables)]
+
+            def _iter_single():
+                try:
+                    fs.reverse()
+                    while fs:
+                        fut = fs.pop()
+                        yield fut.result() if end_time is None else fut.result(end_time - time.monotonic())
+                finally:
+                    for fut in fs:
+                        fut.cancel()
+
+            return _iter_single()
+
+        it = zip(*iterables)
+        chunks = iter(lambda: list(itertools.islice(it, chunksize)), [])
+        fs = [self.submit(_run_chunk, fn, chunk) for chunk in chunks]
+
+        def _iter_chunks():
+            try:
+                fs.reverse()
+                while fs:
+                    fut = fs.pop()
+                    yield from fut.result() if end_time is None else fut.result(end_time - time.monotonic())
+            finally:
+                for fut in fs:
+                    fut.cancel()
+
+        return _iter_chunks()
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:  # noqa: FBT001, FBT002 - Executor API
+        with self._lock:
+            self._shutdown = True
+            if cancel_futures:
+                while self._pending:
+                    _, future, _, _, _ = self._pending.popleft()
+                    future.cancel()
+            manager = self._manager
+            if manager is not None:
+                self._wake_locked()
+        if manager is None:
+            self._close_pipes()
+        elif wait:
+            manager.join()
+
+    def __enter__(self) -> PoolExecutor:
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.shutdown(wait=True)
+        return False
+
+    def _close_pipes(self) -> None:
+        for obj in (self._wake_r, self._wake_w, self._call_queue, self._result_queue):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                obj.close()
+
+    def _dispatch(self) -> None:
+        while True:
+            with self._lock:
+                if self._broken is not None or self._ready_idle <= 0 or not self._pending:
+                    return
+                work_id, future, fn, args, kwargs = self._pending.popleft()
+                if not future.set_running_or_notify_cancel():
+                    continue
+                self._in_flight[work_id] = future
+                self._ready_idle -= 1
+            try:
+                self._call_queue.put((work_id, fn, args, kwargs))
+            except Exception as exc:  # noqa: BLE001 - unpicklable call arguments
+                with self._lock:
+                    self._in_flight.pop(work_id, None)
+                    self._ready_idle += 1
+                future.set_exception(exc)
+
+    def _spawn_one(self) -> None:
+        wid = self._next_worker_id
+        self._next_worker_id += 1
+        proc = self._ctx.Process(
+            target=_pool_worker,
+            args=(
+                wid,
+                self._label,
+                self._ram,
+                self._folder,
+                self._poll,
+                self._initializer,
+                self._initargs,
+                self._call_queue,
+                self._result_queue,
+                self._stop_event,
+            ),
+        )
+        proc.start()
+        self._workers[wid] = proc
+        self._starting.add(wid)
+
+    def _maybe_spawn(self) -> bool:
+        """Spawn workers up to `max_workers` for pending items. Returns True when spawning is
+        paused behind an active hold and the manager loop should poll again after `self._poll`."""
+        with self._lock:
+            if self._broken is not None:
+                return False
+            if self._shutdown and not self._pending:
+                if self._starting:
+                    self._stop_event.set()
+                return False
+            need = len(self._pending) - self._ready_idle - len(self._starting)
+            room = self._max_workers - len(self._workers)
+            want = min(need, room)
+        if want <= 0:
+            return False
+        if self._folder is not None and _has_hold_files(self._folder):
+            if self._starting:
+                return False
+            if not _can_grant(self._ram, folder=self._folder):
+                return True
+            self._spawn_one()
+            return False
+        for _ in range(want):
+            self._spawn_one()
+        return False
+
+    def _should_finish(self) -> bool:
+        with self._lock:
+            return self._broken is not None or (self._shutdown and not self._pending and not self._in_flight)
+
+    def _handle_message(self, msg: tuple) -> None:
+        from concurrent.futures.process import BrokenProcessPool
+
+        kind = msg[0]
+        if kind == "ready":
+            wid = msg[1]
+            self._starting.discard(wid)
+            with self._lock:
+                self._ready_idle += 1
+        elif kind == "stopped":
+            wid = msg[1]
+            self._starting.discard(wid)
+            proc = self._workers.get(wid)
+            if proc is not None:
+                proc.join()
+                with contextlib.suppress(ValueError):
+                    proc.close()
+            self._workers.pop(wid, None)
+        elif kind == "init_error":
+            wid, exc = msg[1], msg[2]
+            self._starting.discard(wid)
+            proc = self._workers.get(wid)
+            if proc is not None:
+                proc.join()
+                with contextlib.suppress(ValueError):
+                    proc.close()
+            self._workers.pop(wid, None)
+            self._fail_all(BrokenProcessPool(f"A process in the process pool failed to initialize: {exc}"))
+        elif kind == "result":
+            _, work_id, ok, payload, yielding, wid = msg
+            with self._lock:
+                future = self._in_flight.pop(work_id, None)
+                if not yielding:
+                    self._ready_idle += 1
+            if future is not None and not future.done():
+                if ok:
+                    future.set_result(payload)
+                else:
+                    future.set_exception(payload)
+            if yielding:
+                proc = self._workers.get(wid)
+                if proc is not None:
+                    proc.join()
+                    with contextlib.suppress(ValueError):
+                        proc.close()
+                self._workers.pop(wid, None)
+
+    def _reap_dead(self) -> None:
+        from concurrent.futures.process import BrokenProcessPool
+
+        dead = [wid for wid, proc in self._workers.items() if not proc.is_alive()]
+        if not dead:
+            return
+        for wid in dead:
+            self._starting.discard(wid)
+            proc = self._workers.pop(wid)
+            proc.join()
+        self._fail_all(
+            BrokenProcessPool("A process in the process pool was terminated abruptly while the future was running.")
+        )
+
+    def _fail_all(self, error: BaseException) -> None:
+        with self._lock:
+            if self._broken is None:
+                self._broken = str(error)
+            pending = list(self._pending)
+            self._pending.clear()
+            in_flight = list(self._in_flight.values())
+            self._in_flight.clear()
+        for _, future, _, _, _ in pending:
+            if not future.done():
+                future.set_exception(error)
+        for future in in_flight:
+            if not future.done():
+                future.set_exception(error)
+
+    def _cleanup(self) -> None:
+        self._stop_event.set()
+        for _ in range(len(self._workers)):
+            with contextlib.suppress(OSError, ValueError):
+                self._call_queue.put(None)
+        for proc in list(self._workers.values()):
+            proc.join(timeout=10.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5.0)
+        self._workers.clear()
+        self._starting.clear()
+        self._close_pipes()
+
+    def _manage(self) -> None:
+        import multiprocessing.connection as mp_conn
+
+        try:
+            while True:
+                self._dispatch()
+                wait_for_hold = self._maybe_spawn()
+                if self._should_finish():
+                    return
+                readers = [self._result_queue._reader, self._wake_r]
+                sentinels = [proc.sentinel for proc in self._workers.values()]
+                ready = mp_conn.wait(readers + sentinels, timeout=self._poll if wait_for_hold else None)
+                if self._wake_r in ready:
+                    with self._lock:
+                        with contextlib.suppress(OSError, EOFError):
+                            self._wake_r.recv_bytes()
+                        self._wake_pending = False
+                if self._result_queue._reader in ready:
+                    self._handle_message(self._result_queue.get())
+                while not self._result_queue.empty():
+                    self._handle_message(self._result_queue.get())
+                self._reap_dead()
+        finally:
+            self._cleanup()
+
+
+def executor(
+    jobs: int,
+    label: str,
+    ram: int = 0,
+    initializer=None,
+    initargs: tuple = (),
+    *,
+    folder: Path | None = None,
+    poll: float = POLL,
+    mp_context=None,
+    **kwargs,
+) -> PoolExecutor:
+    """A process pool of up to `jobs` processes, each holding a pool slot while active:
+    processes stay persistent with zero respawn overhead when no hold blocks them, and
+    release their slot and exit between items when `should_yield()` is True (a waiting VM
+    RAM hold or excess CPU hold, #618). Not with max_tasks_per_child (on_slot instead)."""
     if kwargs.get("max_tasks_per_child"):
         raise ValueError("jobpool.executor: a slot per process; with max_tasks_per_child use on_slot")
-    from concurrent.futures import ProcessPoolExecutor
-
-    return ProcessPoolExecutor(
-        max_workers=jobs, initializer=_start_process, initargs=(label, ram, initializer, initargs), **kwargs
+    if kwargs:
+        raise TypeError(f"jobpool.executor: unexpected keyword argument(s): {', '.join(sorted(kwargs))}")
+    return PoolExecutor(
+        jobs,
+        label,
+        ram,
+        initializer=initializer,
+        initargs=initargs,
+        folder=folder,
+        poll=poll,
+        mp_context=mp_context,
     )
 
 

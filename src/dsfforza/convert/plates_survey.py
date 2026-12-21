@@ -405,15 +405,21 @@ def main(argv: list[str] | None = None) -> None:
     jobs = [(m, f, h, versions, args.work / "cache") for m, f, h in cars if m not in done]
     print(f"{len(jobs)} cars, versions {', '.join(n for n, _ in versions)}", flush=True)
     out.parent.mkdir(parents=True, exist_ok=True)
+    from concurrent.futures import as_completed
+
     from dsfforza.build import jobpool
     from dsfforza.build.port_batch import PLATES_SURVEY_RAM
 
-    # Each process on a slot of the machine's job pool (src/dsfforza/build/jobpool.py).
+    # Each process on a slot of the machine's job pool (src/dsfforza/build/jobpool.py);
+    # yields between cars if a test VM's RAM hold waits (#618).
+    workers = max(1, min(args.jobs, len(jobs) or 1))
     with (
         out.open("a" if args.resume else "w", encoding="utf-8") as f,
-        jobpool.mp_pool(args.jobs, "plates_survey", PLATES_SURVEY_RAM) as pool,
+        jobpool.executor(workers, "plates_survey", PLATES_SURVEY_RAM, initializer=idle) as pool,
     ):
-        for n, row in enumerate(pool.imap_unordered(survey_one, jobs), 1):
+        futures = [pool.submit(survey_one, job) for job in jobs]
+        for n, fut in enumerate(as_completed(futures), 1):
+            row = fut.result()
             f.write(json.dumps(row) + "\n")
             f.flush()
             if "error" in row or n % 25 == 0:

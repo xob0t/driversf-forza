@@ -1188,9 +1188,10 @@ def rescore(run_dir: Path, jobs: int = 1) -> list[dict]:
     else:
         from dsfforza.build import jobpool
 
-        with jobpool.executor(jobs, "render_compare rescore", port_batch.RESCORE_RAM) as pool:
-            parts = pool.map(_rescore_worker, [(paths[i::jobs], stamp) for i in range(jobs)])
-            results = [r for part in parts for r in part]
+        with jobpool.executor(
+            jobs, "render_compare rescore", port_batch.RESCORE_RAM, initializer=idle_priority
+        ) as pool:
+            results = list(pool.map(_rescore_car, paths, [stamp] * len(paths)))
     roster_path = run_dir / "roster.json"
     summary = json.loads(roster_path.read_text(encoding="utf-8")) if roster_path.exists() else {"cars": len(results)}
     summary["ranking"] = sorted(results, key=lambda r: -(r.get("score") or 0))
@@ -1247,7 +1248,6 @@ def run(
 
 def _run(build, out, cars, jobs, views, size, entries, keep) -> list[dict]:
     jobs = max(1, min(jobs, len(cars) or 1))
-    chunks = [cars[i::jobs] for i in range(jobs)]
     t0 = time.time()
     if jobs == 1:
         results = _worker((cars, str(out), views, size, entries, keep))
@@ -1255,10 +1255,10 @@ def _run(build, out, cars, jobs, views, size, entries, keep) -> list[dict]:
         from dsfforza.build import jobpool
 
         os.environ.setdefault("OMP_NUM_THREADS", "1")
-        with jobpool.executor(jobs, "render_compare", port_batch.COMPARE_RAM) as pool:
+        with jobpool.executor(jobs, "render_compare", port_batch.COMPARE_RAM, initializer=idle_priority) as pool:
             results = [
                 r
-                for part in pool.map(_worker, [(c, str(out), views, size, entries, keep) for c in chunks])
+                for part in pool.map(_worker, [([car], str(out), views, size, entries, keep) for car in cars])
                 for r in part
             ]
     # Every car --out has (a --resume run's earlier ones too).
