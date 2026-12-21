@@ -1157,10 +1157,23 @@ class Manager:
                 self.state["ids"][key] = old_id
 
     @staticmethod
-    def _cleanup_pending_backups(pending: list[tuple]) -> None:
-        for item in pending:
-            if item[0] == "install" or (item[0] == "remove" and item[3] is not None):
-                shutil.rmtree(item[3], ignore_errors=True)
+    def _rmtree_many(paths: list[Path], *, ignore_errors: bool = True) -> None:
+        if not paths:
+            return
+        if len(paths) >= 4:
+            from concurrent.futures import ThreadPoolExecutor
+
+            workers = min(8, os.cpu_count() or 8, len(paths))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(lambda p: shutil.rmtree(p, ignore_errors=ignore_errors), paths))
+        else:
+            for p in paths:
+                shutil.rmtree(p, ignore_errors=ignore_errors)
+
+    @classmethod
+    def _cleanup_pending_backups(cls, pending: list[tuple]) -> None:
+        dirs = [item[3] for item in pending if item[0] == "install" or (item[0] == "remove" and item[3] is not None)]
+        cls._rmtree_many(dirs, ignore_errors=True)
 
     def _flush_batch_state(self) -> list[tuple[int, str]]:
         """Durably write manager.json/cars.txt/packages.lua for all pending batch commits,
@@ -1332,12 +1345,14 @@ class Manager:
         `force` allows downgrading over a newer installed version; it never bypasses plugin,
         case-folded key, model-ID or resource/part UID clash refusals.
         """
-        manifest, car_sp, images = dsfcar.read(package)
+        manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(package)
         return self._install_loaded(
             manifest,
             car_sp,
             images,
             force=force,
+            uids=uids,
+            sound_ids=sound_ids,
             car_sha256=manifest["car"]["sha256"],
         )
 
@@ -1351,6 +1366,7 @@ class Manager:
         uids: frozenset[bytes] | None = None,
         sound_ids: frozenset[int] | None = None,
         car_sha256: str | None = None,
+        pre_staged: Path | None = None,
     ) -> str:
         """Install an already-validated `(manifest, car_sp, images)` package."""
         key = manifest["key"]
@@ -1390,6 +1406,7 @@ class Manager:
                 sound_ids=car_sounds,
                 car_sha256=car_sha256,
                 new_key=new_key,
+                pre_staged=pre_staged,
             )
         except BaseException:
             if new_key:
@@ -1421,12 +1438,13 @@ class Manager:
         sound_ids: frozenset[int] | None = None,
         car_sha256: str | None = None,
         new_key: bool = False,
+        pre_staged: Path | None = None,
     ) -> None:
         """Stage the car's folder next to the installed one (<key>.new), then swap it in and
         save the state (or defer durably inside `batch()` with a unique rollback backup until
         the batch commits); on any failure the installed folder and state are put back."""
         folder = self.cars_dir / key
-        staged = folder.with_name(key + ".new")
+        staged = pre_staged if pre_staged is not None else folder.with_name(key + ".new")
         legacy_backup = folder.with_name(key + ".old")
         if legacy_backup.exists() and not folder.exists():
             legacy_backup.replace(folder)  # an earlier swap stopped half-way: the backup is the installed car
@@ -1437,12 +1455,13 @@ class Manager:
         else:
             backup = legacy_backup
         shutil.rmtree(backup, ignore_errors=True)
-        shutil.rmtree(staged, ignore_errors=True)
-        staged.mkdir(parents=True)
         old_copy = dict(old) if old is not None else None
         id_snap = self._snapshot_id_caches(key)
         try:
-            self._stage(staged, manifest, car_sp, images)
+            if pre_staged is None:
+                shutil.rmtree(staged, ignore_errors=True)
+                staged.mkdir(parents=True)
+                self._stage(staged, manifest, car_sp, images)
             entry["sha256"] = dsfcar.sha256(car_sp) if car_sha256 is None else car_sha256
             car_uids = sp_uids(car_sp) if uids is None else uids
             car_sounds = sp_sound_ids(car_sp) if sound_ids is None else sound_ids
@@ -1583,8 +1602,7 @@ class Manager:
             self.save()  # the cars still in place stay installed and listed
             raise
         finally:
-            for gone in filter(None, set_aside):
-                shutil.rmtree(gone)
+            self._rmtree_many([g for g in set_aside if g is not None], ignore_errors=False)
         (self.cars_dir / LIST).unlink(missing_ok=True)
         (self.game / LUA).unlink(missing_ok=True)
         from dsfforza.build import traffic

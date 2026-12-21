@@ -654,3 +654,260 @@ DSFF_API int32_t dsff_encode_vertices(
     }
     return 0;
 }
+
+// Exact bit-for-bit replacement for convert/paint.py:_solve.
+// t_lin: (3,) float64; black: (3,) float64; lut: (lut_n, lut_n, lut_n, 3) float64; out_a: (3,) float64.
+DSFF_API int32_t dsff_paint_solve(
+    const double* t_lin_in,
+    double light,
+    double la,
+    int32_t iters,
+    const double* black,
+    const double* lut,
+    int32_t lut_n,
+    double* out_a
+) {
+    if (!t_lin_in || !black || !lut || !out_a || lut_n < 2 || iters < 0) return -2;
+
+    double neutral = t_lin_in[0];
+    if (t_lin_in[1] < neutral) neutral = t_lin_in[1];
+    if (t_lin_in[2] < neutral) neutral = t_lin_in[2];
+
+    const double denom = light > 1e-3 ? light : 1e-3;
+    double tl[3], a[3];
+    for (int c = 0; c < 3; ++c) {
+        const double nb = neutral > black[c] ? neutral : black[c];
+        tl[c] = (t_lin_in[c] - neutral) + nb;
+        double v = (tl[c] - black[c]) / denom;
+        if (v < 1e-4) v = 1e-4;
+        else if (v > 1.0) v = 1.0;
+        a[c] = v;
+    }
+
+    // exposure(la): TONEMAP_OFFSET=2.0, MIDDLE_GREY=1.5, LUMINANCE_W=0.3, WHITE=5.0
+    double clamp_la = 1.5 - 0.3 / (2.0 * la);
+    if (clamp_la < 0.0) clamp_la = 0.0;
+    else if (clamp_la > 1.0) clamp_la = 1.0;
+    const double e = 2.0 + (1.5 - 2.0) * clamp_la;
+    const double inv_w2 = 1.0 / 25.0;
+    const double nm1 = static_cast<double>(lut_n - 1);
+    const int32_t max_i = lut_n - 2;
+    const int64_t s1 = static_cast<int64_t>(lut_n) * 3;
+    const int64_t s0 = static_cast<int64_t>(lut_n) * s1;
+    const double inv_24 = 1.0 / 2.4;
+
+    for (int32_t it = 0; it < iters; ++it) {
+        const double h0 = light * a[0];
+        const double h1 = light * a[1];
+        const double h2 = light * a[2];
+        // tonemap(hdr, e)
+        const double lum = h0 * 0.2125 + h1 * 0.7154 + h2 * 0.0721;
+        const double el = e * lum;
+        const double tf = e * (1.0 + el * inv_w2) / (1.0 + el);
+        double x0 = h0 * tf;
+        double x1 = h1 * tf;
+        double x2 = h2 * tf;
+        if (x0 < 0.0) x0 = 0.0; else if (x0 > 1.0) x0 = 1.0;
+        if (x1 < 0.0) x1 = 0.0; else if (x1 > 1.0) x1 = 1.0;
+        if (x2 < 0.0) x2 = 0.0; else if (x2 > 1.0) x2 = 1.0;
+        x0 *= nm1;
+        x1 *= nm1;
+        x2 *= nm1;
+        int32_t i0 = static_cast<int32_t>(x0); if (i0 > max_i) i0 = max_i;
+        int32_t i1 = static_cast<int32_t>(x1); if (i1 > max_i) i1 = max_i;
+        int32_t i2 = static_cast<int32_t>(x2); if (i2 > max_i) i2 = max_i;
+        const double f0 = x0 - static_cast<double>(i0);
+        const double f1 = x1 - static_cast<double>(i1);
+        const double f2 = x2 - static_cast<double>(i2);
+        const double g0 = 1.0 - f0;
+        const double g1 = 1.0 - f1;
+        const double g2 = 1.0 - f2;
+        const double w000 = g0 * g1 * g2;
+        const double w001 = g0 * g1 * f2;
+        const double w010 = g0 * f1 * g2;
+        const double w011 = g0 * f1 * f2;
+        const double w100 = f0 * g1 * g2;
+        const double w101 = f0 * g1 * f2;
+        const double w110 = f0 * f1 * g2;
+        const double w111 = f0 * f1 * f2;
+        const double* base = lut + static_cast<int64_t>(i0) * s0 + static_cast<int64_t>(i1) * s1 + static_cast<int64_t>(i2) * 3;
+        const double* p000 = base;
+        const double* p001 = base + 3;
+        const double* p010 = base + s1;
+        const double* p011 = base + s1 + 3;
+        const double* p100 = base + s0;
+        const double* p101 = base + s0 + 3;
+        const double* p110 = base + s0 + s1;
+        const double* p111 = base + s0 + s1 + 3;
+
+        for (int c = 0; c < 3; ++c) {
+            double g = ((((((w000 * p000[c] + w001 * p001[c]) + w010 * p010[c]) + w011 * p011[c]) +
+                           w100 * p100[c]) + w101 * p101[c]) + w110 * p110[c]) + w111 * p111[c];
+            if (g < 0.0) g = 0.0;
+            else if (g > 1.0) g = 1.0;
+            const double s = (g <= 0.0031308) ? (12.92 * g) : (1.055 * std::pow(g, inv_24) - 0.055);
+            const double s_lin = (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+            double na = a[c] * std::pow((tl[c] + 1e-4) / (s_lin + 1e-4), 0.7);
+            if (na < 1e-4) na = 1e-4;
+            else if (na > 1.0) na = 1.0;
+            a[c] = na;
+        }
+    }
+    out_a[0] = a[0];
+    out_a[1] = a[1];
+    out_a[2] = a[2];
+    return 0;
+}
+
+namespace {
+
+inline void gr2_sample_curve(
+    const double* knots,
+    int32_t nk,
+    const double* ctrl,
+    int32_t dim,
+    double time,
+    double* out
+) {
+    if (nk <= 1 || time <= knots[0]) {
+        std::memcpy(out, ctrl, static_cast<size_t>(dim) * sizeof(double));
+        return;
+    }
+    if (time >= knots[nk - 1]) {
+        std::memcpy(out, ctrl + static_cast<int64_t>(nk - 1) * dim, static_cast<size_t>(dim) * sizeof(double));
+        return;
+    }
+    const int32_t i = static_cast<int32_t>(std::upper_bound(knots, knots + nk, time) - knots);
+    const double left = knots[i - 1];
+    const double right = knots[i];
+    const double prev = (i >= 2) ? knots[i - 2] : knots[0];
+    const double following = (i + 1 < nk) ? knots[i + 1] : knots[nk - 1];
+    const double* a = (i >= 2) ? (ctrl + static_cast<int64_t>(i - 2) * dim) : ctrl;
+    const double* b = ctrl + static_cast<int64_t>(i - 1) * dim;
+    const double* c = ctrl + static_cast<int64_t>(i) * dim;
+    const double u = (time - left) / (right - left);
+    const double w1 = (time - prev) / (right - prev);
+    const double w2 = (time - left) / (following - left);
+    for (int32_t d = 0; d < dim; ++d) {
+        const double f1 = a[d] + (b[d] - a[d]) * w1;
+        const double f2 = b[d] + (c[d] - b[d]) * w2;
+        out[d] = f1 + (f2 - f1) * u;
+    }
+}
+
+inline void gr2_mat4_mul(const double* a, const double* b, double* out) {
+    for (int r = 0; r < 4; ++r) {
+        const double a0 = a[r * 4 + 0];
+        const double a1 = a[r * 4 + 1];
+        const double a2 = a[r * 4 + 2];
+        const double a3 = a[r * 4 + 3];
+        for (int c = 0; c < 4; ++c) {
+            out[r * 4 + c] =
+                ((a0 * b[0 * 4 + c] + a1 * b[1 * 4 + c]) + a2 * b[2 * 4 + c]) + a3 * b[3 * 4 + c];
+        }
+    }
+}
+
+}  // namespace
+
+// Exact replacement for formats/forza_gr2.py:Model.deltas(tracks, time).
+// Computes all n_mesh 4x4 deformation matrices (basis @ world[idx] @ iw_inv[m]) in one C++ call.
+DSFF_API int32_t dsff_gr2_deltas(
+    int32_t n_bones,
+    const int32_t* parents,
+    const uint8_t* is_const,
+    const double* const_mats,
+    const int32_t* knot_offs,
+    const int32_t* ctrl_offs,
+    const double* knots,
+    const double* controls,
+    const double* basis,
+    const double* basis_inv,
+    int32_t n_mesh,
+    const int32_t* mesh_bone_idx,
+    const double* inverse_world,
+    double time,
+    double* out
+) {
+    if (n_bones < 0 || n_mesh < 0 || !basis || !basis_inv) return -2;
+    if (n_mesh == 0) return 0;
+    if (n_bones == 0 || !parents || !is_const || !const_mats || !knot_offs || !ctrl_offs || !mesh_bone_idx ||
+        !inverse_world || !out) {
+        return -2;
+    }
+
+    double world_stk[128 * 16];
+    double* world = (n_bones <= 128)
+        ? world_stk
+        : static_cast<double*>(std::malloc(static_cast<size_t>(n_bones) * 16u * sizeof(double)));
+    if (!world) return -1;
+
+    for (int32_t b = 0; b < n_bones; ++b) {
+        double local[16];
+        if (is_const[b]) {
+            std::memcpy(local, const_mats + static_cast<int64_t>(b) * 16, 16u * sizeof(double));
+        } else {
+            double pos[3], ori[4], scl[9];
+            const int32_t c_pos = b * 3 + 0;
+            const int32_t c_ori = b * 3 + 1;
+            const int32_t c_scl = b * 3 + 2;
+            gr2_sample_curve(
+                knots + knot_offs[c_pos], knot_offs[c_pos + 1] - knot_offs[c_pos], controls + ctrl_offs[c_pos], 3, time, pos
+            );
+            gr2_sample_curve(
+                knots + knot_offs[c_ori], knot_offs[c_ori + 1] - knot_offs[c_ori], controls + ctrl_offs[c_ori], 4, time, ori
+            );
+            gr2_sample_curve(
+                knots + knot_offs[c_scl], knot_offs[c_scl + 1] - knot_offs[c_scl], controls + ctrl_offs[c_scl], 9, time, scl
+            );
+            const double n_ori = std::sqrt((ori[0] * ori[0] + ori[1] * ori[1]) + (ori[2] * ori[2] + ori[3] * ori[3]));
+            const double x = ori[0] / n_ori, y = ori[1] / n_ori, z = ori[2] / n_ori, w = ori[3] / n_ori;
+            const double xx = x * x, yy = y * y, zz = z * z;
+            const double xy = x * y, xz = x * z, yz = y * z;
+            const double xw = x * w, yw = y * w, zw = z * w;
+            const double r00 = 1.0 - 2.0 * (yy + zz), r01 = 2.0 * (xy - zw), r02 = 2.0 * (xz + yw);
+            const double r10 = 2.0 * (xy + zw), r11 = 1.0 - 2.0 * (xx + zz), r12 = 2.0 * (yz - xw);
+            const double r20 = 2.0 * (xz - yw), r21 = 2.0 * (yz + xw), r22 = 1.0 - 2.0 * (xx + yy);
+            local[0] = r00 * scl[0] + r01 * scl[1] + r02 * scl[2];
+            local[1] = r00 * scl[3] + r01 * scl[4] + r02 * scl[5];
+            local[2] = r00 * scl[6] + r01 * scl[7] + r02 * scl[8];
+            local[3] = pos[0];
+            local[4] = r10 * scl[0] + r11 * scl[1] + r12 * scl[2];
+            local[5] = r10 * scl[3] + r11 * scl[4] + r12 * scl[5];
+            local[6] = r10 * scl[6] + r11 * scl[7] + r12 * scl[8];
+            local[7] = pos[1];
+            local[8] = r20 * scl[0] + r21 * scl[1] + r22 * scl[2];
+            local[9] = r20 * scl[3] + r21 * scl[4] + r22 * scl[5];
+            local[10] = r20 * scl[6] + r21 * scl[7] + r22 * scl[8];
+            local[11] = pos[2];
+            local[12] = 0.0;
+            local[13] = 0.0;
+            local[14] = 0.0;
+            local[15] = 1.0;
+        }
+        const int32_t par = parents[b];
+        if (par == -1) {
+            std::memcpy(world + static_cast<int64_t>(b) * 16, local, 16u * sizeof(double));
+        } else if (par >= 0 && par < b) {
+            gr2_mat4_mul(world + static_cast<int64_t>(par) * 16, local, world + static_cast<int64_t>(b) * 16);
+        } else {
+            if (world != world_stk) std::free(world);
+            return -2;
+        }
+    }
+
+    for (int32_t m = 0; m < n_mesh; ++m) {
+        const int32_t bi = mesh_bone_idx[m];
+        if (bi < 0 || bi >= n_bones) {
+            if (world != world_stk) std::free(world);
+            return -2;
+        }
+        double tmp1[16], tmp2[16];
+        gr2_mat4_mul(basis, world + static_cast<int64_t>(bi) * 16, tmp1);
+        gr2_mat4_mul(tmp1, inverse_world + static_cast<int64_t>(m) * 16, tmp2);
+        gr2_mat4_mul(tmp2, basis_inv, out + static_cast<int64_t>(m) * 16);
+    }
+
+    if (world != world_stk) std::free(world);
+    return 0;
+}

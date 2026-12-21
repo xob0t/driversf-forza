@@ -2005,6 +2005,7 @@ async function startBuild() {
   let poolAcquired = false;
   let pendingInitPromises = [];
   let anyDamageHostSynced = false;
+  let damageHostGen = 0;
 
   // Pause background thumbnail decoding while Pyodide workers use CPU cores.
   thumbQueue.pause();
@@ -2142,9 +2143,10 @@ async function startBuild() {
     // Step C: Fan out queue across workers with overlapped parallel disk writes in writable mode.
     const writable = Boolean(state.gameSource.writable);
     const writePipeline = writable
-      ? new AsyncWritePipeline({ concurrency: 2, maxPending: Math.max(2, poolSize) })
+      ? new AsyncWritePipeline({ concurrency: 4, maxPending: Math.max(4, poolSize * 2) })
       : null;
-    const queue = [...selectedCars];
+    // Group mixed-game queues stably by game so per-worker string/gamedb/trim caches stay hot.
+    const queue = [...selectedCars].sort((a, b) => String(a.game || "").localeCompare(String(b.game || "")));
     conversionStart = Date.now();
     const updateProgress = () => {
       dom.buildProgress.value = doneCount;
@@ -2183,8 +2185,11 @@ async function startBuild() {
 
         let res;
         try {
-          res = await worker.call("buildCar", { job });
-          if (res?.damage_host_synced > 0) anyDamageHostSynced = true;
+          res = await worker.call("buildCar", { job, damageHostGen });
+          if (res?.damage_host_synced > 0) {
+            anyDamageHostSynced = true;
+            damageHostGen++;
+          }
         } catch (err) {
           if (slotIdx > 0 && worker.crashed) buildWorkerPool.evict(worker);
           res = {

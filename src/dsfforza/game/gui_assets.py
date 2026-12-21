@@ -1242,10 +1242,44 @@ def _emblem_grid_hash(bmin: np.ndarray, bmax: np.ndarray, gap: float) -> dict[tu
     return grid
 
 
+def _cells_touch_3d(lst: list[int], nb: list[int], bmin_l: list, bmax_l: list, gap: float) -> bool:
+    for a in lst:
+        alo0, alo1, alo2 = bmin_l[a]
+        ahi0, ahi1, ahi2 = bmax_l[a]
+        ahi0 += gap
+        ahi1 += gap
+        ahi2 += gap
+        for b in nb:
+            blo0, blo1, blo2 = bmin_l[b]
+            bhi0, bhi1, bhi2 = bmax_l[b]
+            if (
+                alo0 <= bhi0 + gap
+                and alo1 <= bhi1 + gap
+                and alo2 <= bhi2 + gap
+                and blo0 <= ahi0
+                and blo1 <= ahi1
+                and blo2 <= ahi2
+            ):
+                return True
+    return False
+
+
 def _cluster_triangles_3d(tri_p: np.ndarray, gap: float = EMBLEM_CLUSTER_GAP_M) -> list[list[int]]:
     """Group triangles whose 3D bounding boxes are within `gap` metres via spatial grid union-find."""
+    from dsfforza import _accel
+
     n_t = len(tri_p)
+    if n_t == 0:
+        return []
+    fast = _accel.emblem_cluster_3d(tri_p, gap)
+    if fast is not None:
+        groups: dict[int, list[int]] = {}
+        for i, r in enumerate(fast.tolist()):
+            groups.setdefault(r, []).append(i)
+        return list(groups.values())
+
     bmin, bmax = tri_p.min(axis=1), tri_p.max(axis=1)
+    bmin_l, bmax_l = bmin.tolist(), bmax.tolist()
     parent = list(range(n_t))
 
     def find(a: int) -> int:
@@ -1261,18 +1295,17 @@ def _cluster_triangles_3d(tri_p: np.ndarray, gap: float = EMBLEM_CLUSTER_GAP_M) 
 
     grid = _emblem_grid_hash(bmin, bmax, gap)
     offsets = [(dx, dy, dz) for dx in (0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) > (0, 0, 0)]
-    for (cx, cy, cz), lst in grid.items():
+    for lst in grid.values():
+        first = lst[0]
         for other in lst[1:]:
-            union(lst[0], other)
+            union(first, other)
+    for (cx, cy, cz), lst in grid.items():
+        a0 = lst[0]
         for dx, dy, dz in offsets:
             nb = grid.get((cx + dx, cy + dy, cz + dz))
-            if nb is None:
-                continue
-            for a in lst:
-                for b in nb:
-                    if np.all(bmin[a] <= bmax[b] + gap) and np.all(bmin[b] <= bmax[a] + gap):
-                        union(a, b)
-    groups: dict[int, list[int]] = {}
+            if nb is not None and find(a0) != find(nb[0]) and _cells_touch_3d(lst, nb, bmin_l, bmax_l, gap):
+                union(a0, nb[0])
+    groups = {}
     for i in range(n_t):
         groups.setdefault(find(i), []).append(i)
     return list(groups.values())
@@ -1291,6 +1324,15 @@ def _rasterize_emblem_cluster(
     img_h: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Orthographically rasterize front-facing badge triangles with z-buffer and alpha-weighted RGB."""
+    from dsfforza import _accel
+
+    is_chrome = np.fromiter((m[1] == "badge_chrome" for m in f_meta), dtype=np.uint8, count=len(f_meta))
+    fast = _accel.emblem_rasterize(
+        px_x, px_y, z2, f_uv, f_cn, is_chrome, normal, tex_rgba, img_w, img_h, EMBLEM_ALPHA_CUT
+    )
+    if fast is not None:
+        return fast
+
     th, tw = tex_rgba.shape[:2]
     out = np.zeros((img_h, img_w, 4), np.uint8)
     ndot = np.ones((img_h, img_w), np.float32)

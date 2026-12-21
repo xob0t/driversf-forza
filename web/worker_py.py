@@ -1602,11 +1602,12 @@ def _assemble_car_package(
     version: int,
     builder: str | None,
     model_id: int | None = None,
+    parsed: _ParsedCarSp | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build, finalize, validate, and return `(manifest, members)` without ZIP packing."""
     from dsfforza.build import dsfcar
 
-    parsed = _parse_car_sp_once(car_sp)
+    parsed = parsed if parsed is not None else _parse_car_sp_once(car_sp)
     requires = list(dsfcar.PIPELINE_REQUIRES)
     requires.extend(_shader_requirements_from_parsed(car_sp, parsed))
 
@@ -1672,6 +1673,7 @@ def _pack_single_dsfcar(
     version: int,
     builder: str | None,
     model_id: int | None = None,
+    parsed: _ParsedCarSp | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Assemble, validate, pack into a stored `.dsfcar` ZIP, and return `(manifest, dsfcar_bytes)`."""
     final_manifest, members = _assemble_car_package(
@@ -1683,6 +1685,7 @@ def _pack_single_dsfcar(
         version=version,
         builder=builder,
         model_id=model_id,
+        parsed=parsed,
     )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
@@ -1695,6 +1698,26 @@ def _pack_single_dsfcar(
     return final_manifest, dsfcar_bytes
 
 
+_BUILD_CAR_GC_STATE = [0]
+_BUILD_CAR_GC_INTERVAL = 4
+
+
+def _build_and_compress_car_sp(
+    chunk_path: Path, host: int, dsf: Path, compression: str
+) -> tuple[int, bytes, _ParsedCarSp]:
+    """Build `car.sp`, inspect plain bytes before compressing, and return `(model_id, car_sp, parsed)`."""
+    from dsfforza.build import car_compression, car_package, dsfcar
+
+    car_model_id, car_sp = car_package.make_bytes(chunk_path, None, host, dsf)
+    plain_summary = dsfcar.inspect_car_sp(car_sp)
+    if compression != "off":
+        car_sp = car_compression.compress_car_sp(car_sp, compression)
+        summary = dsfcar.compressed_summary_from_plain(plain_summary, car_sp)
+    else:
+        summary = plain_summary
+    return car_model_id, car_sp, _ParsedCarSp(summary, dsfcar.sha256(car_sp))
+
+
 def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
     """Convert one car, render its garage picture & glyphs, and assemble a valid `.dsfcar`.
 
@@ -1704,9 +1727,10 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
     When `job_dict["render_preview_png"]` is false, skips redundant Pillow PNG encoding of the
     garage picture when `picture.dds` is already produced.
     """
-    from dsfforza.build import builder_version, car_compression, car_package, dsfcar, port_batch
+    from dsfforza.build import builder_version, car_compression, dsfcar, port_batch
 
     started = time.time()
+    succeeded = False
     media = str(job_dict["media"])
     game = str(job_dict["game"])
     key = dsfcar.key_of(game, media)
@@ -1779,9 +1803,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
             entry = report["entry"]
             if fallback:
                 entry["batch_fallback"] = fallback
-            car_model_id, car_sp = car_package.make_bytes(chunk_path, None, entry["host"], dsf)
-            if compression != "off":
-                car_sp = car_compression.compress_car_sp(car_sp, compression)
+            car_model_id, car_sp, parsed_sp = _build_and_compress_car_sp(chunk_path, entry["host"], dsf, compression)
             t, group, images, preview_png = _render_car_images(
                 entry,
                 dsf,
@@ -1792,8 +1814,6 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 render_preview_png=render_preview_png,
                 cache_dir=cache_dir,
             )
-            dsfcar_bytes: bytes | None = None
-            members: dict[str, bytes] | None = None
             if unpack_only:
                 manifest, members = _assemble_car_package(
                     entry,
@@ -1804,8 +1824,9 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                     version=version,
                     builder=resolved_builder,
                     model_id=car_model_id,
+                    parsed=parsed_sp,
                 )
-                dsfcar_size = sum(len(v) for v in members.values())
+                dsfcar_bytes, dsfcar_size = None, sum(len(v) for v in members.values())
             else:
                 manifest, dsfcar_bytes = _pack_single_dsfcar(
                     entry,
@@ -1817,8 +1838,9 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                     version=version,
                     builder=resolved_builder,
                     model_id=car_model_id,
+                    parsed=parsed_sp,
                 )
-                dsfcar_size = len(dsfcar_bytes)
+                members, dsfcar_size = None, len(dsfcar_bytes)
 
             if job_dict.get("check_plugin"):
                 from dsfforza.build import car_manager
@@ -1826,6 +1848,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 plugin = game_dir / car_manager.PLUGIN
                 if plugin.is_file():
                     car_manager.check_plugin(plugin, manifest["requires"], manifest["key"])
+            succeeded = True
             return {
                 "ok": True,
                 "key": manifest["key"],
@@ -1862,7 +1885,9 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
             }
         finally:
             port_batch._clear_car_caches()
-            gc.collect()
+            _BUILD_CAR_GC_STATE[0] += 1
+            if not succeeded or (_BUILD_CAR_GC_STATE[0] % _BUILD_CAR_GC_INTERVAL == 0):
+                gc.collect()
 
 
 # --- 4. apply_manager -----------------------------------------------------------------------

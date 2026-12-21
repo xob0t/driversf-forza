@@ -207,22 +207,27 @@ def _pwl_sqrt_lut() -> np.ndarray:
     return np.array([math.sqrt(_pwl_gamma_to_linear(i)) for i in range(256)], dtype=np.float32)
 
 
-def edram_to_srgb_u8(e: np.ndarray) -> np.ndarray:
+def edram_to_srgb_u8(e: np.ndarray, dst: np.ndarray | None = None) -> np.ndarray:
     """Encode EDRAM float32 E = sqrt(linear) in [0, 1] to DSF sRGB DDS uint8 = round(255 * linear_to_srgb(E^2))."""
+    from dsfforza import _accel
+
+    fast = _accel.dash_edram_to_srgb_u8(e, _EDRAM_TO_SRGB_U8_LUT, dst)
+    if fast is not None:
+        return fast
     idx = (np.clip(e, np.float32(0.0), np.float32(1.0)) * np.float32(_EDRAM_LUT_SIZE - 1) + np.float32(0.5)).astype(
         np.int32
     )
-    return _EDRAM_TO_SRGB_U8_LUT[idx]
+    out = _EDRAM_TO_SRGB_U8_LUT[idx]
+    if dst is not None:
+        dst[:] = out
+        return dst
+    return out
 
 
 def _rgb_to_u8(src: np.ndarray, dst: np.ndarray | None = None, *, srgb: bool = False) -> np.ndarray:
     """Convert float32 RGB canvas slice to uint8 (EDRAM raw or DSF sRGB via linear_to_srgb(E^2))."""
     if srgb:
-        out = edram_to_srgb_u8(src)
-        if dst is not None:
-            dst[:] = out
-            return dst
-        return out
+        return edram_to_srgb_u8(src, dst)
     from dsfforza import _accel
 
     fast = _accel.dash_rgb_to_u8(src, dst)
@@ -1655,6 +1660,12 @@ class Canvas:
 def _downsample_canvas(buf: np.ndarray, rows: int, w: int, ss: int) -> np.ndarray:
     if ss == 1:
         return buf
+    if ss == 2:
+        from dsfforza import _accel
+
+        fast = _accel.dash_downsample_2x2(buf, rows, w)
+        if fast is not None:
+            return fast
     tail = (buf.shape[2],) if buf.ndim == 3 else ()
     if ss == 2:
         b = buf.reshape(rows, 2, w, 2, *tail)

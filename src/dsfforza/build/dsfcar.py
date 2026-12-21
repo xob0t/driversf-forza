@@ -198,6 +198,8 @@ class CarSpSummary:
     needs_rear_hubs: bool
     buffer_capability: str | None = None
     compressed: bool = False
+    defined_uids: frozenset[bytes] | None = None
+    sound_ids: frozenset[int] | None = None
 
 
 def _parse_raw_chnk(mv: memoryview, base: int, limit: int) -> list[tuple[bytes, int, int]] | None:
@@ -412,7 +414,13 @@ def _scan_full_nonr_ref(stream: io.BytesIO, mv: memoryview, vehc_off: int) -> tu
     return tuple(found_ids), needs_rear_hubs
 
 
-def _inspect_dsfz(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> CarSpSummary:
+def _inspect_dsfz(
+    car_sp: bytes | bytearray | memoryview,
+    known: set[bytes],
+    *,
+    collect_uids: bool = False,
+    collect_sound_ids: bool = False,
+) -> CarSpSummary:
     """Validate and inspect a DSFZ v1 compressed `car.sp`."""
     try:
         info = car_compression.parse_dsfz(car_sp)
@@ -425,6 +433,17 @@ def _inspect_dsfz(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> 
     shader_uids: set[bytes] = set()
     found_ids: tuple[tuple[str, int], ...] = ()
     needs_rear_hubs = False
+    defined_uids_acc: set[bytes] | None = set() if collect_uids else None
+    defined_uids_ok = collect_uids
+    sound_ids_res: frozenset[int] | None = frozenset() if collect_sound_ids else None
+    if collect_uids or collect_sound_ids:
+        from dsfforza.build import car_manager as _cm
+        from dsfforza.formats import upvh as _upvh
+
+        uid_hdr_b = {tag.encode("ascii"): val for tag, val in _upvh._UID_HEADER_BYTES.items()} if collect_uids else None
+    else:
+        _cm = None
+        uid_hdr_b = None
 
     for idx, (entry, payload) in enumerate(zip(info.entries, payloads, strict=True)):
         synth_entries.append(
@@ -456,6 +475,23 @@ def _inspect_dsfz(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> 
                     shader_uids |= v_uids
                 else:
                     _scan_vehc_shaders_ref(pstream, pmv, 0, known, shader_uids)
+            if (
+                defined_uids_ok
+                and defined_uids_acc is not None
+                and _cm is not None
+                and uid_hdr_b is not None
+                and not _cm._vehc_bytes_uids(pmv, 0, entry.size, uid_hdr_b, defined_uids_acc)
+            ):
+                defined_uids_ok = False
+            if collect_sound_ids and idx == 0 and _cm is not None:
+                sound_ids_res = _cm._forza_sbak_ids(_cm._vehc_sbak_mv(pmv, 0, entry.size))
+
+    final_uids: frozenset[bytes] | None = None
+    if collect_uids:
+        if defined_uids_ok and defined_uids_acc is not None:
+            final_uids = frozenset(defined_uids_acc)
+        elif _cm is not None:
+            final_uids = _cm._stream_defined_uids(io.BytesIO(car_compression.decompress_car_sp(car_sp)))
 
     synth_entries.append(
         Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
@@ -472,10 +508,121 @@ def _inspect_dsfz(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> 
         shader_uids=frozenset(shader_uids),
         needs_rear_hubs=needs_rear_hubs,
         compressed=True,
+        defined_uids=final_uids,
+        sound_ids=sound_ids_res,
     )
 
 
-def _inspect_plain_car_sp(car_sp: bytes | bytearray | memoryview, known: set[bytes]) -> CarSpSummary:
+def compressed_summary_from_plain(plain_summary: CarSpSummary, car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
+    """Build a compressed `CarSpSummary` from an already-inspected plain summary + DSFZ bytes
+    without re-inflating the three VEHC entries."""
+    info = car_compression.parse_dsfz(car_sp)
+    synth_entries = [
+        Entry(
+            tag="VEHC",
+            offset=0,
+            size=entry.size,
+            version=entry.version,
+            align_log2=entry.align_log2,
+            name=entry.name_raw.decode("ascii", "replace") if entry.name_raw else None,
+            name_raw=entry.name_raw,
+            reserved=entry.flag,
+        )
+        for entry in info.entries
+    ]
+    synth_entries.append(
+        Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
+    )
+    plain_entries = getattr(plain_summary.root, "entries", ())
+    rebased_children: list[list | None] = []
+    for idx, kids in enumerate(plain_summary.vehc_children):
+        if kids is None:
+            rebased_children.append(None)
+            continue
+        base_off = plain_entries[idx].offset if idx < len(plain_entries) else 0
+        rebased_children.append([replace(c, offset=c.offset - base_off) for c in kids])
+    root = Chunk(offset=0, total_size=len(car_sp), version=info.root_version, compressed=False, entries=synth_entries)
+    return replace(
+        plain_summary,
+        root=root,
+        version=info.root_version,
+        buffer_capability=vehicle_spool.buffer_capability(info.peak_read),
+        version_error=None,
+        vehc_children=tuple(rebased_children),
+        compressed=True,
+    )
+
+
+def _plain_vehc_inspect(stream, mv: memoryview, n_sp: int, idx: int, entry, known: set[bytes]):
+    """Inspect one uncompressed VEHC entry; return (kids, found_ids, needs_rear_hubs, shader_uids)."""
+    kids: list | None = None
+    if entry.size >= HEADER.size and entry.offset + HEADER.size <= n_sp:
+        try:
+            kids = read_chunk(stream, entry.offset, depth=0).entries
+        except (ValueError, struct.error):
+            kids = None
+    found_ids: tuple[tuple[str, int], ...] = ()
+    needs_rear_hubs = False
+    shader_uids: set[bytes] = set()
+    v_end = entry.offset + entry.size
+    if kids:
+        if idx == 0:
+            ok_nonr = False
+            if v_end <= n_sp:
+                found_ids, needs_rear_hubs, ok_nonr = _scan_full_nonr_mv(mv, entry.offset, v_end)
+            if not ok_nonr:
+                found_ids, needs_rear_hubs = _scan_full_nonr_ref(stream, mv, entry.offset)
+        v_uids: set[bytes] = set()
+        if v_end <= n_sp and _scan_vehc_shader_uids_mv(mv, entry.offset, v_end, known, v_uids):
+            shader_uids |= v_uids
+        else:
+            _scan_vehc_shaders_ref(stream, mv, entry.offset, known, shader_uids)
+    return kids, found_ids, needs_rear_hubs, shader_uids
+
+
+def _plain_collect_extras(car_sp, mv: memoryview, n_sp: int, root, *, collect_uids: bool, collect_sound_ids: bool):
+    """Optional single-pass UID and Wwise sound-ID extraction over uncompressed VEHC entries."""
+    if not (collect_uids or collect_sound_ids):
+        return None, None
+    from dsfforza.build import car_manager as _cm
+    from dsfforza.formats import upvh as _upvh
+
+    uid_hdr_b = {tag.encode("ascii"): val for tag, val in _upvh._UID_HEADER_BYTES.items()} if collect_uids else None
+    uids_acc: set[bytes] = set()
+    uids_ok = collect_uids
+    sound_ids_res: frozenset[int] | None = frozenset() if collect_sound_ids else None
+    first_vehc_seen = False
+    for entry in root.entries:
+        if entry.tag != "VEHC":
+            continue
+        v_end = entry.offset + entry.size
+        if (
+            uids_ok
+            and uid_hdr_b is not None
+            and (v_end > n_sp or not _cm._vehc_bytes_uids(mv, entry.offset, v_end, uid_hdr_b, uids_acc))
+        ):
+            uids_ok = False
+        if collect_sound_ids and not first_vehc_seen:
+            first_vehc_seen = True
+            sbak = (
+                _cm._vehc_sbak_mv(mv, entry.offset, v_end)
+                if v_end <= n_sp
+                else _cm._stream_first_vehc_sbak(io.BytesIO(car_sp))
+            )
+            sound_ids_res = _cm._forza_sbak_ids(sbak)
+    final_uids: frozenset[bytes] | None = None
+    if collect_uids:
+        final_uids = frozenset(uids_acc) if uids_ok else _cm._stream_defined_uids(io.BytesIO(car_sp))
+    return final_uids, sound_ids_res
+
+
+def _inspect_plain_car_sp(
+    car_sp: bytes | bytearray | memoryview,
+    known: set[bytes],
+    *,
+    collect_uids: bool = False,
+    collect_sound_ids: bool = False,
+) -> CarSpSummary:
     with memoryview(car_sp) as mv, io.BytesIO(car_sp) as stream:
         n_sp = len(mv)
         try:
@@ -498,29 +645,15 @@ def _inspect_plain_car_sp(car_sp: bytes | bytearray | memoryview, known: set[byt
                 if idx < 3:
                     vehc_children.append(None)
                 continue
-            kids: list | None = None
-            if entry.size >= HEADER.size and entry.offset + HEADER.size <= n_sp:
-                try:
-                    kids = read_chunk(stream, entry.offset, depth=0).entries
-                except (ValueError, struct.error):
-                    kids = None
+            kids, e_ids, e_hubs, e_sh = _plain_vehc_inspect(stream, mv, n_sp, idx, entry, known)
             if idx < 3:
                 vehc_children.append(kids)
-            if kids:
-                v_end = entry.offset + entry.size
-                if idx == 0:
-                    if v_end <= n_sp:
-                        found_ids, needs_rear_hubs, ok_nonr = _scan_full_nonr_mv(mv, entry.offset, v_end)
-                    else:
-                        ok_nonr = False
-                    if not ok_nonr:
-                        found_ids, needs_rear_hubs = _scan_full_nonr_ref(stream, mv, entry.offset)
-                v_uids: set[bytes] = set()
-                ok_sh = v_end <= n_sp and _scan_vehc_shader_uids_mv(mv, entry.offset, v_end, known, v_uids)
-                if ok_sh:
-                    shader_uids |= v_uids
-                else:
-                    _scan_vehc_shaders_ref(stream, mv, entry.offset, known, shader_uids)
+            if idx == 0:
+                found_ids, needs_rear_hubs = e_ids, e_hubs
+            shader_uids |= e_sh
+        final_uids, sound_ids_res = _plain_collect_extras(
+            car_sp, mv, n_sp, root, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids
+        )
         return CarSpSummary(
             root=root,
             parse_error=None,
@@ -531,18 +664,25 @@ def _inspect_plain_car_sp(car_sp: bytes | bytearray | memoryview, known: set[byt
             id_fields=found_ids,
             shader_uids=frozenset(shader_uids),
             needs_rear_hubs=needs_rear_hubs,
+            defined_uids=final_uids,
+            sound_ids=sound_ids_res,
         )
 
 
-def inspect_car_sp(car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
+def inspect_car_sp(
+    car_sp: bytes | bytearray | memoryview,
+    *,
+    collect_uids: bool = False,
+    collect_sound_ids: bool = False,
+) -> CarSpSummary:
     """Shallow single-pass inspection of `car.sp` for reuse across `car_sp_problems`,
     `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
     from dsfforza.convert import lamp_shaders
 
     known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
     if car_compression.is_compressed(car_sp):
-        return _inspect_dsfz(car_sp, known)
-    return _inspect_plain_car_sp(car_sp, known)
+        return _inspect_dsfz(car_sp, known, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids)
+    return _inspect_plain_car_sp(car_sp, known, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids)
 
 
 def _vehc_problems(k: int, e, kids: list | None = None) -> list[str]:
@@ -727,6 +867,7 @@ def write(
     *,
     summary: CarSpSummary | None = None,
     car_sha256: str | None = None,
+    pkg_sha256_out: list[str] | None = None,
 ) -> Path:
     """Write a package: the manifest (car.sha256 set from car_sp, images from what is given),
     car.sp and the images ({member name: bytes}). Stored, not deflated: car.sp is mostly
@@ -743,11 +884,22 @@ def write(
         raise ValueError("; ".join(problems))
     out.parent.mkdir(parents=True, exist_ok=True)
     temp = out.with_name(out.name + ".tmp")
-    with zipfile.ZipFile(temp, "w", zipfile.ZIP_STORED) as z:
-        z.writestr(MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-        z.writestr(CAR, car_sp)
-        for name in sorted(images):
-            z.writestr(name, images[name])
+    if pkg_sha256_out is not None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+            z.writestr(MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+            z.writestr(CAR, car_sp)
+            for name in sorted(images):
+                z.writestr(name, images[name])
+        with buf.getbuffer() as mv:
+            pkg_sha256_out.append(hashlib.sha256(mv).hexdigest())
+            temp.write_bytes(mv)
+    else:
+        with zipfile.ZipFile(temp, "w", zipfile.ZIP_STORED) as z:
+            z.writestr(MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+            z.writestr(CAR, car_sp)
+            for name in sorted(images):
+                z.writestr(name, images[name])
     temp.replace(out)
     return out
 
@@ -789,14 +941,24 @@ def emblem_problems(data: bytes) -> list[str]:
     return []
 
 
-def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict, *, loaded: dict | None = None) -> list[str]:
+def _member_problems(
+    z: zipfile.ZipFile,
+    names: list[str],
+    manifest: dict,
+    *,
+    loaded: dict | None = None,
+    collect_ids: bool = False,
+) -> list[str]:
     """car.sp against the manifest, and each image the manifest names."""
     out = []
     car = manifest.get("car")
     data = z.read(CAR)
     if loaded is not None:
         loaded["car_sp"] = data
-    summary = inspect_car_sp(data)
+    summary = inspect_car_sp(data, collect_uids=collect_ids, collect_sound_ids=collect_ids)
+    if loaded is not None and collect_ids:
+        loaded["uids"] = summary.defined_uids
+        loaded["sound_ids"] = summary.sound_ids
     if isinstance(car, dict):
         if car.get("sha256") != sha256(data):
             out.append(f"{CAR}: SHA-256 differs from the manifest's")
@@ -829,30 +991,30 @@ def _member_problems(z: zipfile.ZipFile, names: list[str], manifest: dict, *, lo
 
 
 def _validate_open(
-    path: Path, *, collect: bool = False
-) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes]]:
+    path: Path, *, collect: bool = False, collect_ids: bool = False
+) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes], frozenset[bytes] | None, frozenset[int] | None]:
     try:
         z = zipfile.ZipFile(path)
     except (OSError, zipfile.BadZipFile) as error:
-        return [f"not a zip ({error})"], None, None, {}
+        return [f"not a zip ({error})"], None, None, {}, None, None
     with z:
         names = z.namelist()
         out = [f"unexpected member {n!r}" for n in names if n not in MEMBERS]
         if len(set(names)) != len(names):
             out.append("a member is stored twice")
         if MANIFEST not in names or CAR not in names:
-            return [*out, f"{MANIFEST} and {CAR} are required"], None, None, {}
+            return [*out, f"{MANIFEST} and {CAR} are required"], None, None, {}, None, None
         try:
             manifest = json.loads(z.read(MANIFEST).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            return [*out, f"{MANIFEST}: {error}"], None, None, {}
+            return [*out, f"{MANIFEST}: {error}"], None, None, {}, None, None
         out += manifest_problems(manifest)
-        loaded: dict | None = {"car_sp": None, "images": {}} if collect else None
+        loaded: dict | None = {"car_sp": None, "images": {}, "uids": None, "sound_ids": None} if collect else None
         if isinstance(manifest, dict):
-            out += _member_problems(z, names, manifest, loaded=loaded)
+            out += _member_problems(z, names, manifest, loaded=loaded, collect_ids=collect_ids)
     if loaded is not None and isinstance(manifest, dict):
-        return out, manifest, loaded["car_sp"], loaded["images"]
-    return out, None, None, {}
+        return out, manifest, loaded["car_sp"], loaded["images"], loaded["uids"], loaded["sound_ids"]
+    return out, None, None, {}, None, None
 
 
 def validate(path: Path) -> list[str]:
@@ -874,11 +1036,23 @@ def requires_of(path: Path) -> set[str]:
 
 def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
     """(manifest, car.sp, {image member: bytes}) of a valid package; ValueError otherwise."""
-    problems, manifest, car_sp, images = _validate_open(path, collect=True)
+    problems, manifest, car_sp, images, _uids, _sids = _validate_open(path, collect=True)
     if problems:
         raise ValueError(f"{path}: " + "; ".join(problems))
     assert manifest is not None and car_sp is not None
     return manifest, car_sp, images
+
+
+def read_for_install(
+    path: Path,
+) -> tuple[dict, bytes, dict[str, bytes], frozenset[bytes] | None, frozenset[int] | None]:
+    """Validate and read a package, extracting resource/MODL UIDs and Wwise sound IDs in the
+    same single DSFZ inflate pass."""
+    problems, manifest, car_sp, images, uids, sids = _validate_open(path, collect=True, collect_ids=True)
+    if problems:
+        raise ValueError(f"{path}: " + "; ".join(problems))
+    assert manifest is not None and car_sp is not None
+    return manifest, car_sp, images, uids, sids
 
 
 # --- from a port_batch build ------------------------------------------------------------------
@@ -1329,7 +1503,8 @@ def _pack_one_car(
     sound_host = (car.get("sound") or {}).get("sound_host")
     if _is_int(sound_host):
         manifest["car"]["sound_host"] = sound_host
-    path = write(out_path, manifest, car_sp, images, summary=summary)
+    pkg_sha_box: list[str] | None = [] if fp is not None else None
+    path = write(out_path, manifest, car_sp, images, summary=summary, pkg_sha256_out=pkg_sha_box)
     img_names = sorted(images)
     meta = None
     if fp is not None:
@@ -1339,7 +1514,7 @@ def _pack_one_car(
             "stat": [dst_st.st_size, dst_st.st_mtime_ns],
             "sp_len": len(car_sp),
             "images": img_names,
-            "pkg_sha256": _fs.sha256_file(path),
+            "pkg_sha256": pkg_sha_box[0] if pkg_sha_box else _fs.sha256_file(path),
         }
     return path, len(car_sp), img_names, meta
 
@@ -1518,12 +1693,15 @@ def pack(
     need_hashes = bool(reuse_candidates or record_index)
     emblem_sha = sha256(emblem) if need_hashes else None
 
-    use_pool = len(chosen) >= _PACK_PARALLEL_MIN
-    pool_ctx = (
-        _leased_thread_pool("dsfcar pack", min(os.cpu_count() or 8, len(chosen)))
-        if use_pool
-        else contextlib.nullcontext()
-    )
+    n_chosen = len(chosen)
+    if n_chosen >= _PACK_PARALLEL_MIN:
+        pool_ctx = _leased_thread_pool("dsfcar pack", min(os.cpu_count() or 8, n_chosen))
+    elif n_chosen >= 2:
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool_ctx = ThreadPoolExecutor(max_workers=min(os.cpu_count() or 8, n_chosen))
+    else:
+        pool_ctx = contextlib.nullcontext()
     with pool_ctx as pool:
         tasks = _prepare_pack_tasks(gui, chosen, texts, img_index, isos, pool=pool)
         unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)

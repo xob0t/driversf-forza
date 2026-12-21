@@ -654,8 +654,64 @@ def get_asi_loader_dll(
 # --- in-process car manager wrappers --------------------------------------------------------
 
 
-def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -> None:
+def _stage_package_for_install(manager, idx: int, path: Path):
+    from dsfforza.build import dsfcar
+
+    manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(path)
+    staged = manager.cars_dir / f".stage-{idx}-{manifest['key']}.new"
+    shutil.rmtree(staged, ignore_errors=True)
+    staged.mkdir(parents=True, exist_ok=True)
+    try:
+        manager._stage(staged, manifest, car_sp, images)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return manifest, car_sp, images, uids, sound_ids, staged
+
+
+def _install_packages_parallel(manager, package_files: list[Path]) -> None:
     from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    n_pkgs = len(package_files)
+    manager.cars_dir.mkdir(parents=True, exist_ok=True)
+    workers = min(8, os.cpu_count() or 8, n_pkgs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        it = enumerate(package_files)
+        for _ in range(min(workers * 2, n_pkgs)):
+            idx, path = next(it)
+            pending.append(pool.submit(_stage_package_for_install, manager, idx, path))
+        try:
+            while pending:
+                manifest, car_sp, images, uids, sound_ids, staged = pending.popleft().result()
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append(pool.submit(_stage_package_for_install, manager, nxt[0], nxt[1]))
+                try:
+                    manager._install_loaded(
+                        manifest,
+                        car_sp,
+                        images,
+                        uids=uids,
+                        sound_ids=sound_ids,
+                        car_sha256=manifest["car"]["sha256"],
+                        pre_staged=staged,
+                    )
+                except BaseException:
+                    shutil.rmtree(staged, ignore_errors=True)
+                    raise
+        except BaseException:
+            for fut in pending:
+                fut.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
+            for fut in pending:
+                if not fut.cancelled() and fut.exception() is None:
+                    shutil.rmtree(fut.result()[5], ignore_errors=True)
+            raise
+
+
+def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from dsfforza.build import car_manager, dsfcar
@@ -670,46 +726,15 @@ def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -
         manager.require_gui_data()
         n_pkgs = len(package_files)
         if n_pkgs > 8:
-            req_workers = min(8, os.cpu_count() or 8, n_pkgs)
-            with ThreadPoolExecutor(max_workers=req_workers) as pool:
-                req_sets = list(pool.map(dsfcar.requires_of, package_files))
-            all_requires = {r for s in req_sets for r in s}
+            with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 8, n_pkgs)) as pool:
+                all_requires = {r for s in pool.map(dsfcar.requires_of, package_files) for r in s}
         else:
             all_requires = {r for p in package_files for r in dsfcar.requires_of(p)}
         manager.require_plugin(all_requires, "install")
 
-        def _load_pkg(path: Path):
-            manifest, car_sp, images = dsfcar.read(path)
-            uids = car_manager.sp_uids(car_sp)
-            return manifest, car_sp, images, uids
-
         with manager.batch(atomic=True):
             if n_pkgs > 1:
-                workers = min(8, os.cpu_count() or 8, n_pkgs)
-                window = workers * 2
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    pending = deque()
-                    it = iter(package_files)
-                    for _ in range(min(window, n_pkgs)):
-                        pending.append(pool.submit(_load_pkg, next(it)))
-                    try:
-                        while pending:
-                            fut = pending.popleft()
-                            manifest, car_sp, images, uids = fut.result()
-                            nxt = next(it, None)
-                            if nxt is not None:
-                                pending.append(pool.submit(_load_pkg, nxt))
-                            manager._install_loaded(
-                                manifest,
-                                car_sp,
-                                images,
-                                uids=uids,
-                                car_sha256=manifest["car"]["sha256"],
-                            )
-                    except BaseException:
-                        for fut in pending:
-                            fut.cancel()
-                        raise
+                _install_packages_parallel(manager, package_files)
             else:
                 for pkg in package_files:
                     manager.install(pkg)

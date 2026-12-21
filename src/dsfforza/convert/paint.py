@@ -512,6 +512,9 @@ def screen(hdr, la: float = LA_REF) -> np.ndarray:
     return encode_srgb(grade3d(tonemap(hdr, exposure(la))))
 
 
+_DEFAULT_SCREEN = screen
+
+
 def knee(a, la: float = LA_REF, *, bloom: bool = False) -> float:
     """Largest albedo peak before the sun-facing panel clips in the bright pass or grade."""
     a = np.asarray(a, np.float64)
@@ -539,6 +542,12 @@ def knee(a, la: float = LA_REF, *, bloom: bool = False) -> float:
 
 
 def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) -> np.ndarray:
+    if screen is _DEFAULT_SCREEN:
+        from dsfforza import _accel
+
+        fast = _accel.paint_solve(t_lin, light, la, iters, black, grade_lut())
+        if fast is not None:
+            return fast
     # Split the linear swatch into its neutral component and RGB differences.
     # Only the neutral component must clear the grade's black point. Start the
     # inverse with the signal above black, so black stays at the numerical floor.

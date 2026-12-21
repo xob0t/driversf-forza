@@ -1,6 +1,6 @@
 # Web builder: the converter in the player's browser (Pyodide)
 
-Updated: 2026-12-17
+Updated: 2026-12-21
 
 Can the converter run in a static web page, in Pyodide, on the player's own files (the
 Forza discs and the DSF game folder), so players don't have to install uv and Python
@@ -427,3 +427,25 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
   static site (`manifest.json`, `assets/dsfforza.zip`, rewritten `assets/decode.mjs`,
   runtime binaries/scripts, and `web/`), and `.github/workflows/web-builder.yml` builds
   and deploys it.
+- **ABI v15 WASM kernels & Web Worker pipeline optimizations (2026-12-21).**
+  - All new ABI v15 C++17 kernels (`dsff_emblem_cluster_3d`, `dsff_emblem_rasterize`,
+    `dsff_car_render_shade_studio`, `dsff_car_render_opaque[_alpha]` scanline/early-z,
+    `dsff_paint_solve`, `dsff_gr2_deltas`, `dsff_dash_edram_to_srgb_u8`,
+    `dsff_dash_downsample_2x2`, 8-slot `TurnBvh` + SSE2 `TurnQNode`/`TurnLeaf`, `LeafQuad`
+    `any_hit_ray`, `trim_art` `DIV_TBL`, `visibility` SSE2) use portable C++17 + SSE2
+    intrinsics compiled to WASM SIMD128 (`-msimd128 -msse2 -fno-fast-math -ffp-contract=off`)
+    by `tools/accel/build-wasm.{sh,ps1}` (MSVC x64 AVX2 TUs are guarded out on Emscripten).
+  - `web/worker_py.py`: `_build_and_compress_car_sp()` inspects plain `car.sp` before
+    `compress_car_sp()` and derives compressed `CarSpSummary` via
+    `dsfcar.compressed_summary_from_plain()` (0 zlib inflates per web car); `gc.collect()`
+    throttled to every 4 cars while `_clear_car_caches()` still runs after every car.
+  - `web/worker.js` & `web/app.js`: `damageHostGen` generation counter skips redundant
+    OPFS `damage-host` directory walks when no sibling wrote a new entry; `AsyncWritePipeline`
+    raised to `concurrency: 4` / `maxPending: max(4, poolSize * 2)`; multi-car queue stably
+    grouped by game (`FH1`/`FM4`) for per-worker cache locality.
+  - Native CPython `worker_py.build_car` end-to-end warm timings (convert + compress `car.sp`
+    + garage picture/emblem/badge + `.dsfcar` zip): `VW_Beetle_04` **3.82 s** (`1,161 KiB`),
+    `POR_Panamera_10` **9.68 s** (`3,509 KiB`), `VIP_Viper_13` **11.34 s** (`3,764 KiB`);
+    single-thread GUI rendering across 8 cars dropped **19.87 s -> 4.71 s (4.22x)**.
+    (`emcc` / Pyodide are not installed locally on this machine; CI builds `dsff_accel.so`
+    via `tools/accel/build-wasm.sh`.)

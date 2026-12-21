@@ -28,13 +28,16 @@ if (-not (Test-Path -LiteralPath $VcVars)) {
 }
 New-Item -ItemType Directory -Force -Path $out, $obj | Out-Null
 
-$sources = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + $_.FullName + '"' }
+$allSrc = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name
+$baseSources = $allSrc | Where-Object { $_.BaseName -notlike '*_avx2' } | ForEach-Object { '"' + $_.FullName + '"' }
+$avx2Sources = $allSrc | Where-Object { $_.BaseName -like '*_avx2' } | ForEach-Object { '"' + $_.FullName + '"' }
 $opt = if ($DebugBuild) { '/Od /Zi' } else { '/O2 /Oi /Ot /GL /Gw /fp:precise' }
 $linkOpt = if ($DebugBuild) { '' } else { '/LTCG /OPT:REF /OPT:ICF' }
-$cl = "cl /nologo /c /std:c++17 /EHsc- /GR- /MT /W3 /Brepro $opt /DWIN32 /DNDEBUG /Fo`"$obj\\`" " + ($sources -join ' ')
-$objs = Get-ChildItem -LiteralPath $src -Filter *.cpp | Sort-Object Name | ForEach-Object { '"' + (Join-Path $obj ($_.BaseName + '.obj')) + '"' }
+$clBase = "cl /nologo /c /std:c++17 /EHsc- /GR- /MT /W3 /Brepro $opt /DWIN32 /DNDEBUG /Fo`"$obj\\`" " + ($baseSources -join ' ')
+$clAvx2 = if ($avx2Sources) { " && cl /nologo /c /std:c++17 /EHsc- /GR- /MT /W3 /Brepro $opt /arch:AVX2 /DWIN32 /DNDEBUG /Fo`"$obj\\`" " + ($avx2Sources -join ' ') } else { '' }
+$objs = $allSrc | ForEach-Object { '"' + (Join-Path $obj ($_.BaseName + '.obj')) + '"' }
 $link = "link /nologo /DLL /Brepro /MACHINE:X64 /INCREMENTAL:NO $linkOpt /OUT:`"$out\dsff_accel.dll`" /DEBUG:NONE " + ($objs -join ' ')
-$cmd = "`"$VcVars`" >nul 2>nul && $cl && $link"
+$cmd = "`"$VcVars`" >nul 2>nul && $clBase$clAvx2 && $link"
 
 $self = [Diagnostics.Process]::GetCurrentProcess()
 $saved = $self.PriorityClass

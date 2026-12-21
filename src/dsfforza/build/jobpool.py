@@ -546,6 +546,26 @@ class Slot:
             return True
         return False
 
+    def relabel(self, label: str, timeout: float = 2.0) -> bool:
+        """Update the displayed job label on an already-attached slot in place."""
+        self.label = label
+        if self.fd is None or self.path is None:
+            return True
+        with contextlib.suppress(OSError, ValueError), _pool_lock(self.path.parent, timeout) as locked:
+            if not locked:
+                return False
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            old = os.read(self.fd, 1 << 16)
+            info = json.loads(old.decode() or "{}")
+            info["label"] = label
+            info["since"] = round(time.time(), 1)
+            text = json.dumps(info).encode()
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            os.write(self.fd, text.ljust(len(old)))
+            os.ftruncate(self.fd, len(text))
+            return True
+        return False
+
     def release(self) -> None:
         if self.fd is not None:
             with contextlib.suppress(OSError):
@@ -840,6 +860,33 @@ def _has_hold_files(folder: Path) -> bool:
             return any(e.name.endswith(".json") for e in entries)
     except OSError:
         return False
+
+
+def _has_queue_waiters(folder: Path) -> bool:
+    """Fast check (< 0.1 ms, no lock): whether another process is waiting in queue/."""
+    own = f"{os.getpid()}.json"
+    try:
+        with os.scandir(folder / "queue") as entries:
+            return any(e.name.endswith(".json") and e.name != own for e in entries)
+    except OSError:
+        return False
+
+
+def can_reuse(slot: Slot, label: str, running_count: int) -> bool:
+    """Fast path for persistent workers reusing their already-attached slot on the next item.
+
+    Returns False immediately whenever any hold exists, another process is waiting in queue/,
+    or pool capacity shrank (e.g. out/gentle enabled), falling back to release + try_acquire.
+    """
+    if slot.fd is None or slot.path is None:
+        slot.label = label
+        return True
+    folder = slot.path.parent
+    if _has_hold_files(folder) or _has_queue_waiters(folder):
+        return False
+    if running_count > size():
+        return False
+    return slot.relabel(label)
 
 
 def should_yield(

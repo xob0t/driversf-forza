@@ -30,6 +30,7 @@ get the merged one (`gamedb_path`): it holds every disc row unchanged.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -262,6 +263,36 @@ def car_names(media: list[str], isos: list[Path] | None = None, cache: Path | No
 
 
 _SOURCE_INFO: dict[tuple, dict[str, dict]] = {}
+_PACK_INFO_CACHE_FORMAT = 1
+_PACK_INFO_DISK_LOADED: dict[str, dict[str, dict[str, dict]]] = {}
+
+
+def _pack_info_disk_path(disc_db: Path | None) -> Path:
+    if disc_db is not None:
+        return Path(disc_db).parent / "pack-info.json"
+    env_cache = os.environ.get("DSFFORZA_CACHE_DIR")
+    base = Path(env_cache) if env_cache and env_cache.strip() else (REPO / "out" / "cache")
+    return base / "fm4" / "pack-info.json"
+
+
+def _pack_info_disk_key(pack_key: tuple, disc_key) -> str:
+    return json.dumps([list(pack_key), disc_key], separators=(",", ":"))
+
+
+def _load_pack_info_disk(disk_path: Path) -> dict[str, dict[str, dict]]:
+    ns = os.path.normcase(str(disk_path.resolve()))
+    cached = _PACK_INFO_DISK_LOADED.get(ns)
+    if cached is not None:
+        return cached
+    entries: dict[str, dict[str, dict]] = {}
+    if disk_path.is_file():
+        raw = _fs.read_json(disk_path)
+        if isinstance(raw, dict) and raw.get("format") == _PACK_INFO_CACHE_FORMAT:
+            raw_entries = raw.get("entries")
+            if isinstance(raw_entries, dict):
+                entries = {k: v for k, v in raw_entries.items() if isinstance(k, str) and isinstance(v, dict)}
+    _PACK_INFO_DISK_LOADED[ns] = entries
+    return entries
 
 
 def _pack_info_cached(pack, pack_key: tuple, disc_db: Path | None = None, disc_strings=None, disc_key=None) -> dict:
@@ -272,8 +303,19 @@ def _pack_info_cached(pack, pack_key: tuple, disc_db: Path | None = None, disc_s
     hit = _SOURCE_INFO.get(key)
     if hit is not None:
         return hit
+    disk_path = _pack_info_disk_path(disc_db)
+    disk_entries = _load_pack_info_disk(disk_path)
+    dkey = _pack_info_disk_key(pack_key, disc_key)
+    disk_hit = disk_entries.get(dkey)
+    if disk_hit is not None:
+        _SOURCE_INFO[key] = disk_hit
+        return disk_hit
     info = forza_roster.pack_info(pack, disc_db, disc_strings)
     _SOURCE_INFO[key] = info
+    disk_entries[dkey] = info
+    payload = {"format": _PACK_INFO_CACHE_FORMAT, "entries": disk_entries}
+    with contextlib.suppress(OSError):
+        _fs.write_atomic(disk_path, json.dumps(payload, separators=(",", ":")).encode("utf-8"), keep_if_locked=True)
     return info
 
 

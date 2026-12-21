@@ -184,23 +184,73 @@ DSFF_API void dsff_car_render_opaque(
 
         const double w0v = sw[tid * 3 + 0], w1v = sw[tid * 3 + 1], w2v = sw[tid * 3 + 2];
         const bool is_back = back[tid] != 0;
+        const bool pos_area = area > 0.0;
+        const double area_lim = area * (1.0 + 1e-12);
+        const double w_max = std::max(std::max(w0v, w1v), w2v);
+        const float w_max_pad = static_cast<float>(w_max * 1.000001) * (is_back ? back_mul : 1.0f);
+        const bool use_scan = (x1 - x0 >= 8);
+        const double sgn = pos_area ? 1.0 : -1.0;
+        const double a0 = by - cy;
+        const double a1 = cy - ay;
+        const double a2 = ay - by;
+        const double sa0 = sgn * a0, sa1 = sgn * a1, sa2 = sgn * a2;
+        const double inv_a0 = std::fabs(sa0) > 1e-12 ? 1.0 / a0 : 0.0;
+        const double inv_a1 = std::fabs(sa1) > 1e-12 ? 1.0 / a1 : 0.0;
+        const double inv_a2 = std::fabs(sa2) > 1e-12 ? 1.0 / a2 : 0.0;
+        const double edge_eps = 1e-9 * std::fabs(area);
 
         for (int64_t y = y0; y < y1; ++y) {
             const double yc = static_cast<double>(y) + 0.5;
             const double cy_yc = cy - yc;
             const double by_yc = by - yc;
             const double ay_yc = ay - yc;
+            int64_t xl = x0, xh = x1;
+            if (use_scan) {
+                const double b0 = bx * cy_yc - by_yc * cx;
+                const double b1 = cx * ay_yc - cy_yc * ax;
+                const double b2 = area - b0 - b1;
+                double f_lo = static_cast<double>(xl);
+                double f_hi = static_cast<double>(xh);
+                if (inv_a0 != 0.0) {
+                    const double cut = -b0 * inv_a0;
+                    if (sa0 > 0.0) { if (cut - 2.0 > f_lo) f_lo = cut - 2.0; }
+                    else { if (cut + 2.0 < f_hi) f_hi = cut + 2.0; }
+                } else if (sgn * b0 < -edge_eps) continue;
+                if (inv_a1 != 0.0) {
+                    const double cut = -b1 * inv_a1;
+                    if (sa1 > 0.0) { if (cut - 2.0 > f_lo) f_lo = cut - 2.0; }
+                    else { if (cut + 2.0 < f_hi) f_hi = cut + 2.0; }
+                } else if (sgn * b1 < -edge_eps) continue;
+                if (inv_a2 != 0.0) {
+                    const double cut = -b2 * inv_a2;
+                    if (sa2 > 0.0) { if (cut - 2.0 > f_lo) f_lo = cut - 2.0; }
+                    else { if (cut + 2.0 < f_hi) f_hi = cut + 2.0; }
+                } else if (sgn * b2 < -edge_eps) continue;
+                if (!(f_lo < f_hi)) continue;
+                xl = static_cast<int64_t>(f_lo);
+                xh = static_cast<int64_t>(f_hi) + 1;
+                if (xl < x0) xl = x0;
+                if (xh > x1) xh = x1;
+                if (xl >= xh) continue;
+            }
             const int64_t row_off = y * width;
-            for (int64_t x = x0; x < x1; ++x) {
+            for (int64_t x = xl; x < xh; ++x) {
+                const int64_t k = row_off + x;
+                const float cur = depth[k];
+                if (!has_bias && w_max_pad < cur) continue;
                 const double xc = static_cast<double>(x) + 0.5;
-                const double l0 = ((bx - xc) * cy_yc - by_yc * (cx - xc)) / area;
+                const double e0 = (bx - xc) * cy_yc - by_yc * (cx - xc);
+                if (pos_area ? !(e0 >= 0.0) : !(e0 <= 0.0)) continue;
+                const double e1 = (cx - xc) * ay_yc - cy_yc * (ax - xc);
+                if (pos_area ? !(e1 >= 0.0) : !(e1 <= 0.0)) continue;
+                if (pos_area ? (e0 + e1 > area_lim) : (e0 + e1 < area_lim)) continue;
+                const double l0 = e0 / area;
                 if (!(l0 >= 0.0)) continue;
-                const double l1 = ((cx - xc) * ay_yc - cy_yc * (ax - xc)) / area;
+                const double l1 = e1 / area;
                 if (!(l1 >= 0.0)) continue;
                 const double l2 = (1.0 - l0) - l1;
                 if (!(l2 >= 0.0)) continue;
 
-                const int64_t k = row_off + x;
                 const float wf0 = static_cast<float>((l0 * w0v + l1 * w1v) + l2 * w2v);
                 float fw = is_back ? (wf0 * back_mul) : wf0;
                 if (has_bias) {
@@ -212,7 +262,6 @@ DSFF_API void dsff_car_render_opaque(
                     }
                     fw = static_cast<float>(static_cast<double>(fw) * (1.0 - bias));
                 }
-                const float cur = depth[k];
                 if (fw > cur) {
                     depth[k] = fw;
                     tri_out[k] = tid;
@@ -499,6 +548,20 @@ DSFF_API void dsff_car_render_opaque_alpha(
 
         const double w0v = sw[tid * 3 + 0], w1v = sw[tid * 3 + 1], w2v = sw[tid * 3 + 2];
         const bool is_back = back[tid] != 0;
+        const bool pos_area = area > 0.0;
+        const double area_lim = area * (1.0 + 1e-12);
+        const double w_max = std::max(std::max(w0v, w1v), w2v);
+        const float w_max_pad = static_cast<float>(w_max * 1.000001) * (is_back ? back_mul : 1.0f);
+        const bool use_scan = (x1 - x0 >= 8);
+        const double sgn = pos_area ? 1.0 : -1.0;
+        const double a0 = by - cy;
+        const double a1 = cy - ay;
+        const double a2 = ay - by;
+        const double sa0 = sgn * a0, sa1 = sgn * a1, sa2 = sgn * a2;
+        const double inv_a0 = std::fabs(sa0) > 1e-12 ? 1.0 / a0 : 0.0;
+        const double inv_a1 = std::fabs(sa1) > 1e-12 ? 1.0 / a1 : 0.0;
+        const double inv_a2 = std::fabs(sa2) > 1e-12 ? 1.0 / a2 : 0.0;
+        const double edge_eps = 1e-9 * std::fabs(area);
 
         const uint8_t* cut_tex = nullptr;
         int32_t tw = 0, th = 0;
@@ -520,17 +583,53 @@ DSFF_API void dsff_car_render_opaque_alpha(
             const double cy_yc = cy - yc;
             const double by_yc = by - yc;
             const double ay_yc = ay - yc;
+            int64_t xl = x0, xh = x1;
+            if (use_scan) {
+                const double b0 = bx * cy_yc - by_yc * cx;
+                const double b1 = cx * ay_yc - cy_yc * ax;
+                const double b2 = area - b0 - b1;
+                double f_lo = static_cast<double>(xl);
+                double f_hi = static_cast<double>(xh);
+                if (inv_a0 != 0.0) {
+                    const double cut = -b0 * inv_a0;
+                    if (sa0 > 0.0) { if (cut - 2.0 > f_lo) f_lo = cut - 2.0; }
+                    else { if (cut + 2.0 < f_hi) f_hi = cut + 2.0; }
+                } else if (sgn * b0 < -edge_eps) continue;
+                if (inv_a1 != 0.0) {
+                    const double cut = -b1 * inv_a1;
+                    if (sa1 > 0.0) { if (cut - 2.0 > f_lo) f_lo = cut - 2.0; }
+                    else { if (cut + 2.0 < f_hi) f_hi = cut + 2.0; }
+                } else if (sgn * b1 < -edge_eps) continue;
+                if (inv_a2 != 0.0) {
+                    const double cut = -b2 * inv_a2;
+                    if (sa2 > 0.0) { if (cut - 2.0 > f_lo) f_lo = cut - 2.0; }
+                    else { if (cut + 2.0 < f_hi) f_hi = cut + 2.0; }
+                } else if (sgn * b2 < -edge_eps) continue;
+                if (!(f_lo < f_hi)) continue;
+                xl = static_cast<int64_t>(f_lo);
+                xh = static_cast<int64_t>(f_hi) + 1;
+                if (xl < x0) xl = x0;
+                if (xh > x1) xh = x1;
+                if (xl >= xh) continue;
+            }
             const int64_t row_off = y * width;
-            for (int64_t x = x0; x < x1; ++x) {
+            for (int64_t x = xl; x < xh; ++x) {
+                const int64_t k = row_off + x;
+                const float cur = depth[k];
+                if (!has_bias && w_max_pad < cur) continue;
                 const double xc = static_cast<double>(x) + 0.5;
-                const double l0 = ((bx - xc) * cy_yc - by_yc * (cx - xc)) / area;
+                const double e0 = (bx - xc) * cy_yc - by_yc * (cx - xc);
+                if (pos_area ? !(e0 >= 0.0) : !(e0 <= 0.0)) continue;
+                const double e1 = (cx - xc) * ay_yc - cy_yc * (ax - xc);
+                if (pos_area ? !(e1 >= 0.0) : !(e1 <= 0.0)) continue;
+                if (pos_area ? (e0 + e1 > area_lim) : (e0 + e1 < area_lim)) continue;
+                const double l0 = e0 / area;
                 if (!(l0 >= 0.0)) continue;
-                const double l1 = ((cx - xc) * ay_yc - cy_yc * (ax - xc)) / area;
+                const double l1 = e1 / area;
                 if (!(l1 >= 0.0)) continue;
                 const double l2 = (1.0 - l0) - l1;
                 if (!(l2 >= 0.0)) continue;
 
-                const int64_t k = row_off + x;
                 const float wf0 = static_cast<float>((l0 * w0v + l1 * w1v) + l2 * w2v);
                 float fw = is_back ? (wf0 * back_mul) : wf0;
                 if (has_bias) {
@@ -542,7 +641,6 @@ DSFF_API void dsff_car_render_opaque_alpha(
                     }
                     fw = static_cast<float>(static_cast<double>(fw) * (1.0 - bias));
                 }
-                const float cur = depth[k];
                 if (!(fw > cur || (fw == cur && tid < tri_out[k]))) continue;
 
                 if (cut_tex != nullptr) {
@@ -1187,4 +1285,256 @@ DSFF_API int64_t dsff_zbuffer_fragments(
     *u_out = us.release();
     *v_out = vs.release();
     return total;
+}
+
+// 10. Exact studio material shader replacing car_render._shade_studio + _environment + _studio_base.
+// mat_mode: 0 = standard, 1 = paint/metallic, 2 = packed (non-paint, non-chrome),
+//           3 = chrome (unpacked), 4 = chrome (packed with tex.g chrome_mask).
+DSFF_API int32_t dsff_car_render_shade_studio(
+    const double* nn,
+    const double* uv,
+    const float* occ_1d,
+    const double* rr,
+    const double* ao_1d,
+    int64_t n,
+    const double* light,
+    double sh_diffuse,
+    double sh_f0,
+    double sh_reflect,
+    double sh_gloss,
+    double sh_highlight,
+    double sh_power,
+    double lt_env,
+    double lt_ambient,
+    double lt_key,
+    double lt_spec,
+    double lt_ground,
+    int32_t ao_direct,
+    int32_t mat_mode,
+    const float* base_col,
+    int32_t has_paint,
+    const float* paint_c2,
+    const float* paint_c3,
+    double paint_power,
+    double paint_bias,
+    const uint8_t* tex_u8,
+    int32_t th,
+    int32_t tw,
+    const float* u8_srgb_lin,
+    const float* u8_f32,
+    float* out_rgb,
+    float* out_f
+) {
+    if (n < 0 || !light || !base_col) return -2;
+    if (n == 0) return 0;
+    if (!nn || !rr || !occ_1d || !out_rgb || !out_f) return -2;
+    if (tex_u8 && (!uv || !u8_srgb_lin || !u8_f32 || th <= 0 || tw <= 0)) return -2;
+
+    const double lx = light[0], ly = light[1], lz = light[2];
+    const double gnd = 0.007 * lt_ground * lt_ambient;
+    const double sky_amb = 0.62 * lt_ambient;
+    const double sky_minus_gnd = sky_amb - gnd;
+    const double key_mul = 0.96 * lt_key;
+    const double one_m_f0 = 1.0 - sh_f0;
+    const double one_m_gloss = 1.0 - sh_gloss;
+    const bool gloss_one = (sh_gloss == 1.0);
+    const bool env_one = (lt_env == 1.0);
+    const bool diff_one = (sh_diffuse == 1.0);
+    const bool use_ao_direct = (ao_direct != 0 && ao_1d != nullptr);
+
+    // Studio environment constants from car_render.py.
+    constexpr double ENV_GND_0 = 0.015, ENV_GND_1 = 0.015, ENV_GND_2 = 0.016;
+    constexpr double ENV_FL_D0 = 0.06 - 0.015, ENV_FL_D1 = 0.06 - 0.015, ENV_FL_D2 = 0.065 - 0.016;
+    constexpr double ENV_HOR_0 = 0.04, ENV_HOR_1 = 0.0425, ENV_HOR_2 = 0.0475;
+    constexpr double ENV_SKY_D0 = 0.25 - 0.04, ENV_SKY_D1 = 0.25 - 0.0425, ENV_SKY_D2 = 0.25 - 0.0475;
+    // SOFTBOX_DIR = [0.45, 0.75, -0.5] / norm([0.45, 0.75, -0.5])
+    const double sb_norm = std::sqrt(0.45 * 0.45 + 0.75 * 0.75 + 0.5 * 0.5);
+    const double sb_x = 0.45 / sb_norm, sb_y = 0.75 / sb_norm, sb_z = -0.5 / sb_norm;
+    constexpr double SB_LO = 0.86;
+    constexpr double SB_SPAN = 0.95 - 0.86;
+    constexpr double SOFTBOX = 0.45;
+    constexpr double DIR_OCC = 0.66;
+
+    const double bc0 = static_cast<double>(base_col[0]);
+    const double bc1 = static_cast<double>(base_col[1]);
+    const double bc2 = static_cast<double>(base_col[2]);
+    const double c2_0 = has_paint ? static_cast<double>(paint_c2[0]) : bc0;
+    const double c2_1 = has_paint ? static_cast<double>(paint_c2[1]) : bc1;
+    const double c2_2 = has_paint ? static_cast<double>(paint_c2[2]) : bc2;
+    const double dc_0 = has_paint ? static_cast<double>(paint_c3[0] - paint_c2[0]) : 0.0;
+    const double dc_1 = has_paint ? static_cast<double>(paint_c3[1] - paint_c2[1]) : 0.0;
+    const double dc_2 = has_paint ? static_cast<double>(paint_c3[2] - paint_c2[2]) : 0.0;
+    const double tw_d = static_cast<double>(tw);
+    const double th_d = static_cast<double>(th);
+
+    for (int64_t i = 0; i < n; ++i) {
+        const double nx = nn[i * 3 + 0], ny = nn[i * 3 + 1], nz = nn[i * 3 + 2];
+        const double rx = rr[i * 3 + 0], ry = rr[i * 3 + 1], rz = rr[i * 3 + 2];
+        const double dot_rn = (rx * nx + ry * ny) + rz * nz;
+        double cos_v = -dot_rn;
+        if (cos_v < 0.0) cos_v = 0.0;
+        else if (cos_v > 1.0) cos_v = 1.0;
+
+        double b0 = bc0, b1 = bc1, b2 = bc2;
+        double chrome_mask = -1.0;
+        if (mat_mode == 1) {
+            double p0 = bc0, p1 = bc1, p2 = bc2;
+            if (has_paint) {
+                const double pf = paint_bias + (1.0 - paint_bias) * std::pow(1.0 - cos_v, paint_power);
+                p0 = c2_0 + pf * dc_0;
+                p1 = c2_1 + pf * dc_1;
+                p2 = c2_2 + pf * dc_2;
+            }
+            if (tex_u8) {
+                int64_t ix = static_cast<int64_t>(py_mod1(uv[i * 2 + 0]) * tw_d);
+                int64_t iy = static_cast<int64_t>(py_mod1(uv[i * 2 + 1]) * th_d);
+                if (ix < 0) ix = 0;
+                else if (ix >= tw) ix = tw - 1;
+                if (iy < 0) iy = 0;
+                else if (iy >= th) iy = th - 1;
+                const uint8_t* tx = tex_u8 + (iy * tw + ix) * 4;
+                const double s0 = static_cast<double>(u8_srgb_lin[tx[0]]);
+                const double m2 = static_cast<double>(u8_f32[tx[2]]);
+                b0 = s0 * (1.0 + (p0 - 1.0) * m2);
+                b1 = s0 * (1.0 + (p1 - 1.0) * m2);
+                b2 = s0 * (1.0 + (p2 - 1.0) * m2);
+            } else {
+                b0 = p0;
+                b1 = p1;
+                b2 = p2;
+            }
+        } else if (tex_u8) {
+            int64_t ix = static_cast<int64_t>(py_mod1(uv[i * 2 + 0]) * tw_d);
+            int64_t iy = static_cast<int64_t>(py_mod1(uv[i * 2 + 1]) * th_d);
+            if (ix < 0) ix = 0;
+            else if (ix >= tw) ix = tw - 1;
+            if (iy < 0) iy = 0;
+            else if (iy >= th) iy = th - 1;
+            const uint8_t* tx = tex_u8 + (iy * tw + ix) * 4;
+            if (mat_mode == 4) {
+                chrome_mask = static_cast<double>(u8_f32[tx[1]]);
+                const double s0 = static_cast<double>(u8_srgb_lin[tx[0]]);
+                b0 = b1 = b2 = s0;
+            } else if (mat_mode == 2) {
+                const double s0 = static_cast<double>(u8_srgb_lin[tx[0]]);
+                b0 = b1 = b2 = s0;
+            } else if (mat_mode == 0) {
+                b0 = static_cast<double>(u8_srgb_lin[tx[0]]);
+                b1 = static_cast<double>(u8_srgb_lin[tx[1]]);
+                b2 = static_cast<double>(u8_srgb_lin[tx[2]]);
+            }
+        }
+
+        const double omc = 1.0 - cos_v;
+        const double omc2 = omc * omc;
+        const double f = sh_f0 + one_m_f0 * (omc2 * omc2 * omc);
+        const double two_drn = 2.0 * dot_rn;
+        double bx = rx - two_drn * nx;
+        double by = ry - two_drn * ny;
+        double bz = rz - two_drn * nz;
+        if (!gloss_one) {
+            bx = bx * sh_gloss + nx * one_m_gloss;
+            by = by * sh_gloss + ny * one_m_gloss;
+            bz = bz * sh_gloss + nz * one_m_gloss;
+        }
+        double blen = std::sqrt((bx * bx + by * by) + bz * bz);
+        if (blen < 1e-9) blen = 1e-9;
+        bx /= blen;
+        by /= blen;
+        bz /= blen;
+
+        // _environment(blur)
+        double yc = by;
+        const double s = std::sqrt(yc < 0.0 ? 0.0 : (yc > 1.0 ? 1.0 : yc));
+        double fl = 1.0 + yc * 4.0;
+        if (fl < 0.0) fl = 0.0;
+        else if (fl > 1.0) fl = 1.0;
+        double t = (yc + 0.02) / 0.08;
+        if (t < 0.0) t = 0.0;
+        else if (t > 1.0) t = 1.0;
+        t = t * t * (3.0 - 2.0 * t);
+        const double omt = 1.0 - t;
+        double box = (((bx * sb_x + by * sb_y) + bz * sb_z) - SB_LO) / SB_SPAN;
+        if (box < 0.0) box = 0.0;
+        else if (box > 1.0) box = 1.0;
+        const double sb_add = SOFTBOX * box * box * (3.0 - 2.0 * box);
+        double e0 = (ENV_GND_0 + ENV_FL_D0 * fl) * omt + (ENV_HOR_0 + ENV_SKY_D0 * s) * t + sb_add;
+        double e1 = (ENV_GND_1 + ENV_FL_D1 * fl) * omt + (ENV_HOR_1 + ENV_SKY_D1 * s) * t + sb_add;
+        double e2 = (ENV_GND_2 + ENV_FL_D2 * fl) * omt + (ENV_HOR_2 + ENV_SKY_D2 * s) * t + sb_add;
+        if (!env_one) {
+            e0 *= lt_env;
+            e1 *= lt_env;
+            e2 *= lt_env;
+        }
+
+        double occ, occ_dir, spec_occ_term;
+        if (use_ao_direct) {
+            occ = ao_1d[i];
+            if (occ < 0.0) occ = 0.0;
+            else if (occ > 1.0) occ = 1.0;
+            occ_dir = 1.0 + DIR_OCC * (occ - 1.0);
+            if (occ_dir < 0.0) occ_dir = 0.0;
+            else if (occ_dir > 1.0) occ_dir = 1.0;
+            spec_occ_term = occ_dir;
+        } else {
+            occ = static_cast<double>(occ_1d[i]);
+            occ_dir = occ * 1.6;
+            if (occ_dir < 0.0) occ_dir = 0.0;
+            else if (occ_dir > 1.0) occ_dir = 1.0;
+            spec_occ_term = occ;
+        }
+
+        const double ambient = (gnd + sky_minus_gnd * (1.0 + ny) * 0.5) * occ;
+        double nl = (nx * lx + ny * ly) + nz * lz;
+        if (nl < 0.0) nl = 0.0;
+        const double lambert = nl * key_mul;
+
+        double hx = lx - rx, hy = ly - ry, hz = lz - rz;
+        const double hlen = std::sqrt((hx * hx + hy * hy) + hz * hz);
+        hx /= hlen;
+        hy /= hlen;
+        hz /= hlen;
+        double ndh = (nx * hx + ny * hy) + nz * hz;
+        if (ndh < 0.0) ndh = 0.0;
+        const double spec = sh_highlight * std::pow(ndh, sh_power) * lt_spec;
+
+        const double light_sum = ambient + lambert * occ_dir;
+        double d0 = b0 * light_sum;
+        double d1 = b1 * light_sum;
+        double d2 = b2 * light_sum;
+
+        double o0, o1, o2;
+        if (chrome_mask >= 0.0) {
+            const double cm_occ = chrome_mask * occ_dir;
+            const double sp_cm = (spec * chrome_mask) * spec_occ_term;
+            o0 = d0 + e0 * cm_occ + sp_cm;
+            o1 = d1 + e1 * cm_occ + sp_cm;
+            o2 = d2 + e2 * cm_occ + sp_cm;
+        } else {
+            if (!diff_one) {
+                d0 *= sh_diffuse;
+                d1 *= sh_diffuse;
+                d2 *= sh_diffuse;
+            }
+            const double r = f * sh_reflect;
+            const double spec_occ = spec * spec_occ_term;
+            if (mat_mode == 3) {
+                const double ro = r * occ;
+                o0 = d0 + e0 * b0 * ro + spec_occ;
+                o1 = d1 + e1 * b1 * ro + spec_occ;
+                o2 = d2 + e2 * b2 * ro + spec_occ;
+            } else {
+                const double omr = 1.0 - r;
+                const double ro = r * occ_dir;
+                o0 = d0 * omr + e0 * ro + spec_occ;
+                o1 = d1 * omr + e1 * ro + spec_occ;
+                o2 = d2 * omr + e2 * ro + spec_occ;
+            }
+        }
+        out_rgb[i * 3 + 0] = static_cast<float>(o0);
+        out_rgb[i * 3 + 1] = static_cast<float>(o1);
+        out_rgb[i * 3 + 2] = static_cast<float>(o2);
+        out_f[i] = static_cast<float>(f);
+    }
+    return 0;
 }
