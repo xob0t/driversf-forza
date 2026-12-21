@@ -808,7 +808,8 @@ def digital_displays(
     if not patches:
         return None, {"skipped": "no display off the steering wheel", **moved}, {}
     try:
-        dash = dash_scene.Dash(own[0].with_suffix(""), media, is_fm4=(version == 2))
+        dash = dash_scene.Dash(own[0].with_suffix(""), media)
+        dash.is_fm4 = version == 2
         redline = getattr(forza, "redline", 0.0) or dash.number("TACH_MAX")
         needs_rpm = (
             any(dash.bound(k) is not None for k in digital_dash.RPM_METERS)
