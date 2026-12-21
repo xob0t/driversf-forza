@@ -746,3 +746,100 @@ def test_misnamed_non_side_sections_stay_excluded():
     tris = g.triangles()
     assert {r for _, r in tris} == {"surface"}
     assert not donors.taken
+
+
+def test_steeply_sloped_host_door_windows_classify_as_side_donors():
+    """Steeply sloped (>45 deg tumblehome) vanilla door windows (like Countach 210 at
+    52.7 deg) classify as sideways side donors (kind="side", side=+/-1), frame along -z
+    like side glass, and serve side windows instead of rear windows (#775)."""
+    # ~53 deg inward tumblehome matching Countach 210 (dx=0.28, dy=0.21, dz=1.04)
+    right_quad = _sloped_side_quad(-0.80, -0.52, 0.08, 0.29, -0.24, 0.80)
+    left_quad = _sloped_side_quad(0.80, 0.52, 0.08, 0.29, -0.24, 0.80)
+    assert not glass._sideways(right_quad) and not glass._sideways(left_quad)
+
+    r_crack = (((-0.66, 0.18, 0.20), (-0.66, 0.18, 0.25), (-0.65, 0.19, 0.25)), CRACK_UV, (0.5,) * 3)
+    l_crack = (((0.66, 0.18, 0.20), (0.66, 0.18, 0.25), (0.65, 0.19, 0.25)), CRACK_UV, (0.5,) * 3)
+    front = _host_window((0, 5), 1.4, 0.7, 0.9, [])
+    rear = _host_window((0, 23), 0.6, 0.12, -0.6, [])
+    right_door = glass.HostWindow(
+        (5, 6),
+        [(p, SMEAR_UV, (0.5,) * 3) for p in right_quad] + [r_crack],
+        [r_crack],
+        car=210,
+        exterior=right_quad,
+    )
+    left_door = glass.HostWindow(
+        (7, 8),
+        [(p, SMEAR_UV, (0.5,) * 3) for p in left_quad] + [l_crack],
+        [l_crack],
+        car=210,
+        exterior=left_quad,
+    )
+    glass.host_kinds([front, rear, right_door, left_door])
+
+    assert (front.sideways, front.kind, front.side) == (False, "front", 0)
+    assert (rear.sideways, rear.kind, rear.side) == (False, "rear", 0)
+    assert (right_door.sideways, right_door.kind, right_door.side) == (True, "side", -1)
+    assert (left_door.sideways, left_door.kind, left_door.side) == (True, "side", 1)
+
+    # Framed along -z (u axis has |a_z| > 0.9), not along x like a rear window
+    assert abs(right_door.frame[0][2]) > 0.9 and abs(left_door.frame[0][2]) > 0.9
+
+    # DonorSets have kind="side" and side=+/-1
+    dr, dl = glass.donor_set(right_door), glass.donor_set(left_door)
+    assert dr is not None and (dr.kind, dr.side) == ("side", -1)
+    assert dl is not None and (dl.kind, dl.side) == ("side", 1)
+
+    # A converted rear window does NOT pick the sloped doors; converted side windows do.
+    donors = glass.Donors(windows=[front, rear, right_door, left_door], eye_z=0.0)
+    g = glass.InteriorGlass(host=donors)
+    for pts in _quad(-0.5, 0.5, 0.2, 0.6, -1.0):
+        g.add("glassR", pts, [(0.0, 0.0, -1.0)] * 3, [0.5] * 3, b"\x00\x17\x00\x01")
+    for pts in right_quad:
+        g.add("glassRF", pts, [glass._unit((-0.21, 0.28, 0.0))] * 3, [0.5] * 3, b"\x05\x06\x00\x01")
+    for pts in left_quad:
+        g.add("glassLF", pts, [glass._unit((0.21, 0.28, 0.0))] * 3, [0.5] * 3, b"\x07\x08\x00\x01")
+    g.triangles()
+    assert g.report["glassr/rear"].get("host_window") is None
+    assert g.report["glassrf/side_front"]["host_window"] == [5, 6]
+    assert g.report["glasslf/side_front"]["host_window"] == [7, 8]
+    assert g.report["glassrf/side_front"]["donor_rms_mm"] == 0.0
+    assert g.report["glasslf/side_front"]["donor_rms_mm"] == 0.0
+
+
+def test_host_window_sideways_excludes_wraparound_rear_and_split_rear_doors():
+    """Wraparound windscreens/rear windows spanning x=0 (even when ay > ax > az) and
+    single-sided rear barn doors facing aft (az > ax, like Vandura 200) stay non-sideways
+    with side=0 (#775)."""
+    # Wraparound rear window spanning x=0 with ax > az and ay > ax
+    wrap_rear = _sloped_side_quad(0.75, 0.45, 0.30, 0.50, -1.4, -0.5) + _sloped_side_quad(
+        -0.75, -0.45, 0.30, 0.50, -1.4, -0.5
+    )
+    ax, ay, az = glass._projected_areas(wrap_rear)
+    assert ay > ax > az
+    w_wrap = glass.HostWindow((0, 0), [(p, SMEAR_UV, (0.5,) * 3) for p in wrap_rear], [])
+    assert not w_wrap.sideways and w_wrap.side == 0
+
+    # Single-sided rear barn door on x < 0 facing -z (az >> ax)
+    barn = _quad(-0.60, -0.05, 1.10, 1.55, -2.60)
+    w_barn = glass.HostWindow((20, 24), [(p, SMEAR_UV, (0.5,) * 3) for p in barn], [])
+    assert not w_barn.sideways and w_barn.side == 0
+
+
+def test_exterior_matches_keeps_steeply_tumbled_side_glass():
+    """_exterior_matches keeps >45 deg tumbled exterior triangles on side HostWindows
+    while rejecting opposite-side triangles and fore/aft edge strips (#775)."""
+    right_quad = _sloped_side_quad(-0.80, -0.52, 0.08, 0.29, -0.24, 0.80)
+    left_quad = _sloped_side_quad(0.80, 0.52, 0.08, 0.29, -0.24, 0.80)
+    fore_edge = _quad(-0.80, -0.78, 0.08, 0.29, 0.80)
+    w_right = glass.HostWindow((5, 6), [(p, SMEAR_UV, (0.5,) * 3) for p in right_quad], [])
+    assert w_right.sideways and w_right.side == -1
+    assert all(glass._exterior_matches(p, w_right) for p in right_quad)
+    assert not any(glass._exterior_matches(p, w_right) for p in left_quad)
+    assert not any(glass._exterior_matches(p, w_right) for p in fore_edge)
+
+    # Non-sideways windscreen keeps fore/aft triangles and rejects sideways edge strips
+    w_front = _host_window((0, 5), 1.4, 0.7, 1.0, [])
+    side_strip = (((0.70, 0.0, 0.99), (0.70, 0.0, 1.01), (0.70, 0.7, 1.01)),)
+    assert glass._exterior_matches(_quad(-0.7, 0.7, 0.0, 0.7, 1.0)[0], w_front)
+    assert not glass._exterior_matches(side_strip[0], w_front)

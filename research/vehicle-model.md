@@ -288,12 +288,28 @@ Vantage '77 and Barracuda '68: `glass*F` ahead of eye on 1,094/1,094, `glass*R` 
 871/905, `glass*M` ahead on 133/280), eligibility uses eye position (`Donors.eye_z`).
 
 **Rule (`glass.donor_library`, `glass.mismatch`, `InteriorGlass._kind`, `_match`):** All 527
-single-pane vanilla donor windows (141 windscreen, 117 rear, 141 left side, 128 right side)
-form the donor pool. Each converted windscreen, rear window, or side window whose front edge
-is at or ahead of `Donors.eye_z` picks the donor of its kind/side minimising the RMS corner
-move `sqrt(mean(|d|^2 + 2(1 - cos phi) * mean|r|^2))` relative to box centres (best pairs
-first, each donor used at most once per car). Side glass behind the eye and roof glass take
-none.
+single-pane vanilla donor windows (141 windscreen, 115 rear, 142 left side, 129 right side;
+previously 117 rear / 141 left / 128 right before #775) form the donor pool. Each converted
+windscreen, rear window, or side window whose front edge is at or ahead of `Donors.eye_z`
+picks the donor of its kind/side minimising the RMS corner move
+`sqrt(mean(|d|^2 + 2(1 - cos phi) * mean|r|^2))` relative to box centres (best pairs first,
+each donor used at most once per car). Side glass behind the eye and roof glass take none.
+
+**Steeply sloped vanilla side windows (`HostWindow.sideways`, `_sloped_side`, `_exterior_matches`,
+#775):** Rotating a side window inward around `z` past 45° tumblehome trades `ax` for `ay`
+while keeping `ax > az`, with every triangle on one side of `x = 0` (unlike wraparound
+windscreens/rear windows, which span `x = 0`, and split rear barn doors on `200`, which face
+aft with `az > ax`). Testing `_sideways(tris)` (`ax >= max(ay, az)`) alone misclassified
+vanilla Countach `210`'s door windows (`(5, 6)` at `52.8°`, `294` overlay tris; `(7, 8)` at
+`52.6°`, `648` tris) as `kind="rear", side=0` (and framed them along `x`), plus Diablo `211`
+quarter lights (`(0, 19)`/`(0, 22)`, `48.4°`, `ov=0`). Extending `HostWindow.sideways` with
+`_sloped_side` and accepting `_sideways([pts]) or ax > az` for side-window exterior triangles
+in `host_windows` moves `210 (5, 6)`/`(7, 8)` to `kind="side", side=-1/+1` with all `20/20`
+exterior triangles kept (and preserves `0 / 215,734` identity-move drops across all 527
+donors). Roster survey (704 non-stub cockpits, 2,737 matched windows): 12 cars / 12 side
+windows change donor — 9 switch onto Countach `210` doors (4 right -> `(5, 6)`, 5 left ->
+`(7, 8)`, RMS `-1.0..-2.2 mm`) and 3 improve by `0.5–0.9 mm` from steeper-tumblehome exterior
+triangles restored on `216 (6, 7)` and `272 (10, 10)`.
 
 **Held-out validation** (vanilla windows ranking all other cars of same kind/side):
 

@@ -1014,7 +1014,16 @@ class HostWindow:
 
     @cached_property
     def sideways(self) -> bool:
-        return _sideways([t[0] for t in self.tris])
+        """Whether this window faces sideways rather than fore/aft.
+
+        Conventional side windows satisfy `_sideways` (`ax >= max(ay, az)`).
+        Steeply sloped side windows whose inward tumblehome exceeds 45 deg
+        (vanilla Countach 210 doors at 52.7 deg, Diablo 211 quarter lights at
+        48.4 deg, #775) satisfy `_sloped_side`: `ax > az` on one side of
+        `x = 0`, while wraparound windscreens/rear windows span `x = 0` and
+        split rear doors face aft (`az > ax`)."""
+        tris = [t[0] for t in self.tris]
+        return _sideways(tris) or _sloped_side(tris)
 
     @cached_property
     def side(self) -> int | None:
@@ -1109,8 +1118,36 @@ def _sideways(tris) -> bool:
     return ax >= max(ay, az)
 
 
+def _sloped_side(tris) -> bool:
+    """A single-sided window tilted inward past 45 deg tumblehome (`ay > ax > az`,
+    all triangle centroids on one side of `x = 0`). Rotating a side window inward
+    around z trades `ax` for `ay` while keeping `ax > az`; wraparound windscreens
+    and rear windows span `x = 0`, and split rear doors face aft (`az > ax`)."""
+    if not tris:
+        return False
+    ax, _, az = _projected_areas(tris)
+    if ax <= az:
+        return False
+    xs = [sum(p[0] for p in t) / 3 for t in tris]
+    return not (min(xs) < 0.0 < max(xs))
+
+
+def _exterior_matches(pts, window: HostWindow) -> bool:
+    """Whether an exterior glass triangle `pts` on `window.s9` faces like `window`
+    and (for side glass) lies on its side. Steeply tumbled side windows (like
+    Countach 210's 52.7 deg doors) have exterior triangles with `ay > ax > az`,
+    so side windows accept `_sideways([pts]) or ax > az` rather than `_sideways`
+    alone (#775)."""
+    if window.sideways:
+        ax, _, az = _projected_areas([pts])
+        facing = _sideways([pts]) or ax > az
+    else:
+        facing = not _sideways([pts])
+    return facing and (not window.side or (sum(p[0] for p in pts) > 0) == (window.side > 0))
+
+
 def host_kinds(windows: list[HostWindow]) -> list[HostWindow]:
-    """Set each host window's kind: "side" when it faces sideways (_sideways);
+    """Set each host window's kind: "side" when it faces sideways (`HostWindow.sideways`);
     of the others, the frontmost (largest centre z) is the windscreen ("front")
     and the rest are "rear". Vanilla interiors don't sit their windscreen on a
     fixed side of z = 0 (on the 212 at z +1.0, on the 248 at -0.04), so the order
@@ -1208,11 +1245,7 @@ def host_windows(stream, vehc, car: int | None = None, exterior=None) -> list[Ho
         for _, s9s, pts in _glass_triangles(stream, exterior, (2,)):
             outside[tuple(s9s[0])].append(tuple(pts))
         for w in windows:
-            w.exterior = [
-                pts
-                for pts in outside.get(tuple(w.s9), ())
-                if _sideways([pts]) == w.sideways and (not w.side or (sum(p[0] for p in pts) > 0) == (w.side > 0))
-            ]
+            w.exterior = [pts for pts in outside.get(tuple(w.s9), ()) if _exterior_matches(pts, w)]
     return windows
 
 
@@ -1606,11 +1639,7 @@ class InteriorGlass:
             return True
         if key not in _SIDE_SECTIONS:
             return False
-        ax, _, az = _projected_areas(tris)
-        if ax <= az:
-            return False
-        xs = [sum(p[0] for p in t) / 3 for t in tris]
-        return not (min(xs) < 0.0 < max(xs))
+        return _sloped_side(tris)
 
     def _kind(self, group: str) -> tuple[str, int] | None:
         """(kind, side) of the vanilla windows a converted window takes its set from:
