@@ -347,6 +347,41 @@ class FleetModel:
         self.cache: dict[int, tuple[bool, list[float]]] = {}
         self._xs: list[list[float]] = [r["x"] for r in self.rows]
         self._a: list[list[float]] | None = _ridge_matrix(self._xs, 1e-2) if self._xs else None
+        self._p358_beta: list[float] | None = None
+        self._p358_ready: bool = False
+
+    def p358_coefficients(self) -> list[float] | None:
+        """Log-linear ridge fit (1e-3) of engine friction p358 on
+        [1, ln(p18), ln(p42), ln(p0), ln(p523), ln(power_kW)] over multi-gear vanilla cars.
+        In FUN_008C3CF0 net engine torque is 0.25*p18*curve(w) - p358*w, so p358 scales
+        with p18*p523/p42 and shifts with mass and power class. Handling values are an
+        authored domain (AGENTS.md). Held out (research/handling.md, "Held-out validation
+        of the handling fits", #462): refitted without each pair's model, MAD 1.305 / 1.120
+        (|log| mean 0.3074 / 0.2614) over 48 / 47 multi-gear pairs vs 1.495 / 1.314 for
+        donor x p18, 1.354 / 1.170 for nested engine medoid and 1.501 / 1.320 for host
+        (beats host 28/48, nested medoid 30/48); handling_sim 60-100 0.088/0.162 vs
+        0.101/0.166, matched 60-150 0.156 vs 0.202 (7+/4-), v60 4.9/5.8 vs 5.0/5.9."""
+        if not self._p358_ready:
+            self._p358_ready = True
+            xs, ys = [], []
+            for r in self.rows:
+                rp = r["params"]
+                if value(rp, 282) <= 1.5:
+                    continue
+                p0, p18, p42, p523, p358 = (value(rp, k) for k in (0, 18, 42, 523, 358))
+                if min(p0, p18, p42, p523, p358) > 0:
+                    xs.append([1.0, math.log(p18), math.log(p42), math.log(p0), math.log(p523), r["x"][2]])
+                    ys.append(math.log(p358))
+            if len(xs) >= 6:
+                self._p358_beta = ridge_fit(xs, ys, 1e-3)
+        return self._p358_beta
+
+    def predict_p358(self, p18: float, p42: float, p0: float, p523: float, power_kw: float) -> float | None:
+        beta = self.p358_coefficients()
+        if beta is None or min(p18, p42, p0, p523, power_kw) <= 0:
+            return None
+        x = [1.0, math.log(p18), math.log(p42), math.log(p0), math.log(p523), math.log(power_kw)]
+        return math.exp(sum(b * xi for b, xi in zip(beta, x)))
 
     def coefficients(self, pid: int) -> tuple[bool, list[float]]:
         if pid not in self.cache:
@@ -651,6 +686,14 @@ def gear_rule(ctx: Context, rule: str, p160: float, p42: float, p360: float, z: 
 # on handbrake flicks and drift recovery across the 6-car paired VM dyno suite.
 FEEL_DONOR_COUNT = 5
 FEEL_YEAR_WINDOW = 20
+# Aero drag (p509) median over the closest DRAG_DONOR_COUNT same-drivetrain neighbors
+# (within FEEL_YEAR_WINDOW years, keeping host on same-model / family hosts). Handling
+# values are an authored domain (AGENTS.md). Held out (research/handling.md, "Held-out
+# validation of the handling fits", #462): cuts p509 MAD error from 0.792 (host H) to
+# 0.671 (-15.3%, MAE 0.01106 vs 0.01317) across the 48 pairs, cuts matched 60-150 from
+# 0.240 to 0.201 (5+/2-), and filters high-drag host outliers such as 127 Giulietta
+# (0.035) on FWD ports while staying tighter in body/aero class than the 5-host median.
+DRAG_DONOR_COUNT = 3
 FEEL_GROUPS = {
     "steering": (298, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 470),
     "assists": (344, 345, 351, 352, 353, 354, 373, 374, 375, 411, 496, 510, 511),
@@ -661,6 +704,14 @@ FEEL_GROUPS = {
     # its 0-30 mph back from 1.38 to 0.73 s with 228's 355, 356, 358 and 516 (run
     # 20261022-073627), while its drivetrain set, CoG and tyre stiffness did nothing.
     "engine": (355, 356, 357, 358, 359, 362, 364, 569),
+    # Torque curve shape (p522 idle, p523 redline, p524 peak position): taken whole from
+    # the 5-host feel medoid so single-host curve outliers (e.g. 127 Giulietta p524=0.316,
+    # 255 RS6 p523=0.417, 206 XF-R p524=0.350) do not starve ported cars at high rpm.
+    # Handling values are an authored domain (AGENTS.md). Held out (research/handling.md,
+    # "Held-out validation of the handling fits", #462): cuts MAD on all three knots over
+    # the 48 pairs (p522 0.540->0.474, p523 0.893->0.785, p524 1.031->0.871) and raises
+    # 5h/20y nested feel selection from 30/48 to 38/48 folds.
+    "torque_curve": (522, 523, 524),
 }
 
 
@@ -685,6 +736,38 @@ def feel_donor(ctx: Context, pids: tuple[int, ...]) -> dict:
         return sum(abs(value(a["params"], p) - value(b["params"], p)) / ctx.scales.get(p, 1.0) for p in pids)
 
     return min(cands, key=lambda c: (sum(dist(c, o) for o in cands), c["id"] != ctx.host["id"]))
+
+
+def _aero_drag_median(ctx: Context) -> float | None:
+    """Median p509 over the closest DRAG_DONOR_COUNT feel neighbors (keeps host when fewer)."""
+    nbs = ctx.neighbors[:DRAG_DONOR_COUNT]
+    if len(nbs) < DRAG_DONOR_COUNT:
+        return None
+    return statistics.median(value(n["params"], 509) for n in nbs)
+
+
+def _engine_friction(ctx: Context, new: dict[int, float]) -> tuple[float, str] | None:
+    """Engine friction p358 from the fleet's multi-gear log-linear fit on
+    (p18, p42, p0, p523, power_kW) (FleetModel.predict_p358; research/handling.md, #462).
+    Replaces drivetrain-donor p18 scaling, which ignored redline p42 and copied high-friction
+    civilian/economy donors (e.g. 274 Scirocco Civ, 179 Neon, 258 Beetle Conv) onto faster
+    high-revving ports. Falls back to donor (p18/p42) scaling on tiny synthetic test fleets."""
+    b = ctx.base
+    p0 = new.get(0, value(b, 0))
+    p18 = new.get(18, value(b, 18))
+    p42 = new.get(42, value(b, 42))
+    p523 = new.get(523, value(b, 523))
+    pred = ctx.model.predict_p358(p18, p42, p0, p523, ctx.specs.power)
+    if pred is not None:
+        return pred, "engine friction fit"
+    donor = ctx.drive_donor or ctx.host
+    p18_donor, p42_donor = value(donor["params"], 18), value(donor["params"], 42)
+    if p18_donor > 0 and p42 > 0:
+        return (
+            value(donor["params"], 358) * (p18 / p18_donor) * (p42_donor / p42),
+            f"engine set from {donor['id']} x p18/p42",
+        )
+    return None
 
 
 def build(
@@ -737,26 +820,15 @@ def build(
                 for pid in pids:
                     if rules.get(pid, "H") == "H":
                         put(pid, value(donor["params"], pid), f"{group} from {donor['id']}")
-    # Engine friction follows the torque it spins against (p355 uses validated rule A in RULES).
+        drag = _aero_drag_median(ctx) if rules.get(509, "H") == "H" else None
+        if drag is not None:
+            put(509, drag, f"aero drag median of {DRAG_DONOR_COUNT} hosts")
+    # Engine friction follows the torque, redline, curve, mass and power it spins against
+    # (p355 uses validated rule A in RULES; research/handling.md, #462).
     if engine_scale and not ctx.same_model:
-        # Engine friction: the drivetrain donor's (best-ranked host with the car's
-        # drivetrain), x new p18 / donor p18, preserving the donor's friction-to-torque
-        # ratio in FUN_008C3CF0 (0.25 x p18 - p358 x rpm). TODO(fit, #516): held out on the
-        # zero-leakage nested handling_sim base (research/handling.md, "Held-out validation
-        # of the handling fits"), it beats unscaled baselines on 60-100 / v20 / v60 (matched
-        # 60-100 0.165 vs 0.197 host, 0.206 unscaled donor; 0.161 vs 0.187 nested medoid;
-        # v20 5.9 vs 6.7 / 6.7 / 7.2 mph), but loses raw parameter MAD (1.495 vs 1.340
-        # nested medoid / 1.361 3h-10y medoid with ctx.family), loses matched 60-150 to fleet pred A (0.214
-        # vs 0.149, 2+/9-) and fleet median (0.202 vs 0.151, 3+/8-), and leaves the Scirocco
-        # R FWD slowness (#462).
-        donor = ctx.drive_donor or ctx.host
-        p18_new, p18_donor = new.get(18, value(b, 18)), value(donor["params"], 18)
-        if p18_donor > 0:
-            put(
-                358,
-                value(donor["params"], 358) * p18_new / p18_donor,
-                f"engine set from {donor['id']} x p18 {p18_new:.0f}/{p18_donor:.0f}",
-            )
+        fric = _engine_friction(ctx, new)
+        if fric is not None:
+            put(358, fric[0], fric[1])
     drive_group = DRIVE_GROUP if drive_set else ()
     donor = ctx.drive_donor
     if drive_group and donor is not None and donor["id"] != ctx.host["id"]:

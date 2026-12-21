@@ -197,9 +197,12 @@ def test_heldout_validated_rules_and_limits():
     assert 509 not in D.RULES  # keeps host value (H)
     assert D.RULES[13] == "F" and D.RULES[369] == "F"
     assert D.RULES[366] == "A" and D.RULES[367] == "A" and D.RULES[368] == "M"
-    # Feel-set donor counts: 5 hosts within 20 model years (48/48 folds for 5 hosts, #522).
+    # Feel-set donor counts: 5 hosts within 20 model years (48/48 folds for 5 hosts, #522),
+    # torque curve as a whole feel set, and 3-host aero drag median (#462).
     assert D.FEEL_DONOR_COUNT == 5
     assert D.FEEL_YEAR_WINDOW == 20
+    assert D.DRAG_DONOR_COUNT == 3
+    assert D.FEEL_GROUPS["torque_curve"] == (522, 523, 524)
 
 
 def test_f_limit_clamps_at_half_and_rules_apply():
@@ -290,8 +293,11 @@ def test_f_limit_clamps_at_half_and_rules_apply():
     new, _ = D.build(ctx, feel="medoid")
     out = dict(ctx.base)
     out.update(new)
-    # p509 keeps host 200's 0.04 (not mass-scaled to 0.04 * 2000/1200 = 0.0667).
-    assert math.isclose(out[509], 0.04, rel_tol=1e-6)
+    # p509 uses the 3-host median (0.04, 0.03, 0.02 -> 0.03; not mass-scaled to 0.0667).
+    assert math.isclose(out[509], 0.03, rel_tol=1e-6)
+    # p358 uses FleetModel.predict_p358 on the multi-gear fleet rows.
+    want_p358 = ctx.model.predict_p358(out[18], out[42], out[0], D.value(out, 523), specs.power)
+    assert want_p358 is not None and math.isclose(out[358], want_p358, rel_tol=1e-6)
     # p355 uses FleetModel rule A prediction (not rule R).
     assert math.isclose(out[355], ctx.model.predict(355, specs), rel_tol=1e-6)
     # p1 and p2 use FleetModel rule A prediction.
@@ -299,6 +305,141 @@ def test_f_limit_clamps_at_half_and_rules_apply():
     assert math.isclose(out[2], ctx.model.predict(2, specs), rel_tol=1e-6)
     # Cockpit hand anchors 538/559 are untouched.
     assert out[538] == 0.05 and out[559] == -0.05
+
+
+def test_p358_fit_and_torque_curve_medoid_and_family_behaviour():
+    # Issue #462: p358 log-linear fit uses multi-gear rows (excluding single-gear EVs),
+    # scales inversely with redline p42 and avoids inheriting high-friction civilian donor p358
+    # even on a family host (such as VW_SciroccoR_11 on 274 VW_Scirocco_2010_Civ), while
+    # family hosts still keep the host's torque curve and p509.
+    from unittest import mock
+
+    from dsfforza.build import host_select as HS
+
+    car = _forza_car(42.0)
+    car.mass = 1350.0
+    car.redline = 8000.0
+    fleet = {}
+    # 7 multi-gear hosts + 1 single-gear EV outlier (p282=1, p358=0.09) + host 200 with high civ friction & freak curve
+    rows = (
+        (
+            1350.0,
+            150.0,
+            220.0,
+            2009.0,
+            500.0,
+            6500.0,
+            0.0090,
+            0.50,
+            0.65,
+            0.31,
+            0.035,
+            5.0,
+        ),  # 200: high civ friction + low p524 + high drag
+        (1400.0, 200.0, 300.0, 2010.0, 600.0, 6500.0, 0.0060, 0.60, 0.75, 0.50, 0.015, 6.0),  # 201
+        (1300.0, 180.0, 260.0, 2008.0, 550.0, 7000.0, 0.0050, 0.60, 0.75, 0.52, 0.012, 6.0),  # 202
+        (1500.0, 250.0, 360.0, 2011.0, 680.0, 7500.0, 0.0055, 0.60, 0.72, 0.55, 0.018, 6.0),  # 203
+        (1200.0, 140.0, 200.0, 2007.0, 450.0, 7000.0, 0.0040, 0.55, 0.70, 0.53, 0.014, 5.0),  # 204
+        (1800.0, 320.0, 480.0, 2010.0, 800.0, 6000.0, 0.0090, 0.65, 0.70, 0.58, 0.020, 6.0),  # 205
+        (2100.0, 260.0, 520.0, 2009.0, 720.0, 5500.0, 0.0100, 0.70, 0.65, 0.48, 0.025, 5.0),  # 206
+        (
+            1700.0,
+            111.0,
+            370.0,
+            2011.0,
+            2500.0,
+            2000.0,
+            0.0900,
+            0.30,
+            0.50,
+            0.30,
+            0.035,
+            1.0,
+        ),  # 207: EV (p282=1, excluded)
+    )
+    for i, (w, kw, tq, yr, p18, p42, p358, p522, p523, p524, p509, p282) in enumerate(rows, start=200):
+        fleet[i] = {
+            "id": i,
+            "params": {
+                0: w,
+                1: 2500.0,
+                2: 2800.0,
+                13: 8.0,
+                18: p18,
+                40: 650.0,
+                42: p42,
+                160: 140.0,
+                275: -0.3,
+                276: 0.35,
+                277: 0.55,
+                278: 0.75,
+                279: 1.0,
+                282: p282,
+                298: 40.0,
+                345: 0.5,
+                355: 0.008,
+                356: 0.01,
+                358: p358,
+                360: 0.33,
+                361: 0.25,
+                366: 0.2,
+                367: 8500.0,
+                368: 900.0,
+                369: 8500.0,
+                392: 2.6,
+                505: 1.1,
+                509: p509,
+                522: p522,
+                523: p523,
+                524: p524,
+            },
+            "stats": {
+                "WeightMetric": str(w),
+                "PowerMetric": str(kw),
+                "TorqueMetric": str(tq),
+                "Drivetrain": "RWD",
+                "Year": str(int(yr)),
+            },
+            "wheelbase": 2.6,
+            "track": 1.55,
+            "hub_y": -0.35,
+            "axle_mid": 0.0,
+            "wheels": 4,
+            "category": "Sports",
+            "model": f"Host_{i}",
+            "problems": [],
+        }
+
+    specs = D.Specs(1350.0, 200.0, 280.0, "RWD", 2010.0)
+    order = [200, 201, 202, 203, 204, 205, 206]
+    with (
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car.media}),
+        mock.patch.object(HS, "survey", return_value=[]),
+    ):
+        ctx = D.context(200, car.media, fleet, order, car=car, dbs=[])
+    # Single-gear EV row (207) does not distort p358 prediction; higher redline lowers p358.
+    p358_6500 = ctx.model.predict_p358(600.0, 6500.0, 1350.0, 0.75, 200.0)
+    p358_8500 = ctx.model.predict_p358(600.0, 8500.0, 1350.0, 0.75, 200.0)
+    assert p358_6500 is not None and p358_8500 is not None
+    assert p358_8500 < p358_6500
+    assert 0.003 < p358_6500 < 0.008
+
+    # Non-family host: torque_curve medoid replaces host 200's freak p524=0.31, p509 uses 3-host median (0.015).
+    new, _ = D.build(ctx, feel="medoid")
+    out = {**ctx.base, **new}
+    assert out[524] > 0.45
+    assert math.isclose(out[509], 0.015, rel_tol=1e-6)
+    # p358 is NOT inflated by host 200's 0.009 civ friction.
+    assert out[358] < 0.007
+
+    # Family host: keeps host's torque_curve (0.31) and p509 (0.035), but still uses fitted p358.
+    ctx_fam = D.Context(**{**ctx.__dict__, "family": True})
+    new_fam, _ = D.build(ctx_fam, feel="medoid")
+    out_fam = {**ctx_fam.base, **new_fam}
+    assert math.isclose(out_fam[524], 0.31, rel_tol=1e-6)
+    assert math.isclose(out_fam[509], 0.035, rel_tol=1e-6)
+    assert out_fam[358] < 0.007
 
 
 def test_handling_heldout_cache_fingerprint_tracks_config() -> None:
