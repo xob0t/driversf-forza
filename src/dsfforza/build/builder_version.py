@@ -5,11 +5,13 @@ A built car is reused when all of these match the earlier build:
 
 - the builder version (`current`);
 - its media, with the same port_car options;
-- its build ID (spool ID: the conversion writes it into more than the ID fields, e.g. its
-  resource UIDs and Wwise IDs);
 - its own source (`source_identity`): the disc it comes from by identity (the disc's
   name, e.g. "FM4 disc 1", from its default.xex) and its path on the disc, or its DLC pack
   by name; not the file name or path of the image or the pack.
+
+Converted chunks are ID-neutral beyond the four ID fields (`clone_vehicle.ID_FIELDS`)
+that the merge and `dsfcars.asi` rewrite to the target model ID, so a car built under one
+spool ID is reused under any other (#635).
 
 Anything else converts. Adding discs or DLC packs, or renaming or moving them, converts
 no car that doesn't come from them.
@@ -107,12 +109,11 @@ def source_identity(source: dict | None) -> dict:
 
 def car_key(job: dict) -> dict:
     """What a built car is reused by (the module docstring): its job's builder version,
-    media, requested options (a fallback build's job keeps them), build ID and source."""
+    media, requested options (a fallback build's job keeps them) and source."""
     return {
         "builder": job.get("builder"),
         "media": job.get("media"),
         "options": list(job.get("requested_options", job.get("port_options")) or []),
-        "spool_id": job.get("spool_id"),
         "source": source_identity(job.get("source")),
     }
 
@@ -126,7 +127,6 @@ KEY_NAMES = {
     "builder": "builder version",
     "media": "media",
     "options": "options",
-    "spool_id": "build ID",
     "source": "source",
 }
 

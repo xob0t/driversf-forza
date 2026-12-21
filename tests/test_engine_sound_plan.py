@@ -27,7 +27,7 @@ def _tried(templates: list[int], failing: set[int], fail_at: dict[int, float] | 
             raise RuntimeError(f"rebuilt bank invalid ({sbak})")
         return SimpleNamespace(report={}, max_seconds=max_seconds)
 
-    plan = es.Plan(None, None, "m", "FM4", 1, {}, templates, set(), None, "", log=lambda _m: None)
+    plan = es.Plan(None, None, "m", "FM4", {}, templates, set(), None, "", log=lambda _m: None)
     plan.template = lambda sid: (sid, b"")
     real, es.build_sound = es.build_sound, build_sound
     try:

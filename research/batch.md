@@ -306,7 +306,7 @@ uv run dsff port_batch build --out out/all2 --list roster.txt --reuse out/all --
 `sound/<media>/`) from an earlier build instead of converting again. `dsff install` passes
 the last finished build and any interrupted one.
 
-**The rule** (`src/dsfforza/build/builder_version.py`, #634; replaced path-sensitive
+**The rule** (`src/dsfforza/build/builder_version.py`, #634, #635; replaced path-sensitive
 `fingerprint.py` of #588/#636). A built car is reused when `work/<media>.job.json` matches:
 
 - **builder version**: release `VERSION` or git commit. Uncommitted changes to converter
@@ -314,11 +314,20 @@ the last finished build and any interrupted one.
   `pyproject.toml`, `uv.lock`, `.python-version`) mark it `+dirty`, disabling all reuse and
   car-store reads/writes;
 - **media** and requested `--port` options;
-- **build ID** (spool ID): it seeds resource UIDs (`uid_prefix`) and Wwise IDs
-  (`spool_id << 22 | hash`), not just the four `ID_FIELDS`, so a different ID requires
-  re-conversion;
 - **own source**: disc identity (`FH1`, `FM4 disc 1`, from `default.xex`) and path on disc,
   or DLC pack name — never the host file path or filename.
+
+**ID-neutral chunks (#635):** resource UIDs (`uid_prefix("renew"|"geometry", "<game>:<media>")`)
+and Wwise engine-sound namespaces (`engine_sound.car_namespace(game, media)`: 23-bit FNV-1
+namespace from `dsfforza_<game>_<media>` with 9 local bits, 512 slots per bank) are seeded
+from the car's identity, not its build-time spool ID. Only the four `clone_vehicle.ID_FIELDS`
+(`VSVH+0`, `VO3D+0`, `SPID+0`, `UPVH+0x14`) in VEHC 0 hold the build ID, and merge
+(`port_batch.register_cars` via `new_id`) and `dsfcars.asi` (`pkg_set_ids`) rewrite them to
+the target ID. So a car built under any ID is reused from `--reuse`, `--resume` or the car
+store under any other ID (e.g. a 5-car build at IDs 1..5 taking full-roster store entries).
+Both resource/part UID clashes and Forza Wwise sound ID clashes are checked at merge
+(`port_car.uid_clashes`, `port_car.sound_clashes`) and by `car_manager` on `install` and
+`verify`.
 
 **ID stability across discs and packs:** `assign_ids` consumes the ID of an unbuildable
 listed car (and `--fm4-dlc-cars` inserts placeholders via `dlc_slots` for missing packs of

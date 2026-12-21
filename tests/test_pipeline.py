@@ -165,6 +165,30 @@ def test_merge_leaves_out_cars_with_uid_clashes():
     assert [(f["media"], f["cause"]) for f in failed] == [("B", "UID clash")]
 
 
+def test_merge_leaves_out_cars_with_wwise_sound_clashes():
+    """A Wwise sound ID clash fails only the clashing cars and re-merges the rest."""
+    calls = []
+
+    def register(_dsf, _out, results, _work, *_a, **_k):
+        media = [r["media"] for r in results]
+        calls.append(media)
+        if "B" in media:
+            return [{"media": m} for m in media], [], {"B": ("Wwise ID clash", ["deadbeef"])}
+        return [{"media": m} for m in media], [], {}
+
+    real = port_batch.register_cars
+    port_batch.register_cars = register
+    try:
+        results = [{"media": m, "spool_id": i} for i, m in enumerate("ABC", 1)]
+        cars, failed = port_batch.merge(Path("vanilla.sp"), Path("out.sp"), results, Path(), log=lambda _t: None)
+    finally:
+        port_batch.register_cars = real
+    assert calls == [["A", "B", "C"], ["A", "C"]]
+    assert [c["media"] for c in cars] == ["A", "C"]
+    assert [(f["media"], f["cause"]) for f in failed] == [("B", "Wwise ID clash")]
+    assert "deadbeef" in failed[0]["error"]
+
+
 def test_builders_keep_their_own_material_layouts():
     """forza2dsf.MATERIAL_LAYOUT is read only; each conversion's host materials live
     in its builders' layout (a second car in the same process saw the first's)."""

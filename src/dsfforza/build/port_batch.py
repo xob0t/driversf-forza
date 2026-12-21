@@ -30,13 +30,13 @@ tools module and exception), and the rest still ship. Extractions are cached
 in out/cache/<game>/<media>/ (port_car), and --resume reuses every car an
 earlier run in the same --out built with the same ID and options.
 --reuse DIR copies each car an earlier build made under the same builder version, with
-the same options, build ID and own source (its disc or DLC pack by identity;
-src/dsfforza/build/builder_version.py, work/<media>.job.json) and converts only the rest
-(repeat it for several builds; the first match wins); --verify-reuse N (default 2)
-converts N of the reused cars again and stops the build if any differs (research/batch.md,
-"Reuse"). Every build also takes cars from the car store all worktrees share and puts its
-own in, by the same rule (src/dsfforza/build/carstore.py; --no-store: neither). --roster
-is dsff install's selection and IDs.
+the same options and own source (its disc or DLC pack by identity;
+src/dsfforza/build/builder_version.py, work/<media>.job.json) under any model ID and
+converts only the rest (repeat it for several builds; the first match wins); --verify-reuse N
+(default 2) converts N of the reused cars again and stops the build if any differs
+(research/batch.md, "Reuse"). Every build also takes cars from the car store all worktrees
+share and puts its own in, by the same rule (src/dsfforza/build/carstore.py; --no-store:
+neither). --roster is dsff install's selection and IDs.
 
 ID policy (research/batch.md): the garage lists model IDs 0..303 only
 (research/gui-assets.md) and vanilla cars use 62..303, so the first cars of a
@@ -77,6 +77,7 @@ import contextlib
 import copy
 import datetime
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -1476,6 +1477,12 @@ class MultiStream:
             handle.close()
 
 
+def _unpack_clash(val) -> tuple[str, list[str]]:
+    if isinstance(val, tuple):
+        return val[0], list(val[1])
+    return "UID clash", list(val)
+
+
 def merge(
     dsf: Path,
     out: Path,
@@ -1489,26 +1496,30 @@ def merge(
 ) -> tuple[list[dict], list[dict]]:
     """Register every built car into a copy of the vanilla archive. Returns (entries
     of the manifest's "cars", failures found here). Cars that define a resource or
-    MODL part UID another vehicle defines too are left out (cause "UID clash") and
-    the rest are registered again, so one clash doesn't fail the whole batch. `write`
-    and `info`: as register_cars (the archive is written only when it fits in a CHNK)."""
+    MODL part UID or a Forza Wwise sound ID another vehicle defines too are left out
+    (cause "UID clash" or "Wwise ID clash") and the rest are registered again, so one
+    clash doesn't fail the whole batch. `write` and `info`: as register_cars (the
+    archive is written only when it fits in a CHNK)."""
     failed: list[dict] = []
     while True:
         cars, found, clashing = register_cars(dsf, out, results, work, log, root_limit, write=write, info=info)
         failed += found
         if not clashing:
             return cars, failed
-        log(f"UID clashes in {sorted(clashing)}; merging again without them (rebuild those cars)")
-        failed += [
-            {
-                **r,
-                "ok": False,
-                "cause": "UID clash",
-                "error": f"defines UIDs another vehicle defines too: {', '.join(clashing[r['media']][:4])}",
-            }
-            for r in results
-            if r["media"] in clashing
-        ]
+        log(f"UID/Wwise ID clashes in {sorted(clashing)}; merging again without them (rebuild those cars)")
+        for r in results:
+            if r["media"] not in clashing:
+                continue
+            cause, ids = _unpack_clash(clashing[r["media"]])
+            kind = "Wwise IDs" if cause == "Wwise ID clash" else "UIDs"
+            failed.append(
+                {
+                    **r,
+                    "ok": False,
+                    "cause": cause,
+                    "error": f"defines {kind} another vehicle defines too: {', '.join(ids[:4])}",
+                }
+            )
         left_out = {f["media"] for f in failed}
         results = [r for r in results if r["media"] not in left_out]
         if not results:
@@ -1612,6 +1623,18 @@ def register_cars(
                     for c in cars
                     if any(i in clashes for i in c["vehc"])
                 },
+            )
+        sclashes = port_car.sound_clashes(
+            stream,
+            entries,
+            {c["vehc"][0] for c in cars},
+            reserved=car_manager.archive_sound_ids(dsf, game=game_from_dsf(dsf)),
+        )
+        if sclashes:
+            return (
+                cars,
+                failed,
+                {c["media"]: ("Wwise ID clash", sclashes[c["vehc"][0]]) for c in cars if c["vehc"][0] in sclashes},
             )
         write_merged(out, stream, entries, len(cars), log, write=write, info=info, plan=plan)
     finally:
@@ -2401,12 +2424,12 @@ STORE = "car store"  # Reuse.taken_from for a car taken from the car store
 class Reuse:
     """build --reuse DIR: a car an earlier build in DIR made is copied instead of converted
     when the reuse rule holds (src/dsfforza/build/builder_version.py: the same builder
-    version, media and options, build ID and own source; its work/<media>.job.json records
-    them). --verify-reuse N converts N of the reused cars again and stops the build if any
-    comes out different. --reuse may be given more than once: each car is taken from the
-    first build that has a matching copy of it (src/dsfforza/build/install.py passes the
-    last finished build and an interrupted one). After them, the car store every worktree
-    shares (`store`, src/dsfforza/build/carstore.py), by the same rule."""
+    version, media and options, and own source; its work/<media>.job.json records them),
+    under any target spool ID. --verify-reuse N converts N of the reused cars again and
+    stops the build if any comes out different. --reuse may be given more than once: each
+    car is taken from the first build that has a matching copy of it (src/dsfforza/build/
+    install.py passes the last finished build and an interrupted one). After them, the car
+    store every worktree shares (`store`, src/dsfforza/build/carstore.py), by the same rule."""
 
     def __init__(self, args, work: Path, store=None):
         given = args.reuse if isinstance(args.reuse, list | tuple) else [args.reuse] if args.reuse else []
@@ -2492,12 +2515,14 @@ class Reuse:
         return {**report, "reused_from": str(source)}
 
     def _keep_report(self, media: str, report: dict) -> None:
-        """Write the refreshed report to work/<media>.json, which remerge reads. The file
-        taken is a hard link to the earlier build's (or the store's): a new file replaces
-        the link rather than writing through it."""
+        """Write the refreshed report to work/<media>.json (without transient new_id so its
+        spool_id keeps matching work/<media>.chnk on disk for remerge/store/render_compare).
+        The file taken is a hard link to the earlier build's (or the store's): a new file
+        replaces the link rather than writing through it."""
         path = self.work / f"{media}.json"
         temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(report, indent=1, default=str) + "\n", encoding="utf-8")
+        on_disk = {k: v for k, v in report.items() if k != "new_id"}
+        temp.write_text(json.dumps(on_disk, indent=1, default=str) + "\n", encoding="utf-8")
         temp.replace(path)
 
     def summary(self) -> None:
@@ -2558,7 +2583,7 @@ class Reuse:
             new = folder / f"{media}.chnk"
             if not results.get(media, {}).get("ok") or not new.exists():
                 self.verified[media] = "failed: " + str(results.get(media, {}).get("error", "no output"))[:200]
-            elif new.read_bytes() != (self.work / f"{media}.chnk").read_bytes():
+            elif not chunks_equal_id_neutral(new, self.work / f"{media}.chnk"):
                 self.verified[media] = "DIFFERENT"
             else:
                 self.verified[media] = "identical"
@@ -2634,6 +2659,52 @@ class Reuse:
         }
 
 
+def _normalize_chunk_id_bytes(raw: bytes) -> bytes | None:
+    """Copy `raw` (a 3-VEHC car chunk) with the four u32 `clone_vehicle.ID_FIELDS` of VEHC 0
+    zeroed in place; returns None when the file isn't a valid 3-VEHC CHNK holding one ID
+    across all four fields."""
+    from dsfforza.build.clone_vehicle import ID_FIELDS
+    from dsfforza.formats import chnk
+
+    try:
+        with io.BytesIO(raw) as stream:
+            root = chnk.read_chunk(stream, 0, depth=0)
+            if len(root.entries) != 3 or any(e.tag != "VEHC" for e in root.entries):
+                return None
+            vehc0 = chnk.read_chunk(stream, root.entries[0].offset)
+    except (ValueError, struct.error):
+        return None
+    offsets: list[tuple[str, int]] = []
+    for _, entry in chnk.walk(vehc0.entries):
+        rel = ID_FIELDS.get(entry.tag)
+        if rel is None or entry.children is not None or rel + 4 > entry.size:
+            continue
+        offsets.append((entry.tag, entry.offset + rel))
+    if sorted(tag for tag, _ in offsets) != sorted(ID_FIELDS):
+        return None
+    vals = {struct.unpack_from("<I", raw, off)[0] for _, off in offsets}
+    if len(vals) != 1:
+        return None
+    buf = bytearray(raw)
+    for _, off in offsets:
+        buf[off : off + 4] = b"\0\0\0\0"
+    return bytes(buf)
+
+
+def chunks_equal_id_neutral(a: Path, b: Path) -> bool:
+    """True when two car chunks are byte-for-byte identical, or differ only in the four
+    `clone_vehicle.ID_FIELDS` of VEHC 0 (one consistent ID per chunk)."""
+    raw_a, raw_b = a.read_bytes(), b.read_bytes()
+    if raw_a == raw_b:
+        return True
+    if len(raw_a) != len(raw_b):
+        return False
+    norm_a = _normalize_chunk_id_bytes(raw_a)
+    if norm_a is None:
+        return False
+    return norm_a == _normalize_chunk_id_bytes(raw_b)
+
+
 ENTRY_FROM_JOB = ("name", "year", "games_available", "source", "cache")
 
 
@@ -2642,13 +2713,21 @@ def refresh_entry(report: dict, job: dict) -> dict:
     and not from the conversion (ENTRY_FROM_JOB: its year and display name, the games it is
     on, its disc image's file name, the cache folder) set from this job: those aren't part
     of the reuse rule (builder_version.car_key), so they may differ from the build it was
-    made in (the FM4 discs added, a disc renamed)."""
+    made in (the FM4 discs added, a disc renamed). Also sets `new_id` when this job assigns
+    a different target spool ID than `report['spool_id']` (the ID inside the reused chunk)."""
     from dsfforza.build import port_car
     from dsfforza.build.forza_roster import Source
 
-    entry = report.get("entry")
+    out = dict(report)
+    chunk_id = out.get("spool_id")
+    target_id = job.get("spool_id")
+    if chunk_id is not None and target_id is not None and target_id != chunk_id:
+        out["new_id"] = target_id
+    else:
+        out.pop("new_id", None)
+    entry = out.get("entry")
     if not entry:
-        return report
+        return out
     fresh = port_car.car_entry(
         job["media"],
         job.get("year"),
@@ -2661,7 +2740,8 @@ def refresh_entry(report: dict, job: dict) -> dict:
         {},
         isos=[Path(p) for p in job["isos"]] if "isos" in job else None,
     )
-    return {**report, "entry": {**entry, **{k: fresh[k] for k in ENTRY_FROM_JOB}}}
+    out["entry"] = {**entry, **{k: fresh[k] for k in ENTRY_FROM_JOB}}
+    return out
 
 
 def cmd_build(args) -> None:
@@ -2816,7 +2896,7 @@ def resumed_report(job: dict, work: Path) -> dict | None:
     except ValueError:  # cut short by an earlier crash: build the car again
         return None
     same = builder_version.why_not(earlier, job) is None and earlier.get("dsf") == job["dsf"]
-    return report if same and report.get("ok") else None
+    return refresh_entry(report, job) if same and report.get("ok") else None
 
 
 def clear_work(work: Path, media: str) -> None:
@@ -3712,7 +3792,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--resume",
                 action="store_true",
-                help="reuse cars an earlier run in --out built with the same ID and options",
+                help="reuse cars an earlier run in --out built under the same version and options",
             )
             p.add_argument(
                 "--reuse",
@@ -3720,8 +3800,9 @@ def build_parser() -> argparse.ArgumentParser:
                 action="append",
                 metavar="DIR",
                 help="copy each car an earlier build in DIR made under the same builder version, with the "
-                "same options, build ID and own source (work/<media>.job.json) instead of converting it again "
-                "(research/batch.md, 'Reuse'); repeat to reuse from several builds (the first with a match wins)",
+                "same options and own source (work/<media>.job.json) under any model ID instead of "
+                "converting it again (research/batch.md, 'Reuse'); repeat to reuse from several builds "
+                "(the first with a match wins)",
             )
             p.add_argument(
                 "--verify-reuse",

@@ -63,6 +63,7 @@ ARCHIVE = Path("Install") / "dngvehicles.sp"
 ARCHIVE_UID_CACHE_ENV = "DSFFORZA_ARCHIVE_UID_CACHE"
 ARCHIVE_UID_CACHE_MAX = 8  # LRU entries kept in the on-disk archive UID cache
 _ARCHIVE_UIDS_CACHE: dict[tuple[str, int, int], frozenset[bytes]] = {}
+_ARCHIVE_SOUND_IDS_CACHE: dict[tuple[str, int, int, str, int, int], frozenset[int]] = {}
 _ARCHIVE_IDS_CACHE: dict[tuple[str, int, int], frozenset[int]] = {}
 MAX_BASE_ID = dsfcar.MAX_BASE_ID
 PLUGIN = Path("plugins") / "dsfcars.asi"
@@ -210,6 +211,29 @@ def _decode_uids(text: object) -> frozenset[bytes] | None:
     if len(raw) % 8 != 0:
         return None
     return frozenset(raw[i : i + 8] for i in range(0, len(raw), 8))
+
+
+def _encode_sound_ids(ids: set[int] | frozenset[int]) -> str:
+    """Compact deterministic encoding of u32 Wwise IDs for JSON caches (empty -> '')."""
+    if not ids:
+        return ""
+    ordered = sorted(ids)
+    return base64.b64encode(zlib.compress(struct.pack(f"<{len(ordered)}I", *ordered), level=1)).decode("ascii")
+
+
+def _decode_sound_ids(text: object) -> frozenset[int] | None:
+    """Inverse of _encode_sound_ids; None when the cached value is malformed."""
+    if not isinstance(text, str):
+        return None
+    if not text:
+        return frozenset()
+    try:
+        raw = zlib.decompress(base64.b64decode(text.encode("ascii"), validate=True))
+    except (ValueError, zlib.error):
+        return None
+    if len(raw) % 4 != 0:
+        return None
+    return frozenset(v for (v,) in struct.iter_unpack("<I", raw))
 
 
 def _modl_uids(data: bytes) -> set[bytes]:
@@ -505,9 +529,193 @@ def archive_uids(archive: Path, *, cache_dir: Path | None = None) -> frozenset[b
     return uids
 
 
+def _vehc_sbak_mv(mv: memoryview, vehc_off: int, vehc_end: int) -> bytes | None:
+    """Extract raw `NONR/VSRT/SBAK` bytes from one VEHC container in `mv`, or None."""
+    top = _raw_chnk_children(mv, vehc_off, vehc_end)
+    if not top:
+        return None
+    for tag, off, size in top:
+        if tag != b"NONR":
+            continue
+        for ntag, noff, nsize in _raw_chnk_children(mv, off, off + size) or ():
+            if ntag != b"VSRT":
+                continue
+            for vtag, voff, vsize in _raw_chnk_children(mv, noff, noff + nsize) or ():
+                if vtag == b"SBAK" and voff + vsize <= len(mv):
+                    return bytes(mv[voff : voff + vsize])
+    return None
+
+
+def _stream_first_vehc_sbak(stream) -> bytes | None:
+    """Read raw `NONR/VSRT/SBAK` bytes from the first VEHC root entry of a plain CHNK stream."""
+    from dsfforza.formats import chnk
+
+    try:
+        root = chnk.read_chunk(stream, 0, depth=0)
+    except (ValueError, struct.error):
+        return None
+    vehc = next((e for e in root.entries if e.tag == "VEHC"), None)
+    if vehc is None:
+        return None
+    from dsfforza.convert import engine_sound
+
+    try:
+        vsrt_ch = engine_sound._vsrt_children(stream, vehc)
+    except (ValueError, struct.error):
+        return None
+    sbak_e = next((c for c in vsrt_ch or () if c.tag == "SBAK"), None)
+    return chnk.leaf_bytes(stream, sbak_e) if sbak_e is not None else None
+
+
+def _forza_sbak_ids(raw_sbak: bytes | None) -> frozenset[int]:
+    if not raw_sbak:
+        return frozenset()
+    from dsfforza.convert import engine_sound
+
+    try:
+        is_forza, ids = engine_sound.bank_defined_ids(raw_sbak)
+    except (ValueError, KeyError, struct.error):
+        return frozenset()
+    return ids if is_forza else frozenset()
+
+
+def sp_sound_ids(source: bytes | bytearray | memoryview | Path) -> frozenset[int]:
+    """Wwise IDs (bank, HIRC objects, layers, media) defined by a car.sp's Forza sound bank
+    (empty when the car has no SBAK or keeps a vanilla host bank)."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        if car_compression.is_compressed(source):
+            info = car_compression.parse_dsfz(source)
+            payload = car_compression.inflate_entry(source, info.entries[0])
+            with memoryview(payload) as pmv:
+                return _forza_sbak_ids(_vehc_sbak_mv(pmv, 0, info.entries[0].size))
+        with memoryview(source) as mv:
+            root = _raw_chnk_children(mv, 0, len(mv))
+            if root is not None:
+                vehc = next(((off, off + sz) for tag, off, sz in root if tag == b"VEHC"), None)
+                return _forza_sbak_ids(_vehc_sbak_mv(mv, vehc[0], vehc[1]) if vehc else None)
+        return _forza_sbak_ids(_stream_first_vehc_sbak(io.BytesIO(source)))
+    path = Path(source)
+    with path.open("rb") as stream:
+        head = stream.read(4)
+        stream.seek(0)
+        if head == car_compression.MAGIC_DSFZ:
+            return sp_sound_ids(stream.read())
+        return _forza_sbak_ids(_stream_first_vehc_sbak(stream))
+
+
+def _archive_sound_cache_path(cache_dir: Path | None = None) -> Path | None:
+    uid_cache = _archive_uid_cache_path(cache_dir)
+    if uid_cache is None:
+        return None
+    return uid_cache.with_name(f"{uid_cache.stem}-sound{uid_cache.suffix}")
+
+
+def _read_archive_sound_cache(cache_key: str, sig: list, *, cache_dir: Path | None = None) -> frozenset[int] | None:
+    path = _archive_sound_cache_path(cache_dir)
+    if path is None or not path.is_file():
+        return None
+    raw = _fs.read_json(path)
+    if not isinstance(raw, dict) or raw.get("format") != 1:
+        return None
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    item = entries.get(cache_key)
+    if not isinstance(item, dict) or item.get("sig") != sig:
+        return None
+    return _decode_sound_ids(item.get("data"))
+
+
+def _write_archive_sound_cache(
+    cache_key: str, sig: list, ids: frozenset[int], *, cache_dir: Path | None = None
+) -> None:
+    path = _archive_sound_cache_path(cache_dir)
+    if path is None or not ids:
+        return
+    raw = _fs.read_json(path) if path.is_file() else None
+    entries = dict(raw["entries"]) if isinstance(raw, dict) and isinstance(raw.get("entries"), dict) else {}
+    entries[cache_key] = {"sig": sig, "data": _encode_sound_ids(ids), "used": time.time()}
+    if len(entries) > ARCHIVE_UID_CACHE_MAX:
+        keep = sorted(
+            entries.items(),
+            key=lambda kv: kv[1].get("used", 0) if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )[:ARCHIVE_UID_CACHE_MAX]
+        entries = dict(keep)
+    with contextlib.suppress(OSError):
+        _fs.write_atomic(path, json.dumps({"format": 1, "entries": entries}, sort_keys=True), keep_if_locked=True)
+
+
+def _scan_archive_sound_ids(archive: Path, pck: Path | None) -> frozenset[int]:
+    from dsfforza.convert import engine_sound
+    from dsfforza.formats import chnk
+    from dsfforza.formats import wwise_bank as wb
+
+    ids: set[int] = set()
+    found_bank = False
+    with archive.open("rb") as stream:
+        root = chnk.read_chunk(stream, 0, depth=0)
+        for entry in root.entries:
+            if entry.tag != "VEHC":
+                continue
+            vsrt_ch = engine_sound._vsrt_children(stream, entry)
+            sbak_e = next((c for c in vsrt_ch or () if c.tag == "SBAK"), None)
+            if sbak_e is None:
+                continue
+            with contextlib.suppress(ValueError, KeyError, struct.error):
+                ids |= engine_sound.bank_ids(wb.Bank.parse(chnk.leaf_bytes(stream, sbak_e)))
+                found_bank = True
+    if pck is not None:
+        with contextlib.suppress(OSError, ValueError, struct.error):
+            ids |= engine_sound.pck_ids(pck)
+            found_bank = True
+    if found_bank:
+        ids |= set(wb.KNOWN_IDS)
+    return frozenset(ids)
+
+
+def archive_sound_ids(archive: Path, *, game: Path | None = None, cache_dir: Path | None = None) -> frozenset[int]:
+    """All Wwise IDs used by a vehicle archive's sound banks (and WWiseDefault.pck when
+    present under `game`); empty when absent. Cached in memory and on disk by file stat."""
+    if not archive.exists():
+        return frozenset()
+    from dsfforza.convert import engine_sound
+
+    st = archive.stat()
+    resolved = os.path.normcase(str(archive.resolve()))
+    pck = engine_sound.find_pck(game) if game is not None else None
+    if pck is not None:
+        pst = pck.stat()
+        pck_key = (os.path.normcase(str(pck.resolve())), pst.st_size, pst.st_mtime_ns)
+    else:
+        pck_key = ("", 0, 0)
+    mem_key = (resolved, st.st_size, st.st_mtime_ns, *pck_key)
+    cached = _ARCHIVE_SOUND_IDS_CACHE.get(mem_key)
+    if cached is not None:
+        return cached
+    sig = [st.st_size, st.st_mtime_ns, pck_key[0], pck_key[1], pck_key[2]]
+    disk_ids = _read_archive_sound_cache(resolved, sig, cache_dir=cache_dir)
+    if disk_ids is not None:
+        if len(_ARCHIVE_SOUND_IDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
+            _ARCHIVE_SOUND_IDS_CACHE.clear()
+        _ARCHIVE_SOUND_IDS_CACHE[mem_key] = disk_ids
+        return disk_ids
+    ids = _scan_archive_sound_ids(archive, pck)
+    if len(_ARCHIVE_SOUND_IDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
+        _ARCHIVE_SOUND_IDS_CACHE.clear()
+    _ARCHIVE_SOUND_IDS_CACHE[mem_key] = ids
+    _write_archive_sound_cache(resolved, sig, ids, cache_dir=cache_dir)
+    return ids
+
+
 def _format_uid_sample(uids: list[str], limit: int = 3) -> str:
     sample = ", ".join(uids[:limit])
     return f"{len(uids)} UID(s), e.g. {sample}"
+
+
+def _format_sound_sample(ids: list[str], limit: int = 3) -> str:
+    sample = ", ".join(ids[:limit])
+    return f"{len(ids)} Wwise ID(s), e.g. {sample}"
 
 
 _PORTED_ROW = re.compile(r'\[(\d+)\]\s*=\s*\{[^}]*?media\s*=\s*"([^"]+)"[^}]*?game\s*=\s*"([^"]*)"')
@@ -560,6 +768,8 @@ class Manager:
         self._manifests: dict[str, dict | None] = {}  # key -> its car.json, read once
         self._car_uids: dict[str, tuple[str | None, frozenset[bytes]]] = {}
         self._uid_owners: dict[bytes, set[str]] | None = None
+        self._car_sound_ids: dict[str, tuple[str | None, frozenset[int]]] = {}
+        self._sound_owners: dict[int, set[str]] | None = None
         path = self.cars_dir / STATE
         if path.exists():
             self.state = json.loads(path.read_text(encoding="utf-8"))
@@ -730,6 +940,108 @@ class Manager:
         if parts:
             raise SystemExit(f"{key}: resource/part UID clash with {'; '.join(parts)}; not installed")
 
+    def car_sound_ids(
+        self,
+        key: str,
+        *,
+        expected_sha: str | None = None,
+        warn_missing: bool = False,
+    ) -> frozenset[int] | None:
+        """Defined Wwise IDs of an installed car's Forza sound bank, reading manager.json's
+        cache when its sha256 matches and falling back to car.sp on disk for older states."""
+        car = self.state["cars"].get(key)
+        if not isinstance(car, dict):
+            return None
+        want_sha = expected_sha if expected_sha is not None else car.get("sha256")
+        mem = self.__dict__.setdefault("_car_sound_ids", {})
+        hit = mem.get(key)
+        if hit is not None and hit[0] == want_sha:
+            return hit[1]
+        cached_map = self.state.get("sound_ids")
+        if isinstance(cached_map, dict):
+            entry = cached_map.get(key)
+            if isinstance(entry, dict) and entry.get("sha256") == want_sha:
+                decoded = _decode_sound_ids(entry.get("data"))
+                if decoded is not None:
+                    mem[key] = (want_sha, decoded)
+                    return decoded
+        sp = self.sp_path(key)
+        if not sp.is_file():
+            if warn_missing:
+                self.log(f"{key}: no cached sound IDs and {sp} is missing; skipped in Wwise ID clash check")
+            return None
+        try:
+            ids = sp_sound_ids(sp)
+        except (OSError, ValueError, struct.error):
+            return None
+        mem[key] = (want_sha, ids)
+        return ids
+
+    def _sound_owner_index(self) -> dict[int, set[str]]:
+        owners: dict[int, set[str]] | None = self.__dict__.get("_sound_owners")
+        if owners is not None:
+            return owners
+        owners = {}
+        for key in sorted(self.state["cars"]):
+            ids = self.car_sound_ids(key, warn_missing=True)
+            if ids:
+                for i in ids:
+                    owners.setdefault(i, set()).add(key)
+        self._sound_owners = owners
+        return owners
+
+    def _drop_key_from_sound_index(self, key: str) -> None:
+        owners: dict[int, set[str]] | None = self.__dict__.get("_sound_owners")
+        if owners is None:
+            return
+        prev = self.__dict__.get("_car_sound_ids", {}).get(key)
+        if prev is None:
+            self._sound_owners = None
+            return
+        for i in prev[1]:
+            bucket = owners.get(i)
+            if bucket is not None:
+                bucket.discard(key)
+                if not bucket:
+                    del owners[i]
+
+    def _set_cached_sound_ids(self, key: str, sha: str, ids: frozenset[int]) -> None:
+        self._drop_key_from_sound_index(key)
+        self.__dict__.setdefault("_car_sound_ids", {})[key] = (sha, ids)
+        owners: dict[int, set[str]] | None = self.__dict__.get("_sound_owners")
+        if owners is not None:
+            for i in ids:
+                owners.setdefault(i, set()).add(key)
+
+    def _invalidate_sound_cache(self, key: str, *, reset_index: bool = False) -> None:
+        if reset_index:
+            self._sound_owners = None
+        else:
+            self._drop_key_from_sound_index(key)
+        self.__dict__.get("_car_sound_ids", {}).pop(key, None)
+
+    def _check_sound_clashes(self, key: str, sound_ids: frozenset[int]) -> None:
+        """Refuse installing `key` when any Forza Wwise sound ID it defines clashes with
+        the base archive/WWiseDefault.pck or another installed package (same-key upgrades ok).
+        Never bypassed by --force because Wwise indexes banks, objects and media globally."""
+        if not sound_ids:
+            return
+        parts: list[str] = []
+        arch_shared = sorted(f"{i:08x}" for i in (sound_ids & archive_sound_ids(self.archive, game=self.game)))
+        if arch_shared:
+            parts.append(f"{self.archive} ({_format_sound_sample(arch_shared)})")
+        by_car: dict[str, list[str]] = {}
+        owners = self._sound_owner_index()
+        for i in sound_ids:
+            for other in owners.get(i, ()):
+                if other != key:
+                    by_car.setdefault(other, []).append(f"{i:08x}")
+        for other, shared in sorted(by_car.items()):
+            shared.sort()
+            parts.append(f"{other} ({_format_sound_sample(shared)})")
+        if parts:
+            raise SystemExit(f"{key}: Wwise sound ID clash with {'; '.join(parts)}; not installed")
+
     def listed(self) -> dict[int, str]:
         """{ID: path} the plugin's list should hold: the enabled packages, less those without a
         readable car.json (packages.lua and the GUI files are made from it)."""
@@ -787,20 +1099,34 @@ class Manager:
             raise
         return enabled
 
-    def _restore_state_uids(self, key: str, old_uids: dict | None, *, had_uids: bool) -> None:
-        if old_uids is not None:
-            self.state.setdefault("uids", {})[key] = old_uids
-        elif isinstance(self.state.get("uids"), dict):
-            self.state["uids"].pop(key, None)
-            if not self.state["uids"] and not had_uids:
-                del self.state["uids"]
+    def _snapshot_id_caches(self, key: str) -> tuple:
+        had_uids = "uids" in self.state
+        old_uids = self.state["uids"].get(key) if isinstance(self.state.get("uids"), dict) else None
+        had_sound = "sound_ids" in self.state
+        old_sound = self.state["sound_ids"].get(key) if isinstance(self.state.get("sound_ids"), dict) else None
+        return (old_uids, had_uids, old_sound, had_sound)
+
+    def _restore_state_field(self, field: str, key: str, old_val: dict | None, *, had_field: bool) -> None:
+        if old_val is not None:
+            self.state.setdefault(field, {})[key] = old_val
+        elif isinstance(self.state.get(field), dict):
+            self.state[field].pop(key, None)
+            if not self.state[field] and not had_field:
+                del self.state[field]
+
+    def _restore_id_caches(self, key: str, snap: tuple) -> None:
+        old_uids, had_uids, old_sound, had_sound = snap
+        self._restore_state_field("uids", key, old_uids, had_field=had_uids)
+        self._restore_state_field("sound_ids", key, old_sound, had_field=had_sound)
+        self._invalidate_uid_cache(key, reset_index=True)
+        self._invalidate_sound_cache(key, reset_index=True)
 
     def _rollback_pending(self, pending: list[tuple]) -> None:
         """Undo every uncommitted batch operation in strict LIFO order."""
         for item in reversed(pending):
             op = item[0]
             if op == "install":
-                _, key, folder, backup, moved, old, old_uids, had_uids, new_key = item
+                _, key, folder, backup, moved, old, id_snap, new_key = item
                 shutil.rmtree(folder, ignore_errors=True)
                 if moved and backup.exists():
                     backup.replace(folder)
@@ -811,21 +1137,19 @@ class Manager:
                     self.state["cars"].pop(key, None)
                 if new_key:
                     self.state["ids"].pop(key, None)
-                self._restore_state_uids(key, old_uids, had_uids=had_uids)
-                self._invalidate_uid_cache(key, reset_index=True)
+                self._restore_id_caches(key, id_snap)
             elif op == "enabled":
                 _, key, old_enabled = item
                 if key in self.state["cars"]:
                     self.state["cars"][key]["enabled"] = old_enabled
             elif op == "remove":
-                _, key, folder, gone, old, old_uids, had_uids = item
+                _, key, folder, gone, old, id_snap = item
                 if gone is not None and gone.exists():
                     shutil.rmtree(folder, ignore_errors=True)
                     gone.replace(folder)
                 self._manifests.pop(key, None)
                 self.state["cars"][key] = old
-                self._restore_state_uids(key, old_uids, had_uids=had_uids)
-                self._invalidate_uid_cache(key, reset_index=True)
+                self._restore_id_caches(key, id_snap)
             elif op == "reassign":
                 _, key, old_id, _new_id = item
                 if key in self.state["cars"]:
@@ -1025,6 +1349,7 @@ class Manager:
         *,
         force: bool = False,
         uids: frozenset[bytes] | None = None,
+        sound_ids: frozenset[int] | None = None,
         car_sha256: str | None = None,
     ) -> str:
         """Install an already-validated `(manifest, car_sp, images)` package."""
@@ -1039,6 +1364,8 @@ class Manager:
             raise SystemExit(f"{key}: version {old['version']} is installed, the package is {manifest['version']}")
         car_uids = sp_uids(car_sp) if uids is None else uids
         self._check_uid_clashes(key, car_uids)
+        car_sounds = sp_sound_ids(car_sp) if sound_ids is None else sound_ids
+        self._check_sound_clashes(key, car_sounds)
         new_key = key not in self.state["ids"]
         model_id = self.allocate(key)
         if model_id in archive_ids(self.archive):
@@ -1060,6 +1387,7 @@ class Manager:
                 entry,
                 old,
                 uids=car_uids,
+                sound_ids=car_sounds,
                 car_sha256=car_sha256,
                 new_key=new_key,
             )
@@ -1090,6 +1418,7 @@ class Manager:
         old: dict | None,
         *,
         uids: frozenset[bytes] | None = None,
+        sound_ids: frozenset[int] | None = None,
         car_sha256: str | None = None,
         new_key: bool = False,
     ) -> None:
@@ -1111,13 +1440,14 @@ class Manager:
         shutil.rmtree(staged, ignore_errors=True)
         staged.mkdir(parents=True)
         old_copy = dict(old) if old is not None else None
-        had_uids = "uids" in self.state
-        old_uids = self.state["uids"].get(key) if isinstance(self.state.get("uids"), dict) else None
+        id_snap = self._snapshot_id_caches(key)
         try:
             self._stage(staged, manifest, car_sp, images)
             entry["sha256"] = dsfcar.sha256(car_sp) if car_sha256 is None else car_sha256
             car_uids = sp_uids(car_sp) if uids is None else uids
+            car_sounds = sp_sound_ids(car_sp) if sound_ids is None else sound_ids
             new_uids = {"sha256": entry["sha256"], "data": _encode_uids(car_uids)}
+            new_sounds = {"sha256": entry["sha256"], "data": _encode_sound_ids(car_sounds)}
         except BaseException:
             shutil.rmtree(staged, ignore_errors=True)
             raise
@@ -1129,13 +1459,13 @@ class Manager:
             staged.replace(folder)
             self.state["cars"][key] = entry
             self.state.setdefault("uids", {})[key] = new_uids
+            self.state.setdefault("sound_ids", {})[key] = new_sounds
             self._manifests[key] = manifest
             self._set_cached_uids(key, entry["sha256"], car_uids)
+            self._set_cached_sound_ids(key, entry["sha256"], car_sounds)
             if self.defer_gui:
                 self._dirty = True
-                self._batch_pending.append(
-                    ("install", key, folder, backup, moved, old_copy, old_uids, had_uids, new_key)
-                )
+                self._batch_pending.append(("install", key, folder, backup, moved, old_copy, id_snap, new_key))
                 return
             self.save()
         except BaseException:
@@ -1150,8 +1480,7 @@ class Manager:
                 self.state["cars"][key] = old_copy
             else:
                 self.state["cars"].pop(key, None)
-            self._restore_state_uids(key, old_uids, had_uids=had_uids)
-            self._invalidate_uid_cache(key, reset_index=True)
+            self._restore_id_caches(key, id_snap)
             if not self.defer_gui:
                 self.save()
             raise
@@ -1202,17 +1531,18 @@ class Manager:
         return gone
 
     def _drop_state_uids(self, key: str) -> None:
-        if isinstance(self.state.get("uids"), dict):
-            self.state["uids"].pop(key, None)
-            if not self.state["uids"]:
-                del self.state["uids"]
+        for field in ("uids", "sound_ids"):
+            if isinstance(self.state.get(field), dict):
+                self.state[field].pop(key, None)
+                if not self.state[field]:
+                    del self.state[field]
         self._invalidate_uid_cache(key)
+        self._invalidate_sound_cache(key)
 
     def remove(self, key: str) -> None:
         car = dict(self._car(key))
         folder = self.cars_dir / key
-        had_uids = "uids" in self.state
-        old_uids = self.state["uids"].get(key) if isinstance(self.state.get("uids"), dict) else None
+        id_snap = self._snapshot_id_caches(key)
         if self.defer_gui:
             seq = self._batch_seq
             self._batch_seq += 1
@@ -1221,7 +1551,7 @@ class Manager:
             self._manifests.pop(key, None)
             self._drop_state_uids(key)
             self._dirty = True
-            self._batch_pending.append(("remove", key, folder, gone, car, old_uids, had_uids))
+            self._batch_pending.append(("remove", key, folder, gone, car, id_snap))
             self.log(f"{key}: removed; ID {car['id']} stays reserved for it")
             return
         gone = self._set_aside(key)
@@ -1390,6 +1720,39 @@ class Manager:
             out.append(f"{ka}: resource/part UID clash with {kb} ({_format_uid_sample(shared)})")
         return out
 
+    def _verify_sound_clashes(self, sp_hashes: dict[str, str]) -> list[str]:
+        """Wwise sound ID clashes across installed Forza packages and against the base archive."""
+        if not sp_hashes:
+            return []
+        per_car: dict[str, frozenset[int]] = {}
+        for key in sorted(sp_hashes):
+            ids = self.car_sound_ids(key, expected_sha=sp_hashes[key])
+            if ids:
+                per_car[key] = ids
+        if not per_car:
+            return []
+        out: list[str] = []
+        arch_ids = archive_sound_ids(self.archive, game=self.game)
+        owners: dict[int, list[str]] = {}
+        for key, ids in per_car.items():
+            if arch_ids:
+                shared = sorted(f"{i:08x}" for i in (ids & arch_ids))
+                if shared:
+                    out.append(f"{key}: Wwise sound ID clash with {self.archive} ({_format_sound_sample(shared)})")
+            for i in ids:
+                owners.setdefault(i, []).append(key)
+        pairs: dict[tuple[str, str], list[str]] = {}
+        for i, keys in owners.items():
+            if len(keys) > 1:
+                hx = f"{i:08x}"
+                for idx_a, ka in enumerate(keys):
+                    for kb in keys[idx_a + 1 :]:
+                        pairs.setdefault((ka, kb), []).append(hx)
+        for (ka, kb), shared in sorted(pairs.items()):
+            shared.sort()
+            out.append(f"{ka}: Wwise sound ID clash with {kb} ({_format_sound_sample(shared)})")
+        return out
+
     def verify(self) -> list[str]:
         """What is wrong with the installed packages (empty: all is well)."""
         out = []
@@ -1416,6 +1779,7 @@ class Manager:
             if car["id"] in in_archive:
                 out.append(f"{key}: ID {car['id']} is in {self.archive} now (the plugin leaves the package out)")
         out += self._verify_uid_clashes(sp_hashes)
+        out += self._verify_sound_clashes(sp_hashes)
         expected = self.listed()
         for i in sorted(set(expected) | set(listed)):
             if expected.get(i) != listed.get(i):

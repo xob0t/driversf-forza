@@ -37,8 +37,9 @@ For each --car NAME[@fh1|@fm4]:
    game): the car's own Forza engine loops (its ET/HT files, EngAmb loops for
    set A, Exh for set B) go into a vanilla template bank with the 370Z layout,
    the best engine match first, with retuned pitch and crossfade curves,
-   VSVH+4C from the cylinder count and fresh Wwise IDs in the car's spool-ID
-   namespace. Templates and shorter loops are tried until the NONR fits.
+   VSVH+4C from the cylinder count and fresh Wwise IDs in the car's own
+   ID-neutral namespace (derived from game and media). Templates and shorter
+   loops are tried until the NONR fits.
    When the car's Forza audio can't be resolved or nothing fits, the host's
    (or --sound-host's) sound stays, and the reason is logged and reported.
    Previews: <out>-sound/<media>/ (sweep_new.wav, sweep_template.wav, wav/).
@@ -865,7 +866,6 @@ def forza_sound_plan(
     gamedb: Path | None,
     isos,
     sound: int | None,
-    spool_id: int,
     log,
     package: str = "",
     *,
@@ -910,7 +910,7 @@ def forza_sound_plan(
         + (f"; {forza['et_substitute']}" if forza.get("et_substitute") else "")
     )
     plan = engine_sound.Plan(
-        stream, entries, media, game, spool_id, forza, templates, index["reserved"], etype, info.engine.text(), log
+        stream, entries, media, game, forza, templates, index["reserved"], etype, info.engine.text(), log
     )
     return plan, {"ok": False, "reason": "not built"}
 
@@ -1062,6 +1062,7 @@ def build_car(
     forza_sound_report: dict | None = None,
     same_vehicle: str | None = None,
     animation: forza_animation.Source | None = None,
+    game: str = "",
 ) -> tuple[list, dict]:
     """Clone + convert, stepping down LODs until every entry fits. Returns the
     three VEHC entries (not yet registered) and a report. forza_sound (an
@@ -1096,6 +1097,7 @@ def build_car(
     interior_ok = exterior_ok = False
     blur_materials, glass_materials = _shared_build_materials(stream, entries)
     host_rig = cockpit.vsct_rig(stream, entries, host)
+    uid_key = f"{game.lower()}:{car.name}" if game else car.name
     while True:
         probe = len(attempts) < probes  # the full entry alone (see above)
         lods = clamp_lods(full_ladder[fi], available)
@@ -1107,7 +1109,7 @@ def build_car(
             sound_report = clone_vehicle.copy_sound(stream, entries, clones[0], sound, spool_id)
         renewed = 0
         if not args.share_host_uids:
-            renewed = len(clone_vehicle.renew_uids(stream, clones, uid_prefix("renew", car.name, spool_id)))
+            renewed = len(clone_vehicle.renew_uids(stream, clones, uid_prefix("renew", uid_key)))
         opts = forza2dsf.ConvertOptions(
             lods=lods,
             shadow_lod=shadow,
@@ -1116,7 +1118,7 @@ def build_car(
             textures=None if args.textures == "none" else args.textures,
             atlas_size=atlas_size,
             merge_submodels=True,
-            uid_seed=uid_prefix("geometry", car.name, spool_id),
+            uid_seed=uid_prefix("geometry", uid_key),
             cockpit=use_cockpit,
             chase_cabin=not args.no_chase_cabin and use_cockpit,
             exterior_check=lambda vehc: check(vehc, 2)[1],
@@ -1420,6 +1422,80 @@ def uid_clashes(
     return out
 
 
+def _vehc_forza_sound_ids(stream, vehc) -> frozenset[int]:
+    """Defined Wwise IDs of a kind-0 VEHC's SBAK when it is a dsfforza bank, else empty."""
+    from dsfforza.convert import engine_sound
+
+    vsrt_ch = engine_sound._vsrt_children(stream, vehc)
+    if not vsrt_ch:
+        return frozenset()
+    sbak_e = next((c for c in vsrt_ch if c.tag == "SBAK"), None)
+    if sbak_e is None:
+        return frozenset()
+    try:
+        is_forza, ids = engine_sound.bank_defined_ids(clone_vehicle.read_leaf(stream, sbak_e))
+    except (ValueError, KeyError, struct.error):
+        return frozenset()
+    return ids if is_forza else frozenset()
+
+
+def sound_clashes(
+    stream,
+    entries,
+    new_kind0_indices: set[int],
+    *,
+    reserved: set[int] | frozenset[int] | None = None,
+) -> dict[int, list[str]]:
+    """For each new kind-0 VEHC carrying a dsfforza Wwise bank, the Wwise IDs (bank,
+    HIRC objects, layers, media) it defines that collide with `reserved` (vanilla banks +
+    WWiseDefault.pck) or with another new Forza bank in the archive. Non-Forza banks
+    (cars keeping a vanilla host sound) intentionally share vanilla IDs and are skipped."""
+    from dsfforza.convert import engine_sound
+    from dsfforza.formats import wwise_bank as wb
+
+    new_defs: dict[int, frozenset[int]] = {}
+    new_counts: dict[int, int] = {}
+    for index in new_kind0_indices:
+        ids = _vehc_forza_sound_ids(stream, entries[index])
+        if ids:
+            new_defs[index] = ids
+            for i in ids:
+                new_counts[i] = new_counts.get(i, 0) + 1
+    if not new_defs:
+        return {}
+    if reserved is None:
+        base: set[int] = set()
+        for index, e in enumerate(entries):
+            if e.tag != "VEHC" or index in new_kind0_indices:
+                continue
+            vsrt_ch = engine_sound._vsrt_children(stream, e)
+            sbak_e = next((c for c in vsrt_ch or () if c.tag == "SBAK"), None)
+            if sbak_e is None:
+                continue
+            with contextlib.suppress(ValueError, KeyError, struct.error):
+                base |= engine_sound.bank_ids(wb.Bank.parse(clone_vehicle.read_leaf(stream, sbak_e)), references=False)
+    else:
+        base = reserved
+    out: dict[int, list[str]] = {}
+    for index, ids in new_defs.items():
+        bad = sorted(f"{i:08x}" for i in ids if i in base or new_counts[i] > 1)
+        if bad:
+            out[index] = bad
+    return out
+
+
+def _check_merge_clashes(stream, entries, cars: list[dict], dsf: Path, *, share_host_uids: bool) -> None:
+    clashes = uid_clashes(stream, entries, {i for c in cars for i in c["vehc"]})
+    if clashes and not share_host_uids:
+        raise SystemExit(f"resource UID clashes: {clashes}")
+    from dsfforza.convert import engine_sound
+
+    reserved = engine_sound.vanilla_index(dsf)["reserved"] if dsf.is_file() else None
+    sclashes = sound_clashes(stream, entries, {c["vehc"][0] for c in cars}, reserved=reserved)
+    if sclashes:
+        raise SystemExit(f"Wwise sound ID clashes: {sclashes}")
+
+
 def lua_snippet(manifest: dict) -> str:
     def q(text) -> str:
         return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -1663,7 +1739,6 @@ def convert_car(
         prep.gamedb,
         isos,
         args.sound_host if isinstance(args.sound_host, int) else None,
-        spool_id,
         log,
         package=prep.source.package if prep.source.dlc else "",
         info=prep.info,
@@ -1691,6 +1766,7 @@ def convert_car(
         plan_report,
         same_vehicle=prep.choice.get("same_vehicle"),
         animation=prep.animation,
+        game=prep.source.game,
     )
     report["host_choice"] = prep.choice
     return clones, report
@@ -1964,9 +2040,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"{len(entries)} root entries (> {root_limit}; --root-limit, needs dsfcars.asi "
                 f"[archive] above {ENTRY_LIMIT})"
             )
-        clashes = uid_clashes(stream, entries, {i for c in manifest["cars"] for i in c["vehc"]})
-        if clashes and not args.share_host_uids:
-            raise SystemExit(f"resource UID clashes: {clashes}")
+        _check_merge_clashes(stream, entries, manifest["cars"], args.dsf, share_host_uids=args.share_host_uids)
         try:
             with temp.open("wb") as out:
                 memo = {}
