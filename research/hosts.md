@@ -61,10 +61,28 @@ door count, wheels, hub wheelbase and track, length and height (exterior
 MODL part 0 box), VO3D mass, gauge IDs, engine and year from `vehicleStats`,
 granular sound, and why it can't be a host.
 
-137 of 150 can be hosts. The 13 that can't: 10 with six wheels (trucks,
-buses, rigs, and the transporter trailer 289), the two four-wheeled trailers
-123 and 131 (no steering marker, no `_Interior` material; 289 lacks them
-too), and 243 RUF RT12 (no hinge at the steering marker).
+138 of 150 can be hosts (after #334). The 12 that can't: 10 with six wheels
+(trucks, buses, rigs, and the transporter trailer 289) and the two
+four-wheeled trailers 123 and 131 (no steering marker, no `_Interior`
+material; 289 lacks them too).
+
+Vanilla 243 (RUF RT12) used to fail `cockpit.host_cockpit` with `"no hinge at
+the steering marker"` because its UPVH carries two role-`0x2F` steering
+markers: record 10 (`marker[0]`) at `(0.3366, 3.1523, 0.2141)` (3.000 m above
+the wheel) and record 11 (`marker[1]`) at `(0.3366, 0.1523, 0.2141)` (at
+hinge 0, record 9, distance `8.9e-8` m). `Driver.exe` (`FUN_0088E310`)
+overwrites `spec+0x37E0` at every role-`0x2F` record so the engine uses the
+last marker (`markers[-1]`) for the steering wheel, cockpit arms, and chase
+driver, while `FUN_0088D3B0` reads only the first marker's `x` (identical on
+both records) for the head camera (`cockpit.md`, "Hosts with two steering
+markers"). Finding the steering hinge from `markers[-1]` in
+`cockpit.host_cockpit` (and returning `markers[-1]` as the steering marker in
+`cockpit.head_camera` while keeping `markers[0].x` for `eye`, with
+`patch_hierarchy` already moving every role-`0x2F` marker) makes 243 usable
+with both gauges (`[1, 2]`), wheel skin `(1, 1, 0, 1)`, 2 doors, front and
+rear glass links, and zero survey problems. Across all 150 vanilla vehicles,
+only 132 (both markers coincident) and 243 have two steering markers, and
+only 243 changes (`SURVEY_VERSION = 8`).
 
 VSCT category byte (last byte of the record; data, one value per VEHC class
 family): 0x00 security van, 0x01 fire truck, 0x02 cop, 0x03 ambulance,
@@ -77,7 +95,7 @@ the 1988 Wrangler), 0x18 Tanner.
 Doors: UPVH part records with roles 31/32 are the front doors (vertical
 hinge at |x| about 0.9), 54/55 (52/53 on the Vista Cruiser) the rear doors.
 Roles 33/34 share the front doors' hinge on every car, the Desanne
-included, so they are not rear doors. 88 usable hosts have 2 doors, 44 have 4.
+included, so they are not rear doors. 89 usable hosts have 2 doors, 44 have 4.
 
 ## What used to assume the Desanne (fixed)
 
@@ -233,11 +251,39 @@ Charger SRT8 ("Modern Muscle", 4 doors) counts as a saloon; Viper and
 Corvette Z06/ZR1 as supercars, not muscle.
 
 Check against the 48 vanilla/Forza pairs (`handling_dsf.PAIRS`, first kept in
-`out/handling/pairs.py`): the top host is the paired vanilla car for 45
-(rerun 2026-10-29 with the carbins in `out/cache`, offline-checked). The
-other three are right too: the Forza Challenger SRT8 2009 goes to 173 (the
-pair list had 172, the 1970 R/T), the Scirocco R to the civilian 274 instead of the rally 275, and the
-RUF RT12 S can't use 243 (no steering hinge) and gets 240 (CTR3).
+`out/handling/pairs.py`): with 243 usable (#334), 47 of 48 match their paired
+vanilla car on the full 721-car roster (`port_batch plan --roster`,
+2026-12-21, offline-checked); only the Scirocco R takes civilian 274 instead
+of rally 275.
+
+### Host 243 (RUF RT12) roster plan survey (#334)
+
+Full 721-car `port_batch plan --roster` (FH1 + FM4 + 16 FM4 DLC packs) before
+vs after making vanilla 243 usable (`SURVEY_VERSION = 8`): exactly **2 of 721
+cars** change host (all 719 others unchanged, including every Porsche 911 and
+host-132 car):
+
+| Car (spool ID, game) | Host before -> after | Score before -> after | Why 243 fits better |
+| --- | --- | ---: | --- |
+| `RUF_Rt12S_11` (635, FM4) | 240 `RUF_CTR3_2010` -> 243 `RUF_RT12_2010` | 78.37 -> 98.57 | same model family (`RUF_RT12`), wheelbase 2.351 vs 2.345 m (240: 2.626 m), rear-engined 911 hull & rear glass link, seat move 1.4 cm vs 16.4 cm |
+| `RUF_Rt12R_11` (634, FH1) | 240 `RUF_CTR3_2010` -> 243 `RUF_RT12_2010` | 74.69 -> 94.12 | same model family (`RUF_RT12`), wheelbase 2.351 vs 2.345 m (240: 2.626 m), 2 doors, H6 BiTurbo 478 kW |
+
+Offline & in-game verification (paired `port_batch build --port="--damage --vehicle-buffer"`
+on `RUF_Rt12S_11`, `RUF_Rt12R_11`, plus unchanged controls `POR_997Turbo_07`
+on 240, `BMW_M3E30_91` on 205, `AST_DB5Vantage_64` on 132):
+
+- `upvh lint`: 5/5 ok.
+- `steering_axle` on `RUF_Rt12S_11` and `RUF_Rt12R_11` (host 243): cockpit
+  hub off `0.0 cm`, shift `0.0 cm`, eye off `0.0 cm`, ASI grip `0.1 cm`;
+  chase hub off `0.2 cm`, shift `0.0 cm`, ASI grip `0.2 cm`.
+- `render_compare diff` (`out/rc/host-243-334`): 2 changed (`RUF_Rt12S_11`
+  `1.814 -> 1.479`, 2 findings fixed, 0 new; `RUF_Rt12R_11` `0.617 -> 0.533`,
+  0 new), 3 controls unchanged.
+- Headless VM (`run-series.ps1 -Vm -Asi out\asi\dsfcars.asi -ProbeIds 1,2 -Views front -DriveKey Left -DriveSeconds 4`,
+  runs `vm2-20261221-090851` before vs `vm2-20261221-091120` after): both cars
+  spawned and drove in chase and cockpit views with zero crashes; steering
+  wheel rotation, cockpit hands, head camera, and chase driver aligned cleanly
+  on host 243.
 
 ## Original 573-car survey (`out/host-picks.tsv`)
 
