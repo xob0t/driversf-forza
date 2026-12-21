@@ -711,10 +711,14 @@ def _engine_tuning(car: str, game: str, isos: list[Path], package: Path | None =
     model on its game's, then the other game's discs. The sources of the chosen
     game stay open (the caller closes them). Raises LookupError.
 
-    package: a DLC car's own pack file. Its game's sources are then the pack and the
-    discs, the pack first, so the pack's ET, HT and banks win over files of the same
-    name on the discs, and the HT files and banks the pack doesn't carry are the
-    discs' (research/engine-sound.md, "FM4 DLC cars")."""
+    package: a DLC car's own pack file. Inserted after disc 1 and before disc 2 to
+    match FM4 default.xex VFS priority (0x82960b00 descending uint32, 0x82968318
+    first-match): disc 1 tuning zips mount at 95 + zipprioritybias(50) = 145
+    (0x824253f0, 0x823e7db4) and disc 1 loose game:\\ files at 100 (0x8240bee4),
+    both shadowing DLC <N>_pri_65.zip / <N>_pri_65/ at priority 65 (0x8242ef30).
+    Disc 2 packages also mount at priority 65, so the car's own pack precedes disc 2
+    (research/engine-sound.md, "FM4 DLC cars")."""
+    from dsfforza.build.forza_roster import identify
     from dsfforza.formats import forza_audio as fa
 
     order = [game] + [g for g in ("fh1", "fm4") if g != game]
@@ -725,7 +729,8 @@ def _engine_tuning(car: str, game: str, isos: list[Path], package: Path | None =
             discs = isos_for(g, isos)
             sources = [fa.Source(str(p)) for p in discs]
             if package is not None and g == game and sources:
-                sources.insert(0, fa.Source(str(package)))
+                insert_at = sum(1 for p in discs if (info := identify(p)) is not None and info.disc == 1)
+                sources.insert(insert_at, fa.Source(str(package)))
             loaded[g] = (sources, fa.Tuning(sources) if sources else None)
         return loaded[g]
 
@@ -802,9 +807,10 @@ def forza_engine(
     """Idle, redline and the decoded audible (volume > 0) loops of a Forza car's emissions
     (default: every emission its ET file names; EngineAmbient=L0, EngineIntake/Exhaust=L3 per
     FH1 0x824d688c/0x82bcb180 and FM4 0x823d388c/0x82a801f0). `package`: a DLC car's own pack
-    file (its forza_roster.Source.package), read before the discs; the banks taken from it are
-    cached apart, under <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when the
-    car's audio can't be resolved."""
+    file (its forza_roster.Source.package), ordered after disc 1 and before disc 2 per FM4's
+    VFS mount priority (145/100 > 65); banks taken from the pack are cached apart, under
+    <cache>/<game>/dlc/<pack content ID>/. Raises LookupError when the car's audio can't be
+    resolved."""
     from dsfforza.formats import forza_audio as fa
 
     game = game.lower()
@@ -813,7 +819,7 @@ def forza_engine(
     if not isos_for(game, isos):
         raise LookupError(f"no {game.upper()} disc images")
     game, sources, tuning, et, substitute = _engine_tuning(car, game, isos, package)
-    pack = sources[0] if package is not None and sources and sources[0].spec == str(package) else None
+    pack = next((s for s in sources if package is not None and s.spec == str(package)), None)
     try:
         out = {
             "idle": float(et.settings.get("audio_rpm_idle", 0)),
