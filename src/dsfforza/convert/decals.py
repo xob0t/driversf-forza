@@ -52,7 +52,16 @@ def spec(tech: str, settings: dict) -> Spec:
     blend = finish or tech in TRIMS or tech in {"badge2", "emblem"}
     # Keep the existing DSF trim specular units (TODO(fit, #796)).
     g = fm.gloss_params(settings, tech)
-    gloss = (0.0, 1.0, 0.0, 0.0) if g is None else (g.specular * GLOSS_SPECULAR_SCALE, g.power, g.f0, g.fresnel_scalar)
+    if tech == "stripe_badge":
+        # FH1 0xDDABC / FM4 0x3F4F4 CTAB defaults (not in Shared.zip Normal.xml).
+        # Separate stripe coat optics from the underlying live body palette (#806).
+        index = max(1.0, p.get("FresnelIndex", 1.65))
+        f0 = ((index - 1.0) / (index + 1.0)) ** 2
+        gloss = (0.0, 1.0, f0, max(0.0, p.get("FresnelScalar", 1.0)))
+    elif g is None:
+        gloss = (0.0, 1.0, 0.0, 0.0)
+    else:
+        gloss = (g.specular * GLOSS_SPECULAR_SCALE, g.power, g.f0, g.fresnel_scalar)
     cube = g.cube if tech == "emblem" else 0.0
     tint = tuple(p.get("TintColor." + c, 1.0) for c in "rgb") if tech in WHEEL else (1.0, 1.0, 1.0)
     return Spec(
