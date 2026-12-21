@@ -156,3 +156,75 @@ def test_plan_picks_the_host_the_build_picks():
             [plan] = port_batch.describe_cars(cars, [(media, None)], None, {"FH1": db}, cache)
             host, _, _ = port_car.pick_hosts(args, media, "FH1", folder, db, [], lambda _text: None)
             assert (plan.host, plan.host_guess) == (host, False) == (20, False)
+
+
+def test_ruf_rt12_ranks_above_ctr3_when_usable():
+    """Once vanilla 243 (RUF RT12) is usable (issue #334), both Forza RT12 models pick it
+    over 240 (RUF CTR3) by model family and wheelbase."""
+    ctr3 = {
+        "id": 240,
+        "model": "RUF_CTR3_2010",
+        "body": "supercar",
+        "doors": 2,
+        "category": 0x12,
+        "category_name": "super car",
+        "problems": [],
+        "gauges": [1, 2],
+        "wheelbase": 2.626,
+        "track": 1.54,
+        "length": 4.45,
+        "height": 1.20,
+        "mass": 1400.0,
+        "stats": {
+            "Picture1": "ruf_ctr3",
+            "Year": "2010",
+            "Cylinders": "H6 BiTurbo",
+            "PowerMetric": "515",
+            "Drivetrain": "RWD",
+        },
+    }
+    rt12 = {
+        "id": 243,
+        "model": "RUF_RT12_2010",
+        "body": "coupe",
+        "doors": 2,
+        "category": 0x12,
+        "category_name": "super car",
+        "problems": [],
+        "gauges": [1, 2],
+        "wheelbase": 2.345,
+        "track": 1.50,
+        "length": 4.46,
+        "height": 1.26,
+        "mass": 1500.0,
+        "stats": {
+            "Picture1": "ruf_rt12",
+            "Year": "2010",
+            "Cylinders": "H6 BiTurbo",
+            "PowerMetric": "478",
+            "Drivetrain": "RWD",
+        },
+    }
+    for media, model, drive, power_kw, mass in (
+        ("RUF_Rt12S_11", "rt12s", "RWD", 504.0, 1540.0),
+        ("RUF_Rt12R_11", "rt12r", "AWD", 537.0, 1476.0),
+    ):
+        car = hs.ForzaInfo(
+            media,
+            "FM4",
+            2011,
+            "ruf",
+            model,
+            hs.Engine(6, "F", "turbo", power_kw),
+            drive,
+            "supercar",
+            2,
+            mass,
+            2.351,
+            1.6,
+            4.55,
+            1.49,
+        )
+        ranking = hs.rank(car, [ctr3, rt12])
+        assert ranking[0].id == 243 and ranking[0].excluded is None
+        assert ranking[0].score > ranking[1].score + 15.0
