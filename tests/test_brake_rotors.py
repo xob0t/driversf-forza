@@ -550,6 +550,137 @@ class TextureDerivedSwatches(unittest.TestCase):
         rotor[0].lod_vertices = pool
         self.assertAlmostEqual(wheels._rotor_radial_quantisation(rotor), math.hypot(4.6884e-6, 4.6884e-6), places=12)
 
+    def test_traffic_8tri_placeholder_pyramid_is_omitted(self):
+        """Turn 10's 8-triangle exporter placeholder pyramid spanning [0, 1]^2 UV space (12 FH1
+        traffic cars) returns None in both textured and untextured builds."""
+        verts = [
+            carbin.Vertex((0.1, -0.1, 0.1), (1.0, 1.0), (0.0, 0.0), (0.0, 0.447, 0.894)),
+            carbin.Vertex((0.0, 0.1, 0.0), (0.5, 0.0), (0.0, 0.0), (0.0, 0.447, 0.894)),
+            carbin.Vertex((-0.1, -0.1, 0.1), (0.0, 1.0), (0.0, 0.0), (0.0, 0.447, 0.894)),
+            carbin.Vertex((0.1, -0.1, -0.1), (1.0, 1.0), (0.0, 0.0), (0.894, 0.447, 0.0)),
+            carbin.Vertex((-0.1, -0.1, -0.1), (0.0, 1.0), (0.0, 0.0), (0.0, 0.447, -0.894)),
+            carbin.Vertex((0.0, -0.1, 0.0), (0.5, 0.5), (0.0, 0.0), (0.0, -1.0, 0.0)),
+            carbin.Vertex((0.1, -0.1, 0.1), (1.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0)),
+            carbin.Vertex((-0.1, -0.1, 0.1), (0.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0)),
+            carbin.Vertex((-0.1, -0.1, -0.1), (0.0, 1.0), (0.0, 0.0), (0.0, -1.0, 0.0)),
+            carbin.Vertex((0.1, -0.1, -0.1), (1.0, 1.0), (0.0, 0.0), (0.0, -1.0, 0.0)),
+        ]
+        # 4 pyramid side faces + 4 base faces (8 tris total, UV area 0.5 per side tri)
+        idx = [0, 1, 2, 3, 1, 0, 4, 1, 3, 2, 1, 4, 6, 7, 5, 5, 7, 8, 5, 8, 9, 5, 9, 6]
+        subs = [carbin.SubSection("rotorLF_LOD0", 0, 4, IDENTITY_UV, idx)]
+        pyramid = [carbin.Section("rotorLF", (0.0,) * 3, (-0.1,) * 3, (0.1,) * 3, [], verts, subs, 3)]
+        self.assertIsNone(forza2dsf.brake_rotor_section(pyramid, 1))
+        self.assertIsNone(forza2dsf.brake_rotor_section(pyramid, 1, plain=True))
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            with mock.patch("dsfforza.convert.forza_materials._decoded") as dec:
+                self.assertIsNone(forza2dsf.brake_rotor_section(pyramid, 1, car_dir=d))
+            dec.assert_not_called()
+
+    def test_untextured_drum_and_rotor0_ratio_fallback(self):
+        """Untextured `drum` stays uniform hub swatch; untextured single-material non-drum uses
+        Shared.zip/rotor0.xds steel hub-to-ring ratio (~0.656 FH1 / ~0.654 FM4, not 0.6)."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert.forza2dsf import wheels
+
+        drum = _rotor(material_disc="drum", material_hub="drum")
+        drum_sec = forza2dsf.brake_rotor_section(drum, 1)
+        drum_plain = forza2dsf.brake_rotor_section(drum, 1, plain=True)
+        self.assertEqual({sub.material for sub in drum_sec.subsections}, {forza2dsf.ROTOR_HUB})
+        self.assertEqual({sub.material for sub in drum_plain.subsections}, {forza2dsf.ROTOR_HUB})
+        drum[0].version = 2
+        fm4_drum = forza2dsf.brake_rotor_section(drum, 1)
+        self.assertEqual({dm.TYRE_SWATCH_RED[sub.material] for sub in fm4_drum.subsections}, {28})
+
+        # Single-material non-drum with an intermediate ring at r = 0.62 * R (between 0.60 and 0.654)
+        verts: list[carbin.Vertex] = []
+        outer_ring = _annulus(verts, 0.14, 0.20, 0.01, 16, (-1.0, 0.0, 0.0))  # centroid r ~ 0.17 = 0.85 R
+        mid_ring = _annulus(verts, 0.12, 0.128, -0.02, 16, (-1.0, 0.0, 0.0))  # centroid r ~ 0.124 = 0.62 R
+        subs = [carbin.SubSection("rotor", 0, 4, IDENTITY_UV, outer_ring + mid_ring)]
+        sec_in = [carbin.Section("rotorLF", (0.0,) * 3, (-0.02, -0.20, -0.20), (0.01, 0.20, 0.20), [], verts, subs, 3)]
+        built = forza2dsf.brake_rotor_section(sec_in, 1)
+        parts = {sub.material: sub for sub in built.subsections}
+        self.assertEqual(set(parts), {forza2dsf.ROTOR_DISC, forza2dsf.ROTOR_HUB})
+        hub_rs = [math.hypot(*built.lod_vertices[i].position[1:]) for i in parts[forza2dsf.ROTOR_HUB].indices]
+        self.assertGreater(max(hub_rs), 0.60 * 0.20)
+        self.assertLess(max(hub_rs), wheels._ROTOR0_HUB_RATIO_FH1 * 0.20)
+
+    def test_radial_split_uses_disc_plane_projected_area_ignoring_outer_rim_wall(self):
+        """A cylindrical outer rim wall at r = R has zero projected disc-plane area (Area_yz = 0)
+        and must not hijack `_radial_two_level_split` away from the hub-to-ring boundary."""
+        import numpy as np
+
+        verts: list[carbin.Vertex] = []
+        # Flat hub (r 0.01..0.10, dark u=0.14) + flat friction ring (r 0.10..0.16, mid u=0.06)
+        # + tall cylindrical rim wall at r = 0.16 (x=-0.08..+0.08, super bright u=0.01)
+        n = 16
+        hub_idx = _annulus(verts, 0.01, 0.10, -0.02, n, (-1.0, 0.0, 0.0))
+        for v in verts:
+            v.uv0 = (0.14, 0.07)
+        ring_start = len(verts)
+        ring_idx = _annulus(verts, 0.10, 0.16, 0.0, n, (-1.0, 0.0, 0.0))
+        for v in verts[ring_start:]:
+            v.uv0 = (0.06, 0.07)
+        # Weld hub outer edge to ring inner edge so all triangles form 1 single UV chart
+        for i in range(n):
+            verts[n + i].position = verts[ring_start + i].position
+            verts[n + i].uv0 = verts[ring_start + i].uv0 = (0.095, 0.07)
+        wall_start = len(verts)
+        for p in _ring(0.16, -0.08, n) + _ring(0.16, 0.08, n):
+            verts.append(carbin.Vertex(p, (0.01, 0.07), (0.0, 0.0), (0.0, p[1] / 0.16, p[2] / 0.16)))
+        wall_idx = []
+        for k in range(n):
+            a, b = wall_start + k, wall_start + (k + 1) % n
+            c, d = wall_start + n + k, wall_start + n + (k + 1) % n
+            wall_idx.extend([a, c, d, a, d, b])
+        # Weld wall to ring outer edge
+        for i in range(n):
+            verts[wall_start + i].position = verts[ring_start + n + i].position
+            verts[wall_start + i].uv0 = verts[ring_start + n + i].uv0
+        subs = [carbin.SubSection("rotor", 0, 4, IDENTITY_UV, hub_idx + ring_idx + wall_idx)]
+        rotor = [carbin.Section("rotorLF", (0.0,) * 3, (-0.08, -0.16, -0.16), (0.08, 0.16, 0.16), [], verts, subs, 2)]
+        img = np.zeros((64, 64, 4), dtype=np.uint8)
+        img[:, :3, :3] = 250  # u < 0.047 -> bright rim wall
+        img[:, 3:6, :3] = 110  # 0.047 <= u < 0.094 -> mid friction ring
+        img[:, 6:, :3] = 20  # u >= 0.094 -> dark hub
+        img[:, :, 3] = 255
+        with tempfile.TemporaryDirectory() as folder:
+            d = Path(folder)
+            (d / "nodamage_LOD0.xds").write_bytes(b"placeholder")
+            with mock.patch("dsfforza.convert.forza_materials._decoded", return_value=(64, 64, img.tobytes())):
+                plain = forza2dsf.brake_rotor_section(rotor, 1, car_dir=d, plain=True)
+        # Hub boundary must land near r = 0.10 (the hub-to-ring edge), NOT near r = 0.16 (rim wall)
+        roles = sorted(
+            plain.subsections, key=lambda s: max(math.hypot(*plain.lod_vertices[i].position[1:]) for i in s.indices)
+        )
+        self.assertEqual(len(roles), 2)
+        hub_r = max(math.hypot(*plain.lod_vertices[i].position[1:]) for i in roles[0].indices)
+        self.assertAlmostEqual(hub_r, 0.10, delta=0.025)
+        self.assertLess(hub_r, 0.13)
+
+    def test_hub_boundary_accepts_badge_noocclude_and_trailing_underscore(self):
+        """_rotor_hub_boundary accepts hub + inner badge + brake/rotor, _noocclude, and trailing '_'."""
+        from dsfforza.convert.forza2dsf import wheels
+
+        for disc_m, hub_m in (("brake_noocclude", "hub"), ("rotor_", "hub_")):
+            rotor = _rotor(material_disc=disc_m, material_hub=hub_m)
+            self.assertAlmostEqual(wheels._rotor_hub_boundary(*wheels._rotor_triangles(rotor)), 0.07, places=6)
+
+        # Add a badge inside the hub (r = 0.03..0.05 <= 0.07): accepted
+        rotor = _rotor(material_disc="brake", material_hub="hub")
+        verts = rotor[0].vertices_for(rotor[0].subsections[0])
+        badge = _annulus(verts, 0.03, 0.05, -0.031, 8, (-1.0, 0.0, 0.0))
+        rotor[0].subsections.append(carbin.SubSection("badge", 0, 4, IDENTITY_UV, badge))
+        self.assertAlmostEqual(wheels._rotor_hub_boundary(*wheels._rotor_triangles(rotor)), 0.07, places=6)
+
+        # Badge outside the hub (r = 0.09..0.11 > 0.07): rejected
+        rotor_bad = _rotor(material_disc="brake", material_hub="hub")
+        verts_bad = rotor_bad[0].vertices_for(rotor_bad[0].subsections[0])
+        badge_bad = _annulus(verts_bad, 0.09, 0.11, 0.02, 8, (-1.0, 0.0, 0.0))
+        rotor_bad[0].subsections.append(carbin.SubSection("badge", 0, 4, IDENTITY_UV, badge_bad))
+        self.assertIsNone(wheels._rotor_hub_boundary(*wheels._rotor_triangles(rotor_bad)))
+
 
 if __name__ == "__main__":
     unittest.main()
