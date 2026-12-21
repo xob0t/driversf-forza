@@ -443,7 +443,7 @@ and how `dsfcars.asi` raises it (`[archive] vehicle_slots`, `mod_archive.cpp`).
 | ↳ provider 2's wrappers: class 0x7A (creator 0x0048FB40, 0x30 B, a sound bank wrapper of vtable 0x00E36D38 at `+0x0C`) from the class factory's object pool 0x16 | 46 objects (`push 0x2E` at 0x0048F85D and 0x0048FBB8) | **no**: the object pools (`[0x01448BF8]`, 0x18 B each: base, next, free count, size, capacity, used; 0x00869D50) bump with no end check, and ClassOf (0x00869E30) and the free (0x00869DA0) work from the base | The 47th object is made over the next heap block (provider 3). The plugin makes the pool with `46 + (slots − 35)` |
 | ↳ provider 5 (vtable 0x00E18184) | 45 inline wrapper pointers (`+0x04`, count `+0xB8`) | **no** | The plugin keeps the list (any length) and mirrors the first 45 |
 | ↳ provider 6 (MODL, vtable 0x00DDA2C8, acquire 0x00493FD0) | 157 records made in place (fill 0x00494150: `push 0x9D`), a stack of pointers to them (`+0x4FC`, count `+0x770`); shared with the other spool objects that use the provider | **no**: the pop has no empty check, the push no full check | At 60 slots the 63rd vehicle handler finds the stack empty and pops the record count as a record. The plugin hands out records made as the fill makes them once the stack is empty |
-| ↳ provider 0 (acquire 0x00BACD70 → 0x00BABEB0, vtable 0x00E982B8) | a new 0x98 B wrapper each (game operator new), noted in the first empty entry of 128 at `+0x210` (limit at `+0x410`) | **yes**: a full array just doesn't note it | About 40 entries are taken before the vehicle slots (`slots_trace`: the first vehicle slot's lands at `+0x2B0`), 64 handlers bring it to about 104 |
+| ↳ provider 0 (acquire 0x00BACD70 → 0x00BABEB0, vtable 0x00E982B8) | a new 0x98 B wrapper each (game operator new), noted in the first empty entry of 128 at `+0x210` (limit at `+0x410`) | **yes**: a full array just doesn't note it | Menu startup takes 40 entries, 32 of which (`9..39`) release on entering Story (`live = 8`); Story package init then fills all 128 (`acq = 228` at 50 slots, `238` at 60) and skips the rest harmlessly (every wrapper's `vtable[+0x2C]` is a no-op `ret`, section 10) |
 | NONR buffer per slot | 436 KiB, at package init | n/a | 25 more slots: 10.9 MB of heap at start |
 | Model data (VB, IB, textures; D3D9 managed pool) | per resident model | n/a | Only while a slot is in use: ports 1.59 MB median kind-0 entry, vanilla traffic 1.41 MB |
 | Wwise bank | in place in the slot's NONR buffer (`engine-sound.md`); its structures in Wwise's default pool (`AkInitSettings.uDefaultPoolSize` 0x599999 at 0x0084A64D, created by AK init; the pool table at `[0x01D72390]`, 0x4C B each, used bytes at `+0x44`) | AK's allocator fails when full | 41 slots, 27-model set: peak 4971 of 5731 KiB. 60 slots, 40-model set: **full** (5990 to 6048 KiB counted, block headers included, from 30 s on). The plugin gives the pool each slot's vanilla share, `ceil(0x599999 × slots / 35)` |
@@ -652,8 +652,9 @@ In game (VM, 24-package overlay, Chapter 7 36-model set, 50 slots; runs under
 each of ED, EF and model audio** with no crash or map-storage refusal (player drove 4 ports
 + 2 vanilla). Each map past 45 commits one 4 KiB page (reused on reset). A scripted
 release/reload follow-up stalled in Shift overview at 43 nodes (below the boundary; tracked
-under VM pause `#589`). Unverified: `#586` garage-swap reproduction, live release/reload,
-60-slot coverage (`#566`), and audible engine-sound check (VM audio is muted). Epilogue
+under VM pause `#589`). Audible engine-sound check (VM audio is muted) and raising the
+35-slot default (`#587`) remain open; `#586` garage-swap reproduction and live
+release/reload at 50 and 60 slots are verified in section 10. Epilogue
 switching (`#584`) had a separate cause in `TrafficSpooler`, documented below.
 
 ### Vehicle spec manager map
@@ -1204,3 +1205,117 @@ node 47 ~1.9 s later at zap-in (confirming the exact Nov 8 trigger timing) and
 drove cleanly past 48–49 nodes across all four provider maps (`0xED`, `0xEF`,
 `0xEC`, `0xA0`) with zero faults. Both 60-slot live-pool runs also passed with
 zero faults. The default `vehicle_slots=35` remains unchanged.
+
+## 10. The 0x00BABDB0 (`GraphicsManager + 0x210`) garage-swap crash (#586)
+
+**Confirmed-static, 2026-12-21** (`Driver.exe` 1.04, SHA256
+`847224a7df8536e653a6d39c65d9a242e7a42f4e9d87f14a3d02dcabcf5dc34b`,
+`dsff xref dis`, `call`, `disp`, and `.rdata` vtable audit). The Nov 8 crash in
+`FUN_00BABDB0` (`a4656b1`, `vehicle_slots=50`, 40 s after leaving Hunters Point
+garage in `forza.fm4.POR_CarreraGT_03`: `ECX = 0x33ECFAE0`, `EDX = 0x33ECFAA0`,
+`EIP = 0x3434A16E` in `UPVH`/`Shader Param Vehicle Id` heap data, entry 25 of
+`GraphicsManager + 0x210`) was a CRT-heap overwrite from the unpatched 45-node
+`0xEF` (`'SPSR'`) vehicle provider map fixed one day later in `#590`
+(`tools/asi/src/vehicle_maps.cpp`), not an un-cleared delete, race, or capacity
+bug in `GraphicsManager + 0x210`.
+
+### `GraphicsManager + 0x210` and `0x00E981F0` wrapper lifecycle
+
+- **Array ownership (`GraphicsManager`, class 3, creator `0x00866540`, vtable
+  `0x00E982B8`, stored at `[Engine + 0x0C]`).** Every access to `+0x210`
+  (128 pointers) and `+0x410` (count = `0x80`) in `Driver.exe` is in four
+  functions:
+  - `GraphicsManager_Construct` (`0x00BAD960`): writes `0x80` to `[esi + 0x410]`
+    (`0x00BADB2D`) and zeroes all 128 slots `[esi + 0x210 .. +0x40C]`
+    (`0x00BADB50..0x00BADB5C`).
+  - `0x00BABEB0` (called only from `0x00BACD7A` inside `0x00BACD70`, vtable
+    `0x00E982B8 +0x04`): allocates `0x98` bytes via CRT `operator new`
+    (`0x00C28780`), constructs base `0x00BB9700` (vtable `0x00E98440`), sets
+    vtable `0x00E981F0` (`0x00BABEDF`), constructs `+0x70` (`0x00BBC260`), calls
+    `vtable[+0x20]` (`0x00BAE070 -> 0x00BB91A0`), then scans `+0x210[0..127]`
+    and stores the pointer in the first null entry (`0x00BABF35`). When all 128
+    entries are occupied, it returns without writing past the array
+    (`0x00BABF2A..0x00BABF32`).
+  - `FUN_00BABDB0` (called once per frame from `0x006994D6`): walks
+    `+0x210[0..127]` and invokes `entry->vtable[+0x2C]()` (`0x00BABE57..0x00BABE5C`,
+    return address `0x00BABE5E`) on each non-null slot. For every valid
+    `0x00E981F0` wrapper, `vtable[+0x2C]` is `0x0097D7B0` (`ret`, a no-op), so
+    wrappers omitted once all 128 slots are full lose no per-frame work.
+  - `0x00BAB710` (called only from `0x00BABB25` inside `0x00BABB10`, vtable
+    `0x00E982B8 +0x08`): calls `wrapper->vtable[+0x24]()` (`0x00BAE080 ->
+    0x00BB91D0`), scans `+0x210[0..127]` and zeroes the matching entry
+    (`0x00BAB744`), and only then tail-calls `wrapper->vtable[+0x14](1)`
+    (`0x00BAE090`, deleting destructor -> `0x00BBC290`, `0x00BB9370`, CRT
+    `operator delete` `0x00C2875A`).
+- **No un-cleared delete path exists.** `0x00E981F0` appears only at
+  `0x00BABEDF` (constructor) and `0x00BAE096` (deleting destructor); its base
+  `0x00E98440` has no other derived class; `0x00BAE090` appears only at
+  `.rdata:0x00E98204`; and `0x00BACD70` / `0x00BABB10` appear only in vtable
+  `0x00E982B8`. Every acquisition goes through `SceneModelType1::InitProviders`
+  (`0x00857E80`) or `SceneModelType2::InitProviders` (`0x00858CD0`, reached from
+  `0x0059F9C0`, `0x0059F890`, `0x005A5FF8`, `0x00497075`), which store
+  `(provider, wrapper)` pairs in their inline map (`+0x08..+0x294` /
+  `+0x24..+0x2B0`) and release every wrapper solely in their destructors
+  (`0x00857B40`, `0x00858B60`) via `provider->vtable[+0x08](&wrapper)`
+  (`0x00BABB10 -> 0x00BAB710`). Neither class ever invokes
+  `wrapper->vtable[+0x14]` directly.
+
+### Exact corruption mechanism (fixed by `#590`)
+
+The `0xEF` vehicle provider (`[Engine + 0x784]`, class `0x1E1`, creator
+`0x0086B7D0`, `0x524` bytes on CRT heap) handles FourCC **`'SPSR'`**
+(`0x52535053`, `0x0086B270`) — the `Shader Param Vehicle Id` / `SPID` chunk
+directly following `UPVH (Vehicle Hierarchy)` inside each vehicle's `NONR`
+buffer (`0x0086B640 -> 0x0086B500`, storing `node->value = chunk_ptr` at
+`0x0086B5DA`). Every register in the Nov 8 `#586` dump matches an overflowing
+16-byte `0xEF` map node `{prev, next, key = model_id, value = spsr_ptr}`
+writing over the `0x98`-byte `0x00E981F0` wrapper at entry 25:
+
+- On entering Story from the menu, 32 of the initial 40 `GraphicsManager + 0x210`
+  entries (`slots 9..39`) are released cleanly (`live: 40 -> 8`), so entry 25 is
+  re-allocated during Story package init — immediately after `provider_EF`
+  (`0x524` B) is created in `0x0059FD00` (`0x005A0202`) on the same CRT heap.
+- At `vehicle_slots=50` on Nov 8 (before `#590`), Chapter 7 load stayed under 45
+  resident models, then leaving Hunters Point garage (`spawnVehicle( HUNTERS
+  POINT, 850, nil)`) plus Interesting Vehicles pushed `0xEF` past 45 nodes to
+  49–50 nodes. When `provider_EF` lies at `0x...8` mod 16, every 16-byte map
+  node (`+0x248 + 16*k`, sentinel `+0x518`) starts at `0x...0` mod 16; node
+  `k + 4` landed on `+0x00` of entry 25's wrapper (`ECX = 0x33ECFAE0`),
+  overwriting its vtable pointer with `node->prev = 0x33ECFAA0` (`ECX - 0x40`,
+  four 16-byte nodes earlier in `0xEF`'s sorted doubly-linked list).
+- On the next frame, `FUN_00BABDB0` (`0x00BABE57..0x00BABE5C`) loaded
+  `EDX = [ECX] = 0x33ECFAA0` (node `k`), loaded `EIP = [EDX + 0x2C]` =
+  `[0x33ECFAA0 + 2*0x10 + 0x0C]` — **node `k + 2`'s `value` field, a pointer to
+  a loaded vehicle's `'SPSR'` chunk** (`CHNK` / `SPID` / `Shader Param Vehicle
+  Id`, immediately adjacent to `UPVH (Vehicle Hierarchy)` in `NONR`) — and
+  executed `call eax`.
+- Because `Driver.exe` 1.04 has `DllCharacteristics = 0x8000` (`NX_COMPAT =
+  false`), the CPU executed the `'SPSR'` header bytes (`43 48 4E 4B ...`, valid
+  x86 single-byte `inc`/`dec`/`push`/`add` opcodes) straight into `Shader Param
+  Vehicle Id` until faulting on an invalid write (`0x827CE55B`) at
+  `EIP = 0x3434A16E`.
+
+### Runtime verification (confirmed-runtime, 2026-12-21)
+
+Headless VM runs on `origin/master` (with `#590`, `#624`, `#868`, `#877`;
+25-package overlay containing `forza.fm4.POR_CarreraGT_03` as ID 1, Chapter 7
+50-slot 36-model static traffic set + Interesting Vehicles with `-Traffic`,
+`crash_log=1`, `slots_trace=1`, and a temporary read-only diagnostic hooking
+`0x00BACD7A`, `0x00BABB25`, and `0x006994D6` to audit every `GraphicsManager +
+0x210` acquire, release, thread ID, and per-frame vtable check, reverted before
+commit):
+
+| Run | Slots | Scenario | Map peaks (`ED`/`EF`/`EC`/`A0`) | `gm210` live / acq / rel / full | `bad_vt` / `cross_tid` | Peak private | Outcome |
+| --- | ---: | --- | --- | --- | --- | ---: | --- |
+| `vm2-20261221-104847` | 50 | Hunters Point swap (`POR_CarreraGT_03`) + `enterGarage(6)` + 8 extra models | `50 / 50 / 50 / 50` | `128 / 228 / 32 / 68` (21,000+ frames) | `0 / 0` | 1219 MB | **passed** (`finished`, 0 faults) |
+| `vm1-20261221-104923` | 60 | Hunters Point swap (`POR_CarreraGT_03`) + `enterGarage(6)` + 8 extra models | `52 / 52 / 52 / 52` | `128 / 238 / 32 / 78` (21,000+ frames) | `0 / 0` | 1233 MB | **passed** (`finished`, 0 faults) |
+| `vm1-20261221-110316` | 50 | Hunters Point swap (`POR_CarreraGT_03`) + 90 s dense traffic (peak 56 cars / 31 ports in 250 m) + live unload 8 & reload 8 models (37 package reads) | `50 / 50 / 50 / 50` | `128 / 228 / 32 / 68` (4,800+ frames) | `0 / 0` | 1226 MB | **passed** (`finished`, 0 faults) |
+| `vm2-20261221-110402` | 60 | Hunters Point swap (`POR_CarreraGT_03`) + 90 s dense traffic (peak 50 cars / 29 ports in 250 m) + live unload 8 & reload 8 models (35 package reads) | `52 / 52 / 52 / 52` | `128 / 238 / 32 / 78` (4,800+ frames) | `0 / 0` | 1240 MB | **passed** (`finished`, 0 faults) |
+
+In all four runs, every `0x00BABEB0`, `0x00BAB710`, and `0x00BABDB0` call ran on
+the main thread (`cross_tid = 0`), every release cleared its slot (`cleared = 1`),
+zero acquires or releases occurred after Story package init (including during
+garage entry, Hunters Point swap, dense traffic, and live unload/reload), and
+every one of the 128 `GraphicsManager + 0x210` entries retained vtable
+`0x00E981F0` across every frame (`bad_vt = 0`). The default `vehicle_slots=35`
+remains unchanged (`#587`).
