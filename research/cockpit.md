@@ -1829,9 +1829,10 @@ Confirmed-runtime. The full/exterior entries draw Forza's main-carbin
 - `fit_rim_circle` fits a Kasa least-squares circle starting from the cockpit
   wheel's axis (avoiding coarse 16-sided rim drift on E36 M3 and column skew on
   Boss 429) and transforms the main wheel onto the cockpit wheel at Forza's size.
-- Same-vehicle stub hosts (Express, F-350): `cockpit.host_wheel` fits the host
+- Same-vehicle stub hosts (Express, F-350, Taurus SHO): `cockpit.host_wheel` fits the host
   interior's skinned wheel and aligns/skins the main wheel to it (Taurus SHO's
-  main wheel is `blur_lip` and dropped, #431).
+  main wheel uses `blur_lip`, which `CCarBodyModel` substitutes with `missing` -> flat dark trim,
+  #431).
 - Roster check (`ring_error` 16 angle bins, 555 cars): hub offset median
   `0.13 -> 0.04 cm`, worst `5.46 -> 0.84 cm`, >1 cm `13 -> 0`.
 - *Note:* Aligning the main wheel pulled it off Forza's LOD-1 dash on >126 cars
@@ -2291,7 +2292,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards; `CULL_OFFSETS` / `HEAD_OFFSETS` derived from `Driver.exe` 1.04 cockpit head sway + speed pullback (`0x005b84c2..0x005b8b06`), and per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped from the un-culled LOD-5 shell so coarse shell headlights do not poke through exterior LOD-1 headlights when kind 1 renders inside kind 2 (#507) | #507 |
-| `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `1.3 r + 5 cm`, rim >=75% radius, `COLUMN_DEPTH` / `WHEEL_DEPTH`, main wheel `blur*` as `black` | | fitted (TODO) | 722-car survey measured continuous distributions (main radii `0.101..0.232 m`, moves max `0.349 m`, 0/703 rejected; driver-end slice wins on 15/703 cars with `0.34..0.97 m` columns; `blur*` on 1/722 stub `FH1 FOR_TaurusSHO_10`, #431) | #507 |
+| `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `1.3 r + 5 cm`, rim >=75% radius, `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | 722-car survey measured continuous distributions (main radii `0.101..0.232 m`, moves max `0.349 m`, 0/703 rejected; driver-end slice wins on 15/703 cars with `0.34..0.97 m` columns); main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
 | `steering_axle` `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey bounds only (chase grips now use `BODY_GRIPS`/`BODY_GRIP_OUT` and head uses `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`, #509) | — |
 | `trim_art` ART/GREY/DETAIL/METAL thresholds, `METAL_WORDS`, `ART_MIN_OPAQUE`, `KEEP_TRIM*`, seen-test views | | fitted / unknown | exterior-wide; depends on `dsf_materials` & shader RE | #508 |
 

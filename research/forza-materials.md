@@ -67,7 +67,9 @@ per-car atlases (`damageSampler` and `DamageLightsSampler` take the damaged vari
 | `fogred` | `Lights` | swatch | textured | host Lights, solid cell |
 | `tire` | global | tiling | tyre | shared TYRE (unwrapped onto vanilla tread/sidewall, `wheels.md`) |
 | `rim`, `chrome_rim`, `outer_rim`, `inner_rim`, `wheel_black`, `wheel_emblem` (`wheel`) | `wheel.xds` | textured / swatch | textured | host **Chassis** or gloss copy of Lights in wheel MODL part (`wheels.md`) |
-| `blur_rim`, `blur_lip`, `chrome_blur_*`, `liveryBadge` | — | — | skip | dropped (`liveryBadge` has unit-square livery UVs that map onto arbitrary atlas strips, e.g. Agera dash/wing) |
+| `blur_rim`, `blur_lip`, `chrome_blur_*` (wheel) | — | — | skip | dropped on wheel models (`classify_wheel`; DSF speed-blur disc replaces them) |
+| `blur_rim`, `blur_lip`, `chrome_blur_*`, `missing` (body) | — | — | trim | `CCarBodyModel` replaces wheel-blur techniques with `missing` (opaque flat dark trim, #431) |
+| `liveryBadge` | — | — | skip | dropped (`liveryBadge` has unit-square livery UVs that map onto arbitrary atlas strips, e.g. Agera dash/wing) |
 
 - **Shared TRIM (`GLOBAL_Chassis_Simple`):** Samples shared chassis atlas `00122b73d1fa1227`
   (1024 x 512). All converted trims sample its uniform dark block `forza2dsf.TRIM_UV`
@@ -838,6 +840,57 @@ Across all **722** cached main carbins and **718** cockpit carbins (`703` non-st
   - **7 distinct cars** drop unreferenced duplicate/junk sections (`steering_wheel001` x5, including `FIA_ShowCase500AbarthSS_10`; 0-tri `driver` x1; duplicate `damageglassLTL` x1).
   - **11 distinct FH1 cars** drop Turn 10 eight-triangle placeholder `exhaustLa`/`exhaustRa` meshes (`BUS_TOUR_12`, `CHE_Express2500Cargo_05`, `DOD_Durango_99`, `GMC_YukonXL_01`, `KEN_T440_12`, `LAM_ReventonRoadster_09`, `NIS_Leaf_11`, `TOY_Camry_07`, `TOY_CorollaDX_95`, `TOY_RAV4Sport_04`, `VOL_XC70_12`), preserving real exhausts where present (`BUS_TOUR_12` and `NIS_Leaf_11` have no real exhaust section).
 - **7 non-stub cockpit carbins change** (`696` unchanged): 4 FM4 roadsters (`BMW_507_59`, `JAG_XK120_54`, `MG_MGA_58`, `TRI_TR3_62`) drop leaked `cageRace`; 3 FH1 ShowCase cars apply stock `cagerace` / `-seatL` / `-seatR`. Downstream cockpit filters (`cockpit.geometry.SKIP_SECTIONS`/`SHELL_SKIP`, `cockpit.chase.LOD1_CABIN`) now preserve stock `cagerace` (`1,084` and `932` LOD 0 tris on the two ShowCase rally cars) while upgrade cages are dropped upstream by `vanilla_sections`.
+
+## Wheel blur techniques on body models (#431)
+
+**Confirmed-static (`FH1 default.xex`, `FM4 default.xex`, `shaders_v16.fxobj`,
+`Shared.zip/ShaderSettings/Normal.xml`) and confirmed-runtime (`vm2-20261221-070628` before vs
+`vm2-20261221-070846` after).**
+
+1. **On wheel models (`CTireModel`, `GetModelType() == 1`: `FH1 0x82611b80`, `FM4 0x82b891f0`),**
+   `blur_lip` / `blur_lip_V2` (`FH1 ps 0xeef60`, `FM4 ps 0x47e74`) samples `baseSampler` (`wheel.xds`),
+   multiplies diffuse by `PaintScale * TintColor`, adds Phong specular and Fresnel cubemap reflection,
+   and writes `oC0.w = c40{blurRimGeomTexBlend}.x * c57{alphaDirtAmount}.x` (`0` below 175 rpm, fading
+   in at speed; `forza-lamps-blur-re.md` §2.6). `forza_materials.classify_wheel` and
+   `forza2dsf.wheel_role` therefore keep every `blur*` technique skipped on wheel sections.
+2. **On car body models (`CCarBodyModel`, `GetModelType() == 3`: `FH1 0x8309fb30`, `FM4 0x82859198`),**
+   `BindMaterial` (`FH1 0x82da0c58` at `0x82da0dd0..0x82da0f68`, `FM4 0x828fa3b0` at
+   `0x828fa4f0..0x828fa67c`) checks `IsTireTechnique(tech)` (`FH1 0x82d91ee0`, `FM4 0x828eccd8`)
+   and `IsWheelTechnique(tech)` (`FH1 0x82d92020`, `FM4 0x828ece18`, prefix-matching `blur_lip`,
+   `blur_rim`, `chrome_blur_lip`, `chrome_blur_rim` and their `_V2` variants appended by
+   `FH1 0x82da0a70..0x82da0ad8`). Because `GetModelType() != 1`, `BindMaterial` rejects the wheel
+   technique and unconditionally substitutes `CCarBodyModel::GetMissingTechnique()` = `"missing"`
+   (`FH1 0x82db4568`, `FM4 0x8290ad30`).
+3. **Forza's `missing` pixel shader (`FH1 ps 0xf5490`, `FM4 ps 0x1c9cc`)** has identical microcode to
+   `black` (`FH1 ps 0x8adf4`, and in FM4 literally shares shader `0x1c9cc`):
+   `rgb_linear = SH_ambient * BlackColor.rgb`, fog lerp, `sqrt`, and `oC0.w = alphaDirtAmount.x`
+   (`1.0`, opaque), with no `baseSampler` fetch, no `blurRimGeomTexBlend`, and no specular or
+   reflection. `Normal.xml`'s `<missing>` does not override `BlackColor`, leaving the compiled CTAB
+   default `(0.001, 0.001, 0.001, 1)` linear (opaque flat dark black).
+
+**Converter rule (`forza_materials.BODY_WHEEL_BLUR_TECHNIQUES`, `forza_materials.classify`,
+`forza2dsf.materials.material_for`, `cockpit.geometry._procedural_flat_colour`):**
+On body models, `missing` and the eight wheel-blur techniques (`blur_lip`, `blur_rim`,
+`chrome_blur_lip`, `chrome_blur_rim`, and their `_V2` variants) classify as `(TRIM, None)` (DSF
+`GLOBAL_Chassis_Simple(_LOD1)` stride-28 skinned flat dark trim; no atlas texture family). Actual
+wheel sections still use `classify_wheel` / `wheel_role` and skip all `blur*` techniques.
+`cockpit.promote_lod` no longer rewrites `steering_wheel` `blur*` to `"black"`; its promoted
+flat-colour path derives `(3, 3, 3, 255)` from `missing`'s linear `BlackColor = 0.001`.
+
+**Full cached roster survey (723 cars: FH1 + FM4 + DLC, all sections and LODs):**
+- Non-wheel `blur*` subsections: **3 subsections across 1 car** — `fh1/FOR_TaurusSHO_10`, stock
+  section `steering_wheel`, LODs 1–3 (202 tris each), technique `blur_lip` (the only stock
+  `steering_wheel` with a previously skipped technique, and the only stock car with any
+  `IsWheelTechnique`/`IsTireTechnique` subsection on a non-wheel section; non-stock upgrade
+  `wingrace` on `fm4/AST_DB9_05` has 4 `chrome_rim` + 1 `outer_rim` subsections, dropped by
+  `vanilla_sections`). Cockpit carbins: 0 `blur*` subsections; `missing*` authored directly: 0.
+- **Verification:** 5-car `render_compare diff` (`out/rc/taurus-wheel-431`: `FOR_TaurusSHO_10` plus
+  4 wheel-blur controls `FOR_F350SuperDuty_08`, `NIS_370Z_10`, `FOR_FocusRS500_10`, `AST_DB9_05`)
+  reports 1 changed (`FOR_TaurusSHO_10` `1.479 -> 1.479`, 0 exterior flags) and 4 byte-identical
+  controls. Paired VM runs (`vm2-20261221-070628` vs `vm2-20261221-070846`, `-ProbeIds 1 -Views
+  left,right,front -DriveKey Left -DriveSeconds 4 -Palette 0`) confirm the dark steering wheel
+  draws in chase and exterior side views, aligns with the driver's hands, and steers cleanly with
+  no errors or cockpit regression.
 
 ## Open
 
