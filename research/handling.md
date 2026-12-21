@@ -445,7 +445,7 @@ code, the issue saying what its derivation needs.
 | 29 | drift dial, `DRIFT_FIT` (off by default) | 369 | regression of handbrake rotation | fitted | **removed** (#517; unused dead code, behaviour regression that scored worse than off) |
 | 30 | `handling_tune`: per-car p18 and p345 toward vanilla 0-60 and rotation targets; the Huayra's steering set | 18, 345, steering | closed-loop calibration | fitted (per car) | **removed** (#516; per-car calibration disallowed; Huayra steering fixed roster-wide by `EXE_DEFAULTS` + 10-year donor rule) |
 | 31 | HUD stat bars: Speed, Strength, Drift regressions, clamped 0.05..1 | vehicleStats | fits over 137 vanilla cars | fitted | kept, #521 |
-| 32 | `--handling forza`: `TOP_SPEED_FIT`, `TORQUE_FIT`, `CURVE_SCALE`, `CLAMP`, gear compression, `MASS_SCALED` | many | pair fits, vanilla ranges | fitted | kept (not the default; rule Z takes only its mass, inertia, redline, radius, lock and CoG) |
+| 32 | `--handling forza`: `TOP_SPEED_FIT`, `CURVE_SCALE`, `CLAMP`, gear compression, `MASS_SCALED` (`TORQUE_FIT` replaced by `TORQUE_POWER_FIT`) | many | pair fits, vanilla ranges | fitted | `TORQUE_FIT` retired -> `TORQUE_POWER_FIT` (`#516`); rest kept (not the default; rule Z takes only its mass, inertia, redline, radius, lock and CoG) |
 
 ### CoG height offset: static round
 
@@ -844,18 +844,18 @@ matched-pair means `m=cand/base` and win/loss against `host (H)`):
 | Forza derived | 0.6044 (0.468..0.709), 0.6165 | 2.351 / 2.188 | 2/48 | 1.327 / 1.351 [20/47] (0+/20-) m=1.351/0.177 | 46.8 / 46.0 | 43.9 / 44.1 |
 | pace | 0.1018 (0.066..0.228), 0.1853 | 0.983 / 0.791 | 22/48 | 0.135 / 0.193 [46/47] (19+/27-) m=0.193/0.187 | 5.6 / 6.8 | 5.0 / 6.7 |
 
-**Validated (`TP`):** under zero-leakage grouped LOO (all 48 pairs with zero exclusions,
-47 multi-gear pairs, and the 45-pair fit rule alike), `TP` beats every baseline (`H`, `M`,
-`F`, `A`, `TORQUE_FIT`, Forza-derived, `pace`) on parameter error and beats `H`/`A`/`F`/`M`/
-Forza/`pace` on zero-leakage `handling_sim` `60-100`, `v20` and `v60` (on matched `60-150`,
-`TP47` trails `H` 0.242 vs 0.199). `TORQUE_POWER_FIT` stays unchanged (within 0.009 MAD of
-the held-out multi-gear folds) and its `TODO(fit, #516)` marker becomes a citation. Legacy
-`handling.TORQUE_FIT` (`--handling forza`) beats `H` slightly on parameter MAD (0.812 /
-0.802 vs 0.874), loses to `H` on `handling_sim` `60-100` win/loss (19+/26- for `T48`,
-18+/28- for `T47`; matched mean 0.183 vs 0.187 for `T48` and 0.202 vs 0.187 for `T47`,
-while full-completion mean 0.212 / 0.231 includes one additional completion), and trails
-`TP` on parameter error, `60-100` and `v20` (`T48` edges `TP48` on `v60` mean 5.450 vs
-5.505 mph), so it keeps `TODO(fit, #516)`.
+**Validated (`TP`) and retired (`TORQUE_FIT`, `#516`):** under zero-leakage grouped LOO (all
+48 pairs with zero exclusions, 47 multi-gear pairs, and the 45-pair fit rule alike), `TP`
+beats every baseline (`H`, `M`, `F`, `A`, `TORQUE_FIT`, Forza-derived, `pace`) on parameter
+error and beats `H`/`A`/`F`/`M`/Forza/`pace` on zero-leakage `handling_sim` `60-100`, `v20`
+and `v60` (on matched `60-150`, `TP47` trails `H` 0.242 vs 0.199). `TORQUE_POWER_FIT` stays
+unchanged (within 0.009 MAD of the held-out multi-gear folds) and its `TODO(fit, #516)`
+marker becomes a citation. Legacy `handling.TORQUE_FIT` (`--handling forza`) beat `H`
+slightly on parameter MAD (`0.812 / 0.802` vs `0.888`), lost to `H` on `handling_sim`
+`60-100` win/loss (`20+/25-` for `T48`, `19+/27-` for `T47`; full-completion mean `0.212 /
+0.230`), and trailed `TP` on parameter error, `60-100` and `v20`, so `handling.py` retires
+`TORQUE_FIT` and shares `TORQUE_POWER_FIT` (`torque_power_rule`) with `handling_dsf.py`,
+closing the last `TODO(fit, #516)` marker in the codebase.
 
 **Engine inertia R (p355, #516).** Rule R sets `p355 = fleet median(p355 / p18) x new p18`.
 The fold median ratio is `1.600e-5` in all 48 folds. Using each fold's zero-leakage `TP`
@@ -1103,7 +1103,7 @@ Key runtime checks and offline `handling_sim` attributions:
 - `VW_SCIROCCOR_11` (8 changed params, `{274, 275}` excluded in both): `0-30` drops
   `1.38 -> 1.31 s` and braking tightens `21.0 -> 18.8 m`, while `0-60` / `60-100` nudge
   `4.42 -> 4.55 s` / `8.12 -> 8.52 s` (the underlying FWD slowness vs vanilla `5.51 s`
-  remains `#462`/`p358`, `TODO(fit, #516)`).
+  was later fixed in `#462` above via `FleetModel.predict_p358`).
 - `PAG_Huayra_12` (13 changed params, matched settled CoG): braking matches vanilla exactly
   (`15.7 / 15.7 / 15.7 m`) and lifted handbrake (`r2`) tightens `50.0 -> 37.4 deg` (vanilla
   `44.4 deg`); with CoG settlement held fixed (`0.000 mm` delta, removing an unintended
@@ -1310,11 +1310,13 @@ Low-speed turning circle matches `wheelbase / tan(lock)` (3.34 vs 4.85 m on LMR)
 
 Starts from the host's VO3D and overrides only directly derived / pair-fitted values (mass
 `0`; mass-scaled `1, 2, 13, 355..359, 367..369`; box inertia `15..17` x 2.30/2.36/2.70;
-`p18 = 14.735 * Nm^0.621`; `p42` redline; `p522..524` curve; `p360/361`; `p160 = min(50.83 +
-0.477*mph, 160)`; compressed gears `275..282`; `p371` split; `p392` wheelbase; `p298`
-`SteerMaxAngle`; `p32` CoG z; optional `--scale-cameras`). In-sample 48-pair median errors:
-mass 3.1%, inertia 4.7–9.0%, `p18` 7.6%, redline 1.7%, `p160` 3.8%, tyre radius 2.2%, CoG z
-0.058 m (worst cases: Volt, F-350, Q7). `p40` (idle) stays host's (650).
+`p18 = exp(3.2354) * Nm^0.1211 * kW^0.4497` (`TORQUE_POWER_FIT`, shared with `handling_dsf`,
+replacing retired `TORQUE_FIT` `14.735 * Nm^0.621` in `#516`); `p42` redline; `p522..524`
+curve; `p360/361`; `p160 = min(50.83 + 0.477*mph, 160)`; compressed gears `275..282`; `p371`
+split; `p392` wheelbase; `p298` `SteerMaxAngle`; `p32` CoG z; optional `--scale-cameras`).
+In-sample 48-pair median errors: mass 3.1%, inertia 4.7–9.0%, `p18` 5.7% (was 7.5% under
+`TORQUE_FIT`), redline 1.7%, `p160` 3.8%, tyre radius 2.2%, CoG z 0.058 m (worst cases:
+Volt, F-350, Q7). `p40` (idle) stays host's (650).
 
 ## Confidence and open items
 
