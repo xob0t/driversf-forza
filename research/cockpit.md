@@ -15,8 +15,14 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   wipers, mirrors, pillars, glass — belongs to the interior entry.
 - **Interior geometry** (`cockpit.fit`, `convert_interior`):
   - Forza cockpit carbin LOD-0 sections, minus `cagerace`, upgrade bonnets
-    (`forza2dsf.vanilla_sections`) and headlights, visibility-culled around the
-    head camera (`CULL_OFFSETS`).
+    (`forza2dsf.vanilla_sections`) and static headlights, visibility-culled
+    around the head camera (`CULL_OFFSETS`). Animated pop-up headlamp sections
+    bound to UPVH `POPUP_HEADLAMP` (`0x4C48`) tracks are kept, skinned to their
+    UPVH `(slot, model)` pair in semantic 9, visibility-culled across their
+    motion sweep (`POPUP_CULL_FRACS = (0.0, 0.25, 0.5, 0.75, 1.0)`), given
+    `max(closed, open)` vertex sky AO, and add `lights_LOD0` to the interior
+    atlas only when kept pop-up geometry draws non-glass `lights_LOD0`
+    subsections (#909).
   - Outer shell: main carbin's remaining body sections at LOD 5
     (`CockpitOptions.shell_lod`), stepping finer while `shell_blocks_view` or
     `shell_lids_cockpit` (3+ of 9 rays from eye to wheel stopped, #157) triggers
@@ -2688,6 +2694,75 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `WHEEL_DISPLAY_LIFT`, `POD_LIFT`; #505/#506 ask for depth-precision bound;
   `PIECE_LIFT` and `DIGIT_LIFT` removed by #195's coplanar partition),
   `previews.py` / `cli.py`.
+
+## Animated pop-up headlamps in cockpit view (#909)
+
+Confirmed-static (Driver.exe 1.04 disassembly, 150-vehicle vanilla spool audit,
+and 16 FH1 + 31 FM4 pop-up carbin audit); confirmed-runtime (paired headless VM2
+runs `vm2-20261221-203143` before vs `vm2-20261221-203451` after on `MAZ_RX7_97`,
+`MAZ_Miata_94`, `LAM_Countach_88`, `LAN_Stratos_74` with `DriverEye,DriverEye+lit,DriverEye`,
+and 6-car `render_compare diff` in `out/rc/popup_cockpit` showing 0 drawn differently
+at rest and `NIS_370Z_10` control unchanged).
+
+**DSF kind-1 (`mask 0x40`) shares `g_PanelTransforms` with kind 0 and kind 2:**
+- All three vehicle body renderers in `Driver.exe` 1.04 upload the exact same
+  32 panel transforms (`g_PanelTransforms`, hash `[0x00F400F4] = 0x7493F1F9`,
+  count `0x60` = 96 float4s) from the vehicle snapshot (`snapshot + 0x214`,
+  count `0x20`) unconditionally before testing `mask == 0x40`:
+  - `0x008A5C90` (called from `0x008A7725`) and `0x008A53D0` (called from
+    `0x008A6D2F`) both call `0x008A5220` -> `0x008AA570` (`0x008AA588..0x008AA610`:
+    32-panel transpose loop via `0x51E440`, `push 0x60; push eax; push 0xF400F4;
+    call 0xBA9CE0`). `0x008A5319` (`cmp [esp+0x4c], 0x40`) only gates the
+    shadow/light matrix calculation after `0x008AA647`, and `0x008A5E6F` /
+    `0x008A5613` (`cmp [reg+0x184], 0x40`) only append the separate gauge-needle
+    pass (`0x008A4660` / `0x008A4970`, `g_InstrumentTransforms`) after the main
+    kind-1 draw (`0x00697F10` / `0x006C2000`).
+  - `0x008A8A50` (called from `0x008A9201`) calls `0x008A8180`
+    (`0x008A8198..0x008A8220`, uploading the same 32 `g_PanelTransforms`) before
+    switching on mask (`0x008A8B4B`: `2 -> kind 2`, `0x40 -> kind 1`, else `0`).
+- **Vanilla fleet audit (`out/vanilla/Install/dngvehicles.sp`):** 147/147
+  non-trailer vanilla kind-1 interiors skin moving exterior panels directly in
+  part 0 via vertex semantic 9 `(slot, model, light_id, 1)` across all kind-1
+  materials (`_Interior`, `GLOBAL_Chassis_LOD1`, `GLOBAL_LOD_Chrome`,
+  `GLOBAL_Chassis_Chrome`, `GLOBAL_Glass_LOD5`, `GLOBAL_Chassis_Simple`),
+  including hood (role 4, 144 cars), boot (role 5, 132), doors (31/32), mirrors
+  (40/41), spoilers (124, 35 cars), and independent role-0 panels (31 cars).
+  Therefore kind-1 vertices skinned to a UPVH `POPUP_HEADLAMP` (`0x4C48`) slot
+  animate automatically with `mod_popup_lamps.cpp` / `0x00876F20` without any
+  engine or ASI change.
+
+**Forza cockpit carbin audit (16 FH1 animated + 31 FM4 mesh-pair cars):**
+- **31/31 FM4 mesh-pair cars** carry **0** `headlight*` sections in
+  `<car>_cockpit.carbin` (cockpit support for FM4 mesh-pair cars awaits #122's
+  FM4 exterior mesh-pair switching).
+- **16/16 FH1 animated pop-up cars** carry their exact GR2-bound LOD-0 headlamp
+  sections in `<car>_cockpit.carbin` (`headlightL`/`headlightR`,
+  `BMW_M1_81` and `LAM_Countach_88` `headlight{L,R}down`, `PON_GTOJudge_69`
+  `headlight{L,R}_Cover`), which `convert_interior` previously stripped via
+  `LIGHT_SECTIONS` (`opts.headlights = False`) and never skinned in `s9`.
+- **Sweep visibility (`POPUP_CULL_FRACS = (0.0, 0.25, 0.5, 0.75, 1.0)`):**
+  - 3 hidden-grille-cover cars (`CHE_CamaroSS_69`, `DOD_ChargerRT_69`,
+    `PON_GTOJudge_69`) have 0 visible triangles across all 5 poses and cull to
+    0 triangles (0 bytes added to kind 1).
+  - 13 pop-up cars expose 321..3,716 triangles in cockpit view (`MAZ_RX7_97`
+    3,716, `FER_GTO_84` 3,431, `MAZ_Miata_94` 3,256, `LAN_Stratos_74` 3,245,
+    `TOY_Sprinter_85` 3,141, `LAM_MiuraP400_67` 3,016, `LOT_ElanSprint_72`
+    2,848, `BMW_M1_81` 2,654, `FER_F40_87` 1,769, `FER_355Challenge_95` 1,608,
+    `LAM_Countach_88` 1,398, `LAM_DiabloSV_97` 1,300, `CHE_CorvetteStingray_67`
+    321 — of which 191 triangles are only exposed mid-sweep as its 180° drum
+    rolls over). 8 of those 13 had 0 non-glass triangles visible in the closed
+    pose.
+  - Matching UPVH `POPUP_HEADLAMP` records to `cf.static` section names uses
+    Forza's GR2 bind pivots (`car.folder/animation`, float32 hinge roundtrip
+    `< 1e-6 m`), because on `PON_GTOJudge_69` the stationary `headlightL/R`
+    sections sit closer to the hinge pivot (`2.7 cm`) than the moving
+    `headlightL/R_Cover` sections (`5.8 cm`).
+  - Stowed pods sit inside the nose cavity (`sky_closed` median `0.000..0.031`
+    on RX-7, F40, 355, Miata, Countach vs `sky_open` median `0.250..0.438`),
+    so `_merge_popup_open_sky` takes `max(closed, open)` per vertex with open
+    occluders.
+  - All 16/16 FH1 animated pop-up cars build at 0 mm decimation with 0
+    straddling triangles and pass full archive lint.
 
 ## Risks and open questions
 
