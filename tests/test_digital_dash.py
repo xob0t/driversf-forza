@@ -394,7 +394,8 @@ def test_live_preview_matches_canvas_and_honours_layer_range_and_rpm_clamp():
     ramp = dt.Slide(100, ((0, 0, 0, 0, 0, 100), (100, 100, 0, -1, 0, -1)))
     plan.tracks = [dt.Track(ramp, None, 8000), dt.Track(ramp, None, 4000)]
     img = np.asarray(dd.preview(plan, 0, 8000, 1, 4000, window=(0, 4, 0, 4), label=False))
-    assert np.allclose(img[2, 2], 127.5, atol=0.5)
+    # Xenos EDRAM E = 0.5 -> L = 0.25 -> DSF sRGB round(255 * linear_to_srgb(0.25)) = 137.
+    assert np.allclose(img[2, 2], 137, atol=1)
     assert plan.tracks[0].opacity(8000, 4000, 0) == 0.5
     assert plan.tracks[0].opacity(0, 8000, 0, rpm_floor=4000) == 0.5
 
@@ -426,7 +427,8 @@ def test_digit_with_live_layer_keeps_strip_channel_and_half_precision_scene_xy()
     plan.fill(4, 0, 8, 8, (0, 255, 0, 255))
     plan.tracks = [dt.Track(dt.Slide(100, ((0, 50, 0, 0, 0, 0),)), None, 8000)]
     image = dd.preview(plan, 0, 4000, 3, 8000, window=rect, label=False)
-    assert np.allclose(np.asarray(image)[5, 5], (127.5, 127.5, 0), atol=0.5)
+    # Xenos EDRAM E = (0.5, 0.5, 0) -> L = (0.25, 0.25, 0) -> DSF sRGB (137, 137, 0).
+    assert np.allclose(np.asarray(image)[5, 5], (137, 137, 0), atol=1)
 
 
 def test_material_rgb_track_requires_a_common_curve():
@@ -1319,3 +1321,105 @@ def test_undriven_readouts_derived_from_forza_xex():
     assert imp.text_override[imp.bound("TEXT_EXT_TEMP")] == "72.0"
     assert imp.text_override[imp.bound("TEXT_ODOMETER")] == "000750.0"
     assert imp.text_override[imp.bound("TRIP")] == "000.0"
+
+
+def test_xenos_edram_transfer_and_fm4_vs_fh1_alpha():
+    from dsfforza.convert import lamp_shaders as ls
+
+    # 1. Opaque untinted XDS texel round-trip: sqrt(PWL(u8)) -> E^2 -> linear_to_srgb == PWL_TO_SRGB_LUT.
+    pwl_srgb = ds.edram_to_srgb_u8(ds._pwl_sqrt_lut())
+    np.testing.assert_allclose(pwl_srgb, ls.PWL_TO_SRGB_LUT, atol=1)
+
+    # 2. Opaque material/text sRGB colour round-trip: sqrt(srgb_to_linear(u)) -> E^2 -> linear_to_srgb == u.
+    u = np.arange(256, dtype=np.uint8)
+    np.testing.assert_array_equal(ds.edram_to_srgb_u8(ds.srgb_u8_to_edram(u)), u)
+
+    # 3. Translucent white quad at opacity = 0.30 (LOT_EvoraType124_10 FLASH dim keyframe) over black:
+    #    FH1 (0x82185bb8 linear alpha): E = 0.30 -> L = 0.09 -> DSF sRGB 85.
+    #    FM4 (0x820db328 squared alpha): a = 0.30^2 = 0.09 -> E = 0.09 -> L = 0.0081 -> DSF sRGB 22.
+    m_aa = np.eye(4, dtype=np.float64)
+    m_rot = np.eye(4, dtype=np.float64)
+    c45 = math.cos(math.pi / 4)
+    m_rot[:2, :2] = ((c45, c45), (-c45, c45))
+    tex_half = np.full((8, 8, 4), (1.0, 1.0, 1.0, 0.5), dtype=np.float32)
+    mesh_sq = {
+        "verts": [
+            (-50.0, -50.0, 0.0, 0.0, 0.0, 1.0),
+            (50.0, -50.0, 0.0, 1.0, 0.0, 1.0),
+            (50.0, 50.0, 0.0, 1.0, 1.0, 1.0),
+            (-50.0, 50.0, 0.0, 0.0, 1.0, 1.0),
+        ],
+        "tris": [(0, 1, 2), (0, 2, 3)],
+    }
+
+    # FH1: tex_a=0.5, op=0.30 -> E=0.15 -> L=0.0225 -> sRGB 41.
+    # FM4: tex_a=0.5, op=0.30 -> a=0.0225 -> L=0.00050625 -> sRGB 2.
+    for sq, want_untex, want_tex_half in ((False, 85, 41), (True, 22, 2)):
+        cache = ds.QuadCache()
+        for mat in (m_aa, m_rot):
+            for _ in range(2):  # exercise both uncached and QuadCache hit
+                cv = ds.Canvas(320, 1, cache=cache, square_mesh_alpha=sq)
+                cv.quad(mat, [1.0, 1.0, 1.0, 1.0], 0.30, None)
+                px = np.asarray(cv.image(srgb=True))[90, 160, 0]
+                assert abs(int(px) - want_untex) <= 1, (sq, px, want_untex)
+
+                cv_t = ds.Canvas(320, 1, cache=cache, square_mesh_alpha=sq)
+                cv_t.quad(mat, [1.0, 1.0, 1.0, 1.0], 0.30, tex_half)
+                px_t = np.asarray(cv_t.image(srgb=True))[90, 160, 0]
+                assert abs(int(px_t) - want_tex_half) <= 1, (sq, px_t, want_tex_half)
+
+        cv_m = ds.Canvas(320, 1, square_mesh_alpha=sq)
+        cv_m.mesh(m_aa, [1.0, 1.0, 1.0, 1.0], 0.30, tex_half, mesh_sq)
+        px_m = np.asarray(cv_m.image(srgb=True))[90, 160, 0]
+        assert abs(int(px_m) - want_tex_half) <= 1, (sq, px_m, want_tex_half)
+
+    # 4. vfont text (Canvas.triangles) keeps linear alpha even when square_mesh_alpha=True (FM4):
+    #    at a_total = 0.30, E = 0.30 -> L = 0.09 -> DSF sRGB 85 (NOT 22).
+    tri = np.array([[[140.0, 70.0], [180.0, 70.0], [160.0, 110.0]]], dtype=np.float64)
+    uv = np.zeros((1, 3, 2), dtype=np.float32)
+    cv_txt = ds.Canvas(320, 1, square_mesh_alpha=True)
+    cv_txt.triangles(tri, uv, [1.0, 1.0, 1.0], 0.30, [0])
+    assert abs(int(np.asarray(cv_txt.image(srgb=True))[85, 160, 0]) - 85) <= 1
+
+
+def test_live_track_byte61_square_alpha_dxt5_and_preview():
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from dsfforza.convert import dash_tracks as dt
+
+    # Track byte 61 encodes FM4 squared alpha (255) vs FH1/colour-ramp linear alpha (0).
+    slide30 = dt.Slide(1000, ((0, 30, 0, 0, 0, 0),))
+    t_fh1 = dt.Track(slide30, None, 8000, square_alpha=False)
+    t_fm4 = dt.Track(slide30, None, 8000, square_alpha=True)
+    assert t_fh1.pack()[61] == 0 and t_fm4.pack()[61] == 255
+    assert t_fh1 != t_fm4
+
+    # Colour-ramp tracks never set square_alpha even on FM4.
+    red = ((0, 0, 0, 85, 0, 170), (100, 255, 0, -1, 0, -1))
+    bgf = {"tracks": [{"elem": 0, "prop": ds.P[f"diffuse.{c}"], "keys": red} for c in "rgb"]}
+    slides = [{"name": "PROGRESS", "dur": 100, "entries": [{"tracks": [(1, 0), (1, 1), (1, 2)]}]}]
+    dash_fm4 = SimpleNamespace(is_fm4=True, E=[SimpleNamespace(parent=7)], bgf=bgf, slides={1: slides})
+    assert dt._colour_tracks(dash_fm4, 1, 8000)[7].square_alpha is False
+
+    # Round-trip byte 61 through real DXT5 encoding and preview() on a 512x512 atlas:
+    # 30% white over black -> 85 on FH1 (square_alpha=False) vs 22 on FM4 (square_alpha=True).
+    for track, want in ((t_fh1, 85), (t_fm4, 22)):
+        plan = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
+        layers = dt.Layers()
+        layers.add((0, 16, 0, 16), track, np.full((16, 16, 4), 255, np.uint8))
+        _, tiles = layers.layout(512, 512, (0, 128, 0, 128))
+        digs = []
+        layers.encode(plan, tiles, digs)
+        blob = dd.dxt5_dds(512, 512, plan.rgba)
+        decoded = np.asarray(Image.open(io.BytesIO(blob))).copy()
+        plan_bc3 = dd.DigitalPlan(512, 512, bytearray(decoded.tobytes()), tracks=plan.tracks, layers=plan.layers)
+        slot = (-1, 0)
+        rt = [(0, 0), (16, 0), (16, 16), (0, 16)]
+        q = dd.Quad([(0, 0, 0)] * 4, dd._face_uvs(rt, slot, None, lambda _x, _y: (0.95, 0.95)), slot)
+        q.rt = rt
+        plan_bc3.quads.append(q)
+        im = np.asarray(dd.preview(plan_bc3, 0, 0, 1, 8000, window=(0, 16, 0, 16), label=False))
+        assert abs(int(im[8, 8, 0]) - want) <= 2, (track.square_alpha, im[8, 8], want)

@@ -106,16 +106,6 @@ float opacity(float4 track, float2 address) {
     return v0;
 }
 
-// Invert D3DSAMP_SRGBTEXTURE for the base colour. Composite like the
-// Anark Canvas, then apply the DSF transfer once to the finished pixel.
-// TODO(fit, #813): verify the source EDRAM blend and resolve path.
-float3 sceneRGB(float3 v) {
-    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0/2.4) - 0.055;
-}
-float3 displayRGB(float3 v) {
-    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
-}
-
 float4 mainPS(VS_OUT i) : COLOR0 {
     float3 rgb = tex2D(g_samDiffuseMap, i.uv.xy).rgb;
 #if @SIZE@ == 2048
@@ -137,7 +127,13 @@ float4 mainPS(VS_OUT i) : COLOR0 {
     float2 extent = sqrt(dx.zw*dx.zw + dy.zw*dy.zw);
 #endif
     [branch] if (i.track.x > 0) {
-        rgb = sceneRGB(rgb);
+        // Confirmed-static (#813): Forza Anark FixedFunction PS (FM4 0x820db328,
+        // FH1 0x82185bb8) exports E = sqrt(linear) into 8-bit unsigned EDRAM
+        // (COLOR_FORMAT_8_8_8_8, 0x18280186), Resolve copies verbatim into
+        // DigitalGaugeTexture, and cockpit_digital_gauge PS squares RGB (L = E^2).
+        // Base artwork stores linear_to_srgb(E^2) under D3DSAMP_SRGBTEXTURE = 1,
+        // so sqrt(L) recovers Forza's EDRAM register and squaring exits back to linear.
+        rgb = sqrt(max(rgb, 0));
         float last = floor((i.track.x - 0.5) / 128);
         float first = i.track.x - 1 - 128*last;
         [loop] for (int n = 0; n < last-first+0.5; ++n) {
@@ -163,11 +159,16 @@ float4 mainPS(VS_OUT i) : COLOR0 {
                 float2 uv0 = float2(word(a,116), word(a,120));
                 float2 uv1 = float2(word(a,118), word(a,122));
                 float4 on = tex2Dlod(g_samDiffuseMap, float4(lerp(uv0,uv1,st)/@SIZE@,0,0));
+                // Byte 61 flags FM4 opacity tracks: FM4 FixedFunction PS (0x820db328)
+                // squares oC0.w = (tex.a * op)^2; tex.a^2 is baked into on.a.
+                float op = opacity(i.track, a);
+                if (field(a, 61) > 0) op *= op;
                 // Premultiplied before BC3 encoding and bilinear filtering.
-                rgb += (min(on.rgb, on.a) - rgb * on.a) * opacity(i.track,a);
+                rgb += (min(on.rgb, on.a) - rgb * on.a) * op;
             }
         }
-        rgb = displayRGB(saturate(rgb));
+        rgb = saturate(rgb);
+        rgb *= rgb;
 #if @SIZE@ == 2048
         rgb = lerp(base,rgb,coverage);
 #endif
