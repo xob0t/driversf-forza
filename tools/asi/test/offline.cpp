@@ -27,6 +27,8 @@ int mod_lua_bootstrap_selftest(const char* dir);
 int mod_traffic_selftest();
 int mod_rear_hubs_selftest();
 long mod_render_dropped();
+uint32_t mod_render_submodel_overflow_allocs();
+uint32_t mod_render_submodel_slabs();
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -212,6 +214,8 @@ static int mismatch_test()
     *(BYTE*)0x00711411 ^= 0xFF;   // garage: maker index read, late in the maker-group edits
     *(BYTE*)0x007118A5 ^= 0xFF;   // hud: card emblem site (checked after the picture-slot calls)
     *(BYTE*)0x00BB5A96 ^= 0xFF;   // render: the trap branch (checked after both push calls)
+    static const BYTE kFakeSubmodelHook[5] = {0xE8, 0x44, 0x33, 0x22, 0x11};
+    memcpy((void*)0x00BBBE9B, kFakeSubmodelHook, 5);   // render: submodel table already patched (e.g. DSF Enhanced)
     static const BYTE kFakeHook[5] = {0xE8, 0x11, 0x22, 0x33, 0x44};
     memcpy((void*)0x005E7E04, kFakeHook, 5);   // lua: OpenScriptLoader call already patched (e.g. DriverNGHook)
 #define DSF_MODULE(name) printf("init %s (changed sites)\n", #name); mod_##name##_init();
@@ -232,6 +236,7 @@ static int mismatch_test()
     CHECK(*(int*)0x00BB5B4D == (int)(0x00BB5710 - 0x00BB5B51) &&
           *(int*)0x00BB5BB6 == (int)(0x00BB5710 - 0x00BB5BBA) &&
           *(int*)0x00BB7302 == (int)(0x00BB5710 - 0x00BB7306));        // render: the pushes vanilla
+    CHECK(memcmp((void*)0x00BBBE9B, kFakeSubmodelHook, 5) == 0);       // render: submodel table stood down
     printf("%s (%d failures, changed sites)\n", failures ? "FAILED" : "ok", failures);
     return failures ? 1 : 0;
 }
@@ -249,6 +254,7 @@ static int dsfe_test()
     CHECK(*(int*)0x00BB5B4D == (int)(0x00BB5710 - 0x00BB5B51) &&
           *(int*)0x00BB5BB6 == (int)(0x00BB5710 - 0x00BB5BBA) &&
           *(int*)0x00BB7302 == (int)(0x00BB5710 - 0x00BB7306));                // the pushes vanilla
+    CHECK(*(BYTE*)0x00BBBE9B == 0xE8 && *(int*)0x00BBBE9C != (int)(0x008CCAA0 - 0x00BBBEA0));  // submodel table still active
     CloseHandle(ev);
     printf("%s (%d failures, DSF Enhanced guard)\n", failures ? "FAILED" : "ok", failures);
     return failures ? 1 : 0;
@@ -481,6 +487,93 @@ int main(int argc, char** argv)
         for (int i = 0; i < 3; i++) { e[0] = 10 + i; push(&q, nullptr, e); }
         CHECK(q.count == 2 && entries[0] == 10 && entries[8] == 11 && entries[15] == 8 && entries[16] == 0);
         CHECK(mod_render_dropped() == before + 1);
+    }
+    // Submodel pending hash table (issue #542): drive Driver.exe's real ctor (0x00BBB7D0),
+    // FindOrInsert (0x00BBBE40), Find (0x00BBBD50) and Remove (0x00BBBCA0) past the 15,000
+    // inline node limit, including the exact crashing UIDs from both dumps (#15010 and #15145).
+    {
+        CHECK(*(BYTE*)0x00BBBE9B == 0xE8 && *(int*)0x00BBBE9C != (int)(0x008CCAA0 - 0x00BBBEA0));
+        typedef void*(__fastcall * CtorFn)(void* mgr, void*);
+        typedef void**(__fastcall * FindOrInsertFn)(void* hash, void*, const uint64_t* uid);
+        typedef void*(__fastcall * FindFn)(void* hash, void*, void** out_node, const uint64_t* uid);
+        typedef void*(__fastcall * RemoveFn)(void* hash, void*, void** out_next, void* node);
+        static uint8_t mgr[0x66928];
+        memset(mgr, 0xCC, sizeof mgr);
+        ((CtorFn)0x00BBB7D0)(mgr, nullptr);
+        uint8_t* hash = mgr + 0x30;
+        FindOrInsertFn find_or_insert = (FindOrInsertFn)0x00BBBE40;
+        FindFn find_node = (FindFn)0x00BBBD50;
+        RemoveFn remove_node = (RemoveFn)0x00BBBCA0;
+        const uint32_t total = 16000;
+        auto uid_for = [](uint32_t i) -> uint64_t {
+            if (i == 15010) return (0x2D574C44ULL << 32) | 0x03EC12F0ULL;
+            if (i == 15145) return (0x2D574C44ULL << 32) | 0x03F61280ULL;
+            return (0x2D574C44ULL << 32) | (0x04000000ULL + i * 16ULL);
+        };
+        uint32_t overflow_before = mod_render_submodel_overflow_allocs();
+        for (uint32_t i = 0; i < total; i++) {
+            uint64_t uid = uid_for(i);
+            void** slot = find_or_insert(hash, nullptr, &uid);
+            CHECK(slot != nullptr && *slot == nullptr);
+            if (slot) *slot = (void*)(uintptr_t)(0x10000000u + i);
+        }
+        // Cursor parked at +0x57E50 (never overwrote buckets), 1000 overflow nodes allocated.
+        CHECK(*(uint32_t*)(hash + 0x00) == (uint32_t)(uintptr_t)(hash + 0x57E50));
+        CHECK(*(uint32_t*)(hash + 0x04) == 0);
+        CHECK(*(uint32_t*)(hash + 0x08) == total);
+        CHECK(mod_render_submodel_overflow_allocs() == overflow_before + (total - 15000));
+        CHECK(mod_render_submodel_slabs() >= 1);
+        // Existing keys (inline and overflow, plus the #542 crashing pair) resolve cleanly.
+        bool all_found = true;
+        for (uint32_t i = 0; i < total; i++) {
+            uint64_t uid = uid_for(i);
+            void* node = nullptr;
+            find_node(hash, nullptr, &node, &uid);
+            if (!node || *(void**)((uint8_t*)node + 0x10) != (void*)(uintptr_t)(0x10000000u + i)) {
+                all_found = false;
+                break;
+            }
+        }
+        CHECK(all_found);
+        // Duplicate FindOrInsert returns existing slot without allocating.
+        {
+            uint64_t u_in = uid_for(42), u_ov = uid_for(15145);
+            void** s_in = find_or_insert(hash, nullptr, &u_in);
+            void** s_ov = find_or_insert(hash, nullptr, &u_ov);
+            CHECK(*s_in == (void*)(uintptr_t)(0x10000000u + 42));
+            CHECK(*s_ov == (void*)(uintptr_t)(0x10000000u + 15145));
+            CHECK(*(uint32_t*)(hash + 0x08) == total);
+        }
+        // Remove all 16,000 nodes through Driver.exe's real Remove (0x00BBBCA0).
+        for (uint32_t i = 0; i < total; i++) {
+            uint64_t uid = uid_for(i);
+            void* node = nullptr;
+            find_node(hash, nullptr, &node, &uid);
+            CHECK(node != nullptr);
+            if (node) {
+                void* next = nullptr;
+                remove_node(hash, nullptr, &next, node);
+            }
+        }
+        CHECK(*(uint32_t*)(hash + 0x04) == total && *(uint32_t*)(hash + 0x08) == 0);
+        CHECK(*(void**)(hash + 0x668E4) == nullptr);
+        // Re-inserting 16,000 new UIDs reuses all 16,000 recycled nodes with zero new overflow allocs.
+        uint32_t overflow_mid = mod_render_submodel_overflow_allocs();
+        for (uint32_t i = 0; i < total; i++) {
+            uint64_t uid = (0x55AA55AAULL << 32) | i;
+            void** slot = find_or_insert(hash, nullptr, &uid);
+            if (slot) *slot = (void*)(uintptr_t)(0x20000000u + i);
+        }
+        CHECK(*(uint32_t*)(hash + 0x04) == 0 && *(uint32_t*)(hash + 0x08) == total);
+        CHECK(*(uint32_t*)(hash + 0x00) == (uint32_t)(uintptr_t)(hash + 0x57E50));
+        CHECK(mod_render_submodel_overflow_allocs() == overflow_mid);
+        {
+            uint64_t u_last = (0x55AA55AAULL << 32) | (total - 1);
+            void* node = nullptr;
+            find_node(hash, nullptr, &node, &u_last);
+            CHECK(node && *(void**)((uint8_t*)node + 0x10) == (void*)(uintptr_t)(0x20000000u + total - 1));
+        }
+        printf("render submodel table selftest: 16000 insert/find/remove/recycle ok\n");
     }
     CHECK(mod_traffic_selftest() == 0);
     CHECK(mod_rear_hubs_selftest() == 0);
