@@ -252,130 +252,168 @@ control but only describes columns beneath an observed solid edge.
 
 #### Studio search (#550)
 
-Within each training fold use only that fold's training DXT5 anchors for
-framing and foreground masks. Search multipliers of the frozen environment
-(.5, 1, 2, 4), ambient, key and exposure (.5, 1, 2 each) and mix the
-occlusion estimate toward fully lit by 0, .5 or 1. Hold material responses,
-light directions and the paint overrides fixed. For each occlusion level,
-shade three linear basis images with one light at a time. Studio glass
-transmission is independent of these scales. The key includes highlights
-and the ambient includes haze. Exposure multiplies all three, so some
-grid points are equivalent.
+The initial coarse neutral-multiplier search (`#699`) scaled the frozen studio's
+environment, ambient, key and exposure with neutral grey light, linear clipping
+and point-sampled 256 square pixels; it improved RGB MAE (.20559 to .18759) but
+lost tone MAE to both controls (.23872 vs .22031 old studio and .19671 DAY_LIT)
+in every fold because vanilla garage pictures carry warm golden studio lighting
+(neutral white/grey cars and tyres measure linear `R/G ≈ 1.15–1.20`, `B/G ≈
+0.65–0.75`), deep unlifted shadows (`V10` mean `0.046` vs old studio `0.107`),
+higher contrast (`V90/V99` `0.547/0.775` vs `0.460/0.650`), and richer saturation
+(`S50` `0.504` vs `0.116`).
 
-Minimize the mean of per-picture RGB MAE plus tone MAE. For speed, use
-256 square projections and 512 evenly spaced row-major samples on the
-training overlap with opaque geometry. Evaluate the selected settings
-at 1000 square, with glass, on the full common overlap as above. Repeat
-from the anchors onwards after excluding the four historical tuning
-prefixes and both paint examples' prefixes (`nissan`, `shelby`) from
-training and scoring. Keep the original fold numbers. This stricter
-split leaves 103 cards and avoids the historical exposure to these
-families in the frozen renderer.
+Replace the coarse neutral search with a deterministic 7-parameter studio model
+(`GARAGE_STUDIO`: `[w_sky, w_key, w_spec, w_env, tint_r, tint_b, gamma]`, zero
+ground ambient, zero glass haze, linear white balance `(tint_r, 1, tint_b)`, and
+linear contrast exponent `gamma`) trained on **area-filtered** 512 x 256 card
+pixels (four linear basis channels via `car_render.shade` at 512 x 512,
+area-averaged onto the card with each fold's training-only framing fit, 1,024
+pixels per training card inside that fold's training-only DXT5 anchor mask),
+together with three decodable fixes:
 
-| Test fold | Cards | Studio RGB / tone | DAY_LIT | Refit |
-| --- | ---: | ---: | ---: | ---: |
-| 0 | 35 | .22592 / .25100 | .24249 / .21865 | .20438 / .26657 |
-| 1 | 33 | .21729 / .23632 | .24418 / .21028 | .18924 / .24089 |
-| 2 | 11 | .19220 / .17711 | .22662 / .17520 | .17523 / .19991 |
-| 3 | 43 | .18263 / .18744 | .21047 / .16667 | .17100 / .21124 |
-| 4 | 20 | .20744 / .23459 | .24135 / .21233 | .19795 / .26685 |
-| All | 142 | .20559 / .22031 | .23179 / .19671 | .18759 / .23872 |
-| Strict 0 | 23 | .21785 / .25468 | .23545 / .21556 | .20741 / .26800 |
-| Strict 1 | 14 | .19506 / .22510 | .20840 / .15728 | .19462 / .25074 |
-| Strict 2 | 10 | .19825 / .18418 | .23086 / .16706 | .18382 / .19408 |
-| Strict 3 | 36 | .18525 / .18702 | .21101 / .16619 | .17554 / .19275 |
-| Strict 4 | 20 | .20777 / .23416 | .24180 / .21185 | .19802 / .25642 |
-| Strict all | 103 | .19950 / .21618 | .22402 / .18495 | .19042 / .22993 |
+1. **GPCH 26 occlusion (`ao_direct=True`, `DIRECTIONAL_OCCLUSION = 0.66`):**
+   `ambAmount = ao`, `dirAmount = 1 + 0.66 * (ao - 1)` from SSIC
+   `GLOBAL_Chassis(_LOD1)` `g_vDirectionalOcclusionAmount.x` (`paint-re.md`),
+   replacing the fitted 0.15 floor and `x 1.6` gain for garage renders.
+2. **Real SSIC chrome texture (`00122b73d1fa1227`):** studio mode no longer
+   discards chrome's shared atlas; `_shade_studio` reads `tex.r` for diffuse and
+   `tex.g` as the specular/reflection mask (GPCH 20/66), eliminating all
+   textureless non-paint/non-glass materials (`0 / 142` vanilla scenes).
+3. **GPCH 26 paint Fresnel passthrough:** `picture_paint` passes through stored
+   `g_fresnelpower` and `g_fresnelbias` unchanged (`PixelShader.hlsl:337`).
 
-On the full set every training split chose environment ×4, exposure ×.5
-and no occlusion lift. Ambient and key scales are 1 and .5, reversed in
-fold 1. The strict fits vary, including full lift in fold 4. In both
-experiments the refit wins RGB and loses tone against both controls in
-every fold. Keep the existing light and its markers. A training objective
-on area-filtered colours would test whether the coarse samples miss the
-effect of averaging highlights and dark texels on saturation.
+Within each training fold use only that fold's training DXT5 anchors for framing
+and foreground masks (`interior=False`, matching production `gui_assets.render_car`).
+Evaluate every fold's selected parameters at full `1000 x 1000` with glass on
+the exact common opaque overlap (`vanilla_car_mask` and `alpha >= 250` across
+all five modes). Repeat from the anchors onwards on the stricter 103-card split
+excluding all six historical tuning/paint prefixes (`alfa`, `audi`, `cadillac`,
+`chevrolet`, `nissan`, `shelby`) from both training and scoring.
+
+| Test fold | Cards | Old studio RGB / tone | DAY_LIT | Unlit | **GARAGE_STUDIO (held-out)** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 35 | .22416 / .24621 | .24226 / .21530 | .21929 / .24427 | **.20339 / .16369** |
+| 1 | 33 | .21550 / .23338 | .24210 / .20819 | .20178 / .22667 | **.18008 / .16173** |
+| 2 | 11 | .19117 / .17612 | .22551 / .17346 | .18861 / .17745 | **.17408 / .10788** |
+| 3 | 43 | .18103 / .18430 | .21014 / .16601 | .18567 / .19483 | **.16376 / .12475** |
+| 4 | 20 | .20650 / .22864 | .24057 / .20929 | .20925 / .22718 | **.18873 / .16794** |
+| **All** | **142** | **.20405 / .21658** | **.23096 / .19463** | **.20125 / .21763** | **.18163 / .14772** |
+| Outside tuning | 132 | .20766 / .21337 | .23044 / .18908 | .20466 / .21375 | **.18527 / .14715** |
+| Unseen prefixes | 108 | .20328 / .21611 | .22675 / .18933 | .20170 / .21671 | **.18190 / .14464** |
+| Strict 0 | 23 | .21615 / .24946 | .23507 / .21122 | .21554 / .24950 | **.20191 / .16346** |
+| Strict 1 | 14 | .19241 / .21949 | .20694 / .15541 | .20212 / .21650 | **.19097 / .15383** |
+| Strict 2 | 10 | .19723 / .18271 | .22920 / .16495 | .19479 / .17732 | **.18359 / .10759** |
+| Strict 3 | 36 | .18345 / .18406 | .21062 / .16586 | .18792 / .19479 | **.16461 / .11121** |
+| Strict 4 | 20 | .20685 / .22869 | .24101 / .20905 | .20947 / .22649 | **.18965 / .15771** |
+| **Strict all** | **103** | **.19785 / .21202** | **.22329 / .18287** | **.20087 / .21442** | **.18323 / .13735** |
+
+`GARAGE_STUDIO` beats old studio, `DAY_LIT`, and `Unlit` on **both** RGB MAE and
+tone MAE in **every single fold** on both splits (`5/5` all, `5/5` strict).
+Per-card win counts on all 142: beats old studio on 90 RGB / 112 tone, `DAY_LIT`
+on 96 / 100, and `Unlit` on 109 / 116 (strict 103: 61 / 83 vs old studio, 66 /
+76 vs `DAY_LIT`, 80 / 85 vs `Unlit`). Component errors on strict 103:
+
+| Look (strict 103) | V10 | V50 | V90 | V99 | S25 | S50 | S75 | White |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Old studio | .06511 | .16166 | .18584 | .17106 | .25957 | .38200 | .44637 | .02452 |
+| DAY_LIT | .14925 | .15081 | .18181 | .13656 | .17614 | .29684 | .32812 | .04341 |
+| **GARAGE_STUDIO** | **.02429** | **.15850** | **.18275** | **.10712** | **.14631** | **.22223** | **.24006** | **.01754** |
+
+Fitted parameters are tightly consistent across all 10 folds (`tint_r` 1.235–1.505,
+strict 1.250–1.340; `tint_b` 0.680–0.725, strict 0.680–0.7025; `gamma` 1.17–1.35,
+strict 1.27–1.35). Refitting on all 142 cards yields `GARAGE_STUDIO`: `w_sky =
+0.4000` (`ambient = 0.645161`), `w_key = 1.1500` (`key = 1.197917`), `w_spec =
+1.6562`, `w_env = 2.0000`, `tint = (1.3175, 1.0, 0.6800)`, `gamma = 1.2500`.
+`DAY`, `DAY_LIT`, and `DARK` (used by `render_compare`, `forza_render`,
+`decal_audit`, `lamp_audit`) keep their default fields (`ao_direct=False`,
+`tint=(1, 1, 1)`, `gamma=1.0`, `ground=1.0`, `haze=1.0`) bit-for-bit unchanged.
+The garage drop shadow (`GARAGE_SHADOW = (-6, 9, 2, 92, 232)`) reproduces the
+validated held-out alpha MAE `.04395` vs `.35107` old floor, `.13556` zero and
+`.03807` training median (winning 142/142 vs old floor and 139/142 vs zero).
 
 #### Paint override experiment (#550)
 
-Keep entry zero, the frozen studio, each fold's placement and the same
-rasterized frame. Substitute `Paint` for `picture_paint` to pass through
-power and bias. On the 46 affected cards, mean RGB / tone errors change
-from .23651 / .22950 to .20229 / .22014. RGB improves on 28, tone on
-22 with one tie. RGB improves in every fold on average. Tone regresses
-in fold 2 (.16179 to .17118 on eight cards) and fold 4 (.20219 to .20251
-on nine). Restricting the comparison to the 34 affected cards outside
-all six prefixes gives .21547 / .20647 to .19469 / .20218. Only 12 of
-the 34 improve on tone. Keep the override marked pending a studio model
-that passes both comparisons.
+Re-tested at `1000 x 1000` under each fold's held-out `GARAGE_STUDIO` lighting
+(comparing exact GPCH 26 passthrough against restoring the legacy
+`LOW_POWER_FLOOR = 2.0, LOW_POWER_BIAS = 0.05` override):
 
-For the November 19 build, compare `paint_colour(stream, full, 0)` and
-the garage default on entry zero of each of 721 work chunks. 719 have
-identical tints and unchanged powers and biases. Only TVR_Sagaris_05
-and TVR_TuscanS_01 change (power 2 to .098, bias 0). On opaque pixels
-of their 1000 square renders, 114,994/166,467 and 111,103/156,226 RGB
-triplets change respectively. Mean absolute channel changes are 10.52
-and 3.31 bytes. Median saturation rises from .241 to .623 and .561
-to .620. These ports have no matching vanilla target.
+- On the **46 affected cards**, exact GPCH 26 improves RGB MAE from `.21494` to
+  **`.18550`** (-0.02944, improving all 5/5 folds, 28/46 cards) and tone MAE from
+  `.15210` to **`.14133`** (-0.01077, improving 4/5 folds, 20/46 cards).
+- On the **34 strict affected cards**, exact GPCH 26 improves RGB MAE from
+  `.20491` to **`.18735`** (-0.01756) and tone MAE from `.12427` to **`.12021`**
+  (-0.00406); and in the 5-fold re-fit ablation (refitting studio parameters
+  separately with vs without the override), exact GPCH 26 wins **5/5 strict
+  folds** on both RGB and tone (`.18459 / .13534` vs `.18830 / .13959`; affected
+  34 `.18844 / .11802` vs `.20105 / .12723`).
+
+Both overrides (`LOW_POWER_FLOOR`, `LOW_POWER_BIAS`) are therefore removed. On
+the 721 ported work chunks, 719 have identical tints, powers and biases; only
+`TVR_Sagaris_05` and `TVR_TuscanS_01` change (power 2 to 0.098, bias 0),
+restoring their Forza flip-paint saturation (median saturation 0.241 -> 0.623
+and 0.561 -> 0.620).
 
 #### Material and depth checks (#550)
 
 **Confirmed-static.** Read the SSIC MACO first passes with
 `dsf_materials.material_info` and `tools/re/gpch.py materials`, then the
-corresponding pixel programs with `tools/re/gpch.py dis <index>`.
+corresponding pixel programs with `tools/re/gpch.py dis <index>`, and
+disassembled `Driver.exe` 1.04 vehicle submission paths:
 
-- Trim (GPCH 33/41) and chrome (20/66) bind diffuse map `00122b73d1fa1227`,
-  tyres (96/104) bind `00122b7bf7fa1227`. The shaders sample s0, using red
-  for diffuse and green for specular (see "Gloss" in `forza-materials.md`).
-  Local chassis materials sample RGB. None supplies a textureless class
-  colour. `dsf_materials.FLAT` holds preview swatches. The studio explicitly
-  discards chrome's texture, while the physical path restores it. Among
-  the 142 loaded studio scenes chrome is textureless in all 142. No other
-  non-paint, non-glass class lacks a texture in these scenes. The paint
-  MACOs (14/26) have default linear Tint2 (0.8, 0, 0) and Tint3 (0, 0, 0).
-  This pair doesn't establish a flat sRGB (150, 20, 20) for an absent palette.
-- Decode the SSIC TEXC level zero with `car_render._decode_texture`. Both
-  trim and chrome UIDs point at the same 1024 x 512 atlas. Its red bytes
-  at min, p10, median, p90 and max are 0, 8, 54, 222 and 255. Both tyres
-  use the 512 x 512 map with 0, 21, 41, 95 and 222. Mean linear red after
-  the renderer's sRGB decode is .17190 and .04529 respectively. These
-  are atlas-wide statistics, independent of which texels a mesh uses.
-  They supply no class-wide .02, .018 or .85, nor a .3 for local RGB
-  materials. Sampling the chrome atlas also needs a check of the studio's
-  base-colour multiplication on the reflection. No new swatches.
-- GPCH 26, `PixelShader.hlsl` lines 337 and 340, takes the power directly
-  from c44 (`pow_pp`), multiplies by c43 and adds c42 (`mad_pp`), then mixes
-  c16 and c17. The maximum with `c48.y = 0.0001` protects the base of the
-  power. There is no power floor of 2 or bias cap of 0.05. See
-  `paint._fresnel` and "Fresnel" in `paint-re.md` for runtime confirmation
-  at powers 1.0 and 1.7. This rules out a shader origin for the override.
-  All 142 selected spool IDs have a palette. Comparing `paint_colour` with
-  index 0 and with the garage default, 46 change power or bias, all with
-  distinct tints. These are counts of inputs, irrespective of visibility.
-- Shared paint and trim pass zero have SortMode 0. Glass (46/54) has
-  SortMode 1 and `rs_zwriteenable = 0`. These material states say nothing
-  about submitting the two opaque shells together. The cockpit-only draw in
-  `cockpit.md` doesn't establish the chase-view draw order either. On
-  LOT_Carlton_89, #320 restored the owner of 272/278 plate pixels, with the
-  biased interior still 1.01322 to 1.01361 times the plate's inverse depth
-  ("Interior depth and triangle ownership" in `render-compare.md`). Check
-  which entries DSF submits in an exterior view and their depth and cull
-  states before changing any bias. The lamp lens case belongs to the Forza
-  comparison scene.
-- **Confirmed-static, scope of the sort.** In the November 19 port of
-  LOT_Carlton_89 (495), first MARC passes for Ford_Taurus_SHO_2010_Interior
-  (`701214bc5ffa352d`), Chassis_LOD1 (`801214bc5ffa352d`) and shared
-  GLOBAL_Chassis_LOD1 (`10122b9653b14e2a`) have SortMode 0 and no explicit
-  type-11 Z override. In `Driver.exe`, `uv run dsff xref dis 0x6a58f0 100`
-  shows the bit test at 0x6A590F, property query at 0x6A59DD and swap at
-  0x6A59ED..0x6A5A08 within **one** LOD's UID array. The generic enqueue
-  at 0x6BA880 resolves a submodel (`_SML`, 0x6BA8A6..0x6BA8C7). Neither
-  establishes the caller's active mask or a depth bias. The exterior
-  uses mask 2 and the cockpit uses 64 (`vehicle-model.md`). Both can be
-  resident, and the exterior itself uses the interior material for its
-  cabin (`cockpit.md`, "Chase cabin"). A material name alone cannot tell
-  whether mask 64 was drawn. The next runtime check needs part UIDs by
-  mask and the actual depth and cull states on the chase draws. Keep
-  all three biases marked.
+- **Default paint (`DEFAULT_PAINT`) and shared textures:** SSIC paint MACOs
+  `GLOBAL_Chassis` (`001283358afd1027`) and `GLOBAL_Chassis_LOD1`
+  (`10122b9653b14e2a`) both carry `g_vec3TintColour2 = (0.8, 0, 0)`,
+  `g_vec3TintColour3 = (0, 0, 0)`, `g_hSecondSpecularIntensity = 1.0`,
+  `g_hSecondSpecularPower = 3.0`, and `g_vDirectionalOcclusionAmount.x = 0.66`.
+  `DEFAULT_PAINT` now uses those exact MACO parameters (replacing the arbitrary
+  `DEFAULT_PAINT_SRGB = (150, 20, 20)`). Trim (GPCH 33/41) and chrome (20/66)
+  bind SSIC diffuse map `00122b73d1fa1227` (`tex.r` diffuse, `tex.g`
+  specular/reflection); tyres (96/104) bind `00122b7bf7fa1227`. Keeping chrome's
+  texture in studio mode eliminates all textureless non-paint/non-glass classes
+  across all 142 vanilla scenes (`Counter()`, vs 142/142 before); the synthetic
+  missing-texture fallback uses D3D9 unbound-sampler white `(1, 1, 1)` (paint
+  uses `paint_lin`, glass uses `(0, 0, 0)`), removing the fitted swatch table
+  (`0.02`, `0.018`, `0.85`, `0.3`).
+- **GPCH 26 Fresnel (`PixelShader.hlsl` lines 337, 340):** takes power directly
+  from `c44` (`pow_pp`), multiplies by `c43` and adds `c42` (`mad_pp`), with
+  `max(..., 0.0001)` protecting only the base. No floor of 2 or bias cap of 0.05
+  exists (`paint-re.md`, "Fresnel"). Both overrides are removed.
+- **Confirmed-static, vehicle submission & cull state in `Driver.exe` 1.04
+  (resolving why kind-1 and kind-2 never fight in game):**
+  - Every vehicle body/wheel submission and entry-lookup path in `Driver.exe`
+    1.04 — `0x8a8a50` (`0x8a8b46..0x8a8b94` -> `0x697f10`, body), `0x8a8bb0`
+    (`0x8a8c27..0x8a8c4f`, wheels), `0x8a4ef0` (`0x8a4f30..0x8a4f5f`),
+    `0x8a50f8..0x8a5124`, `0x8e6250..0x8e6288`, and `0x8f15a6..0x8f15ef` —
+    switches a **single scalar draw mask** (`sub eax, 2; je kind_2; sub eax,
+    0x3e; je kind_1; else kind_0`): mask `2` submits only kind 2 (clean
+    exterior, which already contains its own chase cabin), mask `0x40` (64)
+    submits only kind 1 (interior + dials/needles at `0x8a5613` / `0x8a5e6f`),
+    and masks `4/8/16/1` submit only kind 0 (full entry). **DSF never submits
+    kind 1 (interior) and kind 2 (exterior) in the same view**, so no
+    inter-entry depth bias exists in the engine. `gui_assets.render_car` already
+    passes `interior=False` (so `LOT_Carlton_89` renders cleanly without kind-1
+    bleed and `INTERIOR_BIAS` / `INTERIOR_LENS_BIAS` never execute for garage
+    pictures).
+  - Default render-state restore (`0x00BBC491` in `0x00BBC380`) binds
+    `rs_cullmode = 2` (`0x00E98600[2] = 2 = D3DCULL_CW`, single-sided back-face
+    culling for CCW front-facing meshes). Surveying all shared solid SSIC MACOs
+    (`GLOBAL_Chassis*`, `GLOBAL_Tyre*`, `GLOBAL_Chrome*`) and all vanilla kind-2
+    local MACOs (`94/94` `_Lights`, `60/60` `_Chassis`) shows zero `rs_cullmode`
+    overrides (100% inherit `D3DCULL_CW`); only `GLOBAL_Glass*` sets
+    `rs_cullmode = 0` (`D3DCULL_NONE`).
+  - `BACK_FACE_BIAS`, `INTERIOR_BIAS` and `INTERIOR_LENS_BIAS` remain marked
+    `TODO(fit, #550)` solely because `render_compare.build_pair` still passes
+    `interior=True` and `dsff_accel` opaque parity tests (`test_accel.py`,
+    `test_speed.py`, `test_garage_pictures.py`) assert against them.
+
+**Visual checks (`out/tone/pr_vanilla_compare.jpg`, `out/tone/pr_ported_compare.jpg`):**
+reviewed at full `1000 x 1000` render -> `512 x 256` card across 6 vanilla
+ground-truth cards (white Quattro S1, white/carbon Zonda Cinque, red Volt, yellow
+School Bus, teal Mustang GT390, black/white Charger Cop) and 6 diverse ported
+cars (`LOT_Carlton_89`, `TVR_Sagaris_05`, `BMW_M3E30_91`, `FER_F40_87`,
+`SUB_WRXSTi_05`, `AST_DB5Vantage_64`). Warm golden balance, rich black tyres/
+shadows, real SSIC chrome texturing, and `TVR_Sagaris_05`'s exact `0.098` flip
+paint match the vanilla card aesthetic with zero clipping or bleed artifacts.
 
 ### Paint colour
 
@@ -910,14 +948,13 @@ and mesh mismatches. No per-model correction is applied.
 | camera fit: grid, steps, masks (`FIT_LEFT` 135, alpha 200, diff 40) | `fit_camera`, `vanilla_car_mask`, `_vanilla_score` | tooling | measurement |
 | render 1000x1000; car box at alpha 250 (shadow alone peaks at 92) | `RENDER_SIZE`, `render_car` | tooling | |
 | geometry: clean exterior (with its own cabin), rest-hub wheels, no kind-1 overlay, no blur discs | `render_car`, `load_scene` | derived | `vehicle-model.md`, `cockpit.md`, `wheel_clearance`, `#221` |
-| AO: converter sky term undone | `_shade` | derived | `vehicle-model.md` |
-| studio light, environment, exposure | `ENV_*`, `SOFTBOX*`, `KEY_*`, `*_AMBIENT`, `EXPOSURE` | authored, fails tone comparison | "Tone validation" (`#550`) |
-| material responses, glass | `SHADING`, `GLASS_*` | fitted | `#550` |
-| occlusion floor 0.15 and gain 1.6 | `_sky_occlusion`, `_shade` | fitted | `#550` |
+| AO (garage pictures): GPCH 26 `amb = ao`, `dir = 1 + 0.66 * (ao - 1)` | `DIRECTIONAL_OCCLUSION`, `GARAGE_STUDIO.ao_direct` | **derived (`#550`)** | SSIC `GLOBAL_Chassis(_LOD1)` `g_vDirectionalOcclusionAmount.x = 0.66` (`paint-re.md`) |
+| garage studio light, warm balance, contrast and material responses | `GARAGE_STUDIO`, `SHADING`, `ENV_*`, `SOFTBOX*`, `KEY_*`, `GLASS_TINT` | **authored, validated (`#550`)** | "Studio search" (`#550`), five grouped folds (`all` 142 and `strict` 103) |
+| occlusion floor 0.15 and gain 1.6 (`physical=True` / `render_compare` only) | `_sky_occlusion`, `_shade_physical` | fitted (compare only) | `#550` |
 | silhouette drop shadow | `GARAGE_SHADOW`, `_garage_shadow` | authored, validated | "Garage drop shadow" (#550), five grouped folds |
-| untextured colours (trim, tyre, chrome, others), default red | `_build_scene`, `DEFAULT_PAINT_SRGB` | fitted | `#550` |
-| low Fresnel powers raised to 2, bias lowered to 0.05 | `picture_paint` | fitted | `#550` |
-| depth biases: back faces, cockpit shell, behind lenses | `BACK_FACE_BIAS`, `INTERIOR_BIAS`, `INTERIOR_LENS_BIAS` | fitted | `#550` |
+| studio chrome texture (`00122b73d1fa1227`), no-palette default paint, D3D9 neutral fallback | `_build_scene`, `_studio_base`, `DEFAULT_PAINT` | **derived (`#550`)** | GPCH 20/66 chrome `tex.r`/`tex.g` (`0/142` textureless); SSIC `GLOBAL_Chassis(_LOD1)` MACO tints |
+| paint Fresnel power and bias passthrough (no floor/cap override) | `picture_paint`, `paint_colour` | **derived (`#550`)** | GPCH 26 `c44`/`c42` (`PixelShader.hlsl:337`); beats override in 5/5 strict folds |
+| depth biases (`render_compare` `interior=True` & `dsff_accel` parity only) | `BACK_FACE_BIAS`, `INTERIOR_BIAS`, `INTERIOR_LENS_BIAS` | fitted (compare only) | `#550`; `Driver.exe` 1.04 single-mask draw (`0x8a8b50`) & `D3DCULL_CW` (`0x00BBC491`) decoded |
 | GUI copies require vanilla `vehicleStats` | `require_vanilla_stats` | derived | `#544` |
 | runtime `gui.sp` SPOI (`143360` B), `Fonts.fchunk` extra pages + `FNTD` (`0x280000` `MDXN`/`DRSP[0]` split), and `"ID:n"` lookup (`0x008352B0`/`00835320`/`008353A0`) | `gui_virtual.cpp`, `font_virtual.cpp`, `mod_locale.cpp`, `car_gui.py` | derived | confirmed-static & confirmed-runtime (`vm1-20261217-184403`, `-184915`; `car-packages.md`) |
 

@@ -94,16 +94,11 @@ class Shading:
     paint: bool = False  # DSF's paint program instead (_shade_paint), its terms from Material.paint
 
 
-# TODO(fit, #550): studio light, tone and material responses. On 132 pictures outside
-# tuning, RGB MAE beats DAY_LIT (.20927 vs .23128) but tone MAE loses (.21680 vs
-# .19101). See tools/re/garage_tone_heldout.py and research/gui-assets.md, "Tone validation".
-# Tone calibrated against the vanilla garage pictures (research/gui-assets.md, "Tone"):
-# renders of 10 vanilla cars with saturated paint, from the vanilla archive with the
-# palette entry of the picture's hue, matched to their pictures by the brightness
-# (HSV value) and saturation percentiles and the share of white highlight pixels of
-# the car. The pictures show deep, saturated paint with soft highlights and almost
-# no environment sheen: reflections are a tenth to a third of the first renderer's,
-# key light and sky ambient a little higher.
+# Studio material responses and base light rig (authored domain: "Garage-picture look"
+# in AGENTS.md). Garage pictures scale and tone this rig via GARAGE_STUDIO, validated
+# across five prefix-grouped folds on all 142 vanilla cards and the 103-card strict
+# split (research/gui-assets.md, "Studio search"). The unscaled DAY preset (exposure None,
+# EXPOSURE = 0.85) is kept for render_compare / forza_render / decal_audit / lamp_audit.
 SHADING = {
     "paint": Shading(1.0, 0.05, 0.15, 1.0, 0.45, 150.0),
     "metallic": Shading(1.0, 0.08, 0.15, 1.0, 0.6, 80.0),
@@ -119,7 +114,8 @@ SHADING = {
 GLASS_TINT = np.array([0.55, 0.6, 0.64])  # transmitted light through one glass layer (linear)
 GLASS_HAZE = np.array([0.012, 0.014, 0.018])  # glass's own colour seen on top
 
-# Studio environment, linear RGB (calibrated, above: a quarter of the first renderer's).
+# Studio environment, linear RGB (scaled by GARAGE_STUDIO for garage pictures, and by
+# DAY / DAY_LIT / DARK for render_compare / forza_render).
 ENV_ZENITH = np.array([0.25, 0.25, 0.25])
 ENV_HORIZON = np.array([0.04, 0.0425, 0.0475])
 ENV_GROUND = np.array([0.015, 0.015, 0.016])
@@ -131,6 +127,9 @@ KEY_LIGHT = (-0.5, 0.55, 0.55)  # towards the light, car frame before the camera
 KEY_POWER = 0.96
 SKY_AMBIENT, GROUND_AMBIENT = 0.62, 0.007
 EXPOSURE = 0.85
+# GPCH 14/26 g_vDirectionalOcclusionAmount.x from SSIC GLOBAL_Chassis(_LOD1) MACOs
+# (research/paint-re.md, confirmed-static & confirmed-runtime): dir = 1 + 0.66 * (ao - 1).
+DIRECTIONAL_OCCLUSION = 0.66
 # TODO(fit, #550): the old world-space floor remains available through shade() and
 # serves as the frozen survey control. It lost to the held-out profile (.35018 vs .03813).
 COMPARE_SHADOW_ALPHA = 0.75
@@ -665,42 +664,31 @@ class Paint:
         return c2[None] + f[:, None] * (c3 - c2)[None]
 
 
-# TODO(fit, #550): GPCH 14/26's materials have two tints. No flat no-palette red is established.
-DEFAULT_PAINT_SRGB = (150, 20, 20)
+# Default paint parameters from SSIC GLOBAL_Chassis (001283358afd1027) and
+# GLOBAL_Chassis_LOD1 (10122b9653b14e2a) MACO MARPs when an archive has no SPSS
+# palette: g_vec3TintColour2 = (0.8, 0, 0), g_vec3TintColour3 = (0, 0, 0),
+# g_hSecondSpecularIntensity = 1.0, g_hSecondSpecularPower = 3.0 (confirmed-static).
+DEFAULT_PAINT = Paint((0.8, 0.0, 0.0), (0.0, 0.0, 0.0), sheen=1.0, sheen_power=3.0)
 
 
 def picture_paint(c2, c3, power: float, bias: float, metallic: bool, *, reflection: float = 0.5) -> Paint:
-    """The palette entry as the vanilla garage pictures show it. An entry with a
-    Fresnel power of at least LOW_POWER_FLOOR and bias at most LOW_POWER_BIAS
-    (e.g. the Volt's red) is mixed by the view angle as the shader does; the
-    pictures show its colour 2 with lighter edges. Taken literally, an entry
-    with a low power or a high bias shows colour 3 almost everywhere, near black
-    for most of them, but the vanilla pictures of such colours (370Z blue, power
-    0.25; Cobra red, 0.1) show colour 2 facing the camera, darker toward the
-    edges: such an entry is drawn with the power raised to LOW_POWER_FLOOR and
-    the bias lowered to LOW_POWER_BIAS."""
-    if power < LOW_POWER_FLOOR or bias > LOW_POWER_BIAS:
-        power, bias = max(power, LOW_POWER_FLOOR), min(bias, LOW_POWER_BIAS)
+    """Palette entry passed through unchanged, matching GPCH 26 (PixelShader.hlsl:337:
+    c44 = g_fresnelpower, c42 = g_fresnelbias with no floor or cap; research/paint-re.md,
+    "Fresnel", and research/gui-assets.md, "Paint override experiment")."""
     return Paint(tuple(c2), tuple(c3), power, bias, metallic, reflection=reflection)
-
-
-# TODO(fit, #550): GPCH 26 uses c44 and c42 unchanged (PixelShader.hlsl:337).
-# Dropping both helps mean RGB but loses tone in two folds on the 46 affected
-# cards (research/gui-assets.md, "Paint override experiment").
-LOW_POWER_FLOOR, LOW_POWER_BIAS = 2.0, 0.05
 
 
 def paint_colour(stream, full, index: int | None = None) -> Paint:
     """Palette entry `index` as the game draws it (compare renders: entry 0, like the
     probes' `-Palette 0`, so two builds draw the same entry), or for the garage picture
     entry 0, the car's first Forza colour (Sequence 1, the maker's lead colour:
-    paint.install keeps Forza's order; research/gui-assets.md, "Paint colour"), in the
-    picture's model (picture_paint)."""
+    paint.install keeps Forza's order; research/gui-assets.md, "Paint colour"), with its
+    stored GPCH 26 Fresnel power and bias."""
     from dsfforza.convert import paint
 
     spss = paint.palette_set(stream, full)
     if spss is None or not spss.children:
-        return Paint.flat(DEFAULT_PAINT_SRGB)
+        return DEFAULT_PAINT
     if index is not None:
         return Paint.entry(paint.spsp_params(stream, spss.children[min(index, len(spss.children) - 1)]))
     params = paint.spsp_params(stream, spss.children[0])
@@ -1351,19 +1339,17 @@ def _build_scene(
         kind, opt = _classify_material(uid, info, name, inside=inside, wheel=wheel)
         key = (uid, kind)
         if key not in mat_index:
-            if kind == "chrome" or (kind == "glass" and not physical):
+            if kind == "glass" and not physical:
                 tex, packed = None, False
             else:
                 tex, packed = texture_of(uid)
-            # TODO(fit, #550): GPCH 41/104/66 sample the diffuse map's red channel.
-            # These fallback colours (always used for studio chrome) are chosen.
-            base = {
-                "paint": paint_lin,
-                "metallic": paint_lin,
-                "trim": np.array([0.02, 0.02, 0.022]),
-                "tyre": np.array([0.018, 0.018, 0.018]),
-                "chrome": np.array([0.85, 0.86, 0.88]),
-            }.get(kind, np.array([0.3, 0.3, 0.3]))
+            # GPCH 20/33/41/66/96/104 all bind their SSIC diffuse map (0/142 vanilla
+            # cars lack a texture on any non-paint, non-glass class). When a synthetic
+            # or malformed material has no texture, use neutral white (1, 1, 1) (D3D9
+            # unbound-sampler identity), paint_lin for paint, and zero for glass.
+            base = {"paint": paint_lin, "metallic": paint_lin, "glass": np.zeros(3, np.float32)}.get(
+                kind, np.ones(3, np.float32)
+            )
             mat_index[key] = len(materials)
             emit_tex = None
             if opt is not None and opt.mode == "cover" and opt.emit_max > 0.0:
@@ -1600,9 +1586,12 @@ _U8_SRGB_LIN = _srgb_to_linear(_U8_F32).astype(np.float32)
 # --- rasteriser ----------------------------------------------------------------------
 
 TILE = 16  # largest tile side, pixels
-# TODO(fit, #550): the three depth biases are chosen to hide the cockpit's copy of the shell and
-# panel undersides; how the game keeps the interior entry behind the exterior isn't decoded.
-# The Carlton's interior still wins on 272/278 plate pixels (research/render-compare.md, #320).
+# TODO(fit, #550): kept only for render_compare (interior=True) and dsff_accel opaque
+# parity tests. Driver.exe 1.04 never draws kind 1 and kind 2 together: all vehicle draw
+# paths (0x8a8b50, 0x8a8c2e, 0x8a4f42, 0x8a5103, 0x8e6259, 0x8f15b6) map one scalar mask
+# (2 -> kind 2, 0x40 -> kind 1, else kind 0), and gui_assets.render_car passes
+# interior=False. Default solid cull state is D3DCULL_CW (0x00BBC491, rs_cullmode = 2;
+# 100% of vanilla solid shared and kind-2 local MACOs). See research/gui-assets.md.
 BACK_FACE_BIAS = 4e-4  # relative depth: about 2 mm at the camera's distance
 INTERIOR_BIAS = (2e-3, 3e-2)  # behind glass, elsewhere: about 1.3 cm and 20 cm
 INTERIOR_LENS_BIAS = 0.5  # behind lamp glass (kind "lens"): the interior loses to any exterior surface
@@ -2048,9 +2037,36 @@ class Lighting:
     lamps: int = 0
     exposure: float | None = None
     white: float = 5.0
+    # Garage studio authored parameters (defaults preserve DAY / DAY_LIT / DARK bit-for-bit):
+    spec: float | None = None  # specular scale; defaults to key when None
+    tint: tuple[float, float, float] = (1.0, 1.0, 1.0)  # linear studio white balance
+    gamma: float = 1.0  # linear contrast power before sRGB
+    ground: float = 1.0  # ground-ambient multiplier
+    haze: float = 1.0  # glass-haze multiplier
+    ao_direct: bool = False  # GPCH 26 occlusion: amb = ao, dir = 1 + 0.66 * (ao - 1)
 
 
 DAY = Lighting()
+# Garage pictures only (authored domain, validated held out across five prefix-grouped
+# folds on all 142 vanilla cards and the 103-card strict split; research/gui-assets.md,
+# "Studio search"). Five-fold held-out RGB / tone MAE at 1000x1000: all 142 .18163 / .14772
+# (vs .20405 / .21658 old studio, .23096 / .19463 DAY_LIT, .20125 / .21763 unlit; beats all
+# three baselines in 5/5 folds); strict 103 .18323 / .13735 (vs .19785 / .21202 old studio,
+# .22329 / .18287 DAY_LIT, .20087 / .21442 unlit; beats all three in 5/5 folds).
+# Full-142 fit from tools/re/garage_tone_heldout.py:
+# w_sky=0.4000, w_key=1.1500, w_spec=1.6562, w_env=2.0000, tint=(1.3175, 1, 0.6800), gamma=1.2500.
+GARAGE_STUDIO = Lighting(
+    "garage",
+    env=2.0,
+    ambient=round(0.4 / SKY_AMBIENT, 6),
+    key=round(1.15 / KEY_POWER, 6),
+    spec=1.6562,
+    tint=(1.3175, 1.0, 0.68),
+    gamma=1.25,
+    ground=0.0,
+    haze=0.0,
+    ao_direct=True,
+)
 # ClearDay with the running lights, as every car drives in free roam. Its exposure: e
 # measured 1.64 to 1.75 in day frames (La 0.15 to 0.19); maxluminance 5.
 DAY_LIT = Lighting("day_lit", lamps=4, exposure=1.7)
@@ -2105,8 +2121,14 @@ def tonemap(colour: np.ndarray, e: float, white: float) -> np.ndarray:
 
 def display(colour: np.ndarray, lighting: Lighting = DAY) -> np.ndarray:
     """Display-linear colour (0..1) of shade()'s linear colour in this lighting: the garage
-    tone, or the game's tone map and colour grade (bloom and grain left out)."""
+    studio balance and contrast (GARAGE_STUDIO), the compare harness's linear DAY exposure,
+    or the game's tone map and colour grade (bloom and grain left out)."""
     if lighting.exposure is None:
+        if lighting.tint != (1.0, 1.0, 1.0) or lighting.gamma != 1.0:
+            out = np.maximum(colour * np.asarray(lighting.tint, np.float32), 0.0)
+            if lighting.gamma != 1.0:
+                out = np.power(out, np.float32(lighting.gamma))
+            return np.clip(out, 0.0, 1.0)
         return np.clip(colour * EXPOSURE, 0, 1)
     return grade(tonemap(colour, lighting.exposure, lighting.white))
 
@@ -2349,7 +2371,7 @@ def _base_u8(mat: Material, raw: np.ndarray, colour: np.ndarray, n: int) -> np.n
     """Bit-exact fast path of `_base` for raw uint8 texels via `_U8_SRGB_LIN` / `_U8_F32`."""
     if mat.kind in PAINT_KINDS:
         return _U8_SRGB_LIN[raw[:, 0:1]] * (1 + (colour - 1) * _U8_F32[raw[:, 2:3]])
-    if mat.packed and (mat.kind != "chrome" or mat.shading is not None):
+    if mat.packed:
         return np.repeat(_U8_SRGB_LIN[raw[:, 0:1]], 3, axis=1)
     if mat.kind not in ("chrome",):
         return _U8_SRGB_LIN[raw[:, :3]]
@@ -2362,8 +2384,8 @@ def _base(mat: Material, t: np.ndarray | None, colour: np.ndarray, n: int) -> np
         if t is not None:
             return _srgb_to_linear(t[:, 0:1]) * (1 + (colour - 1) * t[:, 2:3])
         return colour
-    if mat.packed and t is not None and (mat.kind != "chrome" or mat.shading is not None):
-        return np.repeat(_srgb_to_linear(t[:, 0:1]), 3, axis=1)  # compare renders: chrome's texel too
+    if mat.packed and t is not None:
+        return np.repeat(_srgb_to_linear(t[:, 0:1]), 3, axis=1)
     if t is not None and mat.kind not in ("chrome",):
         return _srgb_to_linear(t[:, :3])
     return np.broadcast_to(mat.colour, (n, 3))
@@ -2371,12 +2393,32 @@ def _base(mat: Material, t: np.ndarray | None, colour: np.ndarray, n: int) -> np
 
 def _sky_occlusion(ao: np.ndarray, ny: np.ndarray) -> np.ndarray:
     """Undo the open-hemisphere sky factor (1 + n_y) / 2 from baked s0.w (#597)."""
-    # TODO(fit, #550): the 0.15 floor here and the x 1.6 occlusion gain below are chosen.
+    # TODO(fit, #550): physical=True / render_compare only (garage pictures use GPCH 26's
+    # direct ao and 1 + 0.66 * (ao - 1) via GARAGE_STUDIO.ao_direct).
     hem = (1.0 + np.asarray(ny, dtype=np.float64)) * 0.5
     ao64 = np.asarray(ao, dtype=np.float64)
     occ = np.full(np.broadcast(ao64, hem).shape, 0.15, dtype=np.float64)
     np.divide(ao64, hem, out=occ, where=hem > 0.0)
     return np.clip(occ, 0.15, 1.0).astype(np.float32, copy=False)
+
+
+def _studio_base(mat: Material, uv_sel: np.ndarray, cos_v: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """(base_linear (n, 3), chrome_mask (n,) or None) for `_shade_studio`."""
+    if mat.kind in PAINT_KINDS:
+        colour = mat.paint.at(cos_v) if mat.paint is not None else np.broadcast_to(mat.colour, (n, 3))
+    else:
+        colour = mat.colour
+    if mat.texture is None:
+        return _base(mat, None, colour, n), None
+    raw = _sample_raw(mat.texture, uv_sel)
+    if mat.decal:
+        sample = _U8_F32[raw] if raw.dtype == np.uint8 else raw
+        return _decal_base(mat, sample, mat.paint.at(cos_v), cos_v), None
+    chrome_mask = None
+    if mat.kind == "chrome" and mat.packed:
+        chrome_mask = _U8_F32[raw[:, 1]] if raw.dtype == np.uint8 else raw[:, 1]
+    base = _base_u8(mat, raw, colour, n) if raw.dtype == np.uint8 else _base(mat, raw, colour, n)
+    return base, chrome_mask
 
 
 def _shade_studio(
@@ -2387,66 +2429,45 @@ def _shade_studio(
     occ_1d: np.ndarray,
     rr: np.ndarray,
     lighting: Lighting,
+    ao_1d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     sh = SHADING[("metallic" if mat.paint.metallic else "paint") if mat.decal else mat.kind]
     dot_rn = (rr[:, 0] * nn[:, 0] + rr[:, 1] * nn[:, 1]) + rr[:, 2] * nn[:, 2]
     cos_v = np.clip(-dot_rn, 0, 1)
-    if mat.kind in PAINT_KINDS:
-        # The palette entry's colour 2 mixed toward colour 3 by the view angle, as the
-        # paint shader does; tinted = tex.r * lerp(1, paint, tex.b) (lights.md): the
-        # shared atlas is channel-packed, red the grey level, blue the paint mask.
-        colour = mat.paint.at(cos_v) if mat.paint is not None else np.broadcast_to(mat.colour, (len(nn), 3))
-    else:
-        colour = mat.colour
-    if mat.texture is not None:
-        raw = _sample_raw(mat.texture, uv_sel)
-        if mat.decal:
-            sample = _U8_F32[raw] if raw.dtype == np.uint8 else raw
-            base = _decal_base(mat, sample, mat.paint.at(cos_v), cos_v)
-        elif raw.dtype == np.uint8:
-            base = _base_u8(mat, raw, colour, len(nn))
-        else:
-            base = _base(mat, raw, colour, len(nn))
-    else:
-        base = _base(mat, None, colour, len(nn))
+    base, chrome_mask = _studio_base(mat, uv_sel, cos_v, len(nn))
     f = sh.f0 + (1 - sh.f0) * (1 - cos_v) ** 5
     refl = rr - (2 * dot_rn)[:, None] * nn
     blur = refl if sh.gloss == 1.0 else refl * sh.gloss + nn * (1 - sh.gloss)
     blur = blur / np.maximum(np.sqrt((blur[:, 0:1] ** 2 + blur[:, 1:2] ** 2) + blur[:, 2:3] ** 2), 1e-9)
-    env = _environment(blur)
-    if lighting.env != 1.0:
-        env *= lighting.env
-    occ = occ_1d[:, None]
-    occ16 = np.clip(occ * 1.6, 0, 1)
-    ambient = (GROUND_AMBIENT + (SKY_AMBIENT - GROUND_AMBIENT) * (1 + nn[:, 1:2]) / 2) * occ
-    if lighting.ambient != 1.0:
-        ambient *= lighting.ambient
+    env = _environment(blur) * lighting.env if lighting.env != 1.0 else _environment(blur)
+    if lighting.ao_direct and ao_1d is not None:
+        occ = np.clip(ao_1d, 0.0, 1.0)[:, None]
+        occ_dir = np.clip(1.0 + DIRECTIONAL_OCCLUSION * (occ - 1.0), 0.0, 1.0)
+        spec_occ_term = occ_dir
+    else:
+        occ = occ_1d[:, None]
+        occ_dir = np.clip(occ * 1.6, 0, 1)
+        spec_occ_term = occ
+    gnd = GROUND_AMBIENT * lighting.ground * lighting.ambient
+    sky = SKY_AMBIENT * lighting.ambient
+    ambient = (gnd + (sky - gnd) * (1 + nn[:, 1:2]) / 2) * occ
     lambert = np.clip(nn @ light, 0, None)[:, None] * (KEY_POWER * lighting.key)
     half = light[None] - rr
     half /= np.sqrt((half[:, 0:1] ** 2 + half[:, 1:2] ** 2) + half[:, 2:3] ** 2)
     ndh = (nn[:, 0] * half[:, 0] + nn[:, 1] * half[:, 1]) + nn[:, 2] * half[:, 2]
-    spec = sh.highlight * np.clip(ndh, 0, None) ** sh.power
-    if lighting.key != 1.0:
-        spec *= lighting.key
-    illum = ambient + lambert * occ16
-    diffuse = base * illum
+    spec_scale = lighting.key if lighting.spec is None else lighting.spec
+    spec = sh.highlight * np.clip(ndh, 0, None) ** sh.power * spec_scale
+    diffuse = base * (ambient + lambert * occ_dir)
+    if chrome_mask is not None:
+        # GPCH 20/66: diffuse uses tex.r, specular and reflection mask by tex.g.
+        return diffuse + env * chrome_mask[:, None] * occ_dir + (spec * chrome_mask)[:, None] * spec_occ_term, f
     if sh.diffuse != 1.0:
         diffuse *= sh.diffuse
     r = (f * sh.reflect)[:, None]
-    spec_occ = spec[:, None] * occ
+    spec_occ = spec[:, None] * spec_occ_term
     if mat.kind == "chrome":
-        env *= base
-        env *= r
-        env *= occ
-        diffuse += env
-        diffuse += spec_occ
-    else:
-        diffuse *= 1 - r
-        env *= r
-        env *= occ16
-        diffuse += env
-        diffuse += spec_occ
-    return diffuse, f
+        return diffuse + env * base * r * occ + spec_occ, f
+    return diffuse * (1 - r) + env * r * occ_dir + spec_occ, f
 
 
 def _shade(
@@ -2506,7 +2527,7 @@ def _shade(
                     a = _sample(mat.texture, uv[sel[on]])[:, 3:4]
                     out[sel[on]] += a * lamp_rgb[lamp[sel[on]]]
             continue
-        out[sel], fres[sel] = _shade_studio(mat, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting)
+        out[sel], fres[sel] = _shade_studio(mat, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting, ao[sel])
     return out, fres
 
 
@@ -2690,8 +2711,13 @@ def _shade_glass(mat: Material, light, n, uv, ray, lighting: Lighting = DAY) -> 
     refl = ray - 2 * np.einsum("ni,ni->n", ray, n)[:, None] * n
     half = light[None] - ray
     half /= np.linalg.norm(half, axis=1, keepdims=True)
-    spec = sh.highlight * np.clip(np.einsum("ni,ni->n", n, half), 0, None) ** sh.power * lighting.key
-    add = _environment(refl) * lighting.env * f[:, None] * sh.reflect + spec[:, None] + GLASS_HAZE * lighting.ambient
+    spec_scale = lighting.key if lighting.spec is None else lighting.spec
+    spec = sh.highlight * np.clip(np.einsum("ni,ni->n", n, half), 0, None) ** sh.power * spec_scale
+    add = (
+        _environment(refl) * lighting.env * f[:, None] * sh.reflect
+        + spec[:, None]
+        + GLASS_HAZE * (lighting.ambient * lighting.haze)
+    )
     through = (1 - f)[:, None] * GLASS_TINT
     if lighting.exposure is not None and mat.texture is not None:
         opacity = np.maximum(_srgb_to_linear(_sample(mat.texture, uv)[:, 2]), np.clip(spec, 0, 1))
@@ -3335,12 +3361,12 @@ def render(scene: Scene, camera: Camera = VANILLA_CAMERA, width: int = 900, heig
     """(height, width, 4) uint8 straight-alpha RGBA: the car, its glass and its
     floor shadow on a transparent background."""
     frame = rasterize(scene, _View(scene, camera, width, height))
-    colour, alpha = shade(scene, frame, shadow=False)
+    colour, alpha = shade(scene, frame, GARAGE_STUDIO, shadow=False)
     hit = np.flatnonzero(frame.tri >= 0)
     if frame.layers:
         active = np.unique(np.concatenate([hit, *(on for on, _ in frame.layers)]))
     else:
         active = hit
-    rgba = to_rgba(colour, alpha, width, height, active=active)
+    rgba = to_rgba(colour, alpha, width, height, GARAGE_STUDIO, active=active)
     _garage_shadow(rgba, GARAGE_SHADOW)
     return rgba

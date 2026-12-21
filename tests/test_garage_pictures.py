@@ -940,3 +940,81 @@ def test_filled_backdrop_cache_reuses_and_invalidates():
                 filled3, _ = g.vanilla_backdrop_with_coverage(fake_gui, cache_dir=cdir, jobs=1, fill_unknown=True)
             assert fill_spy2.call_count == 1
             assert tuple(filled3.array()[10, 10, :3]) == (200, 100, 50)
+
+
+# --- studio light, tone & decodable paint/chrome rules (issue #550) -----------------------
+
+
+def test_default_paint_and_picture_paint_match_gpch26():
+    """Issue #550: DEFAULT_PAINT comes from SSIC GLOBAL_Chassis(_LOD1) MACO defaults and
+    picture_paint passes through GPCH 26 Fresnel power/bias unchanged."""
+    for removed in ("DEFAULT_PAINT_SRGB", "LOW_POWER_FLOOR", "LOW_POWER_BIAS"):
+        assert not hasattr(cr, removed), removed
+    assert cr.Paint((0.8, 0.0, 0.0), (0.0, 0.0, 0.0), sheen=1.0, sheen_power=3.0) == cr.DEFAULT_PAINT
+    low = cr.picture_paint((0.5, 0.5, 0.5), (0.05, 0.05, 0.05), 0.098, 0.25, True, reflection=0.7)
+    assert (low.power, low.bias, low.metallic, low.reflection) == (0.098, 0.25, True, 0.7)
+
+
+def test_garage_studio_display_preserves_day_and_applies_warm_contrast():
+    """Issue #550: GARAGE_STUDIO applies warm linear balance and contrast power while
+    leaving DAY (render_compare) bit-for-bit identical."""
+    sample = np.array([[0.25, 0.25, 0.25], [0.6, 0.1, 0.05]], np.float32)
+    np.testing.assert_allclose(cr.display(sample, cr.DAY), np.clip(sample * cr.EXPOSURE, 0.0, 1.0))
+    gar = cr.display(sample, cr.GARAGE_STUDIO)
+    expected = np.clip(np.power(sample * np.asarray(cr.GARAGE_STUDIO.tint, np.float32), cr.GARAGE_STUDIO.gamma), 0, 1)
+    np.testing.assert_allclose(gar, expected, atol=1e-6)
+    # Warm white balance on neutral grey: R > G > B.
+    assert gar[0, 0] > gar[0, 1] > gar[0, 2]
+    assert cr.GARAGE_STUDIO.ao_direct and cr.DIRECTIONAL_OCCLUSION == 0.66
+    assert not cr.DAY.ao_direct and cr.DAY.tint == (1.0, 1.0, 1.0) and cr.DAY.gamma == 1.0
+
+
+def test_studio_chrome_samples_packed_ssic_red_and_green():
+    """Issue #550: packed studio chrome uses tex.r for diffuse and tex.g as specular/env mask
+    (GPCH 20/66), responding to the texture rather than a flat untextured swatch."""
+    tex_dark = np.zeros((2, 2, 4), np.uint8)
+    tex_dark[..., :4] = (32, 32, 0, 255)
+    tex_bright = np.zeros((2, 2, 4), np.uint8)
+    tex_bright[..., :4] = (220, 220, 0, 255)
+    light = np.array([0.0, 0.5, 0.866], np.float32)
+    nn = np.array([[0.0, 0.0, 1.0]], np.float32)
+    uv = np.array([[0.5, 0.5]], np.float32)
+    ray = np.array([[0.0, 0.0, -1.0]], np.float32)
+    occ = np.array([1.0], np.float32)
+    c_dark, _ = cr._shade_studio(
+        cr.Material("chrome", tex_dark, np.ones(3, np.float32), packed=True),
+        light,
+        nn,
+        uv,
+        occ,
+        ray,
+        cr.GARAGE_STUDIO,
+        occ,
+    )
+    c_bright, _ = cr._shade_studio(
+        cr.Material("chrome", tex_bright, np.ones(3, np.float32), packed=True),
+        light,
+        nn,
+        uv,
+        occ,
+        ray,
+        cr.GARAGE_STUDIO,
+        occ,
+    )
+    assert float(c_bright.mean()) > 4.0 * float(c_dark.mean())
+
+
+def test_studio_heldout_lighting_roundtrip_and_fit():
+    """Issue #550: studio_lighting converts the 7-tuple to GARAGE_STUDIO and fit_studio recovers
+    a warm contrast target on synthetic basis channels."""
+    from tools.re import garage_tone_heldout as survey
+
+    assert survey.studio_lighting([0.4, 1.15, 1.6562, 2.0, 1.3175, 0.68, 1.25]) == cr.GARAGE_STUDIO
+    rng = np.random.default_rng(19)
+    basis = rng.uniform(0.02, 0.35, (4, 64, 4, 3)).astype(np.float32)
+    truth = np.array([0.45, 1.4, 1.8, 2.0, 1.25, 0.7, 1.3], np.float64)
+    lin = np.tensordot(basis, truth[:4].astype(np.float32), axes=([2], [0]))
+    lin = np.power(np.maximum(lin * np.array([truth[4], 1.0, truth[5]], np.float32), 0.0), np.float32(truth[6]))
+    target = np.clip(cr._linear_to_srgb(np.clip(lin, 0.0, 1.0)) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    fitted = survey.fit_studio(basis, target)
+    assert survey.studio_loss(basis, target.astype(np.float32), survey._tone_batch(target), fitted) < 0.02
