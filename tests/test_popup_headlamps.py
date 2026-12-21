@@ -64,8 +64,10 @@ class PlaybackTest(unittest.TestCase):
         self.assertIsNone(popup_poses.read_fixture(raw))
         raw[at + 16 : at + 18] = b"HL"
         self.assertEqual(popup_poses.read_fixture(raw)[1], pair)
-        with self.assertRaises(ValueError):
-            panel_animation.read(raw)
+        self.assertEqual(
+            [t.kind for t in panel_animation.read(raw).tracks],
+            [panel_animation.POPUP_HEADLAMP, panel_animation.POPUP_HEADLAMP],
+        )
 
     def test_trigger_is_bound_to_headlights(self):
         events = forza_animation.read_events(b"""

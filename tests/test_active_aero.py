@@ -265,6 +265,6 @@ class TestAero(unittest.TestCase):
             assert port_car.extract_animation(package("broken"), folder, messages.append) is None
             assert len(messages) == 2
             with patch.object(port_car, "open_car_zip", side_effect=AssertionError):
-                for data in (b"<Car/>", attrs.replace(b"true", b"false"), attrs.replace(b"wing", b"headlight")):
+                for data in (b"<Car/>", attrs.replace(b"true", b"false"), attrs.replace(b"wing", b"door")):
                     attribs.write_bytes(data)
                     assert port_car.extract_animation(source, folder) is None

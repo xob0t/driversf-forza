@@ -379,6 +379,8 @@ class Lamp:
     light_id: int | None = None  # host light entry id; vertices get id + 1
     cluster: int = 0  # 0 = the largest lamp of its function, side and end
     daytime: bool = False  # a head lamp that also lights with DaytimeRunning (0x1D; LampPlan.assign)
+    popup: bool = False  # emitter on a moving pop-up headlamp pod (stays 0x01, open-pose table position)
+    popup_position: tuple[float, float, float] | None = None
 
     def measure(self, lod: int, area: float, centre, normal) -> None:
         acc = self.per_lod.setdefault(lod, [0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0])
@@ -408,6 +410,11 @@ class Lamp:
     def position(self) -> tuple[float, float, float]:
         area, centre = self._best[0] or 1.0, self._best[1]
         return tuple(c / area for c in centre)
+
+    @property
+    def table_position(self) -> tuple[float, float, float]:
+        """Position written into the UPVH light table (open pose for moving pop-up pods)."""
+        return self.popup_position if self.popup_position is not None else self.position
 
     @property
     def direction(self) -> tuple[float, float, float]:
@@ -578,6 +585,7 @@ class Tri:
     normal: tuple
     lod: int
     pts: tuple = ()
+    section: str = ""
 
 
 def _inside_xy_batch(rs, corners, keys, z, *, skip_degen: bool = False, min_depth: float = -CLEAR_SAME_PLANE):
@@ -971,6 +979,7 @@ class LampPlan:
         *,
         fh1: bool = False,
         native_lenses: frozenset = frozenset(),
+        popup_transforms: dict | None = None,
     ) -> LampPlan:
         """Native v4 GPU lamp planning: use Forza's emitting techniques as ground truth.
 
@@ -1034,7 +1043,9 @@ class LampPlan:
                         continue
                     side = named_side or ("C" if on_centre[k] is not None else ("L" if centre[0] > 0 else "R"))
                     c = (WHITE if front else RED) if function == POSITION else colour
-                    records.append(Tri(sub, k, function, side, front, c, area, centre, normal, sub.lod, tuple(pts)))
+                    records.append(
+                        Tri(sub, k, function, side, front, c, area, centre, normal, sub.lod, tuple(pts), section.name)
+                    )
                     if side == "C" and on_centre[k] is not None:
                         reach[id(records[-1])] = on_centre[k]
         if not fh1:
@@ -1045,38 +1056,61 @@ class LampPlan:
         else:
             cabin_subs = {id(sub) for s in sections if s.name.lower() == "interior" for sub in s.subsections}
             _high_brake(records, cabin_subs)
-        plan._cluster(records)
+        plan._cluster(records, popup_transforms=popup_transforms)
         return plan
 
-    def _cluster(self, records) -> None:
+    def _cluster(self, records, *, popup_transforms: dict | None = None) -> None:
         """Group triangles by (function, side, end) and split each group into
         lamps CLUSTER_GAP apart on its finest LOD: a side repeater is not the
         headlamp's indicator, a bumper driving lamp not the headlamp. Other
-        LODs' triangles join the nearest lamp of their group."""
+        LODs' triangles join the nearest lamp of their group.
+
+        When `popup_transforms` is supplied, triangles on moving pop-up headlamp
+        sections are clustered separately from stationary sections so they keep
+        their own damage parent and record their open-pose table position (#122).
+        """
+        popups = popup_transforms or {}
         groups: dict[tuple, list] = {}
         for r in records:
             groups.setdefault((r.function, r.side, r.front), []).append(r)
         for (function, side, front), rs in groups.items():
-            finest = min(r.lod for r in rs)
-            base = [r for r in rs if r.lod == finest]
-            lamps = []
-            for members in _single_link([r.centre for r in base], CLUSTER_GAP):
-                lamp = Lamp(function, side, front, base[members[0]].colour)
-                for m in members:
-                    lamp.measure(finest, base[m].area, base[m].centre, base[m].normal)
-                lamps.append(lamp)
+            sub_groups: dict[str | None, list] = {}
+            for r in rs:
+                tag = r.section if r.section in popups else None
+                sub_groups.setdefault(tag, []).append(r)
+            lamps_with_tag: list[tuple[Lamp, str | None]] = []
+            for tag, srs in sub_groups.items():
+                finest = min(r.lod for r in srs)
+                base = [r for r in srs if r.lod == finest]
+                for members in _single_link([r.centre for r in base], CLUSTER_GAP):
+                    lamp = Lamp(function, side, front, base[members[0]].colour, popup=tag is not None)
+                    for m in members:
+                        lamp.measure(finest, base[m].area, base[m].centre, base[m].normal)
+                    lamps_with_tag.append((lamp, tag))
             # The main lamp first: the largest, but for indicators the one at the
             # car's end (the headlamp or tail-lamp indicator, not the side repeater).
-            lamps.sort(key=lambda l: -abs(l.position[2]) if function == INDICATOR else -l.area)
-            for n, lamp in enumerate(lamps):
+            lamps_with_tag.sort(key=lambda item: -abs(item[0].position[2]) if function == INDICATOR else -item[0].area)
+            anchors_by_tag: dict[str | None, list[tuple[Lamp, tuple]]] = {}
+            for n, (lamp, tag) in enumerate(lamps_with_tag):
                 lamp.cluster = n
                 self.lamps[lamp.key] = lamp
-            anchors = [(lamp, lamp.position) for lamp in lamps]
-            for r in rs:
-                lamp = min(anchors, key=lambda a: math.dist(a[1], r.centre))[0]
-                if r.lod != finest:
-                    lamp.measure(r.lod, r.area, r.centre, r.normal)
-                self.tri_lamp[(id(r.sub), r.k)] = lamp.key
+                anchors_by_tag.setdefault(tag, []).append((lamp, lamp.position))
+            for tag, srs in sub_groups.items():
+                finest = min(r.lod for r in srs)
+                anchors = anchors_by_tag[tag]
+                for r in srs:
+                    lamp = min(anchors, key=lambda a: math.dist(a[1], r.centre))[0]
+                    if r.lod != finest:
+                        lamp.measure(r.lod, r.area, r.centre, r.normal)
+                    self.tri_lamp[(id(r.sub), r.k)] = lamp.key
+            for lamp, tag in lamps_with_tag:
+                if tag is not None:
+                    mat = popups[tag]
+                    px, py, pz = lamp.position
+                    ox = float(mat[0, 0] * px + mat[0, 1] * py + mat[0, 2] * pz + mat[0, 3])
+                    oy = float(mat[1, 0] * px + mat[1, 1] * py + mat[1, 2] * pz + mat[1, 3])
+                    oz = float(mat[2, 0] * px + mat[2, 1] * py + mat[2, 2] * pz + mat[2, 3])
+                    lamp.popup_position = (ox, oy, oz)
 
     def drawn_lamps(self) -> list[Lamp]:
         """Nonempty groups with emitting triangles, in existing entry priority order (#264)."""
@@ -1180,7 +1214,7 @@ class LampPlan:
         running = sum(l.area for l in order if l.front and l.function in (POSITION, DRL_IND) and id(l) in entered)
         daytime = running < DAYTIME_SHARE * sum(l.area for l in order if l.front and l.function == HEAD)
         for lamp in order:
-            if lamp.function == HEAD and lamp.front:
+            if lamp.function == HEAD and lamp.front and not lamp.popup:
                 lamp.daytime = daytime
 
     def _assigned_lamp_surfaces(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]):
@@ -1402,7 +1436,7 @@ class LampPlan:
         for _, lid, lamp in self.slots:
             o = offsets[lid]
             if lamp is not None:
-                struct.pack_into("<3f", data, o, *lamp.position)
+                struct.pack_into("<3f", data, o, *lamp.table_position)
                 struct.pack_into("<3f", data, o + 16, *lamp.direction)
                 struct.pack_into("<I", data, o + 44, lamp.flags)
                 continue
@@ -1410,8 +1444,8 @@ class LampPlan:
             front = old[2] > 0
             near = [l for l in used if l.front == front] or used
             if near:
-                park = min(near, key=lambda l: math.dist(l.position, old))
-                struct.pack_into("<3f", data, o, *park.position)
+                park = min(near, key=lambda l: math.dist(l.table_position, old))
+                struct.pack_into("<3f", data, o, *park.table_position)
                 struct.pack_into("<3f", data, o + 16, *park.direction)
             struct.pack_into("<I", data, o + 44, 0)
         return bytes(data)
@@ -1428,7 +1462,7 @@ class LampPlan:
                     "light_id": lamp.light_id,
                     "flags": f"{lamp.flags:#010x}",
                     "lua": "+".join(n for b, n in MASK_NAMES.items() if mask & b),
-                    "position": [round(c, 3) for c in lamp.position],
+                    "position": [round(c, 3) for c in lamp.table_position],
                     "triangles": lamp.triangles,
                 }
             )

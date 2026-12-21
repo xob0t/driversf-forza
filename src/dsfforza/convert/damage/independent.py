@@ -12,6 +12,10 @@ import numpy as np
 from dsfforza.formats import panel_animation, upvh
 from dsfforza.formats.upvh_writer import Node, Tree
 
+_OWNER_ROLES = frozenset({124, 37})
+_SPOILER_KINDS = frozenset({(1,), (0,), (1, 0)})
+_HEADLAMP_KINDS = frozenset({(panel_animation.POPUP_HEADLAMP,)})
+
 
 @dataclass(frozen=True)
 class PanelGroup:
@@ -22,6 +26,8 @@ class PanelGroup:
     sections: tuple[str, ...]
     pivot: tuple[float, float, float]
     tracks: tuple[panel_animation.Track, ...]
+    owner_role: int = 124
+    reuse_owner: bool = True
 
 
 def validate_groups(groups: tuple[PanelGroup, ...], body) -> None:
@@ -31,11 +37,19 @@ def validate_groups(groups: tuple[PanelGroup, ...], body) -> None:
     for group in groups:
         if not group.sections or len(group.pivot) != 3 or not all(map(math.isfinite, group.pivot)):
             raise ValueError("empty panel group or invalid pivot")
-        # Speed alone, speed-gated air brake (vanilla 224), or staged speed and
-        # air brake (225, 226). 0087D6C9 sets +C50 above 27 m/s whenever +2E > 0,
-        # enabling kind 0 at 0087D710. Other triggers are outside this path.
-        if tuple(t.kind for t in group.tracks) not in ((1,), (0,), (1, 0)):
-            raise ValueError("unsupported panel tracks")
+        if group.owner_role not in _OWNER_ROLES:
+            raise ValueError(f"unsupported panel owner role {group.owner_role}")
+        kinds = tuple(t.kind for t in group.tracks)
+        if group.owner_role == 124:
+            # Speed alone, speed-gated air brake (vanilla 224), or staged speed and
+            # air brake (225, 226). 0087D6C9 sets +C50 above 27 m/s whenever +2E > 0,
+            # enabling kind 0 at 0087D710. Other triggers are outside this path.
+            if kinds not in _SPOILER_KINDS:
+                raise ValueError("unsupported panel tracks")
+        elif group.owner_role == 37 and (kinds not in _HEADLAMP_KINDS or group.reuse_owner):
+            # Pop-up / hidden headlamps under front structure (role 37): always
+            # bodyless children so stationary front-end geometry stays fixed (#122).
+            raise ValueError("unsupported pop-up headlamp panel tracks")
         for name in group.sections:
             if available[name] != 1 or name in used:
                 raise ValueError(f"missing or ambiguous panel section {name!r}")
@@ -49,10 +63,19 @@ type Pair = tuple[int, int]
 class Allocation:
     hierarchy: bytes
     modl: bytes
-    owner: Pair
+    owners: dict[Pair, Pair]
+    reserved_owners: frozenset[Pair]
     sections: dict[str, Pair]
     groups: dict[Pair, PanelGroup]
     moved: np.ndarray
+
+    @property
+    def owner(self) -> Pair:
+        """Unique owner pair when all allocated groups share one owner."""
+        unique = set(self.owners.values())
+        if len(unique) != 1:
+            raise ValueError("multiple independent panel owners")
+        return next(iter(unique))
 
     def finish(self, data: bytes) -> bytes:
         """Restore source pivots after hub proximity and damage box edits.
@@ -116,19 +139,45 @@ def _spoiler(tree: Tree) -> Node:
     return node
 
 
-def _child(parent: Node, uid: bytes, offset: int) -> Node:
+def _front_structure(tree: Tree) -> Node:
+    candidates = [n for n in tree.root.walk() if n.record.type == 1 and n.record.role == 37]
+    if len(candidates) != 1:
+        raise ValueError("expected one front structure")
+    node = candidates[0]
+    r = node.record
+    if r.body < 0 or node.collision is None or r.lod_link >= 0 or struct.unpack_from("<H", r.raw, 0x32)[0] != 0xFFFF:
+        raise ValueError("expected active variant-independent front structure with collision body")
+    if any(
+        n is not node and (n.record.uid == r.uid or (n.record.type == 1 and n.record.model == r.model))
+        for n in tree.root.walk()
+    ):
+        raise ValueError("shared front structure part or damage index")
+    parent = next(n for n in tree.root.walk() if node in n.children)
+    if parent.record.type != 1 or parent.record.role != 38:
+        raise ValueError("unsupported front structure parent")
+    return node
+
+
+def _owner(tree: Tree, role: int) -> Node:
+    if role == 124:
+        return _spoiler(tree)
+    if role == 37:
+        return _front_structure(tree)
+    raise ValueError(f"unsupported panel owner role {role}")
+
+
+def _child(parent: Node, uid: bytes) -> Node:
     # Vanilla 160 record 55: type 1, role 0, independent transform and
-    # panel data under a hinged part. No body, collision or indexed payload
-    # except the hinge. Retain the donor's opaque +44..4F exporter tail.
+    # panel data under a hinged or structural part. No body, collision or
+    # indexed payload except the hinge. Variant mask +0x32 is 0xFFFF (active
+    # in all chassis variants). Retain the donor's opaque +44..4F exporter tail.
     r = parent.record
     raw = bytearray(r.raw)
     struct.pack_into("<4H", raw, 0x0C, 0, 0, 3, 8)
     raw[0x1A:0x44] = b"\xff" * (0x44 - 0x1A)
-    struct.pack_into("<HHHH", raw, 0x28, 0xFF, r.model + offset, 0x401, 0xFFFF)
+    struct.pack_into("<HHHH", raw, 0x28, 0xFF, 0, 0x401, 0xFFFF)
     struct.pack_into("<H", raw, 0x3C, 0)
-    return Node(
-        replace(r, uid=uid, role=0, raw=bytes(raw), slot=r.slot + offset, model=r.model + offset, body=-1, collision=-1)
-    )
+    return Node(replace(r, uid=uid, role=0, raw=bytes(raw), slot=0, model=0, hinge=-1, body=-1, collision=-1))
 
 
 def _hinge(node: Node, group: PanelGroup) -> None:
@@ -138,34 +187,65 @@ def _hinge(node: Node, group: PanelGroup) -> None:
     node.entries["hinges"] = struct.pack("<3f", *group.pivot) + node.entries.get("hinges", default)[12:]
 
 
-def _move_later(tree: Tree, parent: Node, count: int) -> np.ndarray:
-    # Same two independent s9 lookups as hubs.install. Keep slotless
-    # surfaces on the chassis, preserving shared panel numbers.
+def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
+    """Renumber type-1 transform slots (+0x34) and panel-data indices (+0x2A) in
+    preorder, keeping shared-model variant groups contiguous and chassis at (0, 0)."""
     moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    next_slot = 0
+    next_model = -1
+    model_map: dict[int, int] = {}
     for node in tree.root.walk():
         r = node.record
-        if r.type != 1 or r.index <= parent.record.index:
+        if r.type != 1:
             continue
+        if node in new_nodes:
+            new_slot = next_slot
+            next_slot += 1
+            next_model += 1
+            new_model = next_model
+            node.record = replace(r, slot=new_slot, model=new_model)
+            continue
+        if r.model < 0:
+            raise ValueError("invalid panel data index")
+        if r.model in model_map:
+            new_model = model_map[r.model]
+            if new_model != next_model:
+                raise ValueError("panel insertion split a shared variant model")
+        else:
+            next_model += 1
+            new_model = next_model
+            model_map[r.model] = new_model
         if r.slot >= 0:
-            moved[0, r.slot] = r.slot + count
-            r.slot += count
-        moved[1, r.model] = r.model + count
-        r.model += count
+            new_slot = next_slot
+            next_slot += 1
+            moved[0, r.slot] = new_slot
+        else:
+            new_slot = -1
+        moved[1, r.model] = new_model
+        node.record = replace(r, slot=new_slot, model=new_model)
+    if next_slot >= 32 or next_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
+        raise ValueError("independent panel exceeds slot or damage limit")
     return moved
 
 
-def _bind(tree: Tree, owner: Node, targets: list[Node], groups: tuple[PanelGroup, ...]) -> bytes:
-    # Leave the old tracks in place, even unbound. Existing descriptor
-    # indices and the buffers for unrelated kinds must not change.
-    data = tree.encode(reindex={"hinges"})
+def _bind(
+    tree: Tree,
+    reused_owners: list[Node],
+    targets: list[tuple[Node, PanelGroup]],
+) -> bytes:
+    # Preserve all existing hinge indices (new hinges were appended at old_count..).
+    # Leave old tracks in place, even unbound, so existing descriptor indices and
+    # buffers for unrelated kinds do not change.
+    data = tree.encode(preserve_indices=True)
     anim = panel_animation.read(data)
     nodes = list(tree.root.walk())
     bindings = anim.bindings.copy()
-    previous = bindings.pop(nodes.index(owner), ())
-    if any(anim.tracks[i].kind not in (0, 1) for i in previous):
-        raise ValueError("unrelated track on spoiler")
+    for owner in reused_owners:
+        previous = bindings.pop(nodes.index(owner), ())
+        if any(anim.tracks[i].kind not in (0, 1) for i in previous):
+            raise ValueError("unrelated track on spoiler")
     tracks = list(anim.tracks)
-    for node, group in zip(targets, groups, strict=True):
+    for node, group in targets:
         start = len(tracks)
         tracks.extend(group.tracks)
         bindings[nodes.index(node)] = range(start, len(tracks))
@@ -173,13 +253,38 @@ def _bind(tree: Tree, owner: Node, targets: list[Node], groups: tuple[PanelGroup
     Tree.decode(result)
     h = upvh.parse(result)
     parents = upvh.parents(h)
-    for node in targets:
-        i = parents[nodes.index(node)]
+    for node, _ in targets:
+        idx = nodes.index(node)
+        if struct.unpack_from("<H", h.records[idx].raw, 0x32)[0] != 0xFFFF:
+            raise ValueError("variant-restricted independent panel")
+        i = parents[idx]
         while i is not None:
             if not any(h.records[i].raw[12:16]):  # FUN_0088E310 skips this subtree
                 raise ValueError("inactive ancestor of panel")
+            if struct.unpack_from("<H", h.records[i].raw, 0x32)[0] != 0xFFFF:
+                raise ValueError("variant-restricted ancestor of panel")
             i = parents[i]
     return result
+
+
+def _plan_owners(tree: Tree, parts: list[bytes], groups: tuple[PanelGroup, ...]):
+    by_role: dict[int, list[PanelGroup]] = {}
+    for group in groups:
+        by_role.setdefault(group.owner_role, []).append(group)
+    plan_roles: list[tuple[int, Node, list[PanelGroup], bool]] = []
+    total_children = 0
+    total_added_hinges = 0
+    for role, role_groups in by_role.items():
+        owner = _owner(tree, role)
+        r = owner.record
+        if parts.count(r.uid) != 1 or parts[0] == r.uid:
+            raise ValueError(f"unresolved owner part for role {role}")
+        reuse = len(role_groups) == 1 and role_groups[0].reuse_owner
+        count = 0 if reuse else len(role_groups)
+        total_children += count
+        total_added_hinges += count if count else int(r.hinge < 0)
+        plan_roles.append((role, owner, role_groups, reuse))
+    return plan_roles, total_children, total_added_hinges
 
 
 def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: bytes) -> Allocation:
@@ -191,61 +296,96 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
         raise ValueError("expected panel groups and a four-byte UID seed")
     h = upvh.parse(data)
     tree = Tree.decode(data)
-    owner = _spoiler(tree)
-    r = owner.record
     parts = upvh.modl_part_uids(modl)
-    if parts.count(r.uid) != 1 or parts[0] == r.uid:
-        raise ValueError("unresolved spoiler part")
-    # One speed panel can reuse the existing part and body. A collection
-    # of different motions needs a stationary common damage parent.
-    count = len(groups) if len(groups) > 1 else 0
-    added_hinges = count or int(r.hinge < 0)
+    plan_roles, total_children, total_added_hinges = _plan_owners(tree, parts, groups)
+
     # Shader c0..95, c96..159, and 32 hinge states at 0089A850.
     if (
-        max(x.slot for x in h.records) + count >= 32
-        or max(x.model for x in h.records) + count >= 64
-        or h.counts["hinges"] + added_hinges > 32
+        max(x.slot for x in h.records) + total_children >= 32
+        or max(x.model for x in h.records) + total_children >= 64
+        or h.counts["hinges"] + total_added_hinges > 32
     ):
         raise ValueError("independent panel exceeds slot, damage or hinge limit")
-    moved = _move_later(tree, owner, count)
-    targets = [owner]
-    if count:
-        # Reserve a separate Builder namespace, independent of wheels,
-        # calipers and the full and exterior submodel counters. Keep any
-        # existing type-17 light children first under the spoiler owner.
-        ids = Builder(seed[:3] + bytes([seed[3] ^ 0x31]))
-        added = []
-        for i in range(1, count + 1):
+
+    # Reserve a separate Builder namespace, independent of wheels, calipers and
+    # the full and exterior submodel counters. Keep any existing type-17 light
+    # children first under each owner (append places new type-1 children after).
+    ids = Builder(seed[:3] + bytes([seed[3] ^ 0x31]))
+    new_nodes: set[Node] = set()
+    next_hinge = h.counts["hinges"]
+    reused_owners: list[Node] = []
+    targets: list[tuple[Node, Node, PanelGroup]] = []
+    reserved_owner_nodes: list[Node] = []
+
+    for role, owner, role_groups, reuse in plan_roles:
+        if role == 124:
+            reserved_owner_nodes.append(owner)
+            reused_owners.append(owner)
+        if reuse:
+            group = role_groups[0]
+            if owner.record.hinge < 0:
+                owner.record = replace(owner.record, hinge=next_hinge)
+                next_hinge += 1
+            _hinge(owner, group)
+            targets.append((owner, owner, group))
+            continue
+        for group in role_groups:
             uid = ids.new_uid()
             if uid in parts:
                 raise ValueError("duplicate panel part UID")
-            modl, _ = add_modl_part(modl, parts.index(r.uid), uid)
-            child = _child(owner, uid, i)
+            modl, _ = add_modl_part(modl, parts.index(owner.record.uid), uid)
+            parts = upvh.modl_part_uids(modl)
+            child = _child(owner, uid)
+            child.record = replace(child.record, hinge=next_hinge)
+            next_hinge += 1
+            _hinge(child, group)
             owner.children.append(child)
-            added.append(child)
-        targets = added
-    section_pairs, by_pair = {}, {}
-    for node, group in zip(targets, groups, strict=True):
-        _hinge(node, group)
-        pair = node.record.slot, node.record.model
+            new_nodes.add(child)
+            targets.append((owner, child, group))
+
+    moved = _renumber_with_new(tree, new_nodes) if new_nodes else np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    result = _bind(tree, reused_owners, [(node, group) for _, node, group in targets])
+    _check_existing(h, upvh.parse(result), moved, {n.record.uid for n in new_nodes})
+
+    def node_pair(node: Node) -> Pair:
+        return (max(node.record.slot, 0), node.record.model)
+
+    owners_map: dict[Pair, Pair] = {}
+    section_pairs: dict[str, Pair] = {}
+    by_pair: dict[Pair, PanelGroup] = {}
+    for owner, node, group in targets:
+        pair = node_pair(node)
+        owners_map[pair] = node_pair(owner)
         by_pair[pair] = group
         section_pairs.update(dict.fromkeys(group.sections, pair))
-    result = _bind(tree, owner, targets, groups)
-    _check_existing(h, upvh.parse(result))
-    return Allocation(result, modl, (r.slot, r.model), section_pairs, by_pair, moved)
+    reserved = frozenset(node_pair(n) for n in reserved_owner_nodes)
+    return Allocation(result, modl, owners_map, reserved, section_pairs, by_pair, moved)
 
 
-def _check_existing(before, after):
-    # The cockpit and brake mounts were already read before DamagePlan.
-    # Reject changes to those owners, including a reordered gauge hinge.
-    def owners(h):
-        return [
-            (r.uid, r.slot, r.model, r.hinge if r.role in (1, 185) else None)
-            for r in h.records
-            if r.type == 1 and r.role in (1, 185, 155, 156, 157, 158)
-        ]
+def _check_existing(before: upvh.Hierarchy, after: upvh.Hierarchy, moved: np.ndarray, new_uids: set[bytes]) -> None:
+    # Preserve every pre-existing hinge index (gauges, hubs, doors, spoilers)
+    # and verify critical pre-read owners match the returned `moved` remap table.
+    before_hinges = {
+        (r.uid, r.type, r.role, r.hinge) for r in before.records if r.hinge >= 0 and not (r.type == 1 and r.role == 124)
+    }
+    after_hinges = {
+        (r.uid, r.type, r.role, r.hinge)
+        for r in after.records
+        if r.hinge >= 0 and r.uid not in new_uids and not (r.type == 1 and r.role == 124)
+    }
+    if before_hinges != after_hinges:
+        raise ValueError("panel would reindex an existing hinge")
 
-    if owners(before) != owners(after):
+    def owners(h, *, remap: bool):
+        out = []
+        for r in h.records:
+            if r.type == 1 and r.role in (1, 185, 155, 156, 157, 158):
+                slot = int(moved[0, r.slot]) if (remap and r.slot >= 0) else r.slot
+                model = int(moved[1, r.model]) if (remap and r.model >= 0) else r.model
+                out.append((r.uid, slot, model, r.hinge if r.role in (1, 185) else None))
+        return out
+
+    if owners(before, remap=True) != owners(after, remap=False):
         raise ValueError("panel would invalidate a cockpit or hub binding")
 
 

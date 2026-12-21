@@ -635,6 +635,7 @@ def convert(
         if opts.active_aero is not None and not opts.skip_full:
             groups = opts.active_aero(car.body, place, dmg.upvh)
             if groups and dmg.bind_panels(groups, seed=seed):
+                _remap_panel_bindings(dmg.independent.moved, brakes, host_cp, skin, report)
                 skin = dmg.panel_skin(skin)
         if not opts.skip_full:
             moved_mirrors = dmg.plan_mirrors()
@@ -661,6 +662,11 @@ def convert(
             texel = lights.texel_sampler(fm.AtlasCache(car.folder, read_only=True))
         fh1 = car.game == "FH1"  # the carbin's section version; FH1's lamp states say which tail lamps brake only
         native_lenses = tex_full.texturing.native_lens_subs if tex_full is not None else frozenset()
+        popup_transforms = {}
+        if dmg is not None and dmg.independent is not None:
+            from dsfforza.convert import active_aero
+
+            popup_transforms = active_aero.popup_open_transforms(dmg.independent)
         lamps = lights.LampPlan.build(
             car.body,
             place,
@@ -668,6 +674,7 @@ def convert(
             texel,
             fh1=fh1,
             native_lenses=native_lenses,
+            popup_transforms=popup_transforms,
         )
         data = payload(stream, child(child(full, "NONR"), "UPVH"))
         light_entries, reason = generated_lights.assign(lamps, data, None if opts.skip_full else dmg, chase_body)

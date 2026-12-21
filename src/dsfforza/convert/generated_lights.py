@@ -219,7 +219,7 @@ def _coincident_flares(entries: list[Entry]) -> bool:
         lamp = entry.lamp
         if FLARES & (1 << (lamp.type - 1)):
             # Compare exactly as read from the float32 table, including +/- zero.
-            point = struct.unpack("<3f", struct.pack("<3f", *lamp.position))
+            point = struct.unpack("<3f", struct.pack("<3f", *lamp.table_position))
             if point in points:
                 return True
             points.add(point)
@@ -247,7 +247,8 @@ def _entry(lamp: lights.Lamp, tail: bytes) -> bytes:
     # All 2,179 vanilla entries have these w values and angles. The last
     # 16 bytes are constant within each vehicle (research/host-free.md).
     return (
-        struct.pack("<10fII", *lamp.position, 1, *lamp.direction, 0, math.pi, math.pi, lamp.light_id, lamp.flags) + tail
+        struct.pack("<10fII", *lamp.table_position, 1, *lamp.direction, 0, math.pi, math.pi, lamp.light_id, lamp.flags)
+        + tail
     )
 
 

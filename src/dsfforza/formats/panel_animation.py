@@ -19,6 +19,10 @@ _KEY = struct.Struct("<4f")
 _BINDING = struct.Struct("<bB")  # record +28, signed first index at 0088EF5C
 # DAT_00DD6EA8, compared at 0089A1CB and 0089A66A. Round like the stored keys.
 _MIN_ANGLE = struct.unpack("<f", struct.pack("<f", 0.001))[0]
+# Private 16-bit kind ("HL") dispatched by dsfcars.asi [popup_lamps] on the live
+# Headlights bit (0087D7F3 -> 00876F20). Ignored by stock 00876C70 (wing audio),
+# 0087D310 (tow) and 0088EF71 (rotating beacon), and inert when the ASI is absent (#122).
+POPUP_HEADLAMP = 0x4C48
 
 
 @dataclass(frozen=True)
@@ -90,9 +94,9 @@ def _binding_offset(record: int) -> int:
 
 
 def _validate_channels(kind: int, nt: int, nr: int) -> None:
-    # Supported subset from panel-playback.md. Stock uses two keys per run.
-    # Kind 4 divides by the final rotation time at 008E7F10.
-    if not 0 <= kind <= 4 or nt < 2 or nr < 2:
+    # Supported subset from panel-playback.md plus POPUP_HEADLAMP (#122).
+    # Stock uses two keys per run. Kind 4 divides by the final rotation time at 008E7F10.
+    if (not 0 <= kind <= 4 and kind != POPUP_HEADLAMP) or nt < 2 or nr < 2:
         raise ValueError("unsupported animation kind or channel length")
 
 

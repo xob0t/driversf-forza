@@ -264,3 +264,13 @@ Two paired headless VM series verified runtime playback with zero crashes:
     `30 m/s` idle (`n0idle`), both `body_ventL`/`body_ventR` flaps pop up
     under `30 m/s` braking (`n2brake`), and both retract flush on brake
     release (`n5idle`).
+
+## Shared panel-binding notes (pop-up headlamps, #122)
+
+`independent.PanelGroup` and `independent.allocate` generalize the multi-part
+bodyless-child path to support `owner_role=37` (front structure,
+`reuse_owner=False`, `kind=0x4C48`) alongside `owner_role=124` (active wings,
+`kind in {0, 1}`). New hinges are appended after existing host hinges with
+`Tree.encode(preserve_indices=True)`, keeping all existing hinge indices
+(gauges, hubs, doors, spoilers) unchanged. See `research/lights.md`,
+"Production pop-up / hidden headlamp animation".
