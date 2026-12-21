@@ -1329,6 +1329,7 @@ const uint32_t kIdPools[] = {0x5B44, 0x5F5C, 0x6374, 0x668C, 0x69A4, 0x6CBC, 0x6
 uint32_t g_vehicle_slots = 0;               // [archive] vehicle_slots; 0 = vanilla, no patch
 bool g_slots_done = false;
 uint32_t g_slots_applied = 0;             // the kind-0 count apply_vehicle_slots set (0: not yet, or refused)
+void* g_slot_id_pools[7] = {};            // reusable relocated ID pools across world/replay reloads (7 * 16 KiB)
 bool g_ai_copy_served = false;            // the traffic sets' AI copy was opened for the game ("file redirection")
 bool g_sslp_hooked = false;               // the slot raise hooked 0x005A0B50 itself (no packages)
 
@@ -2032,17 +2033,24 @@ void slots_refused_late()
 // The vehicle spool object's SSLP header has just been set: raise its kind-0 slot
 // byte and move its ID pools out of the object. obj = the spool object (the SSLP
 // load's `self` - 4); its package type is at +0x7300 (vehicles: 0, FUN_005A1520).
+// Runs on every vehicle spool object construction (initial Story load, Film Director
+// Replay reload, and post-replay return to Story). Reuses one zeroed 7 * 16 KiB pool
+// table since the previous world's spool object is destroyed before the new one opens.
 void apply_vehicle_slots(uint8_t* obj)
 {
-    if (!g_vehicle_slots || g_slots_done || *(uint32_t*)(obj + 0x7300) != 0) return;
-    g_slots_done = true;
+    if (!g_vehicle_slots || *(uint32_t*)(obj + 0x7300) != 0) return;
     uint8_t* header = *(uint8_t**)(obj + 0x72F8);
     uint32_t others = header[0x19] + header[0x1A] + header[0x1B];
     uint32_t slots = g_vehicle_slots;
     if (slots + others > kSlotHandlers) slots = kSlotHandlers - others;
+    if (g_slot_id_pools[0] && header[0x18] == (uint8_t)slots &&
+        *(uint32_t*)(obj + kIdPools[0]) == (uint32_t)(uintptr_t)g_slot_id_pools[0])
+        return;
+    g_slots_done = true;
     if (header[0x18] != kVanillaVehicleSlots) {
         dsf_log("slots: the vehicle SSLP has %u kind-0 slots, not 35 (another mod's archive); left as it is",
                 header[0x18]);
+        g_slots_applied = 0;
         slots_refused_late();
         return;
     }
@@ -2050,17 +2058,22 @@ void apply_vehicle_slots(uint8_t* obj)
         uint32_t* pool = (uint32_t*)(obj + off);
         if (pool[0] != (uint32_t)(uintptr_t)(obj + off + 0x0C) || pool[1] || pool[2]) {
             dsf_log("slots: spool ID pool +%#x is already in use; vehicle slots stay 35", off);
+            g_slots_applied = 0;
             slots_refused_late();
             return;
         }
     }
-    for (uint32_t off : kIdPools) {
-        void* buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kPoolBytes);
-        if (!buffer) {
-            dsf_log("slots: out of memory for the spool ID pools; vehicle slots stay 35");
-            return;  // the pools moved so far keep working: they only have more room
+    for (size_t i = 0; i < sizeof(kIdPools) / sizeof(kIdPools[0]); ++i) {
+        if (!g_slot_id_pools[i]) {
+            g_slot_id_pools[i] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kPoolBytes);
+            if (!g_slot_id_pools[i]) {
+                dsf_log("slots: out of memory for the spool ID pools; vehicle slots stay 35");
+                return;  // the pools moved so far keep working: they only have more room
+            }
+        } else {
+            memset(g_slot_id_pools[i], 0, kPoolBytes);
         }
-        *(uint32_t*)(obj + off) = (uint32_t)(uintptr_t)buffer;
+        *(uint32_t*)(obj + kIdPools[i]) = (uint32_t)(uintptr_t)g_slot_id_pools[i];
     }
     header[0x18] = (uint8_t)slots;
     g_slots_applied = slots;
@@ -4623,6 +4636,22 @@ static int slots_selftest()
     bool moved = true;
     for (uint32_t off : kIdPools) moved &= *(uint32_t*)(obj + off) != (uint32_t)(uintptr_t)(obj + off + 0x0C);
     SL_CHECK(moved);
+    // World/Replay reload constructs a fresh vehicle spool object while g_slots_done
+    // is already true: apply_vehicle_slots must raise it too and clear reused pool buffers.
+    *(uint32_t*)g_slot_id_pools[0] = 0xDEADBEEF;
+    memset(obj, 0, kObj);
+    for (uint32_t off : kIdPools) *(uint32_t*)(obj + off) = (uint32_t)(uintptr_t)(obj + off + 0x0C);
+    *(uint32_t*)(obj + 0x7300) = 0;
+    header[0x18] = 35;
+    *(uint8_t**)(obj + 0x72F8) = header;
+    SL_CHECK(g_slots_done);
+    apply_vehicle_slots(obj);
+    SL_CHECK(header[0x18] == 60 && g_slots_applied == 60 && *(uint32_t*)g_slot_id_pools[0] == 0);
+    for (size_t i = 0; i < sizeof(kIdPools) / sizeof(kIdPools[0]); ++i)
+        SL_CHECK(*(uint32_t*)(obj + kIdPools[i]) == (uint32_t)(uintptr_t)g_slot_id_pools[i]);
+    // Idempotent if invoked again on the same already-raised object.
+    apply_vehicle_slots(obj);
+    SL_CHECK(header[0x18] == 60);
     reset(3, 35);  // another package type (not vehicles)
     apply_vehicle_slots(obj);
     SL_CHECK(header[0x18] == 35 && *(uint32_t*)(obj + kIdPools[0]) == (uint32_t)(uintptr_t)(obj + kIdPools[0] + 0x0C));
