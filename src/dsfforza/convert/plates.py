@@ -88,8 +88,8 @@ PX = 0.01  # depth-map cell (m)
 # choose_pocket's most-rows rule, the window search's score and walks, the 0.15..1.45 m height band,
 # face_cells' 0.3 m) were set on named cars and show continuous distributions across the 721-car
 # roster without clean physical gaps. FACE_DOWN, MAX_TILT, BEND_MAX, MIN_WIDTH, PROUD and PLATE_AO
-# are vanilla's plates; LAMP_REACH, POCKET_DEEP, POCKET_EMBLEM_DROP and LAMP_AIM_MIN sit in
-# measured 721-car roster gaps (research/plates.md, "Fitted-rule audit").
+# are vanilla's plates; LAMP_REACH, POCKET_DEEP, POCKET_EMBLEM_DROP, LAMP_AIM_MIN, LAMP_DROP
+# and UNBACKED_DROP sit in measured 721-car roster gaps (research/plates.md, "Fitted-rule audit").
 FLAT_RMS = 0.003  # plane-fit RMS of a usable mounting face
 COPLANAR = 0.004  # recess region: within this of the plane
 PROUD = 0.003  # plate in front of the face
@@ -133,11 +133,19 @@ HIDE_NONE = 0.005
 # cells this near a lamp count as hidden. The Viper GTS-R's front plate sat between its
 # lamp covers, touching both.
 LAMP_MARGIN = 0.02
-# A fallback plate whose best height still covers more than this share of a lamp has no
-# place at that end and gets none, as the Forza car has none (the ARX-01b's and
-# Mazda B09's rear plates covered their rain lights between the diffusers, the face near
-# the host's plate height).
+# A fallback plate whose best height still covers more than this share of a lamp,
+# wing/spoiler, or exhaust has no mountable face at that end and gets none, as the
+# Forza car has none (721-car roster gap: real road cars sit at 0.0%..5.3%, peak
+# LOT_EvoraType124_10; obstructed race prototypes sit at 10.4%..34.6%, #251, #277).
 LAMP_DROP = 0.1
+# A fallback plate whose best resting pose leaves at least half its area unsupported
+# (over an opening > OPENING, off the car, off face_cells, or over lamp/wing/exhaust/
+# glass) has no solid mounting face at that end and gets none. Across all 721 cars:
+# every road-car rear fallback sits at <= 20.0% unbacked (SPA_CodatroncaTS_10; next
+# PAG_ZondaC12_99 17.4%), while open-diffuser race prototypes sit at 50.0%..100.0%;
+# on the front, AUD_2_R15_11's open twin-pillar nose sits at 63.6% vs road cars
+# <= 45.5% (DET_Pantera_71; empty 47.0%..63.6% gap; research/plates.md, #277).
+UNBACKED_DROP = 0.5
 # The lamp margin doesn't move a plate onto more than this share of an emblem's area (its
 # strokes grown by a cell, so lettering counts whole) than the plate scored with the
 # lamps' own cells alone covers: that plate stays. Kept clear of its rain light's edge,
@@ -232,9 +240,11 @@ def host_plates(stream, vehc) -> HostPlates:
 
 CLASS = {"paint": 1, "trim": 2, "chrome": 2, "glass": 3, "textured": 4, "tyre": 5}
 # What a plate must not hide (depth map `feat`): badges and emblems, lamps, exhaust
-# sections (the Zonda Cinque's centre tailpipes). Grilles are marked too: a plate may
-# cross one (on a bracket, as on the real cars) but a grille is no mounting face.
-FEAT_GRILLE, FEAT_BADGE, FEAT_LAMP, FEAT_EXHAUST = 1, 2, 3, 4
+# sections (the Zonda Cinque's centre tailpipes, the Furai's centre exhaust), and
+# aerodynamic wing/spoiler sections (905 Evo, R8 LMP, R18, Speed 8, Sauber C9; #277).
+# Grilles are marked too: a plate may cross one (on a bracket, as on the real cars)
+# but a grille is no mounting face.
+FEAT_GRILLE, FEAT_BADGE, FEAT_LAMP, FEAT_EXHAUST, FEAT_WING = 1, 2, 3, 4, 5
 FLAT_TRIM_ART = ("dsf_trim_gloss", "dsf_trim_grey")  # trim_art's one-colour trims
 
 
@@ -278,6 +288,8 @@ def body_triangles(sections, lod: int, place) -> list:
                 f = FEAT_GRILLE
             if s.name.lower().startswith("exhaust"):
                 f = FEAT_EXHAUST
+            elif s.name.lower().startswith(("wing", "spoiler")) and f != FEAT_LAMP:
+                f = FEAT_WING
             pool = s.vertices_for(sub)
             for t in sub.triangles():
                 out.append(([place.point(pool[i].position) for i in t], c, s.name, f))
@@ -343,6 +355,8 @@ def _body_triangles_arrays(sections, lod: int, place):
                 f = FEAT_GRILLE
             if s.name.lower().startswith("exhaust"):
                 f = FEAT_EXHAUST
+            elif s.name.lower().startswith(("wing", "spoiler")) and f != FEAT_LAMP:
+                f = FEAT_WING
             t_arr = sub_tri_array(sub)
             if not len(t_arr):
                 continue
@@ -1013,13 +1027,20 @@ def dilate(mask: np.ndarray, cells: int) -> np.ndarray:
     return out
 
 
+def _non_mount_mask(dm: DepthMap) -> np.ndarray:
+    """Cells on exhaust or wing/spoiler sections: never fallback mounting faces (#277)."""
+    return (dm.feat == FEAT_EXHAUST) | (dm.feat == FEAT_WING)
+
+
 def face_cells(dm: DepthMap) -> np.ndarray:
-    """Cells of the car's face, not the underbody or cabin seen through a gap: within
-    0.3 m of the nearest surface near the centre line."""
+    """Cells of the car's mounting face, not the underbody or cabin seen through a gap
+    and not non-mount exhaust or wing/spoiler sections: within 0.3 m of the nearest
+    surface near the centre line."""
     width = dm.depth.shape[1]
     centre_cols = slice(max(0, int(dm.col(-0.3))), min(width, int(dm.col(0.3)) + 1))
     finite = dm.depth[:, centre_cols][np.isfinite(dm.depth[:, centre_cols])]
-    return (dm.depth < float(finite.min()) + 0.3) if finite.size else np.isfinite(dm.depth)
+    near = (dm.depth < float(finite.min()) + 0.3) if finite.size else np.isfinite(dm.depth)
+    return near & ~_non_mount_mask(dm)
 
 
 _REST_T_VALS = np.linspace(-BRACKET_TILT, BRACKET_TILT, int(round(2 * BRACKET_TILT / 0.01)) + 1)
@@ -1072,6 +1093,32 @@ def rest(dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], ok
     return float(_REST_T_VALS[best_ti]), float(_REST_B_VALS[best_bi]), lo_best, gaps_best
 
 
+def _fallback_note(
+    end: str,
+    prior_y: float,
+    base: tuple[float, float],
+    size: tuple[float, float],
+    hide: float,
+    mixed: float,
+    on_lamp: float,
+    on_non_mount: float,
+) -> str:
+    if on_lamp > LAMP_DROP:
+        raise ValueError(f"{end} plate: no face clear of the lamps near y {prior_y:.2f} ({on_lamp:.0%} on a lamp)")
+    if on_lamp + on_non_mount > LAMP_DROP:
+        raise ValueError(
+            f"{end} plate: no face clear of wings/exhausts near y {prior_y:.2f} ({on_lamp + on_non_mount:.0%} blocked)"
+        )
+    note = "no flat face of plate size"
+    if size != base:
+        note += f", shrunk to {size[0] / base[0]:.1f}"
+    if hide > 0:
+        note += f", hides {hide:.0%} badge/lamp/glass/exhaust/wing"
+    if mixed > 0:
+        note += f", {mixed:.0%} on other sections"
+    return note
+
+
 def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> tuple[float, tuple, str]:
     """(height, size, note) of a plate with no face to sit on, at s = 0 (step 3).
 
@@ -1096,9 +1143,10 @@ def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> 
     # its plate off the boot lid).
     lamp = dm.feat == FEAT_LAMP
     near_lamp = dilate(lamp, int(round(LAMP_MARGIN / PX)))
-    hidden = emblem | near_lamp | (dm.feat == FEAT_EXHAUST) | (dm.cls == CLASS["glass"])
+    non_mount = _non_mount_mask(dm)
+    hidden = emblem | near_lamp | non_mount | (dm.cls == CLASS["glass"])
     # ... and the plate the search picks with the lamps' own cells alone (EMBLEM_AREA).
-    hidden_cells = emblem | lamp | (dm.feat == FEAT_EXHAUST) | (dm.cls == CLASS["glass"])
+    hidden_cells = emblem | lamp | non_mount | (dm.cls == CLASS["glass"])
     lettering = dilate(emblem, 1)
     best = plain = None
     for k in FALLBACK_SCALES:
@@ -1115,8 +1163,11 @@ def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> 
             cover = float(ok.mean())
             gap, mixed = 1.0, 1.0
             if ok.sum() > 6:
-                # The mean gap under the plate once tilted and bent onto the face (rest).
-                gap = float(rest(dm, r, c_, (0.0, y), ok)[3].mean())
+                # The mean gap under the plate once tilted and bent onto the face (rest),
+                # including protruding non-mount wing struts or exhausts in the window so a
+                # candidate cannot hide behind them only to be pushed out by lod_depths.
+                rest_mask = ok | (np.isfinite(dm.depth[r, c_]) & non_mount[r, c_])
+                gap = float(rest(dm, r, c_, (0.0, y), rest_mask)[3].mean())
                 # Section and material boundaries (bonnet shut line, bumper to body, the
                 # edge of a grille): the plate on one surface.
                 cells = zip(dm.sec[r, c_][ok].tolist(), dm.cls[r, c_][ok].tolist())
@@ -1126,7 +1177,7 @@ def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> 
             if float(emblem[r, c_].mean()) > HIDE_NONE:
                 cost += HIDE_STEP
             on_emblem = float(lettering[r, c_].mean())
-            pick = (y, size, hide, mixed, float(lamp[r, c_].mean()), on_emblem)
+            pick = (y, size, hide, mixed, float(lamp[r, c_].mean()), on_emblem, float(non_mount[r, c_].mean()))
             key = (round(cover, 1), -(cost + HIDE_COST * hide))
             if best is None or key > best[0]:
                 best = (key, *pick)
@@ -1138,16 +1189,8 @@ def fallback_height(dm: DepthMap, prior_y: float, base: tuple[float, float]) -> 
         raise ValueError(f"{dm.end} plate: no body surface near y {prior_y:.2f}")
     if best[6] > max(EMBLEM_AREA, plain[6]):
         best = plain
-    _, y, size, hide, mixed, on_lamp, _ = best
-    if on_lamp > LAMP_DROP:
-        raise ValueError(f"{dm.end} plate: no face clear of the lamps near y {prior_y:.2f} ({on_lamp:.0%} on a lamp)")
-    note = "no flat face of plate size"
-    if size != base:
-        note += f", shrunk to {size[0] / base[0]:.1f}"
-    if hide > 0:
-        note += f", hides {hide:.0%} badge/lamp/glass/exhaust"
-    if mixed > 0:
-        note += f", {mixed:.0%} on other sections"
+    _, y, size, hide, mixed, on_lamp, _, on_non_mount = best
+    note = _fallback_note(dm.end, prior_y, base, size, hide, mixed, on_lamp, on_non_mount)
     return y, size, note
 
 
@@ -1264,6 +1307,30 @@ def _plan_pocket(dm: DepthMap, base: tuple[float, float], prior_y: float, ground
     return (cs, cy), size, pocket.tilt, note
 
 
+def _rest_fallback(
+    dm: DepthMap, rows: slice, cols: slice, centre: tuple[float, float], size: tuple[float, float], ok: np.ndarray
+) -> tuple[float, float, float, np.ndarray]:
+    """(tilt, bend, depth, surf_mask) of a host-fallback plate, rejecting poses where at
+    least UNBACKED_DROP of the plate has no valid mounting surface behind it (#277)."""
+    face = face_cells(dm)
+    non_mount = _non_mount_mask(dm)
+    on_face = ok & face[rows, cols]
+    rest_mask = on_face | (ok & non_mount[rows, cols])
+    b, bend, nearest, _ = rest(dm, rows, cols, centre, rest_mask if rest_mask.sum() >= 6 else ok)
+    depth = nearest - PROUD
+    pr, pc = _plate_cells(dm, centre, size)
+    p_win = dm.depth[pr, pc]
+    p_ok = np.isfinite(p_win)
+    ii, jj = np.mgrid[pr, pc]
+    plane = depth + b * (dm.y_of(ii) - centre[1]) + bend * np.abs(dm.s_of(jj) - centre[0])
+    p_open = ~p_ok | (p_win - plane > OPENING)
+    p_blocked = (dm.feat[pr, pc] == FEAT_LAMP) | non_mount[pr, pc] | (dm.cls[pr, pc] == CLASS["glass"]) | ~face[pr, pc]
+    unbacked = float((p_open | p_blocked).mean()) if p_win.size else 1.0
+    if unbacked >= UNBACKED_DROP:
+        raise ValueError(f"{dm.end} plate: no solid mounting face near y {centre[1]:.2f} ({unbacked:.0%} unbacked)")
+    return b, bend, depth, (on_face if on_face.sum() >= 6 else ok)
+
+
 def plan_end(
     tris, end: str, host: HostPlate, prior_y: float, ground: float, half_width: float, forza_mesh=None, lamps=()
 ) -> Plate:
@@ -1324,13 +1391,12 @@ def plan_end(
         if fit is not None:
             b = float(np.clip(fit[0], -face_down, MAX_TILT))
     if source == "host":
-        on_face = ok & face_cells(dm)[rows, cols]
-        b, bend, nearest, _ = rest(dm, rows, cols, (cs, cy), on_face if on_face.sum() >= 6 else ok)
-        depth = nearest - PROUD
+        b, bend, depth, surf_mask = _rest_fallback(dm, rows, cols, (cs, cy), size, ok)
     else:
         ii, _ = np.mgrid[rows, cols]
         depth = float(np.min(win[ok] - b * (dm.y_of(ii[ok]) - cy))) - PROUD
-    surface_idx = Counter(dm.sec[rows, cols][ok].ravel().tolist()).most_common(1)[0][0]
+        surf_mask = ok
+    surface_idx = Counter(dm.sec[rows, cols][surf_mask].ravel().tolist()).most_common(1)[0][0]
     return Plate(
         end,
         (cs, cy),

@@ -614,3 +614,82 @@ def test_pocket_exact_cells_ignore_protruding_side_walls_outside_plate():
     plate = P.plan_end(floor + walls, "rear", host, 0.37, 0.0, 0.9)
     assert plate.source == "pocket", plate
     assert abs(plate.depth - (-2.00 - P.PROUD)) < 0.005, plate
+
+
+def test_fallback_avoids_wing_and_exhaust_sections():
+    # #277: a protruding wing or exhaust at the host height must not win face_cells cover
+    # over a clean body face nearby (MAZ_Furai_08 exhausta, PEU_3_905EVO_93 winga).
+    for feat, name in ((P.FEAT_EXHAUST, "exhausta"), (P.FEAT_WING, "winga")):
+        tris = (
+            rear_quad(-0.20, 0.20, 0.34, 0.46, -2.06, cls=2, name=name, feat=feat)
+            + rear_quad(-0.50, 0.50, 0.10, 0.32, -2.00, cls=1, name="bumperRa", feat=0)
+            + rear_quad(-0.50, 0.50, 0.48, 0.70, -1.60, cls=1, name="trunk", feat=0)
+        )
+        dm = P.depth_map(tris, "rear", (-0.6, 0.6), (0.0, 0.9))
+        y, _, _ = P.fallback_height(dm, 0.40, SIZE)
+        assert y + SIZE[1] / 2 <= 0.33, (name, y)
+
+
+def test_fallback_drops_plate_when_only_wing_or_exhaust_face_exists():
+    # #277: when the only surface near the host height is a narrow wing blade or exhaust
+    # (open bay behind, cls=0), no plate is mounted there.
+    for feat, name in ((P.FEAT_WING, "winga"), (P.FEAT_EXHAUST, "exhausta")):
+        tris = rear_quad(-0.4, 0.4, 0.36, 0.44, -2.20, cls=2, name=name, feat=feat) + rear_quad(
+            -0.4, 0.4, 0.0, 0.8, -1.60, cls=0, name="body", feat=0
+        )
+        host = P.HostPlate("rear", (0.0, 0.40, -2.2), SIZE, (0, 0), 2)
+        try:
+            P.plan_end(tris, "rear", host, 0.40, 0.0, 0.6)
+        except ValueError as error:
+            assert "wings/exhausts" in str(error) or "unbacked" in str(error), error
+        else:
+            raise AssertionError(f"mounted plate on {name}")
+
+
+def test_fallback_drops_majority_unbacked_open_bay_but_keeps_bracket_over_slot():
+    # #277: an open-diffuser prototype with only a narrow 4 cm lip (70% open void > OPENING
+    # behind the plate, cls=0 bay) drops its fallback plate (>= UNBACKED_DROP = 50% unbacked).
+    open_bay = rear_quad(-0.4, 0.4, 0.38, 0.42, -2.00, name="trunk") + rear_quad(
+        -0.4, 0.4, 0.0, 0.8, -1.60, cls=0, name="body"
+    )
+    host = P.HostPlate("rear", (0.0, 0.40, -2.0), SIZE, (0, 0), 2)
+    try:
+        P.plan_end(open_bay, "rear", host, 0.40, 0.0, 0.6)
+    except ValueError as error:
+        assert "unbacked" in str(error), error
+    else:
+        raise AssertionError("kept a 70%-unbacked floating plate")
+
+    # Control: a road-car bumper bar backing 75% of the plate over a lower intake slot
+    # (25% opening, < UNBACKED_DROP; e.g. HON_CRXsi_91 / SUB_LegacyRS_90) stays mounted.
+    bumper_bar = quad(-0.5, 0.5, 0.34, 0.45, 2.00, name="bumperFa") + quad(
+        -0.5, 0.5, 0.15, 0.34, 1.82, cls=0, name="bumperFa"
+    )
+    front_host = P.HostPlate("front", (0.0, 0.38, 2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(bumper_bar, "front", front_host, 0.38, 0.0, 0.6)
+    assert plate.source == "host" and plate.surface == "bumperFa", plate
+
+
+def test_body_triangles_marks_wing_and_exhaust_preserving_lamps():
+    from types import SimpleNamespace
+
+    from dsfforza.formats import carbin
+
+    def make_sec(name, material):
+        pts = [(0.0, 0.5, 2.0), (0.2, 0.5, 2.0), (0.1, 0.7, 2.0)]
+        verts = [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\x00\x00\x00\x00") for p in pts]
+        sub = carbin.SubSection(material, 1, 4, (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+        return carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, verts, [sub], 3)
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    secs = [
+        make_sec("winga", "body"),
+        make_sec("spoilera", "plastic2"),
+        make_sec("winga", "tail_light"),
+        make_sec("exhausta", "chrome"),
+        make_sec("bumperRa", "body"),
+    ]
+    feats = [f for _, _, _, f in P.body_triangles(secs, 1, place)]
+    arr_feats = P._body_triangles_arrays(secs, 1, place)[3].tolist()
+    expected = [P.FEAT_WING, P.FEAT_WING, P.FEAT_LAMP, P.FEAT_EXHAUST, 0]
+    assert feats == expected and arr_feats == expected, (feats, arr_feats)

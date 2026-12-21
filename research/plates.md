@@ -107,25 +107,30 @@ trim artwork):
      downward strips, above for upward bumper lamps, level for flanking inward-facing side
      lamps; box-aspect fallback for closed 3D housings).
    - **Depth-map window search:** 1 cm LOD-1 depth map recording material class, section and
-     feature (`FEAT_*`: badge/emblem, lamp, grille, exhaust). Flat `trim_art` trims
+     feature (`FEAT_*`: badge/emblem, lamp, grille, exhaust, wing/spoiler). Flat `trim_art` trims
      (`dsf_trim_gloss`, `dsf_trim_grey`) count as faces; detail trims (`dsf_trim_detail`)
      count as grille (#159). Searches paint/trim windows around x = 0 (offset <= 4 cm), plane
      fit `d = b y + c` < 3 mm RMS, tilt -0.4..+0.8 (down to host tilt if lower, #179). A
      **recess** has a 3-cell border ring >= 4 mm nearer on >= 30% of cells. Priority: best
      recess within 0.3 m of height prior -> plain flat face within 0.15 m -> best recess
      within 0.5 m (#159). Window centres on the face (4 mm plane walk) and shrinks to >= 0.7x.
-   - **Host fallback (`fallback_height`, `rest`; #159, #213, #241, #251, #259):** Searches
-     within 0.3 m of prior height and scales (1.0, 0.9, 0.8, min width 0.23 m). Each candidate
-     **rests** on the surface `d + tilt*(y - cy) + bend*|s|` (|tilt| <= 14°, each half bent
-     back <= `BEND_MAX` = 0.21, vanilla 158's max), touching the nearest cell and minimising
-     mean gap (capped at 10 cm). Cost =
+   - **Host fallback (`fallback_height`, `rest`, `_rest_fallback`; #159, #213, #241, #251,
+     #259, #277):** Excludes `FEAT_EXHAUST` (`exhaust*`) and `FEAT_WING` (`wing*`/`spoiler*`)
+     from `face_cells` and counts them as hidden obstructions. Searches within 0.3 m of prior
+     height and scales (1.0, 0.9, 0.8, min width 0.23 m). Each candidate **rests** on the
+     surface `d + tilt*(y - cy) + bend*|s|` (|tilt| <= 14°, each half bent back <= `BEND_MAX`
+     = 0.21, vanilla 158's max), clearing protruding non-mount wing struts/exhausts in the
+     window and minimising mean gap (capped at 10 cm). Cost =
      `2 * mean_gap + 0.1 * |dy| + 1.0 * hidden_share + (0.02 if emblem_share > 0.005) +
      0.1 * mixed_section_or_class + 0.05 * shrink`. Hidden features: emblems (badge runs
      <= 0.4 m wide; wider bands are grille artwork), lamps plus a 2 cm `LAMP_MARGIN`, glass,
-     exhausts (grilles behind plates are allowed). If the margin pushes the plate onto > 15%
-     more of an emblem's area (`EMBLEM_AREA`), the marginless pick is kept (Evora Type 124).
-     If the best pick still covers > 10% (`LAMP_DROP`) of a lamp, that end gets no plate
-     (e.g. ARX-01b, Mazda B09 rain lights).
+     exhausts, wings/spoilers (grilles behind plates are allowed). If the margin pushes the
+     plate onto > 15% more of an emblem's area (`EMBLEM_AREA`), the marginless pick is kept
+     (Evora Type 124). If the best pick still covers > 10% (`LAMP_DROP`) of lamps, wings or
+     exhausts, or leaves >= 50% (`UNBACKED_DROP`) of exact inside-plate cells unsupported
+     (over an opening > `OPENING`, off the car, off `face_cells`, or over lamp/wing/exhaust/
+     glass), that end gets no plate (e.g. ARX-01b/B09 rain lights, 905 Evo/R8/R18/Speed 8/
+     Sauber C9 rear wings, Furai exhaust, open-diffuser LMPs, R15 open twin-pillar nose).
    - **Clearance push-out:** +3 mm past the nearest surface under the plate, plus per-LOD
      (1..5) push-out up to 8 cm (`LOD_PUSH_LIMIT`).
 3. **Geometry:** Synthetic section `<surface section>_plate_front|rear` on every body LOD
@@ -355,12 +360,91 @@ vs `fix/plates-rear-placement-446`, 0 errors; review sheets in `out/plates-surve
   spawned and captured cleanly with 0 crashes; rear plates render flush without clipping,
   floating, or z-fighting, and badges on `BMW_Z4GT3_10` and `FER_FXX_05` are uncovered.
 
+### 721-car floating-fallback & non-mount survey (#277)
+
+Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 cached Forza cars
+(FH1 + FM4, `plates_survey` on `origin/master` vs `fix/plates-floating-fallbacks-277`, 0
+errors; all 25 changed plates visually reviewed on 3D contact sheets
+`out/plates-survey/review-277/changed_sheet_{1,2}.jpg`):
+
+- **Non-mount sections (`FEAT_WING`, `FEAT_EXHAUST`) in `face_cells` and `fallback_height`:**
+  Across all 721 cars on `origin/master`, 6 host-fallback rear plates mounted onto non-mount
+  sections — 5 onto rear wings (`winga`: `AUD_2_R8_06`, `AUD_3_R18TDI_11`, `BEN_7_Speed8_03`,
+  `MER_63_SauberC9_89`, `PEU_3_905EVO_93`) and 1 onto a centre exhaust (`exhausta`:
+  `MAZ_Furai_08`, where `FEAT_EXHAUST` was in `hidden` but not excluded from `face_cells`, so
+  `round(cover, 1)` still ranked the exhaust pipe first). Meanwhile, `FOR_SVTRaptor_12` puts
+  its entire stock pickup bed and rear step bumper (with its real `pocket` plate) in `winga`
+  and `JEE_Wrangler_12` puts its rear spare-tire cover in `winga`; keeping `wing*`/`spoiler*`
+  geometry in `depth_map` (and leaving `pockets`/`window_search` untouched) while tagging
+  `wing*`/`spoiler*` as `FEAT_WING` (preserving `FEAT_LAMP` on spoiler brake lights),
+  excluding `FEAT_WING` and `FEAT_EXHAUST` from `face_cells` and adding `FEAT_WING` to
+  `hidden` removes all 6 wing/exhaust fallback mounts without touching `FOR_SVTRaptor_12` or
+  `JEE_Wrangler_12`. Resting fallback plates against `on_face | (finite & non_mount)` prevents
+  a plate from hiding behind protruding wing pylons only to be pushed out by `lod_depths`.
+- **Obstruction drop (`on_lamp + on_non_mount > LAMP_DROP = 0.10`):** Generalising the
+  existing 10% lamp obstruction drop to `lamp | wing | exhaust` sits cleanly in an empty
+  721-car roster gap: real road cars sit at `0.0%..5.3%` (`LOT_EvoraType124_10` max at
+  `5.3%`, next `PAG_ZondaC12_99` `0.8%`), while obstructed race prototypes sit at
+  `10.4%..34.6%` (`PEU_3_905EVO_93`, `ACU_ARX01b` x3, `AUD_2_R15TDI_09`, `BEN_7_Speed8_03`,
+  `PAN_11_LMP_03`, `MER_63_SauberC9_89`).
+- **Majority-backed fallback rule (`UNBACKED_DROP = 0.50`):** A fallback plate whose best
+  resting pose leaves `>= 50%` of its exact inside-plate cells unsupported (over an opening
+  `> OPENING`, off the car, off `face_cells`, or over lamp/wing/exhaust/glass) has no solid
+  mounting face at that end and is dropped:
+  - *Rear (all 102 fallback cars):* every road car sits at `<= 20.0%` unbacked
+    (`SPA_CodatroncaTS_10` `20.0%`, `PAG_ZondaC12_99` `17.4%`, `AH_3000_65` `9.1%`,
+    `LAM_SestoElemento_11` `3.4%`, all other road cars `<= 2.6%` — a 30 percentage point
+    margin below `50%`), while 22 open-diffuser / open-bay race prototypes sit at
+    `50.0%..100.0%` unbacked.
+  - *Front (all 444 fallback cars):* `AUD_2_R15_11` (open twin-pillar nose) sits at `63.6%`
+    unbacked, separated by an empty `47.0%..63.6%` gap from `ACU_66_ARX02a_09` x2 (`47.0%`)
+    and road cars (`<= 45.5%`, `DET_Pantera_71`).
+  - *Vanilla DSF check (150 vehicles, 272 plates):* 138/141 vanilla rear plates have
+    `opening < 7%` (median `0.0%`, p95 `0.0%`), while vanilla front plates routinely mount on
+    brackets over grilles/intakes with `25%..50%` opening and `30..85 mm` gap (15/131 vanilla
+    fronts have `opening >= 25%`, e.g. Tanner's Challenger `62` `46.2%` / `49.3 mm`, Charger
+    `175` `39.5%` / `85.3 mm`, Beetle `257` `50.0%` / `39.1 mm`), confirming that curved-bumper
+    and grille-bracket road-car fronts (`HON_CRXsi_91`, `SUB_LegacyRS_90`, `DET_Pantera_71`,
+    `PON_FirebirdTransAm_69`, `MG_MGB_65`, `AST_DB7Zagato_03`, etc.) should stay mounted.
+- **Roster diff (`plates_survey`, 721 cars, 0 errors):** 25 plates change across 24 cars (24
+  rear, 1 front; **0 road cars changed or dropped**, **25/25 verified clean on 3D contact
+  sheets with 0 misses**): all 6 wing/exhaust fallback mounts eliminated (`PEU_3_905EVO_93`,
+  `MAZ_Furai_08`, `AUD_2_R8_06`, `AUD_3_R18TDI_11`, `BEN_7_Speed8_03`, `MER_63_SauberC9_89`),
+  plus 18 open-diffuser race prototype rears (`AST_007/6_AMRLola`, `AST_009_AMROne_11`,
+  `AUD_2/14_R10`, `AUD_2_R15TDI_09`, `AUD_2_R15_11`, `BMW_15_LMR_99`, `CHE_55/89/99_FLM09_10`,
+  `FER_12_333SP_98`, `MAZ_55_787B_91`, `PAG_ZondaR_10`, `PAN_11_LMP_03`, `POR_26_GT1_98`,
+  `SUZ_1_SX4_11`, `TOY_3_GT1_99`) and 1 open-nose front (`AUD_2_R15_11`). Rear host-fallback
+  floating drops `32 -> 11` (all-source rear floating `38 -> 17`), rear host-fallback corner
+  off > 3 cm drops `49 -> 25` (worst corner p75 `126 -> 43 mm`, median `30 -> 17 mm`, median
+  gap `11.0 -> 8.6 mm`), rear across-sections drops `54 -> 41`, rear over-a-badge drops
+  `7 -> 6`, front host-fallback floating drops `44 -> 43`.
+- **Remaining open items from #277:** 4 prototype rears with `< 50%` unbacked (`PEU_9_908_09`,
+  `PEU_10_908_11` `46.2%` open; `NIS_32_R390GT1_98` `37.9%`; `CAD_6_LMP_02` `4.5%`, `77 mm`
+  gap), `RAD_SR8LM_10` (`27.3%` open on its rear beam), 6 road-car rears with `0..17%` opening
+  and `32..43 mm` gap (`PAG_ZondaC12_99`, `AH_3000_65`, `LOT_2Eleven_09`, `PAN_050_Abruzzi_11`,
+  `HUD_Hornet_52`, `NIS_R390_98`), and 43 front fallbacks (curved/grille road-car brackets
+  matching vanilla DSF plus LMP/GT noses with `<= 47%` opening) have continuous distributions
+  without a clean non-fitted physical separator and stay untouched. Two unrelated low-nose
+  front plates clipping below ground (`AUD_2_R8_06`, `RAD_SR8LM_10`) were filed as #878.
+- **Paired `render_compare diff` (`out/rc/plates-277`, 7 cars vs `origin/master`):** 5 changed
+  prototypes drawn differently (`plates` region only; 0 new findings) and 2 road-car controls
+  unchanged (`BMW_M3E30_91`, `NIS_370Z_10`). `MAZ_Furai_08` score `2.046 -> 0.811` (fixed:
+  `plates: over trims 29%, chrome 71%`, `chrome: 53% not drawn`); `PEU_3_905EVO_93`
+  `0.19 -> 0.19`, `AUD_2_R15_11` `1.541 -> 1.541`, `BMW_15_LMR_99` `4.18 -> 4.18`,
+  `AUD_2_R8_06` `1.665 -> 1.665`.
+- **In-game VM verification (`confirmed-runtime`, `tools/wsb/run-series.ps1 -Vm`):** Paired
+  before (`vm2-20261221-094332`, `origin/master`) vs after (`vm2-20261221-094702`, branch)
+  runs on all 5 changed prototypes (`PEU_3_905EVO_93`, `MAZ_Furai_08`, `AUD_2_R15_11`,
+  `BMW_15_LMR_99`, `AUD_2_R8_06`, `-Views rear,front -Palette 0`), 5/5 spawned and captured
+  cleanly with 0 crashes; wing mounts (`905 Evo`, `R8`), exhaust mount (`Furai`), and
+  floating open-diffuser plates (`R15`, `V12 LMR`) are gone with clean rear geometry.
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
 | Fallback costs (`fallback_height`): `GAP_COST`, `HIDE_COST`, `HIDE_STEP` / `HIDE_NONE`, `MIX_COST`, `SHRINK_COST`, 0.1 x distance from prior, `FALLBACK_SCALES` | 2, 1, 0.02 / 0.005, 0.1, 0.05, 0.1, (1, 0.9, 0.8) | fitted | weights of a sum set on named cars (Delta S4, Cougar Eliminator, Evora) | #527 |
-| `LAMP_MARGIN`, `LAMP_DROP`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 10%, 15%, 0.4 m, 0.1 m | fitted | continuous 721-car distributions, no clean physical gap | #527 |
+| `LAMP_MARGIN`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 15%, 0.4 m, 0.1 m, 0.3 m | fitted | continuous 721-car distributions, no clean physical gap | #527 |
 | `rest`: `BRACKET_TILT` | 0.25 | fitted | hit by 180/445 front and 38/95 rear fallbacks; not vanilla's tilt limit | #527 |
 | Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `MIN_FIT` | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
 | Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_OFF_CENTRE`, `POCKET_ROOM`; `choose_pocket`'s most-rows rule | 3, 2 cm, 8, 0.80 / 0.32 m, 8 cm, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m; `POCKET_OFF_CENTRE` inactive on all 721 cars (retained as guard); all 51 multi-pocket rears audited (#446, sole miss `BMW_Z4GT3_10` fixed via `POCKET_EMBLEM_DROP`) | #527 |
@@ -381,7 +465,10 @@ vs `fix/plates-rear-placement-446`, 0 errors; review sheets in `out/plates-surve
 - **Roster-surveyed choices:** `POCKET_DEEP` 0.2 m (#445), `POCKET_ENDS` rear only (#408),
   `LAMP_REACH` (0.025, 0.05) m (#527, midpoint of measured 721-car gap),
   `POCKET_EMBLEM_DROP` 0.10 (#446, midpoint of measured 721-car gap), exact inside-plate
-  pocket cells (`_plate_cells`), lamp-lit pocket first.
+  pocket cells (`_plate_cells`), lamp-lit pocket first, `FEAT_WING` + `FEAT_EXHAUST` excluded
+  from fallback `face_cells` and obstruction drop `LAMP_DROP = 0.10` (`lamp | wing | exhaust`,
+  empty `5.3%..10.4%` gap; #277), `UNBACKED_DROP = 0.50` majority-backed fallback rule (empty
+  `20.0%..50.0%` rear road-car margin, `47.0%..63.6%` front gap; #277).
 - **Numeric / tooling:** `PX` 1 cm, `DEPTH_CHUNK`, `POCKET_REACH`, `POCKET_MERGE`, depth-map
   range, `half_width` 0.9 m; `plates_survey` (`NEAR` 5 cm, flags).
 
@@ -390,9 +477,14 @@ vs `fix/plates-rear-placement-446`, 0 errors; review sheets in `out/plates-surve
 1. **In-game checks:** z-fighting in recesses (3 mm proud) and plates detaching with bumpers.
 2. **Host paint tint:** plates use `GLOBAL_Chassis`, same as vanilla; odd host palettes
    assumed harmless, unchecked.
-3. **Floating fallbacks (#277):** 35 front and 21 rear plates still float (mostly open-nose
-   or rear-diffuser prototypes: ARX, R10/R15, Lola; 905 Evo rear on wing, Furai on exhaust;
-   2-Eleven rear / Pantera front trade gap for badge clearance). A protruding pad/bracket search
-   could help.
+3. **Floating fallbacks (Part of #277):** All 6 rear wing/exhaust fallback mounts (`905 Evo`,
+   `Furai`, `R8`, `R18`, `Speed 8`, `Sauber C9`) and 19 open-diffuser / open-nose race
+   prototypes (`BMW V12 LMR`, `333 SP`, `AMR Lola`, `R10`, `R15`, `FLM09`, `787B`, `Zonda R`,
+   `GT-One`, etc.) now drop their unmountable plate (`32 -> 11` rear and `44 -> 43` front
+   floating host fallbacks across 721 cars). Remaining open items: 4 prototype rears with
+   `< 50%` unbacked (`908` x2, `R390 GT1`, `CAD_6_LMP_02`), road-car rears trading gap for
+   emblem/lamp clearance (`2-Eleven`, `Zonda C12`), and curved/grille front brackets (matching
+   vanilla DSF's own front brackets up to 50% opening / 85 mm gap). Underground front fallbacks
+   on `AUD_2_R8_06` and `RAD_SR8LM_10` are tracked separately in #878.
 4. **Plate lamps (`numplate`):** stay trim; vanilla has no plate lamp light entries.
 5. **Plate sizing:** follows host (0.25..0.37 m wide) rather than a fixed 0.26 x 0.122 m.
