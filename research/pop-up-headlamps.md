@@ -325,17 +325,22 @@ existing 64-bit per-panel visibility mask in the render snapshot.
   `model = 32` without wrapping `0088CD89`. Without `dsfcars.asi`,
   `vmask == 0` stays masked out in `variant_initial_mask` and cars fall
   back cleanly to stowed pods.
-* **Lamps, AO, collision, and static renders**: `LampPlan` suppresses
+* **Lamps, AO, collision, cockpit, and static renders**: `LampPlan` suppresses
   stowed `<base>down` `HEAD` emitters so closed pods never glow or
   create duplicate lights, clusters `UP` emitters separately as `0x01`
   (`Headlights`-only), and keeps covered front `HEAD` bulbs `0x01` on
   cover-only swaps (`CHE_CamaroZ28_69`). `DamagePlan` collision/damage
-  boxes, shadow mask, bonnet camera, `ChaseCabin`, and
-  `cockpit.convert_interior` see only stowed geometry; `body_skies` AO
-  bakes stowed and raised states separately. `car_render.py` filters out
+  boxes, shadow mask, bonnet camera, and `ChaseCabin` see only stowed
+  geometry; `body_skies` AO bakes stowed and raised states separately.
+  `cockpit.convert_interior` pulls promoted LOD-1 `UP` sections into
+  kind 1 (skinned to `UP`'s `(slot, model)`, sampling main-carbin
+  `nodamage.xds`/`Lights.xds`, visibility-culled and AO-baked with
+  `DOWN` excluded) and skins outer-shell `DOWN` sections to `DOWN`'s
+  `(slot, model)` (see `research/cockpit.md`, "FM4 `0x4C53` mesh-pair
+  pop-up headlamps in cockpit view (#909)"). `car_render.py` filters out
   triangles whose `s9.byte1` belongs to a model whose type-1 records all
-  have `vmask == 0`, keeping static garage pictures and `render_compare`
-  at rest clean.
+  have `vmask == 0` across kinds 0, 1, and 2, keeping static garage
+  pictures and `render_compare` at rest clean.
 * **Runtime hook (`tools/asi/src/mod_popup_lamps.cpp`)**: hooks both
   `0087DAAF` and `0087DD36` (`call 0087A8E0`). After the original copy,
   when `[lights + 0x220] & 1` (`Headlights` bit 0) is set and the
