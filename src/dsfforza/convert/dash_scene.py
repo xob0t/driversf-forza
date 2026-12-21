@@ -25,6 +25,22 @@ PRES_W, PRES_H = 1280, 720
 # Confirmed-static (FM4 0x820323a8 via CDigitalGauge::Update 0x82369a78; FH1 0x82043938 via 0x826ae9cc):
 # CShiftLights::SetProgress receives rpm / (0.9 * redline); > 1.0 plays FLASH, <= 1.0 scrubs PROGRESS.
 SHIFT_LIGHTS_REDLINE_FRAC = 0.9
+# Confirmed-static (FM4 CDigitalGauge::Init 0x824f4e1c..0x824f4f44; FH1 0x826a63b4..0x826a64c8):
+# Forza initialises water-temp, oil-temp and oil-pressure progress bars once to
+# 0.45 + (rand() / 32767) * 0.15 on [0, 1] and never updates them or reads *_TEMP_MIN/MAX.
+SIM_BAR_MIDPOINT = 0.525
+# Confirmed-static (FM4 CDigitalGauge::CDigitalGauge 0x824ed2b8..0x824ed2e4; FH1 0x8269fb14..0x8269fb3c):
+# default odometer is Uniform(0, 2414016.0) m (0..1500 mi); expected value is 1207008.0 m.
+DEFAULT_ODOMETER_M = 1207008.0
+# Confirmed-static (FM4 unit table 0x829a36a8: unit 0x0f miles, 0x0c km; FH1 0x82ca81a0).
+MILES_PER_M = 0.0006213711066679522
+KM_PER_M = 0.001
+# Confirmed-static (EnvironmentTimeOfDay[Id=0].Temperature in fm4_gamedb.slt and fh1_gamedb.slt;
+# FM4 CDigitalGauge::CDigitalGauge 0x824ed2e8..0x824ed348; FH1 0x8269fb40..0x8269fb9c).
+DEFAULT_EXT_TEMP_F = 72.0
+# Confirmed-static (FM4 CDigitalGauge::Init 0x824f4b38..0x824f4b94; FH1 0x826a60d8..0x826a6134):
+# G-accel bars map [-2, 2] g (X) and [2, -2] g (Y) onto [0, 1]; 0 g at rest is 0.5.
+G_ACCEL_REST = 0.5
 
 P = {
     name: h24(name)
@@ -81,11 +97,19 @@ F = {
     "CONTROL_GEARED_RPM_PROGRESS_BAR": h24("CONTROL_GEARED_RPM_PROGRESS_BAR"),
     "METER_FUEL": 0x01B14E,
     "TEXT_FUEL": 0xB6EF78,
+    "FLOAT_MAX_FUEL": h24("FLOAT_MAX_FUEL"),
     "METER_SPEED": 0x2D5B95,
     "SPEED_MAX": 0x1FE357,
     "LIST_SPEED_UNIT": h24("LIST_SPEED_UNIT"),
     "LIST_TACH_UNIT": h24("LIST_TACH_UNIT"),
+    "METER_BOOST": h24("CONTROL_PROGRESS_BAR_BOOST"),
     "TEXT_BOOST": 0x4BD82F,
+    "FLOAT_MIN_BOOST": h24("FLOAT_MIN_BOOST"),
+    "FLOAT_MAX_BOOST": h24("FLOAT_MAX_BOOST"),
+    "LIST_BOOST_UNIT": h24("LIST_BOOST_UNIT"),
+    "METER_G_ACCEL_X": h24("CONTROL_PROGRESS_BAR_G_ACCEL_X"),
+    "METER_G_ACCEL_Y": h24("CONTROL_PROGRESS_BAR_G_ACCEL_Y"),
+    "TEXT_G_ACCEL": h24("TEXT_G_ACCEL"),
     "TEXT_CURRENT_LAP_TIME": 0xB74AB7,
     "TEXT_LAST_LAP_TIME": 0xDC8BD8,
     "TEXT_BEST_LAP_TIME": 0xFB9F66,
@@ -109,6 +133,7 @@ F = {
     "WATER_TEMP_MIN": 0x8A9D94,
     "WATER_TEMP_MAX": 0xDAA5A6,
     "TEXT_EXT_TEMP": 0xCD5CEA,
+    "LIST_EXTERNAL_TEMP_UNITS": h24("LIST_EXTERNAL_TEMP_UNITS"),
     "METER_TACH_MEMORY": 0x63A72E,
 }
 BEH = {
@@ -433,13 +458,72 @@ class Dash:
             self.text_override[e] = s
             self.log.append(f"{key} -> {self.ename(e)} = {s!r}")
 
+    def _apply_undriven(self, fuel: float, extra_text: dict | None) -> None:
+        # Fuel: spawn full tank (FuelLoad=1.0, TuneGasTankFillMax=1.0, #504);
+        # FM4 0x82369300..0x823693b8 / FH1 0x826ae39c..0x826ae448 scale by FLOAT_MAX_FUEL
+        # and format to 1 decimal place (FM4 0x824f5268 / FH1 0x826a671c).
+        self.progress("METER_FUEL", fuel)
+        self.text("TEXT_FUEL", f"{fuel * self.number('FLOAT_MAX_FUEL'):.1f}")
+        # Water temp, oil temp and oil pressure progress bars: Forza sets [0, 1] once in Init
+        # to Uniform(0.45, 0.60) (midpoint 0.525) and never updates them or reads *_TEMP_MIN/MAX
+        # (FM4 0x824f4e1c..0x824f4f44; FH1 0x826a63b4..0x826a64c8). Neither game binds or writes
+        # TEXT_WATER_TEMP, TEXT_OIL_TEMP or TEXT_OIL_PRESSURE, so their .fbf text stays intact.
+        self.progress("METER_WATER_TEMP", SIM_BAR_MIDPOINT)
+        self.progress("METER_OIL_TEMP", SIM_BAR_MIDPOINT)
+        self.progress("METER_OIL_PRESSURE", SIM_BAR_MIDPOINT)
+        # G-accel bars map [-2, 2] g (X) / [2, -2] g (Y) onto [0, 1]; 0 g at rest is 0.5,
+        # TEXT_G_ACCEL formats to 2 decimals (FM4 0x824f4b38..0x824f4b94, 0x824f5210).
+        self.progress("METER_G_ACCEL_X", G_ACCEL_REST)
+        self.progress("METER_G_ACCEL_Y", G_ACCEL_REST)
+        self.text("TEXT_G_ACCEL", "0.00")
+        # Boost: DSF has no intake-pressure channel; 0.0 gauge boost (NA / atmospheric) clamps
+        # onto [FLOAT_MIN_BOOST, FLOAT_MAX_BOOST], text uses 1 decimal (FM4 0x823693b8..0x82369538,
+        # 0x829a3f40; FH1 0x826ae448..0x826ae5b4).
+        lo, hi = self.number("FLOAT_MIN_BOOST"), self.number("FLOAT_MAX_BOOST")
+        if hi > lo:
+            self.progress("METER_BOOST", max(0.0, min(1.0, (0.0 - lo) / (hi - lo))))
+        self.text("TEXT_BOOST", "0.0")
+        # External temperature: EnvironmentTimeOfDay[Id=0].Temperature = 72 F in both gamedbs,
+        # converted via LIST_EXTERNAL_TEMP_UNITS (0 = F unit 0x2b, 1 = C unit 0x2d) and formatted
+        # to 1 decimal (FM4 0x824ed2e8..0x824ed348, 0x824f4ca0..0x824f4ce4, 0x824f5564;
+        # FH1 0x8269fb40..0x8269fb9c, 0x826a6250..0x826a6294).
+        ext_temp = (
+            (DEFAULT_EXT_TEMP_F - 32.0) * (5.0 / 9.0)
+            if self.number("LIST_EXTERNAL_TEMP_UNITS") == 1
+            else DEFAULT_EXT_TEMP_F
+        )
+        self.text("TEXT_EXT_TEMP", f"{ext_temp:.1f}")
+        # Odometer & tripmeter: ctor sets odometer to Uniform(0, 2414016.0) m (midpoint 1207008 m)
+        # and trip to 0.0 m; unit from LIST_SPEED_UNIT (0 = miles 0x0f, 1 = km 0x0c); formatter
+        # pads odometer to 6 integer digits + 1 decimal and trip to 3 integer digits + 1 decimal
+        # (FM4 0x824ed2b8..0x824ed2e4, 0x824f53f8..0x824f548c; FH1 0x8269fb14..0x8269fb3c,
+        # 0x826a6844..0x826a68c0).
+        odo = DEFAULT_ODOMETER_M * (KM_PER_M if self.number("LIST_SPEED_UNIT") == 1 else MILES_PER_M)
+        self.text("TEXT_ODOMETER", f"{odo:08.1f}")
+        self.text("TRIP", "000.0")
+        # TODO(fit, #506): DSF has no live clock or race-session counter in g_fDigiData
+        # (FUN_00891670). digital_dash.py blanks the race fields via BLANK_TEXT; TEXT_CLOCK
+        # keeps 12:00 until DSF's sky/time-of-day gives a derived hour.
+        defaults = {
+            "TEXT_CLOCK": "12:00",
+            "TEXT_CURRENT_LAP": "1",
+            "TEXT_MAX_LAPS": "3",
+            "PLACE": "1",
+            "PLACE_OF": "8",
+            "TEXT_CURRENT_LAP_TIME": "0:00.000",
+            "TEXT_LAST_LAP_TIME": "0:00.000",
+            "TEXT_BEST_LAP_TIME": "0:00.000",
+        }
+        defaults.update(extra_text or {})
+        for k, v in defaults.items():
+            self.text(k, v)
+
     def apply_state(
         self,
         mph=0.0,
         rpm=0.0,
         gear="N",
-        fuel=0.75,
-        water=190.0,
+        fuel=1.0,
         lights=False,
         kmh=False,
         tach_max_default=10000.0,
@@ -463,40 +547,7 @@ class Dash:
             self.progress("METER_SPEED", speed / smax)
         self.text("TEXT_GEAR", str(gear))
         self._apply_gear(gear, rpm, tmax)
-        # TODO(fit, #506): DSF has no fuel, temperature, oil, odometer, clock or boost value
-        # (g_fDigiData holds rpm, speed and gear: FUN_00891670). These placeholders stay until
-        # a derived rule replaces them; blanking them looked worse (#513).
-        self.progress("METER_FUEL", fuel)
-        self.text("TEXT_FUEL", f"{fuel * 100:.0f}")
-        lo, hi = self.number("WATER_TEMP_MIN"), self.number("WATER_TEMP_MAX")
-        if hi <= lo:
-            lo, hi = 100.0, 260.0
-        self.progress("METER_WATER_TEMP", (water - lo) / (hi - lo))
-        self.text("TEXT_WATER_TEMP", f"{water:.0f}")
-        lo, hi = self.number("OIL_TEMP_MIN"), self.number("OIL_TEMP_MAX")
-        if hi <= lo:
-            lo, hi = 100.0, 300.0
-        self.progress("METER_OIL_TEMP", (water + 10 - lo) / (hi - lo))
-        self.progress("METER_OIL_PRESSURE", 0.5)
-        defaults = {
-            "TEXT_ODOMETER": "1234",
-            "TRIP": "56.7",
-            "TEXT_CLOCK": "12:00",
-            "TEXT_CURRENT_LAP": "1",
-            "TEXT_MAX_LAPS": "3",
-            "PLACE": "1",
-            "PLACE_OF": "8",
-            "TEXT_CURRENT_LAP_TIME": "0:00.000",
-            "TEXT_LAST_LAP_TIME": "0:00.000",
-            "TEXT_BEST_LAP_TIME": "0:00.000",
-            "TEXT_OIL_PRESSURE": "50",
-            "TEXT_OIL_TEMP": "200",
-            "TEXT_EXT_TEMP": "72",
-            "TEXT_BOOST": "0.0",
-        }
-        defaults.update(extra_text or {})
-        for k, v in defaults.items():
-            self.text(k, v)
+        self._apply_undriven(fuel, extra_text)
         for c, kind in self.behaviours.items():
             if kind == "COCKPIT_LIGHT":
                 self.set_slide(c, "ON" if lights else "OFF")

@@ -1090,11 +1090,11 @@ def _shown_spans(slots: list) -> list:
     return [tuple(s) for s in spans]
 
 
-# TODO(fit, #506): 0.9 row/column display-coverage threshold for trimming digit/gear boxes is fitted.
-def _shown_box(shown, rect, full: float = 0.9) -> tuple:
+def _shown_box(shown, rect, full: float = CELL_SHOWN) -> tuple:
     """The part of `rect` (x0, x1, y0, y1, pixels of the `shown` mask) to keep on the
     display: ((x0, x1), (y0, y1)), first the rows at least `full` shown, then, in those,
-    the columns."""
+    the columns. Used only by legacy `edge_pieces()` (passing `CELL_SHOWN`); digit and
+    gear cells clip directly against the display triangles via `_emit_partitioned_quads`."""
     x0, x1 = max(0, math.floor(rect[0])), min(shown.shape[1], math.ceil(rect[1]))
     y0, y1 = max(0, math.floor(rect[2])), min(shown.shape[0], math.ceil(rect[3]))
     sub = shown[y0:y1, x0:x1]
