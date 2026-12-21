@@ -660,6 +660,9 @@ def _make_lamp_backing_fx(*, lod1: bool, translucent: bool = False) -> str:
         else ""
     )
     if translucent:
+        lm_field = "    float2 lmUV    : TEXCOORD6;"
+        lm_vs = "    o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;"
+        lm_ps = "    float2 lm = tex2D(g_samLightMap, i.lmUV).xy;"
         output_block = """
     // Forza translucent lights_gls_* (constant GlassMaxOpacity) / translucent reflector
     // (min(max(max(tex.a, GlassColor.w) + Fr_raw, 0), GlassMaxOpacity)) in sqrt-blend space:
@@ -673,13 +676,19 @@ def _make_lamp_backing_fx(*, lod1: bool, translucent: bool = False) -> str:
     return float4(clamp(outRgb, 0.0, 1024.0), a_lin);
 """
     else:
+        lm_field = "    float4 lmZw    : TEXCOORD6;"
+        lm_vs = "    o.lmZw = float4(wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw, o.pos.zw);"
+        lm_ps = "    float2 lm = tex2D(g_samLightMap, i.lmZw.xy).xy;"
         output_block = """
     float3 col = (unlit + emission) * decalA;
     col = lerp(col, s_FogColour.rgb, i.viewF.w);
     col = lerp(col, g_vec4FinalTintColour.rgb, g_vec4FinalTintColour.a);
-    // Clamp to Xbox 360 EDRAM 7e3 linear range [0, 1024] (32^2) so unclamped HDR survives
+    // Clamp RGB to Xbox 360 EDRAM 7e3 linear range [0, 1024] (32^2) so unclamped HDR survives
     // cleanly into FORZA_LensMultiply and FORZA_LampCover without NaN/Inf.
-    return float4(clamp(col, 0.0, 1024.0), 1.0);
+    // Encode inverted NDC depth (1 - z/w) into T#3.a matching vanilla GPCH 130/155/161/173
+    // (GeneralFunctions.hlsl:352) so Pass 0x51 soft particles (basicParticles.fx DecodeDepthPC)
+    // depth-test wheel smoke against the lamp surface instead of reading 1.0 (near clip plane).
+    return float4(clamp(col, 0.0, 1024.0), 1.0 - i.lmZw.z / i.lmZw.w);
 """
     return (
         _COMMON_VS_DECL
@@ -722,7 +731,7 @@ struct VS_OUT {{
     float4 nrmB    : TEXCOORD1;
     float4 viewF   : TEXCOORD2;
     float4 lightAo : TEXCOORD3;
-    float2 lmUV    : TEXCOORD6;
+{lm_field}
 {vs_out_extra}
 }};
 
@@ -735,7 +744,7 @@ VS_OUT mainVS(VS_IN i) {{
     o.nrmB = float4(wn, brk);
     o.viewF = float4(vv, fg);
     o.lightAo = float4(g_v4LightColours[(int)i.s9.z].rgb, i.pos.w * 0.000244140625);
-    o.lmUV = wp.xz * g_vLightMapOffsetScale.xy + g_vLightMapOffsetScale.zw;
+{lm_vs}
 {vs_compute_extra}
     return o;
 }}
@@ -745,7 +754,7 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float3 V = normalize(i.viewF.xyz);
     float ndv = saturate(dot(N, V));
 
-    float2 lm = tex2D(g_samLightMap, i.lmUV).xy;
+{lm_ps}
     float ambAmt = lm.x * 0.4 + 0.6;
     float dirAmt = saturate(lm.y * 2.0);
     float shadowMod = dirAmt * g_vecShadowModifier.x + ambAmt * g_vecShadowModifier.y + g_vecShadowModifier.z;

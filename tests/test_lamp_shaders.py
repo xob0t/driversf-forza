@@ -2354,6 +2354,22 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(ok for ok, _ in rows), rows)
 
+    def test_opaque_lamp_backing_encodes_ndc_depth_in_alpha(self) -> None:
+        """Issue #910: opaque FORZA_LampBacking (Pass 0x4A) must write 1 - z/w into T#3.a
+        so Pass 0x51 soft particles (basicParticles.fx DecodeDepthPC) depth-test tyre smoke
+        against the lamp instead of reading 1.0 (near clip plane) and texkilling smoke."""
+        for name in ("FORZA_LampBacking_Full", "FORZA_LampBacking_LOD1"):
+            src = ls.HLSL_SOURCES[name]
+            self.assertIn("o.lmZw = float4(", src, name)
+            self.assertIn("o.pos.zw", src, name)
+            self.assertIn("1.0 - i.lmZw.z / i.lmZw.w", src, name)
+            self.assertNotIn("return float4(clamp(col, 0.0, 1024.0), 1.0);", src, name)
+        # Translucent FORZA_LampGlass (Pass 0x50, rs_colorwriteenable = 7) keeps a_lin for INVSRCALPHA
+        for name in ("FORZA_LampGlass_Full", "FORZA_LampGlass_LOD1"):
+            src = ls.HLSL_SOURCES[name]
+            self.assertIn("return float4(clamp(outRgb, 0.0, 1024.0), a_lin);", src, name)
+            self.assertNotIn("i.lmZw", src, name)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -582,3 +582,71 @@ FH1 pop-up car) and vanilla `241` (RUF CTR YellowBird, regular `0x1D` headlamps)
 - Pressing the toggle key inside the Pause Menu (`Esc`) or inside Shift (`LShift`, verified by
   `localPlayer.inZap=true` → `false` in `Driver.log`) produced zero toggle events and zero
   misfires upon resuming driving.
+
+## 7. Frame render-pass order, `SortMode`, depth-in-alpha (`T#3.a`), and soft particles (`#910`)
+
+Confirmed-static disassembly of `Driver.exe` PC 1.04 and `media/SfxParticles.fchunk` explaining
+how DSF orders opaque geometry, transparent vehicle glass/lamps, and soft particles (tyre smoke).
+
+### Render targets and pass execution order (confirmed-static)
+
+`RenderMgr` (`[Engine + 0x14]`, `0x00698240..0x006983B0`) creates the scene render targets:
+
+- `[RenderMgr + 0x24]` (`GetRT_24` `0x00697C80`), `+0x28`, `+0x2C`, and `+0x30` all alias the
+  **same** full-resolution `A16B16G16R16F` Main Scene HDR target (`T#3`).
+- `[RenderMgr + 0x34]` (`GetRT_34` `0x00697CC0`) is a separate **quarter-resolution** (`W >> 2`,
+  `H >> 2`, `0x006982FF..0x00698302`) particle accumulation target.
+
+The view constructor (`0x006BFEF8..0x006C0688`) registers render passes by numeric pass ID, and
+`0x006C1780` packs each draw's 64-bit sort key with `pass_id` (`& 0x7F`) in bits 57–63 and
+`SortMode` (`& 3`) in bits 55–56 (MARP type 10 loaded into `[MaterialPass + 0x14]` at
+`0x00BBA419..0x00BBA435`; `0x006C1EC0`: `0` = opaque front-to-back with shader batching,
+`1` = transparent back-to-front via `0xFFFF - depth`, `2` = transparent front-to-back,
+`3` = sequential counter):
+
+| Pass ID | Target | `MODL` / queue (`0x006C2625..0x006C275D`) | Engine param block & render states | Role |
+| --- | --- | --- | --- | --- |
+| `0x4A` | `GetRT_24` (`T#3`) | Opaque (`extra & 2 == 0`, e.g. `0x5`, `SortMode = 0`) | Default (`0x01D46B38`): `rs_colorwriteenable = 0xF` (**RGBA**) | Draws opaque world & vehicles (`GLOBAL_Chassis`, `*_Lights`, `FORZA_LampBacking`, `FORZA_Decal`, `FORZA_Trim`, `FORZA_Dashboard`). Every vanilla opaque shader writes **`oC0.w = 1.0 - clipPos.z / clipPos.w`** (`GeneralFunctions.hlsl:352`) into **`T#3.a`**. |
+| `0x50` | `GetRT_30` (same `T#3`) | Transparent (`extra & 2 != 0`, e.g. `0x7`, `SortMode = 1`, priority `9`) | `[view + 0x144]` (`0x006C0631..0x006C066D`): `rs_alphablendenable = 1`, **`rs_colorwriteenable = 7` (RGB only)**, `g_zBufferTexture = T#3` | Draws transparent vehicle surfaces (`GLOBAL_Glass`, `GLOBAL_Wheel_Blur_SpokeDisc`, `FORZA_LensMultiply`, `FORZA_LensReflect`, `FORZA_LampCover`, `FORZA_LampGlass`) **before** particles while hardware-masking alpha writes so **`T#3.a` is never modified**. |
+| `0x51` | `GetRT_34` (¼-res particle RT) | Particles (`eax == 2`, priority `8`; `0x00522C60` → `0x00520F60`) | `[view + 0x148]` (`0x006C05B1..0x006C0682`): `rs_alphablendenable = 1`, `rs_srcblendalpha = ZERO`, `rs_destblendalpha = INVSRCALPHA` (`particles.a *= 1 - srcA`), **`rs_zwriteenable = 0`**, **`rs_ztestenable = 0`**, **`g_zBufferTexture = GetRT_24` (`T#3`)** (`0x00521A45` → `0x0053AC20`) | Draws tyre smoke and other soft particles with no hardware Z-test, performing all depth testing and soft fading in the pixel shader against `T#3.a`. |
+| Post | `T#6` | `PostProcessCombinerPixel.hlsl` (`C0305A02`) | `g_samAlpha = T#3`, `g_samParticles = GetRT_34` | Composites `clamp(T#3.rgb * particles.a + particles.rgb, 0, 6)`. |
+
+### Soft-particle depth test (`media/SfxParticles.fchunk`, `3A781CFF` & `AF41ACD3`, confirmed-static)
+
+`0x00521975..0x005219FD` uploads `g_v4SoftParticleParams = (0, -P_22, 1 - P_22, -P_32)` from
+the camera projection matrix `P`. Both soft-particle pixel shaders in `basicParticles.fx`
+(`3A781CFF` unlit, `AF41ACD3` lightmapped) read `T#3.a` via `g_zBufferSampler`:
+
+```hlsl
+float encoded  = tex2D(g_zBufferSampler, screenUV).w;                   // T#3.a
+float depth    = 1.0 - encoded;                                         // DecodeDepthPC (GeneralFunctions.hlsl:357)
+float sceneZ   = g_v4SoftParticleParams.w / (g_v4SoftParticleParams.y - depth);
+float distance = sceneZ - particleViewZ;
+clip(distance);                                                         // texkill if sceneZ < particleViewZ
+float soft     = saturate(distance * 4.0);
+```
+
+When an opaque Pass `0x4A` shader writes `oC0.w = 1.0 - clipPos.z / clipPos.w`, `sceneZ`
+recovers the exact linear view-space depth in metres. If an opaque Pass `0x4A` shader writes
+constant `oC0.w = 1.0`, `DecodeDepthPC` evaluates `depth = 0.0` → `sceneZ = (-P_32)/(-P_22) = nearPlane`,
+so `distance < 0` for every particle in front of it and `texkill` cuts a sharp smoke-free hole
+matching that surface's silhouette.
+
+### Root cause and verification of `#910` (confirmed-static + confirmed-runtime)
+
+Among all 16 custom `GPCH` shaders in `src/dsfforza/convert/shaders/`, `FORZA_Decal_*`,
+`FORZA_Trim_*` (opaque mode), and `FORZA_Dashboard*` already wrote `1.0 - clipPos.z / clipPos.w`
+to `oC0.w`, whereas `FORZA_LampBacking_Full` (`E9E06928`) and `FORZA_LampBacking_LOD1`
+(`E2C46C8B`) returned constant `1.0`. Because every converted Forza car routes opaque lamp
+housings/bulbs through `FORZA_LampBacking` behind its lenses/covers, `T#3.a` read `1.0` across
+every lamp pixel, `texkill`ing tyre smoke over every headlamp and taillight while vanilla
+`*_Lights` (`GPCH 130/155/161/173`) and `GLOBAL_Glass` windows stayed covered by smoke.
+
+Passing `o.pos.zw` in `TEXCOORD6` (`lmZw.zw`, zero extra interpolators) and returning
+`1.0 - i.lmZw.z / i.lmZw.w` (`FORZA_LampBacking_Full` `00BC2664`, `FORZA_LampBacking_LOD1`
+`4D999677`) fixes wheel-smoke ordering across all 723 ported cars. Verified in headless VM1
+burnout runs (`vm1-20261221-200914` before vs `vm1-20261221-201212` after, `stage=finished`,
+`crashed=False`, cars `1` `MAZ_RX7_90`, `3` `BMW_M6_13`, `4` `RUF_Yellowbird_87`, and vanilla
+`241` `RUF_CTR_YellowBird_1987`): before, dense wheel smoke vanished over both `lights_glass`
+(`MAZ_RX7_90`) and `detail_glass_red` (`BMW_M6_13`) taillights; after, smoke smoothly veils
+the taillights identically to the car body and vanilla `241`.

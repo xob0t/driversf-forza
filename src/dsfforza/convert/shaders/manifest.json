@@ -30,15 +30,15 @@
     "uid": "41a024f064000000"
   },
   "FORZA_LampBacking_Full": {
-    "bytes": 14056,
-    "fxb_sha256": "eaf8cc5a6fff804c4be1b94935d9bd86451cbeb91aed518435aac2f0a336963a",
-    "hlsl_sha256": "ee4720c3c58eb5c6650f6d201f7330c709636c3bceaa848fa1ff4f981ed2ac5e",
+    "bytes": 14088,
+    "fxb_sha256": "ff4327d85b250d20a966a7d474673c8dbb52fb84d426a4b1a03832d3c7083a56",
+    "hlsl_sha256": "2da1dcc4a025240e4662a7d20885b278536e1aa5cee3457ddd8cea181c425bf5",
     "uid": "36a024f064000000"
   },
   "FORZA_LampBacking_LOD1": {
-    "bytes": 14640,
-    "fxb_sha256": "6cacb84a4836b15771909f10abe4f5f8cda5c0579a0179b47c6d441061783709",
-    "hlsl_sha256": "a6ca85139ea0edc58aae98f9e1cad99d1c25961399f60d342f7e19a9f212bc86",
+    "bytes": 14672,
+    "fxb_sha256": "e7f4df8bf156bca6902e37d768bcfde7a754b347ae466e4258d818d4aba3f00d",
+    "hlsl_sha256": "ddd263320230bd15a665c70e72652ffdae77fd7d86239271f9cbe0d17667c07f",
     "uid": "37a024f064000000"
   },
   "FORZA_LampCover_Full": {
