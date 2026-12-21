@@ -3136,3 +3136,151 @@ def test_convert_interior_restores_replaced_displays_in_chase_cabin_only():
             log=lambda _m: None,
         )
     assert rep_no_needles["indices"] == 18
+
+
+def test_chase_culled_tiling_subsection_keeps_source_classification():
+    """Issue #802: culling a tiling chase subsection can leave only triangles inside [0, 1].
+    ChaseBinding must resolve the culled subsection via its source in chase.sections so it
+    stays tiling instead of reclassifying as textured with no flat swatch cell."""
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.convert.cockpit import visibility as vis
+    from dsfforza.formats import carbin
+
+    def _v(p, uv):
+        return carbin.Vertex(p, uv, uv, (0.0, 0.0, 1.0))
+
+    # Build a 64x64 interior atlas with non-uniform colours so submaterial classification distinguishes
+    # textured from swatch and tiling.
+    w = h = 64
+    rgba = bytearray(w * h * 4)
+    for y in range(h):
+        for x in range(w):
+            o = (y * w + x) * 4
+            rgba[o : o + 4] = bytes(((x * 4) & 0xFF, (y * 4) & 0xFF, ((x + y) * 2) & 0xFF, 255))
+    img_bytes = bytes(rgba)
+
+    def mk_sec(name, verts, subs):
+        return carbin.Section(name, (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=verts, subsections=subs)
+
+    # Subsection 1: normal textured panel planned into the head view (creates a region in interior family).
+    tf_head = (0.0, 0.4, 0.0, 0.4, 0.0, 0.4, 0.0, 0.4)
+    v_head = [_v((0.0, 0.0, 0.0), (0.0, 0.0)), _v((1.0, 0.0, 0.0), (1.0, 0.0)), _v((0.0, 1.0, 0.0), (0.0, 1.0))]
+    sub_head = carbin.SubSection("plastic", 0, 4, tf_head, [0, 1, 2])
+    sec_head = mk_sec("dash", v_head, [sub_head])
+
+    # Subsection 2: tiling subsection whose tri 0 extends outside [0, 1] (u=2.5), while tri 1 stays in [0.5, 0.9].
+    # When chase culling drops tri 0 and keeps only tri 1, a naive re-resolve would classify the culled copy
+    # as textured with no flat cell in ChaseBinding.flats and crash at flat_suv[0].
+    tf_tile = (0.5, 2.0, 0.5, 0.4, 0.5, 2.0, 0.5, 0.4)
+    v_tile = [
+        _v((0.0, 0.0, 0.0), (0.0, 0.0)),
+        _v((1.0, 0.0, 0.0), (1.0, 0.0)),
+        _v((0.0, 1.0, 0.0), (0.0, 1.0)),
+        _v((0.2, 0.0, 0.0), (0.0, 0.0)),
+        _v((0.4, 0.0, 0.0), (0.2, 0.0)),
+        _v((0.2, 0.2, 0.0), (0.0, 1.0)),
+    ]
+    sub_tile = carbin.SubSection("solid", 0, 4, tf_tile, [0, 1, 2, 3, 4, 5])
+    sec_tile = mk_sec("interior", v_tile, [sub_tile])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        car_dir = Path(tmp)
+        atlases = fm.AtlasCache(car_dir)
+        atlases._cache["interior"] = (w, h, img_bytes)
+        t_kw = {
+            "families": ("interior",),
+            "size": (128, 128),
+            "classifier": fm.classify_cockpit,
+            "atlases": atlases,
+        }
+        flat_rgba = (40, 40, 40, 255)
+        extra_base = {("flat",) + flat_rgba: flat_rgba}
+        t = dm.Texturing(car_dir, **t_kw).plan([sec_head], {0}, extra_solids=extra_base)
+        assert t.submaterial(sec_tile, sub_tile).kind == "tiling"
+
+        chase_secs = [sec_head, sec_tile]
+        flats = chase.chase_flats(t, chase_secs)
+        swatches = chase.chase_swatches(t, chase_secs)
+        assert id(sub_tile) not in flats and id(sub_tile) not in swatches
+
+        mats = ci.InteriorMaterials(
+            b"T" * 8,
+            None,
+            b"X" * 8,
+            {"paint": b"P" * 8, "glass": b"G" * 8, "trim": b"R" * 8, "chrome": b"C" * 8, "skip": None},
+            {},
+            None,
+            0,
+        )
+        inner = ci.CockpitBinding(
+            t,
+            mats,
+            (0.0, 0.0),
+            outside=lambda s: fm.is_cockpit_exterior(s.name),
+            flat_map={("interior", 0, "solid", tf_tile): flat_rgba},
+        )
+        cb = chase.ChaseBinding(inner, flats, swatches)
+
+        # Cull sec_tile to keep ONLY triangle 1 (whose UVs stay inside [0.5, 0.9] x [0.5, 0.9]).
+        [culled_sec] = vis.cull_sections([sec_tile], {(0, 0): {1}})
+        [culled_sub] = culled_sec.subsections
+        assert t._resolve(culled_sec, culled_sub).kind == "textured"  # without _source_sub it would reclassify!
+
+        raw_uv0 = np.array([[[0.0, 0.0], [0.2, 0.0], [0.0, 1.0]]], dtype=np.float64)
+        k_arr = np.array([0], dtype=np.int32)
+        exp_key = ("flat",) + flat_rgba
+        exp_uv = t.solid_uv(exp_key)
+        assert cb.material(culled_sec, culled_sub, mats.shared) == mats.textured
+        assert cb.sub_uv_batch(culled_sec, culled_sub, k_arr, raw_uv0)[1::2] == (exp_uv, (exp_key,))
+        assert cb.sub_uv_fn(culled_sec, culled_sub)(0, [(0.0, 0.0), (0.2, 0.0), (0.0, 1.0)]) == (
+            [exp_uv] * 3,
+            exp_key,
+        )
+        assert cb.triangle_uvs(culled_sec, culled_sub, 0, [(0.0, 0.0), (0.2, 0.0), (0.0, 1.0)]) == (
+            [exp_uv] * 3,
+            exp_key,
+        )
+        assert cb.atlas_triangles == 0 and cb.flat_triangles == 0
+
+
+def test_chase_ensure_culled_uses_already_decimated_sections():
+    """Issue #802: when chase.sections is already decimated, ensure_culled culls chase.sections
+    directly rather than re-decimating after culling (keeping triangles a strict subset)."""
+    from unittest import mock
+
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.formats import carbin
+
+    def _v(p):
+        return carbin.Vertex(p, (0.1, 0.1), (0.1, 0.1), (0.0, 0.0, 1.0))
+
+    v = [_v((0.0, 0.0, 0.0)), _v((1.0, 0.0, 0.0)), _v((0.0, 1.0, 0.0))]
+    sub_whole = carbin.SubSection("plastic", 0, 4, (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+    sec_whole = carbin.Section("interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=v, subsections=[sub_whole])
+    sub_dec = carbin.SubSection("plastic", 0, 4, (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0), [0, 1, 2])
+    sec_dec = carbin.Section("interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=v, subsections=[sub_dec])
+
+    c = chase.ChaseCabin(place=None, body=[], lod=1, sections=[sec_dec], _whole=[sec_whole], _lazy_cell=0.02)
+    seen_sources = []
+
+    def fake_cull(_chase, src, *, rear, **_kw):
+        seen_sources.append((src, rear))
+        return src
+
+    with (
+        mock.patch.object(chase, "_cull_variant", side_effect=fake_cull),
+        mock.patch(
+            "dsfforza.convert.cockpit.visibility.decimate_section", side_effect=AssertionError("must not re-decimate")
+        ),
+    ):
+        assert c.ensure_culled(rear=False) == [sec_dec]
+        assert c.ensure_culled(rear=True) == [sec_dec]
+    assert seen_sources == [([sec_dec], False), ([sec_dec], True)]
