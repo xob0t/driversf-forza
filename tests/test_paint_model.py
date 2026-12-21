@@ -164,13 +164,18 @@ class Albedo(unittest.TestCase):
             np.testing.assert_allclose(parts["refl"][:, 0], pm.TEXEL[1] * 3 * np.array([0.025, 0.3, 0.4]))
 
             # Undo transmission to isolate the pre-coat pigment. The two
-            # luma maxima occur on slightly different normals.
+            # luma maxima occur on slightly different normals. Pure white (255)
+            # sits right at Reinhard white; near-white (252) stays strictly
+            # below it so light finishes stay distinct (#810).
             precoat = pigment[0] / (1 - 0.9 * entry["g_fresnelbias"])
             e = pm.paint.exposure(pm.LA_REF)
             post = pm.paint.tonemap(pm.uniform_panel(precoat), e)
-            self.assertAlmostEqual(post @ pm.REC709, 1, delta=1e-6)
             self.assertLessEqual(post @ pm.REC709, 1 + 1e-12)
-            self.assertGreater(pm.paint.tonemap(pm.uniform_panel(precoat * 1.01), e) @ pm.REC709, 1)
+            if byte == 255:
+                self.assertAlmostEqual(post @ pm.REC709, 1, delta=1e-6)
+                self.assertGreater(pm.paint.tonemap(pm.uniform_panel(precoat * 1.01), e) @ pm.REC709, 1)
+            else:
+                self.assertLess(post @ pm.REC709, 1)
             np.testing.assert_allclose(hdr, pigment + parts["refl"] + parts["spec"])
 
 
