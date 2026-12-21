@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 13
+ABI_VERSION = 14
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8

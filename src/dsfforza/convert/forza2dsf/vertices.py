@@ -130,9 +130,15 @@ def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[byte
 # undersides, handled separately by damage/exposed.py).
 #
 # `body_sky` / `body_skies` bakes this sky-visibility integral on Forza's own
-# geometry via a single-sided BVH ray trace (`dsff_body_sky` in
-# tools/accel/src/body_sky.cpp), removing reliance on Forza's L=1 SH bytes
-# (`extra4`/`extra8`, inferred to carry multi-bounce PRT) and handling pools
+# geometry via a solid entry-before-exit BVH ray trace (`dsff_body_sky` in
+# tools/accel/src/body_sky.cpp; #597, #895): an upward ray is occluded iff it
+# enters a front face (`det > 1e-12`) and subsequently exits a back face
+# (`det < -1e-12`, `min_t_front < max_t_back`). Requiring solid exit after entry
+# ignores coarse inward-facing underside/inner liners poking 0.1-2 mm outside
+# curved outer skins (lone front hits with open sky beyond, or grazing backface
+# then poking liner `[B, F]`) while preserving occlusion from every real solid
+# occluder (`[F, B]`). This removes reliance on Forza's L=1 SH bytes
+# (`extra4`/`extra8`, inferred to carry multi-bounce PRT) and handles pools
 # without valid AO bytes (FM4 glass and lamp housings) uniformly.
 # `vertex_sky` stays as the per-vertex analytical fallback (Forza AO x (1 + n_y) / 2,
 # open default 1.0 matching vanilla exterior glass) for standalone callers without
@@ -302,7 +308,7 @@ def _hit_aabb_vec(lo, hi, rox, roy, roz, invx, invy, invz, idx):
 
 
 def _leaf_any_hit_small(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
-    """Broadcast Moller-Trumbore over a small ray packet and all triangles in one BVH leaf."""
+    """Broadcast single-sided Moller-Trumbore over a small ray packet and one BVH leaf."""
     import numpy as np
 
     sl = slice(start, start + count)
@@ -336,7 +342,7 @@ def _leaf_any_hit_small(active, hit, start, count, a, e1, e2, rox, roy, roz, dx,
 
 
 def _leaf_any_hit(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
-    """Single-sided Moller-Trumbore over a BVH leaf with exact C++ IEEE-754 operation order."""
+    """Single-sided Moller-Trumbore over a BVH leaf (used by calipers._hits NumPy fallback)."""
     import numpy as np
 
     if len(active) <= 64 and count > 1:
@@ -382,7 +388,7 @@ def _leaf_any_hit(active, hit, start, count, a, e1, e2, rox, roy, roz, dx, dy, d
 
 
 def _trace_packet_bvh(bvh, rox, roy, roz, dx, dy, dz):
-    """Trace a batch of upward rays against `bvh`, returning boolean hit mask."""
+    """Single-sided packet BVH traversal (matching `ray_hits_bvh(..., two_sided=False)`)."""
     import numpy as np
 
     node_lo, node_hi, node_left, node_right, node_start, node_count, a, e1, e2 = bvh
@@ -405,6 +411,166 @@ def _trace_packet_bvh(bvh, rox, roy, roz, dx, dy, dz):
         left = node_left[ni]
         if left < 0:
             _leaf_any_hit(idx, hit, node_start[ni], node_count[ni], a, e1, e2, rox, roy, roz, dx, dy, dz)
+            continue
+        right = node_right[ni]
+        rm = _hit_aabb_vec(node_lo[right], node_hi[right], rox, roy, roz, invx, invy, invz, idx)
+        if np.any(rm):
+            stack.append((right, idx[rm]))
+        lm = _hit_aabb_vec(node_lo[left], node_hi[left], rox, roy, roz, invx, invy, invz, idx)
+        if np.any(lm):
+            stack.append((left, idx[lm]))
+    return hit
+
+
+def _leaf_solid_hit_small(active, hit, min_tf, max_tb, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
+    """Broadcast two-sided Moller-Trumbore over a small ray packet and all triangles in one BVH leaf."""
+    import numpy as np
+
+    sl = slice(start, start + count)
+    r_dx, r_dy, r_dz = dx[active, None], dy[active, None], dz[active, None]
+    e1x, e1y, e1z = e1[sl, 0][None, :], e1[sl, 1][None, :], e1[sl, 2][None, :]
+    e2x, e2y, e2z = e2[sl, 0][None, :], e2[sl, 1][None, :], e2[sl, 2][None, :]
+    px, py, pz = r_dy * e2z - r_dz * e2y, r_dz * e2x - r_dx * e2z, r_dx * e2y - r_dy * e2x
+    det = (e1x * px + e1y * py) + e1z * pz
+    ri, ti = np.nonzero(np.abs(det) > _BODY_SKY_DET_MIN)
+    if not len(ri):
+        return
+    det_h = det[ri, ti]
+    inv_det = 1.0 / det_h
+    sub, t_abs = active[ri], start + ti
+    tvx, tvy, tvz = rox[sub] - a[t_abs, 0], roy[sub] - a[t_abs, 1], roz[sub] - a[t_abs, 2]
+    u = ((tvx * px[ri, ti] + tvy * py[ri, ti]) + tvz * pz[ri, ti]) * inv_det
+    m2 = (u >= 0.0) & (u <= 1.0)
+    if not np.any(m2):
+        return
+    sub, t_abs, tvx, tvy, tvz, inv_det, u, det_h = (
+        sub[m2],
+        t_abs[m2],
+        tvx[m2],
+        tvy[m2],
+        tvz[m2],
+        inv_det[m2],
+        u[m2],
+        det_h[m2],
+    )
+    qx = tvy * e1[t_abs, 2] - tvz * e1[t_abs, 1]
+    qy = tvz * e1[t_abs, 0] - tvx * e1[t_abs, 2]
+    qz = tvx * e1[t_abs, 1] - tvy * e1[t_abs, 0]
+    v = ((dx[sub] * qx + dy[sub] * qy) + dz[sub] * qz) * inv_det
+    m3 = (v >= 0.0) & (u + v <= 1.0)
+    if not np.any(m3):
+        return
+    sub, t_abs, qx, qy, qz, inv_det, det_h = sub[m3], t_abs[m3], qx[m3], qy[m3], qz[m3], inv_det[m3], det_h[m3]
+    dist = ((e2[t_abs, 0] * qx + e2[t_abs, 1] * qy) + e2[t_abs, 2] * qz) * inv_det
+    m4 = dist >= _BODY_SKY_T_MIN
+    if not np.any(m4):
+        return
+    sub, dist, det_h = sub[m4], dist[m4], det_h[m4]
+    is_f = det_h > 0.0
+    if np.any(is_f):
+        np.minimum.at(min_tf, sub[is_f], dist[is_f])
+    if np.any(~is_f):
+        np.maximum.at(max_tb, sub[~is_f], dist[~is_f])
+    hit[sub] = min_tf[sub] < max_tb[sub]
+
+
+def _leaf_solid_hit(active, hit, min_tf, max_tb, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz) -> None:
+    """Solid entry-before-exit Moller-Trumbore over a BVH leaf with exact C++ IEEE-754 order."""
+    import numpy as np
+
+    if len(active) <= 64 and count > 1:
+        _leaf_solid_hit_small(active, hit, min_tf, max_tb, start, count, a, e1, e2, rox, roy, roz, dx, dy, dz)
+        return
+
+    for ti in range(start, start + count):
+        ax, ay, az = float(a[ti, 0]), float(a[ti, 1]), float(a[ti, 2])
+        e1x, e1y, e1z = float(e1[ti, 0]), float(e1[ti, 1]), float(e1[ti, 2])
+        e2x, e2y, e2z = float(e2[ti, 0]), float(e2[ti, 1]), float(e2[ti, 2])
+        px = dy[active] * e2z - dz[active] * e2y
+        py = dz[active] * e2x - dx[active] * e2z
+        pz = dx[active] * e2y - dy[active] * e2x
+        det = (e1x * px + e1y * py) + e1z * pz
+        m = np.abs(det) > _BODY_SKY_DET_MIN
+        if not np.any(m):
+            continue
+        sub = active[m]
+        det_h = det[m]
+        inv_det = 1.0 / det_h
+        tvx = rox[sub] - ax
+        tvy = roy[sub] - ay
+        tvz = roz[sub] - az
+        u = ((tvx * px[m] + tvy * py[m]) + tvz * pz[m]) * inv_det
+        m2 = (u >= 0.0) & (u <= 1.0)
+        if not np.any(m2):
+            continue
+        sub, tvx, tvy, tvz, inv_det, u, det_h = (
+            sub[m2],
+            tvx[m2],
+            tvy[m2],
+            tvz[m2],
+            inv_det[m2],
+            u[m2],
+            det_h[m2],
+        )
+        qx = tvy * e1z - tvz * e1y
+        qy = tvz * e1x - tvx * e1z
+        qz = tvx * e1y - tvy * e1x
+        v = ((dx[sub] * qx + dy[sub] * qy) + dz[sub] * qz) * inv_det
+        m3 = (v >= 0.0) & (u + v <= 1.0)
+        if not np.any(m3):
+            continue
+        sub, qx, qy, qz, inv_det, det_h = sub[m3], qx[m3], qy[m3], qz[m3], inv_det[m3], det_h[m3]
+        dist = ((e2x * qx + e2y * qy) + e2z * qz) * inv_det
+        m4 = dist >= _BODY_SKY_T_MIN
+        if not np.any(m4):
+            continue
+        sub, dist, det_h = sub[m4], dist[m4], det_h[m4]
+        is_f = det_h > 0.0
+        if np.any(is_f):
+            sub_f = sub[is_f]
+            min_tf[sub_f] = np.minimum(min_tf[sub_f], dist[is_f])
+        if np.any(~is_f):
+            sub_b = sub[~is_f]
+            max_tb[sub_b] = np.maximum(max_tb[sub_b], dist[~is_f])
+        newly_hit = min_tf[sub] < max_tb[sub]
+        if np.any(newly_hit):
+            hit[sub[newly_hit]] = True
+            active = active[~hit[active]]
+            if not len(active):
+                return
+
+
+def _trace_packet_bvh_solid(bvh, rox, roy, roz, dx, dy, dz, *, any_two_sided: bool = False):
+    """Trace upward rays against `bvh`, returning boolean hit mask (solid `min_tf < max_tb`,
+    or any two-sided hit when `any_two_sided=True`)."""
+    import numpy as np
+
+    node_lo, node_hi, node_left, node_right, node_start, node_count, a, e1, e2 = bvh
+    invx = np.where(np.abs(dx) > 1e-18, 1.0 / np.where(np.abs(dx) > 1e-18, dx, 1.0), np.where(dx < 0.0, -1e18, 1e18))
+    invy = np.where(np.abs(dy) > 1e-18, 1.0 / np.where(np.abs(dy) > 1e-18, dy, 1.0), np.where(dy < 0.0, -1e18, 1e18))
+    invz = np.where(np.abs(dz) > 1e-18, 1.0 / np.where(np.abs(dz) > 1e-18, dz, 1.0), np.where(dz < 0.0, -1e18, 1e18))
+    n_rays = len(dx)
+    hit = np.zeros(n_rays, dtype=bool)
+    min_tf = np.full(n_rays, np.inf, dtype=np.float64)
+    max_tb = np.full(n_rays, -1.0, dtype=np.float64)
+    all_idx = np.arange(n_rays, dtype=np.int32)
+    root_m = _hit_aabb_vec(node_lo[0], node_hi[0], rox, roy, roz, invx, invy, invz, all_idx)
+    root_idx = all_idx[root_m]
+    if not len(root_idx):
+        return hit
+    stack = [(0, root_idx)]
+    while stack:
+        ni, idx = stack.pop()
+        idx = idx[~hit[idx]]
+        if not len(idx):
+            continue
+        left = node_left[ni]
+        if left < 0:
+            _leaf_solid_hit(
+                idx, hit, min_tf, max_tb, node_start[ni], node_count[ni], a, e1, e2, rox, roy, roz, dx, dy, dz
+            )
+            if any_two_sided:
+                hit[idx] |= np.isfinite(min_tf[idx]) | (max_tb[idx] >= 0.0)
             continue
         right = node_right[ni]
         rm = _hit_aabb_vec(node_lo[right], node_hi[right], rox, roy, roz, invx, invy, invz, idx)
@@ -472,17 +638,18 @@ def _body_sky_py(pts, nrm, tris, hemi, eps: float):
         dx = (hu[up_r] * tx[up_v] + hv[up_r] * btx[up_v]) + hw[up_r] * nx[up_v]
         dy = dy_all[up_v, up_r]
         dz = (hu[up_r] * tz[up_v] + hv[up_r] * btz[up_v]) + hw[up_r] * nz[up_v]
-        hit = _trace_packet_bvh(bvh, ox[up_v], oy[up_v], oz[up_v], dx, dy, dz)
+        hit = _trace_packet_bvh_solid(bvh, ox[up_v], oy[up_v], oz[up_v], dx, dy, dz)
         out[ok_idx] = np.bincount(up_v[~hit], minlength=len(ok_idx)) * inv_rays
     return out
 
 
 def body_sky(points, normals, triangles, *, rays: int = BODY_SKY_RAYS, eps: float = BODY_SKY_EPS) -> list[float]:
-    """Single-sided cosine-weighted sky visibility for body/cockpit vertices (#597).
+    """Solid entry-before-exit cosine-weighted sky visibility for body/cockpit vertices (#597, #895).
 
     Each vertex casts `rays` cosine-weighted hemisphere directions from `p + eps * unit(n)`.
     Rays pointing below the horizon (d_y <= 0) hit the ground plane (0); rays above the
-    horizon score 1 iff they clear every front-facing triangle in `triangles`.
+    horizon are occluded iff they enter a front-facing triangle (`det > 1e-12`) and later
+    exit a back-facing triangle (`det < -1e-12`, `min_t_front < max_t_back`).
     """
     import numpy as np
 
@@ -703,47 +870,63 @@ def body_skies_multi(groups, *, occluders, occluder_lod: int | None = None) -> l
     return [r if r is not None else {} for r in results]
 
 
+def _vertices_touching_extra(p_pos, n_pos, hemi, extra_tri, extra_bvh):
+    """Return local indices into `(p_pos, n_pos)` whose upward rays hit any triangle of
+    `extra_tri` (front or back). Under entry-before-exit occlusion, a ray whose hit set on
+    `extra_tri` is empty is guaranteed unchanged when `extra_tri` is unioned with `base_tri`."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    finite = np.all(np.isfinite(p_pos), axis=1) & np.all(np.isfinite(n_pos), axis=1)
+    ok_idx = np.flatnonzero(finite)
+    if not len(ok_idx):
+        return np.empty(0, dtype=np.int64)
+    p_ok, n_ok = p_pos[ok_idx], n_pos[ok_idx]
+    nl = np.sqrt((n_ok[:, 0] * n_ok[:, 0] + n_ok[:, 1] * n_ok[:, 1]) + n_ok[:, 2] * n_ok[:, 2])
+    pos_nl = nl > 0.0
+    if not np.any(pos_nl):
+        return np.empty(0, dtype=np.int64)
+    ok_idx, p_ok, n_ok, nl = ok_idx[pos_nl], p_ok[pos_nl], n_ok[pos_nl], nl[pos_nl]
+    nx, ny, nz, tx, ty, tz, btx, bty, btz = _tangent_basis(n_ok, nl)
+    hu, hv, hw = hemi[:, 0], hemi[:, 1], hemi[:, 2]
+    dy_all = (hu[None, :] * ty[:, None] + hv[None, :] * bty[:, None]) + hw[None, :] * ny[:, None]
+    up_v, up_r = np.nonzero(dy_all > 0.0)
+    if not len(up_v):
+        return np.empty(0, dtype=np.int64)
+    ox = p_ok[:, 0] + nx * BODY_SKY_EPS
+    oy = p_ok[:, 1] + ny * BODY_SKY_EPS
+    oz = p_ok[:, 2] + nz * BODY_SKY_EPS
+    dx = (hu[up_r] * tx[up_v] + hv[up_r] * btx[up_v]) + hw[up_r] * nx[up_v]
+    dy = dy_all[up_v, up_r]
+    dz = (hu[up_r] * tz[up_v] + hv[up_r] * btz[up_v]) + hw[up_r] * nz[up_v]
+    if extra_bvh is not None:
+        origins = np.ascontiguousarray(np.column_stack((ox[up_v], oy[up_v], oz[up_v])), dtype=np.float64)
+        dirs = np.ascontiguousarray(np.column_stack((dx, dy, dz)), dtype=np.float64)
+        near = float(np.nextafter(_BODY_SKY_T_MIN, 0.0))
+        hits = _accel.ray_hits_bvh(extra_bvh, origins, dirs, t_min=near, two_sided=True)
+        if hits is not None:
+            return ok_idx[np.unique(up_v[hits])]
+    valid_tri = extra_tri[np.all(np.isfinite(extra_tri), axis=(1, 2))]
+    if not len(valid_tri):
+        return np.empty(0, dtype=np.int64)
+    bvh_py = _build_sky_bvh(valid_tri)
+    hits = _trace_packet_bvh_solid(bvh_py, ox[up_v], oy[up_v], oz[up_v], dx, dy, dz, any_two_sided=True)
+    return ok_idx[np.unique(up_v[hits])]
+
+
 def _refine_affected_sky(
     u_pts,
     u_nrm,
     u_base,
     affected,
     hemi,
-    extra_bvh,
     base_secs,
     extra_tri,
     occluder_lod: int | None,
 ) -> None:
     import numpy as np
 
-    from dsfforza import _accel
-
-    base_occ_sig = _sky_section_sig(base_secs, (int(occluder_lod),) if occluder_lod is not None else None)
-    base_bvh = _cached_sky_bvh(base_secs, occluder_lod, base_occ_sig)
-    if base_bvh is not None and extra_bvh is not None and len(affected) <= 8192:
-        # Exact ray-by-ray union using the already-cached base BVH + tiny extra BVH
-        # (avoids rebuilding an ~85k-triangle BVH for a few hundred affected vertices).
-        aff_pts = np.ascontiguousarray(u_pts[affected], dtype=np.float64)
-        aff_nrm = np.ascontiguousarray(u_nrm[affected], dtype=np.float64)
-        open_cnt = np.zeros(len(affected), dtype=np.int32)
-        ok_all = True
-        for r in range(len(hemi)):
-            ray = np.ascontiguousarray(hemi[r : r + 1], dtype=np.float64)
-            ce = _accel.body_sky_bvh_query(extra_bvh, aff_pts, aff_nrm, ray, BODY_SKY_EPS)
-            if ce is None:
-                ok_all = False
-                break
-            sub_v = np.flatnonzero(ce > 0.0)
-            if not len(sub_v):
-                continue
-            cb = _accel.body_sky_bvh_query(base_bvh, aff_pts[sub_v], aff_nrm[sub_v], ray, BODY_SKY_EPS)
-            if cb is None:
-                ok_all = False
-                break
-            open_cnt[sub_v] += (cb > 0.0).astype(np.int32)
-        if ok_all:
-            u_base[affected] = open_cnt.astype(np.float64) * (1.0 / float(len(hemi)))
-            return
     base_tri = body_occluder_triangles(base_secs, occluder_lod)
     full_tri = np.concatenate((base_tri, extra_tri)) if len(base_tri) else extra_tri
     u_base[affected] = _run_body_sky(u_pts[affected], u_nrm[affected], full_tri, hemi)
@@ -818,19 +1001,10 @@ def body_skies_refine(
         n_pos = np.ascontiguousarray(u_nrm[pos_idx], dtype=np.float64)
         extra_bvh = _accel.body_sky_bvh_create(extra_tri) if _accel.load() is not None else None
         try:
-            vis_extra = (
-                _accel.body_sky_bvh_query(extra_bvh, p_pos, n_pos, hemi, BODY_SKY_EPS)
-                if extra_bvh is not None
-                else None
-            )
-            if vis_extra is None:
-                vis_extra = _run_body_sky(p_pos, n_pos, extra_tri, hemi)
-            vis_empty = _run_body_sky(p_pos, n_pos, np.empty((0, 3, 3), dtype=np.float64), hemi)
-            affected = pos_idx[np.flatnonzero(vis_extra != vis_empty)]
+            touch = _vertices_touching_extra(p_pos, n_pos, hemi, extra_tri, extra_bvh)
+            affected = pos_idx[touch]
             if len(affected):
-                _refine_affected_sky(
-                    u_pts, u_nrm, u_base, affected, hemi, extra_bvh, base_secs, extra_tri, occluder_lod
-                )
+                _refine_affected_sky(u_pts, u_nrm, u_base, affected, hemi, base_secs, extra_tri, occluder_lod)
         finally:
             if extra_bvh is not None:
                 extra_bvh.close()

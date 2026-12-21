@@ -1158,14 +1158,95 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
   quantum `~5 m / 65535 ~= 7.6e-5 m`, sitting in the self-intersection plateau `[5e-5, 2e-4]`
   across all 5 test cars without skipping real panels separated by 1–2 mm; RMSE `0.025` vs 256
   rays). Vertices are deduplicated on exact `(pos, nrm)` (no rounding). Rays with `d_y <= 0`
-  return 0 immediately; upward rays score 1 iff they clear all front-facing triangles
-  (`det > 1e-12`). Works identically in Forza space (`Placement` is a proper 180° rotation about
-  `+y`). Interior, shell, and chase-cabin variants all trace against the complete uncropped car
+  return 0 immediately; upward rays are occluded iff they enter a front-facing triangle
+  (`det > 1e-12`) and subsequently exit a back-facing triangle (`det < -1e-12`) with
+  `min_t_front < max_t_back` (both `>= 1e-6`; updated from single-sided `front_any` in #895, see
+  below). Works identically in Forza space (`Placement` is a proper 180° rotation about `+y`).
+  Interior, shell, and chase-cabin variants all trace against the complete uncropped car
   (`car.body` minus `LOD1_CABIN`/wheels plus uncropped static cockpit before head-camera culling
   or decimation) so camera culling never alters sky visibility. Standalone `vertex_sky` fallback
   (e.g. `forza_render.py`) uses `SKY_FLOOR = 0.0`, `SKY_RANGE = 1.0`, `DEFAULT_AO = 1.0`, and
   `car_render._sky_occlusion` undoes `(1 + n_y) / 2` consistently across vanilla, ported, and
   Forza reference scenes.
+- **Solid entry-before-exit occlusion (#895, confirmed-static):** Under single-sided `front_any`
+  (`det > 1e-12`), coarsely triangulated inward-facing underside/inner liners (`black`, `body`,
+  `interior`, `frame`, `undercarriage`) whose flat chords bulge `0.1–2 mm` outside a finely
+  triangulated curved outer skin are invisible from outside (backface-culled) yet block upward
+  rays from the outer skin with lone front hits `[F]` (or grazing outer-skin backface + poking
+  liner `[B, F]`) and open sky beyond — baking `s0.w = 0.000` (pitch-black blotches on light
+  paints, e.g. four hood blotches on `FER_355Berlinetta_94` where `hooda/black` bulges `0.54–0.88 mm`
+  above `hooda/body`, and nose emblem halos on `BMW_M6_13` / `BMW_M5_95` where `emblem`/`chrome`
+  `B` sits ahead of inverted `badge` `F`). Requiring solid entry before exit
+  (`min_t_front < max_t_back`, zero parameters) rejects lone `[F]`, lone `[B]`, and separated
+  `[B, F]` while preserving every real solid occluder (`[F, B]`), even behind a poking liner
+  (`[F_liner, F_solid, B_solid]`).
+  - **19 vanilla/Forza matched pairs (59,768 paint verts within 3.5 cm and `dot(n) >= 0.96`) + 8
+    matched cockpits (203,706 verts within 5 cm and `dot(n) >= 0.90`), RMSE / MAE / Bias vs
+    vanilla `s0.w`:**
+
+| Region | `front_any` (#597) | `back_any` | `front_and_back` | **`ordered_fb` (`min_tf < max_tb`, #895)** | `last_is_back` | `front_le_back` | `two_sided` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| All paint (59,768) | 0.136 / 0.079 / -0.002 | 0.164 / 0.090 / -0.025 | 0.136 / 0.079 / -0.002 | **0.136 / 0.079 / -0.002** | 0.164 / 0.090 / -0.025 | 0.136 / 0.079 / -0.000 | 0.164 / 0.090 / -0.025 |
+| Open paint (38,345) | 0.092 / 0.056 / -0.040 | 0.131 / 0.067 / -0.052 | 0.092 / 0.056 / -0.040 | **0.092 / 0.056 / -0.040** | 0.131 / 0.067 / -0.052 | 0.091 / 0.055 / -0.039 | 0.131 / 0.067 / -0.052 |
+| Occluded paint (9,066) | 0.269 / 0.182 / +0.127 | 0.266 / 0.180 / +0.061 | 0.269 / 0.182 / +0.127 | **0.269 / 0.182 / +0.127** | 0.266 / 0.180 / +0.062 | 0.271 / 0.185 / +0.135 | 0.266 / 0.180 / +0.061 |
+| Roofs/hoods (`n_y>0.7`, 15,254) | 0.196 / 0.105 / +0.023 | 0.225 / 0.118 / -0.015 | 0.196 / 0.105 / +0.023 | **0.196 / 0.105 / +0.023** | 0.225 / 0.118 / -0.014 | 0.197 / 0.106 / +0.027 | 0.225 / 0.118 / -0.015 |
+| Sides (`\|n_y\|<=0.3`, 21,950) | 0.101 / 0.067 / -0.009 | 0.122 / 0.076 / -0.025 | 0.100 / 0.067 / -0.009 | **0.100 / 0.067 / -0.009** | 0.122 / 0.076 / -0.024 | 0.100 / 0.067 / -0.008 | 0.123 / 0.076 / -0.025 |
+| Sills (`-0.7..-0.3`, 6,135) | 0.082 / 0.061 / -0.023 | 0.101 / 0.071 / -0.037 | 0.082 / 0.061 / -0.023 | **0.082 / 0.061 / -0.023** | 0.101 / 0.071 / -0.037 | 0.082 / 0.061 / -0.023 | 0.101 / 0.071 / -0.037 |
+| Undersides (`n_y<-0.7`, 4,249) | 0.063 / 0.042 / -0.024 | 0.067 / 0.045 / -0.029 | 0.063 / 0.042 / -0.024 | **0.063 / 0.042 / -0.024** | 0.067 / 0.045 / -0.028 | 0.063 / 0.042 / -0.024 | 0.067 / 0.045 / -0.029 |
+| Cockpits (8 pairs, 203,706) | 0.230 / 0.144 / -0.088 | 0.377 / 0.246 / -0.217 | 0.230 / 0.143 / -0.087 | **0.229 / 0.143 / -0.084** | 0.374 / 0.242 / -0.208 | 0.257 / 0.178 / +0.009 | 0.377 / 0.246 / -0.218 |
+
+  - **721-car cached roster survey (`out/cache/{fh1,fm4}`, LOD 1 deduplicated vertices):**
+    - `back_any` and `last_is_back` darken `319,729` and `319,428` paint vertices across all 721/721
+      cars (grazing self-backfaces and floating decals); `front_le_back` leaks sky on `1,282` wing,
+      `496` mirror, `52,049` underside, and `97,212` other vertices (and degrades cockpit RMSE
+      `0.230 -> 0.257`).
+    - `ordered_fb` (`min_t_front < max_t_back`) has **0** darkened paint vertices across all 721
+      cars and fixes **496 severe top/hood blotches on 80 cars** (`diff >= 0.40, cur <= 0.15`;
+      `+114` verts / `+12` cars over unordered `front_and_back`'s `382 / 68`), **1,576 moderate top
+      blotches on 194 cars** (`diff >= 0.20`), **300 severe side blotches on 69 cars** (`diff >=
+      0.25, cur <= 0.15`; `+136` verts / `+20` cars over `front_and_back`'s `164 / 49`), and
+      **922 moderate side blotches on 155 cars** (`diff >= 0.15`). Total: `115` cars with severe
+      paint blotches fixed (`246` moderate, `631` any paint vertex changed). Top fixes include
+      `BMW_M6_13` (`61` sev top, `3` sev side), `NIS_TopSecretSilvia_00` (`26` top, `23` side),
+      `AUD_14_R10_10` / `AUD_2_R10_08` (`6` top, `40` side), `HON_IntegraMugen_02` (`44` top),
+      `MAS_GranSport_06` (`12` top, `22` side), `MOS_MT900S_10` (`30` top), `BMW_M5_95` (`28` top),
+      `FER_GTO_84` (`24` top, `4` side), `LAN_Stratos_74` (`8` top), `FER_355Berlinetta_94` (`6`
+      top; side channel shadow on `FER_355Berlinetta_94` is the real 90 mm door air-intake overhang,
+      not a poke-through). Separated `[B, F]` fixes missed by unordered `front_and_back` include
+      `LAN_Delta_92` (`223` rays grazing `hooda/body` before poking `hooda/black`), `BMW_M6_13`
+      (`581` rays `emblem`/`chrome` before `badge`), `BMW_M5_95` (`466` rays), `FER_GTO_84` (`238`
+      rays), `LAN_Stratos_74` (`41` rays), `sal_s281_06` (`409` rays), and `AUD_14_R10_10` (`562`
+      rays).
+    - Non-paint exterior impact (`diff >= 0.25`) is tiny and also poke-through fixes: `1` car (`4`
+      verts) on wings (`POR_959_87` `winga/black` poking `winga/rubber_trim`), `3` cars (`4` verts)
+      on mirrors, `6` cars (`9` verts) on grilles. Across a 30-car cockpit sample (including
+      `TOY_MR2SC_89` T-top and `LR_RangeRover_12` panoramic roof), median `0.01%` of vertices shift
+      by `>= 0.25` (mean delta `+0.0002`, max `0.37%`).
+    - Native ABI 14 (`dsff_body_sky`, SSE2 conservative `LeafQuad` pre-filter + per-ray
+      `(last_front, last_back)` cache) matches pure-NumPy `_body_sky_py` bit-for-bit across all
+      `126,067` deduplicated LOD-1 vertices (`4.03M` rays) of `FER_355Berlinetta_94`, `BMW_M6_13`,
+      `FER_GTO_84`, `NIS_TopSecretSilvia_00`, `FOR_Fiesta_09`, and `NIS_370Z_10` (`0` diffs,
+      `0.206–0.302 s` 1-thread / `0.066–0.102 s` 4-thread). `body_skies_refine` detects affected
+      vertices via two-sided `extra_tri` ray hits (`ray_hits_bvh(..., two_sided=True)`) and
+      re-traces against `base U extra` so cross-set `[F_base, B_extra]` pairs match full union
+      bit-for-bit. `dsff_ray_hits_bvh` and single-sided `_trace_packet_bvh` remain unchanged for
+      `calipers.py` and `visibility.py`.
+    - **Paired 5-car build, `render_compare diff`, and VM 2 verification (confirmed-runtime):**
+      Built `FER_355Berlinetta_94` (ID 1), `BMW_M6_13` (ID 2), `FER_GTO_84` (ID 3),
+      `LAN_Stratos_74` (ID 4), and control `NIS_370Z_10` (ID 5) before (`a604db17`, `out/before`,
+      5/5 lint ok) vs after (`out/after`, 5/5 lint ok). Vertex audit confirms 100% identical XYZ
+      and zero darkened vertices (`-0` across all 5 cars x ext/full/int): exterior brightened
+      vertices `321` (`max +1.000`) on `FER_355Berlinetta_94`, `499` (`+0.938`) on `BMW_M6_13`,
+      `224` (`+0.750`) on `FER_GTO_84`, `208` (`+0.844`) on `LAN_Stratos_74`, and `177` (`+0.375`)
+      on `NIS_370Z_10`. `render_compare diff` (`out/rc/body-sky-895`) reported `5 changed (1 drawn
+      differently, 4 alike), 0 unchanged`: `BMW_M6_13` `0.899 -> 0.899` (`badges front day 46%;
+      badges front day_lit 32%`, the nose roundel halo), `FER_355Berlinetta_94` `0.113 -> 0.113`,
+      `FER_GTO_84` `0.27 -> 0.27`, `LAN_Stratos_74` `0 -> 0`, and control `NIS_370Z_10`
+      `2.254 -> 2.254` (alike in every view/region). Paired headless VM 2 probe
+      (`vm2-20261221-151224` before vs `vm2-20261221-151453` after; `-ProbeIds 1,2 -Palette 3
+      -Views fq,nose,left,right`, both `stage=finished crashed=False`) confirmed all four charcoal
+      hood blotches on white `FER_355Berlinetta_94` and the nose roundel halo on silver `BMW_M6_13`
+      are eliminated in game, with clean sides and interiors on both cars.
 - **CPU cost:** Native `dsff_body_sky` (ABI 8, binned-SAH compact BVH) takes `0.27–0.36 s` per
   car for all four body LODs (`1, 3, 4, 5`) combined (`NIS_370Z_10` `0.271 s` body, `1.235 s`
   full uncropped cockpit against body+cockpit). Pure-NumPy packet-BVH fallback (`_body_sky_py`,
@@ -1320,7 +1401,7 @@ limit), **tooling** (surveys/checks only).
 | `axle_fits`: wheel scaling to `Data_Car` tyre | clamped `0.6..1.6` width, `0.77..1.3` radial | unclamped | Forza draws its wheel at exact `Data_Car` size. Roster radial `0.865..1.202` (never clamped), axial `0.637..1.654` (clamped only on rear of `AST_007_AMRLola_09`, `AST_6_AMRLola_11`, `AUD_2_R15TDI_09`: +12.2 / +12.2 / +10.8 mm wider, hubs 6.1 / 6.1 / 5.4 mm inboard; outer wall unchanged) |
 | `car.arch_fit` track/ride-height source selection (#526) | `wheel_fit.VANILLA_BAND` (vanilla 5th–95th percentiles) | coherent per-source pose, coverage first then strict lexicographic containment violation (`gap`, `lateral`) and arch alignment (`\|lateral\| + \|dy\|`), zero tie tolerance | Pure tyre-to-own-arch geometry on Forza's body; 721-car roster (192 disagreeing): 134/192 pick gamedb, 85 cars change vs master (83 MAXData -> gamedb, 2 gamedb -> MAXData), 6 listed misses ("Track and ride height per car") |
 | Wheel sky (#525) | open 0.64, side share 0.5 | open 0.5, body visibility integrated per ray | Cosine sky and the port's own arches at every hub sharing the part ("Wheel sky term") |
-| Body sky (#597) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | single-sided BVH ray-traced sky visibility `body_sky` (32 cosine rays, `d_y > 0`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, and 8 matched cockpits ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
+| Body sky (#597, #895) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | solid entry-before-exit BVH ray-traced sky visibility `body_sky` (32 cosine rays, `d_y > 0`, `min_t_front < max_t_back`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, 8 matched cockpits, and 721-car roster survey ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
 | Blur disc texels (#560, #407) | Forza's `wheel2.xds` over a grey backdrop 60, x rim PaintScale; UV0 Forza's planar picture map (`blur_picture_map`) | red the converted rim's rotational mean (rims off the atlas at their GLOBAL_Tyre swatch), tint its chroma; UV0 the vanilla disc map | `forza-lamps-blur-re.md` 2.4 and the decoded GPCH 120 ("Speed blur") |
 | Blur disc sky (#407) | `WHEEL_BLUR_SKY` 0.9 (vanilla discs' 0.9..1.0, a 370Z shot) | the rim's sky weighted by its drawn luminance, least squares on the dish's rings (`wheel_blur_skies`) | the light function is affine in the sky (GPCH 120/124, "What the engine does with `s0.w`"); roster lit ratio 2.57 -> 0.997 ("Speed blur") |
 | Blur disc texel green & params (#700) | `WHEEL_BLUR_GLOSS` 0.44 x red; cloned vanilla `SpokeDisc` params unchanged | per-ring linear `tex.g(r)` + cloned MACO's `g_hSpecularPower`, `g_hReflectionAmount`, `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias` (`wheel_blur_gloss`) | GPCH 120 shader + `Driver.exe` `0xbc017e` -> `0xbc3b2c` sRGB decode + rim's own drawn `GlossMaterial` / `Chassis` / `GLOBAL_Tyre` terms ("Speed blur") |
