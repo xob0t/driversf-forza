@@ -13,6 +13,7 @@ from dsfforza.convert.cockpit.geometry import (
     STEERING_MARKER_ROLE,
     CockpitFit,
     PopupPanel,
+    PopupSwapPanels,
     Wheel,
     _add,
     _dot,
@@ -360,6 +361,39 @@ def popup_panels(upvh_data: bytes) -> tuple[PopupPanel, ...]:
     return tuple(out)
 
 
+def popup_swap_panels(upvh_data: bytes) -> PopupSwapPanels | None:
+    """Read paired DOWN (vmask != 0) and UP (vmask == 0) POPUP_SWAP (0x4C53) records
+    from the full entry's UPVH.
+
+    Confirmed-static (Driver.exe 1.04 0x008A456B / 0x008A3D6E -> 0x008A21FF -> 0x008A64F0
+    -> 0x008A5220/0x008AA570 and 0x008A8A50/0x008A8180): the 64-bit visibility mask test
+    (`1ULL << record.model`, including model == 32 in edx) zeroes `g_PanelTransforms[slot]`
+    via 0x0049A440 for hidden panels and uploads that exact 32-panel table to kind-1
+    (`mask 0x40`) draws, so mod_popup_lamps swaps kind-1 DOWN/UP geometry live.
+    """
+    from dsfforza.formats import panel_animation, upvh
+
+    h = upvh.parse(upvh_data)
+    if not h.counts["anim_descriptors"]:
+        return None
+    anim = panel_animation.read(upvh_data)
+    down = up = None
+    for r in h.records:
+        if r.type != 1 or r.slot <= 0 or r.model < 0:
+            continue
+        bound = anim.bindings.get(r.index, ())
+        if not any(anim.tracks[i].kind == panel_animation.POPUP_SWAP for i in bound):
+            continue
+        vmask = struct.unpack_from("<H", r.raw, 0x32)[0]
+        if vmask == 0:
+            up = (r.slot, r.model)
+        else:
+            down = (r.slot, r.model)
+    if down is None or up is None:
+        return None
+    return PopupSwapPanels(down[0], down[1], up[0], up[1])
+
+
 def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) -> tuple[bytes, dict]:
     """Move the steering hinge and marker, the gauges and the mirrors to the
     Forza cockpit (all in DSF model space through `place`). The hinge and
@@ -467,6 +501,13 @@ def patch_hierarchy(upvh_data: bytes, host: HostCockpit, place, cf: CockpitFit) 
         report["popup_lamps"] = [
             {"slot": p.slot, "model": p.model, "pivot": [round(c, 4) for c in p.pivot]} for p in popups
         ]
+    swap = popup_swap_panels(upvh_data)
+    cf.popup_swap = swap
+    if swap is not None:
+        report["popup_swap"] = {
+            "down": {"slot": swap.down_slot, "model": swap.down_model},
+            "up": {"slot": swap.up_slot, "model": swap.up_model},
+        }
     return bytes(data), report
 
 

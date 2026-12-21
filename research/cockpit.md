@@ -22,7 +22,13 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
     motion sweep (`POPUP_CULL_FRACS = (0.0, 0.25, 0.5, 0.75, 1.0)`), given
     `max(closed, open)` vertex sky AO, and add `lights_LOD0` to the interior
     atlas only when kept pop-up geometry draws non-glass `lights_LOD0`
-    subsections (#909).
+    subsections (#909). FM4 mesh-pair pop-up headlamp cars bound to UPVH
+    `POPUP_SWAP` (`0x4C53`) pull their paired main-carbin LOD-1 `<base>up`
+    sections into kind 1 (skinned to `UP`'s `(slot, model)`, visibility-culled
+    and sky-AO baked without stowed `<base>down` occluding them, resolving
+    against main-carbin `nodamage.xds`/`Lights.xds` via `_CockpitAtlasCache`)
+    and skin the outer shell's `<base>down` sections to `DOWN`'s `(slot, model)`
+    so stowed lids vanish when `Headlights == 1` (#909).
   - Outer shell: main carbin's remaining body sections at LOD 5
     (`CockpitOptions.shell_lod`), stepping finer while `shell_blocks_view` or
     `shell_lids_cockpit` (3+ of 9 rays from eye to wheel stopped, #157) triggers
@@ -2763,6 +2769,100 @@ at rest and `NIS_370Z_10` control unchanged).
     occluders.
   - All 16/16 FH1 animated pop-up cars build at 0 mm decimation with 0
     straddling triangles and pass full archive lint.
+
+### FM4 `0x4C53` mesh-pair pop-up headlamps in cockpit view (#909)
+
+Confirmed-static (`Driver.exe` 1.04 disassembly, 30-car FM4 carbin/atlas/lid
+audit, 30-car FM4 + 16-car FH1 build & archive lint); confirmed-runtime (paired
+headless VM1 runs `vm1-20261221-234332` before vs `vm1-20261221-234950` after on
+`DET_Pantera_71`, `LOT_Esprit_02`, `FER_355Berlinetta_94`, `POR_914_70`, plus
+FH1 `MAZ_RX7_97` control with `DriverEye,DriverEye+lit,DriverEye`, and 6-car
+`render_compare diff` in `out/rc/popup-fm4-cockpit` showing 0 drawn differently
+at rest and both controls `MAZ_RX7_97` / `NIS_370Z_10` byte-identical).
+
+**Confirmed-static `Driver.exe` 1.04 kind-1 (`mask 0x40`) visibility-mask path:**
+- `mod_popup_lamps.cpp` already hooks both `0x0087A8E0` snapshot copy call sites
+  (`0x0087DAAF`, `0x0087DD36`) to swap `DOWN`/`UP` bits in
+  `[vehicle + 0x850 + 0xA0..0xA7]`.
+- `0x008A3F40` (called at `0x0087DB1A` and `0x008A2192`, clean/intact path) at
+  `0x008A456B..0x008A4597` and `0x008A3820` (called at `0x008A44BD` and
+  `0x008A4633`, damaged path) at `0x008A3D6E..0x008A3D9A` both compute full
+  64-bit `1ULL << record.model` via `__allshl` (`0x00C28F60`, including
+  `model = 32` in `edx` on hosts 146/175) against `[snapshot + 0xA0..0xA7]`,
+  zeroing `g_PanelTransforms[record.slot]` via `0x0049A440` when clear.
+- `0x008A21FF -> 0x008A64F0` copies those 32 matrices into `snapshot + 0x214`,
+  which `0x008A5220 -> 0x008AA570` (`0x008A5526`, `0x008A5DDE`) and
+  `0x008A8A50 -> 0x008A8180` (`0x008A91BC`) upload verbatim to
+  `g_PanelTransforms` (`0x00F400F4`, count `0x60`) for kind-1 (`mask 0x40`)
+  draws. No ASI change is needed.
+- `car_render.py` also filters `hidden_models` (`vmask == 0`) on `kind == 1` to
+  match `0x008A456B`/`0x008A3D6E` at rest.
+
+**Forza data findings across all 30 FM4 `0x4C53` cars:**
+- **No closed lids baked into `<car>_cockpit.carbin`:** Raycasting the top
+  surface centre of every car's `<base>down` headlamp across all cockpit-carbin
+  exterior sections (`hooda`, `a_pillar`) confirms 0/30 cars bake closed lids
+  into `hooda`/`a_pillar` (only the headlamp bucket recess/frame sits 3–20 cm
+  below `DOWN`, or nothing at all). Previously, the outer `shell` (LOD 5)
+  already drew `DOWN` unskinned. Skinning `shell`'s `DOWN` sections to
+  `(down_slot, down_model, 0, 1)` keeps rest appearance byte-for-byte identical
+  while collapsing stowed lids cleanly when `Headlights == 1`.
+- **Main-carbin vs `_LOD0` atlas packing differs:** Comparing main-carbin
+  `nodamage.xds`/`Lights.xds` (`lod0=False`) against `nodamage_LOD0.xds` /
+  `lights_LOD0.xds` (`lod0=True`) at `UP` UV footprints shows large packing
+  mismatches (e.g. `ACU_NSX_97` `headlightLUp` `black` samples `(21.5, 23.3, 21.5)`
+  on `nodamage.xds` vs white filler `(255, 255, 255)` on `nodamage_LOD0.xds`;
+  `FER_355Berlinetta_94` `head_light` samples `(53, 58, 58)` on `Lights.xds` vs
+  reddish `(143, 114, 114)` on `lights_LOD0.xds`; `POR_914_70` `head_light`
+  differs by 58 RGB). Promoted LOD-1 `UP` sections therefore resolve through
+  `_CockpitAtlasCache` virtual families `MAIN_NODAMAGE` (`nodamage*main`, so
+  `fm.base_family == fm.NODAMAGE` preserves paint-through and gloss) and
+  `MAIN_LIGHTS` (`lights#raw`, applying `PWL_TO_SRGB_LUT` while staying disjoint
+  from cockpit `lights_LOD0`), added to the interior atlas only when kept `UP`
+  geometry packs textured/swatch subsections on them.
+- **Visibility culling & sky AO isolation:** Stationary cockpit culling runs
+  without `UP` (so `UP` never occludes `hooda`/`a_pillar` at rest); `UP`
+  culling runs against stationary cockpit + stationary shell with `DOWN`
+  excluded; stationary/shell/chase sky AO uses stowed `cockpit_occluders`, and
+  `UP` sky AO bakes against `swap_up_occluders` (`DOWN` excluded).
+
+**30-car FM4 `0x4C53` kind-1 audit (`out/after-fm4-30`, all 30/30 archive-lint ok, 0 mm decimation, 0 straddling tris):**
+
+| Car | Host | `DOWN (s,m)` | `UP (s,m)` | Kind-1 MDXN | Kept `UP` tris | `s9` `DOWN` tris | `s9` `UP` tris | Main `ND`/`LT` |
+| --- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| ACU_NSX_97 | 227 | (18, 20) | (19, 27) | `0x429800` | 213 | 27 | 213 | Y / Y |
+| BMW_850CSi_96 | 135 | (18, 20) | (19, 28) | `0x826800` | 337 | 88 | 337 | Y / Y |
+| BMW_M1Design_81 | 205 | (15, 18) | (16, 25) | `0x462000` | 454 | 32 | 454 | N / Y |
+| CHE_CamaroZ28_69 | 146 | (22, 25) | (23, 32) | `0x411800` | 0 | 34 | 0 | N / N |
+| CHE_CorvetteGrandSport_96 | 161 | (17, 19) | (18, 26) | `0x807000` | 284 | 4 | 284 | N / N |
+| CHE_CorvetteZ06_02 | 161 | (17, 19) | (18, 26) | `0x437800` | 233 | 72 | 233 | Y / Y |
+| CHE_CorvetteZR1_70 | 161 | (17, 19) | (18, 26) | `0x441000` | 214 | 76 | 214 | N / Y |
+| DET_Pantera_71 | 161 | (17, 19) | (18, 26) | `0x3ef000` | 593 | 48 | 593 | Y / Y |
+| DOD_ChargerDaytona_69 | 175 | (21, 27) | (22, 32) | `0x46f800` | 130 | 64 | 130 | N / N |
+| FER_355Berlinetta_94 | 125 | (18, 20) | (19, 26) | `0x828000` | 187 | 40 | 187 | N / Y |
+| FER_512TR_91 | 135 | (18, 20) | (19, 28) | `0x419800` | 719 | 164 | 719 | Y / Y |
+| HON_NSXR_92 | 227 | (18, 20) | (19, 27) | `0x428800` | 193 | 27 | 193 | Y / Y |
+| JAG_XJ220_93 | 240 | (18, 20) | (19, 27) | `0x43f000` | 88 | 12 | 88 | N / N |
+| LOT_EspritTurbo_80 | 195 | (15, 18) | (16, 23) | `0x420000` | 580 | 80 | 580 | N / Y |
+| LOT_Esprit_02 | 151 | (17, 22) | (18, 28) | `0x434800` | 603 | 108 | 603 | N / Y |
+| MAZ_RX7SpiritR_02 | 278 | (19, 22) | (20, 28) | `0x83e800` | 328 | 22 | 328 | Y / Y |
+| MAZ_RX7_85 | 130 | (19, 21) | (20, 30) | `0x434000` | 369 | 64 | 369 | Y / Y |
+| MAZ_RX7_90 | 278 | (19, 22) | (20, 28) | `0x436000` | 296 | 64 | 296 | Y / Y |
+| MIT_Starion_88 | 278 | (19, 22) | (20, 28) | `0x43e000` | 370 | 80 | 370 | N / N |
+| MRC_CougarEliminator_70 | 175 | (21, 27) | (22, 32) | `0x474800` | 0 | 0 | 0 | N / N |
+| PON_FieroGT_88 | 171 | (18, 20) | (19, 29) | `0x421800` | 388 | 4 | 388 | N / Y |
+| PON_TransAmGTA_87 | 238 | (19, 23) | (20, 30) | `0x41d800` | 665 | 22 | 663 | Y / Y |
+| PON_TransAm_02 | 238 | (19, 23) | (20, 30) | `0x42d000` | 188 | 74 | 184 | N / N |
+| POR_914_70 | 171 | (18, 20) | (19, 29) | `0x46e800` | 258 | 104 | 258 | Y / Y |
+| POR_944Turbo_89 | 278 | (19, 22) | (20, 28) | `0x436800` | 404 | 12 | 404 | Y / N |
+| TOY_2000GT_69 | 205 | (15, 18) | (16, 25) | `0x474000` | 504 | 6 | 504 | Y / Y |
+| TOY_CelicaSupra_84 | 171 | (18, 20) | (19, 29) | `0x428800` | 467 | 44 | 467 | N / Y |
+| TOY_MR2GT_95 | 278 | (19, 22) | (20, 28) | `0x41c800` | 295 | 84 | 295 | Y / Y |
+| TOY_MR2SC_89 | 195 | (15, 18) | (16, 23) | `0x824000` | 472 | 14 | 472 | N / Y |
+| TOY_Supra20GT_92 | 229 | (18, 20) | (19, 30) | `0x41c000` | 202 | 12 | 202 | Y / Y |
+
+All 16/16 FH1 `0x4C48` cars (`out/after-fh1-16`) rebuild identically (0 mm
+decimation, 0 straddling triangles, exact triangle-count match with PR #912).
 
 ## Risks and open questions
 

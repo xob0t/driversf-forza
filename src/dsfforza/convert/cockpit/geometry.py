@@ -1689,6 +1689,26 @@ class PopupPanel:
         return bytes((self.slot & 0xFF, self.model & 0xFF, 0, 1))
 
 
+@dataclass(frozen=True)
+class PopupSwapPanels:
+    """Paired UPVH POPUP_SWAP (0x4C53) bindings read from the full entry's UPVH."""
+
+    down_slot: int
+    down_model: int
+    up_slot: int
+    up_model: int
+    down_sections: tuple[str, ...] = ()  # optional explicit Forza section names (tests)
+    up_sections: tuple[str, ...] = ()
+
+    @property
+    def down_skin(self) -> bytes:
+        return bytes((self.down_slot & 0xFF, self.down_model & 0xFF, 0, 1))
+
+    @property
+    def up_skin(self) -> bytes:
+        return bytes((self.up_slot & 0xFF, self.up_model & 0xFF, 0, 1))
+
+
 @dataclass
 class CockpitFit:
     wheel: Wheel
@@ -1716,6 +1736,7 @@ class CockpitFit:
     wheel_rotation: float = 0.0  # CockpitWheelRotationOffset (rad)
     parked_params: dict[str, float] = field(default_factory=dict)  # undriven needle family -> Forza idle param
     popup_panels: tuple[PopupPanel, ...] = ()  # UPVH POPUP_HEADLAMP panels from patch_hierarchy
+    popup_swap: PopupSwapPanels | None = None  # UPVH POPUP_SWAP (0x4C53) pair from patch_hierarchy
 
 
 # Main-carbin sections that make a cockpit when the cockpit carbin is a stub.
