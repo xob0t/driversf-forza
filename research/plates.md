@@ -27,8 +27,13 @@ Confirmed-static across all 150 vanilla cars.
   0.265 x 0.115 m at y = -0.079; its earlier 0.99 m box came from a ±0.005 UV margin catching
   4 front-fender triangles at u = 0.488); rear 0.226..0.460 m (Bus 01 is 0.460 x 0.230 m,
   all cars/trucks/vans 0.226..0.375 m, smallest 0.226 x 0.101 m on vanilla 199); ~2.1:1 vs
-  the 108 x 57 texel rect (1.9:1). Height over ground: front 0.085..1.091 m (p5 0.152), rear
-  0.121..0.993 m (p5 0.262). Area-weighted tilt (`dd/dy`, + = faces up): front -0.70..+0.28
+  the 108 x 57 texel rect (1.9:1). Height over body bottom (`body_y[0]`): front
+  0.085..1.091 m (p5 0.152), rear 0.121..0.993 m (p5 0.262). Physical ground clearance
+  (`bottom_y - host_ground`, where `host_ground = max(hub_y) - VO3D.p360`, all 150 vanilla
+  vehicles, 272 plates): front bottom `+11.86..+139.63 cm` (lowest sid 142 `Rally 01`, p5
+  `+22.71 cm`, top max `+155.14 cm` on sid 167 `Bus 02`), rear bottom `+27.09..+114.14 cm`
+  (lowest sid 156 `Pick Up 06`, p5 `+34.27 cm`, top max `+130.55 cm` on sid 290); 0/272
+  plates clip below ground (#878). Area-weighted tilt (`dd/dy`, + = faces up): front -0.70..+0.28
   (median -0.02; below -0.36 only the Stratos, 217), rear -0.36..+0.63 (median +0.08; '68
   Camaro 146 lowest, Beetle 257 highest). No vanilla plate faces the road by more than 20°
   except the Stratos front (#179).
@@ -115,9 +120,13 @@ trim artwork):
      recess within 0.3 m of height prior -> plain flat face within 0.15 m -> best recess
      within 0.5 m (#159). Window centres on the face (4 mm plane walk) and shrinks to >= 0.7x.
    - **Host fallback (`fallback_height`, `rest`, `_rest_fallback`; #159, #213, #241, #251,
-     #259, #277):** Excludes `FEAT_EXHAUST` (`exhaust*`) and `FEAT_WING` (`wing*`/`spoiler*`)
-     from `face_cells` and counts them as hidden obstructions. Searches within 0.3 m of prior
-     height and scales (1.0, 0.9, 0.8, min width 0.23 m). Each candidate **rests** on the
+     #259, #277, #878):** Excludes `FEAT_EXHAUST` (`exhaust*`) and `FEAT_WING`
+     (`wing*`/`spoiler*`) from `face_cells` and counts them as hidden obstructions. Searches
+     within 0.3 m of prior height and scales (1.0, 0.9, 0.8, min width 0.23 m), requiring
+     every candidate plate rectangle to lie wholly inside `dm` (`_in_bounds_window`: unclamped
+     rows and columns, bottom `>= max(ground, dm_y0)` and top `<= dm.y1`, preventing a low or
+     high plate from sliding off the depth map and scoring only 1–2 clamped edge rows; #878).
+     Each candidate **rests** on the
      surface `d + tilt*(y - cy) + bend*|s|` (|tilt| <= 14°, each half bent back <= `BEND_MAX`
      = 0.21, vanilla 158's max), clearing protruding non-mount wing struts/exhausts in the
      window and minimising mean gap (capped at 10 cm). Cost =
@@ -439,6 +448,66 @@ errors; all 25 changed plates visually reviewed on 3D contact sheets
   cleanly with 0 crashes; wing mounts (`905 Evo`, `R8`), exhaust mount (`Furai`), and
   floating open-diffuser plates (`R15`, `V12 LMR`) are gone with clean rear geometry.
 
+### 721-car ground-clearance & depth-map bounds survey (#878)
+
+Confirmed-static across all 150 vanilla vehicles (272 plates) and all 721 cached Forza cars
+(FH1 + FM4, `plates_survey` on `origin/master` vs `fix/plates-ground-clip-878`, 0 errors;
+all changed cars visually reviewed on 3D contact sheet
+`out/plates-survey/review-878/offline_before_after.jpg`):
+
+- **Vanilla physical ground clearance (150 vehicles, 272 plates):** Relative to
+  `host_ground = max(hub_y) - VO3D.p360`:
+  - *Front (131 plates):* `bottom_y - ground` spans `+11.86..+139.63 cm` (lowest sid 142
+    `Rally 01`, p5 `+22.71 cm`, median `+35.59 cm`), `top_y - ground` peaks at `+155.14 cm`
+    (sid 167 `Bus 02`).
+  - *Rear (141 plates):* `bottom_y - ground` spans `+27.09..+114.14 cm` (lowest sid 156
+    `Pick Up 06`, p5 `+34.27 cm`, median `+52.86 cm`), `top_y - ground` peaks at `+130.55 cm`
+    (sid 290).
+  - **0 of 272** vanilla plates clip below ground.
+- **Candidate generator bounds audit (`src/dsfforza/convert/plates.py`):**
+  - `pockets()` rejects rays reaching `dm` boundaries (`"open"`), keeping all 463 rear
+    pockets strictly inside `dm` (`bot_gnd >= +18.75 cm`, `top_gnd <= +113.15 cm`).
+  - `window_search()` requires a 3-cell border ring inside `dm` (`top >= 3`,
+    `top + wrows + 3 <= height`, `c0 >= 3`, `c0 + wcols + 3 <= width`) and `y - ground` in
+    `[0.15, 1.45]`, keeping all 324 `recess`/`flat` plates strictly inside `dm`
+    (`bot_gnd >= +14.46 cm`, `top_gnd <= +109.56 cm`).
+  - `fallback_height()` previously clamped `r = slice(max(0, ...), min(height, ...))` without
+    checking `y - h/2 >= max(ground, dm_y0)` or `y + h/2 <= dm.y1`, and `_rest_fallback()`
+    averaged `unbacked` only over `_plate_cells()`'s clamped in-bounds rows. On low-nose cars
+    whose `prior_y - PRIOR_BAND` reached below `dm_y0 = ground + 0.05`, a candidate plate
+    sliding off the bottom of `dm` kept only the bottom 2 rows (the flat front splitter edge),
+    scoring `cover = 1.0` and `gap = 3 mm` while 83% of the plate sat off `dm` and up to
+    5.1 cm below ground.
+  - **Derived geometric fix (`_in_bounds_window`, `_rest_fallback`):** `fallback_height` now
+    skips any candidate whose plate rectangle or row/column span leaves `dm` or drops below
+    `ground` (`y - h/2 >= max(ground, dm_y0)`, `y + h/2 <= dm.y1`, `0 <= r0 < r1 <= height`,
+    `0 <= c0 < c1 <= width`), and `_rest_fallback` divides backed cells by the full unclamped
+    plate cell count so any out-of-bounds rows count as unbacked.
+- **Roster diff (`plates_survey`, 721 cars, 0 errors):**
+  - **0/721 cars** clip below ground or extend outside `dm` after the fix (before: 2 front
+    plates below ground; after: 0, lowest front bottom `+6.46 cm` on `TOY_3_GT1_99`, lowest
+    rear bottom `+15.08 cm` on `PEU_10_908_11`, highest front top `+103.28 cm` on
+    `HUM_H1Alpha_06`, highest rear top `+130.19 cm` on `BUS_TOUR_12`).
+  - **Exactly 2 plates change across all 721 cars (0 collateral changes, 2/2 verified clean
+    on 3D contact sheet with 0 misses):**
+    - `AUD_2_R8_06` (host 226) front: `y_gnd +0.92 cm (bottom -5.14 cm)` on `body` ->
+      `y_gnd +22.92 cm (bottom +17.47 cm)` on `hooda` (`0.237 x 0.109 m`, `tilt +0.25`,
+      `bend 0.00`, `gap_med 16.2 mm`, `opening 0.0%`).
+    - `RAD_SR8LM_10` (host 248) front: `y_gnd +1.32 cm (bottom -4.35 cm)` on `bumperFa` ->
+      `y_gnd +16.32 cm (bottom +11.21 cm)` on `bumperFa` (`0.234 x 0.102 m`, `tilt +0.25`,
+      `bend 0.21`, `gap_med 18.4 mm`, `opening 30.8%`, cleanly below the nose badge).
+- **Paired `render_compare diff` (`out/rc/plates-ground-878`, 5 cars vs `origin/master`):**
+  2 changed (`AUD_2_R8_06` `1.665 -> 1.665`, `RAD_SR8LM_10` `2.997 -> 2.997`; `plates` region
+  moved cleanly onto the nose, 0 new findings) and 3 unchanged controls byte-identical
+  (`TOY_3_GT1_99`, `BMW_M3E30_91`, `NIS_370Z_10`).
+- **In-game VM verification (`confirmed-runtime`, `tools/wsb/run-series.ps1 -Vm`):** Paired
+  before vs after headless VM runs on `AUD_2_R8_06` and `RAD_SR8LM_10` (`vm1-20261221-102120`
+  before vs `vm1-20261221-102340` after, `-Views front,nose -Palette 0`; plus nose-view pair
+  `vm1-20261221-102642` before vs `vm1-20261221-102838` after on `AUD_2_R8_06`, `-Views nose
+  -ShotSeconds 2 -Palette 0`): 2/2 spawned and captured cleanly with 0 crashes; before, both
+  front plates clipped visibly into the asphalt below the front splitter; after, both sit
+  cleanly on the nose well above the splitter and ground with zero clipping or z-fighting.
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
@@ -468,7 +537,9 @@ errors; all 25 changed plates visually reviewed on 3D contact sheets
   pocket cells (`_plate_cells`), lamp-lit pocket first, `FEAT_WING` + `FEAT_EXHAUST` excluded
   from fallback `face_cells` and obstruction drop `LAMP_DROP = 0.10` (`lamp | wing | exhaust`,
   empty `5.3%..10.4%` gap; #277), `UNBACKED_DROP = 0.50` majority-backed fallback rule (empty
-  `20.0%..50.0%` rear road-car margin, `47.0%..63.6%` front gap; #277).
+  `20.0%..50.0%` rear road-car margin, `47.0%..63.6%` front gap; #277), in-bounds depth-map /
+  ground-clearance check (`_in_bounds_window`, unclamped cell denominator in `_rest_fallback`;
+  #878).
 - **Numeric / tooling:** `PX` 1 cm, `DEPTH_CHUNK`, `POCKET_REACH`, `POCKET_MERGE`, depth-map
   range, `half_width` 0.9 m; `plates_survey` (`NEAR` 5 cm, flags).
 
@@ -484,7 +555,6 @@ errors; all 25 changed plates visually reviewed on 3D contact sheets
    floating host fallbacks across 721 cars). Remaining open items: 4 prototype rears with
    `< 50%` unbacked (`908` x2, `R390 GT1`, `CAD_6_LMP_02`), road-car rears trading gap for
    emblem/lamp clearance (`2-Eleven`, `Zonda C12`), and curved/grille front brackets (matching
-   vanilla DSF's own front brackets up to 50% opening / 85 mm gap). Underground front fallbacks
-   on `AUD_2_R8_06` and `RAD_SR8LM_10` are tracked separately in #878.
+   vanilla DSF's own front brackets up to 50% opening / 85 mm gap).
 4. **Plate lamps (`numplate`):** stay trim; vanilla has no plate lamp light entries.
 5. **Plate sizing:** follows host (0.25..0.37 m wide) rather than a fixed 0.26 x 0.122 m.
