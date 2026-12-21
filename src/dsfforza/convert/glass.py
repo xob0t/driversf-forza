@@ -1146,14 +1146,27 @@ def _exterior_matches(pts, window: HostWindow) -> bool:
     return facing and (not window.side or (sum(p[0] for p in pts) > 0) == (window.side > 0))
 
 
+def _spans_centre(tris) -> bool:
+    """Whether `tris` spans the car's `x = 0` longitudinal centreline."""
+    if not tris:
+        return False
+    xs = [p[0] for t in tris for p in t]
+    return min(xs) < 0.0 < max(xs)
+
+
 def host_kinds(windows: list[HostWindow]) -> list[HostWindow]:
     """Set each host window's kind: "side" when it faces sideways (`HostWindow.sideways`);
-    of the others, the frontmost (largest centre z) is the windscreen ("front")
-    and the rest are "rear". Vanilla interiors don't sit their windscreen on a
-    fixed side of z = 0 (on the 212 at z +1.0, on the 248 at -0.04), so the order
-    decides, not the sign."""
+    of the others, the frontmost (largest centre z) spanning the car's `x = 0`
+    centreline is the windscreen ("front") and the rest are "rear" (falling back to
+    all non-sideways windows if none span `x = 0`). Vanilla interiors don't sit their
+    windscreen on a fixed side of z = 0 (on the 212 at z +1.0, on the 248 at -0.04),
+    so the order decides, not the sign; requiring `x = 0` excludes one-sided glass
+    pieces ahead of the windscreen such as headlights (`216 (10, 12)`) and spotlight/
+    mirror glass (`302 (0, 0)`) while keeping overlay-free windscreens (`161 (2, 2)`,
+    #855)."""
     ahead = [w for w in windows if not w.sideways]
-    front = max(ahead, key=lambda w: w.centre[2], default=None)
+    candidates = [w for w in ahead if _spans_centre([t[0] for t in w.tris])] or ahead
+    front = max(candidates, key=lambda w: w.centre[2], default=None)
     for w in windows:
         w.kind = "side" if w.sideways else "front" if w is front else "rear"
     return windows

@@ -288,12 +288,37 @@ Vantage '77 and Barracuda '68: `glass*F` ahead of eye on 1,094/1,094, `glass*R` 
 871/905, `glass*M` ahead on 133/280), eligibility uses eye position (`Donors.eye_z`).
 
 **Rule (`glass.donor_library`, `glass.mismatch`, `InteriorGlass._kind`, `_match`):** All 527
-single-pane vanilla donor windows (141 windscreen, 115 rear, 142 left side, 129 right side;
-previously 117 rear / 141 left / 128 right before #775) form the donor pool. Each converted
+single-pane vanilla donor windows (143 windscreen, 113 rear, 142 left side, 129 right side;
+previously 141 windscreen / 115 rear before #855 and 117 rear / 141 left / 128 right before
+#775) form the donor pool. Each converted
 windscreen, rear window, or side window whose front edge is at or ahead of `Donors.eye_z`
 picks the donor of its kind/side minimising the RMS corner move
 `sqrt(mean(|d|^2 + 2(1 - cos phi) * mean|r|^2))` relative to box centres (best pairs first,
 each donor used at most once per car). Side glass behind the eye and roof glass take none.
+
+**Centreline-spanning windscreen selection (`host_kinds`, `_spans_centre`, #855):** Across all
+150 vanilla interiors (144 with glass, 6 without), every windscreen spans the car's `x = 0`
+longitudinal centreline (`min(x) < 0 < max(x)`): all 143 with `ov > 0` (`role=8`) plus `161
+(2, 2)` (`ov=0`, `x=[-0.45, +0.45]`). Picking the frontmost non-sideways window by `centre[2]`
+alone allowed one-sided `ov=0` glass pieces ahead of the windscreen — right headlight `216
+(10, 12)` (`role=51`, `x=[-0.80, -0.47]`, `cz=+1.823`) and spotlight/mirror `302 (0, 0)`
+(`role=38`, `x=[+0.79, +0.94]`, `cz=+0.711`) — to steal `kind="front"`, relegating the actual
+windscreens `216 (0, 3)` (`cz=+0.835`, `ov=586`) and `302 (0, 9)` (`cz=+0.648`, `ov=1,061`)
+into the `"rear"` donor pool. Restricting `host_kinds()`'s frontmost selection to
+centreline-spanning windows (falling back to all non-sideways windows if none span `x = 0`)
+restores `216 (0, 3)` and `302 (0, 9)` to `kind="front"` (donor pool `141 -> 143` front,
+`115 -> 113` rear; `0 / 215,734` identity-move drops across all 527 donors) while preserving
+`161 (2, 2)` as `kind="front"`. Roster survey (712 converted cached cockpits, 2,779 matched
+windows; 693 `lod0` non-stub, 2,699 windows): 9 cars / 9 windows change donor — 2 rear windows
+leave `216 (0, 3)` for genuine rear donors (`fm4/HON_NSXR_92` `glassr/rear` -> `230 (0, 20)`,
+`fm4/CHE_2_MonteCarloSS_11` `lexanr/rear` -> `192 (0, 23)`), and 7 windscreens switch from
+`214 (0, 3)` onto `216 (0, 3)` (`fh1/AUD_A4Avant_04`, `fh1/FOR_FocusST_12`,
+`fh1/LAM_LP6704SV_10`, `fm4/JAG_XJ220_93`, `fm4/LAM_MurcielagoLP640_07`,
+`fm4/LAM_Murcielago_05`, `fm4/TOY_CelicaSSI_03`; RMS `-0.0..-1.2 mm`). `302 (0, 9)` is
+identical in rim and pieces to `178 (0, 4)`, which wins ties by lower spool ID. Confirmed in
+game via paired headless VM `-GlassLadder` (`vm1-20261221-062626` before vs
+`vm1-20261221-062920` after on `HON_NSXR_92`, `CHE_2_MonteCarloSS_11`,
+`LAM_MurcielagoLP640_07`, `TOY_CelicaSSI_03`: `stage=finished, crashed=False`).
 
 **Steeply sloped vanilla side windows (`HostWindow.sideways`, `_sloped_side`, `_exterior_matches`,
 #775):** Rotating a side window inward around `z` past 45° tumblehome trades `ax` for `ay`
