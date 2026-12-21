@@ -528,8 +528,153 @@ the tow truck).
 **Fix (`forza2dsf.raised_lamp` in `vanilla_sections`):** Drops `<base>up`
 whenever `<base>down` or `<base>` exists, leaving lowered lids flush in all
 views (confirmed-runtime on RX-7 FC, NSX, Countach, Cougar Eliminator,
-Stratos; 28 -> 0 cars drawing both states). Trade-off: head-lamp glow sits
-inside closed pods at night until a geometry switch exists (#122).
+Stratos; 28 -> 0 cars drawing both states).
+
+#### Production pop-up / hidden headlamp animation (#122, FH1 16/16)
+
+Across the 721-car roster, 47 cars are pop-up/hidden headlamp candidates:
+**16 FH1 animated cars** (GR2 `CarAnimationEvents.xml` + `headlight` race
+clips) and **31 FM4 mesh-only cars** (`<base>up`/`<base>down` geometry without
+GR2 clips).
+
+**`Driver.exe` 1.04 runtime mechanism (confirmed-static):**
+
+- `0087D540` runs on every active vehicle (both player and AI/traffic via
+  `00889021`) whenever `word ptr [upvh_hdr + 0x2E] > 0` (`0087D693`). At
+  `0087D7F3` it calls `0087B920` (beacon/siren update).
+- `008E7AD0` stores the live vehicle light mask at `[vehicle + 0x12E0] + 0x220`
+  (bit 0 = `Headlights`).
+- Stock dispatchers ignore unknown 16-bit animation descriptor `kind` values:
+  `00876C70` checks `kind in {0, 1}`, `0087D310` checks `kind == 2`, and
+  `0088EF54..0088EFA4` checks `kind == 4`. Private descriptor kind `0x4C48`
+  (`"HL"`) is therefore inert without the ASI and never collides with stock
+  active aero or beacon/tow animations.
+- `00876F20(vehicle, kind, dir)` lazily allocates the 32-slot hinge animation
+  state pool at `vehicle + 0xC08` (`00888900`/`0087E900`), walks hinges via
+  `vehicle + 0xAD0`, and triggers matching descriptors. Each 120 Hz step
+  (`00899E50`) updates `state[+0x84]` (`1` at identity / closed, `0` when
+  displaced, checked by `0058E680` at `0089A7EC`), while `00899D10` reverses
+  mid-travel cleanly when `dir != 0` and `0089A850` resets `state[+0x84] = 1,
+  dir = 0` on vehicle reset (`00879060`/`008851E4`).
+- `008788F0..00878AAA` overrides a hinge matrix only when `body >= 0` and the
+  rigid body state byte at `bodies[body * 0x3C + 0x2C] >= 1` (dangling or
+  detached); bodyless children (`body == -1`) follow their parent damage node.
+- `008E84A0` breaks lights by walking the damaged record's entire subtree, so
+  type-17 light leaves under bodyless children of front structure (`role 37`)
+  break on front impacts and survive rear impacts.
+- `008E8670` reads flare positions directly from the static `0x40`-byte UPVH
+  light table (vehicle space), not from the parent hinge matrix.
+
+**ASI hook (`tools/asi/src/mod_popup_lamps.cpp`, `[popup_lamps] enabled=1`):**
+
+- Wraps the single `call 0x0087B920` site at `0x0087D7F3` (coexists cleanly
+  with `dsf_enhanced.asi` and all other `dsfcars.asi` modules).
+- Guards null pointers (`vehicle`, `[+0x12E0]` lights, `[+0x3C]` spec,
+  UPVH header/records/hinges/descriptors), fast-paths vehicles with no
+  `0x4C48` descriptor, avoids allocating the lazy `[+0xC08]` pool while
+  Headlights are off, and skips hinges whose body (`body >= 0`) is dangling or
+  detached (`state >= 1`).
+- Derives per-vehicle direction directly from the live `0x4C48` hinge state
+  (`state[+0x84]` and `dir`) with zero side-table allocations, so player and
+  AI/traffic vehicles, mid-travel reversals, and vehicle resets work cleanly.
+- Verified with real-machine-code offline tests in `tools/asi/test/offline.cpp`
+  (`mod_popup_lamps_selftest`, 9 scenarios, 0 failures).
+
+**Converter (`active_aero.py`, `damage/independent.py`, `damage/plan.py`, `lights.py`):**
+
+- `active_aero.popup_stage` / `popup_groups` reads `<Part Name="headlight">`
+  from `CarAnimationEvents.xml` (`Headlight >= 0.1` open / `Headlight <= 0.9`
+  close), samples Forza's GR2 bone chain onto 120 Hz ticks
+  (`round(duration * 120)`), writes exact identity `(0,0,0)` at `t = 0` so
+  `0089A7EC` sets `state[+0x84] = 1` on close, encodes arbitrary 3D rotations
+  via Shepperd's SO(3) log (`rodrigues_matrix`), and clamps closing clip end
+  times that exceed GR2 duration (`MAZ_RX7_97`: `3.33 > 3.266667 s`).
+- `independent.allocate` mounts each moving pod/cover as a bodyless child
+  (`type 1, role 0, body -1, collision -1, vmask 0xFFFF`) under front
+  structure (`role 37`, verified unique, `vmask == 0xFFFF`, `body >= 0`,
+  active ancestor chain, present in `full_field.by_pair`), leaving `role 37`
+  unreserved for stationary nose geometry. This keeps fixed lens covers
+  (`FER_F40_87`, `LAM_MiuraP400_67`, `DOD_ChargerRT_69`, `PON_GTOJudge_69`),
+  nested lamps (`LAN_Stratos_74`), chassis (`LOT_ElanSprint_72`, `MAZ_Miata_94`,
+  `TOY_Sprinter_85`), and bonnets (`MAZ_RX7_97`, `BMW_M1_81`,
+  `MAZ_Miata_94`) cleanly independent, avoids variant disappearance on vanilla
+  pop-up hosts (`210`, `211`, `217`), and preserves all existing hinge indices
+  (`tree.encode(preserve_indices=True)`).
+- `plan.py:patch_upvh` unbinds fixed host spoilers (`_unbind_fixed_spoiler`)
+  after `independent.finish`, so fixed-wing pop-up cars on spoiler-tracked
+  hosts (`FER_F40_87` on host `225`) retain active pop-up tracks while keeping
+  their fixed wing inert.
+- `lights.py:LampPlan` separates moving pop-up headlamp sections from nearby
+  stationary bumper/body lamps during clustering, keeps moving-pod headlamps on
+  type `0x01` (never `0x1D` daytime running) so closed pods do not glow or
+  show floating flares when headlights are off, and writes their exact
+  open-pose position to `table_position` while keeping rest-pose `position`
+  for `bind_native_optics`. Fixed bulbs behind moving covers
+  (`CHE_CamaroSS_69`, `DOD_ChargerRT_69`, `PON_GTOJudge_69`) stay untouched.
+
+**Offline 16/16 FH1 roster verification:**
+
+All 16 of 16 FH1 animated pop-up cars pass `all_groups`, `validate_groups`,
+`independent.allocate`, and float32 round-trip checks (max slots 28/32 before
+calipers, 29/32 with calipers; max hinges 22/32; exact `0.0000 mm` rest
+identity at `t = 0`; `<= 0.0001 mm` vertex error vs GR2 across all 120 Hz
+ticks `t > 0` and `0.0000 mm` at open endpoint on all 16/16 cars; all 13
+moving-pod cars receive `0x01` with `37.5..183.7 mm` open-pose table shifts;
+all 3 moving-cover cars leave fixed bulbs untouched):
+
+| Car | Host | Type | Slots | Hinges | Open err (mm) | Max tick err (mm) | Light open shift (mm) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `BMW_M1_81` | 205 | moving pod | 21 | 20 | 0.0000 | 0.0000 | 116.0 |
+| `CHE_CamaroSS_69` | 146 | moving cover | 28 | 20 | 0.0000 | 0.0000 | fixed bulbs |
+| `CHE_CorvetteStingray_67` | 161 | moving pod | 21 | 16 | 0.0000 | 0.0001 | 37.5 |
+| `DOD_ChargerRT_69` | 175 | moving cover | 26 | 20 | 0.0000 | 0.0000 | fixed bulbs |
+| `FER_355Challenge_95` | 125 | moving pod | 23 | 20 | 0.0000 | 0.0000 | 114.5 |
+| `FER_F40_87` | 225 | moving pod | 25 | 22 | 0.0000 | 0.0000 | 115.5 |
+| `FER_GTO_84` | 125 | moving pod | 23 | 20 | 0.0000 | 0.0000 | 139.0 |
+| `LAM_Countach_88` | 210 | moving pod | 28 | 20 | 0.0000 | 0.0000 | 117.6 |
+| `LAM_DiabloSV_97` | 211 | moving pod | 24 | 18 | 0.0000 | 0.0000 | 155.3 |
+| `LAM_MiuraP400_67` | 215 | moving pod | 20 | 16 | 0.0000 | 0.0000 | 40.2 |
+| `LAN_Stratos_74` | 217 | moving pod | 24 | 17 | 0.0000 | 0.0000 | 183.7 |
+| `LOT_ElanSprint_72` | 129 | moving pod | 18 | 18 | 0.0000 | 0.0000 | 126.1 |
+| `MAZ_Miata_94` | 126 | moving pod | 14 | 15 | 0.0000 | 0.0000 | 124.9 |
+| `MAZ_RX7_97` | 278 | moving pod | 24 | 22 | 0.0000 | 0.0000 | 135.8 |
+| `PON_GTOJudge_69` | 233 | moving cover | 25 | 21 | 0.0000 | 0.0000 | fixed bulbs |
+| `TOY_Sprinter_85` | 129 | moving pod | 18 | 18 | 0.0000 | 0.0000 | 125.9 |
+
+**FM4 31 mesh-only candidates (open for follow-up in #122):**
+
+Offline geometry comparison of `<base>down` vs `<base>up` across all 31 FM4
+mesh-only cars confirms they cannot be cleanly driven by a single rigid UPVH
+hinge: none ship a GR2 clip or opening duration; 20 of 31 have different closed
+vs open vertex/triangle topology even at LOD 1 (e.g. `ACU_NSX_97`, `DET_Pantera_71`,
+`FER_512TR_91`, `LOT_Esprit_02`, `MAZ_RX7SpiritR_02`, `MIT_Starion_88`,
+`MRC_CougarEliminator_70`, `TOY_MR2GT_95`); and while 11 of 31 share LOD 1
+topology within `0.005..0.167 mm` rigid fit, several diverge in topology at
+LODs 2–5 (e.g. `PON_FieroGT_88` LOD 5: 2 closed tris vs 24 open tris). Driving
+those 31 FM4 cars cleanly requires a mesh/surface visibility swap (two rigid
+states toggled by Headlights bit 0) rather than rigid hinge interpolation.
+
+**Verification (confirmed-runtime):**
+
+- **Offline `render_compare diff`** (`out/rc/popup-122`, 7 cars: `MAZ_RX7_97`,
+  `BMW_M1_81`, `LAM_Countach_88`, `CHE_CamaroSS_69`, `FER_F40_87`,
+  `MAZ_Miata_94`, plus active-aero control `POR_997Turbo_07`): **0 drawn
+  differently, 7 alike** at rest (`t = 0`), confirming zero unintended rest-pose
+  geometry, material, or active-aero regressions.
+- **Paired headless VM Series 1 (`nose,nose+lit,nose+night`, IDs `1..6`):**
+  `vm1-20261221-163800` (`before`) vs `vm1-20261221-164204` (`after`),
+  `crashed=False`, `dsfcars.log` confirmed `popup_lamps: active for UPVH
+  animation kind 0x4C48` alongside `dsf_enhanced.asi`. All 6 cars sit flush
+  shut in `nose`, pop up / slide open cleanly and glow in `nose+lit` (with
+  `CHE_CamaroSS_69` fixed bulbs revealed behind retracted RS covers and
+  `FER_F40_87` fixed lower glass stationary), and stow back flush shut when
+  headlights turn off in `nose+night` with zero floating flares.
+- **Headless VM Series 2 (`-Damage -DamagePanels`, `nose+lit,nose+lit+hitrear,nose+lit+hitfront`, IDs `1,4,5,6`):**
+  `vm1-20261221-164659`, `crashed=False`. `fullVisualDamage`,
+  `forceOpenPanels`, `removeAllPanels`, `hitrear`, and `hitfront` all succeed
+  with zero crashes; bonnets open/detach cleanly without pulling pop-up pods
+  (`MAZ_RX7_97`, `MAZ_Miata_94`, `FER_F40_87`), and front hits shatter/break
+  front lamps cleanly.
 
 ### Lamp glass
 
@@ -1147,7 +1292,9 @@ individual lights.
 
 1. **Throttle check:** ZR1 `lindtailside` braking-vs-running not yet driven
    on throttle in game.
-2. **Pop-up head lamps (#122):** Cannot rise with lights.
+2. **Pop-up head lamps (#122):** 16/16 FH1 animated cars now open and stow
+   with headlights (`mod_popup_lamps.cpp`, kind `0x4C48`); 31 FM4 mesh-only
+   (`<base>up`/`<base>down`) cars remain open for a visibility-switch follow-up.
 3. **Wrong-end donor entries (#146).** `CHE_Express2500Cargo_05` and
    `FOR_MustangBOSS429_70` retain five opposite-end assignments. Across
    the 721-car replay 32 fog groups remain unlit on 19 cars.
