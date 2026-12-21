@@ -1369,6 +1369,135 @@ The exposed uniform pre-coat bound is 8.734 → 5.000 at La = 0.2.
 At La = 0.116, 0.15, 0.26 and 0.37 the revised values are 6.42,
 5.70, 4.40 and 3.69. A darker adaptation can still wash out the panel.
 
+### Highlight-range separation above bright-pass onset (#810)
+
+The hard uniform-field ceiling above solves white bloom washout (#733)
+but creates a flat cliff on the reference panel (`LIGHT_REF = 2.13`):
+ClearDay's neutral white at the uniform-field Reinhard white point
+(`A_white = (0.31342, 0.36138, 0.38000)`, `diffuse_peak = 1.2080`)
+displays `W_ref = grade3d(tonemap(LIGHT_REF * A_white, e)) = 0.67302`
+in display-linear RGB (sRGB `214.1` pre-coat; `210.6` after Schlick
+transmission). Solving `screen(LIGHT_REF * A) == S` verbatim up to
+`S = (1, 1, 1)` and clamping at `A_white` therefore collapses every
+neutral swatch from sRGB `215` through `255` onto the same albedo,
+collapses `BUG_Veyron_09` sequences 4 `(245, 242, 236)` and 6
+`(215, 211, 204)` from 34 to 4 channel steps apart, and introduces five
+CIE L* reversals (`BMW_507_59` 7/9, `CHE_BelAir_57` 5/6,
+`PON_Firebird_68` 6/10, `SEA_IbizaCupra_09` 9/10, `VW_Beetle_04` 7/11)
+and two Rec. 709 weighted byte-code reversals (`BMW_507_59` 7/9,
+`LAM_Murcielago_05` 3/14).
+
+#### Derivation (conversion choice from ClearDay's decoded thresholds)
+
+Two exact ClearDay thresholds define the highlight range on the
+reference panel (`paint.highlight_bounds`, zero fitted parameters):
+
+1. **Bright-pass onset (`Y_onset`):** the neutral display-linear
+   luminance on `LIGHT_REF` where `diffuse_peak(A, REC601) == La + 0.5`
+   (`0CFF7616` threshold `0.70` at `La = 0.2`). On ClearDay's game grade
+   `Y_onset = 0.44444` (sRGB `177.9`); on the offline fallback grade
+   `0.45088` (sRGB `179.0`). Below `Y_onset`, ClearDay's bright pass is
+   inactive (`alpha = 0`) and the reference panel reproduces `S` 1:1.
+2. **Uniform-field white point (`W_ref`):** the neutral display-linear
+   luminance on `LIGHT_REF` of `A_white`, where `diffuse_peak` plus six
+   accumulated `5F91AEC4` blur passes reaches Reinhard white
+   `WHITE / exposure(La) = 5 / 1.625`. On ClearDay's game grade
+   `W_ref = 0.67302` (sRGB `214.1`); on the fallback grade `0.70370`
+   (sRGB `218.4`).
+
+Above `Y_onset`, source swatches span `[Y_onset, 1]` in linear CIE /
+Rec. 709 luminance `Y = S · REC709` while ClearDay's bloom-bounded
+reference panel spans `[Y_onset, W_ref]`. Mapping `Y` affinely onto
+`[Y_onset, W_ref]` along the swatch's exact linear hue ray before
+inverting the grade (`paint._bloom_target` inside `albedo_for(...,
+bloom=True)`):
+
+```text
+Y <= Y_onset:  T = S
+Y >  Y_onset:  Y_tgt = Y_onset + (Y - Y_onset) * (W_ref - Y_onset) / (1 - Y_onset)
+               T = S * (Y_tgt / Y)
+```
+
+is continuous at `Y_onset`, leaves every sub-bloom colour (`Y <= Y_onset`,
+including all darks, midtones, saturated reds, and saturated blues)
+bit-for-bit unchanged, preserves exact linear RGB ratios through the
+ClearDay grade shoulder (`< 1/255` on `FER_360_99` blue/cream and
+`MG_MGA_58` pastel green on both game and fallback grades), maps pure
+white `(255, 255, 255)` to the exact `A_white` ceiling (`Y709_post =
+1.00000`, zero #733 bloom regression), and keeps the entire neutral
+ramp `0..255` strictly monotonic. Applying the same bloom-bounded
+highlight map to layered (`MetalScale` / saturating-Fresnel) finishes
+while retaining their flat `Tint3 = Tint2` and `relative=False` keeps
+`VW_Beetle_04` 7/11 ordered and brings the four remaining over-budget
+selected entries (`TOY_RAV4Sport_04` slots 0–1, `VW_Beetle_04` slots
+4–5) under Reinhard white (`0` rows over `W` across all 4,204 picked
+finishes). The broad-specular budget (`sheen_cap`) continues to be
+computed from the original pre-bloom pigment so highlight compression
+never buys back extra metallic sheen.
+
+#### Roster survey, adaptation and garage checks (#810)
+
+Full 721-source palette survey (4,204 picked finishes, 9,880
+same-metallic pairs, `paint.apparent`, `LIGHT_REF = 2.13`, 6-pass
+`paint_model.uniform_panel`, `paint.screen` rounded to 8-bit sRGB):
+
+| Metric | Pre-#809 (`34d3d9f4`) | Master (`#809`+`#811`) | After (`#810`, game) | After (`#810`, fallback) |
+| --- | --- | --- | --- | --- |
+| CIE L* reversals (9,880 pairs) | 223 | 225 (+5 new) | **210** (0 of 5) | **150** (0 of 5) |
+| Rec. 709 reversals (gap > 3) | 304 | 304 (+2 new) | **290** (0 of 2) | **174** (0 of 2) |
+| `BUG_Veyron_09` 4 vs 6 (`La = 0.2`) | `(241,238,234)` / `(210,208,200)` (34) | `(212,210,204)` / `(210,208,200)` (4) | **`(205,203,197)` / `(189,185,178)` (19)** | **`(210,206,201)` / `(190,186,179)` (22)** |
+| Neutral ramp `190..255` (every 10/5) | levels at `225` (`238`) | levels at `215` (`211`) | **`190→175, 200→179, 210→184, 215→187, 225→193, 235→198, 245→204, 255→210`** | **`190→176 .. 215→188 .. 245→209, 255→214`** |
+| Median ΔE76 (ref / ref+bloom) | 7.77 / 5.95 | 9.03 / 9.02 | 10.67 / 10.67 | 9.19 |
+| p90 ΔE76 (ref) | 31.28 | 31.47 | 31.58 | 17.45 |
+| Median `sun_gain` (L*) | 5.41 | 5.41 | **6.51** | |
+| Max pre-coat `Y709_post` (single / all) | 1.256 / 1.256 | 1.000 / 1.235 | **1.00000 / 1.00000** (`0` > W) | **1.00000 / 1.00000** (`0` > W) |
+
+- **Scope of change vs `#809`:** 1,149 of 4,204 picked finishes on 546
+  of 721 cars (213 at slot 0): 514 white, 258 yellow, 255 light grey /
+  silver, 53 pale blue, 44 bright/pastel green, 24 bright orange, 1
+  light red. All 3,055 sub-bloom finishes (including all blacks, dark
+  colours, mid-greys, and saturated reds/blues) are unchanged.
+- **All six `#810` pairs restored** (ClearDay game grade, `La = 0.2`):
+  `BMW_507_59` 7/9 `L*` `76.3 < 79.6` (Rec. 709 `187.9 < 195.8`),
+  `CHE_BelAir_57` 5/6 `76.8 < 77.2`, `PON_Firebird_68` 6/10 `77.4 > 76.4`,
+  `SEA_IbizaCupra_09` 9/10 `77.5 < 81.3`, `VW_Beetle_04` 7/11 `79.5 < 81.0`,
+  `LAM_Murcielago_05` 3/14 Rec. 709 `180.4 < 187.4` (`L*` `74.7 < 79.0`).
+  All six also preserve order on the offline fallback grade.
+- **`BUG_Veyron_09` 4 vs 6 across `La`, views, and lighting:** `Tint2`
+  moves from `(0.323, 0.362, 0.350)` / `(0.314, 0.343, 0.325)` (+3–7%) to
+  `(0.284, 0.310, 0.305)` / `(0.227, 0.245, 0.237)` (+25–28%). Across
+  `La = 0.116, 0.15, 0.20, 0.26, 0.37` the channel separation is 15, 16,
+  19, 21, and 23 codes (`ΔL* = +4.7..+7.2`). Across sunward viewing angles
+  `N·E = 1.0..0.1` (`paint_model.shade`, `La = 0.2`), diffuse separation
+  is 10..25 codes (`ΔL* = +3.1..+9.0`), staying ordered even with unit
+  environment reflection (`env = 1.0`, `ΔL* = +2.5..+2.8` facing to
+  `+0.7..+1.7` grazing). Under front-end/garage neutral lighting (`sun
+  1.5`, `ambient 0.3/0.7`), a sunward door panel separates by 15 codes
+  (`(175, 171, 166)` vs `(166, 160, 151)`).
+- **`#733` pure-white check:** `MIT_LancerEvoVIGSR_99 [0]` (`#ffffff`) is
+  unchanged at `Tint2 = (0.31342, 0.36138, 0.37999)`, `Y709_post = 1.00000`,
+  `s2i = 0.0`. `NIS_370Z_10 [3]` (`#fcfcfc`, 3 codes below `#ffffff`)
+  moves slightly down to `Tint2 = (0.30146, 0.34589, 0.36289)`,
+  `Y709_post = 0.9737 < 1.0`, `s2i = 0.0`.
+- **Confirmed-runtime (paired headless VM, ClearDay):**
+  `vm2-20261221-071912` (before, `df57dea2`) vs `vm2-20261221-072634`
+  (after), probing `BUG_Veyron_09` seq 4 & 6, `NIS_370Z_10` [3],
+  `MIT_LancerEvoVIGSR_99` [0], and `BMW_507_59` seq 7 & 9 (`chase`, `fq`,
+  `deck`). Median painted rear-deck RGB / CIE L* on matched `deck` shots:
+  - `BUG_Veyron_09` seq 4 vs seq 6: before `(239, 236, 228)` `L* = 93.43`
+    vs `(239, 235, 225)` `L* = 93.10` (`ΔL* = +0.33`, max gap `3` codes —
+    visually identical); after `(233, 229, 221)` `L* = 91.05` vs
+    `(215, 210, 198)` `L* = 84.29` (`ΔL* = +6.76`, max gap `23` codes —
+    clearly distinct warm white vs light silver-grey).
+  - `BMW_507_59` seq 7 vs seq 9: before `(243, 235, 216)` `L* = 93.20` vs
+    `(242, 231, 173)` `L* = 91.26` (reversed in game by `+1.94 L*`); after
+    `(220, 210, 183)` `L* = 84.34` vs `(236, 223, 159)` `L* = 88.50`
+    (restored to `+4.16 L*` in favour of seq 9).
+  - `NIS_370Z_10` [3] (`#fcfcfc`): `(236, 234, 230)` `L* = 92.75` before
+    vs `(230, 228, 224)` `L* = 90.64` after — zero `#733` bloom washout,
+    with crisp panel lines and badges. `MIT_LancerEvoVIGSR_99` [0]
+    (`#ffffff`) unchanged.
+
 ## Fitted-rule audit (updated for #414 and #733)
 
 Every rule and constant of `convert/paint.py`, against AGENTS.md "Rules come from data,
@@ -1385,7 +1514,10 @@ numeric, budget, tooling).
 ### Derived or choice (kept)
 
 - **Section 9:** section 8's diffuse bound extended to the uniform-patch
-  Reinhard white point, six filtered inputs to each factor of the bloom product.
+  Reinhard white point, six filtered inputs to each factor of the bloom product,
+  and highlight-range mapping above `0CFF7616` bright-pass onset
+  (`highlight_bounds`: `[Y_onset, 1] -> [Y_onset, W_ref]` along the swatch's
+  linear hue ray, zero fitted parameters; #810).
 - **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
   first clipped bright-pass or grade signal in sunlight, zero broad highlight when
   both Forza amounts are zero, `broad_lobe` (L2 projection of Forza's `B2 + B3` onto

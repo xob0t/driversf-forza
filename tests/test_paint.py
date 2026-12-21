@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -123,13 +124,14 @@ class ClearCoat(unittest.TestCase):
             q = paint.shade(colour)
             original = paint.swatch_albedo(colour.rgb)
             if colour.rgb == (222,) * 3:
-                # The uncoated peak clears bright-pass saturation but crosses
-                # Reinhard white with bloom. Preserve the neutral grade target.
+                # Above bright-pass onset, highlights map inside the uniform-field
+                # Reinhard headroom [Y_onset, W_ref] rather than hard-clamping at
+                # pure white (#810). Preserve the neutral grade target.
                 self.assertLess(paint.diffuse_peak(original), 1 + paint.LA_REF + paint.BLOOM_THRESHOLD)
                 bounded = np.array(q["g_vec3TintColour2"][:3])
                 self.assertLess(bounded.max(), max(original))
                 self.assertLess(np.ptp(paint.screen(paint.LIGHT_REF * bounded)), 1 / 255)
-                self.assertAlmostEqual(bounded.max(), paint.knee(bounded, bloom=True))
+                self.assertLess(bounded.max(), paint.knee(bounded, bloom=True))
             else:
                 self.assertEqual(q["g_vec3TintColour2"][:3], original)
             np.testing.assert_allclose(q["g_vec3TintColour3"][:3], np.array(q["g_vec3TintColour2"][:3]) * 0.1)
@@ -141,7 +143,8 @@ class ClearCoat(unittest.TestCase):
         # A post-solve scale would move these off the swatch ray through
         # the grade's shoulder. Compare in linear light before the coat.
         # Both the real ClearDay grade and the monotone neutral-diagonal
-        # fallback must reproduce all three targets without floor collapse (#811).
+        # fallback must reproduce all three targets without floor collapse (#811)
+        # while staying strictly below the pure-white bloom ceiling (#810).
         for rgb in ((220, 231, 237), (226, 220, 207), (163, 237, 189)):
             with self.subTest(rgb=rgb):
                 entry = paint.shade(paint.ForzaColour(1, rgb, False, ""))
@@ -149,7 +152,7 @@ class ClearCoat(unittest.TestCase):
                 target = np.array([paint.srgb_to_linear(c / 255) for c in rgb])
                 shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)))
                 self.assertLess(shown.max(), target.max())
-                self.assertAlmostEqual(a.max(), paint.knee(a, bloom=True))
+                self.assertLess(a.max(), paint.knee(a, bloom=True))
                 self.assertGreater(a.min(), 0.1)
                 np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
 
@@ -255,7 +258,7 @@ class ClearCoat(unittest.TestCase):
             a = paint.albedo_for(np.array(rgb) / 255, bloom=True)
         shown = paint.grade3d(paint.tonemap(paint.LIGHT_REF * a, paint.exposure(paint.LA_REF)), lut)
         self.assertLess(shown.max(), target.max())
-        self.assertAlmostEqual(a.max(), paint.knee(a, bloom=True))
+        self.assertLess(a.max(), paint.knee(a, bloom=True))
         np.testing.assert_allclose(shown / shown.max(), target / target.max(), atol=1 / 255)
 
     def test_transmission_uses_finish_parameters(self):
@@ -267,11 +270,16 @@ class ClearCoat(unittest.TestCase):
 
     def test_extra_colour_layer_keeps_the_existing_mapping(self):
         # The live tint has only one power. MetalScale and a saturated
-        # Fresnel cannot be expressed by the same transmission rule.
+        # Fresnel cannot be expressed by the same transmission rule (Tint3 == Tint2),
+        # while bright finishes still receive ClearDay's bloom highlight bound (#810).
         for body in ({"MetalScale": 0.03}, {"FresnelScalar": 1.1}):
             q = paint.shade(paint.ForzaColour(1, WHITE.rgb, True, "White", body))
-            self.assertEqual(q["g_vec3TintColour2"][:3], paint.swatch_albedo(WHITE.rgb, relative=False))
+            expected = tuple(map(float, paint.albedo_for(np.array(WHITE.rgb) / 255, relative=False, bloom=True)))
+            self.assertEqual(q["g_vec3TintColour2"][:3], expected)
             self.assertEqual(q["g_vec3TintColour3"], q["g_vec3TintColour2"])
+            q_mid = paint.shade(paint.ForzaColour(1, GREY.rgb, True, "Gray", body))
+            self.assertEqual(q_mid["g_vec3TintColour2"][:3], paint.swatch_albedo(GREY.rgb, relative=False))
+            self.assertEqual(q_mid["g_vec3TintColour3"], q_mid["g_vec3TintColour2"])
 
     def test_conflicting_paint_colour_is_not_a_dark_pigment_source(self):
         colour = paint.ForzaColour(1, (0, 35, 0), False, "", {"PaintColor": (0.4, 0.3, 0.2)})
@@ -331,12 +339,17 @@ class ClearCoat(unittest.TestCase):
         # bright-pass saturation (1 + LA_REF + BLOOM_THRESHOLD = 1.70) while keeping sheen > 0.
         silver = paint.ForzaColour(6, (0xD6, 0xD6, 0xD4), True, "Silver")
         q_silver = paint.shade(silver)
+        a_orig = np.array(paint.swatch_albedo(silver.rgb))
         a_silver = np.array(q_silver["g_vec3TintColour2"][:3])
         s2i_silver = q_silver["g_hSecondSpecularIntensity"]
         self.assertGreater(s2i_silver, 0)
         self.assertLess(s2i_silver, 0.12)
+        # Sheen cap is budgeted on the original pre-bloom pigment so highlight
+        # compression never buys back extra broad specular.
+        y_orig = paint.diffuse_peak(a_orig) + float((s2i_silver * paint._DSF_SPEC_RGB * a_orig) @ paint.REC601)
+        self.assertAlmostEqual(y_orig, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD, delta=2e-3)
         y_peak = paint.diffuse_peak(a_silver) + float((s2i_silver * paint._DSF_SPEC_RGB * a_silver) @ paint.REC601)
-        self.assertAlmostEqual(y_peak, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD, delta=2e-3)
+        self.assertLessEqual(y_peak, 1.0 + paint.LA_REF + paint.BLOOM_THRESHOLD + 2e-3)
 
         # Pearl white already spent its broad-lobe budget before the bloom
         # correction. Reducing the pigment must not buy back extra sheen.
@@ -399,6 +412,85 @@ class ClearCoat(unittest.TestCase):
             "g_hSecondSpecularPower",
         ):
             self.assertIn(name, q)
+
+
+class HighlightSeparation(unittest.TestCase):
+    @staticmethod
+    def _panel_srgb(colour: paint.ForzaColour, la: float = paint.LA_REF) -> np.ndarray:
+        q = paint.shade(colour)
+        hdr = paint.LIGHT_REF * np.array(paint.apparent(q))
+        y601 = max(float(hdr @ paint.REC601), 1e-4)
+        alpha = min(1.0, max(0.0, y601 - (la + paint.BLOOM_THRESHOLD))) / y601
+        return np.round(255 * paint.screen(hdr * (1.0 + paint.BLOOM_GAIN * alpha), la)).astype(int)
+
+    def test_veyron_light_finishes_stay_distinct(self):
+        # BUG_Veyron_09 sequences 4 (245, 242, 236) and 6 (215, 211, 204) (#810).
+        seq4 = paint.ForzaColour(4, (245, 242, 236), True, "White")
+        seq6 = paint.ForzaColour(6, (215, 211, 204), True, "White")
+        for use_fallback in (False, True):
+            ctx = mock.patch.dict(os.environ, {}, clear=False) if use_fallback else contextlib.nullcontext()
+            with ctx:
+                if use_fallback:
+                    os.environ.pop("DSF_GAME_DIR", None)
+                for la in (0.116, paint.LA_REF, 0.37):
+                    s4 = self._panel_srgb(seq4, la)
+                    s6 = self._panel_srgb(seq6, la)
+                    self.assertGreaterEqual(int(np.abs(s4 - s6).max()), 14)
+                    self.assertGreater(paint._lab(s4)[0] - paint._lab(s6)[0], 4.0)
+
+    def test_upper_neutral_ramp_is_strictly_monotonic(self):
+        # Neutral 170..255 must rise monotonically without flattening at ~215 (#810),
+        # and pure white (255, 255, 255) must still sit at ClearDay's bloom ceiling.
+        prev_l = -1.0
+        for v in range(170, 256):
+            q = paint.shade(paint.ForzaColour(1, (v, v, v), False, "White"))
+            app = np.array(paint.apparent(q))
+            lstar = float(paint._lab(255 * paint.screen(paint.LIGHT_REF * app))[0])
+            self.assertGreaterEqual(lstar, prev_l - 1e-4)
+            prev_l = lstar
+        # Separation across the old flat zone (215..255) must be substantial.
+        s215 = self._panel_srgb(paint.ForzaColour(1, (215, 215, 215), False, "White"))
+        s255 = self._panel_srgb(paint.ForzaColour(1, (255, 255, 255), False, "White"))
+        self.assertGreaterEqual(int(s255.min() - s215.max()), 20)
+        # Pure white hits the exact ClearDay uniform-field bloom knee.
+        t2_white = np.array(paint.shade(paint.ForzaColour(1, (255, 255, 255), False, "White"))["g_vec3TintColour2"][:3])
+        self.assertAlmostEqual(t2_white.max(), paint.knee(t2_white, bloom=True), places=5)
+
+    def test_issue_810_pairs_preserve_lightness_order(self):
+        # All 5 CIE L* pairs and both Rec.709 pairs newly reversed in #809 must preserve order.
+        pairs = (
+            (paint.ForzaColour(7, (227, 214, 186), False, ""), paint.ForzaColour(9, (253, 230, 153), False, "")),
+            (paint.ForzaColour(5, (227, 217, 142), False, ""), paint.ForzaColour(6, (166, 230, 207), False, "")),
+            (paint.ForzaColour(6, (237, 219, 145), False, ""), paint.ForzaColour(10, (216, 217, 212), False, "")),
+            (paint.ForzaColour(9, (211, 222, 27), True, ""), paint.ForzaColour(10, (243, 255, 127), True, "")),
+            (
+                paint.ForzaColour(7, (186, 228, 244), True, "", {"MetalScale": 0.03}),
+                paint.ForzaColour(11, (240, 240, 240), True, ""),
+            ),
+            (paint.ForzaColour(3, (243, 199, 98), True, ""), paint.ForzaColour(14, (138, 255, 102), True, "")),
+        )
+        for c1, c2 in pairs:
+            with self.subTest(c1=c1.rgb, c2=c2.rgb):
+                s1, s2 = self._panel_srgb(c1), self._panel_srgb(c2)
+                self.assertGreater(
+                    (paint._lab(c1.rgb)[0] - paint._lab(c2.rgb)[0]) * (paint._lab(s1)[0] - paint._lab(s2)[0]), 0
+                )
+                y1_src, y2_src = float(np.array(c1.rgb) @ paint.REC709), float(np.array(c2.rgb) @ paint.REC709)
+                y1_out, y2_out = float(s1 @ paint.REC709), float(s2 @ paint.REC709)
+                if abs(y1_src - y2_src) > 3.0:
+                    self.assertGreater((y1_src - y2_src) * (y1_out - y2_out), 0)
+
+    def test_pure_white_and_layered_white_stay_within_bloom_ceiling(self):
+        # No #733 bloom regression on 370Z [3], Evo VI [0], or RAV4 MetalScale white.
+        for colour in (
+            paint.ForzaColour(1, (255, 255, 255), False, "White"),
+            WHITE,
+            paint.ForzaColour(1, (255, 255, 245), True, "White", {"MetalScale": 0.03}),
+        ):
+            q = paint.shade(colour)
+            t2 = np.array(q["g_vec3TintColour2"][:3])
+            self.assertLessEqual(t2.max(), paint.knee(t2, bloom=True) + 1e-6)
+            self.assertEqual(q["g_hSecondSpecularIntensity"], 0.0)
 
 
 class Palette(unittest.TestCase):

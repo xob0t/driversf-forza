@@ -410,6 +410,7 @@ def _sync_grade_cache() -> tuple[str, str]:
     if key != _GRADE_STATE["active_key"]:
         _swatch_albedo_cached.cache_clear()
         _bounded_swatch_cached.cache_clear()
+        _highlight_bounds_cached.cache_clear()
         _GRADE_STATE["active_key"] = key
     return key
 
@@ -419,6 +420,7 @@ def _clear_grade_caches() -> None:
     fallback_grade_lut.cache_clear()
     _swatch_albedo_cached.cache_clear()
     _bounded_swatch_cached.cache_clear()
+    _highlight_bounds_cached.cache_clear()
     _GRADE_STATE["active_key"] = None
 
 
@@ -550,18 +552,7 @@ def _solve(t_lin: np.ndarray, light: float, la: float, iters: int, black=0.0) ->
     return a
 
 
-def albedo_for(
-    srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True, bloom: bool = False
-) -> np.ndarray:
-    """Solve for pre-coat albedo through exposure, Reinhard, grade and sRGB.
-
-    Preserve the swatch's linear RGB differences above grade black (section 8).
-    Layered finishes keep the absolute target from section 7 (relative=False).
-    For targets beyond the knee, search for a dimmer swatch in linear light.
-    """
-    target = np.asarray(srgb, np.float64)
-    t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
-    black = grade_lut()[0, 0, 0] if relative else 0.0
+def _solve_bounded(t_lin: np.ndarray, light: float, la: float, iters: int, black, *, bloom: bool) -> np.ndarray:
     a = _solve(t_lin, light, la, iters, black)
     cap = knee(a, la, bloom=bloom)
     # _solve clamps channels to 1. At that bound we must still search for a dimmer
@@ -581,6 +572,73 @@ def albedo_for(
     # limit on that ray so adjacent clipped neutrals share the same peak
     # irrespective of the bisection's final step.
     return best * (knee(best, la, bloom=True) / best.max()) if bloom else best
+
+
+def _compute_highlight_bounds(light: float, la: float) -> tuple[float, float]:
+    """(Y_onset, W_ref): ClearDay neutral display-linear luminance on `light` at
+    0CFF7616 bright-pass onset (diffuse_peak == la + BLOOM_THRESHOLD) and at the
+    uniform-field Reinhard white point (section 9). Both follow directly from
+    the active grade LUT and ClearDay's post-processing shaders (zero fitting)."""
+    black = grade_lut()[0, 0, 0]
+    onset = la + BLOOM_THRESHOLD
+    lo, hi = 0.0, 1.0
+    for _ in range(32):
+        mid = (lo + hi) / 2
+        a = _solve(np.full(3, mid), light, la, 60, black)
+        if diffuse_peak(a, luma=REC601) < onset:
+            lo = mid
+        else:
+            hi = mid
+    y_onset = (lo + hi) / 2
+    a_white = _solve_bounded(np.ones(3), light, la, 60, black, bloom=True)
+    w_ref = float(grade3d(tonemap(light * a_white, exposure(la))).mean())
+    return y_onset, w_ref
+
+
+@functools.cache
+def _highlight_bounds_cached(light: float, la: float) -> tuple[float, float]:
+    return _compute_highlight_bounds(light, la)
+
+
+def highlight_bounds(light: float = LIGHT_REF, la: float = LA_REF) -> tuple[float, float]:
+    """ClearDay neutral display-linear (Y_onset, W_ref) for the active grade LUT."""
+    if grade_lut is not _DEFAULT_GRADE_LUT:
+        return _compute_highlight_bounds(light, la)
+    _sync_grade_cache()
+    return _highlight_bounds_cached(light, la)
+
+
+def _bloom_target(t_lin: np.ndarray, light: float, la: float) -> np.ndarray:
+    """Map source linear luminance above ClearDay bright-pass onset [Y_onset, 1]
+    affinely onto ClearDay's bloom-bounded headroom [Y_onset, W_ref], preserving
+    linear RGB ratios (hue). Below Y_onset the bright pass is inactive and the
+    target is unchanged (paint-re.md section 9, #810)."""
+    y_onset, w_ref = highlight_bounds(light, la)
+    y = float(t_lin @ REC709)
+    if y <= y_onset or y_onset >= 1.0 or w_ref <= y_onset:
+        return t_lin
+    y_tgt = y_onset + (y - y_onset) * (w_ref - y_onset) / (1.0 - y_onset)
+    return t_lin * (y_tgt / y)
+
+
+def albedo_for(
+    srgb, light: float = LIGHT_REF, la: float = LA_REF, iters: int = 60, *, relative: bool = True, bloom: bool = False
+) -> np.ndarray:
+    """Solve for pre-coat albedo through exposure, Reinhard, grade and sRGB.
+
+    Preserve the swatch's linear RGB differences above grade black (section 8).
+    Layered finishes keep the absolute target from section 7 (relative=False).
+    With bloom=True, map highlights above ClearDay's 0CFF7616 bright-pass onset
+    into the uniform-field Reinhard headroom [Y_onset, W_ref] before solving so
+    light finishes stay distinct without exceeding Reinhard white (#810).
+    For targets beyond the knee, search for a dimmer swatch in linear light.
+    """
+    target = np.asarray(srgb, np.float64)
+    t_lin = np.where(target <= 0.04045, target / 12.92, ((target + 0.055) / 1.055) ** 2.4)
+    if bloom:
+        t_lin = _bloom_target(t_lin, light, la)
+    black = grade_lut()[0, 0, 0] if relative else 0.0
+    return _solve_bounded(t_lin, light, la, iters, black, bloom=bloom)
 
 
 @functools.cache
@@ -796,19 +854,30 @@ def diffuse_scales(base: np.ndarray) -> np.ndarray:
 
 
 @functools.cache
-def _bounded_swatch_cached(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
-    return tuple(map(float, albedo_for(np.array(rgb) / 255, bloom=True)))
+def _bounded_swatch_cached(rgb: tuple[int, int, int], *, relative: bool) -> tuple[float, float, float]:
+    return tuple(map(float, albedo_for(np.array(rgb) / 255, relative=relative, bloom=True)))
 
 
-def _bounded_swatch(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+def _bounded_swatch(rgb: tuple[int, int, int], *, relative: bool = True) -> tuple[float, float, float]:
     if grade_lut is not _DEFAULT_GRADE_LUT:
-        return tuple(map(float, albedo_for(np.array(rgb) / 255, bloom=True)))
+        return tuple(map(float, albedo_for(np.array(rgb) / 255, relative=relative, bloom=True)))
     _sync_grade_cache()
-    return _bounded_swatch_cached(rgb)
+    return _bounded_swatch_cached(rgb, relative=relative)
 
 
 _bounded_swatch.cache_clear = _bounded_swatch_cached.cache_clear  # type: ignore[attr-defined]
 _bounded_swatch.cache_info = _bounded_swatch_cached.cache_info  # type: ignore[attr-defined]
+
+
+def _needs_bloom_map(albedo: np.ndarray, rgb: tuple[int, int, int]) -> bool:
+    """True when the swatch enters ClearDay's bright-pass highlight range or
+    its pre-bloom diffuse peak exceeds Reinhard white after 6-pass bloom."""
+    y_onset, _ = highlight_bounds()
+    y_src = float(np.array([srgb_to_linear(c / 255) for c in rgb]) @ REC709)
+    if y_src > y_onset:
+        return True
+    peak = diffuse_peak(albedo)
+    return peak > LA_REF + BLOOM_THRESHOLD and float(_diffuse_scale(albedo, peak)) < 1.0
 
 
 def _transmitted_finish(albedo: tuple, body: dict, rgb: tuple[int, int, int]) -> tuple:
@@ -825,10 +894,10 @@ def _transmitted_finish(albedo: tuple, body: dict, rgb: tuple[int, int, int]) ->
     # Like sheen_knee, zero pigment contributes no broad light at any intensity.
     y_spec = float((_DSF_SPEC_RGB * base) @ REC601)
     cap = max(0.0, ceiling - peak) / y_spec if y_spec > 0 else math.inf
-    if peak > LA_REF + BLOOM_THRESHOLD and _diffuse_scale(base, peak) < 1:
-        # Solve for a dimmer linear swatch through the grade. Applying a
-        # common scale after inversion exaggerates off-white colour casts.
-        base = np.asarray(_bounded_swatch(rgb))
+    if _needs_bloom_map(base, rgb):
+        # Map highlights above bright-pass onset into ClearDay's uniform-field
+        # Reinhard headroom and solve through the grade so hues stay on ray (#810).
+        base = np.asarray(_bounded_swatch(rgb, relative=True))
     # FH1 0x7a3e8 and FM4 0x16600: Schlick transmission. Both GPCH 14/26
     # and the decal shaders mix the two tints before lighting and broad sheen.
     return tuple(map(float, base)), tuple(map(float, base * (1 - scalar))), 5.0, f0, cap
@@ -844,12 +913,13 @@ def shade(colour: ForzaColour) -> dict:
         and 0 <= body["FresnelScalar"] <= 1
         and body["FresnelIndex"] > 0
     )
-    c2 = c3 = swatch_albedo(tuple(colour.rgb), relative=single)
+    rgb = tuple(colour.rgb)
+    c2 = c3 = swatch_albedo(rgb, relative=single)
     power, bias = 10.0, 0.01
     scale = min(float(body.get("TwoToneScale", 0.0)), 1.0)
     coat = clear_coat(body)
     if single:
-        c2, c3, power, bias, sheen_cap = _transmitted_finish(c2, body, tuple(colour.rgb))
+        c2, c3, power, bias, sheen_cap = _transmitted_finish(c2, body, rgb)
     elif scale > 0 and "TwoToneColor" in body:
         swatch = np.array([srgb_to_linear(c / 255) for c in colour.rgb])
         facing = swatch + scale * (np.array(body["TwoToneColor"][:3]) - swatch)
@@ -858,6 +928,8 @@ def shade(colour: ForzaColour) -> dict:
         sheen_cap = min(sheen_knee(c2), sheen_knee(c3))
     else:
         sheen_cap = sheen_knee(c2)
+        if _needs_bloom_map(np.asarray(c2), rgb):
+            c2 = c3 = _bounded_swatch(rgb, relative=False)
     if coat["g_hSecondSpecularIntensity"] > sheen_cap:
         coat["g_hSecondSpecularIntensity"] = round(sheen_cap, 4)
     return {
