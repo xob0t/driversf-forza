@@ -150,6 +150,164 @@ class PanelBinding(unittest.TestCase):
         together = plan.assignment(plan.car.body, 2)
         self.assertEqual([together[id(sub), k] for k in range(4)], [bumper, left, right, left])
 
+    def _mixed_mount_plan(self):
+        left, right = (14, 17), (13, 16)
+        mirror_l, mirror_r = (12, 14), (10, 12)
+        wing_l, f_bumper, f_struct, r_bumper = (16, 19), (17, 20), (0, 15), (23, 27)
+        records = {
+            (0, 0): 38,
+            f_struct: 37,
+            left: 50,
+            right: 51,
+            mirror_l: 40,
+            mirror_r: 41,
+            wing_l: 33,
+            f_bumper: 35,
+            r_bumper: 36,
+        }
+        host_pts = {
+            (0, 0): [(0.0, 1.0, 1.0)],
+            f_struct: [(0.0, 0.5, 2.0)],
+            wing_l: [(0.8, 0.5, 1.0)],
+            f_bumper: [(0.0, 0.0, 2.0)],
+            r_bumper: [(0.0, 0.0, -2.0)],
+        }
+        plan = _plan(host_pts, records)
+        plan._assign, plan._members, plan.report = {}, {}, {}
+        plan._host_cache = plan.independent = None
+        plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+
+        def side_panel(roles, centre):
+            if 50 in roles:
+                return left if centre[0] >= 0 else right
+            if 40 in roles:
+                return mirror_l if centre[0] >= 0 else mirror_r
+            return None
+
+        plan._side_panel = side_panel
+        return plan, SimpleNamespace(
+            left=left,
+            right=right,
+            mirror_l=mirror_l,
+            mirror_r=mirror_r,
+            wing_l=wing_l,
+            f_bumper=f_bumper,
+            f_struct=f_struct,
+            r_bumper=r_bumper,
+        )
+
+    @staticmethod
+    def _box_quad(x0, x1, y0, y1, z0, z1):
+        """A quad in Forza space (negated x and z in DSF)."""
+        return [(-x0, y0, -z0), (-x1, y0, -z1), (-x1, y1, -z1), (-x0, y1, -z0)]
+
+    def test_mixed_mirror_and_cab_markers_separate_from_headlights(self):
+        plan, p = self._mixed_mount_plan()
+        # Body surfaces: front structure around the headlamp, chassis roof and flank.
+        body = _quad_section(
+            "body",
+            [
+                ("body", self._box_quad(0.6, 1.0, 0.3, 0.7, 2.4, 2.7)),  # front structure
+                ("body", self._box_quad(-0.3, 0.3, 1.0, 1.0, 1.4, 1.6)),  # cab roof (chassis)
+                ("body", self._box_quad(1.2, 1.2, -0.2, 0.1, 0.8, 1.2)),  # flank (chassis)
+            ],
+        )
+        mirror_l = _quad_section("mirrorL", [("plastic2", self._box_quad(1.25, 1.35, 0.95, 1.1, 0.95, 1.1))])
+        # Mixed taillightR holding: headlamp, mirror marker, centre cab marker (straddling x=0),
+        # side marker, and rear tail lamp; plus coarse LOD 2 where mirrorL is absent.
+        lamps = _quad_section(
+            "taillightR",
+            [
+                ("hidhead", self._box_quad(0.7, 0.9, 0.4, 0.6, 2.5, 2.65)),
+                ("indicator_left", self._box_quad(1.26, 1.31, 0.98, 1.05, 1.0, 1.06)),
+                ("slorange", self._box_quad(-0.05, 0.05, 1.0, 1.04, 1.48, 1.52)),
+                ("slorange", self._box_quad(1.2, 1.21, -0.1, 0.0, 0.95, 1.05)),
+                ("taillight2S", self._box_quad(0.7, 0.9, 0.4, 0.6, -2.5, -2.4)),
+            ],
+        )
+        # LOD 2 coarse mirror marker (mirrorL has no LOD 2)
+        coarse_sub = carbin.SubSection("indicator_left", 2, 4, (0.0, 1.0, 0.0, 1.0), list(lamps.subsections[1].indices))
+        lamps.subsections.append(coarse_sub)
+
+        def vote(points, allowed, *_):
+            out = []
+            for pt in points:
+                if p.r_bumper in allowed:
+                    out.append(p.r_bumper)
+                elif pt[2] > 2.0 and p.f_struct in allowed:
+                    out.append(p.f_struct)
+                else:
+                    out.append(plan.chassis)
+            return out
+
+        plan._nearest_pairs = vote
+        plan.car = SimpleNamespace(body=[body, mirror_l, lamps])
+        a1 = plan.assignment(plan.car.body, 1)
+        head_sub, mir_sub, roof_sub, side_sub, tail_sub = lamps.subsections[:5]
+        self.assertEqual(a1[id(head_sub), 0], p.left)
+        self.assertEqual(a1[id(mir_sub), 0], p.mirror_l)
+        # Centre roof marker straddles x = 0 and stays wholly on chassis (not split across 50/51).
+        self.assertEqual([a1[id(roof_sub), k] for k in range(2)], [plan.chassis, plan.chassis])
+        self.assertEqual(a1[id(side_sub), 0], plan.chassis)
+        self.assertEqual(a1[id(tail_sub), 0], p.r_bumper)
+        # Coarse LOD 2 still resolves mirror marker to mirrorL using finest-LOD mounts.
+        a2 = plan.assignment(plan.car.body, 2)
+        self.assertEqual(a2[id(coarse_sub), 0], p.mirror_l)
+
+    def test_mixed_bumper_wing_and_headlamp_overlap_rules(self):
+        plan, p = self._mixed_mount_plan()
+        body = _quad_section(
+            "body",
+            [
+                ("body", self._box_quad(0.5, 0.9, 0.3, 0.7, 1.9, 2.3)),  # front structure near headlamp + nose fog
+                ("body", self._box_quad(0.84, 0.86, 0.0, 0.1, 0.9, 1.1)),  # wing front +x
+            ],
+        )
+        # Coarse LOD 2 body where the wing triangle switches to chassis
+        coarse_body = carbin.SubSection("body", 2, 4, (0.0, 1.0, 0.0, 1.0), list(body.subsections[1].indices))
+        body.subsections.append(coarse_body)
+        bumper = _quad_section("bumperFa", [("body", self._box_quad(0.5, 0.7, -0.45, -0.3, 2.05, 2.2))])
+        lamps = _quad_section(
+            "taillightR",
+            [
+                ("hidhead", self._box_quad(0.55, 0.85, 0.35, 0.6, 1.95, 2.25)),  # main headlamp
+                ("slinlorange", self._box_quad(0.65, 0.75, 0.42, 0.52, 2.05, 2.15)),  # disconnected bulb INSIDE head
+                ("fogwhite", self._box_quad(0.55, 0.65, -0.4, -0.32, 2.1, 2.15)),  # bumper fog on bumperFa
+                ("indicator_left", self._box_quad(0.85, 0.86, 0.02, 0.06, 0.96, 1.04)),  # wing side repeater
+                ("fogwhite", self._box_quad(0.55, 0.65, 0.62, 0.68, 2.05, 2.15)),  # separate pod on front structure
+            ],
+        )
+        coarse_wing_ind = carbin.SubSection(
+            "indicator_left", 2, 4, (0.0, 1.0, 0.0, 1.0), list(lamps.subsections[3].indices)
+        )
+        lamps.subsections.append(coarse_wing_ind)
+        lod_seen = []
+
+        def vote(points, allowed, *_):
+            lod_seen.append(len(points))
+            out = []
+            for pt in points:
+                if pt[2] > 1.5 and p.f_struct in allowed:
+                    out.append(p.f_struct)
+                elif len(lod_seen) == 1 and p.wing_l in allowed:
+                    out.append(p.wing_l)
+                else:
+                    out.append(plan.chassis)
+            return out
+
+        plan._nearest_pairs = vote
+        plan.car = SimpleNamespace(body=[body, bumper, lamps])
+        a1 = plan.assignment(plan.car.body, 1)
+        head_sub, inner_sub, bfog_sub, wing_sub, sfog_sub = lamps.subsections[:5]
+        self.assertEqual(a1[id(head_sub), 0], p.left)
+        self.assertEqual(a1[id(inner_sub), 0], p.left)  # overlapping bulb stays on headlight
+        self.assertEqual(a1[id(bfog_sub), 0], p.f_bumper)  # bumper fog -> front bumper
+        self.assertEqual(a1[id(wing_sub), 0], p.wing_l)  # wing repeater -> wing front +x
+        self.assertEqual(a1[id(sfog_sub), 0], p.left)  # front structure pod stays on headlight
+        # Coarse LOD 2 wing repeater keeps finest-LOD mount (wing front +x) despite coarse body voting chassis.
+        a2 = plan.assignment(plan.car.body, 2)
+        self.assertEqual(a2[id(coarse_wing_ind), 0], p.wing_l)
+
     def test_rigid_panels_use_the_chassis_transform(self):
         # Doors and wings swing on vanilla cars (forceOpenPanels, crashes); a
         # converted door is a patch of the one-piece Forza skin, so it keeps
