@@ -28,6 +28,7 @@ int mod_lua_bootstrap_selftest(const char* dir);
 int mod_traffic_selftest();
 int mod_rear_hubs_selftest();
 int mod_popup_lamps_selftest();
+int mod_headlights_selftest();
 long mod_render_dropped();
 uint32_t mod_render_submodel_overflow_allocs();
 uint32_t mod_render_submodel_slabs();
@@ -212,6 +213,7 @@ static int mismatch_test()
 {
     *(BYTE*)0x008A459F ^= 0xFF;   // rear hubs: changed role field displacement
     *(BYTE*)0x0087D7F4 ^= 0xFF;   // popup lamps: changed beacon call displacement
+    *(BYTE*)0x005988BE ^= 0xFF;   // headlights: changed InputMgr::Update call displacement (second site)
     *(BYTE*)0x008FC400 ^= 0xFF;   // archive: last replaced function ("open in memory")
     *(BYTE*)0x008353A0 ^= 0xFF;   // locale: last string-lookup function (LookupByStr)
     *(BYTE*)0x00711411 ^= 0xFF;   // garage: maker index read, late in the maker-group edits
@@ -228,6 +230,8 @@ static int mismatch_test()
 #undef DSF_MODULE
     CHECK(*(BYTE*)0x008A45B8 == 0x0F);                              // rear hubs: original jne
     CHECK(*(BYTE*)0x0087D7F3 == 0xE8 && *(BYTE*)0x0087D7F4 == (0x28 ^ 0xFF));  // popup lamps: stood down
+    CHECK(*(BYTE*)0x00538570 == 0xE8 && *(int*)0x00538571 == 0x0027036B);      // headlights: first site left vanilla
+    CHECK(*(BYTE*)0x005988BD == 0xE8 && *(BYTE*)0x005988BE == (0x4E ^ 0xFF));  // headlights: second site stood down
     CHECK(memcmp((void*)0x005E7E04, kFakeHook, 5) == 0);               // lua bootstrap: stood down cleanly
     CHECK(*(BYTE*)0x005E7DB7 == 0x68 && *(unsigned*)0x005E7DB8 != 0x005E4AB0);  // lua heap still applied
     CHECK(*(BYTE*)0x008FB340 == 0x8B && *(BYTE*)0x008FBE90 == 0x53);    // archive: no site replaced
@@ -681,6 +685,7 @@ int main(int argc, char** argv)
     CHECK(mod_traffic_selftest() == 0);
     CHECK(mod_rear_hubs_selftest() == 0);
     CHECK(mod_popup_lamps_selftest() == 0);
+    CHECK(mod_headlights_selftest() == 0);
     printf("%s (%d failures); log: %s\\dsfcars.log\n", failures ? "FAILED" : "ok", failures, dsf_plugin_dir());
     return failures ? 1 : 0;
 }
