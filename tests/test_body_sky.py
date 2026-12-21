@@ -22,6 +22,11 @@ def _quad(y: float = 1.0, *, face_down: bool = True) -> np.ndarray:
     return c[[[0, 2, 1], [0, 3, 2]]]
 
 
+def _slab(y: float = 1.0, thickness: float = 0.05) -> np.ndarray:
+    """Horizontal solid slab spanning `[y, y + thickness]` (front face down at `y`, back face up at `y + thickness`)."""
+    return np.concatenate((_quad(y, face_down=True), _quad(y + thickness, face_down=False)))
+
+
 def test_open_cosine_hemisphere_matches_analytic_sky():
     """With no occluders, cosine-weighted sky visibility reproduces (1 + n_y) / 2."""
     hemi = v._body_hemisphere(1 << 16)
@@ -38,22 +43,59 @@ def test_open_cosine_hemisphere_matches_analytic_sky():
     assert down == 0.0
 
 
-def test_single_sided_occlusion_and_ground_plane():
-    """Front-facing overhead geometry blocks sky; backfaces and sub-horizon geometry do not."""
+def test_solid_entry_before_exit_and_ground_plane():
+    """Real solids ([F, B] with t_F < t_B) block sky; lone front/back sheets, [B, F], and ground behave geometrically."""
     pts = [[0.0, 0.0, 0.0]]
     nrm = [[0.0, 1.0, 0.0]]
-    # Overhead roof facing down (-y): front-face hits rays travelling +y.
-    (blocked,) = v.body_sky(pts, nrm, _quad(0.5, face_down=True))
+    # Real overhead solid slab (downward underside at y=0.5, upward topside at y=0.55): blocks sky.
+    (blocked,) = v.body_sky(pts, nrm, _slab(0.5))
     assert blocked < 0.25
-    # Same roof facing up (+y): back-face does not block rays from below.
-    (backface,) = v.body_sky(pts, nrm, _quad(0.5, face_down=False))
-    assert backface == 1.0
-    # Sheet below the vertex cannot occlude upward sky rays.
-    (below,) = v.body_sky(pts, nrm, _quad(-0.5, face_down=True))
+    # Lone downward-facing sheet (no exit face behind it, e.g. poking underside liner): does not block.
+    (lone_front,) = v.body_sky(pts, nrm, _quad(0.5, face_down=True))
+    assert lone_front == 1.0
+    # Lone upward-facing sheet (back-face only, e.g. floating outward decal): does not block.
+    (lone_back,) = v.body_sky(pts, nrm, _quad(0.5, face_down=False))
+    assert lone_back == 1.0
+    # Reversed [B, F] pair (exit face at y=0.5 before entry face at y=0.55): does not block.
+    reversed_bf = np.concatenate((_quad(0.5, face_down=False), _quad(0.55, face_down=True)))
+    (rev_open,) = v.body_sky(pts, nrm, reversed_bf)
+    assert rev_open == 1.0
+    # Solid slab below the vertex cannot occlude upward sky rays.
+    (below,) = v.body_sky(pts, nrm, _slab(-0.5))
     assert below == 1.0
     # Downward-facing normal hits the infinite ground plane -> 0 regardless of occluders.
     (under,) = v.body_sky(pts, [[0.0, -1.0, 0.0]], [])
     assert under == 0.0
+
+
+def test_poking_underside_liner_on_curved_panel_does_not_crush_ao():
+    """#895: a coarse inward-facing underside liner bulging 0.5 mm outside a curved outer skin
+    must not crush outer-skin sky visibility, while a real solid occluder above still blocks."""
+    # Curved outer hood vertex at y=0.0 facing +y; coarse underside liner bulges to y=+0.0005 facing -y.
+    pts = [[0.0, 0.0, 0.0]]
+    nrm = [[0.0, 1.0, 0.0]]
+    outer_skin = _quad(0.0, face_down=False)
+    poking_liner = _quad(0.0005, face_down=True)
+    # Without any real solid above: outer skin sees full open sky despite the poking underside liner.
+    (open_with_liner,) = v.body_sky(pts, nrm, np.concatenate((outer_skin, poking_liner)))
+    assert open_with_liner == 1.0
+    # Even if a grazing outward sheet sits at y=0.0002 below the poking liner ([B, F]), still open.
+    grazing_outer = _quad(0.0002, face_down=False)
+    (open_bf,) = v.body_sky(pts, nrm, np.concatenate((grazing_outer, poking_liner)))
+    assert open_bf == 1.0
+    # With a real overhead solid slab above the poking liner ([F_liner, F_solid, B_solid]): still blocked.
+    (blocked_with_solid,) = v.body_sky(pts, nrm, np.concatenate((outer_skin, poking_liner, _slab(0.3))))
+    assert blocked_with_solid < 0.15
+    # Verify exact native vs Python parity on all three scenes.
+    if _accel.load() is not None:
+        for tris in (
+            np.concatenate((outer_skin, poking_liner)),
+            np.concatenate((grazing_outer, poking_liner)),
+            np.concatenate((outer_skin, poking_liner, _slab(0.3))),
+        ):
+            with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
+                py_res = v.body_sky(pts, nrm, tris)
+            assert v.body_sky(pts, nrm, tris) == py_res
 
 
 def test_body_sky_native_parity():
@@ -74,22 +116,27 @@ def test_body_sky_native_parity():
     # Exact triangle-boundary regression point (must agree bit-for-bit between C++ and NumPy).
     edge_pt = [[0.011650405297665346, -0.10221567416492217, -0.004529686126005999]]
     edge_nrm = [[0.0, 1.0, 0.0]]
-    edge_tri = _quad(0.0, face_down=True)[:1]
+    edge_tri = np.concatenate((_quad(0.0, face_down=True)[:1], _quad(0.05, face_down=False)))
     with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
         edge_py = v.body_sky(edge_pt, edge_nrm, edge_tri)
     assert v.body_sky(edge_pt, edge_nrm, edge_tri) == edge_py
 
     # BVH slab-boundary regression point (distant triangles trigger a native BVH split; both
-    # paths must agree bit-for-bit and match the unsplit 4-triangle result).
+    # paths must agree bit-for-bit and match the unsplit result).
     bvh_pt = [[0.9990420222238586, -0.009862812094883317, 0.0019415917646145918]]
     bvh_nrm = [[0.0, 1.0, 0.0]]
     bvh_tris = np.concatenate(
-        (_quad(0.0, face_down=True)[:1], _quad(0.0, face_down=True) + [3, 0, 0], _quad(0.0, face_down=True) + [3, 0, 2])
+        (
+            _quad(0.0, face_down=True)[:1],
+            _quad(0.05, face_down=False),
+            _slab(0.0) + [3, 0, 0],
+            _slab(0.0) + [3, 0, 2],
+        )
     )
     with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
         bvh_py = v.body_sky(bvh_pt, bvh_nrm, bvh_tris)
     assert v.body_sky(bvh_pt, bvh_nrm, bvh_tris) == bvh_py
-    assert v.body_sky(bvh_pt, bvh_nrm, bvh_tris[:4]) == bvh_py
+    assert v.body_sky(bvh_pt, bvh_nrm, bvh_tris[:3]) == bvh_py
 
 
 def test_car_render_sky_occlusion_preserves_near_downward_normals():
@@ -108,9 +155,9 @@ def test_car_render_sky_occlusion_preserves_near_downward_normals():
 
 
 def test_close_separate_occluder_2mm_not_skipped():
-    """A distinct occluder 2 mm above the receiver blocks sky (BODY_SKY_EPS = 0.1 mm)."""
+    """A distinct solid occluder 2 mm above the receiver blocks sky (BODY_SKY_EPS = 0.1 mm)."""
     assert v.BODY_SKY_EPS == 1e-4
-    (blocked,) = v.body_sky([[0.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]], _quad(0.002, face_down=True))
+    (blocked,) = v.body_sky([[0.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]], _slab(0.002, thickness=0.002))
     assert blocked < 0.05
 
 
@@ -119,10 +166,11 @@ def test_exact_deduplication_is_order_independent():
     y_quad = v.BODY_SKY_EPS + 2e-5
     pts = [[0.0, 0.0, 0.0], [0.0, 4e-5, 0.0]]
     nrm = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
-    tri = _quad(y_quad, face_down=True)
+    tri = _slab(y_quad, thickness=0.01)
     fwd = v.body_sky(pts, nrm, tri)
     rev = v.body_sky(pts[::-1], nrm[::-1], tri)
-    # y=0 starts at eps < y_quad (blocked); y=4e-5 starts at eps+4e-5 > y_quad (unblocked = 1.0).
+    # y=0 starts at eps < y_quad (enters bottom at y_quad, exits top -> blocked);
+    # y=4e-5 starts at eps+4e-5 > y_quad (inside slab, hits only top back face -> open = 1.0).
     assert fwd[0] < 0.1 and fwd[1] == 1.0
     assert rev == fwd[::-1]
 
@@ -149,17 +197,31 @@ def test_invalid_ray_count_raises_value_error():
 def test_uncropped_occluders_invariant_to_culling():
     """Passing complete uncropped occluders keeps sky identical after section culling."""
 
-    def make_sec(name: str, pts, nrm) -> carbin.Section:
+    def make_sec(name: str, pts, nrm, idx=None) -> carbin.Section:
         verts = [
             carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), tuple(n), b"\x69\x00\x00\x00")
             for p, n in zip(pts, nrm, strict=True)
         ]
-        sub = carbin.SubSection("body", 0, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])
+        sub = carbin.SubSection("body", 0, 4, (0.0,) * 8, idx if idx is not None else [0, 1, 2, 0, 2, 3])
         z = (0.0, 0.0, 0.0)
         return carbin.Section(name, z, z, z, [], verts, [sub])
 
     floor = make_sec("dash", [(-0.5, 0.0, -0.5), (0.5, 0.0, 0.5), (0.5, 0.0, -0.5), (-0.5, 0.0, 0.5)], [(0, 1, 0)] * 4)
-    roof = make_sec("roof", [(-1.0, 0.4, -1.0), (1.0, 0.4, -1.0), (1.0, 0.4, 1.0), (-1.0, 0.4, 1.0)], [(0, -1, 0)] * 4)
+    roof = make_sec(
+        "roof",
+        [
+            (-1.0, 0.4, -1.0),
+            (1.0, 0.4, -1.0),
+            (1.0, 0.4, 1.0),
+            (-1.0, 0.4, 1.0),
+            (-1.0, 0.45, -1.0),
+            (1.0, 0.45, -1.0),
+            (1.0, 0.45, 1.0),
+            (-1.0, 0.45, 1.0),
+        ],
+        [(0, -1, 0)] * 4 + [(0, 1, 0)] * 4,
+        [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6],
+    )
     v._body_sky_cache.clear()
     sk_full = v.body_skies([floor, roof], 0, occluders=(floor, roof))
     sk_culled = v.body_skies([floor], 0, occluders=(floor, roof))
@@ -168,8 +230,8 @@ def test_uncropped_occluders_invariant_to_culling():
 
 def test_nonfinite_triangles_and_normals_handled_consistently():
     """Non-finite occluder triangles are ignored and degenerate normals yield 0 in both paths."""
-    valid = _quad(0.25, face_down=True)
-    bad = valid.copy()
+    valid = _slab(0.25)
+    bad = valid[:2].copy()
     bad[0, 0, 1] = float("nan")
     mixed = np.concatenate((valid, bad))
     pts = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]]
@@ -186,25 +248,35 @@ def test_nonfinite_triangles_and_normals_handled_consistently():
 def test_body_skies_excludes_glass_occluders_and_ignores_garbage_ao():
     """Glass does not occlude the body, and pools with constant 0/255 AO bake identically."""
 
-    def make_section(name: str, material: str, pts, nrm, extra: bytes) -> carbin.Section:
+    def make_section(name: str, material: str, pts, nrm, extra: bytes, idx=None) -> carbin.Section:
         verts = [
             carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), tuple(n), extra) for p, n in zip(pts, nrm, strict=True)
         ]
-        sub = carbin.SubSection(material, 1, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])
+        sub = carbin.SubSection(material, 1, 4, (0.0,) * 8, idx if idx is not None else [0, 1, 2, 0, 2, 3])
         z = (0.0, 0.0, 0.0)
         return carbin.Section(name, z, z, z, verts, [], [sub])
 
     floor_pts = [(-0.5, 0.0, -0.5), (0.5, 0.0, 0.5), (0.5, 0.0, -0.5), (-0.5, 0.0, 0.5)]
     floor_nrm = [(0.0, 1.0, 0.0)] * 4
-    # Roof above floor, facing down (-y): CCW from below is (-1,-1)->(1,-1)->(1,1)->(-1,1)
-    roof_pts = [(-1.0, 0.4, -1.0), (1.0, 0.4, -1.0), (1.0, 0.4, 1.0), (-1.0, 0.4, 1.0)]
-    roof_nrm = [(0.0, -1.0, 0.0)] * 4
+    # Solid roof slab above floor: bottom facing down (-y) at y=0.4, top facing up (+y) at y=0.45.
+    roof_pts = [
+        (-1.0, 0.4, -1.0),
+        (1.0, 0.4, -1.0),
+        (1.0, 0.4, 1.0),
+        (-1.0, 0.4, 1.0),
+        (-1.0, 0.45, -1.0),
+        (1.0, 0.45, -1.0),
+        (1.0, 0.45, 1.0),
+        (-1.0, 0.45, 1.0),
+    ]
+    roof_nrm = [(0.0, -1.0, 0.0)] * 4 + [(0.0, 1.0, 0.0)] * 4
+    roof_idx = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]
 
     floor_zero_ao = make_section("floor", "body", floor_pts, floor_nrm, b"\x00\x00\x00\x00")
     floor_ff_ao = make_section("floor", "body", floor_pts, floor_nrm, b"\xff\xff\xff\xff")
-    glass_roof = make_section("glassT", "window", roof_pts, roof_nrm, b"\x00\x00\x00\x00")
-    lens_roof = make_section("headlightL", "detail_glass_clear", roof_pts, roof_nrm, b"\x00\x00\x00\x00")
-    opaque_roof = make_section("body", "body", roof_pts, roof_nrm, b"\x69\x00\x00\x00")
+    glass_roof = make_section("glassT", "window", roof_pts, roof_nrm, b"\x00\x00\x00\x00", roof_idx)
+    lens_roof = make_section("headlightL", "detail_glass_clear", roof_pts, roof_nrm, b"\x00\x00\x00\x00", roof_idx)
+    opaque_roof = make_section("body", "body", roof_pts, roof_nrm, b"\x69\x00\x00\x00", roof_idx)
 
     v._body_sky_cache.clear()
     sk_glass_0 = v.body_skies([floor_zero_ao, glass_roof], 1)
@@ -263,10 +335,12 @@ def test_body_sky_cache_invalidates_on_pool_append_and_index_rewrite():
     roof_verts = [
         carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0), b"\x69\x00\x00\x00")
         for p in [(-1.0, 0.4, -1.0), (1.0, 0.4, -1.0), (1.0, 0.4, 1.0), (-1.0, 0.4, 1.0)]
+    ] + [
+        carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-1.0, 0.45, -1.0), (1.0, 0.45, -1.0), (1.0, 0.45, 1.0), (-1.0, 0.45, 1.0)]
     ]
-    roof = carbin.Section(
-        "body", z, z, z, roof_verts, [], [carbin.SubSection("body", 1, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])]
-    )
+    roof_idx = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]
+    roof = carbin.Section("body", z, z, z, roof_verts, [], [carbin.SubSection("body", 1, 4, (0.0,) * 8, roof_idx)])
     refined = v.body_skies_refine([sec], 5, base_sky=sk1, base_occluders=[sec], extra_occluders=[roof])
     assert len(refined[id(pool)]) == 4
     assert refined[id(pool)][0] < 0.7
@@ -282,9 +356,50 @@ def test_body_sky_cache_invalidates_on_pool_append_and_index_rewrite():
     sk_open = v.body_skies([sec], 5, occluders=[occ_sec])
     assert float(sk_open[id(pool)][0]) == 1.0
     occ_verts.extend(roof_verts)
-    occ_sub.indices = [3, 4, 5, 3, 5, 6]
+    occ_sub.indices = [i + 3 for i in roof_idx]
     sk_blocked = v.body_skies([sec], 5, occluders=[occ_sec])
     assert float(sk_blocked[id(pool)][0]) < 0.7
+
+
+def test_body_skies_refine_cross_set_entry_exit_parity():
+    """#895: body_skies_refine matches full union even when base holds only the entry face
+    and extra holds only the exit face (each alone leaves rays open, union blocks)."""
+    z = (0.0, 0.0, 0.0)
+    floor_v = [
+        carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-0.2, 0.0, -0.2), (0.2, 0.0, 0.2), (0.2, 0.0, -0.2), (-0.2, 0.0, 0.2)]
+    ]
+    floor = carbin.Section(
+        "floor", z, z, z, floor_v, [], [carbin.SubSection("body", 1, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])]
+    )
+    front_v = [
+        carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-1.0, 0.4, -1.0), (1.0, 0.4, -1.0), (1.0, 0.4, 1.0), (-1.0, 0.4, 1.0)]
+    ]
+    front_sec = carbin.Section(
+        "front", z, z, z, front_v, [], [carbin.SubSection("body", 1, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])]
+    )
+    back_v = [
+        carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-1.0, 0.45, -1.0), (1.0, 0.45, -1.0), (1.0, 0.45, 1.0), (-1.0, 0.45, 1.0)]
+    ]
+    back_sec = carbin.Section(
+        "back", z, z, z, back_v, [], [carbin.SubSection("body", 1, 4, (0.0,) * 8, [0, 2, 1, 0, 3, 2])]
+    )
+
+    for env in ({}, {"DSFFORZA_NO_ACCEL": "1"}):
+        with mock.patch.dict(os.environ, env):
+            v._body_sky_cache.clear()
+            base_sky = v.body_skies([floor], 1, occluders=[floor, front_sec])
+            # Lone front face leaves floor completely open (1.0).
+            np.testing.assert_allclose(base_sky[id(floor.lod_vertices)], 1.0)
+            refined = v.body_skies_refine(
+                [floor], 1, base_sky=base_sky, base_occluders=[floor, front_sec], extra_occluders=[back_sec]
+            )
+            v._body_sky_cache.clear()
+            full = v.body_skies([floor], 1, occluders=[floor, front_sec, back_sec])
+            np.testing.assert_array_equal(refined[id(floor.lod_vertices)], full[id(floor.lod_vertices)])
+            assert float(np.mean(refined[id(floor.lod_vertices)])) < 0.25
 
 
 def test_pool_has_ao_invalidates_on_pool_append():

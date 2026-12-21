@@ -20,7 +20,7 @@ from tests.test_rear_wheel_part import _host, _leaf, _payload
 
 from dsfforza.build import dsfcar, port_car
 from dsfforza.convert import decal_shaders, decals
-from dsfforza.convert.forza2dsf import calipers, hubs, vertices, wheels
+from dsfforza.convert.forza2dsf import calipers, hubs, wheels
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.formats import carbin, chnk, dds, upvh
 from dsfforza.formats.forzazip import ForzaZip
@@ -276,7 +276,7 @@ def test_native_material_and_draws():
     calipers.bake(brakes, "front", arches, [], 1, (1, 1, 0, 0, 0))
     pos, nrm, *_ = carbin.pool_arrays(s.lod0_vertices)
     turn = (-1, 1, -1)
-    expected = vertices.body_sky(pos * turn, nrm * turn, pos[s.subsections[0].tri_array()] * turn)
+    expected = calipers._sky(pos * turn, nrm * turn, pos[s.subsections[0].tri_array()] * turn, np.empty((0, 3, 3)))
     for exterior, part, mask in [(False, mount.full, 4), (True, mount.exterior, 2)]:
         builder = Builder(b"test", layout={uid: (32, 5)})
         lods = {0: {mask: [], 8: []}}

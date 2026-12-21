@@ -30,14 +30,17 @@
 #define DSFF_HAS_THREADS 0
 #endif
 
-// Single-sided cosine-weighted sky visibility for vehicle bodies (#597).
+// Solid entry-before-exit cosine-weighted sky visibility for vehicle bodies (#597, #895).
 // For each vertex (p, n), traces cosine-weighted hemisphere rays `hemi` (n_rays, 3)
 // from origin `p + normal_eps * unit(n)`. Rays with d.y <= 0 hit the ground plane (0);
-// rays with d.y > 0 score 1 iff they clear every front-facing opaque triangle (det > 1e-12).
-// Exact bit-for-bit parity with forza2dsf.vertices._body_sky_py: the BVH4 float32 boxes,
-// float32 4-triangle leaf pre-filter, and normal dot pre-test are strictly conservative
-// pruning filters; every surviving triangle is tested with exact double-precision
-// Moller-Trumbore.
+// rays with d.y > 0 are occluded iff they enter a front face (det > 1e-12) and later
+// exit a back face (det < -1e-12) with min_t_front < max_t_back (both >= 1e-6). This
+// ignores coarse inward-facing underside/inner liners poking outside curved outer skins
+// (lone front hits with open sky beyond, or grazing backface then poking liner [B, F])
+// while preserving occlusion from every real solid occluder ([F, B]).
+// Exact bit-for-bit parity with forza2dsf.vertices._body_sky_py: the BVH4 float32 boxes
+// and float32 4-triangle leaf pre-filter are strictly conservative pruning filters; every
+// surviving triangle is tested with exact double-precision Moller-Trumbore.
 
 namespace {
 
@@ -189,12 +192,12 @@ inline float f32_hi(double v) {
     return std::nextafter(f, std::numeric_limits<float>::infinity());
 }
 
-inline bool hit_tri_exact(const CompactTri& t, Vec3 orig, Vec3 dir, double t_min) {
-    // Fast conservative backface rejection: exact det = dot(e1, cross(dir, e2)) = -dot(dir, cross(e1, e2)).
-    if (dot3(dir, t.n) > t.n_tol) return false;
+inline bool hit_tri_signed(
+    const CompactTri& t, Vec3 orig, Vec3 dir, double t_min, double& dist_out, bool& is_front
+) {
     const Vec3 pvec = cross3(dir, t.e2);
     const double det = dot3(t.e1, pvec);
-    if (!(det > 1e-12)) return false;
+    if (!(std::fabs(det) > 1e-12)) return false;
     const double inv_det = 1.0 / det;
     const Vec3 tvec = sub3(orig, t.a);
     const double u = dot3(tvec, pvec) * inv_det;
@@ -203,7 +206,10 @@ inline bool hit_tri_exact(const CompactTri& t, Vec3 orig, Vec3 dir, double t_min
     const double v = dot3(dir, qvec) * inv_det;
     if (v < 0.0 || u + v > 1.0) return false;
     const double dist = dot3(t.e2, qvec) * inv_det;
-    return dist >= t_min;
+    if (dist < t_min) return false;
+    dist_out = dist;
+    is_front = (det > 0.0);
+    return true;
 }
 
 inline bool hit_tri_ray_exact(
@@ -250,74 +256,102 @@ inline bool hit_leaf_quad_sse2(
     __m128 vo_l1,
     __m128 vsign,
     double t_min,
-    int32_t& last_hit
+    double& min_tf,
+    double& max_tb,
+    int32_t& last_front,
+    int32_t& last_back
 ) {
-    // Fast backface pre-test: exact det = -dot(dir, n), rejecting all-backfacing leaves in 1 cache line.
+    // Exact det = -dot(dir, n). Unused lanes have det_tol = -1.0f (< 0).
     const __m128 ndot = _mm_add_ps(
         _mm_add_ps(_mm_mul_ps(vdx, _mm_loadu_ps(lq.nx)), _mm_mul_ps(vdy, _mm_loadu_ps(lq.ny))),
         _mm_mul_ps(vdz, _mm_loadu_ps(lq.nz))
     );
     const __m128 det = _mm_sub_ps(_mm_setzero_ps(), ndot);
+    const __m128 abs_det = _mm_andnot_ps(vsign, det);
     const __m128 det_tol = _mm_loadu_ps(lq.det_tol);
-    // Unused lanes have nx=ny=nz=0 -> det=0, det_tol=-1 -> det > -det_tol is 0 > 1 (false).
-    __m128 m = _mm_cmpgt_ps(det, _mm_sub_ps(_mm_setzero_ps(), det_tol));
-    if (!_mm_movemask_ps(m)) return false;
+    const __m128 vzero = _mm_setzero_ps();
+    const __m128 valid = _mm_cmpgt_ps(det_tol, vzero);
+    // Keep lanes where |det| <= det_tol unconditionally so sign flips near parallel never prune exact hits.
+    const __m128 uncertain = _mm_and_ps(valid, _mm_cmple_ps(abs_det, det_tol));
+    __m128 m = _mm_and_ps(valid, _mm_cmpgt_ps(abs_det, det_tol));
+    if (_mm_movemask_ps(m)) {
+        const __m128 det_sign = _mm_and_ps(det, vsign);
+        const __m128 e2x = _mm_loadu_ps(lq.e2x);
+        const __m128 e2y = _mm_loadu_ps(lq.e2y);
+        const __m128 e2z = _mm_loadu_ps(lq.e2z);
+        // pvec = cross(dir, e2)
+        const __m128 px = _mm_sub_ps(_mm_mul_ps(vdy, e2z), _mm_mul_ps(vdz, e2y));
+        const __m128 py = _mm_sub_ps(_mm_mul_ps(vdz, e2x), _mm_mul_ps(vdx, e2z));
+        const __m128 pz = _mm_sub_ps(_mm_mul_ps(vdx, e2y), _mm_mul_ps(vdy, e2x));
 
-    const __m128 e2x = _mm_loadu_ps(lq.e2x);
-    const __m128 e2y = _mm_loadu_ps(lq.e2y);
-    const __m128 e2z = _mm_loadu_ps(lq.e2z);
-    // pvec = cross(dir, e2)
-    const __m128 px = _mm_sub_ps(_mm_mul_ps(vdy, e2z), _mm_mul_ps(vdz, e2y));
-    const __m128 py = _mm_sub_ps(_mm_mul_ps(vdz, e2x), _mm_mul_ps(vdx, e2z));
-    const __m128 pz = _mm_sub_ps(_mm_mul_ps(vdx, e2y), _mm_mul_ps(vdy, e2x));
+        const __m128 tvx = _mm_sub_ps(vox, _mm_loadu_ps(lq.ax));
+        const __m128 tvy = _mm_sub_ps(voy, _mm_loadu_ps(lq.ay));
+        const __m128 tvz = _mm_sub_ps(voz, _mm_loadu_ps(lq.az));
+        const __m128 u = _mm_xor_ps(
+            _mm_add_ps(_mm_add_ps(_mm_mul_ps(tvx, px), _mm_mul_ps(tvy, py)), _mm_mul_ps(tvz, pz)),
+            det_sign
+        );
 
-    const __m128 tvx = _mm_sub_ps(vox, _mm_loadu_ps(lq.ax));
-    const __m128 tvy = _mm_sub_ps(voy, _mm_loadu_ps(lq.ay));
-    const __m128 tvz = _mm_sub_ps(voz, _mm_loadu_ps(lq.az));
-    const __m128 u = _mm_add_ps(_mm_add_ps(_mm_mul_ps(tvx, px), _mm_mul_ps(tvy, py)), _mm_mul_ps(tvz, pz));
+        const __m128 tv_l1 = _mm_add_ps(
+            _mm_add_ps(_mm_andnot_ps(vsign, tvx), _mm_andnot_ps(vsign, tvy)),
+            _mm_andnot_ps(vsign, tvz)
+        );
+        const __m128 pos_scale = _mm_add_ps(_mm_add_ps(tv_l1, _mm_loadu_ps(lq.a_l1)), vo_l1);
+        const __m128 v1e5 = _mm_set1_ps(1e-5f);
+        const __m128 v1e11 = _mm_set1_ps(1e-11f);
+        const __m128 e2_l1 = _mm_loadu_ps(lq.e2_l1);
+        const __m128 u_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(v1e5, pos_scale), e2_l1), det_tol), v1e11);
 
-    const __m128 tv_l1 = _mm_add_ps(
-        _mm_add_ps(_mm_andnot_ps(vsign, tvx), _mm_andnot_ps(vsign, tvy)),
-        _mm_andnot_ps(vsign, tvz)
-    );
-    const __m128 pos_scale = _mm_add_ps(_mm_add_ps(tv_l1, _mm_loadu_ps(lq.a_l1)), vo_l1);
-    const __m128 v1e5 = _mm_set1_ps(1e-5f);
-    const __m128 v1e11 = _mm_set1_ps(1e-11f);
-    const __m128 e2_l1 = _mm_loadu_ps(lq.e2_l1);
-    const __m128 u_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(v1e5, pos_scale), e2_l1), det_tol), v1e11);
+        m = _mm_and_ps(m, _mm_cmpge_ps(u, _mm_sub_ps(vzero, u_tol)));
+        m = _mm_and_ps(m, _mm_cmple_ps(u, _mm_add_ps(abs_det, u_tol)));
+        if (_mm_movemask_ps(m)) {
+            const __m128 e1x = _mm_loadu_ps(lq.e1x);
+            const __m128 e1y = _mm_loadu_ps(lq.e1y);
+            const __m128 e1z = _mm_loadu_ps(lq.e1z);
+            const __m128 qx = _mm_sub_ps(_mm_mul_ps(tvy, e1z), _mm_mul_ps(tvz, e1y));
+            const __m128 qy = _mm_sub_ps(_mm_mul_ps(tvz, e1x), _mm_mul_ps(tvx, e1z));
+            const __m128 qz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
+            const __m128 v = _mm_xor_ps(
+                _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, qx), _mm_mul_ps(vdy, qy)), _mm_mul_ps(vdz, qz)),
+                det_sign
+            );
 
-    m = _mm_and_ps(m, _mm_cmpge_ps(u, _mm_sub_ps(_mm_setzero_ps(), u_tol)));
-    m = _mm_and_ps(m, _mm_cmple_ps(u, _mm_add_ps(det, u_tol)));
-    if (!_mm_movemask_ps(m)) return false;
-
-    // Load e1 only when at least one triangle survives the u test.
-    const __m128 e1x = _mm_loadu_ps(lq.e1x);
-    const __m128 e1y = _mm_loadu_ps(lq.e1y);
-    const __m128 e1z = _mm_loadu_ps(lq.e1z);
-    // qvec = cross(tvec, e1)
-    const __m128 qx = _mm_sub_ps(_mm_mul_ps(tvy, e1z), _mm_mul_ps(tvz, e1y));
-    const __m128 qy = _mm_sub_ps(_mm_mul_ps(tvz, e1x), _mm_mul_ps(tvx, e1z));
-    const __m128 qz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
-    const __m128 v = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, qx), _mm_mul_ps(vdy, qy)), _mm_mul_ps(vdz, qz));
-
-    const __m128 e1_l1 = _mm_loadu_ps(lq.e1_l1);
-    const __m128 v_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(v1e5, pos_scale), e1_l1), det_tol), v1e11);
-    m = _mm_and_ps(m, _mm_cmpge_ps(v, _mm_sub_ps(_mm_setzero_ps(), v_tol)));
-    m = _mm_and_ps(m, _mm_cmple_ps(_mm_add_ps(u, v), _mm_add_ps(det, _mm_add_ps(u_tol, v_tol))));
-    if (!_mm_movemask_ps(m)) return false;
-
-    const __m128 dist = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e2x, qx), _mm_mul_ps(e2y, qy)), _mm_mul_ps(e2z, qz));
-    const __m128 t_tol = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(v1e5, pos_scale), e1_l1), e2_l1), v1e11);
-    m = _mm_and_ps(m, _mm_cmpge_ps(dist, _mm_sub_ps(_mm_setzero_ps(), t_tol)));
-    int mask = _mm_movemask_ps(m);
+            const __m128 e1_l1 = _mm_loadu_ps(lq.e1_l1);
+            const __m128 v_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(v1e5, pos_scale), e1_l1), det_tol), v1e11);
+            m = _mm_and_ps(m, _mm_cmpge_ps(v, _mm_sub_ps(vzero, v_tol)));
+            m = _mm_and_ps(m, _mm_cmple_ps(_mm_add_ps(u, v), _mm_add_ps(abs_det, _mm_add_ps(u_tol, v_tol))));
+            if (_mm_movemask_ps(m)) {
+                const __m128 dist = _mm_xor_ps(
+                    _mm_add_ps(_mm_add_ps(_mm_mul_ps(e2x, qx), _mm_mul_ps(e2y, qy)), _mm_mul_ps(e2z, qz)),
+                    det_sign
+                );
+                const __m128 t_tol = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(v1e5, pos_scale), e1_l1), e2_l1), v1e11);
+                m = _mm_and_ps(m, _mm_cmpge_ps(dist, _mm_sub_ps(vzero, t_tol)));
+            }
+        }
+    }
+    const int mask = _mm_movemask_ps(_mm_or_ps(m, uncertain));
     if (!mask) return false;
 
     for (int k = 0; k < 4; ++k) {
         if (mask & (1 << k)) {
             const int32_t ti = lq.tri_idx[k];
-            if (ti >= 0 && hit_tri_exact(tdata[ti], orig, dir, t_min)) {
-                last_hit = ti;
-                return true;
+            double d = 0.0;
+            bool is_front = false;
+            if (ti >= 0 && hit_tri_signed(tdata[ti], orig, dir, t_min, d, is_front)) {
+                if (is_front) {
+                    if (d < min_tf) {
+                        min_tf = d;
+                        last_front = ti;
+                        if (min_tf < max_tb) return true;
+                    }
+                } else {
+                    if (d > max_tb) {
+                        max_tb = d;
+                        last_back = ti;
+                        if (min_tf < max_tb) return true;
+                    }
+                }
             }
         }
     }
@@ -645,7 +679,7 @@ struct SkyBvh {
         return qi;
     }
 
-    bool any_hit(
+    bool solid_hit(
         Vec3 orig,
         Vec3 dir,
         float ox,
@@ -654,13 +688,36 @@ struct SkyBvh {
         float o_l1,
         bool orig_ok_f32,
         double t_min,
-        int32_t& last_hit
+        int32_t& last_front,
+        int32_t& last_back
     ) const {
         if (root == QCHILD_EMPTY) return false;
         const CompactTri* tdata = tris.data;
-        if (last_hit >= 0 && hit_tri_exact(tdata[last_hit], orig, dir, t_min)) {
-            return true;
+        double min_tf = std::numeric_limits<double>::infinity();
+        double max_tb = -1.0;
+        if (last_front >= 0) {
+            double d = 0.0;
+            bool is_front = false;
+            if (hit_tri_signed(tdata[last_front], orig, dir, t_min, d, is_front)) {
+                if (is_front) {
+                    min_tf = d;
+                } else {
+                    max_tb = d;
+                }
+            }
         }
+        if (last_back >= 0 && last_back != last_front) {
+            double d = 0.0;
+            bool is_front = false;
+            if (hit_tri_signed(tdata[last_back], orig, dir, t_min, d, is_front)) {
+                if (is_front) {
+                    if (d < min_tf) min_tf = d;
+                } else {
+                    if (d > max_tb) max_tb = d;
+                }
+            }
+        }
+        if (min_tf < max_tb) return true;
 
         const QNode* qdata = qnodes.data;
         const LeafSpan* ldata = leaves.data;
@@ -718,7 +775,10 @@ struct SkyBvh {
                             vo_l1,
                             vsign,
                             t_min,
-                            last_hit
+                            min_tf,
+                            max_tb,
+                            last_front,
+                            last_back
                         )) {
                         return true;
                     }
@@ -727,9 +787,22 @@ struct SkyBvh {
 #endif
                 const int32_t end = lf.start + lf.count;
                 for (int32_t i = lf.start; i < end; ++i) {
-                    if (hit_tri_exact(tdata[i], orig, dir, t_min)) {
-                        last_hit = i;
-                        return true;
+                    double d = 0.0;
+                    bool is_front = false;
+                    if (hit_tri_signed(tdata[i], orig, dir, t_min, d, is_front)) {
+                        if (is_front) {
+                            if (d < min_tf) {
+                                min_tf = d;
+                                last_front = i;
+                                if (min_tf < max_tb) return true;
+                            }
+                        } else {
+                            if (d > max_tb) {
+                                max_tb = d;
+                                last_back = i;
+                                if (min_tf < max_tb) return true;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -1059,8 +1132,12 @@ static void body_sky_query_range(
 ) {
     const double inv_rays = 1.0 / static_cast<double>(n_rays);
     constexpr double T_MIN = 1e-6;
-    int32_t last_hit_arr[64];
-    for (int i = 0; i < 64; ++i) last_hit_arr[i] = -1;
+    int32_t last_front_arr[64];
+    int32_t last_back_arr[64];
+    for (int i = 0; i < 64; ++i) {
+        last_front_arr[i] = -1;
+        last_back_arr[i] = -1;
+    }
 
     for (int64_t v = v_begin; v < v_end; ++v) {
         const double px = pts[v * 3 + 0];
@@ -1116,8 +1193,9 @@ static void body_sky_query_range(
                 dy,
                 (hu * tz + hv * btz) + hw * nz,
             };
-            int32_t& lh = last_hit_arr[r & 63];
-            if (!bvh.any_hit(orig, dir, ox, oy, oz, o_l1, orig_ok_f32, T_MIN, lh)) {
+            int32_t& lf = last_front_arr[r & 63];
+            int32_t& lb = last_back_arr[r & 63];
+            if (!bvh.solid_hit(orig, dir, ox, oy, oz, o_l1, orig_ok_f32, T_MIN, lf, lb)) {
                 ++open_sky;
             }
         }
