@@ -437,10 +437,72 @@ Both games read `CaliperRGBFront` into paint slot 3 for both axles, default `0xf
 FH1 `0x82db1e58..1e68` and `0x82db1980..19dc` replicate this tint across the car.
 The shader upload reads +0x530 (FH1 `0x82d97104`) / +0x550 (FM4 `0x828f0cfc`).
 
-The existing 1:1 region packer takes all four corners together. Of 2,578 files, 45 on
-18 cars cross a UV tile boundary or lie outside the base tile. Preserve the source atlas
-for these unless the exact sampler addressing is established. The 370Z's five packed
-regions are already inside one tile. Integer translations cannot reduce that footprint.
+**Confirmed-static, caliper sampler state (#267).** In both games' race effect
+(`media/shaders/cars/shaders_v16.fxobj`), `caliper/p0`, `rotor/p0` and
+`brake_badge/p0` share the same sampler-state block (FH1 `ss = 0xf8350`, FM4
+`ss = 0x4c950`, `+0x88` literal count 3) — identical on sampler 0 (`baseSampler`,
+bound to `nodamage_LOD0.xds` by FH1 `0x82da3394` / FM4 `0x828fc82c`) to all 50
+FH1 / 48 FM4 baseSampler car techniques (`body`, `badge`, `frame`, `rim`, etc.):
+
+- `(sampler 0, 0x00 AddressU) = 2` (`D3DTADDRESS_CLAMP` / `GPUCLAMP_CLAMP_TO_EDGE`)
+- `(sampler 0, 0x04 AddressV) = 2` (`D3DTADDRESS_CLAMP` / `GPUCLAMP_CLAMP_TO_EDGE`)
+- `(sampler 0, 0x18 MipFilter) = 1` (`D3DTEXF_LINEAR`)
+- `BorderColor` (`0x0c`) is unused. (Tiling techniques such as `tire` and
+  `grille1_alpha` explicitly set `AddressU = AddressV = 0` = `D3DTADDRESS_WRAP`.)
+
+Both games' `caliper` VS (FH1 `0x5ee50`, FM4 `0xf594`) and `brake_badge` VS
+(FH1 `0x605e4`, FM4 `0xf594`) emit only `uv1CompressionFactors` (`uv * scale +
+offset`) into `oT4.xy`. Their `tfetch` microcode on `tf0` (`a1 = 0x1f1ff688`,
+`a2 = 0x00004000`, `denorm = 0`) uses fetch-constant filter/aniso states and
+computed LOD (`comp_lod = 1`). In `default.xex`, the car draw function (FH1
+`0x82da0c58..1144`, FM4 `0x828fa3b0..a8a4`) passes `flags = 0` at `0x2b4(effect)`
+into `FXLEffect::BeginPass` (FH1 `0x8244c590`, FM4 `0x82350698`), whose literal
+loop (`FH1 0x8244c8ac..8f0`, `FM4 0x823509b4..9f8`) dispatches
+`D3DDevice->SetSamplerState[state]` via the D3D sampler table (`FH1 0x8328d2c0`,
+`FM4 0x82d74ce0`): `SetAddressU` (`FH1 0x823f0be8`, `FM4 0x8239b728`,
+`rlwimi r9, r5, 0xa, 0x13, 0x15` -> `clamp_x` bits 10..12), `SetAddressV`
+(`FH1 0x82467430`, `FM4 0x822a7500`, `rlwimi r9, r5, 0xd, 0x10, 0x12` ->
+`clamp_y` bits 13..15) and `SetMipFilter` (`FH1 0x824673f0`, `FM4 0x8239b680`,
+`rlwimi r8, r5, 0x17, 7, 8` -> `mip_filter` bits 23..24). The car renderer
+subsequently sets only sampler 0's `MinFilter`/`MagFilter`/`MaxAnisotropy`
+(FH1 `0x82da1090..1114`, FM4 `0x828fa7fc..a884`) and never modifies `AddressU`
+or `AddressV`.
+
+**Out-of-tile UVs and `CLAMP_TO_EDGE` packing (`calipers.py`).** Across all 721
+roster cars (679 eligible, 2,578 corners), 45 corners (49 subsections) on 18
+cars cross a UV tile boundary or lie outside `[0, 1]^2`. Because DSF's
+`FORZA_Decal` sampler uses `D3DTADDRESS_WRAP`, keeping the uncropped 2048²
+`nodamage_LOD0.xds` both bloated `caliper_lod0` to 5,440 KiB and wrapped
+out-of-tile coordinates onto unrelated atlas regions (e.g. `DOD_ChargerRT_69`
+and `PON_TransAm_73` at `v = [-0.855, -0.771]`). `calipers._clip_clamp_uv` and
+`calipers._pack_clamped` now enforce Forza's `CLAMP_TO_EDGE` mode:
+
+- Wholly in-bounds triangles are untouched. Wholly outside triangles clamp to
+  `[0, 1]` without splitting. The 89 straddling triangles across 10 cars split
+  cleanly along `u = 0, u = 1, v = 0, v = 1` (+250 triangles roster-wide),
+  interpolating positions, renormalized normals and `calipers.bake` sky via
+  barycentric weights (`ClippedMesh`) so the interior retains its exact UV
+  gradient with zero T-junctions.
+- Packed sub-atlases fill their 4-texel block-aligned guard borders by
+  `np.clip` (`CLAMP_TO_EDGE`) rather than modulo wrap (also fixing guard-border
+  wrap bleed on 101 in-bounds cars whose caliper charts touch an atlas edge),
+  preserving bit-exact BC3 alpha blocks for every in-bounds source block while
+  retaining clamped edge-texel DXT5 alpha on out-of-bounds guard blocks.
+- When packing cannot shrink below the full sheet (`AUD_3_R18TDI_11`, whose
+  remapped `grille1` covers `[0, 1]^2`), UVs inset to `[0.5/w, 1 - 0.5/w] x
+  [0.5/h, 1 - 0.5/h]` to prevent opposite-edge wrap bleed at mip 0.
+
+Across the 679 eligible cars (2,578 corners), fleet-wide `caliper_lod0` DDS
+storage drops from 245.17 MiB (pre-#901) / 144.76 MiB (`e64770a0`, PR #901's
+`D3DTADDRESS_WRAP` layout) to 142.69 MiB (-2.06 MiB vs `e64770a0`, -102.48 MiB
+vs pre-#901, 0 bigger). Six of the 18 out-of-tile cars shrink 2x–16x further
+against `e64770a0` (`DOD_ChargerRT_69` and `PON_TransAm_73` `256x256` 85 KiB ->
+`128x32` 5 KiB; `MER_35_SLSAMG_11` `1024x1024` 1,360 KiB -> `256x256` 85 KiB;
+`ACU_NSX_97` `512x512` 340 KiB -> `256x512` 170 KiB; `MAZ_55_787B_91` `512x512`
+340 KiB -> `512x256` 170 KiB; `POR_Panamera_10` `512x1024` 680 KiB -> `256x1024`
+340 KiB), while the remaining 12 keep the same DDS dimensions and switch from
+`WRAP` to Forza's `CLAMP_TO_EDGE` on every out-of-tile triangle. The 370Z's
+five packed regions are already inside one tile.
 
 **Confirmed-static, Driver 1.04.** Of 150 vanilla hierarchies, 130 have roles 155 and
 156 and none have roles 157 through 162. All 138 four-wheel hosts accepted all 15
@@ -555,6 +617,58 @@ in total, with 18 badge triangles per corner. On a test MACO template,
 both colour and depth checks passed for the full and exterior materials, with
 the source PaintScale of 0.25 and badge alpha clip of 0.5. The badge has no
 in-game confirmation.
+
+**Caliper-first mip fit and retry ordering (`port_car.py`, `calipers.py`, #267).**
+On a full-entry overflow with calipers, `calipers.fit_texture` tries spending
+only `caliper_lod0` mips before `decals.fit` touches any other artwork family
+(restoring `caliper_lod0` cleanly if that alone cannot resolve the overflow).
+During a paired comparison, `calipers.restore_artwork` syncs every non-caliper
+family whose mip count differs from the no-caliper baseline (both over-shrunk
+and under-shrunk) and resets `caliper_lod0` from its full packed payload so the
+largest fitting caliper mip is chosen without degrading any other family. In
+`port_car.build_car`, whenever the no-caliper build independently steps down
+along its ordinary ladder (`brake_rotors_crowded_cabin -> "plain"`, converted
+cockpit overflow -> host interior, `brake_rotors_simplifiable -> "plain"`, or
+coarser full/exterior LOD while drawn rotors remain), `_retry_calipers`
+re-enables calipers on the new tier instead of leaving them disabled for all
+remaining attempts.
+
+Paired `port_batch` verification against `e64770a0`:
+- **6-car `--vehicle-buffer --damage` (`out/before` vs `out/after`, `out/rc/calipers-267`):**
+  All 6 cars retained their 20 calipers and passed lint. Three out-of-tile cars
+  shrank `caliper_lod0` and kind-0 VEHC reads further vs `e64770a0`
+  (`ACU_NSX_97` `340 -> 170 KiB`, `k0 0x8c6000 -> 0x89b000`; `DOD_ChargerRT_69`
+  `85 -> 5 KiB`, `k0 0x7ea000 -> 0x7d6000`; `PON_TransAm_73` `85 -> 5 KiB`,
+  `k0 0x7c0000 -> 0x7ac000`), `BUG_Veyron_09` kept `340 KiB` while switching its
+  16 out-of-tile triangles from `WRAP` to `CLAMP_TO_EDGE`, and `NIS_370Z_10` /
+  `LAM_Countach_88` stayed byte-identical. `render_compare` reported 4 changed
+  cars (1 drawn differently: `PON_TransAm_73` `added side day 2%`, switching
+  its out-of-tile `v = [-0.855, -0.771]` caliper from wrapped bright interior
+  texels `[215, 211, 202]` to Forza's dark clamped top edge `[16, 14, 13]`;
+  `ACU_NSX_97`, `DOD_ChargerRT_69`, `BUG_Veyron_09` rendered alike) and 2
+  unchanged controls, with zero new flags.
+- **27-car stock 2.5 MiB buffer (`--mdxn-limit 0x2C0000 --damage --no-forza-sound`,
+  all 18 out-of-tile cars + 9 heavy/control cars, `out/before-stock` vs
+  `out/after-stock`):** All 27 passed lint; 4 -> 4 cars (16 -> 16 corners:
+  `CHE_3_CorvetteC5R_04`, `LAM_Murcielago_05`, `NIS_SkylineGTR_93`,
+  `LAM_Countach_88`) kept calipers with zero cabin, rotor, or non-caliper
+  artwork mip regressions. `NIS_SkylineGTR_93` resolved its full-entry overflow
+  in a single conversion (2 -> 1 runs) via `calipers.fit_texture` (`caliper_lod0`
+  `512x256 -> 256x128`) without touching `undercarriage.xds`, and
+  `HOL_HSVGTS_11` / `FER_F151_11` retried calipers after stepping to plain
+  rotors (`3 -> 4` attempts, omitting them because calipers would degrade the
+  plain-rotor chase cabin under 2.5 MiB). Under `--vehicle-buffer` (32 MiB),
+  all 675 eligible-with-drawn-rotor cars of the 721-car roster (2,560 corners;
+  the other 4 of 679 stock-caliper cars lack drawn rotors) retain calipers on
+  attempt 1.
+- **Confirmed-runtime headless VM2 (`vm2-20261221-163829` before on `e64770a0`
+  vs `vm2-20261221-164158` after, `ProbeIds '1,2,3,4,5'`, `Views 'wheels,fq'`):**
+  All five cars (`ACU_NSX_97`, `DOD_ChargerRT_69`, `BUG_Veyron_09`,
+  `PON_TransAm_73`, `NIS_370Z_10`) spooled and completed every view with
+  `stage=finished`, `crashed=False`. Visual inspection of the wheel closeups
+  confirmed crisp calipers across all five cars, including `DOD_ChargerRT_69`
+  and `PON_TransAm_73` at `128x32` (5 KiB), `ACU_NSX_97` at `256x512` (170 KiB),
+  and `BUG_Veyron_09` with its 16 out-of-tile triangles clamped cleanly.
 
 ### Caliper sky (#819)
 
@@ -1435,6 +1549,4 @@ None — every wheel rule audited here is now derived or roster-surveyed choice.
 
 ## Open
 
-1. **Brake calipers (#267).** The stock geometry may still exceed the spool budget.
-   Check the selected cabin and existing texture mips before counting a car as covered.
-2. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
+1. **Positive `BottomCenterWheelbasePos.y`:** Unexplained on 9 cars.
