@@ -519,7 +519,9 @@ def _check_install_ids(game: Path, packages: list[Path], plugin: Path) -> None:
     ids = car_manager.merged_cars(game / car_manager.PORTED)
     if state.exists():
         ids.update(json.loads(state.read_text(encoding="utf-8"))["ids"])
-    taken = car_manager.archive_ids(game / car_manager.ARCHIVE) | car_manager.reserved_ids() | set(ids.values())
+    # The merged archive may be replaced by its backup before allocation.
+    # A restored file can have the same size and mtime, so do not cache this read.
+    taken = car_manager.read_archive_ids(game / car_manager.ARCHIVE) | car_manager.reserved_ids() | set(ids.values())
     free = (i for i in car_manager.id_order() if i not in taken)
     requirements = set()
     try:

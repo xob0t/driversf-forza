@@ -179,7 +179,7 @@ def id_requirements(model_id: int) -> list[str]:
     return [ROSTER_CAPABILITY] if model_id > dsfcar.MAX_BASE_ID else []
 
 
-def archive_ids(archive: Path) -> set[int]:
+def read_archive_ids(archive: Path) -> set[int]:
     """Base model IDs (kind 0 records) of a vehicle archive's SSLP; empty when there is none."""
     from dsfforza.build.clone_vehicle import read_leaf
     from dsfforza.formats.chnk import read_root
@@ -187,16 +187,23 @@ def archive_ids(archive: Path) -> set[int]:
 
     if not archive.exists():
         return set()
+    with archive.open("rb") as stream:
+        root = read_root(stream)
+        nonr = find(find(root.entries, "SSIC").children, "NONR")
+        records = parse_sslp(read_leaf(stream, find(nonr.children, "SSLP")))
+    return {spool_id for spool_id, _, kind in records if kind == 0}
+
+
+def archive_ids(archive: Path) -> set[int]:
+    """Cache the SSLP read across package operations on the same installed archive."""
+    if not archive.exists():
+        return set()
     st = archive.stat()
     key = (os.path.normcase(str(archive.resolve())), st.st_size, st.st_mtime_ns)
     cached = _ARCHIVE_IDS_CACHE.get(key)
     if cached is not None:
         return set(cached)
-    with archive.open("rb") as stream:
-        root = read_root(stream)
-        nonr = find(find(root.entries, "SSIC").children, "NONR")
-        records = parse_sslp(read_leaf(stream, find(nonr.children, "SSLP")))
-    ids = frozenset(spool_id for spool_id, _, kind in records if kind == 0)
+    ids = frozenset(read_archive_ids(archive))
     if len(_ARCHIVE_IDS_CACHE) >= ARCHIVE_UID_CACHE_MAX:
         _ARCHIVE_IDS_CACHE.clear()
     _ARCHIVE_IDS_CACHE[key] = ids

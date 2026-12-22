@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -68,6 +69,18 @@ class InstallOpsTest(unittest.TestCase):
         self.asi = self._make_plugin()
         self.hook_dir = self._make_hook_dir()
         self.loader_zip = self._make_loader_zip()
+
+    def test_preflight_does_not_cache_ids_of_a_merged_archive_being_replaced(self):
+        # A sector-padded merged archive can have the same size and timestamp
+        # as the original restored between preflight and manager allocation.
+        path = self.game / car_manager.ARCHIVE
+        archive(path, [1, 2, 4, 62, 40, 3])
+        stamp = path.stat()
+        install_ops._check_install_ids(self.game, sorted((self.build / "packages").glob("*.dsfcar")), self.asi)
+        archive(path, [1, 2, 4, 62])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, stamp.st_size)
+        self.assertEqual(car_manager.archive_ids(path), {1, 2, 4, 62})
 
     def _make_build(self, media: list[str]) -> Path:
         build = self.tmp / "build"

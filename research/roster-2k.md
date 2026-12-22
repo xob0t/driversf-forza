@@ -97,3 +97,13 @@ that their individual assets all work.
   range and 1895 in the side file. No additional ID appeared in the
   stock owned list. The input profile already had 15 values outside
   the expected range in that list, unchanged after both runs.
+- `vm2-20261222-203158` (confirmed-runtime). Loaded the second run's
+  1895-entry side file. With the test setters disabled and
+  `writeProfile=false`, the game still reported 2048 of 2048 added
+  IDs unlocked and owned. The stress test put IDs 2169..2200 under
+  the first stock maker for navigation. This group showed 34/34 owned.
+  `menu-01.png` showed the 2188/2188 total and ID 2200 with its Nissan
+  picture. Moved right 21 times to ID 2179, left to 2180, selected it
+  on the Drive screen (`menu-25.png`) and left the garage in its BMW
+  (`menu-28.png`). The test deliberately reused the BMW badge and plate
+  across all glyph codes.
