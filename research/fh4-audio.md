@@ -2,8 +2,8 @@
 
 Steam 1.478.564.0, 2026-12-22. Confirmed-static unless marked otherwise.
 The input is the local media/audio tree and the 759 player scenes from
-[the fleet trial](fh4-import.md#fleet-trial). This survey does not change
-the converter. DSF still supplies the installed cars' handling and audio.
+[the fleet trial](fh4-import.md#fleet-trial). The converter uses the
+direct EngineRPM instruments when the full stock database is available.
 For DSF's playback path see [engine sound](engine-sound.md).
 
 ## From scene to event
@@ -165,10 +165,46 @@ curves have opposite slopes.
 
 The records support two throttle-dependent layers. Neither has a direct
 ExhaustUpgradeLevel curve on its group. The exact gain units, shape,
-remaining mix controls and in-game sound are still open. No new audio
-is enabled. Local evidence under out/fh4-database/installed-only includes
+remaining mix controls and in-game sound are still open.
+Local evidence under out/fh4-database/installed-only includes
 layers.csv, fades.csv, bus-controls.csv and rx7-spectrum.csv.
 
 Local reports under out/fh4-database are player-audio.csv, banks.csv,
 pg-event-links.csv, pg-parameters.csv, rpm-layers.csv and rx7-audio-check.csv.
 See #924 for the remaining sound, powertrain and tyre work.
+
+## DSF conversion (offline)
+
+Resolve the named PG event above and collect its shared EngineModules
+references with direct, positive EngineRPM wave references. Group by
+the module leaf name (engine, exhaust, intake or _int), excluding
+_dec and _offload. For a family with several events, accept only a
+unique one with a rising Throttle curve on the group property above.
+This selects the RX-8 exhaust on the RX-7. It represents the on-load
+source in DSF's loop set. DSF supplies the crossfades and level contour.
+The input multiplier is unity. This path omits FMOD group gains, curve
+interpolation, deceleration layers, nested instruments and granular
+synthesis.
+
+Decode channel zero of the selected streams with vgmstream-cli as
+above and pass the recording reference and interval to the existing
+DSF engine sound converter. VSVH +94 uses the lowest selected recording
+reference and +98 the stock redline. When the latter reaches or exceeds
+the exclusive 15000 limit in the DSF converter, use the highest reference.
+The four electric cars reference 0E1_Tesla_Engine, whose 23 recordings
+span 1500 to 12180 RPM. Both DSF sets use that one source.
+
+In the 757 buildable cars from out/fh4-systems/audio.json, the only
+repeated reference in a selected family is DOD_43_ViperFD_06. Its
+10N2_ViperGTS_Exhaust binds stream 829 at 4869 RPM twice, from 2500
+to 5500 and from 4350 to 5555.89. Merge overlapping intervals of
+the same bank, stream and exact reference before selecting loops.
+Reject conflicting recordings at the same integer RPM.
+
+Metadata selection produced 706 engine/exhaust pairs, 45 engine/intake
+pairs and the four electric pairs. The two Stories cars named above
+keep donor sound because their PG banks are missing. This is a
+metadata survey. Offline PCM checks covered all 26 selected RX-7
+recordings, 21 Viper FD recordings and the 23 electric recordings.
+In out/fh4-systems/rxa/sound/MAZ_RX7_97/report.json DSF template 274
+uses 8 of 9 engine loops and 7 of 17 exhaust loops at 818 to 7500 RPM.
