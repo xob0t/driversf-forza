@@ -544,6 +544,13 @@ class Native(unittest.TestCase):
             np.testing.assert_array_equal(indices, [0, 1, 2])
             self.assertFalse(atlas)
 
+            # The reader seeds UVs with integer zeros. Source V 1 wraps
+            # to the same first opaque row after multiplying by 1.375.
+            model.uvs[0][1:] = [(0, 0)] * 3
+            params[1334899531].value = (0.0, 1.375)
+            _, _, indices, _ = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
+            np.testing.assert_array_equal(indices, [0, 1, 2])
+
             # NSX-R GT: zero is a real scale. Unit V would retain this triangle.
             model.uvs[0][1:] = [(0, 0.6)] * 3
             params[1334899531].value = (0.0, 0.0)
@@ -559,3 +566,41 @@ class Native(unittest.TestCase):
             np.testing.assert_array_equal(indices, [0, 1, 2])
             original = probe.atlas_uv(np.array(model.uvs[0][1:]), *probe.ART["heater_mask"][1:])
             self.assertEqual([v.uv0 for v in vertices], original)
+
+    def test_disabled_heater_mask_keeps_unclipped_driver_draw(self):
+        mesh = Obj(name="glassrint_a", render_pass=0x1C, levels_of_detail=2, material_id=0)
+        params = {probe.HEATER_MASK_ENABLED: Obj(value=False), probe.HEATER_TILING: Obj(value=(1.0, 2.75))}
+        mat = Obj(name="lines", params=Obj(shader_name="ch1_alphablend", parameters=params))
+        model = Obj(draw_groups=2, meshes=[mesh], materials=[mat], uvs=[[(0, 0)] * 3])
+        points = np.eye(3)
+        for name, mask in (("001", [[0, 0], [255, 255]]), ("005", [[0, 255], [255, 0]])):
+            params[probe.OPACITY] = Obj(path=f"defrostlines_{name}_opac")
+            if name == "005":
+                del params[probe.HEATER_TILING]  # Bypassed sampling needs no tiling input.
+            sheets = probe.Sheets(None)
+            with (
+                self.subTest(name=name),
+                patch.object(probe, "decode", return_value=(points, points, 0, np.arange(3))),
+                patch.object(probe, "swatch", return_value=(30, 20, 10)),
+                patch.object(sheets, "texture", return_value=Image.fromarray(np.array(mask, np.uint8))) as texture,
+            ):
+                self.assertTrue(probe.driver_draw("InteriorWindows", "glassrint", mesh, mat, set()))
+                sheets.plan([("InteriorWindows", model, 2, 0)], set())
+                xyz, vertices, indices, atlas = probe.mesh_data(model, mesh, mat, "glassrint", 0, sheets)
+                texture.assert_not_called()
+                self.assertNotIn("heater_mask", sheets.counts)
+                self.assertFalse(atlas)
+                self.assertEqual(sheets.cells, {(30, 20, 10): 0})
+                np.testing.assert_array_equal(xyz, points)
+                np.testing.assert_array_equal(indices, [0, 1, 2])
+                self.assertEqual(len(vertices), 3)
+
+    def test_incomplete_heater_binding_identifies_missing_parameter(self):
+        params = {probe.OPACITY: Obj(path="defrostlines_001_opac"), probe.HEATER_TILING: Obj(value=(1.0, 2.75))}
+        mat = Obj(name="lines", params=Obj(shader_name="ch1_alphablend", parameters=params))
+        with self.assertRaisesRegex(ValueError, "lines.*3417561480"):
+            probe.heater_mask("glassr", mat)
+        params[probe.HEATER_MASK_ENABLED] = Obj(value=True)
+        del params[probe.HEATER_TILING]
+        with self.assertRaisesRegex(ValueError, "lines.*1334899531"):
+            probe.heater_mask("glassr", mat)

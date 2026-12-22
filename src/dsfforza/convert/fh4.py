@@ -715,12 +715,29 @@ HEATER_MASK_ENABLED = 3417561480
 HEATER_TILING = 1334899531
 
 
-def heater_mask(part, mat):
+def heater_binding(part, mat):
+    """The rear heater draw exists even when the shader bypasses the texture."""
     if part in ("glassr", "glassrint") and mat.params.shader_name == "ch1_alphablend":
         opacity = mat.params.parameters.get(OPACITY)
         if opacity and "defrostlines_" in opacity.path.lower():
             return opacity
     return None
+
+
+def heater_mask(part, mat):
+    """Only plan and sample the texture on the enabled ch1_alphablend branch."""
+    opacity = heater_binding(part, mat)
+    if opacity is None:
+        return None
+    params = mat.params.parameters
+    enabled = getattr(params.get(HEATER_MASK_ENABLED), "value", None)
+    if enabled is None:
+        raise ValueError(f"{mat.name} missing FH4 heater mask switch {HEATER_MASK_ENABLED}")
+    if not enabled:
+        return None  # The shader uses constant opacity 1 without reading UVs or tiling.
+    if getattr(params.get(HEATER_TILING), "value", None) is None:
+        raise ValueError(f"{mat.name} missing FH4 heater tiling {HEATER_TILING}")
+    return opacity
 
 
 def driver_draw(kind, part, mesh, mat, panes):
@@ -738,7 +755,7 @@ def driver_draw(kind, part, mesh, mat, panes):
     # opaque base can also have "livery" in its name (fh4-glass.md).
     if mesh.render_pass == 0x11:
         return not part.endswith("tircockpit")
-    return heater_mask(part, mat) is not None
+    return heater_binding(part, mat) is not None
 
 
 def selected_meshes(kind, model, mask, panes):
@@ -1307,10 +1324,8 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
         if stripe_mask.ndim == 2 and np.all(stripe_mask == stripe_mask[:, :1]) and np.isin(stripe_mask, (0, 255)).all():
             # Undo the reader's V flip before the shader's UV0 * CB0[2].xy.
             # Each row is constant along U, even when the U scale is zero.
-            v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)])[:, 1]
-            enabled = mat.params.parameters.get(HEATER_MASK_ENABLED)
-            if enabled is not None and enabled.value:
-                v *= mat.params.parameters[HEATER_TILING].value[1]
+            v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)[:, 1]
+            v *= mat.params.parameters[HEATER_TILING].value[1]
             xyz, nrm, indices = heater_lines(xyz, nrm, indices, v, stripe_mask)
         else:
             heater = True

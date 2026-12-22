@@ -169,6 +169,8 @@ class DriverDraws(unittest.TestCase):
             mat = material("symbols", "ch1_alphablend")
             mat.params.parameters[fh4.DIFFUSE] = SimpleNamespace(path=path)
             mat.params.parameters[fh4.OPACITY] = SimpleNamespace(path="defrostlines_" + path)
+            mat.params.parameters[fh4.HEATER_MASK_ENABLED] = SimpleNamespace(value=True)
+            mat.params.parameters[fh4.HEATER_TILING] = SimpleNamespace(value=(1.0, 1.0))
             mesh = SimpleNamespace(name="glassrint_a", render_pass=28, levels_of_detail=mask, material_id=0)
             model = SimpleNamespace(draw_groups=groups, meshes=[mesh], materials=[mat])
             return kind, model, mask, 0, False

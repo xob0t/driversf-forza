@@ -459,6 +459,20 @@ else
 endif
 ```
 
+The shader's disabled branch uses opacity one. Keep the original
+triangles and swatch in the selected views. The binding identifies
+the heater even when disabled, but it needs no texture read, atlas
+slot or tiling parameter in that case.
+
+The pinned reader's `MaterialSystemObject` (lines 716–759) inherits
+parent parameters, then overwrites them by hash from MTPR or DFPR.
+`Library.bind` uses that dictionary directly. The reader supplies
+no further default for a missing switch or scale. Reject a rear
+heater with no switch, or an enabled one with no scale, giving the
+material name and missing hash. The reader initializes UVs to integer
+(0, 0) at line 1203. Convert to floating point before the V transform
+so a fractional repeat works on an entire slice of those coordinates.
+
 The pinned reader (d126767b, `carbin_importer.py` lines 1291–1296)
 applies the mesh transform and stores (U, 1 − V). Recover source V
 first, then multiply by the material's Y scale before clipping each
@@ -470,14 +484,19 @@ uses rows 12–13 on `defrostlines_001_opac` and row 12 on
 
 The 759-scene Windows and InteriorWindows survey in `out/next-heater`
 intersects attachment and mesh LODs with the selected driving views.
-All 533 `ch1_alphablend` defrost records have the switch on. Of 517
-rear records, 433 on 260 cars have binary row masks. Replaying
+All 533 `ch1_alphablend` defrost records have the switch on and a
+two-component scale. Disabled and incomplete bindings are covered by
+synthetic tests. Of 517 rear records, 433 on 260 cars have binary
+row masks. Replaying
 `mesh_data` against 2a832118 reproduces the predicted clipped positions
 on all 59 non-unit V records across 34 cars. On 33 cars 42 `glassr`
 and 16 `glassrint` records change. The Z4 M Coupe remains empty.
 Counting each candidate mesh once before downstream culling gives
 10,035 triangles before and 54,042 after. The 374 unit V and 84
-two-dimensional rear records are unchanged.
+two-dimensional rear records are unchanged. A second replay against
+b7c9c8c4 in `out/next-heater/review944` produced the same report.
+The switch and integer UV fixes preserve all 517 stock mesh results,
+including positions, vertices, indices and atlas selection.
 
 The comparison sheets `stripes-1.jpg` through `stripes-3.jpg` show
 every candidate. Ten records on eight cars gain geometry, including
