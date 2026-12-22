@@ -1366,13 +1366,20 @@ class Manager:
 
     # --- commands ---
 
-    def install(self, package: Path, *, force: bool = False) -> str:
+    def install(
+        self,
+        package: Path,
+        *,
+        force: bool = False,
+        summary: dsfcar.CarSpSummary | None = None,
+    ) -> str:
         """Install or upgrade one package; returns its key.
 
         `force` allows downgrading over a newer installed version; it never bypasses plugin,
         case-folded key, model-ID or resource/part UID clash refusals.
+        `summary`, when given for a freshly built package, skips redundant DSFZ re-inflation.
         """
-        manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(package)
+        manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(package, summary=summary)
         return self._install_loaded(
             manifest,
             car_sp,

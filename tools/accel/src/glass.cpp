@@ -692,3 +692,693 @@ DSFF_API int32_t dsff_glass_fin_heights(
     std::free(ents);
     return 0;
 }
+
+namespace {
+
+inline int64_t glass_py_round(double v) {
+    const double fl = std::floor(v);
+    const double diff = v - fl;
+    if (diff < 0.5) return static_cast<int64_t>(fl);
+    if (diff > 0.5) return static_cast<int64_t>(fl) + 1;
+    const int64_t fi = static_cast<int64_t>(fl);
+    return (fi & 1) == 0 ? fi : (fi + 1);
+}
+
+inline int32_t glass_uf_find(int32_t* parent, int32_t i) {
+    int32_t r = i;
+    while (parent[r] != r) r = parent[r];
+    while (parent[i] != r) {
+        const int32_t nxt = parent[i];
+        parent[i] = r;
+        i = nxt;
+    }
+    return r;
+}
+
+inline void glass_uf_union(int32_t* parent, int32_t a, int32_t b) {
+    const int32_t ra = glass_uf_find(parent, a);
+    const int32_t rb = glass_uf_find(parent, b);
+    if (ra != rb) parent[ra] = rb;
+}
+
+struct PieceCell {
+    int64_t x, y, z;
+    int32_t rep;
+    uint8_t used;
+};
+
+int32_t glass_pieces_impl(
+    const double* tris,
+    int64_t n_tris,
+    double step,
+    int32_t* group_id_out,
+    int32_t* n_groups_out
+) {
+    if (n_tris == 0) {
+        *n_groups_out = 0;
+        return 0;
+    }
+    if (n_tris > INT32_MAX || !(step > 0.0) || !std::isfinite(step)) return -2;
+
+    const int32_t nt = static_cast<int32_t>(n_tris);
+    int32_t* parent = static_cast<int32_t*>(std::malloc(static_cast<size_t>(nt) * sizeof(int32_t)));
+    size_t cap = 64;
+    const size_t min_cap = static_cast<size_t>(n_tris) * 6u + 16u;
+    while (cap < min_cap) cap <<= 1;
+    const size_t mask = cap - 1u;
+    PieceCell* table = static_cast<PieceCell*>(std::calloc(cap, sizeof(PieceCell)));
+    PodBuf<size_t> used_slots;
+    if (!parent || !table) {
+        std::free(parent);
+        std::free(table);
+        return -1;
+    }
+    for (int32_t i = 0; i < nt; ++i) parent[i] = i;
+
+    for (int32_t n = 0; n < nt; ++n) {
+        const double* tp = tris + static_cast<size_t>(n) * 9u;
+        for (int c = 0; c < 3; ++c) {
+            const int64_t kx = glass_py_round(tp[c * 3 + 0] / step);
+            const int64_t ky = glass_py_round(tp[c * 3 + 1] / step);
+            const int64_t kz = glass_py_round(tp[c * 3 + 2] / step);
+            size_t slot = static_cast<size_t>(hash_3i(kx, ky, kz)) & mask;
+            while (table[slot].used) {
+                if (table[slot].x == kx && table[slot].y == ky && table[slot].z == kz) {
+                    if (table[slot].rep != n) glass_uf_union(parent, n, table[slot].rep);
+                    goto next_corner;
+                }
+                slot = (slot + 1u) & mask;
+            }
+            table[slot] = {kx, ky, kz, n, 1};
+            if (!used_slots.push(slot)) {
+                used_slots.destroy();
+                std::free(table);
+                std::free(parent);
+                return -1;
+            }
+        next_corner:;
+        }
+    }
+
+    constexpr int64_t HALF_NB[13][3] = {
+        {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+        {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
+        {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
+        {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
+    };
+    for (int64_t ui = 0; ui < used_slots.len; ++ui) {
+        const PieceCell& cell = table[used_slots.data[ui]];
+        for (int d = 0; d < 13; ++d) {
+            const int64_t nx = cell.x + HALF_NB[d][0];
+            const int64_t ny = cell.y + HALF_NB[d][1];
+            const int64_t nz = cell.z + HALF_NB[d][2];
+            size_t slot = static_cast<size_t>(hash_3i(nx, ny, nz)) & mask;
+            while (table[slot].used) {
+                if (table[slot].x == nx && table[slot].y == ny && table[slot].z == nz) {
+                    glass_uf_union(parent, cell.rep, table[slot].rep);
+                    break;
+                }
+                slot = (slot + 1u) & mask;
+            }
+        }
+    }
+    used_slots.destroy();
+    std::free(table);
+
+    int32_t* root_to_gid = static_cast<int32_t*>(std::malloc(static_cast<size_t>(nt) * sizeof(int32_t)));
+    if (!root_to_gid) {
+        std::free(parent);
+        return -1;
+    }
+    for (int32_t i = 0; i < nt; ++i) root_to_gid[i] = -1;
+    int32_t n_groups = 0;
+    for (int32_t i = 0; i < nt; ++i) {
+        const int32_t r = glass_uf_find(parent, i);
+        int32_t gid = root_to_gid[r];
+        if (gid < 0) {
+            gid = n_groups++;
+            root_to_gid[r] = gid;
+        }
+        group_id_out[i] = gid;
+    }
+    std::free(root_to_gid);
+    std::free(parent);
+    *n_groups_out = n_groups;
+    return 0;
+}
+
+}  // namespace
+
+// Exact replacement for glass._pieces(tris, step).
+// tris: (n_tris, 3, 3) float64; writes deterministic 0..n_groups-1 group id per triangle.
+DSFF_API int32_t dsff_glass_pieces(
+    const double* tris,
+    int64_t n_tris,
+    double step,
+    int32_t* group_id_out,
+    int32_t* n_groups_out
+) {
+    if (n_tris < 0 || !n_groups_out) return -2;
+    if (n_tris > 0 && (!tris || !group_id_out)) return -2;
+    return glass_pieces_impl(tris, n_tris, step, group_id_out, n_groups_out);
+}
+
+// Exact replacement for glass._bin_pane_csr(tris, s0, t0).
+// tri_q: (n_tris, 3, 2) float64; builds touch & covered CSR arrays in ascending triangle order.
+DSFF_API int32_t dsff_glass_bin_pane(
+    const double* tri_q,
+    int64_t n_tris,
+    double s0,
+    double t0,
+    double cell,
+    int32_t* gw_out,
+    int32_t* gh_out,
+    int32_t** t_starts_out,
+    int32_t** t_ends_out,
+    int32_t** t_tris_out,
+    int64_t* t_tris_len_out,
+    int32_t** t_flat_out,
+    int64_t* t_occ_len_out,
+    int32_t** c_starts_out,
+    int32_t** c_ends_out,
+    int32_t** c_tris_out,
+    int64_t* c_tris_len_out,
+    int32_t** c_flat_out,
+    int64_t* c_occ_len_out
+) {
+    if (n_tris <= 0 || !tri_q || !(cell > 0.0) || !std::isfinite(cell) || !std::isfinite(s0) || !std::isfinite(t0)) {
+        return -2;
+    }
+    if (!gw_out || !gh_out || !t_starts_out || !t_ends_out || !t_tris_out || !t_tris_len_out ||
+        !t_flat_out || !t_occ_len_out || !c_starts_out || !c_ends_out || !c_tris_out ||
+        !c_tris_len_out || !c_flat_out || !c_occ_len_out) {
+        return -2;
+    }
+    if (n_tris > INT32_MAX) return -2;
+
+    const double inv_cell = 1.0 / cell;
+    int32_t* b_i0 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    int32_t* b_i1 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    int32_t* b_j0 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    int32_t* b_j1 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    double* inv_ds = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(double)));
+    uint8_t* valids = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(n_tris)));
+    if (!b_i0 || !b_i1 || !b_j0 || !b_j1 || !inv_ds || !valids) {
+        std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+        return -1;
+    }
+
+    int32_t span_i = 0, span_j = 0;
+    for (int64_t k = 0; k < n_tris; ++k) {
+        const double* q = tri_q + static_cast<size_t>(k) * 6u;
+        const double ax = q[0], ay = q[1], bx = q[2], by = q[3], cx = q[4], cy = q[5];
+        const double min_x = std::min(std::min(ax, bx), cx);
+        const double max_x = std::max(std::max(ax, bx), cx);
+        const double min_y = std::min(std::min(ay, by), cy);
+        const double max_y = std::max(std::max(ay, by), cy);
+        const int32_t i0 = static_cast<int32_t>((min_x - s0) * inv_cell);
+        const int32_t i1 = static_cast<int32_t>((max_x - s0) * inv_cell);
+        const int32_t j0 = static_cast<int32_t>((min_y - t0) * inv_cell);
+        const int32_t j1 = static_cast<int32_t>((max_y - t0) * inv_cell);
+        if (i0 < 0 || j0 < 0 || i1 > 16384 || j1 > 16384) {
+            std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+            return -2;
+        }
+        b_i0[k] = i0; b_i1[k] = i1; b_j0[k] = j0; b_j1[k] = j1;
+        if (k == 0 || i1 > span_i) span_i = i1;
+        if (k == 0 || j1 > span_j) span_j = j1;
+        const double d_bary = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        if (std::fabs(d_bary) >= 1e-12) {
+            valids[k] = 1;
+            inv_ds[k] = 1.0 / d_bary;
+        } else {
+            valids[k] = 0;
+            inv_ds[k] = 0.0;
+        }
+    }
+
+    const int32_t gw = span_i + 1;
+    const int32_t gh = span_j + 1;
+    constexpr int64_t MAX_CELLS = 64LL * 1024LL * 1024LL;
+    if (gw <= 0 || gh <= 0 || static_cast<int64_t>(gw) > MAX_CELLS / static_cast<int64_t>(gh)) {
+        std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+        return -2;
+    }
+    const int64_t total = static_cast<int64_t>(gw) * static_cast<int64_t>(gh);
+    int32_t* t_cnt = static_cast<int32_t*>(std::calloc(static_cast<size_t>(total), sizeof(int32_t)));
+    int32_t* c_cnt = static_cast<int32_t*>(std::calloc(static_cast<size_t>(total), sizeof(int32_t)));
+    if (!t_cnt || !c_cnt) {
+        std::free(t_cnt); std::free(c_cnt);
+        std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+        return -1;
+    }
+
+    // Pass 1: counts
+    for (int64_t k = 0; k < n_tris; ++k) {
+        const double* q = tri_q + static_cast<size_t>(k) * 6u;
+        const double ax = q[0], ay = q[1], bx = q[2], by = q[3], cx = q[4], cy = q[5];
+        const double by_cy = by - cy, cx_bx = cx - bx;
+        const double cy_ay = cy - ay, ax_cx = ax - cx;
+        const double inv_d = inv_ds[k];
+        const bool vd = valids[k] != 0;
+        const int32_t i0 = b_i0[k], i1 = b_i1[k], j0 = b_j0[k], j1 = b_j1[k];
+        for (int32_t ci = i0; ci <= i1; ++ci) {
+            const double px_c = s0 + (static_cast<double>(ci) + 0.5) * cell - cx;
+            const int64_t row_flat = static_cast<int64_t>(ci) * static_cast<int64_t>(gh);
+            for (int32_t cj = j0; cj <= j1; ++cj) {
+                const int64_t flat = row_flat + cj;
+                t_cnt[flat]++;
+                if (vd) {
+                    const double py_c = t0 + (static_cast<double>(cj) + 0.5) * cell - cy;
+                    const double u = (by_cy * px_c + cx_bx * py_c) * inv_d;
+                    const double v = (cy_ay * px_c + ax_cx * py_c) * inv_d;
+                    if (u >= -1e-6 && v >= -1e-6 && (1.0 - u - v) >= -1e-6) {
+                        c_cnt[flat]++;
+                    }
+                }
+            }
+        }
+    }
+
+    int32_t* t_starts = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total) * sizeof(int32_t)));
+    int32_t* t_ends = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total) * sizeof(int32_t)));
+    int32_t* c_starts = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total) * sizeof(int32_t)));
+    int32_t* c_ends = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total) * sizeof(int32_t)));
+    if (!t_starts || !t_ends || !c_starts || !c_ends) {
+        std::free(t_starts); std::free(t_ends); std::free(c_starts); std::free(c_ends);
+        std::free(t_cnt); std::free(c_cnt);
+        std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+        return -1;
+    }
+
+    int64_t t_sum = 0, c_sum = 0, t_occ = 0, c_occ = 0;
+    for (int64_t f = 0; f < total; ++f) {
+        t_starts[f] = static_cast<int32_t>(t_sum);
+        t_sum += t_cnt[f];
+        t_ends[f] = static_cast<int32_t>(t_sum);
+        if (t_cnt[f] > 0) ++t_occ;
+        c_starts[f] = static_cast<int32_t>(c_sum);
+        c_sum += c_cnt[f];
+        c_ends[f] = static_cast<int32_t>(c_sum);
+        if (c_cnt[f] > 0) ++c_occ;
+    }
+
+    int32_t* t_tris = t_sum > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(t_sum) * sizeof(int32_t))) : nullptr;
+    int32_t* c_tris = c_sum > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(c_sum) * sizeof(int32_t))) : nullptr;
+    int32_t* t_flat = t_occ > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(t_occ) * sizeof(int32_t))) : nullptr;
+    int32_t* c_flat = c_occ > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(c_occ) * sizeof(int32_t))) : nullptr;
+    if ((t_sum > 0 && !t_tris) || (c_sum > 0 && !c_tris) || (t_occ > 0 && !t_flat) || (c_occ > 0 && !c_flat)) {
+        std::free(t_tris); std::free(c_tris); std::free(t_flat); std::free(c_flat);
+        std::free(t_starts); std::free(t_ends); std::free(c_starts); std::free(c_ends);
+        std::free(t_cnt); std::free(c_cnt);
+        std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+        return -1;
+    }
+
+    int64_t ti_o = 0, ci_o = 0;
+    for (int64_t f = 0; f < total; ++f) {
+        if (t_cnt[f] > 0) t_flat[ti_o++] = static_cast<int32_t>(f);
+        if (c_cnt[f] > 0) c_flat[ci_o++] = static_cast<int32_t>(f);
+    }
+    // Reuse t_cnt and c_cnt as write cursors initialized to t_starts / c_starts.
+    std::memcpy(t_cnt, t_starts, static_cast<size_t>(total) * sizeof(int32_t));
+    std::memcpy(c_cnt, c_starts, static_cast<size_t>(total) * sizeof(int32_t));
+
+    // Pass 2: fill CSR lists in ascending k order
+    for (int64_t k = 0; k < n_tris; ++k) {
+        const int32_t k32 = static_cast<int32_t>(k);
+        const double* q = tri_q + static_cast<size_t>(k) * 6u;
+        const double ax = q[0], ay = q[1], bx = q[2], by = q[3], cx = q[4], cy = q[5];
+        const double by_cy = by - cy, cx_bx = cx - bx;
+        const double cy_ay = cy - ay, ax_cx = ax - cx;
+        const double inv_d = inv_ds[k];
+        const bool vd = valids[k] != 0;
+        const int32_t i0 = b_i0[k], i1 = b_i1[k], j0 = b_j0[k], j1 = b_j1[k];
+        for (int32_t ci = i0; ci <= i1; ++ci) {
+            const double px_c = s0 + (static_cast<double>(ci) + 0.5) * cell - cx;
+            const int64_t row_flat = static_cast<int64_t>(ci) * static_cast<int64_t>(gh);
+            for (int32_t cj = j0; cj <= j1; ++cj) {
+                const int64_t flat = row_flat + cj;
+                t_tris[t_cnt[flat]++] = k32;
+                if (vd) {
+                    const double py_c = t0 + (static_cast<double>(cj) + 0.5) * cell - cy;
+                    const double u = (by_cy * px_c + cx_bx * py_c) * inv_d;
+                    const double v = (cy_ay * px_c + ax_cx * py_c) * inv_d;
+                    if (u >= -1e-6 && v >= -1e-6 && (1.0 - u - v) >= -1e-6) {
+                        c_tris[c_cnt[flat]++] = k32;
+                    }
+                }
+            }
+        }
+    }
+
+    std::free(t_cnt); std::free(c_cnt);
+    std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+
+    *gw_out = gw;
+    *gh_out = gh;
+    *t_starts_out = t_starts;
+    *t_ends_out = t_ends;
+    *t_tris_out = t_tris;
+    *t_tris_len_out = t_sum;
+    *t_flat_out = t_flat;
+    *t_occ_len_out = t_occ;
+    *c_starts_out = c_starts;
+    *c_ends_out = c_ends;
+    *c_tris_out = c_tris;
+    *c_tris_len_out = c_sum;
+    *c_flat_out = c_flat;
+    *c_occ_len_out = c_occ;
+    return 0;
+}
+
+// Direct replacement for _Rim(_Pane(pts, a_axis, b_axis, outward)) when only rim stats are needed.
+// pts: (n_tris, 3, 3) float64; writes has_rim, centre[2], half[2], reach[rim_bins].
+DSFF_API int32_t dsff_glass_window_rim(
+    const double* pts,
+    int64_t n_tris,
+    const double* a_axis,
+    const double* b_axis,
+    double cell,
+    int32_t rim_bins,
+    int32_t* has_rim_out,
+    double* centre_out,
+    double* half_out,
+    double* reach_out
+) {
+    if (n_tris < 0 || !a_axis || !b_axis || !(cell > 0.0) || rim_bins <= 0 ||
+        !has_rim_out || !centre_out || !half_out || !reach_out) {
+        return -2;
+    }
+    *has_rim_out = 0;
+    if (n_tris == 0) return 0;
+    if (!pts) return -2;
+
+    const double a0 = a_axis[0], a1 = a_axis[1], a2 = a_axis[2];
+    const double b0 = b_axis[0], b1 = b_axis[1], b2 = b_axis[2];
+    PodBuf<double> qs;
+    if (!qs.reserve(n_tris * 6)) return -1;
+    double min_s = HUGE_VAL, min_t = HUGE_VAL;
+    double max_s = -HUGE_VAL, max_t = -HUGE_VAL;
+    int64_t n_kept = 0;
+    for (int64_t k = 0; k < n_tris; ++k) {
+        const double* tp = pts + static_cast<size_t>(k) * 9u;
+        const double q0x = (tp[0] * a0 + tp[1] * a1) + tp[2] * a2;
+        const double q0y = (tp[0] * b0 + tp[1] * b1) + tp[2] * b2;
+        const double q1x = (tp[3] * a0 + tp[4] * a1) + tp[5] * a2;
+        const double q1y = (tp[3] * b0 + tp[4] * b1) + tp[5] * b2;
+        const double q2x = (tp[6] * a0 + tp[7] * a1) + tp[8] * a2;
+        const double q2y = (tp[6] * b0 + tp[7] * b1) + tp[8] * b2;
+        if (std::fabs((q1x - q0x) * (q2y - q0y) - (q1y - q0y) * (q2x - q0x)) < 1e-9) continue;
+        qs.data[n_kept * 6 + 0] = q0x; qs.data[n_kept * 6 + 1] = q0y;
+        qs.data[n_kept * 6 + 2] = q1x; qs.data[n_kept * 6 + 3] = q1y;
+        qs.data[n_kept * 6 + 4] = q2x; qs.data[n_kept * 6 + 5] = q2y;
+        ++n_kept;
+        const double lo_x = std::min(std::min(q0x, q1x), q2x);
+        const double hi_x = std::max(std::max(q0x, q1x), q2x);
+        const double lo_y = std::min(std::min(q0y, q1y), q2y);
+        const double hi_y = std::max(std::max(q0y, q1y), q2y);
+        if (lo_x < min_s) min_s = lo_x;
+        if (hi_x > max_s) max_s = hi_x;
+        if (lo_y < min_t) min_t = lo_y;
+        if (hi_y > max_t) max_t = hi_y;
+    }
+    if (n_kept == 0) {
+        qs.destroy();
+        return 0;
+    }
+
+    const double s0 = min_s - 2.0 * cell;
+    const double t0 = min_t - 2.0 * cell;
+    const double inv_cell = 1.0 / cell;
+    const int32_t max_i_all = static_cast<int32_t>((max_s - s0) * inv_cell);
+    const int32_t max_j_all = static_cast<int32_t>((max_t - t0) * inv_cell);
+    if (max_i_all < 0 || max_j_all < 0 || max_i_all > 16384 || max_j_all > 16384) {
+        qs.destroy();
+        return -2;
+    }
+    const int32_t gw = max_i_all + 1;
+    const int32_t gh = max_j_all + 1;
+    uint8_t* occ = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(gw) * static_cast<size_t>(gh), 1));
+    if (!occ) {
+        qs.destroy();
+        return -1;
+    }
+
+    int32_t max_ci = -1, max_cj = -1;
+    for (int64_t k = 0; k < n_kept; ++k) {
+        const double* q = qs.data + static_cast<size_t>(k) * 6u;
+        const double ax = q[0], ay = q[1], bx = q[2], by = q[3], cx = q[4], cy = q[5];
+        const double d_bary = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        if (std::fabs(d_bary) < 1e-12) continue;
+        const double inv_d = 1.0 / d_bary;
+        const double by_cy = by - cy, cx_bx = cx - bx;
+        const double cy_ay = cy - ay, ax_cx = ax - cx;
+        const int32_t i0 = static_cast<int32_t>((std::min(std::min(ax, bx), cx) - s0) * inv_cell);
+        const int32_t i1 = static_cast<int32_t>((std::max(std::max(ax, bx), cx) - s0) * inv_cell);
+        const int32_t j0 = static_cast<int32_t>((std::min(std::min(ay, by), cy) - t0) * inv_cell);
+        const int32_t j1 = static_cast<int32_t>((std::max(std::max(ay, by), cy) - t0) * inv_cell);
+        for (int32_t ci = i0; ci <= i1; ++ci) {
+            const double px_c = s0 + (static_cast<double>(ci) + 0.5) * cell - cx;
+            uint8_t* orow = occ + static_cast<size_t>(ci) * static_cast<size_t>(gh);
+            for (int32_t cj = j0; cj <= j1; ++cj) {
+                if (orow[cj]) continue;
+                const double py_c = t0 + (static_cast<double>(cj) + 0.5) * cell - cy;
+                const double u = (by_cy * px_c + cx_bx * py_c) * inv_d;
+                const double v = (cy_ay * px_c + ax_cx * py_c) * inv_d;
+                if (u >= -1e-6 && v >= -1e-6 && (1.0 - u - v) >= -1e-6) {
+                    orow[cj] = 1;
+                    if (ci > max_ci) max_ci = ci;
+                    if (cj > max_cj) max_cj = cj;
+                }
+            }
+        }
+    }
+    qs.destroy();
+
+    if (max_ci < 0 || max_cj < 0) {
+        std::free(occ);
+        return 0;
+    }
+
+    const int32_t ni = max_ci + 3;
+    const int32_t nj = max_cj + 3;
+    const int64_t sw = static_cast<int64_t>(ni) + 4;
+    const int64_t sh = static_cast<int64_t>(nj) + 4;
+    const size_t total = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+    uint8_t* blocked = static_cast<uint8_t*>(std::calloc(total, 1));
+    uint8_t* out = static_cast<uint8_t*>(std::calloc(total, 1));
+    int64_t* stack = static_cast<int64_t*>(std::malloc(total * sizeof(int64_t)));
+    if (!blocked || !out || !stack) {
+        std::free(occ); std::free(blocked); std::free(out); std::free(stack);
+        return -1;
+    }
+
+    std::memset(blocked, 1, static_cast<size_t>(sh));
+    std::memset(blocked + static_cast<size_t>(sw - 1) * static_cast<size_t>(sh), 1, static_cast<size_t>(sh));
+    for (int64_t r = 1; r < sw - 1; ++r) {
+        blocked[static_cast<size_t>(r) * static_cast<size_t>(sh)] = 1;
+        blocked[static_cast<size_t>(r) * static_cast<size_t>(sh) + static_cast<size_t>(sh - 1)] = 1;
+    }
+    for (int32_t ci = 0; ci <= max_ci; ++ci) {
+        const uint8_t* orow = occ + static_cast<size_t>(ci) * static_cast<size_t>(gh);
+        uint8_t* brow = blocked + static_cast<size_t>(ci + 2) * static_cast<size_t>(sh) + 2;
+        for (int32_t cj = 0; cj <= max_cj; ++cj) {
+            if (orow[cj]) brow[cj] = 1;
+        }
+    }
+    std::free(occ);
+
+    const int64_t start = 2 * sh + 2;
+    if (!blocked[start]) {
+        out[start] = 1;
+        int64_t top = 0;
+        stack[top++] = start;
+        while (top > 0) {
+            const int64_t idx = stack[--top];
+            int64_t nb = idx + sh;
+            if (!blocked[nb] && !out[nb]) { out[nb] = 1; stack[top++] = nb; }
+            nb = idx - sh;
+            if (!blocked[nb] && !out[nb]) { out[nb] = 1; stack[top++] = nb; }
+            nb = idx + 1;
+            if (!blocked[nb] && !out[nb]) { out[nb] = 1; stack[top++] = nb; }
+            nb = idx - 1;
+            if (!blocked[nb] && !out[nb]) { out[nb] = 1; stack[top++] = nb; }
+        }
+    }
+    std::free(blocked);
+    std::free(stack);
+
+    const int32_t fh = ni + 1;
+    const int32_t fw = nj + 1;
+    int32_t fi_min = fh, fi_max = -1, fj_min = fw, fj_max = -1;
+    for (int32_t i = 0; i < fh; ++i) {
+        const uint8_t* src = out + static_cast<size_t>(i + 2) * static_cast<size_t>(sh) + 2;
+        for (int32_t j = 0; j < fw; ++j) {
+            if (src[j] == 0) {
+                if (i < fi_min) fi_min = i;
+                if (i > fi_max) fi_max = i;
+                if (j < fj_min) fj_min = j;
+                if (j > fj_max) fj_max = j;
+            }
+        }
+    }
+    if (fi_max < fi_min) {
+        std::free(out);
+        return 0;
+    }
+
+    const double s_min = s0 + (static_cast<double>(fi_min) + 0.5) * cell;
+    const double s_max = s0 + (static_cast<double>(fi_max) + 0.5) * cell;
+    const double t_min = t0 + (static_cast<double>(fj_min) + 0.5) * cell;
+    const double t_max = t0 + (static_cast<double>(fj_max) + 0.5) * cell;
+    const double cs = (s_min + s_max) * 0.5;
+    const double ct = (t_min + t_max) * 0.5;
+    const double hs = (s_max - s_min) * 0.5 + cell * 0.5;
+    const double ht = (t_max - t_min) * 0.5 + cell * 0.5;
+
+    for (int32_t b = 0; b < rim_bins; ++b) reach_out[b] = -1.0;
+    constexpr double PI = 3.14159265358979323846264338327950288;
+    const double two_pi = 2.0 * PI;
+    const double bins_d = static_cast<double>(rim_bins);
+    for (int32_t i = fi_min; i <= fi_max; ++i) {
+        const uint8_t* src = out + static_cast<size_t>(i + 2) * static_cast<size_t>(sh) + 2;
+        const double x = (s0 + (static_cast<double>(i) + 0.5) * cell - cs) / hs;
+        for (int32_t j = fj_min; j <= fj_max; ++j) {
+            if (src[j] != 0) continue;
+            const double y = (t0 + (static_cast<double>(j) + 0.5) * cell - ct) / ht;
+            const double theta = std::atan2(y, x);
+            const double rho = std::hypot(x, y);
+            int64_t bin = static_cast<int64_t>(std::floor((theta + PI) / two_pi * bins_d)) % rim_bins;
+            if (bin < 0) bin += rim_bins;
+            if (rho > reach_out[bin]) reach_out[bin] = rho;
+        }
+    }
+    std::free(out);
+
+    uint8_t* known = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rim_bins)));
+    if (!known) return -1;
+    for (int32_t k = 0; k < rim_bins; ++k) known[k] = reach_out[k] >= 0.0 ? 1u : 0u;
+    for (int32_t k = 0; k < rim_bins; ++k) {
+        if (known[k]) continue;
+        int32_t best_d = rim_bins + 1;
+        int32_t best_n = -1;
+        for (int32_t n = 0; n < rim_bins; ++n) {
+            if (!known[n]) continue;
+            int32_t d = std::abs(n - k);
+            if (rim_bins - d < d) d = rim_bins - d;
+            if (d < best_d) {
+                best_d = d;
+                best_n = n;
+            }
+        }
+        if (best_n >= 0) reach_out[k] = reach_out[best_n];
+    }
+    std::free(known);
+
+    centre_out[0] = cs;
+    centre_out[1] = ct;
+    half_out[0] = hs;
+    half_out[1] = ht;
+    *has_rim_out = 1;
+    return 0;
+}
+
+// Direct replacement for donor_set's piece clustering + per-piece (gs, gt, n_corners, r2).
+// tris: (n_tris, 3, 3) float64 overlay triangles; returns n_pieces (>= 0) or <0 on error.
+DSFF_API int64_t dsff_glass_donor_pieces(
+    const double* tris,
+    int64_t n_tris,
+    const double* a_axis,
+    const double* b_axis,
+    double step,
+    double** stats_out
+) {
+    if (n_tris < 0 || !a_axis || !b_axis || !stats_out) return -2;
+    *stats_out = nullptr;
+    if (n_tris == 0) return 0;
+    if (!tris) return -2;
+
+    int32_t* gids = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    if (!gids) return -1;
+    int32_t n_groups = 0;
+    const int32_t rc = glass_pieces_impl(tris, n_tris, step, gids, &n_groups);
+    if (rc != 0) {
+        std::free(gids);
+        return rc;
+    }
+
+    double* sum_s = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
+    double* comp_s = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
+    double* sum_t = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
+    double* comp_t = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
+    double* comp_r2 = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
+    int64_t* cnt = static_cast<int64_t*>(std::calloc(static_cast<size_t>(n_groups), sizeof(int64_t)));
+    double* flat_s = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * 3u * sizeof(double)));
+    double* flat_t = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * 3u * sizeof(double)));
+    double* stats = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups) * 4u, sizeof(double)));
+    if (!sum_s || !comp_s || !sum_t || !comp_t || !comp_r2 || !cnt || !flat_s || !flat_t || !stats) {
+        std::free(gids); std::free(sum_s); std::free(comp_s); std::free(sum_t); std::free(comp_t);
+        std::free(comp_r2); std::free(cnt); std::free(flat_s); std::free(flat_t); std::free(stats);
+        return -1;
+    }
+
+    auto neumaier_add = [](double& s, double& c, double x) {
+        const double t = s + x;
+        if (std::fabs(s) >= std::fabs(x)) {
+            c += (s - t) + x;
+        } else {
+            c += (x - t) + s;
+        }
+        s = t;
+    };
+
+    const double a0 = a_axis[0], a1 = a_axis[1], a2 = a_axis[2];
+    const double b0 = b_axis[0], b1 = b_axis[1], b2 = b_axis[2];
+    for (int64_t i = 0; i < n_tris; ++i) {
+        const int32_t g = gids[i];
+        const double* tp = tris + static_cast<size_t>(i) * 9u;
+        for (int c = 0; c < 3; ++c) {
+            const double px = tp[c * 3 + 0], py = tp[c * 3 + 1], pz = tp[c * 3 + 2];
+            const double sv = (px * a0 + py * a1) + pz * a2;
+            const double tv = (px * b0 + py * b1) + pz * b2;
+            flat_s[i * 3 + c] = sv;
+            flat_t[i * 3 + c] = tv;
+            neumaier_add(sum_s[g], comp_s[g], sv);
+            neumaier_add(sum_t[g], comp_t[g], tv);
+            cnt[g] += 1;
+        }
+    }
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const double nc = static_cast<double>(cnt[g]);
+        stats[g * 4 + 0] = (sum_s[g] + comp_s[g]) / nc;
+        stats[g * 4 + 1] = (sum_t[g] + comp_t[g]) / nc;
+        stats[g * 4 + 2] = nc;
+        stats[g * 4 + 3] = 0.0;
+    }
+    for (int64_t i = 0; i < n_tris; ++i) {
+        const int32_t g = gids[i];
+        const double gs = stats[g * 4 + 0];
+        const double gt = stats[g * 4 + 1];
+        for (int c = 0; c < 3; ++c) {
+            const double ds = flat_s[i * 3 + c] - gs;
+            const double dt = flat_t[i * 3 + c] - gt;
+            neumaier_add(stats[g * 4 + 3], comp_r2[g], ds * ds + dt * dt);
+        }
+    }
+    for (int32_t g = 0; g < n_groups; ++g) {
+        stats[g * 4 + 3] = (stats[g * 4 + 3] + comp_r2[g]) / stats[g * 4 + 2];
+    }
+
+    std::free(gids);
+    std::free(sum_s);
+    std::free(comp_s);
+    std::free(sum_t);
+    std::free(comp_t);
+    std::free(comp_r2);
+    std::free(cnt);
+    std::free(flat_s);
+    std::free(flat_t);
+    *stats_out = stats;
+    return static_cast<int64_t>(n_groups);
+}

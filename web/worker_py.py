@@ -997,17 +997,17 @@ def prewarm(
 
         if dsf.is_file():
             t0 = time.time()
-            host_select.survey(dsf)
+            host_select.survey(dsf, lua=host_select.DEFAULT_LUA, cache=host_select.SURVEY_CACHE)
             timings["host_survey"] = round(time.time() - t0, 2)
             caches.append("host-survey.json")
 
             t0 = time.time()
-            handling_dsf.load_fleet(dsf)
+            handling_dsf.load_fleet(dsf, lua=host_select.DEFAULT_LUA)
             timings["dsf_fleet"] = round(time.time() - t0, 2)
             caches.append("dsf-fleet.json")
 
             t0 = time.time()
-            engine_sound.vanilla_index(dsf)
+            engine_sound.vanilla_index(dsf, cache=engine_sound.CACHE / "vanilla-banks.json")
             timings["vanilla_banks"] = round(time.time() - t0, 2)
             caches.append("sound/vanilla-banks.json")
 
@@ -1118,17 +1118,17 @@ def prewarm_task(
     with _with_out_paths(cache_dir) as (_out_root, cache), _with_dlc_packages(packages):
         if task == "host_survey":
             if dsf.is_file():
-                host_select.survey(dsf)
+                host_select.survey(dsf, lua=host_select.DEFAULT_LUA, cache=host_select.SURVEY_CACHE)
                 cache_files.append("cache/host-survey.json")
                 built = True
         elif task == "dsf_fleet":
             if dsf.is_file():
-                handling_dsf.load_fleet(dsf)
+                handling_dsf.load_fleet(dsf, lua=host_select.DEFAULT_LUA)
                 cache_files.append("cache/dsf-fleet.json")
                 built = True
         elif task == "vanilla_banks":
             if dsf.is_file():
-                engine_sound.vanilla_index(dsf)
+                engine_sound.vanilla_index(dsf, cache=engine_sound.CACHE / "vanilla-banks.json")
                 cache_files.append("cache/sound/vanilla-banks.json")
                 built = True
         elif task == "glass_donors":
@@ -1182,8 +1182,17 @@ def _unpack_bool_masks(buf: bytes, count: int, height: int, width: int) -> list[
     return out
 
 
-def backdrop_prepare(game_dir: str | Path, cache_dir: str | Path) -> dict[str, Any]:
-    """Prepare shared inputs for parallel `backdrop-v3` silhouette fitting across the worker pool."""
+def backdrop_prepare(
+    game_dir: str | Path,
+    cache_dir: str | Path,
+    *,
+    include_dds: bool = True,
+) -> dict[str, Any]:
+    """Prepare shared inputs for parallel `backdrop-v3` silhouette fitting across the worker pool.
+
+    Precomputes bit-packed `obs_car_bits` and `obs_valid_bits` from the already-decoded pictures
+    so `backdrop_chunk` workers skip redundant DDS decoding and `ref_rgb` transfers.
+    """
     import numpy as np
 
     from dsfforza.game import gui_assets
@@ -1232,9 +1241,12 @@ def backdrop_prepare(game_dir: str | Path, cache_dir: str | Path) -> dict[str, A
         glyph_masks, _, _ = gui_assets._vanilla_glyph_masks(pics, by_pic_glyph, fonts=fonts)
 
         sids_list = [by_pic_sids.get(name, []) for name, _, _ in pics]
-        dds_list = [dds for _, dds, _ in pics]
-        dds_lengths = [len(d) for d in dds_list]
-        dds_blob = b"".join(dds_list)
+        obs_car_list = []
+        obs_valid_list = []
+        for (_, _, im), gm in zip(pics, glyph_masks, strict=True):
+            oc, ov = gui_assets._compute_backdrop_obs(im, gm, ref_rgb, ref_known)
+            obs_car_list.append(oc)
+            obs_valid_list.append(ov)
         h, w = pics[0][2].shape[:2]
         ref_id = f"{time.time_ns()}-{len(pics)}"
 
@@ -1248,7 +1260,7 @@ def backdrop_prepare(game_dir: str | Path, cache_dir: str | Path) -> dict[str, A
             width=w,
             ref_id=ref_id,
         )
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "cached": False,
             "ref_id": ref_id,
@@ -1256,13 +1268,18 @@ def backdrop_prepare(game_dir: str | Path, cache_dir: str | Path) -> dict[str, A
             "width": w,
             "height": h,
             "sids_list": sids_list,
-            "dds_lengths": dds_lengths,
-            "dds_blob": dds_blob,
-            "glyph_bits": _pack_bool_masks(glyph_masks),
-            "ref_rgb_bytes": np.ascontiguousarray(ref_rgb, dtype=np.int16).tobytes(),
-            "ref_known_bytes": np.packbits(np.asarray(ref_known, dtype=np.uint8).ravel()).tobytes(),
+            "obs_car_bits": _pack_bool_masks(obs_car_list),
+            "obs_valid_bits": _pack_bool_masks(obs_valid_list),
             "seconds": round(time.time() - started, 2),
         }
+        if include_dds:
+            dds_list = [dds for _, dds, _ in pics]
+            res["dds_lengths"] = [len(d) for d in dds_list]
+            res["dds_blob"] = b"".join(dds_list)
+            res["glyph_bits"] = _pack_bool_masks(glyph_masks)
+            res["ref_rgb_bytes"] = np.ascontiguousarray(ref_rgb, dtype=np.int16).tobytes()
+            res["ref_known_bytes"] = np.packbits(np.asarray(ref_known, dtype=np.uint8).ravel()).tobytes()
+        return res
 
 
 def backdrop_chunk(
@@ -1270,15 +1287,17 @@ def backdrop_chunk(
     cache_dir: str | Path,
     indices: list[int],
     sids_list: list[list[int]],
-    dds_blob: bytes,
-    dds_lengths: list[int],
-    glyph_bits: bytes,
+    dds_blob: bytes | None,
+    dds_lengths: list[int] | None,
+    glyph_bits: bytes | None,
     width: int,
     height: int,
     *,
     ref_rgb_bytes: bytes | None = None,
     ref_known_bytes: bytes | None = None,
     ref_id: str | None = None,
+    obs_car_bits: bytes | None = None,
+    obs_valid_bits: bytes | None = None,
 ) -> dict[str, Any]:
     """Fit 3D silhouettes for a slice of the 142 vanilla pictures on any worker in the pool."""
     import numpy as np
@@ -1291,33 +1310,42 @@ def backdrop_chunk(
     dsf = game / "Install" / "dngvehicles.sp"
     configure_runtime(game, cache_dir)
 
-    if ref_rgb_bytes is not None and ref_known_bytes is not None:
-        ref_rgb = np.frombuffer(ref_rgb_bytes, dtype=np.int16).reshape(height, width, 3).copy()
-        ref_known = (
-            np.unpackbits(np.frombuffer(ref_known_bytes, dtype=np.uint8))[: height * width]
-            .reshape(height, width)
-            .astype(bool)
-        )
-        _BACKDROP_CHUNK_REF.update(ref_id=ref_id, sp=dsf, ref_rgb=ref_rgb, ref_known=ref_known)
-        gui_assets._init_backdrop_worker(dsf, ref_rgb, ref_known)
-    elif _BACKDROP_CHUNK_REF.get("ref_id") == ref_id and _BACKDROP_CHUNK_REF.get("sp") == dsf:
-        if gui_assets._BACKDROP_WORKER.get("sp") != dsf:
-            gui_assets._init_backdrop_worker(dsf, _BACKDROP_CHUNK_REF["ref_rgb"], _BACKDROP_CHUNK_REF["ref_known"])
-    else:
-        raise ValueError("backdrop_chunk requires ref_rgb_bytes and ref_known_bytes on first call for ref_id")
-
-    glyph_masks = _unpack_bool_masks(glyph_bits, len(indices), height, width)
     dilated_masks = []
     recalls: list[float] = []
-    pos = 0
-    for k, (sids, dds_len) in enumerate(zip(sids_list, dds_lengths, strict=True)):
-        dds_bytes = dds_blob[pos : pos + dds_len]
-        pos += dds_len
-        w_dec, h_dec, px = dds_fmt.decode_dds(dds_bytes)
-        im = np.frombuffer(bytes(px), dtype=np.uint8).reshape(h_dec, w_dec, 4)
-        dilated, recall = gui_assets._fit_backdrop_car((sids, im, glyph_masks[k]))
-        dilated_masks.append(dilated)
-        recalls.append(float(recall))
+    if obs_car_bits is not None and obs_valid_bits is not None:
+        obs_cars = _unpack_bool_masks(obs_car_bits, len(indices), height, width)
+        obs_valids = _unpack_bool_masks(obs_valid_bits, len(indices), height, width)
+        for sids, oc, ov in zip(sids_list, obs_cars, obs_valids, strict=True):
+            dilated, recall = gui_assets._fit_backdrop_car_obs(dsf, sids, oc, ov)
+            dilated_masks.append(dilated)
+            recalls.append(float(recall))
+    else:
+        if ref_rgb_bytes is not None and ref_known_bytes is not None:
+            ref_rgb = np.frombuffer(ref_rgb_bytes, dtype=np.int16).reshape(height, width, 3).copy()
+            ref_known = (
+                np.unpackbits(np.frombuffer(ref_known_bytes, dtype=np.uint8))[: height * width]
+                .reshape(height, width)
+                .astype(bool)
+            )
+            _BACKDROP_CHUNK_REF.update(ref_id=ref_id, sp=dsf, ref_rgb=ref_rgb, ref_known=ref_known)
+            gui_assets._init_backdrop_worker(dsf, ref_rgb, ref_known)
+        elif _BACKDROP_CHUNK_REF.get("ref_id") == ref_id and _BACKDROP_CHUNK_REF.get("sp") == dsf:
+            if gui_assets._BACKDROP_WORKER.get("sp") != dsf:
+                gui_assets._init_backdrop_worker(dsf, _BACKDROP_CHUNK_REF["ref_rgb"], _BACKDROP_CHUNK_REF["ref_known"])
+        else:
+            raise ValueError("backdrop_chunk requires ref_rgb_bytes and ref_known_bytes on first call for ref_id")
+
+        assert dds_blob is not None and dds_lengths is not None and glyph_bits is not None
+        glyph_masks = _unpack_bool_masks(glyph_bits, len(indices), height, width)
+        pos = 0
+        for k, (sids, dds_len) in enumerate(zip(sids_list, dds_lengths, strict=True)):
+            dds_bytes = dds_blob[pos : pos + dds_len]
+            pos += dds_len
+            w_dec, h_dec, px = dds_fmt.decode_dds(dds_bytes)
+            im = np.frombuffer(bytes(px), dtype=np.uint8).reshape(h_dec, w_dec, 4)
+            dilated, recall = gui_assets._fit_backdrop_car((sids, im, glyph_masks[k]))
+            dilated_masks.append(dilated)
+            recalls.append(float(recall))
 
     return {
         "ok": True,
@@ -1707,17 +1735,26 @@ _BUILD_CAR_GC_INTERVAL = 4
 def _build_and_compress_car_sp(
     chunk_path: Path, host: int, dsf: Path, compression: str
 ) -> tuple[int, bytes, _ParsedCarSp]:
-    """Build `car.sp`, inspect plain bytes before compressing, and return `(model_id, car_sp, parsed)`."""
+    """Build `car.sp`, inspect plain bytes (including UIDs/sound IDs) before compressing, and return `(model_id, car_sp, parsed)`."""
     from dsfforza.build import car_compression, car_package, dsfcar
 
     car_model_id, car_sp = car_package.make_bytes(chunk_path, None, host, dsf)
-    plain_summary = dsfcar.inspect_car_sp(car_sp)
+    plain_summary = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True)
     if compression != "off":
         car_sp = car_compression.compress_car_sp(car_sp, compression)
         summary = dsfcar.compressed_summary_from_plain(plain_summary, car_sp)
     else:
         summary = plain_summary
     return car_model_id, car_sp, _ParsedCarSp(summary, dsfcar.sha256(car_sp))
+
+
+def _encode_car_id_caches(parsed_sp: _ParsedCarSp) -> tuple[str | None, str | None]:
+    from dsfforza.build import car_manager
+
+    s = parsed_sp.summary
+    uids_b64 = car_manager._encode_uids(s.defined_uids) if s.defined_uids is not None else None
+    sound_ids_b64 = car_manager._encode_sound_ids(s.sound_ids) if s.sound_ids is not None else None
+    return uids_b64, sound_ids_b64
 
 
 def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
@@ -1850,6 +1887,7 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 plugin = game_dir / car_manager.PLUGIN
                 if plugin.is_file():
                     car_manager.check_plugin(plugin, manifest["requires"], manifest["key"])
+            uids_b64, sound_ids_b64 = _encode_car_id_caches(parsed_sp)
             succeeded = True
             return {
                 "ok": True,
@@ -1863,6 +1901,8 @@ def build_car(job_dict: dict[str, Any]) -> dict[str, Any]:
                 "members": members,
                 "picture_png_bytes": preview_png,
                 "manifest": manifest,
+                "car_uids_b64": uids_b64,
+                "car_sound_ids_b64": sound_ids_b64,
                 "report": report,
                 "seconds": round(time.time() - started, 1),
                 "error": None,
@@ -2047,7 +2087,14 @@ def _with_staged_emblems(
         car_gui.emblems = orig_emblems
 
 
-def _install_unpacked_car(manager: Any, key: str, *, force: bool = False) -> None:
+def _install_unpacked_car(
+    manager: Any,
+    key: str,
+    *,
+    force: bool = False,
+    uids_b64: str | None = None,
+    sound_ids_b64: str | None = None,
+) -> None:
     """Register a car whose files (`car.sp`, `car.json`, images) are already in `dsfcars/cars/<key>/`."""
     from dsfforza.build import car_manager, dsfcar
 
@@ -2076,12 +2123,23 @@ def _install_unpacked_car(manager: Any, key: str, *, force: bool = False) -> Non
             del manager.state["ids"][key]
         raise SystemExit(f"{key}: ID {model_id} is in {manager.archive}; not installed")
 
+    car_sha = manifest["car"]["sha256"]
     manager.state["cars"][key] = {
         "id": model_id,
         "version": manifest["version"],
         "enabled": old["enabled"] if old else True,
-        "sha256": manifest["car"]["sha256"],
+        "sha256": car_sha,
     }
+    if isinstance(uids_b64, str):
+        decoded_uids = car_manager._decode_uids(uids_b64)
+        if decoded_uids is not None:
+            manager.state.setdefault("uids", {})[key] = {"sha256": car_sha, "data": uids_b64}
+            manager._set_cached_uids(key, car_sha, decoded_uids)
+    if isinstance(sound_ids_b64, str):
+        decoded_sounds = car_manager._decode_sound_ids(sound_ids_b64)
+        if decoded_sounds is not None:
+            manager.state.setdefault("sound_ids", {})[key] = {"sha256": car_sha, "data": sound_ids_b64}
+            manager._set_cached_sound_ids(key, car_sha, decoded_sounds)
     manager._manifests[key] = manifest
     manager.save()
     manager.log(f"{key}: registered as ID {model_id} ({manifest['names']['display']})")
@@ -2163,6 +2221,39 @@ def _collect_staged_writes(
     return sorted(dict.fromkeys(writes)), sorted(dict.fromkeys(deletes))
 
 
+def _install_package_fast(
+    manager: Any,
+    pkg_path: Path,
+    *,
+    force: bool = False,
+    uids_b64: str | None = None,
+    sound_ids_b64: str | None = None,
+) -> str:
+    """Install a `.dsfcar` package, skipping DSFZ re-inflation when pre-validated UIDs/sound IDs are given."""
+    from dsfforza.build import car_manager, dsfcar
+
+    decoded_uids = car_manager._decode_uids(uids_b64) if isinstance(uids_b64, str) else None
+    decoded_sounds = car_manager._decode_sound_ids(sound_ids_b64) if isinstance(sound_ids_b64, str) else None
+    if decoded_uids is None or decoded_sounds is None:
+        return manager.install(pkg_path, force=force)
+    with zipfile.ZipFile(pkg_path) as z:
+        names = z.namelist()
+        manifest = json.loads(z.read(dsfcar.MANIFEST).decode("utf-8"))
+        car_sp = z.read(dsfcar.CAR)
+        if manifest.get("car", {}).get("sha256") != dsfcar.sha256(car_sp):
+            return manager.install(pkg_path, force=force)
+        images = {m: z.read(m) for m in dsfcar.IMAGE_MEMBERS.values() if m in names}
+    return manager._install_loaded(
+        manifest,
+        car_sp,
+        images,
+        force=force,
+        uids=decoded_uids,
+        sound_ids=decoded_sounds,
+        car_sha256=manifest["car"]["sha256"],
+    )
+
+
 def _execute_manager_actions(
     manager: Any,
     actions: list[dict[str, Any]],
@@ -2182,14 +2273,26 @@ def _execute_manager_actions(
             pkg_path = Path(raw_pkg)
             if not pkg_path.is_absolute() and pkg_dir is not None:
                 pkg_path = pkg_dir / pkg_path
-            key = manager.install(pkg_path, force=force)
+            key = _install_package_fast(
+                manager,
+                pkg_path,
+                force=force,
+                uids_b64=item.get("uids_b64"),
+                sound_ids_b64=item.get("sound_ids_b64"),
+            )
             installed_full_keys.add(key)
             removed_keys.discard(key)
             if seeded_emblem_keys is not None:
                 seeded_emblem_keys.discard(key)
         elif kind == "install_unpacked":
             key = str(item["key"])
-            _install_unpacked_car(manager, key, force=force)
+            _install_unpacked_car(
+                manager,
+                key,
+                force=force,
+                uids_b64=item.get("uids_b64"),
+                sound_ids_b64=item.get("sound_ids_b64"),
+            )
             removed_keys.discard(key)
             if seeded_emblem_keys is not None:
                 seeded_emblem_keys.discard(key)

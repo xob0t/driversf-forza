@@ -445,6 +445,9 @@ class Image:
     def resize(self, width: int, height: int) -> Image:
         """Area-average resample with alpha weighting (for shrinking): each output
         pixel averages the source area it covers, colours weighted by alpha."""
+        fast = _accel.image_resize(self.array(), width, height)
+        if fast is not None:
+            return Image.from_array(fast)
         wy, wx = _area_weights(self.h, height), _area_weights(self.w, width)
         src = self.array().astype(np.float64)
         a = src[..., 3]
@@ -1785,13 +1788,23 @@ def _collect_emblem_plates(
         tasks.append((car_dir, media, t["make"], t["model"], t.get("family"), logo_rgba, gamedbs))
     if not tasks:
         return {}
-    if jobs > 1 and len(tasks) > 3:
+    if jobs > 1 and len(tasks) > 1:
         from dsfforza.build import jobpool
 
-        with jobpool.executor(
-            min(jobs, len(tasks)), "emblem plates", 250_000_000, initializer=_start_render_process
-        ) as ex:
-            results = list(ex.map(_emblem_plate_task, tasks, chunksize=max(1, min(8, len(tasks) // max(1, jobs)))))
+        wanted = min(jobs, len(tasks))
+        if len(tasks) <= _THREAD_RENDER_MAX:
+            from concurrent.futures import ThreadPoolExecutor
+
+            slots = jobpool.lease("emblem plates", wanted, 250_000_000)
+            try:
+                with ThreadPoolExecutor(max_workers=max(1, len(slots))) as ex:
+                    results = list(ex.map(_emblem_plate_task, tasks))
+            finally:
+                for slot in slots:
+                    slot.release()
+        else:
+            with jobpool.executor(wanted, "emblem plates", 250_000_000, initializer=_start_render_process) as ex:
+                results = list(ex.map(_emblem_plate_task, tasks, chunksize=max(1, min(8, len(tasks) // max(1, jobs)))))
     else:
         results = [_emblem_plate_task(task) for task in tasks]
     return {media: img for media, img in results if img is not None}
@@ -2369,6 +2382,10 @@ def _eval_silhouette_grid(
 def _fit_vanilla_silhouette(scene, obs_car: np.ndarray, obs_valid: np.ndarray) -> tuple[float, np.ndarray]:
     """Fit a vanilla car's 3D silhouette (yaw, pitch, distance, tx1, ty1, height) against
     observable car pixels (`obs_car` on `obs_valid`) without depending on an estimated backdrop."""
+    lo, hi = scene.bounds()
+    fast = _accel.fit_vanilla_silhouette(scene._pos_f32(), lo, hi, obs_car, obs_valid, _BACKDROP_SEED)
+    if fast is not None:
+        return fast
     from dsfforza.game import car_render as cr
 
     shape = obs_car.shape
@@ -2492,14 +2509,12 @@ def _init_backdrop_worker(vanilla_sp: Path, ref_rgb: np.ndarray, ref_known: np.n
     _BACKDROP_WORKER.update(sp=vanilla_sp, ref_rgb=ref_rgb, ref_known=ref_known)
 
 
-def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[np.ndarray, float]:
-    """Worker: fit one vanilla car's 3D silhouette and return (dxt5_shadow_mask, recall)."""
+def _compute_backdrop_obs(
+    im: np.ndarray, glyph_m: np.ndarray, ref_rgb: np.ndarray, ref_known: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(obs_car, obs_valid)` boolean masks for one vanilla picture."""
     from dsfforza.game import car_render as cr
 
-    sids, im, glyph_m = task
-    vanilla_sp: Path = _BACKDROP_WORKER["sp"]
-    ref_rgb: np.ndarray = _BACKDROP_WORKER["ref_rgb"]
-    ref_known: np.ndarray = _BACKDROP_WORKER["ref_known"]
     h, w = im.shape[:2]
     outside, inside = _panel_outside(h, w)
     # Observable solid car pixels inside PANEL outside glyphs:
@@ -2514,6 +2529,16 @@ def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[n
     car_on_ref = inside & ref_known & ~glyph_m & ((rgb_i < lo) | (rgb_i > hi)).any(axis=2)
     obs_valid = outside | ((ref_known | non_grey) & ~glyph_m)
     obs_car = (outside & (im[..., 3] >= 250)) | non_grey | car_on_ref
+    return obs_car, obs_valid
+
+
+def _fit_backdrop_car_obs(
+    vanilla_sp: Path, sids: list[int], obs_car: np.ndarray, obs_valid: np.ndarray
+) -> tuple[np.ndarray, float]:
+    """Fit one vanilla car's 3D silhouette from precomputed `(obs_car, obs_valid)` masks."""
+    from dsfforza.game import car_render as cr
+
+    h, w = obs_car.shape
     best_iou, best_placed = -1.0, np.zeros((h, w), bool)
     for sid in sids[:3]:
         try:
@@ -2528,6 +2553,16 @@ def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[n
     dilated = _snap_dxt5_blocks(_dilate_rect(best_placed, _backdrop_shadow_pad(ch)))
     recall = float((obs_car & dilated).sum() / max(1, int(obs_car.sum())))
     return dilated, recall
+
+
+def _fit_backdrop_car(task: tuple[list[int], np.ndarray, np.ndarray]) -> tuple[np.ndarray, float]:
+    """Worker: fit one vanilla car's 3D silhouette and return (dxt5_shadow_mask, recall)."""
+    sids, im, glyph_m = task
+    vanilla_sp: Path = _BACKDROP_WORKER["sp"]
+    ref_rgb: np.ndarray = _BACKDROP_WORKER["ref_rgb"]
+    ref_known: np.ndarray = _BACKDROP_WORKER["ref_known"]
+    obs_car, obs_valid = _compute_backdrop_obs(im, glyph_m, ref_rgb, ref_known)
+    return _fit_backdrop_car_obs(vanilla_sp, sids, obs_car, obs_valid)
 
 
 def _file_stamp(path: Path) -> dict | None:

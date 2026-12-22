@@ -898,6 +898,25 @@ window.addEventListener("focus", () => {
 
 // --- Step 3: Discovery & Roster Browser -----------------------------------------------------
 
+function prebootBuildWorkers() {
+  if (!state.manifest || state.building) return;
+  const target = Math.max(0, (Number(dom.workerCount?.value) || recommendedWorkerCount()) - 1);
+  if (target <= 0) return;
+  const { workers } = buildWorkerPool.acquire(target);
+  try {
+    for (const w of workers) {
+      if (!w.initialized && !w._initPromise && !w.crashed && !w.terminated) {
+        w.ensureInit(state.manifest).catch((err) => {
+          buildWorkerPool.evict(w);
+          appendLog(`[pool] Background worker pre-boot deferred: ${err?.message || err}`);
+        });
+      }
+    }
+  } finally {
+    buildWorkerPool.release();
+  }
+}
+
 async function runDiscover() {
   if (!state.gameSource || state.discovering || state.building) return;
   state.discovering = true;
@@ -936,6 +955,9 @@ async function runDiscover() {
 
     populateMakeFilter();
     applyFilters();
+    if (state.roster.length > 0) {
+      prebootBuildWorkers();
+    }
   } catch (err) {
     state.roster = [];
     populateMakeFilter();
@@ -1381,14 +1403,36 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
   const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
+  const transfer = [];
+  const seenBuffers = new Set();
+  const trackTransfer = (arr) => {
+    if (
+      arr instanceof Uint8Array &&
+      arr.byteOffset === 0 &&
+      arr.byteLength === arr.buffer.byteLength &&
+      !seenBuffers.has(arr.buffer)
+    ) {
+      seenBuffers.add(arr.buffer);
+      transfer.push(arr.buffer);
+    }
+  };
+  for (const pkg of packages) trackTransfer(pkg.bytes);
+  for (const car of unpackedCars) {
+    for (const f of car.files || []) trackTransfer(f.bytes);
+  }
+
   worker.invalidateMount();
-  const res = await worker.call("applyManager", {
-    gameFiles,
-    actions,
-    packages,
-    unpackedCars,
-    allowMissingPlugin,
-  });
+  const res = await worker.call(
+    "applyManager",
+    {
+      gameFiles,
+      actions,
+      packages,
+      unpackedCars,
+      allowMissingPlugin,
+    },
+    transfer,
+  );
 
   for (const line of res.logs || []) appendLog(`[manager] ${line}`);
   for (const warn of res.warnings || []) appendLog(`[manager warning] ${warn}`);
@@ -1804,36 +1848,31 @@ async function runParallelPrewarm({
       const width = bdPrep.width;
       const height = bdPrep.height;
       const maskStride = Math.ceil((width * height) / 8);
-      const ddsOffsets = new Array(count);
-      let ddsPos = 0;
-      for (let i = 0; i < count; i++) {
-        ddsOffsets[i] = ddsPos;
-        ddsPos += bdPrep.dds_lengths[i];
-      }
 
-      const chunks = [];
-      for (let start = 0; start < count; start += BACKDROP_CHUNK_SIZE) {
-        const end = Math.min(count, start + BACKDROP_CHUNK_SIZE);
+      // Dynamic work-stealing tail chunks (4 -> 2 -> 1) eliminate tail stragglers across workers.
+      let nextIdx = 0;
+      const takeNextChunk = () => {
+        if (nextIdx >= count) return null;
+        const rem = count - nextIdx;
+        const size = rem > workers.length * 4 ? 4 : rem > workers.length * 2 ? 2 : 1;
+        const start = nextIdx;
+        const end = Math.min(count, start + size);
+        nextIdx = end;
         const indices = [];
         const sidsList = [];
-        const ddsLengths = [];
         for (let i = start; i < end; i++) {
           indices.push(i);
           sidsList.push(bdPrep.sids_list[i]);
-          ddsLengths.push(bdPrep.dds_lengths[i]);
         }
-        const ddsStart = ddsOffsets[start];
-        const ddsEnd = ddsOffsets[end - 1] + bdPrep.dds_lengths[end - 1];
-        const ddsSlice = bdPrep.dds_blob.slice(ddsStart, ddsEnd);
-        const glyphSlice = bdPrep.glyph_bits.slice(start * maskStride, end * maskStride);
-        chunks.push({ indices, sidsList, ddsLengths, ddsSlice, glyphSlice });
-      }
+        const obsCarSlice = bdPrep.obs_car_bits.slice(start * maskStride, end * maskStride);
+        const obsValidSlice = bdPrep.obs_valid_bits.slice(start * maskStride, end * maskStride);
+        return { indices, sidsList, obsCarSlice, obsValidSlice };
+      };
 
       const allIndices = [];
       const allRecalls = [];
       const allPackedChunks = [];
       let completedCars = 0;
-      const workersWithRef = new Set();
       let backdropFirstErr = null;
 
       const updateBackdropProgress = () => {
@@ -1843,36 +1882,28 @@ async function runParallelPrewarm({
 
       const runBackdropSlot = async (w, slotIdx) => {
         try {
-          while (!backdropFirstErr && !state.cancelRequested && chunks.length > 0 && !w.crashed && !w.terminated) {
-            const ch = chunks.shift();
+          while (!backdropFirstErr && !state.cancelRequested && !w.crashed && !w.terminated) {
+            const ch = takeNextChunk();
+            if (!ch) break;
             slotStates[slotIdx] = {
               busy: true,
               text: `backdrop ${ch.indices[0] + 1}-${ch.indices[ch.indices.length - 1] + 1}/${count}`,
             };
             renderWorkerSlots(slotStates);
-            const needsRef = !workersWithRef.has(w);
-            const refRgbCopy = needsRef ? bdPrep.ref_rgb_bytes.slice() : undefined;
-            const refKnownCopy = needsRef ? bdPrep.ref_known_bytes.slice() : undefined;
-            const transfer = [ch.ddsSlice.buffer, ch.glyphSlice.buffer];
-            if (refRgbCopy) transfer.push(refRgbCopy.buffer);
-            if (refKnownCopy) transfer.push(refKnownCopy.buffer);
+            const transfer = [ch.obsCarSlice.buffer, ch.obsValidSlice.buffer];
             const res = await w.call(
               "backdropChunk",
               {
                 indices: ch.indices,
                 sids_list: ch.sidsList,
-                dds_blob: ch.ddsSlice,
-                dds_lengths: ch.ddsLengths,
-                glyph_bits: ch.glyphSlice,
+                obs_car_bits: ch.obsCarSlice,
+                obs_valid_bits: ch.obsValidSlice,
                 width,
                 height,
                 ref_id: bdPrep.ref_id,
-                ref_rgb_bytes: refRgbCopy,
-                ref_known_bytes: refKnownCopy,
               },
               transfer,
             );
-            workersWithRef.add(w);
             for (let k = 0; k < res.indices.length; k++) {
               allIndices.push(res.indices[k]);
               allRecalls.push(res.recalls[k]);
@@ -2249,7 +2280,12 @@ async function startBuild() {
                   }
                   writeMembers = null; // Drop car.sp (~6 MiB) from JS RAM immediately after disk write.
                   cardRes.picture_stamp = pictureStamp;
-                  completedUnpacked.push({ key: cardRes.key, files: lightFiles });
+                  completedUnpacked.push({
+                    key: cardRes.key,
+                    files: lightFiles,
+                    uids_b64: res.car_uids_b64 || null,
+                    sound_ids_b64: res.car_sound_ids_b64 || null,
+                  });
                   okCount++;
                   doneCount++;
                   appendBuildCard(cardRes);
@@ -2279,7 +2315,13 @@ async function startBuild() {
         } else {
           if (res.ok && res.dsfcar_bytes) {
             appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_bytes.byteLength)})`);
-            completedPackages.push({ key: res.key, name: `${res.key}.dsfcar`, bytes: res.dsfcar_bytes });
+            completedPackages.push({
+              key: res.key,
+              name: `${res.key}.dsfcar`,
+              bytes: res.dsfcar_bytes,
+              uids_b64: res.car_uids_b64 || null,
+              sound_ids_b64: res.car_sound_ids_b64 || null,
+            });
             if (!res.picture_png_bytes) {
               try {
                 const picMember = readStoredZipMember(res.dsfcar_bytes, "picture.dds");
@@ -2321,13 +2363,12 @@ async function startBuild() {
       thumbQueue.resume();
     }
 
-    // Pack any newly created damage-host/*.z entries into a single OPFS bundle for fast reloads.
+    // Prune per-host damage-host OPFS/MEMFS cache if any new host entries were persisted.
     if (anyDamageHostSynced && discovery && !discovery.crashed && !discovery.terminated) {
       try {
         await discovery.call("syncDamageHostBundle", {});
-        state.opfsVersion++;
       } catch (err) {
-        appendLog(`[cache] Warning: could not pack damage-host OPFS bundle (${err.message})`);
+        appendLog(`[cache] Warning: could not prune damage-host OPFS cache (${err.message})`);
       }
     }
 
@@ -2344,10 +2385,22 @@ async function startBuild() {
       let unpackedCars = [];
 
       if (state.gameSource.writable) {
-        actions = completedUnpacked.map((c) => ({ type: "install_unpacked", key: c.key, force: true }));
+        actions = completedUnpacked.map((c) => ({
+          type: "install_unpacked",
+          key: c.key,
+          force: true,
+          uids_b64: c.uids_b64,
+          sound_ids_b64: c.sound_ids_b64,
+        }));
         unpackedCars = completedUnpacked;
       } else {
-        actions = completedPackages.map((p) => ({ type: "install", package: p.name, force: true }));
+        actions = completedPackages.map((p) => ({
+          type: "install",
+          package: p.name,
+          force: true,
+          uids_b64: p.uids_b64,
+          sound_ids_b64: p.sound_ids_b64,
+        }));
         packages = completedPackages.map((p) => ({ name: p.name, bytes: p.bytes }));
       }
 

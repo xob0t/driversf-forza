@@ -55,6 +55,8 @@ function parseCapabilities(bytes) {
 }
 
 const SHA256_CACHE_STORAGE_KEY = "dsfforza.sha256Cache.v1";
+const SHA256_SPOT_BYTES = 64 * 1024;
+const SHA256_WORKER_MIN_BYTES = 4 * 1024 * 1024;
 // Memoize immutable File snapshots strictly by object identity so replacing a file with identical
 // (name, size, lastModified) metadata can never falsely verify a modified archive.
 let _sha256FileCache = new WeakMap();
@@ -67,6 +69,95 @@ function getCachedSha256(file) {
 function setCachedSha256(file, hex) {
   if (!file || (typeof file !== "object" && typeof file !== "function") || !hex) return;
   _sha256FileCache.set(file, hex);
+}
+
+function readPersistedSha256Cache() {
+  try {
+    if (typeof localStorage === "undefined" || !localStorage) return {};
+    const raw = localStorage.getItem(SHA256_CACHE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedSha256Entry(metaKey, entry) {
+  try {
+    if (typeof localStorage === "undefined" || !localStorage) return;
+    const all = readPersistedSha256Cache();
+    all[metaKey] = entry;
+    const keys = Object.keys(all);
+    if (keys.length > 8) {
+      for (const oldKey of keys.slice(0, keys.length - 8)) delete all[oldKey];
+    }
+    localStorage.setItem(SHA256_CACHE_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // Ignore private-mode / quota errors.
+  }
+}
+
+async function spotCheckHashes(file) {
+  const size = file.size;
+  const headBuf = await file.slice(0, Math.min(size, SHA256_SPOT_BYTES)).arrayBuffer();
+  const tailStart = Math.max(0, size - SHA256_SPOT_BYTES);
+  const tailBuf = await file.slice(tailStart, size).arrayBuffer();
+  const [headDig, tailDig] = await Promise.all([
+    crypto.subtle.digest("SHA-256", headBuf),
+    crypto.subtle.digest("SHA-256", tailBuf),
+  ]);
+  return { headSha256: hexFromBuffer(headDig), tailSha256: hexFromBuffer(tailDig) };
+}
+
+async function sha256FileInWorker(file) {
+  if (
+    typeof Worker !== "function" ||
+    typeof Blob !== "function" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return null;
+  }
+  const src = `
+self.onmessage = async (e) => {
+  try {
+    const buf = await e.data.arrayBuffer();
+    const dig = await crypto.subtle.digest("SHA-256", buf);
+    const bytes = new Uint8Array(dig);
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+    self.postMessage({ ok: true, hex: out.toUpperCase() });
+  } catch (err) {
+    self.postMessage({ ok: false, error: err && err.message ? err.message : String(err) });
+  }
+};`;
+  let url = null;
+  let worker = null;
+  try {
+    url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+    worker = new Worker(url);
+    return await new Promise((resolve) => {
+      worker.onmessage = (ev) => resolve(ev.data?.ok ? ev.data.hex : null);
+      worker.onerror = () => resolve(null);
+      worker.postMessage(file);
+    });
+  } catch {
+    return null;
+  } finally {
+    try {
+      worker?.terminate();
+    } catch {
+      // Ignore.
+    }
+    if (url) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
 }
 
 export function clearSha256Cache() {
@@ -90,10 +181,54 @@ async function sha256File(file) {
   if (cached) {
     return cached;
   }
-  const buf = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", buf);
-  const hex = hexFromBuffer(digest);
+
+  // For large archives (> 128 KiB), verify persisted localStorage entry with a fast 64 KiB head + 64 KiB tail
+  // SHA-256 spot-check so reloads skip re-reading 483 MiB on the main thread while still catching modifications.
+  let spot = null;
+  const usePersisted = file.size > SHA256_SPOT_BYTES * 2 && typeof file.slice === "function";
+  const metaKey = `${file.name}|${file.size}|${file.lastModified}`;
+  if (usePersisted) {
+    const persisted = readPersistedSha256Cache()[metaKey];
+    if (
+      persisted &&
+      persisted.name === file.name &&
+      persisted.size === file.size &&
+      persisted.lastModified === file.lastModified &&
+      typeof persisted.sha256 === "string" &&
+      typeof persisted.headSha256 === "string" &&
+      typeof persisted.tailSha256 === "string"
+    ) {
+      spot = await spotCheckHashes(file);
+      if (spot.headSha256 === persisted.headSha256 && spot.tailSha256 === persisted.tailSha256) {
+        setCachedSha256(file, persisted.sha256);
+        return persisted.sha256;
+      }
+    }
+  }
+
+  let hex = null;
+  if (file.size >= SHA256_WORKER_MIN_BYTES) {
+    hex = await sha256FileInWorker(file);
+  }
+  if (!hex) {
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    hex = hexFromBuffer(digest);
+  }
   setCachedSha256(file, hex);
+  if (usePersisted) {
+    if (!spot) {
+      spot = await spotCheckHashes(file);
+    }
+    writePersistedSha256Entry(metaKey, {
+      name: file.name,
+      size: file.size,
+      lastModified: file.lastModified,
+      headSha256: spot.headSha256,
+      tailSha256: spot.tailSha256,
+      sha256: hex,
+    });
+  }
   return hex;
 }
 

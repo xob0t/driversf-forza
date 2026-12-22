@@ -192,6 +192,12 @@ def read_chunk(stream: BinaryIO, base: int = 0, depth: int | None = None) -> Chu
     """Read the CHNK at ``base``; recurse ``depth`` levels (None = unlimited). A file
     on disk is read through a memory map (a whole archive is about a million small
     reads); other streams by seek and read."""
+    view_fn = getattr(stream, "view_part", None)
+    if view_fn is not None:
+        viewed = view_fn(base)
+        if viewed is not None:
+            mv, bias = viewed
+            return _read_chunk_mv(mv, base - bias, depth, bias)
     part_fn = getattr(stream, "mapped_part", None)
     if part_fn is not None:
         mapped = part_fn(base)
@@ -258,6 +264,9 @@ def leaf_bytes(stream: BinaryIO, entry: Entry) -> bytes:
     """A leaf entry's bytes: its edited ``payload`` if set, else read from ``stream``."""
     if entry.payload is not None:
         return entry.payload
+    slice_fn = getattr(stream, "read_slice", None)
+    if slice_fn is not None:
+        return slice_fn(entry.offset, entry.size)
     stream.seek(entry.offset)
     return stream.read(entry.size)
 

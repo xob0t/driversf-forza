@@ -1454,6 +1454,9 @@ class MultiStream:
     def __init__(self, first: Path):
         self.parts: list[tuple[int, int, object]] = []
         self.starts: list[int] = []  # each part's start, ascending (bisect: a merge reads millions of leaves)
+        self._mmaps: list[object | None] = []
+        self._mvs: list[memoryview | None] = []
+        self._mmap_failed: list[bool] = []
         self.size = 0
         self.pos = 0
         self.add(first)
@@ -1466,6 +1469,9 @@ class MultiStream:
         base = self.size
         self.parts.append((base, base + size, handle))
         self.starts.append(base)
+        self._mmaps.append(None)
+        self._mvs.append(None)
+        self._mmap_failed.append(False)
         self.size += -(-size // 0x1000) * 0x1000
         return base
 
@@ -1475,6 +1481,61 @@ class MultiStream:
 
     def tell(self) -> int:
         return self.pos
+
+    def _ensure_part_view(self, k: int) -> memoryview | None:
+        mv = self._mvs[k]
+        if mv is not None:
+            return mv
+        if sys.platform == "emscripten" or self._mmap_failed[k]:
+            return None
+        import mmap
+
+        _, _, handle = self.parts[k]
+        try:
+            saved = handle.tell()
+            mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            # On Windows, mmap.mmap(fd, 0) resets the OS file pointer to 0 without invalidating
+            # BufferedReader's internal buffer; flush the buffer and restore the exact position.
+            handle.seek(0, 2)
+            handle.seek(saved)
+            mv = memoryview(mm)
+        except (OSError, ValueError):
+            self._mmap_failed[k] = True
+            return None
+        self._mmaps[k] = mm
+        self._mvs[k] = mv
+        return mv
+
+    def view_part(self, pos: int) -> tuple[memoryview, int] | None:
+        """Return a cached read-only `(memoryview, part_start)` for the file containing `pos`, or None."""
+        if sys.platform == "emscripten":
+            return None
+        k = bisect.bisect_right(self.starts, pos) - 1
+        if k < 0:
+            return None
+        start, end, _ = self.parts[k]
+        if not start <= pos < end:
+            return None
+        mv = self._ensure_part_view(k)
+        return (mv, start) if mv is not None else None
+
+    def read_slice(self, pos: int, n: int) -> bytes:
+        """Read `n` bytes starting at `pos` without mutating `self.pos`, using cached mmap slices on desktop."""
+        if n <= 0:
+            return b""
+        k = bisect.bisect_right(self.starts, pos) - 1
+        if k < 0:
+            return b""
+        start, end, handle = self.parts[k]
+        if not pos < end:
+            return b""
+        avail = min(n, end - pos)
+        mv = self._ensure_part_view(k)
+        if mv is not None:
+            off = pos - start
+            return bytes(mv[off : off + avail])
+        handle.seek(pos - start)
+        return handle.read(avail)
 
     def read(self, n: int = -1) -> bytes:
         """Up to n bytes from the current position, within the file it falls in (b"" between
@@ -1487,8 +1548,15 @@ class MultiStream:
             return b""
         if n < 0:
             n = end - self.pos
+        avail = min(n, end - self.pos)
+        mv = self._ensure_part_view(k)
+        if mv is not None:
+            off = self.pos - start
+            data = bytes(mv[off : off + avail])
+            self.pos += len(data)
+            return data
         handle.seek(self.pos - start)
-        data = handle.read(min(n, end - self.pos))
+        data = handle.read(avail)
         self.pos += len(data)
         return data
 
@@ -1517,6 +1585,15 @@ class MultiStream:
         return mm, start
 
     def close(self) -> None:
+        for mv in self._mvs:
+            if mv is not None:
+                mv.release()
+        self._mvs.clear()
+        for mm in self._mmaps:
+            if mm is not None:
+                mm.close()
+        self._mmaps.clear()
+        self._mmap_failed.clear()
         for _, _, handle in self.parts:
             handle.close()
 
@@ -3122,11 +3199,30 @@ def finish(
                 pack.forget()
             write_report(out_dir, archive, [], failed, timings, started, args, results)
             raise SystemExit("no car could be merged")
-        lint_merged(args, dsf, out_dir, archive, cars_out, merged, pack, timings)
-    report_lint(cars_out, progress)
-    manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
-    if args.gui and reused is None:
-        build_gui(args, dsf, out_dir, archive, manifest_path, cars_out, merged, pack, timings)
+        overlap_lint_gui = (
+            args.gui
+            and (getattr(args, "no_archive", False) or getattr(args, "packages", False))
+            and getattr(args, "jobs", 1) >= 2
+        )
+        if overlap_lint_gui:
+            from concurrent.futures import ThreadPoolExecutor
+
+            manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                lint_fut = pool.submit(lint_merged, args, dsf, out_dir, archive, cars_out, merged, pack, timings)
+                build_gui(args, dsf, out_dir, archive, manifest_path, cars_out, merged, pack, timings)
+                lint_fut.result()
+            report_lint(cars_out, progress)
+            manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
+        else:
+            lint_merged(args, dsf, out_dir, archive, cars_out, merged, pack, timings)
+            report_lint(cars_out, progress)
+            manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
+            if args.gui:
+                build_gui(args, dsf, out_dir, archive, manifest_path, cars_out, merged, pack, timings)
+    if reused is not None:
+        report_lint(cars_out, progress)
+        manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
     if pack is not None:
         t = time.time()
         pack.save(

@@ -2544,8 +2544,17 @@ def _shade(
     point's lamp index (-1 none) into lamp_rgb (L, 3) for the emissive materials."""
     out = np.zeros((len(n), 3), np.float32)
     fres = np.zeros(len(n), np.float32)
-    occlusion = _sky_occlusion(ao, n[:, 1])
-    for m in np.unique(mats):
+    present = (
+        np.flatnonzero(np.bincount(mats, minlength=len(scene.materials))) if len(mats) else np.empty(0, dtype=np.intp)
+    )
+    need_occ = (not lighting.ao_direct) or any(
+        scene.materials[m].trim is not None
+        or scene.materials[m].kind == "optics_backing"
+        or scene.materials[m].shading is not None
+        for m in present
+    )
+    occlusion = _sky_occlusion(ao, n[:, 1]) if need_occ else np.empty(len(n), np.float32)
+    for m in present:
         sel = np.flatnonzero(mats == m)
         mat = scene.materials[m]
         if mat.trim is not None:
@@ -3239,7 +3248,12 @@ def shade(
     for on, gtri in reversed(frame.layers):
         n, uv, ao, ray = _surface(scene, view, sx, sy, sw, on, gtri)
         mats = scene.mat[gtri]
-        for m in np.unique(mats):
+        present = (
+            np.flatnonzero(np.bincount(mats, minlength=len(scene.materials)))
+            if len(mats)
+            else np.empty(0, dtype=np.intp)
+        )
+        for m in present:
             sel = np.flatnonzero(mats == m)
             px = on[sel]
             mat = scene.materials[m]
@@ -3342,6 +3356,23 @@ def to_rgba(
     active: np.ndarray | None = None,
 ) -> np.ndarray:
     """(height, width, 4) uint8 straight-alpha RGBA of shade()'s linear colour."""
+    if lighting.exposure is None:
+        from dsfforza import _accel
+
+        use_tg = lighting.tint != (1.0, 1.0, 1.0) or lighting.gamma != 1.0
+        fast = _accel.car_render_to_rgba(
+            colour,
+            alpha,
+            width,
+            height,
+            lighting.tint,
+            lighting.gamma,
+            EXPOSURE,
+            use_tint_gamma=use_tg,
+            active=active,
+        )
+        if fast is not None:
+            return fast
     out = np.zeros((width * height, 4), np.uint8)
     if lighting.exposure is None:
         if active is not None:
@@ -3418,7 +3449,11 @@ def render(scene: Scene, camera: Camera = VANILLA_CAMERA, width: int = 900, heig
     colour, alpha = shade(scene, frame, GARAGE_STUDIO, shadow=False)
     hit = np.flatnonzero(frame.tri >= 0)
     if frame.layers:
-        active = np.unique(np.concatenate([hit, *(on for on, _ in frame.layers)]))
+        active_mask = np.zeros(width * height, bool)
+        active_mask[hit] = True
+        for on, _ in frame.layers:
+            active_mask[on] = True
+        active = np.flatnonzero(active_mask)
     else:
         active = hit
     rgba = to_rgba(colour, alpha, width, height, GARAGE_STUDIO, active=active)

@@ -493,6 +493,16 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
             _, _, images = dsfcar.read(pkg)
         self.assertEqual(images[dsfcar.PICTURE], bytes(disk_pic))
 
+    def test_read_for_install_accepts_prevalidated_summary_without_reinflating(self):
+        out_dir = self.tmp / "prevalidated"
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            [pkg] = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, compression="deflate", log=lambda *_: None)
+            m1, sp1, imgs1, uids1, sids1 = dsfcar.read_for_install(pkg)
+            summary = dsfcar.inspect_car_sp(sp1, collect_uids=True, collect_sound_ids=True)
+            with mock.patch.object(dsfcar, "inspect_car_sp", side_effect=AssertionError("should reuse summary")):
+                m2, sp2, imgs2, uids2, sids2 = dsfcar.read_for_install(pkg, summary=summary)
+        self.assertEqual((m1, sp1, imgs1, uids1, sids1), (m2, sp2, imgs2, uids2, sids2))
+
 
 if __name__ == "__main__":
     unittest.main()

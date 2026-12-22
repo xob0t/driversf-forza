@@ -286,26 +286,48 @@ def drsp_uids(stream, vehc: Entry) -> list[tuple[str, int, str, bytes]]:
     """(tag, child index, field, uid) for every UID a DRSP defines or references."""
     out = []
     header = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "MACO": "MAHE"}
-    for n, c in enumerate(child(child(vehc, "MDXN"), "DRSP").children):
-        if c.tag not in header:
+    drsp = child(child(vehc, "MDXN"), "DRSP")
+    view_fn = getattr(stream, "view_part", None)
+    viewed = view_fn(vehc.offset) if view_fn is not None else None
+    mv = viewed[0] if viewed is not None else None
+    bias = viewed[1] if viewed is not None else 0
+    unpack_u32 = struct.Struct("<I").unpack_from
+
+    def _get_view(entry: Entry):
+        if entry.payload is not None:
+            return entry.payload, 0, len(entry.payload)
+        if mv is not None:
+            rel = entry.offset - bias
+            if rel >= 0 and rel + entry.size <= len(mv):
+                return mv, rel, entry.size
+        raw = leaf_bytes(stream, entry)
+        return raw, 0, len(raw)
+
+    for n, c in enumerate(drsp.children):
+        want = header.get(c.tag)
+        if want is None:
             continue
-        sub = child(c, header[c.tag])
-        d = leaf_bytes(stream, sub)
-        out.append((c.tag, n, "uid", d[:8]))
+        sub = child(c, want)
+        buf, off, _sz = _get_view(sub)
+        out.append((c.tag, n, "uid", bytes(buf[off : off + 8])))
         if c.tag == "SBMC":
             out += [
-                (c.tag, n, "material", d[8:16]),
-                (c.tag, n, "vertex_buffer", d[16:24]),
-                (c.tag, n, "index_buffer", d[0x30:0x38]),
+                (c.tag, n, "material", bytes(buf[off + 8 : off + 16])),
+                (c.tag, n, "vertex_buffer", bytes(buf[off + 16 : off + 24])),
+                (c.tag, n, "index_buffer", bytes(buf[off + 0x30 : off + 0x38])),
             ]
-        if c.tag == "MACO":
+        elif c.tag == "MACO":
             # MARP: {char name[32], u8 value[16], u32 type}; type 9 holds a texture UID.
-            for marc in (m for m in c.children if m.tag == "MARC"):
-                for marp in (m for m in marc.children if m.tag == "MARP"):
-                    p = leaf_bytes(stream, marp)
-                    for k in range(0, len(p) - 51, 52):
-                        if struct.unpack_from("<I", p, k + 48)[0] == 9:
-                            out.append((c.tag, n, "texture", p[k + 32 : k + 40]))
+            for marc in c.children:
+                if marc.tag != "MARC":
+                    continue
+                for marp in marc.children:
+                    if marp.tag != "MARP":
+                        continue
+                    pbuf, poff, plen = _get_view(marp)
+                    for k in range(0, plen - 51, 52):
+                        if unpack_u32(pbuf, poff + k + 48)[0] == 9:
+                            out.append((c.tag, n, "texture", bytes(pbuf[poff + k + 32 : poff + k + 40])))
     return out
 
 
@@ -329,7 +351,9 @@ _UID_HEADER = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "
 _UID_HEADER_BYTES = {k: v.encode("latin-1") for k, v in _UID_HEADER.items()}
 
 
-def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes, res_size: int | None = None) -> bytes | None:
+def _extract_child_uid_from_buf(
+    buf: bytes | memoryview, rel: int, want_tag: bytes, res_size: int | None = None
+) -> bytes | None:
     """Extract the first 8 bytes of child `want_tag` from an in-memory CHNK header slice,
     bounded to the resource's declared extent `res_size`."""
     from dsfforza.formats import chnk as chnk_mod
@@ -356,10 +380,107 @@ def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes, res_size:
     return None
 
 
+def _mv_chunk_header(mv: memoryview, off: int, end: int):
+    from dsfforza.formats import chnk as chnk_mod
+
+    hdr_sz, ent_sz = chnk_mod.HEADER.size, chnk_mod.ENTRY.size
+    if off < 0 or end > len(mv) or end - off < hdr_sz:
+        return None
+    magic, _, cnt, ver = chnk_mod.HEADER.unpack_from(mv, off)
+    if magic != chnk_mod.MAGIC or (ver & 0x80000000) or off + hdr_sz + cnt * ent_sz > end:
+        return None
+    return cnt, off + hdr_sz, ent_sz
+
+
+def _mv_find_child(mv: memoryview, off: int, end: int, want_tag: bytes) -> tuple[int, int] | None:
+    from dsfforza.formats import chnk as chnk_mod
+
+    hdr = _mv_chunk_header(mv, off, end)
+    if hdr is None:
+        return None
+    cnt, pos, ent_sz = hdr
+    ent_unpack = chnk_mod.ENTRY.unpack_from
+    for _ in range(cnt):
+        tag_b, rel, _, _, _, _, sz = ent_unpack(mv, pos)
+        pos += ent_sz
+        if tag_b == want_tag:
+            c_off = off + rel
+            return (c_off, sz) if c_off + sz <= end else None
+    return None
+
+
+def _mv_modl_parts(mv: memoryview, nonr_off: int, nonr_end: int) -> set[bytes] | None:
+    modl = _mv_find_child(mv, nonr_off, nonr_end, b"MODL")
+    if modl is None:
+        return None
+    m_off, m_sz = modl
+    if m_sz < 4:
+        return None
+    p_cnt = struct.unpack_from("<I", mv, m_off)[0]
+    if 0x10 + p_cnt * 0x60 > m_sz:
+        return None
+    return {bytes(mv[m_off + 0x10 + p * 0x60 + 0x40 : m_off + 0x10 + p * 0x60 + 0x48]) for p in range(p_cnt)}
+
+
+def _mv_drsp_resources(mv: memoryview, mdxn_off: int, mdxn_end: int) -> set[bytes] | None:
+    from dsfforza.formats import chnk as chnk_mod
+
+    drsp = _mv_find_child(mv, mdxn_off, mdxn_end, b"DRSP")
+    if drsp is None:
+        return None
+    drsp_off, drsp_sz = drsp
+    drsp_end = drsp_off + drsp_sz
+    hdr = _mv_chunk_header(mv, drsp_off, drsp_end)
+    if hdr is None:
+        return None
+    d_cnt, pos, ent_sz = hdr
+    ent_unpack = chnk_mod.ENTRY.unpack_from
+    resources: set[bytes] = set()
+    uid_hdr_b = _UID_HEADER_BYTES_B
+    for _ in range(d_cnt):
+        tag_b, rel, _, _, _, _, sz = ent_unpack(mv, pos)
+        pos += ent_sz
+        want_b = uid_hdr_b.get(tag_b)
+        if want_b is None:
+            continue
+        r_off = drsp_off + rel
+        found = _mv_find_child(mv, r_off, r_off + sz, want_b) if r_off + sz <= drsp_end else None
+        if found is None or found[1] < 8:
+            return None
+        resources.add(bytes(mv[found[0] : found[0] + 8]))
+    return resources
+
+
+def _defined_by_mv(mv: memoryview, vehc_rel: int, vehc_size: int) -> tuple[set[bytes], set[bytes]] | None:
+    """Zero-allocation direct-memoryview UID scan for an uncompressed shallow VEHC entry."""
+    vehc_end = vehc_rel + vehc_size
+    nonr = _mv_find_child(mv, vehc_rel, vehc_end, b"NONR")
+    mdxn = _mv_find_child(mv, vehc_rel, vehc_end, b"MDXN")
+    if nonr is None or mdxn is None:
+        return None
+    parts = _mv_modl_parts(mv, nonr[0], nonr[0] + nonr[1])
+    if parts is None:
+        return None
+    resources = _mv_drsp_resources(mv, mdxn[0], mdxn[0] + mdxn[1])
+    if resources is None:
+        return None
+    return resources, parts
+
+
+_UID_HEADER_BYTES_B = {k.encode("latin-1"): v for k, v in _UID_HEADER_BYTES.items()}
+
+
 def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
     """Fast streaming equivalent of `defined_by` for depth-0 shallow VEHC entries: reads
     only MODL and the 8-byte UID headers of DRSP resources with coalesced I/O, without
     retaining CHNK trees."""
+    view_fn = getattr(stream, "view_part", None)
+    if view_fn is not None:
+        viewed = view_fn(vehc.offset)
+        if viewed is not None:
+            fast = _defined_by_mv(viewed[0], vehc.offset - viewed[1], vehc.size)
+            if fast is not None:
+                return fast
     top = read_chunk(stream, vehc.offset, depth=0).entries
     nonr = find(top, "NONR")
     nonr_ch = read_chunk(stream, nonr.offset, depth=0).entries
@@ -369,6 +490,27 @@ def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
     mdxn_ch = read_chunk(stream, mdxn.offset, depth=0).entries
     drsp = find(mdxn_ch, "DRSP")
     drsp_ch = read_chunk(stream, drsp.offset, depth=0).entries
+
+    view_fn = getattr(stream, "view_part", None)
+    if view_fn is not None:
+        viewed = view_fn(drsp.offset)
+        if viewed is not None:
+            mv, bias = viewed
+            mv_len = len(mv)
+            resources: set[bytes] = set()
+            for c in drsp_ch:
+                want_b = _UID_HEADER_BYTES.get(c.tag)
+                if want_b is None:
+                    continue
+                rel = c.offset - bias
+                uid = _extract_child_uid_from_buf(mv, rel, want_b, c.size) if 0 <= rel < mv_len else None
+                if uid is None:
+                    sub = find(read_chunk(stream, c.offset, depth=0).entries, _UID_HEADER[c.tag])
+                    uid = _leaf(stream, sub)[:8]
+                else:
+                    uid = bytes(uid)
+                resources.add(uid)
+            return resources, parts
 
     targets = sorted(
         (

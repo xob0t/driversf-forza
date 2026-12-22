@@ -174,7 +174,7 @@ def build_dsfforza_zip(
     repo = Path(repo)
     selected = select_zip_files(repo_files(repo) if files is None else files)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as zf:
         for rel in selected:
             zf.write(repo / rel, rel)
         zf.writestr(builder_version.VERSION_FILE, f"{version_label} {commit_sha}\n")

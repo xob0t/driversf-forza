@@ -956,6 +956,7 @@ def _member_problems(
     *,
     loaded: dict | None = None,
     collect_ids: bool = False,
+    summary: CarSpSummary | None = None,
 ) -> list[str]:
     """car.sp against the manifest, and each image the manifest names."""
     out = []
@@ -963,17 +964,20 @@ def _member_problems(
     data = z.read(CAR)
     if loaded is not None:
         loaded["car_sp"] = data
-    summary = inspect_car_sp(data, collect_uids=collect_ids, collect_sound_ids=collect_ids)
+    use_summary = summary is not None and (
+        not collect_ids or (summary.defined_uids is not None and summary.sound_ids is not None)
+    )
+    info = summary if use_summary else inspect_car_sp(data, collect_uids=collect_ids, collect_sound_ids=collect_ids)
     if loaded is not None and collect_ids:
-        loaded["uids"] = summary.defined_uids
-        loaded["sound_ids"] = summary.sound_ids
+        loaded["uids"] = info.defined_uids
+        loaded["sound_ids"] = info.sound_ids
     if isinstance(car, dict):
         if car.get("sha256") != sha256(data):
             out.append(f"{CAR}: SHA-256 differs from the manifest's")
         mid = car.get("model_id") if _is_int(car.get("model_id")) else None
         host = car.get("host") if _is_int(car.get("host")) else None
-        out += car_sp_problems(data, mid, host, summary=summary)
-    out += _shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict), summary=summary)
+        out += car_sp_problems(data, mid, host, summary=info)
+    out += _shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict), summary=info)
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in names]
@@ -999,7 +1003,11 @@ def _member_problems(
 
 
 def _validate_open(
-    path: Path, *, collect: bool = False, collect_ids: bool = False
+    path: Path,
+    *,
+    collect: bool = False,
+    collect_ids: bool = False,
+    summary: CarSpSummary | None = None,
 ) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes], frozenset[bytes] | None, frozenset[int] | None]:
     try:
         z = zipfile.ZipFile(path)
@@ -1019,15 +1027,15 @@ def _validate_open(
         out += manifest_problems(manifest)
         loaded: dict | None = {"car_sp": None, "images": {}, "uids": None, "sound_ids": None} if collect else None
         if isinstance(manifest, dict):
-            out += _member_problems(z, names, manifest, loaded=loaded, collect_ids=collect_ids)
+            out += _member_problems(z, names, manifest, loaded=loaded, collect_ids=collect_ids, summary=summary)
     if loaded is not None and isinstance(manifest, dict):
         return out, manifest, loaded["car_sp"], loaded["images"], loaded["uids"], loaded["sound_ids"]
     return out, None, None, {}, None, None
 
 
-def validate(path: Path) -> list[str]:
+def validate(path: Path, *, summary: CarSpSummary | None = None) -> list[str]:
     """Everything wrong with a package; empty when the manager may install it."""
-    return _validate_open(path, collect=False)[0]
+    return _validate_open(path, collect=False, summary=summary)[0]
 
 
 def requires_of(path: Path) -> set[str]:
@@ -1042,9 +1050,9 @@ def requires_of(path: Path) -> set[str]:
     return {r for r in req if isinstance(r, str)} if isinstance(req, list) else set()
 
 
-def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
+def read(path: Path, *, summary: CarSpSummary | None = None) -> tuple[dict, bytes, dict[str, bytes]]:
     """(manifest, car.sp, {image member: bytes}) of a valid package; ValueError otherwise."""
-    problems, manifest, car_sp, images, _uids, _sids = _validate_open(path, collect=True)
+    problems, manifest, car_sp, images, _uids, _sids = _validate_open(path, collect=True, summary=summary)
     if problems:
         raise ValueError(f"{path}: " + "; ".join(problems))
     assert manifest is not None and car_sp is not None
@@ -1053,10 +1061,14 @@ def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
 
 def read_for_install(
     path: Path,
+    *,
+    summary: CarSpSummary | None = None,
 ) -> tuple[dict, bytes, dict[str, bytes], frozenset[bytes] | None, frozenset[int] | None]:
     """Validate and read a package, extracting resource/MODL UIDs and Wwise sound IDs in the
-    same single DSFZ inflate pass."""
-    problems, manifest, car_sp, images, uids, sids = _validate_open(path, collect=True, collect_ids=True)
+    same single DSFZ inflate pass (or reusing a pre-validated `CarSpSummary`)."""
+    problems, manifest, car_sp, images, uids, sids = _validate_open(
+        path, collect=True, collect_ids=True, summary=summary
+    )
     if problems:
         raise ValueError(f"{path}: " + "; ".join(problems))
     assert manifest is not None and car_sp is not None

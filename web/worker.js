@@ -15,9 +15,14 @@ let py = null;
 let siteBaseUrl = null;
 let manifestData = null;
 let runtimeInfo = { xmaWasm: false, accel: "unloaded", pyodideVersion: null };
-let activeGameMounts = [];
+let xmaConfig = null;
+let xmaDecoderLoaded = false;
+let xmaDecoderPromise = null;
+let activeGameBaseMounts = [];
+let activeGameCarsMounts = [];
 let activeForzaMounts = [];
-let lastGameMountKey = null;
+let lastGameBaseMountKey = null;
+let lastGameCarsMountKey = null;
 let lastForzaMountKey = null;
 let lastMountedForzaPaths = [];
 let lastOpfsMtimesText = null;
@@ -30,6 +35,7 @@ const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
 const MTIMES_FILE = ".mtimes.json";
 const OPFS_BUNDLES_DIR = ".bundles";
 const OPFS_RESTORE_CONCURRENCY = 16;
+const OPFS_WRITE_CONCURRENCY = 8;
 const DAMAGE_HOST_DIR = "cache/damage-host";
 const DAMAGE_HOST_MAX_ENTRIES = 32;
 
@@ -62,9 +68,9 @@ const SHARED_CACHE_DIRS = [
 ];
 
 // Multi-file cache dirs packed into 1 uncompressed `dsff-bundle-v1` file each in OPFS.
+// `cache/damage-host` stays as individual lazy per-host files (avoids repacking ~32 host files on every build).
 export const PACKED_CACHE_DIRS = [
   "cache/glass-donors",
-  "cache/damage-host",
   "cache/fh1/dash_media",
   "cache/fm4/dash_media",
   "cache/fh1/trim_media",
@@ -72,7 +78,7 @@ export const PACKED_CACHE_DIRS = [
 ];
 const PACKED_CACHE_DIR_SET = new Set(PACKED_CACHE_DIRS);
 const PACKED_BUNDLE_NAME_TO_DIR = new Map(
-  PACKED_CACHE_DIRS.map((dirRel) => [`${dirRel.replaceAll("/", "__")}.bin`, dirRel]),
+  [...PACKED_CACHE_DIRS, DAMAGE_HOST_DIR].map((dirRel) => [`${dirRel.replaceAll("/", "__")}.bin`, dirRel]),
 );
 
 export function opfsBundleRelPath(dirRel) {
@@ -126,9 +132,11 @@ function unmountList(FS, mountList) {
 }
 
 export function resetWorkerMountState() {
-  activeGameMounts = [];
+  activeGameBaseMounts = [];
+  activeGameCarsMounts = [];
   activeForzaMounts = [];
-  lastGameMountKey = null;
+  lastGameBaseMountKey = null;
+  lastGameCarsMountKey = null;
   lastForzaMountKey = null;
   lastMountedForzaPaths = [];
 }
@@ -151,19 +159,16 @@ function normalizeFileForMount(file, canonicalName) {
   return new File([file], canonicalName, { lastModified: file.lastModified });
 }
 
-async function mountGameFiles(FS, gameFiles) {
-  const gameSig = buildGameMountSignature(gameFiles);
-  if (gameSig === lastGameMountKey && (activeGameMounts.length > 0 || (gameFiles || []).length === 0)) {
-    return false;
-  }
-  unmountList(FS, activeGameMounts);
-  safeUnlinkTree(FS, "/game");
-  FS.mkdirTree("/game");
+function isGameCarsRelPath(clean) {
+  const low = clean.toLowerCase();
+  return low === "dsfcars/cars" || low.startsWith("dsfcars/cars/");
+}
 
+async function mountGameGroup(FS, files, mountList) {
   const WORKERFS = FS.filesystems.WORKERFS;
   const dirHasSubdirs = new Set();
   const byDir = new Map();
-  for (const item of gameFiles || []) {
+  for (const item of files || []) {
     const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
     const parts = clean.split("/").filter(Boolean);
     if (!parts.length) continue;
@@ -195,11 +200,56 @@ async function mountGameFiles(FS, gameFiles) {
     } else {
       const mountFiles = entries.map(({ baseName, file }) => normalizeFileForMount(file, baseName));
       FS.mount(WORKERFS, { files: mountFiles }, mountPath);
-      activeGameMounts.push(mountPath);
+      mountList.push(mountPath);
+    }
+  }
+}
+
+async function mountGameFiles(FS, gameFiles) {
+  const baseFiles = [];
+  const carsFiles = [];
+  for (const item of gameFiles || []) {
+    const clean = String(item.path).replaceAll("\\", "/").replace(/^\/+/, "");
+    if (isGameCarsRelPath(clean)) {
+      carsFiles.push(item);
+    } else {
+      baseFiles.push(item);
     }
   }
 
-  lastGameMountKey = gameSig;
+  const baseSig = buildGameMountSignature(baseFiles);
+  const carsSig = buildGameMountSignature(carsFiles);
+  const baseChanged =
+    baseSig !== lastGameBaseMountKey || (activeGameBaseMounts.length === 0 && baseFiles.length > 0);
+  const carsChanged =
+    baseChanged || carsSig !== lastGameCarsMountKey || (activeGameCarsMounts.length === 0 && carsFiles.length > 0);
+
+  if (!baseChanged && !carsChanged) {
+    return false;
+  }
+
+  if (baseChanged) {
+    unmountList(FS, activeGameCarsMounts);
+    unmountList(FS, activeGameBaseMounts);
+    safeUnlinkTree(FS, "/game");
+    FS.mkdirTree("/game");
+    await mountGameGroup(FS, baseFiles, activeGameBaseMounts);
+    lastGameBaseMountKey = baseSig;
+    if (carsFiles.length > 0) {
+      await mountGameGroup(FS, carsFiles, activeGameCarsMounts);
+    }
+    lastGameCarsMountKey = carsSig;
+    return true;
+  }
+
+  // Only `/game/dsfcars/cars` changed (e.g. discover -> build -> applyManager): leave static
+  // `/game/Install`, `/game/media`, `/game/Locale`, `/game/plugins` WORKERFS mounts untouched!
+  unmountList(FS, activeGameCarsMounts);
+  safeUnlinkTree(FS, "/game/dsfcars/cars");
+  if (carsFiles.length > 0) {
+    await mountGameGroup(FS, carsFiles, activeGameCarsMounts);
+  }
+  lastGameCarsMountKey = carsSig;
   return true;
 }
 
@@ -523,12 +573,15 @@ export async function syncFromOpfs(FS, rootOverride = null) {
     }
     mtimes = JSON.parse(mtimesText);
   } catch {
+    if (!rootOverride && hasSyncedOpfs && lastOpfsMtimesText === null) {
+      return lastOpfsEntryCount;
+    }
     mtimes = {};
   }
   const restoredBundleDirs = await restoreOpfsBundles(root, FS, mtimes);
   await opfsWalkRestore(root, "", FS, mtimes, restoredBundleDirs, mtimesText !== null);
   pruneDamageHostMemfs(FS);
-  if (mtimesText !== null && !rootOverride) {
+  if (!rootOverride) {
     lastOpfsMtimesText = mtimesText;
     lastOpfsEntryCount = Object.keys(mtimes).length;
     hasSyncedOpfs = true;
@@ -588,6 +641,42 @@ async function syncDamageHostFromOpfs(FS, rootOverride = null) {
   return restored;
 }
 
+async function pruneDamageHostOpfs(root, maxEntries = DAMAGE_HOST_MAX_ENTRIES) {
+  const dhDir = await opfsGetDir(root, DAMAGE_HOST_DIR.split("/"));
+  if (!dhDir) return 0;
+  const entries = [];
+  const walk = async (dirHandle, relPrefix) => {
+    for await (const [name, handle] of dirHandle.entries()) {
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      if (handle.kind === "directory") {
+        await walk(handle, rel);
+      } else {
+        try {
+          const f = await handle.getFile();
+          entries.push({ dirHandle, name, rel, mtimeMs: f.lastModified || 0 });
+        } catch {
+          // Ignore locked sibling file.
+        }
+      }
+    }
+  };
+  await walk(dhDir, "");
+  if (entries.length <= maxEntries) return 0;
+  entries.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.rel.localeCompare(b.rel));
+  let removed = 0;
+  for (const doomed of entries.slice(maxEntries)) {
+    try {
+      if (typeof doomed.dirHandle.removeEntry === "function") {
+        await doomed.dirHandle.removeEntry(doomed.name);
+        removed++;
+      }
+    } catch {
+      // Ignore.
+    }
+  }
+  return removed;
+}
+
 async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) {
   const afterMap = snapshotDamageHostFiles(FS);
   const created = [];
@@ -607,7 +696,7 @@ async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) 
     return 0;
   }
   let written = 0;
-  for (const entry of created) {
+  await mapWithConcurrency(created, OPFS_WRITE_CONCURRENCY, async (entry) => {
     try {
       const bytes = FS.readFile(entry.full);
       await opfsWriteFile(root, entry.rel, bytes);
@@ -615,7 +704,8 @@ async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) 
     } catch {
       // Content-addressed key: if a sibling worker holds an exclusive lock on the same host file, skip cleanly.
     }
-  }
+  });
+  await pruneDamageHostOpfs(root);
   pruneDamageHostMemfs(FS);
   return written;
 }
@@ -709,6 +799,7 @@ export async function syncToOpfs(FS, rootOverride = null) {
       // Absent.
     }
   }
+  pruneDamageHostMemfs(FS);
   for (const dirRel of SHARED_CACHE_DIRS) {
     if (PACKED_CACHE_DIR_SET.has(dirRel)) continue;
     listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, dirRel, toSync);
@@ -726,30 +817,37 @@ export async function syncToOpfs(FS, rootOverride = null) {
     // Absent.
   }
 
-  let written = 0;
+  const pendingFiles = [];
   for (const entry of toSync) {
     const prev = parseOpfsMetaEntry(mtimes[entry.rel]);
     if (prev && prev.mtimeMs === entry.mtimeMs && prev.size !== null && prev.size === entry.size) {
       continue;
     }
-    const bytes = FS.readFile(entry.full);
-    await opfsWriteFile(root, entry.rel, bytes);
-    mtimes[entry.rel] = { mtimeMs: entry.mtimeMs, size: bytes.byteLength };
-    written++;
+    pendingFiles.push(entry);
+  }
+  let written = 0;
+  if (pendingFiles.length > 0) {
+    await mapWithConcurrency(pendingFiles, OPFS_WRITE_CONCURRENCY, async (entry) => {
+      const bytes = FS.readFile(entry.full);
+      await opfsWriteFile(root, entry.rel, bytes);
+      mtimes[entry.rel] = { mtimeMs: entry.mtimeMs, size: bytes.byteLength };
+      written++;
+    });
   }
 
   let damageHostBundled = false;
-  for (const dirRel of PACKED_CACHE_DIRS) {
+  await mapWithConcurrency(PACKED_CACHE_DIRS, OPFS_WRITE_CONCURRENCY, async (dirRel) => {
     const res = await syncPackedDirToOpfs(root, FS, dirRel, mtimes);
     if (res) {
       written++;
       if (dirRel === DAMAGE_HOST_DIR) damageHostBundled = true;
     }
-  }
+  });
 
   if (written > 0) {
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
+    await pruneDamageHostOpfs(root);
     if (damageHostBundled) {
       await removeLooseDamageHostDir(root);
     }
@@ -768,39 +866,41 @@ export async function syncSubsetToOpfsNoMtimes(FS, cacheFiles = [], cacheDirs = 
     throw new Error("OPFS storage became unavailable while saving prewarm task caches");
   }
   const metaUpdates = {};
+  const looseTasks = [];
   for (const rel of cacheFiles) {
     const full = `/repo/out/${rel}`;
-    let st;
-    let bytes;
     try {
-      st = FS.stat(full);
+      const st = FS.stat(full);
       if (!FS.isFile(st.mode)) continue;
-      bytes = FS.readFile(full);
+      looseTasks.push({
+        rel,
+        full,
+        mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now(),
+      });
     } catch {
       // Absent in MEMFS.
-      continue;
     }
-    // Propagate OPFS persistence failures (e.g. short write / quota error) rather than treating as absent.
-    await opfsWriteFile(root, rel, bytes);
-    metaUpdates[rel] = {
-      mtimeMs: st.mtime instanceof Date ? st.mtime.getTime() : Date.now(),
-      size: bytes.byteLength,
-    };
   }
+  const packedDirs = [];
   for (const dirRel of cacheDirs) {
     if (PACKED_CACHE_DIR_SET.has(dirRel)) {
-      const res = await syncPackedDirToOpfs(root, FS, dirRel, {});
-      if (res) Object.assign(metaUpdates, res);
+      packedDirs.push(dirRel);
     } else {
       const entries = [];
       listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, dirRel, entries);
-      for (const entry of entries) {
-        const bytes = FS.readFile(entry.full);
-        await opfsWriteFile(root, entry.rel, bytes);
-        metaUpdates[entry.rel] = { mtimeMs: entry.mtimeMs, size: bytes.byteLength };
-      }
+      looseTasks.push(...entries);
     }
   }
+  await mapWithConcurrency(looseTasks, OPFS_WRITE_CONCURRENCY, async (entry) => {
+    const bytes = FS.readFile(entry.full);
+    // Propagate OPFS persistence failures (e.g. short write / quota error) rather than treating as absent.
+    await opfsWriteFile(root, entry.rel, bytes);
+    metaUpdates[entry.rel] = { mtimeMs: entry.mtimeMs, size: bytes.byteLength };
+  });
+  await mapWithConcurrency(packedDirs, OPFS_WRITE_CONCURRENCY, async (dirRel) => {
+    const res = await syncPackedDirToOpfs(root, FS, dirRel, {});
+    if (res) Object.assign(metaUpdates, res);
+  });
   return metaUpdates;
 }
 
@@ -907,24 +1007,16 @@ async function initPyodide(id, { manifest, baseUrl }) {
           .then(async (res) => (res.ok ? new Uint8Array(await res.arrayBuffer()) : null))
           .catch(() => null)
       : null;
-  const xmaDecoderPromise =
+  xmaConfig =
     manifest?.assets?.xma_decode && manifest?.assets?.xma_mjs
-      ? (async () => {
-          const decodeMod = await import(assetUrl(manifest.assets.xma_decode));
-          const moduleUrl = assetUrl(manifest.assets.xma_mjs);
-          const wasmUrl = manifest.assets.xma_wasm ? assetUrl(manifest.assets.xma_wasm) : null;
-          return decodeMod.createFsbDecoder({
-            moduleUrl,
-            moduleArgs: wasmUrl
-              ? {
-                  locateFile(fname) {
-                    return fname.endsWith(".wasm") ? wasmUrl : new URL(fname, moduleUrl).href;
-                  },
-                }
-              : {},
-          });
-        })().catch(() => null)
+      ? {
+          decodeUrl: assetUrl(manifest.assets.xma_decode),
+          moduleUrl: assetUrl(manifest.assets.xma_mjs),
+          wasmUrl: manifest.assets.xma_wasm ? assetUrl(manifest.assets.xma_wasm) : null,
+        }
       : null;
+  xmaDecoderLoaded = false;
+  xmaDecoderPromise = null;
 
   sendProgress(id, "boot", `Loading Pyodide ${runtimeInfo.pyodideVersion}...`);
   const { loadPyodide } = await import(new URL("pyodide.mjs", indexURL).href);
@@ -1008,25 +1100,51 @@ if "threadpoolctl" not in sys.modules:
     runtimeInfo.accel = "not-bundled";
   }
 
-  // Optional WASM XMA2/FSB4 decoder (`decode.mjs` + `xma_wasm.mjs` + `xma_wasm.wasm`).
-  if (xmaDecoderPromise) {
-    sendProgress(id, "xma", "Registering WASM XMA2 audio decoder...");
-    const decoder = await xmaDecoderPromise;
-    if (decoder) {
-      py.registerJsModule("dsff_xma", {
-        decodeFsbBank: (fsbBytes) => decoder.decodeFsbBank(fsbBytes),
-        decodeFsbSubsong: (fsbBytes, idx) => decoder.decodeFsbSubsong(fsbBytes, idx),
-      });
-      runtimeInfo.xmaWasm = true;
-    } else {
-      runtimeInfo.xmaWasm = false;
-    }
-  }
+  // Defer WASM XMA2/FSB4 decoder instantiation until the first `buildCar` call so discover/prewarm/applyManager boot faster.
+  runtimeInfo.xmaWasm = Boolean(xmaConfig);
 
   sendProgress(id, "cache", "Restoring shared caches from OPFS...");
   await syncFromOpfs(FS);
 
   return { ok: true, runtime: runtimeInfo };
+}
+
+async function ensureXmaDecoder(id) {
+  if (xmaDecoderLoaded || !xmaConfig) {
+    return runtimeInfo.xmaWasm;
+  }
+  if (!xmaDecoderPromise) {
+    sendProgress(id, "xma", "Loading WASM XMA2 audio decoder...");
+    xmaDecoderPromise = (async () => {
+      try {
+        const decodeMod = await import(xmaConfig.decodeUrl);
+        const decoder = await decodeMod.createFsbDecoder({
+          moduleUrl: xmaConfig.moduleUrl,
+          moduleArgs: xmaConfig.wasmUrl
+            ? {
+                locateFile(fname) {
+                  return fname.endsWith(".wasm") ? xmaConfig.wasmUrl : new URL(fname, xmaConfig.moduleUrl).href;
+                },
+              }
+            : {},
+        });
+        if (decoder && py) {
+          py.registerJsModule("dsff_xma", {
+            decodeFsbBank: (fsbBytes) => decoder.decodeFsbBank(fsbBytes),
+            decodeFsbSubsong: (fsbBytes, idx) => decoder.decodeFsbSubsong(fsbBytes, idx),
+          });
+          runtimeInfo.xmaWasm = true;
+        } else {
+          runtimeInfo.xmaWasm = false;
+        }
+      } catch {
+        runtimeInfo.xmaWasm = false;
+      }
+      xmaDecoderLoaded = true;
+      return runtimeInfo.xmaWasm;
+    })();
+  }
+  return xmaDecoderPromise;
 }
 
 // --- Task handlers --------------------------------------------------------------------------
@@ -1047,7 +1165,11 @@ json.dumps(res)
 
   sendProgress(id, "cache", "Saving derived game data to OPFS...");
   await syncToOpfs(py.FS);
-  return JSON.parse(jsonResult);
+  const parsed = JSON.parse(jsonResult);
+  if (parsed?.runtime && xmaConfig && !xmaDecoderLoaded) {
+    parsed.runtime.xma_wasm = true;
+  }
+  return parsed;
 }
 
 async function handlePrewarm(id, payload) {
@@ -1150,19 +1272,15 @@ async function handleBackdropPrepare(id) {
   sendProgress(id, "prewarm", "Preparing vanilla backdrop pictures...");
   const proxy = py.runPython(`
 import json, worker_py
-res = worker_py.backdrop_prepare("/game", "/repo/out/cache")
-dds_blob = res.pop("dds_blob", None)
-glyph_bits = res.pop("glyph_bits", None)
-ref_rgb = res.pop("ref_rgb_bytes", None)
-ref_known = res.pop("ref_known_bytes", None)
-(json.dumps(res), dds_blob, glyph_bits, ref_rgb, ref_known)
+res = worker_py.backdrop_prepare("/game", "/repo/out/cache", include_dds=False)
+obs_car = res.pop("obs_car_bits", None)
+obs_valid = res.pop("obs_valid_bits", None)
+(json.dumps(res), obs_car, obs_valid)
 `);
 
   let metaJson;
-  let ddsBlob = null;
-  let glyphBits = null;
-  let refRgb = null;
-  let refKnown = null;
+  let obsCarBits = null;
+  let obsValidBits = null;
   try {
     metaJson = proxy.get(0);
     const takeBytes = (idx) => {
@@ -1172,10 +1290,8 @@ ref_known = res.pop("ref_known_bytes", None)
       raw.destroy?.();
       return arr;
     };
-    ddsBlob = takeBytes(1);
-    glyphBits = takeBytes(2);
-    refRgb = takeBytes(3);
-    refKnown = takeBytes(4);
+    obsCarBits = takeBytes(1);
+    obsValidBits = takeBytes(2);
   } finally {
     proxy.destroy?.();
   }
@@ -1183,17 +1299,13 @@ ref_known = res.pop("ref_known_bytes", None)
   const meta = JSON.parse(metaJson);
   const transfer = [];
   const seen = new Set();
-  pushTransferableBuffer(transfer, seen, ddsBlob);
-  pushTransferableBuffer(transfer, seen, glyphBits);
-  pushTransferableBuffer(transfer, seen, refRgb);
-  pushTransferableBuffer(transfer, seen, refKnown);
+  pushTransferableBuffer(transfer, seen, obsCarBits);
+  pushTransferableBuffer(transfer, seen, obsValidBits);
   return {
     result: {
       ...meta,
-      dds_blob: ddsBlob,
-      glyph_bits: glyphBits,
-      ref_rgb_bytes: refRgb,
-      ref_known_bytes: refKnown,
+      obs_car_bits: obsCarBits,
+      obs_valid_bits: obsValidBits,
     },
     transfer,
   };
@@ -1201,9 +1313,22 @@ ref_known = res.pop("ref_known_bytes", None)
 
 export async function handleBackdropChunk(id, payload, pyOverride = null) {
   const pyRt = pyOverride || py;
-  const { indices, sids_list, dds_blob, dds_lengths, glyph_bits, width, height, ref_rgb_bytes, ref_known_bytes, ref_id } =
-    payload;
+  const {
+    indices,
+    sids_list,
+    dds_blob,
+    dds_lengths,
+    glyph_bits,
+    obs_car_bits,
+    obs_valid_bits,
+    width,
+    height,
+    ref_rgb_bytes,
+    ref_known_bytes,
+    ref_id,
+  } = payload;
   sendProgress(id, "prewarm", `Fitting ${indices.length} vanilla backdrop silhouettes...`);
+  const hasObs = obs_car_bits != null && obs_valid_bits != null;
   const hasRefRgb = ref_rgb_bytes != null;
   const hasRefKnown = ref_known_bytes != null;
   pyRt.globals.set(
@@ -1211,17 +1336,20 @@ export async function handleBackdropChunk(id, payload, pyOverride = null) {
     JSON.stringify({
       indices,
       sids_list,
-      dds_lengths,
+      dds_lengths: dds_lengths ?? null,
       width,
       height,
       ref_id: ref_id ?? null,
+      has_obs: hasObs,
       has_ref_rgb: hasRefRgb,
       has_ref_known: hasRefKnown,
     }),
   );
-  pyRt.globals.set("_dsff_bd_dds", dds_blob);
-  pyRt.globals.set("_dsff_bd_glyphs", glyph_bits);
   // Pass undefined (not null) when omitted so Pyodide binds Python None rather than pyodide.ffi.jsnull.
+  pyRt.globals.set("_dsff_bd_dds", hasObs ? undefined : dds_blob);
+  pyRt.globals.set("_dsff_bd_glyphs", hasObs ? undefined : glyph_bits);
+  pyRt.globals.set("_dsff_bd_obs_car", hasObs ? obs_car_bits : undefined);
+  pyRt.globals.set("_dsff_bd_obs_valid", hasObs ? obs_valid_bits : undefined);
   pyRt.globals.set("_dsff_bd_ref_rgb", hasRefRgb ? ref_rgb_bytes : undefined);
   pyRt.globals.set("_dsff_bd_ref_known", hasRefKnown ? ref_known_bytes : undefined);
 
@@ -1230,20 +1358,36 @@ export async function handleBackdropChunk(id, payload, pyOverride = null) {
     proxy = pyRt.runPython(`
 import json, worker_py
 meta = json.loads(_dsff_bd_meta)
-res = worker_py.backdrop_chunk(
-    "/game",
-    "/repo/out/cache",
-    meta["indices"],
-    meta["sids_list"],
-    _dsff_bd_dds.to_bytes(),
-    meta["dds_lengths"],
-    _dsff_bd_glyphs.to_bytes(),
-    int(meta["width"]),
-    int(meta["height"]),
-    ref_rgb_bytes=_dsff_bd_ref_rgb.to_bytes() if meta["has_ref_rgb"] else None,
-    ref_known_bytes=_dsff_bd_ref_known.to_bytes() if meta["has_ref_known"] else None,
-    ref_id=meta["ref_id"],
-)
+if meta["has_obs"]:
+    res = worker_py.backdrop_chunk(
+        "/game",
+        "/repo/out/cache",
+        meta["indices"],
+        meta["sids_list"],
+        None,
+        None,
+        None,
+        int(meta["width"]),
+        int(meta["height"]),
+        ref_id=meta["ref_id"],
+        obs_car_bits=_dsff_bd_obs_car.to_bytes(),
+        obs_valid_bits=_dsff_bd_obs_valid.to_bytes(),
+    )
+else:
+    res = worker_py.backdrop_chunk(
+        "/game",
+        "/repo/out/cache",
+        meta["indices"],
+        meta["sids_list"],
+        _dsff_bd_dds.to_bytes(),
+        meta["dds_lengths"],
+        _dsff_bd_glyphs.to_bytes(),
+        int(meta["width"]),
+        int(meta["height"]),
+        ref_rgb_bytes=_dsff_bd_ref_rgb.to_bytes() if meta["has_ref_rgb"] else None,
+        ref_known_bytes=_dsff_bd_ref_known.to_bytes() if meta["has_ref_known"] else None,
+        ref_id=meta["ref_id"],
+    )
 packed = res.pop("packed_masks", None)
 (json.dumps(res), packed)
 `);
@@ -1251,6 +1395,8 @@ packed = res.pop("packed_masks", None)
     pyRt.globals.delete("_dsff_bd_meta");
     pyRt.globals.delete("_dsff_bd_dds");
     pyRt.globals.delete("_dsff_bd_glyphs");
+    pyRt.globals.delete("_dsff_bd_obs_car");
+    pyRt.globals.delete("_dsff_bd_obs_valid");
     pyRt.globals.delete("_dsff_bd_ref_rgb");
     pyRt.globals.delete("_dsff_bd_ref_known");
   }
@@ -1305,6 +1451,7 @@ async function handleBackdropAbort() {
 
 async function handleBuildCar(id, payload) {
   const { job, damageHostGen } = payload;
+  await ensureXmaDecoder(id);
   sendProgress(id, "convert", `Converting ${job.media}...`);
 
   // Pick up any damage-host cache files written mid-build by sibling workers.
@@ -1511,9 +1658,10 @@ if (typeof self !== "undefined") {
         const result = await handleBackdropAbort();
         self.postMessage({ type: "result", id, result });
       } else if (type === "syncDamageHostBundle") {
-        await syncDamageHostFromOpfs(py.FS);
-        const written = await syncToOpfs(py.FS);
-        self.postMessage({ type: "result", id, result: { ok: true, written } });
+        const root = await getOpfsRoot(false);
+        if (root) await pruneDamageHostOpfs(root);
+        pruneDamageHostMemfs(py.FS);
+        self.postMessage({ type: "result", id, result: { ok: true, written: 0 } });
       } else if (type === "prepareBuild") {
         const result = await handlePrepareBuild(id, payload);
         self.postMessage({ type: "result", id, result });

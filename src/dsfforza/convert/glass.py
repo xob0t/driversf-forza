@@ -384,12 +384,11 @@ def _build_csr(flat_idx, tri_k, total_cells: int):
     return starts.tolist(), ends.tolist(), sk.tolist(), occ_flat
 
 
-def _bin_pane_csr(tris, s0: float, t0: float):
-    """Vectorized triangle-to-cell binning returning CSR arrays for touch and cells."""
+def _bin_pane_csr_py(q, s0: float, t0: float):
+    """Pure-NumPy triangle-to-cell binning returning CSR arrays for touch and cells."""
     import numpy as np
 
-    n = len(tris)
-    q = np.array([t[0] for t in tris], dtype=np.float64)  # (n, 3, 2)
+    n = len(q)
     ax, ay = q[:, 0, 0], q[:, 0, 1]
     bx, by = q[:, 1, 0], q[:, 1, 1]
     cx, cy = q[:, 2, 0], q[:, 2, 1]
@@ -400,9 +399,8 @@ def _bin_pane_csr(tris, s0: float, t0: float):
     j1 = ((np.maximum(np.maximum(ay, by), cy) - t0) * inv_cell).astype(np.int64)
     span_i, span_j = int(i1.max()), int(j1.max())
     gw, gh = span_i + 1, span_j + 1
-    bw = i1 - i0 + 1
     bh = j1 - j0 + 1
-    size = bw * bh
+    size = (i1 - i0 + 1) * bh
     d_bary = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
     valid_d = np.abs(d_bary) >= 1e-12
     inv_d = np.where(valid_d, 1.0 / np.where(valid_d, d_bary, 1.0), 0.0)
@@ -410,8 +408,7 @@ def _bin_pane_csr(tris, s0: float, t0: float):
     cy_ay, ax_cx = cy - ay, ax - cx
 
     t_flats, t_ks, c_flats, c_ks = [], [], [], []
-    done = 0
-    chunk = 1 << 18
+    done, chunk = 0, 1 << 18
     while done < n:
         end = done + max(1, int(np.searchsorted(np.cumsum(size[done:], dtype=np.int64), chunk, "right")))
         sel = np.arange(done, end, dtype=np.intp)
@@ -420,8 +417,7 @@ def _bin_pane_csr(tris, s0: float, t0: float):
         tri = np.repeat(sel, k_sz)
         local = np.arange(int(k_sz.sum()), dtype=np.intp) - np.repeat(np.cumsum(k_sz) - k_sz, k_sz)
         bht = bh[tri]
-        ci = i0[tri] + local // bht
-        cj = j0[tri] + local % bht
+        ci, cj = i0[tri] + local // bht, j0[tri] + local % bht
         flat = ci * gh + cj
         t_flats.append(flat)
         t_ks.append(tri)
@@ -447,6 +443,20 @@ def _bin_pane_csr(tris, s0: float, t0: float):
     else:
         c_csr = ([0] * total, [0] * total, [], np.empty(0, dtype=np.int32))
     return (span_i, span_j), gw, gh, t_csr, c_csr
+
+
+def _bin_pane_csr(tris, s0: float, t0: float, q=None):
+    """Vectorized triangle-to-cell binning returning CSR arrays for touch and cells."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    if q is None:
+        q = np.array([t[0] for t in tris], dtype=np.float64)  # (n, 3, 2)
+    fast = _accel.glass_bin_pane(q, s0, t0, CELL)
+    if fast is not None:
+        return fast
+    return _bin_pane_csr_py(q, s0, t0)
 
 
 def _pane_filled_grid(c_ci, c_cj):
@@ -570,6 +580,7 @@ class _Pane:
         self._t_ci = self._t_cj = self._t_flat = None
         self._c_ci = self._c_cj = self._c_flat = None
         self._filled_2d = None
+        self._rim_arr = None
         self._tri_q_arr = None
         self._tri_pts_arr = None
         self._tri_nrm_arr = None
@@ -582,11 +593,19 @@ class _Pane:
             self.s0 = self.t0 = 0.0
             self.area, self.rim, self.filled = 0.0, [], set()
             return
-        self.s0 = min(x for q, _, _ in self.tris for x, _ in q) - 2 * CELL
-        self.t0 = min(y for q, _, _ in self.tris for _, y in q) - 2 * CELL
-        self.span, self._gw, self._gh, t_csr, c_csr = _bin_pane_csr(self.tris, self.s0, self.t0)
+        import numpy as np
+
+        q_arr = np.array([t[0] for t in self.tris], dtype=np.float64)
+        self._tri_q_arr = q_arr
+        self.s0 = float(q_arr[:, :, 0].min()) - 2 * CELL
+        self.t0 = float(q_arr[:, :, 1].min()) - 2 * CELL
+        self.span, self._gw, self._gh, t_csr, c_csr = _bin_pane_csr(self.tris, self.s0, self.t0, q_arr)
         self._t_starts, self._t_ends, self._t_tris, self._t_flat = t_csr
         self._c_starts, self._c_ends, self._c_tris, self._c_flat = c_csr
+        if isinstance(self._t_starts, np.ndarray):
+            self._t_csr_arr = (self._t_starts, self._t_ends, self._t_tris)
+        if isinstance(self._c_starts, np.ndarray):
+            self._c_csr_arr = (self._c_starts, self._c_ends, self._c_tris)
         self._t_ci, self._t_cj = self._t_flat // self._gh, self._t_flat % self._gh
         self._c_ci, self._c_cj = self._c_flat // self._gh, self._c_flat % self._gh
         if not len(self._c_flat):
@@ -605,13 +624,19 @@ class _Pane:
             filled_2d, rim_arr = fast_fr
             self._filled_2d = filled_2d
             self.area = int(filled_2d.sum()) * CELL * CELL
-            self.rim = [((r[0], r[1]), (r[2], r[3])) for r in rim_arr.tolist()]
+            self._rim_arr = rim_arr
         else:
             filled_2d, filled = _pane_filled_grid(self._c_ci, self._c_cj)
             self._filled_2d = filled_2d.astype("uint8")
             self.filled = filled
             self.area = len(filled) * CELL * CELL
             self.rim = _pane_rim(filled_2d, self.s0, self.t0)
+
+    @cached_property
+    def rim(self) -> list:
+        if self._rim_arr is None:
+            return []
+        return [((r[0], r[1]), (r[2], r[3])) for r in self._rim_arr.tolist()]
 
     @cached_property
     def filled(self) -> set:
@@ -1050,18 +1075,24 @@ class HostWindow:
         return 1 if self.centre[0] > 0 else -1
 
     @cached_property
-    def frame(self) -> tuple:
-        """(u axis, v axis, outward normal, _Pane) of the window, framed like a
-        converted window of its kind (SlotMapper: u along x for windscreens and
-        rear windows, along -z for side glass; v down the glass). Overlay-only
-        windows with exterior glass frame from their exterior pane rather than
-        perpendicular crack/shard fins (#856)."""
+    def _axes(self) -> tuple:
+        """(u axis, v axis, outward normal) of the window without building a `_Pane`."""
         frames = SlotMapper()
         section = "glasslf" if self.sideways else "glassf"
         for pts in self._pane_tris():
             group = frames.add(section, pts)
         _, a_axis, b_axis, *_ = frames._frame(group)
         outward = frames.normal(group)
+        return a_axis, b_axis, outward
+
+    @cached_property
+    def frame(self) -> tuple:
+        """(u axis, v axis, outward normal, _Pane) of the window, framed like a
+        converted window of its kind (SlotMapper: u along x for windscreens and
+        rear windows, along -z for side glass; v down the glass). Overlay-only
+        windows with exterior glass frame from their exterior pane rather than
+        perpendicular crack/shard fins (#856)."""
+        a_axis, b_axis, outward = self._axes
         items = [(tri[0], (outward,) * 3, tri[2], b"") for tri in self.tris]
         return a_axis, b_axis, outward, _Pane(items, a_axis, b_axis, outward)
 
@@ -1071,8 +1102,25 @@ class HostWindow:
         window's rim (_Rim(pane) on its glass alone): measuring on frame[3]
         included the overhanging crack/shard set and left windscreens with an
         open-centre smear frame (#629)."""
+        if "glass" not in self.__dict__:
+            from dsfforza import _accel
+
+            if _accel.load() is not None:
+                import numpy as np
+
+                ha, hb, _ = self._axes
+                layers = {id(t) for t in self.overlay}
+                pts = [t[0] for t in self.tris if id(t) not in layers] + list(self.exterior)
+                if not pts:
+                    pts = [t[0] for t in self.tris]
+                if not pts:
+                    return None
+                fast = _accel.glass_window_rim(np.array(pts, dtype=np.float64), ha, hb, CELL, RIM_BINS)
+                if fast is not None:
+                    has_rim, centre, half, reach = fast
+                    return _Rim.of(centre, half, reach) if has_rim else None
         pane = self.glass
-        return _Rim(pane) if pane.filled else None
+        return _Rim(pane) if pane.area > 0.0 else None
 
     @cached_property
     def pieces(self) -> list[list[int]]:
@@ -1080,18 +1128,18 @@ class HostWindow:
 
     @cached_property
     def fin_heights(self) -> list[list[float]]:
-        return _fin_heights([tri[0] for tri in self.overlay], self.frame[2])
+        return _fin_heights([tri[0] for tri in self.overlay], self._axes[2])
 
     @cached_property
     def glass(self) -> _Pane:
         """The window's glass in its own frame, without the set: its interior glass
         other than the crack and shard layers (the smear) and the exterior glass on
         its panel record; the set's own triangles for a window with neither."""
-        ha, hb, hn, pane = self.frame
+        ha, hb, hn = self._axes
         layers = {id(t) for t in self.overlay}
         pts = [t[0] for t in self.tris if id(t) not in layers] + list(self.exterior)
         if not pts:
-            return pane
+            return self.frame[3]
         return _Pane([(p, (hn,) * 3, (0.5,) * 3, b"") for p in pts], ha, hb, hn)
 
     @cached_property
@@ -1100,7 +1148,7 @@ class HostWindow:
         three corners and its centroid lie outside the window's glass (glass, past):
         vanilla's sets reach past their window's glass, rooted at its edge
         (research/vehicle-model.md, "How far a set reaches past its window")."""
-        ha, hb = self.frame[:2]
+        ha, hb, _ = self._axes
         if not self.overlay:
             return []
         qpts = []
@@ -1337,14 +1385,24 @@ def donor_set(host: HostWindow) -> DonorSet | None:
     no area, or holds panes on both sides of the car."""
     if not host.overlay or host.side is None or host.rim is None:
         return None
-    ha, hb = host.frame[:2]
-    flat = [[(_dot(p, ha), _dot(p, hb)) for p in tri[0]] for tri in host.overlay]
-    pieces = []
-    for piece in host.pieces:
-        corners = [c for n in piece for c in flat[n]]
-        gs, gt = sum(x for x, _ in corners) / len(corners), sum(y for _, y in corners) / len(corners)
-        r2 = sum((x - gs) ** 2 + (y - gt) ** 2 for x, y in corners) / len(corners)
-        pieces.append((gs, gt, len(corners), r2))
+    ha, hb, _ = host._axes
+    from dsfforza import _accel
+
+    pieces = None
+    if _accel.load() is not None:
+        import numpy as np
+
+        pieces = _accel.glass_donor_pieces(
+            np.array([tri[0] for tri in host.overlay], dtype=np.float64), ha, hb, PIECE_STEP
+        )
+    if pieces is None:
+        flat = [[(_dot(p, ha), _dot(p, hb)) for p in tri[0]] for tri in host.overlay]
+        pieces = []
+        for piece in host.pieces:
+            corners = [c for n in piece for c in flat[n]]
+            gs, gt = sum(x for x, _ in corners) / len(corners), sum(y for _, y in corners) / len(corners)
+            r2 = sum((x - gs) ** 2 + (y - gt) ** 2 for x, y in corners) / len(corners)
+            pieces.append((gs, gt, len(corners), r2))
     rim = host.rim
     return DonorSet(
         host.car, tuple(host.s9), host.kind, host.side, rim.centre, rim.half, tuple(rim.reach), tuple(pieces)
@@ -1456,6 +1514,275 @@ def clear_loaded() -> None:
         loaded.clear()
 
 
+def _collect_interior_glass_arrays(stream, int_vehc):
+    import numpy as np
+
+    from dsfforza.convert.damage import load_mesh
+    from dsfforza.formats import vehicle_mesh as vm
+
+    mesh = load_mesh(stream, int_vehc)
+    chosen = {k for lod in mesh.parts[0].lods if lod.mask == 64 for k in lod.submodels}
+    vb_cache: dict = {}
+    pos_parts: dict[tuple[int, int], list] = defaultdict(list)
+    uv_parts: dict[tuple[int, int], list] = defaultdict(list)
+    for k in sorted(chosen):
+        sub = mesh.submodels[k]
+        vb = mesh.vertex_buffers.get(sub.vertex_buffer)
+        if sub.material != INTERIOR_GLASS or vb is None:
+            continue
+        tris = vm.submodel_tris(mesh, sub)
+        if not len(tris):
+            continue
+        cached = vb_cache.get(vb.uid)
+        if cached is None:
+            pos_arr = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
+            uv_arr = vm.element_array(vb, vb.element(8))[:, :2].astype(np.float64)
+            s9_arr = vm.element_array(vb, vb.element(9))[:, :2]
+            cached = (pos_arr, uv_arr, s9_arr)
+            vb_cache[vb.uid] = cached
+        pos_arr, uv_arr, s9_arr = cached
+        t_pos, t_uv, t_s9 = pos_arr[tris], uv_arr[tris], s9_arr[tris[:, 0]]
+        keys_i = t_s9[:, 0].astype(np.int32) * 65536 + t_s9[:, 1].astype(np.int32)
+        uniq = np.unique(keys_i)
+        if len(uniq) == 1:
+            key = (int(t_s9[0, 0]), int(t_s9[0, 1]))
+            pos_parts[key].append(t_pos)
+            uv_parts[key].append(t_uv)
+        else:
+            for uk in uniq.tolist():
+                sel = keys_i == uk
+                key = (uk >> 16, uk & 0xFFFF)
+                pos_parts[key].append(t_pos[sel])
+                uv_parts[key].append(t_uv[sel])
+    return pos_parts, uv_parts
+
+
+def _collect_exterior_glass_arrays(stream, ext_vehc, wanted: set[tuple[int, int]]):
+    import numpy as np
+
+    from dsfforza.convert.damage import load_mesh
+    from dsfforza.formats import vehicle_mesh as vm
+
+    ext_parts: dict[tuple[int, int], list] = defaultdict(list)
+    if ext_vehc is None:
+        return ext_parts
+    emesh = load_mesh(stream, ext_vehc)
+    echosen = {k for lod in emesh.parts[0].lods if lod.mask == 2 for k in lod.submodels}
+    evb_cache: dict = {}
+    for k in sorted(echosen):
+        sub = emesh.submodels[k]
+        vb = emesh.vertex_buffers.get(sub.vertex_buffer)
+        if sub.material not in EXTERIOR_GLASS or vb is None:
+            continue
+        tris = vm.submodel_tris(emesh, sub)
+        if not len(tris):
+            continue
+        cached = evb_cache.get(vb.uid)
+        if cached is None:
+            pos_arr = vm.element_array(vb, vb.elements[0])[:, :3].astype(np.float64) * vm.POSITION_SCALE
+            s9_arr = vm.element_array(vb, vb.element(9))[:, :2]
+            cached = (pos_arr, s9_arr)
+            evb_cache[vb.uid] = cached
+        pos_arr, s9_arr = cached
+        t_s9 = s9_arr[tris[:, 0]]
+        keys_i = t_s9[:, 0].astype(np.int32) * 65536 + t_s9[:, 1].astype(np.int32)
+        uniq = np.unique(keys_i)
+        if len(uniq) == 1:
+            key = (int(t_s9[0, 0]), int(t_s9[0, 1]))
+            if key in wanted:
+                ext_parts[key].append(pos_arr[tris])
+        else:
+            t_pos = pos_arr[tris]
+            for uk in uniq.tolist():
+                key = (uk >> 16, uk & 0xFFFF)
+                if key in wanted:
+                    ext_parts[key].append(t_pos[keys_i == uk])
+    return ext_parts
+
+
+def _arr_is_sideways(pts_a) -> bool:
+    import numpy as np
+
+    if not len(pts_a):
+        return False
+    c = np.cross(pts_a[:, 1] - pts_a[:, 0], pts_a[:, 2] - pts_a[:, 0])
+    ax, ay, az = float(np.abs(c[:, 0]).sum()), float(np.abs(c[:, 1]).sum()), float(np.abs(c[:, 2]).sum())
+    if ax >= max(ay, az):
+        return True
+    if ax <= az:
+        return False
+    xs = pts_a[:, :, 0].mean(axis=1)
+    return not (float(xs.min()) < 0.0 < float(xs.max()))
+
+
+def _arr_spans_centre(pts_a) -> bool:
+    if not len(pts_a):
+        return False
+    xs = pts_a[:, :, 0]
+    return float(xs.min()) < 0.0 < float(xs.max())
+
+
+def _arr_match_ext(ext_a, *, sideways: bool, side: int | None):
+    import numpy as np
+
+    c = np.cross(ext_a[:, 1] - ext_a[:, 0], ext_a[:, 2] - ext_a[:, 0])
+    ax, ay, az = np.abs(c[:, 0]), np.abs(c[:, 1]), np.abs(c[:, 2])
+    sw = ax >= np.maximum(ay, az)
+    facing = (sw | (ax > az)) if sideways else ~sw
+    if side:
+        facing = facing & ((ext_a[:, :, 0].sum(axis=1) > 0.0) == (side > 0))
+    return ext_a[facing]
+
+
+def _arr_compute_side(pts_a, *, sideways: bool) -> int | None:
+    if not sideways:
+        return 0
+    xs = pts_a[:, :, 0].mean(axis=1)
+    if float(xs.min()) < -SIDE_SPLIT and float(xs.max()) > SIDE_SPLIT:
+        return None
+    return 1 if float(pts_a[:, :, 0].mean()) > 0.0 else -1
+
+
+def _arr_slot_axes(pane_pts, *, sideways: bool):
+    import numpy as np
+
+    slot = "side_front" if sideways else "windscreen"
+    c = np.cross(pane_pts[:, 1] - pane_pts[:, 0], pane_pts[:, 2] - pane_pts[:, 0])
+    m = pane_pts.mean(axis=1)
+    flip = c[:, 0] * m[:, 0] + c[:, 1] * (0.3 * m[:, 1]) + c[:, 2] * (0.5 * m[:, 2]) < 0.0
+    signed = np.where(flip[:, None], -c, c)
+    # Sequential float64 sum matches SlotMapper._frame exactly.
+    nx = ny = nz = 0.0
+    for row in signed.tolist():
+        nx += row[0]
+        ny += row[1]
+        nz += row[2]
+    normal = _unit((nx, ny, nz)) or (0.0, 1.0, 0.0)
+    along = (1.0, 0.0, 0.0) if slot in ("windscreen", "rear") else (0.0, 0.0, -1.0)
+    a_axis = _unit(_sub(along, tuple(normal[i] * _dot(along, normal) for i in range(3))))
+    if a_axis is None:
+        along = (1.0, 0.0, 0.0)
+        a_axis = _unit(_sub(along, tuple(normal[i] * _dot(along, normal) for i in range(3)))) or (1.0, 0.0, 0.0)
+    b_axis = _unit(_cross(normal, a_axis)) or (0.0, -1.0, 0.0)
+    down = -b_axis[1] if abs(b_axis[1]) > 0.2 else -b_axis[2]
+    if down < 0:
+        b_axis = (-b_axis[0], -b_axis[1], -b_axis[2])
+    return a_axis, b_axis
+
+
+def _arr_overlay_mask(uv_a):
+    tol = 0.001
+    u, v = uv_a[:, :, 0], uv_a[:, :, 1]
+    in_strip = (
+        (u >= -tol).all(axis=1)
+        & (u <= 0.125 + tol).all(axis=1)
+        & (v >= -tol).all(axis=1)
+        & (v <= 0.25 + tol).all(axis=1)
+    )
+    is_surface = in_strip & (v.max(axis=1) <= 0.0625 + tol)
+    is_crack = in_strip & ~is_surface & (u.max(axis=1) <= 0.0625 + tol) & (v.min(axis=1) >= 0.125 - tol)
+    is_sdull = in_strip & ~is_surface & ~is_crack & (v.min(axis=1) >= 0.0625 - tol) & (v.max(axis=1) <= 0.125 + tol)
+    is_sbright = (
+        in_strip
+        & ~is_surface
+        & ~is_crack
+        & ~is_sdull
+        & (u.min(axis=1) >= 0.0625 - tol)
+        & (v.min(axis=1) >= 0.125 - tol)
+    )
+    return is_crack | is_sdull | is_sbright
+
+
+def _build_donor_window_record(s9: tuple[int, int], pts_a, uv_a, ext_raw) -> dict:
+    ov_mask = _arr_overlay_mask(uv_a)
+    ov_count = int(ov_mask.sum())
+    if ext_raw is not None and ov_count == len(pts_a):
+        probe_ext = ext_raw
+        if not _arr_spans_centre(pts_a):
+            cx = float(pts_a[:, :, 0].mean())
+            same_side = (ext_raw[:, :, 0].sum(axis=1) > 0.0) == (cx > 0.0)
+            if same_side.any():
+                probe_ext = ext_raw[same_side]
+        probe_sw = _arr_is_sideways(probe_ext)
+        probe_side = _arr_compute_side(pts_a, sideways=probe_sw)
+        matched_ext = _arr_match_ext(ext_raw, sideways=probe_sw, side=probe_side)
+        pane_pts = matched_ext if len(matched_ext) else pts_a
+        sideways = _arr_is_sideways(pane_pts)
+        side = _arr_compute_side(pts_a, sideways=sideways)
+    else:
+        pane_pts = pts_a
+        sideways = _arr_is_sideways(pane_pts)
+        side = _arr_compute_side(pts_a, sideways=sideways)
+        matched_ext = _arr_match_ext(ext_raw, sideways=sideways, side=side) if ext_raw is not None else None
+    return {
+        "s9": s9,
+        "pts": pts_a,
+        "ov_mask": ov_mask,
+        "ov_count": ov_count,
+        "pane_pts": pane_pts,
+        "ext": matched_ext,
+        "sideways": sideways,
+        "side": side,
+        "centre_z": float(pts_a[:, :, 2].mean()),
+    }
+
+
+def _donor_sets_for_car(stream, int_vehc, car: int, ext_vehc) -> list[DonorSet]:
+    """Fast vectorized DonorSet extraction for one vanilla car, matching
+    `[d for w in host_windows(...) if (d := donor_set(w)) is not None]` bit-for-bit."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    if _accel.load() is None:
+        return [d for w in host_windows(stream, int_vehc, car, ext_vehc) if (d := donor_set(w)) is not None]
+
+    pos_parts, uv_parts = _collect_interior_glass_arrays(stream, int_vehc)
+    if not pos_parts:
+        return []
+    ext_parts = _collect_exterior_glass_arrays(stream, ext_vehc, set(pos_parts))
+
+    win_records = []
+    for s9 in sorted(pos_parts):
+        pts_a = pos_parts[s9][0] if len(pos_parts[s9]) == 1 else np.concatenate(pos_parts[s9], axis=0)
+        uv_a = uv_parts[s9][0] if len(uv_parts[s9]) == 1 else np.concatenate(uv_parts[s9], axis=0)
+        ext_raw = (
+            (ext_parts[s9][0] if len(ext_parts[s9]) == 1 else np.concatenate(ext_parts[s9], axis=0))
+            if s9 in ext_parts
+            else None
+        )
+        win_records.append(_build_donor_window_record(s9, pts_a, uv_a, ext_raw))
+
+    ahead = [r for r in win_records if not r["sideways"]]
+    cands = [r for r in ahead if _arr_spans_centre(r["pane_pts"])] or ahead
+    front = max(cands, key=lambda r: r["centre_z"], default=None)
+
+    out: list[DonorSet] = []
+    for r in win_records:
+        if r["ov_count"] == 0 or r["side"] is None:
+            continue
+        kind = "side" if r["sideways"] else ("front" if r is front else "rear")
+        a_axis, b_axis = _arr_slot_axes(r["pane_pts"], sideways=r["sideways"])
+        non_ov, ext_m = r["pts"][~r["ov_mask"]], r["ext"]
+        if len(non_ov) and ext_m is not None and len(ext_m):
+            glass_pts = np.concatenate((non_ov, ext_m), axis=0)
+        elif len(non_ov):
+            glass_pts = non_ov
+        elif ext_m is not None and len(ext_m):
+            glass_pts = ext_m
+        else:
+            glass_pts = r["pts"]
+        fast_rim = _accel.glass_window_rim(glass_pts, a_axis, b_axis, CELL, RIM_BINS)
+        if fast_rim is None or not fast_rim[0]:
+            continue
+        _, centre, half, reach = fast_rim
+        pieces = _accel.glass_donor_pieces(r["pts"][r["ov_mask"]], a_axis, b_axis, PIECE_STEP)
+        if pieces is None:
+            continue
+        out.append(DonorSet(car, r["s9"], kind, r["side"], centre, half, tuple(reach), tuple(pieces)))
+    return out
+
+
 def donor_library(stream) -> Donors:
     """Every vanilla interior window with a crack and shard set (DonorSet), from the
     vanilla archive `stream` (dngvehicles.sp). The sets take about a minute to make
@@ -1492,13 +1819,12 @@ def donor_library(stream) -> Donors:
             sets = [
                 d
                 for car in sorted(interiors)
-                for w in host_windows(
+                for d in _donor_sets_for_car(
                     stream,
                     parse_entry(stream, interiors[car]),
                     car,
                     parse_entry(stream, exteriors[car]) if car in exteriors else None,
                 )
-                if (d := donor_set(w)) is not None
             ]
             if path is not None:
                 from dsfforza.build import _fs
@@ -1770,7 +2096,7 @@ class InteriorGlass:
         walls standing 3 to 5 mm across the glass, which lifting every corner
         onto the glass flattened to lines (research/vehicle-model.md, "Crack and
         shard fins")."""
-        ha, hb, hn, _ = host.frame
+        ha, hb, hn = host._axes
         hrim, fin_heights, overhang = host.rim, host.fin_heights, host.overhang
         if hrim is None:
             return []
@@ -2008,13 +2334,8 @@ def _pieces_fallback(tris, step: float) -> list[list[int]]:
     return list(groups.values())
 
 
-def _pieces(tris, step: float = PIECE_STEP) -> list[list[int]]:
-    """Indices of tris (three points each, decoded host positions) grouped into
-    pieces: triangles that share a vertex (two corners no coordinate of which
-    differs by more than one position step) are one piece."""
+def _pieces_py(tris, step: float) -> list[list[int]]:
     n_tris = len(tris)
-    if not n_tris:
-        return []
     parent = list(range(n_tris))
 
     def root(i: int) -> int:
@@ -2053,6 +2374,28 @@ def _pieces(tris, step: float = PIECE_STEP) -> list[list[int]]:
     for n in range(n_tris):
         groups[root(n)].append(n)
     return list(groups.values())
+
+
+def _pieces(tris, step: float = PIECE_STEP) -> list[list[int]]:
+    """Indices of tris (three points each, decoded host positions) grouped into
+    pieces: triangles that share a vertex (two corners no coordinate of which
+    differs by more than one position step) are one piece."""
+    n_tris = len(tris)
+    if not n_tris:
+        return []
+    from dsfforza import _accel
+
+    if _accel.load() is not None:
+        import numpy as np
+
+        fast = _accel.glass_pieces(np.asarray(tris, dtype=np.float64), step)
+        if fast is not None:
+            gids, n_groups = fast
+            groups_out: list[list[int]] = [[] for _ in range(n_groups)]
+            for idx, gid in enumerate(gids.tolist()):
+                groups_out[gid].append(idx)
+            return groups_out
+    return _pieces_py(tris, step)
 
 
 # --- lint -------------------------------------------------------------------------

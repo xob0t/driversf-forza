@@ -2767,7 +2767,7 @@ function makeOpfsDir(name, stats) {{
   }};
 }}
 
-// Packed sync: 10 glass-donors + 40 damage-host files -> packed into 2 bundles, damage-host pruned to 32, 0 flush() calls!
+// Packed sync: 10 glass-donors -> 1 bundle; 40 damage-host files -> pruned to 32 individual lazy per-host OPFS files, 0 flush() calls!
 {{
   const stats = {{ writes: 0, flushes: 0, reads: 0, readInFlight: 0, maxReadInFlight: 0 }};
   const opfsRoot = makeOpfsDir("root", stats);
@@ -2786,10 +2786,11 @@ function makeOpfsDir(name, stats) {{
 
   resetWorkerOpfsState();
   const written = await syncToOpfs(fs1, opfsRoot);
-  assert.equal(written, 3); // car-texts.json + glass-donors bundle + damage-host bundle
+  assert.equal(written, 34); // car-texts.json + glass-donors bundle + 32 newest individual damage-host files
   assert.equal(stats.flushes, 0, "sync.flush() must not be called before sync.close()");
   assert.ok(opfsRoot._children.get(".bundles")._children.has("cache__glass-donors.bin"));
-  assert.ok(opfsRoot._children.get(".bundles")._children.has("cache__damage-host.bin"));
+  assert.equal(opfsRoot._children.get(".bundles")._children.has("cache__damage-host.bin"), false);
+  assert.ok(opfsRoot._children.get("cache")._children.get("damage-host")._children.get("v1")._children.has("host_39.z"));
 
   // Restore into a fresh MEMFS and verify exact contents, mtimes, and LRU cap (32 newest damage hosts: 08..39).
   const fs2 = makeMemfs();
@@ -2859,6 +2860,24 @@ function makeOpfsDir(name, stats) {{
   assert.deepEqual(p4, ["/repo/assets/main/FM4.iso"]);
   assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 3);
   assert.equal(fsM._mountLog.filter((m) => m.mp === "/repo/assets/main").length, 2);
+
+  // Split /game base vs /game/dsfcars/cars: changing dsfcars/cars MUST NOT remount /game/Install!
+  const gameWithCar1 = [
+    ...game1,
+    {{ path: "dsfcars/cars/manager.json", file: new File(['{{"cars":{{}}}}'], "manager.json", {{ lastModified: 1 }}) }},
+    {{ path: "dsfcars/cars/forza.fh1.CarA/car.json", file: new File(['{{"key":"a"}}'], "car.json", {{ lastModified: 2 }}) }},
+  ];
+  const gameWithCar2 = [
+    ...game1,
+    {{ path: "dsfcars/cars/manager.json", file: new File(['{{"cars":{{"b":1}}}}'], "manager.json", {{ lastModified: 3 }}) }},
+    {{ path: "dsfcars/cars/forza.fh1.CarB/car.json", file: new File(['{{"key":"b"}}'], "car.json", {{ lastModified: 4 }}) }},
+  ];
+  await mountUserFiles(fsM, gameWithCar1, null, {{ preserveForza: true }});
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 3);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/dsfcars/cars/forza.fh1.CarA").length, 1);
+  await mountUserFiles(fsM, gameWithCar2, null, {{ preserveForza: true }});
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/Install").length, 3);
+  assert.equal(fsM._mountLog.filter((m) => m.mp === "/game/dsfcars/cars/forza.fh1.CarB").length, 1);
 }}
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
@@ -3274,40 +3293,39 @@ function makeOpfsDir(name) {{
 }}
 
 const root = makeOpfsDir("root");
-// Pre-seed loose damage-host file on OPFS.
+// Pre-seed loose glass-donors file on OPFS and verify bundle short-write + corrupt-bundle recovery.
 const cdir = await root.getDirectoryHandle("cache", {{ create: true }});
-const dhdir = await cdir.getDirectoryHandle("damage-host", {{ create: true }});
-const lfh = await dhdir.getFileHandle("host_1.z", {{ create: true }});
+const gddir = await cdir.getDirectoryHandle("glass-donors", {{ create: true }});
+const lfh = await gddir.getFileHandle("donor_1.pkl", {{ create: true }});
 const lsync = await lfh.createSyncAccessHandle();
 lsync.write(new Uint8Array([9, 8, 7]));
 lsync.close();
 
 const fs1 = makeMemfs();
-fs1.writeFile("/repo/out/cache/damage-host/host_1.z", new Uint8Array([9, 8, 7]));
+fs1.writeFile("/repo/out/cache/glass-donors/donor_1.pkl", new Uint8Array([9, 8, 7]));
 resetWorkerOpfsState();
 
-// Short write on bundle must reject AND keep loose damage-host dir intact!
+// Short write on bundle must reject AND keep loose dir intact!
 await assert.rejects(() => syncToOpfs(fs1, root), /OPFS short write/);
-assert.equal(cdir._dirs.has("damage-host"), true, "loose damage-host must remain after failed bundle write");
+assert.equal(cdir._dirs.has("glass-donors"), true, "loose dir must remain after failed bundle write");
 
-// Once write succeeds, bundle + mtimes commit and loose dir is cleaned up.
+// Once write succeeds, bundle + mtimes commit.
 failBundleShortWrite = false;
 await syncToOpfs(fs1, root);
-assert.equal(cdir._dirs.has("damage-host"), false, "loose damage-host cleaned up after durable bundle commit");
 
 // Corrupting the bundle on OPFS invalidates fingerprint and removes the broken bundle cleanly on restore.
 const bdir = await root.getDirectoryHandle(".bundles");
-bdir._files.get("cache__damage-host.bin").bytes = new Uint8Array([0, 1, 2, 3]);
+bdir._files.get("cache__glass-donors.bin").bytes = new Uint8Array([0, 1, 2, 3]);
 const fs2 = makeMemfs();
 resetWorkerOpfsState();
 await syncFromOpfs(fs2, root);
-assert.equal(bdir._files.has("cache__damage-host.bin"), false, "corrupt bundle should be removed on decode failure");
+assert.equal(bdir._files.has("cache__glass-donors.bin"), false, "corrupt bundle should be removed on decode failure");
 
 // Subsequent syncToOpfs from intact MEMFS must rewrite the removed bundle even though .mtimes.json still
 // holds the previous fingerprint!
 const rewritten = await syncToOpfs(fs1, root);
 assert.ok(rewritten > 0, "expected syncToOpfs to rewrite removed bundle");
-assert.equal(bdir._files.has("cache__damage-host.bin"), true, "removed bundle must be recreated");
+assert.equal(bdir._files.has("cache__glass-donors.bin"), true, "removed bundle must be recreated");
 
 // syncSubsetToOpfsNoMtimes must propagate OPFS write failures (never swallow them as missing MEMFS files).
 fs1.writeFile("/repo/out/cache/host-survey.json", new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
@@ -3343,6 +3361,89 @@ await assert.rejects(
   /missing or truncated/,
 );
 assert.equal(clearedRoot._files.has(".mtimes.json"), false, "must not commit dangling metadata for missing files");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_dsfforza_zip_uses_zip_stored_and_runtime_check_persisted_spot_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "dist"
+            missing = Path(tmp) / "missing"
+            self.bundle.build_bundle(
+                out_dir,
+                version="v0.5.0",
+                asi=missing / "dsfcars.asi",
+                accel_so=missing / "dsff_accel.so",
+                xma_dir=missing / "xma",
+                web_dir=REPO / "web",
+                require_all=False,
+            )
+            with zipfile.ZipFile(out_dir / "assets" / "dsfforza.zip") as zf:
+                for info in zf.infolist():
+                    self.assertEqual(info.compress_type, zipfile.ZIP_STORED, f"{info.filename} should be ZIP_STORED")
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        rt_url = (REPO / "web" / "runtime-check.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+const store = new Map();
+globalThis.localStorage = {{
+  getItem(k) {{ return store.has(k) ? store.get(k) : null; }},
+  setItem(k, v) {{ store.set(k, String(v)); }},
+  removeItem(k) {{ store.delete(k); }},
+}};
+import {{ checkGameRuntime, clearSha256Cache }} from {json.dumps(rt_url)};
+
+let fullReads = 0;
+function makeBigFile(bytes, lastModified = 1700000000000) {{
+  return {{
+    name: "dngvehicles.sp",
+    size: bytes.byteLength,
+    lastModified,
+    async arrayBuffer() {{
+      fullReads++;
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    }},
+    slice(start, end) {{
+      const sub = bytes.subarray(start, end);
+      return {{
+        async arrayBuffer() {{ return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength); }},
+      }};
+    }},
+  }};
+}}
+
+const big = new Uint8Array(200 * 1024);
+for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) & 0xff;
+const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", big)))
+  .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+const manifest = {{ vanilla: {{ dngvehicles_sha256: digest }}, runtime: {{ asi_loader: {{ names: [] }} }} }};
+const mkSrc = (f) => ({{
+  async exists() {{ return true; }},
+  async pathExists() {{ return false; }},
+  async getFile(p) {{ return p.toLowerCase() === "install/dngvehicles.sp" ? f : null; }},
+}});
+
+// 1. Cold check hashes full file and persists head/tail spot-check + sha256 to localStorage.
+const r1 = await checkGameRuntime(mkSrc(makeBigFile(big)), manifest);
+assert.equal(r1.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(fullReads, 1);
+
+// 2. Simulated reload (fresh File object with same bytes & metadata) hits localStorage via spot-check -> 0 full reads!
+const r2 = await checkGameRuntime(mkSrc(makeBigFile(big)), manifest);
+assert.equal(r2.items.find((i) => i.id === "vanilla_archive").status, "ok");
+assert.equal(fullReads, 1);
+
+// 3. Modified bytes in head with identical (name, size, lastModified) fail spot-check -> re-hashes and warns!
+const mod = big.slice();
+mod[123] ^= 0xff;
+const r3 = await checkGameRuntime(mkSrc(makeBigFile(mod)), manifest);
+assert.equal(r3.items.find((i) => i.id === "vanilla_archive").status, "warn");
+assert.equal(fullReads, 2);
+
+clearSha256Cache();
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

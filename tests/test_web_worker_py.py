@@ -1352,6 +1352,75 @@ class PerformanceAndParityTest(unittest.TestCase):
                 f"{fname} differed between single-worker and parallel backdrop!",
             )
 
+    def test_backdrop_obs_bits_skips_double_dds_decode_and_matches_dds_path(self) -> None:
+        import numpy as np
+
+        from dsfforza.formats import dds as dds_fmt
+
+        w, h = 16, 8
+        pics = []
+        glyph_masks = []
+        for idx in range(4):
+            rgba = np.zeros((h, w, 4), dtype=np.uint8)
+            rgba[..., :3] = 20 + idx * 10
+            rgba[..., 3] = 255
+            rgba[2:6, 3 + idx : 7 + idx, 0] = 220
+            raw_dds = dds_fmt.dds_file(rgba.tobytes(), w, h, mips=1, fourcc=b"DXT5")
+            pics.append((f"car_{idx}", raw_dds, rgba))
+            glyph_masks.append(np.zeros((h, w), dtype=bool))
+        stats = {10 + i: {"Picture1": f'"car_{i}"', "Manufacturer": "1", "Model": str(i)} for i in range(4)}
+        gui_sp = self.game / "Install" / "gui.sp"
+        fonts = self.game / "media" / "Fonts.fchunk"
+        gui_sp.parent.mkdir(parents=True, exist_ok=True)
+        fonts.parent.mkdir(parents=True, exist_ok=True)
+        gui_sp.write_bytes(b"gui-stub")
+        fonts.write_bytes(b"fonts-stub")
+
+        out_c = self.tmp / "bd_obs"
+        vstats = out_c / "lua-src" / "LuaScripts.copy" / "vehiclestats" / "vehiclestats.lua"
+        vstats.parent.mkdir(parents=True, exist_ok=True)
+        vstats.write_text("-- stub\n", encoding="utf-8")
+
+        def fake_fit_obs(_sp, sids, obs_car, _obs_valid):
+            return obs_car.copy(), 1.0 if sids else 0.0
+
+        with (
+            mock.patch.object(gui_assets, "_vanilla_picture_records", return_value=pics),
+            mock.patch.object(gui_assets, "vanilla_stats", return_value=stats),
+            mock.patch.object(
+                gui_assets,
+                "_multi_maker_dxt5_ref",
+                return_value=(np.full((h, w, 3), 25, dtype=np.int16), np.ones((h, w), dtype=bool)),
+            ),
+            mock.patch.object(gui_assets, "_vanilla_glyph_masks", return_value=(glyph_masks, 4, 4)),
+            mock.patch.object(gui_assets, "_fit_backdrop_car_obs", side_effect=fake_fit_obs),
+            mock.patch.object(gui_assets.game_paths, "vanilla", return_value=self.game / "Install" / "dngvehicles.sp"),
+        ):
+            prep = worker_py.backdrop_prepare(self.game, out_c / "cache", include_dds=False)
+            self.assertNotIn("dds_blob", prep)
+            self.assertIn("obs_car_bits", prep)
+            self.assertIn("obs_valid_bits", prep)
+
+            # backdrop_chunk with obs_car_bits/obs_valid_bits must NOT call decode_dds!
+            with mock.patch.object(dds_fmt, "decode_dds", side_effect=AssertionError("must not re-decode DDS")):
+                chunk = worker_py.backdrop_chunk(
+                    self.game,
+                    out_c / "cache",
+                    [0, 1, 2, 3],
+                    prep["sids_list"],
+                    None,
+                    None,
+                    None,
+                    w,
+                    h,
+                    ref_id=prep["ref_id"],
+                    obs_car_bits=prep["obs_car_bits"],
+                    obs_valid_bits=prep["obs_valid_bits"],
+                )
+            self.assertTrue(chunk["ok"])
+            self.assertEqual(chunk["recalls"], [1.0, 1.0, 1.0, 1.0])
+            worker_py.backdrop_abort()
+
 
 if __name__ == "__main__":
     unittest.main()
