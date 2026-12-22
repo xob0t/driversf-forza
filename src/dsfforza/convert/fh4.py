@@ -216,7 +216,31 @@ PANELS = {
 }
 
 
+PART_TYPES = {
+    k.casefold(): k
+    for k in CABIN
+    | {
+        "PrimaryLights",
+        "SecondaryLights",
+        "TireCompound",
+        "Wheels",
+        "Brakes",
+        "BumperF",
+        "BumperR",
+        "ControlArm",
+        "InteriorWindows",
+        "Plate",
+    }
+}
+PART_TYPES.update({"plates": "Plate", "seat": "Seats", "interior": "InteriorLOD"})
+
+
+def part_type(name):
+    return PART_TYPES.get(name.casefold(), name)
+
+
 def section_name(kind, part):
+    kind = part_type(kind)
     if kind in ("Wheels", "TireCompound", "Brakes"):
         return "wheel"
     if part in PANELS:
@@ -305,6 +329,7 @@ def lamp_role(kind, part, name, shader):
 
 
 def role(kind, part, mat):
+    kind = part_type(kind)
     name = mat.name.lower().split("|")[0]
     if kind == "TireCompound":
         return "tire"
@@ -375,35 +400,38 @@ class Sheets:
         self.ns = ns
         self.cells = {}
         self.images = {}
-        self.logo = None
+        self.paths = {}
         self.unresolved = set()
 
     def texture(self, path):
         dds = self.ns["Texture"].from_path(path)
         return Image.open(io.BytesIO(dds.buffer))
 
-    def uv(self, mat, model, start, count):
+    def uv(self, mat, model, start, count, *, samples=None):
         name = mat.name.lower().split("|")[0]
         params = mat.params.parameters
-        if (
-            name == "wheel_emblem"
-            and self.logo is None
-            and OPACITY in params
-            and "badge" in params[OPACITY].path.lower()
-        ):
-            self.logo = self.texture(params[OPACITY].path).convert("L")
         if gauge_art(mat):
             name = "gayge_001"
         if name in ART and ART[name][0] in params:
             key, x, y, w, h = ART[name]
-            if name not in self.images:
+            path = params[key].path.casefold()
+            slot = self.paths.setdefault((name, path), sum(n == name for n, _ in self.paths))
+            if slot:
+                # Spare sheet column beside rivets and symbols for distinct artwork.
+                if slot != 1 or name not in ("leather_embossedch1_001", "int_symbolscustom_001"):
+                    raise ValueError(f"Multiple textures in FH4 sheet slot {name}")
+                x, y = (1536, 1536) if name == "leather_embossedch1_001" else (1536, 1024)
+            if (x, y) not in self.images:
                 src = self.texture(params[key].path)
                 im = src.convert("RGBA")
                 if key == OPACITY:
                     im = Image.new("RGBA", src.size, "white")
                     im.putalpha(src.convert("L"))
-                self.images[name] = im.resize((w, h), Image.Resampling.LANCZOS)
-            return [((x + u * w) / SIZE, (y + (1 - v) * h) / SIZE) for u, v in model.uvs[0][start : start + count]]
+                self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
+            # Keep the bilinear footprint within this image, including both edges.
+            uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
+            pixels = np.clip(uv * (w, h), 0.5, (w - 0.5, h - 0.5))
+            return [((x + u) / SIZE, (y + h - v) / SIZE) for u, v in pixels]
         rgb = swatch(self.ns, mat)
         if rgb is None:
             self.unresolved.add(name)
@@ -415,8 +443,8 @@ class Sheets:
 
     def finish(self):
         self.sheet = Image.new("RGBA", (SIZE, SIZE))
-        for name, im in self.images.items():
-            self.sheet.paste(im, ART[name][1:3])
+        for pos, im in self.images.items():
+            self.sheet.paste(im, pos)
         for rgb, i in self.cells.items():
             x, y = i % 16 * SIZE // 16, (56 + i // 16) * SIZE // 64
             self.sheet.paste((*rgb, 255), (x, y, x + SIZE // 16, y + SIZE // 64))
@@ -437,6 +465,69 @@ def decode(model, mesh, shift=0):
     if not np.isfinite(xyz).all() or not np.isfinite(nrm).all() or indices.min() < 0 or indices.max() >= len(points):
         raise ValueError(mesh.name)
     return xyz, nrm, start, indices.ravel()
+
+
+def tiled_uv(xyz, normals, indices, uv):
+    """Cut each face at whole repeats before putting its UVs in a single atlas cell."""
+    from dsfforza.convert.forza2dsf.calipers import _split_poly
+
+    if np.all((uv >= 0) & (uv <= 1)):
+        return xyz, normals, indices, uv
+    points, directions, faces, coords = [], [], [], []
+    for tri in indices.reshape(-1, 3):
+        src = uv[tri]
+        polys = [list(zip(np.eye(3), src, strict=True))]
+        for axis, values in enumerate(src.T):
+            for line in range(math.floor(values.min()) + 1, math.ceil(values.max())):
+                polys = [piece for poly in polys for piece in _split_poly(poly, axis, line)]
+        for poly in polys:
+            weights, samples = map(np.asarray, zip(*poly, strict=True))
+            base = len(points)
+            points.extend(weights @ xyz[tri])
+            directions.extend(weights @ normals[tri])
+            coords.extend(samples - np.floor(samples.min(axis=0)))
+            for j in range(1, len(poly) - 1):
+                faces.extend((base, base + j, base + j + 1))
+    directions = np.asarray(directions)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    return np.asarray(points), directions, np.asarray(faces), np.asarray(coords)
+
+
+def heater_lines(xyz, normals, indices, v, mask):
+    """Clip a tiled binary row mask into geometry, preserving the source triangle winding."""
+    from dsfforza.convert.forza2dsf.calipers import _split_poly
+
+    if mask.ndim != 2 or not np.all(mask == mask[:, :1]) or not np.isin(mask, (0, 255)).all():
+        raise ValueError("Unsupported heater opacity mask")
+    edges = np.flatnonzero(np.diff(np.r_[False, mask[:, 0] == 255, False]))
+    bands = edges.reshape(-1, 2) / len(mask)
+    points = []
+    directions = []
+    faces = []
+    basis = np.eye(3)
+    for tri in indices.reshape(-1, 3):
+        values = v[tri]
+        low, high = values.min(), values.max()
+        for offset in range(math.floor(low), math.floor(high) + 1):
+            for start, end in bands + offset:
+                if (high <= start and low < start) or low >= end:
+                    continue
+                poly = [(b, np.array([0.0, y])) for b, y in zip(basis, values, strict=True)]
+                if low < start:
+                    poly = _split_poly(poly, 1, start)[-1]
+                if high > end:
+                    poly = _split_poly(poly, 1, end)[0]
+                weights = np.array([b for b, _ in poly])
+                base = len(points)
+                points.extend(weights @ xyz[tri])
+                directions.extend(weights @ normals[tri])
+                for j in range(1, len(poly) - 1):
+                    faces.extend((base, base + j, base + j + 1))
+    if not faces:
+        raise ValueError("Empty heater mask")
+    directions = np.asarray(directions)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    return np.asarray(points), directions, np.asarray(faces)
 
 
 def indicator_faces(xyz, indices):
@@ -464,24 +555,25 @@ def add(sections, name, lod, tech, vertices, indices):
 def models(lib, scene, cars, spec):
     width, aspect, rim = spec.tyre
     for md in stock(scene):
-        if not md.draw_groups & 1 or md.type in ("InteriorWindows", "ControlArm", "Plate"):
+        kind = part_type(md.type)
+        if not md.draw_groups & 1 or kind in ("InteriorWindows", "ControlArm", "Plate"):
             continue
-        if md.type == "Wheels" and md.bone_name != "spindleLF":
+        if kind == "Wheels" and md.bone_name != "spindleLF":
             continue
         model = lib.model(lib.read(md.path))
-        if md.type == "Wheels":
+        if kind == "Wheels":
             model.set_weights(((rim - 10) / 14, (1 - width / 1000) / 0.9), 1)
         elif md.bone_name != "<root>":
             raise ValueError(md.bone_name)
-        yield md.type, model, md.levels_of_detail, -width / 2000 if md.type == "Wheels" else 0
+        yield kind, model, md.levels_of_detail, -width / 2000 if kind == "Wheels" else 0
     # Supplied FH4 standard tyre library. Morph basis in the reference TireCompound reader.
     with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{spec.tyre_model}.zip") as z:
         model = lib.model(z.read(member(z, f"tireL_{spec.tyre_model}.modelbin")))
         model.set_weights(((width * aspect / 100 - 225 + rim * 12.7) / 275, (rim - 10) / 14, 0, 0, 0), width / 1000)
         yield "TireCompound", model, 127, -width / 2000
     lf = next(m for m in scene.part_wheels.models if m.bone_name == "spindleLF")
-    for md in scene.part_brakes.models:
-        if md.bone_name == "spindleLF" and "rotor" in md.path:
+    for md in scene.part_brakes.models if scene.part_brakes is not None else ():
+        if md.bone_name == "spindleLF" and "rotor" in md.path.lower():
             yield (
                 "Brakes",
                 lib.model(lib.read(md.path)),
@@ -583,32 +675,72 @@ def groups(tracks, _body, place, _donor):
     )
 
 
+def needle_arc(first, last, basis):
+    # Rotation in the parent frame is last * conjugate(first). A reflected
+    # frame transforms a rotation axis as an axial vector, det(B) B axis.
+    first = first / np.linalg.norm(first)
+    last = last / np.linalg.norm(last)
+    xyz = first[3] * last[:3] - last[3] * first[:3] + np.cross(first[:3], last[:3])
+    rotation = basis[:3, :3]
+    axis = np.linalg.det(rotation) * rotation @ xyz
+    length = np.linalg.norm(axis)
+    if not np.isfinite(length) or not length:
+        raise ValueError("Invalid dial sweep")
+    sweep = math.degrees(2 * math.acos(float(np.clip(first @ last, -1, 1))))
+    return tuple((axis / length).tolist()), sweep
+
+
 def gauges(z, pivots, cabin, speed_kmh, tach_rpm):
-    # Optional printed endpoints supplied by the caller. Never copy another model?s dial.
+    # Optional printed endpoints supplied by the caller. Never copy another model's dial.
     for family, file, limit in [
         ("speed", "speedometer", speed_kmh / 1.609344 if speed_kmh else None),
         ("tach", "tachometer", tach_rpm),
     ]:
         if limit is None:
             continue
-        _, track, _ = motion(z, file, "bone" + family.title())
+        _, track, basis = motion(z, file, "bone" + family.title())
         first, last = track.orientation.controls[[0, -1]]
-        # Preserve quaternion hemisphere continuity for sweeps beyond 180 degrees.
-        sweep = math.degrees(2 * math.acos(float(first @ last)))
-        if last[2] >= 0:
-            raise ValueError("unexpected needle direction")
-        g = instruments.Gauge(family, pivots[family], (0.0, 0.0, -1.0), sweep, cabin[family + "_min"])
+        axis, sweep = needle_arc(first, last, basis)
+        g = instruments.Gauge(family, pivots[family], axis, sweep, cabin[family + "_min"])
         cal = instruments.calibrate_gauge(g, None, limit)
         cal.source = "FH4 GR2 sweep and printed dial endpoints"
         yield family, (g, cal)
 
 
-def section_for_mesh(kind, part, model, mesh):
+def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
     if kind == "PrimaryLights":
         bone = model.skeleton.bones[mesh.bone_index].name
         if bone in ("boneHeadlightL", "boneHeadlightR"):
-            return "headlight" + bone[-1]
+            name = "headlight" + bone[-1]
+            if articulated:
+                hinge = pivot(model, mesh)
+                if pivots.setdefault(name, hinge) != hinge:
+                    raise ValueError(f"Conflicting {bone} pivots")
+            return name
+        if articulated and section_name(kind, part) in ("headlightL", "headlightR"):
+            return "body"
     return section_name(kind, part)
+
+
+def mesh_data(model, mesh, mat, part, shift, sheets):
+    xyz, nrm, start, indices = decode(model, mesh, shift)
+    opacity = mat.params.parameters.get(OPACITY)
+    if (
+        part == "glassr"
+        and mat.params.shader_name == "ch1_alphablend"
+        and opacity
+        and "defrostlines_" in opacity.path.lower()
+    ):
+        v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)])[:, 1]
+        stripe_mask = np.asarray(sheets.texture(opacity.path))
+        xyz, nrm, indices = heater_lines(xyz, nrm, indices, v, stripe_mask)
+    samples = None
+    if mat.name.lower().split("|")[0] == "rivet_003" and opacity:
+        source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+        xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
+    uv = sheets.uv(mat, model, start, len(xyz), samples=samples)
+    vertices = [carbin.Vertex(tuple(p), u, u, tuple(n)) for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)]
+    return xyz, vertices, indices
 
 
 def read_car(cars, folder, spec):
@@ -623,6 +755,9 @@ def read_car(cars, folder, spec):
         if scene.ordinal != spec.ordinal:
             raise ValueError("FH4 ordinal disagrees with specifications")
         colours = palette(z.read(member(z, "ManufacturerColors.bin")))
+        has_clips = any(
+            n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
+        )
         lib = Library(stack, cars, z, ns, spec.media)
         for kind, model, mask, shift in models(lib, scene, cars, spec):
             for mesh in model.meshes:
@@ -634,7 +769,7 @@ def read_car(cars, folder, spec):
                     continue
                 part = mesh.name.split("_")[0].lower()
                 mat = model.materials[mesh.material_id]
-                name = section_for_mesh(kind, part, model, mesh)
+                name = section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
                 tech = role(kind, part, mat)
                 if not tech or tech.startswith("blur"):
                     continue
@@ -644,12 +779,7 @@ def read_car(cars, folder, spec):
                 ]
                 if not lods:
                     continue
-                xyz, nrm, start, indices = decode(model, mesh, shift)
-                uv = sheets.uv(mat, model, start, len(xyz))
-                vertices = [
-                    carbin.Vertex(tuple(p), u, u, tuple(n))
-                    for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)
-                ]
+                xyz, vertices, indices = mesh_data(model, mesh, mat, part, shift, sheets)
                 if tech.startswith("indicator_") and "|" in mesh.name:
                     for side, used, local in indicator_faces(xyz, indices):
                         subset = [vertices[i] for i in used]
@@ -662,8 +792,6 @@ def read_car(cars, folder, spec):
                     pivots[part] = pivot(model, mesh)
                     add(cabin, part + "_min", 0, tech, vertices, indices)
                     continue
-                if 1 in lods and kind == "PrimaryLights":
-                    pivots[name] = pivot(model, mesh)
                 if 1 in lods and name in (
                     "interior",
                     "steering_wheel",
@@ -674,9 +802,6 @@ def read_car(cars, folder, spec):
                     "headlightR",
                 ):
                     add(cabin, name, 0, tech, vertices, indices)
-        has_clips = any(
-            n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
-        )
         tracks = popups(z, pivots) if has_clips else {}
         dials = dict(gauges(z, pivots, cabin, spec.speed_kmh, spec.tach_rpm))
     missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()

@@ -37,9 +37,12 @@ Stage takes a complete earlier package build and produces a separate
 packages directory and install manifest. For each supplied FH4 media name
 it drops older matches, case-insensitively. All unrelated packages remain.
 It does not assign installed IDs or transfer progress across package keys.
-The manager retains the old keys' reservations. Check the staging manifest
-before using tools/install.ps1 with the current multi-emblem plugin.
-Neither list, build nor stage writes to the game.
+The manager retains the old keys' reservations. On the 721-car installation
+the six new keys took six free IDs, leaving 120. There were 727 reservations
+for 722 active cars. Check available IDs and back up the save before a
+replacement. tools/install.ps1 needs -Force over an existing installation
+and does not back up saves. Use -DryRun first. Preserve -WriteProfile if
+already enabled. Neither list, build nor stage writes to the game.
 
 ## Source evidence (confirmed-static)
 
@@ -50,6 +53,14 @@ Neither list, build nor stage writes to the game.
   (type 2, 70 models). Include both tables, handling brakes and wheels
   separately. Omitting fixed parts yielded a bumper and wheels even though
   the archive passed lint. Reject missing body, wheel, steering and cabin.
+* Match archive names case-insensitively and use the actual ZIP stem for
+  the package key. The stock reader returns inconsistent part spelling.
+  Scanning both source tables plus the wheels found aliases in 381 scenes,
+  including 247 with plate, 91 with Plates and 11 with plates. Filter these
+  consistently. In bmw_m2_16 the active meshes with lowercase bumperf,
+  seats and gauges resolve to 59 bumper meshes and 26 + 3 cabin meshes.
+  Brakes are optional in CarScene. Select the front-left rotor by its path
+  without relying on case.
 * In ManufacturerColors v1.1 the u32s at 32, 36 and 40 are payload offset,
   size and raw size. The first byte counts finishes. Each finish starts with a
   layer count and repeats the group, RGB and length-prefixed path. The file
@@ -67,23 +78,59 @@ Neither list, build nor stage writes to the game.
   4/8/16 of Miata and 1990 RX-7 part 0. Existing disc paths retain their
   original ordering. A missing function is reported, zero lamps fails.
 * Driver view shares the source geometry. Gauge movement requires explicit
-  printed endpoints. The other test cases retain static needles. For
-  pictures the optional wheel mask is the manufacturer badge. Separately,
-  the garage emblem uses Icons/Anthem-Logo-Vert.swatchbin from the game's
+  printed endpoints. The other test cases retain static needles. Take the
+  rotation from the last normalized quaternion times the conjugate of
+  the first in the parent frame. The axis transforms as det(B) B axis
+  under the file's reflected basis. Preserve the signed dot for the long
+  arc and clamp roundoff before acos. A fixed root bezel cannot supply
+  a moving lamp pivot. Check agreement across named bone attachments.
+* Wheel caps are unreliable maker identifiers (Eunos on the Miata, no
+  usable mask on three cars). Use the DSF normalized maker group and its
+  text badge fallback on every package. Use the stock nissan_370z picture
+  header for both DDS files. The separate garage emblem uses
+  Icons/Anthem-Logo-Vert.swatchbin from the game's
   UI textures (696 by 536 in hires, 348 by 268 otherwise). The stock
   DSF card box is 103 by 73. Use the same aspect-preserving fit and
-  DXT5 encoding as the other title emblems. A multi-emblem plugin is needed.
+  DXT5 encoding as the other title emblems. Require hud.multi_emblem in
+  every FH4 package. An older plugin retains just the most common mark.
+  Staging rejects inconsistent FH4 marks.
 * The scene supplies decoded cockpit, colour and panel data to the shared
   converter. The RGBA atlas is scoped by context and source folder. Every
-  writable cache gets a fresh copy. No process-wide method replacements.
+  writable cache gets a fresh copy. Resolved paths identify the source.
+  Scaled variants apply the shared linear-light RGB transform with alpha
+  intact. Keep each source texture in its own slot, reject a second gauge
+  diffuse and limit bilinear samples to the image's texel centres.
+* The rivet_003 opacity mask is a disc. The 2016 MX-5 doorSill label has
+  corners at exactly 0 and 1. Fractional coordinates per vertex would collapse
+  those eight triangles onto one texel. On the 1997 RX-7 gaugePod label two
+  triangles span U -1.987 to 2.039 and V -1.018 to 2.988. Cut repeated UVs
+  at integer boundaries, interpolate position and normal barycentrically,
+  then translate each piece by its whole tile offset. The unit test checks
+  area and UV gradient across a four-repeat triangle.
+* On the Miata and 1990 RX-7 the rear glass ch1_alphablend layer references
+  defrostlines_001_opac. Its 64 by 32 mask has two opaque rows, 12 and 13.
+  A solid swatch filled the window with an orange band. Clip to the opaque
+  intervals of each tile in texture V, preserving the winding. The before
+  and after renders are in out/defrost.jpg. The source mask is binary.
+  Filtering at a distance still differs from sampling the original texture.
+
+## Panel draws (confirmed-runtime)
+
+With all clean exterior paint merged, the Miata's single 65,921-triangle
+draw was missing in vm1-20261222-045137, despite a complete garage render.
+Preserving the damage plan's existing paint panel boundaries raised the
+exterior submodel count from 16 to 28. All body panels appeared in the
+same view in vm1-20261222-045955 and vm1-20261222-050716. This establishes
+the effect of the split without assuming a particular engine count limit.
+Apply it to scene-based PAINT_LOD1 draws only. The cost is additional draws.
 
 ## Verification
 
 | Archive | Paints | Generated lamps | Close triangles with wheels |
 | --- | ---: | ---: | ---: |
-| MAZ_RX7_97 | 5 | 19 | 165238 |
-| MAZ_Miata_94 | 4 | 9 | 190635 |
-| MAZ_RX7_90 | 6 | 11 | 178415 |
+| MAZ_RX7_97 | 5 | 19 | 165302 |
+| MAZ_Miata_94 | 4 | 9 | 191237 |
+| MAZ_RX7_90 | 6 | 7 | 179398 |
 | MAZ_MX5_16 | 5 | 8 | 201555 |
 | HON_CivicR_04 | 3 | 10 | 179798 |
 | SUB_Impreza22b_98 | 1 | 7 | 180793 |
@@ -91,14 +138,26 @@ Neither list, build nor stage writes to the game.
 All six passed archive lint and package validation. DSF host 278 supplies
 sound and handling for this experiment (#924). Lamp functions are partial
 (#926), with missing indicators on the 1990 RX-7, MX-5 and Impreza. The
-material fallback report lists 17 to 30 unresolved swatch names per car.
+material fallback report lists 17 to 28 unresolved swatch names per car.
 The wheel finish, masks and trim need more work (#919). No evidence yet
 for full-roster compatibility.
 
-The Miata in vm1-20261222-043201 drove to 67.8 mph using the earlier
-eight-lamp build. The final build also maps the centre brake light.
-The five conventional FH1/FM4 builds in out/controls before and after
+The run folders are out/tilerx, out/finalmi, out/finalfc, out/tilend,
+out/finalho and out/finalsub in table order. The triangle counts come
+from car_render.load_scene on the resulting close exterior with wheels.
+In the 1990 RX-7 the plate filter removes the source plate overlay. The
+seven remaining generated lights include the centre brake and left/right
+head, tail and reverse functions.
+
+The mixed install passed car_manager verify. Of 722 enabled entries, 545
+were FM4, 171 FH1 and six FH4. Five older entries were replaced and the
+MX-5 was new. All 716 unaffected IDs stayed the same. In this install
+glyphs.txt selected the third slot for the FH4 DDS and packages_hud.lua
+selected that slot for IDs 874 through 879. The slot is assigned at install
+time. The live garage was not opened on the host.
+
+The five conventional FH1/FM4 builds in out/controls and out/review-controls
 used identical port_batch selections and --gui --packages --jobs 2.
-render_compare diff in out/rc/controls reported five unchanged and zero
+render_compare diff in out/rc/review reported five unchanged and zero
 drawn differently (MAZ_RX7_97, MAZ_Miata_94, MAZ_RX7_90, NIS_370Z_10
 and MAZ_RX7SpiritR_02).

@@ -1069,7 +1069,7 @@ _SCENE_ATLAS = ContextVar("scene_atlas", default=None)
 def scene_atlas(folder: Path, width: int, height: int, rgba: bytes):
     if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
         raise ValueError("Invalid scene atlas")
-    token = _SCENE_ATLAS.set((folder, (width, height, rgba)))
+    token = _SCENE_ATLAS.set((folder.resolve(), (width, height, rgba)))
     try:
         yield
     finally:
@@ -1078,7 +1078,7 @@ def scene_atlas(folder: Path, width: int, height: int, rgba: bytes):
 
 def decoded_atlas(folder: Path):
     current = _SCENE_ATLAS.get()
-    return current[1] if current is not None and current[0] == folder else None
+    return current[1] if current is not None and current[0] == folder.resolve() else None
 
 
 class AtlasCache:
@@ -1095,7 +1095,9 @@ class AtlasCache:
 
     def get(self, family: str) -> tuple[int, int, bytearray | bytes]:
         if family not in self._cache:
-            if (atlas := decoded_atlas(self.car_dir)) is not None:
+            if (atlas := decoded_atlas(self.car_dir)) is not None and (
+                family == LIGHTS_RAW or base_family(family) == family
+            ):
                 width, height, rgba = atlas
                 self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
             elif family == LIGHTS_RAW:
