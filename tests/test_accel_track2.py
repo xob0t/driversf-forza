@@ -170,8 +170,8 @@ def test_gr2_bound_deltas_parity() -> None:
     is_const = np.array([1, 0, 0], dtype=np.uint8)
     const_mats = np.tile(np.eye(4, dtype=np.float64), (3, 1, 1))
     const_mats[0, :3, 3] = [0.1, 0.2, 0.3]
-    knot_offs = np.array([0, 0, 0, 0, 0, 0, 2, 4, 4, 6, 8, 8], dtype=np.int32)
-    ctrl_offs = np.array([0, 0, 0, 0, 0, 0, 6, 14, 14, 20, 28, 28], dtype=np.int32)
+    knot_offs = np.array([0, 0, 0, 0, 2, 4, 4, 6, 8, 8], dtype=np.int32)
+    ctrl_offs = np.array([0, 0, 0, 0, 6, 14, 14, 20, 28, 28], dtype=np.int32)
     knots = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float64)
     controls = np.array(
         [
@@ -501,3 +501,352 @@ def test_damage_assign_map_and_host_lru_isolation() -> None:
     assert s1.__dict__["_tri_index_cache"] is s2.__dict__["_tri_index_cache"]
     dmg_cache.clear_cache()
     assert len(dmg_cache._MEM_CACHE) == 0
+
+
+def test_wave2_exposed_zone_map_parity() -> None:
+    _require_accel()
+    rng = np.random.default_rng(808)
+    tris = rng.uniform(-1.5, 1.5, size=(120, 3, 3))
+    # Include an exact zero-plane triangle and degenerate triangle.
+    tris[0] = [[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 0.2]]
+    tris[1] = [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]
+    for axis, sign, which in ((1, -1.0, "inner"), (2, -1.0, "outer"), (2, 1.0, "outer")):
+        across = [a for a in range(3) if a != axis]
+        fast = _accel.exposed_zone_map(
+            tris,
+            across[0],
+            across[1],
+            axis,
+            sign,
+            is_inner=(which == "inner"),
+            bay_cell=dmg_exposed.BAY_CELL,
+            sample_step=dmg_exposed.BAY_CELL / 2.0,
+        )
+        assert fast is not None
+        codes_a, kx_a, ky_a, d0_a = fast
+        acc_dict = dict(zip(zip(kx_a.tolist(), ky_a.tolist(), strict=True), d0_a.tolist(), strict=True))
+        pts, _ = dmg_exposed._samples_of(tris, dmg_exposed.BAY_CELL / 2.0)
+        ref_dict = dmg_exposed._zone_map_from_points(pts, across, axis, sign, which)
+        assert acc_dict.keys() == ref_dict.keys()
+        for k in ref_dict:
+            assert acc_dict[k] == ref_dict[k]
+        assert np.array_equal(codes_a, np.sort(codes_a))
+
+
+def test_wave2_geom_remap_parity() -> None:
+    _require_accel()
+    rng = np.random.default_rng(909)
+    n_pool = 300
+    flat_i = rng.integers(0, n_pool, size=600, dtype=np.int32)
+    tri_gid = rng.integers(0, 3, size=200, dtype=np.int32)
+    for use_gid, use_ck in ((False, False), (True, False), (False, True), (True, True)):
+        ck = rng.integers(0, 5, size=600, dtype=np.int64) if use_ck else None
+        res = _accel.remap_sub_local(flat_i, n_pool, 10, -1, tri_gid=tri_gid if use_gid else None, corner_key=ck)
+        assert res is not None and res != -3
+        out_idx, new_i, first_pos, new_gid = res
+        seen: dict = {}
+        ref_idx, ref_ni, ref_fp, ref_gid = [], [], [], []
+        for p, vi in enumerate(flat_i.tolist()):
+            g = int(tri_gid[p // 3]) if use_gid else 0
+            k = (vi, g, int(ck[p]) if use_ck else 0)
+            m = seen.get(k)
+            if m is None:
+                m = 10 + len(ref_ni)
+                seen[k] = m
+                ref_ni.append(vi)
+                ref_fp.append(p)
+                ref_gid.append(g)
+            ref_idx.append(m)
+        assert np.array_equal(out_idx, np.asarray(ref_idx, dtype=np.int32))
+        assert np.array_equal(new_i, np.asarray(ref_ni, dtype=np.int32))
+        assert np.array_equal(first_pos, np.asarray(ref_fp, dtype=np.int32))
+        if use_gid:
+            assert np.array_equal(new_gid, np.asarray(ref_gid, dtype=np.int32))
+    remaps = [np.full(n_pool, -1, dtype=np.int32) for _ in range(3)]
+    mres = _accel.remap_sub_multi(remaps, n_pool, flat_i, tri_gid, 5, -1)
+    assert mres is not None and mres != -3
+    snap = [r.copy() for r in remaps]
+    ov = _accel.remap_sub_multi(remaps, n_pool, np.arange(90, dtype=np.int32), np.zeros(30, dtype=np.int32), 100, 102)
+    assert ov == -3
+    for a, b in zip(remaps, snap, strict=True):
+        assert np.array_equal(a, b)
+
+
+def test_wave2_geom_encode_and_tyre_uvs_parity() -> None:
+    _require_accel()
+    from dsfforza.convert.forza2dsf import wheels as conv_wheels
+
+    rng = np.random.default_rng(910)
+    n_pool = 300
+    p_pos = rng.uniform(-1.5, 1.5, size=(n_pool, 3))
+    p_nrm = rng.normal(size=(n_pool, 3))
+    p_nrm /= np.linalg.norm(p_nrm, axis=1, keepdims=True)
+    p_uv0 = rng.uniform(0.0, 1.0, size=(n_pool, 2))
+    p_uv1 = rng.uniform(0.0, 1.0, size=(n_pool, 2))
+    p_ao = rng.integers(0, 256, size=n_pool, dtype=np.uint8)
+    baked_sky = rng.uniform(0.1, 0.9, size=n_pool)
+    new_i = np.arange(0, 80, dtype=np.int32)
+    first_pos = np.arange(80, dtype=np.int32)
+    uv_corners = rng.uniform(0.0, 1.0, size=(80, 2))
+    s9_tbl = b"\x00\x00\x00\x01\x02\x03\x04\x05"
+    s9_idx = (np.arange(80, dtype=np.int32) & 1).astype(np.int32)
+    s9_list = [b"\x00\x00\x00\x01" if i == 0 else b"\x02\x03\x04\x05" for i in s9_idx.tolist()]
+    for stride in (32, 28, 20):
+        for wheel_mode in (False, True):
+            wfit = (1.05, 0.95, 0.1, -0.05, 0.02) if wheel_mode else (1.0, 1.0)
+            raw_c = _accel.encode_sub_vertices(
+                stride,
+                p_pos,
+                p_nrm,
+                p_uv0,
+                p_uv1,
+                p_ao,
+                baked_sky if wheel_mode else None,
+                new_i,
+                first_pos,
+                wheel_mode=wheel_mode,
+                dy=0.15,
+                dz=-0.2,
+                wheel_fit=wfit,
+                uv0_mode=2,
+                uv0_corners=uv_corners,
+                uv1_from_uv0_mode=1,
+                s9_table_bytes=s9_tbl,
+                s9_idx=s9_idx,
+            )
+            assert raw_c is not None
+            if wheel_mode:
+                sx, sr, cx, cy, cz = wfit
+                pos_ref = np.column_stack(
+                    (-(p_pos[new_i, 0] - cx) * sx, (p_pos[new_i, 1] - cy) * sr, -(p_pos[new_i, 2] - cz) * sr)
+                )
+                nrm_ref = np.column_stack((-p_nrm[new_i, 0] / sx, p_nrm[new_i, 1] / sr, -p_nrm[new_i, 2] / sr))
+                sky_ref = baked_sky[new_i]
+            else:
+                pos_ref = np.column_stack((-p_pos[new_i, 0], p_pos[new_i, 1] + 0.15, -p_pos[new_i, 2] - 0.2))
+                nrm_ref = np.column_stack((-p_nrm[new_i, 0], p_nrm[new_i, 1], -p_nrm[new_i, 2]))
+                ln = np.linalg.norm(nrm_ref, axis=1)
+                ao = np.minimum(1.0, p_ao[new_i].astype(np.float64) / 255.0)
+                sky_ref = ao * (0.15 + 0.85 * ((1.0 + nrm_ref[:, 1] / np.where(ln == 0.0, 1.0, ln)) / 2.0))
+            with _no_accel():
+                raw_ref = f2d_geom.encode_vertices_batch(
+                    stride,
+                    pos_ref.tolist(),
+                    uv_corners.tolist(),
+                    uv_corners.tolist(),
+                    nrm_ref.tolist(),
+                    s9_list,
+                    sky_ref.tolist(),
+                )
+            assert raw_c == raw_ref
+    tm = conv_wheels.TyreMap(
+        r_in=0.22,
+        r_out=0.33,
+        x_min=-0.12,
+        x_max=0.12,
+        tread_edges=np.linspace(-0.12, 0.12, 6),
+        side_edges=np.linspace(0.22, 0.33, 5),
+    )
+    t_pts = rng.uniform(-0.35, 0.35, size=(60, 3, 3))
+    t_res = _accel.tyre_uvs(
+        t_pts,
+        tm.r_in,
+        tm.r_out,
+        tm.x_min,
+        tm.x_max,
+        tm.tread_edges,
+        tm.side_edges,
+        f2d_geom.TYRE_TREAD_UV,
+        f2d_geom.TYRE_RING_UV,
+    )
+    assert t_res is not None
+    t_uv_c, t_qk_c = t_res
+    for ti in range(len(t_pts)):
+        ref_uvs = [(round(u, 5), round(w, 5)) for u, w in tm.uvs(t_pts[ti].tolist())]
+        for c_i in range(3):
+            got = (float(t_uv_c[ti * 3 + c_i, 0]), float(t_uv_c[ti * 3 + c_i, 1]))
+            assert got == ref_uvs[c_i]
+            assert int(t_qk_c[ti * 3 + c_i]) == (int(round(got[0] * 1e5)) << 32) | (
+                int(round(got[1] * 1e5)) & 0xFFFFFFFF
+            )
+
+
+def test_wave2_damage_uv1_and_disp_parity() -> None:
+    _require_accel()
+    rng = np.random.default_rng(1010)
+    for n_tris in (40, 220):
+        half = n_tris // 2
+        v_left = rng.uniform(0.05, 0.9, size=(half, 3, 3))
+        v_right = v_left.copy()
+        v_right[:, :, 0] = -v_right[:, :, 0]
+        verts = np.concatenate((v_left, v_right), axis=0)
+        uvs = rng.uniform(0.0, 1.0, size=(n_tris, 3, 2))
+        tris = []
+        for i in range(n_tris):
+            a, b, c = verts[i]
+            cr = np.cross(b - a, c - a)
+            ln = float(np.linalg.norm(cr)) or 1.0
+            tris.append(
+                (
+                    tuple(tuple(p) for p in verts[i].tolist()),
+                    tuple(tuple(u) for u in uvs[i].tolist()),
+                    (0, 0),
+                    b"\x02" * 8,
+                    False,
+                    tuple((cr / ln).tolist()),
+                )
+            )
+        box = dmg_core.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+        u_acc = dmg_uv.Uv1Field(tris, box)
+        u_ref = dmg_uv.Uv1Field(tris, box)
+        gkey = u_acc.resolve_group((0, 0), b"\x02" * 8, local=False)
+        assert gkey is not None
+        q_pts = rng.uniform(-1.0, 1.0, size=(80, 3))
+        q_pts[:20, 0] = 0.0
+        nrms = rng.normal(size=(80, 3))
+        nrms /= np.linalg.norm(nrms, axis=1, keepdims=True)
+        has = np.ones(80, dtype=bool)
+        has[::9] = False
+        uv_a, ch_a, val_a = u_acc.lookup_group_arrays(gkey, q_pts, nrms, has, (0, 0), b"\x02" * 8, local=False)
+        with _no_accel():
+            uv_r, ch_r, val_r = u_ref.lookup_group_arrays(gkey, q_pts, nrms, has, (0, 0), b"\x02" * 8, local=False)
+        assert np.array_equal(val_a, val_r)
+        assert np.array_equal(ch_a, ch_r)
+        assert np.array_equal(uv_a[val_a], uv_r[val_r])
+
+    n_h = 260
+    h_pts = [tuple(r) for r in rng.uniform(-1.0, 1.0, size=(n_h, 3)).tolist()]
+    h_disp = [tuple(r) for r in rng.uniform(-0.2, 0.2, size=(n_h, 3)).tolist()]
+    h_box = dmg_core.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+    field = dmg_host.HostField(h_pts, h_disp, [(0, 0)] * n_h, h_box)
+    field.by_pair[(0, 0)] = dmg_core.Grid(h_pts, list(range(n_h)))
+    dp = object.__new__(dmg_plan.DamagePlan)
+    dp.forza_box = dmg_core.Box((-0.9, -0.8, -1.1), (0.9, 0.8, 1.1))
+    dp.opts = dmg_cache.DamageOptions()
+    dp.panels = {}
+    q_pos = rng.uniform(-0.85, 0.85, size=(60, 3))
+    raw_q = np.clip(np.rint(q_pos * dmg_core.POSITION_UNITS), -32768, 32767).astype(np.int64)
+    rcodes = dmg_plan._pack_raw_codes(raw_q)
+    d_acc = dp._disp_array(field, (0, 0), q_pos, rcodes)
+    with _no_accel():
+        d_ref = dp._disp_array(field, (0, 0), q_pos, rcodes)
+    np.testing.assert_allclose(d_acc, d_ref, rtol=0.0, atol=1e-14)
+
+
+def test_wave2_damage_pin_and_seam_parity() -> None:
+    _require_accel()
+    rng = np.random.default_rng(1011)
+    seam_pts = rng.uniform(-1.0, 1.0, size=(150, 3))
+    q_pin = np.vstack(
+        [seam_pts[:10], seam_pts[:10] + [dmg_core.SEAM_REACH, 0.0, 0.0], rng.uniform(-1.2, 1.2, size=(120, 3))]
+    )
+    ph = _accel.pin_grid_create(seam_pts, dmg_core.SEAM_REACH)
+    assert ph is not None
+    dp = object.__new__(dmg_plan.DamagePlan)
+    dp._pin_near = {(0, 0): (seam_pts, None, ph)}
+    dp._pin_cache = {}
+    pw_acc = dp._pin_weights_batch((0, 0), q_pin)
+    with _no_accel():
+        pw_ref = dp._pin_weights_batch((0, 0), q_pin)
+    assert pw_acc is not None and pw_ref is not None
+    assert np.array_equal(pw_acc, pw_ref)
+    ph.close()
+
+    coords = rng.integers(-500, 500, size=(200, 3), dtype=np.int64)
+    coords[100:] = coords[:100] + rng.integers(-12, 13, size=(100, 3), dtype=np.int64)
+    codes = np.unique(dmg_plan._pack_raw_codes(coords))
+    pmasks = rng.integers(1, 8, size=len(codes), dtype=np.int64)
+    near_u = dmg_core.SEAM_NEAR * dmg_core.POSITION_UNITS
+    p_acc = dmg_plan._group_seam_cells_packed(codes, pmasks, near_u)
+    with _no_accel():
+        p_ref = dmg_plan._group_seam_cells_packed(codes, pmasks, near_u)
+
+    def _canon(pmap: dict[int, int], n: int) -> list[int]:
+        out = []
+        for i in range(n):
+            r = i
+            while pmap.get(r, r) != r:
+                r = pmap[r]
+            out.append(r)
+        return out
+
+    assert _canon(p_acc, len(codes)) == _canon(p_ref, len(codes))
+
+
+def test_wave2_damage_expose_parts_and_plates_parity() -> None:
+    _require_accel()
+    from types import SimpleNamespace
+
+    from dsfforza.convert import plates as conv_plates
+    from dsfforza.convert.damage import parts as dmg_parts
+
+    rng = np.random.default_rng(1012)
+    stride = 32
+    nv = len(dmg_exposed.EXPOSED_MAP) + 10
+    base_buf = bytearray(nv * stride)
+    tags = list(dmg_exposed.EXPOSED_MAP)
+    for vi in range(nv):
+        o = vi * stride
+        struct.pack_into(
+            "<3h",
+            base_buf,
+            o,
+            int(rng.integers(-2000, 2000)),
+            int(rng.integers(-1000, 2000)),
+            int(rng.integers(-4000, 4000)),
+        )
+        struct.pack_into(
+            "<2e", base_buf, o + 8, *(dmg_exposed.EXPOSED_SENTINEL[tags[vi]] if vi < len(tags) else (0.5, 0.5))
+        )
+        base_buf[o + 24] = int(rng.integers(0, 256))
+        base_buf[o + 25] = int(rng.integers(0, 256))
+    dp_exp = object.__new__(dmg_plan.DamagePlan)
+    dp_exp.panels = {}
+    dp_exp.exposed_boxes = {
+        "bay": dmg_core.Box((-0.8, 0.1, 0.5), (0.8, 1.0, 2.0)),
+        "boot": dmg_core.Box((-0.7, 0.2, -2.0), (0.7, 0.9, -0.8)),
+        "rear": dmg_core.Box((-0.9, 0.1, -2.2), (0.9, 0.7, -1.6)),
+        "front": dmg_core.Box((-0.9, 0.1, 1.6), (0.9, 0.7, 2.2)),
+        "hood": dmg_core.Box((-0.8, 0.6, 0.4), (0.8, 1.1, 2.1)),
+        "trunk": dmg_core.Box((-0.7, 0.6, -2.1), (0.7, 1.1, -0.7)),
+    }
+    sub_obj = SimpleNamespace(stride=stride, first_index=0, index_count=0, base_vertex=0)
+    b_acc = SimpleNamespace(buffers={stride: bytearray(base_buf)}, indices=[])
+    b_ref = SimpleNamespace(buffers={stride: bytearray(base_buf)}, indices=[])
+    dp_exp.report = {}
+    dp_exp._expose(b_acc, sub_obj, (0, 0), verts=np.arange(nv, dtype=np.int64))
+    rep_acc = dict(dp_exp.report)
+    dp_exp.report = {}
+    with _no_accel():
+        dp_exp._expose(b_ref, sub_obj, (0, 0), verts=np.arange(nv, dtype=np.int64))
+    assert b_acc.buffers[stride] == b_ref.buffers[stride]
+    assert rep_acc == dp_exp.report
+
+    tri_vids = rng.integers(0, 120, size=(300, 3), dtype=np.int32)
+    c_acc = dmg_parts.part_components_arrays(tri_vids, 120)
+    with _no_accel():
+        c_ref = dmg_parts.part_components_arrays(tri_vids, 120)
+    assert c_acc == c_ref
+
+    d_p, y_p, s_p = rng.uniform(0.5, 1.2, size=180), rng.uniform(-0.1, 0.1, size=180), rng.uniform(0.0, 0.18, size=180)
+    fast_pr = _accel.plates_rest(
+        d_p, y_p, s_p, conv_plates._REST_T_VALS, conv_plates._REST_ABS_T, conv_plates._REST_B_VALS, conv_plates.OPENING
+    )
+    assert fast_pr is not None
+    ti_a, bi_a, lo_a, gaps_a = fast_pr
+    base = d_p[None, :] - conv_plates._REST_T_VALS[:, None] * y_p[None, :]
+    bs = conv_plates._REST_B_VALS[:, None] * s_p[None, :]
+    best_sc, best_pair = np.inf, (0, 0)
+    for bi in range(len(conv_plates._REST_B_VALS)):
+        rel = base - bs[bi : bi + 1]
+        lo_b = rel.min(axis=1)
+        sc = np.minimum(rel - lo_b[:, None], conv_plates.OPENING).mean(axis=1) + 1e-4 * (
+            conv_plates._REST_ABS_T + conv_plates._REST_B_VALS[bi]
+        )
+        ti = int(np.argmin(sc))
+        if float(sc[ti]) < best_sc:
+            best_sc, best_pair = float(sc[ti]), (ti, bi)
+    assert (ti_a, bi_a) == best_pair
+    rel_r = base[best_pair[0]] - bs[best_pair[1]]
+    assert lo_a == float(rel_r.min())
+    assert np.array_equal(gaps_a, np.minimum(rel_r - lo_a, conv_plates.OPENING))

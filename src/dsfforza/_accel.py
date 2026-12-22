@@ -9,6 +9,7 @@ If the library is missing, wrong architecture, ABI-mismatched, or disabled via
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -23,7 +24,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 16
+ABI_VERSION = 17
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -6782,3 +6783,890 @@ def glass_donor_pieces(tris: np.ndarray, a_axis, b_axis, step: float) -> list[tu
     finally:
         if stats_p.value:
             lib.dsff_accel_free(stats_p.value)
+
+
+# --- WAVE2 TRACK 2 ---
+
+_SIGNATURES.update(
+    {
+        "dsff_exposed_zone_map": (
+            [
+                _C_DBL_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_DBL,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+            ],
+            _C_I64,
+        ),
+        "dsff_remap_sub_local": (
+            [
+                _C_VOID_P,
+                _C_I64,
+                _C_I64,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I32,
+                _C_I32,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+            ],
+            _C_I64,
+        ),
+        "dsff_remap_sub_multi": (
+            [
+                ctypes.POINTER(_C_VOID_P),
+                _C_I32,
+                _C_I64,
+                _C_I32_P,
+                _C_I32_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_I32_P,
+                _C_I32_P,
+                _C_I32_P,
+                _C_I32_P,
+            ],
+            _C_I64,
+        ),
+        "dsff_encode_sub_vertices": (
+            [
+                _C_I32,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I64,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I64,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_VOID_P,
+                _C_I64,
+                _C_I32,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I32,
+                _C_VOID_P,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_VOID_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_tyre_uvs": (
+            [
+                _C_DBL_P,
+                _C_I64,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL_P,
+                _C_I32,
+                _C_DBL_P,
+                _C_I32,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_I64_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_uv1_lookup_direct": (
+            [
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I64,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I64,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I64,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_damage_disp_handle": (
+            [
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I64,
+                _C_VOID_P,
+                _C_I64,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_I32,
+                _C_VOID_P,
+                _C_VOID_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_pin_grid_create": ([_C_VOID_P, _C_I64, _C_DBL], _C_VOID_P),
+        "dsff_pin_grid_query": ([_C_VOID_P, _C_VOID_P, _C_I64, _C_VOID_P], _C_I32),
+        "dsff_pin_grid_destroy": ([_C_VOID_P], None),
+        "dsff_seam_group_packed": ([_C_VOID_P, _C_VOID_P, _C_I64, _C_DBL, _C_VOID_P], _C_I32),
+        "dsff_damage_expose": (
+            [
+                _C_VOID_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_VOID_P,
+                _C_I64,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I32,
+                _C_VOID_P,
+                _C_DBL,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_VOID_P,
+                _C_I32,
+                _C_DBL,
+                _C_VOID_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_part_components": ([_C_VOID_P, _C_I64, _C_I64, _C_VOID_P], _C_I32),
+    }
+)
+
+
+def exposed_zone_map(
+    tris: np.ndarray,
+    across0: int,
+    across1: int,
+    axis: int,
+    sign: float,
+    *,
+    is_inner: bool,
+    bay_cell: float,
+    sample_step: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Exact C++ zone map sampling + accumulation matching `exposed.zone_maps`."""
+    lib = load()
+    if lib is None:
+        return None
+    t_c = np.ascontiguousarray(tris, dtype=np.float64)
+    if t_c.ndim != 3 or t_c.shape[1:] != (3, 3):
+        return None
+    n_tris = int(t_c.shape[0])
+    p_codes = _C_VOID_P()
+    p_kx = _C_VOID_P()
+    p_ky = _C_VOID_P()
+    p_d0 = _C_VOID_P()
+    cnt = lib.dsff_exposed_zone_map(
+        t_c.ctypes.data_as(_C_DBL_P) if n_tris else ctypes.cast(0, _C_DBL_P),
+        n_tris,
+        int(across0),
+        int(across1),
+        int(axis),
+        float(sign),
+        1 if is_inner else 0,
+        float(bay_cell),
+        float(sample_step),
+        ctypes.byref(p_codes),
+        ctypes.byref(p_kx),
+        ctypes.byref(p_ky),
+        ctypes.byref(p_d0),
+    )
+    try:
+        if cnt < 0:
+            return None
+        if cnt == 0:
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float64),
+            )
+        return (
+            _take_array(p_codes.value or 0, int(cnt), np.int64),
+            _take_array(p_kx.value or 0, int(cnt), np.int64),
+            _take_array(p_ky.value or 0, int(cnt), np.int64),
+            _take_array(p_d0.value or 0, int(cnt), np.float64),
+        )
+    finally:
+        for p in (p_codes, p_kx, p_ky, p_d0):
+            if p.value:
+                lib.dsff_accel_free(p.value)
+
+
+def remap_sub_local(
+    flat_i: np.ndarray,
+    n_pool: int,
+    cur_verts: int,
+    max_verts: int,
+    *,
+    tri_gid: np.ndarray | None = None,
+    corner_key: np.ndarray | None = None,
+):
+    """O(n_flat) single-use first-occurrence remapper without allocating an n_pool array.
+    Returns (out_idx, new_i, first_pos, new_gid_or_None), -3 on merge overflow, or None."""
+    lib = load()
+    if lib is None:
+        return None
+    fi = (
+        flat_i
+        if (flat_i.dtype == np.int32 and flat_i.flags.c_contiguous)
+        else np.ascontiguousarray(flat_i, dtype=np.int32)
+    )
+    n_flat = int(fi.size)
+    if n_flat == 0:
+        e = np.empty(0, dtype=np.int32)
+        return e, e, e, (e if tri_gid is not None else None)
+    tg_c = (
+        None
+        if tri_gid is None
+        else (
+            tri_gid
+            if (tri_gid.dtype == np.int32 and tri_gid.flags.c_contiguous)
+            else np.ascontiguousarray(tri_gid, dtype=np.int32)
+        )
+    )
+    ck_c = (
+        None
+        if corner_key is None
+        else (
+            corner_key
+            if (corner_key.dtype == np.int64 and corner_key.flags.c_contiguous)
+            else np.ascontiguousarray(corner_key, dtype=np.int64)
+        )
+    )
+    out_idx = np.empty(n_flat, dtype=np.int32)
+    out_new_i = np.empty(n_flat, dtype=np.int32)
+    out_first = np.empty(n_flat, dtype=np.int32)
+    out_gid = np.empty(n_flat, dtype=np.int32) if tg_c is not None else None
+    n_new = lib.dsff_remap_sub_local(
+        fi.ctypes.data,
+        n_flat,
+        int(n_pool),
+        tg_c.ctypes.data if tg_c is not None else 0,
+        ck_c.ctypes.data if ck_c is not None else 0,
+        int(cur_verts),
+        int(max_verts),
+        out_idx.ctypes.data,
+        out_new_i.ctypes.data,
+        out_first.ctypes.data,
+        out_gid.ctypes.data if out_gid is not None else 0,
+    )
+    if n_new == -3:
+        return -3
+    if n_new < 0:
+        return None
+    k = int(n_new)
+    return out_idx, out_new_i[:k], out_first[:k], (out_gid[:k] if out_gid is not None else None)
+
+
+def remap_sub_multi(
+    gid_remaps: list[np.ndarray],
+    n_pool: int,
+    flat_i: np.ndarray,
+    tri_gid: np.ndarray,
+    cur_verts: int,
+    max_verts: int,
+):
+    """Single-pass multi-gid remapper updating per-gid int32 remap arrays in place.
+    Returns (out_idx, new_i, first_pos, new_gid), -3 on merge overflow, or None."""
+    lib = load()
+    if lib is None or not gid_remaps:
+        return None
+    fi = np.ascontiguousarray(flat_i, dtype=np.int32).ravel()
+    tg = np.ascontiguousarray(tri_gid, dtype=np.int32).ravel()
+    n_flat = int(fi.size)
+    if n_flat == 0:
+        e = np.empty(0, dtype=np.int32)
+        return e, e, e, e
+    n_gids = len(gid_remaps)
+    ptrs = (_C_VOID_P * n_gids)(*(r.ctypes.data for r in gid_remaps))
+    out_idx = np.empty(n_flat, dtype=np.int32)
+    out_new_i = np.empty(n_flat, dtype=np.int32)
+    out_first = np.empty(n_flat, dtype=np.int32)
+    out_gid = np.empty(n_flat, dtype=np.int32)
+    n_new = lib.dsff_remap_sub_multi(
+        ptrs,
+        n_gids,
+        int(n_pool),
+        fi.ctypes.data_as(_C_I32_P),
+        tg.ctypes.data_as(_C_I32_P),
+        n_flat,
+        int(cur_verts),
+        int(max_verts),
+        out_idx.ctypes.data_as(_C_I32_P),
+        out_new_i.ctypes.data_as(_C_I32_P),
+        out_first.ctypes.data_as(_C_I32_P),
+        out_gid.ctypes.data_as(_C_I32_P),
+    )
+    if n_new == -3:
+        return -3
+    if n_new < 0:
+        return None
+    k = int(n_new)
+    return out_idx, out_new_i[:k], out_first[:k], out_gid[:k]
+
+
+def encode_sub_vertices(
+    stride: int,
+    p_pos: np.ndarray,
+    p_nrm: np.ndarray,
+    p_uv0: np.ndarray,
+    p_uv1: np.ndarray,
+    p_ao: np.ndarray | None,
+    baked_sky: np.ndarray | None,
+    new_i: np.ndarray,
+    first_pos: np.ndarray | None,
+    *,
+    wheel_mode: bool = False,
+    dy: float = 0.0,
+    dz: float = 0.0,
+    wheel_fit: tuple = (1.0, 1.0),
+    uv0_mode: int = 0,
+    uv_xform: tuple[float, float, float, float] = (0.0, 1.0, 0.0, 1.0),
+    const_uv: tuple[float, float] = (0.0, 0.0),
+    uv0_corners: np.ndarray | None = None,
+    uv1_from_uv0_mode: int = 0,
+    uv1_from_uv0_mask: np.ndarray | None = None,
+    s9_table_bytes: bytes = b"\x00\x00\x00\x00",
+    s9_idx: np.ndarray | None = None,
+    angles_f32: np.ndarray | None = None,
+    position_scale: float = 4096.0,
+    default_ao: float = 1.0,
+    forza_ao_full: float = 255.0,
+    sky_floor: float = 0.15,
+    sky_range: float = 0.85,
+) -> bytes | None:
+    """Fused transform + UV + AO/sky + VDCL vertex packer for `geometry.py`."""
+    lib = load()
+    if lib is None:
+        return None
+    ni = (
+        new_i if (new_i.dtype == np.int32 and new_i.flags.c_contiguous) else np.ascontiguousarray(new_i, dtype=np.int32)
+    )
+    n_new = int(ni.size)
+    if n_new == 0:
+        return b""
+    pos_c = (
+        p_pos
+        if (p_pos.dtype == np.float64 and p_pos.flags.c_contiguous)
+        else np.ascontiguousarray(p_pos, dtype=np.float64)
+    )
+    nrm_c = (
+        p_nrm
+        if (p_nrm.dtype == np.float64 and p_nrm.flags.c_contiguous)
+        else np.ascontiguousarray(p_nrm, dtype=np.float64)
+    )
+    uv0_c = (
+        p_uv0
+        if (p_uv0.dtype == np.float64 and p_uv0.flags.c_contiguous)
+        else np.ascontiguousarray(p_uv0, dtype=np.float64)
+    )
+    uv1_c = (
+        p_uv1
+        if (p_uv1.dtype == np.float64 and p_uv1.flags.c_contiguous)
+        else np.ascontiguousarray(p_uv1, dtype=np.float64)
+    )
+    n_pool = int(pos_c.shape[0])
+    ao_c = (
+        None
+        if p_ao is None
+        else (
+            p_ao if (p_ao.dtype == np.uint8 and p_ao.flags.c_contiguous) else np.ascontiguousarray(p_ao, dtype=np.uint8)
+        )
+    )
+    sky_c = (
+        None
+        if baked_sky is None
+        else (
+            baked_sky
+            if (baked_sky.dtype == np.float64 and baked_sky.flags.c_contiguous)
+            else np.ascontiguousarray(baked_sky, dtype=np.float64)
+        )
+    )
+    fp_c = (
+        None
+        if first_pos is None
+        else (
+            first_pos
+            if (first_pos.dtype == np.int32 and first_pos.flags.c_contiguous)
+            else np.ascontiguousarray(first_pos, dtype=np.int32)
+        )
+    )
+    uvc_c = (
+        None
+        if uv0_corners is None
+        else (
+            uv0_corners
+            if (uv0_corners.dtype == np.float64 and uv0_corners.flags.c_contiguous)
+            else np.ascontiguousarray(uv0_corners, dtype=np.float64)
+        )
+    )
+    m_c = (
+        None
+        if uv1_from_uv0_mask is None
+        else (
+            uv1_from_uv0_mask
+            if (uv1_from_uv0_mask.dtype == np.uint8 and uv1_from_uv0_mask.flags.c_contiguous)
+            else np.ascontiguousarray(uv1_from_uv0_mask, dtype=np.uint8)
+        )
+    )
+    s9_t = np.frombuffer(s9_table_bytes, dtype=np.uint8)
+    n_s9 = len(s9_table_bytes) // 4
+    s9i_c = (
+        None
+        if s9_idx is None
+        else (
+            s9_idx
+            if (s9_idx.dtype == np.int32 and s9_idx.flags.c_contiguous)
+            else np.ascontiguousarray(s9_idx, dtype=np.int32)
+        )
+    )
+    ang_c = (
+        None
+        if angles_f32 is None
+        else (
+            angles_f32
+            if (angles_f32.dtype == np.float32 and angles_f32.flags.c_contiguous)
+            else np.ascontiguousarray(angles_f32, dtype=np.float32)
+        )
+    )
+    w_sx, w_sr = float(wheel_fit[0]), float(wheel_fit[1])
+    w_cx, w_cy, w_cz = (
+        (float(wheel_fit[2]), float(wheel_fit[3]), float(wheel_fit[4])) if len(wheel_fit) >= 5 else (0.0, 0.0, 0.0)
+    )
+    out = np.empty(n_new * stride, dtype=np.uint8)
+    rc = lib.dsff_encode_sub_vertices(
+        int(stride),
+        pos_c.ctypes.data,
+        nrm_c.ctypes.data,
+        uv0_c.ctypes.data,
+        uv1_c.ctypes.data,
+        ao_c.ctypes.data if ao_c is not None else 0,
+        sky_c.ctypes.data if sky_c is not None else 0,
+        n_pool,
+        ni.ctypes.data,
+        fp_c.ctypes.data if fp_c is not None else 0,
+        n_new,
+        1 if wheel_mode else 0,
+        float(dy),
+        float(dz),
+        w_cx,
+        w_cy,
+        w_cz,
+        w_sx,
+        w_sr,
+        int(uv0_mode),
+        float(uv_xform[0]),
+        float(uv_xform[1]),
+        float(uv_xform[2]),
+        float(uv_xform[3]),
+        float(const_uv[0]),
+        float(const_uv[1]),
+        uvc_c.ctypes.data if uvc_c is not None else 0,
+        int(uvc_c.size // 2) if uvc_c is not None else 0,
+        int(uv1_from_uv0_mode),
+        m_c.ctypes.data if m_c is not None else 0,
+        s9_t.ctypes.data,
+        s9i_c.ctypes.data if s9i_c is not None else 0,
+        int(n_s9),
+        ang_c.ctypes.data if ang_c is not None else 0,
+        float(position_scale),
+        float(default_ao),
+        float(forza_ao_full),
+        float(sky_floor),
+        float(sky_range),
+        out.ctypes.data,
+    )
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def tyre_uvs(
+    tris_pos: np.ndarray,
+    r_in: float,
+    r_out: float,
+    x_min: float,
+    x_max: float,
+    tread_edges,
+    side_edges,
+    tread_uv: tuple[float, float, float, float],
+    ring_uv: tuple[float, float, float, float],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Exact C++ TyreMap.uvs + round(..., 5); returns (uv (N*3, 2) f64, qkey (N*3,) i64) or None."""
+    lib = load()
+    if lib is None:
+        return None
+    tp = np.ascontiguousarray(tris_pos, dtype=np.float64)
+    if tp.ndim != 3 or tp.shape[1:] != (3, 3):
+        return None
+    n_tris = int(tp.shape[0])
+    if n_tris == 0:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    te = np.ascontiguousarray(tread_edges, dtype=np.float64).ravel()
+    se = np.ascontiguousarray(side_edges, dtype=np.float64).ravel()
+    tuv = np.ascontiguousarray(tread_uv, dtype=np.float64).ravel()
+    ruv = np.ascontiguousarray(ring_uv, dtype=np.float64).ravel()
+    uv_out = np.empty((n_tris * 3, 2), dtype=np.float64)
+    qk_out = np.empty(n_tris * 3, dtype=np.int64)
+    rc = lib.dsff_tyre_uvs(
+        tp.ctypes.data_as(_C_DBL_P),
+        n_tris,
+        float(r_in),
+        float(r_out),
+        float(x_min),
+        float(x_max),
+        te.ctypes.data_as(_C_DBL_P),
+        int(te.size),
+        se.ctypes.data_as(_C_DBL_P),
+        int(se.size),
+        tuv.ctypes.data_as(_C_DBL_P),
+        ruv.ctypes.data_as(_C_DBL_P),
+        uv_out.ctypes.data_as(_C_DBL_P),
+        qk_out.ctypes.data_as(_C_I64_P),
+    )
+    if rc != 0:
+        return None
+    return uv_out, qk_out
+
+
+def uv1_lookup_direct(
+    centroids: np.ndarray,
+    grid_values: np.ndarray,
+    accel_data: tuple,
+    q_pts: np.ndarray,
+    has_pts: np.ndarray,
+    nrm_pts: np.ndarray,
+    k: int,
+    slack: float,
+    facing_weight: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Direct C++ UV1 lookup for small grids (<= 128 tris) without GridHandle creation."""
+    lib = load()
+    if lib is None or len(grid_values) == 0 or len(grid_values) > 128:
+        return None
+    corners_p, edges_p, normals_p, tuvs_p = accel_data
+    c_c = (
+        centroids
+        if (centroids.dtype == np.float64 and centroids.flags.c_contiguous)
+        else np.ascontiguousarray(centroids, dtype=np.float64)
+    )
+    gv_c = (
+        grid_values
+        if (grid_values.dtype == np.int64 and grid_values.flags.c_contiguous)
+        else np.ascontiguousarray(grid_values, dtype=np.int64)
+    )
+    q_c = (
+        q_pts
+        if (q_pts.dtype == np.float64 and q_pts.flags.c_contiguous)
+        else np.ascontiguousarray(q_pts, dtype=np.float64)
+    )
+    h_c = (
+        has_pts.view(np.uint8)
+        if (has_pts.dtype == np.bool_ and has_pts.flags.c_contiguous)
+        else np.ascontiguousarray(has_pts, dtype=np.uint8)
+    )
+    n_c = (
+        nrm_pts
+        if (nrm_pts.dtype == np.float64 and nrm_pts.flags.c_contiguous)
+        else np.ascontiguousarray(nrm_pts, dtype=np.float64)
+    )
+    n_q = int(q_c.shape[0])
+    out_u = np.empty(n_q, dtype=np.float64)
+    out_v = np.empty(n_q, dtype=np.float64)
+    out_tri = np.empty(n_q, dtype=np.int64)
+    out_bad = np.empty(n_q, dtype=np.uint8)
+    rc = lib.dsff_uv1_lookup_direct(
+        c_c.ctypes.data,
+        gv_c.ctypes.data,
+        int(gv_c.size),
+        corners_p.ctypes.data,
+        edges_p.ctypes.data,
+        normals_p.ctypes.data,
+        tuvs_p.ctypes.data,
+        int(corners_p.shape[0]),
+        q_c.ctypes.data,
+        h_c.ctypes.data,
+        n_c.ctypes.data,
+        n_q,
+        int(k),
+        float(slack),
+        float(facing_weight),
+        out_u.ctypes.data,
+        out_v.ctypes.data,
+        out_tri.ctypes.data,
+        out_bad.ctypes.data,
+    )
+    if rc != 0:
+        return None
+    return out_u, out_v, out_tri, out_bad.view(np.bool_)
+
+
+def damage_disp_handle(
+    grid_handle,
+    grid_values: np.ndarray,
+    f_disp: np.ndarray,
+    queries: np.ndarray,
+    k: int,
+    slack: float,
+    scale: tuple[float, float, float],
+    *,
+    flip_x: bool,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Fused GridHandle BVH k-nearest + weighted crush displacement."""
+    lib = load()
+    if lib is None or grid_handle is None or grid_handle.closed:
+        return None
+    gv_c = (
+        grid_values
+        if (grid_values.dtype == np.int64 and grid_values.flags.c_contiguous)
+        else np.ascontiguousarray(grid_values, dtype=np.int64)
+    )
+    fd_c = (
+        f_disp
+        if (f_disp.dtype == np.float64 and f_disp.flags.c_contiguous)
+        else np.ascontiguousarray(f_disp, dtype=np.float64)
+    )
+    q_c = (
+        queries
+        if (queries.dtype == np.float64 and queries.flags.c_contiguous)
+        else np.ascontiguousarray(queries, dtype=np.float64)
+    )
+    n_q = int(q_c.shape[0])
+    out_disp = np.empty((n_q, 3), dtype=np.float64)
+    out_slow = np.empty(n_q, dtype=np.uint8)
+    rc = lib.dsff_damage_disp_handle(
+        grid_handle._handle,
+        gv_c.ctypes.data,
+        fd_c.ctypes.data,
+        int(fd_c.shape[0]),
+        q_c.ctypes.data,
+        n_q,
+        int(k),
+        float(slack),
+        float(scale[0]),
+        float(scale[1]),
+        float(scale[2]),
+        1 if flip_x else 0,
+        out_disp.ctypes.data,
+        out_slow.ctypes.data,
+    )
+    if rc != 0:
+        return None
+    return out_disp, out_slow.view(np.bool_)
+
+
+class PinGridHandle:
+    """RAII wrapper for a native dsff_pin_grid_create handle."""
+
+    __slots__ = ("_lib", "_ptr")
+
+    def __init__(self, lib: ctypes.CDLL, ptr: int):
+        self._lib = lib
+        self._ptr = ptr
+
+    @property
+    def closed(self) -> bool:
+        return not self._ptr
+
+    def close(self) -> None:
+        if self._ptr:
+            ptr = self._ptr
+            self._ptr = 0
+            with contextlib.suppress(OSError, AttributeError):
+                self._lib.dsff_pin_grid_destroy(ptr)
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def pin_grid_create(pts: np.ndarray, seam_reach: float) -> PinGridHandle | None:
+    lib = load()
+    if lib is None or len(pts) == 0:
+        return None
+    p_c = pts if (pts.dtype == np.float64 and pts.flags.c_contiguous) else np.ascontiguousarray(pts, dtype=np.float64)
+    ptr = lib.dsff_pin_grid_create(p_c.ctypes.data, int(p_c.shape[0]), float(seam_reach))
+    return PinGridHandle(lib, ptr) if ptr else None
+
+
+def pin_grid_query(handle: PinGridHandle, queries: np.ndarray) -> tuple[np.ndarray, bool] | None:
+    """Query persistent PinGridHandle; returns (weights (N,) f64, any_less_than_1) or None."""
+    lib = load()
+    if lib is None or handle is None or handle.closed:
+        return None
+    q_c = (
+        queries
+        if (queries.dtype == np.float64 and queries.flags.c_contiguous)
+        else np.ascontiguousarray(queries, dtype=np.float64)
+    )
+    n_q = int(q_c.shape[0])
+    out = np.empty(n_q, dtype=np.float64)
+    rc = lib.dsff_pin_grid_query(handle._ptr, q_c.ctypes.data, n_q, out.ctypes.data)
+    if rc < 0:
+        return None
+    return out, (rc != 0)
+
+
+def seam_group_packed(codes: np.ndarray, pair_masks: np.ndarray, near: float) -> np.ndarray | None:
+    """Exact C++ replacement for `damage/plan.py:_group_seam_cells_packed`."""
+    lib = load()
+    if lib is None:
+        return None
+    c_c = (
+        codes if (codes.dtype == np.int64 and codes.flags.c_contiguous) else np.ascontiguousarray(codes, dtype=np.int64)
+    )
+    m_c = (
+        pair_masks
+        if (pair_masks.dtype == np.int64 and pair_masks.flags.c_contiguous)
+        else np.ascontiguousarray(pair_masks, dtype=np.int64)
+    )
+    n = int(c_c.size)
+    out = np.empty(n, dtype=np.int32)
+    rc = lib.dsff_seam_group_packed(c_c.ctypes.data, m_c.ctypes.data, n, float(near), out.ctypes.data)
+    return out if rc == 0 else None
+
+
+def damage_expose(
+    buf: bytearray,
+    stride: int,
+    o5: int,
+    v_arr: np.ndarray,
+    sentinel_u32: np.ndarray,
+    tag_rect: np.ndarray,
+    tag_au: np.ndarray,
+    tag_av: np.ndarray,
+    tag_kind: np.ndarray,
+    zone_sky: np.ndarray,
+    inner_sky: float,
+    box_valid: np.ndarray,
+    box_lo: np.ndarray,
+    box_hi: np.ndarray,
+    inner_box_choice: int,
+    position_units: float,
+) -> np.ndarray | None:
+    """Exact C++ in-place replacement for `damage/plan.py:DamagePlan._expose`."""
+    lib = load()
+    if lib is None:
+        return None
+    v_c = (
+        v_arr if (v_arr.dtype == np.int64 and v_arr.flags.c_contiguous) else np.ascontiguousarray(v_arr, dtype=np.int64)
+    )
+    buf_u8 = np.frombuffer(buf, dtype=np.uint8)
+    counts = np.zeros(5, dtype=np.int64)
+    rc = lib.dsff_damage_expose(
+        buf_u8.ctypes.data,
+        int(buf_u8.size),
+        int(stride),
+        int(o5),
+        v_c.ctypes.data,
+        int(v_c.size),
+        sentinel_u32.ctypes.data,
+        tag_rect.ctypes.data,
+        tag_au.ctypes.data,
+        tag_av.ctypes.data,
+        tag_kind.ctypes.data,
+        int(sentinel_u32.size),
+        zone_sky.ctypes.data,
+        float(inner_sky),
+        box_valid.ctypes.data,
+        box_lo.ctypes.data,
+        box_hi.ctypes.data,
+        int(inner_box_choice),
+        float(position_units),
+        counts.ctypes.data,
+    )
+    del buf_u8
+    return counts if rc == 0 else None
+
+
+def part_components(tri_vids: np.ndarray, n_verts: int) -> np.ndarray | None:
+    """Exact C++ replacement for `damage/parts.py:part_components_arrays`."""
+    lib = load()
+    if lib is None:
+        return None
+    tv = (
+        tri_vids
+        if (tri_vids.dtype == np.int32 and tri_vids.flags.c_contiguous)
+        else np.ascontiguousarray(tri_vids, dtype=np.int32)
+    )
+    n_tris = int(tv.shape[0])
+    out = np.empty(n_tris, dtype=np.int32)
+    rc = lib.dsff_part_components(tv.ctypes.data, n_tris, int(n_verts), out.ctypes.data)
+    return out if rc >= 0 else None
+
+
+def grid_create_bvh(pts: np.ndarray, cell: float) -> GridHandle | None:
+    """Create a fast BVH-only GridHandle for n_pts > 64 without building Python cell-grid arrays."""
+    lib = load()
+    if lib is None or len(pts) <= 64:
+        return None
+    pts_c = pts if (pts.dtype == np.float64 and pts.flags.c_contiguous) else np.ascontiguousarray(pts, dtype=np.float64)
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        return None
+    null_i64 = ctypes.cast(0, _C_I64_P)
+    h = lib.dsff_grid_create(
+        pts_c.ctypes.data_as(_C_DBL_P),
+        int(pts_c.shape[0]),
+        float(cell),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        null_i64,
+        null_i64,
+        null_i64,
+        null_i64,
+        0,
+        null_i64,
+    )
+    return GridHandle(lib, int(h), int(pts_c.shape[0])) if h else None

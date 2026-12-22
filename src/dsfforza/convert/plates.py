@@ -1227,6 +1227,7 @@ def fallback_height(
     # ... and the plate the search picks with the lamps' own cells alone (EMBLEM_AREA).
     hidden_cells = emblem | lamp | non_mount | (dm.cls == CLASS["glass"])
     lettering = dilate(emblem, 1)
+    sec_cls = ((dm.sec.astype(np.int32) + 1) << 4) | dm.cls.astype(np.int32)
     best = plain = None
     for k in FALLBACK_SCALES:
         if k < 1.0 and base[0] * k < MIN_WIDTH:
@@ -1249,8 +1250,8 @@ def fallback_height(
                 gap = float(rest(dm, r, c_, (0.0, y), rest_mask)[3].mean())
                 # Section and material boundaries (bonnet shut line, bumper to body, the
                 # edge of a grille): the plate on one surface.
-                cells = zip(dm.sec[r, c_][ok].tolist(), dm.cls[r, c_][ok].tolist())
-                mixed = 1.0 - Counter(cells).most_common(1)[0][1] / float(ok.sum())
+                sc_ok = sec_cls[r, c_][ok]
+                mixed = 1.0 - int(np.bincount(sc_ok).max()) / float(ok.sum())
             hide = float(hidden[r, c_].mean())
             cost = GAP_COST * gap + 0.1 * abs(float(dy)) + MIX_COST * mixed + SHRINK_COST * (1.0 - k)
             if float(emblem[r, c_].mean()) > HIDE_NONE:

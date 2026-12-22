@@ -687,6 +687,9 @@ class Uv1Field:
             )
             self._arrays = arrays
             self._chart_arr = np.asarray(self.chart, dtype=np.int32)
+            self._centroids = np.ascontiguousarray(
+                (corners[:, 0, :] + corners[:, 1, :] + corners[:, 2, :]) / 3.0, dtype=np.float64
+            )
         return arrays
 
     def resolve_group(
@@ -747,12 +750,17 @@ class Uv1Field:
         if values_arr is None:
             values_arr = np.array(grid.values, dtype=np.int64)
             grid._values_arr = values_arr
-        handle = grid.accel_handle()
         fast = None
-        if handle is not None:
-            fast = _accel.uv1_lookup_handle(
-                handle, values_arr, accel_data, q_pts, has_pts, nrm_pts, 16, NEAREST_SLACK, FACING_WEIGHT
+        if len(values_arr) <= 128:
+            fast = _accel.uv1_lookup_direct(
+                self._centroids, values_arr, accel_data, q_pts, has_pts, nrm_pts, 16, NEAREST_SLACK, FACING_WEIGHT
             )
+        if fast is None:
+            handle = grid.accel_handle(pts_arr=self._centroids[values_arr] if grid._accel_handle is None else None)
+            if handle is not None:
+                fast = _accel.uv1_lookup_handle(
+                    handle, values_arr, accel_data, q_pts, has_pts, nrm_pts, 16, NEAREST_SLACK, FACING_WEIGHT
+                )
         if fast is None:
             _, n_idx, lens = grid.nearest_arrays(q_pts, 16)
             tri = values_arr[n_idx]
