@@ -579,7 +579,7 @@ class Sheets:
         # Count actual source images before allocating any UVs. A family owns
         # its ART rectangle, divided into independent cells when needed.
         paths = defaultdict(set)
-        for _, model, mask, _ in parts:
+        for _, model, mask, *_ in parts:
             for mesh in model.meshes:
                 if mesh.material_id < 0 or not mesh.render_pass & 16 or not exterior_lods(mesh.levels_of_detail & mask):
                     continue
@@ -784,55 +784,110 @@ def spindle(name):
     return "spindle" + name[3:] if name.startswith("hub") else name
 
 
-def models(lib, scene, cars, spec):
-    width, aspect, rim = spec.tyre
-    for md in stock(scene):
-        kind = part_type(md.type)
-        if not md.draw_groups & 1 or kind in ("InteriorWindows", "ControlArm", "Plate"):
+def _placeholders(lib, scene):
+    # On all four three-wheelers a dummy binding supplies a badge only.
+    # The real wheel can be on either side. See research/fh4-tyres.md.
+    bindings = {spindle(m.bone_name): m for m in scene.part_wheels.models}
+    hidden = set()
+    for axle in ("F", "R"):
+        pair = [bindings["spindle" + side + axle] for side in ("L", "R")]
+        if pair[0].path == pair[1].path:
             continue
-        if kind == "Wheels" and spindle(md.bone_name) != "spindleLF":
-            continue
-        model = lib.model(lib.read(md.path))
-        if kind == "Wheels":
-            model.set_weights(((rim - 10) / 14, (1 - width / 1000) / 0.9), 1)
-        elif md.bone_name != "<root>":
-            raise ValueError(md.bone_name)
-        yield kind, model, md.levels_of_detail, -width / 2000 if kind == "Wheels" else 0
-    # Supplied FH4 standard tyre library. Morph basis in the reference TireCompound reader.
-    with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{spec.tyre_model}.zip") as z:
-        model = lib.model(z.read(member(z, f"tireL_{spec.tyre_model}.modelbin")))
-        model.set_weights(((width * aspect / 100 - 225 + rim * 12.7) / 275, (rim - 10) / 14, 0, 0, 0), width / 1000)
-        yield "TireCompound", model, 127, -width / 2000
-    lf = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == "spindleLF")
+        for md in pair:
+            model = lib.model(lib.read(md.path))
+            names = {
+                model.materials[m.material_id].name.lower().split("|")[0]
+                for m in model.meshes
+                if m.render_pass & 16
+                and not m.render_pass & 4
+                and m.material_id >= 0
+                and exterior_lods(m.levels_of_detail & md.levels_of_detail)
+            }
+            if names and all(name.startswith("wheel_badge") for name in names):
+                hidden.add(spindle(md.bone_name))
+    if len(hidden) > 1:
+        raise ValueError(f"Unsupported placeholder wheel layout: {sorted(hidden)}")
+    return hidden
+
+
+def _wheel_models(lib, scene, source, size, bone, *, rear):
+    width, aspect, rim = size
+    wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
+    if wheel.draw_groups & 1:
+        model = lib.model(lib.read(wheel.path))
+        model.set_weights(((rim - 10) / 14, (1 - width / 1000) / 0.9), 1)
+        yield "Wheels", model, wheel.levels_of_detail, -width / 2000, rear
+    # FH4 TireCompound morph basis. The paired LR model already contains
+    # both tyres on one spindle, at the combined axle-specific width.
+    model = lib.model(source)
+    model.set_weights(((width * aspect / 100 - 225 + rim * 12.7) / 275, (rim - 10) / 14, 0, 0, 0), width / 1000)
+    yield "TireCompound", model, 127, -width / 2000, rear
     for md in scene.part_brakes.models if scene.part_brakes is not None else ():
-        if spindle(md.bone_name) == "spindleLF" and "rotor" in md.path.lower():
+        if spindle(md.bone_name) == bone and "rotor" in md.path.lower():
             yield (
                 "Brakes",
                 lib.model(lib.read(md.path)),
                 md.levels_of_detail,
-                md.transform[3][0] - lf.transform[3][0] - width / 2000,
+                md.transform[3][0] - wheel.transform[3][0] - width / 2000,
+                rear,
             )
 
 
-def dimensions(scene, wheel):
+def models(lib, scene, cars, spec, *, hidden=()):
+    for md in stock(scene):
+        kind = part_type(md.type)
+        if not md.draw_groups & 1 or kind in ("InteriorWindows", "ControlArm", "Plate", "Wheels"):
+            continue
+        if md.bone_name != "<root>":
+            raise ValueError(md.bone_name)
+        yield kind, lib.model(lib.read(md.path)), md.levels_of_detail, 0, False
+    name = spec.tyre_model
+    with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{name}.zip") as z:
+        common = f"tireL_{name}.modelbin"
+        split = common.casefold() not in {path.casefold() for path in z.namelist()}
+        front = z.read(member(z, f"tireLF_{name}.modelbin" if split else common))
+        rear = z.read(member(z, f"tireLR_{name}.modelbin")) if split else front
+    front_bone = "spindleRF" if "spindleLF" in hidden else "spindleLF"
+    yield from _wheel_models(lib, scene, front, spec.tyre, front_bone, rear=False)
+    # The single-wheel axle and opposite pair use different rims even
+    # with one shared tyre source. See research/fh4-tyres.md.
+    if split or hidden:
+        rear_bone = "spindleRR" if "spindleLR" in hidden else "spindleLR"
+        yield from _wheel_models(lib, scene, rear, spec.rear_tyre or spec.tyre, rear_bone, rear=True)
+
+
+def dimensions(scene, wheel, *, front_track_outer=None, rear_track_outer=None, hidden=(), rear_width=None):
     p = {spindle(m.bone_name): m.transform[3] for m in scene.part_wheels.models}
     ends = {"spindleLF", "spindleLR", "spindleRF", "spindleRR"}
     middle = None
     if set(p) == ends | {"spindleLM", "spindleRM"}:
-        middle = (p["spindleRM"][0] - p["spindleLM"][0], -p["spindleLM"][2])
+        middle = (abs(p["spindleRM"][0] - p["spindleLM"][0]), -p["spindleLM"][2])
     elif set(p) != ends:
         raise ValueError(f"Unsupported spindle layout: {sorted(p)}")
-    front, rear = p["spindleLF"], p["spindleLR"]
+    front = p["spindleRF" if "spindleLF" in hidden else "spindleLF"]
+    rear = p["spindleRR" if "spindleLR" in hidden else "spindleLR"]
     radius, width = tyre_size(wheel)
+    # Spans are unsigned even where the scene swaps L/R labels. Badge
+    # placeholders do not locate a tyre face. For a single wheel use the
+    # stock body outer track or just its tyre width without the database.
+    span = abs(p["spindleRF"][0] - p["spindleLF"][0])
+    rear_span = abs(p["spindleRR"][0] - p["spindleLR"][0])
+    source = "FH4 spindle transforms"
+    if {"spindleLF", "spindleRF"}.intersection(hidden):
+        span = front_track_outer or width
+        source += " + " + ("ModelFrontTrackOuter" if front_track_outer else "single tyre width")
+    if {"spindleLR", "spindleRR"}.intersection(hidden):
+        rear_span = rear_track_outer or rear_width or width
+        source += " + " + ("ModelRearTrackOuter" if rear_track_outer else "single tyre width")
     return CarDims(
         front[2] - rear[2],
         -(front[2] + rear[2]) / 2,
-        p["spindleRF"][0] - front[0],
+        span,
         radius,
         width,
-        "FH4 spindle transforms",
+        source,
         radius - front[1],
-        p["spindleRR"][0] - rear[0],
+        rear_span,
         tyre_centre(wheel),
         middle,
     )
@@ -1001,13 +1056,13 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
-def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips):
+def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips, hidden):
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
-    parts = list(models(lib, scene, cars, spec))
+    parts = list(models(lib, scene, cars, spec, hidden=hidden))
     sheets.plan(parts)
     parts.reverse()
     while parts:
-        kind, model, mask, shift = parts.pop()
+        kind, model, mask, shift, rear = parts.pop()
         for mesh in model.meshes:
             if (
                 not mesh.render_pass & 16
@@ -1017,7 +1072,7 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
                 continue
             part = mesh.name.split("_")[0].lower()
             mat = model.materials[mesh.material_id]
-            name = section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
+            name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
             tech = role(kind, part, mat)
             if not tech or tech.startswith("blur"):
                 continue
@@ -1055,7 +1110,7 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
                 add(cabin, name, 0, tech, vertices, indices)
 
 
-def read_car(cars, folder, spec):
+def read_car(cars, folder, spec, *, front_track_outer=None, rear_track_outer=None):
     ns = reader()
     sheets = Sheets(ns)
     sections = {}
@@ -1071,7 +1126,8 @@ def read_car(cars, folder, spec):
             n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
         )
         lib = Library(stack, cars, z, ns, spec.media)
-        read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, has_clips=has_clips)
+        hidden = _placeholders(lib, scene)
+        read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden)
         tracks = popups(z, pivots) if has_clips else {}
         dials = dict(gauges(z, pivots, cabin, spec.speed_kmh, spec.tach_rpm))
     missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()
@@ -1079,12 +1135,24 @@ def read_car(cars, folder, spec):
         raise ValueError(f"Missing stock sections: {sorted(missing)}")
     sheets.finish()
     wheel = [sections.pop("wheel")]
+    rear = sections.pop("rear_wheel", None)
     body = list(sections.values())
     inputs = SceneInputs(list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None)
-    if spec.rear_tyre and tuple(spec.rear_tyre) != tuple(spec.tyre):
+    if rear is not None:
+        rear.name = "wheel"
+        inputs.rear_wheel = [rear]
+    if rear is not None or (spec.rear_tyre and tuple(spec.rear_tyre) != tuple(spec.tyre)):
         inputs.tyres = {}
-        for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre)):
+        for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre or spec.tyre)):
             # Same Data_Car units and shared rear-part split as wheels.axle_tyres.
             inputs.tyres[axle] = ((rim * 25.4 + 2 * width * aspect / 100) / 1000, width / 1000)
     car = ForzaCar(spec.media, folder, body + wheel, body, wheel, scene=inputs)
-    return car, dimensions(scene, wheel), sheets, tracks
+    dims = dimensions(
+        scene,
+        wheel,
+        front_track_outer=front_track_outer,
+        rear_track_outer=rear_track_outer,
+        hidden=hidden,
+        rear_width=(spec.rear_tyre or spec.tyre)[0] / 1000,
+    )
+    return car, dims, sheets, tracks

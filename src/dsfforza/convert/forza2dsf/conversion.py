@@ -11,7 +11,7 @@ from pathlib import Path
 
 from dsfforza.convert import HD_ATLAS_SIZE
 from dsfforza.convert.forza2dsf.builder import SHARED_EXTERIOR, Builder, NewSub
-from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar
+from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, tyre_centre, tyre_size
 from dsfforza.convert.forza2dsf.entry import (
     REAR_PART_RADIUS,
     REAR_PART_WIDTH,
@@ -197,14 +197,17 @@ def convert(
     # differ (split_rear_wheel; the Jaguar XKR's rear tyre is 42 mm taller than its front).
     # The hubs stand the front tyres on Forza's ground; the rear hubs go to the rear track and
     # up or down by the radius difference, so all four tyres stand on the same ground.
-    tyres = car.scene.tyres if getattr(car, "scene", None) is not None else axle_tyres(car.name, opts.gamedbs)
+    scene = getattr(car, "scene", None)
+    tyres = scene.tyres if scene is not None else axle_tyres(car.name, opts.gamedbs)
     fits = axle_fits(dims.radius, dims.tyre_width, tyres)
+    rear_wheel = getattr(scene, "rear_wheel", None)
     rear_split = None
     if (
         opts.split_rear_wheel
         and not any(axle == "rear" for axle in hw.axles.values())
         and (
-            abs(dims.radius * (fits["rear"][1] - fits["front"][1])) > REAR_PART_RADIUS
+            rear_wheel is not None
+            or abs(dims.radius * (fits["rear"][1] - fits["front"][1])) > REAR_PART_RADIUS
             or abs(dims.tyre_width * (fits["rear"][0] - fits["front"][0])) > REAR_PART_WIDTH
         )
     ):
@@ -226,13 +229,25 @@ def convert(
     # With one shared part (tyres alike, or no copy) the rear wheels are front-sized.
     split = any(axle == "rear" for axle in hw.axles.values())
     rear_fit = fits["rear"] if split else fits["front"]
+    rear_radius, rear_width = dims.radius * rear_fit[1], dims.tyre_width * rear_fit[0]
+    rear_centre = dims.tyre_centre
+    if rear_wheel is not None:
+        # FH4 paired rims and tyres are already morphed to the rear stock
+        # size. Fit them from their own bounds, keeping the target size for
+        # hub placement and collision. See research/fh4-tyres.md.
+        if not split:
+            raise ValueError(f"{car.name}: host cannot take an independent rear wheel")
+        rear_centre = tyre_centre(rear_wheel)
+        model_radius, model_width = tyre_size(rear_wheel)
+        rear_fit = fits["rear"] = axle_fits(model_radius, model_width, tyres)["rear"]
     fits["both"] = fits["front"]
     front_radius, front_width = dims.radius * fits["front"][1], dims.tyre_width * fits["front"][0]
     place = Placement(dy=hw.hub_y - front_radius + dims.ride_height, dz=axle_mid + dims.mid_z)
 
     def part_fit(kind: int, part: int) -> tuple[float, ...]:
         # with the tyre's centre: some wheel models sit off their origin (TOY_6_Supra_05)
-        return (*fits[hw.axles.get((kind, part), "both")], *dims.tyre_centre)
+        axle = hw.axles.get((kind, part), "both")
+        return (*fits[axle], *(rear_centre if axle == "rear" else dims.tyre_centre))
 
     rotor_cache: dict = {}
     recorded_rotors: set = set()
@@ -244,12 +259,13 @@ def convert(
         from dsfforza.convert.forza2dsf.wheels import PLAIN_ROTOR_MAX_TRIANGLES, _rotor_triangles
 
         axle = "rear" if hw.axles.get((kind, part)) == "rear" else "front"
+        wheel = rear_wheel if rear_wheel is not None and axle == "rear" else car.wheel
         use_rotors = bool(opts.brake_rotors) and opts.brake_rotors != "none"
         rotor = car.rotors.get(axle) if use_rotors else None
         if not rotor or not finest:
-            return car.wheel
+            return wheel
         fit = part_fit(kind, part)
-        key = (axle, fit, wheel_lod(car.wheel, lod))
+        key = (axle, fit, wheel_lod(wheel, lod))
         if key not in rotor_cache:
             want_plain = opts.brake_rotors == "plain" and len(_rotor_triangles(rotor)[0]) > PLAIN_ROTOR_MAX_TRIANGLES
             rotor_cache[key] = brake_rotor_section(
@@ -267,11 +283,11 @@ def convert(
             if not section.plain and tris > PLAIN_ROTOR_MAX_TRIANGLES:
                 report["brake_rotors_simplifiable"] = True
             log(f"brake rotor ({axle}, LOD {key[2]}): {tris} triangles{' (plain disc)' if section.plain else ''}")
-        return car.wheel if section is None else [*car.wheel, section]
+        return wheel if section is None else [*wheel, section]
 
     half_track = (dims.track_outer - front_width) / 2
-    rear_half_track = ((dims.rear_track_outer or dims.track_outer) - dims.tyre_width * rear_fit[0]) / 2
-    rear_hub_y = hw.hub_y + dims.radius * rear_fit[1] - front_radius
+    rear_half_track = ((dims.rear_track_outer or dims.track_outer) - rear_width) / 2
+    rear_hub_y = hw.hub_y + rear_radius - front_radius
     # patch_hubs' rest positions, in the same frame as the source body.
     arches = wheel_arches(
         car.body,
@@ -294,6 +310,11 @@ def convert(
     if opts.wheel_blur:
         import dataclasses
 
+        if rear_wheel is not None:
+            rear_lods = {wheel_lod(rear_wheel, lod) for lod in swapped}
+            rear_blur = wheel_blur_section(rear_wheel, rear_lods, rear_centre)
+            if rear_blur is not None:
+                rear_wheel = [*rear_wheel, rear_blur]
         blur_lods = set(swapped.values())
         blur_key = ("blur_disc", tuple(sorted(blur_lods)))
         if rcache is not None and blur_key in rcache:
@@ -336,6 +357,9 @@ def convert(
             "tyres": tyres,
         }
     }
+
+    if rear_wheel is not None:
+        report["placement"]["rear_model"] = {"radius": model_radius, "width": model_width, "centre": rear_centre}
 
     from dsfforza.convert.forza2dsf import calipers
 
@@ -424,7 +448,9 @@ def convert(
                 )
             )
         # the wheel LODs add_geometry will draw (wheel_lod)
-        wheels = (car.wheel, {wheel_lod(car.wheel, lod) for lod in [*opts.lods.values(), opts.exterior_lod]})
+        wheels = (car.wheel, set(swapped.values()))
+        if rear_wheel is not None:
+            wheels = ([*car.wheel, *rear_wheel], wheels[1] | {wheel_lod(rear_wheel, lod) for lod in swapped})
         tex_full, tex_ext = dsf_materials.prepare(
             stream,
             full,
@@ -439,7 +465,7 @@ def convert(
             wheels=wheels,
             blur_materials=opts.blur_materials,
             # the fit each axle's rotor is drawn with (wheel_sections), for the blur ramp (#596)
-            rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *dims.tyre_centre)},
+            rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *rear_centre)},
             brake_rotors=opts.brake_rotors,
             defer_dds=bool(opts.lights),
             retry_cache=rcache,
@@ -908,7 +934,7 @@ def convert(
         middle = None
         if dims.middle_axle:
             outer, model_z = dims.middle_axle
-            middle = ((outer - dims.tyre_width * rear_fit[0]) / 2, place.dz - model_z)
+            middle = ((outer - rear_width) / 2, place.dz - model_z)
         upvh.payload, hubs = patch_hubs(
             payload(stream, upvh),
             axle_mid + dims.wheelbase / 2,
@@ -919,7 +945,7 @@ def convert(
             rear_hub_y,
             middle=middle,
         )
-        rear_size = (dims.radius * rear_fit[1], dims.tyre_width * rear_fit[0])
+        rear_size = (rear_radius, rear_width)
         upvh.payload, sized = fit_wheel_collision(upvh.payload, (front_radius, front_width), rear_size)
         log(
             f"wheel collision cylinders: {sized} sized to the tyres (front r {front_radius:.3f} "

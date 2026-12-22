@@ -38,6 +38,7 @@ class SceneInputs:
     colours: list
     panel_groups: Callable | None = None
     tyres: dict[str, tuple[float, float]] | None = None
+    rear_wheel: list | None = None  # separate LR rim and tyre, e.g. FH4 dual rear wheels
 
 
 @dataclass
