@@ -96,6 +96,17 @@ joins Scene to CarName by Ordinal (13,311 localized rows). It is a name
 index only. No importer output or installed package was changed by this
 survey.
 
+A text survey of 386 loose media XML files and 8,830 readable XML,
+AV pins, HTML, XAML and text members of the car archives found 16
+TireWidthRear and four RimSizeRear mentions. All were visibility rules
+in the Stratos, 914 and 550A Spyder AV pins. For example, the Stratos
+references upgrade ID 458006. Neither older List_UpgradeCarBodyTireWidthRear
+table has that ID. These are upgrade references without stock dimensions.
+The RX-7 digital XAML config lists 120 mph and 10000 RPM, unlike the
+printed analogue endpoints of 180 km/h and 9000 RPM. Keep these inputs
+separate. See [the audio survey](fh4-audio.md) for the independent
+engine mapping and stock audio RPM fields.
+
 ## Fleet and replacement IDs
 
 The fleet manifest is a local JSON array. Each element is the
