@@ -710,6 +710,11 @@ def driver_binding(kind, part, mat, name, tech):
     return name, tech
 
 
+# ch1_alphablend CBMP, bytes 64 and 32 (research/fh4-glass.md).
+HEATER_MASK_ENABLED = 3417561480
+HEATER_TILING = 1334899531
+
+
 def heater_mask(part, mat):
     if part in ("glassr", "glassrint") and mat.params.shader_name == "ch1_alphablend":
         opacity = mat.params.parameters.get(OPACITY)
@@ -1298,9 +1303,14 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
     if heater_mask(part, mat):
-        v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)])[:, 1]
         stripe_mask = np.asarray(sheets.texture(opacity.path))
         if stripe_mask.ndim == 2 and np.all(stripe_mask == stripe_mask[:, :1]) and np.isin(stripe_mask, (0, 255)).all():
+            # Undo the reader's V flip before the shader's UV0 * CB0[2].xy.
+            # Each row is constant along U, even when the U scale is zero.
+            v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)])[:, 1]
+            enabled = mat.params.parameters.get(HEATER_MASK_ENABLED)
+            if enabled is not None and enabled.value:
+                v *= mat.params.parameters[HEATER_TILING].value[1]
             xyz, nrm, indices = heater_lines(xyz, nrm, indices, v, stripe_mask)
         else:
             heater = True
