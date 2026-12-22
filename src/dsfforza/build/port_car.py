@@ -1133,7 +1133,10 @@ def build_car(
             exterior_check=lambda vehc: check(vehc, 2)[1],
             recover_cabin=spool_limits.recover_cabin,
             full_check=((lambda vehc: check(vehc, 0)[1]) if interior_ok and exterior_ok else None),
-            gamedbs=[gamedb] if gamedb else [],
+            # FH4 supplies its own scene geometry and materials. Disc camera
+            # and damage readers have not been verified against the PC fields.
+            # Use the PC export only in post-conversion.
+            gamedbs=[gamedb] if gamedb and game != "FH4" else [],
             glass_links=args.glass_links,
             same_vehicle_host=same_vehicle,
             plates=not getattr(args, "no_plates", False),
