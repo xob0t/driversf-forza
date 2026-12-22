@@ -1066,21 +1066,29 @@ def test_pack_emblem_atlas_copies_dxt5_blocks_without_recompression():
 
 
 def test_forza_emblem_logo_selects_fh1_or_fm4_with_fallback():
-    """Issue #918: FH1 uses FH1's Forza_Logo_PhotoMode.xds (or Footer_HorizonLogo.xds) from
-    FH1's own zip only, never FM4's same-named PhotoMode file; FM4 and default use Forza_Logo3."""
+    """Issues #918/#928: FH1 prefers Horizon.zip E3LargeLogo -> BigshotWatermark -> Textures.zip
+    PhotoMode -> Footer_HorizonLogo from FH1 only (never FM4's fallback); FM4 prefers FM4_Logo ->
+    FM_Splash_Logo -> Forza_Logo3."""
 
     def swatch(tag: int) -> tuple[int, int, bytearray]:
         return 4, 2, bytearray([tag, 0, 0, 255] * 8)
 
     class FakeUI:
         def __init__(
-            self, primary: dict[str, tuple[int, int, bytearray]], fallback: dict[str, tuple[int, int, bytearray]]
+            self,
+            primary: dict[str, tuple[int, int, bytearray]],
+            fallback: dict[str, tuple[int, int, bytearray]],
+            horizon: dict[str, tuple[int, int, bytearray]] | None = None,
         ):
             self.primary = primary
             self.fallback = fallback
+            self.horizon = horizon or {}
 
         def read(self, path: str):
             return self.primary.get(path)
+
+        def read_horizon(self, path: str):
+            return self.horizon.get(path)
 
         def _read_fallback(self, path: str):
             return self.fallback.get(path)
@@ -1089,24 +1097,97 @@ def test_forza_emblem_logo_selects_fh1_or_fm4_with_fallback():
         {
             g.FH1_EMBLEM_PATHS[0]: swatch(0xAA),
             g.FH1_EMBLEM_PATHS[1]: swatch(0xBB),
-            g.FM4_EMBLEM_PATH: swatch(0xCC),
+            g.FM4_EMBLEM_PATHS[2]: swatch(0xCC),
         },
-        {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATH: swatch(0xEE)},
+        {
+            g.FH1_EMBLEM_PATHS[0]: swatch(0xDD),
+            g.FM4_EMBLEM_PATHS[0]: swatch(0xEE),
+            g.FM4_EMBLEM_PATHS[2]: swatch(0xEF),
+        },
+        horizon={
+            g.FH1_HORIZON_EMBLEM_PATHS[0]: swatch(0xA1),
+            g.FH1_HORIZON_EMBLEM_PATHS[1]: swatch(0xA2),
+        },
     )
-    assert g.forza_emblem_logo(ui_both, "FH1").px[0] == 0xAA
-    assert g.forza_emblem_logo(ui_both, "FM4").px[0] == 0xCC
-    assert g.forza_emblem_logo(ui_both, None).px[0] == 0xCC
+    assert g.forza_emblem_logo(ui_both, "FH1").px[0] == 0xA1
+    assert g.forza_emblem_logo(ui_both, "FM4").px[0] == 0xEE
+    assert g.forza_emblem_logo(ui_both, None).px[0] == 0xEE
 
-    # FH1 missing PhotoMode falls back to Footer_HorizonLogo before text fallback.
+    # FH1 missing Horizon.zip falls back to PhotoMode, then Footer_HorizonLogo.
+    ui_photomode = FakeUI({g.FH1_EMBLEM_PATHS[0]: swatch(0xAA)}, {})
+    assert g.forza_emblem_logo(ui_photomode, "FH1").px[0] == 0xAA
     ui_footer = FakeUI(
         {g.FH1_EMBLEM_PATHS[1]: swatch(0xBB)},
-        {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATH: swatch(0xEE)},
+        {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATHS[0]: swatch(0xEE)},
     )
     assert g.forza_emblem_logo(ui_footer, "FH1").px[0] == 0xBB
 
+    # FH1-only install (no FM4 disc): FM4 falls back to Forza_Logo3 on FH1's disc.
+    ui_fh1_only = FakeUI({g.FM4_EMBLEM_PATHS[2]: swatch(0xCC)}, {})
+    assert g.forza_emblem_logo(ui_fh1_only, "FM4").px[0] == 0xCC
+
     # FM4-only install (primary has nothing): FH1 never borrows FM4's PhotoMode, falls back to badge.
-    ui_fm4_only = FakeUI({}, {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATH: swatch(0xEE)})
+    ui_fm4_only = FakeUI({}, {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATHS[0]: swatch(0xEE)})
     fh1_fallback = g.forza_emblem_logo(ui_fm4_only, "FH1")
     assert fh1_fallback.px[0] != 0xDD
     assert fh1_fallback.w > 4
     assert g.forza_emblem_logo(ui_fm4_only, "FM4").px[0] == 0xEE
+
+
+def test_hires_emblem_tile_and_mipmapped_atlas():
+    """Issue #928: forza_emblem_tile produces a unified 412x292 tile with zero border bleed and
+    vanilla-derived drop shadow; pack_emblem_atlas(hires=True) builds a 2048x1024 12-mip DXT5
+    atlas preserving mip-0 blocks raw and supporting mixed compact + legacy 512x256 inputs."""
+    import struct
+
+    from dsfforza.build import dsfcar
+    from dsfforza.formats import dds as dds_fmt
+
+    logo = g.Image(200, 80, fill=(240, 40, 20, 255))
+    tile = g.forza_emblem_tile(logo)
+    assert (tile.w, tile.h) == g.EMBLEM_TILE_SIZE == (412, 292)
+    arr = tile.array()
+    # Zero alpha on all four edges (no hard shadow clip or cross-slot bleed).
+    assert int(arr[0, :, 3].max()) == 0 and int(arr[-1, :, 3].max()) == 0
+    assert int(arr[:, 0, 3].max()) == 0 and int(arr[:, -1, 3].max()) == 0
+    # Drop shadow pixels exist below-right of the logo (dark, semi-transparent).
+    dark_shadow = (arr[:, :, 3] >= 30) & (arr[:, :, 3] <= 220) & (arr[:, :, 0] < 30)
+    assert int(dark_shadow.sum()) > 100
+
+    tile_dds = g.picture_dds(tile)
+    assert len(tile_dds) == g.EMBLEM_TILE_DXT5_SIZE == 120432
+    assert dsfcar.emblem_problems(tile_dds) == []
+
+    # Legacy 512x256 emblem with solid green in CARD_SF_BOX.
+    leg_img = g.Image(*g.CARD_ATLAS_SIZE)
+    x0, y0, x1, y1 = g.CARD_SF_BOX
+    leg_img.array()[y0 + 10 : y1 - 10, x0 + 10 : x1 - 10] = (20, 220, 40, 255)
+    leg_dds = g.picture_dds(leg_img)
+    assert dsfcar.emblem_problems(leg_dds) == []
+
+    atlas = g.pack_emblem_atlas([tile_dds, leg_dds], hires=True)
+    flags, h, w, pitch, _depth, mips = struct.unpack_from("<IIIIII", atlas, 8)
+    caps = struct.unpack_from("<I", atlas, 108)[0]
+    assert (w, h, mips, flags, caps, pitch) == (2048, 1024, 12, 0xA1007, 0x401008, 2048 * 1024)
+    assert len(atlas) == 128 + 2796240
+
+    # Slot 0 (412x292 tile): mip-0 DXT5 blocks are copied verbatim without recompression.
+    atlas_stride = (2048 // 4) * 16
+    tile_stride = (412 // 4) * 16
+    for r in range(292 // 4):
+        src_off = 128 + r * tile_stride
+        dst_off = 128 + (g.CARD_SF_BOX[1] + r) * atlas_stride + g.CARD_SF_BOX[0] * 16
+        assert atlas[dst_off : dst_off + tile_stride] == tile_dds[src_off : src_off + tile_stride]
+
+    # Slot 1 (legacy 512x256): upscaled cleanly into slot 1 of mip 0.
+    aw, ah, apx = dds_fmt.decode_dds(atlas)
+    a_arr = np.frombuffer(apx, np.uint8).reshape(ah, aw, 4)
+    sx1 = (g.CARD_SF_BOX[0] + g.EMBLEM_SLOT_DX[1]) * 4
+    sy1 = (g.CARD_SF_BOX[1] + g.EMBLEM_SLOT_DY[1]) * 4
+    center_px = a_arr[sy1 + 146, sx1 + 206]
+    assert int(center_px[1]) > 180 and int(center_px[3]) == 255
+
+    # Legacy downscale conversion produces a valid 512x256 DDS.
+    compat = g.emblem_to_legacy_dds(tile_dds)
+    assert dsfcar.emblem_problems(compat) == []
+    assert len(compat) == 128 + 512 * 256

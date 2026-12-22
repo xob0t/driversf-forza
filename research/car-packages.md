@@ -1,6 +1,6 @@
 # Car packages: cars from per-car files beside the vanilla dngvehicles.sp
 
-Updated: 2026-12-20
+Updated: 2026-12-22
 
 How `dsfcars.asi` makes `Driver.exe` 1.04 load cars from a file per car while leaving
 `Install\dngvehicles.sp` (and all vanilla GUI/locale files) untouched (#170, #149, #162,
@@ -134,16 +134,17 @@ directory. Leave that setting empty for normal package installs. The guest
 harness stages merged v4 files under `plugins` in the disposable run folder.
 
 Phase 2 (`#452`): `src/dsfforza/build/dsfcar.py` (`uv run dsff car_package pack|validate`).
-`<key>.dsfcar` is an uncompressed (stored) zip with root members only:
+`<key>.dsfcar` is a zip with root members only (stored uncompressed except `emblem.dds`, which
+uses `ZIP_DEFLATED` to shrink the `412 x 292` DXT5 tile from 120 KiB to ~13.7–16.5 KiB):
 
 | Member | What | Rule source |
 | --- | --- | --- |
 | `car.json` | manifest (below); unknown fields rejected at every level | format schema |
-| `car.sp` | Uncompressed CHNK v3 or v4 with 3 VEHC + 84 B VSCT (3 host records). NONR `<= 0x6D000 / 0x1000 / 0x1000`. Full VEHC holds `car.model_id` once in each of VSVH, VO3D, SPID, UPVH | `pkg_open`, `h_sslp_load`, `clone_vehicle.ID_FIELDS` |
+| `car.sp` | Uncompressed CHNK v3 or v4 (or `DSFZ` v1) with 3 VEHC + 84 B VSCT (3 host records). NONR `<= 0x6D000 / 0x1000 / 0x1000`. Full VEHC holds `car.model_id` once in each of VSVH, VO3D, SPID, UPVH | `pkg_open`, `h_sslp_load`, `clone_vehicle.ID_FIELDS` |
 | `picture.dds` (optional) | garage picture: 512 x 256 DXT5, no mips | `gui-assets.md` |
 | `badge.png` (optional) | maker badge: 8-bit RGBA, at most 98 x 56 (legacy 58 accepted) | `gui_assets.BADGE_BOX` |
 | `plate.png` (optional) | model nameplate: 8-bit RGBA, at most 98 x 34 | `gui_assets.nameplate` |
-| `emblem.dds` (optional, `#510`) | garage card emblem: 512 x 256 DXT5, 1 mip, laid out in `CARD_SF_BOX` `(242,2,345,75)` (~128 KiB) | `gui-assets.md`, "Garage card emblem" |
+| `emblem.dds` (optional, `#510`, `#928`) | garage card emblem: `412 x 292` 1-mip DXT5 single-slot tile (`120,432` B raw, `ZIP_DEFLATED` ~13.7–16.5 KiB in `.dsfcar`; legacy `512 x 256` full-canvas `131,200` B also accepted) | `gui-assets.md`, "Garage card emblem" |
 
 ```json
 {
@@ -169,13 +170,19 @@ Phase 2 (`#452`): `src/dsfforza/build/dsfcar.py` (`uv run dsff car_package pack|
   Older packages without `source.builder` remain valid. `car_manager` reads it from each
   installed car's `car.json` (`status`, `status --json`, and the GUI Cars tab) without changing
   `manager.json` (format 2).
-- **Card emblem (`#510`, `#918`):** each `.dsfcar` package embeds its own game's `emblem.dds`
-  (FM4 `Forza_Logo3.xds` or FH1 `Forza_Logo_PhotoMode.xds`). With capability
-  `hud.multi_emblem`, `car_gui.generate` deduplicates up to 12 distinct `emblem.dds` payloads
-  (most common in slot 1, writing `emblem <path>` and `emblem_slot <2..12> <path>` to
-  `glyphs.txt` or packing them into one `FORZA_LOGO_UID` atlas in legacy `Fonts.fchunk`) and
-  assigns `GarageEmblem = 1..12` per car; without `hud.multi_emblem`, it falls back to the
-  single majority emblem (`GarageEmblem = 1`). Packages without `emblem.dds` keep the SF disc.
+- **Card emblem (`#510`, `#918`, `#928`):** each `.dsfcar` package embeds its own game's
+  `412 x 292` `emblem.dds` tile (`ZIP_DEFLATED`: 13,699 B FH1 / 16,519 B FM4; 10.89 MiB across
+  all 721 `.dsfcar` packages vs 90.21 MiB previously). On install, `car_manager` hardlinks
+  byte-identical `emblem.dds` files on NTFS (falling back to regular copies if hardlinking is
+  unsupported), reducing 721 installed cars' on-disk emblem footprint to 235 KiB (`2 x 120,432`
+  B). With `hud.multi_emblem` + `hud.hires_emblem`, `car_gui.generate` deduplicates up to 12
+  distinct `emblem.dds` payloads (most common in slot 1, writing `emblem <path>` and
+  `emblem_slot <2..12> <path>` to `glyphs.txt`), and `font_virtual.cpp` packs them into a
+  runtime `2048 x 1024` 12-mip DXT5 `FORZA_LOGO_UID` atlas (raw mip-0 block copy for
+  `412 x 292` tiles; 4x bilinear upscale for legacy `512 x 256` packages). Against an older
+  plugin with `hud.fonts` but without `hud.hires_emblem`, `car_gui.generate` downsamples
+  `412 x 292` tiles to legacy `512 x 256` `dsfcars\cars\emblem_compat_<slot>.dds` files and
+  cleans them up once upgraded. Packages without `emblem.dds` keep the SF disc.
 
 ## Manager
 
@@ -320,6 +327,7 @@ hundreds of bytes. Missing capabilities fall back cleanly to legacy generated co
 | `locale.strings` | `strings.txt` (`<id> <utf8_or_\uXXXX>`) | `mod_locale.cpp` | `0x008352B0` (`LookupById`), `0x00835320` (`LookupByWideStr`), `0x008353A0` (`LookupByStr`) |
 | `hud.fonts` | `glyphs.txt` (`glyph <code> <badge\|plate> <rel_png>`, `emblem <rel_dds>`, `emblem_slot <2..12> <rel_dds>`) | `font_virtual.cpp` + `mod_archive.cpp` | `0x00496DC6` (async `.fchunk` open), `0x00497256` (sync `.fchunk` open) + existing CHNK reader hooks |
 | `hud.multi_emblem` | `glyphs.txt` (`emblem_slot <2..12>`) + `hud.lua` (`GarageEmblem = 1..12`) | `font_virtual.cpp` + `mod_hud.cpp` | `0x00B41BC4` (`CObjectSprite3D::Draw`), `0x00B35840` (`CObjectMesh2D::Draw`), `0x0070F31E`/`0x0070F68E`/`0x00710636` (`AfterBuyPopUp`) |
+| `hud.hires_emblem` | `412 x 292` (or legacy `512 x 256`) `emblem.dds` -> `2048 x 1024` 12-mip `FORZA_LOGO_UID` | `font_virtual.cpp` + `mod_hud.cpp` | `0x006CC6F0` (`SetTexture` + restore logical slot size `512 x 256` at `slot + 0x0C/+0x10`) |
 
 - **Virtual `Install\gui.sp` (`archive.gui_pictures`):** `gui.sp` opens through the unified
   spool loader (`0x0059DE1E` -> `0x005A1160` -> `0x005A11E0` -> `call 0x008FC530` at

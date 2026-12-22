@@ -465,6 +465,58 @@ class ApplyManagerTest(unittest.TestCase):
         self.assertIn("GarageEmblem = 1", hud_lua)
         self.assertIn("dsfcars/generated", res_staged["deletes"])
 
+    def test_staged_hires_emblem_compat_and_cleanup(self) -> None:
+        from dsfforza.formats import dds as dds_fmt
+
+        tile_w, tile_h = gui_assets.EMBLEM_TILE_SIZE
+        hires_emblem = dds_fmt.dds_file(b"\xff\x80\x20\xff" * (tile_w * tile_h), tile_w, tile_h, mips=1, fourcc=b"DXT5")
+        pkgs = self.tmp / "hires-pkgs"
+        pkgs.mkdir()
+        pkg = _make_package(pkgs, "CAR_HR_01", emblem=hires_emblem)
+
+        # Older plugin: hud.fonts + hud.multi_emblem without hud.hires_emblem -> writes compat 512x256 DDS.
+        old_caps = (
+            "archive.packages archive.ids lua.packages archive.gui_pictures locale.strings hud.fonts hud.multi_emblem"
+        )
+        game = self.tmp / "hires-game"
+        self._setup_gui_game(game, old_caps)
+        stage = self.tmp / "hires-stage-old"
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+            mock.patch.object(gui_assets, "read_strings", return_value={}),
+            mock.patch.object(gui_assets, "require_vanilla_stats"),
+        ):
+            res = worker_py.apply_manager(game, [{"type": "install", "package": pkg.name}], pkgs, out_dir=stage)
+        self.assertTrue(res["ok"], res.get("error"))
+        compat_rel = "dsfcars/cars/emblem_compat_1.dds"
+        self.assertIn(compat_rel, res["writes"])
+        self.assertEqual((stage / compat_rel).stat().st_size, 128 + 512 * 256)
+
+        # Apply writes to game dir, then upgrade plugin to hud.hires_emblem -> compat file scheduled for delete.
+        for rel in res["writes"]:
+            dst = game / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(stage / rel, dst)
+        new_caps = f"{old_caps} hud.hires_emblem"
+        plugin(game, new_caps)
+        pkg2 = _make_package(pkgs, "CAR_HR_02", emblem=hires_emblem)
+        stage2 = self.tmp / "hires-stage-new"
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=({}, {})),
+            mock.patch.object(gui_assets, "read_strings", return_value={}),
+            mock.patch.object(gui_assets, "require_vanilla_stats"),
+        ):
+            res2 = worker_py.apply_manager(game, [{"type": "install", "package": pkg2.name}], pkgs, out_dir=stage2)
+        self.assertTrue(res2["ok"], res2.get("error"))
+        self.assertNotIn(compat_rel, res2["writes"])
+        self.assertIn(compat_rel, res2["deletes"])
+        self.assertIn(
+            r"emblem dsfcars\cars\forza.fh1.CAR_HR_01\emblem.dds",
+            (stage2 / "dsfcars/cars/glyphs.txt").read_text(encoding="utf-8"),
+        )
+
     def test_staged_legacy_plugin_reads_real_images_and_emblem(self) -> None:
         caps = "archive.packages archive.ids lua.packages"
         emblem_bytes = dds()

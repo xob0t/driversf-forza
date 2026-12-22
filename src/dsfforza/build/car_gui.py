@@ -54,6 +54,8 @@ CAP_GUI_PICTURES = "archive.gui_pictures"
 CAP_LOCALE_STRINGS = "locale.strings"
 CAP_HUD_FONTS = "hud.fonts"
 CAP_MULTI_EMBLEM = "hud.multi_emblem"
+CAP_HIRES_EMBLEM = "hud.hires_emblem"
+EMBLEM_COMPAT_GLOB = "emblem_compat_*.dds"
 # The generated gui.sp is only ever read through dsfcars.asi ([archive] redirect_list), whose CHNK
 # reader takes up to [archive] max_entries root entries (tools/asi/dsfcars.ini; mod_archive.cpp
 # g_max_entries), so there is room for a SPOI per picture, as in the vanilla gui.sp. With the
@@ -351,6 +353,8 @@ def clear(game: Path) -> None:
     shutil.rmtree(game / GENERATED, ignore_errors=True)
     for rel in (HUD_LUA, PICTURES_LIST, STRINGS_LIST, GLYPHS_LIST):
         (game / rel).unlink(missing_ok=True)
+    for compat in (game / GLYPHS_LIST.parent).glob(EMBLEM_COMPAT_GLOB):
+        compat.unlink(missing_ok=True)
     for a, b in _traffic_redirects(game):
         set_redirect(game, a, b)
 
@@ -372,16 +376,16 @@ def emblems(cars: list[dict]) -> dict[int, bytes]:
 
 
 def _select_emblems(
-    cars: list[dict], *, has_emblem: bool, multi: bool, log
-) -> tuple[dict[int, int], dict[bytes, bytes], list[Path]]:
+    cars: list[dict], *, has_emblem: bool, multi: bool, hires: bool, log
+) -> tuple[dict[int, int], dict[bytes, bytes], list[Path], list[bytes]]:
     from dsfforza.build import dsfcar
 
     g = _gui()
     own = emblems(cars)
     if has_emblem:
-        return dict.fromkeys(own, 1), {}, []
+        return dict.fromkeys(own, 1), {}, [], []
     if not own:
-        return {}, {}, []
+        return {}, {}, [], []
     by_payload: dict[bytes, list[int]] = {}
     for cid, data in sorted(own.items()):
         by_payload.setdefault(data, []).append(cid)
@@ -402,8 +406,46 @@ def _select_emblems(
     dropped = len(own) - len(slots)
     if dropped:
         log(f"{dropped} cars carry another garage card emblem: they keep the SF disc")
-    atlas = g.pack_emblem_atlas(payloads) if len(payloads) > 1 else payloads[0]
-    return slots, {g.FORZA_LOGO_UID: atlas}, paths
+    atlas = (
+        g.pack_emblem_atlas(payloads, hires=hires)
+        if (hires or len(payloads) > 1 or _is_tile_emblem(payloads[0]))
+        else payloads[0]
+    )
+    return slots, {g.FORZA_LOGO_UID: atlas}, paths, payloads
+
+
+def _is_tile_emblem(data: bytes) -> bool:
+    from dsfforza.build import dsfcar
+
+    try:
+        w, h, _, _ = dsfcar.dds_info(data)
+    except (ValueError, OSError):
+        return False
+    return (w, h) == _gui().EMBLEM_TILE_SIZE
+
+
+def _prepare_runtime_emblem_paths(
+    game: Path, emblem_paths: list[Path], emblem_payloads: list[bytes], *, hires: bool
+) -> list[Path]:
+    """Return paths to list in glyphs.txt; for older plugins lacking hud.hires_emblem, downscale
+    any 412x292 tile into a cached legacy 512x256 emblem_compat_<slot>.dds under dsfcars/cars/."""
+    g = _gui()
+    cars_dir = game / GLYPHS_LIST.parent
+    keep: set[Path] = set()
+    out: list[Path] = []
+    for idx, (src_path, data) in enumerate(zip(emblem_paths, emblem_payloads, strict=True), start=1):
+        if not hires and _is_tile_emblem(data):
+            compat = cars_dir / f"emblem_compat_{idx}.dds"
+            _fs.write_atomic(compat, g.emblem_to_legacy_dds(data))
+            out.append(compat)
+            keep.add(compat)
+        else:
+            out.append(src_path)
+    if cars_dir.is_dir():
+        for stale in cars_dir.glob(EMBLEM_COMPAT_GLOB):
+            if stale not in keep:
+                stale.unlink(missing_ok=True)
+    return out
 
 
 def _commit_generated_dir(game: Path, staged: Path | None) -> None:
@@ -523,6 +565,7 @@ def generate(
     rt_strings = CAP_LOCALE_STRINGS in caps
     rt_fonts = CAP_HUD_FONTS in caps
     multi_emblem = CAP_MULTI_EMBLEM in caps
+    hires_emblem = CAP_HIRES_EMBLEM in caps
 
     langs = languages(base)
     strings_by_lang = {lang: _read_strings_cached(base / LOCALE / lang / "global.fchunk") for lang in langs}
@@ -532,7 +575,14 @@ def generate(
     for lang_strings in strings_by_lang.values():
         used_strings |= lang_strings.keys()
     codes, has_emblem = font_state(base / FONTS)
-    shown, textures, emblem_paths = _select_emblems(cars, has_emblem=has_emblem, multi=multi_emblem, log=log)
+    shown, textures, emblem_paths, emblem_payloads = _select_emblems(
+        cars, has_emblem=has_emblem, multi=multi_emblem, hires=hires_emblem, log=log
+    )
+    if rt_fonts:
+        emblem_paths = _prepare_runtime_emblem_paths(game, emblem_paths, emblem_payloads, hires=hires_emblem)
+    elif (game / GLYPHS_LIST.parent).is_dir():
+        for stale in (game / GLYPHS_LIST.parent).glob(EMBLEM_COMPAT_GLOB):
+            stale.unlink(missing_ok=True)
 
     if rt_pictures or rt_fonts:
         hud, glyph_paths, new_strings, picture_paths = _plan_entries(cars, strings, codes, used_strings, emblem=shown)
