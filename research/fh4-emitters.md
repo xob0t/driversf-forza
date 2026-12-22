@@ -146,3 +146,20 @@ and Impreza 22B still lack a confirmed indicator assignment. Separate
 RGB channels in the multi-index and `_wrad` paths and full reproduction
 of the emitted colour and level remain open. These checks establish the
 material and package assignments only.
+
+## MX-5 rear indicators (confirmed runtime)
+
+Use `run-series.ps1 -Vm -Lights -ProbeIds '1' -Palette 0 -ShotSeconds 3`
+on the two dngvehicles.sp archives in `out/fh4-emitters/mx` and `mx-new`.
+In vm2-20261222-202412 the rear indicators did not respond. In
+vm2-20261222-202743, dark phases 10b, 16b and 17b show off, left only
+and right only on the player's 2016 MX-5. The comparison uses the same
+1600 x 922 camera frame and crop (525,527) to (1075,675).
+
+As a check on switching, average the screenshot's green byte over rows
+626..640 and columns 599..626 (left) and 971..998 (right). In those three
+frames the left means were 61.2, 61.3, 61.4 before and 64.3, 88.1, 64.3
+after. The right means were 60.4, 60.5, 60.4 before and 76.6, 76.8,
+93.1 after. Sampling a different instant can catch the indicator
+between flashes. These measurements check the side of the response only.
+The stationary brake test does not isolate centre brake switching.
