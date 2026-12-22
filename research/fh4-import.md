@@ -68,6 +68,38 @@ independently of the database. A passive lens can cover a working bulb
 without adding any new lamp function. Check `fh4.missing_lamp_functions`
 for missing head, tail, reverse or indicator roles.
 
+### Combined verification (Steam 1.478.564.0)
+
+In `out/fh4-systems`, compare the five builds from 3ce290e8 in `before`
+with `checked` and the standalone `rx-verified`. The latter two used the
+full database. The integration passes the PC database only to post-conversion
+handling and sound. Passing it to the disc geometry readers also changed
+cockpit placement on the controls, including the RX-7, without verifying
+the meaning of the PC camera offsets.
+
+| Car | Changed handling values | DSF sound bank bytes | Changed lens meshes | Garage image |
+| --- | ---: | ---: | ---: | --- |
+| HON_CivicR_04 | 53 | 352395 | 40 | Headlamp covers |
+| JAG_IPACE_18 | 51 | 330309 | 101 | Headlamp covers |
+| MAZ_MX5_16 | 50 | 304788 | 78 | Front lamps |
+| MAZ_RX7_97 | 43 | 290303 | 35 | Identical |
+| VW_94_IDR_18 | 47 | 328970 | 0 | Identical |
+
+All five passed lint and package checks with the same emblem, matching
+garage bars, changed VO3D and VSRT, and changed UPVH after wheel settling.
+The VW had identical mesh and material records. `compare.json` records
+the per-entry and aggregate render digests. Five FH1/FM4 builds in
+`disc-final` compared with `out/controls` drew identically in
+`out/rc/fh4-systems-final`.
+
+The MX-5 in vm2-20261222-193416 and vm1-20261222-194046 kept the same
+powertrain and changed the covers. The circular rear elements became
+visible behind the lenses. These runs predate camera isolation and the
+separate PC lens atlas family. The masked RX-7 in vm1-20261222-195007
+shows the rear panel with the lamp elements visible in day and night
+captures. The stationary idle and brake shots can look alike. These checks
+do not validate every emitter or its switching behaviour.
+
 ### Reproducing the earlier pilot builds
 
 Single builds still accept explicit `--make`, `--model` and `--tyre-model`

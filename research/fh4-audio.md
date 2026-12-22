@@ -208,3 +208,13 @@ metadata survey. Offline PCM checks covered all 26 selected RX-7
 recordings, 21 Viper FD recordings and the 23 electric recordings.
 In out/fh4-systems/rxa/sound/MAZ_RX7_97/report.json DSF template 274
 uses 8 of 9 engine loops and 7 of 17 exhaust loops at 818 to 7500 RPM.
+
+The follow-up resolves all 755 pairs of sets in
+`out/fh4-systems/sound-ranges.json`. All fall inside the VSVH reference
+limits, with 755 distinct Wwise namespaces. Deduplicating by shared bank
+and one-based stream gives 3,485 recordings. All decoded through the
+production reader to nonempty, non-silent 48 kHz PCM
+(`out/fh4-systems/sound-pcm.json`). The 13-second RX-7 Wwise preview
+contains 416,000 mono samples at 32 kHz, RMS 0.150 of full scale.
+The VM checks establish spooling and driving only. An in-game listening
+check and the complete FMOD mix remain open.

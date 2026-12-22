@@ -60,4 +60,17 @@ were finite, with a positive governor, redline above idle and one to six
 forward gears. On `MAZ_RX7_97` (424, host 278), 43 values changed. The
 result has 1284.12 kg, 7500 RPM, RWD, five speeds, a 4.1 final drive,
 0.16 s shifts and p160 of 141.14 world mph for 172 displayed mph.
-These checks cover the generated records only.
+The second pass with the FH4-only family lookup reproduced all 757
+sets of checked parameters and change counts.
+
+## RX-7 VM check (confirmed runtime)
+
+The dyno in vm1-20261222-193617 read back p160 as 141.14012146.
+The separate Lua displayedTopSpeed field returned 183.48214722. This
+field passes mph directly through the speed display function, whereas
+the driving HUD receives m/s (see the speed discussion in handling.md).
+The car reached 60 world mph in 3.67 s and 100 in 10.98 s, peaked at
+105.43 mph during this run and stopped under braking. These are one
+run's results, not a top speed test. See `out/fh4-systems/dyno.json`.
+Against the final masked RX-7, only the camera parameters 430, 431,
+432 and 434 differed in VO3D. The VSRT sound record was identical.
