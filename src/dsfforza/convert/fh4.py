@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, paint
+from dsfforza.convert import active_aero, fh4_lamps, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, panel_animation
@@ -57,6 +57,7 @@ def reader():
     exec(compile(tree, str(path), "exec"), ns)
     # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
+    fh4_lamps.bind(ns)
     return ns
 
 
@@ -463,6 +464,21 @@ def atlas_uv(uv, x, y, w, h):
     return [((x + u) / SIZE, (y + h - v) / SIZE) for u, v in pixels]
 
 
+def emitter_role(kind, part, name, params):
+    controller = fh4_lamps.emitter(kind, part, name, params)
+    if lamp := lamp_role(kind, part, name, params.shader_name):
+        # A red running surface can carry an indexed running or combined
+        # tail/brake signal. Keep other explicit model roles on conflicts.
+        if lamp == "drlred" and controller in ("taillightst", "taillight2S"):
+            return controller
+        return lamp
+    if name == "turn_signal" and part.endswith("r"):
+        return "indicator_right"
+    if name in EMITTERS:
+        return EMITTERS[name]
+    return controller
+
+
 def role(kind, part, mat):
     kind = part_type(kind)
     name = mat.name.lower().split("|")[0]
@@ -483,12 +499,8 @@ def role(kind, part, mat):
         return "gauge_emissive"
     if name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters:
         return "cockpit_badge"
-    if lamp := lamp_role(kind, part, name, mat.params.shader_name):
+    if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
-    if name == "turn_signal" and part.endswith("r"):
-        return "indicator_right"
-    if name in EMITTERS:
-        return EMITTERS[name]
     if lens(kind, part, mat):
         return "detail_glass_fh4"
     if name in {"gls_clear", "backfacinggeo"}:
