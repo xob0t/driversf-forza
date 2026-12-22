@@ -6980,6 +6980,130 @@ _SIGNATURES.update(
     }
 )
 
+# --- WAVE2 TRACK 3 ---
+
+_SIGNATURES.update(
+    {
+        "dsff_ima_encode_many": ([_C_I32_P, _C_I64, _C_I64_P, _C_I64, _C_I32, _C_U8_P], _C_I32),
+        "dsff_dash_triangles_blend": (
+            [
+                _C_FLT_P,
+                _C_FLT_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_I64,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_I64,
+                _C_U8_P,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+            ],
+            _C_I32,
+        ),
+        "dsff_dash_quad_blend_direct": (
+            [
+                _C_FLT_P,
+                _C_FLT_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+                _C_I32,
+                _C_I32,
+                _C_FLT_P,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_I32_P,
+                _C_I32_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_dash_write_image_ss2_lut": (
+            [
+                _C_FLT_P,
+                _C_I64,
+                _C_FLT_P,
+                _C_I64,
+                _C_U8_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_U8_P,
+                _C_I32,
+            ],
+            _C_I32,
+        ),
+        "dsff_wheel_paint_scale_apply": (
+            [_C_U8_P, _C_I32, _C_I32, _C_I16_P, _C_U8_P, _C_I32],
+            _C_I32,
+        ),
+        "dsff_dash_blur_roi": (
+            [
+                _C_FLT_P,
+                _C_I64,
+                _C_FLT_P,
+                _C_I64,
+                _C_I32,
+                _C_FLT_P,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_FLT_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_dash_cc_labels": ([_C_U8_P, _C_I32, _C_I32, _C_I32_P, ctypes.POINTER(_C_VOID_P)], _C_I32),
+        "dsff_dash_segment_labels": ([_C_U8_P, _C_I32, _C_I32, _C_I32_P, ctypes.POINTER(_C_VOID_P)], _C_I32),
+        "dsff_dash_hull": ([_C_U8_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, ctypes.POINTER(_C_VOID_P)], _C_I32),
+    }
+)
+
 
 def exposed_zone_map(
     tris: np.ndarray,
@@ -7670,3 +7794,442 @@ def grid_create_bvh(pts: np.ndarray, cell: float) -> GridHandle | None:
         null_i64,
     )
     return GridHandle(lib, int(h), int(pts_c.shape[0])) if h else None
+
+
+def ima_encode_many(x: np.ndarray, lengths: list[int] | np.ndarray, *, lookahead: bool = False) -> np.ndarray | None:
+    """Exact fused C++17+SSE2 replacement for `wwise_bank.encode_ima_many`."""
+    lib = load()
+    if lib is None:
+        return None
+    x_c = np.ascontiguousarray(x, dtype=np.int32)
+    if x_c.ndim != 2 or x_c.shape[1] != 64:
+        return None
+    len_c = np.ascontiguousarray(lengths, dtype=np.int64)
+    if len_c.ndim != 1:
+        return None
+    n_blocks = int(x_c.shape[0])
+    out = np.empty((n_blocks, 36), dtype=np.uint8)
+    rc = lib.dsff_ima_encode_many(
+        x_c.ctypes.data_as(_C_I32_P) if n_blocks else ctypes.cast(0, _C_I32_P),
+        n_blocks,
+        len_c.ctypes.data_as(_C_I64_P) if len_c.size else ctypes.cast(0, _C_I64_P),
+        int(len_c.size),
+        1 if lookahead else 0,
+        out.ctypes.data_as(_C_U8_P) if n_blocks else ctypes.cast(0, _C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return out
+
+
+def dash_triangles_blend(
+    dst_rgb: np.ndarray,
+    dst_alpha: np.ndarray | None,
+    *,
+    empty: bool,
+    pos_pts: np.ndarray | None,
+    pos_uv: np.ndarray | None,
+    neg_pts: np.ndarray | None,
+    neg_uv: np.ndarray | None,
+    mask_u8: np.ndarray | None,
+    rgb,
+    a_total: float,
+) -> bool:
+    """Exact fused C++17+SSE2 replacement for `dash_scene.Canvas.triangles` + `blend`."""
+    lib = load()
+    if lib is None:
+        return False
+    if dst_rgb.dtype != np.float32 or dst_rgb.ndim != 3 or dst_rgb.shape[2] != 3:
+        return False
+    if dst_rgb.strides[2] != 4 or dst_rgb.strides[1] != 12 or dst_rgb.strides[0] % 12 != 0:
+        return False
+    h, w = int(dst_rgb.shape[0]), int(dst_rgb.shape[1])
+    dst_stride_px = int(dst_rgb.strides[0] // 12)
+    if dst_alpha is not None and (
+        dst_alpha.dtype != np.float32
+        or dst_alpha.shape != (h, w)
+        or dst_alpha.strides[1] != 4
+        or dst_alpha.strides[0] != dst_stride_px * 4
+    ):
+        return False
+    null_d = ctypes.cast(0, _C_DBL_P)
+    null_u8 = ctypes.cast(0, _C_U8_P)
+    pp = np.ascontiguousarray(pos_pts, dtype=np.float64) if pos_pts is not None and len(pos_pts) else None
+    pu = np.ascontiguousarray(pos_uv, dtype=np.float64) if pos_uv is not None and len(pos_uv) else None
+    np_ = np.ascontiguousarray(neg_pts, dtype=np.float64) if neg_pts is not None and len(neg_pts) else None
+    nu = np.ascontiguousarray(neg_uv, dtype=np.float64) if neg_uv is not None and len(neg_uv) else None
+    mu = np.ascontiguousarray(mask_u8, dtype=np.uint8) if mask_u8 is not None else None
+    rc = lib.dsff_dash_triangles_blend(
+        dst_rgb.ctypes.data_as(_C_FLT_P),
+        dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P),
+        dst_stride_px,
+        h,
+        w,
+        1 if empty else 0,
+        pp.ctypes.data_as(_C_DBL_P) if pp is not None else null_d,
+        pu.ctypes.data_as(_C_DBL_P) if pu is not None else null_d,
+        int(pp.shape[0]) if pp is not None else 0,
+        np_.ctypes.data_as(_C_DBL_P) if np_ is not None else null_d,
+        nu.ctypes.data_as(_C_DBL_P) if nu is not None else null_d,
+        int(np_.shape[0]) if np_ is not None else 0,
+        mu.ctypes.data_as(_C_U8_P) if mu is not None else null_u8,
+        float(np.float32(rgb[0])),
+        float(np.float32(rgb[1])),
+        float(np.float32(rgb[2])),
+        float(np.float32(a_total)),
+    )
+    return rc == 0
+
+
+def dash_quad_blend_direct(
+    dst_rgb: np.ndarray,
+    dst_alpha: np.ndarray | None,
+    buf_x0: int,
+    buf_y0: int,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    mat: np.ndarray,
+    t: np.ndarray,
+    ox: float,
+    oy: float,
+    scale: float,
+    colour,
+    op: float,
+    tex,
+    *,
+    square_alpha: bool = False,
+    empty: bool = False,
+    pres_w: float = 1280.0,
+    pres_h: float = 720.0,
+    alpha_box: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int] | None:
+    """Exact fused C++17+SSE2 direct quad rasterizer + source-over blend into Canvas buffers."""
+    lib = load()
+    if lib is None:
+        return None
+    if dst_rgb.dtype != np.float32 or dst_rgb.ndim != 3 or dst_rgb.shape[2] != 3:
+        return None
+    if dst_rgb.strides[2] != 4 or dst_rgb.strides[1] != 12 or dst_rgb.strides[0] % 12 != 0:
+        return None
+    dst_stride_px = int(dst_rgb.strides[0] // 12)
+    if dst_alpha is not None and (
+        dst_alpha.dtype != np.float32
+        or dst_alpha.shape != dst_rgb.shape[:2]
+        or dst_alpha.strides[1] != 4
+        or dst_alpha.strides[0] != dst_stride_px * 4
+    ):
+        return None
+    if x0 < buf_x0 or y0 < buf_y0 or x1 > buf_x0 + dst_rgb.shape[1] or y1 > buf_y0 + dst_rgb.shape[0]:
+        return None
+    has_xform = 0
+    pu = pv = 0.0
+    su = sv = 1.0
+    img = None
+    if tex is not None:
+        if isinstance(tex, tuple):
+            _, img, (pu, pv, su, sv) = tex
+            has_xform = 1
+        else:
+            img = tex
+        if img.ndim != 3 or img.shape[2] != 4:
+            return None
+        img = img if (img.dtype == np.float32 and img.flags.c_contiguous) else np.ascontiguousarray(img, np.float32)
+    c0 = float(np.float32(colour[0]))
+    c1 = float(np.float32(colour[1]))
+    c2 = float(np.float32(colour[2]))
+    op_a = float(np.float32(np.float32(colour[3]) * op))
+    hy0 = _C_I32(0)
+    hy1 = _C_I32(0)
+    if img is not None:
+        ih, iw = int(img.shape[0]), int(img.shape[1])
+        tx0, tx1, ty0, ty1 = alpha_box if alpha_box is not None else (0, iw, 0, ih)
+    else:
+        ih = iw = tx0 = tx1 = ty0 = ty1 = 0
+    rc = lib.dsff_dash_quad_blend_direct(
+        dst_rgb.ctypes.data_as(_C_FLT_P),
+        dst_alpha.ctypes.data_as(_C_FLT_P) if dst_alpha is not None else ctypes.cast(0, _C_FLT_P),
+        dst_stride_px,
+        int(buf_x0),
+        int(buf_y0),
+        int(x0),
+        int(x1),
+        int(y0),
+        int(y1),
+        float(mat[0, 0]),
+        float(mat[0, 1]),
+        float(mat[1, 0]),
+        float(mat[1, 1]),
+        float(t[0]),
+        float(t[1]),
+        float(ox),
+        float(oy),
+        float(scale),
+        float(pres_w),
+        float(pres_h),
+        c0,
+        c1,
+        c2,
+        op_a,
+        1 if square_alpha else 0,
+        1 if empty else 0,
+        img.ctypes.data_as(_C_FLT_P) if img is not None else ctypes.cast(0, _C_FLT_P),
+        ih,
+        iw,
+        int(tx0),
+        int(tx1),
+        int(ty0),
+        int(ty1),
+        has_xform,
+        float(pu),
+        float(pv),
+        float(su),
+        float(sv),
+        ctypes.byref(hy0),
+        ctypes.byref(hy1),
+    )
+    if rc != 0:
+        return None
+    return int(hy0.value), int(hy1.value)
+
+
+def dash_blur_roi(
+    a: np.ndarray,
+    weight: np.ndarray,
+    k: np.ndarray,
+    iy0: int,
+    iy1: int,
+    ix0: int,
+    ix1: int,
+    oy0: int,
+    oy1: int,
+    ox0: int,
+    ox1: int,
+    top_pad: int,
+    bot_pad: int,
+    left_pad: int,
+    right_pad: int,
+    *,
+    mul_w_out: bool = False,
+) -> np.ndarray | None:
+    """Exact C++ ROI Gaussian blur without Python p0 allocation, optional output weight multiply."""
+    lib = load()
+    if lib is None or a.ndim != 3 or weight.ndim != 2:
+        return None
+    c = int(a.shape[2])
+    a_c = a if (a.dtype == np.float32 and a.flags.c_contiguous) else np.ascontiguousarray(a, np.float32)
+    w_c = (
+        weight
+        if (weight.dtype == np.float32 and weight.flags.c_contiguous)
+        else np.ascontiguousarray(weight, np.float32)
+    )
+    k_c = k if (k.dtype == np.float32 and k.flags.c_contiguous) else np.ascontiguousarray(k, np.float32)
+    oh, ow = oy1 - oy0, ox1 - ox0
+    out = np.empty((oh, ow, c), dtype=np.float32)
+    rc = lib.dsff_dash_blur_roi(
+        a_c.ctypes.data_as(_C_FLT_P),
+        int(a_c.shape[1]) * c,
+        w_c.ctypes.data_as(_C_FLT_P),
+        int(w_c.shape[1]),
+        c,
+        k_c.ctypes.data_as(_C_FLT_P),
+        int(k_c.size),
+        int(iy0),
+        int(iy1),
+        int(ix0),
+        int(ix1),
+        int(oy0),
+        int(oy1),
+        int(ox0),
+        int(ox1),
+        int(top_pad),
+        int(bot_pad),
+        int(left_pad),
+        int(right_pad),
+        1 if mul_w_out else 0,
+        out.ctypes.data_as(_C_FLT_P),
+    )
+    return out if rc == 0 else None
+
+
+def dash_cc_labels(mask: np.ndarray, *, need_labels: bool = True):
+    """Exact C++ 8-connected components matching `digital_dash._labels` and `_components`."""
+    lib = load()
+    if lib is None or mask.ndim != 2:
+        return None
+    h, w = int(mask.shape[0]), int(mask.shape[1])
+    m_c = (
+        mask.view(np.uint8)
+        if (mask.dtype == np.bool_ and mask.flags.c_contiguous)
+        else np.ascontiguousarray(mask, np.uint8)
+    )
+    labels = np.empty((h, w), dtype=np.int32) if need_labels else None
+    boxes_p = _C_VOID_P()
+    n_labs = lib.dsff_dash_cc_labels(
+        m_c.ctypes.data_as(_C_U8_P) if m_c.size else ctypes.cast(0, _C_U8_P),
+        h,
+        w,
+        labels.ctypes.data_as(_C_I32_P) if (labels is not None and labels.size) else ctypes.cast(0, _C_I32_P),
+        ctypes.byref(boxes_p),
+    )
+    try:
+        if n_labs < 0:
+            return None
+        if n_labs == 0:
+            boxes = []
+        else:
+            arr = _take_array(boxes_p.value or 0, int(n_labs) * 4, np.int32).reshape(int(n_labs), 4)
+            boxes = [tuple(r) for r in arr.tolist()]
+        return (labels, boxes) if need_labels else boxes
+    finally:
+        if boxes_p.value:
+            lib.dsff_accel_free(boxes_p.value)
+
+
+def dash_segment_labels(mask: np.ndarray):
+    """Exact C++ replacement for `digital_dash._segment_labels`."""
+    lib = load()
+    if lib is None or mask.ndim != 2:
+        return None
+    h, w = int(mask.shape[0]), int(mask.shape[1])
+    m_c = (
+        mask.view(np.uint8)
+        if (mask.dtype == np.bool_ and mask.flags.c_contiguous)
+        else np.ascontiguousarray(mask, np.uint8)
+    )
+    labels = np.empty((h, w), dtype=np.int32)
+    boxes_p = _C_VOID_P()
+    n_labs = lib.dsff_dash_segment_labels(
+        m_c.ctypes.data_as(_C_U8_P) if m_c.size else ctypes.cast(0, _C_U8_P),
+        h,
+        w,
+        labels.ctypes.data_as(_C_I32_P) if labels.size else ctypes.cast(0, _C_I32_P),
+        ctypes.byref(boxes_p),
+    )
+    try:
+        if n_labs < 0:
+            return None
+        if n_labs == 0:
+            boxes = []
+        else:
+            arr = _take_array(boxes_p.value or 0, int(n_labs) * 4, np.int32).reshape(int(n_labs), 4)
+            boxes = [tuple(r) for r in arr.tolist()]
+        return labels, boxes
+    finally:
+        if boxes_p.value:
+            lib.dsff_accel_free(boxes_p.value)
+
+
+def dash_hull(group: np.ndarray, x0: int, y0: int, *, corners: bool = True) -> list | None:
+    """Exact C++ Andrew's monotone chain matching `digital_dash._hull`."""
+    lib = load()
+    if lib is None or group.ndim != 2:
+        return None
+    gh, gw = int(group.shape[0]), int(group.shape[1])
+    g_c = (
+        group.view(np.uint8)
+        if (group.dtype == np.bool_ and group.flags.c_contiguous)
+        else np.ascontiguousarray(group, np.uint8)
+    )
+    pts_p = _C_VOID_P()
+    n_pts = lib.dsff_dash_hull(
+        g_c.ctypes.data_as(_C_U8_P) if g_c.size else ctypes.cast(0, _C_U8_P),
+        gh,
+        gw,
+        int(x0),
+        int(y0),
+        1 if corners else 0,
+        ctypes.byref(pts_p),
+    )
+    try:
+        if n_pts < 0:
+            return None
+        if n_pts == 0:
+            return []
+        arr = _take_array(pts_p.value or 0, int(n_pts) * 2, np.float64).reshape(int(n_pts), 2)
+        if corners:
+            return [(int(x), int(y)) for x, y in arr.tolist()]
+        return [(x, y) for x, y in arr.tolist()]
+    finally:
+        if pts_p.value:
+            lib.dsff_accel_free(pts_p.value)
+
+
+def dash_write_image_ss2_lut(
+    src_rgb: np.ndarray,
+    dst: np.ndarray,
+    *,
+    src_alpha: np.ndarray | None = None,
+    lut: np.ndarray | None = None,
+) -> bool:
+    """Fused ss=2 2x2 box-filter + optional alpha unpremultiply + exact LUT/linear uint8 write."""
+    lib = load()
+    if lib is None:
+        return False
+    if src_rgb.dtype != np.float32 or src_rgb.ndim != 3 or src_rgb.shape[2] != 3:
+        return False
+    if src_rgb.strides[2] != 4 or src_rgb.strides[1] != 12 or src_rgb.strides[0] % 12 != 0:
+        return False
+    dst_ch = 4 if src_alpha is not None else 3
+    if dst.dtype != np.uint8 or dst.ndim != 3 or dst.shape[2] != dst_ch:
+        return False
+    if dst.strides[2] != 1 or dst.strides[1] != dst_ch or dst.strides[0] % dst_ch != 0:
+        return False
+    out_h, out_w = int(dst.shape[0]), int(dst.shape[1])
+    if src_rgb.shape[0] < out_h * 2 or src_rgb.shape[1] < out_w * 2:
+        return False
+    a_ptr = ctypes.cast(0, _C_FLT_P)
+    a_stride = 0
+    if src_alpha is not None:
+        if (
+            src_alpha.dtype != np.float32
+            or src_alpha.ndim != 2
+            or src_alpha.shape[0] < out_h * 2
+            or src_alpha.shape[1] < out_w * 2
+            or src_alpha.strides[1] != 4
+            or src_alpha.strides[0] % 4 != 0
+        ):
+            return False
+        a_ptr = src_alpha.ctypes.data_as(_C_FLT_P)
+        a_stride = int(src_alpha.strides[0] // 4)
+    lut_c = None
+    if lut is not None:
+        lut_c = lut if (lut.dtype == np.uint8 and lut.flags.c_contiguous) else np.ascontiguousarray(lut, np.uint8)
+    rc = lib.dsff_dash_write_image_ss2_lut(
+        src_rgb.ctypes.data_as(_C_FLT_P),
+        int(src_rgb.strides[0] // 12),
+        a_ptr,
+        a_stride,
+        dst.ctypes.data_as(_C_U8_P),
+        int(dst.strides[0] // dst_ch),
+        dst_ch,
+        out_h,
+        out_w,
+        lut_c.ctypes.data_as(_C_U8_P) if lut_c is not None else ctypes.cast(0, _C_U8_P),
+        int(lut_c.size) if lut_c is not None else 0,
+    )
+    return rc == 0
+
+
+def wheel_paint_scale_apply(rgba: np.ndarray, label: np.ndarray, luts: np.ndarray) -> bool:
+    """In-place wheel PaintScale LUT application matching dsf_materials._wheel_paint_scale."""
+    lib = load()
+    if lib is None:
+        return False
+    if rgba.dtype != np.uint8 or rgba.ndim != 3 or rgba.shape[2] != 4 or not rgba.flags.c_contiguous:
+        return False
+    h, w = int(rgba.shape[0]), int(rgba.shape[1])
+    if label.dtype != np.int16 or label.shape != (h, w) or not label.flags.c_contiguous:
+        return False
+    if luts.dtype != np.uint8 or luts.ndim != 2 or luts.shape[1] != 256 or not luts.flags.c_contiguous:
+        return False
+    rc = lib.dsff_wheel_paint_scale_apply(
+        rgba.ctypes.data_as(_C_U8_P),
+        h,
+        w,
+        label.ctypes.data_as(_C_I16_P),
+        luts.ctypes.data_as(_C_U8_P),
+        int(luts.shape[0]),
+    )
+    return rc == 0

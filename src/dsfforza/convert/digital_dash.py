@@ -535,14 +535,61 @@ def _block_values(a, c: int, fill):
     return a.reshape(rows, c, cols, c).transpose(0, 2, 1, 3).reshape(rows, cols, c * c)
 
 
-def _blur(a, weight, sigma: float, *, roi: tuple[int, int, int, int] | None = None, crop_out: bool = False):
+def _blur_fallback(a, weight, k, iy0, iy1, ix0, ix1, oh, ow, top_pad, bot_pad, left_pad, right_pad, c):
+    from dsfforza import _accel
+
+    w_sub = weight[iy0:iy1, ix0:ix1]
+    ih, iw = iy1 - iy0, ix1 - ix0
+    m = len(k)
+    p0 = np.empty((top_pad + ih + bot_pad, iw, c + 1), np.float32)
+    if top_pad:
+        p0[:top_pad].fill(0.0)
+    if bot_pad:
+        p0[top_pad + ih :].fill(0.0)
+    np.multiply(a[iy0:iy1, ix0:ix1], w_sub[..., None], out=p0[top_pad : top_pad + ih, :, :c])
+    p0[top_pad : top_pad + ih, :, c] = w_sub
+    res = _accel.dash_blur(p0, k, left_pad, right_pad, oh, ow)
+    if res is not None:
+        return res
+    res = np.empty((oh, ow, c), np.float32)
+    strip = max(1, (1 << 15) // max(1, iw * (c + 1)))
+    for sy0 in range(0, oh, strip):
+        sy1 = min(oh, sy0 + strip)
+        sh = sy1 - sy0
+        acc0 = np.zeros((sh, iw, c + 1), np.float32)
+        scratch0 = np.empty_like(acc0)
+        for t in range(m):
+            np.multiply(p0[sy0 + t : sy1 + t], k[t], out=scratch0)
+            acc0 += scratch0
+        p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
+        acc1 = np.zeros((sh, ow, c + 1), np.float32)
+        scratch1 = np.empty_like(acc1)
+        for t in range(m):
+            np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
+            acc1 += scratch1
+        res[sy0:sy1] = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
+    return res
+
+
+def _blur(
+    a,
+    weight,
+    sigma: float,
+    *,
+    roi: tuple[int, int, int, int] | None = None,
+    crop_out: bool = False,
+    mul_w_out: bool = False,
+):
     """`a` (H, W, C) blurred by a Gaussian of `sigma` pixels, each pixel counted by its
     `weight` (H, W): pixels of weight 0 (off the displays) don't bleed in."""
     if sigma <= 0:
         if crop_out and roi is not None:
             ry0, ry1, rx0, rx1 = roi
-            return a[max(0, ry0) : min(a.shape[0], ry1), max(0, rx0) : min(a.shape[1], rx1)]
-        return a
+            y0, y1 = max(0, ry0), min(a.shape[0], ry1)
+            x0, x1 = max(0, rx0), min(a.shape[1], rx1)
+            out = a[y0:y1, x0:x1]
+            return out * weight[y0:y1, x0:x1, None] if mul_w_out else out
+        return a * weight[..., None] if mul_w_out else a
     r = int(math.ceil(3 * sigma))
     k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
     h, w, c = a.shape
@@ -564,42 +611,35 @@ def _blur(a, weight, sigma: float, *, roi: tuple[int, int, int, int] | None = No
         ox0, ox1 = max(0, int(xs[0]) - r), min(w, int(xs[-1]) + 1 + r)
     iy0, iy1 = max(0, oy0 - r), min(h, oy1 + r)
     ix0, ix1 = max(0, ox0 - r), min(w, ox1 + r)
-    w_sub = weight[iy0:iy1, ix0:ix1]
-    ih, iw = iy1 - iy0, ix1 - ix0
-    m = len(k)
+    oh, ow = oy1 - oy0, ox1 - ox0
     top_pad = r - (oy0 - iy0)
     bot_pad = r - (iy1 - oy1)
-    p0 = np.empty((top_pad + ih + bot_pad, iw, c + 1), np.float32)
-    if top_pad:
-        p0[:top_pad].fill(0.0)
-    if bot_pad:
-        p0[top_pad + ih :].fill(0.0)
-    np.multiply(a[iy0:iy1, ix0:ix1], w_sub[..., None], out=p0[top_pad : top_pad + ih, :, :c])
-    p0[top_pad : top_pad + ih, :, c] = w_sub
-    oh, ow = oy1 - oy0, ox1 - ox0
     left_pad = r - (ox0 - ix0)
     right_pad = r - (ix1 - ox1)
     from dsfforza import _accel
 
-    res = _accel.dash_blur(p0, k, left_pad, right_pad, oh, ow)
+    res = _accel.dash_blur_roi(
+        a,
+        weight,
+        k,
+        iy0,
+        iy1,
+        ix0,
+        ix1,
+        oy0,
+        oy1,
+        ox0,
+        ox1,
+        top_pad,
+        bot_pad,
+        left_pad,
+        right_pad,
+        mul_w_out=mul_w_out,
+    )
     if res is None:
-        res = np.empty((oh, ow, c), np.float32)
-        strip = max(1, (1 << 15) // max(1, iw * (c + 1)))
-        for sy0 in range(0, oh, strip):
-            sy1 = min(oh, sy0 + strip)
-            sh = sy1 - sy0
-            acc0 = np.zeros((sh, iw, c + 1), np.float32)
-            scratch0 = np.empty_like(acc0)
-            for t in range(m):
-                np.multiply(p0[sy0 + t : sy1 + t], k[t], out=scratch0)
-                acc0 += scratch0
-            p1 = np.pad(acc0, ((0, 0), (left_pad, right_pad), (0, 0)))
-            acc1 = np.zeros((sh, ow, c + 1), np.float32)
-            scratch1 = np.empty_like(acc1)
-            for t in range(m):
-                np.multiply(p1[:, t : t + ow], k[t], out=scratch1)
-                acc1 += scratch1
-            res[sy0:sy1] = acc1[..., :c] / np.maximum(acc1[..., c : c + 1], np.float32(1e-6))
+        res = _blur_fallback(a, weight, k, iy0, iy1, ix0, ix1, oh, ow, top_pad, bot_pad, left_pad, right_pad, c)
+        if mul_w_out:
+            np.multiply(res, weight[oy0:oy1, ox0:ox1, None], out=res)
     if crop_out or (oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w):
         return res
     out = np.zeros((h, w, c), np.float32)
@@ -645,6 +685,27 @@ def _lower_median_valid(vals: np.ndarray, valid: np.ndarray, out_fill: float = n
     return out
 
 
+def _bar_cell_steps(
+    first, lit, count, ev_step, c: int, cy0: int, cy1: int, cx0: int, cx1: int, ry0: int, ry1: int, rx0: int, rx1: int
+):
+    shape = count.shape
+    steps0 = np.full(shape, np.nan, np.float32)
+    first_roi, lit_roi, count_roi = first[cy0:cy1, cx0:cx1], lit[cy0:cy1, cx0:cx1], count[cy0:cy1, cx0:cx1]
+    steps0[cy0:cy1, cx0:cx1] = _lower_median_valid(first_roi, lit_roi)
+    steps = [steps0]
+    for level in range(1, CHANGES):
+        s_out = np.full(shape, np.nan, np.float32)
+        ev_roi = ev_step[level, ry0:ry1, rx0:rx1]
+        if (ev_roi >= 0).any():
+            later_roi = _block_values(ev_roi, c, -1).astype(np.float32)
+            valid_g = lit_roi & (later_roi >= 0)
+            has = (later_roi >= 0).sum(-1) * 2 >= np.maximum(count_roi, 1)
+            mid = _lower_median_valid(later_roi - first_roi, valid_g)
+            s_out[cy0:cy1, cx0:cx1] = np.where(has & (count_roi > 0), steps0[cy0:cy1, cx0:cx1] + mid, np.nan)
+        steps.append(s_out)
+    return np.stack([np.where(np.isnan(s), -1, s) for s in steps]).astype(np.int32)
+
+
 def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
     """What the rpm changes, filtered onto cells of c x c render-target pixels: (rest,
     colours, steps, drawn). Per cell, `rest` and each `colours[level]` are the mean colours
@@ -660,7 +721,7 @@ def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
     n = _blocks(weight, c)
     per = np.maximum(n, 1)[..., None]
     sigma = CELL_BLUR * c if c > 1 else 0.0
-    first = _block_values(np.where(ev_step[0] >= 0, ev_step[0], -1), c, -1).astype(np.float32)
+    first = _block_values(ev_step[0], c, -1).astype(np.float32)
     lit = first >= 0
     count = lit.sum(-1)
     h_img, w_img = shown.shape
@@ -680,34 +741,30 @@ def bar_cells(base, ev_step, ev_col, shown, c: int, blocked=None, detail=None):
     cx0, cx1 = int(cx[0]), int(cx[-1]) + 1
     ry0, ry1 = cy0 * c, min(h_img, cy1 * c)
     rx0, rx1 = cx0 * c, min(w_img, cx1 * c)
-    roi = (ry0, ry1, rx0, rx1)
-    w_roi = weight[ry0:ry1, rx0:rx1, None]
+    r_pad = int(math.ceil(3 * sigma)) if sigma > 0 else 0
+    sy0, sy1 = max(0, ry0 - r_pad), min(h_img, ry1 + r_pad)
+    sx0, sx1 = max(0, rx0 - r_pad), min(w_img, rx1 + r_pad)
+    roi_sub = (ry0 - sy0, ry1 - sy0, rx0 - sx0, rx1 - sx0)
+    w_crop = np.ascontiguousarray(weight[sy0:sy1, sx0:sx1])
     per_roi = per[cy0:cy1, cx0:cx1]
 
-    def _blur_cells(img_in):
+    def _blur_cells(img_sub):
         out_c = np.zeros((*n.shape, 3), np.float32)
-        bl = _blur(img_in, weight, sigma, roi=roi, crop_out=True)
-        np.multiply(bl, w_roi, out=bl)
+        bl = _blur(img_sub, w_crop, sigma, roi=roi_sub, crop_out=True, mul_w_out=True)
         out_c[cy0:cy1, cx0:cx1] = _blocks(bl, c) / per_roi
         return out_c
 
-    rest = _blur_cells(base[..., :3])
-    state, colours = base[..., :3], []
+    base_sub = np.ascontiguousarray(base[sy0:sy1, sx0:sx1, :3])
+    rest = _blur_cells(base_sub)
+    state, colours = base_sub, []
     for level in range(CHANGES):
-        has_ev = ev_step[level] >= 0
+        has_ev = ev_step[level, sy0:sy1, sx0:sx1] >= 0
         if has_ev.any():
-            state = np.where(has_ev[..., None], ev_col[level], state)
+            state = np.where(has_ev[..., None], ev_col[level, sy0:sy1, sx0:sx1], state)
             colours.append(_blur_cells(state))
         else:
             colours.append(colours[-1] if colours else rest)
-    steps = [_lower_median_valid(first, lit)]
-    for level in range(1, CHANGES):
-        later = _block_values(ev_step[level], c, -1).astype(np.float32)
-        valid_g = lit & (later >= 0)
-        has = (later >= 0).sum(-1) * 2 >= np.maximum(count, 1)
-        mid = _lower_median_valid(later - first, valid_g)
-        steps.append(np.where(has & (count > 0), steps[0] + mid, np.nan))
-    steps = np.stack([np.where(np.isnan(s), -1, s) for s in steps]).astype(np.int32)
+    steps = _bar_cell_steps(first, lit, count, ev_step, c, cy0, cy1, cx0, cx1, ry0, ry1, rx0, rx1)
     change = np.abs(colours[0] - rest).max(-1)
     detail = static_detail(base, ev_step, shown, c) if detail is None else detail
     covers = _blocks(detail.astype(np.float32), c) > STATIC_SHARE * c * c
@@ -807,6 +864,11 @@ def _mask_runs_cropped(mask):
 def _labels(mask):
     """The 8-connected groups of a boolean mask: (label image, -1 off the mask; their
     bounding boxes (x0, x1, y0, y1) by label)."""
+    from dsfforza import _accel
+
+    fast = _accel.dash_cc_labels(mask, need_labels=True)
+    if fast is not None:
+        return fast
     h, w = mask.shape
     labels = np.full((h, w), -1, np.int32)
     got = _mask_runs_cropped(mask)
@@ -834,6 +896,11 @@ def _labels(mask):
 
 def _components(mask) -> list:
     """Bounding boxes (x0, x1, y0, y1) of the 8-connected groups of a boolean mask."""
+    from dsfforza import _accel
+
+    fast = _accel.dash_cc_labels(mask, need_labels=False)
+    if fast is not None:
+        return fast
     got = _mask_runs_cropped(mask)
     if got is None:
         return []
@@ -859,6 +926,11 @@ def _components(mask) -> list:
 def _hull(group, x0: int, y0: int, corners: bool = True) -> list:
     """Convex hull of the True pixels of `group` (a mask whose top left pixel is (x0, y0)):
     of their corners (a polygon covering them), or of their centres."""
+    from dsfforza import _accel
+
+    fast = _accel.dash_hull(group, x0, y0, corners=corners)
+    if fast is not None:
+        return fast
     col_any = group.any(axis=0)
     xs = np.flatnonzero(col_any)
     if not len(xs):
@@ -951,6 +1023,11 @@ def _segment_labels(mask):
     """The parts of a boolean mask joined only by bridges a pixel or two wide (the
     antialiased pixels under a segmented bar's separators): the mask opened (eroded by a
     pixel, labelled, grown back by two inside the mask). Pixels of no part are -1."""
+    from dsfforza import _accel
+
+    fast = _accel.dash_segment_labels(mask)
+    if fast is not None:
+        return fast
     m = np.pad(mask, 1)
     core = mask & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
     labels, _ = _labels(core)

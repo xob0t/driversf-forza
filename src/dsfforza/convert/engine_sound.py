@@ -550,6 +550,12 @@ def vanilla_index(
     data = {"key": key, "pck": str(pck) if pck else None, "reserved": sorted(reserved), "banks": banks}
     write_atomic(cache, json.dumps(data).encode())
     data["reserved"] = reserved
+    try:
+        cache_mtime = cache.stat().st_mtime_ns
+    except OSError:
+        cache_mtime = -1
+    _VANILLA_INDEX_MEMO.clear()
+    _VANILLA_INDEX_MEMO[(str(cache), key, cache_mtime)] = data
     return data
 
 
@@ -616,14 +622,27 @@ class ForzaLoop:
     rpm_max: int
     volume: float
     rate: int
-    pcm: np.ndarray  # float, channel 0, -1..1
+    pcm: np.ndarray | None  # float, channel 0, -1..1 (or lazily loaded from _wav_path)
     ht_order: int | None = None  # position in the HT group before dropping muted/missing loops
+    _wav_path: Path | None = field(default=None, repr=False, compare=False)
+
+    def __getattribute__(self, item: str):
+        val = super().__getattribute__(item)
+        if item in ("pcm", "rate") and super().__getattribute__("pcm") is None:
+            path = super().__getattribute__("_wav_path")
+            if path is not None:
+                pcm, rate = read_wav(path)
+                object.__setattr__(self, "pcm", pcm)
+                object.__setattr__(self, "rate", rate)
+                object.__setattr__(self, "_wav_path", None)
+                return pcm if item == "pcm" else rate
+        return val
 
 
 def read_wav(path: Path) -> tuple[np.ndarray, int]:
     with wave.open(str(path), "rb") as w:
         ch, rate = w.getnchannels(), w.getframerate()
-        x = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float64) / 32768
+        x = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float64) * (1.0 / 32768.0)
     return x.reshape(-1, ch)[:, 0], rate
 
 
@@ -870,8 +889,10 @@ def forza_engine(
                     lp.rpm_min,
                     lp.rpm_max,
                     lp.volume,
-                    *read_wav(by_index[lp.index])[::-1],
+                    0,
+                    None,
                     ht_order=order,
+                    _wav_path=by_index[lp.index],
                 )
                 for order, lp in matched
                 if lp.volume > 0
@@ -1509,11 +1530,11 @@ def pitch_ranges(bank: wb.Bank, vsvh: bytes) -> dict[str, dict]:
     out = {}
     for name, rows in slot_curves(bank, vsvh).items():
         loops, all_ratios = [], []
-        gains = np.array([[curve_at(xf, g) / 255 for g in grid] if xf else [1.0] * len(grid) for _, _, xf in rows])
-        cents = np.array([[curve_at(pitch, g) for g in grid] for _, pitch, _ in rows])
+        gains = np.array([curve_at_many(xf, grid) / 255.0 if xf else np.ones(len(grid)) for _, _, xf in rows])
+        cents_arr = np.array([curve_at_many(pitch, grid) for _, pitch, _ in rows])
         active = gains.max(axis=0) > 0.01
         cols = np.flatnonzero(active) if active.any() else np.arange(len(grid))
-        main = 2 ** (cents[gains[:, cols].argmax(axis=0), cols] / 1200)
+        main = 2 ** (cents_arr[gains[:, cols].argmax(axis=0), cols] / 1200)
         for (s, pitch, _xf), gain in zip(rows, gains):
             live = grid[gain > 0.01]
             if not len(live):
@@ -1811,10 +1832,11 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         emission, loops, chosen, _raw_rms, pcms = picked[name]
         rows, dec_rms = [], []
         for k, (slot, loop, pcm) in enumerate(zip(slots, chosen, pcms)):
-            wem = template.with_data(next(encoded), RATE).build()
+            enc = next(encoded)
+            wem = template.with_data(enc, RATE).build()
             new_media[slot.media] = wem
             new_rpm[slot.media] = float(loop.rpm)
-            dec_pcm = wb.Wem.parse(wem).pcm_arrays()[0].astype(np.float64) / 32768
+            dec_pcm = wb.decode_ima_arrays(enc, 1)[0].astype(np.float64) * (1.0 / 32768.0)
             dec_rms.append(rms(dec_pcm))
             decoded.append((f"{name}{k}_{loop.rpm:05d}rpm_{loop.name}.wav", dec_pcm))
             rows.append(
@@ -1924,6 +1946,12 @@ def build_sound(
     engine_rpm: the car's (p40, p42, p364), for the top of the vehicle_rpm range
     (vehicle_rpm_span); the car's p596 must be 0 (port_car.fit_forza_sound sets it)."""
     bank = wb.Bank.parse(sbak)
+    host_snapshot = wb.Bank(
+        [list(s) for s in bank.sections],
+        [[m, b"1" if w else b""] for m, w in bank.media],
+        [wb.HircObject(o.type, o.id, o.body, dict(o.info)) for o in bank.objects],
+        bank.data_align,
+    )
     template_vsvh = bytes(vsvh)
     vsvh = bytearray(vsvh)
     sets = loop_sets(bank, vsvh)
@@ -1980,7 +2008,7 @@ def build_sound(
     ids = bank_ids(bank, references=False)
     mapping = fresh_ids(namespace, tag, ids, reserved)
     new_bank = mapping.pop(old_bank)
-    bank.remap_ids(mapping)
+    bank.remap_ids(mapping, reparse=False)
     bank.set_bank_id(new_bank, (bank_name or tag)[:60])
     patched = []
     for off in EVENT_FIELDS:
@@ -1990,8 +2018,9 @@ def build_sound(
             patched.append(f"+{off:02X}")
     raw = bank.build()
     new = wb.Bank.parse(raw)
-    problems = new.validate()
-    problems += same_structure(wb.Bank.parse(structure), new, mapping, old_bank)
+    problems = new.validate_parsed(raw)
+    host_ref = wb.Bank.parse(structure) if motor else host_snapshot
+    problems += same_structure(host_ref, new, mapping, old_bank)
     problems += lint_bank(new, bytes(vsvh))
     if problems:
         raise RuntimeError("rebuilt bank invalid: " + "; ".join(problems[:5]))

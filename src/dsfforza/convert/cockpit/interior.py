@@ -1202,6 +1202,23 @@ def convert_interior(
         return builder_cur, sz, rsz, _interior_over(sz, rsz, opts), d_report, binding_cur, n_subs
 
     shared_noglass = {**mats.shared, "glass": None}
+    # Conservative upper-bound terms for skipping the size-only probe when non-glass geometry
+    # is strictly guaranteed to fit within opts.mdxn_limit and opts.read_limit.
+    host_non_mesh_mdxn = (
+        sum(entry_size(c) for c in original_children if c.tag not in ("SBMC", "VXCK", "IXCK"))
+        - len(host_dds)
+        + dds_placeholder_len
+        + 0x4000
+    )
+    host_non_mdxn_read = max(0, vehc_read_size(interior) - entry_size(mdxn)) + len(host_modl) + 0x4000
+    gloss_entry_upper = (entry_size(lights_template[0]) + 256) if lights_template is not None else 0
+    digital_upper = (
+        len(digital_pre[1]) + len(digital_pre[7]) * digital_pre[4] + len(digital_pre[8]) * 6 + 0x4000
+        if digital_pre is not None
+        else 0
+    )
+    needle_tris = sum(len(carbin.sub_tri_array(sub)) for g in animated.values() for sub in g.rest.subsections)
+    max_stride = max((s for s, _ in layout.values()), default=40)
     attempts = []
     chase_sky = None
     chase_current = chase_whole
@@ -1221,27 +1238,48 @@ def convert_interior(
         # Size-only probe without sky ray tracing, chase_flats, atlas packing, or InteriorGlass:
         # if non-glass geometry alone exceeds the budget, adding glass can only increase size.
         if not is_last:
-            p_builder, p_size, p_read, p_over, _, _, p_needles = build_pass(
-                t,
-                current,
-                lod,
-                shared_noglass,
-                None,
-                _zero_sky_map(current, 0),
-                _zero_sky_map(shell, lod) if shell else {},
+            probe_tris = needle_tris
+            probe_subs = len(animated) + (1 if digital_pre is not None else 0)
+            for sec, target_lod in (*((s, 0) for s in current), *((s, lod) for s in shell)):
+                for sub in sec.subsections:
+                    if sub.lod == target_lod:
+                        nt = len(carbin.sub_tri_array(sub))
+                        if nt:
+                            probe_tris += nt
+                            probe_subs += 1
+            probe_mdxn_upper = (
+                host_non_mesh_mdxn
+                + digital_upper
+                + len(t.gloss_materials) * gloss_entry_upper
+                + probe_tris * (3 * max_stride + 6)
+                + probe_subs * 1024
             )
-            if p_over:
-                attempts.append(
-                    {"decimate": cell, "shell_lod": lod if shell else None, "mdxn": p_size, "vehc_read": p_read}
+            probe_read_upper = host_non_mdxn_read + probe_mdxn_upper
+            need_probe = probe_mdxn_upper > opts.mdxn_limit or (
+                opts.read_limit is not None and probe_read_upper > opts.read_limit
+            )
+            if need_probe:
+                p_builder, p_size, p_read, p_over, _, _, p_needles = build_pass(
+                    t,
+                    current,
+                    lod,
+                    shared_noglass,
+                    None,
+                    _zero_sky_map(current, 0),
+                    _zero_sky_map(shell, lod) if shell else {},
                 )
-                vertex_bytes = sum(len(b) for b in p_builder.buffers.values())
-                log(
-                    f"interior entry: {len(p_builder.subs)} submodels ({len(current)} cockpit sections, {len(shell)} shell "
-                    f"sections at LOD {lod}, {len(p_needles)} needles), {vertex_bytes // 1024} KiB vertices, "
-                    f"{len(p_builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {p_size:#x}, "
-                    f"VEHC read {p_read:#x} ({'; '.join(p_over)}, retrying)"
-                )
-                continue
+                if p_over:
+                    attempts.append(
+                        {"decimate": cell, "shell_lod": lod if shell else None, "mdxn": p_size, "vehc_read": p_read}
+                    )
+                    vertex_bytes = sum(len(b) for b in p_builder.buffers.values())
+                    log(
+                        f"interior entry: {len(p_builder.subs)} submodels ({len(current)} cockpit sections, {len(shell)} shell "
+                        f"sections at LOD {lod}, {len(p_needles)} needles), {vertex_bytes // 1024} KiB vertices, "
+                        f"{len(p_builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {p_size:#x}, "
+                        f"VEHC read {p_read:#x} ({'; '.join(p_over)}, retrying)"
+                    )
+                    continue
         chase_current = [decimate_section(s, cell) for s in chase_whole] if cell > 0 else chase_whole
         flats, swatches = {}, {}
         packed = is_last

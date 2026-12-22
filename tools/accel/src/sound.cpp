@@ -569,3 +569,297 @@ DSFF_API int32_t dsff_ima_lookahead_blocks(
     }
     return 0;
 }
+
+namespace {
+
+struct ImaNearTable {
+    int32_t cands[89][7];
+    int32_t len[89];
+    constexpr ImaNearTable() : cands{}, len{} {
+        constexpr int32_t deltas[7] = {-8, -4, -2, 0, 2, 4, 8};
+        for (int i = 0; i < 89; ++i) {
+            int n = 0;
+            int prev = -1;
+            for (int k = 0; k < 7; ++k) {
+                int v = i + deltas[k];
+                if (v < 0) v = 0;
+                else if (v > 88) v = 88;
+                if (v != prev) {
+                    cands[i][n++] = v;
+                    prev = v;
+                }
+            }
+            len[i] = n;
+        }
+    }
+};
+
+static constexpr ImaNearTable IMA_NEAR{};
+
+// Score 4 starting indices on the SAME 64-sample block (SSE2), without writing nibbles.
+#if DSFF_HAS_SSE2
+static inline void ima_score_4cands_sse2(
+    const int32_t row[64],
+    const int32_t c0,
+    const int32_t c1,
+    const int32_t c2,
+    const int32_t c3,
+    int32_t end_out[4],
+    double err_out[4]
+) {
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i v1 = _mm_set1_epi32(1);
+    const __m128i v2 = _mm_set1_epi32(2);
+    const __m128i v3 = _mm_set1_epi32(3);
+    const __m128i v4 = _mm_set1_epi32(4);
+    const __m128i v88 = _mm_set1_epi32(88);
+    const __m128i vneg1 = _mm_set1_epi32(-1);
+    __m128i pred = _mm_set1_epi32(row[0]);
+    __m128i idx = _mm_set_epi32(c3, c2, c1, c0);
+    __m128d err01 = _mm_setzero_pd();
+    __m128d err23 = _mm_setzero_pd();
+    for (int i = 1; i < 64; ++i) {
+        alignas(16) int32_t idxa[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(idxa), idx);
+        const __m128i step = _mm_set_epi32(
+            IMA_STEPS[idxa[3]], IMA_STEPS[idxa[2]], IMA_STEPS[idxa[1]], IMA_STEPS[idxa[0]]
+        );
+        const __m128i xi = _mm_set1_epi32(row[i]);
+        const __m128i d = _mm_sub_epi32(xi, pred);
+        const __m128i neg = _mm_srai_epi32(d, 31);
+        const __m128i ad = _mm_sub_epi32(_mm_xor_si128(d, neg), neg);
+        __m128i rem = _mm_slli_epi32(ad, 2);
+        const __m128i s2 = _mm_slli_epi32(step, 1);
+        const __m128i s4 = _mm_slli_epi32(step, 2);
+        const __m128i s8 = _mm_slli_epi32(step, 3);
+        const __m128i b4 = _mm_andnot_si128(_mm_cmpgt_epi32(s4, rem), vneg1);
+        rem = _mm_sub_epi32(rem, _mm_and_si128(b4, s4));
+        const __m128i b2 = _mm_andnot_si128(_mm_cmpgt_epi32(s2, rem), vneg1);
+        rem = _mm_sub_epi32(rem, _mm_and_si128(b2, s2));
+        const __m128i b1 = _mm_andnot_si128(_mm_cmpgt_epi32(step, rem), vneg1);
+        const __m128i mag = _mm_or_si128(
+            _mm_or_si128(_mm_and_si128(b4, v4), _mm_and_si128(b2, v2)),
+            _mm_and_si128(b1, v1)
+        );
+        __m128i prod = _mm_add_epi32(step, _mm_and_si128(b1, s2));
+        prod = _mm_add_epi32(prod, _mm_and_si128(b2, s4));
+        prod = _mm_add_epi32(prod, _mm_and_si128(b4, s8));
+        const __m128i diff = _mm_srai_epi32(prod, 3);
+        const __m128i sdiff = _mm_sub_epi32(_mm_xor_si128(diff, neg), neg);
+        pred = _mm_add_epi32(pred, sdiff);
+        const __m128i p16 = _mm_packs_epi32(pred, pred);
+        pred = _mm_srai_epi32(_mm_unpacklo_epi16(p16, p16), 16);
+        const __m128i adj_hi = _mm_slli_epi32(_mm_sub_epi32(mag, v3), 1);
+        const __m128i adj = _mm_or_si128(_mm_and_si128(b4, adj_hi), _mm_andnot_si128(b4, vneg1));
+        idx = _mm_add_epi32(idx, adj);
+        idx = _mm_andnot_si128(_mm_cmpgt_epi32(vzero, idx), idx);
+        const __m128i gt88 = _mm_cmpgt_epi32(idx, v88);
+        idx = _mm_or_si128(_mm_and_si128(gt88, v88), _mm_andnot_si128(gt88, idx));
+        const __m128i ei = _mm_sub_epi32(xi, pred);
+        const __m128d e01 = _mm_cvtepi32_pd(ei);
+        const __m128d e23 = _mm_cvtepi32_pd(_mm_unpackhi_epi64(ei, ei));
+        err01 = _mm_add_pd(err01, _mm_mul_pd(e01, e01));
+        err23 = _mm_add_pd(err23, _mm_mul_pd(e23, e23));
+    }
+    alignas(16) int32_t end_i[4];
+    _mm_store_si128(reinterpret_cast<__m128i*>(end_i), idx);
+    end_out[0] = end_i[0];
+    end_out[1] = end_i[1];
+    end_out[2] = end_i[2];
+    end_out[3] = end_i[3];
+    _mm_storeu_pd(err_out + 0, err01);
+    _mm_storeu_pd(err_out + 2, err23);
+}
+#endif
+
+static inline void ima_score_1cand(const int32_t row[64], int32_t start, int32_t& end_out, double& err_out) {
+    int32_t pred = row[0];
+    int32_t idx = start;
+    double err = 0.0;
+    for (int i = 1; i < 64; ++i) {
+        const int32_t step = IMA_STEPS[idx];
+        const int32_t xi = row[i];
+        const int32_t d = xi - pred;
+        const int32_t ad = d < 0 ? -d : d;
+        const int32_t mag = ima_quant_mag(ad, step);
+        const int32_t diff = ((mag * 2 + 1) * step) >> 3;
+        pred = (d < 0) ? (pred - diff) : (pred + diff);
+        if (pred < -32768) pred = -32768;
+        else if (pred > 32767) pred = 32767;
+        idx += IMA_INDEX_ADJ[mag];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        const double e = static_cast<double>(xi - pred);
+        err += e * e;
+    }
+    end_out = idx;
+    err_out = err;
+}
+
+static inline void ima_pack_1block(const int32_t row[64], int32_t start, uint8_t blk[36]) {
+    const uint16_t p0 = static_cast<uint16_t>(static_cast<int16_t>(row[0]));
+    blk[0] = static_cast<uint8_t>(p0 & 0xFFu);
+    blk[1] = static_cast<uint8_t>((p0 >> 8) & 0xFFu);
+    blk[2] = static_cast<uint8_t>(start);
+    blk[3] = 0;
+    int32_t pred = row[0];
+    int32_t idx = start;
+    for (int i = 1; i < 64; ++i) {
+        const int32_t step = IMA_STEPS[idx];
+        const int32_t xi = row[i];
+        const int32_t d = xi - pred;
+        const int32_t ad = d < 0 ? -d : d;
+        const int32_t mag = ima_quant_mag(ad, step);
+        const int32_t diff = ((mag * 2 + 1) * step) >> 3;
+        uint8_t nib;
+        if (d < 0) {
+            pred -= diff;
+            nib = static_cast<uint8_t>(8 | mag);
+        } else {
+            pred += diff;
+            nib = static_cast<uint8_t>(mag);
+        }
+        if (pred < -32768) pred = -32768;
+        else if (pred > 32767) pred = 32767;
+        idx += IMA_INDEX_ADJ[mag];
+        if (idx < 0) idx = 0;
+        else if (idx > 88) idx = 88;
+        const int byte = 4 + ((i - 1) >> 1);
+        if (i & 1) blk[byte] = nib;
+        else blk[byte] |= static_cast<uint8_t>(nib << 4);
+    }
+}
+
+}  // namespace
+
+// Exact fused C++17+SSE2 replacement for formats/wwise_bank.py:encode_ima_many (including optional lookahead).
+// x: (n_blocks, 64) int32 (clamped to [-32768, 32767]); lengths: (n_sounds,) int64 (sum == n_blocks);
+// out_blocks: (n_blocks, 36) uint8.
+DSFF_API int32_t dsff_ima_encode_many(
+    const int32_t* x,
+    int64_t n_blocks,
+    const int64_t* lengths,
+    int64_t n_sounds,
+    int32_t lookahead,
+    uint8_t* out_blocks
+) {
+    if (n_blocks < 0 || n_sounds < 0) return -2;
+    if (n_blocks == 0) {
+        for (int64_t s = 0; s < n_sounds; ++s) {
+            if (!lengths || lengths[s] != 0) return -2;
+        }
+        return 0;
+    }
+    if (!x || !out_blocks || (n_sounds > 0 && !lengths)) return -2;
+
+    int64_t sum_len = 0;
+    for (int64_t s = 0; s < n_sounds; ++s) {
+        if (lengths[s] < 0) return -2;
+        sum_len += lengths[s];
+    }
+    if (sum_len != n_blocks) return -2;
+
+    int64_t sound_start = 0;
+    for (int64_t s = 0; s < n_sounds; ++s) {
+        const int64_t len = lengths[s];
+        if (len == 0) continue;
+        const int64_t sound_end = sound_start + len;
+        int32_t prev_end = -1;
+
+        for (int64_t b = sound_start; b < sound_end; ++b) {
+            const int32_t* row = x + b * 64;
+            int32_t best_c = 0;
+            int32_t best_end = 0;
+            double best_err = 1e300;
+            bool have_best = false;
+
+            if (prev_end < 0) {
+                int32_t c = 0;
+#if DSFF_HAS_SSE2
+                for (; c + 4 <= 89; c += 4) {
+                    int32_t ends[4];
+                    double errs[4];
+                    ima_score_4cands_sse2(row, c, c + 1, c + 2, c + 3, ends, errs);
+                    for (int k = 0; k < 4; ++k) {
+                        if (!have_best || errs[k] < best_err) {
+                            have_best = true;
+                            best_err = errs[k];
+                            best_end = ends[k];
+                            best_c = c + k;
+                        }
+                    }
+                }
+#endif
+                for (; c < 89; ++c) {
+                    int32_t end_i;
+                    double err_i;
+                    ima_score_1cand(row, c, end_i, err_i);
+                    if (!have_best || err_i < best_err) {
+                        have_best = true;
+                        best_err = err_i;
+                        best_end = end_i;
+                        best_c = c;
+                    }
+                }
+            } else {
+                const int32_t* cands = IMA_NEAR.cands[prev_end];
+                const int32_t nc = IMA_NEAR.len[prev_end];
+                int32_t k = 0;
+#if DSFF_HAS_SSE2
+                if (nc >= 4) {
+                    int32_t ends[4];
+                    double errs[4];
+                    ima_score_4cands_sse2(row, cands[0], cands[1], cands[2], cands[3], ends, errs);
+                    for (int j = 0; j < 4; ++j) {
+                        if (!have_best || errs[j] < best_err) {
+                            have_best = true;
+                            best_err = errs[j];
+                            best_end = ends[j];
+                            best_c = cands[j];
+                        }
+                    }
+                    k = 4;
+                }
+                if (nc > 4) {
+                    // Evaluate remaining 1..3 candidates in one SSE2 batch (padding lane slots with last cand).
+                    const int32_t c0 = cands[4];
+                    const int32_t c1 = (nc > 5) ? cands[5] : c0;
+                    const int32_t c2 = (nc > 6) ? cands[6] : c1;
+                    int32_t ends[4];
+                    double errs[4];
+                    ima_score_4cands_sse2(row, c0, c1, c2, c2, ends, errs);
+                    const int32_t rem = nc - 4;
+                    for (int j = 0; j < rem; ++j) {
+                        if (!have_best || errs[j] < best_err) {
+                            have_best = true;
+                            best_err = errs[j];
+                            best_end = ends[j];
+                            best_c = cands[4 + j];
+                        }
+                    }
+                    k = nc;
+                }
+#endif
+                for (; k < nc; ++k) {
+                    int32_t end_i;
+                    double err_i;
+                    ima_score_1cand(row, cands[k], end_i, err_i);
+                    if (!have_best || err_i < best_err) {
+                        have_best = true;
+                        best_err = err_i;
+                        best_end = end_i;
+                        best_c = cands[k];
+                    }
+                }
+            }
+            prev_end = best_end;
+            ima_pack_1block(row, best_c, out_blocks + b * 36);
+        }
+        sound_start = sound_end;
+    }
+
+    if (lookahead) {
+        return dsff_ima_lookahead_blocks(x, out_blocks, n_blocks, lengths, n_sounds);
+    }
+    return 0;
+}

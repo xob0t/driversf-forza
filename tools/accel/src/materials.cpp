@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
 #include <emmintrin.h>
@@ -515,5 +516,46 @@ DSFF_API int32_t dsff_atlas_render_block(
     }
 
     cleanup();
+    return 0;
+}
+
+// Apply per-label 256-entry RGB PaintScale LUTs in place on an RGBA8 wheel atlas.
+// Matches dsf_materials.Texturing._wheel_paint_scale bit-for-bit.
+DSFF_API int32_t dsff_wheel_paint_scale_apply(
+    uint8_t* rgba,
+    int32_t h,
+    int32_t w,
+    const int16_t* label,
+    const uint8_t* luts,
+    int32_t n_scales
+) {
+    if (h < 0 || w < 0 || n_scales <= 0) return -2;
+    if (h == 0 || w == 0) return 0;
+    if (!rgba || !label || !luts) return -2;
+    const int64_t n = static_cast<int64_t>(h) * static_cast<int64_t>(w);
+    std::vector<int64_t> counts(static_cast<size_t>(n_scales), 0);
+    for (int64_t i = 0; i < n; ++i) {
+        const int16_t lbl = label[i];
+        if (lbl >= 0 && lbl < n_scales) {
+            ++counts[static_cast<size_t>(lbl)];
+        }
+    }
+    int32_t base = 0;
+    int64_t best = -1;
+    for (int32_t s = 0; s < n_scales; ++s) {
+        if (counts[static_cast<size_t>(s)] > best) {
+            best = counts[static_cast<size_t>(s)];
+            base = s;
+        }
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        const int16_t raw = label[i];
+        const int32_t lbl = (raw >= 0 && raw < n_scales) ? static_cast<int32_t>(raw) : base;
+        const uint8_t* lut = luts + static_cast<int64_t>(lbl) * 256;
+        uint8_t* px = rgba + i * 4;
+        px[0] = lut[px[0]];
+        px[1] = lut[px[1]];
+        px[2] = lut[px[2]];
+    }
     return 0;
 }
