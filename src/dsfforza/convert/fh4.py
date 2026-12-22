@@ -468,6 +468,10 @@ def atlas_uv(uv, x, y, w, h):
 
 def emitter_role(kind, part, name, params):
     controller = fh4_lamps.emitter(kind, part, name, params)
+    # Sided turns identify the bulb even inside a headlight assembly.
+    # The generic headlight and unsided turn defaults below lose that detail.
+    if controller in ("indicator_left", "indicator_right"):
+        return controller
     if lamp := lamp_role(kind, part, name, params.shader_name):
         # A red running surface can carry an indexed running or combined
         # tail/brake signal. Keep other explicit model roles on conflicts.

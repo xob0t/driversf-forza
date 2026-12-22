@@ -34,7 +34,7 @@ EMISSIVE = {
 # taillight2S. The two high-beam combinations also respond to Headlight.
 FRONT = {13: "oldhead", 15: "drlwhite", 17: "oldhead", 18: "fogwhite", 71: "oldhead"}
 REAR = {0: "tail_light", 1: "reverse_light", 15: "drlred", 32: "taillightst", 48: "fogred", 69: "taillight2S"}
-TURN = re.compile(r"(?:^|[_ (])(?:turn|turnsignal|turnlight|indicators?)\)?$")
+TURN = re.compile(r"(?:^|[_ (])(?:turn|turn_?signal|turnlight|indicators?)\)?$")
 SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs\d*)?")
 
 
