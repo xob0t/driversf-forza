@@ -312,8 +312,14 @@ class ApplyManagerTest(unittest.TestCase):
         pkgs = self.tmp / "pkgs"
         pkgs.mkdir()
         pkg = _make_package(pkgs, "VW_Beetle_04", builder="release v0.4.0")
-        m, _sp, images, uids, sids = dsfcar.read_for_install(pkg)
+        m, sp, images, uids, sids = dsfcar.read_for_install(pkg)
         key = m["key"]
+
+        # Stage car.sp under <game>/dsfcars/.staging/<key>/car.sp (matching writable web flow)
+        # while only lightweight manifest/images are placed in the worker's /stage dir.
+        staged_dir = self.game / "dsfcars" / ".staging" / key
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        (staged_dir / dsfcar.CAR).write_bytes(sp)
 
         stage = self.tmp / "stage"
         car_dir = stage / car_manager.CARS_DIR / key
@@ -1487,8 +1493,12 @@ class PerformanceAndParityTest(unittest.TestCase):
             )
 
     def test_install_unpacked_car_enforces_uid_and_sound_clashes_and_sha_binding(self) -> None:
-        """PR #934 #4: _install_unpacked_car ALWAYS runs UID and Wwise sound clash checks and
-        binds supplied ID metadata to the manifest's car.sp SHA-256."""
+        """PR #934 #4 / Round 2 #2: _install_unpacked_car NEVER trusts caller-supplied ID lists,
+        rejects missing car.sp without an in-worker verified summary, enforces UID/sound clashes
+        using verified summary IDs even if caller passes empty lists, and reads WWiseDefault.pck
+        from gui_base when staged."""
+        from dataclasses import replace
+
         from dsfforza.build import car_manager, dsfcar
 
         worker_py.clear_caches()
@@ -1497,6 +1507,8 @@ class PerformanceAndParityTest(unittest.TestCase):
         car_sha = manifest["car"]["sha256"]
         shared_uid = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
         shared_sid = 0x55667788
+        empty_uids = car_manager._encode_uids(frozenset())
+        empty_sids = car_manager._encode_sound_ids(frozenset())
 
         mgr = car_manager.Manager(self.game)
         # Seed an already-installed car owning shared_uid and shared_sid.
@@ -1517,7 +1529,8 @@ class PerformanceAndParityTest(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / dsfcar.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
 
-        # 1. Missing car.sp + mismatched car_sp_sha256 must fail with ValueError.
+        # 1. Missing car.sp and no in-worker verified summary must ALWAYS fail even if caller
+        # supplies matching car_sp_sha256 and ID lists.
         with (
             mock.patch.object(mgr, "require_plugin"),
             self.assertRaises(ValueError),
@@ -1526,12 +1539,17 @@ class PerformanceAndParityTest(unittest.TestCase):
                 mgr,
                 "forza.fh1.UnpA",
                 force=True,
-                uids_b64=car_manager._encode_uids(frozenset()),
-                sound_ids_b64=car_manager._encode_sound_ids(frozenset()),
-                car_sp_sha256="0" * 64,
+                uids_b64=empty_uids,
+                sound_ids_b64=empty_sids,
+                car_sp_sha256=car_sha,
             )
 
-        # 2. Duplicate UID clash must raise SystemExit (never bypassed by force=True).
+        # 2. Cached in-worker summary with shared_uid: caller passing EMPTY uids_b64 must STILL
+        # trigger UID clash (both without car.sp and with car.sp on disk).
+        base_info = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True, car_sha256=car_sha)
+        worker_py._VERIFIED_CAR_SP_SUMMARIES[car_sha] = replace(
+            base_info, defined_uids=frozenset({shared_uid}), sound_ids=frozenset()
+        )
         with (
             mock.patch.object(mgr, "require_plugin"),
             self.assertRaisesRegex(SystemExit, "UID clash"),
@@ -1540,12 +1558,17 @@ class PerformanceAndParityTest(unittest.TestCase):
                 mgr,
                 "forza.fh1.UnpA",
                 force=True,
-                uids_b64=car_manager._encode_uids(frozenset({shared_uid})),
-                sound_ids_b64=car_manager._encode_sound_ids(frozenset()),
+                uids_b64=empty_uids,
+                sound_ids_b64=empty_sids,
                 car_sp_sha256=car_sha,
             )
 
-        # 3. Duplicate Wwise sound ID clash must raise SystemExit (never bypassed by force=True).
+        # 3. Cached in-worker summary with shared_sid: caller passing EMPTY sound_ids_b64 must STILL
+        # trigger Wwise sound ID clash (even with car.sp present on disk).
+        (folder / dsfcar.CAR).write_bytes(car_sp)
+        worker_py._VERIFIED_CAR_SP_SUMMARIES[car_sha] = replace(
+            base_info, defined_uids=frozenset(), sound_ids=frozenset({shared_sid})
+        )
         with (
             mock.patch.object(mgr, "require_plugin"),
             self.assertRaisesRegex(SystemExit, "Wwise sound ID clash"),
@@ -1554,13 +1577,14 @@ class PerformanceAndParityTest(unittest.TestCase):
                 mgr,
                 "forza.fh1.UnpA",
                 force=True,
-                uids_b64=car_manager._encode_uids(frozenset()),
-                sound_ids_b64=car_manager._encode_sound_ids(frozenset({shared_sid})),
+                uids_b64=empty_uids,
+                sound_ids_b64=empty_sids,
                 car_sp_sha256=car_sha,
             )
 
-        # 4. With car.sp on disk and mismatched car_sp_sha256, falls back to inspect_car_sp cleanly.
-        (folder / dsfcar.CAR).write_bytes(car_sp)
+        # 4. With cache cleared and real car.sp on disk (or in .staging), inspects car.sp cleanly
+        # and ignores bogus caller-supplied uids/sound_ids/sha256.
+        worker_py.clear_caches()
         with (
             mock.patch.object(mgr, "require_plugin"),
             mock.patch.object(mgr, "save"),
@@ -1569,11 +1593,33 @@ class PerformanceAndParityTest(unittest.TestCase):
                 mgr,
                 "forza.fh1.UnpA",
                 force=True,
-                uids_b64=car_manager._encode_uids(frozenset({shared_uid})),  # bogus; ignored due to SHA mismatch
+                uids_b64=car_manager._encode_uids(frozenset({shared_uid})),
                 sound_ids_b64=car_manager._encode_sound_ids(frozenset({shared_sid})),
                 car_sp_sha256="0" * 64,
             )
         self.assertIn("forza.fh1.UnpA", mgr.state["cars"])
+
+        # 5. Staged Manager uses gui_base (/game), not stage (/stage), for vanilla WWiseDefault.pck checks.
+        stage_dir = self.tmp / "stage"
+        stage_dir.mkdir()
+        staged_mgr = car_manager.Manager(
+            stage_dir,
+            archive=self.game / "Install" / "dngvehicles.sp",
+            gui_base=self.game,
+        )
+        seen_game_args: list[Path] = []
+
+        def fake_archive_sound_ids(_archive: Path, *, game: Path | None = None):
+            assert game is not None
+            seen_game_args.append(game)
+            return frozenset({shared_sid})
+
+        with (
+            mock.patch.object(car_manager, "archive_sound_ids", side_effect=fake_archive_sound_ids),
+            self.assertRaisesRegex(SystemExit, "Wwise sound ID clash"),
+        ):
+            staged_mgr._check_sound_clashes("forza.fh1.UnpA", frozenset({shared_sid}))
+        self.assertEqual(seen_game_args, [self.game])
 
     def test_read_builder_version_cached_resolves_worktree_gitdir_and_clears(self) -> None:
         """PR #934 nit: linked-worktree .git file gitdir: resolution & clear_caches() reset."""

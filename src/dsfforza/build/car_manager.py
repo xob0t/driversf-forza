@@ -1054,7 +1054,7 @@ class Manager:
         if not sound_ids:
             return
         parts: list[str] = []
-        arch_shared = sorted(f"{i:08x}" for i in (sound_ids & archive_sound_ids(self.archive, game=self.game)))
+        arch_shared = sorted(f"{i:08x}" for i in (sound_ids & archive_sound_ids(self.archive, game=self.gui_base)))
         if arch_shared:
             parts.append(f"{self.archive} ({_format_sound_sample(arch_shared)})")
         by_car: dict[str, list[str]] = {}

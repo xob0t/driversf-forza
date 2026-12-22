@@ -3346,7 +3346,7 @@ def finish(
         )
         timings["pack_record"] = round(time.time() - t, 1)
         timings["pack_reuse_stats"] = pack.stats
-    if getattr(args, "packages", False) and not packages_done:
+    if getattr(args, "packages", False) and not packages_done and not timings.get("gui_error"):
         write_packages(
             args,
             out_dir,

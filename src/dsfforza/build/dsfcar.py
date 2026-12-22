@@ -180,12 +180,21 @@ def dds_info(data: bytes) -> tuple[int, int, bytes, int]:
     return w, h, data[84:88], mips
 
 
-def _vsct_problems(data: bytes, vsct, host: int | None) -> list[str]:
+def _extract_vsct_hosts(data: bytes | bytearray | memoryview, vsct) -> tuple[int, ...] | None:
+    if vsct.size != VSCT_SIZE or vsct.offset < 0 or vsct.offset + VSCT_SIZE > len(data):
+        return None
+    return tuple(struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3))
+
+
+def _vsct_problems(data: bytes, vsct, host: int | None, *, vsct_hosts: tuple[int, ...] | None = None) -> list[str]:
     if vsct.size != VSCT_SIZE:
         return [f"{CAR}: VSCT is {vsct.size} bytes, not {VSCT_SIZE} (three records)"]
     if host is None:
         return []
-    ids = {struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3)}
+    if vsct_hosts is not None:
+        ids = set(vsct_hosts)
+    else:
+        ids = {struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3)}
     return [] if ids == {host} else [f"{CAR}: VSCT records are for {sorted(ids)}, not the host {host}"]
 
 
@@ -206,6 +215,7 @@ class CarSpSummary:
     defined_uids: frozenset[bytes] | None = None
     sound_ids: frozenset[int] | None = None
     car_sp_sha256: str = ""
+    vsct_hosts: tuple[int, ...] | None = None
 
 
 def _parse_raw_chnk(mv: memoryview, base: int, limit: int) -> list[tuple[bytes, int, int]] | None:
@@ -503,9 +513,8 @@ def _inspect_dsfz(
         elif _cm is not None:
             final_uids = _cm._stream_defined_uids(io.BytesIO(car_compression.decompress_car_sp(car_sp)))
 
-    synth_entries.append(
-        Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
-    )
+    vsct_entry = Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
+    synth_entries.append(vsct_entry)
     root = Chunk(offset=0, total_size=len(car_sp), version=info.root_version, compressed=False, entries=synth_entries)
     return CarSpSummary(
         root=root,
@@ -521,6 +530,7 @@ def _inspect_dsfz(
         defined_uids=final_uids,
         sound_ids=sound_ids_res,
         car_sp_sha256=digest,
+        vsct_hosts=_extract_vsct_hosts(car_sp, vsct_entry),
     )
 
 
@@ -674,6 +684,11 @@ def _inspect_plain_car_sp(
         final_uids, sound_ids_res = _plain_collect_extras(
             car_sp, mv, n_sp, root, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids
         )
+        vsct_hosts = (
+            _extract_vsct_hosts(mv, root.entries[3])
+            if len(root.entries) == 4 and root.entries[3].tag == "VSCT"
+            else None
+        )
         return CarSpSummary(
             root=root,
             parse_error=None,
@@ -687,6 +702,7 @@ def _inspect_plain_car_sp(
             defined_uids=final_uids,
             sound_ids=sound_ids_res,
             car_sp_sha256=digest,
+            vsct_hosts=vsct_hosts,
         )
 
 
@@ -778,7 +794,7 @@ def car_sp_problems(
     tags = [e.tag for e in root.entries]
     if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
         return [*out, f"{CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
-    out += _vsct_problems(data, root.entries[3], host)
+    out += _vsct_problems(data, root.entries[3], host, vsct_hosts=info.vsct_hosts)
     for k, e in enumerate(root.entries[:3]):
         kids = info.vehc_children[k] if k < len(info.vehc_children) else None
         out += _vehc_problems(k, e, kids)
@@ -1718,18 +1734,13 @@ def _dedupe_pack_tasks(tasks: list[tuple], *, need_hashes: bool):
 
 
 def _pack_pool_ctx(n_chosen: int, jobs: int | None):
-    """Select serial, jobpool-capped thread pool, or leased thread pool for `pack`."""
+    """Select serial or jobpool-leased thread pool for `pack`."""
     from dsfforza.build import jobpool
 
     max_jobs = jobs if jobs is not None and jobs > 0 else (os.cpu_count() or 8)
-    if n_chosen >= _PACK_PARALLEL_MIN and max_jobs > 1:
-        return _leased_thread_pool("dsfcar pack", min(max_jobs, n_chosen))
-    if n_chosen >= 2 and max_jobs > 1:
-        cap = min(max_jobs, n_chosen, jobpool.capacity())
-        if cap > 1:
-            from concurrent.futures import ThreadPoolExecutor
-
-            return ThreadPoolExecutor(max_workers=cap)
+    cap = min(max_jobs, n_chosen, jobpool.capacity())
+    if n_chosen >= 2 and cap > 1:
+        return _leased_thread_pool("dsfcar pack", cap)
     return contextlib.nullcontext()
 
 
@@ -1820,7 +1831,7 @@ def pack(
                 reuse_candidate=reuse_candidates.get(k),
                 record_index=record_index,
                 compression=compression,
-                parallel_compression=not use_pkg_pool,
+                parallel_compression=(not use_pkg_pool) and (jobs is None or jobs > 1),
             )
 
         if use_pkg_pool:

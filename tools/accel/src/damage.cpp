@@ -1255,8 +1255,19 @@ struct VotesIndex {
             if (too_many) continue;
 
             const int64_t n_blocks = s0 * s1 * s2;
+            size_t head_bytes = 0, items_bytes = 0, cur_bytes = 0;
+            if (total_refs > INT32_MAX ||
+                !dsff_mul_size(static_cast<uint64_t>(n_blocks + 1), sizeof(int32_t), head_bytes) ||
+                !dsff_mul_size(static_cast<uint64_t>(total_refs > 0 ? total_refs : 1), sizeof(int32_t), items_bytes) ||
+                !dsff_mul_size(static_cast<uint64_t>(n_blocks), sizeof(int32_t), cur_bytes)) {
+                destroy_blocks();
+                return false;
+            }
             blk_head = static_cast<int32_t*>(std::calloc(static_cast<size_t>(n_blocks + 1), sizeof(int32_t)));
-            if (!blk_head) return false;
+            if (!blk_head) {
+                destroy_blocks();
+                return false;
+            }
             for (int64_t t = 0; t < n_tris; ++t) {
                 const int64_t x0 = floor_div_pow2(lo[t * 3 + 0], s) - bmin[0];
                 const int64_t x1 = floor_div_pow2(hi[t * 3 + 0], s) - bmin[0];
@@ -1273,15 +1284,14 @@ struct VotesIndex {
                     }
                 }
             }
+            int64_t running = 0;
             for (int64_t b = 1; b <= n_blocks; ++b) {
-                blk_head[b] += blk_head[b - 1];
-            }
-            size_t items_bytes = 0, cur_bytes = 0;
-            if (total_refs > INT32_MAX ||
-                !dsff_mul_size(static_cast<uint64_t>(total_refs > 0 ? total_refs : 1), sizeof(int32_t), items_bytes) ||
-                !dsff_mul_size(static_cast<uint64_t>(n_blocks), sizeof(int32_t), cur_bytes)) {
-                destroy_blocks();
-                return false;
+                running += blk_head[b];
+                if (running > INT32_MAX) {
+                    destroy_blocks();
+                    return false;
+                }
+                blk_head[b] = static_cast<int32_t>(running);
             }
             blk_items = static_cast<int32_t*>(std::malloc(items_bytes));
             int32_t* blk_cur = static_cast<int32_t*>(std::malloc(cur_bytes));

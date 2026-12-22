@@ -63,9 +63,9 @@ struct LeafSpan {
     int32_t quad_idx;  // >= 0: LeafQuad (SSE2) or LeafOct (AVX2) index; < 0: exact loop
 };
 
-// 4-triangle SoA float32 leaf for conservative SSE2/WASM-SIMD128 pre-filtering.
+// 4-triangle SoA float32 leaf for conservative SSE2/WASM-SIMD128 pre-filtering (all loads use _mm_loadu_ps).
 // Phase-1 plane-distance fields (nx, ny, nz, d_plane, det_tol, leaf_a_l1) come first.
-struct alignas(16) LeafQuad {
+struct LeafQuad {
     float nx[4], ny[4], nz[4];
     float d_plane[4];  // a . n
     float det_tol[4];  // 2e-6 * e1_l1 * e2_l1 + 1e-11
@@ -77,8 +77,9 @@ struct alignas(16) LeafQuad {
     int32_t start;
 };
 
-// 8-triangle SoA float32 leaf for conservative AVX2 pre-filtering (448 bytes total, 160-byte Phase 1).
-struct alignas(32) LeafOct {
+// 8-triangle SoA float32 leaf for conservative AVX2 pre-filtering (448 bytes total, 160-byte Phase 1;
+// stored in PodBuf via realloc so no over-alignment; all SIMD loads use _mm256_loadu_ps).
+struct LeafOct {
     float nx[8], ny[8], nz[8];
     float d_plane[8];  // a . n
     float det_tol[8];  // 2e-6 * e1_l1 * e2_l1 + 1e-11
@@ -90,9 +91,9 @@ struct alignas(32) LeafOct {
     int32_t start;
 };
 
-// 4-wide BVH node with conservative float32 child AABBs (SoA).
+// 4-wide BVH node with conservative float32 child AABBs (SoA; all loads use _mm_loadu_ps).
 // child[k] >= 0: internal QNode index; < 0 (and != CHILD_EMPTY): leaf ~child[k] in leaves[].
-struct alignas(16) QNode {
+struct QNode {
     float lx[4], hx[4];
     float ly[4], hy[4];
     float lz[4], hz[4];
@@ -100,8 +101,9 @@ struct alignas(16) QNode {
     int32_t valid_mask;
 };
 
-// 8-wide BVH node with conservative float32 child AABBs (SoA, 256 bytes, 32-byte aligned float[8] arrays).
-struct alignas(32) ONode {
+// 8-wide BVH node with conservative float32 child AABBs (SoA, 256 bytes, 32-byte-offset float[8] arrays;
+// stored in PodBuf via realloc so no over-alignment; all SIMD loads use _mm256_loadu_ps).
+struct ONode {
     float hy[8];
     float lx[8], hx[8];
     float ly[8];

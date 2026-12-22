@@ -341,13 +341,18 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
         root_entries.append(chnk.Entry("VSCT", 0, len(vsct), 0, 4, None, payload=vsct))
         plain = self._chnk_bytes(root_entries)
 
+        from dsfforza.build import jobpool
+
         par = car_compression.compress_car_sp(plain, "deflate")
         with mock.patch.object(car_compression.sys, "platform", "emscripten"):
             seq = car_compression.compress_car_sp(plain, "deflate")
         with mock.patch.object(car_compression, "ThreadPoolExecutor", side_effect=AssertionError("must stay serial")):
             seq_flag = car_compression.compress_car_sp(plain, "deflate", parallel=False)
+            with mock.patch.object(jobpool, "capacity", return_value=1):
+                seq_cap1 = car_compression.compress_car_sp(plain, "deflate")
         self.assertEqual(par, seq)
         self.assertEqual(par, seq_flag)
+        self.assertEqual(par, seq_cap1)
         self.assertEqual(car_compression.decompress_car_sp(par), plain)
 
     def test_upvh_defined_by_mv_matches_fallback(self) -> None:
@@ -643,6 +648,71 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
             self.assertTrue(done)
             self.assertFalse((out_dir / "packages.new").exists())
             self.assertEqual((existing / "forza.fh1.CAR_A.dsfcar").read_bytes(), b"staged-pkg")
+
+    def test_finish_does_not_publish_packages_after_gui_error(self) -> None:
+        """PR #934 Round 2 #4: full finish() must NOT fall back to synchronous write_packages()
+        when build_gui fails with gui_error and aborts async staged packaging."""
+        import argparse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "build"
+            out_dir.mkdir()
+            existing = out_dir / "packages"
+            existing.mkdir()
+            (existing / "keep.dsfcar").write_bytes(b"old-pkg")
+
+            args = argparse.Namespace(
+                gui=True,
+                packages=True,
+                no_archive=True,
+                jobs=2,
+                car_compression="deflate",
+                no_pack_reuse=True,
+                pack_reuse=None,
+            )
+            cars_out = [{"media": "CAR_A", "game": "FH1", "spool_id": 1}]
+            timings: dict = {}
+
+            def fake_pack_all(_out, _media, folder, _isos, **_kwargs):
+                folder.mkdir(parents=True, exist_ok=True)
+                p = folder / "forza.fh1.CAR_A.dsfcar"
+                p.write_bytes(b"staged-pkg")
+                return [p]
+
+            def fake_build_gui_err(_args, _dsf, _out, _arch, _man, _cars, _merged, _pack, t_dict, *, on_pictures_ready):
+                on_pictures_ready({"logo": "in-mem"})
+                t_dict["gui_error"] = "RuntimeError: gui boom"
+
+            with (
+                mock.patch.object(port_batch, "merge_built", return_value=(cars_out, [])),
+                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch, "lint_merged"),
+                mock.patch.object(port_batch, "report_lint"),
+                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui_err),
+                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+                mock.patch.object(port_batch, "write_report"),
+                mock.patch.object(
+                    port_batch,
+                    "write_packages",
+                    side_effect=AssertionError("finish() must not retry write_packages after gui_error"),
+                ),
+            ):
+                port_batch.finish(
+                    args,
+                    out_dir / "vanilla.sp",
+                    out_dir,
+                    out_dir / "work",
+                    cars_out,
+                    [],
+                    None,
+                    [],
+                    timings,
+                    0.0,
+                    {},
+                )
+            self.assertEqual(timings.get("gui_error"), "RuntimeError: gui boom")
+            self.assertFalse((out_dir / "packages.new").exists())
+            self.assertEqual([p.name for p in existing.iterdir()], ["keep.dsfcar"])
 
 
 if __name__ == "__main__":

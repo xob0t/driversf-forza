@@ -525,6 +525,72 @@ export class DirectoryGameSource {
   }
 
   /**
+   * Stage car files under `dsfcars/.staging/<key>/<name>` so existing live installs under
+   * `dsfcars/cars/<key>/` are never overwritten before manager validation & clash checks pass.
+   */
+  async writeStagedCarFiles(key, entries) {
+    if (!this.writable) {
+      throw new Error("Game folder was opened read-only");
+    }
+    const list = entries instanceof Map ? Array.from(entries.entries()) : Array.from(entries || []);
+    const stageDir = await ensureDir(this.rootHandle, ["dsfcars", ".staging", String(key)]);
+    await Promise.all(
+      list.map(async ([fileName, data]) => {
+        const handle = await stageDir.getFileHandle(fileName, { create: true });
+        const writable = await handle.createWritable();
+        try {
+          await writable.write(data);
+        } finally {
+          await writable.close();
+        }
+      }),
+    );
+  }
+
+  /**
+   * Commit previously staged car directories (`dsfcars/.staging/<key>/`) into live
+   * `dsfcars/cars/<key>/` after manager validation succeeds, then remove staging directories.
+   */
+  async commitStagedCarFiles(keys) {
+    if (!this.writable) {
+      throw new Error("Game folder was opened read-only");
+    }
+    const stamps = new Map();
+    for (const key of keys || []) {
+      const stageDir = await resolveHandle(this.rootHandle, `dsfcars/.staging/${key}`, "directory");
+      if (!stageDir) continue;
+      const entries = [];
+      for await (const [name, handle] of stageDir.entries()) {
+        if (handle.kind !== "file") continue;
+        const f = await handle.getFile();
+        entries.push([name, new Uint8Array(await f.arrayBuffer())]);
+      }
+      const { pictureStamp } = await this.writeCarFiles(key, entries);
+      if (pictureStamp) stamps.set(key, pictureStamp);
+      await this.removePath(`dsfcars/.staging/${key}`);
+    }
+    const remaining = await this.listDir("dsfcars/.staging");
+    if (remaining.length === 0) {
+      await this.removePath("dsfcars/.staging").catch(() => {});
+    }
+    return stamps;
+  }
+
+  /**
+   * Discard staged car directories (`dsfcars/.staging/<key>/`) without modifying live installs.
+   */
+  async discardStagedCarFiles(keys) {
+    if (!this.writable) return;
+    for (const key of keys || []) {
+      await this.removePath(`dsfcars/.staging/${key}`).catch(() => {});
+    }
+    const remaining = await this.listDir("dsfcars/.staging").catch(() => []);
+    if (remaining.length === 0) {
+      await this.removePath("dsfcars/.staging").catch(() => {});
+    }
+  }
+
+  /**
    * Auto-discover Forza ISOs and FM4 DLC STFS packs under:
    * `<game>/dsfcars/sources/`, `<game>/assets/`, and `<game>/` root.
    */

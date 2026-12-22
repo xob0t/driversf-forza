@@ -3942,3 +3942,56 @@ def test_probe_size_upper_dominates_actual_build_pass():
         )
         assert est_mdxn >= chnk.entry_size(mdxn)
         assert est_read >= ci.vehc_read_size(interior)
+
+
+def test_probe_size_upper_dominates_mismatched_vxck_alignments():
+    """PR #934 Round 2: mismatched VXCK outer alignments (11 vs 4) with VXDT align 4 and small
+    mesh/needle counts must still be strictly dominated by _probe_size_upper."""
+    import io
+
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.formats import chnk
+
+    dds_len = 128 + 4096
+    fx = _synthetic_interior_probe_fixture()
+    tex_uid, int_uid, dials_uid, _lt_tex, _lt_mat, _d_tex, _d_mat = fx["uids"]
+    drsp, mdxn, interior, modl = fx["drsp"], fx["mdxn"], fx["interior"], fx["modl"]
+    for child in drsp.children:
+        if child.tag == "VXCK":
+            stride = struct.unpack_from("<I", chnk.child(child, "VXHD").payload, 12)[0]
+            child.align_log2 = 11 if stride == 28 else 4
+            chnk.child(child, "VXDT").align_log2 = 4
+    orig_children, texc = list(drsp.children), drsp.children[0]
+    stream = io.BytesIO(b"")
+    layout = {int_uid: (28, 5), dials_uid: (20, 5)}
+    mats = ci.InteriorMaterials(int_uid, dials_uid, tex_uid, {}, dict(layout), 1, 0)
+    est_mdxn, est_read = ci._probe_size_upper(
+        stream,
+        interior,
+        mdxn,
+        drsp,
+        orig_children,
+        texc,
+        dds_len,
+        modl,
+        fx["host_modl"],
+        layout,
+        mats,
+        None,
+        None,
+        0,
+        11,
+        1,
+        3,
+    )
+    chnk.child(texc, "DXTC").payload = bytes(dds_len)
+    builder = forza2dsf.Builder(b"\xaa\xbb\xcc\xdd", layout=dict(layout))
+    cabin = [builder.add(int_uid, [bytes(28)] * 33, [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(11)])]
+    n_subs = [builder.add(dials_uid, [bytes(20)] * 3, [(0, 1, 2)])]
+    forza2dsf.rebuild_drsp(stream, drsp, builder, keep_host_materials=True)
+    modl.payload = forza2dsf.rebuild_modl(
+        fx["host_modl"], {0: {ci.INTERIOR_MASK: cabin}, 1: {ci.INTERIOR_MASK: n_subs}}
+    )
+    assert est_mdxn >= chnk.entry_size(mdxn)
+    assert est_read >= ci.vehc_read_size(interior)

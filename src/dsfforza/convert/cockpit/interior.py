@@ -809,6 +809,28 @@ def _chnk_layout_total(specs: list[tuple[int, int, int]]) -> int:
     return pos
 
 
+def _chnk_layout_upper(specs: list[tuple[int, int, int]]) -> int:
+    """Strict order- and partition-independent linear upper bound on `chnk.layout` byte length.
+
+    For every child `(align_log2, name_len, size)`, `chnk.layout` adds at most `mask` bytes
+    before, `((size + 3) & ~3) + name_len <= size + 3 + name_len` for the payload + name,
+    and at most `mask` bytes after, plus at most `lmask` trailing container alignment bytes.
+    Because `size` enters strictly linearly, placing any total variable payload `S` on one
+    child dominates every partition `sum(s_i) <= S` in every child ordering.
+    """
+    from dsfforza.formats.chnk import ENTRY, HEADER
+
+    total = HEADER.size + ENTRY.size * len(specs)
+    largest = 0
+    for align_log2, name_len, size in specs:
+        largest = max(largest, align_log2)
+        mask = (1 << align_log2) - 1
+        total += 2 * mask + size + 3 + name_len
+    if largest:
+        total += (1 << largest) - 1
+    return total
+
+
 def _entry_size_with_child_overrides(entry, overrides: dict[int, int]) -> int:
     """Exact CHNK size of `entry` when direct children `id(c)` take sizes from `overrides`."""
     from dsfforza.formats.chnk import entry_size
@@ -818,6 +840,17 @@ def _entry_size_with_child_overrides(entry, overrides: dict[int, int]) -> int:
         for c in (entry.children or ())
     ]
     return _chnk_layout_total(specs)
+
+
+def _entry_size_upper_with_child_overrides(entry, overrides: dict[int, int]) -> int:
+    """Strict order-independent CHNK upper bound when direct children take upper-bound sizes."""
+    from dsfforza.formats.chnk import entry_size
+
+    specs = [
+        (c.align_log2, len(c.name_raw), overrides[id(c)] if id(c) in overrides else entry_size(c))
+        for c in (entry.children or ())
+    ]
+    return _chnk_layout_upper(specs)
 
 
 def _probe_tex_mat_specs(
@@ -861,7 +894,7 @@ def _vxck_upper_size(vt, vxdp_sz: int, vxdt_sz: int) -> int:
     from dsfforza.formats.chnk import entry_size
 
     sizes = {"VXHD": 16, "VXDP": vxdp_sz, "VXDT": vxdt_sz}
-    return _chnk_layout_total([(c.align_log2, len(c.name_raw), sizes.get(c.tag, entry_size(c))) for c in vt.children])
+    return _chnk_layout_upper([(c.align_log2, len(c.name_raw), sizes.get(c.tag, entry_size(c))) for c in vt.children])
 
 
 def _probe_vxck_specs(
@@ -898,19 +931,15 @@ def _probe_vxck_specs(
         if st in possible_strides:
             vxck_by_stride.setdefault(st, []).append(tpl)
 
-    chosen = [max(tpls, key=lambda vt: (_vxck_upper_size(vt, 1, 1), vt.align_log2)) for tpls in vxck_by_stride.values()]
-    chosen.sort(key=lambda vt: (vt.align_log2, max(4, 1 << child(vt, "VXDT").align_log2)), reverse=True)
+    chosen = [max(tpls, key=lambda vt: (_vxck_upper_size(vt, 0, 0), vt.align_log2)) for tpls in vxck_by_stride.values()]
     max_mesh_stride = max(possible_strides, default=0)
     needle_stride = layout[mats.needles][0] if mats.needles is not None and mats.needles in layout else 0
     max_vxdt = 3 * mesh_tris * max_mesh_stride + 3 * needle_tris * needle_stride + digital_verts * digital_stride
     max_vxdp = 9 * max_subs  # 8-byte submodel UID + 1-byte flag per submodel in VXDP
     out: list[tuple[int, int, int]] = []
     for vi, vt in enumerate(chosen):
-        if vi == 0:
-            vxdt_sz = max_vxdt + (max(4, 1 << child(vt, "VXDT").align_log2) - 1)
-            vxdp_sz = max_vxdp + (max(4, 1 << child(vt, "VXDP").align_log2) - 1)
-        else:
-            vxdt_sz, vxdp_sz = 1, 1
+        vxdt_sz = max_vxdt if vi == 0 else 0
+        vxdp_sz = max_vxdp if vi == 0 else 0
         out.append((vt.align_log2, len(vt.name_raw), _vxck_upper_size(vt, vxdp_sz, vxdt_sz)))
     return out
 
@@ -942,10 +971,10 @@ def _probe_size_upper(
     drsp_specs, n_tex, n_mat = _probe_tex_mat_specs(
         original_children, texc, dds_placeholder_len, lights_template, digital_pre, gloss_count
     )
-    # SBMC: SBBH payload is fixed at 76 bytes (`<8s8s8s8sI12s8sII8s`).
+    # SBMC: SBBH payload is fixed at 72 bytes (`<8s8s8s8sI12s8sII8s`).
     sbmc_t = next(c for c in original_children if c.tag == "SBMC")
     sbbh_c = sbmc_t.children[0]
-    sbmc_sz = _chnk_layout_total([(sbbh_c.align_log2, len(sbbh_c.name_raw), 76)])
+    sbmc_sz = _chnk_layout_upper([(sbbh_c.align_log2, len(sbbh_c.name_raw), 72)])
     drsp_specs.extend([(sbmc_t.align_log2, len(sbmc_t.name_raw), sbmc_sz)] * max_subs)
 
     vxck_specs = _probe_vxck_specs(
@@ -957,7 +986,7 @@ def _probe_size_upper(
     ixck_t = next(c for c in original_children if c.tag == "IXCK")
     digital_tris = len(digital_pre[8]) if digital_pre is not None else 0
     ix_sizes = {"IXDP": 8 * max_subs, "IXDT": 6 * (mesh_tris + needle_tris + digital_tris)}
-    ixck_sz = _chnk_layout_total(
+    ixck_sz = _chnk_layout_upper(
         [(c.align_log2, len(c.name_raw), ix_sizes.get(c.tag, entry_size(c))) for c in ixck_t.children]
     )
     drsp_specs.append((ixck_t.align_log2, len(ixck_t.name_raw), ixck_sz))
@@ -966,13 +995,13 @@ def _probe_size_upper(
     mdid_t = next(c for c in original_children if c.tag == "MDID")
     drsp_specs.append((mdid_t.align_log2, len(mdid_t.name_raw), 8 * (n_tex + n_mat + max_subs + len(vxck_specs) + 1)))
 
-    mdxn_upper = _entry_size_with_child_overrides(mdxn, {id(drsp): _chnk_layout_total(drsp_specs)})
+    mdxn_upper = _entry_size_upper_with_child_overrides(mdxn, {id(drsp): _chnk_layout_upper(drsp_specs)})
     _part_count, host_lod_count, lod_offset, _ = struct.unpack_from("<4I", host_modl)
     # At most cabin_part and needle_part can each add INTERIOR_MASK if not already in host_masks.
     modl_upper = lod_offset + (host_lod_count + 2) * 16 + max_subs * 12
     nonr = child(interior, "NONR")
-    nonr_upper = _entry_size_with_child_overrides(nonr, {id(modl): modl_upper})
-    vehc_upper = _entry_size_with_child_overrides(interior, {id(mdxn): mdxn_upper, id(nonr): nonr_upper})
+    nonr_upper = _entry_size_upper_with_child_overrides(nonr, {id(modl): modl_upper})
+    vehc_upper = _entry_size_upper_with_child_overrides(interior, {id(mdxn): mdxn_upper, id(nonr): nonr_upper})
     return mdxn_upper, read_size(interior, vehc_upper)
 
 

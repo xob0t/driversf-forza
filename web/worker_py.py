@@ -2209,49 +2209,63 @@ def _resolve_unpacked_car_ids(
     sound_ids_b64: str | None,
     car_sp_sha256: str | None,
 ) -> tuple[frozenset[bytes], frozenset[int], str, str]:
-    """Verify unpacked `car.sp` (when present) and return `(uids, sound_ids, uids_b64, sound_ids_b64)`."""
+    """Independently verify unpacked `car.sp` (or an in-worker verified `CarSpSummary` bound
+    to `manifest["car"]["sha256"]`) and return `(uids, sound_ids, uids_b64, sound_ids_b64)`.
+    Caller-supplied `uids_b64` / `sound_ids_b64` are never trusted without verification."""
     from dsfforza.build import car_manager, dsfcar
 
+    _ = uids_b64, sound_ids_b64, car_sp_sha256
     manifest_sha = manifest["car"]["sha256"]
-    decoded_uids = car_manager._decode_uids(uids_b64) if isinstance(uids_b64, str) else None
-    decoded_sounds = car_manager._decode_sound_ids(sound_ids_b64) if isinstance(sound_ids_b64, str) else None
-    sha_matches_meta = (
-        isinstance(car_sp_sha256, str)
-        and car_sp_sha256 == manifest_sha
-        and decoded_uids is not None
-        and decoded_sounds is not None
-    )
+    mid = manifest["car"].get("model_id") if dsfcar._is_int(manifest["car"].get("model_id")) else None
+    host = manifest["car"].get("host") if dsfcar._is_int(manifest["car"].get("host")) else None
 
-    car_sp_path = folder / dsfcar.CAR
-    if not car_sp_path.is_file() and manager.gui_base != manager.game:
-        alt_path = manager.gui_base / car_manager.CARS_DIR / key / dsfcar.CAR
-        if alt_path.is_file():
-            car_sp_path = alt_path
+    car_sp_path: Path | None = None
+    candidates = [
+        folder / dsfcar.CAR,
+        manager.gui_base / "dsfcars" / ".staging" / key / dsfcar.CAR,
+        manager.gui_base / car_manager.CARS_DIR / key / dsfcar.CAR,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            car_sp_path = cand
+            break
 
-    if car_sp_path.is_file():
-        car_sp = car_sp_path.read_bytes()
-        actual_sha = dsfcar.sha256(car_sp)
-        if actual_sha != manifest_sha:
-            raise ValueError(f"{key}: {dsfcar.CAR}: SHA-256 differs from the manifest's")
-        cached_summary = _VERIFIED_CAR_SP_SUMMARIES.get(actual_sha)
-        if sha_matches_meta and cached_summary is not None and cached_summary.car_sp_sha256 == actual_sha:
-            assert decoded_uids is not None and decoded_sounds is not None
-            return decoded_uids, decoded_sounds, uids_b64, sound_ids_b64  # type: ignore[return-value]
-        info = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True, car_sha256=actual_sha)
-        mid = manifest["car"].get("model_id") if dsfcar._is_int(manifest["car"].get("model_id")) else None
-        host = manifest["car"].get("host") if dsfcar._is_int(manifest["car"].get("host")) else None
-        sp_problems = dsfcar.car_sp_problems(car_sp, mid, host, summary=info)
-        sp_problems += dsfcar._shader_problems(car_sp, manifest.get("requires"), include_retired=False, summary=info)
+    def _from_verified_summary(car_sp_bytes: bytes, info: Any) -> tuple[frozenset[bytes], frozenset[int], str, str]:
+        sp_problems = dsfcar.car_sp_problems(car_sp_bytes, mid, host, summary=info)
+        sp_problems += dsfcar._shader_problems(
+            car_sp_bytes, manifest.get("requires"), include_retired=False, summary=info
+        )
         if sp_problems:
             raise ValueError(f"{key}: {'; '.join(sp_problems)}")
         car_uids = info.defined_uids if info.defined_uids is not None else frozenset()
         car_sounds = info.sound_ids if info.sound_ids is not None else frozenset()
         return car_uids, car_sounds, car_manager._encode_uids(car_uids), car_manager._encode_sound_ids(car_sounds)
 
-    if not sha_matches_meta:
-        raise ValueError(f"{key}: missing {dsfcar.CAR} and verified UID/sound metadata bound to manifest SHA-256")
-    assert decoded_uids is not None and decoded_sounds is not None
-    return decoded_uids, decoded_sounds, uids_b64, sound_ids_b64  # type: ignore[return-value]
+    if car_sp_path is not None:
+        car_sp = car_sp_path.read_bytes()
+        actual_sha = dsfcar.sha256(car_sp)
+        if actual_sha != manifest_sha:
+            raise ValueError(f"{key}: {dsfcar.CAR}: SHA-256 differs from the manifest's")
+        cached = _VERIFIED_CAR_SP_SUMMARIES.get(actual_sha)
+        if (
+            cached is not None
+            and cached.car_sp_sha256 == actual_sha
+            and cached.defined_uids is not None
+            and cached.sound_ids is not None
+        ):
+            return _from_verified_summary(car_sp, cached)
+        info = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True, car_sha256=actual_sha)
+        return _from_verified_summary(car_sp, info)
+
+    cached = _VERIFIED_CAR_SP_SUMMARIES.get(manifest_sha)
+    if (
+        cached is not None
+        and cached.car_sp_sha256 == manifest_sha
+        and cached.defined_uids is not None
+        and cached.sound_ids is not None
+    ):
+        return _from_verified_summary(b"", cached)
+    raise ValueError(f"{key}: missing {dsfcar.CAR} and no in-worker verified summary bound to manifest SHA-256")
 
 
 def _install_unpacked_car(

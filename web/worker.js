@@ -83,8 +83,9 @@ const PACKED_BUNDLE_NAME_TO_DIR = new Map(
 );
 
 const _UTF8_DECODER = new TextDecoder("utf-8");
-// Unsupported ZIP general-purpose bit flags: bit 0 (encrypted), bit 3 (data descriptor), bit 13 (strong encryption).
-const UNSUPPORTED_ZIP_FLAGS = 0x2009;
+// Only allow bit 11 (UTF-8 filename encoding); reject encrypted, data-descriptor, patched,
+// or any other general-purpose flags and fall back to Python zipfile.
+const ALLOWED_ZIP_FLAGS = 0x0800;
 
 /**
  * Unpack an uncompressed (ZIP_STORED, method 0) ZIP archive directly into Emscripten FS
@@ -119,7 +120,7 @@ export function unpackStoredZipToFs(FS, zipBytes, targetDir) {
   for (let i = 0; i < entryCount; i++) {
     if (pos + 46 > cdEnd || view.getUint32(pos, true) !== 0x02014b50) return false;
     const cdFlags = view.getUint16(pos + 8, true);
-    if ((cdFlags & UNSUPPORTED_ZIP_FLAGS) !== 0) return false;
+    if ((cdFlags & ~ALLOWED_ZIP_FLAGS) !== 0) return false;
     const method = view.getUint16(pos + 10, true);
     if (method !== 0) return false; // Compressed entry: fall back to Python zipfile.
     const cdCrc = view.getUint32(pos + 16, true);
@@ -139,7 +140,7 @@ export function unpackStoredZipToFs(FS, zipBytes, targetDir) {
     }
     if (localOff + 30 > len || view.getUint32(localOff, true) !== 0x04034b50) return false;
     const lFlags = view.getUint16(localOff + 6, true);
-    if ((lFlags & UNSUPPORTED_ZIP_FLAGS) !== 0) return false;
+    if (lFlags !== cdFlags) return false;
     const lMethod = view.getUint16(localOff + 8, true);
     if (lMethod !== 0) return false;
     const lCrc = view.getUint32(localOff + 14, true);

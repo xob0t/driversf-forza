@@ -1400,34 +1400,74 @@ function applyManagerStatusToRoster(status) {
   applyFilters();
 }
 
-async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }) {
+async function applyManagerAndSync({ actions, packages = [], unpackedCars = [], stagedKeys = [] }) {
   const worker = await getDiscoveryWorker();
   const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
+  // Mount staged car.sp files lazily via WORKERFS so worker_py independently verifies
+  // car.sp SHA-256, UIDs, and Wwise sound IDs BEFORE overwriting live installed car files.
+  if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.getFile === "function") {
+    const stagedFiles = await Promise.all(
+      stagedKeys.map(async (key) => {
+        const file = await state.gameSource.getFile(`dsfcars/.staging/${key}/car.sp`);
+        return file ? { path: `dsfcars/.staging/${key}/car.sp`, file } : null;
+      }),
+    );
+    for (const item of stagedFiles) {
+      if (item) gameFiles.push(item);
+    }
+  }
+
   const transfer = collectTransferBuffers({ packages, unpackedCars });
 
   worker.invalidateMount();
-  const res = await worker.call(
-    "applyManager",
-    {
-      gameFiles,
-      actions,
-      packages,
-      unpackedCars,
-      allowMissingPlugin,
-    },
-    transfer,
-  );
+  let res;
+  try {
+    res = await worker.call(
+      "applyManager",
+      {
+        gameFiles,
+        actions,
+        packages,
+        unpackedCars,
+        allowMissingPlugin,
+      },
+      transfer,
+    );
+  } catch (err) {
+    if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.discardStagedCarFiles === "function") {
+      await state.gameSource.discardStagedCarFiles(stagedKeys).catch(() => {});
+    }
+    throw err;
+  }
 
   for (const line of res.logs || []) appendLog(`[manager] ${line}`);
   for (const warn of res.warnings || []) appendLog(`[manager warning] ${warn}`);
 
   if (!res.ok) {
+    if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.discardStagedCarFiles === "function") {
+      await state.gameSource.discardStagedCarFiles(stagedKeys).catch(() => {});
+    }
     throw new Error(res.error || "car_manager failed");
   }
 
   if (state.gameSource.writable) {
+    if (stagedKeys.length > 0) {
+      if (typeof state.gameSource.commitStagedCarFiles === "function") {
+        await state.gameSource.commitStagedCarFiles(stagedKeys);
+      } else {
+        for (const key of stagedKeys) {
+          const entries = await state.gameSource.listDir(`dsfcars/.staging/${key}`);
+          for (const e of entries) {
+            if (e.kind !== "file") continue;
+            const f = await state.gameSource.getFile(`dsfcars/.staging/${key}/${e.name}`);
+            if (f) await state.gameSource.writeFile(`dsfcars/cars/${key}/${e.name}`, new Uint8Array(await f.arrayBuffer()));
+          }
+          await state.gameSource.removePath(`dsfcars/.staging/${key}`).catch(() => {});
+        }
+      }
+    }
     await syncManagerFilesToGameSource(state.gameSource, {
       deletes: res.deletes || [],
       files: res.files || [],
@@ -1997,6 +2037,7 @@ async function startBuild() {
 
   const completedUnpacked = []; // for direct incremental install (lightweight metadata/images only)
   const completedPackages = []; // for read-only zip install
+  let stagedCommitted = false;
   let finalMgrStatus = null;
   let okCount = 0;
   let failCount = 0;
@@ -2258,16 +2299,16 @@ async function startBuild() {
               let writeMembers = members;
               await writePipeline.enqueue(async () => {
                 try {
-                  let pictureStamp = null;
-                  if (typeof state.gameSource.writeCarFiles === "function") {
-                    ({ pictureStamp } = await state.gameSource.writeCarFiles(cardRes.key, writeMembers));
+                  // Stage under dsfcars/.staging/<key>/ so existing live car files are never
+                  // overwritten before applyManager validates manifest, car.sp, and UID/sound clashes.
+                  if (typeof state.gameSource.writeStagedCarFiles === "function") {
+                    await state.gameSource.writeStagedCarFiles(cardRes.key, writeMembers);
                   } else {
                     for (const [memberName, memberBytes] of writeMembers.entries()) {
-                      await state.gameSource.writeFile(`dsfcars/cars/${cardRes.key}/${memberName}`, memberBytes);
+                      await state.gameSource.writeFile(`dsfcars/.staging/${cardRes.key}/${memberName}`, memberBytes);
                     }
                   }
                   writeMembers = null; // Drop car.sp (~6 MiB) from JS RAM immediately after disk write.
-                  cardRes.picture_stamp = pictureStamp;
                   completedUnpacked.push({
                     key: cardRes.key,
                     files: lightFiles,
@@ -2399,7 +2440,9 @@ async function startBuild() {
         packages = completedPackages.map((p) => ({ name: p.name, bytes: p.bytes }));
       }
 
-      const mgrOut = await applyManagerAndSync({ actions, packages, unpackedCars });
+      const stagedKeys = state.gameSource.writable ? completedUnpacked.map((c) => c.key) : [];
+      const mgrOut = await applyManagerAndSync({ actions, packages, unpackedCars, stagedKeys });
+      stagedCommitted = true;
       finalMgrStatus = mgrOut.status || null;
       const note = state.cancelRequested ? " Completed cars were kept." : "";
       const failed = failCount ? ` ${failCount} failed.` : "";
@@ -2420,6 +2463,14 @@ async function startBuild() {
         : `Build finished with ${failCount} failure(s) and 0 cars installed.`;
     }
   } catch (err) {
+    if (
+      !stagedCommitted &&
+      state.gameSource?.writable &&
+      completedUnpacked.length > 0 &&
+      typeof state.gameSource.discardStagedCarFiles === "function"
+    ) {
+      await state.gameSource.discardStagedCarFiles(completedUnpacked.map((c) => c.key)).catch(() => {});
+    }
     appendLog(`[build] ERROR: ${err.message}`);
     showBanner(dom.globalBanner, `Build failed: ${err.message}`, "err");
     dom.buildSummaryText.textContent = `Build error: ${err.message}`;

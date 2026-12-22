@@ -1135,7 +1135,9 @@ function buildTree(asiCaps, carCount = 36) {{
             "workerInitPromises",
             "WarmWorkerPool",
             "AsyncWritePipeline",
-            "writeCarFiles",
+            "writeStagedCarFiles",
+            "commitStagedCarFiles",
+            "discardStagedCarFiles",
             "buildCarDsfcarBlob",
             "buildMountSignature",
             "readStoredZipMember",
@@ -3542,6 +3544,17 @@ assert.deepEqual(downloaded, expected);
         flagged_bytes = bytearray(buf_stored.getvalue())
         cd_sig_pos = flagged_bytes.index(b"PK\x01\x02")
         flagged_bytes[cd_sig_pos + 8] |= 0x08
+        # 5b. PR #934 Round 2: mismatched local vs central UTF-8 flag (0x0800) must return false.
+        flag_mismatch_bytes = bytearray(buf_stored.getvalue())
+        cd_sig_pos2 = flag_mismatch_bytes.index(b"PK\x01\x02")
+        flag_mismatch_bytes[cd_sig_pos2 + 9] |= 0x08  # bit 11 in central only
+        # 5c. PR #934 Round 2: unsupported flags 0x0020 and 0x0040 (even if matching) must return false.
+        unsupported_20 = bytearray(buf_stored.getvalue())
+        unsupported_20[6] |= 0x20
+        unsupported_20[unsupported_20.index(b"PK\x01\x02") + 8] |= 0x20
+        unsupported_40 = bytearray(buf_stored.getvalue())
+        unsupported_40[6] |= 0x40
+        unsupported_40[unsupported_40.index(b"PK\x01\x02") + 8] |= 0x40
         # 6. PR #934 #11: local/central filename mismatch must return false.
         mismatch_bytes = bytearray(buf_stored.getvalue())
         local_name_pos = mismatch_bytes.index(b"src/dsfforza/__init__.py")
@@ -3576,6 +3589,9 @@ assert.equal(unpackStoredZipToFs(fakeFS, bad, "/repo3"), false);
 for (const [label, hex] of [
   ["corrupt-crc", {json.dumps(bytes(corrupt_bytes).hex())}],
   ["bad-flags", {json.dumps(bytes(flagged_bytes).hex())}],
+  ["flag-mismatch", {json.dumps(bytes(flag_mismatch_bytes).hex())}],
+  ["unsupported-0x20", {json.dumps(bytes(unsupported_20).hex())}],
+  ["unsupported-0x40", {json.dumps(bytes(unsupported_40).hex())}],
   ["name-mismatch", {json.dumps(bytes(mismatch_bytes).hex())}],
 ]) {{
   const written = new Map();
@@ -3742,6 +3758,121 @@ assert.equal(Object.prototype.hasOwnProperty.call(updatedMtimes, bundleKey), fal
 const restored = await syncDamageHostFromOpfs(fs1, root);
 assert.equal(restored, 1);
 assert.deepEqual(Array.from(fs1._files.get("/repo/out/cache/damage-host/host_205.z").bytes), [1, 2, 3, 4]);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_directory_game_source_staged_car_files_commit_and_discard(self) -> None:
+        """PR #934 Round 2 #3: DirectoryGameSource stages writable car installs under
+        dsfcars/.staging/<key>/ so live dsfcars/cars/<key>/ is untouched on discard and updated
+        cleanly on commit."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ DirectoryGameSource }} from {json.dumps(fs_bridge_url)};
+
+function makeDir(name) {{
+  const dirs = new Map();
+  const files = new Map();
+  const self = {{
+    kind: "directory",
+    name,
+    _dirs: dirs,
+    _files: files,
+    async getDirectoryHandle(child, opts = {{}}) {{
+      if (dirs.has(child)) return dirs.get(child);
+      if (opts.create) {{
+        const d = makeDir(child);
+        dirs.set(child, d);
+        return d;
+      }}
+      const err = new Error("NotFoundError: " + child);
+      err.name = "NotFoundError";
+      throw err;
+    }},
+    async getFileHandle(child, opts = {{}}) {{
+      if (!files.has(child)) {{
+        if (!opts.create) {{
+          const err = new Error("NotFoundError: " + child);
+          err.name = "NotFoundError";
+          throw err;
+        }}
+        files.set(child, {{ bytes: new Uint8Array(0), lastModified: 1700000000000 }});
+      }}
+      return {{
+        kind: "file",
+        name: child,
+        async getFile() {{
+          const rec = files.get(child);
+          return {{
+            name: child,
+            size: rec.bytes.byteLength,
+            lastModified: rec.lastModified,
+            async arrayBuffer() {{ return rec.bytes.slice().buffer; }},
+          }};
+        }},
+        async createWritable() {{
+          let next = new Uint8Array(0);
+          return {{
+            async write(data) {{ next = new Uint8Array(data); }},
+            async close() {{ files.set(child, {{ bytes: next, lastModified: 1700000001000 }}); }},
+          }};
+        }},
+      }};
+    }},
+    async removeEntry(child) {{
+      dirs.delete(child);
+      files.delete(child);
+    }},
+    async *entries() {{
+      for (const [k, d] of dirs.entries()) yield [k, d];
+      for (const [k] of files.entries()) yield [k, await self.getFileHandle(k)];
+    }},
+  }};
+  return self;
+}}
+
+const root = makeDir("DriverSF");
+const src = new DirectoryGameSource(root, "readwrite");
+const enc = (s) => new TextEncoder().encode(s);
+const dec = async (rel) => {{
+  const f = await src.getFile(rel);
+  return f ? new TextDecoder().decode(await f.arrayBuffer()) : null;
+}};
+
+// Seed existing live install.
+await src.writeCarFiles("forza.fh1.CarA", new Map([
+  ["car.json", enc("old-manifest")],
+  ["car.sp", enc("old-sp")],
+]));
+
+// 1. Stage upgrade and discard -> live files MUST remain untouched, .staging removed.
+await src.writeStagedCarFiles("forza.fh1.CarA", new Map([
+  ["car.json", enc("new-manifest")],
+  ["car.sp", enc("new-sp")],
+]));
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "old-sp");
+assert.equal(await dec("dsfcars/.staging/forza.fh1.CarA/car.sp"), "new-sp");
+await src.discardStagedCarFiles(["forza.fh1.CarA"]);
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "old-sp");
+assert.equal(await dec("dsfcars/.staging/forza.fh1.CarA/car.sp"), null);
+assert.equal(await src.exists("dsfcars/.staging"), false);
+
+// 2. Stage upgrade and commit -> live files updated, .staging removed.
+await src.writeStagedCarFiles("forza.fh1.CarA", new Map([
+  ["car.json", enc("v2-manifest")],
+  ["car.sp", enc("v2-sp")],
+  ["picture.dds", enc("v2-pic")],
+]));
+const stamps = await src.commitStagedCarFiles(["forza.fh1.CarA"]);
+assert.equal(stamps.has("forza.fh1.CarA"), true);
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.json"), "v2-manifest");
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "v2-sp");
+assert.equal(await dec("dsfcars/.staging/forza.fh1.CarA/car.sp"), null);
+assert.equal(await src.exists("dsfcars/.staging"), false);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

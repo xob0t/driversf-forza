@@ -298,9 +298,15 @@ def _compress_vehc_entries(
     def _compress_one(payload: memoryview) -> tuple[bytes, int]:
         return _deflate_raw(payload, level=level), zlib.crc32(payload) & 0xFFFFFFFF
 
-    # Parallelize the 3 independent GIL-releasing zlib streams on desktop (100% bit-identical).
+    # Parallelize the 3 independent GIL-releasing zlib streams on desktop (100% bit-identical),
+    # bounded by the shared jobpool capacity so gentle mode / VM holds are never exceeded.
+    workers = 1
     if parallel and sys.platform != "emscripten" and total_span >= (128 << 10):
-        with ThreadPoolExecutor(max_workers=KINDS) as pool:
+        from dsfforza.build import jobpool
+
+        workers = min(KINDS, max(1, jobpool.capacity()))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             comp_crc = list(pool.map(_compress_one, (item[9] for item in raw_entries)))
     else:
         comp_crc = [_compress_one(item[9]) for item in raw_entries]

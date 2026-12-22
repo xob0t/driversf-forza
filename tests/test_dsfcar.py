@@ -549,8 +549,9 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         gui.badge_glyph.assert_called_with(in_mem_logo)
 
     def test_pack_small_batch_respects_jobpool_and_disables_nested_compression(self):
-        """PR #934 #7: small-batch pack caps workers by jobpool.capacity() and passes parallel=False
-        to compress_car_sp when package-level parallelism is active."""
+        """PR #934 #7: small-batch pack leases jobpool slots, honors capacity()==1 and jobs=1
+        without spawning extra compression threads, and passes parallel=False when package-level
+        parallelism is active."""
         from dsfforza.build import car_compression, jobpool
 
         car2 = dict(self.dng["cars"][0], media="TEST_Car_11", spool_id=2)
@@ -563,18 +564,14 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
             c["media"]: {"make": "TEST", "model": c["media"], "family": None, "year": 2010} for c in cars
         }
 
-        # 1. Under capacity() == 1 (e.g. VM hold), small batch runs serially (parallel compression allowed).
-        seen_parallel_serial: list[bool] = []
-        real_compress = car_compression.compress_car_sp
-
-        def spy_compress(data, mode="deflate", **kw):
-            seen_parallel_serial.append(kw.get("parallel", True))
-            return real_compress(data, mode, **kw)
-
+        # 1. Under capacity() == 1 (e.g. VM hold), small batch runs serially AND compress_car_sp
+        # never spawns a ThreadPoolExecutor.
         with (
             mock.patch.object(dsfcar, "_gui", return_value=gui),
             mock.patch.object(jobpool, "capacity", return_value=1),
-            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress),
+            mock.patch.object(
+                car_compression, "ThreadPoolExecutor", side_effect=AssertionError("must stay serial at capacity=1")
+            ),
         ):
             dsfcar.pack(
                 self.build,
@@ -584,10 +581,39 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
                 jobs=4,
                 log=lambda *_: None,
             )
-        self.assertEqual(seen_parallel_serial, [True, True])
 
-        # 2. With package-level parallelism (capacity >= 2, jobs >= 2), nested compression gets parallel=False.
+        # 2. Under jobs=1, compress_car_sp receives parallel=False even when capacity() > 1.
+        seen_parallel_j1: list[bool] = []
+        real_compress = car_compression.compress_car_sp
+
+        def spy_compress_j1(data, mode="deflate", **kw):
+            seen_parallel_j1.append(kw.get("parallel", True))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_j1),
+        ):
+            dsfcar.pack(
+                self.build,
+                ["TEST_Car_10", "TEST_Car_11"],
+                self.tmp / "jobs1",
+                compression="deflate",
+                jobs=1,
+                log=lambda *_: None,
+            )
+        self.assertEqual(seen_parallel_j1, [False, False])
+
+        # 3. With package-level parallelism (capacity >= 2, jobs >= 2), small batch leases slots
+        # through _leased_thread_pool and disables nested compression (parallel=False).
         seen_parallel_multi: list[bool] = []
+        leased_caps: list[int] = []
+        real_leased = dsfcar._leased_thread_pool
+
+        def spy_leased(label, cap):
+            leased_caps.append(cap)
+            return real_leased(label, cap)
 
         def spy_compress_multi(data, mode="deflate", **kw):
             seen_parallel_multi.append(kw.get("parallel", True))
@@ -596,6 +622,7 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         with (
             mock.patch.object(dsfcar, "_gui", return_value=gui),
             mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(dsfcar, "_leased_thread_pool", side_effect=spy_leased),
             mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_multi),
         ):
             dsfcar.pack(
@@ -606,6 +633,7 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
                 jobs=4,
                 log=lambda *_: None,
             )
+        self.assertEqual(leased_caps, [2])
         self.assertEqual(seen_parallel_multi, [False, False])
 
 

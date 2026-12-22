@@ -470,9 +470,10 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
       `/game` static base mounts from `/game/dsfcars/cars` mounts.
     - Eliminated double DDS decode in parallel `backdrop-v3` via bit-packed
       `obs_car_bits`/`obs_valid_bits` + dynamic `4 -> 2 -> 1` work-stealing chunks; added
-      `Transferable` buffers and pre-computed `uids_b64`/`sound_ids_b64` in `applyManager`
-      to skip redundant DSFZ re-inflation; persisted `localStorage` SHA-256 cache with
-      64 KiB head+tail spot-checks + Blob JS Worker offloading in `runtime-check.js`; fixed
+      eager download `Blob` preservation before `Transferable` `applyManager` transfers,
+      transactional staging for writable car upgrades, and digest-bound `CarSpSummary`
+      validation; offloaded full-file SHA-256 verification to an inline Blob JS Worker
+      (with in-memory `WeakMap` snapshot memoization) in `runtime-check.js`; fixed
       explicit `lua=`/`cache=` paths in `prewarm`/`prewarm_task`; used `compress_level=1`
       for UI-only `preview_png`.
   - Interleaved A/B native CPython `web/worker_py.py` benchmarks (ABI v15 `3e97354f` vs ABI v16,
