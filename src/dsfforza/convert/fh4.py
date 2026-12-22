@@ -496,7 +496,7 @@ EDGE_GLASS = {"int_simpleglass", "w_int_simpleglass", "int_simpleglass_lego", "i
 
 
 def pane_position(part, shader):
-    pos = part.removesuffix("int")
+    pos = part.strip().lower().removesuffix("int")
     if pos in ("glasslfsmall", "glassrfsmall"):
         return pos.removesuffix("small")
     return "glassf" if pos == "glassc" and shader == "car_windsheild" else pos
@@ -528,7 +528,7 @@ def window_role(kind, shader, part):
         return "frontwindow"
     # Both glass programs bind the same tint and write the same transmission
     # target. Use the shader before a slot name such as gls_clear (fh4-glass.md).
-    if shader == "car_rearglass" and part == "glassr":
+    if shader == "car_rearglass" and part in ("glassr", "trunkglass"):
         return "window"
     if shader in ("car_window", "car_windsheild") and part.startswith("glass"):
         return "window"
@@ -574,6 +574,10 @@ def role(kind, part, mat):
 def swatch(ns, mat):
     if (colour := getattr(mat, "wheel_paint", None)) is not None:
         return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
+    # This reflection-only program has no diffuse term (fh4-glass.md).
+    # Cockpit trim samples the sheet, including the black_glass technique.
+    if mat.params.shader_name == "car_limotintglass":
+        return (0, 0, 0)
     keys = ns["ShaderParameterName"]
     params = mat.params.parameters
     # Named diffuse constants from the reference reader, then the glass tint.
@@ -637,27 +641,72 @@ COCKPIT = 0x02
 LOD0 = 0x02
 
 
-def driver_section(kind, part, mat, name):
-    if kind == "InteriorWindows":
-        return PANELS.get(pane_position(part, mat.params.shader_name), "window_trim")
-    return name
+# Preserve the pane names understood by glass.slot_for without changing the
+# exterior damage plan. Mid and rear door windows need independent UV frames.
+DRIVER_PANELS = {
+    **PANELS,
+    "glasslm": "glassLM",
+    "glassrm": "glassRM",
+    "glasslr": "glassLR",
+    "glassrr": "glassRR",
+    "glasst": "glassT",
+}
+
+
+def driver_binding(kind, part, mat, name, tech):
+    if tech == "detail_glass_fh4":
+        # The native lens passes exist only outside. DSF's cockpit glass
+        # recognises lamp covers by technique, glass_link by section name.
+        return ("light_cover" if name == "body" else name), "glass"
+    if kind in ("Windows", "InteriorWindows"):
+        shader = mat.params.shader_name
+        if shader in PANE_SHADERS or shader in EDGE_GLASS:
+            pos = pane_position(part, shader)
+            return DRIVER_PANELS.get(pos, "window_" + pos), "frontwindow" if pos == "glassf" else "window"
+        if kind == "InteriorWindows":
+            return "window_trim", tech
+    return name, tech
+
+
+def heater_mask(part, mat):
+    if part in ("glassr", "glassrint") and mat.params.shader_name == "ch1_alphablend":
+        opacity = mat.params.parameters.get(OPACITY)
+        if opacity and "defrostlines_" in opacity.path.lower():
+            return opacity
+    return None
 
 
 def driver_draw(kind, part, mesh, mat, panes):
     """Keep a single pane for DSF and only supported inside window passes."""
-    shader = mat.params.shader_name
-    if kind == "Windows":
-        return shader not in PANE_SHADERS or pane_position(part, shader) not in panes
-    if kind != "InteriorWindows" or shader in PANE_SHADERS or shader in EDGE_GLASS:
+    if kind not in ("Windows", "InteriorWindows"):
         return True
-    # Unsupported reflection and alpha overlays must not be baked as solid
-    # trim across the pane. The 0x11 draws are its opaque frame and seals.
+    shader = mat.params.shader_name
+    if shader in PANE_SHADERS:
+        return kind == "InteriorWindows" or pane_position(part, shader) not in panes
+    if shader in EDGE_GLASS or shader == "carmirrors":
+        return True
+    # Both attachments carry masked and transparent overlays. A 0x11
+    # opaque base can also have "livery" in its name (fh4-glass.md).
     if mesh.render_pass == 0x11:
         return not part.endswith("tircockpit")
-    opacity = mat.params.parameters.get(OPACITY)
-    return bool(
-        part == "glassrint" and shader == "ch1_alphablend" and opacity and "defrostlines_" in opacity.path.lower()
-    )
+    return heater_mask(part, mat) is not None
+
+
+def selected_meshes(kind, model, mask, panes):
+    """Use the same view, pass and LOD selection for sheet planning and geometry."""
+    for mesh in model.meshes:
+        if (
+            mesh.material_id < 0
+            or not mesh.render_pass & 16
+            or (kind in ("Wheels", "TireCompound") and mesh.render_pass & 4)
+        ):
+            continue
+        lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
+        part = mesh.name.split("_")[0].strip().lower()
+        mat = model.materials[mesh.material_id]
+        driver = driver and driver_draw(kind, part, mesh, mat, panes)
+        if lods or driver:
+            yield mesh, part, mat, lods, driver
 
 
 def view_lods(kind, groups, mask):
@@ -684,18 +733,14 @@ class Sheets:
         self.counts = defaultdict(int)
         self.unresolved = set()
 
-    def plan(self, parts):
+    def plan(self, parts, panes):
         # Count actual source images before allocating any UVs. A family owns
         # its ART rectangle, divided into independent cells when needed.
         paths = defaultdict(set)
-        for _, model, mask, *_ in parts:
-            for mesh in model.meshes:
-                if mesh.material_id < 0 or not mesh.render_pass & 16 or not exterior_lods(mesh.levels_of_detail & mask):
-                    continue
-                mat = model.materials[mesh.material_id]
+        for kind, model, mask, *_ in parts:
+            for _, part, mat, _, _ in selected_meshes(kind, model, mask, panes):
                 name = "gayge_001" if gauge_art(mat) else mat.name.lower().split("|")[0]
-                opacity = mat.params.parameters.get(OPACITY)
-                if opacity and "defrostlines_" in opacity.path.casefold():
+                if opacity := heater_mask(part, mat):
                     paths["heater_mask"].add(opacity.path.casefold())
                 if name in ART and (param := mat.params.parameters.get(ART[name][0])):
                     paths[name].add(param.path.casefold())
@@ -1204,12 +1249,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
     xyz, nrm, start, indices = decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
-    if (
-        part in ("glassr", "glassrint")
-        and mat.params.shader_name == "ch1_alphablend"
-        and opacity
-        and "defrostlines_" in opacity.path.lower()
-    ):
+    if heater_mask(part, mat):
         v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)])[:, 1]
         stripe_mask = np.asarray(sheets.texture(opacity.path))
         if stripe_mask.ndim == 2 and np.all(stripe_mask == stripe_mask[:, :1]) and np.isin(stripe_mask, (0, 255)).all():
@@ -1241,26 +1281,14 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
     parts = list(models(lib, scene, cars, spec, hidden=hidden))
     panes = inner_panes(parts)
     pivots.update(dial_bindings(parts, inputs))
-    sheets.plan(parts)
+    sheets.plan(parts, panes)
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
-        for mesh in model.meshes:
-            if (
-                not mesh.render_pass & 16
-                or mesh.material_id < 0
-                or (kind in ("Wheels", "TireCompound") and mesh.render_pass & 4)
-            ):
-                continue
-            part = mesh.name.split("_")[0].lower()
-            mat = model.materials[mesh.material_id]
+        for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
             tech = role(kind, part, mat)
             if not tech or tech.startswith("blur"):
-                continue
-            lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
-            driver = driver and driver_draw(kind, part, mesh, mat, panes)
-            if not (lods or driver):
                 continue
             xyz, vertices, indices, heater = mesh_data(
                 model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4"
@@ -1281,7 +1309,8 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
-                add(cabin, driver_section(kind, part, mat, name), 0, tech, vertices, indices)
+                section, material = driver_binding(kind, part, mat, name, tech)
+                add(cabin, section, 0, material, vertices, indices)
 
 
 def read_car(cars, folder, spec, *, layout=None):

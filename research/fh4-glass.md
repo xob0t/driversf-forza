@@ -70,11 +70,11 @@ None of 866 `car_limotintglass` draws has it. The changes are in
 | Opaque glass to black_glass | textured trim | 296 | 48 |
 | Either | | 595 | 97 |
 
-The other 455 rear panes were already windows. The 39 rear-shader
-records outside `glassr` stay unchanged. They include bumpers (14),
+The other 455 rear panes were already windows. This initial comparison
+left 39 rear-shader records outside `glassr` unchanged. They include bumpers (14),
 tail lamps (9), trunk (3), `glassm` on LAM_Bellissima_17 (3) and
-`trunkglass` on the two Huayras (10). Those last two part names
-need an independent attachment check. Of the opaque shader draws,
+`trunkglass` on the two Huayras (10). The attachment check below
+accounts for the latter two part names. Of the opaque shader draws,
 428 already had the named black glass treatment. The cabin (73),
 explicit window (39) and body paint (16) routes and 14 omitted draws
 remain unchanged.
@@ -253,3 +253,128 @@ Local evidence in `out/ipace-visual-research` includes `panes.log`,
 `glass-orientation.json` covers 64 cars including all 47 with a
 cockpit-selected outer main pane. The alias and shader counts use
 the full stock audit.
+
+## Review of the two driving views (confirmed static)
+
+### Exterior aliases
+
+The preceding 595 changes on 97 cars measure the first two routes
+in isolation. Replaying the same four shader families with the Windows
+attachment check gives 637 changes on 106 cars. The extra 42 include
+the following cases.
+
+* On BMW_M5_12 and BMW_M5E39_03, `sunglass` and `glssunroof` are
+  sheets of 0.54289 and 0.38082 square metres with normal Y of
+  0.9974 and 0.9983. Despite the `gls_limoTint` label, all nine draws
+  use `car_window` with tint sRGB 20. DSF glass transmits but does
+  not reproduce this dark tint.
+* LAM_Bellissima_17 has three `glassm` draws on Windows. Its LOD0
+  pane covers 0.14504 square metres and faces (0, 0.1724, 0.9850).
+  The `car_rearglass` binding has tint sRGB 225.
+* Both Huayras have `trunkglass` using `car_rearglass` with the same
+  tint, identical bounds and centres, area 0.20020 square metres and
+  normal (0, 0.9461, 0.3237). One is on Windows, the other on trunk.
+  Accept that mesh name for the rear shader on either attachment.
+  This recovers ten previously omitted `gls_clear` draws. The bumper,
+  lamp and unrelated trunk parts still do not qualify.
+* ALF_P3_34, LAM_AventadorJ_12 and LR_RangeRover_70 use `glassf`,
+  PLY_AtomicPunkBJ_59 the windscreen alias `glassc`. Twenty draws
+  change technique from window to frontwindow.
+
+The targeted variant survey found a further 47 changes on five LEGO
+cars and 12 on five cars with `car_window_interior` in Windows.
+The measured subtotal of 696 records on 116 cars is incomplete for
+coarser variant LODs. See `out/ipace-visual-research/review-geo.json`,
+`review-baseline-diff.json` and `subtotal-check.log`.
+
+### Cockpit overlays and panels
+
+After excluding main panes and the four supported edge programs, the
+759-car LOD0 source survey counts these records before material lookup.
+
+| Pass | Windows | InteriorWindows |
+| --- | ---: | ---: |
+| 0x11 | 78 | 916 |
+| 0x1c | 8 | 159 |
+| 0x38 | 16 | 145 |
+| 0x3c | 30 | 54 |
+
+Use the same pass test on both attachments. The PC CarLightScenario
+`car_windsheildbanner` reads the atlas at line 127 and multiplies
+its alpha into o0.w at 2163. Both 599XX cars have a separate 0x11
+banner base. `int_ch1_normdiffuseopacity` reads alpha or opacity at
+114-120 and multiplies it into o0.w at 1652. The 0x38 draws include
+screws and rivets represented by cutouts. All 25 distinct sampled
+single-channel masks vary, as do all 11 banner atlas alpha channels.
+The 0x3c programs also write transmission or inverse alpha to o1.
+Keep unsupported layers out of solid cockpit trim. This costs some
+details, including the Deberti Mustang's alternate defroster shader
+and the paired clear mid-side surfaces on FOR_Coupe_32. Each of the
+latter pairs has opposite normals and area 0.05975 square metres on
+each side. See `opacity.json`, `roles-special.log` and `hard.log` in
+the same survey directory.
+
+Keep 0x11 opaque draws apart from the TIR helpers described above.
+The 22 livery-part draws on 15 cars include real opaque bases. On
+FOR_RangerT6_14 one spans Y 1.2736 to 1.3756 over a windscreen
+spanning 0.9357 to 1.3784 metres. No area or name filter is used.
+The sheet planner and geometry now share pass and view selection,
+including the rear heater's shader, position and mask binding.
+
+Strip whitespace from the pane prefix and preserve LM, RM, LR, RR
+and T as distinct sections. These are the named slots in
+`glass.slot_for`. This separates adjacent mid and rear UV frames.
+Other positions keep their own groups, with DSF's existing geometric
+fallback for orientation. Internal partitions still need damage
+checks because `glass_link` uses triangle facing and Z.
+
+### Passive covers in the driver view
+
+The resolved `detail_glass_fh4` role accounts for 292 cockpit draws
+on 65 cars, or 94,455 source triangles before visibility. All also
+occur in the exterior view. Only the exterior installs the native
+multiply and reflection passes. In the cockpit that role would use
+opaque textured geometry for both drawing and visibility. Use the
+existing clear headlamp technique `glass` for the driver copy. The
+material reaches `InteriorGlass.add` through `forza2dsf/geometry.py`.
+The resulting `/lamp/` groups get neither a windscreen cut nor a
+window donor. Retain the 95 left and 82 right headlight sections
+and 20 tail light draws. For the 95 body draws, use `light_cover`
+to also bypass the earlier front/rear record override in `glass_link`.
+Seven cars have only body-mounted covers. A synthetic forward-facing
+triangle retained its original panel bytes in each light section
+but took the windscreen record in body. See
+`out/fh4-scene-audit/lamp-review/{lamps,glass-test}.json`.
+The cockpit glass is neutral and cannot reproduce the exterior tint
+and mask. Emitter roles are unchanged.
+
+### Diffuse swatches and checks
+
+The opaque limo program has reflection but no diffuse base. Match
+the zero diffuse of the existing black glass technique (see
+`cockpit.geometry._procedural_flat_colour`). The cockpit classifier
+promotes trim to a texture, so it needs a real black texel in the
+source sheet. Without that texel the missing colour fallback supplies
+white. Of 203 selected opaque-shader draws on 121 cars, 120 resolve
+to black glass and 73 to interior. These 193 textured cockpit draws
+on 118 cars had no swatch. The other ten have explicit glass or
+paint roles. The I-PACE has three affected draws on the overhead
+console, dashboard bezel and roof.
+
+The 759-car replay in `out/fh4-review/{source,audit}.json` also finds
+44 previously solid overlays on 21 cars removed, two Mustang edges
+routed to glass and 934 named LM/RM/LR/RR/T draws on 414 cars. All
+counts precede visibility and overlap across categories.
+
+Against the previous driver-group build, the eleven garage PNGs in
+`out/fh4-review` have identical pixels. At one selected cockpit angle
+per car, changes are visible on AUD_RS7_13, FOR_DebertiMustang_18,
+NAP_Railton_33 and ULT_EvolutionCoupe_15. The Napier still shows
+overlapping layers in the offline windscreen view. The full rear
+views also differ on the Audi and 2016 Huayra. The latter now has
+glass on the engine cover. The I-PACE and i8 exterior entries change
+digest without a pixel change in the two checked views. See
+`comparison.json`, `compare.log` and `windows.jpg`. The VM run
+`vm2-20261223-000210` retained the I-PACE's front window divider
+and door frame in DriverEye at speed. This checks neither damage
+nor the tint of every pane.

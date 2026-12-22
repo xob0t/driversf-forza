@@ -485,10 +485,13 @@ class Native(unittest.TestCase):
         mats = [art("a"), art("b"), art("A")]
         model = Obj(
             materials=mats,
-            meshes=[Obj(material_id=i, render_pass=16, levels_of_detail=lod) for i, lod in enumerate((2, 64, 2))],
+            meshes=[
+                Obj(name="dash", material_id=i, render_pass=16, levels_of_detail=lod)
+                for i, lod in enumerate((2, 64, 2))
+            ],
             uvs=[[(0, 0), (1, 1)]],
         )
-        sheet.plan([("Dash", model, 66, 0)])
+        sheet.plan([("Dash", model, 66, 0)], set())
         with patch.object(sheet, "texture", return_value=Image.new("RGBA", (1, 1))):
             a, b, c = [sheet.uv(mat, model, 0, 2) for mat in mats]
         self.assertEqual(a, c)
