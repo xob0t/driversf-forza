@@ -76,13 +76,6 @@ screenshot and the car's name ([what is in it](INSTALL.md#reporting-a-bug)).
 
 ## Acknowledgements
 
-- [DriverNGToolkit](https://github.com/xob0t/DriverNGToolkit)
-  (SoapyMan, ReHamster; fork carrying fixes until upstream resolves
-  [ReHamster/DriverNGToolkit#2](https://github.com/ReHamster/DriverNGToolkit/issues/2),
-  [#3](https://github.com/ReHamster/DriverNGToolkit/issues/3),
-  [#4](https://github.com/ReHamster/DriverNGToolkit/issues/4) and
-  [#5](https://github.com/ReHamster/DriverNGToolkit/issues/5)):
-  Lua C-API research and `UserLuaScripts` bootstrap contract (no longer required at runtime; `dsfcars.asi` stands down automatically if a third-party `DriverNGHook.asi` is installed).
 - [Driver-SF-Traffic-Extension](https://github.com/F3nd3rB3nd3r/Driver-SF-Traffic-Extension)
   (F3nd3rB3nd3r): research into vehicle-provider maps, the model-audio registry
   and traffic streaming limits, used to correct the optional vehicle-slot raise.
