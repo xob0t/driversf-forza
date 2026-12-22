@@ -6,6 +6,7 @@ import struct
 # CBMP hashes for the indices into the CarLightScenario shader's packed
 # light-controller array. The emissive family branches on a separate flag.
 LIGHT_OFFSET = 423718142
+LIGHT_MASK_ENABLED = 145932671  # normlite PS sets its indexed contribution to zero without the mask
 EMISSIVE_OFFSET = 1227912096
 EMISSIVE_ENABLED = 200487307
 LIGHTING = {
@@ -57,6 +58,8 @@ def emitter(kind, part, name, params):
         return None
     shader, fields = params.shader_name, params.parameters
     if shader in LIGHTING:
+        if "normlite_" in shader and not getattr(fields.get(LIGHT_MASK_ENABLED), "value", False):
+            return None
         field = fields.get(LIGHT_OFFSET)
     elif shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
         if shader == "gls_ch1glossopacityemissive" and "bulbs" not in part:

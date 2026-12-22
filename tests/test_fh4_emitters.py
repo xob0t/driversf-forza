@@ -11,6 +11,7 @@ from dsfforza.convert import fh4_lamps as lamps
 def material(name, shader, offset, *, enabled=True):
     key = lamps.LIGHT_OFFSET if shader in lamps.LIGHTING else lamps.EMISSIVE_OFFSET
     params = {key: Obj(type=4, value=offset), lamps.EMISSIVE_ENABLED: Obj(type=3, value=enabled)}
+    params[lamps.LIGHT_MASK_ENABLED] = Obj(type=3, value=enabled)
     return Obj(name=name, params=Obj(shader_name=shader, parameters=params))
 
 
@@ -70,6 +71,12 @@ class Controller(unittest.TestCase):
             self.assertEqual(fh4.role("SecondaryLights", "glassrtl", m), "dsf_trim_art")
         m = material("gls_lightBulb", "gls_ch1glossopacityemissive", 1, enabled=False)
         self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", m), "dsf_trim_art")
+
+    def test_inactive_mask(self):
+        m = material("LBK_standardCH1_001", "lighting_ch1normlite_ch1mask", 1, enabled=False)
+        self.assertEqual(fh4.role("SecondaryLights", "taillightc", m), "dsf_trim_art")
+        m.params.shader_name = "lighting_ch1simple"
+        self.assertEqual(fh4.role("SecondaryLights", "taillightc", m), "reverse_light")
 
     def test_existing_function_wins(self):
         for name, role in [("reverse", "reverse_light"), ("turn", "indicator_right"), ("tail", "taillight2S")]:
