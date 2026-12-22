@@ -551,6 +551,8 @@ _CLASSIFY_CACHE: dict[Any, tuple[list[Path], list[Any], list[dict[str, Any]], li
 _DISCOVER_CACHE_STATE: dict[str, Any] = {"input_key": None}
 _BACKDROP_STATE: dict[str, Any] = {}
 _BACKDROP_CHUNK_REF: dict[str, Any] = {}
+_VERIFIED_CAR_SP_SUMMARIES: dict[str, Any] = {}
+_VERIFIED_SUMMARY_MAX = 64
 
 
 def clear_caches() -> None:
@@ -560,6 +562,9 @@ def clear_caches() -> None:
     _CLASSIFY_CACHE.clear()
     _BACKDROP_STATE.clear()
     _BACKDROP_CHUNK_REF.clear()
+    _VERIFIED_CAR_SP_SUMMARIES.clear()
+    _BUILDER_VERSION_CACHE["key"] = None
+    _BUILDER_VERSION_CACHE["value"] = None
     _DISCOVER_CACHE_STATE["input_key"] = None
 
 
@@ -933,6 +938,25 @@ def _discover_input_key(game: Path, forza_files: list[str | Path], cache_dir: st
 _BUILDER_VERSION_CACHE: dict[str, Any] = {"key": None, "value": None}
 
 
+def _resolve_git_dir(repo_root: Path) -> Path | None:
+    """Resolve `.git` directory or linked-worktree `gitdir:` pointer file."""
+    dot_git = repo_root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text.lower().startswith("gitdir:"):
+            raw = text.split(":", 1)[1].strip()
+            if raw:
+                target = Path(raw)
+                resolved = target if target.is_absolute() else (repo_root / target).resolve()
+                return resolved if resolved.is_dir() else None
+    return None
+
+
 def _read_builder_version_cached() -> str | None:
     """Cache `builder_version.read()` by repo VERSION / git HEAD & index stamps, bypassing the
     cache whenever `builder_version.read` is patched/mocked in tests."""
@@ -942,13 +966,15 @@ def _read_builder_version_cached() -> str | None:
     fn = builder_version.read
     if getattr(fn, "__module__", "") != "dsfforza.build.builder_version":
         return fn()
-    git_dir = REPO / ".git"
+    dot_git = REPO / ".git"
+    git_dir = _resolve_git_dir(REPO)
     key = (
         str(REPO),
         _path_stamp(REPO / "VERSION"),
-        _path_stamp(git_dir),
-        _path_stamp(git_dir / "HEAD") if git_dir.is_dir() else None,
-        _path_stamp(git_dir / "index") if git_dir.is_dir() else None,
+        _path_stamp(dot_git),
+        str(git_dir) if git_dir is not None else None,
+        _path_stamp(git_dir / "HEAD") if git_dir is not None else None,
+        _path_stamp(git_dir / "index") if git_dir is not None else None,
     )
     if _BUILDER_VERSION_CACHE["key"] == key and _BUILDER_VERSION_CACHE["value"] is not None:
         return _BUILDER_VERSION_CACHE["value"]
@@ -1614,7 +1640,7 @@ def _parse_car_sp_once(car_sp: bytes) -> _ParsedCarSp:
     from dsfforza.build import dsfcar
 
     digest = dsfcar.sha256(car_sp)
-    summary = dsfcar.inspect_car_sp(car_sp)
+    summary = dsfcar.inspect_car_sp(car_sp, car_sha256=digest)
     return _ParsedCarSp(summary, digest)
 
 
@@ -1806,6 +1832,15 @@ _BUILD_CAR_GC_STATE = [0]
 _BUILD_CAR_GC_INTERVAL = 4
 
 
+def _remember_verified_summary(summary: Any) -> None:
+    digest = getattr(summary, "car_sp_sha256", "")
+    if not digest or summary.defined_uids is None or summary.sound_ids is None:
+        return
+    if len(_VERIFIED_CAR_SP_SUMMARIES) >= _VERIFIED_SUMMARY_MAX:
+        _VERIFIED_CAR_SP_SUMMARIES.pop(next(iter(_VERIFIED_CAR_SP_SUMMARIES)))
+    _VERIFIED_CAR_SP_SUMMARIES[digest] = summary
+
+
 def _build_and_compress_car_sp(
     chunk_path: Path, host: int, dsf: Path, compression: str
 ) -> tuple[int, bytes, _ParsedCarSp]:
@@ -1816,10 +1851,13 @@ def _build_and_compress_car_sp(
     plain_summary = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True)
     if compression != "off":
         car_sp = car_compression.compress_car_sp(car_sp, compression)
-        summary = dsfcar.compressed_summary_from_plain(plain_summary, car_sp)
+        digest = dsfcar.sha256(car_sp)
+        summary = dsfcar.compressed_summary_from_plain(plain_summary, car_sp, car_sha256=digest)
     else:
+        digest = plain_summary.car_sp_sha256 or dsfcar.sha256(car_sp)
         summary = plain_summary
-    return car_model_id, car_sp, _ParsedCarSp(summary, dsfcar.sha256(car_sp))
+    _remember_verified_summary(summary)
+    return car_model_id, car_sp, _ParsedCarSp(summary, digest)
 
 
 def _encode_car_id_caches(parsed_sp: _ParsedCarSp) -> tuple[str | None, str | None]:
@@ -2161,6 +2199,61 @@ def _with_staged_emblems(
         car_gui.emblems = orig_emblems
 
 
+def _resolve_unpacked_car_ids(
+    manager: Any,
+    key: str,
+    folder: Path,
+    manifest: dict[str, Any],
+    *,
+    uids_b64: str | None,
+    sound_ids_b64: str | None,
+    car_sp_sha256: str | None,
+) -> tuple[frozenset[bytes], frozenset[int], str, str]:
+    """Verify unpacked `car.sp` (when present) and return `(uids, sound_ids, uids_b64, sound_ids_b64)`."""
+    from dsfforza.build import car_manager, dsfcar
+
+    manifest_sha = manifest["car"]["sha256"]
+    decoded_uids = car_manager._decode_uids(uids_b64) if isinstance(uids_b64, str) else None
+    decoded_sounds = car_manager._decode_sound_ids(sound_ids_b64) if isinstance(sound_ids_b64, str) else None
+    sha_matches_meta = (
+        isinstance(car_sp_sha256, str)
+        and car_sp_sha256 == manifest_sha
+        and decoded_uids is not None
+        and decoded_sounds is not None
+    )
+
+    car_sp_path = folder / dsfcar.CAR
+    if not car_sp_path.is_file() and manager.gui_base != manager.game:
+        alt_path = manager.gui_base / car_manager.CARS_DIR / key / dsfcar.CAR
+        if alt_path.is_file():
+            car_sp_path = alt_path
+
+    if car_sp_path.is_file():
+        car_sp = car_sp_path.read_bytes()
+        actual_sha = dsfcar.sha256(car_sp)
+        if actual_sha != manifest_sha:
+            raise ValueError(f"{key}: {dsfcar.CAR}: SHA-256 differs from the manifest's")
+        cached_summary = _VERIFIED_CAR_SP_SUMMARIES.get(actual_sha)
+        if sha_matches_meta and cached_summary is not None and cached_summary.car_sp_sha256 == actual_sha:
+            assert decoded_uids is not None and decoded_sounds is not None
+            return decoded_uids, decoded_sounds, uids_b64, sound_ids_b64  # type: ignore[return-value]
+        info = dsfcar.inspect_car_sp(car_sp, collect_uids=True, collect_sound_ids=True, car_sha256=actual_sha)
+        mid = manifest["car"].get("model_id") if dsfcar._is_int(manifest["car"].get("model_id")) else None
+        host = manifest["car"].get("host") if dsfcar._is_int(manifest["car"].get("host")) else None
+        sp_problems = dsfcar.car_sp_problems(car_sp, mid, host, summary=info)
+        sp_problems += dsfcar._shader_problems(car_sp, manifest.get("requires"), include_retired=False, summary=info)
+        if sp_problems:
+            raise ValueError(f"{key}: {'; '.join(sp_problems)}")
+        car_uids = info.defined_uids if info.defined_uids is not None else frozenset()
+        car_sounds = info.sound_ids if info.sound_ids is not None else frozenset()
+        return car_uids, car_sounds, car_manager._encode_uids(car_uids), car_manager._encode_sound_ids(car_sounds)
+
+    if not sha_matches_meta:
+        raise ValueError(f"{key}: missing {dsfcar.CAR} and verified UID/sound metadata bound to manifest SHA-256")
+    assert decoded_uids is not None and decoded_sounds is not None
+    return decoded_uids, decoded_sounds, uids_b64, sound_ids_b64  # type: ignore[return-value]
+
+
 def _install_unpacked_car(
     manager: Any,
     key: str,
@@ -2168,6 +2261,7 @@ def _install_unpacked_car(
     force: bool = False,
     uids_b64: str | None = None,
     sound_ids_b64: str | None = None,
+    car_sp_sha256: str | None = None,
 ) -> None:
     """Register a car whose files (`car.sp`, `car.json`, images) are already in `dsfcars/cars/<key>/`."""
     from dsfforza.build import car_manager, dsfcar
@@ -2183,6 +2277,16 @@ def _install_unpacked_car(
     if manifest["key"] != key:
         raise ValueError(f"{key}: manifest key {manifest['key']!r} mismatch")
 
+    car_uids, car_sounds, verified_uids_b64, verified_sounds_b64 = _resolve_unpacked_car_ids(
+        manager,
+        key,
+        folder,
+        manifest,
+        uids_b64=uids_b64,
+        sound_ids_b64=sound_ids_b64,
+        car_sp_sha256=car_sp_sha256,
+    )
+
     manager.require_plugin(manifest["requires"], key)
     clash = manager.key_clash(key)
     if clash:
@@ -2190,6 +2294,8 @@ def _install_unpacked_car(
     old = manager.state["cars"].get(key)
     if old and old["version"] > manifest["version"] and not force:
         raise SystemExit(f"{key}: version {old['version']} is installed, the package is {manifest['version']}")
+    manager._check_uid_clashes(key, car_uids)
+    manager._check_sound_clashes(key, car_sounds)
     new_key = key not in manager.state["ids"]
     model_id = manager.allocate(key)
     if model_id in car_manager.archive_ids(manager.archive):
@@ -2204,16 +2310,10 @@ def _install_unpacked_car(
         "enabled": old["enabled"] if old else True,
         "sha256": car_sha,
     }
-    if isinstance(uids_b64, str):
-        decoded_uids = car_manager._decode_uids(uids_b64)
-        if decoded_uids is not None:
-            manager.state.setdefault("uids", {})[key] = {"sha256": car_sha, "data": uids_b64}
-            manager._set_cached_uids(key, car_sha, decoded_uids)
-    if isinstance(sound_ids_b64, str):
-        decoded_sounds = car_manager._decode_sound_ids(sound_ids_b64)
-        if decoded_sounds is not None:
-            manager.state.setdefault("sound_ids", {})[key] = {"sha256": car_sha, "data": sound_ids_b64}
-            manager._set_cached_sound_ids(key, car_sha, decoded_sounds)
+    manager.state.setdefault("uids", {})[key] = {"sha256": car_sha, "data": verified_uids_b64}
+    manager._set_cached_uids(key, car_sha, car_uids)
+    manager.state.setdefault("sound_ids", {})[key] = {"sha256": car_sha, "data": verified_sounds_b64}
+    manager._set_cached_sound_ids(key, car_sha, car_sounds)
     manager._manifests[key] = manifest
     manager.save()
     manager.log(f"{key}: registered as ID {model_id} ({manifest['names']['display']})")
@@ -2302,30 +2402,15 @@ def _install_package_fast(
     force: bool = False,
     uids_b64: str | None = None,
     sound_ids_b64: str | None = None,
+    car_sp_sha256: str | None = None,
 ) -> str:
-    """Install a `.dsfcar` package, skipping DSFZ re-inflation when pre-validated UIDs/sound IDs are given."""
-    from dsfforza.build import car_manager, dsfcar
-
-    decoded_uids = car_manager._decode_uids(uids_b64) if isinstance(uids_b64, str) else None
-    decoded_sounds = car_manager._decode_sound_ids(sound_ids_b64) if isinstance(sound_ids_b64, str) else None
-    if decoded_uids is None or decoded_sounds is None:
-        return manager.install(pkg_path, force=force)
-    with zipfile.ZipFile(pkg_path) as z:
-        names = z.namelist()
-        manifest = json.loads(z.read(dsfcar.MANIFEST).decode("utf-8"))
-        car_sp = z.read(dsfcar.CAR)
-        if manifest.get("car", {}).get("sha256") != dsfcar.sha256(car_sp):
-            return manager.install(pkg_path, force=force)
-        images = {m: z.read(m) for m in dsfcar.IMAGE_MEMBERS.values() if m in names}
-    return manager._install_loaded(
-        manifest,
-        car_sp,
-        images,
-        force=force,
-        uids=decoded_uids,
-        sound_ids=decoded_sounds,
-        car_sha256=manifest["car"]["sha256"],
+    """Install a `.dsfcar` package through full `dsfcar.read_for_install` validation,
+    reusing a `car_sp_sha256`-bound `CarSpSummary` only when cached from this worker."""
+    _ = uids_b64, sound_ids_b64
+    summary = (
+        _VERIFIED_CAR_SP_SUMMARIES.get(car_sp_sha256) if isinstance(car_sp_sha256, str) and car_sp_sha256 else None
     )
+    return manager.install(pkg_path, force=force, summary=summary)
 
 
 def _execute_manager_actions(
@@ -2353,6 +2438,7 @@ def _execute_manager_actions(
                 force=force,
                 uids_b64=item.get("uids_b64"),
                 sound_ids_b64=item.get("sound_ids_b64"),
+                car_sp_sha256=item.get("car_sp_sha256"),
             )
             installed_full_keys.add(key)
             removed_keys.discard(key)
@@ -2366,6 +2452,7 @@ def _execute_manager_actions(
                 force=force,
                 uids_b64=item.get("uids_b64"),
                 sound_ids_b64=item.get("sound_ids_b64"),
+                car_sp_sha256=item.get("car_sp_sha256"),
             )
             removed_keys.discard(key)
             if seeded_emblem_keys is not None:

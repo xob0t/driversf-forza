@@ -344,7 +344,10 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
         par = car_compression.compress_car_sp(plain, "deflate")
         with mock.patch.object(car_compression.sys, "platform", "emscripten"):
             seq = car_compression.compress_car_sp(plain, "deflate")
+        with mock.patch.object(car_compression, "ThreadPoolExecutor", side_effect=AssertionError("must stay serial")):
+            seq_flag = car_compression.compress_car_sp(plain, "deflate", parallel=False)
         self.assertEqual(par, seq)
+        self.assertEqual(par, seq_flag)
         self.assertEqual(car_compression.decompress_car_sp(par), plain)
 
     def test_upvh_defined_by_mv_matches_fallback(self) -> None:
@@ -496,6 +499,150 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
                 self.assertEqual(
                     chnk.leaf_bytes(io.BytesIO(buf2.getvalue()), reparsed.entries[0].children[1]), b"WORLD!"
                 )
+
+    def test_mapped_stream_weakref_lazy_children_and_closed(self) -> None:
+        """PR #934 #12: MappedStream supports weakref.ref (for >=1 MiB read_root lazy trees)
+        and reports .closed = True after .close()."""
+        import weakref
+
+        inner_leaf = chnk.Entry("DATA", 0, 12, 0, 4, None, payload=b"hello-world!")
+        mid = chnk.Entry("MDXN", 0, 0, 0, 4, None, children=[inner_leaf])
+        big_pad = chnk.Entry("PADD", 0, (1 << 20) + 4096, 0, 4, None, payload=bytes((1 << 20) + 4096))
+        vehc = chnk.Entry("VEHC", 0, 0, 0, 11, None, children=[mid, big_pad])
+        raw = self._chnk_bytes([vehc])
+        self.assertGreaterEqual(len(raw), 1 << 20)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "large.sp"
+            p.write_bytes(raw)
+            with p.open("rb") as f:
+                ms = chnk.MappedStream(f)
+                self.assertFalse(ms.closed)
+                ref = weakref.ref(ms)
+                self.assertIs(ref(), ms)
+                root = chnk.read_root(ms)
+                self.assertEqual(len(root.entries), 1)
+                mdxn_entry = root.entries[0].children[0]
+                self.assertIsInstance(mdxn_entry, chnk._LazyEntry)
+                kids = mdxn_entry.children
+                self.assertIsNotNone(kids)
+                assert kids is not None
+                self.assertEqual(kids[0].tag, "DATA")
+                self.assertEqual(chnk.leaf_bytes(ms, kids[0]), b"hello-world!")
+                ms.close()
+                self.assertTrue(ms.closed)
+                self.assertFalse(f.closed)
+            chnk._ROOTS.clear()
+
+    def test_run_lint_gui_packages_stages_and_cleans_up_on_error(self) -> None:
+        """PR #934 #6: async packages stage into packages.new/ and only swap into packages/
+        after both lint_merged and build_gui succeed; errors clean up packages.new/."""
+        import argparse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "build"
+            out_dir.mkdir()
+            existing = out_dir / "packages"
+            existing.mkdir()
+            (existing / "keep.dsfcar").write_bytes(b"old-pkg")
+
+            args = argparse.Namespace(gui=True, packages=True, no_archive=True, jobs=2, car_compression="deflate")
+            cars_out = [{"media": "CAR_A", "game": "FH1", "spool_id": 1}]
+            timings: dict = {}
+
+            def fake_pack_all(_out, _media, folder, _isos, **kwargs):
+                folder.mkdir(parents=True, exist_ok=True)
+                p = folder / "forza.fh1.CAR_A.dsfcar"
+                p.write_bytes(b"staged-pkg")
+                self.assertEqual(kwargs.get("image_cache"), {"logo": "in-mem"})
+                return [p]
+
+            def fake_build_gui(*_a, on_pictures_ready=None, **_kw):
+                assert on_pictures_ready is not None
+                on_pictures_ready({"logo": "in-mem"})
+
+            # 1. When lint_merged raises, packages.new/ is cleaned up and existing packages/ is untouched.
+            with (
+                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch, "lint_merged", side_effect=RuntimeError("lint boom")),
+                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui),
+                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+                self.assertRaisesRegex(RuntimeError, "lint boom"),
+            ):
+                port_batch._run_lint_gui_packages(
+                    args,
+                    out_dir / "vanilla.sp",
+                    out_dir,
+                    out_dir / "dngvehicles.sp",
+                    cars_out,
+                    [],
+                    {},
+                    None,
+                    [],
+                    None,
+                    timings,
+                    None,
+                )
+            self.assertFalse((out_dir / "packages.new").exists())
+            self.assertTrue((existing / "keep.dsfcar").is_file())
+
+            # 2. When build_gui records gui_error after on_pictures_ready, staged packages are aborted.
+            def fake_build_gui_err(_args, _dsf, _out, _arch, _man, _cars, _merged, _pack, t_dict, *, on_pictures_ready):
+                on_pictures_ready({"logo": "in-mem"})
+                t_dict["gui_error"] = "RuntimeError: gui boom"
+
+            timings_err: dict = {}
+            with (
+                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch, "lint_merged"),
+                mock.patch.object(port_batch, "report_lint"),
+                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui_err),
+                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+            ):
+                done = port_batch._run_lint_gui_packages(
+                    args,
+                    out_dir / "vanilla.sp",
+                    out_dir,
+                    out_dir / "dngvehicles.sp",
+                    cars_out,
+                    [],
+                    {},
+                    None,
+                    [],
+                    None,
+                    timings_err,
+                    None,
+                )
+            self.assertFalse(done)
+            self.assertFalse((out_dir / "packages.new").exists())
+            self.assertTrue((existing / "keep.dsfcar").is_file())
+
+            # 3. When both succeed, packages.new/ commits atomically into packages/.
+            timings_ok: dict = {}
+            with (
+                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch, "lint_merged"),
+                mock.patch.object(port_batch, "report_lint"),
+                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui),
+                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+            ):
+                done = port_batch._run_lint_gui_packages(
+                    args,
+                    out_dir / "vanilla.sp",
+                    out_dir,
+                    out_dir / "dngvehicles.sp",
+                    cars_out,
+                    [],
+                    {},
+                    None,
+                    [],
+                    None,
+                    timings_ok,
+                    None,
+                )
+            self.assertTrue(done)
+            self.assertFalse((out_dir / "packages.new").exists())
+            self.assertEqual((existing / "forza.fh1.CAR_A.dsfcar").read_bytes(), b"staged-pkg")
 
 
 if __name__ == "__main__":

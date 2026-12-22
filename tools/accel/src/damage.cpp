@@ -684,8 +684,12 @@ DSFF_API void* dsff_grid_create(
     if (n_cells > 0 && (ckeys_s == nullptr || codes_s == nullptr || cstart_s == nullptr || ccount_s == nullptr)) {
         return nullptr;
     }
-    constexpr size_t MAX_SZ = SIZE_MAX / 24;
-    if (static_cast<size_t>(n_pts) > MAX_SZ || static_cast<size_t>(n_cells) > MAX_SZ) {
+    size_t pts_bytes = 0, axis_bytes = 0, ord_bytes = 0, ck_bytes = 0, c1_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_pts), 3u * sizeof(double), pts_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_pts), sizeof(double), axis_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_pts), sizeof(int64_t), ord_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_cells), 3u * sizeof(int64_t), ck_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_cells), sizeof(int64_t), c1_bytes)) {
         return nullptr;
     }
     for (int64_t p = 0; p < n_pts; ++p) {
@@ -700,12 +704,6 @@ DSFF_API void* dsff_grid_create(
 
     GridHandle* h = static_cast<GridHandle*>(std::calloc(1, sizeof(GridHandle)));
     if (!h) return nullptr;
-
-    const size_t pts_bytes = static_cast<size_t>(n_pts) * 3 * sizeof(double);
-    const size_t axis_bytes = static_cast<size_t>(n_pts) * sizeof(double);
-    const size_t ord_bytes = static_cast<size_t>(n_pts) * sizeof(int64_t);
-    const size_t ck_bytes = static_cast<size_t>(n_cells) * 3 * sizeof(int64_t);
-    const size_t c1_bytes = static_cast<size_t>(n_cells) * sizeof(int64_t);
 
     h->pts = static_cast<double*>(std::malloc(pts_bytes));
     h->pts_ord = static_cast<double*>(std::malloc(pts_bytes));
@@ -1185,7 +1183,9 @@ struct VotesIndex {
 
     bool build_blocks() {
         if (n_tris <= 0) return true;
-        tbox = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * 6 * sizeof(double)));
+        size_t tbox_bytes = 0;
+        if (!dsff_mul_size(static_cast<uint64_t>(n_tris), 6u * sizeof(double), tbox_bytes)) return false;
+        tbox = static_cast<double*>(std::malloc(tbox_bytes));
         if (!tbox) return false;
         bool fin = true;
         for (int64_t t = 0; t < n_tris; ++t) {
@@ -1276,10 +1276,15 @@ struct VotesIndex {
             for (int64_t b = 1; b <= n_blocks; ++b) {
                 blk_head[b] += blk_head[b - 1];
             }
-            blk_items = static_cast<int32_t*>(
-                std::malloc(static_cast<size_t>(total_refs > 0 ? total_refs : 1) * sizeof(int32_t))
-            );
-            int32_t* blk_cur = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_blocks) * sizeof(int32_t)));
+            size_t items_bytes = 0, cur_bytes = 0;
+            if (total_refs > INT32_MAX ||
+                !dsff_mul_size(static_cast<uint64_t>(total_refs > 0 ? total_refs : 1), sizeof(int32_t), items_bytes) ||
+                !dsff_mul_size(static_cast<uint64_t>(n_blocks), sizeof(int32_t), cur_bytes)) {
+                destroy_blocks();
+                return false;
+            }
+            blk_items = static_cast<int32_t*>(std::malloc(items_bytes));
+            int32_t* blk_cur = static_cast<int32_t*>(std::malloc(cur_bytes));
             if (!blk_items || !blk_cur) {
                 std::free(blk_cur);
                 destroy_blocks();
@@ -1673,11 +1678,15 @@ DSFF_API void* dsff_damage_votes_create(
     DamageVotesHandle* h = static_cast<DamageVotesHandle*>(std::calloc(1, sizeof(DamageVotesHandle)));
     if (!h) return nullptr;
     if (n_tris > 0) {
-        const size_t c_bytes = static_cast<size_t>(n_tris) * 9 * sizeof(double);
-        const size_t e_bytes = static_cast<size_t>(n_tris) * 6 * sizeof(double);
-        const size_t n_bytes = static_cast<size_t>(n_tris) * 3 * sizeof(double);
-        const size_t lh_bytes = static_cast<size_t>(n_tris) * 3 * sizeof(int64_t);
-        const size_t i32_bytes = static_cast<size_t>(n_tris) * sizeof(int32_t);
+        size_t c_bytes = 0, e_bytes = 0, n_bytes = 0, lh_bytes = 0, i32_bytes = 0;
+        if (!dsff_mul_size(static_cast<uint64_t>(n_tris), 9u * sizeof(double), c_bytes) ||
+            !dsff_mul_size(static_cast<uint64_t>(n_tris), 6u * sizeof(double), e_bytes) ||
+            !dsff_mul_size(static_cast<uint64_t>(n_tris), 3u * sizeof(double), n_bytes) ||
+            !dsff_mul_size(static_cast<uint64_t>(n_tris), 3u * sizeof(int64_t), lh_bytes) ||
+            !dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(int32_t), i32_bytes)) {
+            std::free(h);
+            return nullptr;
+        }
         h->corners = static_cast<double*>(std::malloc(c_bytes));
         h->edges = static_cast<double*>(std::malloc(e_bytes));
         h->tnormals = static_cast<double*>(std::malloc(n_bytes));
@@ -2017,8 +2026,10 @@ DSFF_API int32_t dsff_damage_normal_deltas(
     if (nv == 0) return 0;
     if (!buf || !v_arr || !pos || !dmg || (n_tris > 0 && !tri_loc)) return -2;
 
-    double* n0 = static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3, sizeof(double)));
-    double* n1 = same_pos ? nullptr : static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3, sizeof(double)));
+    size_t n_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(nv), 3u * sizeof(double), n_bytes)) return -1;
+    double* n0 = static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3u, sizeof(double)));
+    double* n1 = same_pos ? nullptr : static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3u, sizeof(double)));
     if (!n0 || (!same_pos && !n1)) {
         std::free(n0);
         std::free(n1);
@@ -2190,10 +2201,16 @@ DSFF_API int32_t dsff_pin_weights(
         int32_t start, end;
     };
 
-    PinKey* items = static_cast<PinKey*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(PinKey)));
-    double* px = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-    double* py = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-    double* pz = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
+    if (n_pts > INT32_MAX) return -2;
+    size_t items_bytes = 0, coord_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_pts), sizeof(PinKey), items_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_pts), sizeof(double), coord_bytes)) {
+        return -1;
+    }
+    PinKey* items = static_cast<PinKey*>(std::malloc(items_bytes));
+    double* px = static_cast<double*>(std::malloc(coord_bytes));
+    double* py = static_cast<double*>(std::malloc(coord_bytes));
+    double* pz = static_cast<double*>(std::malloc(coord_bytes));
     if (!items || !px || !py || !pz) {
         std::free(items);
         std::free(px);
@@ -2247,7 +2264,13 @@ DSFF_API int32_t dsff_pin_weights(
     };
 
     size_t cap = 16;
-    while (cap < static_cast<size_t>(runs.len) * 2) cap <<= 1;
+    if (!dsff_pow2_cap(static_cast<uint64_t>(runs.len) * 2u, sizeof(int32_t), cap, 16u)) {
+        runs.destroy();
+        std::free(px);
+        std::free(py);
+        std::free(pz);
+        return -1;
+    }
     const size_t mask = cap - 1;
     int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
     if (!htab) {

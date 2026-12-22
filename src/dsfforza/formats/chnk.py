@@ -282,10 +282,11 @@ class MappedStream:
     repeated `read_chunk` / `parse_entry` / `leaf_bytes` calls on a large archive never recreate
     OS mmaps or issue seek/read syscalls. Falls back transparently on Emscripten/non-files."""
 
-    __slots__ = ("_mm", "_mv", "_stream", "name")
+    __slots__ = ("__weakref__", "_closed", "_mm", "_mv", "_stream", "name")
 
     def __init__(self, stream: BinaryIO) -> None:
         self._stream = stream
+        self._closed = False
         self.name = getattr(stream, "name", None)
         mm = _mapped(stream)
         self._mm = mm
@@ -318,9 +319,10 @@ class MappedStream:
 
     @property
     def closed(self) -> bool:
-        return self._stream.closed
+        return self._closed or self._stream.closed
 
     def close(self) -> None:
+        self._closed = True
         if self._mv is not None:
             self._mv.release()
             self._mv = None

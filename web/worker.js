@@ -6,6 +6,7 @@
 import {
   buildForzaMountSignature,
   buildGameMountSignature,
+  crc32,
   decodeOpfsBundle,
   encodeOpfsBundle,
   mapWithConcurrency,
@@ -29,6 +30,7 @@ let lastOpfsMtimesText = null;
 let lastOpfsEntryCount = 0;
 let hasSyncedOpfs = false;
 let lastDamageHostGen = -1;
+let legacyDamageHostChecked = false;
 const restoredBundleFingerprints = new Map();
 
 const OPFS_ROOT_NAME = "dsfforza-web-cache-v1";
@@ -57,7 +59,6 @@ const SHARED_CACHE_FILES = [
 
 const SHARED_CACHE_DIRS = [
   "cache/glass-donors",
-  "cache/damage-host",
   "cache/gui",
   "cache/fh1/strings",
   "cache/fm4/strings",
@@ -78,16 +79,19 @@ export const PACKED_CACHE_DIRS = [
 ];
 const PACKED_CACHE_DIR_SET = new Set(PACKED_CACHE_DIRS);
 const PACKED_BUNDLE_NAME_TO_DIR = new Map(
-  [...PACKED_CACHE_DIRS, DAMAGE_HOST_DIR].map((dirRel) => [`${dirRel.replaceAll("/", "__")}.bin`, dirRel]),
+  PACKED_CACHE_DIRS.map((dirRel) => [`${dirRel.replaceAll("/", "__")}.bin`, dirRel]),
 );
 
 const _UTF8_DECODER = new TextDecoder("utf-8");
+// Unsupported ZIP general-purpose bit flags: bit 0 (encrypted), bit 3 (data descriptor), bit 13 (strong encryption).
+const UNSUPPORTED_ZIP_FLAGS = 0x2009;
 
 /**
  * Unpack an uncompressed (ZIP_STORED, method 0) ZIP archive directly into Emscripten FS
  * without copying file payloads through Python's `zipfile` module or writing a temp ZIP file.
- * Returns true on success; returns false (so callers can fall back to Python `zipfile`) if
- * any entry is compressed, uses ZIP64, or has an unexpected header layout.
+ * Verifies headers, local/central consistency, and IEEE CRC-32 for every member before writing
+ * anything to `FS`. Returns true on success; returns false (so callers fall back to Python
+ * `zipfile`) on any compression, ZIP64, unsupported flag, header mismatch, or CRC mismatch.
  */
 export function unpackStoredZipToFs(FS, zipBytes, targetDir) {
   if (!(zipBytes instanceof Uint8Array) || zipBytes.byteLength < 22) return false;
@@ -114,8 +118,11 @@ export function unpackStoredZipToFs(FS, zipBytes, targetDir) {
   const cdEnd = cdOffset + cdSize;
   for (let i = 0; i < entryCount; i++) {
     if (pos + 46 > cdEnd || view.getUint32(pos, true) !== 0x02014b50) return false;
+    const cdFlags = view.getUint16(pos + 8, true);
+    if ((cdFlags & UNSUPPORTED_ZIP_FLAGS) !== 0) return false;
     const method = view.getUint16(pos + 10, true);
     if (method !== 0) return false; // Compressed entry: fall back to Python zipfile.
+    const cdCrc = view.getUint32(pos + 16, true);
     const compSize = view.getUint32(pos + 20, true);
     const uncompSize = view.getUint32(pos + 24, true);
     const nameLen = view.getUint16(pos + 28, true);
@@ -124,17 +131,33 @@ export function unpackStoredZipToFs(FS, zipBytes, targetDir) {
     const localOff = view.getUint32(pos + 42, true);
     if (compSize !== uncompSize || compSize === 0xffffffff || localOff === 0xffffffff) return false;
     if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) return false;
-    const rawName = _UTF8_DECODER.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen));
+    const cdNameStart = pos + 46;
+    const rawName = _UTF8_DECODER.decode(zipBytes.subarray(cdNameStart, cdNameStart + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
     if (!rawName || rawName.startsWith("/") || rawName.includes("\\") || rawName.split("/").includes("..")) {
       return false;
     }
     if (localOff + 30 > len || view.getUint32(localOff, true) !== 0x04034b50) return false;
+    const lFlags = view.getUint16(localOff + 6, true);
+    if ((lFlags & UNSUPPORTED_ZIP_FLAGS) !== 0) return false;
+    const lMethod = view.getUint16(localOff + 8, true);
+    if (lMethod !== 0) return false;
+    const lCrc = view.getUint32(localOff + 14, true);
+    const lCompSize = view.getUint32(localOff + 18, true);
+    const lUncompSize = view.getUint32(localOff + 22, true);
     const lNameLen = view.getUint16(localOff + 26, true);
     const lExtraLen = view.getUint16(localOff + 28, true);
-    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    if (lCrc !== cdCrc || lCompSize !== uncompSize || lUncompSize !== uncompSize || lNameLen !== nameLen) {
+      return false;
+    }
+    const lNameStart = localOff + 30;
+    const dataStart = lNameStart + lNameLen + lExtraLen;
     const dataEnd = dataStart + uncompSize;
     if (dataEnd > len) return false;
+    for (let k = 0; k < nameLen; k++) {
+      if (zipBytes[lNameStart + k] !== zipBytes[cdNameStart + k]) return false;
+    }
+    if (crc32(zipBytes.subarray(dataStart, dataEnd)) !== cdCrc) return false;
     entries.push({ name: rawName, dataStart, dataEnd });
   }
 
@@ -224,6 +247,7 @@ export function resetWorkerOpfsState() {
   lastOpfsEntryCount = 0;
   hasSyncedOpfs = false;
   lastDamageHostGen = -1;
+  legacyDamageHostChecked = false;
   restoredBundleFingerprints.clear();
 }
 
@@ -582,24 +606,90 @@ async function restoreOpfsBundles(root, FS, mtimes) {
 
 function isInsideRestoredPackedDir(rel, restoredBundleDirs) {
   for (const dirRel of restoredBundleDirs) {
-    // Allow loose per-host damage-host/*.z files written mid-build by sibling workers to layer over the bundle.
-    if (dirRel === DAMAGE_HOST_DIR) continue;
     if (rel === dirRel || rel.startsWith(`${dirRel}/`)) return true;
   }
   return false;
 }
 
-async function collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, out) {
+function isDamageHostPath(rel) {
+  return rel === DAMAGE_HOST_DIR || rel.startsWith(`${DAMAGE_HOST_DIR}/`);
+}
+
+async function collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, out, { excludeDamageHost = true } = {}) {
   for await (const [name, handle] of dirHandle.entries()) {
     if (!prefix && (name === MTIMES_FILE || name === OPFS_BUNDLES_DIR)) continue;
     const rel = prefix ? `${prefix}/${name}` : name;
+    if (excludeDamageHost && isDamageHostPath(rel)) continue;
     if (isInsideRestoredPackedDir(rel, restoredBundleDirs)) continue;
     if (handle.kind === "directory") {
-      await collectOpfsFiles(handle, rel, restoredBundleDirs, out);
+      await collectOpfsFiles(handle, rel, restoredBundleDirs, out, { excludeDamageHost });
     } else {
       out.push({ rel, handle });
     }
   }
+}
+
+async function migrateLegacyDamageHostBundle(root, mtimes = null) {
+  if (legacyDamageHostChecked) return false;
+  const bundleRel = opfsBundleRelPath(DAMAGE_HOST_DIR);
+  const bundleName = `${DAMAGE_HOST_DIR.replaceAll("/", "__")}.bin`;
+  const bundlesDir = await opfsGetDir(root, [OPFS_BUNDLES_DIR]);
+  let bundleHandle = null;
+  if (bundlesDir) {
+    try {
+      bundleHandle = await bundlesDir.getFileHandle(bundleName);
+    } catch {
+      bundleHandle = null;
+    }
+  }
+  const hasMtimeKey = Boolean(mtimes && Object.prototype.hasOwnProperty.call(mtimes, bundleRel));
+  if (!bundleHandle && !hasMtimeKey) {
+    legacyDamageHostChecked = true;
+    return false;
+  }
+  if (bundleHandle) {
+    try {
+      const file = await bundleHandle.getFile();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const decoded = decodeOpfsBundle(bytes);
+      if (decoded && decoded.length > 0) {
+        await mapWithConcurrency(decoded, OPFS_WRITE_CONCURRENCY, async (entry) => {
+          const rel = `${DAMAGE_HOST_DIR}/${entry.rel}`;
+          const existing = await opfsGetFileSize(root, rel);
+          if (existing === null) {
+            await opfsWriteFile(root, rel, entry.bytes);
+          }
+        });
+        await pruneDamageHostOpfs(root);
+      }
+    } catch {
+      // Corrupt or unreadable legacy bundle: remove it below so it never blocks future boots.
+    }
+    if (typeof bundlesDir.removeEntry === "function") {
+      await bundlesDir.removeEntry(bundleName).catch(() => {});
+    }
+  }
+  // Remove legacy bundle key from .mtimes.json if present.
+  let nextMtimes = mtimes;
+  if (!nextMtimes) {
+    try {
+      const mf = await root.getFileHandle(MTIMES_FILE);
+      nextMtimes = JSON.parse(await (await mf.getFile()).text());
+    } catch {
+      nextMtimes = null;
+    }
+  }
+  if (nextMtimes && Object.prototype.hasOwnProperty.call(nextMtimes, bundleRel)) {
+    delete nextMtimes[bundleRel];
+    try {
+      const text = JSON.stringify(nextMtimes, null, 1);
+      await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(text));
+    } catch {
+      // Ignore if OPFS is read-only/unavailable.
+    }
+  }
+  legacyDamageHostChecked = true;
+  return true;
 }
 
 async function opfsWalkRestore(
@@ -611,13 +701,12 @@ async function opfsWalkRestore(
   requireCommittedMeta = false,
 ) {
   const fileTasks = [];
-  await collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, fileTasks);
+  await collectOpfsFiles(dirHandle, prefix, restoredBundleDirs, fileTasks, { excludeDamageHost: true });
   await mapWithConcurrency(fileTasks, OPFS_RESTORE_CONCURRENCY, async ({ rel, handle }) => {
     try {
       const target = `/repo/out/${rel}`;
       const meta = parseOpfsMetaEntry(mtimes[rel]);
-      const isLooseDamageHost = rel === DAMAGE_HOST_DIR || rel.startsWith(`${DAMAGE_HOST_DIR}/`);
-      if (requireCommittedMeta && !meta && !isLooseDamageHost) {
+      if (requireCommittedMeta && !meta) {
         return;
       }
       if (meta && isMemfsUpToDate(FS, target, meta.mtimeMs, meta.size)) {
@@ -656,9 +745,12 @@ export async function syncFromOpfs(FS, rootOverride = null) {
     }
     mtimes = {};
   }
+  const migrated = await migrateLegacyDamageHostBundle(root, mtimes);
+  if (migrated && mtimesText !== null) {
+    mtimesText = JSON.stringify(mtimes, null, 1);
+  }
   const restoredBundleDirs = await restoreOpfsBundles(root, FS, mtimes);
   await opfsWalkRestore(root, "", FS, mtimes, restoredBundleDirs, mtimesText !== null);
-  pruneDamageHostMemfs(FS);
   if (!rootOverride) {
     lastOpfsMtimesText = mtimesText;
     lastOpfsEntryCount = Object.keys(mtimes).length;
@@ -695,13 +787,14 @@ function snapshotDamageHostFiles(FS) {
   return new Map(entries.map((e) => [e.rel, e]));
 }
 
-async function syncDamageHostFromOpfs(FS, rootOverride = null) {
+export async function syncDamageHostFromOpfs(FS, rootOverride = null) {
   const root = rootOverride || (await getOpfsRoot(false));
   if (!root) return 0;
+  await migrateLegacyDamageHostBundle(root);
   const dhDir = await opfsGetDir(root, DAMAGE_HOST_DIR.split("/"));
   if (!dhDir) return 0;
   const fileTasks = [];
-  await collectOpfsFiles(dhDir, DAMAGE_HOST_DIR, new Set(), fileTasks);
+  await collectOpfsFiles(dhDir, DAMAGE_HOST_DIR, new Set(), fileTasks, { excludeDamageHost: false });
   let restored = 0;
   await mapWithConcurrency(fileTasks, OPFS_RESTORE_CONCURRENCY, async ({ rel, handle }) => {
     const target = `/repo/out/${rel}`;
@@ -755,7 +848,7 @@ async function pruneDamageHostOpfs(root, maxEntries = DAMAGE_HOST_MAX_ENTRIES) {
   return removed;
 }
 
-async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) {
+export async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) {
   const afterMap = snapshotDamageHostFiles(FS);
   const created = [];
   for (const [rel, entry] of afterMap.entries()) {
@@ -788,17 +881,6 @@ async function syncNewDamageHostFilesToOpfs(FS, beforeMap, rootOverride = null) 
   return written;
 }
 
-async function removeLooseDamageHostDir(root) {
-  try {
-    const cacheDir = await opfsGetDir(root, ["cache"]);
-    if (cacheDir && typeof cacheDir.removeEntry === "function") {
-      await cacheDir.removeEntry("damage-host", { recursive: true });
-    }
-  } catch {
-    // Ignore if loose damage-host dir does not exist.
-  }
-}
-
 async function opfsGetFileSize(root, relPath) {
   const parts = relPath.split("/").filter(Boolean);
   const name = parts.pop();
@@ -814,9 +896,6 @@ async function opfsGetFileSize(root, relPath) {
 }
 
 async function syncPackedDirToOpfs(root, FS, dirRel, mtimes) {
-  if (dirRel === DAMAGE_HOST_DIR) {
-    pruneDamageHostMemfs(FS);
-  }
   const entries = [];
   listMemfsFilesRecursive(FS, `/repo/out/${dirRel}`, "", entries);
   if (!entries.length) return null;
@@ -913,22 +992,14 @@ export async function syncToOpfs(FS, rootOverride = null) {
     });
   }
 
-  let damageHostBundled = false;
   await mapWithConcurrency(PACKED_CACHE_DIRS, OPFS_WRITE_CONCURRENCY, async (dirRel) => {
     const res = await syncPackedDirToOpfs(root, FS, dirRel, mtimes);
-    if (res) {
-      written++;
-      if (dirRel === DAMAGE_HOST_DIR) damageHostBundled = true;
-    }
+    if (res) written++;
   });
 
   if (written > 0) {
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
-    await pruneDamageHostOpfs(root);
-    if (damageHostBundled) {
-      await removeLooseDamageHostDir(root);
-    }
     if (!rootOverride) {
       lastOpfsMtimesText = mtimesText;
       lastOpfsEntryCount = Object.keys(mtimes).length;
@@ -1011,9 +1082,6 @@ export async function mergeOpfsMeta(FS, metaUpdates = {}, rootOverride = null) {
     Object.assign(mtimes, metaUpdates);
     const mtimesText = JSON.stringify(mtimes, null, 1);
     await opfsWriteFile(root, MTIMES_FILE, new TextEncoder().encode(mtimesText));
-    if (Object.prototype.hasOwnProperty.call(metaUpdates, opfsBundleRelPath(DAMAGE_HOST_DIR))) {
-      await removeLooseDamageHostDir(root);
-    }
     lastOpfsMtimesText = null; // Force this worker to pull sibling workers' newly written entries below.
   }
   await syncFromOpfs(FS, rootOverride);

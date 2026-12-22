@@ -144,9 +144,14 @@ static int64_t* build_morton_order(const double* pts, const int64_t* idx_map, in
     const double sy = (hi[1] > lo[1]) ? (1023.0 / (hi[1] - lo[1])) : 0.0;
     const double sz = (hi[2] > lo[2]) ? (1023.0 / (hi[2] - lo[2])) : 0.0;
 
-    uint32_t* codes = static_cast<uint32_t*>(std::malloc(static_cast<size_t>(n) * sizeof(uint32_t)));
-    int64_t* ord_a = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int64_t)));
-    int64_t* ord_b = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int64_t)));
+    size_t codes_bytes = 0, ord_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n), sizeof(uint32_t), codes_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n), sizeof(int64_t), ord_bytes)) {
+        return nullptr;
+    }
+    uint32_t* codes = static_cast<uint32_t*>(std::malloc(codes_bytes));
+    int64_t* ord_a = static_cast<int64_t*>(std::malloc(ord_bytes));
+    int64_t* ord_b = static_cast<int64_t*>(std::malloc(ord_bytes));
     if (!codes || !ord_a || !ord_b) {
         std::free(codes);
         std::free(ord_a);
@@ -312,9 +317,9 @@ inline bool hit_leaf_quad_any_sse2(
     bool inclusive_max,
     int32_t& last_hit
 ) {
-    const __m128 vnx = _mm_load_ps(lq.nx);
-    const __m128 vny = _mm_load_ps(lq.ny);
-    const __m128 vnz = _mm_load_ps(lq.nz);
+    const __m128 vnx = _mm_loadu_ps(lq.nx);
+    const __m128 vny = _mm_loadu_ps(lq.ny);
+    const __m128 vnz = _mm_loadu_ps(lq.nz);
     const __m128 ndot = _mm_add_ps(
         _mm_add_ps(_mm_mul_ps(vdx, vnx), _mm_mul_ps(vdy, vny)),
         _mm_mul_ps(vdz, vnz)
@@ -322,7 +327,7 @@ inline bool hit_leaf_quad_any_sse2(
     const __m128 vzero = _mm_setzero_ps();
     const __m128 det = _mm_sub_ps(vzero, ndot);
     const __m128 abs_det = _mm_andnot_ps(vsign, det);
-    const __m128 det_tol = _mm_load_ps(lq.det_tol);
+    const __m128 det_tol = _mm_loadu_ps(lq.det_tol);
     const __m128 valid = _mm_cmpgt_ps(det_tol, vzero);
     const __m128 uncertain = _mm_and_ps(valid, _mm_cmple_ps(abs_det, det_tol));
     __m128 m = two_sided
@@ -334,7 +339,7 @@ inline bool hit_leaf_quad_any_sse2(
             _mm_add_ps(_mm_mul_ps(vox, vnx), _mm_mul_ps(voy, vny)),
             _mm_mul_ps(voz, vnz)
         );
-        const __m128 dist = _mm_xor_ps(_mm_sub_ps(on_dot, _mm_load_ps(lq.d_plane)), det_sign);
+        const __m128 dist = _mm_xor_ps(_mm_sub_ps(on_dot, _mm_loadu_ps(lq.d_plane)), det_sign);
         const __m128 oa_l1 = _mm_add_ps(vo_l1, _mm_set1_ps(lq.leaf_a_l1));
         const __m128 pos_upper = _mm_add_ps(oa_l1, oa_l1);
         const __m128 v1e11 = _mm_set1_ps(1e-11f);
@@ -347,12 +352,12 @@ inline bool hit_leaf_quad_any_sse2(
             m = _mm_and_ps(m, _mm_cmple_ps(dist, _mm_add_ps(_mm_mul_ps(_mm_set1_ps(f_tmax), abs_det), t_tol)));
         }
         if (_mm_movemask_ps(m)) {
-            const __m128 tvx = _mm_sub_ps(vox, _mm_load_ps(lq.ax));
-            const __m128 tvy = _mm_sub_ps(voy, _mm_load_ps(lq.ay));
-            const __m128 tvz = _mm_sub_ps(voz, _mm_load_ps(lq.az));
-            const __m128 e2x = _mm_load_ps(lq.e2x);
-            const __m128 e2y = _mm_load_ps(lq.e2y);
-            const __m128 e2z = _mm_load_ps(lq.e2z);
+            const __m128 tvx = _mm_sub_ps(vox, _mm_loadu_ps(lq.ax));
+            const __m128 tvy = _mm_sub_ps(voy, _mm_loadu_ps(lq.ay));
+            const __m128 tvz = _mm_sub_ps(voz, _mm_loadu_ps(lq.az));
+            const __m128 e2x = _mm_loadu_ps(lq.e2x);
+            const __m128 e2y = _mm_loadu_ps(lq.e2y);
+            const __m128 e2z = _mm_loadu_ps(lq.e2z);
             const __m128 px = _mm_sub_ps(_mm_mul_ps(vdy, e2z), _mm_mul_ps(vdz, e2y));
             const __m128 py = _mm_sub_ps(_mm_mul_ps(vdz, e2x), _mm_mul_ps(vdx, e2z));
             const __m128 pz = _mm_sub_ps(_mm_mul_ps(vdx, e2y), _mm_mul_ps(vdy, e2x));
@@ -360,13 +365,13 @@ inline bool hit_leaf_quad_any_sse2(
                 _mm_add_ps(_mm_add_ps(_mm_mul_ps(tvx, px), _mm_mul_ps(tvy, py)), _mm_mul_ps(tvz, pz)),
                 det_sign
             );
-            const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_load_ps(lq.uv_scale)), det_tol), v1e11);
+            const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_loadu_ps(lq.uv_scale)), det_tol), v1e11);
             m = _mm_and_ps(m, _mm_cmpge_ps(u, _mm_sub_ps(vzero, uv_tol)));
             m = _mm_and_ps(m, _mm_cmple_ps(u, _mm_add_ps(abs_det, uv_tol)));
             if (_mm_movemask_ps(m)) {
-                const __m128 e1x = _mm_load_ps(lq.e1x);
-                const __m128 e1y = _mm_load_ps(lq.e1y);
-                const __m128 e1z = _mm_load_ps(lq.e1z);
+                const __m128 e1x = _mm_loadu_ps(lq.e1x);
+                const __m128 e1y = _mm_loadu_ps(lq.e1y);
+                const __m128 e1z = _mm_loadu_ps(lq.e1z);
                 const __m128 qx = _mm_sub_ps(_mm_mul_ps(tvy, e1z), _mm_mul_ps(tvz, e1y));
                 const __m128 qy = _mm_sub_ps(_mm_mul_ps(tvz, e1x), _mm_mul_ps(tvx, e1z));
                 const __m128 qz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
@@ -1020,18 +1025,18 @@ struct SkyBvh {
                 continue;
             }
             const QNode& qn = qdata[cur];
-            const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.lx), vox), vix);
-            const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hx), vox), vix);
+            const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lx), vox), vix);
+            const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hx), vox), vix);
             __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
             __m128 tmax = _mm_max_ps(tx0, tx1);
 
-            const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.ly), voy), viy);
-            const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hy), voy), viy);
+            const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.ly), voy), viy);
+            const __m128 ty1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hy), voy), viy);
             tmin = _mm_max_ps(tmin, _mm_min_ps(ty0, ty1));
             tmax = _mm_min_ps(tmax, _mm_max_ps(ty0, ty1));
 
-            const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.lz), voz), viz);
-            const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_load_ps(qn.hz), voz), viz);
+            const __m128 tz0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lz), voz), viz);
+            const __m128 tz1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hz), voz), viz);
             tmin = _mm_max_ps(tmin, _mm_min_ps(tz0, tz1));
             tmax = _mm_min_ps(tmax, _mm_max_ps(tz0, tz1));
 
@@ -1155,14 +1160,14 @@ struct SkyBvh {
                 const LeafSpan& lf = ldata[~cur];
                 if (orig_ok_f32 && lf.quad_idx >= 0) {
                     const LeafQuad& lq = quaddata[lf.quad_idx];
-                    const __m128 vnx = _mm_load_ps(lq.nx);
-                    const __m128 vny = _mm_load_ps(lq.ny);
-                    const __m128 vnz = _mm_load_ps(lq.nz);
-                    const __m128 det_tol = _mm_load_ps(lq.det_tol);
+                    const __m128 vnx = _mm_loadu_ps(lq.nx);
+                    const __m128 vny = _mm_loadu_ps(lq.ny);
+                    const __m128 vnz = _mm_loadu_ps(lq.nz);
+                    const __m128 det_tol = _mm_loadu_ps(lq.det_tol);
                     const __m128 valid = _mm_cmpgt_ps(det_tol, vzero);
                     const __m128 on_dot_m_d = _mm_sub_ps(
                         _mm_add_ps(_mm_add_ps(_mm_mul_ps(vox, vnx), _mm_mul_ps(voy, vny)), _mm_mul_ps(voz, vnz)),
-                        _mm_load_ps(lq.d_plane)
+                        _mm_loadu_ps(lq.d_plane)
                     );
                     const __m128 oa_l1 = _mm_add_ps(vo_l1, _mm_set1_ps(lq.leaf_a_l1));
                     const __m128 pos_upper = _mm_add_ps(oa_l1, oa_l1);
@@ -1215,16 +1220,16 @@ struct SkyBvh {
                         }
                     }
                     if (p2_rays) {
-                        const __m128 tvx = _mm_sub_ps(vox, _mm_load_ps(lq.ax));
-                        const __m128 tvy = _mm_sub_ps(voy, _mm_load_ps(lq.ay));
-                        const __m128 tvz = _mm_sub_ps(voz, _mm_load_ps(lq.az));
-                        const __m128 e2x = _mm_load_ps(lq.e2x);
-                        const __m128 e2y = _mm_load_ps(lq.e2y);
-                        const __m128 e2z = _mm_load_ps(lq.e2z);
+                        const __m128 tvx = _mm_sub_ps(vox, _mm_loadu_ps(lq.ax));
+                        const __m128 tvy = _mm_sub_ps(voy, _mm_loadu_ps(lq.ay));
+                        const __m128 tvz = _mm_sub_ps(voz, _mm_loadu_ps(lq.az));
+                        const __m128 e2x = _mm_loadu_ps(lq.e2x);
+                        const __m128 e2y = _mm_loadu_ps(lq.e2y);
+                        const __m128 e2z = _mm_loadu_ps(lq.e2z);
                         const __m128 ux = _mm_sub_ps(_mm_mul_ps(e2y, tvz), _mm_mul_ps(e2z, tvy));
                         const __m128 uy = _mm_sub_ps(_mm_mul_ps(e2z, tvx), _mm_mul_ps(e2x, tvz));
                         const __m128 uz = _mm_sub_ps(_mm_mul_ps(e2x, tvy), _mm_mul_ps(e2y, tvx));
-                        const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_load_ps(lq.uv_scale)), det_tol), v1e11);
+                        const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_loadu_ps(lq.uv_scale)), det_tol), v1e11);
                         const __m128 neg_uv_tol = _mm_sub_ps(vzero, uv_tol);
                         const __m128 uv_tol2 = _mm_add_ps(uv_tol, uv_tol);
                         bool have_vvec = false;
@@ -1251,9 +1256,9 @@ struct SkyBvh {
                             ) & static_cast<uint32_t>(p1_tri_mask[k]);
                             if (tm) {
                                 if (!have_vvec) {
-                                    const __m128 e1x = _mm_load_ps(lq.e1x);
-                                    const __m128 e1y = _mm_load_ps(lq.e1y);
-                                    const __m128 e1z = _mm_load_ps(lq.e1z);
+                                    const __m128 e1x = _mm_loadu_ps(lq.e1x);
+                                    const __m128 e1y = _mm_loadu_ps(lq.e1y);
+                                    const __m128 e1z = _mm_loadu_ps(lq.e1z);
                                     vx = _mm_sub_ps(_mm_mul_ps(tvy, e1z), _mm_mul_ps(tvz, e1y));
                                     vy = _mm_sub_ps(_mm_mul_ps(tvz, e1x), _mm_mul_ps(tvx, e1z));
                                     vz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
@@ -1371,16 +1376,16 @@ struct SkyBvh {
                 continue;
             }
             const QNode& qn = qdata[cur];
-            const __m128 dhy = _mm_sub_ps(_mm_load_ps(qn.hy), voy);
+            const __m128 dhy = _mm_sub_ps(_mm_loadu_ps(qn.hy), voy);
             const uint32_t vmask =
                 static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(dhy, _mm_set1_ps(-2e-4f)))) &
                 static_cast<uint32_t>(qn.valid_mask);
             if (!vmask) continue;
-            const __m128 dlx = _mm_sub_ps(_mm_load_ps(qn.lx), vox);
-            const __m128 dhx = _mm_sub_ps(_mm_load_ps(qn.hx), vox);
-            const __m128 dly = _mm_sub_ps(_mm_load_ps(qn.ly), voy);
-            const __m128 dlz = _mm_sub_ps(_mm_load_ps(qn.lz), voz);
-            const __m128 dhz = _mm_sub_ps(_mm_load_ps(qn.hz), voz);
+            const __m128 dlx = _mm_sub_ps(_mm_loadu_ps(qn.lx), vox);
+            const __m128 dhx = _mm_sub_ps(_mm_loadu_ps(qn.hx), vox);
+            const __m128 dly = _mm_sub_ps(_mm_loadu_ps(qn.ly), voy);
+            const __m128 dlz = _mm_sub_ps(_mm_loadu_ps(qn.lz), voz);
+            const __m128 dhz = _mm_sub_ps(_mm_loadu_ps(qn.hz), voz);
 
             uint32_t child_masks[4] = {0, 0, 0, 0};
             uint32_t any_child = 0u;
@@ -1860,7 +1865,7 @@ struct SkyBvh {
     }
 };
 
-static void body_sky_query_range_impl(
+static int32_t body_sky_query_range_impl(
     const SkyBvh& bvh,
     const SkyBvh* extra_bvh,
     const double* pts,
@@ -1877,15 +1882,13 @@ static void body_sky_query_range_impl(
 #if defined(_MSC_VER) && defined(_M_X64)
     if (bvh.use_avx2 && (!extra_bvh || extra_bvh->use_avx2)) {
         if (extra_bvh) {
-            dsff_sky::query_range_union_avx2(
+            return dsff_sky::query_range_union_avx2(
                 bvh.view(), extra_bvh->view(), pts, nrm, v_end - v_begin, hemi, n_rays, normal_eps, sky_out
             );
-        } else {
-            dsff_sky::query_range_avx2(
-                bvh.view(), pts, nrm, idx_map, order, v_begin, v_end, hemi, n_rays, normal_eps, sky_out
-            );
         }
-        return;
+        return dsff_sky::query_range_avx2(
+            bvh.view(), pts, nrm, idx_map, order, v_begin, v_end, hemi, n_rays, normal_eps, sky_out
+        );
     }
 #endif
     const double inv_rays = 1.0 / static_cast<double>(n_rays);
@@ -1894,20 +1897,22 @@ static void body_sky_query_range_impl(
 
     int32_t order_stack[128];
     int32_t lf_stack[128], lb_stack[128], lf_e_stack[128], lb_e_stack[128];
-    int32_t* ray_order = n_rays <= 128
-        ? order_stack
-        : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* last_front = n_rays <= 128 ? lf_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* last_back = n_rays <= 128 ? lb_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    size_t ray_bytes = 0;
+    if (n_rays > 128 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
+        return -1;
+    }
+    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_front = n_rays <= 128 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_back = n_rays <= 128 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
     if (!ray_order || !last_front || !last_back || !lf_e || !lb_e) {
         if (ray_order != order_stack) std::free(ray_order);
         if (last_front != lf_stack) std::free(last_front);
         if (last_back != lb_stack) std::free(last_back);
         if (lf_e != lf_e_stack) std::free(lf_e);
         if (lb_e != lb_e_stack) std::free(lb_e);
-        return;
+        return -1;
     }
     build_coherent_ray_order_4(hemi, n_rays, ray_order);
     for (int32_t r = 0; r < n_rays; ++r) {
@@ -2092,6 +2097,7 @@ static void body_sky_query_range_impl(
     if (last_back != lb_stack) std::free(last_back);
     if (lf_e != lf_e_stack) std::free(lf_e);
     if (lb_e != lb_e_stack) std::free(lb_e);
+    return 0;
 }
 
 #if DSFF_HAS_THREADS
@@ -2107,18 +2113,23 @@ struct BodySkyWorkerCtx {
     double normal_eps;
     double* sky_out;
     std::atomic<int64_t>* cursor;
+    std::atomic<int32_t>* status;
 };
 
 static void body_sky_worker_run(BodySkyWorkerCtx* ctx) {
     constexpr int64_t CHUNK = 256;
-    while (true) {
+    while (ctx->status->load(std::memory_order_relaxed) == 0) {
         const int64_t beg = ctx->cursor->fetch_add(CHUNK, std::memory_order_relaxed);
         if (beg >= ctx->n_pts) break;
         const int64_t end = (beg + CHUNK < ctx->n_pts) ? (beg + CHUNK) : ctx->n_pts;
-        body_sky_query_range_impl(
+        const int32_t rc = body_sky_query_range_impl(
             *ctx->bvh, nullptr, ctx->pts, ctx->nrm, ctx->idx_map, ctx->order, beg, end,
             ctx->hemi, ctx->n_rays, ctx->normal_eps, ctx->sky_out
         );
+        if (rc != 0) {
+            ctx->status->store(rc, std::memory_order_relaxed);
+            break;
+        }
     }
 }
 
@@ -2157,7 +2168,7 @@ static inline uint64_t canon_bits(double v) {
     return bits;
 }
 
-static void body_sky_dispatch(
+static int32_t body_sky_dispatch(
     const SkyBvh& bvh,
     const double* pts,
     const double* nrm,
@@ -2177,7 +2188,10 @@ static void body_sky_dispatch(
         if (max_w < n_workers) n_workers = static_cast<int32_t>(max_w);
         if (n_workers > 1) {
             std::atomic<int64_t> cursor(0);
-            BodySkyWorkerCtx ctx{&bvh, pts, nrm, idx_map, morton_order, n_work, hemi, n_rays, normal_eps, out, &cursor};
+            std::atomic<int32_t> status(0);
+            BodySkyWorkerCtx ctx{
+                &bvh, pts, nrm, idx_map, morton_order, n_work, hemi, n_rays, normal_eps, out, &cursor, &status
+            };
 #if defined(_WIN32)
             HANDLE handles[31];
             int32_t started = 0;
@@ -2202,14 +2216,17 @@ static void body_sky_dispatch(
             for (int32_t i = 0; i < started; ++i) pthread_join(handles[i], nullptr);
 #endif
             std::free(morton_order);
-            return;
+            return status.load(std::memory_order_relaxed);
         }
     }
 #else
     (void)threads;
 #endif
-    body_sky_query_range_impl(bvh, nullptr, pts, nrm, idx_map, morton_order, 0, n_work, hemi, n_rays, normal_eps, out);
+    const int32_t rc = body_sky_query_range_impl(
+        bvh, nullptr, pts, nrm, idx_map, morton_order, 0, n_work, hemi, n_rays, normal_eps, out
+    );
     std::free(morton_order);
+    return rc;
 }
 
 static int32_t body_sky_query_impl(
@@ -2261,63 +2278,71 @@ static int32_t body_sky_query_impl(
         }
         if (has_dup) {
             size_t cap = 512;
-            while (cap < static_cast<size_t>(n_pts) * 2u) cap <<= 1;
-            const size_t mask = cap - 1u;
-            int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
-            int64_t* uniq_idx = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(int64_t)));
-            int32_t* dup_map = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(int32_t)));
-            if (htab && uniq_idx && dup_map) {
-                std::memset(htab, -1, cap * sizeof(int32_t));
-                int64_t n_uniq = 0;
-                for (int64_t v = 0; v < n_pts; ++v) {
-                    const double* pv = pts + v * 3;
-                    const double* nv = nrm + v * 3;
-                    size_t slot = static_cast<size_t>(hash_vert6(pv, nv)) & mask;
-                    int32_t found = -1;
-                    while (htab[slot] != -1) {
-                        const int32_t u = htab[slot];
-                        const int64_t uv = uniq_idx[u];
-                        if (std::memcmp(pts + uv * 3, pv, 24) == 0 && std::memcmp(nrm + uv * 3, nv, 24) == 0) {
-                            found = u;
-                            break;
+            size_t uniq_idx_bytes = 0, dup_map_bytes = 0;
+            if (dsff_pow2_cap(static_cast<uint64_t>(n_pts) * 2u, sizeof(int32_t), cap, 512u) &&
+                dsff_mul_size(static_cast<uint64_t>(n_pts), sizeof(int64_t), uniq_idx_bytes) &&
+                dsff_mul_size(static_cast<uint64_t>(n_pts), sizeof(int32_t), dup_map_bytes)) {
+                const size_t mask = cap - 1u;
+                int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
+                int64_t* uniq_idx = static_cast<int64_t*>(std::malloc(uniq_idx_bytes));
+                int32_t* dup_map = static_cast<int32_t*>(std::malloc(dup_map_bytes));
+                if (htab && uniq_idx && dup_map) {
+                    std::memset(htab, -1, cap * sizeof(int32_t));
+                    int64_t n_uniq = 0;
+                    for (int64_t v = 0; v < n_pts; ++v) {
+                        const double* pv = pts + v * 3;
+                        const double* nv = nrm + v * 3;
+                        size_t slot = static_cast<size_t>(hash_vert6(pv, nv)) & mask;
+                        int32_t found = -1;
+                        while (htab[slot] != -1) {
+                            const int32_t u = htab[slot];
+                            const int64_t uv = uniq_idx[u];
+                            if (std::memcmp(pts + uv * 3, pv, 24) == 0 && std::memcmp(nrm + uv * 3, nv, 24) == 0) {
+                                found = u;
+                                break;
+                            }
+                            slot = (slot + 1u) & mask;
                         }
-                        slot = (slot + 1u) & mask;
-                    }
-                    if (found >= 0) {
-                        dup_map[v] = found;
-                    } else {
-                        const int32_t u = static_cast<int32_t>(n_uniq);
-                        htab[slot] = u;
-                        uniq_idx[n_uniq++] = v;
-                        dup_map[v] = u;
-                    }
-                }
-                std::free(htab);
-                if (n_uniq < n_pts) {
-                    double* uniq_sky = static_cast<double*>(std::malloc(static_cast<size_t>(n_uniq) * sizeof(double)));
-                    if (uniq_sky) {
-                        body_sky_dispatch(bvh, pts, nrm, uniq_idx, n_uniq, hemi, n_rays, normal_eps, uniq_sky, threads);
-                        for (int64_t v = 0; v < n_pts; ++v) {
-                            sky_out[v] = uniq_sky[dup_map[v]];
+                        if (found >= 0) {
+                            dup_map[v] = found;
+                        } else {
+                            const int32_t u = static_cast<int32_t>(n_uniq);
+                            htab[slot] = u;
+                            uniq_idx[n_uniq++] = v;
+                            dup_map[v] = u;
                         }
-                        std::free(uniq_sky);
-                        std::free(uniq_idx);
-                        std::free(dup_map);
-                        return 0;
                     }
+                    std::free(htab);
+                    size_t uniq_sky_bytes = 0;
+                    if (n_uniq < n_pts && dsff_mul_size(static_cast<uint64_t>(n_uniq), sizeof(double), uniq_sky_bytes)) {
+                        double* uniq_sky = static_cast<double*>(std::malloc(uniq_sky_bytes));
+                        if (uniq_sky) {
+                            const int32_t rc = body_sky_dispatch(
+                                bvh, pts, nrm, uniq_idx, n_uniq, hemi, n_rays, normal_eps, uniq_sky, threads
+                            );
+                            if (rc == 0) {
+                                for (int64_t v = 0; v < n_pts; ++v) {
+                                    sky_out[v] = uniq_sky[dup_map[v]];
+                                }
+                            }
+                            std::free(uniq_sky);
+                            std::free(uniq_idx);
+                            std::free(dup_map);
+                            return rc;
+                        }
+                    }
+                    std::free(uniq_idx);
+                    std::free(dup_map);
+                } else {
+                    std::free(htab);
+                    std::free(uniq_idx);
+                    std::free(dup_map);
                 }
-                std::free(uniq_idx);
-                std::free(dup_map);
-            } else {
-                std::free(htab);
-                std::free(uniq_idx);
-                std::free(dup_map);
             }
         }
     }
 
-    body_sky_dispatch(bvh, pts, nrm, nullptr, n_pts, hemi, n_rays, normal_eps, sky_out, threads);
-    return 0;
+    return body_sky_dispatch(bvh, pts, nrm, nullptr, n_pts, hemi, n_rays, normal_eps, sky_out, threads);
 }
 
 struct SkyBvhCacheSlot {
@@ -2424,12 +2449,11 @@ DSFF_API int32_t dsff_body_sky_bvh_query_union(
     }
     if (n_pts <= 0) return 0;
     if (pts == nullptr || nrm == nullptr || sky_out == nullptr) return -2;
-    body_sky_query_range_impl(
+    return body_sky_query_range_impl(
         *static_cast<const SkyBvh*>(base_handle),
         static_cast<const SkyBvh*>(extra_handle),
         pts, nrm, nullptr, nullptr, 0, n_pts, hemi, n_rays, normal_eps, sky_out
     );
-    return 0;
 }
 
 DSFF_API int32_t dsff_ray_hits_bvh(
@@ -2510,12 +2534,15 @@ DSFF_API int64_t dsff_dedup_pos_nrm(
     if (!pts || !nrm || !first_out || !inv_out) return -2;
 
     size_t cap = 64;
-    const size_t need = static_cast<size_t>(n_pts) * 2u;
-    while (cap < need) cap <<= 1;
+    size_t canon_bytes = 0;
+    if (!dsff_pow2_cap(static_cast<uint64_t>(n_pts) * 2u, sizeof(int32_t), cap, 64u) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_pts) * 6u, sizeof(uint64_t), canon_bytes)) {
+        return -1;
+    }
     const size_t mask = cap - 1u;
 
     int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
-    uint64_t* canon = static_cast<uint64_t*>(std::malloc(static_cast<size_t>(n_pts) * 6u * sizeof(uint64_t)));
+    uint64_t* canon = static_cast<uint64_t*>(std::malloc(canon_bytes));
     if (!htab || !canon) {
         std::free(htab);
         std::free(canon);

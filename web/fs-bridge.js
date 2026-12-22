@@ -1730,6 +1730,31 @@ export function buildStoredZipBlob(entries) {
   return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
 }
 
+export function createPackageDownloadBlob(bytes) {
+  return new Blob([bytes], { type: "application/zip" });
+}
+
+export function collectTransferBuffers({ packages = [], unpackedCars = [] } = {}) {
+  const transfer = [];
+  const seenBuffers = new Set();
+  const trackTransfer = (arr) => {
+    if (
+      arr instanceof Uint8Array &&
+      arr.byteOffset === 0 &&
+      arr.byteLength === arr.buffer.byteLength &&
+      !seenBuffers.has(arr.buffer)
+    ) {
+      seenBuffers.add(arr.buffer);
+      transfer.push(arr.buffer);
+    }
+  };
+  for (const pkg of packages) trackTransfer(pkg.bytes);
+  for (const car of unpackedCars) {
+    for (const f of car.files || []) trackTransfer(f.bytes);
+  }
+  return transfer;
+}
+
 export function triggerDownload(blobOrUrl, filename) {
   const isUrl = typeof blobOrUrl === "string";
   const url = isUrl ? blobOrUrl : URL.createObjectURL(blobOrUrl);

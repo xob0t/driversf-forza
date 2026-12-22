@@ -10,6 +10,8 @@ import {
   buildStoredZipBlob,
   clearGameHandle,
   clearSavedForzaHandles,
+  collectTransferBuffers,
+  createPackageDownloadBlob,
   formatBytes,
   hasDirectoryPicker,
   loadGameHandle,
@@ -1403,23 +1405,7 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }
   const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
-  const transfer = [];
-  const seenBuffers = new Set();
-  const trackTransfer = (arr) => {
-    if (
-      arr instanceof Uint8Array &&
-      arr.byteOffset === 0 &&
-      arr.byteLength === arr.buffer.byteLength &&
-      !seenBuffers.has(arr.buffer)
-    ) {
-      seenBuffers.add(arr.buffer);
-      transfer.push(arr.buffer);
-    }
-  };
-  for (const pkg of packages) trackTransfer(pkg.bytes);
-  for (const car of unpackedCars) {
-    for (const f of car.files || []) trackTransfer(f.bytes);
-  }
+  const transfer = collectTransferBuffers({ packages, unpackedCars });
 
   worker.invalidateMount();
   const res = await worker.call(
@@ -1576,13 +1562,15 @@ function appendBuildCard(res) {
     thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
   }
 
-  const byteSize = res.dsfcar_bytes ? res.dsfcar_bytes.byteLength : (res.dsfcar_size || 0);
+  const byteSize = res.dsfcar_blob
+    ? res.dsfcar_blob.size
+    : (res.dsfcar_bytes ? res.dsfcar_bytes.byteLength : (res.dsfcar_size || 0));
   const sizeText = byteSize ? formatBytes(byteSize) : "";
   if (res.report?.host) card.title = `Host #${res.report.host}`;
   const metaLine = res.ok
     ? [`${res.seconds}s`, sizeText].filter(Boolean).join(" · ")
     : res.error || "Conversion failed";
-  const canDownload = Boolean(res.ok && (res.dsfcar_bytes || res.canLazyDownload));
+  const canDownload = Boolean(res.ok && (res.dsfcar_blob || res.dsfcar_bytes || res.canLazyDownload));
 
   card.innerHTML = `
     ${thumbHtml}
@@ -1653,10 +1641,10 @@ function appendBuildCard(res) {
 
   if (canDownload) {
     const dlBtn = card.querySelector("[data-dl-pkg]");
-    if (res.dsfcar_bytes) {
-      const bytes = res.dsfcar_bytes;
+    if (res.dsfcar_blob || res.dsfcar_bytes) {
+      const blob = res.dsfcar_blob || createPackageDownloadBlob(res.dsfcar_bytes);
       dlBtn?.addEventListener("click", () => {
-        triggerDownload(new Blob([bytes], { type: "application/zip" }), `${res.key}.dsfcar`);
+        triggerDownload(blob, `${res.key}.dsfcar`);
       });
     } else if (res.canLazyDownload) {
       const gs = state.gameSource;
@@ -2283,8 +2271,9 @@ async function startBuild() {
                   completedUnpacked.push({
                     key: cardRes.key,
                     files: lightFiles,
-                    uids_b64: res.car_uids_b64 || null,
-                    sound_ids_b64: res.car_sound_ids_b64 || null,
+                    uids_b64: res.car_uids_b64 ?? null,
+                    sound_ids_b64: res.car_sound_ids_b64 ?? null,
+                    car_sp_sha256: res.manifest?.car?.sha256 ?? null,
                   });
                   okCount++;
                   doneCount++;
@@ -2315,12 +2304,16 @@ async function startBuild() {
         } else {
           if (res.ok && res.dsfcar_bytes) {
             appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_bytes.byteLength)})`);
+            // Create the download Blob BEFORE applyManagerAndSync transfers res.dsfcar_bytes.buffer
+            // (which neuters the ArrayBuffer and would otherwise leave downloads empty).
+            res.dsfcar_blob = createPackageDownloadBlob(res.dsfcar_bytes);
             completedPackages.push({
               key: res.key,
               name: `${res.key}.dsfcar`,
               bytes: res.dsfcar_bytes,
-              uids_b64: res.car_uids_b64 || null,
-              sound_ids_b64: res.car_sound_ids_b64 || null,
+              uids_b64: res.car_uids_b64 ?? null,
+              sound_ids_b64: res.car_sound_ids_b64 ?? null,
+              car_sp_sha256: res.manifest?.car?.sha256 ?? null,
             });
             if (!res.picture_png_bytes) {
               try {
@@ -2391,6 +2384,7 @@ async function startBuild() {
           force: true,
           uids_b64: c.uids_b64,
           sound_ids_b64: c.sound_ids_b64,
+          car_sp_sha256: c.car_sp_sha256,
         }));
         unpackedCars = completedUnpacked;
       } else {
@@ -2400,6 +2394,7 @@ async function startBuild() {
           force: true,
           uids_b64: p.uids_b64,
           sound_ids_b64: p.sound_ids_b64,
+          car_sp_sha256: p.car_sp_sha256,
         }));
         packages = completedPackages.map((p) => ({ name: p.name, bytes: p.bytes }));
       }

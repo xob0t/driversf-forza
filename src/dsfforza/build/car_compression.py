@@ -277,7 +277,7 @@ def inflate_entry(data: bytes | bytearray | memoryview, entry: DsfzEntryInfo) ->
 
 
 def _compress_vehc_entries(
-    mv: memoryview, n: int, level: int
+    mv: memoryview, n: int, level: int, *, parallel: bool = True
 ) -> tuple[list[tuple[bytes, int, int, int, int, int, int, int, bytes, bytes, int, int]], int]:
     """Read, validate, and raw-DEFLATE the 3 VEHC entries (in parallel on desktop for >=128 KiB)."""
     raw_entries: list[tuple[bytes, int, int, int, int, int, int, int, bytes, memoryview, int]] = []
@@ -299,7 +299,7 @@ def _compress_vehc_entries(
         return _deflate_raw(payload, level=level), zlib.crc32(payload) & 0xFFFFFFFF
 
     # Parallelize the 3 independent GIL-releasing zlib streams on desktop (100% bit-identical).
-    if sys.platform != "emscripten" and total_span >= (128 << 10):
+    if parallel and sys.platform != "emscripten" and total_span >= (128 << 10):
         with ThreadPoolExecutor(max_workers=KINDS) as pool:
             comp_crc = list(pool.map(_compress_one, (item[9] for item in raw_entries)))
     else:
@@ -319,6 +319,7 @@ def compress_car_sp(
     mode: str = DEFAULT,
     *,
     level: int = DEFLATE_LEVEL,
+    parallel: bool = True,
 ) -> bytes:
     """Encode a plain CHNK v3/v4 car.sp as DSFZ v1 (or return bytes unchanged when mode=='off')."""
     resolved = normalize_mode(mode)
@@ -341,7 +342,7 @@ def compress_car_sp(
         raise ValueError("car.sp VSCT entry invalid")
     vsct = bytes(mv[vsct_entry.offset : vsct_entry.offset + vsct_entry.size])
 
-    packed_entries, peak = _compress_vehc_entries(mv, n, level)
+    packed_entries, peak = _compress_vehc_entries(mv, n, level, parallel=parallel)
 
     expected_root = vehicle_spool.root_version(peak)
     if root.version != expected_root:

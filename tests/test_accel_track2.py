@@ -170,9 +170,10 @@ def test_gr2_bound_deltas_parity() -> None:
     is_const = np.array([1, 0, 0], dtype=np.uint8)
     const_mats = np.tile(np.eye(4, dtype=np.float64), (3, 1, 1))
     const_mats[0, :3, 3] = [0.1, 0.2, 0.3]
-    knot_offs = np.array([0, 0, 0, 0, 2, 4, 4, 6, 8, 8], dtype=np.int32)
-    ctrl_offs = np.array([0, 0, 0, 0, 6, 14, 14, 20, 28, 28], dtype=np.int32)
-    knots = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    eye9 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    knot_offs = np.array([0, 0, 0, 0, 2, 4, 5, 7, 9, 10], dtype=np.int32)
+    ctrl_offs = np.array([0, 0, 0, 0, 6, 14, 23, 29, 37, 46], dtype=np.int32)
+    knots = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0], dtype=np.float64)
     controls = np.array(
         [
             0.0,
@@ -189,6 +190,7 @@ def test_gr2_bound_deltas_parity() -> None:
             0.2588190451,
             0.0,
             0.9659258263,
+            *eye9,
             0.0,
             0.0,
             0.0,
@@ -203,6 +205,7 @@ def test_gr2_bound_deltas_parity() -> None:
             0.0,
             0.0,
             0.9949874371,
+            *eye9,
         ],
         dtype=np.float64,
     )
@@ -668,3 +671,75 @@ def test_wave2_plates_rest_parity() -> None:
     rel_r = base[best_pair[0]] - bs[best_pair[1]]
     assert lo_a == float(rel_r.min())
     assert np.array_equal(gaps_a, np.minimum(rel_r - lo_a, conv_plates.OPENING))
+
+
+def test_encode_sub_vertices_float64_tangent_angle_parity() -> None:
+    """PR #934 #5: double -> float16 direct rounding matches NumPy without float32 double-rounding
+    (PAG_ZondaR_10 regression fixture: 3.137695369113921 -> 0x4247, not 0x4248)."""
+    _require_accel()
+    # Values where float64 -> float32 -> float16 double-rounds differently from float64 -> float16.
+    angles_f64 = np.array(
+        [
+            3.137695369113921,  # PAG_ZondaR_10: f16(f64)=0x4247, f16(f32)=0x4248
+            -3.137695369113921,
+            1.0004882812500002,  # just above half-way to 1.0009765625
+            1.0004882812499998,  # just below half-way
+            0.0,
+            -0.0,
+            6.283185307179586,
+        ],
+        dtype=np.float64,
+    )
+    assert int(np.float16(angles_f64[0]).view(np.uint16)) == 0x4247
+    n = len(angles_f64)
+    p_pos = np.tile(np.array([[0.1, 0.2, 0.3]], dtype=np.float64), (n, 1))
+    p_nrm = np.tile(np.array([[0.1, 0.9, 0.4]], dtype=np.float64), (n, 1))
+    p_nrm /= np.linalg.norm(p_nrm, axis=1, keepdims=True)
+    p_uv0 = np.full((n, 2), 0.25, dtype=np.float64)
+    p_uv1 = np.full((n, 2), 0.5, dtype=np.float64)
+    p_ao = np.full(n, 255, dtype=np.uint8)
+    new_i = np.arange(n, dtype=np.int32)
+    first_pos = np.arange(n, dtype=np.int32)
+    s9_tbl = b"\x00\x00\x00\x01"
+    s9_idx = np.zeros(n, dtype=np.int32)
+
+    raw_c = _accel.encode_sub_vertices(
+        32,
+        p_pos,
+        p_nrm,
+        p_uv0,
+        p_uv1,
+        p_ao,
+        np.ones(n, dtype=np.float64),
+        new_i,
+        first_pos,
+        wheel_mode=False,
+        dy=0.0,
+        dz=0.0,
+        uv0_mode=3,
+        uv1_from_uv0_mode=0,
+        s9_table_bytes=s9_tbl,
+        s9_idx=s9_idx,
+        angles=angles_f64,
+    )
+    assert raw_c is not None
+    pos_ref = np.column_stack((-p_pos[:, 0], p_pos[:, 1], -p_pos[:, 2]))
+    nrm_ref = np.column_stack((-p_nrm[:, 0], p_nrm[:, 1], -p_nrm[:, 2]))
+    with _no_accel():
+        raw_ref = bytearray(
+            f2d_geom.encode_vertices_batch(
+                32,
+                pos_ref.tolist(),
+                p_uv0.tolist(),
+                p_uv1.tolist(),
+                nrm_ref.tolist(),
+                [s9_tbl] * n,
+                [1.0] * n,
+            )
+        )
+    # Match geometry.py's Python path: tangent angle written directly as np.float16(float64) into s12.w (offset 30).
+    for k, ang in enumerate(angles_f64.tolist()):
+        struct.pack_into("<H", raw_ref, k * 32 + 30, int(np.float16(ang).view(np.uint16)))
+    assert raw_c == bytes(raw_ref)
+    # Confirm first vertex's packed float16 angle (s12.w at offset 30 within stride-32 vertex) is 0x4247.
+    assert struct.unpack_from("<H", raw_c, 30)[0] == 0x4247

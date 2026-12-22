@@ -57,16 +57,16 @@ inline bool hit_leaf_oct_cert_avx2(
     int32_t& last_back
 ) {
     const __m256 vzero = _mm256_setzero_ps();
-    const __m256 vnx = _mm256_load_ps(lo.nx);
-    const __m256 vny = _mm256_load_ps(lo.ny);
-    const __m256 vnz = _mm256_load_ps(lo.nz);
+    const __m256 vnx = _mm256_loadu_ps(lo.nx);
+    const __m256 vny = _mm256_loadu_ps(lo.ny);
+    const __m256 vnz = _mm256_loadu_ps(lo.nz);
     const __m256 ndot = _mm256_add_ps(
         _mm256_add_ps(_mm256_mul_ps(vdx, vnx), _mm256_mul_ps(vdy, vny)),
         _mm256_mul_ps(vdz, vnz)
     );
     const __m256 det = _mm256_sub_ps(vzero, ndot);
     const __m256 abs_det = _mm256_andnot_ps(vsign, det);
-    const __m256 det_tol = _mm256_load_ps(lo.det_tol);
+    const __m256 det_tol = _mm256_loadu_ps(lo.det_tol);
     const __m256 valid = _mm256_cmp_ps(det_tol, vzero, _CMP_GT_OQ);
     const __m256 uncertain = _mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_LE_OQ));
     __m256 m = _mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_GT_OQ));
@@ -80,7 +80,7 @@ inline bool hit_leaf_oct_cert_avx2(
             _mm256_add_ps(_mm256_mul_ps(vox, vnx), _mm256_mul_ps(voy, vny)),
             _mm256_mul_ps(voz, vnz)
         );
-        dist = _mm256_xor_ps(_mm256_sub_ps(on_dot, _mm256_load_ps(lo.d_plane)), det_sign);
+        dist = _mm256_xor_ps(_mm256_sub_ps(on_dot, _mm256_loadu_ps(lo.d_plane)), det_sign);
         const __m256 oa_l1 = _mm256_add_ps(vo_l1, _mm256_set1_ps(lo.leaf_a_l1));
         const __m256 pos_upper = _mm256_add_ps(oa_l1, oa_l1);
         const __m256 v1e11 = _mm256_set1_ps(1e-11f);
@@ -99,12 +99,12 @@ inline bool hit_leaf_oct_cert_avx2(
             m = _mm256_and_ps(m, _mm256_or_ps(_mm256_andnot_ps(is_back_m, m), _mm256_cmp_ps(dist, b_lim, _CMP_GE_OQ)));
         }
         if (_mm256_movemask_ps(m)) {
-            const __m256 tvx = _mm256_sub_ps(vox, _mm256_load_ps(lo.ax));
-            const __m256 tvy = _mm256_sub_ps(voy, _mm256_load_ps(lo.ay));
-            const __m256 tvz = _mm256_sub_ps(voz, _mm256_load_ps(lo.az));
-            const __m256 e2x = _mm256_load_ps(lo.e2x);
-            const __m256 e2y = _mm256_load_ps(lo.e2y);
-            const __m256 e2z = _mm256_load_ps(lo.e2z);
+            const __m256 tvx = _mm256_sub_ps(vox, _mm256_loadu_ps(lo.ax));
+            const __m256 tvy = _mm256_sub_ps(voy, _mm256_loadu_ps(lo.ay));
+            const __m256 tvz = _mm256_sub_ps(voz, _mm256_loadu_ps(lo.az));
+            const __m256 e2x = _mm256_loadu_ps(lo.e2x);
+            const __m256 e2y = _mm256_loadu_ps(lo.e2y);
+            const __m256 e2z = _mm256_loadu_ps(lo.e2z);
             const __m256 px = _mm256_sub_ps(_mm256_mul_ps(vdy, e2z), _mm256_mul_ps(vdz, e2y));
             const __m256 py = _mm256_sub_ps(_mm256_mul_ps(vdz, e2x), _mm256_mul_ps(vdx, e2z));
             const __m256 pz = _mm256_sub_ps(_mm256_mul_ps(vdx, e2y), _mm256_mul_ps(vdy, e2x));
@@ -112,13 +112,13 @@ inline bool hit_leaf_oct_cert_avx2(
                 _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(tvx, px), _mm256_mul_ps(tvy, py)), _mm256_mul_ps(tvz, pz)),
                 det_sign
             );
-            const __m256 uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_load_ps(lo.uv_scale)), det_tol), v1e11);
+            const __m256 uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_loadu_ps(lo.uv_scale)), det_tol), v1e11);
             m = _mm256_and_ps(m, _mm256_cmp_ps(u, _mm256_sub_ps(vzero, uv_tol), _CMP_GE_OQ));
             m = _mm256_and_ps(m, _mm256_cmp_ps(u, _mm256_add_ps(abs_det, uv_tol), _CMP_LE_OQ));
             if (_mm256_movemask_ps(m)) {
-                const __m256 e1x = _mm256_load_ps(lo.e1x);
-                const __m256 e1y = _mm256_load_ps(lo.e1y);
-                const __m256 e1z = _mm256_load_ps(lo.e1z);
+                const __m256 e1x = _mm256_loadu_ps(lo.e1x);
+                const __m256 e1y = _mm256_loadu_ps(lo.e1y);
+                const __m256 e1z = _mm256_loadu_ps(lo.e1z);
                 const __m256 qx = _mm256_sub_ps(_mm256_mul_ps(tvy, e1z), _mm256_mul_ps(tvz, e1y));
                 const __m256 qy = _mm256_sub_ps(_mm256_mul_ps(tvz, e1x), _mm256_mul_ps(tvx, e1z));
                 const __m256 qz = _mm256_sub_ps(_mm256_mul_ps(tvx, e1y), _mm256_mul_ps(tvy, e1x));
@@ -234,16 +234,16 @@ inline bool hit_leaf_oct_exact_avx2(
     double& max_tb
 ) {
     const __m256 vzero = _mm256_setzero_ps();
-    const __m256 vnx = _mm256_load_ps(lo.nx);
-    const __m256 vny = _mm256_load_ps(lo.ny);
-    const __m256 vnz = _mm256_load_ps(lo.nz);
+    const __m256 vnx = _mm256_loadu_ps(lo.nx);
+    const __m256 vny = _mm256_loadu_ps(lo.ny);
+    const __m256 vnz = _mm256_loadu_ps(lo.nz);
     const __m256 ndot = _mm256_add_ps(
         _mm256_add_ps(_mm256_mul_ps(vdx, vnx), _mm256_mul_ps(vdy, vny)),
         _mm256_mul_ps(vdz, vnz)
     );
     const __m256 det = _mm256_sub_ps(vzero, ndot);
     const __m256 abs_det = _mm256_andnot_ps(vsign, det);
-    const __m256 det_tol = _mm256_load_ps(lo.det_tol);
+    const __m256 det_tol = _mm256_loadu_ps(lo.det_tol);
     const __m256 valid = _mm256_cmp_ps(det_tol, vzero, _CMP_GT_OQ);
     const __m256 uncertain = _mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_LE_OQ));
     __m256 m = _mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_GT_OQ));
@@ -253,7 +253,7 @@ inline bool hit_leaf_oct_exact_avx2(
             _mm256_add_ps(_mm256_mul_ps(vox, vnx), _mm256_mul_ps(voy, vny)),
             _mm256_mul_ps(voz, vnz)
         );
-        const __m256 dist = _mm256_xor_ps(_mm256_sub_ps(on_dot, _mm256_load_ps(lo.d_plane)), det_sign);
+        const __m256 dist = _mm256_xor_ps(_mm256_sub_ps(on_dot, _mm256_loadu_ps(lo.d_plane)), det_sign);
         const __m256 oa_l1 = _mm256_add_ps(vo_l1, _mm256_set1_ps(lo.leaf_a_l1));
         const __m256 pos_upper = _mm256_add_ps(oa_l1, oa_l1);
         const __m256 v1e11 = _mm256_set1_ps(1e-11f);
@@ -272,12 +272,12 @@ inline bool hit_leaf_oct_exact_avx2(
             m = _mm256_and_ps(m, _mm256_or_ps(_mm256_andnot_ps(is_back_m, m), _mm256_cmp_ps(dist, b_lim, _CMP_GE_OQ)));
         }
         if (_mm256_movemask_ps(m)) {
-            const __m256 tvx = _mm256_sub_ps(vox, _mm256_load_ps(lo.ax));
-            const __m256 tvy = _mm256_sub_ps(voy, _mm256_load_ps(lo.ay));
-            const __m256 tvz = _mm256_sub_ps(voz, _mm256_load_ps(lo.az));
-            const __m256 e2x = _mm256_load_ps(lo.e2x);
-            const __m256 e2y = _mm256_load_ps(lo.e2y);
-            const __m256 e2z = _mm256_load_ps(lo.e2z);
+            const __m256 tvx = _mm256_sub_ps(vox, _mm256_loadu_ps(lo.ax));
+            const __m256 tvy = _mm256_sub_ps(voy, _mm256_loadu_ps(lo.ay));
+            const __m256 tvz = _mm256_sub_ps(voz, _mm256_loadu_ps(lo.az));
+            const __m256 e2x = _mm256_loadu_ps(lo.e2x);
+            const __m256 e2y = _mm256_loadu_ps(lo.e2y);
+            const __m256 e2z = _mm256_loadu_ps(lo.e2z);
             const __m256 px = _mm256_sub_ps(_mm256_mul_ps(vdy, e2z), _mm256_mul_ps(vdz, e2y));
             const __m256 py = _mm256_sub_ps(_mm256_mul_ps(vdz, e2x), _mm256_mul_ps(vdx, e2z));
             const __m256 pz = _mm256_sub_ps(_mm256_mul_ps(vdx, e2y), _mm256_mul_ps(vdy, e2x));
@@ -285,13 +285,13 @@ inline bool hit_leaf_oct_exact_avx2(
                 _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(tvx, px), _mm256_mul_ps(tvy, py)), _mm256_mul_ps(tvz, pz)),
                 det_sign
             );
-            const __m256 uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_load_ps(lo.uv_scale)), det_tol), v1e11);
+            const __m256 uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_loadu_ps(lo.uv_scale)), det_tol), v1e11);
             m = _mm256_and_ps(m, _mm256_cmp_ps(u, _mm256_sub_ps(vzero, uv_tol), _CMP_GE_OQ));
             m = _mm256_and_ps(m, _mm256_cmp_ps(u, _mm256_add_ps(abs_det, uv_tol), _CMP_LE_OQ));
             if (_mm256_movemask_ps(m)) {
-                const __m256 e1x = _mm256_load_ps(lo.e1x);
-                const __m256 e1y = _mm256_load_ps(lo.e1y);
-                const __m256 e1z = _mm256_load_ps(lo.e1z);
+                const __m256 e1x = _mm256_loadu_ps(lo.e1x);
+                const __m256 e1y = _mm256_loadu_ps(lo.e1y);
+                const __m256 e1z = _mm256_loadu_ps(lo.e1z);
                 const __m256 qx = _mm256_sub_ps(_mm256_mul_ps(tvy, e1z), _mm256_mul_ps(tvz, e1y));
                 const __m256 qy = _mm256_sub_ps(_mm256_mul_ps(tvz, e1x), _mm256_mul_ps(tvx, e1z));
                 const __m256 qz = _mm256_sub_ps(_mm256_mul_ps(tvx, e1y), _mm256_mul_ps(tvy, e1x));
@@ -405,16 +405,16 @@ inline bool solid_hit_one_exact_avx2(
             continue;
         }
         const ONode& on = odata[cur];
-        const __m256 tx0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.lx), vox), vix);
-        const __m256 tx1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hx), vox), vix);
+        const __m256 tx0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.lx), vox), vix);
+        const __m256 tx1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hx), vox), vix);
         __m256 tmin = _mm256_max_ps(vzero, _mm256_min_ps(tx0, tx1));
         __m256 tmax = _mm256_max_ps(tx0, tx1);
-        const __m256 ty0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.ly), voy), viy);
-        const __m256 ty1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hy), voy), viy);
+        const __m256 ty0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.ly), voy), viy);
+        const __m256 ty1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hy), voy), viy);
         tmin = _mm256_max_ps(tmin, _mm256_min_ps(ty0, ty1));
         tmax = _mm256_min_ps(tmax, _mm256_max_ps(ty0, ty1));
-        const __m256 tz0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.lz), voz), viz);
-        const __m256 tz1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hz), voz), viz);
+        const __m256 tz0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.lz), voz), viz);
+        const __m256 tz1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hz), voz), viz);
         tmin = _mm256_max_ps(tmin, _mm256_min_ps(tz0, tz1));
         tmax = _mm256_min_ps(tmax, _mm256_max_ps(tz0, tz1));
         const __m256 tmax_abs = _mm256_andnot_ps(vsign, tmax);
@@ -519,12 +519,12 @@ inline bool solid_hit_one_from_avx2(
 
         const ONode& on = odata[cur];
         // Sign-known slab test: dy > 0 always, sign(dx) and sign(dz) known -> zero per-axis min/max!
-        const __m256 tx_n = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(neg_x ? on.hx : on.lx), vox), vix);
-        const __m256 tx_f = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(neg_x ? on.lx : on.hx), vox), vix);
-        const __m256 ty_n = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.ly), voy), viy);
-        const __m256 ty_f = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hy), voy), viy);
-        const __m256 tz_n = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(neg_z ? on.hz : on.lz), voz), viz);
-        const __m256 tz_f = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(neg_z ? on.lz : on.hz), voz), viz);
+        const __m256 tx_n = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(neg_x ? on.hx : on.lx), vox), vix);
+        const __m256 tx_f = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(neg_x ? on.lx : on.hx), vox), vix);
+        const __m256 ty_n = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.ly), voy), viy);
+        const __m256 ty_f = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hy), voy), viy);
+        const __m256 tz_n = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(neg_z ? on.hz : on.lz), voz), viz);
+        const __m256 tz_f = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(neg_z ? on.lz : on.hz), voz), viz);
 
         const __m256 tmin = _mm256_max_ps(_mm256_max_ps(vzero, tx_n), _mm256_max_ps(ty_n, tz_n));
         const __m256 tmax = _mm256_min_ps(tx_f, _mm256_min_ps(ty_f, tz_f));
@@ -684,14 +684,14 @@ inline void solid_hit_packet_avx2(
             if (orig_ok_f32 && lf.quad_idx >= 0) {
                 const int32_t oct_idx = lf.quad_idx;
                 const LeafOct& lo = octdata[oct_idx];
-                const __m256 vnx = _mm256_load_ps(lo.nx);
-                const __m256 vny = _mm256_load_ps(lo.ny);
-                const __m256 vnz = _mm256_load_ps(lo.nz);
-                const __m256 det_tol = _mm256_load_ps(lo.det_tol);
+                const __m256 vnx = _mm256_loadu_ps(lo.nx);
+                const __m256 vny = _mm256_loadu_ps(lo.ny);
+                const __m256 vnz = _mm256_loadu_ps(lo.nz);
+                const __m256 det_tol = _mm256_loadu_ps(lo.det_tol);
                 const __m256 valid = _mm256_cmp_ps(det_tol, vzero, _CMP_GT_OQ);
                 const __m256 on_dot_m_d = _mm256_sub_ps(
                     _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vox, vnx), _mm256_mul_ps(voy, vny)), _mm256_mul_ps(voz, vnz)),
-                    _mm256_load_ps(lo.d_plane)
+                    _mm256_loadu_ps(lo.d_plane)
                 );
                 const __m256 oa_l1 = _mm256_add_ps(vo_l1, _mm256_set1_ps(lo.leaf_a_l1));
                 const __m256 pos_upper = _mm256_add_ps(oa_l1, oa_l1);
@@ -750,16 +750,16 @@ inline void solid_hit_packet_avx2(
                         uint32_t pm = static_cast<uint32_t>(_mm256_movemask_ps(m));
                         if (pm) {
                             if (!have_uvec) {
-                                tvx = _mm256_sub_ps(vox, _mm256_load_ps(lo.ax));
-                                tvy = _mm256_sub_ps(voy, _mm256_load_ps(lo.ay));
-                                tvz = _mm256_sub_ps(voz, _mm256_load_ps(lo.az));
-                                const __m256 e2x = _mm256_load_ps(lo.e2x);
-                                const __m256 e2y = _mm256_load_ps(lo.e2y);
-                                const __m256 e2z = _mm256_load_ps(lo.e2z);
+                                tvx = _mm256_sub_ps(vox, _mm256_loadu_ps(lo.ax));
+                                tvy = _mm256_sub_ps(voy, _mm256_loadu_ps(lo.ay));
+                                tvz = _mm256_sub_ps(voz, _mm256_loadu_ps(lo.az));
+                                const __m256 e2x = _mm256_loadu_ps(lo.e2x);
+                                const __m256 e2y = _mm256_loadu_ps(lo.e2y);
+                                const __m256 e2z = _mm256_loadu_ps(lo.e2z);
                                 ux = _mm256_sub_ps(_mm256_mul_ps(e2y, tvz), _mm256_mul_ps(e2z, tvy));
                                 uy = _mm256_sub_ps(_mm256_mul_ps(e2z, tvx), _mm256_mul_ps(e2x, tvz));
                                 uz = _mm256_sub_ps(_mm256_mul_ps(e2x, tvy), _mm256_mul_ps(e2y, tvx));
-                                uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_load_ps(lo.uv_scale)), det_tol), v1e11);
+                                uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_loadu_ps(lo.uv_scale)), det_tol), v1e11);
                                 neg_uv_tol = _mm256_sub_ps(vzero, uv_tol);
                                 uv_tol2 = _mm256_add_ps(uv_tol, uv_tol);
                                 const __m256 v125 = _mm256_set1_ps(1.25f);
@@ -780,9 +780,9 @@ inline void solid_hit_packet_avx2(
                             uint32_t tm = static_cast<uint32_t>(_mm256_movemask_ps(mu)) & pm;
                             if (tm) {
                                 if (!have_vvec) {
-                                    const __m256 e1x = _mm256_load_ps(lo.e1x);
-                                    const __m256 e1y = _mm256_load_ps(lo.e1y);
-                                    const __m256 e1z = _mm256_load_ps(lo.e1z);
+                                    const __m256 e1x = _mm256_loadu_ps(lo.e1x);
+                                    const __m256 e1y = _mm256_loadu_ps(lo.e1y);
+                                    const __m256 e1z = _mm256_loadu_ps(lo.e1z);
                                     vx = _mm256_sub_ps(_mm256_mul_ps(tvy, e1z), _mm256_mul_ps(tvz, e1y));
                                     vy = _mm256_sub_ps(_mm256_mul_ps(tvz, e1x), _mm256_mul_ps(tvx, e1z));
                                     vz = _mm256_sub_ps(_mm256_mul_ps(tvx, e1y), _mm256_mul_ps(tvy, e1x));
@@ -932,17 +932,17 @@ inline void solid_hit_packet_avx2(
 
         // Internal ONode: shift child AABBs by origin O ONCE, then 1-instruction dy>0 pre-cull!
         const ONode& on = odata[cur];
-        const __m256 dhy = _mm256_sub_ps(_mm256_load_ps(on.hy), voy);
+        const __m256 dhy = _mm256_sub_ps(_mm256_loadu_ps(on.hy), voy);
         const uint32_t y_vmask =
             static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(dhy, vneg_pad, _CMP_GE_OQ))) &
             static_cast<uint32_t>(on.valid_mask);
         if (!y_vmask) continue;
 
-        const __m256 dlx = _mm256_sub_ps(_mm256_load_ps(on.lx), vox);
-        const __m256 dhx = _mm256_sub_ps(_mm256_load_ps(on.hx), vox);
-        const __m256 dly = _mm256_sub_ps(_mm256_load_ps(on.ly), voy);
-        const __m256 dlz = _mm256_sub_ps(_mm256_load_ps(on.lz), voz);
-        const __m256 dhz = _mm256_sub_ps(_mm256_load_ps(on.hz), voz);
+        const __m256 dlx = _mm256_sub_ps(_mm256_loadu_ps(on.lx), vox);
+        const __m256 dhx = _mm256_sub_ps(_mm256_loadu_ps(on.hx), vox);
+        const __m256 dly = _mm256_sub_ps(_mm256_loadu_ps(on.ly), voy);
+        const __m256 dlz = _mm256_sub_ps(_mm256_loadu_ps(on.lz), voz);
+        const __m256 dhz = _mm256_sub_ps(_mm256_loadu_ps(on.hz), voz);
 
         uint32_t child_masks[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         uint32_t any_child = 0u;
@@ -978,9 +978,9 @@ inline void solid_hit_packet_avx2(
                 uint32_t cm = 0u;
                 for (int gi = 0; gi < ng; ++gi) {
                     const int off = active_g[gi] * 8;
-                    const __m256 vix = _mm256_load_ps(r_ix + off);
-                    const __m256 viy = _mm256_load_ps(r_iy + off);
-                    const __m256 viz = _mm256_load_ps(r_iz + off);
+                    const __m256 vix = _mm256_loadu_ps(r_ix + off);
+                    const __m256 viy = _mm256_loadu_ps(r_iy + off);
+                    const __m256 viz = _mm256_loadu_ps(r_iz + off);
                     const __m256 tx0 = _mm256_mul_ps(clx, vix);
                     const __m256 tx1 = _mm256_mul_ps(chx, vix);
                     __m256 tmin = _mm256_max_ps(vzero, _mm256_min_ps(tx0, tx1));
@@ -1100,16 +1100,16 @@ inline bool hit_leaf_oct_any_avx2_impl(
     int32_t& last_hit
 ) {
     const __m256 vzero = _mm256_setzero_ps();
-    const __m256 vnx = _mm256_load_ps(lo.nx);
-    const __m256 vny = _mm256_load_ps(lo.ny);
-    const __m256 vnz = _mm256_load_ps(lo.nz);
+    const __m256 vnx = _mm256_loadu_ps(lo.nx);
+    const __m256 vny = _mm256_loadu_ps(lo.ny);
+    const __m256 vnz = _mm256_loadu_ps(lo.nz);
     const __m256 ndot = _mm256_add_ps(
         _mm256_add_ps(_mm256_mul_ps(vdx, vnx), _mm256_mul_ps(vdy, vny)),
         _mm256_mul_ps(vdz, vnz)
     );
     const __m256 det = _mm256_sub_ps(vzero, ndot);
     const __m256 abs_det = _mm256_andnot_ps(vsign, det);
-    const __m256 det_tol = _mm256_load_ps(lo.det_tol);
+    const __m256 det_tol = _mm256_loadu_ps(lo.det_tol);
     const __m256 valid = _mm256_cmp_ps(det_tol, vzero, _CMP_GT_OQ);
     const __m256 uncertain = _mm256_and_ps(valid, _mm256_cmp_ps(abs_det, det_tol, _CMP_LE_OQ));
     __m256 m = two_sided
@@ -1121,7 +1121,7 @@ inline bool hit_leaf_oct_any_avx2_impl(
             _mm256_add_ps(_mm256_mul_ps(vox, vnx), _mm256_mul_ps(voy, vny)),
             _mm256_mul_ps(voz, vnz)
         );
-        const __m256 dist = _mm256_xor_ps(_mm256_sub_ps(on_dot, _mm256_load_ps(lo.d_plane)), det_sign);
+        const __m256 dist = _mm256_xor_ps(_mm256_sub_ps(on_dot, _mm256_loadu_ps(lo.d_plane)), det_sign);
         const __m256 oa_l1 = _mm256_add_ps(vo_l1, _mm256_set1_ps(lo.leaf_a_l1));
         const __m256 pos_upper = _mm256_add_ps(oa_l1, oa_l1);
         const __m256 v1e11 = _mm256_set1_ps(1e-11f);
@@ -1137,12 +1137,12 @@ inline bool hit_leaf_oct_any_avx2_impl(
             m = _mm256_and_ps(m, _mm256_cmp_ps(dist, _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(f_tmax), abs_det), t_tol), _CMP_LE_OQ));
         }
         if (_mm256_movemask_ps(m)) {
-            const __m256 tvx = _mm256_sub_ps(vox, _mm256_load_ps(lo.ax));
-            const __m256 tvy = _mm256_sub_ps(voy, _mm256_load_ps(lo.ay));
-            const __m256 tvz = _mm256_sub_ps(voz, _mm256_load_ps(lo.az));
-            const __m256 e2x = _mm256_load_ps(lo.e2x);
-            const __m256 e2y = _mm256_load_ps(lo.e2y);
-            const __m256 e2z = _mm256_load_ps(lo.e2z);
+            const __m256 tvx = _mm256_sub_ps(vox, _mm256_loadu_ps(lo.ax));
+            const __m256 tvy = _mm256_sub_ps(voy, _mm256_loadu_ps(lo.ay));
+            const __m256 tvz = _mm256_sub_ps(voz, _mm256_loadu_ps(lo.az));
+            const __m256 e2x = _mm256_loadu_ps(lo.e2x);
+            const __m256 e2y = _mm256_loadu_ps(lo.e2y);
+            const __m256 e2z = _mm256_loadu_ps(lo.e2z);
             const __m256 px = _mm256_sub_ps(_mm256_mul_ps(vdy, e2z), _mm256_mul_ps(vdz, e2y));
             const __m256 py = _mm256_sub_ps(_mm256_mul_ps(vdz, e2x), _mm256_mul_ps(vdx, e2z));
             const __m256 pz = _mm256_sub_ps(_mm256_mul_ps(vdx, e2y), _mm256_mul_ps(vdy, e2x));
@@ -1150,13 +1150,13 @@ inline bool hit_leaf_oct_any_avx2_impl(
                 _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(tvx, px), _mm256_mul_ps(tvy, py)), _mm256_mul_ps(tvz, pz)),
                 det_sign
             );
-            const __m256 uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_load_ps(lo.uv_scale)), det_tol), v1e11);
+            const __m256 uv_tol = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(pos_upper, _mm256_loadu_ps(lo.uv_scale)), det_tol), v1e11);
             m = _mm256_and_ps(m, _mm256_cmp_ps(u, _mm256_sub_ps(vzero, uv_tol), _CMP_GE_OQ));
             m = _mm256_and_ps(m, _mm256_cmp_ps(u, _mm256_add_ps(abs_det, uv_tol), _CMP_LE_OQ));
             if (_mm256_movemask_ps(m)) {
-                const __m256 e1x = _mm256_load_ps(lo.e1x);
-                const __m256 e1y = _mm256_load_ps(lo.e1y);
-                const __m256 e1z = _mm256_load_ps(lo.e1z);
+                const __m256 e1x = _mm256_loadu_ps(lo.e1x);
+                const __m256 e1y = _mm256_loadu_ps(lo.e1y);
+                const __m256 e1z = _mm256_loadu_ps(lo.e1z);
                 const __m256 qx = _mm256_sub_ps(_mm256_mul_ps(tvy, e1z), _mm256_mul_ps(tvz, e1y));
                 const __m256 qy = _mm256_sub_ps(_mm256_mul_ps(tvz, e1x), _mm256_mul_ps(tvx, e1z));
                 const __m256 qz = _mm256_sub_ps(_mm256_mul_ps(tvx, e1y), _mm256_mul_ps(tvy, e1x));
@@ -1323,18 +1323,18 @@ inline bool any_hit_ray_avx2_impl(
             continue;
         }
         const ONode& on = odata[cur];
-        const __m256 tx0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.lx), vox), vix);
-        const __m256 tx1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hx), vox), vix);
+        const __m256 tx0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.lx), vox), vix);
+        const __m256 tx1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hx), vox), vix);
         __m256 tmin = _mm256_max_ps(vzero, _mm256_min_ps(tx0, tx1));
         __m256 tmax = _mm256_max_ps(tx0, tx1);
 
-        const __m256 ty0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.ly), voy), viy);
-        const __m256 ty1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hy), voy), viy);
+        const __m256 ty0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.ly), voy), viy);
+        const __m256 ty1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hy), voy), viy);
         tmin = _mm256_max_ps(tmin, _mm256_min_ps(ty0, ty1));
         tmax = _mm256_min_ps(tmax, _mm256_max_ps(ty0, ty1));
 
-        const __m256 tz0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.lz), voz), viz);
-        const __m256 tz1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(on.hz), voz), viz);
+        const __m256 tz0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.lz), voz), viz);
+        const __m256 tz1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hz), voz), viz);
         tmin = _mm256_max_ps(tmin, _mm256_min_ps(tz0, tz1));
         tmax = _mm256_min_ps(tmax, _mm256_max_ps(tz0, tz1));
 
@@ -1400,7 +1400,7 @@ inline bool any_hit_ray_avx2_impl(
 
 }  // namespace
 
-void query_range_avx2(
+int32_t query_range_avx2(
     const SkyBvhView& view,
     const double* pts,
     const double* nrm,
@@ -1421,20 +1421,18 @@ void query_range_avx2(
     int32_t order_stack[128];
     int32_t lf_stack[128];
     int32_t lb_stack[128];
-    int32_t* ray_order = n_rays <= 128
-        ? order_stack
-        : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* last_front = n_rays <= 128
-        ? lf_stack
-        : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* last_back = n_rays <= 128
-        ? lb_stack
-        : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    size_t ray_bytes = 0;
+    if (n_rays > 128 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
+        return -1;
+    }
+    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_front = n_rays <= 128 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_back = n_rays <= 128 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
     if (!ray_order || !last_front || !last_back) {
         if (ray_order != order_stack) std::free(ray_order);
         if (last_front != lf_stack) std::free(last_front);
         if (last_back != lb_stack) std::free(last_back);
-        return;
+        return -1;
     }
     build_coherent_ray_order(hemi, n_rays, ray_order);
     for (int32_t r = 0; r < n_rays; ++r) {
@@ -1599,9 +1597,10 @@ void query_range_avx2(
     if (ray_order != order_stack) std::free(ray_order);
     if (last_front != lf_stack) std::free(last_front);
     if (last_back != lb_stack) std::free(last_back);
+    return 0;
 }
 
-void query_range_union_avx2(
+int32_t query_range_union_avx2(
     const SkyBvhView& base_view,
     const SkyBvhView& extra_view,
     const double* pts,
@@ -1618,18 +1617,22 @@ void query_range_union_avx2(
     int32_t order_stack[128];
     int32_t lf_b_stack[128], lb_b_stack[128];
     int32_t lf_e_stack[128], lb_e_stack[128];
-    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* lf_b = n_rays <= 128 ? lf_b_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* lb_b = n_rays <= 128 ? lb_b_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    size_t ray_bytes = 0;
+    if (n_rays > 128 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
+        return -1;
+    }
+    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lf_b = n_rays <= 128 ? lf_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lb_b = n_rays <= 128 ? lb_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
     if (!ray_order || !lf_b || !lb_b || !lf_e || !lb_e) {
         if (ray_order != order_stack) std::free(ray_order);
         if (lf_b != lf_b_stack) std::free(lf_b);
         if (lb_b != lb_b_stack) std::free(lb_b);
         if (lf_e != lf_e_stack) std::free(lf_e);
         if (lb_e != lb_e_stack) std::free(lb_e);
-        return;
+        return -1;
     }
     build_coherent_ray_order(hemi, n_rays, ray_order);
     for (int32_t r = 0; r < n_rays; ++r) {
@@ -1820,6 +1823,7 @@ void query_range_union_avx2(
     if (lb_b != lb_b_stack) std::free(lb_b);
     if (lf_e != lf_e_stack) std::free(lf_e);
     if (lb_e != lb_e_stack) std::free(lb_e);
+    return 0;
 }
 
 bool any_hit_ray_avx2(

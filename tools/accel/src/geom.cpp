@@ -330,11 +330,17 @@ DSFF_API int32_t dsff_single_link(
     int32_t* root_out
 ) {
     if (n <= 0) return 0;
+    if (n > INT32_MAX) return -2;
     const double gap2 = gap * gap;
     const double gap2_tol = 1e-12 * gap2;
 
-    GridKey* items = static_cast<GridKey*>(std::malloc(static_cast<size_t>(n) * sizeof(GridKey)));
-    int32_t* parent = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int32_t)));
+    size_t items_bytes = 0, parent_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n), sizeof(GridKey), items_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n), sizeof(int32_t), parent_bytes)) {
+        return -1;
+    }
+    GridKey* items = static_cast<GridKey*>(std::malloc(items_bytes));
+    int32_t* parent = static_cast<int32_t*>(std::malloc(parent_bytes));
     if (!items || !parent) {
         std::free(items);
         std::free(parent);
@@ -380,7 +386,12 @@ DSFF_API int32_t dsff_single_link(
     }
 
     size_t cap = 16;
-    while (cap < static_cast<size_t>(runs.len) * 2) cap <<= 1;
+    if (!dsff_pow2_cap(static_cast<uint64_t>(runs.len) * 2u, sizeof(int32_t), cap, 16u)) {
+        runs.destroy();
+        std::free(items);
+        std::free(parent);
+        return -1;
+    }
     const size_t mask = cap - 1;
     int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
     if (!htab) {
@@ -769,7 +780,11 @@ inline void gr2_sample_curve(
     double time,
     double* out
 ) {
-    if (nk <= 1 || time <= knots[0]) {
+    if (nk <= 0) {
+        std::memset(out, 0, static_cast<size_t>(dim) * sizeof(double));
+        return;
+    }
+    if (nk == 1 || time <= knots[0]) {
         std::memcpy(out, ctrl, static_cast<size_t>(dim) * sizeof(double));
         return;
     }
@@ -837,9 +852,11 @@ DSFF_API int32_t dsff_gr2_deltas(
     }
 
     double world_stk[128 * 16];
-    double* world = (n_bones <= 128)
-        ? world_stk
-        : static_cast<double*>(std::malloc(static_cast<size_t>(n_bones) * 16u * sizeof(double)));
+    size_t world_bytes = 0;
+    if (n_bones > 128 && !dsff_mul_size(static_cast<uint64_t>(n_bones) * 16u, sizeof(double), world_bytes)) {
+        return -1;
+    }
+    double* world = (n_bones <= 128) ? world_stk : static_cast<double*>(std::malloc(world_bytes));
     if (!world) return -1;
 
     for (int32_t b = 0; b < n_bones; ++b) {
@@ -1084,15 +1101,17 @@ DSFF_API int64_t dsff_remap_sub_local(
     if (n_flat == 0) return 0;
     if (!flat_i || !out_idx || !out_new_i || !out_first_pos) return -2;
 
-    size_t cap = 16;
-    while (cap < static_cast<size_t>(n_flat) * 2u) cap <<= 1;
-    const size_t mask = cap - 1;
-
     struct Slot {
         uint64_t k0;
         int64_t k1;
         int32_t val;
     };
+    size_t cap = 16;
+    if (static_cast<uint64_t>(n_flat) > (UINT64_MAX / 2u) ||
+        !dsff_pow2_cap(static_cast<uint64_t>(n_flat) * 2u, sizeof(Slot), cap, 16u)) {
+        return -1;
+    }
+    const size_t mask = cap - 1;
     Slot stk[2048];
     Slot* tab = (cap <= 2048) ? stk : static_cast<Slot*>(std::malloc(cap * sizeof(Slot)));
     if (!tab) return -1;
@@ -1246,7 +1265,7 @@ DSFF_API int32_t dsff_encode_sub_vertices(
     const uint8_t* s9_table,
     const int32_t* s9_idx,
     int32_t n_s9,
-    const float* angles_f32,
+    const double* angles_f64,
     double position_scale,
     double default_ao,
     double forza_ao_full,
@@ -1330,8 +1349,8 @@ DSFF_API int32_t dsff_encode_sub_vertices(
         const int32_t si = s9_idx ? s9_idx[k] : 0;
         if (si < 0 || si >= n_s9) return -2;
         const uint8_t* s9_i = s9_table + static_cast<int64_t>(si) * 4;
-        const uint16_t w30 = (stride == 32 && angles_f32)
-            ? f64_to_f16_bits(static_cast<double>(angles_f32[k]))
+        const uint16_t w30 = (stride == 32 && angles_f64)
+            ? f64_to_f16_bits(angles_f64[k])
             : F16_ONE;
 
         const int32_t rc = pack_one_vertex(

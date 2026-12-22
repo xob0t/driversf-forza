@@ -5108,12 +5108,29 @@ def _build(
                 f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
                 f"Model {entry.get('Model')} ({model_text}){wide_text}"
             )
-    if cache is not None:
+    images: dict[str, object] | None = None
+    if cache is not None or on_pictures_ready is not None:
         images = {json.dumps(["plate", *key]): image for key, image in _TEXT_PLATES.items()}
         images.update({json.dumps(["logo", make]): image for make, image in logo_cache.items()})
-        cache.keep_images(images)
+        if cache is not None:
+            cache.keep_images(images)
     if on_pictures_ready is not None:
-        on_pictures_ready()
+        import inspect
+
+        params = inspect.signature(on_pictures_ready).parameters
+        accepts_arg = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params.values()
+        )
+        if accepts_arg:
+            on_pictures_ready(dict(images or {}))
+        else:
+            on_pictures_ready()
     emblem_parts = [emblem_dds(ui, template, game=gname, hires=True) for gname in (emblem_games or ["FM4"])]
     emblem = pack_emblem_atlas([part[0] for part in emblem_parts], hires=True)
     w_emb, h_emb, px_emb = dds_fmt.decode_dds(emblem)

@@ -312,7 +312,7 @@ class ApplyManagerTest(unittest.TestCase):
         pkgs = self.tmp / "pkgs"
         pkgs.mkdir()
         pkg = _make_package(pkgs, "VW_Beetle_04", builder="release v0.4.0")
-        m, _, images = dsfcar.read(pkg)
+        m, _sp, images, uids, sids = dsfcar.read_for_install(pkg)
         key = m["key"]
 
         stage = self.tmp / "stage"
@@ -324,7 +324,15 @@ class ApplyManagerTest(unittest.TestCase):
 
         res = worker_py.apply_manager(
             self.game,
-            [{"type": "install_unpacked", "key": key}],
+            [
+                {
+                    "type": "install_unpacked",
+                    "key": key,
+                    "uids_b64": car_manager._encode_uids(uids or frozenset()),
+                    "sound_ids_b64": car_manager._encode_sound_ids(sids or frozenset()),
+                    "car_sp_sha256": m["car"]["sha256"],
+                }
+            ],
             out_dir=stage,
         )
         self.assertTrue(res["ok"], res.get("error"))
@@ -1420,6 +1428,195 @@ class PerformanceAndParityTest(unittest.TestCase):
             self.assertTrue(chunk["ok"])
             self.assertEqual(chunk["recalls"], [1.0, 1.0, 1.0, 1.0])
             worker_py.backdrop_abort()
+
+    def test_install_package_fast_validates_manifest_and_images_and_rejects_swapped_metadata(self) -> None:
+        """PR #934 #4: _install_package_fast routes through full dsfcar.read_for_install validation
+        and never skips manifest/image validation or trusts unbound UID/sound metadata."""
+        from dsfforza.build import car_manager, dsfcar
+
+        worker_py.clear_caches()
+        base_pkg = _make_package(self.tmp, "CarA", version=1)
+        manifest, car_sp, images = dsfcar.read(base_pkg)
+        car_sha = manifest["car"]["sha256"]
+        fake_uids_b64 = car_manager._encode_uids(frozenset())
+        fake_sids_b64 = car_manager._encode_sound_ids(frozenset())
+
+        # 1. Malformed manifest inside ZIP must be rejected even with supplied uids_b64/sound_ids_b64.
+        bad_manifest_pkg = self.tmp / "bad_manifest.dsfcar"
+        bad_m = json.loads(json.dumps(manifest))
+        bad_m["names"]["display"] = ""  # invalid empty display name
+        with zipfile.ZipFile(bad_manifest_pkg, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr(dsfcar.MANIFEST, json.dumps(bad_m))
+            zf.writestr(dsfcar.CAR, car_sp)
+            for k, v in images.items():
+                zf.writestr(k, v)
+
+        mgr = car_manager.Manager(self.game)
+        with (
+            mock.patch.object(mgr, "require_plugin"),
+            self.assertRaises(ValueError),
+        ):
+            worker_py._install_package_fast(
+                mgr,
+                bad_manifest_pkg,
+                force=True,
+                uids_b64=fake_uids_b64,
+                sound_ids_b64=fake_sids_b64,
+                car_sp_sha256=car_sha,
+            )
+
+        # 2. Invalid image payload inside ZIP must be rejected even with supplied metadata.
+        bad_img_pkg = self.tmp / "bad_img.dsfcar"
+        with zipfile.ZipFile(bad_img_pkg, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr(dsfcar.MANIFEST, json.dumps(manifest))
+            zf.writestr(dsfcar.CAR, car_sp)
+            for k, v in images.items():
+                zf.writestr(k, b"not-a-valid-png" if k == dsfcar.BADGE else v)
+
+        with (
+            mock.patch.object(mgr, "require_plugin"),
+            self.assertRaises(ValueError),
+        ):
+            worker_py._install_package_fast(
+                mgr,
+                bad_img_pkg,
+                force=True,
+                uids_b64=fake_uids_b64,
+                sound_ids_b64=fake_sids_b64,
+                car_sp_sha256=car_sha,
+            )
+
+    def test_install_unpacked_car_enforces_uid_and_sound_clashes_and_sha_binding(self) -> None:
+        """PR #934 #4: _install_unpacked_car ALWAYS runs UID and Wwise sound clash checks and
+        binds supplied ID metadata to the manifest's car.sp SHA-256."""
+        from dsfforza.build import car_manager, dsfcar
+
+        worker_py.clear_caches()
+        pkg = _make_package(self.tmp, "UnpA", version=1)
+        manifest, car_sp, _images = dsfcar.read(pkg)
+        car_sha = manifest["car"]["sha256"]
+        shared_uid = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
+        shared_sid = 0x55667788
+
+        mgr = car_manager.Manager(self.game)
+        # Seed an already-installed car owning shared_uid and shared_sid.
+        mgr.state["ids"]["forza.fh1.Existing"] = 304
+        mgr.state["cars"]["forza.fh1.Existing"] = {"id": 304, "version": 1, "enabled": True, "sha256": "1" * 64}
+        mgr.state.setdefault("uids", {})["forza.fh1.Existing"] = {
+            "sha256": "1" * 64,
+            "data": car_manager._encode_uids(frozenset({shared_uid})),
+        }
+        mgr.state.setdefault("sound_ids", {})["forza.fh1.Existing"] = {
+            "sha256": "1" * 64,
+            "data": car_manager._encode_sound_ids(frozenset({shared_sid})),
+        }
+        mgr._set_cached_uids("forza.fh1.Existing", "1" * 64, frozenset({shared_uid}))
+        mgr._set_cached_sound_ids("forza.fh1.Existing", "1" * 64, frozenset({shared_sid}))
+
+        folder = mgr.cars_dir / "forza.fh1.UnpA"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / dsfcar.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+
+        # 1. Missing car.sp + mismatched car_sp_sha256 must fail with ValueError.
+        with (
+            mock.patch.object(mgr, "require_plugin"),
+            self.assertRaises(ValueError),
+        ):
+            worker_py._install_unpacked_car(
+                mgr,
+                "forza.fh1.UnpA",
+                force=True,
+                uids_b64=car_manager._encode_uids(frozenset()),
+                sound_ids_b64=car_manager._encode_sound_ids(frozenset()),
+                car_sp_sha256="0" * 64,
+            )
+
+        # 2. Duplicate UID clash must raise SystemExit (never bypassed by force=True).
+        with (
+            mock.patch.object(mgr, "require_plugin"),
+            self.assertRaisesRegex(SystemExit, "UID clash"),
+        ):
+            worker_py._install_unpacked_car(
+                mgr,
+                "forza.fh1.UnpA",
+                force=True,
+                uids_b64=car_manager._encode_uids(frozenset({shared_uid})),
+                sound_ids_b64=car_manager._encode_sound_ids(frozenset()),
+                car_sp_sha256=car_sha,
+            )
+
+        # 3. Duplicate Wwise sound ID clash must raise SystemExit (never bypassed by force=True).
+        with (
+            mock.patch.object(mgr, "require_plugin"),
+            self.assertRaisesRegex(SystemExit, "Wwise sound ID clash"),
+        ):
+            worker_py._install_unpacked_car(
+                mgr,
+                "forza.fh1.UnpA",
+                force=True,
+                uids_b64=car_manager._encode_uids(frozenset()),
+                sound_ids_b64=car_manager._encode_sound_ids(frozenset({shared_sid})),
+                car_sp_sha256=car_sha,
+            )
+
+        # 4. With car.sp on disk and mismatched car_sp_sha256, falls back to inspect_car_sp cleanly.
+        (folder / dsfcar.CAR).write_bytes(car_sp)
+        with (
+            mock.patch.object(mgr, "require_plugin"),
+            mock.patch.object(mgr, "save"),
+        ):
+            worker_py._install_unpacked_car(
+                mgr,
+                "forza.fh1.UnpA",
+                force=True,
+                uids_b64=car_manager._encode_uids(frozenset({shared_uid})),  # bogus; ignored due to SHA mismatch
+                sound_ids_b64=car_manager._encode_sound_ids(frozenset({shared_sid})),
+                car_sp_sha256="0" * 64,
+            )
+        self.assertIn("forza.fh1.UnpA", mgr.state["cars"])
+
+    def test_read_builder_version_cached_resolves_worktree_gitdir_and_clears(self) -> None:
+        """PR #934 nit: linked-worktree .git file gitdir: resolution & clear_caches() reset."""
+        import dsfforza
+        from dsfforza.build import builder_version
+
+        fake_repo = self.tmp / "wt_repo"
+        fake_git = self.tmp / "main_git" / "worktrees" / "wt_repo"
+        fake_repo.mkdir(parents=True)
+        fake_git.mkdir(parents=True)
+        (fake_repo / "VERSION").write_text("0.5.0\n", encoding="utf-8")
+        (fake_repo / ".git").write_text(f"gitdir: {fake_git}\n", encoding="utf-8")
+        (fake_git / "HEAD").write_text("ref: refs/heads/a\n", encoding="utf-8")
+        (fake_git / "index").write_bytes(b"idx1")
+
+        self.assertEqual(worker_py._resolve_git_dir(fake_repo), fake_git)
+
+        calls = 0
+        orig_read = builder_version.read
+
+        def counting_read():
+            nonlocal calls
+            calls += 1
+            return f"git v{calls}"
+
+        counting_read.__module__ = "dsfforza.build.builder_version"
+        worker_py.clear_caches()
+        with (
+            mock.patch.object(dsfforza, "REPO", fake_repo),
+            mock.patch.object(builder_version, "read", counting_read),
+        ):
+            v1 = worker_py._read_builder_version_cached()
+            v2 = worker_py._read_builder_version_cached()
+            self.assertEqual((v1, v2, calls), ("git v1", "git v1", 1))
+            # Mutate worktree HEAD -> invalidates cache automatically.
+            (fake_git / "HEAD").write_text("ref: refs/heads/branch-two\n", encoding="utf-8")
+            v3 = worker_py._read_builder_version_cached()
+            self.assertEqual((v3, calls), ("git v2", 2))
+            # clear_caches() also resets the memo.
+            worker_py.clear_caches()
+            v4 = worker_py._read_builder_version_cached()
+            self.assertEqual((v4, calls), ("git v3", 3))
+        _ = orig_read
 
 
 if __name__ == "__main__":

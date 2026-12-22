@@ -3,6 +3,7 @@
 #include "accel.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
@@ -99,17 +100,25 @@ struct alignas(16) QNode {
     int32_t valid_mask;
 };
 
-// 8-wide BVH node with conservative float32 child AABBs (SoA, 232 bytes, direct AVX2 loads).
-// `hy` and `valid_mask` sit in cache line 0 so the upward-ray `dhy >= -2e-4` pre-cull touches 1 line on miss.
+// 8-wide BVH node with conservative float32 child AABBs (SoA, 256 bytes, 32-byte aligned float[8] arrays).
 struct alignas(32) ONode {
     float hy[8];
-    int32_t valid_mask;
-    int32_t n_children;
     float lx[8], hx[8];
     float ly[8];
     float lz[8], hz[8];
     int32_t child[8];
+    int32_t valid_mask;
+    int32_t n_children;
 };
+
+static_assert(offsetof(ONode, hy) % 32 == 0, "ONode::hy must be 32-byte aligned");
+static_assert(offsetof(ONode, lx) % 32 == 0, "ONode::lx must be 32-byte aligned");
+static_assert(offsetof(ONode, hx) % 32 == 0, "ONode::hx must be 32-byte aligned");
+static_assert(offsetof(ONode, ly) % 32 == 0, "ONode::ly must be 32-byte aligned");
+static_assert(offsetof(ONode, lz) % 32 == 0, "ONode::lz must be 32-byte aligned");
+static_assert(offsetof(ONode, hz) % 32 == 0, "ONode::hz must be 32-byte aligned");
+static_assert(offsetof(LeafOct, nx) % 32 == 0, "LeafOct::nx must be 32-byte aligned");
+static_assert(offsetof(LeafOct, e1z) % 32 == 0, "LeafOct::e1z must be 32-byte aligned");
 
 constexpr int32_t CHILD_EMPTY = INT32_MIN;
 
@@ -227,9 +236,9 @@ inline bool hit_leaf_quad_sse2(
     double& min_tf,
     double& max_tb
 ) {
-    const __m128 vnx = _mm_load_ps(lq.nx);
-    const __m128 vny = _mm_load_ps(lq.ny);
-    const __m128 vnz = _mm_load_ps(lq.nz);
+    const __m128 vnx = _mm_loadu_ps(lq.nx);
+    const __m128 vny = _mm_loadu_ps(lq.ny);
+    const __m128 vnz = _mm_loadu_ps(lq.nz);
     const __m128 ndot = _mm_add_ps(
         _mm_add_ps(_mm_mul_ps(vdx, vnx), _mm_mul_ps(vdy, vny)),
         _mm_mul_ps(vdz, vnz)
@@ -237,7 +246,7 @@ inline bool hit_leaf_quad_sse2(
     const __m128 vzero = _mm_setzero_ps();
     const __m128 det = _mm_sub_ps(vzero, ndot);
     const __m128 abs_det = _mm_andnot_ps(vsign, det);
-    const __m128 det_tol = _mm_load_ps(lq.det_tol);
+    const __m128 det_tol = _mm_loadu_ps(lq.det_tol);
     const __m128 valid = _mm_cmpgt_ps(det_tol, vzero);
     const __m128 uncertain = _mm_and_ps(valid, _mm_cmple_ps(abs_det, det_tol));
     __m128 m = _mm_and_ps(valid, _mm_cmpgt_ps(abs_det, det_tol));
@@ -249,7 +258,7 @@ inline bool hit_leaf_quad_sse2(
             _mm_add_ps(_mm_mul_ps(vox, vnx), _mm_mul_ps(voy, vny)),
             _mm_mul_ps(voz, vnz)
         );
-        const __m128 dist = _mm_xor_ps(_mm_sub_ps(on_dot, _mm_load_ps(lq.d_plane)), det_sign);
+        const __m128 dist = _mm_xor_ps(_mm_sub_ps(on_dot, _mm_loadu_ps(lq.d_plane)), det_sign);
         const __m128 oa_l1 = _mm_add_ps(vo_l1, _mm_set1_ps(lq.leaf_a_l1));
         const __m128 pos_upper = _mm_add_ps(oa_l1, oa_l1);
         const __m128 v1e11 = _mm_set1_ps(1e-11f);
@@ -268,12 +277,12 @@ inline bool hit_leaf_quad_sse2(
             m = _mm_and_ps(m, _mm_or_ps(_mm_andnot_ps(is_back_m, m), _mm_cmpge_ps(dist, b_lim)));
         }
         if (_mm_movemask_ps(m)) {
-            const __m128 tvx = _mm_sub_ps(vox, _mm_load_ps(lq.ax));
-            const __m128 tvy = _mm_sub_ps(voy, _mm_load_ps(lq.ay));
-            const __m128 tvz = _mm_sub_ps(voz, _mm_load_ps(lq.az));
-            const __m128 e2x = _mm_load_ps(lq.e2x);
-            const __m128 e2y = _mm_load_ps(lq.e2y);
-            const __m128 e2z = _mm_load_ps(lq.e2z);
+            const __m128 tvx = _mm_sub_ps(vox, _mm_loadu_ps(lq.ax));
+            const __m128 tvy = _mm_sub_ps(voy, _mm_loadu_ps(lq.ay));
+            const __m128 tvz = _mm_sub_ps(voz, _mm_loadu_ps(lq.az));
+            const __m128 e2x = _mm_loadu_ps(lq.e2x);
+            const __m128 e2y = _mm_loadu_ps(lq.e2y);
+            const __m128 e2z = _mm_loadu_ps(lq.e2z);
             const __m128 px = _mm_sub_ps(_mm_mul_ps(vdy, e2z), _mm_mul_ps(vdz, e2y));
             const __m128 py = _mm_sub_ps(_mm_mul_ps(vdz, e2x), _mm_mul_ps(vdx, e2z));
             const __m128 pz = _mm_sub_ps(_mm_mul_ps(vdx, e2y), _mm_mul_ps(vdy, e2x));
@@ -281,13 +290,13 @@ inline bool hit_leaf_quad_sse2(
                 _mm_add_ps(_mm_add_ps(_mm_mul_ps(tvx, px), _mm_mul_ps(tvy, py)), _mm_mul_ps(tvz, pz)),
                 det_sign
             );
-            const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_load_ps(lq.uv_scale)), det_tol), v1e11);
+            const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_loadu_ps(lq.uv_scale)), det_tol), v1e11);
             m = _mm_and_ps(m, _mm_cmpge_ps(u, _mm_sub_ps(vzero, uv_tol)));
             m = _mm_and_ps(m, _mm_cmple_ps(u, _mm_add_ps(abs_det, uv_tol)));
             if (_mm_movemask_ps(m)) {
-                const __m128 e1x = _mm_load_ps(lq.e1x);
-                const __m128 e1y = _mm_load_ps(lq.e1y);
-                const __m128 e1z = _mm_load_ps(lq.e1z);
+                const __m128 e1x = _mm_loadu_ps(lq.e1x);
+                const __m128 e1y = _mm_loadu_ps(lq.e1y);
+                const __m128 e1z = _mm_loadu_ps(lq.e1z);
                 const __m128 qx = _mm_sub_ps(_mm_mul_ps(tvy, e1z), _mm_mul_ps(tvz, e1y));
                 const __m128 qy = _mm_sub_ps(_mm_mul_ps(tvz, e1x), _mm_mul_ps(tvx, e1z));
                 const __m128 qz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
@@ -330,7 +339,7 @@ inline bool hit_leaf_quad_sse2(
 bool cpu_has_avx2();
 
 #if defined(_MSC_VER) && defined(_M_X64)
-void query_range_avx2(
+int32_t query_range_avx2(
     const SkyBvhView& view,
     const double* pts,
     const double* nrm,
@@ -344,7 +353,7 @@ void query_range_avx2(
     double* sky_out
 );
 
-void query_range_union_avx2(
+int32_t query_range_union_avx2(
     const SkyBvhView& base_view,
     const SkyBvhView& extra_view,
     const double* pts,

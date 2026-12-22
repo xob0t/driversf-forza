@@ -3788,3 +3788,157 @@ def test_swap_classifier_and_cull_swap_up_isolate_down_and_main_atlases():
     assert [s.name for s in kept] == ["headlightLup"]
     assert ci._sections_need_family(kept, {"headlightLup"}, cls, ci.MAIN_LIGHTS) is True
     assert ci._sections_need_family(kept, {"headlightLup"}, cls, ci.MAIN_NODAMAGE) is False
+
+
+def _synthetic_interior_probe_fixture():
+    """Minimal synthetic kind-1 interior CHNK tree and templates for _probe_size_upper tests."""
+    from dsfforza.formats import chnk
+
+    def _leaf(tag: str, data: bytes, align: int = 4) -> chnk.Entry:
+        return chnk.Entry(tag, 0, len(data), 0, align, None, payload=data)
+
+    def _node(tag: str, kids: list[chnk.Entry], align: int = 4) -> chnk.Entry:
+        return chnk.Entry(tag, 0, 0, 0, align, None, children=kids)
+
+    def _vxck(uid: bytes, stride: int, vxdc_len: int = 32) -> chnk.Entry:
+        return _node(
+            "VXCK",
+            [
+                _leaf("VXHD", uid + struct.pack("<II", 0, stride)),
+                _leaf("VXDC", bytes(vxdc_len)),
+                _leaf("VXDP", b""),
+                _leaf("VXDT", b"", align=4),
+            ],
+        )
+
+    def _maco(uid: bytes, tex_uid: bytes, path: bytes) -> chnk.Entry:
+        marp = b"g_texDiffuseMap".ljust(32, b"\0") + tex_uid + bytes(8) + struct.pack("<I", 9)
+        marc = _node("MARC", [_leaf("MARH", bytes(40)), _leaf("MARP", marp)])
+        return _node("MACO", [_leaf("MAHE", uid + bytes(8)), _leaf("MATX", path + b"\0"), marc])
+
+    part_count = 2
+    lod_offset = 0x10 + part_count * 0x60
+    modl_buf = bytearray(lod_offset + 2 * 16)
+    struct.pack_into("<4I", modl_buf, 0, part_count, 2, lod_offset, 0)
+    struct.pack_into("<II", modl_buf, 0x10 + 0x48, 1, lod_offset)
+    struct.pack_into("<II", modl_buf, 0x10 + 0x60 + 0x48, 1, lod_offset + 16)
+    struct.pack_into("<4I", modl_buf, lod_offset, 1, 0, len(modl_buf), len(modl_buf))
+    struct.pack_into("<4I", modl_buf, lod_offset + 16, 1, 0, len(modl_buf), len(modl_buf))
+    uids = tuple(bytes([i]) * 8 for i in range(1, 8))
+    tex_uid, int_uid, dials_uid, lt_tex, lt_mat, d_tex, d_mat = uids
+    drsp = _node(
+        "DRSP",
+        [
+            _node("TEXC", [_leaf("UIDC", tex_uid), _leaf("DXTC", bytes(128 + 1024))]),
+            _maco(int_uid, tex_uid, b"host_interior"),
+            _maco(dials_uid, tex_uid, b"host_dials"),
+            _node("SBMC", [_leaf("SBBH", bytes(76))]),
+            _vxck(b"\x20" * 8, 20, 28),
+            _vxck(b"\x28" * 8, 28, 40),
+            _vxck(b"\x32" * 8, 32, 48),
+            _node("IXCK", [_leaf("IXHD", bytes(24)), _leaf("IXDP", b""), _leaf("IXDT", b"")]),
+            _leaf("MDID", bytes(16)),
+        ],
+    )
+    mdxn = _node("MDXN", [drsp])
+    modl_entry = _leaf("MODL", bytes(modl_buf))
+    interior = _node("VEHC", [mdxn, _node("NONR", [modl_entry, _leaf("UPVH", bytes(64))])], align=11)
+    return {
+        "interior": interior,
+        "mdxn": mdxn,
+        "drsp": drsp,
+        "modl": modl_entry,
+        "host_modl": bytes(modl_buf),
+        "uids": uids,
+        "lt_maco": _maco(lt_mat, lt_tex, b"car_lights"),
+        "d_maco": _maco(d_mat, d_tex, b"volt_dials"),
+        "vx16": _vxck(b"\x16" * 8, 16, 24),
+    }
+
+
+def test_probe_size_upper_dominates_actual_build_pass():
+    """PR #934 #14: closed-form _probe_size_upper (derived directly from CHNK/MODL/SBBH/VXCK/IXCK/MDID
+    layout with zero magic constants) strictly dominates actual (MDXN, VEHC read) across layouts."""
+    import io
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.formats import chnk
+
+    dds_len, mesh_tris, needle_tris = 128 + 4096, 40, 6
+    d_verts = [bytes(16) for _ in range(12)]
+    d_tris = [(0, 1, 2), (0, 2, 3), (4, 5, 6), (4, 6, 7)]
+
+    for use_gloss, use_digital in ((False, False), (True, False), (False, True), (True, True)):
+        fx = _synthetic_interior_probe_fixture()
+        tex_uid, int_uid, dials_uid, lt_tex, _lt_mat, d_tex, _d_mat = fx["uids"]
+        drsp, mdxn, interior, modl = fx["drsp"], fx["mdxn"], fx["interior"], fx["modl"]
+        orig_children, texc = list(drsp.children), drsp.children[0]
+        stream = io.BytesIO(b"")
+        layout = {int_uid: (28, 5), dials_uid: (20, 5)}
+        mats = ci.InteriorMaterials(int_uid, dials_uid, tex_uid, {}, dict(layout), 1, 0)
+        lt_tpl = (fx["lt_maco"], lt_tex) if use_gloss else None
+        gloss_count = 2 if use_gloss else 0
+        d_pre = (
+            (None, bytes(128 + 2048), fx["d_maco"], d_tex, 16, 5, {16: fx["vx16"]}, d_verts, d_tris)
+            if use_digital
+            else None
+        )
+        max_subs = 2 + gloss_count + 1 + (1 if use_digital else 0)
+        est_mdxn, est_read = ci._probe_size_upper(
+            stream,
+            interior,
+            mdxn,
+            drsp,
+            orig_children,
+            texc,
+            dds_len,
+            modl,
+            fx["host_modl"],
+            layout,
+            mats,
+            lt_tpl,
+            d_pre,
+            gloss_count,
+            mesh_tris,
+            needle_tris,
+            max_subs,
+        )
+
+        chnk.child(texc, "DXTC").payload = bytes(dds_len)
+        b_layout, gloss_uids = dict(layout), []
+        if use_gloss:
+            gm = dm.GlossMaterial(0.5, 16.0, 0.2, 5.0, 0.05)
+            gloss_uids = list(
+                dm.add_gloss(stream, drsp, fx["lt_maco"], [gm, gm], b"\x11\x22\x33\x44", {lt_tex: tex_uid}).values()
+            )
+            b_layout.update(dict.fromkeys(gloss_uids, dm.STRIDES[dm.LIGHTS_MAT]))
+        builder = forza2dsf.Builder(b"\xaa\xbb\xcc\xdd", layout=b_layout)
+        cabin = [
+            builder.add(int_uid, [bytes(28)] * 60, [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(20)]),
+            builder.add(
+                gloss_uids[0] if use_gloss else int_uid,
+                [bytes(32 if use_gloss else 28)] * 60,
+                [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(20)],
+            ),
+        ]
+        n_subs = [
+            builder.add(
+                dials_uid, [bytes(20)] * (3 * needle_tris), [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(needle_tris)]
+            )
+        ]
+        d_tpls = None
+        if d_pre is not None:
+            tu, mu = builder.new_uid(), builder.new_uid()
+            drsp.children.append(dm.texture_entry(texc, d_pre[1], tu))
+            drsp.children.append(dm.retarget_material(stream, d_pre[2], {d_pre[3]: tu}, mu))
+            builder.layout[mu] = (d_pre[4], d_pre[5])
+            d_tpls = d_pre[6]
+            n_subs.append(builder.add(mu, d_verts, d_tris))
+        forza2dsf.rebuild_drsp(stream, drsp, builder, keep_host_materials=True, templates=d_tpls)
+        modl.payload = forza2dsf.rebuild_modl(
+            fx["host_modl"], {0: {ci.INTERIOR_MASK: cabin}, 1: {ci.INTERIOR_MASK: n_subs}}
+        )
+        assert est_mdxn >= chnk.entry_size(mdxn)
+        assert est_read >= ci.vehc_read_size(interior)

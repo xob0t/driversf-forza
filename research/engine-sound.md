@@ -1199,8 +1199,10 @@ listening. The 99 large slot-level differences remain open under #571.
    `<out>/sound/<media>/`: `sweep_new.wav` (the new bank, idle → redline →
    idle, both sets at full load), `sweep_template.wav` (the template bank as
    it would play on this car), `wav/` (every new loop as the game decodes
-   it), `report.json`, `SBAK.bin`, `VSVH.bin`. A worker whose sound step
-   crashes is retried once with `--no-forza-sound`.
+   it), `report.json`, `SBAK.bin`, `VSVH.bin`. Writing preview WAVs is opt-in
+   for `port_batch` via `--sound-previews` (and automatic on `port_car` when
+   `--forza-sound-dir` is given). A worker whose sound step crashes is retried
+   once with `--no-forza-sound`.
 
 **Lint** (`upvh.py lint`, run on every car by `port_car`/`port_batch`;
 also `engine_sound.py lint ARCHIVE --id N`):

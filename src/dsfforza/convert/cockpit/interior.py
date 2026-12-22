@@ -791,6 +791,191 @@ def _merge_popup_open_sky(cur_sky: dict, current: list, open_mats: dict, open_oc
             cur_sky[orig_id] = np.maximum(cur_sky[orig_id], open_sky[posed_id])
 
 
+def _chnk_layout_total(specs: list[tuple[int, int, int]]) -> int:
+    """Exact CHNK serialized byte length matching `chnk.layout` for `(align_log2, name_len, size)`."""
+    from dsfforza.formats.chnk import ENTRY, HEADER
+
+    pos = HEADER.size + ENTRY.size * len(specs)
+    largest = 0
+    for align_log2, name_len, size in specs:
+        largest = max(largest, align_log2)
+        mask = (1 << align_log2) - 1
+        if mask:
+            pos = (pos + mask) & ~mask
+        pos = (pos + ((size + 3) & ~3) + name_len + mask) & ~mask
+    if largest:
+        lmask = (1 << largest) - 1
+        pos = (pos + lmask) & ~lmask
+    return pos
+
+
+def _entry_size_with_child_overrides(entry, overrides: dict[int, int]) -> int:
+    """Exact CHNK size of `entry` when direct children `id(c)` take sizes from `overrides`."""
+    from dsfforza.formats.chnk import entry_size
+
+    specs = [
+        (c.align_log2, len(c.name_raw), overrides[id(c)] if id(c) in overrides else entry_size(c))
+        for c in (entry.children or ())
+    ]
+    return _chnk_layout_total(specs)
+
+
+def _probe_tex_mat_specs(
+    original_children: list,
+    texc,
+    dds_placeholder_len: int,
+    lights_template,
+    digital_pre,
+    gloss_count: int,
+) -> tuple[list[tuple[int, int, int]], int, int]:
+    """CHNK specs and `(n_tex, n_mat)` for kept TEXC/MACO, gloss copies, and digital dash."""
+    from dsfforza.formats.chnk import entry_size
+    from dsfforza.formats.vehicle_mesh import child
+
+    dxtc = child(texc, "DXTC")
+    texc_new_sz = _entry_size_with_child_overrides(texc, {id(dxtc): dds_placeholder_len})
+    specs: list[tuple[int, int, int]] = []
+    n_tex, n_mat = 0, 0
+    for c in original_children:
+        if c.tag == "TEXC":
+            n_tex += 1
+            specs.append((c.align_log2, len(c.name_raw), texc_new_sz if c is texc else entry_size(c)))
+        elif c.tag == "MACO":
+            n_mat += 1
+            specs.append((c.align_log2, len(c.name_raw), entry_size(c)))
+    if lights_template is not None and gloss_count > 0:
+        lt_maco = lights_template[0]
+        specs.extend([(lt_maco.align_log2, len(lt_maco.name_raw), entry_size(lt_maco))] * gloss_count)
+        n_mat += gloss_count
+    if digital_pre is not None:
+        d_dds, d_mat = digital_pre[1], digital_pre[2]
+        d_tex_sz = _entry_size_with_child_overrides(texc, {id(dxtc): len(d_dds)})
+        specs.append((texc.align_log2, len(texc.name_raw), d_tex_sz))
+        specs.append((d_mat.align_log2, len(d_mat.name_raw), entry_size(d_mat)))
+        n_tex += 1
+        n_mat += 1
+    return specs, n_tex, n_mat
+
+
+def _vxck_upper_size(vt, vxdp_sz: int, vxdt_sz: int) -> int:
+    from dsfforza.formats.chnk import entry_size
+
+    sizes = {"VXHD": 16, "VXDP": vxdp_sz, "VXDT": vxdt_sz}
+    return _chnk_layout_total([(c.align_log2, len(c.name_raw), sizes.get(c.tag, entry_size(c))) for c in vt.children])
+
+
+def _probe_vxck_specs(
+    stream,
+    original_children: list,
+    layout: dict,
+    mats: InteriorMaterials,
+    lights_template,
+    digital_pre,
+    mesh_tris: int,
+    needle_tris: int,
+    max_subs: int,
+) -> list[tuple[int, int, int]]:
+    """Worst-case CHNK specs across all vertex-buffer strides `rebuild_drsp` may emit."""
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.vehicle_mesh import child, payload
+
+    possible_strides: set[int] = {s for s, _ in layout.values()}
+    if lights_template is not None:
+        possible_strides.add(dm.STRIDES[dm.LIGHTS_MAT][0])
+    digital_verts = len(digital_pre[7]) if digital_pre is not None else 0
+    digital_stride = digital_pre[4] if digital_pre is not None else 0
+    d_templates = digital_pre[6] if digital_pre is not None else {}
+    if digital_pre is not None:
+        possible_strides.add(digital_stride)
+
+    vxck_by_stride: dict[int, list] = {}
+    for c in original_children:
+        if c.tag == "VXCK":
+            st = struct.unpack_from("<I", payload(stream, child(c, "VXHD")), 12)[0]
+            if st in possible_strides:
+                vxck_by_stride.setdefault(st, []).append(c)
+    for st, tpl in d_templates.items():
+        if st in possible_strides:
+            vxck_by_stride.setdefault(st, []).append(tpl)
+
+    chosen = [max(tpls, key=lambda vt: (_vxck_upper_size(vt, 1, 1), vt.align_log2)) for tpls in vxck_by_stride.values()]
+    chosen.sort(key=lambda vt: (vt.align_log2, max(4, 1 << child(vt, "VXDT").align_log2)), reverse=True)
+    max_mesh_stride = max(possible_strides, default=0)
+    needle_stride = layout[mats.needles][0] if mats.needles is not None and mats.needles in layout else 0
+    max_vxdt = 3 * mesh_tris * max_mesh_stride + 3 * needle_tris * needle_stride + digital_verts * digital_stride
+    max_vxdp = 9 * max_subs  # 8-byte submodel UID + 1-byte flag per submodel in VXDP
+    out: list[tuple[int, int, int]] = []
+    for vi, vt in enumerate(chosen):
+        if vi == 0:
+            vxdt_sz = max_vxdt + (max(4, 1 << child(vt, "VXDT").align_log2) - 1)
+            vxdp_sz = max_vxdp + (max(4, 1 << child(vt, "VXDP").align_log2) - 1)
+        else:
+            vxdt_sz, vxdp_sz = 1, 1
+        out.append((vt.align_log2, len(vt.name_raw), _vxck_upper_size(vt, vxdp_sz, vxdt_sz)))
+    return out
+
+
+def _probe_size_upper(
+    stream,
+    interior,
+    mdxn,
+    drsp,
+    original_children: list,
+    texc,
+    dds_placeholder_len: int,
+    modl,
+    host_modl: bytes,
+    layout: dict,
+    mats: InteriorMaterials,
+    lights_template,
+    digital_pre,
+    gloss_count: int,
+    mesh_tris: int,
+    needle_tris: int,
+    max_subs: int,
+) -> tuple[int, int]:
+    """Strict closed-form CHNK upper bound on `(entry_size(mdxn), vehc_read_size(interior))`
+    for a non-glass `build_pass`, derived directly from CHNK/MODL/SBBH/VXCK/IXCK/MDID formats."""
+    from dsfforza.formats.chnk import entry_size
+    from dsfforza.formats.vehicle_mesh import child
+
+    drsp_specs, n_tex, n_mat = _probe_tex_mat_specs(
+        original_children, texc, dds_placeholder_len, lights_template, digital_pre, gloss_count
+    )
+    # SBMC: SBBH payload is fixed at 76 bytes (`<8s8s8s8sI12s8sII8s`).
+    sbmc_t = next(c for c in original_children if c.tag == "SBMC")
+    sbbh_c = sbmc_t.children[0]
+    sbmc_sz = _chnk_layout_total([(sbbh_c.align_log2, len(sbbh_c.name_raw), 76)])
+    drsp_specs.extend([(sbmc_t.align_log2, len(sbmc_t.name_raw), sbmc_sz)] * max_subs)
+
+    vxck_specs = _probe_vxck_specs(
+        stream, original_children, layout, mats, lights_template, digital_pre, mesh_tris, needle_tris, max_subs
+    )
+    drsp_specs.extend(vxck_specs)
+
+    # IXCK: IXHD (template size), IXDP (8 B/submodel), IXDT (6 B/triangle).
+    ixck_t = next(c for c in original_children if c.tag == "IXCK")
+    digital_tris = len(digital_pre[8]) if digital_pre is not None else 0
+    ix_sizes = {"IXDP": 8 * max_subs, "IXDT": 6 * (mesh_tris + needle_tris + digital_tris)}
+    ixck_sz = _chnk_layout_total(
+        [(c.align_log2, len(c.name_raw), ix_sizes.get(c.tag, entry_size(c))) for c in ixck_t.children]
+    )
+    drsp_specs.append((ixck_t.align_log2, len(ixck_t.name_raw), ixck_sz))
+
+    # MDID: 8 bytes per UID (TEXC + MACO + SBMC + VXCK + 1 IXCK).
+    mdid_t = next(c for c in original_children if c.tag == "MDID")
+    drsp_specs.append((mdid_t.align_log2, len(mdid_t.name_raw), 8 * (n_tex + n_mat + max_subs + len(vxck_specs) + 1)))
+
+    mdxn_upper = _entry_size_with_child_overrides(mdxn, {id(drsp): _chnk_layout_total(drsp_specs)})
+    _part_count, host_lod_count, lod_offset, _ = struct.unpack_from("<4I", host_modl)
+    # At most cabin_part and needle_part can each add INTERIOR_MASK if not already in host_masks.
+    modl_upper = lod_offset + (host_lod_count + 2) * 16 + max_subs * 12
+    nonr = child(interior, "NONR")
+    nonr_upper = _entry_size_with_child_overrides(nonr, {id(modl): modl_upper})
+    vehc_upper = _entry_size_with_child_overrides(interior, {id(mdxn): mdxn_upper, id(nonr): nonr_upper})
+    return mdxn_upper, read_size(interior, vehc_upper)
+
+
 def convert_interior(
     stream,
     interior,
@@ -1202,23 +1387,7 @@ def convert_interior(
         return builder_cur, sz, rsz, _interior_over(sz, rsz, opts), d_report, binding_cur, n_subs
 
     shared_noglass = {**mats.shared, "glass": None}
-    # Conservative upper-bound terms for skipping the size-only probe when non-glass geometry
-    # is strictly guaranteed to fit within opts.mdxn_limit and opts.read_limit.
-    host_non_mesh_mdxn = (
-        sum(entry_size(c) for c in original_children if c.tag not in ("SBMC", "VXCK", "IXCK"))
-        - len(host_dds)
-        + dds_placeholder_len
-        + 0x4000
-    )
-    host_non_mdxn_read = max(0, vehc_read_size(interior) - entry_size(mdxn)) + len(host_modl) + 0x4000
-    gloss_entry_upper = (entry_size(lights_template[0]) + 256) if lights_template is not None else 0
-    digital_upper = (
-        len(digital_pre[1]) + len(digital_pre[7]) * digital_pre[4] + len(digital_pre[8]) * 6 + 0x4000
-        if digital_pre is not None
-        else 0
-    )
     needle_tris = sum(len(carbin.sub_tri_array(sub)) for g in animated.values() for sub in g.rest.subsections)
-    max_stride = max((s for s, _ in layout.values()), default=40)
     attempts = []
     chase_sky = None
     chase_current = chase_whole
@@ -1238,23 +1407,35 @@ def convert_interior(
         # Size-only probe without sky ray tracing, chase_flats, atlas packing, or InteriorGlass:
         # if non-glass geometry alone exceeds the budget, adding glass can only increase size.
         if not is_last:
-            probe_tris = needle_tris
-            probe_subs = len(animated) + (1 if digital_pre is not None else 0)
+            mesh_tris = 0
+            max_subs = len(animated) + (1 if digital_pre is not None else 0)
             for sec, target_lod in (*((s, 0) for s in current), *((s, lod) for s in shell)):
                 for sub in sec.subsections:
                     if sub.lod == target_lod:
                         nt = len(carbin.sub_tri_array(sub))
                         if nt:
-                            probe_tris += nt
-                            probe_subs += 1
-            probe_mdxn_upper = (
-                host_non_mesh_mdxn
-                + digital_upper
-                + len(t.gloss_materials) * gloss_entry_upper
-                + probe_tris * (3 * max_stride + 6)
-                + probe_subs * 1024
+                            mesh_tris += nt
+                            # add_geometry splits a merged batch only when exceeding 0xFFFF - 3 vertices.
+                            max_subs += 1 + (3 * nt) // (0xFFFF - 3)
+            probe_mdxn_upper, probe_read_upper = _probe_size_upper(
+                stream,
+                interior,
+                mdxn,
+                drsp,
+                original_children,
+                texc,
+                dds_placeholder_len,
+                modl,
+                host_modl,
+                layout,
+                mats,
+                lights_template,
+                digital_pre,
+                len(t.gloss_materials),
+                mesh_tris,
+                needle_tris,
+                max_subs,
             )
-            probe_read_upper = host_non_mdxn_read + probe_mdxn_upper
             need_probe = probe_mdxn_upper > opts.mdxn_limit or (
                 opts.read_limit is not None and probe_read_upper > opts.read_limit
             )

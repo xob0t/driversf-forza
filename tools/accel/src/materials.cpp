@@ -1,6 +1,7 @@
 #include "accel.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -21,17 +22,16 @@ static inline int clamp_u8_int(int v) {
 //   lum = (r + g + b) / 3.0; alpha = clamp(int((lum - 45) * 0.55), 0, 255)
 // Matches dsf_materials.py:_convert_texel and _convert_texels_batch across all 766 integer sums.
 static const uint8_t* chassis_alpha_lut() {
-    static uint8_t lut[766];
-    static bool init = false;
-    if (!init) {
+    static const std::array<uint8_t, 766> lut = []() {
+        std::array<uint8_t, 766> t{};
         for (int s = 0; s < 766; ++s) {
             const double lum = static_cast<double>(s) / 3.0;
             const int v = static_cast<int>((lum - 45.0) * 0.55);
-            lut[s] = static_cast<uint8_t>(clamp_u8_int(v));
+            t[static_cast<size_t>(s)] = static_cast<uint8_t>(clamp_u8_int(v));
         }
-        init = true;
-    }
-    return lut;
+        return t;
+    }();
+    return lut.data();
 }
 
 static inline void convert_write_texel(
@@ -220,8 +220,12 @@ DSFF_API int32_t dsff_atlas_render_block(
     const uint8_t* alpha_lut = chassis_alpha_lut();
 
     int32_t x0_stk[2048], x1_stk[2048];
-    int32_t* x0 = (dst_w <= 2048) ? x0_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(int32_t)));
-    int32_t* x1 = (dst_w <= 2048) ? x1_stk : static_cast<int32_t*>(std::malloc(static_cast<size_t>(dst_w) * sizeof(int32_t)));
+    size_t dst_w_bytes = 0;
+    if (dst_w > 2048 && !dsff_mul_size(static_cast<uint64_t>(dst_w), sizeof(int32_t), dst_w_bytes)) {
+        return -1;
+    }
+    int32_t* x0 = (dst_w <= 2048) ? x0_stk : static_cast<int32_t*>(std::malloc(dst_w_bytes));
+    int32_t* x1 = (dst_w <= 2048) ? x1_stk : static_cast<int32_t*>(std::malloc(dst_w_bytes));
     if (!x0 || !x1) {
         if (x0 != x0_stk) std::free(x0);
         if (x1 != x1_stk) std::free(x1);
@@ -271,11 +275,15 @@ DSFF_API int32_t dsff_atlas_render_block(
 
     const bool use_prefix = (max_nx > 8);
     if (use_prefix) {
+        const uint64_t pref_elems = (static_cast<uint64_t>(rw) + 1u) * 4u;
+        size_t pref_bytes = 0;
         if (static_cast<int64_t>(rw) * sh * 255LL > 0xFFFFFFFFLL) {
-            pref_u64 = static_cast<uint64_t*>(std::malloc(static_cast<size_t>(rw + 1) * 4 * sizeof(uint64_t)));
+            if (!dsff_mul_size(pref_elems, sizeof(uint64_t), pref_bytes)) { cleanup(); return -1; }
+            pref_u64 = static_cast<uint64_t*>(std::malloc(pref_bytes));
             if (!pref_u64) { cleanup(); return -1; }
         } else {
-            pref_u32 = static_cast<uint32_t*>(std::malloc(static_cast<size_t>(rw + 1) * 4 * sizeof(uint32_t)));
+            if (!dsff_mul_size(pref_elems, sizeof(uint32_t), pref_bytes)) { cleanup(); return -1; }
+            pref_u32 = static_cast<uint32_t*>(std::malloc(pref_bytes));
             if (!pref_u32) { cleanup(); return -1; }
         }
     }
@@ -354,15 +362,19 @@ DSFF_API int32_t dsff_atlas_render_block(
         // General box-average path: reduce rows [y0, y1) vertically, then reduce [x0[dx], x1[dx]) horizontally.
         const bool fit_u16 = (ny <= 255);
         if (ny > 1) {
+            const uint64_t col_elems = static_cast<uint64_t>(rw) * 4u;
+            size_t col_bytes = 0;
             if (fit_u16) {
                 if (!col_u16) {
-                    col_u16 = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(rw) * 4 * sizeof(uint16_t)));
+                    if (!dsff_mul_size(col_elems, sizeof(uint16_t), col_bytes)) { cleanup(); return -1; }
+                    col_u16 = static_cast<uint16_t*>(std::malloc(col_bytes));
                     if (!col_u16) { cleanup(); return -1; }
                 }
                 accumulate_rows_u16(src_rgba, sw, y0, y1, x_left, rw, col_u16);
             } else {
                 if (!col_u32) {
-                    col_u32 = static_cast<uint32_t*>(std::malloc(static_cast<size_t>(rw) * 4 * sizeof(uint32_t)));
+                    if (!dsff_mul_size(col_elems, sizeof(uint32_t), col_bytes)) { cleanup(); return -1; }
+                    col_u32 = static_cast<uint32_t*>(std::malloc(col_bytes));
                     if (!col_u32) { cleanup(); return -1; }
                 }
                 accumulate_rows_u32(src_rgba, sw, y0, y1, x_left, rw, col_u32);
@@ -533,6 +545,8 @@ DSFF_API int32_t dsff_wheel_paint_scale_apply(
     if (h == 0 || w == 0) return 0;
     if (!rgba || !label || !luts) return -2;
     const int64_t n = static_cast<int64_t>(h) * static_cast<int64_t>(w);
+    size_t cnt_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_scales), sizeof(int64_t), cnt_bytes)) return -1;
     std::vector<int64_t> counts(static_cast<size_t>(n_scales), 0);
     for (int64_t i = 0; i < n; ++i) {
         const int16_t lbl = label[i];

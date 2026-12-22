@@ -116,9 +116,11 @@ DSFF_API int64_t dsff_glass_filled_and_rim(
     constexpr int64_t MAX_CELLS = 64LL * 1024LL * 1024LL;
     if (sw <= 0 || sh <= 0 || sw > MAX_CELLS / sh) return -2;
     const size_t total = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+    size_t stack_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(total), sizeof(int64_t), stack_bytes)) return -1;
     uint8_t* blocked = static_cast<uint8_t*>(std::calloc(total, 1));
     uint8_t* out = static_cast<uint8_t*>(std::calloc(total, 1));
-    int64_t* stack = static_cast<int64_t*>(std::malloc(total * sizeof(int64_t)));
+    int64_t* stack = static_cast<int64_t*>(std::malloc(stack_bytes));
     if (!blocked || !out || !stack) {
         std::free(blocked);
         std::free(out);
@@ -267,8 +269,11 @@ DSFF_API int32_t dsff_glass_pane_past_batch(
     }
 
     // Collect the exact set of active triangles present in t_tris (preserves synthetic-test parity).
+    if (n_tris > INT32_MAX) return -2;
+    size_t act_id_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(int32_t), act_id_bytes)) return -1;
     uint8_t* active_flag = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(n_tris), 1));
-    int32_t* active_ids = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    int32_t* active_ids = static_cast<int32_t*>(std::malloc(act_id_bytes));
     if (!active_flag || !active_ids) {
         std::free(active_flag);
         std::free(active_ids);
@@ -308,13 +313,21 @@ DSFF_API int32_t dsff_glass_pane_past_batch(
         double ex2, ey2, ee2;
         uint8_t valid_d;
     };
-    const size_t n_act_sz = static_cast<size_t>(n_act);
-    const size_t pad_sz = (n_act_sz + 1u) & ~size_t(1);
-    PastTri* ptris = static_cast<PastTri*>(std::malloc(n_act_sz * sizeof(PastTri)));
-    double* min_xs = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
-    double* max_xs = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
-    double* min_ys = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
-    double* max_ys = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
+    const uint64_t n_act_u = static_cast<uint64_t>(n_act);
+    const uint64_t pad_u = (n_act_u + 1u) & ~uint64_t(1);
+    size_t ptris_bytes = 0, pad_bytes = 0;
+    if (!dsff_mul_size(n_act_u, sizeof(PastTri), ptris_bytes) ||
+        !dsff_mul_size(pad_u, sizeof(double), pad_bytes)) {
+        std::free(active_ids);
+        return -1;
+    }
+    const size_t n_act_sz = static_cast<size_t>(n_act_u);
+    const size_t pad_sz = static_cast<size_t>(pad_u);
+    PastTri* ptris = static_cast<PastTri*>(std::malloc(ptris_bytes));
+    double* min_xs = static_cast<double*>(std::malloc(pad_bytes));
+    double* max_xs = static_cast<double*>(std::malloc(pad_bytes));
+    double* min_ys = static_cast<double*>(std::malloc(pad_bytes));
+    double* max_ys = static_cast<double*>(std::malloc(pad_bytes));
     if (!ptris || !min_xs || !max_xs || !min_ys || !max_ys) {
         std::free(active_ids);
         std::free(ptris);
@@ -514,9 +527,15 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
         return 0;
     }
 
+    size_t seen_bytes = 0, trid_bytes = 0, valid_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(uint32_t), seen_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(double), trid_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_tris), 1u, valid_bytes)) {
+        return -1;
+    }
     uint32_t* seen = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(n_tris), sizeof(uint32_t)));
-    double* tri_d = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(double)));
-    uint8_t* tri_valid = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(n_tris)));
+    double* tri_d = static_cast<double*>(std::malloc(trid_bytes));
+    uint8_t* tri_valid = static_cast<uint8_t*>(std::malloc(valid_bytes));
     PodBuf<int32_t> ring_k;
     PodBuf<int32_t> min_r_flats;
     if (!seen || !tri_d || !tri_valid) {
@@ -544,10 +563,15 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
         if (row_index_ready) return;
         row_index_ready = true;
         if (gw <= 0) return;
+        size_t gw_bytes = 0, occ_bytes = 0;
+        if (!dsff_mul_size(static_cast<uint64_t>(gw), sizeof(int32_t), gw_bytes) ||
+            !dsff_mul_size(static_cast<uint64_t>(n_c_occ), sizeof(int32_t), occ_bytes)) {
+            return;
+        }
         row_starts = static_cast<int32_t*>(std::calloc(static_cast<size_t>(gw), sizeof(int32_t)));
         row_ends = static_cast<int32_t*>(std::calloc(static_cast<size_t>(gw), sizeof(int32_t)));
-        row_cjs = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_c_occ) * sizeof(int32_t)));
-        row_flats = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_c_occ) * sizeof(int32_t)));
+        row_cjs = static_cast<int32_t*>(std::malloc(occ_bytes));
+        row_flats = static_cast<int32_t*>(std::malloc(occ_bytes));
         if (!row_starts || !row_ends || !row_cjs || !row_flats) return;
 
         // Check if c_ci is already sorted ascending (always true from _bin_pane_csr / np.flatnonzero).
@@ -855,13 +879,19 @@ DSFF_API int32_t dsff_glass_fin_heights(
     double* heights_out
 ) {
     if (n_tris <= 0) return 0;
+    if (n_tris > INT32_MAX / 3) return -2;
     const double inv_step = 1.0 / piece_step;
     const int64_t n_verts = n_tris * 3;
-    int64_t* kx = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n_verts) * sizeof(int64_t)));
-    int64_t* ky = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n_verts) * sizeof(int64_t)));
-    int64_t* kz = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n_verts) * sizeof(int64_t)));
     struct CellEnt { int64_t x, y, z; int32_t tri; };
-    CellEnt* ents = static_cast<CellEnt*>(std::malloc(static_cast<size_t>(n_verts) * sizeof(CellEnt)));
+    size_t k_bytes = 0, ent_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_verts), sizeof(int64_t), k_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_verts), sizeof(CellEnt), ent_bytes)) {
+        return -1;
+    }
+    int64_t* kx = static_cast<int64_t*>(std::malloc(k_bytes));
+    int64_t* ky = static_cast<int64_t*>(std::malloc(k_bytes));
+    int64_t* kz = static_cast<int64_t*>(std::malloc(k_bytes));
+    CellEnt* ents = static_cast<CellEnt*>(std::malloc(ent_bytes));
     if (!kx || !ky || !kz || !ents) {
         std::free(kx); std::free(ky); std::free(kz); std::free(ents);
         return -1;
@@ -910,7 +940,10 @@ DSFF_API int32_t dsff_glass_fin_heights(
     }
 
     size_t cap = 16;
-    while (cap < static_cast<size_t>(runs.len) * 2) cap <<= 1;
+    if (!dsff_pow2_cap(static_cast<uint64_t>(runs.len) * 2u, sizeof(int32_t), cap, 16u)) {
+        runs.destroy(); std::free(kx); std::free(ky); std::free(kz); std::free(ents);
+        return -1;
+    }
     const size_t mask = cap - 1;
     int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
     if (!htab) {
@@ -1040,11 +1073,14 @@ int32_t glass_pieces_impl(
     if (n_tris > INT32_MAX || !(step > 0.0) || !std::isfinite(step)) return -2;
 
     const int32_t nt = static_cast<int32_t>(n_tris);
-    int32_t* parent = static_cast<int32_t*>(std::malloc(static_cast<size_t>(nt) * sizeof(int32_t)));
-    size_t cap = 64;
-    const size_t min_cap = static_cast<size_t>(n_tris) * 6u + 16u;
-    while (cap < min_cap) cap <<= 1;
+    size_t parent_bytes = 0, cap = 64;
+    const uint64_t min_cap = static_cast<uint64_t>(n_tris) * 6u + 16u;
+    if (!dsff_mul_size(static_cast<uint64_t>(nt), sizeof(int32_t), parent_bytes) ||
+        !dsff_pow2_cap(min_cap, sizeof(PieceCell), cap, 64u)) {
+        return -1;
+    }
     const size_t mask = cap - 1u;
+    int32_t* parent = static_cast<int32_t*>(std::malloc(parent_bytes));
     PieceCell* table = static_cast<PieceCell*>(std::calloc(cap, sizeof(PieceCell)));
     PodBuf<size_t> used_slots;
     if (!parent || !table) {
@@ -1176,11 +1212,16 @@ DSFF_API int32_t dsff_glass_bin_pane(
     if (n_tris > INT32_MAX) return -2;
 
     const double inv_cell = 1.0 / cell;
-    int32_t* b_i0 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
-    int32_t* b_i1 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
-    int32_t* b_j0 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
-    int32_t* b_j1 = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
-    double* inv_ds = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(double)));
+    size_t i32_n_bytes = 0, dbl_n_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(int32_t), i32_n_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(double), dbl_n_bytes)) {
+        return -1;
+    }
+    int32_t* b_i0 = static_cast<int32_t*>(std::malloc(i32_n_bytes));
+    int32_t* b_i1 = static_cast<int32_t*>(std::malloc(i32_n_bytes));
+    int32_t* b_j0 = static_cast<int32_t*>(std::malloc(i32_n_bytes));
+    int32_t* b_j1 = static_cast<int32_t*>(std::malloc(i32_n_bytes));
+    double* inv_ds = static_cast<double*>(std::malloc(dbl_n_bytes));
     uint8_t* valids = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(n_tris)));
     if (!b_i0 || !b_i1 || !b_j0 || !b_j1 || !inv_ds || !valids) {
         std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
@@ -1282,10 +1323,21 @@ DSFF_API int32_t dsff_glass_bin_pane(
         if (c_cnt[f] > 0) ++c_occ;
     }
 
-    int32_t* t_tris = t_sum > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(t_sum) * sizeof(int32_t))) : nullptr;
-    int32_t* c_tris = c_sum > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(c_sum) * sizeof(int32_t))) : nullptr;
-    int32_t* t_flat = t_occ > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(t_occ) * sizeof(int32_t))) : nullptr;
-    int32_t* c_flat = c_occ > 0 ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(c_occ) * sizeof(int32_t))) : nullptr;
+    size_t t_tris_bytes = 0, c_tris_bytes = 0, t_flat_bytes = 0, c_flat_bytes = 0;
+    if (t_sum > INT32_MAX || c_sum > INT32_MAX ||
+        !dsff_mul_size(static_cast<uint64_t>(t_sum), sizeof(int32_t), t_tris_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(c_sum), sizeof(int32_t), c_tris_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(t_occ), sizeof(int32_t), t_flat_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(c_occ), sizeof(int32_t), c_flat_bytes)) {
+        std::free(t_starts); std::free(t_ends); std::free(c_starts); std::free(c_ends);
+        std::free(t_cnt); std::free(c_cnt);
+        std::free(b_i0); std::free(b_i1); std::free(b_j0); std::free(b_j1); std::free(inv_ds); std::free(valids);
+        return -1;
+    }
+    int32_t* t_tris = t_sum > 0 ? static_cast<int32_t*>(std::malloc(t_tris_bytes)) : nullptr;
+    int32_t* c_tris = c_sum > 0 ? static_cast<int32_t*>(std::malloc(c_tris_bytes)) : nullptr;
+    int32_t* t_flat = t_occ > 0 ? static_cast<int32_t*>(std::malloc(t_flat_bytes)) : nullptr;
+    int32_t* c_flat = c_occ > 0 ? static_cast<int32_t*>(std::malloc(c_flat_bytes)) : nullptr;
     if ((t_sum > 0 && !t_tris) || (c_sum > 0 && !c_tris) || (t_occ > 0 && !t_flat) || (c_occ > 0 && !c_flat)) {
         std::free(t_tris); std::free(c_tris); std::free(t_flat); std::free(c_flat);
         std::free(t_starts); std::free(t_ends); std::free(c_starts); std::free(c_ends);
@@ -1464,10 +1516,20 @@ DSFF_API int32_t dsff_glass_window_rim(
     const int32_t nj = max_cj + 3;
     const int64_t sw = static_cast<int64_t>(ni) + 4;
     const int64_t sh = static_cast<int64_t>(nj) + 4;
+    constexpr int64_t MAX_CELLS = 64LL * 1024LL * 1024LL;
+    if (sw <= 0 || sh <= 0 || sw > MAX_CELLS / sh) {
+        std::free(occ);
+        return -2;
+    }
     const size_t total = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+    size_t stack_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(total), sizeof(int64_t), stack_bytes)) {
+        std::free(occ);
+        return -1;
+    }
     uint8_t* blocked = static_cast<uint8_t*>(std::calloc(total, 1));
     uint8_t* out = static_cast<uint8_t*>(std::calloc(total, 1));
-    int64_t* stack = static_cast<int64_t*>(std::malloc(total * sizeof(int64_t)));
+    int64_t* stack = static_cast<int64_t*>(std::malloc(stack_bytes));
     if (!blocked || !out || !stack) {
         std::free(occ); std::free(blocked); std::free(out); std::free(stack);
         return -1;
@@ -1598,7 +1660,9 @@ DSFF_API int64_t dsff_glass_donor_pieces(
     if (n_tris == 0) return 0;
     if (!tris) return -2;
 
-    int32_t* gids = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    size_t gids_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_tris), sizeof(int32_t), gids_bytes)) return -1;
+    int32_t* gids = static_cast<int32_t*>(std::malloc(gids_bytes));
     if (!gids) return -1;
     int32_t n_groups = 0;
     const int32_t rc = glass_pieces_impl(tris, n_tris, step, gids, &n_groups);
@@ -1607,14 +1671,20 @@ DSFF_API int64_t dsff_glass_donor_pieces(
         return rc;
     }
 
+    size_t flat_bytes = 0, stats_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n_tris) * 3u, sizeof(double), flat_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n_groups) * 4u, sizeof(double), stats_bytes)) {
+        std::free(gids);
+        return -1;
+    }
     double* sum_s = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
     double* comp_s = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
     double* sum_t = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
     double* comp_t = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
     double* comp_r2 = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups), sizeof(double)));
     int64_t* cnt = static_cast<int64_t*>(std::calloc(static_cast<size_t>(n_groups), sizeof(int64_t)));
-    double* flat_s = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * 3u * sizeof(double)));
-    double* flat_t = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * 3u * sizeof(double)));
+    double* flat_s = static_cast<double*>(std::malloc(flat_bytes));
+    double* flat_t = static_cast<double*>(std::malloc(flat_bytes));
     double* stats = static_cast<double*>(std::calloc(static_cast<size_t>(n_groups) * 4u, sizeof(double)));
     if (!sum_s || !comp_s || !sum_t || !comp_t || !comp_r2 || !cnt || !flat_s || !flat_t || !stats) {
         std::free(gids); std::free(sum_s); std::free(comp_s); std::free(sum_t); std::free(comp_t);

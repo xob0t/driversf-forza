@@ -585,9 +585,10 @@ What drove each speedup:
 
 ## Builder & web builder speedup measurements (2026-12-22, ABI v16)
 
-Interleaved A/B benchmarks on the same host (`A = master 3e97354f`, ABI v15 vs `B = ABI v16`,
-Idle priority, `OPENBLAS_NUM_THREADS=1`, reporting means and bests across interleaved
-rounds to cancel background CPU variance):
+Interleaved A/B benchmarks on the same host (`A = master 3e97354f` pre-#933, ABI v15 vs
+`B = ABI v16` rebased onto `6ef30c55`; `#933` touched 2,048-package support, not converter
+hot paths), Idle priority, `OPENBLAS_NUM_THREADS=1`, reporting means and bests across
+interleaved rounds to cancel background CPU variance:
 
 | Benchmark | ABI v15 mean (best) | ABI v16 mean (best) | Speedup | Parity |
 | --- | ---: | ---: | ---: | --- |
@@ -596,12 +597,13 @@ rounds to cancel background CPU variance):
 | Single-car warm convert: `BMW_M3GTR_05` | 7.08 s CPU (6.14 s) | **4.48 s** (4.33 s) | **1.58x CPU / 1.59x wall** | `.chnk` byte-identical |
 | Single-car warm convert: `POR_Panamera_10` | 7.83 s CPU (7.48 s) | **5.98 s** (5.53 s) | **1.31x CPU / 1.33x wall** | `.chnk` byte-identical |
 | 4-car single-thread convert sum | 27.73 s CPU (25.81 s) | **18.92 s** (18.41 s) | **1.47x CPU / 1.47x wall** | 4/4 `.chnk` byte-identical |
-| `PAG_ZondaR_10` `.chnk` parity check | — | — | — | 6,709/6,710 leaves exact (1-LSB vertex byte at `0xa2e3e`) |
+| `PAG_ZondaR_10` `.chnk` parity check | — | — | — | `.chnk` byte-identical |
 
 What drove the ABI v16 speedup:
 
 - **Ray & AO (`body_sky*`, `calipers.py`, `vertices.py`)**: origin-shared multi-ray packet
-  BVH traversal (`uint64_t` active-ray bitmask + precomputed per-triangle Plücker/MT vectors)
+  BVH traversal (`uint32_t` active-ray bitmask over 32-ray packets + precomputed per-triangle
+  Plücker/MT vectors)
   in 8-wide AVX2 and portable 4-wide SSE2/WASM-SIMD128, 3-axis binned SAH BVH build,
   cached caliper BVH (`dsff_ray_hits_bvh_transformed`), union BVH queries, and O(N) C++
   `dsff_dedup_pos_nrm` — the #1 convert hotspot.

@@ -6693,7 +6693,7 @@ def encode_sub_vertices(
     uv1_from_uv0_mask: np.ndarray | None = None,
     s9_table_bytes: bytes = b"\x00\x00\x00\x00",
     s9_idx: np.ndarray | None = None,
-    angles_f32: np.ndarray | None = None,
+    angles: np.ndarray | None = None,
     position_scale: float = 4096.0,
     default_ao: float = 1.0,
     forza_ao_full: float = 255.0,
@@ -6787,11 +6787,11 @@ def encode_sub_vertices(
     )
     ang_c = (
         None
-        if angles_f32 is None
+        if angles is None
         else (
-            angles_f32
-            if (angles_f32.dtype == np.float32 and angles_f32.flags.c_contiguous)
-            else np.ascontiguousarray(angles_f32, dtype=np.float32)
+            angles
+            if (angles.dtype == np.float64 and angles.flags.c_contiguous)
+            else np.ascontiguousarray(angles, dtype=np.float64)
         )
     )
     w_sx, w_sr = float(wheel_fit[0]), float(wheel_fit[1])

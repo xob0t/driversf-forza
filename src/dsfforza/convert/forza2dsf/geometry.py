@@ -890,7 +890,7 @@ def _encode_sub_fused(
         uv1_from_uv0_mask=uv1_mask,
         s9_table_bytes=b"".join(s9_table),
         s9_idx=new_s9_idx,
-        angles_f32=ang_arg,
+        angles=ang_arg,
         position_scale=POSITION_SCALE,
         default_ao=DEFAULT_AO,
         forza_ao_full=FORZA_AO_FULL,

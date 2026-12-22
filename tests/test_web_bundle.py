@@ -2607,7 +2607,9 @@ import {{
   opfsBundleRelPath,
   resetWorkerMountState,
   resetWorkerOpfsState,
+  syncDamageHostFromOpfs,
   syncFromOpfs,
+  syncNewDamageHostFilesToOpfs,
   syncToOpfs,
 }} from {json.dumps(worker_url)};
 
@@ -2786,13 +2788,17 @@ function makeOpfsDir(name, stats) {{
 
   resetWorkerOpfsState();
   const written = await syncToOpfs(fs1, opfsRoot);
-  assert.equal(written, 34); // car-texts.json + glass-donors bundle + 32 newest individual damage-host files
+  assert.equal(written, 2); // car-texts.json + glass-donors bundle (damage-host is synced lazily, not via syncToOpfs)
   assert.equal(stats.flushes, 0, "sync.flush() must not be called before sync.close()");
   assert.ok(opfsRoot._children.get(".bundles")._children.has("cache__glass-donors.bin"));
   assert.equal(opfsRoot._children.get(".bundles")._children.has("cache__damage-host.bin"), false);
+
+  // Lazy damage-host sync persists and prunes to 32 newest individual OPFS files (08..39).
+  const dhWritten = await syncNewDamageHostFilesToOpfs(fs1, new Map(), opfsRoot);
+  assert.equal(dhWritten, 32);
   assert.ok(opfsRoot._children.get("cache")._children.get("damage-host")._children.get("v1")._children.has("host_39.z"));
 
-  // Restore into a fresh MEMFS and verify exact contents, mtimes, and LRU cap (32 newest damage hosts: 08..39).
+  // Restore into a fresh MEMFS: general syncFromOpfs skips damage-host, then syncDamageHostFromOpfs restores lazily.
   const fs2 = makeMemfs();
   resetWorkerOpfsState();
   await syncFromOpfs(fs2, opfsRoot);
@@ -2801,6 +2807,8 @@ function makeOpfsDir(name, stats) {{
     assert.deepEqual(Array.from(fs2.readFile(p)), [i, i + 1, i + 2]);
     assert.equal(fs2.stat(p).mtime.getTime(), 1700000000000 + i * 1000);
   }}
+  assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_39.z"), false, "syncFromOpfs must not eagerly restore damage-host");
+  await syncDamageHostFromOpfs(fs2, opfsRoot);
   assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_00.z"), false, "oldest damage-host should be pruned");
   assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_07.z"), false);
   assert.equal(fs2._files.has("/repo/out/cache/damage-host/v1/host_08.z"), true);
@@ -3365,7 +3373,10 @@ assert.equal(clearedRoot._files.has(".mtimes.json"), false, "must not commit dan
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
-    def test_dsfforza_zip_uses_zip_stored_and_runtime_check_persisted_spot_check(self) -> None:
+    def test_dsfforza_zip_uses_zip_stored_and_runtime_check_detects_middle_byte_edit(self) -> None:
+        """PR #934 #3: runtime-check never skips full SHA-256 via localStorage head+tail spot-checks;
+        modifying a single middle byte (offset 102400) with identical metadata and head/tail 64 KiB
+        is caught cleanly, while identical File object identity hits the in-memory WeakMap."""
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "dist"
             missing = Path(tmp) / "missing"
@@ -3426,24 +3437,77 @@ const mkSrc = (f) => ({{
   async getFile(p) {{ return p.toLowerCase() === "install/dngvehicles.sp" ? f : null; }},
 }});
 
-// 1. Cold check hashes full file and persists head/tail spot-check + sha256 to localStorage.
-const r1 = await checkGameRuntime(mkSrc(makeBigFile(big)), manifest);
+// 1. Same File object identity hits in-memory WeakMap cache (1 full read across 2 checks).
+const origFile = makeBigFile(big, 1700000000000);
+const r1 = await checkGameRuntime(mkSrc(origFile), manifest);
 assert.equal(r1.items.find((i) => i.id === "vanilla_archive").status, "ok");
 assert.equal(fullReads, 1);
-
-// 2. Simulated reload (fresh File object with same bytes & metadata) hits localStorage via spot-check -> 0 full reads!
-const r2 = await checkGameRuntime(mkSrc(makeBigFile(big)), manifest);
-assert.equal(r2.items.find((i) => i.id === "vanilla_archive").status, "ok");
+const r1Again = await checkGameRuntime(mkSrc(origFile), manifest);
+assert.equal(r1Again.items.find((i) => i.id === "vanilla_archive").status, "ok");
 assert.equal(fullReads, 1);
 
-// 3. Modified bytes in head with identical (name, size, lastModified) fail spot-check -> re-hashes and warns!
-const mod = big.slice();
-mod[123] ^= 0xff;
-const r3 = await checkGameRuntime(mkSrc(makeBigFile(mod)), manifest);
-assert.equal(r3.items.find((i) => i.id === "vanilla_archive").status, "warn");
+// 2. Modified middle byte (offset 102400) with identical name/size/lastModified AND identical
+// first 64 KiB and last 64 KiB MUST compute the true different SHA-256 and warn (never falsely ok)!
+const midMod = big.slice();
+midMod[102400] ^= 0xff;
+const modDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", midMod)))
+  .map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+assert.notEqual(modDigest, digest);
+const r2 = await checkGameRuntime(mkSrc(makeBigFile(midMod, 1700000000000)), manifest);
+const item2 = r2.items.find((i) => i.id === "vanilla_archive");
+assert.equal(item2.status, "warn");
+assert.ok(item2.detail.includes(modDigest.slice(0, 12)), item2.detail);
 assert.equal(fullReads, 2);
+assert.equal(store.size, 0, "must not persist skip-full-hash entries in localStorage");
 
 clearSha256Cache();
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_package_download_blob_survives_arraybuffer_transfer(self) -> None:
+        """PR #934 #2: retaining the download Blob before transferring package bytes to the worker
+        prevents ArrayBuffer neutering from breaking individual .dsfcar downloads."""
+        app_text = (REPO / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("res.dsfcar_blob = createPackageDownloadBlob(res.dsfcar_bytes)", app_text)
+        self.assertIn("res.car_sound_ids_b64 ?? null", app_text)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ MessageChannel }} from "node:worker_threads";
+import {{ createPackageDownloadBlob, collectTransferBuffers }} from {json.dumps(fs_bridge_url)};
+
+const original = new Uint8Array(4096);
+for (let i = 0; i < original.length; i++) original[i] = (i * 13 + 5) & 0xff;
+const expected = original.slice();
+
+const res = {{ key: "forza.fh1.TEST_CAR", dsfcar_bytes: original }};
+res.dsfcar_blob = createPackageDownloadBlob(res.dsfcar_bytes);
+
+const packages = [{{ name: `${{res.key}}.dsfcar`, bytes: res.dsfcar_bytes }}];
+const transfer = collectTransferBuffers({{ packages }});
+assert.equal(transfer.length, 1);
+
+const ch = new MessageChannel();
+const received = await new Promise((resolve) => {{
+  ch.port2.once("message", (msg) => resolve(msg));
+  ch.port1.postMessage({{ packages }}, transfer);
+}});
+ch.port1.close();
+ch.port2.close();
+
+// Original Uint8Array's buffer is now neutered (detached, length 0).
+assert.equal(res.dsfcar_bytes.byteLength, 0);
+assert.equal(received.packages[0].bytes.byteLength, expected.byteLength);
+
+// Download callback using res.dsfcar_blob still produces exact intact .dsfcar bytes!
+const downloaded = new Uint8Array(await res.dsfcar_blob.arrayBuffer());
+assert.equal(downloaded.byteLength, expected.byteLength);
+assert.deepEqual(downloaded, expected);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
@@ -3469,6 +3533,19 @@ clearSha256Cache();
         buf_bad = _io.BytesIO()
         with _zipfile.ZipFile(buf_bad, "w", _zipfile.ZIP_STORED) as z:
             z.writestr("../escape.py", b"nope")
+        # 4. PR #934 #11: corrupted member payload byte without updating CRC-32 (must return false and write nothing).
+        corrupt_bytes = bytearray(buf_stored.getvalue())
+        marker = b"VERSION = '1'\n"
+        pos = corrupt_bytes.index(marker)
+        corrupt_bytes[pos] ^= 0xFF
+        # 5. PR #934 #11: unsupported general-purpose bit flag (bit 3 data descriptor) must return false.
+        flagged_bytes = bytearray(buf_stored.getvalue())
+        cd_sig_pos = flagged_bytes.index(b"PK\x01\x02")
+        flagged_bytes[cd_sig_pos + 8] |= 0x08
+        # 6. PR #934 #11: local/central filename mismatch must return false.
+        mismatch_bytes = bytearray(buf_stored.getvalue())
+        local_name_pos = mismatch_bytes.index(b"src/dsfforza/__init__.py")
+        mismatch_bytes[local_name_pos] = ord("X")
 
         worker_url = (REPO / "web" / "worker.js").resolve().as_uri()
         script = f"""
@@ -3495,6 +3572,176 @@ assert.equal(unpackStoredZipToFs(fakeFS, deflated, "/repo2"), false);
 
 const bad = new Uint8Array(Buffer.from({json.dumps(buf_bad.getvalue().hex())}, "hex"));
 assert.equal(unpackStoredZipToFs(fakeFS, bad, "/repo3"), false);
+
+for (const [label, hex] of [
+  ["corrupt-crc", {json.dumps(bytes(corrupt_bytes).hex())}],
+  ["bad-flags", {json.dumps(bytes(flagged_bytes).hex())}],
+  ["name-mismatch", {json.dumps(bytes(mismatch_bytes).hex())}],
+]) {{
+  const written = new Map();
+  const spyFS = {{
+    mkdirTree() {{}},
+    writeFile(p, b) {{ written.set(p, b); }},
+  }};
+  const arr = new Uint8Array(Buffer.from(hex, "hex"));
+  assert.equal(unpackStoredZipToFs(spyFS, arr, "/reject"), false, label);
+  assert.equal(written.size, 0, `${{label}} must not write any files before validation fails`);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_worker_damage_host_opfs_lazy_restore_and_legacy_bundle_migration(self) -> None:
+        """PR #934 #13: syncFromOpfs excludes cache/damage-host, migrates legacy
+        .bundles/cache__damage-host.bin once into loose files and removes it + .mtimes.json entry,
+        and syncDamageHostFromOpfs restores damage-host lazily."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        worker_url = (REPO / "web" / "worker.js").resolve().as_uri()
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+globalThis.self = {{ postMessage() {{}} }};
+import {{ encodeOpfsBundle }} from {json.dumps(fs_bridge_url)};
+import {{
+  syncFromOpfs,
+  syncDamageHostFromOpfs,
+  resetWorkerOpfsState,
+  opfsBundleRelPath,
+}} from {json.dumps(worker_url)};
+
+function makeMemfs() {{
+  const files = new Map();
+  return {{
+    _files: files,
+    mkdirTree() {{}},
+    writeFile(p, b) {{ files.set(p, {{ bytes: new Uint8Array(b), mtime: new Date(1700000000000) }}); }},
+    readFile(p) {{ return files.get(p).bytes; }},
+    stat(p) {{
+      if (files.has(p)) return {{ mode: 0o100644, size: files.get(p).bytes.byteLength, mtime: files.get(p).mtime }};
+      const pref = p.endsWith("/") ? p : p + "/";
+      for (const k of files.keys()) if (k.startsWith(pref)) return {{ mode: 0o040755, size: 0, mtime: new Date() }};
+      throw new Error("ENOENT: " + p);
+    }},
+    isDir(m) {{ return (m & 0o170000) === 0o040000; }},
+    isFile(m) {{ return (m & 0o170000) === 0o100000; }},
+    readdir(p) {{
+      const pref = p.endsWith("/") ? p : p + "/";
+      const out = new Set();
+      for (const k of files.keys()) {{
+        if (!k.startsWith(pref)) continue;
+        out.add(k.slice(pref.length).split("/")[0]);
+      }}
+      return [...out];
+    }},
+    utime(p, _a, m) {{ if (files.has(p)) files.get(p).mtime = new Date(m); }},
+    unlink(p) {{ files.delete(p); }},
+  }};
+}}
+
+function makeOpfsDir(name) {{
+  const dirs = new Map();
+  const files = new Map();
+  const self = {{
+    kind: "directory",
+    name,
+    _dirs: dirs,
+    _files: files,
+    async getDirectoryHandle(child, opts = {{}}) {{
+      if (dirs.has(child)) return dirs.get(child);
+      if (opts.create) {{
+        const d = makeOpfsDir(child);
+        dirs.set(child, d);
+        return d;
+      }}
+      throw new Error("NotFoundError");
+    }},
+    async getFileHandle(child, opts = {{}}) {{
+      if (!files.has(child)) {{
+        if (!opts.create) throw new Error("NotFoundError");
+        files.set(child, {{ bytes: new Uint8Array(0), lastModified: Date.now() }});
+      }}
+      return {{
+        kind: "file",
+        name: child,
+        async getFile() {{
+          const rec = files.get(child);
+          return {{
+            size: rec.bytes.byteLength,
+            lastModified: rec.lastModified,
+            async arrayBuffer() {{ return rec.bytes.slice().buffer; }},
+            async text() {{ return new TextDecoder().decode(rec.bytes); }},
+          }};
+        }},
+        async createSyncAccessHandle() {{
+          return {{
+            truncate(sz) {{ files.get(child).bytes = files.get(child).bytes.slice(0, sz); }},
+            write(buf) {{
+              files.get(child).bytes = new Uint8Array(buf);
+              files.get(child).lastModified = Date.now();
+              return buf.byteLength;
+            }},
+            getSize() {{ return files.get(child).bytes.byteLength; }},
+            close() {{}},
+          }};
+        }},
+      }};
+    }},
+    async removeEntry(child) {{ dirs.delete(child); files.delete(child); }},
+    async *entries() {{
+      for (const [k, d] of dirs.entries()) yield [k, d];
+      for (const [k] of files.entries()) yield [k, await self.getFileHandle(k)];
+    }},
+  }};
+  return self;
+}}
+
+const root = makeOpfsDir("root");
+// Seed a legacy .bundles/cache__damage-host.bin and .mtimes.json entry + a normal shared file.
+const bdir = await root.getDirectoryHandle(".bundles", {{ create: true }});
+const bundleBytes = encodeOpfsBundle([
+  {{ rel: "host_205.z", mtimeMs: 1700000001000, bytes: new Uint8Array([1, 2, 3, 4]) }},
+]);
+const bfh = await bdir.getFileHandle("cache__damage-host.bin", {{ create: true }});
+const bsync = await bfh.createSyncAccessHandle();
+bsync.write(bundleBytes);
+bsync.close();
+
+const cdir = await root.getDirectoryHandle("cache", {{ create: true }});
+const sfh = await cdir.getFileHandle("host-survey.json", {{ create: true }});
+const ssync = await sfh.createSyncAccessHandle();
+ssync.write(new TextEncoder().encode("{{}}"));
+ssync.close();
+
+const bundleKey = opfsBundleRelPath("cache/damage-host");
+const mtimes = {{
+  "cache/host-survey.json": {{ mtimeMs: 1700000000000, size: 2 }},
+  [bundleKey]: {{ mtimeMs: 1700000000000, size: bundleBytes.byteLength }},
+}};
+const mfh = await root.getFileHandle(".mtimes.json", {{ create: true }});
+const msync = await mfh.createSyncAccessHandle();
+msync.write(new TextEncoder().encode(JSON.stringify(mtimes)));
+msync.close();
+
+const fs1 = makeMemfs();
+resetWorkerOpfsState();
+await syncFromOpfs(fs1, root);
+
+// 1. General syncFromOpfs restored host-survey.json, migrated & removed legacy bundle, and did NOT eagerly
+// restore cache/damage-host/host_205.z into MEMFS!
+assert.ok(fs1._files.has("/repo/out/cache/host-survey.json"));
+assert.equal(fs1._files.has("/repo/out/cache/damage-host/host_205.z"), false);
+assert.equal(bdir._files.has("cache__damage-host.bin"), false, "legacy bundle must be deleted");
+const dhDir = await cdir.getDirectoryHandle("damage-host");
+assert.equal(dhDir._files.has("host_205.z"), true, "legacy bundle entry must be migrated to loose file");
+const updatedMtimes = JSON.parse(await (await (await root.getFileHandle(".mtimes.json")).getFile()).text());
+assert.equal(Object.prototype.hasOwnProperty.call(updatedMtimes, bundleKey), false, "legacy mtimes key must be removed");
+
+// 2. Lazy syncDamageHostFromOpfs restores the migrated host_205.z into MEMFS on demand.
+const restored = await syncDamageHostFromOpfs(fs1, root);
+assert.equal(restored, 1);
+assert.deepEqual(Array.from(fs1._files.get("/repo/out/cache/damage-host/host_205.z").bytes), [1, 2, 3, 4]);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
