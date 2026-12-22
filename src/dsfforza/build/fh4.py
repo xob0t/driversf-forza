@@ -16,7 +16,8 @@ from pathlib import Path
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.build import car_package, dsfcar, gentle, jobpool, port_batch, port_car
+from dsfforza.build import car_package, dsfcar, gentle, handling, jobpool, port_batch, port_car
+from dsfforza.convert import fh4_sound
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4 import SIZE, Spec, member, palette, read_car, reader, scene_file
 from dsfforza.formats import fh4_db
@@ -27,12 +28,29 @@ from dsfforza.game import gui_assets as gui
 SPOOL = 1  # single new model in the standalone merged archive
 
 
-def run(cars, out, spec):
+def powertrain(database, spec):
+    """Only a full FH4 export can supply engine, drive and motor records."""
+    if database is None:
+        return None
+    with fh4_db.connect(database) as db:
+        row = fh4_db.car_row(db, spec.media, spec.ordinal)
+        if not fh4_db.has_powertrain(db):
+            return None
+        year, front, rear, _ = fh4_db.dimensions(db, row)
+        if (spec.year, tuple(spec.tyre), tuple(spec.rear_tyre or spec.tyre)) != (year, front, rear):
+            raise ValueError(
+                f"{spec.media}: year or wheel sizes disagree with the FH4 database. Refresh with fh4 stock"
+            )
+        return handling._read_car(db, row, database)
+
+
+def run(cars, out, spec, database=None, *, previews=True):
     out.mkdir(parents=True, exist_ok=False)
     work = out / "work"
     work.mkdir()
     folder = out / spec.media
     folder.mkdir()
+    physics = powertrain(database, spec)
     car, dims, sheets, tracks = read_car(cars, folder, spec)
     colours, dials = car.scene.colours, car.scene.gauges
     print(dims, colours)
@@ -48,24 +66,44 @@ def run(cars, out, spec):
             "--car",
             spec.media,
             "--vehicle-buffer",
-            "--no-handling",
-            "--no-forza-sound",
+            *([] if physics else ["--no-handling", "--no-forza-sound"]),
             "--damage",
             "hull",
             "--glass-links",
         ]
     )
+    if physics:
+        args.handling = "fh4"
+        args.forza_sound_dir = out / "sound" if previews else None
     chunk = work / (spec.media + ".chnk")
     with dsf.open("rb") as stream:
         root = read_chunk(stream, 0)
         entries = root.entries
         limits = port_car.build_limits(stream, entries, args)
+        plan, reason = (
+            fh4_sound.plan(stream, entries, dsf, cars, database, spec.media, physics.redline)
+            if physics
+            else (None, None)
+        )
         with fm.scene_atlas(folder, SIZE, SIZE, sheets.raw):
             clones, report = port_car.build_car(
-                stream, entries, spec.host, SPOOL, car, dims, args, *limits, print, game="FH4"
+                stream,
+                entries,
+                spec.host,
+                SPOOL,
+                car,
+                dims,
+                args,
+                *limits,
+                print,
+                gamedb=database if physics else None,
+                forza_sound=plan,
+                forza_sound_report=reason,
+                game="FH4",
             )
         report["fh4"] = {
             "specification": asdict(spec),
+            "powertrain_db": database.name if physics else None,
             "unresolved_swatches": sorted(sheets.unresolved),
             "dial_sweeps": {k: g.sweep_deg for k, (g, _) in dials.items()},
             "lamp_hinges": {k: p for k, (p, _) in tracks.items()},
@@ -74,9 +112,11 @@ def run(cars, out, spec):
         functions = {x["function"] for x in lamps}
         missing = sorted({"head", "tail", "indicator", "reverse"} - functions)
         report["fh4"]["missing_lamp_functions"] = missing
-        (out / "report.json").write_text(json.dumps(report, indent=2, default=str))
+        (out / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         if missing:
             print("Incomplete FH4 lamp mapping:", ", ".join(missing))
+        if physics and report.get("handling", {}).get("source") != "dsf":
+            raise ValueError(f"{spec.media}: could not apply FH4 handling. See report.json")
         if not lamps or not report.get("cockpit", {}).get("interior"):
             raise ValueError("No mapped lamps or driver interior. See report.json")
         if tracks and len(report["damage"].get("independent_panels", {}).get("groups", ())) != len(tracks):
@@ -108,13 +148,14 @@ def run(cars, out, spec):
                         "model": spec.model,
                         "year": spec.year,
                         "game": "FH4",
+                        "handling": report.get("handling"),
                     }
                 ],
             }
         ),
         encoding="utf-8",
     )
-    return chunk, dsf
+    return chunk, dsf, report.get("handling", {}).get("bars", {})
 
 
 def template():
@@ -251,7 +292,7 @@ def images(out, backdrop, spec, game_emblem):
     return images
 
 
-def package(chunk, dsf, out, backdrop, spec, game_emblem):
+def package(chunk, dsf, out, backdrop, spec, game_emblem, bars):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf)
     key = dsfcar.key_of("FH4", spec.media)
     manifest = {
@@ -270,6 +311,8 @@ def package(chunk, dsf, out, backdrop, spec, game_emblem):
         },
         "requires": [*dsfcar.PIPELINE_REQUIRES, "hud.multi_emblem", *dsfcar.shader_requirements(raw)],
     }
+    if bars:
+        manifest["garage"] = {k.lower(): v for k, v in bars.items() if k.lower() in dsfcar.GARAGE_KEYS}
     path = out / "packages" / (key + ".dsfcar")
     dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem))
     errors = dsfcar.validate(path)
@@ -492,7 +535,7 @@ def stock(cars, database, rows, out, *, skip_split_tyres=False):
 def _fleet_worker(task):
     import traceback
 
-    cars, out, spec = task
+    cars, out, spec, database = task
     gentle.set_idle()
     folder = out / "work" / spec.media
     with (
@@ -501,17 +544,17 @@ def _fleet_worker(task):
         contextlib.redirect_stderr(log),
     ):
         try:
-            build_package(cars, folder, spec)
+            build_package(cars, folder, spec, database, previews=False)
             (path,) = (folder / "packages").glob("*.dsfcar")
             (folder / "dngvehicles.sp").unlink()
             path.replace(out / "packages" / path.name)
-        except Exception as exc:  # noqa: BLE001 - isolate each input, retain the full traceback
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - port_car reports conversion errors via SystemExit
             traceback.print_exc()
             return spec.media, f"{type(exc).__name__}: {exc}"
     return spec.media, None
 
 
-def fleet(cars, out, specs, jobs):
+def fleet(cars, out, specs, jobs, database=None):
     import multiprocessing
 
     if jobs < 1:
@@ -522,7 +565,7 @@ def fleet(cars, out, specs, jobs):
     # before acquiring another pool slot, including after a failed archive.
     results = {}
     with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=1) as pool:
-        for name, failure in pool.imap_unordered(_fleet_worker, ((cars, out, spec) for spec in specs)):
+        for name, failure in pool.imap_unordered(_fleet_worker, ((cars, out, spec, database) for spec in specs)):
             results[name] = failure
             print(f"{len(results)}/{len(specs)} {name} {'FAILED' if failure else 'OK'}", flush=True)
     (out / "results.json").write_text(json.dumps(results, indent=2, sort_keys=True), encoding="utf-8")
@@ -530,7 +573,7 @@ def fleet(cars, out, specs, jobs):
         raise ValueError(f"{failures} cars failed. See {out / 'results.json'} and the individual logs")
 
 
-def build_package(cars, out, spec):
+def build_package(cars, out, spec, database=None, *, previews=True):
     backdrop, _ = gui.vanilla_backdrop_with_coverage(
         jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
     )
@@ -538,8 +581,8 @@ def build_package(cars, out, spec):
     # worker allowance (1.1 GiB observed on the Lancer Evolution IX).
     with jobpool.acquire("FH4 " + spec.media, 1400 << 20):
         game_emblem = emblem(cars)
-        chunk, dsf = run(cars, out, spec)
-        package(chunk, dsf, out, backdrop, spec, game_emblem)
+        chunk, dsf, bars = run(cars, out, spec, database, previews=previews)
+        package(chunk, dsf, out, backdrop, spec, game_emblem, bars)
 
 
 def parser():
@@ -560,6 +603,7 @@ def parser():
     batch.add_argument("--manifest", type=Path, required=True)
     batch.add_argument("--out", type=Path, required=True, help="Fresh fleet output directory")
     batch.add_argument("--jobs", type=int, default=1)
+    batch.add_argument("--db", type=Path, help="Full FH4 SQLite export for handling and engine audio")
     refresh = commands.add_parser("stock", help="Refresh fleet metadata from a readable FH4 SQLite export")
     refresh.add_argument("--manifest", type=Path, required=True, help="JSON array with media and DSF host per car")
     refresh.add_argument("--db", type=Path, required=True)
@@ -575,7 +619,7 @@ def parser():
         cmd.add_argument("cars", type=Path, help="FH4 media/cars folder")
     build.add_argument("--car", required=True, help="Archive stem, as listed")
     build.add_argument("--out", type=Path, required=True, help="Fresh local output directory")
-    build.add_argument("--host", type=int, required=True, help="Vanilla DSF host for physics and sound")
+    build.add_argument("--host", type=int, required=True, help="Vanilla DSF base vehicle and fallback")
     build.add_argument("--make", help="Required with --tyre. Overrides the localized FH4 name with --db")
     build.add_argument("--model", help="Required with --tyre. Overrides the localized FH4 name with --db")
     build.add_argument("--year", type=int, help="Required with --tyre")
@@ -586,7 +630,9 @@ def parser():
     build.add_argument(
         "--rear-tyre", type=int, nargs=3, metavar=("MM", "ASPECT", "INCHES"), help="Rear size with --tyre"
     )
-    src.add_argument("--db", type=Path, help="Readable SQLite Data_Car table with matching media and ordinal")
+    src.add_argument(
+        "--db", type=Path, help="Full FH4 export enables handling and sound. Partial exports supply metadata only"
+    )
     build.add_argument(
         "--tyre-model", help="Installed tire_<model>.zip suffix, required without a stock database selection"
     )
@@ -623,10 +669,10 @@ def main(argv=None):
             return
         if args.command == "fleet":
             specs = fleet_specs(json.loads(args.manifest.read_text(encoding="utf-8-sig")))
-            fleet(args.cars, args.out, specs, args.jobs)
+            fleet(args.cars, args.out, specs, args.jobs, args.db)
             return
         with jobpool.acquire("FH4 metadata"):
             spec = specification(args)
-        build_package(args.cars, args.out, spec)
+        build_package(args.cars, args.out, spec, args.db)
     except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, struct.error) as exc:
         p.error(str(exc))

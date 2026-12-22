@@ -16,8 +16,8 @@ the scene and matches both that name and the scene ordinal in Data_Car.
 It reads the year and both axle triples, selects the unique IsStock row
 in List_UpgradeTireCompound, and checks that the local tyre ZIP contains
 the left model used by the converter. The make and model come from
-`media/stripped/stringtables/EN.zip`. The DSF host still supplies physics
-and sound. Dial endpoints require independent measurements.
+`media/stripped/stringtables/EN.zip`. A full export also supplies stock data
+for handling and sound. Dial endpoints require independent measurements.
 
 ```powershell
 $cars = Join-Path $env:FH4_GAME_DIR 'media\cars'
@@ -26,7 +26,7 @@ uv run dsff fh4 list $cars
 uv run dsff fh4 build $cars --car MAZ_RX7_97 --db $db --speed-kmh 180 --tach-rpm 9000 --host 278 --out out/rx7-stock
 '[{"media":"MAZ_RX7_97","host":278,"ordinal":424,"speed_kmh":180,"tach_rpm":9000}]' | Set-Content out/selection.json -Encoding utf8
 uv run dsff fh4 stock $cars --db $db --manifest out/selection.json --out out/stock
-uv run dsff fh4 fleet $cars --manifest out/stock/specifications.json --out out/stock-build --jobs 2
+uv run dsff fh4 fleet $cars --db $db --manifest out/stock/specifications.json --out out/stock-build --jobs 2
 ```
 
 The stock selection accepts a JSON array of media and host pairs or an
@@ -43,8 +43,30 @@ lists every omission and the report records its reason.
 The local `stock.json` report includes the short name, reader warnings,
 Data_Car and matching source rows for tyre friction, body, engine or
 motor, torque curve and drivetrain. The report keeps multiple matches
-and omits binary fields. No DSF handling or audio values are derived
-from it.
+and omits binary fields. Build and fleet open the export directly.
+The JSON report is for inspection.
+
+### Handling, lenses and sound
+
+With the full export, both commands apply the existing DSF handling rules
+to [FH4 stock specifications](fh4-handling.md). The DSF host still supplies
+the base vehicle. The package and standalone Lua include garage bars.
+A mismatched year, ordinal or tyre size stops a fleet build. Refresh the
+specifications with `stock` before building. Without `--db` or with
+a metadata-only export, the converter keeps the host handling and audio.
+
+[Engine recordings](fh4-audio.md#dsf-conversion-offline) require the
+installed media/audio directory and vgmstream-cli at
+`out/tools-dl/vgmstream/vgmstream-cli.exe`. DSF plays its own two Wwise
+loop sets. Missing or unusable recordings keep the donor sound. Inspect
+`handling`, `fh4.powertrain_db` and `forza_sound` in each report.json for
+the source and any fallback reason. Standalone conversions also write
+sound previews under `sound/<media>/`. Fleet builds omit the WAV files.
+
+[Lamp lenses](fh4-lenses.md) use the local model and shader parameters,
+independently of the database. A passive lens can cover a working bulb
+without adding any new lamp function. Check `fh4.missing_lamp_functions`
+for missing head, tail, reverse or indicator roles.
 
 ### Reproducing the earlier pilot builds
 

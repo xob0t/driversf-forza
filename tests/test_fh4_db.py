@@ -7,6 +7,7 @@ import struct
 import tempfile
 import unittest
 import zipfile
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -131,6 +132,59 @@ class Stock(unittest.TestCase):
         self.assertIn("manual tyre model", manual.provenance)
         with self.assertRaisesRegex(ValueError, "--make"):
             self.spec("--tyre", "195", "50", "16", "--year", "1997", "--tyre-model", "a")
+
+    def test_powertrain_requires_matching_stock_specification(self):
+        spec = self.spec("--db", str(self.db))
+        self.assertIsNone(fh4.powertrain(None, spec))
+        self.assertIsNone(fh4.powertrain(self.db, spec))
+        with self.assertRaisesRegex(ValueError, "ordinal"):
+            fh4.powertrain(self.db, replace(spec, ordinal=425))
+        with (
+            patch.object(fh4_db, "has_powertrain", return_value=True),
+            patch.object(fh4.handling, "_read_car") as read,
+        ):
+            for stale in (replace(spec, year=2000), replace(spec, rear_tyre=None), replace(spec, tyre=(205, 45, 17))):
+                with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "fh4 stock"):
+                    fh4.powertrain(self.db, stale)
+            read.assert_not_called()
+            self.assertIs(fh4.powertrain(self.db, spec), read.return_value)
+            self.assertEqual(read.call_args.args[1]["Id"], spec.ordinal)
+
+    def test_fleet_database_is_explicit(self):
+        manifest = self.db.with_suffix(".json")
+        manifest.write_text(json.dumps([asdict(self.spec("--db", str(self.db)))]))
+        args = ["fleet", str(self.cars), "--manifest", str(manifest), "--out", str(self.out)]
+        with patch.object(fh4, "fleet") as fleet, patch.object(fh4.gentle, "set_idle"):
+            fh4.main(args)
+            self.assertIsNone(fleet.call_args.args[-1])
+            fh4.main([*args, "--db", str(self.db)])
+            self.assertEqual(fleet.call_args.args[-1], self.db)
+
+    def test_worker_reports_conversion_exit(self):
+        spec = self.spec("--db", str(self.db))
+        self.out.mkdir()
+        with (
+            patch.object(fh4, "build_package", side_effect=SystemExit("no template")) as build,
+            patch.object(fh4.gentle, "set_idle"),
+        ):
+            result = fh4._fleet_worker((self.cars, self.out, spec, self.db))
+            self.assertEqual(result, (spec.media, "SystemExit: no template"))
+            build.assert_called_once_with(self.cars, self.out / "work" / spec.media, spec, self.db, previews=False)
+
+    def test_package_bars(self):
+        spec = self.spec("--db", str(self.db))
+        with (
+            patch.object(fh4.car_package, "make_bytes", return_value=(1, b"")),
+            patch.object(fh4.dsfcar, "shader_requirements", return_value=[]),
+            patch.object(fh4.dsfcar, "write") as write,
+            patch.object(fh4.dsfcar, "validate", return_value=[]),
+            patch.object(fh4, "images"),
+        ):
+            fh4.package(None, None, self.out, None, spec, None, {})
+            self.assertNotIn("garage", write.call_args.args[1])
+            bars = {"Speed": 0.66, "Strength": 0.31, "Drift": 0.70}
+            fh4.package(None, None, self.out, None, spec, None, bars)
+            self.assertEqual(write.call_args.args[1]["garage"], {k.lower(): v for k, v in bars.items()})
 
     def test_refresh(self):
         stale = self.row | {
