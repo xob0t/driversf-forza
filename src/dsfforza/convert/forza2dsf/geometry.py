@@ -121,9 +121,11 @@ def _resolve_sub_s9(sub, k_arr, base_s9: bytes, lamps):
     byte_to_idx: dict[int, int] = {0: 0}
     ids = np.empty(len(k_arr), dtype=np.int32)
     b01, b3 = base_s9[:2], base_s9[3:]
+    sub_map_get = sub_map.get
+    b_get = byte_to_idx.get
     for idx_t, k in enumerate(k_arr.tolist()):
-        b = sub_map.get(k, 0)
-        si = byte_to_idx.get(b)
+        b = sub_map_get(k, 0)
+        si = b_get(b)
         if si is None:
             si = len(s9_table)
             byte_to_idx[b] = si
@@ -138,15 +140,27 @@ def _remap_uniform_sub(flat_i, n_pool: int, rkey, batch_remap: dict, cur_verts: 
     """Assign/lookup vertex indices for a subsection with a single (tag, s9). Returns (out_idx, new_i, first_pos) or None."""
     import numpy as np
 
+    from dsfforza import _accel
+
     remap_arr = batch_remap.get(rkey)
+    max_verts = (0xFFFF - 3) if merge else -1
     if remap_arr is None:
+        fresh = np.full(n_pool, -1, dtype=np.int32)
+        fast = _accel.remap_indices_i32(fresh, flat_i, cur_verts, max_verts)
+        if fast is not None:
+            if fast == -3:
+                return None
+            batch_remap[rkey] = fresh
+            return fast
         new_i, first_pos = _first_seen_unique(flat_i, n_pool)
         if merge and cur_verts + len(new_i) > 0xFFFF - 3:
             return None
-        remap_arr = np.full(n_pool, -1, dtype=np.int32)
-        remap_arr[new_i] = np.arange(cur_verts, cur_verts + len(new_i), dtype=np.int32)
-        batch_remap[rkey] = remap_arr
-        return remap_arr[flat_i], new_i, first_pos
+        fresh[new_i] = np.arange(cur_verts, cur_verts + len(new_i), dtype=np.int32)
+        batch_remap[rkey] = fresh
+        return fresh[flat_i], new_i, first_pos
+    fast = _accel.remap_indices_i32(remap_arr, flat_i, cur_verts, max_verts)
+    if fast is not None:
+        return None if fast == -3 else fast
     missing_pos = np.flatnonzero(remap_arr[flat_i] < 0)
     if len(missing_pos):
         new_i, rel_first = _first_seen_unique(flat_i[missing_pos], n_pool)
@@ -490,24 +504,18 @@ def _get_sub_pool_views(pool, pool_id: int, sub, tri_pairs, *, wheel: bool, whee
             p_pos_arr[used_i], p_nrm_arr[used_i], wheel=wheel, wheel_fit=wheel_fit, place=place
         )
         u_l = used_i.tolist()
-        t_pos_d = dict(
-            zip(u_l, zip(t_pos[:, 0].tolist(), t_pos[:, 1].tolist(), t_pos[:, 2].tolist(), strict=True), strict=True)
-        )
-        t_nrm_d = dict(
-            zip(u_l, zip(t_nrm[:, 0].tolist(), t_nrm[:, 1].tolist(), t_nrm[:, 2].tolist(), strict=True), strict=True)
-        )
-        u0_s = p_uv0_arr[used_i]
-        u1_s = p_uv1_arr[used_i]
-        p_uv0_d = dict(zip(u_l, zip(u0_s[:, 0].tolist(), u0_s[:, 1].tolist(), strict=True), strict=True))
-        p_uv1_d = dict(zip(u_l, zip(u1_s[:, 0].tolist(), u1_s[:, 1].tolist(), strict=True), strict=True))
+        t_pos_d = dict(zip(u_l, t_pos.tolist(), strict=True))
+        t_nrm_d = dict(zip(u_l, t_nrm.tolist(), strict=True))
+        p_uv0_d = dict(zip(u_l, p_uv0_arr[used_i].tolist(), strict=True))
+        p_uv1_d = dict(zip(u_l, p_uv1_arr[used_i].tolist(), strict=True))
         ao_d = dict(zip(u_l, p_ao_arr[used_i].tolist(), strict=True)) if has_ao else None
         sky_d = dict(zip(u_l, sky_pool_arr[used_i].tolist(), strict=True)) if sky_pool_arr is not None else None
         return t_pos_d, t_nrm_d, p_uv0_d, p_uv1_d, ao_d, sky_d
     t_pos, t_nrm = _transform_pool_subset(p_pos_arr, p_nrm_arr, wheel=wheel, wheel_fit=wheel_fit, place=place)
-    t_pos_l = list(zip(t_pos[:, 0].tolist(), t_pos[:, 1].tolist(), t_pos[:, 2].tolist(), strict=True))
-    t_nrm_l = list(zip(t_nrm[:, 0].tolist(), t_nrm[:, 1].tolist(), t_nrm[:, 2].tolist(), strict=True))
-    p_uv0_l = list(zip(p_uv0_arr[:, 0].tolist(), p_uv0_arr[:, 1].tolist(), strict=True))
-    p_uv1_l = list(zip(p_uv1_arr[:, 0].tolist(), p_uv1_arr[:, 1].tolist(), strict=True))
+    t_pos_l = t_pos.tolist()
+    t_nrm_l = t_nrm.tolist()
+    p_uv0_l = p_uv0_arr.tolist()
+    p_uv1_l = p_uv1_arr.tolist()
     ao_l = p_ao_arr.tolist() if has_ao else None
     sky_pool_l = sky_pool_arr.tolist() if sky_pool_arr is not None else None
     res = (t_pos_l, t_nrm_l, p_uv0_l, p_uv1_l, ao_l, sky_pool_l)

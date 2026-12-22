@@ -5572,3 +5572,435 @@ def wheel_turn_bvh_create(bounds: np.ndarray, triangles: np.ndarray) -> WheelTur
         n,
     )
     return WheelTurnBvh(lib, handle, n) if handle else None
+
+
+# --- TRACK 2 ---
+
+_SIGNATURES.update(
+    {
+        "dsff_carbin_decode_pool": (
+            [
+                _C_U8_P,
+                _C_I64,
+                _C_I32,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_U8_P,
+                _C_U8_P,
+                _C_I16_P,
+                _C_DBL_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_carbin_decode_indices": (
+            [_C_U8_P, _C_I64, _C_I32, _C_I32, _C_I32_P],
+            _C_I64,
+        ),
+        "dsff_oodle1_decompress": (
+            [_C_U8_P, _C_I64, _C_I64, _C_I64, _C_I64, _C_U8_P],
+            _C_I32,
+        ),
+        "dsff_damage_normal_deltas": (
+            [
+                _C_U8_P,
+                _C_I64,
+                _C_I32,
+                _C_I32,
+                _C_I32_P,
+                _C_I64,
+                _C_I64_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_I64,
+                _C_I32,
+            ],
+            _C_I32,
+        ),
+        "dsff_pin_weights": (
+            [_C_DBL_P, _C_I64, _C_DBL_P, _C_I64, _C_DBL, _C_DBL_P],
+            _C_I32,
+        ),
+        "dsff_exposed_zone_votes": (
+            [
+                _C_DBL_P,
+                _C_I64,
+                _C_I32,
+                _C_I32_P,
+                _C_I32_P,
+                _C_I32_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_U8_P,
+                _C_DBL_P,
+                _C_I64_P,
+                _C_I64_P,
+                _C_I64_P,
+                _C_DBL_P,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_I32_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_remap_indices_i32": (
+            [_C_I32_P, _C_I64, _C_I32_P, _C_I64, _C_I32, _C_I32, _C_I32_P, _C_I32_P, _C_I32_P],
+            _C_I64,
+        ),
+    }
+)
+
+
+def carbin_decode_pool(
+    raw: bytes | memoryview,
+    count: int,
+    size: int,
+    target_min: tuple[float, float, float],
+    target_max: tuple[float, float, float],
+    offset: tuple[float, float, float],
+) -> (
+    tuple[
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[float, float, float]
+    ]
+    | None
+):
+    """Exact single-pass C++ decoder matching `formats/carbin.py:_decode_pool`."""
+    lib = load()
+    if lib is None or count < 0 or size not in (28, 32):
+        return None
+    raw_arr = np.frombuffer(raw, dtype=np.uint8, count=count * size)
+    extra_len = size - 24
+    pos = np.empty((count, 3), dtype=np.float64)
+    nrm = np.empty((count, 3), dtype=np.float64)
+    uv0 = np.empty((count, 2), dtype=np.float64)
+    uv1 = np.empty((count, 2), dtype=np.float64)
+    ao = np.empty(count, dtype=np.uint8)
+    extra = np.empty((count, extra_len), dtype=np.uint8)
+    quat = np.empty((count, 4), dtype=np.int16)
+    pos_step = np.empty(3, dtype=np.float64)
+    if count == 0:
+        pos_step[:] = 0.0
+        return pos, nrm, uv0, uv1, ao, extra, quat, (0.0, 0.0, 0.0)
+    tmin = np.asarray(target_min, dtype=np.float64)
+    tmax = np.asarray(target_max, dtype=np.float64)
+    off = np.asarray(offset, dtype=np.float64)
+    rc = lib.dsff_carbin_decode_pool(
+        raw_arr.ctypes.data_as(_C_U8_P),
+        count,
+        size,
+        tmin.ctypes.data_as(_C_DBL_P),
+        tmax.ctypes.data_as(_C_DBL_P),
+        off.ctypes.data_as(_C_DBL_P),
+        pos.ctypes.data_as(_C_DBL_P),
+        nrm.ctypes.data_as(_C_DBL_P),
+        uv0.ctypes.data_as(_C_DBL_P),
+        uv1.ctypes.data_as(_C_DBL_P),
+        ao.ctypes.data_as(_C_U8_P),
+        extra.ctypes.data_as(_C_U8_P),
+        quat.ctypes.data_as(_C_I16_P),
+        pos_step.ctypes.data_as(_C_DBL_P),
+    )
+    if rc != 0:
+        return None
+    return pos, nrm, uv0, uv1, ao, extra, quat, (float(pos_step[0]), float(pos_step[1]), float(pos_step[2]))
+
+
+def carbin_decode_indices(
+    raw: bytes | memoryview,
+    count: int,
+    elem_size: int,
+    index_type: int,
+) -> np.ndarray | None:
+    """Exact C++ raw big-endian index buffer -> (T, 3) int32 triangles."""
+    lib = load()
+    if lib is None or count < 0 or elem_size not in (2, 4) or index_type not in (4, 6):
+        return None
+    if count < 3:
+        return np.empty((0, 3), dtype=np.int32)
+    max_tris = (count // 3) if index_type == 4 else (count - 2)
+    raw_arr = np.frombuffer(raw, dtype=np.uint8, count=count * elem_size)
+    out = np.empty((max_tris, 3), dtype=np.int32)
+    n_tris = int(
+        lib.dsff_carbin_decode_indices(
+            raw_arr.ctypes.data_as(_C_U8_P),
+            count,
+            elem_size,
+            index_type,
+            out.ctypes.data_as(_C_I32_P),
+        )
+    )
+    if n_tris < 0:
+        return None
+    return out if n_tris == max_tris else out[:n_tris]
+
+
+def oodle1_decompress(data: bytes | memoryview, stop16: int, stop8: int, size: int) -> bytes | None:
+    """Exact C++ Oodle1 decompression matching `formats/oodle1.py:decompress`."""
+    lib = load()
+    if lib is None:
+        return None
+    if len(data) <= 36 or not (0 <= stop16 <= stop8 <= size):
+        raise ValueError("invalid Oodle1 header")
+    src = np.frombuffer(data, dtype=np.uint8)
+    out = np.empty(size, dtype=np.uint8)
+    rc = int(
+        lib.dsff_oodle1_decompress(
+            src.ctypes.data_as(_C_U8_P),
+            int(src.size),
+            int(stop16),
+            int(stop8),
+            int(size),
+            out.ctypes.data_as(_C_U8_P) if size > 0 else ctypes.cast(0, _C_U8_P),
+        )
+    )
+    if rc == 0:
+        return out.tobytes()
+    if rc == -3:
+        raise ValueError("truncated Oodle1 stream")
+    if rc == -2:
+        raise ValueError("invalid Oodle1 stream")
+    return None
+
+
+def gr2_bind_rig(
+    parents: np.ndarray,
+    is_const: np.ndarray,
+    const_mats: np.ndarray,
+    knot_offs: np.ndarray,
+    ctrl_offs: np.ndarray,
+    knots: np.ndarray,
+    controls: np.ndarray,
+    basis: np.ndarray,
+    basis_inv: np.ndarray,
+    mesh_bone_idx: np.ndarray,
+    inverse_world: np.ndarray,
+) -> tuple | None:
+    """Pre-bind ctypes pointers for repeated `dsff_gr2_deltas` calls on a packed rig."""
+    lib = load()
+    if lib is None:
+        return None
+    return (
+        lib,
+        lib.dsff_gr2_deltas,
+        int(parents.shape[0]),
+        int(mesh_bone_idx.shape[0]),
+        parents.ctypes.data_as(_C_I32_P),
+        is_const.ctypes.data_as(_C_U8_P),
+        const_mats.ctypes.data_as(_C_DBL_P),
+        knot_offs.ctypes.data_as(_C_I32_P),
+        ctrl_offs.ctypes.data_as(_C_I32_P),
+        knots.ctypes.data_as(_C_DBL_P) if knots.size else ctypes.cast(0, _C_DBL_P),
+        controls.ctypes.data_as(_C_DBL_P) if controls.size else ctypes.cast(0, _C_DBL_P),
+        basis.ctypes.data_as(_C_DBL_P),
+        basis_inv.ctypes.data_as(_C_DBL_P),
+        mesh_bone_idx.ctypes.data_as(_C_I32_P),
+        inverse_world.ctypes.data_as(_C_DBL_P),
+        (
+            parents,
+            is_const,
+            const_mats,
+            knot_offs,
+            ctrl_offs,
+            knots,
+            controls,
+            basis,
+            basis_inv,
+            mesh_bone_idx,
+            inverse_world,
+        ),
+    )
+
+
+def gr2_deltas_bound(bound: tuple, time: float) -> np.ndarray | None:
+    """Fast `dsff_gr2_deltas` call using pre-bound rig pointers (1 ctypes cast per call)."""
+    lib = load()
+    if lib is None or lib is not bound[0]:
+        return None
+    n_mesh = bound[3]
+    out = np.empty((n_mesh, 4, 4), dtype=np.float64)
+    if n_mesh == 0:
+        return out
+    rc = bound[1](
+        bound[2],
+        bound[4],
+        bound[5],
+        bound[6],
+        bound[7],
+        bound[8],
+        bound[9],
+        bound[10],
+        bound[11],
+        bound[12],
+        n_mesh,
+        bound[13],
+        bound[14],
+        float(time),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out if rc == 0 else None
+
+
+def damage_normal_deltas(
+    buf: bytearray,
+    stride: int,
+    o5: int,
+    tri_loc: np.ndarray,
+    v_arr: np.ndarray,
+    pos_arr: np.ndarray,
+    dmg_arr: np.ndarray,
+    *,
+    same_pos: bool,
+) -> bool:
+    """Exact C++ replacement for `convert/damage/plan.py:_write_normal_deltas`."""
+    lib = load()
+    if lib is None:
+        return False
+    nv = int(len(v_arr))
+    if nv == 0:
+        return True
+    u8 = np.frombuffer(buf, dtype=np.uint8)
+    tl_c = np.ascontiguousarray(tri_loc, dtype=np.int32).reshape(-1, 3)
+    va_c = np.ascontiguousarray(v_arr, dtype=np.int64)
+    pos_c = np.ascontiguousarray(pos_arr, dtype=np.float64).reshape(nv, 3)
+    dmg_c = pos_c if same_pos else np.ascontiguousarray(dmg_arr, dtype=np.float64).reshape(nv, 3)
+    rc = int(
+        lib.dsff_damage_normal_deltas(
+            u8.ctypes.data_as(_C_U8_P),
+            int(u8.size),
+            int(stride),
+            int(o5),
+            tl_c.ctypes.data_as(_C_I32_P) if len(tl_c) else ctypes.cast(0, _C_I32_P),
+            int(len(tl_c)),
+            va_c.ctypes.data_as(_C_I64_P),
+            pos_c.ctypes.data_as(_C_DBL_P),
+            dmg_c.ctypes.data_as(_C_DBL_P),
+            nv,
+            1 if same_pos else 0,
+        )
+    )
+    return rc == 0
+
+
+def pin_weights(pts: np.ndarray, queries: np.ndarray, seam_reach: float) -> np.ndarray | None:
+    """Exact C++ spatial-grid + SSE2 replacement for `DamagePlan._pin_weights_batch`."""
+    lib = load()
+    if lib is None:
+        return None
+    n_q = int(len(queries))
+    out = np.empty(n_q, dtype=np.float64)
+    if n_q == 0:
+        return out
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
+    q_c = np.ascontiguousarray(queries, dtype=np.float64).reshape(n_q, 3)
+    rc = int(
+        lib.dsff_pin_weights(
+            pts_c.ctypes.data_as(_C_DBL_P) if len(pts_c) else ctypes.cast(0, _C_DBL_P),
+            int(len(pts_c)),
+            q_c.ctypes.data_as(_C_DBL_P),
+            n_q,
+            float(seam_reach),
+            out.ctypes.data_as(_C_DBL_P),
+        )
+    )
+    return out if rc == 0 else None
+
+
+def exposed_zone_votes(
+    tris: np.ndarray,
+    z_axis: np.ndarray,
+    z_across0: np.ndarray,
+    z_across1: np.ndarray,
+    z_sign: np.ndarray,
+    z_clearance: np.ndarray,
+    z_has_reach: np.ndarray,
+    z_reach: np.ndarray,
+    z_off: np.ndarray,
+    z_len: np.ndarray,
+    cell_codes: np.ndarray,
+    cell_d0: np.ndarray,
+    bay_cell: float,
+    zone_step: float,
+    zone_share: float,
+) -> np.ndarray | None:
+    """Exact C++ replacement for `convert/damage/exposed.py:zone_votes`."""
+    lib = load()
+    if lib is None:
+        return None
+    tris_c = np.ascontiguousarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+    n_tris = int(len(tris_c))
+    out = np.empty(n_tris, dtype=np.int32)
+    if n_tris == 0:
+        return out
+    n_zones = int(len(z_axis))
+    rc = int(
+        lib.dsff_exposed_zone_votes(
+            tris_c.ctypes.data_as(_C_DBL_P),
+            n_tris,
+            n_zones,
+            z_axis.ctypes.data_as(_C_I32_P) if n_zones else ctypes.cast(0, _C_I32_P),
+            z_across0.ctypes.data_as(_C_I32_P) if n_zones else ctypes.cast(0, _C_I32_P),
+            z_across1.ctypes.data_as(_C_I32_P) if n_zones else ctypes.cast(0, _C_I32_P),
+            z_sign.ctypes.data_as(_C_DBL_P) if n_zones else ctypes.cast(0, _C_DBL_P),
+            z_clearance.ctypes.data_as(_C_DBL_P) if n_zones else ctypes.cast(0, _C_DBL_P),
+            z_has_reach.ctypes.data_as(_C_U8_P) if n_zones else ctypes.cast(0, _C_U8_P),
+            z_reach.ctypes.data_as(_C_DBL_P) if n_zones else ctypes.cast(0, _C_DBL_P),
+            z_off.ctypes.data_as(_C_I64_P) if n_zones else ctypes.cast(0, _C_I64_P),
+            z_len.ctypes.data_as(_C_I64_P) if n_zones else ctypes.cast(0, _C_I64_P),
+            cell_codes.ctypes.data_as(_C_I64_P) if len(cell_codes) else ctypes.cast(0, _C_I64_P),
+            cell_d0.ctypes.data_as(_C_DBL_P) if len(cell_d0) else ctypes.cast(0, _C_DBL_P),
+            float(bay_cell),
+            float(zone_step),
+            float(zone_share),
+            out.ctypes.data_as(_C_I32_P),
+        )
+    )
+    return out if rc == 0 else None
+
+
+def remap_indices_i32(
+    remap: np.ndarray,
+    flat_i: np.ndarray,
+    cur_verts: int,
+    max_verts: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | int | None:
+    """Single-pass C++ first-occurrence vertex remapping. Returns (out_idx, new_i, first_pos),
+    -3 on merge overflow, or None when accel is unavailable."""
+    lib = load()
+    if lib is None:
+        return None
+    flat_c = (
+        flat_i
+        if (flat_i.dtype == np.int32 and flat_i.flags.c_contiguous)
+        else np.ascontiguousarray(flat_i, dtype=np.int32)
+    )
+    n_flat = int(len(flat_c))
+    out_idx = np.empty(n_flat, dtype=np.int32)
+    if n_flat == 0:
+        empty = np.empty(0, dtype=np.int32)
+        return out_idx, empty, empty
+    max_new = min(n_flat, int(len(remap)))
+    out_new = np.empty(max_new, dtype=np.int32)
+    out_first = np.empty(max_new, dtype=np.int32)
+    n_new = int(
+        lib.dsff_remap_indices_i32(
+            remap.ctypes.data_as(_C_I32_P),
+            int(len(remap)),
+            flat_c.ctypes.data_as(_C_I32_P),
+            n_flat,
+            int(cur_verts),
+            int(max_verts),
+            out_idx.ctypes.data_as(_C_I32_P),
+            out_new.ctypes.data_as(_C_I32_P),
+            out_first.ctypes.data_as(_C_I32_P),
+        )
+    )
+    if n_new == -3:
+        return -3
+    if n_new < 0:
+        return None
+    return out_idx, out_new[:n_new], out_first[:n_new]

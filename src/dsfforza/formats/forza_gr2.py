@@ -253,11 +253,20 @@ class Model:
         if _accel.load() is not None:
             cached = self._rig_cache
             if cached is not None and cached[0] is tracks:
-                rig = cached[1]
+                rig, bound = cached[1], cached[2]
             else:
                 rig = self._pack_rig(tracks)
-                self._rig_cache = (tracks, rig)
-            out = _accel.gr2_deltas(*rig[1:], time)
+                bound = _accel.gr2_bind_rig(*rig[1:])
+                self._rig_cache = (tracks, rig, bound)
+            if bound is not None:
+                out = _accel.gr2_deltas_bound(bound, time)
+                if out is None:
+                    bound = _accel.gr2_bind_rig(*rig[1:])
+                    self._rig_cache = (tracks, rig, bound)
+                    if bound is not None:
+                        out = _accel.gr2_deltas_bound(bound, time)
+            else:
+                out = _accel.gr2_deltas(*rig[1:], time)
             if out is not None:
                 return {name: out[i] for i, name in enumerate(rig[0])}
 

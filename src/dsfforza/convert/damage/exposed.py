@@ -461,13 +461,78 @@ def _zones_at(maps: dict, lod: int, pts: np.ndarray, zones=EXPOSED_ZONES) -> np.
     return zone
 
 
-def zone_votes(maps: dict, lod: int, tris, zones=EXPOSED_ZONES) -> list:
+def _pack_zone_tables(maps: dict, lod: int, zones) -> tuple:
+    """Pack `maps` for `(lod, zones)` into flat sorted arrays for `dsff_exposed_zone_votes`."""
+    n_z = len(zones)
+    z_axis = np.empty(n_z, dtype=np.int32)
+    z_a0 = np.empty(n_z, dtype=np.int32)
+    z_a1 = np.empty(n_z, dtype=np.int32)
+    z_sign = np.empty(n_z, dtype=np.float64)
+    z_clear = np.empty(n_z, dtype=np.float64)
+    z_has_r = np.zeros(n_z, dtype=np.uint8)
+    z_reach = np.zeros(n_z, dtype=np.float64)
+    z_off = np.empty(n_z, dtype=np.int64)
+    z_len = np.empty(n_z, dtype=np.int64)
+    code_parts: list[np.ndarray] = []
+    d0_parts: list[np.ndarray] = []
+    off = 0
+    for z, (kind, _, axis, sign, which, reach) in enumerate(zones):
+        across = [a for a in range(3) if a != axis]
+        z_axis[z] = axis
+        z_a0[z] = across[0]
+        z_a1[z] = across[1]
+        z_sign[z] = float(sign)
+        z_clear[z] = float(BAY_CLEARANCE if which == "inner" else BUMPER_CLEARANCE)
+        if reach is not None:
+            z_has_r[z] = 1
+            z_reach[z] = float(reach)
+        cells = maps.get((lod, kind))
+        z_off[z] = off
+        if cells:
+            keys = np.array(list(cells), dtype=np.int64).reshape(-1, 2)
+            code = _cell_codes(keys[:, 0], keys[:, 1])
+            order = np.argsort(code)
+            c_s = np.ascontiguousarray(code[order], dtype=np.int64)
+            d_s = np.ascontiguousarray(np.array(list(cells.values()), dtype=np.float64)[order], dtype=np.float64)
+            code_parts.append(c_s)
+            d0_parts.append(d_s)
+            z_len[z] = len(c_s)
+            off += len(c_s)
+        else:
+            z_len[z] = 0
+    codes_all = np.concatenate(code_parts) if code_parts else np.empty(0, dtype=np.int64)
+    d0_all = np.concatenate(d0_parts) if d0_parts else np.empty(0, dtype=np.float64)
+    return z_axis, z_a0, z_a1, z_sign, z_clear, z_has_r, z_reach, z_off, z_len, codes_all, d0_all
+
+
+def zone_votes(maps: dict, lod: int, tris, zones=EXPOSED_ZONES, *, _packed: dict | None = None) -> list:
     """zone_vote for many triangles at once, with the same result for each: the
     samples at once (_vote_samples), each one's zone as zone_of finds it
     (_zones_at), and per triangle the zone with the most samples, the one met
     first among equals (Counter.most_common keeps insertion order)."""
     if len(tris) == 0:
         return []
+    from dsfforza import _accel
+
+    if _accel.load() is not None and len(zones) <= 32:
+        tris_arr = np.asarray(tris, dtype=np.float64).reshape(-1, 3, 3)
+        if not np.isfinite(tris_arr).all():
+            raise ValueError("zone_votes: a triangle point is not finite")
+        if _packed is not None:
+            tbl = _packed.get(lod)
+            if tbl is None:
+                tbl = _pack_zone_tables(maps, lod, zones)
+                _packed[lod] = tbl
+        else:
+            tbl = _pack_zone_tables(maps, lod, zones)
+        fast = _accel.exposed_zone_votes(tris_arr, *tbl, BAY_CELL, ZONE_STEP, ZONE_SHARE)
+        if fast is not None:
+            names = [z[0] for z in zones]
+            out_f: list = [None if z < 0 else names[z] for z in fast.tolist()]
+            if (fast == -2).any():
+                for t in np.flatnonzero(fast == -2).tolist():
+                    out_f[t] = zone_vote(maps, lod, tris[t], zones)
+            return out_f
     pts, total = _vote_samples(tris)
     zone = _zones_at(maps, lod, pts, zones)
     owner = np.repeat(np.arange(len(tris)), total)
@@ -513,6 +578,7 @@ def split_exposed(
     lod_set = set(active_lods)
     zones = exposed_zones(engine)
     maps = zone_maps(body, place, active_lods, zones)
+    zone_packed: dict[int, tuple] = {}
     report = Counter()
     tagged = {}  # (section index, subsection index) -> (triangles, [tag per triangle])
     dy, dz = place.dy, place.dz
@@ -579,7 +645,7 @@ def split_exposed(
                 vi = np.flatnonzero(valid_n)
                 if len(vi):
                     v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1)
-                    votes = zone_votes(maps, sub.lod, v_tris, zones)
+                    votes = zone_votes(maps, sub.lod, v_tris, zones, _packed=zone_packed)
                     for ti, kind in zip(vi.tolist(), votes, strict=True):
                         if kind == "bay" and sub.material.lower() in native_bay:
                             # The original engine artwork owns UV0, including behind glass.

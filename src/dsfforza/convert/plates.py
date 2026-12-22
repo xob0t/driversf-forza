@@ -186,6 +186,16 @@ class HostPlates:
     body_y: tuple[float, float]  # host part-0 vertex y range (body box)
 
 
+def _vb_col_view(vb, element, n_comp: int) -> np.ndarray:
+    from dsfforza.formats import vehicle_mesh as vm
+
+    vm._init_np_types()
+    dt = vm._NP_TYPES[element.type]
+    return np.ndarray(
+        (vb.count, n_comp), dtype=dt, buffer=vb.data, offset=element.offset, strides=(vb.stride, dt.itemsize)
+    )
+
+
 def host_plates(stream, vehc) -> HostPlates:
     """Plates of a vanilla vehicle's full entry (MODL part 0, mask 4): triangles on
     a shared-atlas material whose UV0 centroid is on the plate."""
@@ -195,28 +205,49 @@ def host_plates(stream, vehc) -> HostPlates:
     mesh = load_mesh(stream, vehc)
     u0, v0, u1, v1 = PLATE_UV
     ends: dict[str, list] = {}
-    ys = []
+    y_min = math.inf
+    y_max = -math.inf
     for lod in mesh.parts[0].lods if mesh.parts else []:
         if lod.mask != 4:
             continue
         for n in lod.submodels:
             sub = mesh.submodels[n]
-            for vb, tri in vm.triangles(mesh, sub):
-                pts = [vm.position(vb, i) for i in tri]
-                ys += [p[1] for p in pts]
-                if sub.material not in SHARED_ATLAS_MATERIALS:
-                    continue
-                e8 = vb.element(8)
-                uvs = [vb.read(e8, i)[:2] for i in tri]
-                cu, cv = sum(u for u, _ in uvs) / 3, sum(v for _, v in uvs) / 3
-                # Exact plate face rect in shared atlas 00122b73d1fa1227 (texels 505..613 x 454..510);
-                # a margin outside u0 bleeds into the dark seam at x=500 (vanilla 189 front fenders).
-                if not (u0 <= cu <= u1 and v0 <= cv <= v1):
-                    continue
-                e9 = vb.element(9)
-                s9 = tuple(vb.read(e9, tri[0])[:2]) if e9 is not None else (0, 0)
-                c = [sum(p[a] for p in pts) / 3 for a in range(3)]
-                ends.setdefault("front" if c[2] > 0 else "rear", []).append((pts, s9))
+            n_tris = sub.index_count // 3
+            if not n_tris:
+                continue
+            vb = mesh.vertex_buffers[sub.vertex_buffer]
+            ib = mesh.index_buffers[sub.index_buffer]
+            tri_idx = (
+                np.frombuffer(ib, dtype="<u2", count=n_tris * 3, offset=sub.first_index * 2)
+                .astype(np.int64)
+                .reshape(n_tris, 3)
+                + sub.base_vertex
+            )
+            pos_v = _vb_col_view(vb, vb.elements[0], 3)
+            used_y = pos_v[tri_idx, 1]
+            y_lo = float(used_y.min()) * vm.POSITION_SCALE
+            y_hi = float(used_y.max()) * vm.POSITION_SCALE
+            y_min = min(y_min, y_lo)
+            y_max = max(y_max, y_hi)
+            if sub.material not in SHARED_ATLAS_MATERIALS:
+                continue
+            e8 = vb.element(8)
+            uv_f = _vb_col_view(vb, e8, 2).astype(np.float64)
+            t_uv = uv_f[tri_idx]
+            cu = (t_uv[:, 0, 0] + t_uv[:, 1, 0] + t_uv[:, 2, 0]) / 3.0
+            cv = (t_uv[:, 0, 1] + t_uv[:, 1, 1] + t_uv[:, 2, 1]) / 3.0
+            # Exact plate face rect in shared atlas 00122b73d1fa1227 (texels 505..613 x 454..510);
+            # a margin outside u0 bleeds into the dark seam at x=500 (vanilla 189 front fenders).
+            hits = np.flatnonzero((cu >= u0) & (cu <= u1) & (cv >= v0) & (cv <= v1))
+            if not len(hits):
+                continue
+            e9 = vb.element(9)
+            for ti in hits.tolist():
+                a, b, c_i = int(tri_idx[ti, 0]), int(tri_idx[ti, 1]), int(tri_idx[ti, 2])
+                pts = [vm.position(vb, a), vm.position(vb, b), vm.position(vb, c_i)]
+                s9 = tuple(vb.read(e9, a)[:2]) if e9 is not None else (0, 0)
+                cz = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0
+                ends.setdefault("front" if cz > 0 else "rear", []).append((pts, s9))
     plates = {}
     for end, tris in ends.items():
         pts = [p for t, _ in tris for p in t]
@@ -234,7 +265,7 @@ def host_plates(stream, vehc) -> HostPlates:
         plates[end] = HostPlate(
             end, tuple((lo[a] + hi[a]) / 2 for a in range(3)), (hi[0] - lo[0], hi[1] - lo[1]), pair, len(tris), tilt
         )
-    return HostPlates(plates, (min(ys), max(ys)) if ys else (0.0, 1.0))
+    return HostPlates(plates, (y_min, y_max) if math.isfinite(y_min) else (0.0, 1.0))
 
 
 # --- depth maps of the Forza body ---------------------------------------------------------
@@ -1249,6 +1280,7 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
     height, width = dm.depth.shape
     wcols, wrows = int(round(base[0] / PX)), int(round(base[1] / PX))
     centre_col = dm.col(0.0)
+    all_surf = ((dm.cls == 1) | (dm.cls == 2)) & np.isfinite(dm.depth)
     cands = []
     for top in range(height - wrows):
         cy = float(dm.y_of(top + (wrows - 1) / 2))
@@ -1263,7 +1295,7 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
             if c0 < 3 or c0 + wcols + 3 > width or top < 3 or top + wrows + 3 > height:
                 continue
             rows, cols = slice(top, top + wrows), slice(c0, c0 + wcols)
-            surf = np.isin(dm.cls[rows, cols], SURFACE_CLASSES) & np.isfinite(dm.depth[rows, cols])
+            surf = all_surf[rows, cols]
             if surf.mean() < 0.97:
                 continue
             fit = fit_plane(dm, rows, cols, surf)

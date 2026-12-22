@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import sys
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,58 @@ HOST_CACHE_VERSION = 1  # raise when what host_setup makes changes through code 
 HOST_CACHE_TAGS = {"VXHD", "VDCL", "VXDT", "IXHD", "IXDT"}  # the buffer chunks load_mesh reads
 HOST_CACHE_HEADERS = {"VXHD", "IXHD"}  # of them, the ones holding UIDs
 _HOST_CODE: dict = {}  # "digest": _host_code()
+_MEM_CACHE: OrderedDict[tuple[str, bytes, str], tuple] = OrderedDict()
+_MEM_CACHE_MAX = 16
+
+
+def clear_cache() -> None:
+    """Clear the in-process host-field LRU cache (and close any cached native handles)."""
+    for stored in _MEM_CACHE.values():
+        for field in stored[:2]:
+            if field is None:
+                continue
+            sig_cache = field.__dict__.get("_vote_accel_sig")
+            if sig_cache:
+                for entry in sig_cache.values():
+                    if entry[2] is not None:
+                        entry[2].close()
+                sig_cache.clear()
+    _MEM_CACHE.clear()
+
+
+def _clone_field_shell(base, uv1, local):
+    """Shallow copy of an immutable canonical HostField sharing read-only geometry,
+    precomputed arrays, and live native Grid/Votes handles, with per-car `uv1` and `local`."""
+    out = dataclasses.replace(base, uv1=uv1, local=local)
+    base_d = base.__dict__
+    out_d = out.__dict__
+    for shared_attr in (
+        "_tri_arrays",
+        "_tri_meta",
+        "_disp_arr",
+        "_vote_accel_sig",
+        "_tri_index_cache",
+        "_tri_index_sig",
+        "_pair_box_cache",
+        "_border_motion_cache",
+    ):
+        val = base_d.get(shared_attr)
+        if val is not None:
+            out_d[shared_attr] = val
+    # Ensure shared handle/index maps exist on both canonical base and shell so handles
+    # created by the first car are reused by subsequent cars on the same host.
+    for dict_attr in (
+        "_vote_accel_sig",
+        "_tri_index_cache",
+        "_tri_index_sig",
+        "_pair_box_cache",
+        "_border_motion_cache",
+    ):
+        if dict_attr not in base_d:
+            shared_map: dict = {}
+            base_d[dict_attr] = shared_map
+            out_d[dict_attr] = shared_map
+    return out
 
 
 def _host_cache_dir() -> Path | None:
@@ -145,11 +198,14 @@ def host_key(stream, entries) -> tuple[str, list]:
 
 def _swap_uv1(u: Uv1Field | None, swap) -> Uv1Field | None:
     """A copy of `u` with swap() applied to its material UIDs (triangles and group keys,
-    in the same order); the rest (grids, charts) shared."""
+    in the same order); the rest (grids, charts, precomputed geometry arrays) shared."""
     if u is None:
         return None
+    if u.tris and "_arrays" not in u.__dict__:
+        u._ensure_arrays()
     out = object.__new__(Uv1Field)
     out.__dict__.update(u.__dict__)
+    out._group_cache = {}
     mat_map: dict = {}
     changed = False
     for k in u.groups:
@@ -213,12 +269,22 @@ def host_setup(stream, full, exterior, interior, cache: Path | bool | None = Tru
     if cache is None:
         return _host_compute(stream, full, exterior, interior)
     key, uids = host_key(stream, (full, exterior, interior))
-    folder = cache / _host_code().hex()[:12]  # one per code version (_prune_host_cache)
-    path = folder / f"{key}.z"
-    try:
-        stored = pickle.loads(zlib.decompress(path.read_bytes()))
-    except (OSError, EOFError, zlib.error, pickle.UnpicklingError):  # none yet, or unreadable: made again below
-        stored = None
+    code_digest = _host_code()
+    mem_key = (str(cache), code_digest, key)
+    stored = _MEM_CACHE.get(mem_key)
+    if stored is not None:
+        _MEM_CACHE.move_to_end(mem_key)
+    else:
+        folder = cache / code_digest.hex()[:12]  # one per code version (_prune_host_cache)
+        path = folder / f"{key}.z"
+        try:
+            stored = pickle.loads(zlib.decompress(path.read_bytes()))
+        except (OSError, EOFError, zlib.error, pickle.UnpicklingError):  # none yet, or unreadable: made again below
+            stored = None
+        if stored is not None:
+            _MEM_CACHE[mem_key] = stored
+            while len(_MEM_CACHE) > _MEM_CACHE_MAX:
+                _MEM_CACHE.popitem(last=False)
     if stored is not None:
 
         def back(m):
@@ -227,8 +293,7 @@ def host_setup(stream, full, exterior, interior, cache: Path | bool | None = Tru
         fields = []
         for f, vehc in ((stored[0], full), (stored[1], exterior)):
             if f is not None:
-                f.uv1 = _swap_uv1(f.uv1, back)
-                f.local = local_materials(stream, vehc)
+                f = _clone_field_shell(f, _swap_uv1(f.uv1, back), local_materials(stream, vehc))
             fields.append(f)
         return fields[0], fields[1] if fields[1] is not None else fields[0], _swap_uv1(stored[2], back)
     full_field, ext_field, int_uv1 = _host_compute(stream, full, exterior, interior)
@@ -244,7 +309,12 @@ def host_setup(stream, full, exterior, interior, cache: Path | bool | None = Tru
         else None,
         _swap_uv1(int_uv1, out),
     )
+    _MEM_CACHE[mem_key] = stored
+    while len(_MEM_CACHE) > _MEM_CACHE_MAX:
+        _MEM_CACHE.popitem(last=False)
     try:
+        folder = cache / code_digest.hex()[:12]
+        path = folder / f"{key}.z"
         if not folder.is_dir():
             folder.mkdir(parents=True, exist_ok=True)
             _prune_host_cache(cache, folder)

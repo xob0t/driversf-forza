@@ -160,6 +160,11 @@ def decompress(data: bytes, stop16: int, stop8: int, size: int) -> bytes:
     """Expand a GR2 section with its 32-, 16- and 8-bit region boundaries."""
     if len(data) <= 36 or not 0 <= stop16 <= stop8 <= size:
         raise ValueError("invalid Oodle1 header")
+    from dsfforza import _accel
+
+    fast = _accel.oodle1_decompress(data, stop16, stop8, size)
+    if fast is not None:
+        return fast
     decoder = _Decoder(data)
     output = bytearray()
     try:

@@ -234,8 +234,8 @@ PART_MARGIN = 0.05  # m; along z, beyond a part's largest component, that still 
 
 def part_spans(items, parts: set) -> dict:
     """Part -> (z min, z max, side): the length and side (sign of x) of its
-    largest component. items: (tris (sub id, index, centroid), areas,
-    components, labels) per section."""
+    largest component. items: (tris (sub id, index, centroid) or ndarray (N,3),
+    areas, components, labels) per section."""
     best = {}
     for n, (_tris, areas, comps, labels) in enumerate(items):
         size = Counter()
@@ -248,16 +248,32 @@ def part_spans(items, parts: set) -> dict:
     span = {}
     for lab, (_, (n, c)) in best.items():
         tris, _, comps, _ = items[n]
-        pts = [t[2] for t, cc in zip(tris, comps) if cc == c]
-        side = 1.0 if sum(p[0] for p in pts) >= 0 else -1.0
-        span[lab] = (
-            min(p[2] for p in pts),
-            max(p[2] for p in pts),
-            side,
-            min(abs(p[0]) for p in pts),
-            min(p[1] for p in pts),
-            max(p[1] for p in pts),
-        )
+        if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
+            import numpy as np
+
+            cents = tris[2]
+            idxs = [i for i, cc in enumerate(comps) if cc == c]
+            pts_arr = cents[idxs]
+            side = 1.0 if sum(pts_arr[:, 0].tolist()) >= 0 else -1.0
+            span[lab] = (
+                float(pts_arr[:, 2].min()),
+                float(pts_arr[:, 2].max()),
+                side,
+                float(np.abs(pts_arr[:, 0]).min()),
+                float(pts_arr[:, 1].min()),
+                float(pts_arr[:, 1].max()),
+            )
+        else:
+            pts = [t[2] for t, cc in zip(tris, comps) if cc == c]
+            side = 1.0 if sum(p[0] for p in pts) >= 0 else -1.0
+            span[lab] = (
+                min(p[2] for p in pts),
+                max(p[2] for p in pts),
+                side,
+                min(abs(p[0]) for p in pts),
+                min(p[1] for p in pts),
+                max(p[1] for p in pts),
+            )
     return span
 
 
@@ -284,10 +300,23 @@ def in_door_card(c, normal, span) -> bool:
 
 def part_trim(tris, areas, comps, labels, span: dict, fallback) -> list:
     """Components on a part that lie mostly (by area) outside its span go to `fallback`."""
+    if not span:
+        return list(labels)
     inside, total = Counter(), Counter()
-    for t, lab, area, c in zip(tris, labels, areas, comps):
-        if lab in span:
-            total[(lab, c)] += area
-            inside[(lab, c)] += area if within_span(t[2], span[lab]) else 0.0
+    if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
+        cents = tris[2]
+        cx = cents[:, 0].tolist()
+        cz = cents[:, 2].tolist()
+        for x, z, lab, area, c in zip(cx, cz, labels, areas, comps, strict=True):
+            sp = span.get(lab)
+            if sp is not None:
+                total[(lab, c)] += area
+                if sp[0] - PART_MARGIN <= z <= sp[1] + PART_MARGIN and x * sp[2] > 0:
+                    inside[(lab, c)] += area
+    else:
+        for t, lab, area, c in zip(tris, labels, areas, comps):
+            if lab in span:
+                total[(lab, c)] += area
+                inside[(lab, c)] += area if within_span(t[2], span[lab]) else 0.0
     drop = {k for k in total if inside[k] < PART_SHARE * total[k]}
     return [fallback if (lab, c) in drop else lab for lab, c in zip(labels, comps)]

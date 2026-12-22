@@ -911,3 +911,45 @@ DSFF_API int32_t dsff_gr2_deltas(
     if (world != world_stk) std::free(world);
     return 0;
 }
+
+// Single-pass first-occurrence vertex index remapping matching forza2dsf/geometry.py:_remap_uniform_sub.
+// Updates `remap` (int32, length n_pool, -1 = unseen) in place; on merge overflow rolls back and returns -3.
+// Returns count of newly added vertices (>= 0), or -2 on invalid args.
+DSFF_API int64_t dsff_remap_indices_i32(
+    int32_t* remap,
+    int64_t n_pool,
+    const int32_t* flat_i,
+    int64_t n_flat,
+    int32_t cur_verts,
+    int32_t max_verts,
+    int32_t* out_idx,
+    int32_t* out_new_i,
+    int32_t* out_first_pos
+) {
+    if (n_pool < 0 || n_flat < 0 || cur_verts < 0 || max_verts < 0) return -2;
+    if (n_flat == 0) return 0;
+    if (!remap || !flat_i || !out_idx || !out_new_i || !out_first_pos) return -2;
+
+    int64_t n_new = 0;
+    for (int64_t p = 0; p < n_flat; ++p) {
+        const int32_t vi = flat_i[p];
+        if (vi < 0 || vi >= n_pool) {
+            for (int64_t r = 0; r < n_new; ++r) remap[out_new_i[r]] = -1;
+            return -2;
+        }
+        int32_t mapped = remap[vi];
+        if (mapped < 0) {
+            if (static_cast<int64_t>(cur_verts) + n_new >= static_cast<int64_t>(max_verts)) {
+                for (int64_t r = 0; r < n_new; ++r) remap[out_new_i[r]] = -1;
+                return -3;
+            }
+            mapped = static_cast<int32_t>(cur_verts + n_new);
+            remap[vi] = mapped;
+            out_new_i[n_new] = vi;
+            out_first_pos[n_new] = static_cast<int32_t>(p);
+            ++n_new;
+        }
+        out_idx[p] = mapped;
+    }
+    return n_new;
+}
