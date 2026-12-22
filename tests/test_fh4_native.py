@@ -173,3 +173,14 @@ class Native(unittest.TestCase):
         self.assertEqual(probe.role("PrimaryLights", "headlightl", material("lbk_002(headlight)")), "oldhead")
         self.assertEqual(probe.role("SecondaryLights", "taillightl", material("lbk_003(reverse)")), "reverse_light")
         self.assertEqual(probe.role("SecondaryLights", "taillightchmsl", material("lbk_001")), "tail_light")
+
+    def test_priority_is_by_media_not_model(self):
+        old = [
+            {"game": "FH1", "media": "TEST_01"},
+            {"game": "FM4", "media": "TEST_01"},
+            {"game": "FM4", "media": "TEST_02"},
+        ]
+        new = [{"game": "FH4", "media": "Test_01"}, {"game": "FH4", "media": "TEST_03"}]
+        self.assertEqual(command.preferred(old, new), old[2:] + new)
+        with self.assertRaises(ValueError):
+            command.preferred(old, new + new)

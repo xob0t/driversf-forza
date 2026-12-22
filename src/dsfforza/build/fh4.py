@@ -6,6 +6,7 @@ import io
 import json
 import math
 import re
+import shutil
 import sqlite3
 import struct
 import zipfile
@@ -112,7 +113,69 @@ def run(cars, out, spec):
     return chunk, dsf, sheets.logo
 
 
-def images(out, logo, backdrop, spec):
+def emblem(cars):
+    """Decode the vertical FH4 title mark from the game's UI archive, independent of the marque."""
+    from dsfforza.game import gui_assets as gui
+
+    folder = cars.parent / "ui/textures"
+    for path in (folder / "hires/data_bound/Anthem.zip", folder / "data_bound/Anthem.zip"):
+        if path.is_file():
+            with zipfile.ZipFile(path) as z:
+                name = member(z, "Icons/Anthem-Logo-Vert.swatchbin")
+                ns = reader()
+                ns["open"] = lambda key, *_args: io.BytesIO(z.read(key))
+                texture = ns["Texture"](name)
+                texture.deserialize()
+                image = Image.open(io.BytesIO(texture.buffer)).convert("RGBA")
+                logo = gui.Image(*image.size, image.tobytes())
+                return gui.picture_dds(gui.forza_emblem_image(logo))
+    raise FileNotFoundError("FH4 ui/textures/data_bound/Anthem.zip is required for the garage emblem")
+
+
+def preferred(base, additions):
+    """Keep unrelated package keys. Replace every same-media edition with one FH4 entry."""
+    media = set()
+    for row in additions:
+        name = row["media"].casefold()
+        if row["game"] != "FH4" or name in media:
+            raise ValueError(f"Expected one FH4 package per media name: {name}")
+        media.add(name)
+    return [row for row in base if row["media"].casefold() not in media] + additions
+
+
+def stage(base, packages, out):
+    """Prepare an install-only roster. Never write to the input build or the game."""
+    from dsfforza.build import install_ops
+
+    files, manifest = install_ops.check_build_packages(base)
+    sources = {path.stem: path for path in files}
+    additions = []
+    for path in packages:
+        errors = dsfcar.validate(path)
+        if errors:
+            raise ValueError(f"{path}: {errors}")
+        data, _, images = dsfcar.read(path)
+        source = data["source"]
+        if data["key"] != dsfcar.key_of("FH4", source["media"]) or dsfcar.EMBLEM not in images:
+            raise ValueError(f"Expected an FH4 car with game emblem: {path}")
+        additions.append({"game": source["game"], "media": source["media"], "name": data["names"]["display"]})
+        sources[data["key"]] = path
+    selected = preferred(manifest["cars"], additions)
+    out.mkdir(parents=True, exist_ok=False)
+    dest = out / "packages"
+    dest.mkdir()
+    rows = []
+    for row in selected:
+        key = dsfcar.key_of(row["game"], row["media"])
+        shutil.copyfile(sources[key], dest / (key + dsfcar.SUFFIX))
+        rows.append({"game": row["game"], "media": row["media"]})
+    info = {"cars": rows, "vanilla_sha256": manifest.get("vanilla_sha256") or manifest.get("stock_sha256")}
+    (out / "dngvehicles.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    install_ops.check_build_packages(out)
+    print(f"{len(rows)} packages staged in {out}, including {len(additions)} supplied FH4 cars")
+
+
+def images(out, logo, backdrop, spec, game_emblem):
     from dsfforza.game import gui_assets as gui
 
     badge = None
@@ -122,7 +185,7 @@ def images(out, logo, backdrop, spec):
         rgba.putalpha(logo)
         badge = gui.Image(*logo.size, rgba.tobytes()).fit(*gui.BADGE_BOX)
         images[dsfcar.BADGE] = dsfcar._png_bytes(badge)
-        images[dsfcar.EMBLEM] = gui.picture_dds(gui.forza_emblem_image(badge))
+    images[dsfcar.EMBLEM] = game_emblem
     plate = gui.nameplate(spec.model)
     scene = gui.render_car(out / "dngvehicles.sp", SPOOL)
     images[dsfcar.PICTURE] = gui.finish_picture(scene, badge, plate, backdrop, None, out / "garage.png")
@@ -130,7 +193,7 @@ def images(out, logo, backdrop, spec):
     return images
 
 
-def package(chunk, dsf, out, logo, backdrop, spec):
+def package(chunk, dsf, out, logo, backdrop, spec, game_emblem):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf)
     key = dsfcar.key_of("FH4", spec.media)
     manifest = {
@@ -150,7 +213,7 @@ def package(chunk, dsf, out, logo, backdrop, spec):
         "requires": [*dsfcar.PIPELINE_REQUIRES, *dsfcar.shader_requirements(raw)],
     }
     path = out / "packages" / (key + ".dsfcar")
-    dsfcar.write(path, manifest, raw, images(out, logo, backdrop, spec))
+    dsfcar.write(path, manifest, raw, images(out, logo, backdrop, spec, game_emblem))
     errors = dsfcar.validate(path)
     if errors:
         raise ValueError(errors)
@@ -248,6 +311,10 @@ def specification(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="command", required=True)
+    mix = commands.add_parser("stage", help="Create an install-only build, preferring FH4 for matching media names")
+    mix.add_argument("--base", type=Path, required=True, help="Existing package build")
+    mix.add_argument("--out", type=Path, required=True, help="Fresh staging directory")
+    mix.add_argument("packages", nargs="+", type=Path)
     survey = commands.add_parser("list", help="Read scene identity, palette counts, spindles and clips as JSON")
     build = commands.add_parser("build", help="Build one standalone car from FH4 stock models")
     for cmd in (survey, build):
@@ -276,12 +343,17 @@ def main(argv=None):
     args = p.parse_args(argv)
     gentle.set_idle()
     try:
+        if args.command == "stage":
+            with jobpool.acquire("FH4 roster"):
+                stage(args.base, args.packages, args.out)
+            return
         if args.command == "list":
             with jobpool.acquire("FH4 inventory"):
                 print(json.dumps(list(inventory(args.cars)), indent=2))
             return
         with jobpool.acquire("FH4 car", port_batch.WORKER_RAM):
             spec = specification(args)
+            game_emblem = emblem(args.cars)
             chunk, dsf, logo = run(args.cars, args.out, spec)
         from dsfforza.game import gui_assets as gui
 
@@ -289,6 +361,6 @@ def main(argv=None):
             jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
         )
         with jobpool.acquire("FH4 garage", port_batch.WORKER_RAM):
-            package(chunk, dsf, args.out, logo, backdrop, spec)
+            package(chunk, dsf, args.out, logo, backdrop, spec, game_emblem)
     except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, struct.error) as exc:
         p.error(str(exc))
