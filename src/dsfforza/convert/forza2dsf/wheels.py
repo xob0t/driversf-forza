@@ -1475,11 +1475,20 @@ _ROTOR_LAYOUT_CACHE: dict[tuple, tuple[tuple, tuple | None]] = {}
 
 
 def _rotor_layout(rotor, car_dir: Path | None, *, plain: bool):
+    from dsfforza.convert import forza_materials as fm
+
     secs = tuple(rotor)
-    key = (tuple(id(s) for s in secs), str(car_dir) if car_dir is not None else None, bool(plain))
-    hit = _ROTOR_LAYOUT_CACHE.get(key)
-    if hit is not None and all(r() is s for r, s in zip(hit[0], secs, strict=True)):
-        return hit[1]
+    cacheable = car_dir is None or getattr(fm._decoded, "__module__", None) == fm.__name__
+    key = (
+        tuple(id(s) for s in secs),
+        tuple(s.version for s in secs),
+        str(car_dir) if car_dir is not None else None,
+        bool(plain),
+    )
+    if cacheable:
+        hit = _ROTOR_LAYOUT_CACHE.get(key)
+        if hit is not None and all(r() is s for r, s in zip(hit[0], secs, strict=True)):
+            return hit[1]
     triangles, materials, uvs = _rotor_triangles_and_uvs(rotor)
     if not triangles or _is_rotor_placeholder(triangles, uvs):
         layout = None
@@ -1513,9 +1522,10 @@ def _rotor_layout(rotor, car_dir: Path | None, *, plain: bool):
                     raw_verts.append(vkey)
                 out.append(idx)
         layout = (raw_verts, sorted(indices.items()), version)
-    if len(_ROTOR_LAYOUT_CACHE) >= 32:
-        _ROTOR_LAYOUT_CACHE.clear()
-    _ROTOR_LAYOUT_CACHE[key] = (tuple(weakref.ref(s) for s in secs), layout)
+    if cacheable:
+        if len(_ROTOR_LAYOUT_CACHE) >= 32:
+            _ROTOR_LAYOUT_CACHE.clear()
+        _ROTOR_LAYOUT_CACHE[key] = (tuple(weakref.ref(s) for s in secs), layout)
     return layout
 
 
