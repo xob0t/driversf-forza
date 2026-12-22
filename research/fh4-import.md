@@ -8,6 +8,36 @@ Steam media tree including shared car libraries, UI and audio. The FH1/FM4 disc 
 FH4 automatically. Use build for one standalone archive, fleet for several packages and
 stage for a combined install-only build.
 
+## Desktop installer
+
+From a prepared source checkout, pass the Steam root containing `media`
+and a full readable SQLite export. The pinned reader above must be present.
+The installer accepts a single car, repeated `--car` arguments, a `--list`
+file or the discovered player roster when neither selection is given.
+
+```powershell
+$root = $env:FH4_GAME_DIR
+$db = 'out/db/fh4_gamedb.slt'
+uv run dsff install --fh4 $root --fh4-db $db --car MAZ_RX7_97 --build-only --out out/pc
+uv run dsff install --fh4 $root --fh4-db $db --iso $env:FH1_ISO --car MAZ_RX7_97 --car MAZ_Miata_94@fh1 --build-only --out out/combined
+```
+
+`--fh4` alone with the database selects PC sources only. Add `--iso` for
+each disc to include. Unqualified names prefer the FH4 archive, ignoring
+case. Pin a source with `@fh4`, `@fh1` or `@fm4`. Conflicting requests for
+one car fail before conversion. Explicit traffic or placeholder requests
+fail instead of silently installing a partial selection. A full mixed run
+excludes discovered FH4 players from the default disc and DLC selection.
+
+Both examples stop before installation. Use `uv run dsff install --install-only
+--build out/combined --dry-run` to check the combined build. A real install
+replaces the installed package set and backs up saves by default. PC cars
+are rebuilt each time, even when disc reuse is available. The desktop
+builder uses the same lossless DSFZ compression option for both sources.
+Diagnostics and stock specifications stay under the build's `fh4` directory.
+The two-car test in `out/fh4-next/joined` built the FH4 RX-7 and FH1 Miata.
+`out/fh4-next/solo` used only the FH4 RX-7. Neither wrote to the game.
+
 ## Commands
 
 Use a fresh output directory for each run. The example variable names the

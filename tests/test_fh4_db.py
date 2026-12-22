@@ -167,9 +167,11 @@ class Stock(unittest.TestCase):
             patch.object(fh4, "build_package", side_effect=SystemExit("no template")) as build,
             patch.object(fh4.gentle, "set_idle"),
         ):
-            result = fh4._fleet_worker((self.cars, self.out, spec, self.db))
+            result = fh4._fleet_worker((self.cars, self.out, spec, self.db, "off"))
             self.assertEqual(result, (spec.media, "SystemExit: no template"))
-            build.assert_called_once_with(self.cars, self.out / "work" / spec.media, spec, self.db, previews=False)
+            build.assert_called_once_with(
+                self.cars, self.out / "work" / spec.media, spec, self.db, previews=False, compression="off"
+            )
 
     def test_package_bars(self):
         spec = self.spec("--db", str(self.db))

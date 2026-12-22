@@ -17,7 +17,17 @@ from pathlib import Path
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.build import car_package, dsfcar, gentle, handling, host_select, jobpool, port_batch, port_car
+from dsfforza.build import (
+    car_compression,
+    car_package,
+    dsfcar,
+    gentle,
+    handling,
+    host_select,
+    jobpool,
+    port_batch,
+    port_car,
+)
 from dsfforza.convert import fh4 as scene_data
 from dsfforza.convert import fh4_sound
 from dsfforza.convert import forza_materials as fm
@@ -300,8 +310,9 @@ def images(out, backdrop, spec, game_emblem):
     return images
 
 
-def package(chunk, dsf, out, backdrop, spec, game_emblem, bars):
+def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off"):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf)
+    raw = car_compression.compress_car_sp(raw, compression)
     key = dsfcar.key_of("FH4", spec.media)
     manifest = {
         "format": dsfcar.FORMAT,
@@ -596,7 +607,7 @@ def stock(cars, database, rows, out, *, skip_split_tyres=False, players_only=Fal
 def _fleet_worker(task):
     import traceback
 
-    cars, out, spec, database = task
+    cars, out, spec, database, compression = task
     gentle.set_idle()
     folder = out / "work" / spec.media
     with (
@@ -605,7 +616,7 @@ def _fleet_worker(task):
         contextlib.redirect_stderr(log),
     ):
         try:
-            build_package(cars, folder, spec, database, previews=False)
+            build_package(cars, folder, spec, database, previews=False, compression=compression)
             (path,) = (folder / "packages").glob("*.dsfcar")
             (folder / "dngvehicles.sp").unlink()
             path.replace(out / "packages" / path.name)
@@ -615,7 +626,7 @@ def _fleet_worker(task):
     return spec.media, None
 
 
-def fleet(cars, out, specs, jobs, database=None, *, prepared=False):
+def fleet(cars, out, specs, jobs, database=None, *, prepared=False, compression="off", progress=None):
     import multiprocessing
 
     if jobs < 1 or not specs:
@@ -627,8 +638,12 @@ def fleet(cars, out, specs, jobs, database=None, *, prepared=False):
     # before acquiring another pool slot, including after a failed archive.
     results = {}
     with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=1) as pool:
-        for name, failure in pool.imap_unordered(_fleet_worker, ((cars, out, spec, database) for spec in specs)):
+        for name, failure in pool.imap_unordered(
+            _fleet_worker, ((cars, out, spec, database, compression) for spec in specs)
+        ):
             results[name] = failure
+            if progress:
+                progress(len(results), len(specs), name, failure)
             print(f"{len(results)}/{len(specs)} {name} {'FAILED' if failure else 'OK'}", flush=True)
     (out / "results.json").write_text(json.dumps(results, indent=2, sort_keys=True), encoding="utf-8")
     if failures := sum(v is not None for v in results.values()):
@@ -655,7 +670,7 @@ def _install_manifest(out, specs):
         raise ValueError(str(error)) from error
 
 
-def build_package(cars, out, spec, database=None, *, previews=True):
+def build_package(cars, out, spec, database=None, *, previews=True, compression="off"):
     backdrop, _ = gui.vanilla_backdrop_with_coverage(
         jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
     )
@@ -664,7 +679,7 @@ def build_package(cars, out, spec, database=None, *, previews=True):
     with jobpool.acquire("FH4 " + spec.media, 1400 << 20):
         game_emblem = emblem(cars)
         chunk, dsf, bars = run(cars, out, spec, database, previews=previews)
-        package(chunk, dsf, out, backdrop, spec, game_emblem, bars)
+        package(chunk, dsf, out, backdrop, spec, game_emblem, bars, compression=compression)
 
 
 def parser():
