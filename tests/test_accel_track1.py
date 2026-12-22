@@ -370,6 +370,200 @@ class Track1AccelParityTests(unittest.TestCase):
             self.assertTrue(_accel.visible_triangles_eye(rx, ry, rz, glass, 64, visibility.NEAR_PLANE, 0.03, seen_per))
         self.assertTrue(np.array_equal(seen_eyes, seen_per))
 
+    def test_trim_fill_views_sparse_neginf_and_classify_charts_parity(self):
+        rng = np.random.default_rng(1008)
+        centers = rng.uniform(-1.0, 1.0, (420, 3))
+        occ = centers[:, None, :] + rng.uniform(-0.22, 0.22, (420, 3, 3))
+        ordered = trim_art._ordered_views()[:6]
+        axis_vecs, view_axes = trim_art._unique_signed_axes(ordered)
+        inv_px = 1.0 / trim_art.VIEW_PIXEL
+        w, h = 64, 64
+        need = np.zeros((h, w), dtype=bool)
+        need[8:14, 10:18] = True
+        need[44:48, 36:42] = True
+        need_flat = need.ravel()
+
+        bufs_a = []
+        bufs_full = []
+        bufs_p = []
+        for _ in ordered:
+            ba = np.full(w * h, -np.inf, dtype=np.float64)
+            ba[need_flat] = np.inf
+            bufs_a.append(ba)
+            bufs_full.append(np.full(w * h, np.inf, dtype=np.float64))
+            bufs_p.append(ba.copy())
+        specs = [
+            (bufs_a[i], -1.3, 1.3, -1.3, 1.3, w, h, di, sd, ri, sr, ui, su)
+            for i, ((di, sd), (ri, sr), (ui, su)) in enumerate(view_axes)
+        ]
+        specs_full = [
+            (bufs_full[i], -1.3, 1.3, -1.3, 1.3, w, h, di, sd, ri, sr, ui, su)
+            for i, ((di, sd), (ri, sr), (ui, su)) in enumerate(view_axes)
+        ]
+        self.assertTrue(_accel.trim_fill_views(occ, trim_art.VIEW_PIXEL * 0.7, inv_px, axis_vecs, specs))
+        self.assertTrue(_accel.trim_fill_views(occ, trim_art.VIEW_PIXEL * 0.7, inv_px, axis_vecs, specs_full))
+        pts = trim_art._surface_points(occ, trim_art.VIEW_PIXEL * 0.7)
+
+        def _dot_non_fma(p, v):
+            return (p[:, 0] * v[0] + p[:, 1] * v[1]) + p[:, 2] * v[2]
+
+        for i, ((di, sd), (ri, sr), (ui, su)) in enumerate(view_axes):
+            self.assertTrue(np.array_equal(bufs_a[i][need_flat], bufs_full[i][need_flat]), f"sparse vs full view {i}")
+            self.assertTrue(np.all(bufs_a[i][~need_flat] == -np.inf), f"sparse -inf clobbered view {i}")
+            rx = _dot_non_fma(pts, axis_vecs[ri])
+            uy = _dot_non_fma(pts, axis_vecs[ui])
+            dz = _dot_non_fma(pts, axis_vecs[di])
+            ix = np.clip(((sr * rx + 1.3) * inv_px).astype(np.int32), 0, w - 1)
+            iy = np.clip(((su * uy + 1.3) * inv_px).astype(np.int32), 0, h - 1)
+            np.minimum.at(bufs_p[i], iy * np.int32(w) + ix, -sd * dz)
+            self.assertTrue(np.array_equal(bufs_a[i], bufs_p[i]), f"sparse -inf view {i} mismatch")
+
+        # classify_charts integer reduceat path vs direct classify_texels reference.
+        every = rng.integers(0, 256, (180, 4), dtype=np.int16)
+        every[10:25, 3] = 200  # opaque
+        every[25:40, 3] = 40  # transparent
+        offsets = np.array([0, 10, 25, 40, 65, 95, 130, 180], dtype=np.int64)
+        charts = [[0, 1, 2], [3, 4], [5, 6]]
+        for flat in (False, True):
+            for glossy in (False, True):
+                got = trim_art.classify_charts(charts, every, offsets, 0.8, flat=flat, glossy=glossy)
+                self.assertEqual(len(got), len(offsets) - 1)
+                # Verify each opaque chart matches direct classify_texels on concatenated samples.
+                lut = trim_art.fm.scale_texels(np.arange(256), float(trim_art.fm.scale_key(0.8)))
+                for chart in charts:
+                    keep = []
+                    for k in chart:
+                        sl = every[offsets[k] : offsets[k + 1]]
+                        if len(sl) and int((sl[:, 3] >= trim_art.ALPHA_OPAQUE).sum()) >= trim_art.ART_MIN_OPAQUE * len(
+                            sl
+                        ):
+                            keep.append(k)
+                    if not keep:
+                        for k in chart:
+                            self.assertIsNone(got[k])
+                        continue
+                    rgb = np.concatenate(
+                        [
+                            lut[
+                                every[offsets[k] : offsets[k + 1]][
+                                    every[offsets[k] : offsets[k + 1], 3] >= trim_art.ALPHA_OPAQUE, :3
+                                ]
+                            ]
+                            for k in keep
+                        ]
+                    )
+                    kind, cell = trim_art.classify_texels(rgb, flat=flat)
+                    if kind is None and glossy:
+                        kind = trim_art.GLOSS
+                    want = None if kind is None else (kind, cell)
+                    for k in keep:
+                        self.assertEqual(got[k], want)
+
+    def test_wheel_turn_hi_y_and_min_x_parity(self):
+        rng = np.random.default_rng(1009)
+        # Span triangles across negative y (below axle) and positive y (arch above axle), plus x slabs.
+        tris = rng.uniform(-0.9, 0.9, (320, 3, 3)).astype(np.float64)
+        tris[:100, :, 1] -= 0.7  # strictly below axle
+        tris[100:200, :, 1] += 0.5  # upper wheel arch
+        tree_full = wheels._arch_tree(tris)
+        min_x = -0.15
+        tris_filt = tris[tris[:, :, 0].max(1) >= min_x]
+        tree_filt = wheels._arch_tree(tris_filt)
+
+        rays = np.column_stack(
+            (
+                rng.uniform(-0.14, 0.22, 220),
+                rng.uniform(-0.35, 0.35, 220),
+                rng.uniform(-0.35, 0.35, 220),
+                rng.uniform(0.0, 1.0, 220),
+                rng.uniform(0.05, 1.0, 220),
+            )
+        )
+        rays[0] = [0.0, 0.30, 0.0, 0.2, 0.98]  # y > 0, z == 0 -> py_min == 0
+        rays[1] = [0.0, -0.20, 0.15, 0.1, 0.99]  # y < 0 -> py_min == -hypot(y, z)
+
+        bvh_full = _accel.wheel_turn_bvh_create(*tree_full)
+        bvh_filt = _accel.wheel_turn_bvh_create(*tree_filt)
+        self.assertIsNotNone(bvh_full)
+        self.assertIsNotNone(bvh_filt)
+        try:
+            got_full = bvh_full.query(rays)
+            got_filt = bvh_filt.query(rays)
+        finally:
+            bvh_full.close()
+            bvh_filt.close()
+        with _no_accel():
+            ref_py = wheels._blocked_turn(rays, tree_full)
+        self.assertTrue(np.array_equal(got_full, ref_py))
+        self.assertTrue(np.array_equal(got_filt, ref_py))
+
+    def test_body_sky_degenerate_and_sliver_parity(self):
+        rng = np.random.default_rng(1010)
+        tris = rng.uniform(-1.0, 1.0, (120, 3, 3)).astype(np.float64)
+        # Add zero-area degenerate triangles and ultra-thin slivers.
+        degen = np.array(
+            [
+                [[0.0, 0.4, 0.0], [0.0, 0.4, 0.0], [0.2, 0.4, 0.0]],
+                [[0.1, 0.5, 0.1], [0.2, 0.5, 0.1], [0.3, 0.5, 0.1]],
+                [[-0.3, 0.3, 0.0], [0.3, 0.3, 0.0], [0.0, 0.3, 1e-7]],
+            ],
+            dtype=np.float64,
+        )
+        tris = np.concatenate((tris, degen), axis=0)
+        pts = rng.uniform(-0.8, 0.8, (150, 3)).astype(np.float64)
+        nrm = rng.uniform(-1.0, 1.0, (150, 3)).astype(np.float64)
+        hemi = vertices._body_hemisphere(32)
+        bvh = _accel.body_sky_bvh_create(tris)
+        self.assertIsNotNone(bvh)
+        try:
+            got = _accel.body_sky_bvh_query(bvh, pts, nrm, hemi, vertices.BODY_SKY_EPS, threads=1)
+        finally:
+            bvh.close()
+        with _no_accel():
+            ref = vertices._body_sky_py(pts, nrm, tris, hemi, vertices.BODY_SKY_EPS)
+        self.assertTrue(np.array_equal(got, ref))
+
+    def test_visible_triangles_eyes_already_seen_unseen_cull_parity(self):
+        rng = np.random.default_rng(1011)
+        # Inner shell (close to eyes -> seen on eye 0) + far occluded shell + few unseen triangles on one face.
+        inner = rng.uniform(-0.8, 0.8, (220, 3))[:, None, :] + rng.uniform(-0.2, 0.2, (220, 3, 3))
+        outer = rng.uniform(-1.8, 1.8, (260, 3))[:, None, :] + rng.uniform(-0.3, 0.3, (260, 3, 3))
+        tris = np.concatenate((inner, outer), axis=0)
+        glass = np.zeros(len(tris), dtype=bool)
+        eyes = [
+            (0.0, 0.0, 0.0),
+            (0.08, 0.02, -0.04),
+            (-0.08, -0.03, 0.06),
+            (0.04, 0.06, 0.08),
+            (-0.05, 0.04, -0.07),
+            (0.0, -0.05, 0.0),
+        ]
+        seen_a = glass.copy()
+        self.assertTrue(
+            _accel.visible_triangles_eyes(tris, glass, eyes, 64, visibility.NEAR_PLANE, 0.12**2, 0.03, seen_a)
+        )
+        verts = [carbin.Vertex(tuple(p.tolist()), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)) for p in tris.reshape(-1, 3)]
+        sub = carbin.SubSection(
+            material="interior_dash",
+            lod=0,
+            index_type=4,
+            uv_transform=(0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+            indices=list(range(len(verts))),
+        )
+        sec = carbin.Section(
+            name="cockpit",
+            offset=(0.0, 0.0, 0.0),
+            target_min=(-2.0, -2.0, -2.0),
+            target_max=(2.0, 2.0, 2.0),
+            lod_vertices=verts,
+            lod0_vertices=verts,
+            subsections=[sub],
+        )
+        got = visibility.visible_triangles([sec], eyes, resolution=64)
+        with _no_accel():
+            ref = visibility.visible_triangles([sec], eyes, resolution=64)
+        self.assertEqual(got, ref)
+
 
 if __name__ == "__main__":
     unittest.main()

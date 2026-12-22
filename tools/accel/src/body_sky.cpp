@@ -269,11 +269,10 @@ inline float f32_hi(double v) {
     return f;
 }
 
-struct BuildTri {
-    Vec3 a, b, c;
-    Vec3 e1, e2;
-    float cent[3];
+struct BuildPrim {
     FAabb fbox;
+    float cent[3];
+    int32_t orig_idx;
 };
 
 struct BvhNode {
@@ -375,8 +374,41 @@ inline bool hit_leaf_quad_any_sse2(
                     _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, qx), _mm_mul_ps(vdy, qy)), _mm_mul_ps(vdz, qz)),
                     det_sign
                 );
+                const __m128 uv_sum = _mm_add_ps(u, v);
                 m = _mm_and_ps(m, _mm_cmpge_ps(v, _mm_sub_ps(vzero, uv_tol)));
-                m = _mm_and_ps(m, _mm_cmple_ps(_mm_add_ps(u, v), _mm_add_ps(abs_det, _mm_add_ps(uv_tol, uv_tol))));
+                m = _mm_and_ps(m, _mm_cmple_ps(uv_sum, _mm_add_ps(abs_det, _mm_add_ps(uv_tol, uv_tol))));
+                if constexpr (!TRANSFORMED) {
+                    if (_mm_movemask_ps(m)) {
+                        const __m128 v125 = _mm_set1_ps(1.25f);
+                        const __m128 dt_c = _mm_mul_ps(det_tol, v125);
+                        const __m128 tt_c = _mm_mul_ps(t_tol, v125);
+                        const __m128 uvt_c = _mm_mul_ps(uv_tol, v125);
+                        const __m128 uvt2_c = _mm_add_ps(uvt_c, uvt_c);
+                        const __m128 tmin_c = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(f_tmin), _mm_add_ps(abs_det, dt_c)), tt_c);
+                        __m128 mc = _mm_and_ps(
+                            m,
+                            _mm_and_ps(
+                                _mm_and_ps(
+                                    two_sided ? _mm_cmpgt_ps(abs_det, dt_c) : _mm_cmpgt_ps(det, dt_c),
+                                    _mm_cmpgt_ps(dist, tmin_c)
+                                ),
+                                _mm_and_ps(
+                                    _mm_and_ps(_mm_cmpgt_ps(u, uvt_c), _mm_cmpgt_ps(v, uvt_c)),
+                                    _mm_cmplt_ps(uv_sum, _mm_sub_ps(abs_det, uvt2_c))
+                                )
+                            )
+                        );
+                        if (has_tmax) {
+                            const __m128 tmax_c = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(f_tmax), _mm_sub_ps(abs_det, dt_c)), tt_c);
+                            mc = _mm_and_ps(mc, _mm_cmplt_ps(dist, tmax_c));
+                        }
+                        const int cm = _mm_movemask_ps(mc);
+                        if (cm) {
+                            last_hit = lq.start + portable_ctz32(static_cast<uint32_t>(cm));
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -430,11 +462,9 @@ struct SkyBvh {
     bool build(const double* raw_tris, int64_t n_tris) {
         if (n_tris <= 0) return true;
         use_avx2 = dsff_sky::cpu_has_avx2();
-        PodBuf<BuildTri> btris;
-        PodBuf<int32_t> order;
-        if (!btris.reserve(n_tris) || !order.reserve(n_tris)) {
-            btris.destroy();
-            order.destroy();
+        PodBuf<BuildPrim> prims;
+        if (!prims.reserve(n_tris)) {
+            prims.destroy();
             return false;
         }
         for (int64_t i = 0; i < n_tris; ++i) {
@@ -447,65 +477,56 @@ struct SkyBvh {
                 }
             }
             if (!ok) continue;
-            const Vec3 a{p[0], p[1], p[2]};
-            const Vec3 b{p[3], p[4], p[5]};
-            const Vec3 c{p[6], p[7], p[8]};
-            const double lo0 = std::min(a.x, std::min(b.x, c.x));
-            const double lo1 = std::min(a.y, std::min(b.y, c.y));
-            const double lo2 = std::min(a.z, std::min(b.z, c.z));
-            const double hi0 = std::max(a.x, std::max(b.x, c.x));
-            const double hi1 = std::max(a.y, std::max(b.y, c.y));
-            const double hi2 = std::max(a.z, std::max(b.z, c.z));
-            FAabb fbox{
+            const double ax = p[0], ay = p[1], az = p[2];
+            const double bx = p[3], by = p[4], bz = p[5];
+            const double cx = p[6], cy = p[7], cz = p[8];
+            const double lo0 = std::min(ax, std::min(bx, cx));
+            const double lo1 = std::min(ay, std::min(by, cy));
+            const double lo2 = std::min(az, std::min(bz, cz));
+            const double hi0 = std::max(ax, std::max(bx, cx));
+            const double hi1 = std::max(ay, std::max(by, cy));
+            const double hi2 = std::max(az, std::max(bz, cz));
+            BuildPrim bp;
+            bp.fbox = {
                 {f32_lo(lo0), f32_lo(lo1), f32_lo(lo2)},
                 {f32_hi(hi0), f32_hi(hi1), f32_hi(hi2)},
             };
-            const int32_t idx = static_cast<int32_t>(btris.len);
-            if (!btris.push({
-                    a,
-                    b,
-                    c,
-                    sub3(b, a),
-                    sub3(c, a),
-                    {
-                        static_cast<float>((a.x + b.x + c.x) * (1.0 / 3.0)),
-                        static_cast<float>((a.y + b.y + c.y) * (1.0 / 3.0)),
-                        static_cast<float>((a.z + b.z + c.z) * (1.0 / 3.0)),
-                    },
-                    fbox,
-                }) ||
-                !order.push(idx)) {
-                btris.destroy();
-                order.destroy();
-                return false;
-            }
+            bp.cent[0] = static_cast<float>((ax + bx + cx) * (1.0 / 3.0));
+            bp.cent[1] = static_cast<float>((ay + by + cy) * (1.0 / 3.0));
+            bp.cent[2] = static_cast<float>((az + bz + cz) * (1.0 / 3.0));
+            bp.orig_idx = static_cast<int32_t>(i);
+            prims.data[prims.len++] = bp;
         }
-        const int32_t count = static_cast<int32_t>(btris.len);
+        const int32_t count = static_cast<int32_t>(prims.len);
         if (count == 0) {
-            btris.destroy();
-            order.destroy();
+            prims.destroy();
             return true;
         }
         if (!nodes.reserve(static_cast<int64_t>(count) * 2) || !nodes.push({})) {
-            btris.destroy();
-            order.destroy();
+            prims.destroy();
             return false;
         }
         const int32_t leaf_limit = use_avx2 ? 8 : 4;
-        bool ok = build_node(btris.data, order.data, 0, 0, count, 0, leaf_limit);
+        bool ok = build_node(prims.data, 0, 0, count, 0, leaf_limit);
         if (ok) {
             if (!tris.reserve(count) || !tri_bc.reserve(count)) {
                 ok = false;
             } else {
+                CompactTri* tdst = tris.data;
+                TriBC* bcdst = tri_bc.data;
                 for (int32_t i = 0; i < count; ++i) {
-                    const BuildTri& bt = btris.data[order.data[i]];
-                    tris.push({bt.a, bt.e1, bt.e2});
-                    tri_bc.push({bt.b, bt.c});
+                    const double* p = raw_tris + static_cast<int64_t>(prims.data[i].orig_idx) * 9;
+                    const Vec3 a{p[0], p[1], p[2]};
+                    const Vec3 b{p[3], p[4], p[5]};
+                    const Vec3 c{p[6], p[7], p[8]};
+                    tdst[i] = {a, sub3(b, a), sub3(c, a)};
+                    bcdst[i] = {b, c};
                 }
+                tris.len = count;
+                tri_bc.len = count;
             }
         }
-        btris.destroy();
-        order.destroy();
+        prims.destroy();
         if (!ok) return false;
 
         if (!leaves.reserve(nodes.len / 2 + 16)) {
@@ -527,8 +548,7 @@ struct SkyBvh {
     }
 
     bool build_node(
-        const BuildTri* btris,
-        int32_t* order,
+        BuildPrim* prims,
         int32_t ni,
         int32_t start,
         int32_t count,
@@ -539,7 +559,7 @@ struct SkyBvh {
         float clo[3] = {1e30f, 1e30f, 1e30f};
         float chi[3] = {-1e30f, -1e30f, -1e30f};
         for (int32_t i = start; i < start + count; ++i) {
-            const BuildTri& t = btris[order[i]];
+            const BuildPrim& t = prims[i];
             box.grow(t.fbox);
             if (t.cent[0] < clo[0]) clo[0] = t.cent[0];
             if (t.cent[1] < clo[1]) clo[1] = t.cent[1];
@@ -558,7 +578,7 @@ struct SkyBvh {
 
         int32_t mid = start;
         if (count > 12) {
-            const int bins = (count <= 64) ? 6 : ((count <= 512) ? 8 : 12);
+            const int bins = (count > 256) ? 12 : ((count > 64) ? 8 : 6);
             FAabb bin_box[3][12];
             int32_t bin_cnt[3][12];
             float span[3];
@@ -577,7 +597,7 @@ struct SkyBvh {
             }
             if (active[0] || active[1] || active[2]) {
                 for (int32_t i = start; i < start + count; ++i) {
-                    const BuildTri& t = btris[order[i]];
+                    const BuildPrim& t = prims[i];
                     if (active[0]) {
                         int b = static_cast<int>((t.cent[0] - clo[0]) * scale[0]);
                         if (b < 0) b = 0;
@@ -631,12 +651,12 @@ struct SkyBvh {
                     }
                 }
                 if (best_axis >= 0) {
-                    int32_t* p = std::partition(
-                        order + start,
-                        order + start + count,
-                        [btris, best_axis, best_split](int32_t idx) { return btris[idx].cent[best_axis] < best_split; }
+                    BuildPrim* p = std::partition(
+                        prims + start,
+                        prims + start + count,
+                        [best_axis, best_split](const BuildPrim& bp) { return bp.cent[best_axis] < best_split; }
                     );
-                    mid = static_cast<int32_t>(p - order);
+                    mid = static_cast<int32_t>(p - prims);
                 }
             }
         }
@@ -658,10 +678,10 @@ struct SkyBvh {
             }
             mid = start + count / 2;
             std::nth_element(
-                order + start,
-                order + mid,
-                order + start + count,
-                [btris, axis](int32_t ia, int32_t ib) { return btris[ia].cent[axis] < btris[ib].cent[axis]; }
+                prims + start,
+                prims + mid,
+                prims + start + count,
+                [axis](const BuildPrim& ia, const BuildPrim& ib) { return ia.cent[axis] < ib.cent[axis]; }
             );
         }
 
@@ -670,8 +690,8 @@ struct SkyBvh {
         nodes.data[ni].start = 0;
         nodes.data[ni].count = 0;
         if (!nodes.push({}) || !nodes.push({})) return false;
-        return build_node(btris, order, left, start, mid - start, depth + 1, leaf_limit) &&
-               build_node(btris, order, left + 1, mid, start + count - mid, depth + 1, leaf_limit);
+        return build_node(prims, left, start, mid - start, depth + 1, leaf_limit) &&
+               build_node(prims, left + 1, mid, start + count - mid, depth + 1, leaf_limit);
     }
 
     int32_t make_leaf_oct(int32_t start, int32_t count) {
@@ -693,6 +713,15 @@ struct SkyBvh {
                     }
                     if (static_cast<float>(a_l1) > max_a_l1) max_a_l1 = static_cast<float>(a_l1);
                     const Vec3 n = cross3(t.e1, t.e2);
+                    const double n_l1 = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
+                    if (n_l1 == 0.0) {
+                        lo.nx[k] = 0.0f;
+                        lo.ny[k] = 0.0f;
+                        lo.nz[k] = 0.0f;
+                        lo.d_plane[k] = 0.0f;
+                        lo.det_tol[k] = -1.0f;
+                        continue;
+                    }
                     lo.nx[k] = static_cast<float>(n.x);
                     lo.ny[k] = static_cast<float>(n.y);
                     lo.nz[k] = static_cast<float>(n.z);
@@ -707,7 +736,7 @@ struct SkyBvh {
                     lo.e2y[k] = static_cast<float>(t.e2.y);
                     lo.e2z[k] = static_cast<float>(t.e2.z);
                     lo.uv_scale[k] = static_cast<float>(2e-6 * (e1_l1 > e2_l1 ? e1_l1 : e2_l1));
-                    lo.det_tol[k] = static_cast<float>(2e-6 * e1_l1 * e2_l1 + 1e-11);
+                    lo.det_tol[k] = static_cast<float>(2e-6 * n_l1 + 1e-12);
                 } else {
                     lo.nx[k] = 0.0f;
                     lo.ny[k] = 0.0f;
@@ -747,6 +776,15 @@ struct SkyBvh {
                     }
                     if (static_cast<float>(a_l1) > max_a_l1) max_a_l1 = static_cast<float>(a_l1);
                     const Vec3 n = cross3(t.e1, t.e2);
+                    const double n_l1 = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
+                    if (n_l1 == 0.0) {
+                        lq.nx[k] = 0.0f;
+                        lq.ny[k] = 0.0f;
+                        lq.nz[k] = 0.0f;
+                        lq.d_plane[k] = 0.0f;
+                        lq.det_tol[k] = -1.0f;
+                        continue;
+                    }
                     lq.nx[k] = static_cast<float>(n.x);
                     lq.ny[k] = static_cast<float>(n.y);
                     lq.nz[k] = static_cast<float>(n.z);
@@ -761,7 +799,7 @@ struct SkyBvh {
                     lq.e2y[k] = static_cast<float>(t.e2.y);
                     lq.e2z[k] = static_cast<float>(t.e2.z);
                     lq.uv_scale[k] = static_cast<float>(2e-6 * (e1_l1 > e2_l1 ? e1_l1 : e2_l1));
-                    lq.det_tol[k] = static_cast<float>(2e-6 * e1_l1 * e2_l1 + 1e-11);
+                    lq.det_tol[k] = static_cast<float>(2e-6 * n_l1 + 1e-12);
                 } else {
                     lq.nx[k] = 0.0f;
                     lq.ny[k] = 0.0f;
@@ -888,9 +926,16 @@ struct SkyBvh {
     }
 
 #if DSFF_HAS_SSE2
-    bool solid_hit_one_sse2(
+    bool solid_hit_one_from_sse2(
+        int32_t start_node,
         Vec3 orig,
         Vec3 dir,
+        float fdx,
+        float fdy,
+        float fdz,
+        float fix,
+        float fiy,
+        float fiz,
         __m128 vox,
         __m128 voy,
         __m128 voz,
@@ -898,23 +943,22 @@ struct SkyBvh {
         bool orig_ok_f32,
         double t_min,
         double& min_tf,
-        double& max_tb
+        double& max_tb,
+        int32_t& last_front,
+        int32_t& last_back
     ) const {
-        if (root == QCHILD_EMPTY) return false;
+        if (start_node == QCHILD_EMPTY) return false;
         const QNode* qdata = qnodes.data;
         const LeafSpan* ldata = leaves.data;
         const LeafQuad* quaddata = quads.data;
         const CompactTri* tdata = tris.data;
 
-        const float fix = static_cast<float>(std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18));
-        const float fiy = static_cast<float>(std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : (dir.y < 0.0 ? -1e18 : 1e18));
-        const float fiz = static_cast<float>(std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18));
         const __m128 vix = _mm_set1_ps(fix);
         const __m128 viy = _mm_set1_ps(fiy);
         const __m128 viz = _mm_set1_ps(fiz);
-        const __m128 vdx = _mm_set1_ps(static_cast<float>(dir.x));
-        const __m128 vdy = _mm_set1_ps(static_cast<float>(dir.y));
-        const __m128 vdz = _mm_set1_ps(static_cast<float>(dir.z));
+        const __m128 vdx = _mm_set1_ps(fdx);
+        const __m128 vdy = _mm_set1_ps(fdy);
+        const __m128 vdz = _mm_set1_ps(fdz);
         const __m128 vzero = _mm_setzero_ps();
         const __m128 v2e4 = _mm_set1_ps(2e-4f);
         const __m128 vabs = _mm_set1_ps(1e-4f);
@@ -922,12 +966,14 @@ struct SkyBvh {
 
         int32_t stack[192];
         int sp = 0;
-        stack[sp++] = root;
+        stack[sp++] = start_node;
         while (sp > 0) {
             const int32_t cur = stack[--sp];
             if (cur < 0) {
                 const LeafSpan& lf = ldata[~cur];
                 if (orig_ok_f32 && lf.quad_idx >= 0) {
+                    const double prev_tf = min_tf;
+                    const double prev_tb = max_tb;
                     if (hit_leaf_quad_sse2(
                             quaddata[lf.quad_idx],
                             tdata,
@@ -945,6 +991,8 @@ struct SkyBvh {
                             min_tf,
                             max_tb
                         )) {
+                        (void)prev_tf;
+                        (void)prev_tb;
                         return true;
                     }
                     continue;
@@ -957,11 +1005,13 @@ struct SkyBvh {
                         if (is_front) {
                             if (d < min_tf) {
                                 min_tf = d;
+                                last_front = i;
                                 if (min_tf < max_tb) return true;
                             }
                         } else {
                             if (d > max_tb) {
                                 max_tb = d;
+                                last_back = i;
                                 if (min_tf < max_tb) return true;
                             }
                         }
@@ -1029,6 +1079,367 @@ struct SkyBvh {
             }
         }
         return false;
+    }
+
+    void solid_hit_packet_sse2(
+        Vec3 orig,
+        __m128 vox,
+        __m128 voy,
+        __m128 voz,
+        __m128 vo_l1,
+        bool orig_ok_f32,
+        double t_min,
+        const Vec3* r_dir,
+        const float* r_dx,
+        const float* r_dy,
+        const float* r_dz,
+        const float* r_ix,
+        const float* r_iy,
+        const float* r_iz,
+        const int32_t* r_orig,
+        double* r_min_tf,
+        double* r_max_tb,
+        uint32_t& alive,
+        int32_t* last_front,
+        int32_t* last_back
+    ) const {
+        if (root == QCHILD_EMPTY || !alive) return;
+        if ((alive & (alive - 1u)) == 0u) {
+            const int k = portable_ctz32(alive);
+            const int32_t ro = r_orig[k];
+            if (solid_hit_one_from_sse2(
+                    root, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k], r_ix[k], r_iy[k], r_iz[k],
+                    vox, voy, voz, vo_l1, orig_ok_f32, t_min,
+                    r_min_tf[k], r_max_tb[k], last_front[ro], last_back[ro]
+                )) {
+                alive = 0u;
+            }
+            return;
+        }
+        const QNode* qdata = qnodes.data;
+        const LeafSpan* ldata = leaves.data;
+        const LeafQuad* quaddata = quads.data;
+        const CompactTri* tdata = tris.data;
+        const __m128 vzero = _mm_setzero_ps();
+        const __m128 v2e4 = _mm_set1_ps(2e-4f);
+        const __m128 vabs = _mm_set1_ps(1e-4f);
+        const __m128 vsign = _mm_set1_ps(-0.0f);
+        const __m128 v1e11 = _mm_set1_ps(1e-11f);
+
+        struct StackItem {
+            int32_t node;
+            uint32_t mask;
+        };
+        StackItem stack[256];
+        int sp = 0;
+        stack[sp++] = {root, alive};
+
+        while (sp > 0 && alive) {
+            const StackItem item = stack[--sp];
+            uint32_t mask = item.mask & alive;
+            if (!mask) continue;
+            if ((mask & (mask - 1u)) == 0u) {
+                const int k = portable_ctz32(mask);
+                const int32_t ro = r_orig[k];
+                if (solid_hit_one_from_sse2(
+                        item.node, orig, r_dir[k], r_dx[k], r_dy[k], r_dz[k], r_ix[k], r_iy[k], r_iz[k],
+                        vox, voy, voz, vo_l1, orig_ok_f32, t_min,
+                        r_min_tf[k], r_max_tb[k], last_front[ro], last_back[ro]
+                    )) {
+                    alive &= ~(1u << k);
+                }
+                continue;
+            }
+            const int32_t cur = item.node;
+            if (cur < 0) {
+                const LeafSpan& lf = ldata[~cur];
+                if (orig_ok_f32 && lf.quad_idx >= 0) {
+                    const LeafQuad& lq = quaddata[lf.quad_idx];
+                    const __m128 vnx = _mm_load_ps(lq.nx);
+                    const __m128 vny = _mm_load_ps(lq.ny);
+                    const __m128 vnz = _mm_load_ps(lq.nz);
+                    const __m128 det_tol = _mm_load_ps(lq.det_tol);
+                    const __m128 valid = _mm_cmpgt_ps(det_tol, vzero);
+                    const __m128 on_dot_m_d = _mm_sub_ps(
+                        _mm_add_ps(_mm_add_ps(_mm_mul_ps(vox, vnx), _mm_mul_ps(voy, vny)), _mm_mul_ps(voz, vnz)),
+                        _mm_load_ps(lq.d_plane)
+                    );
+                    const __m128 oa_l1 = _mm_add_ps(vo_l1, _mm_set1_ps(lq.leaf_a_l1));
+                    const __m128 pos_upper = _mm_add_ps(oa_l1, oa_l1);
+                    const __m128 t_tol = _mm_add_ps(_mm_mul_ps(pos_upper, det_tol), v1e11);
+                    const __m128 neg_t_tol = _mm_sub_ps(vzero, t_tol);
+
+                    uint8_t p1_tri_mask[32];
+                    uint8_t unc_tri_mask[32];
+                    uint32_t p2_rays = 0u;
+                    uint32_t unc_rays = 0u;
+                    uint32_t rm = mask;
+                    while (rm) {
+                        const int k = portable_ctz32(rm);
+                        rm &= rm - 1u;
+                        const __m128 vdx = _mm_set1_ps(r_dx[k]);
+                        const __m128 vdy = _mm_set1_ps(r_dy[k]);
+                        const __m128 vdz = _mm_set1_ps(r_dz[k]);
+                        const __m128 det = _mm_sub_ps(
+                            vzero,
+                            _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, vnx), _mm_mul_ps(vdy, vny)), _mm_mul_ps(vdz, vnz))
+                        );
+                        const __m128 abs_det = _mm_andnot_ps(vsign, det);
+                        const uint8_t um = static_cast<uint8_t>(
+                            _mm_movemask_ps(_mm_and_ps(valid, _mm_cmple_ps(abs_det, det_tol)))
+                        );
+                        unc_tri_mask[k] = um;
+                        if (um) unc_rays |= (1u << k);
+                        __m128 m = _mm_and_ps(valid, _mm_cmpgt_ps(abs_det, det_tol));
+                        if (_mm_movemask_ps(m)) {
+                            const __m128 det_sign = _mm_and_ps(det, vsign);
+                            const __m128 dist = _mm_xor_ps(on_dot_m_d, det_sign);
+                            m = _mm_and_ps(m, _mm_cmpge_ps(dist, neg_t_tol));
+                            if (r_min_tf[k] < 1e4) {
+                                const __m128 vf = _mm_set1_ps(static_cast<float>(r_min_tf[k]));
+                                const __m128 f_lim = _mm_add_ps(_mm_mul_ps(vf, _mm_add_ps(abs_det, det_tol)), t_tol);
+                                const __m128 is_front_m = _mm_cmpgt_ps(det, vzero);
+                                m = _mm_and_ps(m, _mm_or_ps(_mm_andnot_ps(is_front_m, m), _mm_cmple_ps(dist, f_lim)));
+                            }
+                            if (r_max_tb[k] > 0.0 && r_max_tb[k] < 1e4) {
+                                const __m128 vb = _mm_set1_ps(static_cast<float>(r_max_tb[k]));
+                                const __m128 b_lim = _mm_sub_ps(_mm_mul_ps(vb, _mm_sub_ps(abs_det, det_tol)), t_tol);
+                                const __m128 is_back_m = _mm_cmplt_ps(det, vzero);
+                                m = _mm_and_ps(m, _mm_or_ps(_mm_andnot_ps(is_back_m, m), _mm_cmpge_ps(dist, b_lim)));
+                            }
+                            const uint8_t pm = static_cast<uint8_t>(_mm_movemask_ps(m));
+                            p1_tri_mask[k] = pm;
+                            if (pm) p2_rays |= (1u << k);
+                        } else {
+                            p1_tri_mask[k] = 0;
+                        }
+                    }
+                    if (p2_rays) {
+                        const __m128 tvx = _mm_sub_ps(vox, _mm_load_ps(lq.ax));
+                        const __m128 tvy = _mm_sub_ps(voy, _mm_load_ps(lq.ay));
+                        const __m128 tvz = _mm_sub_ps(voz, _mm_load_ps(lq.az));
+                        const __m128 e2x = _mm_load_ps(lq.e2x);
+                        const __m128 e2y = _mm_load_ps(lq.e2y);
+                        const __m128 e2z = _mm_load_ps(lq.e2z);
+                        const __m128 ux = _mm_sub_ps(_mm_mul_ps(e2y, tvz), _mm_mul_ps(e2z, tvy));
+                        const __m128 uy = _mm_sub_ps(_mm_mul_ps(e2z, tvx), _mm_mul_ps(e2x, tvz));
+                        const __m128 uz = _mm_sub_ps(_mm_mul_ps(e2x, tvy), _mm_mul_ps(e2y, tvx));
+                        const __m128 uv_tol = _mm_add_ps(_mm_add_ps(_mm_mul_ps(pos_upper, _mm_load_ps(lq.uv_scale)), det_tol), v1e11);
+                        const __m128 neg_uv_tol = _mm_sub_ps(vzero, uv_tol);
+                        const __m128 uv_tol2 = _mm_add_ps(uv_tol, uv_tol);
+                        bool have_vvec = false;
+                        __m128 vx = vzero, vy = vzero, vz = vzero;
+                        uint32_t pmr = p2_rays;
+                        while (pmr) {
+                            const int k = portable_ctz32(pmr);
+                            pmr &= pmr - 1u;
+                            const __m128 vdx = _mm_set1_ps(r_dx[k]);
+                            const __m128 vdy = _mm_set1_ps(r_dy[k]);
+                            const __m128 vdz = _mm_set1_ps(r_dz[k]);
+                            const __m128 det = _mm_sub_ps(
+                                vzero,
+                                _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, vnx), _mm_mul_ps(vdy, vny)), _mm_mul_ps(vdz, vnz))
+                            );
+                            const __m128 abs_det = _mm_andnot_ps(vsign, det);
+                            const __m128 det_sign = _mm_and_ps(det, vsign);
+                            const __m128 u = _mm_xor_ps(
+                                _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, ux), _mm_mul_ps(vdy, uy)), _mm_mul_ps(vdz, uz)),
+                                det_sign
+                            );
+                            uint32_t tm = static_cast<uint32_t>(
+                                _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(u, neg_uv_tol), _mm_cmple_ps(u, _mm_add_ps(abs_det, uv_tol))))
+                            ) & static_cast<uint32_t>(p1_tri_mask[k]);
+                            if (tm) {
+                                if (!have_vvec) {
+                                    const __m128 e1x = _mm_load_ps(lq.e1x);
+                                    const __m128 e1y = _mm_load_ps(lq.e1y);
+                                    const __m128 e1z = _mm_load_ps(lq.e1z);
+                                    vx = _mm_sub_ps(_mm_mul_ps(tvy, e1z), _mm_mul_ps(tvz, e1y));
+                                    vy = _mm_sub_ps(_mm_mul_ps(tvz, e1x), _mm_mul_ps(tvx, e1z));
+                                    vz = _mm_sub_ps(_mm_mul_ps(tvx, e1y), _mm_mul_ps(tvy, e1x));
+                                    have_vvec = true;
+                                }
+                                const __m128 v = _mm_xor_ps(
+                                    _mm_add_ps(_mm_add_ps(_mm_mul_ps(vdx, vx), _mm_mul_ps(vdy, vy)), _mm_mul_ps(vdz, vz)),
+                                    det_sign
+                                );
+                                tm &= static_cast<uint32_t>(
+                                    _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(v, neg_uv_tol), _mm_cmple_ps(_mm_add_ps(u, v), _mm_add_ps(abs_det, uv_tol2))))
+                                );
+                            }
+                            tm |= static_cast<uint32_t>(unc_tri_mask[k]);
+                            unc_rays &= ~(1u << k);
+                            const int32_t ro = r_orig[k];
+                            while (tm) {
+                                const int c = portable_ctz32(tm);
+                                tm &= tm - 1u;
+                                const int32_t ti = lq.start + c;
+                                double d = 0.0;
+                                bool is_front = false;
+                                if (hit_tri_signed(tdata[ti], orig, r_dir[k], t_min, d, is_front)) {
+                                    if (is_front) {
+                                        if (d < r_min_tf[k]) {
+                                            r_min_tf[k] = d;
+                                            last_front[ro] = ti;
+                                            if (r_min_tf[k] < r_max_tb[k]) {
+                                                alive &= ~(1u << k);
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        if (d > r_max_tb[k]) {
+                                            r_max_tb[k] = d;
+                                            last_back[ro] = ti;
+                                            if (r_min_tf[k] < r_max_tb[k]) {
+                                                alive &= ~(1u << k);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    while (unc_rays) {
+                        const int k = portable_ctz32(unc_rays);
+                        unc_rays &= unc_rays - 1u;
+                        uint32_t tm = static_cast<uint32_t>(unc_tri_mask[k]);
+                        const int32_t ro = r_orig[k];
+                        while (tm) {
+                            const int c = portable_ctz32(tm);
+                            tm &= tm - 1u;
+                            const int32_t ti = lq.start + c;
+                            double d = 0.0;
+                            bool is_front = false;
+                            if (hit_tri_signed(tdata[ti], orig, r_dir[k], t_min, d, is_front)) {
+                                if (is_front) {
+                                    if (d < r_min_tf[k]) {
+                                        r_min_tf[k] = d;
+                                        last_front[ro] = ti;
+                                        if (r_min_tf[k] < r_max_tb[k]) {
+                                            alive &= ~(1u << k);
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    if (d > r_max_tb[k]) {
+                                        r_max_tb[k] = d;
+                                        last_back[ro] = ti;
+                                        if (r_min_tf[k] < r_max_tb[k]) {
+                                            alive &= ~(1u << k);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const int32_t end = lf.start + lf.count;
+                uint32_t rm = mask;
+                while (rm) {
+                    const int k = portable_ctz32(rm);
+                    rm &= rm - 1u;
+                    const int32_t ro = r_orig[k];
+                    for (int32_t i = lf.start; i < end; ++i) {
+                        double d = 0.0;
+                        bool is_front = false;
+                        if (hit_tri_signed(tdata[i], orig, r_dir[k], t_min, d, is_front)) {
+                            if (is_front) {
+                                if (d < r_min_tf[k]) {
+                                    r_min_tf[k] = d;
+                                    last_front[ro] = i;
+                                    if (r_min_tf[k] < r_max_tb[k]) {
+                                        alive &= ~(1u << k);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                if (d > r_max_tb[k]) {
+                                    r_max_tb[k] = d;
+                                    last_back[ro] = i;
+                                    if (r_min_tf[k] < r_max_tb[k]) {
+                                        alive &= ~(1u << k);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            const QNode& qn = qdata[cur];
+            const __m128 dhy = _mm_sub_ps(_mm_load_ps(qn.hy), voy);
+            const uint32_t vmask =
+                static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(dhy, _mm_set1_ps(-2e-4f)))) &
+                static_cast<uint32_t>(qn.valid_mask);
+            if (!vmask) continue;
+            const __m128 dlx = _mm_sub_ps(_mm_load_ps(qn.lx), vox);
+            const __m128 dhx = _mm_sub_ps(_mm_load_ps(qn.hx), vox);
+            const __m128 dly = _mm_sub_ps(_mm_load_ps(qn.ly), voy);
+            const __m128 dlz = _mm_sub_ps(_mm_load_ps(qn.lz), voz);
+            const __m128 dhz = _mm_sub_ps(_mm_load_ps(qn.hz), voz);
+
+            uint32_t child_masks[4] = {0, 0, 0, 0};
+            uint32_t any_child = 0u;
+            uint32_t rm = mask;
+            while (rm) {
+                const int k = portable_ctz32(rm);
+                rm &= rm - 1u;
+                const __m128 vix = _mm_set1_ps(r_ix[k]);
+                const __m128 viy = _mm_set1_ps(r_iy[k]);
+                const __m128 viz = _mm_set1_ps(r_iz[k]);
+                const __m128 tx0 = _mm_mul_ps(dlx, vix);
+                const __m128 tx1 = _mm_mul_ps(dhx, vix);
+                __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
+                __m128 tmax = _mm_max_ps(tx0, tx1);
+                const __m128 ty0 = _mm_mul_ps(dly, viy);
+                const __m128 ty1 = _mm_mul_ps(dhy, viy);
+                tmin = _mm_max_ps(tmin, _mm_min_ps(ty0, ty1));
+                tmax = _mm_min_ps(tmax, _mm_max_ps(ty0, ty1));
+                const __m128 tz0 = _mm_mul_ps(dlz, viz);
+                const __m128 tz1 = _mm_mul_ps(dhz, viz);
+                tmin = _mm_max_ps(tmin, _mm_min_ps(tz0, tz1));
+                tmax = _mm_min_ps(tmax, _mm_max_ps(tz0, tz1));
+                const __m128 tmax_abs = _mm_andnot_ps(vsign, tmax);
+                const __m128 tmax_pad = _mm_add_ps(_mm_add_ps(tmax, _mm_mul_ps(tmax_abs, v2e4)), vabs);
+                uint32_t cm = static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(tmax_pad, tmin))) & vmask;
+                any_child |= cm;
+                const uint32_t bit = 1u << k;
+                if (cm & 1u) child_masks[0] |= bit;
+                if (cm & 2u) child_masks[1] |= bit;
+                if (cm & 4u) child_masks[2] |= bit;
+                if (cm & 8u) child_masks[3] |= bit;
+            }
+            if (!any_child) continue;
+            const __m128 cx = _mm_add_ps(dlx, dhx);
+            const __m128 cy = _mm_add_ps(dly, dhy);
+            const __m128 cz = _mm_add_ps(dlz, dhz);
+            alignas(16) float cdist2[4];
+            _mm_store_ps(cdist2, _mm_add_ps(_mm_add_ps(_mm_mul_ps(cx, cx), _mm_mul_ps(cy, cy)), _mm_mul_ps(cz, cz)));
+            int32_t hch[4];
+            uint32_t hm[4];
+            float hd[4];
+            int nh = 0;
+            for (int c = 0; c < 4; ++c) {
+                if (any_child & (1u << c)) {
+                    const float dc = cdist2[c];
+                    int j = nh++;
+                    while (j > 0 && hd[j - 1] < dc) {
+                        hd[j] = hd[j - 1];
+                        hch[j] = hch[j - 1];
+                        hm[j] = hm[j - 1];
+                        --j;
+                    }
+                    hd[j] = dc;
+                    hch[j] = qn.child[c];
+                    hm[j] = child_masks[c];
+                }
+            }
+            for (int i = 0; i < nh; ++i) stack[sp++] = {hch[i], hm[i]};
+        }
     }
 #endif
 
@@ -1482,13 +1893,38 @@ static void body_sky_query_range_impl(
     const double inf_d = std::numeric_limits<double>::infinity();
 
     int32_t order_stack[128];
+    int32_t lf_stack[128], lb_stack[128], lf_e_stack[128], lb_e_stack[128];
     int32_t* ray_order = n_rays <= 128
         ? order_stack
         : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
-    if (!ray_order) return;
+    int32_t* last_front = n_rays <= 128 ? lf_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    int32_t* last_back = n_rays <= 128 ? lb_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_rays) * sizeof(int32_t)));
+    if (!ray_order || !last_front || !last_back || !lf_e || !lb_e) {
+        if (ray_order != order_stack) std::free(ray_order);
+        if (last_front != lf_stack) std::free(last_front);
+        if (last_back != lb_stack) std::free(last_back);
+        if (lf_e != lf_e_stack) std::free(lf_e);
+        if (lb_e != lb_e_stack) std::free(lb_e);
+        return;
+    }
     build_coherent_ray_order_4(hemi, n_rays, ray_order);
+    for (int32_t r = 0; r < n_rays; ++r) {
+        last_front[r] = -1;
+        last_back[r] = -1;
+        lf_e[r] = -1;
+        lb_e[r] = -1;
+    }
 
-#if !DSFF_HAS_SSE2
+#if DSFF_HAS_SSE2
+    Vec3 r_dir[32];
+    float r_dx[32], r_dy[32], r_dz[32];
+    float r_ix[32], r_iy[32], r_iz[32];
+    int32_t r_orig[32];
+    double r_min_tf[32], r_max_tb[32];
+    const CompactTri* base_tdata = bvh.tris.data;
+#else
     int32_t last_front_arr[64];
     int32_t last_back_arr[64];
     for (int i = 0; i < 64; ++i) {
@@ -1547,6 +1983,27 @@ static void body_sky_query_range_impl(
         const __m128 voy = _mm_set1_ps(oy);
         const __m128 voz = _mm_set1_ps(oz);
         const __m128 vo_l1 = _mm_set1_ps(o_l1);
+        int32_t na = 0;
+        auto flush_sse2 = [&]() {
+            if (na == 0) return;
+            uint32_t alive = (na == 32) ? 0xFFFFFFFFu : ((1u << na) - 1u);
+            if (extra_bvh) {
+                extra_bvh->solid_hit_packet_sse2(
+                    orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
+                    r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
+                    r_min_tf, r_max_tb, alive, lf_e, lb_e
+                );
+            }
+            if (alive) {
+                bvh.solid_hit_packet_sse2(
+                    orig, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN,
+                    r_dir, r_dx, r_dy, r_dz, r_ix, r_iy, r_iz, r_orig,
+                    r_min_tf, r_max_tb, alive, last_front, last_back
+                );
+            }
+            open_sky += portable_popcnt4(alive);
+            na = 0;
+        };
         for (int32_t ri = 0; ri < n_rays; ++ri) {
             const int32_t r = ray_order[ri];
             const double hu = hemi[r * 3 + 0];
@@ -1561,15 +2018,43 @@ static void body_sky_query_range_impl(
             };
             double min_tf = inf_d;
             double max_tb = -1.0;
-            bool blocked = false;
-            if (extra_bvh) {
-                blocked = extra_bvh->solid_hit_one_sse2(orig, dir, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN, min_tf, max_tb);
+            if (!extra_bvh) {
+                const int32_t lf = last_front[r];
+                if (lf >= 0) {
+                    double d = 0.0;
+                    bool is_front = false;
+                    if (hit_tri_signed(base_tdata[lf], orig, dir, T_MIN, d, is_front)) {
+                        if (is_front) min_tf = d;
+                        else max_tb = d;
+                    }
+                }
+                const int32_t lb = last_back[r];
+                if (lb >= 0 && lb != lf) {
+                    double d = 0.0;
+                    bool is_front = false;
+                    if (hit_tri_signed(base_tdata[lb], orig, dir, T_MIN, d, is_front)) {
+                        if (is_front) {
+                            if (d < min_tf) min_tf = d;
+                        } else {
+                            if (d > max_tb) max_tb = d;
+                        }
+                    }
+                }
+                if (min_tf < max_tb) continue;
             }
-            if (!blocked) {
-                blocked = bvh.solid_hit_one_sse2(orig, dir, vox, voy, voz, vo_l1, orig_ok_f32, T_MIN, min_tf, max_tb);
-            }
-            if (!blocked) ++open_sky;
+            r_dir[na] = dir;
+            r_dx[na] = static_cast<float>(dir.x);
+            r_dy[na] = static_cast<float>(dir.y);
+            r_dz[na] = static_cast<float>(dir.z);
+            r_ix[na] = static_cast<float>(std::fabs(dir.x) > 1e-18 ? 1.0 / dir.x : (dir.x < 0.0 ? -1e18 : 1e18));
+            r_iy[na] = static_cast<float>(std::fabs(dir.y) > 1e-18 ? 1.0 / dir.y : (dir.y < 0.0 ? -1e18 : 1e18));
+            r_iz[na] = static_cast<float>(std::fabs(dir.z) > 1e-18 ? 1.0 / dir.z : (dir.z < 0.0 ? -1e18 : 1e18));
+            r_orig[na] = r;
+            r_min_tf[na] = min_tf;
+            r_max_tb[na] = max_tb;
+            if (++na == 32) flush_sse2();
         }
+        flush_sse2();
 #else
         (void)o_l1;
         (void)orig_ok_f32;
@@ -1603,6 +2088,10 @@ static void body_sky_query_range_impl(
     }
 
     if (ray_order != order_stack) std::free(ray_order);
+    if (last_front != lf_stack) std::free(last_front);
+    if (last_back != lb_stack) std::free(last_back);
+    if (lf_e != lf_e_stack) std::free(lf_e);
+    if (lb_e != lb_e_stack) std::free(lb_e);
 }
 
 #if DSFF_HAS_THREADS

@@ -100,13 +100,15 @@ struct alignas(16) QNode {
 };
 
 // 8-wide BVH node with conservative float32 child AABBs (SoA, 232 bytes, direct AVX2 loads).
+// `hy` and `valid_mask` sit in cache line 0 so the upward-ray `dhy >= -2e-4` pre-cull touches 1 line on miss.
 struct alignas(32) ONode {
-    float lx[8], hx[8];
-    float ly[8], hy[8];
-    float lz[8], hz[8];
-    int32_t child[8];
+    float hy[8];
     int32_t valid_mask;
     int32_t n_children;
+    float lx[8], hx[8];
+    float ly[8];
+    float lz[8], hz[8];
+    int32_t child[8];
 };
 
 constexpr int32_t CHILD_EMPTY = INT32_MIN;
