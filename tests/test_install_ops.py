@@ -206,6 +206,21 @@ class InstallOpsTest(unittest.TestCase):
         apply({"forza.fh1." + k: v for k, v in old.items()})
         self.assertEqual(self._ids(), old)
 
+    def test_replace_high_id_map_and_restore_with_older_plugin(self):
+        keys = ["forza.fh1.CAR_A_10", "forza.fh1.CAR_B_10"]
+        ids = self.tmp / "extended.json"
+        ids.write_text(json.dumps(dict(zip(keys, [1000, 2200], strict=True))), encoding="utf-8")
+        before = _tree(self.game)
+        with self.assertRaisesRegex(install_ops.InstallError, "archive.roster_2k"):
+            install_ops.install_build(self._opts(force=True, roster_ids=ids), log=lambda _: None)
+        self.assertEqual(_tree(self.game), before)
+        extended = self._make_plugin(b"archive.packages archive.ids lua.packages archive.roster_2k")
+        install_ops.install_build(self._opts(force=True, asi_path=extended, roster_ids=ids), log=lambda _: None)
+        self.assertEqual(self._ids(), {"CAR_A_10": 1000, "CAR_B_10": 2200})
+        ids.write_text(json.dumps(dict(zip(keys, [500, 501], strict=True))), encoding="utf-8")
+        install_ops.install_build(self._opts(force=True, roster_ids=ids), log=lambda _: None)
+        self.assertEqual(self._ids(), {"CAR_A_10": 500, "CAR_B_10": 501})
+
     def test_extended_ids_checked_before_replacement(self):
         state = self.game / car_manager.CARS_DIR / car_manager.STATE
         state.parent.mkdir(parents=True)
@@ -222,7 +237,6 @@ class InstallOpsTest(unittest.TestCase):
                 with self.assertRaisesRegex(install_ops.InstallError, message):
                     install_ops.install_build(self._opts(force=True), log=lambda _: None)
                 self.assertEqual(_tree(self.game), before)
-
 
     def test_install_status_and_uninstall_with_foreign_bootstrap_and_hook(self):
         foreign_bootstrap = self.game / LUA / "bootstrap.lua"

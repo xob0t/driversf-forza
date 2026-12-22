@@ -506,8 +506,7 @@ def check_build_packages(build: Path) -> tuple[list[Path], dict[str, Any]]:
     return files, manifest
 
 
-def _check_install_ids(game: Path, packages: list[Path], plugin: Path) -> None:
-    """Check retained reservations and free IDs before removing a previous install."""
+def _retained_ids(game: Path) -> dict[str, int]:
     from dsfforza.build import car_manager
 
     # Constructing a Manager can upgrade an older state on disk. Preflight
@@ -524,6 +523,16 @@ def _check_install_ids(game: Path, packages: list[Path], plugin: Path) -> None:
     ids = car_manager.merged_cars(ported)
     if state.exists():
         ids.update(json.loads(state.read_text(encoding="utf-8"))["ids"])
+    return ids
+
+
+def _check_install_ids(
+    game: Path, packages: list[Path], plugin: Path, roster_ids: dict[str, int] | None = None
+) -> None:
+    """Check the effective ID map before removing a previous install."""
+    from dsfforza.build import car_manager
+
+    ids = _retained_ids(game) if roster_ids is None else roster_ids
     # The merged archive may be replaced by its backup before allocation.
     # A restored file can have the same size and mtime, so do not cache this read.
     taken = car_manager.read_archive_ids(game / car_manager.ARCHIVE) | car_manager.reserved_ids() | set(ids.values())
@@ -799,7 +808,9 @@ def _roster_ids(path: Path, files: list[Path], game: Path) -> dict[str, int]:
     if not isinstance(ids, dict) or not {p.stem for p in files}.issubset(ids):
         raise InstallError("The roster ID map must cover every package")
     available = (
-        set(car_manager.id_order()) - car_manager.reserved_ids() - car_manager.archive_ids(game / car_manager.ARCHIVE)
+        set(car_manager.id_order())
+        - car_manager.reserved_ids()
+        - car_manager.read_archive_ids(game / car_manager.ARCHIVE)
     )
     if any(
         not dsfcar.KEY.fullmatch(key) or type(value) is not int or value not in available for key, value in ids.items()
@@ -1667,7 +1678,7 @@ def install_build(
         roster_ids = _roster_ids(opts.roster_ids, package_files, game)
         log(f"Replacing the ID map with {len(roster_ids)} reservations. Save flags follow IDs.")
     asi_file, ini_text = resolve_plugin(opts.asi_path, package_files, repo=opts.repo)
-    _check_install_ids(game, package_files, asi_file)
+    _check_install_ids(game, package_files, asi_file, roster_ids)
     has_lua_bootstrap = plugin_has_lua_bootstrap(asi_file)
     existing = read_install_record(game, strict=True)
     our_bootstrap_sha = sha256(Path(opts.repo) / "tools" / "game" / "lua" / "player" / "bootstrap.lua")
