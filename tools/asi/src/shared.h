@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-// Installed package IDs, including the upper bound. The vanilla archive owns
+// Number of slots indexed by installed ID, including slot zero. The vanilla archive owns
 // 150 IDs, Felony Rework reserves two, and the virtual garage has 2048 pictures.
 // Keep this in step with car_manager.py. See research/roster-2k.md.
 enum { kModelCount = 1 + 150 + 2 + 2048 };

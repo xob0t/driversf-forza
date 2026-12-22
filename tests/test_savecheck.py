@@ -94,3 +94,15 @@ def test_read_side_round_trip_and_corruption():
         p.write_bytes(bytes(corrupt))
         side = savecheck.read_side(p)
         assert side["problems"] and "hash differs" in side["problems"][0]
+
+
+def test_read_side_extended_roster_and_count_limit():
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "dsfcars-garage.dat"
+        entries = [(i, 0x3B, 0x7) for i in range(2201)]
+        p.write_bytes(_make_side(entries))
+        side = savecheck.read_side(p)
+        assert side["problems"] == []
+        assert side["entries"][2200] == (0x3B, 0x7)
+        p.write_bytes(_make_side([*entries, (2201, 0x3B, 0x7)]))
+        assert savecheck.read_side(p)["problems"]

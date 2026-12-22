@@ -2113,10 +2113,11 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
     uint8_t* p = (uint8_t*)h_ptr(reader, nullptr, index);
     *(uint8_t**)(self + 0x72F4) = p;
     *(uint8_t**)(self + 0x72F8) = p + 0x1C;
-    if (!g_pkg_first || (Reader*)(self + 0x10) != g_veh_reader) return;
+    if ((Reader*)(self + 0x10) != g_veh_reader) return;
+    g_lod_stride = kOldStride;  // a new world may have failed to extend the root
+    if (!g_pkg_first) return;
     uint32_t count = *(uint16_t*)(p + 2);
     const uint16_t* rec = (const uint16_t*)(p + 0x1C);
-    g_lod_stride = kOldStride;
     // A merged archive always uses the disc convention. Validate before
     // changing any keys, including those of the 150 original vehicles.
     if (g_wide_packages) {
@@ -2135,9 +2136,12 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
         q->listed = false;
         bool clash = false;
         for (uint32_t i = 0; i < count && !clash; i++) {
-            if (g_wide_packages) clash = rec[i * 3] % kOldStride == q->id;
-            else for (int k = 0; k < 3; k++)
-                if (rec[i * 3] == q->id + 1000 * k) clash = true;
+            if (g_wide_packages) {
+                clash = rec[i * 3] % kOldStride == q->id;
+            } else {
+                for (int k = 0; k < 3; k++)
+                    if (rec[i * 3] == q->id + kOldStride * k) clash = true;
+            }
         }
         for (uint32_t i = 0; i < j && !clash; i++)
             if (g_pkgs[i].listed && g_pkgs[i].id == q->id) clash = true;
@@ -3242,7 +3246,7 @@ static bool patch_package_sites()
     memcpy(hooks[1].old, kSslpExpect, 5);
     memcpy(hooks[2].old, kVsctExpect, 5);
     if (!hooks_match("packages: sites", hooks, n)) {
-        dsf_log("packages: 005A13C4/005A0B50/0086C630 are not the vanilla code; no car packages");
+        dsf_log("packages: unexpected code at a required package hook; no car packages");
         return false;
     }
     if (!apply_hooks("packages: sites", hooks, n)) return false;
@@ -4860,6 +4864,10 @@ int mod_archive_pkg_selftest(const char* dir)
                 ST_CHECK(*(uint32_t*)(lod + 8) == expected[i]);
             }
         }
+        g_pkg_first = 0;  // failed root extension on reload, stock table only
+        h_sslp_load(sp.self, nullptr, &ssic, 0);
+        ST_CHECK(g_lod_stride == 1000 && *(uint8_t**)(sp.self + 0x72F4) == data);
+        g_pkg_first = 453;
         data[0x1C + 4] = 2;  // inconsistent kind, retain the original table and stride
         h_sslp_load(sp.self, nullptr, &ssic, 0);
         ST_CHECK(g_lod_stride == 1000 && *(uint8_t**)(sp.self + 0x72F4) == data && !archive_packages_active());
