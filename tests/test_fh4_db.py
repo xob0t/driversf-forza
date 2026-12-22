@@ -191,9 +191,58 @@ class Stock(unittest.TestCase):
     def test_unsupported_tyre(self):
         with zipfile.ZipFile(self.library / "tire_a.zip", "w") as z:
             z.writestr("tireLF_a.modelbin", b"")
-        with self.assertRaisesRegex(ValueError, "tireL_"):
-            fh4.stock(self.cars, self.db, [self.row], self.out)
+        with self.assertRaisesRegex(ValueError, "tireLR_"):
+            fh4.stock(self.cars, self.db, [self.row], self.out, skip_split_tyres=True)
         self.assertFalse(self.out.exists())
+
+    def test_split_tyres_are_reported_and_opt_in(self):
+        self.sql("""
+            INSERT INTO Data_Car SELECT 425,'SECOND',1997,195,50,16,345,45,17,26,NULL,
+                'Test', 'Second' FROM Data_Car;
+            INSERT INTO List_UpgradeTireCompound VALUES(425,1,'Pair');
+        """)
+        with zipfile.ZipFile(self.cars / "SECOND.zip", "w"):
+            pass
+        with zipfile.ZipFile(self.library / "tire_Pair.zip", "w") as z:
+            z.writestr("tireLF_pair.modelbin", b"")
+            z.writestr("tireLR_pair.modelbin", b"")
+        selection = [self.row, {"media": "SECOND", "host": 251}]
+        with patch.object(
+            fh4,
+            "scene_file",
+            side_effect=lambda _ns, _z, media: SimpleNamespace(ordinal=425 if media == "SECOND" else 424),
+        ):
+            with self.assertRaisesRegex(ValueError, "SECOND.*split"):
+                fh4.stock(self.cars, self.db, selection, self.out)
+            self.assertFalse(self.out.exists())
+            fh4.stock(self.cars, self.db, selection, self.out, skip_split_tyres=True)
+        specs = json.loads((self.out / "specifications.json").read_text())
+        self.assertEqual([s["media"] for s in specs], ["MAZ_RX7_97"])
+        first, second = json.loads((self.out / "stock.json").read_text())
+        self.assertNotIn("skipped", first)
+        self.assertIn("Pair", second["skipped"])
+        self.assertEqual(second["rows"]["Data_Car"][0]["RearTireWidthMM"], 345)
+
+    def test_motor_and_friction_sources(self):
+        self.sql("""
+            DELETE FROM List_UpgradeEngine;
+            CREATE TABLE List_UpgradeMotor(Ordinal,MotorID,IsStock);
+            INSERT INTO List_UpgradeMotor VALUES(424,45,1),(424,46,0);
+            CREATE TABLE Data_Motor(MotorID,TorqueCurveFullThrottleID);
+            INSERT INTO Data_Motor VALUES(45,74),(46,73);
+            CREATE TABLE List_UpgradeMotorParts(MotorID,IsStock,TorqueScale);
+            INSERT INTO List_UpgradeMotorParts VALUES(45,1,1.0),(45,0,1.2);
+            ALTER TABLE List_UpgradeTireCompound ADD COLUMN TireCompoundID;
+            UPDATE List_UpgradeTireCompound SET TireCompoundID=5 WHERE IsStock=1;
+            CREATE TABLE List_TireCompound(TireCompoundID, MomentInertia);
+            INSERT INTO List_TireCompound VALUES(5,1.6),(6,1.7);
+        """)
+        with fh4_db.connect(self.db) as db:
+            rows = fh4_db.source_rows(db, fh4_db.car_row(db, "maz_rx7_97", 424))
+        self.assertNotIn("Data_Engine", rows)
+        self.assertEqual(rows["List_TorqueCurve"], [{"TorqueCurveID": 74, "v0": 0.9}])
+        self.assertEqual(rows["List_UpgradeMotorParts"], [{"MotorID": 45, "IsStock": 1, "TorqueScale": 1.0}])
+        self.assertEqual(rows["List_TireCompound"], [{"TireCompoundID": 5, "MomentInertia": 1.6}])
 
     def test_read_only(self):
         with fh4_db.connect(self.db) as db, self.assertRaises(sqlite3.OperationalError):

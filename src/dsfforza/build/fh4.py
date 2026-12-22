@@ -318,13 +318,23 @@ def _archive(folder, stem):
     return matches[0]
 
 
-def _compound(cars, model, media):
+def _compound(cars, model, media, *, allow_split=False):
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", model):
         raise ValueError(f"{media}: expected one stock tyre model, or use --tyre-model with build")
     path = _archive(cars / "_library/scene/tires", f"tire_{model}")
     with zipfile.ZipFile(path) as z:
-        member(z, f"tireL_{model}.modelbin")
-    return path.stem.removeprefix("tire_")
+        standard = f"tireL_{model}.modelbin"
+        names = {name.casefold() for name in z.namelist()}
+        # FH4 ships some dual rear wheels as separate axle models. Never
+        # stretch the LF model onto the rear or accept an incomplete pair.
+        if standard.casefold() not in names and f"tirelf_{model}.modelbin".casefold() in names:
+            member(z, f"tireLF_{model}.modelbin")
+            member(z, f"tireLR_{model}.modelbin")
+            if not allow_split:
+                raise ValueError(f"{media}: {path.name} uses unsupported split front and rear tyres")
+            return path.stem[len("tire_") :], True
+        member(z, standard)
+    return path.stem[len("tire_") :], False
 
 
 def _strings(cars):
@@ -370,7 +380,7 @@ def specification(args):
     if not model or not re.fullmatch(r"[A-Za-z0-9_-]+", model):
         raise ValueError("Supply --tyre-model from the installed tire_<model>.zip library")
     if args.db:
-        model = _compound(args.cars, model, path.stem)
+        model, _ = _compound(args.cars, model, path.stem)
     if any(x is not None and (not math.isfinite(x) or x <= 0) for x in (args.speed_kmh, args.tach_rpm)):
         raise ValueError("Dial endpoints must be finite and positive")
     return Spec(
@@ -420,9 +430,9 @@ def fleet_specs(rows):
     return specs
 
 
-def _stock_car(cars, ns, db, strings, source, row):
+def _stock_car(cars, ns, db, strings, source, row, *, skip_split_tyres):
     path = _archive(cars, row.get("media"))
-    with zipfile.ZipFile(path) as z:
+    with zipfile.ZipFile(path) as z, contextlib.redirect_stdout(io.StringIO()) as warnings:
         ordinal = scene_file(ns, z, path.stem).ordinal
     expected = row.get("ordinal", ordinal)
     if type(expected) is not int or expected != ordinal:
@@ -430,6 +440,7 @@ def _stock_car(cars, ns, db, strings, source, row):
     car = fh4_db.car_row(db, path.stem, ordinal)
     make, model, short = strings.names(car)
     year, front, rear, compound = fh4_db.dimensions(db, car)
+    model_name, split = _compound(cars, compound, path.stem, allow_split=skip_split_tyres)
     spec = Spec(
         path.stem,
         ordinal,
@@ -438,30 +449,44 @@ def _stock_car(cars, ns, db, strings, source, row):
         year,
         row.get("host"),
         list(front),
-        _compound(cars, compound, path.stem),
+        model_name,
         source + " + EN.zip",
         row.get("speed_kmh"),
         row.get("tach_rpm"),
         list(rear),
     )
-    return asdict(spec), {"media": path.stem, "model_short": short, "rows": fh4_db.source_rows(db, car)}
+    report = {"media": path.stem, "model_short": short, "rows": fh4_db.source_rows(db, car)}
+    if warnings.getvalue():
+        report["reader_warnings"] = warnings.getvalue().splitlines()
+    if split:
+        report["skipped"] = f"{model_name} uses unsupported split front and rear tyres"
+    return asdict(spec), report
 
 
-def stock(cars, database, rows, out):
+def stock(cars, database, rows, out, *, skip_split_tyres=False):
     """Refresh source metadata, retaining only the selected hosts and measured dial endpoints."""
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         raise ValueError("Supply a nonempty list of FH4 selections with media and host")
     ns = reader()
     strings = _strings(cars)
     with fh4_db.connect(database) as db:
-        pairs = [_stock_car(cars, ns, db, strings, database.name, row) for row in rows]
-    specs, reports = zip(*pairs, strict=True)
-    fleet_specs(list(specs))
+        pairs = [
+            _stock_car(cars, ns, db, strings, database.name, row, skip_split_tyres=skip_split_tyres) for row in rows
+        ]
+    fleet_specs([spec for spec, _ in pairs])
+    specs = [spec for spec, entry in pairs if "skipped" not in entry]
+    reports = [entry for _, entry in pairs]
+    if not specs:
+        raise ValueError("All selected cars use unsupported split tyres")
     manifest = json.dumps(specs, indent=2, allow_nan=False)
     report = json.dumps(reports, indent=2, allow_nan=False)
     out.mkdir(parents=True, exist_ok=False)
     (out / "stock.json").write_text(report, encoding="utf-8")
     (out / "specifications.json").write_text(manifest, encoding="utf-8")
+    for entry in reports:
+        if "skipped" in entry:
+            print(f"Skipped {entry['media']}: {entry['skipped']}")
+    print(f"Prepared {len(specs)} of {len(reports)} specifications in {out}")
 
 
 def _fleet_worker(task):
@@ -539,6 +564,11 @@ def parser():
     refresh.add_argument("--manifest", type=Path, required=True, help="JSON array with media and DSF host per car")
     refresh.add_argument("--db", type=Path, required=True)
     refresh.add_argument(
+        "--skip-split-tyres",
+        action="store_true",
+        help="Keep separate LF/LR tyre models in stock.json only and list the omitted cars",
+    )
+    refresh.add_argument(
         "--out", type=Path, required=True, help="Fresh directory for specifications.json and stock.json"
     )
     for cmd in (survey, build, batch, refresh):
@@ -583,7 +613,13 @@ def main(argv=None):
             return
         if args.command == "stock":
             with jobpool.acquire("FH4 stock"):
-                stock(args.cars, args.db, json.loads(args.manifest.read_text(encoding="utf-8-sig")), args.out)
+                stock(
+                    args.cars,
+                    args.db,
+                    json.loads(args.manifest.read_text(encoding="utf-8-sig")),
+                    args.out,
+                    skip_split_tyres=args.skip_split_tyres,
+                )
             return
         if args.command == "fleet":
             specs = fleet_specs(json.loads(args.manifest.read_text(encoding="utf-8-sig")))

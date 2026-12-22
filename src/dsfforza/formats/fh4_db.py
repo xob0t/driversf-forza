@@ -144,10 +144,11 @@ def dimensions(db, car):
 
 # Preserve the source columns and units. Only follow relationships present in
 # the supplied export. These are inputs for #924, not DSF handling constants.
-# The body join follows the FH4 scene reader. For the other optional joins
-# see build/handling.py:_read_car. No conversions from older titles run here.
+# Confirmed on the Steam export (research/fh4-import.md, Full export).
+# The four EVs link to the torque curve through Data_Motor instead of a camshaft.
 _LINKS = (
     ("List_UpgradeTireCompound", "Ordinal", "Data_Car", "Id"),
+    ("List_TireCompound", "TireCompoundID", "List_UpgradeTireCompound", "TireCompoundID"),
     ("List_UpgradeCarBody", "Ordinal", "Data_Car", "Id"),
     ("Data_CarBody", "Id", "List_UpgradeCarBody", "CarBodyID"),
     ("List_UpgradeCarBodyWeight", "CarBodyID", "List_UpgradeCarBody", "CarBodyID"),
@@ -155,6 +156,10 @@ _LINKS = (
     ("Data_Engine", "EngineID", "List_UpgradeEngine", "EngineID"),
     ("List_UpgradeEngineCamshaft", "EngineID", "List_UpgradeEngine", "EngineID"),
     ("List_TorqueCurve", "TorqueCurveID", "List_UpgradeEngineCamshaft", "TorqueCurveFullThrottleID"),
+    ("List_UpgradeMotor", "Ordinal", "Data_Car", "Id"),
+    ("Data_Motor", "MotorID", "List_UpgradeMotor", "MotorID"),
+    ("List_UpgradeMotorParts", "MotorID", "List_UpgradeMotor", "MotorID"),
+    ("List_TorqueCurve", "TorqueCurveID", "Data_Motor", "TorqueCurveFullThrottleID"),
     ("List_UpgradeDrivetrain", "Ordinal", "Data_Car", "Id"),
     ("Data_Drivetrain", "DrivetrainID", "List_UpgradeDrivetrain", "DrivetrainID"),
     ("List_UpgradeDrivetrainTransmission", "DrivetrainID", "List_UpgradeDrivetrain", "DrivetrainID"),
@@ -186,7 +191,7 @@ def source_rows(db, car):
             if parent_id.lower() in set(map(str.lower, row.keys())) and row[parent_id] is not None:
                 keys[row[parent_id]] = None
         if keys and (matches := _stock_rows(db, table, field, keys)):
-            rows[table] = matches
+            rows.setdefault(table, []).extend(matches)
     return {
         table: [{k: v for k, v in dict(r).items() if not isinstance(v, bytes)} for r in group]
         for table, group in rows.items()
