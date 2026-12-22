@@ -1047,7 +1047,31 @@ def _wheel_models(lib, scene, source, size, hidden, *, rear):
             yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, shift, rear
 
 
-def models(lib, scene, cars, spec, *, hidden=()):
+def tyre_sources(cars, spec, *, hidden=()):
+    """Front tyre bytes and an optional rear source requiring independent axle fits."""
+    name = spec.tyre_model
+    with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{name}.zip") as z:
+        common = f"tireL_{name}.modelbin"
+        if common.casefold() not in {path.casefold() for path in z.namelist()}:
+            return z.read(member(z, f"tireLF_{name}.modelbin")), z.read(member(z, f"tireLR_{name}.modelbin"))
+        front = z.read(member(z, common))
+    # A shared tyre file is a morph basis. Scaling a finished front
+    # wheel to the rear tyre would also scale its rim and rotor, even
+    # when the rim diameter is unchanged. See research/fh4-tyres.md.
+    separate = hidden or tuple(spec.rear_tyre or spec.tyre) != tuple(spec.tyre)
+    return front, front if separate else None
+
+
+def _distinct_rims(scene):
+    paths = {
+        m.path
+        for m in scene.part_wheels.models
+        if m.draw_groups & EXTERIOR and spindle(m.bone_name) in ("spindleLF", "spindleLR")
+    }
+    return len(paths) > 1
+
+
+def models(lib, scene, tyres, spec, *, hidden=()):
     for md in stock(scene):
         kind = part_type(md.type)
         if not md.draw_groups & (EXTERIOR | COCKPIT) or kind in ("ControlArm", "Plate", "Wheels"):
@@ -1057,19 +1081,11 @@ def models(lib, scene, cars, spec, *, hidden=()):
         model = fh4_paint.apply(lib, md)
         model.draw_groups = md.draw_groups
         yield kind, model, md.levels_of_detail, 0, False
-    name = spec.tyre_model
-    with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{name}.zip") as z:
-        common = f"tireL_{name}.modelbin"
-        split = common.casefold() not in {path.casefold() for path in z.namelist()}
-        front = z.read(member(z, f"tireLF_{name}.modelbin" if split else common))
-        rear = z.read(member(z, f"tireLR_{name}.modelbin")) if split else front
+    front, rear = tyres
     yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False)
-    # A shared tyre file is a morph basis. Scaling a finished front
-    # wheel to the rear tyre would also scale its rim and rotor, even
-    # when the rim diameter is unchanged. See research/fh4-tyres.md.
-    rear_size = spec.rear_tyre or spec.tyre
-    if split or hidden or tuple(rear_size) != tuple(spec.tyre):
-        yield from _wheel_models(lib, scene, rear, rear_size, hidden, rear=True)
+    if rear is not None or _distinct_rims(scene):
+        source = front if rear is None else rear
+        yield from _wheel_models(lib, scene, source, spec.rear_tyre or spec.tyre, hidden, rear=True)
 
 
 def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
@@ -1324,9 +1340,9 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
-def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
+def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
-    parts = list(models(lib, scene, cars, spec, hidden=hidden))
+    parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
     panels = insert_panels(parts, panes)
     pivots.update(dial_bindings(parts, inputs))
@@ -1381,9 +1397,10 @@ def read_car(cars, folder, spec, *, layout=None):
         )
         lib = Library(stack, cars, z, ns, spec.media)
         hidden = _placeholders(lib, scene)
+        tyres = tyre_sources(cars, spec, hidden=hidden)
         inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
         read_parts(
-            lib, scene, cars, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden, inputs=inputs
+            lib, scene, tyres, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden, inputs=inputs
         )
         tracks = popups(z, pivots) if has_clips else {}
         dials = dict(gauges(inputs, pivots, cabin))
@@ -1395,9 +1412,15 @@ def read_car(cars, folder, spec, *, layout=None):
     rear = sections.pop("rear_wheel", None)
     body = list(sections.values())
     inputs = SceneInputs(list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None)
+    separate_tyres = tyres[1] is not None
     if rear is not None:
         rear.name = "wheel"
-        inputs.rear_wheel = [rear]
+        # Different CarScene rim paths can decode to identical sections
+        # (C-Type, MG TA). Compare all LODs including the spindle-mounted
+        # rotor. A rim change alone keeps the shared tyre's measured fit.
+        if separate_tyres or rear != wheel[0]:
+            inputs.rear_wheel = [rear]
+    if separate_tyres and rear is not None:
         inputs.tyres = {}
         for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre or spec.tyre)):
             # Same Data_Car units and shared rear-part split as wheels.axle_tyres.

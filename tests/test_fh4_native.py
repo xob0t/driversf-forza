@@ -69,11 +69,12 @@ class Native(unittest.TestCase):
             folder.mkdir(parents=True)
             with zipfile.ZipFile(folder / "tire_c.zip", "w") as z:
                 z.writestr("tireL_c.modelbin", b"")
-            self.assertEqual([m[0] for m in probe.models(lib, scene, cars, spec)], ["TireCompound"])
+            tyres = probe.tyre_sources(cars, spec)
+            self.assertEqual([m[0] for m in probe.models(lib, scene, tyres, spec)], ["TireCompound"])
             scene.part_brakes = Obj(
                 models=[Obj(bone_name="spindleLF", path="Rotor", levels_of_detail=1, transform=np.eye(4))]
             )
-            self.assertEqual([m[0] for m in probe.models(lib, scene, cars, spec)], ["TireCompound", "Brakes"])
+            self.assertEqual([m[0] for m in probe.models(lib, scene, tyres, spec)], ["TireCompound", "Brakes"])
 
     def test_fixed_bezel_cannot_rebind_popup(self):
         hinge = np.eye(4)
