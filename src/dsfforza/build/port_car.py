@@ -1342,8 +1342,8 @@ def apply_handling(
 ) -> dict:
     """Replace the clone's VO3D. mode "dsf" (default, src/dsfforza/build/handling_dsf.py): the host's
     VO3D changed only where Reflections' own fleet rules say the car's specs require
-    it, with the steering/assist/tyre/suspension sets of the most typical of the three
-    best hosts. mode "forza" (src/dsfforza/build/handling.py): mass, inertia, torque curve, gearbox,
+    it, with steering/assist/tyre/suspension sets from similar hosts. Mode "fh4"
+    applies the same rules with the FH4 export as the only donor-ranking source. Mode "forza" (src/dsfforza/build/handling.py): mass, inertia, torque curve, gearbox,
     top speed, drive split, wheelbase and CoG from Forza; springs, dampers and tyres
     scaled from the host by mass. Runs after the hub patch, so the hierarchy already
     has the Forza wheelbase."""
@@ -1357,11 +1357,11 @@ def apply_handling(
     except (SystemExit, LookupError, ValueError, sqlite3.Error) as error:
         log(f"  handling: {media} not usable in {gamedb.name} ({error}); keeping the host's")
         return {"source": "host", "error": str(error)}
-    if mode == "dsf" and host is not None:
+    if mode in ("dsf", "fh4") and host is not None:
         from dsfforza.build import handling_dsf
 
         base = handling.VO3D.parse(payload(stream, vo3d_entry))
-        params, report = handling_dsf.apply(dict(base.params), host, media, [gamedb], log=log)
+        params, report = handling_dsf.apply(dict(base.params), host, media, [gamedb], log=log, fh4=mode == "fh4")
         vo3d_entry.payload = handling.VO3D(base.spool_id, params, base.version).build()
         return report
     host = handling.Host(

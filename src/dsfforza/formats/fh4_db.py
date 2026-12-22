@@ -110,6 +110,20 @@ def _columns(db, table):
     return {r[1].lower() for r in db.execute(f"PRAGMA table_info({table})")}
 
 
+def has_powertrain(db):
+    # The older disc exports also have List_UpgradeMotor. Require the FH4
+    # seasonal tyre fields and car flags before enabling PC-only readers.
+    return (
+        {"isopenwheel", "visibleonlyifowned"} <= _columns(db, "Data_Car")
+        and {"wettiremodelname", "snowtiremodelname"} <= _columns(db, "List_UpgradeTireCompound")
+        and {"motorid", "ordinal", "isstock"} <= _columns(db, "List_UpgradeMotor")
+        and {"motorid", "numrpmentriesarray", "torquecurvefullthrottleid"} <= _columns(db, "Data_Motor")
+        and "engineid" in _columns(db, "List_UpgradeEngine")
+        and "drivetrainid" in _columns(db, "Data_Drivetrain")
+        and {"torquecurveid", "numtorquevalues"} <= _columns(db, "List_TorqueCurve")
+    )
+
+
 def car_row(db, media, ordinal):
     rows = db.execute("SELECT * FROM Data_Car WHERE Id=? AND MediaName=? COLLATE NOCASE", (ordinal, media)).fetchall()
     if len(rows) != 1:
