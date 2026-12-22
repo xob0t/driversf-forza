@@ -10,20 +10,49 @@ stage for a combined install-only build.
 ## Commands
 
 Use a fresh output directory for each run. The example variable names the
-game root containing media. A model's ordinal and media name must both
-agree with the optional SQLite Data_Car input. The older title tables used
-in these checks supply year and tyre dimensions only. The populated Steam file
-is `media/stripped/gamedbRC.slt` and cannot be queried directly here.
-A readable database with a
-unique stock List_UpgradeTireCompound.TireModelName may also supply that
-field. Otherwise specify the suffix of an installed tire_<model>.zip.
-The c selection below is experimental. The MX-5 run uses manual 205/45R17
-inputs to exercise a car absent from the older discs. Its exact in-game
-tyre specification remains unverified. Staggered sizes come from both axle rows or an explicit --rear-tyre.
+game root containing media. Supply a readable FH4 SQLite export to
+`--db`. The importer opens it read-only. It checks the archive name against
+the scene and matches both that name and the scene ordinal in Data_Car.
+It reads the year and both axle triples, selects the unique IsStock row
+in List_UpgradeTireCompound, and checks that the local tyre ZIP contains
+the left model used by the converter. The make and model come from
+`media/stripped/stringtables/EN.zip`. The DSF host still supplies physics
+and sound. Dial endpoints require independent measurements.
 
 ```powershell
 $cars = Join-Path $env:FH4_GAME_DIR 'media\cars'
+$db = 'out/db/fh4_gamedb.sqlite'
 uv run dsff fh4 list $cars
+uv run dsff fh4 build $cars --car MAZ_RX7_97 --db $db --speed-kmh 180 --tach-rpm 9000 --host 278 --out out/rx7-stock
+'[{"media":"MAZ_RX7_97","host":278,"ordinal":424,"speed_kmh":180,"tach_rpm":9000}]' | Set-Content out/selection.json -Encoding utf8
+uv run dsff fh4 stock $cars --db $db --manifest out/selection.json --out out/stock
+uv run dsff fh4 fleet $cars --manifest out/stock/specifications.json --out out/stock-build --jobs 2
+```
+
+The stock selection accepts a JSON array of media and host pairs or an
+existing fleet manifest. It checks an optional ordinal, retains host and
+optional speed_kmh and tach_rpm, and replaces the source fields. Check the
+selection yourself for traffic or placeholders. Duplicate archives, missing
+stock rows and unsupported tyre models stop the refresh before publication.
+In particular a ZIP with only separate tireLF and tireLR members needs a
+different reader. An archive match alone is insufficient.
+
+The local `stock.json` report includes the short name, Data_Car and any
+matching stock upgrade and linked rows for tyres, body, engine, camshaft,
+torque curve and drivetrain. The body link follows #931. The other optional
+joins follow the column names in build/handling.py when present and need
+checking against a full export. The report keeps multiple matches and
+omits binary fields. No DSF handling or audio values are derived from it.
+
+### Reproducing the earlier pilot builds
+
+Single builds still accept explicit `--make`, `--model` and `--tyre-model`
+overrides, recorded in the specification. With manual `--tyre`, provide
+names and year and use `--rear-tyre` for staggered sizes. The following
+commands reproduce the earlier test inputs. They use compound c even
+though the six FH4 stock rows all specify a.
+
+```powershell
 uv run dsff fh4 build $cars --car MAZ_RX7_97 --db out/db/fh1_gamedb.slt --make Mazda --model RX-7 --speed-kmh 180 --tach-rpm 9000 --tyre-model c --host 278 --out out/crx
 uv run dsff fh4 build $cars --car MAZ_Miata_94 --db out/db/fh1_gamedb.slt --make Mazda --model Miata --tyre-model c --host 278 --out out/cmi
 uv run dsff fh4 build $cars --car MAZ_RX7_90 --db out/db/fm4_gamedb.slt --make Mazda --model RX-7 --tyre-model c --host 278 --out out/cfc
@@ -53,9 +82,8 @@ empty file. The populated file is `media/stripped/gamedbRC.slt`
 lacks the [SQLite 3 file header](https://sqlite.org/fileformat2.html#the_database_header).
 Opening it read-only with immutable=1 and querying sqlite_master returned
 "file is not a database". An empty file can appear to be a new SQLite
-database. Neither result establishes the on-disk encoding. The importer
-expects a readable export. Treat its table names as a schema contract,
-not as rows verified in this build.
+database. See the [verified SQLite schema and sample rows](fh4-gamedb.md#car-and-stock-upgrade-coverage)
+in #931. The importer accepts the readable SQLite export as a separate input.
 
 The [reference reader's SQL](https://github.com/Doliman100/ForzaTech-extraction-tools/blob/d126767b4a63f4fdaa2143c4983f08a8c9974802/scripts/carbin_importer.py#L1884-L1911)
 joins Data_Car.Id to List_UpgradeTireCompound.Ordinal for IsStock=1.
@@ -65,7 +93,7 @@ compound artwork. List_UpgradeCarBody links the same ordinal to
 Data_CarBody.Id through CarBodyID for track, wheelbase and ride height.
 The local converter checks identity by ordinal and media name. It gets
 spindle positions from the scene. The 225/50R16 dimensions for ordinal
-424 on both axles were verified in FH1 and FM4 only.
+424 on both axles also match the verified FH4 row with stock compound a.
 
 Scanning fixed and upgradable part types before the reference reader
 adds any library assets gave Wheels on all 783 scenes, Brakes on 763
@@ -106,6 +134,36 @@ The RX-7 digital XAML config lists 120 mph and 10000 RPM, unlike the
 printed analogue endpoints of 180 km/h and 9000 RPM. Keep these inputs
 separate. See [the audio survey](fh4-audio.md) for the independent
 engine mapping and stock audio RPM fields.
+
+### Stock reader checks (Steam 1.478.564.0)
+
+The PC reader verified the symbolic ID of every entry in the installed
+English Data_Car and List_CarMake tables (1,566 and 252). Each of the
+783 installed scene ordinals has both car labels. Of 58 tire_*.zip files,
+52 contain the expected tireL model. Five DUALLY variants and
+tire_Spare_offRoad.zip lack that member. The intersection of these
+six with the 39 stock compounds needs checking on the full export.
+
+The local out/fh4-database/stock-samples run used a small SQLite fixture
+transcribed from the [ten published rows](fh4-gamedb.md#sample-verified-stock-rows).
+It reconstructed string references using the installed label IDs.
+It did not query the original 783-row export. Both the CLI and the Python
+reader produced byte-identical manifests and reports. Compared with the
+earlier 759-car selection, the ten matched years were unchanged, two
+make strings and six model strings changed, and all ten changed compound.
+Four changed sizes on both axles. The Track-Tor changed from 245/40R18
+and 295/35R19 to 285/45R17 and 495/85R20. The RX-7 kept 225/50R16.
+
+The before and after fleets paired those four with the 1997 RX-7. All
+ten standalone packages passed lint and validation. These individual
+packages have no port_batch merge plan or disc reference. Applying
+render_diff.vehc_digest to the three VEHC entries in each car.sp found
+changed drawn data in all five pairs. The garage sheet shows larger
+Track-Tor rear wheels, changed tyres and a new Hot Wheels badge on the
+Nash. All packages carry the same FH4 title emblem. Track signs remain
+wrong for the Isetta and Nash (rear half-track -0.4013 and -0.8823 m)
+and the Supervan (front track -0.1506 m). The scene placement code
+is unchanged. No driving or installation check was made for these pairs.
 
 ### Local data coverage (Steam 1.478.564.0)
 
@@ -405,7 +463,7 @@ Its InteriorCabin draw is civiliandriver and there is no player cabin.
 Exclude it from the player build. Story, promotional and special editions
 with different archive names count separately, even when they look alike.
 
-The Steam database did not provide readable stock rows. Beyond the six
+The original installation trial predated the FH4 export. Beyond the six
 pilot cars, 268 source identities matched an older readable Data_Car by
 ordinal and media, six used the same media under a different ordinal,
 and the rest used explicit test donors in the local specifications.
