@@ -378,3 +378,63 @@ digest without a pixel change in the two checked views. See
 `vm2-20261223-000210` retained the I-PACE's front window divider
 and door frame in DriverEye at speed. This checks neither damage
 nor the tint of every pane.
+
+## Two-channel window glass (confirmed static)
+
+In the PC CarLightScenario disassemblies, `gls_ch2glossopacityemissive`
+writes RGB transmission to o1 at line 2620 and its interior counterpart
+`int_gls_ch2glossopacityemissive` at 1580. Both multiply the tint by
+the remaining transmission before the final multiply-add. The stock
+survey in `out/next-pane/survey.json` checks Windows and InteriorWindows
+on all 759 player scenes at every converted exterior LOD and cockpit
+LOD0. Do not infer transparency from a slot named clear on other
+programs. The exterior program also appears on other slots including
+frosted glass and metal.
+
+On Windows the two explicit clear slots carry opposite faces.
+FOR_Coupe_32 has both in group 7. At LOD0 each left face covers
+0.05975 square metres. The area-weighted winding directions are
+(-0.6805, 0, -0.7328) on `gls_clear` and (0.6805, 0, 0.7328) on
+`gls_clear_inside`. The right pair mirrors X. Only the outer slot
+continues through all four coarser levels. Previously the outer
+surfaces were omitted and the two inner faces became exterior trim.
+Keep the ten outer draws as exterior glass and the two inner draws
+as cockpit glass. Intersect with the source visibility and LOD bits.
+
+Both 2016 Subaru WRX STI VT15r variants have four outer clear draws
+apiece. The LOD0 left insert has area 0.02305 square metres and
+faces (-0.7876, 0.6148, -0.0417). The main window beside it covers
+0.29161 square metres. Four inward draws per car on the interior
+program complement that main window. The only other interior draw
+is the Escort RS Cosworth roof. Its 0.31726 square metre area and
+centre agree with the outer pane and the winding reverses. Restore
+these nine as transparent cockpit surfaces without treating every
+insert as a replacement for a main pane. See the decoded surfaces
+in `out/ipace-visual-research/review-geo.json`. This maps the glass
+role only. DSF still supplies the transmission and damage treatment.
+
+For these passes CBMP binds tint 421910975 to CB0[0][0].xyz and
+opacity 3255745165 to CB0[0][1].y. The latter is subtracted from
+one in the transmission path (interior assembly 1576-1580, exterior
+540-544 and 2616-2620). Slot names distinguish views, not opacity.
+The Coupe sets 0.02, the Subaru inserts 0.90. The F50's `glassm`
+uses slot `glass` with 0.02 on the same exterior program and remains
+trim pending classification of the remaining slots (#937).
+
+For the selected insert positions, use the same section in both
+views. The existing `pane_position` aliases put `glasslfsmall` and
+`glasslf` in one front door frame, likewise on the right. The frame
+contains the main pane and slider, so its shatter border follows
+the whole window. Vanilla door roles 31/32 move each assembly as one
+piece. Preserve the explicit left and right mid-window sections for
+the Coupe. The DSF side slots are keyed by section, so treating the
+vent wings as a windscreen based on their normals would put them
+at opposite edges of one UV rectangle. Likewise the inward roof
+normal (0, -0.9992, 0.0411) must not relink it to the rear window.
+
+Packed checks in `out/next-pane/{fixed,roof-fixed}` give the Coupe
+vents and Escort roof the same chassis record (0,0) in both views.
+The two Subaru windows now have one door record each for all 530
+left and 546 right triangles. The exterior state-3 survey's worst
+middle shatter is 1% on each car, down from 14% and 10% before
+restoring the inserts and 23% and 18% with separate slider frames.

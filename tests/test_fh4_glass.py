@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from dsfforza.convert import fh4, glass
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.damage.host import section_rule
 from dsfforza.convert.forza2dsf.vertices import glass_link
 
 
@@ -185,3 +186,82 @@ class DriverDraws(unittest.TestCase):
             set(),
         )
         self.assertEqual(sheet.counts, {"heater_mask": 2, "symbols": 2})
+
+    def test_clear_window_copies_are_separate_by_view_and_lod(self):
+        shader = "gls_ch2glossopacityemissive"
+        mats = [
+            material("gls_clear", shader),
+            material("GLS_CLEAR_inside|glasslm_a", shader),
+            material("gls_edge", shader),
+        ]
+        meshes = [
+            SimpleNamespace(name="glassLM_a", render_pass=60, levels_of_detail=14, material_id=i) for i in range(3)
+        ]
+        model = SimpleNamespace(draw_groups=3, meshes=meshes, materials=mats)
+
+        def draws():
+            return [
+                (m.material_id, lods, driver)
+                for m, _, _, lods, driver in fh4.selected_meshes("Windows", model, 14, set())
+            ]
+
+        self.assertEqual(draws(), [(0, [1, 2], False), (1, [], True), (2, [1, 2], False)])
+        self.assertEqual(fh4.role("Windows", "glasslm", mats[0]), "window")
+        self.assertEqual(fh4.role("Windows", "glasslm", mats[1]), "window")
+        self.assertEqual(fh4.driver_binding("Windows", "glasslm", mats[1], "body", "window"), ("glassLM", "window"))
+        self.assertEqual(fh4.role("Windows", "glasslm", mats[2]), "dsf_trim_art")
+        self.assertIsNone(fh4.clear_window_view("PrimaryLights", mats[0]))
+        model.draw_groups = 1
+        self.assertEqual(draws(), [(0, [1, 2], False), (2, [1, 2], False)])
+        model.draw_groups = 2
+        meshes[1].levels_of_detail = 8
+        self.assertEqual(draws(), [])
+
+    def test_interior_channel_two_glass_keeps_its_main_pane(self):
+        mat = material("gls_window_interiorCustom", "int_gls_ch2glossopacityemissive")
+        self.assertEqual(fh4.role("InteriorWindows", "glasslfint", mat), "window")
+        mesh = SimpleNamespace(name="glasslfint_a", render_pass=28, levels_of_detail=2, material_id=0)
+        model = SimpleNamespace(draw_groups=39, meshes=[mesh], materials=[mat])
+        self.assertFalse(fh4.inner_panes([("InteriorWindows", model, 2)]))
+        self.assertTrue(fh4.driver_draw("InteriorWindows", "glasslfint", mesh, mat, {"glasslf"}))
+
+    def test_insert_panels_use_selected_panes_and_front_door_aliases(self):
+        outer = material("gls_clear", "gls_ch2glossopacityemissive")
+        inner = material("custom", "int_gls_ch2glossopacityemissive")
+        self.assertEqual(fh4.role("Windows", "glassf", outer), "frontwindow")
+
+        def part(kind, name, mat, mask=2):
+            mesh = SimpleNamespace(name=name + "_a", render_pass=28, levels_of_detail=2, material_id=0)
+            return kind, SimpleNamespace(draw_groups=3, meshes=[mesh], materials=[mat]), mask
+
+        parts = [
+            part("Windows", "glassLF", outer),
+            part("InteriorWindows", "glassRFInt", inner),
+            part("InteriorWindows", "glassCInt", inner),
+            part("Windows", "glassLM", outer, 4),
+            part("Windows", "glassRM", material("glass", outer.params.shader_name)),
+        ]
+        panels = fh4.insert_panels(parts, set())
+        self.assertEqual(panels, {"glasslf": "glassLF_fh4", "glassrf": "glassRF_fh4", "glassc": "glassC_fh4"})
+        for side in ("lf", "rf"):
+            pos = "glass" + side
+            name = panels[fh4.pane_position(pos + "small", "car_window")]
+            self.assertEqual(fm.glass_name(name), pos)
+            self.assertEqual(section_rule(name), ("side", (31, 32)))
+            self.assertEqual(
+                fh4.driver_binding("InteriorWindows", pos + "int", inner, name, "window"), (name, "window")
+            )
+        self.assertEqual(section_rule("glassLF")[0], "majority")
+
+    def test_insert_vents_and_roofs_keep_exterior_damage_records(self):
+        links = {"front": b"windscreen", "rear": b"rear"}
+        for name, z, normal in (
+            ("glassLM_fh4", 1, (0.68, 0, -0.73)),
+            ("glassRM_fh4", 1, (-0.68, 0, -0.73)),
+            ("glassC_fh4", -1, (0, -1, 0.04)),
+        ):
+            pt = (0, 0, z)
+            if z > 0:
+                self.assertEqual(glass.slot_for(name, pt, normal, "window"), ("side_rear", name.lower() + "/side_rear"))
+            self.assertEqual(glass_link(links, name, [pt], [normal], b"fixed"), b"fixed")
+            self.assertEqual(glass_link(links, "body", [pt], [normal], b"fixed"), links["front" if z > 0 else "rear"])

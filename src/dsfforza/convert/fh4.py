@@ -492,7 +492,23 @@ PANE_SHADERS = {
     "car_window_interior",
     "car_rearglass",
 }
-EDGE_GLASS = {"int_simpleglass", "w_int_simpleglass", "int_simpleglass_lego", "int_gls_ch1glossopacityemissive"}
+EDGE_GLASS = {
+    "int_simpleglass",
+    "w_int_simpleglass",
+    "int_simpleglass_lego",
+    "int_gls_ch1glossopacityemissive",
+    "int_gls_ch2glossopacityemissive",
+}
+
+
+def clear_window_view(kind, mat):
+    # A Windows attachment can carry both windings of the same pane.
+    # These slots use the transmissive PC pass, unlike arbitrary meshes
+    # called gls_clear. See fh4-glass.md, "Two-channel window glass".
+    if kind == "Windows" and mat.params.shader_name == "gls_ch2glossopacityemissive":
+        slot = mat.name.lower().split("|")[0]
+        return {"gls_clear": EXTERIOR, "gls_clear_inside": COCKPIT}.get(slot)
+    return None
 
 
 def pane_position(part, shader):
@@ -545,6 +561,8 @@ def role(kind, part, mat):
     if kind == "Wheels":
         return "rim" if name == "wheel_emblem" else name
     shader = mat.params.shader_name
+    if clear_window_view(kind, mat):
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
     if pane := window_role(kind, shader, part):
         return pane
     if name == "brake_and_tail_light":
@@ -653,14 +671,34 @@ DRIVER_PANELS = {
 }
 
 
+def insert_panels(parts, panes):
+    # A clear insert and the main glass on its door share one shatter
+    # frame. Find the positions before reading either side of the pane.
+    panels = {}
+    for kind, model, mask, *_ in parts:
+        if kind not in ("Windows", "InteriorWindows"):
+            continue
+        for _, part, mat, _, _ in selected_meshes(kind, model, mask, panes):
+            shader = mat.params.shader_name
+            if clear_window_view(kind, mat) or (
+                kind == "InteriorWindows" and shader == "int_gls_ch2glossopacityemissive"
+            ):
+                pos = pane_position(part, shader)
+                if pos in ("glasslf", "glassrf", "glasslm", "glassrm", "glassc"):
+                    panels[pos] = DRIVER_PANELS.get(pos, "glassC") + "_fh4"
+    return panels
+
+
 def driver_binding(kind, part, mat, name, tech):
     if tech == "detail_glass_fh4":
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.
         return ("light_cover" if name == "body" else name), "glass"
     if kind in ("Windows", "InteriorWindows"):
+        if name.endswith("_fh4"):
+            return name, tech
         shader = mat.params.shader_name
-        if shader in PANE_SHADERS or shader in EDGE_GLASS:
+        if shader in PANE_SHADERS or shader in EDGE_GLASS or clear_window_view(kind, mat):
             pos = pane_position(part, shader)
             return DRIVER_PANELS.get(pos, "window_" + pos), "frontwindow" if pos == "glassf" else "window"
         if kind == "InteriorWindows":
@@ -683,6 +721,8 @@ def driver_draw(kind, part, mesh, mat, panes):
     shader = mat.params.shader_name
     if shader in PANE_SHADERS:
         return kind == "InteriorWindows" or pane_position(part, shader) not in panes
+    if face := clear_window_view(kind, mat):
+        return face == COCKPIT
     if shader in EDGE_GLASS or shader == "carmirrors":
         return True
     # Both attachments carry masked and transparent overlays. A 0x11
@@ -704,6 +744,8 @@ def selected_meshes(kind, model, mask, panes):
         lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
         part = mesh.name.split("_")[0].strip().lower()
         mat = model.materials[mesh.material_id]
+        if lods and clear_window_view(kind, mat) == COCKPIT:
+            lods = []
         driver = driver and driver_draw(kind, part, mesh, mat, panes)
         if lods or driver:
             yield mesh, part, mat, lods, driver
@@ -1280,6 +1322,7 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, cars, spec, hidden=hidden))
     panes = inner_panes(parts)
+    panels = insert_panels(parts, panes)
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts, panes)
     parts.reverse()
@@ -1288,6 +1331,8 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
             tech = role(kind, part, mat)
+            if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
+                name = panels.get(pane_position(part, mat.params.shader_name), name)
             if not tech or tech.startswith("blur"):
                 continue
             xyz, vertices, indices, heater = mesh_data(

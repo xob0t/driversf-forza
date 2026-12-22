@@ -1164,7 +1164,9 @@ def host_glass_links(stream, vehc: Entry, glass: tuple = (GLASS,)) -> dict[str, 
 def glass_link(links: dict, section: str, pts, normals, default: bytes) -> bytes:
     """Front-/rear-facing glass triangles in the cabin go to the windscreen /
     rear-window record; side windows and lamp glass keep `default`."""
-    if "light" in section.lower():
+    # Paired FH4 windows already have the exterior section's damage
+    # record. Their vent and roof normals can point along the car.
+    if "light" in section.lower() or (section.startswith("glass") and section.endswith("_fh4")):
         return default
     n = [sum(c[a] for c in normals) for a in range(3)]
     if abs(n[2]) < abs(n[0]):
