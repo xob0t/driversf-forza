@@ -822,7 +822,13 @@ def _placeholders(lib, scene):
     return hidden
 
 
-def _wheel_models(lib, scene, source, size, bone, *, rear):
+def _axle_binding(hidden, axle):
+    left, right = "spindleL" + axle, "spindleR" + axle
+    return (right if left in hidden else left), (left in hidden or right in hidden)
+
+
+def _wheel_models(lib, scene, source, size, hidden, *, rear):
+    bone, single = _axle_binding(hidden, "R" if rear else "F")
     width, aspect, rim = size
     wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
     if wheel.draw_groups & 1:
@@ -836,13 +842,12 @@ def _wheel_models(lib, scene, source, size, bone, *, rear):
     yield "TireCompound", model, 127, -width / 2000, rear
     for md in scene.part_brakes.models if scene.part_brakes is not None else ():
         if spindle(md.bone_name) == bone and "rotor" in md.path.lower():
-            yield (
-                "Brakes",
-                lib.model(lib.read(md.path)),
-                md.levels_of_detail,
-                md.transform[3][0] - wheel.transform[3][0] - width / 2000,
-                rear,
-            )
+            # The single wheel is centred on the vehicle. Its scene
+            # translation is not an outer face. Project the brake offset
+            # onto the wheel axis (reversed for the right-side model).
+            x = md.transform[3][0]
+            shift = x * wheel.transform[0][0] if single else x - wheel.transform[3][0] - width / 2000
+            yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, shift, rear
 
 
 def models(lib, scene, cars, spec, *, hidden=()):
@@ -859,16 +864,14 @@ def models(lib, scene, cars, spec, *, hidden=()):
         split = common.casefold() not in {path.casefold() for path in z.namelist()}
         front = z.read(member(z, f"tireLF_{name}.modelbin" if split else common))
         rear = z.read(member(z, f"tireLR_{name}.modelbin")) if split else front
-    front_bone = "spindleRF" if "spindleLF" in hidden else "spindleLF"
-    yield from _wheel_models(lib, scene, front, spec.tyre, front_bone, rear=False)
+    yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False)
     # The single-wheel axle and opposite pair use different rims even
     # with one shared tyre source. See research/fh4-tyres.md.
     if split or hidden:
-        rear_bone = "spindleRR" if "spindleLR" in hidden else "spindleLR"
-        yield from _wheel_models(lib, scene, rear, spec.rear_tyre or spec.tyre, rear_bone, rear=True)
+        yield from _wheel_models(lib, scene, rear, spec.rear_tyre or spec.tyre, hidden, rear=True)
 
 
-def dimensions(scene, wheel, *, front_track_outer=None, rear_track_outer=None, hidden=(), rear_width=None):
+def dimensions(scene, wheel, *, front_track_outer=None, rear_track_outer=None, hidden=(), tyre_widths=None):
     p = {spindle(m.bone_name): m.transform[3] for m in scene.part_wheels.models}
     ends = {"spindleLF", "spindleLR", "spindleRF", "spindleRR"}
     middle = None
@@ -876,8 +879,9 @@ def dimensions(scene, wheel, *, front_track_outer=None, rear_track_outer=None, h
         middle = (abs(p["spindleRM"][0] - p["spindleLM"][0]), -p["spindleLM"][2])
     elif set(p) != ends:
         raise ValueError(f"Unsupported spindle layout: {sorted(p)}")
-    front = p["spindleRF" if "spindleLF" in hidden else "spindleLF"]
-    rear = p["spindleRR" if "spindleLR" in hidden else "spindleLR"]
+    front_bone, single_front = _axle_binding(hidden, "F")
+    rear_bone, single_rear = _axle_binding(hidden, "R")
+    front, rear = p[front_bone], p[rear_bone]
     radius, width = tyre_size(wheel)
     # Spans are unsigned even where the scene swaps L/R labels. Badge
     # placeholders do not locate a tyre face. For a single wheel use the
@@ -885,11 +889,11 @@ def dimensions(scene, wheel, *, front_track_outer=None, rear_track_outer=None, h
     span = abs(p["spindleRF"][0] - p["spindleLF"][0])
     rear_span = abs(p["spindleRR"][0] - p["spindleLR"][0])
     source = "FH4 spindle transforms"
-    if {"spindleLF", "spindleRF"}.intersection(hidden):
-        span = front_track_outer or width
+    if single_front:
+        span = front_track_outer or (tyre_widths[0] if tyre_widths else width)
         source += " + " + ("ModelFrontTrackOuter" if front_track_outer else "single tyre width")
-    if {"spindleLR", "spindleRR"}.intersection(hidden):
-        rear_span = rear_track_outer or rear_width or width
+    if single_rear:
+        rear_span = rear_track_outer or (tyre_widths[1] if tyre_widths else width)
         source += " + " + ("ModelRearTrackOuter" if rear_track_outer else "single tyre width")
     return CarDims(
         front[2] - rear[2],
@@ -1165,6 +1169,6 @@ def read_car(cars, folder, spec, *, front_track_outer=None, rear_track_outer=Non
         front_track_outer=front_track_outer,
         rear_track_outer=rear_track_outer,
         hidden=hidden,
-        rear_width=(spec.rear_tyre or spec.tyre)[0] / 1000,
+        tyre_widths=(spec.tyre[0] / 1000, (spec.rear_tyre or spec.tyre)[0] / 1000),
     )
     return car, dims, sheets, tracks
