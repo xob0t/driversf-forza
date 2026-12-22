@@ -21,7 +21,7 @@ and sound. Dial endpoints require independent measurements.
 
 ```powershell
 $cars = Join-Path $env:FH4_GAME_DIR 'media\cars'
-$db = 'out/db/fh4_gamedb.sqlite'
+$db = 'out/db/fh4_gamedb.slt'
 uv run dsff fh4 list $cars
 uv run dsff fh4 build $cars --car MAZ_RX7_97 --db $db --speed-kmh 180 --tach-rpm 9000 --host 278 --out out/rx7-stock
 '[{"media":"MAZ_RX7_97","host":278,"ordinal":424,"speed_kmh":180,"tach_rpm":9000}]' | Set-Content out/selection.json -Encoding utf8
@@ -34,15 +34,17 @@ existing fleet manifest. It checks an optional ordinal, retains host and
 optional speed_kmh and tach_rpm, and replaces the source fields. Check the
 selection yourself for traffic or placeholders. Duplicate archives, missing
 stock rows and unsupported tyre models stop the refresh before publication.
-In particular a ZIP with only separate tireLF and tireLR members needs a
-different reader. An archive match alone is insufficient.
+To include the two player cars with separate front and rear models in
+the report while omitting them from the build list, pass
+`--skip-split-tyres` to `stock`. This requires a complete tireLF and
+tireLR pair. A missing or ambiguous member is still an error. The CLI
+lists every omission and the report records its reason.
 
-The local `stock.json` report includes the short name, Data_Car and any
-matching stock upgrade and linked rows for tyres, body, engine, camshaft,
-torque curve and drivetrain. The body link follows #931. The other optional
-joins follow the column names in build/handling.py when present and need
-checking against a full export. The report keeps multiple matches and
-omits binary fields. No DSF handling or audio values are derived from it.
+The local `stock.json` report includes the short name, reader warnings,
+Data_Car and matching source rows for tyre friction, body, engine or
+motor, torque curve and drivetrain. The report keeps multiple matches
+and omits binary fields. No DSF handling or audio values are derived
+from it.
 
 ### Reproducing the earlier pilot builds
 
@@ -141,8 +143,8 @@ The PC reader verified the symbolic ID of every entry in the installed
 English Data_Car and List_CarMake tables (1,566 and 252). Each of the
 783 installed scene ordinals has both car labels. Of 58 tire_*.zip files,
 52 contain the expected tireL model. Five DUALLY variants and
-tire_Spare_offRoad.zip lack that member. The intersection of these
-six with the 39 stock compounds needs checking on the full export.
+tire_Spare_offRoad.zip lack that member. The full export below identifies which
+of those six the stock rows actually use.
 
 The local out/fh4-database/stock-samples run used a small SQLite fixture
 transcribed from the [ten published rows](fh4-gamedb.md#sample-verified-stock-rows).
@@ -164,6 +166,70 @@ Nash. All packages carry the same FH4 title emblem. Track signs remain
 wrong for the Isetta and Nash (rear half-track -0.4013 and -0.8823 m)
 and the Supervan (front track -0.1506 m). The scene placement code
 is unchanged. No driving or installation check was made for these pairs.
+
+### Full export (Steam 1.478.564.0, confirmed-static)
+
+The local out/fh4-database/stock-full run checked the 21,094,400-byte
+SQLite export read-only. Integrity check returned ok. Reading every
+scene again matched all 783 distinct Data_Car IDs and media names.
+All resolved make, model and short names. Each car links to one stock
+tyre upgrade, List_TireCompound via TireCompoundID, Data_CarBody,
+Data_Drivetrain, stock transmission, differential and torque curve.
+FER_250GT_60 has two stock weight rows for CarBodyID 1271000 with
+the same values apart from Id. The report retains both.
+
+The 759 selected player rows are in player/stock.json. IsDrivable alone
+would include all 24 previously excluded archives and omit BEN_8Litre_31.
+Compared with out/fleet-evidence/specifications.json, 755 rows differ
+in at least one of the following fields. Counts overlap.
+
+| Field | Changed |
+| --- | ---: |
+| Make string | 285 |
+| Model string | 337 |
+| Year | 20 |
+| Front tyre size | 471 |
+| Rear tyre size | 472 |
+| Either axle | 479 |
+| Tyre model, ignoring case | 734 |
+
+Of the 479 test-donor cars, 457 changed sizes. Another 22 changes
+come from the 280 other cars. The new selection has 365 staggered cars.
+All ten earlier sample inputs agree with the real rows except provenance.
+The installed library has separate tireLF and tireLR members for three
+stock rows. FOR_DuallyHotRod_49 (3252) uses WET_DUALLY_HotRod_c and
+MER_24_RaceTruck_15 (2424) uses DUALLY_c. The excluded story flatbed
+(3279) uses WET_DUALLY_c. The converter scales a shared wheel mesh per
+axle and cannot represent those pairs yet. The explicit skip produced
+757 player specifications identical to selecting those 757 directly.
+No tyre donors were substituted.
+
+For 779 cars, List_UpgradeEngine links by Ordinal to the stock EngineID,
+then to Data_Engine and the stock List_UpgradeEngineCamshaft row.
+The other four use List_UpgradeMotor.Ordinal and its stock MotorID to
+join Data_Motor and stock List_UpgradeMotorParts. The camshaft or motor
+supplies TorqueCurveFullThrottleID for List_TorqueCurve.TorqueCurveID.
+Every NumRPMEntriesArray equals NumTorqueValues and every declared
+v0 through vN-1 is populated. The 759 player rows include 64,532
+torque samples. The following checks concern source units only.
+
+- Multiplying Data_Car.CurbWeight by 100 gives both Mass and InitialMass
+  exactly in decimal on all 784 joined stock weight rows. The RX-7
+  gives 12.8412 and 1284.12.
+- SimRedlineAngVel times 30/pi agrees with RedlineRPM within 0.008 RPM
+  on the 759 player rows. The RX-7's camshaft gives 7500 RPM and curve
+  178000 has 101 values. Its printed tachometer limit is 9000 RPM.
+- GearRatio0 is negative on all 783 stock transmissions. Transmission
+  NumGears is Data_Car.NumGears plus one on 780. Check POR_992_19,
+  PG_Tractor_Traffic_18 and the story flatbed separately. MER_AMGGT4_18
+  and MER_ProjectEAT_17 both declare ten slots with GearRatio9 zero.
+  Preserve source values pending a check of gearbox behaviour.
+
+Nine fresh packages under nine/ passed lint and validation with the
+same title emblem. All five earlier comparison cars reproduced their
+sample VEHC visual digests and garage PNGs byte for byte. The other
+four were the I-PACE, Rimac Concept Two, RAESR Tachyon and VW ID.R.
+This was an offline build check. DSF still supplies handling and sound.
 
 ### Local data coverage (Steam 1.478.564.0)
 
