@@ -72,6 +72,26 @@ class Controller(unittest.TestCase):
         m = material("gls_lightBulb", "gls_ch1glossopacityemissive", 1, enabled=False)
         self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", m), "dsf_trim_art")
 
+    def test_front_turn_precedes_headlight_fallback(self):
+        for part, shader, offset, side in [
+            ("headlightl", "lighting_ch1simple", 21, "left"),
+            ("headlightr", "lighting_ch1normlite_ch1mask_wrad", 20, "right"),
+        ]:
+            amber = material("LBK_custom_001_amber", shader, offset)
+            self.assertEqual(fh4.role("PrimaryLights", part, amber), "indicator_" + side)
+            turn = material("lights_smooth_CH1_turn", "lighting_ch1simple", 70)
+            self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "indicator_" + side)
+            turn.name = "lights_smooth_CH1_NULL"
+            self.assertEqual(fh4.role("PrimaryLights", part + "bulbs", turn), "oldhead")
+
+    def test_sided_turn_precedes_unsided_material_default(self):
+        for name in ("turnsignal", "turn_signal"):
+            m = material(name, "gls_ch1glossopacityemissive", 70)
+            self.assertEqual(fh4.role("SecondaryLights", "taillightlbulbs", m), "indicator_left")
+            self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", m), "indicator_right")
+        m = material("turnsignal", "m_ch2normglossalphaemissive", 70)
+        self.assertEqual(fh4.role("SecondaryLights", "taillightr", m), "indicator_right")
+
     def test_inactive_mask(self):
         m = material("LBK_standardCH1_001", "lighting_ch1normlite_ch1mask", 1, enabled=False)
         self.assertEqual(fh4.role("SecondaryLights", "taillightc", m), "dsf_trim_art")
