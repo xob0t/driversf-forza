@@ -438,3 +438,74 @@ The two Subaru windows now have one door record each for all 530
 left and 546 right triangles. The exterior state-3 survey's worst
 middle shatter is 1% on each car, down from 14% and 10% before
 restoring the inserts and 23% and 18% with separate slider frames.
+
+## Rear heater tiling (confirmed static)
+
+The PC `ch1_alphablend` CarLightScenario input signature puts TEXCOORD0
+in v0.xy. In the shaderbin, CBMP at 0x69C maps key 3417561480 to byte
+64 (texture enabled) and 0x65A maps 1334899531 to byte 32 (UV scale).
+TXMP at 0x6B6 maps opacity 1770825295 to slot 16. Lines 95–102 select
+between the sampled red channel and constant one. Lines 1567–1569
+use the result in the colour and transmission outputs.
+
+```
+ine r0.x, l(0), CB0[0][4].x
+ieq r0.x, r0.x, l(-1)
+if_nz r0.x
+  mul r0.xy, v0.xyxx, CB0[0][2].xyxx
+  sample r0.x, r0.xyxx, T5[16].xyzw, S1[1]
+else
+  mov r0.x, l(1.000000)
+endif
+```
+
+The shader's disabled branch uses opacity one. Keep the original
+triangles and swatch in the selected views. The binding identifies
+the heater even when disabled, but it needs no texture read, atlas
+slot or tiling parameter in that case.
+
+The pinned reader's `MaterialSystemObject` (lines 716–759) inherits
+parent parameters, then overwrites them by hash from MTPR or DFPR.
+`Library.bind` uses that dictionary directly. The reader supplies
+no further default for a missing switch or scale. Reject a rear
+heater with no switch, or an enabled one with no scale, giving the
+material name and missing hash. The reader initializes UVs to integer
+(0, 0) at line 1203. Convert to floating point before the V transform
+so a fractional repeat works on an entire slice of those coordinates.
+
+The pinned reader (d126767b, `carbin_importer.py` lines 1291–1296)
+applies the mesh transform and stores (U, 1 − V). Recover source V
+first, then multiply by the material's Y scale before clipping each
+repeated interval. At stored V 0.5 and the E63 S scale 2.75 this
+gives 1.375, which wraps to row 12 of 32. Flipping after scaling
+would give −0.375 and sample row 20. The [binary mask clipper](fh4-import.md)
+uses rows 12–13 on `defrostlines_001_opac` and row 12 on
+`defrostlines_008_opac`. U has no effect because each row is constant.
+
+The 759-scene Windows and InteriorWindows survey in `out/next-heater`
+intersects attachment and mesh LODs with the selected driving views.
+All 533 `ch1_alphablend` defrost records have the switch on and a
+two-component scale. Disabled and incomplete bindings are covered by
+synthetic tests. Of 517 rear records, 433 on 260 cars have binary
+row masks. Replaying
+`mesh_data` against 2a832118 reproduces the predicted clipped positions
+on all 59 non-unit V records across 34 cars. On 33 cars 42 `glassr`
+and 16 `glassrint` records change. The Z4 M Coupe remains empty.
+Counting each candidate mesh once before downstream culling gives
+10,035 triangles before and 54,042 after. The 374 unit V and 84
+two-dimensional rear records are unchanged. A second replay against
+b7c9c8c4 in `out/next-heater/review944` produced the same report.
+The switch and integer UV fixes preserve all 517 stock mesh results,
+including positions, vertices, indices and atlas selection.
+
+The comparison sheets `stripes-1.jpg` through `stripes-3.jpg` show
+every candidate. Ten records on eight cars gain geometry, including
+2,184 triangles on the Vantage GT12. On the Pulsar GTI-R the inward
+wires already have their shape. V near 0.00525 times 76 retains all
+248 triangles. The Jarama's stripes run vertically in its source UVs.
+On HON_NSXRGT_05 and MER_ProjectEAT_17 the zero vectors select
+transparent row zero, removing 4,766 and 752 triangles respectively.
+See `summary.log`, `replay.json` and `check.log`. This check covers
+neither distant texture filtering nor runtime visibility. Scaling
+two-dimensional atlas masks and decoding alternate passes such as
+`int_ch1_normdiffuseopacity` remain separate work under #937.
