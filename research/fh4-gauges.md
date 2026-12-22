@@ -44,7 +44,10 @@ label is only "Time select" or "Linear Eq.".
   index. Require speed for speedometer and tach for tachometer. A record
   has six floats and three integers, 36 bytes. MinValue is +0 and
   MaxValue +8. Require zero to a positive finite maximum. Reject cycles
-  and disconnected inputs. Where multiple selectors address the same
+  and disconnected inputs. A missing OtherNode relocation on Pose has no
+  associated clip. A disconnected Time input disqualifies the identified
+  dial only. Synthetic graphs exercise both cases at both pointer widths.
+  The 759-car survey was unchanged. Where multiple selectors address the same
   slot, require the same equation and maximum across all branches.
 
 On MAZ_MX5_16 the parameter node at 0x1d4 has records at 0x2a8 in speed,

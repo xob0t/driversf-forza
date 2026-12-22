@@ -91,7 +91,12 @@ class _Graph:
 
     def other(self, edge):
         # EdgeName, EdgeType, IsInternal, ForwardEdge, OtherNode variant, OtherNodeEdge.
-        return self.ptr(edge + 12 + 2 * self.width), self.u32(edge + 12 + 3 * self.width)
+        field = edge + 12 + 2 * self.width
+        # Unconnected sockets have no OtherNode relocation. Keep the other
+        # branches readable, while still rejecting invalid non-null pointers.
+        if field not in self.links:
+            return None, None
+        return self.ptr(field), self.u32(edge + 12 + 3 * self.width)
 
     def payload(self, node):
         return self.ptr(node + 4 + self.width)
@@ -119,9 +124,6 @@ class _Graph:
         seen = set()
         while edge not in seen:
             seen.add(edge)
-            if edge + 12 + 2 * self.width not in self.links:
-                # Some unconnected LOD sockets have a null OtherNode.
-                return None
             parent, index = self.other(edge)
             kind = self.nodes.get(parent)
             if kind == "parameters":

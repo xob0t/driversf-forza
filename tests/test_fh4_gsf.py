@@ -58,7 +58,8 @@ class Graph:
             for i, (edge, dest, index) in enumerate(inputs):
                 at = start + i * self.stride
                 self.text(at, edge)
-                self.ref(at + 12 + 2 * p, dest)
+                if dest is not None:
+                    self.ref(at + 12 + 2 * p, dest)
                 self.number(at + 12 + 3 * p, index)
         if outputs:
             start = self.array(header + 2 * p + 16, len(outputs), self.stride)
@@ -129,6 +130,21 @@ class GaugeGraph(unittest.TestCase):
             g.gauge("speed", 120)
             g.gauge("speed", 120, **conflict)
             g.gauge("tach", 9)
+            self.assertEqual(set(fh4_gsf.read_scales(g.blob())), {"tach"})
+
+    def test_unconnected_selectors_do_not_disable_other_dials(self):
+        for width in (4, 8):
+            g = Graph(width)
+            g.gauge("speed", 120)
+            g.gauge("tach", 9)
+            g.node("timeselect", "unused", inputs=(("Pose", None, 0), ("Time", None, 0)))
+            self.assertEqual(set(fh4_gsf.read_scales(g.blob())), {"speed", "tach"})
+            source, data = g.node("anim_source", "source")
+            clip = g.reserve(width)
+            g.ref(data, clip)
+            g.text(clip, "speedometer")
+            _, selector = g.node("timeselect", "disconnected", inputs=(("Pose", source, 0), ("Time", None, 0)))
+            g.number(selector, 1)
             self.assertEqual(set(fh4_gsf.read_scales(g.blob())), {"tach"})
 
     def test_same_encoded_top_and_sweep_required(self):
