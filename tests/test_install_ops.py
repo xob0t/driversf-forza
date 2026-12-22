@@ -171,7 +171,7 @@ class InstallOpsTest(unittest.TestCase):
             path = call.args[1]
             self.assertEqual(path.name, "car.sp")
             self.assertTrue(path.parent.name.startswith(".stage-"))
-            self.assertEqual(path.parent.parent, self.game / car_manager.CARS_DIR)
+            self.assertTrue(path.parent.parent.samefile(self.game / car_manager.CARS_DIR))
 
     def test_explicit_roster_ids_preflight_and_restore(self):
         install_ops.install_build(self._opts(), log=lambda _: None)
