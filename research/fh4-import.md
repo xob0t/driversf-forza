@@ -12,8 +12,9 @@ stage for a combined install-only build.
 Use a fresh output directory for each run. The example variable names the
 game root containing media. A model's ordinal and media name must both
 agree with the optional SQLite Data_Car input. The older title tables used
-in these checks supply year and tyre dimensions only. The original Steam
-gamedb_temp.slt here was unreadable as SQLite. A readable database with a
+in these checks supply year and tyre dimensions only. The populated Steam file
+is `media/stripped/gamedbRC.slt` and cannot be queried directly here.
+A readable database with a
 unique stock List_UpgradeTireCompound.TireModelName may also supply that
 field. Otherwise specify the suffix of an installed tire_<model>.zip.
 The c selection below is experimental. The MX-5 run uses manual 205/45R17
@@ -43,6 +44,57 @@ for 722 active cars. Check available IDs and back up the save before a
 replacement. tools/install.ps1 needs -Force over an existing installation
 and does not back up saves. Use -DryRun first. Preserve -WriteProfile if
 already enabled. Neither list, build nor stage writes to the game.
+
+## Steam game database and car names (confirmed-static)
+
+In the local 1.478.564.0 installation, `media/DB/gamedb_temp.slt` is an
+empty file. The populated file is `media/stripped/gamedbRC.slt`
+(21,105,204 bytes). These are the only loose .slt files. The latter
+lacks the [SQLite 3 file header](https://sqlite.org/fileformat2.html#the_database_header).
+Opening it read-only with immutable=1 and querying sqlite_master returned
+"file is not a database". An empty file can appear to be a new SQLite
+database. Neither result establishes the on-disk encoding. The importer
+expects a readable export. Treat its table names as a schema contract,
+not as rows verified in this build.
+
+The [reference reader's SQL](https://github.com/Doliman100/ForzaTech-extraction-tools/blob/d126767b4a63f4fdaa2143c4983f08a8c9974802/scripts/carbin_importer.py#L1884-L1911)
+joins Data_Car.Id to List_UpgradeTireCompound.Ordinal for IsStock=1.
+Data_Car supplies MediaName and both triples of tyre width in mm,
+aspect ratio and rim diameter in inches. TireModelName selects the
+compound artwork. List_UpgradeCarBody links the same ordinal to
+Data_CarBody.Id through CarBodyID for track, wheelbase and ride height.
+The local converter checks identity by ordinal and media name. It gets
+spindle positions from the scene. The 225/50R16 dimensions for ordinal
+424 on both axles were verified in FH1 and FM4 only.
+
+Scanning fixed and upgradable part types before the reference reader
+adds any library assets gave Wheels on all 783 scenes, Brakes on 763
+and zero TireCompound, TireWidthFront or TireWidthRear parts. The
+shared media/cars/_library/scene/tires directory contains 58 tire_*.zip
+archives. The scene part lists do not assign those archives to the
+stock cars. The reader adds a tyre part separately after its SQL query.
+
+The local name survey used the inventory from `dsff fh4 list` and
+`Data_Car.str` inside each `media/stripped/stringtables/<locale>.zip`.
+The [CarScene reader](https://github.com/Doliman100/ForzaTech-extraction-tools/blob/d126767b4a63f4fdaa2143c4983f08a8c9974802/scripts/carbin_importer.py#L1848-L1854)
+reads a u32 ordinal before the media name. In these .str files the u16
+at 0x82 counts two tables, with u32 offsets starting at 0x84. Each table
+has three u32 fields for payload bytes, string bytes and entry count.
+Each eight-byte entry pairs an identifier with a byte offset from the
+UTF-16LE string area following the entries. Join the two tables on the
+identifier to associate text with its key. The key suffix is the car
+ordinal. See the [Forza string table layout](https://github.com/Nenkai/010GameTemplates/blob/main/Forza/STR_StringTable.bt).
+
+In EN the tables start at 140 and 57260. Each has 1,566 entries.
+All 17 locales had exactly one IDS_DisplayName and one IDS_ModelShort
+per scene ordinal, with zero missing or extra ordinals among 783 scenes.
+For example, MAZ_RX7_97 is 424 and the English strings are “RX-7” and
+“Mazda RX-7 ’97”. This includes traffic and placeholders, so presence
+alone cannot identify player cars. The name tables contain no tyre sizes
+or compound fields. The local out/fh4-database/scene-names.sqlite index
+joins Scene to CarName by Ordinal (13,311 localized rows). It is a name
+index only. No importer output or installed package was changed by this
+survey.
 
 ## Fleet and replacement IDs
 
