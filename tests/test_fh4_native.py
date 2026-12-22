@@ -190,9 +190,51 @@ class Native(unittest.TestCase):
         track = Obj(orientation=Obj(controls=q))
         pivots = dict.fromkeys(["tach", "speed"], (0, 0, 0))
         with patch.object(probe, "motion", return_value=(1, track, np.eye(4))):
-            result = dict(probe.gauges(None, pivots, {"speed_min": None, "tach_min": None}, 180, 9000))
+            result = dict(
+                probe.gauges(probe.dial_inputs(None, 180, 9000), pivots, {"speed_min": None, "tach_min": None})
+            )
+        self.assertEqual(set(result), {"speed", "tach"})
         for gauge, _ in result.values():
             self.assertAlmostEqual(gauge.sweep_deg, 250)
+
+    def test_optional_dials_are_independent_and_printed_limit_wins(self):
+        controls = np.array([[0, 0, 0, 1], [0, 0, 1, 0]], dtype=float)
+        clip = (1, Obj(orientation=Obj(controls=controls)), np.eye(4))
+        scales = {"speed": (150, 1 / 150), "tach": (8, 1 / 8)}
+        with patch.object(probe.fh4_gsf, "read_archive", return_value=scales):
+            with patch.object(probe, "motion", return_value=clip):
+                inputs = probe.dial_inputs(None, 180, None)
+                self.assertAlmostEqual(inputs["speed"][2], 180 / 1.609344)
+                self.assertIn("printed", inputs["speed"][3])
+                self.assertEqual(inputs["tach"][2], 8000)
+                self.assertIn("GSF", inputs["tach"][3])
+            with patch.object(probe, "motion", side_effect=[ValueError("missing"), clip]):
+                self.assertEqual(set(probe.dial_inputs(None, None, None)), {"tach"})
+            with (
+                patch.object(probe, "motion", side_effect=ValueError("missing")),
+                self.assertRaisesRegex(ValueError, "missing"),
+            ):
+                probe.dial_inputs(None, 180, None)
+
+    def test_needle_requires_matching_bone_and_one_pivot(self):
+        def mesh(name, index):
+            return Obj(name=name, bone_index=index, material_id=0, render_pass=16, levels_of_detail=2)
+
+        def bone(name, x):
+            return Obj(name=name, transform=[None, None, None, (x, 0, 0, 1)])
+
+        bones = [bone("boneSpeed", 0), bone("boneTach", 1), bone("boneSpeed", 2)]
+        model = Obj(materials=[None], skeleton=Obj(bones=bones), meshes=[mesh("speed_0", 0), mesh("tach_0", 1)])
+        parts = [("Dash", model, 2, 0, False)]
+        inputs = {"speed", "tach"}
+        with patch.object(probe, "role", return_value="gauge_emissive"):
+            self.assertEqual(set(probe.dial_bindings(parts, inputs)), inputs)
+            model.meshes.append(mesh("speed_1", 2))
+            self.assertEqual(set(probe.dial_bindings(parts, inputs)), {"tach"})
+            model.meshes[-1] = mesh("speed_1", -1)
+            self.assertEqual(set(probe.dial_bindings(parts, inputs)), {"tach"})
+            model.meshes[-1] = mesh("speed_1", 1)
+            self.assertEqual(probe.dial_bindings(parts, inputs), {})
 
     def test_explicit_metadata_and_ordinal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,7 +267,7 @@ class Native(unittest.TestCase):
         self.assertIsNone(fm.decoded_atlas(folder))
 
     def test_no_implicit_mazda_defaults(self):
-        self.assertEqual(dict(probe.gauges(None, {}, {}, None, None)), {})
+        self.assertEqual(dict(probe.gauges({}, {}, {})), {})
         args = command.parser().parse_args(
             [
                 "build",

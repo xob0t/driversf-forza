@@ -123,3 +123,22 @@ RX-7 retains its separately measured endpoints when explicitly supplied.
   pair is (40754, 65535). Direct use of MaxValue would ignore where the
   graph reaches full travel. The reader leaves these cases static unless
   the caller provides a manual calibration.
+
+## Conversion check
+
+The converter resolves each dial separately before dividing the cockpit
+into moving and fixed parts. A missing automatic clip leaves that part
+in the cabin. A missing explicitly requested clip fails the build. The
+mesh prefix and animated bone must identify the same dial on all its
+visible Dash meshes at the closest exterior LOD. A conflicting pivot
+or a needle in a different gauge section disqualifies that dial.
+
+Running the converter's own input and binding functions over 759 archives
+in `out/fh4-next/gauges.json` reproduced every entry in `eligible-final.json`.
+In the eight builds under `out/fh4-next/after`, the cockpit hierarchy
+reports speed and tach sweep words of 82 and 141 for AST_DBS_09, 153
+and 167 for MAZ_Miata_94, 143 and 163 for MAZ_MX5_16 and 183 and 143
+for SUB_Impreza22b_98. The other four kept static dials. A separate
+MAZ_RX7_97 build in `out/fh4-next/manual` retained its printed endpoints
+of 180 km/h (111.8 mph) and 9000 rpm. The roster survey counts source
+eligibility. The builds check the DSF output on these samples.

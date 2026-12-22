@@ -119,3 +119,15 @@ predicts (36,36,36). AST_DB5Vantage_64 is among the 67 unchanged cars.
 These are material inputs, before DSF lighting. The survey counts slot
 assignments, not the visible pixel changes in a particular view.
 Unresolved swatches from unrelated shaders still need their own sources.
+
+## Package checks
+
+Compared `out/fh4-next/before` and `extra-before` with `after` in the same
+directory. The garage images in `paint.jpg` confirm the DBS, 190E, 1997
+RX-7, 2016 MX-5 and Impreza 22B lost the red wheel colour. The 190E
+rear door now takes the body colour. The ID.R changes at the front
+hub only in this view. The DB5 and 1994 Miata garage pixels match.
+The three VEHC visual digests in `comparison.json` all match on the DB5.
+The Miata also received [moving gauges](fh4-gauges.md), changing the
+vehicle data. A separate five-car disc comparison in `out/rc/fh4-next`
+found no changed cars.

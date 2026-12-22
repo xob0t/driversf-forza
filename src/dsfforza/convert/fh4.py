@@ -23,7 +23,7 @@ from dsfforza import REPO
 from dsfforza.convert import active_aero, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
-from dsfforza.formats import carbin, panel_animation
+from dsfforza.formats import carbin, fh4_gsf, panel_animation
 from dsfforza.formats import forza_gr2 as gr
 
 # ForzaTech-extraction-tools d126767b, scripts/carbin_importer.py, normalized LF.
@@ -1008,20 +1008,78 @@ def needle_arc(first, last, basis):
     return tuple((axis / length).tolist()), sweep
 
 
-def gauges(z, pivots, cabin, speed_kmh, tach_rpm):
-    # Optional printed endpoints supplied by the caller. Never copy another model's dial.
-    for family, file, limit in [
-        ("speed", "speedometer", speed_kmh / 1.609344 if speed_kmh else None),
-        ("tach", "tachometer", tach_rpm),
-    ]:
-        if limit is None:
+def dial_inputs(z, speed_kmh, tach_rpm):
+    """Resolve scale and clip before separating a needle from the static cabin."""
+    scales = fh4_gsf.read_archive(z) if speed_kmh is None or tach_rpm is None else {}
+    inputs = {}
+    for family, limit in (("speed", speed_kmh / 1.609344 if speed_kmh else None), ("tach", tach_rpm)):
+        if limit is None and family not in scales:
             continue
-        _, track, basis = motion(z, file, "bone" + family.title())
-        first, last = track.orientation.controls[[0, -1]]
-        axis, sweep = needle_arc(first, last, basis)
-        g = instruments.Gauge(family, pivots[family], axis, sweep, cabin[family + "_min"])
+        try:
+            _, track, basis = motion(z, family + "ometer", "bone" + family.title())
+            first, last = track.orientation.controls[[0, -1]]
+            axis, sweep = needle_arc(first, last, basis)
+        except (ValueError, IndexError, KeyError, struct.error):
+            if limit is not None:
+                raise
+            continue
+        source = "FH4 GR2 sweep and printed dial endpoints"
+        if limit is None:
+            limit = fh4_gsf.dial_limit(scales[family], family, sweep)
+            source = "FH4 GR2 sweep and GSF linear equation"
+        if limit is not None:
+            inputs[family] = (axis, sweep, limit, source)
+    return inputs
+
+
+def dial_bindings(parts, inputs):
+    """Only separate a complete needle with one pivot and a matching animated bone."""
+    pivots = {}
+    if not inputs:
+        return pivots
+    invalid = set()
+    for kind, model, mask, _shift, _rear in parts:
+        if kind not in ("Dash", "Gauges"):
+            continue
+        for mesh in model.meshes:
+            if (
+                mesh.material_id < 0
+                or not mesh.render_pass & 16
+                or 1 not in exterior_lods(mesh.levels_of_detail & mask)
+            ):
+                continue
+            part = mesh.name.split("_")[0].lower()
+            bones = model.skeleton.bones
+            if not 0 <= mesh.bone_index < len(bones):
+                invalid.add(part)
+                continue
+            bone = bones[mesh.bone_index].name
+            for family in inputs:
+                expected = "bone" + family.title()
+                if part != family and bone != expected:
+                    continue
+                if (
+                    kind != "Dash"
+                    or part != family
+                    or bone != expected
+                    or not role(kind, part, model.materials[mesh.material_id])
+                ):
+                    invalid.add(family)
+                    continue
+                pos = pivot(model, mesh)
+                if pivots.setdefault(family, pos) != pos:
+                    invalid.add(family)
+    return {key: pos for key, pos in pivots.items() if key not in invalid}
+
+
+def gauges(inputs, pivots, cabin):
+    for family, (axis, sweep, limit, source) in inputs.items():
+        name = family + "_min"
+        if family not in pivots or name not in cabin:
+            continue
+        g = instruments.Gauge(family, pivots[family], axis, sweep, cabin[name])
         cal = instruments.calibrate_gauge(g, None, limit)
-        cal.source = "FH4 GR2 sweep and printed dial endpoints"
+        cal.source = source
         yield family, (g, cal)
 
 
@@ -1078,9 +1136,10 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
-def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips, hidden):
+def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, cars, spec, hidden=hidden))
+    pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts)
     parts.reverse()
     while parts:
@@ -1116,8 +1175,7 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
                 continue
             for lod in lods:
                 add(sections, name, lod, tech, vertices, indices)
-            if 1 in lods and ((part == "tach" and spec.tach_rpm) or (part == "speed" and spec.speed_kmh)):
-                pivots[part] = pivot(model, mesh)
+            if 1 in lods and kind == "Dash" and part in inputs and part in pivots:
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if 1 in lods and name in (
@@ -1149,9 +1207,12 @@ def read_car(cars, folder, spec, *, front_track_outer=None, rear_track_outer=Non
         )
         lib = Library(stack, cars, z, ns, spec.media)
         hidden = _placeholders(lib, scene)
-        read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden)
+        inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
+        read_parts(
+            lib, scene, cars, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden, inputs=inputs
+        )
         tracks = popups(z, pivots) if has_clips else {}
-        dials = dict(gauges(z, pivots, cabin, spec.speed_kmh, spec.tach_rpm))
+        dials = dict(gauges(inputs, pivots, cabin))
     missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()
     if missing:
         raise ValueError(f"Missing stock sections: {sorted(missing)}")

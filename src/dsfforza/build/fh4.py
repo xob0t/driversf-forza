@@ -123,6 +123,7 @@ def run(cars, out, spec, database=None, *, previews=True):
             "specification": asdict(spec),
             "powertrain_db": database.name if physics else None,
             "unresolved_swatches": sorted(sheets.unresolved),
+            "dial_calibrations": {k: asdict(cal) for k, (_, cal) in dials.items()},
             "dial_sweeps": {k: g.sweep_deg for k, (g, _) in dials.items()},
             "lamp_hinges": {k: p for k, (p, _) in tracks.items()},
         }

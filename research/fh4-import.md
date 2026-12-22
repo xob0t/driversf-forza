@@ -48,7 +48,13 @@ It reads the year and both axle triples, selects the unique IsStock row
 in List_UpgradeTireCompound, and checks that the local tyre ZIP contains
 the left model used by the converter. The make and model come from
 `media/stripped/stringtables/EN.zip`. A full export also supplies stock data
-for handling and sound. Dial endpoints require independent measurements.
+for handling and sound. The importer reads [analogue gauge scales](fh4-gauges.md)
+from the animation graph when the equation, declared limit, clip and
+needle geometry agree. Explicit printed endpoints override the graph for
+that dial. Otherwise unsupported dials remain static. Check
+`fh4.dial_calibrations` for the inputs and `cockpit.hierarchy.gauges`
+for what reached DSF. See [primary paint and wheel colours](fh4-paint.md)
+for the material flags and shader inputs used in the garage and in play.
 
 ```powershell
 $cars = Join-Path $env:FH4_GAME_DIR 'media\cars'
@@ -514,8 +520,8 @@ The installer reads a replacement map only with an explicit option and
   four index bits. Without this, lint found transparent index 3 on masks
   4/8/16 of Miata and 1990 RX-7 part 0. Existing disc paths retain their
   original ordering. A missing function is reported, zero lamps fails.
-* Driver view shares the source geometry. Gauge movement requires explicit
-  printed endpoints. The other test cases retain static needles. Take the
+* Driver view shares the source geometry. In this initial run, only the
+  manually calibrated RX-7 had moving needles. Take the
   rotation from the last normalized quaternion times the conjugate of
   the first in the parent frame. The axis transforms as det(B) B axis
   under the file's reflected basis. Preserve the signed dot for the long
@@ -681,7 +687,8 @@ Only the pilot cars and these five had driving checks.
 Of 759 reports, 149 include all four checked lamp functions. 492 lack
 indicators, 407 reverse, 197 tail and 27 head. Counts overlap. Each report
 lists 11 to 57 unresolved swatch names. See out/fleet-evidence and #919,
-#924 and #926. Only the 1997 RX-7 has measured dial endpoints.
+#924 and #926. The 1997 RX-7 still needs its manual calibration. The later
+[graph survey](fh4-gauges.md) covers automatic endpoints.
 
 The previous build contained 722 cars. The combined selection in
 out/fleet-install contains 759 FH4, 68 FM4 and 20 FH1. The intersection
