@@ -105,11 +105,69 @@ distinct 48 kHz PCM buffers. The local check records frame counts and
 hashes, without distributing any samples. The RX-7's PG bank alone
 reports one stereo FADPCM stream of 94,464 frames.
 
-The two float fields are consistent with start and span. The last engine
-pair (5560, 14440) sums to the EngineRPM maximum of 20000. This is a
-hypothesis. Both exhaust events span the same parameter range. A stock
-selection still needs the event routing, pitch and gain controls and
-a runtime check. No choice is made from filenames or RPM alone.
+## EngineRPM intervals and instrument references (confirmed-static)
+
+On both shared banks, walk WAIS/WAIT by WAIB ID. PRPS/PROP beginning
+04 00 00 00 04 00 00 00 contains controller IDs at +28 (count at +24
+shifted right one, stride at +26). Check CTRL +16 against the WAIB ID,
+then join CTRL +32 to CURV +0. In PMLO the CTRO list at +4 ties the
+controllers to PMLB +16 and hence PRMB. Each populated CURV here has
+u16(+32) >> 1 points at +36 with stride 16, two coordinates, a shape
+field and a final zero word.
+
+The independent fade endpoints test the two PMLB floats. Across 7,047
+EngineRPM wave bindings all 6,432 rising curves start at the first
+float. Of 6,430 falling curves, 6,278 end at the float32 sum of the
+two fields, another 151 differ by one float32 step. One
+6DT0_T800_Engine endpoint differs by eight steps (2310.5100 versus
+2310.5081). The second field by itself matches only 592 ends. Treat the
+pair as start and span and retain the actual fade points separately.
+6,342 rising and falling pairs within a bank and event share both
+coordinates exactly. For the RX-7 engine, stream 6429 fades out from
+500 to 1000 RPM as 1272 fades in. The latter fades out from 1474.44
+to 1784.09 as 7475 fades in.
+
+For 7,037 of the 7,047 bindings, WAIT/INST +53 identifies EngineRPM
+via PRMB and f32(+69) is positive. Four gear references have zero and
+six references lack this parameter link. A reference speed is distinct
+from the trigger interval. Stream 1272 has 2010 at +69 and its upper
+fade ends at 1784.09.
+
+**Offline frequency check.** A twin-rotor engine fires twice per shaft
+revolution. Predict the firing frequency from INST +69 times 2/60.
+For each of the nine FC engine and fourteen FD exhaust clips above,
+remove the first PCM channel's mean, apply a Hann window and find the
+strongest local Fourier peak over the whole clip. Compare it with the
+nearest harmonic of the prediction. Seven engine and thirteen exhaust
+peaks are within one FFT bin. The largest absolute residuals are 0.92
+and 4.36 Hz respectively. This supports a recording reference RPM.
+It does not establish runtime pitch or the FMOD curve interpolation.
+
+## Throttle routing (confirmed-static)
+
+For an engine module in PG EVIS/EVIT, INST +83 names GBSS/GBUS/GBSB
++0. The next group ID is at GBSB +18. Read GBUS/PRPS/PROP controller
+IDs with the same layout, checking CTRL +16 against the group ID.
+Use PMLO/CTRO to identify the parameter. Timeline controls have a
+separate TMLN/CTRO list. Among 2,200 module-to-control links, 1,226
+are Throttle links on 1,221 distinct bank/group pairs across all 316
+PG banks. Two links come from the parent level.
+
+The RX-7 exhausts have separate group IDs beginning 91880802 (FD) and
+4ffb825b (RX-8) and the same parent beginning 719490f0. Both have the
+property ID 28a15bd6f5a6d941b6a1a7c402f329ac. Their two-point Throttle
+curves have opposite slopes.
+
+| Event | At 0 | At 1 |
+| --- | ---: | ---: |
+| 2RT2_FDRX7_Exhaust | -3.65565 | -18.03478 |
+| 2R3_RX8_Exhaust | -11.5 | -0.59130 |
+
+The records support two throttle-dependent layers. Neither has a direct
+ExhaustUpgradeLevel curve on its group. The exact gain units, shape,
+remaining mix controls and in-game sound are still open. No new audio
+is enabled. Local evidence under out/fh4-database/installed-only includes
+layers.csv, fades.csv, bus-controls.csv and rx7-spectrum.csv.
 
 Local reports under out/fh4-database are player-audio.csv, banks.csv,
 pg-event-links.csv, pg-parameters.csv, rpm-layers.csv and rx7-audio-check.csv.

@@ -107,6 +107,43 @@ printed analogue endpoints of 180 km/h and 9000 RPM. Keep these inputs
 separate. See [the audio survey](fh4-audio.md) for the independent
 engine mapping and stock audio RPM fields.
 
+### Local data coverage (Steam 1.478.564.0)
+
+A read-only inventory of media and both DLC directories checked the
+first 16 bytes of 4,862 loose files. Of 454,992 directory entries in
+2,337 readable archive directories, it checked 19,437 stored or deflated
+members with text, table, .dat or .bin extensions up to 32 MiB.
+No checked file starts with the SQLite 3 signature. The scan skipped
+5,703 encrypted-flag or unsupported-method members, 16 unreadable ZIP
+directories and 31 .minizip files. These results apply only to what
+was checked. The EN CarDetails.str help keys include 28 and 29 for
+front and rear tyre dimensions. They describe the width/aspect/rim
+format. The label text alone supplies no values for an ordinal.
+The first 20 bytes of physicsdefinition.bin as little-endian QIIf
+are (1, 27, 1, 0.0) on 558 player cars and (1, 29, 1, 0.0) on 201.
+Do not treat that last field as usable vehicle mass.
+
+For the local out/fh4-database/installed-only/fh4-local.sqlite index,
+the 759 player entries were re-read from the car archives. Spindle
+contains 3,040 scene translations in metres. Player reports the
+absolute difference in LF and LR Z, and in left and right X per axle.
+The original coordinates are retained. The X spans measure the outer
+faces. They do not establish tyre width or the centre track.
+
+Three bindings need more work. LR is positive X on bmw_isetta_62
+(2412) and NSH_MetropolitanHW_57 (3407), with RR negative X. Their
+old trial reports in out/borrowed give negative rear half tracks
+(-0.415 and -0.8705 m). REL_SupervanIII_72 (2563) puts both front
+bindings at X -0.43055 m. Its trial reports zero outer span and
+-0.145 m track. This is a three-wheeler. Preserve the evidence and
+review the wheel geometry before changing conversion (#924).
+
+The index joins the local scene ordinals, names and [FMOD records](fh4-audio.md).
+PlayerWaves distinguishes explicit XML and same-name references. It
+has 757 player ordinals. The index includes no older-title values or
+online car specifications. Labels and audio RPM are separate from
+powertrain data. This survey changes no car or installed file.
+
 ## Fleet and replacement IDs
 
 The fleet manifest is a local JSON array. Each element is the
