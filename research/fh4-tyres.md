@@ -412,3 +412,54 @@ the front width with the rear fit misplaced the predicted hubs by
 4.963–99.095 mm. The largest error was on TG_TrackTor_18. With the
 rear width, all ten predictions from each diagnostic agree within
 0.015 mm. The reports round the fit and half-track to four decimals.
+
+## Equal sizes with independent rim bindings (confirmed static)
+
+In the pinned reader, `scripts/carbin_importer.py` lines 2091–2107
+assign each Wheels model by bone index before applying its morph.
+Equal weights do not imply equal models. Lines 2184–2200 and 2237–2254
+locate the brake using that wheel's own spindle. Follow the LR binding
+when the two left rim paths differ, including its own optional rotor.
+For a shared tyre and equal sizes, compare the two decoded wheel
+sections after giving both the same name. This includes indices,
+positions, normals, UVs and material assignments at all imported LODs.
+Keep a single section when they match. Keep the existing measured
+tyre dimensions and centre in either case. Enabling nominal axle fits
+just to add the rim would also change track and ground radius.
+
+The `out/rims` survey checked all 759 stock specifications against
+the readable database and CarScene. Of 394 equal-size cars, the three
+single-wheel layouts already select a separate rear assembly.
+Among the other 391, LF/LR paths differ on 27. RF/RR agree with this
+classification throughout. Decode the non-blur exterior draws with
+`selected_meshes`, `role` and `decode`, using the local spindle shift
+above. Compare the indexed position triangles per LOD, also sorting
+the corners and triangles at float32 precision to ignore ordering.
+See `check.json`, `three.json`, `integrated.json` and `geometry-1.jpg`
+through `geometry-3.jpg`.
+
+- 24 of the 27 have different rim triangles. The Fiesta ST RX and
+  Focus RS RX lose the solid front wheel cover at the rear. Spindle X
+  differs on 18, including the Gurkha at 184.271 and 274.788 mm.
+  The DeBerti drift truck has no rear rotor to attach at 706.123 mm.
+- 19 have different rotor triangles or presence. On AST_DB4GT_60 the
+  rim triangles match, but the rotor radius falls from 152.6 to
+  139.7 mm. The union is 25. JAG_CType_53 and MG_TA_38 have identical
+  sections, although only the MG has byte-identical rim files.
+- All 364 shared rim paths have the same spindle X, rim LOD masks
+  and paint flags. Their rotors are a separate question for #936.
+  Of 352 different rotor paths or presence, 289 differ in the raw
+  indexed positions, 286 after sorting at float32 precision. Of those,
+  284 differ at the finest level. MAZ_Miata_94 and PON_GTOJudge_69
+  differ only at coarser levels. JAG_IPACE_18 has radii of 175.0
+  and 162.4 mm at the same spindle X. Shared rim bindings retain the
+  existing front assembly for now.
+
+Independent rear assemblies increase from 368 to 393. Of the 25
+changes, 24 need a host wheel part copied. The Gurkha already has
+two. In `out/rims/{before,after}` the Gurkha, DB4 GT, drift truck,
+Escort Mk2 and Bronco BJ change rear triangles only in the clean
+exterior position comparison. The C-Type, MG TA, I-PACE and Ford
+Roadster keep identical visual digests. All 36 UPVH wheel positions
+and collision cylinder dimensions agree exactly (`packed.json`).
+These offline checks do not establish motion blur or loaded height.
