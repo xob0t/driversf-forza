@@ -43,6 +43,8 @@ import argparse
 import math
 import re
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1058,6 +1060,27 @@ def family_scale(family: str) -> float:
     return float(family.split(SCALED_SEP, 1)[1]) if SCALED_SEP in family else 1.0
 
 
+# Different parts of the converter open independent caches for the same source.
+# Scope the decoded atlas to this build and its folder, including nested builds.
+_SCENE_ATLAS = ContextVar("scene_atlas", default=None)
+
+
+@contextmanager
+def scene_atlas(folder: Path, width: int, height: int, rgba: bytes):
+    if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
+        raise ValueError("Invalid scene atlas")
+    token = _SCENE_ATLAS.set((folder, (width, height, rgba)))
+    try:
+        yield
+    finally:
+        _SCENE_ATLAS.reset(token)
+
+
+def decoded_atlas(folder: Path):
+    current = _SCENE_ATLAS.get()
+    return current[1] if current is not None and current[0] == folder else None
+
+
 class AtlasCache:
     """Decoded Forza atlases (RGBA, top mip) for one car folder. Each cache has
     its own copy of the texels (callers change them: fill_transparent), unless
@@ -1072,7 +1095,10 @@ class AtlasCache:
 
     def get(self, family: str) -> tuple[int, int, bytearray | bytes]:
         if family not in self._cache:
-            if family == LIGHTS_RAW:
+            if (atlas := decoded_atlas(self.car_dir)) is not None:
+                width, height, rgba = atlas
+                self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
+            elif family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))
                 self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
             else:

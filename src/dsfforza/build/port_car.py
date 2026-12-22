@@ -1159,7 +1159,9 @@ def build_car(
             from dsfforza.convert import damage
 
             opts.damage, opts.damage_opts = True, damage.DamageOptions(hull=args.damage == "hull")
-            if animation is not None:
+            if getattr(car, "scene", None) is not None:
+                opts.active_aero = car.scene.panel_groups
+            elif animation is not None:
                 from dsfforza.convert import active_aero
 
                 opts.active_aero = lambda body, place, donor: active_aero.all_groups(animation, body, place, donor)

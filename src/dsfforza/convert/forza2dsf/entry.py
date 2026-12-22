@@ -157,6 +157,7 @@ def rebuild_modl(
     *,
     sub_twins: dict[bytes, NewSub] | None = None,
     optics_order: dict[bytes, int] | None = None,
+    transparent_first: bool = False,
 ) -> bytes:
     """Keep the part records; rewrite the LOD tables. part_lods maps part index
     -> {mask: submodels}. Other LOD entries are emptied.
@@ -168,7 +169,7 @@ def rebuild_modl(
     part_count, _lod_count, lod_offset, _ = struct.unpack_from("<4I", template)
     out = bytearray(template[:lod_offset])
     lods = []  # (mask, [(uid, flag)])
-    sort_transparent = bool(sub_twins or optics_order)
+    sort_transparent = transparent_first or bool(sub_twins or optics_order)
     order_map = optics_order or {}
 
     def _sub_key(s: NewSub) -> int:

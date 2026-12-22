@@ -2558,7 +2558,7 @@ class Texturing:
 
     def wheel_texture(self) -> bool:
         """Whether the car folder holds the wheel texture (port_car.extract_wheel)."""
-        return self._has(fm.WHEEL)
+        return fm.decoded_atlas(self.car_dir) is not None or self._has(fm.WHEEL)
 
     def _has(self, family: str) -> bool:
         try:

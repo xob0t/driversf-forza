@@ -480,7 +480,7 @@ def convert(
         from dsfforza.convert import cockpit
 
         # Without a cockpit carbin, fit() builds the cabin from the main carbin.
-        sections = cockpit.load_cockpit(car.folder, car.name) or []
+        sections = car.scene.cockpit if car.scene is not None else cockpit.load_cockpit(car.folder, car.name) or []
         if interior is None or opts.skip_full:
             log("cockpit: needs the interior entry and the full entry; skipped")
         else:
@@ -510,6 +510,10 @@ def convert(
                         main_sections=car.sections,
                         hd_dash=hd_dash,
                     )
+                    if car.scene is not None:
+                        for family, (gauge, calibration) in car.scene.gauges.items():
+                            cf.gauges[family] = gauge
+                            cf.calibration[family] = calibration
                     if rcache is not None:
                         rcache[fit_key] = _dc.replace(
                             cf,
@@ -892,6 +896,9 @@ def convert(
             host_modl,
             part_lods,
             sub_twins=full_twins,
+            # A decoded scene can have glass plus lamp backings and no lens twins.
+            # DSF uses the low four submodel index bits as its transparent sort key.
+            transparent_first=car.scene is not None,
             optics_order=tex_full.optics_order if tex_full is not None else None,
         )
         upvh = child(nonr, "UPVH")
@@ -1049,6 +1056,9 @@ def convert(
             ext_template,
             ext_lods,
             sub_twins=ext_twins,
+            # A decoded scene can have glass plus lamp backings and no lens twins.
+            # DSF uses the low four submodel index bits as its transparent sort key.
+            transparent_first=car.scene is not None,
             optics_order=tex_ext.optics_order if tex_ext is not None else None,
         )
         log(f"exterior entry: {len(ext_builder.subs)} submodels")
@@ -1222,8 +1232,13 @@ def convert(
     if opts.paint and not opts.skip_full:
         from dsfforza.convert import paint
 
-        gamedb = next((Path(g) for g in opts.gamedbs if g and Path(g).exists()), None) or paint.find_gamedb(car.folder)
-        colours = paint.forza_colours(gamedb, car.name, car.folder) if gamedb else []
+        if car.scene is not None:
+            colours = car.scene.colours
+        else:
+            gamedb = next((Path(g) for g in opts.gamedbs if g and Path(g).exists()), None) or paint.find_gamedb(
+                car.folder
+            )
+            colours = paint.forza_colours(gamedb, car.name, car.folder) if gamedb else []
         # Leave room under the NONR buffer for handling edits made after this.
         report["paint"] = paint.install(stream, full, colours, nonr_limit=NONR_LIMIT[0] - 0x400)
         log(f"paint: {report['paint'].get('installed')} factory colours (host had {report['paint'].get('host_count')})")

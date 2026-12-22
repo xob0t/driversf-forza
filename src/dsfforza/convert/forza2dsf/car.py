@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +30,16 @@ def find_file(folder: Path, relative: str) -> Path | None:
 
 
 @dataclass
+class SceneInputs:
+    """Decoded stock scene data supplied in lieu of disc sidecars."""
+
+    cockpit: list
+    gauges: dict
+    colours: list
+    panel_groups: Callable | None = None
+
+
+@dataclass
 class ForzaCar:
     name: str
     folder: Path
@@ -38,8 +49,12 @@ class ForzaCar:
     # {"front"|"rear": sections of the left rotor carbin} (ROTOR_CARBINS, brake_rotor_section)
     rotors: dict = field(default_factory=dict)
 
+    scene: SceneInputs | None = None
+
     @property
     def game(self) -> str:
+        if self.scene is not None:
+            return "FH4"
         return carbin.game_of(self.sections)
 
 

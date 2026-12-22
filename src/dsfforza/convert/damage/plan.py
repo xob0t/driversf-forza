@@ -1006,6 +1006,7 @@ class DamagePlan:
         r37_groups = [g for g in groups if g.owner_role == 37]
         if (
             any(t.kind == panel_animation.POPUP_HEADLAMP for g in r37_groups for t in g.tracks)
+            and not getattr(getattr(self.car, "scene", None), "panel_groups", None)
             and headlight_articulated(self.car.folder) is not True
         ):
             raise ValueError("no in-race source headlight")
