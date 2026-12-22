@@ -783,43 +783,44 @@ def visible_triangles(
     if not blocks:
         return {}
     points, vertex_ids, glass = np.concatenate(points), np.concatenate(vertex_ids), np.concatenate(glass)
-    pts_x = np.ascontiguousarray(points[..., 0])
-    pts_y = np.ascontiguousarray(points[..., 1])
-    pts_z = np.ascontiguousarray(points[..., 2])
     seen = glass.copy()
     half = resolution / 2
     near_sq = near_keep * near_keep
     from dsfforza import _accel
 
-    for eye in eyes:
-        ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
-        rx = pts_x - ex
-        ry = pts_y - ey
-        rz = pts_z - ez
-        seen[(rx * rx + ry * ry + rz * rz).min(axis=1) < near_sq] = True
-        if _accel.visible_triangles_eye(rx, ry, rz, glass, resolution, NEAR_PLANE, tiny_slack, seen):
-            continue
-        rel_xyz = (rx, ry, rz)
-        for axis, sign in CUBE_FACES:
-            ids = np.full(resolution * resolution, -1, dtype=np.int64)
-            depth = np.zeros(resolution * resolution)  # 1 / z, larger is nearer
-            parts, owner = _screen_parts(rel_xyz, axis, sign, half, glass, frustum_cull=True)
-            covered, bbox = _raster(parts, owner, resolution, depth, ids)
-            seen[ids[ids >= 0]] = True
-            # A triangle that covered no pixel centre: the pixel under the centroid of
-            # its last part whose pixel box isn't empty, at that part's nearest 1 / z.
-            cx = np.trunc((parts[:, 0, 0] + parts[:, 1, 0] + parts[:, 2, 0]) / 3)
-            cy = np.trunc((parts[:, 0, 1] + parts[:, 1, 1] + parts[:, 2, 1]) / 3)
-            best = bbox & (cx >= 0) & (cx < resolution) & (cy >= 0) & (cy < resolution)
-            hit = np.zeros(len(points), dtype=bool)
-            hit[owner[covered]] = True
-            n = owner[best]  # ascending: parts are ordered by triangle
-            k = (cy[best] * resolution + cx[best]).astype(np.int64)
-            w = parts[best, :, 2].max(axis=1)
-            last = np.ones(len(n), dtype=bool)  # each triangle's last such part
-            last[:-1] = n[1:] != n[:-1]
-            n, k, w = n[last], k[last], w[last]
-            seen[n[~hit[n] & (w >= depth[k] * (1 - tiny_slack))]] = True
+    if not _accel.visible_triangles_eyes(points, glass, eyes, resolution, NEAR_PLANE, near_sq, tiny_slack, seen):
+        pts_x = np.ascontiguousarray(points[..., 0])
+        pts_y = np.ascontiguousarray(points[..., 1])
+        pts_z = np.ascontiguousarray(points[..., 2])
+        for eye in eyes:
+            ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
+            rx = pts_x - ex
+            ry = pts_y - ey
+            rz = pts_z - ez
+            seen[(rx * rx + ry * ry + rz * rz).min(axis=1) < near_sq] = True
+            if _accel.visible_triangles_eye(rx, ry, rz, glass, resolution, NEAR_PLANE, tiny_slack, seen):
+                continue
+            rel_xyz = (rx, ry, rz)
+            for axis, sign in CUBE_FACES:
+                ids = np.full(resolution * resolution, -1, dtype=np.int64)
+                depth = np.zeros(resolution * resolution)  # 1 / z, larger is nearer
+                parts, owner = _screen_parts(rel_xyz, axis, sign, half, glass, frustum_cull=True)
+                covered, bbox = _raster(parts, owner, resolution, depth, ids)
+                seen[ids[ids >= 0]] = True
+                # A triangle that covered no pixel centre: the pixel under the centroid of
+                # its last part whose pixel box isn't empty, at that part's nearest 1 / z.
+                cx = np.trunc((parts[:, 0, 0] + parts[:, 1, 0] + parts[:, 2, 0]) / 3)
+                cy = np.trunc((parts[:, 0, 1] + parts[:, 1, 1] + parts[:, 2, 1]) / 3)
+                best = bbox & (cx >= 0) & (cx < resolution) & (cy >= 0) & (cy < resolution)
+                hit = np.zeros(len(points), dtype=bool)
+                hit[owner[covered]] = True
+                n = owner[best]  # ascending: parts are ordered by triangle
+                k = (cy[best] * resolution + cx[best]).astype(np.int64)
+                w = parts[best, :, 2].max(axis=1)
+                last = np.ones(len(n), dtype=bool)  # each triangle's last such part
+                last[:-1] = n[1:] != n[:-1]
+                n, k, w = n[last], k[last], w[last]
+                seen[n[~hit[n] & (w >= depth[k] * (1 - tiny_slack))]] = True
     near = np.zeros(vertex_base, dtype=bool)
     near[vertex_ids[seen & ~glass].ravel()] = True
     keep = seen | near[vertex_ids].any(axis=1)

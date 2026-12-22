@@ -23,7 +23,7 @@ import numpy as np
 
 from dsfforza import REPO
 
-ABI_VERSION = 15
+ABI_VERSION = 16
 
 _C_VOID_P = ctypes.c_void_p
 _C_I8 = ctypes.c_int8
@@ -5288,3 +5288,287 @@ def gr2_deltas(
         out.ctypes.data_as(_C_DBL_P),
     )
     return out if rc == 0 else None
+
+
+# --- TRACK 1 ---
+
+_SIGNATURES.update(
+    {
+        "dsff_dedup_pos_nrm": ([_C_DBL_P, _C_DBL_P, _C_I64, _C_I64_P, _C_I64_P], _C_I64),
+        "dsff_body_sky_bvh_query_union": (
+            [_C_VOID_P, _C_VOID_P, _C_DBL_P, _C_DBL_P, _C_I64, _C_DBL_P, _C_I32, _C_DBL, _C_DBL_P],
+            _C_I32,
+        ),
+        "dsff_ray_hits_bvh_transformed": (
+            [
+                _C_VOID_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_I64,
+                _C_DBL,
+                _C_DBL_P,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_U8_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_visible_triangles_eyes": (
+            [
+                _C_DBL_P,
+                _C_U8_P,
+                _C_I64,
+                _C_DBL_P,
+                _C_I32,
+                _C_I32,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_U8_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_wheel_turn_bvh_create": ([_C_DBL_P, _C_DBL_P, _C_I64], _C_VOID_P),
+        "dsff_wheel_turn_bvh_destroy": ([_C_VOID_P], None),
+        "dsff_wheel_turn_bvh_query": ([_C_VOID_P, _C_DBL_P, _C_I64, _C_DBL_P], _C_I32),
+    }
+)
+
+
+def dedup_pos_nrm(pts: np.ndarray, nrm: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fast O(N) hash-table deduplication of `(pts, nrm)` float64 rows, canonicalising -0.0 to +0.0."""
+    lib = load()
+    if lib is None:
+        return None
+    p = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
+    n = np.ascontiguousarray(nrm, dtype=np.float64).reshape(-1, 3)
+    if len(p) != len(n):
+        return None
+    n_pts = int(len(p))
+    if n_pts == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.intp),
+        )
+    first = np.empty(n_pts, dtype=np.int64)
+    inv = np.empty(n_pts, dtype=np.int64)
+    n_uniq = int(
+        lib.dsff_dedup_pos_nrm(
+            p.ctypes.data_as(_C_DBL_P),
+            n.ctypes.data_as(_C_DBL_P),
+            n_pts,
+            first.ctypes.data_as(_C_I64_P),
+            inv.ctypes.data_as(_C_I64_P),
+        )
+    )
+    if n_uniq < 0:
+        return None
+    idx = first[:n_uniq].astype(np.intp, copy=False)
+    return (
+        np.ascontiguousarray(p[idx], dtype=np.float64),
+        np.ascontiguousarray(n[idx], dtype=np.float64),
+        inv.astype(np.intp, copy=False),
+    )
+
+
+def body_sky_bvh_query_union(
+    base_bvh: BodySkyBvh,
+    extra_bvh: BodySkyBvh,
+    pts: np.ndarray,
+    nrm: np.ndarray,
+    hemi: np.ndarray,
+    normal_eps: float,
+) -> np.ndarray | None:
+    """Query `body_sky` against `base_bvh U extra_bvh` without rebuilding `base_bvh`."""
+    lib = load()
+    if lib is None or base_bvh is None or extra_bvh is None or base_bvh.closed or extra_bvh.closed:
+        return None
+    p = np.ascontiguousarray(pts, dtype=np.float64).reshape(-1, 3)
+    n = np.ascontiguousarray(nrm, dtype=np.float64).reshape(-1, 3)
+    h = np.ascontiguousarray(hemi, dtype=np.float64).reshape(-1, 3)
+    if len(p) != len(n) or len(h) == 0:
+        return None
+    out = np.empty(len(p), dtype=np.float64)
+    if len(p) == 0:
+        return out
+    rc = lib.dsff_body_sky_bvh_query_union(
+        base_bvh._handle,
+        extra_bvh._handle,
+        p.ctypes.data_as(_C_DBL_P),
+        n.ctypes.data_as(_C_DBL_P),
+        int(len(p)),
+        h.ctypes.data_as(_C_DBL_P),
+        int(len(h)),
+        float(normal_eps),
+        out.ctypes.data_as(_C_DBL_P),
+    )
+    return out if rc == 0 else None
+
+
+def ray_hits_bvh_transformed(
+    bvh: BodySkyBvh,
+    origins: np.ndarray,
+    dirs: np.ndarray,
+    hub: tuple[float, float, float],
+    side: float,
+    *,
+    t_min: float = 1e-9,
+    t_max: float | np.ndarray | None = None,
+    two_sided: bool = True,
+    compensated_dot: bool = False,
+    inclusive_max: bool = True,
+) -> np.ndarray | None:
+    """Any-hit query against body-space `bvh` transformed into hub frame `(tri - hub) * (side, 1, side)`."""
+    lib = load()
+    if lib is None or bvh is None or bvh.closed:
+        return None
+    orig_c = np.ascontiguousarray(origins, dtype=np.float64).reshape(-1, 3)
+    dir_c = np.ascontiguousarray(dirs, dtype=np.float64).reshape(-1, 3)
+    if len(orig_c) != len(dir_c):
+        return None
+    n_rays = int(len(orig_c))
+    out = np.empty(n_rays, dtype=np.uint8)
+    if n_rays == 0:
+        return out.astype(bool)
+    if t_max is None:
+        tmax_ptr = ctypes.cast(0, _C_DBL_P)
+        tmax_c = None
+    elif np.ndim(t_max) == 0:
+        tmax_c = np.full(n_rays, float(t_max), dtype=np.float64)
+        tmax_ptr = tmax_c.ctypes.data_as(_C_DBL_P)
+    else:
+        tmax_c = np.ascontiguousarray(t_max, dtype=np.float64).reshape(-1)
+        if len(tmax_c) != n_rays:
+            return None
+        tmax_ptr = tmax_c.ctypes.data_as(_C_DBL_P)
+    rc = lib.dsff_ray_hits_bvh_transformed(
+        bvh._handle,
+        orig_c.ctypes.data_as(_C_DBL_P),
+        dir_c.ctypes.data_as(_C_DBL_P),
+        n_rays,
+        float(t_min),
+        tmax_ptr,
+        1 if two_sided else 0,
+        1 if compensated_dot else 0,
+        1 if inclusive_max else 0,
+        float(hub[0]),
+        float(hub[1]),
+        float(hub[2]),
+        float(side),
+        out.ctypes.data_as(_C_U8_P),
+    )
+    return out.astype(bool) if rc == 0 else None
+
+
+def visible_triangles_eyes(
+    points: np.ndarray,
+    glass: np.ndarray,
+    eyes,
+    resolution: int,
+    near_plane: float,
+    near_sq: float,
+    tiny_slack: float,
+    seen: np.ndarray,
+) -> bool:
+    """Fused multi-eye cockpit visibility pass over `(T, 3, 3)` points and `(E, 3)` eyes."""
+    lib = load()
+    if lib is None:
+        return False
+    pts_c = np.ascontiguousarray(points, dtype=np.float64).reshape(-1, 3, 3)
+    glass_u8 = np.ascontiguousarray(glass, dtype=np.uint8).reshape(-1)
+    eyes_c = np.ascontiguousarray(eyes, dtype=np.float64).reshape(-1, 3)
+    n_tris = int(len(pts_c))
+    n_eyes = int(len(eyes_c))
+    if len(glass_u8) != n_tris or len(seen) != n_tris:
+        return False
+    if n_tris == 0 or n_eyes == 0:
+        return True
+    seen_u8 = seen.view(np.uint8) if (seen.dtype == np.bool_ and seen.flags.c_contiguous) else None
+    if seen_u8 is None:
+        seen_buf = np.ascontiguousarray(seen, dtype=np.uint8)
+        target = seen_buf
+    else:
+        seen_buf = None
+        target = seen_u8
+    rc = lib.dsff_visible_triangles_eyes(
+        pts_c.ctypes.data_as(_C_DBL_P),
+        glass_u8.ctypes.data_as(_C_U8_P),
+        n_tris,
+        eyes_c.ctypes.data_as(_C_DBL_P),
+        n_eyes,
+        int(resolution),
+        float(near_plane),
+        float(near_sq),
+        float(tiny_slack),
+        target.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return False
+    if seen_buf is not None:
+        seen[:] = seen_buf.astype(bool)
+    return True
+
+
+class WheelTurnBvh:
+    """Reusable native handle for `dsff_wheel_turn_bvh_*` (zero memcmp/copy per query)."""
+
+    __slots__ = ("_handle", "_lib", "n_tris")
+
+    def __init__(self, lib, handle, n_tris: int):
+        self._lib = lib
+        self._handle = handle
+        self.n_tris = n_tris
+
+    @property
+    def closed(self) -> bool:
+        return not self._handle
+
+    def close(self) -> None:
+        h = self._handle
+        if h:
+            self._handle = None
+            self._lib.dsff_wheel_turn_bvh_destroy(h)
+
+    def __del__(self) -> None:
+        self.close()
+
+    def query(self, rays: np.ndarray) -> np.ndarray | None:
+        if not self._handle:
+            return None
+        r_c = np.ascontiguousarray(rays, dtype=np.float64)
+        if r_c.ndim != 2 or r_c.shape[1] != 5:
+            return None
+        out = np.empty(len(r_c), dtype=np.float64)
+        if len(r_c) == 0:
+            return out
+        rc = self._lib.dsff_wheel_turn_bvh_query(
+            self._handle,
+            r_c.ctypes.data_as(_C_DBL_P),
+            int(len(r_c)),
+            out.ctypes.data_as(_C_DBL_P),
+        )
+        return out if rc == 0 else None
+
+
+def wheel_turn_bvh_create(bounds: np.ndarray, triangles: np.ndarray) -> WheelTurnBvh | None:
+    """Build a reusable native TurnBvh handle for `(bounds, triangles)`."""
+    lib = load()
+    if lib is None:
+        return None
+    b_c = np.ascontiguousarray(bounds, dtype=np.float64)
+    t_c = np.ascontiguousarray(triangles, dtype=np.float64)
+    n = int(len(t_c))
+    if n < 32 or b_c.shape != (2 * n, 4) or t_c.shape != (n, 4, 6):
+        return None
+    handle = lib.dsff_wheel_turn_bvh_create(
+        b_c.ctypes.data_as(_C_DBL_P),
+        t_c.ctypes.data_as(_C_DBL_P),
+        n,
+    )
+    return WheelTurnBvh(lib, handle, n) if handle else None

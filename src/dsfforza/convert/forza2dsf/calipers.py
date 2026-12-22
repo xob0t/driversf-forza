@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import struct
+import weakref
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -467,18 +468,52 @@ def plan(artwork, folder: Path, brakes: Brakes) -> None:
         artwork.routes.update(routes)
 
 
-def _hits(triangles, origins, directions):
+_CALIPER_BODY_BVH_CACHE: dict = {}
+_CALIPER_BODY_BVH_KEEP = 4
+
+
+def _cached_arch_body_bvh(arches):
+    from dsfforza import _accel
+
+    if _accel.load() is None:
+        return None
+    secs = arches.sections
+    key = arches.body_ids
+    hit = _CALIPER_BODY_BVH_CACHE.get(key)
+    if hit is not None and not hit[1].closed and all(r() is s for r, s in zip(hit[0], secs, strict=True)):
+        _CALIPER_BODY_BVH_CACHE[key] = _CALIPER_BODY_BVH_CACHE.pop(key)
+        return hit[1]
+    body = arches._body_tris()
+    if not len(body):
+        return None
+    bvh = _accel.body_sky_bvh_create(body)
+    if bvh is None:
+        return None
+    while len(_CALIPER_BODY_BVH_CACHE) >= _CALIPER_BODY_BVH_KEEP:
+        _, old = _CALIPER_BODY_BVH_CACHE.pop(next(iter(_CALIPER_BODY_BVH_CACHE)))
+        old.close()
+    _CALIPER_BODY_BVH_CACHE[key] = (tuple(weakref.ref(s) for s in secs), bvh)
+    return bvh
+
+
+def _hits(triangles, origins, directions, *, bvh=None):
     """Same single-sided intersection and near cut as vertices.body_sky."""
     from dsfforza import _accel
 
-    if not len(triangles) or not len(origins):
-        return np.zeros(len(origins), dtype=bool)
-    bvh = _accel.body_sky_bvh_create(triangles)
+    if not len(origins):
+        return np.zeros(0, dtype=bool)
+    near = float(np.nextafter(vertices._BODY_SKY_T_MIN, 0.0))
     if bvh is not None:
-        with bvh:
+        hit = bvh.ray_hits(origins, directions, t_min=near, two_sided=False)
+        if hit is not None:
+            return hit
+    if not len(triangles):
+        return np.zeros(len(origins), dtype=bool)
+    local_bvh = _accel.body_sky_bvh_create(triangles)
+    if local_bvh is not None:
+        with local_bvh:
             # ray_hits uses > where the body bake uses >=.
-            near = np.nextafter(vertices._BODY_SKY_T_MIN, 0.0)
-            hit = bvh.ray_hits(origins, directions, t_min=near, two_sided=False)
+            hit = local_bvh.ray_hits(origins, directions, t_min=near, two_sided=False)
             if hit is not None:
                 return hit
     # The native tree skips non-finite faces. Keep them out of NumPy's bounds too.
@@ -494,12 +529,26 @@ def _turn(v, angle):
     return np.column_stack((x, c * y - s * z, s * y + c * z))
 
 
-def _sky(points, normals, fixed, spinning, *, rays=vertices.BODY_SKY_RAYS):
+def _sky(
+    points,
+    normals,
+    fixed,
+    spinning,
+    *,
+    rays=vertices.BODY_SKY_RAYS,
+    caliper_bvh=None,
+    body_bvh=None,
+    body_hub=None,
+    body_side: float = 1.0,
+    spinning_bvh=None,
+):
     """Cosine sky integral at a stationary upright, averaged over wheel angle.
 
     Keep the horizon, arch and brake fixed. Only surviving rays enter the
     spinning wheel's frame. See research/wheels.md, "Caliper sky".
     """
+    from dsfforza import _accel
+
     p, n, inverse = vertices._dedup_pos_nrm(points, normals)
     length = np.linalg.norm(n, axis=1)
     valid = np.flatnonzero(length > 0)
@@ -510,13 +559,36 @@ def _sky(points, normals, fixed, spinning, *, rays=vertices.BODY_SKY_RAYS):
     i, j = np.nonzero(d[:, :, 1] > 0)
     origins = (p[valid] + vertices.BODY_SKY_EPS * normal)[i]
     directions = d[i, j]
-    clear = ~_hits(fixed, origins, directions)
+    if caliper_bvh is not None and body_bvh is not None and body_hub is not None:
+        near = float(np.nextafter(vertices._BODY_SKY_T_MIN, 0.0))
+        hit_cal = caliper_bvh.ray_hits(origins, directions, t_min=near, two_sided=False)
+        if hit_cal is not None:
+            surv = np.flatnonzero(~hit_cal)
+            clear = ~hit_cal
+            if len(surv):
+                hit_body = _accel.ray_hits_bvh_transformed(
+                    body_bvh,
+                    origins[surv],
+                    directions[surv],
+                    body_hub,
+                    body_side,
+                    t_min=near,
+                    two_sided=False,
+                )
+                if hit_body is not None:
+                    clear[surv] = ~hit_body
+                else:
+                    clear = ~_hits(fixed, origins, directions)
+        else:
+            clear = ~_hits(fixed, origins, directions)
+    else:
+        clear = ~_hits(fixed, origins, directions)
     # Van der Corput's base-2 radical inverse supplies a third coordinate
     # independent of the Fibonacci hemisphere's radius and azimuth.
     bits = (rays - 1).bit_length()
     phase = np.array([int(f"{k:0{bits}b}"[::-1], 2) for k in range(rays)]) * (2 * np.pi / (1 << bits))
     angle = phase[j[clear]]
-    blocked = _hits(spinning, _turn(origins[clear], angle), _turn(directions[clear], angle))
+    blocked = _hits(spinning, _turn(origins[clear], angle), _turn(directions[clear], angle), bvh=spinning_bvh)
     visible = valid[i[clear][~blocked]]
     return np.bincount(visible, minlength=len(p))[inverse] / rays
 
@@ -537,27 +609,79 @@ def _wheel_triangles(sections, lod, fit):
     return (np.concatenate(parts) - (cx, cy, cz)) * (-sx, sr, -sr)
 
 
+def _bake_corner_shared(brakes, corner, hub, side, body_bvh, spinning, spinning_bvh):
+    from dsfforza import _accel
+
+    section = brakes.sections[corner]
+    sign = -1 if corner[0] == "L" else 1
+    turn = (sign, 1, sign)
+    pools, cal_parts = {}, []
+    for sub in _drawn_subsections(section):
+        pool = section.vertices_for(sub)
+        if id(pool) not in pools:
+            pos, nrm, *_ = carbin.pool_arrays(pool)
+            pools[id(pool)] = (pos * turn + (brakes.tyre_x, 0, 0), nrm * turn)
+        cal_parts.append(pools[id(pool)][0][sub.tri_array()])
+    cal_tris = np.concatenate(cal_parts) if cal_parts else np.empty((0, 3, 3), dtype=np.float64)
+    cal_bvh = _accel.body_sky_bvh_create(cal_tris) if len(cal_tris) else None
+    try:
+        for key, (points, normals) in pools.items():
+            brakes.skies[key] = _sky(
+                points,
+                normals,
+                None,
+                spinning,
+                caliper_bvh=cal_bvh,
+                body_bvh=body_bvh,
+                body_hub=hub,
+                body_side=float(side),
+                spinning_bvh=spinning_bvh,
+            )
+    finally:
+        if cal_bvh is not None:
+            cal_bvh.close()
+
+
 def bake(brakes, axle, arches, sections, lod, fit):
+    from dsfforza import _accel
+
     spinning = _wheel_triangles(sections, lod, fit)
     corners = {"front": ("LF", "RF"), "rear": ("LR", "RR"), "both": ("LF", "RF", "LR", "RR")}
-    for corner, arch in zip(corners[axle], arches.frames(), strict=True):
-        if corner not in brakes.mounts:
-            continue
-        section = brakes.sections[corner]
-        # WheelArches.frames turns the right hub back about Y. In both
-        # frames +X is outboard and the tyre centre is the origin.
-        sign = -1 if corner[0] == "L" else 1
-        turn = (sign, 1, sign)
-        pools, fixed = {}, [arch]
-        for sub in _drawn_subsections(section):
-            pool = section.vertices_for(sub)
-            if id(pool) not in pools:
-                pos, nrm, *_ = carbin.pool_arrays(pool)
-                pools[id(pool)] = (pos * turn + (brakes.tyre_x, 0, 0), nrm * turn)
-            fixed.append(pools[id(pool)][0][sub.tri_array()])
-        triangles = np.concatenate(fixed)
-        for key, (points, normals) in pools.items():
-            brakes.skies[key] = _sky(points, normals, triangles, spinning)
+    use_shared_body = (
+        _accel.load() is not None
+        and hasattr(arches, "_body_tris")
+        and hasattr(arches, "hubs")
+        and hasattr(arches, "sections")
+    )
+    body_bvh = _cached_arch_body_bvh(arches) if use_shared_body else None
+    spinning_bvh = _accel.body_sky_bvh_create(spinning) if len(spinning) and _accel.load() is not None else None
+    try:
+        if body_bvh is not None:
+            for corner, (hub, side) in zip(corners[axle], arches.hubs, strict=True):
+                if corner in brakes.mounts:
+                    _bake_corner_shared(brakes, corner, hub, side, body_bvh, spinning, spinning_bvh)
+        else:
+            for corner, arch in zip(corners[axle], arches.frames(), strict=True):
+                if corner not in brakes.mounts:
+                    continue
+                section = brakes.sections[corner]
+                # WheelArches.frames turns the right hub back about Y. In both
+                # frames +X is outboard and the tyre centre is the origin.
+                sign = -1 if corner[0] == "L" else 1
+                turn = (sign, 1, sign)
+                pools, fixed = {}, [arch]
+                for sub in _drawn_subsections(section):
+                    pool = section.vertices_for(sub)
+                    if id(pool) not in pools:
+                        pos, nrm, *_ = carbin.pool_arrays(pool)
+                        pools[id(pool)] = (pos * turn + (brakes.tyre_x, 0, 0), nrm * turn)
+                    fixed.append(pools[id(pool)][0][sub.tri_array()])
+                triangles = np.concatenate(fixed)
+                for key, (points, normals) in pools.items():
+                    brakes.skies[key] = _sky(points, normals, triangles, spinning, spinning_bvh=spinning_bvh)
+    finally:
+        if spinning_bvh is not None:
+            spinning_bvh.close()
 
 
 def add_parts(builder, lods, mask, binding, brakes: Brakes, *, exterior):

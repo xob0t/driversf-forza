@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #if defined(_MSC_VER) && defined(_M_X64)
 namespace dsff_trim {
@@ -31,6 +32,137 @@ void trim_fill_views_avx2(
 #else
 #define DSFF_HAS_SSE2 0
 #endif
+
+namespace {
+
+#if DSFF_HAS_SSE2
+inline __m128i sse2_clamp_epi32(__m128i v, __m128i vmax) {
+    const __m128i vzero = _mm_setzero_si128();
+    v = _mm_and_si128(v, _mm_cmpgt_epi32(v, vzero));
+    const __m128i gt = _mm_cmpgt_epi32(v, vmax);
+    return _mm_or_si128(_mm_and_si128(gt, vmax), _mm_andnot_si128(gt, v));
+}
+#endif
+
+struct TrimViewInfo {
+    int32_t di, ri, ui;
+    int32_t qx, qy;
+    double neg_sd, sr, su;
+    double x0, y0;
+    int32_t w, h;
+    int32_t tw, th;
+    double* buf;
+    double* tile_max;
+    uint8_t* tile_dirty;
+    uint8_t* tile_inf;
+};
+
+struct TrimQSpec {
+    int32_t ax;
+    double sgn;
+    double origin;
+    int32_t dim;
+};
+
+inline double refresh_tile_max_sse2(TrimViewInfo& vw, int32_t tx, int32_t ty) {
+    const int32_t tidx = ty * vw.tw + tx;
+    const int32_t x0 = tx << 2;
+    const int32_t y0 = ty << 2;
+    const int32_t x1 = (x0 + 4 < vw.w) ? (x0 + 4) : vw.w;
+    const int32_t y1 = (y0 + 4 < vw.h) ? (y0 + 4) : vw.h;
+    double mx = -std::numeric_limits<double>::infinity();
+    const double* buf = vw.buf;
+#if DSFF_HAS_SSE2
+    if (x0 + 4 <= vw.w && y0 + 4 <= vw.h) {
+        const double* r0 = buf + static_cast<int64_t>(y0) * vw.w + x0;
+        const double* r1 = r0 + vw.w;
+        const double* r2 = r1 + vw.w;
+        const double* r3 = r2 + vw.w;
+        __m128d m = _mm_max_pd(_mm_loadu_pd(r0), _mm_loadu_pd(r0 + 2));
+        m = _mm_max_pd(m, _mm_max_pd(_mm_loadu_pd(r1), _mm_loadu_pd(r1 + 2)));
+        m = _mm_max_pd(m, _mm_max_pd(_mm_loadu_pd(r2), _mm_loadu_pd(r2 + 2)));
+        m = _mm_max_pd(m, _mm_max_pd(_mm_loadu_pd(r3), _mm_loadu_pd(r3 + 2)));
+        mx = _mm_cvtsd_f64(_mm_max_sd(m, _mm_unpackhi_pd(m, m)));
+    } else
+#endif
+    {
+        for (int32_t y = y0; y < y1; ++y) {
+            const double* row = buf + static_cast<int64_t>(y) * vw.w;
+            for (int32_t x = x0; x < x1; ++x) {
+                if (row[x] > mx) mx = row[x];
+            }
+        }
+    }
+    vw.tile_max[tidx] = mx;
+    vw.tile_dirty[tidx] = 0;
+    return mx;
+}
+
+inline void init_tile_inf_sse2(const double* buf, int32_t w, int32_t h, int32_t tw, int32_t th, uint8_t* tile_inf) {
+#if DSFF_HAS_SSE2
+    const __m128d vinf = _mm_set1_pd(std::numeric_limits<double>::infinity());
+    const __m128d vneg_inf = _mm_set1_pd(-std::numeric_limits<double>::infinity());
+    static const uint8_t pop2[4] = {0, 1, 1, 2};
+#endif
+    for (int32_t ty = 0; ty < th; ++ty) {
+        const int32_t y0 = ty << 2;
+        const int32_t y1 = (y0 + 4 < h) ? (y0 + 4) : h;
+        const bool full_y = (y0 + 4 <= h);
+        uint8_t* out_row = tile_inf + static_cast<int64_t>(ty) * tw;
+        for (int32_t tx = 0; tx < tw; ++tx) {
+            const int32_t x0 = tx << 2;
+#if DSFF_HAS_SSE2
+            if (full_y && x0 + 4 <= w) {
+                const double* r0 = buf + static_cast<int64_t>(y0) * w + x0;
+                const double* r1 = r0 + w;
+                const double* r2 = r1 + w;
+                const double* r3 = r2 + w;
+                auto cnt4 = [&](const double* p) -> uint8_t {
+                    const __m128d v0 = _mm_loadu_pd(p);
+                    const __m128d v1 = _mm_loadu_pd(p + 2);
+                    const int m0 = _mm_movemask_pd(_mm_or_pd(_mm_cmpeq_pd(v0, vinf), _mm_cmpeq_pd(v0, vneg_inf)));
+                    const int m1 = _mm_movemask_pd(_mm_or_pd(_mm_cmpeq_pd(v1, vinf), _mm_cmpeq_pd(v1, vneg_inf)));
+                    return static_cast<uint8_t>(pop2[m0] + pop2[m1]);
+                };
+                out_row[tx] = static_cast<uint8_t>(cnt4(r0) + cnt4(r1) + cnt4(r2) + cnt4(r3));
+                continue;
+            }
+#else
+            (void)full_y;
+#endif
+            const int32_t x1 = (x0 + 4 < w) ? (x0 + 4) : w;
+            uint8_t c = 0;
+            for (int32_t y = y0; y < y1; ++y) {
+                const double* row = buf + static_cast<int64_t>(y) * w;
+                for (int32_t x = x0; x < x1; ++x) {
+                    if (std::isinf(row[x])) ++c;
+                }
+            }
+            out_row[tx] = c;
+        }
+    }
+}
+
+inline int32_t clamp_i32(int32_t v, int32_t lim) {
+    return v < 0 ? 0 : (v >= lim ? lim - 1 : v);
+}
+
+static const double* get_div_row_sse2(int32_t k) {
+    static struct DivTable {
+        double v[33][33];
+        DivTable() {
+            for (int d = 1; d <= 32; ++d) {
+                const double dd = static_cast<double>(d);
+                for (int r = 0; r <= d; ++r) {
+                    v[d][r] = static_cast<double>(r) / dd;
+                }
+            }
+        }
+    } tbl;
+    return tbl.v[k];
+}
+
+}  // namespace
 
 // Stream _surface_points of `tris` directly into all `n_views` depth buffers without allocating
 // intermediate point arrays. Matches trim_art._fill_occ_views bit-for-bit.
@@ -64,6 +196,8 @@ DSFF_API void dsff_trim_fill_views(
         return;
     }
 #endif
+    if (n_tris <= 0 || n_views <= 0) return;
+
     const double inv_sp = 1.0 / spacing;
     int8_t ax_kind[32];
     double ax_vx[32], ax_vy[32], ax_vz[32];
@@ -77,18 +211,32 @@ DSFF_API void dsff_trim_fill_views(
         else if (v[0] == 0.0 && v[1] == 0.0 && v[2] == 1.0) ax_kind[ai] = 2;
         else ax_kind[ai] = 3;
     }
-    struct ViewInfo {
-        int32_t di, ri, ui;
-        double neg_sd, sr, su;
-        double x0, y0;
-        int32_t w, h;
-        double* buf;
-    };
-    ViewInfo views_stack[64];
-    ViewInfo* views = n_views <= 64
+
+    TrimViewInfo views_stack[64];
+    TrimViewInfo* views = n_views <= 64
         ? views_stack
-        : static_cast<ViewInfo*>(std::malloc(static_cast<size_t>(n_views) * sizeof(ViewInfo)));
+        : static_cast<TrimViewInfo*>(std::malloc(static_cast<size_t>(n_views) * sizeof(TrimViewInfo)));
     if (!views) return;
+
+    TrimQSpec qspecs[64];
+    int32_t n_q = 0;
+    bool use_q_dedup = (n_views <= 64);
+    auto find_or_add_q = [&](int32_t ax, double sgn, double origin, int32_t dim) -> int32_t {
+        if (!use_q_dedup) return -1;
+        for (int32_t i = 0; i < n_q; ++i) {
+            if (qspecs[i].ax == ax && qspecs[i].sgn == sgn && qspecs[i].origin == origin && qspecs[i].dim == dim) {
+                return i;
+            }
+        }
+        if (n_q >= 64) {
+            use_q_dedup = false;
+            return -1;
+        }
+        qspecs[n_q] = {ax, sgn, origin, dim};
+        return n_q++;
+    };
+
+    int64_t total_tiles = 0;
     for (int32_t vi = 0; vi < n_views; ++vi) {
         views[vi].di = view_axes_idx[vi * 3 + 0];
         views[vi].ri = view_axes_idx[vi * 3 + 1];
@@ -100,12 +248,50 @@ DSFF_API void dsff_trim_fill_views(
         views[vi].y0 = view_y0[vi];
         views[vi].w = view_w[vi];
         views[vi].h = view_h[vi];
+        views[vi].tw = (views[vi].w + 3) >> 2;
+        views[vi].th = (views[vi].h + 3) >> 2;
         views[vi].buf = view_bufs[vi];
+        views[vi].qx = find_or_add_q(views[vi].ri, views[vi].sr, views[vi].x0, views[vi].w);
+        views[vi].qy = find_or_add_q(views[vi].ui, views[vi].su, views[vi].y0, views[vi].h);
+        total_tiles += static_cast<int64_t>(views[vi].tw) * views[vi].th;
     }
 
-    alignas(16) double ex_row[402], ey_row[402], ez_row[402];
-    alignas(16) double px_row[402], py_row[402], pz_row[402];
-    alignas(16) double ax_rows[32][402];
+    const bool use_hiz = (n_tris >= 512 && n_views <= 64 && total_tiles > 0 && total_tiles <= (1 << 22));
+    double* tile_max_buf = nullptr;
+    uint8_t* tile_dirty_buf = nullptr;
+    uint8_t* tile_inf_buf = nullptr;
+    if (use_hiz) {
+        tile_max_buf = static_cast<double*>(std::malloc(static_cast<size_t>(total_tiles) * sizeof(double)));
+        tile_dirty_buf = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(total_tiles)));
+        tile_inf_buf = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(total_tiles)));
+        if (tile_max_buf && tile_dirty_buf && tile_inf_buf) {
+            const double inf_d = std::numeric_limits<double>::infinity();
+            for (int64_t i = 0; i < total_tiles; ++i) tile_max_buf[i] = inf_d;
+            std::memset(tile_dirty_buf, 1, static_cast<size_t>(total_tiles));
+            int64_t off = 0;
+            for (int32_t vi = 0; vi < n_views; ++vi) {
+                TrimViewInfo& vw = views[vi];
+                vw.tile_max = tile_max_buf + off;
+                vw.tile_dirty = tile_dirty_buf + off;
+                vw.tile_inf = tile_inf_buf + off;
+                init_tile_inf_sse2(vw.buf, vw.w, vw.h, vw.tw, vw.th, vw.tile_inf);
+                off += static_cast<int64_t>(vw.tw) * vw.th;
+            }
+        } else {
+            std::free(tile_max_buf);
+            std::free(tile_dirty_buf);
+            std::free(tile_inf_buf);
+            tile_max_buf = nullptr;
+            tile_dirty_buf = nullptr;
+            tile_inf_buf = nullptr;
+        }
+    }
+    const bool hiz_on = (tile_max_buf != nullptr);
+
+    alignas(16) double ex_row[404], ey_row[404], ez_row[404];
+    alignas(16) double px_row[404], py_row[404], pz_row[404];
+    alignas(16) double ax_rows[32][404];
+    alignas(16) int32_t q_rows[64][408];
     const double* ax_ptr[32];
     for (int32_t ai = 0; ai < n_axes; ++ai) {
         if (ax_kind[ai] == 0) ax_ptr[ai] = px_row;
@@ -113,6 +299,10 @@ DSFF_API void dsff_trim_fill_views(
         else if (ax_kind[ai] == 2) ax_ptr[ai] = pz_row;
         else ax_ptr[ai] = ax_rows[ai];
     }
+
+#if DSFF_HAS_SSE2
+    const __m128d vinv = _mm_set1_pd(inv_px);
+#endif
 
     for (int64_t ti = 0; ti < n_tris; ++ti) {
         const double* tr = tris + ti * 9;
@@ -146,7 +336,6 @@ DSFF_API void dsff_trim_fill_views(
         const double k1_d = static_cast<double>(k1);
         const double k2_d = static_cast<double>(k2);
 
-        // Fast path for tiny triangles (k1 == 1 && k2 == 1): only the 3 vertices (a, b, c) are sampled.
         if (k1 == 1 && k2 == 1) {
             const double pxs[3] = {a[0], b[0], c[0]};
             const double pys[3] = {a[1], b[1], c[1]};
@@ -166,7 +355,7 @@ DSFF_API void dsff_trim_fill_views(
                 }
             }
             for (int32_t vi = 0; vi < n_views; ++vi) {
-                const ViewInfo& vw = views[vi];
+                TrimViewInfo& vw = views[vi];
                 const double* r_arr = ap3[vw.ri];
                 const double* u_arr = ap3[vw.ui];
                 const double* d_arr = ap3[vw.di];
@@ -175,27 +364,27 @@ DSFF_API void dsff_trim_fill_views(
                 const int32_t w = vw.w, h = vw.h;
                 double* buf = vw.buf;
                 for (int r = 0; r < 3; ++r) {
-                    int32_t ix = static_cast<int32_t>((sr * r_arr[r] - x0) * inv_px);
-                    int32_t iy = static_cast<int32_t>((su * u_arr[r] - y0) * inv_px);
-                    if (ix < 0) ix = 0;
-                    else if (ix >= w) ix = w - 1;
-                    if (iy < 0) iy = 0;
-                    else if (iy >= h) iy = h - 1;
+                    const int32_t ix = clamp_i32(static_cast<int32_t>((sr * r_arr[r] - x0) * inv_px), w);
+                    const int32_t iy = clamp_i32(static_cast<int32_t>((su * u_arr[r] - y0) * inv_px), h);
                     const int64_t flat = static_cast<int64_t>(iy) * w + ix;
                     const double z_val = neg_sd * d_arr[r];
-                    if (z_val < buf[flat]) buf[flat] = z_val;
+                    if (z_val < buf[flat]) {
+                        if (hiz_on) {
+                            const int32_t tidx = (iy >> 2) * vw.tw + (ix >> 2);
+                            if (std::isinf(buf[flat])) --vw.tile_inf[tidx];
+                            vw.tile_dirty[tidx] = 1;
+                        }
+                        buf[flat] = z_val;
+                    }
                 }
             }
             continue;
         }
 
-        // Check per-view single-pixel convexity: if all 3 vertices map strictly inside the same pixel
-        // (with 1e-6 margin away from integer boundaries), every convex sample lands on that exact
-        // pixel and the linear depth attains its minimum at one of the 3 vertices.
         int32_t active_views[64];
         int32_t n_active = 0;
         bool use_active = false;
-        if (n_views <= 64 && k1 * k2 >= 12) {
+        if (n_views <= 64 && (k1 * k2 >= 8)) {
             use_active = true;
             const double pxs[3] = {a[0], b[0], c[0]};
             const double pys[3] = {a[1], b[1], c[1]};
@@ -215,9 +404,10 @@ DSFF_API void dsff_trim_fill_views(
                 }
             }
             for (int32_t vi = 0; vi < n_views; ++vi) {
-                const ViewInfo& vw = views[vi];
+                TrimViewInfo& vw = views[vi];
                 const double* r_arr = ap3[vw.ri];
                 const double* u_arr = ap3[vw.ui];
+                const double* d_arr = ap3[vw.di];
                 const double fx0 = (vw.sr * r_arr[0] - vw.x0) * inv_px;
                 const double fx1 = (vw.sr * r_arr[1] - vw.x0) * inv_px;
                 const double fx2 = (vw.sr * r_arr[2] - vw.x0) * inv_px;
@@ -228,53 +418,99 @@ DSFF_API void dsff_trim_fill_views(
                 const double hi_x = std::max(std::max(fx0, fx1), fx2);
                 const double lo_y = std::min(std::min(fy0, fy1), fy2);
                 const double hi_y = std::max(std::max(fy0, fy1), fy2);
-                auto clamp_i = [](double v, int32_t lim) -> int32_t {
-                    int32_t i = static_cast<int32_t>(v);
-                    return i < 0 ? 0 : (i >= lim ? lim - 1 : i);
-                };
-                const int32_t ix_lo = clamp_i(lo_x - 1e-6, vw.w);
-                const int32_t ix_hi = clamp_i(hi_x + 1e-6, vw.w);
-                const int32_t iy_lo = clamp_i(lo_y - 1e-6, vw.h);
-                const int32_t iy_hi = clamp_i(hi_y + 1e-6, vw.h);
+                const double z0 = vw.neg_sd * d_arr[0];
+                const double z1 = vw.neg_sd * d_arr[1];
+                const double z2 = vw.neg_sd * d_arr[2];
+                const double zmin = std::min(std::min(z0, z1), z2);
+
+                const int32_t ix_lo = clamp_i32(static_cast<int32_t>(lo_x - 1e-6), vw.w);
+                const int32_t ix_hi = clamp_i32(static_cast<int32_t>(hi_x + 1e-6), vw.w);
+                const int32_t iy_lo = clamp_i32(static_cast<int32_t>(lo_y - 1e-6), vw.h);
+                const int32_t iy_hi = clamp_i32(static_cast<int32_t>(hi_y + 1e-6), vw.h);
                 if (ix_lo == ix_hi && iy_lo == iy_hi && lo_x > 1e-6 && lo_y > 1e-6) {
-                    const double* d_arr = ap3[vw.di];
-                    const double z0 = vw.neg_sd * d_arr[0];
-                    const double z1 = vw.neg_sd * d_arr[1];
-                    const double z2 = vw.neg_sd * d_arr[2];
-                    const double zmin = std::min(std::min(z0, z1), z2);
                     const int64_t flat = static_cast<int64_t>(iy_lo) * vw.w + ix_lo;
-                    if (zmin < vw.buf[flat]) vw.buf[flat] = zmin;
-                } else {
-                    active_views[n_active++] = vi;
+                    if (zmin < vw.buf[flat]) {
+                        if (hiz_on) {
+                            const int32_t tidx = (iy_lo >> 2) * vw.tw + (ix_lo >> 2);
+                            if (std::isinf(vw.buf[flat])) --vw.tile_inf[tidx];
+                            vw.tile_dirty[tidx] = 1;
+                        }
+                        vw.buf[flat] = zmin;
+                    }
+                    continue;
                 }
+                if (hiz_on && std::isfinite(lo_x) && std::isfinite(hi_x) && std::isfinite(lo_y) &&
+                    std::isfinite(hi_y) && std::isfinite(zmin)) {
+                    const double zabs = std::max(std::max(std::fabs(z0), std::fabs(z1)), std::fabs(z2));
+                    const double z_lo = zmin - 1e-9 * (1.0 + zabs);
+                    const double bx0_d = lo_x - 1e-4;
+                    const double bx1_d = hi_x + 1e-4;
+                    const double by0_d = lo_y - 1e-4;
+                    const double by1_d = hi_y + 1e-4;
+                    const int32_t bx0 = (bx0_d <= 0.0) ? 0 : (bx0_d >= vw.w - 1 ? vw.w - 1 : static_cast<int32_t>(bx0_d));
+                    const int32_t bx1 = (bx1_d <= 0.0) ? 0 : (bx1_d >= vw.w - 1 ? vw.w - 1 : static_cast<int32_t>(bx1_d) + 1);
+                    const int32_t by0 = (by0_d <= 0.0) ? 0 : (by0_d >= vw.h - 1 ? vw.h - 1 : static_cast<int32_t>(by0_d));
+                    const int32_t by1 = (by1_d <= 0.0) ? 0 : (by1_d >= vw.h - 1 ? vw.h - 1 : static_cast<int32_t>(by1_d) + 1);
+                    const int32_t tx0 = bx0 >> 2, tx1 = (bx1 < vw.w ? bx1 : vw.w - 1) >> 2;
+                    const int32_t ty0 = by0 >> 2, ty1 = (by1 < vw.h ? by1 : vw.h - 1) >> 2;
+                    if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 64) {
+                        bool occluded = true;
+                        for (int32_t ty = ty0; ty <= ty1 && occluded; ++ty) {
+                            const int32_t roff = ty * vw.tw;
+                            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                                const int32_t tidx = roff + tx;
+                                if (vw.tile_inf[tidx] != 0) {
+                                    occluded = false;
+                                    break;
+                                }
+                                double tmax = vw.tile_max[tidx];
+                                if (z_lo < tmax) {
+                                    if (vw.tile_dirty[tidx]) {
+                                        tmax = refresh_tile_max_sse2(vw, tx, ty);
+                                    }
+                                    if (z_lo < tmax) {
+                                        occluded = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (occluded) continue;
+                    }
+                }
+                active_views[n_active++] = vi;
             }
             if (n_active == 0) continue;
         } else {
             n_active = n_views;
         }
 
-        // Hoist edge-AB points (ab * (rem / k1_d) + a) out of the q loop: eliminates k2*k1 divisions.
         const int32_t n_base = k1 + 1;
         const double ax0 = a[0], ay0 = a[1], az0 = a[2];
+        const double* div_k1 = (k1 <= 32) ? get_div_row_sse2(k1) : nullptr;
+        const double* div_k2 = (k2 <= 32) ? get_div_row_sse2(k2) : nullptr;
         for (int32_t rem = 0; rem < n_base; ++rem) {
-            const double sv = static_cast<double>(rem) / k1_d;
+            const double sv = div_k1 ? div_k1[rem] : (static_cast<double>(rem) / k1_d);
             ex_row[rem] = abx * sv + ax0;
             ey_row[rem] = aby * sv + ay0;
             ez_row[rem] = abz * sv + az0;
         }
 
         uint32_t active_ax_mask = 0;
+        uint64_t active_q_mask = 0;
         if (use_active) {
             for (int32_t av = 0; av < n_active; ++av) {
-                const ViewInfo& vw = views[active_views[av]];
+                const TrimViewInfo& vw = views[active_views[av]];
                 active_ax_mask |= (1u << vw.di) | (1u << vw.ri) | (1u << vw.ui);
+                if (use_q_dedup) active_q_mask |= (1ULL << vw.qx) | (1ULL << vw.qy);
             }
         } else {
             active_ax_mask = ~0u;
+            active_q_mask = (n_q == 64) ? ~0ULL : ((1ULL << n_q) - 1ULL);
         }
 
         for (int32_t q = 0; q <= k2; ++q) {
-            const double tv = static_cast<double>(q) / k2_d;
+            const double tv = div_k2 ? div_k2[q] : (static_cast<double>(q) / k2_d);
             const double omt = 1.0 - tv;
             const double ctx = c[0] * tv, cty = c[1] * tv, ctz = c[2] * tv;
             const int32_t n_rem = (q == k2) ? 1 : n_base;
@@ -285,9 +521,9 @@ DSFF_API void dsff_trim_fill_views(
             const __m128d vcty = _mm_set1_pd(cty);
             const __m128d vctz = _mm_set1_pd(ctz);
             for (; rem + 2 <= n_rem; rem += 2) {
-                _mm_storeu_pd(px_row + rem, _mm_add_pd(_mm_mul_pd(_mm_loadu_pd(ex_row + rem), vomt), vctx));
-                _mm_storeu_pd(py_row + rem, _mm_add_pd(_mm_mul_pd(_mm_loadu_pd(ey_row + rem), vomt), vcty));
-                _mm_storeu_pd(pz_row + rem, _mm_add_pd(_mm_mul_pd(_mm_loadu_pd(ez_row + rem), vomt), vctz));
+                _mm_store_pd(px_row + rem, _mm_add_pd(_mm_mul_pd(_mm_load_pd(ex_row + rem), vomt), vctx));
+                _mm_store_pd(py_row + rem, _mm_add_pd(_mm_mul_pd(_mm_load_pd(ey_row + rem), vomt), vcty));
+                _mm_store_pd(pz_row + rem, _mm_add_pd(_mm_mul_pd(_mm_load_pd(ez_row + rem), vomt), vctz));
             }
 #endif
             for (; rem < n_rem; ++rem) {
@@ -306,94 +542,134 @@ DSFF_API void dsff_trim_fill_views(
                 const __m128d vvz = _mm_set1_pd(vz);
                 for (; r + 2 <= n_rem; r += 2) {
                     const __m128d pxy = _mm_add_pd(
-                        _mm_mul_pd(_mm_loadu_pd(px_row + r), vvx),
-                        _mm_mul_pd(_mm_loadu_pd(py_row + r), vvy)
+                        _mm_mul_pd(_mm_load_pd(px_row + r), vvx),
+                        _mm_mul_pd(_mm_load_pd(py_row + r), vvy)
                     );
-                    _mm_storeu_pd(dst + r, _mm_add_pd(pxy, _mm_mul_pd(_mm_loadu_pd(pz_row + r), vvz)));
+                    _mm_store_pd(dst + r, _mm_add_pd(pxy, _mm_mul_pd(_mm_load_pd(pz_row + r), vvz)));
                 }
 #endif
                 for (; r < n_rem; ++r) {
                     dst[r] = (px_row[r] * vx + py_row[r] * vy) + pz_row[r] * vz;
                 }
             }
-            for (int32_t av = 0; av < n_active; ++av) {
-                const ViewInfo& vw = views[use_active ? active_views[av] : av];
-                const double* r_arr = ax_ptr[vw.ri];
-                const double* u_arr = ax_ptr[vw.ui];
-                const double* d_arr = ax_ptr[vw.di];
-                const double sr = vw.sr, su = vw.su, neg_sd = vw.neg_sd;
-                const double x0 = vw.x0, y0 = vw.y0;
-                const int32_t w = vw.w, h = vw.h;
-                double* buf = vw.buf;
-                int64_t prev_flat = -1;
-                double cur_min = 0.0;
-                int32_t r = 0;
+
+            if (use_q_dedup) {
+                for (int32_t qi = 0; qi < n_q; ++qi) {
+                    if (!(active_q_mask & (1ULL << qi))) continue;
+                    const TrimQSpec& qs = qspecs[qi];
+                    const double* src = ax_ptr[qs.ax];
+                    int32_t* dst = q_rows[qi];
+                    const double sgn = qs.sgn, orig = qs.origin;
+                    const int32_t dim = qs.dim;
+                    int32_t r = 0;
 #if DSFF_HAS_SSE2
-                const __m128d vsr = _mm_set1_pd(sr);
-                const __m128d vsu = _mm_set1_pd(su);
-                const __m128d vnsd = _mm_set1_pd(neg_sd);
-                const __m128d vx0 = _mm_set1_pd(x0);
-                const __m128d vy0 = _mm_set1_pd(y0);
-                const __m128d vinv = _mm_set1_pd(inv_px);
-                for (; r + 2 <= n_rem; r += 2) {
-                    const __m128d vix_d = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsr, _mm_loadu_pd(r_arr + r)), vx0), vinv);
-                    const __m128d viy_d = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsu, _mm_loadu_pd(u_arr + r)), vy0), vinv);
-                    const __m128d vz_d = _mm_mul_pd(vnsd, _mm_loadu_pd(d_arr + r));
-                    const __m128i vix = _mm_cvttpd_epi32(vix_d);
-                    const __m128i viy = _mm_cvttpd_epi32(viy_d);
-                    alignas(16) double zv[2];
-                    _mm_store_pd(zv, vz_d);
-                    int32_t ix0 = _mm_cvtsi128_si32(vix);
-                    int32_t ix1 = _mm_cvtsi128_si32(_mm_srli_si128(vix, 4));
-                    int32_t iy0 = _mm_cvtsi128_si32(viy);
-                    int32_t iy1 = _mm_cvtsi128_si32(_mm_srli_si128(viy, 4));
-                    if (ix0 < 0) ix0 = 0;
-                    else if (ix0 >= w) ix0 = w - 1;
-                    if (iy0 < 0) iy0 = 0;
-                    else if (iy0 >= h) iy0 = h - 1;
-                    const int64_t f0 = static_cast<int64_t>(iy0) * w + ix0;
-                    if (f0 == prev_flat) {
-                        if (zv[0] < cur_min) cur_min = zv[0];
-                    } else {
-                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
-                        prev_flat = f0;
-                        cur_min = zv[0];
+                    const __m128d vsgn = _mm_set1_pd(sgn);
+                    const __m128d vorig = _mm_set1_pd(orig);
+                    const __m128i vmax = _mm_set1_epi32(dim - 1);
+                    for (; r + 4 <= n_rem; r += 4) {
+                        const __m128d v0 = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsgn, _mm_load_pd(src + r)), vorig), vinv);
+                        const __m128d v1 = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsgn, _mm_load_pd(src + r + 2)), vorig), vinv);
+                        const __m128i i0 = _mm_cvttpd_epi32(v0);
+                        const __m128i i1 = _mm_cvttpd_epi32(v1);
+                        const __m128i packed = _mm_unpacklo_epi64(i0, i1);
+                        _mm_store_si128(reinterpret_cast<__m128i*>(dst + r), sse2_clamp_epi32(packed, vmax));
                     }
-                    if (ix1 < 0) ix1 = 0;
-                    else if (ix1 >= w) ix1 = w - 1;
-                    if (iy1 < 0) iy1 = 0;
-                    else if (iy1 >= h) iy1 = h - 1;
-                    const int64_t f1 = static_cast<int64_t>(iy1) * w + ix1;
-                    if (f1 == prev_flat) {
-                        if (zv[1] < cur_min) cur_min = zv[1];
-                    } else {
-                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
-                        prev_flat = f1;
-                        cur_min = zv[1];
+                    for (; r + 2 <= n_rem; r += 2) {
+                        const __m128d v0 = _mm_mul_pd(_mm_sub_pd(_mm_mul_pd(vsgn, _mm_load_pd(src + r)), vorig), vinv);
+                        const __m128i clamped = sse2_clamp_epi32(_mm_cvttpd_epi32(v0), vmax);
+                        dst[r] = _mm_cvtsi128_si32(clamped);
+                        dst[r + 1] = _mm_cvtsi128_si32(_mm_srli_si128(clamped, 4));
                     }
-                }
 #endif
-                for (; r < n_rem; ++r) {
-                    int32_t ix = static_cast<int32_t>((sr * r_arr[r] - x0) * inv_px);
-                    int32_t iy = static_cast<int32_t>((su * u_arr[r] - y0) * inv_px);
-                    if (ix < 0) ix = 0;
-                    else if (ix >= w) ix = w - 1;
-                    if (iy < 0) iy = 0;
-                    else if (iy >= h) iy = h - 1;
-                    const int64_t flat = static_cast<int64_t>(iy) * w + ix;
-                    const double z_val = neg_sd * d_arr[r];
-                    if (flat == prev_flat) {
-                        if (z_val < cur_min) cur_min = z_val;
-                    } else {
-                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
-                        prev_flat = flat;
-                        cur_min = z_val;
+                    for (; r < n_rem; ++r) {
+                        dst[r] = clamp_i32(static_cast<int32_t>((sgn * src[r] - orig) * inv_px), dim);
                     }
                 }
-                if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                for (int32_t av = 0; av < n_active; ++av) {
+                    TrimViewInfo& vw = views[use_active ? active_views[av] : av];
+                    const int32_t* ix_arr = q_rows[vw.qx];
+                    const int32_t* iy_arr = q_rows[vw.qy];
+                    const double* d_arr = ax_ptr[vw.di];
+                    const double neg_sd = vw.neg_sd;
+                    const int32_t w = vw.w, tw = vw.tw;
+                    double* buf = vw.buf;
+                    uint8_t* dirty = vw.tile_dirty;
+                    uint8_t* infc = vw.tile_inf;
+                    int64_t prev_flat = -1;
+                    int32_t prev_tidx = 0;
+                    double cur_min = 0.0;
+                    if (hiz_on) {
+                        for (int32_t r = 0; r < n_rem; ++r) {
+                            const int32_t ix = ix_arr[r];
+                            const int32_t iy = iy_arr[r];
+                            const int64_t flat = static_cast<int64_t>(iy) * w + ix;
+                            const double z_val = neg_sd * d_arr[r];
+                            if (flat == prev_flat) {
+                                if (z_val < cur_min) cur_min = z_val;
+                            } else {
+                                if (prev_flat >= 0 && cur_min < buf[prev_flat]) {
+                                    if (std::isinf(buf[prev_flat])) --infc[prev_tidx];
+                                    dirty[prev_tidx] = 1;
+                                    buf[prev_flat] = cur_min;
+                                }
+                                prev_flat = flat;
+                                prev_tidx = (iy >> 2) * tw + (ix >> 2);
+                                cur_min = z_val;
+                            }
+                        }
+                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) {
+                            if (std::isinf(buf[prev_flat])) --infc[prev_tidx];
+                            dirty[prev_tidx] = 1;
+                            buf[prev_flat] = cur_min;
+                        }
+                    } else {
+                        for (int32_t r = 0; r < n_rem; ++r) {
+                            const int64_t flat = static_cast<int64_t>(iy_arr[r]) * w + ix_arr[r];
+                            const double z_val = neg_sd * d_arr[r];
+                            if (flat == prev_flat) {
+                                if (z_val < cur_min) cur_min = z_val;
+                            } else {
+                                if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                                prev_flat = flat;
+                                cur_min = z_val;
+                            }
+                        }
+                        if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                    }
+                }
+            } else {
+                for (int32_t av = 0; av < n_active; ++av) {
+                    TrimViewInfo& vw = views[use_active ? active_views[av] : av];
+                    const double* r_arr = ax_ptr[vw.ri];
+                    const double* u_arr = ax_ptr[vw.ui];
+                    const double* d_arr = ax_ptr[vw.di];
+                    const double sr = vw.sr, su = vw.su, neg_sd = vw.neg_sd;
+                    const double x0 = vw.x0, y0 = vw.y0;
+                    const int32_t w = vw.w, h = vw.h;
+                    double* buf = vw.buf;
+                    int64_t prev_flat = -1;
+                    double cur_min = 0.0;
+                    for (int32_t r = 0; r < n_rem; ++r) {
+                        const int32_t ix = clamp_i32(static_cast<int32_t>((sr * r_arr[r] - x0) * inv_px), w);
+                        const int32_t iy = clamp_i32(static_cast<int32_t>((su * u_arr[r] - y0) * inv_px), h);
+                        const int64_t flat = static_cast<int64_t>(iy) * w + ix;
+                        const double z_val = neg_sd * d_arr[r];
+                        if (flat == prev_flat) {
+                            if (z_val < cur_min) cur_min = z_val;
+                        } else {
+                            if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                            prev_flat = flat;
+                            cur_min = z_val;
+                        }
+                    }
+                    if (prev_flat >= 0 && cur_min < buf[prev_flat]) buf[prev_flat] = cur_min;
+                }
             }
         }
     }
+    std::free(tile_max_buf);
+    std::free(tile_dirty_buf);
+    std::free(tile_inf_buf);
     if (views != views_stack) std::free(views);
 }
 

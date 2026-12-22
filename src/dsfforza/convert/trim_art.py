@@ -500,11 +500,23 @@ def _ensure_ax_minmax(entry: dict, axis_vecs) -> dict[int, tuple[float, float]]:
     verts = occ_c.reshape(-1, 3)
     vcols = (verts[:, 0], verts[:, 1], verts[:, 2])
     extreme = np.zeros(n_tris, dtype=bool)
-    for vec in axis_vecs:
-        vp = _project_axis(verts, vcols, vec)
+    oblique_idx = [
+        i
+        for i, v in enumerate(axis_vecs)
+        if not (
+            (abs(v[1]) < 1e-12 and abs(v[2]) < 1e-12)
+            or (abs(v[0]) < 1e-12 and abs(v[2]) < 1e-12)
+            or (abs(v[0]) < 1e-12 and abs(v[1]) < 1e-12)
+        )
+    ]
+    oblique_proj = verts @ np.column_stack([axis_vecs[i] for i in oblique_idx]) if oblique_idx else None
+    oblique_pos = {idx: pos for pos, idx in enumerate(oblique_idx)}
+    for idx, vec in enumerate(axis_vecs):
+        pos = oblique_pos.get(idx)
+        vp = oblique_proj[:, pos] if pos is not None else _project_axis(verts, vcols, vec)
         gmin = float(vp.min())
         gmax = float(vp.max())
-        tol = 1e-6 * max(1.0, abs(gmin), abs(gmax))
+        tol = 1e-12 * max(1.0, abs(gmin), abs(gmax))
         hit_v = np.flatnonzero((vp <= gmin + tol) | (vp >= gmax - tol))
         if len(hit_v):
             extreme[hit_v // 3] = True
@@ -693,6 +705,60 @@ def _seen_fallback_view(occ_entry, extra_pts, probes_todo, basis_t, view_ax, axi
     return -pp[:, 2], _sample_with_hole_fill(buf.reshape(h, w), py, px)
 
 
+def _try_direct_extra_view(
+    occ_entry,
+    vi: int,
+    d,
+    right,
+    up,
+    basis_t,
+    view_ax,
+    view_axes,
+    axis_vecs,
+    cand_verts,
+    extra_occ_c,
+    extra_occ_verts,
+    probes_todo,
+    inv_px: float,
+):
+    """Evaluate one view directly via `_accel.trim_fill_views` when `extra_occ_c` + `cand_verts`
+    lie strictly inside `occ_entry`'s own view bbox (avoiding `_surface_points(extra_occ_c)`)."""
+    import numpy as np
+
+    from dsfforza import _accel
+
+    cv_p = cand_verts @ basis_t
+    ev_p = extra_occ_verts @ basis_t
+    vx0 = min(float(cv_p[:, 0].min()), float(ev_p[:, 0].min()))
+    vx1 = max(float(cv_p[:, 0].max()), float(ev_p[:, 0].max()))
+    vy0 = min(float(cv_p[:, 1].min()), float(ev_p[:, 1].min()))
+    vy1 = max(float(cv_p[:, 1].max()), float(ev_p[:, 1].max()))
+    ax_minmax = _ensure_ax_minmax(occ_entry, axis_vecs)
+    (_di, _sd), (ri, sr), (ui, su) = view_ax
+    rx_min, rx_max = ax_minmax[ri]
+    uy_min, uy_max = ax_minmax[ui]
+    ox0, ox1 = (rx_min, rx_max) if sr > 0.0 else (-rx_max, -rx_min)
+    oy0, oy1 = (uy_min, uy_max) if su > 0.0 else (-uy_max, -uy_min)
+    if not (vx0 - 1e-9 >= ox0 and vx1 + 1e-9 <= ox1 and vy0 - 1e-9 >= oy0 and vy1 + 1e-9 <= oy1):
+        return None
+    occ_buf, x0, x1, y0, y1, w, h = _occ_view_buffer(occ_entry, vi, view_axes, axis_vecs, inv_px)
+    pp = probes_todo @ basis_t
+    px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
+    py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
+    p_depth = -pp[:, 2]
+    b_occ = _sample_with_hole_fill(occ_buf, py, px)
+    if not np.any(p_depth <= b_occ + VIEW_SLACK):
+        return p_depth, b_occ
+    buf = occ_buf.copy()
+    view_spec = [(buf.ravel(), x0, x1, y0, y1, w, h, 0, 1.0, 1, 1.0, 2, 1.0)]
+    if not _accel.trim_fill_views(extra_occ_c, VIEW_PIXEL * 0.7, inv_px, [d, right, up], view_spec):
+        return None
+    cix = np.clip(((cv_p[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
+    ciy = np.clip(((cv_p[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
+    np.minimum.at(buf.ravel(), ciy * np.int32(w) + cix, -cv_p[:, 2])
+    return p_depth, _sample_with_hole_fill(buf, py, px)
+
+
 def seen_from_outside(occluders, candidates, extra_occluders=None):
     """For each candidate triangle (array (n, 3, 3), Forza space), whether a point
     of it (centroid, or a corner pulled a quarter of the way in) is in front of or
@@ -710,43 +776,72 @@ def seen_from_outside(occluders, candidates, extra_occluders=None):
     ordered_views = _ordered_views()
     axis_vecs, view_axes = _unique_signed_axes(ordered_views)
     cand_verts = np.ascontiguousarray(candidates.reshape(-1, 3))
-    if extra_occluders is not None and len(extra_occluders):
-        extra_pts = np.concatenate((_surface_points(extra_occluders, VIEW_PIXEL * 0.7), cand_verts), axis=0)
-    else:
-        extra_pts = cand_verts
+    has_extra_occ = extra_occluders is not None and len(extra_occluders) > 0
+    extra_occ_c = np.ascontiguousarray(extra_occluders, dtype=np.float64) if has_extra_occ else None
+    extra_occ_verts = extra_occ_c.reshape(-1, 3) if has_extra_occ else None
+    extra_pts = None if has_extra_occ else cand_verts
     inv_px = 1.0 / VIEW_PIXEL
     occ_entry = _occluder_entry(occluders)
+
+    def _get_extra_pts():
+        nonlocal extra_pts
+        if extra_pts is None:
+            extra_pts = np.concatenate((_surface_points(extra_occ_c, VIEW_PIXEL * 0.7), cand_verts), axis=0)
+        return extra_pts
 
     for vi, ((d, right, up), view_ax) in enumerate(zip(ordered_views, view_axes, strict=True)):
         todo = ~seen
         if not todo.any():
             break
         basis_t = np.column_stack((right, up, d))
-        ep = extra_pts @ basis_t
-        ep_x0, ep_x1 = float(ep[:, 0].min()), float(ep[:, 0].max())
-        ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
-        use_cached = False
-        if occ_entry is not None:
-            cached = _try_cached_occ_view(
-                occ_entry, vi, view_ax, view_axes, axis_vecs, ep_x0, ep_x1, ep_y0, ep_y1, inv_px
+        probes_todo = probes[todo].reshape(-1, 3)
+        direct = None
+        if has_extra_occ and extra_pts is None and occ_entry is not None:
+            direct = _try_direct_extra_view(
+                occ_entry,
+                vi,
+                d,
+                right,
+                up,
+                basis_t,
+                view_ax,
+                view_axes,
+                axis_vecs,
+                cand_verts,
+                extra_occ_c,
+                extra_occ_verts,
+                probes_todo,
+                inv_px,
+            )
+        if direct is not None:
+            p_depth, b = direct
+        else:
+            ep_src = _get_extra_pts()
+            ep = ep_src @ basis_t
+            ep_x0, ep_x1 = float(ep[:, 0].min()), float(ep[:, 0].max())
+            ep_y0, ep_y1 = float(ep[:, 1].min()), float(ep[:, 1].max())
+            cached = (
+                _try_cached_occ_view(occ_entry, vi, view_ax, view_axes, axis_vecs, ep_x0, ep_x1, ep_y0, ep_y1, inv_px)
+                if occ_entry is not None
+                else None
             )
             if cached is not None:
                 occ_buf, x0, _x1, y0, _y1, w, h = cached
-                use_cached = True
-        if use_cached:
-            pp = probes[todo].reshape(-1, 3) @ basis_t
-            px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
-            py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
-            p_depth = -pp[:, 2]
-            buf = occ_buf.copy()
-            eix = np.clip(((ep[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
-            eiy = np.clip(((ep[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
-            np.minimum.at(buf.reshape(-1), eiy * np.int32(w) + eix, -ep[:, 2])
-            b = _sample_with_hole_fill(buf, py, px)
-        else:
-            p_depth, b = _seen_fallback_view(
-                occ_entry, extra_pts, probes[todo].reshape(-1, 3), basis_t, view_ax, axis_vecs, inv_px
-            )
+                pp = probes_todo @ basis_t
+                px = np.clip(((pp[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
+                py = np.clip(((pp[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
+                p_depth = -pp[:, 2]
+                b_occ = _sample_with_hole_fill(occ_buf, py, px)
+                if not np.any(p_depth <= b_occ + VIEW_SLACK):
+                    b = b_occ
+                else:
+                    buf = occ_buf.copy()
+                    eix = np.clip(((ep[:, 0] - x0) * inv_px).astype(np.int32), 0, w - 1)
+                    eiy = np.clip(((ep[:, 1] - y0) * inv_px).astype(np.int32), 0, h - 1)
+                    np.minimum.at(buf.reshape(-1), eiy * np.int32(w) + eix, -ep[:, 2])
+                    b = _sample_with_hole_fill(buf, py, px)
+            else:
+                p_depth, b = _seen_fallback_view(occ_entry, ep_src, probes_todo, basis_t, view_ax, axis_vecs, inv_px)
         visible = p_depth <= b + VIEW_SLACK
         seen[np.flatnonzero(todo)] = visible.reshape(-1, probes.shape[1]).any(1)
     return seen

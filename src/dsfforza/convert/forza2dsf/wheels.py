@@ -1877,6 +1877,26 @@ def _turn_intervals(rays, tri):
     return pair[hit], left[hit], right[hit]
 
 
+_TURN_BVH_CACHE: dict[tuple[int, int], tuple] = {}
+
+
+def _cached_turn_bvh(bounds, faces):
+    from dsfforza import _accel
+
+    if len(faces) < 32:
+        return None
+    ckey = (id(bounds), id(faces))
+    hit = _TURN_BVH_CACHE.get(ckey)
+    if hit is not None and hit[0] is bounds and hit[1] is faces and not hit[2].closed:
+        return hit[2]
+    bvh = _accel.wheel_turn_bvh_create(bounds, faces)
+    if bvh is not None:
+        if len(_TURN_BVH_CACHE) >= 16:
+            _TURN_BVH_CACHE.clear()
+        _TURN_BVH_CACHE[ckey] = (bounds, faces, bvh)
+    return bvh
+
+
 def _blocked_turn(rays, tri):
     """Measure the union of blocked intervals on each ray's upper half-turn."""
     from dsfforza import _accel
@@ -1887,6 +1907,11 @@ def _blocked_turn(rays, tri):
         bounds, faces = tri
         if not len(faces):
             return np.zeros(len(rays))
+        bvh = _cached_turn_bvh(bounds, faces)
+        if bvh is not None:
+            blocked = bvh.query(rays)
+            if blocked is not None:
+                return blocked
     else:
         tri = tri[np.isfinite(tri).all((1, 2))]
         tri = tri[tri[:, :, 0].max(1) >= rays[:, 0].min()]
