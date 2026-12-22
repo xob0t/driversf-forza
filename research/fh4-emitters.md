@@ -77,10 +77,11 @@ to reverse, rear running light, brake, DRL and headlight respectively.
 | 69 | TailBrakeLight | 1990 RX-7 lights_smooth_CH1_custom_headbr |
 | 71 | HighHeadLightAmount | lights_smooth_CH1_headhi |
 
-Keep the model's existing named functions on conflicts. For example the
-Bond DB5's turn surface has index 69 and the Caterham's named reverse
-also uses 69. A red running light previously mapped to a generic position
-surface gets the DSF tail technique when the controller distinguishes
+Keep the model's existing named functions on conflicts except for the
+sided turns below. The Bond DB5's turn surface has index 69 and the
+Caterham's named reverse also uses 69. A red running light previously
+mapped to a generic position surface gets the DSF tail technique when
+the controller distinguishes
 running (32) or tail and brake (69). The two high-beam combinations both
 respond to Headlight in the XML. Use DSF's headlamp state. Leave separate
 passive lenses and damage meshes alone. Only use the gloss glass shader
@@ -163,3 +164,97 @@ after. The right means were 60.4, 60.5, 60.4 before and 76.6, 76.8,
 93.1 after. Sampling a different instant can catch the indicator
 between flashes. These measurements check the side of the response only.
 The stationary brake test does not isolate centre brake switching.
+
+## Sided turns inside lamp assemblies (confirmed static)
+
+The controller lookup already handles `headlightL`, `headlightRBulbs`
+and similar assembly names. Two later defaults hid its result.
+
+* On BMW_E36M3_97 the two `LBK_custom_001_amber` surfaces use
+  `lighting_ch1simple` index 21 on the left and
+  `lighting_ch1normlite_ch1mask_wrad` index 20 on the right with the
+  mask enabled. These match the DBS turn slots above. The generic
+  `lighting_` headlight rule treated both as headlights. On ASC_KZ1R_12
+  and FOR_EscortRS_86 the same fallback caught `lights_smooth_CH1_turn`
+  because the part ends in `Bulbs` after the side letter.
+* `turnsignal` and `turn_signal` both default to left in `EMITTERS`.
+  ACU_RSXTypeS_02 uses the latter on `taillightRBulbs`. Both spellings
+  occur on active emissive materials at index 70. Accept either at the
+  same token boundary. Keep the shader, switch, group and sided assembly
+  checks. Index 70 alone still says nothing about the function.
+
+Return a sided indicator from `fh4_lamps.emitter` before either fallback.
+Predict that each changed mesh lies wholly on that side. Compare `role`
+against 638892ac on the 759 player scenes, enumerating stock PrimaryLights
+and SecondaryLights with either view bit, pass bit 16, material and active
+`view_lods`. Of 161,659 mesh records, 39 change on nine cars. All 2,667
+source triangles have strictly negative referenced X on the left or
+positive X on the right, before DSF conversion. None have a cockpit view
+or a merged side pair. The inputs and counts are in `out/turns/changes.json`.
+
+| Car | End | Source draws | Close exterior backing triangles reassigned |
+| --- | --- | ---: | --- |
+| BMW_E36M3_97 | Front | 10 | Head to turn, 105 per side |
+| ASC_KZ1R_12 | Front | 2 | Head to turn, 22 per side |
+| FOR_EscortRS_86 | Front | 2 | Head to turn, 22 per side |
+| ACU_RSXTypeS_02 | Rear | 5 | Left to right, 88 |
+| BMW_1M_11 | Rear | 4 | Left to right, 287 |
+| FOR_MustangCobraR_00 | Rear | 2 | Left to right, 300 |
+| MER_SLK55AMG_12 | Rear | 5 | Left to right, 1,026 |
+| NIS_370Z_10 | Rear | 4 | Left to right, 88 |
+| NIS_SilviaK_92 | Front | 5 | Left to right, 88 |
+
+In those exterior groups, head draws go from 19,874 to 19,860, left
+indicators from 2,506 to 2,488 and right from 2,418 to 2,450. The same
+326 cars have an indicator. Both sides rise from 319 cars to 320, front
+pairs stay at 182 and rear pairs rise from 260 to 261 with the SLK.
+
+### Package check
+
+Build each row and MAZ_RX7_97, MAZ_MX5_16 and SUB_Impreza22b_98 with
+`dsff fh4 fleet` and the full export in `out/turns/{before,after}`.
+All 24 pass lint and package validation. Only the nine rows change
+`render_diff.vehc_digest` for the three VEHC entries in each `car.sp`.
+Match close exterior triangles by position and follow semantic 9 byte 2
+to the UPVH light table. The table above counts `optics_backing` only.
+DSF X is reversed. All nine have types 4 and 5 on the vehicle left and
+right respectively at the affected end, with no unassigned lamps.
+The three front pairs replacing head draws retain both headlamps.
+The paired builds use the same window code from 638892ac. After rebasing
+onto 2a832118 the complete lamp survey and all six files in the rebuilt
+SLK package matched the previous results byte for byte.
+
+The separate passive `optics_mul` and `optics_refl` passes also follow
+nearby slots for breakage (`LampPlan.bind_native_optics`). In each pass
+one Mustang triangle moves from tail/brake to right and 12 on the 370Z
+move from left to reverse. Neither changes a tail or reverse emitter.
+See `out/turns/slots.log` and `render.json`.
+
+Render the packed right lamp with `car_render.DARK` and Lua mask 16.
+Seven paired crops differ in `out/turns/close.jpg`. The RSX and Ascari
+show no difference. At four camera positions the changed backing
+triangles occupy no pixels in the opaque depth buffer (`visible.log`).
+Their slot assignments are verified, their visible response remains open.
+
+### SLK right turn (confirmed runtime)
+
+Reassemble the two MER_SLK55AMG_12 chunks with `port_batch.register_cars`
+and the vanilla archive, spool 1. The right rear lamp at DSF X = -0.692 m
+changes from slot ID 11, type 4 to ID 5, type 5. The left stays at ID 4,
+type 4. Both merged archives lint clean. Run the pair with
+`run-series.ps1 -Vm -Asi out/asi/dsfcars.asi -Lights -ProbeIds 1 -Palette 0
+-ShotSeconds 3 -WaitSeconds 300`. Both runs completed all 18 phases.
+
+Compare the mean green byte in the upper rear lenses, columns 575..617
+and rows 591..607 on the left, 981..1023 and 588..604 on the right.
+Use the 1600 x 922 frames in `out/turns/slk.jpg` (crops from the PNGs).
+Compare within each run because the car settles a few pixels differently.
+
+| Run | Off 10b (L/R) | Left 16b | Right 17b |
+| --- | --- | --- | --- |
+| vm1-20261223-013303 before | 73.76 / 69.84 | 78.67 / 74.43 | 74.17 / 70.31 |
+| vm1-20261223-013752 after | 86.35 / 80.46 | 86.22 / 80.58 | 86.41 / 83.06 |
+
+Before, both lamps brightened on left. After, the right lamp alone
+brightened on right. Neither left-phase capture after the change caught
+a clear flash, so they do not establish left-side timing.
