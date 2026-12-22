@@ -224,7 +224,9 @@ class Native(unittest.TestCase):
             return Obj(name=name, transform=[None, None, None, (x, 0, 0, 1)])
 
         bones = [bone("boneSpeed", 0), bone("boneTach", 1), bone("boneSpeed", 2)]
-        model = Obj(materials=[None], skeleton=Obj(bones=bones), meshes=[mesh("speed_0", 0), mesh("tach_0", 1)])
+        model = Obj(
+            draw_groups=2, materials=[None], skeleton=Obj(bones=bones), meshes=[mesh("speed_0", 0), mesh("tach_0", 1)]
+        )
         parts = [("Dash", model, 2, 0, False)]
         inputs = {"speed", "tach"}
         with patch.object(probe, "role", return_value="gauge_emissive"):

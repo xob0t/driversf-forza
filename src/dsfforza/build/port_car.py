@@ -1143,6 +1143,9 @@ def build_car(
             exhaust=not getattr(args, "no_exhaust", False),
             split_rear_wheel=not getattr(args, "no_rear_wheel_part", False),
             cockpit_opts=cockpit.CockpitOptions(
+                # FH4 has a complete cockpit draw group including its own outer panels.
+                shell=game != "FH4",
+                headlights=game == "FH4",
                 mdxn_limit=mdxn_max[1],
                 read_limit=read_limit,
                 atlas_size=atlas_size,

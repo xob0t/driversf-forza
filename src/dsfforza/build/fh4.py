@@ -63,13 +63,11 @@ def run(cars, out, spec, database=None, *, previews=True):
     folder = out / spec.media
     folder.mkdir()
     physics = powertrain(database, spec)
-    car, dims, sheets, tracks = read_car(
-        cars,
-        folder,
-        spec,
-        front_track_outer=physics.track_front if physics else None,
-        rear_track_outer=physics.track_rear if physics else None,
-    )
+    layout = None
+    if database is not None:
+        with fh4_db.connect(database) as db:
+            layout = fh4_db.axle_layout(db, spec.ordinal)
+    car, dims, sheets, tracks = read_car(cars, folder, spec, layout=layout)
     colours, dials = car.scene.colours, car.scene.gauges
     print(dims, colours)
     print({s.name: sum(len(m.indices) // 3 for m in s.subsections if m.lod == 1) for s in car.sections})
@@ -88,6 +86,8 @@ def run(cars, out, spec, database=None, *, previews=True):
             "--damage",
             "hull",
             "--glass-links",
+            # FH4 exterior LOD0 already includes its own outward-facing cabin.
+            "--no-chase-cabin",
         ]
     )
     if physics:
@@ -121,6 +121,7 @@ def run(cars, out, spec, database=None, *, previews=True):
             )
         report["fh4"] = {
             "specification": asdict(spec),
+            "axle_layout": asdict(layout) if layout is not None else None,
             "powertrain_db": database.name if physics else None,
             "unresolved_swatches": sorted(sheets.unresolved),
             "dial_calibrations": {k: asdict(cal) for k, (_, cal) in dials.items()},

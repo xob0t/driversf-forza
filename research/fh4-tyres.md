@@ -90,6 +90,200 @@ match. Rims, optional rotors, blur disc geometry and the tyre come from
 the correct axle in both entries. A separate rear model requires a
 separate host part. Failure to make one stops conversion.
 
+## Stock wheel positions (confirmed static)
+
+The I-PACE exposes a difference between the wheel bindings saved in
+CarScene and the stock pose. The pinned ForzaTech-extraction-tools
+`d126767b`, `scripts/carbin_importer.py:76`, defaults to suspension mode
+2 (database). Mode 1 uses the saved transforms. Lines 1884–1954 read the
+tyre and body fields and 2094–2138 rebuild the wheel transforms. These
+are static source predictions. The reference script does not establish
+the in-game suspension pose of either FH4 or DSF.
+
+### Source coordinates
+
+Join `Data_Car.Id` to `List_UpgradeCarBody.Ordinal` with `IsStock = 1`,
+then `CarBodyID` to `Data_CarBody.Id`. Use the stock tyre compound and
+the axle's `Data_Car` fields `*TireWidthMM`, `*TireAspect` (percent)
+and `*WheelDiameterIN`. In metres, define `B` from the body fields
+`BottomCenterWheelbasePosx`, `BottomCenterWheelbasePosy` and
+`BottomCenterWheelbasePosZ`. Let `T` and `H` be `ModelFrontTrackOuter`
+and `ModelFrontStockRideHeight` at the front, and their rear counterparts
+at the rear. Use `s = −1` on the left and `+1` on the right. The
+converter keeps X and Y and negates CarScene Z, placing the front at
+negative Z relative to the axle midpoint.
+
+```text
+width  = width_mm / 1000
+radius = width_mm * aspect / 100000 + rim_inches * 0.0254 / 2
+face_x = B.x + s * T / 2
+hub_x  = B.x + s * (T - width) / 2
+hub_y  = B.y + radius - H
+front_z = B.z - ModelWheelbase / 2
+rear_z  = B.z + ModelWheelbase / 2
+```
+
+The reference puts the rim origin on the outer face and reverses
+local X and Z on the right. Moving inward by half the tyre width
+locates the centre. The DSF converter takes a **span** and subtracts
+the fitted axle width once in `forza2dsf/conversion.py`. Its symmetric
+half-tracks do not encode a common X translation. With no stock body
+the paired-wheel fallback is the absolute difference of the scene X
+translations. The single-wheel fallback is described above.
+
+### Wheel and brake origins
+
+The reference at lines 2184–2200 and 2237–2254 cites
+`CarScene::BrakePart::InitLocalTransforms` (0x14250F5B8) and
+`CarPresentation::SetWheelAndTireTransforms` (0x142A57058).
+It multiplies a translation along the rim's local X by the wheel
+transform. The offset is `transform[3][0]` of the wheel model's
+`spindle` bone. Centring the paired wheel therefore puts the rotor
+origin at `spindle_x - width / 2` in wheel space. On the I-PACE the LF
+and LR offsets from the rim origin are both 122.875 mm. Subtracting
+saved scene translations instead gives 142.099 and 145.411 mm.
+The single-wheel case retains the projection from the vehicle centre.
+
+### Survey of 759 stock cars
+
+The input is `out/fh4-stock/all/specifications.json`. This survey
+covers the 759 selected cars from the larger archive survey above.
+Local results are under `out/ipace-wheel-evidence`. Comparisons at
+four decimals round each value separately in metres.
+
+- `survey.json` records each stock body, both saved outer spans and
+  the LF and LR wheel models. Each of the 1,518 models has exactly
+  one local `spindle` bone. All 1,518 stock outer spans exceed their
+  axle's nominal width. Both stock track-spacing upgrade tables have
+  zero spacing throughout. Excluding the four single-wheel axles
+  already using the stock span, the span changes at four decimals
+  on 718 front and 717 rear axles across 729 cars.
+- `pose.json` compares `ModelWheelbase` and `B.z` with the LF/LR
+  separation and midpoint after the Z flip. At four decimals the
+  separation differs on 486 cars and the midpoint on 454, with 557
+  cars in the union. The separate `Wheelbase` column differs from
+  `ModelWheelbase` on 352 cars. Counts of nonzero `B.x`, `B.y` and
+  `B.z` are 72, 25 and 272 respectively.
+- Front and rear stock sizes differ on 365 cars and stock ride heights
+  differ on 531. A shared tyre library member can still need two
+  different axle fits. For example, `HOL_HSVGTS_11` has widths 245 and
+  275 mm, radii 339.75 and 336.50 mm and outer spans 1.84175 and
+  1.84494 m. Its scene wheelbase matches to four decimals but the
+  saved midpoint is 108.88 mm forward of the body record.
+- As a cross-check, join the stock `List_UpgradeSpringDamper` on
+  `Ordinal` and each axle's `*SpringDamperPhysicsID` to
+  `List_SpringDamperPhysics.SpringDamperPhysicsID`. `TirePivotX`
+  equals the nominal width in metres on all 1,518 axles.
+  `DefRideHeight` differs from the model height at four decimals
+  on 11 front and 12 rear axles (`spring-summary.json`).
+
+### Six wheels
+
+The reference maps LM and RM to indices 4 and 5 (lines 1999–2031).
+Only indices 0 and 1 take the front size and track. The middle pair
+therefore uses the rear width and span. The reference's front/rear
+Z branch alone would put the middle wheels on the rear axle.
+Both stock bodies with a middle pair have a matching
+`Data_CarBody_DummyAxle.Id` and `DummyAxleInRear = 1`. Measuring
+`DummyAxleWheelbase` back from the front predicts a distinct middle
+axle close to the saved LM position.
+
+| Archive | Front Z (m) | Dummy wheelbase (m) | Predicted middle Z (m) | Saved LM after Z flip (m) |
+| --- | ---: | ---: | ---: | ---: |
+| HEN_Velociraptor6x6_18 | −1.7185 | 3.700 | 1.9815 | 1.98628 |
+| MER_G63AMG6x6_14 | −2.1075 | 3.100 | 0.9925 | 0.97466 |
+
+The left middle tyre clears the LOD 1 body in both poses on both
+cars (`fits.json`). These two examples cannot establish how other
+dummy axle layouts behave.
+
+### I-PACE control and limits
+
+`JAG_IPACE_18` has 255/40R22 tyres at both ends. The nominal radius
+is 0.3814 m. With zero offsets, model wheelbase 2.990 m and stock
+heights 0.158 and 0.165 m the source predicts absolute hub X of
+0.815 and 0.810 m, Y of 0.2234 and 0.2164 m and Z of −1.495 and
++1.495 m.
+
+To isolate track, `arch-exact.json` holds `_arch_fit_wheels` readings
+on the decoded LOD 1 body with the same measured wheel (radius
+0.38455 m, width 0.25617 m), scene wheelbase, midpoint and ride
+height in both passes. Positive lateral means the outer sidewall
+extends past the detected fender crest. Gap measures clearance of
+the outboard half of the tyre to the body. Both sides agree to the
+precision shown.
+
+| Axle | Scene → stock span (m) | Lateral before → after (mm) | Gap before → after (mm) |
+| --- | ---: | ---: | ---: |
+| Front | 1.636119 → 1.885 | −123.83 → +0.61 | 48.83 → 50.30 |
+| Rear | 1.578321 → 1.875 | −156.80 → −8.46 | 58.15 → 59.62 |
+
+The Y formula above is a source hypothesis for placement. For the
+25 cars with nonzero `B.y`, `fits-y.json` probes the left wheels with
+nominal tyres and the stock span. Comparing the shared scene ride and
+scene Z with the per-axle database pose also changes Z. All 22 sampled
+axles on negative-offset cars clear the body in the database pose.
+On positive-offset cars the database pose introduces intersections on
+`MCL_F1GT_97`, `TVR_Sagaris_HE_05` and `VW_Type2_HE_63`. On the VW
+even omitting the Y offset leaves a 62 mm rear intersection. Arch
+measurements alone cannot determine a sign correction or how DSF
+should handle unequal front and rear stock heights.
+
+### Model placement and independent clearance checks
+
+The stock body defines both outer spans, the wheelbase and midpoint.
+The importer reads these even if the export lacks the engine tables.
+An export without the relevant body columns uses the saved attachments.
+The two rear dummy axle rows give the longitudinal positions above.
+The Y coordinate still uses the front scene attachment and DSF's common
+ground plane. The converter does not translate the whole car by B.x.
+In particular the source equations above describe the reference reader,
+not the position of a suspension under load.
+
+The local `out/fh4-scene-audit/arches` survey measured 759 stock
+exterior LOD0 bodies. For each, use the stock material-bearing pass
+0x10 exterior meshes, excluding wheels, control arms, plates and inner
+glass. Pass their decoded triangles and nominal stock tyre dimensions
+to `arch_fit_wheel` at all four end wheels. Compare the smallest
+outboard tyre-to-body clearance per car. A negative gap flags possible
+contact. It cannot identify clipping at runtime, especially on open
+wheels and cars with suspension parts in the body. These are static
+measurements without the engine's rest correction, based on nominal
+tyres rather than the exact converted meshes. The six-wheel middle
+axles are not included. The four single-wheel cars are excluded from
+the paired comparison since a dummy binding is not a wheel position.
+
+For the paired baseline take the two saved X spans and the left
+attachments' Z values, using nominal front radius minus saved LF Y for
+both axles' ground plane. Compare with the body spans and longitudinal
+positions at that same height. 729 of 755 cars have finite readings
+on all four ends on both passes. The numbers with at least one
+negative clearance are 181 before and 160 after. Of these, 28 clear
+and seven acquire a negative reading. The extra longitudinal change
+alone clears 18 and introduces none across its 731 complete pairs.
+The Holden HSV GTS 2011 left front improves from -60.45 to +35.79 mm.
+The I-PACE left front outer sidewall moves from 123.83 mm inside the
+fender crest to 0.61 mm outside, the rear from 156.80 to 8.46 mm inside.
+
+New flags, in millimetres (minimum of the four surveyed wheels):
+
+| Car | Saved attachments | Body spans and Z |
+| --- | ---: | ---: |
+| FOR_RoadsterBJ_32 | 0.48 | -15.41 |
+| CHE_CorvetteStingray_67 | 1.72 | -6.34 |
+| REN_Clio197_07 | 0.32 | -4.84 |
+| FOR_Anglia_59 | 22.34 | -4.76 |
+| JAG_DType_56 | 19.84 | -4.65 |
+| HEN_VenomGT_12 | 14.17 | -4.59 |
+| EAE_Speedster_12 | 4.69 | -3.05 |
+
+On 730 complete pairs, also applying both database ride heights and
+the shared lateral offset changes 161 flags to 118 but introduces 37
+new ones. Applying the mean height without the lateral offset changes
+161 to 128 on 731 complete pairs, with 43 new flags. Neither is a
+universal replacement for the current ground plane. Confirm the
+suspension state and ride-height fields before changing it. No
+placement rule switches between sources based on these readings.
 
 ## Offline controls
 

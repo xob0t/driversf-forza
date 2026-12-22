@@ -1,9 +1,11 @@
 """Readable FH4 SQLite exports and the two PC string tables used by stock cars."""
 
 import contextlib
+import math
 import sqlite3
 import struct
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -131,6 +133,50 @@ def car_row(db, media, ordinal):
     if type(rows[0]["Year"]) is not int or rows[0]["Year"] <= 0:
         raise ValueError(f"Invalid Data_Car year for {media}")
     return rows[0]
+
+
+@dataclass(frozen=True)
+class AxleLayout:
+    """Stock tyre face spans and axle locations in model space, in metres."""
+
+    front_outer: float
+    rear_outer: float
+    wheelbase: float
+    mid_z: float
+    middle_z: float | None = None
+
+
+def axle_layout(db, ordinal):
+    """Read the stock body independently of optional powertrain tables."""
+    required = {"id", "modelfronttrackouter", "modelreartrackouter", "modelwheelbase", "bottomcenterwheelbaseposz"}
+    if not required <= _columns(db, "Data_CarBody") or not {"ordinal", "isstock", "carbodyid"} <= _columns(
+        db, "List_UpgradeCarBody"
+    ):
+        return None
+    rows = db.execute(
+        "SELECT b.Id, b.ModelFrontTrackOuter, b.ModelRearTrackOuter, b.ModelWheelbase, b.BottomCenterWheelbasePosZ "
+        "FROM Data_CarBody b JOIN List_UpgradeCarBody u ON u.CarBodyID=b.Id WHERE u.Ordinal=? AND u.IsStock=1",
+        (ordinal,),
+    ).fetchall()
+    if len(rows) != 1:
+        raise ValueError(f"Expected one stock FH4 body for ordinal {ordinal}")
+    body_id, front, rear, wheelbase, z = rows[0]
+    if (
+        not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (front, rear, wheelbase, z))
+        or min(front, rear, wheelbase) <= 0
+    ):
+        raise ValueError(f"Invalid FH4 stock wheel dimensions for ordinal {ordinal}")
+    middle = None
+    if {"id", "dummyaxleinrear", "dummyaxlewheelbase"} <= _columns(db, "Data_CarBody_DummyAxle"):
+        dummy = db.execute(
+            "SELECT DummyAxleInRear, DummyAxleWheelbase FROM Data_CarBody_DummyAxle WHERE Id=?", (body_id,)
+        ).fetchone()
+        if dummy:
+            # Both six-wheelers specify a rear extra axle, measured from the front.
+            if dummy[0] != 1 or not 0 < dummy[1] < wheelbase:
+                raise ValueError(f"Unsupported FH4 dummy axle for ordinal {ordinal}")
+            middle = z - wheelbase / 2 + dummy[1]
+    return AxleLayout(front, rear, wheelbase, z, middle)
 
 
 def axle(car, side):

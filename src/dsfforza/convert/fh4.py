@@ -273,6 +273,7 @@ PART_TYPES = {
         "BumperR",
         "ControlArm",
         "InteriorWindows",
+        "Windows",
         "Plate",
     }
 }
@@ -480,6 +481,60 @@ def emitter_role(kind, part, name, params):
     return controller
 
 
+# Inward and outward copies use distinct windings. These are the pane
+# programs, separate from trim, edge glass and decals (research/fh4-glass.md).
+PANE_SHADERS = {
+    "car_windsheild",
+    "car_windsheild_interior",
+    "car_windsheild_lego",
+    "car_windsheild_interior_lego",
+    "car_window",
+    "car_window_interior",
+    "car_rearglass",
+}
+EDGE_GLASS = {"int_simpleglass", "w_int_simpleglass", "int_simpleglass_lego", "int_gls_ch1glossopacityemissive"}
+
+
+def pane_position(part, shader):
+    pos = part.removesuffix("int")
+    if pos in ("glasslfsmall", "glassrfsmall"):
+        return pos.removesuffix("small")
+    return "glassf" if pos == "glassc" and shader == "car_windsheild" else pos
+
+
+def inner_panes(parts):
+    positions = set()
+    for kind, model, mask, *_ in parts:
+        if kind != "InteriorWindows" or not model.draw_groups & COCKPIT:
+            continue
+        for m in model.meshes:
+            if m.material_id < 0 or not m.render_pass & 16 or not m.levels_of_detail & mask & LOD0:
+                continue
+            shader = model.materials[m.material_id].params.shader_name
+            if shader in PANE_SHADERS:
+                positions.add(pane_position(m.name.split("_")[0].lower(), shader))
+    return positions
+
+
+def window_role(kind, shader, part):
+    if shader == "carmirrors":
+        # Both sides can share one material called mirrorleft.
+        return {"wingmirrorl": "mirrorLeft", "wingmirrorr": "mirrorRight", "rearviewmirror": "mirrorMiddle"}.get(part)
+    if kind == "InteriorWindows" and (shader in PANE_SHADERS or shader in EDGE_GLASS):
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if kind == "Windows" and shader in PANE_SHADERS:
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if shader == "car_windsheild" and part == "glassf":
+        return "frontwindow"
+    # Both glass programs bind the same tint and write the same transmission
+    # target. Use the shader before a slot name such as gls_clear (fh4-glass.md).
+    if shader == "car_rearglass" and part == "glassr":
+        return "window"
+    if shader in ("car_window", "car_windsheild") and part.startswith("glass"):
+        return "window"
+    return None
+
+
 def role(kind, part, mat):
     kind = part_type(kind)
     name = mat.name.lower().split("|")[0]
@@ -490,10 +545,8 @@ def role(kind, part, mat):
     if kind == "Wheels":
         return "rim" if name == "wheel_emblem" else name
     shader = mat.params.shader_name
-    if shader == "car_windsheild" and part == "glassf":
-        return "frontwindow"
-    if shader in ("car_window", "car_windsheild") and part.startswith("glass"):
-        return "window"
+    if pane := window_role(kind, shader, part):
+        return pane
     if name == "brake_and_tail_light":
         return "drlbrakered"
     if gauge_art(mat):
@@ -511,6 +564,10 @@ def role(kind, part, mat):
     fallback = "interior" if section_name(kind, part) in ("interior", "steering_wheel") else "dsf_trim_art"
     if fallback == "dsf_trim_art" and getattr(mat, "primary_paint", False):
         fallback = "body_fh4"
+    # car_limotintglass writes only the opaque reflection target. Reuse the
+    # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
+    if fallback == "dsf_trim_art" and shader == "car_limotintglass":
+        fallback = "black_glass"
     return ROLES.get(name, fallback)
 
 
@@ -573,6 +630,40 @@ def signed_mask(data):
     pixels = np.take_along_axis(np.stack(palette, axis=1), selectors.astype(np.intp), axis=1)
     pixels = pixels.reshape(rows, cols, 4, 4).transpose(0, 2, 1, 3).reshape(rows * 4, cols * 4)
     return Image.fromarray(np.rint(np.clip(pixels[:height, :width] / 127, 0, 1) * 255).astype(np.uint8))
+
+
+EXTERIOR = 0x01
+COCKPIT = 0x02
+LOD0 = 0x02
+
+
+def driver_section(kind, part, mat, name):
+    if kind == "InteriorWindows":
+        return PANELS.get(pane_position(part, mat.params.shader_name), "window_trim")
+    return name
+
+
+def driver_draw(kind, part, mesh, mat, panes):
+    """Keep a single pane for DSF and only supported inside window passes."""
+    shader = mat.params.shader_name
+    if kind == "Windows":
+        return shader not in PANE_SHADERS or pane_position(part, shader) not in panes
+    if kind != "InteriorWindows" or shader in PANE_SHADERS or shader in EDGE_GLASS:
+        return True
+    # Unsupported reflection and alpha overlays must not be baked as solid
+    # trim across the pane. The 0x11 draws are its opaque frame and seals.
+    if mesh.render_pass == 0x11:
+        return not part.endswith("tircockpit")
+    opacity = mat.params.parameters.get(OPACITY)
+    return bool(
+        part == "glassrint" and shader == "ch1_alphablend" and opacity and "defrostlines_" in opacity.path.lower()
+    )
+
+
+def view_lods(kind, groups, mask):
+    """The driving views share one source detail level, not one parts list."""
+    exterior = exterior_lods(mask) if groups & EXTERIOR and kind != "InteriorWindows" else []
+    return exterior, bool(groups & COCKPIT and mask & LOD0)
 
 
 def exterior_lods(mask):
@@ -837,8 +928,13 @@ def _wheel_models(lib, scene, source, size, hidden, *, rear):
     bone, single = _axle_binding(hidden, "R" if rear else "F")
     width, aspect, rim = size
     wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
+    spindle_x = None
     if wheel.draw_groups & 1:
         model = fh4_paint.apply(lib, wheel, wheel=True)
+        # SetWheelAndTireTransforms attaches the rotor to the rim's local
+        # spindle before applying the stock track. See research/fh4-tyres.md.
+        if not single:
+            (spindle_x,) = (b.transform[3][0] for b in model.skeleton.bones if b.name == "spindle")
         model.set_weights(((rim - 10) / 14, (1 - width / 1000) / 0.9), 1)
         yield "Wheels", model, wheel.levels_of_detail, -width / 2000, rear
     # FH4 TireCompound morph basis. The paired LR model already contains
@@ -852,18 +948,24 @@ def _wheel_models(lib, scene, source, size, hidden, *, rear):
             # translation is not an outer face. Project the brake offset
             # onto the wheel axis (reversed for the right-side model).
             x = md.transform[3][0]
-            shift = x * wheel.transform[0][0] if single else x - wheel.transform[3][0] - width / 2000
+            if single:
+                shift = x * wheel.transform[0][0]
+            else:
+                offset = spindle_x if spindle_x is not None else x - wheel.transform[3][0]
+                shift = offset - width / 2000
             yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, shift, rear
 
 
 def models(lib, scene, cars, spec, *, hidden=()):
     for md in stock(scene):
         kind = part_type(md.type)
-        if not md.draw_groups & 1 or kind in ("InteriorWindows", "ControlArm", "Plate", "Wheels"):
+        if not md.draw_groups & (EXTERIOR | COCKPIT) or kind in ("ControlArm", "Plate", "Wheels"):
             continue
         if md.bone_name != "<root>":
             raise ValueError(md.bone_name)
-        yield kind, fh4_paint.apply(lib, md), md.levels_of_detail, 0, False
+        model = fh4_paint.apply(lib, md)
+        model.draw_groups = md.draw_groups
+        yield kind, model, md.levels_of_detail, 0, False
     name = spec.tyre_model
     with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{name}.zip") as z:
         common = f"tireL_{name}.modelbin"
@@ -877,41 +979,39 @@ def models(lib, scene, cars, spec, *, hidden=()):
         yield from _wheel_models(lib, scene, rear, spec.rear_tyre or spec.tyre, hidden, rear=True)
 
 
-def dimensions(scene, wheel, *, front_track_outer=None, rear_track_outer=None, hidden=(), tyre_widths=None):
+def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
     p = {spindle(m.bone_name): m.transform[3] for m in scene.part_wheels.models}
     ends = {"spindleLF", "spindleLR", "spindleRF", "spindleRR"}
     middle = None
     if set(p) == ends | {"spindleLM", "spindleRM"}:
-        middle = (abs(p["spindleRM"][0] - p["spindleLM"][0]), -p["spindleLM"][2])
+        # Non-front wheels use the rear track in the FH4 presentation transform.
+        outer = layout.rear_outer if layout else abs(p["spindleRM"][0] - p["spindleLM"][0])
+        mid = layout.middle_z if layout else None
+        middle = (outer, mid if mid is not None else -p["spindleLM"][2])
     elif set(p) != ends:
         raise ValueError(f"Unsupported spindle layout: {sorted(p)}")
     front_bone, single_front = _axle_binding(hidden, "F")
     rear_bone, single_rear = _axle_binding(hidden, "R")
     front, rear = p[front_bone], p[rear_bone]
     radius, width = tyre_size(wheel)
-    # Spans are unsigned even where the scene swaps L/R labels. Badge
-    # placeholders do not locate a tyre face. For a single wheel use the
-    # stock body outer track or just its tyre width without the database.
-    span = abs(p["spindleRF"][0] - p["spindleLF"][0])
-    rear_span = abs(p["spindleRR"][0] - p["spindleLR"][0])
-    source = "FH4 spindle transforms"
-    if single_front:
-        span = front_track_outer or (tyre_widths[0] if tyre_widths else width)
-        source += " + " + ("ModelFrontTrackOuter" if front_track_outer else "single tyre width")
-    if single_rear:
-        rear_span = rear_track_outer or (tyre_widths[1] if tyre_widths else width)
-        source += " + " + ("ModelRearTrackOuter" if rear_track_outer else "single tyre width")
+    if layout:
+        # Stock Model*TrackOuter spans the outside faces. DSF subtracts the
+        # fitted width once per axle. Database Z is already in model space.
+        span, rear_span = layout.front_outer, layout.rear_outer
+        wheelbase, mid_z = layout.wheelbase, layout.mid_z
+        source = "FH4 stock Data_CarBody track and wheelbase, scene spindle height"
+    else:
+        # Partial exports have no stock body. A badge on a three-wheeler
+        # cannot locate an outer tyre face. Use the real tyre's own width.
+        widths = tyre_widths or (width, width)
+        span = widths[0] if single_front else abs(p["spindleRF"][0] - p["spindleLF"][0])
+        rear_span = widths[1] if single_rear else abs(p["spindleRR"][0] - p["spindleLR"][0])
+        wheelbase, mid_z = front[2] - rear[2], -(front[2] + rear[2]) / 2
+        source = "FH4 spindle transforms"
+        if single_front or single_rear:
+            source += " + single tyre width"
     return CarDims(
-        front[2] - rear[2],
-        -(front[2] + rear[2]) / 2,
-        span,
-        radius,
-        width,
-        source,
-        radius - front[1],
-        rear_span,
-        tyre_centre(wheel),
-        middle,
+        wheelbase, mid_z, span, radius, width, source, radius - front[1], rear_span, tyre_centre(wheel), middle
     )
 
 
@@ -1039,7 +1139,7 @@ def dial_bindings(parts, inputs):
         return pivots
     invalid = set()
     for kind, model, mask, _shift, _rear in parts:
-        if kind not in ("Dash", "Gauges"):
+        if kind not in ("Dash", "Gauges") or not model.draw_groups & COCKPIT:
             continue
         for mesh in model.meshes:
             if (
@@ -1105,7 +1205,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
     if (
-        part == "glassr"
+        part in ("glassr", "glassrint")
         and mat.params.shader_name == "ch1_alphablend"
         and opacity
         and "defrostlines_" in opacity.path.lower()
@@ -1139,6 +1239,7 @@ def detached_dash(xyz, indices, hubs):
 def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, cars, spec, hidden=hidden))
+    panes = inner_panes(parts)
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts)
     parts.reverse()
@@ -1157,8 +1258,9 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
             tech = role(kind, part, mat)
             if not tech or tech.startswith("blur"):
                 continue
-            lods = exterior_lods(mesh.levels_of_detail & mask)
-            if not lods:
+            lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
+            driver = driver and driver_draw(kind, part, mesh, mat, panes)
+            if not (lods or driver):
                 continue
             xyz, vertices, indices, heater = mesh_data(
                 model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4"
@@ -1175,22 +1277,14 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
                 continue
             for lod in lods:
                 add(sections, name, lod, tech, vertices, indices)
-            if 1 in lods and kind == "Dash" and part in inputs and part in pivots:
+            if driver and kind == "Dash" and part in inputs and part in pivots:
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
-            if 1 in lods and name in (
-                "interior",
-                "steering_wheel",
-                "hooda",
-                "mirrorL",
-                "mirrorR",
-                "headlightL",
-                "headlightR",
-            ):
-                add(cabin, name, 0, tech, vertices, indices)
+            if driver:
+                add(cabin, driver_section(kind, part, mat, name), 0, tech, vertices, indices)
 
 
-def read_car(cars, folder, spec, *, front_track_outer=None, rear_track_outer=None):
+def read_car(cars, folder, spec, *, layout=None):
     ns = reader()
     sheets = Sheets(ns)
     sections = {}
@@ -1233,8 +1327,7 @@ def read_car(cars, folder, spec, *, front_track_outer=None, rear_track_outer=Non
     dims = dimensions(
         scene,
         wheel,
-        front_track_outer=front_track_outer,
-        rear_track_outer=rear_track_outer,
+        layout=layout,
         hidden=hidden,
         tyre_widths=(spec.tyre[0] / 1000, (spec.rear_tyre or spec.tyre)[0] / 1000),
     )

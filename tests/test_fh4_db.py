@@ -133,6 +133,27 @@ class Stock(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--make"):
             self.spec("--tyre", "195", "50", "16", "--year", "1997", "--tyre-model", "a")
 
+    def test_stock_model_geometry_independent_of_engine_tables(self):
+        with fh4_db.connect(self.db) as db:
+            self.assertIsNone(fh4_db.axle_layout(db, 424))
+        self.sql("""
+            ALTER TABLE Data_CarBody ADD COLUMN ModelFrontTrackOuter;
+            ALTER TABLE Data_CarBody ADD COLUMN ModelRearTrackOuter;
+            ALTER TABLE Data_CarBody ADD COLUMN BottomCenterWheelbasePosZ;
+            UPDATE Data_CarBody SET ModelFrontTrackOuter=1.9, ModelRearTrackOuter=2.1,
+                ModelWheelbase=4.5, BottomCenterWheelbasePosZ=-0.1 WHERE Id=1;
+            CREATE TABLE Data_CarBody_DummyAxle(Id,DummyAxleInRear,DummyAxleWheelbase);
+            INSERT INTO Data_CarBody_DummyAxle VALUES (1,1,3.5);
+        """)
+        with fh4_db.connect(self.db) as db:
+            layout = fh4_db.axle_layout(db, 424)
+            self.assertEqual((layout.front_outer, layout.rear_outer), (1.9, 2.1))
+            self.assertEqual((layout.wheelbase, layout.mid_z), (4.5, -0.1))
+            self.assertAlmostEqual(layout.middle_z, 1.15)
+        self.sql("INSERT INTO List_UpgradeCarBody VALUES (424,1,1)")
+        with fh4_db.connect(self.db) as db, self.assertRaisesRegex(ValueError, "one stock"):
+            fh4_db.axle_layout(db, 424)
+
     def test_powertrain_requires_matching_stock_specification(self):
         spec = self.spec("--db", str(self.db))
         self.assertIsNone(fh4.powertrain(None, spec))

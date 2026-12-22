@@ -8,6 +8,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
 from dsfforza.convert import fh4
+from dsfforza.formats.fh4_db import AxleLayout
 
 
 def spindle(binding, x, z, path):
@@ -25,6 +26,7 @@ def model(source):
     return Obj(
         source=source,
         set_weights=Mock(),
+        skeleton=Obj(bones=[Obj(name="spindle", transform=[None, None, None, (0.1, 0, 0, 1)])]),
         materials=[Obj(name="wheel_badge3" if source == "badge" else "inner_rim")],
         meshes=[Obj(render_pass=16, levels_of_detail=3, material_id=0)],
     )
@@ -59,8 +61,25 @@ class StockWheels(unittest.TestCase):
 
     def test_both_pairs_are_unsigned(self):
         self.front.transform[3], self.right.transform[3] = self.right.transform[3], self.front.transform[3]
-        d = self.dims(front_track_outer=1.7, rear_track_outer=2.1)
+        d = self.dims()
         self.assertEqual((d.track_outer, d.rear_track_outer), (1.8, 2.2))
+
+    def test_stock_track_overrides_scene_even_with_paired_wheels(self):
+        layout = AxleLayout(1.7, 2.1, 3.2, -0.25, 0.35)
+        d = self.dims(layout=layout)
+        self.assertEqual((d.wheelbase, d.mid_z), (3.2, -0.25))
+        self.assertEqual((d.track_outer, d.rear_track_outer), (1.7, 2.1))
+        self.assertAlmostEqual(d.track, 1.7 - 0.235)
+        self.scene.part_wheels.models.extend(
+            [spindle("spindleLM", -1, -0.5, "rear"), spindle("spindleRM", 1, -0.5, "rear")]
+        )
+        self.assertEqual(self.dims(layout=layout).middle_axle, (2.1, 0.35))
+
+    def test_rotor_follows_local_rim_spindle(self):
+        self.scene.part_brakes = Obj(models=[spindle("spindleLF", -0.65, 1.5, "rotor")])
+        parts = list(fh4._wheel_models(self.lib, self.scene, b"tyre", self.spec.tyre, (), rear=False))
+        self.assertEqual(parts[-1][0], "Brakes")
+        self.assertAlmostEqual(parts[-1][3], 0.1 - 0.235 / 2)
 
     def test_two_tyre_models_use_own_rims_and_morphs(self):
         with zipfile.ZipFile(self.path, "w") as z:
@@ -86,7 +105,7 @@ class StockWheels(unittest.TestCase):
         self.scene.part_brakes = Obj(models=[spindle("spindleRR", -0.01, -1.5, "rotor")])
         hidden = fh4._placeholders(self.lib, self.scene)
         self.assertEqual(hidden, {"spindleLR"})
-        d = self.dims(hidden=hidden, rear_track_outer=0.476)
+        d = self.dims(hidden=hidden, layout=AxleLayout(1.8, 0.476, 3, 0))
         self.assertEqual((d.wheelbase, d.rear_track_outer), (3.0, 0.476))
         with zipfile.ZipFile(self.path, "w") as z:
             z.writestr("tireL_pair.modelbin", b"shared")
@@ -101,4 +120,4 @@ class StockWheels(unittest.TestCase):
         self.assertEqual(hidden, {"spindleRF"})
         self.assertEqual(self.dims(hidden=hidden).track_outer, 0.235)
         self.assertEqual(self.dims(hidden=hidden, tyre_widths=(0.14, 0.14)).track_outer, 0.14)
-        self.assertEqual(self.dims(hidden=hidden, front_track_outer=0.24).track_outer, 0.24)
+        self.assertEqual(self.dims(hidden=hidden, layout=AxleLayout(0.24, 2, 3, 0)).track_outer, 0.24)
