@@ -53,7 +53,8 @@ hook sites:
 - **List (`<game>\dsfcars\cars\cars.txt`):** one `id path` per enabled car, validated at
   start (`pkg_open`: CHNK v3 or v4 uncompressed, 3 VEHC + 84 B VSCT, entry bounds, NONR within
   slot buffers `0x6D000`/`0x1000`/`0x1000`; clashes with archive SSLP or duplicate IDs are
-  skipped and logged). Base IDs stay in 1..999 (at most 849 added cars; no total size cap).
+  skipped and logged). The [extended roster](roster-2k.md) allows installed IDs 1..2200
+  (2048 additions with stock files and two reservations). The builder ID stays in 1..999.
   UID uniqueness across installed packages is checked by the manager (`port_car.uid_clashes`).
 
 **Plugin hooks (all byte-checked, all-or-nothing):**
@@ -64,6 +65,7 @@ hook sites:
 | `h_poll` state 3 (`0x008FC0A0`) | — | `pkg_inject` | appends 3 entries per package to the root table (side table past 1100) |
 | `h_read_entry` (`0x008FBE90`), `h_name` (`0x008FB770`) | — | branch | reads package entry from package handle (async on thread pool for slot loads); stamps listed ID into full VEHC (`pkg_set_ids`) |
 | `h_seek` (`0x008FB5E0`) | — | log | logs unsupported nested reader over package entry |
+| `0x005A7FC0` (installed IDs above 999) | `80 79 1E 00 75 21` | `jmp h_lod_request` | use the same 4096 stride as the extended SSLP copy |
 | `0x005A0B50` (vtable `0x00DE4D48`) | `8B 44 24 08 56` | `jmp h_sslp_load` | copies SSLP with 3 records per package (clash & NONR checked) |
 | `0x0086C630` (vtable `0x00E3967C`) | `8B 44 24 08 56` | `jmp h_vsct_load` | copies VSCT with packages' 3 records each into `[Engine+0x780]+0x2C` |
 | `0x0085AC1E` (in `0x0085AB80`) | `FF 15 60 92 DC 00` (`call [CreateFileA]`) | `call h_create_file` + NOP | redirects generated `gui.sp`, `Fonts.fchunk`, `global.fchunk`, `san_franciscoAI.fchunk` (chains via `[0x00DC9260]`; `0x00857370` `A1 C4 D1 43 01` trampoline to `0x00857375` logs opens under `open_log=1`) |
@@ -72,7 +74,7 @@ hook sites:
 **Outside the vehicle archive:** `vehicleStats` comes from loose `packages.lua` /
 `packages_hud.lua` (`register.lua` drops IDs the plugin didn't load or all package cars
 when packages aren't active, `#511`); garage groups come from `[garage]`; save flags use
-`autosave.dat` (<304) and `dsfcars-garage.dat` (304..999) with tombstoned IDs; and
+`autosave.dat` (<304) and `dsfcars-garage.dat` (304..2200) with tombstoned IDs; and
 `gui.sp`, `Fonts.fchunk` and `Locale\<lang>\global.fchunk` are generated under
 `dsfcars\generated\` and redirected at open time.
 
@@ -200,7 +202,7 @@ run while `Driver.exe` is running from the game folder. Writes only under `dsfca
 
 **ID allocation and safety:** a key keeps its ID across upgrades, disable/enable, and remove
 (removed IDs remain tombstoned in `ids` so new cars never inherit old save flags). New keys
-take the first free ID in `asi` order (`1..303`, then `304..999`) unused by the installed
+take the first free ID in `asi` order (`1..303`, then `304..2200`) unused by the installed
 `dngvehicles.sp` SSLP and not in `RESERVED_IDS` (Felony Rework's 622/623). Case-colliding
 keys are refused. Installs/upgrades stage beside the target and swap atomically. `verify`
 checks `.sp` SHA-256, SSLP clashes with other mods' archives (`reassign KEY` moves a
@@ -335,8 +337,8 @@ hundreds of bytes. Missing capabilities fall back cleanly to legacy generated co
   tracked concurrently in `g_gui_readers[4]`. On `h_poll` state 3, `gui_inject` appends one
   virtual `SPOI` root entry per picture (extending the side table past `kInline = 1100` if
   needed). When `SceneModelType1` reads `SSIC/NONR` (`0x00857B27`) and parses it via
-  `h_load_mem` (`0x008FC400`), `gui_virtual_build_nonr` swaps `UIDL` (capped at the engine's
-  2400-node bump pool at `0x00494950`), `SPOL` (supported past 1100 by `h_spol_load`), and
+  `h_load_mem` (`0x008FC400`), `gui_virtual_build_nonr` swaps `UIDL` (2400 inline nodes at `0x00494950` plus
+  [2048 additional nodes per map](roster-2k.md)), `SPOL` (supported past 1100 by `h_spol_load`), and
   `SSLP` with per-reader extended buffers (`flag = 1`, freed on `h_close`). Each picture's
   `SPOI` (`143360` B CHNK wrapping `picture.dds` with the `FUN_00baa250` name hash UID) is
   synthesized on demand in `h_read_entry`.

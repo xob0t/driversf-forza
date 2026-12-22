@@ -715,13 +715,13 @@ tops out at about 480 added cars. With it, all 849 free IDs fit (about
 
 | Structure | Limit | Matters? | Evidence |
 | --- | --- | --- | --- |
-| Base model IDs | below 1000. FUN_005A7FC0 (vehicle LOD spool request) sets interior = `(short)id + 1000` and exterior = `(short)id + 2000`, so a base ID of 1000 or more collides with another car's interior or exterior | yes: 999 base IDs, 849 free | confirmed-static |
+| Base model IDs | below 1000. FUN_005A7FC0 (vehicle LOD spool request) sets interior = `(short)id + 1000` and exterior = `(short)id + 2000`, so a base ID of 1000 or more collides with another car's interior or exterior | yes for standalone archives. The [package plugin](roster-2k.md) rewrites the variant keys in memory for 2048 added cars | confirmed-static |
 | SSLP record count, VEHC index in a record | u16 (SSLP +0x02; `{u16 id, u16 index, u16 kind}`) | no (65,535) | confirmed-static |
 | VSCT record count | u16 at VSCT +0x06 | no | confirmed-static |
 | SSIC size | measured at load (FUN_005A0DE0), so bigger SSLP and VSCT tables are fine (2,724 records: +76 KB) | no | confirmed-runtime |
 | Spool object ID lists (+0x5B44, +0x5F50, +0x6368, +0x668C, +0x6998, +0x69A4, +0x6CB0, +0x6CBC, +0x6FC8, +0x6FD4) | inline node pools of 48 or 64 nodes, sorted by u16 ID (FUN_005A1660, FUN_005A17A0, FUN_005A1D00, FUN_005A2230) | no: they hold requested and resident IDs, bounded by the 35 + 2 + 2 slots, not by the archive | confirmed-static |
 | Global UID list (16384), resource hash arena (45,000 nodes), MODL part index (85,000) | grow with resident resources | no | "Global lists" below |
-| Garage list, maker groups, save flags | IDs 0..303, 40 groups, 304 slots (dsfcars.asi `[garage]`: 0..999, 120 groups, flags of 304+ in a side file) | for the garage and save only | `batch.md`, `asi.md` (module `garage`) |
+| Garage list, maker groups, save flags | IDs 0..303, 40 groups, 304 slots (dsfcars.asi `[garage]`: 0..2200, 120 groups, flags of 304+ in a side file) | for the garage and save only | `batch.md`, `asi.md` (module `garage`) |
 | Lua `vehicleStats` | a Lua table | no | |
 
 A scan for 2000 (0x7D0) and 3000 (0xBB8) found no other code that derives a

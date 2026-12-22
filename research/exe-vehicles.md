@@ -24,7 +24,7 @@ script, since removed); rerun `FindVehicleLookup.java` with:
 | How are IDs resolved to archive entries? | Linear scan of SSLP records `{u16 id, u16 index, u16 kind}`, count at SSLP+2. Order doesn't matter. | FUN_005A0A80 |
 | What is the ID used for in game? | It's the model ID: `TrafficSpooler.RequestMissionVehicle(188)` spools the Gran Torino, `GameVehicleResource.create{Model_Id = ...}` spawns it. | Felony Rework scripts |
 | Is there a cap on spooled vehicles? | Yes, per kind, from SSLP header bytes +0x18..: 35 base, 2, 2, 0. | FUN_005A0AD0, FUN_005A6FD0 |
-| Are vehicle IDs range-checked? | Not on the request path (FUN_005A7860 → FUN_005A6FD0 → FUN_005A0A80). But a base model ID must stay below 1000: the LOD request adds 1000 and 2000 for the interior and exterior entries (`spool-limits.md`, "Everything else that scales with the car count"). The garage and save stop at 303 (`asi.md`). | confirmed-static |
+| Are vehicle IDs range-checked? | Not on the request path (FUN_005A7860 → FUN_005A6FD0 → FUN_005A0A80). The unpatched game needs base IDs below 1000: the LOD request adds 1000 and 2000 for the interior and exterior entries (`spool-limits.md`, "Everything else that scales with the car count"). The stock garage and save stop at 303 (`asi.md`). The [package plugin](roster-2k.md) extends all three through 2200. | confirmed-static |
 
 ## Unified spooling package loader (confirmed-static)
 
