@@ -265,6 +265,12 @@ def untile32(data: bytes) -> tuple[int, int, bytearray]:
         raise ValueError(f"format {fmt}, not 32-bit")
     import numpy as np
 
+    fast = _accel.xds_untile(memoryview(data)[xds.HEADER_SIZE :], width, height, 4)
+    if fast is not None:
+        # dsff_xds_untile swaps each 16-bit pair: big-endian (A, R, G, B) -> (R, A, B, G).
+        rgba = np.frombuffer(fast, dtype=np.uint8).reshape(width * height, 4)[:, [0, 3, 2, 1]]
+        return width, height, bytearray(rgba.tobytes())
+
     src = data[xds.HEADER_SIZE :]
     aligned_w, aligned_h = (width + 31) & ~31, (height + 31) & ~31
     out = np.zeros((width * height, 4), dtype=np.uint8)
@@ -4228,7 +4234,7 @@ def add_strings(source: Path, out: Path, texts: dict[int, str]) -> dict:
     SLRC gains {byte offset, id} rows (kept sorted by id), SLRS the UTF-16
     texts, SLRH its count; the package is appended and the root row retargeted
     (append_patch), so no vanilla byte moves."""
-    with source.open("rb") as stream:
+    with source.open("rb") as raw_stream, chnk.mapped_view(raw_stream) as stream:
         root = chnk.read_chunk(stream, 0)
         index = next(i for i, e in enumerate(root.entries) if e.tag == "SPOO")
         spoo = copy.deepcopy(root.entries[index])
@@ -4898,6 +4904,7 @@ def _build(
     thumbnails: bool = False,
     isos: list[Path] | None = None,
     cache=None,
+    on_pictures_ready=None,
 ) -> dict:
     """Garage pictures, HUD glyphs and dsfcars\\hud.lua for the cars of a
     src/dsfforza/build/port_car.py manifest. Writes out_dir/gui.sp, out_dir/Fonts.fchunk,
@@ -5101,6 +5108,12 @@ def _build(
                 f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
                 f"Model {entry.get('Model')} ({model_text}){wide_text}"
             )
+    if cache is not None:
+        images = {json.dumps(["plate", *key]): image for key, image in _TEXT_PLATES.items()}
+        images.update({json.dumps(["logo", make]): image for make, image in logo_cache.items()})
+        cache.keep_images(images)
+    if on_pictures_ready is not None:
+        on_pictures_ready()
     emblem_parts = [emblem_dds(ui, template, game=gname, hires=True) for gname in (emblem_games or ["FM4"])]
     emblem = pack_emblem_atlas([part[0] for part in emblem_parts], hires=True)
     w_emb, h_emb, px_emb = dds_fmt.decode_dds(emblem)
@@ -5137,10 +5150,6 @@ def _build(
     report["_strings"] = write_locales(out_dir, new_strings)
     write_hud_lua(out_dir / "hud.lua", hud)
     (out_dir / "gui-assets.json").write_text(json.dumps(report, indent=1, default=str))
-    if cache is not None:
-        images = {json.dumps(["plate", *key]): image for key, image in _TEXT_PLATES.items()}
-        images.update({json.dumps(["logo", make]): image for make, image in logo_cache.items()})
-        cache.keep_images(images)
     return report
 
 

@@ -1,7 +1,15 @@
 #include "accel.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_GLASS_HAS_SSE2 1
+#else
+#define DSFF_GLASS_HAS_SSE2 0
+#endif
 
 namespace {
 
@@ -216,6 +224,9 @@ DSFF_API int64_t dsff_glass_filled_and_rim(
 }
 
 // Batch _Pane.past over n_q query points (n_q, 2) float64.
+// Exact bit-for-bit replacement for _Pane.past: checks cell (i, j) first for O(1) interior hit,
+// then evaluates active triangles directly with SSE2 2-wide AABB pruning and squared-distance
+// edge pre-filtering before calling exact std::hypot (eliminating per-query far_buf sorting).
 DSFF_API int32_t dsff_glass_pane_past_batch(
     const double* tri_q,
     int64_t n_tris,
@@ -238,23 +249,141 @@ DSFF_API int32_t dsff_glass_pane_past_batch(
     int64_t n_q,
     double* out
 ) {
+    (void)t_ci;
+    (void)t_cj;
     if (n_q <= 0) return 0;
-    if (n_tris <= 0) {
-        for (int64_t q = 0; q < n_q; ++q) out[q] = HUGE_VAL;
+    if (n_tris <= 0 || n_t_occ <= 0) {
+        for (int64_t q = 0; q < n_q; ++q) {
+            const double px = qpts[q * 2 + 0];
+            const double py = qpts[q * 2 + 1];
+            const int32_t i = static_cast<int32_t>((px - s0) / cell);
+            const int32_t j = static_cast<int32_t>((py - t0) / cell);
+            const bool in_filled = (i >= 0 && i < fh && j >= 0 && j < fw && filled_2d[static_cast<size_t>(i) * fw + j]);
+            const bool touch_has = (i >= 0 && i < gw && j >= 0 && j < gh &&
+                                    t_starts[i * gh + j] < t_ends[i * gh + j]);
+            out[q] = (in_filled && !touch_has) ? 0.0 : HUGE_VAL;
+        }
         return 0;
     }
 
-    uint32_t* seen = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(n_tris), sizeof(uint32_t)));
-    struct FarItem { int32_t r; int32_t flat; };
-    FarItem* far_buf = n_t_occ > 0
-        ? static_cast<FarItem*>(std::malloc(static_cast<size_t>(n_t_occ) * sizeof(FarItem)))
-        : nullptr;
-    if (!seen || (n_t_occ > 0 && !far_buf)) {
-        std::free(seen);
-        std::free(far_buf);
+    // Collect the exact set of active triangles present in t_tris (preserves synthetic-test parity).
+    uint8_t* active_flag = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(n_tris), 1));
+    int32_t* active_ids = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
+    if (!active_flag || !active_ids) {
+        std::free(active_flag);
+        std::free(active_ids);
         return -1;
     }
-    uint32_t stamp = 0;
+    int64_t n_act = 0;
+    for (int64_t m = 0; m < n_t_occ; ++m) {
+        const int32_t flat = t_flat[m];
+        const int32_t a = t_starts[flat], b = t_ends[flat];
+        for (int32_t pos = a; pos < b; ++pos) {
+            const int32_t k = t_tris[pos];
+            if (k >= 0 && k < n_tris && !active_flag[k]) {
+                active_flag[k] = 1;
+                active_ids[n_act++] = k;
+            }
+        }
+    }
+    std::free(active_flag);
+    if (n_act == 0) {
+        std::free(active_ids);
+        for (int64_t q = 0; q < n_q; ++q) {
+            const double px = qpts[q * 2 + 0];
+            const double py = qpts[q * 2 + 1];
+            const int32_t i = static_cast<int32_t>((px - s0) / cell);
+            const int32_t j = static_cast<int32_t>((py - t0) / cell);
+            const bool in_filled = (i >= 0 && i < fh && j >= 0 && j < fw && filled_2d[static_cast<size_t>(i) * fw + j]);
+            out[q] = in_filled ? 0.0 : HUGE_VAL;
+        }
+        return 0;
+    }
+
+    struct PastTri {
+        double ax, ay, bx, by, cx, cy;
+        double d_bary;
+        double ex0, ey0, ee0;
+        double ex1, ey1, ee1;
+        double ex2, ey2, ee2;
+        uint8_t valid_d;
+    };
+    const size_t n_act_sz = static_cast<size_t>(n_act);
+    const size_t pad_sz = (n_act_sz + 1u) & ~size_t(1);
+    PastTri* ptris = static_cast<PastTri*>(std::malloc(n_act_sz * sizeof(PastTri)));
+    double* min_xs = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
+    double* max_xs = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
+    double* min_ys = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
+    double* max_ys = static_cast<double*>(std::malloc(pad_sz * sizeof(double)));
+    if (!ptris || !min_xs || !max_xs || !min_ys || !max_ys) {
+        std::free(active_ids);
+        std::free(ptris);
+        std::free(min_xs);
+        std::free(max_xs);
+        std::free(min_ys);
+        std::free(max_ys);
+        return -1;
+    }
+
+    for (int64_t idx = 0; idx < n_act; ++idx) {
+        const double* q = tri_q + static_cast<size_t>(active_ids[idx]) * 6u;
+        const double ax = q[0], ay = q[1];
+        const double bx = q[2], by = q[3];
+        const double cx = q[4], cy = q[5];
+        const double d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        const double ex0 = bx - ax, ey0 = by - ay;
+        const double ex1 = cx - bx, ey1 = cy - by;
+        const double ex2 = ax - cx, ey2 = ay - cy;
+        ptris[idx] = {
+            ax, ay, bx, by, cx, cy,
+            d,
+            ex0, ey0, ex0 * ex0 + ey0 * ey0,
+            ex1, ey1, ex1 * ex1 + ey1 * ey1,
+            ex2, ey2, ex2 * ex2 + ey2 * ey2,
+            static_cast<uint8_t>(std::fabs(d) >= 1e-12 ? 1 : 0),
+        };
+        min_xs[idx] = std::min(std::min(ax, bx), cx);
+        max_xs[idx] = std::max(std::max(ax, bx), cx);
+        min_ys[idx] = std::min(std::min(ay, by), cy);
+        max_ys[idx] = std::max(std::max(ay, by), cy);
+    }
+    if (pad_sz > n_act_sz) {
+        min_xs[n_act_sz] = HUGE_VAL;
+        max_xs[n_act_sz] = -HUGE_VAL;
+        min_ys[n_act_sz] = HUGE_VAL;
+        max_ys[n_act_sz] = -HUGE_VAL;
+    }
+    std::free(active_ids);
+
+    auto eval_tri_dist = [](const PastTri& pt, double px, double py, double best, double best_sq_hi) -> double {
+        if (pt.valid_d) {
+            const double w0 = ((pt.by - pt.cy) * (px - pt.cx) + (pt.cx - pt.bx) * (py - pt.cy)) / pt.d_bary;
+            const double w1 = ((pt.cy - pt.ay) * (px - pt.cx) + (pt.ax - pt.cx) * (py - pt.cy)) / pt.d_bary;
+            const double w2 = (1.0 - w0) - w1;
+            if (std::min(std::min(w0, w1), w2) >= 0.0) return 0.0;
+        }
+        auto check_edge = [&](double ax, double ay, double ex, double ey, double ee) {
+            double f = 0.0;
+            if (ee > 0.0) {
+                f = ((px - ax) * ex + (py - ay) * ey) / ee;
+                if (f < 0.0) f = 0.0;
+                else if (f > 1.0) f = 1.0;
+            }
+            const double rx = px - ax - f * ex;
+            const double ry = py - ay - f * ey;
+            if (rx * rx + ry * ry <= best_sq_hi) {
+                const double dist = std::hypot(rx, ry);
+                if (dist < best) {
+                    best = dist;
+                    best_sq_hi = (best < 1e150) ? (best * best * (1.0 + 1e-11)) : HUGE_VAL;
+                }
+            }
+        };
+        check_edge(pt.ax, pt.ay, pt.ex0, pt.ey0, pt.ee0);
+        check_edge(pt.bx, pt.by, pt.ex1, pt.ey1, pt.ee1);
+        check_edge(pt.cx, pt.cy, pt.ex2, pt.ey2, pt.ee2);
+        return best;
+    };
 
     for (int64_t q = 0; q < n_q; ++q) {
         const double px = qpts[q * 2 + 0];
@@ -270,87 +399,90 @@ DSFF_API int32_t dsff_glass_pane_past_batch(
             continue;
         }
 
-        if (++stamp == 0) {
-            std::memset(seen, 0, static_cast<size_t>(n_tris) * sizeof(uint32_t));
-            stamp = 1;
-        }
         double best = HUGE_VAL;
-
-        auto check_cell = [&](int32_t flat) {
+        // Fast O(1) check of the query's own cell (i, j) to hit best == 0.0 immediately on interior points.
+        if (touch_has) {
+            const int32_t flat = i * gh + j;
             const int32_t a = t_starts[flat], b = t_ends[flat];
             for (int32_t pos = a; pos < b; ++pos) {
-                const int32_t k = t_tris[pos];
-                if (seen[k] != stamp) {
-                    seen[k] = stamp;
-                    const double d = tri_dist2d(tri_q + static_cast<size_t>(k) * 6, px, py);
-                    if (d < best) {
-                        best = d;
-                        if (best == 0.0) return;
-                    }
-                }
-            }
-        };
-
-        for (int32_t r = 0; r < 3; ++r) {
-            if (static_cast<double>(r - 1) * cell >= best) break;
-            if (r == 0) {
-                if (i >= 0 && i < gw && j >= 0 && j < gh) check_cell(i * gh + j);
-            } else {
-                for (int32_t di = -r; di <= r && best > 0.0; ++di) {
-                    const int32_t ci = i + di;
-                    if (ci < 0 || ci >= gw) continue;
-                    if (di == -r || di == r) {
-                        for (int32_t dj = -r; dj <= r && best > 0.0; ++dj) {
-                            const int32_t cj = j + dj;
-                            if (cj >= 0 && cj < gh) check_cell(ci * gh + cj);
-                        }
-                    } else {
-                        int32_t cj = j - r;
-                        if (cj >= 0 && cj < gh) check_cell(ci * gh + cj);
-                        if (best == 0.0) break;
-                        cj = j + r;
-                        if (cj >= 0 && cj < gh) check_cell(ci * gh + cj);
-                    }
-                }
-            }
-            if (best == 0.0) break;
-        }
-
-        if (best > 2.0 * cell && n_t_occ > 0) {
-            int64_t nf = 0;
-            for (int64_t m = 0; m < n_t_occ; ++m) {
-                const int32_t di = std::abs(t_ci[m] - i);
-                const int32_t dj = std::abs(t_cj[m] - j);
-                const int32_t r = di > dj ? di : dj;
-                if (r >= 3) far_buf[nf++] = {r, t_flat[m]};
-            }
-            if (nf > 0) {
-                std::sort(far_buf, far_buf + nf, [](const FarItem& a, const FarItem& b) {
-                    return a.r < b.r;
-                });
-                int64_t idx = 0;
-                while (idx < nf) {
-                    const int32_t r = far_buf[idx].r;
-                    if (static_cast<double>(r - 1) * cell >= best) break;
-                    int64_t end = idx + 1;
-                    while (end < nf && far_buf[end].r == r) ++end;
-                    for (int64_t m = idx; m < end && best > 0.0; ++m) {
-                        check_cell(far_buf[m].flat);
-                    }
+                const double d = tri_dist2d(tri_q + static_cast<size_t>(t_tris[pos]) * 6u, px, py);
+                if (d < best) {
+                    best = d;
                     if (best == 0.0) break;
-                    idx = end;
+                }
+            }
+            if (best == 0.0) {
+                out[q] = 0.0;
+                continue;
+            }
+        }
+
+        double best_sq_hi = (best < 1e150) ? (best * best * (1.0 + 1e-11)) : HUGE_VAL;
+        int64_t idx = 0;
+#if DSFF_GLASS_HAS_SSE2
+        const __m128d vpx = _mm_set1_pd(px);
+        const __m128d vpy = _mm_set1_pd(py);
+        const __m128d vzero = _mm_setzero_pd();
+        __m128d vbest_sq = _mm_set1_pd(best_sq_hi);
+        for (; idx < n_act; idx += 2) {
+            const __m128d vmin_x = _mm_loadu_pd(min_xs + idx);
+            const __m128d vmax_x = _mm_loadu_pd(max_xs + idx);
+            const __m128d dx = _mm_max_pd(vzero, _mm_max_pd(_mm_sub_pd(vmin_x, vpx), _mm_sub_pd(vpx, vmax_x)));
+            const __m128d vmin_y = _mm_loadu_pd(min_ys + idx);
+            const __m128d vmax_y = _mm_loadu_pd(max_ys + idx);
+            const __m128d dy = _mm_max_pd(vzero, _mm_max_pd(_mm_sub_pd(vmin_y, vpy), _mm_sub_pd(vpy, vmax_y)));
+            const __m128d d2 = _mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy));
+            const int mask = _mm_movemask_pd(_mm_cmple_pd(d2, vbest_sq));
+            if (mask == 0) continue;
+            if (mask & 1) {
+                const double nd = eval_tri_dist(ptris[idx], px, py, best, best_sq_hi);
+                if (nd < best) {
+                    best = nd;
+                    if (best == 0.0) break;
+                    best_sq_hi = (best < 1e150) ? (best * best * (1.0 + 1e-11)) : HUGE_VAL;
+                    vbest_sq = _mm_set1_pd(best_sq_hi);
+                }
+            }
+            if ((mask & 2) && idx + 1 < n_act) {
+                const double nd = eval_tri_dist(ptris[idx + 1], px, py, best, best_sq_hi);
+                if (nd < best) {
+                    best = nd;
+                    if (best == 0.0) break;
+                    best_sq_hi = (best < 1e150) ? (best * best * (1.0 + 1e-11)) : HUGE_VAL;
+                    vbest_sq = _mm_set1_pd(best_sq_hi);
                 }
             }
         }
+#else
+        for (; idx < n_act; ++idx) {
+            const double dx = px < min_xs[idx] ? (min_xs[idx] - px) : (px > max_xs[idx] ? (px - max_xs[idx]) : 0.0);
+            if (dx > best) continue;
+            const double dy = py < min_ys[idx] ? (min_ys[idx] - py) : (py > max_ys[idx] ? (py - max_ys[idx]) : 0.0);
+            if (dy > best) continue;
+            if (dx * dx + dy * dy > best_sq_hi) continue;
+            const double nd = eval_tri_dist(ptris[idx], px, py, best, best_sq_hi);
+            if (nd < best) {
+                best = nd;
+                if (best == 0.0) break;
+                best_sq_hi = (best < 1e150) ? (best * best * (1.0 + 1e-11)) : HUGE_VAL;
+            }
+        }
+#endif
         out[q] = best;
     }
 
-    std::free(seen);
-    std::free(far_buf);
+    std::free(ptris);
+    std::free(min_xs);
+    std::free(max_xs);
+    std::free(min_ys);
+    std::free(max_ys);
     return 0;
 }
 
 // Batch _Pane.lift over n_q query points (n_q, 2) float64.
+// Exact bit-for-bit replacement: precomputes per-triangle barycentric denominators, skips sorting
+// already-sorted ring lists, and indexes occupied cells by row so outside queries find min_r in
+// O(min_r * log(row_len)) instead of sorting all n_c_occ cells per query.
 DSFF_API int32_t dsff_glass_pane_lift_batch(
     const double* tri_q,
     const double* tri_pts,
@@ -383,14 +515,98 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
     }
 
     uint32_t* seen = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(n_tris), sizeof(uint32_t)));
+    double* tri_d = static_cast<double*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(double)));
+    uint8_t* tri_valid = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(n_tris)));
     PodBuf<int32_t> ring_k;
-    struct FarItem { int32_t r; int32_t flat; };
-    FarItem* far_buf = static_cast<FarItem*>(std::malloc(static_cast<size_t>(n_c_occ) * sizeof(FarItem)));
-    if (!seen || !far_buf) {
+    PodBuf<int32_t> min_r_flats;
+    if (!seen || !tri_d || !tri_valid) {
         std::free(seen);
-        std::free(far_buf);
+        std::free(tri_d);
+        std::free(tri_valid);
         return -1;
     }
+
+    for (int64_t k = 0; k < n_tris; ++k) {
+        const double* q = tri_q + static_cast<size_t>(k) * 6u;
+        const double d = (q[3] - q[5]) * (q[0] - q[4]) + (q[4] - q[2]) * (q[1] - q[5]);
+        tri_d[k] = d;
+        tri_valid[k] = std::fabs(d) >= 1e-12 ? 1u : 0u;
+    }
+
+    // Lazy row-sorted index of occupied cells (c_ci, c_cj, c_flat) for O(min_r * log(row_len)) far queries.
+    bool row_index_ready = false;
+    bool row_index_ok = false;
+    int32_t* row_starts = nullptr;
+    int32_t* row_ends = nullptr;
+    int32_t* row_cjs = nullptr;
+    int32_t* row_flats = nullptr;
+    auto ensure_row_index = [&]() {
+        if (row_index_ready) return;
+        row_index_ready = true;
+        if (gw <= 0) return;
+        row_starts = static_cast<int32_t*>(std::calloc(static_cast<size_t>(gw), sizeof(int32_t)));
+        row_ends = static_cast<int32_t*>(std::calloc(static_cast<size_t>(gw), sizeof(int32_t)));
+        row_cjs = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_c_occ) * sizeof(int32_t)));
+        row_flats = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_c_occ) * sizeof(int32_t)));
+        if (!row_starts || !row_ends || !row_cjs || !row_flats) return;
+
+        // Check if c_ci is already sorted ascending (always true from _bin_pane_csr / np.flatnonzero).
+        bool in_bounds = true;
+        for (int64_t m = 0; m < n_c_occ; ++m) {
+            const int32_t ci = c_ci[m];
+            if (ci < 0 || ci >= gw) { in_bounds = false; break; }
+            row_ends[ci]++;
+        }
+        if (!in_bounds) return;
+        int32_t acc = 0;
+        for (int32_t ci = 0; ci < gw; ++ci) {
+            row_starts[ci] = acc;
+            acc += row_ends[ci];
+            row_ends[ci] = row_starts[ci];
+        }
+        for (int64_t m = 0; m < n_c_occ; ++m) {
+            const int32_t ci = c_ci[m];
+            const int32_t dst = row_ends[ci]++;
+            row_cjs[dst] = c_cj[m];
+            row_flats[dst] = c_flat[m];
+        }
+        // Ensure each row's c_cj is sorted ascending for binary search.
+        for (int32_t ci = 0; ci < gw; ++ci) {
+            const int32_t s = row_starts[ci], e = row_ends[ci];
+            bool sorted = true;
+            for (int32_t p = s + 1; p < e; ++p) {
+                if (row_cjs[p] < row_cjs[p - 1]) { sorted = false; break; }
+            }
+            if (!sorted) {
+                // Rare unsorted synthetic input: simple insertion sort on (cj, flat) pairs.
+                for (int32_t p = s + 1; p < e; ++p) {
+                    const int32_t cj = row_cjs[p], fl = row_flats[p];
+                    int32_t q = p - 1;
+                    while (q >= s && row_cjs[q] > cj) {
+                        row_cjs[q + 1] = row_cjs[q];
+                        row_flats[q + 1] = row_flats[q];
+                        --q;
+                    }
+                    row_cjs[q + 1] = cj;
+                    row_flats[q + 1] = fl;
+                }
+            }
+        }
+        row_index_ok = true;
+    };
+
+    auto cleanup = [&]() {
+        ring_k.destroy();
+        min_r_flats.destroy();
+        std::free(seen);
+        std::free(tri_d);
+        std::free(tri_valid);
+        std::free(row_starts);
+        std::free(row_ends);
+        std::free(row_cjs);
+        std::free(row_flats);
+    };
+
     uint32_t stamp = 0;
     const double ox = outward[0], oy = outward[1], oz = outward[2];
 
@@ -412,15 +628,21 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
         double best_nrm[3] = {ox, oy, oz};
 
         auto eval_tri = [&](int32_t k) {
-            double w0, w1, w2;
-            if (!bary2d(tri_q + static_cast<size_t>(k) * 6, px, py, w0, w1, w2)) return;
+            if (!tri_valid[k]) return;
+            const double* tq = tri_q + static_cast<size_t>(k) * 6u;
+            const double ax = tq[0], ay = tq[1], bx = tq[2], by = tq[3], cx = tq[4], cy = tq[5];
+            const double d = tri_d[k];
+            const double w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / d;
+            const double w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / d;
+            const double w2 = (1.0 - w0) - w1;
             const double mn = std::min(std::min(w0, w1), w2);
             const double miss = mn < 0.0 ? -mn : 0.0;
-            const double* tp = tri_pts + static_cast<size_t>(k) * 9;
+            const double k0 = round4(miss, ambiguous_round);
+            if (has_best && k0 > best_k0) return;
+            const double* tp = tri_pts + static_cast<size_t>(k) * 9u;
             const double p0 = (w0 * tp[0] + w1 * tp[3]) + w2 * tp[6];
             const double p1 = (w0 * tp[1] + w1 * tp[4]) + w2 * tp[7];
             const double p2 = (w0 * tp[2] + w1 * tp[5]) + w2 * tp[8];
-            const double k0 = round4(miss, ambiguous_round);
             const double k1 = (p0 * ox + p1 * oy) + p2 * oz;
             if (has_best && !(k0 < best_k0 || (k0 == best_k0 && k1 < best_k1))) return;
             const double c0 = w0 > 0.0 ? w0 : 0.0;
@@ -429,7 +651,7 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
             double total = (c0 + c1) + c2;
             if (total == 0.0) total = 1.0;
             const double d0 = c0 / total, d1 = c1 / total, d2 = c2 / total;
-            const double* tn = tri_nrm + static_cast<size_t>(k) * 9;
+            const double* tn = tri_nrm + static_cast<size_t>(k) * 9u;
             const double nx = (d0 * tn[0] + d1 * tn[3]) + d2 * tn[6];
             const double ny = (d0 * tn[1] + d1 * tn[4]) + d2 * tn[7];
             const double nz = (d0 * tn[2] + d1 * tn[5]) + d2 * tn[8];
@@ -451,12 +673,16 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
             }
         };
 
+        bool ring_sorted = true;
+        int32_t ring_prev = -1;
         auto collect_cell = [&](int32_t flat) -> bool {
             const int32_t a = c_starts[flat], b = c_ends[flat];
             for (int32_t pos = a; pos < b; ++pos) {
                 const int32_t k = c_tris[pos];
                 if (seen[k] != stamp) {
                     seen[k] = stamp;
+                    if (k < ring_prev) ring_sorted = false;
+                    ring_prev = k;
                     if (!ring_k.push(k)) return false;
                 }
             }
@@ -466,9 +692,11 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
         for (int32_t r = 0; r < 4; ++r) {
             if (has_best && best_k0 == 0.0) break;
             ring_k.len = 0;
+            ring_sorted = true;
+            ring_prev = -1;
             if (r == 0) {
                 if (i >= 0 && i < gw && j >= 0 && j < gh) {
-                    if (!collect_cell(i * gh + j)) { ring_k.destroy(); std::free(seen); std::free(far_buf); return -1; }
+                    if (!collect_cell(i * gh + j)) { cleanup(); return -1; }
                 }
             } else {
                 for (int32_t di = -r; di <= r; ++di) {
@@ -478,53 +706,126 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
                         for (int32_t dj = -r; dj <= r; ++dj) {
                             const int32_t cj = j + dj;
                             if (cj >= 0 && cj < gh) {
-                                if (!collect_cell(ci * gh + cj)) { ring_k.destroy(); std::free(seen); std::free(far_buf); return -1; }
+                                if (!collect_cell(ci * gh + cj)) { cleanup(); return -1; }
                             }
                         }
                     } else {
                         int32_t cj = j - r;
-                        if (cj >= 0 && cj < gh && !collect_cell(ci * gh + cj)) { ring_k.destroy(); std::free(seen); std::free(far_buf); return -1; }
+                        if (cj >= 0 && cj < gh && !collect_cell(ci * gh + cj)) { cleanup(); return -1; }
                         cj = j + r;
-                        if (cj >= 0 && cj < gh && !collect_cell(ci * gh + cj)) { ring_k.destroy(); std::free(seen); std::free(far_buf); return -1; }
+                        if (cj >= 0 && cj < gh && !collect_cell(ci * gh + cj)) { cleanup(); return -1; }
                     }
                 }
             }
-            std::sort(ring_k.data, ring_k.data + ring_k.len);
+            if (ring_k.len > 1 && !ring_sorted) {
+                std::sort(ring_k.data, ring_k.data + ring_k.len);
+            }
             for (int64_t m = 0; m < ring_k.len; ++m) eval_tri(ring_k.data[m]);
         }
 
         if (!has_best) {
-            int64_t nf = 0;
-            for (int64_t m = 0; m < n_c_occ; ++m) {
-                const int32_t di = std::abs(c_ci[m] - i);
-                const int32_t dj = std::abs(c_cj[m] - j);
-                const int32_t r = di > dj ? di : dj;
-                if (r >= 4) far_buf[nf++] = {r, c_flat[m]};
-            }
-            if (nf > 0) {
-                std::sort(far_buf, far_buf + nf, [](const FarItem& a, const FarItem& b) {
-                    return a.r < b.r;
-                });
-                int64_t idx = 0;
-                while (idx < nf && !has_best) {
-                    const int32_t r = far_buf[idx].r;
-                    int64_t end = idx + 1;
-                    while (end < nf && far_buf[end].r == r) ++end;
-                    ring_k.len = 0;
-                    for (int64_t m = idx; m < end; ++m) {
-                        if (!collect_cell(far_buf[m].flat)) { ring_k.destroy(); std::free(seen); std::free(far_buf); return -1; }
+            ensure_row_index();
+            int32_t r_floor = 4;
+            while (!has_best) {
+                int32_t min_r = INT32_MAX;
+                min_r_flats.len = 0;
+                if (row_index_ok) {
+                    // Check one row ci for occupied cells with Chebyshev distance >= r_floor and <= min_r.
+                    auto check_row = [&](int32_t ci) -> bool {
+                        const int32_t s = row_starts[ci], e = row_ends[ci];
+                        if (s >= e) return true;
+                        const int32_t di = std::abs(ci - i);
+                        if (di > min_r) return true;
+                        const int32_t* cjs = row_cjs + s;
+                        const int32_t* fls = row_flats + s;
+                        const int32_t len = e - s;
+                        // Find closest cj to j via binary search.
+                        const int32_t* it = std::lower_bound(cjs, cjs + len, j);
+                        int32_t row_best_r = INT32_MAX;
+                        auto consider_pos = [&](int32_t idx_p) {
+                            const int32_t dj = std::abs(cjs[idx_p] - j);
+                            const int32_t r = di > dj ? di : dj;
+                            if (r >= r_floor && r < row_best_r) row_best_r = r;
+                        };
+                        if (it < cjs + len) consider_pos(static_cast<int32_t>(it - cjs));
+                        if (it > cjs) consider_pos(static_cast<int32_t>((it - cjs) - 1));
+                        // If di < r_floor, the closest cell with r >= r_floor must have |cj - j| >= r_floor.
+                        if (di < r_floor && row_best_r == INT32_MAX) {
+                            const int32_t* it_hi = std::lower_bound(cjs, cjs + len, j + r_floor);
+                            if (it_hi < cjs + len) consider_pos(static_cast<int32_t>(it_hi - cjs));
+                            const int32_t* it_lo = std::upper_bound(cjs, cjs + len, j - r_floor);
+                            if (it_lo > cjs) consider_pos(static_cast<int32_t>((it_lo - cjs) - 1));
+                        }
+                        if (row_best_r > min_r) return true;
+                        if (row_best_r < min_r) {
+                            min_r = row_best_r;
+                            min_r_flats.len = 0;
+                        }
+                        // Collect all cells in this row with exact Chebyshev distance == min_r.
+                        if (di == min_r) {
+                            // All cj in [j - min_r, j + min_r] have max(di, dj) == min_r.
+                            const int32_t* lo = std::lower_bound(cjs, cjs + len, j - min_r);
+                            const int32_t* hi = std::upper_bound(cjs, cjs + len, j + min_r);
+                            for (const int32_t* p = lo; p < hi; ++p) {
+                                if (!min_r_flats.push(fls[p - cjs])) return false;
+                            }
+                        } else {
+                            // Exact dj == min_r: cj == j - min_r or cj == j + min_r.
+                            const int32_t targets[2] = {j - min_r, j + min_r};
+                            for (int ti = 0; ti < 2; ++ti) {
+                                const int32_t* p = std::lower_bound(cjs, cjs + len, targets[ti]);
+                                while (p < cjs + len && *p == targets[ti]) {
+                                    if (!min_r_flats.push(fls[p - cjs])) return false;
+                                    ++p;
+                                }
+                            }
+                        }
+                        return true;
+                    };
+
+                    // Expand outward from the clamped starting row so min_r shrinks rapidly.
+                    const int32_t ci0 = i < 0 ? 0 : (i >= gw ? gw - 1 : i);
+                    if (!check_row(ci0)) { cleanup(); return -1; }
+                    for (int32_t step = 1; ; ++step) {
+                        const int32_t r_lo = ci0 - step;
+                        const int32_t r_hi = ci0 + step;
+                        const bool has_lo = (r_lo >= 0) && (std::abs(r_lo - i) <= min_r);
+                        const bool has_hi = (r_hi < gw) && (std::abs(r_hi - i) <= min_r);
+                        if (!has_lo && !has_hi) break;
+                        if (has_lo && !check_row(r_lo)) { cleanup(); return -1; }
+                        if (has_hi && !check_row(r_hi)) { cleanup(); return -1; }
                     }
-                    std::sort(ring_k.data, ring_k.data + ring_k.len);
-                    for (int64_t m = 0; m < ring_k.len; ++m) eval_tri(ring_k.data[m]);
-                    idx = end;
+                } else {
+                    for (int64_t m = 0; m < n_c_occ; ++m) {
+                        const int32_t di = std::abs(c_ci[m] - i);
+                        const int32_t dj = std::abs(c_cj[m] - j);
+                        const int32_t r = di > dj ? di : dj;
+                        if (r >= r_floor && r <= min_r) {
+                            if (r < min_r) {
+                                min_r = r;
+                                min_r_flats.len = 0;
+                            }
+                            if (!min_r_flats.push(c_flat[m])) { cleanup(); return -1; }
+                        }
+                    }
                 }
+                if (min_r == INT32_MAX) break;
+                ring_k.len = 0;
+                ring_sorted = true;
+                ring_prev = -1;
+                for (int64_t m = 0; m < min_r_flats.len; ++m) {
+                    if (!collect_cell(min_r_flats.data[m])) { cleanup(); return -1; }
+                }
+                if (ring_k.len > 1 && !ring_sorted) {
+                    std::sort(ring_k.data, ring_k.data + ring_k.len);
+                }
+                for (int64_t m = 0; m < ring_k.len; ++m) eval_tri(ring_k.data[m]);
+                r_floor = min_r + 1;
             }
         }
 
         if (ambiguous_round) {
-            ring_k.destroy();
-            std::free(seen);
-            std::free(far_buf);
+            cleanup();
             return -2;
         }
         if (has_best) {
@@ -540,9 +841,7 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
         }
     }
 
-    ring_k.destroy();
-    std::free(seen);
-    std::free(far_buf);
+    cleanup();
     return 0;
 }
 

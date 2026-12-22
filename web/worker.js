@@ -81,6 +81,84 @@ const PACKED_BUNDLE_NAME_TO_DIR = new Map(
   [...PACKED_CACHE_DIRS, DAMAGE_HOST_DIR].map((dirRel) => [`${dirRel.replaceAll("/", "__")}.bin`, dirRel]),
 );
 
+const _UTF8_DECODER = new TextDecoder("utf-8");
+
+/**
+ * Unpack an uncompressed (ZIP_STORED, method 0) ZIP archive directly into Emscripten FS
+ * without copying file payloads through Python's `zipfile` module or writing a temp ZIP file.
+ * Returns true on success; returns false (so callers can fall back to Python `zipfile`) if
+ * any entry is compressed, uses ZIP64, or has an unexpected header layout.
+ */
+export function unpackStoredZipToFs(FS, zipBytes, targetDir) {
+  if (!(zipBytes instanceof Uint8Array) || zipBytes.byteLength < 22) return false;
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const len = zipBytes.byteLength;
+  // Locate End of Central Directory (0x06054b50) within trailing 65 KiB.
+  const minOff = Math.max(0, len - 65557);
+  let eocd = -1;
+  for (let i = len - 22; i >= minOff; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return false;
+  const entryCount = view.getUint16(eocd + 10, true);
+  const cdSize = view.getUint32(eocd + 12, true);
+  const cdOffset = view.getUint32(eocd + 16, true);
+  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) return false;
+  if (cdOffset + cdSize > len) return false;
+
+  const entries = [];
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let i = 0; i < entryCount; i++) {
+    if (pos + 46 > cdEnd || view.getUint32(pos, true) !== 0x02014b50) return false;
+    const method = view.getUint16(pos + 10, true);
+    if (method !== 0) return false; // Compressed entry: fall back to Python zipfile.
+    const compSize = view.getUint32(pos + 20, true);
+    const uncompSize = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localOff = view.getUint32(pos + 42, true);
+    if (compSize !== uncompSize || compSize === 0xffffffff || localOff === 0xffffffff) return false;
+    if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) return false;
+    const rawName = _UTF8_DECODER.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen));
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (!rawName || rawName.startsWith("/") || rawName.includes("\\") || rawName.split("/").includes("..")) {
+      return false;
+    }
+    if (localOff + 30 > len || view.getUint32(localOff, true) !== 0x04034b50) return false;
+    const lNameLen = view.getUint16(localOff + 26, true);
+    const lExtraLen = view.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const dataEnd = dataStart + uncompSize;
+    if (dataEnd > len) return false;
+    entries.push({ name: rawName, dataStart, dataEnd });
+  }
+
+  const base = targetDir.replace(/\/+$/, "");
+  const madeDirs = new Set([base]);
+  const ensureDir = (dir) => {
+    if (madeDirs.has(dir)) return;
+    FS.mkdirTree(dir);
+    madeDirs.add(dir);
+  };
+  ensureDir(base);
+  for (const { name, dataStart, dataEnd } of entries) {
+    if (name.endsWith("/")) {
+      ensureDir(`${base}/${name.slice(0, -1)}`);
+      continue;
+    }
+    const fullPath = `${base}/${name}`;
+    const slash = fullPath.lastIndexOf("/");
+    if (slash > base.length) ensureDir(fullPath.slice(0, slash));
+    FS.writeFile(fullPath, zipBytes.subarray(dataStart, dataEnd));
+  }
+  return true;
+}
+
 export function opfsBundleRelPath(dirRel) {
   return `${OPFS_BUNDLES_DIR}/${dirRel.replaceAll("/", "__")}.bin`;
 }
@@ -1039,15 +1117,16 @@ async function initPyodide(id, { manifest, baseUrl }) {
   const [zipRes, workerPyRes] = await Promise.all([zipPromise, workerPyPromise]);
   if (!zipRes.ok) throw zipRes.err;
   if (!workerPyRes.ok) throw workerPyRes.err;
-  FS.writeFile("/tmp/dsfforza.zip", zipRes.bytes);
   FS.writeFile("/repo/web/worker_py.py", workerPyRes.bytes);
 
   sendProgress(id, "unpack", "Unpacking converter bundle into /repo...");
+  const unpackedFast = unpackStoredZipToFs(FS, zipRes.bytes, "/repo");
+  if (!unpackedFast) {
+    FS.writeFile("/tmp/dsfforza.zip", zipRes.bytes);
+  }
   py.runPython(`
-import sys, types, zipfile
-with zipfile.ZipFile("/tmp/dsfforza.zip") as z:
-    z.extractall("/repo")
-for p in ("/repo/src", "/repo/web"):
+import sys, types
+${unpackedFast ? "" : 'import zipfile\nwith zipfile.ZipFile("/tmp/dsfforza.zip") as z:\n    z.extractall("/repo")\n'}for p in ("/repo/src", "/repo/web"):
     if p not in sys.path:
         sys.path.insert(0, p)
 # Single-threaded WASM has no native BLAS threadpool; register a pure-Python no-op stub before dsfforza imports.
@@ -1065,10 +1144,12 @@ if "threadpoolctl" not in sys.modules:
     _tpc.threadpool_info = list
     sys.modules["threadpoolctl"] = _tpc
 `);
-  try {
-    FS.unlink("/tmp/dsfforza.zip");
-  } catch {
-    // Ignore.
+  if (!unpackedFast) {
+    try {
+      FS.unlink("/tmp/dsfforza.zip");
+    } catch {
+      // Ignore.
+    }
   }
 
   // Optional C++17 WASM accelerator (`dsff_accel.so`).

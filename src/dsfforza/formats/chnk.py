@@ -29,6 +29,7 @@ dngvehicles.sp):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import struct
 import sys
 import weakref
@@ -42,7 +43,11 @@ MAGIC = b"CHNK"
 HEADER = struct.Struct("<4sIII")
 ENTRY = struct.Struct("<4sIBBBBI")
 FILL = b">"
+_FILL_BUF = FILL * 4096
 COPY_BLOCK = 1 << 20
+_HEADER_PACK_INTO = HEADER.pack_into
+_ENTRY_PACK_INTO = ENTRY.pack_into
+_TAG_BYTES: dict[str, bytes] = {}
 # Entries per CHNK the game's vanilla reader holds: root entries of an archive, children
 # of a DRSP (research/spool-limits.md). dsfcars.asi [archive] lifts it for the root.
 ENTRY_LIMIT = 1100
@@ -262,13 +267,86 @@ def parse_entry(stream: BinaryIO, orig: Entry, depth: int | None = None) -> Entr
 
 def leaf_bytes(stream: BinaryIO, entry: Entry) -> bytes:
     """A leaf entry's bytes: its edited ``payload`` if set, else read from ``stream``."""
-    if entry.payload is not None:
-        return entry.payload
+    pl = entry.payload
+    if pl is not None:
+        return pl
     slice_fn = getattr(stream, "read_slice", None)
     if slice_fn is not None:
         return slice_fn(entry.offset, entry.size)
     stream.seek(entry.offset)
     return stream.read(entry.size)
+
+
+class MappedStream:
+    """Read-only wrapper holding one mmap + memoryview for the lifetime of a `with` block so
+    repeated `read_chunk` / `parse_entry` / `leaf_bytes` calls on a large archive never recreate
+    OS mmaps or issue seek/read syscalls. Falls back transparently on Emscripten/non-files."""
+
+    __slots__ = ("_mm", "_mv", "_stream", "name")
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self.name = getattr(stream, "name", None)
+        mm = _mapped(stream)
+        self._mm = mm
+        self._mv = memoryview(mm) if mm is not None else None
+
+    def view_part(self, pos: int):
+        mv = self._mv
+        if mv is not None and 0 <= pos <= len(mv):
+            return mv, 0
+        return None
+
+    def read_slice(self, offset: int, size: int) -> bytes:
+        mv = self._mv
+        if mv is not None:
+            return bytes(mv[offset : offset + size])
+        self._stream.seek(offset)
+        return self._stream.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._stream.seek(offset, whence)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._stream.read(size)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    @property
+    def closed(self) -> bool:
+        return self._stream.closed
+
+    def close(self) -> None:
+        if self._mv is not None:
+            self._mv.release()
+            self._mv = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+
+    def __enter__(self) -> MappedStream:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+@contextlib.contextmanager
+def mapped_view(stream: BinaryIO):
+    """Yield a `MappedStream` (single mmap for the `with` block) unless `stream` already
+    exposes `view_part` (e.g. `MultiStream` / `MappedStream`)."""
+    if getattr(stream, "view_part", None) is not None:
+        yield stream
+        return
+    ms = MappedStream(stream)
+    try:
+        yield ms
+    finally:
+        ms.close()
 
 
 def read_root(stream: BinaryIO) -> Chunk:
@@ -328,6 +406,7 @@ _TAG_CACHE: dict[bytes, str] = {}
 _HEADER_UNPACK_FROM = HEADER.unpack_from
 _HEADER_SIZE = HEADER.size
 _ENTRY_ITER_UNPACK = ENTRY.iter_unpack
+_ENTRY_UNPACK_FROM = ENTRY.unpack_from
 _ENTRY_SIZE = ENTRY.size
 
 
@@ -470,16 +549,26 @@ def _read_chunk_mv(
         raise ValueError(f"no CHNK at {base + bias:#x}: {magic!r}")
     table_start = base + _HEADER_SIZE
     table_end = table_start + count * _ENTRY_SIZE
-    if table_end > len(mv):
+    mv_len = len(mv)
+    if table_end > mv_len:
         raise struct.error(f"unpack requires a buffer of {_ENTRY_SIZE} bytes")
     if depth == 0 and lazy_path is not None:
         entries = _read_chunk_mv_lazy(mv, base, table_start, table_end, bias, lazy_path, stream_ref)
         return Chunk(base + bias, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
-    entries = []
+    entries: list[Entry] = []
     append = entries.append
     tag_get = _TAG_CACHE.get
-    mv_len = len(mv)
-    for tag_b, offset, ver, name_len, align, reserved, size in _ENTRY_ITER_UNPACK(mv[table_start:table_end]):
+    entry_cls = Entry
+    hdr_size = _HEADER_SIZE
+    ent_size = _ENTRY_SIZE
+    entry_unpack = _ENTRY_UNPACK_FROM
+    recurse = depth != 0
+    next_depth = None if depth is None else depth - 1
+    idx = 0
+    pos = table_start
+    while pos < table_end:
+        tag_b, offset, ver, name_len, align, reserved, size = entry_unpack(mv, pos)
+        pos += ent_size
         start = base + offset
         if name_len:
             name_raw = bytes(mv[start + size : start + size + name_len])
@@ -491,20 +580,25 @@ def _read_chunk_mv(
         if tag is None:
             tag = tag_b.decode("latin-1")
             _TAG_CACHE[tag_b] = tag
-        append(Entry(tag, start + bias, size, ver, align, name, name_raw=name_raw, reserved=reserved))
-    if depth != 0:
-        next_depth = None if depth is None else depth - 1
-        for idx, entry in enumerate(entries):
-            if entry.size >= _HEADER_SIZE:
-                pos = entry.offset - bias
-                if pos + 4 <= mv_len and mv[pos] == 67 and mv[pos : pos + 4] == MAGIC:
-                    nested = _read_chunk_mv(mv, pos, next_depth, bias, lazy_path, stream_ref)
-                    entry.children = nested.entries
-                    entry.chunk_version = nested.version | (0x80000000 if nested.compressed else 0)
-            entry._raw_meta = entry._meta_snapshot(idx)
-    else:
-        for idx, entry in enumerate(entries):
-            entry._raw_meta = entry._meta_snapshot(idx)
+        abs_off = start + bias
+        if (
+            recurse
+            and size >= hdr_size
+            and start + 4 <= mv_len
+            and mv[start] == 67
+            and mv[start + 1] == 72
+            and mv[start + 2] == 78
+            and mv[start + 3] == 75
+        ):
+            nested = _read_chunk_mv(mv, start, next_depth, bias, lazy_path, stream_ref)
+            children = nested.entries
+            cver = nested.version | (0x80000000 if nested.compressed else 0)
+            raw_meta = (idx, tag, abs_off, size, ver, align, name, name_raw, reserved, cver, len(children))
+            append(entry_cls(tag, abs_off, size, ver, align, name, children, name_raw, reserved, cver, None, raw_meta))
+        else:
+            raw_meta = (idx, tag, abs_off, size, ver, align, name, name_raw, reserved, 3, -1)
+            append(entry_cls(tag, abs_off, size, ver, align, name, None, name_raw, reserved, 3, None, raw_meta))
+        idx += 1
     return Chunk(base + bias, total_size, version & 0x7FFFFFFF, bool(version & 0x80000000), entries)
 
 
@@ -572,26 +666,52 @@ def _read_chunk(
 
 
 def _layout_size(entries: list[Entry]) -> int:
-    """Fast total_size computation for a CHNK without building offset/size lists."""
-    position = _HEADER_SIZE + _ENTRY_SIZE * len(entries)
-    largest = 0
-    for entry in entries:
-        al = entry.align_log2
-        largest = max(largest, al)
-        mask = (1 << al) - 1
-        if mask:
-            position = (position + mask) & ~mask
-        ch = entry.children
-        if ch is not None:
-            size = _layout_size(ch)
-        else:
+    """Fast iterative total_size computation for a CHNK without building offset/size lists
+    or incurring Python recursion overhead across thousands of nested entries."""
+    hdr_sz = _HEADER_SIZE
+    ent_sz = _ENTRY_SIZE
+    # Explicit stack of [entries, index, position, largest] frames.
+    stack: list[list[Any]] = [[entries, 0, hdr_sz + ent_sz * len(entries), 0]]
+    while True:
+        frame = stack[-1]
+        cur_entries = frame[0]
+        i = frame[1]
+        n = len(cur_entries)
+        pos = frame[2]
+        largest = frame[3]
+        descended = False
+        while i < n:
+            entry = cur_entries[i]
+            al = entry.align_log2
+            largest = max(largest, al)
+            mask = (1 << al) - 1
+            if mask:
+                pos = (pos + mask) & ~mask
+            ch = entry.children
+            if ch is not None:
+                frame[1] = i
+                frame[2] = pos
+                frame[3] = largest
+                stack.append([ch, 0, hdr_sz + ent_sz * len(ch), 0])
+                descended = True
+                break
             pl = entry.payload
             size = len(pl) if pl is not None else entry.size
-        position = (position + ((size + 3) & ~3) + len(entry.name_raw) + mask) & ~mask
-    if largest:
-        lmask = (1 << largest) - 1
-        position = (position + lmask) & ~lmask
-    return position
+            pos = (pos + ((size + 3) & ~3) + len(entry.name_raw) + mask) & ~mask
+            i += 1
+        if descended:
+            continue
+        if largest:
+            lmask = (1 << largest) - 1
+            pos = (pos + lmask) & ~lmask
+        stack.pop()
+        if not stack:
+            return pos
+        parent = stack[-1]
+        p_entry = parent[0][parent[1]]
+        p_mask = (1 << p_entry.align_log2) - 1
+        parent[2] = (parent[2] + ((pos + 3) & ~3) + len(p_entry.name_raw) + p_mask) & ~p_mask
+        parent[1] += 1
 
 
 def entry_size(entry: Entry, memo: dict | None = None) -> int:
@@ -641,12 +761,27 @@ def layout(entries: list[Entry], memo: dict | None = None) -> tuple[int, list[in
 
 
 def _fill(out: BinaryIO, start: int, target: int) -> None:
-    if target < start:
+    n = target - start
+    if n == 0:
+        return
+    if n < 0:
         raise ValueError(f"layout overlap: at {start:#x}, next payload at {target:#x}")
-    out.write(FILL * (target - start))
+    if n <= 4096:
+        out.write(_FILL_BUF[:n])
+    else:
+        out.write(FILL * n)
 
 
 def _copy_raw(out: BinaryIO, source: BinaryIO, offset: int, size: int, tag: str) -> None:
+    if size == 0:
+        return
+    slice_fn = getattr(source, "read_slice", None)
+    if slice_fn is not None and size <= COPY_BLOCK:
+        block = slice_fn(offset, size)
+        if len(block) != size:
+            raise EOFError(f"{tag}: source ended early")
+        out.write(block)
+        return
     source.seek(offset)
     remaining = size
     while remaining:
@@ -657,10 +792,14 @@ def _copy_raw(out: BinaryIO, source: BinaryIO, offset: int, size: int, tag: str)
         remaining -= len(block)
 
 
-def _is_raw_copyable(entry: Entry, memo: dict) -> bool:
+def _is_raw_copyable(entry: Entry, memo: dict, raw_memo: dict[int, bool] | None = None) -> bool:
     """True when a container entry's serialized bytes in ``source`` are guaranteed identical to
     recursive write_chunk (unmodified metadata, same size, exact child order, and every
     descendant sits at its exact laid-out offset with no replacement payload or metadata change)."""
+    if raw_memo is not None:
+        hit = raw_memo.get(id(entry))
+        if hit is not None:
+            return hit
     if (
         entry.children is None
         or entry.payload is not None
@@ -668,9 +807,13 @@ def _is_raw_copyable(entry: Entry, memo: dict) -> bool:
         or entry._raw_meta is None
         or entry._raw_meta[1:] != entry._meta_snapshot()[1:]
     ):
+        if raw_memo is not None:
+            raw_memo[id(entry)] = False
         return False
     sub_total, sub_offsets, sub_sizes = layout(entry.children, memo)
     if sub_total != entry.size:
+        if raw_memo is not None:
+            raw_memo[id(entry)] = False
         return False
     base = entry.offset
     for idx, (c, rel_off, c_size) in enumerate(zip(entry.children, sub_offsets, sub_sizes, strict=True)):
@@ -681,14 +824,25 @@ def _is_raw_copyable(entry: Entry, memo: dict) -> bool:
             or c.offset != base + rel_off
             or c.size != c_size
         ):
+            if raw_memo is not None:
+                raw_memo[id(entry)] = False
             return False
-        if c.children is not None and not _is_raw_copyable(c, memo):
+        if c.children is not None and not _is_raw_copyable(c, memo, raw_memo):
+            if raw_memo is not None:
+                raw_memo[id(entry)] = False
             return False
+    if raw_memo is not None:
+        raw_memo[id(entry)] = True
     return True
 
 
 def write_chunk(
-    out: BinaryIO, source: BinaryIO | None, entries: list[Entry], version: int = 3, _memo: dict | None = None
+    out: BinaryIO,
+    source: BinaryIO | None,
+    entries: list[Entry],
+    version: int = 3,
+    _memo: dict | None = None,
+    _raw_memo: dict[int, bool] | None = None,
 ) -> int:
     """Write a CHNK holding ``entries`` at the current position of ``out``.
 
@@ -697,37 +851,48 @@ def write_chunk(
     """
     if _memo is None:
         _memo = {}
+    if _raw_memo is None:
+        _raw_memo = {}
     total, offsets, sizes = layout(entries, _memo)
-    out.write(HEADER.pack(MAGIC, total, len(entries), version))
+    n_entries = len(entries)
+    position = _HEADER_SIZE + _ENTRY_SIZE * n_entries
+    hdr = bytearray(position)
+    _HEADER_PACK_INTO(hdr, 0, MAGIC, total, n_entries, version)
+    tag_bytes = _TAG_BYTES
+    pack_entry = _ENTRY_PACK_INTO
+    pos = _HEADER_SIZE
+    ent_sz = _ENTRY_SIZE
     for entry, offset, size in zip(entries, offsets, sizes):
-        out.write(
-            ENTRY.pack(
-                entry.tag.encode("latin-1"),
-                offset,
-                entry.version,
-                len(entry.name_raw),
-                entry.align_log2,
-                entry.reserved,
-                size,
-            )
-        )
-    position = HEADER.size + ENTRY.size * len(entries)
+        tb = tag_bytes.get(entry.tag)
+        if tb is None:
+            tb = entry.tag.encode("latin-1")
+            tag_bytes[entry.tag] = tb
+        pack_entry(hdr, pos, tb, offset, entry.version, len(entry.name_raw), entry.align_log2, entry.reserved, size)
+        pos += ent_sz
+    out.write(hdr)
     for entry, offset, size in zip(entries, offsets, sizes):
-        _fill(out, position, offset)
-        if entry.children is not None:
-            if source is not None and entry.size == size and _is_raw_copyable(entry, _memo):
+        if offset != position:
+            _fill(out, position, offset)
+        ch = entry.children
+        if ch is not None:
+            if source is not None and entry.size == size and _is_raw_copyable(entry, _memo, _raw_memo):
                 _copy_raw(out, source, entry.offset, size, entry.tag)
             else:
-                write_chunk(out, source, entry.children, entry.chunk_version, _memo)
-        elif entry.payload is not None:
-            out.write(entry.payload)
+                write_chunk(out, source, ch, entry.chunk_version, _memo, _raw_memo)
         else:
-            if source is None:
-                raise ValueError(f"{entry.tag}: no payload and no source file")
-            _copy_raw(out, source, entry.offset, size, entry.tag)
-        out.write(entry.name_raw)
-        position = offset + size + len(entry.name_raw)
-    _fill(out, position, total)
+            pl = entry.payload
+            if pl is not None:
+                out.write(pl)
+            else:
+                if source is None:
+                    raise ValueError(f"{entry.tag}: no payload and no source file")
+                _copy_raw(out, source, entry.offset, size, entry.tag)
+        name_raw = entry.name_raw
+        if name_raw:
+            out.write(name_raw)
+        position = offset + size + len(name_raw)
+    if total != position:
+        _fill(out, position, total)
     return total
 
 

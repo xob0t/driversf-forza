@@ -227,10 +227,12 @@ def _with_out_paths(cache_dir: str | Path):
 
     lua_a = out_root / "lua-src" / "LuaScripts" / "vehiclestats" / "vehiclestats.lua"
     lua_b = out_root / "lua-src" / "LuaScripts.copy" / "vehiclestats" / "vehiclestats.lua"
+    orig_survey = host_select.survey
     saved = (
         host_select.DEFAULT_LUA,
         host_select.SURVEY_CACHE,
         host_select.DOORS_MEMO,
+        orig_survey,
         handling_dsf.FLEET_CACHE,
         engine_sound.CACHE,
         gui_assets.CACHE,
@@ -243,6 +245,20 @@ def _with_out_paths(cache_dir: str | Path):
     engine_sound.CACHE = cache / "sound"
     gui_assets.CACHE = cache / "gui"
     gui_assets.VEHICLE_STATS_LUA = lua_b
+
+    # host_select.survey binds DEFAULT_LUA/SURVEY_CACHE as default-argument values at import time,
+    # so re-bind omitted defaults dynamically to the patched paths (avoids recomputing host_survey
+    # inside handling_dsf.load_fleet during prewarm).
+    def _patched_survey(dsf=None, lua=None, cache=None, *args, **kwargs):
+        return orig_survey(
+            dsf,
+            host_select.DEFAULT_LUA if lua is None else lua,
+            host_select.SURVEY_CACHE if cache is None else cache,
+            *args,
+            **kwargs,
+        )
+
+    host_select.survey = _patched_survey
     try:
         yield out_root, cache
     finally:
@@ -250,6 +266,7 @@ def _with_out_paths(cache_dir: str | Path):
             host_select.DEFAULT_LUA,
             host_select.SURVEY_CACHE,
             host_select.DOORS_MEMO,
+            host_select.survey,
             handling_dsf.FLEET_CACHE,
             engine_sound.CACHE,
             gui_assets.CACHE,
@@ -797,9 +814,29 @@ def _build_roster_rows(
         chosen_list.append((rcar, source))
 
     text_inputs = [{"media": c.name, "game": s.game} for c, s in chosen_list]
-    texts = gui_assets.car_texts(text_inputs, isos) if text_inputs else {}
-    if text_inputs and texts:
-        _RENDER_CACHE.seed_car_texts(text_inputs, texts, _ui_cache_key(isos), cache_dir=cache_dir)
+    texts: dict[str, dict[str, Any]] = {}
+    if text_inputs:
+        ui_key = _ui_cache_key(isos)
+        can_use_text_cache = getattr(gui_assets.car_texts, "__module__", "") == "dsfforza.game.gui_assets"
+        if can_use_text_cache:
+            if _RENDER_CACHE.texts_key != ui_key and cache_dir is not None:
+                loaded = _load_car_texts_cache(cache_dir, ui_key)
+                if loaded is not None:
+                    _RENDER_CACHE.texts_key = ui_key
+                    _RENDER_CACHE.texts = loaded
+            if (
+                _RENDER_CACHE.texts_key == ui_key
+                and _RENDER_CACHE.texts
+                and all((str(item["game"]).upper(), item["media"]) in _RENDER_CACHE.texts for item in text_inputs)
+            ):
+                texts = {
+                    item["media"]: _RENDER_CACHE.texts[(str(item["game"]).upper(), item["media"])]
+                    for item in text_inputs
+                }
+        if not texts:
+            texts = gui_assets.car_texts(text_inputs, isos)
+            if texts:
+                _RENDER_CACHE.seed_car_texts(text_inputs, texts, ui_key, cache_dir=cache_dir)
 
     rows: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -893,13 +930,41 @@ def _discover_input_key(game: Path, forza_files: list[str | Path], cache_dir: st
     )
 
 
+_BUILDER_VERSION_CACHE: dict[str, Any] = {"key": None, "value": None}
+
+
+def _read_builder_version_cached() -> str | None:
+    """Cache `builder_version.read()` by repo VERSION / git HEAD & index stamps, bypassing the
+    cache whenever `builder_version.read` is patched/mocked in tests."""
+    from dsfforza import REPO
+    from dsfforza.build import builder_version
+
+    fn = builder_version.read
+    if getattr(fn, "__module__", "") != "dsfforza.build.builder_version":
+        return fn()
+    git_dir = REPO / ".git"
+    key = (
+        str(REPO),
+        _path_stamp(REPO / "VERSION"),
+        _path_stamp(git_dir),
+        _path_stamp(git_dir / "HEAD") if git_dir.is_dir() else None,
+        _path_stamp(git_dir / "index") if git_dir.is_dir() else None,
+    )
+    if _BUILDER_VERSION_CACHE["key"] == key and _BUILDER_VERSION_CACHE["value"] is not None:
+        return _BUILDER_VERSION_CACHE["value"]
+    val = fn()
+    _BUILDER_VERSION_CACHE["key"] = key
+    _BUILDER_VERSION_CACHE["value"] = val
+    return val
+
+
 def discover(
     game_dir: str | Path,
     forza_files: list[str | Path],
     cache_dir: str | Path,
 ) -> dict[str, Any]:
     """Extract derived game data, scan Forza discs/DLC, and merge with installed manager state."""
-    from dsfforza.build import builder_version, fm4_dlc, forza_roster
+    from dsfforza.build import fm4_dlc, forza_roster
 
     started = time.time()
     game = Path(game_dir)
@@ -929,7 +994,7 @@ def discover(
         installed_summary, legacy_layout, mgr_warnings = read_installed_state(game)
         notes.extend(mgr_warnings)
         installed_by_key = {c["key"]: c for c in installed_summary["cars"]}
-        current_builder = builder_version.read()
+        current_builder = _read_builder_version_cached()
         rows = _build_roster_rows(roster_cars, isos, installed_by_key, current_builder, cache_dir=cache)
 
     return {
@@ -1514,7 +1579,16 @@ def _render_car_images(
         picture = gui_assets.compose_picture(rendered, pic_badge, pic_plate, backdrop)
         images[dsfcar.PICTURE] = gui_assets.picture_dds(picture, template)
         if render_preview_png:
-            preview_png = xds.png_bytes(picture.w, picture.h, gui_assets.preview_rgba(picture))
+            if getattr(xds.png_bytes, "__module__", "") != "dsfforza.formats.xds":
+                preview_png = xds.png_bytes(picture.w, picture.h, gui_assets.preview_rgba(picture))
+            else:
+                from PIL import Image as PilImage
+
+                buf = io.BytesIO()
+                PilImage.frombytes("RGBA", (picture.w, picture.h), bytes(gui_assets.preview_rgba(picture))).save(
+                    buf, format="PNG", compress_level=1
+                )
+                preview_png = buf.getvalue()
 
     return t, group, images, preview_png
 

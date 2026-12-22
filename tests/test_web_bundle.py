@@ -3448,6 +3448,57 @@ clearSha256Cache();
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
+    def test_worker_unpack_stored_zip_to_fs(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        import io as _io
+        import zipfile as _zipfile
+
+        # 1. Valid ZIP_STORED archive with nested dirs & empty dir.
+        buf_stored = _io.BytesIO()
+        with _zipfile.ZipFile(buf_stored, "w", _zipfile.ZIP_STORED) as z:
+            z.writestr("src/dsfforza/__init__.py", b"VERSION = '1'\n")
+            z.writestr("src/dsfforza/nested/mod.py", bytes(range(256)))
+            z.writestr("empty_dir/", b"")
+        # 2. Compressed ZIP_DEFLATED archive (must return false -> Python fallback).
+        buf_deflated = _io.BytesIO()
+        with _zipfile.ZipFile(buf_deflated, "w", _zipfile.ZIP_DEFLATED) as z:
+            z.writestr("src/a.py", b"hello" * 100)
+        # 3. Path-traversal entry (must return false).
+        buf_bad = _io.BytesIO()
+        with _zipfile.ZipFile(buf_bad, "w", _zipfile.ZIP_STORED) as z:
+            z.writestr("../escape.py", b"nope")
+
+        worker_url = (REPO / "web" / "worker.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+globalThis.self = {{ postMessage() {{}} }};
+import {{ unpackStoredZipToFs }} from {json.dumps(worker_url)};
+
+const dirs = new Set();
+const files = new Map();
+const fakeFS = {{
+  mkdirTree(d) {{ dirs.add(d); }},
+  writeFile(p, bytes) {{ files.set(p, Buffer.from(bytes)); }},
+}};
+
+const stored = new Uint8Array(Buffer.from({json.dumps(buf_stored.getvalue().hex())}, "hex"));
+assert.equal(unpackStoredZipToFs(fakeFS, stored, "/repo"), true);
+assert.equal(files.get("/repo/src/dsfforza/__init__.py").toString("utf8"), "VERSION = '1'\\n");
+assert.equal(files.get("/repo/src/dsfforza/nested/mod.py").length, 256);
+assert.equal(files.get("/repo/src/dsfforza/nested/mod.py")[255], 255);
+assert.ok(dirs.has("/repo/empty_dir"));
+
+const deflated = new Uint8Array(Buffer.from({json.dumps(buf_deflated.getvalue().hex())}, "hex"));
+assert.equal(unpackStoredZipToFs(fakeFS, deflated, "/repo2"), false);
+
+const bad = new Uint8Array(Buffer.from({json.dumps(buf_bad.getvalue().hex())}, "hex"));
+assert.equal(unpackStoredZipToFs(fakeFS, bad, "/repo3"), false);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

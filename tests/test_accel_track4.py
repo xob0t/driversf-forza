@@ -378,6 +378,125 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
             finally:
                 ms.close()
 
+    def test_glass_pane_past_and_lift_batch_parity(self) -> None:
+        if os.environ.get("DSFFORZA_NO_ACCEL") == "1" or _accel.load() is None:
+            self.skipTest("dsff_accel native library not active")
+        rng = np.random.default_rng(1337)
+        a_axis = (1.0, 0.0, 0.0)
+        b_axis = (0.0, 0.9701425001453319, 0.24253562503633297)
+        outward = (0.0, -0.24253562503633297, 0.9701425001453319)
+        pts_3d = [
+            ((0.0, 0.0, 0.0), (0.35, 0.0, 0.01), (0.35, 0.28, 0.06)),
+            ((0.0, 0.0, 0.0), (0.35, 0.28, 0.06), (0.0, 0.28, 0.05)),
+            ((0.1, 0.05, 0.02), (0.28, 0.05, 0.03), (0.2, 0.24, 0.06)),
+            ((0.55, 0.35, 0.09), (0.85, 0.35, 0.11), (0.7, 0.62, 0.16)),
+        ]
+        items = [(p, (outward,) * 3, (0.5,) * 3, b"") for p in pts_3d]
+        pane = glass._Pane(items, a_axis, b_axis, outward)
+        # Cover interior, near-ring (<= 2 cells), and far-ring (> 3 cells) queries.
+        qpts = [(float(x), float(y)) for x, y in rng.uniform(-0.4, 1.1, size=(120, 2))]
+        qpts.extend([(0.15, 0.12), (0.7, 0.45), (-0.5, -0.5), (1.3, 1.2)])
+
+        fast_past = pane.past_many(qpts)
+        ref_past = [pane._past_uncached(p) for p in qpts]
+        for fp, rp in zip(fast_past, ref_past, strict=True):
+            self.assertAlmostEqual(fp, rp, places=12)
+
+        fast_lift = pane.lift_many(qpts)
+        ref_lift = [pane._lift_uncached(p) for p in qpts]
+        for fl, rl in zip(fast_lift, ref_lift, strict=True):
+            if rl is None:
+                self.assertIsNone(fl)
+            else:
+                self.assertIsNotNone(fl)
+                assert fl is not None
+                for a, b in zip(fl[0], rl[0], strict=True):
+                    self.assertAlmostEqual(a, b, places=12)
+                for a, b in zip(fl[1], rl[1], strict=True):
+                    self.assertAlmostEqual(a, b, places=12)
+
+    def test_gui_untile32_matches_python_fallback(self) -> None:
+        if os.environ.get("DSFFORZA_NO_ACCEL") == "1" or _accel.load() is None:
+            self.skipTest("dsff_accel native library not active")
+        from dsfforza.formats import xds
+
+        rng = np.random.default_rng(4242)
+        for w, h in ((64, 64), (128, 64), (256, 128)):
+            body = rng.integers(0, 256, size=w * h * 4, dtype=np.uint8).tobytes()
+            raw = bytes(xds.HEADER_SIZE) + body
+            with mock.patch.object(xds, "parse_header", return_value=(6, w, h)):
+                fast = gui_assets.untile32(raw)
+                with mock.patch.object(_accel, "xds_untile", return_value=None):
+                    ref = gui_assets.untile32(raw)
+            self.assertEqual((fast[0], fast[1]), (w, h))
+            self.assertEqual(bytes(fast[2]), bytes(ref[2]))
+
+    def test_car_render_shade_bucketed_matches_unbucketed(self) -> None:
+        rng = np.random.default_rng(5150)
+        n = 400
+        mats = rng.integers(0, 5, size=n, dtype=np.int32)
+        nrm = rng.normal(size=(n, 3)).astype(np.float32)
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+        uv = rng.random((n, 2), dtype=np.float32)
+        ao = rng.random(n, dtype=np.float32)
+        ray = rng.normal(size=(n, 3)).astype(np.float32)
+        ray /= np.maximum(np.linalg.norm(ray, axis=1, keepdims=True), 1e-6)
+        light = np.array([0.4, 0.8, 0.4472136], dtype=np.float32)
+        tex = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
+        materials = [
+            car_render.Material(
+                "paint", tex, np.array([0.8, 0.1, 0.1], np.float32), paint=car_render.Paint.flat((200, 30, 30))
+            ),
+            car_render.Material("trim", tex, np.ones(3, np.float32), packed=True),
+            car_render.Material("chrome", tex, np.ones(3, np.float32), packed=True),
+            car_render.Material("tyre", None, np.array([0.1, 0.1, 0.1], np.float32)),
+            car_render.Material("textured", tex, np.ones(3, np.float32)),
+        ]
+        scene = car_render.Scene(
+            np.zeros((1, 3, 3), np.float32),
+            np.zeros((1, 3, 3), np.float32),
+            np.zeros((1, 3, 2), np.float32),
+            np.zeros((1, 3), np.float32),
+            np.zeros(1, np.int32),
+            materials,
+        )
+        view = car_render._View(None, car_render.Camera(35.0, 12.0, 1.3), 64, 64, box=(np.zeros(3), np.ones(3)))
+        out_fast, fres_fast = car_render._shade(scene, view, light, nrm, uv, ao, ray, mats, car_render.GARAGE_STUDIO)
+        # Compare pixel-by-pixel against single-material slices.
+        for m in range(5):
+            sel = np.flatnonzero(mats == m)
+            o_ref, f_ref = car_render._shade(
+                scene, view, light, nrm[sel], uv[sel], ao[sel], ray[sel], mats[sel], car_render.GARAGE_STUDIO
+            )
+            np.testing.assert_array_equal(out_fast[sel], o_ref)
+            np.testing.assert_array_equal(fres_fast[sel], f_ref)
+
+    def test_chnk_mapped_view_and_layout_size_roundtrip(self) -> None:
+        leaf_a = chnk.Entry("AAAA", 0, 10, 1, 2, "alpha", payload=b"0123456789", name_raw=b"alpha\0")
+        leaf_b = chnk.Entry("BBBB", 0, 5, 2, 4, None, payload=b"hello")
+        sub = chnk.Entry("SUBC", 0, 0, 0, 4, None, children=[leaf_a, leaf_b])
+        leaf_c = chnk.Entry("CCCC", 0, 17, 0, 3, None, payload=bytes(range(17)))
+        root_entries = [sub, leaf_c]
+        raw = self._chnk_bytes(root_entries)
+        self.assertEqual(chnk._layout_size(root_entries), chnk.layout(root_entries)[0])
+        self.assertEqual(len(raw), chnk._layout_size(root_entries))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sample.chnk"
+            p.write_bytes(raw)
+            with p.open("rb") as f, chnk.mapped_view(f) as mf:
+                parsed = chnk.read_chunk(mf, 0)
+                buf = io.BytesIO()
+                chnk.write_chunk(buf, mf, parsed.entries)
+                self.assertEqual(buf.getvalue(), raw)
+                # Mutate one nested leaf and ensure _raw_memo re-serializes cleanly.
+                parsed.entries[0].children[1].payload = b"WORLD!"
+                buf2 = io.BytesIO()
+                chnk.write_chunk(buf2, mf, parsed.entries)
+                reparsed = chnk.read_chunk(io.BytesIO(buf2.getvalue()), 0)
+                self.assertEqual(
+                    chnk.leaf_bytes(io.BytesIO(buf2.getvalue()), reparsed.entries[0].children[1]), b"WORLD!"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

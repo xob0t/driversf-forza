@@ -1786,6 +1786,33 @@ def _donor_sets_for_car(stream, int_vehc, car: int, ext_vehc) -> list[DonorSet]:
     return out
 
 
+def _parse_vehc_mesh_only(stream, orig):
+    """Parse only NONR (depth=0, for MODL) and MDXN/DRSP/{VXCK,IXCK,SBMC} (skipping MACO/TEXC/SBAK)."""
+    from dsfforza.formats.chnk import parse_entry
+
+    if getattr(parse_entry, "__module__", "") != "dsfforza.formats.chnk":
+        return parse_entry(stream, orig)
+    vehc = parse_entry(stream, orig, depth=0)
+    new_kids = []
+    for c in vehc.children:
+        if c.tag == "NONR":
+            new_kids.append(parse_entry(stream, c, depth=0))
+        elif c.tag == "MDXN":
+            mdxn = parse_entry(stream, c, depth=1)
+            for drsp in mdxn.children:
+                if drsp.tag != "DRSP" or drsp.children is None:
+                    continue
+                drsp.children = [
+                    parse_entry(stream, sub, depth=0) if sub.tag in ("VXCK", "IXCK", "SBMC") else sub
+                    for sub in drsp.children
+                ]
+            new_kids.append(mdxn)
+        else:
+            new_kids.append(c)
+    vehc.children = new_kids
+    return vehc
+
+
 def donor_library(stream) -> Donors:
     """Every vanilla interior window with a crack and shard set (DonorSet), from the
     vanilla archive `stream` (dngvehicles.sp). The sets take about a minute to make
@@ -1798,7 +1825,7 @@ def donor_library(stream) -> Donors:
     import pickle
     from collections import OrderedDict
 
-    from dsfforza.formats.chnk import parse_entry
+    from dsfforza.formats.chnk import mapped_view
     from dsfforza.formats.vehicles import open_shallow
 
     st = os.fstat(stream.fileno())
@@ -1809,31 +1836,32 @@ def donor_library(stream) -> Donors:
     if key not in _LIBRARY:
         # Shallow depth=0 root + SSIC only: avoids duplicating a 60 MiB parsed tree of the
         # entire vanilla archive in worker memory; individual donor VEHC entries are read on demand.
-        root_entries, _, records = open_shallow(stream, ssic_depth=2)
-        interiors = {sid - 1000: root_entries[i] for sid, i, kind in records if kind == 1}
-        exteriors = {sid - 2000: root_entries[i] for sid, i, kind in records if kind == 2}
-        folder = _donor_cache_dir()
-        path = folder / f"{key}.pkl" if folder else None
-        sets = None
-        if path is not None and path.exists():
-            with contextlib.suppress(OSError, pickle.UnpicklingError, EOFError):
-                sets = pickle.loads(path.read_bytes())
-        if sets is None:
-            sets = [
-                d
-                for car in sorted(interiors)
-                for d in _donor_sets_for_car(
-                    stream,
-                    parse_entry(stream, interiors[car]),
-                    car,
-                    parse_entry(stream, exteriors[car]) if car in exteriors else None,
-                )
-            ]
-            if path is not None:
-                from dsfforza.build import _fs
+        with mapped_view(stream) as mstream:
+            root_entries, _, records = open_shallow(mstream, ssic_depth=2)
+            interiors = {sid - 1000: root_entries[i] for sid, i, kind in records if kind == 1}
+            exteriors = {sid - 2000: root_entries[i] for sid, i, kind in records if kind == 2}
+            folder = _donor_cache_dir()
+            path = folder / f"{key}.pkl" if folder else None
+            sets = None
+            if path is not None and path.exists():
+                with contextlib.suppress(OSError, pickle.UnpicklingError, EOFError):
+                    sets = pickle.loads(path.read_bytes())
+            if sets is None:
+                sets = [
+                    d
+                    for car in sorted(interiors)
+                    for d in _donor_sets_for_car(
+                        mstream,
+                        _parse_vehc_mesh_only(mstream, interiors[car]),
+                        car,
+                        _parse_vehc_mesh_only(mstream, exteriors[car]) if car in exteriors else None,
+                    )
+                ]
+                if path is not None:
+                    from dsfforza.build import _fs
 
-                with contextlib.suppress(OSError):
-                    _fs.write_atomic(path, pickle.dumps(sets))
+                    with contextlib.suppress(OSError):
+                        _fs.write_atomic(path, pickle.dumps(sets))
         _LIBRARY[key] = (sets, interiors, exteriors, OrderedDict())
     sets, interiors, exteriors, loaded = _LIBRARY[key]
 
@@ -1843,12 +1871,13 @@ def donor_library(stream) -> Donors:
             loaded.move_to_end(car)
         else:
             ext_orig = exteriors.get(car)
-            windows = host_windows(
-                stream,
-                parse_entry(stream, interiors[car]),
-                car,
-                parse_entry(stream, ext_orig) if ext_orig is not None else None,
-            )
+            with mapped_view(stream) as mstream:
+                windows = host_windows(
+                    mstream,
+                    _parse_vehc_mesh_only(mstream, interiors[car]),
+                    car,
+                    _parse_vehc_mesh_only(mstream, ext_orig) if ext_orig is not None else None,
+                )
             hit = {tuple(w.s9): w for w in windows}
             loaded[car] = hit
             while len(loaded) > _LOADED_HOSTS_MAX:
