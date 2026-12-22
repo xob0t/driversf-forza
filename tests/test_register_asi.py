@@ -99,9 +99,10 @@ def run(
     lua.execute(stats_extra)
     lua.execute("""
     calls = {}
+    owned = {}
     ProfileSettings = {
       SetVehicleUnlocked = function(id) table.insert(calls, id) end,
-      SetVehicleOwned = function(id) end,
+      SetVehicleOwned = function(id) table.insert(owned, id) end,
       GetVehicleUnlocked = function(id) return py_unlocked(id) end,
       GetVehicleOwned = function(id) return false end }
     InterestingVehicleManager = { SetInterestingVehicleRegions = function(r) end,
@@ -255,6 +256,41 @@ def run_packages(*, asi: bool, packages: set[int] | None, ported_lua: str | None
     registered = {i for i in (*PACKAGE_IDS, 5) if stats[i] is not None}
     traffic = set(g.added.keys())
     return registered, traffic, out, lua
+
+
+def test_full_garage_with_extended_plugin():
+    # 150 vanilla SSLP IDs and two reserved rewards leave 2048 package
+    # slots in 1..2200. Use free low IDs from the offline vehicleStats.
+    vanilla, _ = run(False, cars="return { cars = {} }")
+    ids = set(range(304, 2201)) - {622, 623}
+    free = [i for i in range(1, 304) if vanilla.globals().vehicleStats[i] is None]
+    ids.update(free[: 2048 - len(ids)])
+    assert len(ids) == 2048
+    files = {
+        f"dsfcars{BS}ported.lua": None,
+        f"dsfcars{BS}config.lua": "return { register = { writeProfile = true, interesting = false } }",
+        f"dsfcars{BS}packages.lua": "return { cars = {"
+        + "".join(f'[{i}]={{host=266,media="P{i}",make="Make",model="P{i}",year="2010"}},' for i in ids)
+        + "} }",
+        f"dsfcars{BS}packages_hud.lua": "return {"
+        + "".join(f'[{i}]={{Picture1="image_{i}",ManufacturerName="ID:900001"}},' for i in ids)
+        + "}",
+    }
+    lua, _ = run(True, files=files, packages=ids, max_id=2200, per_group=2201)
+    g = lua.globals()
+    assert all(g.vehicleStats[i].Selectable and g.vehicleStats[i].Picture1 == f"image_{i}" for i in ids)
+    assert all(g.vehicleStats[i].ManufacturerName == "ID:900001" for i in ids)
+    assert sorted(g.calls.values()) == sorted(ids)
+    assert sorted(g.owned.values()) == sorted(ids)
+    assert g.dsfcarsRegister.saveMaxId == 2200
+
+
+def test_old_plugin_guards_high_profile_flags():
+    lua, _ = run(True, cars="return { cars = { [1000] = {host=266, media='X'} } }")
+    lua.execute("ProfileSettings.SetVehicleOwned(1000) ProfileSettings.SetVehicleUnlocked(1000)")
+    g = lua.globals()
+    assert not g.vehicleStats[1000].Selectable
+    assert not list(g.calls.values()) and not list(g.owned.values())
 
 
 def test_package_cars_need_the_plugins_packages():

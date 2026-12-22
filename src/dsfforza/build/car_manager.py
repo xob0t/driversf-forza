@@ -27,8 +27,9 @@ remove (the ID stays reserved, so a new car doesn't inherit the old one's save f
 which the game and dsfcars.asi keep per model ID). A new key takes the lowest ID the
 installed vehicle archive's SSLP doesn't use (its own cars, a merged install's or another
 mod's), that isn't RESERVED (other mods' vehicleStats entries) and that no key holds, in
-port_batch's "asi" order (1..303, then 304 up; base IDs stay below 1000: the LOD requests
-add 1000 and 2000). `seed` records a merged install's cars (its ported.lua, from a release
+port_batch's "asi" order (1..303, then 304 up). Installed IDs above 999 require the
+plugin's extended LOD spacing. Package files keep their original builder IDs.
+`seed` records a merged install's cars (its ported.lua, from a release
 before packages) with their IDs, once, before install.ps1 removes that install: the same
 cars then come back as packages on the IDs their save flags are for.
 """
@@ -66,7 +67,10 @@ ARCHIVE_UID_CACHE_MAX = 8  # LRU entries kept in the on-disk archive UID cache
 _ARCHIVE_UIDS_CACHE: dict[tuple[str, int, int], frozenset[bytes]] = {}
 _ARCHIVE_SOUND_IDS_CACHE: dict[tuple[str, int, int, str, int, int], frozenset[int]] = {}
 _ARCHIVE_IDS_CACHE: dict[tuple[str, int, int], frozenset[int]] = {}
-MAX_BASE_ID = dsfcar.MAX_BASE_ID
+# Installed IDs are remapped by the ASI. The on-disk car.sp still uses
+# dsfcar.MAX_BASE_ID and vanilla LOD offsets. See mod_garage.cpp kExtMax.
+MAX_INSTALLED_ID = 2200
+ROSTER_CAPABILITY = "archive.roster_2k"
 PLUGIN = Path("plugins") / "dsfcars.asi"
 # The plugin's capability marker (tools/asi/src/patch.h DSF_CAPABILITIES_MARKER): then
 # space-separated names up to a NUL. A plugin from before it has none.
@@ -165,7 +169,14 @@ def id_order() -> list[int]:
     """The order free IDs are taken in: port_batch's "asi" policy (1..303, then 304 up)."""
     from dsfforza.build.port_batch import ASI_LOW_IDS
 
-    return list(ASI_LOW_IDS) + [i for i in range(304, MAX_BASE_ID + 1) if i not in ASI_LOW_IDS]
+    return [*ASI_LOW_IDS, *range(dsfcar.VANILLA_IDS, MAX_INSTALLED_ID + 1)]
+
+
+def id_requirements(model_id: int) -> list[str]:
+    """Runtime requirements of an assignment, independent of the package's own ID."""
+    if type(model_id) is not int or not 1 <= model_id <= MAX_INSTALLED_ID:
+        raise SystemExit(f"invalid installed model ID {model_id}, expected 1..{MAX_INSTALLED_ID}")
+    return [ROSTER_CAPABILITY] if model_id > dsfcar.MAX_BASE_ID else []
 
 
 def archive_ids(archive: Path) -> set[int]:
@@ -826,14 +837,20 @@ class Manager:
         return archive_ids(self.archive) | reserved_ids() | set(self.state["ids"].values())
 
     def allocate(self, key: str) -> int:
-        if key in self.state["ids"]:
-            return self.state["ids"][key]
-        taken = self.taken()
-        for i in id_order():
-            if i not in taken:
-                self.state["ids"][key] = i
-                return i
-        raise SystemExit(f"no free model ID below {MAX_BASE_ID + 1} for {key}")
+        ids = self.state["ids"]
+        if key in ids:
+            model_id = ids[key]
+        else:
+            taken = self.taken()
+            model_id = next((i for i in id_order() if i not in taken), None)
+            if model_id is None:
+                raise SystemExit(f"no free model ID below {MAX_INSTALLED_ID + 1} for {key}")
+        # Reservations from seed, previous installs and reassignment all
+        # pass through here. On refusal keep the original map unchanged.
+        if requirements := id_requirements(model_id):
+            self.require_plugin(requirements, key)
+        ids[key] = model_id
+        return model_id
 
     def sp_path(self, key: str) -> Path:
         """The installed form, in the car's folder under the package's name for it."""
@@ -1572,8 +1589,8 @@ class Manager:
 
     def requires(self, key: str) -> list[str]:
         """What an installed car's package asks of the plugin (its manifest's `requires`)."""
-        self._car(key)
-        return list((self.manifest(key) or {}).get("requires") or [])
+        car = self._car(key)
+        return [*((self.manifest(key) or {}).get("requires") or []), *id_requirements(car["id"])]
 
     def set_enabled(self, key: str, *, enabled: bool) -> None:
         if enabled:
@@ -1833,7 +1850,15 @@ class Manager:
                 if parts and parts[0].isdigit() and len(parts) == 2:
                     listed[int(parts[0])] = parts[1].strip()
         sp_hashes: dict[str, str] = {}
+        caps = plugin_capabilities(self.game / PLUGIN) or set()
         for key, car in self.state["cars"].items():
+            try:
+                missing = set(id_requirements(car["id"])) - caps
+            except SystemExit as exc:
+                out.append(f"{key}: {exc}")
+            else:
+                if car["enabled"] and missing:
+                    out.append(f"{key}: ID {car['id']} requires {ROSTER_CAPABILITY}")
             sp = self.sp_path(key)
             if not sp.exists():
                 out.append(f"{key}: {sp} is missing")

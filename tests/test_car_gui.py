@@ -120,6 +120,21 @@ class PlanTest(unittest.TestCase):
         manifest = {"names": {"maker_group": make, "model": model, "family": None}, "source": {"media": media}}
         return {"id": i, "key": f"forza.fh1.{media}", "manifest": manifest, "folder": folder}
 
+    def test_extended_garage_hud(self):
+        # Share image fixtures. Distinct media and model strings must still
+        # get their own garage entries, picture lookups and glyph codes.
+        folder = self.car(1, "fixture", "MAKE", "MODEL")["folder"]
+        cars = []
+        for i in range(153, 2201):
+            names = {"maker_group": f"Maker{i % 64}", "model": f"Model{i}"}
+            cars.append({"id": i, "key": f"forza.fh4.car_{i}", "folder": folder, "manifest": {"names": names}})
+        hud, glyphs, _, pictures = car_gui._plan_entries(cars, self.strings, {300}, set(self.strings), emblem=set())
+        self.assertEqual(len(hud), 2048)
+        self.assertEqual(len(pictures), 2048)
+        self.assertEqual(len(glyphs), 2048 + 64)
+        self.assertEqual(hud[2200]["Picture1"], "dsfforza_car_2200")
+        self.assertEqual(len({e["ModelGlyph"] for e in hud.values()}), 2048)
+
     def test_plan(self):
         cars = [
             self.car(3, "NIS_370Z_10", "NISSAN", "370Z"),
