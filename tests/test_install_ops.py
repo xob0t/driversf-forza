@@ -122,6 +122,23 @@ class InstallOpsTest(unittest.TestCase):
         state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
         return {k[len("forza.fh1.") :]: c["id"] for k, c in state["cars"].items()}
 
+    def test_extended_ids_checked_before_replacement(self):
+        state = self.game / car_manager.CARS_DIR / car_manager.STATE
+        state.parent.mkdir(parents=True)
+        high = {"forza.fh1.CAR_A_10": 2200}
+        full = {f"old.{i}": i for i in car_manager.id_order()}
+        for ids, message in [
+            (high, "archive.roster_2k"),
+            ({k: v for k, v in full.items() if v <= dsfcar.MAX_BASE_ID}, "archive.roster_2k"),
+            (full, "No free model ID"),
+        ]:
+            with self.subTest(message=message, count=len(ids)):
+                state.write_text(json.dumps({"format": 1, "cars": {}, "ids": ids}), encoding="utf-8")
+                before = _tree(self.game)
+                with self.assertRaisesRegex(install_ops.InstallError, message):
+                    install_ops.install_build(self._opts(force=True), log=lambda _: None)
+                self.assertEqual(_tree(self.game), before)
+
     def test_install_status_and_uninstall_with_foreign_bootstrap_and_hook(self):
         foreign_bootstrap = self.game / LUA / "bootstrap.lua"
         foreign_bootstrap.parent.mkdir(parents=True, exist_ok=True)
