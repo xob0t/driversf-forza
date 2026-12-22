@@ -14,6 +14,10 @@ From a prepared source checkout, pass the Steam root containing `media`
 and a full readable SQLite export. The pinned reader above must be present.
 The installer accepts a single car, repeated `--car` arguments, a `--list`
 file or the discovered player roster when neither selection is given.
+For selections containing FH4 cars the installer checks the pinned reader,
+the two English string tables and the vertical FH4 logo in Anthem.zip
+before it scans stock scenes. Either the high-resolution or standard UI
+archive can supply the emblem.
 
 ```powershell
 $root = $env:FH4_GAME_DIR
@@ -37,6 +41,14 @@ builder uses the same lossless DSFZ compression option for both sources.
 Diagnostics and stock specifications stay under the build's `fh4` directory.
 The two-car test in `out/fh4-next/joined` built the FH4 RX-7 and FH1 Miata.
 `out/fh4-next/solo` used only the FH4 RX-7. Neither wrote to the game.
+
+In `out/fh4-next/mixed-review` the display counts both converted cars at
+the end of the build stage. Disc conversion rates still count only disc
+work. The combined manifest retains the disc batch options and creation
+time for the install report. Both compressed vehicle payloads and all
+eight images matched `mixed-final` byte for byte. The install-only dry run
+accepted the two packages. Removing the UI archive from a partial input
+fixture stopped preflight before staging (`out/fh4-next/no-emblem.txt`).
 
 ## Commands
 

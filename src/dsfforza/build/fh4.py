@@ -182,22 +182,39 @@ def template():
         return gui.find_picture(stream, read_chunk(stream, 0, depth=0), "nissan_370z")
 
 
-def emblem(cars):
-    """Decode the vertical FH4 title mark from the game's UI archive, independent of the marque."""
-
+@contextlib.contextmanager
+def _emblem_source(cars):
     folder = cars.parent / "ui/textures"
     for path in (folder / "hires/data_bound/Anthem.zip", folder / "data_bound/Anthem.zip"):
         if path.is_file():
             with zipfile.ZipFile(path) as z:
                 name = member(z, "Icons/Anthem-Logo-Vert.swatchbin")
-                ns = reader()
-                ns["open"] = lambda key, *_args: io.BytesIO(z.read(key))
-                texture = ns["Texture"](name)
-                texture.deserialize()
-                image = Image.open(io.BytesIO(texture.buffer)).convert("RGBA")
-                logo = gui.Image(*image.size, image.tobytes())
-                return gui.picture_dds(gui.forza_emblem_image(logo), template())
+                yield z, name
+                return
     raise FileNotFoundError("FH4 ui/textures/data_bound/Anthem.zip is required for the garage emblem")
+
+
+def check_shared_inputs(cars):
+    """Fail before fleet discovery if the reader, localized names or title mark are missing."""
+    reader()
+    try:
+        _strings(cars)
+        with _emblem_source(cars) as (archive, name):
+            archive.read(name)
+    except (KeyError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"Invalid FH4 string table or emblem archive: {exc}") from exc
+
+
+def emblem(cars):
+    """Decode the vertical FH4 title mark from the game's UI archive, independent of the marque."""
+    with _emblem_source(cars) as (archive, name):
+        ns = reader()
+        ns["open"] = lambda key, *_args: io.BytesIO(archive.read(key))
+        texture = ns["Texture"](name)
+        texture.deserialize()
+    image = Image.open(io.BytesIO(texture.buffer)).convert("RGBA")
+    logo = gui.Image(*image.size, image.tobytes())
+    return gui.picture_dds(gui.forza_emblem_image(logo), template())
 
 
 def preferred(base, additions):

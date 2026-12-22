@@ -30,6 +30,7 @@ def select(args) -> Selection:
         if not fh4_db.has_powertrain(db):
             raise ValueError("--fh4-db requires a full FH4 SQLite export")
     if not args.car and not args.list:
+        fh4.check_shared_inputs(cars)
         return Selection(cars, args.fh4_db, sorted(archives.values()), None if args.iso else [], True)
     requests = [(m, g.upper() or None) for m, _, g in (name.partition("@") for name in args.car or [])]
     for path in args.list or []:
@@ -56,6 +57,8 @@ def select(args) -> Selection:
             disc.append(f"{media}@{game}" if game else media)
         else:
             raise ValueError(f"{media} needs a disc source. Supply --iso or choose an installed FH4 car")
+    if pc:
+        fh4.check_shared_inputs(cars)
     return Selection(cars, args.fh4_db, pc, disc, False)
 
 
@@ -98,6 +101,11 @@ def publish(staging, *, mixed):
         rows = fh4.preferred(base["cars"], manifest["cars"])
         if len(rows) != len(base["cars"]) + len(manifest["cars"]):
             raise ValueError("Disc selection still contains a car from the FH4 build")
+        # The disc archive and probe IDs describe only the disc subset.
+        # Preserve the fields read by the install report for the combined build.
+        for field in ("created", "batch"):
+            if field in base:
+                manifest[field] = base[field]
         batch = json.loads(report.read_text(encoding="utf-8"))
     else:
         rows = manifest["cars"]

@@ -1050,6 +1050,7 @@ class Run:
                 names = fh4_install.build(selection, dirs.staging / "fh4", args, self.reporter)
                 mixed = selection.disc_names != []
                 if mixed:
+                    self.reporter.fh4_converted = len(names)
                     self.build_discs(dirs, names)
                 fh4_install.publish(dirs.staging, mixed=mixed)
             except (OSError, ValueError, InstallError, sqlite3.Error) as exc:
