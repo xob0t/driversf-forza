@@ -133,9 +133,7 @@ class Stock(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--make"):
             self.spec("--tyre", "195", "50", "16", "--year", "1997", "--tyre-model", "a")
 
-    def test_stock_model_geometry_independent_of_engine_tables(self):
-        with fh4_db.connect(self.db) as db:
-            self.assertIsNone(fh4_db.axle_layout(db, 424))
+    def add_body_geometry(self):
         self.sql("""
             ALTER TABLE Data_CarBody ADD COLUMN ModelFrontTrackOuter;
             ALTER TABLE Data_CarBody ADD COLUMN ModelRearTrackOuter;
@@ -145,6 +143,11 @@ class Stock(unittest.TestCase):
             CREATE TABLE Data_CarBody_DummyAxle(Id,DummyAxleInRear,DummyAxleWheelbase);
             INSERT INTO Data_CarBody_DummyAxle VALUES (1,1,3.5);
         """)
+
+    def test_stock_model_geometry_independent_of_engine_tables(self):
+        with fh4_db.connect(self.db) as db:
+            self.assertIsNone(fh4_db.axle_layout(db, 424))
+        self.add_body_geometry()
         with fh4_db.connect(self.db) as db:
             layout = fh4_db.axle_layout(db, 424)
             self.assertEqual((layout.front_outer, layout.rear_outer), (1.9, 2.1))
@@ -153,6 +156,77 @@ class Stock(unittest.TestCase):
         self.sql("INSERT INTO List_UpgradeCarBody VALUES (424,1,1)")
         with fh4_db.connect(self.db) as db, self.assertRaisesRegex(ValueError, "one stock"):
             fh4_db.axle_layout(db, 424)
+
+    def test_invalid_body_geometry(self):
+        self.add_body_geometry()
+        for values in (
+            "(NULL,2.1,4.5,-0.1)",
+            "(1.9,0,4.5,-0.1)",
+            "(1.9,2.1,-1,-0.1)",
+            "(1.9,2.1,4.5,1e999)",
+        ):
+            self.sql(
+                "UPDATE Data_CarBody SET (ModelFrontTrackOuter,ModelRearTrackOuter,"
+                f"ModelWheelbase,BottomCenterWheelbasePosZ)={values} WHERE Id=1"
+            )
+            with (
+                self.subTest(values=values),
+                fh4_db.connect(self.db) as db,
+                self.assertRaisesRegex(ValueError, "dimensions"),
+            ):
+                fh4_db.axle_layout(db, 424)
+
+    def test_dummy_axle_must_be_unique_and_between_the_end_axles(self):
+        self.add_body_geometry()
+        for rows in (
+            "(1,1,3.5),(1,1,3.5)",
+            "(1,0,2)",
+            "(1,1,NULL)",
+            "(1,1,'x')",
+            "(1,1,1e999)",
+            "(1,1,0)",
+            "(1,1,4.5)",
+        ):
+            self.sql(f"DELETE FROM Data_CarBody_DummyAxle; INSERT INTO Data_CarBody_DummyAxle VALUES {rows}")
+            with (
+                self.subTest(rows=rows),
+                fh4_db.connect(self.db) as db,
+                self.assertRaisesRegex(ValueError, "dummy axle"),
+            ):
+                fh4_db.axle_layout(db, 424)
+        self.sql("UPDATE Data_CarBody_DummyAxle SET Id=2")
+        with fh4_db.connect(self.db) as db:
+            self.assertIsNone(fh4_db.axle_layout(db, 424).middle_z)
+        self.sql("DROP TABLE Data_CarBody_DummyAxle")
+        with fh4_db.connect(self.db) as db:
+            self.assertIsNone(fh4_db.axle_layout(db, 424).middle_z)
+
+    def test_partial_export_rejects_stale_year_or_either_tyre_before_reading_scene(self):
+        self.add_body_geometry()
+        spec = self.spec("--db", str(self.db))
+        with patch.object(fh4, "read_car") as read:
+            stale_specs = (replace(spec, year=2000), replace(spec, rear_tyre=None), replace(spec, tyre=(205, 45, 17)))
+            for index, stale in enumerate(stale_specs):
+                with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "fh4 stock"):
+                    fh4.run(self.cars, self.out / str(index), stale, self.db)
+            read.assert_not_called()
+
+    def test_partial_export_build_uses_stock_geometry_and_exterior_cabin(self):
+        self.add_body_geometry()
+        spec = self.spec("--db", str(self.db))
+        car = SimpleNamespace(sections=[], scene=SimpleNamespace(colours={}, gauges={}))
+        with (
+            patch.object(fh4_db, "connect", wraps=fh4_db.connect) as connect,
+            patch.object(fh4, "read_car", return_value=(car, None, None, None)) as read,
+            patch.object(fh4.game_paths, "vanilla", return_value=self.cars / "MAZ_RX7_97.zip"),
+            patch.object(fh4, "read_chunk"),
+            patch.object(fh4.port_car, "build_limits", side_effect=StopIteration) as limits,
+            self.assertRaises(StopIteration),
+        ):
+            fh4.run(self.cars, self.out, spec, self.db)
+        connect.assert_called_once_with(self.db)
+        self.assertAlmostEqual(read.call_args.kwargs["layout"].middle_z, 1.15)
+        self.assertTrue(limits.call_args.args[2].no_chase_cabin)
 
     def test_powertrain_requires_matching_stock_specification(self):
         spec = self.spec("--db", str(self.db))

@@ -74,12 +74,22 @@ class StockWheels(unittest.TestCase):
             [spindle("spindleLM", -1, -0.5, "rear"), spindle("spindleRM", 1, -0.5, "rear")]
         )
         self.assertEqual(self.dims(layout=layout).middle_axle, (2.1, 0.35))
+        partial = AxleLayout(1.7, 2.1, 3.2, -0.25)
+        self.assertEqual(self.dims(layout=partial).middle_axle, (2.1, 0.5))
+        self.assertEqual(self.dims().middle_axle, (2, 0.5))
 
     def test_rotor_follows_local_rim_spindle(self):
         self.scene.part_brakes = Obj(models=[spindle("spindleLF", -0.65, 1.5, "rotor")])
         parts = list(fh4._wheel_models(self.lib, self.scene, b"tyre", self.spec.tyre, (), rear=False))
         self.assertEqual(parts[-1][0], "Brakes")
         self.assertAlmostEqual(parts[-1][3], 0.1 - 0.235 / 2)
+
+    def test_rotor_uses_scene_offset_when_rim_is_hidden(self):
+        self.front.draw_groups = 2
+        self.scene.part_brakes = Obj(models=[spindle("spindleLF", -0.65, 1.5, "rotor")])
+        parts = list(fh4._wheel_models(self.lib, self.scene, b"tyre", self.spec.tyre, (), rear=False))
+        self.assertEqual([p[0] for p in parts], ["TireCompound", "Brakes"])
+        self.assertAlmostEqual(parts[-1][3], -0.65 - (-0.9) - 0.235 / 2)
 
     def test_two_tyre_models_use_own_rims_and_morphs(self):
         with zipfile.ZipFile(self.path, "w") as z:

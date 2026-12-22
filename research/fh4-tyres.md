@@ -298,6 +298,22 @@ universal replacement for the current ground plane. Confirm the
 suspension state and ride-height fields before changing it. No
 placement rule switches between sources based on these readings.
 
+### Partial exports and manifest checks
+
+The tyre width subtracted from each outer track comes from the stock
+specification. Check both axle sizes and the year against the same
+database connection that supplies the body, even if the export lacks
+engine tables. Mixing a stale width with a current track changes the
+hub span by the full width error. With no database the existing scene
+fallback still applies.
+
+The extra axle is optional. Both stock six-wheelers have a single
+rear entry with a finite distance between zero and the wheelbase.
+Reject ambiguous or invalid entries before converting the car.
+An export without that table or matching row keeps the middle
+spindle Z. Synthetic SQLite cases in `tests/test_fh4_db.py` exercise
+these paths, including wrong front and rear sizes independently.
+
 ## Offline controls
 
 Run `fh4 fleet` with the full export, the original hosts and the stock

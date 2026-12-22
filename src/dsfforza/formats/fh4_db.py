@@ -166,17 +166,30 @@ def axle_layout(db, ordinal):
         or min(front, rear, wheelbase) <= 0
     ):
         raise ValueError(f"Invalid FH4 stock wheel dimensions for ordinal {ordinal}")
-    middle = None
-    if {"id", "dummyaxleinrear", "dummyaxlewheelbase"} <= _columns(db, "Data_CarBody_DummyAxle"):
-        dummy = db.execute(
-            "SELECT DummyAxleInRear, DummyAxleWheelbase FROM Data_CarBody_DummyAxle WHERE Id=?", (body_id,)
-        ).fetchone()
-        if dummy:
-            # Both six-wheelers specify a rear extra axle, measured from the front.
-            if dummy[0] != 1 or not 0 < dummy[1] < wheelbase:
-                raise ValueError(f"Unsupported FH4 dummy axle for ordinal {ordinal}")
-            middle = z - wheelbase / 2 + dummy[1]
+    middle = _middle_axle(db, body_id, ordinal, wheelbase, z)
     return AxleLayout(front, rear, wheelbase, z, middle)
+
+
+def _middle_axle(db, body_id, ordinal, wheelbase, z):
+    if not {"id", "dummyaxleinrear", "dummyaxlewheelbase"} <= _columns(db, "Data_CarBody_DummyAxle"):
+        return None
+    rows = db.execute(
+        "SELECT DummyAxleInRear, DummyAxleWheelbase FROM Data_CarBody_DummyAxle WHERE Id=?", (body_id,)
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError(f"Multiple FH4 dummy axles for ordinal {ordinal}")
+    rear, distance = rows[0]
+    # Both six-wheelers specify a rear extra axle, measured from the front.
+    if (
+        rear != 1
+        or not isinstance(distance, (int, float))
+        or not math.isfinite(distance)
+        or not 0 < distance < wheelbase
+    ):
+        raise ValueError(f"Unsupported FH4 dummy axle for ordinal {ordinal}")
+    return z - wheelbase / 2 + distance
 
 
 def axle(car, side):

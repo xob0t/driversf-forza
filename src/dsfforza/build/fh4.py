@@ -40,20 +40,25 @@ from dsfforza.game import gui_assets as gui
 SPOOL = 1  # single new model in the standalone merged archive
 
 
-def powertrain(database, spec):
-    """Only a full FH4 export can supply engine, drive and motor records."""
+def _stock_inputs(database, spec):
+    """Check the manifest before using stock tracks, even on exports without engine tables."""
     if database is None:
-        return None
+        return None, None
     with fh4_db.connect(database) as db:
         row = fh4_db.car_row(db, spec.media, spec.ordinal)
-        if not fh4_db.has_powertrain(db):
-            return None
         year, front, rear, _ = fh4_db.dimensions(db, row)
         if (spec.year, tuple(spec.tyre), tuple(spec.rear_tyre or spec.tyre)) != (year, front, rear):
             raise ValueError(
                 f"{spec.media}: year or wheel sizes disagree with the FH4 database. Refresh with fh4 stock"
             )
-        return handling._read_car(db, row, database)
+        layout = fh4_db.axle_layout(db, spec.ordinal)
+        physics = handling._read_car(db, row, database) if fh4_db.has_powertrain(db) else None
+        return physics, layout
+
+
+def powertrain(database, spec):
+    """Only a full FH4 export can supply engine, drive and motor records."""
+    return _stock_inputs(database, spec)[0]
 
 
 def run(cars, out, spec, database=None, *, previews=True):
@@ -62,11 +67,7 @@ def run(cars, out, spec, database=None, *, previews=True):
     work.mkdir()
     folder = out / spec.media
     folder.mkdir()
-    physics = powertrain(database, spec)
-    layout = None
-    if database is not None:
-        with fh4_db.connect(database) as db:
-            layout = fh4_db.axle_layout(db, spec.ordinal)
+    physics, layout = _stock_inputs(database, spec)
     car, dims, sheets, tracks = read_car(cars, folder, spec, layout=layout)
     colours, dials = car.scene.colours, car.scene.gauges
     print(dims, colours)
