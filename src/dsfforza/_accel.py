@@ -6404,102 +6404,101 @@ def dash_luminance_stats(base_img: np.ndarray, shown: np.ndarray, scale: int) ->
 
 # --- TRACK 4 ---
 
-_TRACK4_CONFIGURED: set[int] = set()
+_SIGNATURES.update(
+    {
+        "dsff_image_resize": ([_C_U8_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_U8_P], _C_I32),
+        "dsff_fit_vanilla_silhouette": (
+            [
+                _C_FLT_P,
+                _C_I64,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_U8_P,
+                _C_U8_P,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_I32,
+                _C_DBL_P,
+                _C_U8_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_car_render_to_rgba": (
+            [
+                _C_FLT_P,
+                _C_FLT_P,
+                _C_I64_P,
+                _C_I64,
+                _C_I64,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+                _C_FLT,
+                _C_I32,
+                _C_U8_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_glass_pieces": ([_C_DBL_P, _C_I64, _C_DBL, _C_I32_P, _C_I32_P], _C_I32),
+        "dsff_glass_bin_pane": (
+            [
+                _C_DBL_P,
+                _C_I64,
+                _C_DBL,
+                _C_DBL,
+                _C_DBL,
+                _C_I32_P,
+                _C_I32_P,
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+                _C_I64_P,
+                ctypes.POINTER(_C_VOID_P),
+                _C_I64_P,
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+                ctypes.POINTER(_C_VOID_P),
+                _C_I64_P,
+                ctypes.POINTER(_C_VOID_P),
+                _C_I64_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_glass_window_rim": (
+            [
+                _C_DBL_P,
+                _C_I64,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL,
+                _C_I32,
+                _C_I32_P,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL_P,
+            ],
+            _C_I32,
+        ),
+        "dsff_glass_donor_pieces": (
+            [
+                _C_DBL_P,
+                _C_I64,
+                _C_DBL_P,
+                _C_DBL_P,
+                _C_DBL,
+                ctypes.POINTER(_C_VOID_P),
+            ],
+            _C_I64,
+        ),
+    }
+)
 
 
 def _load_track4() -> ctypes.CDLL | None:
-    lib = load()
-    if lib is None:
-        return None
-    lid = id(lib)
-    if lid not in _TRACK4_CONFIGURED:
-        lib.dsff_image_resize.argtypes = [_C_U8_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_U8_P]
-        lib.dsff_image_resize.restype = _C_I32
-
-        lib.dsff_fit_vanilla_silhouette.argtypes = [
-            _C_FLT_P,
-            _C_I64,
-            _C_DBL_P,
-            _C_DBL_P,
-            _C_U8_P,
-            _C_U8_P,
-            _C_I32,
-            _C_I32,
-            _C_I32,
-            _C_I32,
-            _C_I32,
-            _C_DBL_P,
-            _C_U8_P,
-        ]
-        lib.dsff_fit_vanilla_silhouette.restype = _C_I32
-
-        lib.dsff_car_render_to_rgba.argtypes = [
-            _C_FLT_P,
-            _C_FLT_P,
-            _C_I64_P,
-            _C_I64,
-            _C_I64,
-            _C_FLT,
-            _C_FLT,
-            _C_FLT,
-            _C_FLT,
-            _C_FLT,
-            _C_I32,
-            _C_U8_P,
-        ]
-        lib.dsff_car_render_to_rgba.restype = _C_I32
-
-        lib.dsff_glass_pieces.argtypes = [_C_DBL_P, _C_I64, _C_DBL, _C_I32_P, _C_I32_P]
-        lib.dsff_glass_pieces.restype = _C_I32
-
-        lib.dsff_glass_bin_pane.argtypes = [
-            _C_DBL_P,
-            _C_I64,
-            _C_DBL,
-            _C_DBL,
-            _C_DBL,
-            _C_I32_P,
-            _C_I32_P,
-            ctypes.POINTER(_C_VOID_P),
-            ctypes.POINTER(_C_VOID_P),
-            ctypes.POINTER(_C_VOID_P),
-            _C_I64_P,
-            ctypes.POINTER(_C_VOID_P),
-            _C_I64_P,
-            ctypes.POINTER(_C_VOID_P),
-            ctypes.POINTER(_C_VOID_P),
-            ctypes.POINTER(_C_VOID_P),
-            _C_I64_P,
-            ctypes.POINTER(_C_VOID_P),
-            _C_I64_P,
-        ]
-        lib.dsff_glass_bin_pane.restype = _C_I32
-
-        lib.dsff_glass_window_rim.argtypes = [
-            _C_DBL_P,
-            _C_I64,
-            _C_DBL_P,
-            _C_DBL_P,
-            _C_DBL,
-            _C_I32,
-            _C_I32_P,
-            _C_DBL_P,
-            _C_DBL_P,
-            _C_DBL_P,
-        ]
-        lib.dsff_glass_window_rim.restype = _C_I32
-
-        lib.dsff_glass_donor_pieces.argtypes = [
-            _C_DBL_P,
-            _C_I64,
-            _C_DBL_P,
-            _C_DBL_P,
-            _C_DBL,
-            ctypes.POINTER(_C_VOID_P),
-        ]
-        lib.dsff_glass_donor_pieces.restype = _C_I64
-        _TRACK4_CONFIGURED.add(lid)
-    return lib
+    return load()
 
 
 def image_resize(src_rgba: np.ndarray, out_w: int, out_h: int) -> np.ndarray | None:

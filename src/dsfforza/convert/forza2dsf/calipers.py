@@ -588,7 +588,13 @@ def _sky(
     bits = (rays - 1).bit_length()
     phase = np.array([int(f"{k:0{bits}b}"[::-1], 2) for k in range(rays)]) * (2 * np.pi / (1 << bits))
     angle = phase[j[clear]]
-    blocked = _hits(spinning, _turn(origins[clear], angle), _turn(directions[clear], angle), bvh=spinning_bvh)
+    turned_o = _turn(origins[clear], angle)
+    turned_d = _turn(directions[clear], angle)
+    blocked = (
+        _hits(spinning, turned_o, turned_d)
+        if spinning_bvh is None
+        else _hits(spinning, turned_o, turned_d, bvh=spinning_bvh)
+    )
     visible = valid[i[clear][~blocked]]
     return np.bincount(visible, minlength=len(p))[inverse] / rays
 
@@ -647,12 +653,7 @@ def bake(brakes, axle, arches, sections, lod, fit):
 
     spinning = _wheel_triangles(sections, lod, fit)
     corners = {"front": ("LF", "RF"), "rear": ("LR", "RR"), "both": ("LF", "RF", "LR", "RR")}
-    use_shared_body = (
-        _accel.load() is not None
-        and hasattr(arches, "_body_tris")
-        and hasattr(arches, "hubs")
-        and hasattr(arches, "sections")
-    )
+    use_shared_body = _accel.load() is not None and isinstance(arches, wheels.WheelArches)
     body_bvh = _cached_arch_body_bvh(arches) if use_shared_body else None
     spinning_bvh = _accel.body_sky_bvh_create(spinning) if len(spinning) and _accel.load() is not None else None
     try:

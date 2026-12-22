@@ -1727,6 +1727,9 @@ def _build_donor_window_record(s9: tuple[int, int], pts_a, uv_a, ext_raw) -> dic
     }
 
 
+_HOST_WINDOWS_DEFAULT = host_windows
+
+
 def _donor_sets_for_car(stream, int_vehc, car: int, ext_vehc) -> list[DonorSet]:
     """Fast vectorized DonorSet extraction for one vanilla car, matching
     `[d for w in host_windows(...) if (d := donor_set(w)) is not None]` bit-for-bit."""
@@ -1734,7 +1737,7 @@ def _donor_sets_for_car(stream, int_vehc, car: int, ext_vehc) -> list[DonorSet]:
 
     from dsfforza import _accel
 
-    if _accel.load() is None:
+    if _accel.load() is None or not hasattr(int_vehc, "children") or host_windows is not _HOST_WINDOWS_DEFAULT:
         return [d for w in host_windows(stream, int_vehc, car, ext_vehc) if (d := donor_set(w)) is not None]
 
     pos_parts, uv_parts = _collect_interior_glass_arrays(stream, int_vehc)

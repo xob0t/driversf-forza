@@ -2105,6 +2105,8 @@ class DamagePlan:
             if (
                 not mixed
                 and kind == "nearest"
+                and "_nearest_pairs" not in self.__dict__
+                and hasattr(self, "_grids")
                 and self._assign_nearest_fast(section, lod, roles, f, dy, dz, pool_cache, pending, keys_of)
             ):
                 continue
