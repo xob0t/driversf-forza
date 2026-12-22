@@ -239,9 +239,8 @@ from an installed Steam FH4 copy without touching the game directory:
 
 2. **Extracting keys directly from an unpacked local process:**
    - Once Arxan finishes unpacking `.text` in memory, the three keywrapper
-     getters (spaced `0x10` bytes apart in `.text`: `0x142B79AD0`,
-     `0x142B79AE0`, `0x143394520`) and the two unrolled TFIT block functions
-     (`0x142FF1E00`, `0x142FDEB80`) expose the keys and table indices;
+     getters (`0x142B79AD0`, `0x142B79AE0`, `0x143394520`) and the two unrolled
+     TFIT block functions (`0x142FF1E00`, `0x142FDEB80`) expose the keys and table indices;
      combining them with the on-disk `.rdata` tables (`0x54DCAD0`, `0x54B2750`)
      and `.data` CRC mapping (`0x7479EB0` / `0x747A2B0`) decrypts
      `gamedbRC.slt` offline with the algorithm above.
