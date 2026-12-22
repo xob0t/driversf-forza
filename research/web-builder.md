@@ -449,3 +449,35 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
     single-thread GUI rendering across 8 cars dropped **19.87 s -> 4.71 s (4.22x)**.
     (`emcc` / Pyodide are not installed locally on this machine; CI builds `dsff_accel.so`
     via `tools/accel/build-wasm.sh`.)
+- **ABI v17 WASM SIMD128 kernels & Web Builder pipeline optimizations (2026-12-22).**
+  - All 25 portable C++17 `.cpp` files (142 exported ABI v17 signatures, including new
+    SSE2/WASM-SIMD128 kernels for `body_sky` packet traversal, `wheels`, `trim_art`,
+    `visibility`, `damage`, `exposed`, `geom`, `carbin_oodle`, `materials`, `dds`, `dash`,
+    `sound`, `glass`, `car_render` bitset `dsff_fit_vanilla_silhouette`, and `gui`
+    `dsff_image_resize`) syntax-check cleanly with 0 warnings under
+    `g++ -std=c++17 -fsyntax-only -Wall -fno-exceptions -fno-rtti -msse2 -fno-fast-math -ffp-contract=off`,
+    with all 5 `*_avx2.cpp` TUs strictly guarded for MSVC x64.
+  - `web/worker.js`, `web/app.js`, `web/runtime-check.js`, `web/worker_py.py`, and
+    `tools/web-builder/bundle.py`:
+    - Removed `cache/damage-host` from `PACKED_CACHE_DIRS` (individual lazy per-host OPFS
+      files with LRU pruning instead of rewriting a monolithic ~128 MB bundle), parallelized
+      OPFS writes (`OPFS_WRITE_CONCURRENCY = 8`), and skipped duplicate `syncFromOpfs`
+      immediately after `initPyodide`.
+    - Pre-booted workers `1..N-1` after `discover`, lazy-loaded `xma_wasm` on first
+      `buildCar`, switched `assets/dsfforza.zip` to `ZIP_STORED` with a direct JS
+      `unpackStoredZipToFs` extractor (Python `zipfile` fallback if compressed), and split
+      `/game` static base mounts from `/game/dsfcars/cars` mounts.
+    - Eliminated double DDS decode in parallel `backdrop-v3` via bit-packed
+      `obs_car_bits`/`obs_valid_bits` + dynamic `4 -> 2 -> 1` work-stealing chunks; added
+      `Transferable` buffers and pre-computed `uids_b64`/`sound_ids_b64` in `applyManager`
+      to skip redundant DSFZ re-inflation; persisted `localStorage` SHA-256 cache with
+      64 KiB head+tail spot-checks + Blob JS Worker offloading in `runtime-check.js`; fixed
+      explicit `lua=`/`cache=` paths in `prewarm`/`prewarm_task`; used `compress_level=1`
+      for UI-only `preview_png`.
+  - Interleaved A/B native CPython `web/worker_py.py` benchmarks (ABI v15 `3e97354f` vs ABI v17):
+    - Warm `build_car` 3-car sum (`VW_Beetle_04`, `VIP_Viper_13`, `POR_Panamera_10`):
+      **32.13 s -> 15.77 s CPU (2.04x)** / **40.01 s -> 16.46 s wall (2.43x)**
+      (`VIP_Viper_13` **2.24x CPU / 2.77x wall**, `VW_Beetle_04` **2.19x / 2.67x**).
+    - Warm `discover` (721 cars): **0.375 s -> 0.109 s CPU (3.43x)** / **0.497 s -> 0.122 s wall (4.09x)**.
+    - Cold `prewarm(include_backdrop=False)`: **10.55 s -> 3.14 s CPU (3.36x)** / **11.20 s -> 3.80 s wall (2.95x)** (`glass_donors` **12.09x**).
+    - `backdrop_chunk` (8 cars): **1.078 s -> 0.562 s CPU (1.92x)** / **1.095 s -> 0.576 s wall (1.90x)** (exact recalls).

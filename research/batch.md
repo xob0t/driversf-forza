@@ -582,3 +582,58 @@ What drove each speedup:
   single-car `[build]` convert hot spots (~50–55% on heavy cars like `VIP_Viper_13`) live in
   `convert/dsf_materials.py`, `convert/damage/`, `convert/forza2dsf/`, `convert/cockpit/`,
   and `convert/digital_dash.py` (untouched here to avoid conflicts with concurrent PRs).
+
+## Builder & web builder speedup measurements (2026-12-22, ABI v17)
+
+Interleaved A/B benchmarks on the same host (`A = master 3e97354f`, ABI v15 vs `B = ABI v17`,
+Idle priority, `OPENBLAS_NUM_THREADS=1`, reporting medians and bests across interleaved
+rounds to cancel background CPU variance):
+
+| Benchmark | ABI v15 med (best) | ABI v17 med (best) | Speedup | Parity |
+| --- | ---: | ---: | ---: | --- |
+| Single-car warm convert (`--jobs 1`, 3 A/B rounds): `VW_Beetle_04` | 4.97 s CPU (4.73 s) | **3.00 s** (2.89 s) | **1.66x CPU / 1.67x wall** | `.chnk` byte-identical |
+| Single-car warm convert: `VIP_Viper_13` | 11.66 s CPU (10.64 s) | **6.23 s** (6.23 s) | **1.87x CPU / 1.97x wall** | `.chnk` byte-identical |
+| Single-car warm convert: `BMW_M3GTR_05` | 8.83 s CPU (8.34 s) | **5.11 s** (4.67 s) | **1.73x CPU / 1.66x wall** | `.chnk` byte-identical |
+| Single-car warm convert: `POR_Panamera_10` | 10.77 s CPU (10.23 s) | **6.45 s** (6.08 s) | **1.67x CPU / 1.63x wall** | `.chnk` byte-identical |
+| 4-car single-thread convert sum | 36.34 s CPU (33.95 s) | **20.69 s** (19.98 s) | **1.76x CPU / 1.77x wall** | 4/4 `.chnk` byte-identical |
+| 8-car batch (`--jobs 8 --gui --packages --no-archive`, clean pairs) | 34.39 s / 51.24 s (best 28.70 s) | **21.77 s / 33.17 s** (best 21.77 s) | **1.58x / 1.54x** (best **1.32x**) | 7/8 `.chnk` exact; 1-LSB vertex byte diff on `PAG_ZondaR_10` |
+| 8-car batch worker sum (clean Pair 1 / Pair 3 / best) | 141.4 s / 178.4 s (best 99.6 s) | **70.7 s / 110.5 s** (best 70.7 s) | **2.00x / 1.61x** (best **1.41x**) | `DEFLATE_LEVEL = 6` preserved |
+| `render_compare diff` (8 cars) | — | **0 drawn differently** | — | 7 unchanged, 1 alike (`PAG_ZondaR_10` `3.878 -> 3.878`) |
+
+What drove the ABI v17 speedup:
+
+- **Ray, AO, wheels, trim & visibility** (`body_sky*`, `wheels*`, `trim_art*`,
+  `visibility*`, `calipers.py`): origin-shared multi-ray packet BVH traversal (`uint64_t`
+  active-ray bitmask + precomputed per-triangle Plücker/MT vectors) in 8-wide AVX2 and
+  portable 4-wide SSE2/WASM-SIMD128, 3-axis binned SAH BVH build, cached caliper BVH,
+  `TurnBvh` AVX2/SSE2 + exact angular interval pruning, progressive sparse `-inf` trim
+  batches + 4×4 Hi-Z, and fused multi-eye `dsff_visible_triangles_eyes` with front-to-back
+  binning and 4×4/16×16 Hi-Z.
+- **Damage, geometry, carbin & formats** (`damage*`, `exposed.cpp`, `geom.cpp`,
+  `carbin_oodle.cpp`, `plates.cpp`, `damage/`, `forza2dsf/geometry.py`, `carbin.py`,
+  `oodle1.py`, `forza_gr2.py`, `lights.py`, `exhaust.py`): in-process LRU `HostField` +
+  handle cache in `damage/host_cache.py`, dense per-subsection `_AssignMap`, C++
+  `dsff_carbin_decode_pool`/`indices`, `dsff_oodle1_decompress`, bound GR2 rigs, fused
+  `dsff_remap_sub_local`/`multi` + `dsff_encode_sub_vertices` + `dsff_tyre_uvs`, 3D SAH BVH
+  in `exposed_ray_visibility` + `dsff_exposed_zone_map`/`votes`, `GridBvh` + bit-exact
+  `math_dist3` + `damage_avx2.cpp` + `dsff_damage_normal_deltas`/`disp_handle`/`expose` +
+  `PinGridHandle`.
+- **Materials, DDS, digital dash, cockpit & sound** (`materials.cpp`, `dds.cpp`,
+  `dash.cpp`, `sound.cpp`, `dsf_materials.py`, `decals.py`, `digital_dash.py`,
+  `dash_scene.py`, `cockpit/`, `engine_sound.py`, `wwise_bank.py`, `port_car.py`): tiled
+  SSE2 `dsff_atlas_render_block` eliminating 64–128 MiB 2D int64 summed-area tables, full
+  SSE2/WASM-SIMD128 `dds.cpp` + fused `dsff_dds_encode_mips` (`skip_mip0_alpha` for decals),
+  fused `dsff_dash_quad_blend_direct` / `triangles_blend` / `write_image_ss2_lut` /
+  `partition_component` / `static_detail` / `blur_roi`, skipping duplicate `build_pass`
+  probes in `cockpit/interior.py` when conservative upper bounds fit, fused
+  `dsff_ima_encode_many`, fast struct unpacking in `wwise_bank.py`, and opt-in
+  `--sound-previews`.
+- **Glass, CHNK, GUI, lint & batch pack** (`glass.cpp`, `car_render.cpp`, `gui.cpp`,
+  `glass.py`, `chnk.py`, `upvh.py`, `forza_strings.py`, `gui_assets.py`, `car_render.py`,
+  `port_batch.py`, `car_compression.py`, `dsfcar.py`, `car_manager.py`): C++ glass donor
+  extraction + SSE2 `past`/`lift` batch (`12x` cold `glass_donors`, `31x` per-car glass),
+  sparse SSE2 `dsff_image_resize` (`52x`), `ThreadPoolExecutor` for `_collect_emblem_plates`,
+  `uint64_t` bitset scanline + `BoundScorer` in `dsff_fit_vanilla_silhouette`, `MappedStream`
+  / `MultiStream.view_part` + iterative `chnk._layout_size`, bulk SQLite `forza_strings`,
+  parallel 3-VEHC `compress_car_sp` (bit-identical `DEFLATE_LEVEL = 6`), prewarmed
+  `glass_donors` in `port_batch.warm_caches`, and overlapped `lint` + `gui` + `packages`.
