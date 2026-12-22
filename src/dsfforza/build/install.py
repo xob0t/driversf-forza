@@ -1,6 +1,7 @@
 """`dsff install`: build every Forza car and install it into Driver: San Francisco, in one command.
 
     uv run dsff install                     # check, prepare, plugin, build, pack, install
+    uv run dsff install --fh4 GAME_ROOT --fh4-db SQLITE --car MAZ_RX7_97 --build-only
     uv run dsff install --build-only        # stop after the build (out/build)
     uv run dsff install --install-only      # install out/build (or --build DIR) as it is
     uv run dsff install --list my.txt       # other cars (--car NAME, repeatable, also works)
@@ -56,6 +57,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -67,7 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dsfforza import REPO, _accel
-from dsfforza.build import car_compression, gentle, install_ops
+from dsfforza.build import car_compression, fh4_install, gentle, install_ops
 from dsfforza.build.install_display import (
     GIB,
     MIB,
@@ -643,6 +645,7 @@ class Run:
     probes: Probes = field(default_factory=Probes)
     game: Path | None = None
     isos: list = field(default_factory=list)
+    fh4_selection: fh4_install.Selection | None = None
     vanilla_archive: Path | None = None
     record: dict | None = None
     plugin: Path | None = None
@@ -759,6 +762,20 @@ class Run:
         return problems, info
 
     def check_build_inputs(self) -> tuple[list[str], list[str], int]:
+        if not (self.args.fh4 or self.args.fh4_db):
+            return self.check_disc_inputs()
+        try:
+            self.fh4_selection = fh4_install.select(self.args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return [str(exc)], [], 0
+        selection = self.fh4_selection
+        notes = [f"FH4 ({len(selection.names)} archives)"]
+        if selection.disc_names == []:
+            return [], notes, len(selection.names)
+        problems, info, count = self.check_disc_inputs()
+        return problems, notes + info, (count + len(selection.names) if selection.discover else count)
+
+    def check_disc_inputs(self) -> tuple[list[str], list[str], int]:
         """(problems, info, how many cars the build names at most) of a build's inputs: the
         Forza disc images (self.isos; each identified by its content), the FM4 DLC packs and
         the car lists."""
@@ -803,7 +820,9 @@ class Run:
         args, problems, info = self.args, [], []
         reusing = bool(reuse_sources(BuildDirs.of(args.out), args.reuse or [], no_reuse=args.no_reuse))
         need_build, need_game = space_needed(
-            cars, reusing=reusing, compression=getattr(args, "car_compression", car_compression.DEFAULT)
+            cars,
+            reusing=reusing and self.fh4_selection is None,
+            compression=getattr(args, "car_compression", car_compression.DEFAULT),
         )
         needs: dict[str, tuple[Path, int]] = {}
         if self.building:
@@ -1017,25 +1036,47 @@ class Run:
     def build(self) -> None:
         """Stages 4 and 5: port_batch build into out/build.new with the install's settings,
         reusing the earlier builds' cars, then out/build.new becomes out/build."""
-        from dsfforza.build import port_batch
-        from dsfforza.game import game_paths
-
         args = self.args
         dirs = BuildDirs.of(args.out)
         note = start_staging(dirs)
         if note:
             self.reporter.note(note)
+        os.environ["DSF_GAME_DIR"] = str(self.game)
+        selection = self.fh4_selection
+        if selection is None or not selection.names:
+            self.build_discs(dirs, [])
+        else:
+            try:
+                names = fh4_install.build(selection, dirs.staging / "fh4", args, self.reporter)
+                mixed = selection.disc_names != []
+                if mixed:
+                    self.reporter.fh4_converted = len(names)
+                    self.build_discs(dirs, names)
+                fh4_install.publish(dirs.staging, mixed=mixed)
+            except (OSError, ValueError, InstallError, sqlite3.Error) as exc:
+                raise StageError(f"FH4 build failed: {exc}", f"See {dirs.staging / 'fh4'}") from exc
+        self.build_dir = promote(dirs)
+        if self.build_dir != dirs.out:
+            self.summary.notes.append(f"{dirs.out} could not be replaced (in use?); this build is in {self.build_dir}")
+        self.read_report(self.build_dir)
+
+    def build_discs(self, dirs: BuildDirs, exclude: list[str]) -> None:
+        from dsfforza.build import port_batch
+        from dsfforza.game import game_paths
+
+        args = self.args
         sources = reuse_sources(dirs, args.reuse or [], no_reuse=args.no_reuse)
         hint = None
         if sources:
             self.reporter.stage("build", "running", "reusing cars from " + ", ".join(rel(s) for s in sources))
             hint = seconds_per_car(sources[0])
         argv = self.port_batch_argv(dirs.staging, sources)
+        for name in exclude:
+            argv += ["--exclude", name]
         build_args = port_batch.build_parser().parse_args(argv)
         build_args.dsf = game_paths.vanilla(build_args.dsf, quiet=True)
         build_args.progress = self.reporter.event
         self.reporter.tracker.seconds_hint = hint
-        os.environ["DSF_GAME_DIR"] = str(self.game)
         log("port_batch " + " ".join(argv))
         try:
             port_batch.cmd_build(build_args)
@@ -1044,10 +1085,6 @@ class Run:
                 f"The build stopped: {error.code}",
                 f"The cars built so far are kept in {dirs.staging} and reused by the next run.",
             ) from error
-        self.build_dir = promote(dirs)
-        if self.build_dir != dirs.out:
-            self.summary.notes.append(f"{dirs.out} could not be replaced (in use?); this build is in {self.build_dir}")
-        self.read_report(self.build_dir)
 
     def port_batch_argv(self, staging: Path, sources: list[Path]) -> list[str]:
         """port_batch build's command line for this run: into `staging`, the cars of the lists
@@ -1070,13 +1107,15 @@ class Run:
         ]
         argv += ["--id-policy", "asi", "--root-limit", str(ASI_ROOT_LIMIT), "--wide-glyphs"]
         argv += ["--car-compression", getattr(args, "car_compression", car_compression.DEFAULT)]
-        for path in self.lists():
-            argv += ["--list", str(path)]
+        named = self.fh4_selection.disc_names if self.fh4_selection else None
+        if named is None:
+            for path in self.lists():
+                argv += ["--list", str(path)]
         if self.dlc_use() == "off":
             argv += ["--no-fm4-dlc"]
         elif self.dlc_cars():
             argv += ["--fm4-dlc-cars"]  # the FM4 DLC packs' cars, after the list (new IDs)
-        for car in args.car or []:
+        for car in (args.car or []) if named is None else named:
             argv += ["--car", car]
         for iso in self.isos:
             argv += ["--iso", str(iso)]
@@ -1336,7 +1375,7 @@ def execute(run: Run) -> int:
             run.build()
             t = reporter.tracker
             if reporter.states["build"][0] == "running":
-                reporter.stage("build", "done", f"{t.converted} converted, {t.reused} reused")
+                reporter.stage("build", "done", f"{run.summary.built} converted, {t.reused} reused")
             current = "pack"
             reporter.stage("pack", "done", pack_done_detail(run.summary))
         else:
@@ -1401,7 +1440,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--game", type=Path, help="the game folder (default: $DSF_GAME_DIR)")
     pick = parser.add_argument_group("cars")
     pick.add_argument("--list", type=Path, action="append", help="car list, one per line (default: all.txt)")
-    pick.add_argument("--car", action="append", metavar="NAME[@fh1|@fm4]", help="a car (repeatable)")
+    pick.add_argument(
+        "--fh4", type=Path, metavar="GAME_ROOT", help="Steam FH4 root containing media. Add --iso for a mixed build"
+    )
+    pick.add_argument("--fh4-db", type=Path, metavar="SQLITE", help="Full readable FH4 export for --fh4")
+    pick.add_argument("--car", action="append", metavar="NAME[@fh1|@fm4|@fh4]", help="a car (repeatable)")
     pick.add_argument(
         "--no-fm4-dlc",
         action="store_true",
@@ -1490,6 +1533,10 @@ def main(argv: list[str] | None = None) -> int:
     print in the log; --status, --uninstall, --migrate and --report run their own tools.
     Returns the exit code."""
     args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    if (args.fh4 or args.fh4_db) and (
+        args.install_only or args.status or args.uninstall or args.migrate or args.report or args.build
+    ):
+        build_parser().error("--fh4 and --fh4-db are build options")
     if args.status or args.uninstall or args.migrate:
         return passthrough(args)
     if args.report:

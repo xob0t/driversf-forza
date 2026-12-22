@@ -43,6 +43,8 @@ import argparse
 import math
 import re
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +62,8 @@ BADGE2 = "badge2"  # Shared.zip textures.xml, Badge2Sampler in %CARFOLDER%
 # backed by the untouched raw Forza Lights.xds so they pack into separate atlas
 # rectangles with zero UV overlap against opaque LIGHTS off-state darkening.
 LIGHTS_RAW = "lights#raw"
+# Same source as LIGHTS_RAW, already sRGB (PC lens swatches and masks).
+LIGHTS_FH4 = "lights#fh4"
 # Cockpit carbins only: dial faces, needles, switch labels (interior_LOD0.xds;
 # its alpha is the label cut-out mask).
 INTERIOR = "interior"
@@ -145,7 +149,7 @@ _add(
     "rinred indicator_left indicator_right drlwhite drlwhiteswitch drlred drlorange "
     "drlbrakered drlbrakeorange drlinlorange drlinrorange drlinlred drlinrred drlinlwhite "
     "drlinrwhite brinl brinr lindtailside rindtailside slorange slinlorange slinrorange "
-    "detail_glass_red detail_glass_clear detail_glass_amber lights_gls_tail_light "
+    "detail_glass_red detail_glass_clear detail_glass_amber detail_glass_fh4 lights_gls_tail_light "
     "lights_gls_reverse_light lights_gls_indicator_left lights_gls_indicator_right "
     "lights_gls_hidhead lights_gls_oldhead lights_gls_taillightst lights_gls_taillight2S lights_gls_noemit",
 )
@@ -1049,13 +1053,34 @@ def scaled_family(family: str, scale: float) -> str:
 def base_family(family: str | None) -> str | None:
     if not family:
         return family
-    if family == LIGHTS_RAW:
+    if family in (LIGHTS_RAW, LIGHTS_FH4):
         return LIGHTS
     return family.split(SCALED_SEP, 1)[0]
 
 
 def family_scale(family: str) -> float:
     return float(family.split(SCALED_SEP, 1)[1]) if SCALED_SEP in family else 1.0
+
+
+# Different parts of the converter open independent caches for the same source.
+# Scope the decoded atlas to this build and its folder, including nested builds.
+_SCENE_ATLAS = ContextVar("scene_atlas", default=None)
+
+
+@contextmanager
+def scene_atlas(folder: Path, width: int, height: int, rgba: bytes):
+    if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
+        raise ValueError("Invalid scene atlas")
+    token = _SCENE_ATLAS.set((folder.resolve(), (width, height, rgba)))
+    try:
+        yield
+    finally:
+        _SCENE_ATLAS.reset(token)
+
+
+def decoded_atlas(folder: Path):
+    current = _SCENE_ATLAS.get()
+    return current[1] if current is not None and current[0] == folder.resolve() else None
 
 
 class AtlasCache:
@@ -1071,8 +1096,15 @@ class AtlasCache:
         self.car_dir, self.lod0, self.read_only, self._cache = car_dir, lod0, read_only, {}
 
     def get(self, family: str) -> tuple[int, int, bytearray | bytes]:
+        if family == LIGHTS_FH4:
+            return self.get(LIGHTS_RAW)
         if family not in self._cache:
-            if family == LIGHTS_RAW:
+            if (atlas := decoded_atlas(self.car_dir)) is not None and (
+                family == LIGHTS_RAW or base_family(family) == family
+            ):
+                width, height, rgba = atlas
+                self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
+            elif family == LIGHTS_RAW:
                 width, height, rgba = _decoded(texture_path(self.car_dir, LIGHTS, self.lod0))
                 self._cache[family] = (width, height, rgba if self.read_only else bytearray(rgba))
             else:

@@ -1,0 +1,187 @@
+"""FH4 window and opaque glass shader routes. No media or Blender required."""
+
+import unittest
+from types import SimpleNamespace
+
+from dsfforza.convert import fh4, glass
+from dsfforza.convert import forza_materials as fm
+from dsfforza.convert.forza2dsf.vertices import glass_link
+
+
+def material(name, shader):
+    return SimpleNamespace(name=name, params=SimpleNamespace(shader_name=shader, parameters={}))
+
+
+class WindowRoles(unittest.TestCase):
+    def test_rear_transmission_survives_slot_aliases_and_clear_label(self):
+        for name in ("ID21_gls_window", "windshield_gls", "gls_windows", "gls_clear"):
+            with self.subTest(name=name):
+                role = fh4.role("Windows", "glassr", material(name, "car_rearglass"))
+                self.assertEqual(role, "window")
+                self.assertEqual(fm.TECHNIQUES[role][0], fm.GLASS)
+
+    def test_rear_shader_needs_a_window_attachment_or_recognised_pane(self):
+        # The Austin Seven also has car_rearglass on a bumper mesh.
+        other = material("metal_ClearCoat_women", "car_rearglass")
+        heater = material("gls_edge", "ch1_alphablend")
+        self.assertEqual(fh4.role("BumperF", "bumperf", other), "dsf_trim_art")
+        for kind, part in (("Windows", "glassm"), ("Windows", "trunkglass"), ("trunk", "trunkglass")):
+            self.assertEqual(fh4.role(kind, part, material("gls_clear", "car_rearglass")), "window")
+        for part in ("sunglass", "glssunroof"):
+            self.assertEqual(fh4.role("Windows", part, material("gls_limotint", "car_window")), "window")
+        self.assertEqual(fh4.role("Windows", "glassr", heater), "dsf_trim_art")
+        self.assertIsNone(fh4.role("Windows", "glassr", material("gls_clear", "int_simpleglass")))
+
+    def test_opaque_roof_follows_named_limo_glass_not_the_rear_window(self):
+        # The I-PACE uses ID21_gls_window for three distinct shader programs.
+        roof = material("ID21_gls_window", "car_limotintglass")
+        named = material("gls_limotint", "car_limotintglass")
+        side = material("ID21_gls_window", "car_window")
+        role = fh4.role("Platform", "body", roof)
+        self.assertEqual(role, fh4.role("Platform", "body", named))
+        self.assertEqual(role, "black_glass")
+        self.assertEqual(fm.TECHNIQUES[role][0], fm.TRIM)
+        self.assertEqual(fh4.role("Windows", "glasslr", side), "window")
+        self.assertEqual(fm.classify_cockpit(role, "body")[0], fm.TEXTURED)
+        sheet = fh4.Sheets(None)
+        sheet.uv(roof, None, 0, 3)
+        self.assertEqual(sheet.cells, {(0, 0, 0): 0})
+        self.assertFalse(sheet.unresolved)
+
+    def test_opaque_shader_keeps_cabin_and_explicit_special_roles(self):
+        dash = material("11_gls_limotint|dashstructurebezels_a", "car_limotintglass")
+        mirror = material("mirrorleft", "car_limotintglass")
+        self.assertEqual(fh4.role("Dash", "dashstructurebezels", dash), "interior")
+        self.assertEqual(fh4.role("Doors", "wingmirrorl", mirror), "mirrorLeft")
+
+
+class DriverDraws(unittest.TestCase):
+    def test_view_and_lod_are_independent(self):
+        # LODS0 is shared. SLOD alone is not a second source for the same view.
+        self.assertEqual(fh4.view_lods("Doors", 39, 3), ([1], True))
+        self.assertEqual(fh4.view_lods("Doors", 39, 1), ([], False))
+        self.assertEqual(fh4.view_lods("Doors", 39, 64), ([5], False))
+        self.assertEqual(fh4.view_lods("Windows", 5, 3), ([1], False))
+        self.assertEqual(fh4.view_lods("InteriorWindows", 39, 3), ([], True))
+        self.assertEqual(fh4.view_lods("Dash", 34, 2), ([], True))
+
+    def test_only_driver_visible_primary_panes_replace_outer_faces(self):
+        def attachment(group, mask, shader):
+            mesh = SimpleNamespace(material_id=0, render_pass=28, levels_of_detail=2, name="glassLFInt_a_LOD0")
+            model = SimpleNamespace(draw_groups=group, meshes=[mesh], materials=[material("slot", shader)])
+            return "InteriorWindows", model, mask, 0, False
+
+        for item in (
+            attachment(1, 2, "car_window_interior"),
+            attachment(2, 1, "car_window_interior"),
+            attachment(2, 2, "int_simplediffuse"),
+            attachment(2, 2, "int_simpleglass"),
+        ):
+            self.assertFalse(fh4.inner_panes([item]))
+        panes = fh4.inner_panes([attachment(38, 3, "car_window_interior")])
+        self.assertEqual(panes, {"glasslf"})
+        for part in ("glasslf", "glasslfsmall"):
+            self.assertFalse(fh4.driver_draw("Windows", part, None, material("outer", "car_window"), panes))
+        self.assertTrue(fh4.driver_draw("Windows", "glasslfvent", None, material("outer", "car_window"), panes))
+        self.assertTrue(fh4.driver_draw("Windows", "glassf", None, material("outer", "car_windsheild"), panes))
+        self.assertTrue(
+            fh4.driver_draw(
+                "Windows", "glasslf", SimpleNamespace(render_pass=17), material("frame", "simplediffuse"), panes
+            )
+        )
+
+    def test_window_direction_and_mirror_side_follow_geometry(self):
+        for shader in ("car_windsheild_interior", "car_windsheild_interior_lego", "int_simpleglass"):
+            self.assertEqual(fh4.role("InteriorWindows", "glassfint", material("gls_clear", shader)), "frontwindow")
+            self.assertEqual(fh4.role("InteriorWindows", "glassrint", material("gls_clear", shader)), "window")
+        same = material("ID41_mirrorleft", "carmirrors")
+        self.assertEqual(fh4.role("Doors", "wingmirrorl", same), "mirrorLeft")
+        self.assertEqual(fh4.role("Doors", "wingmirrorr", same), "mirrorRight")
+        self.assertEqual(fh4.role("Pillar", "rearviewmirror", same), "mirrorMiddle")
+
+    def test_inside_opaque_trim_and_unsupported_overlays(self):
+        trim = material("frame", "int_simplediffuse")
+        mesh = SimpleNamespace(render_pass=17)
+        self.assertTrue(fh4.driver_draw("InteriorWindows", "glasslfint", mesh, trim, set()))
+        self.assertFalse(fh4.driver_draw("InteriorWindows", "glassfinttircockpit", mesh, trim, set()))
+        mesh.render_pass = 28
+        alpha = material("overlay", "ch1_alphablend")
+        self.assertFalse(fh4.driver_draw("InteriorWindows", "glassrint", mesh, alpha, set()))
+        alpha.params.parameters[fh4.OPACITY] = SimpleNamespace(path="DefrostLines_001_opac")
+        self.assertTrue(fh4.driver_draw("InteriorWindows", "glassrint", mesh, alpha, set()))
+
+    def test_both_window_attachments_distinguish_layers_from_opaque_bases(self):
+        for kind in ("Windows", "InteriorWindows"):
+            for shader, render_pass, keep in (
+                ("car_windsheildbanner", 0x38, False),
+                ("gls_ch1glossopacityemissive", 0x3C, False),
+                ("int_ch1_normdiffuseopacity", 0x38, False),
+                ("car_windsheildbanner_livery", 0x11, True),
+                ("car_window_interior", 0x1C, True),
+                ("carmirrors", 0x11, True),
+            ):
+                with self.subTest(kind=kind, shader=shader):
+                    mesh = SimpleNamespace(render_pass=render_pass)
+                    self.assertEqual(
+                        fh4.driver_draw(kind, "glassfintlivery", mesh, material("layer", shader), set()), keep
+                    )
+        alpha = material("lines", "ch1_alphablend")
+        alpha.params.parameters[fh4.OPACITY] = SimpleNamespace(path="defrostlines_001_opac")
+        mesh = SimpleNamespace(render_pass=0x1C)
+        self.assertTrue(fh4.driver_draw("Windows", "glassr", mesh, alpha, set()))
+        self.assertFalse(fh4.driver_draw("Windows", "glassf", mesh, alpha, set()))
+
+    def test_pane_sections_reach_the_named_dsf_slots(self):
+        mat = material("clear", "car_window_interior")
+        for part, section, slot in (
+            ("glasslrint", "glassLR", "side_rear"),
+            ("glassrrint", "glassRR", "side_rear"),
+            ("glasslmint", "glassLM", "side_rear"),
+            (" glassRMint", "glassRM", "side_rear"),
+            ("glasstint", "glassT", "side_front"),
+        ):
+            name, tech = fh4.driver_binding("InteriorWindows", part, mat, "body", "window")
+            self.assertEqual(name, section)
+            self.assertEqual(glass.slot_for(name, (0, 0, 1), (0, 0, 1), tech), (slot, section.lower() + "/" + slot))
+        groups = {
+            fh4.driver_binding("InteriorWindows", part, mat, "body", "window")[0] for part in ("glassmint", "glasscint")
+        }
+        self.assertEqual(groups, {"window_glassm", "window_glassc"})
+        edge = material("glsedge", "int_simpleglass")
+        self.assertEqual(
+            fh4.driver_binding("Windows", "glasslf", edge, "glassLF", "dsf_trim_art"), ("glassLF", "window")
+        )
+
+    def test_passive_cockpit_covers_cannot_consume_a_windscreen_record(self):
+        for src in ("headlightL", "headlightR", "taillight", "body"):
+            name, tech = fh4.driver_binding("PrimaryLights", "lenslhl", None, src, "detail_glass_fh4")
+            self.assertEqual(name, "light_cover" if src == "body" else src)
+            self.assertEqual(fm.classify_cockpit(tech, name)[0], fm.GLASS)
+            self.assertIn("/lamp/", glass.slot_for(name, (1, 0, 1), (0, 0, 1), tech)[1])
+            self.assertEqual(glass_link({"front": b"wind"}, name, [(1, 0, 1)], [(0, 0, 1)], b"lamp"), b"lamp")
+        self.assertEqual(
+            fh4.driver_binding("PrimaryLights", "lenslhl", None, "headlightL", "oldhead"), ("headlightL", "oldhead")
+        )
+
+    def test_sheet_counts_only_passes_emitted_by_either_view(self):
+        def attachment(kind, groups, mask, path):
+            mat = material("symbols", "ch1_alphablend")
+            mat.params.parameters[fh4.DIFFUSE] = SimpleNamespace(path=path)
+            mat.params.parameters[fh4.OPACITY] = SimpleNamespace(path="defrostlines_" + path)
+            mesh = SimpleNamespace(name="glassrint_a", render_pass=28, levels_of_detail=mask, material_id=0)
+            model = SimpleNamespace(draw_groups=groups, meshes=[mesh], materials=[mat])
+            return kind, model, mask, 0, False
+
+        skipped = attachment("Windows", 2, 2, "unsupported")
+        skipped[1].meshes[0].name = "glasslf_a"
+        sheet = fh4.Sheets(None)
+        sheet.plan(
+            [
+                attachment("InteriorWindows", 3, 64, "coarse"),
+                attachment("InteriorWindows", 2, 2, "driver"),
+                attachment("Windows", 1, 64, "outside"),
+                skipped,
+            ],
+            set(),
+        )
+        self.assertEqual(sheet.counts, {"heater_mask": 2, "symbols": 2})

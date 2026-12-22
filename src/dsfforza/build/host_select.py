@@ -751,7 +751,7 @@ def _gamedb_tables(path: Path) -> tuple[dict[str, dict], dict[int, dict]]:
     hit = _GAMEDB_ROWS.get(key)
     if hit is not None:
         return hit
-    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         have_car = {r[1] for r in con.execute("PRAGMA table_info(Data_Car)")}
         car_cols = [c for c in _GAMEDB_CAR_COLS if c in have_car]

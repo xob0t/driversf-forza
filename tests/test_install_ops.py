@@ -151,6 +151,76 @@ class InstallOpsTest(unittest.TestCase):
         state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
         return {k[len("forza.fh1.") :]: c["id"] for k, c in state["cars"].items()}
 
+    def test_compresses_only_staged_payloads_after_preflight(self):
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        before = _tree(self.game)
+        opts = self._opts(force=True, compress_cars=True)
+        with (
+            mock.patch.object(install_ops, "_compact_tool", side_effect=install_ops.InstallError("no compression")),
+            self.assertRaisesRegex(install_ops.InstallError, "no compression"),
+        ):
+            install_ops.install_build(opts, log=lambda _: None)
+        self.assertEqual(_tree(self.game), before)
+        with (
+            mock.patch.object(install_ops, "_compact_tool", return_value=Path("compact.exe")),
+            mock.patch.object(install_ops, "_compress_car") as compress,
+        ):
+            install_ops.install_build(opts, log=lambda _: None)
+        self.assertEqual(compress.call_count, 2)
+        for call in compress.call_args_list:
+            path = call.args[1]
+            self.assertEqual(path.name, "car.sp")
+            self.assertTrue(path.parent.name.startswith(".stage-"))
+            self.assertTrue(path.parent.parent.samefile(self.game / car_manager.CARS_DIR))
+
+    def test_explicit_roster_ids_preflight_and_restore(self):
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        before = _tree(self.game)
+        old = self._ids()
+        path = self.tmp / "ids.json"
+        a, b = "forza.fh1.CAR_A_10", "forza.fh1.CAR_B_10"
+
+        def apply(values, *, force=True, dry=False):
+            path.write_text(json.dumps(values), encoding="utf-8")
+            install_ops.install_build(self._opts(force=force, roster_ids=path, dry_run=dry), log=lambda _: None)
+
+        target = {a: 501, b: 500, "forza.fm4.RETIRED_01": 502}
+        with self.assertRaisesRegex(install_ops.InstallError, "requires --force"):
+            apply(target, force=False)
+        for bad in [
+            {a: 501},
+            {a: 501, b: 501},
+            {a: 1, b: 501},
+            {a: True, b: 501},
+            {a: 501, b: 1000},
+            {a: 501, a.lower(): 502, b: 500},
+        ]:
+            with self.assertRaises(install_ops.InstallError):
+                apply(bad)
+        apply(target, dry=True)
+        self.assertEqual(_tree(self.game), before)
+        apply(target)
+        self.assertEqual(self._ids(), {"CAR_A_10": 501, "CAR_B_10": 500})
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertEqual(state["ids"], target)
+        apply({"forza.fh1." + k: v for k, v in old.items()})
+        self.assertEqual(self._ids(), old)
+
+    def test_replace_high_id_map_and_restore_with_older_plugin(self):
+        keys = ["forza.fh1.CAR_A_10", "forza.fh1.CAR_B_10"]
+        ids = self.tmp / "extended.json"
+        ids.write_text(json.dumps(dict(zip(keys, [1000, 2200], strict=True))), encoding="utf-8")
+        before = _tree(self.game)
+        with self.assertRaisesRegex(install_ops.InstallError, "archive.roster_2k"):
+            install_ops.install_build(self._opts(force=True, roster_ids=ids), log=lambda _: None)
+        self.assertEqual(_tree(self.game), before)
+        extended = self._make_plugin(b"archive.packages archive.ids lua.packages archive.roster_2k")
+        install_ops.install_build(self._opts(force=True, asi_path=extended, roster_ids=ids), log=lambda _: None)
+        self.assertEqual(self._ids(), {"CAR_A_10": 1000, "CAR_B_10": 2200})
+        ids.write_text(json.dumps(dict(zip(keys, [500, 501], strict=True))), encoding="utf-8")
+        install_ops.install_build(self._opts(force=True, roster_ids=ids), log=lambda _: None)
+        self.assertEqual(self._ids(), {"CAR_A_10": 500, "CAR_B_10": 501})
+
     def test_extended_ids_checked_before_replacement(self):
         state = self.game / car_manager.CARS_DIR / car_manager.STATE
         state.parent.mkdir(parents=True)

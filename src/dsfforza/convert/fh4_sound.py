@@ -1,0 +1,103 @@
+"""Render FH4's direct RPM instruments into DSF's two Wwise loop sets."""
+
+import io
+import struct
+import subprocess
+import wave
+import xml.etree.ElementTree as ET
+from dataclasses import replace
+
+import numpy as np
+
+from dsfforza.build import host_select
+from dsfforza.convert import engine_sound as sound
+from dsfforza.formats import fh4_audio, forza_audio
+
+
+def decode(layer, executable):
+    proc = subprocess.run(
+        [str(executable), "-p", "-i", "-s", str(layer.stream), str(layer.bank)], capture_output=True, check=True
+    )
+    with wave.open(io.BytesIO(proc.stdout), "rb") as wav:
+        rate = wav.getframerate()
+        if wav.getsampwidth() != 2 or not rate:
+            raise ValueError("Expected signed PCM16 from vgmstream")
+        pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").reshape(-1, wav.getnchannels())
+        if len(pcm) != wav.getnframes():
+            raise ValueError(f"Truncated FH4 wave {layer.stream}")
+    if not pcm.size or not pcm[:, 0].any():
+        raise ValueError(f"Silent FH4 wave {layer.stream}")
+    # Same channel convention as engine_sound.read_wav. DSF supplies the
+    # crossfades and per-slot level control, not an FMOD bus simulation.
+    return sound.ForzaLoop(
+        f"{layer.bank.stem}_{layer.stream}",
+        round(layer.rpm),
+        round(layer.start),
+        round(layer.end),
+        1.0,
+        rate,
+        pcm[:, 0].astype(float) / 32768,
+    )
+
+
+def _unique_layers(event, layers):
+    # Viper FD binds one stream twice at the same reference. Its overlapping
+    # intervals describe one recording (research/fh4-audio.md, DSF conversion).
+    result = []
+    for layer in sorted(layers, key=lambda x: (x.rpm, x.start)):
+        if result and round(result[-1].rpm) == round(layer.rpm):
+            prev = result[-1]
+            if (prev.bank, prev.stream, prev.rpm) != (layer.bank, layer.stream, layer.rpm) or prev.end < layer.start:
+                raise ValueError(f"Ambiguous reference RPM in {event}")
+            result[-1] = replace(prev, end=max(prev.end, layer.end))
+        else:
+            result.append(layer)
+    return result
+
+
+def recordings(audio, media, redline):
+    bank, groups = fh4_audio.sources(audio, media)
+    data = {"et": bank, "emissions": {}, "missing": {}}
+    selected = set(sound.pick_emissions({"emissions": groups, "missing": {}}).values())
+    if not forza_audio.DEFAULT_VGMSTREAM.is_file():
+        raise FileNotFoundError(forza_audio.DEFAULT_VGMSTREAM)
+    vgm = forza_audio.vgmstream_path(None)
+    for family in sorted(selected):
+        event, layers = groups[family]
+        data["emissions"][family] = {
+            "bank": layers[0].bank.name,
+            "ht": event,
+            "loops": [decode(layer, vgm) for layer in _unique_layers(event, layers)],
+        }
+    # VSVH uses a lower and upper playback reference, normally the first
+    # and last recordings (research/engine-sound.md). At the exclusive
+    # engine limit of 15000 use the last recorded RPM instead of clipping.
+    rpms = [loop.rpm for row in data["emissions"].values() for loop in row["loops"]]
+    data["idle"] = min(rpms)
+    data["redline"] = redline if redline < 15000 else max(rpms)
+    return data
+
+
+def plan(stream, entries, dsf, cars, database, media, redline, log=print):
+    try:
+        data = recordings(cars.parent / "audio", media, redline)
+        info = host_select.forza_info(media, {"FH4": database}, "FH4")
+        ranking = host_select.rank(info, host_select.survey(dsf), allow_special=True, mode="sound")
+        index = sound.vanilla_index(dsf)
+        templates = sound.template_order(index, [r.id for r in ranking])
+        engine = sound.engine_type(info.engine.cylinders, info.engine.layout)
+    except (
+        OSError,
+        ValueError,
+        LookupError,
+        subprocess.CalledProcessError,
+        wave.Error,
+        struct.error,
+        ET.ParseError,
+        EOFError,
+    ) as exc:
+        log(f"FH4 engine audio unavailable for {media}: {exc}")
+        return None, {"ok": False, "reason": str(exc)}
+    return sound.Plan(
+        stream, entries, media, "FH4", data, templates, index["reserved"], engine, info.engine.text(), log
+    ), {}

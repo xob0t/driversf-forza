@@ -364,6 +364,7 @@ class Reporter:
         self.states = {key: ("pending", "") for key, _ in STAGES}
         self.started = {}
         self.tracker = Tracker()
+        self.fh4_converted = 0  # Already packaged before the disc tracker starts.
 
     def __enter__(self):
         return self
@@ -408,7 +409,11 @@ class Reporter:
             )
         if before == "build" and after == "pack":
             t = self.tracker
-            self.stage("build", "done", f"{t.converted} converted, {t.reused} reused, {len(t.failures)} failed")
+            self.stage(
+                "build",
+                "done",
+                f"{self.fh4_converted + t.converted} converted, {t.reused} reused, {len(t.failures)} failed",
+            )
             self.stage("pack", "running", t.pack_detail())
         elif after == "pack" and self.states["pack"][0] == "running":
             self.states["pack"] = ("running", self.tracker.pack_detail())

@@ -1129,7 +1129,7 @@ def lens_mul_spec(technique: str, settings: dict[str, dict[str, object]]) -> Len
         gc = s.get("glasscolor", (0.2, 0.2, 0.2, 0.0))
         scale = (1.0, 1.0, 1.0)
         bias = tuple(round(x, 5) for x in _srgb_to_lin_rgb(gc))
-    else:  # detail_glass_amber
+    else:  # detail_glass_amber or FH4 direct tint (identity scale, no added bias)
         gc = s.get("glasscolor", (0.0, 0.0, 0.0, 0.0))
         scale = (1.0, 1.0, 1.0)
         bias = tuple(round(x, 5) for x in _srgb_to_lin_rgb(gc))

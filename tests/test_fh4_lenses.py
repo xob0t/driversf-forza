@@ -1,0 +1,112 @@
+"""FH4 stock lamp materials through the DSF native optics and swatch paths."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from dsfforza.convert import dsf_materials as dm
+from dsfforza.convert import fh4, lamp_shaders, lights
+from dsfforza.convert import forza_materials as fm
+
+
+def glass(name, shader="glm_ch1bumpglass"):
+    # The red RX-7 lens tint, stored as a linear float4 in the FH4 material.
+    tint = Obj(value=(1.0, 0.012983032502233982, 0.0030352699104696512, 1.0))
+    return Obj(name=name, params=Obj(shader_name=shader, parameters={fh4.GLASS_TINT: tint}))
+
+
+class LampLenses(unittest.TestCase):
+    def test_only_lamp_glass_with_a_bound_tint(self):
+        for shader in fh4.LENS_SHADERS:
+            with self.subTest(shader=shader):
+                mat = glass("gls_clear", shader)
+                self.assertEqual(fh4.role("primary_lights", "glasslhl", mat), "detail_glass_fh4")
+                self.assertEqual(fh4.role("SecondaryLights", "lensrtl", mat), "detail_glass_fh4")
+                self.assertIsNone(fh4.role("Platform", "glassf", mat))
+                self.assertIsNone(fh4.role("PrimaryLights", "headlightlbulbs", mat))
+                mat.params.parameters.clear()
+                self.assertIsNone(fh4.role("PrimaryLights", "glasslhl", mat))
+
+    def test_existing_lamp_functions_win(self):
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", glass("reverse")), "reverse_light")
+        self.assertEqual(fh4.role("PrimaryLights", "glasslhl", glass("gls_sealedbeam_014")), "oldhead")
+        lego = glass("gls_clear", "gls_ch1glossopacityemissive_lego")
+        self.assertEqual(fh4.role("PrimaryLights", "glasslhl", lego), "oldhead")
+        emitting = glass("gls_red", "glm_ch1_illuminatingglass")
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", emitting), "dsf_trim_art")
+
+    def test_native_lens_uses_tint_once_and_never_emits(self):
+        mat = glass("red_glass", "int_gls_ch1glossopacityemissive")
+        tech = fh4.role("SecondaryLights", "glassltl", mat)
+        self.assertEqual(lights.TECHNIQUE_FUNCTION[tech], (lights.LENS, None))
+        sheet = fh4.Sheets(None)
+        points = [(0, 2, 0), (0, 2, 1), (1, 2, 0)]
+        model = Obj(process_mesh=lambda _: (None, [(0, 1, 2)], points, points, 0, None))
+        _, verts, indices, _ = fh4.mesh_data(model, Obj(name="glassltl"), mat, "glassltl", 0, sheet, lamp_lens=True)
+        sections = {}
+        fh4.add(sections, "taillight", 1, tech, verts, indices)
+        sec = sections["taillight"]
+        sub = sec.subsections[0]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fh4, "SIZE", 128):
+            sheet.finish()
+            tex = dm.Texturing(Path(tmp))
+            tex.resolved[id(sec), id(sub)] = fm.resolve(sec, sub)
+            tex._collect_native_optics([sec])
+            spec = tex.optics_mul_specs[tex.optics_mul_map[id(sub)]]
+            self.assertEqual(spec.scale, (1, 1, 1))
+            self.assertEqual(spec.bias, (0, 0, 0))
+            m = tex.resolved[id(sec), id(sub)]
+            self.assertEqual((m.family, m.kind), (fm.LIGHTS_FH4, "swatch"))
+            with fm.scene_atlas(Path(tmp), fh4.SIZE, fh4.SIZE, sheet.raw):
+                tex.atlases = fm.AtlasCache(Path(tmp))
+                tex._finish_layout_swatches([(sub, m)], None, pack=False)
+            self.assertEqual(tex.material(sec, sub), dm.OPTICS_MUL_PREFIX + "0")
+            _, key = tex.sub_uv_fn(sec, sub)(0, np.zeros((3, 2)))
+            self.assertEqual(tex.solid_colours[key], (255, 30, 10, 255))
+            # Xbox Lights swatches still use the Xenos transfer.
+            m.family = fm.LIGHTS_RAW
+            rgb = tuple(lamp_shaders.PWL_TO_SRGB_LUT[[255, 30, 10]])
+            self.assertEqual(tex._convert_texel(m.family, *m.colour), (*rgb, 255))
+
+    def test_mask_linear_red_and_minimum_before_srgb(self):
+        # The two extreme values of the RX-7 tail mask. The other channels
+        # differ so an accidental luminance conversion cannot pass.
+        src = Image.new("RGBA", (2, 1))
+        src.putdata([(0, 255, 0, 0), (220, 0, 0, 255)])
+        out = fh4.lens_filter(src, (0.12743768,) * 3, 0.25)
+        self.assertEqual(out.getpixel((0, 0)), (50, 50, 50, 255))
+        self.assertEqual(out.getpixel((1, 0)), (93, 93, 93, 255))
+        src.info["gamma"] = 1 / 2.2  # Pillow flag for BC7_UNORM_SRGB
+        out = fh4.lens_filter(src, (1, 1, 1), 0)
+        self.assertEqual(out.getpixel((1, 0)), (220, 220, 220, 255))
+        tex = dm.Texturing(Path("test"))
+        pixels = np.asarray(out)
+        np.testing.assert_array_equal(tex._convert_texels_batch(fm.LIGHTS_FH4, pixels), pixels)
+
+    def test_mask_tiles_and_separates_material_parameters(self):
+        mat = glass("clear_glass", "gls_ch1glossopacityemissive")
+        p = mat.params.parameters
+        p[fh4.LENS_MASK_ENABLED] = Obj(value=True)
+        p[fh4.LENS_MASK] = Obj(path="glass.swatchbin")
+        p[fh4.LENS_MIN] = Obj(value=0.25)
+        p[fh4.LENS_TILING] = Obj(value=(2, 1))
+        sheet = fh4.Sheets(None)
+        points = [(0, 2, 0), (0, 2, 1), (1, 2, 0)]
+        model = Obj(process_mesh=lambda _: (None, [(0, 1, 2)], points, points, 0, None), uvs=[[(0, 0), (0, 1), (1, 0)]])
+        with patch.object(sheet, "texture", return_value=Image.new("L", (32, 32))) as read:
+            _, _, idx, _ = fh4.mesh_data(model, Obj(name="glassrtl"), mat, "glassrtl", 0, sheet, lamp_lens=True)
+            self.assertGreater(len(idx), 3)
+            coords = np.array([[0, 0], [1, 1]])
+            first = sheet.lens_uv(p, p[fh4.GLASS_TINT].value, coords)
+            read.assert_called_once()
+            p[fh4.LENS_MIN].value = 0.5
+            second = sheet.lens_uv(p, p[fh4.GLASS_TINT].value, coords)
+            self.assertLess(first[-1][0], second[0][0])
+            self.assertEqual(len(sheet.images), 2)
+            p[fh4.LENS_MASK_ENABLED].value = False
+            self.assertFalse(fh4.masked_lens(mat))

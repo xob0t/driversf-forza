@@ -1,0 +1,1363 @@
+"""Read stock FH4 car scenes, shared materials, meshes and animation clips."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import io
+import math
+import os
+import struct
+import zipfile
+import zlib
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import partial
+from uuid import UUID
+
+import numpy as np
+from PIL import Image
+
+from dsfforza import REPO
+from dsfforza.convert import active_aero, fh4_lamps, fh4_paint, paint
+from dsfforza.convert.cockpit import geometry as instruments
+from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
+from dsfforza.formats import carbin, fh4_gsf, panel_animation
+from dsfforza.formats import forza_gr2 as gr
+
+# ForzaTech-extraction-tools d126767b, scripts/carbin_importer.py, normalized LF.
+READER = "edb0636ece7ff59473c637618100561837224c424941d395030145ebefaeec84"
+
+
+def reader():
+    """Use the pinned local Blender importer's data classes without running its scene/UI code."""
+    path = REPO / "_ref/ForzaTech-extraction-tools/scripts/carbin_importer.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"Install ForzaTech-extraction-tools d126767b under _ref, missing {path}")
+    source = path.read_text(encoding="utf-8")
+    if hashlib.sha256(source.encode()).hexdigest() != READER:
+        raise ValueError(f"Need ForzaTech-extraction-tools d126767b at {path}")
+    tree = ast.parse(source)
+    tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    # Reference importer settings for Horizon, all seven LOD bits, no Blender materials.
+    ns = {
+        "io": io,
+        "os": os,
+        "math": math,
+        "struct": struct,
+        "UUID": UUID,
+        "defaultdict": defaultdict,
+        "series": 2,
+        "series_is_weak": False,
+        "use_materials": False,
+        "shader_processor": 0,
+        "requested_level_of_detail": 127,
+    }
+    exec(compile(tree, str(path), "exec"), ns)
+    # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
+    ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
+    fh4_lamps.bind(ns)
+    fh4_paint.bind(ns)
+    return ns
+
+
+def stock(scene):
+    # CarScene also has fixed parts. Some cars keep the entire platform here.
+    for part in scene.parts:
+        if part is not scene.part_wheels and part is not scene.part_brakes:
+            yield from part.models
+    for part in scene.upgradable_parts:
+        ids = {u.id for u in part.upgrades.values() if u.is_stock and u.parent_is_stock}
+        for item in part.models:
+            if ids.intersection(item.upgrade_ids):
+                yield item.model
+    yield from scene.part_wheels.models
+
+
+class Library:
+    """Resolve reference-reader GAME: paths only inside the supplied media ZIPs."""
+
+    def __init__(self, stack, cars, archive, ns, media):
+        self.ns = ns
+        self.stack = stack
+        self.cars = cars
+        self.index = {}
+        self.mount(archive, "cars/" + media)
+        for root, directory in [(cars, "cars/_library"), (cars.parent, "_library")]:
+            for name in ("Materials", "Textures", "Shaders"):
+                for path in sorted((root / "_library").glob(name + "*.zip")):
+                    self.mount(stack.enter_context(zipfile.ZipFile(path)), directory + "/" + name)
+        # The PG library is split by category, e.g. the Megane R26.R
+        # references materialspg/characters/ZeroBlack.materialbin.
+        for category in ("materialspg", "shaderspg", "texturespg"):
+            for path in (cars.parent / "_library" / category).glob("*.zip"):
+                self.mount(stack.enter_context(zipfile.ZipFile(path)), f"_library/{category}/{path.stem}")
+        ns["path_resolver"] = self
+        ns["open"] = self.open
+        ns["MaterialInstance"].deserialize = self.bind(ns)
+
+    def mount(self, z, directory):
+        for name in z.namelist():
+            path = f"game:/media/{directory}/{name}".lower()
+            self.index[path] = z, name
+
+    def resolve(self, path):
+        return path.replace("\\", "/").lower()
+
+    def read(self, path):
+        key = self.resolve(path)
+        if key not in self.index and key.startswith("game:/media/cars/"):
+            # Some materials are inherited from another car (Bone Shaker
+            # references Twin Mill). Only mount a sibling archive by stem.
+            media = key.split("/")[3]
+            for sibling in self.cars.glob("*.zip"):
+                if sibling.stem.casefold() == media and not sibling.is_symlink():
+                    self.mount(self.stack.enter_context(zipfile.ZipFile(sibling)), "cars/" + media)
+                    break
+        if key not in self.index and key.endswith(".swatchbin"):
+            return self.sibling_texture(key.rsplit("/", 1)[-1])
+        archive, member = self.index[key]
+        return archive.read(member)
+
+    def sibling_texture(self, filename):
+        # Some alternate library references retain the base car's filename
+        # and GUID (650S Spider). Never substitute a different GUID.
+        try:
+            UUID(filename.removesuffix(".swatchbin").rsplit("_", 1)[-1])
+        except ValueError as exc:
+            raise KeyError(filename) from exc
+        matches = []
+        for path in self.cars.glob("*.zip"):
+            if filename.startswith(path.stem.casefold() + "_") and not path.is_symlink():
+                with zipfile.ZipFile(path) as archive:
+                    matches.extend(
+                        archive.read(n) for n in archive.namelist() if n.rsplit("/", 1)[-1].casefold() == filename
+                    )
+        if len(matches) != 1:
+            raise KeyError(filename)
+        return matches[0]
+
+    def open(self, path, *_args):
+        return io.BytesIO(self.read(path))
+
+    @staticmethod
+    def bind(ns):
+        def load(instance, blob):
+            instance.name = blob.metadata[ns["Tag"].Name].read_string()
+            instance.params = ns["MaterialSystemObject"]()
+            # Empty slots (ErrorShader, wheel_badge2) have a name but no
+            # material bundle. Report them as unresolved like other absent swatches.
+            if not blob.stream._stream.getvalue():
+                instance.params.shader_name = ""
+                return
+            instance.params.deserialize(blob.stream)
+
+        return load
+
+    def model(self, data):
+        model = self.ns["Modelbin"]()
+        self.ns["s"] = self.ns["BinaryStream"](data)
+        model.deserialize(self.ns["s"])
+        return model
+
+
+@dataclass(frozen=True)
+class Spec:
+    media: str
+    ordinal: int
+    make: str
+    model: str
+    year: int
+    host: int
+    tyre: tuple[int, int, int]
+    tyre_model: str
+    provenance: str
+    speed_kmh: float | None
+    tach_rpm: float | None
+    rear_tyre: tuple[int, int, int] | None = None
+
+    @property
+    def display(self):
+        return f"{self.year} {self.make} {self.model}"
+
+
+def scene_file(ns, z, media):
+    scene = ns["CarScene"]()
+    stream = ns["BinaryStream"](z.read(member(z, media + ".carbin")))
+    scene.deserialize(stream)
+    if scene.media_name.casefold() != media.casefold() or stream.read():
+        raise ValueError(f"{media}: inconsistent FH4 CarScene")
+    return scene
+
+
+def member(z, name):
+    matches = [x for x in z.namelist() if x.casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"{z.filename}: expected one {name}")
+    return matches[0]
+
+
+def palette(data):
+    """Every surveyed finish has one group 29, sometimes after other layers."""
+    if data[:6] != b"burG\x01\x01" or data[20:26] != b"LCNM\x01\x01":
+        raise ValueError("Expected ManufacturerColors v1.1")
+    if len(data) < 44:
+        raise ValueError("Truncated ManufacturerColors header")
+    pos, size, raw = struct.unpack_from("<III", data, 32)
+    if pos != 44 or not size or size != raw or len(data) != ((pos + size + 3) & ~3) or any(data[pos + size :]):
+        raise ValueError("Bad ManufacturerColors payload")
+    s = io.BytesIO(data[pos : pos + size])
+    colours = []
+    for seq in range(s.read(1)[0]):
+        layers = s.read(1)
+        if not layers or not layers[0]:
+            raise ValueError("Missing primary colour")
+        primary = []
+        for _ in range(layers[0]):
+            record = s.read(17)
+            if len(record) != 17:
+                raise ValueError("Truncated manufacturer colour")
+            group, r, g, b, length = struct.unpack("<I3fB", record)
+            ref = s.read(length).decode("ascii").lower()
+            if len(ref) != length or not ref.endswith(".materialbin"):
+                raise ValueError(f"Unexpected colour {ref}")
+            if group != 29:
+                continue
+            if not all(0 <= c <= 1 for c in (r, g, b)):
+                raise ValueError("Bad primary colour")
+            primary.append(paint.ForzaColour(seq, tuple(round(c * 255) for c in (r, g, b)), "metallic" in ref, ""))
+        if len(primary) != 1:
+            raise ValueError("Expected one group 29 per finish")
+        colours.extend(primary)
+    if s.read():
+        raise ValueError("Unread manufacturer colours")
+    return colours
+
+
+# Geometry groups for this scene. Main and driver-eye meshes come from the same car.
+CABIN = {"CenterConsole", "Dash", "Details", "Floor", "Gauges", "Pillar", "Seats", "CenterStack", "InteriorLOD"}
+PANELS = {
+    "bumperf": "bumperFa",
+    "bumperr": "bumperRa",
+    "hood": "hooda",
+    "hoodliner": "hooda",
+    "headlightl": "headlightL",
+    "headlightr": "headlightR",
+    "glasslhl": "headlightL",
+    "glassrhl": "headlightR",
+    "trunk": "trunk",
+    "trunkliner": "trunk",
+    "wingmirrorl": "mirrorL",
+    "wingmirrorr": "mirrorR",
+    "glassf": "glassF",
+    "glassr": "glassR",
+    "glasslf": "glassLF",
+    "glassrf": "glassRF",
+    "steeringwheel": "steering_wheel",
+    "exhaustr": "exhaust",
+    "exhaustl": "exhaust",
+}
+
+
+PART_TYPES = {
+    k.casefold(): k
+    for k in CABIN
+    | {
+        "PrimaryLights",
+        "SecondaryLights",
+        "TireCompound",
+        "Wheels",
+        "Brakes",
+        "BumperF",
+        "BumperR",
+        "ControlArm",
+        "InteriorWindows",
+        "Windows",
+        "Plate",
+    }
+}
+PART_TYPES.update({"plates": "Plate", "seat": "Seats", "interior": "InteriorLOD"})
+
+
+def part_type(name):
+    return PART_TYPES.get(name.casefold().replace("_", ""), name)
+
+
+def section_name(kind, part):
+    kind = part_type(kind)
+    if kind in ("Wheels", "TireCompound", "Brakes"):
+        return "wheel"
+    if part in PANELS:
+        return PANELS[part]
+    if kind in CABIN or part.startswith("doorcard"):
+        return "interior"
+    if kind == "BumperF":
+        return "bumperFa"
+    if kind == "BumperR" and part != "trunkbay":
+        return "bumperRa"
+    if kind == "SecondaryLights":
+        return "taillight"
+    return "body"
+
+
+# FH4 material names in the RX-7 stock scene to DSF converter semantics.
+ROLES = {
+    "carpaint": "body_fh4",
+    "mirrorleft": "mirrorLeft",
+    "mirrorright": "mirrorRight",
+    "mirror_center": "mirrorMiddle",
+    "chrome": "chrome",
+    "gls_window": "window",
+    "gls_winddow": "window",
+    "gls_windsheild": "window",
+    "red_glass": "detail_glass_red",
+    "amber_glass": "detail_glass_amber",
+    "clear_glass": "detail_glass_clear",
+    "clearglass": "detail_glass_clear",
+    "gls_sealedbeam_014": "glass",
+    "gls_ridgesch1_003": "glass",
+    "gls_patternch1_003": "glass",
+    "gls_sealedbeam_014_custom": "glass",
+    "gls_limotint": "black_glass",
+    "blackglass": "black_glass",
+    "gayge_001": "gauge_emissive",
+}
+
+
+# Functions explicitly named in FH4 lighting shader instances. CHMSL is the
+# centre high-mounted stop lamp. Unlabelled material slots remain unclassified.
+EMITTERS = {
+    "brakelights": "tail_light",
+    "turn_signal": "indicator_left",
+    "reverse_lights": "reverse_light",
+    "turnr": "indicator_right",
+    "reverse": "reverse_light",
+    "brake_and_headlight": "drlbrakered",
+    "turnl": "indicator_left",
+    "turnsignal": "indicator_left",
+    "hl": "oldhead",
+    "drl": "drlwhite",
+    "driving_lights": "tail_light",
+    "plate_light": "white_brake",
+}
+
+
+REAR_FUNCTIONS = {
+    "(daytbra)": "drlbrakered",
+    "(dayt)": "drlred",
+    "(reverse)": "reverse_light",
+    "_headbr": "drlbrakered",
+    "_br": "tail_light",
+    "_re": "reverse_light",
+}
+
+
+def labelled_lamp(kind, part, name, shader):
+    # On the brick models the emissive surface is the outside lens. The
+    # separate gls_backface_totalinternalreflection draw is its inside.
+    if shader == "gls_ch1glossopacityemissive_lego":
+        if kind == "PrimaryLights" and (
+            name in {"projector_headlight", "projector_headlight_outer"}
+            or (part in {"glasslhl", "glassrhl"} and name in {"gls_outer", "gls_outside", "gls_clear"})
+        ):
+            return "oldhead"
+        if kind == "SecondaryLights" and part in {"glassltl", "glassrtl"} and name in {"gls_outer", "gls_ch1_flat"}:
+            return "drlred"
+    if kind == "SecondaryLights" and shader == "lbk_ch1normal_ch1illumination" and name.endswith("_tailbr"):
+        return "drlbrakered"
+    if kind == "PrimaryLights" and shader == "lbk_ch1normal_ch1illumination" and name.endswith("_custom_headhigh"):
+        return "oldhead"
+    if (shader or "").startswith("lighting_"):
+        if kind == "PrimaryLights" and part in {"barlightcf", "barlightcbulbs"}:
+            return "oldhead"
+        if kind == "SecondaryLights" and (
+            part.startswith("bartaillight") or (part.startswith("taillight") and name == "emmisive")
+        ):
+            return "drlred"
+        if "turn" in name and part.endswith(("l", "r")):
+            return "indicator_right" if part.endswith("r") else "indicator_left"
+        if kind == "PrimaryLights" and part.startswith("headlight") and "drl" not in name:
+            return "oldhead"
+        if kind == "SecondaryLights":
+            if "reverse" in name:
+                return "reverse_light"
+            if "brake" in name or name.endswith(("_tailbr", "_br")):
+                return "drlbrakered" if "tail" in name else "tail_light"
+            if "tail" in name or name.endswith(("_head", "_headlight")) or name == "hl":
+                return "drlred"
+    return None
+
+
+def lamp_role(kind, part, name, shader):
+    if labelled := labelled_lamp(kind, part, name, shader):
+        return labelled
+    if kind == "PrimaryLights":
+        if name == "gls_sealedbeam_014":
+            return "oldhead"
+        if shader.startswith("lighting_") and (
+            part in {"headlightlbulbs", "headlightrbulbs"} or name.endswith(("_head", "(headlight)"))
+        ):
+            return "oldhead"
+    if kind != "SecondaryLights":
+        return None
+    if "bulbs" in part:
+        if name.endswith("_custom_tail"):
+            return "drlred"
+        if name.endswith("_custom_brake"):
+            return "tail_light"
+        if name.endswith("_custom_reverse"):
+            return "reverse_light"
+    if shader.startswith("lighting_"):
+        if part == "taillightchmsl":
+            return "tail_light"
+        return next((role for suffix, role in REAR_FUNCTIONS.items() if name.endswith(suffix)), None)
+    return None
+
+
+# PC glass shader tint on the light assembly's glass and lens meshes.
+# Keep emissive bulbs and LEGO's combined emitter/glass on their own routes.
+# See research/fh4-lenses.md.
+GLASS_TINT = 421910975
+# gls_ch1glossopacityemissive CBMP/TXMP, see research/fh4-lenses.md.
+LENS_MASK_ENABLED = 3570293091
+LENS_MASK = 3243737750
+LENS_MIN = 4148941383
+LENS_TILING = 4083908582
+LENS_SHADERS = {
+    "gls_ch1glossopacityemissive",
+    "gls_ch2glossopacityemissive",
+    "int_gls_ch1glossopacityemissive",
+    "glm_ch1bumpglass",
+    "rad_gls_ch2bumpglass",
+    "rad_glm_ch1bumpglass",
+}
+
+
+def lens(kind, part, mat):
+    return (
+        kind in ("PrimaryLights", "SecondaryLights")
+        and part.startswith(("glass", "lens"))
+        and mat.params.shader_name in LENS_SHADERS
+        and GLASS_TINT in mat.params.parameters
+    )
+
+
+def masked_lens(mat):
+    switch = mat.params.parameters.get(LENS_MASK_ENABLED)
+    return mat.params.shader_name == "gls_ch1glossopacityemissive" and switch is not None and switch.value
+
+
+def lens_filter(src, tint, minimum):
+    """Bake the PC glass shader's red mask and linear tint before sRGB encoding."""
+    red = src if src.mode == "L" else src.getchannel("R")
+    # Pillow marks DXGI BC7_UNORM_SRGB with gamma metadata. Its bytes
+    # are still encoded. BC4_UNORM and RGBA8_UNORM are linear samples.
+    values = [i / 255 for i in range(256)]
+    if "gamma" in src.info:
+        values = [paint.srgb_to_linear(v) for v in values]
+    channels = [red.point([round(paint.linear_to_srgb(c * max(v, minimum)) * 255) for v in values]) for c in tint[:3]]
+    return Image.merge("RGB", channels).convert("RGBA")
+
+
+def atlas_uv(uv, x, y, w, h):
+    # Keep the bilinear footprint within this image, including both edges.
+    pixels = np.clip(uv * (w, h), 0.5, (w - 0.5, h - 0.5))
+    return [((x + u) / SIZE, (y + h - v) / SIZE) for u, v in pixels]
+
+
+def emitter_role(kind, part, name, params):
+    controller = fh4_lamps.emitter(kind, part, name, params)
+    if lamp := lamp_role(kind, part, name, params.shader_name):
+        # A red running surface can carry an indexed running or combined
+        # tail/brake signal. Keep other explicit model roles on conflicts.
+        if lamp == "drlred" and controller in ("taillightst", "taillight2S"):
+            return controller
+        return lamp
+    if name == "turn_signal" and part.endswith("r"):
+        return "indicator_right"
+    if name in EMITTERS:
+        return EMITTERS[name]
+    return controller
+
+
+# Inward and outward copies use distinct windings. These are the pane
+# programs, separate from trim, edge glass and decals (research/fh4-glass.md).
+PANE_SHADERS = {
+    "car_windsheild",
+    "car_windsheild_interior",
+    "car_windsheild_lego",
+    "car_windsheild_interior_lego",
+    "car_window",
+    "car_window_interior",
+    "car_rearglass",
+}
+EDGE_GLASS = {"int_simpleglass", "w_int_simpleglass", "int_simpleglass_lego", "int_gls_ch1glossopacityemissive"}
+
+
+def pane_position(part, shader):
+    pos = part.strip().lower().removesuffix("int")
+    if pos in ("glasslfsmall", "glassrfsmall"):
+        return pos.removesuffix("small")
+    return "glassf" if pos == "glassc" and shader == "car_windsheild" else pos
+
+
+def inner_panes(parts):
+    positions = set()
+    for kind, model, mask, *_ in parts:
+        if kind != "InteriorWindows" or not model.draw_groups & COCKPIT:
+            continue
+        for m in model.meshes:
+            if m.material_id < 0 or not m.render_pass & 16 or not m.levels_of_detail & mask & LOD0:
+                continue
+            shader = model.materials[m.material_id].params.shader_name
+            if shader in PANE_SHADERS:
+                positions.add(pane_position(m.name.split("_")[0].lower(), shader))
+    return positions
+
+
+def window_role(kind, shader, part):
+    if shader == "carmirrors":
+        # Both sides can share one material called mirrorleft.
+        return {"wingmirrorl": "mirrorLeft", "wingmirrorr": "mirrorRight", "rearviewmirror": "mirrorMiddle"}.get(part)
+    if kind == "InteriorWindows" and (shader in PANE_SHADERS or shader in EDGE_GLASS):
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if kind == "Windows" and shader in PANE_SHADERS:
+        return "frontwindow" if pane_position(part, shader) == "glassf" else "window"
+    if shader == "car_windsheild" and part == "glassf":
+        return "frontwindow"
+    # Both glass programs bind the same tint and write the same transmission
+    # target. Use the shader before a slot name such as gls_clear (fh4-glass.md).
+    if shader == "car_rearglass" and part in ("glassr", "trunkglass"):
+        return "window"
+    if shader in ("car_window", "car_windsheild") and part.startswith("glass"):
+        return "window"
+    return None
+
+
+def role(kind, part, mat):
+    kind = part_type(kind)
+    name = mat.name.lower().split("|")[0]
+    if kind == "TireCompound":
+        return "tire"
+    if kind == "Brakes":
+        return "inner_rim"
+    if kind == "Wheels":
+        return "rim" if name == "wheel_emblem" else name
+    shader = mat.params.shader_name
+    if pane := window_role(kind, shader, part):
+        return pane
+    if name == "brake_and_tail_light":
+        return "drlbrakered"
+    if gauge_art(mat):
+        return "gauge_emissive"
+    if name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters:
+        return "cockpit_badge"
+    if lamp := emitter_role(kind, part, name, mat.params):
+        return lamp
+    if lens(kind, part, mat):
+        return "detail_glass_fh4"
+    if name in {"gls_clear", "backfacinggeo"}:
+        return None
+    if name == "gls_winddow" and part == "glassf":
+        return "frontwindow"
+    fallback = "interior" if section_name(kind, part) in ("interior", "steering_wheel") else "dsf_trim_art"
+    if fallback == "dsf_trim_art" and getattr(mat, "primary_paint", False):
+        fallback = "body_fh4"
+    # car_limotintglass writes only the opaque reflection target. Reuse the
+    # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
+    if fallback == "dsf_trim_art" and shader == "car_limotintglass":
+        fallback = "black_glass"
+    return ROLES.get(name, fallback)
+
+
+def swatch(ns, mat):
+    if (colour := getattr(mat, "wheel_paint", None)) is not None:
+        return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
+    # This reflection-only program has no diffuse term (fh4-glass.md).
+    # Cockpit trim samples the sheet, including the black_glass technique.
+    if mat.params.shader_name == "car_limotintglass":
+        return (0, 0, 0)
+    keys = ns["ShaderParameterName"]
+    params = mat.params.parameters
+    # Named diffuse constants from the reference reader, then the glass tint.
+    for k in (
+        keys.DiffuseColorAColorParam,
+        keys.ColorColorParam,
+        keys.ColorGroupColorParam,
+        keys.DiffuseColorGroupColorParam,
+        keys.DiffuseColorColorParam,
+        keys.UniqueBaseColorColorParam,
+        keys.PaintColorGroupColorParam,
+        keys.PaintColorColorParam,
+        GLASS_TINT,
+        3272132913,  # RX-7 turn_signal and wheel_emblem RGBA
+    ):
+        if k in params:
+            return tuple(round(paint.linear_to_srgb(x) * 255) for x in params[k].value[:3])
+    return None
+
+
+# FH4 RX-7 int_gauges / int_symbols diffuse and int_ch1_normdiffuseopacity mask hashes.
+# Sheet layout is internal. Leave the bottom 256 rows for solid swatches.
+DIFFUSE = 2165207588
+OPACITY = 1770825295
+SIZE = 2048
+ART = {
+    "gayge_001": (DIFFUSE, 0, 0, 2048, 1024),
+    "symbols": (DIFFUSE, 0, 1024, 768, 768),
+    "symbols_embossed": (OPACITY, 768, 1024, 512, 512),
+    "leather_embossedch1_001": (OPACITY, 768, 1536, 512, 128),
+    "int_symbolscustom_001": (OPACITY, 1280, 1024, 256, 256),
+    "rivet_003": (OPACITY, 1280, 1280, 256, 256),
+    "heater_mask": (OPACITY, 1536, 1024, 512, 512),
+}
+
+
+def gauge_art(mat):
+    texture = mat.params.parameters.get(DIFFUSE)
+    return texture is not None and "gauges_diff" in texture.path.lower()
+
+
+def signed_mask(data):
+    """DXGI_FORMAT_BC4_SNORM, D3D block palette and 3-bit selectors, as opacity."""
+    height, width = struct.unpack_from("<II", data, 12)
+    rows, cols = (height + 3) // 4, (width + 3) // 4
+    blocks = np.frombuffer(data, dtype="<u8", count=rows * cols, offset=148)
+    a, b = (np.maximum(-127, ((blocks >> shift) & 255).astype(np.int8).astype(np.float64)) for shift in (0, 8))
+    palette = [a, b]
+    for i in range(1, 7):
+        high = ((7 - i) * a + i * b) / 7
+        low = ((5 - i) * a + i * b) / 5 if i < 5 else (-127 if i == 5 else 127)
+        palette.append(np.where(a > b, high, low))
+    selectors = (blocks[:, None] >> (16 + np.arange(16, dtype=np.uint64) * 3)) & 7
+    pixels = np.take_along_axis(np.stack(palette, axis=1), selectors.astype(np.intp), axis=1)
+    pixels = pixels.reshape(rows, cols, 4, 4).transpose(0, 2, 1, 3).reshape(rows * 4, cols * 4)
+    return Image.fromarray(np.rint(np.clip(pixels[:height, :width] / 127, 0, 1) * 255).astype(np.uint8))
+
+
+EXTERIOR = 0x01
+COCKPIT = 0x02
+LOD0 = 0x02
+
+
+# Preserve the pane names understood by glass.slot_for without changing the
+# exterior damage plan. Mid and rear door windows need independent UV frames.
+DRIVER_PANELS = {
+    **PANELS,
+    "glasslm": "glassLM",
+    "glassrm": "glassRM",
+    "glasslr": "glassLR",
+    "glassrr": "glassRR",
+    "glasst": "glassT",
+}
+
+
+def driver_binding(kind, part, mat, name, tech):
+    if tech == "detail_glass_fh4":
+        # The native lens passes exist only outside. DSF's cockpit glass
+        # recognises lamp covers by technique, glass_link by section name.
+        return ("light_cover" if name == "body" else name), "glass"
+    if kind in ("Windows", "InteriorWindows"):
+        shader = mat.params.shader_name
+        if shader in PANE_SHADERS or shader in EDGE_GLASS:
+            pos = pane_position(part, shader)
+            return DRIVER_PANELS.get(pos, "window_" + pos), "frontwindow" if pos == "glassf" else "window"
+        if kind == "InteriorWindows":
+            return "window_trim", tech
+    return name, tech
+
+
+def heater_mask(part, mat):
+    if part in ("glassr", "glassrint") and mat.params.shader_name == "ch1_alphablend":
+        opacity = mat.params.parameters.get(OPACITY)
+        if opacity and "defrostlines_" in opacity.path.lower():
+            return opacity
+    return None
+
+
+def driver_draw(kind, part, mesh, mat, panes):
+    """Keep a single pane for DSF and only supported inside window passes."""
+    if kind not in ("Windows", "InteriorWindows"):
+        return True
+    shader = mat.params.shader_name
+    if shader in PANE_SHADERS:
+        return kind == "InteriorWindows" or pane_position(part, shader) not in panes
+    if shader in EDGE_GLASS or shader == "carmirrors":
+        return True
+    # Both attachments carry masked and transparent overlays. A 0x11
+    # opaque base can also have "livery" in its name (fh4-glass.md).
+    if mesh.render_pass == 0x11:
+        return not part.endswith("tircockpit")
+    return heater_mask(part, mat) is not None
+
+
+def selected_meshes(kind, model, mask, panes):
+    """Use the same view, pass and LOD selection for sheet planning and geometry."""
+    for mesh in model.meshes:
+        if (
+            mesh.material_id < 0
+            or not mesh.render_pass & 16
+            or (kind in ("Wheels", "TireCompound") and mesh.render_pass & 4)
+        ):
+            continue
+        lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
+        part = mesh.name.split("_")[0].strip().lower()
+        mat = model.materials[mesh.material_id]
+        driver = driver and driver_draw(kind, part, mesh, mat, panes)
+        if lods or driver:
+            yield mesh, part, mat, lods, driver
+
+
+def view_lods(kind, groups, mask):
+    """The driving views share one source detail level, not one parts list."""
+    exterior = exterior_lods(mask) if groups & EXTERIOR and kind != "InteriorWindows" else []
+    return exterior, bool(groups & COCKPIT and mask & LOD0)
+
+
+def exterior_lods(mask):
+    # The closest exterior uses FH4 LOD0. The other four use matching
+    # numbered coarser LODs. Count only those same draws when packing art.
+    return [lod for lod in (1, 2, 3, 4, 5) if mask & (2 << (0 if lod == 1 else lod))]
+
+
+class Sheets:
+    """In-memory diffuse textures, kept out of the disc cache."""
+
+    def __init__(self, ns):
+        self.ns = ns
+        self.cells = {}
+        self.lens_cells = {}
+        self.images = {}
+        self.paths = {}
+        self.counts = defaultdict(int)
+        self.unresolved = set()
+
+    def plan(self, parts, panes):
+        # Count actual source images before allocating any UVs. A family owns
+        # its ART rectangle, divided into independent cells when needed.
+        paths = defaultdict(set)
+        for kind, model, mask, *_ in parts:
+            for _, part, mat, _, _ in selected_meshes(kind, model, mask, panes):
+                name = "gayge_001" if gauge_art(mat) else mat.name.lower().split("|")[0]
+                if opacity := heater_mask(part, mat):
+                    paths["heater_mask"].add(opacity.path.casefold())
+                if name in ART and (param := mat.params.parameters.get(ART[name][0])):
+                    paths[name].add(param.path.casefold())
+        self.counts.update({name: len(group) for name, group in paths.items()})
+
+    def texture(self, path):
+        dds = self.ns["Texture"].from_path(path)
+        # DDS_HEADER_DXT10 starts after magic plus the 124-byte DDS_HEADER.
+        data = dds.buffer
+        if data[84:88] == b"DX10":
+            fmt = struct.unpack_from("<I", data, 128)[0]
+            if fmt == 81:
+                return signed_mask(data)
+            # BC1/2/3_UNORM_SRGB share UNORM block layouts (DXGI_FORMAT).
+            # Pillow needs the linear format tag to return the encoded bytes.
+            if fmt in (72, 75, 78):
+                data = bytearray(data)
+                struct.pack_into("<I", data, 128, fmt - 1)
+        return Image.open(io.BytesIO(data))
+
+    def lens_uv(self, params, tint, samples):
+        path, minimum = params[LENS_MASK].path, params[LENS_MIN].value
+        # Free sheet strip below the heater and rivet masks. At most three
+        # bindings per stock car, each at most 256 square (fh4-lenses.md).
+        key = path.casefold(), tint, minimum
+        cell = self.lens_cells.setdefault(key, len(self.lens_cells))
+        pos = 1280 + cell * 256, 1536
+        if pos not in self.images:
+            src = self.texture(path)
+            if max(src.size) > 256 or pos[0] + src.width > SIZE:
+                raise ValueError("FH4 lamp mask exceeds sheet space")
+            self.images[pos] = lens_filter(src, tint, minimum)
+        return atlas_uv(samples, *pos, *self.images[pos].size)
+
+    def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
+        if lamp_lens:
+            # The native filter multiplies by the sampled RGB. Encode the
+            # linear tint once for the Lights sRGB sampler.
+            tint = mat.params.parameters[GLASS_TINT].value
+            if masked_lens(mat):
+                return self.lens_uv(mat.params.parameters, tint, samples)
+            rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
+            return self.solid(rgb, count)
+        name = "heater_mask" if heater else mat.name.lower().split("|")[0]
+        params = mat.params.parameters
+        if gauge_art(mat):
+            name = "gayge_001"
+        if name in ART and ART[name][0] in params:
+            key, x, y, w, h = ART[name]
+            path = params[key].path.casefold()
+            slot = self.paths.setdefault((name, path), sum(n == name for n, _ in self.paths))
+            total = self.counts[name] or 1
+            if slot >= total:
+                raise ValueError(f"Multiple textures in FH4 sheet slot {name}")
+            columns = math.ceil(math.sqrt(total))
+            w //= columns
+            h //= math.ceil(total / columns)
+            x += slot % columns * w
+            y += slot // columns * h
+            if (x, y) not in self.images:
+                src = self.texture(params[key].path)
+                im = src.convert("RGBA")
+                if key == OPACITY:
+                    colour = swatch(self.ns, mat) if heater else None
+                    im = Image.new("RGBA", src.size, colour or "white")
+                    im.putalpha(src.convert("L"))
+                self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
+            uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
+            return atlas_uv(uv, x, y, w, h)
+        rgb = swatch(self.ns, mat)
+        if rgb is None:
+            self.unresolved.add(name)
+            rgb = (255, 255, 255)
+        return self.solid(rgb, count)
+
+    def solid(self, rgb, count):
+        k = self.cells.setdefault(rgb, len(self.cells))
+        if k >= 128:
+            raise ValueError("too many source swatches")
+        return [((k % 16 + 0.5) / 16, (k // 16 + 56.5) / 64)] * count
+
+    def finish(self):
+        self.sheet = Image.new("RGBA", (SIZE, SIZE))
+        for pos, im in self.images.items():
+            self.sheet.paste(im, pos)
+        for rgb, i in self.cells.items():
+            x, y = i % 16 * SIZE // 16, (56 + i // 16) * SIZE // 64
+            self.sheet.paste((*rgb, 255), (x, y, x + SIZE // 16, y + SIZE // 64))
+        self.raw = self.sheet.tobytes()
+        print("Unresolved swatches:", sorted(self.unresolved))
+
+
+def decode(model, mesh, shift=0):
+    _, faces, points, normals, start, _ = model.process_mesh(mesh)
+    if np.shape(points) != (len(points), 3) or np.shape(normals) != np.shape(points) or not len(points):
+        raise ValueError(f"Invalid positions or normals in {mesh.name}")
+    if np.shape(faces) != (len(faces), 3) or not len(faces):
+        raise ValueError(f"Invalid triangles in {mesh.name}")
+    xyz = np.asarray(points, dtype=float)[:, [0, 2, 1]] * (-1, 1, 1)
+    nrm = np.asarray(normals)[:, [0, 2, 1]] * (-1, 1, 1)
+    xyz[:, 0] += shift
+    indices = np.asarray(faces, dtype=np.int64)
+    if not np.isfinite(xyz).all() or not np.isfinite(nrm).all() or indices.min() < 0 or indices.max() >= len(points):
+        raise ValueError(mesh.name)
+    return xyz, nrm, start, indices.ravel()
+
+
+def tiled_uv(xyz, normals, indices, uv):
+    """Cut each face at whole repeats before putting its UVs in a single atlas cell."""
+    from dsfforza.convert.forza2dsf.calipers import _split_poly
+
+    if np.all((uv >= 0) & (uv <= 1)):
+        return xyz, normals, indices, uv
+    points, directions, faces, coords = [], [], [], []
+    for tri in indices.reshape(-1, 3):
+        src = uv[tri]
+        polys = [list(zip(np.eye(3), src, strict=True))]
+        for axis, values in enumerate(src.T):
+            for line in range(math.floor(values.min()) + 1, math.ceil(values.max())):
+                polys = [piece for poly in polys for piece in _split_poly(poly, axis, line)]
+        for poly in polys:
+            weights, samples = map(np.asarray, zip(*poly, strict=True))
+            base = len(points)
+            points.extend(weights @ xyz[tri])
+            directions.extend(weights @ normals[tri])
+            coords.extend(samples - np.floor(samples.min(axis=0)))
+            for j in range(1, len(poly) - 1):
+                faces.extend((base, base + j, base + j + 1))
+    directions = np.asarray(directions)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    return np.asarray(points), directions, np.asarray(faces), np.asarray(coords)
+
+
+def heater_lines(xyz, normals, indices, v, mask):
+    """Clip a tiled binary row mask into geometry, preserving the source triangle winding."""
+    from dsfforza.convert.forza2dsf.calipers import _split_poly
+
+    if mask.ndim != 2 or not np.all(mask == mask[:, :1]) or not np.isin(mask, (0, 255)).all():
+        raise ValueError("Unsupported heater opacity mask")
+    edges = np.flatnonzero(np.diff(np.r_[False, mask[:, 0] == 255, False]))
+    bands = edges.reshape(-1, 2) / len(mask)
+    points = []
+    directions = []
+    faces = []
+    basis = np.eye(3)
+    for tri in indices.reshape(-1, 3):
+        values = v[tri]
+        low, high = values.min(), values.max()
+        for offset in range(math.floor(low), math.floor(high) + 1):
+            for start, end in bands + offset:
+                if (high <= start and low < start) or low >= end:
+                    continue
+                poly = [(b, np.array([0.0, y])) for b, y in zip(basis, values, strict=True)]
+                if low < start:
+                    poly = _split_poly(poly, 1, start)[-1]
+                if high > end:
+                    poly = _split_poly(poly, 1, end)[0]
+                weights = np.array([b for b, _ in poly])
+                base = len(points)
+                points.extend(weights @ xyz[tri])
+                directions.extend(weights @ normals[tri])
+                for j in range(1, len(poly) - 1):
+                    faces.extend((base, base + j, base + j + 1))
+    if not faces:
+        return xyz[:0], normals[:0], indices[:0]
+    directions = np.asarray(directions)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    return np.asarray(points), directions, np.asarray(faces)
+
+
+def indicator_faces(xyz, indices):
+    """Merged markerL|markerR submeshes share one material. Split at the centre plane."""
+    triangles = indices.reshape(-1, 3)
+    x = xyz[triangles, 0]
+    if ((x.min(axis=1) < 0) & (x.max(axis=1) > 0)).any():
+        raise ValueError("Indicator triangle crosses vehicle centre")
+    left = x.mean(axis=1) < 0
+    for mask, side in ((left, "left"), (~left, "right")):
+        if mask.any():
+            used, local = np.unique(triangles[mask].ravel(), return_inverse=True)
+            yield "indicator_" + side, used, local
+
+
+def add(sections, name, lod, tech, vertices, indices):
+    zero = (0.0, 0.0, 0.0)
+    sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
+    pool = sec.lod_vertices if lod else sec.lod0_vertices
+    sub = carbin.SubSection(tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist())
+    pool.extend(vertices)
+    sec.subsections.append(sub)
+
+
+def spindle(name):
+    # Wheel model bindings in the older scene variant use hubLF/RF/LR/RR.
+    return "spindle" + name[3:] if name.startswith("hub") else name
+
+
+def _placeholders(lib, scene):
+    # On all four three-wheelers a dummy binding supplies a badge only.
+    # The real wheel can be on either side. See research/fh4-tyres.md.
+    bindings = {spindle(m.bone_name): m for m in scene.part_wheels.models}
+    hidden = set()
+    for axle in ("F", "R"):
+        pair = [bindings["spindle" + side + axle] for side in ("L", "R")]
+        if pair[0].path == pair[1].path:
+            continue
+        for md in pair:
+            model = lib.model(lib.read(md.path))
+            names = {
+                model.materials[m.material_id].name.lower().split("|")[0]
+                for m in model.meshes
+                if m.render_pass & 16
+                and not m.render_pass & 4
+                and m.material_id >= 0
+                and exterior_lods(m.levels_of_detail & md.levels_of_detail)
+            }
+            if names and all(name.startswith("wheel_badge") for name in names):
+                hidden.add(spindle(md.bone_name))
+    if len(hidden) > 1:
+        raise ValueError(f"Unsupported placeholder wheel layout: {sorted(hidden)}")
+    return hidden
+
+
+def _axle_binding(hidden, axle):
+    left, right = "spindleL" + axle, "spindleR" + axle
+    return (right if left in hidden else left), (left in hidden or right in hidden)
+
+
+def _wheel_models(lib, scene, source, size, hidden, *, rear):
+    bone, single = _axle_binding(hidden, "R" if rear else "F")
+    width, aspect, rim = size
+    wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
+    spindle_x = None
+    if wheel.draw_groups & 1:
+        model = fh4_paint.apply(lib, wheel, wheel=True)
+        # SetWheelAndTireTransforms attaches the rotor to the rim's local
+        # spindle before applying the stock track. See research/fh4-tyres.md.
+        if not single:
+            (spindle_x,) = (b.transform[3][0] for b in model.skeleton.bones if b.name == "spindle")
+        model.set_weights(((rim - 10) / 14, (1 - width / 1000) / 0.9), 1)
+        yield "Wheels", model, wheel.levels_of_detail, -width / 2000, rear
+    # FH4 TireCompound morph basis. The paired LR model already contains
+    # both tyres on one spindle, at the combined axle-specific width.
+    model = lib.model(source)
+    model.set_weights(((width * aspect / 100 - 225 + rim * 12.7) / 275, (rim - 10) / 14, 0, 0, 0), width / 1000)
+    yield "TireCompound", model, 127, -width / 2000, rear
+    for md in scene.part_brakes.models if scene.part_brakes is not None else ():
+        if spindle(md.bone_name) == bone and "rotor" in md.path.lower():
+            # The single wheel is centred on the vehicle. Its scene
+            # translation is not an outer face. Project the brake offset
+            # onto the wheel axis (reversed for the right-side model).
+            x = md.transform[3][0]
+            if single:
+                shift = x * wheel.transform[0][0]
+            else:
+                offset = spindle_x if spindle_x is not None else x - wheel.transform[3][0]
+                shift = offset - width / 2000
+            yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, shift, rear
+
+
+def models(lib, scene, cars, spec, *, hidden=()):
+    for md in stock(scene):
+        kind = part_type(md.type)
+        if not md.draw_groups & (EXTERIOR | COCKPIT) or kind in ("ControlArm", "Plate", "Wheels"):
+            continue
+        if md.bone_name != "<root>":
+            raise ValueError(md.bone_name)
+        model = fh4_paint.apply(lib, md)
+        model.draw_groups = md.draw_groups
+        yield kind, model, md.levels_of_detail, 0, False
+    name = spec.tyre_model
+    with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{name}.zip") as z:
+        common = f"tireL_{name}.modelbin"
+        split = common.casefold() not in {path.casefold() for path in z.namelist()}
+        front = z.read(member(z, f"tireLF_{name}.modelbin" if split else common))
+        rear = z.read(member(z, f"tireLR_{name}.modelbin")) if split else front
+    yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False)
+    # The single-wheel axle and opposite pair use different rims even
+    # with one shared tyre source. See research/fh4-tyres.md.
+    if split or hidden:
+        yield from _wheel_models(lib, scene, rear, spec.rear_tyre or spec.tyre, hidden, rear=True)
+
+
+def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
+    p = {spindle(m.bone_name): m.transform[3] for m in scene.part_wheels.models}
+    ends = {"spindleLF", "spindleLR", "spindleRF", "spindleRR"}
+    middle = None
+    if set(p) == ends | {"spindleLM", "spindleRM"}:
+        # Non-front wheels use the rear track in the FH4 presentation transform.
+        outer = layout.rear_outer if layout else abs(p["spindleRM"][0] - p["spindleLM"][0])
+        mid = layout.middle_z if layout else None
+        middle = (outer, mid if mid is not None else -p["spindleLM"][2])
+    elif set(p) != ends:
+        raise ValueError(f"Unsupported spindle layout: {sorted(p)}")
+    front_bone, single_front = _axle_binding(hidden, "F")
+    rear_bone, single_rear = _axle_binding(hidden, "R")
+    front, rear = p[front_bone], p[rear_bone]
+    radius, width = tyre_size(wheel)
+    if layout:
+        # Stock Model*TrackOuter spans the outside faces. DSF subtracts the
+        # fitted width once per axle. Database Z is already in model space.
+        span, rear_span = layout.front_outer, layout.rear_outer
+        wheelbase, mid_z = layout.wheelbase, layout.mid_z
+        source = "FH4 stock Data_CarBody track and wheelbase, scene spindle height"
+    else:
+        # Partial exports have no stock body. A badge on a three-wheeler
+        # cannot locate an outer tyre face. Use the real tyre's own width.
+        widths = tyre_widths or (width, width)
+        span = widths[0] if single_front else abs(p["spindleRF"][0] - p["spindleLF"][0])
+        rear_span = widths[1] if single_rear else abs(p["spindleRR"][0] - p["spindleLR"][0])
+        wheelbase, mid_z = front[2] - rear[2], -(front[2] + rear[2]) / 2
+        source = "FH4 spindle transforms"
+        if single_front or single_rear:
+            source += " + single tyre width"
+    return CarDims(
+        wheelbase, mid_z, span, radius, width, source, radius - front[1], rear_span, tyre_centre(wheel), middle
+    )
+
+
+class ClipData(gr._Data):
+    """FH4 RX-7 writes uncompressed LE64 sections. Reuse the typed curve reader."""
+
+    def __init__(self, blob):
+        if len(blob) < 456 or blob[:16] != bytes.fromhex("e59b495e6f631f141e13eba990beedc4"):
+            raise ValueError("expected LE64 GR2")
+        version, length, crc, table, count, _, _, section, offset, tag = struct.unpack_from("<10I", blob, 32)
+        if (
+            (version, table, count, section, offset, tag) != (7, 72, 8, 0, 0, 0x80000039)
+            or len(blob) != length
+            or zlib.crc32(blob[104:]) != crc
+        ):
+            raise ValueError("unexpected FH4 GR2 header")
+        codec, pos, n, size, _, _, _, reloc, num = struct.unpack_from("<9I", blob, 104)
+        if codec or n != size or pos + n > length or reloc + num * 12 > length:
+            raise ValueError("bad raw GR2 section")
+        self.data = blob[pos : pos + n]
+        self.links = {}
+        for src, target, dest in struct.iter_unpack("<III", blob[reloc : reloc + 12 * num]):
+            if src + 8 > size or src in self.links or target not in (0, 6):
+                raise ValueError("bad relocation")
+            self.links[src] = target, dest
+
+
+def motion(z, name, bone):
+    data = ClipData(z.read(member(z, "Animations/" + name + ".gr2")))
+    (animation,) = data.refs(120)
+    duration, _step = data.read(animation + 8, "ff")
+    tracks = [b for pos in data.refs(animation + 20) for b in data.array(pos + 20, 60) if data.name(b) == bone]
+    (base,) = tracks
+    track = gr.Track(*(gr._curve(data, data.ptr(base + off), dim) for off, dim in ((20, 4), (36, 3), (52, 9))))
+    return duration, track, data.basis()
+
+
+def pivot(model, mesh):
+    x, y, z, _ = model.skeleton.bones[mesh.bone_index].transform[3]
+    return (x, y, -z)
+
+
+def popups(z, pivots):
+    tracks = {}
+    for name in sorted(k for k in pivots if k.startswith("headlight")):
+        side = name[len("headlight")]
+        bone = "boneHeadlight" + name[len("headlight") :]
+        seconds, track, basis = motion(z, "headlight" + side + "_open", bone)
+        origin = track.matrix(0)
+        inv = np.linalg.inv(origin)
+        rot = []
+        disp = []
+        ticks = round(seconds * active_aero._TICKS)
+        if ticks <= 0:
+            raise ValueError("Expected a positive headlamp clip duration")
+        for i in range(ticks + 1):
+            t = i / active_aero._TICKS
+            pose = track.matrix(seconds * i / ticks)
+            # The mesh pivot is the first pose's origin. Send its movement
+            # in the same reflected file basis as the relative rotation.
+            movement = basis[:3, :3] @ (pose[:3, 3] - origin[:3, 3])
+            matrix = basis @ pose @ inv @ basis
+            rv = active_aero._rotvec(matrix)
+            if rv is None:
+                raise ValueError("lamp rotation")
+            disp.append(panel_animation.Key(*movement, t))
+            rot.append(panel_animation.Key(*rv, t) if i else disp[-1])
+        tracks[name] = (
+            pivots[name],
+            panel_animation.Track(panel_animation.POPUP_HEADLAMP, tuple(disp), tuple(rot), active_aero._ZERO_TAIL),
+        )
+    return tracks
+
+
+def groups(tracks, _body, place, _donor):
+    return tuple(
+        active_aero.PanelGroup((name,), place.point(hinge), (track,), owner_role=37, reuse_owner=False)
+        for name, (hinge, track) in tracks.items()
+    )
+
+
+def needle_arc(first, last, basis):
+    # Rotation in the parent frame is last * conjugate(first). A reflected
+    # frame transforms a rotation axis as an axial vector, det(B) B axis.
+    first = first / np.linalg.norm(first)
+    last = last / np.linalg.norm(last)
+    xyz = first[3] * last[:3] - last[3] * first[:3] + np.cross(first[:3], last[:3])
+    rotation = basis[:3, :3]
+    axis = np.linalg.det(rotation) * rotation @ xyz
+    length = np.linalg.norm(axis)
+    if not np.isfinite(length) or not length:
+        raise ValueError("Invalid dial sweep")
+    sweep = math.degrees(2 * math.acos(float(np.clip(first @ last, -1, 1))))
+    return tuple((axis / length).tolist()), sweep
+
+
+def dial_inputs(z, speed_kmh, tach_rpm):
+    """Resolve scale and clip before separating a needle from the static cabin."""
+    scales = fh4_gsf.read_archive(z) if speed_kmh is None or tach_rpm is None else {}
+    inputs = {}
+    for family, limit in (("speed", speed_kmh / 1.609344 if speed_kmh else None), ("tach", tach_rpm)):
+        if limit is None and family not in scales:
+            continue
+        try:
+            _, track, basis = motion(z, family + "ometer", "bone" + family.title())
+            first, last = track.orientation.controls[[0, -1]]
+            axis, sweep = needle_arc(first, last, basis)
+        except (ValueError, IndexError, KeyError, struct.error):
+            if limit is not None:
+                raise
+            continue
+        source = "FH4 GR2 sweep and printed dial endpoints"
+        if limit is None:
+            limit = fh4_gsf.dial_limit(scales[family], family, sweep)
+            source = "FH4 GR2 sweep and GSF linear equation"
+        if limit is not None:
+            inputs[family] = (axis, sweep, limit, source)
+    return inputs
+
+
+def dial_bindings(parts, inputs):
+    """Only separate a complete needle with one pivot and a matching animated bone."""
+    pivots = {}
+    if not inputs:
+        return pivots
+    invalid = set()
+    for kind, model, mask, _shift, _rear in parts:
+        if kind not in ("Dash", "Gauges") or not model.draw_groups & COCKPIT:
+            continue
+        for mesh in model.meshes:
+            if (
+                mesh.material_id < 0
+                or not mesh.render_pass & 16
+                or 1 not in exterior_lods(mesh.levels_of_detail & mask)
+            ):
+                continue
+            part = mesh.name.split("_")[0].lower()
+            bones = model.skeleton.bones
+            if not 0 <= mesh.bone_index < len(bones):
+                invalid.add(part)
+                continue
+            bone = bones[mesh.bone_index].name
+            for family in inputs:
+                expected = "bone" + family.title()
+                if part != family and bone != expected:
+                    continue
+                if (
+                    kind != "Dash"
+                    or part != family
+                    or bone != expected
+                    or not role(kind, part, model.materials[mesh.material_id])
+                ):
+                    invalid.add(family)
+                    continue
+                pos = pivot(model, mesh)
+                if pivots.setdefault(family, pos) != pos:
+                    invalid.add(family)
+    return {key: pos for key, pos in pivots.items() if key not in invalid}
+
+
+def gauges(inputs, pivots, cabin):
+    for family, (axis, sweep, limit, source) in inputs.items():
+        name = family + "_min"
+        if family not in pivots or name not in cabin:
+            continue
+        g = instruments.Gauge(family, pivots[family], axis, sweep, cabin[name])
+        cal = instruments.calibrate_gauge(g, None, limit)
+        cal.source = source
+        yield family, (g, cal)
+
+
+def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
+    if part == "steering" and model.skeleton.bones[mesh.bone_index].name == "boneSteeringWheelSpindle":
+        return "steering_wheel"
+    if kind == "PrimaryLights":
+        bone = model.skeleton.bones[mesh.bone_index].name
+        if bone.split("_")[0] in ("boneHeadlightL", "boneHeadlightR"):
+            name = "headlight" + bone[len("boneHeadlight") :]
+            if articulated:
+                hinge = pivot(model, mesh)
+                if pivots.setdefault(name, hinge) != hinge:
+                    raise ValueError(f"Conflicting {bone} pivots")
+            return name
+        if articulated and section_name(kind, part) in ("headlightL", "headlightR"):
+            return "body"
+    return section_name(kind, part)
+
+
+def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
+    xyz, nrm, start, indices = decode(model, mesh, shift)
+    opacity = mat.params.parameters.get(OPACITY)
+    heater = False
+    if heater_mask(part, mat):
+        v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)])[:, 1]
+        stripe_mask = np.asarray(sheets.texture(opacity.path))
+        if stripe_mask.ndim == 2 and np.all(stripe_mask == stripe_mask[:, :1]) and np.isin(stripe_mask, (0, 255)).all():
+            xyz, nrm, indices = heater_lines(xyz, nrm, indices, v, stripe_mask)
+        else:
+            heater = True
+    samples = None
+    mask = lamp_lens and masked_lens(mat)
+    if mask or heater or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
+        source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+        if mask:
+            source = source * mat.params.parameters[LENS_TILING].value
+        xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
+    uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
+    vertices = [carbin.Vertex(tuple(p), u, u, tuple(n)) for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)]
+    return xyz, vertices, indices, heater
+
+
+def detached_dash(xyz, indices, hubs):
+    # A cabin component beyond both the wheelbase AND the outer track cannot
+    # belong to the dashboard. All 783 scenes surveyed in research/fh4-import.md.
+    points = xyz[np.asarray(indices)]
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
+
+
+def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
+    hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
+    parts = list(models(lib, scene, cars, spec, hidden=hidden))
+    panes = inner_panes(parts)
+    pivots.update(dial_bindings(parts, inputs))
+    sheets.plan(parts, panes)
+    parts.reverse()
+    while parts:
+        kind, model, mask, shift, rear = parts.pop()
+        for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
+            name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
+            tech = role(kind, part, mat)
+            if not tech or tech.startswith("blur"):
+                continue
+            xyz, vertices, indices, heater = mesh_data(
+                model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4"
+            )
+            if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
+                continue
+            if heater:
+                tech = "cockpit_badge"
+            if tech.startswith("indicator_") and "|" in mesh.name:
+                for side, used, local in indicator_faces(xyz, indices):
+                    subset = [vertices[i] for i in used]
+                    for lod in lods:
+                        add(sections, name, lod, side, subset, local)
+                continue
+            for lod in lods:
+                add(sections, name, lod, tech, vertices, indices)
+            if driver and kind == "Dash" and part in inputs and part in pivots:
+                add(cabin, part + "_min", 0, tech, vertices, indices)
+                continue
+            if driver:
+                section, material = driver_binding(kind, part, mat, name, tech)
+                add(cabin, section, 0, material, vertices, indices)
+
+
+def read_car(cars, folder, spec, *, layout=None):
+    ns = reader()
+    sheets = Sheets(ns)
+    sections = {}
+    cabin = {}
+    pivots = {}
+    with contextlib.ExitStack() as stack:
+        z = stack.enter_context(zipfile.ZipFile(cars / (spec.media + ".zip")))
+        scene = scene_file(ns, z, spec.media)
+        if scene.ordinal != spec.ordinal:
+            raise ValueError("FH4 ordinal disagrees with specifications")
+        colours = palette(z.read(member(z, "ManufacturerColors.bin")))
+        has_clips = any(
+            n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
+        )
+        lib = Library(stack, cars, z, ns, spec.media)
+        hidden = _placeholders(lib, scene)
+        inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
+        read_parts(
+            lib, scene, cars, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden, inputs=inputs
+        )
+        tracks = popups(z, pivots) if has_clips else {}
+        dials = dict(gauges(inputs, pivots, cabin))
+    missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()
+    if missing:
+        raise ValueError(f"Missing stock sections: {sorted(missing)}")
+    sheets.finish()
+    wheel = [sections.pop("wheel")]
+    rear = sections.pop("rear_wheel", None)
+    body = list(sections.values())
+    inputs = SceneInputs(list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None)
+    if rear is not None:
+        rear.name = "wheel"
+        inputs.rear_wheel = [rear]
+    if rear is not None or (spec.rear_tyre and tuple(spec.rear_tyre) != tuple(spec.tyre)):
+        inputs.tyres = {}
+        for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre or spec.tyre)):
+            # Same Data_Car units and shared rear-part split as wheels.axle_tyres.
+            inputs.tyres[axle] = ((rim * 25.4 + 2 * width * aspect / 100) / 1000, width / 1000)
+    car = ForzaCar(spec.media, folder, body + wheel, body, wheel, scene=inputs)
+    dims = dimensions(
+        scene,
+        wheel,
+        layout=layout,
+        hidden=hidden,
+        tyre_widths=(spec.tyre[0] / 1000, (spec.rear_tyre or spec.tyre)[0] / 1000),
+    )
+    return car, dims, sheets, tracks

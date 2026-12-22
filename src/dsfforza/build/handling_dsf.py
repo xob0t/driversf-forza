@@ -169,7 +169,7 @@ def specs_from_forza(media: str, car: H.ForzaCar, dbs: list[Path] | None = None)
     """Real-world specs as vehicleStats states them: Data_Car SimPeakPower (100 W),
     SimPeakTorque (100 Nm), the vanilla body mass and year."""
     for db in dbs:
-        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
         row = con.execute(
             "SELECT SimPeakPower, SimPeakTorque, Year FROM Data_Car WHERE MediaName = ? COLLATE NOCASE", (media,)
         ).fetchone()
@@ -859,6 +859,7 @@ def context(
     car: H.ForzaCar | None = None,
     dbs: list[Path] | None = None,
     same_model: bool = False,
+    gamedbs: dict[str, Path] | None = None,
 ) -> Context:
     dbs = dbs or default_dbs()
     car = car or H.load_forza(media, dbs)
@@ -878,7 +879,7 @@ def context(
     neighbors = [fleet[host_id]] + [fleet[i] for i in ids if i != host_id and fits(i)][: FEEL_DONOR_COUNT - 1]
     rows = fit_set(fleet)
     scales = {pid: _scale(rows, pid) for pid in {p for g in FEEL_GROUPS.values() for p in g}}
-    info = HS.forza_info(media)
+    info = HS.forza_info(media, gamedbs=gamedbs)
     hrec = next((h for h in HS.survey() if h["id"] == host_id), None)
     family = bool(hrec) and HS.identity_score(hrec, info)[0] >= 30
     drive_donor = None
@@ -903,13 +904,14 @@ def context(
 
 
 def apply(
-    base: dict[int, float], host_id: int, media: str, dbs: list[Path], feel: str = "medoid", log=print
+    base: dict[int, float], host_id: int, media: str, dbs: list[Path], feel: str = "medoid", log=print, *, fh4=False
 ) -> tuple[dict[int, float], dict]:
     """port_car's entry point: the clone's VO3D (host values plus earlier edits) in, the
     DSF-first VO3D out, with a report."""
     fleet = load_fleet()
     car = H.load_forza(media, dbs)
-    order, same = ranked_hosts(media)
+    gamedbs = {"FH4": dbs[0]} if fh4 else None
+    order, same = ranked_hosts(media, gamedbs=gamedbs)
     # DSF_HANDLING_LOO=1 (test builds): treat the car as absent from DSF, as the
     # leave-one-out check does: no vanilla version of it among the feel donors, fleet
     # fits without it.
@@ -925,8 +927,15 @@ def apply(
         dbs=dbs,
         exclude=same if loo else frozenset(),
         same_model=host_id in same and not loo,
+        gamedbs=gamedbs,
     )
-    new, changes = build(ctx, feel=feel)
+    rules = None
+    if fh4 and car.top_speed_mph <= 0:
+        # Data_Car has zero for a missing speed (research/fh4-handling.md).
+        # Keep the existing host limit alone, never set a zero throttle cut.
+        rules = (SAME_MODEL_RULES if ctx.same_model else RULES) | {160: "H"}
+        log("  handling: no positive TopSpeed-mph, keeping host p160")
+    new, changes = build(ctx, rules=rules, feel=feel)
     out = dict(base)
     out.update(new)
     donors = sorted({rule.split(" from ")[1] for _, _, _, rule in changes if " from " in rule})
@@ -940,6 +949,7 @@ def apply(
     log(f"  handling (dsf): stat bars Speed {bars['Speed']}, Strength {bars['Strength']}, Drift {bars['Drift']}")
     return out, {
         "source": "dsf",
+        **({"game": "FH4", "host_speed_limit": rules is not None} if fh4 else {}),
         "host": host_id,
         "same_model": ctx.same_model,
         "changed": len(changes),
@@ -949,10 +959,12 @@ def apply(
     }
 
 
-def ranked_hosts(media: str, exclude_model_of: int | None = None) -> tuple[list[int], set[int]]:
+def ranked_hosts(
+    media: str, exclude_model_of: int | None = None, *, gamedbs: dict[str, Path] | None = None
+) -> tuple[list[int], set[int]]:
     """Host IDs best first (host_select), and the IDs of the car's own vanilla model."""
     hosts = HS.survey()
-    info = HS.forza_info(media)
+    info = HS.forza_info(media, gamedbs=gamedbs)
     same = {h["id"] for h in hosts if HS.identity_score(h, info)[0] >= 60}
     if exclude_model_of is not None:
         same.add(exclude_model_of)

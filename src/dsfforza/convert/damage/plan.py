@@ -1006,6 +1006,7 @@ class DamagePlan:
         r37_groups = [g for g in groups if g.owner_role == 37]
         if (
             any(t.kind == panel_animation.POPUP_HEADLAMP for g in r37_groups for t in g.tracks)
+            and not getattr(getattr(self.car, "scene", None), "panel_groups", None)
             and headlight_articulated(self.car.folder) is not True
         ):
             raise ValueError("no in-race source headlight")
@@ -3800,13 +3801,18 @@ class DamagePlan:
             for s in panel_subs[pair]:
                 by_material[s.material].append(s)
         merged = []
+        from dsfforza.convert.dsf_common import PAINT_LOD1
+
         for material, subs in by_material.items():
+            # Keep the exterior's native paint-panel draws for decoded scenes.
+            # See research/fh4-import.md, "Panel draws".
+            separate = material == PAINT_LOD1 and getattr(self.car, "scene", None) is not None
             groups, current = [], []
             lo = hi = None
             for s in sorted(subs, key=lambda s: s.base_vertex):
                 idx = builder.indices[s.first_index : s.first_index + s.index_count]
                 s_lo, s_hi = s.base_vertex + min(idx), s.base_vertex + max(idx)
-                if current and max(hi, s_hi) - min(lo, s_lo) > 0xFFFF:
+                if current and (separate or max(hi, s_hi) - min(lo, s_lo) > 0xFFFF):
                     groups.append((lo, current))
                     current, lo, hi = [], None, None
                 current.append(s)

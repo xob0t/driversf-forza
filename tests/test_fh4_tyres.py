@@ -1,0 +1,133 @@
+"""Stock FH4 axle-specific library meshes and wheel attachments."""
+
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import Mock, patch
+
+from dsfforza.convert import fh4
+from dsfforza.formats.fh4_db import AxleLayout
+
+
+def spindle(binding, x, z, path):
+    return Obj(
+        type="Wheels",
+        bone_name=binding,
+        draw_groups=1,
+        levels_of_detail=127,
+        path=path,
+        transform=[None, None, None, (x, 0.1, z, 1)],
+    )
+
+
+def model(source):
+    return Obj(
+        source=source,
+        set_weights=Mock(),
+        skeleton=Obj(bones=[Obj(name="spindle", transform=[None, None, None, (0.1, 0, 0, 1)])]),
+        materials=[Obj(name="wheel_badge3" if source == "badge" else "inner_rim")],
+        meshes=[Obj(render_pass=16, levels_of_detail=3, material_id=0)],
+    )
+
+
+class StockWheels(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cars = Path(temp.name)
+        self.path = self.cars / "_library/scene/tires/tire_pair.zip"
+        self.path.parent.mkdir(parents=True)
+        self.spec = Obj(tyre_model="pair", tyre=(235, 85, 16), rear_tyre=(475, 40, 16))
+        self.lib = Obj(read=lambda name: name, model=model)
+        self.front = spindle("hubLF", -0.9, 1.5, "front")
+        self.right = spindle("hubRF", 0.9, 1.5, "front")
+        self.left_rear = spindle("spindleLR", 1.1, -1.5, "rear")
+        self.right_rear = spindle("spindleRR", -1.1, -1.5, "rear")
+        self.scene = Obj(
+            parts=[],
+            upgradable_parts=[],
+            part_brakes=None,
+            part_wheels=Obj(models=[self.front, self.right, self.left_rear, self.right_rear]),
+        )
+
+    def dims(self, **kwargs):
+        with (
+            patch.object(fh4, "tyre_size", return_value=(0.4, 0.235)),
+            patch.object(fh4, "tyre_centre", return_value=(0, 0, 0)),
+        ):
+            return fh4.dimensions(self.scene, [], **kwargs)
+
+    def test_both_pairs_are_unsigned(self):
+        self.front.transform[3], self.right.transform[3] = self.right.transform[3], self.front.transform[3]
+        d = self.dims()
+        self.assertEqual((d.track_outer, d.rear_track_outer), (1.8, 2.2))
+
+    def test_stock_track_overrides_scene_even_with_paired_wheels(self):
+        layout = AxleLayout(1.7, 2.1, 3.2, -0.25, 0.35)
+        d = self.dims(layout=layout)
+        self.assertEqual((d.wheelbase, d.mid_z), (3.2, -0.25))
+        self.assertEqual((d.track_outer, d.rear_track_outer), (1.7, 2.1))
+        self.assertAlmostEqual(d.track, 1.7 - 0.235)
+        self.scene.part_wheels.models.extend(
+            [spindle("spindleLM", -1, -0.5, "rear"), spindle("spindleRM", 1, -0.5, "rear")]
+        )
+        self.assertEqual(self.dims(layout=layout).middle_axle, (2.1, 0.35))
+        partial = AxleLayout(1.7, 2.1, 3.2, -0.25)
+        self.assertEqual(self.dims(layout=partial).middle_axle, (2.1, 0.5))
+        self.assertEqual(self.dims().middle_axle, (2, 0.5))
+
+    def test_rotor_follows_local_rim_spindle(self):
+        self.scene.part_brakes = Obj(models=[spindle("spindleLF", -0.65, 1.5, "rotor")])
+        parts = list(fh4._wheel_models(self.lib, self.scene, b"tyre", self.spec.tyre, (), rear=False))
+        self.assertEqual(parts[-1][0], "Brakes")
+        self.assertAlmostEqual(parts[-1][3], 0.1 - 0.235 / 2)
+
+    def test_rotor_uses_scene_offset_when_rim_is_hidden(self):
+        self.front.draw_groups = 2
+        self.scene.part_brakes = Obj(models=[spindle("spindleLF", -0.65, 1.5, "rotor")])
+        parts = list(fh4._wheel_models(self.lib, self.scene, b"tyre", self.spec.tyre, (), rear=False))
+        self.assertEqual([p[0] for p in parts], ["TireCompound", "Brakes"])
+        self.assertAlmostEqual(parts[-1][3], -0.65 - (-0.9) - 0.235 / 2)
+
+    def test_two_tyre_models_use_own_rims_and_morphs(self):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireLF_PAIR.modelbin", b"front tyre")
+            z.writestr("tireLR_PAIR.modelbin", b"rear tyre")
+        parts = list(fh4.models(self.lib, self.scene, self.cars, self.spec))
+        self.assertEqual([p[1].source for p in parts], ["front", b"front tyre", "rear", b"rear tyre"])
+        self.assertEqual([p[4] for p in parts], [False, False, True, True])
+        self.assertEqual([p[3] for p in parts], [-0.1175, -0.1175, -0.2375, -0.2375])
+        for index, width in [(1, 0.235), (3, 0.475)]:
+            self.assertEqual(parts[index][1].set_weights.call_args.args[1], width)
+
+    def test_incomplete_pair_fails(self):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireLF_PAIR.modelbin", b"front tyre")
+        with self.assertRaisesRegex(ValueError, "tireLR_pair"):
+            list(fh4.models(self.lib, self.scene, self.cars, self.spec))
+
+    def test_single_rear_uses_real_spindle_and_stock_body(self):
+        self.left_rear.path = "badge"
+        self.left_rear.transform[3] = (0.2, 0.1, -1.8, 1)
+        self.right_rear.transform[0] = (-1, 0, 0, 0)
+        self.scene.part_brakes = Obj(models=[spindle("spindleRR", -0.01, -1.5, "rotor")])
+        hidden = fh4._placeholders(self.lib, self.scene)
+        self.assertEqual(hidden, {"spindleLR"})
+        d = self.dims(hidden=hidden, layout=AxleLayout(1.8, 0.476, 3, 0))
+        self.assertEqual((d.wheelbase, d.rear_track_outer), (3.0, 0.476))
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireL_pair.modelbin", b"shared")
+        parts = list(fh4.models(self.lib, self.scene, self.cars, self.spec, hidden=hidden))
+        self.assertEqual([p[1].source for p in parts], ["front", b"shared", "rear", b"shared", "rotor"])
+        self.assertEqual(parts[-1][3], 0.01)
+
+    def test_single_front_fallback_without_database(self):
+        self.right.path = "badge"
+        self.right.transform[3] = self.front.transform[3]
+        hidden = fh4._placeholders(self.lib, self.scene)
+        self.assertEqual(hidden, {"spindleRF"})
+        self.assertEqual(self.dims(hidden=hidden).track_outer, 0.235)
+        self.assertEqual(self.dims(hidden=hidden, tyre_widths=(0.14, 0.14)).track_outer, 0.14)
+        self.assertEqual(self.dims(hidden=hidden, layout=AxleLayout(0.24, 2, 3, 0)).track_outer, 0.24)

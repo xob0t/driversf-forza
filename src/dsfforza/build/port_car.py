@@ -1133,13 +1133,19 @@ def build_car(
             exterior_check=lambda vehc: check(vehc, 2)[1],
             recover_cabin=spool_limits.recover_cabin,
             full_check=((lambda vehc: check(vehc, 0)[1]) if interior_ok and exterior_ok else None),
-            gamedbs=[gamedb] if gamedb else [],
+            # FH4 supplies its own scene geometry and materials. Disc camera
+            # and damage readers have not been verified against the PC fields.
+            # Use the PC export only in post-conversion.
+            gamedbs=[gamedb] if gamedb and game != "FH4" else [],
             glass_links=args.glass_links,
             same_vehicle_host=same_vehicle,
             plates=not getattr(args, "no_plates", False),
             exhaust=not getattr(args, "no_exhaust", False),
             split_rear_wheel=not getattr(args, "no_rear_wheel_part", False),
             cockpit_opts=cockpit.CockpitOptions(
+                # FH4 has a complete cockpit draw group including its own outer panels.
+                shell=game != "FH4",
+                headlights=game == "FH4",
                 mdxn_limit=mdxn_max[1],
                 read_limit=read_limit,
                 atlas_size=atlas_size,
@@ -1159,7 +1165,9 @@ def build_car(
             from dsfforza.convert import damage
 
             opts.damage, opts.damage_opts = True, damage.DamageOptions(hull=args.damage == "hull")
-            if animation is not None:
+            if getattr(car, "scene", None) is not None:
+                opts.active_aero = car.scene.panel_groups
+            elif animation is not None:
                 from dsfforza.convert import active_aero
 
                 opts.active_aero = lambda body, place, donor: active_aero.all_groups(animation, body, place, donor)
@@ -1340,8 +1348,8 @@ def apply_handling(
 ) -> dict:
     """Replace the clone's VO3D. mode "dsf" (default, src/dsfforza/build/handling_dsf.py): the host's
     VO3D changed only where Reflections' own fleet rules say the car's specs require
-    it, with the steering/assist/tyre/suspension sets of the most typical of the three
-    best hosts. mode "forza" (src/dsfforza/build/handling.py): mass, inertia, torque curve, gearbox,
+    it, with steering/assist/tyre/suspension sets from similar hosts. Mode "fh4"
+    applies the same rules with the FH4 export as the only donor-ranking source. Mode "forza" (src/dsfforza/build/handling.py): mass, inertia, torque curve, gearbox,
     top speed, drive split, wheelbase and CoG from Forza; springs, dampers and tyres
     scaled from the host by mass. Runs after the hub patch, so the hierarchy already
     has the Forza wheelbase."""
@@ -1355,11 +1363,11 @@ def apply_handling(
     except (SystemExit, LookupError, ValueError, sqlite3.Error) as error:
         log(f"  handling: {media} not usable in {gamedb.name} ({error}); keeping the host's")
         return {"source": "host", "error": str(error)}
-    if mode == "dsf" and host is not None:
+    if mode in ("dsf", "fh4") and host is not None:
         from dsfforza.build import handling_dsf
 
         base = handling.VO3D.parse(payload(stream, vo3d_entry))
-        params, report = handling_dsf.apply(dict(base.params), host, media, [gamedb], log=log)
+        params, report = handling_dsf.apply(dict(base.params), host, media, [gamedb], log=log, fh4=mode == "fh4")
         vo3d_entry.payload = handling.VO3D(base.spool_id, params, base.version).build()
         return report
     host = handling.Host(
@@ -1581,7 +1589,9 @@ def lua_snippet(manifest: dict) -> str:
     return "\n".join(lines)
 
 
-def run_lint(out: Path, spool_id: int, dsf: Path, host: int, allow_shared: bool = False) -> tuple[bool, str]:
+def run_lint(
+    out: Path, spool_id: int, dsf: Path, host: int, allow_shared: bool = False, *, plain_glass: bool = False
+) -> tuple[bool, str]:
     """upvh.py lint: hierarchy/MODL consistency, UID shape, and (unless
     allow_shared) that the car neither shares a resource or part UID with
     another vehicle nor references one only another vehicle defines."""
@@ -1599,7 +1609,8 @@ def run_lint(out: Path, spool_id: int, dsf: Path, host: int, allow_shared: bool 
             "--source",
             str(host),
         ]
-        + (["--allow-shared"] if allow_shared else []),
+        + (["--allow-shared"] if allow_shared else [])
+        + (["--plain-glass"] if plain_glass else []),
         capture_output=True,
         text=True,
         check=False,

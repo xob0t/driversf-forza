@@ -190,9 +190,9 @@ def _tyre_radius(width_mm: float, aspect: float, rim_in: float) -> float:
 
 
 def load_forza(media: str, databases: list[Path]) -> ForzaCar:
-    """Read a car's vanilla physics from the first gamedb.slt (FH1 or FM4) that has it."""
+    """Read a car's vanilla physics from the first FH1, FM4 or FH4 database that has it."""
     for db in databases:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
         try:
             con.row_factory = sqlite3.Row
             car = con.execute("SELECT * FROM Data_Car WHERE MediaName = ? COLLATE NOCASE", (media,)).fetchone()
@@ -208,6 +208,33 @@ def _one(con, sql: str, *args) -> sqlite3.Row:
     if row is None:
         raise ValueError(f"no row: {sql} {args}")
     return row
+
+
+def _stock_power_unit(con, cid):
+    engine = con.execute("SELECT EngineID FROM List_UpgradeEngine WHERE Ordinal = ? AND IsStock = 1", (cid,)).fetchone()
+    if engine is not None:
+        return _one(con, "SELECT * FROM List_UpgradeEngineCamshaft WHERE EngineID = ? AND IsStock = 1", engine[0])
+    from dsfforza.formats import fh4_db
+
+    if not fh4_db.has_powertrain(con):
+        raise ValueError(f"no stock engine for ordinal {cid}")
+    motors = con.execute(
+        """SELECT m.*, t.NumTorqueValues FROM List_UpgradeMotor u
+        JOIN Data_Motor m ON m.MotorID=u.MotorID
+        JOIN List_TorqueCurve t ON t.TorqueCurveID=m.TorqueCurveFullThrottleID
+        WHERE u.Ordinal=? AND u.IsStock=1""",
+        (cid,),
+    ).fetchall()
+    if len(motors) != 1:
+        raise ValueError(f"no unique stock motor and torque curve for ordinal {cid}")
+    motor = motors[0]
+    count = motor["NumRPMEntriesArray"]
+    if not isinstance(count, int) or count < 2 or count != motor["NumTorqueValues"]:
+        raise ValueError(f"invalid stock motor sample count for ordinal {cid}")
+    # FH4 electric motors deliver torque from zero shaft speed, without
+    # a combustion stall. 100 RPM per sample independently reproduces the
+    # four SimPeakPower values at SimPeakAngVel (research/fh4-handling.md).
+    return dict(motor) | {"StallRPM": 0.0, "TorqueCurveMaxRPM": 100 * (count - 1)}
 
 
 def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
@@ -228,8 +255,7 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
     diff = con.execute(
         "SELECT * FROM List_UpgradeDrivetrainDifferential WHERE DrivetrainID = ? AND IsStock = 1", (drivetrain_id,)
     ).fetchone()
-    engine_id = _one(con, "SELECT EngineID FROM List_UpgradeEngine WHERE Ordinal = ? AND IsStock = 1", cid)[0]
-    cam = _one(con, "SELECT * FROM List_UpgradeEngineCamshaft WHERE EngineID = ? AND IsStock = 1", engine_id)
+    cam = _stock_power_unit(con, cid)
     curve = _one(con, "SELECT * FROM List_TorqueCurve WHERE TorqueCurveID = ?", cam["TorqueCurveFullThrottleID"])
     count = curve["NumTorqueValues"]
     step = cam["TorqueCurveMaxRPM"] / (count - 1)

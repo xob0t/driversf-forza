@@ -1,0 +1,220 @@
+# FH4 car audio references
+
+Steam 1.478.564.0, 2026-12-22. Confirmed-static unless marked otherwise.
+The input is the local media/audio tree and the 759 player scenes from
+[the fleet trial](fh4-import.md#fleet-trial). The converter uses the
+direct EngineRPM instruments when the full stock database is available.
+For DSF's playback path see [engine sound](engine-sound.md).
+
+## From scene to event
+
+Use the CarScene media name and ordinal from the inventory. Compare
+names case-insensitively. The XML files below live in media/audio/cars.
+
+* CarEngineEventMapping.xml contains 539 Engine elements with distinct
+  mediaName values. Of the 759 scenes, 525 have an explicit row. The
+  engineName field names 206 distinct PG banks. There are 40 identity
+  mappings and 485 references to another name. Keep a single hop. For
+  example LAM_LP7504SV_16 names LAM_Veneno_13, which has its own PG bank
+  and separately points to LAM_LP7004_12. LOT_Eleven_56 also has its own
+  bank and a different engineName. The survey retains both references.
+* Across all 316 PG_<name>.bank files under media/audio/fmodopus/x64,
+  every file has exactly one EVTB named event:/Master/Cars/<name> in
+  MasterBank.strings.bank. All 525 XML references pass this check. A
+  further 232 scenes without an XML row have their own named event.
+  This confirms an event exists for each of 757 cars. It does not
+  establish which event the game selects at runtime. AUS_FX4_Stories_64
+  and FOR_TransitSSV_Stories_11 have neither reference.
+* CarEventMapping.xml supplies Forzavista paths. Of 885 Car rows,
+  BMW_E36M3_97 occurs at both 382 and 2671. Use ordinal as a cross-check.
+  751 player ordinals occur, 746 have the same friendlyName after
+  trimming whitespace and ignoring case. Keep the engine lookup separate.
+* The 202 individual PhysicsModulation XML files include 199 player
+  media names. Read CamshaftRPMScalar.StockMaxRPM only for that name.
+  Among 60 non-identity engineName pairs with both XML files, 50 have
+  different values. ACU_RSXTypeS_02 specifies 7900, its audio reference
+  ACU_IntegraR_01 specifies 7500. MAZ_RX7_97 specifies 7500 while
+  MAZ_RX7_90 points to its sound and has no scalar file of its own.
+  This field belongs to the audio modulation. It cannot establish a
+  physics rev limiter or the printed tachometer endpoint.
+* 174 player rows have a GranularEngine child. Its granularBank values
+  name 60 installed GS banks. Engine, Exhaust, Intake, InternalL and
+  InternalR name 870 references to 169 distinct enginesynth/pc ZIPs.
+  All exist. Python zipfile rejected 12 central directories affecting
+  42 cars. The others listed 3,827 entries with method 22. Only archive
+  directory information was surveyed. No granular samples were tested.
+
+## FMOD event and wave references
+
+Offsets below are from the start of each named chunk's payload. Read
+little-endian integers. In these banks RIFF type FEV contains FMT and
+LIST PROJ. Walk nested LIST chunks by their u32 payload sizes, skipping
+a pad byte after odd sizes. Compare the 16-byte IDs in file order.
+
+1. MasterBank.strings.bank has a PROJ/STDT payload. At offset 4 the
+   low 16 bits shifted right by one give 7,295 nodes, each eight bytes
+   starting at 8. Each has a u24 suffix offset, a byte for the initial
+   character, a u24 reference and a byte for the child count. From node
+   zero traverse that many consecutive children starting at the reference.
+   With no children the reference indexes an ID. Concatenate the NUL-ended
+   suffixes on the path, skipping offset 0xffffff. At 58,368 the analogous
+   count gives 4,805 IDs of 16 bytes starting at 58,372. The suffix bytes
+   start at 135,256. All 4,805 IDs and paths are unique. The 316 exact
+   filename-to-event matches above check this interpretation.
+2. For every PG bank, look up EVIS/EVIT/EVIB +16 in EVTS/EVNT/EVTB +0.
+   Of 4,720 references, 1,798 resolve locally and 2,922 resolve to 557
+   distinct events in GLB_CarSource.bank and GLB_CarSourceCU.bank.
+   Each reference resolves in exactly one of the two groups. All shared
+   targets also have names in STDT. PG_MAZ_RX7_97 has six local and
+   nine shared references. Counting only its embedded sample misses
+   those shared events.
+3. In PMLS/PMLO/PMLB the IDs at +16 and +32 refer to PRMS/PARM/PRMB
+   and the owning EVTB respectively. PRMB has a u16 name length at +21
+   followed by the text. For the populated lists here, u16(+48) >> 1
+   entries of u16(+50) = 24 bytes start at +52. Each entry has an
+   instrument ID and two floats. The 50-byte lists have no entries.
+   Compare the instrument to EVIB +0 in a PG bank or WAIS/WAIT/WAIB +0
+   for direct wave instruments in the shared banks.
+4. WAIB +16 names WAVS/WAV +0. The u32 at WAV +22 equals its zero-based
+   position for every one of the 7,660 and 151 wave records. These
+   counts equal the FSB5 stream counts reported by vgmstream-cli -m.
+   All 7,989 and 175 WAIB references resolve in their own bank. There
+   are 7,047 direct EngineRPM entries. The survey leaves 491 entries
+   across all parameters without direct WAIB matches unresolved. It
+   does not follow nested instruments. Every PG bank references at
+   least one shared event with direct EngineRPM waves.
+
+## RX-7 decode check (offline)
+
+The 1997 RX-7's four shared EngineModules events each have an EngineRPM
+entry with floats (0, 20000) in the PG bank. The shared banks give
+the following direct EngineRPM wave counts.
+
+| Module | Entries |
+| --- | ---: |
+| 2RT2_FCRX7_Engine | 9 |
+| 2N1_RR1200_Intake | 6 |
+| 2RT2_FDRX7_Exhaust | 14 |
+| 2R3_RX8_Exhaust | 17 |
+
+For each entry, decode GLB_CarSource.bank with vgmstream-cli -p -i -s N,
+where N is WAV +22 plus one. Capture stdout as binary. The first engine
+entry sorted by the first float gives stream 6429 with 100,864 frames.
+The last gives stream 960 with 67,328 frames. All 46 returned nonempty,
+distinct 48 kHz PCM buffers. The local check records frame counts and
+hashes, without distributing any samples. The RX-7's PG bank alone
+reports one stereo FADPCM stream of 94,464 frames.
+
+## EngineRPM intervals and instrument references (confirmed-static)
+
+On both shared banks, walk WAIS/WAIT by WAIB ID. PRPS/PROP beginning
+04 00 00 00 04 00 00 00 contains controller IDs at +28 (count at +24
+shifted right one, stride at +26). Check CTRL +16 against the WAIB ID,
+then join CTRL +32 to CURV +0. In PMLO the CTRO list at +4 ties the
+controllers to PMLB +16 and hence PRMB. Each populated CURV here has
+u16(+32) >> 1 points at +36 with stride 16, two coordinates, a shape
+field and a final zero word.
+
+The independent fade endpoints test the two PMLB floats. Across 7,047
+EngineRPM wave bindings all 6,432 rising curves start at the first
+float. Of 6,430 falling curves, 6,278 end at the float32 sum of the
+two fields, another 151 differ by one float32 step. One
+6DT0_T800_Engine endpoint differs by eight steps (2310.5100 versus
+2310.5081). The second field by itself matches only 592 ends. Treat the
+pair as start and span and retain the actual fade points separately.
+6,342 rising and falling pairs within a bank and event share both
+coordinates exactly. For the RX-7 engine, stream 6429 fades out from
+500 to 1000 RPM as 1272 fades in. The latter fades out from 1474.44
+to 1784.09 as 7475 fades in.
+
+For 7,037 of the 7,047 bindings, WAIT/INST +53 identifies EngineRPM
+via PRMB and f32(+69) is positive. Four gear references have zero and
+six references lack this parameter link. A reference speed is distinct
+from the trigger interval. Stream 1272 has 2010 at +69 and its upper
+fade ends at 1784.09.
+
+**Offline frequency check.** A twin-rotor engine fires twice per shaft
+revolution. Predict the firing frequency from INST +69 times 2/60.
+For each of the nine FC engine and fourteen FD exhaust clips above,
+remove the first PCM channel's mean, apply a Hann window and find the
+strongest local Fourier peak over the whole clip. Compare it with the
+nearest harmonic of the prediction. Seven engine and thirteen exhaust
+peaks are within one FFT bin. The largest absolute residuals are 0.92
+and 4.36 Hz respectively. This supports a recording reference RPM.
+It does not establish runtime pitch or the FMOD curve interpolation.
+
+## Throttle routing (confirmed-static)
+
+For an engine module in PG EVIS/EVIT, INST +83 names GBSS/GBUS/GBSB
++0. The next group ID is at GBSB +18. Read GBUS/PRPS/PROP controller
+IDs with the same layout, checking CTRL +16 against the group ID.
+Use PMLO/CTRO to identify the parameter. Timeline controls have a
+separate TMLN/CTRO list. Among 2,200 module-to-control links, 1,226
+are Throttle links on 1,221 distinct bank/group pairs across all 316
+PG banks. Two links come from the parent level.
+
+The RX-7 exhausts have separate group IDs beginning 91880802 (FD) and
+4ffb825b (RX-8) and the same parent beginning 719490f0. Both have the
+property ID 28a15bd6f5a6d941b6a1a7c402f329ac. Their two-point Throttle
+curves have opposite slopes.
+
+| Event | At 0 | At 1 |
+| --- | ---: | ---: |
+| 2RT2_FDRX7_Exhaust | -3.65565 | -18.03478 |
+| 2R3_RX8_Exhaust | -11.5 | -0.59130 |
+
+The records support two throttle-dependent layers. Neither has a direct
+ExhaustUpgradeLevel curve on its group. The exact gain units, shape,
+remaining mix controls and in-game sound are still open.
+Local evidence under out/fh4-database/installed-only includes
+layers.csv, fades.csv, bus-controls.csv and rx7-spectrum.csv.
+
+Local reports under out/fh4-database are player-audio.csv, banks.csv,
+pg-event-links.csv, pg-parameters.csv, rpm-layers.csv and rx7-audio-check.csv.
+See #924 for the remaining sound, powertrain and tyre work.
+
+## DSF conversion (offline)
+
+Resolve the named PG event above and collect its shared EngineModules
+references with direct, positive EngineRPM wave references. Group by
+the module leaf name (engine, exhaust, intake or _int), excluding
+_dec and _offload. For a family with several events, accept only a
+unique one with a rising Throttle curve on the group property above.
+This selects the RX-8 exhaust on the RX-7. It represents the on-load
+source in DSF's loop set. DSF supplies the crossfades and level contour.
+The input multiplier is unity. This path omits FMOD group gains, curve
+interpolation, deceleration layers, nested instruments and granular
+synthesis.
+
+Decode channel zero of the selected streams with vgmstream-cli as
+above and pass the recording reference and interval to the existing
+DSF engine sound converter. VSVH +94 uses the lowest selected recording
+reference and +98 the stock redline. When the latter reaches or exceeds
+the exclusive 15000 limit in the DSF converter, use the highest reference.
+The four electric cars reference 0E1_Tesla_Engine, whose 23 recordings
+span 1500 to 12180 RPM. Both DSF sets use that one source.
+
+In the 757 buildable cars from out/fh4-systems/audio.json, the only
+repeated reference in a selected family is DOD_43_ViperFD_06. Its
+10N2_ViperGTS_Exhaust binds stream 829 at 4869 RPM twice, from 2500
+to 5500 and from 4350 to 5555.89. Merge overlapping intervals of
+the same bank, stream and exact reference before selecting loops.
+Reject conflicting recordings at the same integer RPM.
+
+Metadata selection produced 706 engine/exhaust pairs, 45 engine/intake
+pairs and the four electric pairs. The two Stories cars named above
+keep donor sound because their PG banks are missing. This is a
+metadata survey. Offline PCM checks covered all 26 selected RX-7
+recordings, 21 Viper FD recordings and the 23 electric recordings.
+In out/fh4-systems/rxa/sound/MAZ_RX7_97/report.json DSF template 274
+uses 8 of 9 engine loops and 7 of 17 exhaust loops at 818 to 7500 RPM.
+
+The follow-up resolves all 755 pairs of sets in
+`out/fh4-systems/sound-ranges.json`. All fall inside the VSVH reference
+limits, with 755 distinct Wwise namespaces. Deduplicating by shared bank
+and one-based stream gives 3,485 recordings. All decoded through the
+production reader to nonempty, non-silent 48 kHz PCM
+(`out/fh4-systems/sound-pcm.json`). The 13-second RX-7 Wwise preview
+contains 416,000 mono samples at 32 kHz, RMS 0.150 of full scale.
+The VM checks establish spooling and driving only. An in-game listening
+check and the complete FMOD mix remain open.
