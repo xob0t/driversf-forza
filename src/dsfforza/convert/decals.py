@@ -428,11 +428,15 @@ def _pack_slices(path, image, slices, *, repeat=False, layout=None, opaque=False
     blocks, sw, sh, fmt = _untiled(path)
     src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16) if fmt == b"DXT5" and (sw, sh) == (w, h) else None
     for (x, y), (dx, dy), (u, v) in rects:
-        rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
+        if x >= 0 and x + dx <= w and y >= 0 and y + dy <= h:
+            rgba[v : v + dy, u : u + dx] = image[y : y + dy, x : x + dx]
+        else:
+            rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
     rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
     # BC1 shared sheets (bumper frame and undercarriage) have no alpha input.
     fourcc = b"DXT1" if opaque or (repeat and fmt == b"DXT1") else b"DXT5"
-    data = bytearray(dds.dds_file(rgba.tobytes(), width, height, fourcc=fourcc))
+    overwrite_mip0_alpha = src is not None and not opaque and fourcc == b"DXT5"
+    data = bytearray(dds.dds_file(rgba, width, height, fourcc=fourcc, skip_mip0_alpha=overwrite_mip0_alpha))
     # DDS dwCaps 0x8000 selects the sRGB read, as on DSF's shared paint.
     struct.pack_into("<I", data, 108, struct.unpack_from("<I", data, 108)[0] | 0x8000)
     if src is not None and not opaque:

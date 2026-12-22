@@ -3493,8 +3493,8 @@ class Texturing:
             return self._render_texels()
         import hashlib
 
-        out = np.empty((height, width, 4), dtype=np.uint8)
-        out[:, :] = self.plain
+        buf = bytearray(bytes(self.plain) * (width * height))
+        out = np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 4)
         # The converted blocks of the last render, by region, kept while the region and its
         # source texels are the same. Skip hashing & copying on the first render (most atlases
         # are rendered once); populate the cache only if render() is called again.
@@ -3522,18 +3522,87 @@ class Texturing:
                     else:
                         block, cut_mask = self._render_block(family, r, s, texels_in)
                         self._render_kept[key] = (block.copy(), cut_mask)
-                else:
+                    if cut:
+                        block[cut_mask] = self.cutout_colour
+                    out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
+                elif not self._render_block_direct(family, r, s, texels_in, out, cut=cut):
                     block, cut_mask = self._render_block(family, r, s, texels_in)
-                if cut:
-                    block[cut_mask] = self.cutout_colour
-                out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
+                    if cut:
+                        block[cut_mask] = self.cutout_colour
+                    out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
         for key, (x0, y0) in self.solids.items():
             out[y0 : y0 + SOLID_CELL, x0 : x0 + SOLID_CELL] = self.solid_colours[key]
-        return bytearray(out.tobytes())
+        del out
+        return buf
+
+    def _render_block_params(self, family: str):
+        if family == fm.WHEEL_BLUR:
+            return 0, False, 0.0, None, None
+        if family in (fm.LIGHTS_RAW, fm.LIGHTS):
+            from dsfforza.convert import lamp_shaders
+
+            return 1, False, 0.0, None, lamp_shaders.PWL_TO_SRGB_LUT
+        base_fam = fm.base_family(family)
+        return (
+            2,
+            base_fam == fm.NODAMAGE,
+            float(self.lift.get(base_fam) or 0.0),
+            self.tone.get(base_fam),
+            None,
+        )
+
+    def _render_block_direct(
+        self, family: str, r: Region, s: float, texels_in: np.ndarray, out: np.ndarray, *, cut: bool
+    ) -> bool:
+        from dsfforza import _accel
+
+        mode, is_nodamage, lift_floor, tone, pwl_lut = self._render_block_params(family)
+        fast = _accel.atlas_render_block(
+            texels_in,
+            r.src[0],
+            r.src[1],
+            r.size[0],
+            r.size[1],
+            PAD,
+            s,
+            mode,
+            is_nodamage=is_nodamage,
+            lift_floor=lift_floor,
+            tone=tone,
+            plain_rgba=self.plain,
+            pwl_lut=pwl_lut,
+            cutout_rgba=self.cutout_colour if cut else None,
+            dst_out=out,
+            dst_x=r.dst[0],
+            dst_y=r.dst[1],
+            need_cut_mask=False,
+        )
+        return fast is not None
 
     def _render_block(self, family: str, r: Region, s: float, texels_in: np.ndarray):
         """One region's texels for render(), converted (_convert_texel) before the cutout
         colour: (block, the boxes whose mean alpha is under 128)."""
+        from dsfforza import _accel
+
+        mode, is_nodamage, lift_floor, tone, pwl_lut = self._render_block_params(family)
+        fast = _accel.atlas_render_block(
+            texels_in,
+            r.src[0],
+            r.src[1],
+            r.size[0],
+            r.size[1],
+            PAD,
+            s,
+            mode,
+            is_nodamage=is_nodamage,
+            lift_floor=lift_floor,
+            tone=tone,
+            plain_rgba=self.plain,
+            pwl_lut=pwl_lut,
+            need_cut_mask=True,
+        )
+        if fast is not None:
+            return fast
         sh, sw = texels_in.shape[:2]
         inv_s = 1.0 / s
         fy0 = r.src[1] + (np.arange(r.size[1], dtype=np.float64) - PAD) / s
@@ -3607,6 +3676,9 @@ class Texturing:
         return out
 
     def dds(self, template: bytes | None = None) -> bytes:
+        if not getattr(self, "_dds_seen", False):
+            self._dds_seen = True
+            return dds_file(self.render(), *self.size, self.mips, template, self.fourcc)
         if getattr(self, "_dds_reuse", None) is None:
             self._dds_reuse = {}  # dds_file's blocks of the last encoding
         return dds_file(self.render(), *self.size, self.mips, template, self.fourcc, reuse=self._dds_reuse)

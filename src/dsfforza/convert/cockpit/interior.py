@@ -392,7 +392,7 @@ def _collect_flat_colours(
         sub_cls = fm.classify if is_shell else classifier
         want_lods = used_shell_lods if is_shell else {0}
         for sub in s.subsections:
-            if sub.lod not in want_lods or not sub.triangles():
+            if sub.lod not in want_lods or not len(carbin.sub_tri_array(sub)):
                 continue
             low = sub.material.lower()
             if low in DIGITAL_TECHNIQUES or low.startswith("mirror"):

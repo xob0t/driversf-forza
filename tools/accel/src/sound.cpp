@@ -2,6 +2,13 @@
 
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_HAS_SSE2 1
+#else
+#define DSFF_HAS_SSE2 0
+#endif
+
 static inline int32_t find_grid_interval(double x, const double* grid, double inv_dx, int32_t grid_n) {
     if (x <= grid[0]) return -1;
     if (x >= grid[grid_n - 1]) return grid_n - 1;
@@ -177,6 +184,7 @@ DSFF_API int32_t dsff_sound_sweep_loop(
             } else {
                 const double dx = rpm - grid[idx];
                 cum += step_sl[idx] * dx + step_grid[idx];
+                if (xf_grid[idx] <= 0.0 && xf_grid[idx + 1] <= 0.0) continue;
                 const double xf = xf_sl[idx] * dx + xf_grid[idx];
                 if (!(xf > 0.0)) continue;
                 const double pos = fast_fmod(cum);
@@ -230,6 +238,26 @@ static constexpr int32_t IMA_STEPS[89] = {
 
 static constexpr int32_t IMA_INDEX_ADJ[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
 
+// Division-free exact 3-bit IMA quantization: min(7, (ad * 4) / step).
+static inline int32_t ima_quant_mag(int32_t ad, int32_t step) {
+    int32_t r = ad << 2;
+    const int32_t s4 = step << 2;
+    const int32_t s2 = step << 1;
+    int32_t mag = 0;
+    if (r >= s4) {
+        mag = 4;
+        r -= s4;
+    }
+    if (r >= s2) {
+        mag |= 2;
+        r -= s2;
+    }
+    if (r >= step) {
+        mag |= 1;
+    }
+    return mag;
+}
+
 // Exact bit-for-bit replacement for wwise_bank._encode_blocks.
 // x: (n_lanes, 64) int32; start: (n_lanes,) int32
 // nibs_out: (n_lanes, 64) int32; end_idx_out: (n_lanes,) int64; err_out: (n_lanes,) float64
@@ -241,7 +269,94 @@ DSFF_API void dsff_ima_encode_blocks(
     int64_t* end_idx_out,
     double* err_out
 ) {
-    for (int64_t l = 0; l < n_lanes; ++l) {
+    int64_t l = 0;
+#if DSFF_HAS_SSE2
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i v1 = _mm_set1_epi32(1);
+    const __m128i v2 = _mm_set1_epi32(2);
+    const __m128i v3 = _mm_set1_epi32(3);
+    const __m128i v4 = _mm_set1_epi32(4);
+    const __m128i v8 = _mm_set1_epi32(8);
+    const __m128i v88 = _mm_set1_epi32(88);
+    const __m128i vneg1 = _mm_set1_epi32(-1);
+    for (; l + 4 <= n_lanes; l += 4) {
+        const int32_t* r0 = x + (l + 0) * 64;
+        const int32_t* r1 = x + (l + 1) * 64;
+        const int32_t* r2 = x + (l + 2) * 64;
+        const int32_t* r3 = x + (l + 3) * 64;
+        int32_t* n0 = nibs_out + (l + 0) * 64;
+        int32_t* n1 = nibs_out + (l + 1) * 64;
+        int32_t* n2 = nibs_out + (l + 2) * 64;
+        int32_t* n3 = nibs_out + (l + 3) * 64;
+        __m128i pred = _mm_set_epi32(r3[0], r2[0], r1[0], r0[0]);
+        __m128i idx = _mm_set_epi32(start[l + 3], start[l + 2], start[l + 1], start[l + 0]);
+        __m128d err01 = _mm_setzero_pd();
+        __m128d err23 = _mm_setzero_pd();
+        for (int i = 1; i < 64; ++i) {
+            alignas(16) int32_t idxa[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(idxa), idx);
+            const __m128i step = _mm_set_epi32(
+                IMA_STEPS[idxa[3]], IMA_STEPS[idxa[2]], IMA_STEPS[idxa[1]], IMA_STEPS[idxa[0]]
+            );
+            const __m128i xi = _mm_set_epi32(r3[i], r2[i], r1[i], r0[i]);
+            const __m128i d = _mm_sub_epi32(xi, pred);
+            const __m128i neg = _mm_srai_epi32(d, 31);
+            const __m128i ad = _mm_sub_epi32(_mm_xor_si128(d, neg), neg);
+            __m128i rem = _mm_slli_epi32(ad, 2);
+            const __m128i s2 = _mm_slli_epi32(step, 1);
+            const __m128i s4 = _mm_slli_epi32(step, 2);
+            const __m128i s8 = _mm_slli_epi32(step, 3);
+            const __m128i b4 = _mm_andnot_si128(_mm_cmpgt_epi32(s4, rem), vneg1);
+            rem = _mm_sub_epi32(rem, _mm_and_si128(b4, s4));
+            const __m128i b2 = _mm_andnot_si128(_mm_cmpgt_epi32(s2, rem), vneg1);
+            rem = _mm_sub_epi32(rem, _mm_and_si128(b2, s2));
+            const __m128i b1 = _mm_andnot_si128(_mm_cmpgt_epi32(step, rem), vneg1);
+            const __m128i mag = _mm_or_si128(
+                _mm_or_si128(_mm_and_si128(b4, v4), _mm_and_si128(b2, v2)),
+                _mm_and_si128(b1, v1)
+            );
+            const __m128i nib = _mm_or_si128(mag, _mm_and_si128(neg, v8));
+            alignas(16) int32_t na[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(na), nib);
+            n0[i - 1] = na[0];
+            n1[i - 1] = na[1];
+            n2[i - 1] = na[2];
+            n3[i - 1] = na[3];
+            __m128i prod = _mm_add_epi32(step, _mm_and_si128(b1, s2));
+            prod = _mm_add_epi32(prod, _mm_and_si128(b2, s4));
+            prod = _mm_add_epi32(prod, _mm_and_si128(b4, s8));
+            const __m128i diff = _mm_srai_epi32(prod, 3);
+            const __m128i sdiff = _mm_sub_epi32(_mm_xor_si128(diff, neg), neg);
+            pred = _mm_add_epi32(pred, sdiff);
+            const __m128i p16 = _mm_packs_epi32(pred, pred);
+            pred = _mm_srai_epi32(_mm_unpacklo_epi16(p16, p16), 16);
+            const __m128i adj_hi = _mm_slli_epi32(_mm_sub_epi32(mag, v3), 1);
+            const __m128i adj = _mm_or_si128(_mm_and_si128(b4, adj_hi), _mm_andnot_si128(b4, vneg1));
+            idx = _mm_add_epi32(idx, adj);
+            idx = _mm_andnot_si128(_mm_cmpgt_epi32(vzero, idx), idx);
+            const __m128i gt88 = _mm_cmpgt_epi32(idx, v88);
+            idx = _mm_or_si128(_mm_and_si128(gt88, v88), _mm_andnot_si128(gt88, idx));
+            const __m128i ei = _mm_sub_epi32(xi, pred);
+            const __m128d e01 = _mm_cvtepi32_pd(ei);
+            const __m128d e23 = _mm_cvtepi32_pd(_mm_unpackhi_epi64(ei, ei));
+            err01 = _mm_add_pd(err01, _mm_mul_pd(e01, e01));
+            err23 = _mm_add_pd(err23, _mm_mul_pd(e23, e23));
+        }
+        n0[63] = 0;
+        n1[63] = 0;
+        n2[63] = 0;
+        n3[63] = 0;
+        alignas(16) int32_t end_i[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(end_i), idx);
+        end_idx_out[l + 0] = end_i[0];
+        end_idx_out[l + 1] = end_i[1];
+        end_idx_out[l + 2] = end_i[2];
+        end_idx_out[l + 3] = end_i[3];
+        _mm_storeu_pd(err_out + l + 0, err01);
+        _mm_storeu_pd(err_out + l + 2, err23);
+    }
+#endif
+    for (; l < n_lanes; ++l) {
         const int32_t* row = x + l * 64;
         int32_t* nibs = nibs_out + l * 64;
         int32_t pred = row[0];
@@ -252,8 +367,7 @@ DSFF_API void dsff_ima_encode_blocks(
             const int32_t xi = row[i];
             const int32_t d = xi - pred;
             const int32_t ad = d < 0 ? -d : d;
-            int32_t mag = (ad * 4) / step;
-            if (mag > 7) mag = 7;
+            const int32_t mag = ima_quant_mag(ad, step);
             const int32_t diff = ((mag * 2 + 1) * step) >> 3;
             if (d < 0) {
                 pred -= diff;
@@ -399,8 +513,7 @@ DSFF_API int32_t dsff_ima_lookahead_blocks(
             for (int i = 1; i < 64; ++i) {
                 const int32_t delta = row[i] - pred;
                 const int32_t ad = delta < 0 ? -delta : delta;
-                int32_t mag = (ad * 4) / IMA_STEPS[idx];
-                if (mag > 7) mag = 7;
+                int32_t mag = ima_quant_mag(ad, IMA_STEPS[idx]);
                 if (i < 63 && need[i] != 0) {
                     const int32_t diff_idx = need[i] - idx;
                     int32_t req_mag;

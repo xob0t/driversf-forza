@@ -1238,6 +1238,81 @@ _SIGNATURES: dict[str, tuple[list, object]] = {
         ],
         _C_I32,
     ),
+    # --- TRACK 3 ---
+    "dsff_atlas_render_block": (
+        [
+            _C_U8_P,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_I32,
+            _C_I32,
+            _C_DBL,
+            _C_I32,
+            _C_DBL,
+            _C_DBL,
+            _C_U8_P,
+            _C_U8_P,
+            _C_I32,
+            _C_U8_P,
+            _C_U8_P,
+            _C_I32,
+            _C_U8_P,
+        ],
+        _C_I32,
+    ),
+    "dsff_dds_encode_mips": (
+        [_C_U8_P, _C_I32, _C_I32, _C_I32, _C_I32, _C_I32, _C_U8_P],
+        _C_I32,
+    ),
+    "dsff_dash_static_detail": (
+        [_C_FLT_P, _C_I32, _C_I32, _C_I32, _C_I32_P, _C_U8_P, _C_FLT_P, _C_I32, _C_FLT, _C_U8_P],
+        _C_I32,
+    ),
+    "dsff_dash_partition_component": (
+        [
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32,
+            _C_I32,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32,
+            _C_DBL_P,
+            _C_I32_P,
+            _C_I32,
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+            ctypes.POINTER(_C_VOID_P),
+        ],
+        _C_I64,
+    ),
+    "dsff_dash_luminance_stats": (
+        [_C_U8_P, _C_I32, _C_I32, _C_I32, _C_U8_P, _C_I32, _C_I32, _C_I32, _C_DBL_P, _C_DBL_P],
+        _C_I64,
+    ),
 }
 
 
@@ -6004,3 +6079,324 @@ def remap_indices_i32(
     if n_new < 0:
         return None
     return out_idx, out_new[:n_new], out_first[:n_new]
+
+
+# --- TRACK 3 ---
+
+
+def atlas_render_block(
+    texels_in: np.ndarray,
+    src_x0: int,
+    src_y0: int,
+    dst_w: int,
+    dst_h: int,
+    pad: int,
+    scale: float,
+    mode: int,
+    *,
+    is_nodamage: bool = False,
+    lift_floor: float = 0.0,
+    tone: tuple[float, float] | None = None,
+    plain_rgba: tuple[int, int, int, int] = (0, 0, 0, 0),
+    pwl_lut: np.ndarray | None = None,
+    cutout_rgba: tuple[int, int, int, int] | None = None,
+    dst_out: np.ndarray | None = None,
+    dst_x: int = 0,
+    dst_y: int = 0,
+    need_cut_mask: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """Exact tiled C++17+SSE2 atlas block renderer matching `dsf_materials._render_block` +
+    `_convert_texels_batch` (+ optional cutout fill). When `dst_out` is provided, writes
+    directly into `dst_out[dst_y:dst_y+dst_h, dst_x:dst_x+dst_w]` without intermediate copies."""
+    lib = load()
+    if lib is None or dst_w <= 0 or dst_h <= 0:
+        return None
+    src = (
+        texels_in
+        if (texels_in.dtype == np.uint8 and texels_in.flags.c_contiguous and texels_in.ndim == 3)
+        else np.ascontiguousarray(texels_in, dtype=np.uint8)
+    )
+    sh, sw = int(src.shape[0]), int(src.shape[1])
+    if dst_out is not None:
+        if (
+            dst_out.dtype != np.uint8
+            or dst_out.ndim != 3
+            or dst_out.shape[2] != 4
+            or not dst_out.flags.c_contiguous
+            or dst_x < 0
+            or dst_y < 0
+            or dst_x + dst_w > dst_out.shape[1]
+            or dst_y + dst_h > dst_out.shape[0]
+        ):
+            return None
+        dst_stride = int(dst_out.shape[1])
+        dst_view = dst_out[dst_y : dst_y + dst_h, dst_x : dst_x + dst_w]
+        dst_ptr = ctypes.cast(dst_view.ctypes.data, _C_U8_P)
+        ret_block = dst_view
+    else:
+        ret_block = np.empty((dst_h, dst_w, 4), dtype=np.uint8)
+        dst_stride = dst_w
+        dst_ptr = ret_block.ctypes.data_as(_C_U8_P)
+    cut_mask = np.empty((dst_h, dst_w), dtype=np.uint8) if need_cut_mask else None
+    plain_arr = np.array(plain_rgba, dtype=np.uint8)
+    cut_arr = np.array(cutout_rgba, dtype=np.uint8) if cutout_rgba is not None else None
+    lut_c = (
+        None
+        if pwl_lut is None
+        else (
+            pwl_lut
+            if (pwl_lut.dtype == np.uint8 and pwl_lut.flags.c_contiguous)
+            else np.ascontiguousarray(pwl_lut, dtype=np.uint8)
+        )
+    )
+    rc = lib.dsff_atlas_render_block(
+        src.ctypes.data_as(_C_U8_P),
+        sw,
+        sh,
+        int(src_x0),
+        int(src_y0),
+        int(dst_w),
+        int(dst_h),
+        int(pad),
+        float(scale),
+        int(mode),
+        1 if is_nodamage else 0,
+        float(lift_floor),
+        1 if tone is not None else 0,
+        float(tone[0]) if tone is not None else 1.0,
+        float(tone[1]) if tone is not None else 1.0,
+        plain_arr.ctypes.data_as(_C_U8_P),
+        lut_c.ctypes.data_as(_C_U8_P) if lut_c is not None else ctypes.cast(0, _C_U8_P),
+        1 if cut_arr is not None else 0,
+        cut_arr.ctypes.data_as(_C_U8_P) if cut_arr is not None else ctypes.cast(0, _C_U8_P),
+        dst_ptr,
+        dst_stride,
+        cut_mask.ctypes.data_as(_C_U8_P) if cut_mask is not None else ctypes.cast(0, _C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return ret_block, (cut_mask.view(bool) if cut_mask is not None else None)
+
+
+def dds_encode_mips(
+    rgba,
+    width: int,
+    height: int,
+    mips: int,
+    *,
+    is_dxt5: bool = True,
+    skip_mip0_alpha: bool = False,
+) -> tuple[int, bytes] | None:
+    """Fused C++17+SSE2 mip-chain DXT1/DXT5 encoder matching `formats/dds.py:dds_file`."""
+    lib = load()
+    if lib is None or width < 4 or height < 4 or (width & 3) or (height & 3) or mips < 1:
+        return None
+    bpb = 16 if is_dxt5 else 8
+    w, h = int(width), int(height)
+    total = 0
+    actual = 0
+    for n in range(mips):
+        if (w & 3) or (h & 3):
+            return None
+        total += (w // 4) * (h // 4) * bpb
+        actual = n + 1
+        if n + 1 < mips:
+            w, h = w // 2, h // 2
+            if w < 4 or h < 4:
+                break
+    if isinstance(rgba, np.ndarray):
+        src = (
+            rgba if (rgba.dtype == np.uint8 and rgba.flags.c_contiguous) else np.ascontiguousarray(rgba, dtype=np.uint8)
+        )
+        if src.nbytes < width * height * 4:
+            return None
+    else:
+        src = np.frombuffer(rgba, dtype=np.uint8, count=width * height * 4)
+    out = np.empty(total, dtype=np.uint8)
+    rc = lib.dsff_dds_encode_mips(
+        src.ctypes.data_as(_C_U8_P),
+        int(width),
+        int(height),
+        actual,
+        1 if is_dxt5 else 0,
+        1 if skip_mip0_alpha else 0,
+        out.ctypes.data_as(_C_U8_P),
+    )
+    if rc != actual:
+        return None
+    return actual, out.tobytes()
+
+
+def dash_static_detail(
+    base: np.ndarray,
+    ev_step0: np.ndarray,
+    shown: np.ndarray,
+    k: np.ndarray,
+    detail_thresh: float,
+) -> np.ndarray | None:
+    """Exact fused C++17+SSE2 kernel for `digital_dash.static_detail`."""
+    lib = load()
+    if lib is None or base.ndim != 3 or base.shape[2] < 3:
+        return None
+    h, w, base_ch = int(base.shape[0]), int(base.shape[1]), int(base.shape[2])
+    if ev_step0.shape != (h, w) or shown.shape != (h, w):
+        return None
+    base_c = base if (base.dtype == np.float32 and base.flags.c_contiguous) else np.ascontiguousarray(base, np.float32)
+    ev_c = (
+        ev_step0
+        if (ev_step0.dtype == np.int32 and ev_step0.flags.c_contiguous)
+        else np.ascontiguousarray(ev_step0, np.int32)
+    )
+    sh_c = np.ascontiguousarray(shown, dtype=np.uint8)
+    k_c = k if (k.dtype == np.float32 and k.flags.c_contiguous) else np.ascontiguousarray(k, np.float32)
+    out = np.empty((h, w), dtype=np.uint8)
+    rc = lib.dsff_dash_static_detail(
+        base_c.ctypes.data_as(_C_FLT_P),
+        h,
+        w,
+        base_ch,
+        ev_c.ctypes.data_as(_C_I32_P),
+        sh_c.ctypes.data_as(_C_U8_P),
+        k_c.ctypes.data_as(_C_FLT_P),
+        int(k_c.size),
+        float(detail_thresh),
+        out.ctypes.data_as(_C_U8_P),
+    )
+    if rc != 0:
+        return None
+    return out.view(bool)
+
+
+def dash_partition_component(
+    tri_rt: np.ndarray,
+    tri_p3: np.ndarray,
+    coef: np.ndarray,
+    towards_eye: np.ndarray,
+    fs_tris: np.ndarray,
+    fs_offs: np.ndarray,
+    fn_tris: np.ndarray,
+    fn_offs: np.ndarray,
+    dig_boxes: np.ndarray,
+    seg_pts: np.ndarray,
+    seg_poly_offs: np.ndarray,
+    seg_uv_idx: np.ndarray,
+    row_ys: np.ndarray,
+    row_offs: np.ndarray,
+    run_xs: np.ndarray,
+    run_uv_idx: np.ndarray,
+    cell_px: int,
+    *,
+    is_planar: bool,
+):
+    """Exact C++17 translation of `digital_dash._partition_component` + `_insert_tjunctions` + 3D lifting."""
+    lib = load()
+    if lib is None:
+        return None
+    tri_rt_c = np.ascontiguousarray(tri_rt, dtype=np.float64)
+    tri_p3_c = np.ascontiguousarray(tri_p3, dtype=np.float64)
+    coef_c = np.ascontiguousarray(coef, dtype=np.float64)
+    te_c = np.ascontiguousarray(towards_eye, dtype=np.float64)
+    fs_t_c = np.ascontiguousarray(fs_tris, dtype=np.float64)
+    fs_o_c = np.ascontiguousarray(fs_offs, dtype=np.int32)
+    fn_t_c = np.ascontiguousarray(fn_tris, dtype=np.float64)
+    fn_o_c = np.ascontiguousarray(fn_offs, dtype=np.int32)
+    dig_c = np.ascontiguousarray(dig_boxes, dtype=np.float64)
+    seg_p_c = np.ascontiguousarray(seg_pts, dtype=np.float64)
+    seg_o_c = np.ascontiguousarray(seg_poly_offs, dtype=np.int32)
+    seg_u_c = np.ascontiguousarray(seg_uv_idx, dtype=np.int32)
+    ry_c = np.ascontiguousarray(row_ys, dtype=np.float64)
+    ro_c = np.ascontiguousarray(row_offs, dtype=np.int32)
+    rx_c = np.ascontiguousarray(run_xs, dtype=np.float64)
+    ru_c = np.ascontiguousarray(run_uv_idx, dtype=np.int32)
+
+    null_d = ctypes.cast(0, _C_DBL_P)
+    null_i = ctypes.cast(0, _C_I32_P)
+    po_p, pk_p, pi_p, pf_p, p2_p, p3_p = (
+        _C_VOID_P(),
+        _C_VOID_P(),
+        _C_VOID_P(),
+        _C_VOID_P(),
+        _C_VOID_P(),
+        _C_VOID_P(),
+    )
+    try:
+        n_pieces = lib.dsff_dash_partition_component(
+            tri_rt_c.ctypes.data_as(_C_DBL_P) if tri_rt_c.size else null_d,
+            tri_p3_c.ctypes.data_as(_C_DBL_P) if tri_p3_c.size else null_d,
+            int(tri_rt_c.shape[0]),
+            1 if is_planar else 0,
+            coef_c.ctypes.data_as(_C_DBL_P),
+            te_c.ctypes.data_as(_C_DBL_P),
+            fs_t_c.ctypes.data_as(_C_DBL_P) if fs_t_c.size else null_d,
+            fs_o_c.ctypes.data_as(_C_I32_P),
+            max(0, int(fs_o_c.size) - 1),
+            fn_t_c.ctypes.data_as(_C_DBL_P) if fn_t_c.size else null_d,
+            fn_o_c.ctypes.data_as(_C_I32_P),
+            max(0, int(fn_o_c.size) - 1),
+            dig_c.ctypes.data_as(_C_DBL_P) if dig_c.size else null_d,
+            int(dig_c.shape[0]),
+            seg_p_c.ctypes.data_as(_C_DBL_P) if seg_p_c.size else null_d,
+            seg_o_c.ctypes.data_as(_C_I32_P),
+            seg_u_c.ctypes.data_as(_C_I32_P) if seg_u_c.size else null_i,
+            max(0, int(seg_o_c.size) - 1),
+            ry_c.ctypes.data_as(_C_DBL_P) if ry_c.size else null_d,
+            ro_c.ctypes.data_as(_C_I32_P),
+            max(0, int(ro_c.size) - 1),
+            rx_c.ctypes.data_as(_C_DBL_P) if rx_c.size else null_d,
+            ru_c.ctypes.data_as(_C_I32_P) if ru_c.size else null_i,
+            int(cell_px),
+            ctypes.byref(po_p),
+            ctypes.byref(pk_p),
+            ctypes.byref(pi_p),
+            ctypes.byref(pf_p),
+            ctypes.byref(p2_p),
+            ctypes.byref(p3_p),
+        )
+        if n_pieces < 0:
+            if n_pieces == -1:
+                raise MemoryError("dsff_dash_partition_component allocation failed")
+            return None
+        poly_offs = _take_array(po_p.value or 0, int(n_pieces) + 1, np.int32)
+        total_v = int(poly_offs[-1]) if len(poly_offs) else 0
+        piece_kind = _take_array(pk_p.value or 0, int(n_pieces), np.int32)
+        piece_idx = _take_array(pi_p.value or 0, int(n_pieces), np.int32)
+        piece_flip = _take_array(pf_p.value or 0, int(n_pieces), np.uint8)
+        pts_2d = _take_array(p2_p.value or 0, total_v * 2, np.float64).reshape(total_v, 2)
+        pts_3d = _take_array(p3_p.value or 0, total_v * 3, np.float64).reshape(total_v, 3)
+    finally:
+        for p in (po_p, pk_p, pi_p, pf_p, p2_p, p3_p):
+            if p.value:
+                lib.dsff_accel_free(p.value)
+    return poly_offs, piece_kind, piece_idx, piece_flip, pts_2d, pts_3d
+
+
+def dash_luminance_stats(base_img: np.ndarray, shown: np.ndarray, scale: int) -> tuple[float, float] | None:
+    """Exact mean & 95th-percentile luminance over `shown` pixels without allocating repeated masks."""
+    lib = load()
+    if lib is None or base_img.ndim != 3 or base_img.shape[2] < 3 or shown.ndim != 2 or scale <= 0:
+        return None
+    img_c = (
+        base_img
+        if (base_img.dtype == np.uint8 and base_img.flags.c_contiguous)
+        else np.ascontiguousarray(base_img, dtype=np.uint8)
+    )
+    sh_c = np.ascontiguousarray(shown, dtype=np.uint8)
+    mean_v = ctypes.c_double(0.0)
+    p95_v = ctypes.c_double(0.0)
+    cnt = lib.dsff_dash_luminance_stats(
+        img_c.ctypes.data_as(_C_U8_P),
+        int(img_c.shape[0]),
+        int(img_c.shape[1]),
+        int(img_c.shape[2]),
+        sh_c.ctypes.data_as(_C_U8_P),
+        int(sh_c.shape[0]),
+        int(sh_c.shape[1]),
+        int(scale),
+        ctypes.byref(mean_v),
+        ctypes.byref(p95_v),
+    )
+    if cnt < 0:
+        return None
+    if cnt == 0:
+        return None
+    return float(mean_v.value), float(p95_v.value)

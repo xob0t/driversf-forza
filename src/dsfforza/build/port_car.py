@@ -1297,7 +1297,7 @@ def build_car(
     # so audio buffers do not stack on top of geometry/texture peak RAM.
     retry_cache.clear()
     if chosen is not None:
-        out = getattr(args, "forza_sound_dir", None)
+        out = getattr(args, "forza_sound_dir", None) if getattr(args, "sound_previews", False) else None
         if out:
             import gc
 
@@ -1836,8 +1836,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--forza-sound-dir",
         type=Path,
-        help="where each car's sound previews go (<dir>/<media>/sweep_new.wav ...; default "
-        "<out>-sound next to the archive)",
+        help="where each car's sound previews go (<dir>/<media>/sweep_new.wav ...; implies --sound-previews; "
+        "default <out>-sound next to the archive when --sound-previews is set)",
+    )
+    parser.add_argument(
+        "--sound-previews",
+        action="store_true",
+        help="render and write offline engine-sound preview WAVs (sweep_new.wav, sweep_template.wav, wav/)",
     )
     parser.add_argument(
         "--allow-special-hosts",
@@ -1988,7 +1993,9 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.out.resolve() == args.dsf.resolve():
         raise SystemExit("refusing to overwrite the vanilla archive")
-    if args.forza_sound_dir is None:
+    if args.forza_sound_dir is not None:
+        args.sound_previews = True
+    elif args.sound_previews:
         args.forza_sound_dir = args.out.with_name(args.out.stem + "-sound")
     if args.share_host_uids and len(args.car) > 1 and args.textures != "none":
         print("warning: --share-host-uids with several textured cars: they share one texture UID", file=sys.stderr)

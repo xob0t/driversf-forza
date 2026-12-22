@@ -967,8 +967,8 @@ XMA_FRAME_SAMPLES = 512  # Xbox 360 XMA2 MDCT frame size (4 x 128-sample subfram
 
 def _cut_candidates(x: np.ndarray, xf: int, lengths: range, tail_ref: np.ndarray):
     """The cut lengths of `seamless` that can have the largest correlation: every
-    correlation at once (np.correlate, windowed sums of squares; other sums than
-    np.dot's, so within float error of them), those within CUT_SLACK of the
+    correlation at once (power-of-2 rfft cross-correlation + prefix-sum windowed energy;
+    other sums than np.dot's, within ~1e-13 of them), those within CUT_SLACK of the
     largest. The loop then computes those exactly and in order. All of them if
     the inputs aren't plain finite floats."""
     if len(lengths) < 64 or xf < 1 or x.dtype != np.float64 or x.ndim != 1 or tail_ref.dtype != np.float64:
@@ -977,8 +977,17 @@ def _cut_candidates(x: np.ndarray, xf: int, lengths: range, tail_ref: np.ndarray
     part = x[lo - xf : hi]
     if not (np.isfinite(part).all() and np.isfinite(tail_ref).all()):
         return lengths
-    dots = np.correlate(part, tail_ref, "valid")  # [k]: the cut at lo + k
-    squares = np.lib.stride_tricks.sliding_window_view(part * part, xf).sum(axis=1)
+    n_part = len(part)
+    n_valid = n_part - xf + 1
+    if xf >= 64:
+        n_fft = 1 << (n_part - 1).bit_length()
+        dots = np.fft.irfft(np.fft.rfft(part, n_fft) * np.conj(np.fft.rfft(tail_ref, n_fft)), n_fft)[:n_valid]
+    else:
+        dots = np.correlate(part, tail_ref, "valid")  # [k]: the cut at lo + k
+    cs = np.empty(n_part + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(part * part, out=cs[1:])
+    squares = np.maximum(0.0, cs[xf:] - cs[:-xf])
     approx = dots / (np.sqrt(squares) * np.linalg.norm(tail_ref) + 1e-12)
     return (lo + np.flatnonzero(approx >= approx.max() - CUT_SLACK)).tolist()
 
@@ -1424,10 +1433,14 @@ def pitch_error(bank: wb.Bank, vsvh: bytes, span: tuple[float, float] | None = N
     objs = bank.by_id()
     loops = {sid for slots in loop_sets(bank, vsvh).values() for s in slots for sid in s.sounds}
 
+    pos_x = xs > 0.0
+    safe_x = np.where(pos_x, xs, 1.0)
+    log2_x = np.log2(safe_x)
+
     def curve(sid):
         pts = next(rt["points"] for rt in objs[sid].info["rtpcs"] if rt["rtpc"] == RPM and rt["param"] == 2)
         r = recording_rpm(pts)
-        exact = np.array([cents(x, r) for x in xs])
+        exact = np.where(pos_x, np.clip(1200.0 * (log2_x - math.log2(r)), -PITCH_LIMIT, PITCH_LIMIT), -PITCH_LIMIT)
         return curve_at_many(pts, xs) - exact
 
     worst, detune = 0.0, 0.0

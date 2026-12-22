@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
 #include <emmintrin.h>
@@ -357,13 +360,33 @@ DSFF_API void dsff_dash_blend(
     int32_t w,
     int32_t premul
 ) {
+#if DSFF_HAS_SSE2
+    const __m128 vone = _mm_set1_ps(1.0f);
+#endif
     for (int32_t y = 0; y < h; ++y) {
         float* dr = dst_rgb + static_cast<int64_t>(y) * dst_row_stride_px * 3;
         float* da = dst_alpha ? (dst_alpha + static_cast<int64_t>(y) * dst_row_stride_px) : nullptr;
         const float* sr = src_rgb + static_cast<int64_t>(y) * src_rgb_row_stride_px * 3;
         const float* sa = src_a + static_cast<int64_t>(y) * src_a_row_stride_px;
+        int32_t x = 0;
         if (premul) {
-            for (int32_t x = 0; x < w; ++x) {
+#if DSFF_HAS_SSE2
+            for (; x + 4 <= w; x += 4) {
+                const __m128 va = _mm_loadu_ps(sa + x);
+                const __m128 vinv = _mm_sub_ps(vone, va);
+                const __m128 i0 = _mm_shuffle_ps(vinv, vinv, _MM_SHUFFLE(1, 0, 0, 0));
+                const __m128 i1 = _mm_shuffle_ps(vinv, vinv, _MM_SHUFFLE(2, 2, 1, 1));
+                const __m128 i2 = _mm_shuffle_ps(vinv, vinv, _MM_SHUFFLE(3, 3, 3, 2));
+                const int64_t x3 = static_cast<int64_t>(x) * 3;
+                _mm_storeu_ps(dr + x3 + 0, _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(dr + x3 + 0), i0), _mm_loadu_ps(sr + x3 + 0)));
+                _mm_storeu_ps(dr + x3 + 4, _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(dr + x3 + 4), i1), _mm_loadu_ps(sr + x3 + 4)));
+                _mm_storeu_ps(dr + x3 + 8, _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(dr + x3 + 8), i2), _mm_loadu_ps(sr + x3 + 8)));
+                if (da) {
+                    _mm_storeu_ps(da + x, _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(da + x), vinv), va));
+                }
+            }
+#endif
+            for (; x < w; ++x) {
                 const float a = sa[x];
                 const float inv = 1.0f - a;
                 const int64_t x3 = static_cast<int64_t>(x) * 3;
@@ -373,7 +396,35 @@ DSFF_API void dsff_dash_blend(
                 if (da) da[x] = da[x] * inv + a;
             }
         } else {
-            for (int32_t x = 0; x < w; ++x) {
+#if DSFF_HAS_SSE2
+            for (; x + 4 <= w; x += 4) {
+                const __m128 va = _mm_loadu_ps(sa + x);
+                const __m128 vinv = _mm_sub_ps(vone, va);
+                const __m128 i0 = _mm_shuffle_ps(vinv, vinv, _MM_SHUFFLE(1, 0, 0, 0));
+                const __m128 i1 = _mm_shuffle_ps(vinv, vinv, _MM_SHUFFLE(2, 2, 1, 1));
+                const __m128 i2 = _mm_shuffle_ps(vinv, vinv, _MM_SHUFFLE(3, 3, 3, 2));
+                const __m128 a0 = _mm_shuffle_ps(va, va, _MM_SHUFFLE(1, 0, 0, 0));
+                const __m128 a1 = _mm_shuffle_ps(va, va, _MM_SHUFFLE(2, 2, 1, 1));
+                const __m128 a2 = _mm_shuffle_ps(va, va, _MM_SHUFFLE(3, 3, 3, 2));
+                const int64_t x3 = static_cast<int64_t>(x) * 3;
+                _mm_storeu_ps(
+                    dr + x3 + 0,
+                    _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(dr + x3 + 0), i0), _mm_mul_ps(_mm_loadu_ps(sr + x3 + 0), a0))
+                );
+                _mm_storeu_ps(
+                    dr + x3 + 4,
+                    _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(dr + x3 + 4), i1), _mm_mul_ps(_mm_loadu_ps(sr + x3 + 4), a1))
+                );
+                _mm_storeu_ps(
+                    dr + x3 + 8,
+                    _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(dr + x3 + 8), i2), _mm_mul_ps(_mm_loadu_ps(sr + x3 + 8), a2))
+                );
+                if (da) {
+                    _mm_storeu_ps(da + x, _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(da + x), vinv), va));
+                }
+            }
+#endif
+            for (; x < w; ++x) {
                 const float a = sa[x];
                 const float inv = 1.0f - a;
                 const int64_t x3 = static_cast<int64_t>(x) * 3;
@@ -382,6 +433,105 @@ DSFF_API void dsff_dash_blend(
                 dr[x3 + 2] = dr[x3 + 2] * inv + sr[x3 + 2] * a;
                 if (da) da[x] = da[x] * inv + a;
             }
+        }
+    }
+}
+
+// Helper: exact left-to-right float32 vertical 1D convolution of 1..4 rows simultaneously.
+// Preserves bit-identical sum order t = 0..m-1 for each row while loading each p0 row once
+// and holding all 4 row accumulators in SSE2 registers (zero mid[] RMW traffic).
+static void dash_blur_vert_4rows(
+    const float* p0,
+    int64_t row_elems,
+    const float* k,
+    int32_t m,
+    int32_t y0,
+    int32_t n_rows,  // 1..4
+    float* mid0,
+    float* mid1,
+    float* mid2,
+    float* mid3
+) {
+    float* mids[4] = {mid0, mid1, mid2, mid3};
+    int64_t e = 0;
+#if DSFF_HAS_SSE2
+    const __m128 vzero = _mm_setzero_ps();
+    if (n_rows == 4 && m >= 4) {
+        const float* base = p0 + static_cast<int64_t>(y0) * row_elems;
+        for (; e + 4 <= row_elems; e += 4) {
+            __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+            const float* src = base + e;
+            {
+                const __m128 v = _mm_loadu_ps(src);
+                a0 = _mm_add_ps(a0, _mm_mul_ps(v, _mm_set1_ps(k[0])));
+                src += row_elems;
+            }
+            {
+                const __m128 v = _mm_loadu_ps(src);
+                a0 = _mm_add_ps(a0, _mm_mul_ps(v, _mm_set1_ps(k[1])));
+                a1 = _mm_add_ps(a1, _mm_mul_ps(v, _mm_set1_ps(k[0])));
+                src += row_elems;
+            }
+            {
+                const __m128 v = _mm_loadu_ps(src);
+                a0 = _mm_add_ps(a0, _mm_mul_ps(v, _mm_set1_ps(k[2])));
+                a1 = _mm_add_ps(a1, _mm_mul_ps(v, _mm_set1_ps(k[1])));
+                a2 = _mm_add_ps(a2, _mm_mul_ps(v, _mm_set1_ps(k[0])));
+                src += row_elems;
+            }
+            for (int32_t s = 3; s < m; ++s) {
+                const __m128 v = _mm_loadu_ps(src);
+                a0 = _mm_add_ps(a0, _mm_mul_ps(v, _mm_set1_ps(k[s])));
+                a1 = _mm_add_ps(a1, _mm_mul_ps(v, _mm_set1_ps(k[s - 1])));
+                a2 = _mm_add_ps(a2, _mm_mul_ps(v, _mm_set1_ps(k[s - 2])));
+                a3 = _mm_add_ps(a3, _mm_mul_ps(v, _mm_set1_ps(k[s - 3])));
+                src += row_elems;
+            }
+            {
+                const __m128 v = _mm_loadu_ps(src);
+                a1 = _mm_add_ps(a1, _mm_mul_ps(v, _mm_set1_ps(k[m - 1])));
+                a2 = _mm_add_ps(a2, _mm_mul_ps(v, _mm_set1_ps(k[m - 2])));
+                a3 = _mm_add_ps(a3, _mm_mul_ps(v, _mm_set1_ps(k[m - 3])));
+                src += row_elems;
+            }
+            {
+                const __m128 v = _mm_loadu_ps(src);
+                a2 = _mm_add_ps(a2, _mm_mul_ps(v, _mm_set1_ps(k[m - 1])));
+                a3 = _mm_add_ps(a3, _mm_mul_ps(v, _mm_set1_ps(k[m - 2])));
+                src += row_elems;
+            }
+            {
+                const __m128 v = _mm_loadu_ps(src);
+                a3 = _mm_add_ps(a3, _mm_mul_ps(v, _mm_set1_ps(k[m - 1])));
+            }
+            _mm_storeu_ps(mid0 + e, a0);
+            _mm_storeu_ps(mid1 + e, a1);
+            _mm_storeu_ps(mid2 + e, a2);
+            _mm_storeu_ps(mid3 + e, a3);
+        }
+    } else {
+        for (; e + 4 <= row_elems; e += 4) {
+            for (int32_t r = 0; r < n_rows; ++r) {
+                __m128 acc = vzero;
+                const float* src = p0 + static_cast<int64_t>(y0 + r) * row_elems + e;
+                for (int32_t t = 0; t < m; ++t) {
+                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(k[t])));
+                    src += row_elems;
+                }
+                _mm_storeu_ps(mids[r] + e, acc);
+            }
+        }
+    }
+#endif
+    for (; e < row_elems; ++e) {
+        for (int32_t r = 0; r < n_rows; ++r) {
+            float acc = 0.0f;
+            const float* src = p0 + static_cast<int64_t>(y0 + r) * row_elems + e;
+            for (int32_t t = 0; t < m; ++t) {
+                acc += (*src) * k[t];
+                src += row_elems;
+            }
+            mids[r][e] = acc;
         }
     }
 }
@@ -402,146 +552,187 @@ DSFF_API int32_t dsff_dash_blur(
 ) {
     const int32_t c1 = c + 1;
     const int32_t p1w = left_pad + iw + right_pad;
+    const int64_t p1_elems = static_cast<int64_t>(p1w) * c1;
     const int64_t row_elems = static_cast<int64_t>(iw) * c1;
     const int64_t out_row_elems = static_cast<int64_t>(ow) * c1;
     const int64_t left_elems = static_cast<int64_t>(left_pad) * c1;
     const int64_t right_elems = static_cast<int64_t>(right_pad) * c1;
-    float* row_tmp = static_cast<float*>(std::malloc(static_cast<size_t>(p1w) * c1 * sizeof(float)));
-    float* acc_row = (c == 3)
+    float* row_tmp = static_cast<float*>(std::malloc(static_cast<size_t>(p1_elems) * 4 * sizeof(float)));
+    const bool fused_horiz = (c == 3 || c == 1);
+    float* acc_row = fused_horiz
         ? nullptr
         : static_cast<float*>(std::malloc(static_cast<size_t>(out_row_elems) * sizeof(float)));
-    if (!row_tmp || (c != 3 && !acc_row)) {
+    if (!row_tmp || (!fused_horiz && !acc_row)) {
         std::free(row_tmp);
         std::free(acc_row);
         return -1;
     }
 
-    for (int32_t y = 0; y < oh; ++y) {
-        if (left_elems) std::memset(row_tmp, 0, static_cast<size_t>(left_elems) * sizeof(float));
-        float* mid = row_tmp + left_elems;
-        std::memset(mid, 0, static_cast<size_t>(row_elems) * sizeof(float));
-        const float* p0_y = p0 + static_cast<int64_t>(y) * row_elems;
-        // Outer t, inner SSE2 e: avoids power-of-2 row-stride L1 cache-set thrashing while preserving
-        // exact left-to-right float32 sum order.
-        for (int32_t t = 0; t < m; ++t) {
-            const float kt = k[t];
-            const float* src = p0_y + static_cast<int64_t>(t) * row_elems;
-            int64_t e = 0;
-#if DSFF_HAS_SSE2
-            const __m128 vk = _mm_set1_ps(kt);
-            for (; e + 16 <= row_elems; e += 16) {
-                _mm_storeu_ps(mid + e + 0, _mm_add_ps(_mm_loadu_ps(mid + e + 0), _mm_mul_ps(_mm_loadu_ps(src + e + 0), vk)));
-                _mm_storeu_ps(mid + e + 4, _mm_add_ps(_mm_loadu_ps(mid + e + 4), _mm_mul_ps(_mm_loadu_ps(src + e + 4), vk)));
-                _mm_storeu_ps(mid + e + 8, _mm_add_ps(_mm_loadu_ps(mid + e + 8), _mm_mul_ps(_mm_loadu_ps(src + e + 8), vk)));
-                _mm_storeu_ps(mid + e + 12, _mm_add_ps(_mm_loadu_ps(mid + e + 12), _mm_mul_ps(_mm_loadu_ps(src + e + 12), vk)));
-            }
-            for (; e + 4 <= row_elems; e += 4) {
-                _mm_storeu_ps(mid + e, _mm_add_ps(_mm_loadu_ps(mid + e), _mm_mul_ps(_mm_loadu_ps(src + e), vk)));
-            }
-#endif
-            for (; e < row_elems; ++e) {
-                mid[e] += src[e] * kt;
-            }
-        }
-        if (right_elems) std::memset(mid + row_elems, 0, static_cast<size_t>(right_elems) * sizeof(float));
+    for (int32_t r = 0; r < 4; ++r) {
+        float* rt = row_tmp + r * p1_elems;
+        if (left_elems) std::memset(rt, 0, static_cast<size_t>(left_elems) * sizeof(float));
+        if (right_elems) std::memset(rt + left_elems + row_elems, 0, static_cast<size_t>(right_elems) * sizeof(float));
+    }
 
-        float* dst_row = out + static_cast<int64_t>(y) * ow * c;
+    for (int32_t y0 = 0; y0 < oh; y0 += 4) {
+        const int32_t n_rows = (y0 + 4 <= oh) ? 4 : (oh - y0);
+        dash_blur_vert_4rows(
+            p0,
+            row_elems,
+            k,
+            m,
+            y0,
+            n_rows,
+            row_tmp + 0 * p1_elems + left_elems,
+            row_tmp + 1 * p1_elems + left_elems,
+            row_tmp + 2 * p1_elems + left_elems,
+            row_tmp + 3 * p1_elems + left_elems
+        );
+
 #if DSFF_HAS_SSE2
         const __m128 vzero = _mm_setzero_ps();
+        const __m128 veps = _mm_set1_ps(1e-6f);
 #endif
-        if (c == 3) {
-            // Fused horizontal pass + alpha normalization directly from SSE2 registers (c1 == 4).
-            int32_t x = 0;
+        for (int32_t r = 0; r < n_rows; ++r) {
+            const float* rt = row_tmp + r * p1_elems;
+            float* dst_row = out + static_cast<int64_t>(y0 + r) * ow * c;
+            if (c == 3) {
+                int32_t x = 0;
 #if DSFF_HAS_SSE2
-            const __m128 veps = _mm_set1_ps(1e-6f);
-            for (; x + 4 <= ow; x += 4) {
-                __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
-                const float* src = row_tmp + static_cast<int64_t>(x) * 4;
-                for (int32_t t = 0; t < m; ++t) {
-                    const __m128 vk = _mm_set1_ps(k[t]);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
-                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
-                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
-                    src += 4;
+                for (; x + 4 <= ow; x += 4) {
+                    __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                    const float* src = rt + static_cast<int64_t>(x) * 4;
+                    for (int32_t t = 0; t < m; ++t) {
+                        const __m128 vk = _mm_set1_ps(k[t]);
+                        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
+                        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
+                        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
+                        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
+                        src += 4;
+                    }
+                    const __m128 d0 = _mm_max_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                    const __m128 d1 = _mm_max_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                    const __m128 d2 = _mm_max_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                    const __m128 d3 = _mm_max_ps(_mm_shuffle_ps(a3, a3, _MM_SHUFFLE(3, 3, 3, 3)), veps);
+                    alignas(16) float r0[4], r1[4], r2[4], r3[4];
+                    _mm_store_ps(r0, _mm_div_ps(a0, d0));
+                    _mm_store_ps(r1, _mm_div_ps(a1, d1));
+                    _mm_store_ps(r2, _mm_div_ps(a2, d2));
+                    _mm_store_ps(r3, _mm_div_ps(a3, d3));
+                    float* d = dst_row + static_cast<int64_t>(x) * 3;
+                    d[0] = r0[0]; d[1] = r0[1]; d[2] = r0[2];
+                    d[3] = r1[0]; d[4] = r1[1]; d[5] = r1[2];
+                    d[6] = r2[0]; d[7] = r2[1]; d[8] = r2[2];
+                    d[9] = r3[0]; d[10] = r3[1]; d[11] = r3[2];
                 }
-                const __m128 d0 = _mm_max_ps(_mm_shuffle_ps(a0, a0, _MM_SHUFFLE(3, 3, 3, 3)), veps);
-                const __m128 d1 = _mm_max_ps(_mm_shuffle_ps(a1, a1, _MM_SHUFFLE(3, 3, 3, 3)), veps);
-                const __m128 d2 = _mm_max_ps(_mm_shuffle_ps(a2, a2, _MM_SHUFFLE(3, 3, 3, 3)), veps);
-                const __m128 d3 = _mm_max_ps(_mm_shuffle_ps(a3, a3, _MM_SHUFFLE(3, 3, 3, 3)), veps);
-                alignas(16) float r0[4], r1[4], r2[4], r3[4];
-                _mm_store_ps(r0, _mm_div_ps(a0, d0));
-                _mm_store_ps(r1, _mm_div_ps(a1, d1));
-                _mm_store_ps(r2, _mm_div_ps(a2, d2));
-                _mm_store_ps(r3, _mm_div_ps(a3, d3));
-                float* d = dst_row + static_cast<int64_t>(x) * 3;
-                d[0] = r0[0]; d[1] = r0[1]; d[2] = r0[2];
-                d[3] = r1[0]; d[4] = r1[1]; d[5] = r1[2];
-                d[6] = r2[0]; d[7] = r2[1]; d[8] = r2[2];
-                d[9] = r3[0]; d[10] = r3[1]; d[11] = r3[2];
-            }
 #endif
-            for (; x < ow; ++x) {
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                const float* src = row_tmp + static_cast<int64_t>(x) * 4;
-                for (int32_t t = 0; t < m; ++t) {
-                    const float kt = k[t];
-                    a0 += src[0] * kt;
-                    a1 += src[1] * kt;
-                    a2 += src[2] * kt;
-                    a3 += src[3] * kt;
-                    src += 4;
+                for (; x < ow; ++x) {
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    const float* src = rt + static_cast<int64_t>(x) * 4;
+                    for (int32_t t = 0; t < m; ++t) {
+                        const float kt = k[t];
+                        a0 += src[0] * kt;
+                        a1 += src[1] * kt;
+                        a2 += src[2] * kt;
+                        a3 += src[3] * kt;
+                        src += 4;
+                    }
+                    const float denom = a3 > 1e-6f ? a3 : 1e-6f;
+                    float* d = dst_row + static_cast<int64_t>(x) * 3;
+                    d[0] = a0 / denom;
+                    d[1] = a1 / denom;
+                    d[2] = a2 / denom;
                 }
-                const float denom = a3 > 1e-6f ? a3 : 1e-6f;
-                float* d = dst_row + static_cast<int64_t>(x) * 3;
-                d[0] = a0 / denom;
-                d[1] = a1 / denom;
-                d[2] = a2 / denom;
-            }
-        } else {
-            int64_t oe = 0;
+            } else if (c == 1) {
+                int32_t x = 0;
 #if DSFF_HAS_SSE2
-            for (; oe + 16 <= out_row_elems; oe += 16) {
-                __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
-                const float* src = row_tmp + oe;
-                for (int32_t t = 0; t < m; ++t) {
-                    const __m128 vk = _mm_set1_ps(k[t]);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
-                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
-                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
-                    src += c1;
+                for (; x + 8 <= ow; x += 8) {
+                    __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                    const float* src = rt + static_cast<int64_t>(x) * 2;
+                    for (int32_t t = 0; t < m; ++t) {
+                        const __m128 vk = _mm_set1_ps(k[t]);
+                        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
+                        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
+                        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
+                        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
+                        src += 2;
+                    }
+                    const __m128 num0 = _mm_shuffle_ps(a0, a1, _MM_SHUFFLE(2, 0, 2, 0));
+                    const __m128 den0 = _mm_max_ps(_mm_shuffle_ps(a0, a1, _MM_SHUFFLE(3, 1, 3, 1)), veps);
+                    const __m128 num1 = _mm_shuffle_ps(a2, a3, _MM_SHUFFLE(2, 0, 2, 0));
+                    const __m128 den1 = _mm_max_ps(_mm_shuffle_ps(a2, a3, _MM_SHUFFLE(3, 1, 3, 1)), veps);
+                    _mm_storeu_ps(dst_row + x + 0, _mm_div_ps(num0, den0));
+                    _mm_storeu_ps(dst_row + x + 4, _mm_div_ps(num1, den1));
                 }
-                _mm_storeu_ps(acc_row + oe + 0, a0);
-                _mm_storeu_ps(acc_row + oe + 4, a1);
-                _mm_storeu_ps(acc_row + oe + 8, a2);
-                _mm_storeu_ps(acc_row + oe + 12, a3);
-            }
-            for (; oe + 4 <= out_row_elems; oe += 4) {
-                __m128 a0 = vzero;
-                const float* src = row_tmp + oe;
-                for (int32_t t = 0; t < m; ++t) {
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(k[t])));
-                    src += c1;
+                for (; x + 2 <= ow; x += 2) {
+                    __m128 a0 = vzero;
+                    const float* src = rt + static_cast<int64_t>(x) * 2;
+                    for (int32_t t = 0; t < m; ++t) {
+                        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(k[t])));
+                        src += 2;
+                    }
+                    alignas(16) float v[4];
+                    _mm_store_ps(v, a0);
+                    dst_row[x + 0] = v[0] / (v[1] > 1e-6f ? v[1] : 1e-6f);
+                    dst_row[x + 1] = v[2] / (v[3] > 1e-6f ? v[3] : 1e-6f);
                 }
-                _mm_storeu_ps(acc_row + oe, a0);
-            }
 #endif
-            for (; oe < out_row_elems; ++oe) {
-                float acc = 0.0f;
-                const float* src = row_tmp + oe;
-                for (int32_t t = 0; t < m; ++t) {
-                    acc += (*src) * k[t];
-                    src += c1;
+                for (; x < ow; ++x) {
+                    float a0 = 0.0f, a1 = 0.0f;
+                    const float* src = rt + static_cast<int64_t>(x) * 2;
+                    for (int32_t t = 0; t < m; ++t) {
+                        const float kt = k[t];
+                        a0 += src[0] * kt;
+                        a1 += src[1] * kt;
+                        src += 2;
+                    }
+                    dst_row[x] = a0 / (a1 > 1e-6f ? a1 : 1e-6f);
                 }
-                acc_row[oe] = acc;
-            }
-            for (int32_t x = 0; x < ow; ++x) {
-                const float* a = acc_row + static_cast<int64_t>(x) * c1;
-                const float denom = a[c] > 1e-6f ? a[c] : 1e-6f;
-                float* d = dst_row + static_cast<int64_t>(x) * c;
-                for (int32_t ch_i = 0; ch_i < c; ++ch_i) {
-                    d[ch_i] = a[ch_i] / denom;
+            } else {
+                int64_t oe = 0;
+#if DSFF_HAS_SSE2
+                for (; oe + 16 <= out_row_elems; oe += 16) {
+                    __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                    const float* src = rt + oe;
+                    for (int32_t t = 0; t < m; ++t) {
+                        const __m128 vk = _mm_set1_ps(k[t]);
+                        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
+                        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
+                        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
+                        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
+                        src += c1;
+                    }
+                    _mm_storeu_ps(acc_row + oe + 0, a0);
+                    _mm_storeu_ps(acc_row + oe + 4, a1);
+                    _mm_storeu_ps(acc_row + oe + 8, a2);
+                    _mm_storeu_ps(acc_row + oe + 12, a3);
+                }
+                for (; oe + 4 <= out_row_elems; oe += 4) {
+                    __m128 a0 = vzero;
+                    const float* src = rt + oe;
+                    for (int32_t t = 0; t < m; ++t) {
+                        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(k[t])));
+                        src += c1;
+                    }
+                    _mm_storeu_ps(acc_row + oe, a0);
+                }
+#endif
+                for (; oe < out_row_elems; ++oe) {
+                    float acc = 0.0f;
+                    const float* src = rt + oe;
+                    for (int32_t t = 0; t < m; ++t) {
+                        acc += (*src) * k[t];
+                        src += c1;
+                    }
+                    acc_row[oe] = acc;
+                }
+                for (int32_t x = 0; x < ow; ++x) {
+                    const float* a = acc_row + static_cast<int64_t>(x) * c1;
+                    const float denom = a[c] > 1e-6f ? a[c] : 1e-6f;
+                    float* d = dst_row + static_cast<int64_t>(x) * c;
+                    for (int32_t ch_i = 0; ch_i < c; ++ch_i) {
+                        d[ch_i] = a[ch_i] / denom;
+                    }
                 }
             }
         }
@@ -771,10 +962,11 @@ DSFF_API int32_t dsff_dash_quad_blend_sep(
         const __m128 vfy = _mm_set1_ps(fy);
         const __m128 vgy = _mm_set1_ps(gy);
         for (int32_t i = 0; i < nu; ++i) {
-            const __m128 vfx = _mm_set1_ps(fx[i]);
-            const __m128 vgx = _mm_set1_ps(gx[i]);
             const int32_t o0 = x0[i];
             const int32_t o1 = x1[i];
+            if (r0[o0 + 3] == 0.0f && r0[o1 + 3] == 0.0f && r1[o0 + 3] == 0.0f && r1[o1 + 3] == 0.0f) continue;
+            const __m128 vfx = _mm_set1_ps(fx[i]);
+            const __m128 vgx = _mm_set1_ps(gx[i]);
             const __m128 h0 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r0 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r0 + o1), vfx));
             const __m128 h1 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r1 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r1 + o1), vfx));
             const __m128 s = _mm_add_ps(_mm_mul_ps(h0, vgy), _mm_mul_ps(h1, vfy));
@@ -1416,9 +1608,17 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
             const __m128 vfy = _mm_set1_ps(fyj);
             const __m128 vgy = _mm_set1_ps(gyj);
             for (int32_t i = cx0; i < cx1; ++i) {
+                const int32_t o0 = sx0[i], o1 = sx1[i];
+                const int32_t di = i - cx0;
+                if (r0[o0 + 3] == 0.0f && r0[o1 + 3] == 0.0f && r1[o0 + 3] == 0.0f && r1[o1 + 3] == 0.0f) {
+                    dr[di * 3 + 0] = 0.0f;
+                    dr[di * 3 + 1] = 0.0f;
+                    dr[di * 3 + 2] = 0.0f;
+                    da[di] = 0.0f;
+                    continue;
+                }
                 const __m128 vfx = _mm_set1_ps(fx[i]);
                 const __m128 vgx = _mm_set1_ps(gx[i]);
-                const int32_t o0 = sx0[i], o1 = sx1[i];
                 const __m128 h0 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r0 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r0 + o1), vfx));
                 const __m128 h1 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r1 + o0), vgx), _mm_mul_ps(_mm_loadu_ps(r1 + o1), vfx));
                 const __m128 s = _mm_add_ps(_mm_mul_ps(h0, vgy), _mm_mul_ps(h1, vfy));
@@ -1427,7 +1627,6 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
                 const __m128 out_v = _mm_mul_ps(_mm_mul_ps(s, vcol), _mm_set1_ps(av));
                 alignas(16) float sc[4];
                 _mm_store_ps(sc, out_v);
-                const int32_t di = i - cx0;
                 dr[di * 3 + 0] = sc[0];
                 dr[di * 3 + 1] = sc[1];
                 dr[di * 3 + 2] = sc[2];
@@ -1505,16 +1704,29 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
         if (!row_x_span(j, xl, xh)) continue;
         const double wy_i10 = wy[j] * i10;
         const double wy_i11 = wy[j] * i11;
+        int32_t first_i = xh;
         for (int32_t i = xl; i < xh; ++i) {
             const double u = ((wx[i] * i00 + wy_i10) + 50.0) / 100.0;
             if (!(u >= 0.0 && u <= 1.0)) continue;
             const double vm = ((wx[i] * i01 + wy_i11) + 50.0) / 100.0;
             if (!(vm >= 0.0 && vm <= 1.0)) continue;
-            if (j < iy0) iy0 = j;
-            iy1 = j + 1;
-            if (i < ix0) ix0 = i;
-            if (i + 1 > ix1) ix1 = i + 1;
+            first_i = i;
+            break;
         }
+        if (first_i >= xh) continue;
+        int32_t last_i = first_i;
+        for (int32_t i = xh - 1; i > first_i; --i) {
+            const double u = ((wx[i] * i00 + wy_i10) + 50.0) / 100.0;
+            if (!(u >= 0.0 && u <= 1.0)) continue;
+            const double vm = ((wx[i] * i01 + wy_i11) + 50.0) / 100.0;
+            if (!(vm >= 0.0 && vm <= 1.0)) continue;
+            last_i = i;
+            break;
+        }
+        if (j < iy0) iy0 = j;
+        iy1 = j + 1;
+        if (first_i < ix0) ix0 = first_i;
+        if (last_i + 1 > ix1) ix1 = last_i + 1;
     }
     if (iy0 >= iy1 || ix0 >= ix1) {
         free_wxy();
@@ -1579,8 +1791,8 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
             vc = vc < 0.0f ? 0.0f : (vc > 1.0f ? 1.0f : vc);
             const float sx = uc * wf - 0.5f;
             const float sy = vc * hf - 0.5f;
-            const int32_t xi = static_cast<int32_t>(std::floor(sx));
-            const int32_t yi = static_cast<int32_t>(std::floor(sy));
+            const int32_t xi = (sx < 0.0f) ? -1 : static_cast<int32_t>(sx);
+            const int32_t yi = (sy < 0.0f) ? -1 : static_cast<int32_t>(sy);
             const double dfx = static_cast<double>(sx) - static_cast<double>(xi);
             const double dfy = static_cast<double>(sy) - static_cast<double>(yi);
             const double dgx = 1.0 - dfx;
@@ -1593,11 +1805,38 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
             const float* p01 = img + (static_cast<int64_t>(ry0) * iw + rx1) * 4;
             const float* p10 = img + (static_cast<int64_t>(ry1) * iw + rx0) * 4;
             const float* p11 = img + (static_cast<int64_t>(ry1) * iw + rx1) * 4;
+            if (p00[3] == 0.0f && p01[3] == 0.0f && p10[3] == 0.0f && p11[3] == 0.0f) continue;
             double s3 = (static_cast<double>(p00[3]) * dgx) * dgy;
             s3 += (static_cast<double>(p01[3]) * dfx) * dgy;
             s3 += (static_cast<double>(p10[3]) * dgx) * dfy;
             s3 += (static_cast<double>(p11[3]) * dfx) * dfy;
             const double ai = s3 * dop;
+            if (ai == 0.0) continue;
+#if DSFF_HAS_SSE2
+            const __m128d vdgx = _mm_set1_pd(dgx);
+            const __m128d vdfx = _mm_set1_pd(dfx);
+            const __m128d vdgy = _mm_set1_pd(dgy);
+            const __m128d vdfy = _mm_set1_pd(dfy);
+            const __m128d a00 = _mm_cvtps_pd(_mm_loadu_ps(p00));
+            const __m128d a01 = _mm_cvtps_pd(_mm_loadu_ps(p01));
+            const __m128d a10 = _mm_cvtps_pd(_mm_loadu_ps(p10));
+            const __m128d a11 = _mm_cvtps_pd(_mm_loadu_ps(p11));
+            __m128d s01 = _mm_mul_pd(_mm_mul_pd(a00, vdgx), vdgy);
+            s01 = _mm_add_pd(s01, _mm_mul_pd(_mm_mul_pd(a01, vdfx), vdgy));
+            s01 = _mm_add_pd(s01, _mm_mul_pd(_mm_mul_pd(a10, vdgx), vdfy));
+            s01 = _mm_add_pd(s01, _mm_mul_pd(_mm_mul_pd(a11, vdfx), vdfy));
+            const __m128d vres01 = _mm_mul_pd(_mm_mul_pd(s01, _mm_set_pd(dc1, dc0)), _mm_set1_pd(ai));
+            alignas(16) double r01[2];
+            _mm_store_pd(r01, vres01);
+            double s2 = (static_cast<double>(p00[2]) * dgx) * dgy;
+            s2 += (static_cast<double>(p01[2]) * dfx) * dgy;
+            s2 += (static_cast<double>(p10[2]) * dgx) * dfy;
+            s2 += (static_cast<double>(p11[2]) * dfx) * dfy;
+            dr[di * 3 + 0] = static_cast<float>(r01[0]);
+            dr[di * 3 + 1] = static_cast<float>(r01[1]);
+            dr[di * 3 + 2] = static_cast<float>((s2 * dc2) * ai);
+            da[di] = static_cast<float>(ai);
+#else
             double s0 = (static_cast<double>(p00[0]) * dgx) * dgy;
             s0 += (static_cast<double>(p01[0]) * dfx) * dgy;
             s0 += (static_cast<double>(p10[0]) * dgx) * dfy;
@@ -1614,6 +1853,7 @@ DSFF_API int32_t dsff_dash_quad_layer_box(
             dr[di * 3 + 1] = static_cast<float>((s1 * dc1) * ai);
             dr[di * 3 + 2] = static_cast<float>((s2 * dc2) * ai);
             da[di] = static_cast<float>(ai);
+#endif
         }
     }
 
@@ -1779,12 +2019,37 @@ DSFF_API int32_t dsff_dash_edram_to_srgb_u8(
     const __m128 vone = _mm_set1_ps(1.0f);
     const __m128 vscale = _mm_set1_ps(scale);
     const __m128 vhalf = _mm_set1_ps(0.5f);
+    const __m128i vlut0 = _mm_set1_epi8(static_cast<char>(lut[0]));
 #endif
     for (int32_t y = 0; y < h; ++y) {
         const float* s = src + static_cast<int64_t>(y) * src_row_stride_elems;
         uint8_t* d = dst + static_cast<int64_t>(y) * dst_row_stride_elems;
         int64_t i = 0;
 #if DSFF_HAS_SSE2
+        for (; i + 16 <= row_elems; i += 16) {
+            __m128 v0 = _mm_loadu_ps(s + i + 0);
+            __m128 v1 = _mm_loadu_ps(s + i + 4);
+            __m128 v2 = _mm_loadu_ps(s + i + 8);
+            __m128 v3 = _mm_loadu_ps(s + i + 12);
+            const __m128 z = _mm_and_ps(
+                _mm_and_ps(_mm_cmpeq_ps(v0, vzero), _mm_cmpeq_ps(v1, vzero)),
+                _mm_and_ps(_mm_cmpeq_ps(v2, vzero), _mm_cmpeq_ps(v3, vzero))
+            );
+            if (_mm_movemask_ps(z) == 0xF) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d + i), vlut0);
+                continue;
+            }
+            v0 = _mm_min_ps(_mm_max_ps(v0, vzero), vone);
+            v1 = _mm_min_ps(_mm_max_ps(v1, vzero), vone);
+            v2 = _mm_min_ps(_mm_max_ps(v2, vzero), vone);
+            v3 = _mm_min_ps(_mm_max_ps(v3, vzero), vone);
+            alignas(16) int32_t iv[16];
+            _mm_store_si128(reinterpret_cast<__m128i*>(iv + 0), _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v0, vscale), vhalf)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(iv + 4), _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v1, vscale), vhalf)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(iv + 8), _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v2, vscale), vhalf)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(iv + 12), _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v3, vscale), vhalf)));
+            for (int k = 0; k < 16; ++k) d[i + k] = lut[iv[k]];
+        }
         for (; i + 4 <= row_elems; i += 4) {
             __m128 v = _mm_loadu_ps(s + i);
             v = _mm_min_ps(_mm_max_ps(v, vzero), vone);
@@ -1827,7 +2092,34 @@ DSFF_API int32_t dsff_dash_downsample_2x2(
         const float* r1 = r0 + stride;
         float* d = dst + static_cast<int64_t>(y) * out_w * ch;
         if (ch == 3) {
-            for (int32_t x = 0; x < out_w; ++x) {
+            int32_t x = 0;
+#if DSFF_HAS_SSE2
+            const __m128 vq = _mm_set1_ps(0.25f);
+            // Process 4 output pixels (12 floats = 3 XMMs) per iteration from 8 input pixels (24 floats).
+            for (; x + 4 <= out_w; x += 4) {
+                const int64_t sx = static_cast<int64_t>(x * 2) * 3;
+                const int64_t dx = static_cast<int64_t>(x) * 3;
+                // Pixel 0: sx+0..2 + sx+3..5, Pixel 1: sx+6..8 + sx+9..11, etc.
+                // Load pairs (a0, a1) per pixel (3 floats + 1 extra lane, safe because x+4 <= out_w => sx+24 <= 2*out_w*3).
+                // For pixel 3 (sx+18..23), sx+21..24 would read 1 float past end on last pixel, so do x+5 <= out_w for SSE2.
+                if (x + 5 > out_w) break;
+                auto box1 = [&](const float* p0, const float* p1) -> __m128 {
+                    const __m128 a = _mm_add_ps(_mm_loadu_ps(p0), _mm_loadu_ps(p0 + 3));
+                    const __m128 b = _mm_add_ps(_mm_add_ps(a, _mm_loadu_ps(p1)), _mm_loadu_ps(p1 + 3));
+                    return _mm_mul_ps(b, vq);
+                };
+                const __m128 v0 = box1(r0 + sx + 0, r1 + sx + 0);
+                const __m128 v1 = box1(r0 + sx + 6, r1 + sx + 6);
+                const __m128 v2 = box1(r0 + sx + 12, r1 + sx + 12);
+                const __m128 v3 = box1(r0 + sx + 18, r1 + sx + 18);
+                // Store 3 floats each (overlapping storeu_ps by 1 float, safe since dx+16 <= out_w*3 when x+5 <= out_w).
+                _mm_storeu_ps(d + dx + 0, v0);
+                _mm_storeu_ps(d + dx + 3, v1);
+                _mm_storeu_ps(d + dx + 6, v2);
+                _mm_storeu_ps(d + dx + 9, v3);
+            }
+#endif
+            for (; x < out_w; ++x) {
                 const int64_t sx0 = static_cast<int64_t>(x * 2) * 3;
                 const int64_t sx1 = sx0 + 3;
                 const int64_t dx = static_cast<int64_t>(x) * 3;
@@ -1848,4 +2140,1335 @@ DSFF_API int32_t dsff_dash_downsample_2x2(
         }
     }
     return 0;
+}
+
+// 18. Exact fused static_detail kernel: replaces 2 full _blur passes + Python prep with 1 fused blur.
+// Matches digital_dash.static_detail(base, ev_step, shown, c) bit-for-bit.
+DSFF_API int32_t dsff_dash_static_detail(
+    const float* base,
+    int32_t h,
+    int32_t w,
+    int32_t base_ch,
+    const int32_t* ev_step0,
+    const uint8_t* shown,
+    const float* k,
+    int32_t m,
+    float detail_thresh,
+    uint8_t* out
+) {
+    if (h < 0 || w < 0 || base_ch < 3 || m <= 0 || (m & 1) == 0) return -2;
+    if (h == 0 || w == 0) return 0;
+    if (!base || !ev_step0 || !shown || !k || !out) return -2;
+
+    std::memset(out, 0, static_cast<size_t>(h) * static_cast<size_t>(w));
+
+    int32_t ly0 = h, ly1 = 0, lx0 = w, lx1 = 0;
+    for (int32_t y = 0; y < h; ++y) {
+        const int32_t* er = ev_step0 + static_cast<int64_t>(y) * w;
+        int32_t first_x = -1, last_x = -1;
+        for (int32_t x = 0; x < w; ++x) {
+            if (er[x] >= 0) {
+                first_x = x;
+                break;
+            }
+        }
+        if (first_x < 0) continue;
+        for (int32_t x = w - 1; x >= first_x; --x) {
+            if (er[x] >= 0) {
+                last_x = x;
+                break;
+            }
+        }
+        if (y < ly0) ly0 = y;
+        ly1 = y + 1;
+        if (first_x < lx0) lx0 = first_x;
+        if (last_x + 1 > lx1) lx1 = last_x + 1;
+    }
+    if (ly0 >= ly1 || lx0 >= lx1) return 0;
+
+    const int32_t r = (m - 1) / 2;
+    const int32_t oy0 = std::max<int32_t>(0, ly0 - r);
+    const int32_t oy1 = std::min<int32_t>(h, ly1 + r);
+    const int32_t ox0 = std::max<int32_t>(0, lx0 - r);
+    const int32_t ox1 = std::min<int32_t>(w, lx1 + r);
+    const int32_t iy0 = std::max<int32_t>(0, oy0 - r);
+    const int32_t iy1 = std::min<int32_t>(h, oy1 + r);
+    const int32_t ix0 = std::max<int32_t>(0, ox0 - r);
+    const int32_t ix1 = std::min<int32_t>(w, ox1 + r);
+
+    const int32_t oh = oy1 - oy0;
+    const int32_t ow = ox1 - ox0;
+    const int32_t ih = iy1 - iy0;
+    const int32_t iw = ix1 - ix0;
+    const int32_t top_pad = r - (oy0 - iy0);
+    const int32_t bot_pad = r - (iy1 - oy1);
+    const int32_t left_pad = r - (ox0 - ix0);
+    const int32_t right_pad = r - (ix1 - ox1);
+
+    const int32_t ph = top_pad + ih + bot_pad;
+    const int32_t p1w = left_pad + iw + right_pad;
+    const int64_t row_elems = static_cast<int64_t>(iw) * 2;
+    const int64_t p1_elems = static_cast<int64_t>(p1w) * 2;
+    const int64_t left_elems = static_cast<int64_t>(left_pad) * 2;
+    const int64_t right_elems = static_cast<int64_t>(right_pad) * 2;
+
+    float* p0 = static_cast<float*>(std::calloc(static_cast<size_t>(ph) * static_cast<size_t>(row_elems), sizeof(float)));
+    float* row_tmp = static_cast<float*>(std::malloc(static_cast<size_t>(p1_elems) * 4 * sizeof(float)));
+    float* h_ones = static_cast<float*>(std::malloc(static_cast<size_t>(ow) * sizeof(float)));
+    if (!p0 || !row_tmp || !h_ones) {
+        std::free(p0);
+        std::free(row_tmp);
+        std::free(h_ones);
+        return -1;
+    }
+
+    std::vector<int32_t> blk_lo(static_cast<size_t>((row_elems + 3) / 4), ph);
+    std::vector<int32_t> blk_hi(static_cast<size_t>((row_elems + 3) / 4), -1);
+    for (int32_t y = 0; y < ih; ++y) {
+        const int32_t gy = iy0 + y;
+        const int32_t py = top_pad + y;
+        const int32_t* er = ev_step0 + static_cast<int64_t>(gy) * w + ix0;
+        const float* br = base + (static_cast<int64_t>(gy) * w + ix0) * base_ch;
+        float* dst = p0 + static_cast<int64_t>(py) * row_elems;
+        for (int32_t x = 0; x < iw; ++x) {
+            if (er[x] >= 0) {
+                const float* px = br + static_cast<int64_t>(x) * base_ch;
+                dst[x * 2 + 0] = (px[0] * 0.299f + px[1] * 0.587f) + px[2] * 0.114f;
+                dst[x * 2 + 1] = 1.0f;
+                const size_t bi = static_cast<size_t>((x * 2) >> 2);
+                if (py < blk_lo[bi]) blk_lo[bi] = py;
+                if (py > blk_hi[bi]) blk_hi[bi] = py;
+            }
+        }
+    }
+
+    for (int32_t ri = 0; ri < 4; ++ri) {
+        float* rt = row_tmp + ri * p1_elems;
+        if (left_elems) std::memset(rt, 0, static_cast<size_t>(left_elems) * sizeof(float));
+        if (right_elems) std::memset(rt + left_elems + row_elems, 0, static_cast<size_t>(right_elems) * sizeof(float));
+    }
+
+    std::vector<float> v_ones(static_cast<size_t>(oh));
+    for (int32_t y = 0; y < oh; ++y) {
+        float acc = 0.0f;
+        for (int32_t t = 0; t < m; ++t) {
+            const int32_t py = y + t;
+            if (py >= top_pad && py < top_pad + ih) {
+                acc += k[t];
+            }
+        }
+        v_ones[static_cast<size_t>(y)] = acc;
+    }
+
+#if DSFF_HAS_SSE2
+    const __m128 vzero = _mm_setzero_ps();
+#endif
+    for (int32_t y0 = 0; y0 < oh; y0 += 4) {
+        const int32_t n_rows = (y0 + 4 <= oh) ? 4 : (oh - y0);
+        float* mids[4] = {
+            row_tmp + 0 * p1_elems + left_elems,
+            row_tmp + 1 * p1_elems + left_elems,
+            row_tmp + 2 * p1_elems + left_elems,
+            row_tmp + 3 * p1_elems + left_elems,
+        };
+        int64_t e = 0;
+#if DSFF_HAS_SSE2
+        for (; e + 4 <= row_elems; e += 4) {
+            const size_t bi = static_cast<size_t>(e >> 2);
+            const int32_t blo = blk_lo[bi];
+            const int32_t bhi = blk_hi[bi];
+            if (bhi < y0 || blo >= y0 + n_rows - 1 + m) {
+                for (int32_t r_i = 0; r_i < n_rows; ++r_i) _mm_storeu_ps(mids[r_i] + e, vzero);
+                continue;
+            }
+            const int32_t s_lo = std::max<int32_t>(0, blo - y0);
+            const int32_t s_hi = std::min<int32_t>(m + n_rows - 1, bhi - y0 + 1);
+            if (n_rows == 4 && m >= 4) {
+                __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                const float* src = p0 + static_cast<int64_t>(y0 + s_lo) * row_elems + e;
+                for (int32_t s = s_lo; s < s_hi; ++s) {
+                    const __m128 v = _mm_loadu_ps(src);
+                    if (s < m) a0 = _mm_add_ps(a0, _mm_mul_ps(v, _mm_set1_ps(k[s])));
+                    if (s >= 1 && s - 1 < m) a1 = _mm_add_ps(a1, _mm_mul_ps(v, _mm_set1_ps(k[s - 1])));
+                    if (s >= 2 && s - 2 < m) a2 = _mm_add_ps(a2, _mm_mul_ps(v, _mm_set1_ps(k[s - 2])));
+                    if (s >= 3) a3 = _mm_add_ps(a3, _mm_mul_ps(v, _mm_set1_ps(k[s - 3])));
+                    src += row_elems;
+                }
+                _mm_storeu_ps(mids[0] + e, a0);
+                _mm_storeu_ps(mids[1] + e, a1);
+                _mm_storeu_ps(mids[2] + e, a2);
+                _mm_storeu_ps(mids[3] + e, a3);
+            } else {
+                for (int32_t r_i = 0; r_i < n_rows; ++r_i) {
+                    __m128 acc = vzero;
+                    const int32_t t0 = std::max<int32_t>(0, blo - (y0 + r_i));
+                    const int32_t t1 = std::min<int32_t>(m, bhi - (y0 + r_i) + 1);
+                    const float* src = p0 + static_cast<int64_t>(y0 + r_i + t0) * row_elems + e;
+                    for (int32_t t = t0; t < t1; ++t) {
+                        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(src), _mm_set1_ps(k[t])));
+                        src += row_elems;
+                    }
+                    _mm_storeu_ps(mids[r_i] + e, acc);
+                }
+            }
+        }
+#endif
+        for (; e < row_elems; ++e) {
+            for (int32_t r_i = 0; r_i < n_rows; ++r_i) {
+                float acc = 0.0f;
+                const float* src = p0 + static_cast<int64_t>(y0 + r_i) * row_elems + e;
+                for (int32_t t = 0; t < m; ++t) {
+                    acc += (*src) * k[t];
+                    src += row_elems;
+                }
+                mids[r_i][e] = acc;
+            }
+        }
+
+        for (int32_t ri = 0; ri < n_rows; ++ri) {
+            const int32_t y = y0 + ri;
+            const int32_t gy = oy0 + y;
+            const float* rt = row_tmp + ri * p1_elems;
+            const uint8_t* sh_row = shown + static_cast<int64_t>(gy) * w + ox0;
+            const int32_t* ev_row = ev_step0 + static_cast<int64_t>(gy) * w + ox0;
+            const float* br_row = base + (static_cast<int64_t>(gy) * w + ox0) * base_ch;
+            uint8_t* out_row = out + static_cast<int64_t>(gy) * w + ox0;
+
+            const float vo = v_ones[static_cast<size_t>(y)];
+            float h_inner = 0.0f;
+            for (int32_t t = 0; t < m; ++t) h_inner += vo * k[t];
+            if (h_inner < 1e-6f) h_inner = 1e-6f;
+            const int32_t x_in0 = std::min<int32_t>(ow, left_pad);
+            const int32_t x_in1 = std::max<int32_t>(x_in0, std::min<int32_t>(ow, left_pad + iw - m + 1));
+            for (int32_t x = 0; x < x_in0; ++x) {
+                float acc = 0.0f;
+                for (int32_t t = 0; t < m; ++t) {
+                    const int32_t px = x + t;
+                    if (px >= left_pad && px < left_pad + iw) acc += vo * k[t];
+                }
+                h_ones[x] = acc > 1e-6f ? acc : 1e-6f;
+            }
+            for (int32_t x = x_in0; x < x_in1; ++x) h_ones[x] = h_inner;
+            for (int32_t x = x_in1; x < ow; ++x) {
+                float acc = 0.0f;
+                for (int32_t t = 0; t < m; ++t) {
+                    const int32_t px = x + t;
+                    if (px >= left_pad && px < left_pad + iw) acc += vo * k[t];
+                }
+                h_ones[x] = acc > 1e-6f ? acc : 1e-6f;
+            }
+
+            int32_t x = 0;
+#if DSFF_HAS_SSE2
+            for (; x + 8 <= ow; x += 8) {
+                bool any_cand = false;
+                for (int32_t j = 0; j < 8; ++j) {
+                    if (sh_row[x + j] && ev_row[x + j] < 0) {
+                        any_cand = true;
+                        break;
+                    }
+                }
+                if (!any_cand) continue;
+                __m128 a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                const float* src = rt + static_cast<int64_t>(x) * 2;
+                for (int32_t t = 0; t < m; ++t) {
+                    const __m128 vk = _mm_set1_ps(k[t]);
+                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(src + 0), vk));
+                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(src + 4), vk));
+                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(src + 8), vk));
+                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(src + 12), vk));
+                    src += 2;
+                }
+                alignas(16) float v[16];
+                _mm_store_ps(v + 0, a0);
+                _mm_store_ps(v + 4, a1);
+                _mm_store_ps(v + 8, a2);
+                _mm_store_ps(v + 12, a3);
+                for (int32_t j = 0; j < 8; ++j) {
+                    const int32_t xj = x + j;
+                    if (!sh_row[xj] || ev_row[xj] >= 0) continue;
+                    const float acc_lum = v[j * 2 + 0];
+                    const float acc_lit = v[j * 2 + 1];
+                    if ((acc_lit / h_ones[xj]) <= 0.01f) continue;
+                    const float near_v = acc_lum / (acc_lit > 1e-6f ? acc_lit : 1e-6f);
+                    const float* px = br_row + static_cast<int64_t>(xj) * base_ch;
+                    const float lum = (px[0] * 0.299f + px[1] * 0.587f) + px[2] * 0.114f;
+                    if (std::fabs(lum - near_v) >= detail_thresh) {
+                        out_row[xj] = 1;
+                    }
+                }
+            }
+#endif
+            for (; x < ow; ++x) {
+                if (!sh_row[x] || ev_row[x] >= 0) continue;
+                float acc_lum = 0.0f, acc_lit = 0.0f;
+                const float* src = rt + static_cast<int64_t>(x) * 2;
+                for (int32_t t = 0; t < m; ++t) {
+                    const float kt = k[t];
+                    acc_lum += src[0] * kt;
+                    acc_lit += src[1] * kt;
+                    src += 2;
+                }
+                if ((acc_lit / h_ones[x]) <= 0.01f) continue;
+                const float near_v = acc_lum / (acc_lit > 1e-6f ? acc_lit : 1e-6f);
+                const float* px = br_row + static_cast<int64_t>(x) * base_ch;
+                const float lum = (px[0] * 0.299f + px[1] * 0.587f) + px[2] * 0.114f;
+                if (std::fabs(lum - near_v) >= detail_thresh) {
+                    out_row[x] = 1;
+                }
+            }
+        }
+    }
+
+    std::free(p0);
+    std::free(row_tmp);
+    std::free(h_ones);
+    return 0;
+}
+
+// 19. Exact C++ translation of digital_dash._partition_component + _insert_tjunctions + 3D lifting + _oriented_fan.
+namespace {
+
+struct Pt2 {
+    double x;
+    double y;
+};
+
+struct Tri2D {
+    double ax, ay, bx, by, cx, cy, d;
+    double xlo, xhi, ylo, yhi;
+};
+
+struct HalfEdge {
+    double a, b, c;
+};
+
+static inline double poly_area_2d(const std::vector<Pt2>& poly) {
+    const size_t n = poly.size();
+    double s = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const Pt2& p0 = poly[i];
+        const Pt2& p1 = poly[(i + 1 < n) ? (i + 1) : 0];
+        s += p0.x * p1.y - p1.x * p0.y;
+    }
+    return 0.5 * s;
+}
+
+static inline void poly_bbox_2d(const std::vector<Pt2>& poly, double& x0, double& x1, double& y0, double& y1) {
+    x0 = x1 = poly[0].x;
+    y0 = y1 = poly[0].y;
+    for (size_t i = 1; i < poly.size(); ++i) {
+        const double x = poly[i].x;
+        const double y = poly[i].y;
+        if (x < x0) x0 = x;
+        else if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        else if (y > y1) y1 = y;
+    }
+}
+
+static inline std::vector<Pt2> clean_poly_2d(const std::vector<Pt2>& pts) {
+    std::vector<Pt2> out;
+    out.reserve(pts.size());
+    for (const Pt2& pt : pts) {
+        if (out.empty() || std::fabs(pt.x - out.back().x) > 1e-9 || std::fabs(pt.y - out.back().y) > 1e-9) {
+            out.push_back(pt);
+        }
+    }
+    if (out.size() > 1 && std::fabs(out.front().x - out.back().x) <= 1e-9 &&
+        std::fabs(out.front().y - out.back().y) <= 1e-9) {
+        out.pop_back();
+    }
+    if (out.size() < 3) out.clear();
+    return out;
+}
+
+static inline bool pt_le(const Pt2& a, const Pt2& b) {
+    return (a.x < b.x) || (a.x == b.x && a.y <= b.y);
+}
+
+static void clip_halfplane_2d(
+    const std::vector<Pt2>& poly,
+    double a,
+    double b,
+    double c,
+    std::vector<Pt2>& pos_out,
+    std::vector<Pt2>& neg_out
+) {
+    pos_out.clear();
+    neg_out.clear();
+    const size_t n = poly.size();
+    if (n == 0) return;
+    constexpr double eps = 1e-9;
+    double vals_stk[64];
+    std::vector<double> vals_heap;
+    double* vals = (n <= 64) ? vals_stk : (vals_heap.resize(n), vals_heap.data());
+    bool all_pos = true;
+    bool all_neg = true;
+    for (size_t i = 0; i < n; ++i) {
+        const double v = a * poly[i].x + b * poly[i].y + c;
+        vals[i] = v;
+        if (v < -eps) all_pos = false;
+        if (v > eps) all_neg = false;
+    }
+    if (all_pos) {
+        pos_out = poly;
+        return;
+    }
+    if (all_neg) {
+        neg_out = poly;
+        return;
+    }
+    std::vector<Pt2> pos, neg;
+    pos.reserve(n + 2);
+    neg.reserve(n + 2);
+    for (size_t i = 0; i < n; ++i) {
+        const Pt2& p0 = poly[i];
+        const double v0 = vals[i];
+        const size_t nxt = (i + 1 < n) ? (i + 1) : 0;
+        const Pt2& p1 = poly[nxt];
+        const double v1 = vals[nxt];
+        if (v0 >= -eps) pos.push_back(p0);
+        if (v0 <= eps) neg.push_back(p0);
+        if ((v0 > eps && v1 < -eps) || (v0 < -eps && v1 > eps)) {
+            Pt2 mid;
+            if (pt_le(p0, p1)) {
+                const double t = v0 / (v0 - v1);
+                mid = {p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y)};
+            } else {
+                const double t = v1 / (v1 - v0);
+                mid = {p1.x + t * (p0.x - p1.x), p1.y + t * (p0.y - p1.y)};
+            }
+            pos.push_back(mid);
+            neg.push_back(mid);
+        }
+    }
+    pos_out = clean_poly_2d(pos);
+    neg_out = clean_poly_2d(neg);
+}
+
+static void clip_axis_2d(
+    const std::vector<Pt2>& poly,
+    int axis,
+    double cut,
+    std::vector<Pt2>& pos_out,
+    std::vector<Pt2>& neg_out
+) {
+    pos_out.clear();
+    neg_out.clear();
+    constexpr double eps = 1e-9;
+    const size_t n = poly.size();
+    double lo = (axis == 0) ? poly[0].x : poly[0].y;
+    double hi = lo;
+    for (size_t i = 1; i < n; ++i) {
+        const double val = (axis == 0) ? poly[i].x : poly[i].y;
+        if (val < lo) lo = val;
+        else if (val > hi) hi = val;
+    }
+    if (lo >= cut - eps) {
+        pos_out = poly;
+        return;
+    }
+    if (hi <= cut + eps) {
+        neg_out = poly;
+        return;
+    }
+    std::vector<Pt2> pos, neg;
+    pos.reserve(n + 2);
+    neg.reserve(n + 2);
+    for (size_t i = 0; i < n; ++i) {
+        const Pt2& p0 = poly[i];
+        const double v0 = ((axis == 0) ? p0.x : p0.y) - cut;
+        const size_t nxt = (i + 1 < n) ? (i + 1) : 0;
+        const Pt2& p1 = poly[nxt];
+        const double v1 = ((axis == 0) ? p1.x : p1.y) - cut;
+        if (v0 >= -eps) pos.push_back(p0);
+        if (v0 <= eps) neg.push_back(p0);
+        if ((v0 > eps && v1 < -eps) || (v0 < -eps && v1 > eps)) {
+            Pt2 mid;
+            if (pt_le(p0, p1)) {
+                const double t = v0 / (v0 - v1);
+                mid = {p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y)};
+            } else {
+                const double t = v1 / (v1 - v0);
+                mid = {p1.x + t * (p0.x - p1.x), p1.y + t * (p0.y - p1.y)};
+            }
+            pos.push_back(mid);
+            neg.push_back(mid);
+        }
+    }
+    pos_out = clean_poly_2d(pos);
+    neg_out = clean_poly_2d(neg);
+}
+
+static std::vector<HalfEdge> build_cutter_edges(const std::vector<Pt2>& cutter_in) {
+    std::vector<Pt2> cutter = cutter_in;
+    if (poly_area_2d(cutter) < 0.0) std::reverse(cutter.begin(), cutter.end());
+    std::vector<HalfEdge> edges;
+    edges.reserve(cutter.size());
+    const size_t m = cutter.size();
+    for (size_t i = 0; i < m; ++i) {
+        const Pt2& p0 = cutter[i];
+        const Pt2& p1 = cutter[(i + 1 < m) ? (i + 1) : 0];
+        const double a = -(p1.y - p0.y);
+        const double b = p1.x - p0.x;
+        const double ln = std::hypot(a, b);
+        if (ln > 1e-12) {
+            edges.push_back({a / ln, b / ln, -(a * p0.x + b * p0.y) / ln});
+        }
+    }
+    return edges;
+}
+
+static void split_by_convex_2d(
+    const std::vector<std::vector<Pt2>>& polys,
+    double cx0,
+    double cx1,
+    double cy0,
+    double cy1,
+    const std::vector<HalfEdge>& edges,
+    std::vector<std::vector<Pt2>>& inside_all,
+    std::vector<std::vector<Pt2>>& outside_all
+) {
+    inside_all.clear();
+    outside_all.clear();
+    const double cx0_p = cx0 + 1e-9;
+    const double cx1_m = cx1 - 1e-9;
+    const double cy0_p = cy0 + 1e-9;
+    const double cy1_m = cy1 - 1e-9;
+    std::vector<Pt2> cur, next_cur, out;
+    std::vector<std::vector<Pt2>> outs;
+    for (const auto& poly : polys) {
+        double px0, px1, py0, py1;
+        poly_bbox_2d(poly, px0, px1, py0, py1);
+        if (px1 <= cx0_p || px0 >= cx1_m || py1 <= cy0_p || py0 >= cy1_m) {
+            outside_all.push_back(poly);
+            continue;
+        }
+        cur = poly;
+        outs.clear();
+        for (const HalfEdge& e : edges) {
+            clip_halfplane_2d(cur, e.a, e.b, e.c, next_cur, out);
+            cur.swap(next_cur);
+            if (!out.empty() && std::fabs(poly_area_2d(out)) > 1e-7) {
+                outs.push_back(std::move(out));
+            }
+            if (cur.empty()) break;
+        }
+        if (!cur.empty() && std::fabs(poly_area_2d(cur)) > 1e-7) {
+            inside_all.push_back(std::move(cur));
+            for (auto& o : outs) outside_all.push_back(std::move(o));
+        } else {
+            outside_all.push_back(poly);
+        }
+    }
+}
+
+static inline Tri2D make_tri_2d(double ax, double ay, double bx, double by, double cx, double cy, double d) {
+    const double m0 = std::max(std::fabs(bx - ax), std::fabs(cx - ax));
+    const double m1 = std::max(std::fabs(by - ay), std::fabs(cy - ay));
+    const double pad = 1e-3 * std::max(std::max(m0, m1), 1.0);
+    return {
+        ax, ay, bx, by, cx, cy, d,
+        std::min(std::min(ax, bx), cx) - pad,
+        std::max(std::max(ax, bx), cx) + pad,
+        std::min(std::min(ay, by), cy) - pad,
+        std::max(std::max(ay, by), cy) + pad
+    };
+}
+
+static inline bool point_in_tris_2d(double x, double y, const Tri2D* tris, int32_t n_tris) {
+    for (int32_t i = 0; i < n_tris; ++i) {
+        const Tri2D& t = tris[i];
+        if (x < t.xlo || x > t.xhi || y < t.ylo || y > t.yhi) continue;
+        const double l1 = ((t.by - t.cy) * (x - t.cx) + (t.cx - t.bx) * (y - t.cy)) / t.d;
+        const double l2 = ((t.cy - t.ay) * (x - t.cx) + (t.ax - t.cx) * (y - t.cy)) / t.d;
+        if (l1 >= -1e-6 && l2 >= -1e-6 && 1.0 - l1 - l2 >= -1e-6) return true;
+    }
+    return false;
+}
+
+static bool rect_covered_2d(
+    double rx0,
+    double rx1,
+    double ry0,
+    double ry1,
+    double pad,
+    const std::vector<Tri2D>& tris,
+    const int32_t* offs,
+    int32_t n_groups
+) {
+    if (n_groups <= 0) return false;
+    const double x0 = rx0 - pad, x1 = rx1 + pad, y0 = ry0 - pad, y1 = ry1 + pad;
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const int32_t a = offs[g], b = offs[g + 1];
+        const Tri2D* ptr = tris.data() + a;
+        const int32_t cnt = b - a;
+        if (point_in_tris_2d(x0, y0, ptr, cnt) &&
+            point_in_tris_2d(x1, y0, ptr, cnt) &&
+            point_in_tris_2d(x1, y1, ptr, cnt) &&
+            point_in_tris_2d(x0, y1, ptr, cnt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct RoundKey {
+    int64_t x;
+    int64_t y;
+    bool operator==(const RoundKey& o) const { return x == o.x && y == o.y; }
+};
+
+static inline uint64_t mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+struct RoundKeyHash {
+    size_t operator()(const RoundKey& k) const {
+        return static_cast<size_t>(mix64(static_cast<uint64_t>(k.x)) ^ mix64(static_cast<uint64_t>(k.y) + 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+static inline RoundKey make_rkey(double x, double y) {
+    return {static_cast<int64_t>(std::nearbyint(x * 1e6)), static_cast<int64_t>(std::nearbyint(y * 1e6))};
+}
+
+struct EdgeKey {
+    uint64_t a, b, c, d;
+    bool operator==(const EdgeKey& o) const { return a == o.a && b == o.b && c == o.c && d == o.d; }
+};
+
+struct EdgeKeyHash {
+    size_t operator()(const EdgeKey& k) const {
+        uint64_t h = mix64(k.a);
+        h = mix64(h ^ (k.b + 0x9E3779B97F4A7C15ULL));
+        h = mix64(h ^ (k.c + 0x517CC1B727220A95ULL));
+        h = mix64(h ^ (k.d + 0x94D049BB133111EBULL));
+        return static_cast<size_t>(h);
+    }
+};
+
+static inline uint64_t dbl_bits(double v) {
+    if (v == 0.0) v = 0.0;
+    uint64_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static inline EdgeKey make_ekey(double ax, double ay, double bx, double by) {
+    return {dbl_bits(ax), dbl_bits(ay), dbl_bits(bx), dbl_bits(by)};
+}
+
+struct PieceRec {
+    std::vector<Pt2> poly;
+    int32_t tri_idx;
+    int32_t kind;  // 0 = STATIC, 1 = RPM, 2 = DIG
+    int32_t idx;
+};
+
+}  // namespace
+
+DSFF_API int64_t dsff_dash_partition_component(
+    const double* tri_rt,
+    const double* tri_p3,
+    int32_t n_tris,
+    int32_t is_planar,
+    const double* coef,
+    const double* towards_eye,
+    const double* fs_tris,
+    const int32_t* fs_offs,
+    int32_t n_fs,
+    const double* fn_tris,
+    const int32_t* fn_offs,
+    int32_t n_fn,
+    const double* dig_boxes,
+    int32_t n_digs,
+    const double* seg_pts,
+    const int32_t* seg_poly_offs,
+    const int32_t* seg_uv_idx,
+    int32_t n_seg_polys,
+    const double* row_ys,
+    const int32_t* row_offs,
+    int32_t n_rows,
+    const double* run_xs,
+    const int32_t* run_uv_idx,
+    int32_t cell_px,
+    int32_t** poly_offs_out,
+    int32_t** piece_kind_out,
+    int32_t** piece_idx_out,
+    uint8_t** piece_flip_out,
+    double** pts_2d_out,
+    double** pts_3d_out
+) {
+    if (!poly_offs_out || !piece_kind_out || !piece_idx_out || !piece_flip_out || !pts_2d_out || !pts_3d_out) {
+        return -2;
+    }
+    *poly_offs_out = nullptr;
+    *piece_kind_out = nullptr;
+    *piece_idx_out = nullptr;
+    *piece_flip_out = nullptr;
+    *pts_2d_out = nullptr;
+    *pts_3d_out = nullptr;
+    if (n_tris < 0 || n_fs < 0 || n_fn < 0 || n_digs < 0 || n_seg_polys < 0 || n_rows < 0) return -2;
+    if (n_tris == 0) {
+        int32_t* po = static_cast<int32_t*>(std::malloc(sizeof(int32_t)));
+        if (!po) return -1;
+        po[0] = 0;
+        *poly_offs_out = po;
+        return 0;
+    }
+
+    std::vector<Tri2D> comp_tris_2d;
+    comp_tris_2d.reserve(static_cast<size_t>(n_tris));
+    for (int32_t i = 0; i < n_tris; ++i) {
+        const double* tr = tri_rt + static_cast<int64_t>(i) * 6;
+        const double d = (tr[3] - tr[5]) * (tr[0] - tr[4]) + (tr[4] - tr[2]) * (tr[1] - tr[5]);
+        if (std::fabs(d) > 1e-12) {
+            comp_tris_2d.push_back(make_tri_2d(tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], d));
+        }
+    }
+    std::vector<Tri2D> fs_vec, fn_vec;
+    std::vector<int32_t> fs_new_offs(static_cast<size_t>(n_fs) + 1, 0);
+    std::vector<int32_t> fn_new_offs(static_cast<size_t>(n_fn) + 1, 0);
+    for (int32_t g = 0; g < n_fs; ++g) {
+        for (int32_t t = fs_offs[g]; t < fs_offs[g + 1]; ++t) {
+            const double* tr = fs_tris + static_cast<int64_t>(t) * 7;
+            fs_vec.push_back(make_tri_2d(tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6]));
+        }
+        fs_new_offs[static_cast<size_t>(g) + 1] = static_cast<int32_t>(fs_vec.size());
+    }
+    for (int32_t g = 0; g < n_fn; ++g) {
+        for (int32_t t = fn_offs[g]; t < fn_offs[g + 1]; ++t) {
+            const double* tr = fn_tris + static_cast<int64_t>(t) * 7;
+            fn_vec.push_back(make_tri_2d(tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6]));
+        }
+        fn_new_offs[static_cast<size_t>(g) + 1] = static_cast<int32_t>(fn_vec.size());
+    }
+
+    const int32_t total_runs = (n_rows > 0) ? row_offs[n_rows] : 0;
+    std::vector<uint8_t> is_interior_run(static_cast<size_t>(total_runs), 0);
+    std::vector<PieceRec> pieces;
+
+    if (is_planar && n_rows > 0) {
+        struct BBox4 { double x0, x1, y0, y1; };
+        std::vector<BBox4> seg_boxes;
+        seg_boxes.reserve(static_cast<size_t>(n_seg_polys));
+        for (int32_t s = 0; s < n_seg_polys; ++s) {
+            const int32_t a = seg_poly_offs[s], b = seg_poly_offs[s + 1];
+            if (a >= b) continue;
+            double x0 = seg_pts[a * 2], x1 = x0, y0 = seg_pts[a * 2 + 1], y1 = y0;
+            for (int32_t p = a + 1; p < b; ++p) {
+                const double x = seg_pts[p * 2], y = seg_pts[p * 2 + 1];
+                if (x < x0) x0 = x; else if (x > x1) x1 = x;
+                if (y < y0) y0 = y; else if (y > y1) y1 = y;
+            }
+            seg_boxes.push_back({x0, x1, y0, y1});
+        }
+        const double pad_near = static_cast<double>(cell_px);
+        for (int32_t r = 0; r < n_rows; ++r) {
+            const double y0 = row_ys[r * 2 + 0], y1 = row_ys[r * 2 + 1];
+            for (int32_t ri = row_offs[r]; ri < row_offs[r + 1]; ++ri) {
+                const double x0 = run_xs[ri * 2 + 0], x1 = run_xs[ri * 2 + 1];
+                if (rect_covered_2d(x0, x1, y0, y1, 0.0, fs_vec, fs_new_offs.data(), n_fs)) continue;
+                if (!point_in_tris_2d(x0, y0, comp_tris_2d.data(), static_cast<int32_t>(comp_tris_2d.size())) ||
+                    !point_in_tris_2d(x1, y0, comp_tris_2d.data(), static_cast<int32_t>(comp_tris_2d.size())) ||
+                    !point_in_tris_2d(x1, y1, comp_tris_2d.data(), static_cast<int32_t>(comp_tris_2d.size())) ||
+                    !point_in_tris_2d(x0, y1, comp_tris_2d.data(), static_cast<int32_t>(comp_tris_2d.size()))) {
+                    continue;
+                }
+                bool hit = false;
+                for (int32_t di = 0; di < n_digs; ++di) {
+                    const double* db = dig_boxes + di * 4;
+                    if (db[0] < x1 && x0 < db[1] && db[2] < y1 && y0 < db[3]) { hit = true; break; }
+                }
+                if (hit) continue;
+                for (const BBox4& sb : seg_boxes) {
+                    if (sb.x0 < x1 && x0 < sb.x1 && sb.y0 < y1 && y0 < sb.y1) { hit = true; break; }
+                }
+                if (hit) continue;
+                is_interior_run[static_cast<size_t>(ri)] = 1;
+                if (!rect_covered_2d(x0, x1, y0, y1, pad_near, fn_vec, fn_new_offs.data(), n_fn)) {
+                    pieces.push_back({{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, -1, 1, run_uv_idx[ri]});
+                }
+            }
+        }
+    }
+
+    struct PrepDig {
+        double x0, x1, y0, y1;
+        int32_t dig_idx;
+        std::vector<HalfEdge> edges;
+    };
+    std::vector<PrepDig> prep_digs;
+    prep_digs.reserve(static_cast<size_t>(n_digs));
+    for (int32_t di = 0; di < n_digs; ++di) {
+        const double x0 = dig_boxes[di * 4 + 0];
+        const double x1 = dig_boxes[di * 4 + 1];
+        const double y0 = dig_boxes[di * 4 + 2];
+        const double y1 = dig_boxes[di * 4 + 3];
+        if (rect_covered_2d(x0, x1, y0, y1, 0.0, fs_vec, fs_new_offs.data(), n_fs)) continue;
+        std::vector<Pt2> box = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+        prep_digs.push_back({x0, x1, y0, y1, di, build_cutter_edges(box)});
+    }
+
+    struct PrepSeg {
+        double x0, x1, y0, y1;
+        int32_t uv_idx;
+        bool emit_near;
+        std::vector<HalfEdge> edges;
+    };
+    std::vector<PrepSeg> prep_segs;
+    prep_segs.reserve(static_cast<size_t>(n_seg_polys));
+    const double pad_near = static_cast<double>(cell_px);
+    for (int32_t s = 0; s < n_seg_polys; ++s) {
+        const int32_t a = seg_poly_offs[s], b = seg_poly_offs[s + 1];
+        if (b - a < 3) continue;
+        std::vector<Pt2> sc;
+        sc.reserve(static_cast<size_t>(b - a));
+        for (int32_t p = a; p < b; ++p) sc.push_back({seg_pts[p * 2], seg_pts[p * 2 + 1]});
+        if (std::fabs(poly_area_2d(sc)) < 1e-7) continue;
+        double sx0, sx1, sy0, sy1;
+        poly_bbox_2d(sc, sx0, sx1, sy0, sy1);
+        if (rect_covered_2d(sx0, sx1, sy0, sy1, 0.0, fs_vec, fs_new_offs.data(), n_fs)) continue;
+        const bool emit_near = !rect_covered_2d(sx0, sx1, sy0, sy1, pad_near, fn_vec, fn_new_offs.data(), n_fn);
+        prep_segs.push_back({sx0, sx1, sy0, sy1, seg_uv_idx[s], emit_near, build_cutter_edges(sc)});
+    }
+
+    struct PrepRun {
+        double rx0, rx1;
+        int32_t uv_idx;
+        bool emit_here;
+    };
+    struct PrepRow {
+        double y0, y1;
+        std::vector<PrepRun> runs;
+    };
+    std::vector<int32_t> row_order(static_cast<size_t>(n_rows));
+    for (int32_t r = 0; r < n_rows; ++r) row_order[static_cast<size_t>(r)] = r;
+    std::sort(row_order.begin(), row_order.end(), [&](int32_t a, int32_t b) {
+        if (row_ys[a * 2] != row_ys[b * 2]) return row_ys[a * 2] < row_ys[b * 2];
+        return row_ys[a * 2 + 1] < row_ys[b * 2 + 1];
+    });
+    std::vector<PrepRow> prep_rows;
+    prep_rows.reserve(static_cast<size_t>(n_rows));
+    for (int32_t r : row_order) {
+        const double y0 = row_ys[r * 2 + 0], y1 = row_ys[r * 2 + 1];
+        std::vector<int32_t> r_idx;
+        for (int32_t ri = row_offs[r]; ri < row_offs[r + 1]; ++ri) r_idx.push_back(ri);
+        std::sort(r_idx.begin(), r_idx.end(), [&](int32_t a, int32_t b) {
+            if (run_xs[a * 2] != run_xs[b * 2]) return run_xs[a * 2] < run_xs[b * 2];
+            return run_xs[a * 2 + 1] < run_xs[b * 2 + 1];
+        });
+        PrepRow pr;
+        pr.y0 = y0;
+        pr.y1 = y1;
+        for (int32_t ri : r_idx) {
+            const double rx0 = run_xs[ri * 2 + 0], rx1 = run_xs[ri * 2 + 1];
+            if (rect_covered_2d(rx0, rx1, y0, y1, 0.0, fs_vec, fs_new_offs.data(), n_fs)) continue;
+            const bool emit_here = !is_interior_run[static_cast<size_t>(ri)] &&
+                !rect_covered_2d(rx0, rx1, y0, y1, pad_near, fn_vec, fn_new_offs.data(), n_fn);
+            pr.runs.push_back({rx0, rx1, run_uv_idx[ri], emit_here});
+        }
+        if (!pr.runs.empty()) prep_rows.push_back(std::move(pr));
+    }
+
+    auto find_prep_row = [&](double y0, double y1) -> const PrepRow* {
+        size_t lo = 0, hi = prep_rows.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) >> 1;
+            if (prep_rows[mid].y0 < y0 || (prep_rows[mid].y0 == y0 && prep_rows[mid].y1 < y1)) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < prep_rows.size() && prep_rows[lo].y0 == y0 && prep_rows[lo].y1 == y1) return &prep_rows[lo];
+        return nullptr;
+    };
+
+    std::vector<std::vector<Pt2>> rem, ins, next_rem;
+    std::vector<double> ys_cuts;
+    for (int32_t ti = 0; ti < n_tris; ++ti) {
+        const double* tr = tri_rt + static_cast<int64_t>(ti) * 6;
+        std::vector<Pt2> T = {{tr[0], tr[1]}, {tr[2], tr[3]}, {tr[4], tr[5]}};
+        const double area = poly_area_2d(T);
+        if (std::fabs(area) < 1e-7) continue;
+        if (area < 0.0) std::swap(T[0], T[2]);
+        double tx0, tx1, ty0, ty1;
+        poly_bbox_2d(T, tx0, tx1, ty0, ty1);
+
+        rem.clear();
+        rem.push_back(std::move(T));
+
+        for (const PrepDig& dg : prep_digs) {
+            if (dg.x1 <= tx0 + 1e-9 || dg.x0 >= tx1 - 1e-9 || dg.y1 <= ty0 + 1e-9 || dg.y0 >= ty1 - 1e-9) continue;
+            split_by_convex_2d(rem, dg.x0, dg.x1, dg.y0, dg.y1, dg.edges, ins, next_rem);
+            rem.swap(next_rem);
+            for (auto& g : ins) pieces.push_back({std::move(g), ti, 2, dg.dig_idx});
+            if (rem.empty()) break;
+        }
+        if (!rem.empty()) {
+            for (const PrepSeg& sg : prep_segs) {
+                if (sg.x1 <= tx0 + 1e-9 || sg.x0 >= tx1 - 1e-9 || sg.y1 <= ty0 + 1e-9 || sg.y0 >= ty1 - 1e-9) continue;
+                split_by_convex_2d(rem, sg.x0, sg.x1, sg.y0, sg.y1, sg.edges, ins, next_rem);
+                rem.swap(next_rem);
+                if (sg.emit_near) {
+                    for (auto& g : ins) pieces.push_back({std::move(g), ti, 1, sg.uv_idx});
+                }
+                if (rem.empty()) break;
+            }
+        }
+        if (!prep_rows.empty() && !rem.empty()) {
+            double rx0 = rem[0][0].x, rx1 = rx0, ry0 = rem[0][0].y, ry1 = ry0;
+            for (const auto& p : rem) {
+                for (const Pt2& pt : p) {
+                    if (pt.x < rx0) rx0 = pt.x; else if (pt.x > rx1) rx1 = pt.x;
+                    if (pt.y < ry0) ry0 = pt.y; else if (pt.y > ry1) ry1 = pt.y;
+                }
+            }
+            ys_cuts.clear();
+            for (const PrepRow& pr : prep_rows) {
+                if (pr.y1 <= ry0 + 1e-9 || pr.y0 >= ry1 - 1e-9) continue;
+                bool any_x = false;
+                for (const PrepRun& rn : pr.runs) {
+                    if (rn.rx1 > rx0 + 1e-9 && rn.rx0 < rx1 - 1e-9) { any_x = true; break; }
+                }
+                if (any_x) {
+                    ys_cuts.push_back(pr.y0);
+                    ys_cuts.push_back(pr.y1);
+                }
+            }
+            if (!ys_cuts.empty()) {
+                std::sort(ys_cuts.begin(), ys_cuts.end());
+                ys_cuts.erase(std::unique(ys_cuts.begin(), ys_cuts.end()), ys_cuts.end());
+
+                struct PolySpan {
+                    std::vector<Pt2> poly;
+                    double lo, hi;
+                };
+                std::vector<PolySpan> cur_y;
+                cur_y.reserve(rem.size());
+                for (auto& p : rem) {
+                    double lo = p[0].y, hi = lo;
+                    for (size_t i = 1; i < p.size(); ++i) {
+                        if (p[i].y < lo) lo = p[i].y; else if (p[i].y > hi) hi = p[i].y;
+                    }
+                    cur_y.push_back({std::move(p), lo, hi});
+                }
+                std::vector<std::pair<std::pair<double, double>, std::vector<std::vector<Pt2>>>> bands;
+                std::vector<std::vector<Pt2>> rem_out;
+                std::vector<Pt2> p_ab, p_bl;
+                for (size_t yi = 0; yi < ys_cuts.size(); ++yi) {
+                    const double ycut = ys_cuts[yi];
+                    std::vector<std::vector<Pt2>> below;
+                    std::vector<PolySpan> above;
+                    for (auto& item : cur_y) {
+                        if (item.lo >= ycut - 1e-9) {
+                            above.push_back(std::move(item));
+                        } else if (item.hi <= ycut + 1e-9) {
+                            below.push_back(std::move(item.poly));
+                        } else {
+                            clip_axis_2d(item.poly, 1, ycut, p_ab, p_bl);
+                            if (!p_bl.empty()) below.push_back(std::move(p_bl));
+                            if (!p_ab.empty()) above.push_back({std::move(p_ab), ycut, item.hi});
+                        }
+                    }
+                    if (yi == 0) {
+                        for (auto& b : below) rem_out.push_back(std::move(b));
+                    } else {
+                        bands.push_back({{ys_cuts[yi - 1], ycut}, std::move(below)});
+                    }
+                    cur_y.swap(above);
+                    if (cur_y.empty()) break;
+                }
+                for (auto& item : cur_y) rem_out.push_back(std::move(item.poly));
+
+                std::vector<Pt2> r_part, l_part, rr_part, in_part;
+                for (auto& band : bands) {
+                    if (band.second.empty()) continue;
+                    const PrepRow* pr = find_prep_row(band.first.first, band.first.second);
+                    if (!pr) {
+                        for (auto& p : band.second) rem_out.push_back(std::move(p));
+                        continue;
+                    }
+                    std::vector<PolySpan> cur_x;
+                    cur_x.reserve(band.second.size());
+                    double bx0 = 1e300, bx1 = -1e300;
+                    for (auto& p : band.second) {
+                        double lo = p[0].x, hi = lo;
+                        for (size_t i = 1; i < p.size(); ++i) {
+                            if (p[i].x < lo) lo = p[i].x; else if (p[i].x > hi) hi = p[i].x;
+                        }
+                        if (lo < bx0) bx0 = lo;
+                        if (hi > bx1) bx1 = hi;
+                        cur_x.push_back({std::move(p), lo, hi});
+                    }
+                    for (const PrepRun& rn : pr->runs) {
+                        if (rn.rx1 <= bx0 + 1e-9 || rn.rx0 >= bx1 - 1e-9) continue;
+                        std::vector<PolySpan> next_b;
+                        for (auto& item : cur_x) {
+                            if (item.hi <= rn.rx0 + 1e-9 || item.lo >= rn.rx1 - 1e-9) {
+                                next_b.push_back(std::move(item));
+                                continue;
+                            }
+                            clip_axis_2d(item.poly, 0, rn.rx0, r_part, l_part);
+                            if (!l_part.empty()) next_b.push_back({std::move(l_part), item.lo, rn.rx0});
+                            if (!r_part.empty()) {
+                                clip_axis_2d(r_part, 0, rn.rx1, rr_part, in_part);
+                                if (!rr_part.empty()) next_b.push_back({std::move(rr_part), rn.rx1, item.hi});
+                                if (!in_part.empty() && rn.emit_here && std::fabs(poly_area_2d(in_part)) > 1e-7) {
+                                    pieces.push_back({std::move(in_part), ti, 1, rn.uv_idx});
+                                }
+                            }
+                        }
+                        cur_x.swap(next_b);
+                        if (cur_x.empty()) break;
+                    }
+                    for (auto& item : cur_x) rem_out.push_back(std::move(item.poly));
+                }
+                rem.swap(rem_out);
+            }
+        }
+        for (auto& g : rem) {
+            if (std::fabs(poly_area_2d(g)) > 1e-7) {
+                pieces.push_back({std::move(g), ti, 0, 0});
+            }
+        }
+    }
+
+    if ((n_digs > 0 || n_seg_polys > 0 || n_rows > 0) && !pieces.empty()) {
+        std::vector<Pt2> pts_all;
+        std::unordered_set<RoundKey, RoundKeyHash> seen_pts;
+        seen_pts.reserve(pieces.size() * 4);
+        for (const PieceRec& pr : pieces) {
+            for (const Pt2& pt : pr.poly) {
+                const RoundKey rk = make_rkey(pt.x, pt.y);
+                if (seen_pts.insert(rk).second) pts_all.push_back(pt);
+            }
+        }
+        if (!pts_all.empty()) {
+            const size_t np = pts_all.size();
+            struct IdxPt { double p, s; int32_t orig; };
+            std::vector<IdxPt> idx_x(np), idx_y(np);
+            for (size_t i = 0; i < np; ++i) {
+                idx_x[i] = {pts_all[i].x, pts_all[i].y, static_cast<int32_t>(i)};
+                idx_y[i] = {pts_all[i].y, pts_all[i].x, static_cast<int32_t>(i)};
+            }
+            auto cmp_ps = [](const IdxPt& a, const IdxPt& b) {
+                if (a.p != b.p) return a.p < b.p;
+                if (a.s != b.s) return a.s < b.s;
+                return a.orig < b.orig;
+            };
+            std::sort(idx_x.begin(), idx_x.end(), cmp_ps);
+            std::sort(idx_y.begin(), idx_y.end(), cmp_ps);
+
+            struct TjHit { double t; int32_t orig; double cx, cy; };
+            std::vector<TjHit> ehits;
+            std::unordered_map<EdgeKey, std::vector<Pt2>, EdgeKeyHash> edge_cache;
+            edge_cache.reserve(pieces.size() * 4);
+
+            auto scan_edge = [&](double ax, double ay, double bx, double by) -> const std::vector<Pt2>& {
+                const EdgeKey ek = make_ekey(ax, ay, bx, by);
+                auto it = edge_cache.find(ek);
+                if (it != edge_cache.end()) return it->second;
+                const EdgeKey rk = make_ekey(bx, by, ax, ay);
+                auto rit = edge_cache.find(rk);
+                if (rit != edge_cache.end()) {
+                    std::vector<Pt2> rev = rit->second;
+                    if (rev.size() > 1) std::reverse(rev.begin(), rev.end());
+                    return edge_cache.emplace(ek, std::move(rev)).first->second;
+                }
+                std::vector<Pt2> res;
+                const double dx = bx - ax, dy = by - ay;
+                const double seg2 = dx * dx + dy * dy;
+                if (seg2 >= 1e-12) {
+                    const double seg = std::sqrt(seg2);
+                    const double xlo = (ax <= bx) ? ax : bx;
+                    const double xhi = (ax <= bx) ? bx : ax;
+                    const double ylo = (ay <= by) ? ay : by;
+                    const double yhi = (ay <= by) ? by : ay;
+                    ehits.clear();
+                    const bool use_y = (std::fabs(dy) < std::fabs(dx));
+                    const auto& arr = use_y ? idx_y : idx_x;
+                    const double p_lo = (use_y ? ylo : xlo) - 1e-6;
+                    const double p_hi = (use_y ? yhi : xhi) + 1e-6;
+                    const double s_lo = (use_y ? xlo : ylo) - 1e-6;
+                    const double s_hi = (use_y ? xhi : yhi) + 1e-6;
+                    auto lo_it = std::lower_bound(arr.begin(), arr.end(), p_lo,
+                        [](const IdxPt& a, double v) { return a.p < v; });
+                    auto hi_it = std::upper_bound(arr.begin(), arr.end(), p_hi,
+                        [](double v, const IdxPt& a) { return v < a.p; });
+                    if (lo_it < hi_it && lo_it->p == (hi_it - 1)->p) {
+                        lo_it = std::lower_bound(lo_it, hi_it, s_lo,
+                            [](const IdxPt& a, double v) { return a.s < v; });
+                        hi_it = std::upper_bound(lo_it, hi_it, s_hi,
+                            [](double v, const IdxPt& a) { return v < a.s; });
+                    }
+                    for (auto cit = lo_it; cit < hi_it; ++cit) {
+                        if (cit->s < s_lo || cit->s > s_hi) continue;
+                        const double cx = use_y ? cit->s : cit->p;
+                        const double cy = use_y ? cit->p : cit->s;
+                        if (std::fabs((cx - ax) * dy - (cy - ay) * dx) / seg >= 1e-5) continue;
+                        const double t = ((cx - ax) * dx + (cy - ay) * dy) / seg2;
+                        if (t > 1e-5 && t < 1.0 - 1e-5) {
+                            ehits.push_back({t, cit->orig, cx, cy});
+                        }
+                    }
+                    if (ehits.size() > 1) {
+                        std::sort(ehits.begin(), ehits.end(), [](const TjHit& a, const TjHit& b) {
+                            if (a.t != b.t) return a.t < b.t;
+                            if (a.orig != b.orig) return a.orig < b.orig;
+                            if (a.cx != b.cx) return a.cx < b.cx;
+                            return a.cy < b.cy;
+                        });
+                    }
+                    res.reserve(ehits.size());
+                    for (const TjHit& h : ehits) res.push_back({h.cx, h.cy});
+                }
+                return edge_cache.emplace(ek, std::move(res)).first->second;
+            };
+
+            for (PieceRec& pr : pieces) {
+                std::vector<Pt2> new_poly;
+                const size_t n = pr.poly.size();
+                new_poly.reserve(n + 4);
+                for (size_t i = 0; i < n; ++i) {
+                    const Pt2& a = pr.poly[i];
+                    const Pt2& b = pr.poly[(i + 1 < n) ? (i + 1) : 0];
+                    new_poly.push_back(a);
+                    const std::vector<Pt2>& hits = scan_edge(a.x, a.y, b.x, b.y);
+                    for (const Pt2& h : hits) new_poly.push_back(h);
+                }
+                pr.poly.swap(new_poly);
+            }
+        }
+    }
+
+    const int64_t n_pieces = static_cast<int64_t>(pieces.size());
+    int64_t total_verts = 0;
+    for (const PieceRec& pr : pieces) total_verts += static_cast<int64_t>(pr.poly.size());
+
+    int32_t* po = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_pieces + 1) * sizeof(int32_t)));
+    int32_t* pk = n_pieces ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_pieces) * sizeof(int32_t))) : nullptr;
+    int32_t* pi = n_pieces ? static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_pieces) * sizeof(int32_t))) : nullptr;
+    uint8_t* pf = n_pieces ? static_cast<uint8_t*>(std::malloc(static_cast<size_t>(n_pieces) * sizeof(uint8_t))) : nullptr;
+    double* p2 = total_verts ? static_cast<double*>(std::malloc(static_cast<size_t>(total_verts) * 2 * sizeof(double))) : nullptr;
+    double* p3 = total_verts ? static_cast<double*>(std::malloc(static_cast<size_t>(total_verts) * 3 * sizeof(double))) : nullptr;
+    if (!po || (n_pieces && (!pk || !pi || !pf)) || (total_verts && (!p2 || !p3))) {
+        std::free(po);
+        std::free(pk);
+        std::free(pi);
+        std::free(pf);
+        std::free(p2);
+        std::free(p3);
+        return -1;
+    }
+
+    struct Pt3 { double x, y, z; };
+    std::unordered_map<RoundKey, Pt3, RoundKeyHash> pt_cache;
+    if (is_planar) pt_cache.reserve(static_cast<size_t>(total_verts));
+    const double c00 = is_planar ? coef[0] : 0.0, c01 = is_planar ? coef[1] : 0.0, c02 = is_planar ? coef[2] : 0.0;
+    const double c10 = is_planar ? coef[3] : 0.0, c11 = is_planar ? coef[4] : 0.0, c12 = is_planar ? coef[5] : 0.0;
+    const double c20 = is_planar ? coef[6] : 0.0, c21 = is_planar ? coef[7] : 0.0, c22 = is_planar ? coef[8] : 0.0;
+    const double te0 = towards_eye[0], te1 = towards_eye[1], te2 = towards_eye[2];
+
+    int32_t v_cur = 0;
+    po[0] = 0;
+    for (int64_t idx = 0; idx < n_pieces; ++idx) {
+        const PieceRec& pr = pieces[static_cast<size_t>(idx)];
+        const int32_t n = static_cast<int32_t>(pr.poly.size());
+        const int32_t v_start = v_cur;
+        for (int32_t j = 0; j < n; ++j) {
+            const double x = pr.poly[static_cast<size_t>(j)].x;
+            const double y = pr.poly[static_cast<size_t>(j)].y;
+            p2[static_cast<int64_t>(v_cur) * 2 + 0] = x;
+            p2[static_cast<int64_t>(v_cur) * 2 + 1] = y;
+            double ox, oy, oz;
+            if (is_planar) {
+                const RoundKey rk = make_rkey(x, y);
+                auto it = pt_cache.find(rk);
+                if (it != pt_cache.end()) {
+                    ox = it->second.x;
+                    oy = it->second.y;
+                    oz = it->second.z;
+                } else {
+                    ox = x * c00 + y * c10 + c20;
+                    oy = x * c01 + y * c11 + c21;
+                    oz = x * c02 + y * c12 + c22;
+                    pt_cache.emplace(rk, Pt3{ox, oy, oz});
+                }
+            } else {
+                const double* tr = tri_rt + static_cast<int64_t>(pr.tri_idx) * 6;
+                const double* tp = tri_p3 + static_cast<int64_t>(pr.tri_idx) * 9;
+                const double ax = tr[0], ay = tr[1], bx = tr[2], by = tr[3], cx = tr[4], cy = tr[5];
+                const double d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+                const double l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d;
+                const double l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d;
+                const double l3 = 1.0 - l1 - l2;
+                ox = l1 * tp[0] + l2 * tp[3] + l3 * tp[6];
+                oy = l1 * tp[1] + l2 * tp[4] + l3 * tp[7];
+                oz = l1 * tp[2] + l2 * tp[5] + l3 * tp[8];
+            }
+            p3[static_cast<int64_t>(v_cur) * 3 + 0] = ox;
+            p3[static_cast<int64_t>(v_cur) * 3 + 1] = oy;
+            p3[static_cast<int64_t>(v_cur) * 3 + 2] = oz;
+            ++v_cur;
+        }
+        po[idx + 1] = v_cur;
+        pk[idx] = pr.kind;
+        pi[idx] = pr.idx;
+        uint8_t flip = 0;
+        const double* a = p3 + static_cast<int64_t>(v_start) * 3;
+        for (int32_t m = 1; m < n - 1; ++m) {
+            const double* b = p3 + static_cast<int64_t>(v_start + m) * 3;
+            const double* c = p3 + static_cast<int64_t>(v_start + m + 1) * 3;
+            const double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+            const double vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+            const double nx = uy * vz - uz * vy;
+            const double ny = uz * vx - ux * vz;
+            const double nz = ux * vy - uy * vx;
+            if (nx * nx + ny * ny + nz * nz > 1e-20) {
+                if (nx * te0 + ny * te1 + nz * te2 < 0.0) flip = 1;
+                break;
+            }
+        }
+        pf[idx] = flip;
+    }
+
+    *poly_offs_out = po;
+    *piece_kind_out = pk;
+    *piece_idx_out = pi;
+    *piece_flip_out = pf;
+    *pts_2d_out = p2;
+    *pts_3d_out = p3;
+    return n_pieces;
+}
+
+// 20. Exact diagnostic luminance mean & 95th percentile for digital_dash.build_plan.
+// Matches:
+//   big = np.repeat(np.repeat(shown, scale, 0), scale, 1)[:h, :w]
+//   lum = base_img[:bh, :bw, :3][big].astype(float32) * float32(1/255) @ [0.299, 0.587, 0.114] * 255
+//   mean = float(lum.mean()), p95 = float(np.percentile(lum, 95))
+// Uses a 256-bin pass to isolate the exact p95 bucket(s) and std::nth_element on only that bucket.
+// Returns count of shown pixels (0 if none), or < 0 on error.
+DSFF_API int64_t dsff_dash_luminance_stats(
+    const uint8_t* base_rgb,
+    int32_t base_h,
+    int32_t base_w,
+    int32_t base_ch,
+    const uint8_t* shown,
+    int32_t shown_h,
+    int32_t shown_w,
+    int32_t scale,
+    double* mean_out,
+    double* p95_out
+) {
+    if (!base_rgb || !shown || !mean_out || !p95_out || base_h < 0 || base_w < 0 || base_ch < 3 ||
+        shown_h < 0 || shown_w < 0 || scale <= 0) {
+        return -2;
+    }
+    const int32_t bh = std::min<int32_t>(base_h, shown_h * scale);
+    const int32_t bw = std::min<int32_t>(base_w, shown_w * scale);
+    if (bh <= 0 || bw <= 0) return 0;
+
+    const float inv255 = static_cast<float>(1.0 / 255.0);
+    float lr[256], lg[256], lb[256];
+    for (int i = 0; i < 256; ++i) {
+        const float f = static_cast<float>(i) * inv255;
+        lr[i] = f * 0.299f;
+        lg[i] = f * 0.587f;
+        lb[i] = f * 0.114f;
+    }
+
+    int64_t hist[257] = {};
+    int64_t count = 0;
+    double sum_lum = 0.0;
+    for (int32_t y = 0; y < bh; ++y) {
+        const uint8_t* sh_row = shown + static_cast<int64_t>(y / scale) * shown_w;
+        const uint8_t* rgb_row = base_rgb + static_cast<int64_t>(y) * base_w * base_ch;
+        for (int32_t sx = 0; sx < shown_w; ++sx) {
+            if (!sh_row[sx]) continue;
+            const int32_t x0 = sx * scale;
+            if (x0 >= bw) break;
+            const int32_t x1 = std::min<int32_t>(bw, x0 + scale);
+            for (int32_t x = x0; x < x1; ++x) {
+                const uint8_t* px = rgb_row + static_cast<int64_t>(x) * base_ch;
+                const float lum = ((lr[px[0]] + lg[px[1]]) + lb[px[2]]) * 255.0f;
+                int32_t b = static_cast<int32_t>(lum);
+                if (b < 0) b = 0;
+                else if (b > 256) b = 256;
+                ++hist[b];
+                sum_lum += static_cast<double>(lum);
+                ++count;
+            }
+        }
+    }
+    if (count == 0) return 0;
+    *mean_out = sum_lum / static_cast<double>(count);
+
+    // Exact linear-interpolation percentile index for q = 0.95 (matches np.percentile(..., 95)).
+    const double pos = 0.95 * static_cast<double>(count - 1);
+    const int64_t idx_lo = static_cast<int64_t>(std::floor(pos));
+    const int64_t idx_hi = static_cast<int64_t>(std::ceil(pos));
+    const double frac = pos - static_cast<double>(idx_lo);
+
+    int32_t bin_lo = 0, bin_hi = 0;
+    int64_t pref = 0, base_lo = 0, base_hi = 0;
+    for (int32_t b = 0; b <= 256; ++b) {
+        if (pref <= idx_lo && idx_lo < pref + hist[b]) {
+            bin_lo = b;
+            base_lo = pref;
+        }
+        if (pref <= idx_hi && idx_hi < pref + hist[b]) {
+            bin_hi = b;
+            base_hi = pref;
+            break;
+        }
+        pref += hist[b];
+    }
+
+    std::vector<float> vals_lo, vals_hi;
+    vals_lo.reserve(static_cast<size_t>(hist[bin_lo]));
+    if (bin_hi != bin_lo) vals_hi.reserve(static_cast<size_t>(hist[bin_hi]));
+    for (int32_t y = 0; y < bh; ++y) {
+        const uint8_t* sh_row = shown + static_cast<int64_t>(y / scale) * shown_w;
+        const uint8_t* rgb_row = base_rgb + static_cast<int64_t>(y) * base_w * base_ch;
+        for (int32_t sx = 0; sx < shown_w; ++sx) {
+            if (!sh_row[sx]) continue;
+            const int32_t x0 = sx * scale;
+            if (x0 >= bw) break;
+            const int32_t x1 = std::min<int32_t>(bw, x0 + scale);
+            for (int32_t x = x0; x < x1; ++x) {
+                const uint8_t* px = rgb_row + static_cast<int64_t>(x) * base_ch;
+                const float lum = ((lr[px[0]] + lg[px[1]]) + lb[px[2]]) * 255.0f;
+                int32_t b = static_cast<int32_t>(lum);
+                if (b < 0) b = 0;
+                else if (b > 256) b = 256;
+                if (b == bin_lo) vals_lo.push_back(lum);
+                else if (b == bin_hi) vals_hi.push_back(lum);
+            }
+        }
+    }
+
+    const size_t k_lo = static_cast<size_t>(idx_lo - base_lo);
+    std::nth_element(vals_lo.begin(), vals_lo.begin() + static_cast<ptrdiff_t>(k_lo), vals_lo.end());
+    const double v_lo = static_cast<double>(vals_lo[k_lo]);
+    double v_hi = v_lo;
+    if (idx_hi != idx_lo) {
+        if (bin_hi == bin_lo) {
+            const size_t k_hi = static_cast<size_t>(idx_hi - base_lo);
+            std::nth_element(
+                vals_lo.begin() + static_cast<ptrdiff_t>(k_lo + 1),
+                vals_lo.begin() + static_cast<ptrdiff_t>(k_hi),
+                vals_lo.end()
+            );
+            v_hi = static_cast<double>(vals_lo[k_hi]);
+        } else {
+            const size_t k_hi = static_cast<size_t>(idx_hi - base_hi);
+            std::nth_element(vals_hi.begin(), vals_hi.begin() + static_cast<ptrdiff_t>(k_hi), vals_hi.end());
+            v_hi = static_cast<double>(vals_hi[k_hi]);
+        }
+    }
+    *p95_out = v_lo + frac * (v_hi - v_lo);
+    return count;
 }
