@@ -70,6 +70,22 @@ class InstallOpsTest(unittest.TestCase):
         self.hook_dir = self._make_hook_dir()
         self.loader_zip = self._make_loader_zip()
 
+    def test_preflight_keeps_pre_rename_merged_ids_when_low_range_is_full(self):
+        ported = self.game / LUA / "dsfforza" / "ported.lua"
+        ported.parent.mkdir(parents=True)
+        ported.write_text(
+            'return {cars = {[40] = {media = "CAR_A_10", game = "FH1"}, [41] = {media = "CAR_B_10", game = "FH1"}}}',
+            encoding="utf-8",
+        )
+        archive(self.game / car_manager.ARCHIVE, list(range(1, 1000)))
+        before = _tree(self.game)
+        files = sorted((self.build / "packages").glob("*.dsfcar"))
+        # The old plugin can keep both merged IDs but cannot allocate 1000.
+        install_ops._check_install_ids(self.game, files, self.asi)
+        self.assertEqual(_tree(self.game), before)
+        with self.assertRaisesRegex(install_ops.InstallError, "archive.roster_2k"):
+            install_ops._check_install_ids(self.game, [*files, Path("forza.fh1.NEW.dsfcar")], self.asi)
+
     def test_preflight_does_not_cache_ids_of_a_merged_archive_being_replaced(self):
         # A sector-padded merged archive can have the same size and timestamp
         # as the original restored between preflight and manager allocation.

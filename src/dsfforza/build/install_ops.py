@@ -516,7 +516,12 @@ def _check_install_ids(game: Path, packages: list[Path], plugin: Path) -> None:
     legacy = game / "dsfforza" / "cars" / car_manager.STATE
     if not state.exists() and legacy.exists():
         state = legacy
-    ids = car_manager.merged_cars(game / car_manager.PORTED)
+    # migrate_legacy moves both the manager state and the merged Lua
+    # directory before _seed_merged_ids runs. Read the same inputs here.
+    ported = game / car_manager.PORTED
+    if not ported.exists():
+        ported = game / "Common" / "UserLuaScripts" / "dsfforza" / "ported.lua"
+    ids = car_manager.merged_cars(ported)
     if state.exists():
         ids.update(json.loads(state.read_text(encoding="utf-8"))["ids"])
     # The merged archive may be replaced by its backup before allocation.
