@@ -535,7 +535,7 @@ class Native(unittest.TestCase):
         with (
             patch.object(probe, "decode", return_value=(points, points, 1, np.arange(3))),
             patch.object(probe, "swatch", return_value=(255, 255, 255)),
-            patch.object(sheets, "texture", return_value=Image.fromarray(mask)),
+            patch.object(sheets, "texture", return_value=Image.fromarray(mask)) as texture,
         ):
             # E63 S: (1 - 0.5) * 2.75 wraps to 12/32. Scaling before
             # undoing the reader's flip would sample a transparent row.
@@ -552,8 +552,10 @@ class Native(unittest.TestCase):
 
             # A two-dimensional mask still uses the atlas with its original UVs.
             mask[12, 0] = 0
+            texture.return_value = Image.fromarray(mask)
             params[1334899531].value = (3.25, 1.1)
-            with patch.object(sheets, "texture", return_value=Image.fromarray(mask)):
-                _, _, indices, atlas = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
+            _, vertices, indices, atlas = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
             self.assertTrue(atlas)
             np.testing.assert_array_equal(indices, [0, 1, 2])
+            original = probe.atlas_uv(np.array(model.uvs[0][1:]), *probe.ART["heater_mask"][1:])
+            self.assertEqual([v.uv0 for v in vertices], original)
