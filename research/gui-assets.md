@@ -712,20 +712,67 @@ mismatches `dsfforza_<media>`); (2) `gui_assets` discovers discs by title from `
 
 ## Garage card emblem
 
-`dsfcars.asi [hud] card_emblem` replaces the vanilla `"SF"` disc on garage cards with the
-Forza logo for cars with `GarageEmblem = 1`.
+`dsfcars.asi [hud] card_emblem` replaces the vanilla `"SF"` disc on garage cards (and the
+`"SF"` crest on the car selection confirmation popup, `#920`) with the car's game emblem for
+cars with `GarageEmblem = 1..12` (`#918`).
 
 **What the "SF" disc is (confirmed-static & runtime):** on the garage vehicles screen
-(`GUI_FrontEnd.fchunk`, screen vtable `0x00E27394`, car list `FUN_007113A0`, 20 cards),
-card `N`'s disc is `Spr3D.unlocked<N>` (`MmDk::CObjectSprite3D`, vtable `0x00E8CC54`,
-resource slot at `+0x104`, full setter `FUN_00AB3800`). All 20 cards share one `CResSprite`
-resource (vtable `0x00E28570`, factory `0x006CACE0`; base `MmDk::CResSprite` `0x00E849AC`),
-UVs (`+0x30`) `0.4727..0.6738 x 0.0078..0.2930` = texels `242..345 x 2..75` of atlas
-`20125a7f761d9d2c` in `GUI_FrontEnd.fchunk` (512 x 256 BGRA, TEXC at `0x75EB50`). The car
-list writes `itemState_<N>` (`FUN_00ACBE20`, `0x007118A5`) and lists (`FUN_00ABD5B0`) plus
-`Header_Sprite_<NN>`; the menu script toggles visibility per state. Both the maker-list page
-and the card-browser page hold separate `Spr3D.unlocked<N>` objects, and the challenge
-browser reuses the same card objects and `Header_Sprite_01..20`.
+(`GUI_FrontEnd.fchunk` / Story `Install/menusmaster.sp`, screen vtable `0x00E27394`, car list
+`FUN_007113A0`, 20 cards), card `N`'s disc is `Spr3D.unlocked<N>` (`MmDk::CObjectSprite3D`,
+vtable `0x00E8CC54`, resource slot at `+0x104`, full setter `FUN_00AB3800`). All 20 cards
+share one `CResSprite` resource (vtable `0x00E28570`, factory `0x006CACE0`; base
+`MmDk::CResSprite` `0x00E849AC`), UVs (`+0x30`) `0.4727..0.6738 x 0.0078..0.2930` = texels
+`242..345 x 2..75` of atlas `20125a7f761d9d2c` in `GUI_FrontEnd.fchunk` / `menusmaster.sp`
+(512 x 256, TEXC at `0x75EB50` in `GUI_FrontEnd.fchunk`). The car list writes `itemState_<N>`
+(`FUN_00ACBE20`, `0x007118A5`) and lists (`FUN_00ABD5B0`) plus `Header_Sprite_<NN>`; the menu
+script toggles visibility per state. Both the maker-list page and the card-browser page hold
+separate `Spr3D.unlocked<N>` objects, and the challenge browser reuses the same card objects
+and `Header_Sprite_01..20`. Note `Install/menusmaster.sp` only declares `Header_Sprite_01..20`
+(unlike `GUI_FrontEnd.fchunk`'s `01..30`), so multi-emblem support cannot rely on extra sprite
+resources beyond `Header_Sprite_20`.
+
+**Per-game emblem extraction (`#918`):**
+
+- **FM4** (and fallback default): `UI4/Common/Forza_Logo3.xds` from FM4 or FH1
+  `Textures.zip` (orange-and-silver Forza Motorsport swoosh; byte-identical on both discs).
+- **FH1:** `UI4/Common/Forza_Logo_PhotoMode.xds` (`256 x 71` uncompressed 32-bit RGBA, cropped
+  `229 x 67`, official `[FM] | FORZA / HORIZON` lockup) from FH1's `media/ui/Textures.zip`
+  only (`ForzaUI.read`, never FM4's fallback which holds FM4's PhotoMode logo), falling back
+  to `UI4/DynamicLoading/Footer_HorizonLogo.xds` (`256 x 64` DXT5) and then a text badge if
+  no FH1 disc is available.
+
+**Multi-emblem 12-slot atlas (`#918`, confirmed-static & runtime):** `CObjectSprite3D::Draw`
+(`0x00B41A20`) stores `this` (`Spr3D.unlocked<N>`) at `res + 4` (`0x00B41ADE` via `0x00ABC910`)
+and calls `res->vtable[0xB8]` (`MmDk::CResSprite::vfunc_B8` `0x00ADAD90`) at `0x00B41BC4`
+(`8B 90 B8 00 00 00 FF D2`). `vfunc_B8` has no quad cache: every frame it reads `res + 0x30`
+(four UV pairs) into a local stack quad and submits immediately via `renderer->vtable[0x78]`.
+Up to 12 distinct 512 x 256 DXT5 emblems are therefore packed into one `FORZA_LOGO_UID`
+(`f012ef7ef05a2e2d`) 512 x 256 DXT5 atlas by raw 4 x 4 DXT5 block copy (zero recompression,
+zero extra `TEXC`s or VRAM): `CARD_SF_BOX` `(242, 2, 345, 75)` lies inside DXT5 blocks
+`bx = 60..86, by = 0..18` (`27 x 19` blocks = `108 x 76` px), tiled on a `28 x 20` block grid
+(1-block transparent gutter) at `EMBLEM_SLOTS` (`bx in {60, 88, 32, 4}`, `by in {0, 20, 40}`),
+giving exact dyadic UV offsets `dx in {0, +112, -112, -224} / 512`, `dy in {0, +80, +160} / 256`.
+Slot 1 (`GarageEmblem = 1`) stays at `CARD_SF_BOX` so single-emblem packages and older
+`dsfcars.asi` binaries remain backward-compatible. `sprite3d_draw` wraps `0x00B41BC4`, swaps
+`res + 0x30` to `g_slot_uv[emblem - 1]` for cards with `emblem >= 2`, and restores slot 1 UVs
+immediately after draw so `owns_spare()` stays invariant.
+
+**Confirmation screen emblem (`#920`, confirmed-static & runtime):** clicking a car in the
+Garage opens `afterBuyPopUp` (`"DRIVE THIS VEHICLE?"`, `0x0070F310` after buying, `0x0070F660`
+for an owned car; `0x00710630` opens the same page for garages). Its large `"SF"` crest is not
+a sprite but a 2D vector mesh object `"garage_logo"` (`MmDk::CObjectMesh2D`, vtable
+`0x00E8C35C`, resource `garage_logo.gck.rimodel`, `Install/menusmaster.sp` `MODL[21]` /
+`DRSP[25]`, local vertices `x in [-220.29, +220.79]` `w = 441.08`, `y in [-151.52, +157.27]`
+Y-up -> `[-157.27, +151.52]` Y-down `h = 308.79`, aspect `1.428` matching `CARD_SF_BOX`
+`1.411`). `CObjectMesh2D::Draw` (`0x00B35750`) stores `this` at `mesh_res + 4` and calls
+`mesh_res->vtable[0xF4]` (`GameMesh2D::vfunc_F4` `0x0071A7F0`) at `0x00B35840`
+(`8B 90 F4 00 00 00 FF D2`) with `(CMatrix2D* mat, ctx, color, flag)`. Wrapping the three
+`AfterBuyPopUp` `screen->GetMenu()` (`0x006CC930`) calls records the selected car's emblem slot
+(clearing it for vanilla cars, abilities, challenges, and garages) and locates `garage_logo` on
+`afterBuyPopUp` / `afterBuyPopUp_noSelection`; `mesh2d_draw` at `0x00B35840` shifts a copy of
+`mat` (`MmDk::CMatrix2D`, 36 bytes per `FUN_0071D160`/`FUN_00ADBE70`) to `(-220.29, -157.27)`
+and calls stateless `MmDk::CResSprite::vfunc_B4` (`0x00ADAFE0` -> renderer `+0x74` `0x00718C60`
+-> `0x00718B40`) on `g_spare_res` with `g_slot_uv[emblem - 1]`, skipping the vanilla SF mesh.
 
 **Card ownership (`#67`):** card `N`'s disc sits on card `N`'s top-right corner, which in
 the fanned stack visually overlaps card `N+1`'s left edge. Verified across 428 shots
@@ -741,21 +788,34 @@ the fanned stack visually overlaps card `N+1`'s left edge. Verified across 428 s
 | `0x006CC6F0` | `slot->Set(lo, hi)` | release (`FUN_00BAEA80`), set, bind (`FUN_006CC640`) |
 | `0x00BAC620` | `(engine+0xC)->Find(lo, hi, info)` | check if texture UID is resident |
 | `0x00AB3800` | `object->SetResource(slot, entry, flag)` | re-point disc sprite (size follows bound texture via `FUN_00B42100`/`FUN_00B2D630`) |
+| `0x006CC930`, `0x006C9E30`, `0x00AB83C0` | `screen->GetMenu()`, `controller->FindScreen()`, `menu->FindPage()` | read selected card index on `CategorySelect_Vehicles` (`+0x26C`) and locate `garage_logo` on `afterBuyPopUp` (`#920`) |
+| `0x00ADAFE0` | `MmDk::CResSprite::vfunc_B4(mat, w, h, ctx, color)` | stateless 2D quad draw for `afterBuyPopUp` emblem (`#920`) |
 
 **Patch (`mod_hud.cpp`):**
 
 | VA | Original | New | Why |
 | --- | --- | --- | --- |
 | `0x007118A5` | `8B 91 F8 00 00 00 89 3A` | `E8 <card_stub> 90 90 90` | per card: `card_emblem(screen=esi, id=[esp+0x18], card=ebp, cars=[esp+0x28])` under `pushfd/pushad` |
+| `0x00B41BC4` | `8B 90 B8 00 00 00 FF D2` | `E8 <sprite3d_draw> 90 90 90` | per-card UV slot swap on `g_spare_res` for `GarageEmblem = 2..12` (`#918`) |
+| `0x00B35840` | `8B 90 F4 00 00 00 FF D2` | `E8 <mesh2d_draw> 90 90 90` | replace `afterBuyPopUp`'s `garage_logo` SF mesh with selected car's emblem quad (`#920`) |
+| `0x0070F31E`, `0x0070F68E`, `0x00710636` | `E8 rel32` (`FUN_006CC930`) | `call popup_menu_{buy,owned,garage}` | track active `afterBuyPopUp` vehicle emblem slot (clear on vanilla / ability / challenge / garage, `#920`) |
 | `0x0070D72A`, `0x0070D3BF` | `E8 rel32` (`FUN_00ADA7F0`) | `call slot_stub_challenges` | challenge browser fill/update: restore all discs to SF and spare UVs |
 | `0x00711537`, `0x00711354` | same | `call slot_stub_cars` | car list picture fill/update: restore spare UVs if reached |
 
 Because groups of 20+ cars use a 19-card scroll window (`asi.md`, `#66`/`#76`),
 `Header_Sprite_20` is spare: once per list fill it gets the SF UVs and texture
-`FORZA_LOGO_UID` = `f012ef7ef05a2e2d` (512 x 256 DXT5 with `UI4/Common/forza_logo3.xds` in
-`CARD_SF_BOX` `(242, 2, 345, 75)`, embedded in `Fonts.fchunk` and carried in every `.dsfcar`
-package as `emblem.dds`, `#510`), and added cards' `Spr3D.unlocked<N>` across every page
+`FORZA_LOGO_UID` = `f012ef7ef05a2e2d` (512 x 256 DXT5 atlas holding up to 12 emblems,
+embedded in `Fonts.fchunk` or packed at runtime by `font_virtual.cpp` from per-package
+`emblem.dds` files, `#510`/`#918`), and added cards' `Spr3D.unlocked<N>` across every page
 point to it; vanilla cards keep the SF resource.
+
+**Confirmed-runtime (headless VM, `#918` + `#920`):** run `vm1-20261222-040125` with
+`FIA_595_68@fh1` (ID 2, `GarageEmblem = 1`) and `FIA_131AbarthStradale_80@fm4` (ID 1,
+`GarageEmblem = 2`) alongside the two vanilla Abarths in Maker #1 (`ABARTH 4/4 OWNED`):
+`menu-02.png` displays FH1 `FORZA HORIZON`, vanilla `SF`, and FM4 `FM` badges simultaneously
+in the same maker row; `menu-03.png`, `menu-06.png`, and `menu-10.png` confirm
+`"DRIVE THIS VEHICLE?"` (`afterBuyPopUp`) shows the FH1 logo for `595 ESSEESSE`, vanilla `SF`
+for `FIAT 695 SS ASSETTO CORSE`, and the FM4 logo for `131 ABARTH` (`0` crashes).
 
 ## Garage names and HUD vertical alignment
 
@@ -939,9 +999,9 @@ and mesh mismatches. No per-model correction is applied.
 | maker keys (SRT/Viper -> DODGE, SLR -> MCLAREN, Range Rover) | `MAKE_ALIASES`, `dsf_make` | derived | DSF `vehicleStats` & Forza `List_CarMake` |
 | names | `car_texts` | derived | Forza string tables |
 | new string IDs from 700000; badge strings at 900000 + code | `FIRST_STRING_ID`, `GLYPH_STRING_BASE` | tooling | free IDs above vanilla 249144; `mod_hud.cpp` |
-| card emblem: Forza `forza_logo3` in `(242, 2, 345, 75)` of 512x256 | `forza_emblem_image`, `CARD_SF_BOX` | derived | confirmed-runtime ("Garage card emblem") |
+| card emblems: FM4 `Forza_Logo3` & FH1 `Forza_Logo_PhotoMode` (fallback `Footer_HorizonLogo`) in `(242, 2, 345, 75)` of 512x256, packed into 12-slot DXT5 atlas | `forza_emblem_logo`, `forza_emblem_image`, `pack_emblem_atlas`, `CARD_SF_BOX`, `EMBLEM_SLOTS` | derived | confirmed-static & runtime (`#918`, `vm1-20261222-040125`) |
 | emblem 2 px margin | `forza_emblem_image` | fitted | `#139` |
-| one emblem: majority among enabled packages | `car_gui.generate` | tooling | plugin binds one texture |
+| multi-emblem deduplication (up to 12 slots, majority in slot 1) & popup `garage_logo` bounds `(-220.29, -157.27, 441.08, 308.79)` | `car_gui._select_emblems`, `mod_hud.cpp` | derived; tooling | `Install/menusmaster.sp` `MODL[21]`/`DRSP[25]`; confirmed-runtime (`#918`, `#920`) |
 | picture paint: palette entry 0 | `paint_colour` | derived | `#402` (Sequence 1) |
 | camera yaw 36.5, pitch 13, distance 1.3 car lengths | `VANILLA_CAMERA` | derived | fitted to 24 vanilla pictures (IoU 0.75..0.94) |
 | field of view (bounding sphere fills width) | `_View` | tooling | scaled by `_picture_fit`; distance sets perspective |

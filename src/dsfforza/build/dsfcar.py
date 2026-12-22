@@ -64,8 +64,8 @@ BADGE = "badge.png"
 PLATE = "plate.png"
 # The garage card emblem texture, as gui_assets.build puts it in Fonts.fchunk
 # (research/gui-assets.md, "Garage card emblem"): each package carries its source's emblem, so
-# a package is self-contained. The format is source-neutral; this pipeline writes the discs'
-# UI4/Common/forza_logo3 for every car.
+# a package is self-contained. The format is source-neutral; this pipeline writes the FH1
+# Forza Horizon lockup for FH1 cars and FM4's Forza Motorsport swoosh for FM4 cars.
 EMBLEM = "emblem.dds"
 MEMBERS = {MANIFEST, CAR, PICTURE, BADGE, PLATE, EMBLEM}
 IMAGE_MEMBERS = {"picture": PICTURE, "badge": BADGE, "plate": PLATE, "emblem": EMBLEM}
@@ -90,6 +90,8 @@ SUFFIX = ".dsfcar"
 # (tools/asi/src/mod_locale.cpp) without copying Locale\<lang>\global.fchunk.
 # "hud.fonts": [archive] glyphs_list, virtual media\Fonts.fchunk extra glyph pages and card emblem
 # injection (tools/asi/src/font_virtual.cpp) without writing dsfcars\generated\Fonts.fchunk.
+# "hud.multi_emblem": [hud] card_emblem + font_virtual multi-slot emblem atlas (up to 12 distinct
+# garage card emblems simultaneously in the same maker carousel).
 # "archive.lamp_shaders_v4": runtime injection of v4 lamp-optics GPCHs into SSIC
 # (tools/asi/src/ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013),
 # unsplit uniform-slot LampCover (0xF024A034..0xF024A035), opaque LampBacking
@@ -106,6 +108,7 @@ CAPABILITIES = {
     "archive.gui_pictures",
     "locale.strings",
     "hud.fonts",
+    "hud.multi_emblem",
     "archive.lamp_shaders_v4",
     "archive.decal_shaders_v1",
     "archive.rear_hubs_v1",
@@ -1673,10 +1676,13 @@ def pack(
     chosen = [cars[m] for m in media]
     texts = gui.car_texts(chosen, isos)
     vanilla = Path(data.get("vanilla") or "out/vanilla/Install/dngvehicles.sp")
-    emblem = gui.emblem_texture(isos)
-    problems = emblem_problems(emblem)
-    if problems:
-        raise ValueError("; ".join(problems))
+    emblems_by_game: dict[str, bytes] = {}
+    for gname in dict.fromkeys((c.get("game") or "FM4").upper() for c in chosen):
+        emb = gui.emblem_texture(isos, game=gname)
+        problems = emblem_problems(emb)
+        if problems:
+            raise ValueError(f"{gname} emblem: {'; '.join(problems)}")
+        emblems_by_game[gname] = emb
     resolved_builder = builder if builder is not None else _build_builder(build, data)
     fallback_builder = None if resolved_builder is not None else _clean_builder(builder_version.current())
 
@@ -1691,7 +1697,7 @@ def pack(
     reuse_candidates = _load_package_reuse_candidates(reuse_dirs) if reuse_dirs else {}
     record_index = reuse_index_path is not None
     need_hashes = bool(reuse_candidates or record_index)
-    emblem_sha = sha256(emblem) if need_hashes else None
+    emblem_shas = {gname: sha256(emb) for gname, emb in emblems_by_game.items()} if need_hashes else {}
 
     n_chosen = len(chosen)
     if n_chosen >= _PACK_PARALLEL_MIN:
@@ -1709,9 +1715,10 @@ def pack(
         def _run_item(item):
             car = item[0]
             k = key_of(car["game"], car["media"])
+            gname = (car.get("game") or "FM4").upper()
             return _pack_one_car(
                 *item,
-                emblem,
+                emblems_by_game[gname],
                 build,
                 out_dir,
                 version,
@@ -1721,7 +1728,7 @@ def pack(
                 gui_pictures.get(car["media"]),
                 badge_sha256=badge_shas.get(item[3]),
                 plate_sha256=plate_shas.get(item[4]),
-                emblem_sha256=emblem_sha,
+                emblem_sha256=emblem_shas.get(gname),
                 chunk_digest=(chunk_digests or {}).get(car["media"]),
                 reuse_candidate=reuse_candidates.get(k),
                 record_index=record_index,

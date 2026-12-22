@@ -130,6 +130,8 @@ void* alloc_exec(size_t n);
 //                     (mod_locale.cpp), removing copied Locale\<lang>\global.fchunk files
 //   hud.fonts         [archive] glyphs_list: virtual media\Fonts.fchunk extra glyph pages and card
 //                     emblem injection (font_virtual.cpp), removing dsfcars\generated\Fonts.fchunk
+//   hud.multi_emblem  [hud] card_emblem + font_virtual multi-slot emblem atlas: up to 12 distinct
+//                     garage card emblems (GarageEmblem = 1..12) displayed simultaneously in one row
 //   archive.lamp_shaders_v4  runtime injection of v4 lamp-optics GPCHs into dngvehicles.sp's SSIC
 //                     (ssic_optics.cpp): LensMultiply/LensReflect (0xF024A011..0xF024A013),
 //                     unsplit uniform-slot LampCover (0xF024A034..0xF024A035), opaque LampBacking
@@ -142,5 +144,5 @@ void* alloc_exec(size_t n);
 // archive.dash_shaders_v2: FORZA_Dashboard2K with 2048-square control and artwork addressing
 // archive.dash_shaders_v1: FORZA_Dashboard GPCH and live digital gauge inputs
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.compressed_packages"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.compressed_packages"
 extern const char dsf_capabilities[];

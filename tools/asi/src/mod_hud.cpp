@@ -51,9 +51,10 @@ static const uint8_t kSlotCodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17};
 static const int kSlots = (int)sizeof kSlotCodes;
 
 static const int kMaxId = 4096;
+static const int kMaxEmblems = 12;    // = gui_assets.MAX_EMBLEMS (slots 1..12 in the 512x256 emblem atlas)
 static uint16_t g_badge[kMaxId];
 static uint16_t g_plate[kMaxId];
-static uint8_t g_emblem[kMaxId];      // vehicleStats GarageEmblem (1 = the package's emblem on the garage card)
+static uint8_t g_emblem[kMaxId];      // vehicleStats GarageEmblem (1..kMaxEmblems = slot in the emblem atlas)
 static uint32_t g_ctor = kInfoCtor;   // jumped through by ctor_stub
 static int g_wide_hits = 0;           // first few uses are logged
 
@@ -83,7 +84,7 @@ static void __cdecl read_codes(int id)
         dsf_log("hud: model %d ManufacturerGlyph %u ModelGlyph %u GarageEmblem %u", id, badge, plate, emblem);
     g_badge[id] = badge;
     g_plate[id] = plate;
-    g_emblem[id] = (uint8_t)(emblem == 1);
+    g_emblem[id] = (emblem >= 1 && emblem <= kMaxEmblems) ? (uint8_t)emblem : 0;
 }
 
 // Replaces `call FUN_006C40C0`: same registers and stack on entry, so after
@@ -439,6 +440,38 @@ static bool patch_site(const Site& s)
 // [esp+0x28] the number of cars in the group.
 static const uint32_t kCardSite = 0x007118A5;
 static const uint8_t kCardSiteBytes[8] = {0x8B, 0x91, 0xF8, 0x00, 0x00, 0x00, 0x89, 0x3A};
+// CObjectSprite3D::Draw (0x00B41A20) calls res->vtable[0xB8] (CResSprite::vfunc_B8 0x00ADAD90),
+// which copies res+0x30 UVs into a stack quad and submits it immediately. Wrapping that 8-byte
+// virtual call selects per-card UVs (g_slot_uv[emblem - 1]) when drawing g_spare_res, so up to
+// 12 distinct emblems display simultaneously in one maker carousel from one 512x256 texture.
+static const uint32_t kSprite3DDrawSite = 0x00B41BC4;
+static const uint8_t kSprite3DDrawBytes[8] = {0x8B, 0x90, 0xB8, 0x00, 0x00, 0x00, 0xFF, 0xD2};
+// Issue #920: the "DRIVE THIS VEHICLE?" confirmation screen (afterBuyPopUp) shows the vanilla SF
+// crest as a 2D vector mesh (CObjectMesh2D "garage_logo", garage_logo.gck.rimodel). Wrapping
+// CObjectMesh2D::Draw's vfunc+0xF4 call (0x00B35840) and the three AfterBuyPopUp GetMenu() calls
+// (buy 0x0070F31E, owned select 0x0070F68E, garage 0x00710636) draws the selected car's emblem
+// slot via MmDk::CResSprite::vfunc_B4 (0x00ADAFE0) in garage_logo's exact 2D transform and bounds.
+static const uint32_t kMesh2DDrawSite = 0x00B35840;
+static const uint8_t kMesh2DDrawBytes[8] = {0x8B, 0x90, 0xF4, 0x00, 0x00, 0x00, 0xFF, 0xD2};
+static const uint32_t kPopupBuyMenuSite = 0x0070F31E;
+static const uint32_t kPopupOwnedMenuSite = 0x0070F68E;
+static const uint32_t kPopupGarageMenuSite = 0x00710636;
+static const uint32_t kGetMenu = 0x006CC930;          // thiscall screen->GetMenu()
+static const uint32_t kFindScreen = 0x006C9E30;       // thiscall controller->FindScreen(name)
+static const uint32_t kFindPage = 0x00AB83C0;         // thiscall menu->FindPage(name)
+static const uint32_t kPopupCategory = 0x00F18204;    // 2 = Vehicles, 3 = Abilities, 4 = Challenges
+static const uint32_t kVtMesh2D = 0x00E8C35C;         // MmDk::CObjectMesh2D
+static const uint32_t kResSpriteDraw2D = 0x00ADAFE0;  // MmDk::CResSprite::vfunc_B4 (stateless 2D quad draw)
+// Local vertex bounds of garage_logo.gck (Install/menusmaster.sp MODL[21] / DRSP[25]):
+// x in [-220.29, +220.79] (w=441.08), y in [-151.52, +157.27] Y-up -> [-157.27, +151.52] Y-down (h=308.79).
+static const float kPopupLogoLeft = -220.29f;
+static const float kPopupLogoTop = -157.27f;
+static const float kPopupLogoW = 441.08f;
+static const float kPopupLogoH = 308.79f;
+// Pixel shifts from slot 0 (CARD_SF_BOX, block 60,0) in the 512x256 emblem atlas.
+// Matches gui_assets.EMBLEM_SLOTS and font_virtual.cpp kEmblemSlotBx/By.
+static const int kEmblemDx[kMaxEmblems] = {0, 112, -112, -224, 0, 112, -112, -224, 0, 112, -112, -224};
+static const int kEmblemDy[kMaxEmblems] = {0, 0, 0, 0, 80, 80, 80, 80, 160, 160, 160, 160};
 static const uint32_t kFindObject = 0x00ABED70;     // thiscall page->Find("Prefix.Name", -1)
 static const uint32_t kSetResource = 0x00AB3800;    // thiscall object->SetResource(slot, entry, flag)
 static const uint32_t kSpriteTexture = 0x00ADA7F0;  // fastcall: sprite resource -> texture slot (+0x30 u64 UID)
@@ -462,6 +495,20 @@ typedef int(__fastcall* SetResourceFn)(void* obj, void*, int slot, void* entry, 
 typedef uint8_t*(__fastcall* SpriteTextureFn)(void* res, void*);
 typedef void(__fastcall* SetTextureFn)(void* slot, void*, uint32_t lo, uint32_t hi);
 typedef bool(__fastcall* FindTextureFn)(void* mgr, void*, uint32_t lo, uint32_t hi, uint32_t* info);
+typedef void(__fastcall* Sprite3DDrawFn)(void* res, void*, void* mat, float w, float h, void* color);
+typedef void(__fastcall* Sprite2DDrawFn)(void* res, void*, const void* mat, float w, float h, void* ctx, void* color);
+typedef void(__fastcall* Mesh2DDrawFn)(void* res, void*, const void* mat, void* ctx, void* color, uint32_t flag);
+typedef void*(__fastcall* GetMenuFn)(void* screen, void*);
+typedef void*(__fastcall* FindScreenFn)(void* controller, void*, const char* name);
+typedef void*(__fastcall* FindPageFn)(void* menu, void*, const char* name);
+
+// MmDk::CMatrix2D (confirmed-static from FUN_0071D160 and FUN_00ADBE70).
+struct Matrix2D {
+    uint32_t vt;
+    float xx, xy, sx;
+    float yx, yy, sy;
+    float px, py;
+};
 
 static bool g_card_emblem = false;
 static int g_emblem_logs = 0;
@@ -478,14 +525,34 @@ struct Disc {
 struct Card {
     Disc disc[kPagesMax];
     int discs;
+    uint8_t emblem;  // 1..kMaxEmblems while swapped onto g_spare, 0 otherwise
 };
 static Card g_cards[kCards];
 static uint8_t* g_card_menu = nullptr; // owner of every saved disc and the dressed spare
 static void* g_spare = nullptr;        // spare's registry entry while it is dressed as the package emblem
 static uint8_t* g_spare_res = nullptr; // its resource object
 static uint8_t g_spare_uv[kUvBytes];   // its own UVs, put back by spare_release
-static uint8_t g_emblem_uv[kUvBytes];  // the SF UVs we wrote into this spare
+static uint8_t g_emblem_uv[kUvBytes];  // the SF UVs (slot 1) we wrote into this spare
+static uint8_t g_slot_uv[kMaxEmblems][kUvBytes];  // precomputed UVs for atlas slots 1..kMaxEmblems
 static int g_fill = 0, g_spare_fill = -1;
+static uint8_t* g_popup_logo[2] = {};  // garage_logo CObjectMesh2D on afterBuyPopUp[_noSelection]
+static int g_popup_logos = 0;
+static uint8_t g_popup_emblem = 0;     // selected car's emblem slot while AfterBuyPopUp is showing a ported car
+static Sprite2DDrawFn g_draw2d = (Sprite2DDrawFn)kResSpriteDraw2D;
+
+static void build_slot_uvs()
+{
+    const float* base = (const float*)g_emblem_uv;
+    for (int s = 0; s < kMaxEmblems; s++) {
+        float du = (float)kEmblemDx[s] / 512.0f;
+        float dv = (float)kEmblemDy[s] / 256.0f;
+        float* dst = (float*)g_slot_uv[s];
+        for (int v = 0; v < 4; v++) {
+            dst[v * 2 + 0] = base[v * 2 + 0] + du;
+            dst[v * 2 + 1] = base[v * 2 + 1] + dv;
+        }
+    }
+}
 
 static uint32_t vtable_of(const void* p) { return p ? *(const uint32_t*)p : 0; }
 
@@ -533,6 +600,9 @@ static void forget_cards()
     g_spare = nullptr;
     g_spare_res = nullptr;
     g_spare_fill = -1;
+    g_popup_logo[0] = g_popup_logo[1] = nullptr;
+    g_popup_logos = 0;
+    g_popup_emblem = 0;
 }
 
 static void* find_spare(void* reg)
@@ -612,6 +682,7 @@ static void* spare_entry(uint8_t* menu, void* sf_entry)
     if (log) log_resource("spare before", entry);
     if (!g_spare) memcpy(g_spare_uv, res + 0x30, kUvBytes);
     memcpy(g_emblem_uv, sf + 0x30, kUvBytes);
+    build_slot_uvs();
     memcpy(res + 0x30, g_emblem_uv, kUvBytes);
     g_step = 43;
     // As the car list's picture update does (0x00711370): release the old reference, set, bind.
@@ -640,9 +711,9 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
     // group of 20 still get card 20.
     bool card20 = cars >= kCards && garage_card_limit() >= kCards;
     if (card20 && g_spare) spare_release("a group of 20 cars");
-    bool want = id >= 0 && id < kMaxId && g_emblem[id] && !card20;
+    uint8_t want = (id >= 0 && id < kMaxId && !card20) ? g_emblem[id] : 0;
     if (g_emblem_debug)
-        dsf_log("hud: emblem: fill %d card %d model %d -> %s", g_fill, index + 1, id, want ? "emblem" : "SF");
+        dsf_log("hud: emblem: fill %d card %d model %d -> slot %u", g_fill, index + 1, id, (unsigned)want);
     Card& card = g_cards[index];
     if (!want && !card.discs && g_emblem_logs >= 8) return;   // nothing swapped on this card yet
     char name[32];
@@ -686,14 +757,15 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
     g_step = 4;
     void* spare = want ? spare_entry(menu, next[0].orig) : nullptr;
     card.discs = 0;
+    card.emblem = spare ? want : 0;
     g_step = 5;
     for (int k = 0; k < n; k++) {
         uint8_t* obj = next[k].obj;
         void* current = *(void**)(obj + 0x104);
         if (g_emblem_logs < 8) {
             g_emblem_logs++;
-            dsf_log("hud: emblem: card %d model %d GarageEmblem %d: %s %p (%d of %d pages)", index + 1, id, (int)want,
-                    name, obj, k + 1, n);
+            dsf_log("hud: emblem: card %d model %d GarageEmblem %u: %s %p (%d of %d pages)", index + 1, id,
+                    (unsigned)want, name, obj, k + 1, n);
             log_resource("card resource", current);
         }
         if (!next[k].orig) continue;
@@ -706,9 +778,140 @@ static void card_emblem_body(uint8_t* screen, int id, int index, int cars)
         g_step = 7;
         if (g_emblem_logs < 40) {
             g_emblem_logs++;
-            dsf_log("hud: emblem: card %d (%p) model %d -> %s", index + 1, obj, id, spare ? "emblem" : "vanilla");
+            dsf_log("hud: emblem: card %d (%p) model %d -> %s (slot %u)", index + 1, obj, id,
+                    spare ? "emblem" : "vanilla", (unsigned)(spare ? want : 0));
         }
     }
+}
+
+static uint8_t card_emblem_for_obj(const uint8_t* obj)
+{
+    if (!obj) return 0;
+    for (int i = 0; i < kCards; i++) {
+        if (!g_cards[i].emblem) continue;
+        for (int k = 0; k < g_cards[i].discs; k++)
+            if (g_cards[i].disc[k].obj == obj) return g_cards[i].emblem;
+    }
+    return 0;
+}
+
+// Wraps `mov edx,[eax+0xB8]; call edx` in CObjectSprite3D::Draw (0x00B41BC4).
+// CObjectSprite3D::Draw sets res+4 = obj via 0x00ABC910 right before calling vfunc +0xB8.
+// For cards wearing emblem slot >= 2, temporarily swap the slot's UV rect into res+0x30
+// for the duration of the draw call and restore slot 1 (g_emblem_uv) immediately on return
+// so owns_spare() and single-emblem cards stay invariant.
+static void __fastcall sprite3d_draw(uint8_t* res, void*, void* mat, float w, float h, void* color)
+{
+    Sprite3DDrawFn orig = (Sprite3DDrawFn)(*(void***)res)[0xB8 / 4];
+    if (g_card_emblem && g_spare_res && res == g_spare_res) {
+        uint8_t emb = card_emblem_for_obj(*(const uint8_t* const*)(res + 4));
+        if (emb >= 2 && emb <= kMaxEmblems) {
+            memcpy(res + 0x30, g_slot_uv[emb - 1], kUvBytes);
+            orig(res, nullptr, mat, w, h, color);
+            memcpy(res + 0x30, g_emblem_uv, kUvBytes);
+            return;
+        }
+    }
+    orig(res, nullptr, mat, w, h, color);
+}
+
+static bool is_popup_logo_obj(const uint8_t* obj)
+{
+    if (!obj) return false;
+    for (int i = 0; i < g_popup_logos; i++)
+        if (g_popup_logo[i] == obj) return true;
+    return false;
+}
+
+// Wraps `mov edx,[eax+0xF4]; call edx` in CObjectMesh2D::Draw (0x00B35840).
+// When drawing afterBuyPopUp's "garage_logo" mesh for a ported car (issue #920),
+// draw the car's emblem slot from g_spare_res via MmDk::CResSprite::vfunc_B4 in
+// garage_logo's exact 2D transform and bounds instead of the vanilla SF 3D mesh.
+static void __fastcall mesh2d_draw(uint8_t* mesh_res, void*, const void* mat, void* ctx, void* color, uint32_t flag)
+{
+    if (g_card_emblem && g_spare_res && g_popup_emblem >= 1 && g_popup_emblem <= kMaxEmblems && g_popup_logos && mat &&
+        is_popup_logo_obj(*(const uint8_t* const*)(mesh_res + 4))) {
+        Matrix2D m = *(const Matrix2D*)mat;
+        m.px += kPopupLogoLeft * m.sx * m.xx + kPopupLogoTop * m.sy * m.yx;
+        m.py += kPopupLogoLeft * m.sx * m.xy + kPopupLogoTop * m.sy * m.yy;
+        memcpy(g_spare_res + 0x30, g_slot_uv[g_popup_emblem - 1], kUvBytes);
+        g_draw2d(g_spare_res, nullptr, &m, kPopupLogoW, kPopupLogoH, ctx, color);
+        memcpy(g_spare_res + 0x30, g_emblem_uv, kUvBytes);
+        return;
+    }
+    Mesh2DDrawFn orig = (Mesh2DDrawFn)(*(void***)mesh_res)[0xF4 / 4];
+    orig(mesh_res, nullptr, mat, ctx, color, flag);
+}
+
+static void popup_emblem_update(uint8_t* screen, uint8_t* menu, bool is_vehicle)
+{
+    g_popup_logo[0] = g_popup_logo[1] = nullptr;
+    g_popup_logos = 0;
+    g_popup_emblem = 0;
+    if (!g_card_emblem || !is_vehicle || !screen || !menu) return;
+    if (!g_spare_res || !owns_spare(menu)) return;
+    void* controller = *(void**)(screen + 4);
+    if (!controller) return;
+    uint8_t* veh = (uint8_t*)((FindScreenFn)kFindScreen)(controller, nullptr, "CategorySelect_Vehicles");
+    if (!veh || !patch_readable(veh + 0x26C, 4)) return;
+    int* idx_ptr = *(int**)(veh + 0x26C);
+    if (!idx_ptr || !patch_readable(idx_ptr, 4)) return;
+    int card = *idx_ptr;
+    uint8_t emb = (card >= 0 && card < kCards) ? g_cards[card].emblem : 0;
+    if (!emb) {
+        if (g_emblem_debug) dsf_log("hud: emblem: popup card %d -> vanilla SF", card + 1);
+        return;
+    }
+    static const char* const kPopupPages[2] = {"afterBuyPopUp", "afterBuyPopUp_noSelection"};
+    for (int i = 0; i < 2; i++) {
+        void* page = ((FindPageFn)kFindPage)(menu, nullptr, kPopupPages[i]);
+        if (!page) continue;
+        uint8_t* obj = (uint8_t*)((FindObjectFn)kFindObject)(page, nullptr, "garage_logo", -1);
+        if (!obj) obj = (uint8_t*)((FindObjectFn)kFindObject)(page, nullptr, "Msh.garage_logo", -1);
+        if (obj && vtable_of(obj) == kVtMesh2D && !is_popup_logo_obj(obj)) g_popup_logo[g_popup_logos++] = obj;
+    }
+    if (!g_popup_logos) {
+        if (g_emblem_debug || g_emblem_logs < 40) {
+            g_emblem_logs++;
+            dsf_log("hud: emblem: popup garage_logo not found on afterBuyPopUp; staying vanilla");
+        }
+        return;
+    }
+    g_popup_emblem = emb;
+    if (g_emblem_debug || g_emblem_logs < 40) {
+        g_emblem_logs++;
+        dsf_log("hud: emblem: popup card %d -> slot %u (%d logo obj, first %p)", card + 1, (unsigned)emb, g_popup_logos,
+                g_popup_logo[0]);
+    }
+}
+
+static void* popup_menu_hook(uint8_t* screen, bool is_vehicle)
+{
+    uint8_t* menu = (uint8_t*)((GetMenuFn)kGetMenu)(screen, nullptr);
+    __try {
+        popup_emblem_update(screen, menu, is_vehicle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_popup_logos = 0;
+        g_popup_emblem = 0;
+        dsf_log("hud: emblem: fault updating popup emblem; popup stays vanilla");
+    }
+    return menu;
+}
+
+static void* __fastcall popup_menu_buy(uint8_t* screen, void*)
+{
+    int cat = screen && patch_readable(screen + 0x28, 4) ? *(int*)(screen + 0x28) : 0;
+    return popup_menu_hook(screen, cat == 2 || cat == 3);
+}
+
+static void* __fastcall popup_menu_owned(uint8_t* screen, void*)
+{
+    return popup_menu_hook(screen, *(int*)kPopupCategory == 2);
+}
+
+static void* __fastcall popup_menu_garage(uint8_t* screen, void*)
+{
+    return popup_menu_hook(screen, false);
 }
 
 // A fault in the game calls above must not take the garage down: log it once and stop.
@@ -839,7 +1042,9 @@ static void card_emblem_init()
     // Every picture-slot site first: without them the spare's UVs could leak into another screen.
     const int nslots = (int)(sizeof kSlotSites / sizeof kSlotSites[0]);
     void* targets[nslots] = {(void*)challenge_fill, (void*)challenge_update, (void*)car_fill, (void*)car_update};
-    Hook hooks[nslots + 1] = {};
+    const uint32_t popup_sites[3] = {kPopupBuyMenuSite, kPopupOwnedMenuSite, kPopupGarageMenuSite};
+    void* popup_targets[3] = {(void*)popup_menu_buy, (void*)popup_menu_owned, (void*)popup_menu_garage};
+    Hook hooks[nslots + 6] = {};
     for (int i = 0; i < nslots; i++) {  // the first two are the challenge browser's
         uint32_t va = kSlotSites[i];
         hooks[i].va = va;
@@ -848,19 +1053,37 @@ static void card_emblem_init()
         hooks[i].call = true;
         call_bytes(hooks[i].old, va, kSpriteTexture);
     }
-    hooks[nslots].va = kCardSite;
-    hooks[nslots].target = (void*)card_stub;
-    hooks[nslots].len = sizeof kCardSiteBytes;
+    hooks[nslots].va = kSprite3DDrawSite;
+    hooks[nslots].target = (void*)sprite3d_draw;
+    hooks[nslots].len = sizeof kSprite3DDrawBytes;
     hooks[nslots].call = true;
-    memcpy(hooks[nslots].old, kCardSiteBytes, sizeof kCardSiteBytes);
-    if (!hooks_match("hud: card emblem", hooks, nslots + 1) || !apply_hooks("hud: card emblem", hooks, nslots + 1)) {
+    memcpy(hooks[nslots].old, kSprite3DDrawBytes, sizeof kSprite3DDrawBytes);
+    hooks[nslots + 1].va = kCardSite;
+    hooks[nslots + 1].target = (void*)card_stub;
+    hooks[nslots + 1].len = sizeof kCardSiteBytes;
+    hooks[nslots + 1].call = true;
+    memcpy(hooks[nslots + 1].old, kCardSiteBytes, sizeof kCardSiteBytes);
+    hooks[nslots + 2].va = kMesh2DDrawSite;
+    hooks[nslots + 2].target = (void*)mesh2d_draw;
+    hooks[nslots + 2].len = sizeof kMesh2DDrawBytes;
+    hooks[nslots + 2].call = true;
+    memcpy(hooks[nslots + 2].old, kMesh2DDrawBytes, sizeof kMesh2DDrawBytes);
+    for (int i = 0; i < 3; i++) {
+        hooks[nslots + 3 + i].va = popup_sites[i];
+        hooks[nslots + 3 + i].target = popup_targets[i];
+        hooks[nslots + 3 + i].len = 5;
+        hooks[nslots + 3 + i].call = true;
+        call_bytes(hooks[nslots + 3 + i].old, popup_sites[i], kGetMenu);
+    }
+    if (!hooks_match("hud: card emblem", hooks, nslots + 6) || !apply_hooks("hud: card emblem", hooks, nslots + 6)) {
         dsf_log("hud: garage card emblem stays vanilla");
         return;
     }
     g_card_emblem = true;
-    dsf_log("hud: card emblem hook at %08X, picture-slot checks at %08X %08X %08X %08X "
-            "(GarageEmblem = 1 -> %s with the SF UVs and texture %08X%08X)",
-            kCardSite, kSlotSites[0], kSlotSites[1], kSlotSites[2], kSlotSites[3], kSpareName, kLogoHi, kLogoLo);
+    dsf_log("hud: card emblem hook at %08X, sprite3d draw at %08X, mesh2d draw at %08X, popup sites at %08X %08X %08X, "
+            "picture-slot checks at %08X %08X %08X %08X (GarageEmblem = 1..%d -> %s with atlas texture %08X%08X)",
+            kCardSite, kSprite3DDrawSite, kMesh2DDrawSite, popup_sites[0], popup_sites[1], popup_sites[2], kSlotSites[0],
+            kSlotSites[1], kSlotSites[2], kSlotSites[3], kMaxEmblems, kSpareName, kLogoHi, kLogoLo);
 }
 
 void mod_hud_init()
@@ -902,6 +1125,28 @@ void mod_hud_init()
 static void* __fastcall test_find_spare(void* reg, void*, const char*, int, int)
 {
     return ((void**)reg)[1];
+}
+
+// Captures the UVs observed inside res+0x30 during a synthetic sprite3d_draw call.
+static float g_test_drawn_uv[8];
+static void __fastcall test_capture_draw(void* res, void*, void*, float, float, void*)
+{
+    memcpy(g_test_drawn_uv, (uint8_t*)res + 0x30, kUvBytes);
+}
+
+static int g_test_mesh_calls = 0;
+static void __fastcall test_mesh_orig(void*, void*, const void*, void*, void*, uint32_t) { g_test_mesh_calls++; }
+
+static int g_test_draw2d_calls = 0;
+static Matrix2D g_test_draw2d_mat = {};
+static float g_test_draw2d_w = 0, g_test_draw2d_h = 0;
+static void __fastcall test_capture_draw2d(void* res, void*, const void* mat, float w, float h, void*, void*)
+{
+    g_test_draw2d_calls++;
+    memcpy(g_test_drawn_uv, (uint8_t*)res + 0x30, kUvBytes);
+    g_test_draw2d_mat = *(const Matrix2D*)mat;
+    g_test_draw2d_w = w;
+    g_test_draw2d_h = h;
 }
 
 // Exercise the actual patched calls with only the screen register valid.
@@ -947,11 +1192,11 @@ int mod_hud_cards_selftest()
         memset(g_emblem_uv, 2, kUvBytes);
         memcpy(res + 0x30, g_emblem_uv, kUvBytes);
         // A short list won't refill card 19. Its page has gone.
-        g_cards[18] = {{{gone, gone}}, 1};
+        g_cards[18] = {{{gone, gone}}, 1, 1};
     };
     auto cleared = [&]() {
         return g_card_emblem && !g_card_menu && !g_spare && !g_spare_res && g_spare_fill == -1 &&
-               !g_cards[18].discs;
+               !g_cards[18].discs && !g_cards[18].emblem;
     };
     for (int first = 0; first < 3; first++) {
         for (int reuse = 0; reuse < 2; reuse++) {
@@ -987,6 +1232,92 @@ int mod_hud_cards_selftest()
                           va == 0x0070D72A || va == 0x00711537 ? screen : nullptr,
                           va == 0x0070D3BF ? screen : nullptr, va == 0x00711354 ? screen : nullptr);
         fails += !cleared() || memcmp(res + 0x30, g_spare_uv, kUvBytes) != 0;
+    }
+    // Multi-emblem side-by-side draw: GarageEmblem = 0 (SF), 1 (FM4 slot 0), 2 (FH1 slot 1)
+    // in the same maker row simultaneously; res+0x30 restores to g_emblem_uv after each draw.
+    {
+        void* sprite_vt[0xC0 / 4] = {};
+        sprite_vt[0xB8 / 4] = (void*)test_capture_draw;
+        uint8_t sres[0x30 + kUvBytes] = {}, sf_res[0x30 + kUvBytes] = {};
+        uint8_t obj0[0x10] = {}, obj1[0x10] = {}, obj2[0x10] = {};
+        *(void**)sres = sprite_vt;
+        *(void**)sf_res = sprite_vt;
+        const float sf_uv[8] = {0.47265625f, 0.0078125f, 0.673828125f, 0.0078125f,
+                                0.47265625f, 0.29296875f, 0.673828125f, 0.29296875f};
+        memcpy(g_emblem_uv, sf_uv, kUvBytes);
+        build_slot_uvs();
+        memcpy(sres + 0x30, g_emblem_uv, kUvBytes);
+        memcpy(sf_res + 0x30, sf_uv, kUvBytes);
+        forget_cards();
+        g_spare_res = sres;
+        g_cards[0] = {{{}}, 0, 0};              // card 1: vanilla SF (not swapped)
+        g_cards[1] = {{{obj1, entry}}, 1, 1};   // card 2: slot 1 (FM4)
+        g_cards[2] = {{{obj2, entry}}, 1, 2};   // card 3: slot 2 (FH1)
+
+        // Card 1 (vanilla SF resource): untouched SF UVs.
+        *(void**)(sf_res + 4) = obj0;
+        memset(g_test_drawn_uv, 0, sizeof g_test_drawn_uv);
+        sprite3d_draw(sf_res, nullptr, nullptr, 1.0f, 1.0f, nullptr);
+        fails += memcmp(g_test_drawn_uv, sf_uv, kUvBytes) != 0;
+
+        // Card 2 (emblem slot 1): draws exact SF UVs from g_spare_res.
+        *(void**)(sres + 4) = obj1;
+        memset(g_test_drawn_uv, 0, sizeof g_test_drawn_uv);
+        sprite3d_draw(sres, nullptr, nullptr, 1.0f, 1.0f, nullptr);
+        fails += memcmp(g_test_drawn_uv, sf_uv, kUvBytes) != 0;
+        fails += memcmp(sres + 0x30, g_emblem_uv, kUvBytes) != 0;
+
+        // Card 3 (emblem slot 2): draws shifted UVs (+112/512, 0), then restores g_emblem_uv.
+        *(void**)(sres + 4) = obj2;
+        memset(g_test_drawn_uv, 0, sizeof g_test_drawn_uv);
+        sprite3d_draw(sres, nullptr, nullptr, 1.0f, 1.0f, nullptr);
+        const float du1 = 112.0f / 512.0f;
+        for (int v = 0; v < 4; v++) {
+            fails += g_test_drawn_uv[v * 2 + 0] != sf_uv[v * 2 + 0] + du1;
+            fails += g_test_drawn_uv[v * 2 + 1] != sf_uv[v * 2 + 1];
+        }
+        fails += memcmp(sres + 0x30, g_emblem_uv, kUvBytes) != 0;
+
+        // Confirmation screen popup logo (#920): mesh2d_draw replaces garage_logo with
+        // the selected car's emblem slot (1 or 2), leaves other meshes and vanilla cars alone.
+        void* mesh_vt[0x100 / 4] = {};
+        mesh_vt[0xF4 / 4] = (void*)test_mesh_orig;
+        uint8_t mres[0x20] = {}, logo_obj[0x10] = {}, other_mesh[0x10] = {};
+        *(void**)mres = mesh_vt;
+        Matrix2D mat = {0, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f, 0.5f, 800.0f, 350.0f};
+        Sprite2DDrawFn saved_draw2d = g_draw2d;
+        g_draw2d = test_capture_draw2d;
+        g_popup_logo[0] = logo_obj;
+        g_popup_logos = 1;
+
+        // Slot 2 (FM4/FH1 second emblem): draws 2D quad with shifted UVs and shifted origin, skips vanilla mesh.
+        g_popup_emblem = 2;
+        g_test_mesh_calls = g_test_draw2d_calls = 0;
+        memset(g_test_drawn_uv, 0, sizeof g_test_drawn_uv);
+        *(void**)(mres + 4) = logo_obj;
+        mesh2d_draw(mres, nullptr, &mat, nullptr, nullptr, 0);
+        fails += g_test_mesh_calls != 0 || g_test_draw2d_calls != 1;
+        fails += g_test_draw2d_w != kPopupLogoW || g_test_draw2d_h != kPopupLogoH;
+        fails += g_test_draw2d_mat.px != 800.0f + kPopupLogoLeft * 0.5f;
+        fails += g_test_draw2d_mat.py != 350.0f + kPopupLogoTop * 0.5f;
+        for (int v = 0; v < 4; v++) {
+            fails += g_test_drawn_uv[v * 2 + 0] != sf_uv[v * 2 + 0] + du1;
+            fails += g_test_drawn_uv[v * 2 + 1] != sf_uv[v * 2 + 1];
+        }
+        fails += memcmp(sres + 0x30, g_emblem_uv, kUvBytes) != 0;
+
+        // Unrelated mesh object: calls original vanilla mesh draw even while popup emblem is active.
+        *(void**)(mres + 4) = other_mesh;
+        mesh2d_draw(mres, nullptr, &mat, nullptr, nullptr, 0);
+        fails += g_test_mesh_calls != 1 || g_test_draw2d_calls != 1;
+
+        // Vanilla car / ability / challenge (g_popup_emblem == 0): garage_logo calls vanilla mesh draw.
+        g_popup_emblem = 0;
+        *(void**)(mres + 4) = logo_obj;
+        mesh2d_draw(mres, nullptr, &mat, nullptr, nullptr, 0);
+        fails += g_test_mesh_calls != 2 || g_test_draw2d_calls != 1;
+
+        g_draw2d = saved_draw2d;
     }
     forget_cards();
     g_fill = fill;
