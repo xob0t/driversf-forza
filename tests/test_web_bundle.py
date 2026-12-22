@@ -3825,7 +3825,13 @@ function makeDir(name) {{
         }},
       }};
     }},
-    async removeEntry(child) {{
+    async removeEntry(child, opts = {{}}) {{
+      const d = dirs.get(child);
+      if (d && !opts.recursive && (d._dirs.size > 0 || d._files.size > 0)) {{
+        const err = new Error("InvalidModificationError: directory not empty: " + child);
+        err.name = "InvalidModificationError";
+        throw err;
+      }}
       dirs.delete(child);
       files.delete(child);
     }},
@@ -3916,8 +3922,10 @@ await assert.rejects(
   /Missing staged directory/,
 );
 
-// 4. Failed partial writeStagedCarFiles cleans up its staging directory immediately.
+// 4. Failed partial writeStagedCarFiles waits for in-flight sibling writes to close before
+// discarding, and non-recursive parent removal never deletes another build's staging dir.
 const failRoot = makeDir("FailRoot");
+const busyFiles = new Set();
 const origGetDir = failRoot.getDirectoryHandle.bind(failRoot);
 failRoot.getDirectoryHandle = async (child, opts) => {{
   const d = await origGetDir(child, opts);
@@ -3929,16 +3937,39 @@ failRoot.getDirectoryHandle = async (child, opts) => {{
         const origId = s.getDirectoryHandle.bind(s);
         s.getDirectoryHandle = async (c3, o3) => {{
           const idDir = await origId(c3, o3);
-          const origKey = idDir.getDirectoryHandle.bind(idDir);
-          idDir.getDirectoryHandle = async (c4, o4) => {{
-            const kDir = await origKey(c4, o4);
-            const origFile = kDir.getFileHandle.bind(kDir);
-            kDir.getFileHandle = async (fname, fo) => {{
-              if (fname === "car.json") throw new Error("disk full on car.json");
-              return origFile(fname, fo);
+          if (c3 === "build-partial") {{
+            const origKey = idDir.getDirectoryHandle.bind(idDir);
+            idDir.getDirectoryHandle = async (c4, o4) => {{
+              const kDir = await origKey(c4, o4);
+              const origFile = kDir.getFileHandle.bind(kDir);
+              kDir.getFileHandle = async (fname, fo) => {{
+                if (fname === "car.json") throw new Error("disk full on car.json");
+                const fh = await origFile(fname, fo);
+                const origCW = fh.createWritable.bind(fh);
+                fh.createWritable = async () => {{
+                  const w = await origCW();
+                  busyFiles.add(fname);
+                  return {{
+                    async write(data) {{
+                      await new Promise((r) => setTimeout(r, 15));
+                      await w.write(data);
+                    }},
+                    async close() {{
+                      await w.close();
+                      busyFiles.delete(fname);
+                    }},
+                  }};
+                }};
+                return fh;
+              }};
+              return kDir;
             }};
-            return kDir;
-          }};
+            const origRem = idDir.removeEntry.bind(idDir);
+            idDir.removeEntry = async (name, ro) => {{
+              if (busyFiles.size > 0) throw new Error("NoModificationAllowedError: file busy");
+              return origRem(name, ro);
+            }};
+          }}
           return idDir;
         }};
       }}
@@ -3948,6 +3979,11 @@ failRoot.getDirectoryHandle = async (child, opts) => {{
   return d;
 }};
 const failSrc = new DirectoryGameSource(failRoot, "readwrite");
+// Seed an unrelated concurrent build B in the same .staging parent.
+await failSrc.writeStagedCarFiles("forza.fh1.CarB", new Map([
+  ["car.sp", enc("keep-B")],
+  ["car.json", enc("keep-mB")],
+]), "build-concurrent-B");
 await assert.rejects(
   () => failSrc.writeStagedCarFiles("forza.fh1.CarA", new Map([
     ["car.sp", enc("partial-sp")],
@@ -3955,8 +3991,11 @@ await assert.rejects(
   ]), "build-partial"),
   /disk full/,
 );
+assert.equal(busyFiles.size, 0, "sibling write must finish and close before cleanup");
 assert.equal(await failSrc.exists("dsfcars/.staging/build-partial/forza.fh1.CarA/car.sp"), false);
-assert.equal(await failSrc.exists("dsfcars/.staging"), false);
+assert.equal(await failSrc.exists("dsfcars/.staging/build-partial"), false);
+// Concurrent build B's staged files MUST survive non-recursive parent cleanup untouched!
+assert.equal(await failSrc.exists("dsfcars/.staging/build-concurrent-B/forza.fh1.CarB/car.sp"), true);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

@@ -1808,7 +1808,8 @@ def pack(
     need_hashes = bool(reuse_candidates or record_index)
     emblem_shas = {gname: sha256(emb) for gname, emb in emblems_by_game.items()} if need_hashes else {}
 
-    with _pack_pool_ctx(len(chosen), jobs) as pool:
+    n_unique_media = len(dict.fromkeys(media))
+    with _pack_pool_ctx(n_unique_media, jobs) as pool:
         tasks = _prepare_pack_tasks(gui, chosen, texts, img_index, isos, image_cache=image_cache, pool=pool)
         unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
         use_pkg_pool = pool is not None and len(unique_tasks) > 1
@@ -1834,7 +1835,7 @@ def pack(
                 reuse_candidate=reuse_candidates.get(k),
                 record_index=record_index,
                 compression=compression,
-                parallel_compression=(not use_pkg_pool) and (jobs is None or jobs > 1),
+                parallel_compression=(pool is None) and (jobs is None or jobs > 1),
                 compression_workers=jobs,
             )
 

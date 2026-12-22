@@ -659,6 +659,37 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
             )
         self.assertEqual(seen_single, [(True, 2)])
 
+        # 5. Duplicate media names in one pack call must NEVER deadlock by leasing an outer pool
+        # and then requesting a nested compression lease.
+        leased_dup: list[int] = []
+        seen_dup: list[tuple[bool, int | None]] = []
+
+        def spy_leased_dup(label, cap):
+            leased_dup.append(cap)
+            return real_leased(label, cap)
+
+        def spy_compress_dup(data, mode="deflate", **kw):
+            seen_dup.append((kw.get("parallel", True), kw.get("max_workers")))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=2),
+            mock.patch.object(dsfcar, "_leased_thread_pool", side_effect=spy_leased_dup),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_dup),
+        ):
+            out_dup = dsfcar.pack(
+                self.build,
+                ["TEST_Car_10", "TEST_Car_10"],
+                self.tmp / "dup_media",
+                compression="deflate",
+                jobs=2,
+                log=lambda *_: None,
+            )
+        self.assertEqual(len(out_dup), 2)
+        self.assertEqual(leased_dup, [])  # 1 unique car -> no outer pool lease
+        self.assertEqual(seen_dup, [(True, 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

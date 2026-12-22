@@ -524,11 +524,23 @@ export class DirectoryGameSource {
     await this.removePath(`dsfcars/cars/${key}`);
   }
 
+  async _removeEmptyDir(parentRelPath, dirName) {
+    if (!this.writable) return;
+    const parent = parentRelPath
+      ? await resolveHandle(this.rootHandle, parentRelPath, "directory")
+      : this.rootHandle;
+    if (!parent) return;
+    const child = await findChildCaseInsensitive(parent, dirName, "directory");
+    if (!child) return;
+    // Non-recursive removeEntry fails atomically if a concurrent build creates an entry inside.
+    await parent.removeEntry(child.name, { recursive: false }).catch(() => {});
+  }
+
   /**
    * Stage car files under `dsfcars/.staging/<stageId>/<key>/<name>` so existing live installs
    * under `dsfcars/cars/<key>/` are never overwritten before manager validation & clash checks pass,
    * and concurrent builds cannot overwrite each other's staged files.
-   * Partial writes are cleaned up automatically before rethrowing.
+   * Waits for every member write to settle and close before cleaning up partial files on error.
    */
   async writeStagedCarFiles(key, entries, stageId = "default") {
     if (!this.writable) {
@@ -541,7 +553,7 @@ export class DirectoryGameSource {
     const list = entries instanceof Map ? Array.from(entries.entries()) : Array.from(entries || []);
     try {
       const stageDir = await ensureDir(this.rootHandle, ["dsfcars", ".staging", sid, String(key)]);
-      await Promise.all(
+      const settled = await Promise.allSettled(
         list.map(async ([fileName, data]) => {
           const handle = await stageDir.getFileHandle(fileName, { create: true });
           const writable = await handle.createWritable();
@@ -552,6 +564,8 @@ export class DirectoryGameSource {
           }
         }),
       );
+      const rejected = settled.find((r) => r.status === "rejected");
+      if (rejected) throw rejected.reason;
     } catch (err) {
       await this.discardStagedCarFiles([key], sid).catch(() => {});
       throw err;
@@ -561,7 +575,8 @@ export class DirectoryGameSource {
   /**
    * Verify and commit previously staged car directories (`dsfcars/.staging/<stageId>/<key>/`)
    * into live `dsfcars/cars/<key>/` after manager validation succeeds, then remove staging dirs.
-   * Rejects missing staged directories/files or SHA-256 mismatches BEFORE touching live installs.
+   * Rejects missing staged directories/files or SHA-256 mismatches BEFORE touching live installs,
+   * retaining only lightweight `File` snapshots during preflight so batch RAM stays O(1).
    */
   async commitStagedCarFiles(keys, options = {}) {
     if (!this.writable) {
@@ -574,30 +589,29 @@ export class DirectoryGameSource {
         : null;
     const keyList = Array.from(keys || []);
 
-    const stagedEntriesByKey = [];
+    const stagedFilesByKey = [];
     for (const key of keyList) {
       const stageDir = await resolveHandle(this.rootHandle, `dsfcars/.staging/${sid}/${key}`, "directory");
       if (!stageDir) {
         throw new Error(`Missing staged directory for ${key}`);
       }
-      const entries = [];
-      let carSpBytes = null;
+      const fileEntries = [];
+      let carSpFile = null;
       let hasManifest = false;
       for await (const [name, handle] of stageDir.entries()) {
         if (handle.kind !== "file") continue;
         const f = await handle.getFile();
-        const bytes = new Uint8Array(await f.arrayBuffer());
-        entries.push([name, bytes]);
+        fileEntries.push([name, f]);
         const low = name.toLowerCase();
-        if (low === "car.sp") carSpBytes = bytes;
+        if (low === "car.sp") carSpFile = f;
         else if (low === "car.json") hasManifest = true;
       }
-      if (!hasManifest || !carSpBytes) {
+      if (!hasManifest || !carSpFile) {
         throw new Error(`Incomplete staged files for ${key}`);
       }
       const expectedSha = expectedMap?.get(key);
       if (expectedSha) {
-        const digestBuf = await crypto.subtle.digest("SHA-256", carSpBytes);
+        const digestBuf = await crypto.subtle.digest("SHA-256", await carSpFile.arrayBuffer());
         const actualSha = Array.from(new Uint8Array(digestBuf))
           .map((b) => b.toString(16).padStart(2, "0"))
           .join("");
@@ -605,23 +619,23 @@ export class DirectoryGameSource {
           throw new Error(`Staged car.sp changed before commit for ${key}`);
         }
       }
-      stagedEntriesByKey.push([key, entries]);
+      stagedFilesByKey.push([key, fileEntries]);
     }
 
     const stamps = new Map();
-    for (const [key, entries] of stagedEntriesByKey) {
+    for (const [key, fileEntries] of stagedFilesByKey) {
+      const entries = await Promise.all(
+        fileEntries.map(async ([name, f]) => [
+          name,
+          typeof Blob !== "undefined" && f instanceof Blob ? f : new Uint8Array(await f.arrayBuffer()),
+        ]),
+      );
       const { pictureStamp } = await this.writeCarFiles(key, entries);
       if (pictureStamp) stamps.set(key, pictureStamp);
       await this.removePath(`dsfcars/.staging/${sid}/${key}`);
     }
-    const remStage = await this.listDir(`dsfcars/.staging/${sid}`).catch(() => []);
-    if (remStage.length === 0) {
-      await this.removePath(`dsfcars/.staging/${sid}`).catch(() => {});
-    }
-    const remaining = await this.listDir("dsfcars/.staging").catch(() => []);
-    if (remaining.length === 0) {
-      await this.removePath("dsfcars/.staging").catch(() => {});
-    }
+    await this._removeEmptyDir("dsfcars/.staging", sid);
+    await this._removeEmptyDir("dsfcars", ".staging");
     return stamps;
   }
 
@@ -634,14 +648,8 @@ export class DirectoryGameSource {
     for (const key of keys || []) {
       await this.removePath(`dsfcars/.staging/${sid}/${key}`).catch(() => {});
     }
-    const remStage = await this.listDir(`dsfcars/.staging/${sid}`).catch(() => []);
-    if (remStage.length === 0) {
-      await this.removePath(`dsfcars/.staging/${sid}`).catch(() => {});
-    }
-    const remaining = await this.listDir("dsfcars/.staging").catch(() => []);
-    if (remaining.length === 0) {
-      await this.removePath("dsfcars/.staging").catch(() => {});
-    }
+    await this._removeEmptyDir("dsfcars/.staging", sid);
+    await this._removeEmptyDir("dsfcars", ".staging");
   }
 
   /**
