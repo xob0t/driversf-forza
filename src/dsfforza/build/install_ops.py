@@ -700,6 +700,7 @@ def _compact_tool(game: Path) -> Path:
     volume = ctypes.create_unicode_buffer(32768)
     if not (
         tool.is_file()
+        and (tool.parent / "WofUtil.dll").is_file()
         and kernel.GetVolumePathNameW(str(game), volume, len(volume))
         and kernel.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(flags), None, 0)
         and flags.value & 0x10  # Win32 FILE_FILE_COMPRESSION
@@ -711,10 +712,16 @@ def _compact_tool(game: Path) -> Path:
 def _compress_car(tool: Path, path: Path) -> None:
     import subprocess
 
-    # Only compress the new package payload, never a directory or a user's
-    # existing files. Standard NTFS compression keeps normal Win32 file I/O.
-    proc = subprocess.run([str(tool), "/C", "/Q", str(path)], capture_output=True, check=False)
-    if proc.returncode or not path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
+    # XPRESS8K uses Windows Overlay Filter compression for read-mostly
+    # files. Limit it to the new immutable archive. Normal NTFS compression
+    # exhausted the test volume during readback (research/fh4-import.md).
+    proc = subprocess.run([str(tool), "/C", "/EXE:XPRESS8K", "/Q", str(path)], capture_output=True, check=False)
+    external = ctypes.c_int()
+    if (
+        proc.returncode
+        or ctypes.windll.WofUtil.WofIsExternalFile(str(path), ctypes.byref(external), None, None, None)
+        or not external.value
+    ):
         raise InstallError(f"Could not compress staged car {path}")
 
 
@@ -1734,7 +1741,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Explicit JSON key-to-ID map replacing all reservations with --force. Save flags follow IDs.",
     )
-    p_inst.add_argument("--compress-cars", action="store_true", help="Apply NTFS compression to each staged car.sp")
+    p_inst.add_argument(
+        "--compress-cars", action="store_true", help="Apply Windows XPRESS8K compression to each staged car.sp"
+    )
     p_inst.add_argument("--force", action="store_true")
     p_inst.add_argument("--dry-run", action="store_true")
 
@@ -1786,7 +1795,7 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     # PowerShell redirects output through the local code page. A display name
-    # such as CITRO?N must not abort a package transaction during logging.
+    # such as CITROËN must not abort a package transaction during logging.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())

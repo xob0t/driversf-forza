@@ -190,8 +190,8 @@ The installer reads a replacement map only with an explicit option and
   converter. The RGBA atlas is scoped by context and source folder. Every
   writable cache gets a fresh copy. Resolved paths identify the source.
   Scaled variants apply the shared linear-light RGB transform with alpha
-  intact. Keep each source texture in its own slot, reject a second gauge
-  diffuse and limit bilinear samples to the image's texel centres.
+  intact. Plan one cell per active source texture, including separate gauge
+  images, and limit bilinear samples to each image's texel centres.
 * The rivet_003 opacity mask is a disc. The 2016 MX-5 doorSill label has
   corners at exactly 0 and 1. Fractional coordinates per vertex would collapse
   those eight triangles onto one texel. On the 1997 RX-7 gaugePod label two
@@ -277,7 +277,7 @@ lint plan is out/split-plan.json. Clean builds of the Chiron, BMW i8 and
 Acura NSX in out/draw-controls have matching draw ranges and index bytes.
 The six pilot cars already fit. The largest of their draws has 55181
 triangles. The five FH1/FM4 controls from the earlier comparison also
-drew identically in out/rc/fleet.
+drew identically in out/rc/fleet and out/rc/fleet-final.
 
 ### Dashboard geometry and references (confirmed-static)
 
@@ -347,15 +347,27 @@ Restoring out/restore-722/build with its original ID file in an isolated
 game directory reproduced all 722 active keys and 727 reservations.
 
 PowerShell redirected installer output through a code page that could
-not encode CITRO?N. Escape unrepresentable characters only on the CLI
+not encode CITROГ‹N. Escape unrepresentable characters only on the CLI
 output stream. The name stored in the package and HUD remains intact.
 The 847-car test generated 847 pictures, 865 glyphs and three emblems.
 The register.lua harness with the installed Lua tables reported all 847
 selectable, 24 in ADDED CARS and all 759 FH4 entries on emblem 1.
 
 On Windows the optional -CompressCars switch to tools/install.ps1 checks
-volume file compression support before uninstalling, then runs compact.exe
-on each new staged car.sp. The manager reads ordinary files and verifies
-the same bytes. The isolated test used 5.56 GB for 13.13 GB of files
-under dsfcars/cars. Allow extra time for compression and disk I/O.
-Default installs leave compression alone.
+for compact.exe, WofUtil.dll and volume file compression support before
+uninstalling. It runs compact.exe /C /EXE:XPRESS8K on each newly staged
+car.sp and checks WofIsExternalFile. Default installs leave compression
+alone. Compression adds staging time and decompression work during reads.
+
+Classic NTFS compression passed the isolated test, but on the game volume
+free space fell to 20 KB during verification and readback failed with
+errno 28. The cause of that allocation is unknown. After uninstalling
+that attempt, the XPRESS8K install used 4,425,652,932 bytes for
+13,126,105,551 logical bytes under dsfcars/cars, measured with
+GetCompressedFileSizeW. The volume had 9,038,106,624 bytes free before
+and after reading all 847 packages. The live files matched every staged
+archive, picture, emblem, badge, plate and car.json. The original save
+files, plugin and configuration matched the backup. The installed Lua
+tables passed the registration test and car_manager verify returned ok.
+This checks the data offline.
+The host game was not launched.
