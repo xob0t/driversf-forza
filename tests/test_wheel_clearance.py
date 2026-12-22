@@ -67,6 +67,41 @@ def test_gap_is_the_distance_to_the_arch():
     assert min(wc.gap(pts, wheel, steer_deg=a) for a in (-42, 42)) > 0
 
 
+def test_rear_track_uses_the_model_scaled_by_rear_fit():
+    wheels = [
+        wc.Wheel("FL", np.array([0.8, 0.0, 1.3]), True, 0.3, 0.2, np.zeros(3)),
+        wc.Wheel("RL", np.array([0.7, 0.0, -1.3]), False, 0.35, 0.3, np.zeros(3)),
+        wc.Wheel("RR", np.array([-0.7, 0.0, -1.3]), False, 0.35, 0.3, np.zeros(3)),
+    ]
+    car = wc.Car(1, np.zeros((0, 3, 3)), wheels, A4, split=True)
+    up = wc.rest_offsets(A4, 1.3, -1.3)
+    placement = {
+        "host_hub_y": 0.0,
+        "tyre_radius": 0.3,
+        "tyre_width": 0.2,
+        "track": 1.6,
+        "tyres": {"front": [0.6, 0.2], "rear": [0.7, 0.3]},
+    }
+    # The same 1.7 m rear outer span for a separate rear model, a shared model
+    # scaled to each axle, and a legacy manifest with unscaled front wheels.
+    for rear in (
+        {"rear_half_track": 0.7, "rear_model": {"width": 0.4, "radius": 0.35}, "rear_fit": [0.75, 1.0]},
+        {"rear_half_track": 0.7, "rear_fit": [1.5, 0.35 / 0.3]},
+        {"rear_half_track": 0.75},
+    ):
+        entry = {"placement": {**placement, **rear}}
+        fixed = wc.as_fixed(car, entry)
+        for i, x in enumerate((0.8, 0.7, -0.7)):
+            wheel = wheels[i]
+            axle = "front" if wheel.front else "rear"
+            hub, radius, width = wc.forza_wheel(wheel, entry, wheels[0].width)
+            np.testing.assert_allclose(hub, [x, wheel.radius - 0.3, wheel.hub[2]])
+            np.testing.assert_allclose([radius, width], [wheel.radius, wheel.width])
+            drawn = fixed.wheels[i]
+            np.testing.assert_allclose(drawn.hub + [0.0, up[axle], 0.0], hub)
+            np.testing.assert_allclose([drawn.radius, drawn.width], [radius, width])
+
+
 def test_forza_lock_replaces_p298():
     car = wc.Car(1, np.zeros((0, 3, 3)), [], {298: 40.0})
     assert wc._with_forza_lock(car, 30.0).p(298) == 30.0

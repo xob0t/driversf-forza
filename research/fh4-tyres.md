@@ -355,9 +355,10 @@ comparison.
 ## Staggered stock sizes on a shared tyre basis (confirmed static)
 
 The tyre ZIP supplies geometry for morphing, not a completed front
-wheel to scale for the back. The pinned reader in
-`scripts/carbin_importer.py` selects the axle's width, aspect and rim
-at lines 2096-2107 and uses the axle's own wheel morph at 2143-2154.
+wheel to scale for the back. In the pinned reader
+`scripts/carbin_importer.py`, lines 2097–2107 morph the rim using the
+axle's width and rim diameter. Lines 2144–2154 morph the tyre using
+the axle's width, aspect and rim diameters.
 For example, FOR_RoadsterBJ_32 specifies 205/50 R15 and 275/60 R15.
 The two nominal tyre radii are 293 and 355.5 mm. Scaling the whole
 assembly by their ratio would increase the rim diameter too, although
@@ -395,3 +396,19 @@ equal sizes and keeps its previous overlap. See `intersections.json`.
 This does not establish ride height under load. The 27 equal-size
 cases with distinct rim paths and the common blur texture are
 separate questions. No new height or centre offset is applied.
+
+### Checking the rear track in the clearance survey
+
+In `forza2dsf/conversion.py`, the rear half-track is half the outer
+span less half the fitted rear width. To recover the span from a
+placement report, add `rear_model.width * rear_fit[0]` to twice
+`rear_half_track`. A shared model uses `tyre_width` instead. Reports
+from before the axle fit have unit scale.
+
+Compare both `wheel_clearance.as_fixed` and `forza_wheel` with the
+two rear X coordinates in each full entry's UPVH wheel table. On the
+five staggered builds in `out/next-wheel/{after,extra-after}`, using
+the front width with the rear fit misplaced the predicted hubs by
+4.963–99.095 mm. The largest error was on TG_TrackTor_18. With the
+rear width, all ten predictions from each diagnostic agree within
+0.015 mm. The reports round the fit and half-track to four decimals.
