@@ -1,4 +1,4 @@
-﻿# FH4 driving views
+# FH4 driving views
 
 ## Source masks (confirmed static)
 
@@ -89,3 +89,25 @@ assembly in `final` includes both mounts, window frames, wipers and
 the actual inward-facing glass together. The driver view retains
 55,801 of 101,232 triangles after culling. Its kind 1 MDXN is
 0x440800. The blank digital display is a separate issue (#935).
+
+
+## Verification
+
+In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
+quarter window's divider. In `vm2-20261222-234153` observe-09 the
+divider, mirror attachment and door surround are present. The camera
+also sees the reflection in the central mirror. The second run
+finished without a crash and sampled DriverEye 12 times, reaching
+59.5 mph. The baseline car was parked and the second was driving.
+
+All 13 builds in `out/ipace-check/{final,controls-final,extras-final}`
+keep the finest exterior detail and use no borrowed cockpit shell or
+vertex clustering. They include both BMWs (M3 GTR and 2003 M5),
+the Ariel Atom, Napier Railton, LEGO Chiron, VelociRaptor 6x6,
+I-PACE, F-PACE, RX-7, MX-5, Mercedes Race Truck, Morgan three-wheeler
+and VW ID.R. The seven matched before/after controls change all three
+vehicle entries. The garage view changes on all seven. The other six
+are additional view and budget checks, without before renders.
+The offline cockpit renderer displays damage layers as well as clean
+glass. Check normal driving appearance in game. See #937 for remaining
+work on overlays and damage.

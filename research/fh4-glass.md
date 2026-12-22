@@ -225,6 +225,14 @@ alone establish the presence of a main pane. `int_simplediffuse`
 writes o0 alone. The I-PACE has 46 triangles of this trim on
 `glassfint` alongside the 116 transparent triangles.
 
+The Lotus 2-Eleven also uses `int_gls_ch1glossopacityemissive`
+on the lower windscreen (628 triangles, 0.04196 square metres).
+Its PC program writes transmission to o1.xyz at line 1728.
+Preserve it as glass. The opaque window surround uses pass 0x11.
+The `tircockpit` suffix instead identifies an internal-reflection
+layer covering the pane on two brick cars. Leave that additional
+layer out until the reflection pass is supported.
+
 Additional layers require separate handling. The 140 cockpit-selected
 InteriorWindows `ch1_alphablend` draws include 137 on `glassrint`.
 On the I-PACE the inner 92-triangle draw covers 0.6124 square metres

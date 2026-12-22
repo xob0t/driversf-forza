@@ -277,6 +277,19 @@ New flags, in millimetres (minimum of the four surveyed wheels):
 | HEN_VenomGT_12 | 14.17 | -4.59 |
 | EAE_Speedster_12 | 4.69 | -3.05 |
 
+As a second check, intersect the fitted tyre triangles with the
+body triangles for those seven cars. Use the mesh dimensions,
+the actual axle fits and the converter's ground plane, without steering
+or suspension deflection. The new outboard crossing is on the rear
+of FOR_RoadsterBJ_32, at Platform/body_a_LODS0/Material__35 around
+|X| 820 mm. An inboard crossing was already present. REN_Clio197_07
+already intersected frame geometry. Its rear cylinder gap with the
+fitted mesh worsens from -1.43 to -6.58 mm. The other five have no
+outboard triangle crossings in this check. Changing only Z caused
+no new outboard crossings on these seven. See #936 and the local
+`out/ipace-wheel-evidence/seven-cross.json` and `seven-depth.json`.
+These tests do not imply the other cars are clear in motion.
+
 On 730 complete pairs, also applying both database ride heights and
 the shared lateral offset changes 161 flags to 118 but introduces 37
 new ones. Applying the mean height without the lateral offset changes
