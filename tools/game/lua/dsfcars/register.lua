@@ -14,7 +14,7 @@
 --           (spooling.interestingVehicles), which the engine spools and
 --           spawns into traffic.
 --   garage  Selectable/Tier/Price in vehicleStats, for IDs below 304 (below
---           1000 with dsfcars.asi) while the garage's maker list has room
+--           the plugin's advertised limit with dsfcars.asi) while the garage's maker list has room
 --           (garageGroup); with writeProfile it also marks the car unlocked
 --           and owned in the save.
 --   save    guardProfile keeps the game's own Lua (cheat "unlock all", unlock
@@ -79,12 +79,12 @@ local OPTIONS = {
 	                      -- (what Felony Rework does for cop car 267; uses one of 18 mission spool slots)
 	regionCars = 24,      -- (1) at most about this many added cars per region; more cars are spread
 	                      --     over the 17 regions so vanilla interesting vehicles keep their share
-	garage = true,        -- (2) Selectable = true in vehicleStats (IDs below 304, below 1000 with dsfcars.asi,
+	garage = true,        -- (2) Selectable = true in vehicleStats (IDs below 304, below the plugin limit with dsfcars.asi,
 	                      --     while the maker list has room)
 	writeProfile = false, -- (2) ProfileSettings.SetVehicleUnlocked/Owned for garage cars: WRITES THE SAVE
 	                      --     (unlocked + owned flags, a "new vehicle" notice); back the save up first
 	guardProfile = true,  -- (2) ignore Lua SetVehicleUnlocked/Owned for added IDs 304 and up (save can't hold them;
-	                      --     with dsfcars.asi's save hooks only IDs above 999)
+	                      --     with dsfcars.asi's save hooks only IDs above SAVE_MAX_ID)
 	probe = false,        -- log what the game sees (vehiclesAvailable, profile flags, traffic counts);
 	                      -- on by default in test sessions (config.lua with `ids`)
 	probeTicks = 360,     -- probe updates (every 30 frames), about 3 minutes
@@ -95,8 +95,8 @@ local OPTIONS = {
 -- The save holds flags for IDs up to 303 only.
 --
 -- dsfcars.asi's garage module (tools/asi, research/asi.md) lifts both: the
--- garage walks IDs up to 999, holds more maker groups of any number of cars
--- (and drops what doesn't fit instead of overrunning memory), and flags of IDs 304..999 go to
+-- garage walks IDs up to its configured limit, holds more maker groups of any number of cars
+-- (and drops what doesn't fit instead of overrunning memory), and flags of extended IDs go to
 -- <savegames>\dsfcars-garage.dat instead of the vanilla save block. Lua can't
 -- call native code, so the plugin answers ProfileSettings.GetVehicleUnlocked
 -- for magic IDs 8000000 + k (the game's Lua numbers are single floats, exact
@@ -132,7 +132,10 @@ local GARAGE_MAX_GROUPS = ASI.garage and ASI.groups or 40
 local GARAGE_MAX_PER_GROUP = ASI.garage and ASI.cars or 20
 local VANILLA_MAX_ID = 303   -- the vanilla garage lists IDs 0..303
 local GARAGE_MAX_ID = ASI.garage and ASI.maxId or VANILLA_MAX_ID
-local SAVE_MAX_ID = ASI.save and 999 or 303   -- highest ID whose save flags are safe to set
+-- The original save hooks cover 304..999 even when garage listing is
+-- disabled. Only the extended plugin can advertise listable IDs above
+-- 999. Its kExtMax also bounds the extended save records.
+local SAVE_MAX_ID = ASI.save and math.max(999, GARAGE_MAX_ID) or VANILLA_MAX_ID
 local OVERFLOW_GROUP = "ADDED CARS"   -- makes without a group of their own share ADDED CARS, ADDED CARS 2, ...
 
 -- The cars of packages.lua or ported.lua (below) replace the sample list above. The HUD
@@ -416,7 +419,7 @@ end
 -- of ManufacturerName, upper-cased, into a fixed table of 40 groups of 20
 -- (FUN_006c57d0 and its inserts, no capacity check: more overruns memory).
 -- With dsfcars.asi: IDs 0..GARAGE_MAX_ID, GARAGE_MAX_GROUPS groups of
--- GARAGE_MAX_PER_GROUP cars (the plugin's [garage] max_cars, 1000: a maker keeps
+-- GARAGE_MAX_PER_GROUP cars (the plugin's [garage] max_cars: a maker keeps
 -- all its cars in one group), and a car that doesn't fit is left out by the plugin.
 local function groupKey(name)
 	return string.sub(string.upper(tostring(name or "")), 1, 15)
@@ -511,7 +514,7 @@ end
 -- full list crashes. The game's Lua sets these for every vehicleStats key in
 -- the cheat "unlock all" (unlockAllVehicles) and from unlock fields, so calls
 -- for our IDs 304 and up are dropped; only Lua callers pass through here.
--- With dsfcars.asi's save hooks (ASI.save) the limit is 999 instead.
+-- With dsfcars.asi's save hooks use SAVE_MAX_ID above.
 local function guardProfile()
 	if type(ProfileSettings) ~= "table" or state.wrapped.profile then
 		return

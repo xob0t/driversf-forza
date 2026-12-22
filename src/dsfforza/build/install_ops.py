@@ -506,6 +506,42 @@ def check_build_packages(build: Path) -> tuple[list[Path], dict[str, Any]]:
     return files, manifest
 
 
+def _check_install_ids(game: Path, packages: list[Path], plugin: Path) -> None:
+    """Check retained reservations and free IDs before removing a previous install."""
+    from dsfforza.build import car_manager
+
+    # Constructing a Manager can upgrade an older state on disk. Preflight
+    # is read-only, including for --dry-run and pre-rename installs.
+    state = game / car_manager.CARS_DIR / car_manager.STATE
+    legacy = game / "dsfforza" / "cars" / car_manager.STATE
+    if not state.exists() and legacy.exists():
+        state = legacy
+    # migrate_legacy moves both the manager state and the merged Lua
+    # directory before _seed_merged_ids runs. Read the same inputs here.
+    ported = game / car_manager.PORTED
+    if not ported.exists():
+        ported = game / "Common" / "UserLuaScripts" / "dsfforza" / "ported.lua"
+    ids = car_manager.merged_cars(ported)
+    if state.exists():
+        ids.update(json.loads(state.read_text(encoding="utf-8"))["ids"])
+    # The merged archive may be replaced by its backup before allocation.
+    # A restored file can have the same size and mtime, so do not cache this read.
+    taken = car_manager.read_archive_ids(game / car_manager.ARCHIVE) | car_manager.reserved_ids() | set(ids.values())
+    free = (i for i in car_manager.id_order() if i not in taken)
+    requirements = set()
+    try:
+        for path in packages:
+            model_id = ids.get(path.stem)
+            if model_id is None:
+                model_id = next(free, None)
+            if model_id is None:
+                raise InstallError(f"No free model ID for {path.stem}. Existing reservations use the remaining IDs.")
+            requirements.update(car_manager.id_requirements(model_id))
+        car_manager.check_plugin(plugin, requirements, "package roster")
+    except SystemExit as exc:
+        raise InstallError(str(exc)) from exc
+
+
 def plugin_has_lua_bootstrap(asi_path: Path | None) -> bool:
     """Whether `asi_path` advertises the built-in `lua.bootstrap` capability."""
     if asi_path is None or not Path(asi_path).is_file():
@@ -1546,6 +1582,7 @@ def install_build(
     # Everything that can refuse the install runs before the game folder changes.
     package_files, _ = check_build_packages(opts.build)
     asi_file, ini_text = resolve_plugin(opts.asi_path, package_files, repo=opts.repo)
+    _check_install_ids(game, package_files, asi_file)
     has_lua_bootstrap = plugin_has_lua_bootstrap(asi_file)
     existing = read_install_record(game, strict=True)
     our_bootstrap_sha = sha256(Path(opts.repo) / "tools" / "game" / "lua" / "player" / "bootstrap.lua")

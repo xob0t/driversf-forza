@@ -16,6 +16,8 @@ import struct
 import sys
 from pathlib import Path
 
+from dsfforza.build.car_manager import MAX_INSTALLED_ID
+
 BLOCK = 0x4CF8
 GUARD = 0x278A106F
 GUARD_WORDS = (0, 4, 6, 8, 0x29, 0x6C0, 0x11D9, 0x12DB, 0x1328, 0x133B)
@@ -71,7 +73,7 @@ def read_side(path: Path) -> dict:
     if magic != b"DSFG" or version != 1:
         return {"problems": [f"not a version 1 side file ({magic!r}, {version})"]}
     body = data[16 : 16 + 8 * count]
-    if count > 1000 or len(body) != 8 * count:
+    if count > MAX_INSTALLED_ID + 1 or len(body) != 8 * count:
         return {"problems": [f"{count} entries, {len(data) - 16} bytes of them: damaged (the plugin ignores it)"]}
     if fnv1a(body) != digest:
         return {"problems": ["hash differs: damaged (the plugin ignores it)"]}

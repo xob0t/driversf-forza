@@ -1,11 +1,11 @@
-// mod_garage: garage list and save flags for added cars (model IDs up to 999).
+// mod_garage: garage list and save flags for added cars (model IDs up to 2200).
 //
 // Design and evidence: research/asi.md, "Garage and save". In short:
-//   save   Per-vehicle profile data for IDs 304..999 lives in this module
+//   save   Per-vehicle profile data for IDs 304..2200 lives in this module
 //          (g_ext), never in the vanilla 0x4CF8 save block, and is persisted to
 //          <savegames>\dsfcars-garage.dat next to autosave.dat. The vanilla
 //          block keeps its layout, so the save still loads in an unmodded game.
-//   garage The maker-list builder walks IDs 0..999 instead of 0..303, with a
+//   garage The maker-list builder walks IDs 0..2200 instead of 0..303, with a
 //          relocated sort-key table; the group-count cap is enforced instead
 //          of overrunning memory; optionally the group table (vanilla 40) and
 //          the menu's maker index array are moved to larger storage, and the
@@ -34,7 +34,7 @@ namespace {
 // ---- constants ------------------------------------------------------------
 const int kVanillaIds = 0x130;     // 304 slots in the vanilla flag/owned lists
 const int kVanillaBits = 320;      // the vanilla bit arrays hold IDs 0..319
-const int kExtMax = 1000;        // model IDs below 1000 (N+1000/N+2000 are parts)
+const int kExtMax = kModelCount;   // model ID domain shared with the package loader
 const int kExtFirst = 304;       // first ID kept outside the vanilla block
 const int kWords = (kExtMax + 31) / 32;
 const uint32_t kMagic = 8000000;  // GetVehicleUnlocked(kMagic + k) queries; the game's Lua numbers are
@@ -73,7 +73,7 @@ struct Slot {
 
 struct Ext {
     Slot slots[kExtMax];          // flag list entries, index = ID (id = -1: unused)
-    uint32_t bits[4][kWords];     // bit arrays, bit = ID (IDs 320..999 used)
+    uint32_t bits[4][kWords];     // bit arrays, bit = ID (IDs 320..2200 used)
     int32_t owned[kExtMax];       // owned-list entries, index = ID (-1: unused)
 };
 
@@ -115,7 +115,7 @@ void ext_clear(Ext& e)
 }
 
 bool is_ext(int id) { return id >= kExtFirst && id < kExtMax; }
-// IDs the plugin's list tables can hold: IDs 304..999 always, 0..303 when the vanilla list is full.
+// IDs the plugin's list tables can hold: IDs 304..2200 always, 0..303 when the vanilla list is full.
 bool in_table(int id) { return id >= 0 && id < kExtMax; }
 
 char* profile()
@@ -266,7 +266,7 @@ int32_t* __fastcall h_flag_slot(char* list, void*, int id)
         if (!empty && *s == -1) empty = s;
     }
     if (is_ext(id) || (!empty && in_table(id))) {
-        // 304..999 never go into the block; a vanilla-range ID does only when the
+        // 304..2200 never go into the block; a vanilla-range ID does only when the
         // vanilla list is full (vanilla: write through NULL).
         if (!empty && !is_ext(id)) {
             static int noted = 0;
@@ -358,8 +358,8 @@ int32_t* __fastcall h_owned_slot(char* stats, void*, int id)
 }
 
 // ---- bit arrays (FUN_0050A1A0 unlocked-ever, FUN_0050A120 driven, FUN_0050A170 take-a-ride)
-// The setters index [this + off + (id >> 5) * 4]. For IDs 304..999 the stubs
-// swap `this` for a base that lands in g_ext.bits; IDs of 1000 and up are
+// The setters index [this + off + (id >> 5) * 4]. For IDs 304..2200 the stubs
+// swap `this` for a base that lands in g_ext.bits; IDs past the model range are
 // dropped (vanilla: silent corruption of the next arrays).
 uint32_t g_fake_4e0, g_fake_508, g_fake_558;
 
@@ -369,7 +369,7 @@ __declspec(naked) void s_unlocked()  // at 0x50A1A0
         mov eax, [esp + 4]
         cmp eax, 304
         jb orig
-        cmp eax, 1000
+        cmp eax, kModelCount
         jae drop
         mov ecx, g_fake_4e0
     orig:
@@ -388,7 +388,7 @@ __declspec(naked) void s_driven()  // at 0x50A120
         mov eax, [esp + 4]
         cmp eax, 304
         jb orig
-        cmp eax, 1000
+        cmp eax, kModelCount
         jae drop
         mov ecx, g_fake_508
     orig:
@@ -408,7 +408,7 @@ __declspec(naked) void s_takeride()  // at 0x50A170
         mov eax, [esp + 4]
         cmp eax, 304
         jb orig
-        cmp eax, 1000
+        cmp eax, kModelCount
         jae drop
         mov ecx, g_fake_558
     orig:

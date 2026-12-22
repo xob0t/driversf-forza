@@ -101,5 +101,6 @@ crash_log=0 ; 1: log the first faults (eip, registers, stack return addresses)
 
 [garage]
 enabled=1   ; every module has this switch; main.cpp checks it
-max_cars=1000 ; cars per maker group (20: vanilla cap); groups of 20 or more get a 19-card window
+max_id=2201 ; exclusive garage limit, including the 2048 added package slots (research/roster-2k.md)
+max_cars=2201 ; cars per maker group (20: vanilla cap); groups of 20 or more get a 19-card window
 ```

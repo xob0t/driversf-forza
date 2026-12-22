@@ -101,6 +101,7 @@ SUFFIX = ".dsfcar"
 CAPABILITIES = {
     "archive.packages",
     "archive.ids",
+    "archive.roster_2k",  # extended installed IDs only, never required by the builder ID
     "archive.redirect_chain",
     "lua.packages",
     "archive.slots",

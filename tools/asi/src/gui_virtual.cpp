@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "patch.h"
+#include "game_addrs.h"
 
 namespace {
 
@@ -41,10 +42,45 @@ const uint8_t kDxtcNameLen = 3;
 const char kMdidName[] = "Renderer data UIDs";
 const uint8_t kMdidNameLen = 18;
 
-// The UIDL hash table in Driver.exe (FUN_00494950 / 0x008CCAA0) holds 2400 inline
-// 24-byte nodes between +0x0C and the bucket array at +0xE110.
-const uint32_t kMaxUidlEntries = 2400;
-const uint32_t kMaxPics = 2048;
+// FUN_00494A00 creates six UIDL maps at manager+150, stride 106C8.
+// Each has 2400 24-byte nodes between +10 and the buckets at +E110.
+// FUN_008CCAA0 has no end check. At the boundary, point its bump pointer
+// into a separate tail for this map. Unload resets the pointer (004947BC).
+constexpr uint32_t kMaxPics = 2048;
+constexpr uint32_t kInlineUidl = (0xE110 - 0x10) / 24;
+constexpr uint32_t kUidlMaps = 6, kMapStride = 0x106C8;
+uint32_t g_uidl_limit = kInlineUidl;
+alignas(8) uint8_t g_tail[kUidlMaps][kMaxPics * 24];
+
+uint64_t* __fastcall uidl_insert(uint8_t* map, void*, const uint32_t* key)
+{
+    // The call in FUN_004946C0 inserts an entire table into a fresh map.
+    // Preserve the vanilla allocator and bucket lookup, including duplicate keys.
+    uint8_t*& next = *(uint8_t**)map;
+    if (!*(uint32_t*)(map + 4) && next == map + 0xE110) {
+        uint8_t* engine = *(uint8_t**)dsf_addr::kEngine;
+        uintptr_t first = *(uintptr_t*)(engine + 0x198) + 0x150;
+        uintptr_t delta = (uintptr_t)map - first;
+        if (delta % kMapStride || delta / kMapStride >= kUidlMaps) {
+            static uint64_t discard;
+            dsf_log("gui_virtual: unknown full UIDL map %p; picture omitted", map);
+            return &discard;
+        }
+        next = g_tail[delta / kMapStride];
+        dsf_log("gui_virtual: UIDL map %u using extra picture nodes", (unsigned)(delta / kMapStride));
+    }
+    typedef uint64_t* (__thiscall *Insert)(uint8_t*, const uint32_t*);
+    return ((Insert)0x00494950)(map, key);
+}
+
+void enable_extra_pictures()
+{
+    // 00494714 is the sole caller of FUN_00494950.
+    const uint8_t expect[] = {0xE8, 0x37, 0x02, 0, 0};
+    if (patch_call(0x00494714, (void*)uidl_insert, expect))
+        g_uidl_limit = kInlineUidl + kMaxPics;
+}
+
 const uint32_t kUidSeed = 0x2E5A00u;
 
 #pragma pack(push, 1)
@@ -262,7 +298,9 @@ uint32_t gui_virtual_load_config()
     char rel[MAX_PATH], list[MAX_PATH];
     cfg_str("archive", "pictures_list", "dsfcars\\cars\\pictures.txt", rel, sizeof rel);
     _snprintf_s(list, sizeof list, _TRUNCATE, "%s%s", base, rel);
-    return gui_virtual_load_list(base, list);
+    uint32_t count = gui_virtual_load_list(base, list);
+    if (count) enable_extra_pictures();
+    return count;
 }
 
 void gui_virtual_drop_all()
@@ -343,8 +381,8 @@ bool gui_virtual_build_nonr(const uint8_t* vanilla_uidl, uint32_t vanilla_uidl_s
                 break;
             }
         }
-        if (!exists && uidl_new_n >= kMaxUidlEntries) {
-            dsf_log("gui_virtual: UIDL reached %u entries; remaining pictures skipped", kMaxUidlEntries);
+        if (!exists && uidl_new_n >= g_uidl_limit) {
+            dsf_log("gui_virtual: UIDL reached %u entries; remaining pictures skipped", g_uidl_limit);
             break;
         }
         uint64_t u = 0;
@@ -495,6 +533,32 @@ int gui_virtual_selftest(const char* dir)
         }                                                                  \
     } while (0)
 
+    // Exercise the real 1.04 map insertion and duplicate lookup on the
+    // first and last maps. The first 2400 nodes and bucket heads stay live
+    // while the last 569 entries of a 921 + 2048 picture list spill.
+    {
+        static uint8_t engine[0x200], maps[0x150 + kUidlMaps * kMapStride];
+        uint8_t* saved = *(uint8_t**)dsf_addr::kEngine;
+        *(uint8_t**)dsf_addr::kEngine = engine;
+        *(uint8_t**)(engine + 0x198) = maps;
+        enable_extra_pictures();
+        GV_CHECK(g_uidl_limit == kInlineUidl + kMaxPics);
+        for (int pass = 0; pass < 2; pass++) {
+            uint8_t* map = maps + 0x150 + pass * (kUidlMaps - 1) * kMapStride;
+            memset(map, 0, kMapStride);
+            *(uint8_t**)map = map + 0x10;
+            for (uint32_t i = 0; i < 921 + kMaxPics; i++)
+                *uidl_insert(map, nullptr, &i) = i + pass;
+            GV_CHECK(*(uint32_t*)(map + 8) == 921 + kMaxPics);
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            uint8_t* map = maps + 0x150 + pass * (kUidlMaps - 1) * kMapStride;
+            for (uint32_t i = 0; i < 921 + kMaxPics; i++)
+                GV_CHECK(*uidl_insert(map, nullptr, &i) == i + pass);
+            GV_CHECK(*(uint32_t*)(map + 8) == 921 + kMaxPics);
+        }
+        *(uint8_t**)dsf_addr::kEngine = saved;
+    }
     // Exact match against known vanilla Picture1 hash (research/gui-assets.md).
     GV_CHECK(gui_name_hash("nissan_370z") == 0x320E7FF2u);
     GV_CHECK(gui_name_hash("NISSAN_370Z") == 0x320E7FF2u);

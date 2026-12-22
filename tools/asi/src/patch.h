@@ -109,6 +109,8 @@ void* alloc_exec(size_t n);
 // without running the game (src/dsfforza/build/car_manager.py, plugin_capabilities): the
 // marker, then space-separated names, NUL-terminated (main.cpp keeps it in .rdata). A .dsfcar
 // manifest's "requires" names them (dsfcar.CAPABILITIES).
+//   archive.roster_2k  installed package IDs through 2200 (4096 LOD stride in memory),
+//                     expanded garage, flags and GUI picture maps; research/roster-2k.md
 //   archive.packages  [archive] packages: cars from their own files beside dngvehicles.sp
 //   archive.ids       the listed model ID is written into a package's data as it is read
 //                     (mod_archive.cpp, pkg_set_ids), so car.sp is installed as it is
@@ -147,5 +149,5 @@ void* alloc_exec(size_t n);
 // archive.dash_shaders_v2: FORZA_Dashboard2K with 2048-square control and artwork addressing
 // archive.dash_shaders_v1: FORZA_Dashboard GPCH and live digital gauge inputs
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem hud.hires_emblem archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.compressed_packages"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem hud.hires_emblem archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.compressed_packages archive.roster_2k"
 extern const char dsf_capabilities[];

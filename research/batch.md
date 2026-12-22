@@ -26,11 +26,11 @@ they get, what the save and the garage can hold, and how `src/dsfforza/build/por
 
 | Limit | With the plugin |
 | --- | --- |
-| Root entries in `dngvehicles.sp` | `archive` module: 16384 (`[archive] max_entries`). Model IDs bind first: 453 + 3 x 849 = 3000 entries. `port_batch` assigns 1..61 and 304..999 (at most 757 cars), or all 849 with `--id-policy asi`; pass `--root-limit` (3003 covers every ID), since the default stays 1100 for installs without the plugin. Tested in game with 2,724 entries (`spool-limits.md`, "Raising the root entry limit"). |
+| Root entries in `dngvehicles.sp` | `archive` module: 16384 (`[archive] max_entries`). The [package roster](roster-2k.md) uses 6597 entries with 2048 additions. For merged archives model IDs bind first: 453 + 3 x 849 = 3000 entries. `port_batch` assigns 1..61 and 304..999 (at most 757 cars), or all 849 with `--id-policy asi`; pass `--root-limit` (3003 covers every ID), since the default stays 1100 for installs without the plugin. Tested in game with 2,724 entries (`spool-limits.md`, "Raising the root entry limit"). |
 | `dngvehicles.sp` file size | `archive` module (`large_files`): below 4 GiB for a single archive. With car packages (`[archive] packages=1`, `car-packages.md`) each car is its own `.sp`, removing the total archive size ceiling (721 disc + DLC cars lay out to 4.16 GiB as a single archive). |
-| Garage list | model IDs 0 to 999 (`[garage] max_id`) |
-| Garage maker groups | 120 groups (`[garage] max_groups`) of any number of cars (`[garage] max_cars`, 1000); the vehicles screen shows a group of 20 cars or more 19 cards at a time and scrolls at the edges (`asi.md`, "Maker groups past 20 cars"); a group that doesn't fit is left out instead of overrunning memory |
-| Save flags (list, bit arrays, owned list) | IDs 0..303 stay in `autosave.dat`'s 304-slot lists (overflowing into `dsfcars-garage.dat` if full); IDs 304..999 are kept outside the vanilla block in `dsfcars-garage.dat` next to `autosave.dat`; IDs of 1000 and up are dropped by the bit setters; a full vanilla list no longer crashes |
+| Garage list | model IDs 0 to 2200 (`[garage] max_id`) |
+| Garage maker groups | 120 groups (`[garage] max_groups`) of any number of cars (`[garage] max_cars`, 2201); the vehicles screen shows a group of 20 cars or more 19 cards at a time and scrolls at the edges (`asi.md`, "Maker groups past 20 cars"); a group that doesn't fit is left out instead of overrunning memory |
+| Save flags (list, bit arrays, owned list) | IDs 0..303 stay in `autosave.dat`'s 304-slot lists (overflowing into `dsfcars-garage.dat` if full); IDs 304..2200 are kept outside the vanilla block in `dsfcars-garage.dat` next to `autosave.dat`; IDs of 2201 and up are dropped by the bit setters; a full vanilla list no longer crashes |
 | Save file | `autosave.dat` keeps its vanilla `0x4CF8` layout (vanilla-range data only), so an unmodded game still loads it |
 
 The Lua bindings are `ProfileSettings.GetVehicleUnlocked` `0x678D40`, `SetVehicleUnlocked`
@@ -65,14 +65,14 @@ use `RequestMissionVehicle`. The mission pots already hold about 8 resident mode
    - Without `dsfcars.asi`, they never appear in the garage and nothing may call
      `SetVehicleUnlocked` or `SetVehicleOwned` for them (at 320+ it corrupts adjacent bit
      arrays). `register.lua` wraps both setters (`guardProfile`, on by default) and drops
-     Lua calls for added IDs above 303 (above 999 with `dsfcars.asi`), guarding against
+     Lua calls for added IDs above 303 (above the advertised garage limit with `dsfcars.asi`), guarding against
      `flagCheatMode` / `unlockAllVehicles` and `updateVehicleUnlocks`.
 3. **Garage IDs only while a maker group has room.**
    - A car joins its maker's group: the vanilla `"ID:nnnnnn"` maker string when DSF has the
      make (`src/dsfforza/game/gui_assets.py`), else a plain name (assigned a new string ID
      from 700000+ in `global.fchunk`, since plain `ManufacturerName` strings don't render in
      the garage; `gui-assets.md`).
-   - With `dsfcars.asi`, a maker's group takes all its cars (120 groups, up to 1000 cars
+   - With `dsfcars.asi`, a maker's group takes all its cars (120 groups, up to 2201 cars
      each); `register.lua` reads the plugin's caps. Without the plugin (or with
      `[garage] max_cars=20`), a new make opens a group while fewer than 39 exist (one kept
      back), a group holds 20, and overflow joins shared `"ADDED CARS"` groups (`"ADDED CARS 2"`
@@ -101,16 +101,16 @@ The defaults are player-safe:
 | Option | Default | Effect |
 | --- | --- | --- |
 | `probe` | false; true when `config.lua` has `ids` | logs traffic counts and profile flags for 3 minutes |
-| `writeProfile` | false (`tools/install.ps1 -WriteProfile` / `dsff install` enables it unless `--no-write-profile`) | on each start, marks every garage-listed added car unlocked and owned (one "new vehicle" notice per car). IDs 0..303 use `autosave.dat`'s 304-slot list (overflowing to `dsfcars-garage.dat` with `dsfcars.asi`); IDs 304..999 go into `dsfcars-garage.dat`. Flags remain harmlessly in the save after uninstall. |
-| `guardProfile` | true | drops Lua `SetVehicleUnlocked`/`Owned` calls for added IDs above 303 (above 999 with `dsfcars.asi`'s save hooks) |
-| `garage` | true | `Selectable` for IDs below 304 (below 1000 with `dsfcars.asi`), subject to group caps |
+| `writeProfile` | false (`tools/install.ps1 -WriteProfile` / `dsff install` enables it unless `--no-write-profile`) | on each start, marks every garage-listed added car unlocked and owned (one "new vehicle" notice per car). IDs 0..303 use `autosave.dat`'s 304-slot list (overflowing to `dsfcars-garage.dat` with `dsfcars.asi`); IDs 304..2200 go into `dsfcars-garage.dat`. Flags remain harmlessly in the save after uninstall. |
+| `guardProfile` | true | drops Lua `SetVehicleUnlocked`/`Owned` calls for added IDs above 303 (above the advertised garage limit with `dsfcars.asi`'s save hooks) |
+| `garage` | true | `Selectable` for IDs below 304 (up to 2200 with `dsfcars.asi`), subject to group caps |
 | `regionCars` | 24 | with more added cars than this, car k goes to every m-th region (m = ceil(cars / 24)) so each region gets ~24 (vanilla region lists hold 9..110 IDs) |
 | `interesting` | true | interesting-vehicle wrapper (traffic) |
 | `missionPot` | false | experimental: keep cars resident in the "All chapters" mission pot |
 
 At start, `register.lua` queries `dsfcars.asi` via `ProfileSettings.GetVehicleUnlocked(8000000 + k)`
-(`research/asi.md`) to read active caps (`save hooks`, `garage IDs 0..999`, `120 maker groups
-of 1000`, car packages). Covered offline by `tests/test_register_asi.py`. Without
+(`research/asi.md`) to read active caps (`save hooks`, `garage IDs 0..2200`, `120 maker groups
+of 2201`, car packages). Covered offline by `tests/test_register_asi.py`. Without
 `packages.lua` / `ported.lua` (or `config.lua` `register.cars`), the car list is empty.
 
 ## src/dsfforza/build/port_batch.py

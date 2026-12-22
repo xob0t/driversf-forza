@@ -175,6 +175,48 @@ class ManagerTest(unittest.TestCase):
         text = (self.game / car_manager.CARS_DIR / car_manager.LIST).read_text()
         return {int(a): b for a, b in (line.split(maxsplit=1) for line in text.splitlines() if line[:1].isdigit())}
 
+    def test_extended_assignments_require_runtime_support(self):
+        m = self.manager()
+        package = self.package("CAR_A_10")
+        key = "forza.fh1.CAR_A_10"
+        m.state["ids"] = {f"other.{i}": i for i in range(1, 1000)}
+        with self.assertRaisesRegex(SystemExit, "archive.roster_2k"):
+            m.install(package)
+        self.assertNotIn(key, m.state["ids"])
+        self.assertNotIn(key, m.state["cars"])
+        self.assertFalse(m.sp_path(key).exists())
+        plugin(self.game, "archive.packages archive.ids lua.packages archive.roster_2k")
+        m.install(package)
+        self.assertEqual(m.state["ids"][key], 1000)
+        self.assertEqual(m.sp_path(key).read_bytes(), dsfcar.read(package)[1])
+        self.assertEqual(m.verify(), [])
+        plugin(self.game)
+        self.assertIn("archive.roster_2k", str(m.verify()))
+        m.set_enabled(key, enabled=False)
+        with self.assertRaisesRegex(SystemExit, "archive.roster_2k"):
+            m.set_enabled(key, enabled=True)
+        self.assertFalse(m.state["cars"][key]["enabled"])
+        with self.assertRaisesRegex(SystemExit, "archive.roster_2k"):
+            m.install(package)
+        self.assertEqual(m.state["ids"][key], 1000)
+
+    def test_extended_garage_capacity(self):
+        m = self.manager()
+        plugin(self.game, "archive.packages archive.ids lua.packages archive.roster_2k")
+        # 150 base IDs in the stock archive plus the Felony Rework reservations.
+        archive(m.archive, list(range(1, 151)))
+        taken = m.taken()
+        available = [i for i in car_manager.id_order() if i not in taken]
+        self.assertEqual(len(available), 2048)
+        self.assertEqual(available[-1], 2200)
+        m.state["ids"] = {f"reserved.{i}": i for i in available[:-1]}
+        self.assertEqual(m.allocate("last"), 2200)
+        with self.assertRaisesRegex(SystemExit, "no free model ID"):
+            m.allocate("overflow")
+        m.state["ids"]["bad"] = 2201
+        with self.assertRaisesRegex(SystemExit, "invalid installed model ID"):
+            m.allocate("bad")
+
     def test_install_allocates_free_ids(self):
         m = self.manager()
         a = m.install(self.package("CAR_A_10"))

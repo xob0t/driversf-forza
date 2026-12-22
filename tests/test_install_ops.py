@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -69,6 +70,34 @@ class InstallOpsTest(unittest.TestCase):
         self.hook_dir = self._make_hook_dir()
         self.loader_zip = self._make_loader_zip()
 
+    def test_preflight_keeps_pre_rename_merged_ids_when_low_range_is_full(self):
+        ported = self.game / LUA / "dsfforza" / "ported.lua"
+        ported.parent.mkdir(parents=True)
+        ported.write_text(
+            'return {cars = {[40] = {media = "CAR_A_10", game = "FH1"}, [41] = {media = "CAR_B_10", game = "FH1"}}}',
+            encoding="utf-8",
+        )
+        archive(self.game / car_manager.ARCHIVE, list(range(1, 1000)))
+        before = _tree(self.game)
+        files = sorted((self.build / "packages").glob("*.dsfcar"))
+        # The old plugin can keep both merged IDs but cannot allocate 1000.
+        install_ops._check_install_ids(self.game, files, self.asi)
+        self.assertEqual(_tree(self.game), before)
+        with self.assertRaisesRegex(install_ops.InstallError, "archive.roster_2k"):
+            install_ops._check_install_ids(self.game, [*files, Path("forza.fh1.NEW.dsfcar")], self.asi)
+
+    def test_preflight_does_not_cache_ids_of_a_merged_archive_being_replaced(self):
+        # A sector-padded merged archive can have the same size and timestamp
+        # as the original restored between preflight and manager allocation.
+        path = self.game / car_manager.ARCHIVE
+        archive(path, [1, 2, 4, 62, 40, 3])
+        stamp = path.stat()
+        install_ops._check_install_ids(self.game, sorted((self.build / "packages").glob("*.dsfcar")), self.asi)
+        archive(path, [1, 2, 4, 62])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, stamp.st_size)
+        self.assertEqual(car_manager.archive_ids(path), {1, 2, 4, 62})
+
     def _make_build(self, media: list[str]) -> Path:
         build = self.tmp / "build"
         (build / "packages").mkdir(parents=True)
@@ -121,6 +150,23 @@ class InstallOpsTest(unittest.TestCase):
     def _ids(self) -> dict[str, int]:
         state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
         return {k[len("forza.fh1.") :]: c["id"] for k, c in state["cars"].items()}
+
+    def test_extended_ids_checked_before_replacement(self):
+        state = self.game / car_manager.CARS_DIR / car_manager.STATE
+        state.parent.mkdir(parents=True)
+        high = {"forza.fh1.CAR_A_10": 2200}
+        full = {f"old.{i}": i for i in car_manager.id_order()}
+        for ids, message in [
+            (high, "archive.roster_2k"),
+            ({k: v for k, v in full.items() if v <= dsfcar.MAX_BASE_ID}, "archive.roster_2k"),
+            (full, "No free model ID"),
+        ]:
+            with self.subTest(message=message, count=len(ids)):
+                state.write_text(json.dumps({"format": 1, "cars": {}, "ids": ids}), encoding="utf-8")
+                before = _tree(self.game)
+                with self.assertRaisesRegex(install_ops.InstallError, message):
+                    install_ops.install_build(self._opts(force=True), log=lambda _: None)
+                self.assertEqual(_tree(self.game), before)
 
     def test_install_status_and_uninstall_with_foreign_bootstrap_and_hook(self):
         foreign_bootstrap = self.game / LUA / "bootstrap.lua"

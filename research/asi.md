@@ -12,7 +12,7 @@ when `-Asi` is given. Evidence tags as in `dngvehicles.md`.
 | Module | Lifts | Section |
 | --- | --- | --- |
 | `archive` | 1100 entries per CHNK → 16384 (`dngvehicles.sp` past 365 vehicles), archive files past 2 GiB | [Archive size](#archive-size) |
-| `garage` | garage list IDs 0..303 → 0..999, 40 → 120 maker groups, 20 → any number of cars per maker group (the vehicles screen's 20 cards become a moving window), save flags for IDs 304..999 | [Garage and save](#garage-and-save) |
+| `garage` | garage list IDs 0..303 → 0..2200, 40 → 120 maker groups, 20 → any number of cars per maker group (the vehicles screen's 20 cards become a moving window), save flags for IDs 304..2200 | [Garage and save](#garage-and-save) |
 | `hud` | HUD/Shift/garage-shop maker badge and model plate: one-byte glyph codes → 16-bit (`ManufacturerGlyph`/`ModelGlyph`); garage card emblem: Forza logo instead of the SF disc (`GarageEmblem`) | [HUD badges and plates](#hud-badges-and-plates) |
 | `lua` | the game's Lua heap: one fixed 10 MB block → overflows into a private heap when full; built-in `UserLuaScripts\bootstrap.lua` bootstrapper + `Driver.log` `print()` logger (no DriverNGHook or VC++ x86 required; stands down if DriverNGHook is present) | [Lua heap](#lua-heap), [Lua bootstrapper](#lua-bootstrapper) |
 | `hands` | the cockpit arms grip DSF's 0.177 m circle → each ported car's rim (VO3D p95/p87), arm through a two-bone IK | [Hands on the rim](#hands-on-the-rim) |
@@ -50,7 +50,8 @@ seek clamps positions of 2 GiB and more to 0, so an archive stops at about
 2 GiB (about 480 ported cars). With the module, the archive can hold a car
 for every base model ID below 1000 (849 added: `port_batch.py --id-policy
 asi` uses all of them, the default `garage` policy 757) and grow to
-4 GiB - 2 KiB.
+4 GiB - 2 KiB. Individual packages can use 2048 added IDs with the
+[extended roster](roster-2k.md). Older runs below used the original 999 ceiling.
 
 **Reader patches** (all fourteen or none; `[archive] max_entries`, default
 16384, is the largest entry count accepted). Each site gets `E9 rel32` to a
@@ -188,12 +189,12 @@ of patches is applied completely or not at all.
 
 | Site | Original | New | Why |
 | --- | --- | --- | --- |
-| 0x507CF0 | `56 57 8B 7C 24` (find-or-insert) | `jmp h_flag_slot` | vanilla list first (so entries already in a save keep working); IDs 304..999 get a slot in the plugin's table; a full list returns a scratch slot instead of NULL |
+| 0x507CF0 | `56 57 8B 7C 24` (find-or-insert) | `jmp h_flag_slot` | vanilla list first (so entries already in a save keep working); IDs 304..2200 get a slot in the plugin's table; a full list returns a scratch slot instead of NULL |
 | 0x507D30 | `8D 51 38 8B 4C` (test) | `jmp h_flag_test` | same lookup; answers the Lua detection queries (below) |
 | 0x50A500 | `81 C1 9C 0A 00 00` (owned list) | `jmp h_owned_slot` | same scheme for the owned list |
-| 0x50A1A0, 0x50A120, 0x50A170 | prologues | `jmp` to stubs | for IDs 304..999 the stub swaps `this` for a base that lands in the plugin's bit table and runs the original code (notifications included); IDs of 1000 and up are dropped |
+| 0x50A1A0, 0x50A120, 0x50A170 | prologues | `jmp` to stubs | for IDs 304..2200 the stub swaps `this` for a base that lands in the plugin's bit table and runs the original code (notifications included); IDs of 2201 and up are dropped |
 | 0x67C320 | `GetVehicleDriven` | C replacement | vanilla bits for IDs < 304, the plugin table above (304..319 also the vanilla bit, which older saves may hold) |
-| 0x67C3C0 | `GetNumVehiclesDrivenTakeARide` | C replacement | vanilla count (IDs < 304) plus IDs 304..999 |
+| 0x67C3C0 | `GetNumVehiclesDrivenTakeARide` | C replacement | vanilla count (IDs < 304) plus IDs 304..2200 |
 | 0x6FD51E (0x21 bytes) | inline unlocked/take-a-ride test | `jmp` + C | correct bits for listed IDs ≥ 320 |
 | 0x711759 (0x20 bytes) | inline take-a-ride test (garage car list) | `jmp` + C | same |
 | 0x5089E4 | `inc byte [eax+0x4D6F]` | `call` saturating stub | the owned-cars byte stops at 255 instead of wrapping |
@@ -204,8 +205,8 @@ of patches is applied completely or not at all.
 
 | Site | Original | New |
 | --- | --- | --- |
-| 0x6C57FB | `lea ebp,[esi+0x3264]` | `mov ebp, sortkey` (plugin `int[1000]`) |
-| 0x6C587C, 0x6C5A55 | `cmp edi,0x130` | `cmp edi,max_id` (1000) |
+| 0x6C57FB | `lea ebp,[esi+0x3264]` | `mov ebp, sortkey` (plugin `int[2201]`) |
+| 0x6C587C, 0x6C5A55 | `cmp edi,0x130` | `cmp edi,max_id` (2201) |
 | 0x6C5762 | `cmp edx,0x12F` | `cmp edx,max_id-1` |
 | 0x6C576A, 0x6C5771 | `[edi+reg*4+0x3264]` | `[reg*4+sortkey]` (same length) |
 | 0x6C5740 | group insert prologue | `jmp group_add_car`: sorted insert as vanilla; past 20 cars the IDs go to the plugin (below); `[garage] max_cars` refuses more |
@@ -306,7 +307,7 @@ game's menu-input object (vtable 0xE280D0) fills them once a frame
 (FUN_00719940 polls the input actions, slot 3 FUN_00719B50 copies them into
 each menu and calls the handlers).
 
-**The patch (`[garage] max_cars`, default 1000; with 20 nothing below is
+**The patch (`[garage] max_cars`, default 2201; with 20 nothing below is
 installed).** All or nothing, after the list and group patches:
 
 | Site | Original | New |
@@ -420,7 +421,7 @@ In game: below, "In game", "Maker groups past 20 cars".
 
 ### Save compatibility: the side file
 
-Flags of IDs 304..999 never go into the vanilla block. The plugin keeps them
+Flags of IDs 304..2200 never go into the vanilla block. The plugin keeps them
 in memory and in `dsfcars-garage.dat` in the same folder as `autosave.dat`:
 `DSFG`, version 1, entry count, FNV-1a of the entries, then per ID `u16 id,
 u16 what` (bits 0..3: the four bit arrays, bit 4: flag-list slot, bit 5:
