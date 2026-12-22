@@ -62,6 +62,8 @@ BADGE2 = "badge2"  # Shared.zip textures.xml, Badge2Sampler in %CARFOLDER%
 # backed by the untouched raw Forza Lights.xds so they pack into separate atlas
 # rectangles with zero UV overlap against opaque LIGHTS off-state darkening.
 LIGHTS_RAW = "lights#raw"
+# Same source as LIGHTS_RAW, already sRGB (PC lens swatches and masks).
+LIGHTS_FH4 = "lights#fh4"
 # Cockpit carbins only: dial faces, needles, switch labels (interior_LOD0.xds;
 # its alpha is the label cut-out mask).
 INTERIOR = "interior"
@@ -1051,7 +1053,7 @@ def scaled_family(family: str, scale: float) -> str:
 def base_family(family: str | None) -> str | None:
     if not family:
         return family
-    if family == LIGHTS_RAW:
+    if family in (LIGHTS_RAW, LIGHTS_FH4):
         return LIGHTS
     return family.split(SCALED_SEP, 1)[0]
 
@@ -1094,6 +1096,8 @@ class AtlasCache:
         self.car_dir, self.lod0, self.read_only, self._cache = car_dir, lod0, read_only, {}
 
     def get(self, family: str) -> tuple[int, int, bytearray | bytes]:
+        if family == LIGHTS_FH4:
+            return self.get(LIGHTS_RAW)
         if family not in self._cache:
             if (atlas := decoded_atlas(self.car_dir)) is not None and (
                 family == LIGHTS_RAW or base_family(family) == family

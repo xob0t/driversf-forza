@@ -7,6 +7,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4, lamp_shaders, lights
@@ -60,7 +61,7 @@ class LampLenses(unittest.TestCase):
             self.assertEqual(spec.scale, (1, 1, 1))
             self.assertEqual(spec.bias, (0, 0, 0))
             m = tex.resolved[id(sec), id(sub)]
-            self.assertEqual((m.family, m.kind), (fm.LIGHTS_RAW, "swatch"))
+            self.assertEqual((m.family, m.kind), (fm.LIGHTS_FH4, "swatch"))
             with fm.scene_atlas(Path(tmp), fh4.SIZE, fh4.SIZE, sheet.raw):
                 tex.atlases = fm.AtlasCache(Path(tmp))
                 tex._finish_layout_swatches([(sub, m)], None, pack=False)
@@ -68,6 +69,44 @@ class LampLenses(unittest.TestCase):
             _, key = tex.sub_uv_fn(sec, sub)(0, np.zeros((3, 2)))
             self.assertEqual(tex.solid_colours[key], (255, 30, 10, 255))
             # Xbox Lights swatches still use the Xenos transfer.
-            m.technique = "detail_glass_red"
+            m.family = fm.LIGHTS_RAW
             rgb = tuple(lamp_shaders.PWL_TO_SRGB_LUT[[255, 30, 10]])
-            self.assertEqual(tex._swatch_colour(m), (*rgb, 255))
+            self.assertEqual(tex._convert_texel(m.family, *m.colour), (*rgb, 255))
+
+    def test_mask_linear_red_and_minimum_before_srgb(self):
+        # The two extreme values of the RX-7 tail mask. The other channels
+        # differ so an accidental luminance conversion cannot pass.
+        src = Image.new("RGBA", (2, 1))
+        src.putdata([(0, 255, 0, 0), (220, 0, 0, 255)])
+        out = fh4.lens_filter(src, (0.12743768,) * 3, 0.25)
+        self.assertEqual(out.getpixel((0, 0)), (50, 50, 50, 255))
+        self.assertEqual(out.getpixel((1, 0)), (93, 93, 93, 255))
+        src.info["gamma"] = 1 / 2.2  # Pillow flag for BC7_UNORM_SRGB
+        out = fh4.lens_filter(src, (1, 1, 1), 0)
+        self.assertEqual(out.getpixel((1, 0)), (220, 220, 220, 255))
+        tex = dm.Texturing(Path("test"))
+        pixels = np.asarray(out)
+        np.testing.assert_array_equal(tex._convert_texels_batch(fm.LIGHTS_FH4, pixels), pixels)
+
+    def test_mask_tiles_and_separates_material_parameters(self):
+        mat = glass("clear_glass", "gls_ch1glossopacityemissive")
+        p = mat.params.parameters
+        p[fh4.LENS_MASK_ENABLED] = Obj(value=True)
+        p[fh4.LENS_MASK] = Obj(path="glass.swatchbin")
+        p[fh4.LENS_MIN] = Obj(value=0.25)
+        p[fh4.LENS_TILING] = Obj(value=(2, 1))
+        sheet = fh4.Sheets(None)
+        points = [(0, 2, 0), (0, 2, 1), (1, 2, 0)]
+        model = Obj(process_mesh=lambda _: (None, [(0, 1, 2)], points, points, 0, None), uvs=[[(0, 0), (0, 1), (1, 0)]])
+        with patch.object(sheet, "texture", return_value=Image.new("L", (32, 32))) as read:
+            _, _, idx, _ = fh4.mesh_data(model, Obj(name="glassrtl"), mat, "glassrtl", 0, sheet, lamp_lens=True)
+            self.assertGreater(len(idx), 3)
+            coords = np.array([[0, 0], [1, 1]])
+            first = sheet.lens_uv(p, p[fh4.GLASS_TINT].value, coords)
+            read.assert_called_once()
+            p[fh4.LENS_MIN].value = 0.5
+            second = sheet.lens_uv(p, p[fh4.GLASS_TINT].value, coords)
+            self.assertLess(first[-1][0], second[0][0])
+            self.assertEqual(len(sheet.images), 2)
+            p[fh4.LENS_MASK_ENABLED].value = False
+            self.assertFalse(fh4.masked_lens(mat))

@@ -2029,7 +2029,7 @@ class Texturing:
     def _collect_native_optics(self, body) -> None:
         """Route detail_glass_*, non-window lights_glass, lamp-cover glass, translucent
         lights_gls_*/reflector (FORZA_LampGlass), and all opaque Forza backing lamps
-        (FORZA_LampBacking) onto native GPU GPCH shaders sampling fm.LIGHTS_RAW."""
+        (FORZA_LampBacking) onto native GPU GPCH shaders sampling the raw Lights sheet."""
         import dataclasses
 
         from dsfforza.convert import lamp_shaders, lenses
@@ -2038,7 +2038,7 @@ class Texturing:
         self._reset_native_optics_state()
         mul_by_spec: dict = {}
         cov_by_spec: dict = {}
-        has_raw_tex = False
+        raw_families = set()
         win_secs = set(WINDOW_SECTIONS)
 
         def _add_cov(spec) -> int:
@@ -2060,8 +2060,9 @@ class Texturing:
                         self.optics_mul_specs.append(spec)
                     self.optics_mul_map[id(sub)] = idx
                     self.optics_sub_info[id(sub)] = (section.name, sub.material)
-                    self.resolved[(id(section), id(sub))] = dataclasses.replace(m, family=fm.LIGHTS_RAW)
-                    has_raw_tex = True
+                    family = fm.LIGHTS_FH4 if t == "detail_glass_fh4" else fm.LIGHTS_RAW
+                    self.resolved[(id(section), id(sub))] = dataclasses.replace(m, family=family)
+                    raw_families.add(family)
                 elif (
                     t in TEXTURED_COVERS
                     and fm.glass_name(section.name) not in win_secs
@@ -2080,7 +2081,7 @@ class Texturing:
                     self.optics_sub_info[id(sub)] = (section.name, sub.material)
                     m_raw = dataclasses.replace(m, role=fm.TEXTURED, family=fm.LIGHTS_RAW)
                     self.resolved[(id(section), id(sub))] = m_raw
-                    has_raw_tex = True
+                    raw_families.add(fm.LIGHTS_RAW)
                 elif lamp_shaders.is_lamp_cover_glass(section.name, sub.material, win_secs):
                     idx = _add_cov(lamp_shaders.cover_spec("glass", full_settings))
                     self.optics_cov_map[id(sub)] = idx
@@ -2095,10 +2096,10 @@ class Texturing:
                         self.optics_backing_subs[id(sub)] = t
                     self.optics_sub_info[id(sub)] = (section.name, sub.material)
                     self.resolved[(id(section), id(sub))] = dataclasses.replace(m, family=fm.LIGHTS_RAW)
-                    has_raw_tex = True
-        if has_raw_tex and fm.LIGHTS_RAW not in self.families:
-            self.families = tuple(self.families) + (fm.LIGHTS_RAW,)
-            self.weights.setdefault(fm.LIGHTS_RAW, self.weights.get(fm.LIGHTS, 1.0))
+                    raw_families.add(fm.LIGHTS_RAW)
+        for family in sorted(raw_families.difference(self.families)):
+            self.families = tuple(self.families) + (family,)
+            self.weights.setdefault(family, self.weights.get(fm.LIGHTS, 1.0))
         self._resolve_cover_behind_lens(body)
 
     def _collect_end_depth_tris(self, body, *, rear: bool):
@@ -2234,7 +2235,7 @@ class Texturing:
 
     def _plan_native_optics(self, work) -> None:
         """Resolve exterior body subsections and route Forza lenses, covers, translucent
-        lamp glass, and backing lamps onto v4 GPU shaders sampling fm.LIGHTS_RAW."""
+        lamp glass, and backing lamps onto v4 GPU shaders sampling the raw Lights sheet."""
         body = []
         for section, section_lods in work:
             if id(section) in self.wheel_ids:
@@ -2463,7 +2464,7 @@ class Texturing:
                 continue
             if m.family in self.filler and m.colour[3] < 128:
                 m.colour = tuple(self.filler[m.family][:3]) + (m.colour[3],)
-            colour = self._swatch_colour(m)
+            colour = self._convert_texel(m.family, *m.colour)
             self.solid_colours[("swatch",) + colour] = colour
         self.solid_colours[("paint",)] = self.plain
         for key, colour in (extra_solids or {}).items():
@@ -2694,18 +2695,11 @@ class Texturing:
             return fm.TRIM  # tiling/procedural lamp parts: untextured
         return m.role
 
-    def _swatch_colour(self, m: fm.SubMaterial):
-        # FH4 glass is a constant sRGB swatch from Sheets.uv. Only Xbox
-        # Lights texels need the Xenos PWL transfer in _convert_texel.
-        if m.technique == "detail_glass_fh4":
-            return m.colour
-        return self._convert_texel(m.family, *m.colour)
-
     def _has_cell(self, m: fm.SubMaterial) -> bool:
         """Whether a swatch has its colour cell: a subsection at a LOD plan() didn't lay
         out (the cockpit's shell of exterior sections) has none; a trim_art grey cell
         there gets a colour from _resolve all the same, and draws as shared trim."""
-        return m.colour is not None and ("swatch",) + self._swatch_colour(m) in self.solids
+        return m.colour is not None and ("swatch",) + self._convert_texel(m.family, *m.colour) in self.solids
 
     def solid_uv(self, key) -> tuple[float, float]:
         x, y = self.solids[key]
@@ -2736,7 +2730,7 @@ class Texturing:
 
             return _non_atlas
         if m.kind == "swatch":
-            key = ("swatch",) + self._swatch_colour(m)
+            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
             suv = self.solid_uv(key)
             if not dropped:
                 return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
@@ -2851,7 +2845,7 @@ class Texturing:
         if not is_atlas:
             return keep, np.stack((u, v), axis=2), None, (None,)
         if m.kind == "swatch":
-            key = ("swatch",) + self._swatch_colour(m)
+            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
             return keep, self.solid_uv(key), None, (key,)
         family = m.family
         regions = self.regions[family]
@@ -2899,7 +2893,7 @@ class Texturing:
         if not is_atlas_kind(self.material(section, sub)):
             return uvs, None
         if m.kind == "swatch":
-            key = ("swatch",) + self._swatch_colour(m)
+            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
             return [self.solid_uv(key)] * len(uvs), key
         sub_own = self._sub_owners(id(sub))
         if isinstance(sub_own, int):
@@ -3453,7 +3447,7 @@ class Texturing:
 
     def _convert_texels_batch(self, family: str, rgba: np.ndarray) -> np.ndarray:
         """Vectorized exact equivalent of _convert_texel on an (..., 4) uint8/int array -> (..., 4) uint8."""
-        if family == fm.WHEEL_BLUR:
+        if family in (fm.WHEEL_BLUR, fm.LIGHTS_FH4):
             return rgba.astype(np.uint8, copy=True)
         if family in (fm.LIGHTS_RAW, fm.LIGHTS):
             from dsfforza.convert import lamp_shaders
@@ -3493,8 +3487,8 @@ class Texturing:
 
     def _convert_texel(self, family: str, r: int, g: int, b: int, a: int) -> tuple[int, int, int, int]:
         """Forza texel -> DSF conventions (alpha = specular / glow mask)."""
-        if family == fm.WHEEL_BLUR:
-            return r, g, b, a  # made in plan() (_wheel_blur_ramp)
+        if family in (fm.WHEEL_BLUR, fm.LIGHTS_FH4):
+            return r, g, b, a  # wheel ramp and FH4 lens sheet already use the output transfer
         if family in (fm.LIGHTS_RAW, fm.LIGHTS):
             from dsfforza.convert import lamp_shaders
 

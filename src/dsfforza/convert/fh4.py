@@ -416,6 +416,11 @@ def lamp_role(kind, part, name, shader):
 # Keep emissive bulbs and LEGO's combined emitter/glass on their own routes.
 # See research/fh4-lenses.md.
 GLASS_TINT = 421910975
+# gls_ch1glossopacityemissive CBMP/TXMP, see research/fh4-lenses.md.
+LENS_MASK_ENABLED = 3570293091
+LENS_MASK = 3243737750
+LENS_MIN = 4148941383
+LENS_TILING = 4083908582
 LENS_SHADERS = {
     "gls_ch1glossopacityemissive",
     "gls_ch2glossopacityemissive",
@@ -433,6 +438,29 @@ def lens(kind, part, mat):
         and mat.params.shader_name in LENS_SHADERS
         and GLASS_TINT in mat.params.parameters
     )
+
+
+def masked_lens(mat):
+    switch = mat.params.parameters.get(LENS_MASK_ENABLED)
+    return mat.params.shader_name == "gls_ch1glossopacityemissive" and switch is not None and switch.value
+
+
+def lens_filter(src, tint, minimum):
+    """Bake the PC glass shader's red mask and linear tint before sRGB encoding."""
+    red = src if src.mode == "L" else src.getchannel("R")
+    # Pillow marks DXGI BC7_UNORM_SRGB with gamma metadata. Its bytes
+    # are still encoded. BC4_UNORM and RGBA8_UNORM are linear samples.
+    values = [i / 255 for i in range(256)]
+    if "gamma" in src.info:
+        values = [paint.srgb_to_linear(v) for v in values]
+    channels = [red.point([round(paint.linear_to_srgb(c * max(v, minimum)) * 255) for v in values]) for c in tint[:3]]
+    return Image.merge("RGB", channels).convert("RGBA")
+
+
+def atlas_uv(uv, x, y, w, h):
+    # Keep the bilinear footprint within this image, including both edges.
+    pixels = np.clip(uv * (w, h), 0.5, (w - 0.5, h - 0.5))
+    return [((x + u) / SIZE, (y + h - v) / SIZE) for u, v in pixels]
 
 
 def role(kind, part, mat):
@@ -541,6 +569,7 @@ class Sheets:
     def __init__(self, ns):
         self.ns = ns
         self.cells = {}
+        self.lens_cells = {}
         self.images = {}
         self.paths = {}
         self.counts = defaultdict(int)
@@ -578,11 +607,27 @@ class Sheets:
                 struct.pack_into("<I", data, 128, fmt - 1)
         return Image.open(io.BytesIO(data))
 
+    def lens_uv(self, params, tint, samples):
+        path, minimum = params[LENS_MASK].path, params[LENS_MIN].value
+        # Free sheet strip below the heater and rivet masks. At most three
+        # bindings per stock car, each at most 256 square (fh4-lenses.md).
+        key = path.casefold(), tint, minimum
+        cell = self.lens_cells.setdefault(key, len(self.lens_cells))
+        pos = 1280 + cell * 256, 1536
+        if pos not in self.images:
+            src = self.texture(path)
+            if max(src.size) > 256 or pos[0] + src.width > SIZE:
+                raise ValueError("FH4 lamp mask exceeds sheet space")
+            self.images[pos] = lens_filter(src, tint, minimum)
+        return atlas_uv(samples, *pos, *self.images[pos].size)
+
     def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
             # linear tint once for the Lights sRGB sampler.
             tint = mat.params.parameters[GLASS_TINT].value
+            if masked_lens(mat):
+                return self.lens_uv(mat.params.parameters, tint, samples)
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
             return self.solid(rgb, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
@@ -609,10 +654,8 @@ class Sheets:
                     im = Image.new("RGBA", src.size, colour or "white")
                     im.putalpha(src.convert("L"))
                 self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
-            # Keep the bilinear footprint within this image, including both edges.
             uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
-            pixels = np.clip(uv * (w, h), 0.5, (w - 0.5, h - 0.5))
-            return [((x + u) / SIZE, (y + h - v) / SIZE) for u, v in pixels]
+            return atlas_uv(uv, x, y, w, h)
         rgb = swatch(self.ns, mat)
         if rgb is None:
             self.unresolved.add(name)
@@ -939,8 +982,11 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
         else:
             heater = True
     samples = None
-    if heater or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
+    mask = lamp_lens and masked_lens(mat)
+    if mask or heater or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
         source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+        if mask:
+            source = source * mat.params.parameters[LENS_TILING].value
         xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
     uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
     vertices = [carbin.Vertex(tuple(p), u, u, tuple(n)) for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)]

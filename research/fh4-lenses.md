@@ -52,8 +52,8 @@ The new technique `detail_glass_fh4` takes the existing DSF native
 LensMultiply and LensReflect pair ([section 8](forza-lenses-re.md)).
 It gets no emitter of its own. The filter uses unit scale and zero bias,
 so a white tint leaves the light behind it unchanged. The existing DSF
-optics handle reflection, fog and broken glass. The FH4 constant goes
-into a single swatch encoded for the D3D sRGB sampler. Applying the
+optics handle reflection, fog and broken glass. The FH4 filter goes
+into a swatch or masked texture encoded for the D3D sRGB sampler. Applying the
 Xbox Xenos PWL conversion to these bytes again would give (255, 48, 25)
 for the red glass. The offline test `tests/test_fh4_lenses.py` traces
 the source float4 through a triangle, atlas layout and UV lookup. It
@@ -86,16 +86,50 @@ change. The five build controls have 40 changed meshes on HON_CivicR_04,
 101 on JAG_IPACE_18, 78 on MAZ_MX5_16, 35 on MAZ_RX7_97 and none on
 VW_94_IDR_18. These are source counts, independent of in-game visibility.
 
-## Remaining work
+## Glass transmission masks (confirmed-static)
 
-This transfers the base tint. FH4 normal maps, texture modulation and
-view-dependent coefficients remain outside the DSF glass model (#919).
 In `gls_ch1glossopacityemissive`, the branch on CB0[0][11].x
 (hash 3570293091) enables a texture factor on 136 of the 5,850 changed
-meshes, across 16 cars. The shader multiplies the tint by the larger
-of the red sample from T6[18] and CB0[0][6].x. On the RX-7 rear
-`clear_glass`, TXMP maps 3243737750 to slot 18
-(`maz_glass_tl_001_mask`), with a floor of 0.25 (4148941383). The
-current swatch retains only the base tint. A follow-up needs to carry
-the actual sampled mask and its UVs through packing. Missing lamp
-functions (#926) still require independent emitter evidence.
+meshes, across 16 cars. The pixel shader's first instructions include
+
+```text
+mul r0.xyzw, v0.xyxy, CB0[0][3].xyzw
+sample r0.x, r0.xyxx, T6[18].xyzw, S1[1]
+max r0.x, r0.x, CB0[0][6].x
+mul r1.xyz, r0.xxxx, CB0[0][0].xyzx
+```
+
+The branch selects either that product or the unmodified tint into
+r3.xyz, used by the final o1.xyz calculation. In the input signature
+v0.xy is TEXCOORD0. In CBMP the tiling vector at byte 48 is parameter
+4083908582 and the minimum at byte 96 is 4148941383. TXMP maps
+3243737750 to texture slot 18. Use the red channel, decode to linear
+for DXGI BC7_UNORM_SRGB and read BC4_UNORM and RGBA8_UNORM as linear.
+The importer bakes the maximum at each source texel before DSF filtering.
+FH4 applies it after sampling, so bilinear blends across the minimum
+and DSF block compression can still differ.
+
+All 25 distinct per-car bindings in `out/fh4-systems/lens-mask.log` use
+(1, 1) tiling. The source textures are 32 to 256 pixels square. The
+largest set in one car is three bindings (Trailcat and both Titans).
+The sheet has three unused 256-square slots starting at (1280, 1536)
+below the rivet and heater masks and above the solid swatches. Keep
+each binding at source resolution, keyed by texture path, tint and
+minimum, using the existing tiled triangle splitter and atlas UVs.
+Both flat and textured filters read the unmodified scene sheet from
+the LIGHTS_FH4 family, with no second Xbox transfer.
+
+For the RX-7 rear `clear_glass`, the red sample from
+`maz_glass_tl_001_mask` spans 0 to 220/255 and the minimum is 0.25.
+Multiplying by the linear tint 0.12743768 predicts sRGB bytes 50 to 93
+in each channel. The mesh replay in `out/fh4-systems/lens-verify.log`
+gave that range for both RX-7s and resolved all 136 masked meshes to
+native optics (126 textured, 10 swatches). The full RX-7 build in
+`out/fh4-systems/rx-verified.log` reports one lights#fh4 region at 1.000x
+and zero lint problems.
+
+## Remaining work
+
+FH4 normal maps, other shader layers and view-dependent coefficients
+remain outside this transfer (#919). Missing lamp functions (#926)
+still require independent emitter evidence.
