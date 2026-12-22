@@ -7,6 +7,7 @@ import contextlib
 import math
 import re
 import weakref
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -274,37 +275,67 @@ class TyreMap:
         return TyreMap(r_in, r_out, min(xs), max(xs), edges(round(360.0 / target)), edges(2))
 
     def uvs(self, tri) -> list[tuple[float, float]]:
-        a, b, c = tri
-        e1 = [b[k] - a[k] for k in range(3)]
-        e2 = [c[k] - a[k] for k in range(3)]
-        n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
-        length = math.sqrt(sum(q * q for q in n)) or 1.0
-        side = abs(n[0]) / length > 0.55
+        (ax, ay, az), (bx, by, bz), (cx, cy, cz) = tri
+        e1x, e1y, e1z = bx - ax, by - ay, bz - az
+        e2x, e2y, e2z = cx - ax, cy - ay, cz - az
+        nx = e1y * e2z - e1z * e2y
+        ny = e1z * e2x - e1x * e2z
+        nz = e1x * e2y - e1y * e2x
+        length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+        side = abs(nx) / length > 0.55
         edges = self.side_edges if side else self.tread_edges
-        cy, cz = sum(p[1] for p in tri), sum(p[2] for p in tri)
-        centre = math.degrees(math.atan2(cy, cz)) if abs(cy) + abs(cz) > 1e-9 else 0.0
-        centre = edges[0] + (centre - edges[0]) % 360.0
-        j = max(i for i in range(len(edges) - 1) if edges[i] <= centre + 1e-6)
+        sum_y = ay + by + cy
+        sum_z = az + bz + cz
+        centre = math.degrees(math.atan2(sum_y, sum_z)) if abs(sum_y) + abs(sum_z) > 1e-9 else 0.0
+        e0 = edges[0]
+        centre = e0 + (centre - e0) % 360.0
+        j = bisect_right(edges, centre + 1e-6, 0, len(edges) - 1) - 1
         lo, hi = edges[j], edges[j + 1]
-        ts = []
-        for p in tri:  # unwrapped next to the triangle's centre angle
-            ang = math.degrees(math.atan2(p[1], p[2]))
-            ang += 360.0 * round((centre - ang) / 360.0)
-            ts.append(min(1.0, max(0.0, (ang - lo) / (hi - lo))))
-        out = []
+        span = hi - lo
+        atan2 = math.atan2
+        degrees = math.degrees
+        a0 = degrees(atan2(ay, az))
+        a0 += 360.0 * round((centre - a0) / 360.0)
+        t0 = min(1.0, max(0.0, (a0 - lo) / span))
+        a1 = degrees(atan2(by, bz))
+        a1 += 360.0 * round((centre - a1) / 360.0)
+        t1 = min(1.0, max(0.0, (a1 - lo) / span))
+        a2 = degrees(atan2(cy, cz))
+        a2 += 360.0 * round((centre - a2) / 360.0)
+        t2 = min(1.0, max(0.0, (a2 - lo) / span))
         if side:
             cu, cv, ring_in, ring_out = TYRE_RING_UV
-            for p, t in zip(tri, ts):
-                f = min(1.0, max(0.0, (math.hypot(p[1], p[2]) - self.r_in) / (self.r_out - self.r_in)))
-                radius = ring_in + f * (ring_out - ring_in)
-                phi = math.pi * (1.0 - t)
-                out.append((cu + radius * math.cos(phi), cv - radius * math.sin(phi)))
-        else:
-            u0, u1, v0, v1 = TYRE_TREAD_UV
-            for p, t in zip(tri, ts):
-                f = (p[0] - self.x_min) / (self.x_max - self.x_min)
-                out.append((u0 + f * (u1 - u0), v0 + t * (v1 - v0)))
-        return out
+            r_in = self.r_in
+            r_span = self.r_out - r_in
+            ring_span = ring_out - ring_in
+            hypot = math.hypot
+            cos = math.cos
+            sin = math.sin
+            pi = math.pi
+            f0 = min(1.0, max(0.0, (hypot(ay, az) - r_in) / r_span))
+            rad0 = ring_in + f0 * ring_span
+            phi0 = pi * (1.0 - t0)
+            f1 = min(1.0, max(0.0, (hypot(by, bz) - r_in) / r_span))
+            rad1 = ring_in + f1 * ring_span
+            phi1 = pi * (1.0 - t1)
+            f2 = min(1.0, max(0.0, (hypot(cy, cz) - r_in) / r_span))
+            rad2 = ring_in + f2 * ring_span
+            phi2 = pi * (1.0 - t2)
+            return [
+                (cu + rad0 * cos(phi0), cv - rad0 * sin(phi0)),
+                (cu + rad1 * cos(phi1), cv - rad1 * sin(phi1)),
+                (cu + rad2 * cos(phi2), cv - rad2 * sin(phi2)),
+            ]
+        u0, u1, v0, v1 = TYRE_TREAD_UV
+        du = u1 - u0
+        dv = v1 - v0
+        x_min = self.x_min
+        x_span = self.x_max - x_min
+        return [
+            (u0 + ((ax - x_min) / x_span) * du, v0 + t0 * dv),
+            (u0 + ((bx - x_min) / x_span) * du, v0 + t1 * dv),
+            (u0 + ((cx - x_min) / x_span) * du, v0 + t2 * dv),
+        ]
 
 
 # --- wheel speed blur (research/wheels.md, "Speed blur") ---------------------------------
@@ -1440,6 +1471,64 @@ def _untextured_rotor(triangles, materials, joint, version: int, *, plain: bool)
     return triangles, roles
 
 
+_ROTOR_LAYOUT_CACHE: dict[tuple, tuple[tuple, tuple | None]] = {}
+
+
+def _rotor_layout(rotor, car_dir: Path | None, *, plain: bool):
+    from dsfforza.convert import forza_materials as fm
+
+    secs = tuple(rotor)
+    cacheable = car_dir is None or getattr(fm._decoded, "__module__", None) == fm.__name__
+    key = (
+        tuple(id(s) for s in secs),
+        tuple(s.version for s in secs),
+        str(car_dir) if car_dir is not None else None,
+        bool(plain),
+    )
+    if cacheable:
+        hit = _ROTOR_LAYOUT_CACHE.get(key)
+        if hit is not None and all(r() is s for r, s in zip(hit[0], secs, strict=True)):
+            return hit[1]
+    triangles, materials, uvs = _rotor_triangles_and_uvs(rotor)
+    if not triangles or _is_rotor_placeholder(triangles, uvs):
+        layout = None
+    else:
+        q_rad = _rotor_radial_quantisation(rotor)
+        joint = _rotor_hub_boundary(triangles, materials, q_rad)
+        version = rotor[0].version
+        tex = _sample_rotor_texture(triangles, uvs, car_dir, version)
+        if plain:  # wound like the carbin's own triangles
+            front = _winding(triangles)
+            if tex is not None:
+                triangles, roles = _plain_rotor_from_texture(triangles, materials, joint, tex, q_rad)
+            else:
+                triangles, roles = _untextured_rotor(triangles, materials, joint, version, plain=True)
+            triangles = [(ps if _winding([(ps, ns)]) == front else [ps[0], ps[2], ps[1]], ns) for ps, ns in triangles]
+        elif tex is not None:
+            roles = _textured_roles(triangles, materials, uvs, tex, q_rad)
+        else:
+            triangles, roles = _untextured_rotor(triangles, materials, joint, version, plain=False)
+        raw_verts: list[tuple[float, float, float, float, float, float]] = []
+        remap: dict = {}
+        indices: dict[str, list[int]] = {}
+        for (ps, ns), role in zip(triangles, roles, strict=True):
+            out = indices.setdefault(role, [])
+            for (x, y, z), (nx, ny, nz) in zip(ps, ns):
+                vkey = (x, y, z, nx, ny, nz)
+                idx = remap.get(vkey)
+                if idx is None:
+                    idx = len(raw_verts)
+                    remap[vkey] = idx
+                    raw_verts.append(vkey)
+                out.append(idx)
+        layout = (raw_verts, sorted(indices.items()), version)
+    if cacheable:
+        if len(_ROTOR_LAYOUT_CACHE) >= 32:
+            _ROTOR_LAYOUT_CACHE.clear()
+        _ROTOR_LAYOUT_CACHE[key] = (tuple(weakref.ref(s) for s in secs), layout)
+    return layout
+
+
 def brake_rotor_section(
     rotor,
     lod: int,
@@ -1456,49 +1545,23 @@ def brake_rotor_section(
     Turn 10's 8-triangle unit-square traffic placeholder pyramids return None. Full source
     geometry is kept unless `plain=True` (engine-limit fallback in port_car.build_car). The
     section's `plain` says which. None without triangles."""
-    triangles, materials, uvs = _rotor_triangles_and_uvs(rotor)
-    if not triangles or _is_rotor_placeholder(triangles, uvs):
+    layout = _rotor_layout(rotor, car_dir, plain=plain)
+    if layout is None:
         return None
-    q_rad = _rotor_radial_quantisation(rotor)
-    joint = _rotor_hub_boundary(triangles, materials, q_rad)
-    version = rotor[0].version
-    tex = _sample_rotor_texture(triangles, uvs, car_dir, version)
-    if plain:  # wound like the carbin's own triangles
-        front = _winding(triangles)
-        if tex is not None:
-            triangles, roles = _plain_rotor_from_texture(triangles, materials, joint, tex, q_rad)
-        else:
-            triangles, roles = _untextured_rotor(triangles, materials, joint, version, plain=True)
-        triangles = [(ps if _winding([(ps, ns)]) == front else [ps[0], ps[2], ps[1]], ns) for ps, ns in triangles]
-    elif tex is not None:
-        roles = _textured_roles(triangles, materials, uvs, tex, q_rad)
-    else:
-        triangles, roles = _untextured_rotor(triangles, materials, joint, version, plain=False)
+    raw_verts, sorted_indices, version = layout
     ax, rad = fit[0], fit[1]
     cx, cy, cz = fit[2:5] if len(fit) >= 5 else (0.0, 0.0, 0.0)
-    verts: list[carbin.Vertex] = []
-    remap: dict = {}
-    indices: dict[str, list[int]] = {}
-    for (ps, ns), role in zip(triangles, roles, strict=True):
-        out = indices.setdefault(role, [])
-        for (x, y, z), (nx, ny, nz) in zip(ps, ns):
-            key = (x, y, z, nx, ny, nz)
-            if key not in remap:
-                remap[key] = len(verts)
-                verts.append(
-                    carbin.Vertex(
-                        (cx + (x - cx) / ax, cy + y / rad, cz + z / rad),
-                        (0.0, 0.0),
-                        (0.0, 0.0),
-                        (nx * ax, ny * rad, nz * rad),
-                    )
-                )
-            out.append(remap[key])
+    z_uv = (0.0, 0.0)
+    Vertex = carbin.Vertex
+    verts = [
+        Vertex((cx + (x - cx) / ax, cy + y / rad, cz + z / rad), z_uv, z_uv, (nx * ax, ny * rad, nz * rad))
+        for x, y, z, nx, ny, nz in raw_verts
+    ]
     identity = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
-    subs = [carbin.SubSection(role, lod, 4, identity, idx) for role, idx in sorted(indices.items())]
+    subs = [carbin.SubSection(role, lod, 4, identity, list(idx)) for role, idx in sorted_indices]
     lo = tuple(min(v.position[k] for v in verts) for k in range(3))
     hi = tuple(max(v.position[k] for v in verts) for k in range(3))
-    section = carbin.Section(BRAKE_ROTOR_SECTION, (0.0, 0.0, 0.0), lo, hi, verts, verts, subs, rotor[0].version)
+    section = carbin.Section(BRAKE_ROTOR_SECTION, (0.0, 0.0, 0.0), lo, hi, verts, verts, subs, version)
     section.plain = plain
     return section
 
@@ -1711,10 +1774,10 @@ class WheelArches:
         # Keep the sections alive for as long as their IDs are in the bake cache.
         object.__setattr__(self, "body_ids", tuple(map(id, self.sections)))
 
-    def _body_tris(self) -> np.ndarray:
+    def _body_tris_and_x(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         hit = _ARCH_BODY_CACHE.get(self.body_ids)
         if hit is not None and len(hit[0]) == len(self.sections) and all(a is b for a, b in zip(hit[0], self.sections)):
-            return hit[1]
+            return hit[1], hit[2], hit[3]
         from dsfforza.convert import forza_materials as fm
 
         # The same finest exterior geometry for every wheel LOD (as in car._arch_fit_wheels).
@@ -1726,22 +1789,30 @@ class WheelArches:
             if sub.lod == lod and fm.classify(sub.material)[0] not in (fm.SKIP, fm.GLASS)
         ]
         body = np.concatenate(parts) if parts else np.empty((0, 3, 3))
+        if len(body):
+            body = body[np.isfinite(body).all((1, 2))]
+        body_min_x = body[:, :, 0].min(1) if len(body) else np.empty(0, dtype=np.float64)
+        body_max_x = body[:, :, 0].max(1) if len(body) else np.empty(0, dtype=np.float64)
         if len(_ARCH_BODY_CACHE) >= 8:
             _ARCH_BODY_CACHE.clear()
-        _ARCH_BODY_CACHE[self.body_ids] = (self.sections, body)
-        return body
+        _ARCH_BODY_CACHE[self.body_ids] = (self.sections, body, body_min_x, body_max_x)
+        return body, body_min_x, body_max_x
+
+    def _body_tris(self) -> np.ndarray:
+        return self._body_tris_and_x()[0]
 
     def frames(self):
         body = self._body_tris()
         # Placement turns about y. The negative DSF side turns back again (UPVH).
         return tuple((body - hub) * (side, 1, side) for hub, side in self.hubs)
 
-    def trees(self):
-        """Cached (_arch_tree(tri)) per hub (pre-filtered for finite triangles)."""
+    def trees(self, min_x: float | None = None):
+        """Cached (_arch_tree(tri)) per hub (pre-filtered for finite triangles and optional min_x)."""
+        q_min_x = math.floor(min_x * 10.0) / 10.0 if min_x is not None and math.isfinite(min_x) else None
         out = []
-        body = None
+        body = body_min_x = body_max_x = None
         for hub, side in self.hubs:
-            tkey = (self.body_ids, hub, side)
+            tkey = (self.body_ids, hub, side, q_min_x)
             hit = _ARCH_TREE_CACHE.get(tkey)
             if (
                 hit is not None
@@ -1751,11 +1822,21 @@ class WheelArches:
                 out.append(hit[1])
                 continue
             if body is None:
-                body = self._body_tris()
-            tri = (body - hub) * (side, 1, side)
-            tri = tri[np.isfinite(tri).all((1, 2))]
+                body, body_min_x, body_max_x = self._body_tris_and_x()
+            if q_min_x is not None and len(body):
+                if side > 0:
+                    sel = body[body_max_x >= hub[0] + q_min_x / side - 1e-9]
+                elif side < 0:
+                    sel = body[body_min_x <= hub[0] + q_min_x / side + 1e-9]
+                else:
+                    sel = body
+            else:
+                sel = body
+            tri = (sel - hub) * (side, 1, side) if len(sel) else np.empty((0, 3, 3))
+            if q_min_x is not None and len(tri):
+                tri = tri[tri[:, :, 0].max(1) >= q_min_x]
             tree = _arch_tree(tri) if len(tri) else None
-            if len(_ARCH_TREE_CACHE) >= 16:
+            if len(_ARCH_TREE_CACHE) >= 32:
                 _ARCH_TREE_CACHE.clear()
             _ARCH_TREE_CACHE[tkey] = (self.sections, tree)
             out.append(tree)
@@ -1989,7 +2070,13 @@ def wheel_skies(sections, lod: int, fit=(1.0, 1.0), *, arches=None) -> dict:
     if arches is None:
         skies = wheel_sky(points, normals, tris)
     else:
-        arch_data = arches.trees() if hasattr(arches, "trees") else arches.frames()
+        if isinstance(arches, WheelArches):
+            min_x = float(points[:, 0].min()) - WHEEL_AO_VOXEL if len(points) else None
+            arch_data = arches.trees(min_x=min_x)
+        elif hasattr(arches, "trees"):
+            arch_data = arches.trees()
+        else:
+            arch_data = arches.frames()
         skies = wheel_sky(points, normals, tris, arches=arch_data)
     out = dict(zip(keys, skies))
     if len(_wheel_sky_cache) > 32:

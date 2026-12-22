@@ -233,18 +233,31 @@ def dds_header(
 
 
 def dds_file(
-    rgba: bytes | bytearray,
+    rgba: bytes | bytearray | np.ndarray,
     width: int,
     height: int,
     mips: int = DEFAULT_MIPS,
     template: bytes | None = None,
     fourcc: bytes = b"DXT5",
     reuse: dict | None = None,
+    *,
+    skip_mip0_alpha: bool = False,
 ) -> bytes:
     """DXT5 (or DXT1) DDS with ``mips`` levels (top level included), box-filtered.
     reuse: a dict kept between calls (Texturing.dds): each level's texels and blocks, so a
     texture drawn again with a few texels changed encodes only the 4 x 4 blocks that changed
     (each block's encoding depends on its own texels only)."""
+    if reuse is None:
+        from dsfforza import _accel
+
+        fast = _accel.dds_encode_mips(
+            rgba, width, height, mips, is_dxt5=fourcc != b"DXT1", skip_mip0_alpha=skip_mip0_alpha
+        )
+        if fast is not None:
+            actual_mips, blocks = fast
+            return dds_header(width, height, actual_mips, template, fourcc) + blocks
+    if isinstance(rgba, np.ndarray):
+        rgba = rgba.tobytes()
     encode = encode_dxt1 if fourcc == b"DXT1" else encode_dxt5
     levels, level = [], (rgba, width, height)
     for n in range(mips):

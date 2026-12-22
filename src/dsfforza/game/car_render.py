@@ -747,14 +747,28 @@ def load_scene(
     triangle's lamp (Scene.lamp, from vertex semantic 9 byte 2 and the full entry's
     light table), for render_compare."""
 
+    from dsfforza.formats import chnk
+
     if isinstance(archive, tuple):
         vanilla_sp, chunk_path = Path(archive[0]), Path(archive[1])
-        with vanilla_sp.open("rb") as v_stream, chunk_path.open("rb") as c_stream:
+        with (
+            vanilla_sp.open("rb") as v_raw,
+            chunk_path.open("rb") as c_raw,
+            chnk.mapped_view(v_raw) as v_stream,
+            chnk.mapped_view(c_raw) as c_stream,
+        ):
             return _load_scene_direct(
-                vanilla_sp, v_stream, chunk_path, c_stream, interior=interior, entry=entry, mask=mask, physical=physical
+                vanilla_sp,
+                v_stream,
+                chunk_path,
+                c_stream,
+                interior=interior,
+                entry=entry,
+                mask=mask,
+                physical=physical,
             )
     archive = Path(archive)
-    with archive.open("rb") as stream:
+    with archive.open("rb") as raw_stream, chnk.mapped_view(raw_stream) as stream:
         return _load_scene(archive, stream, spool_id, entries, interior, entry, mask, physical)
 
 
@@ -793,10 +807,11 @@ def _parse_vehc_nonr(stream, orig):
 def load_silhouette(archive: Path, spool_id: int) -> Scene:
     """Clean exterior (kind 2) and rest-hub wheels, positions only (no texture or material
     decoding): the minimal Scene needed by coverage()."""
+    from dsfforza.formats import chnk
     from dsfforza.formats import vehicle_mesh as vm
 
     archive = Path(archive)
-    with archive.open("rb") as stream:
+    with archive.open("rb") as raw_stream, chnk.mapped_view(raw_stream) as stream:
         root_entries, by_id = _shallow_archive(archive, stream)
         entries = list(root_entries)
         idx0 = by_id[spool_id]
@@ -2524,6 +2539,49 @@ def _shade_studio(
     return diffuse * (1 - r) + env * r * occ_dir + spec_occ, f
 
 
+def _shade_material_slice(
+    mat: Material,
+    view: _View,
+    light,
+    nn,
+    uv_m,
+    occ_m,
+    ray_m,
+    ao_m,
+    lighting: Lighting,
+    lamp_m,
+    lamp_rgb,
+    forza_state,
+    fib_m,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    if mat.trim is not None:
+        return _shade_trim(
+            mat,
+            view,
+            light,
+            nn,
+            uv_m,
+            occ_m,
+            ray_m,
+            lighting,
+            fib_m if (fib_m is not None and mat.weave is not None) else None,
+        )
+    if mat.forza_lamp is not None:
+        from dsfforza.harness import forza_render as fr
+
+        return fr.shade_forza_opaque(mat, light, nn, uv_m, ray_m, lighting, forza_state, lamp_m, lamp_rgb), None
+    if mat.kind == "optics_backing":
+        return _shade_optics_backing(mat, light, nn, uv_m, ray_m, occ_m, lighting, lamp_m, lamp_rgb), None
+    if mat.shading is not None:
+        rgb, f = _shade_physical(mat, view, light, nn, uv_m, occ_m, ray_m, lighting)
+        if mat.emissive and lamp_rgb is not None and lamp_m is not None and mat.texture is not None:
+            on = lamp_m >= 0
+            if on.any():
+                rgb[on] += _sample(mat.texture, uv_m[on])[:, 3:4] * lamp_rgb[lamp_m[on]]
+        return rgb, f
+    return _shade_studio(mat, light, nn, uv_m, occ_m, ray_m, lighting, ao_m)
+
+
 def _shade(
     scene: Scene,
     view: _View,
@@ -2544,44 +2602,70 @@ def _shade(
     point's lamp index (-1 none) into lamp_rgb (L, 3) for the emissive materials."""
     out = np.zeros((len(n), 3), np.float32)
     fres = np.zeros(len(n), np.float32)
-    occlusion = _sky_occlusion(ao, n[:, 1])
-    for m in np.unique(mats):
-        sel = np.flatnonzero(mats == m)
-        mat = scene.materials[m]
-        if mat.trim is not None:
-            out[sel], fres[sel] = _shade_trim(
-                mat,
+    if not len(mats):
+        return out, fres
+    counts = np.bincount(mats, minlength=len(scene.materials))
+    present = np.flatnonzero(counts)
+    need_occ = (not lighting.ao_direct) or any(
+        scene.materials[m].trim is not None
+        or scene.materials[m].kind == "optics_backing"
+        or scene.materials[m].shading is not None
+        for m in present
+    )
+    occlusion = _sky_occlusion(ao, n[:, 1]) if need_occ else np.empty(len(n), np.float32)
+    if len(present) > 2:
+        order = np.argsort(mats, kind="mergesort")
+        n_s, uv_s, ao_s, ray_s = n[order], uv[order], ao[order], ray[order]
+        occ_s = occlusion[order] if need_occ else occlusion
+        lamp_s = lamp[order] if lamp is not None else None
+        fib_s = fibres[order] if fibres is not None else None
+        out_s = np.zeros((len(n), 3), np.float32)
+        fres_s = np.zeros(len(n), np.float32)
+        pos = 0
+        for m in present:
+            end = pos + int(counts[m])
+            rgb, f = _shade_material_slice(
+                scene.materials[m],
                 view,
                 light,
-                n[sel],
-                uv[sel],
-                occlusion[sel],
-                ray[sel],
+                n_s[pos:end],
+                uv_s[pos:end],
+                occ_s[pos:end],
+                ray_s[pos:end],
+                ao_s[pos:end],
                 lighting,
-                fibres[sel] if mat.weave is not None else None,
+                lamp_s[pos:end] if lamp_s is not None else None,
+                lamp_rgb,
+                forza_state,
+                fib_s[pos:end] if fib_s is not None else None,
             )
-            continue
-        if mat.forza_lamp is not None:
-            from dsfforza.harness import forza_render as fr
-
-            lp = lamp[sel] if lamp is not None else None
-            out[sel] = fr.shade_forza_opaque(mat, light, n[sel], uv[sel], ray[sel], lighting, forza_state, lp, lamp_rgb)
-            continue
-        if mat.kind == "optics_backing":
-            lp = lamp[sel] if lamp is not None else None
-            out[sel] = _shade_optics_backing(
-                mat, light, n[sel], uv[sel], ray[sel], occlusion[sel], lighting, lp, lamp_rgb
-            )
-            continue
-        if mat.shading is not None:
-            out[sel], fres[sel] = _shade_physical(mat, view, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting)
-            if mat.emissive and lamp_rgb is not None and lamp is not None and mat.texture is not None:
-                on = lamp[sel] >= 0
-                if on.any():
-                    a = _sample(mat.texture, uv[sel[on]])[:, 3:4]
-                    out[sel[on]] += a * lamp_rgb[lamp[sel[on]]]
-            continue
-        out[sel], fres[sel] = _shade_studio(mat, light, n[sel], uv[sel], occlusion[sel], ray[sel], lighting, ao[sel])
+            out_s[pos:end] = rgb
+            if f is not None:
+                fres_s[pos:end] = f
+            pos = end
+        out[order] = out_s
+        fres[order] = fres_s
+        return out, fres
+    for m in present:
+        sel = np.flatnonzero(mats == m)
+        rgb, f = _shade_material_slice(
+            scene.materials[m],
+            view,
+            light,
+            n[sel],
+            uv[sel],
+            occlusion[sel],
+            ray[sel],
+            ao[sel],
+            lighting,
+            lamp[sel] if lamp is not None else None,
+            lamp_rgb,
+            forza_state,
+            fibres[sel] if fibres is not None else None,
+        )
+        out[sel] = rgb
+        if f is not None:
+            fres[sel] = f
     return out, fres
 
 
@@ -3239,7 +3323,12 @@ def shade(
     for on, gtri in reversed(frame.layers):
         n, uv, ao, ray = _surface(scene, view, sx, sy, sw, on, gtri)
         mats = scene.mat[gtri]
-        for m in np.unique(mats):
+        present = (
+            np.flatnonzero(np.bincount(mats, minlength=len(scene.materials)))
+            if len(mats)
+            else np.empty(0, dtype=np.intp)
+        )
+        for m in present:
             sel = np.flatnonzero(mats == m)
             px = on[sel]
             mat = scene.materials[m]
@@ -3342,6 +3431,23 @@ def to_rgba(
     active: np.ndarray | None = None,
 ) -> np.ndarray:
     """(height, width, 4) uint8 straight-alpha RGBA of shade()'s linear colour."""
+    if lighting.exposure is None:
+        from dsfforza import _accel
+
+        use_tg = lighting.tint != (1.0, 1.0, 1.0) or lighting.gamma != 1.0
+        fast = _accel.car_render_to_rgba(
+            colour,
+            alpha,
+            width,
+            height,
+            lighting.tint,
+            lighting.gamma,
+            EXPOSURE,
+            use_tint_gamma=use_tg,
+            active=active,
+        )
+        if fast is not None:
+            return fast
     out = np.zeros((width * height, 4), np.uint8)
     if lighting.exposure is None:
         if active is not None:
@@ -3418,7 +3524,11 @@ def render(scene: Scene, camera: Camera = VANILLA_CAMERA, width: int = 900, heig
     colour, alpha = shade(scene, frame, GARAGE_STUDIO, shadow=False)
     hit = np.flatnonzero(frame.tri >= 0)
     if frame.layers:
-        active = np.unique(np.concatenate([hit, *(on for on, _ in frame.layers)]))
+        active_mask = np.zeros(width * height, bool)
+        active_mask[hit] = True
+        for on, _ in frame.layers:
+            active_mask[on] = True
+        active = np.flatnonzero(active_mask)
     else:
         active = hit
     rgba = to_rgba(colour, alpha, width, height, GARAGE_STUDIO, active=active)

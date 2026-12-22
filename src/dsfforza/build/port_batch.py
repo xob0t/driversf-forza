@@ -1454,6 +1454,12 @@ class MultiStream:
     def __init__(self, first: Path):
         self.parts: list[tuple[int, int, object]] = []
         self.starts: list[int] = []  # each part's start, ascending (bisect: a merge reads millions of leaves)
+        self._mmaps: list[object | None] = []
+        self._mvs: list[memoryview | None] = []
+        self._mmap_failed: list[bool] = []
+        self._last_k = -1
+        self._last_start = 0
+        self._last_end = 0
         self.size = 0
         self.pos = 0
         self.add(first)
@@ -1466,6 +1472,9 @@ class MultiStream:
         base = self.size
         self.parts.append((base, base + size, handle))
         self.starts.append(base)
+        self._mmaps.append(None)
+        self._mvs.append(None)
+        self._mmap_failed.append(False)
         self.size += -(-size // 0x1000) * 0x1000
         return base
 
@@ -1475,6 +1484,70 @@ class MultiStream:
 
     def tell(self) -> int:
         return self.pos
+
+    def _ensure_part_view(self, k: int) -> memoryview | None:
+        mv = self._mvs[k]
+        if mv is not None:
+            return mv
+        if sys.platform == "emscripten" or self._mmap_failed[k]:
+            return None
+        import mmap
+
+        _, _, handle = self.parts[k]
+        try:
+            saved = handle.tell()
+            mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            # On Windows, mmap.mmap(fd, 0) resets the OS file pointer to 0 without invalidating
+            # BufferedReader's internal buffer; flush the buffer and restore the exact position.
+            handle.seek(0, 2)
+            handle.seek(saved)
+            mv = memoryview(mm)
+        except (OSError, ValueError):
+            self._mmap_failed[k] = True
+            return None
+        self._mmaps[k] = mm
+        self._mvs[k] = mv
+        return mv
+
+    def view_part(self, pos: int) -> tuple[memoryview, int] | None:
+        """Return a cached read-only `(memoryview, part_start)` for the file containing `pos`, or None."""
+        if sys.platform == "emscripten":
+            return None
+        if self._last_k >= 0 and self._last_start <= pos < self._last_end:
+            mv = self._ensure_part_view(self._last_k)
+            return (mv, self._last_start) if mv is not None else None
+        k = bisect.bisect_right(self.starts, pos) - 1
+        if k < 0:
+            return None
+        start, end, _ = self.parts[k]
+        if not start <= pos < end:
+            return None
+        self._last_k, self._last_start, self._last_end = k, start, end
+        mv = self._ensure_part_view(k)
+        return (mv, start) if mv is not None else None
+
+    def read_slice(self, pos: int, n: int) -> bytes:
+        """Read `n` bytes starting at `pos` without mutating `self.pos`, using cached mmap slices on desktop."""
+        if n <= 0:
+            return b""
+        if self._last_k >= 0 and self._last_start <= pos < self._last_end:
+            k = self._last_k
+            start, end, handle = self.parts[k]
+        else:
+            k = bisect.bisect_right(self.starts, pos) - 1
+            if k < 0:
+                return b""
+            start, end, handle = self.parts[k]
+            if not pos < end:
+                return b""
+            self._last_k, self._last_start, self._last_end = k, start, end
+        avail = min(n, end - pos)
+        mv = self._ensure_part_view(k)
+        if mv is not None:
+            off = pos - start
+            return bytes(mv[off : off + avail])
+        handle.seek(pos - start)
+        return handle.read(avail)
 
     def read(self, n: int = -1) -> bytes:
         """Up to n bytes from the current position, within the file it falls in (b"" between
@@ -1487,8 +1560,15 @@ class MultiStream:
             return b""
         if n < 0:
             n = end - self.pos
+        avail = min(n, end - self.pos)
+        mv = self._ensure_part_view(k)
+        if mv is not None:
+            off = self.pos - start
+            data = bytes(mv[off : off + avail])
+            self.pos += len(data)
+            return data
         handle.seek(self.pos - start)
-        data = handle.read(min(n, end - self.pos))
+        data = handle.read(avail)
         self.pos += len(data)
         return data
 
@@ -1517,6 +1597,15 @@ class MultiStream:
         return mm, start
 
     def close(self) -> None:
+        for mv in self._mvs:
+            if mv is not None:
+                mv.release()
+        self._mvs.clear()
+        for mm in self._mmaps:
+            if mm is not None:
+                mm.close()
+        self._mmaps.clear()
+        self._mmap_failed.clear()
         for _, _, handle in self.parts:
             handle.close()
 
@@ -2872,7 +2961,8 @@ def plan_build(args, dsf: Path, isos: list[Path], cars: dict, dbs: dict[str, Pat
 
 def warm_caches(dsf: Path, port_args) -> None:
     """Fill the caches every worker reads once, so the workers only read them: the host
-    survey, the handling fleet (--handling dsf) and the vanilla sound banks' index."""
+    survey, the handling fleet (--handling dsf), the vanilla sound banks' index, and the
+    interior glass donor library (preventing an N-worker rebuild race on a fresh commit)."""
     from dsfforza.build import host_select
 
     host_select.survey(dsf)
@@ -2884,6 +2974,11 @@ def warm_caches(dsf: Path, port_args) -> None:
         from dsfforza.convert import engine_sound
 
         engine_sound.vanilla_index(dsf)  # templates and reserved Wwise IDs (out/cache/sound/vanilla-banks.json)
+    if not getattr(port_args, "no_cockpit", False):
+        from dsfforza.convert import glass
+
+        with dsf.open("rb") as stream:
+            glass.donor_library(stream)
 
 
 def build_jobs(
@@ -3084,6 +3179,113 @@ def open_pack_reuse(args, dsf: Path, out_dir: Path, root_limit: int, reuse: Reus
     return pack_reuse.PackReuse(out_dir, reuse.sources if reuse is not None else [], settings, store=store)
 
 
+def _run_lint_gui_packages(
+    args,
+    dsf: Path,
+    out_dir: Path,
+    archive: Path,
+    cars_out: list[dict],
+    failed: list[dict],
+    merged: dict,
+    port_args,
+    port_options: list[str],
+    pack,
+    timings: dict,
+    progress,
+) -> bool:
+    """Run lint, GUI assets, and optional pipelined `.dsfcar` packaging; returns True if packages committed."""
+    overlap_lint_gui = (
+        args.gui
+        and (getattr(args, "no_archive", False) or getattr(args, "packages", False))
+        and getattr(args, "jobs", 1) >= 2
+    )
+    pipeline_packages = args.gui and getattr(args, "packages", False) and getattr(args, "jobs", 1) >= 2
+    pkg_builder = pack.version if pack is not None else builder_version.current()
+    pkg_pool = None
+    pkg_fut = None
+
+    def _start_packages_async(images_snapshot: dict[str, object] | None = None) -> None:
+        nonlocal pkg_pool, pkg_fut
+        if not pipeline_packages or pkg_fut is not None:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        pkg_pool = ThreadPoolExecutor(max_workers=1)
+        pkg_fut = pkg_pool.submit(
+            _stage_packages,
+            args,
+            out_dir,
+            cars_out,
+            progress,
+            builder=pkg_builder,
+            pack=pack,
+            image_cache=images_snapshot,
+        )
+
+    on_pics = _start_packages_async if pipeline_packages else None
+    committed = False
+    primary_failed = False
+    try:
+        if overlap_lint_gui:
+            from concurrent.futures import ThreadPoolExecutor
+
+            manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                lint_fut = pool.submit(lint_merged, args, dsf, out_dir, archive, cars_out, merged, pack, timings)
+                build_gui(
+                    args,
+                    dsf,
+                    out_dir,
+                    archive,
+                    manifest_path,
+                    cars_out,
+                    merged,
+                    pack,
+                    timings,
+                    on_pictures_ready=on_pics,
+                )
+                lint_fut.result()
+            report_lint(cars_out, progress)
+            write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
+        else:
+            lint_merged(args, dsf, out_dir, archive, cars_out, merged, pack, timings)
+            report_lint(cars_out, progress)
+            manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
+            if args.gui:
+                build_gui(
+                    args,
+                    dsf,
+                    out_dir,
+                    archive,
+                    manifest_path,
+                    cars_out,
+                    merged,
+                    pack,
+                    timings,
+                    on_pictures_ready=on_pics,
+                )
+    except BaseException:
+        primary_failed = True
+        raise
+    finally:
+        if pkg_fut is not None:
+            try:
+                if primary_failed or timings.get("gui_error"):
+                    with contextlib.suppress(BaseException):
+                        pkg_fut.result()
+                    _abort_staged_packages(out_dir, drop_existing=False)
+                else:
+                    stage_result = pkg_fut.result()
+                    _commit_staged_packages(out_dir, stage_result, timings, progress)
+                    committed = True
+            finally:
+                if pkg_pool is not None:
+                    pkg_pool.shutdown(wait=True)
+        elif pkg_pool is not None:
+            pkg_pool.shutdown(wait=True)
+    return committed
+
+
 def finish(
     args,
     dsf: Path,
@@ -3109,10 +3311,20 @@ def finish(
     verify = copy.deepcopy((ok, failed)) if pack is not None and getattr(args, "verify_pack", False) else None
     reused = take_whole_pack(pack, ok, work, timings, progress)
     merged: dict = {}
+    packages_done = False
+    if pack is None:
+        from dsfforza.build import pack_reuse
+
+        # --no-pack-reuse / pack=None: drop any older pack record BEFORE lint/gui/packages
+        # so neither gui_assets nor dsfcar.pack reads stale cached images or package indices.
+        (out_dir / pack_reuse.FOLDER / pack_reuse.RECORD).unlink(missing_ok=True)
+        (out_dir / pack_reuse.FOLDER / "packages.index.json").unlink(missing_ok=True)
     if reused is not None:
         cars_out, merge_failed = reused
         failed += merge_failed
         emit_failures(progress, merge_failed)
+        report_lint(cars_out, progress)
+        write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
     else:
         cars_out, merge_failed = merge_built(args, dsf, archive, ok, work, merged, timings, progress)
         failed += merge_failed
@@ -3122,11 +3334,9 @@ def finish(
                 pack.forget()
             write_report(out_dir, archive, [], failed, timings, started, args, results)
             raise SystemExit("no car could be merged")
-        lint_merged(args, dsf, out_dir, archive, cars_out, merged, pack, timings)
-    report_lint(cars_out, progress)
-    manifest_path = write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
-    if args.gui and reused is None:
-        build_gui(args, dsf, out_dir, archive, manifest_path, cars_out, merged, pack, timings)
+        packages_done = _run_lint_gui_packages(
+            args, dsf, out_dir, archive, cars_out, failed, merged, port_args, port_options, pack, timings, progress
+        )
     if pack is not None:
         t = time.time()
         pack.save(
@@ -3136,14 +3346,7 @@ def finish(
         )
         timings["pack_record"] = round(time.time() - t, 1)
         timings["pack_reuse_stats"] = pack.stats
-    else:
-        from dsfforza.build import pack_reuse
-
-        # --no-pack-reuse / pack=None: drop any older pack record so later reuse or dsfcar.pack
-        # doesn't read stale cached images or metadata from a prior build in the same folder.
-        (out_dir / pack_reuse.FOLDER / pack_reuse.RECORD).unlink(missing_ok=True)
-        (out_dir / pack_reuse.FOLDER / "packages.index.json").unlink(missing_ok=True)
-    if getattr(args, "packages", False):
+    if getattr(args, "packages", False) and not packages_done and not timings.get("gui_error"):
         write_packages(
             args,
             out_dir,
@@ -3313,7 +3516,7 @@ def write_manifest(
         },
     }
     manifest_path = out_dir / "dngvehicles.json"
-    manifest_path.write_text(json.dumps(manifest, indent=1, default=str) + "\n", encoding="utf-8")
+    _fs.write_atomic(manifest_path, json.dumps(manifest, indent=1, default=str) + "\n")
     (out_dir / "dngvehicles.lua").write_text(port_car.lua_snippet(manifest), encoding="utf-8", newline="\n")
     return manifest_path
 
@@ -3344,7 +3547,17 @@ class _PictureWriter:
 
 
 def build_gui(
-    args, dsf: Path, out_dir: Path, archive: Path, manifest: Path, cars: list[dict], merged: dict, pack, timings: dict
+    args,
+    dsf: Path,
+    out_dir: Path,
+    archive: Path,
+    manifest: Path,
+    cars: list[dict],
+    merged: dict,
+    pack,
+    timings: dict,
+    *,
+    on_pictures_ready=None,
 ) -> None:
     """--gui: gui.sp, Fonts.fchunk and hud.lua into out_dir/gui (gui_assets.build), the
     garage pictures drawn from the merged archive or, without it, from Shards. A failure
@@ -3380,6 +3593,7 @@ def build_gui(
             # The disc images by title (logos, names): any file names, FH1 not needed.
             isos=gui_isos(args),
             cache=cache,
+            on_pictures_ready=on_pictures_ready,
         )
     except Exception as error:  # noqa: BLE001 - reported; the archive is still usable without pictures
         print(f"gui assets failed: {type(error).__name__}: {error}")
@@ -3411,23 +3625,36 @@ def move_stale_gui(out_dir: Path, timings: dict) -> None:
 PACKAGES = "packages"  # <build>/packages/<key>.dsfcar (--packages)
 
 
-def write_packages(
+def _abort_staged_packages(out_dir: Path, *, drop_existing: bool = True) -> None:
+    """Remove staged `packages.new/` and `packages.index.json.new` (and optionally `packages/`)."""
+    import shutil
+
+    from dsfforza.build import dsfcar, pack_reuse
+
+    staged = out_dir / (PACKAGES + ".new")
+    folder = out_dir / PACKAGES
+    pkg_index = out_dir / pack_reuse.FOLDER / dsfcar.PACKAGE_INDEX
+    staged_index = pkg_index.with_name(pkg_index.name + ".new")
+    shutil.rmtree(staged, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        staged_index.unlink(missing_ok=True)
+    if drop_existing:
+        shutil.rmtree(folder, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            pkg_index.unlink(missing_ok=True)
+
+
+def _stage_packages(
     args,
     out_dir: Path,
     cars: list[dict],
-    timings: dict,
     progress,
     *,
     builder: str | None = None,
     pack=None,
-) -> None:
-    """--packages: one .dsfcar per car (src/dsfforza/build/dsfcar.py) in <build>/packages, from
-    work/<media>.chnk, the manifest, and the pack step's pictures and images (so after
-    pack.save and before --clean-work). They are written to packages.new and swapped in
-    whole, so <build>/packages is always one build's complete set. On a failure the build
-    stands (as for the GUI step), but the packages go, the earlier ones included (they don't
-    match this build), and the report says why (timings packages_error): install.ps1 and
-    dsff install refuse such a build (they install only packages)."""
+    image_cache: dict[str, object] | None = None,
+) -> dict:
+    """Stage `.dsfcar` packages into `<build>/packages.new` without modifying `<build>/packages`."""
     import shutil
 
     from dsfforza.build import dsfcar, pack_reuse
@@ -3452,8 +3679,6 @@ def write_packages(
                 for m, info in pack.chunks.items()
                 if isinstance(info, dict) and isinstance(info.get("sha256"), str)
             }
-        else:
-            pkg_index.unlink(missing_ok=True)
         written = pack_all(
             out_dir,
             [c["media"] for c in cars],
@@ -3464,23 +3689,76 @@ def write_packages(
             reuse_index_path=reuse_index_path,
             chunk_digests=chunk_digests,
             compression=getattr(args, "car_compression", None),
+            image_cache=image_cache,
+            jobs=getattr(args, "jobs", None),
         )
-        shutil.rmtree(folder, ignore_errors=True)
-        staged.replace(folder)
-        if reuse_index_path is not None and staged_index.is_file():
-            staged_index.replace(pkg_index)
-        timings["packages"] = len(written)
+        return {
+            "ok": True,
+            "count": len(written),
+            "staged": staged,
+            "reuse_index_path": reuse_index_path,
+            "staged_index": staged_index,
+            "pkg_index": pkg_index,
+            "seconds": round(time.time() - t, 1),
+        }
     except Exception as error:  # noqa: BLE001 - reported; the archive and gui/ are still usable
-        shutil.rmtree(staged, ignore_errors=True)
-        shutil.rmtree(folder, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            staged_index.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            pkg_index.unlink(missing_ok=True)
+        return {
+            "ok": False,
+            "error": error,
+            "seconds": round(time.time() - t, 1),
+        }
+
+
+def _commit_staged_packages(out_dir: Path, stage: dict, timings: dict, progress) -> None:
+    """Atomically swap `packages.new` into `packages` (or clean up & report error on failure)."""
+    import shutil
+
+    folder = out_dir / PACKAGES
+    if not stage.get("ok"):
+        error = stage["error"]
+        _abort_staged_packages(out_dir, drop_existing=True)
         print(f"packages failed: {type(error).__name__}: {error} (no packages for this build)")
         timings["packages_error"] = f"{type(error).__name__}: {error}"
         emit(progress, "packages_failed", error=timings["packages_error"])
-    timings["packages_s"] = round(time.time() - t, 1)
+        timings["packages_s"] = stage["seconds"]
+        return
+    try:
+        shutil.rmtree(folder, ignore_errors=True)
+        stage["staged"].replace(folder)
+        if stage["reuse_index_path"] is not None and stage["staged_index"].is_file():
+            stage["staged_index"].replace(stage["pkg_index"])
+        else:
+            with contextlib.suppress(OSError):
+                stage["pkg_index"].unlink(missing_ok=True)
+        timings["packages"] = stage["count"]
+    except Exception as error:  # noqa: BLE001 - reported; the archive and gui/ are still usable
+        _abort_staged_packages(out_dir, drop_existing=True)
+        print(f"packages failed: {type(error).__name__}: {error} (no packages for this build)")
+        timings["packages_error"] = f"{type(error).__name__}: {error}"
+        emit(progress, "packages_failed", error=timings["packages_error"])
+    timings["packages_s"] = stage["seconds"]
+
+
+def write_packages(
+    args,
+    out_dir: Path,
+    cars: list[dict],
+    timings: dict,
+    progress,
+    *,
+    builder: str | None = None,
+    pack=None,
+    image_cache: dict[str, object] | None = None,
+) -> None:
+    """--packages: one .dsfcar per car (src/dsfforza/build/dsfcar.py) in <build>/packages, from
+    work/<media>.chnk, the manifest, and the pack step's pictures and images (so after
+    pack.save and before --clean-work). They are written to packages.new and swapped in
+    whole, so <build>/packages is always one build's complete set. On a failure the build
+    stands (as for the GUI step), but the packages go, the earlier ones included (they don't
+    match this build), and the report says why (timings packages_error): install.ps1 and
+    dsff install refuse such a build (they install only packages)."""
+    stage = _stage_packages(args, out_dir, cars, progress, builder=builder, pack=pack, image_cache=image_cache)
+    _commit_staged_packages(out_dir, stage, timings, progress)
 
 
 def pack_all(
@@ -3494,6 +3772,8 @@ def pack_all(
     reuse_index_path: Path | None = None,
     chunk_digests: dict[str, str] | None = None,
     compression: str | None = None,
+    image_cache: dict[str, object] | None = None,
+    jobs: int | None = None,
 ) -> list[Path]:
     """dsfcar.pack for every car, or ValueError when a car got no package."""
     from dsfforza.build import dsfcar
@@ -3507,6 +3787,10 @@ def pack_all(
         kwargs["chunk_digests"] = chunk_digests
     if compression is not None:
         kwargs["compression"] = compression
+    if image_cache is not None:
+        kwargs["image_cache"] = image_cache
+    if jobs is not None:
+        kwargs["jobs"] = jobs
     written = dsfcar.pack(out_dir, media, folder, isos=isos, builder=builder, **kwargs)
     if len(written) != len(media):
         raise ValueError(f"{len(written)} packages for {len(media)} cars")

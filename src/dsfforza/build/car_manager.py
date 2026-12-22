@@ -1054,7 +1054,7 @@ class Manager:
         if not sound_ids:
             return
         parts: list[str] = []
-        arch_shared = sorted(f"{i:08x}" for i in (sound_ids & archive_sound_ids(self.archive, game=self.game)))
+        arch_shared = sorted(f"{i:08x}" for i in (sound_ids & archive_sound_ids(self.archive, game=self.gui_base)))
         if arch_shared:
             parts.append(f"{self.archive} ({_format_sound_sample(arch_shared)})")
         by_car: dict[str, list[str]] = {}
@@ -1366,13 +1366,20 @@ class Manager:
 
     # --- commands ---
 
-    def install(self, package: Path, *, force: bool = False) -> str:
+    def install(
+        self,
+        package: Path,
+        *,
+        force: bool = False,
+        summary: dsfcar.CarSpSummary | None = None,
+    ) -> str:
         """Install or upgrade one package; returns its key.
 
         `force` allows downgrading over a newer installed version; it never bypasses plugin,
         case-folded key, model-ID or resource/part UID clash refusals.
+        `summary`, when given for a freshly built package, skips redundant DSFZ re-inflation.
         """
-        manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(package)
+        manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(package, summary=summary)
         return self._install_loaded(
             manifest,
             car_sp,

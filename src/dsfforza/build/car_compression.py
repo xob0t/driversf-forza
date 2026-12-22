@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import io
 import struct
+import sys
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from dsfforza.formats import vehicle_spool
@@ -274,11 +276,70 @@ def inflate_entry(data: bytes | bytearray | memoryview, entry: DsfzEntryInfo) ->
     return out
 
 
+def _compress_vehc_entries(
+    mv: memoryview, n: int, level: int, *, parallel: bool = True, max_workers: int | None = None
+) -> tuple[list[tuple[bytes, int, int, int, int, int, int, int, bytes, bytes, int, int]], int]:
+    """Read, validate, and raw-DEFLATE the 3 VEHC entries (in parallel on desktop for >=128 KiB)."""
+    raw_entries: list[tuple[bytes, int, int, int, int, int, int, int, bytes, memoryview, int]] = []
+    peak = 0
+    total_span = 0
+    for i in range(KINDS):
+        tag_b, offset, ver, name_len, align_log2, flag, size = ENTRY.unpack_from(mv, HEADER.size + i * ENTRY.size)
+        span = _entry_span_raw(size, name_len, align_log2)
+        if offset + span > n:
+            raise ValueError(f"car.sp VEHC {i} ends past file")
+        nonr = _vehc_nonr_size(mv, offset, size)
+        payload = mv[offset : offset + span]
+        name_raw = bytes(mv[offset + size : offset + size + name_len]) if name_len else b""
+        peak = max(peak, (span + vehicle_spool.SECTOR - 1) & -vehicle_spool.SECTOR)
+        total_span += span
+        raw_entries.append((tag_b, offset, ver, name_len, align_log2, flag, size, nonr, name_raw, payload, span))
+
+    def _compress_one(payload: memoryview) -> tuple[bytes, int]:
+        return _deflate_raw(payload, level=level), zlib.crc32(payload) & 0xFFFFFFFF
+
+    # Parallelize the 3 independent GIL-releasing zlib streams on desktop (100% bit-identical),
+    # leasing slots from the shared jobpool and honoring max_workers so --jobs and active holds
+    # are never exceeded.
+    want = 1
+    if parallel and sys.platform != "emscripten" and total_span >= (128 << 10):
+        from dsfforza.build import jobpool
+
+        cap = max(1, jobpool.capacity())
+        limit = KINDS if max_workers is None else max(1, max_workers)
+        want = min(KINDS, limit, cap)
+    if want > 1:
+        from dsfforza.build import jobpool
+
+        slots = jobpool.lease("car_compression", want, 0)
+        try:
+            if len(slots) > 1:
+                with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+                    comp_crc = list(pool.map(_compress_one, (item[9] for item in raw_entries)))
+            else:
+                comp_crc = [_compress_one(item[9]) for item in raw_entries]
+        finally:
+            for slot in slots:
+                slot.release()
+    else:
+        comp_crc = [_compress_one(item[9]) for item in raw_entries]
+
+    packed = [
+        (tag_b, offset, ver, name_len, align_log2, flag, size, nonr, name_raw, comp, span, crc)
+        for (tag_b, offset, ver, name_len, align_log2, flag, size, nonr, name_raw, _payload, span), (comp, crc) in zip(
+            raw_entries, comp_crc, strict=True
+        )
+    ]
+    return packed, peak
+
+
 def compress_car_sp(
     plain_car_sp: bytes | bytearray | memoryview,
     mode: str = DEFAULT,
     *,
     level: int = DEFLATE_LEVEL,
+    parallel: bool = True,
+    max_workers: int | None = None,
 ) -> bytes:
     """Encode a plain CHNK v3/v4 car.sp as DSFZ v1 (or return bytes unchanged when mode=='off')."""
     resolved = normalize_mode(mode)
@@ -301,20 +362,7 @@ def compress_car_sp(
         raise ValueError("car.sp VSCT entry invalid")
     vsct = bytes(mv[vsct_entry.offset : vsct_entry.offset + vsct_entry.size])
 
-    packed_entries: list[tuple[bytes, int, int, int, int, int, int, int, bytes, bytes, int, int]] = []
-    peak = 0
-    for i in range(KINDS):
-        tag_b, offset, ver, name_len, align_log2, flag, size = ENTRY.unpack_from(mv, HEADER.size + i * ENTRY.size)
-        span = _entry_span_raw(size, name_len, align_log2)
-        if offset + span > n:
-            raise ValueError(f"car.sp VEHC {i} ends past file")
-        nonr = _vehc_nonr_size(mv, offset, size)
-        payload = mv[offset : offset + span]
-        name_raw = bytes(mv[offset + size : offset + size + name_len]) if name_len else b""
-        comp = _deflate_raw(payload, level=level)
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
-        peak = max(peak, (span + vehicle_spool.SECTOR - 1) & -vehicle_spool.SECTOR)
-        packed_entries.append((tag_b, offset, ver, name_len, align_log2, flag, size, nonr, name_raw, comp, span, crc))
+    packed_entries, peak = _compress_vehc_entries(mv, n, level, parallel=parallel, max_workers=max_workers)
 
     expected_root = vehicle_spool.root_version(peak)
     if root.version != expected_root:

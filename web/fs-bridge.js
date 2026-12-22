@@ -524,6 +524,134 @@ export class DirectoryGameSource {
     await this.removePath(`dsfcars/cars/${key}`);
   }
 
+  async _removeEmptyDir(parentRelPath, dirName) {
+    if (!this.writable) return;
+    const parent = parentRelPath
+      ? await resolveHandle(this.rootHandle, parentRelPath, "directory")
+      : this.rootHandle;
+    if (!parent) return;
+    const child = await findChildCaseInsensitive(parent, dirName, "directory");
+    if (!child) return;
+    // Non-recursive removeEntry fails atomically if a concurrent build creates an entry inside.
+    await parent.removeEntry(child.name, { recursive: false }).catch(() => {});
+  }
+
+  /**
+   * Stage car files under `dsfcars/.staging/<stageId>/<key>/<name>` so existing live installs
+   * under `dsfcars/cars/<key>/` are never overwritten before manager validation & clash checks pass,
+   * and concurrent builds cannot overwrite each other's staged files.
+   * Waits for every member write to settle and close before cleaning up partial files on error.
+   */
+  async writeStagedCarFiles(key, entries, stageId = "default") {
+    if (!this.writable) {
+      throw new Error("Game folder was opened read-only");
+    }
+    const sid = String(stageId || "default");
+    if (!sid || sid === "." || sid === ".." || /[\\/]/.test(sid)) {
+      throw new Error(`Invalid stageId: ${sid}`);
+    }
+    const list = entries instanceof Map ? Array.from(entries.entries()) : Array.from(entries || []);
+    try {
+      const stageDir = await ensureDir(this.rootHandle, ["dsfcars", ".staging", sid, String(key)]);
+      const settled = await Promise.allSettled(
+        list.map(async ([fileName, data]) => {
+          const handle = await stageDir.getFileHandle(fileName, { create: true });
+          const writable = await handle.createWritable();
+          try {
+            await writable.write(data);
+          } finally {
+            await writable.close();
+          }
+        }),
+      );
+      const rejected = settled.find((r) => r.status === "rejected");
+      if (rejected) throw rejected.reason;
+    } catch (err) {
+      await this.discardStagedCarFiles([key], sid).catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * Verify and commit previously staged car directories (`dsfcars/.staging/<stageId>/<key>/`)
+   * into live `dsfcars/cars/<key>/` after manager validation succeeds, then remove staging dirs.
+   * Rejects missing staged directories/files or SHA-256 mismatches BEFORE touching live installs,
+   * retaining only lightweight `File` snapshots during preflight so batch RAM stays O(1).
+   */
+  async commitStagedCarFiles(keys, options = {}) {
+    if (!this.writable) {
+      throw new Error("Game folder was opened read-only");
+    }
+    const sid = typeof options === "string" ? options : String(options?.stageId || "default");
+    const expectedMap =
+      options && typeof options === "object" && options.expectedCarSpSha256 instanceof Map
+        ? options.expectedCarSpSha256
+        : null;
+    const keyList = Array.from(keys || []);
+
+    const stagedFilesByKey = [];
+    for (const key of keyList) {
+      const stageDir = await resolveHandle(this.rootHandle, `dsfcars/.staging/${sid}/${key}`, "directory");
+      if (!stageDir) {
+        throw new Error(`Missing staged directory for ${key}`);
+      }
+      const fileEntries = [];
+      let carSpFile = null;
+      let hasManifest = false;
+      for await (const [name, handle] of stageDir.entries()) {
+        if (handle.kind !== "file") continue;
+        const f = await handle.getFile();
+        fileEntries.push([name, f]);
+        const low = name.toLowerCase();
+        if (low === "car.sp") carSpFile = f;
+        else if (low === "car.json") hasManifest = true;
+      }
+      if (!hasManifest || !carSpFile) {
+        throw new Error(`Incomplete staged files for ${key}`);
+      }
+      const expectedSha = expectedMap?.get(key);
+      if (expectedSha) {
+        const digestBuf = await crypto.subtle.digest("SHA-256", await carSpFile.arrayBuffer());
+        const actualSha = Array.from(new Uint8Array(digestBuf))
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+        if (actualSha !== String(expectedSha).toLowerCase()) {
+          throw new Error(`Staged car.sp changed before commit for ${key}`);
+        }
+      }
+      stagedFilesByKey.push([key, fileEntries]);
+    }
+
+    const stamps = new Map();
+    for (const [key, fileEntries] of stagedFilesByKey) {
+      const entries = await Promise.all(
+        fileEntries.map(async ([name, f]) => [
+          name,
+          typeof Blob !== "undefined" && f instanceof Blob ? f : new Uint8Array(await f.arrayBuffer()),
+        ]),
+      );
+      const { pictureStamp } = await this.writeCarFiles(key, entries);
+      if (pictureStamp) stamps.set(key, pictureStamp);
+      await this.removePath(`dsfcars/.staging/${sid}/${key}`);
+    }
+    await this._removeEmptyDir("dsfcars/.staging", sid);
+    await this._removeEmptyDir("dsfcars", ".staging");
+    return stamps;
+  }
+
+  /**
+   * Discard staged car directories (`dsfcars/.staging/<stageId>/<key>/`) without modifying live installs.
+   */
+  async discardStagedCarFiles(keys, stageId = "default") {
+    if (!this.writable) return;
+    const sid = String(stageId || "default");
+    for (const key of keys || []) {
+      await this.removePath(`dsfcars/.staging/${sid}/${key}`).catch(() => {});
+    }
+    await this._removeEmptyDir("dsfcars/.staging", sid);
+    await this._removeEmptyDir("dsfcars", ".staging");
+  }
+
   /**
    * Auto-discover Forza ISOs and FM4 DLC STFS packs under:
    * `<game>/dsfcars/sources/`, `<game>/assets/`, and `<game>/` root.
@@ -1728,6 +1856,31 @@ export function buildStoredZipBlob(entries) {
   ev.setUint32(16, offset, true);
 
   return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
+}
+
+export function createPackageDownloadBlob(bytes) {
+  return new Blob([bytes], { type: "application/zip" });
+}
+
+export function collectTransferBuffers({ packages = [], unpackedCars = [] } = {}) {
+  const transfer = [];
+  const seenBuffers = new Set();
+  const trackTransfer = (arr) => {
+    if (
+      arr instanceof Uint8Array &&
+      arr.byteOffset === 0 &&
+      arr.byteLength === arr.buffer.byteLength &&
+      !seenBuffers.has(arr.buffer)
+    ) {
+      seenBuffers.add(arr.buffer);
+      transfer.push(arr.buffer);
+    }
+  };
+  for (const pkg of packages) trackTransfer(pkg.bytes);
+  for (const car of unpackedCars) {
+    for (const f of car.files || []) trackTransfer(f.bytes);
+  }
+  return transfer;
 }
 
 export function triggerDownload(blobOrUrl, filename) {

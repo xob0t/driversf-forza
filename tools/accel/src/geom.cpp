@@ -330,11 +330,17 @@ DSFF_API int32_t dsff_single_link(
     int32_t* root_out
 ) {
     if (n <= 0) return 0;
+    if (n > INT32_MAX) return -2;
     const double gap2 = gap * gap;
     const double gap2_tol = 1e-12 * gap2;
 
-    GridKey* items = static_cast<GridKey*>(std::malloc(static_cast<size_t>(n) * sizeof(GridKey)));
-    int32_t* parent = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int32_t)));
+    size_t items_bytes = 0, parent_bytes = 0;
+    if (!dsff_mul_size(static_cast<uint64_t>(n), sizeof(GridKey), items_bytes) ||
+        !dsff_mul_size(static_cast<uint64_t>(n), sizeof(int32_t), parent_bytes)) {
+        return -1;
+    }
+    GridKey* items = static_cast<GridKey*>(std::malloc(items_bytes));
+    int32_t* parent = static_cast<int32_t*>(std::malloc(parent_bytes));
     if (!items || !parent) {
         std::free(items);
         std::free(parent);
@@ -380,7 +386,12 @@ DSFF_API int32_t dsff_single_link(
     }
 
     size_t cap = 16;
-    while (cap < static_cast<size_t>(runs.len) * 2) cap <<= 1;
+    if (!dsff_pow2_cap(static_cast<uint64_t>(runs.len) * 2u, sizeof(int32_t), cap, 16u)) {
+        runs.destroy();
+        std::free(items);
+        std::free(parent);
+        return -1;
+    }
     const size_t mask = cap - 1;
     int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
     if (!htab) {
@@ -769,7 +780,11 @@ inline void gr2_sample_curve(
     double time,
     double* out
 ) {
-    if (nk <= 1 || time <= knots[0]) {
+    if (nk <= 0) {
+        std::memset(out, 0, static_cast<size_t>(dim) * sizeof(double));
+        return;
+    }
+    if (nk == 1 || time <= knots[0]) {
         std::memcpy(out, ctrl, static_cast<size_t>(dim) * sizeof(double));
         return;
     }
@@ -837,9 +852,11 @@ DSFF_API int32_t dsff_gr2_deltas(
     }
 
     double world_stk[128 * 16];
-    double* world = (n_bones <= 128)
-        ? world_stk
-        : static_cast<double*>(std::malloc(static_cast<size_t>(n_bones) * 16u * sizeof(double)));
+    size_t world_bytes = 0;
+    if (n_bones > 128 && !dsff_mul_size(static_cast<uint64_t>(n_bones) * 16u, sizeof(double), world_bytes)) {
+        return -1;
+    }
+    double* world = (n_bones <= 128) ? world_stk : static_cast<double*>(std::malloc(world_bytes));
     if (!world) return -1;
 
     for (int32_t b = 0; b < n_bones; ++b) {
@@ -909,5 +926,548 @@ DSFF_API int32_t dsff_gr2_deltas(
     }
 
     if (world != world_stk) std::free(world);
+    return 0;
+}
+
+// Single-pass first-occurrence vertex index remapping matching forza2dsf/geometry.py:_remap_uniform_sub.
+// Updates `remap` (int32, length n_pool, -1 = unseen) in place; on merge overflow rolls back and returns -3.
+// Returns count of newly added vertices (>= 0), or -2 on invalid args.
+DSFF_API int64_t dsff_remap_indices_i32(
+    int32_t* remap,
+    int64_t n_pool,
+    const int32_t* flat_i,
+    int64_t n_flat,
+    int32_t cur_verts,
+    int32_t max_verts,
+    int32_t* out_idx,
+    int32_t* out_new_i,
+    int32_t* out_first_pos
+) {
+    if (n_pool < 0 || n_flat < 0 || cur_verts < 0 || max_verts < 0) return -2;
+    if (n_flat == 0) return 0;
+    if (!remap || !flat_i || !out_idx || !out_new_i || !out_first_pos) return -2;
+
+    int64_t n_new = 0;
+    for (int64_t p = 0; p < n_flat; ++p) {
+        const int32_t vi = flat_i[p];
+        if (vi < 0 || vi >= n_pool) {
+            for (int64_t r = 0; r < n_new; ++r) remap[out_new_i[r]] = -1;
+            return -2;
+        }
+        int32_t mapped = remap[vi];
+        if (mapped < 0) {
+            if (static_cast<int64_t>(cur_verts) + n_new >= static_cast<int64_t>(max_verts)) {
+                for (int64_t r = 0; r < n_new; ++r) remap[out_new_i[r]] = -1;
+                return -3;
+            }
+            mapped = static_cast<int32_t>(cur_verts + n_new);
+            remap[vi] = mapped;
+            out_new_i[n_new] = vi;
+            out_first_pos[n_new] = static_cast<int32_t>(p);
+            ++n_new;
+        }
+        out_idx[p] = mapped;
+    }
+    return n_new;
+}
+
+namespace {
+
+inline uint64_t hash_u64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
+inline int32_t pack_one_vertex(
+    uint8_t* dst,
+    int32_t stride,
+    double px,
+    double py,
+    double pz,
+    double nx0,
+    double ny0,
+    double nz0,
+    double u0,
+    double v0,
+    double u1,
+    double v1,
+    const uint8_t* s9_i,
+    double sky_v,
+    double position_scale,
+    uint16_t f16_w30
+) {
+    constexpr double PI = 3.141592653589793238462643383279502884;
+    constexpr uint16_t F16_ONE = 0x3C00U;
+
+    if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) && std::isfinite(sky_v) &&
+          std::isfinite(nx0) && std::isfinite(ny0) && std::isfinite(nz0)) ||
+        std::isnan(u0) || std::isnan(v0)) {
+        return 1;
+    }
+    if (stride == 32 && (std::isnan(u1) || std::isnan(v1))) return 1;
+
+    const double px_s = px * position_scale;
+    const double py_s = py * position_scale;
+    const double pz_s = pz * position_scale;
+    if (!(std::isfinite(px_s) && std::isfinite(py_s) && std::isfinite(pz_s))) return 1;
+    write_le16(dst + 0, static_cast<uint16_t>(clamp_i16_rint(px_s)));
+    write_le16(dst + 2, static_cast<uint16_t>(clamp_i16_rint(py_s)));
+    write_le16(dst + 4, static_cast<uint16_t>(clamp_i16_rint(pz_s)));
+    double sw = std::nearbyint(sky_v * 4096.0);
+    if (sw < 0.0) sw = 0.0;
+    else if (sw > 4096.0) sw = 4096.0;
+    write_le16(dst + 6, static_cast<uint16_t>(static_cast<int16_t>(sw)));
+
+    double len = std::sqrt((nx0 * nx0 + ny0 * ny0) + nz0 * nz0);
+    if (!std::isfinite(len)) return 1;
+    if (len == 0.0) len = 1.0;
+    const double nx = nx0 / len;
+    double ny = ny0 / len;
+    const double nz = nz0 / len;
+    if (ny < -1.0) ny = -1.0;
+    else if (ny > 1.0) ny = 1.0;
+    const double polar = std::acos(ny);
+    const double azimuth = std::atan2(nx, nz);
+    double s5_0 = std::nearbyint(128.0 + (polar / PI) * 127.0);
+    if (s5_0 < 0.0) s5_0 = 0.0;
+    else if (s5_0 > 255.0) s5_0 = 255.0;
+    const uint8_t b_pol = static_cast<uint8_t>(s5_0);
+    const uint8_t b_azi = static_cast<uint8_t>(
+        static_cast<int64_t>(std::nearbyint(128.0 + (azimuth / PI) * 128.0)) & 0xFF
+    );
+
+    if (stride == 32) {
+        write_le16(dst + 8, f64_to_f16_bits(u0));
+        write_le16(dst + 10, f64_to_f16_bits(v0));
+        write_le16(dst + 12, f64_to_f16_bits(u1));
+        write_le16(dst + 14, f64_to_f16_bits(v1));
+        std::memcpy(dst + 16, s9_i, 4);
+        dst[20] = b_pol;
+        dst[21] = b_azi;
+        dst[22] = 128;
+        dst[23] = 128;
+        write_le16(dst + 24, f64_to_f16_bits(px));
+        write_le16(dst + 26, f64_to_f16_bits(py));
+        write_le16(dst + 28, f64_to_f16_bits(pz));
+        write_le16(dst + 30, f16_w30);
+    } else if (stride == 28) {
+        write_le16(dst + 8, f64_to_f16_bits(u0));
+        write_le16(dst + 10, f64_to_f16_bits(v0));
+        std::memcpy(dst + 12, s9_i, 4);
+        dst[16] = b_pol;
+        dst[17] = b_azi;
+        dst[18] = 128;
+        dst[19] = 128;
+        write_le16(dst + 20, f64_to_f16_bits(px));
+        write_le16(dst + 22, f64_to_f16_bits(py));
+        write_le16(dst + 24, f64_to_f16_bits(pz));
+        write_le16(dst + 26, F16_ONE);
+    } else {
+        write_le16(dst + 8, f64_to_f16_bits(u0));
+        write_le16(dst + 10, f64_to_f16_bits(v0));
+        std::memcpy(dst + 12, s9_i, 4);
+        dst[16] = b_pol;
+        dst[17] = b_azi;
+        dst[18] = 128;
+        dst[19] = 128;
+    }
+    return 0;
+}
+
+}  // namespace
+
+// O(n_flat) single-use first-occurrence remapper without allocating an n_pool array.
+// Supports uniform (tri_gid == nullptr), multi-group (tri_gid != nullptr, per triangle),
+// or per-corner secondary key (corner_key != nullptr, e.g. quantised tyre UV).
+// Returns n_new (>= 0), -3 on merge overflow (when max_verts >= 0), -2 bad args, -1 OOM.
+DSFF_API int64_t dsff_remap_sub_local(
+    const int32_t* flat_i,
+    int64_t n_flat,
+    int64_t n_pool,
+    const int32_t* tri_gid,
+    const int64_t* corner_key,
+    int32_t cur_verts,
+    int32_t max_verts,
+    int32_t* out_idx,
+    int32_t* out_new_i,
+    int32_t* out_first_pos,
+    int32_t* out_new_gid
+) {
+    if (n_flat < 0 || n_pool < 0 || cur_verts < 0) return -2;
+    if (n_flat == 0) return 0;
+    if (!flat_i || !out_idx || !out_new_i || !out_first_pos) return -2;
+
+    struct Slot {
+        uint64_t k0;
+        int64_t k1;
+        int32_t val;
+    };
+    size_t cap = 16;
+    if (static_cast<uint64_t>(n_flat) > (UINT64_MAX / 2u) ||
+        !dsff_pow2_cap(static_cast<uint64_t>(n_flat) * 2u, sizeof(Slot), cap, 16u)) {
+        return -1;
+    }
+    const size_t mask = cap - 1;
+    Slot stk[2048];
+    Slot* tab = (cap <= 2048) ? stk : static_cast<Slot*>(std::malloc(cap * sizeof(Slot)));
+    if (!tab) return -1;
+    for (size_t i = 0; i < cap; ++i) tab[i].val = -1;
+
+    const bool check_max = (max_verts >= 0);
+    const bool has_tri_gid = (tri_gid != nullptr);
+    const bool has_ckey = (corner_key != nullptr);
+    int64_t n_new = 0;
+
+    for (int64_t p = 0; p < n_flat; ++p) {
+        const int32_t vi = flat_i[p];
+        if (vi < 0 || vi >= n_pool) {
+            if (tab != stk) std::free(tab);
+            return -2;
+        }
+        const int32_t gid = has_tri_gid ? tri_gid[p / 3] : 0;
+        const uint64_t k0 = (static_cast<uint64_t>(static_cast<uint32_t>(vi)) << 32) |
+                            static_cast<uint64_t>(static_cast<uint32_t>(gid));
+        const int64_t k1 = has_ckey ? corner_key[p] : 0;
+        uint64_t h = hash_u64(k0 ^ (has_ckey ? static_cast<uint64_t>(k1) * 0x9E3779B185EBCA87ULL : 0ULL));
+        size_t pos = static_cast<size_t>(h) & mask;
+        int32_t mapped = -1;
+        while (true) {
+            const int32_t v = tab[pos].val;
+            if (v < 0) {
+                if (check_max && static_cast<int64_t>(cur_verts) + n_new >= static_cast<int64_t>(max_verts)) {
+                    if (tab != stk) std::free(tab);
+                    return -3;
+                }
+                mapped = static_cast<int32_t>(cur_verts + n_new);
+                tab[pos].k0 = k0;
+                tab[pos].k1 = k1;
+                tab[pos].val = mapped;
+                out_new_i[n_new] = vi;
+                out_first_pos[n_new] = static_cast<int32_t>(p);
+                if (out_new_gid) out_new_gid[n_new] = gid;
+                ++n_new;
+                break;
+            }
+            if (tab[pos].k0 == k0 && (!has_ckey || tab[pos].k1 == k1)) {
+                mapped = v;
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        out_idx[p] = mapped;
+    }
+
+    if (tab != stk) std::free(tab);
+    return n_new;
+}
+
+// Single-pass multi-group remapper updating per-gid int32 remap arrays (length n_pool) in place.
+// gid_remaps: array of n_gids pointers (each int32_t[n_pool], -1 = unseen).
+// On merge overflow rolls back all new entries and returns -3.
+DSFF_API int64_t dsff_remap_sub_multi(
+    void* const* gid_remaps,
+    int32_t n_gids,
+    int64_t n_pool,
+    const int32_t* flat_i,
+    const int32_t* tri_gid,
+    int64_t n_flat,
+    int32_t cur_verts,
+    int32_t max_verts,
+    int32_t* out_idx,
+    int32_t* out_new_i,
+    int32_t* out_first_pos,
+    int32_t* out_new_gid
+) {
+    if (n_gids <= 0 || n_pool < 0 || n_flat < 0 || cur_verts < 0) return -2;
+    if (n_flat == 0) return 0;
+    if (!gid_remaps || !flat_i || !tri_gid || !out_idx || !out_new_i || !out_first_pos || !out_new_gid) return -2;
+
+    const bool check_max = (max_verts >= 0);
+    int64_t n_new = 0;
+
+    auto rollback = [&]() {
+        for (int64_t r = 0; r < n_new; ++r) {
+            int32_t* rm = static_cast<int32_t*>(gid_remaps[out_new_gid[r]]);
+            rm[out_new_i[r]] = -1;
+        }
+    };
+
+    for (int64_t p = 0; p < n_flat; ++p) {
+        const int32_t vi = flat_i[p];
+        const int32_t gid = tri_gid[p / 3];
+        if (vi < 0 || vi >= n_pool || gid < 0 || gid >= n_gids) {
+            rollback();
+            return -2;
+        }
+        int32_t* rm = static_cast<int32_t*>(gid_remaps[gid]);
+        if (!rm) {
+            rollback();
+            return -2;
+        }
+        int32_t mapped = rm[vi];
+        if (mapped < 0) {
+            if (check_max && static_cast<int64_t>(cur_verts) + n_new >= static_cast<int64_t>(max_verts)) {
+                rollback();
+                return -3;
+            }
+            mapped = static_cast<int32_t>(cur_verts + n_new);
+            rm[vi] = mapped;
+            out_new_i[n_new] = vi;
+            out_first_pos[n_new] = static_cast<int32_t>(p);
+            out_new_gid[n_new] = gid;
+            ++n_new;
+        }
+        out_idx[p] = mapped;
+    }
+    return n_new;
+}
+
+// Fused placement + UV0/UV1 + AO/sky + VDCL vertex packer for geometry.py.
+// uv0_mode: 0=affine(p_uv0), 1=const(const_u, const_v), 2=gather(uv0_corners[first_pos[k]]),
+//           3=raw p_uv0, 4=copy p_uv1.
+// uv1_from_uv0_mode: 0=keep p_uv1, 1=copy uv0 for all, 2=copy uv0 where uv1_from_uv0_mask[k] != 0.
+// wheel_mode: 0=body (-x, y+dy, -z+dz), 1=wheel (-(x-cx)*sx, (y-cy)*sr, -(z-cz)*sr; nrm / (sx,sr,sr)).
+DSFF_API int32_t dsff_encode_sub_vertices(
+    int32_t stride,
+    const double* p_pos,
+    const double* p_nrm,
+    const double* p_uv0,
+    const double* p_uv1,
+    const uint8_t* p_ao,
+    const double* baked_sky,
+    int64_t n_pool,
+    const int32_t* new_i,
+    const int32_t* first_pos,
+    int64_t n_new,
+    int32_t wheel_mode,
+    double dy,
+    double dz,
+    double w_cx,
+    double w_cy,
+    double w_cz,
+    double w_sx,
+    double w_sr,
+    int32_t uv0_mode,
+    double x_off,
+    double x_scale,
+    double y_off,
+    double y_scale,
+    double const_u,
+    double const_v,
+    const double* uv0_corners,
+    int64_t n_uv0_corners,
+    int32_t uv1_from_uv0_mode,
+    const uint8_t* uv1_from_uv0_mask,
+    const uint8_t* s9_table,
+    const int32_t* s9_idx,
+    int32_t n_s9,
+    const double* angles_f64,
+    double position_scale,
+    double default_ao,
+    double forza_ao_full,
+    double sky_floor,
+    double sky_range,
+    uint8_t* out
+) {
+    if (stride != 32 && stride != 28 && stride != 20) return -2;
+    if (n_new < 0 || n_pool < 0 || n_s9 <= 0 || !std::isfinite(position_scale)) return -2;
+    if (n_new == 0) return 0;
+    if (!p_pos || !p_nrm || !p_uv0 || !p_uv1 || !new_i || !s9_table || !out) return -2;
+    if (uv0_mode == 2 && (!first_pos || !uv0_corners)) return -2;
+    if (uv1_from_uv0_mode == 2 && !uv1_from_uv0_mask) return -2;
+
+    constexpr uint16_t F16_ONE = 0x3C00U;
+    for (int64_t k = 0; k < n_new; ++k) {
+        const int32_t vi = new_i[k];
+        if (vi < 0 || vi >= n_pool) return -2;
+
+        double px, py, pz, nx0, ny0, nz0;
+        const double* pp = p_pos + static_cast<int64_t>(vi) * 3;
+        const double* pn = p_nrm + static_cast<int64_t>(vi) * 3;
+        if (wheel_mode) {
+            px = -(pp[0] - w_cx) * w_sx;
+            py = (pp[1] - w_cy) * w_sr;
+            pz = -(pp[2] - w_cz) * w_sr;
+            nx0 = -pn[0] / w_sx;
+            ny0 = pn[1] / w_sr;
+            nz0 = -pn[2] / w_sr;
+        } else {
+            px = -pp[0];
+            py = pp[1] + dy;
+            pz = -pp[2] + dz;
+            nx0 = -pn[0];
+            ny0 = pn[1];
+            nz0 = -pn[2];
+        }
+
+        const double* pu0 = p_uv0 + static_cast<int64_t>(vi) * 2;
+        const double* pu1 = p_uv1 + static_cast<int64_t>(vi) * 2;
+        double u0, v0;
+        if (uv0_mode == 0) {
+            u0 = pu0[0] * x_scale + x_off;
+            v0 = pu0[1] * y_scale + y_off;
+        } else if (uv0_mode == 1) {
+            u0 = const_u;
+            v0 = const_v;
+        } else if (uv0_mode == 2) {
+            const int32_t fp = first_pos[k];
+            if (fp < 0 || fp >= n_uv0_corners) return -2;
+            u0 = uv0_corners[static_cast<int64_t>(fp) * 2 + 0];
+            v0 = uv0_corners[static_cast<int64_t>(fp) * 2 + 1];
+        } else if (uv0_mode == 3) {
+            u0 = pu0[0];
+            v0 = pu0[1];
+        } else {
+            u0 = pu1[0];
+            v0 = pu1[1];
+        }
+
+        double u1 = pu1[0], v1 = pu1[1];
+        if (uv1_from_uv0_mode == 1 || (uv1_from_uv0_mode == 2 && uv1_from_uv0_mask[k] != 0)) {
+            u1 = u0;
+            v1 = v0;
+        }
+
+        double sky_v;
+        if (baked_sky) {
+            sky_v = baked_sky[vi];
+        } else {
+            double ao = default_ao;
+            if (p_ao) {
+                const double aov = static_cast<double>(p_ao[vi]) / forza_ao_full;
+                ao = aov < 1.0 ? aov : 1.0;
+            }
+            const double len = std::sqrt((nx0 * nx0 + ny0 * ny0) + nz0 * nz0);
+            const double denom = (len == 0.0) ? 1.0 : len;
+            sky_v = ao * (sky_floor + sky_range * ((1.0 + ny0 / denom) / 2.0));
+        }
+
+        const int32_t si = s9_idx ? s9_idx[k] : 0;
+        if (si < 0 || si >= n_s9) return -2;
+        const uint8_t* s9_i = s9_table + static_cast<int64_t>(si) * 4;
+        const uint16_t w30 = (stride == 32 && angles_f64)
+            ? f64_to_f16_bits(angles_f64[k])
+            : F16_ONE;
+
+        const int32_t rc = pack_one_vertex(
+            out + k * stride, stride, px, py, pz, nx0, ny0, nz0, u0, v0, u1, v1, s9_i, sky_v, position_scale, w30
+        );
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+// Exact bit-for-bit replacement for forza2dsf/wheels.py:TyreMap.uvs + round(..., 5).
+// tris_pos: (n_tris, 3, 3) float64 in DSF wheel frame.
+// Returns 0 on success, -3 if any corner is within 1e-8 of a 5-decimal rounding midpoint (Python fallback).
+DSFF_API int32_t dsff_tyre_uvs(
+    const double* tris_pos,
+    int64_t n_tris,
+    double r_in,
+    double r_out,
+    double x_min,
+    double x_max,
+    const double* tread_edges,
+    int32_t n_tread,
+    const double* side_edges,
+    int32_t n_side,
+    const double* tread_uv,
+    const double* ring_uv,
+    double* uv_out,
+    int64_t* qkey_out
+) {
+    if (n_tris < 0 || n_tread < 2 || n_side < 2) return -2;
+    if (n_tris == 0) return 0;
+    if (!tris_pos || !tread_edges || !side_edges || !tread_uv || !ring_uv || !uv_out || !qkey_out) return -2;
+
+    constexpr double PI = 3.141592653589793238462643383279502884;
+    constexpr double RAD_TO_DEG = 180.0 / PI;
+    const double r_span = r_out - r_in;
+    const double x_span = x_max - x_min;
+    const double u0 = tread_uv[0], u1 = tread_uv[1], v0 = tread_uv[2], v1 = tread_uv[3];
+    const double cu = ring_uv[0], cv = ring_uv[1], ring_in = ring_uv[2], ring_out = ring_uv[3];
+
+    auto round5 = [](double x, int32_t& q_out, double& r_out_v) -> bool {
+        const double scaled = x * 100000.0;
+        const double frac = scaled - std::floor(scaled);
+        if (std::fabs(frac - 0.5) <= 1e-7) return false;
+        const double qi = std::nearbyint(scaled);
+        if (!(std::fabs(qi) < 2e9)) return false;
+        q_out = static_cast<int32_t>(qi);
+        r_out_v = qi / 100000.0;
+        return true;
+    };
+
+    for (int64_t t = 0; t < n_tris; ++t) {
+        const double* tr = tris_pos + t * 9;
+        const double ax = tr[0], ay = tr[1], az = tr[2];
+        const double bx = tr[3], by = tr[4], bz = tr[5];
+        const double cx = tr[6], cy = tr[7], cz = tr[8];
+        const double e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+        const double e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+        const double nx = e1y * e2z - e1z * e2y;
+        const double ny = e1z * e2x - e1x * e2z;
+        const double nz = e1x * e2y - e1y * e2x;
+        double len = std::sqrt((nx * nx + ny * ny) + nz * nz);
+        if (len == 0.0) len = 1.0;
+        const bool side = (std::fabs(nx) / len) > 0.55;
+        const double* edges = side ? side_edges : tread_edges;
+        const int32_t n_e = side ? n_side : n_tread;
+
+        const double sy = (ay + by) + cy;
+        const double sz = (az + bz) + cz;
+        double centre = (std::fabs(sy) + std::fabs(sz) > 1e-9) ? (std::atan2(sy, sz) * RAD_TO_DEG) : 0.0;
+        double rem = std::fmod(centre - edges[0], 360.0);
+        if (rem < 0.0) rem += 360.0;
+        if (rem >= 360.0) rem = 0.0;
+        centre = edges[0] + rem;
+
+        int32_t j = 0;
+        for (int32_t i = n_e - 2; i >= 0; --i) {
+            if (edges[i] <= centre + 1e-6) {
+                j = i;
+                break;
+            }
+        }
+        const double lo = edges[j];
+        const double hi = edges[j + 1];
+        const double span_lh = hi - lo;
+
+        for (int c = 0; c < 3; ++c) {
+            const double px = tr[c * 3 + 0], py = tr[c * 3 + 1], pz = tr[c * 3 + 2];
+            double ang = std::atan2(py, pz) * RAD_TO_DEG;
+            ang += 360.0 * std::nearbyint((centre - ang) / 360.0);
+            double tv = (ang - lo) / span_lh;
+            if (tv < 0.0) tv = 0.0;
+            else if (tv > 1.0) tv = 1.0;
+
+            double uv_u, uv_v;
+            if (side) {
+                const double r = std::hypot(py, pz);
+                double f = (r - r_in) / r_span;
+                if (f < 0.0) f = 0.0;
+                else if (f > 1.0) f = 1.0;
+                const double radius = ring_in + f * (ring_out - ring_in);
+                const double phi = PI * (1.0 - tv);
+                uv_u = cu + radius * std::cos(phi);
+                uv_v = cv - radius * std::sin(phi);
+            } else {
+                const double f = (px - x_min) / x_span;
+                uv_u = u0 + f * (u1 - u0);
+                uv_v = v0 + tv * (v1 - v0);
+            }
+            int32_t qu = 0, qv = 0;
+            double ru = 0.0, rv = 0.0;
+            if (!round5(uv_u, qu, ru) || !round5(uv_v, qv, rv)) return -3;
+            const int64_t idx = t * 3 + c;
+            uv_out[idx * 2 + 0] = ru;
+            uv_out[idx * 2 + 1] = rv;
+            qkey_out[idx] = (static_cast<int64_t>(qu) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(qv));
+        }
+    }
     return 0;
 }

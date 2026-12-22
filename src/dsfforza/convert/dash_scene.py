@@ -248,11 +248,19 @@ def srgb_u8_to_edram(u8: np.ndarray) -> np.ndarray:
     return _SRGB_U8_TO_EDRAM_LUT[u8]
 
 
+_ALPHA_F32_LUT = np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)
+
+
 def _decode_xds_u8(d: bytes) -> np.ndarray:
     """Untiled uint8 RGBA image (H, W, 4). A texture with a side of 16 px or less keeps its top level
     in the packed mip tail, 4 blocks into the tiled surface (xds.packed_base_offset: the Omni GLHS's
     8 x 90 needle, 16 x 256 strips, 32 x 8 labels); dsfforza's untile reads them as empty, so the
     blocks are taken from there."""
+    ox, oy = xds.packed_base_offset(d)
+    if ox == 0 and oy == 0:
+        blocks, w, h, fourcc = xds.untile(d)
+        rgba = xds.decode_rgba(blocks, w, h, fourcc)
+        return np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
     fmt, w, h = xds.parse_header(d)
     fourcc, bs = xds.FORMATS[fmt]
     bw, bh = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
@@ -261,7 +269,6 @@ def _decode_xds_u8(d: bytes) -> np.ndarray:
     n = np.arange(count, dtype=np.int64)
     x, y = xds.tiled_x(n, bw, bs), xds.tiled_y(n, bw, bs)
     raw = np.frombuffer(payload, np.uint8, count * bs).reshape(count, bs)
-    ox, oy = xds.packed_base_offset(d)
     out = np.zeros((bw * bh, bs), np.uint8)
     xx, yy = x - ox, y - oy
     ok = (xx >= 0) & (yy >= 0) & (xx < bw) & (yy < bh)
@@ -284,7 +291,7 @@ def decode_xds_edram(d: bytes) -> np.ndarray:
     rgb_lut = _pwl_sqrt_lut() if ((dword0 >> 2) & 0x3F) == 0x3F else _LIN_SQRT_LUT
     out = np.empty(u8.shape, dtype=np.float32)
     out[..., :3] = rgb_lut[u8[..., :3]]
-    out[..., 3] = u8[..., 3].astype(np.float32) * np.float32(1.0 / 255.0)
+    out[..., 3] = _ALPHA_F32_LUT[u8[..., 3]]
     return out
 
 
@@ -295,6 +302,8 @@ class Assets:
         self.tex_cache: dict[str, np.ndarray | None] = {}
         self.font_cache: dict[str, anark.VFont | None] = {}
         self.missing: set[str] = set()
+        self._folder_xds: dict[str, Path] | None = None
+        self._shared_xds: dict[str, Path] | None = None
 
     def texture(self, game_path: str) -> np.ndarray | None:
         key = game_path.lower()
@@ -302,17 +311,28 @@ class Assets:
             return self.tex_cache[key]
         parts = game_path.replace("\\", "/").split("/")
         stem = Path(parts[-1]).stem.lower()
-        cands = []
+        found: Path | None = None
         if "shared/dashboards" in key.replace("\\", "/"):
             sub = "/".join(parts[parts.index(next(p for p in parts if p.lower() == "dashboards")) + 1 :])
-            cands += [self.media / "shared" / "dashboards" / Path(sub).with_suffix(".xds")]
-        cands += list(self.folder.iterdir())
-        cands += list((self.media / "shared" / "dashboards").rglob("*.xds"))
-        img = None
-        for c in cands:
-            if c.is_file() and c.stem.lower() == stem and c.suffix.lower() == ".xds":
-                img = decode_xds_edram(c.read_bytes())
-                break
+            cand = self.media / "shared" / "dashboards" / Path(sub).with_suffix(".xds")
+            if cand.is_file():
+                found = cand
+        if found is None:
+            if self._folder_xds is None:
+                self._folder_xds = {
+                    p.stem.lower(): p for p in self.folder.iterdir() if p.is_file() and p.suffix.lower() == ".xds"
+                }
+            found = self._folder_xds.get(stem)
+        if found is None:
+            if self._shared_xds is None:
+                self._shared_xds = {}
+                shared_root = self.media / "shared" / "dashboards"
+                if shared_root.is_dir():
+                    for p in shared_root.rglob("*.xds"):
+                        if p.is_file():
+                            self._shared_xds.setdefault(p.stem.lower(), p)
+            found = self._shared_xds.get(stem)
+        img = decode_xds_edram(found.read_bytes()) if found is not None else None
         if img is None:
             self.missing.add(game_path)
         self.tex_cache[key] = img
@@ -435,6 +455,65 @@ class Dash:
             self.comp_state[ci] = (1 if len(sl) > 1 else 0, 0.0)
         self.text_override: dict[int, str] = {}
         self.log: list[str] = []
+        self._build_eval_caches()
+
+    def _build_slide_index(self) -> dict[int, list[dict[int, list[tuple[int, tuple, tuple]]]]]:
+        tracks = self.bgf["tracks"]
+        slide_elem: dict[int, list[dict[int, list[tuple[int, tuple, tuple]]]]] = {}
+        for ci, sl in self.slides.items():
+            per_slide: list[dict[int, list[tuple[int, tuple, tuple]]]] = []
+            for s in sl:
+                by_elem: dict[int, list[tuple[int, tuple, tuple]]] = {}
+                for en in s["entries"]:
+                    p_list = tuple(
+                        (nm, f32(raw)) for k, raw in en["props"] if (nm := HP.get(k & 0xFFFFFF)) and nm != "endtime"
+                    )
+                    t_list = tuple(
+                        (nm, tracks[ti]["keys"])
+                        for on, ti in en["tracks"]
+                        if on and (nm := HP.get(tracks[ti]["prop"] & 0xFFFFFF))
+                    )
+                    by_elem.setdefault(en["elem"], []).append((en["active"], p_list, t_list))
+                per_slide.append(by_elem)
+            slide_elem[ci] = per_slide
+        return slide_elem
+
+    def _build_eval_caches(self) -> None:
+        """Precompute O(1) lookup tables for owner(), props(), and drawables() walks."""
+        self._owner: list[int | None] = [None] * len(self.E)
+        for i in range(len(self.E)):
+            p = self.E[i].parent
+            while p >= 0:
+                if self.E[p].type == 7:
+                    self._owner[i] = p
+                    break
+                p = self.E[p].parent
+        self._base_props: list[dict[str, float]] = []
+        for e in self.E:
+            n = self.nodes.get(e.id)
+            v: dict[str, float] = {}
+            if n is not None:
+                v["position.x"], v["position.y"], v["position.z"] = n.pos
+                v["rotation.x"], v["rotation.y"], v["rotation.z"] = n.rot
+                v["scale.x"], v["scale.y"], v["scale.z"] = n.scale
+                v["opacity"] = n.opacity * 100.0
+            for k, raw in e.props:
+                nm = HP.get(k & 0xFFFFFF)
+                if nm and nm not in ("font", "horzalign", "vertalign", "endtime"):
+                    v[nm] = f32(raw)
+                elif nm in ("horzalign", "vertalign"):
+                    v[nm] = u32(raw)
+            self._base_props.append(v)
+        self._slide_elem = self._build_slide_index()
+        self._mat_child: dict[int, object] = {}
+        self._img_child: dict[int, object] = {}
+        for parent, chs in self.children.items():
+            for c in chs:
+                ec = self.E[c]
+                if ec.type == 5 and parent not in self._mat_child:
+                    self._mat_child[parent] = ec
+                elif ec.type == 6 and parent not in self._img_child:
+                    self._img_child[parent] = ec
 
     # -- names and paths
     def ename(self, i: int) -> str:
@@ -684,53 +763,41 @@ class Dash:
 
     # -- property evaluation
     def owner(self, i: int) -> int | None:
-        p = self.E[i].parent
-        while p >= 0:
-            if self.E[p].type == 7:
-                return p
-            p = self.E[p].parent
-        return None
+        return self._owner[i]
 
     def props(self, i: int) -> tuple[dict, bool]:
-        e = self.E[i]
-        n = self.nodes.get(e.id)
-        v: dict[str, float] = {}
-        if n is not None:
-            v.update(zip(("position.x", "position.y", "position.z"), n.pos))
-            v.update(zip(("rotation.x", "rotation.y", "rotation.z"), n.rot))
-            v.update(zip(("scale.x", "scale.y", "scale.z"), n.scale))
-            v["opacity"] = n.opacity * 100.0
-        for k, raw in e.props:
-            nm = HP.get(k & 0xFFFFFF)
-            if nm and nm not in ("font", "horzalign", "vertalign", "endtime"):
-                v[nm] = f32(raw)
-            elif nm in ("horzalign", "vertalign"):
-                v[nm] = u32(raw)
+        v = self._base_props[i].copy()
         visible = True
-        c = self.owner(i)
-        if c is not None and c in self.slides:
-            sl = self.slides[c]
-            si, t = self.comp_state.get(c, (0, 0.0))
-            cur = sl[si]
-            order = [sl[0]] if si == 0 else [sl[0], cur]
-            listed = False
-            for s in order:
-                for en in s["entries"]:
-                    if en["elem"] != i:
-                        continue
-                    for k, raw in en["props"]:
-                        nm = HP.get(k & 0xFFFFFF)
-                        if nm and nm != "endtime":
-                            v[nm] = f32(raw)
-                    if s is cur:
-                        listed = en["active"] == 1 or si == 0
-                        for on, ti in en["tracks"]:
-                            if on:
-                                tr = self.bgf["tracks"][ti]
-                                nm = HP.get(tr["prop"] & 0xFFFFFF)
-                                if nm:
-                                    v[nm] = track_value(tr["keys"], t)
-            visible = listed
+        c = self._owner[i]
+        if c is not None:
+            sl = self._slide_elem.get(c)
+            if sl is not None:
+                si, t = self.comp_state.get(c, (0, 0.0))
+                listed = False
+                if si == 0:
+                    entries = sl[0].get(i)
+                    if entries:
+                        for _act, p_list, t_list in entries:
+                            for nm, val in p_list:
+                                v[nm] = val
+                            listed = True
+                            for nm, keys in t_list:
+                                v[nm] = track_value(keys, t)
+                else:
+                    e0 = sl[0].get(i)
+                    if e0:
+                        for _act, p_list, _t_list in e0:
+                            for nm, val in p_list:
+                                v[nm] = val
+                    ec = sl[si].get(i)
+                    if ec:
+                        for act, p_list, t_list in ec:
+                            for nm, val in p_list:
+                                v[nm] = val
+                            listed = act == 1
+                            for nm, keys in t_list:
+                                v[nm] = track_value(keys, t)
+                visible = listed
         return v, visible
 
     def local_matrix(self, v: dict) -> np.ndarray:
@@ -800,7 +867,7 @@ class Dash:
             op = parent_op * max(0.0, min(100.0, v.get("opacity", 100.0))) / 100.0
             vis = parent_vis and vis
             if o is not None and o.type == 4 and e.type == 1 and vis and op > 0:
-                mat = next((self.E[c] for c in self.children.get(i, []) if self.E[c].type == 5), None)
+                mat = self._mat_child.get(i)
                 colour = [1.0, 1.0, 1.0, 1.0]
                 tex = None
                 if mat is not None:
@@ -814,7 +881,7 @@ class Dash:
                     # SetMaterial (FM4 0x82346df8, FH1 0x82c521e0) converts RGB via XMColorSRGBToRGB,
                     # and FixedFunction PS exports sqrt(|T_lin * M_lin|) = sqrt(T_lin) * sqrt(M_lin).
                     colour = [srgb_to_edram(colour[0]), srgb_to_edram(colour[1]), srgb_to_edram(colour[2]), colour[3]]
-                    img = next((self.E[c] for c in self.children.get(mat.index, []) if self.E[c].type == 6), None)
+                    img = self._img_child.get(mat.index)
                     if img is not None and img.id in self.objs:
                         tex = self.assets.texture(self.objs[img.id].props["path"])
                         iv, _ = self.props(img.index)
@@ -891,7 +958,7 @@ def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
     if hit is not None and hit[0] is img:
         return hit[1], hit[2], hit[3]
     alpha = img[..., 3]
-    all_opaque = bool(alpha.min() > 0.0)
+    all_opaque = bool(alpha.min() > 0.0) if alpha.size else False
     if all_opaque:
         row_nz = np.ones(img.shape[0], dtype=bool)
         col_nz = np.ones(img.shape[1], dtype=bool)
@@ -1023,6 +1090,15 @@ class Canvas:
             a = a[ny0 - y0 : ny1 - y0, nx0 - x0 : nx1 - x0]
         return ny0, nx0, ny1 - ny0, nx1 - nx0, rgb, a
 
+    @staticmethod
+    def _blend_overwrite(dst, dst_a, rgb, a, *, premul: bool) -> None:
+        if premul:
+            dst[:] = rgb
+        else:
+            np.multiply(rgb, a[..., None], out=dst)
+        if dst_a is not None:
+            dst_a[:] = a
+
     def blend(self, y0, x0, rgb, a, *, premul: bool = False):
         clipped = self._clip_layer(y0, x0, rgb, a)
         if clipped is None:
@@ -1033,47 +1109,40 @@ class Canvas:
         by0 = y0 - self.buf_y0
         bx0 = x0 - self.buf_x0
         dst = self.rgb[by0 : by0 + h, bx0 : bx0 + w]
+        dst_a = self.alpha[by0 : by0 + h, bx0 : bx0 + w] if self.alpha is not None else None
         if a.strides == (0, 0) and rgb.strides[:2] == (0, 0):
             av = a[0, 0]
             prod = rgb[0, 0] if premul else rgb[0, 0] * av
             if empty:
                 dst[:] = prod
-                if self.alpha is not None:
-                    self.alpha[by0 : by0 + h, bx0 : bx0 + w] = av
+                if dst_a is not None:
+                    dst_a[:] = av
                 return
             inv_s = np.float32(1.0) - av
             dst *= inv_s
             dst += prod
-            if self.alpha is not None:
-                cov = self.alpha[by0 : by0 + h, bx0 : bx0 + w]
-                cov *= inv_s
-                cov += av
+            if dst_a is not None:
+                dst_a *= inv_s
+                dst_a += av
             return
-        if empty or float(a.min()) >= 1.0:
-            if premul:
-                dst[:] = rgb
-            else:
-                np.multiply(rgb, a[..., None], out=dst)
-            if self.alpha is not None:
-                self.alpha[by0 : by0 + h, bx0 : bx0 + w] = a
-            return
-        if premul and float(a.max()) == 0.0 and float(rgb.max()) == 0.0 and float(rgb.min()) == 0.0:
+        if empty:
+            self._blend_overwrite(dst, dst_a, rgb, a, premul=premul)
             return
         from dsfforza import _accel
 
-        dst_a = self.alpha[by0 : by0 + h, bx0 : bx0 + w] if self.alpha is not None else None
         if _accel.dash_blend(dst, dst_a, rgb, a, premul=premul):
+            return
+        if float(a.min()) >= 1.0:
+            self._blend_overwrite(dst, dst_a, rgb, a, premul=premul)
+            return
+        if premul and float(a.max()) == 0.0 and float(rgb.max()) == 0.0 and float(rgb.min()) == 0.0:
             return
         inv = np.float32(1.0) - a
         dst *= inv[..., None]
-        if premul:
-            dst += rgb
-        else:
-            dst += rgb * a[..., None]
-        if self.alpha is not None:
-            cov = self.alpha[by0 : by0 + h, bx0 : bx0 + w]
-            cov *= inv
-            cov += a
+        dst += rgb if premul else rgb * a[..., None]
+        if dst_a is not None:
+            dst_a *= inv
+            dst_a += a
 
     def _blend_sparse(self, py: np.ndarray, px: np.ndarray, rgb_val, cov_val) -> None:
         if self.clip is not None:
@@ -2082,7 +2151,20 @@ def draw_text(canvas: Canvas, dash: Dash, m, tcol, op, text, o, v, only=None):
     canvas.triangles(tris_px, uvs, tcol[:3], tcol[3] * op, curved)
 
 
-def _draw_list(cv: Canvas, dash: Dash, items: list, only=None) -> None:
+def _draw_list(cv: Canvas, dash: Dash, items: list, only=None, *, once_keys: set | None = None, item_keys=None) -> None:
+    if once_keys and item_keys is not None:
+        for d, dk in zip(items, item_keys, strict=True):
+            if d[0] == "quad":
+                if dk is not None and dk in once_keys:
+                    cv._draw_quad(d[1], d[2], d[3], d[4])
+                else:
+                    cv.quad(d[1], d[2], d[3], d[4])
+            elif d[0] == "mesh":
+                cv.mesh(d[1], d[2], d[3], d[4], d[5])
+            else:
+                _, m, tcol, op, text, o, v, i, _ = d
+                draw_text(cv, dash, m, tcol, op, text, o, v, (only or {}).get(i))
+        return
     for d in items:
         if d[0] == "quad":
             cv.quad(d[1], d[2], d[3], d[4])
@@ -2196,6 +2278,14 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
     sq = bool(getattr(dash, "is_fm4", False))
     base_cv = Canvas(width, 1, view, cache, track_alpha=False, square_mesh_alpha=sq)
     prefix, suffix, dirty = _dynamic_span_and_box(base_cv, frames, keys)
+    # Quads appearing only once across the sweep (e.g. rotating tach needles/fans) draw directly
+    # without allocating or polluting QuadCache.
+    key_counts: dict = {}
+    for ks in keys:
+        for dk in ks[prefix:]:
+            if dk is not None:
+                key_counts[dk] = key_counts.get(dk, 0) + 1
+    once_keys = {dk for dk, cnt in key_counts.items() if cnt == 1}
     if prefix:
         _draw_list(base_cv, dash, frames[0][:prefix])
     prefix_crop = (
@@ -2203,7 +2293,7 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
     )
     base_rows = base_cv.rows
     if prefix < len(frames[0]):
-        _draw_list(base_cv, dash, frames[0][prefix:])
+        _draw_list(base_cv, dash, frames[0][prefix:], once_keys=once_keys, item_keys=keys[0][prefix:])
     base_img = np.zeros((base_cv.H, base_cv.W, 3), np.uint8)
     r0, r1 = min(base_cv.rows[0], base_cv.H), min(base_cv.rows[1], base_cv.H)
     if r1 > r0:
@@ -2231,7 +2321,7 @@ def iter_frame_diffs_rgb(dash: Dash, frames: list[list], width: int = 1280, view
             cv.rgb.fill(0.0)
             cv.rows = (cv.H, 0)
         if prefix < len(fr):
-            _draw_list(cv, dash, fr[prefix:])
+            _draw_list(cv, dash, fr[prefix:], once_keys=once_keys, item_keys=ks[prefix:])
         crop = _rgb_to_u8(cv.rgb, srgb=not edram)
         prev_mid = mid_key
         prev_crop = crop

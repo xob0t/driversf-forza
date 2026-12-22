@@ -387,6 +387,94 @@ def sub_tri_array(sub):
     return np.array(sub.triangles(), dtype=np.int32).reshape(-1, 3)
 
 
+class _IndexBuffer:
+    """Lazy Sequence[int] backed by raw big-endian u16/u32 bytes from a carbin subsection,
+    avoiding allocating millions of Python int objects when only tri_array() is needed."""
+
+    __slots__ = ("_count", "_elem_size", "_items", "_raw")
+    __hash__ = None
+
+    def __init__(self, raw: bytes, count: int, elem_size: int):
+        self._raw: bytes | None = raw
+        self._count = count
+        self._elem_size = elem_size
+        self._items: list[int] | None = None
+
+    def _materialize(self) -> list[int]:
+        items = self._items
+        if items is not None:
+            return items
+        fmt = f">{self._count:d}{'H' if self._elem_size == 2 else 'I'}"
+        items = list(struct.unpack(fmt, self._raw))
+        self._items = items
+        return items
+
+    def __len__(self) -> int:
+        return self._count if self._items is None else len(self._items)
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __getitem__(self, idx):
+        items = self._items
+        if items is not None:
+            return items[idx]
+        if isinstance(idx, int):
+            n = self._count
+            if idx < 0:
+                idx += n
+            if idx < 0 or idx >= n:
+                raise IndexError("list index out of range")
+            fmt = ">H" if self._elem_size == 2 else ">I"
+            return struct.unpack_from(fmt, self._raw, idx * self._elem_size)[0]
+        return self._materialize()[idx]
+
+    def __setitem__(self, idx, value) -> None:
+        items = self._materialize()
+        items[idx] = value
+        self._raw = None
+        self._count = len(items)
+
+    def __delitem__(self, idx) -> None:
+        items = self._materialize()
+        del items[idx]
+        self._raw = None
+        self._count = len(items)
+
+    def append(self, value: int) -> None:
+        items = self._materialize()
+        items.append(value)
+        self._raw = None
+        self._count = len(items)
+
+    def extend(self, values) -> None:
+        items = self._materialize()
+        items.extend(values)
+        self._raw = None
+        self._count = len(items)
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __eq__(self, other):
+        if isinstance(other, _IndexBuffer):
+            if self._raw is not None and other._raw is not None and self._elem_size == other._elem_size:
+                return self._count == other._count and self._raw == other._raw
+            return self._materialize() == other._materialize()
+        if isinstance(other, list):
+            return self._materialize() == other
+        return NotImplemented
+
+    def copy(self) -> list[int]:
+        return list(self._materialize())
+
+    def __getstate__(self):
+        return (self._raw, self._count, self._elem_size, self._items)
+
+    def __setstate__(self, state):
+        self._raw, self._count, self._elem_size, self._items = state
+
+
 @dataclass
 class SubSection:
     material: str
@@ -437,6 +525,21 @@ class SubSection:
         import numpy as np
 
         idx = self.indices
+        if isinstance(idx, _IndexBuffer) and idx._raw is not None:
+            if self.index_type not in (4, 6):
+                raise CarbinError(f"unknown index type {self.index_type}")
+            from dsfforza import _accel
+
+            fast = _accel.carbin_decode_indices(idx._raw, idx._count, idx._elem_size, self.index_type)
+            if fast is not None:
+                return fast
+            dt = ">u2" if idx._elem_size == 2 else ">u4"
+            raw_arr = np.frombuffer(idx._raw, dtype=dt, count=idx._count)
+            if self.index_type == 4:
+                n = (idx._count // 3) * 3
+                return raw_arr[:n].astype(np.int32).reshape(-1, 3)
+            arr = raw_arr.astype(np.int64)
+            return self._strip_to_tris_np(arr)
         if self.index_type == 4:
             n = (len(idx) // 3) * 3
             return np.asarray(idx[:n], dtype=np.int32).reshape(-1, 3)
@@ -444,28 +547,36 @@ class SubSection:
             m = len(idx)
             if m < 3:
                 return np.empty((0, 3), dtype=np.int32)
-            arr = np.asarray(idx, dtype=np.int64)
-            is_rst = (arr == 0xFFFFFF) | (arr == 0xFFFFFFFF)
-            non_rst = arr[~is_rst]
-            if not len(non_rst) or int(non_rst.max()) <= 0xFFFF:
-                is_rst |= arr == 0xFFFF
-            valid = ~(is_rst[:-2] | is_rst[1:-1] | is_rst[2:])
-            a, b, c = arr[:-2], arr[1:-1], arr[2:]
-            valid &= (a != b) & (a != c) & (b != c)
-            pos = np.flatnonzero(valid)
-            if not len(pos):
-                return np.empty((0, 3), dtype=np.int32)
-            last_rst = np.maximum.accumulate(np.where(is_rst, np.arange(m, dtype=np.int64), -1))
-            odd = ((pos - (last_rst[pos] + 1)) & 1) != 0
-            va = a[pos].astype(np.int32)
-            vb = b[pos].astype(np.int32)
-            vc = c[pos].astype(np.int32)
-            out = np.empty((len(pos), 3), dtype=np.int32)
-            out[:, 0] = np.where(odd, vb, va)
-            out[:, 1] = np.where(odd, va, vb)
-            out[:, 2] = vc
-            return out
+            return self._strip_to_tris_np(np.asarray(idx, dtype=np.int64))
         raise CarbinError(f"unknown index type {self.index_type}")
+
+    @staticmethod
+    def _strip_to_tris_np(arr):
+        import numpy as np
+
+        m = len(arr)
+        if m < 3:
+            return np.empty((0, 3), dtype=np.int32)
+        is_rst = (arr == 0xFFFFFF) | (arr == 0xFFFFFFFF)
+        non_rst = arr[~is_rst]
+        if not len(non_rst) or int(non_rst.max()) <= 0xFFFF:
+            is_rst |= arr == 0xFFFF
+        valid = ~(is_rst[:-2] | is_rst[1:-1] | is_rst[2:])
+        a, b, c = arr[:-2], arr[1:-1], arr[2:]
+        valid &= (a != b) & (a != c) & (b != c)
+        pos = np.flatnonzero(valid)
+        if not len(pos):
+            return np.empty((0, 3), dtype=np.int32)
+        last_rst = np.maximum.accumulate(np.where(is_rst, np.arange(m, dtype=np.int64), -1))
+        odd = ((pos - (last_rst[pos] + 1)) & 1) != 0
+        va = a[pos].astype(np.int32)
+        vb = b[pos].astype(np.int32)
+        vc = c[pos].astype(np.int32)
+        out = np.empty((len(pos), 3), dtype=np.int32)
+        out[:, 0] = np.where(odd, vb, va)
+        out[:, 1] = np.where(odd, va, vb)
+        out[:, 2] = vc
+        return out
 
 
 @dataclass
@@ -523,6 +634,18 @@ def _decode_pool(raw: bytes, count: int, size: int, section: Section) -> list[Ve
 
     if len(raw) < count * size:
         raise struct.error(f"unpack_from requires a buffer of at least {count * size} bytes")
+    from dsfforza import _accel
+
+    fast = _accel.carbin_decode_pool(raw, count, size, section.target_min, section.target_max, section.offset)
+    if fast is not None:
+        pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr, extra_arr, quat_arr, pos_steps = fast
+        return _VertexPool(
+            None,
+            (pos_arr, nrm_arr, uv0_arr, uv1_arr, ao_arr),
+            extra_arr=extra_arr if extra_arr.shape[1] > 0 else None,
+            position_step=pos_steps,
+            quaternions=quat_arr,
+        )
     dt = np.dtype(
         [("xyzs", ">4i2"), ("uv", ">4u2"), ("q", ">4i2"), ("extra", f"V{size - 24}")],
         align=False,
@@ -640,8 +763,7 @@ def _parse_subsection(r: _Reader, version: int) -> SubSection:
     size = r.i32()
     if size not in (2, 4) or not 0 <= count < 10_000_000:
         raise CarbinError(f"{name}: bad index buffer {count} x {size} at {r.pos - 8:#x}")
-    fmt = f">{count:d}{'H' if size == 2 else 'I'}"
-    indices = list(struct.unpack(fmt, r.take(count * size)))
+    indices = _IndexBuffer(r.take(count * size), count, size)
     r.skip(4)
     return SubSection(name, lod, index_type, uv, indices)
 

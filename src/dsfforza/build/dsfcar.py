@@ -180,12 +180,21 @@ def dds_info(data: bytes) -> tuple[int, int, bytes, int]:
     return w, h, data[84:88], mips
 
 
-def _vsct_problems(data: bytes, vsct, host: int | None) -> list[str]:
+def _extract_vsct_hosts(data: bytes | bytearray | memoryview, vsct) -> tuple[int, ...] | None:
+    if vsct.size != VSCT_SIZE or vsct.offset < 0 or vsct.offset + VSCT_SIZE > len(data):
+        return None
+    return tuple(struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3))
+
+
+def _vsct_problems(data: bytes, vsct, host: int | None, *, vsct_hosts: tuple[int, ...] | None = None) -> list[str]:
     if vsct.size != VSCT_SIZE:
         return [f"{CAR}: VSCT is {vsct.size} bytes, not {VSCT_SIZE} (three records)"]
     if host is None:
         return []
-    ids = {struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3)}
+    if vsct_hosts is not None:
+        ids = set(vsct_hosts)
+    else:
+        ids = {struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3)}
     return [] if ids == {host} else [f"{CAR}: VSCT records are for {sorted(ids)}, not the host {host}"]
 
 
@@ -205,6 +214,8 @@ class CarSpSummary:
     compressed: bool = False
     defined_uids: frozenset[bytes] | None = None
     sound_ids: frozenset[int] | None = None
+    car_sp_sha256: str = ""
+    vsct_hosts: tuple[int, ...] | None = None
 
 
 def _parse_raw_chnk(mv: memoryview, base: int, limit: int) -> list[tuple[bytes, int, int]] | None:
@@ -425,13 +436,17 @@ def _inspect_dsfz(
     *,
     collect_uids: bool = False,
     collect_sound_ids: bool = False,
+    car_sha256: str | None = None,
 ) -> CarSpSummary:
     """Validate and inspect a DSFZ v1 compressed `car.sp`."""
+    digest = sha256(car_sp) if car_sha256 is None else car_sha256
     try:
         info = car_compression.parse_dsfz(car_sp)
         payloads = [car_compression.inflate_entry(car_sp, entry) for entry in info.entries]
     except ValueError as error:
-        return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False, compressed=True)
+        return CarSpSummary(
+            None, str(error), None, None, (), (), frozenset(), False, compressed=True, car_sp_sha256=digest
+        )
 
     synth_entries: list[Entry] = []
     vehc_children: list[list | None] = []
@@ -498,9 +513,8 @@ def _inspect_dsfz(
         elif _cm is not None:
             final_uids = _cm._stream_defined_uids(io.BytesIO(car_compression.decompress_car_sp(car_sp)))
 
-    synth_entries.append(
-        Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
-    )
+    vsct_entry = Entry(tag="VSCT", offset=info.vsct_offset, size=info.vsct_size, version=0, align_log2=4, name=None)
+    synth_entries.append(vsct_entry)
     root = Chunk(offset=0, total_size=len(car_sp), version=info.root_version, compressed=False, entries=synth_entries)
     return CarSpSummary(
         root=root,
@@ -515,13 +529,21 @@ def _inspect_dsfz(
         compressed=True,
         defined_uids=final_uids,
         sound_ids=sound_ids_res,
+        car_sp_sha256=digest,
+        vsct_hosts=_extract_vsct_hosts(car_sp, vsct_entry),
     )
 
 
-def compressed_summary_from_plain(plain_summary: CarSpSummary, car_sp: bytes | bytearray | memoryview) -> CarSpSummary:
+def compressed_summary_from_plain(
+    plain_summary: CarSpSummary,
+    car_sp: bytes | bytearray | memoryview,
+    *,
+    car_sha256: str | None = None,
+) -> CarSpSummary:
     """Build a compressed `CarSpSummary` from an already-inspected plain summary + DSFZ bytes
     without re-inflating the three VEHC entries."""
     info = car_compression.parse_dsfz(car_sp)
+    digest = sha256(car_sp) if car_sha256 is None else car_sha256
     synth_entries = [
         Entry(
             tag="VEHC",
@@ -555,6 +577,7 @@ def compressed_summary_from_plain(plain_summary: CarSpSummary, car_sp: bytes | b
         version_error=None,
         vehc_children=tuple(rebased_children),
         compressed=True,
+        car_sp_sha256=digest,
     )
 
 
@@ -627,13 +650,15 @@ def _inspect_plain_car_sp(
     *,
     collect_uids: bool = False,
     collect_sound_ids: bool = False,
+    car_sha256: str | None = None,
 ) -> CarSpSummary:
+    digest = sha256(car_sp) if car_sha256 is None else car_sha256
     with memoryview(car_sp) as mv, io.BytesIO(car_sp) as stream:
         n_sp = len(mv)
         try:
             root = read_chunk(stream, 0, depth=0)
         except (ValueError, struct.error) as error:
-            return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False)
+            return CarSpSummary(None, str(error), None, None, (), (), frozenset(), False, car_sp_sha256=digest)
         version: int | None = None
         buffer_capability = None
         version_error: str | None = None
@@ -659,6 +684,11 @@ def _inspect_plain_car_sp(
         final_uids, sound_ids_res = _plain_collect_extras(
             car_sp, mv, n_sp, root, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids
         )
+        vsct_hosts = (
+            _extract_vsct_hosts(mv, root.entries[3])
+            if len(root.entries) == 4 and root.entries[3].tag == "VSCT"
+            else None
+        )
         return CarSpSummary(
             root=root,
             parse_error=None,
@@ -671,6 +701,8 @@ def _inspect_plain_car_sp(
             needs_rear_hubs=needs_rear_hubs,
             defined_uids=final_uids,
             sound_ids=sound_ids_res,
+            car_sp_sha256=digest,
+            vsct_hosts=vsct_hosts,
         )
 
 
@@ -679,6 +711,7 @@ def inspect_car_sp(
     *,
     collect_uids: bool = False,
     collect_sound_ids: bool = False,
+    car_sha256: str | None = None,
 ) -> CarSpSummary:
     """Shallow single-pass inspection of `car.sp` for reuse across `car_sp_problems`,
     `shader_requirements`, `_shader_problems`, `write`, and `validate`."""
@@ -686,8 +719,12 @@ def inspect_car_sp(
 
     known = lamp_shaders.ALL_GPCH_UIDS | lamp_shaders.RETIRED_GPCH_UIDS
     if car_compression.is_compressed(car_sp):
-        return _inspect_dsfz(car_sp, known, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids)
-    return _inspect_plain_car_sp(car_sp, known, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids)
+        return _inspect_dsfz(
+            car_sp, known, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids, car_sha256=car_sha256
+        )
+    return _inspect_plain_car_sp(
+        car_sp, known, collect_uids=collect_uids, collect_sound_ids=collect_sound_ids, car_sha256=car_sha256
+    )
 
 
 def _vehc_problems(k: int, e, kids: list | None = None) -> list[str]:
@@ -757,7 +794,7 @@ def car_sp_problems(
     tags = [e.tag for e in root.entries]
     if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
         return [*out, f"{CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
-    out += _vsct_problems(data, root.entries[3], host)
+    out += _vsct_problems(data, root.entries[3], host, vsct_hosts=info.vsct_hosts)
     for k, e in enumerate(root.entries[:3]):
         kids = info.vehc_children[k] if k < len(info.vehc_children) else None
         out += _vehc_problems(k, e, kids)
@@ -884,7 +921,8 @@ def write(
     manifest["car"] = car_section
     manifest["images"] = {k: v for k, v in IMAGE_MEMBERS.items() if v in images}
     problems = manifest_problems(manifest)
-    problems += _shader_problems(car_sp, manifest.get("requires"), summary=summary)
+    checked_summary = summary if summary is not None and summary.car_sp_sha256 == car_section["sha256"] else None
+    problems += _shader_problems(car_sp, manifest.get("requires"), summary=checked_summary)
     if problems:
         raise ValueError("; ".join(problems))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -956,6 +994,7 @@ def _member_problems(
     *,
     loaded: dict | None = None,
     collect_ids: bool = False,
+    summary: CarSpSummary | None = None,
 ) -> list[str]:
     """car.sp against the manifest, and each image the manifest names."""
     out = []
@@ -963,17 +1002,28 @@ def _member_problems(
     data = z.read(CAR)
     if loaded is not None:
         loaded["car_sp"] = data
-    summary = inspect_car_sp(data, collect_uids=collect_ids, collect_sound_ids=collect_ids)
+    actual_sha = sha256(data)
+    use_summary = (
+        summary is not None
+        and bool(summary.car_sp_sha256)
+        and summary.car_sp_sha256 == actual_sha
+        and (not collect_ids or (summary.defined_uids is not None and summary.sound_ids is not None))
+    )
+    info = (
+        summary
+        if use_summary
+        else inspect_car_sp(data, collect_uids=collect_ids, collect_sound_ids=collect_ids, car_sha256=actual_sha)
+    )
     if loaded is not None and collect_ids:
-        loaded["uids"] = summary.defined_uids
-        loaded["sound_ids"] = summary.sound_ids
+        loaded["uids"] = info.defined_uids
+        loaded["sound_ids"] = info.sound_ids
     if isinstance(car, dict):
-        if car.get("sha256") != sha256(data):
+        if car.get("sha256") != actual_sha:
             out.append(f"{CAR}: SHA-256 differs from the manifest's")
         mid = car.get("model_id") if _is_int(car.get("model_id")) else None
         host = car.get("host") if _is_int(car.get("host")) else None
-        out += car_sp_problems(data, mid, host, summary=summary)
-    out += _shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict), summary=summary)
+        out += car_sp_problems(data, mid, host, summary=info)
+    out += _shader_problems(data, manifest.get("requires"), include_retired=not isinstance(car, dict), summary=info)
     images = manifest.get("images", {})
     listed = set(images.values()) if isinstance(images, dict) else set()
     out += [f"images names {m}, which the zip doesn't hold" for m in sorted(listed) if m not in names]
@@ -999,7 +1049,11 @@ def _member_problems(
 
 
 def _validate_open(
-    path: Path, *, collect: bool = False, collect_ids: bool = False
+    path: Path,
+    *,
+    collect: bool = False,
+    collect_ids: bool = False,
+    summary: CarSpSummary | None = None,
 ) -> tuple[list[str], dict | None, bytes | None, dict[str, bytes], frozenset[bytes] | None, frozenset[int] | None]:
     try:
         z = zipfile.ZipFile(path)
@@ -1019,15 +1073,15 @@ def _validate_open(
         out += manifest_problems(manifest)
         loaded: dict | None = {"car_sp": None, "images": {}, "uids": None, "sound_ids": None} if collect else None
         if isinstance(manifest, dict):
-            out += _member_problems(z, names, manifest, loaded=loaded, collect_ids=collect_ids)
+            out += _member_problems(z, names, manifest, loaded=loaded, collect_ids=collect_ids, summary=summary)
     if loaded is not None and isinstance(manifest, dict):
         return out, manifest, loaded["car_sp"], loaded["images"], loaded["uids"], loaded["sound_ids"]
     return out, None, None, {}, None, None
 
 
-def validate(path: Path) -> list[str]:
+def validate(path: Path, *, summary: CarSpSummary | None = None) -> list[str]:
     """Everything wrong with a package; empty when the manager may install it."""
-    return _validate_open(path, collect=False)[0]
+    return _validate_open(path, collect=False, summary=summary)[0]
 
 
 def requires_of(path: Path) -> set[str]:
@@ -1042,9 +1096,9 @@ def requires_of(path: Path) -> set[str]:
     return {r for r in req if isinstance(r, str)} if isinstance(req, list) else set()
 
 
-def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
+def read(path: Path, *, summary: CarSpSummary | None = None) -> tuple[dict, bytes, dict[str, bytes]]:
     """(manifest, car.sp, {image member: bytes}) of a valid package; ValueError otherwise."""
-    problems, manifest, car_sp, images, _uids, _sids = _validate_open(path, collect=True)
+    problems, manifest, car_sp, images, _uids, _sids = _validate_open(path, collect=True, summary=summary)
     if problems:
         raise ValueError(f"{path}: " + "; ".join(problems))
     assert manifest is not None and car_sp is not None
@@ -1053,10 +1107,14 @@ def read(path: Path) -> tuple[dict, bytes, dict[str, bytes]]:
 
 def read_for_install(
     path: Path,
+    *,
+    summary: CarSpSummary | None = None,
 ) -> tuple[dict, bytes, dict[str, bytes], frozenset[bytes] | None, frozenset[int] | None]:
     """Validate and read a package, extracting resource/MODL UIDs and Wwise sound IDs in the
-    same single DSFZ inflate pass."""
-    problems, manifest, car_sp, images, uids, sids = _validate_open(path, collect=True, collect_ids=True)
+    same single DSFZ inflate pass (or reusing a pre-validated `CarSpSummary`)."""
+    problems, manifest, car_sp, images, uids, sids = _validate_open(
+        path, collect=True, collect_ids=True, summary=summary
+    )
     if problems:
         raise ValueError(f"{path}: " + "; ".join(problems))
     assert manifest is not None and car_sp is not None
@@ -1413,6 +1471,8 @@ def _pack_one_car(
     reuse_candidate: tuple[Path, str, list[int], int, list[str], str] | None = None,
     record_index: bool = False,
     compression: str = car_compression.DEFAULT,
+    parallel_compression: bool = True,
+    compression_workers: int | None = None,
 ) -> tuple[Path, int, list[str], dict | None]:
     from dsfforza.build import car_package
 
@@ -1482,8 +1542,10 @@ def _pack_one_car(
         fp = package_fingerprint(c_digest)
     summary = inspect_car_sp(car_sp)
     if comp_mode != "off":
-        car_sp = car_compression.compress_car_sp(car_sp, comp_mode)
-        summary = replace(summary, compressed=True)
+        car_sp = car_compression.compress_car_sp(
+            car_sp, comp_mode, parallel=parallel_compression, max_workers=compression_workers
+        )
+        summary = compressed_summary_from_plain(summary, car_sp)
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     requires.extend(shader_requirements(car_sp, summary=summary))
@@ -1512,7 +1574,15 @@ def _pack_one_car(
     if _is_int(sound_host):
         manifest["car"]["sound_host"] = sound_host
     pkg_sha_box: list[str] | None = [] if fp is not None else None
-    path = write(out_path, manifest, car_sp, images, summary=summary, pkg_sha256_out=pkg_sha_box)
+    path = write(
+        out_path,
+        manifest,
+        car_sp,
+        images,
+        summary=summary,
+        car_sha256=summary.car_sp_sha256 or None,
+        pkg_sha256_out=pkg_sha_box,
+    )
     img_names = sorted(images)
     meta = None
     if fp is not None:
@@ -1547,9 +1617,14 @@ _PACK_PARALLEL_MIN = 12  # below this, serial avoids ~0.5 s jobpool.lease startu
 
 
 def _preload_and_render_plates(
-    gui, unique_models: list[str], img_index: dict[str, Path], *, pool=None
+    gui,
+    unique_models: list[str],
+    img_index: dict[str, Path],
+    *,
+    image_cache: dict[str, object] | None = None,
+    pool=None,
 ) -> dict[str, bytes]:
-    """Load cached plates from `img_index` on the main thread, then render all unique plate PNGs."""
+    """Load cached plates from `image_cache` or `img_index` on the main thread, then render all unique plate PNGs."""
     loaded_plates: set[tuple] = set()
     for model in unique_models:
         for pkey in gui.picture_plate_keys(model):
@@ -1557,7 +1632,11 @@ def _preload_and_render_plates(
                 continue
             loaded_plates.add(pkey)
             ckey = json.dumps(["plate", *pkey])
-            if ckey in img_index:
+            if image_cache is not None:
+                img = image_cache.get(ckey)
+                if img is not None:
+                    gui._TEXT_PLATES[pkey] = img
+            elif ckey in img_index:
                 img = _load_cached_image(gui, img_index[ckey])
                 if img is not None:
                     gui._TEXT_PLATES[pkey] = img
@@ -1572,7 +1651,14 @@ def _preload_and_render_plates(
 
 
 def _prepare_pack_tasks(
-    gui, chosen: list[dict], texts: dict, img_index: dict[str, Path], isos, *, pool=None
+    gui,
+    chosen: list[dict],
+    texts: dict,
+    img_index: dict[str, Path],
+    isos,
+    *,
+    image_cache: dict[str, object] | None = None,
+    pool=None,
 ) -> list[tuple]:
     """Prepare `(car, t, group, badge_png, plate_png)` deduplicating badge/plate renders,
     loading only cached images needed by `chosen`, and rendering uncached plates in parallel."""
@@ -1584,7 +1670,12 @@ def _prepare_pack_tasks(
         if make in logo_cache:
             return logo_cache[make]
         k = json.dumps(["logo", make])
-        if k in img_index:
+        if image_cache is not None:
+            if k in image_cache:
+                img = image_cache[k]
+                logo_cache[make] = img
+                return img
+        elif k in img_index:
             img = _load_cached_image(gui, img_index[k])
             if img is not None:
                 logo_cache[make] = img
@@ -1605,7 +1696,7 @@ def _prepare_pack_tasks(
         for car in chosen
     ]
     unique_models = list(dict.fromkeys(t["model"] for _car, t, _group in car_meta))
-    plate_pngs = _preload_and_render_plates(gui, unique_models, img_index, pool=pool)
+    plate_pngs = _preload_and_render_plates(gui, unique_models, img_index, image_cache=image_cache, pool=pool)
 
     badge_pngs: dict[tuple[str, str], bytes] = {}
     tasks: list[tuple] = []
@@ -1645,6 +1736,17 @@ def _dedupe_pack_tasks(tasks: list[tuple], *, need_hashes: bool):
     return unique_tasks, order_idx, badge_shas, plate_shas
 
 
+def _pack_pool_ctx(n_chosen: int, jobs: int | None):
+    """Select serial or jobpool-leased thread pool for `pack`."""
+    from dsfforza.build import jobpool
+
+    max_jobs = jobs if jobs is not None and jobs > 0 else (os.cpu_count() or 8)
+    cap = min(max_jobs, n_chosen, jobpool.capacity())
+    if n_chosen >= 2 and cap > 1:
+        return _leased_thread_pool("dsfcar pack", cap)
+    return contextlib.nullcontext()
+
+
 def pack(
     build: Path,
     media: list[str],
@@ -1658,6 +1760,8 @@ def pack(
     reuse_index_path: Path | None = None,
     chunk_digests: dict[str, str] | None = None,
     compression: str = car_compression.DEFAULT,
+    image_cache: dict[str, object] | None = None,
+    jobs: int | None = None,
 ) -> list[Path]:
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
     pack/pictures or gui/gui.sp, and pack/images): car.sp with the build's model ID, the garage
@@ -1691,7 +1795,7 @@ def pack(
     resolved_builder = builder if builder is not None else _build_builder(build, data)
     fallback_builder = None if resolved_builder is not None else _clean_builder(builder_version.current())
 
-    img_index = _build_images_index(build)
+    img_index = {} if image_cache is not None else _build_images_index(build)
     missing_pictures = [
         car["media"]
         for car in chosen
@@ -1704,18 +1808,11 @@ def pack(
     need_hashes = bool(reuse_candidates or record_index)
     emblem_shas = {gname: sha256(emb) for gname, emb in emblems_by_game.items()} if need_hashes else {}
 
-    n_chosen = len(chosen)
-    if n_chosen >= _PACK_PARALLEL_MIN:
-        pool_ctx = _leased_thread_pool("dsfcar pack", min(os.cpu_count() or 8, n_chosen))
-    elif n_chosen >= 2:
-        from concurrent.futures import ThreadPoolExecutor
-
-        pool_ctx = ThreadPoolExecutor(max_workers=min(os.cpu_count() or 8, n_chosen))
-    else:
-        pool_ctx = contextlib.nullcontext()
-    with pool_ctx as pool:
-        tasks = _prepare_pack_tasks(gui, chosen, texts, img_index, isos, pool=pool)
+    n_unique_media = len(dict.fromkeys(media))
+    with _pack_pool_ctx(n_unique_media, jobs) as pool:
+        tasks = _prepare_pack_tasks(gui, chosen, texts, img_index, isos, image_cache=image_cache, pool=pool)
         unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
+        use_pkg_pool = pool is not None and len(unique_tasks) > 1
 
         def _run_item(item):
             car = item[0]
@@ -1738,9 +1835,11 @@ def pack(
                 reuse_candidate=reuse_candidates.get(k),
                 record_index=record_index,
                 compression=compression,
+                parallel_compression=(pool is None) and (jobs is None or jobs > 1),
+                compression_workers=jobs,
             )
 
-        if pool is not None and len(unique_tasks) > 1:
+        if use_pkg_pool:
             if vanilla.is_file():
                 car_package.host_vsct_map(vanilla)
             unique_results = list(pool.map(_run_item, unique_tasks))

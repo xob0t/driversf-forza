@@ -4,10 +4,29 @@
 #include <cmath>
 #include <limits>
 
+#if defined(__SSE2__) || defined(_M_X64) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_HAS_SSE2 1
+#else
+#define DSFF_HAS_SSE2 0
+#endif
+
 // Exact C++ translation of convert/damage/exposed.py:_ray_panel_visibility
 // (_ray_view_step + _ray_cell_grid) under strict IEEE-754 non-FMA semantics.
 
 namespace {
+
+inline double neumaier3(double a, double b, double c) {
+    double total = a;
+    double comp = 0.0;
+    double t = total + b;
+    comp += (std::fabs(total) >= std::fabs(b)) ? ((total - t) + b) : ((b - t) + total);
+    total = t;
+    t = total + c;
+    comp += (std::fabs(total) >= std::fabs(c)) ? ((total - t) + c) : ((c - t) + total);
+    total = t;
+    return (comp != 0.0 && std::isfinite(comp)) ? (total + comp) : total;
+}
 
 struct Vec3 {
     double x, y, z;
@@ -36,7 +55,15 @@ struct Occ2D {
     double inv_det;
     double tu_min, tu_max;
     double tv_min, tv_max;
+    double tu_lo_pad, tu_hi_pad;
+    double tv_lo_pad, tv_hi_pad;
+    double td_lo_pad, td_hi_pad;
+    int32_t cu0, cu1, cv0, cv1;
     int8_t zid;
+};
+
+struct ChunkBox {
+    double x0, x1, y0, y1, z0, z1;
 };
 
 }  // namespace
@@ -94,6 +121,8 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
     PodBuf<int64_t> p_cv_buf;
     PodBuf<Occ2D> valid_occ;
     PodBuf<uint8_t> cell_has_p;
+    PodBuf<int32_t> cell_pref;
+    PodBuf<double> cell_min_pd;
     PodBuf<int64_t> cell_cnt;
     PodBuf<int64_t> cell_off;
     PodBuf<int64_t> cell_cur;
@@ -111,6 +140,8 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
         p_cv_buf.destroy();
         valid_occ.destroy();
         cell_has_p.destroy();
+        cell_pref.destroy();
+        cell_min_pd.destroy();
         cell_cnt.destroy();
         cell_off.destroy();
         cell_cur.destroy();
@@ -180,6 +211,35 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
     const double inv_cell = 1.0 / ray_cell;
     const double pos_inf = std::numeric_limits<double>::infinity();
 
+    // Precompute 3D AABBs per chunk of 32 occluder triangles (sections are spatially coherent).
+    constexpr int64_t OCC_CHUNK = 32;
+    const int64_t n_chunks = (n_occ + OCC_CHUNK - 1) / OCC_CHUNK;
+    PodBuf<ChunkBox> occ_chunks;
+    if (!occ_chunks.reserve(n_chunks)) {
+        cleanup();
+        return -1;
+    }
+    for (int64_t ch = 0; ch < n_chunks; ++ch) {
+        const int64_t s0 = ch * OCC_CHUNK;
+        const int64_t s1 = std::min(n_occ, s0 + OCC_CHUNK);
+        double x0 = pos_inf, x1 = -pos_inf;
+        double y0 = pos_inf, y1 = -pos_inf;
+        double z0 = pos_inf, z1 = -pos_inf;
+        for (int64_t oi = s0; oi < s1; ++oi) {
+            const double* ot = occ_tris + oi * 9;
+            for (int c = 0; c < 3; ++c) {
+                const double ox = ot[c * 3 + 0], oy = ot[c * 3 + 1], oz = ot[c * 3 + 2];
+                if (ox < x0) x0 = ox;
+                if (ox > x1) x1 = ox;
+                if (oy < y0) y0 = oy;
+                if (oy > y1) y1 = oy;
+                if (oz < z0) z0 = oz;
+                if (oz > z1) z1 = oz;
+            }
+        }
+        occ_chunks.data[ch] = {x0, x1, y0, y1, z0, z1};
+    }
+
     for (int32_t di = 0; di < n_dirs; ++di) {
         const Vec3 d{dirs[di * 3 + 0], dirs[di * 3 + 1], dirs[di * 3 + 2]};
         int64_t n_active = 0;
@@ -196,6 +256,7 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
         Vec3 u = cross3(ref, d);
         const double ulen = std::sqrt((u.x * u.x + u.y * u.y) + u.z * u.z);
         if (!(ulen > 0.0)) {
+            occ_chunks.destroy();
             cleanup();
             return -2;
         }
@@ -228,65 +289,10 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
             }
         }
 
-        valid_occ.len = 0;
-        const double pd_cut = pd_min + ray_eps;
-        for (int64_t oi = 0; oi < n_occ; ++oi) {
-            const double* ot = occ_tris + oi * 9;
-            double tu[3], tv[3], td[3];
-            for (int c = 0; c < 3; ++c) {
-                const double ox = ot[c * 3 + 0], oy = ot[c * 3 + 1], oz = ot[c * 3 + 2];
-                tu[c] = (ox * u.x + oy * u.y) + oz * u.z;
-                tv[c] = (ox * v.x + oy * v.y) + oz * v.z;
-                td[c] = (ox * d.x + oy * d.y) + oz * d.z;
-            }
-            const double tu_min = std::min(std::min(tu[0], tu[1]), tu[2]);
-            const double tu_max = std::max(std::max(tu[0], tu[1]), tu[2]);
-            if (tu_max < pu_min || tu_min > pu_max) continue;
-            const double tv_min = std::min(std::min(tv[0], tv[1]), tv[2]);
-            const double tv_max = std::max(std::max(tv[0], tv[1]), tv[2]);
-            if (tv_max < pv_min || tv_min > pv_max) continue;
-            const double td_max = std::max(std::max(td[0], td[1]), td[2]);
-            if (!(td_max > pd_cut)) continue;
-
-            const double e1u = tu[1] - tu[0], e1v = tv[1] - tv[0];
-            const double e2u = tu[2] - tu[0], e2v = tv[2] - tv[0];
-            const double det = e1u * e2v - e1v * e2u;
-            if (!(std::fabs(det) > 1e-12)) continue;
-
-            if (!valid_occ.push({
-                    tu[0],
-                    tv[0],
-                    td[0],
-                    e1u,
-                    e1v,
-                    e2u,
-                    e2v,
-                    td[1] - td[0],
-                    td[2] - td[0],
-                    1.0 / det,
-                    tu_min,
-                    tu_max,
-                    tv_min,
-                    tv_max,
-                    occ_zid[oi],
-                })) {
-                cleanup();
-                return -1;
-            }
-        }
-
-        if (valid_occ.len == 0) {
-            for (int64_t ai = 0; ai < n_active; ++ai) {
-                const int64_t tid = active_tris.data[ai];
-                const double dt = dots.data[tid];
-                if (dt > best_miss[tid]) best_miss[tid] = dt;
-            }
-            continue;
-        }
-
         const double span_u = (pu_max - pu_min) * inv_cell;
         const double span_v = (pv_max - pv_min) * inv_cell;
         if (!(span_u >= 0.0 && span_v >= 0.0 && span_u < 1e7 && span_v < 1e7)) {
+            occ_chunks.destroy();
             cleanup();
             return -2;
         }
@@ -303,37 +309,157 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
         const int64_t nv = max_cv + 1;
         constexpr int64_t MAX_GRID_CELLS = 4000000;
         if (nu <= 0 || nv <= 0 || nu > MAX_GRID_CELLS / nv) {
+            occ_chunks.destroy();
             cleanup();
             return -2;
         }
         const int64_t n_cells = nu * nv;
-        if (!cell_has_p.reserve(n_cells) || !cell_cnt.reserve(n_cells) ||
-            !cell_off.reserve(n_cells + 1) || !cell_cur.reserve(n_cells)) {
+        const int64_t pref_stride = nv + 1;
+        const int64_t n_pref = (nu + 1) * pref_stride;
+        if (!cell_has_p.reserve(n_cells) || !cell_pref.reserve(n_pref) || !cell_min_pd.reserve(n_cells) ||
+            !cell_cnt.reserve(n_cells) || !cell_off.reserve(n_cells + 1) || !cell_cur.reserve(n_cells)) {
+            occ_chunks.destroy();
             cleanup();
             return -1;
         }
         std::memset(cell_has_p.data, 0, static_cast<size_t>(n_cells));
         std::memset(cell_cnt.data, 0, static_cast<size_t>(n_cells) * sizeof(int64_t));
-        for (int64_t lp = 0; lp < n_ap; ++lp) {
-            cell_has_p.data[p_cu_buf.data[lp] * nv + p_cv_buf.data[lp]] = 1;
+        for (int64_t c = 0; c < n_cells; ++c) {
+            cell_min_pd.data[c] = pos_inf;
         }
+        for (int64_t lp = 0; lp < n_ap; ++lp) {
+            const int64_t c = p_cu_buf.data[lp] * nv + p_cv_buf.data[lp];
+            cell_has_p.data[c] = 1;
+            const double pd_v = pd_buf.data[lp];
+            if (pd_v < cell_min_pd.data[c]) cell_min_pd.data[c] = pd_v;
+        }
+        std::memset(cell_pref.data, 0, static_cast<size_t>(pref_stride) * sizeof(int32_t));
+        for (int64_t cu = 0; cu < nu; ++cu) {
+            int32_t* cur_row = cell_pref.data + (cu + 1) * pref_stride;
+            const int32_t* prev_row = cell_pref.data + cu * pref_stride;
+            const uint8_t* has_row = cell_has_p.data + cu * nv;
+            cur_row[0] = 0;
+            int32_t run = 0;
+            for (int64_t cv = 0; cv < nv; ++cv) {
+                run += has_row[cv];
+                cur_row[cv + 1] = prev_row[cv + 1] + run;
+            }
+        }
+        auto rect_has_probe = [&](int64_t cu0, int64_t cu1, int64_t cv0, int64_t cv1) -> bool {
+            const int32_t* r0 = cell_pref.data + cu0 * pref_stride;
+            const int32_t* r1 = cell_pref.data + (cu1 + 1) * pref_stride;
+            return (r1[cv1 + 1] - r0[cv1 + 1] - r1[cv0] + r0[cv0]) > 0;
+        };
 
+        valid_occ.len = 0;
         int64_t total_refs = 0;
-        for (int64_t oi = 0; oi < valid_occ.len; ++oi) {
-            const Occ2D& o = valid_occ.data[oi];
-            const int64_t cu0 = clamp_cell((o.tu_min - pu_min) * inv_cell, nu);
-            const int64_t cu1 = clamp_cell((o.tu_max - pu_min) * inv_cell, nu);
-            const int64_t cv0 = clamp_cell((o.tv_min - pv_min) * inv_cell, nv);
-            const int64_t cv1 = clamp_cell((o.tv_max - pv_min) * inv_cell, nv);
-            for (int64_t cu = cu0; cu <= cu1; ++cu) {
-                const int64_t row = cu * nv;
-                for (int64_t cv = cv0; cv <= cv1; ++cv) {
-                    if (cell_has_p.data[row + cv]) {
-                        ++cell_cnt.data[row + cv];
-                        ++total_refs;
+        const double pd_cut = pd_min + ray_eps;
+        for (int64_t ch = 0; ch < n_chunks; ++ch) {
+            const ChunkBox& cb = occ_chunks.data[ch];
+            const double cu_min = ((u.x >= 0.0 ? cb.x0 : cb.x1) * u.x + (u.y >= 0.0 ? cb.y0 : cb.y1) * u.y) + (u.z >= 0.0 ? cb.z0 : cb.z1) * u.z;
+            const double cu_max = ((u.x >= 0.0 ? cb.x1 : cb.x0) * u.x + (u.y >= 0.0 ? cb.y1 : cb.y0) * u.y) + (u.z >= 0.0 ? cb.z1 : cb.z0) * u.z;
+            if (cu_max < pu_min - 1e-9 || cu_min > pu_max + 1e-9) continue;
+            const double cv_min = ((v.x >= 0.0 ? cb.x0 : cb.x1) * v.x + (v.y >= 0.0 ? cb.y0 : cb.y1) * v.y) + (v.z >= 0.0 ? cb.z0 : cb.z1) * v.z;
+            const double cv_max = ((v.x >= 0.0 ? cb.x1 : cb.x0) * v.x + (v.y >= 0.0 ? cb.y1 : cb.y0) * v.y) + (v.z >= 0.0 ? cb.z1 : cb.z0) * v.z;
+            if (cv_max < pv_min - 1e-9 || cv_min > pv_max + 1e-9) continue;
+            const double cd_max = ((d.x >= 0.0 ? cb.x1 : cb.x0) * d.x + (d.y >= 0.0 ? cb.y1 : cb.y0) * d.y) + (d.z >= 0.0 ? cb.z1 : cb.z0) * d.z;
+            if (cd_max <= pd_cut - 1e-9) continue;
+            const int64_t ch_cu0 = clamp_cell((cu_min - pu_min) * inv_cell, nu);
+            const int64_t ch_cu1 = clamp_cell((cu_max - pu_min) * inv_cell, nu);
+            const int64_t ch_cv0 = clamp_cell((cv_min - pv_min) * inv_cell, nv);
+            const int64_t ch_cv1 = clamp_cell((cv_max - pv_min) * inv_cell, nv);
+            if (!rect_has_probe(ch_cu0, ch_cu1, ch_cv0, ch_cv1)) continue;
+
+            const int64_t s0 = ch * OCC_CHUNK;
+            const int64_t s1 = std::min(n_occ, s0 + OCC_CHUNK);
+            for (int64_t oi = s0; oi < s1; ++oi) {
+                const double* ot = occ_tris + oi * 9;
+                double tu[3], tv[3], td[3];
+                for (int c = 0; c < 3; ++c) {
+                    const double ox = ot[c * 3 + 0], oy = ot[c * 3 + 1], oz = ot[c * 3 + 2];
+                    tu[c] = (ox * u.x + oy * u.y) + oz * u.z;
+                    tv[c] = (ox * v.x + oy * v.y) + oz * v.z;
+                    td[c] = (ox * d.x + oy * d.y) + oz * d.z;
+                }
+                const double tu_min = std::min(std::min(tu[0], tu[1]), tu[2]);
+                const double tu_max = std::max(std::max(tu[0], tu[1]), tu[2]);
+                if (tu_max < pu_min || tu_min > pu_max) continue;
+                const double tv_min = std::min(std::min(tv[0], tv[1]), tv[2]);
+                const double tv_max = std::max(std::max(tv[0], tv[1]), tv[2]);
+                if (tv_max < pv_min || tv_min > pv_max) continue;
+                const double td_min = std::min(std::min(td[0], td[1]), td[2]);
+                const double td_max = std::max(std::max(td[0], td[1]), td[2]);
+                if (!(td_max > pd_cut)) continue;
+
+                const int64_t cu0 = clamp_cell((tu_min - pu_min) * inv_cell, nu);
+                const int64_t cu1 = clamp_cell((tu_max - pu_min) * inv_cell, nu);
+                const int64_t cv0 = clamp_cell((tv_min - pv_min) * inv_cell, nv);
+                const int64_t cv1 = clamp_cell((tv_max - pv_min) * inv_cell, nv);
+                if (!rect_has_probe(cu0, cu1, cv0, cv1)) continue;
+
+                const double e1u = tu[1] - tu[0], e1v = tv[1] - tv[0];
+                const double e2u = tu[2] - tu[0], e2v = tv[2] - tv[0];
+                const double det = e1u * e2v - e1v * e2u;
+                if (!(std::fabs(det) > 1e-12)) continue;
+
+                const double u_pad = 1e-5 * (tu_max - tu_min) + 1e-11;
+                const double v_pad = 1e-5 * (tv_max - tv_min) + 1e-11;
+                const double d_pad = 1e-5 * (td_max - td_min) + 1e-11;
+                const double td_hi_pad = td_max + d_pad;
+                int64_t added = 0;
+                for (int64_t cu = cu0; cu <= cu1; ++cu) {
+                    const int64_t row = cu * nv;
+                    for (int64_t cv = cv0; cv <= cv1; ++cv) {
+                        const int64_t c = row + cv;
+                        if (cell_has_p.data[c] && td_hi_pad > cell_min_pd.data[c] + ray_eps) {
+                            ++cell_cnt.data[c];
+                            ++added;
+                        }
                     }
                 }
+                if (added == 0) continue;
+                total_refs += added;
+                if (!valid_occ.push({
+                        tu[0],
+                        tv[0],
+                        td[0],
+                        e1u,
+                        e1v,
+                        e2u,
+                        e2v,
+                        td[1] - td[0],
+                        td[2] - td[0],
+                        1.0 / det,
+                        tu_min,
+                        tu_max,
+                        tv_min,
+                        tv_max,
+                        tu_min - u_pad,
+                        tu_max + u_pad,
+                        tv_min - v_pad,
+                        tv_max + v_pad,
+                        td_min - d_pad,
+                        td_hi_pad,
+                        static_cast<int32_t>(cu0),
+                        static_cast<int32_t>(cu1),
+                        static_cast<int32_t>(cv0),
+                        static_cast<int32_t>(cv1),
+                        occ_zid[oi],
+                    })) {
+                    occ_chunks.destroy();
+                    cleanup();
+                    return -1;
+                }
             }
+        }
+
+        if (valid_occ.len == 0) {
+            for (int64_t ai = 0; ai < n_active; ++ai) {
+                const int64_t tid = active_tris.data[ai];
+                const double dt = dots.data[tid];
+                if (dt > best_miss[tid]) best_miss[tid] = dt;
+            }
+            continue;
         }
 
         cell_off.data[0] = 0;
@@ -342,21 +468,19 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
             cell_off.data[c + 1] = cell_off.data[c] + cell_cnt.data[c];
         }
         if (total_refs > 0 && !cell_occ.reserve(total_refs)) {
+            occ_chunks.destroy();
             cleanup();
             return -1;
         }
         for (int64_t oi = 0; oi < valid_occ.len; ++oi) {
             const Occ2D& o = valid_occ.data[oi];
-            const int64_t cu0 = clamp_cell((o.tu_min - pu_min) * inv_cell, nu);
-            const int64_t cu1 = clamp_cell((o.tu_max - pu_min) * inv_cell, nu);
-            const int64_t cv0 = clamp_cell((o.tv_min - pv_min) * inv_cell, nv);
-            const int64_t cv1 = clamp_cell((o.tv_max - pv_min) * inv_cell, nv);
             const int32_t oi32 = static_cast<int32_t>(oi);
-            for (int64_t cu = cu0; cu <= cu1; ++cu) {
+            for (int64_t cu = o.cu0; cu <= o.cu1; ++cu) {
                 const int64_t row = cu * nv;
-                for (int64_t cv = cv0; cv <= cv1; ++cv) {
-                    if (cell_has_p.data[row + cv]) {
-                        cell_occ.data[cell_cur.data[row + cv]++] = oi32;
+                for (int64_t cv = o.cv0; cv <= o.cv1; ++cv) {
+                    const int64_t c = row + cv;
+                    if (cell_has_p.data[c] && o.td_hi_pad > cell_min_pd.data[c] + ray_eps) {
+                        cell_occ.data[cell_cur.data[c]++] = oi32;
                     }
                 }
             }
@@ -385,6 +509,12 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
                 int8_t best_zid = -1;
                 for (int64_t r = beg; r < end; ++r) {
                     const Occ2D& o = occ_arr[occ_idx_arr[r]];
+                    if (pu_l < o.tu_lo_pad || pu_l > o.tu_hi_pad ||
+                        pv_l < o.tv_lo_pad || pv_l > o.tv_hi_pad ||
+                        o.td_hi_pad <= pd_thresh ||
+                        (o.td_lo_pad - pd_l) >= best_dist) {
+                        continue;
+                    }
                     const double ru = pu_l - o.tu0;
                     const double rv = pv_l - o.tv0;
                     const double b1 = (ru * o.e2v - rv * o.e2u) * o.inv_det;
@@ -410,6 +540,7 @@ DSFF_API int32_t dsff_exposed_ray_visibility(
         }
     }
 
+    occ_chunks.destroy();
     cleanup();
     return 0;
 }
@@ -754,5 +885,152 @@ DSFF_API int32_t dsff_exposed_smooth_labels(
 
     cleanup();
     *merged_out = merged;
+    return 0;
+}
+
+// Exact bit-for-bit replacement for convert/damage/exposed.py:zone_votes.
+// Evaluates centroid + _tri_samples(ZONE_STEP) in registers without materializing sample arrays.
+DSFF_API int32_t dsff_exposed_zone_votes(
+    const double* tris,
+    int64_t n_tris,
+    int32_t n_zones,
+    const int32_t* z_axis,
+    const int32_t* z_across0,
+    const int32_t* z_across1,
+    const double* z_sign,
+    const double* z_clearance,
+    const uint8_t* z_has_reach,
+    const double* z_reach,
+    const int64_t* z_off,
+    const int64_t* z_len,
+    const int64_t* cell_codes,
+    const double* cell_d0,
+    double bay_cell,
+    double zone_step,
+    double zone_share,
+    int32_t* out_zone
+) {
+    if (n_tris < 0 || n_zones < 0 || n_zones > 32 || !(std::isfinite(bay_cell) && bay_cell > 0.0) ||
+        !(std::isfinite(zone_step) && zone_step > 0.0)) {
+        return -2;
+    }
+    if (n_tris == 0) return 0;
+    if (!tris || !out_zone) return -2;
+    if (n_zones > 0 && (!z_axis || !z_across0 || !z_across1 || !z_sign || !z_clearance ||
+                        !z_has_reach || !z_reach || !z_off || !z_len)) {
+        return -2;
+    }
+
+    auto cell_code = [](int64_t kx, int64_t ky) -> int64_t {
+        return (kx + (static_cast<int64_t>(1) << 30)) * (static_cast<int64_t>(1) << 31) +
+               (ky + (static_cast<int64_t>(1) << 30));
+    };
+
+    auto zone_of_pt = [&](double q0, double q1, double q2) -> int32_t {
+        const double q[3] = {q0, q1, q2};
+        for (int32_t z = 0; z < n_zones; ++z) {
+            const int64_t cnt = z_len[z];
+            if (cnt <= 0) continue;
+            const int64_t kx = static_cast<int64_t>(std::floor(q[z_across0[z]] / bay_cell));
+            const int64_t ky = static_cast<int64_t>(std::floor(q[z_across1[z]] / bay_cell));
+            const int64_t qk = cell_code(kx, ky);
+            const int64_t* codes = cell_codes + z_off[z];
+            int64_t lo = 0, hi = cnt;
+            while (lo < hi) {
+                const int64_t mid = lo + ((hi - lo) >> 1);
+                if (codes[mid] < qk) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < cnt && codes[lo] == qk) {
+                const double d = z_sign[z] * q[z_axis[z]] - cell_d0[z_off[z] + lo];
+                if (d > z_clearance[z] && (!z_has_reach[z] || d < z_reach[z])) {
+                    return z;
+                }
+            }
+        }
+        return -1;
+    };
+
+    for (int64_t t = 0; t < n_tris; ++t) {
+        const double* tr = tris + t * 9;
+        for (int k = 0; k < 9; ++k) {
+            if (!std::isfinite(tr[k])) return -2;
+        }
+        const double p0x = tr[0], p0y = tr[1], p0z = tr[2];
+        const double p1x = tr[3], p1y = tr[4], p1z = tr[5];
+        const double p2x = tr[6], p2y = tr[7], p2z = tr[8];
+
+        const double e01x = p1x - p0x, e01y = p1y - p0y, e01z = p1z - p0z;
+        const double e12x = p2x - p1x, e12y = p2y - p1y, e12z = p2z - p1z;
+        const double e20x = p0x - p2x, e20y = p0y - p2y, e20z = p0z - p2z;
+        const double d01 = std::sqrt((e01x * e01x + e01y * e01y) + e01z * e01z);
+        const double d12 = std::sqrt((e12x * e12x + e12y * e12y) + e12z * e12z);
+        const double d20 = std::sqrt((e20x * e20x + e20y * e20y) + e20z * e20z);
+        const double longest = std::max(std::max(d01, d12), d20);
+        const double ratio = longest / zone_step;
+        if (std::fabs(ratio - std::nearbyint(ratio)) <= 1e-12) {
+            out_zone[t] = -2;  // exact-integer boundary: let Python math.dist decide this triangle
+            continue;
+        }
+        int32_t n = static_cast<int32_t>(std::ceil(ratio));
+        if (n < 1) n = 1;
+        else if (n > 40) n = 40;
+
+        int32_t counts[32];
+        int32_t first_at[32];
+        for (int32_t z = 0; z < n_zones; ++z) {
+            counts[z] = 0;
+            first_at[z] = INT32_MAX;
+        }
+        int32_t sample_idx = 0;
+
+        // Sample 0: centroid (compensated sum / 3.0)
+        const double cx = neumaier3(p0x, p1x, p2x) / 3.0;
+        const double cy = neumaier3(p0y, p1y, p2y) / 3.0;
+        const double cz = neumaier3(p0z, p1z, p2z) / 3.0;
+        {
+            const int32_t z = zone_of_pt(cx, cy, cz);
+            if (z >= 0) {
+                counts[z]++;
+                first_at[z] = sample_idx;
+            }
+            ++sample_idx;
+        }
+
+        const double inv_n = static_cast<double>(n);
+        for (int32_t i = 0; i <= n; ++i) {
+            const double a = static_cast<double>(i) / inv_n;
+            for (int32_t j = 0; j <= n - i; ++j) {
+                const double b = static_cast<double>(j) / inv_n;
+                const double w0 = (1.0 - a) - b;
+                const double qx = (p0x * w0 + p1x * a) + p2x * b;
+                const double qy = (p0y * w0 + p1y * a) + p2y * b;
+                const double qz = (p0z * w0 + p1z * a) + p2z * b;
+                const int32_t z = zone_of_pt(qx, qy, qz);
+                if (z >= 0) {
+                    if (counts[z] == 0) first_at[z] = sample_idx;
+                    counts[z]++;
+                }
+                ++sample_idx;
+            }
+        }
+
+        int32_t best_z = -1;
+        int32_t best_c = 0;
+        int32_t best_first = INT32_MAX;
+        for (int32_t z = 0; z < n_zones; ++z) {
+            const int32_t c = counts[z];
+            if (c > best_c || (c > 0 && c == best_c && first_at[z] < best_first)) {
+                best_c = c;
+                best_z = z;
+                best_first = first_at[z];
+            }
+        }
+        if (best_z >= 0 && static_cast<double>(best_c) >= zone_share * static_cast<double>(sample_idx)) {
+            out_zone[t] = best_z;
+        } else {
+            out_zone[t] = -1;
+        }
+    }
     return 0;
 }

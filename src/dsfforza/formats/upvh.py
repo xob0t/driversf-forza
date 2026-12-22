@@ -72,12 +72,16 @@ TABLES = [
 ]
 
 
+_RECORD_STRUCT = struct.Struct("<8sHH8xH4xhhhixxbbxxh4xh2xh8xhhh12x")
+_HEADER_COUNTS_STRUCT = struct.Struct("<HHBBBBH2xH2xH24xHH")
+
+
 def swap_uid(uid: bytes) -> bytes:
     """UPVH <-> MODL UID byte order (the two 32-bit halves are swapped)."""
     return uid[4:] + uid[:4]
 
 
-@dataclass
+@dataclass(slots=True)
 class Record:
     index: int
     uid: bytes | None  # in MODL byte order
@@ -142,18 +146,31 @@ def parse(data: bytes) -> Hierarchy:
         raise ValueError(f"not AWHF: {data[:4]!r}")
     word1, word2, type_, count, hierarchy_id, pdl_size = struct.unpack_from("<6I", data, 4)
     model_uid = struct.pack("<II", word2, word1)
+    (
+        anim_keys,
+        markers,
+        hinges,
+        bodies,
+        seats,
+        mirrors,
+        anim_descriptors,
+        lights,
+        lod_links,
+        attachments,
+        wheels,
+    ) = _HEADER_COUNTS_STRUCT.unpack_from(data, 0x26)
     counts = {
-        "hinges": data[0x2A],
-        "bodies": data[0x2B],
-        "markers": struct.unpack_from("<H", data, 0x28)[0],
-        "seats": data[0x2C],
-        "mirrors": data[0x2D],
-        "anim_descriptors": struct.unpack_from("<H", data, 0x2E)[0],
-        "anim_keys": struct.unpack_from("<H", data, 0x26)[0],
-        "lights": struct.unpack_from("<H", data, 0x32)[0],
-        "lod_links": struct.unpack_from("<H", data, 0x36)[0],
-        "attachments": struct.unpack_from("<H", data, 0x50)[0],
-        "wheels": struct.unpack_from("<H", data, 0x52)[0],
+        "hinges": hinges,
+        "bodies": bodies,
+        "markers": markers,
+        "seats": seats,
+        "mirrors": mirrors,
+        "anim_descriptors": anim_descriptors,
+        "anim_keys": anim_keys,
+        "lights": lights,
+        "lod_links": lod_links,
+        "attachments": attachments,
+        "wheels": wheels,
     }
     offsets, offset = {}, HEADER_SIZE + count * RECORD_SIZE
     for name, size in TABLES:
@@ -161,40 +178,57 @@ def parse(data: bytes) -> Hierarchy:
         offset += counts[name] * size
     if offset + pdl_size != len(data):
         raise ValueError(f"tables end at {offset:#x}, but PDL ({pdl_size:#x}) starts at {len(data) - pdl_size:#x}")
-    h = Hierarchy(model_uid, word1 & 0xFF, type_, hierarchy_id, pdl_size, counts, offsets, data=data)
+    rec_unpack = _RECORD_STRUCT.unpack_from
+    none_uid = NONE_UID
+    rec_cls = Record
+    records: list[Record] = []
+    append = records.append
+    r = HEADER_SIZE
     for i in range(count):
-        r = HEADER_SIZE + i * RECORD_SIZE
-        raw = data[r : r + RECORD_SIZE]
-
-        def i16(off, raw=raw):
-            return struct.unpack_from("<h", raw, off)[0]
-
-        def i8(off, raw=raw):
-            return struct.unpack_from("<b", raw, off)[0]
-
-        h.records.append(
-            Record(
-                index=i,
-                uid=None if raw[:8] == NONE_UID else swap_uid(raw[:8]),
-                type=struct.unpack_from("<H", raw, 0x08)[0],
-                role=struct.unpack_from("<H", raw, 0x0A)[0],
-                subtree=struct.unpack_from("<H", raw, 0x14)[0],
-                marker=i16(0x1A),
-                hinge=i16(0x1C),
-                body=i16(0x1E),
-                collision=struct.unpack_from("<i", raw, 0x20)[0],
-                seat=i8(0x26),
-                mirror=i8(0x27),
-                model=i16(0x2A),
-                light=i16(0x30),
-                slot=i16(0x34),
-                lod_link=i16(0x3E),
-                attachment=i16(0x40),
-                wheel=i16(0x42),
-                raw=raw,
+        (
+            raw_uid,
+            rtype,
+            role,
+            subtree,
+            marker,
+            hinge,
+            body,
+            collision,
+            seat,
+            mirror,
+            model,
+            light,
+            slot,
+            lod_link,
+            attachment,
+            wheel,
+        ) = rec_unpack(data, r)
+        append(
+            rec_cls(
+                i,
+                None if raw_uid == none_uid else raw_uid[4:] + raw_uid[:4],
+                rtype,
+                role,
+                subtree,
+                marker,
+                hinge,
+                body,
+                collision,
+                seat,
+                mirror,
+                model,
+                light,
+                slot,
+                lod_link,
+                attachment,
+                wheel,
+                data[r : r + RECORD_SIZE],
             )
         )
-    return h
+        r += RECORD_SIZE
+    return Hierarchy(
+        model_uid, word1 & 0xFF, type_, hierarchy_id, pdl_size, counts, offsets, records=records, data=data
+    )
 
 
 # --- hierarchy tree -------------------------------------------------------------
@@ -286,26 +320,48 @@ def drsp_uids(stream, vehc: Entry) -> list[tuple[str, int, str, bytes]]:
     """(tag, child index, field, uid) for every UID a DRSP defines or references."""
     out = []
     header = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "MACO": "MAHE"}
-    for n, c in enumerate(child(child(vehc, "MDXN"), "DRSP").children):
-        if c.tag not in header:
+    drsp = child(child(vehc, "MDXN"), "DRSP")
+    view_fn = getattr(stream, "view_part", None)
+    viewed = view_fn(vehc.offset) if view_fn is not None else None
+    mv = viewed[0] if viewed is not None else None
+    bias = viewed[1] if viewed is not None else 0
+    unpack_u32 = struct.Struct("<I").unpack_from
+
+    def _get_view(entry: Entry):
+        if entry.payload is not None:
+            return entry.payload, 0, len(entry.payload)
+        if mv is not None:
+            rel = entry.offset - bias
+            if rel >= 0 and rel + entry.size <= len(mv):
+                return mv, rel, entry.size
+        raw = leaf_bytes(stream, entry)
+        return raw, 0, len(raw)
+
+    for n, c in enumerate(drsp.children):
+        want = header.get(c.tag)
+        if want is None:
             continue
-        sub = child(c, header[c.tag])
-        d = leaf_bytes(stream, sub)
-        out.append((c.tag, n, "uid", d[:8]))
+        sub = child(c, want)
+        buf, off, _sz = _get_view(sub)
+        out.append((c.tag, n, "uid", bytes(buf[off : off + 8])))
         if c.tag == "SBMC":
             out += [
-                (c.tag, n, "material", d[8:16]),
-                (c.tag, n, "vertex_buffer", d[16:24]),
-                (c.tag, n, "index_buffer", d[0x30:0x38]),
+                (c.tag, n, "material", bytes(buf[off + 8 : off + 16])),
+                (c.tag, n, "vertex_buffer", bytes(buf[off + 16 : off + 24])),
+                (c.tag, n, "index_buffer", bytes(buf[off + 0x30 : off + 0x38])),
             ]
-        if c.tag == "MACO":
+        elif c.tag == "MACO":
             # MARP: {char name[32], u8 value[16], u32 type}; type 9 holds a texture UID.
-            for marc in (m for m in c.children if m.tag == "MARC"):
-                for marp in (m for m in marc.children if m.tag == "MARP"):
-                    p = leaf_bytes(stream, marp)
-                    for k in range(0, len(p) - 51, 52):
-                        if struct.unpack_from("<I", p, k + 48)[0] == 9:
-                            out.append((c.tag, n, "texture", p[k + 32 : k + 40]))
+            for marc in c.children:
+                if marc.tag != "MARC":
+                    continue
+                for marp in marc.children:
+                    if marp.tag != "MARP":
+                        continue
+                    pbuf, poff, plen = _get_view(marp)
+                    for k in range(0, plen - 51, 52):
+                        if unpack_u32(pbuf, poff + k + 48)[0] == 9:
+                            out.append((c.tag, n, "texture", bytes(pbuf[poff + k + 32 : poff + k + 40])))
     return out
 
 
@@ -329,7 +385,9 @@ _UID_HEADER = {"SBMC": "SBBH", "VXCK": "VXHD", "IXCK": "IXHD", "TEXC": "UIDC", "
 _UID_HEADER_BYTES = {k: v.encode("latin-1") for k, v in _UID_HEADER.items()}
 
 
-def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes, res_size: int | None = None) -> bytes | None:
+def _extract_child_uid_from_buf(
+    buf: bytes | memoryview, rel: int, want_tag: bytes, res_size: int | None = None
+) -> bytes | None:
     """Extract the first 8 bytes of child `want_tag` from an in-memory CHNK header slice,
     bounded to the resource's declared extent `res_size`."""
     from dsfforza.formats import chnk as chnk_mod
@@ -356,10 +414,107 @@ def _extract_child_uid_from_buf(buf: bytes, rel: int, want_tag: bytes, res_size:
     return None
 
 
+def _mv_chunk_header(mv: memoryview, off: int, end: int):
+    from dsfforza.formats import chnk as chnk_mod
+
+    hdr_sz, ent_sz = chnk_mod.HEADER.size, chnk_mod.ENTRY.size
+    if off < 0 or end > len(mv) or end - off < hdr_sz:
+        return None
+    magic, _, cnt, ver = chnk_mod.HEADER.unpack_from(mv, off)
+    if magic != chnk_mod.MAGIC or (ver & 0x80000000) or off + hdr_sz + cnt * ent_sz > end:
+        return None
+    return cnt, off + hdr_sz, ent_sz
+
+
+def _mv_find_child(mv: memoryview, off: int, end: int, want_tag: bytes) -> tuple[int, int] | None:
+    from dsfforza.formats import chnk as chnk_mod
+
+    hdr = _mv_chunk_header(mv, off, end)
+    if hdr is None:
+        return None
+    cnt, pos, ent_sz = hdr
+    ent_unpack = chnk_mod.ENTRY.unpack_from
+    for _ in range(cnt):
+        tag_b, rel, _, _, _, _, sz = ent_unpack(mv, pos)
+        pos += ent_sz
+        if tag_b == want_tag:
+            c_off = off + rel
+            return (c_off, sz) if c_off + sz <= end else None
+    return None
+
+
+def _mv_modl_parts(mv: memoryview, nonr_off: int, nonr_end: int) -> set[bytes] | None:
+    modl = _mv_find_child(mv, nonr_off, nonr_end, b"MODL")
+    if modl is None:
+        return None
+    m_off, m_sz = modl
+    if m_sz < 4:
+        return None
+    p_cnt = struct.unpack_from("<I", mv, m_off)[0]
+    if 0x10 + p_cnt * 0x60 > m_sz:
+        return None
+    return {bytes(mv[m_off + 0x10 + p * 0x60 + 0x40 : m_off + 0x10 + p * 0x60 + 0x48]) for p in range(p_cnt)}
+
+
+def _mv_drsp_resources(mv: memoryview, mdxn_off: int, mdxn_end: int) -> set[bytes] | None:
+    from dsfforza.formats import chnk as chnk_mod
+
+    drsp = _mv_find_child(mv, mdxn_off, mdxn_end, b"DRSP")
+    if drsp is None:
+        return None
+    drsp_off, drsp_sz = drsp
+    drsp_end = drsp_off + drsp_sz
+    hdr = _mv_chunk_header(mv, drsp_off, drsp_end)
+    if hdr is None:
+        return None
+    d_cnt, pos, ent_sz = hdr
+    ent_unpack = chnk_mod.ENTRY.unpack_from
+    resources: set[bytes] = set()
+    uid_hdr_b = _UID_HEADER_BYTES_B
+    for _ in range(d_cnt):
+        tag_b, rel, _, _, _, _, sz = ent_unpack(mv, pos)
+        pos += ent_sz
+        want_b = uid_hdr_b.get(tag_b)
+        if want_b is None:
+            continue
+        r_off = drsp_off + rel
+        found = _mv_find_child(mv, r_off, r_off + sz, want_b) if r_off + sz <= drsp_end else None
+        if found is None or found[1] < 8:
+            return None
+        resources.add(bytes(mv[found[0] : found[0] + 8]))
+    return resources
+
+
+def _defined_by_mv(mv: memoryview, vehc_rel: int, vehc_size: int) -> tuple[set[bytes], set[bytes]] | None:
+    """Zero-allocation direct-memoryview UID scan for an uncompressed shallow VEHC entry."""
+    vehc_end = vehc_rel + vehc_size
+    nonr = _mv_find_child(mv, vehc_rel, vehc_end, b"NONR")
+    mdxn = _mv_find_child(mv, vehc_rel, vehc_end, b"MDXN")
+    if nonr is None or mdxn is None:
+        return None
+    parts = _mv_modl_parts(mv, nonr[0], nonr[0] + nonr[1])
+    if parts is None:
+        return None
+    resources = _mv_drsp_resources(mv, mdxn[0], mdxn[0] + mdxn[1])
+    if resources is None:
+        return None
+    return resources, parts
+
+
+_UID_HEADER_BYTES_B = {k.encode("latin-1"): v for k, v in _UID_HEADER_BYTES.items()}
+
+
 def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
     """Fast streaming equivalent of `defined_by` for depth-0 shallow VEHC entries: reads
     only MODL and the 8-byte UID headers of DRSP resources with coalesced I/O, without
     retaining CHNK trees."""
+    view_fn = getattr(stream, "view_part", None)
+    if view_fn is not None:
+        viewed = view_fn(vehc.offset)
+        if viewed is not None:
+            fast = _defined_by_mv(viewed[0], vehc.offset - viewed[1], vehc.size)
+            if fast is not None:
+                return fast
     top = read_chunk(stream, vehc.offset, depth=0).entries
     nonr = find(top, "NONR")
     nonr_ch = read_chunk(stream, nonr.offset, depth=0).entries
@@ -369,6 +524,27 @@ def _defined_by_shallow(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
     mdxn_ch = read_chunk(stream, mdxn.offset, depth=0).entries
     drsp = find(mdxn_ch, "DRSP")
     drsp_ch = read_chunk(stream, drsp.offset, depth=0).entries
+
+    view_fn = getattr(stream, "view_part", None)
+    if view_fn is not None:
+        viewed = view_fn(drsp.offset)
+        if viewed is not None:
+            mv, bias = viewed
+            mv_len = len(mv)
+            resources: set[bytes] = set()
+            for c in drsp_ch:
+                want_b = _UID_HEADER_BYTES.get(c.tag)
+                if want_b is None:
+                    continue
+                rel = c.offset - bias
+                uid = _extract_child_uid_from_buf(mv, rel, want_b, c.size) if 0 <= rel < mv_len else None
+                if uid is None:
+                    sub = find(read_chunk(stream, c.offset, depth=0).entries, _UID_HEADER[c.tag])
+                    uid = _leaf(stream, sub)[:8]
+                else:
+                    uid = bytes(uid)
+                resources.add(uid)
+            return resources, parts
 
     targets = sorted(
         (
@@ -418,14 +594,22 @@ def defined_by(stream, vehc: Entry) -> tuple[set[bytes], set[bytes]]:
     return resources, set(modl_part_uids(_leaf(stream, child(child(vehc, "NONR"), "MODL"))))
 
 
-def references(stream, kinds: dict[int, Entry]) -> list[tuple[str, bytes]]:
+def references(
+    stream,
+    kinds: dict[int, Entry],
+    *,
+    pre_uids: dict[int, list[tuple[str, int, str, bytes]]] | None = None,
+    pre_modls: dict[int, bytes] | None = None,
+    pre_h: Hierarchy | None = None,
+) -> list[tuple[str, bytes]]:
     """(where, uid) for every UID a vehicle's entries refer to: SBBH material and
     buffers, material texture parameters, MDID, buffer dependency lists, MODL LOD
     submodel lists, and the UPVH's part references (header, records, LOD links,
     attachments). Part UIDs come back in MODL byte order."""
     out = []
     for kind, vehc in kinds.items():
-        out += [(f"kind {kind} {tag} {f}", u) for tag, _, f, u in drsp_uids(stream, vehc) if f != "uid"]
+        du = pre_uids[kind] if (pre_uids is not None and kind in pre_uids) else drsp_uids(stream, vehc)
+        out += [(f"kind {kind} {tag} {f}", u) for tag, _, f, u in du if f != "uid"]
         drsp = child(child(vehc, "MDXN"), "DRSP")
         for c in drsp.children:
             if c.tag == "MDID":
@@ -437,7 +621,11 @@ def references(stream, kinds: dict[int, Entry]) -> list[tuple[str, bytes]]:
                 # VXDP: n UIDs then n zero bytes; IXDP: n UIDs (vanilla layout)
                 n = len(d) // 9 if dep.tag == "VXDP" else len(d) // 8
                 out += [(f"kind {kind} {dep.tag}", d[i * 8 : i * 8 + 8]) for i in range(n)]
-        modl = _leaf(stream, child(child(vehc, "NONR"), "MODL"))
+        modl = (
+            pre_modls[kind]
+            if (pre_modls is not None and kind in pre_modls)
+            else _leaf(stream, child(child(vehc, "NONR"), "MODL"))
+        )
         part_count = struct.unpack_from("<I", modl)[0]
         for p in range(part_count):
             count, offset = struct.unpack_from("<II", modl, 0x10 + p * 0x60 + 0x48)
@@ -448,7 +636,7 @@ def references(stream, kinds: dict[int, Entry]) -> list[tuple[str, bytes]]:
                     for i in range(n)
                 ]
     if 0 in kinds:
-        h = parse(_leaf(stream, child(child(kinds[0], "NONR"), "UPVH")))
+        h = pre_h if pre_h is not None else parse(_leaf(stream, child(child(kinds[0], "NONR"), "UPVH")))
         out.append(("UPVH model UID", h.model_uid))
         out += [(f"UPVH record {r.index}", r.uid) for r in h.records if r.uid]
         for n, (interior, exterior) in enumerate(h.lod_links()):
@@ -474,7 +662,16 @@ def uid_owners(stream, root_entries: list[Entry]) -> dict[bytes, list[tuple[int,
 
 
 def foreign_uids(
-    stream, root_entries: list[Entry], kinds: dict[int, Entry], owners: dict | None = None, facts: dict | None = None
+    stream,
+    root_entries: list[Entry],
+    kinds: dict[int, Entry],
+    owners: dict | None = None,
+    facts: dict | None = None,
+    *,
+    pre_uids: dict[int, list[tuple[str, int, str, bytes]]] | None = None,
+    pre_parts: dict[int, list[bytes]] | None = None,
+    pre_modls: dict[int, bytes] | None = None,
+    pre_h: Hierarchy | None = None,
 ) -> list[str]:
     """Cross-vehicle UID problems for one vehicle (its three VEHC entries):
 
@@ -492,13 +689,18 @@ def foreign_uids(
     "defined" key, the UIDs the vehicle defines (src/dsfforza/build/pack_reuse.py)."""
     mine = {id(e) for e in kinds.values()}
     own_res, own_parts = set(), set()
-    for e in kinds.values():
-        r, p = defined_by(stream, e)
-        own_res |= r
-        own_parts |= p
+    if pre_uids is not None and pre_parts is not None:
+        for k in kinds:
+            own_res.update(u for _, _, f, u in pre_uids[k] if f == "uid")
+            own_parts.update(pre_parts[k])
+    else:
+        for e in kinds.values():
+            r, p = defined_by(stream, e)
+            own_res |= r
+            own_parts |= p
     if owners is None:
         owners = uid_owners(stream, root_entries)
-    refs = references(stream, kinds)
+    refs = references(stream, kinds, pre_uids=pre_uids, pre_modls=pre_modls, pre_h=pre_h)
     if facts is not None:
         none = (bytes(8), NONE_UID)
         facts["refs_ext"] = sorted(
@@ -675,14 +877,16 @@ class LintContext:
 
     def _open_vanilla(self) -> tuple:
         if self._vanilla is None:
+            from dsfforza.formats import chnk as chnk_mod
             from dsfforza.formats.vehicles import open_shallow
 
-            stream = self.vanilla_path.open("rb")
+            raw_stream = self.vanilla_path.open("rb")
+            stream = chnk_mod.MappedStream(raw_stream)
             # Shallow depth=0 root + SSIC only + on-demand VEHC parsing avoids duplicating a 60 MiB vanilla tree.
             root_entries, ssic, sslp_recs = open_shallow(stream)
             by_id = {sid: index for sid, index, _ in sslp_recs}
-            self._vanilla = (stream, root_entries, by_id, shared_uids(stream, [ssic]))
-        return self._vanilla
+            self._vanilla = (stream, root_entries, by_id, shared_uids(stream, [ssic]), raw_stream)
+        return self._vanilla[:4]
 
     def host_kinds(self, source: int) -> tuple:
         """(vanilla archive stream, {kind: entry}) of a vanilla host."""
@@ -703,12 +907,37 @@ class LintContext:
         if source not in self._hosts:
             stream, _, _, shared = self._open_vanilla()
             _, host = self.host_kinds(source)
+            uids_by_kind = {kind: drsp_uids(stream, e) for kind, e in host.items()}
+            full_def = {u for _, _, f, u in uids_by_kind.get(0, []) if f == "uid"}
+            borrowed = set()
+            for kind in (1, 2):
+                items = uids_by_kind.get(kind, [])
+                local = {u for _, _, f, u in items if f == "uid"}
+                borrowed |= {
+                    u for _, _, f, u in items if f in ("material", "texture") and u not in local and u in full_def
+                }
             self._hosts[source] = (
-                borrowed_from_full(stream, host),
-                [item for e in host.values() for item in drsp_uids(stream, e)],
+                borrowed,
+                [item for items in uids_by_kind.values() for item in items],
                 shared,
             )
         return self._hosts[source]
+
+    def reserved_sound_ids(self, vanilla: Path | None):
+        """Cached `engine_sound.vanilla_index(vanilla)["reserved"]` per LintContext so
+        multi-car lint never re-parses or re-loads vanilla sound banks on every car."""
+        if vanilla is None:
+            return None
+        cache = getattr(self, "_reserved_sound", None)
+        if cache is None:
+            cache = {}
+            self._reserved_sound = cache
+        key = str(vanilla)
+        if key not in cache:
+            from dsfforza.convert import engine_sound
+
+            cache[key] = engine_sound.vanilla_index(vanilla)["reserved"]
+        return cache[key]
 
     def ssic_gpchs(self) -> tuple[set[bytes], set[bytes]]:
         """(GPCH GPCI UIDs defined in SSIC, UIDs listed in SSIC DRSP[4]/MDID), cached once."""
@@ -744,6 +973,8 @@ class LintContext:
     def close(self) -> None:
         if self._vanilla is not None:
             self._vanilla[0].close()
+            if len(self._vanilla) > 4:
+                self._vanilla[4].close()
 
 
 def lint_vehicle(
@@ -781,10 +1012,24 @@ def _lint_vehicle_body(
     stream, root_entries = ctx.stream, ctx.entries
     full = kinds[0]
     h = parse(leaf_bytes(stream, child(child(full, "NONR"), "UPVH")))
-    parts = {kind: modl_part_uids(leaf_bytes(stream, child(child(e, "NONR"), "MODL"))) for kind, e in kinds.items()}
-    uids = {kind: drsp_uids(stream, e) for kind, e in kinds.items()}
-    cross = None if args.allow_shared else foreign_uids(stream, root_entries, kinds, ctx.owners, facts)
     modls = {kind: leaf_bytes(stream, child(child(e, "NONR"), "MODL")) for kind, e in kinds.items()}
+    parts = {kind: modl_part_uids(data) for kind, data in modls.items()}
+    uids = {kind: drsp_uids(stream, e) for kind, e in kinds.items()}
+    cross = (
+        None
+        if args.allow_shared
+        else foreign_uids(
+            stream,
+            root_entries,
+            kinds,
+            ctx.owners,
+            facts,
+            pre_uids=uids,
+            pre_parts=parts,
+            pre_modls=modls,
+            pre_h=h,
+        )
+    )
     # Converted glass must sit in its window's slot of the shared glass
     # texture, or the damage states draw cracks and holes across the window.
     from dsfforza.convert import glass
@@ -811,7 +1056,7 @@ def _lint_vehicle_body(
                 if index == vehc and kind == 0
             )
         )
-        reserved = engine_sound.vanilla_index(args.vanilla)["reserved"] if args.vanilla else None
+        reserved = ctx.reserved_sound_ids(args.vanilla)
         sound_rows = engine_sound.lint(stream, root_entries, spool, reserved, cache=ctx.sound)
         if facts is not None:
             facts["near"] = ctx.sound.get("near", {}).get(spool, [])
@@ -927,9 +1172,14 @@ def _expected_optics_spec(kind: int, name: str) -> tuple[bytes, int, int, int, b
     return None
 
 
-def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
+def _leaf_view_fallback(stream, entry: Entry):
+    raw = leaf_bytes(stream, entry)
+    return raw, 0, len(raw)
+
+
+def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids, get_view=None):
     from dsfforza.convert import decal_shaders as fx
-    from dsfforza.convert import decals, dsf_materials, trims
+    from dsfforza.convert import decals, trims
     from dsfforza.convert import lamp_shaders as ls
 
     tech = name.removeprefix(decals.PREFIX).split(".")[0]
@@ -965,22 +1215,25 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
     }
     missing, bad = [], []
     textures, normals = set(), set()
+    unpack_u32 = struct.Struct("<I").unpack_from
+    unpack_2u32 = struct.Struct("<II").unpack_from
+    view = get_view or (lambda e: _leaf_view_fallback(stream, e))
     for marc in maco.children:
         if marc.tag != "MARC":
             continue
-        header = leaf_bytes(stream, child(marc, "MARH"))
-        pass_id = struct.unpack_from("<I", header)[0]
+        hbuf, hoff, _ = view(child(marc, "MARH"))
+        pass_id = unpack_u32(hbuf, hoff)[0]
         if pass_id not in expected:
             continue
-        uid = header[16:24]
+        uid = bytes(hbuf[hoff + 16 : hoff + 24])
         if uid not in gpch_uids or uid not in mdid_uids:
             missing.append(f"{name} -> {uid.hex()}")
-        params = {
-            p.name: p.value
-            for e in marc.children
-            if e.tag == "MARP"
-            for p in (dsf_materials.parse_marp(leaf_bytes(stream, e)),)
-        }
+        params: dict[str, bytes] = {}
+        for e in marc.children:
+            if e.tag == "MARP":
+                pbuf, poff, _ = view(e)
+                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+                params[pname] = bytes(pbuf[poff + 32 : poff + 48])
         textures.add(params.get("g_texDiffuseMap"))
         if uid == colour and tech in trims.CARBON:
             normals.add(params.get("g_texWeaveMap"))
@@ -988,9 +1241,7 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
         is_colour = uid == colour
         want_clip = 0.0 if (blended_grille and is_colour) else (0.5 if clipped else -1.0)
         if blended_grille and is_colour:
-            got_rs = {
-                k: struct.unpack_from("<II", v)[1] for k, v in params.items() if k.startswith("rs_") or k == "SortMode"
-            }
+            got_rs = {k: unpack_2u32(v)[1] for k, v in params.items() if k.startswith("rs_") or k == "SortMode"}
             rs_bad = got_rs != want_grille_rs
         else:
             rs_bad = any(k.startswith("rs_") for k in params)
@@ -1010,20 +1261,25 @@ def _check_decal_maco(stream, kind, name, maco, gpch_uids, mdid_uids):
 
 
 def _check_optics_maco(
-    stream, kind: int, name: str, maco: Entry, gpch_uids: set[bytes], mdid_uids: set[bytes]
+    stream, kind: int, name: str, maco: Entry, gpch_uids: set[bytes], mdid_uids: set[bytes], get_view=None
 ) -> tuple[list[str], list[str]]:
     from dsfforza.convert import lamp_shaders
 
     expected = _expected_optics_spec(kind, name)
     missing: list[str] = []
     bad_marps: list[str] = []
+    unpack_10u32 = struct.Struct("<10I").unpack_from
+    unpack_u32 = struct.Struct("<I").unpack_from
+    unpack_f32 = struct.Struct("<f").unpack_from
+    view = get_view or (lambda e: _leaf_view_fallback(stream, e))
     for marc in maco.children:
         if marc.tag != "MARC":
             continue
-        mh = struct.unpack_from("<10I", leaf_bytes(stream, child(marc, "MARH")))
+        hbuf, hoff, _ = view(child(marc, "MARH"))
+        mh = unpack_10u32(hbuf, hoff)
         if mh[0] not in lamp_shaders.COLOUR_PASSES:
             continue
-        gp_uid = struct.pack("<II", mh[4], mh[5])
+        gp_uid = bytes(hbuf[hoff + 16 : hoff + 24])
         if gp_uid not in gpch_uids or gp_uid not in mdid_uids:
             missing.append(f"kind {kind} {name} -> {gp_uid.hex()}")
         if expected is not None and gp_uid != expected[0]:
@@ -1034,15 +1290,17 @@ def _check_optics_maco(
         for marp in marc.children:
             if marp.tag != "MARP":
                 continue
-            p = leaf_bytes(stream, marp)
-            ptype = struct.unpack_from("<I", p, 48)[0]
-            pname = p[:32].split(b"\0")[0].decode("latin-1", "replace")
+            pbuf, poff, _ = view(marp)
+            ptype = unpack_u32(pbuf, poff + 48)[0]
             if ptype == 1:
-                floats[pname] = struct.unpack_from("<f", p, 32)[0]
+                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+                floats[pname] = unpack_f32(pbuf, poff + 32)[0]
             elif ptype in (10, 11):
-                rs[pname] = struct.unpack_from("<I", p, 36)[0]
+                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+                rs[pname] = unpack_u32(pbuf, poff + 36)[0]
             elif ptype == 9:
-                tex_uids[pname] = p[32:40]
+                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+                tex_uids[pname] = bytes(pbuf[poff + 32 : poff + 40])
         want_src, want_dst, want_cull, is_opaque = expected[1:] if expected is not None else (-1, -1, -1, False)
         want_dmg = 1.0 if mh[0] in lamp_shaders.DAMAGED_COLOUR_PASSES else 0.0
         if is_opaque:
@@ -1218,33 +1476,56 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
     bad_modl: list[str] = []
     custom_count = 0
 
+    view_fn = getattr(stream, "view_part", None)
+    unpack_u32 = struct.Struct("<I").unpack_from
+    unpack_2u32 = struct.Struct("<II").unpack_from
     for kind in (0, 2):
         vehc = kinds.get(kind)
         if vehc is None:
             continue
         drsp = child(child(vehc, "MDXN"), "DRSP")
+        viewed = view_fn(vehc.offset) if view_fn is not None else None
+        mv = viewed[0] if viewed is not None else None
+        bias = viewed[1] if viewed is not None else 0
+
+        def _get_view(entry: Entry, _mv=mv, _bias=bias):
+            if entry.payload is not None:
+                return entry.payload, 0, len(entry.payload)
+            if _mv is not None:
+                rel = entry.offset - _bias
+                if rel >= 0 and rel + entry.size <= len(_mv):
+                    return _mv, rel, entry.size
+            raw = leaf_bytes(stream, entry)
+            return raw, 0, len(raw)
+
         uid_role: dict[bytes, str] = {}
         sub_by_uid: dict[bytes, tuple[bytes, tuple]] = {}
         vb_stride: dict[bytes, int] = {}
         for entry in drsp.children:
             if entry.tag == "VXCK":
-                vxhd = leaf_bytes(stream, child(entry, "VXHD"))
-                vb_stride[vxhd[0:8]] = struct.unpack_from("<I", vxhd, 12)[0]
+                vbuf, voff, _ = _get_view(child(entry, "VXHD"))
+                vb_stride[bytes(vbuf[voff : voff + 8])] = unpack_u32(vbuf, voff + 12)[0]
             elif entry.tag == "SBMC":
-                d = leaf_bytes(stream, child(entry, "SBBH"))
-                (base_v,) = struct.unpack_from("<I", d, 0x20)
-                first, count = struct.unpack_from("<II", d, 0x38)
-                sub_by_uid[d[0:8]] = (d[8:16], (d[16:24], d[0x30:0x38], first, count, base_v))
+                dbuf, doff, _ = _get_view(child(entry, "SBBH"))
+                (base_v,) = unpack_u32(dbuf, doff + 0x20)
+                first, count = unpack_2u32(dbuf, doff + 0x38)
+                sub_by_uid[bytes(dbuf[doff : doff + 8])] = (
+                    bytes(dbuf[doff + 8 : doff + 16]),
+                    (bytes(dbuf[doff + 16 : doff + 24]), bytes(dbuf[doff + 0x30 : doff + 0x38]), first, count, base_v),
+                )
             elif entry.tag == "MACO":
-                matx = leaf_bytes(stream, child(entry, "MATX")).split(b"\0")[0].decode("latin-1", "replace")
+                mbuf, moff, mlen = _get_view(child(entry, "MATX"))
+                matx_raw = bytes(mbuf[moff : moff + mlen])
+                matx = matx_raw.split(b"\0", 1)[0].decode("latin-1", "replace")
                 name = matx.rsplit("\\", 1)[-1]
                 role = _optics_role(name, ls)
                 if role is None:
                     continue
                 custom_count += 1
-                uid_role[leaf_bytes(stream, child(entry, "MAHE"))[:8]] = role
+                hbuf, hoff, _ = _get_view(child(entry, "MAHE"))
+                uid_role[bytes(hbuf[hoff : hoff + 8])] = role
                 check = _check_decal_maco if role in ("decal", "grille_alpha") else _check_optics_maco
-                miss, bad = check(stream, kind, name, entry, gpch_uids, mdid_uids)
+                miss, bad = check(stream, kind, name, entry, gpch_uids, mdid_uids, _get_view)
                 missing_gpch.extend(miss)
                 bad_marps.extend(bad)
         if uid_role:

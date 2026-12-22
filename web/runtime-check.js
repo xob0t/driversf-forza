@@ -54,7 +54,8 @@ function parseCapabilities(bytes) {
   return { found: true, legacy: false, caps };
 }
 
-const SHA256_CACHE_STORAGE_KEY = "dsfforza.sha256Cache.v1";
+const SHA256_LEGACY_STORAGE_KEY = "dsfforza.sha256Cache.v1";
+const SHA256_WORKER_MIN_BYTES = 4 * 1024 * 1024;
 // Memoize immutable File snapshots strictly by object identity so replacing a file with identical
 // (name, size, lastModified) metadata can never falsely verify a modified archive.
 let _sha256FileCache = new WeakMap();
@@ -69,11 +70,61 @@ function setCachedSha256(file, hex) {
   _sha256FileCache.set(file, hex);
 }
 
+async function sha256FileInWorker(file) {
+  if (
+    typeof Worker !== "function" ||
+    typeof Blob !== "function" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return null;
+  }
+  const src = `
+self.onmessage = async (e) => {
+  try {
+    const buf = await e.data.arrayBuffer();
+    const dig = await crypto.subtle.digest("SHA-256", buf);
+    const bytes = new Uint8Array(dig);
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+    self.postMessage({ ok: true, hex: out.toUpperCase() });
+  } catch (err) {
+    self.postMessage({ ok: false, error: err && err.message ? err.message : String(err) });
+  }
+};`;
+  let url = null;
+  let worker = null;
+  try {
+    url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+    worker = new Worker(url);
+    return await new Promise((resolve) => {
+      worker.onmessage = (ev) => resolve(ev.data?.ok ? ev.data.hex : null);
+      worker.onerror = () => resolve(null);
+      worker.postMessage(file);
+    });
+  } catch {
+    return null;
+  } finally {
+    try {
+      worker?.terminate();
+    } catch {
+      // Ignore.
+    }
+    if (url) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+}
+
 export function clearSha256Cache() {
   _sha256FileCache = new WeakMap();
   try {
     if (typeof localStorage !== "undefined" && localStorage) {
-      localStorage.removeItem(SHA256_CACHE_STORAGE_KEY);
+      localStorage.removeItem(SHA256_LEGACY_STORAGE_KEY);
     }
   } catch {
     // Ignore.
@@ -90,9 +141,16 @@ async function sha256File(file) {
   if (cached) {
     return cached;
   }
-  const buf = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", buf);
-  const hex = hexFromBuffer(digest);
+
+  let hex = null;
+  if (file.size >= SHA256_WORKER_MIN_BYTES) {
+    hex = await sha256FileInWorker(file);
+  }
+  if (!hex) {
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    hex = hexFromBuffer(digest);
+  }
   setCachedSha256(file, hex);
   return hex;
 }

@@ -216,6 +216,11 @@ def _dedup_pos_nrm(pts, nrm):
     """Exact deduplication of `(pts, nrm)` float64 rows, canonicalising -0.0 to +0.0."""
     import numpy as np
 
+    from dsfforza import _accel
+
+    fast = _accel.dedup_pos_nrm(pts, nrm)
+    if fast is not None:
+        return fast
     keys = np.ascontiguousarray(np.concatenate((pts, nrm), axis=1) + 0.0, dtype=np.float64)
     _, first, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     return (
@@ -888,6 +893,30 @@ def _vertices_touching_extra(p_pos, n_pos, hemi, extra_tri, extra_bvh):
     if not np.any(pos_nl):
         return np.empty(0, dtype=np.int64)
     ok_idx, p_ok, n_ok, nl = ok_idx[pos_nl], p_ok[pos_nl], n_ok[pos_nl], nl[pos_nl]
+    # Exact conservative cull against extra_tri's finite AABB:
+    # 1. Every upward ray (dy > 0, t > 0) stays strictly above orig.y, so orig.y > ex_hi.y cannot hit.
+    # 2. Every hemisphere ray satisfies dir . n > 0, so if the AABB support corner along n lies behind
+    #    the tangent plane at orig ((support - orig) . n <= 0), no hemisphere ray can hit extra_tri.
+    valid_extra = extra_tri[np.all(np.isfinite(extra_tri), axis=(1, 2))]
+    if not len(valid_extra):
+        return np.empty(0, dtype=np.int64)
+    ex_lo = valid_extra.min(axis=(0, 1))
+    ex_hi = valid_extra.max(axis=(0, 1))
+    nx0 = n_ok[:, 0] / nl
+    ny0 = n_ok[:, 1] / nl
+    nz0 = n_ok[:, 2] / nl
+    ox0 = p_ok[:, 0] + nx0 * BODY_SKY_EPS
+    oy0 = p_ok[:, 1] + ny0 * BODY_SKY_EPS
+    oz0 = p_ok[:, 2] + nz0 * BODY_SKY_EPS
+    sx = np.where(nx0 >= 0.0, ex_hi[0], ex_lo[0])
+    sy = np.where(ny0 >= 0.0, ex_hi[1], ex_lo[1])
+    sz = np.where(nz0 >= 0.0, ex_hi[2], ex_lo[2])
+    max_dot = (sx - ox0) * nx0 + (sy - oy0) * ny0 + (sz - oz0) * nz0
+    cand = (oy0 <= ex_hi[1] + 1e-9) & (max_dot >= -1e-9)
+    if not np.any(cand):
+        return np.empty(0, dtype=np.int64)
+    if not np.all(cand):
+        ok_idx, p_ok, n_ok, nl = ok_idx[cand], p_ok[cand], n_ok[cand], nl[cand]
     nx, ny, nz, tx, ty, tz, btx, bty, btz = _tangent_basis(n_ok, nl)
     hu, hv, hw = hemi[:, 0], hemi[:, 1], hemi[:, 2]
     dy_all = (hu[None, :] * ty[:, None] + hv[None, :] * bty[:, None]) + hw[None, :] * ny[:, None]
@@ -924,9 +953,23 @@ def _refine_affected_sky(
     base_secs,
     extra_tri,
     occluder_lod: int | None,
+    *,
+    extra_bvh=None,
 ) -> None:
     import numpy as np
 
+    from dsfforza import _accel
+
+    if extra_bvh is not None:
+        base_occ_sig = _sky_section_sig(base_secs, (int(occluder_lod),) if occluder_lod is not None else None)
+        base_bvh = _cached_sky_bvh(base_secs, occluder_lod, base_occ_sig)
+        if base_bvh is not None:
+            vis = _accel.body_sky_bvh_query_union(
+                base_bvh, extra_bvh, u_pts[affected], u_nrm[affected], hemi, BODY_SKY_EPS
+            )
+            if vis is not None:
+                u_base[affected] = vis
+                return
     base_tri = body_occluder_triangles(base_secs, occluder_lod)
     full_tri = np.concatenate((base_tri, extra_tri)) if len(base_tri) else extra_tri
     u_base[affected] = _run_body_sky(u_pts[affected], u_nrm[affected], full_tri, hemi)
@@ -1004,7 +1047,9 @@ def body_skies_refine(
             touch = _vertices_touching_extra(p_pos, n_pos, hemi, extra_tri, extra_bvh)
             affected = pos_idx[touch]
             if len(affected):
-                _refine_affected_sky(u_pts, u_nrm, u_base, affected, hemi, base_secs, extra_tri, occluder_lod)
+                _refine_affected_sky(
+                    u_pts, u_nrm, u_base, affected, hemi, base_secs, extra_tri, occluder_lod, extra_bvh=extra_bvh
+                )
         finally:
             if extra_bvh is not None:
                 extra_bvh.close()

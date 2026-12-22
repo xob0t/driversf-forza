@@ -1,6 +1,6 @@
 # Batch porting, model IDs and the installer
 
-Updated: 2026-12-21
+Updated: 2026-12-22
 
 How many Forza cars one `dngvehicles.sp` (or car-package install) can take, which model IDs
 they get, what the save and the garage can hold, and how `src/dsfforza/build/port_batch.py`,
@@ -582,3 +582,88 @@ What drove each speedup:
   single-car `[build]` convert hot spots (~50–55% on heavy cars like `VIP_Viper_13`) live in
   `convert/dsf_materials.py`, `convert/damage/`, `convert/forza2dsf/`, `convert/cockpit/`,
   and `convert/digital_dash.py` (untouched here to avoid conflicts with concurrent PRs).
+
+## Builder & web builder speedup measurements (2026-12-22, ABI v16)
+
+Interleaved A/B benchmarks on the same host (`A = master 3e97354f` pre-#933, ABI v15 vs
+`B = ABI v16` rebased onto `6ef30c55`; `#933` touched 2,048-package support, not converter
+hot paths), Idle priority, `OPENBLAS_NUM_THREADS=1`, reporting means and bests across
+interleaved rounds to cancel background CPU variance:
+
+| Benchmark | ABI v15 mean (best) | ABI v16 mean (best) | Speedup | Parity |
+| --- | ---: | ---: | ---: | --- |
+| Single-car warm convert (`--jobs 1`, 2 A/B rounds): `VW_Beetle_04` | 3.63 s CPU (3.33 s) | **2.51 s** (2.48 s) | **1.45x CPU / 1.47x wall** | `.chnk` byte-identical |
+| Single-car warm convert: `VIP_Viper_13` | 9.20 s CPU (8.86 s) | **5.95 s** (5.75 s) | **1.54x CPU / 1.51x wall** | `.chnk` byte-identical |
+| Single-car warm convert: `BMW_M3GTR_05` | 7.08 s CPU (6.14 s) | **4.48 s** (4.33 s) | **1.58x CPU / 1.59x wall** | `.chnk` byte-identical |
+| Single-car warm convert: `POR_Panamera_10` | 7.83 s CPU (7.48 s) | **5.98 s** (5.53 s) | **1.31x CPU / 1.33x wall** | `.chnk` byte-identical |
+| 4-car single-thread convert sum | 27.73 s CPU (25.81 s) | **18.92 s** (18.41 s) | **1.47x CPU / 1.47x wall** | 4/4 `.chnk` byte-identical |
+| `PAG_ZondaR_10` `.chnk` parity check | — | — | — | `.chnk` byte-identical |
+
+What drove the ABI v16 speedup:
+
+- **Ray & AO (`body_sky*`, `calipers.py`, `vertices.py`)**: origin-shared multi-ray packet
+  BVH traversal (`uint32_t` active-ray bitmask over 32-ray packets + precomputed per-triangle
+  Plücker/MT vectors)
+  in 8-wide AVX2 and portable 4-wide SSE2/WASM-SIMD128, 3-axis binned SAH BVH build,
+  cached caliper BVH (`dsff_ray_hits_bvh_transformed`), union BVH queries, and O(N) C++
+  `dsff_dedup_pos_nrm` — the #1 convert hotspot.
+- **Geometry, formats & Wave 1 damage (`geom.cpp`, `carbin_oodle.cpp`, `damage.cpp`,
+  `exposed.cpp`, `plates.cpp`, `damage/`, `forza2dsf/geometry.py`, `forza2dsf/wheels.py`,
+  `carbin.py`, `oodle1.py`, `forza_gr2.py`, `lights.py`, `exhaust.py`, `plates.py`)**:
+  fused `dsff_remap_sub_local`/`multi` + `dsff_encode_sub_vertices` + `dsff_tyre_uvs`
+  (**3.2x** faster `geometry.py`), C++ `dsff_carbin_decode_pool`/`indices` and
+  `dsff_oodle1_decompress`, bound GR2 rigs, in-process LRU `HostField` + handle cache in
+  `damage/host_cache.py`, dense per-subsection `_AssignMap`, `dsff_damage_normal_deltas`,
+  `dsff_pin_weights`, `dsff_exposed_zone_votes`, and compact Python wins in `wheels.py`
+  (`WheelArches.trees(min_x=...)`, `_rotor_layout` cache, `bisect_right` in `TyreMap.uvs`).
+- **Materials, DDS, cockpit, dash & sound (`materials.cpp`, `dds.cpp`, `sound.cpp`,
+  `dsf_materials.py`, `decals.py`, `digital_dash.py`, `dash_scene.py`, `cockpit/`,
+  `engine_sound.py`, `wwise_bank.py`, `port_car.py`)**: tiled SSE2 `dsff_atlas_render_block`
+  eliminating 64–128 MiB 2D int64 summed-area tables, `dsff_wheel_paint_scale_apply`, full
+  SSE2/WASM-SIMD128 `dds.cpp` + fused `dsff_dds_encode_mips` (`skip_mip0_alpha` for decals),
+  O(1) scene caches + cached `Assets.texture` + `once_keys` QuadCache bypass + ROI-only
+  `bar_cells` + vectorized `DigitalPlan.blit`/`fill` in Python, skipping duplicate
+  `build_pass` probes in `cockpit/interior.py`, fused `dsff_ima_encode_many`, fast struct
+  unpacking in `wwise_bank.py`, and opt-in `--sound-previews`.
+- **Glass, CHNK, GUI, lint & batch pack (`glass.cpp`, `car_render.cpp`, `gui.cpp`,
+  `glass.py`, `chnk.py`, `upvh.py`, `forza_strings.py`, `gui_assets.py`, `car_render.py`,
+  `port_batch.py`, `car_compression.py`, `dsfcar.py`, `car_manager.py`)**: C++ glass donor
+  extraction + SSE2 `past`/`lift` batch (**12x** cold `glass_donors`, **31x** per-car
+  glass), sparse SSE2 `dsff_image_resize` (**52x**), `ThreadPoolExecutor` for
+  `_collect_emblem_plates`, `untile32` via `xds_untile`, Wave 1 `car_render.cpp`
+  (**5.1x** `car_render.render` + `dsff_car_render_to_rgba` + bit-exact
+  `dsff_fit_vanilla_silhouette`), `MappedStream` / `MultiStream.view_part` + iterative
+  `chnk._layout_size`, bulk SQLite `forza_strings`, parallel 3-VEHC `compress_car_sp`
+  (bit-identical `DEFLATE_LEVEL = 6`), prewarmed `glass_donors` in `port_batch.warm_caches`,
+  and overlapped `lint` + `gui` + `packages`.
+
+### Accelerator ROI and complexity (pruning lessons, 2026-12-22)
+
+An earlier ABI v17 prototype added ~36.4k inserted lines (~22.9k LOC of C++ across 23 files
+plus ~2.9k LOC of `_accel.py` glue). Auditing each kernel's real-world wall-time contribution
+showed that ~17.1k LOC of those additions (~14.0k LOC of C++ plus `ctypes` glue, Python
+plumbing, and parity tests) delivered only ~10–15% of the speedup while dominating
+maintenance and SIMD-duplication cost. Pruning those seven areas cut the branch to ~19.3k
+inserted lines (ABI v16) while keeping ~85–90% of both desktop and web builder speedups:
+
+| Pruned C++ area | C++ LOC pruned (ins / del) | Typical saving | Why pruned |
+| --- | ---: | --- | --- |
+| `dash.cpp` (10 new dash kernels) | `+3,229 / -150` | ~0.48 s (digital-dash cars only) | Huge C++ surface for a subset of cars; pure-Python scene/ROI/cache fixes kept most of the win |
+| `wheels.cpp` + `wheels_avx2.cpp` (`TurnBvh` copy) | `+2,535 / -187` | ~0.18 s/car | Duplicated AVX2/SSE2 BVH for <200 ms/car; `WheelArches.trees(min_x)` + `_rotor_layout` cache stayed in Python |
+| `visibility.cpp` + `visibility_avx2.cpp` | `+2,264 / -206` | ~0.08 s/car | Duplicated AVX2/SSE2 multi-eye rasterizer for <100 ms/car |
+| `car_render.cpp` Wave 2 Morton BVH | `+1,873 / -357` | ~0.4 s (one-time cold backdrop) | Wave 1 `car_render.cpp` already gave 5.1x render and bit-exact silhouette fit; Morton BVH only touched a cached cold path |
+| `damage.cpp` Wave 2 micro-kernels + `damage_avx2.cpp` | `+1,786 / -112` | ~0.35 s/car | Seven small `ctypes` micro-kernels + Python plumbing on top of Wave 1 `host_cache` / `_AssignMap` / `damage_normal_deltas` / `pin_weights` |
+| `trim_art.cpp` + `trim_art_avx2.cpp` (sparse `-inf` Hi-Z) | `+1,581 / -505` | ~0.12 s/car | Complex sparse `-inf` ABI + duplicated AVX2/SSE2 TUs for ~120 ms/car |
+| `exposed.cpp` Wave 2 3D SAH BVH | `+738 / -353` | ~0.05 s/car | 740 LOC of 3D SAH BVH + `exposed_zone_map` for ~50 ms/car; Wave 1 `exposed_zone_votes` stayed |
+
+Engineering guidelines for future accelerator work:
+
+- **Profile before porting to C++**; exhaust Python, NumPy, algorithmic, and caching fixes
+  first (they have zero ABI/build/WASM surface and are often faster to verify).
+- **Require clear ROI** before adding >500 LOC of C++ plus `ctypes` glue: target savings of
+  at least ~0.3–0.5 s/car across the whole roster or multi-second batch/prewarm stalls, not
+  <150 ms/car micro-kernels or niche one-time cached paths.
+- **Avoid duplicating 1,000+ LOC `*_avx2.cpp` vs SSE2/scalar copies** unless a single inner
+  loop genuinely dominates wall time (like `body_sky`); prefer one compact portable
+  SSE2/WASM-SIMD128 kernel that speeds up both the desktop DLL and the web builder's
+  `dsff_accel.so` from a single implementation.

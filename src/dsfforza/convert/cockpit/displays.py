@@ -74,20 +74,26 @@ def display_patches(static: dict, eye, *, on_wheel: bool = False) -> list:
             # display_face swapped the transforms: the face first, the scene's window second.
             t = tuple(sub.uv_transform[4:8] if sub.material == DISPLAY_FACE else sub.uv_transform[:4])
             pool = s.vertices_for(sub)
-            tris = sub.triangles()
-            if not tris:
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
                 continue
-            pts = [[pool[i].position for i in t3] for t3 in tris]
-            uvs = [[pool[i].uv0 for i in t3] for t3 in tris]
-            n = (0.0, 0.0, 0.0)
-            for a, b, c in pts:
-                n = _add(n, _cross(_sub(b, a), _sub(c, a)))
+            import numpy as np
+
+            pos_arr, _, uv0_arr, _, _ = carbin.pool_arrays(pool)
+            tri_pts = pos_arr[t_arr]  # (T, 3, 3)
+            tri_uvs = uv0_arr[t_arr]  # (T, 3, 2)
+            crosses = np.cross(tri_pts[:, 1] - tri_pts[:, 0], tri_pts[:, 2] - tri_pts[:, 0])
+            n_sum = crosses.sum(axis=0)
+            n = (float(n_sum[0]), float(n_sum[1]), float(n_sum[2]))
             if _dot(n, n) < 1e-18:
                 continue
             n = _norm(n)
-            centre = _mean([p for tri in pts for p in tri])
+            c_arr = tri_pts.reshape(-1, 3).mean(axis=0)
+            centre = (float(c_arr[0]), float(c_arr[1]), float(c_arr[2]))
             if _dot(n, _sub(eye, centre)) < 0:
                 n = _scale(n, -1)
+            pts = [[tuple(p) for p in tri] for tri in tri_pts.tolist()]
+            uvs = [[tuple(u) for u in tri] for tri in tri_uvs.tolist()]
             out.append(digital_dash.DisplayPatch(name, ui, t, pts, uvs, n))
     return out
 
@@ -354,24 +360,33 @@ def _is_open_cockpit(static: dict, eye) -> bool:
     have a roof and windscreen so their `a_pillar` must not be used as an open cowl.
     Known edge cases: transparent glass roofs (not opaque) and localized overhead bars
     directly above the single eye ray."""
+
+    ex, ey, ez = float(eye[0]), float(eye[1]), float(eye[2])
     for s in static.values():
         if s.name.lower().startswith("dsf_"):
             continue
-        pool = None
+        pos = None
         for sub in s.subsections:
             role = fm.classify_cockpit(sub.material)[0]
             if sub.lod != 0 or role in (fm.GLASS, fm.SKIP):
                 continue
-            if pool is None:
-                pool = [v.position for v in s.lod0_vertices]
-            for a, b, c in sub.triangles():
-                pa, pb, pc = pool[a], pool[b], pool[c]
-                if max(pa[1], pb[1], pc[1]) <= eye[1]:
-                    continue
-                if min(pa[0], pb[0], pc[0]) > eye[0] or max(pa[0], pb[0], pc[0]) < eye[0]:
-                    continue
-                if min(pa[2], pb[2], pc[2]) > eye[2] or max(pa[2], pb[2], pc[2]) < eye[2]:
-                    continue
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            if pos is None:
+                pos = carbin.pool_arrays(s.lod0_vertices)[0]
+            tp = pos[t_arr]  # (T, 3, 3)
+            cand = (
+                (tp[:, :, 1].max(axis=1) > ey)
+                & (tp[:, :, 0].min(axis=1) <= ex)
+                & (tp[:, :, 0].max(axis=1) >= ex)
+                & (tp[:, :, 2].min(axis=1) <= ez)
+                & (tp[:, :, 2].max(axis=1) >= ez)
+            )
+            if not cand.any():
+                continue
+            for tri in tp[cand].tolist():
+                pa, pb, pc = tuple(tri[0]), tuple(tri[1]), tuple(tri[2])
                 if _ray_hit(eye, (0.0, 1.0, 0.0), (pa, pb, pc)) is not None:
                     return False
     return True
@@ -396,13 +411,16 @@ def _cabin_front_z(sections, eye) -> float:
     distant outer nose/bonnet without a fitted range constant; returns inf when no cabin
     tub section is present (synthetic tests)."""
     best = 0.0
+    ez = float(eye[2])
     for s in sections:
         low = s.name.lower()
         if fm.is_cockpit_exterior(low) or low == "steering_wheel" or low.startswith("dsf_"):
             continue
-        for v in s.lod0_vertices:
-            dz = eye[2] - v.position[2]
-            best = max(best, dz)
+        if not s.lod0_vertices:
+            continue
+        pos = carbin.pool_arrays(s.lod0_vertices)[0]
+        dz = ez - float(pos[:, 2].min())
+        best = max(best, dz)
     return best if best > 0.0 else float("inf")
 
 
@@ -459,10 +477,28 @@ def _clip_tris_frustum(tris, planes, n_vec, upper_d: float, back_cap: float, *, 
     if not keep.any():
         return float("inf"), -float("inf")
     sub = tris[keep]
+    ax_k = ax[keep]
     dots = np.einsum("nvc,pc->nvp", sub, planes)
     keep2 = (dots.max(axis=1) >= 0.0).all(axis=1)
+    if not keep2.any():
+        return float("inf"), -float("inf")
+    sub2 = sub[keep2]
+    ax2 = ax_k[keep2]
+    dots2 = dots[keep2]
+    all_in = (dots2 >= 0.0).all(axis=(1, 2))
     lo_all, hi_all = float("inf"), -float("inf")
-    for tri in sub[keep2]:
+    if all_in.any():
+        lo_in = ax2[all_in].min(axis=1)
+        hi_in = ax2[all_in].max(axis=1)
+        pos_lo = lo_in[lo_in > 0.0]
+        if len(pos_lo):
+            lo_all = min(lo_all, float(pos_lo.min()))
+        if clamp_cap:
+            valid_hi = np.where(lo_in <= back_cap, np.minimum(hi_in, back_cap), -np.inf)
+            hi_all = max(hi_all, float(valid_hi.max()))
+        else:
+            hi_all = max(hi_all, float(hi_in.max()))
+    for tri in sub2[~all_in]:
         poly = [tri[0], tri[1], tri[2]]
         for plane in planes:
             if not poly:
@@ -525,9 +561,11 @@ def _collect_pod_triangles(sections, wheel: Wheel, avoid, *, cowl: bool, hands: 
             role = fm.classify_cockpit(sub.material)[0]
             if sub.lod != 0 or role in (fm.GLASS, fm.SKIP):
                 continue
+            t = carbin.sub_tri_array(sub)
+            if not len(t):
+                continue
             if pool is None:
-                pool = np.array([v.position for v in s.lod0_vertices], dtype=np.float64).reshape(-1, 3)
-            t = np.array(sub.triangles(), dtype=np.int64).reshape(-1, 3)
+                pool = carbin.pool_arrays(s.lod0_vertices)[0]
             m = sub.material.lower()
             bad = (
                 section == "steering_wheel"

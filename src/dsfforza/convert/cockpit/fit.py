@@ -233,7 +233,7 @@ def fit(
                     gauges[g.family], calibration[g.family] = g, cal
                     needles[g.family] = {"min": g.rest}
     digital = sum(
-        len(sub.triangles())
+        len(carbin.sub_tri_array(sub))
         for s in static.values()
         for sub in s.subsections
         if sub.lod == 0 and sub.material.lower() in DIGITAL_TECHNIQUES

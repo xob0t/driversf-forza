@@ -2,6 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_PLATES_SSE2 1
+#else
+#define DSFF_PLATES_SSE2 0
+#endif
 
 // Exact bit-for-bit replacement for convert/plates.py:depth_map rasterizer.
 // v: (n_tris, 3, 3) float64 view_coords (s, y, d)
@@ -88,16 +95,6 @@ DSFF_API void dsff_plates_depth_map(
 }
 
 // Exact bit-for-bit replacement for plates.py:rest.
-static double pairwise_sum(const double* a, int64_t n) {
-    if (n <= 8) {
-        double s = 0.0;
-        for (int64_t i = 0; i < n; ++i) s += a[i];
-        return s;
-    }
-    const int64_t mid = n / 2;
-    return pairwise_sum(a, mid) + pairwise_sum(a + mid, n - mid);
-}
-
 // Grid search for plates.rest: finds (best_ti, best_bi, lo_best, gaps_best) minimizing
 // mean(minimum(rel - lo, opening)) + 1e-4 * (abs(tilt) + bend).
 // Returns 0 on success, -1 on allocation failure, -2 when top-2 scores are within 1e-12 (fallback to NumPy).
@@ -123,34 +120,83 @@ DSFF_API int32_t dsff_plates_rest(
     double second_score = HUGE_VAL;
     int32_t best_ti = 0;
     int32_t best_bi = 0;
-    double* base = static_cast<double*>(std::malloc(static_cast<size_t>(n) * sizeof(double)));
-    double* rel = static_cast<double*>(std::malloc(static_cast<size_t>(n) * sizeof(double)));
+    double stk_base[512];
+    double stk_rel[512];
+    double* base = (n <= 512) ? stk_base : static_cast<double*>(std::malloc(static_cast<size_t>(n) * sizeof(double)));
+    double* rel = (n <= 512) ? stk_rel : static_cast<double*>(std::malloc(static_cast<size_t>(n) * sizeof(double)));
     if (!base || !rel) {
-        std::free(base);
-        std::free(rel);
+        if (base != stk_base) std::free(base);
+        if (rel != stk_rel) std::free(rel);
         return -1;
     }
+
+#if DSFF_PLATES_SSE2
+    const __m128d v_open = _mm_set1_pd(opening);
+#endif
 
     for (int32_t ti = 0; ti < nt; ++ti) {
         const double tv = t_vals[ti];
         const double atv = abs_t[ti];
-        for (int64_t k = 0; k < n; ++k) {
+        int64_t k = 0;
+#if DSFF_PLATES_SSE2
+        const __m128d v_tv = _mm_set1_pd(tv);
+        for (; k + 1 < n; k += 2) {
+            const __m128d vd = _mm_loadu_pd(d + k);
+            const __m128d vy = _mm_loadu_pd(y + k);
+            _mm_storeu_pd(base + k, _mm_sub_pd(vd, _mm_mul_pd(v_tv, vy)));
+        }
+#endif
+        for (; k < n; ++k) {
             base[k] = d[k] - tv * y[k];
         }
         for (int32_t bi = 0; bi < nb; ++bi) {
             const double bv = b_vals[bi];
             double lo = HUGE_VAL;
-            for (int64_t k = 0; k < n; ++k) {
-                const double rv = base[k] - bv * s[k];
-                rel[k] = rv;
+            int64_t j = 0;
+#if DSFF_PLATES_SSE2
+            const __m128d v_bv = _mm_set1_pd(bv);
+            __m128d v_lo = _mm_set1_pd(HUGE_VAL);
+            for (; j + 1 < n; j += 2) {
+                const __m128d vb = _mm_loadu_pd(base + j);
+                const __m128d vs = _mm_loadu_pd(s + j);
+                const __m128d vr = _mm_sub_pd(vb, _mm_mul_pd(v_bv, vs));
+                _mm_storeu_pd(rel + j, vr);
+                v_lo = _mm_min_pd(v_lo, vr);
+            }
+            alignas(16) double lo_pair[2];
+            _mm_store_pd(lo_pair, v_lo);
+            lo = (lo_pair[0] < lo_pair[1]) ? lo_pair[0] : lo_pair[1];
+#endif
+            for (; j < n; ++j) {
+                const double rv = base[j] - bv * s[j];
+                rel[j] = rv;
                 if (rv < lo) lo = rv;
             }
-            for (int64_t k = 0; k < n; ++k) {
-                double g = rel[k] - lo;
-                if (g > opening) g = opening;
-                rel[k] = g;
+            double total = 0.0;
+            j = 0;
+#if DSFF_PLATES_SSE2
+            const __m128d v_lo_s = _mm_set1_pd(lo);
+            __m128d v_sum0 = _mm_setzero_pd();
+            __m128d v_sum1 = _mm_setzero_pd();
+            for (; j + 3 < n; j += 4) {
+                const __m128d g0 = _mm_min_pd(_mm_sub_pd(_mm_loadu_pd(rel + j), v_lo_s), v_open);
+                const __m128d g1 = _mm_min_pd(_mm_sub_pd(_mm_loadu_pd(rel + j + 2), v_lo_s), v_open);
+                v_sum0 = _mm_add_pd(v_sum0, g0);
+                v_sum1 = _mm_add_pd(v_sum1, g1);
             }
-            const double total = pairwise_sum(rel, n);
+            for (; j + 1 < n; j += 2) {
+                const __m128d g0 = _mm_min_pd(_mm_sub_pd(_mm_loadu_pd(rel + j), v_lo_s), v_open);
+                v_sum0 = _mm_add_pd(v_sum0, g0);
+            }
+            alignas(16) double sp[2];
+            _mm_store_pd(sp, _mm_add_pd(v_sum0, v_sum1));
+            total = sp[0] + sp[1];
+#endif
+            for (; j < n; ++j) {
+                double g = rel[j] - lo;
+                if (g > opening) g = opening;
+                total += g;
+            }
             const double sc = total / n_d + 1e-4 * (atv + bv);
             if (sc < best_score) {
                 second_score = best_score;
@@ -164,8 +210,8 @@ DSFF_API int32_t dsff_plates_rest(
     }
 
     if (second_score - best_score <= 1e-12 * (1.0 + std::fabs(best_score))) {
-        std::free(base);
-        std::free(rel);
+        if (base != stk_base) std::free(base);
+        if (rel != stk_rel) std::free(rel);
         return -2;
     }
 
@@ -186,7 +232,7 @@ DSFF_API int32_t dsff_plates_rest(
     *best_bi_out = best_bi;
     *lo_best_out = lo_best;
 
-    std::free(base);
-    std::free(rel);
+    if (base != stk_base) std::free(base);
+    if (rel != stk_rel) std::free(rel);
     return 0;
 }

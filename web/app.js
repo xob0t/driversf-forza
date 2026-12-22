@@ -10,6 +10,8 @@ import {
   buildStoredZipBlob,
   clearGameHandle,
   clearSavedForzaHandles,
+  collectTransferBuffers,
+  createPackageDownloadBlob,
   formatBytes,
   hasDirectoryPicker,
   loadGameHandle,
@@ -898,6 +900,25 @@ window.addEventListener("focus", () => {
 
 // --- Step 3: Discovery & Roster Browser -----------------------------------------------------
 
+function prebootBuildWorkers() {
+  if (!state.manifest || state.building) return;
+  const target = Math.max(0, (Number(dom.workerCount?.value) || recommendedWorkerCount()) - 1);
+  if (target <= 0) return;
+  const { workers } = buildWorkerPool.acquire(target);
+  try {
+    for (const w of workers) {
+      if (!w.initialized && !w._initPromise && !w.crashed && !w.terminated) {
+        w.ensureInit(state.manifest).catch((err) => {
+          buildWorkerPool.evict(w);
+          appendLog(`[pool] Background worker pre-boot deferred: ${err?.message || err}`);
+        });
+      }
+    }
+  } finally {
+    buildWorkerPool.release();
+  }
+}
+
 async function runDiscover() {
   if (!state.gameSource || state.discovering || state.building) return;
   state.discovering = true;
@@ -936,6 +957,9 @@ async function runDiscover() {
 
     populateMakeFilter();
     applyFilters();
+    if (state.roster.length > 0) {
+      prebootBuildWorkers();
+    }
   } catch (err) {
     state.roster = [];
     populateMakeFilter();
@@ -1376,28 +1400,83 @@ function applyManagerStatusToRoster(status) {
   applyFilters();
 }
 
-async function applyManagerAndSync({ actions, packages = [], unpackedCars = [] }) {
+async function applyManagerAndSync({
+  actions,
+  packages = [],
+  unpackedCars = [],
+  stagedKeys = [],
+  stageId = "default",
+  expectedCarSpSha256 = null,
+}) {
   const worker = await getDiscoveryWorker();
   const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
+  // Mount build-scoped staged car.sp files lazily via WORKERFS so worker_py independently verifies
+  // car.sp SHA-256, UIDs, and Wwise sound IDs BEFORE overwriting live installed car files.
+  if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.getFile === "function") {
+    const stagedFiles = await Promise.all(
+      stagedKeys.map(async (key) => {
+        const rel = `dsfcars/.staging/${stageId}/${key}/car.sp`;
+        const file = await state.gameSource.getFile(rel);
+        return file ? { path: rel, file } : null;
+      }),
+    );
+    for (const item of stagedFiles) {
+      if (item) gameFiles.push(item);
+    }
+  }
+
+  const transfer = collectTransferBuffers({ packages, unpackedCars });
+
   worker.invalidateMount();
-  const res = await worker.call("applyManager", {
-    gameFiles,
-    actions,
-    packages,
-    unpackedCars,
-    allowMissingPlugin,
-  });
+  let res;
+  try {
+    res = await worker.call(
+      "applyManager",
+      {
+        gameFiles,
+        actions,
+        packages,
+        unpackedCars,
+        allowMissingPlugin,
+      },
+      transfer,
+    );
+  } catch (err) {
+    if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.discardStagedCarFiles === "function") {
+      await state.gameSource.discardStagedCarFiles(stagedKeys, stageId).catch(() => {});
+    }
+    throw err;
+  }
 
   for (const line of res.logs || []) appendLog(`[manager] ${line}`);
   for (const warn of res.warnings || []) appendLog(`[manager warning] ${warn}`);
 
   if (!res.ok) {
+    if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.discardStagedCarFiles === "function") {
+      await state.gameSource.discardStagedCarFiles(stagedKeys, stageId).catch(() => {});
+    }
     throw new Error(res.error || "car_manager failed");
   }
 
   if (state.gameSource.writable) {
+    if (stagedKeys.length > 0) {
+      if (typeof state.gameSource.commitStagedCarFiles === "function") {
+        await state.gameSource.commitStagedCarFiles(stagedKeys, { stageId, expectedCarSpSha256 });
+      } else {
+        for (const key of stagedKeys) {
+          const entries = await state.gameSource.listDir(`dsfcars/.staging/${stageId}/${key}`);
+          if (!entries.length) throw new Error(`Missing staged files for ${key}`);
+          for (const e of entries) {
+            if (e.kind !== "file") continue;
+            const f = await state.gameSource.getFile(`dsfcars/.staging/${stageId}/${key}/${e.name}`);
+            if (f) await state.gameSource.writeFile(`dsfcars/cars/${key}/${e.name}`, new Uint8Array(await f.arrayBuffer()));
+          }
+          await state.gameSource.removePath(`dsfcars/.staging/${stageId}/${key}`).catch(() => {});
+        }
+      }
+    }
     await syncManagerFilesToGameSource(state.gameSource, {
       deletes: res.deletes || [],
       files: res.files || [],
@@ -1532,13 +1611,16 @@ function appendBuildCard(res) {
     thumbCache.delete(thumbFolderScope(), res.key).catch(() => {});
   }
 
-  const byteSize = res.dsfcar_bytes ? res.dsfcar_bytes.byteLength : (res.dsfcar_size || 0);
+  const byteSize = res.dsfcar_blob
+    ? res.dsfcar_blob.size
+    : (res.dsfcar_bytes ? res.dsfcar_bytes.byteLength : (res.dsfcar_size || 0));
   const sizeText = byteSize ? formatBytes(byteSize) : "";
   if (res.report?.host) card.title = `Host #${res.report.host}`;
   const metaLine = res.ok
     ? [`${res.seconds}s`, sizeText].filter(Boolean).join(" · ")
     : res.error || "Conversion failed";
-  const canDownload = Boolean(res.ok && (res.dsfcar_bytes || res.canLazyDownload));
+  const canDownload = Boolean(res.ok && (res.dsfcar_blob || res.dsfcar_bytes || res.canLazyDownload));
+  const deferDownload = Boolean(res.ok && res.canLazyDownload && res.deferLazyDownload);
 
   card.innerHTML = `
     ${thumbHtml}
@@ -1549,7 +1631,9 @@ function appendBuildCard(res) {
         <span class="badge ${res.ok ? "badge-ok" : "badge-err"}">${res.ok ? "Built" : "Failed"}</span>
         ${
           canDownload
-            ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}">.dsfcar</button>`
+            ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}"${
+                deferDownload ? ' data-deferred-dl="1" hidden disabled' : ""
+              }>.dsfcar</button>`
             : ""
         }
       </div>
@@ -1609,10 +1693,10 @@ function appendBuildCard(res) {
 
   if (canDownload) {
     const dlBtn = card.querySelector("[data-dl-pkg]");
-    if (res.dsfcar_bytes) {
-      const bytes = res.dsfcar_bytes;
+    if (res.dsfcar_blob || res.dsfcar_bytes) {
+      const blob = res.dsfcar_blob || createPackageDownloadBlob(res.dsfcar_bytes);
       dlBtn?.addEventListener("click", () => {
-        triggerDownload(new Blob([bytes], { type: "application/zip" }), `${res.key}.dsfcar`);
+        triggerDownload(blob, `${res.key}.dsfcar`);
       });
     } else if (res.canLazyDownload) {
       const gs = state.gameSource;
@@ -1804,36 +1888,31 @@ async function runParallelPrewarm({
       const width = bdPrep.width;
       const height = bdPrep.height;
       const maskStride = Math.ceil((width * height) / 8);
-      const ddsOffsets = new Array(count);
-      let ddsPos = 0;
-      for (let i = 0; i < count; i++) {
-        ddsOffsets[i] = ddsPos;
-        ddsPos += bdPrep.dds_lengths[i];
-      }
 
-      const chunks = [];
-      for (let start = 0; start < count; start += BACKDROP_CHUNK_SIZE) {
-        const end = Math.min(count, start + BACKDROP_CHUNK_SIZE);
+      // Dynamic work-stealing tail chunks (4 -> 2 -> 1) eliminate tail stragglers across workers.
+      let nextIdx = 0;
+      const takeNextChunk = () => {
+        if (nextIdx >= count) return null;
+        const rem = count - nextIdx;
+        const size = rem > workers.length * 4 ? 4 : rem > workers.length * 2 ? 2 : 1;
+        const start = nextIdx;
+        const end = Math.min(count, start + size);
+        nextIdx = end;
         const indices = [];
         const sidsList = [];
-        const ddsLengths = [];
         for (let i = start; i < end; i++) {
           indices.push(i);
           sidsList.push(bdPrep.sids_list[i]);
-          ddsLengths.push(bdPrep.dds_lengths[i]);
         }
-        const ddsStart = ddsOffsets[start];
-        const ddsEnd = ddsOffsets[end - 1] + bdPrep.dds_lengths[end - 1];
-        const ddsSlice = bdPrep.dds_blob.slice(ddsStart, ddsEnd);
-        const glyphSlice = bdPrep.glyph_bits.slice(start * maskStride, end * maskStride);
-        chunks.push({ indices, sidsList, ddsLengths, ddsSlice, glyphSlice });
-      }
+        const obsCarSlice = bdPrep.obs_car_bits.slice(start * maskStride, end * maskStride);
+        const obsValidSlice = bdPrep.obs_valid_bits.slice(start * maskStride, end * maskStride);
+        return { indices, sidsList, obsCarSlice, obsValidSlice };
+      };
 
       const allIndices = [];
       const allRecalls = [];
       const allPackedChunks = [];
       let completedCars = 0;
-      const workersWithRef = new Set();
       let backdropFirstErr = null;
 
       const updateBackdropProgress = () => {
@@ -1843,36 +1922,28 @@ async function runParallelPrewarm({
 
       const runBackdropSlot = async (w, slotIdx) => {
         try {
-          while (!backdropFirstErr && !state.cancelRequested && chunks.length > 0 && !w.crashed && !w.terminated) {
-            const ch = chunks.shift();
+          while (!backdropFirstErr && !state.cancelRequested && !w.crashed && !w.terminated) {
+            const ch = takeNextChunk();
+            if (!ch) break;
             slotStates[slotIdx] = {
               busy: true,
               text: `backdrop ${ch.indices[0] + 1}-${ch.indices[ch.indices.length - 1] + 1}/${count}`,
             };
             renderWorkerSlots(slotStates);
-            const needsRef = !workersWithRef.has(w);
-            const refRgbCopy = needsRef ? bdPrep.ref_rgb_bytes.slice() : undefined;
-            const refKnownCopy = needsRef ? bdPrep.ref_known_bytes.slice() : undefined;
-            const transfer = [ch.ddsSlice.buffer, ch.glyphSlice.buffer];
-            if (refRgbCopy) transfer.push(refRgbCopy.buffer);
-            if (refKnownCopy) transfer.push(refKnownCopy.buffer);
+            const transfer = [ch.obsCarSlice.buffer, ch.obsValidSlice.buffer];
             const res = await w.call(
               "backdropChunk",
               {
                 indices: ch.indices,
                 sids_list: ch.sidsList,
-                dds_blob: ch.ddsSlice,
-                dds_lengths: ch.ddsLengths,
-                glyph_bits: ch.glyphSlice,
+                obs_car_bits: ch.obsCarSlice,
+                obs_valid_bits: ch.obsValidSlice,
                 width,
                 height,
                 ref_id: bdPrep.ref_id,
-                ref_rgb_bytes: refRgbCopy,
-                ref_known_bytes: refKnownCopy,
               },
               transfer,
             );
-            workersWithRef.add(w);
             for (let k = 0; k < res.indices.length; k++) {
               allIndices.push(res.indices[k]);
               allRecalls.push(res.recalls[k]);
@@ -1978,6 +2049,11 @@ async function startBuild() {
 
   const completedUnpacked = []; // for direct incremental install (lightweight metadata/images only)
   const completedPackages = []; // for read-only zip install
+  const buildStageId =
+    typeof crypto?.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let stagedCommitted = false;
   let finalMgrStatus = null;
   let okCount = 0;
   let failCount = 0;
@@ -2232,6 +2308,7 @@ async function startBuild() {
                 dsfcar_size: res.dsfcar_size,
                 report: res.report,
                 canLazyDownload: true,
+                deferLazyDownload: true,
                 picture_dds_buffer: pictureDdsBuffer,
                 picture_png_bytes: res.picture_png_bytes || null,
                 picture_stamp: null,
@@ -2239,23 +2316,37 @@ async function startBuild() {
               let writeMembers = members;
               await writePipeline.enqueue(async () => {
                 try {
-                  let pictureStamp = null;
-                  if (typeof state.gameSource.writeCarFiles === "function") {
-                    ({ pictureStamp } = await state.gameSource.writeCarFiles(cardRes.key, writeMembers));
+                  // Stage under dsfcars/.staging/<buildStageId>/<key>/ so existing live car files
+                  // are never overwritten before applyManager validates manifest, car.sp, and clashes.
+                  if (typeof state.gameSource.writeStagedCarFiles === "function") {
+                    await state.gameSource.writeStagedCarFiles(cardRes.key, writeMembers, buildStageId);
                   } else {
                     for (const [memberName, memberBytes] of writeMembers.entries()) {
-                      await state.gameSource.writeFile(`dsfcars/cars/${cardRes.key}/${memberName}`, memberBytes);
+                      await state.gameSource.writeFile(
+                        `dsfcars/.staging/${buildStageId}/${cardRes.key}/${memberName}`,
+                        memberBytes,
+                      );
                     }
                   }
                   writeMembers = null; // Drop car.sp (~6 MiB) from JS RAM immediately after disk write.
-                  cardRes.picture_stamp = pictureStamp;
-                  completedUnpacked.push({ key: cardRes.key, files: lightFiles });
+                  completedUnpacked.push({
+                    key: cardRes.key,
+                    files: lightFiles,
+                    uids_b64: res.car_uids_b64 ?? null,
+                    sound_ids_b64: res.car_sound_ids_b64 ?? null,
+                    car_sp_sha256: res.manifest?.car?.sha256 ?? null,
+                  });
                   okCount++;
                   doneCount++;
                   appendBuildCard(cardRes);
                   updateProgress();
                 } catch (writeErr) {
                   writeMembers = null;
+                  if (typeof state.gameSource.discardStagedCarFiles === "function") {
+                    await state.gameSource.discardStagedCarFiles([cardRes.key], buildStageId).catch(() => {});
+                  } else if (typeof state.gameSource.removePath === "function") {
+                    await state.gameSource.removePath(`dsfcars/.staging/${buildStageId}/${cardRes.key}`).catch(() => {});
+                  }
                   appendLog(`[install] Write error for ${cardRes.key}: ${writeErr.message}`);
                   failCount++;
                   doneCount++;
@@ -2263,6 +2354,7 @@ async function startBuild() {
                     ...cardRes,
                     ok: false,
                     canLazyDownload: false,
+                    deferLazyDownload: false,
                     error: `Install failed: ${writeErr.message}`,
                   });
                   updateProgress();
@@ -2279,7 +2371,17 @@ async function startBuild() {
         } else {
           if (res.ok && res.dsfcar_bytes) {
             appendLog(`[build] OK ${res.key} in ${res.seconds}s (${formatBytes(res.dsfcar_bytes.byteLength)})`);
-            completedPackages.push({ key: res.key, name: `${res.key}.dsfcar`, bytes: res.dsfcar_bytes });
+            // Create the download Blob BEFORE applyManagerAndSync transfers res.dsfcar_bytes.buffer
+            // (which neuters the ArrayBuffer and would otherwise leave downloads empty).
+            res.dsfcar_blob = createPackageDownloadBlob(res.dsfcar_bytes);
+            completedPackages.push({
+              key: res.key,
+              name: `${res.key}.dsfcar`,
+              bytes: res.dsfcar_bytes,
+              uids_b64: res.car_uids_b64 ?? null,
+              sound_ids_b64: res.car_sound_ids_b64 ?? null,
+              car_sp_sha256: res.manifest?.car?.sha256 ?? null,
+            });
             if (!res.picture_png_bytes) {
               try {
                 const picMember = readStoredZipMember(res.dsfcar_bytes, "picture.dds");
@@ -2321,13 +2423,12 @@ async function startBuild() {
       thumbQueue.resume();
     }
 
-    // Pack any newly created damage-host/*.z entries into a single OPFS bundle for fast reloads.
+    // Prune per-host damage-host OPFS/MEMFS cache if any new host entries were persisted.
     if (anyDamageHostSynced && discovery && !discovery.crashed && !discovery.terminated) {
       try {
         await discovery.call("syncDamageHostBundle", {});
-        state.opfsVersion++;
       } catch (err) {
-        appendLog(`[cache] Warning: could not pack damage-host OPFS bundle (${err.message})`);
+        appendLog(`[cache] Warning: could not prune damage-host OPFS cache (${err.message})`);
       }
     }
 
@@ -2344,14 +2445,46 @@ async function startBuild() {
       let unpackedCars = [];
 
       if (state.gameSource.writable) {
-        actions = completedUnpacked.map((c) => ({ type: "install_unpacked", key: c.key, force: true }));
+        actions = completedUnpacked.map((c) => ({
+          type: "install_unpacked",
+          key: c.key,
+          force: true,
+          stage_id: buildStageId,
+          uids_b64: c.uids_b64,
+          sound_ids_b64: c.sound_ids_b64,
+          car_sp_sha256: c.car_sp_sha256,
+        }));
         unpackedCars = completedUnpacked;
       } else {
-        actions = completedPackages.map((p) => ({ type: "install", package: p.name, force: true }));
+        actions = completedPackages.map((p) => ({
+          type: "install",
+          package: p.name,
+          force: true,
+          uids_b64: p.uids_b64,
+          sound_ids_b64: p.sound_ids_b64,
+          car_sp_sha256: p.car_sp_sha256,
+        }));
         packages = completedPackages.map((p) => ({ name: p.name, bytes: p.bytes }));
       }
 
-      const mgrOut = await applyManagerAndSync({ actions, packages, unpackedCars });
+      const stagedKeys = state.gameSource.writable ? completedUnpacked.map((c) => c.key) : [];
+      const expectedCarSpSha256 = state.gameSource.writable
+        ? new Map(completedUnpacked.filter((c) => c.car_sp_sha256).map((c) => [c.key, c.car_sp_sha256]))
+        : null;
+      const mgrOut = await applyManagerAndSync({
+        actions,
+        packages,
+        unpackedCars,
+        stagedKeys,
+        stageId: buildStageId,
+        expectedCarSpSha256,
+      });
+      stagedCommitted = true;
+      for (const btn of dom.buildFeed.querySelectorAll('[data-deferred-dl="1"]')) {
+        btn.hidden = false;
+        btn.disabled = false;
+        btn.removeAttribute("data-deferred-dl");
+      }
       finalMgrStatus = mgrOut.status || null;
       const note = state.cancelRequested ? " Completed cars were kept." : "";
       const failed = failCount ? ` ${failCount} failed.` : "";
@@ -2372,6 +2505,14 @@ async function startBuild() {
         : `Build finished with ${failCount} failure(s) and 0 cars installed.`;
     }
   } catch (err) {
+    if (
+      !stagedCommitted &&
+      state.gameSource?.writable &&
+      completedUnpacked.length > 0 &&
+      typeof state.gameSource.discardStagedCarFiles === "function"
+    ) {
+      await state.gameSource.discardStagedCarFiles(completedUnpacked.map((c) => c.key), buildStageId).catch(() => {});
+    }
     appendLog(`[build] ERROR: ${err.message}`);
     showBanner(dom.globalBanner, `Build failed: ${err.message}`, "err");
     dom.buildSummaryText.textContent = `Build error: ${err.message}`;

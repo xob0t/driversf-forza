@@ -11,6 +11,7 @@ from dsfforza.convert.forza2dsf.materials import (
     PAINT,
     PAINT_UV,
     PLATE_TECHNIQUE,
+    POSITION_SCALE,
     TRIM,
     TRIM_UV,
     chrome_uv,
@@ -32,6 +33,8 @@ from dsfforza.convert.forza2dsf.vertices import (
     vertex_sky,
 )
 from dsfforza.convert.forza2dsf.wheels import (
+    TYRE_RING_UV,
+    TYRE_TREAD_UV,
     WHEEL_BLUR_ALWAYS,
     WHEEL_BLUR_FADE_IN,
     WHEEL_BLUR_SECTION,
@@ -121,9 +124,11 @@ def _resolve_sub_s9(sub, k_arr, base_s9: bytes, lamps):
     byte_to_idx: dict[int, int] = {0: 0}
     ids = np.empty(len(k_arr), dtype=np.int32)
     b01, b3 = base_s9[:2], base_s9[3:]
+    sub_map_get = sub_map.get
+    b_get = byte_to_idx.get
     for idx_t, k in enumerate(k_arr.tolist()):
-        b = sub_map.get(k, 0)
-        si = byte_to_idx.get(b)
+        b = sub_map_get(k, 0)
+        si = b_get(b)
         if si is None:
             si = len(s9_table)
             byte_to_idx[b] = si
@@ -138,15 +143,27 @@ def _remap_uniform_sub(flat_i, n_pool: int, rkey, batch_remap: dict, cur_verts: 
     """Assign/lookup vertex indices for a subsection with a single (tag, s9). Returns (out_idx, new_i, first_pos) or None."""
     import numpy as np
 
+    from dsfforza import _accel
+
     remap_arr = batch_remap.get(rkey)
+    max_verts = (0xFFFF - 3) if merge else -1
     if remap_arr is None:
+        fresh = np.full(n_pool, -1, dtype=np.int32)
+        fast = _accel.remap_indices_i32(fresh, flat_i, cur_verts, max_verts)
+        if fast is not None:
+            if fast == -3:
+                return None
+            batch_remap[rkey] = fresh
+            return fast
         new_i, first_pos = _first_seen_unique(flat_i, n_pool)
         if merge and cur_verts + len(new_i) > 0xFFFF - 3:
             return None
-        remap_arr = np.full(n_pool, -1, dtype=np.int32)
-        remap_arr[new_i] = np.arange(cur_verts, cur_verts + len(new_i), dtype=np.int32)
-        batch_remap[rkey] = remap_arr
-        return remap_arr[flat_i], new_i, first_pos
+        fresh[new_i] = np.arange(cur_verts, cur_verts + len(new_i), dtype=np.int32)
+        batch_remap[rkey] = fresh
+        return fresh[flat_i], new_i, first_pos
+    fast = _accel.remap_indices_i32(remap_arr, flat_i, cur_verts, max_verts)
+    if fast is not None:
+        return None if fast == -3 else fast
     missing_pos = np.flatnonzero(remap_arr[flat_i] < 0)
     if len(missing_pos):
         new_i, rel_first = _first_seen_unique(flat_i[missing_pos], n_pool)
@@ -158,6 +175,62 @@ def _remap_uniform_sub(flat_i, n_pool: int, rkey, batch_remap: dict, cur_verts: 
         new_i = np.empty(0, dtype=np.int32)
         first_pos = new_i
     return remap_arr[flat_i], new_i, first_pos
+
+
+def _remap_multi_sub_accel(
+    flat_i,
+    tri_gid,
+    n_pool: int,
+    sub_key,
+    tag_table,
+    s9_table,
+    batch_remap: dict,
+    cur_verts: int,
+    max_verts: int,
+):
+    import numpy as np
+
+    from dsfforza import _accel
+
+    n_s9 = len(s9_table)
+    n_gids = len(tag_table) * n_s9
+    used_gids = np.unique(tri_gid).tolist()
+    gid_remaps_list: list[np.ndarray] = []
+    if len(used_gids) == n_gids:
+        for gid in range(n_gids):
+            ti, si = divmod(gid, n_s9)
+            rkey = (sub_key, tag_table[ti], s9_table[si])
+            arr = batch_remap.get(rkey)
+            if arr is None:
+                arr = np.full(n_pool, -1, dtype=np.int32)
+                batch_remap[rkey] = arr
+            gid_remaps_list.append(arr)
+        q_gid = tri_gid
+    else:
+        gid_remap_lut = np.empty(n_gids, dtype=np.int32)
+        for dense_i, gid in enumerate(used_gids):
+            gid_remap_lut[gid] = dense_i
+            ti, si = divmod(gid, n_s9)
+            rkey = (sub_key, tag_table[ti], s9_table[si])
+            arr = batch_remap.get(rkey)
+            if arr is None:
+                arr = np.full(n_pool, -1, dtype=np.int32)
+                batch_remap[rkey] = arr
+            gid_remaps_list.append(arr)
+        q_gid = gid_remap_lut[tri_gid]
+    fast = _accel.remap_sub_multi(gid_remaps_list, n_pool, flat_i, q_gid, cur_verts, max_verts)
+    if fast == -3:
+        return -3
+    if fast is None:
+        return None
+    out_idx, new_i, first_pos, new_g = fast
+    if not len(new_i):
+        empty = np.empty(0, dtype=np.int32)
+        return out_idx, empty, empty, None, False
+    orig_g = new_g if len(used_gids) == n_gids else np.asarray(used_gids, dtype=np.int32)[new_g]
+    new_s9 = _pack_s9_bytes(s9_table)[orig_g % n_s9]
+    tag_not_none = np.array([t is not None and t != "decal" for t in tag_table], dtype=bool)[orig_g // n_s9]
+    return out_idx, new_i, first_pos, new_s9, tag_not_none
 
 
 def _remap_multi_sub(
@@ -176,11 +249,24 @@ def _remap_multi_sub(
     """Assign/lookup vertex indices for a subsection with multiple (tag, s9) groups."""
     import numpy as np
 
+    from dsfforza import _accel
+
     n_s9 = len(s9_table)
     n_t = len(flat_i) // 3
     t_col = np.zeros(n_t, dtype=np.int32) if tag_ids is None else tag_ids
     s_col = np.zeros(n_t, dtype=np.int32) if s9_ids is None else s9_ids
-    tri_gid = t_col * n_s9 + s_col
+    tri_gid = (t_col * n_s9 + s_col).astype(np.int32, copy=False)
+    n_gids = len(tag_table) * n_s9
+    max_verts = (0xFFFF - 3) if merge else -1
+    if _accel.load() is not None and n_gids <= 64:
+        ares = _remap_multi_sub_accel(
+            flat_i, tri_gid, n_pool, sub_key, tag_table, s9_table, batch_remap, cur_verts, max_verts
+        )
+        if ares == -3:
+            return None
+        if ares is not None:
+            return ares
+
     gid_flat = np.repeat(tri_gid, 3)
     used_gids = np.unique(tri_gid).tolist()
     out_idx = np.empty(len(flat_i), dtype=np.int32)
@@ -219,7 +305,7 @@ def _remap_multi_sub(
             out_idx[sel] = gid_remaps[gid][flat_i[sel]]
     s9_v4 = _pack_s9_bytes(s9_table)
     new_s9 = s9_v4[new_g % n_s9]
-    tag_not_none = np.array([t is not None for t in tag_table], dtype=bool)[new_g // n_s9]
+    tag_not_none = np.array([t is not None and t != "decal" for t in tag_table], dtype=bool)[new_g // n_s9]
     return out_idx, new_i, first_pos, new_s9, tag_not_none
 
 
@@ -465,18 +551,31 @@ def _transform_pool_subset(p_pos, p_nrm, *, wheel: bool, wheel_fit, place):
     return t_pos, t_nrm
 
 
-def _get_sub_pool_views(pool, pool_id: int, sub, tri_pairs, *, wheel: bool, wheel_fit, place, pool_skies, cache: dict):
+def _get_pool_np_views(pool, pool_id: int, *, wheel: bool, wheel_fit, place, pool_skies, cache: dict):
+    """Pure-NumPy transformed vertex arrays cached per `pool_id` (no `.tolist()` or `dict(zip)`)."""
     hit = cache.get(pool_id)
     if hit is not None:
         return hit
+    from dsfforza.formats import carbin as _carbin
+
+    p_pos_arr, p_nrm_arr, p_uv0_arr, p_uv1_arr, p_ao_arr = _carbin.pool_arrays(pool)
+    has_ao = _pool_has_ao(pool) and p_ao_arr is not None
+    sky_pool_arr = pool_skies.get(pool_id) if pool_skies is not None else None
+    t_pos, t_nrm = _transform_pool_subset(p_pos_arr, p_nrm_arr, wheel=wheel, wheel_fit=wheel_fit, place=place)
+    res = (t_pos, t_nrm, p_uv0_arr, p_uv1_arr, p_ao_arr if has_ao else None, sky_pool_arr)
+    cache[pool_id] = res
+    return res
+
+
+def _get_sub_pool_views(pool, pool_id: int, sub, tri_pairs, *, wheel: bool, wheel_fit, place, pool_skies, cache: dict):
+    t_pos, t_nrm, p_uv0_arr, p_uv1_arr, p_ao_arr, sky_pool_arr = _get_pool_np_views(
+        pool, pool_id, wheel=wheel, wheel_fit=wheel_fit, place=place, pool_skies=pool_skies, cache=cache
+    )
     import numpy as np
 
     from dsfforza.formats import carbin as _carbin
 
-    p_pos_arr, p_nrm_arr, p_uv0_arr, p_uv1_arr, p_ao_arr = _carbin.pool_arrays(pool)
-    n_pool = len(p_pos_arr)
-    has_ao = _pool_has_ao(pool) and p_ao_arr is not None
-    sky_pool_arr = pool_skies.get(pool_id) if pool_skies is not None else None
+    n_pool = len(t_pos)
     n_tri = len(tri_pairs) if tri_pairs is not None else len(_carbin.sub_tri_array(sub))
     if n_pool > 512 and n_tri * 3 < n_pool // 4:
         if tri_pairs is not None:
@@ -486,33 +585,125 @@ def _get_sub_pool_views(pool, pool_id: int, sub, tri_pairs, *, wheel: bool, whee
             used_i = np.unique(_carbin.sub_tri_array(sub))
         if not len(used_i):
             return {}, {}, {}, {}, None, None
-        t_pos, t_nrm = _transform_pool_subset(
-            p_pos_arr[used_i], p_nrm_arr[used_i], wheel=wheel, wheel_fit=wheel_fit, place=place
-        )
         u_l = used_i.tolist()
-        t_pos_d = dict(
-            zip(u_l, zip(t_pos[:, 0].tolist(), t_pos[:, 1].tolist(), t_pos[:, 2].tolist(), strict=True), strict=True)
-        )
-        t_nrm_d = dict(
-            zip(u_l, zip(t_nrm[:, 0].tolist(), t_nrm[:, 1].tolist(), t_nrm[:, 2].tolist(), strict=True), strict=True)
-        )
-        u0_s = p_uv0_arr[used_i]
-        u1_s = p_uv1_arr[used_i]
-        p_uv0_d = dict(zip(u_l, zip(u0_s[:, 0].tolist(), u0_s[:, 1].tolist(), strict=True), strict=True))
-        p_uv1_d = dict(zip(u_l, zip(u1_s[:, 0].tolist(), u1_s[:, 1].tolist(), strict=True), strict=True))
-        ao_d = dict(zip(u_l, p_ao_arr[used_i].tolist(), strict=True)) if has_ao else None
+        t_pos_d = dict(zip(u_l, t_pos[used_i].tolist(), strict=True))
+        t_nrm_d = dict(zip(u_l, t_nrm[used_i].tolist(), strict=True))
+        p_uv0_d = dict(zip(u_l, p_uv0_arr[used_i].tolist(), strict=True))
+        p_uv1_d = dict(zip(u_l, p_uv1_arr[used_i].tolist(), strict=True))
+        ao_d = dict(zip(u_l, p_ao_arr[used_i].tolist(), strict=True)) if p_ao_arr is not None else None
         sky_d = dict(zip(u_l, sky_pool_arr[used_i].tolist(), strict=True)) if sky_pool_arr is not None else None
         return t_pos_d, t_nrm_d, p_uv0_d, p_uv1_d, ao_d, sky_d
-    t_pos, t_nrm = _transform_pool_subset(p_pos_arr, p_nrm_arr, wheel=wheel, wheel_fit=wheel_fit, place=place)
-    t_pos_l = list(zip(t_pos[:, 0].tolist(), t_pos[:, 1].tolist(), t_pos[:, 2].tolist(), strict=True))
-    t_nrm_l = list(zip(t_nrm[:, 0].tolist(), t_nrm[:, 1].tolist(), t_nrm[:, 2].tolist(), strict=True))
-    p_uv0_l = list(zip(p_uv0_arr[:, 0].tolist(), p_uv0_arr[:, 1].tolist(), strict=True))
-    p_uv1_l = list(zip(p_uv1_arr[:, 0].tolist(), p_uv1_arr[:, 1].tolist(), strict=True))
-    ao_l = p_ao_arr.tolist() if has_ao else None
-    sky_pool_l = sky_pool_arr.tolist() if sky_pool_arr is not None else None
-    res = (t_pos_l, t_nrm_l, p_uv0_l, p_uv1_l, ao_l, sky_pool_l)
-    cache[pool_id] = res
+    list_key = ("list", pool_id)
+    lhit = cache.get(list_key)
+    if lhit is not None:
+        return lhit
+    res = (
+        t_pos.tolist(),
+        t_nrm.tolist(),
+        p_uv0_arr.tolist(),
+        p_uv1_arr.tolist(),
+        p_ao_arr.tolist() if p_ao_arr is not None else None,
+        sky_pool_arr.tolist() if sky_pool_arr is not None else None,
+    )
+    cache[list_key] = res
     return res
+
+
+def _dict_skies_to_pool_arrays(sky_dict: dict | None, sections, lod: int, wheel_fit) -> dict[int, object]:
+    """Convert `{(pool_id, idx): sky}` dict into `{pool_id: float64[n_pool]}` with AO fallback."""
+    if not sky_dict:
+        return {}
+    import numpy as np
+
+    from dsfforza.formats import carbin as _carbin
+
+    pools: dict[int, object] = {}
+    for s in sections:
+        for sub in s.subsections:
+            if sub.lod == lod:
+                pool = s.vertices_for(sub)
+                pools.setdefault(id(pool), pool)
+    by_pool: dict[int, tuple[list[int], list[float]]] = {}
+    for (pid, idx), val in sky_dict.items():
+        if pid in pools:
+            entry = by_pool.get(pid)
+            if entry is None:
+                by_pool[pid] = ([idx], [val])
+            else:
+                entry[0].append(idx)
+                entry[1].append(val)
+    sx, sr = float(wheel_fit[0]), float(wheel_fit[1])
+    out: dict[int, object] = {}
+    for pid, (idxs, vals) in by_pool.items():
+        pool = pools[pid]
+        n_pool = len(pool)
+        if len(idxs) == n_pool:
+            arr = np.empty(n_pool, dtype=np.float64)
+        else:
+            _, p_nrm, _, _, p_ao = _carbin.pool_arrays(pool)
+            nx = -p_nrm[:, 0] / sx
+            ny = p_nrm[:, 1] / sr
+            nz = -p_nrm[:, 2] / sr
+            ao = (
+                np.minimum(1.0, p_ao.astype(np.float64) / FORZA_AO_FULL)
+                if (_pool_has_ao(pool) and p_ao is not None)
+                else DEFAULT_AO
+            )
+            ln = np.sqrt(nx * nx + ny * ny + nz * nz)
+            arr = ao * (SKY_FLOOR + SKY_RANGE * ((1.0 + ny / np.where(ln == 0.0, 1.0, ln)) / 2.0))
+        arr[np.asarray(idxs, dtype=np.intp)] = np.asarray(vals, dtype=np.float64)
+        out[pid] = arr
+    return out
+
+
+def _resolve_uv_encode_mode(
+    uv0_out,
+    tag_not_none,
+    *,
+    wheel: bool,
+    disc: bool,
+    do_tyre: bool,
+    role: str | None,
+    all_tag_none: bool,
+    shown,
+    is_plate: bool,
+    is_paint: bool,
+    is_trim: bool,
+    is_chrome: bool,
+    paint_uv_val,
+    grey_uv,
+    tyre_uv_corners,
+):
+    """Return `(uv0_mode, const_uv, uv0_corners, uv1_from_uv0_mode, uv1_from_uv0_mask)` for C++ encoder."""
+    import numpy as np
+
+    if wheel and all_tag_none:
+        if disc:
+            return 4, (0.0, 0.0), None, 0, None
+        if do_tyre:
+            return 2, (0.0, 0.0), tyre_uv_corners, 0, None
+        return 1, WHEEL_UV[role], None, 0, None
+    if shown is not None:
+        return 1, shown, None, 0, None
+    if is_plate:
+        return 3, (0.0, 0.0), None, 0, None
+    if is_paint:
+        return 1, paint_uv_val, None, 0, None
+    if is_trim:
+        return 1, TRIM_UV, None, 0, None
+    if is_chrome:
+        return 1, grey_uv, None, 0, None
+    if isinstance(tag_not_none, bool):
+        uv1_mode, uv1_mask = (1 if tag_not_none else 0), None
+    elif tag_not_none.any():
+        uv1_mode, uv1_mask = 2, tag_not_none.astype(np.uint8, copy=False)
+    else:
+        uv1_mode, uv1_mask = 0, None
+    if isinstance(uv0_out, tuple):
+        return 1, uv0_out, None, uv1_mode, uv1_mask
+    if uv0_out is not None:
+        return 2, (0.0, 0.0), uv0_out, uv1_mode, uv1_mask
+    return 0, (0.0, 0.0), None, uv1_mode, uv1_mask
 
 
 def _store_angles(raw, angles):
@@ -523,6 +714,260 @@ def _store_angles(raw, angles):
     data = bytearray(raw)
     np.ndarray(len(data) // 32, "<f2", data, 30, strides=(32,))[:] = np.concatenate(angles)
     return data
+
+
+def _compute_tyre_uvs_fast(p_pos, tris_idx, wheel_fit, tyre_map):
+    import numpy as np
+
+    from dsfforza import _accel
+
+    sx, sr = float(wheel_fit[0]), float(wheel_fit[1])
+    cx, cy, cz = wheel_fit[2:5] if len(wheel_fit) >= 5 else (0.0, 0.0, 0.0)
+    raw_t = p_pos[tris_idx]
+    w_tris = np.empty_like(raw_t)
+    w_tris[:, :, 0] = -(raw_t[:, :, 0] - cx) * sx
+    w_tris[:, :, 1] = (raw_t[:, :, 1] - cy) * sr
+    w_tris[:, :, 2] = -(raw_t[:, :, 2] - cz) * sr
+    return _accel.tyre_uvs(
+        w_tris,
+        tyre_map.r_in,
+        tyre_map.r_out,
+        tyre_map.x_min,
+        tyre_map.x_max,
+        tyre_map.tread_edges,
+        tyre_map.side_edges,
+        TYRE_TREAD_UV,
+        TYRE_RING_UV,
+    )
+
+
+def _remap_sub_dispatch(
+    flat_i,
+    n_pool: int,
+    sub_key,
+    tag_ids,
+    tag_table,
+    s9_ids,
+    s9_table,
+    tyre_qkeys,
+    batch_remap: dict,
+    cur_verts: int,
+    max_verts: int,
+    *,
+    single_use: bool,
+    use_fused_c: bool,
+    merge: bool,
+):
+    import numpy as np
+
+    from dsfforza import _accel
+
+    if single_use:
+        if tag_ids is None and s9_ids is None:
+            lres = _accel.remap_sub_local(flat_i, n_pool, cur_verts, max_verts, corner_key=tyre_qkeys)
+            if lres == -3 or lres is None:
+                return None
+            out_idx, new_i, first_pos, _ = lres
+            new_s9_idx = None
+            tag_not_none: object = tag_table[0] is not None and tag_table[0] != "decal"
+        else:
+            n_s9 = len(s9_table)
+            n_t = len(flat_i) // 3
+            t_col = np.zeros(n_t, dtype=np.int32) if tag_ids is None else tag_ids
+            s_col = np.zeros(n_t, dtype=np.int32) if s9_ids is None else s9_ids
+            tri_gid = (t_col * n_s9 + s_col).astype(np.int32, copy=False)
+            lres = _accel.remap_sub_local(flat_i, n_pool, cur_verts, max_verts, tri_gid=tri_gid, corner_key=tyre_qkeys)
+            if lres == -3 or lres is None:
+                return None
+            out_idx, new_i, first_pos, new_g = lres
+            new_s9_idx = (new_g % n_s9).astype(np.int32, copy=False)
+            tag_not_none = np.array([t is not None and t != "decal" for t in tag_table], dtype=bool)[new_g // n_s9]
+        return out_idx, new_i, first_pos, None, new_s9_idx, tag_not_none
+    if tag_ids is None and s9_ids is None:
+        res = _remap_uniform_sub(
+            flat_i, n_pool, (sub_key, tag_table[0], s9_table[0]), batch_remap, cur_verts, merge=merge
+        )
+        if res is None:
+            return None
+        out_idx, new_i, first_pos = res
+        new_s9 = None if use_fused_c else np.full(len(new_i), np.frombuffer(s9_table[0], dtype="V4")[0], dtype="V4")
+        return out_idx, new_i, first_pos, new_s9, None, (tag_table[0] is not None and tag_table[0] != "decal")
+    res = _remap_multi_sub(
+        flat_i, n_pool, sub_key, tag_ids, tag_table, s9_ids, s9_table, batch_remap, cur_verts, merge=merge
+    )
+    if res is None:
+        return None
+    out_idx, new_i, first_pos, new_s9, tag_not_none = res
+    new_s9_idx = None
+    if use_fused_c and len(new_i) and len(s9_table) > 1:
+        s9_u32 = new_s9.view(np.uint32)
+        tbl_u32 = _pack_s9_bytes(s9_table).view(np.uint32)
+        new_s9_idx = np.zeros(len(new_i), dtype=np.int32)
+        for si_k in range(1, len(s9_table)):
+            new_s9_idx[s9_u32 == tbl_u32[si_k]] = si_k
+    return out_idx, new_i, first_pos, new_s9, new_s9_idx, tag_not_none
+
+
+def _encode_sub_fused(
+    stride: int,
+    pool,
+    p_arrays: tuple,
+    new_i,
+    first_pos,
+    uv0_out,
+    tag_not_none,
+    s9_table: list[bytes],
+    new_s9_idx,
+    sub,
+    place: Placement,
+    routes,
+    route,
+    *,
+    wheel: bool,
+    disc: bool,
+    do_tyre: bool,
+    role: str | None,
+    all_tag_none: bool,
+    shown,
+    is_paint: bool,
+    is_trim: bool,
+    is_chrome: bool,
+    paint_uv_val,
+    grey_uv,
+    tyre_uv_corners,
+    wheel_fit: tuple,
+    pool_skies: dict | None,
+    disc_pool_skies: dict | None,
+) -> bytes | None:
+    from dsfforza import _accel
+
+    p_pos, p_nrm, p_uv0, p_uv1, p_ao = p_arrays
+    ao_arg = p_ao if (_pool_has_ao(pool) and p_ao is not None) else None
+    sky_src = disc_pool_skies if disc else pool_skies
+    baked_arg = sky_src.get(id(pool)) if sky_src is not None else None
+    uv0_mode, const_uv, uvc_arg, uv1_mode, uv1_mask = _resolve_uv_encode_mode(
+        uv0_out,
+        tag_not_none if (wheel or not route) else False,
+        wheel=wheel,
+        disc=disc,
+        do_tyre=do_tyre,
+        role=role,
+        all_tag_none=all_tag_none,
+        shown=shown,
+        is_plate=sub.material == PLATE_TECHNIQUE,
+        is_paint=is_paint,
+        is_trim=is_trim,
+        is_chrome=is_chrome,
+        paint_uv_val=paint_uv_val,
+        grey_uv=grey_uv,
+        tyre_uv_corners=tyre_uv_corners,
+    )
+    ang_arg = None
+    if stride == 32 and id(sub) in routes:
+        from dsfforza.convert import trims
+
+        if sub.material.lower() in trims.CARBON:
+            ang_arg = trims.angles(pool, new_i)
+    return _accel.encode_sub_vertices(
+        stride,
+        p_pos,
+        p_nrm,
+        p_uv0,
+        p_uv1,
+        ao_arg,
+        baked_arg,
+        new_i,
+        first_pos,
+        wheel_mode=wheel,
+        dy=place.dy,
+        dz=place.dz,
+        wheel_fit=wheel_fit,
+        uv0_mode=uv0_mode,
+        uv_xform=sub.uv_transform[:4],
+        const_uv=const_uv,
+        uv0_corners=uvc_arg,
+        uv1_from_uv0_mode=uv1_mode,
+        uv1_from_uv0_mask=uv1_mask,
+        s9_table_bytes=b"".join(s9_table),
+        s9_idx=new_s9_idx,
+        angles=ang_arg,
+        position_scale=POSITION_SCALE,
+        default_ao=DEFAULT_AO,
+        forza_ao_full=FORZA_AO_FULL,
+        sky_floor=SKY_FLOOR,
+        sky_range=SKY_RANGE,
+    )
+
+
+def _prepare_fast_items(
+    items: list,
+    sub_tris: dict[int, list] | None,
+    routes,
+    *,
+    wheel: bool,
+    is_chrome: bool,
+    exposed: bool,
+) -> tuple[list[tuple], dict[tuple, int]]:
+    sub_key_counts: dict[tuple, int] = {}
+    item_meta: list[tuple] = []
+    for item in items:
+        section, sub = item[0], item[1]
+        tris_idx, k_arr = _sub_tris_and_keys(sub, sub_tris, item[2] if len(item) > 2 else None)
+        if tris_idx is None:
+            continue
+        pool = section.vertices_for(sub)
+        x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
+        role = wheel_role(sub.material) if wheel else None
+        grey_uv = chrome_uv(sub.material) if is_chrome else None
+        shown = getattr(sub, "exposed_uv", None) if (exposed and not wheel) else None
+        route = routes.get(id(sub))
+        sub_key = (id(pool), x_off, x_scale, y_off, y_scale, role, shown, grey_uv, route.origin if route else None)
+        sub_key_counts[sub_key] = sub_key_counts.get(sub_key, 0) + 1
+        item_meta.append((section, sub, tris_idx, k_arr, pool, role, grey_uv, shown, route, sub_key))
+    return item_meta, sub_key_counts
+
+
+def _resolve_sub_uv_and_tyre(
+    section,
+    sub,
+    tris_idx,
+    k_arr,
+    p_arrays: tuple,
+    role: str | None,
+    sub_uv_batch_fn,
+    wheel_fit: tuple,
+    tyre_map,
+    *,
+    textured: bool,
+    wheel: bool,
+    single_use: bool,
+):
+    if textured and not (wheel and is_rotor(sub)):
+        if sub_uv_batch_fn is None:
+            return None
+        uv_res = sub_uv_batch_fn(section, sub, k_arr, p_arrays[2][tris_idx])
+        if uv_res is None:
+            return None
+        keep_mask, uv0_out, tag_ids, tag_table = uv_res
+        if keep_mask is not None:
+            if not keep_mask.any():
+                return "empty"
+            tris_idx, k_arr = tris_idx[keep_mask], k_arr[keep_mask]
+    else:
+        uv0_out, tag_ids, tag_table = None, None, (None,)
+    all_tag_none = len(tag_table) == 1 and tag_table[0] is None
+    if wheel and not all_tag_none and (None in tag_table):
+        return None
+    do_tyre = wheel and tyre_map is not None and role == "tyre"
+    tyre_uv_corners = tyre_qkeys = None
+    if do_tyre and all_tag_none:
+        if not single_use:
+            return None
+        tuv = _compute_tyre_uvs_fast(p_arrays[0], tris_idx, wheel_fit, tyre_map)
+        if tuv is None:
+            return None
+        tyre_uv_corners, tyre_qkeys = tuv
+    return tris_idx, k_arr, uv0_out, tag_ids, tag_table, all_tag_none, do_tyre, tyre_uv_corners, tyre_qkeys
 
 
 def _try_add_material_fast(
@@ -545,93 +990,151 @@ def _try_add_material_fast(
     is_chrome: bool,
     paint_uv_val: tuple[float, float],
     pool_skies: dict | None = None,
+    wheel: bool = False,
+    wheel_fit: tuple = (1.0, 1.0),
+    tyre_map=None,
+    disc_pool_skies: dict | None = None,
 ) -> list[NewSub] | None:
-    """Vectorized fast path for add_geometry on non-wheel, non-glass, non-keep batches.
+    """Vectorized / fused-C++ fast path for add_geometry on non-glass, non-keep batches.
     Returns list[NewSub] on success, or None to fall back to the per-triangle loop."""
     import numpy as np
 
+    from dsfforza import _accel
     from dsfforza.formats.carbin import pool_arrays
 
-    chunks: list[list[np.ndarray]] = [[] for _ in range(7)]  # pos, uv0, uv1, nrm, s9, sky, tris
+    use_fused_c = _accel.load() is not None and stride in (32, 28, 20)
+    if wheel and not use_fused_c:
+        return None
+    item_meta, sub_key_counts = _prepare_fast_items(
+        items, sub_tris, routes, wheel=wheel, is_chrome=is_chrome, exposed=exposed
+    )
+    chunks: list[list[np.ndarray]] = [[] for _ in range(7)]
+    raw_chunks: list[bytes] = []
+    idx_chunks: list[np.ndarray] = []
     batch_remap: dict[tuple, np.ndarray] = {}
     cur_verts = 0
     tangent_angles = []
+    max_verts = (0xFFFF - 3) if merge else -1
 
-    for item in items:
-        section, sub = item[0], item[1]
-        only_ks = item[2] if len(item) > 2 else None
-        tris_idx, k_arr = _sub_tris_and_keys(sub, sub_tris, only_ks)
-        if tris_idx is None:
-            continue
-        pool = section.vertices_for(sub)
+    for section, sub, tris_idx, k_arr, pool, role, grey_uv, shown, route, sub_key in item_meta:
         p_arrays = pool_arrays(pool)
-        x_off, x_scale, y_off, y_scale = sub.uv_transform[:4]
-        grey_uv = chrome_uv(sub.material) if is_chrome else None
-        base_s9 = skin.get(section.name, RIGID)
-        shown = getattr(sub, "exposed_uv", None) if exposed else None
-        # Repeated maps may have different whole-tile origins per subsection.
-        route = routes.get(id(sub))
-        sub_key = (id(pool), x_off, x_scale, y_off, y_scale, None, shown, grey_uv, route.origin if route else None)
-
-        if textured:
-            if sub_uv_batch_fn is None:
-                return None
-            uv_res = sub_uv_batch_fn(section, sub, k_arr, p_arrays[2][tris_idx])
-            if uv_res is None:
-                return None
-            keep_mask, uv0_out, tag_ids, tag_table = uv_res
-            if keep_mask is not None:
-                if not keep_mask.any():
-                    continue
-                tris_idx, k_arr = tris_idx[keep_mask], k_arr[keep_mask]
+        disc = wheel and is_blur_disc(sub)
+        base_s9 = (
+            (WHEEL_BLUR_ALWAYS if getattr(sub, "always", False) else WHEEL_BLUR_FADE_IN)
+            if disc
+            else skin.get(section.name, RIGID)
+        )
+        single_use = sub_key_counts[sub_key] == 1 and use_fused_c
+        ut = _resolve_sub_uv_and_tyre(
+            section,
+            sub,
+            tris_idx,
+            k_arr,
+            p_arrays,
+            role,
+            sub_uv_batch_fn,
+            wheel_fit,
+            tyre_map,
+            textured=textured,
+            wheel=wheel,
+            single_use=single_use,
+        )
+        if ut is None:
+            return None
+        if ut == "empty":
+            continue
+        tris_idx, k_arr, uv0_out, tag_ids, tag_table, all_tag_none, do_tyre, tyre_uv_corners, tyre_qkeys = ut
+        s9_ids, s9_table = (None, [base_s9]) if wheel else _resolve_sub_s9(sub, k_arr, base_s9, lamps)
+        rres = _remap_sub_dispatch(
+            tris_idx.reshape(-1),
+            len(pool),
+            sub_key,
+            tag_ids,
+            tag_table,
+            s9_ids,
+            s9_table,
+            tyre_qkeys,
+            batch_remap,
+            cur_verts,
+            max_verts,
+            single_use=single_use,
+            use_fused_c=use_fused_c,
+            merge=merge,
+        )
+        if rres is None:
+            return None
+        out_idx, new_i, first_pos, new_s9, new_s9_idx, tag_not_none = rres
+        if use_fused_c:
+            idx_chunks.append(out_idx)
+            if len(new_i):
+                cur_verts += len(new_i)
+                enc = _encode_sub_fused(
+                    stride,
+                    pool,
+                    p_arrays,
+                    new_i,
+                    first_pos,
+                    uv0_out,
+                    tag_not_none,
+                    s9_table,
+                    new_s9_idx,
+                    sub,
+                    place,
+                    routes,
+                    route,
+                    wheel=wheel,
+                    disc=disc,
+                    do_tyre=do_tyre,
+                    role=role,
+                    all_tag_none=all_tag_none,
+                    shown=shown,
+                    is_paint=is_paint,
+                    is_trim=is_trim,
+                    is_chrome=is_chrome,
+                    paint_uv_val=paint_uv_val,
+                    grey_uv=grey_uv,
+                    tyre_uv_corners=tyre_uv_corners,
+                    wheel_fit=wheel_fit,
+                    pool_skies=pool_skies,
+                    disc_pool_skies=disc_pool_skies,
+                )
+                if enc is None:
+                    return None
+                raw_chunks.append(enc)
         else:
-            uv0_out, tag_ids, tag_table = None, None, (None,)
-
-        s9_ids, s9_table = _resolve_sub_s9(sub, k_arr, base_s9, lamps)
-        flat_i = tris_idx.reshape(-1)
-        if tag_ids is None and s9_ids is None:
-            res = _remap_uniform_sub(
-                flat_i, len(pool), (sub_key, tag_table[0], s9_table[0]), batch_remap, cur_verts, merge=merge
-            )
-            if res is None:
-                return None
-            out_idx, new_i, first_pos = res
-            new_s9 = np.full(len(new_i), np.frombuffer(s9_table[0], dtype="V4")[0], dtype="V4")
-            tag_not_none: object = tag_table[0] is not None
-        else:
-            res = _remap_multi_sub(
-                flat_i, len(pool), sub_key, tag_ids, tag_table, s9_ids, s9_table, batch_remap, cur_verts, merge=merge
-            )
-            if res is None:
-                return None
-            out_idx, new_i, first_pos, new_s9, tag_not_none = res
-        chunks[6].append(out_idx)
-        if len(new_i):
-            cur_verts += len(new_i)
-            _append_angles(tangent_angles, sub, pool, new_i, routes)
-            _append_sub_attrs(
-                chunks,
-                pool,
-                p_arrays,
-                new_i,
-                first_pos,
-                uv0_out,
-                new_s9,
-                False if route else tag_not_none,
-                sub,
-                place.dy,
-                place.dz,
-                shown=shown,
-                is_paint=is_paint,
-                is_trim=is_trim,
-                is_chrome=is_chrome,
-                paint_uv_val=paint_uv_val,
-                grey_uv=grey_uv,
-                pool_skies=pool_skies,
-            )
+            chunks[6].append(out_idx)
+            if len(new_i):
+                cur_verts += len(new_i)
+                _append_angles(tangent_angles, sub, pool, new_i, routes)
+                _append_sub_attrs(
+                    chunks,
+                    pool,
+                    p_arrays,
+                    new_i,
+                    first_pos,
+                    uv0_out,
+                    new_s9,
+                    False if route else tag_not_none,
+                    sub,
+                    place.dy,
+                    place.dz,
+                    shown=shown,
+                    is_paint=is_paint,
+                    is_trim=is_trim,
+                    is_chrome=is_chrome,
+                    paint_uv_val=paint_uv_val,
+                    grey_uv=grey_uv,
+                    pool_skies=pool_skies,
+                )
 
     if cur_verts > 0xFFFF:
         raise ValueError(f"{items[0][0].name}: {cur_verts} vertices in one submodel")
+    if use_fused_c:
+        if not idx_chunks:
+            return []
+        raw = raw_chunks[0] if len(raw_chunks) == 1 else b"".join(raw_chunks)
+        flat_all = idx_chunks[0] if len(idx_chunks) == 1 else np.concatenate(idx_chunks, axis=0)
+        return [builder.add_flat(material, raw, flat_all.tolist())]
     if not chunks[6]:
         return []
     merged = [c[0] if len(c) == 1 else np.concatenate(c, axis=0) for c in chunks]
@@ -839,7 +1342,9 @@ def add_geometry(
     paint_uv_val = textures.paint_uv if textured else PAINT_UV
     sub_uv_getter = getattr(textures, "sub_uv_fn", None) if textured else None
     sub_uv_batch_fn = getattr(textures, "sub_uv_batch", None) if textured else None
-    pool_view_cache: dict[int, tuple] = {}
+    wheel_pool_skies = _dict_skies_to_pool_arrays(skies, sections, lod, wheel_fit) if wheel else None
+    disc_pool_skies = _dict_skies_to_pool_arrays(disc_skies, sections, lod, wheel_fit) if wheel else None
+    pool_view_cache: dict = {}
     for groups in batches:
         for material, items in groups.items():
             stride = builder.layout[material][0]
@@ -847,7 +1352,7 @@ def add_geometry(
             is_paint = material in paint_mats
             is_trim = material in trim_mats
             is_chrome = material in chrome_mats
-            if not wheel and not is_glass and keep is None:
+            if not is_glass and keep is None:
                 fast_added = _try_add_material_fast(
                     builder,
                     material,
@@ -866,7 +1371,11 @@ def add_geometry(
                     is_trim=is_trim,
                     is_chrome=is_chrome,
                     paint_uv_val=paint_uv_val,
-                    pool_skies=pool_skies,
+                    pool_skies=wheel_pool_skies if wheel else pool_skies,
+                    wheel=wheel,
+                    wheel_fit=wheel_fit,
+                    tyre_map=tyre_map,
+                    disc_pool_skies=disc_pool_skies,
                 )
                 if fast_added is not None:
                     added.extend(fast_added)

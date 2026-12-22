@@ -1467,6 +1467,36 @@ class Texturing:
         self._pack()
         return True
 
+    def _gloss_texels(self, section, sub, m, image):
+        from dsfforza.convert import trim_art
+        from dsfforza.formats import carbin
+
+        t_arr = carbin.sub_tri_array(sub)
+        if not len(t_arr):
+            return None
+        sub_drop = self._sub_dropped(id(sub))
+        if sub_drop:
+            keep = np.ones(len(t_arr), dtype=bool)
+            for k in sub_drop:
+                if 0 <= k < len(t_arr):
+                    keep[k] = False
+            t_arr = t_arr[keep]
+            if not len(t_arr):
+                return None
+        h, w = image.shape[:2]
+        uv0 = carbin.pool_arrays(section.vertices_for(sub))[2]
+        x_off, x_scale, y_off, y_scale = m.uv_transform
+        raw = uv0[t_arr]
+        pts = np.empty((len(t_arr), 3, 2), dtype=np.float64)
+        pts[:, :, 0] = (raw[:, :, 0] * x_scale + x_off) * w
+        pts[:, :, 1] = (raw[:, :, 1] * y_scale + y_off) * h
+        ys, xs, _ = trim_art.triangles_cells(image.shape, pts)
+        texels = image[ys, xs]
+        if m.family != fm.WHEEL:  # paint-through filler is drawn as the plain texel
+            opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
+            texels = opaque if len(opaque) else texels
+        return texels
+
     def _plan_gloss(self, work) -> None:
         """Pick a gloss material (GlossMaterial) for every subsection drawn with the
         Chassis material from nodamage (trims, badges) or the wheel texture (rims) whose
@@ -1479,7 +1509,6 @@ class Texturing:
             return
         if self.classifier is not None and self.gloss_filter is None:
             return
-        from dsfforza.convert import trim_art
 
         try:
             settings = fm.shader_settings(self.car_dir)
@@ -1508,17 +1537,9 @@ class Texturing:
                     if m.family not in images:
                         w, h, rgba = self.atlases.get(m.family)
                         images[m.family] = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
-                    image = images[m.family]
-                    h, w = image.shape[:2]
-                    pool = section.vertices_for(sub)
-                    kept = [tri for k, tri in enumerate(sub.triangles()) if (id(sub), k) not in self.dropped]
-                    if not kept:
+                    texels = self._gloss_texels(section, sub, m, images[m.family])
+                    if texels is None:
                         continue
-                    ys, xs, _ = trim_art.triangles_cells(image.shape, trim_art.texel_points(m, pool, kept, w, h))
-                    texels = image[ys, xs]
-                    if m.family != fm.WHEEL:  # paint-through filler is drawn as the plain texel
-                        opaque = texels[texels[:, 3] >= trim_art.ALPHA_OPAQUE]
-                        texels = opaque if len(opaque) else texels
                     green = float(texels[:, 1].mean())
                     base = fm.base_family(m.family)
                     if self.lift.get(base) or self.tone.get(base):  # the cockpit's lifted trims
@@ -1883,7 +1904,7 @@ class Texturing:
         hit = self.__dict__.get("_wheel_linear_cache")
         if hit is None or hit[0] != key:
             px = np.frombuffer(bytes(texels), dtype=np.uint8).reshape(th, tw, 4)
-            hit = (key, _srgb_decode(px[..., :3] / 255.0))
+            hit = (key, _srgb_decode_u8_lut()[px[..., :3]])
             self.__dict__["_wheel_linear_cache"] = hit
         return hit[1]
 
@@ -1950,21 +1971,29 @@ class Texturing:
                 tri_counts[k] = tri_counts.get(k, 0) + len(t_arr)
         if all(k == 1.0 for k in tri_chunks):
             return scales
+        px = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
+        u8 = np.arange(256, dtype=np.float64)
+        if len(tri_chunks) == 1:
+            k = next(iter(tri_chunks))
+            lut = np.clip(np.rint(u8 * k), 0, 255).astype(np.uint8)
+            px[:, :, :3] = lut[px[:, :, :3]]
+            return scales
+        from dsfforza import _accel
         from dsfforza.convert import _geom
 
-        label = np.full((h, w), -1, dtype=np.int64)
+        label = np.full((h, w), -1, dtype=np.int16)
         order = sorted(tri_chunks, key=lambda k: -tri_counts[k])  # the fewer triangles drawn last, on top
         for n, k in enumerate(order):
             if not tri_chunks[k]:
                 continue
             ys, xs, _ = _geom.triangles_cells((h, w), np.concatenate(tri_chunks[k], axis=0))
             label[ys, xs] = n
-        covered = label[label >= 0]
-        base = int(np.bincount(covered).argmax()) if len(covered) else 0
-        label[label < 0] = base
-        factor = np.array(order, dtype=np.float64)[label]
-        px = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
-        px[:, :, :3] = np.clip(np.rint(px[:, :, :3] * factor[:, :, None]), 0, 255).astype(np.uint8)
+        luts = np.clip(np.rint(np.array(order, dtype=np.float64)[:, None] * u8[None, :]), 0, 255).astype(np.uint8)
+        if not _accel.wheel_paint_scale_apply(px, label, luts):
+            covered = label[label >= 0]
+            base = int(np.bincount(covered).argmax()) if len(covered) else 0
+            label[label < 0] = base
+            px[:, :, :3] = luts[label[:, :, None], px[:, :, :3]]
         return scales
 
     @staticmethod
@@ -3493,8 +3522,8 @@ class Texturing:
             return self._render_texels()
         import hashlib
 
-        out = np.empty((height, width, 4), dtype=np.uint8)
-        out[:, :] = self.plain
+        buf = bytearray(bytes(self.plain) * (width * height))
+        out = np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 4)
         # The converted blocks of the last render, by region, kept while the region and its
         # source texels are the same. Skip hashing & copying on the first render (most atlases
         # are rendered once); populate the cache only if render() is called again.
@@ -3522,18 +3551,87 @@ class Texturing:
                     else:
                         block, cut_mask = self._render_block(family, r, s, texels_in)
                         self._render_kept[key] = (block.copy(), cut_mask)
-                else:
+                    if cut:
+                        block[cut_mask] = self.cutout_colour
+                    out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
+                elif not self._render_block_direct(family, r, s, texels_in, out, cut=cut):
                     block, cut_mask = self._render_block(family, r, s, texels_in)
-                if cut:
-                    block[cut_mask] = self.cutout_colour
-                out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
+                    if cut:
+                        block[cut_mask] = self.cutout_colour
+                    out[r.dst[1] : r.dst[1] + r.size[1], r.dst[0] : r.dst[0] + r.size[0]] = block
         for key, (x0, y0) in self.solids.items():
             out[y0 : y0 + SOLID_CELL, x0 : x0 + SOLID_CELL] = self.solid_colours[key]
-        return bytearray(out.tobytes())
+        del out
+        return buf
+
+    def _render_block_params(self, family: str):
+        if family == fm.WHEEL_BLUR:
+            return 0, False, 0.0, None, None
+        if family in (fm.LIGHTS_RAW, fm.LIGHTS):
+            from dsfforza.convert import lamp_shaders
+
+            return 1, False, 0.0, None, lamp_shaders.PWL_TO_SRGB_LUT
+        base_fam = fm.base_family(family)
+        return (
+            2,
+            base_fam == fm.NODAMAGE,
+            float(self.lift.get(base_fam) or 0.0),
+            self.tone.get(base_fam),
+            None,
+        )
+
+    def _render_block_direct(
+        self, family: str, r: Region, s: float, texels_in: np.ndarray, out: np.ndarray, *, cut: bool
+    ) -> bool:
+        from dsfforza import _accel
+
+        mode, is_nodamage, lift_floor, tone, pwl_lut = self._render_block_params(family)
+        fast = _accel.atlas_render_block(
+            texels_in,
+            r.src[0],
+            r.src[1],
+            r.size[0],
+            r.size[1],
+            PAD,
+            s,
+            mode,
+            is_nodamage=is_nodamage,
+            lift_floor=lift_floor,
+            tone=tone,
+            plain_rgba=self.plain,
+            pwl_lut=pwl_lut,
+            cutout_rgba=self.cutout_colour if cut else None,
+            dst_out=out,
+            dst_x=r.dst[0],
+            dst_y=r.dst[1],
+            need_cut_mask=False,
+        )
+        return fast is not None
 
     def _render_block(self, family: str, r: Region, s: float, texels_in: np.ndarray):
         """One region's texels for render(), converted (_convert_texel) before the cutout
         colour: (block, the boxes whose mean alpha is under 128)."""
+        from dsfforza import _accel
+
+        mode, is_nodamage, lift_floor, tone, pwl_lut = self._render_block_params(family)
+        fast = _accel.atlas_render_block(
+            texels_in,
+            r.src[0],
+            r.src[1],
+            r.size[0],
+            r.size[1],
+            PAD,
+            s,
+            mode,
+            is_nodamage=is_nodamage,
+            lift_floor=lift_floor,
+            tone=tone,
+            plain_rgba=self.plain,
+            pwl_lut=pwl_lut,
+            need_cut_mask=True,
+        )
+        if fast is not None:
+            return fast
         sh, sw = texels_in.shape[:2]
         inv_s = 1.0 / s
         fy0 = r.src[1] + (np.arange(r.size[1], dtype=np.float64) - PAD) / s
@@ -3607,6 +3705,9 @@ class Texturing:
         return out
 
     def dds(self, template: bytes | None = None) -> bytes:
+        if not getattr(self, "_dds_seen", False):
+            self._dds_seen = True
+            return dds_file(self.render(), *self.size, self.mips, template, self.fourcc)
         if getattr(self, "_dds_reuse", None) is None:
             self._dds_reuse = {}  # dds_file's blocks of the last encoding
         return dds_file(self.render(), *self.size, self.mips, template, self.fourcc, reuse=self._dds_reuse)
@@ -3644,20 +3745,35 @@ def parse_marp(data: bytes) -> Param:
 current = leaf_bytes
 
 
+@functools.lru_cache(maxsize=1)
+def _srgb_decode_u8_lut() -> np.ndarray:
+    return _srgb_decode(np.arange(256, dtype=np.float64) / 255.0)
+
+
+_MARP_NAME_CACHE: dict[bytes, str] = {}
+
+
 def material_info(stream, maco: Entry) -> dict:
     """{uid, path, textures (set of UIDs in type-9 params), params (names)}."""
     uid = current(stream, child(maco, "MAHE"))[:8]
     path = current(stream, child(maco, "MATX")).split(b"\0", 1)[0].decode("latin-1")
     textures, names = set(), set()
+    name_cache = _MARP_NAME_CACHE
     for marc in maco.children:
         if marc.tag != "MARC":
             continue
         for p in marc.children:
-            if p.tag == "MARP":
-                param = parse_marp(current(stream, p))
-                names.add(param.name)
-                if param.type == 9 and param.name == "g_texDiffuseMap":
-                    textures.add(param.value[:8])
+            if p.tag != "MARP":
+                continue
+            data = current(stream, p)
+            raw_name = data[:32]
+            name = name_cache.get(raw_name)
+            if name is None:
+                name = raw_name.split(b"\0", 1)[0].decode("latin-1")
+                name_cache[raw_name] = name
+            names.add(name)
+            if name == "g_texDiffuseMap" and struct.unpack_from("<I", data, 48)[0] == 9:
+                textures.add(data[32:40])
     return {"uid": uid, "path": path, "textures": textures, "params": names}
 
 

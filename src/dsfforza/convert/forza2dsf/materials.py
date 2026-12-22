@@ -426,7 +426,13 @@ def stock_part_tokens(
 
 def _glob_ci(name: str, pattern: str) -> bool:
     """Case-insensitive `*`/`?` glob match (FM4 0x82937338 with case_sensitive=0)."""
-    return fnmatch.fnmatchcase(name.lower(), pattern.lower())
+    nl = name.lower()
+    pl = pattern.lower()
+    if "*" not in pl and "?" not in pl and "[" not in pl:
+        return nl == pl
+    if pl.endswith("*") and "*" not in pl[:-1] and "?" not in pl and "[" not in pl:
+        return nl.startswith(pl[:-1])
+    return fnmatch.fnmatchcase(nl, pl)
 
 
 def _is_placeholder_stub(section: carbin.Section) -> bool:
@@ -480,6 +486,38 @@ def _apply_exhaust_rule(sections: list[carbin.Section], vis: list[bool]) -> None
                 vis[i] = True
 
 
+def _make_part_enabler(low_names: list[str], vis: list[bool]):
+    by_low: dict[str, list[int]] = defaultdict(list)
+    for i, ln in enumerate(low_names):
+        by_low[ln].append(i)
+
+    def enable(pattern: str) -> bool:
+        pl = pattern.lower()
+        if "*" not in pl and "?" not in pl and "[" not in pl:
+            idxs = by_low.get(pl)
+            if not idxs:
+                return False
+            for i in idxs:
+                vis[i] = True
+            return True
+        if pl.endswith("*") and "*" not in pl[:-1] and "?" not in pl and "[" not in pl:
+            pref = pl[:-1]
+            hit = False
+            for i, ln in enumerate(low_names):
+                if ln.startswith(pref):
+                    vis[i] = True
+                    hit = True
+            return hit
+        hit = False
+        for i, ln in enumerate(low_names):
+            if fnmatch.fnmatchcase(ln, pl):
+                vis[i] = True
+                hit = True
+        return hit
+
+    return enable
+
+
 def _select_active_parts(
     sections: list[carbin.Section],
     stock_includes: Sequence[str],
@@ -487,15 +525,9 @@ def _select_active_parts(
 ) -> list[carbin.Section]:
     """Port of Forza's SetActiveParts (FM4 0x82906630, FH1 0x82daf2c8)."""
     names = [s.name for s in sections]
+    low_names = [n.lower() for n in names]
     vis = [False] * len(sections)
-
-    def enable(pattern: str) -> bool:
-        hit = False
-        for i, n in enumerate(names):
-            if _glob_ci(n, pattern):
-                vis[i] = True
-                hit = True
-        return hit
+    enable = _make_part_enabler(low_names, vis)
 
     # 1. Fixed 72 base parts + CarPartAttributes.xml non-upgrade <DefaultParts> + stock
     #    List_PartsStrings positive tokens (FM4 0x82906670..0x82906854).

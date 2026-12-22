@@ -493,6 +493,203 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
             _, _, images = dsfcar.read(pkg)
         self.assertEqual(images[dsfcar.PICTURE], bytes(disk_pic))
 
+    def test_read_for_install_accepts_prevalidated_summary_without_reinflating(self):
+        out_dir = self.tmp / "prevalidated"
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            [pkg] = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, compression="deflate", log=lambda *_: None)
+            m1, sp1, imgs1, uids1, sids1 = dsfcar.read_for_install(pkg)
+            summary = dsfcar.inspect_car_sp(sp1, collect_uids=True, collect_sound_ids=True)
+            self.assertEqual(summary.car_sp_sha256, dsfcar.sha256(sp1))
+            with mock.patch.object(dsfcar, "inspect_car_sp", side_effect=AssertionError("should reuse summary")):
+                m2, sp2, imgs2, uids2, sids2 = dsfcar.read_for_install(pkg, summary=summary)
+        self.assertEqual((m1, sp1, imgs1, uids1, sids1), (m2, sp2, imgs2, uids2, sids2))
+
+    def test_read_for_install_rejects_swapped_or_unbound_summary(self):
+        """PR #934 #4: CarSpSummary is trusted ONLY when bound to the exact car.sp SHA-256."""
+        from dataclasses import replace
+
+        out_dir = self.tmp / "swapped"
+        with mock.patch.object(dsfcar, "_gui", return_value=self.fake_gui()):
+            [pkg] = dsfcar.pack(self.build, ["TEST_Car_10"], out_dir, compression="deflate", log=lambda *_: None)
+            _m, sp, _imgs, real_uids, real_sids = dsfcar.read_for_install(pkg)
+            real_summary = dsfcar.inspect_car_sp(sp, collect_uids=True, collect_sound_ids=True)
+            fake_uids = frozenset({b"\xde\xad\xbe\xef\x00\x00\x00\x01"})
+            fake_sids = frozenset({0x12345678})
+
+            # Unbound summary (empty car_sp_sha256) must NOT be trusted.
+            unbound = replace(real_summary, defined_uids=fake_uids, sound_ids=fake_sids, car_sp_sha256="")
+            _, _, _, got_uids, got_sids = dsfcar.read_for_install(pkg, summary=unbound)
+            self.assertEqual((got_uids, got_sids), (real_uids, real_sids))
+
+            # Swapped summary (different car_sp_sha256) must NOT be trusted.
+            swapped = replace(real_summary, defined_uids=fake_uids, sound_ids=fake_sids, car_sp_sha256="0" * 64)
+            _, _, _, got_uids2, got_sids2 = dsfcar.read_for_install(pkg, summary=swapped)
+            self.assertEqual((got_uids2, got_sids2), (real_uids, real_sids))
+
+    def test_pack_uses_in_memory_image_cache_ignoring_stale_pack_json(self):
+        """PR #934 #6: passing image_cache avoids reading stale pack/pack.json from disk."""
+        pack_dir = self.build / "pack"
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        (pack_dir / "pack.json").write_text(json.dumps({"images": {'["logo", "TEST"]': "stale.img"}}), encoding="utf-8")
+        gui = self.fake_gui()
+        in_mem_logo = gui.Image(16, 16, bytearray(16 * 16 * 4))
+        out_dir = self.tmp / "in-mem-img"
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(dsfcar, "_build_images_index", side_effect=AssertionError("must not read pack.json")),
+        ):
+            [pkg] = dsfcar.pack(
+                self.build,
+                ["TEST_Car_10"],
+                out_dir,
+                image_cache={json.dumps(["logo", "TEST"]): in_mem_logo},
+                log=lambda *_: None,
+            )
+            self.assertEqual(dsfcar.validate(pkg), [])
+        gui.badge_glyph.assert_called_with(in_mem_logo)
+
+    def test_pack_small_batch_respects_jobpool_and_disables_nested_compression(self):
+        """PR #934 #7: small-batch pack leases jobpool slots, honors capacity()==1 and jobs=1
+        without spawning extra compression threads, and passes parallel=False when package-level
+        parallelism is active."""
+        from dsfforza.build import car_compression, jobpool
+
+        car2 = dict(self.dng["cars"][0], media="TEST_Car_11", spool_id=2)
+        self.dng["cars"].append(car2)
+        (self.build / "dngvehicles.json").write_text(json.dumps(self.dng), encoding="utf-8")
+        (self.build / "work" / "TEST_Car_11.chnk").write_bytes((self.build / "work" / "TEST_Car_10.chnk").read_bytes())
+
+        gui = self.fake_gui()
+        gui.car_texts.side_effect = lambda cars, _isos=None: {
+            c["media"]: {"make": "TEST", "model": c["media"], "family": None, "year": 2010} for c in cars
+        }
+
+        # 1. Under capacity() == 1 (e.g. VM hold), small batch runs serially AND compress_car_sp
+        # never spawns a ThreadPoolExecutor.
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=1),
+            mock.patch.object(
+                car_compression, "ThreadPoolExecutor", side_effect=AssertionError("must stay serial at capacity=1")
+            ),
+        ):
+            dsfcar.pack(
+                self.build,
+                ["TEST_Car_10", "TEST_Car_11"],
+                self.tmp / "cap1",
+                compression="deflate",
+                jobs=4,
+                log=lambda *_: None,
+            )
+
+        # 2. Under jobs=1, compress_car_sp receives parallel=False even when capacity() > 1.
+        seen_parallel_j1: list[bool] = []
+        real_compress = car_compression.compress_car_sp
+
+        def spy_compress_j1(data, mode="deflate", **kw):
+            seen_parallel_j1.append(kw.get("parallel", True))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_j1),
+        ):
+            dsfcar.pack(
+                self.build,
+                ["TEST_Car_10", "TEST_Car_11"],
+                self.tmp / "jobs1",
+                compression="deflate",
+                jobs=1,
+                log=lambda *_: None,
+            )
+        self.assertEqual(seen_parallel_j1, [False, False])
+
+        # 3. With package-level parallelism (capacity >= 2, jobs >= 2), small batch leases slots
+        # through _leased_thread_pool and disables nested compression (parallel=False).
+        seen_parallel_multi: list[bool] = []
+        leased_caps: list[int] = []
+        real_leased = dsfcar._leased_thread_pool
+
+        def spy_leased(label, cap):
+            leased_caps.append(cap)
+            return real_leased(label, cap)
+
+        def spy_compress_multi(data, mode="deflate", **kw):
+            seen_parallel_multi.append(kw.get("parallel", True))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(dsfcar, "_leased_thread_pool", side_effect=spy_leased),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_multi),
+        ):
+            dsfcar.pack(
+                self.build,
+                ["TEST_Car_10", "TEST_Car_11"],
+                self.tmp / "cap4",
+                compression="deflate",
+                jobs=4,
+                log=lambda *_: None,
+            )
+        self.assertEqual(leased_caps, [2])
+        self.assertEqual(seen_parallel_multi, [False, False])
+
+        # 4. Single-car pack with jobs=2 and capacity=4 passes max_workers=2 to compress_car_sp
+        # (never exceeding --jobs).
+        seen_single: list[tuple[bool, int | None]] = []
+
+        def spy_compress_single(data, mode="deflate", **kw):
+            seen_single.append((kw.get("parallel", True), kw.get("max_workers")))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_single),
+        ):
+            dsfcar.pack(
+                self.build,
+                ["TEST_Car_10"],
+                self.tmp / "single_j2",
+                compression="deflate",
+                jobs=2,
+                log=lambda *_: None,
+            )
+        self.assertEqual(seen_single, [(True, 2)])
+
+        # 5. Duplicate media names in one pack call must NEVER deadlock by leasing an outer pool
+        # and then requesting a nested compression lease.
+        leased_dup: list[int] = []
+        seen_dup: list[tuple[bool, int | None]] = []
+
+        def spy_leased_dup(label, cap):
+            leased_dup.append(cap)
+            return real_leased(label, cap)
+
+        def spy_compress_dup(data, mode="deflate", **kw):
+            seen_dup.append((kw.get("parallel", True), kw.get("max_workers")))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=2),
+            mock.patch.object(dsfcar, "_leased_thread_pool", side_effect=spy_leased_dup),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_dup),
+        ):
+            out_dup = dsfcar.pack(
+                self.build,
+                ["TEST_Car_10", "TEST_Car_10"],
+                self.tmp / "dup_media",
+                compression="deflate",
+                jobs=2,
+                log=lambda *_: None,
+            )
+        self.assertEqual(len(out_dup), 2)
+        self.assertEqual(leased_dup, [])  # 1 unique car -> no outer pool lease
+        self.assertEqual(seen_dup, [(True, 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

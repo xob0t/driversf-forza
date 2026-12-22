@@ -195,33 +195,70 @@ def car_names(
         db.close()
 
 
+def _bulk_car_rows(dbs: list, wanted: set[str]) -> dict[str, tuple]:
+    car_rows: dict[str, tuple] = {}
+    for db in dbs:
+        if len(car_rows) >= len(wanted):
+            break
+        try:
+            rows = db.execute(
+                "SELECT lower(MediaName), DisplayName, ModelShort, Year, MakeID, FamilyModelID FROM Data_Car"
+            )
+        except sqlite3.OperationalError:  # a pack database without Data_Car (the track pack's)
+            continue
+        for m_low, display, model_short, year, make_id, family_id in rows:
+            if m_low in wanted and m_low not in car_rows:
+                car_rows[m_low] = (display, model_short, year, make_id, family_id)
+    return car_rows
+
+
+def _bulk_id_map(dbs: list, sql: str, needed: set) -> dict:
+    if not needed:
+        return {}
+    found: dict = {}
+    for db in dbs:
+        if len(found) >= len(needed):
+            break
+        try:
+            rows = db.execute(sql)
+        except sqlite3.OperationalError:
+            continue
+        for key, val in rows:
+            if key in needed and key not in found:
+                found[key] = val
+    return found
+
+
 def names_from(dbs: list, strings: list[Strings], media: list[str]) -> dict[str, dict]:
     """car_names over several databases and string tables, each looked up in order: a DLC
     pack's merge database and EN tables first, then the disc's (a pack's cars keep the
     disc's makers: Porsche's List_CarMake row is in the Porsche pack, Alfa Romeo's only on
     the disc). `dbs`: sqlite3 connections with Data_Car (the first that has the car gives
     its row), List_CarMake and List_FamilyModel."""
+    if not media:
+        return {}
 
     def text(ref):
         if not str(ref or "").startswith("_&"):
             return ref  # plain text (or none), as Strings.get gives it
         return next((found for table in strings if (found := table.get(ref)) is not None), None)
 
-    def lookup(sql, key):
-        if key is None:
-            return None
-        for db in dbs:
-            try:
-                row = db.execute(sql, (key,)).fetchone()
-            except sqlite3.OperationalError:  # a pack database without that table
-                continue
-            if row:
-                return row[0]
-        return None
+    car_rows = _bulk_car_rows(dbs, {name.lower() for name in media})
+    if not car_rows:
+        return {}
+
+    makes = _bulk_id_map(
+        dbs, "SELECT ID, DisplayName FROM List_CarMake", {row[3] for row in car_rows.values() if row[3] is not None}
+    )
+    families = _bulk_id_map(
+        dbs,
+        "SELECT Id, DisplayName FROM List_FamilyModel",
+        {row[4] for row in car_rows.values() if row[4] is not None},
+    )
 
     out = {}
     for name in media:
-        row = lookup_row(dbs, name)
+        row = car_rows.get(name.lower())
         if row is None:
             continue
         display, model_short, year, make_id, family_id = row
@@ -229,8 +266,8 @@ def names_from(dbs: list, strings: list[Strings], media: list[str]) -> dict[str,
             "display": text(display),
             "model_short": text(model_short),
             "year": year,
-            "make": text(lookup("SELECT DisplayName FROM List_CarMake WHERE ID = ?", make_id)),
-            "family": text(lookup("SELECT DisplayName FROM List_FamilyModel WHERE Id = ?", family_id)),
+            "make": text(makes.get(make_id) if make_id is not None else None),
+            "family": text(families.get(family_id) if family_id is not None else None),
         }
     return out
 

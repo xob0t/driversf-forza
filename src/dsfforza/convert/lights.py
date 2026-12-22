@@ -383,16 +383,24 @@ class Lamp:
     popup_position: tuple[float, float, float] | None = None
 
     def measure(self, lod: int, area: float, centre, normal) -> None:
-        acc = self.per_lod.setdefault(lod, [0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0])
+        acc = self.per_lod.get(lod)
+        if acc is None:
+            acc = [0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0]
+            self.per_lod[lod] = acc
         acc[0] += area
-        for i in range(3):
-            acc[1][i] += centre[i] * area
-            acc[2][i] += normal[i] * area  # area-weighted, so small facets don't tilt it
+        c_acc = acc[1]
+        n_acc = acc[2]
+        c_acc[0] += centre[0] * area
+        c_acc[1] += centre[1] * area
+        c_acc[2] += centre[2] * area
+        n_acc[0] += normal[0] * area  # area-weighted, so small facets don't tilt it
+        n_acc[1] += normal[1] * area
+        n_acc[2] += normal[2] * area
         acc[3] += 1
 
     @property
     def _best(self):
-        return self.per_lod[min(self.per_lod)] if self.per_lod else [0.0, [0.0] * 3, [0.0] * 3, 0]
+        return self.per_lod[min(self.per_lod)] if self.per_lod else [0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0]
 
     @property
     def area(self) -> float:
@@ -408,8 +416,9 @@ class Lamp:
 
     @property
     def position(self) -> tuple[float, float, float]:
-        area, centre = self._best[0] or 1.0, self._best[1]
-        return tuple(c / area for c in centre)
+        best = self._best
+        area, centre = best[0] or 1.0, best[1]
+        return (centre[0] / area, centre[1] / area, centre[2] / area)
 
     @property
     def table_position(self) -> tuple[float, float, float]:
@@ -421,10 +430,10 @@ class Lamp:
         if self.function == HEAD:
             return (0.0, 0.0, 1.0)
         n = self._best[2]
-        length = math.sqrt(sum(c * c for c in n))
+        length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
         if length < 1e-6:
             return (0.0, 0.0, 1.0 if self.front else -1.0)
-        return tuple(c / length for c in n)
+        return (n[0] / length, n[1] / length, n[2] / length)
 
     @property
     def flags(self) -> int:
@@ -436,13 +445,36 @@ class Lamp:
 
 
 def _tri_geometry(pts, normals):
-    a = [pts[1][i] - pts[0][i] for i in range(3)]
-    b = [pts[2][i] - pts[0][i] for i in range(3)]
-    cross = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-    area = 0.5 * math.sqrt(sum(c * c for c in cross))
-    centre = tuple(sum(p[i] for p in pts) / 3 for i in range(3))
-    normal = tuple(sum(n[i] for n in normals) for i in range(3))
+    a0, a1, a2 = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]
+    b0, b1, b2 = pts[2][0] - pts[0][0], pts[2][1] - pts[0][1], pts[2][2] - pts[0][2]
+    cx, cy, cz = a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0
+    area = 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
+    centre = (
+        (pts[0][0] + pts[1][0] + pts[2][0]) / 3,
+        (pts[0][1] + pts[1][1] + pts[2][1]) / 3,
+        (pts[0][2] + pts[1][2] + pts[2][2]) / 3,
+    )
+    normal = (
+        normals[0][0] + normals[1][0] + normals[2][0],
+        normals[0][1] + normals[1][1] + normals[2][1],
+        normals[0][2] + normals[1][2] + normals[2][2],
+    )
     return area, centre, normal
+
+
+def _tri_geometry_arrays(pts_np, nrm_np):
+    """Vectorized exact _tri_geometry over (T, 3, 3) float64 corner & normal arrays."""
+    import numpy as np
+
+    e1 = pts_np[:, 1] - pts_np[:, 0]
+    e2 = pts_np[:, 2] - pts_np[:, 0]
+    cx = e1[:, 1] * e2[:, 2] - e1[:, 2] * e2[:, 1]
+    cy = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
+    cz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    areas = 0.5 * np.sqrt(cx * cx + cy * cy + cz * cz)
+    centres = (pts_np[:, 0] + pts_np[:, 1] + pts_np[:, 2]) / 3.0
+    normals = nrm_np[:, 0] + nrm_np[:, 1] + nrm_np[:, 2]
+    return areas, centres, normals
 
 
 # TODO(fit, #515): metres between triangle centres that still belong to one lamp. No source: neither
@@ -653,7 +685,14 @@ def _inside_xy_batch(rs, corners, keys, z, *, skip_degen: bool = False, min_dept
 def _pieces(triangles) -> list[list[int]]:
     """Indices of `triangles` (corner points) grouped into connected pieces: triangles with a
     corner within CLEAR_PIECE_SNAP of each other's are one piece."""
-    parent = list(range(len(triangles)))
+    n_tris = len(triangles)
+    if not n_tris:
+        return []
+    import numpy as np
+
+    arr = triangles if isinstance(triangles, np.ndarray) else np.asarray(triangles, dtype=np.float64)
+    q = np.rint(arr / CLEAR_PIECE_SNAP).astype(np.int64)
+    parent = list(range(n_tris))
 
     def root(i: int) -> int:
         while parent[i] != i:
@@ -662,12 +701,30 @@ def _pieces(triangles) -> list[list[int]]:
         return i
 
     seen: dict = {}
-    for n, pts in enumerate(triangles):
-        for p in pts:
-            key = tuple(round(c / CLEAR_PIECE_SNAP) for c in p)
-            parent[root(n)] = root(seen.setdefault(key, n))
+    if int(q.min()) >= -0x100000 and int(q.max()) < 0x100000:
+        codes = ((q[:, :, 0] + 0x100000) << 42) | ((q[:, :, 1] + 0x100000) << 21) | (q[:, :, 2] + 0x100000)
+        for n, (c0, c1, c2) in enumerate(codes.tolist()):
+            for k in (c0, c1, c2):
+                other = seen.get(k)
+                if other is None:
+                    seen[k] = n
+                else:
+                    ra, rb = root(n), root(other)
+                    if ra != rb:
+                        parent[ra] = rb
+    else:
+        for n, tri in enumerate(q.tolist()):
+            for pt in tri:
+                k = (pt[0], pt[1], pt[2])
+                other = seen.get(k)
+                if other is None:
+                    seen[k] = n
+                else:
+                    ra, rb = root(n), root(other)
+                    if ra != rb:
+                        parent[ra] = rb
     groups: dict[int, list[int]] = {}
-    for n in range(len(triangles)):
+    for n in range(n_tris):
         groups.setdefault(root(n), []).append(n)
     return list(groups.values())
 
@@ -676,12 +733,22 @@ def _on_centre_line(pts_all) -> list[float | None]:
     """Per triangle (its corner points, DSF space): the |x| its piece (_pieces) reaches when the
     piece straddles the centre line, corners on both sides of x = 0, else None (centre lamps,
     #430)."""
-    out: list[float | None] = [None] * len(pts_all)
-    for piece in _pieces(pts_all):
-        xs = [p[0] for k in piece for p in pts_all[k]]
-        if min(xs) < 0 < max(xs):
+    import numpy as np
+
+    n_tris = len(pts_all)
+    out: list[float | None] = [None] * n_tris
+    if not n_tris:
+        return out
+    arr = pts_all if isinstance(pts_all, np.ndarray) else np.asarray(pts_all, dtype=np.float64)
+    x_arr = arr[:, :, 0]
+    for piece in _pieces(arr):
+        px = x_arr[piece]
+        lo_x = float(px.min())
+        hi_x = float(px.max())
+        if lo_x < 0 < hi_x:
+            reach = max(-lo_x, hi_x)
             for k in piece:
-                out[k] = max(-min(xs), *xs)
+                out[k] = reach
     return out
 
 
@@ -1022,38 +1089,41 @@ class LampPlan:
                 if p_fn is not None:
                     pts_np = p_fn(pos_arr)[t_arr]
                     nrm_np = (nrm_arr * (-1.0, 1.0, -1.0))[t_arr]
-                    pts_all = [
-                        [(r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2])]
-                        for r in pts_np.tolist()
-                    ]
-                    nrm_all = [
-                        [(r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2])]
-                        for r in nrm_np.tolist()
-                    ]
                 else:
-                    pts_raw = pos_arr[t_arr].tolist()
-                    nrm_raw = nrm_arr[t_arr].tolist()
-                    pts_all = [[place.point(p) for p in tri] for tri in pts_raw]
-                    nrm_all = [[place.normal(n) for n in tri] for tri in nrm_raw]
-                on_centre = _on_centre_line(pts_all)
+                    import numpy as np
+
+                    pts_np = np.array(
+                        [[place.point(p) for p in tri] for tri in pos_arr[t_arr].tolist()], dtype=np.float64
+                    )
+                    nrm_np = np.array(
+                        [[place.normal(n) for n in tri] for tri in nrm_arr[t_arr].tolist()], dtype=np.float64
+                    )
+                on_centre = _on_centre_line(pts_np)
+                areas_a, cents_a, nrms_a = _tri_geometry_arrays(pts_np, nrm_np)
                 colour = TECHNIQUE_COLOUR.get(mat, FUNCTION_COLOUR.get(function, WHITE))
-                for k, (pts, normals) in enumerate(zip(pts_all, nrm_all, strict=True)):
-                    area, centre, normal = _tri_geometry(pts, normals)
+                pts_rows = pts_np.tolist()
+                areas_l = areas_a.tolist()
+                cents_l = cents_a.tolist()
+                nrms_l = nrms_a.tolist()
+                is_popup_stowed = function == HEAD and section.name in popup_stowed
+                for k in range(len(t_arr)):
+                    c_row = cents_l[k]
+                    centre = (c_row[0], c_row[1], c_row[2])
                     front = centre[2] > mid_z
-                    if function == HEAD and not front:
-                        # Rear `oldhead`/`head_light` (e.g. AUS_MiniCooperS_65 boot plate lamp, #264).
+                    if (function == HEAD and not front) or is_popup_stowed:
                         continue
-                    if function == HEAD and section.name in popup_stowed:
-                        # Stowed FM4 pop-up pod (`<base>down`): its raised `<base>up` counterpart
-                        # carries the live headlamp emitter; never emit or place flares on closed pods.
-                        continue
-                    side = named_side or ("C" if on_centre[k] is not None else ("L" if centre[0] > 0 else "R"))
+                    r = pts_rows[k]
+                    pts_t = ((r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2]))
+                    n_row = nrms_l[k]
+                    normal = (n_row[0], n_row[1], n_row[2])
+                    oc = on_centre[k]
+                    side = named_side or ("C" if oc is not None else ("L" if centre[0] > 0 else "R"))
                     c = (WHITE if front else RED) if function == POSITION else colour
                     records.append(
-                        Tri(sub, k, function, side, front, c, area, centre, normal, sub.lod, tuple(pts), section.name)
+                        Tri(sub, k, function, side, front, c, areas_l[k], centre, normal, sub.lod, pts_t, section.name)
                     )
-                    if side == "C" and on_centre[k] is not None:
-                        reach[id(records[-1])] = on_centre[k]
+                    if side == "C" and oc is not None:
+                        reach[id(records[-1])] = oc
         if not fh1:
             records += _promote_fm4_bare_heads(sections, place, mid_z, records, reach, native_lenses, texel)
         _joined_centre(records, reach)
@@ -1252,17 +1322,18 @@ class LampPlan:
                 sid = id(sub)
                 if sid in optics_subs:
                     continue
+                emit_map = self.emit_light_map_by_id(sid)
+                if not emit_map:
+                    continue
                 t_arr = carbin.sub_tri_array(sub)
                 if not len(t_arr):
                     continue
                 pos_arr = carbin.pool_arrays(section.vertices_for(sub))[0]
                 placed = p_fn(pos_arr) if p_fn is not None else None
                 pts_np = placed[t_arr] if placed is not None else None
-                for k in range(len(t_arr)):
-                    key = self.tri_lamp.get((sid, k))
-                    lamp = self.lamps.get(key) if key is not None else None
-                    if lamp is None or lamp.light_id is None:
-                        continue
+                for k in sorted(emit_map):
+                    key = self.tri_lamp[(sid, k)]
+                    lamp = self.lamps[key]
                     if pts_np is not None:
                         r = pts_np[k].tolist()
                         pts = ((r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2]))
@@ -1287,9 +1358,8 @@ class LampPlan:
         got = _inside_xy_batch(rs, corners, keys, z)
         behind = set(got.values())
         if not behind and sec_keys:
-            behind = {
-                k for k in sec_keys if any(math.dist(self.lamps[k].position, r.centre) < CLEAR_LENS_REACH for r in rs)
-            }
+            sec_pos = {k: self.lamps[k].position for k in sec_keys}
+            behind = {k for k, pos in sec_pos.items() if any(math.dist(pos, r.centre) < CLEAR_LENS_REACH for r in rs)}
         if not behind:
             pts = np.array([r.pts for r in rs], dtype=np.float64).reshape(-1, 3)
             lo, hi = pts.min(0), pts.max(0)
@@ -1304,14 +1374,17 @@ class LampPlan:
             )
             behind = {keys[i] for i in np.nonzero(hit)[0]}
         if not behind and same_side:
-            behind = {
-                k for k in same_side if any(math.dist(self.lamps[k].position, r.centre) < CLEAR_LENS_REACH for r in rs)
-            }
+            side_pos = {k: self.lamps[k].position for k in same_side}
+            behind = {k for k, pos in side_pos.items() if any(math.dist(pos, r.centre) < CLEAR_LENS_REACH for r in rs)}
         if not behind:
             return
         sid = id(rs[0].sub)
+        behind_pos = [(k, self.lamps[k].position) for k in behind]
         for r in rs:
-            key = got.get(id(r)) or min(behind, key=lambda k: (math.dist(self.lamps[k].position, r.centre), k))
+            key = got.get(id(r))
+            if key is None:
+                rc = r.centre
+                key = min(behind_pos, key=lambda kp: (math.dist(kp[1], rc), kp[0]))[0]
             self.optics_tri_lamp[(sid, r.k)] = key
 
     def bind_native_optics(self, sections, place, mid_z: float, optics_subs: set[int] | frozenset[int]) -> LampPlan:
@@ -1343,24 +1416,34 @@ class LampPlan:
                     continue
                 pos_arr, nrm_arr = carbin.pool_arrays(section.vertices_for(sub))[:2]
                 if p_fn is not None:
-                    pts_list = p_fn(pos_arr)[t_arr].tolist()
-                    nrm_list = (nrm_arr * (-1.0, 1.0, -1.0))[t_arr].tolist()
+                    pts_np = p_fn(pos_arr)[t_arr]
+                    nrm_np = (nrm_arr * (-1.0, 1.0, -1.0))[t_arr]
                 else:
-                    pts_list = [[place.point(p) for p in tri] for tri in pos_arr[t_arr].tolist()]
-                    nrm_list = [[place.normal(n) for n in tri] for tri in nrm_arr[t_arr].tolist()]
+                    import numpy as np
+
+                    pts_np = np.array(
+                        [[place.point(p) for p in tri] for tri in pos_arr[t_arr].tolist()], dtype=np.float64
+                    )
+                    nrm_np = np.array(
+                        [[place.normal(n) for n in tri] for tri in nrm_arr[t_arr].tolist()], dtype=np.float64
+                    )
+                areas_a, cents_a, nrms_a = _tri_geometry_arrays(pts_np, nrm_np)
+                pts_rows = pts_np.tolist()
+                areas_l = areas_a.tolist()
+                cents_l = cents_a.tolist()
+                nrms_l = nrms_a.tolist()
                 by_end: dict[tuple[bool, str], list[Tri]] = {}
-                for k, (r, nr) in enumerate(zip(pts_list, nrm_list, strict=True)):
+                for k in range(len(t_arr)):
+                    r = pts_rows[k]
                     pts = ((r[0][0], r[0][1], r[0][2]), (r[1][0], r[1][1], r[1][2]), (r[2][0], r[2][1], r[2][2]))
-                    nrms = [
-                        (nr[0][0], nr[0][1], nr[0][2]),
-                        (nr[1][0], nr[1][1], nr[1][2]),
-                        (nr[2][0], nr[2][1], nr[2][2]),
-                    ]
-                    area, centre, normal = _tri_geometry(pts, nrms)
+                    c_row = cents_l[k]
+                    centre = (c_row[0], c_row[1], c_row[2])
+                    n_row = nrms_l[k]
+                    normal = (n_row[0], n_row[1], n_row[2])
                     front = centre[2] > mid_z
                     side = "L" if centre[0] > 0 else "R"
                     by_end.setdefault((front, side), []).append(
-                        Tri(sub, k, LENS, side, front, WHITE, area, centre, normal, sub.lod, pts)
+                        Tri(sub, k, LENS, side, front, WHITE, areas_l[k], centre, normal, sub.lod, pts)
                     )
                 for (front, side), group in by_end.items():
                     surf = surface_cache.get((sub.lod, front))

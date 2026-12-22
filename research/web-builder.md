@@ -1,6 +1,6 @@
 # Web builder: the converter in the player's browser (Pyodide)
 
-Updated: 2026-12-21
+Updated: 2026-12-22
 
 Can the converter run in a static web page, in Pyodide, on the player's own files (the
 Forza discs and the DSF game folder), so players don't have to install uv and Python
@@ -449,3 +449,39 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
     single-thread GUI rendering across 8 cars dropped **19.87 s -> 4.71 s (4.22x)**.
     (`emcc` / Pyodide are not installed locally on this machine; CI builds `dsff_accel.so`
     via `tools/accel/build-wasm.sh`.)
+- **ABI v16 WASM SIMD128 kernels & Web Builder pipeline optimizations (2026-12-22).**
+  - All 22 C++17 `.cpp` files (20 portable SSE2/WASM-SIMD128 TUs plus 2 MSVC x64-guarded
+    `*_avx2.cpp` TUs; 119 exported ABI v16 `_SIGNATURES`, including new SSE2/WASM-SIMD128
+    kernels for `body_sky` packet traversal, Wave 1 `damage`/`exposed`, `geom`,
+    `carbin_oodle`, `materials`, `dds`, `sound`, `glass`, `car_render`
+    `dsff_car_render_to_rgba`/`dsff_fit_vanilla_silhouette`, and `gui` `dsff_image_resize`;
+    low-ROI kernels pruned per `research/batch.md`, "Accelerator ROI and complexity")
+    syntax-check cleanly with 0 warnings under
+    `g++ -std=c++17 -fsyntax-only -Wall -fno-exceptions -fno-rtti -msse2 -fno-fast-math -ffp-contract=off`.
+  - `web/worker.js`, `web/app.js`, `web/runtime-check.js`, `web/worker_py.py`, and
+    `tools/web-builder/bundle.py`:
+    - Removed `cache/damage-host` from `PACKED_CACHE_DIRS` (individual lazy per-host OPFS
+      files with LRU pruning instead of rewriting a monolithic ~128 MB bundle), parallelized
+      OPFS writes (`OPFS_WRITE_CONCURRENCY = 8`), and skipped duplicate `syncFromOpfs`
+      immediately after `initPyodide`.
+    - Pre-booted workers `1..N-1` after `discover`, lazy-loaded `xma_wasm` on first
+      `buildCar`, switched `assets/dsfforza.zip` to `ZIP_STORED` with a direct JS
+      `unpackStoredZipToFs` extractor (Python `zipfile` fallback if compressed), and split
+      `/game` static base mounts from `/game/dsfcars/cars` mounts.
+    - Eliminated double DDS decode in parallel `backdrop-v3` via bit-packed
+      `obs_car_bits`/`obs_valid_bits` + dynamic `4 -> 2 -> 1` work-stealing chunks; added
+      eager download `Blob` preservation before `Transferable` `applyManager` transfers,
+      transactional staging for writable car upgrades, and digest-bound `CarSpSummary`
+      validation; offloaded full-file SHA-256 verification to an inline Blob JS Worker
+      (with in-memory `WeakMap` snapshot memoization) in `runtime-check.js`; fixed
+      explicit `lua=`/`cache=` paths in `prewarm`/`prewarm_task`; used `compress_level=1`
+      for UI-only `preview_png`.
+  - Interleaved A/B native CPython `web/worker_py.py` benchmarks (ABI v15 `3e97354f` vs ABI v16,
+    2 rounds, isolated warm caches + fresh-subprocess cold `prewarm`, means with bests in parens):
+    - Warm `build_car` 3-car sum (`VW_Beetle_04`, `VIP_Viper_13`, `POR_Panamera_10`):
+      **20.88 s (20.83) -> 15.67 s (15.52) CPU (1.33x)** / **21.38 s (21.28) -> 15.69 s (15.24) wall (1.36x)**
+      (`VIP_Viper_13` **1.40x CPU / 1.46x wall**, `POR_Panamera_10` **1.37x / 1.36x**, `VW_Beetle_04` **1.14x / 1.19x**).
+    - Warm `discover` (721 cars): **0.359 s (0.344) -> 0.156 s (0.109) CPU (2.30x)** / **0.524 s (0.509) -> 0.171 s (0.123) wall (3.06x)**.
+    - Cold `prewarm(include_backdrop=False)`: **9.49 s (9.20) -> 3.04 s (2.91) CPU (3.12x)** / **9.76 s (9.55) -> 3.24 s (3.20) wall (3.01x)**
+      (`glass_donors` `8.40 s -> 0.82 s`, **10.19x**).
+    - `backdrop_chunk` (8 cars): **0.938 s (0.938) -> 0.578 s (0.562) CPU (1.62x)** / **0.951 s (0.931) -> 0.588 s (0.584) wall (1.62x)** (exact recalls, max diff `0.0`).

@@ -455,6 +455,23 @@ def _lookahead_blocks(x, blocks, lengths):
     blocks[better] = trial[better]
 
 
+def _prep_ima_blocks(sounds: list):
+    import numpy as np
+
+    lengths = [-(-len(s) // BLOCK_SAMPLES) for s in sounds]
+    total_blocks = sum(lengths)
+    if not total_blocks:
+        return None, lengths
+    x = np.zeros((total_blocks, BLOCK_SAMPLES), dtype=np.int32)
+    row = 0
+    for s, k in zip(sounds, lengths, strict=True):
+        if k:
+            clipped = _clip16(s)
+            x[row : row + k].ravel()[: len(clipped)] = clipped
+            row += k
+    return x, lengths
+
+
 def encode_ima_many(sounds: list, *, lookahead: bool = False) -> list[bytes]:
     """encode_ima for each of `sounds`, optionally refining engine loops with _lookahead_blocks.
 
@@ -471,10 +488,17 @@ def encode_ima_many(sounds: list, *, lookahead: bool = False) -> list[bytes]:
     encoded once more for their nibbles."""
     import numpy as np
 
-    lengths = [-(-len(s) // BLOCK_SAMPLES) for s in sounds]
-    if not sum(lengths):
+    from dsfforza import _accel
+
+    x32, lengths = _prep_ima_blocks(sounds)
+    if x32 is None:
         return [b"" for _ in sounds]
-    x = np.concatenate([_pcm16(s, k * BLOCK_SAMPLES) for s, k in zip(sounds, lengths)]).reshape(-1, BLOCK_SAMPLES)
+    fast = _accel.ima_encode_many(x32, lengths, lookahead=lookahead)
+    if fast is not None:
+        data = fast.tobytes()
+        bounds = np.cumsum([0, *lengths]) * BLOCK
+        return [data[bounds[i] : bounds[i + 1]] for i in range(len(sounds))]
+    x = x32.astype(np.int64)
     count, states = len(x), len(STEPS)
     first = np.zeros(count, dtype=bool)
     first[np.cumsum([0, *lengths[:-1]])[np.array(lengths) > 0]] = True
@@ -622,6 +646,19 @@ _U16 = struct.Struct("<H")
 _U32 = struct.Struct("<I")
 _F32 = struct.Struct("<f")
 _CURVE_PT = struct.Struct("<ffI")
+_RTPC_HDR = struct.Struct("<IBIIIBH")
+_STATE_ITEM = struct.Struct("<IBI")
+_NODE_HEAD = struct.Struct("<IIxxxx12fI")
+_SND_HDR = struct.Struct("<IIII")
+_U32_2 = struct.Struct("<II")
+_U32_3 = struct.Struct("<III")
+_U32_4 = struct.Struct("<IIII")
+_IF = struct.Struct("<If")
+_H3 = struct.Struct("<hhh")
+_SW_PARAM = struct.Struct("<IBBIii")
+_FX_ITEM = struct.Struct("<BIBI")
+_POS_3D_PATH = struct.Struct("<IBiBI")
+_RANSEQ_TAIL = struct.Struct("<HfffHBBBxxxxxI")
 _STRUCT_CACHE: dict[str, tuple[struct.Struct, int, bool]] = {}
 
 
@@ -786,81 +823,331 @@ class HircObject:
         return struct.pack("<III", self.type, 4 + len(self.body), self.id) + self.body
 
 
+def _parse_rtpcs_fast(d: bytes, p: int, n_d: int) -> tuple[list[dict], int]:
+    count = _U16.unpack_from(d, p)[0]
+    p += 2
+    if not count:
+        return [], p
+    out: list[dict] = []
+    out_append = out.append
+    rtpc_unpack = _RTPC_HDR.unpack_from
+    pt_iter = _CURVE_PT.iter_unpack
+    for _ in range(count):
+        fx, _rendered, rid, param, curve_id, scaling, n = rtpc_unpack(d, p)
+        p += 20
+        if n:
+            end = p + n * 12
+            if end > n_d:
+                raise struct.error(f"unpack_from requires a buffer of at least 12 bytes at offset {p}")
+            pts = list(pt_iter(d[p:end]))
+            at = p
+            p = end
+        else:
+            at = p
+            pts = []
+        out_append(
+            {
+                "fx": fx,
+                "rtpc": rid,
+                "param": param,
+                "curve_id": curve_id,
+                "scaling": scaling,
+                "at": at,
+                "points": pts,
+            }
+        )
+    return out, p
+
+
+def _parse_fx_fast(d: bytes, p: int, n_d: int) -> tuple[int, int]:
+    if p + 2 > n_d:
+        raise struct.error("unpack_from requires a buffer of at least 2 bytes")
+    nfx = d[p + 1]
+    p += 2
+    if not nfx:
+        return 0, p
+    p += 1
+    if p > n_d:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    fx_unpack = _FX_ITEM.unpack_from
+    u32 = _U32.unpack_from
+    for _ in range(nfx):
+        _, _, _, skip1 = fx_unpack(d, p)
+        p += 10 + skip1
+        if p > n_d:
+            raise ValueError("skip past end")
+        p += 4 + 8 * u32(d, p)[0]
+        if p > n_d:
+            raise ValueError("skip past end")
+    return nfx, p
+
+
+def _parse_positioning_fast(d: bytes, p: int, n_d: int, refs: list[int]) -> tuple[dict, int]:
+    if p >= n_d:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    bits = d[p]
+    p += 1
+    pos: dict = {"override": bits & 1}
+    if not (bits & 1):
+        return pos, p
+    p += 12  # iff
+    if p >= n_d:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    has3d = d[p]
+    p += 1
+    if not has3d:
+        if p >= n_d:
+            raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+        return pos, p + 1
+    etype = _U32.unpack_from(d, p)[0]
+    refs.append(p + 4)
+    pos["attenuation"] = _U32.unpack_from(d, p + 4)[0]
+    p += 9
+    if p > n_d:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    if etype == 2:
+        p += 14 + 16 * _POS_3D_PATH.unpack_from(d, p)[4]
+        if p > n_d:
+            raise ValueError("skip past end")
+        p += 4 + 16 * _U32.unpack_from(d, p)[0]
+        if p > n_d:
+            raise ValueError("skip past end")
+    elif etype == 3:
+        if p >= n_d:
+            raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+        p += 1
+    return pos, p
+
+
+def _parse_node_base_fast(d: bytes, p: int, n_d: int, refs: list[int], *, feedback: bool) -> tuple[dict, int]:
+    nfx, p = _parse_fx_fast(d, p, n_d)
+    # bus (u32), parent (ref u32), BBBb (4 bytes), init (12f), u32 = 64 bytes
+    refs.append(p + 4)
+    volume_at = p + 12
+    vals = _NODE_HEAD.unpack_from(d, p)
+    p += 64
+    pos, p = _parse_positioning_fast(d, p, n_d, refs)
+    p += 8  # AdvSettingsParams (7) + B (1)
+    if p > n_d:
+        raise ValueError("skip past end")
+    n_states = _U16.unpack_from(d, p)[0]
+    p += 2
+    states = [_STATE_ITEM.unpack_from(d, p + 9 * i) for i in range(n_states)]
+    p += 9 * n_states
+    rtpcs, p = _parse_rtpcs_fast(d, p, n_d)
+    if feedback:
+        fb = _U32.unpack_from(d, p)[0]
+        p += 4 + (24 if fb else 0)
+        if p > n_d:
+            raise ValueError("skip past end")
+    return (
+        {
+            "fx": nfx,
+            "bus": vals[0],
+            "parent": vals[1],
+            "volume_at": volume_at,
+            "volume": vals[2],
+            "pitch": vals[8],
+            "lpf": vals[11],
+            "positioning": pos,
+            "states": states,
+            "rtpcs": rtpcs,
+        },
+        p,
+    )
+
+
+def _parse_children_fast(d: bytes, p: int, n_d: int, refs: list[int]) -> tuple[list[int], int]:
+    count = _U32.unpack_from(d, p)[0]
+    p += 4
+    if not count:
+        return [], p
+    end = p + count * 4
+    if end > n_d:
+        raise struct.error("unpack_from requires a buffer of at least 4 bytes")
+    refs.extend(range(p, end, 4))
+    out = list(struct.unpack_from(f"<{count}I", d, p))
+    return out, end
+
+
+def _parse_ranseq_obj(d: bytes, n_d: int, refs: list[int], *, feedback: bool) -> tuple[dict, int]:
+    info, p = _parse_node_base_fast(d, 0, n_d, refs, feedback=feedback)
+    vals = _RANSEQ_TAIL.unpack_from(d, p)
+    info["loop"] = vals[0]
+    info["transition_mode"], info["random_mode"], info["mode"] = vals[5], vals[6], vals[7]
+    n_ch = vals[8]
+    p += 28
+    if n_ch:
+        end_ch = p + n_ch * 4
+        if end_ch > n_d:
+            raise struct.error("unpack_from requires a buffer of at least 4 bytes")
+        refs.extend(range(p, end_ch, 4))
+        info["children"] = list(struct.unpack_from(f"<{n_ch}I", d, p))
+        p = end_ch
+    else:
+        info["children"] = []
+    n_pl = _U16.unpack_from(d, p)[0]
+    p += 2
+    pl = []
+    u32 = _U32.unpack_from
+    for _ in range(n_pl):
+        refs.append(p)
+        if p + 5 > n_d:
+            raise struct.error("unpack_from requires a buffer of at least 5 bytes")
+        pl.append((u32(d, p)[0], d[p + 4]))
+        p += 5
+    info["playlist"] = pl
+    return info, p
+
+
+def _parse_switch_obj(d: bytes, n_d: int, refs: list[int], *, feedback: bool) -> tuple[dict, int]:
+    info, p = _parse_node_base_fast(d, 0, n_d, refs, feedback=feedback)
+    info["group_type"], info["group"], info["default"] = _U32_3.unpack_from(d, p)
+    p += 13
+    if p > n_d:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    info["children"], p = _parse_children_fast(d, p, n_d, refs)
+    n_sw = _U32.unpack_from(d, p)[0]
+    p += 4
+    switches = []
+    u32 = _U32.unpack_from
+    for _ in range(n_sw):
+        sw = u32(d, p)[0]
+        chs, p = _parse_children_fast(d, p + 4, n_d, refs)
+        switches.append((sw, chs))
+    info["switches"] = switches
+    n_sp = _U32.unpack_from(d, p)[0]
+    p += 4
+    sp = []
+    swp_unpack = _SW_PARAM.unpack_from
+    for _ in range(n_sp):
+        refs.append(p)
+        sp.append(swp_unpack(d, p))
+        p += 18
+    info["switch_params"] = sp
+    return info, p
+
+
+def _parse_layer_obj(d: bytes, n_d: int, refs: list[int], *, feedback: bool) -> tuple[dict, int]:
+    info, p = _parse_node_base_fast(d, 0, n_d, refs, feedback=feedback)
+    info["children"], p = _parse_children_fast(d, p, n_d, refs)
+    n_lay = _U32.unpack_from(d, p)[0]
+    p += 4
+    layers = []
+    u32 = _U32.unpack_from
+    if_unpack = _IF.unpack_from
+    pt_iter = _CURVE_PT.iter_unpack
+    for _ in range(n_lay):
+        refs.append(p)
+        lid = u32(d, p)[0]
+        rtpcs, p = _parse_rtpcs_fast(d, p + 4, n_d)
+        xf_rtpc, xf_def = if_unpack(d, p)
+        p += 8
+        n_assoc = u32(d, p)[0]
+        p += 4
+        assoc = []
+        for _ in range(n_assoc):
+            refs.append(p)
+            child_id, n_pts = _U32_2.unpack_from(d, p)
+            p += 8
+            at = p
+            end_c = p + n_pts * 12
+            if end_c > n_d:
+                raise struct.error(f"unpack_from requires a buffer of at least 12 bytes at offset {p}")
+            pts = list(pt_iter(d[p:end_c])) if n_pts else []
+            p = end_c
+            assoc.append((child_id, pts, at))
+        layers.append({"id": lid, "rtpcs": rtpcs, "xfade_rtpc": xf_rtpc, "xfade_default": xf_def, "assoc": assoc})
+    info["layers"] = layers
+    return info, p
+
+
+def _parse_attenuation_obj(d: bytes, n_d: int, refs: list[int], *, feedback: bool) -> tuple[dict, int]:
+    del refs, feedback
+    if n_d < 1:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    p = 17 if (d[0] & 1) else 1
+    if p > n_d:
+        raise ValueError("skip past end")
+    info: dict = {"curve_use": struct.unpack_from("<5b", d, p)}
+    p += 5
+    if p >= n_d:
+        raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+    n_c = d[p]
+    p += 1
+    curves = []
+    pt_iter = _CURVE_PT.iter_unpack
+    for _ in range(n_c):
+        scaling, n_pts = struct.unpack_from("<BH", d, p)
+        p += 3
+        end_c = p + n_pts * 12
+        if end_c > n_d:
+            raise struct.error(f"unpack_from requires a buffer of at least 12 bytes at offset {p}")
+        pts = list(pt_iter(d[p:end_c])) if n_pts else []
+        p = end_c
+        curves.append((scaling, pts))
+    info["curves"] = curves
+    info["rtpcs"], p = _parse_rtpcs_fast(d, p, n_d)
+    return info, p
+
+
 def parse_object(obj: HircObject, feedback: bool) -> dict:
     """Parse a v48 HIRC object body; raises unless it consumes exactly the body."""
-    r = Reader(obj.body)
+    d = obj.body
+    n_d = len(d)
+    refs: list[int] = []
     t = obj.type
-    info: dict = {}
     if t == 2:
-        plugin, stream = r.take("II")
-        info.update(plugin=plugin, stream=stream)
-        info["source"] = r.ref()
-        info["file"] = r.ref()
+        plugin, stream, source, file_id = _SND_HDR.unpack_from(d, 0)
+        refs.append(8)
+        refs.append(12)
+        p = 16
+        info: dict = {"plugin": plugin, "stream": stream, "source": source, "file": file_id}
         if stream != 1:
-            info["offset_at"] = r.p
-            info["offset"], info["size"] = r.take("II")
-        r.take("B")
+            info["offset_at"] = 16
+            info["offset"], info["size"] = _U32_2.unpack_from(d, 16)
+            p = 24
+        if p >= n_d:
+            raise struct.error("unpack_from requires a buffer of at least 1 bytes")
+        p += 1
         if (plugin & 0xF) in (2, 5):
-            r.skip(r.take("I"))
-        info.update(_node_base(r, feedback))
-        info["loop"] = r.take("hhh")[0]
+            p += 4 + _U32.unpack_from(d, p)[0]
+            if p > n_d:
+                raise ValueError("skip past end")
+        base, p = _parse_node_base_fast(d, p, n_d, refs, feedback=feedback)
+        info.update(base)
+        info["loop"] = _H3.unpack_from(d, p)[0]
+        p += 6
     elif t == 3:
-        info["action"] = r.take("I")
-        info["target"] = r.ref()
-        r.take("iii")
-        r.skip(r.take("I"))
-        if info["action"] >> 12 in (4, 5):  # Play: the bank ID follows the sub-section
-            info["bank"] = r.ref()
+        action, target = _U32_2.unpack_from(d, 0)
+        refs.append(4)
+        p = 24 + _U32.unpack_from(d, 20)[0]
+        if p > n_d:
+            raise ValueError("skip past end")
+        info = {"action": action, "target": target}
+        if action >> 12 in (4, 5):  # Play: the bank ID follows the sub-section
+            refs.append(p)
+            info["bank"] = _U32.unpack_from(d, p)[0]
+            p += 4
     elif t == 4:
-        info["actions"] = [r.ref() for _ in range(r.take("I"))]
+        actions, p = _parse_children_fast(d, 0, n_d, refs)
+        info = {"actions": actions}
     elif t == 5:
-        info.update(_node_base(r, feedback))
-        info["loop"] = r.take("H")
-        r.take("fffH")
-        info["transition_mode"], info["random_mode"], info["mode"] = r.take("BBB")
-        r.skip(5)
-        info["children"] = _children(r)
-        info["playlist"] = [(r.ref(), r.take("B")) for _ in range(r.take("H"))]
+        info, p = _parse_ranseq_obj(d, n_d, refs, feedback=feedback)
     elif t == 6:
-        info.update(_node_base(r, feedback))
-        info["group_type"], info["group"], info["default"] = r.take("III")
-        r.take("B")
-        info["children"] = _children(r)
-        info["switches"] = []
-        for _ in range(r.take("I")):
-            sw = r.take("I")
-            info["switches"].append((sw, [r.ref() for _ in range(r.take("I"))]))
-        info["switch_params"] = [(r.ref(), *r.take("BBIii")) for _ in range(r.take("I"))]
+        info, p = _parse_switch_obj(d, n_d, refs, feedback=feedback)
     elif t == 7:
-        info.update(_node_base(r, feedback))
-        info["children"] = _children(r)
+        info, p = _parse_node_base_fast(d, 0, n_d, refs, feedback=feedback)
+        info["children"], p = _parse_children_fast(d, p, n_d, refs)
     elif t == 9:
-        info.update(_node_base(r, feedback))
-        info["children"] = _children(r)
-        info["layers"] = []
-        for _ in range(r.take("I")):
-            layer = {"id": r.ref(), "rtpcs": _rtpcs(r)}
-            layer["xfade_rtpc"], layer["xfade_default"] = r.take("If")
-            layer["assoc"] = []
-            for _ in range(r.take("I")):
-                child = r.ref()
-                n = r.take("I")
-                layer["assoc"].append((child, r.curve(n), r.p - 12 * n))
-            info["layers"].append(layer)
+        info, p = _parse_layer_obj(d, n_d, refs, feedback=feedback)
     elif t == 14:
-        if r.take("B") & 1:
-            r.skip(16)
-        info["curve_use"] = r.take("5b")
-        info["curves"] = []
-        for _ in range(r.take("B")):
-            scaling, n = r.take("BH")
-            info["curves"].append((scaling, r.curve(n)))
-        info["rtpcs"] = _rtpcs(r)
+        info, p = _parse_attenuation_obj(d, n_d, refs, feedback=feedback)
     else:
         raise ValueError(f"HIRC type {t} not handled")
-    if r.p != len(obj.body):
-        raise ValueError(f"{obj.kind} {obj.id:08x}: parsed {r.p:#x} of {len(obj.body):#x} bytes")
-    info["refs"] = r.refs
+    if p != n_d:
+        raise ValueError(f"{obj.kind} {obj.id:08x}: parsed {p:#x} of {n_d:#x} bytes")
+    info["refs"] = refs
     return info
 
 
@@ -950,11 +1237,13 @@ class Bank:
             i = o.info
             if o.type == 2 and i.get("file") == bank_id and "offset_at" in i and i["source"] in where:
                 off, size = where[i["source"]]
-                body = bytearray(o.body)
-                struct.pack_into("<II", body, i["offset_at"], data_start + off, size)
-                o.body = bytes(body)
-                i["offset"], i["size"] = data_start + off, size
-        hirc = struct.pack("<I", len(self.objects)) + b"".join(o.build() for o in self.objects)
+                new_off = data_start + off
+                if i.get("offset") != new_off or i.get("size") != size:
+                    body = bytearray(o.body)
+                    _U32_2.pack_into(body, i["offset_at"], new_off, size)
+                    o.body = bytes(body)
+                    i["offset"], i["size"] = new_off, size
+        hirc = _U32.pack(len(self.objects)) + b"".join(o.build() for o in self.objects)
         out = bytearray()
         for tag, payload in self.sections:
             payload = {"DIDX": didx, "DATA": data, "HIRC": hirc}.get(tag, payload)
@@ -996,7 +1285,7 @@ class Bank:
                     struct.pack("<IB", b, len(n)) + n.encode("latin-1") for b, n in entries
                 )
 
-    def remap_ids(self, mapping: dict[int, int], objects: bool = True) -> int:
+    def remap_ids(self, mapping: dict[int, int], objects: bool = True, *, reparse: bool = True) -> int:
         """Rewrite object IDs, media IDs and every recorded reference found in ``mapping``.
         Returns the number of values changed."""
         changed = 0
@@ -1004,18 +1293,25 @@ class Bank:
             if m[0] in mapping:
                 m[0] = mapping[m[0]]
                 changed += 1
+        u32_unpack = _U32.unpack_from
+        u32_pack = _U32.pack_into
         for o in self.objects:
             if objects and o.id in mapping:
                 o.id = mapping[o.id]
                 changed += 1
-            body = bytearray(o.body)
+            body = None
+            raw_body = o.body
             for at in o.info["refs"]:
-                v = struct.unpack_from("<I", body, at)[0]
+                v = u32_unpack(raw_body, at)[0]
                 if v in mapping:
-                    struct.pack_into("<I", body, at, mapping[v])
+                    if body is None:
+                        body = bytearray(raw_body)
+                    u32_pack(body, at, mapping[v])
                     changed += 1
-            o.body = bytes(body)
-        self.reparse()
+            if body is not None:
+                o.body = bytes(body)
+        if reparse:
+            self.reparse()
         return changed
 
     def reparse(self) -> None:
@@ -1038,15 +1334,14 @@ class Bank:
         obj.body = bytes(body)
         obj.info["volume"] = struct.unpack_from("<f", obj.body, at)[0]
 
-    def validate(self) -> list[str]:
-        """Consistency checks a rebuilt bank must pass; returns problems."""
+    def validate_parsed(self, raw: bytes) -> list[str]:
+        """Consistency checks on a Bank already parsed from `raw`."""
         problems = []
-        raw = self.build()
-        again = Bank.parse(raw)
-        didx = dict(again.media)
-        for o in again.objects:
+        didx = dict(self.media)
+        bank_id = self.bank_id
+        for o in self.objects:
             i = o.info
-            if o.type != 2 or i["file"] != again.bank_id:
+            if o.type != 2 or i["file"] != bank_id:
                 continue
             if i["source"] not in didx:
                 problems.append(f"Sound {o.id:08x}: media {i['source']:08x} not in DIDX")
@@ -1054,7 +1349,7 @@ class Bank:
             wem = didx[i["source"]]
             if raw[i["offset"] : i["offset"] + i["size"]] != wem:
                 problems.append(f"Sound {o.id:08x}: offset/size do not point at its media")
-        for mid, wem in again.media:
+        for mid, wem in self.media:
             try:
                 w = Wem.parse(wem)
                 if w.tag == 2 and len(w.data) % (BLOCK * w.channels):
@@ -1062,6 +1357,12 @@ class Bank:
             except ValueError as e:
                 problems.append(f"media {mid:08x}: {e}")
         return problems
+
+    def validate(self) -> list[str]:
+        """Consistency checks a rebuilt bank must pass; returns problems."""
+        raw = self.build()
+        again = Bank.parse(raw)
+        return again.validate_parsed(raw)
 
 
 # --------------------------------------------------------------------------- reports

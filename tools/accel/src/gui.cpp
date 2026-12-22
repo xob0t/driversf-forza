@@ -6,6 +6,13 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__wasm_simd128__)
+#include <emmintrin.h>
+#define DSFF_GUI_HAS_SSE2 1
+#else
+#define DSFF_GUI_HAS_SSE2 0
+#endif
+
 // Accelerators for game/gui_assets.py:
 // 1. dsff_harmonic_fill: bit-exact IEEE-754 red-black SOR Laplace solver for _harmonic_fill.
 // 2. dsff_backdrop_median: exact uint8 pixelwise median for recover_backdrop_from_masks.
@@ -1028,5 +1035,171 @@ DSFF_API int32_t dsff_emblem_rasterize(
     }
 
     std::free(zbuf);
+    return 0;
+}
+
+// 6. Exact bit-for-bit replacement for gui_assets.Image.resize(width, height).
+// Evaluates (wy @ (src * a)) @ wx.T in exact sparse separable float64 order, one output row at a time.
+DSFF_API int32_t dsff_image_resize(
+    const uint8_t* src,
+    int32_t in_h,
+    int32_t in_w,
+    int32_t out_h,
+    int32_t out_w,
+    uint8_t* dst
+) {
+    if (!src || !dst || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0) {
+        return -2;
+    }
+
+    auto build_axis = [](int32_t size, int32_t out,
+                         PodBuf<int32_t>& offs, PodBuf<int32_t>& cnts,
+                         PodBuf<int32_t>& idxs, PodBuf<double>& wts,
+                         PodBuf<double>& sums) -> bool {
+        if (!offs.reserve(out) || !cnts.reserve(out) || !sums.reserve(out)) return false;
+        const double scale = static_cast<double>(size) / static_cast<double>(out);
+        for (int32_t i = 0; i < out; ++i) {
+            const double lo = static_cast<double>(i) * scale;
+            const double hi = static_cast<double>(i + 1) * scale;
+            int32_t j0 = static_cast<int32_t>(std::floor(lo));
+            if (j0 < 0) j0 = 0;
+            int32_t j1 = static_cast<int32_t>(std::ceil(hi)) + 1;
+            if (j1 > size) j1 = size;
+            const int32_t start = static_cast<int32_t>(idxs.len);
+            double wsum = 0.0;
+            for (int32_t j = j0; j < j1; ++j) {
+                const double jd = static_cast<double>(j);
+                const double mn = hi < (jd + 1.0) ? hi : (jd + 1.0);
+                const double mx = lo > jd ? lo : jd;
+                const double w = mn - mx;
+                if (w > 0.0) {
+                    if (!idxs.push(j) || !wts.push(w)) return false;
+                    wsum += w;
+                }
+            }
+            offs.data[i] = start;
+            cnts.data[i] = static_cast<int32_t>(idxs.len) - start;
+            sums.data[i] = wsum;
+        }
+        offs.len = out;
+        cnts.len = out;
+        sums.len = out;
+        return true;
+    };
+
+    PodBuf<int32_t> y_off, y_cnt, y_idx;
+    PodBuf<double> y_wt, y_sum;
+    PodBuf<int32_t> x_off, x_cnt, x_idx;
+    PodBuf<double> x_wt, x_sum;
+
+    bool ok = build_axis(in_h, out_h, y_off, y_cnt, y_idx, y_wt, y_sum) &&
+              build_axis(in_w, out_w, x_off, x_cnt, x_idx, x_wt, x_sum);
+
+    double* row_buf = ok ? static_cast<double*>(std::malloc(static_cast<size_t>(in_w) * 4u * sizeof(double))) : nullptr;
+    if (!ok || !row_buf) {
+        std::free(row_buf);
+        y_off.destroy(); y_cnt.destroy(); y_idx.destroy(); y_wt.destroy(); y_sum.destroy();
+        x_off.destroy(); x_cnt.destroy(); x_idx.destroy(); x_wt.destroy(); x_sum.destroy();
+        return -1;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(in_w) * 4u * sizeof(double);
+    const size_t src_row_stride = static_cast<size_t>(in_w) * 4u;
+    const size_t dst_row_stride = static_cast<size_t>(out_w) * 4u;
+
+    for (int32_t oy = 0; oy < out_h; ++oy) {
+        std::memset(row_buf, 0, row_bytes);
+        const int32_t ys = y_off.data[oy];
+        const int32_t ye = ys + y_cnt.data[oy];
+        for (int32_t t = ys; t < ye; ++t) {
+            const double wy = y_wt.data[t];
+            const uint8_t* srow = src + static_cast<size_t>(y_idx.data[t]) * src_row_stride;
+#if DSFF_GUI_HAS_SSE2
+            const __m128d vwy = _mm_set1_pd(wy);
+            for (int32_t ix = 0; ix < in_w; ++ix) {
+                const uint8_t a_u8 = srow[ix * 4 + 3];
+                if (a_u8 == 0u) continue;
+                const double a = static_cast<double>(a_u8);
+                const __m128d va = _mm_set1_pd(a);
+                const __m128d rg = _mm_set_pd(static_cast<double>(srow[ix * 4 + 1]), static_cast<double>(srow[ix * 4 + 0]));
+                const __m128d b1 = _mm_set_pd(1.0, static_cast<double>(srow[ix * 4 + 2]));
+                double* rb = row_buf + static_cast<size_t>(ix) * 4u;
+                __m128d acc01 = _mm_loadu_pd(rb);
+                __m128d acc2a = _mm_loadu_pd(rb + 2);
+                acc01 = _mm_add_pd(acc01, _mm_mul_pd(vwy, _mm_mul_pd(rg, va)));
+                acc2a = _mm_add_pd(acc2a, _mm_mul_pd(vwy, _mm_mul_pd(b1, va)));
+                _mm_storeu_pd(rb, acc01);
+                _mm_storeu_pd(rb + 2, acc2a);
+            }
+#else
+            for (int32_t ix = 0; ix < in_w; ++ix) {
+                const uint8_t a_u8 = srow[ix * 4 + 3];
+                if (a_u8 == 0u) continue;
+                const double a = static_cast<double>(a_u8);
+                double* rb = row_buf + static_cast<size_t>(ix) * 4u;
+                rb[0] += wy * (static_cast<double>(srow[ix * 4 + 0]) * a);
+                rb[1] += wy * (static_cast<double>(srow[ix * 4 + 1]) * a);
+                rb[2] += wy * (static_cast<double>(srow[ix * 4 + 2]) * a);
+                rb[3] += wy * a;
+            }
+#endif
+        }
+
+        const double wys = y_sum.data[oy];
+        uint8_t* drow = dst + static_cast<size_t>(oy) * dst_row_stride;
+        for (int32_t ox = 0; ox < out_w; ++ox) {
+            const int32_t xs = x_off.data[ox];
+            const int32_t xe = xs + x_cnt.data[ox];
+#if DSFF_GUI_HAS_SSE2
+            __m128d acc01 = _mm_setzero_pd();
+            __m128d acc2a = _mm_setzero_pd();
+            for (int32_t t = xs; t < xe; ++t) {
+                const __m128d vwx = _mm_set1_pd(x_wt.data[t]);
+                const double* rb = row_buf + static_cast<size_t>(x_idx.data[t]) * 4u;
+                acc01 = _mm_add_pd(acc01, _mm_mul_pd(_mm_loadu_pd(rb), vwx));
+                acc2a = _mm_add_pd(acc2a, _mm_mul_pd(_mm_loadu_pd(rb + 2), vwx));
+            }
+            alignas(16) double tmp[4];
+            _mm_store_pd(tmp, acc01);
+            _mm_store_pd(tmp + 2, acc2a);
+            const double acc0 = tmp[0], acc1 = tmp[1], acc2 = tmp[2], acc_a = tmp[3];
+#else
+            double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc_a = 0.0;
+            for (int32_t t = xs; t < xe; ++t) {
+                const double wx = x_wt.data[t];
+                const double* rb = row_buf + static_cast<size_t>(x_idx.data[t]) * 4u;
+                acc0 += rb[0] * wx;
+                acc1 += rb[1] * wx;
+                acc2 += rb[2] * wx;
+                acc_a += rb[3] * wx;
+            }
+#endif
+            double total = wys * x_sum.data[ox];
+            if (total < 1e-9) total = 1e-9;
+            uint8_t* out_px = drow + static_cast<size_t>(ox) * 4u;
+            if (acc_a > 0.0) {
+                double r = std::floor(acc0 / acc_a + 0.5);
+                double g = std::floor(acc1 / acc_a + 0.5);
+                double b = std::floor(acc2 / acc_a + 0.5);
+                if (r > 255.0) r = 255.0;
+                if (g > 255.0) g = 255.0;
+                if (b > 255.0) b = 255.0;
+                out_px[0] = static_cast<uint8_t>(r);
+                out_px[1] = static_cast<uint8_t>(g);
+                out_px[2] = static_cast<uint8_t>(b);
+            } else {
+                out_px[0] = 0u;
+                out_px[1] = 0u;
+                out_px[2] = 0u;
+            }
+            double oa = std::floor(acc_a / total + 0.5);
+            if (oa > 255.0) oa = 255.0;
+            out_px[3] = static_cast<uint8_t>(oa);
+        }
+    }
+
+    std::free(row_buf);
+    y_off.destroy(); y_cnt.destroy(); y_idx.destroy(); y_wt.destroy(); y_sum.destroy();
+    x_off.destroy(); x_cnt.destroy(); x_idx.destroy(); x_wt.destroy(); x_sum.destroy();
     return 0;
 }

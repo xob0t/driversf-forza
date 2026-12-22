@@ -218,9 +218,9 @@ def _pieces(vid: np.ndarray) -> list[np.ndarray]:
     """Triangle index arrays of the connected pieces of a welded mesh."""
     if not len(vid):
         return []
-    parent = np.arange(vid.max() + 1)
+    parent = list(range(int(vid.max()) + 1))
 
-    def find(a):
+    def find(a: int) -> int:
         root = a
         while parent[root] != root:
             root = parent[root]
@@ -228,13 +228,15 @@ def _pieces(vid: np.ndarray) -> list[np.ndarray]:
             parent[a], a = root, parent[a]
         return root
 
-    for a, b, c in vid:
+    for a, b, c in vid.tolist():
         ra = find(a)
-        for v in (b, c):
-            rv = find(v)
-            if rv != ra:
-                parent[rv] = ra
-    roots = np.array([find(v) for v in vid[:, 0]])
+        rb = find(b)
+        if rb != ra:
+            parent[rb] = ra
+        rc = find(c)
+        if rc != ra:
+            parent[rc] = ra
+    roots = np.fromiter((find(v) for v in vid[:, 0].tolist()), dtype=np.intp, count=len(vid))
     return [np.nonzero(roots == r)[0] for r in np.unique(roots)]
 
 
@@ -501,18 +503,20 @@ def _ray_hits_mesh(orig: np.ndarray, direction: np.ndarray, tris: np.ndarray) ->
 
 
 def _piece_vpos(t: np.ndarray, pvid: np.ndarray) -> dict[int, np.ndarray]:
-    vsum: dict[int, np.ndarray] = {}
-    vcnt: dict[int, int] = {}
-    for li in range(len(pvid)):
-        for k in range(3):
-            v = int(pvid[li, k])
-            if v not in vsum:
-                vsum[v] = t[li, k].copy()
-                vcnt[v] = 1
-            else:
-                vsum[v] += t[li, k]
-                vcnt[v] += 1
-    return {v: vsum[v] / vcnt[v] for v in vsum}
+    flat_v = pvid.ravel()
+    if not len(flat_v):
+        return {}
+    u_v, inv = np.unique(flat_v, return_inverse=True)
+    flat_p = t.reshape(-1, 3)
+    cnt = np.bincount(inv).astype(np.float64)
+    pos_u = np.column_stack(
+        (
+            np.bincount(inv, weights=flat_p[:, 0]) / cnt,
+            np.bincount(inv, weights=flat_p[:, 1]) / cnt,
+            np.bincount(inv, weights=flat_p[:, 2]) / cnt,
+        )
+    )
+    return {int(v): pos_u[i] for i, v in enumerate(u_v.tolist())}
 
 
 def _classify_edges(
@@ -521,10 +525,9 @@ def _classify_edges(
     """Classify welded edges of a piece into non-convex flood-fill links, concave/convex counts,
     and open boundary half-edges."""
     edges: dict[tuple[int, int], list[tuple[int, int, int, int]]] = defaultdict(list)
-    for li, (a, b, c) in enumerate(pvid):
-        if area[li] < 1e-10:
+    for li, ((ia, ib, ic), a_val) in enumerate(zip(pvid.tolist(), area.tolist(), strict=True)):
+        if a_val < 1e-10:
             continue
-        ia, ib, ic = int(a), int(b), int(c)
         for u, v, opp in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib)):
             if u != v:
                 edges[(u, v) if u < v else (v, u)].append((li, u, v, opp))
@@ -533,30 +536,46 @@ def _classify_edges(
     concave = np.zeros(len(pvid), dtype=int)
     convex = np.zeros(len(pvid), dtype=int)
     open_edges: list[tuple[int, int]] = []
+    pairs_list: list[tuple[int, int, int, int, int, int]] = []
     for inc in edges.values():
         if len(inc) == 1:
             open_edges.append((inc[0][1], inc[0][2]))
+        elif len(inc) == 2 and inc[0][1] != inc[1][1]:
+            (t0, u0, v0, opp0), (t1, _u1, _v1, opp1) = inc
+            pairs_list.append((t0, u0, v0, opp0, t1, opp1))
+    if not pairs_list:
+        return non_convex, concave, convex, open_edges
+    n_p = len(pairs_list)
+    pu = np.array([vpos[p[1]] for p in pairs_list], dtype=np.float64)
+    pv = np.array([vpos[p[2]] for p in pairs_list], dtype=np.float64)
+    po0 = np.array([vpos[p[3]] for p in pairs_list], dtype=np.float64)
+    po1 = np.array([vpos[p[5]] for p in pairs_list], dtype=np.float64)
+    t0_arr = np.fromiter((p[0] for p in pairs_list), dtype=np.intp, count=n_p)
+    t1_arr = np.fromiter((p[4] for p in pairs_list), dtype=np.intp, count=n_p)
+    e_vec = pv - pu
+    elen = np.sqrt((e_vec * e_vec).sum(axis=1))
+    d1 = po1 - pu
+    d0 = po0 - pu
+    c1 = np.cross(d1, e_vec)
+    c0 = np.cross(d0, e_vec)
+    safe_el = np.where(elen >= 1e-9, elen, 1.0)
+    h1 = np.sqrt((c1 * c1).sum(axis=1)) / safe_el
+    h0 = np.sqrt((c0 * c0).sum(axis=1)) / safe_el
+    s01 = (d1 * normals[t0_arr]).sum(axis=1) / np.maximum(h1, 1e-9)
+    s10 = (d0 * normals[t1_arr]).sum(axis=1) / np.maximum(h0, 1e-9)
+    for idx_e in range(n_p):
+        if float(elen[idx_e]) < 1e-9:
             continue
-        if len(inc) != 2 or inc[0][1] == inc[1][1]:
-            continue
-        (t0, u0, v0, opp0), (t1, _u1, _v1, opp1) = inc
-        pu = vpos[u0]
-        e_vec = vpos[v0] - pu
-        elen = float(np.linalg.norm(e_vec))
-        if elen < 1e-9:
-            continue
-        h1 = float(np.linalg.norm(np.cross(vpos[opp1] - pu, e_vec))) / elen
-        h0 = float(np.linalg.norm(np.cross(vpos[opp0] - pu, e_vec))) / elen
-        s01 = float(np.dot(vpos[opp1] - pu, normals[t0])) / max(h1, 1e-9)
-        s10 = float(np.dot(vpos[opp0] - pu, normals[t1])) / max(h0, 1e-9)
-        if s01 < -RIM_DIHEDRAL or s10 < -RIM_DIHEDRAL:
-            if s01 < -RIM_DIHEDRAL and s10 < -RIM_DIHEDRAL:
+        t0, t1 = int(t0_arr[idx_e]), int(t1_arr[idx_e])
+        v01, v10 = float(s01[idx_e]), float(s10[idx_e])
+        if v01 < -RIM_DIHEDRAL or v10 < -RIM_DIHEDRAL:
+            if v01 < -RIM_DIHEDRAL and v10 < -RIM_DIHEDRAL:
                 convex[t0] += 1
                 convex[t1] += 1
         else:
             non_convex[t0].append(t1)
             non_convex[t1].append(t0)
-            if s01 > RIM_DIHEDRAL or s10 > RIM_DIHEDRAL:
+            if v01 > RIM_DIHEDRAL or v10 > RIM_DIHEDRAL:
                 concave[t0] += 1
                 concave[t1] += 1
     return non_convex, concave, convex, open_edges
@@ -619,21 +638,17 @@ def _measure_loop(
     pts = np.array([vpos[v] for v in comp])
     # Exact when a coordinate is constant across the loop, vertex-order-independent otherwise.
     p0 = np.where((pts == pts[0]).all(axis=0), pts[0], pts.mean(axis=0))
-    vec_a = np.zeros(3)
-    for u, v in comp_edges:
-        vec_a += 0.5 * np.cross(vpos[u] - p0, vpos[v] - p0)
-    vec_a *= sign
+    du = np.array([vpos[u] for u, _ in comp_edges], dtype=np.float64) - p0
+    dv = np.array([vpos[v] for _, v in comp_edges], dtype=np.float64) - p0
+    cr = np.cross(du, dv)
+    vec_a = (0.5 * cr).sum(axis=0) * sign
     amag = float(np.linalg.norm(vec_a))
     if amag < 1e-6:
         return None
     normal = vec_a / amag
-    num = np.zeros(3)
-    den = 0.0
-    for u, v in comp_edges:
-        du, dv = vpos[u] - p0, vpos[v] - p0
-        tri_a = 0.5 * float(np.dot(np.cross(du, dv), normal)) * sign
-        num += tri_a * ((du + dv) / 3.0)
-        den += tri_a
+    tri_a = 0.5 * (cr @ normal) * sign
+    den = float(tri_a.sum())
+    num = (tri_a[:, None] * ((du + dv) / 3.0)).sum(axis=0)
     centre = p0 + num / den if abs(den) > 1e-8 else pts.mean(axis=0)
     _, sv, vh = np.linalg.svd(pts - centre)
     planarity = float(sv[2] / max(sv[0], 1e-9))

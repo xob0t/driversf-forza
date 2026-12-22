@@ -529,6 +529,11 @@ def _eigen_sym3(m):
 
 def _covariance(vectors, centre=(0.0, 0.0, 0.0)):
     n = len(vectors)
+    if n > 16:
+        import numpy as np
+
+        d = np.asarray(vectors, dtype=np.float64) - np.asarray(centre, dtype=np.float64)
+        return ((d.T @ d) / n).tolist()
     return [[sum((p[i] - centre[i]) * (p[j] - centre[j]) for p in vectors) / n for j in range(3)] for i in range(3)]
 
 
@@ -677,16 +682,14 @@ def _wheel_candidates(pts: list[tuple]):
 def rim_scatter(w: Wheel, rim: list[tuple]) -> float:
     """How far `rim` is from a circle: RMS of its radial misfit plus RMS of its
     spread along the axis (m)."""
-    radial, along = [], []
-    for p in rim:
-        d = _sub(p, w.centre)
-        a = _dot(d, w.axis)
-        radial.append(math.sqrt(max(0.0, _dot(d, d) - a * a)) - w.radius)
-        along.append(a)
-    mean = sum(along) / len(along)
-    return math.sqrt(sum(x * x for x in radial) / len(radial)) + math.sqrt(
-        sum((x - mean) ** 2 for x in along) / len(along)
-    )
+    import numpy as np
+
+    d = np.asarray(rim, dtype=np.float64) - np.asarray(w.centre, dtype=np.float64)
+    ax = np.asarray(w.axis, dtype=np.float64)
+    along = d @ ax
+    radial = np.sqrt(np.maximum(0.0, (d * d).sum(axis=1) - along * along)) - w.radius
+    mean = float(along.mean())
+    return math.sqrt(float((radial * radial).mean())) + math.sqrt(float(((along - mean) ** 2).mean()))
 
 
 def fit_wheel_points(pts: list[tuple]) -> Wheel:
@@ -740,25 +743,34 @@ def fit_rim_circle(pts: list[tuple], axis) -> Wheel:
     16-gon rim, three flat spokes): the middle of the rim's extent, which
     _fit_rim takes, follows the vertex that sticks out furthest, and its refits
     walked 6 cm off the E36's ring; a circle through all rim points doesn't."""
+    import numpy as np
+
+    pts_arr = np.asarray(pts, dtype=np.float64)
     centre, axis = _mean(pts), _norm(axis)
     r = 0.0
     for _ in range(CIRCLE_REFITS):
         u = _norm(_cross(axis, (1, 0, 0)) if abs(axis[0]) < 0.9 else _cross(axis, (0, 1, 0)))
         v = _cross(axis, u)
-        rel = [_sub(p, centre) for p in pts]
-        radial = [math.sqrt(max(0.0, _dot(d, d) - _dot(d, axis) ** 2)) for d in rel]
-        r_max = max(radial)
-        rim = [d for d, q in zip(rel, radial) if q >= 0.75 * r_max]
-        if len(rim) < 3:
+        rel = pts_arr - np.asarray(centre, dtype=np.float64)
+        ax_arr = np.asarray(axis, dtype=np.float64)
+        along = rel @ ax_arr
+        radial = np.sqrt(np.maximum(0.0, (rel * rel).sum(axis=1) - along * along))
+        r_max = float(radial.max())
+        keep = radial >= 0.75 * r_max
+        if int(keep.sum()) < 3:
             break
+        rim_arr = rel[keep]
+        xs = rim_arr @ np.asarray(u, dtype=np.float64)
+        ys = rim_arr @ np.asarray(v, dtype=np.float64)
         try:
-            cu, cv, r = _plane_circle([_dot(d, u) for d in rim], [_dot(d, v) for d in rim])
+            cu, cv, r = _plane_circle(xs.tolist(), ys.tolist())
         except ZeroDivisionError:
             break
-        depth = sum(_dot(d, axis) for d in rim) / len(rim)
+        depth = float(along[keep].mean())
         moved = _add(_add(_scale(u, cu), _scale(v, cv)), _scale(axis, depth))
         centre = _add(centre, moved)
-        plane = _norm(_eigen_sym3(_covariance(rim, _mean(rim)))[0][1])
+        rm = rim_arr - rim_arr.mean(axis=0)
+        plane = _norm(_eigen_sym3(((rm.T @ rm) / len(rm)).tolist())[0][1])
         axis = plane if _dot(plane, axis) >= 0 else _scale(plane, -1)
         if math.sqrt(_dot(moved, moved)) < CIRCLE_SETTLED:
             break
@@ -806,7 +818,6 @@ def align_main_wheel(section: carbin.Section, target: Wheel) -> tuple[carbin.Sec
     cockpit wheel, the 1993 Skyline's 17 cm. Returns (None, report) when the main
     wheel can't be fitted."""
     import copy
-    import dataclasses
 
     main = fit_main_wheel(section, target)
     if main is None:
@@ -824,13 +835,41 @@ def align_main_wheel(section: carbin.Section, target: Wheel) -> tuple[carbin.Sec
     q = quat_from_to(main.axis, target.axis)
     k = target.radius / main.radius
 
-    def move(v):
-        p = quat_rotate(q, _scale(_sub(v.position, main.centre), k))
-        return dataclasses.replace(v, position=_add(target.centre, p), normal=quat_rotate(q, v.normal))
+    def _transform_pool(pool):
+        if not pool:
+            return []
+        if isinstance(pool, carbin._VertexPool) and pool._arrays is not None and pool._items is None:
+            import numpy as np
+
+            pos, nrm, uv0, uv1, ao = pool._arrays
+            qx, qy, qz, qw = q
+            qv = np.array((qx, qy, qz), dtype=np.float64)
+            mc = np.asarray(main.centre, dtype=np.float64)
+            tc = np.asarray(target.centre, dtype=np.float64)
+            scaled = (pos - mc) * k
+            tp = np.cross(qv, scaled) * 2.0
+            new_pos = tc + scaled + tp * qw + np.cross(qv, tp)
+            tn = np.cross(qv, nrm) * 2.0
+            new_nrm = nrm + tn * qw + np.cross(qv, tn)
+            return carbin._VertexPool(
+                arrays=(new_pos, new_nrm, uv0, uv1, ao),
+                extra_arr=pool._extra_arr,
+                position_step=None,
+            )
+        return [
+            carbin.Vertex(
+                _add(target.centre, quat_rotate(q, _scale(_sub(v.position, main.centre), k))),
+                v.uv0,
+                v.uv1,
+                quat_rotate(q, v.normal),
+                v.extra,
+            )
+            for v in pool
+        ]
 
     out = copy.copy(section)
-    out.lod_vertices = [move(v) for v in section.lod_vertices]
-    out.lod0_vertices = [move(v) for v in section.lod0_vertices]
+    out.lod_vertices = _transform_pool(section.lod_vertices)
+    out.lod0_vertices = _transform_pool(section.lod0_vertices)
     return out, report
 
 
