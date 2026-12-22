@@ -1,0 +1,206 @@
+"""Offline FH4 stock export and paired PC STR fixtures."""
+
+import contextlib
+import json
+import sqlite3
+import struct
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from dsfforza.build import fh4
+from dsfforza.formats import fh4_db
+
+
+def section(entries):
+    buf = bytearray()
+    records = bytearray()
+    for key, value in entries:
+        records.extend(struct.pack("<II", key, len(buf)))
+        buf.extend((value + "\0").encode("utf-16-le"))
+    return struct.pack("<III", len(records) + len(buf), len(buf), len(records) // 8) + records + buf
+
+
+def table(name, pairs):
+    values = section((fh4_db.string_id(k), v) for k, v in pairs)
+    labels = section((fh4_db.string_id(k), k) for k, _ in reversed(pairs))
+    return struct.pack("<2s128sHII", b"\0\4", name.encode(), 2, 140, 140 + len(values)) + values + labels
+
+
+DISPLAY = "IDS_DisplayName_424"
+SHORT = "IDS_ModelShort_424"
+CARS = table("Data_Car", [(DISPLAY, "RX-7"), (SHORT, "Mazda RX-7 \u201997")])
+MAKES = table("List_CarMake", [("IDS_DisplayName_26", "Mazda")])
+
+
+class StringTables(unittest.TestCase):
+    def test_hash_and_order(self):
+        self.assertEqual(fh4_db.string_id("Data_Car"), 0x434455F2)
+        self.assertEqual(fh4_db.string_id("List_CarMake"), 0x788FB611)
+        self.assertEqual(fh4_db.string_id(DISPLAY), 0x7162CA38)
+        self.assertEqual(
+            fh4_db.parse_strings(CARS, "Data_Car"), {0x7162CA38: "RX-7", 0xFDB3AA56: "Mazda RX-7 \u201997"}
+        )
+
+    def test_bad_sections(self):
+        bad_key = bytearray(CARS)
+        bad_key[152] ^= 1
+        odd_offset = bytearray(CARS)
+        odd_offset[156] = 1
+        for data in [
+            b"",
+            MAKES,
+            CARS[:-1],
+            CARS[:-2] + b"xx",
+            bad_key,
+            odd_offset,
+            table("Data_Car", [(SHORT, "a"), (SHORT, "b")]),
+        ]:
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                fh4_db.parse_strings(data, "Data_Car")
+
+
+class Stock(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.cars = root / "cars"
+        self.out = root / "out"
+        self.db = root / "sample #1.sqlite"
+        self.strings = root / "stripped/stringtables/EN.zip"
+        self.strings.parent.mkdir(parents=True)
+        with zipfile.ZipFile(self.strings, "w") as z:
+            z.writestr("Data_Car.str", CARS)
+            z.writestr("List_CarMake.str", MAKES)
+        self.library = self.cars / "_library/scene/tires"
+        self.library.mkdir(parents=True)
+        with zipfile.ZipFile(self.library / "tire_a.zip", "w") as z:
+            z.writestr("TireL_A.modelbin", b"")
+        with zipfile.ZipFile(self.cars / "MAZ_RX7_97.zip", "w"):
+            pass
+        self.sql("""
+            CREATE TABLE Data_Car(Id,MediaName,Year,FrontTireWidthMM,FrontTireAspect,FrontWheelDiameterIN,
+                RearTireWidthMM,RearTireAspect,RearWheelDiameterIN, MakeID, MakeName, DisplayName, ModelShort);
+            INSERT INTO Data_Car VALUES (424,'maz_rx7_97',1997,225.0,50,16,245,45,17,26,NULL,'_&4847093598730242616',NULL);
+            CREATE TABLE List_UpgradeTireCompound(Ordinal, IsStock, TireModelName);
+            INSERT INTO List_UpgradeTireCompound VALUES (424,0,'upgrade'),(424,1,'A');
+            CREATE TABLE List_UpgradeCarBody(Ordinal,IsStock,CarBodyID);
+            INSERT INTO List_UpgradeCarBody VALUES (424,0,2),(424,1,1);
+            CREATE TABLE Data_CarBody(Id, ModelWheelbase);
+            INSERT INTO Data_CarBody VALUES (1,2.392394),(2,3);
+            CREATE TABLE List_UpgradeEngine(Ordinal,IsStock,EngineID);
+            INSERT INTO List_UpgradeEngine VALUES (424,1,10),(424,0,11);
+            CREATE TABLE Data_Engine(Id,Cylinders);
+            INSERT INTO Data_Engine VALUES (10,4),(11,8);
+            CREATE TABLE List_UpgradeEngineCamshaft(EngineID, IsStock, TorqueCurveFullThrottleID);
+            INSERT INTO List_UpgradeEngineCamshaft VALUES (10,1,73),(10,0,74);
+            CREATE TABLE List_TorqueCurve(TorqueCurveID,v0);
+            INSERT INTO List_TorqueCurve VALUES (73,0.5),(74,0.9);
+            CREATE TABLE List_UpgradeDrivetrain(Ordinal,IsStock,DrivetrainID);
+            INSERT INTO List_UpgradeDrivetrain VALUES (424,1,NULL);
+        """)
+        self.row = {"media": "maz_rx7_97", "host": 278}
+        self.enterContext(patch.object(fh4, "reader"))
+        self.enterContext(patch.object(fh4, "scene_file", return_value=SimpleNamespace(ordinal=424)))
+
+    def sql(self, statements):
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.executescript(statements)
+
+    def spec(self, *options):
+        return fh4.specification(
+            fh4.parser().parse_args(
+                ["build", str(self.cars), "--car", "maz_rx7_97", "--out", str(self.out), "--host", "278", *options]
+            )
+        )
+
+    def test_single(self):
+        spec = self.spec("--db", str(self.db))
+        self.assertEqual(spec.display, "1997 Mazda RX-7")
+        self.assertEqual(spec.tyre_model, "a")
+        self.assertEqual(spec.tyre, (225, 50, 16))
+        self.assertEqual(spec.rear_tyre, (245, 45, 17))
+        self.assertEqual(self.spec("--db", str(self.db), "--model", "Example").display, "1997 Mazda Example")
+        self.strings.unlink()
+        manual = self.spec("--db", str(self.db), "--model", "Car", "--make", "Brand", "--tyre-model", "a")
+        self.assertEqual(manual.display, "1997 Brand Car")
+        self.assertIn("manual tyre model", manual.provenance)
+        with self.assertRaisesRegex(ValueError, "--make"):
+            self.spec("--tyre", "195", "50", "16", "--year", "1997", "--tyre-model", "a")
+
+    def test_refresh(self):
+        stale = self.row | {
+            "make": "Old",
+            "model": "Wrong",
+            "tyre_model": "c",
+            "tyre": [1, 2, 3],
+            "speed_kmh": 180,
+            "tach_rpm": 9000,
+            "year": 2000,
+            "ordinal": 424,
+            "provenance": "donor",
+        }
+        fh4.stock(self.cars, self.db, [stale], self.out)
+        (spec,) = fh4.fleet_specs(json.loads((self.out / "specifications.json").read_text()))
+        self.assertEqual((spec.media, spec.display, spec.tyre_model), ("MAZ_RX7_97", "1997 Mazda RX-7", "a"))
+        self.assertEqual((spec.host, spec.speed_kmh, spec.tach_rpm), (278, 180, 9000))
+        self.assertEqual((spec.tyre, spec.rear_tyre), ([225, 50, 16], [245, 45, 17]))
+        self.assertNotIn("donor", spec.provenance)
+        (report,) = json.loads((self.out / "stock.json").read_text())
+        self.assertEqual(report["model_short"], "Mazda RX-7 \u201997")
+        rows = report["rows"]
+        self.assertEqual(rows["Data_CarBody"], [{"Id": 1, "ModelWheelbase": 2.392394}])
+        self.assertEqual(rows["Data_Engine"], [{"Id": 10, "Cylinders": 4}])
+        self.assertEqual(rows["List_TorqueCurve"], [{"TorqueCurveID": 73, "v0": 0.5}])
+        self.assertNotIn("Data_Drivetrain", rows)
+        with self.assertRaises(FileExistsError):
+            fh4.stock(self.cars, self.db, [self.row], self.out)
+
+    def test_malformed_selection(self):
+        for rows in [
+            [],
+            [self.row, self.row],
+            [self.row | {"ordinal": 425}],
+            [self.row | {"host": False}],
+            [self.row | {"speed_kmh": -1}],
+        ]:
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                fh4.stock(self.cars, self.db, rows, self.out)
+            self.assertFalse(self.out.exists())
+
+    def test_invalid_rows(self):
+        for sql, message in [
+            ("UPDATE Data_Car SET DisplayName='_&X'", "reference"),
+            ("UPDATE Data_Car SET DisplayName='_&1'", "Wrong string table"),
+            ("UPDATE Data_Car SET DisplayName='_&4847093598730242617'", "Missing Data_Car"),
+            ("UPDATE Data_Car SET DisplayName=NULL,RearTireAspect=45.5", "Rear tyre"),
+            ("UPDATE Data_Car SET RearTireAspect=45,Year=0", "year"),
+            ("UPDATE Data_Car SET Year=1997; INSERT INTO List_UpgradeTireCompound VALUES(424,1,'A')", "Multiple"),
+            ("DELETE FROM List_UpgradeTireCompound WHERE IsStock=1", "stock tyre"),
+            ("UPDATE Data_Car SET MediaName='Other'", "unique"),
+        ]:
+            self.sql(sql)
+            with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, message):
+                fh4.stock(self.cars, self.db, [self.row], self.out)
+            self.assertFalse(self.out.exists())
+
+    def test_unsupported_tyre(self):
+        with zipfile.ZipFile(self.library / "tire_a.zip", "w") as z:
+            z.writestr("tireLF_a.modelbin", b"")
+        with self.assertRaisesRegex(ValueError, "tireL_"):
+            fh4.stock(self.cars, self.db, [self.row], self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_read_only(self):
+        with fh4_db.connect(self.db) as db, self.assertRaises(sqlite3.OperationalError):
+            db.execute("DELETE FROM Data_Car")
+        self.sql("DROP TABLE Data_Car")
+        with self.assertRaisesRegex(ValueError, "missing Data_Car"):
+            self.spec("--db", str(self.db))
+        self.db.write_bytes(b"invalid")
+        with self.assertRaisesRegex(ValueError, "SQLite 3 export"):
+            self.spec("--db", str(self.db))

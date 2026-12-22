@@ -19,6 +19,7 @@ from dsfforza import REPO
 from dsfforza.build import car_package, dsfcar, gentle, jobpool, port_batch, port_car
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4 import SIZE, Spec, member, palette, read_car, reader, scene_file
+from dsfforza.formats import fh4_db
 from dsfforza.formats.chnk import read_chunk, write_chunk
 from dsfforza.game import game_paths
 from dsfforza.game import gui_assets as gui
@@ -304,47 +305,63 @@ def inventory(cars):
 
 def database_spec(path, media, ordinal):
     """Only use a readable local SQLite export whose two identity fields agree."""
-    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute(
-            """SELECT Year,FrontTireWidthMM,FrontTireAspect,FrontWheelDiameterIN,
-        RearTireWidthMM,RearTireAspect,RearWheelDiameterIN FROM Data_Car
-        WHERE Id=? AND MediaName=? COLLATE NOCASE""",
-            (ordinal, media),
-        ).fetchall()
-        if len(rows) != 1:
-            raise ValueError(f"No unique Data_Car match for {media} ordinal {ordinal}")
-        year, *sizes = rows[0]
-        columns = {row[1].lower() for row in db.execute("PRAGMA table_info(List_UpgradeTireCompound)")}
-        compound = None
-        if "tiremodelname" in columns:
-            stock = db.execute(
-                "SELECT DISTINCT TireModelName FROM List_UpgradeTireCompound WHERE Ordinal=? AND IsStock=1", (ordinal,)
-            ).fetchall()
-            if len(stock) == 1:
-                compound = stock[0][0]
-        return year, tuple(sizes[:3]), tuple(sizes[3:]), compound
+    with fh4_db.connect(path) as db:
+        return fh4_db.dimensions(db, fh4_db.car_row(db, media, ordinal))
+
+
+def _archive(folder, stem):
+    if not isinstance(stem, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", stem):
+        raise ValueError("Supply a car media name without extension")
+    matches = [p for p in folder.glob("*.zip") if p.stem.casefold() == stem.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one archive for {stem} in {folder}")
+    return matches[0]
+
+
+def _compound(cars, model, media):
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", model):
+        raise ValueError(f"{media}: expected one stock tyre model, or use --tyre-model with build")
+    path = _archive(cars / "_library/scene/tires", f"tire_{model}")
+    with zipfile.ZipFile(path) as z:
+        member(z, f"tireL_{model}.modelbin")
+    return path.stem.removeprefix("tire_")
+
+
+def _strings(cars):
+    return fh4_db.Strings(cars.parent / "stripped/stringtables/EN.zip")
+
+
+def _metadata(args, media, ordinal):
+    if not args.db:
+        if not args.make or not args.model:
+            raise ValueError("Supply --make and --model with --tyre")
+        tyre = tuple(args.tyre)
+        rear = tuple(args.rear_tyre) if args.rear_tyre else tyre
+        return args.make, args.model, args.year, tyre, rear, None, "manual"
+    if args.rear_tyre:
+        raise ValueError("--rear-tyre requires --tyre")
+    with fh4_db.connect(args.db) as db:
+        car = fh4_db.car_row(db, media, ordinal)
+        year, tyre, rear, compound = fh4_db.dimensions(db, car)
+        if args.year is not None and args.year != year:
+            raise ValueError("Year disagrees with Data_Car")
+        make, model = args.make, args.model
+        provenance = args.db.name
+        if not make or not model:
+            make, model, _ = _strings(args.cars).names(car, make=make, model=model)
+            provenance += " + EN.zip"
+        if args.make:
+            provenance += " + manual make"
+        if args.model:
+            provenance += " + manual model"
+        return make, model, year, tyre, rear, compound, provenance
 
 
 def specification(args):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.car):
-        raise ValueError("Supply a car media name without extension")
-    matches = [p for p in args.cars.glob("*.zip") if p.stem.casefold() == args.car.casefold()]
-    if len(matches) != 1:
-        raise ValueError(f"Expected one archive for {args.car}")
-    path = matches[0]
+    path = _archive(args.cars, args.car)
     with zipfile.ZipFile(path) as z:
-        ordinal = scene_file(reader(), z, args.car).ordinal
-    if args.db:
-        if args.rear_tyre:
-            raise ValueError("--rear-tyre requires --tyre")
-        year, tyre, rear_tyre, model = database_spec(args.db, args.car, ordinal)
-        if args.year is not None and args.year != year:
-            raise ValueError("Year disagrees with Data_Car")
-        provenance = args.db.name
-    else:
-        year, tyre, model = args.year, tuple(args.tyre), None
-        rear_tyre = tuple(args.rear_tyre) if args.rear_tyre else tyre
-        provenance = "manual"
+        ordinal = scene_file(reader(), z, path.stem).ordinal
+    make, display, year, tyre, rear_tyre, model, provenance = _metadata(args, path.stem, ordinal)
     if not year or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in (*tyre, *rear_tyre)):
         raise ValueError("Provide the model year and a positive tyre size")
     if args.tyre_model:
@@ -352,13 +369,15 @@ def specification(args):
         provenance += " + manual tyre model"
     if not model or not re.fullmatch(r"[A-Za-z0-9_-]+", model):
         raise ValueError("Supply --tyre-model from the installed tire_<model>.zip library")
+    if args.db:
+        model = _compound(args.cars, model, path.stem)
     if any(x is not None and (not math.isfinite(x) or x <= 0) for x in (args.speed_kmh, args.tach_rpm)):
         raise ValueError("Dial endpoints must be finite and positive")
     return Spec(
         path.stem,
         ordinal,
-        args.make,
-        args.model,
+        make,
+        display,
         year,
         args.host,
         tyre,
@@ -399,6 +418,50 @@ def fleet_specs(rows):
                 raise ValueError(f"Invalid dial endpoint for {spec.media}")
         specs.append(spec)
     return specs
+
+
+def _stock_car(cars, ns, db, strings, source, row):
+    path = _archive(cars, row.get("media"))
+    with zipfile.ZipFile(path) as z:
+        ordinal = scene_file(ns, z, path.stem).ordinal
+    expected = row.get("ordinal", ordinal)
+    if type(expected) is not int or expected != ordinal:
+        raise ValueError(f"{path.stem}: expected ordinal {expected}, found {ordinal}")
+    car = fh4_db.car_row(db, path.stem, ordinal)
+    make, model, short = strings.names(car)
+    year, front, rear, compound = fh4_db.dimensions(db, car)
+    spec = Spec(
+        path.stem,
+        ordinal,
+        make,
+        model,
+        year,
+        row.get("host"),
+        list(front),
+        _compound(cars, compound, path.stem),
+        source + " + EN.zip",
+        row.get("speed_kmh"),
+        row.get("tach_rpm"),
+        list(rear),
+    )
+    return asdict(spec), {"media": path.stem, "model_short": short, "rows": fh4_db.source_rows(db, car)}
+
+
+def stock(cars, database, rows, out):
+    """Refresh source metadata, retaining only the selected hosts and measured dial endpoints."""
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Supply a nonempty list of FH4 selections with media and host")
+    ns = reader()
+    strings = _strings(cars)
+    with fh4_db.connect(database) as db:
+        pairs = [_stock_car(cars, ns, db, strings, database.name, row) for row in rows]
+    specs, reports = zip(*pairs, strict=True)
+    fleet_specs(list(specs))
+    manifest = json.dumps(specs, indent=2, allow_nan=False)
+    report = json.dumps(reports, indent=2, allow_nan=False)
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "stock.json").write_text(report, encoding="utf-8")
+    (out / "specifications.json").write_text(manifest, encoding="utf-8")
 
 
 def _fleet_worker(task):
@@ -472,13 +535,19 @@ def parser():
     batch.add_argument("--manifest", type=Path, required=True)
     batch.add_argument("--out", type=Path, required=True, help="Fresh fleet output directory")
     batch.add_argument("--jobs", type=int, default=1)
-    for cmd in (survey, build, batch):
+    refresh = commands.add_parser("stock", help="Refresh fleet metadata from a readable FH4 SQLite export")
+    refresh.add_argument("--manifest", type=Path, required=True, help="JSON array with media and DSF host per car")
+    refresh.add_argument("--db", type=Path, required=True)
+    refresh.add_argument(
+        "--out", type=Path, required=True, help="Fresh directory for specifications.json and stock.json"
+    )
+    for cmd in (survey, build, batch, refresh):
         cmd.add_argument("cars", type=Path, help="FH4 media/cars folder")
     build.add_argument("--car", required=True, help="Archive stem, as listed")
     build.add_argument("--out", type=Path, required=True, help="Fresh local output directory")
     build.add_argument("--host", type=int, required=True, help="Vanilla DSF host for physics and sound")
-    build.add_argument("--make", required=True)
-    build.add_argument("--model", required=True)
+    build.add_argument("--make", help="Required with --tyre. Overrides the localized FH4 name with --db")
+    build.add_argument("--model", help="Required with --tyre. Overrides the localized FH4 name with --db")
     build.add_argument("--year", type=int, help="Required with --tyre")
     src = build.add_mutually_exclusive_group(required=True)
     src.add_argument(
@@ -511,6 +580,10 @@ def main(argv=None):
         if args.command == "list":
             with jobpool.acquire("FH4 inventory"):
                 print(json.dumps(list(inventory(args.cars)), indent=2))
+            return
+        if args.command == "stock":
+            with jobpool.acquire("FH4 stock"):
+                stock(args.cars, args.db, json.loads(args.manifest.read_text(encoding="utf-8-sig")), args.out)
             return
         if args.command == "fleet":
             specs = fleet_specs(json.loads(args.manifest.read_text(encoding="utf-8-sig")))
