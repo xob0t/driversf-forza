@@ -72,10 +72,10 @@ and the 2201 boundary. The Python and Lua tests exercise allocation and
 capability refusal, 2048 selectable cars, glyph and picture planning,
 and a full-size side file.
 
-The two isolated VM runs use a local stress overlay. Its `cars.txt` gives
+The isolated VM runs use a local stress overlay. Its `cars.txt` gives
 every free ID a package entry, with five real package files reused across
 the 2048 slots. The overlay supplies one distinct picture key per slot
-and 64 makers of 32 cars. This exercises the actual table sizes and UI.
+and 64 groups of 32 added cars. This exercises the actual table sizes and UI.
 It does not establish that 2048 distinct source conversions exist or
 that their individual assets all work.
 
@@ -86,3 +86,14 @@ that their individual assets all work.
   control and cockpit view. The save test set IDs 999/1000/1266/2200.
   `savecheck` found unlocked, owned, new, driven and Take a Ride for all
   four in the side file.
+- `vm2-20261222-202000` (confirmed-runtime). Loaded the first run's
+  save and checked all four IDs before further writes. Unlocked, owned,
+  new and driven were true for each. Loaded 64 maker and 2048 plate
+  glyphs on ten extra pages and 2048 distinct picture keys. In the
+  isolated guest, set unlocked and owned for the registered package IDs.
+  Read back 2048 loaded, 2048 selectable and 2048 owned. The actual
+  vehicles screen showed 2188/2188 owned (`menu-01.png`, 140 stock).
+  The saved profile contained all 2048 flag pairs, 153 in the stock
+  range and 1895 in the side file. No additional ID appeared in the
+  stock owned list. The input profile already had 15 values outside
+  the expected range in that list, unchanged after both runs.
