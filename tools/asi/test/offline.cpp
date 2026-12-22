@@ -240,7 +240,7 @@ static int mismatch_test()
     CHECK(*(unsigned*)(0x006C7D90 + 1) == 0x3728);                     // garage object size vanilla
     CHECK(*(unsigned*)(0x006C54C2 + 2) == 0x20FC && *(unsigned*)(0x006C57F3 + 2) == 0x31DC);  // groups vanilla
     CHECK(*(unsigned*)0x00E18B1C != 0x006C55A0);                       // big groups are their own set
-    CHECK(*(unsigned*)(0x006C587C + 2) == 1000);                       // the list patch still applies
+    CHECK(*(unsigned*)(0x006C587C + 2) == 2201);                       // the list patch still applies
     CHECK(*(int*)0x0070D72B == (int)(0x00ADA7F0 - 0x0070D72F));        // hud: picture-slot calls vanilla
     CHECK(*(BYTE*)0x00B41BC4 == 0x8B && *(BYTE*)0x00B41BCA == 0xFF);   // hud: sprite3d draw site vanilla
     CHECK(*(BYTE*)0x006C6855 == 0xE8 && *(int*)0x006C6856 != (int)(0x006C40C0 - 0x006C685A));  // text sites on
@@ -335,7 +335,13 @@ int main(int argc, char** argv)
     CHECK(test(list, nullptr, 8000000 + 1, 0) == 1);  // garage list active
     CHECK(test(list, nullptr, 8000000 + 0x1000 + 41, 0) == 1);
     CHECK(test(list, nullptr, 8000000 + 0x2000 + 999, 0) == 1);
-    CHECK(test(list, nullptr, 8000000 + 0x2000 + 1000, 0) == 0);
+    CHECK(test(list, nullptr, 8000000 + 0x2000 + 1000, 0) == 1);
+    CHECK(test(list, nullptr, 8000000 + 0x2000 + 2200, 0) == 1);
+    CHECK(test(list, nullptr, 8000000 + 0x2000 + 2201, 0) == 0);
+    int* high = slot(list, nullptr, 2200);
+    CHECK(high && high[0] == 2200 && high != b);
+    high[1] = 3;
+    CHECK(test(list, nullptr, 2200, 0) == 1 && test(list, nullptr, 2200, 1) == 1);
     CHECK(test(list, nullptr, 8000000 + 2, 0) == 0);           // [archive] packages=0: no car packages
     CHECK(test(list, nullptr, 8000000 + 0x4000 + 1, 0) == 0);  // nor a package of ID 1
     CHECK(test(list, nullptr, 8000000 + 0x5000, 0) == 0);      // past the magic range: the flag list's answer
@@ -350,6 +356,8 @@ int main(int argc, char** argv)
     SlotFn owned = (SlotFn)0x0050A500;
     int* o1 = owned(stats, nullptr, 200);
     CHECK(o1 == stats + 0xBDC / 4 && *o1 == 200);
+    int* last = owned(stats, nullptr, 2200);
+    CHECK(last && (last < stats || last >= stats + sizeof stats / 4) && *last == 2200);
     int* o2 = owned(stats, nullptr, 700);
     CHECK(o2 && (o2 < stats || o2 >= stats + sizeof stats / 4) && *o2 == 700);
 
@@ -359,13 +367,15 @@ int main(int argc, char** argv)
     ride(stats, nullptr, 33);
     CHECK(stats[(0x558 >> 2) + 1] == 2);
     ride(stats, nullptr, 700);
+    ride(stats, nullptr, 2200);
+    ride(stats, nullptr, 2201);
     ride(stats, nullptr, 5000);
     int nonzero = 0;
     for (int i = 0; i < (int)(sizeof stats / 4); i++) nonzero += stats[i] != 0;
     CHECK(nonzero == 1);
 
     // Garage list loop bounds and sort-key table.
-    CHECK(*(unsigned*)(0x006C587C + 2) == 1000 && *(unsigned*)(0x006C5A55 + 2) == 1000);
+    CHECK(*(unsigned*)(0x006C587C + 2) == 2201 && *(unsigned*)(0x006C5A55 + 2) == 2201);
     CHECK(*(BYTE*)0x006C57FB == 0xBD);
 
     // Maker groups past 20 cars: FUN_006C5740 files cars (equal sort keys: in
@@ -391,6 +401,8 @@ int main(int argc, char** argv)
         int copy[0x6C / 4];
         (*(CopyFn*)0x00E18B20)(garage, nullptr, 0, copy);
         CHECK(copy[20] == 30 && copy[0] == 1 && strcmp((char*)copy + 0x54, "OFFLINE A") == 0);
+        for (int id = 153; id <= 2200; id++) add(garage, nullptr, g0, id);
+        CHECK(g0[20] == 2078 && car(garage, nullptr, 0, 2077) == 2200);
     }
 
     // The maker menu's per-car check (call at 0x007111D1 to FUN_00710DA0) for car i of a

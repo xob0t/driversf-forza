@@ -10,13 +10,12 @@
 #include <initializer_list>
 #include "game_addrs.h"
 #include "patch.h"
-
-bool archive_package_loaded(int id);
+#include "shared.h"
 uint32_t slots_expected();  // mod_archive.cpp: the kind-0 vehicle slots the game has (or will have)
 
 namespace {
-// Package base IDs stay below 1000; 59 AI sets, five frequencies, byte range indices.
-constexpr uint32_t kModels = 1000, kMaxRows = 59 * 5 * 256;
+// Package base IDs index these tables; 59 AI sets, five frequencies, byte range indices.
+constexpr uint32_t kModels = kModelCount, kMaxRows = 59 * 5 * 256;
 const char kFeatureMarker[] = "DSFCARS-TRAFFIC-POOLS: 2";
 // 005A6D20: +5B0..+998 stores 50 twenty-byte nontraffic nodes.
 constexpr uint32_t kNodes = (0x998 - 0x5B0) / 20;

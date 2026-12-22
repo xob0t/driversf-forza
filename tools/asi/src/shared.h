@@ -4,6 +4,12 @@
 
 #include <stdint.h>
 
+// Installed package IDs, including the upper bound. The vanilla archive owns
+// 150 IDs, Felony Rework reserves two, and the virtual garage has 2048 pictures.
+// Keep this in step with car_manager.py. See research/roster-2k.md.
+enum { kModelCount = 1 + 150 + 2 + 2048 };
+static_assert(kModelCount <= 0x1000, "VSCT lookup masks base model IDs to 12 bits");
+
 // mod_garage: the number of car cards the vehicles screen's car list fills at
 // most for the group it shows (vanilla 20; 19 while a group of 20 or more cars
 // is shown through a window, which keeps card 20's Header_Sprite_20 free).

@@ -743,7 +743,7 @@ uint32_t pkg_load_list(const char* base, const char* list)
         dsf_log("packages: no list %s; no car packages", list);
         return 0;
     }
-    const uint32_t kMaxPkgs = 999;  // one per base model ID (1..999)
+    const uint32_t kMaxPkgs = kModelCount - 1;  // one per base model ID
     if (!g_pkgs) g_pkgs = (Pkg*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kMaxPkgs * sizeof(Pkg));
     char line[512];
     int lineno = 0;
@@ -759,8 +759,8 @@ uint32_t pkg_load_list(const char* base, const char* list)
         size_t len = strcspn(end, "\r\n");
         end[len] = 0;
         while (len && (end[len - 1] == ' ' || end[len - 1] == '\t')) end[--len] = 0;
-        if (id < 1 || id > 999 || !*end) {
-            dsf_log("packages: %s line %d: '%s' is not \"id path\" with 1 <= id <= 999; left out", list, lineno, s);
+        if (id < 1 || id >= kModelCount || !*end) {
+            dsf_log("packages: %s line %d: '%s' is not \"id path\" with 1 <= id < %d; left out", list, lineno, s, kModelCount);
             continue;
         }
         bool dup = false;
@@ -2081,6 +2081,23 @@ void apply_vehicle_slots(uint8_t* obj)
             obj, slots, slots + others, kSlotHandlers, kPoolBytes / 16);
 }
 
+// Driver.exe 1.04, FUN_005A7FC0. The same request supplies both 16-bit
+// variant keys. Only a successful wide SSLP publish changes the stride, so
+// rejecting a list or failing to allocate the copy keeps vanilla LODs usable.
+// The 12-bit base is the key used by VSCT (0x0086C5C9).
+constexpr uint32_t kOldStride = 1000, kWideStride = 0x1000;
+uint32_t g_lod_stride = kOldStride;
+bool g_wide_packages = false;
+
+void __fastcall h_lod_request(uint8_t* self, void*, uint32_t id)
+{
+    if (self[0x1E]) return;
+    *(uint32_t*)(self + 8) = id;
+    *(uint16_t*)(self + 0x10) = (uint16_t)(id + g_lod_stride);
+    *(uint16_t*)(self + 0x12) = (uint16_t)(id + 2 * g_lod_stride);
+    *(uint32_t*)(self + 0x18) = 0;
+}
+
 // FUN_005A0B50 (thiscall: self = spool object + 4; reader, entry index): SSLP
 // loaded. The vanilla function points self+0x72F4 at the SSLP header and
 // self+0x72F8 at its records. self is the spool object's second base (vtable
@@ -2099,14 +2116,29 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
     if (!g_pkg_first || (Reader*)(self + 0x10) != g_veh_reader) return;
     uint32_t count = *(uint16_t*)(p + 2);
     const uint16_t* rec = (const uint16_t*)(p + 0x1C);
+    g_lod_stride = kOldStride;
+    // A merged archive always uses the disc convention. Validate before
+    // changing any keys, including those of the 150 original vehicles.
+    if (g_wide_packages) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (rec[i * 3 + 2] > 2 || rec[i * 3] / kOldStride != rec[i * 3 + 2]) {
+                dsf_log("packages: incompatible archive SSLP record %u, no car packages", i);
+                g_pkg_failed = true;
+                for (uint32_t j = 0; j < g_pkg_count; j++) g_pkgs[j].listed = false;
+                return;
+            }
+        }
+    }
     uint32_t add = 0;
     for (uint32_t j = 0; j < g_pkg_count; j++) {
         Pkg* q = &g_pkgs[j];
         q->listed = false;
         bool clash = false;
-        for (uint32_t i = 0; i < count && !clash; i++)
-            for (int k = 0; k < 3; k++)
+        for (uint32_t i = 0; i < count && !clash; i++) {
+            if (g_wide_packages) clash = rec[i * 3] % kOldStride == q->id;
+            else for (int k = 0; k < 3; k++)
                 if (rec[i * 3] == q->id + 1000 * k) clash = true;
+        }
         for (uint32_t i = 0; i < j && !clash; i++)
             if (g_pkgs[i].listed && g_pkgs[i].id == q->id) clash = true;
         if (clash) {
@@ -2146,11 +2178,18 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
         return;
     }
     memcpy(sslp, p, 0x1C + count * 6);
-    uint16_t* out = (uint16_t*)(sslp + 0x1C) + count * 3;
+    uint16_t* out = (uint16_t*)(sslp + 0x1C);
+    if (g_wide_packages) {
+        g_lod_stride = kWideStride;
+        for (uint32_t i = 0; i < count; i++)
+            out[i * 3] = (uint16_t)(rec[i * 3] % kOldStride + kWideStride * rec[i * 3 + 2]);
+        dsf_log("packages: remapped %u vehicle spool keys, LOD stride %u", count, g_lod_stride);
+    }
+    out += count * 3;
     for (uint32_t j = 0; j < g_pkg_count; j++) {
         if (!g_pkgs[j].listed) continue;
         for (uint16_t k = 0; k < 3; k++) {
-            out[0] = (uint16_t)(g_pkgs[j].id + 1000 * k);
+            out[0] = (uint16_t)(g_pkgs[j].id + g_lod_stride * k);
             out[1] = (uint16_t)(g_pkg_first + 3 * j + k);
             out[2] = k;
             out += 3;
@@ -3189,19 +3228,24 @@ static bool patch_fchunk_sites()
 
 static bool patch_package_sites()
 {
-    Hook hooks[3] = {
+    g_wide_packages = false;
+    for (uint32_t j = 0; j < g_pkg_count; j++)
+        if (g_pkgs[j].id >= kOldStride) g_wide_packages = true;
+    const int n = g_wide_packages ? 4 : 3;
+    Hook hooks[4] = {
         {0x005A13C4, (void*)h_spool_open, 5, {}, true},
         {0x005A0B50, (void*)h_sslp_load, 5, {}, false},
         {0x0086C630, (void*)h_vsct_load, 5, {}, false},
+        {0x005A7FC0, (void*)h_lod_request, 6, {0x80, 0x79, 0x1E, 0, 0x75, 0x21}, false},
     };
     memcpy(hooks[0].old, kOpenExpect, 5);
     memcpy(hooks[1].old, kSslpExpect, 5);
     memcpy(hooks[2].old, kVsctExpect, 5);
-    if (!hooks_match("packages: sites", hooks, 3)) {
+    if (!hooks_match("packages: sites", hooks, n)) {
         dsf_log("packages: 005A13C4/005A0B50/0086C630 are not the vanilla code; no car packages");
         return false;
     }
-    if (!apply_hooks("packages: sites", hooks, 3)) return false;
+    if (!apply_hooks("packages: sites", hooks, n)) return false;
     dsf_log("packages: 005A13C4 spool open, 005A0B50 SSLP load, 0086C630 VSCT load hooked; %u car packages",
             g_pkg_count);
     g_pkg_sites = true;
@@ -3219,6 +3263,8 @@ static void pkg_drop_all()
     g_pkg_first = 0;
     g_veh_reader = nullptr;
     g_pkg_sites = false;
+    g_wide_packages = false;
+    g_lod_stride = kOldStride;
 }
 
 static void patch_packages()
@@ -4753,7 +4799,7 @@ int mod_archive_pkg_selftest(const char* dir)
                   "\n"
                   "bad line\n"
                   "0 a.sp\n"
-                  "1000 a.sp\n"
+                  "2201 a.sp\n"
                   "700 c.sp\n"
                   "702 missing.sp\n"
                   "703 corrupt.sp\n"
@@ -4773,7 +4819,52 @@ int mod_archive_pkg_selftest(const char* dir)
     st_archive(453);
     st_archive(1098);  // the packages' entries cross 1100 into the side table
     st_set_ids();
+    pkg_drop_all();
+    // A high installed ID can equal an original interior spool key. Patch
+    // neither list nor request if the extra request site does not match.
+    st_write_list(list, "1 a.sp\n1000 b.sp\n1266 c.sp\n2200 a.sp\n2201 c.sp\n");
+    ST_CHECK(pkg_load_list(d, list) == 4);
+    *(uint8_t*)0x005A7FC0 ^= 0xFF;
+    ST_CHECK(!patch_package_sites());
+    ST_CHECK(bytes_equal(0x005A13C4, kOpenExpect, 5) && bytes_equal(0x005A0B50, kSslpExpect, 5));
+    *(uint8_t*)0x005A7FC0 ^= 0xFF;
     ST_CHECK(patch_package_sites());
+    {
+        StSpool sp = st_spool();
+        g_veh_reader = sp.root;
+        g_pkg_first = 453;
+        uint8_t data[0x1C + 3 * 6] = {};
+        *(uint16_t*)(data + 2) = 3;
+        for (int k = 0; k < 3; k++) *(uint32_t*)(data + 8 + 4 * k) = 0x50;
+        const uint16_t vanilla[3][3] = {{266, 0, 0}, {1266, 1, 1}, {2266, 2, 2}};
+        memcpy(data + 0x1C, vanilla, sizeof vanilla);
+        Reader ssic = {};
+        ssic.count = ssic.ptr_count = 1;
+        ssic.ptrs[0] = data;
+        h_sslp_load(sp.self, nullptr, &ssic, 0);
+        uint8_t* out = *(uint8_t**)(sp.self + 0x72F4);
+        ST_CHECK(out != data && *(uint16_t*)(out + 2) == 15);
+        ST_CHECK(!memcmp(data + 0x1C, vanilla, sizeof vanilla));
+        const uint16_t expected[] = {266, 1, 1000, 1266, 2200};
+        typedef void(__thiscall* Request)(void*, int);
+        if (out != data && *(uint16_t*)(out + 2) == 15) {
+            for (int i = 0; i < 5; i++) {
+                const uint16_t* rec = (const uint16_t*)(out + 0x1C) + i * 9;
+                uint8_t lod[32] = {};
+                ((Request)0x005A7FC0)(lod, expected[i]);
+                ST_CHECK(rec[0] == expected[i] && *(uint32_t*)(lod + 8) == rec[0]);
+                ST_CHECK(rec[3] == expected[i] + 4096 && *(uint16_t*)(lod + 0x10) == rec[3]);
+                ST_CHECK(rec[6] == expected[i] + 8192 && *(uint16_t*)(lod + 0x12) == rec[6]);
+                lod[0x1E] = 1;
+                ((Request)0x005A7FC0)(lod, 0);
+                ST_CHECK(*(uint32_t*)(lod + 8) == expected[i]);
+            }
+        }
+        data[0x1C + 4] = 2;  // inconsistent kind, retain the original table and stride
+        h_sslp_load(sp.self, nullptr, &ssic, 0);
+        ST_CHECK(g_lod_stride == 1000 && *(uint8_t**)(sp.self + 0x72F4) == data && !archive_packages_active());
+        HeapFree(GetProcessHeap(), 0, sp.self);
+    }
     ST_CHECK(*(uint8_t*)0x005A13C4 == 0xE8 && !bytes_equal(0x005A13C4, kOpenExpect, 5));
     ST_CHECK(*(uint8_t*)0x005A0B50 == 0xE9 && *(uint8_t*)0x0086C630 == 0xE9);
     ST_CHECK(g_pkg_sites);
