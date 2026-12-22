@@ -151,6 +151,28 @@ class InstallOpsTest(unittest.TestCase):
         state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
         return {k[len("forza.fh1.") :]: c["id"] for k, c in state["cars"].items()}
 
+    def test_compresses_only_staged_payloads_after_preflight(self):
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        before = _tree(self.game)
+        opts = self._opts(force=True, compress_cars=True)
+        with (
+            mock.patch.object(install_ops, "_compact_tool", side_effect=install_ops.InstallError("no compression")),
+            self.assertRaisesRegex(install_ops.InstallError, "no compression"),
+        ):
+            install_ops.install_build(opts, log=lambda _: None)
+        self.assertEqual(_tree(self.game), before)
+        with (
+            mock.patch.object(install_ops, "_compact_tool", return_value=Path("compact.exe")),
+            mock.patch.object(install_ops, "_compress_car") as compress,
+        ):
+            install_ops.install_build(opts, log=lambda _: None)
+        self.assertEqual(compress.call_count, 2)
+        for call in compress.call_args_list:
+            path = call.args[1]
+            self.assertEqual(path.name, "car.sp")
+            self.assertTrue(path.parent.name.startswith(".stage-"))
+            self.assertEqual(path.parent.parent, self.game / car_manager.CARS_DIR)
+
     def test_explicit_roster_ids_preflight_and_restore(self):
         install_ops.install_build(self._opts(), log=lambda _: None)
         before = _tree(self.game)

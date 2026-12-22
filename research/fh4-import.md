@@ -320,3 +320,42 @@ The CLI requires explicit inputs. No donor table is distributed. The
 test compound is c, and DSF donors supply handling and audio (#924).
 Names come from existing packages, the [community ordinal list](https://github.com/addidotlol/FH4-Car-ID-List)
 or media labels. Archive suffixes and displayed years can differ.
+
+### Installation check
+
+The trial reached 759 FH4 packages. All 753 new cards were reviewed on
+out/sheets, plus the six original pilot pictures. The Firebird framing
+miss was corrected. Remaining examples include red wheel or trim areas
+on the 2009 DBS and 1990 190E, opaque-looking windscreens on the brick
+911 and F40, and undersized donor tyres on the Track-Tor. These need
+original shader and wheel inputs. Of the 759, 364 specify different
+front and rear tyre sizes. There are 92 DSF hosts. The VM drive in
+vm1-20261222-060501 checked the Chiron, i8, 2016 NSX and both 6x6 trucks.
+Only the pilot cars and these five had driving checks.
+
+Of 759 reports, 149 include all four checked lamp functions. 492 lack
+indicators, 407 reverse, 197 tail and 27 head. Counts overlap. Each report
+lists 11 to 57 unresolved swatch names. See out/fleet-evidence and #919,
+#924 and #926. Only the 1997 RX-7 has measured dial endpoints.
+
+The previous build contained 722 cars. The combined selection in
+out/fleet-install contains 759 FH4, 68 FM4 and 20 FH1. The intersection
+kept 94 package IDs, 274 FH4 replacements inherited the previous media
+ID, 354 IDs moved to unrelated cars and 125 slots were previously vacant
+or inactive. There were 847 distinct media names and no conflicting UIDs.
+Restoring out/restore-722/build with its original ID file in an isolated
+game directory reproduced all 722 active keys and 727 reservations.
+
+PowerShell redirected installer output through a code page that could
+not encode CITRO?N. Escape unrepresentable characters only on the CLI
+output stream. The name stored in the package and HUD remains intact.
+The 847-car test generated 847 pictures, 865 glyphs and three emblems.
+The register.lua harness with the installed Lua tables reported all 847
+selectable, 24 in ADDED CARS and all 759 FH4 entries on emblem 1.
+
+On Windows the optional -CompressCars switch to tools/install.ps1 checks
+volume file compression support before uninstalling, then runs compact.exe
+on each new staged car.sp. The manager reads ordinary files and verifies
+the same bytes. The isolated test used 5.56 GB for 13.13 GB of files
+under dsfcars/cars. Allow extra time for compression and disk I/O.
+Default installs leave compression alone.

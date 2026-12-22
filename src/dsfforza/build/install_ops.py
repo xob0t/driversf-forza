@@ -690,7 +690,35 @@ def get_asi_loader_dll(
 # --- in-process car manager wrappers --------------------------------------------------------
 
 
-def _stage_package_for_install(manager, idx: int, path: Path):
+def _compact_tool(game: Path) -> Path:
+    """Require file compression support before uninstalling an existing roster."""
+    if os.name != "nt":
+        raise InstallError("--compress-cars requires Windows and a volume with file compression")
+    tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "compact.exe"
+    flags = ctypes.c_ulong()
+    kernel = ctypes.windll.kernel32
+    volume = ctypes.create_unicode_buffer(32768)
+    if not (
+        tool.is_file()
+        and kernel.GetVolumePathNameW(str(game), volume, len(volume))
+        and kernel.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(flags), None, 0)
+        and flags.value & 0x10  # Win32 FILE_FILE_COMPRESSION
+    ):
+        raise InstallError(f"Windows file compression is unavailable at {game}")
+    return tool
+
+
+def _compress_car(tool: Path, path: Path) -> None:
+    import subprocess
+
+    # Only compress the new package payload, never a directory or a user's
+    # existing files. Standard NTFS compression keeps normal Win32 file I/O.
+    proc = subprocess.run([str(tool), "/C", "/Q", str(path)], capture_output=True, check=False)
+    if proc.returncode or not path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
+        raise InstallError(f"Could not compress staged car {path}")
+
+
+def _stage_package_for_install(manager, idx: int, path: Path, compact: Path | None = None):
     from dsfforza.build import dsfcar
 
     manifest, car_sp, images, uids, sound_ids = dsfcar.read_for_install(path)
@@ -699,13 +727,15 @@ def _stage_package_for_install(manager, idx: int, path: Path):
     staged.mkdir(parents=True, exist_ok=True)
     try:
         manager._stage(staged, manifest, car_sp, images)
+        if compact is not None:
+            _compress_car(compact, staged / dsfcar.CAR)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise
     return manifest, car_sp, images, uids, sound_ids, staged
 
 
-def _install_packages_parallel(manager, package_files: list[Path]) -> None:
+def _install_packages_parallel(manager, package_files: list[Path], compact: Path | None = None) -> None:
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
 
@@ -717,13 +747,13 @@ def _install_packages_parallel(manager, package_files: list[Path]) -> None:
         it = enumerate(package_files)
         for _ in range(min(workers * 2, n_pkgs)):
             idx, path = next(it)
-            pending.append(pool.submit(_stage_package_for_install, manager, idx, path))
+            pending.append(pool.submit(_stage_package_for_install, manager, idx, path, compact))
         try:
             while pending:
                 manifest, car_sp, images, uids, sound_ids, staged = pending.popleft().result()
                 nxt = next(it, None)
                 if nxt is not None:
-                    pending.append(pool.submit(_stage_package_for_install, manager, nxt[0], nxt[1]))
+                    pending.append(pool.submit(_stage_package_for_install, manager, nxt[0], nxt[1], compact))
                 try:
                     manager._install_loaded(
                         manifest,
@@ -774,7 +804,12 @@ def _roster_ids(path: Path, files: list[Path], game: Path) -> dict[str, int]:
 
 
 def _install_car_packages(
-    game: Path, package_files: list[Path], *, roster_ids: dict[str, int] | None = None, log=print
+    game: Path,
+    package_files: list[Path],
+    *,
+    roster_ids: dict[str, int] | None = None,
+    compact: Path | None = None,
+    log=print,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -801,8 +836,8 @@ def _install_car_packages(
                 if manager.state["cars"]:
                     raise InstallError("Cannot replace ID reservations while cars are still installed")
                 manager.state["ids"] = roster_ids.copy()
-            if n_pkgs > 1:
-                _install_packages_parallel(manager, package_files)
+            if n_pkgs > 1 or compact is not None:
+                _install_packages_parallel(manager, package_files, compact)
             else:
                 for pkg in package_files:
                     manager.install(pkg)
@@ -1345,6 +1380,7 @@ class InstallOptions:
     check_running: bool = True
     repo: Path = REPO
     roster_ids: Path | None = None
+    compress_cars: bool = False
 
 
 def _check_foreign_bootstrap_before(
@@ -1527,6 +1563,7 @@ def _apply_install(
     *,
     has_lua_bootstrap: bool = False,
     roster_ids: dict[str, int] | None = None,
+    compact: Path | None = None,
     loader_check,
     log,
 ) -> dict[str, Any]:
@@ -1588,7 +1625,7 @@ def _apply_install(
                 "-- written by dsff install\nreturn { register = { writeProfile = true } }\n",
                 "Common\\UserLuaScripts\\dsfcars\\config.lua",
             )
-        _install_car_packages(game, package_files, roster_ids=roster_ids, log=log)
+        _install_car_packages(game, package_files, roster_ids=roster_ids, compact=compact, log=log)
         manifest["state"] = "installed"
         write_manifest(game, manifest)
     except BaseException:
@@ -1615,6 +1652,7 @@ def install_build(
 
     # Everything that can refuse the install runs before the game folder changes.
     package_files, _ = check_build_packages(opts.build)
+    compact = _compact_tool(game) if opts.compress_cars else None
     roster_ids = None
     if opts.roster_ids is not None:
         if not opts.force:
@@ -1653,6 +1691,7 @@ def install_build(
             hook_dir,
             has_lua_bootstrap=has_lua_bootstrap,
             roster_ids=roster_ids,
+            compact=compact,
             loader_check=loader_check,
             log=log,
         )
@@ -1695,6 +1734,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Explicit JSON key-to-ID map replacing all reservations with --force. Save flags follow IDs.",
     )
+    p_inst.add_argument("--compress-cars", action="store_true", help="Apply NTFS compression to each staged car.sp")
     p_inst.add_argument("--force", action="store_true")
     p_inst.add_argument("--dry-run", action="store_true")
 
@@ -1733,6 +1773,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_hook=args.skip_hook,
                 write_profile=args.write_profile,
                 roster_ids=args.roster_ids,
+                compress_cars=args.compress_cars,
                 force=args.force,
                 dry_run=args.dry_run,
             )
@@ -1744,4 +1785,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # PowerShell redirects output through the local code page. A display name
+    # such as CITRO?N must not abort a package transaction during logging.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
