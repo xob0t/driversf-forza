@@ -351,3 +351,64 @@ reports, exterior triangle counts, bounds and render digests are in
 `final-comparison.json`. The P50 and Trident still have small hub
 separations from their body track data. No drive test was made in this
 comparison.
+
+## Staggered stock sizes on a shared tyre basis (confirmed static)
+
+The tyre ZIP supplies geometry for morphing, not a completed front
+wheel to scale for the back. In the pinned reader
+`scripts/carbin_importer.py`, lines 2097–2107 morph the rim using the
+axle's width and rim diameter. Lines 2144–2154 morph the tyre using
+the axle's width, aspect and rim diameters.
+For example, FOR_RoadsterBJ_32 specifies 205/50 R15 and 275/60 R15.
+The two nominal tyre radii are 293 and 355.5 mm. Scaling the whole
+assembly by their ratio would increase the rim diameter too, although
+both rim morphs take the same 15-inch input. Apply the normal LR
+selection and its own rotor and tyre weights whenever the tyre tuples
+differ. Fit that wheel using its own tyre bounds and centre, as for
+the two paired tyre libraries. The rule has no size tolerance.
+
+The stock replay in `out/next-wheel` covers 759 players. Of 365
+different-size pairs, three already had a separate rear assembly.
+For the remaining 362, the decoded LOD0 tyre triangles differ on all
+362 and the rim triangles on 359. The LR rim path differs from LF
+on 107 and the local spindle X on 88. Both rotor bindings are present
+on 348 cars and absent on nine. ALF_33Stradale_68, fer_250lm_65,
+FUN_F9_18, LOT_Eleven_56 and TG_TrackTor_18 have only a front rotor.
+Do not copy it to the back. See `roster.json`, `geometry.json` and
+`summary.log`.
+
+All 95 selected vanilla hosts support distinct front and rear parts
+after the normal DSF split in both the full and exterior entries.
+Among these 362 cars, 57 already have separate parts on the host
+and 303 already triggered a copy by size. AUD_RS3_11 and BMW_M5_18
+add a copy. Their nominal widths differ by 10 mm and radii by 3.5 mm.
+The previously shared part used the front dimensions for both.
+See `hosts.json` and `hosts.log`.
+
+At the Roadster's rear hub, the fitted rim's outer radial extent
+changes from 249.69 to 205.49 mm, against 205.79 mm at the front.
+This is the mesh extent including the lip, not the bead diameter.
+On TG_TrackTor_18 it changes from 450.95 to 266.28 mm. Its rear
+tyre centre correction is -7.008 mm in local X. The static Roadster
+replay no longer finds an outboard tyre crossing with the body,
+but still needs attention inboard at the knuckles. The Clio uses
+equal sizes and keeps its previous overlap. See `intersections.json`.
+This does not establish ride height under load. The 27 equal-size
+cases with distinct rim paths and the common blur texture are
+separate questions. No new height or centre offset is applied.
+
+### Checking the rear track in the clearance survey
+
+In `forza2dsf/conversion.py`, the rear half-track is half the outer
+span less half the fitted rear width. To recover the span from a
+placement report, add `rear_model.width * rear_fit[0]` to twice
+`rear_half_track`. A shared model uses `tyre_width` instead. Reports
+from before the axle fit have unit scale.
+
+Compare both `wheel_clearance.as_fixed` and `forza_wheel` with the
+two rear X coordinates in each full entry's UPVH wheel table. On the
+five staggered builds in `out/next-wheel/{after,extra-after}`, using
+the front width with the rear fit misplaced the predicted hubs by
+4.963–99.095 mm. The largest error was on TG_TrackTor_18. With the
+rear width, all ten predictions from each diagnostic agree within
+0.015 mm. The reports round the fit and half-track to four decimals.

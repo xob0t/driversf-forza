@@ -102,6 +102,86 @@ class StockWheels(unittest.TestCase):
         for index, width in [(1, 0.235), (3, 0.475)]:
             self.assertEqual(parts[index][1].set_weights.call_args.args[1], width)
 
+    def test_shared_tyre_basis_morphs_each_axle_with_its_own_rim_and_rotor(self):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireL_pair.modelbin", b"shared")
+        self.scene.part_brakes = Obj(models=[spindle("hubLR", 0, -1.5, "rear_rotor")])
+        self.spec.tyre = (205, 50, 15)
+        self.spec.rear_tyre = (275, 60, 15)
+        parts = list(fh4.models(self.lib, self.scene, self.cars, self.spec))
+        self.assertEqual([p[1].source for p in parts], ["front", b"shared", "rear", b"shared", "rear_rotor"])
+        front, front_tyre, rear, rear_tyre, rotor = parts
+        self.assertEqual([p[4] for p in parts], [False, False, True, True, True])
+        self.assertAlmostEqual(rotor[3], 0.1 - 0.275 / 2)
+        self.assertIsNot(front_tyre[1], rear_tyre[1])
+        for rim, tyre, width, sidewall in ((front, front_tyre, 0.205, 102.5), (rear, rear_tyre, 0.275, 165)):
+            rim[1].set_weights.assert_called_once_with(((15 - 10) / 14, (1 - width) / 0.9), 1)
+            tyre[1].set_weights.assert_called_once_with(
+                ((sidewall - 225 + 15 * 12.7) / 275, (15 - 10) / 14, 0, 0, 0), width
+            )
+
+    def test_shared_tyre_with_different_rim_diameters_and_only_a_front_rotor(self):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireL_pair.modelbin", b"shared")
+        # FUN_F9_18 is one of five staggered cars with only front rotors.
+        self.spec.tyre = (245, 90, 15)
+        self.spec.rear_tyre = (365, 50, 17)
+        self.scene.part_brakes = Obj(models=[spindle("hubLF", -0.65, 1.5, "front_rotor")])
+        parts = list(fh4.models(self.lib, self.scene, self.cars, self.spec))
+        self.assertEqual(
+            [(kind, m.source, rear) for kind, m, _, _, rear in parts],
+            [
+                ("Wheels", "front", False),
+                ("TireCompound", b"shared", False),
+                ("Brakes", "front_rotor", False),
+                ("Wheels", "rear", True),
+                ("TireCompound", b"shared", True),
+            ],
+        )
+        self.assertEqual([p[3] for p in parts], [-0.1225, -0.1225, 0.1 - 0.1225, -0.1825, -0.1825])
+        for rim, tyre, inches in ((parts[0], parts[1], 15), (parts[3], parts[4], 17)):
+            weight = (inches - 10) / 14
+            self.assertEqual(rim[1].set_weights.call_args.args[0][0], weight)
+            self.assertEqual(tyre[1].set_weights.call_args.args[0][1], weight)
+
+    def test_read_car_keeps_rear_section_and_axle_sizes_separate(self):
+        spec = Obj(
+            media="roadster", ordinal=1, speed_kmh=None, tach_rpm=None, tyre=(205, 50, 15), rear_tyre=(275, 60, 15)
+        )
+        self.scene.ordinal = spec.ordinal
+        with zipfile.ZipFile(self.cars / "roadster.zip", "w") as z:
+            z.writestr("ManufacturerColors.bin", b"")
+        front, rear = Obj(name="wheel", axle="front"), Obj(name="rear_wheel", axle="rear")
+
+        def decoded_parts(_lib, _scene, _cars, _spec, _sheets, sections, *_args, **_kwargs):
+            sections.update(body=Obj(), interior=Obj(), steering_wheel=Obj(), wheel=front, rear_wheel=rear)
+
+        with (
+            patch.object(fh4, "reader"),
+            patch.object(fh4, "Library"),
+            patch.object(fh4, "scene_file", return_value=self.scene),
+            patch.object(fh4, "palette", return_value=[]),
+            patch.object(fh4, "read_parts", decoded_parts),
+            patch.object(fh4.Sheets, "finish"),
+            patch.object(fh4, "dimensions"),
+        ):
+            car, *_ = fh4.read_car(self.cars, self.cars, spec)
+        self.assertIs(car.wheel[0], front)
+        self.assertIs(car.scene.rear_wheel[0], rear)
+        self.assertEqual(rear.name, "wheel")
+        self.assertEqual(car.sections, [*car.body, front])
+        self.assertNotIn(rear, car.sections)
+        self.assertEqual(car.scene.tyres, {"front": (0.586, 0.205), "rear": (0.711, 0.275)})
+
+    def test_shared_equal_or_unspecified_sizes_keep_one_wheel(self):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireL_pair.modelbin", b"shared")
+        for size in (None, list(self.spec.tyre), self.spec.tyre):
+            with self.subTest(size=size):
+                self.spec.rear_tyre = size
+                parts = list(fh4.models(self.lib, self.scene, self.cars, self.spec))
+                self.assertEqual([p[1].source for p in parts], ["front", b"shared"])
+
     def test_incomplete_pair_fails(self):
         with zipfile.ZipFile(self.path, "w") as z:
             z.writestr("tireLF_PAIR.modelbin", b"front tyre")

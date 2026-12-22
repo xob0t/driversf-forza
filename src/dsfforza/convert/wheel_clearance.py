@@ -163,6 +163,13 @@ def load_car(archive: Path, spool_id: int, entries=None, stream=None) -> Car:
     return Car(spool_id, np.concatenate(body).astype(np.float64), wheels, params, split)
 
 
+def _rear_track_outer(pl: dict, front_model_width: float) -> float:
+    # Invert convert()'s rear_half_track using the model that rear_fit scales.
+    # A shared wheel model and older manifests use the front model on both axles.
+    width = (pl.get("rear_model") or {}).get("width", front_model_width)
+    return 2 * pl["rear_half_track"] + width * (pl.get("rear_fit") or (1.0, 1.0))[0]
+
+
 def as_fixed(car: Car, entry: dict) -> Car:
     """The car as the converter builds it since the wheel-clearance fix, worked out from
     a build made before it (its manifest entry): wheels at Data_Car's tyre sizes
@@ -180,7 +187,7 @@ def as_fixed(car: Car, entry: dict) -> Car:
     rear_fit = fits["rear"] if car.split else fits["front"]
     ground = pl["host_hub_y"] - pl.get("ground_radius", model_r)
     track_outer = pl.get("track_outer", pl["track"] + front_drawn.width)
-    rear_track_outer = 2 * pl["rear_half_track"] + model_w * (pl.get("rear_fit") or [1.0, 1.0])[0]
+    rear_track_outer = _rear_track_outer(pl, model_w)
     fronts = [w.hub[2] for w in car.wheels if w.front]
     rears = [w.hub[2] for w in car.wheels if not w.front]
     up = rest_offsets(car.params, sum(fronts) / len(fronts), sum(rears) / len(rears))
@@ -256,16 +263,13 @@ def forza_wheel(wheel: Wheel, entry: dict, front_width: float) -> tuple[np.ndarr
     # Forza's ground in the model: the front hubs (the host's height before settle_wheels)
     # less the radius convert() stood them on.
     ground = pl["host_hub_y"] - pl.get("ground_radius", pl["tyre_radius"])
-    model_width = pl.get("tyre_width", front_width)
     hub = wheel.hub.copy()
     if wheel.front:
         track_outer = pl.get("track_outer", pl["track"] + front_width)
         hub[0] = math.copysign((track_outer - fw) / 2, wheel.hub[0])
         hub[1] = ground + fd / 2
         return hub, fd / 2, fw
-    # convert(): rear_half_track = (rear track outer - model width x rear fit) / 2
-    rear_fit = pl.get("rear_fit") or [1.0, 1.0]
-    track_outer = 2 * pl["rear_half_track"] + model_width * rear_fit[0]
+    track_outer = _rear_track_outer(pl, pl.get("tyre_width", front_width))
     hub[0] = math.copysign((track_outer - rw) / 2, wheel.hub[0])
     hub[1] = ground + rd / 2
     return hub, rd / 2, rw

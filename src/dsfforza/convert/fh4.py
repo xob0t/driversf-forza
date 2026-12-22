@@ -1060,10 +1060,12 @@ def models(lib, scene, cars, spec, *, hidden=()):
         front = z.read(member(z, f"tireLF_{name}.modelbin" if split else common))
         rear = z.read(member(z, f"tireLR_{name}.modelbin")) if split else front
     yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False)
-    # The single-wheel axle and opposite pair use different rims even
-    # with one shared tyre source. See research/fh4-tyres.md.
-    if split or hidden:
-        yield from _wheel_models(lib, scene, rear, spec.rear_tyre or spec.tyre, hidden, rear=True)
+    # A shared tyre file is a morph basis. Scaling a finished front
+    # wheel to the rear tyre would also scale its rim and rotor, even
+    # when the rim diameter is unchanged. See research/fh4-tyres.md.
+    rear_size = spec.rear_tyre or spec.tyre
+    if split or hidden or tuple(rear_size) != tuple(spec.tyre):
+        yield from _wheel_models(lib, scene, rear, rear_size, hidden, rear=True)
 
 
 def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
@@ -1392,7 +1394,6 @@ def read_car(cars, folder, spec, *, layout=None):
     if rear is not None:
         rear.name = "wheel"
         inputs.rear_wheel = [rear]
-    if rear is not None or (spec.rear_tyre and tuple(spec.rear_tyre) != tuple(spec.tyre)):
         inputs.tyres = {}
         for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre or spec.tyre)):
             # Same Data_Car units and shared rear-part split as wheels.axle_tyres.

@@ -61,7 +61,7 @@ class Native(unittest.TestCase):
         plate = [Obj(type=name, draw_groups=1) for name in ("plate", "plates")]
         lf = Obj(bone_name="spindleLF", draw_groups=0, type="Wheels", transform=np.eye(4))
         scene = Obj(parts=[Obj(models=plate)], upgradable_parts=[], part_wheels=Obj(models=[lf]), part_brakes=None)
-        spec = Obj(tyre=(205, 45, 17), tyre_model="c")
+        spec = Obj(tyre=(205, 45, 17), rear_tyre=None, tyre_model="c")
         lib = Obj(model=lambda _: Obj(set_weights=lambda *_: None), read=lambda x: x)
         with tempfile.TemporaryDirectory() as tmp:
             cars = Path(tmp)
