@@ -948,7 +948,7 @@ class QuadCache:
             self.size -= _layer_bytes(old)
 
 
-_TEX_ALPHA_CACHE: dict[int, tuple[object, np.ndarray, np.ndarray, bool, tuple[int, int, int, int]]] = {}
+_TEX_ALPHA_CACHE: dict[int, tuple[object, np.ndarray, np.ndarray, bool]] = {}
 
 
 def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
@@ -957,34 +957,19 @@ def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
     hit = _TEX_ALPHA_CACHE.get(key)
     if hit is not None and hit[0] is img:
         return hit[1], hit[2], hit[3]
-    h, w = img.shape[:2]
     alpha = img[..., 3]
     all_opaque = bool(alpha.min() > 0.0) if alpha.size else False
     if all_opaque:
-        row_nz = np.ones(h, dtype=bool)
-        col_nz = np.ones(w, dtype=bool)
-        bbox = (0, w, 0, h)
+        row_nz = np.ones(img.shape[0], dtype=bool)
+        col_nz = np.ones(img.shape[1], dtype=bool)
     else:
         nz = alpha != 0.0
         row_nz = nz.any(axis=1)
         col_nz = nz.any(axis=0)
-        ys = np.flatnonzero(row_nz)
-        xs = np.flatnonzero(col_nz)
-        bbox = (int(xs[0]), int(xs[-1]) + 1, int(ys[0]), int(ys[-1]) + 1) if (len(xs) and len(ys)) else (0, 0, 0, 0)
     if len(_TEX_ALPHA_CACHE) >= 256:
         _TEX_ALPHA_CACHE.clear()
-    _TEX_ALPHA_CACHE[key] = (img, row_nz, col_nz, all_opaque, bbox)
+    _TEX_ALPHA_CACHE[key] = (img, row_nz, col_nz, all_opaque)
     return row_nz, col_nz, all_opaque
-
-
-def _tex_alpha_box(img: np.ndarray) -> tuple[int, int, int, int]:
-    """Cached tight non-zero alpha bounding box (tx0, tx1, ty0, ty1) of a texture image."""
-    key = id(img)
-    hit = _TEX_ALPHA_CACHE.get(key)
-    if hit is not None and hit[0] is img:
-        return hit[4]
-    _tex_alpha_info(img)
-    return _TEX_ALPHA_CACHE[key][4]
 
 
 def _crop_sep_uv_by_alpha(tex, u_f: np.ndarray, v_f: np.ndarray):
@@ -1347,39 +1332,6 @@ class Canvas:
             y0, y1 = max(y0, cy0), min(y1, cy1)
             if x1 <= x0 or y1 <= y0:
                 return
-        from dsfforza import _accel
-
-        empty = self.rows[0] >= self.rows[1]
-        img_raw = tex[1] if isinstance(tex, tuple) else tex
-        alpha_box = _tex_alpha_box(img_raw) if img_raw is not None else None
-        hit = _accel.dash_quad_blend_direct(
-            self.rgb,
-            self.alpha,
-            self.buf_x0,
-            self.buf_y0,
-            x0,
-            x1,
-            y0,
-            y1,
-            mat,
-            t,
-            self.ox,
-            self.oy,
-            self.scale,
-            colour,
-            op,
-            tex,
-            square_alpha=self.square_mesh_alpha,
-            empty=empty,
-            pres_w=PRES_W,
-            pres_h=PRES_H,
-            alpha_box=alpha_box,
-        )
-        if hit is not None:
-            hy0, hy1 = hit
-            if hy1 > hy0:
-                self.rows = (min(self.rows[0], hy0), max(self.rows[1], hy1))
-            return
         if tex is not None and self._draw_quad_box_accel(x0, x1, y0, y1, mat, t, colour, op, tex):
             return
         w = x1 - x0
@@ -1677,47 +1629,6 @@ class Canvas:
         col3 = col[:3]
         return _shade_mesh_fragments(ly, lx, u, v, mx0, my0, tex, col3, op_a, square_alpha=self.square_mesh_alpha)
 
-    def _triangles_accel(self, x0: int, x1: int, y0: int, y1: int, tris_px, uv, c_arr, rgb, a_total) -> bool:
-        from dsfforza import _accel
-
-        if _accel.load() is None:
-            return False
-        if self.clip is not None:
-            cx0, cx1, cy0, cy1 = self.clip
-            if max(x0, cx0) != x0 or min(x1, cx1) != x1 or max(y0, cy0) != y0 or min(y1, cy1) != y1:
-                return False
-        by0, bx0 = y0 - self.buf_y0, x0 - self.buf_x0
-        h_out, w_out = y1 - y0, x1 - x0
-        if by0 < 0 or bx0 < 0 or by0 + h_out > self.rgb.shape[0] or bx0 + w_out > self.rgb.shape[1]:
-            return False
-        k = 4
-        origin = np.array([x0, y0], dtype=np.float64)
-        mask_u8 = None
-        if bool((c_arr == 0).any()):
-            mask = Image.new("L", ((x1 - x0) * k, (y1 - y0) * k), 0)
-            dr = ImageDraw.Draw(mask)
-            for tri in ((tris_px[c_arr == 0] - origin) * k).tolist():
-                dr.polygon([(p[0], p[1]) for p in tri], fill=255)
-            mask_u8 = np.asarray(mask, dtype=np.uint8)
-        pos_m, neg_m = c_arr > 0, c_arr < 0
-        dst = self.rgb[by0 : by0 + h_out, bx0 : bx0 + w_out]
-        dst_a = self.alpha[by0 : by0 + h_out, bx0 : bx0 + w_out] if self.alpha is not None else None
-        ok = _accel.dash_triangles_blend(
-            dst,
-            dst_a,
-            empty=self.rows[0] >= self.rows[1],
-            pos_pts=(tris_px[pos_m] - origin) * k if bool(pos_m.any()) else None,
-            pos_uv=uv[pos_m] if bool(pos_m.any()) else None,
-            neg_pts=(tris_px[neg_m] - origin) * k if bool(neg_m.any()) else None,
-            neg_uv=uv[neg_m] if bool(neg_m.any()) else None,
-            mask_u8=mask_u8,
-            rgb=rgb,
-            a_total=a_total,
-        )
-        if ok:
-            self.rows = (min(self.rows[0], y0), max(self.rows[1], y1))
-        return ok
-
     def triangles(self, tris_px, uv, rgb, a_total, curved):
         """Glyph triangles in pixel space -> coverage mask (inside: u*u - v <= 0, Loop-Blinn style)."""
         if not len(tris_px):
@@ -1731,16 +1642,12 @@ class Canvas:
             cx0, cx1, cy0, cy1 = self.clip
             if x1 <= cx0 or x0 >= cx1 or y1 <= cy0 or y0 >= cy1:
                 return
+        k = 4  # coverage supersampling
+        bw, bh = (x1 - x0) * k, (y1 - y0) * k
         c_arr = np.asarray(curved, dtype=np.int8)
         has_pos_curve = bool((c_arr > 0).any())
         has_neg_curve = bool((c_arr < 0).any())
         has_straight = bool((c_arr == 0).any())
-        if not (has_pos_curve or has_neg_curve or has_straight):
-            return
-        if self._triangles_accel(x0, x1, y0, y1, tris_px, uv, c_arr, rgb, a_total):
-            return
-        k = 4  # coverage supersampling
-        bw, bh = (x1 - x0) * k, (y1 - y0) * k
         cov = None
         if has_pos_curve or has_neg_curve:
             cov = np.zeros((bh, bw), np.float32)
@@ -1785,18 +1692,15 @@ class Canvas:
         c0 = self.buf_x0 // ss - ox_out
         c1 = c0 + w
         by0 = self.buf_y0
-        if ss in (1, 2):
+        if not alpha and not srgb and ss in (1, 2):
             from dsfforza import _accel
 
             src_view = self.rgb[r0 * ss - by0 : r1 * ss - by0]
             dst_view = out[r0 - oy_out : r1 - oy_out, c0:c1]
-            if not alpha and not srgb and ss == 1 and _accel.dash_rgb_to_u8(src_view, dst_view) is not None:
+            if ss == 1 and _accel.dash_rgb_to_u8(src_view, dst_view) is not None:
                 return
-            if ss == 2:
-                lut = _EDRAM_TO_SRGB_U8_LUT if srgb else None
-                a_view = self.alpha[r0 * ss - by0 : r1 * ss - by0] if alpha else None
-                if _accel.dash_write_image_ss2_lut(src_view, dst_view, src_alpha=a_view, lut=lut):
-                    return
+            if ss == 2 and _accel.dash_write_image_ss2(src_view, dst_view):
+                return
         # Box-filter in bounded row strips so large ss=2 canvases don't allocate hundreds of MiB of temporaries.
         strip_rows = max(1, (1 << 18) // max(1, w))
         for s0 in range(r0, r1, strip_rows):

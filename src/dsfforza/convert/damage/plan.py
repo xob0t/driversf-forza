@@ -22,7 +22,6 @@ from dsfforza.convert.damage.core import (
     MIRRORS,
     MOUNT_REACH,
     MOUNT_TOUCH,
-    NEAREST_SLACK,
     NOT_MOVED,
     PAINT_REACH,
     PANEL_FACING,
@@ -42,8 +41,6 @@ from dsfforza.convert.damage.exposed import (
     BOOT_DEPTH,
     EXPOSED_MAP,
     EXPOSED_SENTINEL,
-    INNER_SKY,
-    ZONE_SKY,
     _kind_of,
     exposed_sky,
     exposed_zones,
@@ -538,14 +535,6 @@ def _group_seam_cells_packed(codes: np.ndarray, pair_masks: np.ndarray, near: fl
     n = len(codes)
     if not n:
         return {}
-    from dsfforza import _accel
-
-    roots = _accel.seam_group_packed(codes, pair_masks, near)
-    if roots is not None:
-        diff = np.flatnonzero(roots != np.arange(n, dtype=np.int32))
-        if not len(diff):
-            return {}
-        return dict(zip(diff.tolist(), roots[diff].tolist(), strict=True))
     near2 = near * near
     kx = (codes >> 32) - 32768
     ky = ((codes >> 16) & 0xFFFF) - 32768
@@ -743,10 +732,7 @@ def _write_normal_deltas(
     pos_arr = pos if isinstance(pos, np.ndarray) else np.array([pos[v] for v in verts], dtype=np.float64)
     dmg_arr = dmg if isinstance(dmg, np.ndarray) else np.array([dmg[v] for v in verts], dtype=np.float64)
     n_tris = len(idx) // 3
-    if isinstance(idx, np.ndarray) and idx.dtype == np.int64:
-        idx_arr = idx[: n_tris * 3] + base if base else idx[: n_tris * 3]
-    else:
-        idx_arr = np.asarray(idx[: n_tris * 3], dtype=np.int64) + base
+    idx_arr = np.asarray(idx[: n_tris * 3], dtype=np.int64) + base
     if int(v_arr[-1] - v_arr[0]) + 1 == nv:
         tri_loc = (idx_arr - v_arr[0]).reshape(n_tris, 3)
     else:
@@ -798,17 +784,6 @@ _EXPOSED_TAGS_U32 = {struct.unpack("<I", struct.pack("<2e", *uv))[0]: tag for ta
 _EXPOSED_SENTINEL_ARR = np.sort(np.array(list(_EXPOSED_TAGS_U32), dtype=np.uint32))
 _EXPOSED_MIN_U32 = np.uint32(int(_EXPOSED_SENTINEL_ARR[0]))
 _EXPOSED_MAX_U32 = np.uint32(int(_EXPOSED_SENTINEL_ARR[-1]))
-_EXPOSED_KINDS = ("bay", "boot", "rear", "front", "inner")
-_EXPOSED_KIND_ID = {k: i for i, k in enumerate(_EXPOSED_KINDS)}
-_EXPOSED_BOX_NAMES = ("bay", "boot", "rear", "front", "hood", "trunk")
-_EXPOSED_SENTINEL_U32_C = np.ascontiguousarray(
-    [struct.unpack("<I", struct.pack("<2e", *EXPOSED_SENTINEL[tag]))[0] for tag in EXPOSED_MAP], dtype=np.uint32
-)
-_EXPOSED_TAG_RECT_C = np.ascontiguousarray([EXPOSED_MAP[tag][0] for tag in EXPOSED_MAP], dtype=np.float64)
-_EXPOSED_TAG_AU_C = np.ascontiguousarray([EXPOSED_MAP[tag][1] for tag in EXPOSED_MAP], dtype=np.int32)
-_EXPOSED_TAG_AV_C = np.ascontiguousarray([EXPOSED_MAP[tag][2] for tag in EXPOSED_MAP], dtype=np.int32)
-_EXPOSED_TAG_KIND_C = np.ascontiguousarray([_EXPOSED_KIND_ID[_kind_of(tag)] for tag in EXPOSED_MAP], dtype=np.int32)
-_EXPOSED_ZONE_SKY_C = np.ascontiguousarray([ZONE_SKY[k] for k in _EXPOSED_KINDS[:4]], dtype=np.float64)
 
 
 VOTE_BLOCK = 4  # DamagePlan._votes: candidates are found per block of this many cells a side
@@ -1930,115 +1905,6 @@ class DamagePlan:
             cached[2] = (q_arr, q_code)
         return cached[2]
 
-    def _assign_majority_fast(
-        self,
-        section,
-        lod: int,
-        roles,
-        f: HostField,
-        dy: float,
-        dz: float,
-        pool_cache: dict,
-        majority: dict,
-        door_groups: set,
-    ) -> None:
-        from dsfforza.convert import forza_materials as fm
-
-        sub_spans: list[tuple[int, int]] = []
-        cents_chunks: list[np.ndarray] = []
-        nrms_chunks: list[np.ndarray] = []
-        good_chunks: list[np.ndarray] = []
-        paint_chunks: list[np.ndarray] = []
-        for sub in section.subsections:
-            if sub.lod != lod:
-                continue
-            t_arr = sub.tri_array()
-            n_t = len(t_arr)
-            if not n_t:
-                continue
-            _, cached = self._get_placed_pool(section, sub, pool_cache, dy, dz)
-            placed_arr = cached[1]
-            p0, p1, p2 = placed_arr[t_arr[:, 0]], placed_arr[t_arr[:, 1]], placed_arr[t_arr[:, 2]]
-            cents_chunks.append((p0 + p1 + p2) / 3.0)
-            cr = np.cross(p1 - p0, p2 - p0)
-            clen = np.sqrt((cr * cr).sum(axis=1))
-            good = clen > 1e-12
-            nrms_chunks.append(np.where(good[:, None], cr / np.where(good, clen, 1.0)[:, None], 0.0))
-            good_chunks.append(good)
-            paint_chunks.append(np.full(n_t, fm.classify(sub.material)[0] == fm.PAINT, dtype=bool))
-            sub_spans.append((id(sub), n_t))
-        if not sub_spans:
-            return
-        cents_arr = cents_chunks[0] if len(cents_chunks) == 1 else np.concatenate(cents_chunks, axis=0)
-        nrms_arr = nrms_chunks[0] if len(nrms_chunks) == 1 else np.concatenate(nrms_chunks, axis=0)
-        good_arr = good_chunks[0] if len(good_chunks) == 1 else np.concatenate(good_chunks)
-        paint_arr = paint_chunks[0] if len(paint_chunks) == 1 else np.concatenate(paint_chunks)
-        allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
-        labels = [
-            pr or self.chassis
-            for pr in self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
-        ]
-        votes = Counter(labels)
-        has_door = bool(set(roles) & set(DOORS))
-        group = section.name if has_door else mirror_key(section.name)
-        if has_door:
-            door_groups.add(group)
-        majority.setdefault(group, []).append(("arr", section.name, sub_spans, cents_arr, nrms_arr, good_arr, votes))
-
-    def _apply_majority_arr(self, entry, pair, doors: list, span: dict, out, per_section: dict) -> None:
-        _, name, sub_spans, cents_arr, nrms_arr, good_arr, _votes = entry
-        n_t = len(cents_arr)
-        if not doors and pair not in span:
-            total_t = 0
-            for sid, cnt in sub_spans:
-                out.set_sub_uniform(sid, pair, cnt)
-                total_t += cnt
-            per_section.setdefault(name, Counter())[pair] += total_t
-            return
-        side = good_arr & (np.abs(nrms_arr[:, 0]) >= 0.5)
-        ptable = [pair]
-        if pair in span:
-            ptable.append(self.chassis)
-            ch_pid = 1
-        else:
-            ch_pid = 0
-        door_base = len(ptable)
-        ptable.extend(doors)
-        pid_all = np.zeros(n_t, dtype=np.int16)
-        if pair in span:
-            sp_p = span[pair]
-            in_p = (
-                side
-                & (cents_arr[:, 2] >= sp_p[0] - PART_MARGIN)
-                & (cents_arr[:, 2] <= sp_p[1] + PART_MARGIN)
-                & (cents_arr[:, 0] * sp_p[2] > 0.0)
-            )
-            pid_all[~in_p] = ch_pid
-        for di in range(len(doors) - 1, -1, -1):
-            sp_d = span[doors[di]]
-            in_d = (
-                side
-                & (cents_arr[:, 2] >= sp_d[0] - PART_MARGIN)
-                & (cents_arr[:, 2] <= sp_d[1] + PART_MARGIN)
-                & (cents_arr[:, 0] * sp_d[2] > 0.0)
-            )
-            if in_d.any():
-                pid_all[in_d] = door_base + di
-        cursor = 0
-        counts = per_section.setdefault(name, Counter())
-        for sid, cnt in sub_spans:
-            sub_ids = pid_all[cursor : cursor + cnt]
-            cursor += cnt
-            first_id = int(sub_ids[0])
-            if (sub_ids == first_id).all():
-                out.set_sub_uniform(sid, ptable[first_id], cnt)
-                counts[ptable[first_id]] += cnt
-            else:
-                out.set_sub_array(sid, sub_ids.copy(), list(ptable))
-                for pid, c in enumerate(np.bincount(sub_ids, minlength=len(ptable)).tolist()):
-                    if c:
-                        counts[ptable[pid]] += c
-
     def _assign_nearest_fast(
         self, section, lod: int, roles, f: HostField, dy: float, dz: float, pool_cache: dict, pending, keys_of
     ) -> bool:
@@ -2244,35 +2110,6 @@ class DamagePlan:
                 and self._assign_nearest_fast(section, lod, roles, f, dy, dz, pool_cache, pending, keys_of)
             ):
                 continue
-            if not mixed and kind == "majority" and "_nearest_pairs" not in self.__dict__ and hasattr(self, "_grids"):
-                self._assign_majority_fast(section, lod, roles, f, dy, dz, pool_cache, majority, door_groups)
-                continue
-            if not mixed and kind == "glass" and "_nearest_pairs" not in self.__dict__ and hasattr(self, "_grids"):
-                gpair = self._glass_panel(roles[0])
-                if gpair is not None:
-                    total_t = 0
-                    for sub in section.subsections:
-                        if sub.lod != lod:
-                            continue
-                        n_t = len(sub.tri_array())
-                        if n_t:
-                            out.set_sub_uniform(id(sub), gpair, n_t)
-                            total_t += n_t
-                    if total_t:
-                        per_section[section.name] = Counter({gpair: total_t})
-                    continue
-                self._assign_majority_fast(
-                    section,
-                    lod,
-                    (4, 37, 38) if roles[0] == "front" else (124, 5, 38),
-                    f,
-                    dy,
-                    dz,
-                    pool_cache,
-                    majority,
-                    door_groups,
-                )
-                continue
             rear = []
             mixed_fwd_pts: list[np.ndarray] = []
             need_full_shape = mixed or kind not in ("fixed", "side") or is_interior_sec
@@ -2468,14 +2305,10 @@ class DamagePlan:
         doors = [d for d in span if self.panels[d].role in DOORS]
         self._apply_cabin_door_cards(cabin, doors, span, out, per_section)
         for group, members_ in majority.items():
-            total = sum((m[-1] for m in members_), Counter())
+            total = sum((v for _, _, v in members_), Counter())
             pair = total.most_common(1)[0][0]
             doors = [d for d in span if self.panels[d].role in DOORS] if group in door_groups else []
-            for entry in members_:
-                if entry[0] == "arr":
-                    self._apply_majority_arr(entry, pair, doors, span, out, per_section)
-                    continue
-                name, picks, _ = entry
+            for name, picks, _ in members_:
                 for sid, k, _, c, normal in picks:
                     side = normal is not None and abs(normal[0]) >= 0.5  # not a sunroof or T-top
                     inside = [d for d in doors if side and within_span(c, span[d])]
@@ -2879,89 +2712,15 @@ class DamagePlan:
             return np.empty(0, dtype=np.int32)
         uniq_pairs: dict = {}
         pair_ids = np.empty(len(rigid), dtype=np.int32)
-        f_pairs = f.pairs
         for i, n in enumerate(rigid):
-            pr = f_pairs[n]
+            pr = f.pairs[n]
             pid = uniq_pairs.get(pr)
             if pid is None:
                 pid = len(uniq_pairs)
                 uniq_pairs[pr] = pid
             pair_ids[i] = pid
-        pts_all = f.__dict__.get("_pts_arr")
-        if pts_all is None:
-            pts_all = f._pts_arr = np.asarray(f.points, dtype=np.float64).reshape(-1, 3)
-        r_pts = np.ascontiguousarray(pts_all[rigid], dtype=np.float64)
+        r_pts = np.array([f.points[n] for n in rigid], dtype=np.float64)
         return _accel.border_motion(r_pts, pair_ids, SEAM_BORDER)
-
-    @staticmethod
-    def _border_resolve_ambig(f: HostField, rigid: list[int], fast: np.ndarray) -> None:
-        ambig_idx = np.flatnonzero(fast == -2)
-        if not len(ambig_idx):
-            return
-        r_pts = f._pts_arr[np.asarray(rigid, dtype=np.intp)]
-        f_pairs = f.pairs
-        lim = 2.0 * SEAM_BORDER + 1e-9
-        for i_pos in ambig_idx.tolist():
-            n = rigid[i_pos]
-            pn = f.points[n]
-            p_pair = f_pairs[n]
-            ck = (
-                int(math.floor(pn[0] / SEAM_BORDER)),
-                int(math.floor(pn[1] / SEAM_BORDER)),
-                int(math.floor(pn[2] / SEAM_BORDER)),
-            )
-            near_m = (
-                (np.abs(r_pts[:, 0] - pn[0]) <= lim)
-                & (np.abs(r_pts[:, 1] - pn[1]) <= lim)
-                & (np.abs(r_pts[:, 2] - pn[2]) <= lim)
-            )
-            by_cell: dict[tuple[int, int, int], list[int]] = defaultdict(list)
-            for cp in np.flatnonzero(near_m).tolist():
-                m = rigid[cp]
-                if f_pairs[m] == p_pair:
-                    continue
-                pm = f.points[m]
-                mc = (
-                    int(math.floor(pm[0] / SEAM_BORDER)),
-                    int(math.floor(pm[1] / SEAM_BORDER)),
-                    int(math.floor(pm[2] / SEAM_BORDER)),
-                )
-                if abs(mc[0] - ck[0]) <= 1 and abs(mc[1] - ck[1]) <= 1 and abs(mc[2] - ck[2]) <= 1:
-                    by_cell[mc].append(cp)
-            best_d, best_cp = math.inf, -1
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    for dz in (-1, 0, 1):
-                        for cp in by_cell.get((ck[0] + dx, ck[1] + dy, ck[2] + dz), ()):
-                            d = math.dist(f.points[rigid[cp]], pn)
-                            if d <= SEAM_BORDER and d < best_d:
-                                best_d, best_cp = d, cp
-            fast[i_pos] = best_cp
-
-    def _border_motion_from_fast(self, f: HostField, rigid: list[int], fast: np.ndarray) -> dict:
-        self._border_resolve_ambig(f, rigid, fast)
-        hit_i = np.flatnonzero(fast >= 0)
-        if not len(hit_i):
-            return {}
-        disp_norm = f.__dict__.get("_disp_norm_arr")
-        if disp_norm is None:
-            d_arr = f.__dict__.get("_disp_arr")
-            if d_arr is None:
-                d_arr = f._disp_arr = np.asarray(f.disp, dtype=np.float64).reshape(-1, 3)
-            disp_norm = f._disp_norm_arr = np.sqrt(
-                (d_arr[:, 0] * d_arr[:, 0] + d_arr[:, 1] * d_arr[:, 1]) + d_arr[:, 2] * d_arr[:, 2]
-            )
-        pair_role = {pr: p.role for pr, p in self.panels.items() if p.role in BODY}
-        ri_arr = np.asarray(rigid, dtype=np.intp)
-        r_roles = np.fromiter((pair_role[f.pairs[n]] for n in rigid), dtype=np.int32, count=len(rigid))
-        ra, rb = r_roles[hit_i], r_roles[fast[hit_i]]
-        rkey = (np.minimum(ra, rb).astype(np.int64) << 16) | np.maximum(ra, rb).astype(np.int64)
-        dn = disp_norm[ri_arr[hit_i]]
-        out = {}
-        for uk in np.unique(rkey).tolist():
-            vals = np.sort(dn[rkey == uk])
-            out[frozenset((uk >> 16, uk & 0xFFFF))] = float(vals[len(vals) // 2])
-        return out
 
     def _border_motion(self, f: HostField) -> dict:
         """{frozenset of the two roles: median crush (m) of the host's vertices
@@ -2982,22 +2741,28 @@ class DamagePlan:
                 "host_border_motion", {" | ".join(sorted(role_name(r) for r in k)): round(v, 3) for k, v in out.items()}
             )
             return out
-        rigid_pairs = {pr for pr, p in self.panels.items() if p.role in BODY}
-        rigid = [n for n, pr in enumerate(f.pairs) if pr in rigid_pairs]
+        rigid = [n for n, pr in enumerate(f.pairs) if self._rigid(pr)]
+        moved = defaultdict(list)
         fast = self._border_motion_accel(f, rigid)
-        if fast is not None:
-            out = self._border_motion_from_fast(f, rigid, fast)
-        else:
-            moved = defaultdict(list)
+        cells = None
+        if fast is None or (fast == -2).any():
             cells = defaultdict(list)
             for n in rigid:
                 cells[tuple(int(math.floor(c / SEAM_BORDER)) for c in f.points[n])].append(n)
+        if fast is not None:
+            for i, m_idx in enumerate(fast.tolist()):
+                n = rigid[i]
+                m = self._border_nearest_py(f, cells, n) if m_idx == -2 else (rigid[m_idx] if m_idx >= 0 else None)
+                if m is not None:
+                    roles = frozenset((self.panels[f.pairs[n]].role, self.panels[f.pairs[m]].role))
+                    moved[roles].append(math.sqrt(_dot(f.disp[n], f.disp[n])))
+        else:
             for n in rigid:
                 m = self._border_nearest_py(f, cells, n)
                 if m is not None:
                     roles = frozenset((self.panels[f.pairs[n]].role, self.panels[f.pairs[m]].role))
                     moved[roles].append(math.sqrt(_dot(f.disp[n], f.disp[n])))
-            out = {k: sorted(v)[len(v) // 2] for k, v in moved.items()}
+        out = {k: sorted(v)[len(v) // 2] for k, v in moved.items()}
         bm_cache[role_sig] = out
         self._motion[key] = out
         self.report.setdefault(
@@ -3027,19 +2792,13 @@ class DamagePlan:
             count += 1
         self.report.setdefault("pinned_seam_positions", []).append(count)
         inv_r = 1.0 / SEAM_REACH
-        from dsfforza import _accel
-
-        near: dict[tuple, tuple] = {}
+        near: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
         for pair, pts_list in pair_pts.items():
             pts_arr = np.asarray(pts_list, dtype=np.float64).reshape(-1, 3)
-            handle = _accel.pin_grid_create(pts_arr, SEAM_REACH)
-            if handle is not None:
-                near[pair] = (pts_arr, None, handle)
-            else:
-                cells = np.floor(pts_arr * inv_r).astype(np.int64)
-                nb = (cells[:, None, :] + _PIN_NEIGHBORS_ARR[None, :, :]).reshape(-1, 3)
-                ccodes = ((nb[:, 0] + 4096) << 28) | ((nb[:, 1] + 4096) << 14) | (nb[:, 2] + 4096)
-                near[pair] = (pts_arr, np.unique(ccodes))
+            cells = np.floor(pts_arr * inv_r).astype(np.int64)
+            nb = (cells[:, None, :] + _PIN_NEIGHBORS_ARR[None, :, :]).reshape(-1, 3)
+            ccodes = ((nb[:, 0] + 4096) << 28) | ((nb[:, 1] + 4096) << 14) | (nb[:, 2] + 4096)
+            near[pair] = (pts_arr, np.unique(ccodes))
         return near
 
     def _pin_weight(self, pair, p) -> float:
@@ -3050,25 +2809,7 @@ class DamagePlan:
         px, py, pz = p
         inv_r = 1.0 / SEAM_REACH
         if isinstance(entry, tuple):
-            if len(entry) >= 3 and entry[2] is not None:
-                ckey = (pair, p)
-                cached = self._pin_cache.get(ckey)
-                if cached is not None:
-                    return cached
-                from dsfforza import _accel
-
-                res = _accel.pin_grid_query(entry[2], np.array([[px, py, pz]], dtype=np.float64))
-                if res is not None:
-                    val = float(res[0][0])
-                    if res[1]:
-                        self._pin_cache[ckey] = val
-                    return val
-            pts_arr, cell_codes = entry[0], entry[1]
-            if cell_codes is None:
-                cells = np.floor(pts_arr * inv_r).astype(np.int64)
-                nb = (cells[:, None, :] + _PIN_NEIGHBORS_ARR[None, :, :]).reshape(-1, 3)
-                ccodes = ((nb[:, 0] + 4096) << 28) | ((nb[:, 1] + 4096) << 14) | (nb[:, 2] + 4096)
-                cell_codes = np.unique(ccodes)
+            pts_arr, cell_codes = entry
             qcode = (
                 ((int(math.floor(px * inv_r)) + 4096) << 28)
                 | ((int(math.floor(py * inv_r)) + 4096) << 14)
@@ -3113,19 +2854,8 @@ class DamagePlan:
             return None
         if not isinstance(entry, tuple):
             return np.array([self._pin_weight(pair, tuple(r)) for r in pos_v.tolist()], dtype=np.float64)
-        if len(entry) >= 3 and entry[2] is not None:
-            from dsfforza import _accel
-
-            res = _accel.pin_grid_query(entry[2], pos_v)
-            if res is not None:
-                return res[0] if res[1] else None
-        pts_arr, cell_codes = entry[0], entry[1]
+        pts_arr, cell_codes = entry
         inv_r = 1.0 / SEAM_REACH
-        if cell_codes is None:
-            cells = np.floor(pts_arr * inv_r).astype(np.int64)
-            nb = (cells[:, None, :] + _PIN_NEIGHBORS_ARR[None, :, :]).reshape(-1, 3)
-            ccodes = ((nb[:, 0] + 4096) << 28) | ((nb[:, 1] + 4096) << 14) | (nb[:, 2] + 4096)
-            cell_codes = np.unique(ccodes)
         qc = np.floor(pos_v * inv_r).astype(np.int64)
         qcodes = ((qc[:, 0] + 4096) << 28) | ((qc[:, 1] + 4096) << 14) | (qc[:, 2] + 4096)
         at = np.searchsorted(cell_codes, qcodes)
@@ -3252,27 +2982,10 @@ class DamagePlan:
             qs = np.array([self._forza_norm(tuple(p)) for p in pos_u.tolist()], dtype=np.float64)
             if flip:
                 qs[:, 0] = -qs[:, 0]
+        dists, idxs, lens = grid.nearest_arrays(qs, self.opts.k)
         f_disp = f.__dict__.get("_disp_arr")
         if f_disp is None:
             f_disp = f._disp_arr = np.asarray(f.disp, dtype=np.float64).reshape(-1, 3)
-        from dsfforza import _accel
-
-        handle = grid.accel_handle()
-        if handle is not None:
-            gvals_i64 = grid.__dict__.get("_val_arr_i64")
-            if gvals_i64 is None:
-                gvals_i64 = grid._val_arr_i64 = np.asarray(grid.values, dtype=np.int64)
-            fast_d = _accel.damage_disp_handle(
-                handle, gvals_i64, f_disp, qs, self.opts.k, NEAREST_SLACK, scale, flip_x=flip
-            )
-            if fast_d is not None:
-                disp_u, slow_m = fast_d
-                if slow_m.any():
-                    for row_i in np.flatnonzero(slow_m).tolist():
-                        hits = grid.nearest(tuple(qs[row_i].tolist()), self.opts.k)
-                        disp_u[row_i] = self._weighted_disp(f, grid, flip, hits, scale)
-                return disp_u[inv]
-        dists, idxs, lens = grid.nearest_arrays(qs, self.opts.k)
         gvals = grid.__dict__.get("_val_arr")
         if gvals is None:
             gvals = grid._val_arr = np.asarray(grid.values, dtype=np.intp)
@@ -3304,45 +3017,6 @@ class DamagePlan:
             qs = [(-q[0], q[1], q[2]) for q in qs]
         return qs, qs
 
-    def _disp_prefetch_accel(
-        self,
-        f: HostField,
-        grid: Grid,
-        f_disp: np.ndarray,
-        qs,
-        ps: list,
-        todo: dict,
-        cache: dict,
-        fid: int,
-        scale,
-        *,
-        flip: bool,
-    ) -> bool:
-        from dsfforza import _accel
-
-        handle = grid.accel_handle()
-        if handle is None:
-            return False
-        gvals_i64 = grid.__dict__.get("_val_arr_i64")
-        if gvals_i64 is None:
-            gvals_i64 = grid._val_arr_i64 = np.asarray(grid.values, dtype=np.int64)
-        qs_arr = qs if isinstance(qs, np.ndarray) else np.asarray(qs, dtype=np.float64)
-        fast_d = _accel.damage_disp_handle(
-            handle, gvals_i64, f_disp, qs_arr, self.opts.k, NEAREST_SLACK, scale, flip_x=flip
-        )
-        if fast_d is None:
-            return False
-        disp_u, slow_m = fast_d
-        if slow_m.any():
-            for row_i in np.flatnonzero(slow_m).tolist():
-                hits = grid.nearest(tuple(qs_arr[row_i].tolist()), self.opts.k)
-                disp_u[row_i] = self._weighted_disp(f, grid, flip, hits, scale)
-        for p, row in zip(ps, disp_u.tolist(), strict=True):
-            value = (row[0], row[1], row[2])
-            for pair in todo[p]:
-                cache[(fid, pair, p)] = value
-        return True
-
     def _disp_prefetch(self, f: HostField, keys) -> None:
         """_disp for many (pair, p) at once into its cache (Grid.nearest_arrays per
         host grid; exact math.dist on the k winners matches _disp bit-for-bit)."""
@@ -3362,8 +3036,6 @@ class DamagePlan:
             grid = f.by_pair[src] if src is not None else f.all_grid
             ps = list(todo)
             qs, qs_list = self._norm_queries(ps, flip=flip)
-            if self._disp_prefetch_accel(f, grid, f_disp, qs, ps, todo, cache, fid, scale, flip=flip):
-                continue
             _, idxs, lens = grid.nearest_arrays(qs, self.opts.k)
             n_ps = len(ps)
             gpts = grid.points
@@ -3409,24 +3081,6 @@ class DamagePlan:
             name = min(boxes, key=lambda k: abs(boxes[k].centre[2] - p[2]))
         return boxes.get(name)
 
-    def _exposed_box_tables(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        cached = self.__dict__.get("_exposed_box_tbl")
-        eb = self.exposed_boxes
-        sig = tuple((k, eb[k].lo, eb[k].hi) for k in _EXPOSED_BOX_NAMES if k in eb)
-        if cached is not None and cached[0] == sig:
-            return cached[1], cached[2], cached[3]
-        valid = np.zeros(6, dtype=np.uint8)
-        lo = np.zeros((6, 3), dtype=np.float64)
-        hi = np.zeros((6, 3), dtype=np.float64)
-        for i, name in enumerate(_EXPOSED_BOX_NAMES):
-            b = eb.get(name)
-            if b is not None:
-                valid[i] = 1
-                lo[i] = b.lo
-                hi[i] = b.hi
-        self._exposed_box_tbl = (sig, valid, lo, hi)
-        return valid, lo, hi
-
     def _expose(self, builder, sub, pair, verts: list[int] | None = None) -> None:
         """UV0 and baked sky for the vertices add_geometry marked with an
         EXPOSED_SENTINEL (split_exposed's inner faces and bay trims): a planar
@@ -3438,40 +3092,7 @@ class DamagePlan:
             verts = sorted({sub.base_vertex + i for i in builder.indices[first : first + count]})
         if len(verts) == 0:
             return
-        v_arr = (
-            verts if (isinstance(verts, np.ndarray) and verts.dtype == np.int64) else np.asarray(verts, dtype=np.int64)
-        )
-        from dsfforza import _accel
-
-        if _accel.load() is not None:
-            role = self.panels[pair].role if pair in self.panels else None
-            inner_choice = 5 if role in (5, 124) else 4 if role == 4 else -1
-            b_valid, b_lo, b_hi = self._exposed_box_tables()
-            counts = _accel.damage_expose(
-                buf,
-                stride,
-                LAYOUT[stride][1],
-                v_arr,
-                _EXPOSED_SENTINEL_U32_C,
-                _EXPOSED_TAG_RECT_C,
-                _EXPOSED_TAG_AU_C,
-                _EXPOSED_TAG_AV_C,
-                _EXPOSED_TAG_KIND_C,
-                _EXPOSED_ZONE_SKY_C,
-                INNER_SKY,
-                b_valid,
-                b_lo,
-                b_hi,
-                inner_choice,
-                float(POSITION_UNITS),
-            )
-            if counts is not None:
-                if counts.any():
-                    stats = self.report.setdefault("exposed", Counter())
-                    for ki, c in enumerate(counts.tolist()):
-                        if c:
-                            stats[_EXPOSED_KINDS[ki] + " vertices"] += c
-                return
+        v_arr = np.asarray(verts, dtype=np.int64)
         u32 = np.frombuffer(buf, dtype=np.uint32)
         uv_u32 = u32[(v_arr * stride + 8) >> 2]
         cand_mask = (uv_u32 >= _EXPOSED_MIN_U32) & (uv_u32 <= _EXPOSED_MAX_U32)
@@ -3761,13 +3382,14 @@ class DamagePlan:
         u8 = np.frombuffer(builder.buffers[32], dtype=np.uint8)
         sub_seams: dict[int, tuple] = {}
         by_grp: dict[tuple[bytes, int, bool], list] = defaultdict(list)
-        for si, (sub, idx_arr, v_arr, raw_codes, pos_v, _seam_pos) in enumerate(parsed_subs):
+        for si, (sub, _idx, v_arr, raw_codes, pos_v, _seam_pos) in enumerate(parsed_subs):
             uv_res = uv1_results.get(si)
             if uv_res is None or not len(v_arr) or sub.index_count < 3 or not uv_res[2].any():
                 continue
             chart_arr = uv_res[1]
             n_tris = sub.index_count // 3
-            tri_v = idx_arr[: n_tris * 3].reshape(n_tris, 3) + sub.base_vertex
+            idx_arr = np.asarray(builder.indices[sub.first_index : sub.first_index + n_tris * 3], dtype=np.int64)
+            tri_v = idx_arr.reshape(n_tris, 3) + sub.base_vertex
             tri_loc = tri_v - v_arr[0] if int(v_arr[-1] - v_arr[0]) + 1 == len(v_arr) else np.searchsorted(v_arr, tri_v)
             c0, c1, c2 = chart_arr[tri_loc[:, 0]], chart_arr[tri_loc[:, 1]], chart_arr[tri_loc[:, 2]]
             seam_idx = np.flatnonzero((c0 >= 0) & (c1 >= 0) & (c2 >= 0) & ((c0 != c1) | (c1 != c2)))
@@ -3911,8 +3533,7 @@ class DamagePlan:
             idx = builder.indices[sub.first_index : sub.first_index + sub.index_count]
             if not idx:
                 continue
-            idx_arr = np.asarray(idx, dtype=np.int64)
-            v_arr = np.unique(idx_arr + sub.base_vertex)
+            v_arr = np.unique(np.asarray(idx, dtype=np.int64) + sub.base_vertex)
             raw_v = np.ndarray((len(buf) // stride, 3), dtype="<i2", buffer=buf, offset=0, strides=(stride, 2))[v_arr]
             raw_codes = _pack_raw_codes(raw_v)
             pos_v = raw_v.astype(np.float64) / POSITION_UNITS
@@ -3932,7 +3553,7 @@ class DamagePlan:
             else:
                 non_seam_pos.append(pos_v)
                 non_seam_rc.append(raw_codes)
-            parsed_subs.append((sub, idx_arr, v_arr, raw_codes, pos_v, seam_pos))
+            parsed_subs.append((sub, idx, v_arr, raw_codes, pos_v, seam_pos))
         return parsed_subs, non_seam_pos, non_seam_rc, seam_disp_asks
 
     @staticmethod
@@ -4001,35 +3622,17 @@ class DamagePlan:
             disp_arr[ns_idx] = ns_d
         if rigid:
             self._prefetch_seam_pins(seam_pos)
-        seam_written = self._seam_written
-        pin_cache = self._pin_cache
         for vi, code, others, at_p in seam_pos:
-            d0 = d1 = d2 = 0.0
-            n_o = len(others)
+            ds = [disp_cache[(fid, q, at_p)] for q in others]
+            inv_n = 1.0 / len(ds)
+            d0 = sum(d[0] for d in ds) * inv_n
+            d1 = sum(d[1] for d in ds) * inv_n
+            d2 = sum(d[2] for d in ds) * inv_n
+            self._seam_written.add((fid, _unpack_raw_code(code)))
             if rigid:
-                w = 1.0
-                for q in others:
-                    dq = disp_cache[(fid, q, at_p)]
-                    d0 += dq[0]
-                    d1 += dq[1]
-                    d2 += dq[2]
-                    wq = pin_cache[(q, at_p)]
-                    w = min(w, wq)
-                inv_n = 1.0 / n_o
-                disp_arr[vi, 0] = w * (d0 * inv_n)
-                disp_arr[vi, 1] = w * (d1 * inv_n)
-                disp_arr[vi, 2] = w * (d2 * inv_n)
-            else:
-                for q in others:
-                    dq = disp_cache[(fid, q, at_p)]
-                    d0 += dq[0]
-                    d1 += dq[1]
-                    d2 += dq[2]
-                inv_n = 1.0 / n_o
-                disp_arr[vi, 0] = d0 * inv_n
-                disp_arr[vi, 1] = d1 * inv_n
-                disp_arr[vi, 2] = d2 * inv_n
-            seam_written.add((fid, code))
+                w = min(self._pin_cache[(q, at_p)] for q in others)
+                d0, d1, d2 = w * d0, w * d1, w * d2
+            disp_arr[vi, 0], disp_arr[vi, 1], disp_arr[vi, 2] = d0, d1, d2
         return disp_arr, ns_off
 
     def _finish(self, builder, subs, pair, f: HostField, *, record_box: bool = True) -> list:

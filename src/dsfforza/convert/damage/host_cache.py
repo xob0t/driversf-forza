@@ -62,8 +62,6 @@ def _clone_field_shell(base, uv1, local):
         "_tri_arrays",
         "_tri_meta",
         "_disp_arr",
-        "_pts_arr",
-        "_disp_norm_arr",
         "_vote_accel_sig",
         "_tri_index_cache",
         "_tri_index_sig",

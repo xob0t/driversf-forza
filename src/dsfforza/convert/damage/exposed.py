@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dsfforza.convert.damage.core import ISLAND_AREA, ISLAND_AREA_MAX, ISLAND_TRIANGLES, Grid
+from dsfforza.convert.damage.core import ISLAND_AREA, ISLAND_AREA_MAX, ISLAND_TRIANGLES, Grid, _dot
 
 # --- exposed inner geometry -----------------------------------------------------------
 #
@@ -320,141 +320,55 @@ def _zone_map_from_points(pts: np.ndarray, across: list[int], axis: int, sign: f
     return dict(zip(zip(kx[first].tolist(), ky[first].tolist(), strict=True), d[first].tolist(), strict=True))
 
 
-class _ZoneCells(dict):
-    """dict[(kx, ky), d0] that also carries pre-sorted (codes, d0) arrays for `_pack_zone_tables`."""
-
-    __slots__ = ("_sorted",)
-
-    def __init__(self, mapping, sorted_arrays: tuple[np.ndarray, np.ndarray]):
-        super().__init__(mapping)
-        self._sorted = sorted_arrays
-
-
-def _axis_tags_array(kind: str, nrms: np.ndarray) -> list[str]:
-    """Vectorized `_axis_tag(kind, normal)` for an (M, 3) float64 array of normals."""
-    if not len(nrms):
-        return []
-    abs_n = np.abs(nrms)
-    # Match `max(range(3), key=lambda k: abs(normal[k]))` exact tie-breaking (0 beats 1 beats 2).
-    ax = np.argmax(abs_n, axis=1)
-    if kind == "inner":
-        lut = ("inner x", "inner y", "inner z")
-        return [lut[i] for i in ax.tolist()]
-    lut = (f"{kind} x", f"{kind}+y", f"{kind}-y", f"{kind}+z", f"{kind}-z")
-    code = np.where(
-        ax == 0,
-        0,
-        np.where(ax == 1, np.where(nrms[:, 1] > 0.0, 1, 2), np.where(nrms[:, 2] > 0.0, 3, 4)),
-    )
-    return [lut[i] for i in code.tolist()]
-
-
-def _zone_map_for_lod(
-    secs,
-    lod: int,
-    kind: str,
-    across: list[int],
-    axis: int,
-    sign: float,
-    which: str,
-    place,
-    *,
-    has_fast_place: bool,
-    dy: float,
-    dz: float,
-    placed_cache: dict[int, np.ndarray],
-    use_accel: bool,
-):
-    from dsfforza import _accel
-    from dsfforza.formats.carbin import pool_arrays
-
-    tri_chunks = []
-    tri_rows = []
-    for s in secs:
-        for sub in s.subsections:
-            if sub.lod != lod:
-                continue
-            if has_fast_place:
-                t_arr = sub.tri_array()
-                if not len(t_arr):
-                    continue
-                pool = s.vertices_for(sub)
-                pid = id(pool)
-                placed = placed_cache.get(pid)
-                if placed is None:
-                    p_pos = pool_arrays(pool)[0]
-                    placed = np.column_stack((-p_pos[:, 0], p_pos[:, 1] + dy, -p_pos[:, 2] + dz))
-                    placed_cache[pid] = placed
-                tri_chunks.append(placed[t_arr])
-            else:
-                pool = s.vertices_for(sub)
-                tri_rows += ([place.point(pool[i].position) for i in t] for t in sub.triangles())
-    if has_fast_place:
-        if not tri_chunks:
-            return None
-        tris_arr = tri_chunks[0] if len(tri_chunks) == 1 else np.concatenate(tri_chunks, axis=0)
-        if use_accel:
-            fast = _accel.exposed_zone_map(
-                tris_arr,
-                across[0],
-                across[1],
-                axis,
-                float(sign),
-                is_inner=(which == "inner"),
-                bay_cell=BAY_CELL,
-                sample_step=BAY_CELL / 2,
-            )
-            if fast is not None:
-                codes_a, kx_a, ky_a, d0_a = fast
-                return _ZoneCells(
-                    zip(zip(kx_a.tolist(), ky_a.tolist(), strict=True), d0_a.tolist(), strict=True),
-                    (codes_a, d0_a),
-                )
-        pts, _ = _samples_of(tris_arr, BAY_CELL / 2)
-    else:
-        if not tri_rows:
-            return None
-        pts, _ = _samples_of(tri_rows, BAY_CELL / 2)
-    if not np.isfinite(pts).all():
-        raise ValueError(f"zone_maps: a {kind} panel point is not finite")
-    return _zone_map_from_points(pts, across, axis, sign, which)
-
-
 def zone_maps(body, place, lods, zones=EXPOSED_ZONES) -> dict:
     """Per (LOD, EXPOSED_ZONES kind): the panel sections' map over BAY_CELL
     cells across the zone's axis (inward coordinate of the panel's innermost or
     outermost point per cell). The points are _tri_samples (BAY_CELL / 2) of
     the sections' triangles; per cell the first innermost or outermost of them
     in that order, as a running max() or min() keeps it."""
-    from dsfforza import _accel
+    from dsfforza.formats.carbin import pool_arrays
 
     maps = {}
     has_fast_place = hasattr(place, "dy") and hasattr(place, "dz")
     dy = place.dy if has_fast_place else 0.0
     dz = place.dz if has_fast_place else 0.0
     placed_cache: dict[int, np.ndarray] = {}
-    use_accel = _accel.load() is not None
     for kind, is_panel, axis, sign, which, _ in zones:
         across = [a for a in range(3) if a != axis]
         secs = [s for s in body if is_panel(s.name.lower())]
         for lod in lods:
-            zmap = _zone_map_for_lod(
-                secs,
-                lod,
-                kind,
-                across,
-                axis,
-                sign,
-                which,
-                place,
-                has_fast_place=has_fast_place,
-                dy=dy,
-                dz=dz,
-                placed_cache=placed_cache,
-                use_accel=use_accel,
-            )
-            if zmap is not None:
-                maps[(lod, kind)] = zmap
+            tri_chunks = []
+            tri_rows = []
+            for s in secs:
+                for sub in s.subsections:
+                    if sub.lod != lod:
+                        continue
+                    if has_fast_place:
+                        t_arr = sub.tri_array()
+                        if not len(t_arr):
+                            continue
+                        pool = s.vertices_for(sub)
+                        pid = id(pool)
+                        placed = placed_cache.get(pid)
+                        if placed is None:
+                            p_pos = pool_arrays(pool)[0]
+                            placed = np.column_stack((-p_pos[:, 0], p_pos[:, 1] + dy, -p_pos[:, 2] + dz))
+                            placed_cache[pid] = placed
+                        tri_chunks.append(placed[t_arr])
+                    else:
+                        pool = s.vertices_for(sub)
+                        tri_rows += ([place.point(pool[i].position) for i in t] for t in sub.triangles())
+            if has_fast_place:
+                if not tri_chunks:
+                    continue
+                pts, _ = _samples_of(np.concatenate(tri_chunks, axis=0), BAY_CELL / 2)
+            else:
+                if not tri_rows:
+                    continue
+                pts, _ = _samples_of(tri_rows, BAY_CELL / 2)
+            if not np.isfinite(pts).all():
+                raise ValueError(f"zone_maps: a {kind} panel point is not finite")
+            maps[(lod, kind)] = _zone_map_from_points(pts, across, axis, sign, which)
     return maps
 
 
@@ -575,15 +489,11 @@ def _pack_zone_tables(maps: dict, lod: int, zones) -> tuple:
         cells = maps.get((lod, kind))
         z_off[z] = off
         if cells:
-            pre = getattr(cells, "_sorted", None)
-            if pre is not None and len(pre[0]) == len(cells):
-                c_s, d_s = pre
-            else:
-                keys = np.array(list(cells), dtype=np.int64).reshape(-1, 2)
-                code = _cell_codes(keys[:, 0], keys[:, 1])
-                order = np.argsort(code)
-                c_s = np.ascontiguousarray(code[order], dtype=np.int64)
-                d_s = np.ascontiguousarray(np.array(list(cells.values()), dtype=np.float64)[order], dtype=np.float64)
+            keys = np.array(list(cells), dtype=np.int64).reshape(-1, 2)
+            code = _cell_codes(keys[:, 0], keys[:, 1])
+            order = np.argsort(code)
+            c_s = np.ascontiguousarray(code[order], dtype=np.int64)
+            d_s = np.ascontiguousarray(np.array(list(cells.values()), dtype=np.float64)[order], dtype=np.float64)
             code_parts.append(c_s)
             d0_parts.append(d_s)
             z_len[z] = len(c_s)
@@ -705,6 +615,7 @@ def split_exposed(
             t_arr = sub.tri_array()
             if not len(t_arr):
                 continue
+            tris = list(sub.triangles())
             pp = carbin.pool_arrays(pool)[0]
             pp_d = np.column_stack((-pp[:, 0], pp[:, 1] + dy, -pp[:, 2] + dz))
             p0, p1, p2 = pp_d[t_arr[:, 0]], pp_d[t_arr[:, 1]], pp_d[t_arr[:, 2]]
@@ -713,44 +624,37 @@ def split_exposed(
             valid_n = clen > 1e-12
             safe_l = np.where(valid_n, clen, 1.0)[:, None]
             nrms_arr = cr / safe_l
+            cents_arr = (p0 + p1 + p2) / 3.0
+            nrm_list = [
+                (float(nrms_arr[i, 0]), float(nrms_arr[i, 1]), float(nrms_arr[i, 2])) if valid_n[i] else None
+                for i in range(len(t_arr))
+            ]
             tags: list[str | None] = [None] * len(t_arr)
-            vi = np.flatnonzero(valid_n)
-            if len(vi):
-                if panel:
-                    grid = paint_grid[sub.lod]
-                    if grid.points:
-                        cents_v = (p0[vi] + p1[vi] + p2[vi]) / 3.0
-                        dists, n_idx, lens = grid.nearest_arrays(cents_v, 1)
-                        starts = np.cumsum(lens) - lens
-                        hit_m = (lens > 0) & (dists[np.minimum(starts, max(0, len(dists) - 1))] < INNER_REACH)
-                        if hit_m.any():
-                            hi_j = np.flatnonzero(hit_m)
-                            hi_ti = vi[hi_j]
-                            g_nrms = grid.__dict__.get("_val_nrms")
-                            if g_nrms is None:
-                                g_nrms = grid._val_nrms = np.asarray(grid.values, dtype=np.float64).reshape(-1, 3)
-                            dots_p = (nrms_arr[hi_ti] * g_nrms[n_idx[starts[hi_j]]]).sum(axis=1)
-                            keep_p = dots_p < -0.3
-                            if keep_p.any():
-                                sel_ti = hi_ti[keep_p]
-                                for ti, tg in zip(
-                                    sel_ti.tolist(), _axis_tags_array("inner", nrms_arr[sel_ti]), strict=True
-                                ):
-                                    tags[ti] = tg
-                else:
+            if panel:
+                grid = paint_grid[sub.lod]
+                vi = np.flatnonzero(valid_n)
+                if len(vi) and grid.points:
+                    dists, n_idx, lens = grid.nearest_arrays(cents_arr[vi], 1)
+                    starts = np.cumsum(lens) - lens
+                    for j, ti in enumerate(vi.tolist()):
+                        if lens[j] and dists[starts[j]] < INNER_REACH:
+                            nrm = nrm_list[ti]
+                            if _dot(nrm, grid.values[int(n_idx[starts[j]])]) < -0.3:
+                                tags[ti] = _axis_tag("inner", nrm)
+            else:
+                vi = np.flatnonzero(valid_n)
+                if len(vi):
                     v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1)
                     votes = zone_votes(maps, sub.lod, v_tris, zones, _packed=zone_packed)
-                    skip_bay = sub.material.lower() in native_bay
-                    by_kind: dict[str, list[int]] = defaultdict(list)
                     for ti, kind in zip(vi.tolist(), votes, strict=True):
-                        if kind is None or (skip_bay and kind == "bay"):
+                        if kind == "bay" and sub.material.lower() in native_bay:
+                            # The original engine artwork owns UV0, including behind glass.
+                            # Damage still writes the host decal UV1 and crush positions.
                             continue
-                        by_kind[kind].append(ti)
-                    for kind, tis in by_kind.items():
-                        for ti, tg in zip(tis, _axis_tags_array(kind, nrms_arr[tis]), strict=True):
-                            tags[ti] = tg
+                        if kind is not None:
+                            tags[ti] = _axis_tag(kind, nrm_list[ti])
             if any(tags):
-                tagged[(si, ui)] = (t_arr, tags)
+                tagged[(si, ui)] = (tris, tags)
     if visible and tagged:
         _apply_seen_filter(body, tagged, zones, maps, place, report)
     out = []
@@ -763,12 +667,10 @@ def split_exposed(
             if (si, ui) not in tagged or not any(tagged[(si, ui)][1]):
                 new_subs.append(sub)
                 continue
-            t_arr, tags_list = tagged[(si, ui)]
-            groups: dict[str | None, list[int]] = defaultdict(list)
-            for k_i, tag in enumerate(tags_list):
-                groups[tag].append(k_i)
-            for tag, ks in groups.items():
-                idx = t_arr[ks].reshape(-1).tolist()
+            groups = defaultdict(list)
+            for t, tag in zip(*tagged[(si, ui)], strict=True):
+                groups[tag].extend(t)
+            for tag, idx in groups.items():
                 material = INNER_TECHNIQUE if tag and tag.startswith("inner") else sub.material
                 part = carbin.SubSection(material, sub.lod, 4, sub.uv_transform, idx)
                 part.exposed, part.exposed_uv = tag, EXPOSED_SENTINEL.get(tag)
@@ -987,49 +889,31 @@ def _retag_or_drop_by_rays(
     """Keep triangles occluded by their voted panel (not more face-on unobstructed intact),
     reassign behind-bumper triangles occluded by another covering zone, and drop the rest."""
     zone_index = {kind: zi for zi, (kind, *_) in enumerate(zones)}
-    retag_by_z2: dict[int, list[tuple[tuple, int, list]]] = defaultdict(list)
-    best_z2_arr = np.argmax(best_panel, axis=1).tolist()
-    miss_l = best_miss.tolist()
-    panel_l = best_panel.tolist()
-    can_retag = maps is not None and place is not None
     for r_i, item_i in enumerate(rem_idx):
         key, k, corners, tag = items[item_i]
         zi = zone_index[_kind_of(tag)]
-        miss_d = miss_l[r_i]
-        p_row = panel_l[r_i]
-        if p_row[zi] > 0.0 and miss_d <= p_row[zi]:
+        miss_d = float(best_miss[r_i])
+        if best_panel[r_i, zi] > 0.0 and miss_d <= float(best_panel[r_i, zi]):
             continue
-        best_z2 = best_z2_arr[r_i]
-        if can_retag and best_z2 != zi and p_row[best_z2] > 0.0 and miss_d <= p_row[best_z2]:
-            retag_by_z2[best_z2].append((key, k, corners))
-            continue
+        # If another removable panel occludes this triangle (e.g. a behind-bumper panel
+        # that fell under an overhanging hood/trunk map) and also covers it in zone_maps,
+        # move it to that panel's zone instead of leaving it under the wrong panel.
+        best_z2 = int(np.argmax(best_panel[r_i]))
+        if (
+            maps is not None
+            and place is not None
+            and best_z2 != zi
+            and best_panel[r_i, best_z2] > 0.0
+            and miss_d <= float(best_panel[r_i, best_z2])
+        ):
+            placed = [place.point(p) for p in corners]
+            if zone_vote(maps, lod, placed, (zones[best_z2],)) is not None:
+                e1 = (placed[1][0] - placed[0][0], placed[1][1] - placed[0][1], placed[1][2] - placed[0][2])
+                e2 = (placed[2][0] - placed[0][0], placed[2][1] - placed[0][1], placed[2][2] - placed[0][2])
+                nrm = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+                retagged[key][k] = _axis_tag(zones[best_z2][0], nrm)
+                continue
         out[key].add(k)
-    if retag_by_z2:
-        has_fast = hasattr(place, "dy") and hasattr(place, "dz")
-        dy = place.dy if has_fast else 0.0
-        dz = place.dz if has_fast else 0.0
-        for z2, group in retag_by_z2.items():
-            raw_c = np.asarray([g[2] for g in group], dtype=np.float64).reshape(-1, 3, 3)
-            if has_fast:
-                placed = np.empty_like(raw_c)
-                placed[:, :, 0] = -raw_c[:, :, 0]
-                placed[:, :, 1] = raw_c[:, :, 1] + dy
-                placed[:, :, 2] = -raw_c[:, :, 2] + dz
-            else:
-                placed = np.array([[place.point(p) for p in g[2]] for g in group], dtype=np.float64)
-            votes = zone_votes(maps, lod, placed, (zones[z2],))
-            hit_idx = [i for i, v in enumerate(votes) if v is not None]
-            miss_set = set(range(len(group))) - set(hit_idx)
-            for i in miss_set:
-                out[group[i][0]].add(group[i][1])
-            if hit_idx:
-                ph = placed[hit_idx]
-                e1 = ph[:, 1] - ph[:, 0]
-                e2 = ph[:, 2] - ph[:, 0]
-                nrms = np.cross(e1, e2)
-                tags_z2 = _axis_tags_array(zones[z2][0], nrms)
-                for i, tg in zip(hit_idx, tags_z2, strict=True):
-                    retagged[group[i][0]][group[i][1]] = tg
 
 
 def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Counter) -> None:

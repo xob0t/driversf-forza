@@ -1,5 +1,4 @@
 #include "accel.h"
-#include "body_sky_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,172 +14,12 @@
 #define DSFF_HAS_SSE2 0
 #endif
 
-namespace dsff_wheels {
-
-struct Interval {
-    double lo, hi;
-};
-
-struct alignas(32) TurnONode {
-    float lo_x[8], hi_x[8], rmin2[8], rmax2[8], lo_y[8], hi_y[8], lo_z[8], hi_z[8];
-    int32_t child[8];
-    int32_t valid_mask;
-};
-
-struct alignas(32) TurnLeafOct {
-    float lo_x[8], hi_x[8], rmin2[8], rmax2[8], lo_y[8], hi_y[8], lo_z[8], hi_z[8];
-    int32_t start;
-    int32_t count;
-    int32_t valid_mask;
-};
-
-struct alignas(32) TurnTriSoa {
-    double e0[4], e1[4], e2[4];
-    double c0[4], c1[4], c2[4];
-};
-
-#if defined(_MSC_VER) && defined(_M_X64)
-bool visit_turn_bvh_avx2(
-    const double* ray,
-    const TurnONode* ndata,
-    const TurnLeafOct* ldata,
-    const double* lb,
-    const TurnTriSoa* lt,
-    int64_t n_tris,
-    int32_t root,
-    PodBuf<Interval>& hits,
-    bool& full_cover
-);
-
-void march_wheel_rays_avx2(
-    const double* pts,
-    const double* nrm,
-    int64_t n_pts,
-    const double* hemi,
-    int32_t n_rays,
-    double h,
-    double inv_h,
-    double lo0,
-    double lo1,
-    double lo2,
-    double d0_d,
-    double d1_d,
-    double d2_d,
-    int64_t b2,
-    int64_t bs0,
-    const uint64_t* bricks,
-    int32_t skip_end,
-    int32_t n_ticks,
-    double sky_side,
-    double* vis_out,
-    bool per_ray
-);
-
-int64_t wheel_side_depth_scatter_avx2(
-    const double* tc,
-    int64_t mt,
-    const double* w0_arr,
-    const double* w1_arr,
-    const double* w2_arr,
-    int64_t ns,
-    int32_t all_in,
-    const uint8_t* needed_flat,
-    double* depth_flat,
-    int32_t n_grid,
-    double oz,
-    double oy,
-    double inv_cell,
-    double cz,
-    double cy,
-    double r2,
-    double face,
-    double outboard,
-    double lo0,
-    double lo1,
-    double lo2,
-    double hi0,
-    double hi1,
-    double hi2
-);
-
-int32_t voxelize_wheel_tris_avx2(
-    const double* tri,
-    int64_t n_tri,
-    double h,
-    double lo0,
-    double lo1,
-    double lo2,
-    int64_t d0,
-    int64_t d1,
-    int64_t d2,
-    int64_t b2,
-    int64_t bs0,
-    uint64_t* bricks
-);
-#endif
-
-}  // namespace dsff_wheels
-
-namespace {
-
-using dsff_wheels::Interval;
-using dsff_wheels::TurnLeafOct;
-using dsff_wheels::TurnONode;
-using dsff_wheels::TurnTriSoa;
-
-// Reusable 4x4x4 brick bitset scratch buffer (eliminates repeated ~10 MB calloc/free page faults).
-PodBuf<uint64_t> g_wheel_bricks;
-#if !defined(__EMSCRIPTEN__)
-std::mutex g_wheel_bricks_mu;
-#endif
-
-inline float turn_f32_lo(double v) {
-    float f = static_cast<float>(v);
-    if (!std::isfinite(f)) return f;
-    if (std::fabs(f) < 1e-30f) return -1e-30f;
-    uint32_t u = 0;
-    std::memcpy(&u, &f, 4);
-    u = (u & 0x80000000u) ? (u + 2u) : (u - 2u);
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline float turn_f32_hi(double v) {
-    float f = static_cast<float>(v);
-    if (!std::isfinite(f)) return f;
-    if (std::fabs(f) < 1e-30f) return 1e-30f;
-    uint32_t u = 0;
-    std::memcpy(&u, &f, 4);
-    u = (u & 0x80000000u) ? (u - 2u) : (u + 2u);
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline bool merge_hits_check_full(PodBuf<Interval>& hits) {
-    if (hits.len <= 1) {
-        return hits.len == 1 && hits.data[0].lo <= -1.0 && hits.data[0].hi >= 1.0;
-    }
-    std::sort(hits.data, hits.data + hits.len, [](Interval a, Interval b) { return a.lo < b.lo; });
-    int64_t out = 0;
-    Interval span = hits.data[0];
-    for (int64_t i = 1; i < hits.len; ++i) {
-        const Interval nx = hits.data[i];
-        if (nx.lo <= span.hi) {
-            if (nx.hi > span.hi) span.hi = nx.hi;
-        } else {
-            hits.data[out++] = span;
-            span = nx;
-        }
-    }
-    hits.data[out++] = span;
-    hits.len = out;
-    return out == 1 && hits.data[0].lo <= -1.0 && hits.data[0].hi >= 1.0;
-}
-
-}  // namespace
-
 // Exact bit-for-bit implementation of forza2dsf.wheels.wheel_sky ray-marching + voxelization
-// over deduplicated (pts, nrm), using a cache-resident 4x4x4 1-bit brick bitset and SIMD ray marching.
+// over deduplicated (pts, nrm).
+// pts: (V, 3) float64, nrm: (V, 3) float64 (unit), tri: (T, 3, 3) float64
+// hemi: (R, 3) float64
+// Keep individual escapes for the body sweep. The original mean-only export
+// remains available for ABI 7 callers.
 static int32_t march_wheel(
     const double* pts, const double* nrm, int64_t n_pts,
     const double* tri, int64_t n_tri, const double* hemi, int32_t n_rays,
@@ -230,190 +69,54 @@ static int32_t march_wheel(
     const int64_t d0 = dims[0], d1 = dims[1], d2 = dims[2];
     constexpr int64_t MAX_GRID_CELLS = 64LL * 1024LL * 1024LL;
     if (d0 > MAX_GRID_CELLS / d1 || d0 * d1 > MAX_GRID_CELLS / d2) return -2;
+    const int64_t grid_n = d0 * d1 * d2;
+    uint8_t* solid = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(grid_n), 1));
+    if (!solid) return -1;
 
-    // 4x4x4 1-bit brick layout: 8x smaller than uint8_t grid -> fits in L2 cache.
-    const int64_t b0 = (d0 + 3) >> 2;
-    const int64_t b1 = (d1 + 3) >> 2;
-    const int64_t b2 = (d2 + 3) >> 2;
-    const int64_t bs0 = b1 * b2;
-    const int64_t brick_n = b0 * bs0;
-
-#if !defined(__EMSCRIPTEN__)
-    std::lock_guard<std::mutex> lock(g_wheel_bricks_mu);
-#endif
-    if (!g_wheel_bricks.reserve(brick_n)) return -1;
-    uint64_t* bricks = g_wheel_bricks.data;
-    std::memset(bricks, 0, static_cast<size_t>(brick_n) * sizeof(uint64_t));
-
-    // Sample triangles at half-voxel spacing into 4x4x4 brick bitset, matching wheels.py exactly.
+    // Sample triangles at half-voxel spacing into `solid`, matching wheels.py exactly.
     const double d0_d = static_cast<double>(d0);
     const double d1_d = static_cast<double>(d1);
     const double d2_d = static_cast<double>(d2);
-    const int64_t grid_n = d0 * d1 * d2;
-    bool vox_done = false;
-#if defined(_MSC_VER) && defined(_M_X64)
-    if (dsff_sky::cpu_has_avx2()) {
-        const int32_t vrc = dsff_wheels::voxelize_wheel_tris_avx2(
-            tri, n_tri, h, lo[0], lo[1], lo[2], d0, d1, d2, b2, bs0, bricks
-        );
-        if (vrc != 0) return vrc;
-        vox_done = true;
-    }
-#endif
-    if (!vox_done) {
-        alignas(16) double fv_stack[260];
-        double* fv_heap = nullptr;
-        int32_t fv_cap = 260;
-#if DSFF_HAS_SSE2
-        const __m128d svlo0 = _mm_set1_pd(lo[0]);
-        const __m128d svlo1 = _mm_set1_pd(lo[1]);
-        const __m128d svlo2 = _mm_set1_pd(lo[2]);
-        const __m128d svh = _mm_set1_pd(h);
-        const __m128d svzero = _mm_setzero_pd();
-        const __m128d svd0 = _mm_set1_pd(d0_d);
-        const __m128d svd1 = _mm_set1_pd(d1_d);
-        const __m128d svd2 = _mm_set1_pd(d2_d);
-#endif
-        for (int64_t t = 0; t < n_tri; ++t) {
-            const double* a = tri + t * 9;
-            const double* b = a + 3;
-            const double* c = a + 6;
-            const double ba[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-            const double cb[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
-            const double ca[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-            const double l_ba = std::sqrt(ba[0] * ba[0] + ba[1] * ba[1] + ba[2] * ba[2]);
-            const double l_cb = std::sqrt(cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2]);
-            const double l_ca = std::sqrt(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
-            const double longest = std::max(std::max(l_ba, l_cb), l_ca);
-            const double raw_steps = longest / (0.5 * h);
-            if (!std::isfinite(raw_steps) || raw_steps > 16384.0) {
-                std::free(fv_heap);
-                return -2;
-            }
-            const int32_t steps = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(raw_steps)));
-            const double steps_d = static_cast<double>(steps);
-            double* fv_arr = fv_stack;
-            if (steps + 4 > fv_cap) {
-                double* nf = static_cast<double*>(std::realloc(fv_heap, static_cast<size_t>(steps + 4) * sizeof(double)));
-                if (!nf) {
-                    std::free(fv_heap);
-                    return -1;
-                }
-                fv_heap = nf;
-                fv_cap = steps + 4;
-            }
-            if (steps + 4 > 260) fv_arr = fv_heap;
-            for (int32_t jj = 0; jj <= steps; ++jj) {
-                fv_arr[jj] = static_cast<double>(jj) / steps_d;
-            }
-#if DSFF_HAS_SSE2
-            const __m128d vca0 = _mm_set1_pd(ca[0]);
-            const __m128d vca1 = _mm_set1_pd(ca[1]);
-            const __m128d vca2 = _mm_set1_pd(ca[2]);
-#endif
-            for (int32_t ii = 0; ii <= steps; ++ii) {
-                const double fu = fv_arr[ii];
-                const double bx0 = fu * ba[0] + a[0];
-                const double by0 = fu * ba[1] + a[1];
-                const double bz0 = fu * ba[2] + a[2];
-                const int32_t lim = steps - ii;
-                int32_t jj = 0;
-#if DSFF_HAS_SSE2
-                if (lim >= 1) {
-                    const __m128d vbx0 = _mm_set1_pd(bx0);
-                    const __m128d vby0 = _mm_set1_pd(by0);
-                    const __m128d vbz0 = _mm_set1_pd(bz0);
-                    for (; jj + 2 <= lim + 1; jj += 2) {
-                        const __m128d vfv = _mm_loadu_pd(fv_arr + jj);
-                        const __m128d u0 = _mm_div_pd(_mm_sub_pd(_mm_add_pd(vbx0, _mm_mul_pd(vfv, vca0)), svlo0), svh);
-                        const __m128d u1 = _mm_div_pd(_mm_sub_pd(_mm_add_pd(vby0, _mm_mul_pd(vfv, vca1)), svlo1), svh);
-                        const __m128d u2 = _mm_div_pd(_mm_sub_pd(_mm_add_pd(vbz0, _mm_mul_pd(vfv, vca2)), svlo2), svh);
-                        const __m128d ok = _mm_and_pd(
-                            _mm_and_pd(_mm_cmpge_pd(u0, svzero), _mm_cmplt_pd(u0, svd0)),
-                            _mm_and_pd(
-                                _mm_and_pd(_mm_cmpge_pd(u1, svzero), _mm_cmplt_pd(u1, svd1)),
-                                _mm_and_pd(_mm_cmpge_pd(u2, svzero), _mm_cmplt_pd(u2, svd2))
-                            )
-                        );
-                        const int om = _mm_movemask_pd(ok);
-                        if (om == 3) {
-                            const __m128i k0v = _mm_cvttpd_epi32(u0);
-                            const __m128i k1v = _mm_cvttpd_epi32(u1);
-                            const __m128i k2v = _mm_cvttpd_epi32(u2);
-                            const int64_t k0a = _mm_cvtsi128_si32(k0v);
-                            const int64_t k1a = _mm_cvtsi128_si32(k1v);
-                            const int64_t k2a = _mm_cvtsi128_si32(k2v);
-                            bricks[(k0a >> 2) * bs0 + (k1a >> 2) * b2 + (k2a >> 2)] |=
-                                (1ULL << (((k0a & 3) << 4) | ((k1a & 3) << 2) | (k2a & 3)));
-                            const int64_t k0b = _mm_cvtsi128_si32(_mm_srli_si128(k0v, 4));
-                            const int64_t k1b = _mm_cvtsi128_si32(_mm_srli_si128(k1v, 4));
-                            const int64_t k2b = _mm_cvtsi128_si32(_mm_srli_si128(k2v, 4));
-                            bricks[(k0b >> 2) * bs0 + (k1b >> 2) * b2 + (k2b >> 2)] |=
-                                (1ULL << (((k0b & 3) << 4) | ((k1b & 3) << 2) | (k2b & 3)));
-                        } else {
-                            alignas(16) double u0v[2], u1v[2], u2v[2];
-                            _mm_store_pd(u0v, u0);
-                            _mm_store_pd(u1v, u1);
-                            _mm_store_pd(u2v, u2);
-                            for (int l = 0; l < 2; ++l) {
-                                if (om & (1 << l)) {
-                                    const int64_t k0 = static_cast<int64_t>(u0v[l]);
-                                    const int64_t k1 = static_cast<int64_t>(u1v[l]);
-                                    const int64_t k2 = static_cast<int64_t>(u2v[l]);
-                                    bricks[(k0 >> 2) * bs0 + (k1 >> 2) * b2 + (k2 >> 2)] |=
-                                        (1ULL << (((k0 & 3) << 4) | ((k1 & 3) << 2) | (k2 & 3)));
-                                } else {
-                                    const int64_t k0 = static_cast<int64_t>(std::floor(u0v[l]));
-                                    const int64_t k1 = static_cast<int64_t>(std::floor(u1v[l]));
-                                    const int64_t k2 = static_cast<int64_t>(std::floor(u2v[l]));
-                                    const int64_t cell = (k0 * d1 + k1) * d2 + k2;
-                                    if (cell >= 0 && cell < grid_n) {
-                                        const int64_t c0 = cell / (d1 * d2);
-                                        const int64_t rem = cell - c0 * (d1 * d2);
-                                        const int64_t c1 = rem / d2;
-                                        const int64_t c2 = rem - c1 * d2;
-                                        bricks[(c0 >> 2) * bs0 + (c1 >> 2) * b2 + (c2 >> 2)] |=
-                                            (1ULL << (((c0 & 3) << 4) | ((c1 & 3) << 2) | (c2 & 3)));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-#endif
-                for (; jj <= lim; ++jj) {
-                    const double fv = fv_arr[jj];
-                    const double u0 = (bx0 + fv * ca[0] - lo[0]) / h;
-                    const double u1 = (by0 + fv * ca[1] - lo[1]) / h;
-                    const double u2 = (bz0 + fv * ca[2] - lo[2]) / h;
-                    if (u0 >= 0.0 && u0 < d0_d && u1 >= 0.0 && u1 < d1_d && u2 >= 0.0 && u2 < d2_d) {
-                        const int64_t k0 = static_cast<int64_t>(u0);
-                        const int64_t k1 = static_cast<int64_t>(u1);
-                        const int64_t k2 = static_cast<int64_t>(u2);
-                        const int64_t bidx = (k0 >> 2) * bs0 + (k1 >> 2) * b2 + (k2 >> 2);
-                        const int bit = static_cast<int>(((k0 & 3) << 4) | ((k1 & 3) << 2) | (k2 & 3));
-                        bricks[bidx] |= (1ULL << bit);
-                    } else {
-                        const int64_t k0 = static_cast<int64_t>(std::floor(u0));
-                        const int64_t k1 = static_cast<int64_t>(std::floor(u1));
-                        const int64_t k2 = static_cast<int64_t>(std::floor(u2));
-                        const int64_t cell = (k0 * d1 + k1) * d2 + k2;
-                        if (cell >= 0 && cell < grid_n) {
-                            const int64_t c0 = cell / (d1 * d2);
-                            const int64_t rem = cell - c0 * (d1 * d2);
-                            const int64_t c1 = rem / d2;
-                            const int64_t c2 = rem - c1 * d2;
-                            const int64_t bidx = (c0 >> 2) * bs0 + (c1 >> 2) * b2 + (c2 >> 2);
-                            const int bit = static_cast<int>(((c0 & 3) << 4) | ((c1 & 3) << 2) | (c2 & 3));
-                            bricks[bidx] |= (1ULL << bit);
-                        }
-                    }
+    for (int64_t t = 0; t < n_tri; ++t) {
+        const double* a = tri + t * 9;
+        const double* b = a + 3;
+        const double* c = a + 6;
+        const double ba[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const double cb[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
+        const double ca[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        const double l_ba = std::sqrt(ba[0] * ba[0] + ba[1] * ba[1] + ba[2] * ba[2]);
+        const double l_cb = std::sqrt(cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2]);
+        const double l_ca = std::sqrt(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
+        const double longest = std::max(std::max(l_ba, l_cb), l_ca);
+        const double raw_steps = longest / (0.5 * h);
+        if (!std::isfinite(raw_steps) || raw_steps > 16384.0) {
+            std::free(solid);
+            return -2;
+        }
+        const int32_t steps = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(raw_steps)));
+        const double steps_d = static_cast<double>(steps);
+        for (int32_t ii = 0; ii <= steps; ++ii) {
+            const double fu = static_cast<double>(ii) / steps_d;
+            const double bx0 = fu * ba[0] + a[0];
+            const double by0 = fu * ba[1] + a[1];
+            const double bz0 = fu * ba[2] + a[2];
+            for (int32_t jj = 0; jj <= steps - ii; ++jj) {
+                const double fv = static_cast<double>(jj) / steps_d;
+                const double u0 = (bx0 + fv * ca[0] - lo[0]) / h;
+                const double u1 = (by0 + fv * ca[1] - lo[1]) / h;
+                const double u2 = (bz0 + fv * ca[2] - lo[2]) / h;
+                const int64_t k0 = (u0 >= 0.0 && u0 < d0_d) ? static_cast<int64_t>(u0) : static_cast<int64_t>(std::floor(u0));
+                const int64_t k1 = (u1 >= 0.0 && u1 < d1_d) ? static_cast<int64_t>(u1) : static_cast<int64_t>(std::floor(u1));
+                const int64_t k2 = (u2 >= 0.0 && u2 < d2_d) ? static_cast<int64_t>(u2) : static_cast<int64_t>(std::floor(u2));
+                const int64_t cell = (k0 * d1 + k1) * d2 + k2;
+                if (cell >= 0 && cell < grid_n) {
+                    solid[cell] = 1;
                 }
             }
         }
-        std::free(fv_heap);
     }
 
+    // Build tick mask matching `while travelled < length: ticks.append(travelled >= skip * h); travelled += h`.
     const double dx_len = d0_d * h;
     const double dy_len = d1_d * h;
     const double dz_len = d2_d * h;
@@ -429,28 +132,8 @@ static int32_t march_wheel(
     }
     if (skip_end < 0) skip_end = n_ticks;
     const double inv_h = 1.0 / h;
+    const int64_t s0_stride = d1 * d2;
     const double lo0 = lo[0], lo1 = lo[1], lo2 = lo[2];
-
-#if defined(_MSC_VER) && defined(_M_X64)
-    if (dsff_sky::cpu_has_avx2()) {
-        dsff_wheels::march_wheel_rays_avx2(
-            pts, nrm, n_pts, hemi, n_rays, h, inv_h, lo0, lo1, lo2,
-            d0_d, d1_d, d2_d, b2, bs0, bricks, skip_end, n_ticks, sky_side, vis_out, per_ray
-        );
-        return 0;
-    }
-#endif
-
-#if DSFF_HAS_SSE2
-    const __m128d vlo0 = _mm_set1_pd(lo0);
-    const __m128d vlo1 = _mm_set1_pd(lo1);
-    const __m128d vlo2 = _mm_set1_pd(lo2);
-    const __m128d vinv_h = _mm_set1_pd(inv_h);
-    const __m128d vd0 = _mm_set1_pd(d0_d);
-    const __m128d vd1 = _mm_set1_pd(d1_d);
-    const __m128d vd2 = _mm_set1_pd(d2_d);
-    const __m128d vzero = _mm_setzero_pd();
-#endif
 
     for (int64_t v = 0; v < n_pts; ++v) {
         const double px0 = pts[v * 3 + 0];
@@ -462,8 +145,9 @@ static int32_t march_wheel(
 
         const double hx = std::fabs(nx) < 0.9 ? 1.0 : 0.0;
         const double hy = std::fabs(nx) < 0.9 ? 0.0 : 1.0;
-        double tx = -nz * hy;
-        double ty = nz * hx;
+        const double hz = 0.0;
+        double tx = ny * hz - nz * hy;
+        double ty = nz * hx - nx * hz;
         double tz = nx * hy - ny * hx;
         const double t_len = std::sqrt(tx * tx + ty * ty + tz * tz);
         tx /= t_len;
@@ -478,115 +162,6 @@ static int32_t march_wheel(
         const double base_z = pz0 + nz * h;
 
         double light_sum = 0.0;
-#if DSFF_HAS_SSE2
-        alignas(16) double sx_a[2], sy_a[2], sz_a[2];
-        int32_t r_idx[2];
-        int np = 0;
-        auto flush2 = [&]() {
-            if (np == 0) return;
-            if (np == 1) { sx_a[1] = 0.0; sy_a[1] = 0.0; sz_a[1] = 0.0; }
-            __m128d cx = _mm_set1_pd(base_x);
-            __m128d cy = _mm_set1_pd(base_y);
-            __m128d cz = _mm_set1_pd(base_z);
-            const __m128d stx = _mm_load_pd(sx_a);
-            const __m128d sty = _mm_load_pd(sy_a);
-            const __m128d stz = _mm_load_pd(sz_a);
-            int active = (1 << np) - 1;
-            double rl[2] = {0.0, 0.0};
-
-            int32_t s = 0;
-            for (; s < skip_end && active; ++s) {
-                const __m128d ux = _mm_mul_pd(_mm_sub_pd(cx, vlo0), vinv_h);
-                const __m128d uy = _mm_mul_pd(_mm_sub_pd(cy, vlo1), vinv_h);
-                const __m128d uz = _mm_mul_pd(_mm_sub_pd(cz, vlo2), vinv_h);
-                const __m128d front = _mm_cmpge_pd(ux, vd0);
-                const __m128d oob = _mm_or_pd(
-                    _mm_or_pd(_mm_cmplt_pd(ux, vzero), front),
-                    _mm_or_pd(
-                        _mm_or_pd(_mm_cmplt_pd(uy, vzero), _mm_cmpge_pd(uy, vd1)),
-                        _mm_or_pd(_mm_cmplt_pd(uz, vzero), _mm_cmpge_pd(uz, vd2))
-                    )
-                );
-                const int om = _mm_movemask_pd(oob) & active;
-                if (om) {
-                    const int fm = _mm_movemask_pd(front);
-                    if (om & 1) { rl[0] = (fm & 1) ? 1.0 : sky_side; active &= ~1; }
-                    if (om & 2) { rl[1] = (fm & 2) ? 1.0 : sky_side; active &= ~2; }
-                    if (!active) break;
-                }
-                cx = _mm_add_pd(cx, stx);
-                cy = _mm_add_pd(cy, sty);
-                cz = _mm_add_pd(cz, stz);
-            }
-            for (; s < n_ticks && active; ++s) {
-                const __m128d ux = _mm_mul_pd(_mm_sub_pd(cx, vlo0), vinv_h);
-                const __m128d uy = _mm_mul_pd(_mm_sub_pd(cy, vlo1), vinv_h);
-                const __m128d uz = _mm_mul_pd(_mm_sub_pd(cz, vlo2), vinv_h);
-                const __m128d front = _mm_cmpge_pd(ux, vd0);
-                const __m128d oob = _mm_or_pd(
-                    _mm_or_pd(_mm_cmplt_pd(ux, vzero), front),
-                    _mm_or_pd(
-                        _mm_or_pd(_mm_cmplt_pd(uy, vzero), _mm_cmpge_pd(uy, vd1)),
-                        _mm_or_pd(_mm_cmplt_pd(uz, vzero), _mm_cmpge_pd(uz, vd2))
-                    )
-                );
-                const int om = _mm_movemask_pd(oob) & active;
-                if (om) {
-                    const int fm = _mm_movemask_pd(front);
-                    if (om & 1) { rl[0] = (fm & 1) ? 1.0 : sky_side; active &= ~1; }
-                    if (om & 2) { rl[1] = (fm & 2) ? 1.0 : sky_side; active &= ~2; }
-                    if (!active) break;
-                }
-                const __m128i ixv = _mm_cvttpd_epi32(ux);
-                const __m128i iyv = _mm_cvttpd_epi32(uy);
-                const __m128i izv = _mm_cvttpd_epi32(uz);
-                if (active & 1) {
-                    const int32_t ix = _mm_cvtsi128_si32(ixv);
-                    const int32_t iy = _mm_cvtsi128_si32(iyv);
-                    const int32_t iz = _mm_cvtsi128_si32(izv);
-                    const uint64_t bval = bricks[
-                        static_cast<int64_t>(ix >> 2) * bs0 + static_cast<int64_t>(iy >> 2) * b2 + (iz >> 2)
-                    ];
-                    if (bval && ((bval >> (((ix & 3) << 4) | ((iy & 3) << 2) | (iz & 3))) & 1ULL)) active &= ~1;
-                }
-                if (active & 2) {
-                    const int32_t ix = _mm_cvtsi128_si32(_mm_srli_si128(ixv, 4));
-                    const int32_t iy = _mm_cvtsi128_si32(_mm_srli_si128(iyv, 4));
-                    const int32_t iz = _mm_cvtsi128_si32(_mm_srli_si128(izv, 4));
-                    const uint64_t bval = bricks[
-                        static_cast<int64_t>(ix >> 2) * bs0 + static_cast<int64_t>(iy >> 2) * b2 + (iz >> 2)
-                    ];
-                    if (bval && ((bval >> (((ix & 3) << 4) | ((iy & 3) << 2) | (iz & 3))) & 1ULL)) active &= ~2;
-                }
-                if (!active) break;
-                cx = _mm_add_pd(cx, stx);
-                cy = _mm_add_pd(cy, sty);
-                cz = _mm_add_pd(cz, stz);
-            }
-            for (int k = 0; k < np; ++k) {
-                if (per_ray) vis_out[v * n_rays + r_idx[k]] = rl[k];
-                light_sum += rl[k];
-            }
-            np = 0;
-        };
-
-        for (int32_t r = 0; r < n_rays; ++r) {
-            const double hu = hemi[r * 3 + 0];
-            const double hv = hemi[r * 3 + 1];
-            const double hw = hemi[r * 3 + 2];
-            const double dir_x = (hu * tx + hv * btx) + hw * nx;
-            if (per_ray) vis_out[v * n_rays + r] = 0.0;
-            if (!(dir_x >= 0.0)) continue;
-            const double dir_y = (hu * ty + hv * bty) + hw * ny;
-            const double dir_z = (hu * tz + hv * btz) + hw * nz;
-            sx_a[np] = dir_x * h;
-            sy_a[np] = dir_y * h;
-            sz_a[np] = dir_z * h;
-            r_idx[np] = r;
-            if (++np == 2) flush2();
-        }
-        flush2();
-#else
         for (int32_t r = 0; r < n_rays; ++r) {
             const double hu = hemi[r * 3 + 0];
             const double hv = hemi[r * 3 + 1];
@@ -597,11 +172,16 @@ static int32_t march_wheel(
             if (!(dir_x >= 0.0)) continue;
             const double dir_y = (hu * ty + hv * bty) + hw * ny;
             const double dir_z = (hu * tz + hv * btz) + hw * nz;
+
             const double step_x = dir_x * h;
             const double step_y = dir_y * h;
             const double step_z = dir_z * h;
-            double cur_x = base_x, cur_y = base_y, cur_z = base_z;
+
+            double cur_x = base_x;
+            double cur_y = base_y;
+            double cur_z = base_z;
             double ray_light = 0.0;
+
             int32_t s = 0;
             for (; s < skip_end; ++s) {
                 const double ux = (cur_x - lo0) * inv_h;
@@ -612,7 +192,9 @@ static int32_t march_wheel(
                     s = n_ticks;
                     break;
                 }
-                cur_x += step_x; cur_y += step_y; cur_z += step_z;
+                cur_x += step_x;
+                cur_y += step_y;
+                cur_z += step_z;
             }
             for (; s < n_ticks; ++s) {
                 const double ux = (cur_x - lo0) * inv_h;
@@ -625,18 +207,20 @@ static int32_t march_wheel(
                 const int64_t ix = static_cast<int64_t>(ux);
                 const int64_t iy = static_cast<int64_t>(uy);
                 const int64_t iz = static_cast<int64_t>(uz);
-                const uint64_t bval = bricks[(ix >> 2) * bs0 + (iy >> 2) * b2 + (iz >> 2)];
-                if (bval && ((bval >> (((ix & 3) << 4) | ((iy & 3) << 2) | (iz & 3))) & 1ULL)) {
+                if (solid[ix * s0_stride + iy * d2 + iz]) {
                     break;
                 }
-                cur_x += step_x; cur_y += step_y; cur_z += step_z;
+                cur_x += step_x;
+                cur_y += step_y;
+                cur_z += step_z;
             }
             if (per_ray) vis_out[index] = ray_light;
             light_sum += ray_light;
         }
-#endif
         if (!per_ray) vis_out[v] = light_sum / static_cast<double>(n_rays);
     }
+
+    std::free(solid);
     return 0;
 }
 
@@ -677,11 +261,14 @@ DSFF_API int32_t dsff_wheel_rays(
 }
 
 namespace {
-
+// The four signed volumes in wheels._turn_intervals after substituting
+// t = tan(angle/2). The omitted denominator 1+t*t is always positive.
 struct Quadratic {
     double a, b, c;
     double eval(double t) const { return (a * t + b) * t + c; }
 
+    // Returns true if f(t) has constant strict sign on [-1, 1] (no real root in (-1, 1)),
+    // skipping sqrt/division whenever disc < 0 OR f is monotonic/concave with same sign at +-1.
     bool split_or_const(double* cuts, int& count) const {
         const double disc = b * b - 4.0 * a * c;
         if (disc < 0.0) return true;
@@ -700,6 +287,8 @@ struct Quadratic {
         return false;
     }
 };
+
+struct Interval { double lo, hi; };
 
 inline bool triangle_turn(
     double x,
@@ -720,6 +309,7 @@ inline bool triangle_turn(
     bool can_pos = true;
     bool can_neg = true;
 
+    // Test plane (k=3) first: cheapest and rejects ~50% of triangles early.
     {
         const double* e = tri + 18;
         const double* c = e + 3;
@@ -821,7 +411,6 @@ bool visit_turn(
     int64_t stack[64];
     int sp = 0;
     stack[sp++] = 1;
-    int64_t next_merge = 8;
     while (sp > 0) {
         const int64_t node = stack[--sp];
         const double* box = bounds + node * 4;
@@ -841,13 +430,6 @@ bool visit_turn(
                 return false;
             }
             if (full_cover) return true;
-            if (hits.len >= next_merge) {
-                if (merge_hits_check_full(hits)) {
-                    full_cover = true;
-                    return true;
-                }
-                next_merge = hits.len + 8;
-            }
         } else {
             stack[sp++] = 2 * node + 1;
             stack[sp++] = 2 * node;
@@ -856,104 +438,35 @@ bool visit_turn(
     return true;
 }
 
-#if DSFF_HAS_SSE2
-inline int prune_covered_4_sse2(
-    int mask,
-    __m128 a,
-    __m128 b,
-    __m128 vly,
-    __m128 vhy,
-    __m128 vlz,
-    __m128 vhz,
-    __m128 vzdx,
-    bool zdx_pos,
-    __m128 c_hi_in,
-    __m128 vzero,
-    __m128 vsign,
-    const PodBuf<Interval>& hits
-) {
-    if (!mask || hits.len == 0) return mask;
-    const __m128 vrel = _mm_set1_ps(2e-4f);
-    const __m128 vabs = _mm_set1_ps(1e-6f);
-    const __m128 v1e12 = _mm_set1_ps(1e-12f);
-    const __m128 vbig = _mm_set1_ps(1e20f);
-
-    const __m128 lya = _mm_mul_ps(vly, a);
-    const __m128 hya = _mm_mul_ps(vhy, a);
-    const __m128 lyb = _mm_mul_ps(vly, b);
-    const __m128 hyb = _mm_mul_ps(vhy, b);
-    const __m128 ty_min = _mm_min_ps(_mm_min_ps(lya, hya), _mm_min_ps(lyb, hyb));
-    const __m128 tz_c_min = _mm_mul_ps(zdx_pos ? vlz : vhz, vzdx);
-    const __m128 c_lo_raw = _mm_add_ps(ty_min, tz_c_min);
-
-    const __m128 lza = _mm_mul_ps(vlz, a);
-    const __m128 hza = _mm_mul_ps(vhz, a);
-    const __m128 lzb = _mm_mul_ps(vlz, b);
-    const __m128 hzb = _mm_mul_ps(vhz, b);
-    const __m128 tz_min = _mm_min_ps(_mm_min_ps(lza, hza), _mm_min_ps(lzb, hzb));
-    const __m128 tz_max = _mm_max_ps(_mm_max_ps(lza, hza), _mm_max_ps(lzb, hzb));
-    const __m128 ty_s_hi = _mm_mul_ps(zdx_pos ? vhy : vly, vzdx);
-    const __m128 ty_s_lo = _mm_mul_ps(zdx_pos ? vly : vhy, vzdx);
-    const __m128 s_lo_raw = _mm_sub_ps(tz_min, ty_s_hi);
-    const __m128 s_hi_raw = _mm_sub_ps(tz_max, ty_s_lo);
-
-    const __m128 sc_mag = _mm_max_ps(
-        _mm_max_ps(_mm_andnot_ps(vsign, s_lo_raw), _mm_andnot_ps(vsign, s_hi_raw)),
-        _mm_max_ps(_mm_andnot_ps(vsign, c_lo_raw), _mm_andnot_ps(vsign, c_hi_in))
-    );
-    const __m128 pad = _mm_add_ps(_mm_mul_ps(sc_mag, vrel), vabs);
-    const __m128 c_lo = _mm_max_ps(vzero, _mm_sub_ps(c_lo_raw, pad));
-    const __m128 c_hi = _mm_max_ps(v1e12, _mm_add_ps(c_hi_in, pad));
-    const __m128 s_lo = _mm_sub_ps(s_lo_raw, pad);
-    const __m128 s_hi = _mm_add_ps(s_hi_raw, pad);
-
-    const __m128 s_lo_pos = _mm_cmpge_ps(s_lo, vzero);
-    const __m128 c_for_lo = _mm_or_ps(_mm_and_ps(s_lo_pos, c_hi), _mm_andnot_ps(s_lo_pos, c_lo));
-    const __m128 s_hi_neg = _mm_cmple_ps(s_hi, vzero);
-    const __m128 c_for_hi = _mm_or_ps(_mm_and_ps(s_hi_neg, c_hi), _mm_andnot_ps(s_hi_neg, c_lo));
-
-    const __m128 d_lo = _mm_add_ps(_mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(s_lo, s_lo), _mm_mul_ps(c_for_lo, c_for_lo))), c_for_lo);
-    const __m128 d_hi = _mm_add_ps(_mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(s_hi, s_hi), _mm_mul_ps(c_for_hi, c_for_hi))), c_for_hi);
-
-    const __m128 ok_box = _mm_and_ps(
-        _mm_and_ps(_mm_cmpgt_ps(d_lo, v1e12), _mm_cmpgt_ps(d_hi, v1e12)),
-        _mm_cmplt_ps(vhy, vbig)
-    );
-    const __m128 t_pad = _mm_set1_ps(5e-4f);
-    const __m128 vt_lo = _mm_sub_ps(_mm_div_ps(s_lo, d_lo), t_pad);
-    const __m128 vt_hi = _mm_add_ps(_mm_div_ps(s_hi, d_hi), t_pad);
-
-    __m128 covered = vzero;
-    for (int64_t hi_i = 0; hi_i < hits.len; ++hi_i) {
-        const __m128 vh_lo = _mm_set1_ps(static_cast<float>(hits.data[hi_i].lo));
-        const __m128 vh_hi = _mm_set1_ps(static_cast<float>(hits.data[hi_i].hi));
-        covered = _mm_or_ps(
-            covered,
-            _mm_and_ps(_mm_cmple_ps(vh_lo, vt_lo), _mm_cmple_ps(vt_hi, vh_hi))
-        );
-    }
-    const int cov_m = _mm_movemask_ps(_mm_and_ps(ok_box, covered));
-    return mask & ~cov_m;
-}
-#endif
-
 struct TurnBuildNode {
-    double box[8];  // lo_x, hi_x, rmin2, rmax2, lo_y, hi_y, lo_z, hi_z
+    double box[4];  // lo_x, hi_x, rmin2, rmax2
     int32_t left;
     int32_t start;
     int32_t count;
 };
 
 struct alignas(16) TurnQNode {
-    float lo_x[4], hi_x[4], rmin2[4], rmax2[4], lo_y[4], hi_y[4], lo_z[4], hi_z[4];
-    int32_t child[4];
+    float lo_x[4], hi_x[4], rmin2[4], rmax2[4];
+    int32_t child[4];  // >= 0: internal TurnQNode; < 0 (and != INT32_MIN): leaf (~child)
     int32_t valid_mask;
 };
 
 constexpr int32_t TURN_CHILD_EMPTY = INT32_MIN;
 
+inline float turn_f32_lo(double v) {
+    float f = static_cast<float>(v);
+    if (static_cast<double>(f) > v) f = std::nextafter(f, -std::numeric_limits<float>::infinity());
+    return std::nextafter(f, -std::numeric_limits<float>::infinity());
+}
+
+inline float turn_f32_hi(double v) {
+    float f = static_cast<float>(v);
+    if (static_cast<double>(f) < v) f = std::nextafter(f, std::numeric_limits<float>::infinity());
+    return std::nextafter(f, std::numeric_limits<float>::infinity());
+}
+
 struct alignas(16) TurnLeaf {
-    float lo_x[4], hi_x[4], rmin2[4], rmax2[4], lo_y[4], hi_y[4], lo_z[4], hi_z[4];
+    float lo_x[4], hi_x[4], rmin2[4], rmax2[4];
     int32_t start;
     int32_t count;
     int32_t valid_mask;
@@ -962,178 +475,68 @@ struct alignas(16) TurnLeaf {
 struct TurnBvh {
     PodBuf<TurnQNode> qnodes;
     PodBuf<TurnLeaf> leaves;
-    PodBuf<TurnONode> onodes;
-    PodBuf<TurnLeafOct> oleaves;
-    PodBuf<double> leaf_bounds;
-    PodBuf<float> leaf_lo_y;
-    PodBuf<float> leaf_hi_y;
-    PodBuf<float> leaf_lo_z;
-    PodBuf<float> leaf_hi_z;
-    PodBuf<double> leaf_tris;
-    PodBuf<TurnTriSoa> leaf_tris_soa;
+    PodBuf<double> leaf_bounds;  // contiguous (n * 4)
+    PodBuf<double> leaf_tris;    // contiguous (n * 24)
     int32_t root = TURN_CHILD_EMPTY;
-    bool use_avx2 = false;
 
     void destroy() {
         qnodes.destroy();
         leaves.destroy();
-        onodes.destroy();
-        oleaves.destroy();
         leaf_bounds.destroy();
-        leaf_lo_y.destroy();
-        leaf_hi_y.destroy();
-        leaf_lo_z.destroy();
-        leaf_hi_z.destroy();
         leaf_tris.destroy();
-        leaf_tris_soa.destroy();
         root = TURN_CHILD_EMPTY;
-        use_avx2 = false;
     }
 
     bool build(const double* src_bounds, const double* src_tris, int64_t n) {
-        use_avx2 = dsff_sky::cpu_has_avx2();
         PodBuf<int32_t> order;
         PodBuf<TurnBuildNode> bnodes;
-        PodBuf<float> cx, cr, fx0, fx1, fr0, fr1, fly, fhy, flz, fhz, fcz;
+        PodBuf<double> cx, cr, r0_arr, r1_arr;
         auto cleanup = [&]() {
             order.destroy();
             bnodes.destroy();
             cx.destroy();
             cr.destroy();
-            fx0.destroy();
-            fx1.destroy();
-            fr0.destroy();
-            fr1.destroy();
-            fly.destroy();
-            fhy.destroy();
-            flz.destroy();
-            fhz.destroy();
-            fcz.destroy();
+            r0_arr.destroy();
+            r1_arr.destroy();
         };
         if (!order.reserve(n) || !bnodes.reserve(n * 2 + 4) || !cx.reserve(n) || !cr.reserve(n) ||
-            !fx0.reserve(n) || !fx1.reserve(n) || !fr0.reserve(n) || !fr1.reserve(n) ||
-            !fly.reserve(n) || !fhy.reserve(n) || !flz.reserve(n) || !fhz.reserve(n) || !fcz.reserve(n)) {
+            !r0_arr.reserve(n) || !r1_arr.reserve(n)) {
             cleanup();
             return false;
         }
         for (int64_t i = 0; i < n; ++i) {
             const double* b = src_bounds + i * 4;
-            const double* st = src_tris + i * 24;
             order.data[i] = static_cast<int32_t>(i);
-            const float x0 = turn_f32_lo(b[0]);
-            const float x1 = turn_f32_hi(b[1]);
-            const float r0 = b[2] > 0.0 ? std::sqrt(static_cast<float>(b[2])) : 0.0f;
-            const float r1 = b[3] > 0.0 ? std::sqrt(static_cast<float>(b[3])) : 0.0f;
-            fx0.data[i] = x0;
-            fx1.data[i] = x1;
-            fr0.data[i] = r0;
-            fr1.data[i] = r1;
-            cx.data[i] = 0.5f * (x0 + x1);
-            cr.data[i] = 0.5f * (r0 + r1);
-            // Recover exact Y and Z bounds of triangle (A, B, C) from edges + plane vertex A.
-            const double edge_l1 = std::fabs(st[0]) + std::fabs(st[1]) + std::fabs(st[2]) +
-                                   std::fabs(st[6]) + std::fabs(st[7]) + std::fabs(st[8]) +
-                                   std::fabs(st[12]) + std::fabs(st[13]) + std::fabs(st[14]);
-            const double close_err = std::fabs(st[0] + st[6] + st[12]) +
-                                     std::fabs(st[1] + st[7] + st[13]) +
-                                     std::fabs(st[2] + st[8] + st[14]);
-            if (close_err <= 1e-6 * (1.0 + edge_l1)) {
-                const double ay = st[22];
-                const double by = ay + st[1];
-                const double cy = ay - st[13];
-                const double ly = std::min(ay, std::min(by, cy));
-                const double hy = std::max(ay, std::max(by, cy));
-                const double az = st[23];
-                const double bz = az + st[2];
-                const double cz = az - st[14];
-                const double lz = std::min(az, std::min(bz, cz));
-                const double hz = std::max(az, std::max(bz, cz));
-                fly.data[i] = turn_f32_lo(ly - 1e-6 * (1.0 + std::fabs(ly)));
-                fhy.data[i] = turn_f32_hi(hy + 1e-6 * (1.0 + std::fabs(hy)));
-                flz.data[i] = turn_f32_lo(lz - 1e-6 * (1.0 + std::fabs(lz)));
-                fhz.data[i] = turn_f32_hi(hz + 1e-6 * (1.0 + std::fabs(hz)));
-                fcz.data[i] = 0.5f * (flz.data[i] + fhz.data[i]);
-            } else {
-                fly.data[i] = -1e30f;
-                fhy.data[i] = 1e30f;
-                flz.data[i] = -1e30f;
-                fhz.data[i] = 1e30f;
-                fcz.data[i] = 0.0f;
-            }
+            cx.data[i] = 0.5 * (b[0] + b[1]);
+            const double r0 = b[2] > 0.0 ? std::sqrt(b[2]) : 0.0;
+            const double r1 = b[3] > 0.0 ? std::sqrt(b[3]) : 0.0;
+            r0_arr.data[i] = r0;
+            r1_arr.data[i] = r1;
+            cr.data[i] = 0.5 * (r0 + r1);
         }
         order.len = n;
         if (!bnodes.push({})) {
             cleanup();
             return false;
         }
-        const int32_t leaf_limit = use_avx2 ? 8 : 4;
         const bool ok = build_node(
-            bnodes, order.data, src_bounds, fx0.data, fx1.data, fr0.data, fr1.data, cx.data, cr.data,
-            fly.data, fhy.data, flz.data, fhz.data, fcz.data,
-            0, 0, static_cast<int32_t>(n), 0, leaf_limit
+            bnodes, order.data, src_bounds, cx.data, cr.data, r0_arr.data, r1_arr.data, 0, 0, static_cast<int32_t>(n), 0
         );
         if (!ok) {
             cleanup();
             return false;
         }
-        if (!leaf_bounds.reserve(n * 4) || !leaf_lo_y.reserve(n) || !leaf_hi_y.reserve(n) ||
-            !leaf_lo_z.reserve(n) || !leaf_hi_z.reserve(n)) {
+        if (!leaf_bounds.reserve(n * 4) || !leaf_tris.reserve(n * 24) || !qnodes.reserve(bnodes.len / 2 + 16) ||
+            !leaves.reserve(bnodes.len / 2 + 16)) {
             cleanup();
             return false;
         }
-        if (use_avx2) {
-            if (!leaf_tris_soa.reserve(n) || !onodes.reserve(bnodes.len / 4 + 16) || !oleaves.reserve(bnodes.len / 2 + 16)) {
-                cleanup();
-                return false;
-            }
-            for (int64_t i = 0; i < n; ++i) {
-                const int32_t idx = order.data[i];
-                std::memcpy(leaf_bounds.data + i * 4, src_bounds + static_cast<int64_t>(idx) * 4, 4 * sizeof(double));
-                leaf_lo_y.data[i] = fly.data[idx];
-                leaf_hi_y.data[i] = fhy.data[idx];
-                leaf_lo_z.data[i] = flz.data[idx];
-                leaf_hi_z.data[i] = fhz.data[idx];
-                const double* st = src_tris + static_cast<int64_t>(idx) * 24;
-                TurnTriSoa soa{};
-                for (int k = 0; k < 4; ++k) {
-                    soa.e0[k] = st[k * 6 + 0];
-                    soa.e1[k] = st[k * 6 + 1];
-                    soa.e2[k] = st[k * 6 + 2];
-                    soa.c0[k] = st[k * 6 + 3];
-                    soa.c1[k] = st[k * 6 + 4];
-                    soa.c2[k] = st[k * 6 + 5];
-                }
-                leaf_tris_soa.data[i] = soa;
-            }
-            leaf_bounds.len = n * 4;
-            leaf_lo_y.len = n;
-            leaf_hi_y.len = n;
-            leaf_lo_z.len = n;
-            leaf_hi_z.len = n;
-            leaf_tris_soa.len = n;
-            root = collapse_oct(bnodes.data, 0);
-        } else {
-            if (!leaf_tris.reserve(n * 24) || !qnodes.reserve(bnodes.len / 2 + 16) || !leaves.reserve(bnodes.len / 2 + 16)) {
-                cleanup();
-                return false;
-            }
-            for (int64_t i = 0; i < n; ++i) {
-                const int32_t idx = order.data[i];
-                std::memcpy(leaf_bounds.data + i * 4, src_bounds + static_cast<int64_t>(idx) * 4, 4 * sizeof(double));
-                leaf_lo_y.data[i] = fly.data[idx];
-                leaf_hi_y.data[i] = fhy.data[idx];
-                leaf_lo_z.data[i] = flz.data[idx];
-                leaf_hi_z.data[i] = fhz.data[idx];
-                std::memcpy(leaf_tris.data + i * 24, src_tris + static_cast<int64_t>(idx) * 24, 24 * sizeof(double));
-            }
-            leaf_bounds.len = n * 4;
-            leaf_lo_y.len = n;
-            leaf_hi_y.len = n;
-            leaf_lo_z.len = n;
-            leaf_hi_z.len = n;
-            leaf_tris.len = n * 24;
-            root = collapse(bnodes.data, 0);
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t idx = order.data[i];
+            std::memcpy(leaf_bounds.data + i * 4, src_bounds + static_cast<int64_t>(idx) * 4, 4 * sizeof(double));
+            std::memcpy(leaf_tris.data + i * 24, src_tris + static_cast<int64_t>(idx) * 24, 24 * sizeof(double));
         }
+        root = collapse(bnodes.data, 0);
         cleanup();
         return root != TURN_CHILD_EMPTY;
     }
@@ -1142,27 +545,17 @@ struct TurnBvh {
         PodBuf<TurnBuildNode>& bnodes,
         int32_t* order,
         const double* src_bounds,
-        const float* fx0,
-        const float* fx1,
-        const float* fr0,
-        const float* fr1,
-        const float* cx,
-        const float* cr,
-        const float* fly,
-        const float* fhy,
-        const float* flz,
-        const float* fhz,
-        const float* fcz,
+        const double* cx,
+        const double* cr,
+        const double* r0_arr,
+        const double* r1_arr,
         int32_t ni,
         int32_t start,
         int32_t count,
-        int depth,
-        int32_t leaf_limit
+        int depth
     ) {
         double lo_x = 1e300, hi_x = -1e300, rmin2 = 1e300, rmax2 = -1e300;
-        float lo_y = 1e30f, hi_y = -1e30f, lo_z = 1e30f, hi_z = -1e30f;
-        float cx_lo = 1e30f, cx_hi = -1e30f, cr_lo = 1e30f, cr_hi = -1e30f;
-        float hy_lo = 1e30f, hy_hi = -1e30f, cz_lo = 1e30f, cz_hi = -1e30f;
+        double cx_lo = 1e300, cx_hi = -1e300, cr_lo = 1e300, cr_hi = -1e300;
         for (int32_t i = start; i < start + count; ++i) {
             const int32_t idx = order[i];
             const double* b = src_bounds + static_cast<int64_t>(idx) * 4;
@@ -1170,33 +563,19 @@ struct TurnBvh {
             if (b[1] > hi_x) hi_x = b[1];
             if (b[2] < rmin2) rmin2 = b[2];
             if (b[3] > rmax2) rmax2 = b[3];
-            if (fly[idx] < lo_y) lo_y = fly[idx];
-            if (fhy[idx] > hi_y) hi_y = fhy[idx];
-            if (flz[idx] < lo_z) lo_z = flz[idx];
-            if (fhz[idx] > hi_z) hi_z = fhz[idx];
-            const float vx = cx[idx];
-            const float vr = cr[idx];
-            const float vy = fhy[idx];
-            const float vz = fcz[idx];
+            const double vx = cx[idx];
+            const double vr = cr[idx];
             if (vx < cx_lo) cx_lo = vx;
             if (vx > cx_hi) cx_hi = vx;
             if (vr < cr_lo) cr_lo = vr;
             if (vr > cr_hi) cr_hi = vr;
-            if (vy < hy_lo) hy_lo = vy;
-            if (vy > hy_hi) hy_hi = vy;
-            if (vz < cz_lo) cz_lo = vz;
-            if (vz > cz_hi) cz_hi = vz;
         }
         TurnBuildNode& nd = bnodes.data[ni];
         nd.box[0] = lo_x;
         nd.box[1] = hi_x;
         nd.box[2] = rmin2;
         nd.box[3] = rmax2;
-        nd.box[4] = static_cast<double>(lo_y);
-        nd.box[5] = static_cast<double>(hi_y);
-        nd.box[6] = static_cast<double>(lo_z);
-        nd.box[7] = static_cast<double>(hi_z);
-        if (count <= leaf_limit || depth >= 48) {
+        if (count <= 4 || depth >= 48) {
             nd.left = -1;
             nd.start = start;
             nd.count = count;
@@ -1204,45 +583,39 @@ struct TurnBvh {
         }
 
         int32_t mid = start;
-        if (count > 16) {
+        if (count > 32) {
+            // 8-bin 2D SAH over (x, r) using half-perimeter cost.
             constexpr int BINS = 8;
             int best_axis = -1;
-            float best_split = 0.0f;
-            float best_cost = 1e30f;
-            const int n_axes = (count > 32) ? 4 : 3;
-            for (int axis = 0; axis < n_axes; ++axis) {
-                const float lo = (axis == 0) ? cx_lo : ((axis == 1) ? cr_lo : ((axis == 2) ? hy_lo : cz_lo));
-                const float hi = (axis == 0) ? cx_hi : ((axis == 1) ? cr_hi : ((axis == 2) ? hy_hi : cz_hi));
-                const float span = hi - lo;
-                if (!(span > 1e-12f) || span > 1e20f) continue;
-                const float* key = (axis == 0) ? cx : ((axis == 1) ? cr : ((axis == 2) ? fhy : fcz));
-                float bx0[BINS], bx1[BINS], br0[BINS], br1[BINS], bly[BINS], bhy[BINS], blz[BINS], bhz[BINS];
+            double best_split = 0.0;
+            double best_cost = 1e300;
+            for (int axis = 0; axis < 2; ++axis) {
+                const double lo = (axis == 0) ? cx_lo : cr_lo;
+                const double hi = (axis == 0) ? cx_hi : cr_hi;
+                const double span = hi - lo;
+                if (!(span > 1e-12)) continue;
+                const double* key = (axis == 0) ? cx : cr;
+                double bx0[BINS], bx1[BINS], br0[BINS], br1[BINS];
                 int32_t bcnt[BINS];
                 for (int b = 0; b < BINS; ++b) {
-                    bx0[b] = 1e30f; bx1[b] = -1e30f; br0[b] = 1e30f; br1[b] = -1e30f;
-                    bly[b] = 1e30f; bhy[b] = -1e30f; blz[b] = 1e30f; bhz[b] = -1e30f; bcnt[b] = 0;
+                    bx0[b] = 1e300; bx1[b] = -1e300; br0[b] = 1e300; br1[b] = -1e300; bcnt[b] = 0;
                 }
-                const float scale = static_cast<float>(BINS) / span;
+                const double scale = static_cast<double>(BINS) / span;
                 for (int32_t i = start; i < start + count; ++i) {
                     const int32_t idx = order[i];
                     int b = static_cast<int>((key[idx] - lo) * scale);
                     if (b < 0) b = 0;
                     if (b >= BINS) b = BINS - 1;
-                    if (fx0[idx] < bx0[b]) bx0[b] = fx0[idx];
-                    if (fx1[idx] > bx1[b]) bx1[b] = fx1[idx];
-                    if (fr0[idx] < br0[b]) br0[b] = fr0[idx];
-                    if (fr1[idx] > br1[b]) br1[b] = fr1[idx];
-                    if (fly[idx] < bly[b]) bly[b] = fly[idx];
-                    if (fhy[idx] > bhy[b]) bhy[b] = fhy[idx];
-                    if (flz[idx] < blz[b]) blz[b] = flz[idx];
-                    if (fhz[idx] > bhz[b]) bhz[b] = fhz[idx];
+                    const double* bb = src_bounds + static_cast<int64_t>(idx) * 4;
+                    if (bb[0] < bx0[b]) bx0[b] = bb[0];
+                    if (bb[1] > bx1[b]) bx1[b] = bb[1];
+                    if (r0_arr[idx] < br0[b]) br0[b] = r0_arr[idx];
+                    if (r1_arr[idx] > br1[b]) br1[b] = r1_arr[idx];
                     bcnt[b]++;
                 }
-                float rx0[BINS - 1], rx1[BINS - 1], rr0[BINS - 1], rr1[BINS - 1];
-                float rly[BINS - 1], rhy[BINS - 1], rlz[BINS - 1], rhz[BINS - 1];
+                double rx0[BINS - 1], rx1[BINS - 1], rr0[BINS - 1], rr1[BINS - 1];
                 int32_t rcnt[BINS - 1];
-                float ax0 = 1e30f, ax1 = -1e30f, ar0 = 1e30f, ar1 = -1e30f;
-                float aly = 1e30f, ahy = -1e30f, alz = 1e30f, ahz = -1e30f;
+                double ax0 = 1e300, ax1 = -1e300, ar0 = 1e300, ar1 = -1e300;
                 int32_t ac = 0;
                 for (int b = BINS - 1; b >= 1; --b) {
                     if (bcnt[b] > 0) {
@@ -1250,43 +623,31 @@ struct TurnBvh {
                         if (bx1[b] > ax1) ax1 = bx1[b];
                         if (br0[b] < ar0) ar0 = br0[b];
                         if (br1[b] > ar1) ar1 = br1[b];
-                        if (bly[b] < aly) aly = bly[b];
-                        if (bhy[b] > ahy) ahy = bhy[b];
-                        if (blz[b] < alz) alz = blz[b];
-                        if (bhz[b] > ahz) ahz = bhz[b];
                         ac += bcnt[b];
                     }
-                    rx0[b - 1] = ax0; rx1[b - 1] = ax1; rr0[b - 1] = ar0; rr1[b - 1] = ar1;
-                    rly[b - 1] = aly; rhy[b - 1] = ahy; rlz[b - 1] = alz; rhz[b - 1] = ahz; rcnt[b - 1] = ac;
+                    rx0[b - 1] = ax0; rx1[b - 1] = ax1; rr0[b - 1] = ar0; rr1[b - 1] = ar1; rcnt[b - 1] = ac;
                 }
-                ax0 = 1e30f; ax1 = -1e30f; ar0 = 1e30f; ar1 = -1e30f;
-                aly = 1e30f; ahy = -1e30f; alz = 1e30f; ahz = -1e30f; ac = 0;
+                ax0 = 1e300; ax1 = -1e300; ar0 = 1e300; ar1 = -1e300; ac = 0;
                 for (int b = 0; b < BINS - 1; ++b) {
                     if (bcnt[b] > 0) {
                         if (bx0[b] < ax0) ax0 = bx0[b];
                         if (bx1[b] > ax1) ax1 = bx1[b];
                         if (br0[b] < ar0) ar0 = br0[b];
                         if (br1[b] > ar1) ar1 = br1[b];
-                        if (bly[b] < aly) aly = bly[b];
-                        if (bhy[b] > ahy) ahy = bhy[b];
-                        if (blz[b] < alz) alz = blz[b];
-                        if (bhz[b] > ahz) ahz = bhz[b];
                         ac += bcnt[b];
                     }
                     if (ac == 0 || rcnt[b] == 0) continue;
-                    const float lyz = (ahy < 1e20f && aly > -1e20f) ? (0.4f * ((ahy - aly) + (ahz - alz))) : 0.0f;
-                    const float ryz = (rhy[b] < 1e20f && rly[b] > -1e20f) ? (0.4f * ((rhy[b] - rly[b]) + (rhz[b] - rlz[b]))) : 0.0f;
-                    const float lc = (2.0f * (ax1 - ax0) + (ar1 - ar0) + lyz) * static_cast<float>(ac);
-                    const float rc = (2.0f * (rx1[b] - rx0[b]) + (rr1[b] - rr0[b]) + ryz) * static_cast<float>(rcnt[b]);
+                    const double lc = ((ax1 - ax0) + (ar1 - ar0)) * static_cast<double>(ac);
+                    const double rc = ((rx1[b] - rx0[b]) + (rr1[b] - rr0[b])) * static_cast<double>(rcnt[b]);
                     if (lc + rc < best_cost) {
                         best_cost = lc + rc;
                         best_axis = axis;
-                        best_split = lo + span * (static_cast<float>(b + 1) / static_cast<float>(BINS));
+                        best_split = lo + span * (static_cast<double>(b + 1) / static_cast<double>(BINS));
                     }
                 }
             }
             if (best_axis >= 0) {
-                const float* key = (best_axis == 0) ? cx : ((best_axis == 1) ? cr : ((best_axis == 2) ? fhy : fcz));
+                const double* key = (best_axis == 0) ? cx : cr;
                 int32_t* p = std::partition(order + start, order + start + count, [key, best_split](int32_t idx) {
                     return key[idx] < best_split;
                 });
@@ -1294,15 +655,15 @@ struct TurnBvh {
             }
         }
         if (mid == start || mid == start + count) {
-            const float span_x = cx_hi - cx_lo;
-            const float span_r = cr_hi - cr_lo;
-            if (!(span_x > 1e-12f || span_r > 1e-12f)) {
+            const double span_x = cx_hi - cx_lo;
+            const double span_r = cr_hi - cr_lo;
+            if (!(span_x > 1e-12 || span_r > 1e-12)) {
                 bnodes.data[ni].left = -1;
                 bnodes.data[ni].start = start;
                 bnodes.data[ni].count = count;
                 return true;
             }
-            const float* key = span_x >= span_r ? cx : cr;
+            const double* key = span_x >= span_r ? cx : cr;
             mid = start + count / 2;
             std::nth_element(order + start, order + mid, order + start + count, [key](int32_t a, int32_t b) {
                 return key[a] < key[b];
@@ -1314,102 +675,8 @@ struct TurnBvh {
         bnodes.data[ni].start = 0;
         bnodes.data[ni].count = 0;
         if (!bnodes.push({}) || !bnodes.push({})) return false;
-        return build_node(bnodes, order, src_bounds, fx0, fx1, fr0, fr1, cx, cr, fly, fhy, flz, fhz, fcz, left, start, mid - start, depth + 1, leaf_limit) &&
-               build_node(bnodes, order, src_bounds, fx0, fx1, fr0, fr1, cx, cr, fly, fhy, flz, fhz, fcz, left + 1, mid, start + count - mid, depth + 1, leaf_limit);
-    }
-
-    int32_t collapse_oct(const TurnBuildNode* bnodes, int32_t bi) {
-        const TurnBuildNode& bn = bnodes[bi];
-        if (bn.left < 0) {
-            const int32_t li = static_cast<int32_t>(oleaves.len);
-            TurnLeafOct lf{};
-            lf.start = bn.start;
-            lf.count = bn.count;
-            if (bn.count <= 8) {
-                lf.valid_mask = (1 << bn.count) - 1;
-                for (int c = 0; c < 8; ++c) {
-                    if (c < bn.count) {
-                        const double* b = leaf_bounds.data + static_cast<int64_t>(bn.start + c) * 4;
-                        lf.lo_x[c] = turn_f32_lo(b[0]);
-                        lf.hi_x[c] = turn_f32_hi(b[1]);
-                        lf.rmin2[c] = turn_f32_lo(b[2]);
-                        lf.rmax2[c] = turn_f32_hi(b[3]);
-                        lf.lo_y[c] = leaf_lo_y.data[bn.start + c];
-                        lf.hi_y[c] = leaf_hi_y.data[bn.start + c];
-                        lf.lo_z[c] = leaf_lo_z.data[bn.start + c];
-                        lf.hi_z[c] = leaf_hi_z.data[bn.start + c];
-                    } else {
-                        lf.lo_x[c] = 1e30f;
-                        lf.hi_x[c] = -1e30f;
-                        lf.rmin2[c] = 1e30f;
-                        lf.rmax2[c] = -1e30f;
-                        lf.lo_y[c] = 1e30f;
-                        lf.hi_y[c] = -1e30f;
-                        lf.lo_z[c] = 1e30f;
-                        lf.hi_z[c] = -1e30f;
-                    }
-                }
-            } else {
-                lf.valid_mask = -1;
-            }
-            if (!oleaves.push(lf)) return TURN_CHILD_EMPTY;
-            return ~li;
-        }
-        int32_t ch[8] = {bn.left, bn.left + 1, -1, -1, -1, -1, -1, -1};
-        int nc = 2;
-        while (nc < 8) {
-            int pick = -1;
-            double best_perim = -1.0;
-            for (int i = 0; i < nc; ++i) {
-                if (bnodes[ch[i]].left >= 0) {
-                    const double* b = bnodes[ch[i]].box;
-                    const double r0 = b[2] > 0.0 ? std::sqrt(b[2]) : 0.0;
-                    const double r1 = b[3] > 0.0 ? std::sqrt(b[3]) : 0.0;
-                    const double perim = 2.0 * (b[1] - b[0]) + (r1 - r0);
-                    if (perim > best_perim) {
-                        best_perim = perim;
-                        pick = i;
-                    }
-                }
-            }
-            if (pick < 0) break;
-            const int32_t exp = ch[pick];
-            ch[pick] = bnodes[exp].left;
-            ch[nc++] = bnodes[exp].left + 1;
-        }
-        std::sort(ch, ch + nc, [bnodes](int32_t a, int32_t b) {
-            return bnodes[a].box[2] < bnodes[b].box[2];
-        });
-        const int32_t oi = static_cast<int32_t>(onodes.len);
-        if (!onodes.push({})) return TURN_CHILD_EMPTY;
-        onodes.data[oi].valid_mask = (1 << nc) - 1;
-        for (int c = 0; c < 8; ++c) {
-            if (c < nc) {
-                const double* b = bnodes[ch[c]].box;
-                onodes.data[oi].lo_x[c] = turn_f32_lo(b[0]);
-                onodes.data[oi].hi_x[c] = turn_f32_hi(b[1]);
-                onodes.data[oi].rmin2[c] = turn_f32_lo(b[2]);
-                onodes.data[oi].rmax2[c] = turn_f32_hi(b[3]);
-                onodes.data[oi].lo_y[c] = static_cast<float>(b[4]);
-                onodes.data[oi].hi_y[c] = static_cast<float>(b[5]);
-                onodes.data[oi].lo_z[c] = static_cast<float>(b[6]);
-                onodes.data[oi].hi_z[c] = static_cast<float>(b[7]);
-                const int32_t sub = collapse_oct(bnodes, ch[c]);
-                if (sub == TURN_CHILD_EMPTY) return TURN_CHILD_EMPTY;
-                onodes.data[oi].child[c] = sub;
-            } else {
-                onodes.data[oi].lo_x[c] = 1e30f;
-                onodes.data[oi].hi_x[c] = -1e30f;
-                onodes.data[oi].rmin2[c] = 1e30f;
-                onodes.data[oi].rmax2[c] = -1e30f;
-                onodes.data[oi].lo_y[c] = 1e30f;
-                onodes.data[oi].hi_y[c] = -1e30f;
-                onodes.data[oi].lo_z[c] = 1e30f;
-                onodes.data[oi].hi_z[c] = -1e30f;
-                onodes.data[oi].child[c] = TURN_CHILD_EMPTY;
-            }
-        }
-        return oi;
+        return build_node(bnodes, order, src_bounds, cx, cr, r0_arr, r1_arr, left, start, mid - start, depth + 1) &&
+               build_node(bnodes, order, src_bounds, cx, cr, r0_arr, r1_arr, left + 1, mid, start + count - mid, depth + 1);
     }
 
     int32_t collapse(const TurnBuildNode* bnodes, int32_t bi) {
@@ -1428,19 +695,11 @@ struct TurnBvh {
                         lf.hi_x[c] = turn_f32_hi(b[1]);
                         lf.rmin2[c] = turn_f32_lo(b[2]);
                         lf.rmax2[c] = turn_f32_hi(b[3]);
-                        lf.lo_y[c] = leaf_lo_y.data[bn.start + c];
-                        lf.hi_y[c] = leaf_hi_y.data[bn.start + c];
-                        lf.lo_z[c] = leaf_lo_z.data[bn.start + c];
-                        lf.hi_z[c] = leaf_hi_z.data[bn.start + c];
                     } else {
                         lf.lo_x[c] = 1e30f;
                         lf.hi_x[c] = -1e30f;
                         lf.rmin2[c] = 1e30f;
                         lf.rmax2[c] = -1e30f;
-                        lf.lo_y[c] = 1e30f;
-                        lf.hi_y[c] = -1e30f;
-                        lf.lo_z[c] = 1e30f;
-                        lf.hi_z[c] = -1e30f;
                     }
                 }
             } else {
@@ -1457,9 +716,7 @@ struct TurnBvh {
             for (int i = 0; i < nc; ++i) {
                 if (bnodes[ch[i]].left >= 0) {
                     const double* b = bnodes[ch[i]].box;
-                    const double r0 = b[2] > 0.0 ? std::sqrt(b[2]) : 0.0;
-                    const double r1 = b[3] > 0.0 ? std::sqrt(b[3]) : 0.0;
-                    const double perim = 2.0 * (b[1] - b[0]) + (r1 - r0);
+                    const double perim = (b[1] - b[0]) + (b[3] - b[2]);
                     if (perim > best_perim) {
                         best_perim = perim;
                         pick = i;
@@ -1471,9 +728,6 @@ struct TurnBvh {
             ch[pick] = bnodes[exp].left;
             ch[nc++] = bnodes[exp].left + 1;
         }
-        std::sort(ch, ch + nc, [bnodes](int32_t a, int32_t b) {
-            return bnodes[a].box[2] < bnodes[b].box[2];
-        });
         const int32_t qi = static_cast<int32_t>(qnodes.len);
         if (!qnodes.push({})) return TURN_CHILD_EMPTY;
         qnodes.data[qi].valid_mask = (1 << nc) - 1;
@@ -1484,10 +738,6 @@ struct TurnBvh {
                 qnodes.data[qi].hi_x[c] = turn_f32_hi(b[1]);
                 qnodes.data[qi].rmin2[c] = turn_f32_lo(b[2]);
                 qnodes.data[qi].rmax2[c] = turn_f32_hi(b[3]);
-                qnodes.data[qi].lo_y[c] = static_cast<float>(b[4]);
-                qnodes.data[qi].hi_y[c] = static_cast<float>(b[5]);
-                qnodes.data[qi].lo_z[c] = static_cast<float>(b[6]);
-                qnodes.data[qi].hi_z[c] = static_cast<float>(b[7]);
                 const int32_t sub = collapse(bnodes, ch[c]);
                 if (sub == TURN_CHILD_EMPTY) return TURN_CHILD_EMPTY;
                 qnodes.data[qi].child[c] = sub;
@@ -1496,10 +746,6 @@ struct TurnBvh {
                 qnodes.data[qi].hi_x[c] = -1e30f;
                 qnodes.data[qi].rmin2[c] = 1e30f;
                 qnodes.data[qi].rmax2[c] = -1e30f;
-                qnodes.data[qi].lo_y[c] = 1e30f;
-                qnodes.data[qi].hi_y[c] = -1e30f;
-                qnodes.data[qi].lo_z[c] = 1e30f;
-                qnodes.data[qi].hi_z[c] = -1e30f;
                 qnodes.data[qi].child[c] = TURN_CHILD_EMPTY;
             }
         }
@@ -1507,14 +753,6 @@ struct TurnBvh {
     }
 
     bool visit(const double* ray, PodBuf<Interval>& hits, bool& full_cover) const {
-#if defined(_MSC_VER) && defined(_M_X64)
-        if (use_avx2) {
-            return dsff_wheels::visit_turn_bvh_avx2(
-                ray, onodes.data, oleaves.data, leaf_bounds.data, leaf_tris_soa.data,
-                leaf_tris_soa.len, root, hits, full_cover
-            );
-        }
-#endif
         const double x = ray[0], y = ray[1], z = ray[2], dx = ray[3], dy = ray[4];
         const double ydx = y * dx;
         const double z2 = z * z;
@@ -1529,10 +767,10 @@ struct TurnBvh {
         const double* lb = leaf_bounds.data;
         const double* lt = leaf_tris.data;
 
+        // If ray coordinates exceed float32 safe magnitude, fall back to exact linear scan.
         const double ray_mag = std::fabs(x) + std::fabs(y) + std::fabs(z) + std::fabs(dx) + std::fabs(dy);
         if (!(ray_mag < 1e4)) {
             const int64_t n = leaf_bounds.len / 4;
-            int64_t next_merge = 8;
             for (int64_t k = 0; k < n; ++k) {
                 const double* tb = lb + k * 4;
                 if (x > tb[1]) continue;
@@ -1550,13 +788,6 @@ struct TurnBvh {
                     return false;
                 }
                 if (full_cover) return true;
-                if (hits.len >= next_merge) {
-                    if (merge_hits_check_full(hits)) {
-                        full_cover = true;
-                        return true;
-                    }
-                    next_merge = hits.len + 8;
-                }
             }
             return true;
         }
@@ -1566,32 +797,19 @@ struct TurnBvh {
         const float fdy = static_cast<float>(dy);
         const float fz2 = static_cast<float>(z2);
         const float fdx2 = static_cast<float>(dx2);
-        const float fzdx = static_cast<float>(zdx);
-        const bool dx_pos = (dx > 0.0);
-        const bool zdx_pos = (zdx >= 0.0);
         const float eps_x = std::fabs(fx) * 1e-5f + 1e-5f;
-        // Over upper half-turn theta in [-pi/2, pi/2], d_y(theta) = dy*cos(theta) >= 0 and
-        // p_y(theta) = y*cos(theta) - z*sin(theta) >= py_min -> any hit must have hi_y >= py_min.
-        const double py_min = (y >= 0.0) ? -std::fabs(z) : -std::sqrt(y * y + z * z);
-        const float f_pymin = turn_f32_lo(py_min) - (std::fabs(static_cast<float>(py_min)) * 1e-5f + 1e-5f);
 
 #if DSFF_HAS_SSE2
         const __m128 vx = _mm_set1_ps(fx);
         const __m128 vx_lo = _mm_set1_ps(fx - eps_x);
-        const __m128 vpymin = _mm_set1_ps(f_pymin);
         const __m128 vydx = _mm_set1_ps(fydx);
         const __m128 vdy = _mm_set1_ps(fdy);
         const __m128 vz2 = _mm_set1_ps(fz2);
         const __m128 vdx2 = _mm_set1_ps(fdx2);
-        const __m128 vzdx = _mm_set1_ps(fzdx);
         const __m128 vzero = _mm_setzero_ps();
         const __m128 vsign = _mm_set1_ps(-0.0f);
-        const __m128 vrel = _mm_set1_ps(5e-5f);
-        const __m128 vabs = _mm_set1_ps(1e-7f);
-#else
-        (void)fzdx;
-        (void)dx_pos;
-        (void)zdx_pos;
+        const __m128 vrel = _mm_set1_ps(5e-4f);
+        const __m128 vabs = _mm_set1_ps(1e-4f);
 #endif
 
         int32_t stack[192];
@@ -1605,8 +823,7 @@ struct TurnBvh {
                 if (lf.valid_mask >= 0) {
                     const __m128 vlo = _mm_loadu_ps(lf.lo_x);
                     const __m128 vhi = _mm_loadu_ps(lf.hi_x);
-                    const __m128 vhy = _mm_loadu_ps(lf.hi_y);
-                    __m128 ok = _mm_and_ps(_mm_cmple_ps(vx_lo, vhi), _mm_cmple_ps(vpymin, vhy));
+                    __m128 ok = _mm_cmple_ps(vx_lo, vhi);
                     int lmask = _mm_movemask_ps(ok) & lf.valid_mask;
                     if (!lmask) continue;
                     const __m128 d0 = _mm_max_ps(vzero, _mm_sub_ps(vlo, vx));
@@ -1618,7 +835,6 @@ struct TurnBvh {
                     const __m128 rmax_rhs = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(lf.rmax2), vz2), vdx2);
                     const __m128 rmax_pad = _mm_add_ps(_mm_mul_ps(_mm_max_ps(near2, _mm_andnot_ps(vsign, rmax_rhs)), vrel), vabs);
                     ok = _mm_and_ps(ok, _mm_cmple_ps(near2, _mm_add_ps(rmax_rhs, rmax_pad)));
-                    __m128 vly = vzero, vlz = vzero, vhz = vzero, cos_lhs = vzero;
                     if (dx_nz) {
                         const __m128 neg_a = _mm_sub_ps(vzero, a);
                         const __m128 far_r = _mm_max_ps(neg_a, b);
@@ -1626,27 +842,8 @@ struct TurnBvh {
                         const __m128 rmin_rhs = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(lf.rmin2), vz2), vdx2);
                         const __m128 rmin_pad = _mm_add_ps(_mm_mul_ps(_mm_max_ps(far2, _mm_andnot_ps(vsign, rmin_rhs)), vrel), vabs);
                         ok = _mm_and_ps(ok, _mm_cmpge_ps(_mm_add_ps(far2, rmin_pad), rmin_rhs));
-                        if (dx_pos) {
-                            vly = _mm_loadu_ps(lf.lo_y);
-                            vlz = _mm_loadu_ps(lf.lo_z);
-                            vhz = _mm_loadu_ps(lf.hi_z);
-                            const __m128 ty_max = _mm_max_ps(
-                                _mm_max_ps(_mm_mul_ps(vly, a), _mm_mul_ps(vhy, a)),
-                                _mm_max_ps(_mm_mul_ps(vly, b), _mm_mul_ps(vhy, b))
-                            );
-                            const __m128 tz_max = _mm_mul_ps(zdx_pos ? vhz : vlz, vzdx);
-                            cos_lhs = _mm_add_ps(ty_max, tz_max);
-                            const __m128 cos_pad = _mm_add_ps(
-                                _mm_mul_ps(_mm_max_ps(_mm_andnot_ps(vsign, ty_max), _mm_andnot_ps(vsign, tz_max)), vrel),
-                                vabs
-                            );
-                            ok = _mm_and_ps(ok, _mm_cmpge_ps(_mm_add_ps(cos_lhs, cos_pad), vzero));
-                        }
                     }
                     lmask = _mm_movemask_ps(ok) & lf.valid_mask;
-                    if (lmask && dx_pos && hits.len > 0) {
-                        lmask = prune_covered_4_sse2(lmask, a, b, vly, vhy, vlz, vhz, vzdx, zdx_pos, cos_lhs, vzero, vsign, hits);
-                    }
                     if (!lmask) continue;
                     for (int c = 0; c < lf.count; ++c) {
                         if (!(lmask & (1 << c))) continue;
@@ -1663,17 +860,10 @@ struct TurnBvh {
                             const double tfar = -ta > tb_v ? -ta : tb_v;
                             if (tfar * tfar < (tb[2] - z2) * dx2) continue;
                         }
-                        const int64_t prev_len = hits.len;
                         if (!triangle_turn(x, y, z, dx, dy, zdx, zdy, moment, lt + static_cast<int64_t>(k) * 24, hits, full_cover)) {
                             return false;
                         }
                         if (full_cover) return true;
-                        if (hits.len > prev_len) {
-                            if (merge_hits_check_full(hits)) {
-                                full_cover = true;
-                                return true;
-                            }
-                        }
                     }
                     continue;
                 }
@@ -1692,17 +882,10 @@ struct TurnBvh {
                         const double tfar = -ta > tb_v ? -ta : tb_v;
                         if (tfar * tfar < (tb[2] - z2) * dx2) continue;
                     }
-                    const int64_t prev_len = hits.len;
                     if (!triangle_turn(x, y, z, dx, dy, zdx, zdy, moment, lt + static_cast<int64_t>(k) * 24, hits, full_cover)) {
                         return false;
                     }
                     if (full_cover) return true;
-                    if (hits.len > prev_len) {
-                        if (merge_hits_check_full(hits)) {
-                            full_cover = true;
-                            return true;
-                        }
-                    }
                 }
                 continue;
             }
@@ -1711,8 +894,7 @@ struct TurnBvh {
 #if DSFF_HAS_SSE2
             const __m128 vlo = _mm_loadu_ps(nd.lo_x);
             const __m128 vhi = _mm_loadu_ps(nd.hi_x);
-            const __m128 vhy = _mm_loadu_ps(nd.hi_y);
-            __m128 ok = _mm_and_ps(_mm_cmple_ps(vx_lo, vhi), _mm_cmple_ps(vpymin, vhy));
+            __m128 ok = _mm_cmple_ps(vx_lo, vhi);
             if (!(_mm_movemask_ps(ok) & nd.valid_mask)) continue;
             const __m128 d0 = _mm_max_ps(vzero, _mm_sub_ps(vlo, vx));
             const __m128 a = _mm_add_ps(vydx, _mm_mul_ps(vdy, d0));
@@ -1723,7 +905,6 @@ struct TurnBvh {
             const __m128 rmax_rhs = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(nd.rmax2), vz2), vdx2);
             const __m128 rmax_pad = _mm_add_ps(_mm_mul_ps(_mm_max_ps(near2, _mm_andnot_ps(vsign, rmax_rhs)), vrel), vabs);
             ok = _mm_and_ps(ok, _mm_cmple_ps(near2, _mm_add_ps(rmax_rhs, rmax_pad)));
-            __m128 vly = vzero, vlz = vzero, vhz = vzero, cos_lhs = vzero;
             if (dx_nz) {
                 const __m128 neg_a = _mm_sub_ps(vzero, a);
                 const __m128 far_r = _mm_max_ps(neg_a, b);
@@ -1731,27 +912,8 @@ struct TurnBvh {
                 const __m128 rmin_rhs = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(nd.rmin2), vz2), vdx2);
                 const __m128 rmin_pad = _mm_add_ps(_mm_mul_ps(_mm_max_ps(far2, _mm_andnot_ps(vsign, rmin_rhs)), vrel), vabs);
                 ok = _mm_and_ps(ok, _mm_cmpge_ps(_mm_add_ps(far2, rmin_pad), rmin_rhs));
-                if (dx_pos) {
-                    vly = _mm_loadu_ps(nd.lo_y);
-                    vlz = _mm_loadu_ps(nd.lo_z);
-                    vhz = _mm_loadu_ps(nd.hi_z);
-                    const __m128 ty_max = _mm_max_ps(
-                        _mm_max_ps(_mm_mul_ps(vly, a), _mm_mul_ps(vhy, a)),
-                        _mm_max_ps(_mm_mul_ps(vly, b), _mm_mul_ps(vhy, b))
-                    );
-                    const __m128 tz_max = _mm_mul_ps(zdx_pos ? vhz : vlz, vzdx);
-                    cos_lhs = _mm_add_ps(ty_max, tz_max);
-                    const __m128 cos_pad = _mm_add_ps(
-                        _mm_mul_ps(_mm_max_ps(_mm_andnot_ps(vsign, ty_max), _mm_andnot_ps(vsign, tz_max)), vrel),
-                        vabs
-                    );
-                    ok = _mm_and_ps(ok, _mm_cmpge_ps(_mm_add_ps(cos_lhs, cos_pad), vzero));
-                }
             }
             mask = _mm_movemask_ps(ok) & nd.valid_mask;
-            if (mask && dx_pos && hits.len > 0) {
-                mask = prune_covered_4_sse2(mask, a, b, vly, vhy, vlz, vhz, vzdx, zdx_pos, cos_lhs, vzero, vsign, hits);
-            }
 #else
             for (int c = 0; c < 4; ++c) {
                 if (nd.child[c] == TURN_CHILD_EMPTY) continue;
@@ -1816,9 +978,10 @@ inline uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t seed = 146959
     return h;
 }
 
-}  // namespace
+} // namespace
 
 // rays: (R,5) in the upward frame, bounds: (2*N,4), tri: (N,4,6)
+// (three edges B-A, A cross B and one plane normal, point).
 DSFF_API int32_t dsff_wheel_turn(const double* rays, int64_t nr, const double* bounds,
                                 const double* tri, int64_t n, double* blocked) {
     if (n <= 0) return -2;
@@ -1930,65 +1093,10 @@ DSFF_API int32_t dsff_wheel_turn(const double* rays, int64_t nr, const double* b
     return 0;
 }
 
-DSFF_API void* dsff_wheel_turn_bvh_create(const double* bounds, const double* tri, int64_t n) {
-    if (n <= 0 || !bounds || !tri) return nullptr;
-    TurnBvh* bvh = static_cast<TurnBvh*>(std::calloc(1, sizeof(TurnBvh)));
-    if (!bvh) return nullptr;
-    bvh->root = TURN_CHILD_EMPTY;
-    if (!bvh->build(bounds + n * 4, tri, n)) {
-        bvh->destroy();
-        std::free(bvh);
-        return nullptr;
-    }
-    return bvh;
-}
-
-DSFF_API void dsff_wheel_turn_bvh_destroy(void* handle) {
-    if (!handle) return;
-    TurnBvh* bvh = static_cast<TurnBvh*>(handle);
-    bvh->destroy();
-    std::free(bvh);
-}
-
-DSFF_API int32_t dsff_wheel_turn_bvh_query(const void* handle, const double* rays, int64_t nr, double* blocked) {
-    if (!handle) return -2;
-    if (nr <= 0) return 0;
-    if (!rays || !blocked) return -2;
-    const TurnBvh* bvh = static_cast<const TurnBvh*>(handle);
-    PodBuf<Interval> hits;
-    const double full_angle = 2.0 * (std::atan(1.0) - std::atan(-1.0));
-    for (int64_t i = 0; i < nr; ++i) {
-        hits.len = 0;
-        bool full_cover = false;
-        if (!bvh->visit(rays + i * 5, hits, full_cover)) {
-            hits.destroy();
-            return -1;
-        }
-        if (full_cover) {
-            blocked[i] = full_angle;
-            continue;
-        }
-        blocked[i] = 0.0;
-        if (!hits.len) continue;
-        std::sort(hits.data, hits.data + hits.len,
-                  [](Interval a, Interval b) { return a.lo < b.lo; });
-        Interval span = hits.data[0];
-        for (int64_t j = 1; j < hits.len; ++j) {
-            const Interval next = hits.data[j];
-            if (next.lo <= span.hi) span.hi = std::max(span.hi, next.hi);
-            else {
-                blocked[i] += 2.0 * (std::atan(span.hi) - std::atan(span.lo));
-                span = next;
-            }
-        }
-        blocked[i] += 2.0 * (std::atan(span.hi) - std::atan(span.lo));
-    }
-    hits.destroy();
-    return 0;
-}
-
 // Exact replacement for wheels._scatter_depth_needed and _scatter_depth_full.
-// Uses transposed w0/w1/w2 + SIMD (AVX2 4-wide / SSE2 2-wide) and exact trunc-in-[0, n_grid) instead of std::floor.
+// tc: (mt, 3, 3) float64; w: (ns, 3) float64
+// needed_flat: nullable (n_grid*n_grid,) uint8; depth_flat: (n_grid*n_grid,) float64
+// Returns in-box sample count (used when needed_flat == nullptr).
 DSFF_API int64_t dsff_wheel_side_depth_scatter(
     const double* tc,
     int64_t mt,
@@ -2014,176 +1122,27 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
     double hi2
 ) {
     if (n_grid <= 0) return -2;
-    if (mt <= 0 || ns <= 0) return 0;
-
-    // Transpose (ns, 3) -> 3 contiguous arrays once for all mt triangles.
-    double w0_stack[4096], w1_stack[4096], w2_stack[4096];
-    double* w0_arr = w0_stack;
-    double* w1_arr = w1_stack;
-    double* w2_arr = w2_stack;
-    double* w_heap = nullptr;
-    if (ns > 4096) {
-        w_heap = static_cast<double*>(std::malloc(static_cast<size_t>(ns) * 3u * sizeof(double)));
-        if (!w_heap) return -1;
-        w0_arr = w_heap;
-        w1_arr = w_heap + ns;
-        w2_arr = w_heap + ns * 2;
-    }
-    for (int64_t s = 0; s < ns; ++s) {
-        w0_arr[s] = w[s * 3 + 0];
-        w1_arr[s] = w[s * 3 + 1];
-        w2_arr[s] = w[s * 3 + 2];
-    }
-
-#if defined(_MSC_VER) && defined(_M_X64)
-    if (dsff_sky::cpu_has_avx2()) {
-        const int64_t res = dsff_wheels::wheel_side_depth_scatter_avx2(
-            tc, mt, w0_arr, w1_arr, w2_arr, ns, all_in, needed_flat, depth_flat, n_grid,
-            oz, oy, inv_cell, cz, cy, r2, face, outboard, lo0, lo1, lo2, hi0, hi1, hi2
-        );
-        std::free(w_heap);
-        return res;
-    }
-#endif
-
     const double ng_d = static_cast<double>(n_grid);
     int64_t cnt = 0;
-#if DSFF_HAS_SSE2
-    const __m128d voz = _mm_set1_pd(oz);
-    const __m128d voy = _mm_set1_pd(oy);
-    const __m128d vinv = _mm_set1_pd(inv_cell);
-    const __m128d vzero = _mm_setzero_pd();
-    const __m128d vng = _mm_set1_pd(ng_d);
-#endif
-
     for (int64_t t = 0; t < mt; ++t) {
         const double* tr = tc + t * 9;
         const double t0x = tr[0], t0y = tr[1], t0z = tr[2];
         const double t1x = tr[3], t1y = tr[4], t1z = tr[5];
         const double t2x = tr[6], t2y = tr[7], t2z = tr[8];
-        int64_t s = 0;
-#if DSFF_HAS_SSE2
-        const __m128d vt0z = _mm_set1_pd(t0z), vt1z = _mm_set1_pd(t1z), vt2z = _mm_set1_pd(t2z);
-        const __m128d vt0y = _mm_set1_pd(t0y), vt1y = _mm_set1_pd(t1y), vt2y = _mm_set1_pd(t2y);
-        if (needed_flat) {
-            const double t_max_x = std::max(std::max(t0x * outboard, t1x * outboard), t2x * outboard);
-            const double t_min_z = std::min(std::min(t0z, t1z), t2z);
-            const double t_max_z = std::max(std::max(t0z, t1z), t2z);
-            const double t_min_y = std::min(std::min(t0y, t1y), t2y);
-            const double t_max_y = std::max(std::max(t0y, t1y), t2y);
-            int32_t fi0 = static_cast<int32_t>(std::floor((t_min_z - oz) * inv_cell));
-            int32_t fi1 = static_cast<int32_t>(std::floor((t_max_z - oz) * inv_cell));
-            int32_t ui0 = static_cast<int32_t>(std::floor((t_min_y - oy) * inv_cell));
-            int32_t ui1 = static_cast<int32_t>(std::floor((t_max_y - oy) * inv_cell));
-            if (fi1 < 0 || fi0 >= n_grid || ui1 < 0 || ui0 >= n_grid) continue;
-            if (fi0 < 0) fi0 = 0;
-            if (fi1 >= n_grid) fi1 = n_grid - 1;
-            if (ui0 < 0) ui0 = 0;
-            if (ui1 >= n_grid) ui1 = n_grid - 1;
-            if (ns >= 4 && static_cast<int64_t>(fi1 - fi0 + 1) * (ui1 - ui0 + 1) <= 256) {
-                bool any_can_update = false;
-                for (int32_t fi = fi0; fi <= fi1 && !any_can_update; ++fi) {
-                    const double* drow = depth_flat + static_cast<int64_t>(fi) * n_grid;
-                    for (int32_t ui = ui0; ui <= ui1; ++ui) {
-                        if (t_max_x > drow[ui]) {
-                            any_can_update = true;
-                            break;
-                        }
-                    }
-                }
-                if (!any_can_update) continue;
-            }
-            for (; s + 2 <= ns; s += 2) {
-                const __m128d vw0 = _mm_loadu_pd(w0_arr + s);
-                const __m128d vw1 = _mm_loadu_pd(w1_arr + s);
-                const __m128d vw2 = _mm_loadu_pd(w2_arr + s);
-                const __m128d pz = _mm_add_pd(_mm_add_pd(_mm_mul_pd(vw0, vt0z), _mm_mul_pd(vw1, vt1z)), _mm_mul_pd(vw2, vt2z));
-                const __m128d fz = _mm_mul_pd(_mm_sub_pd(pz, voz), vinv);
-                const __m128d okz = _mm_and_pd(_mm_cmpge_pd(fz, vzero), _mm_cmplt_pd(fz, vng));
-                if (!_mm_movemask_pd(okz)) continue;
-                const __m128d py = _mm_add_pd(_mm_add_pd(_mm_mul_pd(vw0, vt0y), _mm_mul_pd(vw1, vt1y)), _mm_mul_pd(vw2, vt2y));
-                const __m128d fy = _mm_mul_pd(_mm_sub_pd(py, voy), vinv);
-                const __m128d ok = _mm_and_pd(okz, _mm_and_pd(_mm_cmpge_pd(fy, vzero), _mm_cmplt_pd(fy, vng)));
-                const int om = _mm_movemask_pd(ok);
-                if (!om) continue;
-                const __m128i fiv = _mm_cvttpd_epi32(fz);
-                const __m128i uiv = _mm_cvttpd_epi32(fy);
-                alignas(16) double pzv[2], pyv[2];
-                _mm_store_pd(pzv, pz);
-                _mm_store_pd(pyv, py);
-                for (int lane = 0; lane < 2; ++lane) {
-                    if (!(om & (1 << lane))) continue;
-                    const int32_t fi = lane == 0 ? _mm_cvtsi128_si32(fiv) : _mm_cvtsi128_si32(_mm_srli_si128(fiv, 4));
-                    const int32_t ui = lane == 0 ? _mm_cvtsi128_si32(uiv) : _mm_cvtsi128_si32(_mm_srli_si128(uiv, 4));
-                    const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
-                    if (!needed_flat[flat]) continue;
-                    const int64_t si = s + lane;
-                    const double px = (w0_arr[si] * t0x + w1_arr[si] * t1x) + w2_arr[si] * t2x;
-                    if (!all_in) {
-                        if (px < lo0 || px > hi0 || pyv[lane] < lo1 || pyv[lane] > hi1 || pzv[lane] < lo2 || pzv[lane] > hi2) continue;
-                    }
-                    const double x = px * outboard;
-                    if (x > depth_flat[flat]) {
-                        const double dz = pzv[lane] - cz;
-                        const double dy = pyv[lane] - cy;
-                        if (!((dz * dz + dy * dy < r2) && (x < face))) {
-                            depth_flat[flat] = x;
-                        }
-                    }
-                }
-            }
-        } else {
-            const __m128d vt0x = _mm_set1_pd(t0x), vt1x = _mm_set1_pd(t1x), vt2x = _mm_set1_pd(t2x);
-            for (; s + 2 <= ns; s += 2) {
-                const __m128d vw0 = _mm_loadu_pd(w0_arr + s);
-                const __m128d vw1 = _mm_loadu_pd(w1_arr + s);
-                const __m128d vw2 = _mm_loadu_pd(w2_arr + s);
-                const __m128d px = _mm_add_pd(_mm_add_pd(_mm_mul_pd(vw0, vt0x), _mm_mul_pd(vw1, vt1x)), _mm_mul_pd(vw2, vt2x));
-                const __m128d py = _mm_add_pd(_mm_add_pd(_mm_mul_pd(vw0, vt0y), _mm_mul_pd(vw1, vt1y)), _mm_mul_pd(vw2, vt2y));
-                const __m128d pz = _mm_add_pd(_mm_add_pd(_mm_mul_pd(vw0, vt0z), _mm_mul_pd(vw1, vt1z)), _mm_mul_pd(vw2, vt2z));
-                const __m128d fz = _mm_mul_pd(_mm_sub_pd(pz, voz), vinv);
-                const __m128d fy = _mm_mul_pd(_mm_sub_pd(py, voy), vinv);
-                const int om = _mm_movemask_pd(_mm_and_pd(
-                    _mm_and_pd(_mm_cmpge_pd(fz, vzero), _mm_cmplt_pd(fz, vng)),
-                    _mm_and_pd(_mm_cmpge_pd(fy, vzero), _mm_cmplt_pd(fy, vng))
-                ));
-                const __m128i fiv = _mm_cvttpd_epi32(fz);
-                const __m128i uiv = _mm_cvttpd_epi32(fy);
-                alignas(16) double pxv[2], pyv[2], pzv[2];
-                _mm_store_pd(pxv, px);
-                _mm_store_pd(pyv, py);
-                _mm_store_pd(pzv, pz);
-                for (int lane = 0; lane < 2; ++lane) {
-                    if (!all_in) {
-                        if (pxv[lane] < lo0 || pxv[lane] > hi0 || pyv[lane] < lo1 || pyv[lane] > hi1 || pzv[lane] < lo2 || pzv[lane] > hi2) continue;
-                    }
-                    ++cnt;
-                    if (!(om & (1 << lane))) continue;
-                    const int32_t fi = lane == 0 ? _mm_cvtsi128_si32(fiv) : _mm_cvtsi128_si32(_mm_srli_si128(fiv, 4));
-                    const int32_t ui = lane == 0 ? _mm_cvtsi128_si32(uiv) : _mm_cvtsi128_si32(_mm_srli_si128(uiv, 4));
-                    const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
-                    const double x = pxv[lane] * outboard;
-                    if (x > depth_flat[flat]) {
-                        const double dz = pzv[lane] - cz;
-                        const double dy = pyv[lane] - cy;
-                        if (!((dz * dz + dy * dy < r2) && (x < face))) {
-                            depth_flat[flat] = x;
-                        }
-                    }
-                }
-            }
-        }
-#endif
-        for (; s < ns; ++s) {
-            const double w0 = w0_arr[s], w1 = w1_arr[s], w2 = w2_arr[s];
+        for (int64_t s = 0; s < ns; ++s) {
+            const double w0 = w[s * 3 + 0];
+            const double w1 = w[s * 3 + 1];
+            const double w2 = w[s * 3 + 2];
             const double pz = (w0 * t0z + w1 * t1z) + w2 * t2z;
             const double py = (w0 * t0y + w1 * t1y) + w2 * t2y;
             if (needed_flat) {
-                const double fz = (pz - oz) * inv_cell;
-                if (!(fz >= 0.0 && fz < ng_d)) continue;
-                const double fy = (py - oy) * inv_cell;
-                if (!(fy >= 0.0 && fy < ng_d)) continue;
-                const int64_t flat = static_cast<int64_t>(static_cast<int32_t>(fz)) * n_grid + static_cast<int32_t>(fy);
+                const double fi_d = std::floor((pz - oz) * inv_cell);
+                if (!(fi_d >= 0.0 && fi_d < ng_d)) continue;
+                const double ui_d = std::floor((py - oy) * inv_cell);
+                if (!(ui_d >= 0.0 && ui_d < ng_d)) continue;
+                const int32_t fi = static_cast<int32_t>(fi_d);
+                const int32_t ui = static_cast<int32_t>(ui_d);
+                const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
                 if (!needed_flat[flat]) continue;
                 const double px = (w0 * t0x + w1 * t1x) + w2 * t2x;
                 if (!all_in) {
@@ -2203,11 +1162,13 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
                     if (px < lo0 || px > hi0 || py < lo1 || py > hi1 || pz < lo2 || pz > hi2) continue;
                 }
                 ++cnt;
-                const double fz = (pz - oz) * inv_cell;
-                if (!(fz >= 0.0 && fz < ng_d)) continue;
-                const double fy = (py - oy) * inv_cell;
-                if (!(fy >= 0.0 && fy < ng_d)) continue;
-                const int64_t flat = static_cast<int64_t>(static_cast<int32_t>(fz)) * n_grid + static_cast<int32_t>(fy);
+                const double fi_d = std::floor((pz - oz) * inv_cell);
+                if (!(fi_d >= 0.0 && fi_d < ng_d)) continue;
+                const double ui_d = std::floor((py - oy) * inv_cell);
+                if (!(ui_d >= 0.0 && ui_d < ng_d)) continue;
+                const int32_t fi = static_cast<int32_t>(fi_d);
+                const int32_t ui = static_cast<int32_t>(ui_d);
+                const int64_t flat = static_cast<int64_t>(fi) * n_grid + ui;
                 const double x = px * outboard;
                 if (x > depth_flat[flat]) {
                     const double dz = pz - cz;
@@ -2219,11 +1180,12 @@ DSFF_API int64_t dsff_wheel_side_depth_scatter(
             }
         }
     }
-    std::free(w_heap);
     return cnt;
 }
 
 // Exact bit-for-bit implementation of forza2dsf.wheels.face_raster.
+// tris: (n_tris, 3, 3) float64; radii: (n_radii,) float64; cos_a/sin_a: (angles,) float64.
+// index_out: (n_radii, angles) int64 initialized to -1; weights_out: (n_radii, angles, 3) float64.
 DSFF_API int32_t dsff_wheel_face_raster(
     const double* tris,
     int64_t n_tris,
@@ -2287,6 +1249,7 @@ DSFF_API int32_t dsff_wheel_face_raster(
         const double near_r = std::hypot(ny, nz);
         const double far_r = std::hypot(fy, fz);
 
+        // Conservative angular range of the (y, z) bbox; falls back to full 0..angles when bbox contains origin.
         bool full_circle = (lo_y <= 0.0 && hi_y >= 0.0 && lo_z <= 0.0 && hi_z >= 0.0);
         int32_t a_start = 0, a_count = angles;
         if (!full_circle) {
@@ -2299,6 +1262,7 @@ DSFF_API int32_t dsff_wheel_face_raster(
                 ang[i] = a;
             }
             std::sort(ang, ang + 4);
+            // Largest gap between consecutive sorted angles gives the complement of the bbox's arc.
             double max_gap = (ang[0] + TWO_PI) - ang[3];
             int gap_idx = 3;
             for (int i = 0; i < 3; ++i) {
@@ -2324,66 +1288,20 @@ DSFF_API int32_t dsff_wheel_face_raster(
             }
         }
 
-        const double neg_eps = -edge_eps;
-#if DSFF_HAS_SSE2
-        const __m128d vdz12 = _mm_set1_pd(dz12);
-        const __m128d vdy21 = _mm_set1_pd(dy21);
-        const __m128d vdz20 = _mm_set1_pd(dz20);
-        const __m128d vdy02 = _mm_set1_pd(dy02);
-        const __m128d vy2 = _mm_set1_pd(y2);
-        const __m128d vz2 = _mm_set1_pd(z2);
-        const __m128d vd = _mm_set1_pd(d);
-        const __m128d vneps = _mm_set1_pd(neg_eps);
-        const __m128d vone = _mm_set1_pd(1.0);
-#endif
         for (int32_t k = 0; k < n_radii; ++k) {
             const double r = radii[k];
             if (r < near_r || r > far_r) continue;
             const int64_t row_off = static_cast<int64_t>(k) * angles;
             if (full_circle) {
-                int32_t a = 0;
-#if DSFF_HAS_SSE2
-                const __m128d vr = _mm_set1_pd(r);
-                for (; a + 2 <= angles; a += 2) {
-                    const __m128d qy = _mm_sub_pd(_mm_mul_pd(vr, _mm_loadu_pd(cos_a + a)), vy2);
-                    const __m128d qz = _mm_sub_pd(_mm_mul_pd(vr, _mm_loadu_pd(sin_a + a)), vz2);
-                    const __m128d l1 = _mm_div_pd(_mm_add_pd(_mm_mul_pd(vdz12, qy), _mm_mul_pd(vdy21, qz)), vd);
-                    __m128d ok = _mm_cmpge_pd(l1, vneps);
-                    if (!_mm_movemask_pd(ok)) continue;
-                    const __m128d l2 = _mm_div_pd(_mm_add_pd(_mm_mul_pd(vdz20, qy), _mm_mul_pd(vdy02, qz)), vd);
-                    ok = _mm_and_pd(ok, _mm_cmpge_pd(l2, vneps));
-                    if (!_mm_movemask_pd(ok)) continue;
-                    const __m128d l3 = _mm_sub_pd(_mm_sub_pd(vone, l1), l2);
-                    ok = _mm_and_pd(ok, _mm_cmpge_pd(l3, vneps));
-                    const int om = _mm_movemask_pd(ok);
-                    if (!om) continue;
-                    alignas(16) double l1v[2], l2v[2], l3v[2];
-                    _mm_store_pd(l1v, l1);
-                    _mm_store_pd(l2v, l2);
-                    _mm_store_pd(l3v, l3);
-                    for (int lane = 0; lane < 2; ++lane) {
-                        if (!(om & (1 << lane))) continue;
-                        const double at = (l1v[lane] * x0 + l2v[lane] * x1) + l3v[lane] * x2;
-                        const int64_t cell = row_off + a + lane;
-                        if (at < depth.data[cell]) {
-                            depth.data[cell] = at;
-                            index_out[cell] = t;
-                            weights_out[cell * 3 + 0] = l1v[lane];
-                            weights_out[cell * 3 + 1] = l2v[lane];
-                            weights_out[cell * 3 + 2] = l3v[lane];
-                        }
-                    }
-                }
-#endif
-                for (; a < angles; ++a) {
+                for (int32_t a = 0; a < angles; ++a) {
                     const double qy = r * cos_a[a] - y2;
                     const double qz = r * sin_a[a] - z2;
                     const double l1 = (dz12 * qy + dy21 * qz) / d;
-                    if (!(l1 >= neg_eps)) continue;
+                    if (!(l1 >= -edge_eps)) continue;
                     const double l2 = (dz20 * qy + dy02 * qz) / d;
-                    if (!(l2 >= neg_eps)) continue;
+                    if (!(l2 >= -edge_eps)) continue;
                     const double l3 = (1.0 - l1) - l2;
-                    if (!(l3 >= neg_eps)) continue;
+                    if (!(l3 >= -edge_eps)) continue;
                     const double at = (l1 * x0 + l2 * x1) + l3 * x2;
                     const int64_t cell = row_off + a;
                     if (at < depth.data[cell]) {
@@ -2401,11 +1319,11 @@ DSFF_API int32_t dsff_wheel_face_raster(
                     const double qy = r * cos_a[a] - y2;
                     const double qz = r * sin_a[a] - z2;
                     const double l1 = (dz12 * qy + dy21 * qz) / d;
-                    if (!(l1 >= neg_eps)) continue;
+                    if (!(l1 >= -edge_eps)) continue;
                     const double l2 = (dz20 * qy + dy02 * qz) / d;
-                    if (!(l2 >= neg_eps)) continue;
+                    if (!(l2 >= -edge_eps)) continue;
                     const double l3 = (1.0 - l1) - l2;
-                    if (!(l3 >= neg_eps)) continue;
+                    if (!(l3 >= -edge_eps)) continue;
                     const double at = (l1 * x0 + l2 * x1) + l3 * x2;
                     const int64_t cell = row_off + a;
                     if (at < depth.data[cell]) {

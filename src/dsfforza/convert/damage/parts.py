@@ -70,63 +70,9 @@ def _component_votes(labels, areas, comps) -> dict:
     return votes
 
 
-def _component_votes_matrix(labels, areas, comps):
-    """Fast bincount component-label area matrix when dense and small, else None."""
-    import numpy as np
-
-    n = len(labels)
-    if not n:
-        return [], np.empty((0, 0), dtype=np.float64), np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
-    lab_list: list = []
-    lab_id: dict = {}
-    lids = np.empty(n, dtype=np.intp)
-    for i, lab in enumerate(labels):
-        lid = lab_id.get(lab)
-        if lid is None:
-            lid = len(lab_list)
-            lab_id[lab] = lid
-            lab_list.append(lab)
-        lids[i] = lid
-    n_labs = len(lab_list)
-    comps_arr = np.asarray(comps, dtype=np.intp)
-    n_comps = int(comps_arr.max()) + 1
-    if n_comps * n_labs > 500_000:
-        return None
-    areas_arr = np.asarray(areas, dtype=np.float64)
-    mat = np.bincount(comps_arr * n_labs + lids, weights=areas_arr, minlength=n_comps * n_labs).reshape(n_comps, n_labs)
-    return lab_list, mat, comps_arr, lids
-
-
 def part_stats(labels, areas, comps, swings) -> tuple[Counter, Counter]:
     """Per swinging panel: area of whole components it wins with PART_SHARE,
     and area labelled with it."""
-    if not labels or not swings:
-        return Counter(), Counter()
-    fast = _component_votes_matrix(labels, areas, comps)
-    if fast is not None:
-        import numpy as np
-
-        lab_list, mat, _comps_arr, _lids = fast
-        tot_per_lab = mat.sum(axis=0)
-        # Guard borderline 0.6 shares or exact float64 ties via exact fallback.
-        win_col = np.argmax(mat, axis=1)
-        win_w = mat[np.arange(len(mat), dtype=np.intp), win_col]
-        comp_tot = mat.sum(axis=1)
-        non_empty = comp_tot > 0.0
-        ties = (mat == win_w[:, None]).sum(axis=1) > 1
-        border = np.abs(win_w - PART_SHARE * comp_tot) <= 1e-12 * np.maximum(comp_tot, 1.0)
-        if not (non_empty & (ties | border)).any():
-            total = Counter()
-            for lid, lab in enumerate(lab_list):
-                if lab in swings:
-                    # Exact sequential sum over labels == lab matching Python loop.
-                    total[lab] = float(tot_per_lab[lid])
-            clean = Counter()
-            sw_mask = np.fromiter((lab in swings for lab in lab_list), dtype=bool, count=len(lab_list))
-            ok = non_empty & sw_mask[win_col] & (win_w >= PART_SHARE * comp_tot)
-            for c in np.flatnonzero(ok).tolist():
-                clean[lab_list[int(win_col[c])]] += float(comp_tot[c])
-            return clean, total
     clean, total = Counter(), Counter()
     for lab, area in zip(labels, areas):
         if lab in swings:
@@ -142,47 +88,8 @@ def part_relabel(labels, areas, comps, parts: set, fallback) -> list:
     """Panels in `parts` keep exactly the components they win with PART_SHARE;
     their other triangles take the best other panel of their component (or
     `fallback`), and a component won by another panel takes that one whole."""
-    if not parts or not labels:
+    if not parts:
         return list(labels)
-    fast = _component_votes_matrix(labels, areas, comps)
-    if fast is not None:
-        import numpy as np
-
-        lab_list, mat, comps_arr, lids = fast
-        n_comps, n_labs = mat.shape
-        win_col = np.argmax(mat, axis=1)
-        win_w = mat[np.arange(n_comps, dtype=np.intp), win_col]
-        comp_tot = mat.sum(axis=1)
-        non_empty = comp_tot > 0.0
-        ties = (mat == win_w[:, None]).sum(axis=1) > 1
-        border = np.abs(win_w - PART_SHARE * comp_tot) <= 1e-12 * np.maximum(comp_tot, 1.0)
-        part_cols = np.fromiter((lab in parts for lab in lab_list), dtype=bool, count=n_labs)
-        non_part_cols = ~part_cols
-        # Check exact ties among non-part labels on components that might need `other`.
-        if not (non_empty & (ties | border)).any():
-            has_part = (mat[:, part_cols] > 0.0).any(axis=1) if part_cols.any() else np.zeros(n_comps, dtype=bool)
-            is_whole = non_empty & (win_w >= PART_SHARE * comp_tot) & (part_cols[win_col] | has_part)
-            need_other = non_empty & ~is_whole & has_part
-            other_tie = False
-            other_col = np.full(n_comps, -1, dtype=np.intp)
-            if need_other.any() and non_part_cols.any():
-                sub_m = np.where(non_part_cols[None, :], mat[need_other], -1.0)
-                oc = np.argmax(sub_m, axis=1)
-                ow = sub_m[np.arange(len(sub_m), dtype=np.intp), oc]
-                if ((sub_m == ow[:, None]).sum(axis=1) > 1).any():
-                    other_tie = True
-                else:
-                    other_col[need_other] = np.where(ow > 0.0, oc, -1)
-            if not other_tie:
-                # Build output list directly via label lookup table.
-                fb_idx = len(lab_list)
-                ext_labs = [*lab_list, fallback]
-                out_ids = np.where(
-                    is_whole[comps_arr],
-                    win_col[comps_arr],
-                    np.where(part_cols[lids], np.where(other_col[comps_arr] >= 0, other_col[comps_arr], fb_idx), lids),
-                )
-                return [ext_labs[i] for i in out_ids.tolist()]
     votes = _component_votes(labels, areas, comps)
     whole, other = {}, {}
     for c, v in votes.items():
@@ -219,11 +126,6 @@ def part_components_arrays(tri_vids, n_verts: int) -> list[int]:
     n = len(tri_vids)
     if not n:
         return []
-    from dsfforza import _accel
-
-    fast = _accel.part_components(tri_vids, n_verts)
-    if fast is not None:
-        return fast.tolist()
     parent = list(range(n))
     first = [-1] * n_verts
     for t, (v0, v1, v2) in enumerate(
@@ -334,50 +236,25 @@ def part_spans(items, parts: set) -> dict:
     """Part -> (z min, z max, side): the length and side (sign of x) of its
     largest component. items: (tris (sub id, index, centroid) or ndarray (N,3),
     areas, components, labels) per section."""
-    if not parts:
-        return {}
-    import numpy as np
-
     best = {}
     for n, (_tris, areas, comps, labels) in enumerate(items):
-        if not labels:
-            continue
-        p_list = sorted(parts)
-        p_map = {lab: idx for idx, lab in enumerate(p_list)}
-        n_p = len(p_list)
-        comps_arr = np.asarray(comps, dtype=np.intp)
-        n_c = int(comps_arr.max()) + 1
-        pids = np.fromiter((p_map.get(lab, -1) for lab in labels), dtype=np.intp, count=len(labels))
-        hit = np.flatnonzero(pids >= 0)
-        if not len(hit):
-            continue
-        if n_p * n_c <= 500_000:
-            areas_arr = np.asarray(areas, dtype=np.float64)
-            sums = np.bincount(pids[hit] * n_c + comps_arr[hit], weights=areas_arr[hit], minlength=n_p * n_c).reshape(
-                n_p, n_c
-            )
-            for pi, lab in enumerate(p_list):
-                row = sums[pi]
-                c_best = int(np.argmax(row))
-                area = float(row[c_best])
-                if area > best.get(lab, (0, None))[0]:
-                    best[lab] = (area, (n, c_best))
-        else:
-            size = Counter()
-            for lab, area, c in zip(labels, areas, comps):
-                if lab in parts:
-                    size[(lab, n, c)] += area
-            for (lab, _, c), area in size.items():
-                if area > best.get(lab, (0, None))[0]:
-                    best[lab] = (area, (n, c))
+        size = Counter()
+        for lab, area, c in zip(labels, areas, comps):
+            if lab in parts:
+                size[(lab, n, c)] += area
+        for (lab, _, c), area in size.items():
+            if area > best.get(lab, (0, None))[0]:
+                best[lab] = (area, (n, c))
     span = {}
     for lab, (_, (n, c)) in best.items():
         tris, _, comps, _ = items[n]
         if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
+            import numpy as np
+
             cents = tris[2]
-            idxs = np.flatnonzero(np.asarray(comps, dtype=np.intp) == c)
+            idxs = [i for i, cc in enumerate(comps) if cc == c]
             pts_arr = cents[idxs]
-            side = 1.0 if float(pts_arr[:, 0].sum()) >= 0 else -1.0
+            side = 1.0 if sum(pts_arr[:, 0].tolist()) >= 0 else -1.0
             span[lab] = (
                 float(pts_arr[:, 2].min()),
                 float(pts_arr[:, 2].max()),
@@ -423,42 +300,8 @@ def in_door_card(c, normal, span) -> bool:
 
 def part_trim(tris, areas, comps, labels, span: dict, fallback) -> list:
     """Components on a part that lie mostly (by area) outside its span go to `fallback`."""
-    if not span or not labels:
+    if not span:
         return list(labels)
-    if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
-        import numpy as np
-
-        cents = tris[2]
-        sp_keys = list(span)
-        sp_map = {lab: i for i, lab in enumerate(sp_keys)}
-        n_sp = len(sp_keys)
-        sids = np.fromiter((sp_map.get(lab, -1) for lab in labels), dtype=np.intp, count=len(labels))
-        hit = np.flatnonzero(sids >= 0)
-        if not len(hit):
-            return list(labels)
-        comps_arr = np.asarray(comps, dtype=np.intp)
-        n_c = int(comps_arr.max()) + 1
-        if n_sp * n_c <= 500_000:
-            areas_arr = np.asarray(areas, dtype=np.float64)
-            sp_lo = np.fromiter((span[k][0] - PART_MARGIN for k in sp_keys), dtype=np.float64, count=n_sp)
-            sp_hi = np.fromiter((span[k][1] + PART_MARGIN for k in sp_keys), dtype=np.float64, count=n_sp)
-            sp_side = np.fromiter((span[k][2] for k in sp_keys), dtype=np.float64, count=n_sp)
-            sh = sids[hit]
-            ch = comps_arr[hit]
-            ah = areas_arr[hit]
-            z_h = cents[hit, 2]
-            x_h = cents[hit, 0]
-            in_m = (z_h >= sp_lo[sh]) & (z_h <= sp_hi[sh]) & (x_h * sp_side[sh] > 0.0)
-            flat_k = sh * n_c + ch
-            tot_a = np.bincount(flat_k, weights=ah, minlength=n_sp * n_c)
-            in_a = np.bincount(flat_k, weights=np.where(in_m, ah, 0.0), minlength=n_sp * n_c)
-            drop_mask = (tot_a > 0.0) & (in_a < PART_SHARE * tot_a)
-            if not drop_mask.any():
-                return list(labels)
-            out = list(labels)
-            for idx_i in hit[drop_mask[flat_k]].tolist():
-                out[idx_i] = fallback
-            return out
     inside, total = Counter(), Counter()
     if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
         cents = tris[2]

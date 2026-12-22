@@ -183,6 +183,12 @@ exceptions, and the PR says where each rule comes from.
   `TOOLS`. Import repo modules as `from dsfforza.<group> import <module>`,
   repo paths from `dsfforza.REPO`. Dependencies: `uv add <pkg>` (`--group
   dev` for tools only developers need).
+- Native accelerator (`tools/accel/`): profile before porting to C++ and exhaust
+  Python/NumPy/caching wins first. Require clear ROI (saving >= ~0.3–0.5 s/car
+  across the roster or multi-second batch/prewarm stalls, not <150 ms/car or
+  niche cached paths) before adding >500 LOC of C++ + `ctypes` glue, and prefer
+  one compact portable SSE2/WASM-SIMD128 kernel over duplicated `*_avx2.cpp`
+  copies (`research/batch.md`, "Accelerator ROI and complexity").
 - Lint and format: ruff (config in `pyproject.toml`). Run `uv run ruff check
   --fix` and `uv run ruff format` before committing. Stricter rules (blind
   `except`, unused arguments, boolean positionals, complexity, ...) run as a

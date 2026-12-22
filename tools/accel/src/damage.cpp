@@ -4,22 +4,6 @@
 #include <cmath>
 #include <cstdlib>
 
-#if defined(_MSC_VER) && defined(_M_X64)
-#include <intrin.h>
-namespace dsff_damage {
-void leaf_d2_avx2(
-    double qx,
-    double qy,
-    double qz,
-    const double* px,
-    const double* py,
-    const double* pz,
-    int64_t n,
-    double* out_d2
-);
-}  // namespace dsff_damage
-#endif
-
 #if defined(__SSE2__) || defined(_M_X64) || defined(__wasm_simd128__)
 #include <emmintrin.h>
 #define DSFF_HAS_SSE2 1
@@ -32,160 +16,6 @@ void leaf_d2_avx2(
 // Compiled under strict IEEE-754 semantics (/fp:precise or -fno-fast-math -ffp-contract=off).
 
 namespace {
-
-inline bool cpu_has_avx2_dmg() {
-#if defined(_MSC_VER) && defined(_M_X64)
-    static const bool detected = []() -> bool {
-        int regs[4] = {0, 0, 0, 0};
-        __cpuid(regs, 0);
-        if (regs[0] < 7) return false;
-        __cpuid(regs, 1);
-        const bool osxsave = (regs[2] & (1 << 27)) != 0;
-        const bool avx = (regs[2] & (1 << 28)) != 0;
-        if (!osxsave || !avx) return false;
-        const uint64_t xcr0 = _xgetbv(0);
-        if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
-        __cpuidex(regs, 7, 0);
-        return (regs[1] & (1 << 5)) != 0;
-    }();
-    return detected;
-#else
-    return false;
-#endif
-}
-
-// Exact Dekker error-free square for |a| in [0, 2]: a*a = p + err (no FMA required).
-inline void two_sq(double a, double& p, double& err) {
-    p = a * a;
-    const double c = 134217729.0 * a;
-    const double hi = c - (c - a);
-    const double lo = a - hi;
-    err = ((hi * hi - p) + 2.0 * hi * lo) + lo * lo;
-}
-
-// Correctly-rounded 3D Euclidean distance matching Python math.dist bit-for-bit
-// via power-of-2 frexp/ldexp scaling + Dekker compensated sum + compensated sqrt.
-inline double math_dist3(double ax, double ay, double az, double bx, double by, double bz) {
-    const double dx = std::fabs(ax - bx);
-    const double dy = std::fabs(ay - by);
-    const double dz = std::fabs(az - bz);
-    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) {
-        if (std::isinf(dx) || std::isinf(dy) || std::isinf(dz)) return HUGE_VAL;
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    const double m = std::max(dx, std::max(dy, dz));
-    if (!(m > 0.0)) return m;
-    int max_e = 0;
-    (void)std::frexp(m, &max_e);
-    const double scale = std::ldexp(1.0, -max_e);
-    const double xs[3] = {dx * scale, dy * scale, dz * scale};
-    double csum = 0.0;
-    double lo = 0.0;
-    for (int i = 0; i < 3; ++i) {
-        double p, e;
-        two_sq(xs[i], p, e);
-        const double s = csum + p;
-        const double v = s - csum;
-        lo += (csum - (s - v)) + (p - v) + e;
-        csum = s;
-    }
-    const double h = std::sqrt(csum);
-    double hp, he;
-    two_sq(h, hp, he);
-    const double rem = (csum - hp) + (lo - he);
-    return std::ldexp(h + rem / (2.0 * h), max_e);
-}
-
-inline uint16_t dmg_f64_to_f16_bits(double v) {
-    uint64_t bits;
-    std::memcpy(&bits, &v, sizeof(bits));
-    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000U);
-    const uint64_t exp_raw = (bits >> 52) & 0x7FFULL;
-    const uint64_t sig = bits & 0x000FFFFFFFFFFFFFULL;
-    if (exp_raw == 0x7FFULL) {
-        if (sig == 0) return static_cast<uint16_t>(sign | 0x7C00U);
-        return static_cast<uint16_t>(sign | 0x7E00U | static_cast<uint16_t>(sig >> 42));
-    }
-    const int32_t exp = static_cast<int32_t>(exp_raw) - 1023;
-    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00U);
-    if (exp >= -14) {
-        uint64_t h_exp = static_cast<uint64_t>(exp + 15);
-        uint64_t h_sig = sig >> 42;
-        const uint64_t rem = sig & ((1ULL << 42) - 1ULL);
-        constexpr uint64_t half_ulp = 1ULL << 41;
-        if (rem > half_ulp || (rem == half_ulp && (h_sig & 1ULL))) {
-            ++h_sig;
-            if (h_sig == 1024ULL) {
-                h_sig = 0;
-                ++h_exp;
-                if (h_exp >= 31ULL) return static_cast<uint16_t>(sign | 0x7C00U);
-            }
-        }
-        return static_cast<uint16_t>(sign | (h_exp << 10) | h_sig);
-    }
-    if (exp >= -25) {
-        const uint64_t full_sig = sig | 0x0010000000000000ULL;
-        const int shift = 28 - exp;
-        uint64_t h_sig = full_sig >> shift;
-        const uint64_t half_ulp = 1ULL << (shift - 1);
-        const uint64_t rem = full_sig & ((1ULL << shift) - 1ULL);
-        if (rem > half_ulp || (rem == half_ulp && (h_sig & 1ULL))) ++h_sig;
-        return static_cast<uint16_t>(sign | h_sig);
-    }
-    return sign;
-}
-
-inline void dmg_write_le16(uint8_t* dst, uint16_t v) {
-    dst[0] = static_cast<uint8_t>(v & 0xFFU);
-    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
-}
-
-struct DmgNormalTables {
-    double sn_sin[256];
-    double sn_cos[256];
-    uint8_t same_d0[256];
-    uint8_t same_d1[3][256];  // 0: sin(a0)<0, 1: sin(a0)==0, 2: sin(a0)>0
-
-    DmgNormalTables() {
-        static constexpr double PI = 3.141592653589793238462643383279502884;
-        static constexpr double TWO_PI = 2.0 * PI;
-        auto py_mod_2pi = [](double x) -> double {
-            double r = std::fmod(x, TWO_PI);
-            if (r < 0.0) r += TWO_PI;
-            if (r >= TWO_PI) r = 0.0;
-            return r;
-        };
-        for (int b = 0; b < 256; ++b) {
-            const double ang = (static_cast<double>(b) / 255.0) * TWO_PI - PI;
-            sn_sin[b] = std::sin(ang);
-            sn_cos[b] = std::cos(ang);
-            const double ny_c = (sn_cos[b] < -1.0) ? -1.0 : ((sn_cos[b] > 1.0) ? 1.0 : sn_cos[b]);
-            const double dp = py_mod_2pi((std::acos(ny_c) - ang) + PI) - PI;
-            double r0 = std::nearbyint(((dp + PI) / TWO_PI) * 255.0);
-            if (r0 < 0.0) r0 = 0.0;
-            else if (r0 > 255.0) r0 = 255.0;
-            same_d0[b] = static_cast<uint8_t>(r0);
-        }
-        const double signs[3] = {-1.0, 0.0, 1.0};
-        for (int s = 0; s < 3; ++s) {
-            for (int b1 = 0; b1 < 256; ++b1) {
-                const double a1 = (static_cast<double>(b1) / 255.0) * TWO_PI - PI;
-                const double vnx = signs[s] * sn_sin[b1];
-                const double vnz = signs[s] * sn_cos[b1];
-                const double da = py_mod_2pi((std::atan2(vnx, vnz) - a1) + PI) - PI;
-                double r1 = std::nearbyint(((da + PI) / TWO_PI) * 255.0);
-                if (r1 < 0.0) r1 = 0.0;
-                else if (r1 > 255.0) r1 = 255.0;
-                same_d1[s][b1] = static_cast<uint8_t>(r1);
-            }
-        }
-    }
-};
-
-static const DmgNormalTables& dmg_normal_tables() {
-    static const DmgNormalTables tbl;
-    return tbl;
-}
 
 inline double closest_on_tri(
     double px, double py, double pz,
@@ -315,163 +145,6 @@ inline int64_t lookup_code_bsearch(const int64_t* codes, int64_t n_cells, int64_
     return (lo < n_cells && codes[lo] == target) ? lo : -1;
 }
 
-struct GridBvhNode {
-    double x0[2], x1[2];
-    double y0[2], y1[2];
-    double z0[2], z1[2];
-    int32_t child[2];  // >= 0: internal; < 0: leaf (~child)
-};
-
-struct GridBvhLeaf {
-    int32_t start;
-    int32_t count;
-};
-
-struct GridBvh {
-    GridBvhNode* nodes = nullptr;
-    GridBvhLeaf* leaves = nullptr;
-    double* px = nullptr;
-    double* py = nullptr;
-    double* pz = nullptr;
-    int64_t* idx = nullptr;
-    int32_t root = -1;
-    bool all_finite = false;
-
-    void destroy() {
-        std::free(nodes);
-        std::free(leaves);
-        std::free(px);
-        std::free(py);
-        std::free(pz);
-        std::free(idx);
-        nodes = nullptr;
-        leaves = nullptr;
-        px = py = pz = nullptr;
-        idx = nullptr;
-        root = -1;
-        all_finite = false;
-    }
-
-    bool build(const double* pts, int64_t n_pts) {
-        if (n_pts <= 64 || n_pts > INT32_MAX) return true;
-        for (int64_t i = 0; i < n_pts * 3; ++i) {
-            if (!std::isfinite(pts[i])) return true;  // keep grid fallback for non-finite point sets
-        }
-        int32_t* perm = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(int32_t)));
-        if (!perm) return false;
-        for (int64_t i = 0; i < n_pts; ++i) perm[i] = static_cast<int32_t>(i);
-
-        PodBuf<GridBvhNode> nbuf;
-        PodBuf<GridBvhLeaf> lbuf;
-        px = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-        py = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-        pz = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-        idx = static_cast<int64_t*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(int64_t)));
-        if (!px || !py || !pz || !idx) {
-            std::free(perm);
-            nbuf.destroy();
-            lbuf.destroy();
-            destroy();
-            return false;
-        }
-        int64_t out_pos = 0;
-
-        struct Task {
-            int32_t start, count, parent, slot;
-        };
-        PodBuf<Task> stk;
-        if (!stk.push({0, static_cast<int32_t>(n_pts), -1, 0})) {
-            std::free(perm);
-            stk.destroy();
-            nbuf.destroy();
-            lbuf.destroy();
-            destroy();
-            return false;
-        }
-
-        constexpr int32_t LEAF_MAX = 16;
-        while (stk.len > 0) {
-            const Task t = stk.data[--stk.len];
-            double x0 = HUGE_VAL, x1 = -HUGE_VAL;
-            double y0 = HUGE_VAL, y1 = -HUGE_VAL;
-            double z0 = HUGE_VAL, z1 = -HUGE_VAL;
-            for (int32_t i = t.start; i < t.start + t.count; ++i) {
-                const double* p = pts + static_cast<int64_t>(perm[i]) * 3;
-                if (p[0] < x0) x0 = p[0];
-                if (p[0] > x1) x1 = p[0];
-                if (p[1] < y0) y0 = p[1];
-                if (p[1] > y1) y1 = p[1];
-                if (p[2] < z0) z0 = p[2];
-                if (p[2] > z1) z1 = p[2];
-            }
-            if (t.parent >= 0) {
-                GridBvhNode& pn = nbuf.data[t.parent];
-                pn.x0[t.slot] = x0; pn.x1[t.slot] = x1;
-                pn.y0[t.slot] = y0; pn.y1[t.slot] = y1;
-                pn.z0[t.slot] = z0; pn.z1[t.slot] = z1;
-            }
-            if (t.count <= LEAF_MAX) {
-                const int32_t lid = static_cast<int32_t>(lbuf.len);
-                const int32_t lstart = static_cast<int32_t>(out_pos);
-                for (int32_t i = t.start; i < t.start + t.count; ++i) {
-                    const int32_t pi = perm[i];
-                    px[out_pos] = pts[static_cast<int64_t>(pi) * 3 + 0];
-                    py[out_pos] = pts[static_cast<int64_t>(pi) * 3 + 1];
-                    pz[out_pos] = pts[static_cast<int64_t>(pi) * 3 + 2];
-                    idx[out_pos] = pi;
-                    ++out_pos;
-                }
-                if (!lbuf.push({lstart, t.count})) {
-                    std::free(perm);
-                    stk.destroy();
-                    nbuf.destroy();
-                    lbuf.destroy();
-                    destroy();
-                    return false;
-                }
-                if (t.parent < 0) root = ~lid;
-                else nbuf.data[t.parent].child[t.slot] = ~lid;
-                continue;
-            }
-            const double ex = x1 - x0, ey = y1 - y0, ez = z1 - z0;
-            const int axis = (ex >= ey && ex >= ez) ? 0 : ((ey >= ez) ? 1 : 2);
-            const int32_t mid = t.start + (t.count >> 1);
-            std::nth_element(perm + t.start, perm + mid, perm + t.start + t.count, [pts, axis](int32_t a, int32_t b) {
-                return pts[static_cast<int64_t>(a) * 3 + axis] < pts[static_cast<int64_t>(b) * 3 + axis];
-            });
-            const int32_t nid = static_cast<int32_t>(nbuf.len);
-            GridBvhNode nd{};
-            nd.child[0] = -1;
-            nd.child[1] = -1;
-            if (!nbuf.push(nd)) {
-                std::free(perm);
-                stk.destroy();
-                nbuf.destroy();
-                lbuf.destroy();
-                destroy();
-                return false;
-            }
-            if (t.parent < 0) root = nid;
-            else nbuf.data[t.parent].child[t.slot] = nid;
-            if (!stk.push({mid, t.start + t.count - mid, nid, 1}) ||
-                !stk.push({t.start, mid - t.start, nid, 0})) {
-                std::free(perm);
-                stk.destroy();
-                nbuf.destroy();
-                lbuf.destroy();
-                destroy();
-                return false;
-            }
-        }
-        std::free(perm);
-        stk.destroy();
-        nodes = nbuf.release();
-        leaves = lbuf.release();
-        all_finite = true;
-        return true;
-    }
-};
-
 struct GridView {
     const double* pts;
     const double* pts_ord;  // optional (n_pts * 3) reordered by corder for sequential L1 loads
@@ -492,7 +165,6 @@ struct GridView {
     int64_t n_cells;
     const int64_t* corder;
     const int32_t* dense;
-    const GridBvh* bvh;
 };
 
 struct GridHandle {
@@ -510,7 +182,6 @@ struct GridHandle {
     int64_t* ccount_s;
     int64_t* corder;
     int32_t* dense;
-    GridBvh bvh;
     GridView view;
 };
 
@@ -554,8 +225,7 @@ static inline int32_t grid_nearest_one(
     int64_t hi2,
     PodBuf<int64_t>& cell_ring,
     PodBuf<int32_t>& far_order,
-    DistIdx* top,
-    bool check_cell_boundary = true
+    DistIdx* top
 ) {
     if (!(std::isfinite(qx) && std::isfinite(qy) && std::isfinite(qz))) {
         return 1;
@@ -578,132 +248,7 @@ static inline int32_t grid_nearest_one(
     double min_rej_d2 = HUGE_VAL;
     bool bad = false;
 
-    if (g.bvh != nullptr && g.bvh->all_finite) {
-        const GridBvh& bvh = *g.bvh;
-        const bool use_avx2 = cpu_has_avx2_dmg();
-        double prune_d2 = HUGE_VAL;
-        double tracked_kth_d2 = HUGE_VAL;
-
-        auto update_prune = [&]() {
-            if (len >= want && top[want - 1].d < tracked_kth_d2) {
-                tracked_kth_d2 = top[want - 1].d;
-                const double lim = std::sqrt(tracked_kth_d2) + 4.0 * slack;
-                prune_d2 = lim * lim;
-                if (len == cap && top[cap - 1].d > prune_d2) {
-                    prune_d2 = top[cap - 1].d + 1e-12;
-                }
-            }
-        };
-
-        int32_t st_node[128];
-        double st_d2[128];
-        int sp = 0;
-        st_node[sp] = bvh.root;
-        st_d2[sp] = 0.0;
-        ++sp;
-
-#if DSFF_HAS_SSE2
-        const __m128d vqx = _mm_set1_pd(qx);
-        const __m128d vqy = _mm_set1_pd(qy);
-        const __m128d vqz = _mm_set1_pd(qz);
-        const __m128d vzero = _mm_setzero_pd();
-#endif
-
-        while (sp > 0 && !bad) {
-            --sp;
-            if (st_d2[sp] > prune_d2) continue;
-            const int32_t cur = st_node[sp];
-            if (cur < 0) {
-                const GridBvhLeaf& lf = bvh.leaves[~cur];
-                const double* px_a = bvh.px + lf.start;
-                const double* py_a = bvh.py + lf.start;
-                const double* pz_a = bvh.pz + lf.start;
-                const int64_t* id_a = bvh.idx + lf.start;
-                const int32_t cnt = lf.count;
-                alignas(32) double d2_buf[16];
-#if defined(_MSC_VER) && defined(_M_X64)
-                if (use_avx2) {
-                    dsff_damage::leaf_d2_avx2(qx, qy, qz, px_a, py_a, pz_a, cnt, d2_buf);
-                } else
-#endif
-                {
-#if DSFF_HAS_SSE2
-                    int32_t j = 0;
-                    for (; j + 1 < cnt; j += 2) {
-                        const __m128d dx = _mm_sub_pd(vqx, _mm_loadu_pd(px_a + j));
-                        const __m128d dy = _mm_sub_pd(vqy, _mm_loadu_pd(py_a + j));
-                        const __m128d dz = _mm_sub_pd(vqz, _mm_loadu_pd(pz_a + j));
-                        const __m128d d2v = _mm_add_pd(
-                            _mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy)), _mm_mul_pd(dz, dz)
-                        );
-                        _mm_storeu_pd(d2_buf + j, d2v);
-                    }
-                    if (j < cnt) {
-                        const double dx = qx - px_a[j], dy = qy - py_a[j], dz = qz - pz_a[j];
-                        d2_buf[j] = (dx * dx + dy * dy) + dz * dz;
-                    }
-#else
-                    for (int32_t j = 0; j < cnt; ++j) {
-                        const double dx = qx - px_a[j], dy = qy - py_a[j], dz = qz - pz_a[j];
-                        d2_buf[j] = (dx * dx + dy * dy) + dz * dz;
-                    }
-#endif
-                }
-                for (int32_t j = 0; j < cnt; ++j) {
-                    const double d2 = d2_buf[j];
-                    if (!std::isfinite(d2)) {
-                        bad = true;
-                        break;
-                    }
-                    if (len < cap || d2 <= top[cap - 1].d) {
-                        topk_insert(top, len, cap, d2, id_a[j], min_rej_d2);
-                    } else if (d2 < min_rej_d2) {
-                        min_rej_d2 = d2;
-                    }
-                }
-                update_prune();
-            } else {
-                const GridBvhNode& nd = bvh.nodes[cur];
-                double cd2[2];
-#if DSFF_HAS_SSE2
-                const __m128d dx = _mm_max_pd(
-                    vzero, _mm_max_pd(_mm_sub_pd(_mm_loadu_pd(nd.x0), vqx), _mm_sub_pd(vqx, _mm_loadu_pd(nd.x1)))
-                );
-                const __m128d dy = _mm_max_pd(
-                    vzero, _mm_max_pd(_mm_sub_pd(_mm_loadu_pd(nd.y0), vqy), _mm_sub_pd(vqy, _mm_loadu_pd(nd.y1)))
-                );
-                const __m128d dz = _mm_max_pd(
-                    vzero, _mm_max_pd(_mm_sub_pd(_mm_loadu_pd(nd.z0), vqz), _mm_sub_pd(vqz, _mm_loadu_pd(nd.z1)))
-                );
-                const __m128d d2v = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy)), _mm_mul_pd(dz, dz));
-                _mm_storeu_pd(cd2, d2v);
-#else
-                for (int s = 0; s < 2; ++s) {
-                    const double dx = (qx < nd.x0[s]) ? (nd.x0[s] - qx) : ((qx > nd.x1[s]) ? (qx - nd.x1[s]) : 0.0);
-                    const double dy = (qy < nd.y0[s]) ? (nd.y0[s] - qy) : ((qy > nd.y1[s]) ? (qy - nd.y1[s]) : 0.0);
-                    const double dz = (qz < nd.z0[s]) ? (nd.z0[s] - qz) : ((qz > nd.z1[s]) ? (qz - nd.z1[s]) : 0.0);
-                    cd2[s] = (dx * dx + dy * dy) + dz * dz;
-                }
-#endif
-                const bool h0 = cd2[0] <= prune_d2;
-                const bool h1 = cd2[1] <= prune_d2;
-                if (h0 && h1) {
-                    if (cd2[0] <= cd2[1]) {
-                        st_node[sp] = nd.child[1]; st_d2[sp] = cd2[1]; ++sp;
-                        st_node[sp] = nd.child[0]; st_d2[sp] = cd2[0]; ++sp;
-                    } else {
-                        st_node[sp] = nd.child[0]; st_d2[sp] = cd2[0]; ++sp;
-                        st_node[sp] = nd.child[1]; st_d2[sp] = cd2[1]; ++sp;
-                    }
-                } else if (h0) {
-                    st_node[sp] = nd.child[0]; st_d2[sp] = cd2[0]; ++sp;
-                } else if (h1) {
-                    st_node[sp] = nd.child[1]; st_d2[sp] = cd2[1]; ++sp;
-                }
-            }
-        }
-        (void)use_avx2;
-    } else if (n_pts <= 256) {
+    if (n_pts <= 256) {
 #if DSFF_HAS_SSE2
         if (g.pts_x) {
             const double* px_a = g.pts_x;
@@ -1019,67 +564,20 @@ static inline int32_t grid_nearest_one(
 
     const double kth_d = top[want - 1].d;
     const double min_rej = (min_rej_d2 < HUGE_VAL) ? std::sqrt(min_rej_d2) : HUGE_VAL;
-    if (check_cell_boundary) {
-        if (kth_d > 0.0 && std::fabs(kth_d - std::nearbyint(kth_d / cell) * cell) <= slack) {
-            return 1;
-        }
-        if (min_rej - kth_d <= two_slack) {
-            return 1;
-        }
-        if (len > want && (top[want].d - kth_d) <= two_slack) {
-            const int64_t ref = top[want - 1].idx;
-            const double rx = pts[ref * 3 + 0];
-            const double ry = pts[ref * 3 + 1];
-            const double rz = pts[ref * 3 + 2];
-            for (int32_t m = 0; m < len; ++m) {
-                if (std::fabs(top[m].d - kth_d) <= two_slack) {
-                    const int64_t oi = top[m].idx;
-                    if (pts[oi * 3 + 0] != rx || pts[oi * 3 + 1] != ry || pts[oi * 3 + 2] != rz) {
-                        return 1;
-                    }
-                }
-            }
-        }
-        return 0;
-    }
-    if (g.bvh == nullptr && n_pts > 64 && kth_d > 0.0 &&
-        std::fabs(kth_d - std::nearbyint(kth_d / cell) * cell) <= slack) {
+    if (kth_d > 0.0 && std::fabs(kth_d - std::nearbyint(kth_d / cell) * cell) <= slack) {
         return 1;
     }
     if (min_rej - kth_d <= two_slack) {
         return 1;
     }
     if (len > want && (top[want].d - kth_d) <= two_slack) {
-        // Re-rank top[0..len) by exact math_dist3 (bit-exact with Python math.dist).
-        for (int32_t j = 0; j < len; ++j) {
-            const double* gp = pts + top[j].idx * 3;
-            top[j].d = math_dist3(qx, qy, qz, gp[0], gp[1], gp[2]);
-        }
-        for (int32_t i = 1; i < len; ++i) {
-            const DistIdx key = top[i];
-            int32_t j = i - 1;
-            while (j >= 0 && dist_idx_less(key, top[j])) {
-                top[j + 1] = top[j];
-                --j;
-            }
-            top[j + 1] = key;
-        }
-        // Only fall back on genuine 1e-14 cross-position ties (e.g., 1-ULP centroid sum rounding).
-        const double kth_ex = top[want - 1].d;
-        const double tol_ex = 1e-14 * (1.0 + kth_ex);
-        if (top[want].d - kth_ex <= tol_ex) {
-            const int64_t ref = top[want - 1].idx;
-            const double adx = std::fabs(qx - pts[ref * 3 + 0]);
-            const double ady = std::fabs(qy - pts[ref * 3 + 1]);
-            const double adz = std::fabs(qz - pts[ref * 3 + 2]);
-            for (int32_t m = 0; m < len; ++m) {
-                if (std::fabs(top[m].d - kth_ex) <= tol_ex) {
-                    const int64_t oi = top[m].idx;
-                    if (std::fabs(qx - pts[oi * 3 + 0]) != adx ||
-                        std::fabs(qy - pts[oi * 3 + 1]) != ady ||
-                        std::fabs(qz - pts[oi * 3 + 2]) != adz) {
-                        return 1;
-                    }
+        const int64_t ref = top[want - 1].idx;
+        const double rx = pts[ref * 3 + 0], ry = pts[ref * 3 + 1], rz = pts[ref * 3 + 2];
+        for (int32_t m = 0; m < len; ++m) {
+            if (std::fabs(top[m].d - kth_d) <= two_slack) {
+                const int64_t oi = top[m].idx;
+                if (pts[oi * 3 + 0] != rx || pts[oi * 3 + 1] != ry || pts[oi * 3 + 2] != rz) {
+                    return 1;
                 }
             }
         }
@@ -1161,8 +659,6 @@ static int32_t grid_nearest_impl(
 
 }  // namespace
 
-DSFF_API void dsff_grid_destroy(void* handle);
-
 // Persistent spatial grid handle avoiding repeated dense-table allocation/fill per query batch.
 DSFF_API void* dsff_grid_create(
     const double* pts,
@@ -1184,36 +680,12 @@ DSFF_API void* dsff_grid_create(
     if (n_pts <= 0 || n_cells < 0 || n_cells > INT32_MAX || !(std::isfinite(cell) && cell > 0.0)) {
         return nullptr;
     }
-    if (pts == nullptr) return nullptr;
-    constexpr size_t MAX_SZ = SIZE_MAX / 24;
-    if (static_cast<size_t>(n_pts) > MAX_SZ || static_cast<size_t>(n_cells) > MAX_SZ) {
+    if (pts == nullptr || corder == nullptr) return nullptr;
+    if (n_cells > 0 && (ckeys_s == nullptr || codes_s == nullptr || cstart_s == nullptr || ccount_s == nullptr)) {
         return nullptr;
     }
-    // Fast BVH-only handle creation when n_pts > 64 and caller omits cell-grid arrays (n_cells == 0, corder == nullptr).
-    if (n_cells == 0 && corder == nullptr) {
-        if (n_pts <= 64) return nullptr;
-        GridHandle* h = static_cast<GridHandle*>(std::calloc(1, sizeof(GridHandle)));
-        if (!h) return nullptr;
-        const size_t pts_bytes = static_cast<size_t>(n_pts) * 3 * sizeof(double);
-        h->pts = static_cast<double*>(std::malloc(pts_bytes));
-        if (!h->pts) {
-            std::free(h);
-            return nullptr;
-        }
-        std::memcpy(h->pts, pts, pts_bytes);
-        if (!h->bvh.build(h->pts, n_pts) || !h->bvh.all_finite) {
-            dsff_grid_destroy(h);
-            return nullptr;
-        }
-        h->view = {
-            h->pts, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            n_pts, cell, 0, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
-            &h->bvh,
-        };
-        return h;
-    }
-    if (corder == nullptr) return nullptr;
-    if (n_cells > 0 && (ckeys_s == nullptr || codes_s == nullptr || cstart_s == nullptr || ccount_s == nullptr)) {
+    constexpr size_t MAX_SZ = SIZE_MAX / 24;
+    if (static_cast<size_t>(n_pts) > MAX_SZ || static_cast<size_t>(n_cells) > MAX_SZ) {
         return nullptr;
     }
     for (int64_t p = 0; p < n_pts; ++p) {
@@ -1294,10 +766,6 @@ DSFF_API void* dsff_grid_create(
         std::memcpy(h->ccount_s, ccount_s, c1_bytes);
     }
     h->dense = build_dense_table(n_pts, s0, s1, s2, h->codes_s, n_cells);
-    if (!h->bvh.build(h->pts, n_pts)) {
-        dsff_grid_destroy(h);
-        return nullptr;
-    }
     h->view = {
         h->pts,
         h->pts_ord,
@@ -1322,7 +790,6 @@ DSFF_API void* dsff_grid_create(
         n_cells,
         h->corder,
         h->dense,
-        h->bvh.all_finite ? &h->bvh : nullptr,
     };
     return h;
 }
@@ -1346,7 +813,6 @@ DSFF_API int32_t dsff_grid_nearest_handle(
 DSFF_API void dsff_grid_destroy(void* handle) {
     if (!handle) return;
     GridHandle* h = static_cast<GridHandle*>(handle);
-    h->bvh.destroy();
     std::free(h->dense);
     std::free(h->ccount_s);
     std::free(h->cstart_s);
@@ -1405,7 +871,7 @@ DSFF_API int32_t dsff_grid_nearest(
     int32_t* dense = build_dense_table(n_pts, s0, s1, s2, codes_s, n_cells);
     const GridView gv{
         pts, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        n_pts, cell, lo0, lo1, lo2, s0, s1, s2, ckeys_s, codes_s, cstart_s, ccount_s, n_cells, corder, dense, nullptr,
+        n_pts, cell, lo0, lo1, lo2, s0, s1, s2, ckeys_s, codes_s, cstart_s, ccount_s, n_cells, corder, dense,
     };
     const int32_t rc = grid_nearest_impl(gv, queries, n_q, k, slack, out_d, out_i, out_c, out_slow);
     std::free(dense);
@@ -1443,7 +909,7 @@ DSFF_API int32_t dsff_uv1_lookup_handle(
     const GridView& g = gh->view;
     if (g.n_pts <= 0 || !(std::isfinite(g.cell) && g.cell > 0.0)) return -2;
     const int32_t want = (k < g.n_pts) ? k : static_cast<int32_t>(g.n_pts);
-    const int32_t cap = (want + 24 < g.n_pts) ? (want + 24) : static_cast<int32_t>(g.n_pts);
+    const int32_t cap = (want + 8 < g.n_pts) ? (want + 8) : static_cast<int32_t>(g.n_pts);
     if (cap > 128) return -2;
 
     const int64_t hi0 = g.lo0 + g.s0 - 1;
@@ -1461,7 +927,7 @@ DSFF_API int32_t dsff_uv1_lookup_handle(
         const double pz = q_pts[qi * 3 + 2];
         DistIdx top[128];
         const int32_t rc = grid_nearest_one(
-            g, px, py, pz, want, cap, slack, inv_cell, two_slack, hi0, hi1, hi2, cell_ring, far_order, top, false
+            g, px, py, pz, want, cap, slack, inv_cell, two_slack, hi0, hi1, hi2, cell_ring, far_order, top
         );
         if (rc < 0) {
             cell_ring.destroy();
@@ -1481,36 +947,6 @@ DSFF_API int32_t dsff_uv1_lookup_handle(
             if (top[j + 1].d - top[j].d <= two_slack) {
                 has_inner_tie = true;
                 break;
-            }
-        }
-        bool exact_pos_tie = false;
-        if (has_inner_tie) {
-            // Re-rank top[0..want) using bit-exact math_dist3 matching Python math.dist.
-            for (int32_t j = 0; j < want; ++j) {
-                const double* gp = g.pts + top[j].idx * 3;
-                top[j].d = math_dist3(px, py, pz, gp[0], gp[1], gp[2]);
-            }
-            for (int32_t i = 1; i < want; ++i) {
-                const DistIdx key = top[i];
-                int32_t j = i - 1;
-                while (j >= 0 && dist_idx_less(key, top[j])) {
-                    top[j + 1] = top[j];
-                    --j;
-                }
-                top[j + 1] = key;
-            }
-            for (int32_t j = 0; j + 1 < want; ++j) {
-                const double d_tol = 1e-14 * (1.0 + top[j].d);
-                if (top[j + 1].d - top[j].d <= d_tol) {
-                    const double* pa = g.pts + top[j].idx * 3;
-                    const double* pb = g.pts + top[j + 1].idx * 3;
-                    if (std::fabs(px - pa[0]) != std::fabs(px - pb[0]) ||
-                        std::fabs(py - pa[1]) != std::fabs(py - pb[1]) ||
-                        std::fabs(pz - pa[2]) != std::fabs(pz - pb[2])) {
-                        exact_pos_tie = true;
-                        break;
-                    }
-                }
             }
         }
 
@@ -1548,7 +984,7 @@ DSFF_API int32_t dsff_uv1_lookup_handle(
                 const double by = (py < ylo) ? (ylo - py) : ((py > yhi) ? (py - yhi) : 0.0);
                 const double bz = (pz < zlo) ? (zlo - pz) : ((pz > zhi) ? (pz - zhi) : 0.0);
                 const double d_box2 = (bx * bx + by * by) + bz * bz;
-                const double budget = (best_score - pen) + (exact_pos_tie ? 1e-10 : 1e-11);
+                const double budget = (best_score - pen) + (has_inner_tie ? 1e-10 : 1e-11);
                 if (budget <= 0.0 || d_box2 > budget * budget) {
                     continue;
                 }
@@ -1567,7 +1003,7 @@ DSFF_API int32_t dsff_uv1_lookup_handle(
             if (!std::isfinite(score)) {
                 bad = true;
             } else if (win_t < 0 || score < best_score) {
-                if (exact_pos_tie && win_t >= 0 && (best_score - score) <= 1e-12 && ti != win_t) {
+                if (has_inner_tie && win_t >= 0 && (best_score - score) <= 1e-12 && ti != win_t) {
                     score_tied = true;
                 } else {
                     score_tied = false;
@@ -1577,7 +1013,7 @@ DSFF_API int32_t dsff_uv1_lookup_handle(
                 wb0 = b0;
                 wb1 = b1;
                 wb2 = b2;
-            } else if (exact_pos_tie && (score - best_score) <= 1e-12 && ti != win_t) {
+            } else if (has_inner_tie && (score - best_score) <= 1e-12 && ti != win_t) {
                 score_tied = true;
             }
         }
@@ -1734,17 +1170,14 @@ struct VotesIndex {
     int64_t bs0 = 0, bs1 = 0, bs2 = 0;
     int32_t* blk_head = nullptr;
     int32_t* blk_items = nullptr;
-    uint8_t* col_nonempty = nullptr;
     double* tbox = nullptr;  // (n_tris * 6): xlo, xhi, ylo, yhi, zlo, zhi
 
     void destroy_blocks() {
         std::free(blk_head);
         std::free(blk_items);
-        std::free(col_nonempty);
         std::free(tbox);
         blk_head = nullptr;
         blk_items = nullptr;
-        col_nonempty = nullptr;
         tbox = nullptr;
         use_blocks = false;
         all_finite = false;
@@ -1870,17 +1303,6 @@ struct VotesIndex {
                 }
             }
             std::free(blk_cur);
-            col_nonempty = static_cast<uint8_t*>(std::calloc(static_cast<size_t>(s0 * s1), 1));
-            if (col_nonempty) {
-                for (int64_t bx = 0; bx < s0; ++bx) {
-                    for (int64_t by = 0; by < s1; ++by) {
-                        const int64_t base = (bx * s1 + by) * s2;
-                        if (blk_head[base + s2] > blk_head[base]) {
-                            col_nonempty[bx * s1 + by] = 1;
-                        }
-                    }
-                }
-            }
             shift = s;
             blo_min[0] = bmin[0];
             blo_min[1] = bmin[1];
@@ -1948,7 +1370,6 @@ static int32_t damage_votes_query_impl(
     const int64_t bs0 = vi.bs0, bs1 = vi.bs1, bs2 = vi.bs2;
     const int32_t* blk_head = vi.blk_head;
     const int32_t* blk_items = vi.blk_items;
-    const uint8_t* col_nonempty = vi.col_nonempty;
 
     struct VoteCand {
         double score;
@@ -1961,7 +1382,7 @@ static int32_t damage_votes_query_impl(
         int32_t t;
         int32_t dlo;
         int32_t dhi;
-        double box_d2;
+        double lb;
         double pen;
     };
     PodBuf<VoteCand> cands;
@@ -1973,6 +1394,7 @@ static int32_t damage_votes_query_impl(
     const double inv_cell = 1.0 / cell;
     double limit[8];
     for (int r = 0; r < 8; ++r) limit[r] = static_cast<double>(r) * cell;
+    static const int32_t RMAX_STEPS[5] = {0, 1, 2, 3, 7};
 
     for (int64_t qi = 0; qi < n_q; ++qi) {
         const double px = q_pts[qi * 3 + 0];
@@ -2006,45 +1428,17 @@ static int32_t damage_votes_query_impl(
         int32_t stop_r = -1;
         int32_t prev_rmax = -1;
 
-        for (int32_t rmax = 0; rmax <= 7; ++rmax) {
+        for (int step = 0; step < 5; ++step) {
+            const int32_t rmax = RMAX_STEPS[step];
             const double lim_rmax = limit[rmax];
-            // Track 3rd-best score at this ring so once 3 votes <= lim_rmax exist, we prune
-            // remaining triangles tightly against top3[2] instead of lim_rmax.
-            double top3[3] = {HUGE_VAL, HUGE_VAL, HUGE_VAL};
-            auto add_top3 = [&](double sc, int32_t mult) {
-                if (sc > lim_rmax || sc >= top3[2] || mult <= 0) return;
-                const int32_t reps = (mult > 3) ? 3 : mult;
-                for (int32_t k = 0; k < reps && sc < top3[2]; ++k) {
-                    if (sc < top3[0]) {
-                        top3[2] = top3[1];
-                        top3[1] = top3[0];
-                        top3[0] = sc;
-                    } else if (sc < top3[1]) {
-                        top3[2] = top3[1];
-                        top3[1] = sc;
-                    } else {
-                        top3[2] = sc;
-                    }
-                }
-            };
-            for (int64_t c = 0; c < cands.len; ++c) {
-                const VoteCand& vc = cands.data[c];
-                if (vc.score <= lim_rmax && vc.dlo <= rmax) {
-                    const int32_t m = ((vc.dhi < rmax) ? vc.dhi : rmax) - vc.dlo + 1;
-                    add_top3(vc.score, m);
-                }
-            }
 
-            // Drain any deferred triangles that could now contribute at this rmax (no sqrt!).
+            // Drain any deferred triangles that could now contribute at this rmax.
             if (deferred.len > 0) {
                 int64_t keep_n = 0;
                 for (int64_t di = 0; di < deferred.len && !bad; ++di) {
                     const DefCand dc = deferred.data[di];
-                    const bool have3 = (top3[2] <= lim_rmax);
-                    const double eff_lim = have3 ? top3[2] : lim_rmax;
-                    const double budget = (eff_lim - dc.pen) + 1e-9;
-                    if (budget <= 0.0 || dc.box_d2 > budget * budget) {
-                        if (!have3) deferred.data[keep_n++] = dc;
+                    if (dc.lb > lim_rmax + 1e-9) {
+                        deferred.data[keep_n++] = dc;
                         continue;
                     }
                     const int64_t t = dc.t;
@@ -2066,10 +1460,6 @@ static int32_t damage_votes_query_impl(
                         break;
                     }
                     cands.push({score, rank[t], pair_id[t], dc.dlo, dc.dhi});
-                    if (score <= lim_rmax && dc.dlo <= rmax) {
-                        const int32_t m = ((dc.dhi < rmax) ? dc.dhi : rmax) - dc.dlo + 1;
-                        add_top3(score, m);
-                    }
                 }
                 deferred.len = keep_n;
                 if (bad) break;
@@ -2106,23 +1496,13 @@ static int32_t damage_votes_query_impl(
                     const double bx = (px < tb[0]) ? (tb[0] - px) : ((px > tb[1]) ? (px - tb[1]) : 0.0);
                     const double by = (py < tb[2]) ? (tb[2] - py) : ((py > tb[3]) ? (py - tb[3]) : 0.0);
                     const double bz = (pz < tb[4]) ? (tb[4] - pz) : ((pz > tb[5]) ? (pz - tb[5]) : 0.0);
-                    const double box_d2 = (bx * bx + by * by) + bz * bz;
-                    const bool have3 = (top3[2] <= lim_rmax);
-                    if (have3) {
-                        const double bt = (top3[2] - pen) + 1e-9;
-                        if (bt <= 0.0 || box_d2 > bt * bt) {
-                            return;
-                        }
-                    } else {
-                        const double b7 = (limit[7] - pen) + 1e-9;
-                        if (b7 <= 0.0 || box_d2 > b7 * b7) {
-                            return;
-                        }
-                        const double br = (lim_rmax - pen) + 1e-9;
-                        if (br <= 0.0 || box_d2 > br * br) {
-                            deferred.push({static_cast<int32_t>(t), static_cast<int32_t>(dmin), dhi_c, box_d2, pen});
-                            return;
-                        }
+                    const double lb = std::sqrt((bx * bx + by * by) + bz * bz) + pen;
+                    if (lb > limit[7] + 1e-9) {
+                        return;
+                    }
+                    if (lb > lim_rmax + 1e-9) {
+                        deferred.push({static_cast<int32_t>(t), static_cast<int32_t>(dmin), dhi_c, lb, pen});
+                        return;
                     }
                 }
                 const double* co = corners + t * 9;
@@ -2143,10 +1523,6 @@ static int32_t damage_votes_query_impl(
                     return;
                 }
                 cands.push({score, rank[t], pair_id[t], static_cast<int32_t>(dmin), dhi_c});
-                if (score <= lim_rmax) {
-                    const int32_t m = ((dhi_c < rmax) ? dhi_c : rmax) - static_cast<int32_t>(dmin) + 1;
-                    add_top3(score, m);
-                }
             };
 
             if (use_blocks) {
@@ -2157,6 +1533,7 @@ static int32_t damage_votes_query_impl(
                 const int64_t bz0 = std::max<int64_t>(0, floor_div_pow2(qk2 - rmax, shift) - blo2);
                 const int64_t bz1 = std::min<int64_t>(bs2 - 1, floor_div_pow2(qk2 + rmax, shift) - blo2);
 
+                // Strictly interior blocks whose every cell had distance <= prev_rmax are already scanned.
                 const int64_t blk_w = static_cast<int64_t>(1) << shift;
                 int64_t sx0 = 1, sx1 = 0, sy0 = 1, sy1 = 0, sz0 = 1, sz1 = 0;
                 if (prev_rmax >= 0) {
@@ -2171,11 +1548,9 @@ static int32_t damage_votes_query_impl(
 
                 for (int64_t bx = bx0; bx <= bx1 && !bad; ++bx) {
                     const bool in_x = has_skip && (bx >= sx0 && bx <= sx1);
-                    const int64_t col_x = bx * bs1;
                     for (int64_t by = by0; by <= by1 && !bad; ++by) {
-                        if (col_nonempty && !col_nonempty[col_x + by]) continue;
                         const bool in_xy = in_x && (by >= sy0 && by <= sy1);
-                        const int64_t base = (col_x + by) * bs2;
+                        const int64_t base = (bx * bs1 + by) * bs2;
                         for (int64_t bz = bz0; bz <= bz1 && !bad; ++bz) {
                             if (in_xy && bz >= sz0 && bz <= sz1) continue;
                             const int64_t bid = base + bz;
@@ -2194,11 +1569,26 @@ static int32_t damage_votes_query_impl(
             }
             if (bad) break;
 
-            if (top3[2] <= lim_rmax) {
-                stop_r = rmax;
-                break;
+            for (int32_t r = prev_rmax + 1; r <= rmax; ++r) {
+                const double lim_r = limit[r];
+                int32_t cnt_r = 0;
+                for (int64_t c = 0; c < cands.len; ++c) {
+                    const VoteCand& vc = cands.data[c];
+                    if (vc.score <= lim_r && vc.dlo <= r) {
+                        const int32_t m = ((vc.dhi < r) ? vc.dhi : r) - vc.dlo + 1;
+                        if (m > 0) {
+                            cnt_r += m;
+                            if (cnt_r >= 3) break;
+                        }
+                    }
+                }
+                if (cnt_r >= 3) {
+                    stop_r = r;
+                    break;
+                }
             }
             prev_rmax = rmax;
+            if (stop_r >= 0) break;
         }
 
         if (bad || stop_r < 0) {
@@ -2569,41 +1959,21 @@ DSFF_API int32_t dsff_border_motion(
                     for (int32_t pos = st; pos < en; ++pos) {
                         const int32_t m = items.data[pos].idx;
                         if (pair_ids[m] == pi) continue;
-                        const double mx = pts[m * 3 + 0];
-                        const double my = pts[m * 3 + 1];
-                        const double mz = pts[m * 3 + 2];
-                        const double ex = mx - px;
-                        const double ey = my - py;
-                        const double ez = mz - pz;
-                        const double d2 = (ex * ex + ey * ey) + ez * ez;
+                        const double ex = pts[m * 3 + 0] - px;
+                        const double ey = pts[m * 3 + 1] - py;
+                        const double ez = pts[m * 3 + 2] - pz;
+                        const double d2 = ex * ex + ey * ey + ez * ez;
                         if (d2 > lim_hi2) continue;
-                        double d = std::sqrt(d2);
-                        // Resolve near-boundary or near-tie in exact Python cell & index order using math_dist3.
-                        if (std::fabs(d - seam_border) <= TOL || (best_m >= 0 && std::fabs(d - best_d) <= TOL)) {
-                            d = math_dist3(mx, my, mz, px, py, pz);
-                            if (best_m >= 0) {
-                                const double bd_exact = math_dist3(
-                                    pts[best_m * 3 + 0], pts[best_m * 3 + 1], pts[best_m * 3 + 2], px, py, pz
-                                );
-                                best_d = bd_exact;
-                            }
-                            if (std::fabs(d - seam_border) <= 1e-15 * (1.0 + seam_border)) {
+                        const double d = std::sqrt(d2);
+                        if (std::fabs(d - seam_border) <= TOL) {
+                            ambig = true;
+                            break;
+                        }
+                        if (d <= seam_border) {
+                            if (best_m >= 0 && std::fabs(d - best_d) <= TOL && pair_ids[m] != pair_ids[best_m]) {
                                 ambig = true;
                                 break;
                             }
-                            if (d <= seam_border) {
-                                if (best_m >= 0 && pair_ids[m] != pair_ids[best_m] &&
-                                    std::fabs(d - best_d) <= 1e-15 * (1.0 + best_d) &&
-                                    (mx != pts[best_m * 3 + 0] || my != pts[best_m * 3 + 1] || mz != pts[best_m * 3 + 2])) {
-                                    ambig = true;
-                                    break;
-                                }
-                                if (best_m < 0 || d < best_d) {
-                                    best_d = d;
-                                    best_m = m;
-                                }
-                            }
-                        } else if (d <= seam_border) {
                             if (best_m < 0 || d < best_d) {
                                 best_d = d;
                                 best_m = m;
@@ -2647,37 +2017,21 @@ DSFF_API int32_t dsff_damage_normal_deltas(
     if (nv == 0) return 0;
     if (!buf || !v_arr || !pos || !dmg || (n_tris > 0 && !tri_loc)) return -2;
 
-    double n0_stk[2048 * 3];
-    double n1_stk[2048 * 3];
-    double* n0 = nullptr;
-    double* n1 = nullptr;
-    if (nv <= 2048) {
-        n0 = n0_stk;
-        std::memset(n0, 0, static_cast<size_t>(nv) * 3 * sizeof(double));
-        if (!same_pos) {
-            n1 = n1_stk;
-            std::memset(n1, 0, static_cast<size_t>(nv) * 3 * sizeof(double));
-        }
-    } else {
-        n0 = static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3, sizeof(double)));
-        n1 = same_pos ? nullptr : static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3, sizeof(double)));
-        if (!n0 || (!same_pos && !n1)) {
-            std::free(n0);
-            std::free(n1);
-            return -1;
-        }
+    double* n0 = static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3, sizeof(double)));
+    double* n1 = same_pos ? nullptr : static_cast<double*>(std::calloc(static_cast<size_t>(nv) * 3, sizeof(double)));
+    if (!n0 || (!same_pos && !n1)) {
+        std::free(n0);
+        std::free(n1);
+        return -1;
     }
-    auto free_n = [&]() {
-        if (n0 != n0_stk) std::free(n0);
-        if (n1 && n1 != n1_stk) std::free(n1);
-    };
 
     for (int64_t t = 0; t < n_tris; ++t) {
         const int32_t a = tri_loc[t * 3 + 0];
         const int32_t b = tri_loc[t * 3 + 1];
         const int32_t c = tri_loc[t * 3 + 2];
         if (a < 0 || a >= nv || b < 0 || b >= nv || c < 0 || c >= nv) {
-            free_n();
+            std::free(n0);
+            std::free(n1);
             return -2;
         }
         const double* pa = pos + static_cast<int64_t>(a) * 3;
@@ -2721,9 +2075,12 @@ DSFF_API int32_t dsff_damage_normal_deltas(
 
     static constexpr double PI = 3.141592653589793238462643383279502884;
     static constexpr double TWO_PI = 2.0 * PI;
-    const DmgNormalTables& tbl = dmg_normal_tables();
-    const double* sn_sin = tbl.sn_sin;
-    const double* sn_cos = tbl.sn_cos;
+    double sn_sin[256], sn_cos[256];
+    for (int b = 0; b < 256; ++b) {
+        const double ang = (static_cast<double>(b) / 255.0) * TWO_PI - PI;
+        sn_sin[b] = std::sin(ang);
+        sn_cos[b] = std::cos(ang);
+    }
 
     auto py_mod_two_pi = [](double x) -> double {
         double r = std::fmod(x, TWO_PI);
@@ -2735,28 +2092,21 @@ DSFF_API int32_t dsff_damage_normal_deltas(
     for (int64_t i = 0; i < nv; ++i) {
         const int64_t off = v_arr[i] * static_cast<int64_t>(stride) + static_cast<int64_t>(o5);
         if (off < 0 || off + 4 > buf_len) {
-            free_n();
+            std::free(n0);
+            std::free(n1);
             return -2;
         }
         const double x0 = n0[i * 3 + 0], y0 = n0[i * 3 + 1], z0 = n0[i * 3 + 2];
         const double l0 = std::sqrt((x0 * x0 + y0 * y0) + z0 * z0);
-        if (same_pos) {
-            if (!(l0 > 1e-12)) {
-                buf[off + 2] = 128;
-                buf[off + 3] = 128;
-                continue;
-            }
-            const uint8_t b0 = buf[off + 0];
-            const uint8_t b1 = buf[off + 1];
-            const double sa0 = sn_sin[b0];
-            const int s_idx = (sa0 < 0.0) ? 0 : ((sa0 > 0.0) ? 2 : 1);
-            buf[off + 2] = tbl.same_d0[b0];
-            buf[off + 3] = tbl.same_d1[s_idx][b1];
-            continue;
+        double l1 = l0;
+        double x1 = x0, y1 = y0, z1 = z0;
+        if (!same_pos) {
+            x1 = n1[i * 3 + 0];
+            y1 = n1[i * 3 + 1];
+            z1 = n1[i * 3 + 2];
+            l1 = std::sqrt((x1 * x1 + y1 * y1) + z1 * z1);
         }
-        const double x1 = n1[i * 3 + 0], y1 = n1[i * 3 + 1], z1 = n1[i * 3 + 2];
-        const double l1 = std::sqrt((x1 * x1 + y1 * y1) + z1 * z1);
-        if (!(l0 > 1e-12 && l1 > 1e-12)) {
+        if (!(l0 > 1e-12 && (same_pos || l1 > 1e-12))) {
             buf[off + 2] = 128;
             buf[off + 3] = 128;
             continue;
@@ -2769,25 +2119,27 @@ DSFF_API int32_t dsff_damage_normal_deltas(
         double vnx = sa0 * sn_sin[b1];
         double vny = sn_cos[b0];
         double vnz = sa0 * sn_cos[b1];
-        const double il0 = 1.0 / l0;
-        const double il1 = 1.0 / l1;
-        const double f0x = x0 * il0, f0y = y0 * il0, f0z = z0 * il0;
-        const double f1x = x1 * il1, f1y = y1 * il1, f1z = z1 * il1;
-        const double cx = f0y * f1z - f0z * f1y;
-        const double cy = f0z * f1x - f0x * f1z;
-        const double cz = f0x * f1y - f0y * f1x;
-        const double s = std::sqrt((cx * cx + cy * cy) + cz * cz);
-        if (s >= 1e-9) {
-            const double cr = (f0x * f1x + f0y * f1y) + f0z * f1z;
-            const double omc = 1.0 - cr;
-            const double kx = cx / s, ky = cy / s, kz = cz / s;
-            const double kd = (kx * vnx + ky * vny) + kz * vnz;
-            const double nx_r = vnx * cr + (ky * vnz - kz * vny) * s + kx * kd * omc;
-            const double ny_r = vny * cr + (kz * vnx - kx * vnz) * s + ky * kd * omc;
-            const double nz_r = vnz * cr + (kx * vny - ky * vnx) * s + kz * kd * omc;
-            vnx = nx_r;
-            vny = ny_r;
-            vnz = nz_r;
+        if (!same_pos) {
+            const double il0 = 1.0 / l0;
+            const double il1 = 1.0 / l1;
+            const double f0x = x0 * il0, f0y = y0 * il0, f0z = z0 * il0;
+            const double f1x = x1 * il1, f1y = y1 * il1, f1z = z1 * il1;
+            const double cx = f0y * f1z - f0z * f1y;
+            const double cy = f0z * f1x - f0x * f1z;
+            const double cz = f0x * f1y - f0y * f1x;
+            const double s = std::sqrt((cx * cx + cy * cy) + cz * cz);
+            if (s >= 1e-9) {
+                const double cr = (f0x * f1x + f0y * f1y) + f0z * f1z;
+                const double omc = 1.0 - cr;
+                const double kx = cx / s, ky = cy / s, kz = cz / s;
+                const double kd = (kx * vnx + ky * vny) + kz * vnz;
+                const double nx_r = vnx * cr + (ky * vnz - kz * vny) * s + kx * kd * omc;
+                const double ny_r = vny * cr + (kz * vnx - kx * vnz) * s + ky * kd * omc;
+                const double nz_r = vnz * cr + (kx * vny - ky * vnx) * s + kz * kd * omc;
+                vnx = nx_r;
+                vny = ny_r;
+                vnz = nz_r;
+            }
         }
         const double ny_c = (vny < -1.0) ? -1.0 : ((vny > 1.0) ? 1.0 : vny);
         const double dp = py_mod_two_pi((std::acos(ny_c) - a0) + PI) - PI;
@@ -2802,7 +2154,8 @@ DSFF_API int32_t dsff_damage_normal_deltas(
         buf[off + 3] = static_cast<uint8_t>(r1);
     }
 
-    free_n();
+    std::free(n0);
+    std::free(n1);
     return 0;
 }
 
@@ -2989,987 +2342,4 @@ DSFF_API int32_t dsff_pin_weights(
     std::free(py);
     std::free(pz);
     return 0;
-}
-
-// Direct UV1 lookup for small grids (n_grid <= 128) avoiding Grid._ensure_arrays and dsff_grid_create.
-DSFF_API int32_t dsff_uv1_lookup_direct(
-    const double* centroids,
-    const int64_t* grid_values,
-    int64_t n_grid,
-    const double* corners,
-    const double* edges,
-    const double* tnormals,
-    const double* tuvs,
-    int64_t n_tris,
-    const double* q_pts,
-    const uint8_t* has_nrm,
-    const double* nrm_pts,
-    int64_t n_q,
-    int32_t k,
-    double slack,
-    double facing_weight,
-    double* out_u,
-    double* out_v,
-    int64_t* out_tri,
-    uint8_t* out_bad
-) {
-    if (n_q <= 0) return 0;
-    if (!centroids || !grid_values || n_grid <= 0 || n_grid > 128 || !corners || !edges || !tnormals || !tuvs ||
-        n_tris <= 0 || !q_pts || !has_nrm || !nrm_pts || !out_u || !out_v || !out_tri || !out_bad || k <= 0) {
-        return -2;
-    }
-
-    const int32_t want = (k < n_grid) ? k : static_cast<int32_t>(n_grid);
-    const int32_t cap = (want + 24 < n_grid) ? (want + 24) : static_cast<int32_t>(n_grid);
-    if (cap > 128) return -2;
-
-    alignas(32) double gx[128], gy[128], gz[128];
-    for (int64_t i = 0; i < n_grid; ++i) {
-        const int64_t ti = grid_values[i];
-        if (ti < 0 || ti >= n_tris) return -2;
-        gx[i] = centroids[ti * 3 + 0];
-        gy[i] = centroids[ti * 3 + 1];
-        gz[i] = centroids[ti * 3 + 2];
-    }
-
-    const bool use_avx2 = cpu_has_avx2_dmg();
-    const double two_slack = 2.0 * slack;
-
-    for (int64_t qi = 0; qi < n_q; ++qi) {
-        const double px = q_pts[qi * 3 + 0];
-        const double py = q_pts[qi * 3 + 1];
-        const double pz = q_pts[qi * 3 + 2];
-        if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))) {
-            out_bad[qi] = 1;
-            out_tri[qi] = -1;
-            out_u[qi] = 0.0;
-            out_v[qi] = 0.0;
-            continue;
-        }
-        alignas(32) double d2_buf[128];
-#if defined(_MSC_VER) && defined(_M_X64)
-        if (use_avx2) {
-            dsff_damage::leaf_d2_avx2(px, py, pz, gx, gy, gz, n_grid, d2_buf);
-        } else
-#endif
-        {
-            for (int64_t i = 0; i < n_grid; ++i) {
-                const double dx = px - gx[i], dy = py - gy[i], dz = pz - gz[i];
-                d2_buf[i] = (dx * dx + dy * dy) + dz * dz;
-            }
-        }
-        (void)use_avx2;
-
-        DistIdx top[128];
-        int32_t len = 0;
-        double min_rej_d2 = HUGE_VAL;
-        bool bad_d = false;
-        for (int64_t i = 0; i < n_grid; ++i) {
-            const double d2 = d2_buf[i];
-            if (!std::isfinite(d2)) {
-                bad_d = true;
-                break;
-            }
-            if (len < cap || d2 <= top[cap - 1].d) {
-                topk_insert(top, len, cap, d2, i, min_rej_d2);
-            } else if (d2 < min_rej_d2) {
-                min_rej_d2 = d2;
-            }
-        }
-        if (bad_d || len < want) {
-            out_bad[qi] = 1;
-            out_tri[qi] = -1;
-            out_u[qi] = 0.0;
-            out_v[qi] = 0.0;
-            continue;
-        }
-        for (int32_t j = 0; j < len; ++j) top[j].d = std::sqrt(top[j].d);
-        for (int32_t i = 1; i < len; ++i) {
-            const DistIdx key = top[i];
-            int32_t j = i - 1;
-            while (j >= 0 && dist_idx_less(key, top[j])) {
-                top[j + 1] = top[j];
-                --j;
-            }
-            top[j + 1] = key;
-        }
-        // Check outer k-th tie when n_grid > want.
-        bool outer_ambig = false;
-        if (n_grid > want) {
-            const double kth_d = top[want - 1].d;
-            const double min_rej = (min_rej_d2 < HUGE_VAL) ? std::sqrt(min_rej_d2) : HUGE_VAL;
-            if (min_rej - kth_d <= two_slack) {
-                outer_ambig = true;
-            } else if (len > want && (top[want].d - kth_d) <= two_slack) {
-                for (int32_t j = 0; j < len; ++j) {
-                    const int64_t idx_j = top[j].idx;
-                    top[j].d = math_dist3(px, py, pz, gx[idx_j], gy[idx_j], gz[idx_j]);
-                }
-                for (int32_t i = 1; i < len; ++i) {
-                    const DistIdx key = top[i];
-                    int32_t j = i - 1;
-                    while (j >= 0 && dist_idx_less(key, top[j])) {
-                        top[j + 1] = top[j];
-                        --j;
-                    }
-                    top[j + 1] = key;
-                }
-                const double kth_ex = top[want - 1].d;
-                const double tol_ex = 1e-14 * (1.0 + kth_ex);
-                if (top[want].d - kth_ex <= tol_ex) {
-                    const int64_t ref = top[want - 1].idx;
-                    const double adx = std::fabs(px - gx[ref]);
-                    const double ady = std::fabs(py - gy[ref]);
-                    const double adz = std::fabs(pz - gz[ref]);
-                    for (int32_t m = 0; m < len; ++m) {
-                        if (std::fabs(top[m].d - kth_ex) <= tol_ex) {
-                            const int64_t oi = top[m].idx;
-                            if (std::fabs(px - gx[oi]) != adx ||
-                                std::fabs(py - gy[oi]) != ady ||
-                                std::fabs(pz - gz[oi]) != adz) {
-                                outer_ambig = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (outer_ambig) {
-            out_bad[qi] = 1;
-            out_tri[qi] = -1;
-            out_u[qi] = 0.0;
-            out_v[qi] = 0.0;
-            continue;
-        }
-
-        bool has_inner_tie = false;
-        for (int32_t j = 0; j + 1 < want; ++j) {
-            if (top[j + 1].d - top[j].d <= two_slack) {
-                has_inner_tie = true;
-                break;
-            }
-        }
-        bool exact_pos_tie = false;
-        if (has_inner_tie) {
-            for (int32_t j = 0; j < want; ++j) {
-                const int64_t idx_j = top[j].idx;
-                top[j].d = math_dist3(px, py, pz, gx[idx_j], gy[idx_j], gz[idx_j]);
-            }
-            for (int32_t i = 1; i < want; ++i) {
-                const DistIdx key = top[i];
-                int32_t j = i - 1;
-                while (j >= 0 && dist_idx_less(key, top[j])) {
-                    top[j + 1] = top[j];
-                    --j;
-                }
-                top[j + 1] = key;
-            }
-            for (int32_t j = 0; j + 1 < want; ++j) {
-                const double d_tol = 1e-14 * (1.0 + top[j].d);
-                if (top[j + 1].d - top[j].d <= d_tol) {
-                    const int64_t a = top[j].idx, b = top[j + 1].idx;
-                    if (std::fabs(px - gx[a]) != std::fabs(px - gx[b]) ||
-                        std::fabs(py - gy[a]) != std::fabs(py - gy[b]) ||
-                        std::fabs(pz - gz[a]) != std::fabs(pz - gz[b])) {
-                        exact_pos_tie = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        const bool has = has_nrm[qi] != 0;
-        const double nx = nrm_pts[qi * 3 + 0];
-        const double ny = nrm_pts[qi * 3 + 1];
-        const double nz = nrm_pts[qi * 3 + 2];
-
-        double best_score = HUGE_VAL;
-        double wb0 = 0.0, wb1 = 0.0, wb2 = 0.0;
-        int64_t win_t = -1;
-        bool bad = false;
-        bool score_tied = false;
-
-        for (int32_t c = 0; c < want; ++c) {
-            const int64_t ti = grid_values[top[c].idx];
-            const double* co = corners + ti * 9;
-            const double* ed = edges + ti * 6;
-            const double* tn = tnormals + ti * 3;
-            const double dot = (nx * tn[0] + ny * tn[1]) + nz * tn[2];
-            const double pen = has ? facing_weight * (1.0 - dot) : 0.0;
-            if (win_t >= 0 && std::isfinite(pen) &&
-                std::isfinite(((co[0] + co[1]) + (co[2] + co[3])) + ((co[4] + co[5]) + ((co[6] + co[7]) + co[8])))) {
-                const double xlo = std::min(co[0], std::min(co[3], co[6]));
-                const double xhi = std::max(co[0], std::max(co[3], co[6]));
-                const double ylo = std::min(co[1], std::min(co[4], co[7]));
-                const double yhi = std::max(co[1], std::max(co[4], co[7]));
-                const double zlo = std::min(co[2], std::min(co[5], co[8]));
-                const double zhi = std::max(co[2], std::max(co[5], co[8]));
-                const double bx = (px < xlo) ? (xlo - px) : ((px > xhi) ? (px - xhi) : 0.0);
-                const double by = (py < ylo) ? (ylo - py) : ((py > yhi) ? (py - yhi) : 0.0);
-                const double bz = (pz < zlo) ? (zlo - pz) : ((pz > zhi) ? (pz - zhi) : 0.0);
-                const double d_box2 = (bx * bx + by * by) + bz * bz;
-                const double budget = (best_score - pen) + (exact_pos_tie ? 1e-10 : 1e-11);
-                if (budget <= 0.0 || d_box2 > budget * budget) continue;
-            }
-            double b0, b1, b2;
-            const double d = closest_on_tri(
-                px, py, pz,
-                co[0], co[1], co[2],
-                co[3], co[4], co[5],
-                co[6], co[7], co[8],
-                ed[0], ed[1], ed[2],
-                ed[3], ed[4], ed[5],
-                b0, b1, b2
-            );
-            const double score = std::sqrt(d) + pen;
-            if (!std::isfinite(score)) {
-                bad = true;
-            } else if (win_t < 0 || score < best_score) {
-                if (exact_pos_tie && win_t >= 0 && (best_score - score) <= 1e-12 && ti != win_t) {
-                    score_tied = true;
-                } else {
-                    score_tied = false;
-                }
-                best_score = score;
-                win_t = ti;
-                wb0 = b0;
-                wb1 = b1;
-                wb2 = b2;
-            } else if (exact_pos_tie && (score - best_score) <= 1e-12 && ti != win_t) {
-                score_tied = true;
-            }
-        }
-        if (bad || score_tied || win_t < 0) {
-            out_bad[qi] = 1;
-            out_tri[qi] = -1;
-            out_u[qi] = 0.0;
-            out_v[qi] = 0.0;
-        } else {
-            out_bad[qi] = 0;
-            out_tri[qi] = win_t;
-            const double* uv = tuvs + win_t * 6;
-            out_u[qi] = neumaier3(wb0 * uv[0], wb1 * uv[1], wb2 * uv[2]);
-            out_v[qi] = neumaier3(wb0 * uv[3], wb1 * uv[4], wb2 * uv[5]);
-        }
-    }
-    return 0;
-}
-
-// Fused GridHandle BVH k-nearest + inverse-distance-weighted crush displacement (_disp_array).
-DSFF_API int32_t dsff_damage_disp_handle(
-    const void* grid_handle,
-    const int64_t* grid_values,
-    const double* f_disp,
-    int64_t n_fdisp,
-    const double* queries,
-    int64_t n_q,
-    int32_t k,
-    double slack,
-    double sx,
-    double sy,
-    double sz,
-    int32_t flip_x,
-    double* out_disp,
-    uint8_t* out_slow
-) {
-    if (n_q <= 0) return 0;
-    if (!grid_handle || !grid_values || !f_disp || n_fdisp <= 0 || !queries || !out_disp || !out_slow || k <= 0) {
-        return -2;
-    }
-    const GridHandle* gh = static_cast<const GridHandle*>(grid_handle);
-    const GridView& g = gh->view;
-    if (g.n_pts <= 0 || !(std::isfinite(g.cell) && g.cell > 0.0)) return -2;
-    const int32_t want = (k < g.n_pts) ? k : static_cast<int32_t>(g.n_pts);
-    const int32_t cap = (want + 24 < g.n_pts) ? (want + 24) : static_cast<int32_t>(g.n_pts);
-    if (cap > 128) return -2;
-
-    const int64_t hi0 = g.lo0 + g.s0 - 1;
-    const int64_t hi1 = g.lo1 + g.s1 - 1;
-    const int64_t hi2 = g.lo2 + g.s2 - 1;
-    const double inv_cell = 1.0 / g.cell;
-    const double two_slack = 2.0 * slack;
-    const double x_sign = flip_x ? -1.0 : 1.0;
-
-    PodBuf<int64_t> cell_ring;
-    PodBuf<int32_t> far_order;
-
-    for (int64_t qi = 0; qi < n_q; ++qi) {
-        const double qx = queries[qi * 3 + 0];
-        const double qy = queries[qi * 3 + 1];
-        const double qz = queries[qi * 3 + 2];
-        DistIdx top[128];
-        const int32_t rc = grid_nearest_one(
-            g, qx, qy, qz, want, cap, slack, inv_cell, two_slack, hi0, hi1, hi2, cell_ring, far_order, top, false
-        );
-        if (rc < 0) {
-            cell_ring.destroy();
-            far_order.destroy();
-            return rc;
-        }
-        if (rc != 0) {
-            out_slow[qi] = 1;
-            out_disp[qi * 3 + 0] = 0.0;
-            out_disp[qi * 3 + 1] = 0.0;
-            out_disp[qi * 3 + 2] = 0.0;
-            continue;
-        }
-        // Compute exact scaled-norm math_dist3 on the k winners and preserve exact (d, idx) order,
-        // matching Python DamagePlan._disp / _disp_prefetch bit-for-bit.
-        for (int32_t j = 0; j < want; ++j) {
-            const double* gp = g.pts + top[j].idx * 3;
-            top[j].d = math_dist3(qx, qy, qz, gp[0], gp[1], gp[2]);
-        }
-        for (int32_t i = 1; i < want; ++i) {
-            const DistIdx key = top[i];
-            int32_t j = i - 1;
-            while (j >= 0 && dist_idx_less(key, top[j])) {
-                top[j + 1] = top[j];
-                --j;
-            }
-            top[j + 1] = key;
-        }
-        double wsum = 0.0, a0 = 0.0, a1 = 0.0, a2 = 0.0;
-        bool bad_val = false;
-        for (int32_t j = 0; j < want; ++j) {
-            const int64_t vi = grid_values[top[j].idx];
-            if (vi < 0 || vi >= n_fdisp) {
-                bad_val = true;
-                break;
-            }
-            const double dt = top[j].d + 0.02;
-            const double w = 1.0 / (dt * dt);
-            const double* dp = f_disp + vi * 3;
-            a0 += w * (x_sign * dp[0]);
-            a1 += w * dp[1];
-            a2 += w * dp[2];
-            wsum += w;
-        }
-        if (bad_val) {
-            out_slow[qi] = 1;
-            out_disp[qi * 3 + 0] = 0.0;
-            out_disp[qi * 3 + 1] = 0.0;
-            out_disp[qi * 3 + 2] = 0.0;
-        } else {
-            out_slow[qi] = 0;
-            if (wsum != 0.0) {
-                out_disp[qi * 3 + 0] = (a0 / wsum) * sx;
-                out_disp[qi * 3 + 1] = (a1 / wsum) * sy;
-                out_disp[qi * 3 + 2] = (a2 / wsum) * sz;
-            } else {
-                out_disp[qi * 3 + 0] = 0.0;
-                out_disp[qi * 3 + 1] = 0.0;
-                out_disp[qi * 3 + 2] = 0.0;
-            }
-        }
-    }
-
-    cell_ring.destroy();
-    far_order.destroy();
-    return 0;
-}
-
-namespace {
-
-struct PinRunH {
-    int32_t cx, cy, cz;
-    int32_t start, end;
-};
-
-struct PinGridHandle {
-    double seam_reach;
-    double inv_r;
-    double r2_max;
-    double* px;
-    double* py;
-    double* pz;
-    PinRunH* runs;
-    int64_t n_runs;
-    int32_t* htab;
-    size_t mask;
-};
-
-inline uint64_t pin_hash3(int32_t cx, int32_t cy, int32_t cz) {
-    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(cx)) * 0x9E3779B185EBCA87ULL;
-    h ^= static_cast<uint64_t>(static_cast<uint32_t>(cy)) * 0xC2B2AE3D27D4EB4FULL;
-    h ^= static_cast<uint64_t>(static_cast<uint32_t>(cz)) * 0x165667B19E3779F9ULL;
-    h ^= h >> 33;
-    h *= 0xFF51AFD7ED558CCDULL;
-    h ^= h >> 33;
-    return h;
-}
-
-}  // namespace
-
-// Persistent 3D pin-seam spatial hash grid avoiding 300+ rebuilds per car.
-DSFF_API void* dsff_pin_grid_create(const double* pts, int64_t n_pts, double seam_reach) {
-    if (n_pts <= 0 || !pts || !(std::isfinite(seam_reach) && seam_reach > 0.0)) return nullptr;
-    const double inv_r = 1.0 / seam_reach;
-    struct PinKey {
-        int32_t cx, cy, cz, idx;
-    };
-    PinKey* items = static_cast<PinKey*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(PinKey)));
-    PinGridHandle* h = static_cast<PinGridHandle*>(std::calloc(1, sizeof(PinGridHandle)));
-    if (!items || !h) {
-        std::free(items);
-        std::free(h);
-        return nullptr;
-    }
-    h->seam_reach = seam_reach;
-    h->inv_r = inv_r;
-    h->r2_max = seam_reach * seam_reach;
-    h->px = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-    h->py = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-    h->pz = static_cast<double*>(std::malloc(static_cast<size_t>(n_pts) * sizeof(double)));
-    if (!h->px || !h->py || !h->pz) {
-        std::free(items);
-        std::free(h->px);
-        std::free(h->py);
-        std::free(h->pz);
-        std::free(h);
-        return nullptr;
-    }
-    for (int64_t i = 0; i < n_pts; ++i) {
-        items[i].cx = static_cast<int32_t>(std::floor(pts[i * 3 + 0] * inv_r));
-        items[i].cy = static_cast<int32_t>(std::floor(pts[i * 3 + 1] * inv_r));
-        items[i].cz = static_cast<int32_t>(std::floor(pts[i * 3 + 2] * inv_r));
-        items[i].idx = static_cast<int32_t>(i);
-    }
-    std::sort(items, items + n_pts, [](const PinKey& a, const PinKey& b) {
-        if (a.cx != b.cx) return a.cx < b.cx;
-        if (a.cy != b.cy) return a.cy < b.cy;
-        return a.cz < b.cz;
-    });
-    PodBuf<PinRunH> runs;
-    for (int64_t i = 0; i < n_pts;) {
-        const int32_t cx = items[i].cx, cy = items[i].cy, cz = items[i].cz;
-        int64_t j = i + 1;
-        while (j < n_pts && items[j].cx == cx && items[j].cy == cy && items[j].cz == cz) ++j;
-        for (int64_t k = i; k < j; ++k) {
-            const int32_t orig = items[k].idx;
-            h->px[k] = pts[orig * 3 + 0];
-            h->py[k] = pts[orig * 3 + 1];
-            h->pz[k] = pts[orig * 3 + 2];
-        }
-        if (!runs.push({cx, cy, cz, static_cast<int32_t>(i), static_cast<int32_t>(j)})) {
-            runs.destroy();
-            std::free(items);
-            std::free(h->px);
-            std::free(h->py);
-            std::free(h->pz);
-            std::free(h);
-            return nullptr;
-        }
-        i = j;
-    }
-    std::free(items);
-    size_t cap = 16;
-    while (cap < static_cast<size_t>(runs.len) * 2) cap <<= 1;
-    h->mask = cap - 1;
-    h->htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
-    if (!h->htab) {
-        runs.destroy();
-        std::free(h->px);
-        std::free(h->py);
-        std::free(h->pz);
-        std::free(h);
-        return nullptr;
-    }
-    for (size_t i = 0; i < cap; ++i) h->htab[i] = -1;
-    for (int64_t r = 0; r < runs.len; ++r) {
-        size_t slot = static_cast<size_t>(pin_hash3(runs.data[r].cx, runs.data[r].cy, runs.data[r].cz)) & h->mask;
-        while (h->htab[slot] != -1) slot = (slot + 1) & h->mask;
-        h->htab[slot] = static_cast<int32_t>(r);
-    }
-    h->n_runs = runs.len;
-    h->runs = runs.release();
-    return h;
-}
-
-// Returns 1 if any weight < 1.0, 0 if all weights == 1.0, < 0 on error.
-DSFF_API int32_t dsff_pin_grid_query(
-    const void* handle,
-    const double* queries,
-    int64_t n_q,
-    double* out_w
-) {
-    if (n_q < 0) return -2;
-    if (n_q == 0) return 0;
-    if (!handle || !queries || !out_w) return -2;
-    const PinGridHandle* h = static_cast<const PinGridHandle*>(handle);
-    const double inv_r = h->inv_r;
-    const double r2_max = h->r2_max;
-    const double* px = h->px;
-    const double* py = h->py;
-    const double* pz = h->pz;
-    const PinRunH* runs = h->runs;
-    const int32_t* htab = h->htab;
-    const size_t mask = h->mask;
-
-    auto lookup = [&](int32_t cx, int32_t cy, int32_t cz) -> int32_t {
-        size_t slot = static_cast<size_t>(pin_hash3(cx, cy, cz)) & mask;
-        while (htab[slot] != -1) {
-            const int32_t r = htab[slot];
-            if (runs[r].cx == cx && runs[r].cy == cy && runs[r].cz == cz) return r;
-            slot = (slot + 1) & mask;
-        }
-        return -1;
-    };
-
-    int32_t any_less = 0;
-    for (int64_t qi = 0; qi < n_q; ++qi) {
-        const double qx = queries[qi * 3 + 0];
-        const double qy = queries[qi * 3 + 1];
-        const double qz = queries[qi * 3 + 2];
-        const int32_t cx = static_cast<int32_t>(std::floor(qx * inv_r));
-        const int32_t cy = static_cast<int32_t>(std::floor(qy * inv_r));
-        const int32_t cz = static_cast<int32_t>(std::floor(qz * inv_r));
-
-        double best2 = r2_max;
-#if DSFF_HAS_SSE2
-        const __m128d vqx = _mm_set1_pd(qx);
-        const __m128d vqy = _mm_set1_pd(qy);
-        const __m128d vqz = _mm_set1_pd(qz);
-        __m128d vbest = _mm_set1_pd(r2_max);
-#endif
-        bool any_cell = false;
-        for (int dx = -1; dx <= 1; ++dx) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dz = -1; dz <= 1; ++dz) {
-                    const int32_t r = lookup(cx + dx, cy + dy, cz + dz);
-                    if (r < 0) continue;
-                    any_cell = true;
-                    const int32_t st = runs[r].start;
-                    const int32_t en = runs[r].end;
-                    int32_t k = st;
-#if DSFF_HAS_SSE2
-                    for (; k + 1 < en; k += 2) {
-                        const __m128d ex = _mm_sub_pd(_mm_loadu_pd(px + k), vqx);
-                        const __m128d ey = _mm_sub_pd(_mm_loadu_pd(py + k), vqy);
-                        const __m128d ez = _mm_sub_pd(_mm_loadu_pd(pz + k), vqz);
-                        const __m128d d2 = _mm_add_pd(
-                            _mm_add_pd(_mm_mul_pd(ex, ex), _mm_mul_pd(ey, ey)), _mm_mul_pd(ez, ez)
-                        );
-                        vbest = _mm_min_pd(vbest, d2);
-                    }
-#endif
-                    for (; k < en; ++k) {
-                        const double ex = px[k] - qx;
-                        const double ey = py[k] - qy;
-                        const double ez = pz[k] - qz;
-                        const double d2 = (ex * ex + ey * ey) + ez * ez;
-                        if (d2 < best2) best2 = d2;
-                    }
-                }
-            }
-        }
-        if (!any_cell) {
-            out_w[qi] = 1.0;
-            continue;
-        }
-#if DSFF_HAS_SSE2
-        alignas(16) double b_arr[2];
-        _mm_store_pd(b_arr, vbest);
-        if (b_arr[0] < best2) best2 = b_arr[0];
-        if (b_arr[1] < best2) best2 = b_arr[1];
-#endif
-        if (best2 >= r2_max) {
-            out_w[qi] = 1.0;
-        } else {
-            const double t = std::sqrt(best2) * inv_r;
-            out_w[qi] = t * t * (3.0 - 2.0 * t);
-            any_less = 1;
-        }
-    }
-    return any_less;
-}
-
-DSFF_API void dsff_pin_grid_destroy(void* handle) {
-    if (!handle) return;
-    PinGridHandle* h = static_cast<PinGridHandle*>(handle);
-    std::free(h->htab);
-    std::free(h->runs);
-    std::free(h->pz);
-    std::free(h->py);
-    std::free(h->px);
-    std::free(h);
-}
-
-// Exact C++ replacement for convert/damage/plan.py:_group_seam_cells_packed.
-// Writes path-compressed canonical root index (smallest code wins) to out_root[0..n-1].
-DSFF_API int32_t dsff_seam_group_packed(
-    const int64_t* codes,
-    const int64_t* pair_masks,
-    int64_t n,
-    double near,
-    int32_t* out_root
-) {
-    if (n < 0 || n > INT32_MAX || !(std::isfinite(near) && near > 0.0)) return -2;
-    if (n == 0) return 0;
-    if (!codes || !pair_masks || !out_root) return -2;
-
-    const double near2 = near * near;
-    struct SeamItem {
-        int32_t cx, cy, cz;
-        int32_t idx;
-    };
-    struct SeamCell {
-        int32_t cx, cy, cz;
-        int32_t start, end;
-        int64_t uniform_mask;  // >= 0 if all items share one pair_mask, else -1
-    };
-
-    SeamItem* items = static_cast<SeamItem*>(std::malloc(static_cast<size_t>(n) * sizeof(SeamItem)));
-    int32_t* kx = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int32_t)));
-    int32_t* ky = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int32_t)));
-    int32_t* kz = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n) * sizeof(int32_t)));
-    if (!items || !kx || !ky || !kz) {
-        std::free(items);
-        std::free(kx);
-        std::free(ky);
-        std::free(kz);
-        return -1;
-    }
-
-    for (int64_t i = 0; i < n; ++i) {
-        const uint64_t c = static_cast<uint64_t>(codes[i]);
-        const int32_t x = static_cast<int32_t>((c >> 32) & 0xFFFFULL) - 32768;
-        const int32_t y = static_cast<int32_t>((c >> 16) & 0xFFFFULL) - 32768;
-        const int32_t z = static_cast<int32_t>(c & 0xFFFFULL) - 32768;
-        kx[i] = x;
-        ky[i] = y;
-        kz[i] = z;
-        items[i] = {
-            static_cast<int32_t>(std::floor(static_cast<double>(x) / near)),
-            static_cast<int32_t>(std::floor(static_cast<double>(y) / near)),
-            static_cast<int32_t>(std::floor(static_cast<double>(z) / near)),
-            static_cast<int32_t>(i),
-        };
-        out_root[i] = static_cast<int32_t>(i);
-    }
-
-    std::sort(items, items + n, [](const SeamItem& a, const SeamItem& b) {
-        if (a.cx != b.cx) return a.cx < b.cx;
-        if (a.cy != b.cy) return a.cy < b.cy;
-        if (a.cz != b.cz) return a.cz < b.cz;
-        return a.idx < b.idx;
-    });
-
-    PodBuf<SeamCell> cells;
-    for (int64_t i = 0; i < n;) {
-        const int32_t cx = items[i].cx, cy = items[i].cy, cz = items[i].cz;
-        int64_t j = i + 1;
-        int64_t umask = pair_masks[items[i].idx];
-        while (j < n && items[j].cx == cx && items[j].cy == cy && items[j].cz == cz) {
-            if (umask >= 0 && pair_masks[items[j].idx] != umask) umask = -1;
-            ++j;
-        }
-        if (!cells.push({cx, cy, cz, static_cast<int32_t>(i), static_cast<int32_t>(j), umask})) {
-            cells.destroy();
-            std::free(items);
-            std::free(kx);
-            std::free(ky);
-            std::free(kz);
-            return -1;
-        }
-        i = j;
-    }
-
-    size_t cap = 16;
-    while (cap < static_cast<size_t>(cells.len) * 2) cap <<= 1;
-    const size_t mask = cap - 1;
-    int32_t* htab = static_cast<int32_t*>(std::malloc(cap * sizeof(int32_t)));
-    if (!htab) {
-        cells.destroy();
-        std::free(items);
-        std::free(kx);
-        std::free(ky);
-        std::free(kz);
-        return -1;
-    }
-    for (size_t i = 0; i < cap; ++i) htab[i] = -1;
-    for (int64_t c = 0; c < cells.len; ++c) {
-        size_t slot = static_cast<size_t>(pin_hash3(cells.data[c].cx, cells.data[c].cy, cells.data[c].cz)) & mask;
-        while (htab[slot] != -1) slot = (slot + 1) & mask;
-        htab[slot] = static_cast<int32_t>(c);
-    }
-
-    auto lookup = [&](int32_t cx, int32_t cy, int32_t cz) -> int32_t {
-        size_t slot = static_cast<size_t>(pin_hash3(cx, cy, cz)) & mask;
-        while (htab[slot] != -1) {
-            const int32_t c = htab[slot];
-            if (cells.data[c].cx == cx && cells.data[c].cy == cy && cells.data[c].cz == cz) return c;
-            slot = (slot + 1) & mask;
-        }
-        return -1;
-    };
-
-    auto find_root = [out_root](int32_t x) -> int32_t {
-        while (out_root[x] != x) {
-            out_root[x] = out_root[out_root[x]];
-            x = out_root[x];
-        }
-        return x;
-    };
-
-    auto union_pair = [&](int32_t ia, int32_t ib) {
-        if (pair_masks[ia] == pair_masks[ib]) return;
-        const double ex = static_cast<double>(kx[ia] - kx[ib]);
-        const double ey = static_cast<double>(ky[ia] - ky[ib]);
-        const double ez = static_cast<double>(kz[ia] - kz[ib]);
-        if ((ex * ex + ey * ey) + ez * ez > near2) return;
-        const int32_t ra = find_root(ia);
-        const int32_t rb = find_root(ib);
-        if (ra != rb) {
-            if (codes[ra] < codes[rb]) out_root[rb] = ra;
-            else out_root[ra] = rb;
-        }
-    };
-
-    static constexpr int FWD13[13][3] = {
-        {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
-        {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
-        {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
-        {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
-    };
-
-    for (int64_t ci = 0; ci < cells.len; ++ci) {
-        const SeamCell& ca = cells.data[ci];
-        if (ca.uniform_mask < 0) {
-            for (int32_t a = ca.start; a < ca.end; ++a) {
-                const int32_t ia = items[a].idx;
-                for (int32_t b = a + 1; b < ca.end; ++b) {
-                    union_pair(ia, items[b].idx);
-                }
-            }
-        }
-        for (int f = 0; f < 13; ++f) {
-            const int32_t nb = lookup(ca.cx + FWD13[f][0], ca.cy + FWD13[f][1], ca.cz + FWD13[f][2]);
-            if (nb < 0) continue;
-            const SeamCell& cb = cells.data[nb];
-            if (ca.uniform_mask >= 0 && cb.uniform_mask == ca.uniform_mask) continue;
-            for (int32_t a = ca.start; a < ca.end; ++a) {
-                const int32_t ia = items[a].idx;
-                for (int32_t b = cb.start; b < cb.end; ++b) {
-                    union_pair(ia, items[b].idx);
-                }
-            }
-        }
-    }
-
-    for (int64_t i = 0; i < n; ++i) {
-        out_root[i] = find_root(static_cast<int32_t>(i));
-    }
-
-    std::free(htab);
-    cells.destroy();
-    std::free(items);
-    std::free(kx);
-    std::free(ky);
-    std::free(kz);
-    return 0;
-}
-
-// Exact C++ replacement for convert/damage/plan.py:DamagePlan._expose.
-// Scans v_arr for EXPOSED_SENTINEL u32s at offset +8, writes projected UV0 (<2e at +8) and sky (<h at +6) in place.
-// tag_kind: 0=bay, 1=boot, 2=rear, 3=front, 4=inner.
-// box arrays have 6 slots: 0=bay, 1=boot, 2=rear, 3=front, 4=hood, 5=trunk.
-// inner_box_choice: 4=hood, 5=trunk, -1=pick nearer z between valid hood(4)/trunk(5).
-DSFF_API int32_t dsff_damage_expose(
-    uint8_t* buf,
-    int64_t buf_len,
-    int32_t stride,
-    int32_t o5,
-    const int64_t* v_arr,
-    int64_t nv,
-    const uint32_t* sentinel_u32,
-    const double* tag_rect,
-    const int32_t* tag_au,
-    const int32_t* tag_av,
-    const int32_t* tag_kind,
-    int32_t n_tags,
-    const double* zone_sky,
-    double inner_sky,
-    const uint8_t* box_valid,
-    const double* box_lo,
-    const double* box_hi,
-    int32_t inner_box_choice,
-    double position_units,
-    int64_t* kind_counts_out
-) {
-    if (nv < 0 || stride < 12 || o5 < 0 || o5 + 2 > stride || n_tags <= 0 || n_tags > 64) return -2;
-    if (!kind_counts_out) return -2;
-    for (int k = 0; k < 5; ++k) kind_counts_out[k] = 0;
-    if (nv == 0) return 0;
-    if (!buf || !v_arr || !sentinel_u32 || !tag_rect || !tag_au || !tag_av || !tag_kind ||
-        !zone_sky || !box_valid || !box_lo || !box_hi) {
-        return -2;
-    }
-
-    uint32_t min_u32 = sentinel_u32[0], max_u32 = sentinel_u32[0];
-    for (int32_t i = 1; i < n_tags; ++i) {
-        if (sentinel_u32[i] < min_u32) min_u32 = sentinel_u32[i];
-        if (sentinel_u32[i] > max_u32) max_u32 = sentinel_u32[i];
-    }
-    const DmgNormalTables& tbl = dmg_normal_tables();
-    const double* sn_cos = tbl.sn_cos;
-
-    for (int64_t i = 0; i < nv; ++i) {
-        const int64_t at = v_arr[i] * static_cast<int64_t>(stride);
-        if (at < 0 || at + stride > buf_len) return -2;
-        uint32_t code;
-        std::memcpy(&code, buf + at + 8, 4);
-        if (code < min_u32 || code > max_u32) continue;
-        int32_t ti = -1;
-        for (int32_t j = 0; j < n_tags; ++j) {
-            if (sentinel_u32[j] == code) {
-                ti = j;
-                break;
-            }
-        }
-        if (ti < 0) continue;
-
-        int16_t raw_p[3];
-        std::memcpy(raw_p, buf + at, 6);
-        const double p[3] = {
-            static_cast<double>(raw_p[0]) / position_units,
-            static_cast<double>(raw_p[1]) / position_units,
-            static_cast<double>(raw_p[2]) / position_units,
-        };
-        const int32_t kind = tag_kind[ti];
-        int32_t b_idx = -1;
-        if (kind == 4) {
-            if (inner_box_choice == 4 || inner_box_choice == 5) {
-                if (box_valid[inner_box_choice]) b_idx = inner_box_choice;
-            } else {
-                const bool has_h = box_valid[4] != 0;
-                const bool has_t = box_valid[5] != 0;
-                if (has_h && has_t) {
-                    const double ch = 0.5 * (box_lo[4 * 3 + 2] + box_hi[4 * 3 + 2]);
-                    const double ct = 0.5 * (box_lo[5 * 3 + 2] + box_hi[5 * 3 + 2]);
-                    b_idx = (std::fabs(ch - p[2]) <= std::fabs(ct - p[2])) ? 4 : 5;
-                } else if (has_h) {
-                    b_idx = 4;
-                } else if (has_t) {
-                    b_idx = 5;
-                }
-            }
-        } else if (kind >= 0 && kind < 4 && box_valid[kind]) {
-            b_idx = kind;
-        }
-
-        const double* rect = tag_rect + ti * 4;
-        double u_val, v_val;
-        if (b_idx < 0) {
-            u_val = (rect[0] + rect[1]) / 2.0;
-            v_val = (rect[2] + rect[3]) / 2.0;
-        } else {
-            const int32_t au = tag_au[ti];
-            const int32_t av = tag_av[ti];
-            const double* blo = box_lo + b_idx * 3;
-            const double* bhi = box_hi + b_idx * 3;
-            const double su = bhi[au] - blo[au];
-            const double sv = bhi[av] - blo[av];
-            double tu = (su > 1e-3) ? ((p[au] - blo[au]) / su) : 0.5;
-            double tv = (sv > 1e-3) ? ((p[av] - blo[av]) / sv) : 0.5;
-            if (tu < 0.0) tu = 0.0; else if (tu > 1.0) tu = 1.0;
-            if (tv < 0.0) tv = 0.0; else if (tv > 1.0) tv = 1.0;
-            u_val = rect[0] + tu * (rect[1] - rect[0]);
-            v_val = (av == 1) ? (rect[3] - tv * (rect[3] - rect[2])) : (rect[2] + tv * (rect[3] - rect[2]));
-        }
-        dmg_write_le16(buf + at + 8, dmg_f64_to_f16_bits(u_val));
-        dmg_write_le16(buf + at + 10, dmg_f64_to_f16_bits(v_val));
-
-        double sky;
-        if (kind == 4) {
-            sky = inner_sky;
-        } else {
-            const double ny = sn_cos[buf[at + o5]];
-            const double lo_s = zone_sky[kind * 3 + 0];
-            const double mid_s = zone_sky[kind * 3 + 1];
-            const double hi_s = zone_sky[kind * 3 + 2];
-            sky = (ny >= 0.0) ? (mid_s + (hi_s - mid_s) * ny) : (mid_s + (mid_s - lo_s) * ny);
-        }
-        const int16_t sky_i16 = static_cast<int16_t>(std::nearbyint(sky * position_units));
-        dmg_write_le16(buf + at + 6, static_cast<uint16_t>(sky_i16));
-        if (kind >= 0 && kind < 5) kind_counts_out[kind]++;
-    }
-    return 0;
-}
-
-// Exact C++ replacement for convert/damage/parts.py:part_components_arrays.
-// Assigns connected component IDs (0, 1, 2, ...) in exact first-appearance order.
-DSFF_API int32_t dsff_part_components(
-    const int32_t* tri_vids,
-    int64_t n_tris,
-    int64_t n_verts,
-    int32_t* out_comp
-) {
-    if (n_tris < 0 || n_verts < 0 || n_tris > INT32_MAX || n_verts > INT32_MAX) return -2;
-    if (n_tris == 0) return 0;
-    if (!tri_vids || !out_comp) return -2;
-
-    int32_t* parent = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
-    int32_t* first = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_verts > 0 ? n_verts : 1) * sizeof(int32_t)));
-    int32_t* root_to_cid = static_cast<int32_t*>(std::malloc(static_cast<size_t>(n_tris) * sizeof(int32_t)));
-    if (!parent || !first || !root_to_cid) {
-        std::free(parent);
-        std::free(first);
-        std::free(root_to_cid);
-        return -1;
-    }
-    for (int64_t t = 0; t < n_tris; ++t) {
-        parent[t] = static_cast<int32_t>(t);
-        root_to_cid[t] = -1;
-    }
-    for (int64_t v = 0; v < n_verts; ++v) first[v] = -1;
-
-    for (int64_t t = 0; t < n_tris; ++t) {
-        const int32_t ti = static_cast<int32_t>(t);
-        for (int c = 0; c < 3; ++c) {
-            const int32_t k = tri_vids[t * 3 + c];
-            if (k < 0 || k >= n_verts) {
-                std::free(parent);
-                std::free(first);
-                std::free(root_to_cid);
-                return -2;
-            }
-            const int32_t m = first[k];
-            if (m < 0) {
-                first[k] = ti;
-            } else if (m != ti) {
-                int32_t a = ti;
-                while (parent[a] != a) {
-                    parent[a] = parent[parent[a]];
-                    a = parent[a];
-                }
-                int32_t b = m;
-                while (parent[b] != b) {
-                    parent[b] = parent[parent[b]];
-                    b = parent[b];
-                }
-                if (a != b) parent[a] = b;
-            }
-        }
-    }
-
-    int32_t next_cid = 0;
-    for (int64_t t = 0; t < n_tris; ++t) {
-        int32_t r = static_cast<int32_t>(t);
-        while (parent[r] != r) {
-            parent[r] = parent[parent[r]];
-            r = parent[r];
-        }
-        int32_t cid = root_to_cid[r];
-        if (cid < 0) {
-            cid = next_cid++;
-            root_to_cid[r] = cid;
-        }
-        out_comp[t] = cid;
-    }
-
-    std::free(parent);
-    std::free(first);
-    std::free(root_to_cid);
-    return next_cid;
 }

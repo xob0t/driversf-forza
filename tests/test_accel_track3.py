@@ -188,7 +188,7 @@ class TestDashTrack3(unittest.TestCase):
                     ref = dd._blur(a, w, sigma)
                 got = dd._blur(a, w, sigma)
                 np.testing.assert_array_equal(got, ref)
-                # Sparse ROI mask exercises the dash_blur_roi tight-window path.
+                # Sparse ROI mask exercises the tight-window blur path.
                 w_roi = np.zeros_like(w)
                 w_roi[10:25, 14:33] = w[10:25, 14:33]
                 with _no_accel():
@@ -202,156 +202,8 @@ class TestDashTrack3(unittest.TestCase):
                 got_z = dd._blur(a, w_empty, sigma)
                 np.testing.assert_array_equal(got_z, ref_z)
 
-    def test_dash_cc_segment_hull_parity(self):
-        from dsfforza.convert import digital_dash as dd
-
-        rng = np.random.default_rng(9001)
-        h, w = 48, 64
-        mask = np.zeros((h, w), dtype=bool)
-        mask[3:12, 5:20] = True
-        mask[6:9, 9:14] = False  # hole
-        mask[20:35, 30:55] = rng.random((15, 25)) > 0.35
-        mask[40:44, 2:6] = True
-        mask[42, 3] = True
-        # Checkerboard patch to stress union-find merging.
-        for y in range(2, 16):
-            for x in range(36, 58):
-                if (x + y) % 2 == 0 or (y == 8):
-                    mask[y, x] = True
-
-        with _no_accel():
-            ref_lab, ref_n = dd._labels(mask)
-            ref_comps = dd._components(mask)
-            ref_h_c = dd._hull(mask, 10, 20, corners=True)
-            ref_h_p = dd._hull(mask, 10, 20, corners=False)
-        got_lab, got_n = dd._labels(mask)
-        got_comps = dd._components(mask)
-        got_h_c = dd._hull(mask, 10, 20, corners=True)
-        got_h_p = dd._hull(mask, 10, 20, corners=False)
-        self.assertEqual(got_n, ref_n)
-        np.testing.assert_array_equal(got_lab, ref_lab)
-        self.assertEqual(got_comps, ref_comps)
-        self.assertEqual(got_h_c, ref_h_c)
-        self.assertEqual(got_h_p, ref_h_p)
-
-        # Segment labels with thin 1-px bridges connecting two bars.
-        seg_mask = np.zeros((h, w), dtype=bool)
-        seg_mask[4:14, 6:18] = True
-        seg_mask[4:14, 20:32] = True
-        seg_mask[8, 18:20] = True  # 1-px tall bridge -> eroded away by opening
-        seg_mask[22:36, 10:24] = True
-        seg_mask[24:38, 25:40] = True
-        seg_mask[30, 24] = True  # 1-px bridge
-        with _no_accel():
-            ref_sl, ref_sb = dd._segment_labels(seg_mask)
-        got_sl, got_sb = dd._segment_labels(seg_mask)
-        self.assertEqual(got_sb, ref_sb)
-        np.testing.assert_array_equal(got_sl, ref_sl)
-
-    def test_dash_triangles_and_quad_direct_parity(self):
-        from dsfforza.convert import dash_scene as ds
-
-        rng = np.random.default_rng(7070)
-        # Curved + straight triangles blended onto both empty and non-empty canvases.
-        tris_px = np.array(
-            [
-                [[20.0, 20.0], [120.0, 25.0], [110.0, 95.0]],
-                [[20.0, 20.0], [110.0, 95.0], [30.0, 90.0]],
-                [[130.0, 40.0], [210.0, 45.0], [170.0, 110.0]],
-            ],
-            dtype=np.float64,
-        )
-        uv = np.array(
-            [
-                [[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]],
-                [[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]],
-                [[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]],
-            ],
-            dtype=np.float64,
-        )
-        rgb1 = np.array([0.9, 0.4, 0.2], dtype=np.float32)
-        rgb2 = np.array([0.2, 0.7, 0.95], dtype=np.float32)
-        curved1 = np.array([1, -1, 0], dtype=np.int8)
-        curved2 = np.array([0, 0, 0], dtype=np.int8)
-        for init_empty in (True, False):
-            cv_acc = ds.Canvas(256, ss=1)
-            cv_ref = ds.Canvas(256, ss=1)
-            if not init_empty:
-                bg_rgb = rng.random(cv_acc.rgb.shape, dtype=np.float32) * 0.5
-                bg_a = rng.random(cv_acc.alpha.shape, dtype=np.float32) * 0.5
-                cv_acc.rgb[:] = bg_rgb
-                cv_acc.alpha[:] = bg_a
-                cv_acc.rows = [0, cv_acc.H]
-                cv_ref.rgb[:] = bg_rgb
-                cv_ref.alpha[:] = bg_a
-                cv_ref.rows = [0, cv_ref.H]
-            cv_acc.triangles(tris_px, uv, rgb1, 0.6, curved=curved1)
-            cv_acc.triangles(tris_px, uv, rgb2, 0.85, curved=curved2)
-            with _no_accel():
-                cv_ref.triangles(tris_px, uv, rgb1, 0.6, curved=curved1)
-                cv_ref.triangles(tris_px, uv, rgb2, 0.85, curved=curved2)
-            np.testing.assert_array_equal(cv_acc.rgb, cv_ref.rgb)
-            np.testing.assert_array_equal(cv_acc.alpha, cv_ref.alpha)
-
-    def test_dash_quad_direct_write_ss2_and_wheel_paint_parity(self):
-        from dsfforza.convert import dash_scene as ds
-
+    def test_wheel_paint_scale_apply_parity(self):
         rng = np.random.default_rng(7071)
-        # Direct quad blend (textured + untextured, rotated + axis-aligned, xform, square_alpha, non-empty).
-        tex = rng.random((24, 24, 4), dtype=np.float32)
-        tex[:6, :, 3] = 0.0  # nonzero RGB under transparent border
-        tex[:, -5:, 3] = 0.0
-        ang = 0.61
-        rot_m = np.array([[math.cos(ang), math.sin(ang)], [-math.sin(ang), math.cos(ang)]], dtype=np.float64) * 2.1
-        for mat in (np.array([[1.8, 0.0], [0.0, 1.4]]), rot_m):
-            for img in (tex, None):
-                for xform in (None, (0.1, -0.05, 0.8, 0.9)):
-                    for sq in (False, True):
-                        cv_acc = ds.Canvas(240, ss=1)
-                        cv_ref = ds.Canvas(240, ss=1)
-                        cv_acc.square_mesh_alpha = sq
-                        cv_ref.square_mesh_alpha = sq
-                        bg_rgb = rng.random(cv_acc.rgb.shape, dtype=np.float32) * 0.3
-                        bg_a = rng.random(cv_acc.alpha.shape, dtype=np.float32) * 0.3
-                        cv_acc.rgb[:] = bg_rgb
-                        cv_acc.alpha[:] = bg_a
-                        cv_acc.rows = [0, cv_acc.H]
-                        cv_ref.rgb[:] = bg_rgb
-                        cv_ref.alpha[:] = bg_a
-                        cv_ref.rows = [0, cv_ref.H]
-                        mq = np.eye(4, dtype=np.float64)
-                        mq[:2, :2] = mat
-                        mq[3, :2] = [10.0, -7.0]
-                        tex_arg = ("xform", img, xform) if (img is not None and xform is not None) else img
-                        cv_acc.quad(mq, [0.7, 0.5, 0.85, 0.9], 0.8, tex_arg)
-                        with _no_accel():
-                            cv_ref.quad(mq, [0.7, 0.5, 0.85, 0.9], 0.8, tex_arg)
-                        np.testing.assert_array_equal(cv_acc.rgb, cv_ref.rgb)
-                        np.testing.assert_array_equal(cv_acc.alpha, cv_ref.alpha)
-
-        # Fused ss=2 _write_image (with/without alpha, with/without srgb) bit-exact parity.
-        for alpha in (False, True):
-            for srgb in (False, True):
-                cv_acc = ds.Canvas(128, ss=2, track_alpha=alpha)
-                cv_ref = ds.Canvas(128, ss=2, track_alpha=alpha)
-                rgb_in = rng.random(cv_acc.rgb.shape, dtype=np.float32)
-                rgb_in[:20, :60, :] = 0.0
-                cv_acc.rgb[:] = rgb_in
-                cv_ref.rgb[:] = rgb_in
-                cv_acc.rows = [0, cv_acc.H]
-                cv_ref.rows = [0, cv_ref.H]
-                if alpha:
-                    a_in = rng.random(cv_acc.alpha.shape, dtype=np.float32)
-                    a_in[:20, :60] = 0.0
-                    cv_acc.alpha[:] = a_in
-                    cv_ref.alpha[:] = a_in
-                out_acc = np.zeros((cv_acc.H // 2, cv_acc.W // 2, 4 if alpha else 3), np.uint8)
-                out_ref = np.zeros_like(out_acc)
-                cv_acc._write_image(out_acc, alpha=alpha, srgb=srgb)
-                with _no_accel():
-                    cv_ref._write_image(out_ref, alpha=alpha, srgb=srgb)
-                np.testing.assert_array_equal(out_acc, out_ref)
-
         # wheel_paint_scale_apply bit-exact parity.
         px_ref = rng.integers(0, 256, size=(37, 53, 4), dtype=np.uint8)
         px_acc = px_ref.copy()
@@ -364,24 +216,6 @@ class TestDashTrack3(unittest.TestCase):
         lbl_filled = np.where(lbl < 0, base, lbl)
         px_ref[:, :, :3] = luts[lbl_filled[:, :, None], px_ref[:, :, :3]]
         np.testing.assert_array_equal(px_acc, px_ref)
-
-    def test_dash_static_detail_parity(self):
-        from dsfforza.convert import digital_dash as dd
-
-        rng = np.random.default_rng(2718)
-        h, w = 96, 123
-        base = rng.random((h, w, 3), dtype=np.float32)
-        ev_step = np.full((2, h, w), -1, dtype=np.int32)
-        ev_step[0, 20:65, 30:95] = rng.integers(-1, 20, size=(45, 65), dtype=np.int32)
-        # Carve bright static numerals inside the lit area.
-        ev_step[0, 35:45, 50:60] = -1
-        base[35:45, 50:60] = 0.95
-        shown = rng.random((h, w)) > 0.15
-        for c in (1, 3, 5):
-            with _no_accel():
-                ref = dd.static_detail(base, ev_step, shown, c)
-            got = dd.static_detail(base, ev_step, shown, c)
-            np.testing.assert_array_equal(got, ref)
 
     def test_dash_blend_and_quad_and_edram_parity(self):
         from dsfforza.convert import dash_scene as ds
@@ -433,66 +267,6 @@ class TestDashTrack3(unittest.TestCase):
             ref_u8 = ds.edram_to_srgb_u8(arr)
         got_u8 = ds.edram_to_srgb_u8(arr)
         np.testing.assert_array_equal(got_u8, ref_u8)
-
-        # dash_luminance_stats exact parity with np.repeat + np.percentile.
-        base_u8 = rng.integers(0, 256, size=(64, 90, 3), dtype=np.uint8)
-        shown = rng.random((32, 45)) > 0.25
-        got_lum = _accel.dash_luminance_stats(base_u8, shown, 2)
-        self.assertIsNotNone(got_lum)
-        big = np.repeat(np.repeat(shown, 2, 0), 2, 1)[: base_u8.shape[0], : base_u8.shape[1]]
-        lum_ref = (
-            base_u8[: big.shape[0], : big.shape[1], :3][big].astype(np.float32)
-            * np.float32(1.0 / 255.0)
-            @ np.array([0.299, 0.587, 0.114], np.float32)
-            * 255
-        )
-        self.assertAlmostEqual(got_lum[0], float(lum_ref.mean()), places=4)
-        self.assertAlmostEqual(got_lum[1], float(np.percentile(lum_ref, 95)), places=5)
-
-    def test_dash_partition_component_parity(self):
-        from dsfforza.convert import digital_dash as dd
-
-        # Two components: a planar backplate with a near front strip + a non-planar curved patch.
-        def _make_patch(*, planar: bool):
-            pts = [
-                [(0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.2, 0.1, 0.0)],
-                [(0.0, 0.0, 0.0), (0.2, 0.1, 0.0), (0.0, 0.1, 0.0 if planar else 0.005)],
-            ]
-            uv0 = [
-                [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
-                [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
-            ]
-            return dd.DisplayPatch("interior", 0, (0.0, 0.5, 0.0, 0.5), pts, uv0, (0.0, 0.0, 1.0))
-
-        digs = [
-            (80.0, 160.0, 60.0, 120.0, (0.7, 0.1, 0.8, 0.2), dd.SPEED_DIGITS[0]),
-            (200.0, 260.0, 80.0, 140.0, (0.8, 0.1, 0.9, 0.2), dd.GEAR),
-        ]
-        segs = [
-            ([[(300.0, 50.0), (360.0, 60.0), (350.0, 110.0), (290.0, 100.0)]], 0.95, 0.4),
-        ]
-        rows = {
-            (150.0, 170.0): [(40.0, 120.0, 0.92, 0.3), (180.0, 280.0, 0.94, 0.35)],
-            (170.0, 190.0): [(100.0, 220.0, 0.92, 0.4)],
-        }
-
-        def art_uv(x, y):
-            return (x / 1280.0, y / 720.0)
-
-        for planar in (True, False):
-            patch = _make_patch(planar=planar)
-            plan_ref = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
-            plan_acc = dd.DigitalPlan(512, 512, bytearray(512 * 512 * 4))
-            with _no_accel():
-                dd._emit_partitioned_quads(plan_ref, [patch], digs, segs, rows, 4, art_uv)
-            dd._emit_partitioned_quads(plan_acc, [patch], digs, segs, rows, 4, art_uv)
-            self.assertEqual(len(plan_acc.quads), len(plan_ref.quads))
-            for qa, qr in zip(plan_acc.quads, plan_ref.quads, strict=True):
-                self.assertEqual(qa.slot, qr.slot)
-                self.assertEqual(qa.triangles(), qr.triangles())
-                np.testing.assert_allclose(qa.rt, qr.rt, atol=1e-12, rtol=0.0)
-                np.testing.assert_allclose(qa.corners, qr.corners, atol=1e-12, rtol=0.0)
-                np.testing.assert_allclose(qa.uvs, qr.uvs, atol=1e-12, rtol=0.0)
 
 
 class TestSoundAndCockpitTrack3(unittest.TestCase):

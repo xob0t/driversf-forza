@@ -616,30 +616,9 @@ def _blur(
     bot_pad = r - (iy1 - oy1)
     left_pad = r - (ox0 - ix0)
     right_pad = r - (ix1 - ox1)
-    from dsfforza import _accel
-
-    res = _accel.dash_blur_roi(
-        a,
-        weight,
-        k,
-        iy0,
-        iy1,
-        ix0,
-        ix1,
-        oy0,
-        oy1,
-        ox0,
-        ox1,
-        top_pad,
-        bot_pad,
-        left_pad,
-        right_pad,
-        mul_w_out=mul_w_out,
-    )
-    if res is None:
-        res = _blur_fallback(a, weight, k, iy0, iy1, ix0, ix1, oh, ow, top_pad, bot_pad, left_pad, right_pad, c)
-        if mul_w_out:
-            np.multiply(res, weight[oy0:oy1, ox0:ox1, None], out=res)
+    res = _blur_fallback(a, weight, k, iy0, iy1, ix0, ix1, oh, ow, top_pad, bot_pad, left_pad, right_pad, c)
+    if mul_w_out:
+        np.multiply(res, weight[oy0:oy1, ox0:ox1, None], out=res)
     if crop_out or (oy0 == 0 and oy1 == h and ox0 == 0 and ox1 == w):
         return res
     out = np.zeros((h, w, c), np.float32)
@@ -652,19 +631,10 @@ def static_detail(base, ev_step, shown, c: int):
     Viper 2013's numerals and ticks over its lit fan): a cell over them would draw them
     as its mean colour. Their rest luminance differs by STATIC_DETAIL or more from the
     mean rest luminance of the lit pixels near them (5 cells round)."""
-    sigma = 2.5 * c
-    if sigma > 0:
-        from dsfforza import _accel
-
-        r = int(math.ceil(3 * sigma))
-        k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
-        fast = _accel.dash_static_detail(base, ev_step[0], shown, k, STATIC_DETAIL)
-        if fast is not None:
-            return fast
     lum = base[..., :3] @ np.array([0.299, 0.587, 0.114], np.float32)
     lit = (ev_step[0] >= 0).astype(np.float32)
-    near = _blur((lum * lit)[..., None], lit, sigma)[..., 0]  # one channel: _blur's are independent
-    seen = _blur(lit[..., None], np.ones_like(lit), sigma)[..., 0] > 0.01
+    near = _blur((lum * lit)[..., None], lit, 2.5 * c)[..., 0]  # one channel: _blur's are independent
+    seen = _blur(lit[..., None], np.ones_like(lit), 2.5 * c)[..., 0] > 0.01
     return shown & (ev_step[0] < 0) & seen & (np.abs(lum - near) >= STATIC_DETAIL)
 
 
@@ -864,11 +834,6 @@ def _mask_runs_cropped(mask):
 def _labels(mask):
     """The 8-connected groups of a boolean mask: (label image, -1 off the mask; their
     bounding boxes (x0, x1, y0, y1) by label)."""
-    from dsfforza import _accel
-
-    fast = _accel.dash_cc_labels(mask, need_labels=True)
-    if fast is not None:
-        return fast
     h, w = mask.shape
     labels = np.full((h, w), -1, np.int32)
     got = _mask_runs_cropped(mask)
@@ -896,11 +861,6 @@ def _labels(mask):
 
 def _components(mask) -> list:
     """Bounding boxes (x0, x1, y0, y1) of the 8-connected groups of a boolean mask."""
-    from dsfforza import _accel
-
-    fast = _accel.dash_cc_labels(mask, need_labels=False)
-    if fast is not None:
-        return fast
     got = _mask_runs_cropped(mask)
     if got is None:
         return []
@@ -926,11 +886,6 @@ def _components(mask) -> list:
 def _hull(group, x0: int, y0: int, corners: bool = True) -> list:
     """Convex hull of the True pixels of `group` (a mask whose top left pixel is (x0, y0)):
     of their corners (a polygon covering them), or of their centres."""
-    from dsfforza import _accel
-
-    fast = _accel.dash_hull(group, x0, y0, corners=corners)
-    if fast is not None:
-        return fast
     col_any = group.any(axis=0)
     xs = np.flatnonzero(col_any)
     if not len(xs):
@@ -1023,11 +978,6 @@ def _segment_labels(mask):
     """The parts of a boolean mask joined only by bridges a pixel or two wide (the
     antialiased pixels under a segmented bar's separators): the mask opened (eroded by a
     pixel, labelled, grown back by two inside the mask). Pixels of no part are -1."""
-    from dsfforza import _accel
-
-    fast = _accel.dash_segment_labels(mask)
-    if fast is not None:
-        return fast
     m = np.pad(mask, 1)
     core = mask & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
     labels, _ = _labels(core)
@@ -2390,201 +2340,6 @@ def _bar_layer_overlaps(layers, segs, rows):
     )
 
 
-def _pack_front_tris(fronts: list[list]) -> tuple[np.ndarray, np.ndarray]:
-    if not fronts:
-        return np.empty((0, 7), dtype=np.float64), np.zeros(1, dtype=np.int32)
-    rows_t: list[tuple[float, float, float, float, float, float, float]] = []
-    offs = [0]
-    for grp in fronts:
-        for item in grp:
-            (ax, ay), (bx, by), (cx, cy), d = item[:4]
-            rows_t.append((ax, ay, bx, by, cx, cy, d))
-        offs.append(len(rows_t))
-    return (
-        np.asarray(rows_t, dtype=np.float64) if rows_t else np.empty((0, 7), dtype=np.float64),
-        np.asarray(offs, dtype=np.int32),
-    )
-
-
-def _pack_partition_overlays(digs: list, segs: list, rows: dict, layers: list):
-    dig_boxes = (
-        np.asarray([(d[0], d[1], d[2], d[3]) for d in digs], dtype=np.float64)
-        if digs
-        else np.empty((0, 4), dtype=np.float64)
-    )
-    rpm_uvs: list[tuple[float, float]] = []
-    seg_pts_list: list[tuple[float, float]] = []
-    seg_poly_offs = [0]
-    seg_uv_idx: list[int] = []
-    for scuts, u, v in segs:
-        uv_i = len(rpm_uvs)
-        rpm_uvs.append((u, v))
-        for sc in scuts:
-            seg_pts_list.extend(sc)
-            seg_poly_offs.append(len(seg_pts_list))
-            seg_uv_idx.append(uv_i)
-    seg_pts = np.asarray(seg_pts_list, dtype=np.float64) if seg_pts_list else np.empty((0, 2), dtype=np.float64)
-
-    row_ys_list: list[tuple[float, float]] = []
-    row_offs = [0]
-    run_xs_list: list[tuple[float, float]] = []
-    run_uv_idx: list[int] = []
-    for (ry0, ry1), rlist in rows.items():
-        row_ys_list.append((ry0, ry1))
-        for rx0, rx1, u, v in rlist:
-            uv_i = len(rpm_uvs)
-            rpm_uvs.append((u, v))
-            run_xs_list.append((rx0, rx1))
-            run_uv_idx.append(uv_i)
-        row_offs.append(len(run_xs_list))
-    row_ys = np.asarray(row_ys_list, dtype=np.float64) if row_ys_list else np.empty((0, 2), dtype=np.float64)
-    run_xs = np.asarray(run_xs_list, dtype=np.float64) if run_xs_list else np.empty((0, 2), dtype=np.float64)
-
-    dig_meta = []
-    for rx0, rx1, ry0, ry1, uvbox, slot in digs:
-        has_layer = (
-            slot[0] >= 0
-            and bool(layers)
-            and any(x0 < rx1 and x1 > rx0 and y0 < ry1 and y1 > ry0 for (x0, x1, y0, y1), _, _ in layers)
-        )
-        dig_meta.append((slot, ((rx0, rx1, ry0, ry1), uvbox), has_layer))
-
-    arrays = (
-        dig_boxes,
-        seg_pts,
-        np.asarray(seg_poly_offs, dtype=np.int32),
-        np.asarray(seg_uv_idx, dtype=np.int32),
-        row_ys,
-        np.asarray(row_offs, dtype=np.int32),
-        run_xs,
-        np.asarray(run_uv_idx, dtype=np.int32),
-    )
-    return arrays, rpm_uvs, dig_meta
-
-
-def _dig_piece_uvs(meta, poly, art_uv_slice, art_uv):
-    slot, uv_info, has_layer = meta
-    if slot[0] < 0:
-        if art_uv_slice is not None:
-            return [(u, v, x - RT_W / 2, y - RT_H / 2) for (u, v), (x, y) in zip(art_uv_slice, poly, strict=True)]
-        return [(*art_uv(x, y), x - RT_W / 2, y - RT_H / 2) for x, y in poly]
-    (rx0, rx1, ry0, ry1), (u0, v0, u1, v1) = uv_info
-    dx, dy = max(1e-9, rx1 - rx0), max(1e-9, ry1 - ry0)
-    if has_layer:
-        return [
-            (u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy, x - RT_W / 2, y - RT_H / 2)
-            for x, y in poly
-        ]
-    return [(u0 + (u1 - u0) * (x - rx0) / dx, v0 + (v1 - v0) * (y - ry0) / dy) for x, y in poly]
-
-
-def _append_partition_quads(plan: DigitalPlan, res, rpm_uvs, dig_meta, art_uv, fan_caches):
-    poly_offs, piece_kind, piece_idx, piece_flip, pts_2d, pts_3d = res
-    n_pieces = len(piece_kind)
-    if not n_pieces:
-        return
-    pts_2d_all = list(zip(pts_2d[:, 0].tolist(), pts_2d[:, 1].tolist(), strict=True))
-    pts_3d_all = list(zip(pts_3d[:, 0].tolist(), pts_3d[:, 1].tolist(), pts_3d[:, 2].tolist(), strict=True))
-    try:
-        au, av = art_uv(pts_2d[:, 0], pts_2d[:, 1])
-        art_uv_all = list(zip(au.tolist(), av.tolist(), strict=True)) if isinstance(au, np.ndarray) else None
-    except (TypeError, ValueError):
-        art_uv_all = None
-
-    fan_pos, fan_neg = fan_caches
-    offs_l = poly_offs.tolist()
-    kinds_l = piece_kind.tolist()
-    idxs_l = piece_idx.tolist()
-    flips_l = piece_flip.tolist()
-    q_append = plan.quads.append
-    for pi in range(n_pieces):
-        s, e = offs_l[pi], offs_l[pi + 1]
-        n_v = e - s
-        poly = pts_2d_all[s:e]
-        kind = kinds_l[pi]
-        if kind == 0:
-            slot = STATIC
-            uvs = art_uv_all[s:e] if art_uv_all is not None else [art_uv(x, y) for x, y in poly]
-        elif kind == 1:
-            slot = RPM
-            uvs = [rpm_uvs[idxs_l[pi]]] * n_v
-        else:
-            meta = dig_meta[idxs_l[pi]]
-            slot = meta[0]
-            uvs = _dig_piece_uvs(meta, poly, art_uv_all[s:e] if art_uv_all is not None else None, art_uv)
-        flip = flips_l[pi]
-        cache = fan_neg if flip else fan_pos
-        fan = cache.get(n_v)
-        if fan is None:
-            fan = [(0, m + 1, m) for m in range(1, n_v - 1)] if flip else [(0, m, m + 1) for m in range(1, n_v - 1)]
-            cache[n_v] = fan
-        q = Quad(pts_3d_all[s:e], uvs, slot, fan, single_sided=True)
-        q.rt = poly
-        q_append(q)
-
-
-def _emit_partitioned_quads_accel(
-    plan: DigitalPlan,
-    patches: list[DisplayPatch],
-    digs: list,
-    segs: list,
-    rows: dict,
-    cell_px: int,
-    art_uv,
-) -> bool:
-    from dsfforza import _accel
-
-    if _accel.load() is None:
-        return False
-
-    arrays, rpm_uvs, dig_meta = _pack_partition_overlays(digs, segs, rows, plan.layers)
-    fan_caches: tuple[dict[int, list[tuple[int, int, int]]], dict[int, list[tuple[int, int, int]]]] = ({}, {})
-
-    for patch in patches:
-        comps = _drop_redundant_sheets(patch, _patch_components(patch))
-        te_arr = np.asarray(patch.towards_eye, dtype=np.float64)
-        for ci, comp in enumerate(comps):
-            comp_tris = comp["tris"]
-            if not comp_tris:
-                continue
-            front_safe: list[list] = []
-            front_near: list[list] = []
-            for oj, other in enumerate(comps):
-                if oj <= ci:
-                    continue
-                dz = other["z_mean"] - comp["z_mean"]
-                if dz > SHEET_SEPARATION_MIN and bool(
-                    np.all(comp["bmax"] + 0.01 >= other["bmin"]) and np.all(other["bmax"] + 0.01 >= comp["bmin"])
-                ):
-                    (front_safe if dz > SHEET_SAFE_DEPTH else front_near).append(other["tris_2d"])
-            tri_rt = np.empty((len(comp_tris), 6), dtype=np.float64)
-            tri_p3 = np.empty((len(comp_tris), 9), dtype=np.float64)
-            for ti, k in enumerate(comp_tris):
-                (ax, ay), (bx, by), (cx, cy) = (patch.rt(uv) for uv in patch.uv0[k])
-                tri_rt[ti] = (ax, ay, bx, by, cx, cy)
-                p0, p1, p2 = patch.points[k]
-                tri_p3[ti] = (p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2])
-            fs_t, fs_o = _pack_front_tris(front_safe)
-            fn_t, fn_o = _pack_front_tris(front_near)
-            res = _accel.dash_partition_component(
-                tri_rt,
-                tri_p3,
-                comp["coef"],
-                te_arr,
-                fs_t,
-                fs_o,
-                fn_t,
-                fn_o,
-                *arrays,
-                cell_px,
-                is_planar=bool(comp["is_planar"]),
-            )
-            if res is None:
-                return False
-            _append_partition_quads(plan, res, rpm_uvs, dig_meta, art_uv, fan_caches)
-    return True
-
-
 def _emit_partitioned_quads(
     plan: DigitalPlan,
     patches: list[DisplayPatch],
@@ -2595,8 +2350,6 @@ def _emit_partitioned_quads(
     art_uv,
 ) -> None:
     """Emit coplanar, non-overlapping, single-sided quads for every DisplayPatch."""
-    if _emit_partitioned_quads_accel(plan, patches, digs, segs, rows, cell_px, art_uv):
-        return
     for patch in patches:
         comps = _drop_redundant_sheets(patch, _patch_components(patch))
         for ci, comp in enumerate(comps):
@@ -3148,21 +2901,15 @@ def build_plan(dash, patches: list, redline: float, *, hd_dash: bool = False) ->
                 plan.filter_cells[slot] = (cw, cx)
     # Diagnostic luminance stats (no artificial dimming: dxt5_dds sets dwCaps | DDS_CAPS_SRGB
     # so Driver.exe enables D3DSAMP_SRGBTEXTURE = 1, matching all 14 vanilla *_Digital_Dials).
-    from dsfforza import _accel
-
-    fast_lum = _accel.dash_luminance_stats(base_img, shown, SCALE) if shown.any() else None
-    if fast_lum is not None:
-        report["luminance"] = [round(fast_lum[0], 1), round(fast_lum[1], 1)]
-    else:
-        big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]
-        if big.any():
-            lum = (
-                base_img[: big.shape[0], : big.shape[1], :3][big].astype(np.float32)
-                * np.float32(1.0 / 255.0)
-                @ np.array([0.299, 0.587, 0.114], np.float32)
-                * 255
-            )
-            report["luminance"] = [round(float(lum.mean()), 1), round(float(np.percentile(lum, 95)), 1)]
+    big = np.repeat(np.repeat(shown, SCALE, 0), SCALE, 1)[: base_img.shape[0], : base_img.shape[1]]
+    if big.any():
+        lum = (
+            base_img[: big.shape[0], : big.shape[1], :3][big].astype(np.float32)
+            * np.float32(1.0 / 255.0)
+            @ np.array([0.299, 0.587, 0.114], np.float32)
+            * 255
+        )
+        report["luminance"] = [round(float(lum.mean()), 1), round(float(np.percentile(lum, 95)), 1)]
     plan.report = report
     plan.needles = found
     plan.patches = patches

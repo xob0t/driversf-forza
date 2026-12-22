@@ -1,6 +1,6 @@
 # Web builder: the converter in the player's browser (Pyodide)
 
-Updated: 2026-12-21
+Updated: 2026-12-22
 
 Can the converter run in a static web page, in Pyodide, on the player's own files (the
 Forza discs and the DSF game folder), so players don't have to install uv and Python
@@ -449,14 +449,15 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
     single-thread GUI rendering across 8 cars dropped **19.87 s -> 4.71 s (4.22x)**.
     (`emcc` / Pyodide are not installed locally on this machine; CI builds `dsff_accel.so`
     via `tools/accel/build-wasm.sh`.)
-- **ABI v17 WASM SIMD128 kernels & Web Builder pipeline optimizations (2026-12-22).**
-  - All 25 portable C++17 `.cpp` files (142 exported ABI v17 signatures, including new
-    SSE2/WASM-SIMD128 kernels for `body_sky` packet traversal, `wheels`, `trim_art`,
-    `visibility`, `damage`, `exposed`, `geom`, `carbin_oodle`, `materials`, `dds`, `dash`,
-    `sound`, `glass`, `car_render` bitset `dsff_fit_vanilla_silhouette`, and `gui`
-    `dsff_image_resize`) syntax-check cleanly with 0 warnings under
-    `g++ -std=c++17 -fsyntax-only -Wall -fno-exceptions -fno-rtti -msse2 -fno-fast-math -ffp-contract=off`,
-    with all 5 `*_avx2.cpp` TUs strictly guarded for MSVC x64.
+- **ABI v16 WASM SIMD128 kernels & Web Builder pipeline optimizations (2026-12-22).**
+  - All 22 C++17 `.cpp` files (20 portable SSE2/WASM-SIMD128 TUs plus 2 MSVC x64-guarded
+    `*_avx2.cpp` TUs; 119 exported ABI v16 `_SIGNATURES`, including new SSE2/WASM-SIMD128
+    kernels for `body_sky` packet traversal, Wave 1 `damage`/`exposed`, `geom`,
+    `carbin_oodle`, `materials`, `dds`, `sound`, `glass`, `car_render`
+    `dsff_car_render_to_rgba`/`dsff_fit_vanilla_silhouette`, and `gui` `dsff_image_resize`;
+    low-ROI kernels pruned per `research/batch.md`, "Accelerator ROI and complexity")
+    syntax-check cleanly with 0 warnings under
+    `g++ -std=c++17 -fsyntax-only -Wall -fno-exceptions -fno-rtti -msse2 -fno-fast-math -ffp-contract=off`.
   - `web/worker.js`, `web/app.js`, `web/runtime-check.js`, `web/worker_py.py`, and
     `tools/web-builder/bundle.py`:
     - Removed `cache/damage-host` from `PACKED_CACHE_DIRS` (individual lazy per-host OPFS
@@ -474,10 +475,12 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
       64 KiB head+tail spot-checks + Blob JS Worker offloading in `runtime-check.js`; fixed
       explicit `lua=`/`cache=` paths in `prewarm`/`prewarm_task`; used `compress_level=1`
       for UI-only `preview_png`.
-  - Interleaved A/B native CPython `web/worker_py.py` benchmarks (ABI v15 `3e97354f` vs ABI v17):
+  - Interleaved A/B native CPython `web/worker_py.py` benchmarks (ABI v15 `3e97354f` vs ABI v16,
+    2 rounds, isolated warm caches + fresh-subprocess cold `prewarm`, means with bests in parens):
     - Warm `build_car` 3-car sum (`VW_Beetle_04`, `VIP_Viper_13`, `POR_Panamera_10`):
-      **32.13 s -> 15.77 s CPU (2.04x)** / **40.01 s -> 16.46 s wall (2.43x)**
-      (`VIP_Viper_13` **2.24x CPU / 2.77x wall**, `VW_Beetle_04` **2.19x / 2.67x**).
-    - Warm `discover` (721 cars): **0.375 s -> 0.109 s CPU (3.43x)** / **0.497 s -> 0.122 s wall (4.09x)**.
-    - Cold `prewarm(include_backdrop=False)`: **10.55 s -> 3.14 s CPU (3.36x)** / **11.20 s -> 3.80 s wall (2.95x)** (`glass_donors` **12.09x**).
-    - `backdrop_chunk` (8 cars): **1.078 s -> 0.562 s CPU (1.92x)** / **1.095 s -> 0.576 s wall (1.90x)** (exact recalls).
+      **20.88 s (20.83) -> 15.67 s (15.52) CPU (1.33x)** / **21.38 s (21.28) -> 15.69 s (15.24) wall (1.36x)**
+      (`VIP_Viper_13` **1.40x CPU / 1.46x wall**, `POR_Panamera_10` **1.37x / 1.36x**, `VW_Beetle_04` **1.14x / 1.19x**).
+    - Warm `discover` (721 cars): **0.359 s (0.344) -> 0.156 s (0.109) CPU (2.30x)** / **0.524 s (0.509) -> 0.171 s (0.123) wall (3.06x)**.
+    - Cold `prewarm(include_backdrop=False)`: **9.49 s (9.20) -> 3.04 s (2.91) CPU (3.12x)** / **9.76 s (9.55) -> 3.24 s (3.20) wall (3.01x)**
+      (`glass_donors` `8.40 s -> 0.82 s`, **10.19x**).
+    - `backdrop_chunk` (8 cars): **0.938 s (0.938) -> 0.578 s (0.562) CPU (1.62x)** / **0.951 s (0.931) -> 0.588 s (0.584) wall (1.62x)** (exact recalls, max diff `0.0`).
