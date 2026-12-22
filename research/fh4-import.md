@@ -2,8 +2,9 @@
 
 The optional `dsff fh4` command reads local stock FH4 models. It uses the
 [pinned reader and transforms](fh4-native.md) of the RX-7 experiment.
-Install that reader in the worktree's linked _ref folder. Supply a full
-media tree with the game UI. The FH1/FM4 disc planner does not discover
+Use a prepared worktree with the original DSF 1.04 archive and the reader
+at commit d126767b in `_ref/ForzaTech-extraction-tools`. Supply the full
+Steam media tree including shared car libraries, UI and audio. The FH1/FM4 disc planner does not discover
 FH4 automatically. Use build for one standalone archive, fleet for several packages and
 stage for a combined install-only build.
 
@@ -23,28 +24,63 @@ for handling and sound. Dial endpoints require independent measurements.
 $cars = Join-Path $env:FH4_GAME_DIR 'media\cars'
 $db = 'out/db/fh4_gamedb.slt'
 uv run dsff fh4 list $cars
-uv run dsff fh4 build $cars --car MAZ_RX7_97 --db $db --speed-kmh 180 --tach-rpm 9000 --host 278 --out out/rx7-stock
-'[{"media":"MAZ_RX7_97","host":278,"ordinal":424,"speed_kmh":180,"tach_rpm":9000}]' | Set-Content out/selection.json -Encoding utf8
-uv run dsff fh4 stock $cars --db $db --manifest out/selection.json --out out/stock
-uv run dsff fh4 fleet $cars --db $db --manifest out/stock/specifications.json --out out/stock-build --jobs 2
+uv run dsff fh4 build $cars --car MAZ_RX7_97 --db $db --speed-kmh 180 --tach-rpm 9000 --out out/rx7-stock
+uv run dsff fh4 stock $cars --db $db --all --out out/stock
+uv run dsff fh4 fleet $cars --db $db --car MAZ_RX7_97 --car MER_24_RaceTruck_15 --out out/pair --jobs 2
+uv run dsff fh4 stage --base out/build --out out/mixed out/pair/packages
 ```
 
-The stock selection accepts a JSON array of media and host pairs or an
-existing fleet manifest. It checks an optional ordinal, retains host and
-optional speed_kmh and tach_rpm, and replaces the source fields. Check the
-selection yourself for traffic or placeholders. Duplicate archives, missing
-stock rows and unsupported tyre models stop the refresh before publication.
-To include the two player cars with separate front and rear models in
-the report while omitting them from the build list, pass
-`--skip-split-tyres` to `stock`. This requires a complete tireLF and
-tireLR pair. A missing or ambiguous member is still an error. The CLI
-lists every omission and the report records its reason.
+Use `stock --all` to inspect the player roster without converting it.
+Both `stock` and `fleet` accept `--all`, repeated `--car` or a JSON
+`--manifest`. Only `--all` filters non-player scenes. Automatic selection
+requires the full export. For a full build, use the inspected specifications
+with `fleet $cars --db $db --manifest out/stock/specifications.json` and
+a fresh `--out`. Successful fleets write packages and an installer manifest
+with the original archive digest. The package check must pass. Staging uses
+a separate folder and prefers FH4 on overlapping archive names. None of
+these steps writes to the installed game.
+
+A stock manifest can be a list of media names in objects, for example
+`[{"media":"MAZ_RX7_97","host":278,"ordinal":424,"speed_kmh":180,"tach_rpm":9000}]`.
+Refresh checks the optional ordinal and retains explicit hosts and dial
+endpoints. A fleet manifest requires complete specifications. Use `--host`
+with manual builds and supply host IDs when refreshing a metadata-only
+export. Both single and [paired tyre models](fh4-tyres.md) are supported.
+The optional `stock --skip-split-tyres` reproduces the earlier subset. A
+broken pair still fails.
 
 The local `stock.json` report includes the short name, reader warnings,
 Data_Car and matching source rows for tyre friction, body, engine or
 motor, torque curve and drivetrain. The report keeps multiple matches
 and omits binary fields. Build and fleet open the export directly.
 The JSON report is for inspection.
+
+### Automatic selection on Steam 1.478.564.0 (confirmed static)
+
+The survey in `out/fh4-stock/scan.json` compares all 783 stock CarScenes
+with Data_Car and TrafficCars. A visible stock Dash and Floor (draw group
+bit 0) occur together on all 759 player cars and on none of the 22 traffic
+cars, the null placeholder or the story flatbed. Data_Car.IsDrivable
+alone includes those 24 and drops BEN_8Litre_31. The importer checks
+scene name and ordinal before discarding anything. See the skip reasons
+in `all/stock.json`.
+
+Automatic host selection runs the existing host ranking with the FH4 row
+and matching spindle count. Both six-wheel scenes have LM and RM, which
+the six-wheel DSF hierarchy can place. Only that hierarchy's wheel-count
+exclusion is lifted. The 759 specifications in `all/specifications.json`
+use 95 hosts. In `handling.json` all 759 produced finite parameters,
+redline above idle, positive p160, one to six gears and garage bars in
+[0, 1]. This checks conversion inputs and outputs, not driving behaviour.
+
+The automatic `auto` fleet built MAZ_RX7_97, HEN_Velociraptor6x6_18,
+MER_G63AMG6x6_14, FOR_DuallyHotRod_49, MER_24_RaceTruck_15 and
+REL_SupervanIII_72. All six passed package checks with engine recordings.
+The two dual-rear trucks use PG_FOR_MustangBoss302_69.bank and
+PG_MER_4_E63AMG_15_Alt.bank respectively. Staging over the five disc
+controls in `out/fh4-systems/disc-final` kept six FH4 and four disc cars
+in `out/fh4-stock/mixed`. The RX-7 appeared once. All five freshly built
+disc controls matched `out/controls` in `out/rc/fh4-stock`.
 
 ### Handling, lenses and sound
 
@@ -66,7 +102,8 @@ sound previews under `sound/<media>/`. Fleet builds omit the WAV files.
 [Lamp lenses](fh4-lenses.md) use the local model and shader parameters,
 independently of the database. A passive lens can cover a working bulb
 without adding any new lamp function. Check `fh4.missing_lamp_functions`
-for missing head, tail, reverse or indicator roles.
+for missing head, tail, reverse or indicator roles. See the separate
+[emitter survey](fh4-emitters.md) for controller indices and active masks.
 
 ### Combined verification (Steam 1.478.564.0)
 

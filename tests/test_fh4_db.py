@@ -186,6 +186,88 @@ class Stock(unittest.TestCase):
             fh4.package(None, None, self.out, None, spec, None, bars)
             self.assertEqual(write.call_args.args[1]["garage"], {k.lower(): v for k, v in bars.items()})
 
+    def test_automatic_selection_excludes_scenes_without_a_player_cabin(self):
+        for media, ordinal in (("Traffic", 426), ("Shared", 427)):
+            with zipfile.ZipFile(self.cars / f"{media}.zip", "w"):
+                pass
+            self.sql(f"INSERT INTO Data_Car (Id, MediaName, Year) VALUES ({ordinal},'{media}',2004);")
+
+        def scene(_ns, _z, media):
+            return SimpleNamespace(ordinal={"Traffic": 426, "MAZ_RX7_97": 424}[media])
+
+        def stock(scene):
+            if scene.ordinal == 424:
+                return [SimpleNamespace(type=t, draw_groups=1) for t in ("Dash", "Floor")]
+            return [SimpleNamespace(type="Dash", draw_groups=1), SimpleNamespace(type="Floor", draw_groups=2)]
+
+        args = ["stock", str(self.cars), "--all", "--db", str(self.db), "--out", str(self.out)]
+        with (
+            patch.object(fh4, "scene_file", side_effect=scene),
+            patch.object(fh4.scene_data, "stock", side_effect=stock),
+            patch.object(fh4, "_host", return_value=278) as host,
+            patch.object(fh4.gentle, "set_idle"),
+        ):
+            fh4.main(args)
+        host.assert_called_once()
+        (spec,) = fh4.fleet_specs(json.loads((self.out / "specifications.json").read_text()))
+        self.assertEqual((spec.media, spec.host), ("MAZ_RX7_97", 278))
+        reports = json.loads((self.out / "stock.json").read_text())
+        self.assertEqual([r["media"] for r in reports if "skipped" in r], ["Traffic"])
+
+    def test_host_selection_uses_matching_spindles_and_keeps_other_exclusions(self):
+        def scene(positions):
+            models = [SimpleNamespace(bone_name="hub" + p) for p in positions.split()]
+            return SimpleNamespace(part_wheels=SimpleNamespace(models=models))
+
+        hosts = [
+            {"wheels": 4, "problems": []},
+            {"wheels": 6, "problems": ["6 wheels"]},
+            {"wheels": 6, "problems": ["6 wheels", "missing interior"]},
+        ]
+        with (
+            patch.object(fh4_db, "has_powertrain", return_value=True),
+            patch.object(fh4.host_select, "survey", return_value=hosts),
+            patch.object(fh4.host_select, "forza_info") as info,
+            patch.object(fh4.host_select, "rank", return_value=[SimpleNamespace(id=152, excluded=None)]) as rank,
+        ):
+            result = fh4._host(scene("LF RF LR RR LM RM"), "car", self.db, None)
+            self.assertEqual(result, 152)
+            info.assert_called_once_with("car", {"FH4": self.db}, "FH4")
+            self.assertEqual(rank.call_args.args[1], [{"wheels": 6, "problems": []}, hosts[2]])
+            self.assertEqual(hosts[1]["problems"], ["6 wheels"])
+            fh4._host(scene("LF RF LR RR"), "car", self.db, None)
+            self.assertEqual(rank.call_args.args[1], hosts[:1])
+            with self.assertRaisesRegex(ValueError, "unsupported spindles"):
+                fh4._host(scene("LF RF LR RR LM"), "car", self.db, None)
+        with self.assertRaisesRegex(ValueError, "full FH4 export"):
+            fh4._host(None, "car", self.db, None)
+        with self.assertRaisesRegex(ValueError, "--host"):
+            fh4._host(None, "car", None, None)
+
+    def test_fleet_installer_manifest_requires_a_complete_package_set(self):
+        import hashlib
+
+        from dsfforza.build import install_ops
+
+        spec = self.spec("--db", str(self.db))
+        archive = self.cars / "MAZ_RX7_97.zip"
+        (self.out / "packages").mkdir(parents=True)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest().upper()
+        with (
+            patch.object(fh4.game_paths, "vanilla", return_value=archive),
+            patch.object(install_ops, "VANILLA_ARCHIVE_SHA256", digest),
+        ):
+            with self.assertRaisesRegex(ValueError, "no car packages"):
+                fh4._install_manifest(self.out, [spec])
+            self.assertFalse((self.out / "dngvehicles.json").exists())
+            path = self.out / "packages/forza.fh4.MAZ_RX7_97.dsfcar"
+            path.touch()
+            fh4._install_manifest(self.out, [spec])
+            files, manifest = install_ops.check_build_packages(self.out)
+            self.assertEqual(files, [path.resolve()])
+            self.assertEqual(manifest["cars"], [{"game": "FH4", "media": "MAZ_RX7_97"}])
+            self.assertEqual(manifest["vanilla_sha256"], digest)
+
     def test_refresh(self):
         stale = self.row | {
             "make": "Old",
@@ -249,7 +331,7 @@ class Stock(unittest.TestCase):
             fh4.stock(self.cars, self.db, [self.row], self.out, skip_split_tyres=True)
         self.assertFalse(self.out.exists())
 
-    def test_split_tyres_are_reported_and_opt_in(self):
+    def test_split_tyres_are_supported_and_optional(self):
         self.sql("""
             INSERT INTO Data_Car SELECT 425,'SECOND',1997,195,50,16,345,45,17,26,NULL,
                 'Test', 'Second' FROM Data_Car;
@@ -266,9 +348,11 @@ class Stock(unittest.TestCase):
             "scene_file",
             side_effect=lambda _ns, _z, media: SimpleNamespace(ordinal=425 if media == "SECOND" else 424),
         ):
-            with self.assertRaisesRegex(ValueError, "SECOND.*split"):
-                fh4.stock(self.cars, self.db, selection, self.out)
-            self.assertFalse(self.out.exists())
+            full = self.out.with_name("full")
+            fh4.stock(self.cars, self.db, selection, full)
+            first, second = json.loads((full / "specifications.json").read_text())
+            self.assertEqual(first["media"], "MAZ_RX7_97")
+            self.assertEqual(second["tyre_model"], "Pair")
             fh4.stock(self.cars, self.db, selection, self.out, skip_split_tyres=True)
         specs = json.loads((self.out / "specifications.json").read_text())
         self.assertEqual([s["media"] for s in specs], ["MAZ_RX7_97"])

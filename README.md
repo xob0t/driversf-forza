@@ -4,6 +4,12 @@ Adds the cars from your own Forza Horizon and Forza Motorsport 4 discs (Xbox 360
 to Driver: San Francisco on PC. The cars are built on your PC from your discs; this
 project ships no game or Forza files.
 
+For **Forza Horizon 4 on Steam**, use the separate
+[FH4 command-line importer](research/fh4-import.md#commands). It builds
+packages from local PC game files and a readable FH4 SQLite export. You
+can choose individual cars, discover the player roster or combine it with
+a disc build. The web builder and disc installer below use Xbox 360 sources.
+
 ## What you need
 
 - Windows 10 or 11.
