@@ -1472,6 +1472,7 @@ def _pack_one_car(
     record_index: bool = False,
     compression: str = car_compression.DEFAULT,
     parallel_compression: bool = True,
+    compression_workers: int | None = None,
 ) -> tuple[Path, int, list[str], dict | None]:
     from dsfforza.build import car_package
 
@@ -1541,7 +1542,9 @@ def _pack_one_car(
         fp = package_fingerprint(c_digest)
     summary = inspect_car_sp(car_sp)
     if comp_mode != "off":
-        car_sp = car_compression.compress_car_sp(car_sp, comp_mode, parallel=parallel_compression)
+        car_sp = car_compression.compress_car_sp(
+            car_sp, comp_mode, parallel=parallel_compression, max_workers=compression_workers
+        )
         summary = compressed_summary_from_plain(summary, car_sp)
     bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
@@ -1832,6 +1835,7 @@ def pack(
                 record_index=record_index,
                 compression=compression,
                 parallel_compression=(not use_pkg_pool) and (jobs is None or jobs > 1),
+                compression_workers=jobs,
             )
 
         if use_pkg_pool:

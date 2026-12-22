@@ -355,6 +355,39 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
         self.assertEqual(par, seq_cap1)
         self.assertEqual(car_compression.decompress_car_sp(par), plain)
 
+        # Verify max_workers & jobpool.lease compliance: max_workers=2 with capacity=4 requests
+        # want=2 via jobpool.lease and spawns at most len(slots) workers (releasing all slots).
+        class _DummySlot:
+            def __init__(self) -> None:
+                self.released = False
+
+            def release(self) -> None:
+                self.released = True
+
+        lease_wants: list[int] = []
+        pool_max_workers: list[int] = []
+        granted_slots = [_DummySlot(), _DummySlot()]
+        real_tpe = car_compression.ThreadPoolExecutor
+
+        def fake_lease(_label, want, _ram=0):
+            lease_wants.append(want)
+            return granted_slots[:want]
+
+        def spy_tpe(*, max_workers):
+            pool_max_workers.append(max_workers)
+            return real_tpe(max_workers=max_workers)
+
+        with (
+            mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(jobpool, "lease", side_effect=fake_lease),
+            mock.patch.object(car_compression, "ThreadPoolExecutor", side_effect=spy_tpe),
+        ):
+            par2 = car_compression.compress_car_sp(plain, "deflate", max_workers=2)
+        self.assertEqual(par2, par)
+        self.assertEqual(lease_wants, [2])
+        self.assertEqual(pool_max_workers, [2])
+        self.assertTrue(all(s.released for s in granted_slots))
+
     def test_upvh_defined_by_mv_matches_fallback(self) -> None:
         # Build a minimal valid VEHC with NONR/MODL and MDXN/DRSP/SBMC/SBBH.
         part_uid = b"\x01\x02\x03\x04\x05\x06\x07\x08"

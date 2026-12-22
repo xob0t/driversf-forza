@@ -315,9 +315,10 @@ class ApplyManagerTest(unittest.TestCase):
         m, sp, images, uids, sids = dsfcar.read_for_install(pkg)
         key = m["key"]
 
-        # Stage car.sp under <game>/dsfcars/.staging/<key>/car.sp (matching writable web flow)
+        # Stage car.sp under <game>/dsfcars/.staging/<stage_id>/<key>/car.sp (matching writable web flow)
         # while only lightweight manifest/images are placed in the worker's /stage dir.
-        staged_dir = self.game / "dsfcars" / ".staging" / key
+        stage_id = "build-42"
+        staged_dir = self.game / "dsfcars" / ".staging" / stage_id / key
         staged_dir.mkdir(parents=True, exist_ok=True)
         (staged_dir / dsfcar.CAR).write_bytes(sp)
 
@@ -334,6 +335,7 @@ class ApplyManagerTest(unittest.TestCase):
                 {
                     "type": "install_unpacked",
                     "key": key,
+                    "stage_id": stage_id,
                     "uids_b64": car_manager._encode_uids(uids or frozenset()),
                     "sound_ids_b64": car_manager._encode_sound_ids(sids or frozenset()),
                     "car_sp_sha256": m["car"]["sha256"],

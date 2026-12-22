@@ -636,6 +636,29 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         self.assertEqual(leased_caps, [2])
         self.assertEqual(seen_parallel_multi, [False, False])
 
+        # 4. Single-car pack with jobs=2 and capacity=4 passes max_workers=2 to compress_car_sp
+        # (never exceeding --jobs).
+        seen_single: list[tuple[bool, int | None]] = []
+
+        def spy_compress_single(data, mode="deflate", **kw):
+            seen_single.append((kw.get("parallel", True), kw.get("max_workers")))
+            return real_compress(data, mode, **kw)
+
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(jobpool, "capacity", return_value=4),
+            mock.patch.object(car_compression, "compress_car_sp", side_effect=spy_compress_single),
+        ):
+            dsfcar.pack(
+                self.build,
+                ["TEST_Car_10"],
+                self.tmp / "single_j2",
+                compression="deflate",
+                jobs=2,
+                log=lambda *_: None,
+            )
+        self.assertEqual(seen_single, [(True, 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

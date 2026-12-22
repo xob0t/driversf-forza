@@ -1138,6 +1138,8 @@ function buildTree(asiCaps, carCount = 36) {{
             "writeStagedCarFiles",
             "commitStagedCarFiles",
             "discardStagedCarFiles",
+            "deferLazyDownload",
+            "buildStageId",
             "buildCarDsfcarBlob",
             "buildMountSignature",
             "readStoredZipMember",
@@ -3853,26 +3855,108 @@ await src.writeCarFiles("forza.fh1.CarA", new Map([
 await src.writeStagedCarFiles("forza.fh1.CarA", new Map([
   ["car.json", enc("new-manifest")],
   ["car.sp", enc("new-sp")],
-]));
+]), "build-1");
 assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "old-sp");
-assert.equal(await dec("dsfcars/.staging/forza.fh1.CarA/car.sp"), "new-sp");
-await src.discardStagedCarFiles(["forza.fh1.CarA"]);
+assert.equal(await dec("dsfcars/.staging/build-1/forza.fh1.CarA/car.sp"), "new-sp");
+await src.discardStagedCarFiles(["forza.fh1.CarA"], "build-1");
 assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "old-sp");
-assert.equal(await dec("dsfcars/.staging/forza.fh1.CarA/car.sp"), null);
+assert.equal(await dec("dsfcars/.staging/build-1/forza.fh1.CarA/car.sp"), null);
 assert.equal(await src.exists("dsfcars/.staging"), false);
 
-// 2. Stage upgrade and commit -> live files updated, .staging removed.
-await src.writeStagedCarFiles("forza.fh1.CarA", new Map([
-  ["car.json", enc("v2-manifest")],
-  ["car.sp", enc("v2-sp")],
-  ["picture.dds", enc("v2-pic")],
-]));
-const stamps = await src.commitStagedCarFiles(["forza.fh1.CarA"]);
-assert.equal(stamps.has("forza.fh1.CarA"), true);
-assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.json"), "v2-manifest");
-assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "v2-sp");
-assert.equal(await dec("dsfcars/.staging/forza.fh1.CarA/car.sp"), null);
+// 2. Concurrent builds on the same key are isolated by stageId and verify car.sp SHA-256 on commit.
+const shaHex = async (bytes) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
+  .map((b) => b.toString(16).padStart(2, "0")).join("");
+const srcA = new DirectoryGameSource(root, "readwrite");
+const srcB = new DirectoryGameSource(root, "readwrite");
+const spA = enc("sp-A");
+const spB = enc("sp-B");
+const shaA = await shaHex(spA);
+const shaB = await shaHex(spB);
+
+await srcA.writeStagedCarFiles("forza.fh1.CarA", new Map([
+  ["car.json", enc("m-A")],
+  ["car.sp", spA],
+  ["picture.dds", enc("pic-A")],
+]), "build-A");
+await srcB.writeStagedCarFiles("forza.fh1.CarA", new Map([
+  ["car.json", enc("m-B")],
+  ["car.sp", spB],
+]), "build-B");
+
+// Commit A with wrong expected digest fails BEFORE modifying live files.
+await assert.rejects(
+  () => srcA.commitStagedCarFiles(["forza.fh1.CarA"], {{
+    stageId: "build-A",
+    expectedCarSpSha256: new Map([["forza.fh1.CarA", shaB]]),
+  }}),
+  /Staged car\\.sp changed/,
+);
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "old-sp");
+
+// Commit A with its verified digest promotes sp-A without touching build-B's staging dir.
+const stampsA = await srcA.commitStagedCarFiles(["forza.fh1.CarA"], {{
+  stageId: "build-A",
+  expectedCarSpSha256: new Map([["forza.fh1.CarA", shaA]]),
+}});
+assert.equal(stampsA.has("forza.fh1.CarA"), true);
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "sp-A");
+assert.equal(await dec("dsfcars/.staging/build-B/forza.fh1.CarA/car.sp"), "sp-B");
+
+// Commit B promotes sp-B and removes empty .staging cleanly.
+await srcB.commitStagedCarFiles(["forza.fh1.CarA"], {{
+  stageId: "build-B",
+  expectedCarSpSha256: new Map([["forza.fh1.CarA", shaB]]),
+}});
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "sp-B");
 assert.equal(await src.exists("dsfcars/.staging"), false);
+
+// 3. Committing missing staged files rejects explicitly instead of silently succeeding.
+await assert.rejects(
+  () => srcA.commitStagedCarFiles(["forza.fh1.CarA"], {{ stageId: "build-missing" }}),
+  /Missing staged directory/,
+);
+
+// 4. Failed partial writeStagedCarFiles cleans up its staging directory immediately.
+const failRoot = makeDir("FailRoot");
+const origGetDir = failRoot.getDirectoryHandle.bind(failRoot);
+failRoot.getDirectoryHandle = async (child, opts) => {{
+  const d = await origGetDir(child, opts);
+  if (child === "dsfcars") {{
+    const origStage = d.getDirectoryHandle.bind(d);
+    d.getDirectoryHandle = async (c2, o2) => {{
+      const s = await origStage(c2, o2);
+      if (c2 === ".staging") {{
+        const origId = s.getDirectoryHandle.bind(s);
+        s.getDirectoryHandle = async (c3, o3) => {{
+          const idDir = await origId(c3, o3);
+          const origKey = idDir.getDirectoryHandle.bind(idDir);
+          idDir.getDirectoryHandle = async (c4, o4) => {{
+            const kDir = await origKey(c4, o4);
+            const origFile = kDir.getFileHandle.bind(kDir);
+            kDir.getFileHandle = async (fname, fo) => {{
+              if (fname === "car.json") throw new Error("disk full on car.json");
+              return origFile(fname, fo);
+            }};
+            return kDir;
+          }};
+          return idDir;
+        }};
+      }}
+      return s;
+    }};
+  }}
+  return d;
+}};
+const failSrc = new DirectoryGameSource(failRoot, "readwrite");
+await assert.rejects(
+  () => failSrc.writeStagedCarFiles("forza.fh1.CarA", new Map([
+    ["car.sp", enc("partial-sp")],
+    ["car.json", enc("manifest")],
+  ]), "build-partial"),
+  /disk full/,
+);
+assert.equal(await failSrc.exists("dsfcars/.staging/build-partial/forza.fh1.CarA/car.sp"), false);
+assert.equal(await failSrc.exists("dsfcars/.staging"), false);
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")

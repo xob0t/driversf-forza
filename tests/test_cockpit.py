@@ -3995,3 +3995,71 @@ def test_probe_size_upper_dominates_mismatched_vxck_alignments():
     )
     assert est_mdxn >= chnk.entry_size(mdxn)
     assert est_read >= ci.vehc_read_size(interior)
+
+
+def test_probe_size_upper_dominates_same_stride_multiple_templates():
+    """PR #934 Round 3: a second same-stride VXCK template (larger VXDC, smaller outer alignment)
+    placed before an alignment-11 template must not hide the alignment-11 outer alignment."""
+    import io
+
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.formats import chnk
+
+    dds_len = 128 + 4096
+    fx2 = _synthetic_interior_probe_fixture()
+    tex_uid2, int_uid2, dials_uid2, *_ = fx2["uids"]
+    drsp2, mdxn2, interior2, modl2 = fx2["drsp"], fx2["mdxn"], fx2["interior"], fx2["modl"]
+    for child in drsp2.children:
+        if child.tag == "VXCK":
+            stride = struct.unpack_from("<I", chnk.child(child, "VXHD").payload, 12)[0]
+            child.align_log2 = 11 if stride == 28 else 4
+            chnk.child(child, "VXDT").align_log2 = 4
+    extra_vx28 = chnk.Entry(
+        "VXCK",
+        0,
+        0,
+        0,
+        4,
+        None,
+        children=[
+            chnk.Entry("VXHD", 0, 16, 0, 4, None, payload=b"\x29" * 8 + struct.pack("<II", 0, 28)),
+            chnk.Entry("VXDC", 0, 44, 0, 4, None, payload=bytes(44)),
+            chnk.Entry("VXDP", 0, 0, 0, 4, None, payload=b""),
+            chnk.Entry("VXDT", 0, 0, 0, 4, None, payload=b""),
+        ],
+    )
+    first_vx_idx = next(i for i, c in enumerate(drsp2.children) if c.tag == "VXCK")
+    drsp2.children.insert(first_vx_idx, extra_vx28)
+    orig2, texc2 = list(drsp2.children), drsp2.children[0]
+    layout2 = {int_uid2: (28, 5), dials_uid2: (20, 5)}
+    mats2 = ci.InteriorMaterials(int_uid2, dials_uid2, tex_uid2, {}, dict(layout2), 1, 0)
+    est_mdxn2, est_read2 = ci._probe_size_upper(
+        io.BytesIO(b""),
+        interior2,
+        mdxn2,
+        drsp2,
+        orig2,
+        texc2,
+        dds_len,
+        modl2,
+        fx2["host_modl"],
+        layout2,
+        mats2,
+        None,
+        None,
+        0,
+        11,
+        1,
+        3,
+    )
+    chnk.child(texc2, "DXTC").payload = bytes(dds_len)
+    builder2 = forza2dsf.Builder(b"\xaa\xbb\xcc\xdd", layout=dict(layout2))
+    cabin2 = [builder2.add(int_uid2, [bytes(28)] * 33, [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(11)])]
+    n_subs2 = [builder2.add(dials_uid2, [bytes(20)] * 3, [(0, 1, 2)])]
+    forza2dsf.rebuild_drsp(io.BytesIO(b""), drsp2, builder2, keep_host_materials=True)
+    modl2.payload = forza2dsf.rebuild_modl(
+        fx2["host_modl"], {0: {ci.INTERIOR_MASK: cabin2}, 1: {ci.INTERIOR_MASK: n_subs2}}
+    )
+    assert est_mdxn2 >= chnk.entry_size(mdxn2)
+    assert est_read2 >= ci.vehc_read_size(interior2)

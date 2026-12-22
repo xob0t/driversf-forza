@@ -931,16 +931,21 @@ def _probe_vxck_specs(
         if st in possible_strides:
             vxck_by_stride.setdefault(st, []).append(tpl)
 
-    chosen = [max(tpls, key=lambda vt: (_vxck_upper_size(vt, 0, 0), vt.align_log2)) for tpls in vxck_by_stride.values()]
     max_mesh_stride = max(possible_strides, default=0)
     needle_stride = layout[mats.needles][0] if mats.needles is not None and mats.needles in layout else 0
     max_vxdt = 3 * mesh_tris * max_mesh_stride + 3 * needle_tris * needle_stride + digital_verts * digital_stride
     max_vxdp = 9 * max_subs  # 8-byte submodel UID + 1-byte flag per submodel in VXDP
     out: list[tuple[int, int, int]] = []
-    for vi, vt in enumerate(chosen):
+    for vi, tpls in enumerate(vxck_by_stride.values()):
         vxdt_sz = max_vxdt if vi == 0 else 0
         vxdp_sz = max_vxdp if vi == 0 else 0
-        out.append((vt.align_log2, len(vt.name_raw), _vxck_upper_size(vt, vxdp_sz, vxdt_sz)))
+        out.append(
+            (
+                max(vt.align_log2 for vt in tpls),
+                max(len(vt.name_raw) for vt in tpls),
+                max(_vxck_upper_size(vt, vxdp_sz, vxdt_sz) for vt in tpls),
+            )
+        )
     return out
 
 

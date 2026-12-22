@@ -277,7 +277,7 @@ def inflate_entry(data: bytes | bytearray | memoryview, entry: DsfzEntryInfo) ->
 
 
 def _compress_vehc_entries(
-    mv: memoryview, n: int, level: int, *, parallel: bool = True
+    mv: memoryview, n: int, level: int, *, parallel: bool = True, max_workers: int | None = None
 ) -> tuple[list[tuple[bytes, int, int, int, int, int, int, int, bytes, bytes, int, int]], int]:
     """Read, validate, and raw-DEFLATE the 3 VEHC entries (in parallel on desktop for >=128 KiB)."""
     raw_entries: list[tuple[bytes, int, int, int, int, int, int, int, bytes, memoryview, int]] = []
@@ -299,15 +299,28 @@ def _compress_vehc_entries(
         return _deflate_raw(payload, level=level), zlib.crc32(payload) & 0xFFFFFFFF
 
     # Parallelize the 3 independent GIL-releasing zlib streams on desktop (100% bit-identical),
-    # bounded by the shared jobpool capacity so gentle mode / VM holds are never exceeded.
-    workers = 1
+    # leasing slots from the shared jobpool and honoring max_workers so --jobs and active holds
+    # are never exceeded.
+    want = 1
     if parallel and sys.platform != "emscripten" and total_span >= (128 << 10):
         from dsfforza.build import jobpool
 
-        workers = min(KINDS, max(1, jobpool.capacity()))
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            comp_crc = list(pool.map(_compress_one, (item[9] for item in raw_entries)))
+        cap = max(1, jobpool.capacity())
+        limit = KINDS if max_workers is None else max(1, max_workers)
+        want = min(KINDS, limit, cap)
+    if want > 1:
+        from dsfforza.build import jobpool
+
+        slots = jobpool.lease("car_compression", want, 0)
+        try:
+            if len(slots) > 1:
+                with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+                    comp_crc = list(pool.map(_compress_one, (item[9] for item in raw_entries)))
+            else:
+                comp_crc = [_compress_one(item[9]) for item in raw_entries]
+        finally:
+            for slot in slots:
+                slot.release()
     else:
         comp_crc = [_compress_one(item[9]) for item in raw_entries]
 
@@ -326,6 +339,7 @@ def compress_car_sp(
     *,
     level: int = DEFLATE_LEVEL,
     parallel: bool = True,
+    max_workers: int | None = None,
 ) -> bytes:
     """Encode a plain CHNK v3/v4 car.sp as DSFZ v1 (or return bytes unchanged when mode=='off')."""
     resolved = normalize_mode(mode)
@@ -348,7 +362,7 @@ def compress_car_sp(
         raise ValueError("car.sp VSCT entry invalid")
     vsct = bytes(mv[vsct_entry.offset : vsct_entry.offset + vsct_entry.size])
 
-    packed_entries, peak = _compress_vehc_entries(mv, n, level, parallel=parallel)
+    packed_entries, peak = _compress_vehc_entries(mv, n, level, parallel=parallel, max_workers=max_workers)
 
     expected_root = vehicle_spool.root_version(peak)
     if root.version != expected_root:

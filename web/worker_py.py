@@ -2208,6 +2208,7 @@ def _resolve_unpacked_car_ids(
     uids_b64: str | None,
     sound_ids_b64: str | None,
     car_sp_sha256: str | None,
+    stage_id: str | None = None,
 ) -> tuple[frozenset[bytes], frozenset[int], str, str]:
     """Independently verify unpacked `car.sp` (or an in-worker verified `CarSpSummary` bound
     to `manifest["car"]["sha256"]`) and return `(uids, sound_ids, uids_b64, sound_ids_b64)`.
@@ -2220,11 +2221,19 @@ def _resolve_unpacked_car_ids(
     host = manifest["car"].get("host") if dsfcar._is_int(manifest["car"].get("host")) else None
 
     car_sp_path: Path | None = None
-    candidates = [
-        folder / dsfcar.CAR,
-        manager.gui_base / "dsfcars" / ".staging" / key / dsfcar.CAR,
-        manager.gui_base / car_manager.CARS_DIR / key / dsfcar.CAR,
-    ]
+    if stage_id:
+        if stage_id in (".", "..") or "/" in stage_id or "\\" in stage_id:
+            raise ValueError(f"{key}: invalid stage_id {stage_id!r}")
+        candidates = [
+            folder / dsfcar.CAR,
+            manager.gui_base / "dsfcars" / ".staging" / stage_id / key / dsfcar.CAR,
+        ]
+    else:
+        candidates = [
+            folder / dsfcar.CAR,
+            manager.gui_base / "dsfcars" / ".staging" / key / dsfcar.CAR,
+            manager.gui_base / car_manager.CARS_DIR / key / dsfcar.CAR,
+        ]
     for cand in candidates:
         if cand.is_file():
             car_sp_path = cand
@@ -2276,6 +2285,7 @@ def _install_unpacked_car(
     uids_b64: str | None = None,
     sound_ids_b64: str | None = None,
     car_sp_sha256: str | None = None,
+    stage_id: str | None = None,
 ) -> None:
     """Register a car whose files (`car.sp`, `car.json`, images) are already in `dsfcars/cars/<key>/`."""
     from dsfforza.build import car_manager, dsfcar
@@ -2299,6 +2309,7 @@ def _install_unpacked_car(
         uids_b64=uids_b64,
         sound_ids_b64=sound_ids_b64,
         car_sp_sha256=car_sp_sha256,
+        stage_id=stage_id,
     )
 
     manager.require_plugin(manifest["requires"], key)
@@ -2467,6 +2478,7 @@ def _execute_manager_actions(
                 uids_b64=item.get("uids_b64"),
                 sound_ids_b64=item.get("sound_ids_b64"),
                 car_sp_sha256=item.get("car_sp_sha256"),
+                stage_id=item.get("stage_id"),
             )
             removed_keys.discard(key)
             if seeded_emblem_keys is not None:

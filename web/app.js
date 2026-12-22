@@ -1400,18 +1400,26 @@ function applyManagerStatusToRoster(status) {
   applyFilters();
 }
 
-async function applyManagerAndSync({ actions, packages = [], unpackedCars = [], stagedKeys = [] }) {
+async function applyManagerAndSync({
+  actions,
+  packages = [],
+  unpackedCars = [],
+  stagedKeys = [],
+  stageId = "default",
+  expectedCarSpSha256 = null,
+}) {
   const worker = await getDiscoveryWorker();
   const gameFiles = await state.gameSource.collectWorkerFiles({ includeCarImages: "auto" });
   const allowMissingPlugin = !state.checklist?.dsfcarsAsiReady;
 
-  // Mount staged car.sp files lazily via WORKERFS so worker_py independently verifies
+  // Mount build-scoped staged car.sp files lazily via WORKERFS so worker_py independently verifies
   // car.sp SHA-256, UIDs, and Wwise sound IDs BEFORE overwriting live installed car files.
   if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.getFile === "function") {
     const stagedFiles = await Promise.all(
       stagedKeys.map(async (key) => {
-        const file = await state.gameSource.getFile(`dsfcars/.staging/${key}/car.sp`);
-        return file ? { path: `dsfcars/.staging/${key}/car.sp`, file } : null;
+        const rel = `dsfcars/.staging/${stageId}/${key}/car.sp`;
+        const file = await state.gameSource.getFile(rel);
+        return file ? { path: rel, file } : null;
       }),
     );
     for (const item of stagedFiles) {
@@ -1437,7 +1445,7 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [], 
     );
   } catch (err) {
     if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.discardStagedCarFiles === "function") {
-      await state.gameSource.discardStagedCarFiles(stagedKeys).catch(() => {});
+      await state.gameSource.discardStagedCarFiles(stagedKeys, stageId).catch(() => {});
     }
     throw err;
   }
@@ -1447,7 +1455,7 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [], 
 
   if (!res.ok) {
     if (state.gameSource.writable && stagedKeys.length > 0 && typeof state.gameSource.discardStagedCarFiles === "function") {
-      await state.gameSource.discardStagedCarFiles(stagedKeys).catch(() => {});
+      await state.gameSource.discardStagedCarFiles(stagedKeys, stageId).catch(() => {});
     }
     throw new Error(res.error || "car_manager failed");
   }
@@ -1455,16 +1463,17 @@ async function applyManagerAndSync({ actions, packages = [], unpackedCars = [], 
   if (state.gameSource.writable) {
     if (stagedKeys.length > 0) {
       if (typeof state.gameSource.commitStagedCarFiles === "function") {
-        await state.gameSource.commitStagedCarFiles(stagedKeys);
+        await state.gameSource.commitStagedCarFiles(stagedKeys, { stageId, expectedCarSpSha256 });
       } else {
         for (const key of stagedKeys) {
-          const entries = await state.gameSource.listDir(`dsfcars/.staging/${key}`);
+          const entries = await state.gameSource.listDir(`dsfcars/.staging/${stageId}/${key}`);
+          if (!entries.length) throw new Error(`Missing staged files for ${key}`);
           for (const e of entries) {
             if (e.kind !== "file") continue;
-            const f = await state.gameSource.getFile(`dsfcars/.staging/${key}/${e.name}`);
+            const f = await state.gameSource.getFile(`dsfcars/.staging/${stageId}/${key}/${e.name}`);
             if (f) await state.gameSource.writeFile(`dsfcars/cars/${key}/${e.name}`, new Uint8Array(await f.arrayBuffer()));
           }
-          await state.gameSource.removePath(`dsfcars/.staging/${key}`).catch(() => {});
+          await state.gameSource.removePath(`dsfcars/.staging/${stageId}/${key}`).catch(() => {});
         }
       }
     }
@@ -1611,6 +1620,7 @@ function appendBuildCard(res) {
     ? [`${res.seconds}s`, sizeText].filter(Boolean).join(" · ")
     : res.error || "Conversion failed";
   const canDownload = Boolean(res.ok && (res.dsfcar_blob || res.dsfcar_bytes || res.canLazyDownload));
+  const deferDownload = Boolean(res.ok && res.canLazyDownload && res.deferLazyDownload);
 
   card.innerHTML = `
     ${thumbHtml}
@@ -1621,7 +1631,9 @@ function appendBuildCard(res) {
         <span class="badge ${res.ok ? "badge-ok" : "badge-err"}">${res.ok ? "Built" : "Failed"}</span>
         ${
           canDownload
-            ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}">.dsfcar</button>`
+            ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}"${
+                deferDownload ? ' data-deferred-dl="1" hidden disabled' : ""
+              }>.dsfcar</button>`
             : ""
         }
       </div>
@@ -2037,6 +2049,10 @@ async function startBuild() {
 
   const completedUnpacked = []; // for direct incremental install (lightweight metadata/images only)
   const completedPackages = []; // for read-only zip install
+  const buildStageId =
+    typeof crypto?.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   let stagedCommitted = false;
   let finalMgrStatus = null;
   let okCount = 0;
@@ -2292,6 +2308,7 @@ async function startBuild() {
                 dsfcar_size: res.dsfcar_size,
                 report: res.report,
                 canLazyDownload: true,
+                deferLazyDownload: true,
                 picture_dds_buffer: pictureDdsBuffer,
                 picture_png_bytes: res.picture_png_bytes || null,
                 picture_stamp: null,
@@ -2299,13 +2316,16 @@ async function startBuild() {
               let writeMembers = members;
               await writePipeline.enqueue(async () => {
                 try {
-                  // Stage under dsfcars/.staging/<key>/ so existing live car files are never
-                  // overwritten before applyManager validates manifest, car.sp, and UID/sound clashes.
+                  // Stage under dsfcars/.staging/<buildStageId>/<key>/ so existing live car files
+                  // are never overwritten before applyManager validates manifest, car.sp, and clashes.
                   if (typeof state.gameSource.writeStagedCarFiles === "function") {
-                    await state.gameSource.writeStagedCarFiles(cardRes.key, writeMembers);
+                    await state.gameSource.writeStagedCarFiles(cardRes.key, writeMembers, buildStageId);
                   } else {
                     for (const [memberName, memberBytes] of writeMembers.entries()) {
-                      await state.gameSource.writeFile(`dsfcars/.staging/${cardRes.key}/${memberName}`, memberBytes);
+                      await state.gameSource.writeFile(
+                        `dsfcars/.staging/${buildStageId}/${cardRes.key}/${memberName}`,
+                        memberBytes,
+                      );
                     }
                   }
                   writeMembers = null; // Drop car.sp (~6 MiB) from JS RAM immediately after disk write.
@@ -2322,6 +2342,11 @@ async function startBuild() {
                   updateProgress();
                 } catch (writeErr) {
                   writeMembers = null;
+                  if (typeof state.gameSource.discardStagedCarFiles === "function") {
+                    await state.gameSource.discardStagedCarFiles([cardRes.key], buildStageId).catch(() => {});
+                  } else if (typeof state.gameSource.removePath === "function") {
+                    await state.gameSource.removePath(`dsfcars/.staging/${buildStageId}/${cardRes.key}`).catch(() => {});
+                  }
                   appendLog(`[install] Write error for ${cardRes.key}: ${writeErr.message}`);
                   failCount++;
                   doneCount++;
@@ -2329,6 +2354,7 @@ async function startBuild() {
                     ...cardRes,
                     ok: false,
                     canLazyDownload: false,
+                    deferLazyDownload: false,
                     error: `Install failed: ${writeErr.message}`,
                   });
                   updateProgress();
@@ -2423,6 +2449,7 @@ async function startBuild() {
           type: "install_unpacked",
           key: c.key,
           force: true,
+          stage_id: buildStageId,
           uids_b64: c.uids_b64,
           sound_ids_b64: c.sound_ids_b64,
           car_sp_sha256: c.car_sp_sha256,
@@ -2441,8 +2468,23 @@ async function startBuild() {
       }
 
       const stagedKeys = state.gameSource.writable ? completedUnpacked.map((c) => c.key) : [];
-      const mgrOut = await applyManagerAndSync({ actions, packages, unpackedCars, stagedKeys });
+      const expectedCarSpSha256 = state.gameSource.writable
+        ? new Map(completedUnpacked.filter((c) => c.car_sp_sha256).map((c) => [c.key, c.car_sp_sha256]))
+        : null;
+      const mgrOut = await applyManagerAndSync({
+        actions,
+        packages,
+        unpackedCars,
+        stagedKeys,
+        stageId: buildStageId,
+        expectedCarSpSha256,
+      });
       stagedCommitted = true;
+      for (const btn of dom.buildFeed.querySelectorAll('[data-deferred-dl="1"]')) {
+        btn.hidden = false;
+        btn.disabled = false;
+        btn.removeAttribute("data-deferred-dl");
+      }
       finalMgrStatus = mgrOut.status || null;
       const note = state.cancelRequested ? " Completed cars were kept." : "";
       const failed = failCount ? ` ${failCount} failed.` : "";
@@ -2469,7 +2511,7 @@ async function startBuild() {
       completedUnpacked.length > 0 &&
       typeof state.gameSource.discardStagedCarFiles === "function"
     ) {
-      await state.gameSource.discardStagedCarFiles(completedUnpacked.map((c) => c.key)).catch(() => {});
+      await state.gameSource.discardStagedCarFiles(completedUnpacked.map((c) => c.key), buildStageId).catch(() => {});
     }
     appendLog(`[build] ERROR: ${err.message}`);
     showBanner(dom.globalBanner, `Build failed: ${err.message}`, "err");
