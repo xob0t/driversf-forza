@@ -36,6 +36,12 @@ const uint16_t kCell = 99;
 const uint16_t kWideFirst = 0x100;
 const uint16_t kHudSlotCodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17};
 const uint32_t kMaxGlyphs = 4096;
+// Multi-emblem atlas layout matching gui_assets.EMBLEM_BLOCK_SRC / EMBLEM_SLOTS and
+// mod_hud.cpp kEmblemDx/Dy: 12 slots of 27x19 DXT5 blocks (108x76 px) in one 512x256 texture.
+const uint32_t kMaxEmblems = 12;
+const uint32_t kEmblemSrcBx = 60, kEmblemSrcBy = 0, kEmblemBw = 27, kEmblemBh = 19;
+const uint32_t kEmblemSlotBx[kMaxEmblems] = {60, 88, 32, 4, 60, 88, 32, 4, 60, 88, 32, 4};
+const uint32_t kEmblemSlotBy[kMaxEmblems] = {0, 0, 0, 0, 20, 20, 20, 20, 40, 40, 40, 40};
 
 const char kTexcName[] = "Texture";
 const uint8_t kTexcNameLen = 7;
@@ -590,8 +596,9 @@ struct PageDds {
 
 GlyphSpec* g_specs = nullptr;
 uint32_t g_spec_count = 0;
-char g_emblem_path[MAX_PATH] = {};
-bool g_has_emblem_spec = false;
+char g_emblem_paths[kMaxEmblems][MAX_PATH] = {};
+bool g_emblem_present[kMaxEmblems] = {};
+uint32_t g_emblem_spec_count = 0;
 
 // Active plan for the current Fonts.fchunk load.
 FontVirtualPlan g_plan = {};
@@ -804,8 +811,27 @@ uint32_t font_virtual_load_list(const char* base, const char* list_path)
             char* p = s + 7;
             while (*p == ' ' || *p == '\t') p++;
             if (*p) {
-                _snprintf_s(g_emblem_path, sizeof g_emblem_path, _TRUNCATE, "%s%s", base, p);
-                g_has_emblem_spec = true;
+                if (!g_emblem_present[0]) g_emblem_spec_count++;
+                _snprintf_s(g_emblem_paths[0], sizeof g_emblem_paths[0], _TRUNCATE, "%s%s", base, p);
+                g_emblem_present[0] = true;
+            }
+            continue;
+        }
+        if (strncmp(s, "emblem_slot ", 12) == 0 || strncmp(s, "emblem_slot\t", 12) == 0) {
+            char* p = s + 12;
+            while (*p == ' ' || *p == '\t') p++;
+            char* end = nullptr;
+            unsigned long slot = strtoul(p, &end, 10);
+            if (end == p || slot < 1 || slot > kMaxEmblems) {
+                dsf_log("font_virtual: %s line %d: bad emblem_slot %lu; skipped", list_path, lineno, slot);
+                continue;
+            }
+            while (*end == ' ' || *end == '\t') end++;
+            if (*end) {
+                uint32_t idx = (uint32_t)(slot - 1);
+                if (!g_emblem_present[idx]) g_emblem_spec_count++;
+                _snprintf_s(g_emblem_paths[idx], sizeof g_emblem_paths[idx], _TRUNCATE, "%s%s", base, end);
+                g_emblem_present[idx] = true;
             }
             continue;
         }
@@ -842,10 +868,9 @@ uint32_t font_virtual_load_list(const char* base, const char* list_path)
         }
     }
     fclose(f);
-    if (g_spec_count || g_has_emblem_spec)
-        dsf_log("font_virtual: %u glyphs%s from %s", g_spec_count, g_has_emblem_spec ? " + card emblem" : "",
-                list_path);
-    return g_spec_count + (g_has_emblem_spec ? 1u : 0u);
+    if (g_spec_count || g_emblem_spec_count)
+        dsf_log("font_virtual: %u glyphs + %u card emblem(s) from %s", g_spec_count, g_emblem_spec_count, list_path);
+    return g_spec_count + g_emblem_spec_count;
 }
 
 uint32_t font_virtual_load_config()
@@ -861,7 +886,7 @@ uint32_t font_virtual_load_config()
     return font_virtual_load_list(base, list);
 }
 
-bool font_virtual_has_work() { return g_spec_count > 0 || g_has_emblem_spec; }
+bool font_virtual_has_work() { return g_spec_count > 0 || g_emblem_spec_count > 0; }
 
 void font_virtual_drop_all()
 {
@@ -871,8 +896,9 @@ void font_virtual_drop_all()
         g_specs = nullptr;
     }
     g_spec_count = 0;
-    g_emblem_path[0] = 0;
-    g_has_emblem_spec = false;
+    memset(g_emblem_paths, 0, sizeof g_emblem_paths);
+    memset(g_emblem_present, 0, sizeof g_emblem_present);
+    g_emblem_spec_count = 0;
 }
 
 bool font_virtual_prepare(const char* fonts_path, FontVirtualPlan* out_plan)
@@ -1048,19 +1074,55 @@ bool font_virtual_prepare(const char* fonts_path, FontVirtualPlan* out_plan)
             }
         }
 
-        // Load emblem DDS if listed and not already present in Fonts.fchunk.
+        // Load and pack emblem DDS slot(s) if listed and not already present in Fonts.fchunk.
         bool add_emblem = false;
-        if (g_has_emblem_spec && !has_logo_already) {
-            uint8_t* emb = nullptr;
-            uint32_t emb_sz = 0;
-            if (read_file_all(g_emblem_path, &emb, &emb_sz, 1u << 20) && validate_emblem_dds(emb, emb_sz)) {
-                g_emblem_dds = emb;
-                g_emblem_size = emb_sz;
-                add_emblem = true;
-            } else {
-                if (emb) HeapFree(GetProcessHeap(), 0, emb);
-                dsf_log("font_virtual: %s: invalid emblem DDS; skipped", g_emblem_path);
+        uint32_t added_emblems = 0;
+        if (g_emblem_spec_count > 0 && !has_logo_already) {
+            uint8_t* loaded[kMaxEmblems] = {};
+            uint32_t loaded_sz[kMaxEmblems] = {};
+            int first_loaded = -1;
+            for (uint32_t s = 0; s < kMaxEmblems; s++) {
+                if (!g_emblem_present[s]) continue;
+                uint8_t* emb = nullptr;
+                uint32_t emb_sz = 0;
+                if (read_file_all(g_emblem_paths[s], &emb, &emb_sz, 1u << 20) && validate_emblem_dds(emb, emb_sz)) {
+                    loaded[s] = emb;
+                    loaded_sz[s] = emb_sz;
+                    if (first_loaded < 0) first_loaded = (int)s;
+                    added_emblems++;
+                } else {
+                    if (emb) HeapFree(GetProcessHeap(), 0, emb);
+                    dsf_log("font_virtual: %s: invalid emblem DDS (slot %u); skipped", g_emblem_paths[s], s + 1);
+                }
             }
+            if (added_emblems == 1 && loaded[0]) {
+                // Single slot-1 emblem: pass through verbatim (bit-for-bit identical to legacy).
+                g_emblem_dds = loaded[0];
+                g_emblem_size = loaded_sz[0];
+                loaded[0] = nullptr;
+                add_emblem = true;
+            } else if (added_emblems > 0 && first_loaded >= 0) {
+                const uint32_t kAtlasSize = 128u + 512u * 256u;
+                const uint32_t kRowStride = 128u * 16u;  // 512px / 4 * 16B = 2048B
+                const uint32_t kCopyLen = kEmblemBw * 16u;
+                uint8_t* atlas = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kAtlasSize);
+                if (atlas) {
+                    memcpy(atlas, loaded[first_loaded], 128);
+                    for (uint32_t s = 0; s < kMaxEmblems; s++) {
+                        if (!loaded[s]) continue;
+                        for (uint32_t r = 0; r < kEmblemBh; r++) {
+                            uint32_t src_off = 128u + (kEmblemSrcBy + r) * kRowStride + kEmblemSrcBx * 16u;
+                            uint32_t dst_off = 128u + (kEmblemSlotBy[s] + r) * kRowStride + kEmblemSlotBx[s] * 16u;
+                            memcpy(atlas + dst_off, loaded[s] + src_off, kCopyLen);
+                        }
+                    }
+                    g_emblem_dds = atlas;
+                    g_emblem_size = kAtlasSize;
+                    add_emblem = true;
+                }
+            }
+            for (uint32_t s = 0; s < kMaxEmblems; s++)
+                if (loaded[s]) HeapFree(GetProcessHeap(), 0, loaded[s]);
         }
 
         if (decoded_n == 0 && !add_emblem) {
@@ -1256,11 +1318,12 @@ bool font_virtual_prepare(const char* fonts_path, FontVirtualPlan* out_plan)
         g_plan.drsp0_name_len = dn;
         g_plan.added_pages = n_pages;
         g_plan.added_emblem = add_emblem;
+        g_plan.added_emblems = add_emblem ? added_emblems : 0;
         *out_plan = g_plan;
         ok = true;
-        dsf_log("font_virtual: vehicles_font PCKG[%u] prepared: +%u glyphs (%u extra %ux%u DXT5 page(s))%s, "
-                "DRSP[0] %u -> %u, MDXN %u -> %u",
-                g_plan.pckg_idx, decoded_n, n_pages, page_w, page_h, add_emblem ? " + card emblem" : "",
+        dsf_log("font_virtual: vehicles_font PCKG[%u] prepared: +%u glyphs (%u extra %ux%u DXT5 page(s)), "
+                "%u card emblem(s), DRSP[0] %u -> %u, MDXN %u -> %u",
+                g_plan.pckg_idx, decoded_n, n_pages, page_w, page_h, g_plan.added_emblems,
                 g_plan.drsp0_orig_size, g_plan.drsp0_new_size, g_plan.mdxn_orig_size, g_plan.mdxn_new_size);
     } while (false);
 
@@ -1655,6 +1718,53 @@ int font_virtual_selftest(const char* dir)
             FV_CHECK(u_emb == kForzaLogoUid);
             HeapFree(GetProcessHeap(), 0, dbuf);
         }
+
+        // 3. Multi-emblem packing: emblem (slot 1) + emblem_slot 2 (slot 2) packed into one 512x256 FORZA_LOGO_UID.
+        char emb2_path[MAX_PATH];
+        _snprintf_s(emb2_path, sizeof emb2_path, _TRUNCATE, "%semblem2.dds", d);
+        uint8_t* e1 = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kEmbLen);
+        uint8_t* e2 = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kEmbLen);
+        if (e1 && e2) {
+            const uint32_t kRowStride = 128u * 16u;
+            const uint32_t src_blk = 128u + kEmblemSrcBy * kRowStride + kEmblemSrcBx * 16u;
+            uint8_t* embs[2] = {e1, e2};
+            for (int i = 0; i < 2; i++) {
+                uint8_t* p = embs[i];
+                *(uint32_t*)(p + 0) = kDDS;
+                *(uint32_t*)(p + 12) = 256;
+                *(uint32_t*)(p + 16) = 512;
+                *(uint32_t*)(p + 84) = kDXT5;
+            }
+            memset(e1 + src_blk, 0x11, 16);
+            memset(e2 + src_blk, 0x22, 16);
+            write_bin(emb_path, e1, kEmbLen);
+            write_bin(emb2_path, e2, kEmbLen);
+            const char* multi_txt =
+                "glyph 256 badge badge.png\n"
+                "emblem emblem.dds\n"
+                "emblem_slot 2 emblem2.dds\n";
+            write_bin(list_path, multi_txt, strlen(multi_txt));
+            FV_CHECK(font_virtual_load_list(d, list_path) == 3);
+            FontVirtualPlan mplan = {};
+            FV_CHECK(font_virtual_prepare(fnt_path, &mplan));
+            FV_CHECK(mplan.active && mplan.added_emblem && mplan.added_emblems == 2);
+            // Still a single FORZA_LOGO_UID TEXC carrying slot 1 at (60, 0) and slot 2 at (88, 0).
+            uint32_t mdcap = mplan.drsp0_new_size + 2048;
+            uint8_t* mdbuf = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, mdcap);
+            FV_CHECK(mdbuf && font_virtual_build_drsp0(fnt_path, mdbuf, mdcap));
+            if (mdbuf) {
+                FV_CHECK(*(uint32_t*)(mdbuf + 8) == 4);  // still 3 TEXC + 1 MDID
+                ChnkEntry* de = (ChnkEntry*)(mdbuf + 16);
+                const uint8_t* dds = mdbuf + de[2].offset + 0x40u;  // TEXC -> DXTC payload
+                uint32_t s0 = 128u + kEmblemSlotBy[0] * kRowStride + kEmblemSlotBx[0] * 16u;
+                uint32_t s1 = 128u + kEmblemSlotBy[1] * kRowStride + kEmblemSlotBx[1] * 16u;
+                FV_CHECK(dds[s0] == 0x11 && dds[s1] == 0x22);
+                HeapFree(GetProcessHeap(), 0, mdbuf);
+            }
+        }
+        if (e1) HeapFree(GetProcessHeap(), 0, e1);
+        if (e2) HeapFree(GetProcessHeap(), 0, e2);
+        DeleteFileA(emb2_path);
     }
 
     font_virtual_drop_all();

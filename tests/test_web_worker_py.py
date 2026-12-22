@@ -928,6 +928,16 @@ class RenderCacheTest(unittest.TestCase):
             # Same make ("Bmw"): logo fetched once across both BMW cars!
             m_logo.assert_called_once()
 
+            # A car from another game ("FM4") requests its own game's emblem without invalidating FH1's.
+            entry_fm4 = {"media": "BMW_M3E36_97", "game": "FM4", "spool_id": 3}
+            worker_py._render_car_images(entry_fm4, self.dsf, chunk_path, self.game, [self.iso], render_picture=True)
+            self.assertEqual(m_emb.call_count, 2)
+            self.assertEqual(m_emb.call_args_list[0].kwargs.get("game"), "FH1")
+            self.assertEqual(m_emb.call_args_list[1].kwargs.get("game"), "FM4")
+            # Re-rendering another FM4 car hits the FM4 emblem cache.
+            worker_py._render_car_images(entry_fm4, self.dsf, chunk_path, self.game, [self.iso], render_picture=True)
+            self.assertEqual(m_emb.call_count, 2)
+
             # Mutating Fonts.fchunk invalidates the font sheet and backdrop caches.
             self.fonts.write_bytes(b"stub-updated")
             worker_py._render_car_images(entry_b, self.dsf, chunk_path, self.game, [self.iso], render_picture=True)

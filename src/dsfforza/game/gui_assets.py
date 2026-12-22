@@ -3695,17 +3695,50 @@ def add_glyphs(
 CARD_SF_BOX = (242, 2, 345, 75)  # SF disc UV rect in the atlas, texels (in-game UVs x 512 / 256)
 CARD_ATLAS_SIZE = (512, 256)
 FORZA_LOGO_UID = bytes.fromhex("f012ef7ef05a2e2d")  # = mod_hud.cpp kLogoLo/kLogoHi
-EMBLEM_FIELD = "GarageEmblem"  # vehicleStats field: 1 = Forza emblem
+EMBLEM_FIELD = "GarageEmblem"  # vehicleStats field: 1..MAX_EMBLEMS = slot in emblem atlas
+# DXT5 4x4 block cover of CARD_SF_BOX (pixels 240..348 x 0..76): 27 x 19 blocks, packed on a
+# 28 x 20 block grid (1-block transparent gutter) across the 128 x 64 block (512 x 256) atlas.
+# Slot 0 stays at (60, 0) = CARD_SF_BOX for single-emblem / older-plugin compatibility.
+# Matches font_virtual.cpp kEmblemSlotBx/By and mod_hud.cpp kEmblemDx/Dy.
+EMBLEM_BLOCK_SRC = (60, 0, 27, 19)  # (bx0, by0, bw, bh)
+EMBLEM_SLOTS: tuple[tuple[int, int], ...] = (
+    (60, 0),
+    (88, 0),
+    (32, 0),
+    (4, 0),
+    (60, 20),
+    (88, 20),
+    (32, 20),
+    (4, 20),
+    (60, 40),
+    (88, 40),
+    (32, 40),
+    (4, 40),
+)
+MAX_EMBLEMS = len(EMBLEM_SLOTS)
+FM4_EMBLEM_PATH = "UI4/Common/Forza_Logo3.xds"
+# FH1's media/ui/Textures.zip holds Forza_Logo_PhotoMode.xds (256x71 uncompressed 32-bit RGBA)
+# and Footer_HorizonLogo.xds (256x64 DXT5), both carrying the official Forza Horizon lockup.
+# Read only from FH1's own zip (ui.read), never FM4's fallback (which has FM4's PhotoMode logo).
+FH1_EMBLEM_PATHS = ("UI4/Common/Forza_Logo_PhotoMode.xds", "UI4/DynamicLoading/Footer_HorizonLogo.xds")
 
 
-def forza_emblem_logo(ui: ForzaUI) -> Image:
-    """The Forza logo with alpha (ui4/common/forza_logo3: orange and silver), FH1's or
-    FM4's (the same picture); without either disc a "FORZA" text badge."""
-    found = ui.read("UI4/Common/forza_logo3.xds") or ui._read_fallback("UI4/Common/forza_logo3.xds")
-    if found is None:
-        return maker_badge("FORZA")
+def forza_emblem_logo(ui: ForzaUI, game: str | None = None) -> Image:
+    """The game's Forza emblem with alpha: FH1's Forza Horizon lockup from FH1's Textures.zip
+    (`UI4/Common/Forza_Logo_PhotoMode.xds`, fallback `UI4/DynamicLoading/Footer_HorizonLogo.xds`),
+    or FM4's orange-and-silver Forza Motorsport swoosh (`UI4/Common/Forza_Logo3.xds`, identical on
+    both discs). Without the required disc, falls back to a text badge."""
+    if (game or "").upper() == "FH1":
+        found = next((img for path in FH1_EMBLEM_PATHS if (img := ui.read(path)) is not None), None)
+        if found is None:
+            return maker_badge("HORIZON")
+    else:
+        found = ui.read(FM4_EMBLEM_PATH) or ui._read_fallback(FM4_EMBLEM_PATH)
+        if found is None:
+            return maker_badge("FORZA")
     img = Image(*found)
-    return img.crop(*img.bbox(12))
+    box = img.bbox(12)
+    return img.crop(*box) if box else img
 
 
 def forza_emblem_image(logo: Image, margin: int = 2) -> Image:  # margin: TODO(fit, #139), chosen
@@ -3718,8 +3751,33 @@ def forza_emblem_image(logo: Image, margin: int = 2) -> Image:  # margin: TODO(f
     return out
 
 
-def emblem_dds(ui: ForzaUI, template: bytes | None = None) -> tuple[bytes, Image]:
-    img = forza_emblem_image(forza_emblem_logo(ui))
+def pack_emblem_atlas(emblems: list[bytes]) -> bytes:
+    """Pack 1..MAX_EMBLEMS single-emblem 512x256 DXT5 DDS textures into one 512x256 DXT5 atlas
+    by copying each emblem's CARD_SF_BOX DXT5 blocks (EMBLEM_BLOCK_SRC) into EMBLEM_SLOTS[i].
+    A single emblem is returned unchanged; multi-emblem atlases keep slot 0 at CARD_SF_BOX."""
+    if not emblems or len(emblems) > MAX_EMBLEMS:
+        raise ValueError(f"expected 1..{MAX_EMBLEMS} emblems, got {len(emblems)}")
+    if len(emblems) == 1:
+        return emblems[0]
+    atlas_size = 128 + CARD_ATLAS_SIZE[0] * CARD_ATLAS_SIZE[1]
+    row_stride = (CARD_ATLAS_SIZE[0] // 4) * 16  # 128 blocks * 16 bytes = 2048
+    src_bx, src_by, bw, bh = EMBLEM_BLOCK_SRC
+    copy_len = bw * 16
+    out = bytearray(atlas_size)
+    out[:128] = emblems[0][:128]
+    for slot, data in enumerate(emblems):
+        if len(data) < atlas_size:
+            raise ValueError(f"emblem slot {slot + 1} is {len(data)} bytes, expected at least {atlas_size}")
+        dst_bx, dst_by = EMBLEM_SLOTS[slot]
+        for r in range(bh):
+            src_off = 128 + (src_by + r) * row_stride + src_bx * 16
+            dst_off = 128 + (dst_by + r) * row_stride + dst_bx * 16
+            out[dst_off : dst_off + copy_len] = data[src_off : src_off + copy_len]
+    return bytes(out)
+
+
+def emblem_dds(ui: ForzaUI, template: bytes | None = None, game: str | None = None) -> tuple[bytes, Image]:
+    img = forza_emblem_image(forza_emblem_logo(ui, game=game))
     return picture_dds(img, template), img
 
 
@@ -3739,14 +3797,16 @@ def _file_stat_key(path: Path | None) -> tuple[str, int, int, int, int] | None:
         return None
 
 
-def emblem_texture(isos: list[Path] | None = None, gui: Path | None = None) -> bytes:
-    """The emblem texture as build puts it in Fonts.fchunk: from the discs' Forza logo, with
-    the header of `gui` (default the vanilla gui.sp)'s nissan_370z picture, as build's."""
+def emblem_texture(isos: list[Path] | None = None, gui: Path | None = None, game: str | None = None) -> bytes:
+    """The emblem texture as build puts it in Fonts.fchunk: from the discs' Forza logo (FH1
+    Horizon lockup when game='FH1', FM4 swoosh otherwise), with the header of `gui` (default
+    the vanilla gui.sp)'s nissan_370z picture, as build's."""
     from dsfforza.build.forza_roster import game_discs
 
     gui = gui or vanilla_file("Install/gui.sp")
     discs = game_discs(isos)
-    cache_key = (_file_stat_key(gui), _file_stat_key(discs.get("FH1")), _file_stat_key(discs.get("FM4")))
+    game_key = (game or "").upper()
+    cache_key = (_file_stat_key(gui), _file_stat_key(discs.get("FH1")), _file_stat_key(discs.get("FM4")), game_key)
     if cache_key[0] is not None and (cache_key[1] is not None or cache_key[2] is not None):
         hit = _EMBLEM_TEXTURE_CACHE.get(cache_key)
         if hit is not None:
@@ -3755,11 +3815,11 @@ def emblem_texture(isos: list[Path] | None = None, gui: Path | None = None) -> b
         template = find_picture(stream, chnk.read_chunk(stream, 0, depth=0), "nissan_370z")
     ui = ForzaUI.of(isos)
     try:
-        data = emblem_dds(ui, template)[0]
+        data = emblem_dds(ui, template, game=game_key or None)[0]
     finally:
         ui.close()
     if cache_key[0] is not None and (cache_key[1] is not None or cache_key[2] is not None):
-        if len(_EMBLEM_TEXTURE_CACHE) >= 4:
+        if len(_EMBLEM_TEXTURE_CACHE) >= 8:
             _EMBLEM_TEXTURE_CACHE.clear()
         _EMBLEM_TEXTURE_CACHE[cache_key] = data
     return data
@@ -4651,8 +4711,15 @@ def _build(
             for media, fields in wide.items():
                 planned[media].update(fields)
             glyphs.update(wide_glyph_images)
+        game_counts: dict[str, int] = {}
+        for car in data["cars"]:
+            gname = (car.get("game") or "FM4").upper()
+            game_counts[gname] = game_counts.get(gname, 0) + 1
+        emblem_games = sorted(game_counts, key=lambda gname: (-game_counts[gname], gname))[:MAX_EMBLEMS]
+        emblem_slots = {gname: idx + 1 for idx, gname in enumerate(emblem_games)}
         for car in data["cars"]:
             media, sid = car["media"], car["spool_id"]
+            car_emblem_slot = emblem_slots.get((car.get("game") or "FM4").upper(), 1)
             t = texts[media]
             model_text = t["model"]
             entry = dict(planned[media])
@@ -4661,7 +4728,7 @@ def _build(
                 dds, preview, source = cached[sid]
                 pictures[name] = dds
                 entry["Picture1"] = name
-                entry[EMBLEM_FIELD] = 1
+                entry[EMBLEM_FIELD] = car_emblem_slot
                 hud[sid] = entry
                 out_dir.mkdir(parents=True, exist_ok=True)
                 target = out_dir / f"{name}.png"
@@ -4685,7 +4752,7 @@ def _build(
                 dds = finish_picture(image, *parts(car), backdrop, template, preview_path(car))
             pictures[name] = dds
             entry["Picture1"] = name
-            entry[EMBLEM_FIELD] = 1  # Forza logo instead of the SF disc on the garage card (dsfcars.asi)
+            entry[EMBLEM_FIELD] = car_emblem_slot  # Forza/Horizon logo on the garage card (dsfcars.asi)
             hud[sid] = entry
             if cache is not None:
                 cache.put(car, _cache_inputs(media), pictures[name], source)
@@ -4706,10 +4773,20 @@ def _build(
                 f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
                 f"Model {entry.get('Model')} ({model_text}){wide_text}"
             )
-    emblem, emblem_img = emblem_dds(ui, template)
+    emblem_parts = [emblem_dds(ui, template, game=gname) for gname in (emblem_games or ["FM4"])]
+    emblem = pack_emblem_atlas([part[0] for part in emblem_parts])
+    w_emb, h_emb, px_emb = (
+        dds_fmt.decode_dds(emblem)
+        if len(emblem_parts) > 1
+        else (
+            emblem_parts[0][1].w,
+            emblem_parts[0][1].h,
+            emblem_parts[0][1].px,
+        )
+    )
     ui.close()
     out_dir.mkdir(parents=True, exist_ok=True)
-    xds.write_png(out_dir / "garage_emblem.png", emblem_img.w, emblem_img.h, emblem_img.px)
+    xds.write_png(out_dir / "garage_emblem.png", w_emb, h_emb, px_emb)
     report["_gui"] = add_pictures(gui, out_dir / "gui.sp", pictures, root_limit=root_limit)
     # Fonts.fchunk: new glyphs, plus the garage card emblem texture (always).
     font_sheets: list[Image] = []

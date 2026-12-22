@@ -365,8 +365,7 @@ class _RenderAssetsCache:
         self.ui_key: Any = None
         self.ui: Any = None
         self.logos: dict[str, Any] = {}
-        self.emblem_key: Any = None
-        self.emblem: bytes | None = None
+        self.emblems: dict[tuple[Any, Any, str], bytes] = {}
         self.backdrop_key: Any = None
         self.backdrop: Any = None
         self.codes_key: Any = None
@@ -385,8 +384,7 @@ class _RenderAssetsCache:
         self.ui_key = None
         self.ui = None
         self.logos.clear()
-        self.emblem_key = None
-        self.emblem = None
+        self.emblems.clear()
         self.backdrop_key = None
         self.backdrop = None
         self.codes_key = None
@@ -436,8 +434,7 @@ class _RenderAssetsCache:
             self.ui = gui_assets.ForzaUI.of(isos)
             self.ui_key = key
             self.logos.clear()
-            self.emblem_key = None
-            self.emblem = None
+            self.emblems.clear()
         return self.ui, key
 
     def get_logo(self, ui: Any, name: str) -> Any:
@@ -447,14 +444,16 @@ class _RenderAssetsCache:
             self.logos[name] = gui_assets.logo_image(ui, name)
         return self.logos[name]
 
-    def get_emblem(self, ui: Any, ui_key: Any, template: bytes | None, gui_key: Any) -> bytes:
+    def get_emblem(self, ui: Any, ui_key: Any, template: bytes | None, gui_key: Any, game: str | None = None) -> bytes:
         from dsfforza.game import gui_assets
 
-        key = (ui_key, gui_key)
-        if self.emblem is None or self.emblem_key != key:
-            self.emblem, _ = gui_assets.emblem_dds(ui, template)
-            self.emblem_key = key
-        return self.emblem
+        game_key = (game or "").upper()
+        key = (ui_key, gui_key, game_key)
+        cached = self.emblems.get(key)
+        if cached is None:
+            cached, _ = gui_assets.emblem_dds(ui, template, game=game_key or None)
+            self.emblems[key] = cached
+        return cached
 
     def get_backdrop(self, gui_sp: Path, dsf: Path, fonts_path: Path) -> Any:
         from dsfforza.game import gui_assets
@@ -1457,7 +1456,7 @@ def _render_car_images(
     badge_img = gui_assets.badge_glyph(logo_img or gui_assets.maker_badge(group))
     plate_img = gui_assets.nameplate(t["model"])
     plate_img.kind = "plate"
-    emblem_bytes = _RENDER_CACHE.get_emblem(ui, ui_key, template, _RENDER_CACHE.template_key)
+    emblem_bytes = _RENDER_CACHE.get_emblem(ui, ui_key, template, _RENDER_CACHE.template_key, game=entry.get("game"))
 
     images: dict[str, bytes] = {
         dsfcar.BADGE: xds.png_bytes(badge_img.w, badge_img.h, bytearray(badge_img.px)),

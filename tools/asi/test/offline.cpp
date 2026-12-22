@@ -242,6 +242,7 @@ static int mismatch_test()
     CHECK(*(unsigned*)0x00E18B1C != 0x006C55A0);                       // big groups are their own set
     CHECK(*(unsigned*)(0x006C587C + 2) == 1000);                       // the list patch still applies
     CHECK(*(int*)0x0070D72B == (int)(0x00ADA7F0 - 0x0070D72F));        // hud: picture-slot calls vanilla
+    CHECK(*(BYTE*)0x00B41BC4 == 0x8B && *(BYTE*)0x00B41BCA == 0xFF);   // hud: sprite3d draw site vanilla
     CHECK(*(BYTE*)0x006C6855 == 0xE8 && *(int*)0x006C6856 != (int)(0x006C40C0 - 0x006C685A));  // text sites on
     CHECK(*(int*)0x00BB5B4D == (int)(0x00BB5710 - 0x00BB5B51) &&
           *(int*)0x00BB5BB6 == (int)(0x00BB5710 - 0x00BB5BBA) &&
@@ -450,9 +451,14 @@ int main(int argc, char** argv)
         CHECK(find(provider, nullptr, 0x1000 + 49, 0x2D00AA00) == 49);
     }
 
-    // HUD: ctor hook, and the garage card emblem hook (call + 3 NOPs over the itemState write).
+    // HUD: ctor hook, garage card emblem hooks (itemState, sprite3d draw, mesh2d draw & popup sites).
     CHECK(*(BYTE*)0x006C6855 == 0xE8 && *(BYTE*)0x007118A5 == 0xE8);
     CHECK(*(BYTE*)0x007118AA == 0x90 && *(BYTE*)0x007118AC == 0x90 && *(BYTE*)0x007118AD == 0x74);
+    CHECK(*(BYTE*)0x00B41BC4 == 0xE8 && *(BYTE*)0x00B41BC9 == 0x90 && *(BYTE*)0x00B41BCB == 0x90);
+    CHECK(*(BYTE*)0x00B35840 == 0xE8 && *(BYTE*)0x00B35845 == 0x90 && *(BYTE*)0x00B35847 == 0x90);
+    CHECK(*(BYTE*)0x0070F31E == 0xE8 && *(int*)0x0070F31F != (int)(0x006CC930 - 0x0070F323));
+    CHECK(*(BYTE*)0x0070F68E == 0xE8 && *(int*)0x0070F68F != (int)(0x006CC930 - 0x0070F693));
+    CHECK(*(BYTE*)0x00710636 == 0xE8 && *(int*)0x00710637 != (int)(0x006CC930 - 0x0071063B));
     CHECK(*(BYTE*)0x0070D72A == 0xE8 && *(int*)0x0070D72B != (int)(0x00ADA7F0 - 0x0070D72F));
     CHECK(mod_hud_cards_selftest() == 0);
     // The text length check of FUN_007215E0: a lone slot code keeps its length,

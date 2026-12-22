@@ -169,9 +169,13 @@ Phase 2 (`#452`): `src/dsfforza/build/dsfcar.py` (`uv run dsff car_package pack|
   Older packages without `source.builder` remain valid. `car_manager` reads it from each
   installed car's `car.json` (`status`, `status --json`, and the GUI Cars tab) without changing
   `manager.json` (format 2).
-- **Card emblem (`#510`):** `car_gui.generate` embeds the emblem carried by the majority of
-  enabled packages as `FORZA_LOGO_UID` (`f012ef7ef05a2e2d`) in `Fonts.fchunk` and sets
-  `GarageEmblem = 1` for those cars (packages without `emblem.dds` keep the SF disc).
+- **Card emblem (`#510`, `#918`):** each `.dsfcar` package embeds its own game's `emblem.dds`
+  (FM4 `Forza_Logo3.xds` or FH1 `Forza_Logo_PhotoMode.xds`). With capability
+  `hud.multi_emblem`, `car_gui.generate` deduplicates up to 12 distinct `emblem.dds` payloads
+  (most common in slot 1, writing `emblem <path>` and `emblem_slot <2..12> <path>` to
+  `glyphs.txt` or packing them into one `FORZA_LOGO_UID` atlas in legacy `Fonts.fchunk`) and
+  assigns `GarageEmblem = 1..12` per car; without `hud.multi_emblem`, it falls back to the
+  single majority emblem (`GarageEmblem = 1`). Packages without `emblem.dds` keep the SF disc.
 
 ## Manager
 
@@ -314,7 +318,8 @@ hundreds of bytes. Missing capabilities fall back cleanly to legacy generated co
 | --- | --- | --- | --- |
 | `archive.gui_pictures` | `pictures.txt` (`<name> <rel_dds>`) | `gui_virtual.cpp` + `mod_archive.cpp` | `0x005A13C4` (`h_spool_open`) + existing CHNK reader hooks (`h_poll`, `h_name`, `h_read_entry`, `h_load_mem`, `h_close`) |
 | `locale.strings` | `strings.txt` (`<id> <utf8_or_\uXXXX>`) | `mod_locale.cpp` | `0x008352B0` (`LookupById`), `0x00835320` (`LookupByWideStr`), `0x008353A0` (`LookupByStr`) |
-| `hud.fonts` | `glyphs.txt` (`glyph <code> <badge\|plate> <rel_png>`, `emblem <rel_dds>`) | `font_virtual.cpp` + `mod_archive.cpp` | `0x00496DC6` (async `.fchunk` open), `0x00497256` (sync `.fchunk` open) + existing CHNK reader hooks |
+| `hud.fonts` | `glyphs.txt` (`glyph <code> <badge\|plate> <rel_png>`, `emblem <rel_dds>`, `emblem_slot <2..12> <rel_dds>`) | `font_virtual.cpp` + `mod_archive.cpp` | `0x00496DC6` (async `.fchunk` open), `0x00497256` (sync `.fchunk` open) + existing CHNK reader hooks |
+| `hud.multi_emblem` | `glyphs.txt` (`emblem_slot <2..12>`) + `hud.lua` (`GarageEmblem = 1..12`) | `font_virtual.cpp` + `mod_hud.cpp` | `0x00B41BC4` (`CObjectSprite3D::Draw`), `0x00B35840` (`CObjectMesh2D::Draw`), `0x0070F31E`/`0x0070F68E`/`0x00710636` (`AfterBuyPopUp`) |
 
 - **Virtual `Install\gui.sp` (`archive.gui_pictures`):** `gui.sp` opens through the unified
   spool loader (`0x0059DE1E` -> `0x005A1160` -> `0x005A11E0` -> `call 0x008FC530` at

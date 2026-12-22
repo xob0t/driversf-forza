@@ -1018,3 +1018,95 @@ def test_studio_heldout_lighting_roundtrip_and_fit():
     target = np.clip(cr._linear_to_srgb(np.clip(lin, 0.0, 1.0)) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
     fitted = survey.fit_studio(basis, target)
     assert survey.studio_loss(basis, target.astype(np.float32), survey._tone_batch(target), fitted) < 0.02
+
+
+# --- multi-emblem atlas and per-game emblem extraction (#918) ----------------------------
+
+
+def test_pack_emblem_atlas_copies_dxt5_blocks_without_recompression():
+    """Issue #918: pack_emblem_atlas packs up to MAX_EMBLEMS distinct 512x256 DXT5 emblems
+    by raw 4x4 block copy into EMBLEM_SLOTS, keeping slot 0 identical to the input."""
+    from dsfforza.build import dsfcar
+
+    header = bytearray(128)
+    header[:4] = b"DDS "
+    header[4:8] = (124).to_bytes(4, "little")
+    header[12:16] = (256).to_bytes(4, "little")
+    header[16:20] = (512).to_bytes(4, "little")
+    header[84:88] = b"DXT5"
+
+    def make_emblem(tag: int) -> bytes:
+        body = bytearray(128 * 64 * 16)
+        bx0, by0, bw, bh = g.EMBLEM_BLOCK_SRC
+        for r in range(bh):
+            for c in range(bw):
+                off = ((by0 + r) * 128 + (bx0 + c)) * 16
+                body[off : off + 16] = bytes([(tag + r + c) & 0xFF]) * 16
+        return bytes(header) + bytes(body)
+
+    e1, e2, e3 = make_emblem(0x11), make_emblem(0x55), make_emblem(0x99)
+    assert g.pack_emblem_atlas([e1]) == e1
+    atlas = g.pack_emblem_atlas([e1, e2, e3])
+    assert len(atlas) == len(e1)
+    assert dsfcar.emblem_problems(atlas) == []
+
+    bx0, by0, bw, bh = g.EMBLEM_BLOCK_SRC
+    for slot, src in enumerate((e1, e2, e3)):
+        dbx, dby = g.EMBLEM_SLOTS[slot]
+        for r in range(bh):
+            src_off = 128 + ((by0 + r) * 128 + bx0) * 16
+            dst_off = 128 + ((dby + r) * 128 + dbx) * 16
+            assert atlas[dst_off : dst_off + bw * 16] == src[src_off : src_off + bw * 16]
+
+    try:
+        g.pack_emblem_atlas([e1] * (g.MAX_EMBLEMS + 1))
+        raise AssertionError("expected ValueError for more than MAX_EMBLEMS")
+    except ValueError:
+        pass
+
+
+def test_forza_emblem_logo_selects_fh1_or_fm4_with_fallback():
+    """Issue #918: FH1 uses FH1's Forza_Logo_PhotoMode.xds (or Footer_HorizonLogo.xds) from
+    FH1's own zip only, never FM4's same-named PhotoMode file; FM4 and default use Forza_Logo3."""
+
+    def swatch(tag: int) -> tuple[int, int, bytearray]:
+        return 4, 2, bytearray([tag, 0, 0, 255] * 8)
+
+    class FakeUI:
+        def __init__(
+            self, primary: dict[str, tuple[int, int, bytearray]], fallback: dict[str, tuple[int, int, bytearray]]
+        ):
+            self.primary = primary
+            self.fallback = fallback
+
+        def read(self, path: str):
+            return self.primary.get(path)
+
+        def _read_fallback(self, path: str):
+            return self.fallback.get(path)
+
+    ui_both = FakeUI(
+        {
+            g.FH1_EMBLEM_PATHS[0]: swatch(0xAA),
+            g.FH1_EMBLEM_PATHS[1]: swatch(0xBB),
+            g.FM4_EMBLEM_PATH: swatch(0xCC),
+        },
+        {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATH: swatch(0xEE)},
+    )
+    assert g.forza_emblem_logo(ui_both, "FH1").px[0] == 0xAA
+    assert g.forza_emblem_logo(ui_both, "FM4").px[0] == 0xCC
+    assert g.forza_emblem_logo(ui_both, None).px[0] == 0xCC
+
+    # FH1 missing PhotoMode falls back to Footer_HorizonLogo before text fallback.
+    ui_footer = FakeUI(
+        {g.FH1_EMBLEM_PATHS[1]: swatch(0xBB)},
+        {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATH: swatch(0xEE)},
+    )
+    assert g.forza_emblem_logo(ui_footer, "FH1").px[0] == 0xBB
+
+    # FM4-only install (primary has nothing): FH1 never borrows FM4's PhotoMode, falls back to badge.
+    ui_fm4_only = FakeUI({}, {g.FH1_EMBLEM_PATHS[0]: swatch(0xDD), g.FM4_EMBLEM_PATH: swatch(0xEE)})
+    fh1_fallback = g.forza_emblem_logo(ui_fm4_only, "FH1")
+    assert fh1_fallback.px[0] != 0xDD
+    assert fh1_fallback.w > 4
+    assert g.forza_emblem_logo(ui_fm4_only, "FM4").px[0] == 0xEE

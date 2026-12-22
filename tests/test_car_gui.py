@@ -519,3 +519,94 @@ class RuntimeGuiInjectionTest(unittest.TestCase):
         self.assertIn(r"media\san_franciscoAI.fchunk|dsfcars\traffic\san_franciscoAI.fchunk", redirect)
         self.assertFalse((self.game / car_gui.GENERATED / "gui.sp").exists())
         self.assertFalse((self.game / car_gui.GENERATED / "Fonts.fchunk").exists())
+
+
+class MultiEmblemTest(unittest.TestCase):
+    """Issue #918: with hud.multi_emblem, distinct per-game emblems get slots 1..12 in one
+    emblem atlas (runtime glyphs.txt `emblem` + `emblem_slot N` or legacy packed Fonts.fchunk);
+    without the capability, falls back to the majority emblem alone."""
+
+    def setUp(self):
+        from dsfforza.build import dsfcar
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.game = self.tmp / "game"
+        (self.game / "media").mkdir(parents=True)
+        (self.game / car_gui.FONTS).write_bytes(b"fonts")
+
+        header = bytearray(128)
+        header[:4] = b"DDS "
+        header[4:8] = (124).to_bytes(4, "little")
+        header[12:16] = (256).to_bytes(4, "little")
+        header[16:20] = (512).to_bytes(4, "little")
+        header[84:88] = b"DXT5"
+
+        def make_dds(tag: int) -> bytes:
+            body = bytearray(128 * 64 * 16)
+            bx0, by0, bw, bh = gui_assets.EMBLEM_BLOCK_SRC
+            for r in range(bh):
+                off = ((by0 + r) * 128 + bx0) * 16
+                body[off : off + bw * 16] = bytes([tag]) * (bw * 16)
+            return bytes(header) + bytes(body)
+
+        self.emb_fm4 = make_dds(0x11)
+        self.emb_fh1 = make_dds(0x22)
+        self.cars = []
+        specs = [
+            (7, "forza.fm4.FER_355_94", "FER_355_94", self.emb_fm4),
+            (8, "forza.fm4.FER_F40_87", "FER_F40_87", self.emb_fm4),
+            (9, "forza.fh1.FER_250GTO_62", "FER_250GTO_62", self.emb_fh1),
+        ]
+        for i, key, media, emb in specs:
+            folder = self.game / "dsfcars" / "cars" / key
+            folder.mkdir(parents=True)
+            (folder / dsfcar.EMBLEM).write_bytes(emb)
+            manifest = {"names": {"maker_group": "FERRARI", "model": media, "family": None}, "source": {"media": media}}
+            self.cars.append({"id": i, "key": key, "manifest": manifest, "folder": folder})
+        for name, value in (("vanilla_codes", ({}, {})), ("read_strings", {}), ("require_vanilla_stats", None)):
+            patcher = mock.patch.object(gui_assets, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _hud_emblem(self, car_id: int) -> int | None:
+        hud = (self.game / car_gui.HUD_LUA).read_text(encoding="utf-8")
+        line = next(line for line in hud.splitlines() if line.strip().startswith(f"[{car_id}] = "))
+        if "GarageEmblem = " not in line:
+            return None
+        return int(line.split("GarageEmblem = ", 1)[1].split(",", 1)[0].split("}", 1)[0].strip())
+
+    def test_runtime_multi_emblem_writes_emblem_and_emblem_slot(self):
+        caps = {car_gui.CAP_HUD_FONTS, car_gui.CAP_MULTI_EMBLEM}
+        with mock.patch.object(car_gui, "font_state", return_value=({65}, False)):
+            report = car_gui.generate(self.game, self.cars, log=lambda _: None, capabilities=caps)
+        self.assertEqual(report["emblems"], 2)
+        # Most common emblem (FM4, 2 cars) takes slot 1; FH1 (1 car) takes slot 2.
+        self.assertEqual((self._hud_emblem(7), self._hud_emblem(8), self._hud_emblem(9)), (1, 1, 2))
+        glyphs = (self.game / car_gui.GLYPHS_LIST).read_text(encoding="utf-8")
+        self.assertIn(r"emblem dsfcars\cars\forza.fm4.FER_355_94\emblem.dds", glyphs)
+        self.assertIn(r"emblem_slot 2 dsfcars\cars\forza.fh1.FER_250GTO_62\emblem.dds", glyphs)
+
+    def test_legacy_multi_emblem_packs_atlas(self):
+        def fake_add(*args):
+            args[1].write_bytes(b"copy")
+            return {}
+
+        with (
+            mock.patch.object(car_gui, "font_state", return_value=({65}, False)),
+            mock.patch.object(gui_assets, "add_glyphs", side_effect=fake_add) as add,
+        ):
+            report = car_gui.generate(self.game, self.cars, log=lambda _: None, capabilities={car_gui.CAP_MULTI_EMBLEM})
+        self.assertEqual(report["emblems"], 2)
+        self.assertEqual((self._hud_emblem(7), self._hud_emblem(8), self._hud_emblem(9)), (1, 1, 2))
+        packed = add.call_args.args[3][gui_assets.FORZA_LOGO_UID]
+        self.assertEqual(packed, gui_assets.pack_emblem_atlas([self.emb_fm4, self.emb_fh1]))
+
+    def test_without_multi_emblem_capability_falls_back_to_majority(self):
+        caps = {car_gui.CAP_HUD_FONTS}
+        with mock.patch.object(car_gui, "font_state", return_value=({65}, False)):
+            report = car_gui.generate(self.game, self.cars, log=lambda _: None, capabilities=caps)
+        self.assertEqual(report["emblems"], 1)
+        self.assertEqual((self._hud_emblem(7), self._hud_emblem(8), self._hud_emblem(9)), (1, 1, None))
+        glyphs = (self.game / car_gui.GLYPHS_LIST).read_text(encoding="utf-8")
+        self.assertIn(r"emblem dsfcars\cars\forza.fm4.FER_355_94\emblem.dds", glyphs)
+        self.assertFalse(any(line.startswith("emblem_slot ") for line in glyphs.splitlines()))

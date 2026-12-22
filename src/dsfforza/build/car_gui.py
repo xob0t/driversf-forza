@@ -15,12 +15,14 @@ with --wide-glyphs.
   plate glyph from plate.png (ModelGlyph, one per text) and a ModelName string;
 - the garage picture from picture.dds (Picture1 "dsfforza_<media>", the name register.lua
   checks a hud entry against);
-- GarageEmblem = 1 when the car's package carries the garage card emblem (emblem.dds,
-  dsfcar.EMBLEM) and the font has that texture (gui_assets.FORZA_LOGO_UID),
-  either already present or added from the packages. The plugin binds one texture for
-  that UID, so one emblem goes in: the one most enabled packages carry (every package of this
-  pipeline carries the same, the Forza logo from the discs); a car whose package carries another keeps
-  the SF disc. dsfcars.asi then shows the emblem on the car's garage card instead of the SF disc
+- GarageEmblem = 1..MAX_EMBLEMS when the car's package carries a garage card emblem
+  (emblem.dds, dsfcar.EMBLEM) and the font has that texture (gui_assets.FORZA_LOGO_UID),
+  either already present or added from the packages. With `hud.multi_emblem` in the plugin's
+  capabilities, up to gui_assets.MAX_EMBLEMS (12) distinct emblem payloads are deduplicated
+  (most common first in slot 1 at CARD_SF_BOX for backward compatibility) and packed into
+  one 512x256 FORZA_LOGO_UID atlas (either at runtime via `emblem` / `emblem_slot` lines in
+  glyphs.txt or in the generated Fonts.fchunk). Without `hud.multi_emblem`, only the single
+  most-common emblem goes in as GarageEmblem = 1; other packages keep the SF disc
   (research/gui-assets.md, "Garage card emblem").
 
 Codes and string IDs are taken where the game's current files have none: 16-bit codes from
@@ -51,6 +53,7 @@ LOCALE = Path("Locale")
 CAP_GUI_PICTURES = "archive.gui_pictures"
 CAP_LOCALE_STRINGS = "locale.strings"
 CAP_HUD_FONTS = "hud.fonts"
+CAP_MULTI_EMBLEM = "hud.multi_emblem"
 # The generated gui.sp is only ever read through dsfcars.asi ([archive] redirect_list), whose CHNK
 # reader takes up to [archive] max_entries root entries (tools/asi/dsfcars.ini; mod_archive.cpp
 # g_max_entries), so there is room for a SPOI per picture, as in the vanilla gui.sp. With the
@@ -151,7 +154,12 @@ def _image(data: bytes, kind: str):
 
 
 def _plan_entries(
-    cars: list[dict], strings: dict[int, str], used_codes: set[int], used_strings: set[int], *, emblem: set[int]
+    cars: list[dict],
+    strings: dict[int, str],
+    used_codes: set[int],
+    used_strings: set[int],
+    *,
+    emblem: set[int] | dict[int, int],
 ):
     """Plan HUD entries, glyph paths, new strings and picture paths without decoding images."""
     g = _gui()
@@ -164,6 +172,7 @@ def _plan_entries(
     glyph_paths: dict[int, tuple[str, Path]] = {}
     picture_paths: dict[str, Path] = {}
     hud: dict[int, dict] = {}
+    emblem_map = emblem if isinstance(emblem, dict) else dict.fromkeys(emblem, 1)
     for car in sorted(cars, key=lambda c: c["id"]):
         n, folder = car["manifest"]["names"], Path(car["folder"])
         media = car["manifest"].get("source", {}).get("media") or car["key"].rsplit(".", 1)[-1]
@@ -196,8 +205,9 @@ def _plan_entries(
             name = f"dsfforza_{media.lower()}"
             picture_paths[name] = folder / "picture.dds"
             entry["Picture1"] = name
-        if car["id"] in emblem:
-            entry[g.EMBLEM_FIELD] = 1
+        slot = emblem_map.get(car["id"])
+        if slot:
+            entry[g.EMBLEM_FIELD] = slot
         hud[car["id"]] = entry
     if code > 0xD800:
         raise SystemExit(f"16-bit glyph codes run into the UTF-16 surrogate range ({code:#x})")
@@ -206,9 +216,16 @@ def _plan_entries(
     return hud, glyph_paths, new_strings, picture_paths
 
 
-def plan(cars: list[dict], strings: dict[int, str], used_codes: set[int], used_strings: set[int], *, emblem: set[int]):
+def plan(
+    cars: list[dict],
+    strings: dict[int, str],
+    used_codes: set[int],
+    used_strings: set[int],
+    *,
+    emblem: set[int] | dict[int, int],
+):
     """({id: hud.lua entry}, {code: glyph Image}, {string ID: text}, {picture name: DDS}).
-    `emblem`: the IDs whose garage card shows the emblem (GarageEmblem)."""
+    `emblem`: the IDs (or {id: 1-based slot}) whose garage card shows an emblem (GarageEmblem)."""
     hud, glyph_paths, new_strings, picture_paths = _plan_entries(cars, strings, used_codes, used_strings, emblem=emblem)
     glyphs = {code: _image(path.read_bytes(), kind) for code, (kind, path) in glyph_paths.items()}
     pictures = {name: path.read_bytes() for name, path in picture_paths.items()}
@@ -309,16 +326,19 @@ def _write_strings_list(game: Path, new_strings: dict[int, str]) -> None:
     _fs.write_atomic(path, "\n".join(lines) + "\n")
 
 
-def _write_glyphs_list(game: Path, glyph_paths: dict[int, tuple[str, Path]], emblem_path: Path | None) -> None:
+def _write_glyphs_list(game: Path, glyph_paths: dict[int, tuple[str, Path]], emblem_paths: list[Path]) -> None:
     path = game / GLYPHS_LIST
-    if not glyph_paths and emblem_path is None:
+    if not glyph_paths and not emblem_paths:
         path.unlink(missing_ok=True)
         return
-    lines = ["# written by dsff car_manager: glyph <code> <badge|plate> <png_path> / emblem <dds_path>"]
+    lines = [
+        "# written by dsff car_manager: glyph <code> <badge|plate> <png_path> / emblem <dds_path> / emblem_slot <n> <dds_path>"
+    ]
     for code, (kind, png) in sorted(glyph_paths.items()):
         lines.append(f"glyph {code} {kind} {_rel_to_game(game, png)}")
-    if emblem_path is not None:
-        lines.append(f"emblem {_rel_to_game(game, emblem_path)}")
+    for idx, emb_path in enumerate(emblem_paths):
+        rel = _rel_to_game(game, emb_path)
+        lines.append(f"emblem {rel}" if idx == 0 else f"emblem_slot {idx + 1} {rel}")
     _fs.write_atomic(path, "\n".join(lines) + "\n")
 
 
@@ -351,21 +371,39 @@ def emblems(cars: list[dict]) -> dict[int, bytes]:
     return out
 
 
-def _select_emblem(cars: list[dict], *, has_emblem: bool, log) -> tuple[set[int], dict[bytes, bytes], Path | None]:
+def _select_emblems(
+    cars: list[dict], *, has_emblem: bool, multi: bool, log
+) -> tuple[dict[int, int], dict[bytes, bytes], list[Path]]:
     from dsfforza.build import dsfcar
 
     g = _gui()
     own = emblems(cars)
     if has_emblem:
-        return set(own), {}, None
+        return dict.fromkeys(own, 1), {}, []
     if not own:
-        return set(), {}, None
-    common = max(set(own.values()), key=list(own.values()).count)
-    shown = {i for i, data in own.items() if data == common}
-    emblem_car = next(c for c in sorted(cars, key=lambda x: x["id"]) if c["id"] in shown)
-    if len(shown) < len(own):
-        log(f"{len(own) - len(shown)} cars carry another garage card emblem: they keep the SF disc")
-    return shown, {g.FORZA_LOGO_UID: common}, Path(emblem_car["folder"]) / dsfcar.EMBLEM
+        return {}, {}, []
+    by_payload: dict[bytes, list[int]] = {}
+    for cid, data in sorted(own.items()):
+        by_payload.setdefault(data, []).append(cid)
+    # Most-common emblem first (slot 1 at CARD_SF_BOX for single-emblem / older-plugin compat);
+    # lowest car ID breaks ties deterministically.
+    ranked = sorted(by_payload.items(), key=lambda kv: (-len(kv[1]), kv[1][0]))
+    limit = g.MAX_EMBLEMS if multi else 1
+    chosen = ranked[:limit]
+    car_by_id = {c["id"]: c for c in cars}
+    slots: dict[int, int] = {}
+    paths: list[Path] = []
+    payloads: list[bytes] = []
+    for idx, (data, cids) in enumerate(chosen, start=1):
+        for cid in cids:
+            slots[cid] = idx
+        paths.append(Path(car_by_id[cids[0]]["folder"]) / dsfcar.EMBLEM)
+        payloads.append(data)
+    dropped = len(own) - len(slots)
+    if dropped:
+        log(f"{dropped} cars carry another garage card emblem: they keep the SF disc")
+    atlas = g.pack_emblem_atlas(payloads) if len(payloads) > 1 else payloads[0]
+    return slots, {g.FORZA_LOGO_UID: atlas}, paths
 
 
 def _commit_generated_dir(game: Path, staged: Path | None) -> None:
@@ -392,7 +430,7 @@ def _write_runtime_lists(
     picture_paths: dict[str, Path],
     new_strings: dict[int, str],
     glyph_paths: dict[int, tuple[str, Path]],
-    emblem_path: Path | None,
+    emblem_paths: list[Path],
 ) -> list[str]:
     runtime_parts: list[str] = []
     if rt_pictures:
@@ -406,7 +444,7 @@ def _write_runtime_lists(
     else:
         (game / STRINGS_LIST).unlink(missing_ok=True)
     if rt_fonts:
-        _write_glyphs_list(game, glyph_paths, emblem_path)
+        _write_glyphs_list(game, glyph_paths, emblem_paths)
         runtime_parts.append("Fonts.fchunk")
     else:
         (game / GLYPHS_LIST).unlink(missing_ok=True)
@@ -484,6 +522,7 @@ def generate(
     rt_pictures = CAP_GUI_PICTURES in caps
     rt_strings = CAP_LOCALE_STRINGS in caps
     rt_fonts = CAP_HUD_FONTS in caps
+    multi_emblem = CAP_MULTI_EMBLEM in caps
 
     langs = languages(base)
     strings_by_lang = {lang: _read_strings_cached(base / LOCALE / lang / "global.fchunk") for lang in langs}
@@ -493,7 +532,7 @@ def generate(
     for lang_strings in strings_by_lang.values():
         used_strings |= lang_strings.keys()
     codes, has_emblem = font_state(base / FONTS)
-    shown, textures, emblem_path = _select_emblem(cars, has_emblem=has_emblem, log=log)
+    shown, textures, emblem_paths = _select_emblems(cars, has_emblem=has_emblem, multi=multi_emblem, log=log)
 
     if rt_pictures or rt_fonts:
         hud, glyph_paths, new_strings, picture_paths = _plan_entries(cars, strings, codes, used_strings, emblem=shown)
@@ -505,7 +544,13 @@ def generate(
 
     n_pictures = len(picture_paths) if rt_pictures else len(pictures)
     n_glyphs = len(glyph_paths) if rt_fonts else len(glyphs)
-    report: dict = {"cars": len(cars), "glyphs": n_glyphs, "strings": len(new_strings), "emblem": bool(textures)}
+    report: dict = {
+        "cars": len(cars),
+        "glyphs": n_glyphs,
+        "strings": len(new_strings),
+        "emblem": bool(textures),
+        "emblems": len(emblem_paths),
+    }
 
     runtime_parts = _write_runtime_lists(
         game,
@@ -515,7 +560,7 @@ def generate(
         picture_paths=picture_paths,
         new_strings=new_strings,
         glyph_paths=glyph_paths,
-        emblem_path=emblem_path,
+        emblem_paths=emblem_paths,
     )
     staged, redirects = _stage_legacy_files(
         game,
@@ -533,8 +578,13 @@ def generate(
     if runtime_parts:
         report["runtime"] = runtime_parts
     via = f" (runtime: {', '.join(runtime_parts)})" if runtime_parts else ""
+    emblem_note = (
+        f", {len(emblem_paths)} garage card emblems"
+        if len(emblem_paths) > 1
+        else (", the garage card emblem" if textures else "")
+    )
     log(
         f"generated: {n_pictures} pictures, {n_glyphs} glyphs, {len(new_strings)} strings "
-        f"({len(langs)} languages){', the garage card emblem' if textures else ''} for {len(cars)} cars{via}"
+        f"({len(langs)} languages){emblem_note} for {len(cars)} cars{via}"
     )
     return report
