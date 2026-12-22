@@ -290,6 +290,10 @@ def section_rule(name: str) -> tuple[str, tuple]:
         return "side", (40, 41)
     if n.startswith("exhaust"):
         return "side", (136, 15)
+    # A front-door insert belongs to the same moving panel as its
+    # surround. Vanilla roles 31 and 32 are the two front doors.
+    if name in ("glassLF_fh4", "glassRF_fh4"):
+        return "side", (31, 32)
     if n == "glassf":
         return "glass", ("front",)
     if n == "glassr":

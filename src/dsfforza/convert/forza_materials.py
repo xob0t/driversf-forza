@@ -381,6 +381,8 @@ def glass_name(name: str) -> str:
     lexanLF/RF 69/70, lexanLR/RR 42/41, lexanLM/RM 13, lexanLHL/RHL 65,
     lexanLTL/RTL 39, lexanT 1), on glass materials."""
     n = name.lower()
+    if n.startswith("glass"):
+        return n.removesuffix("_fh4")  # one panel shared by a multi-piece FH4 window
     return "glass" + n[5:] if n.startswith("lexan") else n
 
 
