@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_lamps, paint
+from dsfforza.convert import active_aero, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, panel_animation
@@ -58,6 +58,7 @@ def reader():
     # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
     fh4_lamps.bind(ns)
+    fh4_paint.bind(ns)
     return ns
 
 
@@ -507,10 +508,15 @@ def role(kind, part, mat):
         return None
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
-    return ROLES.get(name, "interior" if section_name(kind, part) in ("interior", "steering_wheel") else "dsf_trim_art")
+    fallback = "interior" if section_name(kind, part) in ("interior", "steering_wheel") else "dsf_trim_art"
+    if fallback == "dsf_trim_art" and getattr(mat, "primary_paint", False):
+        fallback = "body_fh4"
+    return ROLES.get(name, fallback)
 
 
 def swatch(ns, mat):
+    if (colour := getattr(mat, "wheel_paint", None)) is not None:
+        return tuple(round(paint.linear_to_srgb(x) * 255) for x in colour[:3])
     keys = ns["ShaderParameterName"]
     params = mat.params.parameters
     # Named diffuse constants from the reference reader, then the glass tint.
@@ -832,7 +838,7 @@ def _wheel_models(lib, scene, source, size, hidden, *, rear):
     width, aspect, rim = size
     wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
     if wheel.draw_groups & 1:
-        model = lib.model(lib.read(wheel.path))
+        model = fh4_paint.apply(lib, wheel, wheel=True)
         model.set_weights(((rim - 10) / 14, (1 - width / 1000) / 0.9), 1)
         yield "Wheels", model, wheel.levels_of_detail, -width / 2000, rear
     # FH4 TireCompound morph basis. The paired LR model already contains
@@ -857,7 +863,7 @@ def models(lib, scene, cars, spec, *, hidden=()):
             continue
         if md.bone_name != "<root>":
             raise ValueError(md.bone_name)
-        yield kind, lib.model(lib.read(md.path)), md.levels_of_detail, 0, False
+        yield kind, fh4_paint.apply(lib, md), md.levels_of_detail, 0, False
     name = spec.tyre_model
     with zipfile.ZipFile(cars / "_library/scene/tires" / f"tire_{name}.zip") as z:
         common = f"tireL_{name}.modelbin"
