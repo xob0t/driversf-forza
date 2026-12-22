@@ -180,7 +180,7 @@ _add(DRL_IND, "drlinrorange drlinrred drlinrwhite slinrorange", "R")
 _add(FOG, "fogwhite fogred")
 # Lenses take their function from their colour and position (legacy non-native path only): red at
 # the rear is a tail lamp, amber an indicator, clear the nearest lamp of its cluster.
-_add(LENS, "detail_glass_red detail_glass_amber detail_glass_clear")
+_add(LENS, "detail_glass_red detail_glass_amber detail_glass_clear detail_glass_fh4")
 
 # FH1 emitting low-beam headlamp techniques (`dynamicLights2.x`, research/forza-lenses-re.md §2).
 # When an FH1 car has any of these, `head_light`/`head_light2` has no shader glow and is passive.

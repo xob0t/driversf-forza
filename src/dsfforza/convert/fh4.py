@@ -312,18 +312,6 @@ ROLES = {
     "amber_glass": "detail_glass_amber",
     "clear_glass": "detail_glass_clear",
     "clearglass": "detail_glass_clear",
-    "brakelights": "tail_light",
-    "turn_signal": "indicator_left",
-    "reverse_lights": "reverse_light",
-    "turnr": "indicator_right",
-    "reverse": "reverse_light",
-    "brake_and_headlight": "drlbrakered",
-    "turnl": "indicator_left",
-    "turnsignal": "indicator_left",
-    "hl": "oldhead",
-    "drl": "drlwhite",
-    "driving_lights": "tail_light",
-    "plate_light": "white_brake",
     "gls_sealedbeam_014": "glass",
     "gls_ridgesch1_003": "glass",
     "gls_patternch1_003": "glass",
@@ -336,6 +324,22 @@ ROLES = {
 
 # Functions explicitly named in FH4 lighting shader instances. CHMSL is the
 # centre high-mounted stop lamp. Unlabelled material slots remain unclassified.
+EMITTERS = {
+    "brakelights": "tail_light",
+    "turn_signal": "indicator_left",
+    "reverse_lights": "reverse_light",
+    "turnr": "indicator_right",
+    "reverse": "reverse_light",
+    "brake_and_headlight": "drlbrakered",
+    "turnl": "indicator_left",
+    "turnsignal": "indicator_left",
+    "hl": "oldhead",
+    "drl": "drlwhite",
+    "driving_lights": "tail_light",
+    "plate_light": "white_brake",
+}
+
+
 REAR_FUNCTIONS = {
     "(daytbra)": "drlbrakered",
     "(dayt)": "drlred",
@@ -408,6 +412,29 @@ def lamp_role(kind, part, name, shader):
     return None
 
 
+# PC glass shader tint on the light assembly's glass and lens meshes.
+# Keep emissive bulbs and LEGO's combined emitter/glass on their own routes.
+# See research/fh4-lenses.md.
+GLASS_TINT = 421910975
+LENS_SHADERS = {
+    "gls_ch1glossopacityemissive",
+    "gls_ch2glossopacityemissive",
+    "int_gls_ch1glossopacityemissive",
+    "glm_ch1bumpglass",
+    "rad_gls_ch2bumpglass",
+    "rad_glm_ch1bumpglass",
+}
+
+
+def lens(kind, part, mat):
+    return (
+        kind in ("PrimaryLights", "SecondaryLights")
+        and part.startswith(("glass", "lens"))
+        and mat.params.shader_name in LENS_SHADERS
+        and GLASS_TINT in mat.params.parameters
+    )
+
+
 def role(kind, part, mat):
     kind = part_type(kind)
     name = mat.name.lower().split("|")[0]
@@ -430,12 +457,16 @@ def role(kind, part, mat):
         return "cockpit_badge"
     if lamp := lamp_role(kind, part, name, mat.params.shader_name):
         return lamp
+    if name == "turn_signal" and part.endswith("r"):
+        return "indicator_right"
+    if name in EMITTERS:
+        return EMITTERS[name]
+    if lens(kind, part, mat):
+        return "detail_glass_fh4"
     if name in {"gls_clear", "backfacinggeo"}:
         return None
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
-    if name == "turn_signal" and part.endswith("r"):
-        return "indicator_right"
     return ROLES.get(name, "interior" if section_name(kind, part) in ("interior", "steering_wheel") else "dsf_trim_art")
 
 
@@ -452,7 +483,7 @@ def swatch(ns, mat):
         keys.UniqueBaseColorColorParam,
         keys.PaintColorGroupColorParam,
         keys.PaintColorColorParam,
-        421910975,  # RX-7 red_glass and amber_glass RGBA
+        GLASS_TINT,
         3272132913,  # RX-7 turn_signal and wheel_emblem RGBA
     ):
         if k in params:
@@ -547,7 +578,13 @@ class Sheets:
                 struct.pack_into("<I", data, 128, fmt - 1)
         return Image.open(io.BytesIO(data))
 
-    def uv(self, mat, model, start, count, *, samples=None, heater=False):
+    def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
+        if lamp_lens:
+            # The native filter multiplies by the sampled RGB. Encode the
+            # linear tint once for the Lights sRGB sampler.
+            tint = mat.params.parameters[GLASS_TINT].value
+            rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
+            return self.solid(rgb, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
         params = mat.params.parameters
         if gauge_art(mat):
@@ -580,6 +617,9 @@ class Sheets:
         if rgb is None:
             self.unresolved.add(name)
             rgb = (255, 255, 255)
+        return self.solid(rgb, count)
+
+    def solid(self, rgb, count):
         k = self.cells.setdefault(rgb, len(self.cells))
         if k >= 128:
             raise ValueError("too many source swatches")
@@ -882,7 +922,7 @@ def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
     return section_name(kind, part)
 
 
-def mesh_data(model, mesh, mat, part, shift, sheets):
+def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
     xyz, nrm, start, indices = decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
@@ -902,7 +942,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets):
     if heater or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
         source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
         xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
-    uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater)
+    uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
     vertices = [carbin.Vertex(tuple(p), u, u, tuple(n)) for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)]
     return xyz, vertices, indices, heater
 
@@ -938,7 +978,9 @@ def read_parts(lib, scene, cars, spec, sheets, sections, cabin, pivots, *, has_c
             lods = exterior_lods(mesh.levels_of_detail & mask)
             if not lods:
                 continue
-            xyz, vertices, indices, heater = mesh_data(model, mesh, mat, part, shift, sheets)
+            xyz, vertices, indices, heater = mesh_data(
+                model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4"
+            )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
                 continue
             if heater:

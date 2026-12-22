@@ -147,7 +147,7 @@ _add(
     "rinred indicator_left indicator_right drlwhite drlwhiteswitch drlred drlorange "
     "drlbrakered drlbrakeorange drlinlorange drlinrorange drlinlred drlinrred drlinlwhite "
     "drlinrwhite brinl brinr lindtailside rindtailside slorange slinlorange slinrorange "
-    "detail_glass_red detail_glass_clear detail_glass_amber lights_gls_tail_light "
+    "detail_glass_red detail_glass_clear detail_glass_amber detail_glass_fh4 lights_gls_tail_light "
     "lights_gls_reverse_light lights_gls_indicator_left lights_gls_indicator_right "
     "lights_gls_hidhead lights_gls_oldhead lights_gls_taillightst lights_gls_taillight2S lights_gls_noemit",
 )

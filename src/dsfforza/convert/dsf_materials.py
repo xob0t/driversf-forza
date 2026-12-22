@@ -2463,7 +2463,7 @@ class Texturing:
                 continue
             if m.family in self.filler and m.colour[3] < 128:
                 m.colour = tuple(self.filler[m.family][:3]) + (m.colour[3],)
-            colour = self._convert_texel(m.family, *m.colour)
+            colour = self._swatch_colour(m)
             self.solid_colours[("swatch",) + colour] = colour
         self.solid_colours[("paint",)] = self.plain
         for key, colour in (extra_solids or {}).items():
@@ -2694,11 +2694,18 @@ class Texturing:
             return fm.TRIM  # tiling/procedural lamp parts: untextured
         return m.role
 
+    def _swatch_colour(self, m: fm.SubMaterial):
+        # FH4 glass is a constant sRGB swatch from Sheets.uv. Only Xbox
+        # Lights texels need the Xenos PWL transfer in _convert_texel.
+        if m.technique == "detail_glass_fh4":
+            return m.colour
+        return self._convert_texel(m.family, *m.colour)
+
     def _has_cell(self, m: fm.SubMaterial) -> bool:
         """Whether a swatch has its colour cell: a subsection at a LOD plan() didn't lay
         out (the cockpit's shell of exterior sections) has none; a trim_art grey cell
         there gets a colour from _resolve all the same, and draws as shared trim."""
-        return m.colour is not None and ("swatch",) + self._convert_texel(m.family, *m.colour) in self.solids
+        return m.colour is not None and ("swatch",) + self._swatch_colour(m) in self.solids
 
     def solid_uv(self, key) -> tuple[float, float]:
         x, y = self.solids[key]
@@ -2729,7 +2736,7 @@ class Texturing:
 
             return _non_atlas
         if m.kind == "swatch":
-            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
+            key = ("swatch",) + self._swatch_colour(m)
             suv = self.solid_uv(key)
             if not dropped:
                 return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
@@ -2844,7 +2851,7 @@ class Texturing:
         if not is_atlas:
             return keep, np.stack((u, v), axis=2), None, (None,)
         if m.kind == "swatch":
-            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
+            key = ("swatch",) + self._swatch_colour(m)
             return keep, self.solid_uv(key), None, (key,)
         family = m.family
         regions = self.regions[family]
@@ -2892,7 +2899,7 @@ class Texturing:
         if not is_atlas_kind(self.material(section, sub)):
             return uvs, None
         if m.kind == "swatch":
-            key = ("swatch",) + self._convert_texel(m.family, *m.colour)
+            key = ("swatch",) + self._swatch_colour(m)
             return [self.solid_uv(key)] * len(uvs), key
         sub_own = self._sub_owners(id(sub))
         if isinstance(sub_own, int):
