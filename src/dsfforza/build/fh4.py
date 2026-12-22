@@ -89,7 +89,7 @@ def run(cars, out, spec):
         version = port_car.vehicle_spool.output_version(entries, memo, merged=True)
         with dest.open("wb") as handle:
             write_chunk(handle, stream, entries, version, memo)
-    ok, text = port_car.run_lint(dest, SPOOL, dsf, spec.host)
+    ok, text = port_car.run_lint(dest, SPOOL, dsf, spec.host, plain_glass=port_batch.plain_glass(report))
     print(text)
     if not ok:
         raise ValueError("Archive lint failed")
@@ -110,7 +110,8 @@ def run(cars, out, spec):
                     }
                 ],
             }
-        )
+        ),
+        encoding="utf-8",
     )
     return chunk, dsf
 
@@ -149,18 +150,55 @@ def preferred(base, additions):
     return [row for row in base if row["media"].casefold() not in media] + additions
 
 
-def stage(base, packages, out):
+def roster_plan(rows, old_ids, available):
+    """Keep FH4 first, then older packages in build order. Reuse identity before recycling a slot."""
+
+    def key(row):
+        return dsfcar.key_of(row["game"], row["media"])
+
+    ordered = sorted(rows, key=lambda row: row["game"] != "FH4")
+    if sum(row["game"] == "FH4" for row in ordered) > len(available):
+        raise ValueError("FH4 alone exceeds the available slots")
+    if len({r["media"].casefold() for r in ordered}) != len(ordered):
+        raise ValueError("Duplicate media in roster")
+    choose = ordered[: len(available)]
+    free = set(available)
+    ids = {}
+    for row in choose:
+        wanted = old_ids.get(key(row))
+        if wanted in free:
+            ids[key(row)] = wanted
+            free.remove(wanted)
+    for row in choose:
+        if key(row) in ids:
+            continue
+        # Inactive editions can already have their own reservations.
+        for game in ("FH4", "FH1", "FM4"):
+            prior = dsfcar.key_of(game, row["media"]).casefold()
+            candidates = [i for k, i in old_ids.items() if k.casefold() == prior and i in free]
+            if candidates:
+                ids[key(row)] = candidates[0]
+                free.remove(candidates[0])
+                break
+    previously_used = set(old_ids.values())
+    slots = iter(sorted((i for i in available if i in free), key=lambda i: i in previously_used))
+    for row in choose:
+        if key(row) not in ids:
+            ids[key(row)] = next(slots)
+    return choose, ids, ordered[len(choose) :]
+
+
+def stage(base, packages, out, *, roster_state=None):
     """Prepare an install-only roster. Never write to the input build or the game."""
     from dsfforza.build import install_ops
 
+    if not packages:
+        raise ValueError("No FH4 packages supplied")
     files, manifest = install_ops.check_build_packages(base)
     sources = {path.stem: path for path in files}
     additions = []
     title_marks = set()
     for path in packages:
-        errors = dsfcar.validate(path)
-        if errors:
-            raise ValueError(f"{path}: {errors}")
         data, _, images = dsfcar.read(path)
         source = data["source"]
         if "hud.multi_emblem" not in data["requires"]:
@@ -173,7 +211,18 @@ def stage(base, packages, out):
         additions.append({"game": source["game"], "media": source["media"], "name": data["names"]["display"]})
         sources[data["key"]] = path
     selected = preferred(manifest["cars"], additions)
+    if roster_state:
+        from dsfforza.build import car_manager
+
+        old_ids = json.loads(roster_state.read_text(encoding="utf-8"))["ids"]
+        blocked = car_manager.reserved_ids() | car_manager.archive_ids(game_paths.vanilla(None))
+        available = [i for i in car_manager.id_order() if i not in blocked]
+        selected, ids, omitted = roster_plan(selected, old_ids, available)
     out.mkdir(parents=True, exist_ok=False)
+    if roster_state:
+        (out / "roster-ids.json").write_text(json.dumps(ids, indent=2), encoding="utf-8")
+        (out / "omitted.json").write_text(json.dumps([row["media"] for row in omitted], indent=2), encoding="utf-8")
+        print(f"{len(omitted)} older cars left out for capacity. Review roster-ids.json before replacing reservations.")
     dest = out / "packages"
     dest.mkdir()
     rows = []
@@ -265,8 +314,6 @@ def database_spec(path, media, ordinal):
         if len(rows) != 1:
             raise ValueError(f"No unique Data_Car match for {media} ordinal {ordinal}")
         year, *sizes = rows[0]
-        if sizes[:3] != sizes[3:]:
-            raise ValueError("Staggered tyre sizes need separate front and rear wheel support")
         columns = {row[1].lower() for row in db.execute("PRAGMA table_info(List_UpgradeTireCompound)")}
         compound = None
         if "tiremodelname" in columns:
@@ -275,7 +322,7 @@ def database_spec(path, media, ordinal):
             ).fetchall()
             if len(stock) == 1:
                 compound = stock[0][0]
-        return year, tuple(sizes[:3]), compound
+        return year, tuple(sizes[:3]), tuple(sizes[3:]), compound
 
 
 def specification(args):
@@ -288,14 +335,17 @@ def specification(args):
     with zipfile.ZipFile(path) as z:
         ordinal = scene_file(reader(), z, args.car).ordinal
     if args.db:
-        year, tyre, model = database_spec(args.db, args.car, ordinal)
+        if args.rear_tyre:
+            raise ValueError("--rear-tyre requires --tyre")
+        year, tyre, rear_tyre, model = database_spec(args.db, args.car, ordinal)
         if args.year is not None and args.year != year:
             raise ValueError("Year disagrees with Data_Car")
         provenance = args.db.name
     else:
         year, tyre, model = args.year, tuple(args.tyre), None
+        rear_tyre = tuple(args.rear_tyre) if args.rear_tyre else tyre
         provenance = "manual"
-    if not year or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in tyre):
+    if not year or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in (*tyre, *rear_tyre)):
         raise ValueError("Provide the model year and a positive tyre size")
     if args.tyre_model:
         model = args.tyre_model
@@ -316,7 +366,92 @@ def specification(args):
         provenance,
         args.speed_kmh,
         args.tach_rpm,
+        rear_tyre,
     )
+
+
+def fleet_specs(rows):
+    """The fleet input is a JSON array of explicit report.fh4.specification records."""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Supply a nonempty list of FH4 specifications")
+    specs = []
+    seen = set()
+    for row in rows:
+        try:
+            spec = Spec(**row)
+        except TypeError as exc:
+            raise ValueError(f"Invalid specification: {exc}") from exc
+        for value in (spec.media, spec.tyre_model):
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+                raise ValueError("Expected archive and tyre model names without extensions")
+        if spec.media.casefold() in seen:
+            raise ValueError(f"Duplicate archive {spec.media}")
+        seen.add(spec.media.casefold())
+        for size in (spec.tyre, spec.tyre if spec.rear_tyre is None else spec.rear_tyre):
+            if not isinstance(size, list) or len(size) != 3 or not all(type(v) is int and v > 0 for v in size):
+                raise ValueError(f"Invalid tyre size for {spec.media}")
+        if not all(type(v) is int and v > 0 for v in (spec.year, spec.ordinal, spec.host)):
+            raise ValueError(f"Invalid year, ordinal or host for {spec.media}")
+        if not all(isinstance(v, str) and v.strip() for v in (spec.make, spec.model, spec.provenance)):
+            raise ValueError(f"Missing name or provenance for {spec.media}")
+        for v in (spec.speed_kmh, spec.tach_rpm):
+            if v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v <= 0):
+                raise ValueError(f"Invalid dial endpoint for {spec.media}")
+        specs.append(spec)
+    return specs
+
+
+def _fleet_worker(task):
+    import traceback
+
+    cars, out, spec = task
+    gentle.set_idle()
+    folder = out / "work" / spec.media
+    with (
+        (out / (spec.media + ".log")).open("w", encoding="utf-8") as log,
+        contextlib.redirect_stdout(log),
+        contextlib.redirect_stderr(log),
+    ):
+        try:
+            build_package(cars, folder, spec)
+            (path,) = (folder / "packages").glob("*.dsfcar")
+            (folder / "dngvehicles.sp").unlink()
+            path.replace(out / "packages" / path.name)
+        except Exception as exc:  # noqa: BLE001 - isolate each input, retain the full traceback
+            traceback.print_exc()
+            return spec.media, f"{type(exc).__name__}: {exc}"
+    return spec.media, None
+
+
+def fleet(cars, out, specs, jobs):
+    import multiprocessing
+
+    if jobs < 1:
+        raise ValueError("Expected a positive job count")
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "packages").mkdir()
+    # Native mesh and image buffers can outlive a conversion. Reclaim them
+    # before acquiring another pool slot, including after a failed archive.
+    results = {}
+    with multiprocessing.get_context("spawn").Pool(min(jobs, len(specs)), maxtasksperchild=1) as pool:
+        for name, failure in pool.imap_unordered(_fleet_worker, ((cars, out, spec) for spec in specs)):
+            results[name] = failure
+            print(f"{len(results)}/{len(specs)} {name} {'FAILED' if failure else 'OK'}", flush=True)
+    (out / "results.json").write_text(json.dumps(results, indent=2, sort_keys=True), encoding="utf-8")
+    if failures := sum(v is not None for v in results.values()):
+        raise ValueError(f"{failures} cars failed. See {out / 'results.json'} and the individual logs")
+
+
+def build_package(cars, out, spec):
+    backdrop, _ = gui.vanilla_backdrop_with_coverage(
+        jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
+    )
+    # Peak private memory during the FH4 fleet trial exceeded the disc
+    # worker allowance (1.1 GiB observed on the Lancer Evolution IX).
+    with jobpool.acquire("FH4 " + spec.media, 1400 << 20):
+        game_emblem = emblem(cars)
+        chunk, dsf = run(cars, out, spec)
+        package(chunk, dsf, out, backdrop, spec, game_emblem)
 
 
 def parser():
@@ -325,10 +460,19 @@ def parser():
     mix = commands.add_parser("stage", help="Create an install-only build, preferring FH4 for matching media names")
     mix.add_argument("--base", type=Path, required=True, help="Existing package build")
     mix.add_argument("--out", type=Path, required=True, help="Fresh staging directory")
-    mix.add_argument("packages", nargs="+", type=Path)
+    mix.add_argument(
+        "--roster-state",
+        type=Path,
+        help="Saved manager.json. Cap the roster to available IDs and prepare an explicit replacement ID map",
+    )
+    mix.add_argument("packages", nargs="+", type=Path, help="Package files or directories of FH4 packages")
     survey = commands.add_parser("list", help="Read scene identity, palette counts, spindles and clips as JSON")
     build = commands.add_parser("build", help="Build one standalone car from FH4 stock models")
-    for cmd in (survey, build):
+    batch = commands.add_parser("fleet", help="Convert a JSON array of explicit FH4 specifications")
+    batch.add_argument("--manifest", type=Path, required=True)
+    batch.add_argument("--out", type=Path, required=True, help="Fresh fleet output directory")
+    batch.add_argument("--jobs", type=int, default=1)
+    for cmd in (survey, build, batch):
         cmd.add_argument("cars", type=Path, help="FH4 media/cars folder")
     build.add_argument("--car", required=True, help="Archive stem, as listed")
     build.add_argument("--out", type=Path, required=True, help="Fresh local output directory")
@@ -337,7 +481,12 @@ def parser():
     build.add_argument("--model", required=True)
     build.add_argument("--year", type=int, help="Required with --tyre")
     src = build.add_mutually_exclusive_group(required=True)
-    src.add_argument("--tyre", type=int, nargs=3, metavar=("MM", "ASPECT", "INCHES"), help="Same size front and rear")
+    src.add_argument(
+        "--tyre", type=int, nargs=3, metavar=("MM", "ASPECT", "INCHES"), help="Front tyre, also rear by default"
+    )
+    build.add_argument(
+        "--rear-tyre", type=int, nargs=3, metavar=("MM", "ASPECT", "INCHES"), help="Rear size with --tyre"
+    )
     src.add_argument("--db", type=Path, help="Readable SQLite Data_Car table with matching media and ordinal")
     build.add_argument(
         "--tyre-model", help="Installed tire_<model>.zip suffix, required without a stock database selection"
@@ -356,21 +505,19 @@ def main(argv=None):
     try:
         if args.command == "stage":
             with jobpool.acquire("FH4 roster"):
-                stage(args.base, args.packages, args.out)
+                packages = [item for p in args.packages for item in (sorted(p.glob("*.dsfcar")) if p.is_dir() else [p])]
+                stage(args.base, packages, args.out, roster_state=args.roster_state)
             return
         if args.command == "list":
             with jobpool.acquire("FH4 inventory"):
                 print(json.dumps(list(inventory(args.cars)), indent=2))
             return
-        with jobpool.acquire("FH4 car", port_batch.WORKER_RAM):
+        if args.command == "fleet":
+            specs = fleet_specs(json.loads(args.manifest.read_text(encoding="utf-8-sig")))
+            fleet(args.cars, args.out, specs, args.jobs)
+            return
+        with jobpool.acquire("FH4 metadata"):
             spec = specification(args)
-            game_emblem = emblem(args.cars)
-            chunk, dsf = run(args.cars, args.out, spec)
-
-        backdrop, _ = gui.vanilla_backdrop_with_coverage(
-            jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
-        )
-        with jobpool.acquire("FH4 garage", port_batch.WORKER_RAM):
-            package(chunk, dsf, args.out, backdrop, spec, game_emblem)
+        build_package(args.cars, args.out, spec)
     except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, struct.error) as exc:
         p.error(str(exc))

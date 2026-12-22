@@ -233,13 +233,15 @@ class HostWheels:
     axles: dict = field(default_factory=dict)  # (kind, part) -> "front", "rear" or "both"
 
 
-def host_wheels(upvh_data: bytes, full_modl: bytes, exterior_modl: bytes | None = None) -> HostWheels:
+def host_wheels(
+    upvh_data: bytes, full_modl: bytes, exterior_modl: bytes | None = None, *, wheel_count: int = 4
+) -> HostWheels:
     from dsfforza.formats import upvh as upvh_mod
 
     h = upvh_mod.parse(upvh_data)
     hubs = [w[:3] for w in h.vec4s("wheels")]
-    if len(hubs) != 4:
-        raise ValueError(f"host has {len(hubs)} wheels; the converter needs 4")
+    if len(hubs) != wheel_count:
+        raise ValueError(f"host has {len(hubs)} wheels; the converter needs {wheel_count}")
     zs = [w[2] for w in hubs]
     full_ids = upvh_mod.modl_part_uids(full_modl)
     wheels = [r for r in h.records if r.type == 2]
@@ -257,7 +259,7 @@ def host_wheels(upvh_data: bytes, full_modl: bytes, exterior_modl: bytes | None 
         )
     if not full_parts:
         raise ValueError("no MODL part for the host's wheel records")
-    mid = sum(zs) / 4
+    mid = sum(zs) / len(zs)
     seen: dict = {}
     for r in wheels:
         if not 0 <= r.wheel < len(hubs):
@@ -268,7 +270,7 @@ def host_wheels(upvh_data: bytes, full_modl: bytes, exterior_modl: bytes | None 
         if exterior_modl is not None and 0 <= r.lod_link < len(links) and links[r.lod_link][1] in ext_ids:
             seen.setdefault((2, ext_ids.index(links[r.lod_link][1])), set()).add(axle)
     axles = {k: (v.pop() if len(v) == 1 else "both") for k, v in seen.items()}
-    return HostWheels(hubs, sum(w[1] for w in hubs) / 4, (max(zs) + min(zs)) / 2, full_parts, ext_parts, axles)
+    return HostWheels(hubs, sum(w[1] for w in hubs) / len(hubs), (max(zs) + min(zs)) / 2, full_parts, ext_parts, axles)
 
 
 # A host with one wheel part for both axles gets a second, rear wheel part when the rear tyre
@@ -395,8 +397,10 @@ def patch_hubs(
     hub_y: float,
     rear_half_track: float | None = None,
     rear_hub_y: float | None = None,
+    *,
+    middle: tuple[float, float] | None = None,
 ) -> tuple[bytes, int]:
-    """Move the four wheel hubs to (+-half_track, hub_y, front_z/rear_z) in the
+    """Move the wheel hubs to (+-half_track, hub_y, front_z/rear_z) in the
     host's hierarchy: the wheel table, every hinge pivot within 10 cm of a hub
     (the wheel hinges and the steering knuckles next to the front hubs, Desanne
     hinges 3 to 6, 14, 15), which move with their hub, and the wheel records'
@@ -410,6 +414,9 @@ def patch_hubs(
     h = upvh_mod.parse(upvh)
     data = bytearray(upvh)
     hubs = [w[:3] for w in h.vec4s("wheels")]
+    # Six-wheel truck UPVH tables have three left/right pairs. Their table
+    # order varies (284 and 286), so select the middle pair by longitudinal rank.
+    middle_ids = sorted(range(len(hubs)), key=lambda i: hubs[i][2])[2:4] if middle else []
     moves = []  # (old hub, offset)
     for n, (x, y, z) in enumerate(hubs):
         front = z > sum(w[2] for w in hubs) / len(hubs)
@@ -418,6 +425,8 @@ def patch_hubs(
             hub_y if front or rear_hub_y is None else rear_hub_y,
             front_z if front else rear_z,
         )
+        if n in middle_ids:
+            new = (math.copysign(middle[0], x), rear_hub_y if rear_hub_y is not None else hub_y, middle[1])
         moves.append(((x, y, z), tuple(b - a for a, b in zip((x, y, z), new))))
         struct.pack_into("<3f", data, h.offsets["wheels"] + n * 0x20, *new)
     patched = len(hubs)
@@ -509,6 +518,9 @@ def settle_wheels(stream, full: Entry, log=print) -> dict:
     data = payload(stream, upvh_entry)
     vo3d = VO3D.parse(payload(stream, vo3d_entry))
     hubs = [w[:3] for w in upvh_mod.parse(data).vec4s("wheels")]
+    if len(hubs) == 6:
+        # rest_offsets models two axles. Keep the scene pose for three axles.
+        return {"skipped": "three axles"}
     mid = sum(h[2] for h in hubs) / len(hubs)
     front = [h for h in hubs if h[2] > mid]
     rear = [h for h in hubs if h[2] <= mid]

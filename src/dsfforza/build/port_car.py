@@ -1583,7 +1583,9 @@ def lua_snippet(manifest: dict) -> str:
     return "\n".join(lines)
 
 
-def run_lint(out: Path, spool_id: int, dsf: Path, host: int, allow_shared: bool = False) -> tuple[bool, str]:
+def run_lint(
+    out: Path, spool_id: int, dsf: Path, host: int, allow_shared: bool = False, *, plain_glass: bool = False
+) -> tuple[bool, str]:
     """upvh.py lint: hierarchy/MODL consistency, UID shape, and (unless
     allow_shared) that the car neither shares a resource or part UID with
     another vehicle nor references one only another vehicle defines."""
@@ -1601,7 +1603,8 @@ def run_lint(out: Path, spool_id: int, dsf: Path, host: int, allow_shared: bool 
             "--source",
             str(host),
         ]
-        + (["--allow-shared"] if allow_shared else []),
+        + (["--allow-shared"] if allow_shared else [])
+        + (["--plain-glass"] if plain_glass else []),
         capture_output=True,
         text=True,
         check=False,

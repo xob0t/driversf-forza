@@ -28,6 +28,8 @@ param(
     [Parameter(ParameterSetName = 'Install')]
     [string]$Build,
     [Parameter(ParameterSetName = 'Install')]
+    [string]$RosterIds,
+    [Parameter(ParameterSetName = 'Install')]
     [string]$HookArchive,
     [Parameter(ParameterSetName = 'Install')]
     [string]$AsiLoader,
@@ -116,6 +118,7 @@ switch ($PSCmdlet.ParameterSetName) {
         if ($Download) { $pyArgs += '--download' }
         if ($SkipHook) { $pyArgs += '--skip-hook' }
         if ($WriteProfile) { $pyArgs += '--write-profile' }
+        if ($RosterIds) { $pyArgs += @('--roster-ids', (Resolve-ArgPath $RosterIds)) }
         if ($Force) { $pyArgs += '--force' }
         if ($DryRun) { $pyArgs += '--dry-run' }
     }

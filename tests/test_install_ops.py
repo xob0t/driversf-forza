@@ -151,6 +151,39 @@ class InstallOpsTest(unittest.TestCase):
         state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
         return {k[len("forza.fh1.") :]: c["id"] for k, c in state["cars"].items()}
 
+    def test_explicit_roster_ids_preflight_and_restore(self):
+        install_ops.install_build(self._opts(), log=lambda _: None)
+        before = _tree(self.game)
+        old = self._ids()
+        path = self.tmp / "ids.json"
+        a, b = "forza.fh1.CAR_A_10", "forza.fh1.CAR_B_10"
+
+        def apply(values, *, force=True, dry=False):
+            path.write_text(json.dumps(values), encoding="utf-8")
+            install_ops.install_build(self._opts(force=force, roster_ids=path, dry_run=dry), log=lambda _: None)
+
+        target = {a: 501, b: 500, "forza.fm4.RETIRED_01": 502}
+        with self.assertRaisesRegex(install_ops.InstallError, "requires --force"):
+            apply(target, force=False)
+        for bad in [
+            {a: 501},
+            {a: 501, b: 501},
+            {a: 1, b: 501},
+            {a: True, b: 501},
+            {a: 501, b: 1000},
+            {a: 501, a.lower(): 502, b: 500},
+        ]:
+            with self.assertRaises(install_ops.InstallError):
+                apply(bad)
+        apply(target, dry=True)
+        self.assertEqual(_tree(self.game), before)
+        apply(target)
+        self.assertEqual(self._ids(), {"CAR_A_10": 501, "CAR_B_10": 500})
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertEqual(state["ids"], target)
+        apply({"forza.fh1." + k: v for k, v in old.items()})
+        self.assertEqual(self._ids(), old)
+
     def test_extended_ids_checked_before_replacement(self):
         state = self.game / car_manager.CARS_DIR / car_manager.STATE
         state.parent.mkdir(parents=True)
@@ -167,6 +200,7 @@ class InstallOpsTest(unittest.TestCase):
                 with self.assertRaisesRegex(install_ops.InstallError, message):
                     install_ops.install_build(self._opts(force=True), log=lambda _: None)
                 self.assertEqual(_tree(self.game), before)
+
 
     def test_install_status_and_uninstall_with_foreign_bootstrap_and_hook(self):
         foreign_bootstrap = self.game / LUA / "bootstrap.lua"

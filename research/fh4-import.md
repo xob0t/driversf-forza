@@ -4,8 +4,8 @@ The optional `dsff fh4` command reads local stock FH4 models. It uses the
 [pinned reader and transforms](fh4-native.md) of the RX-7 experiment.
 Install that reader in the worktree's linked _ref folder. Supply a full
 media tree with the game UI. The FH1/FM4 disc planner does not discover
-FH4 automatically. This command builds one package and a test archive per
-run. Its stage command combines packages into an install-only build.
+FH4 automatically. Use build for one standalone archive, fleet for several packages and
+stage for a combined install-only build.
 
 ## Commands
 
@@ -18,7 +18,7 @@ unique stock List_UpgradeTireCompound.TireModelName may also supply that
 field. Otherwise specify the suffix of an installed tire_<model>.zip.
 The c selection below is experimental. The MX-5 run uses manual 205/45R17
 inputs to exercise a car absent from the older discs. Its exact in-game
-tyre specification remains unverified. Staggered database rows are rejected.
+tyre specification remains unverified. Staggered sizes come from both axle rows or an explicit --rear-tyre.
 
 ```powershell
 $cars = Join-Path $env:FH4_GAME_DIR 'media\cars'
@@ -43,6 +43,98 @@ for 722 active cars. Check available IDs and back up the save before a
 replacement. tools/install.ps1 needs -Force over an existing installation
 and does not back up saves. Use -DryRun first. Preserve -WriteProfile if
 already enabled. Neither list, build nor stage writes to the game.
+
+## Fleet and replacement IDs
+
+The fleet manifest is a local JSON array. Each element is the
+`fh4.specification` object from a successful standalone report. It includes
+media, ordinal, make, model, year, DSF host, front tyre, optional rear tyre,
+tyre model, provenance and both dial limits (null without evidence). The
+converter verifies the scene ordinal. Review dimensions and donors before
+running it. Supply only trusted local specs. No model names, dimensions or
+handling hosts are inferred by the batch command.
+
+```powershell
+$rows = @(Get-ChildItem out/crx/report.json,out/cmi/report.json | ForEach-Object {
+    (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).fh4.specification
+})
+ConvertTo-Json -InputObject $rows -Depth 8 | Set-Content out/cars.json -Encoding utf8
+uv run dsff fh4 fleet $cars --manifest out/cars.json --jobs 2 --out out/fleet
+```
+
+Each worker runs in a fresh process. It lints the merged archive, renders
+the garage card and validates the package before publishing it to packages/.
+Only the temporary merged archive is discarded on success. Inspect
+results.json, individual logs and work/<media>/report.json. Failures make
+the command exit nonzero. Rerun failed rows in a fresh output directory.
+
+By default staging retains all unrelated packages and the installer
+preserves its ID reservations. To replace a full roster, copy the current
+`dsfcars/cars/manager.json`, keep the exact installed package build, plugin
+and config, and back up the entire save directory including the garage
+side file before switching. Keep a separate JSON copy of the original
+manager's ids object, including inactive reservations. The installer's
+rollback of a failed new install cannot recreate the previous mod roster.
+
+```powershell
+uv run dsff fh4 stage --base out/previous --out out/mixed --roster-state out/backup/manager.json out/fleet/packages
+.\tools\install.ps1 -GamePath $env:DSF_GAME_DIR -Build out/mixed -RosterIds out/mixed/roster-ids.json -Force -WriteProfile -DryRun
+```
+
+Review omitted.json and roster-ids.json. Remove -DryRun to apply. Use
+-WriteProfile only if wanted. To switch back, supply the previous build,
+its plugin with -AsiPath, and the original ids object with -RosterIds.
+Save flags follow numeric IDs. Reusing a slot for a different car can
+transfer ownership or progress. Restore saved profile files separately
+only when intentionally reverting gameplay since the switch.
+
+With --roster-state, the available IDs come from the manager's order
+minus reserved and vanilla IDs. Keep every FH4 car, then take older
+packages in base manifest order. Match existing keys first, then old
+editions of the same media, then unused slots before recycling the rest.
+The installer reads a replacement map only with an explicit option and
+-Force. It checks coverage, uniqueness and availability before uninstall.
+
+## More stock variants (confirmed-static)
+
+* The 2003 Fairlady Z binds its four wheel models to hubLF/RF/LR/RR.
+  The 1954 XK120 names its steering mesh steering_wheel_a_LODS0 and binds
+  it to boneSteeringWheelSpindle. The Alfa P3 and Auto Union Type D use
+  Primary_lights and Secondary_lights. Use the same bindings after spelling
+  normalization. The Atom and Mono have only panes without a donor damage
+  window. Use the existing batch plain_glass decision for the lint option.
+* Rear wheel scale follows both Data_Car tyre triples or explicit sizes
+  through the existing wheel-part split. Wheelbase and outer tracks still
+  come from the FH4 scene. Only the Hennessey and the Mercedes 6x6 have
+  spindleLM/RM. UPVH wheel tables for 284 and 286 each have three pairs,
+  in different order. Rank by longitudinal coordinate and put the middle
+  pair at LM's longitudinal position and the LM to RM outer width less
+  tyre width. Require a six-wheel host. Both checks used host 284. Leave
+  these three axles at scene positions because the static compression
+  calculation covers two axles. Truck suspension, audio and handling
+  remain those of the DSF host.
+* DDS_HEADER_DXT10 at byte 128 records DXGI_FORMAT. BC1, BC2 and BC3
+  sRGB codes 72, 75 and 78 have the same blocks as 71, 74 and 77.
+  Retag a decoder copy to read the encoded bytes. For BC4_SNORM (81)
+  unpack signed endpoints and 16 three-bit selectors per block, decode
+  the D3D palette and clamp opacity to [0,1]. The Supra has multiple
+  rear heater maps. Preserve two-dimensional opacity in its own alpha
+  cell. The Corrado needs the coarsest LOD bit 64 counted in the atlas
+  plan. Divide each artwork rectangle across distinct active source
+  textures. This reduces resolution when several images share a family.
+* CarScene's car_window and car_windsheild shader names distinguish clear
+  window glass from ordinary gls_clear trim. Lighting roles come from
+  primary and secondary part bindings and named emissive materials. Examples
+  include the Vulcan's _custom_headhigh and _custom_tail, _tailbr on the
+  488 Pista, the exterior projector or glass on the brick cars and the Rip
+  Rod's front and tail light bars. These are partial functions. Channel
+  masks, coloured swatches, brake combinations and indicators remain
+  incomplete (#919, #926).
+* Preserve the full GR2 bone suffix. The Bond DB5 has numbered headlight
+  tracks and the fog-lamp cover follows boneHeadlightL_001 while its main
+  lamp is fixed. For a moving origin transform the sampled displacement
+  from the first key by the clip basis, alongside the existing relative
+  rotation. A fixed bezel does not acquire an unrelated panel hinge.
 
 ## Source evidence (confirmed-static)
 
@@ -139,8 +231,7 @@ All six passed archive lint and package validation. DSF host 278 supplies
 sound and handling for this experiment (#924). Lamp functions are partial
 (#926), with missing indicators on the 1990 RX-7, MX-5 and Impreza. The
 material fallback report lists 17 to 28 unresolved swatch names per car.
-The wheel finish, masks and trim need more work (#919). No evidence yet
-for full-roster compatibility.
+The wheel finish, masks and trim need more work (#919). See the fleet trial below for wider coverage.
 
 The run folders are out/tilerx, out/finalmi, out/finalfc, out/tilend,
 out/finalho and out/finalsub in table order. The triangle counts come
@@ -161,3 +252,71 @@ used identical port_batch selections and --gui --packages --jobs 2.
 render_compare diff in out/rc/review reported five unchanged and zero
 drawn differently (MAZ_RX7_97, MAZ_Miata_94, MAZ_RX7_90, NIS_370Z_10
 and MAZ_RX7SpiritR_02).
+
+## Fleet trial
+
+### Draw count (confirmed-runtime)
+
+In vm1-20261222-061158 the Chiron lost its rear body and the VelociRaptor
+its bed. The close exterior SBBH index counts at offset 0x3C were 234639
+and 197535. A single draw thus held 78213 and 65845 triangles respectively.
+Tested the 16-bit primitive-count boundary directly in vm1-20261222-062410.
+IDs 1 and 2 use the same Chiron vertex and index bytes. Each has two draws
+for that material. ID 1 splits after 65535 triangles, ID 2 after 65536.
+The first shows the whole body (observe-03,04). The second drops the first
+draw and shows the remainder (observe-10,12). The same split at 65535
+restores the Hennessey's bed (observe-19). Split scene draws at 3 times
+0xFFFF indices before writing DRSP and MODL. Keep the original vertex
+base, all indices in order, the material and flags. Each extra range
+costs one draw. No assumption about vertex count is needed.
+
+The local out/split-cars pass applied the same ranges to already converted
+chunks. It compared vertex and index buffers, material, base, first index
+and length against the original ranges before repackaging. The batch
+lint plan is out/split-plan.json. Clean builds of the Chiron, BMW i8 and
+Acura NSX in out/draw-controls have matching draw ranges and index bytes.
+The six pilot cars already fit. The largest of their draws has 55181
+triangles. The five FH1/FM4 controls from the earlier comparison also
+drew identically in out/rc/fleet.
+
+### Dashboard geometry and references (confirmed-static)
+
+A survey of all 783 scenes in out/dash-survey found one Dash mesh
+entirely outside both the outer wheel track and longitudinal wheel span.
+On PON_Firebird_68 the fplusinterior_LODS0 mesh with material f lies at
+x 6.914..6.921 and z -5.049..-5.004 metres. The car's own outer track is
+1.758 m and wheelbase 2.745 m. Exclude a dashboard component only if
+its indexed positions miss both spans. In out/fleet-recheck the garage
+picture then frames the car fully, without changing its camera.
+
+The Bone Shaker references a material in the Twin Mill archive. The
+Megane R26.R references ZeroBlack from the separate materialspg and
+shaderspg characters archives. The 650S Spider's alternate shared path
+has a different GUID from the installed library variant. Its full
+swatch filename, including GUID 3421df16-8859-4e0d-9f80-4ad4070918fb,
+has a unique match inside the base 650S archive. Require an exact
+filename in a sibling archive identified by the name prefix.
+
+### Source coverage
+
+Of 783 scene archives, 22 identify traffic by name and one is NUL_Car_00.
+The story flatbed also uses traffic_vehicle_opaque_emissive_consantf0g.
+Its InteriorCabin draw is civiliandriver and there is no player cabin.
+Exclude it from the player build. Story, promotional and special editions
+with different archive names count separately, even when they look alike.
+
+The Steam database did not provide readable stock rows. Beyond the six
+pilot cars, 268 source identities matched an older readable Data_Car by
+ordinal and media, six used the same media under a different ordinal,
+and the rest used explicit test donors in the local specifications.
+The older data include 128 front/rear size differences on the 274
+matched media. Use the base edition where its HE/PO name identifies
+one. Otherwise the local experiment ranks available donors by the
+sum of squared displacements of the four outer spindle faces after
+aligning axle midpoints. In metres this is the squared wheelbase
+difference plus half the sum of the two squared outer track differences.
+This selects a real donor for a test, with no claim of stock dimensions.
+The CLI requires explicit inputs. No donor table is distributed. The
+test compound is c, and DSF donors supply handling and audio (#924).
+Names come from existing packages, the [community ordinal list](https://github.com/addidotlol/FH4-Car-ID-List)
+or media labels. Archive suffixes and displayed years can differ.

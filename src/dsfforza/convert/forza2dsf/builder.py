@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from dsfforza.convert.dsf_common import (  # noqa: F401 - re-exported for forza2dsf.__init__
     MATERIAL_LAYOUT,
@@ -35,6 +35,30 @@ class Builder:
     # material UID -> (vertex stride, MODL flag): MATERIAL_LAYOUT plus this conversion's
     # host materials (convert shares one dict between its builders).
     layout: dict[bytes, tuple[int, int]] = field(default_factory=lambda: dict(MATERIAL_LAYOUT))
+
+    def split_scene_draws(self, part_lods: dict) -> None:
+        """Keep every index in order while fitting DSF's 16-bit primitive count."""
+        # Chiron, vm1-20261222-062410: 65,535 triangles visible, 65,536
+        # disappear with the same index buffer. research/fh4-import.md.
+        limit = 3 * 0xFFFF
+        groups = {}
+        for sub in self.subs:
+            if sub.index_count <= limit:
+                continue
+            groups[sub.uid] = [
+                replace(
+                    sub,
+                    uid=self.new_uid() if start else sub.uid,
+                    first_index=sub.first_index + start,
+                    index_count=min(limit, sub.index_count - start),
+                )
+                for start in range(0, sub.index_count, limit)
+            ]
+        if groups:
+            self.subs = [draw for sub in self.subs for draw in groups.get(sub.uid, [sub])]
+            for masks in part_lods.values():
+                for mask, subs in masks.items():
+                    masks[mask] = [draw for sub in subs for draw in groups.get(sub.uid, [sub])]
 
     def new_uid(self) -> bytes:
         """A vanilla-looking resource UID: [counter<<4] 0x12 [counter>>4] prefix[3]

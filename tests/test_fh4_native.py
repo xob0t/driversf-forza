@@ -138,6 +138,7 @@ class Native(unittest.TestCase):
                 make="ABC",
                 model="Car",
                 tyre=(205, 45, 17),
+                rear_tyre=None,
                 tyre_model="c",
                 host=1,
                 speed_kmh=None,
@@ -205,11 +206,10 @@ class Native(unittest.TestCase):
              INSERT INTO List_UpgradeTireCompound VALUES (7,0,'other'),(7,1,'WET_c');
             """)
             db.close()
-            self.assertEqual(command.database_spec(path, "test_01", 7), (2001, (195, 55, 15), "WET_c"))
+            self.assertEqual(command.database_spec(path, "test_01", 7), (2001, (195, 55, 15), (195, 55, 15), "WET_c"))
             with self.assertRaisesRegex(ValueError, "unique"):
                 command.database_spec(path, "TEST_01", 8)
-            with self.assertRaisesRegex(ValueError, "Staggered"):
-                command.database_spec(path, "TEST_02", 8)
+            self.assertEqual(command.database_spec(path, "TEST_02", 8), (2002, (195, 55, 15), (205, 50, 15), None))
 
     def test_source_atlas_scope_and_copy(self):
         folder = Path("fh4")
@@ -290,6 +290,180 @@ class Native(unittest.TestCase):
         a, b, c = points[triangles].transpose(1, 0, 2)
         self.assertAlmostEqual(np.cross(b - a, c - a)[:, 2].sum() / 2, 0.5)
         np.testing.assert_allclose(np.diff(uv[triangles], axis=1), 4 * np.diff(points[triangles, :2], axis=1))
+
+    def test_priority_preserves_ids_and_recycles_last(self):
+        rows = [
+            {"media": m, "game": g} for g, m in (("FM4", "Z"), ("FH4", "A"), ("FH4", "B"), ("FH1", "C"), ("FH4", "D"))
+        ]
+        old = {"forza.fh1.a": 5, "forza.fm4.Z": 6, "forza.fh4.B": 7, "forza.fh1.C": 8}
+        chosen, ids, omitted = command.roster_plan(rows, old, [5, 6, 7, 8])
+        self.assertEqual([r["media"] for r in chosen], ["A", "B", "D", "Z"])
+        self.assertEqual(ids, {"forza.fh4.A": 5, "forza.fm4.Z": 6, "forza.fh4.B": 7, "forza.fh4.D": 8})
+        self.assertEqual(omitted, [rows[3]])
+        self.assertEqual(command.roster_plan(rows, old, [5, 6, 7, 8, 9])[1]["forza.fh4.D"], 9)
+        with self.assertRaisesRegex(ValueError, "FH4 alone"):
+            command.roster_plan(rows, old, [1, 2])
+
+    def test_dashboard_must_be_outside_both_spans(self):
+        hubs = [(-1, 0, -2), (1, 0, 2)]
+        points = np.array([[6.91, 0.75, -5.05], [6.92, 0.79, -5.0], [0, 0, 0]])
+        self.assertTrue(probe.detached_dash(points, [0, 1], hubs))
+        self.assertFalse(probe.detached_dash(points, [0, 1, 2], hubs))
+        points[0, 0] = 0.5
+        self.assertFalse(probe.detached_dash(points, [0, 1], hubs))
+
+    def test_draw_limit_preserves_ranges_and_lod_references(self):
+        from dsfforza.convert.forza2dsf.builder import Builder, NewSub
+
+        b = Builder(bytes(4))
+        limit = 3 * 65535
+        a = NewSub(b.new_uid(), b"mat", 32, 150, 60, limit, 5)
+        c = NewSub(b.new_uid(), b"trim", 16, 30, 60 + limit, limit + 3, 4)
+        b.subs = [a, c]
+        lods = {0: {4: [a, c], 8: [c]}}
+        b.split_scene_draws(lods)
+        self.assertEqual([s.index_count for s in b.subs], [limit, limit, 3])
+        self.assertEqual(len({s.uid for s in b.subs}), 3)
+        self.assertEqual(lods[0][4], b.subs)
+        self.assertEqual(lods[0][8], b.subs[1:])
+        last = b.subs[-1]
+        self.assertEqual(
+            (last.first_index, last.base_vertex, last.material, last.flag), (60 + 2 * limit, 30, b"trim", 4)
+        )
+
+    def test_cross_archive_material_and_guid(self):
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            cars = Path(tmp)
+            name = "base_15_diff_3421df16-8859-4e0d-9f80-4ad4070918fb.swatchbin"
+            with zipfile.ZipFile(cars / "Base_15.zip", "w") as z:
+                z.writestr("textures/" + name, b"symbols")
+                z.writestr("materials/a.materialbin", b"base")
+            car = stack.enter_context(zipfile.ZipFile(cars / "Variant_15.zip", "w"))
+            lib = probe.Library(stack, cars, car, {"MaterialInstance": type("Material", (), {})}, "Variant_15")
+            self.assertEqual(lib.read("game:/media/cars/base_15/materials/a.materialbin"), b"base")
+            self.assertEqual(lib.read("game:/media/cars/_library/textures/alt/" + name), b"symbols")
+            with self.assertRaises(KeyError):
+                lib.read("game:/media/cars/_library/textures/alt/" + name.replace("3421", "1111"))
+
+    def test_fleet_specs(self):
+        row = {
+            "media": "CAR_One_16",
+            "ordinal": 1,
+            "make": "Car",
+            "model": "One",
+            "year": 2016,
+            "host": 278,
+            "tyre": [205, 55, 16],
+            "tyre_model": "c",
+            "provenance": "test",
+            "speed_kmh": None,
+            "tach_rpm": None,
+        }
+        self.assertEqual(command.fleet_specs([row])[0].media, row["media"])
+        for bad in (
+            {"media": "../tmp"},
+            {"tyre_model": "x/y"},
+            {"tyre": [205]},
+            {"rear_tyre": [0, 1, 2]},
+            {"year": True},
+        ):
+            with self.assertRaises(ValueError):
+                command.fleet_specs([row | bad])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            command.fleet_specs([row, row | {"media": "car_one_16"}])
+
+    def test_dxgi_srgb_relabels_only_the_decoder_copy(self):
+        data = bytearray(148)
+        data[84:88] = b"DX10"
+        for fmt in (72, 75, 78):
+            struct.pack_into("<I", data, 128, fmt)
+            sheet = probe.Sheets({"Texture": Obj(from_path=lambda _: Obj(buffer=data))})
+            with patch.object(Image, "open", side_effect=lambda file: file.getvalue()) as decoder:
+                relabelled = sheet.texture("art")
+            decoder.assert_called_once()
+            self.assertEqual(data[128], fmt)
+            self.assertEqual(relabelled[128], fmt - 1)
+
+    def test_spindle_layouts(self):
+        p = {"hubLF": (-1, 0, 2), "hubRF": (1, 0, 2), "hubLR": (-1, 0, -2), "hubRR": (1, 0, -2)}
+
+        def dims():
+            wheels = [Obj(bone_name=k, transform=[None, None, None, v]) for k, v in p.items()]
+            with (
+                patch.object(probe, "tyre_size", return_value=(0.4, 0.3)),
+                patch.object(probe, "tyre_centre", return_value=(0, 0, 0)),
+            ):
+                return probe.dimensions(Obj(part_wheels=Obj(models=wheels)), [])
+
+        self.assertIsNone(dims().middle_axle)
+        p["spindleLM"] = (-1, 0, -0.75)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            dims()
+        p["spindleRM"] = (1, 0, -0.75)
+        self.assertEqual(dims().middle_axle, (2, 0.75))
+
+    def test_variant_bindings(self):
+        model = Obj(skeleton=Obj(bones=[Obj(name="boneSteeringWheelSpindle")]))
+        self.assertEqual(
+            probe.section_for_mesh("Dash", "steering", model, Obj(bone_index=0), {}, articulated=False),
+            "steering_wheel",
+        )
+        self.assertEqual(probe.part_type("Primary_lights"), "PrimaryLights")
+        self.assertEqual(probe.part_type("Secondary_lights"), "SecondaryLights")
+        self.assertEqual(
+            probe.lamp_role(
+                "SecondaryLights", "taillightlbulbs", "gls_lightbulb_custom_tail", "gls_ch1glossopacityemissive"
+            ),
+            "drlred",
+        )
+        self.assertEqual(
+            probe.lamp_role(
+                "PrimaryLights", "headlightl", "lights_smooth_ch1_custom_headhigh", "lbk_ch1normal_ch1illumination"
+            ),
+            "oldhead",
+        )
+
+    def test_signed_mask(self):
+        header = bytearray(148)
+        struct.pack_into("<II", header, 12, 1, 4)
+        selectors = 0 | (1 << 3) | (6 << 6) | (7 << 9)
+        image = probe.signed_mask(header + struct.pack("<bb", -127, 127) + selectors.to_bytes(6, "little"))
+        self.assertEqual(list(image.tobytes()), [0, 255, 0, 255])
+
+    def test_sheet_plan_separates_different_art(self):
+        sheet = probe.Sheets(None)
+
+        def art(path):
+            return Obj(name="symbols", params=Obj(parameters={probe.DIFFUSE: Obj(path=path)}))
+
+        mats = [art("a"), art("b"), art("A")]
+        model = Obj(
+            materials=mats,
+            meshes=[Obj(material_id=i, render_pass=16, levels_of_detail=lod) for i, lod in enumerate((2, 64, 2))],
+            uvs=[[(0, 0), (1, 1)]],
+        )
+        sheet.plan([("Dash", model, 66, 0)])
+        with patch.object(sheet, "texture", return_value=Image.new("RGBA", (1, 1))):
+            a, b, c = [sheet.uv(mat, model, 0, 2) for mat in mats]
+        self.assertEqual(a, c)
+        self.assertLess(a[1][0], b[0][0])
+        self.assertEqual(len(sheet.images), 2)
+
+    def test_shader_bound_glass_and_lamps(self):
+        glass = Obj(name="gls_clear", params=Obj(shader_name="car_windsheild", parameters={}))
+        self.assertEqual(probe.role("Platform", "glassf", glass), "frontwindow")
+        self.assertEqual(
+            probe.lamp_role("PrimaryLights", "headlightl", "lbk_smoothchrome", "lighting_ch1normlite_ch1mask"),
+            "oldhead",
+        )
+        self.assertEqual(
+            probe.lamp_role("SecondaryLights", "taillightr", "reverser", "lighting_ch1simple"), "reverse_light"
+        )
+        self.assertEqual(
+            probe.lamp_role("SecondaryLights", "taillightl", "braketaill", "lighting_ch1simple"), "drlbrakered"
+        )
 
     def test_tiled_heater_stripes(self):
         points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], float)

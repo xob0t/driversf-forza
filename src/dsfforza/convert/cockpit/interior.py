@@ -1409,12 +1409,14 @@ def convert_interior(
                 "texture": [dplan.width, dplan.height],
                 "material": mat_uid.hex(),
             }
-        forza2dsf.rebuild_drsp(stream, drsp, builder_cur, keep_host_materials=True, templates=d_templates)
         part_lods = {mats.cabin_part: {INTERIOR_MASK: cabin}}
         if mats.needle_part is not None:
             part_lods[mats.needle_part] = {INTERIOR_MASK: n_subs}
         else:
             part_lods[mats.cabin_part][INTERIOR_MASK] = cabin + n_subs
+        if getattr(car, "scene", None) is not None:
+            builder_cur.split_scene_draws(part_lods)
+        forza2dsf.rebuild_drsp(stream, drsp, builder_cur, keep_host_materials=True, templates=d_templates)
         modl.payload = forza2dsf.rebuild_modl(host_modl, part_lods)
         sz = entry_size(mdxn)
         rsz = vehc_read_size(interior)

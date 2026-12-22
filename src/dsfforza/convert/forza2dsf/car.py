@@ -37,6 +37,7 @@ class SceneInputs:
     gauges: dict
     colours: list
     panel_groups: Callable | None = None
+    tyres: dict[str, tuple[float, float]] | None = None
 
 
 @dataclass
@@ -176,6 +177,8 @@ class CarDims:
     # The tyre's centre in the wheel model's frame. (0, 0, 0) on nearly every car; the
     # wheel is turned about it, not about the model's origin (tyre_centre).
     tyre_centre: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # FH4 LM/RM spindle outer track and longitudinal position in model space.
+    middle_axle: tuple[float, float] | None = None
 
     @property
     def track(self) -> float:

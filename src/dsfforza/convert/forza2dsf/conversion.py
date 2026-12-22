@@ -183,6 +183,7 @@ def convert(
             payload(stream, child(child(full, "NONR"), "UPVH")),
             payload(stream, child(child(full, "NONR"), "MODL")),
             payload(stream, child(child(exterior, "NONR"), "MODL")),
+            wheel_count=6 if dims.middle_axle else 4,
         )
 
     hw = read_wheels()
@@ -196,7 +197,7 @@ def convert(
     # differ (split_rear_wheel; the Jaguar XKR's rear tyre is 42 mm taller than its front).
     # The hubs stand the front tyres on Forza's ground; the rear hubs go to the rear track and
     # up or down by the radius difference, so all four tyres stand on the same ground.
-    tyres = axle_tyres(car.name, opts.gamedbs)
+    tyres = car.scene.tyres if getattr(car, "scene", None) is not None else axle_tyres(car.name, opts.gamedbs)
     fits = axle_fits(dims.radius, dims.tyre_width, tyres)
     rear_split = None
     if (
@@ -885,6 +886,8 @@ def convert(
                 sections = wheel_sections(0, part, lod, record=False)
                 calipers.bake(brakes, axle, arches[axle], sections, lod, part_fit(0, part))
             calipers.add_parts(builder, part_lods, min(opts.lods), tex_full, brakes, exterior=False)
+        if car.scene is not None:
+            builder.split_scene_draws(part_lods)
         full_twins = rebuild_drsp(
             stream,
             child(child(full, "MDXN"), "DRSP"),
@@ -902,6 +905,10 @@ def convert(
             optics_order=tex_full.optics_order if tex_full is not None else None,
         )
         upvh = child(nonr, "UPVH")
+        middle = None
+        if dims.middle_axle:
+            outer, model_z = dims.middle_axle
+            middle = ((outer - dims.tyre_width * rear_fit[0]) / 2, place.dz - model_z)
         upvh.payload, hubs = patch_hubs(
             payload(stream, upvh),
             axle_mid + dims.wheelbase / 2,
@@ -910,6 +917,7 @@ def convert(
             hw.hub_y,
             rear_half_track,
             rear_hub_y,
+            middle=middle,
         )
         rear_size = (dims.radius * rear_fit[1], dims.tyre_width * rear_fit[0])
         upvh.payload, sized = fit_wheel_collision(upvh.payload, (front_radius, front_width), rear_size)
@@ -1045,6 +1053,8 @@ def convert(
             }
         if brakes:
             calipers.add_parts(ext_builder, ext_lods, EXTERIOR_MASK, tex_ext, brakes, exterior=True)
+        if car.scene is not None:
+            ext_builder.split_scene_draws(ext_lods)
         ext_twins = rebuild_drsp(
             stream,
             child(child(exterior, "MDXN"), "DRSP"),

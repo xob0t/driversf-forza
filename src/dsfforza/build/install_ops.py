@@ -747,7 +747,35 @@ def _install_packages_parallel(manager, package_files: list[Path]) -> None:
             raise
 
 
-def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -> None:
+def _roster_ids(path: Path, files: list[Path], game: Path) -> dict[str, int]:
+    """An explicit full replacement ID map, validated before removing anything.
+
+    Allow inactive reservations so the previous roster can be restored exactly.
+    The normal install path never reads a map from a package or manifest.
+    """
+    from dsfforza.build import car_manager, dsfcar
+
+    try:
+        ids = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise InstallError(f"Invalid roster ID file {path}") from exc
+    if not isinstance(ids, dict) or not {p.stem for p in files}.issubset(ids):
+        raise InstallError("The roster ID map must cover every package")
+    available = (
+        set(car_manager.id_order()) - car_manager.reserved_ids() - car_manager.archive_ids(game / car_manager.ARCHIVE)
+    )
+    if any(
+        not dsfcar.KEY.fullmatch(key) or type(value) is not int or value not in available for key, value in ids.items()
+    ):
+        raise InstallError("Invalid package key or unavailable roster ID")
+    if len(set(ids.values())) != len(ids) or len({k.casefold() for k in ids}) != len(ids):
+        raise InstallError("Duplicate roster ID or case-insensitive key")
+    return ids
+
+
+def _install_car_packages(
+    game: Path, package_files: list[Path], *, roster_ids: dict[str, int] | None = None, log=print
+) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from dsfforza.build import car_manager, dsfcar
@@ -769,6 +797,10 @@ def _install_car_packages(game: Path, package_files: list[Path], *, log=print) -
         manager.require_plugin(all_requires, "install")
 
         with manager.batch(atomic=True):
+            if roster_ids is not None:
+                if manager.state["cars"]:
+                    raise InstallError("Cannot replace ID reservations while cars are still installed")
+                manager.state["ids"] = roster_ids.copy()
             if n_pkgs > 1:
                 _install_packages_parallel(manager, package_files)
             else:
@@ -1312,6 +1344,7 @@ class InstallOptions:
     dry_run: bool = False
     check_running: bool = True
     repo: Path = REPO
+    roster_ids: Path | None = None
 
 
 def _check_foreign_bootstrap_before(
@@ -1493,6 +1526,7 @@ def _apply_install(
     hook_dir: Path | None,
     *,
     has_lua_bootstrap: bool = False,
+    roster_ids: dict[str, int] | None = None,
     loader_check,
     log,
 ) -> dict[str, Any]:
@@ -1554,7 +1588,7 @@ def _apply_install(
                 "-- written by dsff install\nreturn { register = { writeProfile = true } }\n",
                 "Common\\UserLuaScripts\\dsfcars\\config.lua",
             )
-        _install_car_packages(game, package_files, log=log)
+        _install_car_packages(game, package_files, roster_ids=roster_ids, log=log)
         manifest["state"] = "installed"
         write_manifest(game, manifest)
     except BaseException:
@@ -1581,6 +1615,12 @@ def install_build(
 
     # Everything that can refuse the install runs before the game folder changes.
     package_files, _ = check_build_packages(opts.build)
+    roster_ids = None
+    if opts.roster_ids is not None:
+        if not opts.force:
+            raise InstallError("--roster-ids replaces all reservations and requires --force")
+        roster_ids = _roster_ids(opts.roster_ids, package_files, game)
+        log(f"Replacing the ID map with {len(roster_ids)} reservations. Save flags follow IDs.")
     asi_file, ini_text = resolve_plugin(opts.asi_path, package_files, repo=opts.repo)
     _check_install_ids(game, package_files, asi_file)
     has_lua_bootstrap = plugin_has_lua_bootstrap(asi_file)
@@ -1612,6 +1652,7 @@ def install_build(
             ini_text,
             hook_dir,
             has_lua_bootstrap=has_lua_bootstrap,
+            roster_ids=roster_ids,
             loader_check=loader_check,
             log=log,
         )
@@ -1649,6 +1690,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--download", action="store_true")
     p_inst.add_argument("--skip-hook", action="store_true")
     p_inst.add_argument("--write-profile", action="store_true")
+    p_inst.add_argument(
+        "--roster-ids",
+        type=Path,
+        help="Explicit JSON key-to-ID map replacing all reservations with --force. Save flags follow IDs.",
+    )
     p_inst.add_argument("--force", action="store_true")
     p_inst.add_argument("--dry-run", action="store_true")
 
@@ -1686,6 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
                 download=args.download,
                 skip_hook=args.skip_hook,
                 write_profile=args.write_profile,
+                roster_ids=args.roster_ids,
                 force=args.force,
                 dry_run=args.dry_run,
             )
