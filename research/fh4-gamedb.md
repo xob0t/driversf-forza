@@ -38,18 +38,22 @@ The 24-byte Horizon header integrity buffer signed by `header_mac` is:
 
 ```text
 u32 LE  data_bytes   (N * 0x20000)
-u8[16]  base_iv      (bytes 0x00..0x0F of file)
-u32 LE  pad_size     (bytes 0x10..0x13 of file)
+u8[16]  base_iv      (file bytes [0x00, 0x10))
+u32 LE  pad_size     (file bytes [0x10, 0x14))
 ```
 
 Computing TFIT AES-128-CMAC over those 24 bytes with the `GameDB` MAC key
-matches `header_mac` at `0x14..0x23`.
+matches `header_mac` at `[0x14, 0x24)`.
 
-## Layer 1: Arxan TransformIT white-box AES (confirmed-static)
+## Layer 1: Arxan TransformIT white-box AES (verified offline)
 
-`ForzaHorizon4.exe` instantiates
+RTTI in `ForzaHorizon4.exe` confirms on disk that the game instantiates
 `Crypto::TransformITCryptoProvider<nullkeywrapper, keywrapper_gamedb_decryptionkey, keywrapper_gamedb_mackey>`
-inside `Crypto::DecryptionStream`.
+inside `Crypto::DecryptionStream`. Because `.text` is Arxan-encrypted on disk
+(see below), the round structure and CBC/CMAC framing below are confirmed
+end-to-end offline against `media/stripped/gamedbRC.slt` (valid `header_mac`
+and `161 / 161` chunk CMACs) together with the unencrypted `.rdata` lookup
+tables.
 
 ### White-box block cipher
 
@@ -94,11 +98,13 @@ Initialize `prev = base_iv`. For each chunk `b` in `0 .. N - 1`:
    `0x87`, ISO/IEC 9797-1 method 2 `0x80` padding for non-multiple lengths such
    as the 24-byte header). It must equal `stored_mac`.
 
-## Layer 2: `ObfuscationStream` (confirmed-static)
+## Layer 2: `ObfuscationStream` (verified offline)
 
 After Layer 1 decrypts each `0x20000`-byte chunk `blk` at plaintext byte offset
 `offset = b * 0x20000`, `Crypto::ObfuscationStream<keywrapper_gamedb_obfuscationseed>`
-XORs every 4-byte little-endian word with a custom CRC-32 stream:
+(RTTI confirmed-static in `.rdata`; stream recurrence verified offline against
+the full decrypted SQLite image) XORs every 4-byte little-endian word with a
+custom CRC-32 stream:
 
 ```python
 step = (seed + (seed + 1) * (offset // 4)) & 0xFFFFFFFF
@@ -115,7 +121,7 @@ for i in range(0, len(blk), 4):
 Finally, write `0x20000` bytes for chunks `0 .. N - 2` and `0x20000 - pad_size`
 bytes for the final chunk `N - 1`.
 
-### Signed-`char` lookup underflow in `CustomCRC32` (confirmed-static)
+### Signed-`char` lookup underflow in `CustomCRC32` (table adjacency confirmed-static, indexing verified offline)
 
 `custom_crc32(value)` hashes the 4 little-endian bytes of `value` with the
 standard IEEE 802.3 CRC-32 polynomial `0xEDB88320`, mapping each byte through a
@@ -133,15 +139,16 @@ In FH4 (and earlier ForzaTech titles through FM6 Apex / FH3 / FM7), the C++
 indexing into `lowerAsciiTable` does not cast the byte to `uint8_t`, so values
 `0x80..0xFF` sign-extend to `-128..-1` and read **before** `lowerAsciiTable`.
 
-In `ForzaHorizon4.exe` (`1.478.564.0`), this is directly visible in `.data`:
+In `ForzaHorizon4.exe` (`1.478.564.0`), the two tables are contiguous on disk
+in `.data` (half-open RVA ranges `[start, end)`):
 
-- `.data` RVA `0x7479EB0..0x747A2B0` (1,024 bytes): standard `0xEDB88320`
+- `.data` RVA `[0x7479EB0, 0x747A2B0)` (1,024 bytes): standard `0xEDB88320`
   CRC-32 lookup table (`crc32_table[0..255]`, `u32` LE).
-- `.data` RVA `0x747A2B0..0x747A3B0` (256 bytes): `lowerAsciiTable`
+- `.data` RVA `[0x747A2B0, 0x747A3B0)` (256 bytes): `lowerAsciiTable`
   (`0x00..0xFF` with ASCII `A-Z` mapped to `a-z`).
 
 Because the two arrays are contiguous, negative indices `-128..-1` land at
-`.data` RVA `0x747A230..0x747A2AF`, which is literally `crc32_table[224..255]`
+`.data` RVA `[0x747A230, 0x747A2B0)`, which is literally `crc32_table[224..255]`
 in little-endian byte order. Therefore the effective 256-byte `crc_map` has no
 hidden state:
 
@@ -172,11 +179,11 @@ Inspected on Steam `ForzaHorizon4.exe` (`FileVersion 1.478.564.0`, PE timestamp
    function pointer (at `+0x20`), direction flag (`+0x30`), and `TFIT_key` size
    (`+0x40`):
 
-   | Context | Header RVA | Cipher fn VA | Dir | Key size | 84 × 1 KiB tables RVA | Affine / Nonlinear |
+   | Context | Header RVA | Cipher fn VA | Dir | Key size | 84 × 1 KiB tables RVA `[start, end)` | Affine / Nonlinear |
    | --- | --- | --- | --- | --- | --- | --- |
-   | CMAC (`iCMAC`) | `0x54B2700` | `0x142FDEB80` | `0` | `0x100` | `0x54B2750..0x54C7750` | 48 / 36 |
-   | Encrypt (`iAES`) | `0x54C7A30` | `0x142FEBE00` | `0` | `0x140` | `0x54C7A80..0x54DCA80` | 48 / 36 |
-   | Decrypt (`iAES`) | `0x54DCA80` | `0x142FF1E00` | `1` | `0x140` | `0x54DCAD0..0x54F1AD0` | 48 / 36 |
+   | CMAC (`iCMAC`) | `0x54B2700` | `0x142FDEB80` | `0` | `0x100` | `[0x54B2750, 0x54C7750)` | 48 / 36 |
+   | Encrypt (`iAES`) | `0x54C7A30` | `0x142FEBE00` | `0` | `0x140` | `[0x54C7A80, 0x54DCA80)` | 48 / 36 |
+   | Decrypt (`iAES`) | `0x54DCA80` | `0x142FF1E00` | `1` | `0x140` | `[0x54DCAD0, 0x54F1AD0)` | 48 / 36 |
 
    All 252 tables (`84 * 3`) match the FH4 TFIT table pool byte-for-byte.
 
@@ -185,7 +192,7 @@ Inspected on Steam `ForzaHorizon4.exe` (`FileVersion 1.478.564.0`, PE timestamp
 
 ### Encrypted on disk (Arxan GuardIT `.text`)
 
-Section 0 (`.text`, RVA `0x1000..0x4BB8200`) is encrypted on disk (entropy
+Section 0 (`.text`, RVA `[0x1000, 0x4BB8200)`) is encrypted on disk (entropy
 ~7.98 across 1,208 of 1,211 64 KiB blocks) and unpacked at startup by the Arxan
 stub entered from the PE entry point (`RVA 0x2C7717C`, `sub rsp, 0x28; call
 0x14304DD09`). Consequently, the following items are **not** present in
@@ -193,9 +200,9 @@ plaintext in the on-disk `.exe`:
 
 - The 17 × 16 decryption and 13 × 16 CMAC table-index schedules compiled into
   `0x142FF1E00` and `0x142FDEB80`.
-- The 272-byte decryption round keys (`TFIT_key + 0x10..0x11F`, returned by
+- The 272-byte decryption round keys (`TFIT_key + [0x10, 0x120)`, returned by
   `keywrapper_gamedb_decryptionkey` vtable slot 0 at `0x142B79AD0`).
-- The 208-byte MAC round keys (`TFIT_key + 0x10..0xDF`, returned by
+- The 208-byte MAC round keys (`TFIT_key + [0x10, 0xE0)`, returned by
   `keywrapper_gamedb_mackey` vtable slot 0 at `0x142B79AE0`).
 - The 4-byte `uint32_t` obfuscation seed (returned by
   `keywrapper_gamedb_obfuscationseed` vtable slot 0 at `0x143394520`).
@@ -211,30 +218,38 @@ To produce a local unencrypted copy (for example `out/db/fh4_gamedb.sqlite`)
 from an installed Steam FH4 copy without touching the game directory:
 
 1. **Using an external ForzaTech crypto tool:**
-   - [Doliman100/ForzaTech-crypto-tool](https://github.com/Doliman100/ForzaTech-crypto-tool)
-     (requires supplying FH4 keys separately) or
-     [DVS-code/Forza-Crypto-Tool](https://github.com/DVS-code/Forza-Crypto-Tool)
-     implements the exact TFIT + `ObfuscationStream` pipeline above, detects
-     `FH4 GameDB` automatically from the header CMAC, verifies all block MACs,
-     and outputs a standard SQLite 3 file.
-   - Example:
+   - [DVS-code/Forza-Crypto-Tool](https://github.com/DVS-code/Forza-Crypto-Tool)
+     or
+     [Doliman100/ForzaTech-crypto-tool](https://github.com/Doliman100/ForzaTech-crypto-tool)
+     (the latter requires supplying FH4 keys separately) implements the exact
+     TFIT + `ObfuscationStream` pipeline above, detects `FH4 GameDB`
+     automatically from the header CMAC, verifies all block MACs, and outputs a
+     standard SQLite 3 file.
+   - Example (`DVS-code/Forza-Crypto-Tool`):
 
      ```powershell
      ForzaCryptoTool decrypt "$env:FH4_GAME_DIR\media\stripped\gamedbRC.slt" -o out\db\fh4_gamedb.sqlite
      ```
 
+   - Example (`Doliman100/ForzaTech-crypto-tool`, `-m 1` decrypt is default):
+
+     ```powershell
+     CryptoTool.exe -i "$env:FH4_GAME_DIR\media\stripped\gamedbRC.slt" -o out\db\fh4_gamedb.sqlite
+     ```
+
 2. **Extracting keys directly from an unpacked local process:**
-   - Once Arxan finishes unpacking `.text` in memory, the three 16-byte
-     keywrapper getters (`0x142B79AD0`, `0x142B79AE0`, `0x143394520`) and the
-     two unrolled TFIT block functions (`0x142FF1E00`, `0x142FDEB80`) expose
-     the keys and table indices; combining them with the on-disk `.rdata`
-     tables (`0x54DCAD0`, `0x54B2750`) and `.data` CRC mapping (`0x7479EB0` /
-     `0x747A2B0`) decrypts `gamedbRC.slt` offline with the algorithm above.
+   - Once Arxan finishes unpacking `.text` in memory, the three keywrapper
+     getters (spaced `0x10` bytes apart in `.text`: `0x142B79AD0`,
+     `0x142B79AE0`, `0x143394520`) and the two unrolled TFIT block functions
+     (`0x142FF1E00`, `0x142FDEB80`) expose the keys and table indices;
+     combining them with the on-disk `.rdata` tables (`0x54DCAD0`, `0x54B2750`)
+     and `.data` CRC mapping (`0x7479EB0` / `0x747A2B0`) decrypts
+     `gamedbRC.slt` offline with the algorithm above.
 
 Note that this workflow is strictly offline and read-only: it never modifies
 `media/stripped/gamedbRC.slt` or patches `ForzaHorizon4.exe`.
 
-## Decrypted database verification (confirmed-runtime)
+## Decrypted database verification (confirmed-static, offline export)
 
 Tested on Steam FH4 `1.478.564.0` `media/stripped/gamedbRC.slt`
 (`21,105,204` bytes):
@@ -263,7 +278,8 @@ Tested on Steam FH4 `1.478.564.0` `media/stripped/gamedbRC.slt`
 ### Sample verified stock rows
 
 Joined via `Data_Car.Id = List_UpgradeTireCompound.Ordinal` (`IsStock = 1`) and
-`Data_Car.Id = List_UpgradeCarBody.Ordinal` (`IsStock = 1`) -> `Data_CarBody.Id`:
+`Data_Car.Id = List_UpgradeCarBody.Ordinal` (`IsStock = 1`) with
+`List_UpgradeCarBody.CarBodyID = Data_CarBody.Id`:
 
 | `Id` | `Year` | `MediaName` | Front tyre | Rear tyre | `TireModelName` | `ModelWheelbase` / Front / Rear outer track (m) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -304,18 +320,24 @@ FH4 `.str` files do **not** use the Xbox 360 `LSB2` format parsed by
 u8[2]   version             (0x00, 0x04)
 char[128] table_name        (null-padded ASCII, e.g. "Data_Car")
 u16     list_count          (2)
-u32[list_count] list_offsets
+u32[list_count] list_offsets (absolute file offsets)
 ```
 
 Each list at `list_offsets[i]` has:
 
 ```text
-u32     total_size          (header + entries + UTF-16LE buffer)
+u32     total_size          (count * 8 + buffer_size; excludes this 12-byte header)
 u32     buffer_size         (UTF-16LE text buffer size in bytes)
 u32     count               (number of entries)
-{ u32 hash, u32 byte_offset }[count]
-u8[buffer_size] utf16le_buffer  (null-terminated UTF-16LE strings)
+{ u32 hash, u32 byte_offset }[count]   (byte_offset is relative to utf16le_buffer)
+u8[buffer_size] utf16le_buffer         (null-terminated UTF-16LE strings)
 ```
+
+For example, in `Data_Car.str`, list 0 starts at `0x8C` with `count = 1,566`,
+`buffer_size = 44,580`, and `total_size = 1,566 * 8 + 44,580 = 57,108`, so
+list 1 begins immediately after at `0x8C + 12 + 57,108 = 0xDFAC`. Unlike Xbox
+360 `LSB2` (where `dsfforza.formats.forza_strings` multiplies offsets by 2 as
+UTF-16 code units), FH4 `byte_offset` is already in bytes.
 
 List `0` holds the localized text (for example `'RX-7'`, `'Mazda RX-7 ’97'`,
 `'Mazda'`); list `1` holds the symbolic string IDs (`'IDS_DisplayName_424'`,
