@@ -36,12 +36,22 @@ const uint16_t kCell = 99;
 const uint16_t kWideFirst = 0x100;
 const uint16_t kHudSlotCodes[] = {1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17};
 const uint32_t kMaxGlyphs = 4096;
-// Multi-emblem atlas layout matching gui_assets.EMBLEM_BLOCK_SRC / EMBLEM_SLOTS and
-// mod_hud.cpp kEmblemDx/Dy: 12 slots of 27x19 DXT5 blocks (108x76 px) in one 512x256 texture.
+// High-res multi-emblem atlas layout (#928) matching gui_assets.EMBLEM_ATLAS_SIZE / EMBLEM_TILE_SIZE
+// and mod_hud.cpp kEmblemDx/Dy: 12 slots of 412x292 px (103x73 DXT5 blocks) packed into one
+// 2048x1024 DXT5 atlas with a full 12-level mipmap chain. Scaling CARD_SF_BOX (242,2,345,75) by 4
+// aligns every slot exactly on 4x4 DXT5 blocks at (242 + dx, 2 + dy) with 36x28 px transparent
+// gutters between slots. Legacy 512x256 emblem.dds inputs are decoded from CARD_SF_BOX and upscaled.
 const uint32_t kMaxEmblems = 12;
+const uint32_t kLegacyAtlasW = 512, kLegacyAtlasH = 256;
+const uint32_t kSfBoxX0 = 242, kSfBoxY0 = 2, kSfBoxW = 103, kSfBoxH = 73;
+const uint32_t kTileW = kSfBoxW * 4, kTileH = kSfBoxH * 4;       // 412 x 292
+const uint32_t kTileBw = kTileW / 4, kTileBh = kTileH / 4;       // 103 x 73 DXT5 blocks
+const uint32_t kHiresAtlasW = 2048, kHiresAtlasH = 1024;
+const uint32_t kHiresAtlasMips = 12;                             // 2048x1024 down to 1x1
+const uint32_t kHiresAtlasPayload = 2796240u;                    // sum of max(1,w>>2)*max(1,h>>2)*16 over 12 mips
 const uint32_t kEmblemSrcBx = 60, kEmblemSrcBy = 0, kEmblemBw = 27, kEmblemBh = 19;
-const uint32_t kEmblemSlotBx[kMaxEmblems] = {60, 88, 32, 4, 60, 88, 32, 4, 60, 88, 32, 4};
-const uint32_t kEmblemSlotBy[kMaxEmblems] = {0, 0, 0, 0, 20, 20, 20, 20, 40, 40, 40, 40};
+const int kEmblemDx[kMaxEmblems] = {0, 112, -112, -224, 0, 112, -112, -224, 0, 112, -112, -224};
+const int kEmblemDy[kMaxEmblems] = {0, 0, 0, 0, 80, 80, 80, 80, 160, 160, 160, 160};
 
 const char kTexcName[] = "Texture";
 const uint8_t kTexcNameLen = 7;
@@ -571,6 +581,157 @@ void encode_dxt5_block(const uint8_t* rgba, uint32_t stride, uint8_t out[16])
     memcpy(out + 12, &cbits, 4);
 }
 
+void decode_dxt5_block(const uint8_t blk[16], uint8_t* rgba, uint32_t stride)
+{
+    uint8_t a0 = blk[0], a1 = blk[1];
+    uint8_t pal_a[8];
+    pal_a[0] = a0;
+    pal_a[1] = a1;
+    if (a0 > a1) {
+        for (int k = 1; k <= 6; k++) pal_a[k + 1] = (uint8_t)(((7 - k) * (int)a0 + k * (int)a1 + 3) / 7);
+    } else {
+        for (int k = 1; k <= 4; k++) pal_a[k + 1] = (uint8_t)(((5 - k) * (int)a0 + k * (int)a1 + 2) / 5);
+        pal_a[6] = 0;
+        pal_a[7] = 255;
+    }
+    uint64_t abits = 0;
+    for (int b = 0; b < 6; b++) abits |= (uint64_t)blk[2 + b] << (b * 8);
+
+    uint16_t c0 = (uint16_t)blk[8] | ((uint16_t)blk[9] << 8);
+    uint16_t c1 = (uint16_t)blk[10] | ((uint16_t)blk[11] << 8);
+    int pr[4], pg[4], pb[4];
+    unpack_rgb565(c0, &pr[0], &pg[0], &pb[0]);
+    unpack_rgb565(c1, &pr[1], &pg[1], &pb[1]);
+    if (c0 > c1) {
+        pr[2] = (2 * pr[0] + pr[1] + 1) / 3;
+        pg[2] = (2 * pg[0] + pg[1] + 1) / 3;
+        pb[2] = (2 * pb[0] + pb[1] + 1) / 3;
+        pr[3] = (pr[0] + 2 * pr[1] + 1) / 3;
+        pg[3] = (pg[0] + 2 * pg[1] + 1) / 3;
+        pb[3] = (pb[0] + 2 * pb[1] + 1) / 3;
+    } else {
+        pr[2] = (pr[0] + pr[1]) / 2;
+        pg[2] = (pg[0] + pg[1]) / 2;
+        pb[2] = (pb[0] + pb[1]) / 2;
+        pr[3] = pg[3] = pb[3] = 0;
+    }
+    uint32_t cbits = 0;
+    memcpy(&cbits, blk + 12, 4);
+
+    for (int i = 0; i < 16; i++) {
+        uint32_t ci = (cbits >> (i * 2)) & 3u;
+        uint32_t ai = (uint32_t)((abits >> (i * 3)) & 7u);
+        uint8_t* p = rgba + (i >> 2) * stride + (i & 3) * 4;
+        p[0] = (uint8_t)pr[ci];
+        p[1] = (uint8_t)pg[ci];
+        p[2] = (uint8_t)pb[ci];
+        p[3] = pal_a[ai];
+    }
+}
+
+// Premultiplied-alpha 2x2 box downsample (safe in-place when dst == src).
+void downsample_premul_2x(const uint8_t* src, uint32_t sw, uint32_t sh, uint8_t* dst)
+{
+    uint32_t dw = sw > 1 ? sw / 2 : 1;
+    uint32_t dh = sh > 1 ? sh / 2 : 1;
+    uint32_t fx = sw > 1 ? 2 : 1;
+    uint32_t fy = sh > 1 ? 2 : 1;
+    uint32_t cnt = fx * fy;
+    for (uint32_t y = 0; y < dh; y++) {
+        for (uint32_t x = 0; x < dw; x++) {
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            for (uint32_t dy = 0; dy < fy; dy++) {
+                const uint8_t* row = src + ((y * fy + dy) * sw + x * fx) * 4;
+                for (uint32_t dx = 0; dx < fx; dx++) {
+                    uint32_t a = row[dx * 4 + 3];
+                    sa += a;
+                    sr += (uint32_t)row[dx * 4 + 0] * a;
+                    sg += (uint32_t)row[dx * 4 + 1] * a;
+                    sb += (uint32_t)row[dx * 4 + 2] * a;
+                }
+            }
+            uint8_t* o = dst + (y * dw + x) * 4;
+            uint32_t oa = (sa + cnt / 2) / cnt;
+            if (sa > 0 && oa > 0) {
+                o[0] = (uint8_t)((sr + sa / 2) / sa);
+                o[1] = (uint8_t)((sg + sa / 2) / sa);
+                o[2] = (uint8_t)((sb + sa / 2) / sa);
+                o[3] = (uint8_t)oa;
+            } else {
+                o[0] = o[1] = o[2] = o[3] = 0;
+            }
+        }
+    }
+}
+
+// Premultiplied-alpha bilinear resize (used to upscale legacy 512x256 emblems into 2048x1024 slots).
+void upscale_premul_bilinear(const uint8_t* src, uint32_t sw, uint32_t sh, uint8_t* dst, uint32_t dw, uint32_t dh)
+{
+    for (uint32_t y = 0; y < dh; y++) {
+        float fy = ((float)y + 0.5f) * ((float)sh / (float)dh) - 0.5f;
+        if (fy < 0.0f) fy = 0.0f;
+        if (fy > (float)(sh - 1)) fy = (float)(sh - 1);
+        uint32_t y0 = (uint32_t)fy;
+        uint32_t y1 = (y0 + 1 < sh) ? y0 + 1 : y0;
+        float ty = fy - (float)y0;
+        float wy0 = 1.0f - ty, wy1 = ty;
+        for (uint32_t x = 0; x < dw; x++) {
+            float fx = ((float)x + 0.5f) * ((float)sw / (float)dw) - 0.5f;
+            if (fx < 0.0f) fx = 0.0f;
+            if (fx > (float)(sw - 1)) fx = (float)(sw - 1);
+            uint32_t x0 = (uint32_t)fx;
+            uint32_t x1 = (x0 + 1 < sw) ? x0 + 1 : x0;
+            float tx = fx - (float)x0;
+            float wx0 = 1.0f - tx, wx1 = tx;
+            const uint8_t* p00 = src + (y0 * sw + x0) * 4;
+            const uint8_t* p10 = src + (y0 * sw + x1) * 4;
+            const uint8_t* p01 = src + (y1 * sw + x0) * 4;
+            const uint8_t* p11 = src + (y1 * sw + x1) * 4;
+            float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+            float a00 = p00[3] * w00, a10 = p10[3] * w10, a01 = p01[3] * w01, a11 = p11[3] * w11;
+            float sa = a00 + a10 + a01 + a11;
+            uint8_t* o = dst + (y * dw + x) * 4;
+            if (sa > 0.5f) {
+                float r = (p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) / sa;
+                float g = (p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) / sa;
+                float b = (p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) / sa;
+                int ri = (int)(r + 0.5f), gi = (int)(g + 0.5f), bi = (int)(b + 0.5f), ai = (int)(sa + 0.5f);
+                o[0] = (uint8_t)(ri < 0 ? 0 : ri > 255 ? 255 : ri);
+                o[1] = (uint8_t)(gi < 0 ? 0 : gi > 255 ? 255 : gi);
+                o[2] = (uint8_t)(bi < 0 ? 0 : bi > 255 ? 255 : bi);
+                o[3] = (uint8_t)(ai < 0 ? 0 : ai > 255 ? 255 : ai);
+            } else {
+                o[0] = o[1] = o[2] = o[3] = 0;
+            }
+        }
+    }
+}
+
+void encode_dxt5_surface(const uint8_t* rgba, uint32_t w, uint32_t h, uint8_t* dst)
+{
+    uint32_t bw = (w >= 4) ? (w >> 2) : 1u;
+    uint32_t bh = (h >= 4) ? (h >> 2) : 1u;
+    if (w >= 4 && h >= 4 && (w & 3u) == 0 && (h & 3u) == 0) {
+        uint32_t stride = w * 4;
+        for (uint32_t by = 0; by < bh; by++) {
+            for (uint32_t bx = 0; bx < bw; bx++) {
+                encode_dxt5_block(rgba + (by * 4) * stride + (bx * 4) * 4, stride, dst);
+                dst += 16;
+            }
+        }
+        return;
+    }
+    uint8_t tile[4 * 4 * 4];
+    for (uint32_t y = 0; y < 4; y++) {
+        uint32_t sy = (y < h) ? y : (h - 1);
+        for (uint32_t x = 0; x < 4; x++) {
+            uint32_t sx = (x < w) ? x : (w - 1);
+            memcpy(tile + (y * 4 + x) * 4, rgba + (sy * w + sx) * 4, 4);
+        }
+    }
+    encode_dxt5_block(tile, 16, dst);
+}
+
 // ---- font state & CHNK helpers --------------------------------------------
 
 struct GlyphSpec {
@@ -777,16 +938,150 @@ void free_plan_all()
     g_drsp0_off = 0;
 }
 
-bool validate_emblem_dds(const uint8_t* data, uint32_t size)
+enum EmblemKind : uint8_t {
+    kEmblemNone = 0,
+    kEmblemTile412 = 1,    // compact high-res 412x292 DXT5 tile (120,432 B)
+    kEmblemLegacy512 = 2,  // legacy 512x256 DXT5 full-canvas (131,200 B)
+};
+
+EmblemKind validate_emblem_dds(const uint8_t* data, uint32_t size)
 {
-    if (size != 128u + 512u * 256u) return false;
+    if (size < 128u) return kEmblemNone;
     uint32_t magic = 0, h = 0, w = 0, mips = 0, fourcc = 0;
     memcpy(&magic, data + 0, 4);
     memcpy(&h, data + 12, 4);
     memcpy(&w, data + 16, 4);
     memcpy(&mips, data + 28, 4);
     memcpy(&fourcc, data + 84, 4);
-    return magic == kDDS && w == 512 && h == 256 && fourcc == kDXT5 && mips <= 1;
+    if (magic != kDDS || fourcc != kDXT5 || mips > 1) return kEmblemNone;
+    if (w == kTileW && h == kTileH && size == 128u + kTileW * kTileH) return kEmblemTile412;
+    if (w == kLegacyAtlasW && h == kLegacyAtlasH && size == 128u + kLegacyAtlasW * kLegacyAtlasH)
+        return kEmblemLegacy512;
+    return kEmblemNone;
+}
+
+bool build_hires_emblem_atlas(uint8_t* const loaded[kMaxEmblems],
+                              const EmblemKind kinds[kMaxEmblems],
+                              int first_loaded,
+                              uint8_t** out_dds,
+                              uint32_t* out_size)
+{
+    const uint32_t kTotalSize = 128u + kHiresAtlasPayload;
+    uint8_t* atlas = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kTotalSize);
+    uint8_t* mip1_rgba = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (kHiresAtlasW / 2) * (kHiresAtlasH / 2) * 4);
+    uint8_t* tile_rgba = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, kTileW * kTileH * 4);
+    uint8_t* half_rgba = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, (kTileW / 2) * (kTileH / 2) * 4);
+    uint8_t* legacy_blk_rgba = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, (kEmblemBw * 4) * (kEmblemBh * 4) * 4);
+    uint8_t* legacy_box_rgba = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, kSfBoxW * kSfBoxH * 4);
+    if (!atlas || !mip1_rgba || !tile_rgba || !half_rgba || !legacy_blk_rgba || !legacy_box_rgba) {
+        if (atlas) HeapFree(GetProcessHeap(), 0, atlas);
+        if (mip1_rgba) HeapFree(GetProcessHeap(), 0, mip1_rgba);
+        if (tile_rgba) HeapFree(GetProcessHeap(), 0, tile_rgba);
+        if (half_rgba) HeapFree(GetProcessHeap(), 0, half_rgba);
+        if (legacy_blk_rgba) HeapFree(GetProcessHeap(), 0, legacy_blk_rgba);
+        if (legacy_box_rgba) HeapFree(GetProcessHeap(), 0, legacy_box_rgba);
+        return false;
+    }
+
+    // 128-byte DDS header for 2048x1024 DXT5 with full 12-level mipmap chain (matches vanilla Fonts.fchunk).
+    memcpy(atlas, loaded[first_loaded], 128);
+    uint32_t dw_size = 124u, dw_flags = 0x000A1007u, dw_h = kHiresAtlasH, dw_w = kHiresAtlasW;
+    uint32_t dw_pitch = kHiresAtlasW * kHiresAtlasH, dw_depth = 0u, dw_mips = kHiresAtlasMips;
+    uint32_t pf_size = 32u, pf_flags = 4u, dw_caps = 0x00401008u, dw_caps2 = 0u;
+    memcpy(atlas + 0, &kDDS, 4);
+    memcpy(atlas + 4, &dw_size, 4);
+    memcpy(atlas + 8, &dw_flags, 4);
+    memcpy(atlas + 12, &dw_h, 4);
+    memcpy(atlas + 16, &dw_w, 4);
+    memcpy(atlas + 20, &dw_pitch, 4);
+    memcpy(atlas + 24, &dw_depth, 4);
+    memcpy(atlas + 28, &dw_mips, 4);
+    memcpy(atlas + 76, &pf_size, 4);
+    memcpy(atlas + 80, &pf_flags, 4);
+    memcpy(atlas + 84, &kDXT5, 4);
+    memcpy(atlas + 108, &dw_caps, 4);
+    memcpy(atlas + 112, &dw_caps2, 4);
+
+    const uint32_t kAtlasRowStride = (kHiresAtlasW / 4) * 16u;  // 512 * 16 = 8192 B
+    const uint32_t kTileRowStride = kTileBw * 16u;              // 103 * 16 = 1648 B
+    const uint32_t kMip1W = kHiresAtlasW / 2;                   // 1024
+    const uint32_t kHalfW = kTileW / 2, kHalfH = kTileH / 2;    // 206 x 146
+    uint8_t* mip0 = atlas + 128u;
+
+    for (uint32_t s = 0; s < kMaxEmblems; s++) {
+        if (!loaded[s] || kinds[s] == kEmblemNone) continue;
+        uint32_t dst_bx = (uint32_t)((int)kSfBoxX0 + kEmblemDx[s]);
+        uint32_t dst_by = (uint32_t)((int)kSfBoxY0 + kEmblemDy[s]);
+        if (kinds[s] == kEmblemTile412) {
+            // Mip 0: raw DXT5 block copy (zero recompression).
+            const uint8_t* src_blk = loaded[s] + 128u;
+            for (uint32_t r = 0; r < kTileBh; r++) {
+                memcpy(mip0 + (dst_by + r) * kAtlasRowStride + dst_bx * 16u, src_blk + r * kTileRowStride,
+                       kTileRowStride);
+            }
+            // Mip 1: decode tile -> premul 2x downsample into 206x146.
+            for (uint32_t by = 0; by < kTileBh; by++) {
+                for (uint32_t bx = 0; bx < kTileBw; bx++) {
+                    decode_dxt5_block(src_blk + (by * kTileBw + bx) * 16u,
+                                      tile_rgba + (by * 4 * kTileW + bx * 4) * 4, kTileW * 4);
+                }
+            }
+            downsample_premul_2x(tile_rgba, kTileW, kTileH, half_rgba);
+        } else {
+            // Legacy 512x256 emblem: decode CARD_SF_BOX (103x73), premul bilinear-upscale 4x (mip 0) & 2x (mip 1).
+            const uint32_t kLegRowStride = (kLegacyAtlasW / 4) * 16u;
+            const uint32_t kCovW = kEmblemBw * 4;
+            for (uint32_t by = 0; by < kEmblemBh; by++) {
+                for (uint32_t bx = 0; bx < kEmblemBw; bx++) {
+                    const uint8_t* blk =
+                        loaded[s] + 128u + (kEmblemSrcBy + by) * kLegRowStride + (kEmblemSrcBx + bx) * 16u;
+                    decode_dxt5_block(blk, legacy_blk_rgba + (by * 4 * kCovW + bx * 4) * 4, kCovW * 4);
+                }
+            }
+            const uint32_t ox = kSfBoxX0 - kEmblemSrcBx * 4;  // 2
+            const uint32_t oy = kSfBoxY0 - kEmblemSrcBy * 4;  // 2
+            for (uint32_t y = 0; y < kSfBoxH; y++) {
+                memcpy(legacy_box_rgba + y * kSfBoxW * 4, legacy_blk_rgba + ((oy + y) * kCovW + ox) * 4, kSfBoxW * 4);
+            }
+            upscale_premul_bilinear(legacy_box_rgba, kSfBoxW, kSfBoxH, tile_rgba, kTileW, kTileH);
+            for (uint32_t by = 0; by < kTileBh; by++) {
+                for (uint32_t bx = 0; bx < kTileBw; bx++) {
+                    encode_dxt5_block(tile_rgba + (by * 4 * kTileW + bx * 4) * 4, kTileW * 4,
+                                      mip0 + (dst_by + by) * kAtlasRowStride + (dst_bx + bx) * 16u);
+                }
+            }
+            upscale_premul_bilinear(legacy_box_rgba, kSfBoxW, kSfBoxH, half_rgba, kHalfW, kHalfH);
+        }
+        uint32_t sx1 = dst_bx * 2u, sy1 = dst_by * 2u;
+        for (uint32_t y = 0; y < kHalfH; y++) {
+            memcpy(mip1_rgba + ((sy1 + y) * kMip1W + sx1) * 4, half_rgba + y * kHalfW * 4, kHalfW * 4);
+        }
+    }
+
+    // Encode mips 1..11 in place from mip1_rgba (1024x512 down to 1x1).
+    uint8_t* dst_mip = mip0 + kHiresAtlasW * kHiresAtlasH;
+    uint32_t cw = kHiresAtlasW / 2, ch = kHiresAtlasH / 2;
+    for (uint32_t m = 1; m < kHiresAtlasMips; m++) {
+        uint32_t bw = (cw >= 4) ? (cw >> 2) : 1u;
+        uint32_t bh = (ch >= 4) ? (ch >> 2) : 1u;
+        encode_dxt5_surface(mip1_rgba, cw, ch, dst_mip);
+        dst_mip += bw * bh * 16u;
+        if (m + 1 < kHiresAtlasMips) {
+            downsample_premul_2x(mip1_rgba, cw, ch, mip1_rgba);
+            cw = (cw > 1) ? (cw >> 1) : 1u;
+            ch = (ch > 1) ? (ch >> 1) : 1u;
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, legacy_box_rgba);
+    HeapFree(GetProcessHeap(), 0, legacy_blk_rgba);
+    HeapFree(GetProcessHeap(), 0, half_rgba);
+    HeapFree(GetProcessHeap(), 0, tile_rgba);
+    HeapFree(GetProcessHeap(), 0, mip1_rgba);
+
+    *out_dds = atlas;
+    *out_size = kTotalSize;
+    return true;
 }
 
 }  // namespace
@@ -1074,20 +1369,22 @@ bool font_virtual_prepare(const char* fonts_path, FontVirtualPlan* out_plan)
             }
         }
 
-        // Load and pack emblem DDS slot(s) if listed and not already present in Fonts.fchunk.
+        // Load and pack emblem DDS slot(s) into one 2048x1024 12-mip FORZA_LOGO_UID atlas.
         bool add_emblem = false;
         uint32_t added_emblems = 0;
         if (g_emblem_spec_count > 0 && !has_logo_already) {
             uint8_t* loaded[kMaxEmblems] = {};
-            uint32_t loaded_sz[kMaxEmblems] = {};
+            EmblemKind kinds[kMaxEmblems] = {};
             int first_loaded = -1;
             for (uint32_t s = 0; s < kMaxEmblems; s++) {
                 if (!g_emblem_present[s]) continue;
                 uint8_t* emb = nullptr;
                 uint32_t emb_sz = 0;
-                if (read_file_all(g_emblem_paths[s], &emb, &emb_sz, 1u << 20) && validate_emblem_dds(emb, emb_sz)) {
+                EmblemKind kind = kEmblemNone;
+                if (read_file_all(g_emblem_paths[s], &emb, &emb_sz, 1u << 20) &&
+                    (kind = validate_emblem_dds(emb, emb_sz)) != kEmblemNone) {
                     loaded[s] = emb;
-                    loaded_sz[s] = emb_sz;
+                    kinds[s] = kind;
                     if (first_loaded < 0) first_loaded = (int)s;
                     added_emblems++;
                 } else {
@@ -1095,31 +1392,8 @@ bool font_virtual_prepare(const char* fonts_path, FontVirtualPlan* out_plan)
                     dsf_log("font_virtual: %s: invalid emblem DDS (slot %u); skipped", g_emblem_paths[s], s + 1);
                 }
             }
-            if (added_emblems == 1 && loaded[0]) {
-                // Single slot-1 emblem: pass through verbatim (bit-for-bit identical to legacy).
-                g_emblem_dds = loaded[0];
-                g_emblem_size = loaded_sz[0];
-                loaded[0] = nullptr;
-                add_emblem = true;
-            } else if (added_emblems > 0 && first_loaded >= 0) {
-                const uint32_t kAtlasSize = 128u + 512u * 256u;
-                const uint32_t kRowStride = 128u * 16u;  // 512px / 4 * 16B = 2048B
-                const uint32_t kCopyLen = kEmblemBw * 16u;
-                uint8_t* atlas = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kAtlasSize);
-                if (atlas) {
-                    memcpy(atlas, loaded[first_loaded], 128);
-                    for (uint32_t s = 0; s < kMaxEmblems; s++) {
-                        if (!loaded[s]) continue;
-                        for (uint32_t r = 0; r < kEmblemBh; r++) {
-                            uint32_t src_off = 128u + (kEmblemSrcBy + r) * kRowStride + kEmblemSrcBx * 16u;
-                            uint32_t dst_off = 128u + (kEmblemSlotBy[s] + r) * kRowStride + kEmblemSlotBx[s] * 16u;
-                            memcpy(atlas + dst_off, loaded[s] + src_off, kCopyLen);
-                        }
-                    }
-                    g_emblem_dds = atlas;
-                    g_emblem_size = kAtlasSize;
-                    add_emblem = true;
-                }
+            if (added_emblems > 0 && first_loaded >= 0) {
+                add_emblem = build_hires_emblem_atlas(loaded, kinds, first_loaded, &g_emblem_dds, &g_emblem_size);
             }
             for (uint32_t s = 0; s < kMaxEmblems; s++)
                 if (loaded[s]) HeapFree(GetProcessHeap(), 0, loaded[s]);
@@ -1719,25 +1993,34 @@ int font_virtual_selftest(const char* dir)
             HeapFree(GetProcessHeap(), 0, dbuf);
         }
 
-        // 3. Multi-emblem packing: emblem (slot 1) + emblem_slot 2 (slot 2) packed into one 512x256 FORZA_LOGO_UID.
+        // 3. Multi-emblem high-res packing (#928): compact 412x292 tile (slot 1) + legacy 512x256
+        // emblem (slot 2) packed into one 2048x1024 12-mip FORZA_LOGO_UID atlas.
         char emb2_path[MAX_PATH];
         _snprintf_s(emb2_path, sizeof emb2_path, _TRUNCATE, "%semblem2.dds", d);
-        uint8_t* e1 = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kEmbLen);
+        const uint32_t kTileLen = 128u + kTileW * kTileH;
+        uint8_t* e1 = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kTileLen);
         uint8_t* e2 = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kEmbLen);
         if (e1 && e2) {
-            const uint32_t kRowStride = 128u * 16u;
-            const uint32_t src_blk = 128u + kEmblemSrcBy * kRowStride + kEmblemSrcBx * 16u;
-            uint8_t* embs[2] = {e1, e2};
-            for (int i = 0; i < 2; i++) {
-                uint8_t* p = embs[i];
-                *(uint32_t*)(p + 0) = kDDS;
-                *(uint32_t*)(p + 12) = 256;
-                *(uint32_t*)(p + 16) = 512;
-                *(uint32_t*)(p + 84) = kDXT5;
-            }
-            memset(e1 + src_blk, 0x11, 16);
-            memset(e2 + src_blk, 0x22, 16);
-            write_bin(emb_path, e1, kEmbLen);
+            // Slot 1: 412x292 compact DXT5 tile with solid opaque red block at (0,0).
+            *(uint32_t*)(e1 + 0) = kDDS;
+            *(uint32_t*)(e1 + 4) = 124;
+            *(uint32_t*)(e1 + 12) = kTileH;
+            *(uint32_t*)(e1 + 16) = kTileW;
+            *(uint32_t*)(e1 + 84) = kDXT5;
+            uint8_t red_blk[16] = {0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+            memcpy(e1 + 128u, red_blk, 16);
+
+            // Slot 2: legacy 512x256 DXT5 canvas with solid opaque green block covering CARD_SF_BOX (60,0).
+            *(uint32_t*)(e2 + 0) = kDDS;
+            *(uint32_t*)(e2 + 4) = 124;
+            *(uint32_t*)(e2 + 12) = kLegacyAtlasH;
+            *(uint32_t*)(e2 + 16) = kLegacyAtlasW;
+            *(uint32_t*)(e2 + 84) = kDXT5;
+            const uint32_t kLegRowStride = (kLegacyAtlasW / 4) * 16u;
+            uint8_t grn_blk[16] = {0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0xE0, 0x07, 0xE0, 0x07, 0, 0, 0, 0};
+            memcpy(e2 + 128u + kEmblemSrcBy * kLegRowStride + kEmblemSrcBx * 16u, grn_blk, 16);
+
+            write_bin(emb_path, e1, kTileLen);
             write_bin(emb2_path, e2, kEmbLen);
             const char* multi_txt =
                 "glyph 256 badge badge.png\n"
@@ -1748,7 +2031,8 @@ int font_virtual_selftest(const char* dir)
             FontVirtualPlan mplan = {};
             FV_CHECK(font_virtual_prepare(fnt_path, &mplan));
             FV_CHECK(mplan.active && mplan.added_emblem && mplan.added_emblems == 2);
-            // Still a single FORZA_LOGO_UID TEXC carrying slot 1 at (60, 0) and slot 2 at (88, 0).
+            // Single 2048x1024 12-mip FORZA_LOGO_UID TEXC carrying slot 1 raw-copied at (242, 2)
+            // and slot 2 upscaled into (354, 2), plus non-zero mip 1 payload.
             uint32_t mdcap = mplan.drsp0_new_size + 2048;
             uint8_t* mdbuf = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, mdcap);
             FV_CHECK(mdbuf && font_virtual_build_drsp0(fnt_path, mdbuf, mdcap));
@@ -1756,9 +2040,25 @@ int font_virtual_selftest(const char* dir)
                 FV_CHECK(*(uint32_t*)(mdbuf + 8) == 4);  // still 3 TEXC + 1 MDID
                 ChnkEntry* de = (ChnkEntry*)(mdbuf + 16);
                 const uint8_t* dds = mdbuf + de[2].offset + 0x40u;  // TEXC -> DXTC payload
-                uint32_t s0 = 128u + kEmblemSlotBy[0] * kRowStride + kEmblemSlotBx[0] * 16u;
-                uint32_t s1 = 128u + kEmblemSlotBy[1] * kRowStride + kEmblemSlotBx[1] * 16u;
-                FV_CHECK(dds[s0] == 0x11 && dds[s1] == 0x22);
+                FV_CHECK(*(uint32_t*)(dds + 8) == 0x000A1007u && *(uint32_t*)(dds + 12) == kHiresAtlasH &&
+                         *(uint32_t*)(dds + 16) == kHiresAtlasW && *(uint32_t*)(dds + 28) == kHiresAtlasMips &&
+                         *(uint32_t*)(dds + 108) == 0x00401008u);
+                const uint32_t kAtlasStride = (kHiresAtlasW / 4) * 16u;
+                uint32_t s0 = 128u + (kSfBoxY0 + kEmblemDy[0]) * kAtlasStride + (kSfBoxX0 + kEmblemDx[0]) * 16u;
+                uint32_t s1 = 128u + (kSfBoxY0 + kEmblemDy[1]) * kAtlasStride + (kSfBoxX0 + kEmblemDx[1]) * 16u;
+                FV_CHECK(memcmp(dds + s0, red_blk, 16) == 0);
+                // Slot 2 (legacy upscaled) has opaque green block at (354, 2).
+                uint8_t dec2[4 * 4 * 4] = {};
+                decode_dxt5_block(dds + s1, dec2, 16);
+                FV_CHECK(dec2[1] > 200 && dec2[3] == 255);
+                // Mip 1 (1024x512) has red at slot 0's mip-1 block (121, 1) and zero in the gutter between slots.
+                const uint8_t* mip1 = dds + 128u + kHiresAtlasW * kHiresAtlasH;
+                uint32_t m1_s0 = 1u * (256u * 16u) + 121u * 16u;
+                uint32_t m1_gutter = 1u * (256u * 16u) + 175u * 16u;  // between slot 0 end (172.5) and slot 1 start (177)
+                uint8_t dec_m1[4 * 4 * 4] = {};
+                decode_dxt5_block(mip1 + m1_s0, dec_m1, 16);
+                FV_CHECK(dec_m1[0] > 200 && dec_m1[3] > 200);
+                FV_CHECK(mip1[m1_gutter] == 0 && mip1[m1_gutter + 1] == 0);
                 HeapFree(GetProcessHeap(), 0, mdbuf);
             }
         }

@@ -610,3 +610,57 @@ class MultiEmblemTest(unittest.TestCase):
         glyphs = (self.game / car_gui.GLYPHS_LIST).read_text(encoding="utf-8")
         self.assertIn(r"emblem dsfcars\cars\forza.fm4.FER_355_94\emblem.dds", glyphs)
         self.assertFalse(any(line.startswith("emblem_slot ") for line in glyphs.splitlines()))
+
+    def test_hires_tile_emblems_runtime_and_legacy_plugin_compat(self):
+        """Issue #928: compact 412x292 tiles are passed directly to hud.hires_emblem plugins and
+        downscaled to legacy 512x256 compat files for older plugins lacking hud.hires_emblem."""
+        from dsfforza.build import dsfcar
+
+        tile_fm4 = gui_assets.picture_dds(
+            gui_assets.forza_emblem_tile(gui_assets.Image(100, 40, fill=(220, 40, 20, 255)))
+        )
+        tile_fh1 = gui_assets.picture_dds(
+            gui_assets.forza_emblem_tile(gui_assets.Image(100, 40, fill=(240, 20, 140, 255)))
+        )
+        (Path(self.cars[0]["folder"]) / dsfcar.EMBLEM).write_bytes(tile_fm4)
+        (Path(self.cars[1]["folder"]) / dsfcar.EMBLEM).write_bytes(tile_fm4)
+        (Path(self.cars[2]["folder"]) / dsfcar.EMBLEM).write_bytes(tile_fh1)
+
+        # Older plugin (hud.fonts + hud.multi_emblem, NO hud.hires_emblem): emits 512x256 compat files.
+        old_caps = {car_gui.CAP_HUD_FONTS, car_gui.CAP_MULTI_EMBLEM}
+        with mock.patch.object(car_gui, "font_state", return_value=({65}, False)):
+            car_gui.generate(self.game, self.cars, log=lambda _: None, capabilities=old_caps)
+        glyphs_old = (self.game / car_gui.GLYPHS_LIST).read_text(encoding="utf-8")
+        self.assertIn(r"emblem dsfcars\cars\emblem_compat_1.dds", glyphs_old)
+        self.assertIn(r"emblem_slot 2 dsfcars\cars\emblem_compat_2.dds", glyphs_old)
+        c1 = self.game / "dsfcars" / "cars" / "emblem_compat_1.dds"
+        self.assertEqual(len(c1.read_bytes()), 128 + 512 * 256)
+
+        # Upgraded plugin (with hud.hires_emblem): points directly at 412x292 tiles and cleans compat files.
+        new_caps = {car_gui.CAP_HUD_FONTS, car_gui.CAP_MULTI_EMBLEM, car_gui.CAP_HIRES_EMBLEM}
+        with mock.patch.object(car_gui, "font_state", return_value=({65}, False)):
+            car_gui.generate(self.game, self.cars, log=lambda _: None, capabilities=new_caps)
+        glyphs_new = (self.game / car_gui.GLYPHS_LIST).read_text(encoding="utf-8")
+        self.assertIn(r"emblem dsfcars\cars\forza.fm4.FER_355_94\emblem.dds", glyphs_new)
+        self.assertIn(r"emblem_slot 2 dsfcars\cars\forza.fh1.FER_250GTO_62\emblem.dds", glyphs_new)
+        self.assertFalse(c1.exists())
+
+    def test_car_manager_deduplicates_identical_emblems_via_hardlink(self):
+        """Issue #928: Manager._stage hardlinks identical emblem.dds payloads across installed
+        cars so 721 cars sharing 2 emblems occupy only 2 files on NTFS."""
+        from dsfforza.build import car_manager, dsfcar
+
+        tile = gui_assets.picture_dds(gui_assets.forza_emblem_tile(gui_assets.Image(80, 32, fill=(220, 40, 20, 255))))
+        mgr = car_manager.Manager.__new__(car_manager.Manager)
+        mgr.cars_dir = self.game / car_manager.CARS_DIR
+        mgr.state = {"cars": {}}
+        d1 = mgr.cars_dir / "forza.fm4.CAR_A_10"
+        d2 = mgr.cars_dir / "forza.fm4.CAR_B_10"
+        d1.mkdir(parents=True)
+        d2.mkdir(parents=True)
+        mgr._stage(d1, {"key": "forza.fm4.CAR_A_10"}, b"sp1", {dsfcar.EMBLEM: tile})
+        mgr._stage(d2, {"key": "forza.fm4.CAR_B_10"}, b"sp2", {dsfcar.EMBLEM: tile})
+        p1, p2 = d1 / dsfcar.EMBLEM, d2 / dsfcar.EMBLEM
+        self.assertEqual(p1.read_bytes(), tile)
+        self.assertEqual(p2.read_bytes(), tile)
+        self.assertTrue(p1.samefile(p2))

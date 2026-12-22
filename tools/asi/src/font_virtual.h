@@ -4,10 +4,10 @@
 // optional "emblem <rel_dds_path>" for slot 1, and optional
 // "emblem_slot <1..12> <rel_dds_path>" for additional emblem slots), decodes
 // the RGBA PNGs, shelf-packs them onto extra 1024x500 DXT5 pages, packs all
-// distinct card emblems into one 512x256 FORZA_LOGO_UID DXT5 atlas, and injects
-// the extra TEXC pages, emblem TEXC, updated MDID, and extended FNTD into
-// vehicles_font (PCKG[2]) at runtime without writing a copied Fonts.fchunk
-// to disk.
+// distinct card emblems (compact 412x292 tiles or legacy 512x256 canvases) into
+// one 2048x1024 12-mip FORZA_LOGO_UID DXT5 atlas, and injects the extra TEXC
+// pages, emblem TEXC, updated MDID, and extended FNTD into vehicles_font
+// (PCKG[2]) at runtime without writing a copied Fonts.fchunk to disk.
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN

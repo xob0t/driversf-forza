@@ -664,6 +664,7 @@ static void* spare_entry(uint8_t* menu, void* sf_entry)
     uint8_t* res = resource_of(entry);
     uint8_t* sf = resource_of(sf_entry);
     uint8_t* slot = texture_slot(entry);
+    uint8_t* sf_slot = texture_slot(sf_entry);
     static int logs = 0;
     bool log = logs++ < 4;
     if (!slot || !is_sprite_resource(sf)) {
@@ -685,10 +686,22 @@ static void* spare_entry(uint8_t* menu, void* sf_entry)
     build_slot_uvs();
     memcpy(res + 0x30, g_emblem_uv, kUvBytes);
     g_step = 43;
+    // Preserve the SF resource's logical 512x256 slot size: SetTexture (0x006CC6F0 -> 0x006CC640 ->
+    // 0x00AC6370) writes the bound D3D9 texture's pixel size (2048x1024 for high-res emblems, #928)
+    // into slot+0x0C/+0x10, which CObjectSprite3D::SetResource (0x00B42100) uses as the 3D quad size.
+    // Restoring sf_w x sf_h keeps card quads identically sized while sampling the 2048x1024 mip chain.
+    uint32_t sf_w = (sf_slot && *(uint32_t*)(sf_slot + 0x0C)) ? *(uint32_t*)(sf_slot + 0x0C) : 512u;
+    uint32_t sf_h = (sf_slot && *(uint32_t*)(sf_slot + 0x10)) ? *(uint32_t*)(sf_slot + 0x10) : 256u;
     // As the car list's picture update does (0x00711370): release the old reference, set, bind.
     ((SetTextureFn)kSetTexture)(slot, nullptr, kLogoLo, kLogoHi);
+    *(uint32_t*)(slot + 0x0C) = sf_w;
+    *(uint32_t*)(slot + 0x10) = sf_h;
     g_step = 44;
-    if (log) log_resource("spare after", entry);
+    if (log) {
+        dsf_log("hud: emblem: bound texture %08X%08X (%ux%u, logical slot %ux%u)", kLogoHi, kLogoLo, info[0], info[1],
+                sf_w, sf_h);
+        log_resource("spare after", entry);
+    }
     g_card_menu = menu;
     g_spare = entry;
     g_spare_res = res;

@@ -1675,6 +1675,8 @@ def _pack_single_dsfcar(
     parsed: _ParsedCarSp | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Assemble, validate, pack into a stored `.dsfcar` ZIP, and return `(manifest, dsfcar_bytes)`."""
+    from dsfforza.build import dsfcar
+
     final_manifest, members = _assemble_car_package(
         entry,
         t,
@@ -1689,7 +1691,8 @@ def _pack_single_dsfcar(
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         for name, data in members.items():
-            z.writestr(name, data)
+            comp = zipfile.ZIP_DEFLATED if name == dsfcar.EMBLEM else zipfile.ZIP_STORED
+            z.writestr(name, data, compress_type=comp)
     dsfcar_bytes = buf.getvalue()
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2084,10 +2087,35 @@ def _install_unpacked_car(manager: Any, key: str, *, force: bool = False) -> Non
     manager.log(f"{key}: registered as ID {model_id} ({manifest['names']['display']})")
 
 
+def _collect_compat_emblem_ops(stage_dir: Path, game_dir: Path | None) -> tuple[list[str], list[str]]:
+    """Collect writes and stale deletions for legacy `emblem_compat_*.dds` files."""
+    from dsfforza.build import car_gui, car_manager
+
+    cars_root = stage_dir / car_manager.CARS_DIR
+    written = (
+        [f.relative_to(stage_dir).as_posix() for f in sorted(cars_root.glob(car_gui.EMBLEM_COMPAT_GLOB)) if f.is_file()]
+        if cars_root.is_dir()
+        else []
+    )
+    if game_dir is None:
+        return written, []
+    src_cars = game_dir / car_manager.CARS_DIR
+    if not src_cars.is_dir():
+        return written, []
+    written_set = set(written)
+    deleted = [
+        (car_manager.CARS_DIR / f.name).as_posix()
+        for f in sorted(src_cars.glob(car_gui.EMBLEM_COMPAT_GLOB))
+        if (car_manager.CARS_DIR / f.name).as_posix() not in written_set
+    ]
+    return written, deleted
+
+
 def _collect_staged_writes(
     stage_dir: Path,
     installed_full_keys: set[str],
     removed_keys: set[str],
+    game_dir: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """List relative paths in `stage_dir` to write to the game folder, and paths to delete."""
     from dsfforza.build import car_gui, car_manager
@@ -2107,6 +2135,10 @@ def _collect_staged_writes(
     for rel in always_files:
         if (stage_dir / rel).is_file():
             writes.append(rel.as_posix())
+
+    compat_writes, compat_deletes = _collect_compat_emblem_ops(stage_dir, game_dir)
+    writes.extend(compat_writes)
+    deletes.extend(compat_deletes)
 
     for key in sorted(installed_full_keys):
         car_folder = stage_dir / car_manager.CARS_DIR / key
@@ -2253,7 +2285,9 @@ def apply_manager(
                 "staging_dir": str(target_dir) if staged else None,
             }
 
-    writes, deletes = _collect_staged_writes(target_dir, installed_full_keys, removed_keys) if staged else ([], [])
+    writes, deletes = (
+        _collect_staged_writes(target_dir, installed_full_keys, removed_keys, game) if staged else ([], [])
+    )
     return {
         "ok": True,
         "error": None,

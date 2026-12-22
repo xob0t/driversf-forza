@@ -109,6 +109,7 @@ CAPABILITIES = {
     "locale.strings",
     "hud.fonts",
     "hud.multi_emblem",
+    "hud.hires_emblem",
     "archive.lamp_shaders_v4",
     "archive.decal_shaders_v1",
     "archive.rear_hubs_v1",
@@ -893,7 +894,8 @@ def write(
             z.writestr(MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
             z.writestr(CAR, car_sp)
             for name in sorted(images):
-                z.writestr(name, images[name])
+                comp = zipfile.ZIP_DEFLATED if name == EMBLEM else zipfile.ZIP_STORED
+                z.writestr(name, images[name], compress_type=comp)
         with buf.getbuffer() as mv:
             pkg_sha256_out.append(hashlib.sha256(mv).hexdigest())
             temp.write_bytes(mv)
@@ -902,7 +904,8 @@ def write(
             z.writestr(MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
             z.writestr(CAR, car_sp)
             for name in sorted(images):
-                z.writestr(name, images[name])
+                comp = zipfile.ZIP_DEFLATED if name == EMBLEM else zipfile.ZIP_STORED
+                z.writestr(name, images[name], compress_type=comp)
     temp.replace(out)
     return out
 
@@ -932,15 +935,16 @@ def _picture_problems(data: bytes) -> list[str]:
 
 
 def emblem_problems(data: bytes) -> list[str]:
-    """A package's emblem texture: what dsfcars.asi [hud] card_emblem binds in place of the card
-    icon atlas, so its size (gui_assets.CARD_ATLAS_SIZE): 512 x 256 DXT5, one level."""
+    """A package's emblem texture: either a compact high-res single-slot tile (412 x 292 DXT5,
+    1 mip, 120,432 B) or a legacy 512 x 256 DXT5 full-atlas canvas (1 mip, 131,200 B)."""
     try:
         w, h, fourcc, mips = dds_info(data)
     except (ValueError, struct.error) as error:
         return [f"{EMBLEM}: {error}"]
-    size = _gui().CARD_ATLAS_SIZE
-    if (w, h) != size or fourcc != b"DXT5" or mips > 1 or len(data) != 128 + w * h:
-        return [f"{EMBLEM}: {w} x {h} {fourcc!r}, {len(data)} bytes, not one level of 512 x 256 DXT5 (the card atlas)"]
+    g = _gui()
+    valid_sizes = (getattr(g, "EMBLEM_TILE_SIZE", (412, 292)), g.CARD_ATLAS_SIZE)
+    if (w, h) not in valid_sizes or fourcc != b"DXT5" or mips > 1 or len(data) != 128 + w * h:
+        return [f"{EMBLEM}: {w} x {h} {fourcc!r}, {len(data)} bytes, not one level of 412 x 292 or 512 x 256 DXT5"]
     return []
 
 

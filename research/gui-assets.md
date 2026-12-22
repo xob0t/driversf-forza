@@ -1,6 +1,6 @@
 # Garage pictures, HUD badge and model name
 
-Updated: 2026-12-21
+Updated: 2026-12-22
 
 How DSF shows a car's picture, maker badge and model name, and how ported cars get their
 own. Code: `src/dsfforza/game/gui_assets.py`, `src/dsfforza/game/car_render.py`,
@@ -731,31 +731,89 @@ and `Header_Sprite_01..20`. Note `Install/menusmaster.sp` only declares `Header_
 (unlike `GUI_FrontEnd.fchunk`'s `01..30`), so multi-emblem support cannot rely on extra sprite
 resources beyond `Header_Sprite_20`.
 
-**Per-game emblem extraction (`#918`):**
+**Per-game emblem extraction & ISO artwork survey (`#918`, `#928`):**
 
-- **FM4** (and fallback default): `UI4/Common/Forza_Logo3.xds` from FM4 or FH1
-  `Textures.zip` (orange-and-silver Forza Motorsport swoosh; byte-identical on both discs).
-- **FH1:** `UI4/Common/Forza_Logo_PhotoMode.xds` (`256 x 71` uncompressed 32-bit RGBA, cropped
-  `229 x 67`, official `[FM] | FORZA / HORIZON` lockup) from FH1's `media/ui/Textures.zip`
-  only (`ForzaUI.read`, never FM4's fallback which holds FM4's PhotoMode logo), falling back
-  to `UI4/DynamicLoading/Footer_HorizonLogo.xds` (`256 x 64` DXT5) and then a text badge if
-  no FH1 disc is available.
+Both Forza discs were surveyed across `media/ui/textures/Horizon.zip`, `media/ui/Textures.zip`
+(FH1), and `Media/UI/Textures.zip` (FM4 DVD 1; DVD 2 has no UI zip) to pair matched high-res
+official full-title lockups (swoosh + title wordmark):
 
-**Multi-emblem 12-slot atlas (`#918`, confirmed-static & runtime):** `CObjectSprite3D::Draw`
-(`0x00B41A20`) stores `this` (`Spr3D.unlocked<N>`) at `res + 4` (`0x00B41ADE` via `0x00ABC910`)
-and calls `res->vtable[0xB8]` (`MmDk::CResSprite::vfunc_B8` `0x00ADAD90`) at `0x00B41BC4`
-(`8B 90 B8 00 00 00 FF D2`). `vfunc_B8` has no quad cache: every frame it reads `res + 0x30`
-(four UV pairs) into a local stack quad and submits immediately via `renderer->vtable[0x78]`.
-Up to 12 distinct 512 x 256 DXT5 emblems are therefore packed into one `FORZA_LOGO_UID`
-(`f012ef7ef05a2e2d`) 512 x 256 DXT5 atlas by raw 4 x 4 DXT5 block copy (zero recompression,
-zero extra `TEXC`s or VRAM): `CARD_SF_BOX` `(242, 2, 345, 75)` lies inside DXT5 blocks
-`bx = 60..86, by = 0..18` (`27 x 19` blocks = `108 x 76` px), tiled on a `28 x 20` block grid
-(1-block transparent gutter) at `EMBLEM_SLOTS` (`bx in {60, 88, 32, 4}`, `by in {0, 20, 40}`),
-giving exact dyadic UV offsets `dx in {0, +112, -112, -224} / 512`, `dy in {0, +80, +160} / 256`.
-Slot 1 (`GarageEmblem = 1`) stays at `CARD_SF_BOX` so single-emblem packages and older
-`dsfcars.asi` binaries remain backward-compatible. `sprite3d_draw` wraps `0x00B41BC4`, swaps
-`res + 0x30` to `g_slot_uv[emblem - 1]` for cards with `emblem >= 2`, and restores slot 1 UVs
-immediately after draw so `owns_spare()` stays invariant.
+- **FH1** (read from FH1's disc only — FM4's disc holds FM4 art at the same fallback paths):
+  1. `media/ui/textures/Horizon.zip` -> `E3/E3LargeLogo.xds` (`1000 x 300` DXT5, cropped
+     `878 x 249` — official `[FM] | FORZA / HORIZON` ribbon lockup with no E3 text; 3.8x
+     higher resolution per axis than `Forza_Logo_PhotoMode.xds`, chosen primary).
+  2. `media/ui/textures/Horizon.zip` -> `Logos/BigshotWatermark.xds` (`560 x 200`, cropped
+     `507 x 144`, identical lockup at medium resolution; fallback 1).
+  3. `media/ui/Textures.zip` -> `UI4/Common/Forza_Logo_PhotoMode.xds` (`256 x 71` RGBA,
+     cropped `230 x 67`; fallback 2).
+  4. `media/ui/Textures.zip` -> `UI4/DynamicLoading/Footer_HorizonLogo.xds` (`256 x 64` DXT5,
+     cropped `219 x 62`; fallback 3).
+- **FM4** (and fallback default):
+  1. `Media/UI/Textures.zip` -> `UI4/Logos/Forza/FM4_Logo.xds` (`410 x 193` uncompressed
+     32-bit RGBA `k_8_8_8_8`, complete official `FM` swoosh + `FORZA MOTORSPORT | 4`
+     full-title lockup pairing with FH1's full-title lockup; chosen primary).
+  2. `Media/UI/Textures.zip` -> `UI4/Splash/FM_Splash_Logo.xds` (`503 x 292` RGBA, identical
+     `410 x 193` cropped mark; fallback 1).
+  3. `UI4/Common/Forza_Logo3.xds` (`320 x 153` DXT5, swoosh-only mark present on both FM4
+     and FH1 discs; fallback 2 when FM4 disc is absent).
+
+**Unified style derived from vanilla `CARD_SF_BOX` (`#928`, confirmed-static):** measuring
+the vanilla `"SF"` disc in `GUI_FrontEnd.fchunk` (UID `20125a7f761d9d2c`, `512 x 256`
+uncompressed `A8R8G8B8`, `CARD_SF_BOX = (242, 2, 345, 75)` = `103 x 73` px): bright ink
+(`alpha >= 128`, `lum >= 60`) occupies `(6, 3)..(95, 66)` (`89 x 63` px, margins L=6, R=8,
+T=3, B=7), surrounded by a dark drop-shadow halo (`alpha >= 12`, `lum < 40`) in
+`(4, 1)..(99, 70)` (`lum p50 = 19.6`, `alpha p90 = 214/255 = 0.839`, offset `~(+1, +1)` px,
+Gaussian `sigma ~ 1.5` px at 1x) that separates light silver/white lettering from the yellow
+garage card backdrop. `forza_emblem_tile()` applies one shared pipeline at 4x (`412 x 292`
+tile) to both FM4 and FH1: fit trimmed RGBA with premultiplied-alpha area/bilinear resampling
+into `EMBLEM_PAD_X = 24`, `EMBLEM_PAD_Y = 20` (matching vanilla's ~6 px horizontal / ~5 px
+vertical margins at 4x, keeping all 4 tile edges at `alpha == 0`), and composite a black
+separable Gaussian drop shadow (`EMBLEM_SHADOW_OFFSET = (4, 4)`, `EMBLEM_SHADOW_SIGMA = 6.0`,
+`EMBLEM_SHADOW_OPACITY = 214 / 255`) behind the mark.
+
+**High-resolution `2048 x 1024` 12-slot mipmapped atlas (`#918`, `#928`, confirmed-static &
+runtime):** `CObjectSprite3D::Draw` (`0x00B41A20`) stores `this` (`Spr3D.unlocked<N>`) at
+`res + 4` (`0x00B41ADE` via `0x00ABC910`) and calls `res->vtable[0xB8]`
+(`MmDk::CResSprite::vfunc_B8` `0x00ADAD90`) at `0x00B41BC4` (`8B 90 B8 00 00 00 FF D2`).
+`vfunc_B8` has no quad cache: every frame it reads `res + 0x30` (four normalized `[0..1]` UV
+pairs) into a local stack quad and submits immediately via `renderer->vtable[0x78]`.
+
+Confirmed-static `Driver.exe` 1.04 findings enabling `2048 x 1024` with full mipmaps:
+
+- **Texture-quality mip cap bypass (`0x00BC3EB0`, called by `0x00BB06E0` with `max_dim =
+  0x1000`):** at `0x00BC3FB3`, `cmp width, 0x800; jae 0xbc3fe5` skips the graphics quality
+  mip-stripping loop (`[0x00FD2580+8]`) whenever `width >= 2048` (`2048 x 1024` always uploads
+  full mip 0 regardless of Low/Medium/High texture quality, whereas `1024 x 512` gets top
+  mips stripped on lower settings).
+- **Full mipmap upload & trilinear UI sampling (`0x00BC00E0`, `0x00BC3D20`, `0x00BAF8F0`):**
+  `TEXC` DDS with `dwFlags = 0xA1007` (`DDSD_MIPMAPCOUNT`), `dwMipMapCount = 12`,
+  `dwCaps = 0x401008` uploads all 12 mip levels (`2,796,240` B payload + `128` B header =
+  `2,796,368` B). `media/SfxSprite.fchunk` MACO 11 (`00122c4d4ae89025`, bound by
+  `0x007159C0` for both `CObjectSprite3D` and `CResSprite::vfunc_B4`) sets
+  `ss_mipmaplodbias = 0.0`, and `0x00BAF8F0` sets `D3DSAMP_MAG/MIN/MIPFILTER = LINEAR (2)`
+  (trilinear), so `2048 x 1024` renders crisp on the `441 x 309` confirmation popup and clean
+  without shimmer on small garage cards.
+- **No 2.5 MiB `Fonts.fchunk` `DRSP[0]` cap (`0x008FC910`/`0x008FC980`):** sizes above
+  `0x280000` dynamically call `_aligned_malloc` (`0x00C2E9D7`) at `0x016DA7D4`.
+- **Logical sprite size preservation (`0x006CC640` -> `0x00AC6370` -> `0x00B42100`):**
+  `SetTexture` overwrites `slot + 0x0C` / `+0x10` with the bound D3D9 texture's pixel size
+  (`2048 x 1024`), which `CObjectSprite3D::SetResource` (`0x00B42100`) reads as the card
+  quad's 3D sprite size. `mod_hud.cpp`'s `spare_entry()` therefore restores `slot + 0x0C` /
+  `+0x10` back to the vanilla SF slot's logical size (`512 x 256`) immediately after
+  `SetTexture`, keeping every card badge's on-screen size identical to vanilla while sampling
+  4x texels per axis.
+
+Up to 12 emblems are packed into one `FORZA_LOGO_UID` (`f012ef7ef05a2e2d`) `2048 x 1024`
+12-mip DXT5 atlas on the same normalized 12-slot grid (`EMBLEM_SLOTS`, scaled 4x: slot tile
+`412 x 292` = `103 x 73` DXT5 blocks at `4 * (242 + dx, 2 + dy)` = block origin
+`(242 + dx, 2 + dy)` with `36 x 28` px transparent gutters so mips 0..4 never bleed across
+slots). New packages store only the single `412 x 292` 1-mip DXT5 tile (`120,432` B raw,
+deflated to ~13.7–16.5 KiB inside `.dsfcar`); `font_virtual.cpp` (`hud.hires_emblem`) copies
+`412 x 292` DXT5 blocks directly into mip 0 without recompression (and bilinearly 4x-upscales
+legacy `512 x 256` packages for 100% backward compatibility) and builds premultiplied-alpha
+mips 1..11 at load time. Slot 1 (`GarageEmblem = 1`) stays at `CARD_SF_BOX` UVs;
+`sprite3d_draw` wraps `0x00B41BC4`, swaps `res + 0x30` to `g_slot_uv[emblem - 1]` for cards
+with `emblem >= 2`, and restores slot 1 UVs immediately after draw so `owns_spare()` stays
+invariant.
 
 **Confirmation screen emblem (`#920`, confirmed-static & runtime):** clicking a car in the
 Garage opens `afterBuyPopUp` (`"DRIVE THIS VEHICLE?"`, `0x0070F310` after buying, `0x0070F660`
@@ -804,18 +862,27 @@ the fanned stack visually overlaps card `N+1`'s left edge. Verified across 428 s
 
 Because groups of 20+ cars use a 19-card scroll window (`asi.md`, `#66`/`#76`),
 `Header_Sprite_20` is spare: once per list fill it gets the SF UVs and texture
-`FORZA_LOGO_UID` = `f012ef7ef05a2e2d` (512 x 256 DXT5 atlas holding up to 12 emblems,
-embedded in `Fonts.fchunk` or packed at runtime by `font_virtual.cpp` from per-package
-`emblem.dds` files, `#510`/`#918`), and added cards' `Spr3D.unlocked<N>` across every page
-point to it; vanilla cards keep the SF resource.
+`FORZA_LOGO_UID` = `f012ef7ef05a2e2d` (`2048 x 1024` 12-mip DXT5 atlas holding up to 12
+emblems, packed at runtime by `font_virtual.cpp` from per-package `412 x 292` or legacy
+`512 x 256` `emblem.dds` files, `#510`/`#918`/`#928`), with its slot's logical size restored
+to `512 x 256` so card sprites stay vanilla-sized; added cards' `Spr3D.unlocked<N>` across
+every page point to it while vanilla cards keep the SF resource.
 
-**Confirmed-runtime (headless VM, `#918` + `#920`):** run `vm1-20261222-040125` with
-`FIA_595_68@fh1` (ID 2, `GarageEmblem = 1`) and `FIA_131AbarthStradale_80@fm4` (ID 1,
-`GarageEmblem = 2`) alongside the two vanilla Abarths in Maker #1 (`ABARTH 4/4 OWNED`):
-`menu-02.png` displays FH1 `FORZA HORIZON`, vanilla `SF`, and FM4 `FM` badges simultaneously
-in the same maker row; `menu-03.png`, `menu-06.png`, and `menu-10.png` confirm
-`"DRIVE THIS VEHICLE?"` (`afterBuyPopUp`) shows the FH1 logo for `595 ESSEESSE`, vanilla `SF`
-for `FIAT 695 SS ASSETTO CORSE`, and the FM4 logo for `131 ABARTH` (`0` crashes).
+**Confirmed-runtime (headless VM, `#918`, `#920`, `#928`):**
+- `#918` + `#920` baseline: run `vm1-20261222-040125` (`1280 x 720`, 512 x 256 atlas) with
+  `FIA_595_68@fh1` and `FIA_131AbarthStradale_80@fm4` alongside the two vanilla Abarths in
+  Maker #1 (`ABARTH 4/4 OWNED`).
+- `#928` hi-res virtual package mode: runs `vm1-20261222-141015` (`1280 x 720`) and
+  `vm1-20261222-140325` (`1600 x 900`) with zero `dsfcars\generated\` files (`font_virtual.cpp`
+  assembling `412 x 292` per-package `emblem.dds` tiles into the `2048 x 1024` 12-mip DXT5
+  `FORZA_LOGO_UID` atlas, `mod_hud.cpp` binding `2048 x 1024` and restoring logical slot size
+  `512 x 256`). `menu-02.png` and `menu-09.png` show FH1 `FORZA HORIZON`, vanilla `SF`, and
+  FM4 `FORZA MOTORSPORT | 4` simultaneously at matching card size with vanilla-derived drop
+  shadows; `menu-03.png`, `menu-06.png`, and `menu-10.png` confirm razor-sharp `"DRIVE THIS
+  VEHICLE?"` confirmation emblems for FH1, untouched vanilla `SF`, and FM4 (`0` crashes).
+- `#928` legacy backward compatibility: run `vm1-20261222-141317` (`1280 x 720`) confirms
+  existing legacy `512 x 256` `emblem.dds` packages upscale cleanly into the `2048 x 1024`
+  12-mip virtual atlas (`0` crashes).
 
 ## Garage names and HUD vertical alignment
 
@@ -999,8 +1066,8 @@ and mesh mismatches. No per-model correction is applied.
 | maker keys (SRT/Viper -> DODGE, SLR -> MCLAREN, Range Rover) | `MAKE_ALIASES`, `dsf_make` | derived | DSF `vehicleStats` & Forza `List_CarMake` |
 | names | `car_texts` | derived | Forza string tables |
 | new string IDs from 700000; badge strings at 900000 + code | `FIRST_STRING_ID`, `GLYPH_STRING_BASE` | tooling | free IDs above vanilla 249144; `mod_hud.cpp` |
-| card emblems: FM4 `Forza_Logo3` & FH1 `Forza_Logo_PhotoMode` (fallback `Footer_HorizonLogo`) in `(242, 2, 345, 75)` of 512x256, packed into 12-slot DXT5 atlas | `forza_emblem_logo`, `forza_emblem_image`, `pack_emblem_atlas`, `CARD_SF_BOX`, `EMBLEM_SLOTS` | derived | confirmed-static & runtime (`#918`, `vm1-20261222-040125`) |
-| emblem 2 px margin | `forza_emblem_image` | fitted | `#139` |
+| card emblems: FH1 `Horizon.zip:E3/E3LargeLogo` (fallbacks `BigshotWatermark`, `Forza_Logo_PhotoMode`, `Footer_HorizonLogo`) & FM4 `FM4_Logo` (fallbacks `FM_Splash_Logo`, `Forza_Logo3`), 4x `412x292` tile packed into `2048x1024` 12-mip DXT5 atlas | `forza_emblem_logo`, `forza_emblem_tile`, `pack_emblem_atlas`, `EMBLEM_TILE_SIZE`, `EMBLEM_ATLAS_HIRES_SIZE`, `CARD_SF_BOX`, `EMBLEM_SLOTS` | **derived (`#918`, `#928`)** | Forza ISO survey; `Driver.exe` `0x00BC3FB3` (`>=2048` cap bypass), `0x00BAF8F0` trilinear, `0x00B42100` logical slot size |
+| unified emblem padding `(24, 20)` & drop shadow `offset=(4,4)`, `sigma=6.0`, `opacity=214/255` | `EMBLEM_PAD_X`, `EMBLEM_PAD_Y`, `EMBLEM_SHADOW_*` | **derived (`#928`)** | vanilla `GUI_FrontEnd.fchunk` `20125a7f761d9d2c` `CARD_SF_BOX` ink margins & dark halo measured at 4x |
 | multi-emblem deduplication (up to 12 slots, majority in slot 1) & popup `garage_logo` bounds `(-220.29, -157.27, 441.08, 308.79)` | `car_gui._select_emblems`, `mod_hud.cpp` | derived; tooling | `Install/menusmaster.sp` `MODL[21]`/`DRSP[25]`; confirmed-runtime (`#918`, `#920`) |
 | picture paint: palette entry 0 | `paint_colour` | derived | `#402` (Sequence 1) |
 | camera yaw 36.5, pitch 13, distance 1.3 car lengths | `VANILLA_CAMERA` | derived | fitted to 24 vanilla pictures (IoU 0.75..0.94) |
