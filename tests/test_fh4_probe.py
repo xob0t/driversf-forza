@@ -31,6 +31,14 @@ class FH4ProbeTest(unittest.TestCase):
         self.assertIsNone(probe.target(Obj(type="Hood"), mesh, "chrome"))
         self.assertIsNone(probe.target(Obj(type="Wheels"), Obj(render_pass=20), "blur_lip"))
 
+    def test_no_second_layer_over_donor_glass_borders(self):
+        windows = Obj(type="Windows")
+        self.assertEqual(probe.target(windows, Obj(name="glassLF_a_LODS0"), "gls_window"), ("glassLF", "window"))
+        for pane in ("glassF", "glassR"):
+            mesh = Obj(name=pane + "_a_LODS0")
+            self.assertIsNone(probe.target(windows, mesh, "gls_winddow"))
+            self.assertIsNone(probe.target(windows, mesh, "gls_window"))
+
     def test_rotation_preserves_winding(self):
         pts = [(1.0, 2.0, 3.0), (2.0, 2.0, 3.0), (1.0, 3.0, 3.0)]
         model = Obj(process_mesh=lambda _mesh: ("", [(0, 1, 2)], pts, [(0.0, 0.0, 1.0)] * 3, 0, False))

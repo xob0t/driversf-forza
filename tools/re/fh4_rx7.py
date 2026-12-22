@@ -99,8 +99,8 @@ PANELS = {
     "headlightr": "headlightR",
     "glasslf": "glassLF",
     "glassrf": "glassRF",
-    "glassf": "glassF",
-    "glassr": "glassR",
+    # FH1 splits the front and rear panes between window and black_glass
+    # in separate sections. Keep each pair intact (research/fh4.md).
     "doorlf": "body",
     "doorrf": "body",
     "mirrorbasel": "body",
@@ -121,7 +121,7 @@ def target(md, mesh, material):
         # The FH1 "body" route would project nodamage.xds onto these unrelated UVs.
         # The body prefix selects DSF paint without FH1 decal artwork.
         technique = "body_fh4"
-    elif md.type == "Windows" and material in ("gls_window", "gls_winddow", "gls_windsheild"):
+    elif md.type == "Windows" and material == "gls_window":
         technique = "window"
     else:
         return None
@@ -207,6 +207,10 @@ def graft(prep, archive, log):
                 # FH1 wheel has its first tyre at LOD2. Its LOD4/5 only draw speed blur.
                 # FH4 bit 0 is SLOD, bit 1 is LOD0. Use LOD0 for the close view.
                 levels = {2: 0, 3: 3} if wheel else {1: 0, 2: 2, 3: 3, 4: 4, 5: 5}
+                # Keep the cover at the detail of the lamp internals. LOD1 has
+                # the same 102 points as the donor cap on each side (research/fh4.md).
+                if md.type == "PrimaryLights":
+                    levels[1] = 1
                 for dest, src in levels.items():
                     if mesh.levels_of_detail & md.levels_of_detail & (2 << src):
                         chunk = decode(md, model, mesh, width / 2000)
