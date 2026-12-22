@@ -492,7 +492,23 @@ PANE_SHADERS = {
     "car_window_interior",
     "car_rearglass",
 }
-EDGE_GLASS = {"int_simpleglass", "w_int_simpleglass", "int_simpleglass_lego", "int_gls_ch1glossopacityemissive"}
+EDGE_GLASS = {
+    "int_simpleglass",
+    "w_int_simpleglass",
+    "int_simpleglass_lego",
+    "int_gls_ch1glossopacityemissive",
+    "int_gls_ch2glossopacityemissive",
+}
+
+
+def clear_window_view(kind, mat):
+    # A Windows attachment can carry both windings of the same pane.
+    # These slots use the transmissive PC pass, unlike arbitrary meshes
+    # called gls_clear. See fh4-glass.md, "Two-channel window glass".
+    if kind == "Windows" and mat.params.shader_name == "gls_ch2glossopacityemissive":
+        slot = mat.name.lower().split("|")[0]
+        return {"gls_clear": EXTERIOR, "gls_clear_inside": COCKPIT}.get(slot)
+    return None
 
 
 def pane_position(part, shader):
@@ -545,6 +561,8 @@ def role(kind, part, mat):
     if kind == "Wheels":
         return "rim" if name == "wheel_emblem" else name
     shader = mat.params.shader_name
+    if clear_window_view(kind, mat):
+        return "window"
     if pane := window_role(kind, shader, part):
         return pane
     if name == "brake_and_tail_light":
@@ -660,7 +678,7 @@ def driver_binding(kind, part, mat, name, tech):
         return ("light_cover" if name == "body" else name), "glass"
     if kind in ("Windows", "InteriorWindows"):
         shader = mat.params.shader_name
-        if shader in PANE_SHADERS or shader in EDGE_GLASS:
+        if shader in PANE_SHADERS or shader in EDGE_GLASS or clear_window_view(kind, mat):
             pos = pane_position(part, shader)
             return DRIVER_PANELS.get(pos, "window_" + pos), "frontwindow" if pos == "glassf" else "window"
         if kind == "InteriorWindows":
@@ -683,6 +701,8 @@ def driver_draw(kind, part, mesh, mat, panes):
     shader = mat.params.shader_name
     if shader in PANE_SHADERS:
         return kind == "InteriorWindows" or pane_position(part, shader) not in panes
+    if face := clear_window_view(kind, mat):
+        return face == COCKPIT
     if shader in EDGE_GLASS or shader == "carmirrors":
         return True
     # Both attachments carry masked and transparent overlays. A 0x11
@@ -704,6 +724,8 @@ def selected_meshes(kind, model, mask, panes):
         lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
         part = mesh.name.split("_")[0].strip().lower()
         mat = model.materials[mesh.material_id]
+        if lods and clear_window_view(kind, mat) == COCKPIT:
+            lods = []
         driver = driver and driver_draw(kind, part, mesh, mat, panes)
         if lods or driver:
             yield mesh, part, mat, lods, driver
