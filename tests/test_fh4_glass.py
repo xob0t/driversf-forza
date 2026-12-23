@@ -225,6 +225,49 @@ class DriverDraws(unittest.TestCase):
             fh4.driver_binding("Windows", "glasslf", edge, "glassLF", "dsf_trim_art"), ("glassLF", "window")
         )
 
+    def test_clear_cluster_cover_is_driver_only_and_keeps_chassis_link(self):
+        mat = material("ID01_gls_clear|glassgaugecluster_a", "int_simpleglass")
+        # The four values stored on REN_Clio197_07, including float32 rounding.
+        mat.params.parameters = {
+            421910975: SimpleNamespace(value=(1.0, 1.0, 1.0, 1.0)),
+            1087173465: SimpleNamespace(value=0.25),
+            3255745165: SimpleNamespace(value=0.019999999552965164),
+            3179414405: SimpleNamespace(value=1.0),
+        }
+        part = "glassgaugecluster"
+        tech = fh4.role("Gauges", part, mat)
+        self.assertEqual(tech, "interior")
+        name, draw = fh4.driver_binding("Gauges", part, mat, "interior", tech, render_pass=0x1C)
+        self.assertEqual(draw, "glass")
+        self.assertIn("/lamp/", glass.slot_for(name, (1, 0, 1), (0, 0, 1), draw)[1])
+        self.assertEqual(glass_link({"front": b"wind"}, name, [(1, 0, 1)], [(0, 0, 1)], b"body"), b"body")
+        mat.name = "gls_clear"
+        self.assertIsNone(fh4.role("Gauges", part, mat))
+
+    def test_cluster_cover_does_not_reclassify_other_passes_or_tints(self):
+        mat = material("Glass", "int_simpleglass")
+        params = mat.params.parameters = {k: SimpleNamespace(value=v) for k, v in fh4.CLEAR_GAUGE_GLASS.items()}
+
+        def unchanged(kind="Gauges", part="glassgaugecluster", tech="interior", render_pass=0x1C):
+            got = fh4.driver_binding(kind, part, mat, "interior", tech, render_pass=render_pass)
+            self.assertEqual(got, ("interior", tech))
+
+        unchanged(kind="Dash")
+        unchanged(part="gaugecluster")
+        unchanged(tech="chrome")
+        unchanged(render_pass=0x11)
+        mat.params.shader_name = "w_int_simpleglass"
+        unchanged()
+        mat.params.shader_name = "int_simpleglass"
+        with patch.dict(params, {1: SimpleNamespace(value=0)}):
+            unchanged()
+        with patch.dict(params, {3255745165: SimpleNamespace(value=0.02)}):
+            unchanged()
+        params[fh4.GLASS_TINT].value = (1.0, 0.0, 0.0, 1.0)
+        unchanged()
+        del params[fh4.GLASS_TINT]
+        unchanged()
+
     def test_passive_cockpit_covers_cannot_consume_a_windscreen_record(self):
         for src in ("headlightL", "headlightR", "taillight", "body"):
             name, tech = fh4.driver_binding("PrimaryLights", "lenslhl", None, src, "detail_glass_fh4")
