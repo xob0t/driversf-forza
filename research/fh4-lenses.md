@@ -218,6 +218,85 @@ The other 771 draws need variable transmission, including the Karmann
 Ghia turn covers. See `out/emitting/flatcheck.log`, `variable.log`
 and `out/zero/selected.json`.
 
+## Variable transmission with black emission (#926, confirmed static)
+
+The same `glm_ch1_illuminatingglass_ch1mask` shader binds 4083908582
+at byte 48, 4148941383 at byte 96 and 3570293091 at byte 176. In the
+PC CarLightScenario pixel shader v0.xy is TEXCOORD0. The sequence
+before the [11].x select described above is
+
+```text
+mul r0.xyzw, v0.xyxy, CB0[0][3].xyzw
+sample r0.x, r0.xyxx, T9[19].xyzw, S1[1]
+max r0.x, r0.x, CB0[0][6].x
+mul r1.xyz, r0.xxxx, CB0[0][0].xyzx
+```
+
+S1 is the linear wrap sampler (see `fh4-glass.md`, the Steam DXBC
+registers). The reader takes TEXCOORD0 in DXGI format 35 (R16G16_UNORM),
+applies the mesh transform (offset + scale times the unsigned
+normalized coordinate) and stores (u, 1-v). With unit shader tiling,
+`atlas_uv` restores V. For each axis of length N texels, require both
+ends of the transform, offset and offset + scale, in
+[0.5/N, 1 - 0.5/N]. This keeps the base mip bilinear footprint
+inside the tile for every possible vertex and interpolated UV.
+Require this on every selected draw of the binding. The filter then
+needs neither repeat cuts nor UV clamping.
+
+Use the existing glass filter only for BC4_UNORM with the mask on,
+a minimum in [0, 1) and the black scalar emission proof above. Only
+opaque fallback trim can change. Baking the minimum per texel before
+sRGB encoding approximates filtering across the minimum. Compression
+and mip filtering can also change the final samples.
+
+The sheet has three 256-square cells from (1280, 1536) to (2048, 1792)
+exclusive. The 128 solid swatches start at y = 1792. Count distinct
+path, tint and minimum combinations across the selected views and
+detail levels, including previously supported filters. If their
+union exceeds three cells, keep only the previous filters.
+
+Of the 771 draws on 42 cars, 656 use BC4_UNORM and unit tiling.
+88 exceed a cell. Of the other 568, all have TEXCOORD0 format 35
+and 392 belong to bindings reaching outside the inset. Other texture
+formats are DXGI 29 (56), 98 (49, including 20 with zero tiling)
+and 99 (10). This leaves 176 draws on 13 cars, 22 bindings and
+8,760 triangles with no splits. Replay of 161,659 lamp draws in
+759 stock scenes found only these changes. All 136 earlier masked
+draws kept their roles. Source positions and indices match exactly.
+All sets fit, with at most 42 of 128 solid cells used on these cars.
+The two Hoonicorn variants release two solid colours each, the CC8
+one. Wheel geometry and sampled wheel colours are unchanged. See
+`out/mask13/survey.json`, `cutoffs2.log`, `verified/final.json`
+and `verified/swatches.log`. Repeating the replay after #963 skips
+ten plate draws on the two 1957 Bel Air variants. The resulting
+161,649 draws give the same changes (`rebased/final.json`).
+
+An earlier experiment allowed repeat cuts. The existing damage
+conversion derives panel boxes from packed vertex populations
+(`DamagePlan._finish` and `robust_box`). Changing the tessellation
+can change those boxes even at constant surface area. On the
+Twerkstallion the boot centre moved from z = -1.252 to -1.284 m.
+That binding crosses an edge and stays on the previous path.
+
+The Karmann Ghia has three 32-square BC4 filters. Its red turn
+cover uses a minimum of 0.34666669 and a mask spanning 0 to 255.
+The predicted sRGB range (159, 14, 3) to (255, 30, 10) matches the
+bake. The packed rear view at 512 by 244 changes from zero pixels
+per side to 198 on the respective side at LOD 1, 191 at LOD 3 and
+190 at LOD 4. LOD 5 has no turn backing and still gives zero.
+These are offline light-mask comparisons with unchanged emitter
+assignments (`out/mask13/verified/packed.log` and `karmann.jpg`).
+
+The 20 packed pairs (13 changes and seven controls) keep identical
+PDL bytes and lamp tables. The Supervan retains its existing 0.996x
+packed atlas scale, the other twelve use 1.000x. Removing just the
+changed cover faces from both versions leaves a small difference on
+Karmann Ghia rear paint and chrome, at most three byte levels. The
+affected vertices differ in sky visibility. The body sky calculation
+excludes lamp glass from occluders (`forza2dsf/vertices.py`). Positions,
+normals, UVs and texture samples agree there. See `verified/isolate.log`
+and `verified/chrome.log`.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
