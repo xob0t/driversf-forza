@@ -1672,10 +1672,11 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, decoded
     else:
         uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
     uv1 = uv
-    if getattr(mat, "wheel_emblem", None) is not None:
-        # Stash the source UV0 for the sharp draw in the spare channel.
-        # process_mesh already applied the mesh transform and flipped V.
-        uv1 = [(u, 1 - v) for u, v in model.uvs[0][start : start + len(xyz)]]
+    if (emblem := getattr(mat, "wheel_emblem", None)) is not None:
+        # process_mesh applied the mesh transform and flipped V. The CH2
+        # vertex shader reads TEXCOORD1, then its PS scales the unflipped UV.
+        channel, (sx, sy) = (1, emblem.tiling) if isinstance(emblem, fh4_emblems.Badge) else (0, (1, 1))
+        uv1 = [(u * sx, (1 - v) * sy) for u, v in model.uvs[channel][start : start + len(xyz)]]
     vertices = [
         carbin.Vertex(tuple(p), u, v, tuple(n)) for p, n, u, v in zip(xyz.tolist(), nrm.tolist(), uv, uv1, strict=True)
     ]

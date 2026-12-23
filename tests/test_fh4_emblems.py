@@ -1,4 +1,4 @@
-"""Stock FH4 manufacturer masks on sharp wheel draws."""
+"""Stock FH4 manufacturer cutouts and opaque finishes on sharp wheel draws."""
 
 import io
 import struct
@@ -28,6 +28,22 @@ def material():
     return Obj(name="wheel_emblem|lf", params=Obj(shader_name="m_ch1normglossalphaemissive", parameters=fields))
 
 
+def badge():
+    fields = {
+        1870714593: Obj(value=False),
+        582772019: Obj(value=True),
+        200487307: Obj(value=False),
+        2680666280: Obj(value=False),
+        2964886654: Obj(type=2, value=2),
+        3436818853: Obj(type=2, value=1.5),
+        2434032491: Obj(type=0, value=(0.125, 0.25, 0, 1)),
+        237580586: Obj(type=1, value=(0.5, 1, 1, 0)),
+        530277512: Obj(type=0, value=(0.5, 1, 1, 1)),
+        2837404023: Obj(path=PATH.replace("mfr", "roughness")),
+    }
+    return Obj(name="wheel_badge|lf", params=Obj(shader_name="m_ch2normglossalphaemissive", parameters=fields))
+
+
 class WheelEmblems(unittest.TestCase):
     def setUp(self):
         # Two BC4 blocks, transparent then opaque. The colour's W is zero.
@@ -36,7 +52,7 @@ class WheelEmblems(unittest.TestCase):
         keys = Obj(UniqueBaseColorSwitchBool=1, CH1DiffuseTextureSwitchBool=2, ColorGroupSwitchBool=3)
         self.ns = {"ShaderParameterName": keys, "Texture": Obj(from_path=lambda _: Obj(buffer=self.data))}
 
-    def test_parameter_reader_retains_only_the_multiplier(self):
+    def test_parameter_reader_retains_only_the_two_colour_vectors(self):
         class Stream(io.BytesIO):
             def __getitem__(self, key):
                 return self.getvalue()[key]
@@ -47,13 +63,13 @@ class WheelEmblems(unittest.TestCase):
 
         fh4_emblems.bind({"ShaderParameter": Parameter})
         data = struct.pack("<4f", 0.5, 1, 0, 1)
-        for key, kind in ((530277512, 0), (530277512, 5), (0, 0)):
+        for key, kind in ((530277512, 0), (2434032491, 0), (530277512, 5), (0, 0)):
             param = Parameter()
             param.type, param.hash = kind, key
             stream = Stream(data)
             param.deserialize(stream)
             self.assertEqual(stream.tell(), len(data))
-            expected = (0.5, 1, 0, 1) if kind == 0 and key == 530277512 else None
+            expected = (0.5, 1, 0, 1) if kind == 0 and key else None
             self.assertEqual(getattr(param, "value", None), expected)
 
     def test_unmodified_stock_wheel_slots_only(self):
@@ -130,3 +146,94 @@ class WheelEmblems(unittest.TestCase):
         self.assertEqual(len(plan.textures), 2)
         self.assertEqual(plan.routes[id(front)].name, plan.routes[id(rear)].name)
         self.assertNotEqual(plan.routes[id(front)].name, plan.routes[id(other)].name)
+
+    def test_only_standalone_unmodified_wheel_badges(self):
+        cap, logo = badge(), material()
+        model = Obj(materials=[cap, logo])
+        lib = Obj(ns=self.ns, model=lambda _: model, read=lambda _: None)
+        attachment = Obj(path="", paint_flags={cap.name: 0, logo.name: 0})
+        fh4_paint.apply(lib, attachment, wheel=True)
+        self.assertFalse(hasattr(cap, "wheel_emblem"))
+        self.assertIsNotNone(logo.wheel_emblem)
+        model.materials = [cap]
+        for name in ("lug", "hub", "wheel_badge2", "wheel_emblem"):
+            cap.name = name
+            attachment.paint_flags = {name: 0}
+            fh4_paint.apply(lib, attachment, wheel=True)
+            self.assertIsNone(getattr(cap, "wheel_emblem", None))
+        cap.name = "wheel_badge|lf"
+        for wheel, flags in ((False, {cap.name: 0}), (True, {"wheel_badge": 0}), (True, {cap.name: 1})):
+            attachment.paint_flags = flags
+            fh4_paint.apply(lib, attachment, wheel=wheel)
+            self.assertIsNone(cap.wheel_emblem)
+        attachment.paint_flags = {cap.name: 0}
+        fh4_paint.apply(lib, attachment, wheel=True)
+        self.assertEqual(cap.wheel_emblem, fh4_emblems.Badge((137, 255, 255), self.data, (0.5, 0.25, 0), (2, 1.5)))
+
+    def test_badge_requires_the_opaque_two_colour_branch(self):
+        for key in badge().params.parameters:
+            mat = badge()
+            del mat.params.parameters[key]
+            self.assertIsNone(fh4_emblems.badge(self.ns, mat))
+        for key, value in (
+            (1870714593, True),
+            (582772019, False),
+            (200487307, True),
+            (2680666280, True),
+            (2964886654, float("nan")),
+            (3436818853, 0),
+            (2434032491, (0.25, 1, 1, 0)),
+            (237580586, (0, 1, 1, 1)),
+        ):
+            mat = badge()
+            mat.params.parameters[key].value = value
+            self.assertIsNone(fh4_emblems.badge(self.ns, mat))
+        mat = badge()
+        mat.params.parameters[2837404023].path = PATH
+        self.assertIsNone(fh4_emblems.badge(self.ns, mat))
+
+    def test_mask_needs_complete_power_of_two_bc4_blocks(self):
+        good = self.data
+        for self.data in (good[:147], good[:-1], b"XXXX" + good[4:], good[:128] + struct.pack("<I", 81) + good[132:]):
+            self.assertIsNone(fh4_emblems.badge(self.ns, badge()))
+            self.assertIsNone(fh4_emblems.image(self.ns, material()))
+        for h, w in ((0, 4), (4, 2), (6, 4), (4, 12)):
+            self.data = good[:12] + struct.pack("<II", h, w) + good[20:] + bytes(64)
+            self.assertIsNone(fh4_emblems.badge(self.ns, badge()))
+
+    def test_badge_unflips_uv1_before_tiling_and_never_clips(self):
+        mat = badge()
+        mat.wheel_emblem = fh4_emblems.badge(self.ns, mat)
+        model = Obj(uvs=[[(0, 0)] * 4, [(0, 0), (-0.25, 1), (1, 0), (0, 0.5)]])
+        sheets = Obj(uv=lambda *_args, **_kw: [(0.5, 0.5)] * 3)
+        xyz = np.eye(3)
+        with patch.object(fh4, "decode", return_value=(xyz, xyz, 1, np.arange(3))):
+            _, verts, indices, _ = fh4.mesh_data(model, None, mat, "wheel", 0, sheets)
+        self.assertEqual([v.uv0 for v in verts], [(0.5, 0.5)] * 3)
+        sections = {}
+        fh4.add(sections, "front", 1, "rim", verts, indices, emblem=mat.wheel_emblem)
+        fh4.add(sections, "rear", 1, "rim", verts, indices, emblem=fh4_emblems.image(self.ns, material()))
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1})
+        route = plan.routes[id(sections["front"].subsections[0])]
+        np.testing.assert_array_equal(route.uv, [[[-0.5, 0], [2, 1.5], [0, 0.75]]])
+        self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
+        spec = plan.materials[route.name][1]
+        self.assertEqual(spec.clip, -1)
+        self.assertEqual(spec.tint, (0.5, 0.25, 0, 0))
+        texture = plan.textures[route.name]
+        self.assertEqual(texture[128:136] + texture[144:152], self.data[148:])
+
+    def test_crop_keeps_wrapped_blocks_and_their_texel_offsets(self):
+        header = dds.dds_header(64, 64, 1, fourcc=b"DX10") + self.data[128:148]
+        blocks = np.arange(256, dtype="<u8").reshape(16, 16)
+        corners = np.array([[63, 63], [65, 63], [63, 65]])
+        route = decals.Route("wheel_badge.0", corners[None] / 64, np.ones(1, bool), lod=1)
+        result = fh4_emblems._crop(header + blocks.tobytes(), [route])
+        h, w = struct.unpack_from("<II", result, 12)
+        self.assertLess(w * h, 64 * 64)
+        cropped = np.frombuffer(result, "<u8", offset=148).reshape(h // 4, w // 4)
+        mapped = route.uv[0] * (w, h)
+        np.testing.assert_array_equal(mapped % 4, corners % 4)
+        x, y = mapped.astype(int).T // 4
+        np.testing.assert_array_equal(cropped[y, x], [255, 240, 15])

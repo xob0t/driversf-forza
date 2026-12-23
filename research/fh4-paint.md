@@ -181,7 +181,67 @@ packed exterior keeps the raised shape and the full entry replaces
 a rectangle with the Mazda silhouette (`caps-final.jpg`).
 The separate wheel_badge, hub and lug use `m_ch2normglossalphaemissive`
 with [13].z (582772019) enabled, mixing colours via t17.r on v0.zw.
-These remain unresolved. Of 22 players binding a non-default diffuse
+The layered finish remains unresolved (below). Of 22 players binding a non-default diffuse
 texture on `carpaint_standard` wheels, 18 enable it and four select
 the colour group. None of those bindings justify applying a texture
 to the RX-7 rim.
+
+## Standalone wheel_badge colours (#919, confirmed-static)
+
+In the same archive, `m_ch2normglossalphaemissiveCarLightScenario.pc`
+uses a second set of UVs. See `out/wheel-art/ch2.{vso,pso}.txt` and
+`shader.log` for the disassembly and parameter bindings.
+
+* VS input v4 is TEXCOORD1. `mad o0.zw, v4.xxxy, CB0[1][2].yyyw,
+  CB0[1][2].xxxz` applies the mesh transform. Undo the reader's V flip
+  before the PS multiplies v0.zw by [8].xy (2964886654, 3436818853).
+* With [13].y (1870714593) off, PS lines 194–205 select constant [1]
+  (237580586) instead of t28. The second colour B is [1] times [2]
+  (530277512). With [13].z (582772019) on, the shader subtracts
+  A = [0] (2434032491), then adds A back in a multiply-add weighted
+  by r5.w. The sample `T7[17].yzwx` puts **red** in W (2837404023).
+  The base in linear RGB is therefore A + (B − A) × t17.r.
+* Require emission [14].y (200487307) and opacity [15].x (2680666280)
+  off. The opacity branch at lines 861–868 leaves coverage at one before
+  object fade, even for a zero colour weight.
+
+The DSF decal PS already computes `texture.rgb * lerp(tint, 1, texture.a)`
+for the wheel. Store B as sRGB, A/B as the linear tint and the BC4
+blocks as BC3 alpha. Disable clipping in both passes. Restrict the path
+to unequal colours in range with positive B and positive finite tiling.
+Use the decal packer's block-aligned islands and wrapped borders at
+source resolution, keeping the whole map if packing cannot save space.
+Both wheel paths require complete power-of-two BC4_UNORM mip zero.
+This recovers base colour only. DSF supplies the lighting and gloss.
+The sharp draw uses its own coordinates and blur keeps the rim swatch.
+
+The stock survey in `out/wheel-art/slots.json` covers 759 players.
+621 have the CH2 shader on a wheel, 473 enable the blend somewhere.
+For the exact unoverridden zero-mask `wheel_badge` slot, 48 players
+use the opaque blend. HOT_RipRod_17 has equal endpoints. Exclude
+wheel models with a separate `wheel_emblem*` material, including 15
+of the other 47 players. On MAZ_RX7_97 the cap samples machine
+scratches at twice UV1 (exterior U 0.817–1.085, V 1.397–1.665,
+red 224–251 at vertices). Its B equals the CH1 emblem's base. Giving
+both the same DSF lighting nearly erased the flat Mazda silhouette
+in the full entry despite an unchanged cutout. Keep layered wheels
+on their existing paths pending the two finishes' lighting evidence.
+
+`out/wheel-ch2/solo.json` and `solo0.jpg` through `solo4.jpg` cover the
+32 changed players and 48 bindings (shared wheels counted once).
+44 use machine scratches at 2× and four use coarse roughness at
+0.25× or 1.5×. The Mercedes stars on MER_190E_90 and MER_SL65AMG_09
+are geometry. The same named material also covers fasteners on
+FOR_DuallyHotRod_49 and a single exterior triangle on NAP_Railton_33.
+The textures contain no manufacturer artwork. Separate hub, lug,
+numbered badge slots and dummy wheels stay outside this rule.
+
+At every triangle corner and centroid, all 412,672 neighbouring
+bilinear taps preserved their mip-zero BC4 block and texel offset.
+Across all 256 weights, maximum absolute linear RGB error after BC3
+was 0.00876. Cropping reduced 21 maps. Each car adds one DDS of
+2,848 to 1,392,768 bytes before spool fitting. On seven changed builds
+and seven controls, `finalaudit.log` and `finalbudget.log` check the
+sharp draws, unchanged speed discs and material counts. Only the rear
+changes on SHE_CobraDaytona_65. All three MAZ_RX7_97 visual digests
+match the build with the manufacturer cutouts alone.
