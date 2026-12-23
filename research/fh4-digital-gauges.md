@@ -373,7 +373,7 @@ def resolve(source):
 
 
 prefix = native_crop(page, (0, 0, 1280, 720), resolve)
-print(prefix.layers, prefix.stopped_at, prefix.reason)
+print(prefix.layers, prefix.images, prefix.stopped_at, prefix.reason)
 ```
 
 The probe reads literal Canvas positions, opaque colours, Rectangles
@@ -385,17 +385,52 @@ For RX-7 use (532,332,748,420) to reach Text_Trip_Odo, for the Holden
 The Porsche order and battery controls above isolate individual
 layers separately because earlier elements use unsupported properties.
 
-On all 367 matched cars, full-page probing rejects 13 for explicit
-Z order, stops on 58 without an opaque base, reaches fills only on
-248 and includes a named Image on 48 (intersect prefix layer names
-with Image names). Every accepted page still hits a stop. These are
-source counts before mesh clipping or occlusion. Independently count
-FastTextBlock and StoryboardController descendants of the root Canvas.
-244 pages have both, 117 just text, five just controllers. The sole
-page with neither, HOL_HSVGTSR_96, contains literal OFF and .0 L/100KM
-in the alpha masks of Text_Graphics_1 and _3. The UV union includes
+### Full-page census and first stops
+
+Of 367 matched cars, 13 reject explicit Z order before drawing.
+Of the rest, 58 return `rgb is None`, 247 return fills only and 49
+composite 56 images in total. Test `bool(prefix.images)` to count
+pages and sum `len(prefix.images)` for draws. The list records an
+entry for each intersecting Image after composition succeeds. On 48
+pages it contains a name. QDA_VTech_77 returns `[None]` for an unnamed
+image before the Tach_Fill storyboard target. Matching display labels
+against names had incorrectly counted that page as fills only.
+
+Group the first stop by `prefix.reason` (plus the Z-order exception).
+For the unsupported layer split, look up `stopped_at` by x:Name or
+the local element tag when unnamed. Multiple matches on these pages
+agree on the element kind.
+
+| First stop | Pages | Detail |
+| --- | ---: | --- |
+| Unsupported geometry | 106 | 86 Rectangles, 20 Images with unsupported attributes, children or dimensions |
+| Fractional edge inside crop | 96 | 74 Rectangles, 22 Images |
+| Storyboard target | 42 | 24 Rectangles, 10 Images, 8 Canvases |
+| Fractional child Canvas offset | 31 | Integral decimals such as 2.0 are accepted |
+| Unsupported layer | 30 | 26 FastTextBlocks (24 bindings and two literal 8s), three StoryboardControllers, one Grid |
+| Unsupported Canvas attributes | 16 | Outside the probe's literal subset |
+| Missing opaque base at draw | 15 | 12 Rectangles, three Images |
+| Explicit Z order | 13 | Rejected at page level |
+| Integer placement or native RGBA8 check | 8 | Image |
+| Unsupported colour | 4 | Three #00000000 and one #b0d400 |
+| Active visual states | 3 | Beyond empty named states |
+| Unresolved source | 3 | Local UI lookup failed |
+
+These stops describe the probe's limits. For example, geometry or
+placement can stop it before any binding. Independently count
+FastTextBlock and StoryboardController descendants across the entire
+root Canvas. 244 pages have both, 117 just text, five just controllers.
+This includes literal text. Of the 361 pages with FastTextBlock, 105
+have both a literal and a binding in Text attributes, and one has only
+a literal (MAZ_Twerkstallion_92, 12.94). Both surveys precede UV
+intersection and occlusion. Neither establishes which moving content
+is visible or rules out a complete static region on a particular mesh.
+
+The sole page with neither element, HOL_HSVGTSR_96, contains literal
+OFF and .0 L/100KM in the alpha masks of Text_Graphics_1 and _3.
+The UV union includes
 all 1,506 and 985 nonzero texels respectively. Even this case would
-bake readings. No complete static display follows from this test.
+bake readings. The per-page results are in `out/digi/census-review.log`.
 
 ### DSF binding check, offline only
 
@@ -417,8 +452,12 @@ check. With identity placement, `vertices(plan, place, 16)` keeps
 50 vertices and 49 triangles on the MX-5, 12 and 10 on the RX-7.
 Unpack four half floats at +8 and compare indexed corners. All slots
 are (5,0). Maximum absolute UV errors in page pixels are (0.297,0.175)
-and (0.154,0.161). This checks encoding only. Culling, actual placement
-and illumination in the car remain unverified.
+and (0.154,0.161). This checks encoding only. The converter's tested
+[digital atlases](cockpit.md#digital-displays) are 512 or 2048 square.
+The diagnostic keeps the source's non-power-of-two 1280 × 720 size.
+Runtime BC3 loading and sampler compatibility at this size, especially
+wrap addressing, remain unverified, as do culling, placement and
+illumination in the car.
 
 ### First unsupported MX-5 layer
 
@@ -452,5 +491,5 @@ miss by more than one with bilinear and 1,221 with nearest. Next check
 the UI vertex shader's final screen coordinates and sampler state
 before adding fractional placement. A live fuel value still needs a
 source. Local evidence is in `out/digi/`
-(`prefix-census-final.log`, `pairs-round.log`, `layer-controls-final.log`,
+(`census-review.log`, `pairs-round.log`, `layer-controls-final.log`,
 `verify-fixed.log`, `edge-interior.log` and `layer-controls.png`).
