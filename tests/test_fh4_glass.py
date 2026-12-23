@@ -2,12 +2,12 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4, glass
+from dsfforza.convert import fh4, fh4_glass, glass
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.damage.host import section_rule
 from dsfforza.convert.forza2dsf.vertices import glass_link
@@ -15,6 +15,77 @@ from dsfforza.convert.forza2dsf.vertices import glass_link
 
 def material(name, shader):
     return SimpleNamespace(name=name, params=SimpleNamespace(shader_name=shader, parameters={}))
+
+
+class FrontInserts(unittest.TestCase):
+    def setUp(self):
+        self.edge = material("gls_clear", "int_simpleglass")
+        self.edge.params.parameters = {
+            421910975: SimpleNamespace(value=(1, 1, 1, 0)),
+            3255745165: SimpleNamespace(value=0.02),
+        }
+        self.door = self.part("Doors", "doorlf", material("outer", "carpaint_standard"), render_pass=0x11)
+        self.pane = self.part("Windows", "glasslf", material("window", "car_window"))
+        self.insert = self.part("Windows", "glasslf", self.edge)
+
+    @staticmethod
+    def part(kind, name, mat, *, mask=2, render_pass=0x1C, groups=5):
+        mesh = SimpleNamespace(material_id=0, name=name + "_a", render_pass=render_pass, levels_of_detail=mask)
+        return kind, SimpleNamespace(draw_groups=groups, meshes=[mesh], materials=[mat]), mask
+
+    def test_requires_matching_door_side_and_main_pane_level(self):
+        self.assertEqual(fh4_glass.front_inserts([self.insert, self.pane, self.door], set()), {"glasslf"})
+        for door in (self.part("Doors", "doorrf", self.edge), self.part("Doors", "doorlf", self.edge, groups=2)):
+            self.assertFalse(fh4_glass.front_inserts([self.pane, self.insert, door], set()))
+        for insert in (
+            self.part("Windows", "glasslf", self.edge, mask=8),
+            self.part("Windows", "glasslf", self.edge, render_pass=0x11),
+            self.part("Windows", "glasslf", self.edge, groups=2),
+            self.part("Windows", "glasslfsmall", self.edge),
+            self.part("InteriorWindows", "glasslf", self.edge, groups=39),
+        ):
+            self.assertFalse(fh4_glass.front_inserts([self.door, self.pane, insert], set()))
+
+    def test_rejects_an_opposing_pair_even_if_only_one_level_has_both_faces(self):
+        coarse = self.part("Windows", "glasslf", self.edge, mask=8)
+        parts = [self.door, self.pane, self.insert, self.part("Windows", "glasslf", self.pane[1].materials[0], mask=8)]
+        self.assertEqual(fh4_glass.front_inserts([*parts, coarse], set()), {"glasslf"})
+        self.assertFalse(fh4_glass.front_inserts([*parts, coarse, coarse], set()))
+
+    def test_read_parts_joins_both_views_without_promoting_trim_or_other_doors(self):
+        scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
+        inner = material("pane", "car_window_interior")
+        trim = material("frame", "int_simplediffuse")
+        parts = [
+            self.part("Windows", "glasslf", self.edge, groups=3),
+            self.part("Windows", "glasslf", trim, render_pass=0x11),
+            self.part("InteriorWindows", "glasslfint", inner, groups=2),
+            self.part("Windows", "glassrf", self.edge),
+            self.pane,
+            self.door,
+        ]
+        models = [(*part, 0, False) for part in parts]
+        sections, cabin = {}, {}
+        triangle = (None, [None] * 3, np.arange(3), False)
+        with patch.object(fh4, "models", return_value=models), patch.object(fh4, "mesh_data", return_value=triangle):
+            fh4.read_parts(
+                None, scene, (0, 1), None, Mock(), sections, cabin, {}, has_clips=False, hidden=(), inputs={}
+            )
+        for view, lod in ((sections, 1), (cabin, 0)):
+            panel = view["glassLF_fh4"]
+            self.assertEqual([(s.material, s.lod) for s in panel.subsections], [("window", lod)] * 2)
+            self.assertNotIn("glassRF_fh4", view)
+        self.assertEqual([s.material for s in sections["glassLF"].subsections], ["dsf_trim_art"])
+        self.assertEqual(set(cabin), {"glassLF_fh4"})
+
+    def test_transmission_uses_rgb_and_separate_opacity(self):
+        parts = [self.insert, self.pane, self.door]
+        params = self.edge.params.parameters
+        for key, value in ((421910975, (0, 0, 0, 1)), (3255745165, 1), (3255745165, None), (421910975, None)):
+            with self.subTest(key=key, value=value), patch.dict(params, {key: SimpleNamespace(value=value)}):
+                self.assertFalse(fh4_glass.front_inserts(parts, set()))
+        self.edge.name = "gls_window"
+        self.assertFalse(fh4_glass.front_inserts(parts, set()))
 
 
 class WindowRoles(unittest.TestCase):

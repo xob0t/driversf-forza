@@ -1,0 +1,61 @@
+"""FH4 exterior side glazing. See research/fh4-glass.md."""
+
+from collections import defaultdict
+
+# int_simpleglass CBMP bytes 0 and 20. The PC pass multiplies RGB by
+# (1 - opacity) and the angle term. Tint alpha is not the opacity.
+TINT = 421910975
+OPACITY = 3255745165
+DOORS = {"glasslf": "doorlf", "glassrf": "doorrf"}
+
+
+def transmits(mat):
+    fields = mat.params.parameters
+    colour = getattr(fields.get(TINT), "value", None)
+    opacity = getattr(fields.get(OPACITY), "value", None)
+    return colour is not None and opacity is not None and opacity < 1 and any(c > 0 for c in colour[:3])
+
+
+def front_inserts(parts, panes):
+    """One supplementary surface per level, with a main pane and a real door."""
+    from dsfforza.convert import fh4
+
+    main = defaultdict(set)
+    inserts = defaultdict(list)
+    for kind, model, mask, *_ in parts:
+        if kind != "Windows":
+            continue
+        for mesh, part, mat, lods, _ in fh4.selected_meshes(kind, model, mask, panes):
+            if part not in DOORS or not lods:
+                continue
+            if mat.params.shader_name == "car_window":
+                main[part].update(lods)
+            elif mat.params.shader_name == "int_simpleglass":
+                inserts[part].append((mesh, mat, lods))
+    candidates = {
+        part
+        for part, rows in inserts.items()
+        if _single_layer(rows, main[part])
+        and all(fh4.role("Windows", part, mat) in (None, "dsf_trim_art") for _, mat, _ in rows)
+    }
+    if not candidates:
+        return set()
+    doors = {
+        part
+        for kind, model, mask, *_ in parts
+        if kind == "Doors"
+        for _, part, _, lods, _ in fh4.selected_meshes(kind, model, mask, panes)
+        if 1 in lods
+    }
+    return {part for part in candidates if DOORS[part] in doors}
+
+
+def _single_layer(rows, main):
+    # DSF glass is two-sided. Leave multi-layer assemblies alone even if
+    # one of the two windings disappears at another detail level.
+    seen = set()
+    for mesh, mat, lods in rows:
+        if mesh.render_pass != 0x1C or not transmits(mat) or seen.intersection(lods):
+            return False
+        seen.update(lods)
+    return seen <= main

@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_backing, fh4_emblems, fh4_gauges, fh4_lamps, fh4_paint, paint
+from dsfforza.convert import active_aero, fh4_backing, fh4_emblems, fh4_gauges, fh4_glass, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
@@ -1794,6 +1794,8 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
     panels = insert_panels(parts, panes)
+    inserts = fh4_glass.front_inserts(parts, panes)
+    panels.update({part: DRIVER_PANELS[part] + "_fh4" for part in inserts})
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts, panes)
     shared = _shared_rim(scene, tyres)
@@ -1814,7 +1816,8 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
             )
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
-            tech = role(kind, part, mat, sheets=sheets)
+            insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
+            tech = "window" if insert else role(kind, part, mat, sheets=sheets)
             if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
                 name = panels.get(pane_position(part, mat.params.shader_name), name)
             if not tech or tech.startswith("blur"):
