@@ -241,19 +241,71 @@ class BackingTests(unittest.TestCase):
         self.body.subsections[1].material = "dsf_trim_art"
         self.assertEqual(self.bumper(), [])
 
-    def test_bumper_cannot_borrow_a_split_neighbours_edge(self):
-        # Two independently indexed triangles meet in space. Each has
-        # direct paint and trim but the third edge meets only the other lining.
-        xyz = self.xyz[[0, 1, 2, 2, 1, 3]]
-        pieces = list(ff._pieces(xyz, np.arange(6)))
-        self.xyz = np.vstack((self.xyz, [(0, -1, 0), (-1, 0, 0), (1, 2, 0), (2, 1, 0)]))
+    def split_bumper(self, *, extra=None, open_edge=False, frame="frame", wrong_side=False):
+        # The triangles on either side of (1, 2) use different indices
+        # and normals. (0, 1) is interior to the first component.
+        self.xyz = np.array(
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, -1, 0), (-1, 0, 0), (1, 2, 0), (2, 1, 0), (1, -1, 0)]
+        )
+        xyz = np.vstack((self.xyz, self.xyz[[2, 1]]))
+        normals = np.tile([0, 0, 1], (len(xyz), 1))
+        normals[9:] = (1, 0, 0)
+        paint = [8, 0, 4, 1, 8, 4, 3, 1, 7]
+        trim = [0, 2, 5, 2, 3, 6]
+        if open_edge:
+            paint = paint[3:]
+        if wrong_side:
+            paint.extend(trim[3:])
+            trim = trim[:3]
         self.sections = {}
-        self.skin([1, 0, 4, 3, 1, 7])
-        self.skin([0, 2, 5, 2, 3, 6], "dsf_trim_art")
-        body = self.sections["body"]
-        hits = dict(ff._contacts(body, body.subsections, 1, pieces, trim=True))
-        self.assertEqual([len(hits[i]) for i in range(2)], [2, 2])
-        self.assertEqual(list(ff._bumper_pieces(self.model, [], 1, pieces, hits)), [])
+        self.skin(paint)
+        self.skin(trim, "dsf_trim_art")
+        self.body = self.sections["body"]
+        self.body.name = "bumperRa"
+        self.mesh.name = "bumperR_a_LODS0"
+        draws = [[0, 1, 2, 1, 0, 8, 9, 10, 3], paint, trim]
+        self.model.materials = [
+            self.mat,
+            Obj(name="carpaint", params=self.mat.params),
+            Obj(name=frame, params=self.mat.params),
+        ]
+        self.model.meshes = [Obj(**(vars(self.mesh) | {"material_id": i})) for i in range(3)]
+        if extra:
+            self.model.meshes.append(Obj(**(vars(self.mesh) | {"name": "trunkbay_a_LODS0"})))
+            draws.append(extra)
+
+        def decode(model, mesh):
+            return xyz, normals, 0, np.array(draws[model.meshes.index(mesh)])
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect("BumperR", self.model, 2, self.body, 0))
+
+    def test_split_bumper_keeps_indices_and_all_original_panel_votes(self):
+        (piece,) = self.split_bumper()
+        self.assertEqual(piece.triangles.tolist(), [[0, 1, 2], [1, 0, 8], [9, 10, 3]])
+        np.testing.assert_array_equal(piece.positions[[2, 1]], piece.positions[[9, 10]])
+        self.assertFalse(np.array_equal(piece.normals[2], piece.normals[9]))
+        panel = self.rear_panel()
+        votes = {(id(sub), i): panel.pair for sub, i in piece.contacts}
+        self.assertEqual(len(votes), 5)
+        self.check_damage_hook(piece, panel.pair, panel, votes=votes)
+        for key in votes:
+            self.check_damage_hook(piece, panel.pair, panel, accepted=False, votes=votes | {key: (0, 0)})
+
+    def test_split_bumper_rejects_free_borrowed_or_ambiguous_edges(self):
+        self.assertEqual(self.split_bumper(open_edge=True), [])
+        self.assertEqual(self.split_bumper(wrong_side=True), [])
+        self.assertEqual(self.split_bumper(frame="painted_metal_RGH"), [])
+        for a, b in [(1, 2), (0, 1), (2, 3)]:
+            for edge in ([a, b, 4], [b, a, 4]):
+                with self.subTest(edge=edge):
+                    self.assertEqual(self.split_bumper(extra=edge), [])
+
+    def test_bumper_needs_a_single_reversed_edge_in_the_same_draw(self):
+        hits = [(Obj(material=name), 0) for name in ("body_fh4", "dsf_trim_art")]
+        pieces = [(None, [(1, 2)]), (None, [(1, 2)]), (None, [(2, 1), (3, 4)]), (None, [(4, 3)])]
+        contacts = {i: [None] * len(edges) + hits for i, (_, edges) in enumerate(pieces)}
+        self.assertEqual(list(ff._bumper_groups(pieces, contacts)), [])
 
     @staticmethod
     def rear_panel():

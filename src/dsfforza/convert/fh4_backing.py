@@ -50,7 +50,7 @@ def _pieces(xyz, indices):
             yield np.asarray(tris), [(a, b) for a, b in edges if (b, a) not in unique]
 
 
-def _contacts(body, subs, lod, pieces, *, trim):
+def _contacts(body, subs, lod, pieces, *, trim, keep_open=False):
     # Platform and bumper paint returns also meet frame trim and chrome.
     allowed = {"body_fh4", "dsf_trim_art", "chrome"} if trim else {"body_fh4"}
     wanted = {(a, b) for _, edges in pieces for a, b in edges}
@@ -71,7 +71,10 @@ def _contacts(body, subs, lod, pieces, *, trim):
             other = links.get((b, a), ())
             if (a, b) in links or len(other) > 1 or (other and other[0][0].material not in allowed):
                 break
-            hits.extend(other)
+            if other:
+                hits.extend(other)
+            elif keep_open:
+                hits.append(None)
         else:
             if hits:
                 yield i, hits
@@ -151,18 +154,39 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
         yield np.vstack([pieces[i][0] for i in group]), hits
 
 
-def _bumper_pieces(model, meshes, lod, pieces, contacts):
+def _bumper_groups(pieces, contacts):
+    """Allow one split across a single reversed edge in the same lining draw."""
+    waiting = {}
+    for i, hits in contacts.items():
+        # Each side needs its own original paint and frame, even at a hard
+        # edge. Never borrow a material or panel vote from the other side.
+        if {hit[0].material for hit in hits if hit} != {"body_fh4", "dsf_trim_art"}:
+            continue
+        if None not in hits:
+            yield (i,)
+        elif hits.count(None) == 1:
+            a, b = pieces[i][1][hits.index(None)]
+            if (b, a) in waiting:
+                yield waiting.pop((b, a)), i
+            else:
+                waiting[a, b] = i
+
+
+def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
     """An entire return between the bumper's own frame and painted skin."""
     from dsfforza.convert import fh4
 
-    closed = {
-        i: hits
-        for i, hits in contacts.items()
-        if len(hits) == len(pieces[i][1]) and {sub.material for sub, _ in hits} == {"body_fh4", "dsf_trim_art"}
-    }
-    if not closed:
+    groups = list(_bumper_groups(pieces, contacts))
+    if not groups:
         return
-    wanted = {e for i in closed for e in pieces[i][1]}
+    # Check the whole triangulation, including the shared edge and edges
+    # internal to either piece. An extra incidence anywhere vetoes the pair.
+    edges = {
+        i: [edge for tri in xyz[pieces[i][0]].tolist() for edge in _edges(tuple(map(tuple, tri)))]
+        for group in groups
+        for i in group
+    }
+    wanted = {e for values in edges.values() for e in values}
     wanted |= {(b, a) for a, b in wanted}
     counts = Counter()
     source = {}
@@ -175,15 +199,15 @@ def _bumper_pieces(model, meshes, lod, pieces, contacts):
         elif fh4.role("BumperR", part, mat) == "body_fh4":
             # The painted bumper may share a draw with its embossing.
             source[edge] = "body_fh4"
-    for i, hits in closed.items():
-        tris, edges = pieces[i]
-        # Exactly one hit per edge, in _contacts order. An omitted face,
-        # another lining or a split that changed the contact vetoes it.
-        if all(
-            counts[a, b] == counts[b, a] == 1 and source.get((b, a)) == sub.material
-            for (a, b), (sub, _) in zip(edges, hits, strict=True)
-        ):
-            yield tris, hits
+    for group in groups:
+        if any(counts[a, b] != 1 or counts[b, a] != 1 for i in group for a, b in edges[i]):
+            continue
+        # The only empty contacts are the two sides of the verified split.
+        boundary = [
+            (edge, hit) for i in group for edge, hit in zip(pieces[i][1], contacts[i], strict=True) if hit is not None
+        ]
+        if all(source.get((b, a)) == sub.material for (a, b), (sub, _) in boundary):
+            yield np.vstack([pieces[i][0] for i in group]), [hit for _, hit in boundary]
 
 
 def rear_panel(panels):
@@ -246,9 +270,11 @@ def collect(kind, model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces, trim=platform or bumper))
+            contacts = dict(
+                _contacts(body, body.subsections[first:], lod, pieces, trim=platform or bumper, keep_open=bumper)
+            )
             if bumper:
-                for tris, hits in _bumper_pieces(model, meshes, lod, pieces, contacts):
+                for tris, hits in _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
                     yield Backing(lod, xyz, normals, tris, colour, hits, chassis_only=False, rear_bumper=True)
                 continue
             painted = set()

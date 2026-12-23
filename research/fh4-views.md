@@ -433,6 +433,86 @@ all visible IDs. See `out/bumper966/revision` for `rawsides.log`,
 `sides.jpg`, `sides-*.log`, `depth-*.log`, `overlay.log`,
 `impact-0.log` and `suite.log`.
 
+### Rear returns across a single split (confirmed static, #966)
+
+The six split sides above have exactly one unpaired edge per
+index component when tested against the original bumper skin.
+In the same lining draw the second component has the exact
+decoded endpoints in reverse order. On the F142 at mask 4, the
+11-triangle piece has eight paint and four frame contacts, the
+one-triangle piece one of each. Together they have 14 external
+and 11 internal edges. The seam need not be smooth. Face normals
+across the split differ by 0.15° on the clean F142 and 114.69°
+on the Focus at mask 4.
+
+Keep the position of each missing contact in the boundary list.
+Pair only two components with one such edge each, in one mesh
+and level. Each needs its own frame and paint contacts. Check
+every triangle edge, including the seam and edges inside either
+piece, for exactly one incidence in each direction across all
+selected draws in the attachment. Check every external edge
+against its original subsection and decoded neighbour as before.
+Submit both index lists as one return with all external contacts
+voting together for the independent bumper. Keep both copies of
+each split vertex, their normals and the original winding.
+
+Of 12,724 components in the 349-car source survey, 225 on 59 cars
+have direct frame and paint contacts and one remaining edge to
+another lining component. Only 32 form reciprocal pairs under
+these rules. All 16 pairs passed the full edge census, including
+a separate check for exact contacts in other stock body attachments.
+All 41 previously admitted returns still qualify. The number of
+cars with rear lining rises from 16 to 18 of 759.
+
+Paired stock builds against `730f32fa`. Counts are added part-0
+triangles by mask and aligned chunk growth. No mask 16 changed.
+
+| Car | Final slot/model | 2 | 4 | 8 | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FER_F142_10 | 21/24 | 76 | 12 | 0 | 4096 |
+| HOL_CommodoreVL_88 | 22/25 | 0 | 0 | 6 | 0 |
+| MER_SL65AMG_09 | 21/24 | 0 | 7 | 5 | 4096 |
+| MER_SL65AMG_HE_09 | 21/24 | 0 | 7 | 5 | 0 |
+| FOR_FocusRS_17 | 23/26 | 0 | 28 | 16 | 4096 |
+| FOR_FocusRS_RETAIL_17 | 23/26 | 0 | 28 | 16 | 4096 |
+
+The six FH4 +X returns now cover 996 F142, 195 VL, 492/442
+SL65 and 436/386 SL65 HE side samples in the level views above.
+The remaining 13 per side on each SL65 at mask 8 are in the
+separate `BumperR/trunkBay_a_LOD4/backfacingGeo` draw.
+The clean F142 covers 992/998 samples from +90°/−90° including
+18/19 newly covered background pixels. At mask 4 it gains 31
+background pixels at +90°. At −90° 122 nearer F142 and three
+nearer SL65 samples have omitted Platform lining ahead.
+
+The two Focus models gain one visible sample per side at mask 4
+and none at mask 8. On each side at mask 8, four of the five
+triangles in one index component meet the fifth only at a vertex.
+Those four are already closed against three paint and three frame
+edges. The fifth has one paint and one frame contact of its own
+and shares an edge with the other three-triangle component.
+
+All 242 external and 188 internal edges stayed joined in the same
+five synthetic poses used above. Each full-entry bumper part has
+the same added records as the merged body. The 20 extra reverse
+edges on the packed Platform grid can separate. There are no new
+collapsed or duplicate faces. Original triangle records, panel
+assignments, shut lines, UPVH, PDL and cockpit bytes survived.
+Both level views and eight views at 7° pitch kept visible lamp
+IDs and all six switch responses in 110 comparisons.
+
+Integra, R390, M3, both Vipers and I-PACE have identical chunks.
+The Integra clean −X piece has no matching edge and still accounts
+for 679 missing samples. Separate five-component chains at masks
+4 and 8 and the R390's two pairs sharing 15 edges each remain
+outside the single-edge rule.
+
+See `out/split966` for `scope2.log`, `census.log`, `auditraw.log`,
+`delta.log`, `topology.log`, `focus.log`, `bound/{master,new,rc}`,
+`truehits.log`, `sl.log`, `leftovers.log`, `seamcheck.log`,
+`proofalias-0.log`, `paired-*.log`, `source.jpg`, `returns.jpg`
+and `motion.jpg`.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
