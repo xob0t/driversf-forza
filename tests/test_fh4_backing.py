@@ -241,15 +241,21 @@ class BackingTests(unittest.TestCase):
         self.body.subsections[1].material = "dsf_trim_art"
         self.assertEqual(self.bumper(), [])
 
-    def split_bumper(self, *, extra=None, open_edge=False, frame="frame", wrong_side=False):
+    def split_bumper(self, *, extra=None, open_edge=False, frame="frame", wrong_side=False, subdivide=False):
         # The triangles on either side of (1, 2) use different indices
         # and normals. (0, 1) is interior to the first component.
         self.xyz = np.array(
             [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, -1, 0), (-1, 0, 0), (1, 2, 0), (2, 1, 0), (1, -1, 0)]
         )
         xyz = np.vstack((self.xyz, self.xyz[[2, 1]]))
+        lining = [0, 1, 2, 1, 0, 8, 9, 10, 3]
+        if subdivide:
+            xyz = np.vstack((xyz, [[0.5, 0.5, 0]] * 2))
+            lining = [0, 1, 11, 0, 11, 2, 1, 0, 8, 9, 12, 3, 12, 10, 3]
         normals = np.tile([0, 0, 1], (len(xyz), 1))
         normals[9:] = (1, 0, 0)
+        if subdivide:
+            normals[11] = (0, 0, 1)
         paint = [8, 0, 4, 1, 8, 4, 3, 1, 7]
         trim = [0, 2, 5, 2, 3, 6]
         if open_edge:
@@ -263,7 +269,7 @@ class BackingTests(unittest.TestCase):
         self.body = self.sections["body"]
         self.body.name = "bumperRa"
         self.mesh.name = "bumperR_a_LODS0"
-        draws = [[0, 1, 2, 1, 0, 8, 9, 10, 3], paint, trim]
+        draws = [lining, paint, trim]
         self.model.materials = [
             self.mat,
             Obj(name="carpaint", params=self.mat.params),
@@ -301,11 +307,53 @@ class BackingTests(unittest.TestCase):
                 with self.subTest(edge=edge):
                     self.assertEqual(self.split_bumper(extra=edge), [])
 
-    def test_bumper_needs_a_single_reversed_edge_in_the_same_draw(self):
+    def test_multi_edge_split_keeps_both_normals_and_rejects_one_extra_incidence(self):
+        (piece,) = self.split_bumper(subdivide=True)
+        self.assertEqual((len(piece.triangles), len(piece.contacts)), (5, 5))
+        np.testing.assert_array_equal(piece.positions[11], piece.positions[12])
+        self.assertFalse(np.array_equal(piece.normals[11], piece.normals[12]))
+        self.assertEqual(self.split_bumper(subdivide=True, extra=[2, 11, 4]), [])
+        self.assertEqual(self.split_bumper(subdivide=True, wrong_side=True), [])
+        panel = self.rear_panel()
+        votes = {(id(sub), i): panel.pair for sub, i in piece.contacts}
+        votes[next(iter(votes))] = (0, 0)
+        self.check_damage_hook(piece, panel.pair, panel, votes=votes, accepted=False)
+
+    @staticmethod
+    def bumper_groups(*seams, missing_frame=None):
         hits = [(Obj(material=name), 0) for name in ("body_fh4", "dsf_trim_art")]
-        pieces = [(None, [(1, 2)]), (None, [(1, 2)]), (None, [(2, 1), (3, 4)]), (None, [(4, 3)])]
-        contacts = {i: [None] * len(edges) + hits for i, (_, edges) in enumerate(pieces)}
-        self.assertEqual(list(ff._bumper_groups(pieces, contacts)), [])
+        pieces = [(None, edges + [(i, -1), (-2, i)]) for i, edges in enumerate(seams)]
+        contacts = {i: [None] * len(edges) + hits for i, edges in enumerate(seams)}
+        if missing_frame is not None:
+            contacts[missing_frame][-1] = hits[0]
+        return list(ff._bumper_groups(pieces, contacts))
+
+    def test_bumper_closes_chains_and_multi_edge_splits_as_a_whole(self):
+        chain = [[(0, 1)], [(1, 0), (1, 2)], [(2, 1), (2, 3)], [(3, 2), (3, 4)], [(4, 3)]]
+        self.assertEqual(self.bumper_groups(*chain), [[0, 1, 2, 3, 4]])
+        self.assertEqual(self.bumper_groups(*chain, missing_frame=2), [])
+        self.assertEqual(self.bumper_groups(*chain[:-1]), [])
+        left = [(i, i + 1) for i in range(15)]
+        right = [(b, a) for a, b in left]
+        self.assertEqual(self.bumper_groups(left, [], right), [[1], [0, 2]])
+        self.assertEqual(self.bumper_groups(left, right[:-1]), [])
+        self.assertEqual(self.bumper_groups(left, right[:-1] + [left[-1]]), [])
+
+    def test_duplicate_seam_vetoes_the_entire_group_in_any_order(self):
+        a, b, c = [(1, 2)], [(2, 1), (3, 4)], [(4, 3)]
+        for bad in [(a, a, b, c), (a, b, c, a), (b, a, a, c), (a, b, b, c)]:
+            # Sharing just vertex 4 doesn't tie a separate pair to the veto.
+            self.assertEqual(self.bumper_groups(*bad, [(4, 5)], [(5, 4)]), [[4, 5]])
+
+    def test_point_touching_islands_cannot_share_paint_or_frame(self):
+        paint, frame = [(Obj(material=name), 0) for name in ("body_fh4", "dsf_trim_art")]
+        edges = ff._edges((0, 1, 2)) + ff._edges((0, 3, 4))
+        hits = {(0, 1): paint, (0, 3): frame}
+        self.assertFalse(ff._anchored_islands(edges, hits))
+        hits[1, 2] = frame
+        self.assertFalse(ff._anchored_islands(edges, hits))
+        hits[3, 4] = paint
+        self.assertTrue(ff._anchored_islands(edges, hits))
 
     @staticmethod
     def rear_panel():

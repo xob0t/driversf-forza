@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import batched
 
 import numpy as np
 
@@ -155,21 +156,44 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
 
 
 def _bumper_groups(pieces, contacts):
-    """Allow one split across a single reversed edge in the same lining draw."""
-    waiting = {}
+    """Close whole groups across split edges of one lining draw."""
+    from dsfforza.convert.damage.parts import part_components
+
+    seams = {}
     for i, hits in contacts.items():
-        # Each side needs its own original paint and frame, even at a hard
-        # edge. Never borrow a material or panel vote from the other side.
         if {hit[0].material for hit in hits if hit} != {"body_fh4", "dsf_trim_art"}:
             continue
-        if None not in hits:
-            yield (i,)
-        elif hits.count(None) == 1:
-            a, b = pieces[i][1][hits.index(None)]
-            if (b, a) in waiting:
-                yield waiting.pop((b, a)), i
-            else:
-                waiting[a, b] = i
+        seams[i] = [e for e, hit in zip(pieces[i][1], hits, strict=True) if hit is None]
+
+    # Connect across a whole edge, then check direction and multiplicity
+    # before accepting any member. A free or repeated edge vetoes the group.
+    keys = [[frozenset(edge) for edge in edges] for edges in seams.values()]
+    groups = defaultdict(list)
+    for i, group in zip(seams, part_components(keys), strict=True):
+        groups[group].append(i)
+    # Keep the draw order of closed pieces and previously supported pairs.
+    for group in sorted(groups.values(), key=lambda members: members[-1]):
+        counts = Counter(edge for i in group for edge in seams[i])
+        if all(n == 1 and counts[b, a] == 1 for (a, b), n in counts.items()):
+            yield group
+
+
+def _anchored_islands(edges, boundary):
+    """A shared index at a point cannot supply another island's contacts."""
+    from dsfforza.convert.damage.parts import part_components
+
+    # Keep the original index component intact, but require each region
+    # connected by full source edges to reach both materials (Focus RS mask 8).
+    # A hard split within a piece can duplicate the indices of a whole edge.
+    triangles = list(batched(edges, 3, strict=True))
+    keys = [[frozenset(edge) for edge in tri] for tri in triangles]
+    materials = defaultdict(set)
+    for tri, group in zip(triangles, part_components(keys), strict=True):
+        votes = materials[group]
+        for edge in tri:
+            if edge in boundary:
+                votes.add(boundary[edge][0].material)
+    return all(votes == {"body_fh4", "dsf_trim_art"} for votes in materials.values())
 
 
 def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
@@ -179,8 +203,8 @@ def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
     groups = list(_bumper_groups(pieces, contacts))
     if not groups:
         return
-    # Check the whole triangulation, including the shared edge and edges
-    # internal to either piece. An extra incidence anywhere vetoes the pair.
+    # Check every split and internal edge. An extra incidence anywhere
+    # vetoes the entire group.
     edges = {
         i: [edge for tri in xyz[pieces[i][0]].tolist() for edge in _edges(tuple(map(tuple, tri)))]
         for group in groups
@@ -202,12 +226,15 @@ def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
     for group in groups:
         if any(counts[a, b] != 1 or counts[b, a] != 1 for i in group for a, b in edges[i]):
             continue
-        # The only empty contacts are the two sides of the verified split.
-        boundary = [
-            (edge, hit) for i in group for edge, hit in zip(pieces[i][1], contacts[i], strict=True) if hit is not None
-        ]
-        if all(source.get((b, a)) == sub.material for (a, b), (sub, _) in boundary):
-            yield np.vstack([pieces[i][0] for i in group]), [hit for _, hit in boundary]
+        # Only the verified seams lack contacts. Source incidence above
+        # guarantees that each directed boundary edge occurs exactly once.
+        boundary = {
+            edge: hit for i in group for edge, hit in zip(pieces[i][1], contacts[i], strict=True) if hit is not None
+        }
+        if not all(_anchored_islands(edges[i], boundary) for i in group):
+            continue
+        if all(source.get((b, a)) == sub.material for (a, b), (sub, _) in boundary.items()):
+            yield np.vstack([pieces[i][0] for i in group]), list(boundary.values())
 
 
 def rear_panel(panels):

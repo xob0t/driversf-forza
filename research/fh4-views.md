@@ -513,6 +513,82 @@ See `out/split966` for `scope2.log`, `census.log`, `auditraw.log`,
 `proofalias-0.log`, `paired-*.log`, `source.jpg`, `returns.jpg`
 and `motion.jpg`.
 
+### Complete groups in one bumper draw (confirmed static, #966)
+
+The number of splits is an attribute of the source mesh. In the
+R390's `bumperR_a_LODS0`, each of two U-shaped grooves has a pair
+of 57-triangle linings. Each member meets 42 paint and two frame
+edges. The other 15 edges coincide in reverse order with the
+second member. The Integra's `bumperR_a_LOD3` and `bumperR_a_LOD4`
+each have a chain of five components with four such seams.
+
+Within one draw and level, connect components by whole edges
+missing from the original skin contacts. Count every occurrence
+before accepting a group. Each seam must occur once in each
+direction, even when a third component repeats an earlier edge.
+Retain the check across all source draws for every triangle edge
+and the single panel vote across all original contacts.
+
+Require direct paint and frame contacts on each island connected
+by whole decoded edges within an index component. A point contact
+cannot supply either material. Of the 87 admitted components, 83
+have one island each. The other four are the Focus RS and Retail
+mask 8 pieces described above. Both islands in each have both
+materials. Using index pairs for this check would split a previous
+seven-triangle Integra mask 4 return into two and five triangles.
+Its edge (305, 304) is exactly reversed by (312, 305) because
+indices 304 and 312 have identical decoded positions. Preserve both.
+
+In the same 759-car survey, 575 components on 106 cars have both
+contacts, lining neighbours and no other unresolved boundary.
+Only 46 form complete groups, including all 16 previous pairs.
+All 41 previously closed single components remain. The four
+additional groups increase rear lining from 1,198 to 1,455
+triangles on the same 18 cars. No other stock attachment has
+an exact incidence on any new edge.
+
+Paired builds against `4faf5cd4`. Counts are part-0 additions.
+Internal edges include the seams. The last column counts nearer
+pixels at yaw −143.5° and +143.5° where the new triangle is first
+in the stock body projection rounded to DSF's 1/4096 m grid.
+
+| Car | Mask | Slot/model | Faces | External | Internal | Seams | Nearer pixels |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NIS_R390_98 | 2 | 22/25 | 228 | 176 | 254 | 30 | 582 / 577 |
+| ACU_IntegraR_01 | 4 | 22/26 | 15 | 17 | 14 | 4 | 13,858 / 12,728 |
+| ACU_IntegraR_01 | 8 | 22/26 | 14 | 16 | 13 | 4 | 13,970 / 12,680 |
+
+At 50° pitch (1200 × 1000), the R390 fills 62 and 65 previously
+transparent pixels along the grooves. From below at −25° pitch
+(1200 × 680), the Integra fills zero and eight at each level.
+Before rounding, six R390 and 23 Integra depth samples instead
+hit original paint or undercarriage. The level side views have
+no change. The clean Integra −X opening still lacks 679 samples.
+At 7° pitch the eight views gain 63 nearer R390 samples and ten
+on the Integra at mask 4. The R390 still lacks six rear and two
+and three rear-quarter samples on two 30-triangle returns that
+touch paint alone. All 36 comparisons preserve visible lamp IDs
+and the six switch responses.
+
+All 209 external and 281 internal edges stayed joined at rest,
+at hinge limit, at full crush, with both transforms and with a
+0.5 m rear displacement. The detached Integra bumper has the
+same added records as part 0. At each changed Integra level one
+Platform undercarriage edge coincides only after packing and
+can separate. No new collapsed, duplicate or reversed faces.
+Original triangle records, panel assignments, UPVH, PDL and
+cockpit bytes survived. Draw counts stay fixed. The R390 chunk
+grows by 8,192 bytes and the Integra chunk stays the same size.
+The F142, both Focus models, M3, both Vipers and I-PACE have
+identical chunks. The five standard render comparisons report
+no changed regions on either affected car.
+
+See `out/joins966` for `scope2.log`, `auditgroups.log`, `islands.log`,
+`islanddetail.log`, `delta.log`, `bound/{latest-base,latest-new,rc}`,
+`rebased.log`, `proofalias-0.log`, `seamcheck-0.log`, `paired-0.log`,
+`truehits-0.log`, `angles.log`, `identify.log`, `lower.log`, `top.log`,
+`underside.log`, `above.log`, `shell.jpg`, `R390.jpg` and `Integra.jpg`.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
