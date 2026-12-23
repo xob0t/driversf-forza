@@ -104,7 +104,7 @@ class BackingTests(unittest.TestCase):
         self.assertEqual(self.collect(), [])
         self.assertEqual(self.collect(kind="Engine"), [])
         (piece,) = self.collect(kind="Platform")
-        self.assertTrue(piece.chassis_only)
+        self.assertEqual(piece.required_role, 38)
         for name in ("body_a_LOD0|other", "body_b_LOD0", "enginebay_a_LOD0"):
             with self.subTest(name=name), patch.object(self.mesh, "name", name):
                 self.assertEqual(self.collect(kind="Platform"), [])
@@ -201,7 +201,7 @@ class BackingTests(unittest.TestCase):
         self.skin([2, 1, 3], "dsf_trim_art")
         self.skin([0, 2, 3], "dsf_trim_art")
         (piece,) = self.bumper()
-        self.assertEqual(piece.bumper_role, 36)
+        self.assertEqual(piece.required_role, 36)
         self.assertEqual(len(piece.contacts), 3)
         self.assertEqual(self.bumper(first=1), [])
         self.assertEqual(len(self.bumper(paint="bumperREmboss_a_LODS0|bumperR_a_LODS0")), 1)
@@ -329,7 +329,7 @@ class BackingTests(unittest.TestCase):
         contacts = {i: [None] * len(edges) + hits for i, edges in enumerate(seams)}
         if missing_frame is not None:
             contacts[missing_frame][-1] = hits[0]
-        return list(ff._bumper_groups(pieces, contacts))
+        return list(ff._return_groups(pieces, contacts, both_per_piece=True))
 
     def test_bumper_closes_chains_and_multi_edge_splits_as_a_whole(self):
         chain = [[(0, 1)], [(1, 0), (1, 2)], [(2, 1), (2, 3)], [(3, 2), (3, 4)], [(4, 3)]]
@@ -349,16 +349,19 @@ class BackingTests(unittest.TestCase):
             self.assertEqual(self.bumper_groups(*bad, [(4, 5)], [(5, 4)]), [[4, 5]])
 
     def test_point_touching_islands_cannot_share_paint_or_frame(self):
-        paint, frame = [(Obj(material=name), 0) for name in ("body_fh4", "dsf_trim_art")]
+        paint, frame = "paint", "frame"
+        required = {paint, frame}
         edges = ff._edges((0, 1, 2)) + ff._edges((0, 3, 4))
         hits = {(0, 1): paint, (0, 3): frame}
-        self.assertFalse(ff._anchored_islands(edges, hits))
+        self.assertFalse(ff._anchored_islands(edges, hits, required))
         hits[1, 2] = frame
-        self.assertFalse(ff._anchored_islands(edges, hits))
+        self.assertFalse(ff._anchored_islands(edges, hits, required))
         hits[3, 4] = paint
-        self.assertTrue(ff._anchored_islands(edges, hits))
+        self.assertTrue(ff._anchored_islands(edges, hits, required))
 
-    def front_return(self, *, joint="split", start="carpaint", end="frame", cap="rubbertrim", extra=None, first=0):
+    def front_return(
+        self, *, kind="BumperF", joint="split", start="carpaint", end="frame", cap="rubbertrim", extra=None, first=0
+    ):
         # The two source triangles have opposite edges at (1, 2), unless
         # they meet only at 0. Index 4 duplicates 1 with a different normal.
         self.xyz = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0), (0, 0, 1)])
@@ -381,23 +384,51 @@ class BackingTests(unittest.TestCase):
         self.model.meshes = []
         self.model.materials = []
         for i, name in enumerate(materials):
-            mesh = Obj(**(vars(self.mesh) | {"name": "bumperF_a_LODS0", "material_id": i}))
+            mesh = Obj(**(vars(self.mesh) | {"name": kind + "_a_LODS0", "material_id": i}))
             self.model.meshes.append(mesh)
             self.model.materials.append(Obj(name=name, params=self.mat.params))
             if i in (1, 2, 3):
                 self.skin(draws[i], "body_fh4" if name == "carpaint" else "dsf_trim_art")
         self.body = self.sections["body"]
-        self.body.name = "bumperFa"
+        if kind == "BumperF":
+            self.body.name = "bumperFa"
 
         def decode(model, mesh):
             return self.xyz, normals, 0, np.array(draws[model.meshes.index(mesh)])
 
         with patch.object(fh4, "decode", decode):
-            return list(ff.collect("BumperF", self.model, 2, self.body, first))
+            return list(ff.collect(kind, self.model, 2, self.body, first))
+
+    def test_front_structure_keeps_paint_once_and_requires_all_three_materials(self):
+        paint, trim = self.front_return(kind="Fenders", cap="undercarriage_001")
+        self.assertIsNone(paint.required_role)
+        self.assertEqual(paint.triangles.tolist(), [[0, 1, 2]])
+        self.assertEqual(trim.required_role, 37)
+        self.assertEqual(trim.triangles.tolist(), [[3, 4, 5]])
+        self.assertEqual(len(trim.contacts), 4)
+        for kwargs in ({"cap": "frame"}, {"cap": "rubbertrim"}, {"end": "undercarriage"}, {"extra": [1, 2, 6]}):
+            (original,) = self.front_return(kind="Fenders", **({"cap": "undercarriage"} | kwargs))
+            self.assertEqual(original.triangles.tolist(), paint.triangles.tolist())
+        self.assertEqual(self.front_return(kind="Fenders", joint="point", cap="undercarriage"), [])
+        self.assertEqual(self.front_return(kind="Fenders", first=1, cap="undercarriage"), [])
+
+    def test_front_structure_requires_the_original_paint_and_trim_owners(self):
+        _, piece = self.front_return(kind="fenders", cap="undercarriage")
+        pair = (0, 12)
+        panel = Obj(role=37, records=[])
+        votes = {(id(sub), i): pair for sub, i in piece.contacts}
+        self.check_damage_hook(piece, pair, panel, votes=votes)
+        for key in votes:
+            self.check_damage_hook(piece, pair, panel, votes=votes | {key: (0, 0)}, accepted=False)
+            self.check_damage_hook(
+                piece, pair, panel, votes={k: v for k, v in votes.items() if k != key}, accepted=False
+            )
+        for role in (33, 34, 38):
+            self.check_damage_hook(piece, pair, Obj(role=role, records=[]), votes=votes, accepted=False)
 
     def test_front_return_needs_a_whole_edge_between_paint_and_frame(self):
         (piece,) = self.front_return()
-        self.assertEqual(piece.bumper_role, 35)
+        self.assertEqual(piece.required_role, 35)
         self.assertEqual(len(piece.contacts), 4)
         self.assertEqual(self.front_return(joint="point"), [])
         self.assertEqual(self.front_return(end="rubbertrim"), [])
