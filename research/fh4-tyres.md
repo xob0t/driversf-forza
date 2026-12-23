@@ -447,13 +447,13 @@ through `geometry-3.jpg`.
   139.7 mm. The union is 25. JAG_CType_53 and MG_TA_38 have identical
   sections, although only the MG has byte-identical rim files.
 - All 364 shared rim paths have the same spindle X, rim LOD masks
-  and paint flags. Their rotors are a separate question for #936.
+  and paint flags. The rotor survey for #936 follows below.
   Of 352 different rotor paths or presence, 289 differ in the raw
   indexed positions, 286 after sorting at float32 precision. Of those,
   284 differ at the finest level. MAZ_Miata_94 and PON_GTOJudge_69
   differ only at coarser levels. JAG_IPACE_18 has radii of 175.0
-  and 162.4 mm at the same spindle X. Shared rim bindings retain the
-  existing front assembly for now.
+  and 162.4 mm at the same spindle X. The next section checks which
+  of those differences survive conversion.
 
 Independent rear assemblies increase from 368 to 393. Of the 25
 changes, 24 need a host wheel part copied. The Gurkha already has
@@ -463,3 +463,94 @@ exterior position comparison. The C-Type, MG TA, I-PACE and Ford
 Roadster keep identical visual digests. All 36 UPVH wheel positions
 and collision cylinder dimensions agree exactly (`packed.json`).
 These offline checks do not establish motion blur or loaded height.
+
+## Independent brake rotors on shared rims (confirmed static)
+
+A shared rim fixes the spindle offset, but it does not select the
+rotor. In the pinned reader, `scripts/carbin_importer.py` lines
+2155-2166 index the brake model by spindle. Lines 2184-2200 and
+2237-2254 read the offset from the rim and translate the rotor by
+that offset in spindle space. On the 364 stock cars with a shared
+rim and tyre this gives the same local X on both axles, spindle X
+minus half the tyre width. Decode that common rim and tyre once.
+Attach only each spindle's own rotor draws, leaving them absent on
+a spindle with none. This does not enable nominal axle fits.
+
+The `out/rotors` survey checked all 759 stock CarScenes and database
+sizes. First compare the material and indexed position, normal and
+mapped UV tuples per imported LOD on the same sheet. Rotate each
+triangle cyclically to its least tuple and count occurrences. This
+ignores triangle order and vertex numbering while retaining winding
+and duplicates. No rounding or distance threshold is used. See
+`survey.json`, `report.log` and the eight `rotors-*.jpg` sheets of
+the first differing LOD, with matching scale and a side profile.
+
+- 286 differ in positions or presence. Three more differ only in
+  normals (BMW_M3E30_91, HOL_Torana_77 and JAG_MkII38_59). All map
+  to `inner_rim`. On 62 the sets of solid swatches differ, including
+  missing rotors. None change only by material or UV.
+- 75 match, including five with no rotor bindings. 72 have identical
+  sections. FER_365GTB4_68 and MIT_LancerEvoVIGSR_99 reorder triangles.
+  FOR_SVTRaptor_12 has different section data with identical draws.
+- JAG_IPACE_18 uses 175.0 and 162.4 mm outer radii at spindle X
+  122.875 mm. FOR_HooniganF150_77 binds its rear brakes to
+  `inboardRotorLR/RR` instead of the wheel spindles. They remain
+  unsupported. TOY_1_BajaTruck_93 and TOY_1_BajaTruckWP_93 have no
+  rear rotors. All three lose the incorrect front rotor at the rear.
+- On HEN_Velociraptor6x6_18 and MER_G63AMG6x6_14 the decoded LM and
+  LR sections match at spindle X 152.686 and 110.624 mm respectively.
+  Host 152 routes both pairs to its rear part in both entries
+  (`extra.log`).
+
+For selection, compare the same triangles with DSF's vertex encoder.
+Subtract the measured tyre centre and turn about Y as in `wheel_point`.
+The shared tyre has unit fit. `encode_vertices_batch` gives position
+in 1/4096 m steps and the two spherical normal bytes. The common
+sheet's solid UVs are exactly representable in half precision. Use
+the material and those attributes before the axle-dependent sky bake.
+PON_GTOJudge_69 differs by up to 0.14247 mm along X at LODs 2 and 3,
+yet every position packs identically. A trial split cost 444 KiB and
+changed only wheel sky. This is why source differences alone do not
+justify a part copy.
+
+Across the 289 source differences, seven pack identically at every
+level. These are the GTO, HOL_Torana_77, HON_CivicGRC_H4_16,
+JAG_MkII38_59, REN_Clio197_07, REN_Clio200Cup_10 and its HE variant.
+Only split for levels used by the current attempt, after `wheel_lod`
+substitution. The default full 3/4/5 and exterior 1 skip MAZ_Miata_94's
+only difference at LOD 2. BMW_M3E30_91, POR_914_70 and SUN_Imp_66
+first differ at the default full LOD 3 (`coarse.jpg`). The other 278
+differ at the closest exterior level. Independent assemblies therefore
+rise from 393 to 674. Of 281 new selections, 19 already have separate
+host parts and 262 need a copy. These are default counts before size
+retries. See `final-selection.json` and `verify-final-selection.log`.
+The latter checks every differing source level independently with
+integer positions and the two normal angles from `vertices.py`.
+
+The first trial also submitted both assemblies for the common rim's
+paint and blur. `Texturing._wheel_paint_scale` resolves overlapping
+texels in triangle-count order. On FOR_HooniganF150_77 the 0.4 and
+1.0 groups went from 2158 and 1932 triangles to 2468 and 3864.
+This reversed their order and darkened the white rim details. Across
+the 281 selections, 29 have overlapping swatches whose scale can
+change when both assemblies contribute to coverage. Plan
+both assemblies' material bindings but use the original single rim
+for paint and the common blur picture. The front swatches then match
+exactly. See `paint.json`, `sample.log` and `final-sample.log`.
+
+In `out/rotors/{before,final}`, the packed I-PACE exterior changes
+1152 triangles per rear wheel, reaching 175.1 then 162.5 mm from
+the static hub. The Hoonigan loses 1296 per rear wheel. At full mask
+4 the BMW changes 91 rear triangles' normals with unchanged positions.
+All three change the wheel sky term on both axles as the arch bake
+gets separate parts. Body draws and front positions, normals and UVs
+match. The Miata, GTO, Integra R, C-Type and Ford Roadster have
+identical visual digests. All 32 hub and collision cylinder records
+agree in position and dimensions. The three packages grow by 312,
+320 and 392 KiB respectively. See `final-packed.json`, `final-cost.json`
+and `final-check-routed.log`. For full entries the local comparison
+reader uses wheel record UIDs as documented in `upvh.md` (#947).
+One alternating eight-car wheel decode took 6.97 then 7.86 CPU
+seconds (`final-cpu.json`). The loaded machine's package timings
+also varied on unchanged controls.
+These are static checks. Ride height and steering remain open.
