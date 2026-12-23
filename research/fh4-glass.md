@@ -308,11 +308,11 @@ screws and rivets represented by cutouts. All 25 distinct sampled
 single-channel masks vary, as do all 11 banner atlas alpha channels.
 The 0x3c programs also write transmission or inverse alpha to o1.
 Keep unsupported layers out of solid cockpit trim. This costs some
-details, including the Deberti Mustang's alternate defroster shader
-and the paired clear mid-side surfaces on FOR_Coupe_32. Each of the
-latter pairs has opposite normals and area 0.05975 square metres on
+details, including the paired clear mid-side surfaces on FOR_Coupe_32.
+Each pair has opposite normals and area 0.05975 square metres on
 each side. See `opacity.json`, `roles-special.log` and `hard.log` in
-the same survey directory.
+the same survey directory. The alternate rear defroster now has its
+own rule below.
 
 Keep 0x11 opaque draws apart from the TIR helpers described above.
 The 22 livery-part draws on 15 cars include real opaque bases. On
@@ -558,7 +558,7 @@ only these three of 517 supported rear records. The Velar produced
 1,157 exterior and 621 inward triangles and the Hoonigan produced
 none. The exterior cutout stage previously made 2,053 and 1,152
 triangles respectively. The 16 `int_ch1_normdiffuseopacity` records
-on four Mustangs use a different shader and remain outside this rule.
+on four Mustangs use a different shader, covered below.
 
 `projection.py` independently rasterized the source and clipped meshes
 at 1600 by 820. Coverage matched the repeated base texel squares on
@@ -569,6 +569,75 @@ bilinear level-zero samples at half instead differs on 111 exterior
 and 115 inward Velar samples. Geometry does not reproduce fractional
 opacity or the original mip chain at a distance. See `fields.log`,
 `replay.json`, `projection.log` and `projection.jpg`.
+
+## Rear heater cutouts (confirmed static)
+
+In 759 stock scenes, FOR_DebertiMustang_18, FOR_MustangGT_18,
+FOR_MustangRTRSpec5_18 and FOR_ShelbyGT350R_16 each have three
+`Windows/glassr` draws and one `InteriorWindows/glassrint` draw using
+`int_ch1_normdiffuseopacity`, pass 0x38 and `defrostlines_002_opac`.
+All 16 bind the same material values. In the PC CarLightScenario
+vertex shader, TEXCOORD0 is v3.xy. Line 357 applies the mesh scale
+and offset to o0.xy, the same operation the reader performs before
+flipping V. Recover (U, 1 − stored V) as for the other heaters.
+
+| Shaderbin map offset | Key | Binding | Value on these draws |
+| --- | --- | --- | --- |
+| CBMP 0x74E | 4111874494 | byte 0 | linear diffuse, sRGB (57, 43, 40) |
+| CBMP 0x7BC | 1334899531 | byte 72 | (1, 1) |
+| CBMP 0x814 | 94634471 | byte 112 | false, select t16 |
+| CBMP 0x82A | 2560295535 | byte 116 | false, keep diffuse |
+| CBMP 0x882 | 2797540840 | byte 132 | true, keep sampled opacity |
+| TXMP 0x89A | 1770825295 | t16 | BC4_UNORM opacity |
+
+Pixel shader lines 112–127 select t17 RGBA with its own scale if
+CB0[0][7].x is set. Otherwise they take this branch. The destination
+is w, so the last component of the swizzle selects red.
+
+```
+mul r5.xy, v0.xyxx, CB0[0][4].zwzz
+sample r4.w, r5.xyxx, T5[16].yzwx, S1[1]
+mov r4.xyz, CB0[0][0].xyzx
+```
+
+CB0[0][7].y would zero the diffuse. At lines 178–185 a clear
+CB0[0][8].y would replace r4.w with one. Line 1652 writes
+`mul o0.w, r4.w, CB3[4][28].w`. Restrict the conversion to the
+observed switch combination and rear defrost binding. The program
+uses implicit LOD and has no discard instruction. It does not
+establish a runtime alpha threshold.
+
+The 512 by 256 base image contains only 0 and 255. Both near meshes
+are already 256 triangles of wires. Their V range in texels is
+189.382–189.649, entirely within opaque row 189. The area-weighted
+unit face directions are approximately (0, 0.956, 0.292) outside
+and (0, −0.956, −0.292) inside. Use only the inward draw in the
+cockpit, including when the outward attachment also has the cockpit
+bit (Deberti group 39). The two coarser exterior meshes each use
+four triangles across the pane. Clip both dimensions of the binary
+mask even at unit scale. The covered surface drops from 0.697 to
+0.050 m² per mesh. Use the existing diffuse swatch on the resulting
+geometry. An interior atlas badge would fill the gaps.
+
+In `out/mustang-heater`, `replay.py` found 35,643 previously selected
+window draws and four additions. Source triangles, UVs and clipped
+triangles match across the four cars for each draw. Independent
+1600 by 820 projections match the base texel squares exactly.
+Of 881,524 and 881,534 projected samples, 63,735 and 63,716 are
+covered on importer LODs 2 and 3. All 97,708 outward and 97,719
+inward near samples survive. This represents binary base coverage
+only. Bilinear sampling over the near UV bounds gives 217–255 at
+level zero, 86–97 at level one and 17 at the last of ten mips.
+Geometry cannot reproduce that fade. See `mip.log` and `projection.log`.
+
+Paired builds on ae63dbb7 pack LOD3 into full mask 4. Each replaces
+four solid triangles with 188. The cockpit visibility pass retains
+220, 239, 244 and 245 new triangles respectively in the order above.
+No existing cockpit triangles disappear. Repacking changes interior
+UVs and baked occlusion. At 1200 by 640 the forward view's mean
+absolute RGB change is 0.014–0.037 on a 0–255 scale. Clean exterior
+and full masks 8 and 16 match pixel for pixel from behind. See
+`audit.log`, `packed.log`, `extra.log`, `full.jpg` and `interior.jpg`.
 
 ## Interior windscreen liveries (confirmed static)
 
