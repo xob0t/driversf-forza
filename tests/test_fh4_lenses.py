@@ -45,6 +45,45 @@ def black_emission_glass():
     return mat
 
 
+def variable_glass(path="turn.swatchbin", minimum=0.34666669):
+    mat = black_emission_glass()
+    mat.params.parameters.update(
+        {
+            3570293091: Obj(value=True),
+            3243737750: Obj(path=path),
+            4148941383: Obj(value=minimum),
+            4083908582: Obj(value=(1.0, 1.0)),
+        }
+    )
+    return mat
+
+
+def planned_sheet(*materials, fmt=80, width=32, uv_format=35, offsets=None):
+    dds = bytearray(132)
+    dds[84:88] = b"DX10"
+    dds[128] = fmt
+    dds[12] = 32
+    dds[16:20] = width.to_bytes(4, "little")
+    sheets = fh4.Sheets({"Texture": Obj(from_path=lambda _: Obj(buffer=dds))})
+    meshes = []
+    for i, offset in enumerate(offsets or [0.5 / 32] * len(materials)):
+        transform = ((offset, 31 / 32), (31.5 / 32, -31 / 32))
+        meshes.append(
+            Obj(
+                material_id=i,
+                name="glassRTL_a",
+                levels_of_detail=2,
+                render_pass=60,
+                vertex_layout_id=0,
+                uv_transforms=[transform],
+            )
+        )
+    layout = Obj(elements={"TEXCOORD0": Obj(format=uv_format)})
+    model = Obj(meshes=meshes, materials=materials, vertex_layouts=[layout])
+    sheets.plan([("SecondaryLights", model, 2)], {})
+    return sheets
+
+
 class LampLenses(unittest.TestCase):
     def test_black_emission_only_replaces_opaque_lamp_trim(self):
         mat = black_emission_glass()
@@ -76,7 +115,7 @@ class LampLenses(unittest.TestCase):
                 mat.params.parameters[key].value = value
                 self.assertEqual(fh4.role("PrimaryLights", "glassrhl", mat), "dsf_trim_art")
 
-    def test_black_emission_mask_must_be_constant(self):
+    def test_unplanned_black_emission_mask_must_be_constant(self):
         mat = black_emission_glass()
         fields = mat.params.parameters
         fields[3570293091].value = True
@@ -101,6 +140,59 @@ class LampLenses(unittest.TestCase):
         self.assertEqual(role(), "dsf_trim_art")
         del fields[3243737750]
         self.assertEqual(role(), "dsf_trim_art")
+
+    def test_variable_plateau_and_importer_v_flip(self):
+        mat = variable_glass()
+        sheet = planned_sheet(mat)
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat, sheets=sheet), "detail_glass_fh4")
+        points = [(0, 2, 0), (0, 2, 1), (1, 2, 0)]
+        lo, hi = 0.5 / 32, 31.5 / 32
+        model = Obj(
+            process_mesh=lambda _: (None, [(0, 1, 2)], points, points, 0, None), uvs=[[(lo, hi), (hi, lo), (lo, lo)]]
+        )
+        src = Image.new("L", (32, 32))
+        src.putpixel((31, 31), 255)
+        with patch.object(sheet, "texture", return_value=src):
+            _, verts, _, _ = fh4.mesh_data(model, Obj(name="glassrtl"), mat, "glassrtl", 0, sheet, lamp_lens=True)
+        self.assertEqual(len(sheet.lens_cells), 1)
+        image = sheet.images[1280, 1536]
+        self.assertEqual(image.getpixel((0, 0)), (159, 14, 3, 255))
+        self.assertEqual(image.getpixel((31, 31)), (255, 30, 10, 255))
+        self.assertEqual(verts[0].uv0, (1280.5 / 2048, 1536.5 / 2048))
+        self.assertEqual(verts[1].uv0, (1311.5 / 2048, 1567.5 / 2048))
+
+    def test_variable_mask_rejects_unknown_bindings_and_emission(self):
+        mat = variable_glass()
+        for sheet in (planned_sheet(mat, fmt=99), planned_sheet(mat, width=512), planned_sheet(mat, width=0)):
+            self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat, sheets=sheet), "dsf_trim_art")
+        for key, value in ((4083908582, (0.0, 0.0)), (4285001346, True), (2614023278, (1.0, 0.0, 0.0, 1.0))):
+            other = variable_glass()
+            other.params.parameters[key].value = value
+            sheet = planned_sheet(mat, other)
+            self.assertEqual(fh4.role("SecondaryLights", "glassrtl", other, sheets=sheet), "dsf_trim_art")
+
+    def test_variable_mask_needs_the_whole_filter_footprint_on_every_draw(self):
+        mat = variable_glass()
+        self.assertFalse(planned_sheet(mat, uv_format=37).variable_lenses)
+        for offset in (-0.01, 0.0, 1 / 32):
+            sheet = planned_sheet(mat, mat, offsets=[0.5 / 32, offset])
+            self.assertFalse(sheet.variable_lenses)
+
+    def test_capacity_counts_unique_bindings_and_preserves_existing_masks(self):
+        first = variable_glass()
+        duplicate = variable_glass("TURN.swatchbin")
+        second = variable_glass(minimum=0.5)
+        third = variable_glass()
+        third.params.parameters[fh4.GLASS_TINT].value = (1.0, 1.0, 1.0, 1.0)
+        existing = variable_glass("old.swatchbin")
+        existing.params.shader_name = "gls_ch1glossopacityemissive"
+        sheets = planned_sheet(first, duplicate, second, third)
+        self.assertEqual(len(sheets.variable_lenses), 3)
+        for order in ((existing, first, second, third), (third, second, first, existing)):
+            sheets = planned_sheet(*order)
+            self.assertFalse(sheets.variable_lenses)
+            self.assertEqual(fh4.role("SecondaryLights", "glassrtl", first, sheets=sheets), "dsf_trim_art")
+            self.assertEqual(fh4.role("SecondaryLights", "glassrtl", existing, sheets=sheets), "detail_glass_fh4")
 
     def test_passive_pattern_uses_first_colour_on_lamp_covers_only(self):
         mat = patterned_glass()
@@ -211,10 +303,10 @@ class LampLenses(unittest.TestCase):
             _, _, idx, _ = fh4.mesh_data(model, Obj(name="glassrtl"), mat, "glassrtl", 0, sheet, lamp_lens=True)
             self.assertGreater(len(idx), 3)
             coords = np.array([[0, 0], [1, 1]])
-            first = sheet.lens_uv(p, p[fh4.GLASS_TINT].value, coords)
+            first = sheet.lens_uv(p, coords)
             read.assert_called_once()
             p[fh4.LENS_MIN].value = 0.5
-            second = sheet.lens_uv(p, p[fh4.GLASS_TINT].value, coords)
+            second = sheet.lens_uv(p, coords)
             self.assertLess(first[-1][0], second[0][0])
             self.assertEqual(len(sheet.images), 2)
             p[fh4.LENS_MASK_ENABLED].value = False

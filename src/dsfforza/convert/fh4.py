@@ -434,6 +434,11 @@ LENS_MASK_ENABLED = 3570293091
 LENS_MASK = 3243737750
 LENS_MIN = 4148941383
 LENS_TILING = 4083908582
+ILLUMINATING_GLASS = "glm_ch1_illuminatingglass_ch1mask"
+# Free strip below the rivet and heater masks, above the solid swatches
+# (research/fh4-lenses.md). Each binding keeps its source resolution.
+LENS_STRIP_X = 1280
+LENS_CELL = 256
 LENS_SHADERS = {
     "gls_ch1glossopacityemissive",
     "gls_ch2glossopacityemissive",
@@ -470,13 +475,13 @@ def constant_transmission(fields, sheets):
     if switch is not True or getattr(fields.get(LENS_MIN), "value", None) != 1.0:
         return False
     path = getattr(fields.get(LENS_MASK), "path", None)
-    return bool(path and sheets is not None and sheets.bc4_mask(path))
+    return bool(path and sheets is not None and sheets.bc4_size(path) is not None)
 
 
-def zero_emission_lens(kind, part, mat, sheets):
+def zero_emission_cover(kind, part, mat):
     # In the scalar branch the shader multiplies the mask by this RGB
     # before the controller and angle terms. See fh4-lenses.md.
-    if mat.params.shader_name != "glm_ch1_illuminatingglass_ch1mask" or not lamp_cover(kind, part):
+    if mat.params.shader_name != ILLUMINATING_GLASS or not lamp_cover(kind, part):
         return False
     fields = mat.params.parameters
     colour = getattr(fields.get(EMISSION_COLOUR), "value", None)
@@ -486,11 +491,52 @@ def zero_emission_lens(kind, part, mat, sheets):
         and getattr(fields.get(EMISSION_RGB_MAP), "value", None) is False
         and colour is not None
         and colour[:3] == (0.0, 0.0, 0.0)
-        and constant_transmission(fields, sheets)
+    )
+
+
+def lens_key(fields):
+    return fields[LENS_MASK].path.casefold(), fields[GLASS_TINT].value, fields[LENS_MIN].value
+
+
+def inset_lens_uv(model, mesh, size):
+    # R16G16_UNORM maps [0, 1] to offset + scale * [0, 1] before
+    # the importer's V flip. Keep the base mip's whole bilinear footprint
+    # inside the tile so atlas_uv needs no clamp or repeat cuts.
+    uv = model.vertex_layouts[mesh.vertex_layout_id].elements.get("TEXCOORD0")
+    if getattr(uv, "format", None) != 35 or not mesh.uv_transforms:
+        return False
+    return all(
+        0.5 <= edge * length <= length - 0.5
+        for (offset, scale), length in zip(mesh.uv_transforms[0], size, strict=True)
+        for edge in (offset, offset + scale)
+    )
+
+
+def variable_transmission(fields):
+    # Clamp T9.r from below before multiplying by the linear tint.
+    # Only unit tiling is verified here. Zero tiling samples a wrapped corner.
+    minimum = getattr(fields.get(LENS_MIN), "value", None)
+    return (
+        getattr(fields.get(LENS_MASK_ENABLED), "value", None) is True
+        and minimum is not None
+        and 0.0 <= minimum < 1.0
+        and getattr(fields.get(LENS_TILING), "value", None) == (1.0, 1.0)
+        and bool(getattr(fields.get(LENS_MASK), "path", None))
+    )
+
+
+def zero_emission_lens(kind, part, mat, sheets):
+    if not zero_emission_cover(kind, part, mat):
+        return False
+    fields = mat.params.parameters
+    return constant_transmission(fields, sheets) or (
+        sheets is not None and variable_transmission(fields) and lens_key(fields) in sheets.variable_lenses
     )
 
 
 def masked_lens(mat):
+    if mat.params.shader_name == ILLUMINATING_GLASS:
+        return variable_transmission(mat.params.parameters)
     switch = mat.params.parameters.get(LENS_MASK_ENABLED)
     return mat.params.shader_name == "gls_ch1glossopacityemissive" and switch is not None and switch.value
 
@@ -937,6 +983,7 @@ class Sheets:
         self.ns = ns
         self.cells = {}
         self.lens_cells = {}
+        self.variable_lenses = set()
         self.images = {}
         self.paths = {}
         self.counts = defaultdict(int)
@@ -946,25 +993,50 @@ class Sheets:
         # Count actual source images before allocating any UVs. A family owns
         # its ART rectangle, divided into independent cells when needed.
         paths = defaultdict(set)
+        existing = set()
+        candidates = defaultdict(list)
         for kind, model, mask, *_ in parts:
-            for _, part, mat, _, _ in selected_meshes(kind, model, mask, panes):
+            for mesh, part, mat, _, _ in selected_meshes(kind, model, mask, panes):
+                if lamp_cover(kind, part) and masked_lens(mat):
+                    fields = mat.params.parameters
+                    tech = role(kind, part, mat)
+                    if tech == "detail_glass_fh4":
+                        existing.add(lens_key(fields))
+                    elif tech == "dsf_trim_art" and zero_emission_cover(kind, part, mat):
+                        candidates[lens_key(fields)].append((model, mesh, fields[LENS_MASK].path))
                 name = "gayge_001" if gauge_art(mat) else mat.name.lower().split("|")[0]
                 if opacity := heater_mask(part, mat):
                     paths["heater_mask"].add(opacity.path.casefold())
                 if name in ART and (param := mat.params.parameters.get(ART[name][0])):
                     paths[name].add(param.path.casefold())
         self.counts.update({name: len(group) for name, group in paths.items()})
+        # Never crowd out an existing filter or pick a subset by draw order.
+        fits = {key for key, draws in candidates.items() if self.lens_fits(draws)}
+        capacity = (SIZE - LENS_STRIP_X) // LENS_CELL
+        self.variable_lenses = fits if len(existing | fits) <= capacity else set()
 
-    def bc4_mask(self, path):
+    def lens_fits(self, draws):
+        size = self.bc4_size(draws[0][2])
+        return (
+            size is not None
+            and all(0 < d <= LENS_CELL for d in size)
+            and all(inset_lens_uv(model, mesh, size) for model, mesh, _ in draws)
+        )
+
+    def bc4_size(self, path):
         try:
             dds = self.ns["Texture"].from_path(path)
         except KeyError:
-            return False  # unresolved library reference
+            return None  # unresolved library reference
         if dds is None:
-            return False
+            return None
         data = dds.buffer
         # DDS_HEADER_DXT10.dxgiFormat at byte 128, DXGI_FORMAT_BC4_UNORM.
-        return data[84:88] == b"DX10" and data[128:132] == struct.pack("<I", 80)
+        if data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", 80):
+            return None
+        # DDS_HEADER.dwHeight and dwWidth follow the magic, size and flags.
+        height, width = struct.unpack_from("<II", data, 12)
+        return width, height
 
     def texture(self, path):
         dds = self.ns["Texture"].from_path(path)
@@ -981,17 +1053,15 @@ class Sheets:
                 struct.pack_into("<I", data, 128, fmt - 1)
         return Image.open(io.BytesIO(data))
 
-    def lens_uv(self, params, tint, samples):
-        path, minimum = params[LENS_MASK].path, params[LENS_MIN].value
-        # Free sheet strip below the heater and rivet masks. At most three
-        # bindings per stock car, each at most 256 square (fh4-lenses.md).
-        key = path.casefold(), tint, minimum
+    def lens_uv(self, params, samples):
+        key = lens_key(params)
         cell = self.lens_cells.setdefault(key, len(self.lens_cells))
-        pos = 1280 + cell * 256, 1536
+        pos = LENS_STRIP_X + cell * LENS_CELL, 1536
         if pos not in self.images:
-            src = self.texture(path)
-            if max(src.size) > 256 or pos[0] + src.width > SIZE:
+            src = self.texture(params[LENS_MASK].path)
+            if max(src.size) > LENS_CELL or pos[0] + src.width > SIZE:
                 raise ValueError("FH4 lamp mask exceeds sheet space")
+            _, tint, minimum = key
             self.images[pos] = lens_filter(src, tint, minimum)
         return atlas_uv(samples, *pos, *self.images[pos].size)
 
@@ -999,10 +1069,10 @@ class Sheets:
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
             # linear tint once for the Lights sRGB sampler.
+            if masked_lens(mat):
+                return self.lens_uv(mat.params.parameters, samples)
             key = PATTERN_TINT if mat.params.shader_name == PATTERN_GLASS else GLASS_TINT
             tint = mat.params.parameters[key].value
-            if masked_lens(mat):
-                return self.lens_uv(mat.params.parameters, tint, samples)
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
             return self.solid(rgb, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
