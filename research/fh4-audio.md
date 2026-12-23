@@ -213,7 +213,9 @@ while whether DSF triggered it on the road still needs an in-game capture.
 Resolve the named PG event above and collect its shared EngineModules
 references with direct, positive EngineRPM wave references. Group by
 the module leaf name (engine, exhaust, intake or _int), excluding
-_dec and _offload. For a family with several events, accept only a
+_dec and _offload. Check intake placement against the local exhaust
+event as described in “Exhaust routing” below. For a family with
+several events, accept only a
 unique one with a rising Throttle curve on the group property above.
 This selects the RX-8 exhaust on the RX-7. It represents the on-load
 source in DSF's loop set. DSF supplies the crossfades and level contour.
@@ -300,3 +302,113 @@ This tests the curve tables before the archive size check. Only
 individual controls were converted to Wwise banks
 (`out/audit/banks-before`, `banks-exh`). There was no in-game audio
 capture.
+
+## Exhaust routing (confirmed-static and offline, 2026-12-23)
+
+Before grouping by parent, count players with one eligible placement
+in each family. Compare the first and last values of the Throttle
+property in “Throttle routing”. A falling curve alone cannot establish
+an off-load trigger.
+
+| Family | Rising | Falling | One point | Two equal values | No matching curve |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Engine | 383 | 197 | 64 | 21 | 77 |
+| Intake | 731 | 0 | 0 | 0 | 2 |
+| Exhaust | 197 | 5 | 0 | 0 | 0 |
+
+The five falling exhausts share one of the 83 banks with a single
+eligible exhaust name. In `PG_BEN_ContinentalGTS_13`, grouping by name
+alone hides the rising sibling.
+
+**Reconstruct the parent.** Join the PG instrument (EVIB +0) to the
+entries of every PMLB, regardless of trigger parameter. Across all
+316 PG banks the 23,726 empty lists are 50 bytes and the 3,437
+populated lists each have the 24-byte stride described in “FMOD
+event and wave references”. All 4,720 EVIB IDs resolve within their
+bank to exactly one local EVTB via PMLB +32, even when an instrument
+has several triggers. The other 341 instrument IDs match exactly
+the set of PG wave instruments (WAIB +0) in their respective banks.
+
+Group all PMLB lists by owner, including empty lists. Resolve
+PMLB +16 to PRMB. Of the following two parameters, all 315 resolved
+car events have both, 314 local exhaust events have
+only the first and 315 local engine events have only the second.
+
+* `ExhaustUpgradeLevel` — `47c80c41ada5334f8cb067e26780479e`
+* `EngineUpgradeLevel` — `18ff6d9834838f409fa4cba0afe5d5ec`
+
+The calling EVIB's parameter references (count u16(+36) >> 1,
+24-byte entries from +40, parameter ID at entry +4) agree with the
+parent classification for all 1,263 shared module placements with
+direct RPM waves in the 315 routed banks. An OVERRUN sibling occurs on
+313 exhaust parents and zero engine parents.
+
+| Placement by leaf name | PG EngineRPM trigger | Any PG trigger | Exhaust parent | Engine parent |
+| --- | ---: | ---: | ---: | ---: |
+| Eligible exhaust | 544 | 548 | 548 | 0 |
+| Engine | 319 | 319 | 0 | 319 |
+| Intake | 312 | 312 | 1 | 311 |
+| Excluded | 84 | 84 | 84 | 0 |
+| Total | 1259 | 1263 | 633 | 630 |
+
+In both `PG_AUD_RS3_11` and `PG_AUD_SportQuattro_83`, the PG
+placements of `5T3_S60R_Exhaust_B` and `5T1_S40_Exhaust` have only
+a Throttle trigger (0..1.00001). The shared events still have direct
+EngineRPM waves. Restrict wave extraction to EngineRPM in the shared
+banks. For PG ownership, require agreement across all populated
+lists referencing the instrument. Treat an intake placement as
+exhaust only when that unique local event has the exhaust parameter
+alone of the two. Keep the existing unique rising choice within
+each family.
+
+**Bentley.** Parent `b4c34a912cbb0d44a3db016100e45cd4` has triggers
+EngineRPM 0..20000 and LOD 0..3.9. Its two module instruments each
+have only the full EngineRPM trigger, separate INST +83 groups and a
+common parent bus `a6f0e82b…`. Neither has an upgrade split. The
+parent also has `OVERRUN_DarkBubly_A`. The VR6 engine and DB9 intake
+are on the separate engine parent `53f20c7c…`.
+
+| Module | EVIB prefix | Group prefix | Throttle endpoints (x, y) |
+| --- | --- | --- | --- |
+| 12T1_Bentley_Intake_Stereo_A | 8ccb19f1 | 8313fd69 | (0, −9) → (1, −3.546955) |
+| 6T1_300ZX_Exhaust | 8e6a46e1 | d72ac378 | (0, −8.5) → (0.994835, −36.534779) |
+
+Both modules have direct wave coverage at every integer RPM from
+0 through 19999. All 10 Bentley and 12 300ZX recordings decoded to
+distinct non-silent 48 kHz PCM. The falling curve supplies no evidence
+of a cutoff. DSF plays set B at the first exhaust marker (VSVH +0C,
+UPVH role 0x4D). Both emitters share load EQ as described in
+[engine sound](engine-sound.md). The converter therefore uses the
+rising sibling for set B. This does not reproduce FH4's
+layer mix or establish either layer's runtime level.
+
+**Paired check.** Of 759 players, only the five below change sources.
+The 709 engine/exhaust, 44 engine/intake and four electric pairs retain
+their set types. Both Stories misses remain. All 44 intake fallbacks
+retain their exact sources. The five builds keep all eight set A WEMs
+and replace all eight set B WEMs. Only VSVH +94 changes, from 1025
+to 817 RPM by the lowest-reference rule.
+
+| Player | Stock exhaust level | +98 RPM | SBAK growth (bytes) | Sweep RMS before → after |
+| --- | ---: | ---: | ---: | --- |
+| BEN_ContinentalGTS_13 | 1 | 6300 | 12768 | 0.170573 → 0.167945 |
+| ben_bentayga_16 | 0 | 6300 | 12768 | 0.170573 → 0.167945 |
+| BEN_ContinentalGTS_HE_13 | 1 | 6300 | 12768 | 0.170573 → 0.167945 |
+| BEN_ContinentalSS_17 | 1 | 6200 | 12768 | 0.153316 → 0.149660 |
+| BEN_TurboR_92 | 0 | 4500 | 24112 | 0.164916 → 0.193360 |
+
+Maximum sampled pitch error rises from 3.6 to 4.6 cents on template
+279 and 2.0 to 3.7 on template 300 (Turbo R). Reported detune stays
+at 0.0 cents. Both sets retain positive crossfade coverage throughout
+idle to redline. In `out/audit/singleton-{before,after}`, the RX-7,
+LP7504SV and Camaro Z28 '70 controls keep byte-identical SBAK and VSVH.
+So do the two other banks using the 300ZX layer, Buick Regal GNX and
+Porsche MecanTurbo, in `out/audit/banks-singleton-{before,after}`.
+They already select the rising BuickGN and SkylineGT-S respectively.
+vgmstream and the WEM reader agreed on all 316 loop decodes across the
+ten pairs. Checking ownership across all parameters instead of
+EngineRPM alone left the 759 source selections, 757 plans and 11,931
+loop assignments unchanged. The 15 standalone SBAK and VSVH pairs
+in `out/audit/banks-{ae1feec,joined}` were byte-identical, including
+the two Audis, I-PACE and both split-tyre cars. This is offline
+verification only.
