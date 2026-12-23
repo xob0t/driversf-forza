@@ -168,11 +168,13 @@ def _bumper_pieces(model, meshes, lod, pieces, contacts):
     source = {}
     for edge, part, mat in _source_edges(model, meshes, lod, wanted):
         counts[edge] += 1
-        if part == "bumperr":
-            if mat.name.casefold() == "frame":
-                source[edge] = "dsf_trim_art"
-            elif fh4.role("BumperR", part, mat) == "body_fh4":
-                source[edge] = "body_fh4"
+        if fh4.section_name("BumperR", part) != "bumperRa":
+            continue
+        if part == "bumperr" and mat.name.casefold() == "frame":
+            source[edge] = "dsf_trim_art"
+        elif fh4.role("BumperR", part, mat) == "body_fh4":
+            # The painted bumper may share a draw with its embossing.
+            source[edge] = "body_fh4"
     for i, hits in closed.items():
         tris, edges = pieces[i]
         # Exactly one hit per edge, in _contacts order. An omitted face,

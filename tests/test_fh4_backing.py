@@ -175,7 +175,7 @@ class BackingTests(unittest.TestCase):
         pieces[2][1].append((3, 4))
         self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [])
 
-    def bumper(self, *, extra=None, first=0, frame="frame", variant="bumperR_a_LODS0"):
+    def bumper(self, *, extra=None, first=0, frame="frame", variant="bumperR_a_LODS0", paint="bumperR_a_LODS0"):
         self.mesh.name = "bumperR_a_LODS0"
         self.body.name = "bumperRa"
         self.model.meshes = [self.mesh]
@@ -183,6 +183,7 @@ class BackingTests(unittest.TestCase):
         for name in ("carpaint", frame):
             self.model.meshes.append(Obj(**(vars(self.mesh) | {"material_id": len(self.model.materials)})))
             self.model.materials.append(Obj(name=name, params=self.mat.params))
+        self.model.meshes[1].name = paint
         self.mesh.name = variant
         draws = [[0, 1, 2], [1, 0, 3], [2, 1, 3, 0, 2, 3]]
         if extra:
@@ -203,6 +204,8 @@ class BackingTests(unittest.TestCase):
         self.assertTrue(piece.rear_bumper)
         self.assertEqual(len(piece.contacts), 3)
         self.assertEqual(self.bumper(first=1), [])
+        self.assertEqual(len(self.bumper(paint="bumperREmboss_a_LODS0|bumperR_a_LODS0")), 1)
+        self.assertEqual(self.bumper(paint="trunkbay_a_LODS0"), [])
         self.assertEqual(self.bumper(frame="painted_metal_RGH"), [])
         for variant in ("bumperR_b_LODS0", "bumperR_a_LODS0|other", "bumperF_a_LODS0"):
             self.assertEqual(self.bumper(variant=variant), [])
