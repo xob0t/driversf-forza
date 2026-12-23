@@ -10,6 +10,9 @@ import math
 import struct
 import zlib
 from collections import defaultdict
+from dataclasses import dataclass
+
+import numpy as np
 
 # Granny file magic for little-endian 32- or 64-bit pointers.
 _POINTER = {
@@ -17,6 +20,13 @@ _POINTER = {
     bytes.fromhex("e59b495e6f631f141e13eba990beedc4"): 8,
 }
 _SLOTS = {"speedometer": "speed", "tachometer": "tach"}
+_FULL = 0xFFFF  # RemapPoints.x and .y are normalized unsigned 16-bit codes.
+
+
+@dataclass(frozen=True)
+class _Identity:
+    maximum: float
+    codes: tuple[int, ...]
 
 
 class _Graph:
@@ -32,17 +42,47 @@ class _Graph:
         ):
             raise ValueError("Unexpected FH4 GSF header")
         self.data, self.links = self._section(blob, 0)
-        _, refs = self._section(blob, 6)
+        schema, refs = self._section(blob, 6)
         # The first member of each concrete node schema is ContextUID_<kind>.
         # The corresponding variant references precede each instance pointer.
         types = {}
         for field, (target, offset) in refs.items():
             if target == 0 and self.data.startswith(b"ContextUID_", offset):
-                types[field - 4] = self._text(offset).removeprefix("ContextUID_")
+                kind = self._text(offset).removeprefix("ContextUID_")
+                if kind == "linear_remap" and not self._remap_schema(schema, refs, field - 4):
+                    continue
+                types[field - 4] = kind
         self.nodes = {}
         for field, (target, offset) in self.links.items():
             if target == 6 and offset in types and field + self.width in self.links:
                 self.nodes[self.ptr(field + self.width)] = types[offset]
+
+    def _remap_schema(self, schema, refs, node):
+        # Granny member records are 32 (LE32) or 44 (LE64) bytes. Follow
+        # linear_remapToken -> RemapPoints -> two scalar u16 members.
+        stride = 20 + 3 * self.width
+
+        def member(at, kind, name):
+            target, pos = refs.get(at + 4, (None, None))
+            return (
+                target == 0
+                and self.data.startswith(name + b"\0", pos)
+                and struct.unpack_from("<I", schema, at)[0] == kind
+                and struct.unpack_from("<I", schema, at + 4 + 2 * self.width)[0] == 0
+            )
+
+        field = node + 2 * stride
+        for kind, name in ((2, b"linear_remapToken"), (3, b"RemapPoints")):
+            if not member(field, kind, name):
+                return False
+            section, field = refs.get(field + 4 + self.width, (None, None))
+            if section != 6:
+                return False
+        return (
+            member(field, 16, b"x")
+            and member(field + stride, 16, b"y")
+            and schema[field + 2 * stride : field + 2 * stride + 4] == bytes(4)
+        )
 
     def _section(self, blob, index):
         codec, pos, n, size, _, _, _, reloc, count = struct.unpack_from("<9I", blob, 104 + 44 * index)
@@ -115,7 +155,7 @@ class _Graph:
         return high
 
     def _maximum(self, node, family):
-        # Follow the equation's sole edge through the state-machine and blend
+        # Follow the time node's sole edge through the state-machine and blend
         # graph sockets. Autovista and InRace_Focus have separate branches.
         edges = self.edges(node)
         if len(edges) != 1:
@@ -145,32 +185,117 @@ class _Graph:
         maximum = self._maximum(node, family)
         return (maximum, a) if maximum is not None else None
 
-    def scales(self):
-        slopes = defaultdict(set)
+    def _remap(self, node, family):
+        try:
+            inputs = self.edges(node)
+            if len(inputs) != 1 or self.name(inputs[0]) != "Input":
+                return None
+            outputs = self.edges(node, outputs=True)
+            if len(outputs) != 1 or self.name(outputs[0]) != "Output":
+                return None
+            maximum = self._maximum(node, family)
+            points = self.array(self.payload(node), 4)
+            if maximum is None or not 2 <= len(points) <= _FULL + 1:
+                return None
+            codes = []
+            for pos in points:
+                x, y = struct.unpack_from("<HH", self.data, pos)
+                if x != y or (codes and x <= codes[-1]):
+                    return None
+                codes.append(x)
+            if codes[0] == 0 and codes[-1] == _FULL:
+                return _Identity(maximum, tuple(codes))
+        except (struct.error, ValueError):
+            return None
+        return None
+
+    def _slot(self, edge):
+        source, index = self.other(edge)
+        if self.nodes.get(source) == "anim_source":
+            payload = self.payload(source)
+            if payload in self.links:
+                return _SLOTS.get(self.name(self.ptr(payload)).casefold()), index
+        return None, None
+
+    def _branches(self):
+        slopes = defaultdict(list)
         for node, kind in self.nodes.items():
             if kind != "timeselect":
                 continue
             # Pose must refer to the slot of the corresponding GR2. Several
             # builds use generic node labels "Time select" and "Linear Eq.".
-            edges = {self.name(o).casefold(): o for o in self.edges(node)}
-            if "pose" not in edges or "time" not in edges:
+            edges = defaultdict(list)
+            for edge in self.edges(node):
+                edges[self.name(edge).casefold()].append(edge)
+            for pose in edges["pose"]:
+                family, pose_index = self._slot(pose)
+                if family is None:
+                    continue
+                slope = None
+                if len(edges["pose"]) == len(edges["time"]) == 1 and self.u32(self.payload(node)) == 1:
+                    time, index = self.other(edges["time"][0])
+                    if self.nodes.get(time) == "linear_remap" and index == pose_index == 0:
+                        slope = self._remap(time, family)
+                    else:
+                        slope = self._equation(time, family)
+                slopes[family].append(slope)
+        return slopes
+
+    def scales(self, archive=None):
+        scales = {}
+        for family, branches in self._branches().items():
+            if None in branches or len(set(branches)) != 1:
                 continue
-            source, _ = self.other(edges["pose"])
-            if self.nodes.get(source) != "anim_source":
-                continue
-            payload = self.payload(source)
-            if payload not in self.links:
-                continue
-            slot = self.name(self.ptr(payload)).casefold()
-            if slot not in _SLOTS:
-                continue
-            family = _SLOTS[slot]
-            time, _ = self.other(edges["time"])
-            # A nonlinear remap or differing LOD graph invalidates the
-            # automatic single-slope conversion for that needle only.
-            slope = self._equation(time, family) if self.u32(self.payload(node)) == 1 else None
-            slopes[family].add(slope)
-        return {k: next(iter(seq)) for k, seq in slopes.items() if len(seq) == 1 and None not in seq}
+            scale = branches[0]
+            if isinstance(scale, _Identity):
+                # Require both stock selectors, including the same interior
+                # marks. Only reduce to t = input / MaxValue with a clip.
+                if len(branches) != 2 or archive is None or not _matches_clip(archive, family, scale):
+                    continue
+                scale = scale.maximum, 1 / scale.maximum
+            scales[family] = scale
+        return scales
+
+
+def _matches_clip(archive, family, remap):
+    # Use the converter's exact clip, bone and long arc. Import locally
+    # because the converter itself reads graph scales from this module.
+    from dsfforza.convert import fh4
+
+    try:
+        duration, track, basis = fh4.motion(archive, family + "ometer", "bone" + family.title())
+        curve = track.orientation
+        first, last = curve.controls[[0, -1]]
+        _, sweep = fh4.needle_arc(first, last, basis)
+    except (ValueError, IndexError, KeyError, struct.error):
+        return False
+    if not math.isfinite(duration) or duration <= 0 or not 0 < sweep < 360:
+        return False
+
+    # DSF stores integer degrees per 80 mph or 5 krpm. Compare the
+    # *encoded* constant rotation to the GR2 pose at every u16 time code.
+    span = remap.maximum / (80 if family == "speed" else 5)
+    word = round(sweep / span)
+    if not 0 < word <= 0xFFFFFFFF:  # UPVH gauge sweep is a u32.
+        return False
+    t = np.arange(_FULL + 1) / _FULL
+    samples = np.array([curve.sample(time) for time in t * duration])
+    norms = np.linalg.norm(samples, axis=1)
+    if not np.all(norms > 0):
+        return False
+    samples /= norms[:, None]
+    # Great circle from first to last, preserving quaternion signs even
+    # for sweeps over 180 degrees. This tests the rotation axis as well.
+    start = first / np.linalg.norm(first)
+    tangent = last - (start @ last) * start
+    tangent /= np.linalg.norm(tangent)
+    half = np.radians(t * word * span) / 2
+    dot = np.cos(half) * (samples @ start) + np.sin(half) * (samples @ tangent)
+    error = np.degrees(2 * np.arccos(np.clip(dot, -1, 1)))
+    # At most half a sweep word over the full scale. Each authored mark
+    # must also agree to half a word at its own input (fh4-gauges.md).
+    marks = list(remap.codes[1:])
+    return np.all(error < span / 2) and np.all(error[marks] < t[marks] * span / 2)
 
 
 def read_archive(archive):
@@ -182,20 +307,24 @@ def read_archive(archive):
     ]
     if len(files) != 1:
         return {}
-    return read_scales(archive.read(files[0]))
+    return read_scales(archive.read(files[0]), archive=archive)
 
 
-def read_scales(blob: bytes) -> dict[str, tuple[float, float]]:
-    """Map speed and tach to the declared maximum and time equation coefficient."""
+def read_scales(blob: bytes, *, archive=None) -> dict[str, tuple[float, float]]:
+    """Read linear scales. Identity tables also need a matching GR2 in the archive."""
     try:
-        return _Graph(blob).scales()
+        return _Graph(blob).scales(archive)
     except (struct.error, ValueError):
         # An unreadable optional animation graph keeps the original static cabin.
         return {}
 
 
 def dial_limit(scale: tuple[float, float], family: str, sweep: float) -> float | None:
-    """Return the DSF endpoint only if both source fields encode the same DSF values."""
+    """Check the maximum and linear coefficient at DSF precision.
+
+    For identity tables the coefficient is derived. Their independent
+    check against the actual clip has already taken place in _matches_clip.
+    """
     maximum, a = scale
     # DSF writes integer degrees per 80 mph / 5000 rpm and stores the top mark
     # to tenths in GaugeCalibration (convert/cockpit/geometry.py). GSF uses
