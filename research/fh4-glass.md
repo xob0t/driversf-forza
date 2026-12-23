@@ -569,3 +569,84 @@ bilinear level-zero samples at half instead differs on 111 exterior
 and 115 inward Velar samples. Geometry does not reproduce fractional
 opacity or the original mip chain at a distance. See `fields.log`,
 `replay.json`, `projection.log` and `projection.jpg`.
+
+## Interior windscreen liveries (confirmed static)
+
+In 759 stock scenes, 23 cars have one active InteriorWindows draw using
+`int_ch1_windshieldlivery_001` each. Intersect the mesh and attachment
+LOD masks with 0x02, require attachment group bit 0x02 and mesh pass bit
+0x10. The resulting passes are 0x3c (21) and 0x1c (2). Material and
+part labels vary, including `blackglass` and `glasslfintlivery`. Use
+the shader and its switches. The exterior banners and other interior
+livery layers use separate programs.
+
+The PC CarLightScenario vertex shader at line 354 passes TEXCOORD0
+through the mesh scale and offset (`mad o0.xy, v2.xyxx, CB0[1][1].ywyy,
+CB0[1][1].xzxx`). Undo the pinned reader's V flip to get these coordinates.
+The pixel shader samples t17.wxyz and t16.r at that same UV with s12.
+In the shaderbin the bindings are
+
+| Offset | Hash | Input |
+| --- | ---: | --- |
+| 0x77e | 2561877057 | base RGB, byte 0 |
+| 0x7c0 | 65870207 | opacity, byte 36 |
+| 0x7d6 | 3073366582 | select mask, byte 48 |
+| 0x7ec | 1395131121 | force coverage, byte 52 |
+| 0x806 | 3809937978 | mask, t16 |
+| 0x81c | 4238628311 | diffuse, t17 |
+| 0x836 | 2830664354 | sampler, s12 |
+
+Lines 97–109, 120–126 and 1581–1583 give the following inputs to
+lighting and final transmission. The material opacity and the scene
+factor are separate from the colour mix.
+
+```
+weight = select_mask ? mask.r : diffuse.a
+albedo = force_coverage ? lerp(base, diffuse.rgb, weight) : diffuse.rgb
+alpha = (force_coverage ? 1 : weight) * opacity * CB3[4][28].w
+o0.rgb = alpha * lit_colour
+o1 = 1 - alpha
+```
+
+The 23 source projections in `out/livery/source.jpg` use the resolved
+mesh bindings and bilinear base-level samples before scene fade, lighting
+and any manufacturer substitution. Of 21 fractional strips (opacity
+0.5–0.9), six have varying RGB at this resolution. CHE_777_CorvetteFD_13,
+FER_117_599FD_18, FOR_25_MustangRTRFD_18, FOR_88_MustangRTRFD_18 and
+NIS_64_370ZFD_18 show red edges. MER_24_RaceTruck_15 shows reversed
+lettering at 0.85 opacity. No alpha threshold preserves those layers.
+`CockpitBinding.material` binds cabin art to the interior texture.
+GPCH 169 uses alpha for specular response ([cockpit](cockpit.md)) and
+visibility tests opaque geometry. `InteriorGlass` maps glass to the
+shared damage texture and cuts out the windscreen centre. Neither path
+provides an arbitrary alpha-blended image over the pane.
+
+Two materials have opacity one. PEU_207Super2000_07 still takes
+diffuse alpha. Its BC7 footprint is opaque at levels 0–2 but includes
+254 at level 3 and 184 at level 5. Its attachment flag 256 intersects
+manufacturer group 3840 referencing `windshieldbanner_base` in its
+single finish. Keep it out pending material substitution and blending.
+The other nonzero flags belong to the Mercedes and FOR_14_FiestaGRC_17.
+Require an explicit zero flag for the full material name. The reader
+omits overridden slots from this table ([paint](fh4-paint.md)).
+
+VW_94_IDR_18 has group 0x26, LOD mask 3, pass 0x3c and flag zero.
+The shader forces full coverage and uses diffuse alpha only to mix
+colour. All 225 vertices have UV (0.01370627, 0.01626158), giving zero
+derivatives. The 1024-square BC7 sRGB map at t17 has RGB 240 and
+alpha 254, 254, 250, 254 at (13–14, 16–17). Mixing in linear space
+over base 0.205078706 gives sRGB 239.68 for point sampling and 239.59
+for bilinear. Both round to 240. Accept only an interior footprint with
+one UV, this shader branch and matching quantized point and linear
+results. This avoids assuming the filter or border state of s12.
+Use the original triangles as cabin trim without adding a glass panel.
+
+The packed 1152 by 648 forward view from the reported eye at 90 degrees
+horizontal FOV changed 36,775 pixels. Projecting the source onto the
+old opaque depth buffer predicted 36,796, with 36,770 in common.
+All 346 triangles survived. The compressed swatch reads 238 per RGB
+channel. Sky terms 0–0.0625 leave the inward face dark. The glass donor
+and panel assignment are unchanged. See `out/livery` (`stock.json`,
+`vso.asm`, `pso.asm`, `mips.log`, `project.log` and `final-check.log`).
+This tests static coverage. Scene fade, damaged glass and in-game
+appearance remain unverified.
