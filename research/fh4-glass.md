@@ -509,3 +509,63 @@ See `summary.log`, `replay.json` and `check.log`. This check covers
 neither distant texture filtering nor runtime visibility. Scaling
 two-dimensional atlas masks and decoding alternate passes such as
 `int_ch1_normdiffuseopacity` remain separate work under #937.
+
+## Two-dimensional rear heaters (confirmed static)
+
+The same multiply above applies to both coordinates of the opacity map.
+The PC pixel shader uses implicit LOD. Its RTS0 has no static samplers.
+The register names survive in the Steam executable's embedded DXBC
+reflection tables. At file offsets 0x56742A0, 0x56807D0 and 0x5688760
+the shaders bind `g_samplerLinearClamp` at s0, `g_samplerLinearWrap`
+at s1, `g_samplerBilinearClamp` at s3 and `g_samplerSpecCube` at s5.
+This shared register layout supports repeating the mask at s1.
+The stripped car shader's `mode_default` alone does not specify wrapping.
+
+Of the 84 two-dimensional `ch1_alphablend` rear records on 58 cars,
+81 have unit scale. All three exceptions use `defrostlines_005_opac`,
+256 by 256 BC4_UNORM with nine mips. On LR_Velar_18 both the exterior
+and cabin scale by (3.25, 1.1). Source U 0.11855–0.88145 becomes
+0.38529–2.86471. Column 29 now crosses the pane twice. Source V
+0.20171–0.79829 becomes 0.22188–0.87812, spanning 14 horizontal wires
+(rows 67 through 223 in steps of 12). At U = 1 and 2 both sides of
+the base image agree throughout that V range. The only unequal edge
+texels are in rows 12 and 27.
+
+FOR_HooniganEscort_78 shares its UV bounds and 96 triangles with the
+unit-scale FOR_EscortRS1800_77 but sets (0, 0). The whole draw samples
+the origin with zero derivatives. All four texels of the wrapped linear
+footprint are transparent at level zero. A zero scale alone would not
+establish transparency. The 64 by 64 mip already has one nonzero corner
+and the last mip is 20/255.
+
+The converter previously sent all 2D heaters to a 512-square sheet
+cell with the reader's unscaled coordinates. `atlas_uv` clamps cell
+edges by half a texel. On the exterior, `decals.prepare_body` sends
+`cockpit_badge` to `cutout.cut_alpha_tested`. On the inside,
+`cockpit.interior` supplies a backing colour to `Texturing` for
+alpha-tested art. The cabin material's alpha controls specular
+response ([cockpit](cockpit.md)). For scaled binary masks use the
+existing heater geometry approach in both views. Group identical rows,
+clip first to each repeated V band and then to the opaque U runs in
+that band. Full rows need no U cuts. This covers wire intersections
+once, retains the original face winding and avoids atlas seams. Keep
+unit-scale 2D art on its existing path. Grayscale masks retain the
+atlas and use the scaled coordinates with the reader flip restored.
+No stock grayscale heater has non-unit scale.
+
+In `out/heater2d`, replaying the 759 scenes against 360dbd44 changed
+only these three of 517 supported rear records. The Velar produced
+1,157 exterior and 621 inward triangles and the Hoonigan produced
+none. The exterior cutout stage previously made 2,053 and 1,152
+triangles respectively. The 16 `int_ch1_normdiffuseopacity` records
+on four Mustangs use a different shader and remain outside this rule.
+
+`projection.py` independently rasterized the source and clipped meshes
+at 1600 by 820. Coverage matched the repeated base texel squares on
+all 1,080,046 exterior and 1,078,047 inward Velar samples, including
+3,615 per view within half a texel of a U seam. All 689,159 Hoonigan
+samples were clear. This is binary coverage. Thresholding wrapped
+bilinear level-zero samples at half instead differs on 111 exterior
+and 115 inward Velar samples. Geometry does not reproduce fractional
+opacity or the original mip chain at a distance. See `fields.log`,
+`replay.json`, `projection.log` and `projection.jpg`.

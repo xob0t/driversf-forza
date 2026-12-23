@@ -517,7 +517,7 @@ class Native(unittest.TestCase):
         points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], float)
         normals = np.tile([0, 0, 1.0], (4, 1))
         mask = np.array([[0], [255], [0], [0]])
-        xyz, nrm, idx = probe.heater_lines(points, normals, np.array([0, 1, 2, 2, 1, 3]), points[:, 1] * 2 - 1, mask)
+        xyz, nrm, idx = probe.heater_lines(points, normals, np.array([0, 1, 2, 2, 1, 3]), points[:, :2] * 2 - 1, mask)
         a, b, c = xyz[idx.reshape(-1, 3)].transpose(1, 0, 2)
         self.assertAlmostEqual(np.cross(b - a, c - a)[:, 2].sum() / 2, 0.25)
         self.assertTrue(np.all(nrm[:, 2] == 1))
@@ -558,15 +558,67 @@ class Native(unittest.TestCase):
             _, _, indices, _ = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
             self.assertEqual(len(indices), 0)
 
-            # A two-dimensional mask still uses the atlas with its original UVs.
+            # Unit-scale two-dimensional art keeps its original atlas UVs.
             mask[12, 0] = 0
             texture.return_value = Image.fromarray(mask)
-            params[1334899531].value = (3.25, 1.1)
+            params[1334899531].value = (1, 1)
             _, vertices, indices, atlas = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
             self.assertTrue(atlas)
             np.testing.assert_array_equal(indices, [0, 1, 2])
             original = probe.atlas_uv(np.array(model.uvs[0][1:]), *probe.ART["heater_mask"][1:])
             self.assertEqual([v.uv0 for v in vertices], original)
+
+    def test_scaled_heater_grid(self):
+        # One row and one column. The intersection must only be drawn once.
+        mask = np.zeros((4, 4), np.uint8)
+        mask[1, :] = mask[:, 1] = 255
+        params = {
+            probe.OPACITY: Obj(path="defrostlines_005_opac"),
+            probe.HEATER_MASK_ENABLED: Obj(value=True),
+            probe.HEATER_TILING: Obj(value=(3.25, 1.1)),
+        }
+        mat = Obj(name="lines", params=Obj(shader_name="ch1_alphablend", parameters=params))
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], float)
+        normals = np.tile([0, 0, 1.0], (4, 1))
+        faces = np.array([0, 1, 2, 2, 1, 3])
+        stored = np.array([[0, 1], [1, 1], [0, 0], [1, 0]])
+        model = Obj(uvs=[stored.copy()])
+        sheets = probe.Sheets(None)
+        with (
+            patch.object(probe, "decode", return_value=(points, normals, 0, faces)),
+            patch.object(probe, "swatch", return_value=(30, 20, 10)),
+            patch.object(sheets, "texture", return_value=Image.fromarray(mask)) as texture,
+        ):
+            xyz, _, indices, atlas = probe.mesh_data(model, None, mat, "glassrint", 0, sheets)
+            self.assertFalse(atlas)
+            np.testing.assert_array_equal(model.uvs[0], stored)
+            a, b, c = xyz[indices.reshape(-1, 3)].transpose(1, 0, 2)
+            area = np.cross(b - a, c - a)[:, 2] / 2
+            self.assertTrue((area > 0).all())
+            # Three full columns and one row across the scaled square.
+            self.assertAlmostEqual(area.sum(), 1 - (1 - 0.75 / 3.25) * (1 - 0.25 / 1.1))
+            centres = (a + b + c)[:, :2] / 3
+            u, v = np.floor(centres * (3.25, 1.1) * 4).astype(int).T % 4
+            self.assertTrue((mask[v, u] == 255).all())
+
+            # A constant coordinate samples the mask. Zero is not a visibility flag.
+            params[probe.HEATER_TILING].value = (0, 0)
+            _, _, indices, _ = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
+            self.assertEqual(len(indices), 0)
+            mask[[0, 0, -1, -1], [0, -1, 0, -1]] = 255
+            texture.return_value = Image.fromarray(mask)
+            _, _, indices, _ = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
+            self.assertEqual(len(indices), len(faces))
+
+    def test_scaled_grayscale_heater_keeps_atlas(self):
+        points = np.eye(3)
+        mask = np.array([[0, 0], [128, 0]], np.uint8)
+        # Stored (0.5, 0.75) becomes source (1.625, 0.275), in tile (1, 0).
+        uv = np.array([[0.5, 0.75]] * 3)
+        _, _, indices, samples = probe.heater_geometry(points, points, np.arange(3), uv, mask, (3.25, 1.1))
+        np.testing.assert_array_equal(indices, [0, 1, 2])
+        np.testing.assert_allclose(samples, [[0.625, 0.725]] * 3)
+        np.testing.assert_array_equal(uv, [[0.5, 0.75]] * 3)
 
     def test_disabled_heater_mask_keeps_unclipped_driver_draw(self):
         mesh = Obj(name="glassrint_a", render_pass=0x1C, levels_of_detail=2, material_id=0)
