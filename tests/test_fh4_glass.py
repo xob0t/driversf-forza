@@ -17,6 +17,68 @@ def material(name, shader):
     return SimpleNamespace(name=name, params=SimpleNamespace(shader_name=shader, parameters={}))
 
 
+class DoorPanes(unittest.TestCase):
+    @staticmethod
+    def part(kind, name, shader, *, bone="boneDoorLF", mask=2):
+        rig = SimpleNamespace(bones=[SimpleNamespace(name=bone, transform=np.eye(4))])
+        mesh = SimpleNamespace(
+            name=name + "_a",
+            render_pass=28,
+            levels_of_detail=mask,
+            material_id=0,
+            bone_index=0,
+            skinning_elements_count=0,
+        )
+        model = SimpleNamespace(
+            draw_groups=2 if kind == "InteriorWindows" else 1,
+            meshes=[mesh],
+            materials=[material("slot", shader)],
+            skeleton=rig,
+        )
+        return kind, model, mask
+
+    def setUp(self):
+        self.door = self.part("Doors", "doorlf", "carpaint_standard", mask=10)
+        self.glass = self.part("Windows", "glasslf", "car_window", mask=10)
+        self.inner = self.part("InteriorWindows", "glasslfint", "car_window_interior")
+        self.parts = [self.door, self.glass, self.inner]
+        self.track = Mock()
+        self.closed = np.array([0, 0, 0, 1])
+        self.track.orientation.sample.side_effect = lambda time: np.array([0, 1, 0, 0]) if time else self.closed
+        self.motion = self.enterContext(patch.object(fh4, "motion", return_value=(1, self.track, None)))
+
+    def test_front_door_and_slide_share_one_rigid_opening_track(self):
+        slide = self.part("Windows", "glasslf", "car_window")
+        archive = object()
+        self.assertEqual(fh4_glass.door_panes([slide, *self.parts], set(), archive), {"glasslf"})
+        self.motion.assert_called_once_with(archive, "doorLF_open", "boneDoorLF")
+        self.assertFalse(fh4_glass.front_inserts(self.parts, set()))
+
+    def test_requires_door_skin_both_views_and_matching_track(self):
+        for skip in range(len(self.parts)):
+            self.assertFalse(fh4_glass.door_panes(self.parts[:skip] + self.parts[skip + 1 :], set(), None))
+        self.track.orientation.sample.side_effect = lambda _: self.closed
+        self.assertFalse(fh4_glass.door_panes(self.parts, set(), None))
+        self.track.orientation.sample.side_effect = lambda time: -self.closed if time else self.closed
+        self.assertFalse(fh4_glass.door_panes(self.parts, set(), None))
+        self.motion.side_effect = ValueError("no clip")
+        self.assertFalse(fh4_glass.door_panes(self.parts, set(), None))
+
+    def test_one_mixed_or_unsupported_level_excludes_the_side(self):
+        for extra in (
+            self.part("Windows", "glasslf", "car_window", mask=8, bone="root"),
+            self.part("Windows", "glasslfsmall", "car_window"),
+            self.part("Windows", "glasslf", "int_simpleglass"),
+            self.part("Windows", "glasslf", "car_limotintglass"),
+            self.part("Windows", "glasslf", "car_window", mask=16),
+            self.part("InteriorWindows", "glasslfint", "car_window_interior", bone="boneWindowLF"),
+            self.part("Doors", "doorlf", "carpaint_standard", bone="boneDoorRF"),
+        ):
+            self.assertFalse(fh4_glass.door_panes([*self.parts, extra], set(), None))
+        self.inner[1].skeleton.bones[0].transform[0, 3] = 0.5
+        self.assertFalse(fh4_glass.door_panes(self.parts, set(), None))
+
+
 class FrontInserts(unittest.TestCase):
     def setUp(self):
         self.edge = material("gls_clear", "int_simpleglass")
