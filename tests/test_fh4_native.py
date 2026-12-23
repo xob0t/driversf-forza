@@ -610,6 +610,67 @@ class Native(unittest.TestCase):
             _, _, indices, _ = probe.mesh_data(model, None, mat, "glassr", 0, sheets)
             self.assertEqual(len(indices), len(faces))
 
+    @staticmethod
+    def cutout_material():
+        params = {
+            probe.OPACITY: Obj(path="DefrostLines_002_opac"),
+            4111874494: Obj(value=(0.04, 0.024, 0.021, 1)),
+            94634471: Obj(value=False),
+            2560295535: Obj(value=False),
+            2797540840: Obj(value=True),
+            1334899531: Obj(value=(1, 1)),
+        }
+        return Obj(name="defrost", params=Obj(shader_name="int_ch1_normdiffuseopacity", parameters=params))
+
+    def test_cutout_heater_uses_only_the_inward_cockpit_draw(self):
+        mat = self.cutout_material()
+        params = mat.params.parameters
+        mesh = Obj(name="glassr_a", render_pass=0x38, levels_of_detail=2, material_id=0)
+        model = Obj(draw_groups=39, meshes=[mesh], materials=[mat])
+        self.assertEqual(list(probe.selected_meshes("Windows", model, 2, set())), [(mesh, "glassr", mat, [1], False)])
+        mesh.name = "glassrint_a"
+        self.assertEqual(
+            list(probe.selected_meshes("InteriorWindows", model, 2, set())), [(mesh, "glassrint", mat, [], True)]
+        )
+        self.assertFalse(probe.cutout_heater("glassfint", mesh, mat))
+        self.assertFalse(probe.cutout_heater("glassr", Obj(render_pass=0x3C), mat))
+        for key in params:
+            with self.subTest(missing=key), patch.dict(params):
+                del params[key]
+                self.assertFalse(probe.driver_draw("InteriorWindows", "glassrint", mesh, mat, set()))
+        for key in (94634471, 2560295535, 2797540840):
+            with self.subTest(switch=key), patch.dict(params, {key: Obj(value=not params[key].value)}):
+                self.assertFalse(probe.cutout_heater("glassr", mesh, mat))
+        params[probe.OPACITY].path = "rivet_opac"
+        self.assertFalse(probe.cutout_heater("glassr", mesh, mat))
+
+    def test_unit_cutout_heater_clips_a_pane_and_preserves_modelled_wires(self):
+        mat = self.cutout_material()
+        mesh = Obj(render_pass=0x38)
+        sheets = probe.Sheets(None)
+        mask = np.array([[0, 0], [255, 0]], np.uint8)
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], float)
+        normals = np.tile([0, 0, 1.0], (4, 1))
+        faces = np.array([0, 1, 2, 2, 1, 3])
+
+        def clip(part, uv):
+            with (
+                patch.object(probe, "decode", return_value=(points, normals, 0, faces)),
+                patch.object(probe, "swatch", return_value=(57, 43, 40)),
+                patch.object(sheets, "texture", return_value=Image.fromarray(mask)),
+            ):
+                xyz, _, indices, atlas = probe.mesh_data(Obj(uvs=[uv]), mesh, mat, part, 0, sheets)
+            self.assertFalse(atlas)
+            return xyz[indices]
+
+        pane = clip("glassr", points[:, :2])
+        np.testing.assert_array_equal(pane.min(0), [0, 0, 0])
+        np.testing.assert_array_equal(pane.max(0), [0.5, 0.5, 0])
+        np.testing.assert_array_equal(clip("glassrint", points[:, :2] / 4), points[faces])
+        with self.assertRaisesRegex(ValueError, "Unsupported heater opacity mask"):
+            mask[1, 0] = 127
+            clip("glassr", points[:, :2])
+
     def test_scaled_grayscale_heater_keeps_atlas(self):
         points = np.eye(3)
         mask = np.array([[0, 0], [128, 0]], np.uint8)

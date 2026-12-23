@@ -771,6 +771,30 @@ HEATER_MASK_ENABLED = 3417561480
 HEATER_TILING = 1334899531
 
 
+# int_ch1_normdiffuseopacity CBMP bytes 0, 112, 116 and 132. With the
+# constant colour branch, t16 uses HEATER_TILING at byte 72 (fh4-glass.md).
+HEATER_COLOUR = 4111874494
+HEATER_USE_DIFFUSE = 94634471
+HEATER_ZERO_DIFFUSE = 2560295535
+HEATER_USE_OPACITY = 2797540840
+
+
+def cutout_heater(part, mesh, mat):
+    """Rear 0x38 wires with a separate opacity texture and diffuse swatch."""
+    if mat.params.shader_name != "int_ch1_normdiffuseopacity" or part not in ("glassr", "glassrint"):
+        return False
+    fields = mat.params.parameters
+    return (
+        mesh.render_pass == 0x38
+        and "defrostlines_" in (getattr(fields.get(OPACITY), "path", None) or "").lower()
+        and getattr(fields.get(HEATER_COLOUR), "value", None) is not None
+        and getattr(fields.get(HEATER_USE_DIFFUSE), "value", None) is False
+        and getattr(fields.get(HEATER_ZERO_DIFFUSE), "value", None) is False
+        and getattr(fields.get(HEATER_USE_OPACITY), "value", None) is True
+        and getattr(fields.get(HEATER_TILING), "value", None) is not None
+    )
+
+
 def heater_binding(part, mat):
     """The rear heater draw exists even when the shader bypasses the texture."""
     if part in ("glassr", "glassrint") and mat.params.shader_name == "ch1_alphablend":
@@ -864,6 +888,10 @@ def driver_draw(kind, part, mesh, mat, panes):
     # opaque base can also have "livery" in its name (fh4-glass.md).
     if mesh.render_pass == 0x11:
         return not part.endswith("tircockpit")
+    # The paired 0x38 wires face opposite ways. Windows can also have
+    # the cockpit bit set, but only glassrint faces the driver.
+    if kind == "InteriorWindows" and part == "glassrint" and cutout_heater(part, mesh, mat):
+        return True
     return heater_binding(part, mat) is not None
 
 
@@ -1493,13 +1521,13 @@ def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
     return section_name(kind, part)
 
 
-def heater_geometry(xyz, normals, indices, uv, mask, tiling):
+def heater_geometry(xyz, normals, indices, uv, mask, tiling, *, cutout=False):
     """Clip binary wires, or return UVs for the two-dimensional atlas."""
-    # Undo the reader's V flip before the shader's UV0 * CB0[2].xy.
-    # Unit-scale artwork can keep its existing atlas coordinates exactly.
+    # Undo the reader's V flip before the shader's UV0 * tiling.
+    # Only ch1_alphablend has existing unit-scale atlas artwork.
     scaled = tuple(tiling) != (1, 1)
     binary = mask.ndim == 2 and np.isin(mask, (0, 255)).all()
-    clip = binary and (scaled or np.all(mask == mask[:, :1]))
+    clip = cutout or (binary and (scaled or np.all(mask == mask[:, :1])))
     if scaled or clip:
         uv = np.array(uv, dtype=float)
         uv[:, 1] = 1 - uv[:, 1]
@@ -1518,7 +1546,8 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
     heater = False
     samples = None
     mask = lamp_lens and masked_lens(mat)
-    if heater_mask(part, mat):
+    cutout = cutout_heater(part, mesh, mat)
+    if cutout or heater_mask(part, mat):
         xyz, nrm, indices, samples = heater_geometry(
             xyz,
             nrm,
@@ -1526,6 +1555,7 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
             model.uvs[0][start : start + len(xyz)],
             np.asarray(sheets.texture(opacity.path)),
             mat.params.parameters[HEATER_TILING].value,
+            cutout=cutout,
         )
         heater = samples is not None
     elif mask or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
