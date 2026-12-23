@@ -41,7 +41,7 @@ class SceneInputs:
     rear_wheel: list | None = None  # separate LR rim and tyre, e.g. FH4 dual rear wheels
     rear_wheel_lods: set[int] | None = None  # shared FH4 rim, only these LODs have a different rotor
     digital_panel: object | None = None  # FH4 printed instrument markings
-    fender_backing: list = field(default_factory=list)  # drawn only after damage assignment
+    exterior_backing: list = field(default_factory=list)  # drawn only after damage assignment
 
 
 @dataclass
