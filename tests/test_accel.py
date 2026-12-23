@@ -753,6 +753,16 @@ class AccelParityTest(unittest.TestCase):
             img_p = car_render.render(scene, width=96, height=48)
         self.assertTrue(np.array_equal(img_a, img_p))
 
+        # Projected winding must filter the same original triangle IDs before either
+        # opaque kernel, even with unrelated normals and a second interior pass.
+        mats[0].cull_backfaces = True
+        culled = car_render.rasterize(scene, view)
+        with _no_accel():
+            reference = car_render.rasterize(scene, view)
+        self.assertFalse(np.array_equal(culled.tri, frame_a.tri))
+        self.assertTrue(np.array_equal(culled.tri, reference.tri))
+        self.assertTrue(np.array_equal(culled.depth, reference.depth))
+
     def test_pr668_review_regressions(self):
         # 1. Exact 128 mean over 49 texels now produces one solid colour cell.
         texels = np.full((49, 4), [128, 128, 128, 255], dtype=np.int16)
