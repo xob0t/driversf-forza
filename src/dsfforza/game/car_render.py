@@ -773,7 +773,7 @@ def load_scene(
 
 
 def _wheel_part_hubs(h, part_ids: list[bytes], *, kind: int) -> dict[int, list[int]]:
-    """Map each named MODL wheel part to its hubs. Unnamed parts keep the all-hubs fallback."""
+    """Only parts named by a wheel record with a valid hub get hub transforms."""
     # UPVH type 2 names the full part at +0x00. The link at +0x3E is an
     # (interior, exterior) pair (research/wheels.md, "Rear wheel parts").
     links = h.lod_links() if kind == 2 else []
@@ -788,6 +788,15 @@ def _wheel_part_hubs(h, part_ids: list[bytes], *, kind: int) -> dict[int, list[i
         if uid in part_ids:
             part_hubs.setdefault(part_ids.index(uid), []).append(r.wheel)
     return part_hubs
+
+
+def _wheel_instances(hubs, part_hubs, part: int, *, kind: int) -> list:
+    # Part indices are local to each MODL. Never apply the full/exterior map
+    # to the cabin. A chassis can use tyre materials and 287's exterior gauge
+    # uses stride 20 (role 185), so neither identifies a wheel (#950).
+    if kind == 1 or part not in part_hubs:
+        return []
+    return [hubs[i] for i in sorted(set(part_hubs[part]))]
 
 
 def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
@@ -837,17 +846,16 @@ def load_silhouette(archive: Path, spool_id: int) -> Scene:
     parts_pos: list[np.ndarray] = []
     for p, part in enumerate(mesh.parts):
         subs = [mesh.submodels[n] for lod in part.lods for n in lod.submodels]
-        wheel = any(s.material in TYRE_UIDS or mesh.vertex_buffers[s.vertex_buffer].stride == 20 for s in subs)
-        on = [hubs[i] for i in sorted(set(part_hubs[p]))] if wheel and p in part_hubs else hubs
+        on = _wheel_instances(hubs, part_hubs, p, kind=2)
         for sub in subs:
             key = (sub.vertex_buffer, sub.index_buffer, sub.first_index, sub.index_count, sub.base_vertex)
-            if key in seen or (wheel and _fades_in(mesh, sub, cache)):
+            if key in seen or (on and _fades_in(mesh, sub, cache)):
                 continue
             seen.add(key)
             pos, _, _, _ = _submodel_triangles(mesh, sub, cache, positions_only=True)
             if not len(pos):
                 continue
-            if wheel:
+            if on:
                 parts_pos.extend(pos @ _quat_matrix(q).T + hub for hub, q in on)
             else:
                 parts_pos.append(pos)
@@ -1446,13 +1454,10 @@ def _build_scene(
                 for lod in lods
                 for sub_idx, (n, ex) in enumerate(zip(lod.submodels, lod.extra))
             ]
-            subs = [s for s, _ in sub_entries]
-            wheel = kind in (0, 2) and any(
-                s.material in TYRE_UIDS or mesh.vertex_buffers[s.vertex_buffer].stride == 20 for s in subs
-            )
+            on = _wheel_instances(hubs, part_hubs, p, kind=kind)
+            wheel = bool(on)
             if kind == 0 and p != 0 and not wheel:
                 continue  # damage panel parts and chassis variants: part 0 again
-            on = [hubs[i] for i in sorted(set(part_hubs[p]))] if wheel and p in part_hubs else hubs
             for sub, t_order in sub_entries:
                 # Include sub.material so twin FORZA_LensMultiply / FORZA_LensReflect submodels
                 # sharing one VB/IB slice both stay in the scene.
