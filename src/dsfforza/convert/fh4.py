@@ -906,6 +906,10 @@ def selected_meshes(kind, model, mask, panes):
             continue
         lods, driver = view_lods(kind, getattr(model, "draw_groups", EXTERIOR), mesh.levels_of_detail & mask)
         part = mesh.name.split("_")[0].strip().lower()
+        # The same lamp and housing normally live in Plate, which DSF replaces.
+        # Some SecondaryLights models embed them beside rear chrome (research/plates.md, #958).
+        if kind == "SecondaryLights" and part == "platelightus":
+            continue
         mat = model.materials[mesh.material_id]
         if lods and clear_window_view(kind, mat) == COCKPIT:
             lods = []
