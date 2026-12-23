@@ -1,4 +1,4 @@
-"""Stock FH4 fender linings. See research/fh4-views.md, Fender backing."""
+"""Stock FH4 exterior linings. See research/fh4-views.md, Fender and Platform backing."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -9,6 +9,7 @@ from dsfforza.convert import paint
 
 # simplediffuse.shaderbin CBMP, PC CarLightScenario CB0[0].xyz
 DIFFUSE = 0x57C321A6
+PREFIX = {"fenders": "fenders_a_lod", "platform": "body_a_lod"}
 
 
 @dataclass
@@ -19,6 +20,7 @@ class Backing:
     triangles: np.ndarray
     colour: tuple
     contacts: list  # (original body subsection, triangle) in this attachment
+    chassis_only: bool
 
     def owner(self, assign):
         owners = {assign.get((id(sub), k)) for sub, k in self.contacts}
@@ -46,9 +48,10 @@ def _pieces(xyz, indices):
             yield np.asarray(tris), [(a, b) for a, b in edges if (b, a) not in unique]
 
 
-def _contacts(body, subs, lod, pieces):
-    # Only a single oppositely wound edge of the original painted skin
-    # is evidence. Reject co-oriented, non-manifold and trim contacts.
+def _contacts(body, subs, lod, pieces, *, platform):
+    # Platform paint returns also meet underbody trim and chrome strips.
+    # Keep those contacts in the ownership vote, never as a sole anchor.
+    allowed = {"body_fh4", "dsf_trim_art", "chrome"} if platform else {"body_fh4"}
     wanted = {(a, b) for _, edges in pieces for a, b in edges}
     wanted |= {(b, a) for a, b in wanted}
     links = defaultdict(list)
@@ -65,21 +68,23 @@ def _contacts(body, subs, lod, pieces):
         hits = []
         for a, b in edges:
             other = links.get((b, a), ())
-            if (a, b) in links or len(other) > 1 or (other and other[0][0].material != "body_fh4"):
+            if (a, b) in links or len(other) > 1 or (other and other[0][0].material not in allowed):
                 break
             hits.extend(other)
         else:
-            if hits:
+            if any(sub.material == "body_fh4" for sub, _ in hits):
                 yield tris, hits
 
 
-def collect(model, mask, body, first):
-    if body is None or not hasattr(model, "fender_flags"):
+def collect(kind, model, mask, body, first):
+    prefix = PREFIX.get(kind.casefold())
+    if body is None or not prefix or not hasattr(model, "backing_flags"):
         return
 
     from dsfforza.convert import fh4
 
-    meshes = list(fh4.selected_meshes("Fenders", model, mask, set()))
+    platform = kind.casefold() == "platform"
+    meshes = list(fh4.selected_meshes(kind, model, mask, set()))
     if any(
         mesh.skinning_elements_count or model.skeleton.bones[mesh.bone_index].name != "root"
         for mesh, _, _, lods, _ in meshes
@@ -90,10 +95,10 @@ def collect(model, mask, body, first):
         if (
             not lods
             or mesh.render_pass != 0x11
-            or not mesh.name.lower().startswith("fenders_a_lod")
+            or not mesh.name.lower().startswith(prefix)
             or "|" in mesh.name
             or mat.name.casefold() != "backfacinggeo"
-            or model.fender_flags.get(mat.name) != 0
+            or model.backing_flags.get(mat.name) != 0
             or mat.params.shader_name != "simplediffuse"
         ):
             continue
@@ -104,11 +109,11 @@ def collect(model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            for tris, contacts in _contacts(body, body.subsections[first:], lod, pieces):
-                yield Backing(lod, xyz, normals, tris, colour, contacts)
+            for tris, contacts in _contacts(body, body.subsections[first:], lod, pieces, platform=platform):
+                yield Backing(lod, xyz, normals, tris, colour, contacts, chassis_only=platform)
 
 
-def draw(backing, lod, sections, assign, builder, place, textures, panels):
+def draw(backing, lod, sections, assign, builder, place, textures, roles):
     """Append only after assignment. Use the existing atlas and original AO occluders."""
     from dsfforza.convert import dsf_materials, forza_materials
     from dsfforza.convert.forza2dsf import vertices
@@ -119,7 +124,9 @@ def draw(backing, lod, sections, assign, builder, place, textures, panels):
         return
     groups = defaultdict(list)
     for piece in backing:
-        if piece.lod != lod or (pair := piece.owner(assign)) not in panels:
+        if piece.lod != lod or (pair := piece.owner(assign)) not in roles:
+            continue
+        if piece.chassis_only and roles[pair] != 38:  # UPVH chassis, see damage/core.py
             continue
         # Same colour conversion as dsf_trim_art, without repacking the
         # atlas or allocating space for pieces that may have no owner.

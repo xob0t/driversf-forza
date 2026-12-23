@@ -2413,14 +2413,14 @@ class DamagePlan:
             if subs:
                 out[pair] = subs
                 self.drawn.add(pair)
-        backing = getattr(getattr(self.car, "scene", None), "fender_backing", ())
+        backing = getattr(getattr(self.car, "scene", None), "exterior_backing", ())
         if backing and kwargs.get("textures") is not None:
-            from dsfforza.convert import fh4_fenders
+            from dsfforza.convert import fh4_backing
 
             # Draw only on existing body panels. Keep the original points for
             # shut lines, seam pinning, hinge placement and collision boxes.
-            owners = {pair for pair in out if self._rigid(pair)}
-            for pair, sub in fh4_fenders.draw(
+            owners = {pair: self.panels[pair].role for pair in out if self._rigid(pair)}
+            for pair, sub in fh4_backing.draw(
                 backing, lod, sections, assign, builder, self.place, kwargs["textures"], owners
             ):
                 self._finish(builder, [sub], pair, f, record_box=False)

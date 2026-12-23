@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_emblems, fh4_fenders, fh4_gauges, fh4_lamps, fh4_paint, paint
+from dsfforza.convert import active_aero, fh4_backing, fh4_emblems, fh4_gauges, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
@@ -1405,8 +1405,8 @@ def models(lib, scene, tyres, spec, *, hidden=()):
             raise ValueError(md.bone_name)
         model = fh4_paint.apply(lib, md)
         model.draw_groups = md.draw_groups
-        if kind.casefold() == "fenders" and md.draw_groups & EXTERIOR:
-            model.fender_flags = getattr(md, "paint_flags", {})
+        if kind.casefold() in fh4_backing.PREFIX and md.draw_groups & EXTERIOR:
+            model.backing_flags = getattr(md, "paint_flags", {})
         if kind == "InteriorWindows":
             # A nonzero group or a scene override can replace the material.
             for mat in model.materials:
@@ -1778,7 +1778,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
-        backing.extend(fh4_fenders.collect(model, mask, sections.get("body"), first))
+        backing.extend(fh4_backing.collect(kind, model, mask, sections.get("body"), first))
     return displays
 
 
@@ -1891,7 +1891,7 @@ def read_car(cars, folder, spec, *, layout=None):
         colours,
         partial(groups, tracks) if tracks else None,
         digital_panel=panel,
-        fender_backing=backing,
+        exterior_backing=backing,
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:

@@ -158,6 +158,58 @@ clean fender contacts stay coincident. The separate sill and bumper
 edges can part during these tests. See `stress966.log`, `seams966.log`
 and `packed-final.log` under `out/coverage966`. No runtime claim.
 
+## Platform backing (confirmed static, #966)
+
+The stock `Platform` attachment also separates its inner returns from
+paint. Apply the fender shader, flags, exterior pass and root checks
+above to unmerged `body_a_LOD*` meshes on this attachment only. Of
+759 player scenes, 476 have 2,037 candidate meshes before checking
+the whole attachment and its contacts. The same diffuse constant
+gives sRGB 0 on 2,017 and 15 on 20. Keep cockpit selection separate
+even when both draw bits are present.
+
+On the Integra the two 56-triangle rear arch returns each join 47
+paint edges and one undercarriage edge. On the Bel Air the two
+27-triangle returns each join 17 paint edges and six chrome edges.
+Keep at least one paint contact and count every same-attachment
+contact, including `dsf_trim_art` and `chrome`. Reject other materials
+and ambiguous edges. Require all their original assignments to agree
+on one UPVH chassis panel (part role 38) before slot collapse. The
+Integra's coarser 15-triangle arch piece touches both the chassis and
+a door. Leave it out. Keep the stricter paint-only fender rule.
+
+Direct inclusion moved hinge 16 and changed 94 PDL bytes on the
+Integra. Reusing late attachment preserves the existing packed faces,
+including s9, s12 and AO, original assignments, hinges, collision,
+UPVH and cockpit on the eight offline pairs in
+`out/platform966/bound/{master,new}`. Extra part-0 triangles by mask
+and rear gaps covered in the original 800 × 450 winding controls
+are shown below. The RX-7, I-PACE, HSV GTS and DS23 chunks are
+byte-identical.
+
+| Car | 2 | 4 | 8 | 16 | Rear 2 | Rear 4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ACU_IntegraR_01 | 316 | 83 | 71 | 6 | 125/130 | 95/588 |
+| CHE_BelAir_57 | 92 | 13 | 13 | 7 | 15/30 | 34/38 |
+| DOD_ViperGTSACR_99 | 821 | 229 | 225 | 106 | — | — |
+| FOR_Hoonicorn_65 | 141 | 48 | 36 | 0 | — | — |
+
+All recovered samples in these rear controls hit platform backing
+first in a projection of the stock exterior body on the DSF grid.
+Four front samples on the Bel Air at each level have a nearer
+bumper draw. The clean Integra has four triangles coincident with
+the separate rear bumper frame, with opposite winding in the source.
+Let the bumper move independently. All 264 clean chassis edge matches
+stay coincident under synthetic hinge rotation and full s12 crush.
+See `nearest.log`, `duplicate.log` and `stress.log` in `out/platform966`.
+
+The source sheets in `out/platform966/final/grid-*.png` cover 405
+cars with contacts at the four standard levels. The older fleet
+cross-check described above gives 10,938 pieces with chassis s9
+on 392 cars, 1,459 on other pairs and 866 mixed. This estimates
+scope only. For example, the older Hoonicorn predicts 135 triangles
+across these levels and the current conversion adds 225.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
