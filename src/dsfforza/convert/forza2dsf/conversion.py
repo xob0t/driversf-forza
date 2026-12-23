@@ -675,6 +675,10 @@ def convert(
     if opts.textures:
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
         artwork = decals.plan(car.folder, car.body, lods, wheels)
+        if scene is not None:
+            from dsfforza.convert import fh4_emblems
+
+            fh4_emblems.plan(artwork, *wheels)
         if brakes:
             calipers.plan(artwork, car.folder, brakes)
         report["decals"] = artwork.report()

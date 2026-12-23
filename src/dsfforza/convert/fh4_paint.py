@@ -2,6 +2,8 @@
 
 import os
 
+from dsfforza.convert import fh4_emblems
+
 
 def material_flags(stream):
     """Read the two CarRenderModel11 v16 arrays skipped by the pinned reader."""
@@ -68,6 +70,8 @@ def apply(lib, attachment, *, wheel=False):
     keys = lib.ns["ShaderParameterName"]
     for material in model.materials:
         mask = flags.get(material.name)
+        if wheel and mask == 0 and material.name.lower().split("|")[0] == "wheel_emblem":
+            material.wheel_emblem = fh4_emblems.image(lib.ns, material)
         if mask is None or not constant_paint(keys, material):
             continue
         if wheel and mask == 0:
