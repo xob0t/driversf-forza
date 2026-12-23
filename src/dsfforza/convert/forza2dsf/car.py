@@ -42,6 +42,7 @@ class SceneInputs:
     rear_wheel_lods: set[int] | None = None  # shared FH4 rim, only these LODs have a different rotor
     digital_panel: object | None = None  # FH4 printed instrument markings
     exterior_backing: list = field(default_factory=list)  # drawn only after damage assignment
+    door_panes: frozenset[str] = frozenset()  # ordinary FH4 panes rigidly attached to a front door
 
 
 @dataclass

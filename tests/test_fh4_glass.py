@@ -54,6 +54,70 @@ class DoorPanes(unittest.TestCase):
         self.motion.assert_called_once_with(archive, "doorLF_open", "boneDoorLF")
         self.assertFalse(fh4_glass.front_inserts(self.parts, set()))
 
+    def test_reader_preserves_sections_until_host_assignment(self):
+        parts = [(*part, 0, False) for part in self.parts]
+        scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
+        triangle = (None, [None] * 3, np.arange(3), False)
+        sections, cabin = {}, {}
+        with patch.object(fh4, "models", return_value=parts), patch.object(fh4, "mesh_data", return_value=triangle):
+            _, names = fh4.read_parts(
+                None,
+                scene,
+                (0, 1),
+                None,
+                Mock(),
+                sections,
+                cabin,
+                {},
+                has_clips=False,
+                hidden=(),
+                inputs={},
+                archive=object(),
+            )
+        self.assertEqual(names, {"glassLF"})
+        self.assertIn("glassLF", sections)
+        self.assertNotIn("glassLF_fh4", sections)
+        self.assertEqual(set(cabin), {"glassLF"})
+
+    def test_assignment_keeps_trim_and_cache_membership_on_a_coarse_retry(self):
+        from dataclasses import replace
+
+        from tests.test_damage import _plan
+        from tests.test_lights import _quad
+
+        pair = (10, 11)
+        pane = _quad("glassLF", "window", -0.7, 0)
+        glass = pane.subsections[0]
+        glass.lod = 5
+        trim = replace(glass, material="black_glass")
+        pane.subsections.append(trim)
+        plan = _plan({(0, 0): [(0, 0, 0)]}, {(0, 0): 38, pair: 31})
+        plan.panels[pair].part = 18
+        plan.panels[pair].records = [SimpleNamespace(hinge=1)]
+        plan.place = SimpleNamespace(dy=0, dz=0)
+        plan.car = SimpleNamespace(body=[pane], scene=SimpleNamespace(door_panes={"glassLF"}))
+        plan._nearest_pairs = lambda points, *_: [plan.chassis] * len(points)
+        for moving in (False, True):
+            plan.swinging = {pair} if moving else set()
+            plan._assign, plan._members, plan.report, plan._host_cache = {}, {}, {}, {}
+            labels = plan.assignment(plan.car.body, 5)
+            self.assertEqual(labels[id(glass), 0], pair if moving else plan.chassis)
+            self.assertEqual(labels[id(trim), 0], plan.chassis)
+            plan._assign.clear()
+            plan._members.clear()
+            plan.swinging.clear()
+            self.assertIs(plan.assignment(plan.car.body, 5), labels)
+            self.assertEqual(pair in plan.swinging, moving)
+            self.assertEqual(pair in plan._members[id(plan.car.body), 5], moving)
+
+    def test_only_a_confirmed_cabin_link_overrides_front_facing_normals(self):
+        front, door, chassis = bytes((0, 4, 0, 1)), bytes((9, 10, 0, 1)), bytes((0, 0, 0, 1))
+        links = {"front": front, "glassLF": door}
+        face = [(0, 0, 1)] * 3
+        self.assertEqual(glass_link(links, "glassLF", face, face, chassis), door)
+        self.assertEqual(glass_link(links, "glassRF", face, face, chassis), front)
+        self.assertEqual(glass_link(links, "glassRF_fh4", face, face, chassis), chassis)
+
     def test_requires_door_skin_both_views_and_matching_track(self):
         for skip in range(len(self.parts)):
             self.assertFalse(fh4_glass.door_panes(self.parts[:skip] + self.parts[skip + 1 :], set(), None))
