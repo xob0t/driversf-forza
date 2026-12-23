@@ -68,10 +68,17 @@ def apply(lib, attachment, *, wheel=False):
     if not flags:
         return model
     keys = lib.ns["ShaderParameterName"]
+    # A separate emblem can sit over the cap. Keep those finishes together
+    # until their different lighting is mapped (RX-7, research/fh4-paint.md).
+    layered = wheel and any(m.name.lower().startswith("wheel_emblem") for m in model.materials)
     for material in model.materials:
         mask = flags.get(material.name)
-        if wheel and mask == 0 and material.name.lower().split("|")[0] == "wheel_emblem":
-            material.wheel_emblem = fh4_emblems.image(lib.ns, material)
+        if wheel and mask == 0:
+            name = material.name.lower().split("|")[0]
+            if name == "wheel_emblem":
+                material.wheel_emblem = fh4_emblems.image(lib.ns, material)
+            elif name == "wheel_badge" and not layered:
+                material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
         if mask is None or not constant_paint(keys, material):
             continue
         if wheel and mask == 0:
