@@ -34,7 +34,7 @@ GLOSS = 2837404023  # t17.r
 PAINT_DIFFUSE = 3165326196  # t17, unlike the CH1/CH2 programs above
 PAINT_SCALE = 1948413061  # [9].x
 PAINT_OPACITY = 3780761211  # [16].x
-BC4, BC7_SRGB = 80, 99  # DDS_HEADER_DXT10.dxgiFormat
+BC4, BC7_UNORM, BC7_SRGB = 80, 98, 99  # DDS_HEADER_DXT10.dxgiFormat
 BLOCK_START = dds.DDS_HEADER_SIZE + 20  # DDS_HEADER_DXT10
 
 # Restrict each slot to its supported library. It can also bind screws, local
@@ -65,7 +65,7 @@ def bind(ns):
     parameter.deserialize = deserialize
 
 
-def _texture(ns, path, folders, fmt=BC4):
+def _texture(ns, path, folders, formats=(BC4,)):
     if not path or not path.replace("\\", "/").casefold().startswith(folders):
         return None
     try:
@@ -75,7 +75,10 @@ def _texture(ns, path, folders, fmt=BC4):
     if texture is None:
         return None
     data = texture.buffer
-    if data[:4] != b"DDS " or data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", fmt):
+    if len(data) < BLOCK_START or data[:4] != b"DDS " or data[84:88] != b"DX10":
+        return None
+    (fmt,) = struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)
+    if fmt not in formats:
         return None
     h, w = struct.unpack_from("<II", data, 12)
     # The DSF mip path needs powers of two and complete 4x4 blocks.
@@ -178,7 +181,8 @@ def diffuse(ns, material):
     cutout = getattr(fields.get(PAINT_OPACITY), "value", None)
     if cutout is not True and not (folders == AMW_BADGES and cutout is False):
         return None
-    data = _texture(ns, getattr(fields.get(PAINT_DIFFUSE), "path", None), folders, BC7_SRGB)
+    formats = (BC7_UNORM, BC7_SRGB) if folders == MANUFACTURER else (BC7_SRGB,)
+    data = _texture(ns, getattr(fields.get(PAINT_DIFFUSE), "path", None), folders, formats)
     return Diffuse(data, cutout) if data is not None else None
 
 
@@ -194,6 +198,15 @@ def _srgb(pixels, *, skip_mip0_alpha=False):
     # DSF sRGB read, as in decals.pack.
     struct.pack_into("<I", result, 108, struct.unpack_from("<I", result, 108)[0] | 0x8000)
     return result
+
+
+def _pack_diffuse(data):
+    pixels = np.array(Image.open(io.BytesIO(data)).convert("RGBA"))
+    # TXCH profile zero gives linear t17 RGB. DSF decodes the sRGB DDS
+    # on sample. Alpha stays linear in both formats for the opacity ramp.
+    if struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)[0] == BC7_UNORM:
+        pixels[:, :, :3] = np.rint(255 * paint.encode_srgb(pixels[:, :, :3] / 255))
+    return bytes(_srgb(pixels))
 
 
 def _pack(rgb, data):
@@ -263,8 +276,7 @@ def plan(artwork, sections, lods):
         elif isinstance(binding, Diffuse):
             # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
             # half-alpha clip at exactly .5. Preserve a before filtering.
-            pixels = np.asarray(Image.open(io.BytesIO(binding.texture)).convert("RGBA"))
-            artwork.textures[name] = bytes(_srgb(pixels))
+            artwork.textures[name] = _pack_diffuse(binding.texture)
         else:
             artwork.textures[name] = _pack(*binding)
         artwork.materials[name] = (name, finish)

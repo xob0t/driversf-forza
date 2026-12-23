@@ -76,15 +76,28 @@ def wheel_plan(ns, materials):
     return plan
 
 
-def bc7():
-    # BC7 mode 6, constant red endpoints. Alpha 126 and 128 straddle the wheel clip.
+def bc7(fmt=99, rgb=(254, 0, 0)):
+    # BC7 mode 6, constant endpoints. Alpha 126 and 128 straddle the wheel clip.
     def block(alpha):
         bits = 1 << 6
-        for i, value in enumerate((254, 254, 0, 0, 0, 0, alpha, alpha)):
+        r, g, b = rgb
+        for i, value in enumerate((r, r, g, g, b, b, alpha, alpha)):
             bits |= (value >> 1) << (7 + 7 * i)
         return bits.to_bytes(16, "little")
 
-    return dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", 99, 3, 0, 1, 0) + block(126) + block(128)
+    return dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0) + block(126) + block(128)
+
+
+def installed_uids(plan, key):
+    bindings = [Obj(_lights_template=None, installed=Obj(materials={}, layout={})) for _ in range(2)]
+    with (
+        patch.object(decals, "child"),
+        patch.object(decals, "_maco"),
+        patch.object(dsf_materials, "texture_entry"),
+        patch.object(dsf_materials, "_upsert_drsp_entry"),
+    ):
+        uids = decals.install(None, None, None, bindings, plan, b"1234", trim_lods=({1}, {1}))
+    return uids[key], [b.installed.materials[decals.PREFIX + key] for b in bindings]
 
 
 class WheelEmblems(unittest.TestCase):
@@ -321,7 +334,7 @@ class WheelEmblems(unittest.TestCase):
         mat = diffuse()
         mat.params.parameters[1948413061] = Obj(type=3, value=True)
         self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
-        for self.data in (bc7()[:-1], bc7()[:128] + struct.pack("<I", 98) + bc7()[132:]):
+        for self.data in (bc7()[:-1], bc7(97), bc7(80)):
             self.assertIsNone(fh4_emblems.diffuse(self.ns, diffuse()))
         self.data = bc7()
         for name, wheel, flag in (("detail", False, 0), ("detail", True, 1), ("rim", True, 0)):
@@ -330,6 +343,22 @@ class WheelEmblems(unittest.TestCase):
             lib = Obj(ns=self.ns, model=lambda _, mat=mat: Obj(materials=[mat]), read=lambda _: None)
             fh4_paint.apply(lib, Obj(path="", paint_flags={name: flag}), wheel=wheel)
             self.assertFalse(hasattr(mat, "wheel_emblem"))
+
+    def test_linear_manufacturer_rgb_is_encoded_once_and_alpha_stays_linear(self):
+        for fmt, expected in ((98, [99, 137, 188]), (99, [32, 64, 128])):
+            self.data = bc7(fmt, (32, 64, 128))
+            mat = diffuse()
+            mat.params.parameters[3165326196].path = PATH.replace("mfr", "mfr_model")
+            with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+                plan = wheel_plan(self.ns, [mat])
+            pixels = pack.call_args.args[0]
+            self.assertEqual(pixels[0, 0].tolist(), [*expected, 126])
+            self.assertEqual(pixels[0, 4].tolist(), [*expected, 128])
+            texture = plan.textures["wheel_emblem.0"]
+            self.assertTrue(struct.unpack_from("<I", texture, 108)[0] & 0x8000)
+            _, _, raw = dds.decode_dds(texture)
+            self.assertEqual(list(raw[3:32:4]), [126] * 4 + [128] * 4)
+            self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
 
     def test_same_detail2_texture_uses_each_axles_opacity_switch(self):
         self.data = bc7()
@@ -360,22 +389,13 @@ class WheelEmblems(unittest.TestCase):
         mat = aftermarket("detail2", cutout=False)
         del mat.params.parameters[3780761211]
         self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
-        self.data = bc7()[:128] + struct.pack("<I", 98) + bc7()[132:]
+        self.data = bc7(98)
         self.assertIsNone(fh4_emblems.diffuse(self.ns, aftermarket("detail2", cutout=False)))
+        mat = aftermarket("detail2", cutout=True)
+        mat.params.parameters[3165326196].path = PATH.replace(r"_library\textures\mfr", r"car\textures\symbols")
+        self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
 
     def test_layered_standard_badge_preserves_emblem_uids_in_either_order(self):
-        def installed(plan):
-            bindings = [Obj(_lights_template=None, installed=Obj(materials={}, layout={})) for _ in range(2)]
-            with (
-                patch.object(decals, "child"),
-                patch.object(decals, "_maco"),
-                patch.object(dsf_materials, "texture_entry"),
-                patch.object(dsf_materials, "_upsert_drsp_entry"),
-            ):
-                uids = decals.install(None, None, None, bindings, plan, b"1234", trim_lods=({1}, {1}))
-            key = "wheel_emblem.0"
-            return uids[key], [b.installed.materials[decals.PREFIX + key] for b in bindings]
-
         self.ns["Texture"].from_path = lambda path: Obj(buffer=self.data if path == PATH else bc7())
         previous = wheel_plan(self.ns, [material()])
         for cap_first in (True, False):
@@ -385,7 +405,17 @@ class WheelEmblems(unittest.TestCase):
             plan = wheel_plan(self.ns, [cap, logo] if cap_first else [logo, cap])
             self.assertEqual(list(plan.textures), ["wheel_emblem.0", "wheel_emblem.1"])
             self.assertEqual(plan.textures["wheel_emblem.0"], previous.textures["wheel_emblem.0"])
-            self.assertEqual(installed(plan), installed(previous))
+            self.assertEqual(installed_uids(plan, "wheel_emblem.0"), installed_uids(previous, "wheel_emblem.0"))
+
+    def test_linear_detail_preserves_ch2_badge_uids_in_either_order(self):
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=bc7(98) if path == PATH else self.data)
+        previous = wheel_plan(self.ns, [badge()])
+        for order in ([badge(), diffuse()], [diffuse(), badge()]):
+            plan = wheel_plan(self.ns, order)
+            self.assertEqual(list(plan.textures), ["wheel_badge.0", "wheel_emblem.1"])
+            self.assertEqual(plan.textures["wheel_badge.0"], previous.textures["wheel_badge.0"])
+            self.assertEqual(plan.materials["wheel_badge.0"], previous.materials["wheel_badge.0"])
+            self.assertEqual(installed_uids(plan, "wheel_badge.0"), installed_uids(previous, "wheel_badge.0"))
 
     def test_nonfinite_artwork_uv_keeps_the_rim(self):
         verts = [carbin.Vertex(tuple(p), (0, 0), (np.nan, 0), (1, 0, 0)) for p in np.eye(3)]
