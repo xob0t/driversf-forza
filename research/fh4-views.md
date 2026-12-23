@@ -158,6 +158,76 @@ clean fender contacts stay coincident. The separate sill and bumper
 edges can part during these tests. See `stress966.log`, `seams966.log`
 and `packed-final.log` under `out/coverage966`. No runtime claim.
 
+### Front structure returns (confirmed static, #966)
+
+Some stock fender linings run from paint across the frame to the
+undercarriage. On the E30 at mask 4 the draw splits into four index
+components. Two eight-triangle pieces each touch seven frame edges.
+An 18-triangle piece touches 14 paint edges and a 24-triangle piece
+touches six `undercarriage_001` edges. Ten reversed edges join the
+pieces. All 34 original neighbours belong to (0,12) on host 205,
+the UPVH front structure (role 37). The paint rule already draws
+18 of the 58 triangles. The missing 40 close the lower grille seam.
+
+Use the same stock draw and colour checks as above. Join only whole
+opposite edges within one draw and LOD. Count all selected source
+faces in that attachment, including skipped draws. Require one
+incidence in each direction on every edge, including internal edges.
+Before joining, every edge-connected island of every index piece
+must have a direct contact. After joining, each island must touch
+paint (`body_fh4`), `fenders/frame` and `fenders/undercarriage` or
+`undercarriage_001`. Both trim materials map to `dsf_trim_art`, so
+check the original names as well as the converted materials. A
+point contact cannot transfer evidence. Require every original
+contact to agree on one existing role-37 panel before slot collapse.
+Count the votes of paint-only pieces and leave their drawing to the
+original rule. Keep the late attachment and existing atlas swatch.
+
+The broad draw scan of 759 scenes found 372 cars before checking
+packed levels and whole attachments. Of 16,977 index pieces, grouping
+by full edges gave 2,452 groups with free edges on 335 cars. Only 29
+groups on 12 cars had all three materials and direct contacts on
+every piece. Both Elise GT1 groups have extra incidences. Of the
+remaining 27, 16 have mixed owners and one is entirely chassis.
+The ten accepted groups add 427 part-0 triangles on stock hosts.
+
+| Car | Host | Slot, model | Clean 2 | Full 4 | Full 8 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| BMW_M3E30_91 | 205 | 0,12 | 0 | 40 | 32 |
+| FER_355Berlinetta_94 | 176 | 0,11 | 0 | 10 | 0 |
+| FUN_F9_18 | 300 | 0,13 | 0 | 12 | 11 |
+| MG_MGA_58 | 179 | 0,13 | 71 | 24 | 16 |
+| NIS_SilviaSpecR_00 | 229 | 0,12 | 119 | 0 | 0 |
+| BUG_EB110SS_92 | 211 | 0,13 | 92 | 0 | 0 |
+
+At 800 × 450 and 7° pitch the E30 fills 118 and 96 background
+pixels head-on. The added lining is first in stock body depth on
+the DSF grid for 108 and 90 respectively. Omitted bumper lining
+lies ahead of the rest. The F355 at mask 4 gains ten triangles
+beside six already drawn. At ±36.5° yaw each side loses four visible
+headlight pixels. The original fender lining is first on all eight
+rays, at least 47.835 mm ahead of the packed lamp before rounding
+and 47.717 mm ahead on the DSF grid. The level front view retains
+217 pixels per headlight. No other car changes visible lamp IDs in
+the eleven test views per mask. The E30 clean return and the F355
+at masks 8 and 16 contain pieces with no direct contacts.
+
+Offline packed checks at rest, half and full s12 keep 395 edges on
+the original owner and 443 internal joins coincident. None of the
+six owners has a hinge. The Silvia also has 105 reverse matches
+to other panels **after** rounding. They can separate by 188.664 mm
+at full s12. They supply no source contacts. All six retain the
+original triangle records, cockpit, UPVH including PDL, lamp IDs
+and submodel counts. Total chunk growth is 20 KiB. See
+`out/fenders966/{types,audit,movement,angles}.log`, `owner*.log`,
+`paired-*.log`, `proofalias-*.log` and `bound/{glass-base,glass-new}`.
+
+The 1985 RX-7 still has mixed wing and chassis assignments even
+within the 72-triangle side of each clean arch split. The other 24
+triangles touch only the chassis. The 458 at mask 8 has seven and
+ten free edges as well as mixed contacts. Leave both open. See
+`stock.log`, `loss.log` and #966 for the host seam and side views.
+
 ## Platform backing (confirmed static, #966)
 
 The stock `Platform` attachment also separates its inner returns from
@@ -176,7 +246,7 @@ contact, including `dsf_trim_art` and `chrome`. Reject other materials
 and ambiguous edges. Require all their original assignments to agree
 on one UPVH chassis panel (part role 38) before slot collapse. The
 Integra's coarser 15-triangle arch piece touches both the chassis and
-a door. Leave it out. Keep the stricter paint-only fender rule.
+a door. Leave it out. The separate fender rules are above.
 
 Direct inclusion moved hinge 16 and changed 94 PDL bytes on the
 Integra. Reusing late attachment preserves the existing packed faces,
