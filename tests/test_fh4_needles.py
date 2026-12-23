@@ -88,6 +88,32 @@ class NeedleAxes(unittest.TestCase):
             self.archive, self.inputs, self.pivots, self.clips, speed_kmh=speed, tach_rpm=tach
         )
 
+    def test_capture_reuses_clip_and_only_changes_bound_gauge_normal(self):
+        self.archive.writestr("Animations/speedometer.gr2", b"clip")
+        clip, track = self.clips["boneSpeed"]
+        clips = {}
+        with (
+            patch.object(fh4, "ClipData", return_value=clip) as decode,
+            patch.object(clip, "ptr", side_effect=lambda field: field),
+            patch.object(gr, "_curve", side_effect=[track.orientation, track.position, track.scale]),
+            patch.object(fh4.fh4_gsf, "read_archive", return_value={"speed": (160, 1 / 160)}),
+        ):
+            inputs = fh4.dial_inputs(self.archive, None, None, clips=clips)
+        decode.assert_called_once_with(b"clip")
+        self.assertIs(clips["boneSpeed"][0], clip)
+        self.assertIs(clips["boneSpeed"][1].orientation, track.orientation)
+        corrected = fh4_needles.corrected_inputs(
+            self.archive, inputs, self.pivots, clips, speed_kmh=None, tach_rpm=None
+        )
+        cabin = {"speed_min": None}
+        old, before = dict(fh4.gauges(inputs, self.pivots, cabin))["speed"]
+        new, after = dict(fh4.gauges(corrected, self.pivots, cabin))["speed"]
+        self.assertEqual(old.pivot, new.pivot)
+        self.assertNotEqual(old.normal, new.normal)
+        self.assertEqual(before, after)
+        self.assertEqual(after.sweep, 120)
+        self.assertEqual(after.rest_deg, 0)
+
     def fallback(self, reason):
         with self.assertLogs(fh4_needles.__name__, level="WARNING") as logs:
             self.assertEqual(self.resolve(), self.inputs)
