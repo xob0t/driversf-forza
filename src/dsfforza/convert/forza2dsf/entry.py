@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import math
 import struct
+from collections import Counter
 from dataclasses import dataclass, field
 
 from dsfforza.convert.forza2dsf.builder import Builder, NewSub
@@ -387,6 +388,97 @@ def split_rear_wheel(stream, full: Entry, exterior: Entry, uid_prefix: bytes) ->
         "exterior": [ext_ids.index(ext_uid), ext_part],
         "rear_records": [r.index for r in rear],
     }
+
+
+def _wheel_corners(h):
+    """Physical corners of a four-wheel host with one private link per active wheel."""
+    hubs = h.vec4s("wheels")
+    # Spools 123 and 131 also have inactive type-2 rows with both indices absent.
+    wheels = [r for r in h.records if r.type == 2 and (r.wheel, r.lod_link) != (-1, -1)]
+    if len(hubs) != 4 or sorted(r.wheel for r in wheels) != [0, 1, 2, 3]:
+        return {}
+    users = Counter(r.lod_link for r in h.records)
+    mid = sum(p[2] for p in hubs) / len(hubs)
+    corners = {}
+    for r in wheels:
+        if not 0 <= r.lod_link < h.counts["lod_links"] or users[r.lod_link] != 1:
+            return {}
+        x, y, z, _ = hubs[r.wheel]
+        if not all(map(math.isfinite, (x, y, z))) or x == 0 or z == mid:
+            return {}
+        corners[("L" if x > 0 else "R") + ("F" if z > mid else "R")] = r
+    return corners if len(corners) == 4 else {}
+
+
+def _axle_parts(modl: bytes, by_corner: dict[str, bytes | None]) -> dict[str, int]:
+    """Require two distinct axle templates, each shared by the two sides."""
+    from dsfforza.formats import upvh
+
+    ids = upvh.modl_part_uids(modl)
+    front, rear = by_corner["LF"], by_corner["LR"]
+    if front == rear or front != by_corner["RF"] or rear != by_corner["RR"]:
+        return {}
+    # Part zero is the body. Each wheel UID must resolve unambiguously.
+    if not ids or any(uid in (None, bytes(8), ids[0]) or ids.count(uid) != 1 for uid in (front, rear)):
+        return {}
+    parts = {corner: ids.index(uid) for corner, uid in by_corner.items()}
+    for part in set(parts.values()):
+        if not any(subs for _, subs in modl_part_lods(modl, part)):
+            return {}
+    return parts
+
+
+def split_wheel_hubs(
+    stream, full: Entry, exterior: Entry, interior: Entry, uid_seed: bytes, *, corners: tuple[str, ...]
+) -> dict[str, tuple[int, int]]:
+    """Copy a wheel template for one requested side per axle, after the axle split.
+
+    Pass the car's geometry seed and all desired corners (LF, RF, LR, RR)
+    in one call. Return corner -> (full, exterior) part indices, or {} without
+    edits for an unsupported layout or UID clash. The caller must rebuild the
+    copies with independent draw ranges (research/wheels.md, "Per-hub parts").
+    """
+    from dsfforza.formats import upvh
+
+    if not corners or len(uid_seed) != 4:
+        return {}
+    nonr = child(full, "NONR")
+    hierarchy, full_entry = child(nonr, "UPVH"), child(nonr, "MODL")
+    ext_entry = child(child(exterior, "NONR"), "MODL")
+    h = upvh.parse(payload(stream, hierarchy))
+    records = _wheel_corners(h)
+    if any(c not in records for c in corners) or len({c[1] for c in corners}) != len(corners):
+        return {}
+    links = h.lod_links()
+    full_modl, ext_modl = payload(stream, full_entry), payload(stream, ext_entry)
+    full_parts = _axle_parts(full_modl, {c: r.uid for c, r in records.items()})
+    ext_parts = _axle_parts(ext_modl, {c: links[r.lod_link][1] for c, r in records.items()})
+    if not full_parts or not ext_parts:
+        return {}
+
+    # Use conversion.convert's per-car wheel prefix. split_rear_wheel
+    # owns counters 1 and 2. Check all three entries, including DRSP resources.
+    ids = Builder(uid_seed[:3] + bytes([uid_seed[3] ^ 0x66]), counter=2)
+    used = set()
+    for entry in (full, interior, exterior):
+        resources, parts = upvh.defined_by(stream, entry)
+        used.update(resources | parts)
+    data = bytearray(h.data)
+    result = {}
+    for corner in corners:
+        r = records[corner]
+        full_uid, ext_uid = ids.new_uid(), ids.new_uid()
+        if full_uid in used or ext_uid in used:
+            return {}
+        full_modl, full_part = add_modl_part(full_modl, full_parts[corner], full_uid)
+        ext_modl, ext_part = add_modl_part(ext_modl, ext_parts[corner], ext_uid)
+        at = upvh.HEADER_SIZE + r.index * upvh.RECORD_SIZE
+        link = h.offsets["lod_links"] + r.lod_link * 0x10 + 8
+        data[at : at + 8] = upvh.swap_uid(full_uid)
+        data[link : link + 8] = upvh.swap_uid(ext_uid)
+        result[corner] = full_part, ext_part
+    hierarchy.payload, full_entry.payload, ext_entry.payload = bytes(data), full_modl, ext_modl
+    return result
 
 
 def patch_hubs(

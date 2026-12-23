@@ -162,6 +162,53 @@ the rear, up to 60 mm on `FER_330P4_67` and 58 mm on `JAG_33_XKR_10`/`AUD_R8LMS_
   (max 302), +94 KiB exterior (max 134), all well under `--mdxn-limit`. Confirmed in game across
   driving, steering, and `-Damage -DamagePanels`.
 
+### Per-hub parts
+
+Confirmed-static for the links and confirmed-runtime for a two-car trial
+([#919 archive check](https://github.com/xob0t/driversf-forza/issues/919#issuecomment-7985569549),
+[VM1 comparisons](https://github.com/xob0t/driversf-forza/issues/919#issuecomment-7986244669)).
+
+Across all 150 vanilla vehicles each of 620 active hubs has one type-2 record
+and an exclusive LOD link. Opposite sides always share parts. The wheel index
+at +0x42 selects the hub position. Positive X is left and Z above the mean is
+front on four-wheelers. Record order and role numbers alone do not identify
+the corner. Ignore the extra inactive rows on 123 and 131 (wheel and link
+both −1). All ten six-wheelers are outside the four-corner layout.
+
+`forza2dsf.entry.split_wheel_hubs` takes explicit corners after the axle split.
+In both MODLs each axle needs one distinct, populated wheel part shared by
+its two sides. In a dry run on vanilla copies, requesting RF and RR split
+all 33 such hosts and left the other 117 byte-identical. For each requested
+corner the helper copies both templates, changes the full UID at record
++0x00 and the exterior UID at +8 in the 16-byte link indexed by +0x3E.
+Keep the interior half (used on 293), pivots, collisions and trail attachments.
+The [trail reader](marker-roles.md) at 008E8950 uses position and type for
+roles 85/86 and ignores the exterior UID. Builder counters 3–6 follow the
+two rear-part IDs under the same per-car wheel prefix. All 3,036 candidate
+IDs for 759 FH4 cars were distinct and clear of 52,986 vanilla definitions.
+
+The copies still name their original draws until the caller rebuilds them.
+Emit separate vertex and index ranges even for identical geometry. Sharing
+the old ranges lost 14,672 Eagle and 18,004 Triumph right exterior triangles
+in the offline renderer, which deduplicates by draw range and material.
+There is no default caller. Choosing FH4 side variants and emitting those
+draws remain experimental.
+
+In the trial, RF/RR used their authored CH2 spinner geometry on both axles
+of `EAE_Speedster_12` and `TRI_TR3_62`. Replaying with the helper reproduced
+the VM1 chunks byte for byte after substituting the four new part IDs per car.
+The separate buffers cost 624 and 688 KiB respectively. All three merged
+cars passed lint, including the unchanged `NIS_FairladyZvSTwinTurbo_94`
+control with readable Z badges. Full masks 4/8/16 were checked offline.
+Only mask 4 and exterior mask 2 changed their spinner geometry.
+
+VM1 runs 20261223-113757 / 114147 showed all four wheels, opposite right
+spinners and right-front blur at 35 mph. Runs 114655 / 115001 showed rear
+rotation at 3 mph, steering and wheels retained after opening and removing
+panels. The repeated TR3 request found it resident. Forced eviction, individual
+suspension travel, direct trail activation and isolated full LODs remain
+unverified in game.
+
 ## Rim brightness
 
 Confirmed-static and confirmed-runtime (#108, #109, #143, #424).
