@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from dsfforza.convert import decals, fh4, fh4_emblems, fh4_paint
+from dsfforza.convert import decals, dsf_materials, fh4, fh4_emblems, fh4_paint
 from dsfforza.formats import carbin, dds
 
 PATH = r"Game:\Media\cars\_library\textures\mfr\swatches\badge.swatchbin"
@@ -50,10 +50,30 @@ def diffuse():
         2: Obj(value=True),
         3: Obj(value=False),
         3780761211: Obj(value=True),
-        1948413061: Obj(value=1.0),
+        1948413061: Obj(type=2, value=1.0),
         3165326196: Obj(path=PATH),
     }
     return Obj(name="detail|lf", params=Obj(shader_name="carpaint_standard", parameters=fields))
+
+
+def aftermarket(name, *, cutout):
+    mat = diffuse()
+    mat.name = name
+    mat.params.parameters[3165326196].path = PATH.replace("mfr", "amw_badges")
+    mat.params.parameters[3780761211].value = cutout
+    return mat
+
+
+def wheel_plan(ns, materials):
+    lib = Obj(ns=ns, model=lambda _: Obj(materials=materials), read=lambda _: None)
+    fh4_paint.apply(lib, Obj(path="", paint_flags=dict.fromkeys((m.name for m in materials), 0)), wheel=True)
+    verts = [carbin.Vertex(tuple(p), (0, 0), tuple(p[:2]), (1, 0, 0)) for p in np.eye(3)]
+    sections = {}
+    for mat in materials:
+        fh4.add(sections, mat.name, 1, "rim", verts, np.arange(3), emblem=mat.wheel_emblem)
+    plan = decals.Plan()
+    fh4_emblems.plan(plan, sections.values(), {1})
+    return plan
 
 
 def bc7():
@@ -298,6 +318,9 @@ class WheelEmblems(unittest.TestCase):
         mat = diffuse()
         mat.params.parameters[3165326196].path = PATH.replace("mfr", "symbols")
         self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+        mat = diffuse()
+        mat.params.parameters[1948413061] = Obj(type=3, value=True)
+        self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
         for self.data in (bc7()[:-1], bc7()[:128] + struct.pack("<I", 98) + bc7()[132:]):
             self.assertIsNone(fh4_emblems.diffuse(self.ns, diffuse()))
         self.data = bc7()
@@ -307,6 +330,62 @@ class WheelEmblems(unittest.TestCase):
             lib = Obj(ns=self.ns, model=lambda _, mat=mat: Obj(materials=[mat]), read=lambda _: None)
             fh4_paint.apply(lib, Obj(path="", paint_flags={name: flag}), wheel=wheel)
             self.assertFalse(hasattr(mat, "wheel_emblem"))
+
+    def test_same_detail2_texture_uses_each_axles_opacity_switch(self):
+        self.data = bc7()
+        front = aftermarket("detail2|lf", cutout=False)
+        rear = aftermarket("detail2|lr", cutout=True)
+        plan = wheel_plan(self.ns, [front, rear])
+        self.assertNotEqual(front.wheel_emblem, rear.wheel_emblem)
+        self.assertEqual(plan.textures["wheel_badge.0"], plan.textures["wheel_emblem.1"])
+        self.assertEqual(plan.materials["wheel_badge.0"][1].clip, -1)
+        self.assertEqual(plan.materials["wheel_badge.0"][1].tint, (1, 1, 1, 0))
+        self.assertEqual(plan.materials["wheel_emblem.1"][1].clip, 0.5)
+        for route in plan.routes.values():
+            np.testing.assert_array_equal(route.uv, [[[1, 0], [0, 1], [0, 0]]])
+
+    def test_aftermarket_requires_stock_slot_folder_srgb_and_explicit_opacity(self):
+        self.data = bc7()
+        mat = aftermarket("wheel_badge3|lf", cutout=True)
+        self.assertEqual(fh4_emblems.diffuse(self.ns, mat), fh4_emblems.Diffuse(self.data))
+        lib = Obj(ns=self.ns, model=lambda _: Obj(materials=[mat]), read=lambda _: None)
+        for flags in ({"wheel_badge3": 0}, {mat.name: 1}):
+            fh4_paint.apply(lib, Obj(path="", paint_flags=flags), wheel=True)
+            self.assertFalse(hasattr(mat, "wheel_emblem"))
+        for name in ("wheel_badge", "detail", "wheel_badge2"):
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, aftermarket(name, cutout=True)))
+        for folder in ("mfr", "symbols", "mfr_partsbrands"):
+            mat.params.parameters[3165326196].path = PATH.replace("mfr", folder)
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+        mat = aftermarket("detail2", cutout=False)
+        del mat.params.parameters[3780761211]
+        self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+        self.data = bc7()[:128] + struct.pack("<I", 98) + bc7()[132:]
+        self.assertIsNone(fh4_emblems.diffuse(self.ns, aftermarket("detail2", cutout=False)))
+
+    def test_layered_standard_badge_preserves_emblem_uids_in_either_order(self):
+        def installed(plan):
+            bindings = [Obj(_lights_template=None, installed=Obj(materials={}, layout={})) for _ in range(2)]
+            with (
+                patch.object(decals, "child"),
+                patch.object(decals, "_maco"),
+                patch.object(dsf_materials, "texture_entry"),
+                patch.object(dsf_materials, "_upsert_drsp_entry"),
+            ):
+                uids = decals.install(None, None, None, bindings, plan, b"1234", trim_lods=({1}, {1}))
+            key = "wheel_emblem.0"
+            return uids[key], [b.installed.materials[decals.PREFIX + key] for b in bindings]
+
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=self.data if path == PATH else bc7())
+        previous = wheel_plan(self.ns, [material()])
+        for cap_first in (True, False):
+            logo, cap = material(), diffuse()
+            cap.name = "wheel_badge|lf"
+            cap.params.parameters[3165326196].path = PATH.replace("mfr", "mfr_model")
+            plan = wheel_plan(self.ns, [cap, logo] if cap_first else [logo, cap])
+            self.assertEqual(list(plan.textures), ["wheel_emblem.0", "wheel_emblem.1"])
+            self.assertEqual(plan.textures["wheel_emblem.0"], previous.textures["wheel_emblem.0"])
+            self.assertEqual(installed(plan), installed(previous))
 
     def test_nonfinite_artwork_uv_keeps_the_rim(self):
         verts = [carbin.Vertex(tuple(p), (0, 0), (np.nan, 0), (1, 0, 0)) for p in np.eye(3)]
