@@ -412,3 +412,116 @@ Local evidence under `out/bc1` includes `source.log`, `compare.log`,
 `controls.log`, `show.log`, `stack.log`, `glasscheck.log` and paired
 `match`, `views`, `filters`, `eye` and `opposite` logs (suffix A for Audi).
 See #986 for the eight source projections and packed comparisons.
+
+## Dash instrument covers (#1006, confirmed static)
+
+The 1949 Ford Dually has two driven hands behind a 78-triangle
+`Dash/glassGaugePod_a_LODS0`. Its `ID13_gls_clear` material fell
+through to opaque `interior`. This is the same pass as the clear
+`Gauges/glassGaugeCluster` on the Clio 197. See [Clear instrument
+covers](fh4-glass.md#clear-instrument-covers-967-confirmed-static-and-vm-trial)
+for the `int_simpleglass` transmission instructions and vanilla Zonda
+Cinque (232) instrument cover. Require pass 0x1c and the complete CBMP
+block, white tint at byte 0 and 0.25, float32(0.02), 1 at 16, 20, 24.
+Change only the opaque driver binding to cockpit glass. The
+`glassgaugepod_fh4` section keeps the chassis link and the surface-only
+`/lamp/` group. The exterior still uses its own role.
+
+Repeat the stock survey above on Dash and Gauges. Of 345 DriverEye
+Dash pods on 337 of 759 cars, 310 on 310 match that shader, pass and
+parameter block. Leave 251 skipped and two `detail_glass_clear` draws
+alone. All 57 remaining draws also select exterior LOD 1. To isolate
+selection from packing, replay `read_parts` with the stock wheel hubs
+and just the two types of cover in the selected models. All 57 reach
+the cabin before visibility culling, 3,541 opaque triangles on master.
+After the change 56 add 3,533 glass triangles and one uses an existing
+cover. The three existing cluster covers retain all 92 triangles.
+
+Project the selected Dash and Gauges triangles two-sided from the
+wheel-derived eye, framing each pod at 374 × 174. Compare the nearest
+pod depth to the nearest non-glass depth. Behind exposed pod pixels
+20 cars have analogue targets only (printed faces or hands), five
+digital only and 32 both. These [source projections and packed
+comparisons](https://github.com/xob0t/driversf-forza/issues/1006#issuecomment-7988097462)
+distinguish candidate coverage from the seven observed obstructions
+below. The source projection omits other cabin parts and does not
+establish straight-ahead visibility.
+
+### One surface across two position grids
+
+The Racing Puma's pod and cluster have the same 24 indices in the
+same order and identical normals at all ten referenced vertices.
+All 35,337 exposed pod pixels overlap the cluster. Both draws have
+zero skinning elements and morph weights, bone 1 (`root`), identity
+accumulated bone and model transforms. In the pinned carbin importer's
+`process_mesh`, POSITION0 format 13 is signed normalized 16-bit.
+For each axis the coordinate is `q * scale / 32767 + translate`.
+The basis changes leave the scale magnitudes in XYZ order after
+`fh4.decode`. A shared coordinate can round to both stored samples
+only if their cells intersect. Compare the absolute separation to
+`(abs(scaleA) + abs(scaleB)) / (2 * 32767)` on **each axis of every
+referenced vertex**. The Puma maxima are 12.396, 4.000, 2.869 µm
+against cell sums 12.663, 4.639, 4.790 µm. Rounding to the DSF grid
+before placement would split three of eight triangle pairs.
+
+Defer the pod until the clear cluster has actually been added to
+the driver sections, in either source order. Require the full index
+and normal match, valid rigid root bindings, identity transforms and
+the position test above. This is deliberately conservative for other
+encodings, differently indexed surfaces and animated parts. The other
+two pairs have disjoint X bounds, separated by 152.647 mm on the Delta
+S4 and 36.273 mm on the Carlton. Their two surfaces must survive.
+
+### Packed driver check
+
+Run on 1fb7a2a6 and the change, then merge as above in argument order,
+IDs 1–9. Lint each merged entry and run `render_compare diff`.
+
+```powershell
+uv run dsff fh4 fleet $cars --db $db --jobs 2 --out $out `
+  --car FOR_DuallyHotRod_49 --car FOR_RacingPuma_99 --car LAN_DeltaS4_86 `
+  --car LOT_Carlton_89 --car REN_ClioRS16_16 --car ren_cliors_13 `
+  --car REN_Clio197_07 --car MAZ_MX5_16 --car PLY_AtomicPunkBJ_59
+```
+
+Compare kind 1 mask 64 as multisets of material UID and indexed
+positions, then compare complete glass vertex records. Match source
+triangles after placement within half a 1/4096 m step plus the
+0.00005 m rounding of the report. Only the opaque pod positions
+disappear. Every prior glass triangle survives byte for byte. All
+615 new triangles use UID `0012cc8576953429` and s9 (0,0,0,1).
+The head visibility pass now retains more geometry behind the glass.
+
+| Car | Opaque pod removed | New glass | Cluster retained | Other triangles gained | VEHC read increase (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dually | 78 | 78 | 0 | 83 | 4 |
+| Racing Puma | 8 | 0 | 8 | 1197 | 36 |
+| Delta S4 | 37 | 37 | 56 | 1059 | 36 |
+| Carlton | 20 | 20 | 28 | 365 | 8 |
+| Clio RS16 | 80 | 80 | 0 | 27 | 4 |
+| Clio RS 2013 | 80 | 80 | 0 | 0 | 0 |
+| Atomic Punk | 320 | 320 | 0 | 9 | 0 |
+
+The 2007 Clio (74 cluster triangles) and MX-5 (skipped pod) retain
+identical CHNK bytes. All 18 entries lint. Only kind 1 changes.
+UPVH, VO3D, needle geometry and IDs agree. On the Dually, Delta and
+Carlton the atlas moves the hands' solid cells. Only semantic 8 XY
+changes on Dials, with identical four base texels and sampled RGBA
+at every corner. The comparison reports Delta cockpit 7.8% day and
+5.4% dark, Carlton added 6.7% and cockpit 2.8% in both. The other
+five changed cars lack reference caches.
+
+For all seven inspect the packed scenes directly with `car_render`,
+interior entry, physical geometry, glass included. From the packed
+head position, centre a 480-square view on each Dually pivot, 16°
+horizontal field. Pose both 52-triangle hands with `gauge_pose`,
+sampling each clamp at 33 evenly spaced inputs. Compare each hand
+against the nearest static opaque depth and the glass layers.
+Exposed pixels rise from zero throughout to 945–960 on speed (0–90 mph)
+and 216–359 on tach (650–3800 rpm), all through glass. The wheel
+partly obscures the tach. These are offline checks. In-game tint,
+damage, digital content and needle calibration remain separate.
+
+Local evidence under `out/pod` includes `bindings.jsonl`, `new.jsonl`,
+`footprints.jsonl`, `post.jsonl`, `puma3.log`, `before`, `after`, `rc`,
+`packed.log`, `changed.log` and `tex.log`.
