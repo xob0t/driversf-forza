@@ -76,6 +76,29 @@ class Native(unittest.TestCase):
             )
             self.assertEqual([m[0] for m in probe.models(lib, scene, tyres, spec)], ["TireCompound", "Brakes"])
 
+    def test_skip_only_embedded_us_plate_hardware(self):
+        def mesh(name, material, lod, render_pass=0x11):
+            return Obj(name=name, material_id=material, levels_of_detail=lod, render_pass=render_pass)
+
+        hardware = [
+            mesh("PlatelightUS_a_LOD3", 0, 16),
+            mesh("PlatelightUS_a_LOD3", 1, 16, 0x3C),
+            mesh("PLATELIGHTUS_a_LOD4", 0, 32),
+            mesh("PLATELIGHTUS_a_LOD4", 1, 32, 0x3C),
+            mesh("PlatelightUS_a_LOD5", 1, 64, 0x3C),
+        ]
+        keep = [
+            mesh("taillightC_a_LOD3", 2, 16),
+            mesh("taillightCBulbs_a_LODS0", 3, 3, 0x3C),
+            mesh("taillightL_a_LOD4", 1, 32),
+            mesh("PlatelightUSCustom_a_LOD5", 0, 64),
+        ]
+        materials = [Obj(name=name) for name in ("blkPlastic_SGL", "Plate_Light", "chrome", "gls_lightbulb")]
+        model = Obj(meshes=hardware + keep, materials=materials, draw_groups=1)
+        selected = list(probe.selected_meshes("SecondaryLights", model, 127, set()))
+        self.assertEqual([m for m, *_ in selected], keep)
+        self.assertEqual([lods for _, _, _, lods, _ in selected], [[3], [1], [4], [5]])
+
     def test_fixed_bezel_cannot_rebind_popup(self):
         hinge = np.eye(4)
         hinge[3, :3] = [1, 2, 3]

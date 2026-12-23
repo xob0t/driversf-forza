@@ -7,6 +7,40 @@ How vanilla DSF cars draw licence plates, what Forza cars carry, and how
 (`ConvertOptions.plates`, on by default; `port_car.py --no-plates` disables it).
 Evidence tags follow `dngvehicles.md`.
 
+## FH4 embedded US plate lights (#958, confirmed static)
+
+DSF supplies the plates. The FH4 importer skips the source `Plate` models.
+The same hardware can also appear as individual meshes in `SecondaryLights`.
+Select by the exact first mesh token `PlatelightUS` (case insensitive) there
+to skip both the lamp and its housing. Keep the other meshes in the model.
+The Citroën DS 23 uses a material named `Plate_light` on `taillightL` and
+`taillightR` beside the rear plate. Those surfaces stay in the car.
+
+In 783 stock scenes, 158 cars have this mesh family under `Plate`, all
+including LOD0. Only CHE_BelAir_57 and CHE_BelAir_Stories_57 embed it in
+`SecondaryLights`. Their identical `taillightc_a.modelbin` includes
+`Plate_Light` at LOD3–5 and `blkPlastic_SGL` at LOD3–4. The five draws
+match the standalone assembly on CHE_ImpalaSS_64, ACU_IntegraR_01 and
+MAZ_RX7_97 in mesh and material names, shader, pass, index pattern and
+lamp UV0 triangles. Compare the 28 sorted pair distances of the eight
+vertices per draw. The largest differences are 0.025 mm for the lamp
+and 0.002 mm for its housing. Material blobs differ. No measured distance
+enters selection.
+
+The Bel Air lamp's source Mesh BBox spans ±6.95 mm in Z at Y −1.81 mm.
+The housing spans ±8.53 mm at Y +1.81 mm. Direct SNORM16 position reads
+agree with the decoder. Both use the identity root, as does the rear
+chrome in the same file at Z −2.622 to −2.592 m (raw FH4 axes, LOD3).
+The actual PlateUS base follows boneTrunk at Z −2.557 to −2.527 m.
+Moving the entire model would displace the chrome.
+
+Replaying `selected_meshes` over both views changes 10 of 85,862
+SecondaryLights records, all exterior (40 triangles). Check the full
+entry masks 4, 8 and 16 for the misplaced type-2 faces near the axle
+midpoint. The close exterior already lacked them. See `out/belair-qa`
+for the source records and `out/plate-fix/{identity,replay}.log` for
+the assembly and selection checks.
+
 ## Vanilla plates
 
 Confirmed-static across all 150 vanilla cars.
