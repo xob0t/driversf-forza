@@ -67,6 +67,29 @@ def _opens(archive, side):
     return duration > 0 and not (np.array_equal(start, end) or np.array_equal(start, -end))
 
 
+def swinging_panes(damage, names):
+    """Resolve source-proved sections after the finest body assignment."""
+    result = {}
+    # UPVH roles 31 and 32 are the +x and -x front doors. A held door
+    # can still have a damage record and detached MODL part (Peel P50).
+    for name, role in (("glassLF", 31), ("glassRF", 32)):
+        if name not in names:
+            continue
+        panels = damage.panels_with((role,))
+        if len(panels) != 1:
+            continue
+        panel = panels[0]
+        if panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
+            result[name] = panel.pair
+    return result
+
+
+def cabin_panes(damage, names):
+    # Use the same s9 bytes as interior_glass_skin. At a coarse retry
+    # there can be no exterior pane to vote (BMW_M5_12, level 5).
+    return {name: bytes((*pair, 0, 1)) for name, pair in swinging_panes(damage, names).items()}
+
+
 def transmits(mat):
     fields = mat.params.parameters
     colour = getattr(fields.get(TINT), "value", None)

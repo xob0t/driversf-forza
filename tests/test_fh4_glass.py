@@ -10,7 +10,7 @@ from PIL import Image
 from dsfforza.convert import fh4, fh4_glass, glass
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.damage.host import section_rule
-from dsfforza.convert.forza2dsf.vertices import glass_link
+from dsfforza.convert.forza2dsf.vertices import glass_link, interior_glass_skin
 
 
 def material(name, shader):
@@ -77,6 +77,49 @@ class DoorPanes(unittest.TestCase):
             self.assertFalse(fh4_glass.door_panes([*self.parts, extra], set(), None))
         self.inner[1].skeleton.bones[0].transform[0, 3] = 0.5
         self.assertFalse(fh4_glass.door_panes(self.parts, set(), None))
+
+    def test_requires_a_single_swinging_host_door_on_the_proved_side(self):
+        left = SimpleNamespace(pair=(9, 10), part=19, record=SimpleNamespace(hinge=0))
+        right = SimpleNamespace(pair=(7, 8), part=21, record=SimpleNamespace(hinge=1))
+        panels = {31: [left], 32: [right]}
+        damage = SimpleNamespace(panels_with=lambda roles: panels[roles[0]], swinging={right.pair})
+        names = {"glassLF", "glassRF_fh4"}
+        self.assertFalse(fh4_glass.swinging_panes(damage, names))
+        damage.swinging.add(left.pair)
+        self.assertEqual(fh4_glass.swinging_panes(damage, names), {"glassLF": left.pair})
+        self.assertEqual(fh4_glass.swinging_panes(damage, {"glassRF"}), {"glassRF": right.pair})
+        for alternatives in ([], [left, left]):
+            panels[31] = alternatives
+            self.assertFalse(fh4_glass.swinging_panes(damage, names))
+        panels[31] = [left]
+        for change in ({"part": None}, {"part": 0}, {"pair": (0, 10)}, {"record": SimpleNamespace(hinge=-1)}):
+            with patch.multiple(left, **change):
+                damage.swinging.add(left.pair)
+                self.assertFalse(fh4_glass.swinging_panes(damage, names))
+
+    def test_cabin_door_links_survive_coarse_and_missing_pane_votes_in_either_order(self):
+        left = SimpleNamespace(pair=(10, 11), part=18, record=SimpleNamespace(hinge=0))
+        right = SimpleNamespace(pair=(8, 9), part=20, record=SimpleNamespace(hinge=1))
+        panels = {31: [left], 32: [right]}
+        body = [SimpleNamespace(name=n, subsections=[object()]) for n in ("glassLF", "glassRF")]
+        lf, rf = (id(s.subsections[0]) for s in body)
+        votes = {3: {(lf, 0): left.pair, (rf, 0): right.pair}, 5: {(lf, 0): (0, 0)}}
+        damage = SimpleNamespace(
+            assignment=lambda _, lod: votes[lod],
+            bound=lambda pair: pair,
+            panels_with=lambda roles: panels[roles[0]],
+            swinging={left.pair, right.pair},
+        )
+        names = {"glassLF", "glassRF"}
+        for lod in (5, 3, 5):
+            opts = SimpleNamespace(lods={4: lod, 8: 5, 16: 5})
+            skin = interior_glass_skin(damage, SimpleNamespace(body=body), opts)
+            if lod == 5:
+                self.assertEqual(skin, {"glassLF": bytes((0, 0, 0, 1))})
+            skin.update(fh4_glass.cabin_panes(damage, names))
+            self.assertEqual(skin, {"glassLF": bytes((10, 11, 0, 1)), "glassRF": bytes((8, 9, 0, 1))})
+        damage.swinging.clear()
+        self.assertFalse(fh4_glass.cabin_panes(damage, names))
 
 
 class FrontInserts(unittest.TestCase):

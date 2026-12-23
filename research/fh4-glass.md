@@ -891,3 +891,150 @@ exterior. Its samples all fall in the hole when the band changes.
 For context the same mask and central test on vanilla front doors
 gives 1/175 on 147, 2/153 on 227 and 5/95 or 6/95 on 212. These
 counts are a check on the existing DSF mapping.
+
+## Ordinary front panes and opening doors (#937, confirmed static)
+
+The regular front pane can split even without a supplementary surface.
+The 1986 Sport quattro is a useful pair. Its right-hand insert and
+surround already move together under #1001. On the left, the generic
+side-window majority and span test assigns adjacent triangles to the
+chassis and the moving door. The cockpit takes the section majority
+at the finest full-entry level, including opaque trim, then can
+redirect individual faces to the front or rear glass by their normals.
+
+### Evidence in the stock scene
+
+Use the selected draws, including the driver view, for each side
+independently. For example on the I-PACE, the left-hand exterior
+`glasslf` at levels 1 through 5, `glasslfint` in the driver group
+and the `doorlf` geometry all use the rigid `boneDoorLF`, with the
+same skeleton transform. The two finest door levels use the metal
+and rubber trim passes and the coarser ones also carry
+`carpaint_standard`. The 1986 Audi has a painted door skin at all
+five levels. Its several left-hand window draws, including the slide,
+share that door's transform.
+
+Check this identity across models by bone name and full transform,
+since the numeric indices are local to their skeletons. Require
+same-side Doors geometry at every glass level, a painted skin in
+the set and no skin weights. Keep the plain `car_window` and
+`car_window_interior` pair with optional `int_simplediffuse` trim.
+The unique track for that bone in `Animations/doorLF_open.gr2` or
+`doorRF_open.gr2` has to change orientation between zero and the
+animation duration. The GR2 track's orientation curve is at +20,
+position at +36 and scale at +52 (`fh4.motion`). Opposite quaternion
+signs describe the same orientation. On both cars the front doors
+turn about 60 degrees. On VW_94_IDR_18 the doors translate 98.88 m
+upwards with constant orientation. This supplies no hinge evidence.
+
+Across 759 stock player scenes, 375 sides on 193 cars pass this
+source test. The window name alone cannot decide ownership. Keep
+the F50's small aliases, the Fiesta ST's mixed door and root-bound
+quarter lights, Peel P50's fixed right pane without a door, opaque
+limo glass and separately rigged child windows outside this rule.
+A frameless edge or sliding inset needs the same rigid evidence as
+the rest of the pane. No change to insert selection or its sections.
+
+### Assigning the DSF record
+
+Carry only the source evidence through the scene reader. Retain
+the original section names, vertex pools, transforms and trim.
+After the finest body assignment decides the actual swinging set,
+check for one available UPVH front door on that side (31 for LF,
+32 for RF) with a transform slot, hinge and separate MODL part.
+For a swinging match only, assign the section's `window` triangles
+to that pair before collecting section votes and part membership.
+This leaves the original votes for other materials intact. Use the
+same pair for the cabin, including faces with front or rear normals.
+Recheck against the plan after panel renumbering. A retry can use
+a coarser full entry or a cached assignment.
+
+An early change to the paired section is unsafe. The Peel P50 on
+host 179 has a real left door, but DSF holds it shut.
+`DamagePlan.bound` freezes the transform while preserving the door
+damage index. The early trial changed (0, 0) to (0, 11) and added
+30/30/10 triangles to detached part 18. At state 3 on that door
+alone it left 2.07/2.07/1.45% of the full pane's centre intact in
+place of 100%. Waiting for the swinging set preserves the complete
+chunk, including the fixed right pane's existing cabin links.
+
+### Packed trial on six stock cars
+
+Match each source triangle to all three packed corners after placement
+and position quantisation. Counts below are triangles on the correct
+moving door before and after the local trial. The last count in each
+cell is the whole pane. At masks 4, 8 and 16 the same counts occur
+on the separate door part. Masks 2 and 64 are the clean exterior
+and driver entries.
+
+| Side and host | 2 | 4 | 8 | 16 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AUD_2_SportQuattro_86 LF, 142 | 239 → 264 | 16 → 35 | 14 → 29 | 2 → 4 | 0 → 360 |
+| Same Audi RF, #1001 | 277 | 35 | 29 | 3 | 360 |
+| JAG_IPACE_18 each, 250 | 127 | 13 | 10 → 11 | 3 → 4 | 105 |
+| AUD_SportQuattro_83 each, 142 | 140 | 13 | 11 | 5 | 140 |
+
+Use a synthetic 25 degree rotation around the packed UPVH hinge
+axis and pivot. A point left behind misses its door by
+`2 sin(25° / 2) × perpendicular distance to axis`. This tests the
+links independently of the FH4 opening clip or DSF gameplay angle.
+The Audi LF gaps in table order are 414, 469, 469, 450 and 468 mm.
+The I-PACE has 527 and 553 mm gaps at masks 8 and 16. All go to
+zero. On the Audi the original cabin had 281 triangles on (0, 0),
+22 on (0, 21) and 57 on (0, 4). All 360 take (9, 10), as do the
+12 crack and 104 shard triangles from donor 138.
+
+Apply band 3 only to the door damage index, with the whole pane
+defining the centre as above. On Audi LF masks 2/4/8/16 the share
+remaining falls from 15.51/29.24/12.84/38.24% to
+0.20/1.17/0/0%. On the I-PACE masks 8 and 16 it falls from
+3.59/12.90% to zero. All-record shatter and glass UVs are unchanged.
+The 1983 Audi, Peel, F50 and Fiesta keep identical chunks and
+reports. The F50 still splits, including a chassis-bound cabin.
+
+Run folder `out/door-glass`. The first six pairs at eb7fb1e7 are
+`current` and `guarded`. The rejected early routing is `trial`.
+The older fleet is only historical context. Just 171 of its 759
+host IDs still matched. Of 320 swinging eligible sides there,
+318 had complete exterior matches, 252 split on at least one mask
+and 262 missed the door on some or all of a pane. The old cockpit
+report linked 21 of 318 to another record. Its reduced geometry
+precludes the same per-corner cockpit check.
+
+### Coarser full entries and the cabin cache
+
+Repeat the six pairs on 4f39d7e0 after the Audi dial change
+(`base2`, `guard2`, `check2.log`). The table and damage results
+above repeat. The Audi chunk shrinks by 4,096 bytes, the I-PACE
+size stays equal. No triangles are added. The Audi's left door
+box is recomputed from its new membership. UPVH record 34's
+reported centre changes from (0.702, 0.476) to (0.701, 0.477)
+in X and Y. All right-hand glass vertex bytes are identical,
+including the insert. The right driver view is pixel-identical.
+Looking through both panes from outside can still show a change.
+
+On ALF_Giulia_16, host 196, deliberately continue past the first
+successful size check to exercise the four full-entry choices in
+`port_car.FULL_LADDER`. This forces a retry for the experiment.
+The stock car fits at the first choice. In `base3` the cockpit
+uses the front doors (10, 11) and (8, 9) for 3/4/5, 4/4/5 and
+4/5/5. At 5/5/5 both level 5 triangles per side are on the
+chassis. The cabin now puts all 84 triangles per side there too.
+The separate door parts have no glass at those masks.
+In `guard3` the cabin keeps each door through all four attempts.
+At 5/5/5 both triangles per side also stay with the detached
+door. The unchanged clean exterior level has 114 triangles per
+side, of which 15 on each side used another panel before the trial.
+
+For an order check, start cold at 5/5/5, request 3/4/5, then
+return to 5/5/5 (`base4`, `guard4`). The ordinary cache has
+separate keys for chassis and doors. Cold and warm 5/5/5 both
+lose the links in the original Giulia. The cause is the selected
+level's majority, not stale cache data. In the trial merge the
+exact s9 bytes into the cabin skin before building the cache key.
+Also include the names with forced links, since equal defaults
+alone do not distinguish whether a face can be redirected by its
+normal. The Giulia's key then contains `glassLF = 10,11,0,1`,
+`glassRF = 8,9,0,1` and both names, and hits twice. BMW_M5_12
+has no level 5 front pane at all. Its cabin also needs the
+independent source and swinging-door evidence at this retry.
