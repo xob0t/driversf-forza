@@ -473,12 +473,68 @@ class WheelEmblems(unittest.TestCase):
             mat = embossed()
             mat.params.parameters[key].path = PATH
             self.assertIsNone(fh4_emblems.image(self.ns, mat))
-        mat = embossed(LOCAL)
-        opacity = mat.params.parameters[1770825295]
-        opacity.path = opacity.path.replace("symbols_embossed", "symbolsembossed")
-        self.assertIsNone(fh4_emblems.image(self.ns, mat))
         self.data = bc7(98)
         self.assertIsNone(fh4_emblems.image(self.ns, embossed()))
+
+    def test_joined_embossed_spelling_requires_a_local_opacity_sheet(self):
+        mat = embossed(LOCAL)
+        opacity = mat.params.parameters[1770825295]
+        path = opacity.path.replace("symbols_embossed", "symbolsembossed")
+        opacity.path = path
+        self.assertEqual(fh4_emblems.image(self.ns, mat), fh4_emblems.Embossed((137, 255, 0), self.data, crop=False))
+        for other in (
+            path.replace("_opac_", "_diff_"),
+            path.replace("_opac_", "_nrml_"),
+            path.replace(r"\car\textures", r"\_library\textures"),
+            path.replace(r"\car\textures", r"\_library\textures\variant"),
+        ):
+            opacity.path = other
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+
+    def test_joined_sheet_keeps_whole_bc4_and_checks_the_last_mip_per_draw(self):
+        w = 512
+        header = dds.dds_header(w, w, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
+        blocks = np.arange(w * w // 16, dtype="<u8").tobytes()
+        binding = fh4_emblems.Embossed((220, 220, 220), header + blocks, crop=False)
+        sections = {}
+        # At 64x64, a sample 4 source pixels from the edge is on the
+        # first texel centre. The Audi's U can exceed one at every level.
+        for lod, x in ((1, 4), (2, 3.75), (3, 513)):
+            uv = np.array([[x, 64], [64, 64], [64, 96]]) / w
+            verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
+            fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1, 2, 3})
+        (route,) = plan.routes.values()
+        self.assertEqual(route.lod, 1)
+        self.assertEqual(route.uv[0, 0, 0], 4 / w)
+        texture = plan.textures["wheel_emblem.0"]
+        self.assertEqual(struct.unpack_from("<II", texture, 12), (w, w))
+        self.assertEqual(np.frombuffer(texture, "V8", w * w // 8, 128)[::2].tobytes(), blocks)
+
+    def test_whole_sheet_checks_binary16_rounding_at_last_mip(self):
+        # Last texel centre at mip 3 rounds to U=1 on a 16384-wide sheet.
+        uv = np.array([[1 - 4 / 16384, 0.5]])
+        self.assertEqual(float(np.float16(uv[0, 0])), 1)
+        self.assertFalse(fh4_emblems._whole_sheet_fits(uv, 16384, 512))
+        self.assertTrue(fh4_emblems._whole_sheet_fits(np.array([[1 - 8 / 16384, 0.5]]), 16384, 512))
+
+    def test_embossed_companion_can_prevent_cropping_but_not_exempt_outside_uvs(self):
+        w = 512
+        header = dds.dds_header(w, w, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
+        binding = fh4_emblems.Embossed((220, 220, 220), header + bytes(w * w // 2))
+        sections = {}
+        for lod, lo, hi in ((1, 4.75, 32), (2, 8, 504), (3, 224, 513)):
+            uv = np.array([[lo, lo], [hi, lo], [lo, hi]]) / w
+            verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
+            fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
+        alone = decals.Plan()
+        fh4_emblems.plan(alone, sections.values(), {1})
+        self.assertFalse(alone.routes)
+        together = decals.Plan()
+        fh4_emblems.plan(together, sections.values(), {1, 2, 3})
+        self.assertEqual([r.lod for r in together.routes.values()], [1, 2])
+        self.assertEqual(struct.unpack_from("<II", together.textures["wheel_emblem.0"], 12), (w, w))
 
     def test_embossed_keeps_existing_centre_lock_uids_in_either_order(self):
         self.ns["Texture"].from_path = lambda path: Obj(buffer=bc7(98) if path == SHARED else self.data)

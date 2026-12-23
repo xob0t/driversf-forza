@@ -439,8 +439,8 @@ Of 759 stock players, 54 bind this shader on `wheel_emblem` (77
 bindings counting shared wheels once). Nine use embossed opacity
 sheets (13 bindings). Seven match `*_symbols_embossed_opac_*` (ten
 bindings). ALF_155_92 (one) and AUD_TypeD_39 (two) instead bind
-`*_symbolsembossed_opac_*`. Keep those three on swatches pending
-separate verification. See `out/wheel-centres/reviewScope.log`.
+`*_symbolsembossed_opac_*`. See `out/wheel-centres/reviewScope.log`
+and the separate checks below.
 
 Replaying R16G16_UNORM and the first transform matched all 34
 axle/level draws on the seven matching players including both uses
@@ -471,3 +471,46 @@ are behind other wheel surfaces at level 1, by 4.45–33.16 mm. The
 source projections also show both occlusions. See `out/wheel-centres`
 for `fresh.json`, `verifySrc.log`, `check.log`, `paired.log`,
 `detail.log`, `audit.log`, `controls.log` and the six paired crops.
+
+## Local symbolsembossed wheel masks (#919, confirmed-static)
+
+All three local `*_symbolsembossed_opac_*` bindings use the same
+CH1 shader branch above. Both [15] switches are off, t27 is black,
+[10].xy is unity and [16].w enables t16.r. Both cars use 512 × 512
+BC4_UNORM masks spanning 0–255. The Alfa's [1].rgb is linear
+0.71569347 (sRGB 220), the Audi's 0.30498731 (150). The Audi's
+zero [1].w does not zero the sampled opacity. R16G16_UNORM UV0
+through the VS mesh transform matched the reader on all ten axle
+and level combinations after undoing the V flip. No scene UV flags
+were set. This evidence does not cover `symbolsembossed_diff` or
+shared library sheets with the joined spelling.
+
+Keep the joined masks whole. On ALF_155_92 the two levels alone
+or together would pack three regions into 256 × 512. The BC4
+border fits at mip zero, but four of 48 triangles at **each** level
+(4, 5, 18, 19) would read across the copied region at mip 3.
+The box filters feeding the bilinear taps include nonzero source
+texels beyond that border. On the full sheet require half a texel
+of clearance on each axis at the smallest emitted mip, both before
+and after binary16 packing. That also covers every finer mip.
+The Alfa keeps all 16,384 source blocks in BC3 alpha at mip zero,
+with packed UV clearances of 21.5, 10.75, 5.375 and 2.6875 texels.
+
+Only the Alfa changes among 759 players. Three rounded strips
+replace solid swatches on each wheel. The lettering is in t23,
+so this opacity change cannot recover it. There are 48 triangles
+per wheel at levels 1 and 2, none at 3. In 704-square projections
+all 9,275 covered samples per wheel pass depth at stock level 1.
+At forced level 2, 9,221 pass on each wheel, with the same partial
+occlusion as in the source. One shared 348,288-byte DDS and a
+material per entry add 364,544 bytes to the car archive.
+
+Leave both AUD_TypeD_39 axles on swatches. Their masks are
+identical. U reaches 1.002635 at level 1 and 1.00178742 at 2 and 3,
+outside by 1.5 and 1 texels respectively after packing. No nonempty
+subset of the six draws crops safely. Wrap and clamp agree in the
+sampled projections at mips 0–3 but diverge at source mip 4.
+The sampler address mode is unresolved. Depth alone passes on all
+six draws. See `out/wheel-compact` for `inputs.log`, `shader.log`,
+`source.log`, `foot.log`, `mips.log`, `edge.log`, `verifyWhole.log`,
+`pairedWhole.log`, `auditWhole.log` and the matched wheel renders.

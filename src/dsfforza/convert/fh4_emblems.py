@@ -106,6 +106,7 @@ def _texture(ns, path, folders, formats=(BC4,)):
 class Embossed:
     rgb: tuple[int, ...]
     mask: bytes
+    crop: bool = True
 
 
 def _embossed(ns, fields):
@@ -125,7 +126,12 @@ def _embossed(ns, fields):
     if not path:
         return None
     source = PurePosixPath(path.replace("\\", "/").casefold())
-    if not any(
+    # The joined spelling also binds t16 on local sheets. The similar
+    # symbolsembossed_diff input has no verified opacity interpretation.
+    joined = source.full_match("game:/media/cars/*/textures/symbols/swatches/*_symbolsembossed_opac_*.swatchbin")
+    if joined and source.is_relative_to("game:/media/cars/_library"):
+        return None
+    if not joined and not any(
         source.full_match(f"game:/media/cars/{folder}/symbols/swatches/*_symbols_embossed_opac_*.swatchbin")
         for folder in ("*/textures", "_library/textures/*")
     ):
@@ -133,7 +139,9 @@ def _embossed(ns, fields):
     data = _texture(ns, path, "game:/media/cars/")
     if data is None:
         return None
-    return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data)
+    # Keep the joined sheets whole. Four Alfa triangles would sample
+    # beyond the copied BC4 border at mip 3 (research/fh4-paint.md).
+    return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data, crop=not joined)
 
 
 def image(ns, material):
@@ -306,11 +314,27 @@ def _crop(data, routes):
     return header + data[dds.DDS_HEADER_SIZE : BLOCK_START] + dst.tobytes()
 
 
-def _embossed_draws(data, draws):
+def _whole_sheet_fits(uv, w, h):
+    # dds_file halves each dimension up to DEFAULT_MIPS, stopping
+    # before a level smaller than a 4x4 block. Check the widest
+    # bilinear footprint before and after DSF's binary16 UV packing.
+    for _ in range(1, dds.DEFAULT_MIPS):
+        if min(w, h) // 2 < 4:
+            break
+        w, h = w // 2, h // 2
+    if not uv.size or (np.minimum(uv, 1 - uv) * (w, h) < 0.5).any():
+        return False
+    packed = uv.astype(np.float16).astype(np.float32)
+    return (np.minimum(packed, 1 - packed) * (w, h) >= 0.5).all()
+
+
+def _embossed_draws(binding, draws):
     """Keep draws independent of the unresolved t16 address mode (#919)."""
     from dsfforza.convert import decals
 
-    h, w = struct.unpack_from("<II", data, 12)
+    h, w = struct.unpack_from("<II", binding.mask, 12)
+    if not binding.crop:
+        return {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _whole_sheet_fits(uv, w, h)}
     keep = {}
     edge = []
     for sid, (uv, lod) in draws.items():
@@ -344,7 +368,7 @@ def _groups(artwork, sections, lods):
             groups.setdefault(sub.image, {})[id(sub)] = (uv, sub.lod)
     for binding, draws in list(groups.items()):
         if isinstance(binding, Embossed):
-            groups[binding] = _embossed_draws(binding.mask, draws)
+            groups[binding] = _embossed_draws(binding, draws)
     return {binding: draws for binding, draws in groups.items() if draws}
 
 
@@ -368,7 +392,8 @@ def plan(artwork, sections, lods):
             artwork.routes[sid] = route
             routes.append(route)
         if isinstance(binding, (Badge, Embossed)):
-            artwork.textures[name] = _pack(binding.rgb, _crop(binding.mask, routes))
+            mask = binding.mask if isinstance(binding, Embossed) and not binding.crop else _crop(binding.mask, routes)
+            artwork.textures[name] = _pack(binding.rgb, mask)
             if isinstance(binding, Badge):
                 # Alpha carries the colour weight.
                 finish = replace(finish, tint=(*binding.tint, 0.0))
