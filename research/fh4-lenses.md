@@ -297,6 +297,80 @@ excludes lamp glass from occluders (`forza2dsf/vertices.py`). Positions,
 normals, UVs and texture samples agree there. See `verified/isolate.log`
 and `verified/chrome.log`.
 
+## Periodic borders for variable transmission (#926, confirmed-static)
+
+The same shader and black scalar emission proof apply at a tile edge.
+Checking just the indices used by each draw recovered no additional
+inset binding among the 392 draws above (`out/wrap13/inventory.log`).
+S1 wraps across both edges, including diagonally at a corner. Repeat
+the baked filter three times on each axis and map the continuous UV
+to (uv + 1) / 3. With the reader's V flip undone by `atlas_uv`, the
+coordinate in each axis is N + N times the original coordinate. This
+translation commutes with triangle interpolation. The two neighbours
+of each sample are the original texels modulo N, including for
+negative UVs. Taking the fractional part at vertices would interpolate
+across the wrong part of the texture.
+
+Require 3N <= 256 and both transformed endpoints in [1, 3N - 1]
+in the repeated image's texel coordinates. At unit scale the one
+texel margin includes the bilinear half texel and at most another
+half for binary16 UV rounding (spacing 2^-11 below one on a
+2048-square atlas). A missing first UV transform gives no bound.
+The same source proof covers all views and LODs sharing the binding.
+This reproduces the base mip footprint of the baked filter. The
+minimum, sRGB encoding, atlas resampling, compression and mips still
+limit agreement with the original shader.
+
+Only use the three reserved cells if the strip is otherwise empty.
+In a mixed trial, allocating from the opposite end still changed
+the final packing of previous masks on the Mk II, Supra and Gremlin.
+Two Mk II samples moved by up to 11 byte levels. Collision bytes also
+changed on the Mk II and Supra (`out/wrap13/mixed.log` and `boxes.log`).
+This excludes 117 draws on six cars. Both Baja variants need four
+bindings each (32 draws), and a Skyline GTS-R binding reaches 113.807
+texels past a 64-texel tile (eight draws). Another binding on the
+Skyline fits. See `out/wrap13/totals.log`.
+
+Replaying 161,649 draws on 759 stock scenes adds 235 draws on 17
+cars, 28 bindings of size 32 or 64 square. All 10,006 triangles keep
+their positions and indices. The previous 312 masked draws on 29
+cars keep their cells, filter bytes and UVs. Independent bilinear
+sampling at triangle vertices, edge midpoints and centroids gave
+70,042 samples, 8,599 crossing the inset, with maximum absolute
+error below 7e-12 byte levels against modular addressing. See
+`out/wrap13/rebased/final.log` and `final.json`.
+
+For the packed check, apply `dsf_materials.Region.map` to the source
+texel positions using each logged rectangle, scale and four-texel
+padding, then round normalized UV0 to binary16 as in
+`forza2dsf/vertices.py`. All 8,970 filter triangles across 60 nonempty
+levels matched. Maximum rounding was 0.49953 atlas texels. The closest
+source edge was 27.24 texels away. The Power Wagon and Woody kept
+their 0.996x scales and the other 15 cars used 1.000x. Each filter
+has a matching reflection pass. All 27 pairs including ten controls
+kept identical UPVH bytes, lamp tables and emitter assignments.
+See `out/wrap13/verified/quant.json` and `compare.json`.
+
+Comparing the opaque and filter passes together preserves positions,
+panel assignments, packed crush positions and intact normals. Changed
+material seams can affect the damaged normal rotation, calculated
+per subsection by `damage/plan.py` from area-weighted normals.
+The S5.zw differences on the GW400R and 928 GTS are confined to new
+glass (39 and 22 triangles respectively). On the RJ Pro2, nine
+opaque triangles away from the lights differ by one byte level at
+11 corners. See `verified/delta.log`, `faces2.log` and `rj.log`.
+
+The Twerkstallion's 64-square `square_gradiation_001_mask` extends
+0.197 and 0.141 texels outside the tile. Its 0.406522 minimum gives
+(171, 85, 16) to (255, 130, 30) in sRGB. The 1,002 triangles now
+transfer without the boot displacement observed with repeat cuts.
+In the axial rear view, 2,752 of 2,769 changed pixels reveal unbound
+trim and 17 reveal chrome. The outer backing is `lights_smooth_CH1_off`.
+The packed rear still has no turn emitter. Both Falcon XA variants
+gain 1,890 responding pixels and the CTS-V gains 378 in the 512 by
+244 exterior comparison with all lamps toggled. The Twerkstallion
+stays at zero (`verified/under.log` and `response.log`).
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
