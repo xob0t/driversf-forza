@@ -350,10 +350,37 @@ are geometric tests before runtime verification. The Hoonigan Nova
 has an identity parent and a 133.8834-degree first-key offset. Its
 initial reading and off-axis motion remain open in #1007.
 
-The standalone helper survey on 4f23382c reused clip data and the
-previously verified stock bindings. Across 759 ZIPs it read 399 skeletons,
-matched all 592 predicted packed quaternions and produced no warnings.
-The helper took 17.0 s wall and 16.25 s CPU on one Idle slot, including
-skeleton ZIP reads. Median and p90 per affected car were 41.0 and 58.6 ms.
-Local `out/sign` contains `helper.jsonl`, `travel.jsonl`, `source.jsonl`,
-`packed.jsonl`, `radius.json`, `face.jpg` and `findings.md`.
+### Integrated stock and package checks
+
+Across 759 ZIPs, run `dial_inputs` with clip capture, bind the stock
+DriverEye Dash and Gauges parts, then call `corrected_inputs` and `gauges`.
+The correction read 399 skeletons and no additional clips, matched all
+592 predicted float32 quaternions and emitted no warnings. The correction
+alone took 17.90 s wall and 17.52 s CPU on one Idle slot including ZIP
+reads, median 43.7 ms and p90 56.3 ms per bound car. Overriding each
+affected scale individually preserved that hand. Overriding both on
+MAZ_RX7_97 skipped the skeleton. The shared motion reader gave identical
+durations, bases and 10,625 tick matrices on 89 headlamp clips and the
+same four unsupported results.
+
+Build with `uv run dsff fh4 fleet $cars --db $db --jobs 2 --out $out`
+on 210b50cf and the candidate. Append one `--car` per distinct car in
+table order, then PAG_Huayra_12 and CHE_HooniganNova_72. Merge each set
+in order with IDs 1 to 7. Both packages and merged fleets differ in
+vehicle payload only at the seven predicted seat quaternions
+(`UPVH.seats + 48 * seat + 16`, 16 bytes each). Both controls, package
+images and generated Lua are byte-identical. At 33 VO3D inputs per hand,
+compare the packed grid vertices turned by `previews.gauge_pose` with
+the corresponding source vertices driven by the scene and clip. Peak
+errors on the seven fall from 58.38–97.48 mm to 0.19–1.00 mm and
+reproduce the hidden counts above. The [matched crops](https://github.com/xob0t/driversf-forza/issues/924#issuecomment-7991559178)
+use 80 mph and 5,000 rpm. The 037 and RS 6 still lack printed scales
+in both crops (#986).
+
+`render_compare diff` found five changed digests, two unchanged and no
+static region differences for Lancia, Audi or Porsche. Jaguar and
+Plymouth lack reference cache folders. Direct packed renders on those
+two matched in RGB and alpha in all 11 static view and lighting
+combinations per car. Local `out/sign` contains `travel.jsonl`,
+`integrated.jsonl`, `actual.jsonl`, `vm-reference.json`, `before`,
+`after`, `rc/diff.json` and `static.log`. Runtime verification is open.
