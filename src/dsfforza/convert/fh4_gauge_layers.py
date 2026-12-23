@@ -1,4 +1,4 @@
-"""Offline probe of the first literal layers of a gauge Canvas, never a complete dial.
+"""First literal layers of an FH4 gauge Canvas, never a complete dial.
 
 See research/fh4-digital-gauges.md. Walk the XML in document order, without
 running XAML. The caller supplies a crop in the original page and resolves
@@ -23,6 +23,8 @@ class Prefix:
     layers: list[str]
     # Actual Image draws, independent of display labels. Unnamed images count too.
     images: list[str | None] = field(default_factory=list)
+    backing: tuple[int, ...] | None = None
+    stop: Element | None = None
     stopped_at: str | None = None
     reason: str | None = None
 
@@ -85,6 +87,8 @@ def _draw(
         source = image[y0 - int(y) : y1 - int(y), x0 - int(x) : x1 - int(x)]
     if result.rgb is None:
         raise ValueError("missing opaque base")
+    if not rect and np.all(result.rgb == result.rgb[0, 0]):
+        result.backing = tuple(map(int, result.rgb[0, 0]))
     _over(result.rgb[y0 - top : y1 - top, x0 - left : x1 - left], source, opacity)
     return True
 
@@ -107,44 +111,29 @@ def native_crop(page: Element, crop: tuple[int, int, int, int], resolve: Callabl
     def visit(node, box):
         name = node.get(_NAME, node.tag.split("}")[-1])
         try:
-            if name in targets:
-                raise ValueError("storyboard target")
-            if node.tag != _UI + "Canvas":
-                if _draw(node, box, result, resolve):
-                    result.layers.append(name)
-                    if node.tag == _UI + "Image":
-                        result.images.append(node.get(_NAME))
-                return
-            if node.attrib.keys() - _BOX - ({"Background"} if node is root else set()):
-                raise ValueError("unsupported canvas")
-            x, y = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
-            if not x.is_integer() or not y.is_integer():
-                raise ValueError("expected finite integer canvas offset")
-            x, y = int(x), int(y)
-            # No implicit parent clip. Reject explicit property elements
-            # even when they follow the content they affect.
-            groups = node.findall(_UI + "VisualStateManager.VisualStateGroups")
-            if any(
-                e.tag not in {_UI + "VisualState", _UI + "VisualStateGroup"} or e.attrib.keys() - {_NAME}
-                for group in groups
-                for e in group.iter()
-                if e is not group
-            ):
-                raise ValueError("active visual states")
-            children = [c for c in node if c not in groups]
-            if any("." in c.tag.split("}")[-1] for c in children):
-                raise ValueError("canvas property")
-            if node is root:
-                if x or y:
-                    raise ValueError("offset root")
-                if node.get("Background", "Transparent") != "Transparent":
-                    colour = _colour(node.attrib["Background"])
-                    result.rgb = np.full((bottom - top, right - left, 3), colour, np.uint8)
-                    result.layers.append(name)
+            draw(node, box, name)
         except (KeyError, ValueError, OverflowError) as exc:
+            result.stop = node
             result.stopped_at = name
             result.reason = str(exc)
+
+    def draw(node, box, name):
+        if name in targets:
+            raise ValueError("storyboard target")
+        if node.tag != _UI + "Canvas":
+            if _draw(node, box, result, resolve):
+                result.layers.append(name)
+                if node.tag == _UI + "Image":
+                    result.images.append(node.get(_NAME))
             return
+        x, y, children = _canvas(node, root)
+        if node is root:
+            if x or y:
+                raise ValueError("offset root")
+            if node.get("Background", "Transparent") != "Transparent":
+                colour = _colour(node.attrib["Background"])
+                result.rgb = np.full((bottom - top, right - left, 3), colour, np.uint8)
+                result.layers.append(name)
         a, b, c, d = box
         for child in children:
             visit(child, (a - x, b - y, c - x, d - y))
@@ -153,3 +142,26 @@ def native_crop(page: Element, crop: tuple[int, int, int, int], resolve: Callabl
 
     visit(root, crop)
     return result
+
+
+def _canvas(node, root):
+    if node.attrib.keys() - _BOX - ({"Background"} if node is root else set()):
+        raise ValueError("unsupported canvas")
+    x, y = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+    if not x.is_integer() or not y.is_integer():
+        raise ValueError("expected finite integer canvas offset")
+    x, y = int(x), int(y)
+    # No implicit parent clip. Reject explicit property elements
+    # even when they follow the content they affect.
+    groups = node.findall(_UI + "VisualStateManager.VisualStateGroups")
+    if any(
+        e.tag not in {_UI + "VisualState", _UI + "VisualStateGroup"} or e.attrib.keys() - {_NAME}
+        for group in groups
+        for e in group.iter()
+        if e is not group
+    ):
+        raise ValueError("active visual states")
+    children = [c for c in node if c not in groups]
+    if any("." in c.tag.split("}")[-1] for c in children):
+        raise ValueError("canvas property")
+    return x, y, children

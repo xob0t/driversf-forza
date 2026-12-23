@@ -4,7 +4,8 @@ import unittest
 from xml.etree import ElementTree
 
 import numpy as np
-from tools.re.fh4_gauge_layers import native_crop
+
+from dsfforza.convert.fh4_gauge_layers import native_crop
 
 _IMAGE = '<Image x:Name="Art" Source="art" Stretch="Fill" Width="2" Height="1" />'
 _PIXELS = np.array([[[128, 32, 0, 128], [12, 20, 60, 255]]], np.uint8)
