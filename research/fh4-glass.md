@@ -1095,3 +1095,51 @@ all 97 triangles on the correct door at 5/5/5. All three Peel
 chunks are identical across the change, and all three Audi right
 pane link sets agree. The two orders test cache reuse deliberately,
 independently of whether the default car needs a size retry.
+
+### Following an ordinary door draw through assignment (#937, #1012, confirmed static)
+
+The pane check above answers which door carries the window. The
+[contact check](https://github.com/xob0t/driversf-forza/issues/937#issuecomment-7990476602)
+found 2,162 new separations on 177 sides of 95 cars after #1005.
+The skin sharing the window's bone can still span several DSF records.
+At `read_parts`, the bare section name `body` loses which door supplied
+the paint or trim. A material can occur on both sides and on several
+meshes within one attachment.
+
+For an ordinary side passing `door_panes`, use its common bone name
+and exact modelbin bind matrix. Within Doors, Windows and InteriorWindows
+record each selected unskinned mesh directly on that binding. This
+includes rigid companions such as handles. A child bone has its own
+binding. Keep separately routed inserts and unproved sides out.
+Within a stock scene the attachment ordinal in `stock(scene)` and
+the mesh ordinal in the modelbin identify a draw before pass and
+view filtering. The model path, part, shader and binding make the
+reference inspectable. One draw keeps the same reference in both
+views and through cutout, trim and exposed-surface splits. A culled
+face contributes nothing. The reference identifies the source draw,
+without a mapping back to individual pre-cut triangle numbers.
+
+After mirror planning, for each source LOD call
+`fh4_glass.door_assignments(dmg, lod)` on the full damage plan.
+It counts surviving triangles by `(DoorDraw, raw_pair)`, summing
+descendants of the same draw. Compare raw pairs for part membership
+and damage. For motion use `dmg.bound(pair)[0]` and the final UPVH
+parent chain. The check leaves the independent swing decision, body
+component votes, pane override and driver links intact.
+
+The offline replay in `out/door-origin/` covered all 134 cars of
+the 258-side comparison. Named door paint, other named door trim,
+window trim and pane counts on and off the target agree with the
+retained assignment inventory across all 1,290 side/level cells.
+For example, the I-PACE LF at L4 has 11/11 pane triangles and
+44/44 paint triangles on the door, but only 23/39 named door trim
+triangles there.
+
+The old companion check followed subsection object identity and lost
+cutout replacements. Tracing those replacements accounts for all 52
+count differences at L1 on 46 sides of 26 cars. The surviving 14,500
+card, 8,480 handle and 1,936 jamb triangles include 12,493 off target.
+Those 24,916 triangles were already drawn. Only the attribution changed.
+The original edge study's 27 ambiguous matches remain excluded. Source
+identity alone cannot resolve a contact with multiple opposing faces or
+establish a safe reassignment.
