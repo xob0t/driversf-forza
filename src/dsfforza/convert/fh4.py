@@ -942,36 +942,57 @@ def tiled_uv(xyz, normals, indices, uv):
     return np.asarray(points), directions, np.asarray(faces), np.asarray(coords)
 
 
-def heater_lines(xyz, normals, indices, v, mask):
-    """Clip a tiled binary row mask into geometry, preserving the source triangle winding."""
+def heater_bands(mask):
+    """Group identical rows into V bands, each with its opaque U intervals."""
+    if mask.ndim != 2 or not np.isin(mask, (0, 255)).all():
+        raise ValueError("Unsupported heater opacity mask")
+    changes = np.flatnonzero(np.any(mask[1:] != mask[:-1], axis=1)) + 1
+    for start, end in zip(np.r_[0, changes], np.r_[changes, len(mask)], strict=True):
+        row = mask[start] == 255
+        if row.any():
+            runs = None
+            if not row.all():
+                edges = np.flatnonzero(np.diff(np.r_[False, row, False]))
+                runs = [(a, b, None) for a, b in edges.reshape(-1, 2) / len(row)]
+            yield start / len(mask), end / len(mask), runs
+
+
+def heater_strips(poly, axis, bands):
+    """Intersect with each repeated half-open interval, including constant UVs."""
     from dsfforza.convert.forza2dsf.calipers import _split_poly
 
-    if mask.ndim != 2 or not np.all(mask == mask[:, :1]) or not np.isin(mask, (0, 255)).all():
-        raise ValueError("Unsupported heater opacity mask")
-    edges = np.flatnonzero(np.diff(np.r_[False, mask[:, 0] == 255, False]))
-    bands = edges.reshape(-1, 2) / len(mask)
+    values = [uv[axis] for _, uv in poly]
+    low, high = min(values), max(values)
+    for offset in range(math.floor(low), math.floor(high) + 1):
+        for start, end, runs in bands:
+            start, end = start + offset, end + offset
+            if (high <= start and low < start) or low >= end:
+                continue
+            piece = _split_poly(poly, axis, start)[-1] if low < start else poly
+            if high > end:
+                piece = _split_poly(piece, axis, end)[0]
+            if runs is None:
+                yield piece
+            else:
+                yield from heater_strips(piece, 0, runs)
+
+
+def heater_lines(xyz, normals, indices, uv, mask):
+    """Clip a tiled binary mask into geometry, preserving the source triangle winding."""
+    bands = list(heater_bands(mask))
     points = []
     directions = []
     faces = []
     basis = np.eye(3)
     for tri in indices.reshape(-1, 3):
-        values = v[tri]
-        low, high = values.min(), values.max()
-        for offset in range(math.floor(low), math.floor(high) + 1):
-            for start, end in bands + offset:
-                if (high <= start and low < start) or low >= end:
-                    continue
-                poly = [(b, np.array([0.0, y])) for b, y in zip(basis, values, strict=True)]
-                if low < start:
-                    poly = _split_poly(poly, 1, start)[-1]
-                if high > end:
-                    poly = _split_poly(poly, 1, end)[0]
-                weights = np.array([b for b, _ in poly])
-                base = len(points)
-                points.extend(weights @ xyz[tri])
-                directions.extend(weights @ normals[tri])
-                for j in range(1, len(poly) - 1):
-                    faces.extend((base, base + j, base + j + 1))
+        triangle = list(zip(basis, uv[tri], strict=True))
+        for poly in heater_strips(triangle, 1, bands):
+            weights = np.array([b for b, _ in poly])
+            base = len(points)
+            points.extend(weights @ xyz[tri])
+            directions.extend(weights @ normals[tri])
+            for j in range(1, len(poly) - 1):
+                faces.extend((base, base + j, base + j + 1))
     if not faces:
         return xyz[:0], normals[:0], indices[:0]
     directions = np.asarray(directions)
@@ -1331,23 +1352,42 @@ def section_for_mesh(kind, part, model, mesh, pivots, *, articulated):
     return section_name(kind, part)
 
 
+def heater_geometry(xyz, normals, indices, uv, mask, tiling):
+    """Clip binary wires, or return UVs for the two-dimensional atlas."""
+    # Undo the reader's V flip before the shader's UV0 * CB0[2].xy.
+    # Unit-scale artwork can keep its existing atlas coordinates exactly.
+    scaled = tuple(tiling) != (1, 1)
+    binary = mask.ndim == 2 and np.isin(mask, (0, 255)).all()
+    clip = binary and (scaled or np.all(mask == mask[:, :1]))
+    if scaled or clip:
+        uv = np.array(uv, dtype=float)
+        uv[:, 1] = 1 - uv[:, 1]
+        uv *= tiling
+        if clip:
+            # Clip in source space. Atlas edges clamp and the cabin badge
+            # material fills transparent gaps (research/fh4-glass.md).
+            return (*heater_lines(xyz, normals, indices, uv, mask), None)
+        uv[:, 1] = 1 - uv[:, 1]
+    return tiled_uv(xyz, normals, indices, np.asarray(uv, dtype=float))
+
+
 def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
     xyz, nrm, start, indices = decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
-    if heater_mask(part, mat):
-        stripe_mask = np.asarray(sheets.texture(opacity.path))
-        if stripe_mask.ndim == 2 and np.all(stripe_mask == stripe_mask[:, :1]) and np.isin(stripe_mask, (0, 255)).all():
-            # Undo the reader's V flip before the shader's UV0 * CB0[2].xy.
-            # Each row is constant along U, even when the U scale is zero.
-            v = 1 - np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)[:, 1]
-            v *= mat.params.parameters[HEATER_TILING].value[1]
-            xyz, nrm, indices = heater_lines(xyz, nrm, indices, v, stripe_mask)
-        else:
-            heater = True
     samples = None
     mask = lamp_lens and masked_lens(mat)
-    if mask or heater or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
+    if heater_mask(part, mat):
+        xyz, nrm, indices, samples = heater_geometry(
+            xyz,
+            nrm,
+            indices,
+            model.uvs[0][start : start + len(xyz)],
+            np.asarray(sheets.texture(opacity.path)),
+            mat.params.parameters[HEATER_TILING].value,
+        )
+        heater = samples is not None
+    elif mask or (mat.name.lower().split("|")[0] == "rivet_003" and opacity):
         source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
         if mask:
             source = source * mat.params.parameters[LENS_TILING].value
