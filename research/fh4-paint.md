@@ -276,7 +276,7 @@ Disassemble `carpaint_standardCarLightScenario.pc.{vso,pso}` from
   test in both depth and colour passes. DSF still supplies hard edges
   and lighting. This recovers the paint input before FH4 shading.
 
-Restrict the path to `wheel_badge` and `detail` with manufacturer
+The first group uses `wheel_badge` and `detail` with manufacturer
 swatches and DXGI 99 (BC7 sRGB, from TXCH encoding and colour profile).
 Transcode to sRGB BC3 at source size. The manufacturer path requires
 the opacity ramp. Aftermarket badges have a separate check below.
@@ -316,8 +316,8 @@ BC7 sRGB in `_library/textures/amw_badges/swatches` on `detail2` or
 ordinary base, group off and type 2 float 1 at [9].x (1948413061).
 Require these inputs and an explicit opacity switch. The other ten
 cars use linear BC7 (F9, two Nismos, three Porsches), parts brands
-(Nova), local symbols (Woody) or liveries (Agera and Pro2). Leave
-those on their existing swatches.
+(Nova), local symbols (Woody) or liveries (Agera and Pro2). The
+linear manufacturer swatches are covered below.
 
 In `out/wheel-amw`, see `summary.json`, `opacity.log`, `confirmed.jpg`,
 `corners.log`, `paired.log` and `other.log`. The Fiesta front has
@@ -329,3 +329,45 @@ no Cosmis triangles. BC3 changes 14 of 131,072 mip-zero half-alpha
 decisions on that swatch and none on the Ford badges. Packed UVs on
 both sides match source UV0 rounded to binary16. All seven paired
 controls and the speed-blur draws on all eleven cars match the baseline.
+
+## Linear BC7 manufacturer cutouts (#919, confirmed-static)
+
+In the 759-player survey, replay the 22 stock players with non-default
+t17 bindings. Read TXCB metadata directly beside the pinned reader's
+DDS. Of 34 bindings, 17 are DXGI 99, ten are 98 and seven are inactive
+BC4. All ten linear bindings have TXCH transcoding 0 at +40, profile
+0 at +48 and encoding 9 at +64. The 17 sRGB bindings differ at +48
+(profile 1). The reader copies each compressed TXCB payload unchanged
+after the 148-byte DX10 header. See `out/wheel-linear/source.json`.
+
+In `carpaint_standard` the VS writes transformed UV0 at line 370.
+The PS samples t17 at line 142 and copies the sample into r7 at
+line 161. With [9].x = 1 the multiply at line 167 leaves RGB unchanged.
+BC7_UNORM returns linear RGB. BC7_UNORM_SRGB already has sRGB storage.
+DSF reads DDS caps bit 15 at 0xbc017e and sets D3DSAMP_SRGBTEXTURE
+at 0xbc3b3c. For DXGI 98 encode the linear RGB bytes to sRGB once
+before packing BC3. Keep DXGI 99 RGB and both formats' alpha unchanged
+at the encoder input. The same [16].x ramp and DSF clip apply.
+
+Two of the six linear cars use the existing manufacturer cutout path.
+`nis_gtrlm_95` and `NIS_GTRLM_HE_95` bind the same `mfr_model`
+`nismo_007_diff` on `detail`. Each shares a rim between axles with two
+logo triangles at each of levels 1–3. The F9's `detail2` binds a
+local symbol sheet, unlike the Fiesta's sRGB aftermarket badges.
+Three Porsche variants bind a shared symbol sheet on `wheel_badge2`.
+Their UV islands select lettering around the centre lock. Keep these
+separate from the manufacturer rule (`source.jpg`, `axles.log`).
+
+On 15,247 covered Nismo texels, decoding the resulting BC3 back to
+linear RGB gives mean absolute channel error 0.01872 against t17.
+Skipping the transfer gives 0.08758. The two encodes have identical
+alpha and BC3 moves three of 32,768 mip-zero texels across the clip.
+See `transfer.log` and `confirmed.jpg`. Each car adds one 43,648-byte DDS.
+
+In the paired renders (`front.jpg`, `rear.jpg`), both axles show the
+logo in exterior and neither shows it in full. Check the original
+morphed rim along its outward axis at 10,100 barycentric samples over
+the two triangles per level. At levels 1 and 2 the detail is in front
+at every sample. At level 3 the rim covers every sample by 0.165 to
+0.482 mm on both cars (`sourceDepth.log`). The packed full draw is
+occluded before and after (`depth.log`). No geometry offset applied.
