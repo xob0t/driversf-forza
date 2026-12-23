@@ -446,17 +446,16 @@ Replaying R16G16_UNORM and the first transform matched all 34
 axle/level draws on the seven matching players including both uses
 of shared rims. At mip zero, sample positions must lie between the
 first and last texel centres so bilinear filtering stays on the sheet.
-When cropping, the decal packer's
-one-texel expansion, block alignment and BC4 border must also fit
-on the source sheet. Reject each ambiguous draw before packing the
-others. The smallest accepted margin was 6.07 texels on the 2016
+The original #988 crops also required a one-texel expansion and a
+BC4 border. See the mip comparison below for the revised bounds.
+The smallest accepted margin was 6.07 texels on the 2016
 Porsche sheets (512 × 256, maximum V 0.976284, `reviewMargins.log`).
 The DeBerti Wrangler rear reaches
 V 1.00896 at levels 1 and 2. Radical front level 2 reaches U 2.37152
 and V −0.39788. Wrap and clamp disagree on 543 samples in its
 448-square source projection. Leave these draws on the swatch path.
 
-| Stock player | Triangles per affected wheel at levels 1/2/3 | sRGB before BC3 | DDS bytes |
+| Stock player | Triangles per affected wheel at levels 1/2/3 | sRGB before BC3 | DDS bytes in #988 |
 | --- | --- | --- | --- |
 | 911 GT3 RS 2016 and retail, both axles | 2/2/2 | 220 grey | 43,648 |
 | 911 GT3 RS 2012, both axles | 2/2/2 | 220 grey | 43,648 |
@@ -485,26 +484,25 @@ and level combinations after undoing the V flip. No scene UV flags
 were set. This evidence does not cover `symbolsembossed_diff` or
 shared library sheets with the joined spelling.
 
-Keep the joined masks whole. On ALF_155_92 the two levels alone
-or together would pack three regions into 256 × 512. The BC4
+On ALF_155_92 the original cropper would pack the two levels alone
+or together as three regions in 256 × 512. The BC4
 border fits at mip zero, but four of 48 triangles at **each** level
 (4, 5, 18, 19) would read across the copied region at mip 3.
 The box filters feeding the bilinear taps include nonzero source
-texels beyond that border. The spelling scopes the new bindings.
-The older crops stay as shipped in #988 pending sample comparisons
-on #919. Either spelling can emit a whole sheet when packing cannot
+texels beyond that border. Both spellings now follow the same
+layout rule below. Either can emit a whole sheet when packing cannot
 reduce its size. Before layout require half a texel of clearance on
 each source axis at the smallest emitted mip, both before and after
 binary16 packing. That also covers every finer mip and prevents an
 unsafe draw from forcing a companion to use the whole sheet.
-Replaying all seven nonempty combinations of levels 1–3 on the
+In #992, replaying all seven nonempty combinations of levels 1–3 on the
 seven older players kept the same routes, UVs, IDs and packed
 textures as #988 in all 49 cases (`out/wheel-compact/reviewPlanner.log`).
 
 The Alfa keeps all 16,384 source blocks in BC3 alpha at mip zero,
 with packed UV clearances of 21.5, 10.75, 5.375 and 2.6875 texels.
 
-Only the Alfa changes among 759 players. Three rounded strips
+Only the Alfa changed in #992 among 759 players. Three rounded strips
 replace solid swatches on each wheel. The lettering is in t23,
 so this opacity change cannot recover it. There are 48 triangles
 per wheel at levels 1 and 2, none at 3. In 704-square projections
@@ -522,3 +520,60 @@ The sampler address mode is unresolved. Depth alone passes on all
 six draws. See `out/wheel-compact` for `inputs.log`, `shader.log`,
 `source.log`, `foot.log`, `mips.log`, `edge.log`, `verifyWhole.log`,
 `pairedWhole.log`, `auditWhole.log` and the matched wheel renders.
+
+## Preserving embossed wheel cutouts through the mip chain (#919, confirmed-static)
+
+The reference is the same DSF wheel material and BC3 encoder on
+the complete opacity sheet. Compare the decoded emitted alpha at
+the whole sheet's binary16 UVs against the cropped DDS at its own
+binary16 UVs. Project each stock draw face-on into a 512-square
+view spanning 500 pixels on its longest axis. Count fragments before
+depth, once per source draw (a shared rim counts once), at levels
+1 and 3. Apply the wheel material's 0.5 cutout to bilinear samples
+at each mip. These are fixed-mip diagnostics. The offline physical
+renderer samples nearest at mip zero, and runtime LOD was not measured.
+
+| Stock player | Samples per mip | Old clip differences at mips 0 / 1 / 2 / 3 | Mip 3 footprints crossing a copied border | Clip differences among those | New DDS |
+| --- | ---: | --- | ---: | ---: | --- |
+| 911 GT3 RS 2016 and retail, each | 324,900 | 738 / 738 / 1,846 / 4,242 | 0 | 0 | 256 × 128 |
+| 911 GT3 RS 2012 | 452,000 | 824 / 2,452 / 2,472 / 60,296 | 9,040 | 0 | 256 × 128 |
+| Nomad | 40,133 | 129 / 262 / 528 / 8,611 | 43 | 0 | 512 × 64 |
+| Dino Coupé | 11,275 | 16 / 19 / 39 / 458 | 16 | 0 | 512 × 512 |
+| Radical RXC | 17,166 | 78 / 167 / 392 / 3,100 | 312 | 50 | 256 × 64 |
+| Alfa 155 | 9,024 | 0 / 0 / 0 / 0 | 0 | 0 | 512 × 512 |
+
+Border crossings count the box-filter support of the bilinear taps.
+They alone do not predict changed coverage. On the 2016 Porsches the
+old translation was (24, 8) modulo 32 source texels. Even holding the
+packed sample positions fixed, the alpha palettes changed 1,688 cuts
+at mip 2 per car. At mip zero all discrepancies disappeared when
+rounding the UVs before translation. Rounding afterwards had moved
+some vertices by up to 0.125 source texel across the six cars.
+
+Use a single rectangle in the original sheet. Let s be the number
+of source texels along one edge of the last mip's texel. With
+`dds.dds_file` this is 8 for four mips, reduced if either dimension
+would fall below 4. Expand the packed UV extrema by s/2 for the
+bilinear taps and round outwards to blocks of 4s. Each such block
+feeds a complete BC3 block at the last mip, so every 2 × 2 box
+filter and every 4 × 4 alpha palette keeps its source neighbours.
+Grow each axis to the next power of two, sliding the aligned origin
+back if the rectangle would overrun the sheet. Subtract that origin
+from the already rounded texel positions and divide by the new
+dimensions. Subtraction reduces the magnitude on the same grid and
+power-of-two scaling preserves the binary16 positions.
+
+All sampled cutouts now match, including midpoint blends between
+adjacent mips and the alternate levels 2 and 3. All 108 accepted
+draws over 63 level combinations on nine cars match the whole sheet's
+packed coordinates up to translation and have byte-identical BC3
+blocks throughout the rectangle at every mip. The stock Dino DDS
+grows by 174,080 bytes and the Radical by 10,880. No other cost in
+texture bytes. See `out/wheel-mips` for `samples.log`, `border.log`,
+`newSamples.log`, `packed.log`, `paired.log` and `mip3.jpg`.
+
+The sampler exclusions above are unchanged. CH1 PS lines 53, 68
+and 879 declare and use `T6[16]` and `S1[1]` in space 0. The
+physical registers are t16 and s1. The s0, s1, s3 and s5 slots
+match the shared layout in `fh4-glass.md` (two-dimensional rear
+heaters). The stripped CH1 declaration alone gives no address mode.

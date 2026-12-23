@@ -577,7 +577,7 @@ class WheelEmblems(unittest.TestCase):
         fh4_emblems.plan(plan, sections.values(), {1, 2, 3, 4, 5})
         self.assertEqual([r.lod for r in plan.routes.values()], [1])
 
-    def test_embossed_crop_keeps_packed_uvs_and_every_mips_compression_blocks(self):
+    def test_embossed_crop_keeps_packed_uvs_and_compression_blocks_at_every_mip(self):
         w, h = 512, 256
         header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
         blocks = np.random.default_rng(0).bytes(w * h // 2)
@@ -604,6 +604,15 @@ class WheelEmblems(unittest.TestCase):
             dst = np.frombuffer(cropped, "V16", (128 >> i) * (64 >> i) // 16, dds.dds_size(128, 64, i))
             region = src.reshape(-1, w >> (i + 2))[16 >> i : 32 >> i, 64 >> i : 96 >> i]
             np.testing.assert_array_equal(dst, region.ravel())
+
+    def test_short_sheet_crop_stays_inside_the_right_edge(self):
+        # A 16-high sheet ends at mip 2. The taps span three 16-wide
+        # blocks, so the power-of-two crop must start one block earlier.
+        uv = np.array([[[87, 2], [126, 2], [87, 14]]]) / (128, 16)
+        w, h, mapped, rects = fh4_emblems._embossed_layout(uv, 128, 16)
+        self.assertEqual((w, h), (64, 16))
+        np.testing.assert_array_equal(rects[0][0], (64, 0))
+        np.testing.assert_array_equal(mapped * (w, h) + (64, 0), uv * (128, 16))
 
     def test_embossed_crop_excludes_unsafe_draws_and_skips_empty_materials(self):
         w, h = 512, 256
