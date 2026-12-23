@@ -282,6 +282,109 @@ See `boundaries.log`, `nearest.log`, `extra-extranearest.log`,
 `swatches.log`, `damagecheck.log`, `stress.log` and
 `extra-stress966.log` in `out/trim966`.
 
+## Rear bumper lining (confirmed static, #966)
+
+The stock Integra clean exterior has a 31-triangle return from the
+rear wheel opening to the bumper skin. Four reversed boundary edges
+meet `frame` and 29 meet paint in the same `BumperR` attachment.
+The painted draw includes `bumperREmboss`. Both parts map to
+`bumperRa`. The M3 has two 22-triangle returns, each with five
+frame and 19 paint contacts. These pieces are absent from the
+Platform model.
+
+Take only unmerged `bumperR_a_LOD*` draws with the stock root,
+pass 0x11, unsuffixed `backfacingGeo`, zero paint flags and the
+simplediffuse CBMP colour above. Check each index component on
+its own. Require both frame and paint and exactly one reverse
+edge per boundary edge at the decoded positions. Count both
+directions across all selected meshes at the level, including
+omitted faces and other sections. Check the raw neighbour of each
+edge against its actual ported subsection in this attachment.
+This excludes free edges, multiple contacts, links through
+another lining and other trim. The original winding, split normals
+and existing atlas swatch survive. All qualifying colours are black.
+
+DSF assigns `bumperR*` to UPVH role 36 (see `damage.md`).
+Require one record with a body and hinge, its own transform slot,
+model index and detachable MODL part. Every contact must already
+belong to this drawn bumper before any slot collapse. Append after
+assignment and box measurement and use the bumper's normal vertex
+finish and merge paths. The chassis cannot take over the lining.
+
+Of 759 player cars, 435 have stock rear bumper backing draws and
+349 have candidate meshes (1,775 across source levels). Checking
+the four standard output levels leaves 41 pieces on 16 cars.
+No exact boundary edge also met a separate stock body attachment
+in the raw survey. All 41 survived damage assignment and packing.
+The table gives the selected host, final s9 pair, added part-0
+triangles by mask and change in aligned chunk size against
+`e1fe41df`. The full entry also adds the same faces to the
+bumper part. The VL has a second copy of the merged body.
+
+| Car | Host | Slot/model | 2 | 4 | 8 | 16 | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ACU_IntegraR_01 | 179 | 22/26 | 31 | 15 | 11 | 0 | 0 |
+| HOL_CommodoreVK_85 | 187 | 24/27 | 0 | 0 | 0 | 4 | 0 |
+| BMW_E46M3_05 | 227 | 21/23 | 44 | 18 | 10 | 0 | 4096 |
+| FER_F142_10 | 176 | 21/24 | 0 | 11 | 16 | 0 | 0 |
+| FOR_Supervan3_94 | 196 | 23/26 | 34 | 0 | 0 | 0 | 0 |
+| HOL_CommodoreVL_88 | 213 | 22/25 | 0 | 0 | 4 | 0 | 0 |
+| MAZ_MX5_13 | 203 | 26/30 | 46 | 0 | 0 | 0 | 0 |
+| MER_SL65AMG_09 | 134 | 21/24 | 84 | 6 | 4 | 0 | 4096 |
+| MER_SL65AMG_HE_09 | 134 | 21/24 | 84 | 6 | 4 | 0 | 0 |
+| NIS_GTRLM_HE_95 | 228 | 21/26 | 200 | 0 | 0 | 0 | 4096 |
+| NIS_R390_98 | 147 | 22/25 | 72 | 0 | 0 | 0 | 4096 |
+| TOY_GT86_13 | 179 | 22/26 | 42 | 0 | 0 | 0 | 0 |
+| jag_xes_15 | 206 | 24/31 | 2 | 0 | 0 | 0 | 0 |
+| nis_gtrlm_95 | 228 | 21/26 | 200 | 0 | 0 | 0 | 8192 |
+| por_928gts_93 | 176 | 23/26 | 12 | 0 | 0 | 0 | 0 |
+| rad_rxc_15 | 196 | 23/26 | 28 | 4 | 0 | 0 | 0 |
+
+In matched 800 × 450 side views the Integra has 686 nearer clean
+samples, all hitting bumper lining first in the stock body projection
+on the DSF grid. It gains five background pixels each at masks 4
+and 8. The M3 gains 186, 179 and 181 at masks 2, 4 and 8.
+At mask 2 the MX-5 gains 12, R390 three and GT86 55. The F142
+gains 44 at mask 8 and the VK 13 in the low view at mask 16.
+All these new samples hit bumper lining first. Some nearer samples
+over existing geometry still have omitted Platform lining in front,
+including 26 and 128 on the Integra at masks 4 and 8 and 502 on
+the F142 at mask 8.
+
+All 1,002 bumper edge matches stayed closed at rest, at the packed
+hinge limit (0.125664 rad at +0x20), at full s12 crush, at crush
+with the opposite rotation and with 0.5 m rearward separation.
+These are synthetic poses. The 114 coincident reverse edges on
+other parts after packing can separate. On the Supervan 31 lining
+triangles oppose Platform paint on the grid. Their largest corner
+offsets before rounding are 0.011 to 0.034 mm. Each SL65 has two
+clean triangles whose 0.045 mm edge collapses on the 1/4096 m grid.
+No new triangle duplicates an original one with the same winding.
+
+Original triangle records including AO, assignments, door tear
+measurements, shut lines, UPVH, PDL and cockpit bytes survived.
+Seven 640 × 280 views at each of 26 changed car/mask pairs kept
+visible lamp IDs and all six switch responses in 182 comparisons.
+Both Vipers and I-PACE have unchanged chunks.
+
+The 1999 Viper's 259-triangle clean group includes two pieces
+with no direct contact. Mask 4 also has repeated edges. On the
+Formula Drift #43 Viper, a broader trial accepted paint and
+`painted_metal_RGH` without frame. At mask 16, yaw 180° and
+pitch 7°, it hid 13 samples of left brake/running lamp 2. The
+bumper was 6.22 to 12.32 mm closer in the packed view. Both
+the raw and grid projections hit `bumperR_a_LOD5/backfacingGeo`
+first and `taillightL_a_LOD5/lights_smooth_CH1` at all 13 samples
+when the lining was omitted. This is source occlusion. The trial
+did not change lamp data. Paint-only and non-frame returns remain
+open along with mixed groups and the Bel Air's trim returns.
+
+See `out/bumper966` for `survey.jsonl`, `selected.jsonl`,
+`targets.log`, `occlusion.log`, `nearest-*.log` and the comparison
+sheets. Final pairs are in `verified/bound/{master,new}`.
+See `verified/summary.log`, `motion-*.log`, `tiny.log`,
+`closestall.log`, `lightfinal.log` and `backfill.log`.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
