@@ -119,8 +119,8 @@ RX-7 retains its separately measured endpoints when explicitly supplied.
 - Some 2017 and 2018 Camaros bind meshes labelled speed to boneTach and
   vice versa. The Hennessey 6x6 and F-150 Raptor also have mismatched
   bindings. A named clip alone cannot identify safe moving geometry.
-- A `linear_remap` is a table of piecewise curve samples. It cannot be
-  treated as a linear equation. The 1997 RX-7's LE32 speed remap at
+- A `linear_remap` needs the table and motion checks below. The 1997
+  RX-7's LE32 speed remap at
   0x27dc has six points, including (7021, 4004), and tach at 0x2a70 has
   eleven. On AUD_RS4_01 the speed graph has MaxValue 320 but its final
   pair is (40754, 65535). Direct use of MaxValue would ignore where the
@@ -145,3 +145,106 @@ for SUB_Impreza22b_98. The other four kept static dials. A separate
 MAZ_RX7_97 build in `out/fh4-next/manual` retained its printed endpoints
 of 180 km/h (111.8 mph) and 9000 rpm. The roster survey counts source
 eligibility. The builds check the DSF output on these samples.
+
+## Full-range identity tables (#924, confirmed static)
+
+Follow the same unit-relative selector and gauges parameter edges as for
+an equation. The third member in the `ContextUID_linear_remap` type is a
+reference to `linear_remapToken`. Its first field, `RemapPoints`, is a
+Granny array (type 3) of two type-16 scalar fields, x then y. The section
+6 member stride is 20 + 3P. In section 0 read a u32 count and a relocated
+P-byte pointer at the payload, then four bytes per pair, little-endian
+u16 x and u16 y. On HUM_H1AlphaOpenTop_06 the array field's schema is at
+0x1780, with x at 0x17c0 and y at 0x17e0. On AMC_Hornet_74 (LE64) the
+same offsets are 0x1e14, 0x1e6c and 0x1e98.
+
+### Axis and scale
+
+The prediction is that x spans the parameter range and y spans relative
+clip time, both divided by 65535. Check this on **non-identity** tables
+where the axes are distinguishable. For MAZ_RX7_97 speed the animation
+duration and step (two f32s at animation + 8) give N = round(duration /
+step) = 360. For each interior code q, test whether the closed interval
+[qN/65535, (q+1)N/65535] contains an integer. The four y codes contain
+steps 22, 62, 236 and 320. None of the x codes contain a step. Scaling
+x by MaxValue instead gives intervals containing 12, 24, 74.5 and
+99.4 mph. The tach gives N = 1800 and all nine y codes contain a step.
+The corresponding x intervals contain 500 rpm and every 1000 rpm from
+1000 to 8000.
+
+Repeat once per family and car on the 759 stock player archives,
+requiring a bound needle, two identical unit-relative full-range tables,
+strict increase on both axes and a valid parameter. Excluding identities
+leaves 149 speed and 105 tach tables. 752/755 speed and 522/522 tach y
+codes contain whole steps. The other three contain half steps on
+LOT_ElanSprint_72. Dividing by 65536 gives only 474/755 and 325/522.
+These checks leave the runtime interpolation between distinct marks open.
+
+The two H1 Alphas supply a separate identity check. Compare indexed
+positions and UVs on the four Dash needle draws (96 triangles per dial),
+pivots, GR2 orientation knots, controls and basis. Each matches between
+the two cars. The gauge textures differ. HUM_H1Alpha_06 uses equations
+with AValue 0.01 and 0.2. On the Open Top, both speed tables (0x33e0,
+0xa2c4) and both tach tables (0x3674, 0xa550) start at (0,0) and end at
+(65535,65535). The only interior pair is (6553,6553) for speed and
+(13107,13107) for tach. Both cars declare maxima of 100 mph and 5 krpm.
+Thus the identity predicts the same relative time, input / MaxValue,
+and the same DSF words, 221 and 271, from sweeps of 276.0943 and 270.9442
+degrees. The common report label “GSF linear equation” describes the
+reduced function. For a remap its coefficient is derived from MaxValue,
+so the reciprocal check alone supplies no independent evidence.
+
+### Check the motion before reducing a table
+
+Accept only two agreeing selectors with the same complete code sequence
+and maximum, a single Input and Output, and x = y strictly increasing
+from 0 to 65535. Mixing an equation and a remap disqualifies the dial.
+Keep the existing clip, bone, material and common pivot checks.
+
+Let S be MaxValue divided by the DSF unit (80 mph or 5 krpm). One
+integer sweep count changes the full-scale angle by S degrees. Take
+W = round(GR2 sweep / S) directly from the endpoints. At every
+t = q / 65535, q = 0 through 65535, sample the GR2 orientation at
+t times duration. Compare its normalized quaternion with the constant
+rotation through t W S degrees in the great-circle plane of the first
+and last controls. Preserve the signs to keep the long arc. Twice the
+arccosine of the dot product measures rotation error including axis drift.
+Require it to be below half a count at full scale (S/2 degrees) across
+this grid. At each nonzero authored mark also require it below half a
+count at that input (t S/2). These are conservative acceptance checks
+based on the packed integer precision. They neither adjust W nor prove
+continuous equality between grid samples.
+
+The Open Top's maximum errors are 0.156 and 0.071 degrees. SHE_1000_12
+speed misses by 28.27 degrees despite an identity table. NSH_MetropolitanHW_57
+tach has just the two corners yet misses by 9.06 degrees between them.
+TVR_TuscanS_01 speed passes the full-scale bound but needs a different
+word at code 3276. The 1997 RX-7 fails earlier on both tables. At its
+speed pair (7021,4004) the clip turns 15.421 degrees near 12 mph, where
+endpoint word 181 would overshoot by 11.727 degrees.
+
+### Stock verification
+
+Run `dial_inputs(z, None, None)` and `dial_bindings` over stock Dash and
+Gauges parts as above. The paired run on 6779d2eb starts one speed-only
+car above the earlier geometry survey. It checks all prior inputs and
+pivots for equality. Seven of 43 graph identities lack a usable clip.
+Of the remaining 36, 15 fail the motion checks. The 21 additions span
+45 meshes and 2015 triangles on 20 previously static cars. The source
+projections in `out/identity/needles.jpg` show every newly eligible mesh
+at rest, half and full input around its bound pivot.
+
+| Automatic binding | Before | After |
+| --- | ---: | ---: |
+| Speed | 251 | 259 |
+| Tach | 320 | 333 |
+| Both | 192 | 193 |
+| Either | 379 | 399 |
+
+Matched six-car `fh4 fleet` builds in `out/identity/before` and
+`out/identity/after` verify the packed UPVH and the triangles drawn with
+the Dials material. The Open Top gains 96 faces on each ID with the
+predicted words. AMC_Hornet_74 gains 88 speed faces (199) and
+ASC_KZ1R_12 gains 61 tach faces (169). HUM_H1Alpha_06, MAZ_RX7_97
+and SHE_1000_12 keep identical visual digests. Existing equation and
+explicit calibrations still have their original endpoint semantics.
