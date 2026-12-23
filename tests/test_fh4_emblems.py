@@ -481,7 +481,7 @@ class WheelEmblems(unittest.TestCase):
         opacity = mat.params.parameters[1770825295]
         path = opacity.path.replace("symbols_embossed", "symbolsembossed")
         opacity.path = path
-        self.assertEqual(fh4_emblems.image(self.ns, mat), fh4_emblems.Embossed((137, 255, 0), self.data, crop=False))
+        self.assertEqual(fh4_emblems.image(self.ns, mat), fh4_emblems.image(self.ns, embossed(LOCAL)))
         for other in (
             path.replace("_opac_", "_diff_"),
             path.replace("_opac_", "_nrml_"),
@@ -491,16 +491,16 @@ class WheelEmblems(unittest.TestCase):
             opacity.path = other
             self.assertIsNone(fh4_emblems.image(self.ns, mat))
 
-    def test_joined_sheet_keeps_whole_bc4_and_checks_the_last_mip_per_draw(self):
+    def test_wide_sheet_keeps_whole_bc4_and_checks_the_last_mip_per_draw(self):
         w = 512
         header = dds.dds_header(w, w, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
         blocks = np.arange(w * w // 16, dtype="<u8").tobytes()
-        binding = fh4_emblems.Embossed((220, 220, 220), header + blocks, crop=False)
+        binding = fh4_emblems.Embossed((220, 220, 220), header + blocks)
         sections = {}
         # At 64x64, a sample 4 source pixels from the edge is on the
         # first texel centre. The Audi's U can exceed one at every level.
         for lod, x in ((1, 4), (2, 3.75), (3, 513)):
-            uv = np.array([[x, 64], [64, 64], [64, 96]]) / w
+            uv = np.array([[x, 64], [508, 64], [64, 508]]) / w
             verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
             fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
         plan = decals.Plan()
@@ -535,7 +535,8 @@ class WheelEmblems(unittest.TestCase):
             fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
         alone = decals.Plan()
         fh4_emblems.plan(alone, sections.values(), {1})
-        self.assertFalse(alone.routes)
+        self.assertEqual([r.lod for r in alone.routes.values()], [1])
+        self.assertLess(len(alone.textures["wheel_emblem.0"]), w * w)
         together = decals.Plan()
         fh4_emblems.plan(together, sections.values(), {1, 2, 3, 4})
         self.assertEqual([r.lod for r in together.routes.values()], [1, 2])
@@ -576,17 +577,53 @@ class WheelEmblems(unittest.TestCase):
         fh4_emblems.plan(plan, sections.values(), {1, 2, 3, 4, 5})
         self.assertEqual([r.lod for r in plan.routes.values()], [1])
 
-    def test_embossed_crop_rejects_wrapped_padding_per_draw_and_skips_empty_materials(self):
+    def test_embossed_crop_keeps_packed_uvs_and_compression_blocks_at_every_mip(self):
+        w, h = 512, 256
+        header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
+        blocks = np.random.default_rng(0).bytes(w * h // 2)
+        binding = fh4_emblems.Embossed((220, 220, 220), header + blocks)
+        # Rounding after translation would move the first vertex. The
+        # rightmost mip-3 tap needs the block beyond x=320.
+        uv = np.array([[289.08, 80], [316.25, 80], [289.08, 112]]) / (w, h)
+        verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
+        sections = {}
+        fh4.add(sections, "wheel", 1, "rim", verts, np.arange(3), emblem=binding)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1})
+        (route,) = plan.routes.values()
+        cropped = plan.textures["wheel_emblem.0"]
+        full = fh4_emblems._pack(binding.rgb, binding.mask)
+        self.assertEqual(struct.unpack_from("<II", cropped, 12), (64, 128))
+        np.testing.assert_array_equal(
+            route.uv[0].astype("f2").astype(float) * (128, 64) + (256, 64),
+            uv.astype("f2").astype(float) * (w, h),
+        )
+        self.assertEqual(struct.unpack_from("<I", cropped, 28)[0], dds.DEFAULT_MIPS)
+        for i in range(dds.DEFAULT_MIPS):
+            src = np.frombuffer(full, "V16", (w >> i) * (h >> i) // 16, dds.dds_size(w, h, i))
+            dst = np.frombuffer(cropped, "V16", (128 >> i) * (64 >> i) // 16, dds.dds_size(128, 64, i))
+            region = src.reshape(-1, w >> (i + 2))[16 >> i : 32 >> i, 64 >> i : 96 >> i]
+            np.testing.assert_array_equal(dst, region.ravel())
+
+    def test_short_sheet_crop_stays_inside_the_right_edge(self):
+        # A 16-high sheet ends at mip 2. The taps span three 16-wide
+        # blocks, so the power-of-two crop must start one block earlier.
+        uv = np.array([[[87, 2], [126, 2], [87, 14]]]) / (128, 16)
+        w, h, mapped, rects = fh4_emblems._embossed_layout(uv, 128, 16)
+        self.assertEqual((w, h), (64, 16))
+        np.testing.assert_array_equal(rects[0][0], (64, 0))
+        np.testing.assert_array_equal(mapped * (w, h) + (64, 0), uv * (128, 16))
+
+    def test_embossed_crop_excludes_unsafe_draws_and_skips_empty_materials(self):
         w, h = 512, 256
         header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
         binding = fh4_emblems.Embossed((220, 220, 220), header + bytes(w * h // 2))
         sections = {}
-        for lod, x in ((1, 5), (2, 4.75), (3, w - 32 - 4.75)):
+        for lod, x in ((1, 5), (2, 3.75), (3, w - 32 - 3.75)):
             uv = np.array([[x, 48], [x + 32, 48], [x, 80]]) / (w, h)
             verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
             fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
-        # Both rejected draws have valid bilinear samples. The cropper's
-        # extra texel and whole-block border would read the opposite edge.
+        # Mip zero fits. The last mip would need a texel outside the sheet.
         plan = decals.Plan()
         fh4_emblems.plan(plan, sections.values(), {1, 2, 3})
         self.assertEqual([r.lod for r in plan.routes.values()], [1])
