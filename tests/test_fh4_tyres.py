@@ -176,10 +176,12 @@ class StockWheels(unittest.TestCase):
         with zipfile.ZipFile(self.path, "w") as z:
             z.writestr("tireL_pair.modelbin", b"shared")
         self.spec.tyre, self.spec.rear_tyre = (205, 50, 15), (275, 60, 15)
-        front, rear = Obj(name="wheel", axle="front"), Obj(name="rear_wheel", axle="rear")
+        front = Obj(name="wheel", axle="front", subsections=[])
+        rear = Obj(name="rear_wheel", axle="rear", subsections=[])
         car = self.read_wheels(front, rear)
         self.assertIs(car.wheel[0], front)
         self.assertIs(car.scene.rear_wheel[0], rear)
+        self.assertEqual(car.scene.right_spinners, {})
         self.assertEqual(rear.name, "wheel")
         self.assertEqual(car.sections, [*car.body, front])
         self.assertNotIn(rear, car.sections)
@@ -209,9 +211,9 @@ class StockWheels(unittest.TestCase):
         with zipfile.ZipFile(self.path, "w") as z:
             z.writestr("tireL_pair.modelbin", b"shared")
         self.spec.rear_tyre = self.spec.tyre
-        front = Obj(name="wheel", geometry=1)
+        front = Obj(name="wheel", geometry=1, subsections=[])
         for geometry in (1, 2):
-            rear = Obj(name="rear_wheel", geometry=geometry)
+            rear = Obj(name="rear_wheel", geometry=geometry, subsections=[])
             scene = self.read_wheels(front, rear).scene
             self.assertEqual(scene.rear_wheel, None if geometry == 1 else [rear])
             self.assertIsNone(scene.tyres)
@@ -221,8 +223,8 @@ class StockWheels(unittest.TestCase):
             z.writestr("tireLF_pair.modelbin", b"front")
             z.writestr("tireLR_pair.modelbin", b"rear")
         self.spec.rear_tyre = self.spec.tyre
-        rear = Obj(name="rear_wheel")
-        scene = self.read_wheels(Obj(name="wheel"), rear).scene
+        rear = Obj(name="rear_wheel", subsections=[])
+        scene = self.read_wheels(Obj(name="wheel", subsections=[]), rear).scene
         self.assertEqual(scene.rear_wheel, [rear])
         self.assertEqual(scene.tyres["front"], scene.tyres["rear"])
 

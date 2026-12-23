@@ -710,3 +710,114 @@ The Hornet and Hoonigan have identical visual digests. Package
 sizes, hubs and collision dimensions match on all seven. See
 `coverage/packed.json`, `coverage/full.jpg` and `coverage/wheels.jpg`.
 These are static checks. Ride height and steering remain open.
+
+## Handed spinners (#919, confirmed static)
+
+CarScene binds a model to each spindle. The stock audit in
+`out/wheel-parity/audit.jsonl` covers 759 players. The opaque CH2 cap path
+in `fh4_emblems.badge` applies on 32. Only three of those have different
+local positions on opposite sides. NAP_Railton_33 has one L1 triangle
+per hub, with zero visible samples in the packed face view. The Eagle
+Speedster and Triumph TR3 have sculpted, oppositely handed knock-offs on
+both axles at L1, L2 and L3. Re-reading the 32 and ten other controls
+selects just those two cars (`out/handed/halfcell.log`). The Nissan
+Fairlady Z uses CH1 and keeps its readable Z on both sides at L3.
+
+### Source and precision
+
+Require four exterior bindings. Cross-check spindle labels against
+CarScene X (negative left) and Z relative to the axle midpoint (positive
+front). The Nash Metropolitan swaps rear labels. In local wheel space
+the right UPVH hub turns X and Z together about Y. Check each stock
+mount against that basis, including YZ clocking. An extra half turn of
+spin, as seen on the Wrangler, would invalidate this comparison.
+
+The pinned reader's `Mesh.deserialize`, `read_sn16` and `process_mesh`
+give POSITION0 format 13 as signed code / 32767 times mesh scale plus
+translation, followed by weighted half-float morphs. Use identity model
+and mesh bone frames only. The source cell width on each axis is
+abs(scale) / 32767. Require the mount residual on every drawn point to
+fit half a cell. The reader's `SetWheelAndTireTransforms` block sets the
+wheel transform to the spindle matrix. `process_mesh` multiplies the
+morphed row vector by that matrix before changing axes. Undo the tyre
+shift and Z reversal from `fh4.decode` before testing the difference
+from the hub basis. Across both cars at L1 through L3 the maximum is
+0.02228 micrometres (1.045 percent of a half cell) on the Eagle and
+0.01734 micrometres on the TR3 (`out/handed/review/bounds.log`).
+
+At the finest level require the projected part to surround the axle and
+have depth at a common YZ. Match the unique positions one-to-one under
+local Z reflection. Check the mesh origins and the morphed positions
+relative to those origins separately. For each comparison the two
+independent half cells must overlap. Compare the shape difference at
+the scale field's binary32 precision. The output retains the original
+physical coordinates.
+
+Measurements in `out/handed/bounds.log`, in micrometres on either axle,
+use X, Y, Z order.
+
+| Car | L1 unique points | Sum of half cells | Maximum physical reflection error |
+| --- | ---: | --- | --- |
+| EAE_Speedster_12 | 554 | 15.270198, 4.263436, 4.263436 | 0, 0, 4.248534 |
+| TRI_TR3_62 | 233 | 15.917201, 4.263436, 4.263436 | 15.887399, 0.023146, 4.278337 |
+
+Both sides store translate.z = -7.4505805969e-9 m. Reflection adds
+0.01490116 micrometres to the gap on 16 TR3 points. Their raw Z codes
+differ by one after reflection and their morph deltas agree. The 13
+other TR3 points with unequal reflected morphs move by at most 0.08515
+micrometres from that difference. The Eagle's morphs match. With the
+origins removed, one Eagle and four TR3 points per axle exceed the
+nominal Z cell in double arithmetic by at most 1.89e-18 m. All land
+exactly on the boundary at binary32. The next representable value and
+a shifted origin fail the tests in `tests/test_fh4_spinners.py`.
+
+### Which draws to use
+
+At every selected level require matching CH2 finishes, equal multisets
+of scaled UV1 samples and opposite angular order in physical YZ. A
+rotation preserves radii and the signed area determinant of any two
+radial vectors. Take only mutually unique radii within the norm e of
+the combined YZ half cells, with reflected YZ coordinates. Use the
+match with the largest minimum radius across both sides as the first
+vector. An on-axis point contributes no direction to the enclosure
+test and would have zero determinant against every vector. A pair must
+have opposite determinant signs, clear of the maximum perturbation
+e (r1 + r2) + e squared from expanding the determinant. This excludes
+spin, reordered indices and UV-only differences.
+
+Take the authored right triangles, normals and UV1. Only 122 of 406
+TR3 L1 triangles have the same reflected vertex triples and winding.
+Simplification also moves vertices at lower levels (`out/handed/raw.log`).
+The L1/L2/L3 draws carry 1104/420/54 triangles per Eagle hub and
+406/211/94 per TR3 hub. Keep the original wheel swatch for blur and
+the axle's own tyre and rotor. Plan the added sharp draws together
+with the originals against the same 1,392,768-byte scratch DDS.
+
+After the normal axle split, use the per-hub parts in `wheels.md` only
+when this attempt draws a handed level. Both entries need independent
+vertex and index ranges for every wheel draw. If either entry still
+shares a single template across both axles, keep that template and
+its original arch set. A spinner alone never forces a rear split.
+Of the 16 full/exterior ladder combinations per car, 13 use a spinner
+level and all 13 have distinct axle templates. The Eagle keeps two
+axle templates for its staggered tyres on all 16. The TR3's rotors
+differ at exactly L1 through L3, so the other three combinations share
+one template (`out/handed/review/matrix.log`).
+
+A split pair gets individual arch frames in `wheel_arches` order
+(DSF +X left, -X right). This
+changes baked s0.w on **both** sides even on tyre-only L4 and L5.
+The 264-triangle fade discs at L1 and L3 keep their geometry and take
+their own wheel's ring lighting. The body shadow mask stays identical.
+FH4 supplies no `wheel2.xds`. Both original and added blur sections
+use the shared `SPOKE_DISC` in full and `SPOKE_DISC_LOD1` in exterior
+(`wheels.wheel_material`, `out/handed/review/discs-base.log`). This
+route assumes the shared disc and does not plan a separate blur atlas.
+Loose rotor and caliper builds keep the original axle path. FH4 already
+puts its rotors in the wheel section and supplies no loose caliper mounts.
+
+The packed trial, direct source comparison and contact sheets are in
+`out/handed` (`pack.log`, `exact.log`, `sides.log`, `dispatch_sides.log`).
+Forcing the Eagle from exterior L1 and nearest full L3 to L4 on both
+removed the side split and reproduced all 11,583,488 bytes of a fresh
+coarse control (`dispatch_retry.log`). No ride height or hub pose edits.
