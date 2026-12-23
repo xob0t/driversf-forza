@@ -2420,6 +2420,9 @@ class DamagePlan:
             # Draw only on existing body panels. Keep the original points for
             # shut lines, seam pinning, hinge placement and collision boxes.
             owners = {pair: self.panels[pair].role for pair in out if self._rigid(pair)}
+            rear = fh4_backing.rear_panel(self.panels)
+            if rear in out and not self._bodyless_child(rear):
+                owners[rear] = fh4_backing.REAR_BUMPER
             for pair, sub in fh4_backing.draw(
                 backing, lod, sections, assign, builder, self.place, kwargs["textures"], owners
             ):
