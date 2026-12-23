@@ -6,8 +6,9 @@ from types import SimpleNamespace as Obj
 from unittest.mock import Mock
 
 import numpy as np
+from PIL import Image
 
-from dsfforza.convert import fh4
+from dsfforza.convert import fh4, fh4_dials
 from dsfforza.formats import dds
 
 
@@ -49,6 +50,33 @@ def planned(*parts, data=None):
 
 
 class PrintedDials(unittest.TestCase):
+    def test_periodic_window_includes_padded_regions(self):
+        model = part()[1]
+        mesh = model.meshes[0]
+        # Reversed U from 10 to -2, V from -1 to 5 in source texels.
+        mesh.uv_transforms[0] = ((1.25, -1.5), (-0.25, 1.5))
+        window = fh4_dials.gauge_window(model, mesh, (8, 4), (28, 24))
+        self.assertEqual(window.origin, (-8, -8))
+        self.assertEqual(window.size, (28, 24))
+        image = Image.fromarray(np.arange(8 * 4 * 4, dtype=np.uint8).reshape(4, 8, 4))
+        repeated = window.repeat(image)
+        np.testing.assert_array_equal(repeated, np.tile(np.asarray(image), (6, 4, 1))[:, :28])
+        # An individual vertex modulo would interpolate across the wrong side.
+        uv = np.array([[0.875, 0.125], [1.125, -0.125]])
+        np.testing.assert_array_equal(window.pixels(uv), [[15, 11.5], [17, 12.5]])
+        self.assertIsNone(fh4_dials.gauge_window(model, mesh, (8, 4), (24, 24)))
+        self.assertIsNone(fh4_dials.gauge_window(model, mesh, (8, 4), (28, 20)))
+
+    def test_unbounded_periodic_window(self):
+        model = part()[1]
+        mesh = model.meshes[0]
+        for transforms in ([], [None], [((0, 1), (0, float("nan")))], [((0, 1), (0, 1000))]):
+            mesh.uv_transforms = transforms
+            self.assertIsNone(fh4_dials.gauge_window(model, mesh, (8, 4), (2048, 1024)))
+        mesh.uv_transforms = [((0, 1), (0, 1))]
+        model.vertex_layouts[0].elements["TEXCOORD0"].format = 16
+        self.assertIsNone(fh4_dials.gauge_window(model, mesh, (8, 4), (2048, 1024)))
+
     def test_day_face_at_native_size_with_inverted_reader_v(self):
         for fmt, mid, high in [(98, 137, 188), (99, 64, 128)]:
             draw = part()
