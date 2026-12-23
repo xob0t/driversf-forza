@@ -794,3 +794,76 @@ and panel assignment are unchanged. See `out/livery` (`stock.json`,
 `vso.asm`, `pso.asm`, `mips.log`, `project.log` and `final-check.log`).
 This tests static coverage. Scene fade, damaged glass and in-game
 appearance remain unverified.
+
+## Simple glass on front doors (confirmed static, #937)
+
+The stock replay in `out/side-panes` uses the attachment and mesh masks,
+draw groups and selected views of 759 cars. All 1,715 `car_window` draws
+on parts ending in `small` already use glass. The F50's five two-channel
+`glassm` draws are a separate centre partition. At LOD1 the area centroid
+is (0.00024, 0.89339, 0.48060) m with area-weighted normal (0, -0.11539,
+0.99331). There is no driver draw. Both F50 front side windows use the
+`small` aliases. The I-PACE has a main pane and opaque `int_simplediffuse`
+trim on each side in both views. Preserve the frames and mirror mounts.
+
+The 185 selected `InteriorWindows` draws using `int_simpleglass` already
+use glass. Of 58 exterior `Windows` draws with that shader (15 cars,
+pass 0x1c), ten were glass, 38 fell through to solid trim and ten named
+`gls_clear` disappeared. The slot names include `plastic_mgl` and even
+`engine_fluid_container`. Check the active program and parameters.
+
+Using the CBMP bindings above, the PC CarLightScenario pixel shader
+(lines 136–138 and 1566–1588 of `pso.asm`) gives this clean transmission
+at full instance weight and zero fog. Both the distance term r2.w and
+the reflection dot product c are saturated.
+
+```
+g = saturate(CB0[0][1].z) * r2.w
+F = 0.015 + g * (0.0275 + min(exp2(-9.28 * c), 0.475 * g))
+o1.rgb = CB0[0][0].rgb * (1 - CB0[0][1].y) * (1 - F)
+```
+
+Thus 1 − F lies in [0.4825, 0.985] across angles. Even the darkest
+source has a positive transmitted component at grazing incidence.
+The table gives the weakest channel at r2.w = 1. Tint alpha never
+enters this product (zero on the Lotus).
+
+| RGB | Opacity | Gloss | Draws | c = 0 | c = 0.5 | c = 1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.37626, 0.48515, 0.48515 | 0.60 | 1 | 29 | 0.0726 | 0.1381 | 0.1439 |
+| 0.57758 grey | 0.50 | 0.4641 | 12 | 0.2512 | 0.2754 | 0.2806 |
+| White | 0.30 | 1 | 10 | 0.3377 | 0.6422 | 0.6691 |
+| White | 0.02 | 1 | 6 | 0.4729 | 0.8990 | 0.9368 |
+| White | 0.60 | 1 | 1 | 0.1930 | 0.3670 | 0.3824 |
+
+Require a selected front door on the same side at LOD1, a main
+`car_window` on the exact part at every insert level, and a single
+supplementary `int_simpleglass` surface per level. DSF glass draws
+both windings ([culling](gui-assets.md)). Use the source geometry,
+with no new opposite face or reflected copy. In `footprints.log` and
+`depth.log` each insert is rasterised along the main pane's area normal
+in a 1200 × 540 frame. No accepted triangle matches a main triangle
+in either winding. The Bowler strips project 99.43% onto the main pane
+but lie 1.32–4.52 mm behind it. The Diablo's LOD1 slides are fully over
+the main pane with median separation 2.78–2.85 mm. Coarser sheets can
+intersect locally. On the Mustangs and C63 only 6.4–6.7% and 0.4–1.1%
+of the narrow edge projects onto the pane. The Audi right edge projects
+inside it but runs almost across it (normal dot 0.065).
+
+| Stock cases | Draws | Result |
+| --- | ---: | --- |
+| ACU_NSX_16, POR_356RSREmory_60 | 4 + 6 | Already glass on glassc and the Porsche doors |
+| BOW_NemesisEXR_12 | 2 | Restore both skipped inserts |
+| LAM_DiabloGTR_99 | 8 | Both slides, LOD1–4 |
+| AUD_2_SportQuattro_86, MER_C63AMGCoupe_16 | 1 + 2 | Right edge only on Audi, both edges on Mercedes |
+| FOR_DebertiMustang_18, FOR_MustangGT_18, FOR_MustangGT500_20, FOR_MustangRTRSpec5_18, FOR_ShelbyGT350R_16 | 10 | Both edges per car |
+| PEE_P50_62, BMW_98_325iFD_89 | 3 + 6 | No corresponding right door or rear doors |
+| FER_F40Competizione_89 | 4 | Main on the small alias, inward car_window_interior on the ordinary part |
+| LOT_EliseGT1_97 | 12 | Keep the whole assembly separate |
+
+On the Lotus the outward and inward faces at LOD2–3 have identical
+parameters and opposite winding. Their projected footprints overlap
+92.88–99.27% depending on direction and side, with median depth
+separation 1.14–1.59 mm. The outlines differ. Dropping either loses
+coverage and keeping both doubles the two-sided layer over most of it.
+This leaves eight skipped and 17 solid draws across four cars.
