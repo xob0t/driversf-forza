@@ -3,12 +3,13 @@
 import struct
 import unittest
 from types import SimpleNamespace as Obj
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from dsfforza.convert import dsf_materials, fh4
 from dsfforza.convert import fh4_backing as ff
+from dsfforza.convert.damage import DamagePlan
 from dsfforza.convert.dsf_common import Placement
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.formats import carbin
@@ -122,6 +123,82 @@ class BackingTests(unittest.TestCase):
             self.assertIsNone(piece.owner(assign | {(id(sub), 0): (18, 22)}))
         c.material = "window"
         self.assertEqual(self.collect(kind="Platform"), [])
+
+    def closed_return(self, extra=None):
+        # The backing triangles share an edge in space, but have split
+        # indices. Only the first touches paint. The second meets trim
+        # on both remaining edges.
+        self.mesh.name = "body_a_LODS0"
+        self.xyz = np.vstack((self.xyz, [(0, -1, 0), (2, 1, 0), (1, 2, 0)]))
+        self.sections = {}
+        self.skin([1, 0, 4])
+        self.skin([3, 1, 5], "chrome")
+        self.skin([2, 3, 6], "dsf_trim_art")
+        self.body = self.sections["body"]
+        draws = [(self.xyz[[0, 1, 2, 2, 1, 3]], np.arange(6)), (self.xyz, np.array([1, 0, 4, 3, 1, 5, 2, 3, 6]))]
+        if extra:
+            draws.append((self.xyz, np.array(extra)))
+        self.model.meshes = [self.mesh, Obj(**(vars(self.mesh) | {"name": "bodyTrim_a_LODS0"}))]
+        if extra:
+            self.model.meshes.append(Obj(**(vars(self.mesh) | {"name": "hood_a_LODS0"})))
+
+        def decode(model, mesh):
+            p, idx = draws[model.meshes.index(mesh)]
+            return p, np.tile([0, 0, 1], (len(p), 1)), 0, idx
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect("Platform", self.model, 2, self.body, 0))
+
+    def test_closed_trim_requires_direct_votes_and_opposite_source_winding(self):
+        paint, trim = self.closed_return()
+        self.assertEqual(trim.triangles.tolist(), [[3, 4, 5]])
+        self.assertEqual(trim.colour, paint.colour)
+        votes = {(id(s), 0): (0, 0) for s in self.body.subsections}
+        self.assertEqual(trim.owner(votes), (0, 0))
+        for sub in self.body.subsections:
+            self.assertIsNone(trim.owner(votes | {(id(sub), 0): (18, 22)}))
+        # Also veto an omitted face on the anchor's otherwise open edge.
+        for extra in ([1, 3, 4], [3, 1, 4], [0, 2, 4]):
+            with self.subTest(extra=extra):
+                self.assertEqual(len(self.closed_return(extra)), 1)
+
+    def test_every_piece_must_be_closed_and_independently_attached(self):
+        # Two trim pieces meet each other and each touches the original
+        # paint-backed return. Neither can borrow the other's trim vote.
+        pieces = [(None, edges) for edges in [[(0, 1), (1, 2)], [(1, 0), (0, 3), (3, 1)], [(2, 1), (1, 3), (3, 2)]]]
+        contacts = {i: [object()] for i in range(3)}
+        self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [([1, 2], {0})])
+        self.assertEqual(list(ff._closed_trim(pieces, {0: [1], 1: [1]}, {0})), [])
+        pieces[2][1].append((3, 4))
+        self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [])
+
+    def test_damage_hook_appends_after_original_box_without_recording_another(self):
+        _, trim = self.closed_return()
+        pair = (0, 0)
+        sections = [self.body]
+        plan = object.__new__(DamagePlan)
+        plan.car = Obj(scene=Obj(exterior_backing=[trim]))
+        plan.panels = {pair: Obj(role=38)}
+        plan.place = Placement(0, 0)
+        plan.assignment = Mock(return_value={(id(s), 0): pair for s in self.body.subsections})
+        plan._members = {(id(sections), 1): {pair: {id(self.body)}}}
+        plan._boxes_lod = 1
+        plan._group_sub_tris = Mock(return_value=({}, {}))
+        plan._seam_map = plan._pin_map = Mock(return_value={})
+        plan._seam_written, plan.report, plan.drawn = set(), {}, set()
+        original = object()
+        plan.f2d = Obj(add_geometry=Mock(return_value=[original]))
+        plan._finish = Mock(return_value="original points")
+        plan._record_box = Mock()
+        mat = b"material"
+        builder = Builder(b"test", layout={mat: (32, 0)})
+        atlas = object.__new__(dsf_materials.Texturing)
+        atlas.lift, atlas.tone, atlas.solids, atlas.size = {}, {}, {("swatch", 15, 15, 15, 0): (8, 8)}, (256, 256)
+        textures = Obj(texturing=atlas, installed=Obj(materials={dsf_materials.CHASSIS: mat}))
+        result = plan._geometry(builder, sections, 1, None, record_box=True, textures=textures, glass_rect=None)
+        plan._record_box.assert_called_once_with(pair, "original points")
+        self.assertEqual(result[pair], [original, builder.subs[0]])
+        plan._finish.assert_called_with(builder, [builder.subs[0]], pair, None, record_box=False)
 
     def test_late_draw_reuses_exact_swatch_and_groups_by_owner(self):
         (piece,) = self.collect()
