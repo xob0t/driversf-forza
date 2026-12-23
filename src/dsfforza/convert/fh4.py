@@ -1770,15 +1770,40 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
-def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs, backing=None):
+def _window_panels(parts, panes, archive, door_panes):
+    panels = insert_panels(parts, panes)
+    inserts = fh4_glass.front_inserts(parts, panes)
+    panels.update({part: DRIVER_PANELS[part] + "_fh4" for part in inserts})
+    # Leave ordinary sections intact. The host may hold a source door shut.
+    if door_panes is not None:
+        candidates = fh4_glass.door_panes(parts, panes, archive)
+        door_panes.update(DRIVER_PANELS[p] for p in candidates - panels.keys())
+    return panels, inserts
+
+
+def read_parts(
+    lib,
+    scene,
+    tyres,
+    spec,
+    sheets,
+    sections,
+    cabin,
+    pivots,
+    *,
+    has_clips,
+    hidden,
+    inputs,
+    backing=None,
+    archive=None,
+    door_panes=None,
+):
     displays = []
     backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
-    panels = insert_panels(parts, panes)
-    inserts = fh4_glass.front_inserts(parts, panes)
-    panels.update({part: DRIVER_PANELS[part] + "_fh4" for part in inserts})
+    panels, inserts = _window_panels(parts, panes, archive, door_panes)
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts, panes)
     shared = _shared_rim(scene, tyres)
@@ -1920,6 +1945,7 @@ def read_car(cars, folder, spec, *, layout=None):
         tyres = tyre_sources(cars, spec, hidden=hidden)
         inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
         backing = []
+        door_panes = set()
         displays = read_parts(
             lib,
             scene,
@@ -1933,6 +1959,8 @@ def read_car(cars, folder, spec, *, layout=None):
             hidden=hidden,
             inputs=inputs,
             backing=backing,
+            archive=z,
+            door_panes=door_panes,
         )
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
@@ -1951,6 +1979,7 @@ def read_car(cars, folder, spec, *, layout=None):
         partial(groups, tracks) if tracks else None,
         digital_panel=panel,
         exterior_backing=backing,
+        door_panes=frozenset(door_panes),
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:

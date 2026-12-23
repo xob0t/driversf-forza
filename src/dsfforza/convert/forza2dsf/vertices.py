@@ -1164,6 +1164,9 @@ def host_glass_links(stream, vehc: Entry, glass: tuple = (GLASS,)) -> dict[str, 
 def glass_link(links: dict, section: str, pts, normals, default: bytes) -> bytes:
     """Front-/rear-facing glass triangles in the cabin go to the windscreen /
     rear-window record; side windows and lamp glass keep `default`."""
+    # A rotating door's pane can include a slide or edge facing along the car.
+    if section in ("glassLF", "glassRF") and section in links:
+        return links[section]
     # Paired FH4 windows already have the exterior section's damage
     # record. Their vent and roof normals can point along the car.
     if "light" in section.lower() or (section.startswith("glass") and section.endswith("_fh4")):

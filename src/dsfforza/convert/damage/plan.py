@@ -2305,12 +2305,30 @@ class DamagePlan:
             span = {}
         doors = [d for d in span if self.panels[d].role in DOORS]
         self._apply_cabin_door_cards(cabin, doors, span, out, per_section)
+        # The finest assignment has now resolved the moving door pairs.
+        # Leave other draws (including trim in the same section) to the
+        # original majority and span votes, before caching part membership.
+        pane_owners = {}
+        if names := getattr(getattr(self.car, "scene", None), "door_panes", ()):
+            from dsfforza.convert import fh4_glass
+
+            owners = fh4_glass.swinging_panes(self, names)
+            pane_owners = {
+                id(sub): owners[s.name]
+                for s in sections
+                if s.name in owners
+                for sub in s.subsections
+                if sub.lod == lod and sub.material == "window"
+            }
         for group, members_ in majority.items():
             total = sum((v for _, _, v in members_), Counter())
             pair = total.most_common(1)[0][0]
             doors = [d for d in span if self.panels[d].role in DOORS] if group in door_groups else []
             for name, picks, _ in members_:
                 for sid, k, _, c, normal in picks:
+                    if sid in pane_owners:
+                        out[(sid, k)] = pane_owners[sid]
+                        continue
                     side = normal is not None and abs(normal[0]) >= 0.5  # not a sunroof or T-top
                     inside = [d for d in doors if side and within_span(c, span[d])]
                     if inside:

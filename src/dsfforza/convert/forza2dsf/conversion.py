@@ -1326,6 +1326,12 @@ def convert(
 
             paint_uv = tex_ext.paint_uv if tex_ext is not None else PAINT_UV
             g_skin = interior_glass_skin(dmg, car, opts)
+            door_links = {}
+            if dmg is not None and scene is not None and scene.door_panes:
+                from dsfforza.convert import fh4_glass
+
+                door_links = fh4_glass.cabin_panes(dmg, scene.door_panes)
+                g_skin.update(door_links)
             g_skin_key = tuple(sorted(g_skin.items())) if g_skin else ()
             popup_key = (
                 tuple((p.slot, p.model) for p in cf.popup_panels),
@@ -1336,6 +1342,7 @@ def convert(
                 opts.exterior_lod,
                 paint_uv,
                 g_skin_key,
+                tuple(sorted(door_links)),  # an equal default can still allow per-face redirects
                 popup_key,
                 bool(chase),
                 bool(opts.textures),
@@ -1358,7 +1365,7 @@ def convert(
                     opts.cockpit_opts or cockpit.CockpitOptions(),
                     host_cp.wheel_skin,
                     log=log,
-                    glass_links=links,
+                    glass_links={**(links or {}), **door_links} if door_links else links,
                     glass_skin=g_skin,
                     layout=layout,
                     lights_template=lights_template(stream, full) if opts.textures else None,

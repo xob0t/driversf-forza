@@ -2,11 +2,92 @@
 
 from collections import defaultdict
 
+import numpy as np
+
 # int_simpleglass CBMP bytes 0 and 20. The PC pass multiplies RGB by
 # (1 - opacity) and the angle term. Tint alpha is not the opacity.
 TINT = 421910975
 OPACITY = 3255745165
 DOORS = {"glasslf": "doorlf", "glassrf": "doorrf"}
+
+
+def door_panes(parts, panes, archive):
+    """Source evidence only. DSF still has to provide a swinging door."""
+    from dsfforza.convert import fh4
+
+    groups = defaultdict(list)
+    by_door = {door: pos for pos, door in DOORS.items()}
+    for kind, model, mask, *_ in parts:
+        if kind not in ("Doors", "Windows", "InteriorWindows"):
+            continue
+        for mesh, part, mat, lods, driver in fh4.selected_meshes(kind, model, mask, panes):
+            shader = mat.params.shader_name
+            pos = by_door.get(part) if kind == "Doors" else fh4.pane_position(part, shader)
+            if pos in DOORS:
+                groups[pos].append((kind, model, mesh, part, shader, lods, driver))
+    return {pos for pos, rows in groups.items() if _attached(pos, rows) and _opens(archive, pos[-2:].upper())}
+
+
+def _attached(pos, rows):
+    # Only the ordinary rigid pane, possibly made from several draws.
+    # Exclude mixed assemblies including fixed quarter lights and inserts.
+    skin, glass, transforms = set(), set(), set()
+    paint = cabin = False
+    for kind, model, mesh, part, shader, lods, driver in rows:
+        bones = model.skeleton.bones
+        if mesh.skinning_elements_count or not 0 <= mesh.bone_index < len(bones):
+            return False
+        bone = bones[mesh.bone_index]
+        if bone.name != "boneDoor" + pos[-2:].upper():
+            return False
+        transforms.add(tuple(map(tuple, bone.transform)))
+        if kind == "Doors":
+            skin.update(lods)
+            paint |= bool(lods) and shader == "carpaint_standard"
+        elif kind == "Windows" and part == pos and shader == "car_window":
+            glass.update(lods)
+        elif kind == "InteriorWindows" and part == pos + "int" and shader == "car_window_interior":
+            cabin |= driver
+        elif shader != "int_simplediffuse" or part not in (pos, pos + "int"):
+            return False
+    return paint and cabin and 1 in glass and glass <= skin and len(transforms) == 1
+
+
+def _opens(archive, side):
+    from dsfforza.convert import fh4
+
+    try:
+        duration, track, _ = fh4.motion(archive, "door" + side + "_open", "boneDoor" + side)
+    except ValueError:
+        return False  # Missing clip or no unique track on the named bone.
+    # VW_94_IDR_18 translates both doors out of sight. A translation
+    # alone is no evidence of a hinge. q and -q are the same orientation.
+    start = track.orientation.sample(0)
+    end = track.orientation.sample(duration)
+    return duration > 0 and not (np.array_equal(start, end) or np.array_equal(start, -end))
+
+
+def swinging_panes(damage, names):
+    """Resolve source-proved sections after the finest body assignment."""
+    result = {}
+    # UPVH roles 31 and 32 are the +x and -x front doors. A held door
+    # can still have a damage record and detached MODL part (Peel P50).
+    for name, role in (("glassLF", 31), ("glassRF", 32)):
+        if name not in names:
+            continue
+        panels = damage.panels_with((role,))
+        if len(panels) != 1:
+            continue
+        panel = panels[0]
+        if panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
+            result[name] = panel.pair
+    return result
+
+
+def cabin_panes(damage, names):
+    # Use the same s9 bytes as interior_glass_skin. At a coarse retry
+    # there can be no exterior pane to vote (BMW_M5_12, level 5).
+    return {name: bytes((*pair, 0, 1)) for name, pair in swinging_panes(damage, names).items()}
 
 
 def transmits(mat):
