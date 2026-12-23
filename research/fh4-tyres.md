@@ -742,7 +742,7 @@ wheel transform to the spindle matrix. `process_mesh` multiplies the
 morphed row vector by that matrix before changing axes. Undo the tyre
 shift and Z reversal from `fh4.decode` before testing the difference
 from the hub basis. Across both cars at L1 through L3 the maximum is
-0.02228 micrometres (1.046 percent of a half cell) on the Eagle and
+0.02228 micrometres (1.045 percent of a half cell) on the Eagle and
 0.01734 micrometres on the TR3 (`out/handed/review/bounds.log`).
 
 At the finest level require the projected part to surround the axle and
