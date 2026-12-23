@@ -750,7 +750,7 @@ def gauge_art(mat, sheets=None):
 
 def gauge_face(ns, path, size):
     """int_gauges t16 with the t17 light controller off (research/fh4-dials.md)."""
-    from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
+    from dsfforza.convert.fh4_dials import decode_face
 
     try:
         texture = ns["Texture"].from_path(path)
@@ -758,24 +758,7 @@ def gauge_face(ns, path, size):
         return None
     if texture is None:
         return None
-    data = texture.buffer
-    # DDS_HEADER_DXT10 and a complete level of 16-byte BC7 blocks.
-    if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10":
-        return None
-    fmt = struct.unpack_from("<I", data, 128)[0]
-    h, w = struct.unpack_from("<II", data, 12)
-    if fmt not in (98, 99) or not 0 < w <= size[0] or not 0 < h <= size[1]:
-        return None
-    if w % 4 or h % 4 or len(data) < 148 + w * h:
-        return None
-    image = Image.open(io.BytesIO(data)).convert("RGBA")
-    if image.getextrema()[3][0] < PAINT_THROUGH_ALPHA:
-        return None
-    # The PS clamps in linear light. DXGI 98 is linear, 99 sRGB.
-    # Encode for DSF's sRGB sampler and preserve t16.a independently.
-    linear = [paint.srgb_to_linear(i / 255) if fmt == 99 else i / 255 for i in range(256)]
-    rgb = [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
-    return image.point(rgb * 3 + list(range(256)))
+    return decode_face(texture.buffer, size)
 
 
 def signed_mask(data):

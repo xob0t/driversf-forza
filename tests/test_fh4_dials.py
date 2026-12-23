@@ -77,6 +77,21 @@ class PrintedDials(unittest.TestCase):
         for fmt in (70, 74, 75, 77, 78, 80, 97):
             self.assertIsNone(fh4_dials.decode_face(texture(fmt), (8, 4)))
 
+    def test_bc1_face_shares_its_path_without_claiming_the_other_draw(self):
+        for fmt, rgb in ((71, (213, 156, 3)), (72, (170, 85, 3))):
+            stack, draw = part("CenterStack"), part()
+            dial = draw[1].materials[0]
+            if fmt == 72:
+                dial.params.parameters[3930519298].path = dial.params.parameters[fh4.DIFFUSE].path
+            for parts in ((stack, draw), (draw, stack)):
+                sheets = planned(*parts, data=bc1(fmt))
+                other = stack[1].materials[0]
+                self.assertIs(sheets.printed_gauge, dial)
+                self.assertEqual(fh4.role("CenterStack", "centerstackbezels", other, sheets=sheets), "interior")
+                self.assertEqual(sheets.images[0, 0].getpixel((2, 0)), (*rgb, 255))
+                self.assertEqual(sheets.counts["gayge_001"], 1)
+                sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
+
     def test_periodic_window_includes_padded_regions(self):
         model = part()[1]
         mesh = model.meshes[0]
@@ -172,7 +187,9 @@ class PrintedDials(unittest.TestCase):
             planned(part(shader="int_symbols")),
             planned(part(), part(path="second")),
             planned(part(), data=texture(alpha=0)),
-            planned(part(), data=texture(fmt=71)),
+            planned(part(), data=texture(fmt=74)),
+            planned(part(), data=bc1(71, last=3)),
+            planned(part(), data=bc1(72)[:-1]),
             planned(part(), data=texture()[:-1]),
         ):
             self.assertFalse(sheet.images)
