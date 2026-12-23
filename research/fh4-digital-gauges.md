@@ -2,8 +2,9 @@
 
 ## Which surface shows the layout (confirmed-static)
 
-The MX-5 has two display islands in one stock Gauges mesh. The converter
-assigns generic interior to both and never supplies the UI image. The
+The MX-5 has two display islands in one stock Gauges mesh. Before the
+[static island pass](#static-islands-in-the-driver-draw-confirmed-static)
+both received generic interior without the UI image. The
 [analogue graph](fh4-gauges.md) moves separate needles. In the existing
 DSF runs the panels are pale and empty both before that change
 (`vm1-20261222-051855`, observe-05) and at rest, 40 and 80 mph after it
@@ -285,7 +286,8 @@ Local measurements are in `out/digi/verify-text.log` and `details.log`.
 The first artwork on the MX-5 is usable as a **background**. Treating
 it as a finished display would lose both needles and every text field.
 A screen capture would instead freeze the needles. The following probe
-stops before unsupported content and leaves the converter unchanged.
+stops before unsupported content. The converter now uses this same
+reader on individual islands.
 
 ### Alpha and order
 
@@ -355,7 +357,7 @@ Given an open player car ZIP `z`, its archive stem `car` and
 from xml.etree import ElementTree
 import struct
 import numpy as np
-from tools.re.fh4_gauge_layers import native_crop
+from dsfforza.convert.fh4_gauge_layers import native_crop
 
 page = ElementTree.fromstring(z.read(next(f for f in z.namelist() if f.lower().endswith(".xaml"))))
 files = {f"game:/media/cars/{car}/{f}".lower(): f for f in z.namelist() if f.lower().startswith("ui/")}
@@ -493,3 +495,106 @@ before adding fractional placement. A live fuel value still needs a
 source. Local evidence is in `out/digi/`
 (`census-review.log`, `pairs-round.log`, `layer-controls-final.log`,
 `verify-fixed.log`, `edge-interior.log` and `layer-controls.png`).
+
+## Static islands in the driver draw (confirmed-static)
+
+The left MX-5 display can show its printed scales, unit labels and
+dividers independently of the UI needles and digits. The right display
+has no such art and keeps its old material. The RX-7 has a separate
+image called Text_Trip_Odo_Baked. Inspection shows just **km**. Both
+number fields come later. The Clio's lower panel carries a car outline.
+Its clock and odometer occupy other parts of the page.
+
+### Selection and independent check
+
+Repeat the stock Gauges selection above on each player ZIP. Save the
+reader's UV0 before sheet mapping. Pass the list of
+`(section_name, subsection, uv, indices)` to
+`convert.fh4_gauges.find(ns, z, media, meshes)` once per car. The first
+two fields are used for binding only. Of 759 players, the same 367
+mesh and page pairs give **three** cars with one eligible island each.
+These were the only changes from zero static FH4 panels. Inspect all
+three crops against the digital capture and driver projection when
+repeating this survey. A colour test alone cannot tell a unit label
+from a preprinted reading.
+
+1. Split triangles by shared indices. For each component keep one
+   texel of filter support around the page coordinates and round the
+   crop out to whole 4 by 4 BC3 blocks. Reject crops crossing the page
+   or exceeding the existing 512 square atlas. Apply the literal
+   reader above to the crop. For instance, the RX-7's fractional
+   background edges are all outside its crop.
+2. Require one native image on a uniform literal backing with a
+   separate bound FastTextBlock or rotated Image at the stop. Leave
+   that layer and all later content out. Neither the binding nor the
+   angle supplies a reading. This conservative subset can miss other
+   usable art behind unsupported nodes. Do not guess their bounds.
+3. A capture checks only one channel. Restrict the composite to one
+   foreground colour over the base. Take the RGB at maximum red as
+   the foreground, requiring red to increase. For each pixel intersect
+   the coverage intervals for all three channels with [0,1]. A channel
+   must satisfy `abs(base + coverage * (ink - base) - byte) <= 0.5`
+   from rounding to a byte. Keep the original composite bytes.
+4. For native (Clio) or half resolution (both Mazdas) compare the red
+   plane at the corresponding 1×1 or 2×2 source blocks. Require all
+   texel centres in a block inside the triangle union and the whole
+   block at the same red endpoint. Require an exact match on **every**
+   solid foreground block and at least one matching background block.
+   Later layers can cover background. No capture pixels enter the DDS.
+
+| Car | Crop x, y and size | Faces | Matching foreground | Matching background |
+| --- | --- | ---: | ---: | ---: |
+| MAZ_MX5_16 | 216,232 264×372 | 29 of 49 | 584/584 at 255 | 18,540/18,744 at 28 |
+| MAZ_RX7_97 | 528,332 224×88 | 10 of 10 | 11/11 at 228 | 3,258/4,225 at 60 |
+| REN_Clio197_07 | 588,384 104×92 | 20 of 40 | 186/186 at 253 | 7,002/7,002 at 0 |
+| FIA_124Spider_17 control | 216,224 260×384 | 0 moved | 0/580 at 255 | 0/19,193 at 28 |
+
+The Fiat's similar artwork fails this check. The I-PACE cluster
+already exceeds the tile width and needs fractional placement. Keep
+the old material on a missing or ambiguous result (including multiple
+passing islands), an existing digital plan or a host without the
+needle path. The generic material survey still sees the source
+shader. Check `cockpit.interior.digital_displays` for the actual draw.
+
+### DSF binding and reproduction
+
+Cull with the original opaque geometry in place. Removing 29 faces
+before culling raised the MX-5's retained triangle count from 54,395
+to 54,801 even before adding those faces back. Transfer just the surviving
+faces of the island, preserving positions and winding. All 59 decoded
+faces have `cross(b-a,c-a) dot (eye-a) > 0`, the orientation used by
+`digital_dash._oriented_fan`. Keep the original chase geometry. Put
+the crop at (0,0) with UV = (pageXY - cropOrigin) / 512 and slot (5,0)
+in the [Volt draw](cockpit.md#digital-displays). One opaque single-mip
+sRGB BC3 texture and the new draw cost 266,240 archive bytes per car
+in the five paired builds. No scale change or live field is supplied.
+
+Run `uv run dsff fh4 build $cars --db $db --car $name --out $dir` per
+car with the readable Steam media and database. The paired spool 1
+builds in `out/islands/base965` and `out/islands/final` differ only in
+VEHC kind 1 on those three cars. The Fiat and I-PACE match on all
+kinds. Camera and dial calibrations match on all five. Group the
+DashboardInstrument vertex bytes by the two half floats at +12.
+Slots (1,0) and (2,0) match byte for byte including UVs, with
+186/186 vertices on the MX-5 and 296/298 on the Clio.
+This RX-7 had neither live channel. Slot 5 adds 31, 12 and 21 vertices
+respectively for MX-5, RX-7 and Clio.
+
+For an offline visibility check load each archive with
+`car_render.load_scene` (entry interior, physical=True) and rasterise
+at `render_compare.cockpit_camera({"entry": report})`, 1280 by 720.
+Count pixels whose nearest opaque triangle has the reported digital
+material UID. For the paired day_lit illustration the local diagnostic
+samples only that UID unlit, with bilinear interpolation of the four
+sRGB-decoded neighbours at `UV * 512 - 0.5`. The stock renderer treats
+it as ordinary trim. The two Mazdas change 3,439 and 604 pixels, all
+on those faces. The Clio changes zero. Its 74 int_simpleglass faces
+draw opaque in front of the dials (#967). Hiding just those faces on
+both sides exposes the new outline, 8,059 pixels on the lower panel
+in the 720 by 400, 15 degree detail from the same eye.
+
+See `out/islands/` locally for `final-survey.log`, `verify.log`,
+`render-final.log`, `controls-final.log`, `dials.log`, `face-final.log` and
+`gauges.jpg`. This checks archive geometry and offline visibility.
+Runtime sampling, illumination and motion still need a driving check.
+Gear, temperature, distance and fuel readings remain open in #935.
