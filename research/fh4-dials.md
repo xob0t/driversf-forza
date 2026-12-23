@@ -258,3 +258,88 @@ Local evidence under `out/day` includes `sampler.log`, `verified.jsonl`,
 `guarded.log`, `base`, `after`, `base2`, `after2`, `rc.log`, `rc2.log`,
 `views.log`, `ident.log`, `show.log`, `match.log`, `filter-asc.log`,
 `filter-packed.log`, `eye.log`, `opposite.log`, `packed.jpg` and `other.jpg`.
+
+### Native scale check for the 22 periodic faces
+
+Both FH4 build and fleet go through `build.fh4.run`. It supplies
+`--vehicle-buffer` and no MDXN limit. `port_car.build_limits` then
+allows at least PLUGIN_READ_BUFFER (0x2000000) for both entries.
+`primary_atlas_size` selects HD_ATLAS_SIZE (2048 × 2048) once before
+the retry loop. The FH4 commands expose no smaller buffer, atlas size
+or quality switch. Retrying coarser geometry keeps these dimensions.
+The separate `Texturing._pack` search can still reduce region scale
+if the rectangles do not fit.
+
+On 4faf5cd4, read the 22 stock scenes above with `fh4.read_car`. Inside
+`fm.scene_atlas`, run `Texturing.plan` on the unculled cockpit at LOD 0
+with `classify_cockpit` and `CockpitOptions.atlas_weights`, and on
+`decals.prepare_body` with wheels, native decals and optics. All 22
+have LODs 1–5. Only LOD 1 has the exterior dial. Taking the union of
+full, shadow and exterior LODs across the retry ladders leaves three
+sets with dials, {1,3,4,5}, {1,4,5} and {1,5}. All 66 chassis plans
+kept nodamage at 1×. All 22 cockpit plans kept interior at 1×.
+These are source plans. Culling, needle cells and geometry retries
+can change the final layout. Source rectangles, sizes and scales
+matched the saved Vanquish, F12 and Capri dial blocks on both sides.
+Some cockpit destinations differed.
+
+Match each indexed face to the planned source rectangles, 35 per
+atlas type for the first LOD set. With 1× scale the padded reads
+are [src.min − PAD, src.min − PAD + size). All fit. The Cherokee
+and Golf touch the left edge. The Camaro's 1080 × 1024 window supplies
+[2,1074) × [0,1024), exactly the full height. A single Camaro stock
+conversion confirmed those bounds and 1× in both encoded layouts.
+The captured DDS payloads match the archive. All 1,097,728 RGB texels
+per padded block match periodic source indexing before compression.
+
+This does not guarantee padding at lower scales. Forcing a hypothetical
+0.5× dial scale would extend at least one padded read outside each of
+the 22 windows. No supported downscaling failure was reproduced.
+Recheck the source footprint if packing pressure or the FH4 atlas
+options change. Local logs are in `out/bc1` under `scalecheck.log`,
+`lods.log`, `edge.log` and `layouts/edge`.
+
+## BC1 daytime faces (#986, confirmed static)
+
+The eight remaining non-BC7 Gauges misses all have native BC1 at
+t16. Inspect the TXCH metadata of the TXCB blob in each swatch.
+Width and height are at 24 and 28. Transcoding at 40 and encoding
+at 64 are both zero. Colour profile at 48 selects DXGI 71
+(BC1_UNORM, 0) or 72 (BC1_UNORM_SRGB, 1) in the pinned
+`carbin_importer.Texture.deserialize`. Offset 76 is the compressed
+base size, W × H / 2 here. The TXCB bytes match the generated DDS
+payload following the DX10 header. Require a complete base level.
+
+Check every block independently. Expand both little-endian RGB565
+endpoints by bit replication. The low two selector bits address
+the first pixel, then proceed in row order. For endpoint 0 greater
+than endpoint 1 the remaining entries are the two opaque 2:1 and 1:2
+interpolants. Otherwise use the midpoint and transparent black.
+Integer division rounding down matches Pillow on all eight maps.
+Retag 72 as 71 only for the decoder, as in `Sheets.texture`. Preserve
+the original format for the shader transfer. The four-colour block
+with endpoints 0xf800 and 0x07e0 gives stored RGB (170,85,0) at
+index 2. The existing linear clamp and DSF sRGB encoding give
+(213,156,3) for 71 and (170,85,3) for 72. The alpha gate still
+applies to the whole decoded image.
+
+All eight have one DriverEye Gauges instance with a free slot,
+pass 0x38, R16G16_UNORM UV0, unit tiling and exterior LOD 1.
+Their `int_gauges` t16/t17 bindings and controller 46 distinguish
+base colour from lighting. Each source projection shows printed
+artwork. Only five pass the existing allocation and alpha checks.
+
+| Stock cars | t16 | Result |
+| --- | --- | --- |
+| AUD_2_SportQuattro_86 | 72 | 1056 × 548 periodic. The same `_lite` file is bound at **both** t16 and t17 |
+| BEN_ContinentalGTS_13, BEN_ContinentalGTS_HE_13 | 71 | 1036 × 1020 periodic. A separate CenterStack instance shares the image |
+| PAG_Huayra_12, pag_huayra_16 | 72 | 512 × 512 inset. Identical t16 payloads, distinct BC7 t17 maps |
+| BMW_850CSi_96 | 71 | 155,808 transparent texels, including actual UV samples |
+| LR_Defender_97, VAU_CorsaVXR_09 | 71 | Padded periodic heights 1028 and 1032 exceed 1024 |
+
+Three-colour blocks alone do not imply a cutout. Only the BMW
+actually selects transparent black. On the same barycentric test
+as above with denominator 16, five of its 14,382 samples reach zero
+alpha and another 20 interpolate partial alpha. The five accepted
+draws are fully opaque. Their 171,054 points match the day transfer
+with periodic source indexing within 8e−12 encoded byte levels.

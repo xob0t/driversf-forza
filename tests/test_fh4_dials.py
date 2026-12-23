@@ -1,4 +1,4 @@
-"""Printed FH4 gauge faces. Synthetic meshes and BC7 blocks only."""
+"""Printed FH4 gauge faces. Synthetic meshes and BC1/BC7 blocks only."""
 
 import struct
 import unittest
@@ -22,6 +22,15 @@ def texture(fmt=98, alpha=254):
 
     header = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
     return header + block((0, 64, 254)) + block((128, 0, 64))
+
+
+def bc1(fmt, *, last=2):
+    header = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
+    # RGB565 red > green, all four selectors. Blue < red uses the
+    # three-colour palette with index 3 reserved for transparent black.
+    four = struct.pack("<HHI", 0xF800, 0x07E0, 0xE4E4E4E4)
+    three = struct.pack("<HHI", 0x001F, 0xF800, 0x2AAAAAAA | last << 30)
+    return header + four + three
 
 
 def part(kind="Gauges", path="odd.swatchbin", shader="int_gauges"):
@@ -50,6 +59,24 @@ def planned(*parts, data=None):
 
 
 class PrintedDials(unittest.TestCase):
+    def test_bc1_colour_profiles_and_three_colour_palette(self):
+        for fmt, high, low, mid in ((71, 213, 156, 187), (72, 170, 85, 127)):
+            data = bc1(fmt)
+            image = fh4_dials.decode_face(data, (8, 4))
+            self.assertEqual(image.getpixel((0, 0)), (225, 3, 3, 255))
+            self.assertEqual(image.getpixel((2, 0)), (high, low, 3, 255))
+            self.assertEqual(image.getpixel((3, 0)), (low, high, 3, 255))
+            self.assertEqual(image.getpixel((7, 3)), (mid, 3, mid, 255))
+            self.assertIsNone(fh4_dials.decode_face(bc1(fmt, last=3), (8, 4)))
+
+    def test_face_requires_supported_complete_base_level(self):
+        for data in (bc1(71), bc1(72), texture(), texture(99)):
+            for end in (0, 128, 147, 148, len(data) - 1):
+                self.assertIsNone(fh4_dials.decode_face(data[:end], (8, 4)))
+            self.assertIsNone(fh4_dials.decode_face(data, (4, 4)))
+        for fmt in (70, 74, 75, 77, 78, 80, 97):
+            self.assertIsNone(fh4_dials.decode_face(texture(fmt), (8, 4)))
+
     def test_periodic_window_includes_padded_regions(self):
         model = part()[1]
         mesh = model.meshes[0]

@@ -1,9 +1,43 @@
-"""Periodic t16 windows for printed int_gauges faces. See research/fh4-dials.md."""
+"""Daytime t16 artwork for int_gauges faces. See research/fh4-dials.md."""
 
+import io
+import struct
 from dataclasses import dataclass
 
 import numpy as np
 from PIL import Image
+
+from dsfforza.convert import paint
+
+
+def decode_face(data, capacity):
+    """Decode the complete native t16 base level with the t17 controller off."""
+    from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
+
+    # DDS magic, 124-byte header and 20-byte DDS_HEADER_DXT10. The reader
+    # maps TXCH encoding 0/9 and colour profile 0/1 to these DXGI formats.
+    if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    h, w = struct.unpack_from("<II", data, 12)
+    if fmt not in (71, 72, 98, 99) or not 0 < w <= capacity[0] or not 0 < h <= capacity[1]:
+        return None
+    # Each 4x4 block is 8 bytes for BC1 or 16 for BC7.
+    block_bytes = 8 if fmt in (71, 72) else 16
+    if w % 4 or h % 4 or len(data) < 148 + (w // 4) * (h // 4) * block_bytes:
+        return None
+    if fmt == 72:
+        # Pillow needs the BC1_UNORM tag to return the stored sRGB bytes.
+        data = bytearray(data)
+        struct.pack_into("<I", data, 128, 71)
+    image = Image.open(io.BytesIO(data)).convert("RGBA")
+    if image.getextrema()[3][0] < PAINT_THROUGH_ALPHA:
+        return None
+    # The PS clamps in linear light. Encode for DSF's sRGB sampler and
+    # preserve t16.a independently, including BC1 three-colour blocks.
+    linear = [paint.srgb_to_linear(i / 255) if fmt in (72, 99) else i / 255 for i in range(256)]
+    rgb = [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
+    return image.point(rgb * 3 + list(range(256)))
 
 
 @dataclass(frozen=True)
