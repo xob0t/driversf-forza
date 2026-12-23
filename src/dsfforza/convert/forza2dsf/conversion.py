@@ -23,6 +23,7 @@ from dsfforza.convert.forza2dsf.entry import (
     rebuild_drsp,
     rebuild_modl,
     split_rear_wheel,
+    split_wheel_hubs,
 )
 from dsfforza.convert.forza2dsf.geometry import add_geometry
 from dsfforza.convert.forza2dsf.lamp_lods import draw_body
@@ -167,6 +168,28 @@ def _rear_wheel_for_lods(scene, lods):
     return getattr(scene, "rear_wheel", None)
 
 
+def _side_wheels(car, rear, lods):
+    """Fork only the actual axle template for this attempt. FH4 rotors are already in it."""
+    from dsfforza.convert import fh4_spinners
+
+    sides = {}
+    for corner, spinner in getattr(car.scene, "right_spinners", {}).items():
+        wheel = (rear or car.wheel) if corner == "RR" else car.wheel
+        drawn = {wheel_lod(wheel, lod) for lod in lods}
+        if (section := fh4_spinners.substitute(wheel, spinner, drawn)) is not None:
+            sides[corner] = [section]
+    return sides
+
+
+def _part_arch(arches, axles, sides, kind, part):
+    axle = axles.get((kind, part), "both")
+    arch = arches[axle]
+    if axle == "both" or not any(k == kind and axles[k, p] == axle for k, p in sides):
+        return arch
+    # wheel_arches builds each pair in DSF +X, -X order (left, right).
+    return replace(arch, hubs=(arch.hubs[1 if (kind, part) in sides else 0],))
+
+
 def convert(
     stream,
     full: Entry,
@@ -229,6 +252,28 @@ def convert(
                 f"(full {rear_split['full'][0]} -> {rear_split['full'][1]}, exterior "
                 f"{rear_split['exterior'][0]} -> {rear_split['exterior'][1]})"
             )
+    # Independent parts require two resolved axle templates and both entries.
+    # Loose disc rotors/calipers use an axle-wide bake and stay on the original route.
+    sides = {}
+    split_parts = {}
+    if (
+        getattr(scene, "right_spinners", None)
+        and opts.textures
+        and not opts.skip_full
+        and opts.split_rear_wheel
+        and interior is not None
+        and not car.rotors
+    ):
+        sides = _side_wheels(car, rear_wheel, swapped)
+        split_parts = split_wheel_hubs(stream, full, exterior, interior, seed, corners=tuple(sides))
+        if split_parts:
+            hw = read_wheels()
+            log(f"handed wheel spinners (full, exterior): {split_parts}")
+        else:
+            sides.clear()
+    right_parts = {
+        (kind, p): corner for corner, pair in split_parts.items() for kind, p in zip((0, 2), pair, strict=True)
+    }
     # The ground the engine counts camera heights from stays the host's as shipped.
     from dsfforza.convert import vehicle_cameras
 
@@ -268,6 +313,8 @@ def convert(
         wheel_skies."""
         from dsfforza.convert.forza2dsf.wheels import PLAIN_ROTOR_MAX_TRIANGLES, _rotor_triangles
 
+        if (kind, part) in right_parts:
+            return sides[right_parts[kind, part]]
         axle = "rear" if hw.axles.get((kind, part)) == "rear" else "front"
         wheel = rear_wheel if rear_wheel is not None and axle == "rear" else car.wheel
         use_rotors = bool(opts.brake_rotors) and opts.brake_rotors != "none"
@@ -324,6 +371,11 @@ def convert(
             rear_blur = wheel_blur_section(rear_wheel, rear_lods, rear_centre)
             if rear_blur is not None:
                 rear_wheel = [*rear_wheel, rear_blur]
+        for corner, wheel in sides.items():
+            centre = rear_centre if corner == "RR" else dims.tyre_centre
+            disc = wheel_blur_section(wheel, {wheel_lod(wheel, lod) for lod in swapped}, centre)
+            if disc is not None:
+                wheel.append(disc)
         blur_lods = set(swapped.values())
         blur_key = ("blur_disc", tuple(sorted(blur_lods)))
         if rcache is not None and blur_key in rcache:
@@ -367,6 +419,8 @@ def convert(
         }
     }
 
+    if right_parts:
+        report["placement"]["spinner_parts"] = split_parts
     if rear_wheel is not None:
         report["placement"]["rear_model"] = {"radius": model_radius, "width": model_width, "centre": rear_centre}
 
@@ -678,7 +732,8 @@ def convert(
         if scene is not None:
             from dsfforza.convert import fh4_emblems
 
-            fh4_emblems.plan(artwork, *wheels)
+            # Include the new CH2 routes without counting duplicate rims in the shared atlas.
+            fh4_emblems.plan(artwork, [*wheels[0], *(wheel[0] for wheel in sides.values())], wheels[1])
         if brakes:
             calipers.plan(artwork, car.folder, brakes)
         report["decals"] = artwork.report()
@@ -895,7 +950,7 @@ def convert(
                     place,
                     wheel=True,
                     wheel_fit=part_fit(0, wheel_part),
-                    wheel_arches=arches[hw.axles.get((0, wheel_part), "both")],
+                    wheel_arches=_part_arch(arches, hw.axles, right_parts, 0, wheel_part),
                     wheel_source_sections=lambda at, wp=wheel_part: wheel_sections(
                         0, wp, at, finest=True, record=False
                     ),
@@ -1083,7 +1138,7 @@ def convert(
                     place,
                     wheel=True,
                     wheel_fit=part_fit(2, wheel_part),
-                    wheel_arches=arches[hw.axles.get((2, wheel_part), "both")],
+                    wheel_arches=_part_arch(arches, hw.axles, right_parts, 2, wheel_part),
                     wheel_source_sections=lambda at, wp=wheel_part: wheel_sections(
                         2, wp, at, finest=True, record=False
                     ),

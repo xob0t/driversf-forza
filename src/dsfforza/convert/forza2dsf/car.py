@@ -43,6 +43,7 @@ class SceneInputs:
     digital_panel: object | None = None  # FH4 printed instrument markings
     exterior_backing: list = field(default_factory=list)  # drawn only after damage assignment
     door_panes: frozenset[str] = frozenset()  # ordinary FH4 panes rigidly attached to a front door
+    right_spinners: dict[str, carbin.Section] = field(default_factory=dict)  # RF/RR, only the handed CH2 draws
 
 
 @dataclass
