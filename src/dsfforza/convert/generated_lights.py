@@ -262,7 +262,7 @@ def _first_tail(h: upvh.Hierarchy) -> bytes:
     return rows[-1][-16:]
 
 
-def _first_entries(plan: lights.LampPlan, by_key: dict, h: upvh.Hierarchy) -> list[Entry]:
+def _first_entries(plan: lights.LampPlan, by_key: dict, h: upvh.Hierarchy) -> tuple[list[Entry] | None, str | None]:
     """Without a donor switch, leave unproven groups unlit. Never borrow a new ID."""
     # Check the original export before conversion can add panel tracks.
     # The last-vector copy holds on all 131 untracked exports with the
@@ -291,11 +291,17 @@ def _first_entries(plan: lights.LampPlan, by_key: dict, h: upvh.Hierarchy) -> li
             entries.append(Entry(parent, lamp))
     if not entries:
         raise UnsupportedError("no independent groups")
-    if _coincident_flares(entries):
-        raise UnsupportedError("coincident flare positions")
+    # HEAD (0x01) gains a flare when promoted to HEAD_DAYTIME (0x1D).
     plan.set_daytime(order, [e.lamp for e in entries])
+    if _coincident_flares(entries):
+        # The ordinary donor fallback would promote the heads again with
+        # zero owners. Leave every group off and unassigned instead.
+        for lamp in order:
+            lamp.daytime = False
+        plan.unlit = [lamp.key for lamp in order]
+        return None, "coincident flare positions"
     plan.unlit = unlit
-    return _install(plan, entries, {})
+    return _install(plan, entries, {}), None
 
 
 def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list[Entry] | None, str | None]:
@@ -307,7 +313,7 @@ def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list
             h = upvh.parse(data)
             by_key = parents(plan, damage, chase)
             if not h.counts["lights"]:
-                return _first_entries(plan, by_key, h), None
+                return _first_entries(plan, by_key, h)
             if len(by_key) <= MAX_LIGHTS and None not in by_key.values():
                 guarded = guard_front(plan, by_key, data)
                 reason = f"preserved front parents {list(guarded)}" if guarded else None

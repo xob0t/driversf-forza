@@ -428,6 +428,23 @@ class FirstLights(unittest.TestCase):
             self.assertEqual(r.raw[0x32:0x44], b"\xff" * 10 + b"\0\0" + b"\xff" * 6)
             self.assertEqual(r.raw[0x0C:0x14], bytes(8))
 
+    def test_daytime_head_and_indicator_coincide_in_packed_table(self):
+        head = lamp(lights.HEAD, front=True)
+        indicator = lamp(lights.INDICATOR, front=True)
+        # Distinct centres round to the same float32 position. Only the
+        # daytime switch makes the head a second flare at that point.
+        indicator.measure(1, 1.0, (0, 0, 2 + 2**-24), (0, 0, 1))
+        self.assertNotEqual(head.table_position, indicator.table_position)
+        plan, entries, reason = self.assign(self.data, [(head, [self.front]), (indicator, [self.front])])
+        self.assertEqual(reason, "coincident flare positions")
+        self.assertIsNone(entries)
+        self.assertFalse(plan.slots)
+        self.assertCountEqual(plan.unlit, [head.key, indicator.key])
+        self.assertFalse(head.daytime)
+        self.assertIsNone(head.light_id)
+        self.assertIsNone(indicator.light_id)
+        self.assertEqual(plan.patch_upvh(self.data), self.data)
+
     def test_no_proven_parent_or_padding_keeps_empty_table(self):
         unknown = bytearray(self.data)
         unknown[upvh.HEADER_SIZE + 0x44] = 0

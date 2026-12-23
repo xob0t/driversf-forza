@@ -1328,8 +1328,11 @@ its first light.
 **Ownership.** A zero-row host has no switch to borrow. Keep each
 unanimous damage assignment on a [verified front path or rear part](mixed-lights.md),
 including rear chassis. Leave conflicts and front chassis groups unlit.
-Apply the ordinary daytime decision with only the new owners. Keep the
-empty allocation on overflow, coincident flares or no eligible group.
+Apply the ordinary daytime decision with only the new owners before
+checking for coincident float32 flare positions. Driver's flare masks
+at `008E65D0` exclude head type `0x01` and include its daytime type
+`0x1D`. On a collision discard the promotion and leave every group
+unassigned. Overflow and no eligible group also keep the empty table.
 Each new ID costs 80 bytes for its leaf and 64 for its row before
 archive alignment.
 
