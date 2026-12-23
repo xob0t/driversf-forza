@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_lamps, fh4_paint, paint
+from dsfforza.convert import active_aero, fh4_emblems, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
@@ -58,6 +58,7 @@ def reader():
     # The importer keeps views into parent BytesIO streams. Keep the backing bytes alive instead.
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
     fh4_lamps.bind(ns)
+    fh4_emblems.bind(ns)
     fh4_paint.bind(ns)
     return ns
 
@@ -1236,11 +1237,12 @@ def indicator_faces(xyz, indices):
             yield "indicator_" + side, used, local
 
 
-def add(sections, name, lod, tech, vertices, indices):
+def add(sections, name, lod, tech, vertices, indices, *, emblem=None):
     zero = (0.0, 0.0, 0.0)
     sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
     pool = sec.lod_vertices if lod else sec.lod0_vertices
-    sub = carbin.SubSection(tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist())
+    args = tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist()
+    sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
     pool.extend(vertices)
     sec.subsections.append(sub)
 
@@ -1645,7 +1647,14 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
         uv = sheets.solid(colour, len(xyz))
     else:
         uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
-    vertices = [carbin.Vertex(tuple(p), u, u, tuple(n)) for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)]
+    uv1 = uv
+    if getattr(mat, "wheel_emblem", None) is not None:
+        # Stash the source UV0 for the sharp draw in the spare channel.
+        # process_mesh already applied the mesh transform and flipped V.
+        uv1 = [(u, 1 - v) for u, v in model.uvs[0][start : start + len(xyz)]]
+    vertices = [
+        carbin.Vertex(tuple(p), u, v, tuple(n)) for p, n, u, v in zip(xyz.tolist(), nrm.tolist(), uv, uv1, strict=True)
+    ]
     return xyz, vertices, indices, heater
 
 
@@ -1699,7 +1708,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
                         add(sections, name, lod, side, subset, local)
                 continue
             for lod in lods:
-                add(sections, name, lod, tech, vertices, indices)
+                add(sections, name, lod, tech, vertices, indices, emblem=getattr(mat, "wheel_emblem", None))
             if driver and kind == "Dash" and part in inputs and part in pivots:
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
