@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
@@ -51,6 +51,32 @@ class FrontInserts(unittest.TestCase):
         parts = [self.door, self.pane, self.insert, self.part("Windows", "glasslf", self.pane[1].materials[0], mask=8)]
         self.assertEqual(fh4_glass.front_inserts([*parts, coarse], set()), {"glasslf"})
         self.assertFalse(fh4_glass.front_inserts([*parts, coarse, coarse], set()))
+
+    def test_read_parts_joins_both_views_without_promoting_trim_or_other_doors(self):
+        scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
+        inner = material("pane", "car_window_interior")
+        trim = material("frame", "int_simplediffuse")
+        parts = [
+            self.part("Windows", "glasslf", self.edge, groups=3),
+            self.part("Windows", "glasslf", trim, render_pass=0x11),
+            self.part("InteriorWindows", "glasslfint", inner, groups=2),
+            self.part("Windows", "glassrf", self.edge),
+            self.pane,
+            self.door,
+        ]
+        models = [(*part, 0, False) for part in parts]
+        sections, cabin = {}, {}
+        triangle = (None, [None] * 3, np.arange(3), False)
+        with patch.object(fh4, "models", return_value=models), patch.object(fh4, "mesh_data", return_value=triangle):
+            fh4.read_parts(
+                None, scene, (0, 1), None, Mock(), sections, cabin, {}, has_clips=False, hidden=(), inputs={}
+            )
+        for view, lod in ((sections, 1), (cabin, 0)):
+            panel = view["glassLF_fh4"]
+            self.assertEqual([(s.material, s.lod) for s in panel.subsections], [("window", lod)] * 2)
+            self.assertNotIn("glassRF_fh4", view)
+        self.assertEqual([s.material for s in sections["glassLF"].subsections], ["dsf_trim_art"])
+        self.assertEqual(set(cabin), {"glassLF_fh4"})
 
     def test_transmission_uses_rgb_and_separate_opacity(self):
         parts = [self.insert, self.pane, self.door]

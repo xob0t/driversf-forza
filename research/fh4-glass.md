@@ -867,3 +867,27 @@ parameters and opposite winding. Their projected footprints overlap
 separation 1.14–1.59 mm. The outlines differ. Dropping either loses
 coverage and keeping both doubles the two-sided layer over most of it.
 This leaves eight skipped and 17 solid draws across four cars.
+
+### Door links and shatter
+
+Changing the material alone leaves four of the Diablo's 208 LOD1
+insert triangles per side on the chassis. On the Deberti it leaves
+all 64 per side there. Use the paired front-door section from #941
+for the insert and the selected glass of that position. The section
+uses host role 31 or 32, with one `side_front` UV frame. Keep the
+driver selection, including the Deberti's two dual-view draws.
+Semantic 9 byte 0 follows the swinging panel and byte 1 selects its
+damage state. The clean exterior has only merged geometry. In the
+full entry the UPVH door record also identifies a separate MODL part.
+
+Sample band 3 of the vanilla glass texture with `glass.panel_looks`
+(28 samples per triangle, blue ≥ 3 survives). For the Audi right
+mask 4, the 35 `car_window/window_gls` triangles originally split
+18 on chassis (0, 0) and 17 on door (7, 8). Each group's own centre
+retained 1/28 and 1/130 respectively. Over the whole pane's centre
+the same geometry retains 2/171 before and after, with all triangles
+now on the door. The new Audi insert only draws in the clean
+exterior. Its samples all fall in the hole when the band changes.
+For context the same mask and central test on vanilla front doors
+gives 1/175 on 147, 2/153 on 227 and 5/95 or 6/95 on 212. These
+counts are a check on the existing DSF mapping.
