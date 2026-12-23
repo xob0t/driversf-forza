@@ -210,6 +210,78 @@ on 392 cars, 1,459 on other pairs and 866 mixed. This estimates
 scope only. For example, the older Hoonicorn predicts 135 triangles
 across these levels and the current conversion adds 225.
 
+### Closed trim returns (confirmed static, #966)
+
+The same stock Platform mesh splits some returns at hard edges. In
+the Integra clean mesh each 12-triangle piece meets three frame edges,
+one undercarriage edge and six edges of the 13- and 56-triangle
+paint-backed returns. On each side of the Bel Air an 11-triangle
+piece meets ten chrome edges and a four-triangle piece meets one
+undercarriage edge. Both also meet the 7- and 27-triangle painted
+returns. Their independent trim contacts and all contacts of those
+returns agree on the chassis.
+
+Keep the index components separate. Each trim piece must have its
+own reversed edge on original trim or chrome and another on a
+directly paint-backed piece of the same mesh. Check pieces joined
+along full edges together. Every trim boundary edge must occur once
+each way at the exact decoded positions. Count all selected draws
+at this level of the attachment, including other sections and meshes
+omitted from the port. Also reject extra contacts on the painted
+anchors, even along edges that look open in the port. Require one
+original chassis assignment for the entire group and its anchors.
+Keep the original winding, split normals and existing atlas cell.
+The same test excludes the Integra's coarse trim next to the mixed
+door and chassis return.
+
+Across the 476 Platform candidates above, 1,132 trim components
+pass the initial topology check at the four standard levels. None
+has an exact boundary edge on another stock body attachment. The
+raw count drops one triangle each on the i8 and i8 Roadster. Their
+five-triangle LOD3 anchor has seven reverse contacts where the
+accepted faces account for six. This leaves 1,130 components in
+966 groups on 202 cars before damage assignment. The older fleet
+s9 check estimates 892 chassis components (5,353 triangles on 179
+cars), 219 mixed and 19 on other pairs. It predicts 56 triangles on
+the Integra, where the actual pre-collapse assignments allow only
+24. See `out/trim966/grid-*.png` for the initial source projections,
+`veto.log` and `finalcounts.log` for the final selection.
+
+Offline pairs against `12dec0e0` in `out/trim966/bound`. Counts are
+additional part-0 triangles and newly covered background pixels in
+fixed 800 × 450 views. The side camera looks along +X at zero pitch.
+
+| Car | 2 | 4 | 8 | 16 | Direct coverage |
+| --- | ---: | ---: | ---: | ---: | --- |
+| ACU_IntegraR_01 | 24 | 0 | 0 | 0 | 2 clean rear, 66 clean side |
+| CHE_BelAir_57 | 30 | 3 | 3 | 0 | 15 clean rear, 3 full rear at mask 4 |
+| DOD_ViperGTSACR_99 | 0 | 12 | 12 | 8 | 48 side at mask 4 |
+| MAZ_RX3_73 | 186 | 0 | 0 | 0 | 4 clean rear |
+| NIS_GTR_17 | 34 | 0 | 0 | 0 | 100 clean side |
+
+All listed pixels hit Platform backing first in the stock exterior
+body projection on the DSF grid. The original clean rear gaps now
+have 127/130 samples covered on the Integra and 30/30 on the Bel Air.
+The Viper's 14 new mask-4 rear pixels have omitted bumper lining
+in front. The side views hide far wheels and unlit far-side lamp
+surfaces. Lamp IDs and all six switch responses stay unchanged there.
+The GT-R's sRGB 15 cell decodes to 16 after packing. The other four
+cars reuse black.
+
+The 338 matching chassis edge pairs across these masks stay joined
+under synthetic 25° hinge rotation and full s12 crush. The Integra
+and GT-R have separate bumper edges coincident on the packed grid.
+Those can move away. The Integra also has four opposite-wound
+triangles against the bumper frame. Original vertices, assignments,
+door tears, UPVH, PDL and cockpit bytes survive. The three host-187
+lamp controls from #981, I-PACE and RX-7 have identical chunks.
+Six views at four masks on the five changed cars and three lamp
+controls retain the same visible lamp IDs and six switch responses
+in all 192 comparisons (`lamps.log`).
+See `boundaries.log`, `nearest.log`, `extra-extranearest.log`,
+`swatches.log`, `damagecheck.log`, `stress.log` and
+`extra-stress966.log` in `out/trim966`.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular

@@ -1,6 +1,6 @@
 """Stock FH4 exterior linings. See research/fh4-views.md, Fender and Platform backing."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 import numpy as np
@@ -50,7 +50,8 @@ def _pieces(xyz, indices):
 
 def _contacts(body, subs, lod, pieces, *, platform):
     # Platform paint returns also meet underbody trim and chrome strips.
-    # Keep those contacts in the ownership vote, never as a sole anchor.
+    # Keep every contact in the ownership vote. A trim-only piece needs
+    # the additional source checks in _platform_trim.
     allowed = {"body_fh4", "dsf_trim_art", "chrome"} if platform else {"body_fh4"}
     wanted = {(a, b) for _, edges in pieces for a, b in edges}
     wanted |= {(b, a) for a, b in wanted}
@@ -64,7 +65,7 @@ def _contacts(body, subs, lod, pieces, *, platform):
                 edge = pool[i].position, pool[j].position
                 if edge in wanted:
                     links[edge].append((sub, k))
-    for tris, edges in pieces:
+    for i, (_, edges) in enumerate(pieces):
         hits = []
         for a, b in edges:
             other = links.get((b, a), ())
@@ -72,8 +73,83 @@ def _contacts(body, subs, lod, pieces, *, platform):
                 break
             hits.extend(other)
         else:
-            if any(sub.material == "body_fh4" for sub, _ in hits):
-                yield tris, hits
+            if hits:
+                yield i, hits
+
+
+def _closed_trim(pieces, contacts, painted):
+    """Each index component needs its own trim and painted-return contacts.
+    Test adjacent trim pieces together so an unowned seam vetoes both."""
+    from dsfforza.convert.damage.parts import part_components
+
+    trim = [i for i in contacts if i not in painted]
+    if not trim:
+        return
+    neighbours = {edge: i for i, (_, edges) in enumerate(pieces) for edge in edges}
+    # Only share a vote along a whole edge, never at a common point.
+    keys = [[frozenset(edge) for edge in pieces[i][1]] for i in trim]
+    groups = defaultdict(list)
+    for i, group in zip(trim, part_components(keys), strict=True):
+        groups[group].append(i)
+    for group in groups.values():
+        anchors = set()
+        for i in group:
+            edges = pieces[i][1]
+            adjacent = [neighbours[b, a] for a, b in edges if (b, a) in neighbours]
+            returns = painted.intersection(adjacent)
+            if not returns or len(edges) != len(contacts[i]) + len(adjacent) or set(adjacent).difference(contacts):
+                break
+            anchors.update(returns)
+        else:
+            yield group, anchors
+
+
+def _source_counts(model, meshes, lod, wanted):
+    """Include omitted draws and other sections of this attachment."""
+    from dsfforza.convert import fh4
+
+    endpoints = {p for edge in wanted for p in edge}
+    counts = Counter()
+    for mesh, _, _, lods, _ in meshes:
+        if lod not in lods:
+            continue
+        xyz, _, _, indices = fh4.decode(model, mesh)
+        points = list(map(tuple, xyz.tolist()))
+        tris = indices.reshape(-1, 3)
+        on_border = np.array([p in endpoints for p in points], dtype=bool)
+        for tri in tris[on_border[tris].sum(axis=1) >= 2].tolist():
+            for a, b in _edges(tri):
+                edge = points[a], points[b]
+                if edge in wanted:
+                    counts[edge] += 1
+    return counts
+
+
+def _platform_trim(model, meshes, lod, pieces, contacts, painted):
+    groups = list(_closed_trim(pieces, contacts, painted))
+    if not groups:
+        return
+    needed = {i for group, anchors in groups for i in (*group, *anchors)}
+    wanted = {e for i in needed for e in pieces[i][1]}
+    counts = _source_counts(model, meshes, lod, wanted | {(b, a) for a, b in wanted})
+    borders = {e for _, edges in pieces for e in edges}
+    valid = set()
+    for i in needed:
+        edges = pieces[i][1]
+        # A paint return can have free edges. No extra face may meet
+        # even those edges if we use the return as a trim anchor.
+        if any(counts[a, b] != 1 or counts[b, a] > 1 for a, b in edges):
+            continue
+        expected = len(contacts[i]) + sum((b, a) in borders for a, b in edges)
+        if sum(counts[b, a] for a, b in edges) == expected:
+            valid.add(i)
+    for group, anchors in groups:
+        if not valid.issuperset((*group, *anchors)):
+            continue
+        # All original trim and paint neighbours must vote for the same
+        # chassis panel. Keep the split vertices and the original winding.
+        hits = [hit for i in (*group, *anchors) for hit in contacts[i]]
+        yield np.vstack([pieces[i][0] for i in group]), hits
 
 
 def collect(kind, model, mask, body, first):
@@ -109,8 +185,15 @@ def collect(kind, model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            for tris, contacts in _contacts(body, body.subsections[first:], lod, pieces, platform=platform):
-                yield Backing(lod, xyz, normals, tris, colour, contacts, chassis_only=platform)
+            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces, platform=platform))
+            painted = set()
+            for i, hits in contacts.items():
+                if any(sub.material == "body_fh4" for sub, _ in hits):
+                    painted.add(i)
+                    yield Backing(lod, xyz, normals, pieces[i][0], colour, hits, chassis_only=platform)
+            if platform:
+                for tris, hits in _platform_trim(model, meshes, lod, pieces, contacts, painted):
+                    yield Backing(lod, xyz, normals, tris, colour, hits, chassis_only=True)
 
 
 def draw(backing, lod, sections, assign, builder, place, textures, roles):
