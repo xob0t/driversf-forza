@@ -306,10 +306,33 @@ def _crop(data, routes):
     return header + data[dds.DDS_HEADER_SIZE : BLOCK_START] + dst.tobytes()
 
 
-def plan(artwork, sections, lods):
-    """Override only the sharp draw. Blur still samples the original rim swatch."""
+def _embossed_draws(data, draws):
+    """Keep draws independent of the unresolved t16 address mode (#919)."""
     from dsfforza.convert import decals
 
+    h, w = struct.unpack_from("<II", data, 12)
+    keep = {}
+    edge = []
+    for sid, (uv, lod) in draws.items():
+        # Mip-zero bilinear samples straddle the edge beyond the first
+        # or last texel centre, even with UVs in [0, 1].
+        pixels = uv * (w, h)
+        if not pixels.size or (pixels < 0.5).any() or (pixels > (w - 0.5, h - 0.5)).any():
+            continue
+        keep[sid] = (uv, lod)
+        # Merging or splitting islands only takes extrema of these boxes.
+        # A crop must also fit the real BC4 padding without wrapping.
+        _, boxes, _, _ = decals._find_wrapped_regions(uv, w, h)
+        origin, size = decals._padded_boxes(boxes)
+        if (origin < 0).any() or (origin + size > (w, h)).any():
+            edge.append(sid)
+    if edge and decals._layout(np.concatenate([uv for uv, _ in keep.values()]), w, h) is not None:
+        for sid in edge:
+            del keep[sid]
+    return keep
+
+
+def _groups(artwork, sections, lods):
     groups = {}
     for section in sections:
         for sub in section.subsections:
@@ -318,11 +341,18 @@ def plan(artwork, sections, lods):
             uv = carbin.pool_arrays(section.vertices_for(sub))[3][sub.tri_array()]
             if not np.isfinite(uv).all():
                 continue
-            # The embossed sampler's edge mode is unresolved. Wrap and
-            # clamp disagree on the Radical's second level (#919).
-            if isinstance(sub.image, Embossed) and ((uv < 0).any() or (uv > 1).any()):
-                continue
             groups.setdefault(sub.image, {})[id(sub)] = (uv, sub.lod)
+    for binding, draws in list(groups.items()):
+        if isinstance(binding, Embossed):
+            groups[binding] = _embossed_draws(binding.mask, draws)
+    return {binding: draws for binding, draws in groups.items() if draws}
+
+
+def plan(artwork, sections, lods):
+    """Override only the sharp draw. Blur still samples the original rim swatch."""
+    from dsfforza.convert import decals
+
+    groups = _groups(artwork, sections, lods)
     if not groups:
         return
     # Install the existing cutouts first so their UIDs stay stable.

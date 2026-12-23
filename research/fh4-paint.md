@@ -436,10 +436,22 @@ retains its original texture and material IDs. This recovers the
 cutout, without reproducing the embossed normal or specular response.
 
 Of 759 stock players, 54 bind this shader on `wheel_emblem` (77
-bindings counting shared wheels once). Seven use embossed symbols
-(ten bindings). Replaying R16G16_UNORM and the first transform matched
-all 34 axle/level draws including both uses of shared rims. Restrict
-the path to UVs inside the sheet. The DeBerti Wrangler rear reaches
+bindings counting shared wheels once). Nine use embossed opacity
+sheets (13 bindings). Seven match `*_symbols_embossed_opac_*` (ten
+bindings). ALF_155_92 (one) and AUD_TypeD_39 (two) instead bind
+`*_symbolsembossed_opac_*`. Keep those three on swatches pending
+separate verification. See `out/wheel-centres/reviewScope.log`.
+
+Replaying R16G16_UNORM and the first transform matched all 34
+axle/level draws on the seven matching players including both uses
+of shared rims. At mip zero, sample positions must lie between the
+first and last texel centres so bilinear filtering stays on the sheet.
+When cropping, the decal packer's
+one-texel expansion, block alignment and BC4 border must also fit
+on the source sheet. Reject each ambiguous draw before packing the
+others. The smallest accepted margin was 6.07 texels on the 2016
+Porsche sheets (512 × 256, maximum V 0.976284, `reviewMargins.log`).
+The DeBerti Wrangler rear reaches
 V 1.00896 at levels 1 and 2. Radical front level 2 reaches U 2.37152
 and V −0.39788. Wrap and clamp disagree on 543 samples in its
 448-square source projection. Leave these draws on the swatch path.
