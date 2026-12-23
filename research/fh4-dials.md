@@ -343,3 +343,72 @@ as above with denominator 16, five of its 14,382 samples reach zero
 alpha and another 20 interpolate partial alpha. The five accepted
 draws are fully opaque. Their 171,054 points match the day transfer
 with periodic source indexing within 8e−12 encoded byte levels.
+
+Repeat the stock DriverEye survey above, comparing `Sheets.plan` on
+eb7fb1e7 and the change. Include all selected attachments for the 65
+cars with a missed draw after the initial inset pass. Only the five
+Gauges draws above change role. The 3,354 indexed corners match the
+predicted sheet coordinates exactly. All 3,216,416 window texels
+match the independent decode and transfer. The 92 existing BC7
+faces retain identical RGBA. Both Continental CenterStack bezels
+(28 triangles each) keep the interior role and original sheet UVs,
+as does the 2016 Huayra's separate 90-triangle label. Coverage rises
+from 595 to 600 of 647 draws, from 574 to 579 of 604 cars. The 47
+outstanding draws on 41 cars include 21 Dash draws.
+
+### Packed BC1 comparisons
+
+Repeat the fleet and merge procedure above in two groups, assigning
+IDs from 1 in each. The first group in order is both Continentals,
+both Huayras, BMW, Defender and Corsa in table order within each pair.
+The second is AUD_2_SportQuattro_86, ASC_KZ1R_12 and CHE_CamaroIROCZ_90.
+Use 4faf5cd4 as the first baseline and eb7fb1e7 as the second, so both
+Audi builds include the right door insert from #1001. The intervening
+rear lining and glass changes affect none of the first group.
+
+All 20 builds linted. BMW, Defender, Corsa, inset Ascari and periodic
+Camaro have identical CHNK bytes. `render_compare diff` detects the five
+expected changes. The 2012 Huayra reports gauges (90% day, 86% dark)
+and the Audi cockpit (3% each). Their reference caches are FH1 and FM4
+respectively. Neither Continental nor the 2016 Huayra has a cache.
+Compare the packed DSF scenes directly as above for all five.
+
+| Car | Matching triangles per atlas | Day face pixels | Other cockpit pixels day / dark | Rear three-quarter day face / other |
+| --- | ---: | ---: | ---: | ---: |
+| Continental | 124 | 7658 | 11 / 11 | 0 / 0 |
+| Continental HE | 124 | 7658 | 11 / 9 | 0 / 0 |
+| Huayra 2012 | 100 | 5121 | 9 / 9 | 4 / 0 |
+| Huayra 2016 | 100 | 5631 | 1 / 1 | 8 / 0 |
+| Audi | 670 | 6464 | 102 / 94 | 43 / 1 |
+
+At 800 × 450 all visible face pixels change. Other changes are small
+strokes on symbols, including wheel and console markings. All their
+decoded base footprints agree under whole-block translation, with
+binary16 residuals up to 0.5 texel. No complete readable label was
+lost in the crops. No other exterior views change. Both Audi side
+views at ±90° match. Compare the indexed vertex bytes and material
+UIDs of every glass submodel by entry, part and mask. All 5,370 Audi
+glass triangle records agree, including the door and damage channels.
+The CenterStack draws still use their original materials. Their solid
+cells move during packing but every corner samples the same RGBA.
+
+All VEHC sizes, UPVH, VO3D, needle IDs and pose stay fixed. The Audi
+has no driven needle IDs on either side. These are static markings.
+The central digital screens and the t17 illumination state remain open.
+The captured DDS payloads match the archives. All dial regions stay
+at 1×. Every packed corner matches the binary16 prediction and all
+padded RGB matches source indexing before compression.
+
+Repeat the fixed-layout filter experiment above. The five faces match
+the isolated reference through mip 1. BC blocks can cross the padded
+rectangle at mip 2 and taps at mip 3. In table order, replacing unrelated
+art changes 7/7/27/0/69 estimated face pixels at 720p and 5/5/0/0/30 at
+1080p by at least one encoded level. Replacing just the dial regions
+changes 46/46/1/6/40 other pixels at 720p and 1/1/0/1/31 at 1080p.
+These are filter estimates, separate from the actual image differences.
+
+Local evidence under `out/bc1` includes `source.log`, `compare.log`,
+`verified.jsonl`, `base`, `after`, `baseA`, `afterA`, `rc`, `rcA`,
+`controls.log`, `show.log`, `stack.log`, `glasscheck.log` and paired
+`match`, `views`, `filters`, `eye` and `opposite` logs (suffix A for Audi).
+See #986 for the eight source projections and packed comparisons.
