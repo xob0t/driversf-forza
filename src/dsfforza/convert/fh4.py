@@ -1047,6 +1047,7 @@ class Sheets:
         self.counts = defaultdict(int)
         self.unresolved = set()
         self.printed_gauge = None
+        self.gauge_window = None
 
     def plan(self, parts, panes):
         # Count actual source images before allocating any UVs. A family owns
@@ -1080,6 +1081,8 @@ class Sheets:
         self.plan_lenses(existing, candidates)
 
     def plan_gauge(self, model, mesh, mat, paths):
+        from dsfforza.convert.fh4_dials import gauge_window
+
         fields = mat.params.parameters
         path = getattr(fields.get(DIFFUSE), "path", None)
         # int_gauges.shaderbin CBMP 0x5e4, diffuse tiling at byte 16.
@@ -1089,8 +1092,15 @@ class Sheets:
             return  # The draw already has a different allocation.
         _, x, y, w, h = ART["gayge_001"]
         image = gauge_face(self.ns, path, (w, h))
-        if image is None or not inset_lens_uv(model, mesh, image.size):
+        if image is None:
             return
+        if not inset_lens_uv(model, mesh, image.size):
+            # int_gauges samples t16 with s1 (LinearWrap). Keep the original
+            # placement of inset faces and repeat only when a footprint crosses.
+            self.gauge_window = gauge_window(model, mesh, image.size, (w, h))
+            if self.gauge_window is None:
+                return
+            image = self.gauge_window.repeat(image)
         # Another attachment may sample this same file with different UVs.
         self.printed_gauge = mat
         self.images[x, y] = image
@@ -1204,6 +1214,8 @@ class Sheets:
                     im.putalpha(src.convert("L"))
                 self.images[x, y] = im.resize((w, h), Image.Resampling.LANCZOS)
             uv = np.asarray(model.uvs[0][start : start + count], dtype=float) if samples is None else samples
+            if mat is self.printed_gauge and self.gauge_window is not None:
+                return [tuple(p) for p in (self.gauge_window.pixels(uv) + (x, y)) / SIZE]
             return atlas_uv(uv, x, y, w, h)
         rgb = swatch(self.ns, mat)
         if rgb is None:
