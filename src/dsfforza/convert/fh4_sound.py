@@ -78,6 +78,18 @@ def recordings(audio, media, redline):
     return data
 
 
+class _ElectricPlan(sound.Plan):
+    def template(self, sid):
+        sbak, vsvh = super().template(sid)
+        # FH4 motors use ordinary RPM loops. Match the vanilla Volt (250)
+        # and build_sound's motor-only path on every candidate, including
+        # retries: no donor throttle or backfire events (research/fh4-audio.md).
+        header = bytearray(vsvh)
+        for offset in (0x14, 0x1C, 0x24, 0x28, 0x2C, 0x68, 0x6C, 0x70, 0x74, 0x78):
+            struct.pack_into("<I", header, offset, 0)
+        return sbak, bytes(header)
+
+
 def plan(stream, entries, dsf, cars, database, media, redline, log=print):
     try:
         data = recordings(cars.parent / "audio", media, redline)
@@ -98,6 +110,7 @@ def plan(stream, entries, dsf, cars, database, media, redline, log=print):
     ) as exc:
         log(f"FH4 engine audio unavailable for {media}: {exc}")
         return None, {"ok": False, "reason": str(exc)}
-    return sound.Plan(
+    plan_type = _ElectricPlan if info.engine.layout == "E" else sound.Plan
+    return plan_type(
         stream, entries, media, "FH4", data, templates, index["reserved"], engine, info.engine.text(), log
     ), {}

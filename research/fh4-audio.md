@@ -173,6 +173,41 @@ Local reports under out/fh4-database are player-audio.csv, banks.csv,
 pg-event-links.csv, pg-parameters.csv, rpm-layers.csv and rx7-audio-check.csv.
 See #924 for the remaining sound, powertrain and tyre work.
 
+## Electric playback events (confirmed-static and offline, 2026-12-23)
+
+Of 759 stock players, exactly four have Data_Car.EngineConfigID 6
+(`host_select` layout E). These are exactly the four with a stock
+List_UpgradeMotor row and no stock List_UpgradeEngine row. The other
+755 have stock engines. All four motors use the direct RPM waves
+described below. This route bypasses the separate FH1/FM4 motor
+instrument in `engine_sound.build_sound`, including its event cleanup.
+
+DSF's Volt (250) has zero event IDs at VSVH +14, +1C, +24, +28,
++2C, +68, +6C, +70, +74 and +78 (hex). Use the same fields on each
+electric template before event remapping, as in
+[Electric and hybrid cars](engine-sound.md#electric-and-hybrid-cars-497).
+Keep the two loop sets, gear events, HUD switch and timing fields.
+
+In the seven packages in `out/audit/before`, follow +70 and +74
+through the bank's Event, Play action and Sound to the embedded WEM.
+Both fields reach the same donor pop on each electric car. Decode at
+32 kHz using the Wwise IMA reader.
+
+| Player | Template | Pop frames | Pop RMS | Nonzero IDs cleared |
+| --- | ---: | ---: | ---: | ---: |
+| JAG_IPACE_18 | 206 | 4992 | 0.20934 | 8 |
+| RAE_Tachyon_19 | 249 | 6208 | 0.27734 | 6 |
+| RIM_Concept2_19 | 249 | 6208 | 0.27734 | 6 |
+| VW_94_IDR_18 | 258 | 6208 | 0.27734 | 6 |
+
+In `out/audit/after`, those event references are zero. The pop bytes
+remain in SBAK. All seven SBAKs are byte-identical to their prior
+versions, as are the complete VSVHs of MAZ_RX7_97, FOR_DuallyHotRod_49
+and MER_24_RaceTruck_15. Each motor retains two sets of eight non-silent
+loops. The I-PACE full-load preview remains at RMS 0.22400. That sweep
+plays the loops alone. The event graph proves a donor clip was reachable,
+while whether DSF triggered it on the road still needs an in-game capture.
+
 ## DSF conversion (offline)
 
 Resolve the named PG event above and collect its shared EngineModules

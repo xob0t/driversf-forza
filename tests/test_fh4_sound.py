@@ -6,6 +6,7 @@ import unittest
 import wave
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from dsfforza.convert import fh4_sound
@@ -95,6 +96,28 @@ class TestBank(unittest.TestCase):
 
 
 class TestConversion(unittest.TestCase):
+    def test_motor_only_templates_drop_combustion_events(self):
+        sound = fh4_sound.sound
+        hosts = fh4_sound.host_select
+        donor = bytes(range(0x9C))
+        expected = bytearray(donor)
+        for offset in (0x14, 0x1C, 0x24, 0x28, 0x2C, 0x68, 0x6C, 0x70, 0x74, 0x78):
+            expected[offset : offset + 4] = bytes(4)
+        with (
+            patch.object(fh4_sound, "recordings", return_value={}),
+            patch.object(hosts, "forza_info") as info,
+            patch.object(hosts, "survey"),
+            patch.object(hosts, "rank", return_value=[]),
+            patch.object(sound, "vanilla_index", return_value={"reserved": set()}),
+            patch.object(sound, "template_order", return_value=[206, 227]),
+            patch.object(sound.Plan, "template", return_value=(b"bank", donor)),
+        ):
+            for layout, cylinders in (("E", 0), ("I", 4), (None, None)):
+                info.return_value = SimpleNamespace(engine=hosts.Engine(cylinders, layout, "na", None))
+                plan, _ = fh4_sound.plan(None, [], None, Path("cars"), None, "test", 7000)
+                for sid in plan.templates:
+                    self.assertEqual(plan.template(sid), (b"bank", bytes(expected) if layout == "E" else donor))
+
     def test_overlapping_same_wave(self):
         later = replace(LAYER, start=1400, end=1800)
         self.assertEqual(fh4_sound._unique_layers("test", [later, LAYER]), [replace(LAYER, end=1800)])
