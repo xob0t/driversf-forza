@@ -220,7 +220,7 @@ the depth test. Both opaque passes now use the same rule. Greatest stored invers
 depth wins, then smallest triangle index on a tie. An opaque triangle owns every
 finite depth. Glass alone can still have no opaque triangle and depth minus infinity.
 The accelerator requires ABI 7 so a stale DLL cannot silently restore the old rule.
-The back-face, window, shell and lens biases are unchanged (#550).
+The precision fix left the back-face, window, shell and lens biases unchanged (#550).
 
 **Check against 90c07c92.** Count `isfinite(frame.depth) & (frame.tri < 0)` before
 shading. Both runs read the Nov 19 build's own `work/<media>.chnk` beside the same
@@ -251,6 +251,43 @@ nose. Its inverse depth **after** bias is still 1.01322 to 1.01361 times the
 plate's. Changing which surface wins would need DSF's draw and depth rules (#550).
 Runs in `out/r320/{before,after}` and `out/r320/parity.log` in worktree
 `t3-d89e943a-ba8942788ba5d644`.
+
+### Local chassis colour passes (#550, confirmed-static)
+
+In physical renders of a packed DSF body, the local `_Chassis` and
+`_Chassis_LOD1` materials inherit clockwise culling from Driver.exe 1.04
+(`0x00BBC491`, `0x00E98600[2] = D3DCULL_CW`, [vehicle submission and
+cull state](gui-assets.md)). A type-11 `rs_cullmode` MARP overrides it
+per MARH pass, with the state value at MARP +36. The two depth passes
+(`C41D2DA4`, `55B3FEFD`) reverse the winding for shadows. Reading the
+last state across all passes would select the wrong side for colour.
+All 300 local vanilla chassis MACOs checked (161 stored in kind 0, 79 in
+kind 1, 60 in kind 2) agree on the six colour passes. The storage entry
+can differ from the drawing entry.
+
+Require each colour pass once, with default state or explicit CW culling.
+Keep the previous behaviour for other states or incomplete pass sets.
+For a verified opaque chassis draw, discard nonnegative projected area
+in Y-down coordinates before the Python or native opaque rasterizer.
+The surviving faces get no normal-based depth penalty. Smoothed normals
+can point away from the camera on a front-facing triangle. The original
+triangle indices still identify the surface in each pixel. Garage pictures,
+wheel draws, glass and the separate interior depth rules are unchanged.
+
+On native MAZ_RX7_97, full mask 4, the back of `hoodLiner/ID13_frame`
+was winning 5,537 pixels despite the bias at 1440 × 420, eye
+`(0,1.02,3.4)`, target `(0,.036,1.65)`, horizontal FOV 46°. All now show
+hood paint. At 800 × 450 `front3q` with the full entry's bounds, 141
+pixels return to hood paint and 16 to cover paint. Adding the interior
+at that framing leaves the same 157 liner pixels. Clean mask 2 loses
+zero liner pixels in both views. The wider upper seam at mask 4 remains.
+The separate Carlton shell overlap above still needs its own resolution.
+
+The eight-car comparison also exposed missing surfaces in the packed FH4
+cars (#966). For example, all 275 newly empty pixels across the Integra's
+two clean three-quarter views intersect front-facing `backfacingGeo`
+triangles skipped by the importer. No garage control changed. Evidence in
+`out/colour-cull` and `out/rx7-qa/cull` on `fix/physical-chassis-culling`.
 
 ### Matching triangles
 

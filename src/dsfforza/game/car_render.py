@@ -171,6 +171,7 @@ class Material:
     uid: bytes = b""  # the DSF material's UID
     trim: object | None = None  # trims.Surface, from the MACO or source settings
     weave: np.ndarray | None = None
+    cull_backfaces: bool = False  # verified opaque DSF colour passes in physical renders
 
 
 @dataclass(frozen=True)
@@ -914,6 +915,38 @@ def _marp_params(
     return floats, vec4s, tex_uids
 
 
+def _chassis_culls_backfaces(stream, maco) -> bool:
+    """Require the local chassis MACO's colour passes to agree, independently of shadow state."""
+    from dsfforza.convert import decal_shaders, dsf_materials, lamp_shaders
+
+    # Driver.exe 1.04 restores rs_cullmode 2 (D3DCULL_CW) at 0x00BBC491.
+    # A type-11 MARP overrides it per pass (LUT 0x00E98600, research/render-compare.md).
+    seen = set()
+    for marc in maco.children:
+        if marc.tag != "MARC":
+            continue
+        header = child(marc, "MARH", None)
+        if header is None:
+            return False
+        technique = int.from_bytes(dsf_materials.current(stream, header)[:4], "little")
+        if technique in (decal_shaders.DAMAGED_DEPTH, decal_shaders.CLEAN_DEPTH):
+            continue
+        if technique not in lamp_shaders.COLOUR_PASSES or technique in seen:
+            return False
+        seen.add(technique)
+        for p in marc.children:
+            if p.tag != "MARP":
+                continue
+            param = dsf_materials.parse_marp(dsf_materials.current(stream, p))
+            # Only the default solid state or an explicit CW override is verified here.
+            if param.name == "rs_cullmode":
+                if param.type != 11 or struct.unpack_from("<I", param.value, 4)[0] != lamp_shaders.RS_CULL_CW:
+                    return False
+            elif param.type == 11:
+                return False
+    return seen == lamp_shaders.COLOUR_PASSES
+
+
 def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
     """Decode (kind, Optics) for a native FORZA_* lamp optics MACO, else None."""
     params = info.get("params", ())
@@ -1281,6 +1314,8 @@ def _build_scene(
         e = _ensure_maco_parsed(stream, e)
         maco_entries[uid] = e
         info = dm.material_info(stream, e)
+        if physical and dm.material_kind(info) == dm.CHASSIS:
+            info["cull_backfaces"] = _chassis_culls_backfaces(stream, e)
         if physical or bool(info["params"] & _OPTICS_MARP_PARAMS):
             info["floats"], info["vec4s"], info["tex_uids"] = _marp_params(stream, e)
         infos[uid] = info
@@ -1613,6 +1648,7 @@ def _physical(m: Material, uid: bytes, info: dict, name: str, texture_of) -> Non
         m.emissive = True
     else:
         m.program = "chassis"
+        m.cull_backfaces = m.kind == "textured" and info.get("cull_backfaces", False)
     m.name, m.uid = info.get("path", ""), uid
     if m.program != "glass":
         m.shading = dsf_shading(m.program, info.get("floats"))
@@ -2251,9 +2287,8 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
         sx, sy, sz = view.project(scene.pos)
         ok = sz.min(axis=1) > 1e-3
         sw = np.where(ok[:, None], 1 / np.maximum(sz, 1e-3), 0)
-        # Surfaces are drawn from both sides, but a back face loses a tie: a panel's
-        # underside (paint, on the engine-bay picture: damage.md) lies on the panel itself
-        # and the game culls it.
+        # The two-sided fallback uses vertex normals for its depth bias. Materials
+        # with known culling use projected winding below, independent of normals.
         centre = ((scene.pos[:, 0] + scene.pos[:, 1]) + scene.pos[:, 2]) / np.float32(3.0)
         nmean = ((scene.nrm[:, 0] + scene.nrm[:, 1]) + scene.nrm[:, 2]) / np.float32(3.0)
         cd = centre - view.eye
@@ -2265,16 +2300,22 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     has_optics = bool(is_optics_mat.any() or is_trim_alpha.any())
     is_forza_trans = np.array([m.forza_lamp is not None and m.kind in TRANSPARENT_KINDS for m in scene.materials])
     has_forza_trans = bool(is_forza_trans.any())
-    opaque_t = np.flatnonzero(ok & ~glass)
+    opaque_cull = np.array([m.cull_backfaces for m in scene.materials])
+    has_opaque_cull = bool(opaque_cull.any())
+    opaque_keep = ok & ~glass
+    glass_keep = ok & glass
     # Native FORZA_* lamp optics shaders, alpha-blended grilles (Forza bucket 0x29), and Forza
     # race lens/cover layers render with D3DCULL_CW (rs_cullmode = 2): CCW front-facing meshes
     # have negative signed area in Y-down screen space.
-    if has_optics or has_forza_trans:
+    if has_optics or has_forza_trans or has_opaque_cull:
         proj_area = (sx[:, 1] - sx[:, 0]) * (sy[:, 2] - sy[:, 0]) - (sy[:, 1] - sy[:, 0]) * (sx[:, 2] - sx[:, 0])
         cull_mat = is_optics_mat | is_trim_alpha | is_forza_trans
-        glass_keep = ok & glass & ~(cull_mat[scene.mat] & (proj_area >= 0))
-    else:
-        glass_keep = ok & glass
+        glass_keep &= ~(cull_mat[scene.mat] & (proj_area >= 0))
+        if has_opaque_cull:
+            single = opaque_cull[scene.mat] & ~glass
+            opaque_keep &= ~(single & (proj_area >= 0))
+            back = back & ~single  # no BACK_FACE_BIAS on surviving front faces
+    opaque_t = np.flatnonzero(opaque_keep)
     glass_t = np.flatnonzero(glass_keep)
     gk, gw, gt = _fragments(
         sx[glass_t], sy[glass_t], sw[glass_t], width, height, top_left=has_optics or has_forza_trans
