@@ -174,8 +174,9 @@ four decimals round each value separately in metres.
   `Ordinal` and each axle's `*SpringDamperPhysicsID` to
   `List_SpringDamperPhysics.SpringDamperPhysicsID`. `TirePivotX`
   equals the nominal width in metres on all 1,518 axles.
-  `DefRideHeight` differs from the model height at four decimals
-  on 11 front and 12 rear axles (`spring-summary.json`).
+  Comparing `DefRideHeight` and model height with Python's `round(x, 4)`
+  flags 11 front and 12 rear axles (`spring-summary.json`). One rear
+  flag is a rounding artefact. See [the stock settings check](#what-the-saved-y-values-constrain-936-confirmed-static).
 
 ### Six wheels
 
@@ -310,8 +311,11 @@ body at rest under a measured load.
 and the corresponding `List_SpringDamperPhysics` row. In metres,
 `Decimal(str(model)).quantize(Decimal("0.0001"), ROUND_HALF_UP)` equals
 the car value read as a decimal on all 1,518 axles. 341 need rounding.
-The Eclipse GSX rear is a half-step (0.19035 to 0.1904). Rounding
-the binary floats instead misses this one case.
+The extra rear flag in the earlier 11 front / 12 rear comparison is
+MIT_EclipseGSX_95. Its model value 0.19035 is exactly halfway in
+decimal. The binary float lies just below halfway, so `round(x, 4)`
+gives 0.1903. Decimal half-up gives 0.1904, matching both the car
+and `DefRideHeight`. That leaves 11 front and 11 rear exceptions.
 
 All 1,062 fixed settings (`MinRideHeight == MaxRideHeight`) have
 `DefRideHeight` equal to the car value. Of 456 adjustable settings,
@@ -382,17 +386,29 @@ radii 297.75/323 mm and the centres above. The normal angle is
 previous rear arch failure. This falsifies universal ground clearance
 under these assumptions. It cannot establish the runtime sign of B.y.
 
-**Discriminating measurement.** Compare body-relative spindle Y and
-the active suspension setting in the same stationary FH4 frame for
-AST_DB11_17 and AST_DB11_RETAIL_17 (ordinals 2527 and 3098). They
-share all eight matrices, both tyre sizes and all 394 body position
-arrays. Model height predicts 191/192.25 mm on both. The spring
-defaults predict the same on the base car but 261/262.25 mm on the
-RETAIL car (95 instead of 165 mm). Record compression and tyre
-deflection too, since curb weight differs. A second control,
-REN_Clio200Cup_10 and its HE, shares 287 position arrays and has
-the same weight and tyres. Both height sources predict +39.9/+38.9 mm
-for HE while the saved matrices predict zero change.
+**Discriminating measurement.** For every car in each pair, record
+body-relative spindle Y, active ride setting, suspension compression
+and tyre deflection per wheel in the same stationary FH4 frame.
+Compare the measured changes with these static predictions. Each
+pair shares all eight matrices and both tyre sizes.
+
+- AST_DB11_17 and AST_DB11_RETAIL_17 (ordinals 2527 and 3098) share
+  394 body position arrays. Model height predicts 191/192.25 mm on
+  both. The spring defaults predict the same on the base car but
+  261/262.25 mm on RETAIL (95 instead of 165 mm). Curb weight differs.
+- REN_Clio200Cup_10 and REN_Clio200Cup_HE_10 share 287 position arrays,
+  curb weight and weight distribution. Equal load can still compress
+  different springs by different amounts. Front/rear `DefSpringRate`
+  changes from 40.9657/33.3 to 85.7304/62.16 and `MaxCompressHeight`
+  from 124.5/123.5 to 100/100 mm. Both database sources predict HE
+  centres 39.9/38.9 mm higher. The saved matrices predict no change.
+- As a separate control, ast_vulcan_16 and AST_Vulcan_HE_16 share all
+  292 surveyed position arrays, curb weight, weight distribution and
+  `DefSpringRate` (116.964/110.4). Both model and default heights fall
+  from 60/80 to 40/60 mm, predicting HE centres **20 mm higher** at
+  both ends. Saved matrices predict no change. The HE also shifts
+  `MaxCompressHeight` down 20 mm and has wider tracks, so still record
+  compression and tyre deflection.
 
 **DSF rest is a separate check.** In 21 existing four-wheel packages
 (18 cars from `next-wheel/after`, `rotors/final` and
@@ -404,7 +420,8 @@ returns −409.862 mm at both ends in DSF space. This checks
 [`settle_wheels`](wheels.md#engine-visual-rest-offset-confirmed-static)
 against the converter's target. It does not measure FH4 or DSF at runtime.
 Local evidence in `out/pose` includes `roster.json`, `reuse.log`,
-`matrices.json`, `geometry/`, `detail.log` and `dsf.json`.
+`matrices.json`, `geometry/`, `detail.log`, `dsf.json`, `review.log`
+and the separate Vulcan comparison in `control.log`.
 
 ### Partial exports and manifest checks
 
