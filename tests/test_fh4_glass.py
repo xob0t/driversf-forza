@@ -1,6 +1,8 @@
 """FH4 window and opaque glass shader routes. No media or Blender required."""
 
 import unittest
+from copy import copy
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,6 +32,7 @@ class DoorPanes(unittest.TestCase):
             skinning_elements_count=0,
         )
         model = SimpleNamespace(
+            attachment=(0, name + ".modelbin"),
             draw_groups=2 if kind == "InteriorWindows" else 1,
             meshes=[mesh],
             materials=[material("slot", shader)],
@@ -54,7 +57,7 @@ class DoorPanes(unittest.TestCase):
         self.motion.assert_called_once_with(archive, "doorLF_open", "boneDoorLF")
         self.assertFalse(fh4_glass.front_inserts(self.parts, set()))
 
-    def test_reader_preserves_sections_until_host_assignment(self):
+    def read(self):
         parts = [(*part, 0, False) for part in self.parts]
         scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
         triangle = (None, [None] * 3, np.arange(3), False)
@@ -76,23 +79,95 @@ class DoorPanes(unittest.TestCase):
                 door_panes=names,
             )
         self.assertEqual(displays, [])
+        return sections, cabin, names
+
+    def test_reader_preserves_sections_until_host_assignment(self):
+        sections, cabin, names = self.read()
         self.assertEqual(names, {"glassLF"})
         self.assertIn("glassLF", sections)
         self.assertNotIn("glassLF_fh4", sections)
         self.assertEqual(set(cabin), {"glassLF"})
 
-    def test_assignment_keeps_trim_and_cache_membership_on_a_coarse_retry(self):
-        from dataclasses import replace
+    def test_draw_identity_precedes_pass_selection_and_survives_both_views(self):
+        model = self.door[1]
+        model.draw_groups = fh4.EXTERIOR | fh4.COCKPIT
+        first = model.meshes[0]
+        skipped = copy(first)
+        skipped.render_pass = 0
+        model.meshes.extend([skipped, copy(first)])
+        second = self.part("Doors", "doorlf", "carpaint_standard", mask=10)
+        second[1].attachment = (7, model.attachment[1])
+        self.parts.append(second)
+        sections, cabin, _ = self.read()
+        skin = sections["body"].subsections
+        self.assertEqual([(u.origin.attachment, u.origin.mesh) for u in skin if u.lod == 1], [(0, 0), (0, 2), (7, 0)])
+        self.assertIs(skin[0].origin, skin[1].origin)
+        self.assertIs(skin[0].origin, cabin["body"].subsections[0].origin)
+        pane = sections["glassLF"].subsections[0].origin
+        self.assertEqual(pane.bone, "boneDoorLF")
+        self.assertEqual(pane.transform, skin[0].origin.transform)
+        self.assertNotEqual(pane, cabin["glassLF"].subsections[0].origin)
+        self.assertEqual([u.origin for u in self.read()[0]["body"].subsections], [u.origin for u in skin])
 
+    def test_no_origin_for_unproved_pane_or_unrelated_companions(self):
+        wrong = self.part("Doors", "doorhandlelf", "ext_simplemetal")
+        wrong[1].skeleton.bones[0].transform[0, 3] = 1
+        skinned = self.part("Doors", "doorhandlelf", "ext_simplemetal")
+        skinned[1].meshes[0].skinning_elements_count = 1
+        self.parts.extend([wrong, skinned, self.part("Doors", "doorhandlelf", "ext_simplemetal", bone="root")])
+        sections, _, _ = self.read()
+        self.assertEqual(
+            [isinstance(u, fh4_glass.DoorSection) for u in sections["body"].subsections],
+            [True, True, False, False, False],
+        )
+        self.motion.side_effect = ValueError("no clip")
+        sections, cabin, names = self.read()
+        self.assertFalse(names)
+        for section in [*sections.values(), *cabin.values()]:
+            self.assertFalse(any(isinstance(u, fh4_glass.DoorSection) for u in section.subsections))
+
+    def test_reconstructed_faces_keep_their_draw(self):
+        from tests.test_cutout import _make_atlas, _make_badge_section
+        from tests.test_lights import _quad
+
+        from dsfforza.convert import cutout, trim_art
+        from dsfforza.convert.damage import exposed
+
+        source = self.read()[0]["body"].subsections[0]
+        section = _make_badge_section([(10, 10), (13, 10), (10, 13)])
+        section.subsections = [replace(source, material="badge", indices=[0, 1, 2])]
+        atlas = _make_atlas(64, lambda x, y: (x, y) != (10, 10))
+        (cut,), report = cutout.cut_alpha_tested([section], atlas)
+        self.assertEqual(report["body/badge"]["cut"], 1)
+        self.assertIs(cut.subsections[0].origin, source.origin)
+
+        section = _quad("body", "frame", -0.7, 0)
+        section.subsections = [replace(source, material="frame", indices=section.subsections[0].indices)]
+        with patch.object(exposed, "zone_votes", return_value=["bay", None]):
+            (split,), _ = exposed.split_exposed([section], SimpleNamespace(dy=0, dz=0), visible=False)
+        with (
+            patch.object(trim_art, "classify_charts", return_value=[(trim_art.DETAIL, None), None]),
+            patch.object(trim_art, "seen_from_outside", return_value=[True]),
+        ):
+            (art,), _ = trim_art.split_trim_art([section], atlas, settings={})
+        for result in (split, art):
+            self.assertEqual(len(result.subsections), 2)
+            for sub in result.subsections:
+                self.assertIs(sub.origin, source.origin)
+                self.assertEqual(len(sub.triangles()), 1)
+
+    def test_assignment_keeps_trim_and_cache_membership_on_a_coarse_retry(self):
         from tests.test_damage import _plan
         from tests.test_lights import _quad
 
         pair = (10, 11)
         pane = _quad("glassLF", "window", -0.7, 0)
-        glass = pane.subsections[0]
-        glass.lod = 5
-        trim = replace(glass, material="black_glass")
-        pane.subsections.append(trim)
+        self.parts.append(self.part("Windows", "glasslf", "int_simplediffuse"))
+        window, _, opaque = self.read()[0]["glassLF"].subsections
+        indices = pane.subsections[0].indices
+        glass = replace(window, lod=5, indices=indices)
+        trim = replace(opaque, lod=5, indices=indices[:3])
+        pane.subsections = [glass, trim, replace(trim, indices=indices[3:])]
         plan = _plan({(0, 0): [(0, 0, 0)]}, {(0, 0): 38, pair: 31})
         plan.panels[pair].part = 18
         plan.panels[pair].records = [SimpleNamespace(hinge=1)]
@@ -105,10 +180,13 @@ class DoorPanes(unittest.TestCase):
             labels = plan.assignment(plan.car.body, 5)
             self.assertEqual(labels[id(glass), 0], pair if moving else plan.chassis)
             self.assertEqual(labels[id(trim), 0], plan.chassis)
+            expected = {(glass.origin, pair if moving else plan.chassis): 2, (trim.origin, plan.chassis): 2}
+            self.assertEqual(fh4_glass.door_assignments(plan, 5), expected)
             plan._assign.clear()
             plan._members.clear()
             plan.swinging.clear()
             self.assertIs(plan.assignment(plan.car.body, 5), labels)
+            self.assertEqual(fh4_glass.door_assignments(plan, 5), expected)
             self.assertEqual(pair in plan.swinging, moving)
             self.assertEqual(pair in plan._members[id(plan.car.body), 5], moving)
 

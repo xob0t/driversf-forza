@@ -1345,12 +1345,15 @@ def indicator_faces(xyz, indices):
             yield "indicator_" + side, used, local
 
 
-def add(sections, name, lod, tech, vertices, indices, *, emblem=None):
+def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None):
     zero = (0.0, 0.0, 0.0)
     sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
     pool = sec.lod_vertices if lod else sec.lod0_vertices
     args = tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist()
-    sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
+    if origin is not None:
+        sub = fh4_glass.DoorSection(*args, origin)
+    else:
+        sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
     pool.extend(vertices)
     sec.subsections.append(sub)
 
@@ -1462,7 +1465,7 @@ def _shared_rim(scene, tyres):
 
 
 def models(lib, scene, tyres, spec, *, hidden=()):
-    for md in stock(scene):
+    for attachment, md in enumerate(stock(scene)):
         kind = part_type(md.type)
         if not md.draw_groups & (EXTERIOR | COCKPIT) or kind in ("ControlArm", "Plate", "Wheels"):
             continue
@@ -1470,6 +1473,7 @@ def models(lib, scene, tyres, spec, *, hidden=()):
             raise ValueError(md.bone_name)
         model = fh4_paint.apply(lib, md)
         model.draw_groups = md.draw_groups
+        model.attachment = attachment, md.path
         if kind.casefold() in fh4_backing.PREFIX and md.draw_groups & EXTERIOR:
             model.backing_flags = getattr(md, "paint_flags", {})
         if kind == "InteriorWindows":
@@ -1783,14 +1787,16 @@ def detached_dash(xyz, indices, hubs):
 
 
 def _window_panels(parts, panes, archive, door_panes):
+    bindings = {}
     panels = insert_panels(parts, panes)
     inserts = fh4_glass.front_inserts(parts, panes)
     panels.update({part: DRIVER_PANELS[part] + "_fh4" for part in inserts})
     # Leave ordinary sections intact. The host may hold a source door shut.
     if door_panes is not None:
-        candidates = fh4_glass.door_panes(parts, panes, archive)
-        door_panes.update(DRIVER_PANELS[p] for p in candidates - panels.keys())
-    return panels, inserts
+        candidates = fh4_glass.door_panes(parts, panes, archive, bindings=bindings) - panels.keys()
+        door_panes.update(DRIVER_PANELS[p] for p in candidates)
+        bindings = dict(bindings[p] for p in candidates)
+    return panels, inserts, bindings
 
 
 class _DriverMeshes:
@@ -1799,11 +1805,11 @@ class _DriverMeshes:
         self.pods = []
         self.clusters = []
 
-    def add(self, section, material, model, mesh, vertices, indices):
+    def add(self, section, material, model, mesh, vertices, indices, *, origin=None):
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
             return
-        add(self.cabin, section, 0, material, vertices, indices)
+        add(self.cabin, section, 0, material, vertices, indices, origin=origin)
         if section == "glassgaugecluster_fh4":
             self.clusters.append(GaugeCover.read(model, mesh, vertices, indices))
 
@@ -1838,7 +1844,7 @@ def read_parts(
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
-    panels, inserts = _window_panels(parts, panes, archive, door_panes)
+    panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes)
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts, panes)
     shared = _shared_rim(scene, tyres)
@@ -1879,20 +1885,30 @@ def read_parts(
                 continue
             if heater:
                 tech = "cockpit_badge"
+            origin = fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
             if tech.startswith("indicator_") and "|" in mesh.name:
                 for side, used, local in indicator_faces(xyz, indices):
                     subset = [vertices[i] for i in used]
                     for lod in lods:
-                        add(sections, name, lod, side, subset, local)
+                        add(sections, name, lod, side, subset, local, origin=origin)
                 continue
             for lod in lods:
-                add(sections, name, lod, tech, vertices, indices, emblem=getattr(mat, "wheel_emblem", None))
+                add(
+                    sections,
+                    name,
+                    lod,
+                    tech,
+                    vertices,
+                    indices,
+                    emblem=getattr(mat, "wheel_emblem", None),
+                    origin=origin,
+                )
             if driver and kind == "Dash" and part in inputs and part in pivots:
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
                 section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass)
-                driver_meshes.add(section, material, model, mesh, vertices, indices)
+                driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin)
                 if decoded is not None:
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])

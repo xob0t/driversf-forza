@@ -1,8 +1,11 @@
 """FH4 exterior side glazing. See research/fh4-glass.md."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 
 import numpy as np
+
+from dsfforza.formats import carbin
 
 # int_simpleglass CBMP bytes 0 and 20. The PC pass multiplies RGB by
 # (1 - opacity) and the angle term. Tint alpha is not the opacity.
@@ -11,7 +14,39 @@ OPACITY = 3255745165
 DOORS = {"glasslf": "doorlf", "glassrf": "doorrf"}
 
 
-def door_panes(parts, panes, archive):
+@dataclass(frozen=True, slots=True)
+class DoorDraw:
+    """One stock attachment and modelbin mesh, shared by its views and LODs."""
+
+    attachment: int
+    path: str
+    mesh: int
+    kind: str
+    part: str
+    shader: str
+    bone: str
+    transform: tuple
+
+
+@dataclass
+class DoorSection(carbin.SubSection):
+    origin: DoorDraw = field(compare=False, repr=False)
+
+
+def door_assignments(damage, lod):
+    """Count surviving triangles by source draw and raw damage pair, including split draws."""
+    body = damage.car.body
+    labels = damage.assignment(body, lod)
+    counts = Counter()
+    for section in body:
+        for sub in section.subsections:
+            if isinstance(sub, DoorSection) and sub.lod == lod:
+                for pair, indices in labels.sub_pairs_ks(id(sub), len(sub.tri_array())).items():
+                    counts[sub.origin, pair] += len(indices)
+    return counts
+
+
+def door_panes(parts, panes, archive, *, bindings=None):
     """Source evidence only. DSF still has to provide a swinging door."""
     from dsfforza.convert import fh4
 
@@ -25,7 +60,29 @@ def door_panes(parts, panes, archive):
             pos = by_door.get(part) if kind == "Doors" else fh4.pane_position(part, shader)
             if pos in DOORS:
                 groups[pos].append((kind, model, mesh, part, shader, lods, driver))
-    return {pos for pos, rows in groups.items() if _attached(pos, rows) and _opens(archive, pos[-2:].upper())}
+    proved = {pos for pos, rows in groups.items() if _attached(pos, rows) and _opens(archive, pos[-2:].upper())}
+    if bindings is not None:
+        for pos in proved:
+            _, model, mesh, *_ = groups[pos][0]
+            bone = model.skeleton.bones[mesh.bone_index]
+            bindings[pos] = bone.name, tuple(map(tuple, bone.transform))
+    return proved
+
+
+def door_origin(bindings, kind, model, mesh, part, mat):
+    """Keep direct rigid companions of a proved door separate from its moving children."""
+    if not bindings or kind not in ("Doors", "Windows", "InteriorWindows"):
+        return None
+    if mesh.skinning_elements_count or not 0 <= mesh.bone_index < len(model.skeleton.bones):
+        return None
+    bone = model.skeleton.bones[mesh.bone_index]
+    transform = bindings.get(bone.name)
+    if transform is None or tuple(map(tuple, bone.transform)) != transform:
+        return None
+    # The selected mesh is the original object. Its modelbin ordinal
+    # distinguishes even identical siblings, including skipped passes.
+    index = next(i for i, item in enumerate(model.meshes) if item is mesh)
+    return DoorDraw(*model.attachment, index, kind, part, mat.params.shader_name, bone.name, transform)
 
 
 def _attached(pos, rows):

@@ -997,7 +997,7 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
             for kind, name in names.items():
                 for key in sorted(k for k in parts if k[0] == kind):
                     indices = parts[key]
-                    subs.append(carbin.SubSection(name, sub.lod, 4, sub.uv_transform, indices))
+                    subs.append(dataclasses.replace(sub, material=name, index_type=4, indices=indices))
                     counts[kind] += len(indices) // 3
             # conversion.convert still logs the legacy metal count.
             stats = report.setdefault(

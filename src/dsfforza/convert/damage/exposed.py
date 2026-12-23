@@ -672,7 +672,7 @@ def split_exposed(
                 groups[tag].extend(t)
             for tag, idx in groups.items():
                 material = INNER_TECHNIQUE if tag and tag.startswith("inner") else sub.material
-                part = carbin.SubSection(material, sub.lod, 4, sub.uv_transform, idx)
+                part = dataclasses.replace(sub, material=material, index_type=4, indices=idx)
                 part.exposed, part.exposed_uv = tag, EXPOSED_SENTINEL.get(tag)
                 new_subs.append(part)
                 if tag:
