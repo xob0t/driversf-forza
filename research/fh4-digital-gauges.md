@@ -38,7 +38,7 @@ To reproduce, use `convert.fh4.reader`, `Library` and `scene_file` as in
 `fh4_paint.apply(lib, md)`, set `model.draw_groups = md.draw_groups` and
 take `driver` meshes from `selected_meshes(kind, model, md.levels_of_detail,
 set())` with either shader. This selects the cockpit group and LOD0
-(both bit 2), material and pass bit 0x10. For each mesh use
+(mask 0x02 in each), material and pass mask 0x10. For each mesh use
 
 ```python
 xyz, _, start, indices = fh4.decode(model, mesh)
@@ -157,10 +157,13 @@ texture offset from `g_fDigiData`. Native id 2 supplies mph digits,
 1 an RPM bar, 6 gear divided by seven (reverse then 1–6 in the existing
 strip) and 7 the forward flag. The dash module supplies km/h and RPM
 digits, RPM and flash time. The MX-5's Gear has a live input. Its
-MaxGear=8 does not expand that strip. The I-PACE uses Speed and
-AnalogGear with separate R/N/D artwork. Id 7 distinguishes R from D,
+MaxGear=8 does not expand that strip. The I-PACE uses Speed for digits,
+AnalogSpeed for a needle and AnalogGear for separate R/N/D images.
+Id 7 distinguishes R from D,
 with no neutral state. Fuel, external temperature, odometer, trip and
 wall clock have no corresponding live channel in this path.
+
+## Digital gauge fonts and placement (#935, confirmed-static)
 
 The MX-5 style names DG2_LCD. In `media/ui/Fonts.zip` the family at
 the start of `DG2_LCD-BOLD.vfont` matches. The u16 count at +128 is 23.
@@ -171,8 +174,108 @@ bytes per vertex and u16 indices. All 23 records agree, including R
 and 0–9. Every index is in range and the last record ends at byte
 28,344. The same checks consume DG1_ArialBold and DG5_QuartzMS exactly.
 
-Next test the font positioning and edge rendering on the RX-7's
-captured digits and I-PACE speed before attempting the uncaptured
-MX-5 gear. Separately check layer order, alpha and lighting before
-using the static layers in DSF. This study establishes coordinates and
-coverage only. It does not execute XAML or change the converter.
+The five DG files have 115 glyph records and 6,405 triangles in total.
+The float at record +4 is advance in em. The header float at +144
+equals the signed value at +152 divided by units per em at +188, to
+float precision. This is the font ascent. DG5 uses 1900/2048 here,
+distinct from 2181 at +176. At +130 a u16 counts 12-byte kerning
+records after the directory (two code points and a float). The last
+three u32s repeat count, page length and count. The offline probe
+rejects runs containing listed pairs, including DG1's `11`.
+
+In the readable DXBC at Steam executable file offset `0x5b0fbc0`,
+`GlyphInstanceData` holds posOffset and indexInfo. The VS fetches a
+float4 from vertData using indexData, passes (abs(x),y) plus the
+instance offset to the matrices, and emits (u,v,sign(x)). At
+`0x56c9970`, `0x5769a00` and `0x576a950` the PS computes
+`d = (v - u*u) * sign(x)` with interpolated attributes. It divides by
+the length of the screen derivative and applies `AAtweak` from CB0.
+The following checks use just the geometric interior d >= 0. They
+do not predict edge alpha. The float4 (−0.5,0,0,1) at `0x5c8f520`
+beside the .vfont string supplies the half-em origin hypothesis.
+The tests below check that offset independently. The CPU write to
+posOffset has not been traced.
+
+### Reproducing the position checks
+
+Use `tools/re/fh4_gauge_text.py` with the archive above. For each
+FastTextBlock read the style setters, then override them with local
+attributes. Add the parent Canvas.Left and Canvas.Top offsets. For
+example, given the open font ZIP `z`, the RX-7's captured odometer gives
+
+```python
+from tools.re import fh4_gauge_text as gt
+
+name = "DG5_QuartzMS.vfont"
+font = gt.read_font(z.read(name), z.read(name + "0"))
+triangles = gt.position(
+    font,
+    "000,663.7",
+    left=430.183,
+    width=300,
+    size=42.667,
+    alignment="Right",
+    baseline=332.511 + 42.667 * font.ascent,
+    scale_x=0.95,
+)
+```
+
+Subtract the sum of advances times FontSize from Width. Add half
+this remainder to Left for centred text or all of it for right
+alignment. Scale X about the block centre where the XAML specifies
+origin (0.5,0.5).
+For these checks test baseline = Top + FontSize × ascent. Multiply
+only the returned XY by capture width / 1280 (all these captures are
+16:9). Sample each triangle at pixel centres as above, interpolating
+u, v and sign. Compare the union with the high bit of the capture
+byte in the indicated field, a fixed diagnostic for light text.
+Bounds below exclude the high endpoint. The text values are capture
+observations used as inputs, never defaults for a car.
+
+| Car, field and sample | Font | Crop x,y to x,y | Predicted | Capture | Common / predicted / observed pixels |
+| --- | --- | --- | --- | --- | --- |
+| MAZ_RX7_97 odometer 000,663.7 | DG5 | 255,165–380,190 | 263,171–360,189 | 263,171–360,189 | 457 / 457 / 524 |
+| MAZ_RX7_97 trip 000.0 | DG5 | 290,190–348,210 | 300,191–342,202 | 300,191–342,202 | 177 / 177 / 219 |
+| POR_911GT2_12 speed 0 | DG5 | 615,177–693,298 | 631,195–677,265 | 631,195–677,264 | 1585 / 1662 / 1685 |
+| AST_DBS_09 gear 1 | DG4 | 560,66–650,200 | 594,104–612,168 | 594,104–612,168 | 657 / 657 / 657 |
+| JAG_IPACE_18 speed 0 | DG1 | 312,222–387,281 | 335,229–361,270 | 334,235–361,276 | 451 / 646 / 684 |
+| FER_355Berlinetta_94 gear 1 | DG2 | 288,139–333,191 | 306,145–319,190 | 306,146–319,190 | 245 / 257 / 258 |
+| FIA_124Spider_17 gear 1 | DG2 | 385,185–450,235 | 417,198–425,223 | 416,198–425,223 | 99 / 100 / 108 |
+
+The RX-7 UV triangles exclude 28 odometer samples in both masks and
+zero trip samples. The earlier count of 43 includes faint edges down
+to the background. Using a full em below Top instead moves the first
+odometer row from 171 to 173 and cuts overlap to 244.
+
+**I-PACE discrepancy.** Text_Speed binds Speed at (248.25,219),
+width 200, centred, size 56. The ascent 1854/2048 predicts baseline
+269.70. The entire zero sits six rows lower in the capture. Both boxes
+fit inside the display. DG1 speed on JAG_FPace_17 also starts two rows
+lower at half resolution, and gear on ALF_Giulia_16 starts four rows
+lower at full resolution. `fontsettings.xml` includes the file as
+DG1_ArialBold while its internal name and the XAML say DG1_Arial.
+The other four default DG names match their headers. This is a lead,
+not proof of substitution. The probe requires an explicit baseline.
+Do not add a DG1 offset. The next check is the resolved font and
+posOffset for one DG1 run against DG2 at the same size.
+
+The two I-PACE storyboards test different inputs independently.
+AnalogSpeed seeks Speedo Analog, rotating Needle_Speed from 47.892 to
+311.191 degrees. Rotating its 30 by 59 image centre about (0.5,−1.585)
+at the first key and adding (333.25,341.75) predicts (256.99,330.72).
+The capture there is white (255). The XAML gives no verified mapping
+from DSF mph to seek percentage. AnalogGear seeks Gear Analog, whose
+last key shows Shift_D. The Shift_Animation offset (203,103) gives
+the D image origin (333.336,164.097). At native size 30 by 35, 570 of
+573 source alpha high bits overlap capture high bits there. R and N at
+their declared positions overlap only 412 of 618 and 423 of 630.
+The D uses image artwork and has no text baseline.
+
+**MX-5 prediction.** The Fiat 124 Spider and MX-5 resolve the same
+DG2 gear geometry, including width 100, size 64 and ScaleX 1.2. At
+baseline 392 + 64 × 0.851 = 446.464 the predicted 1 has identical
+triangles on both. The Fiat shows it. The Mazda capture is blank.
+Each of R and 1 through 6 fits entirely inside the Mazda's right UV
+island at 640 by 360. This checks geometry only. Font selection,
+edge coverage, compositing and the live inputs are still separate work.
+Local measurements are in `out/digi/verify-text.log` and `details.log`.
