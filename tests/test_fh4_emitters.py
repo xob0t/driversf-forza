@@ -98,6 +98,42 @@ class Controller(unittest.TestCase):
         m.params.shader_name = "lighting_ch1simple"
         self.assertEqual(fh4.role("SecondaryLights", "taillightc", m), "reverse_light")
 
+    def test_plate_lights_share_stop_and_side_assemblies(self):
+        shader = "lighting_ch1normlite_ch1mask"
+        for part, name in (
+            ("taillightchmsl", "Chrome_platelight"),
+            ("taillightchmsl", "platelight"),
+            ("taillightchmsl", "light"),
+            ("taillightl", "Plate_light"),
+            ("taillightr", "Plate_light"),
+        ):
+            with self.subTest(part=part, name=name):
+                self.assertEqual(fh4.role("SecondaryLights", part, material(name, shader, 13)), "dsf_trim_art")
+        for name in ("Chrome", "lights_smooth_CH1_custom_br"):
+            self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", material(name, shader, 0)), "tail_light")
+        side = material("sidemarkerbrake", shader, 13)
+        self.assertEqual(fh4.role("SecondaryLights", "taillightr", side), "tail_light")
+        self.assertEqual(fh4.role("PrimaryLights", "headlightl", material("light", shader, 13)), "oldhead")
+        plate = material("Plate_Light", "gls_ch1glossopacityemissive", 0)
+        self.assertEqual(fh4.role("SecondaryLights", "platelightus", plate), "white_brake")
+
+    def test_plate_override_requires_verified_binding(self):
+        def centre(mat):
+            return fh4.role("SecondaryLights", "taillightchmsl", mat)
+
+        shader = "lighting_ch1normlite_ch1mask"
+        self.assertEqual(centre(material("light", shader, 13, enabled=False)), "tail_light")
+        self.assertEqual(centre(material("light", "lighting_ch1simple", 13)), "tail_light")
+        self.assertEqual(centre(material("light", shader, 1)), "tail_light")
+        self.assertEqual(centre(material("brake", shader, 13)), "tail_light")
+        for key in (lamps.LIGHT_MASK_ENABLED, lamps.LIGHT_OFFSET):
+            m = material("light", shader, 13)
+            del m.params.parameters[key]
+            self.assertEqual(centre(m), "tail_light")
+        m = material("light", shader, 13)
+        m.params.parameters[lamps.LIGHT_OFFSET].type = 1
+        self.assertEqual(centre(m), "tail_light")
+
     def test_existing_function_wins(self):
         for name, role in [("reverse", "reverse_light"), ("turn", "indicator_right"), ("tail", "taillight2S")]:
             m = material(name, "lighting_ch1simple", 69)
