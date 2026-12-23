@@ -669,7 +669,7 @@ def role(kind, part, mat, *, sheets=None):
         return pane
     if name == "brake_and_tail_light":
         return "drlbrakered"
-    if gauge_art(mat):
+    if gauge_art(mat, sheets):
         return "gauge_emissive"
     if name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters:
         return "cockpit_badge"
@@ -741,9 +741,41 @@ ART = {
 }
 
 
-def gauge_art(mat):
+def gauge_art(mat, sheets=None):
+    if sheets is not None and mat is sheets.printed_gauge:
+        return True
     texture = mat.params.parameters.get(DIFFUSE)
     return texture is not None and "gauges_diff" in texture.path.lower()
+
+
+def gauge_face(ns, path, size):
+    """int_gauges t16 with the t17 light controller off (research/fh4-dials.md)."""
+    from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
+
+    try:
+        texture = ns["Texture"].from_path(path)
+    except KeyError:
+        return None
+    if texture is None:
+        return None
+    data = texture.buffer
+    # DDS_HEADER_DXT10 and a complete level of 16-byte BC7 blocks.
+    if len(data) < 148 or data[:4] != b"DDS " or data[84:88] != b"DX10":
+        return None
+    fmt = struct.unpack_from("<I", data, 128)[0]
+    h, w = struct.unpack_from("<II", data, 12)
+    if fmt not in (98, 99) or not 0 < w <= size[0] or not 0 < h <= size[1]:
+        return None
+    if w % 4 or h % 4 or len(data) < 148 + w * h:
+        return None
+    image = Image.open(io.BytesIO(data)).convert("RGBA")
+    if image.getextrema()[3][0] < PAINT_THROUGH_ALPHA:
+        return None
+    # The PS clamps in linear light. DXGI 98 is linear, 99 sRGB.
+    # Encode for DSF's sRGB sampler and preserve t16.a independently.
+    linear = [paint.srgb_to_linear(i / 255) if fmt == 99 else i / 255 for i in range(256)]
+    rgb = [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
+    return image.point(rgb * 3 + list(range(256)))
 
 
 def signed_mask(data):
@@ -1014,6 +1046,7 @@ class Sheets:
         self.paths = {}
         self.counts = defaultdict(int)
         self.unresolved = set()
+        self.printed_gauge = None
 
     def plan(self, parts, panes):
         # Count actual source images before allocating any UVs. A family owns
@@ -1021,8 +1054,12 @@ class Sheets:
         paths = defaultdict(set)
         existing = set()
         candidates = defaultdict(list)
+        gauges = []
         for kind, model, mask, *_ in parts:
-            for mesh, part, mat, _, _ in selected_meshes(kind, model, mask, panes):
+            for mesh, part, mat, _, driver in selected_meshes(kind, model, mask, panes):
+                if kind == "Gauges" and mat.params.shader_name == "int_gauges":
+                    # An exterior-only mesh can reuse the same material with other UVs.
+                    gauges.append((model, mesh, mat) if driver else None)
                 if lamp_cover(kind, part) and masked_lens(mat):
                     fields = mat.params.parameters
                     tech = role(kind, part, mat)
@@ -1035,8 +1072,29 @@ class Sheets:
                     paths["heater_mask"].add(opacity.path.casefold())
                 if name in ART and (param := mat.params.parameters.get(ART[name][0])):
                     paths[name].add(param.path.casefold())
+        # Preserve the existing layout on every car with gauge art. Only
+        # the single stock face has a verified native-size placement.
+        if len(gauges) == 1 and gauges[0] and "gayge_001" not in paths:
+            self.plan_gauge(*gauges[0], paths)
         self.counts.update({name: len(group) for name, group in paths.items()})
         self.plan_lenses(existing, candidates)
+
+    def plan_gauge(self, model, mesh, mat, paths):
+        fields = mat.params.parameters
+        path = getattr(fields.get(DIFFUSE), "path", None)
+        # int_gauges.shaderbin CBMP 0x5e4, diffuse tiling at byte 16.
+        if not path or mesh.render_pass != 0x38 or getattr(fields.get(1972415244), "value", None) != (1, 1):
+            return
+        if mat.name.lower().split("|")[0] in ART:
+            return  # The draw already has a different allocation.
+        _, x, y, w, h = ART["gayge_001"]
+        image = gauge_face(self.ns, path, (w, h))
+        if image is None or not inset_lens_uv(model, mesh, image.size):
+            return
+        # Another attachment may sample this same file with different UVs.
+        self.printed_gauge = mat
+        self.images[x, y] = image
+        paths["gayge_001"].add(path.casefold())
 
     def plan_lenses(self, existing, candidates):
         fits = set()
@@ -1121,7 +1179,7 @@ class Sheets:
             return self.solid(rgb, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
         params = mat.params.parameters
-        if gauge_art(mat):
+        if gauge_art(mat, self):
             name = "gayge_001"
         if name in ART and ART[name][0] in params:
             key, x, y, w, h = ART[name]
@@ -1135,6 +1193,8 @@ class Sheets:
             h //= math.ceil(total / columns)
             x += slot % columns * w
             y += slot // columns * h
+            if mat is self.printed_gauge:
+                w, h = self.images[x, y].size
             if (x, y) not in self.images:
                 src = self.texture(params[key].path)
                 im = src.convert("RGBA")

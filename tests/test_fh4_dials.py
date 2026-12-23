@@ -1,0 +1,106 @@
+"""Printed FH4 gauge faces. Synthetic meshes and BC7 blocks only."""
+
+import struct
+import unittest
+from types import SimpleNamespace as Obj
+from unittest.mock import Mock
+
+import numpy as np
+
+from dsfforza.convert import fh4
+from dsfforza.formats import dds
+
+
+def texture(fmt=98, alpha=254):
+    # Mode 6 with equal endpoints, zero p bits and selectors.
+    def block(rgb):
+        bits = 1 << 6
+        for i, value in enumerate((*rgb, alpha)):
+            bits |= (value >> 1) * 129 << (7 + 14 * i)
+        return bits.to_bytes(16, "little")
+
+    header = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
+    return header + block((0, 64, 254)) + block((128, 0, 64))
+
+
+def part(kind="Gauges", path="odd.swatchbin", shader="int_gauges"):
+    fields = {fh4.DIFFUSE: Obj(path=path), 1972415244: Obj(value=(1.0, 1.0)), 3930519298: Obj(path="lit")}
+    mat = Obj(name="dial", params=Obj(shader_name=shader, parameters=fields))
+    mesh = Obj(
+        name="gaugeCluster_a_LODS0",
+        material_id=0,
+        levels_of_detail=2,
+        render_pass=0x38,
+        vertex_layout_id=0,
+        uv_transforms=[((1 / 16, 7 / 8), (7 / 8, -3 / 4))],
+    )
+    layout = Obj(elements={"TEXCOORD0": Obj(format=35)})
+    model = Obj(
+        meshes=[mesh], materials=[mat], draw_groups=3, vertex_layouts=[layout], uvs=[[(0.25, 0.75), (0.75, 0.25)]]
+    )
+    return kind, model, 2
+
+
+def planned(*parts, data=None):
+    read = Mock(return_value=Obj(buffer=texture() if data is None else data))
+    sheets = fh4.Sheets({"Texture": Obj(from_path=read)})
+    sheets.plan(parts, set())
+    return sheets
+
+
+class PrintedDials(unittest.TestCase):
+    def test_day_face_at_native_size_with_inverted_reader_v(self):
+        for fmt, mid, high in [(98, 137, 188), (99, 64, 128)]:
+            draw = part()
+            model = draw[1]
+            mat = model.materials[0]
+            sheets = planned(draw, data=texture(fmt))
+            self.assertEqual(fh4.role("Gauges", "gaugecluster", mat, sheets=sheets), "gauge_emissive")
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+            uv = sheets.uv(mat, model, 0, 2)
+            np.testing.assert_allclose(np.array(uv) * fh4.SIZE, [[2, 1], [6, 3]])
+            face = sheets.images[0, 0]
+            self.assertEqual(face.size, (8, 4))
+            self.assertEqual(face.getpixel((2, 1)), (3, mid, 225, 254))
+            self.assertEqual(face.getpixel((6, 3)), (high, 3, mid, 254))
+            sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
+
+    def test_other_draw_does_not_claim_the_face(self):
+        for path in ("odd.swatchbin", "clock.swatchbin"):
+            dash, draw = part("Dash", path), part()
+            sheets = planned(dash, draw)
+            self.assertFalse(fh4.gauge_art(dash[1].materials[0], sheets))
+            self.assertTrue(fh4.gauge_art(draw[1].materials[0], sheets))
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+
+    def test_existing_art_keeps_the_whole_slot(self):
+        legacy = part("Dash", "old_gauges_diff", "w_int_gauges")
+        new = part()
+        for draws in ((legacy, new), (new, legacy)):
+            sheets = planned(*draws)
+            self.assertTrue(fh4.gauge_art(legacy[1].materials[0], sheets))
+            self.assertFalse(fh4.gauge_art(new[1].materials[0], sheets))
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+            sheets.ns["Texture"].from_path.assert_not_called()
+
+    def test_unsupported_draws_leave_the_slot_free(self):
+        wrapped, scaled, exterior, shared, other_art = part(), part(), part(), part(), part()
+        wrapped[1].meshes[0].uv_transforms[0] = ((0, 1), (-0.1, 1))
+        scaled[1].materials[0].params.parameters[1972415244].value = (1.0, 2.0)
+        exterior[1].draw_groups = fh4.EXTERIOR
+        shared[1].meshes.append(Obj(**(vars(shared[1].meshes[0]) | {"levels_of_detail": 8})))
+        other_art[1].materials[0].name = "symbols"
+        for sheet in (
+            planned(wrapped),
+            planned(scaled),
+            planned(exterior),
+            planned((shared[0], shared[1], 10)),
+            planned(other_art),
+            planned(part(shader="int_symbols")),
+            planned(part(), part(path="second")),
+            planned(part(), data=texture(alpha=0)),
+            planned(part(), data=texture(fmt=71)),
+            planned(part(), data=texture()[:-1]),
+        ):
+            self.assertFalse(sheet.images)
+            self.assertFalse(sheet.counts.get("gayge_001"))
