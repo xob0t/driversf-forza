@@ -453,7 +453,8 @@ Porsche sheets (512 × 256, maximum V 0.976284, `reviewMargins.log`).
 The DeBerti Wrangler rear reaches
 V 1.00896 at levels 1 and 2. Radical front level 2 reaches U 2.37152
 and V −0.39788. Wrap and clamp disagree on 543 samples in its
-448-square source projection. Leave these draws on the swatch path.
+448-square source projection. Both draws stayed on swatches in
+#988. See the periodic sampling check below for the Radical.
 
 | Stock player | Triangles per affected wheel at levels 1/2/3 | sRGB before BC3 | DDS bytes in #988 |
 | --- | --- | --- | --- |
@@ -516,7 +517,7 @@ identical. U reaches 1.002635 at level 1 and 1.00178742 at 2 and 3,
 outside by 1.5 and 1 texels respectively after packing. No nonempty
 subset of the six draws crops safely. Wrap and clamp agree in the
 sampled projections at mips 0–3 but diverge at source mip 4.
-The sampler address mode is unresolved. Depth alone passes on all
+The left and right inscriptions differ. Depth alone passes on all
 six draws. See `out/wheel-compact` for `inputs.log`, `shader.log`,
 `source.log`, `foot.log`, `mips.log`, `edge.log`, `verifyWhole.log`,
 `pairedWhole.log`, `auditWhole.log` and the matched wheel renders.
@@ -572,8 +573,59 @@ grows by 174,080 bytes and the Radical by 10,880. No other cost in
 texture bytes. See `out/wheel-mips` for `samples.log`, `border.log`,
 `newSamples.log`, `packed.log`, `paired.log` and `mip3.jpg`.
 
-The sampler exclusions above are unchanged. CH1 PS lines 53, 68
-and 879 declare and use `T6[16]` and `S1[1]` in space 0. The
-physical registers are t16 and s1. The s0, s1, s3 and s5 slots
-match the shared layout in `fh4-glass.md` (two-dimensional rear
-heaters). The stripped CH1 declaration alone gives no address mode.
+## Repeated wheel opacity masks (#919, confirmed-static)
+
+In `ch1diffnormglossalphaemissive` and `m_ch1normglossalphaemissive`
+the six PC passes each read t16 with physical **s1** in space 0.
+The first index identifies the descriptor range. The bracketed
+index is the register. CarLightScenario uses `T6[16]` with `S1[1]`
+(CH1 PS lines 53, 68, 879). CarShadowDepth uses `T0[16]` with
+`S0[1]`. CarDebugLighting, CarLOD15, SimpleCar and WheelBlur also
+use s1. All twelve RTS0 headers have zero static samplers.
+
+The stripped declaration alone gives no address mode. The three
+Steam DXBC reflection tables at 0x56742A0, 0x56807D0 and 0x5688760
+name s1 `g_samplerLinearWrap` alongside s0 LinearClamp, s3
+BilinearClamp and s5 SpecCube (also in `fh4-glass.md`). Both shader
+bundles map opacity hash 1770825295 to t16. SPMP at 0xbfc maps the
+first shader's three material sampler parameters to s12–14. At
+0xc0c the second maps four to s12–15. The stock type 7 records
+match those slots. Neither material overrides s1. DSF's generated
+FORZA_Decal_Full, LOD1 and Depth GPPM records for g_texDiffuseMap
+all set address U/V to 0 (wrap) and min/mag/mip filters to 1
+(linear). See `decal_shaders._parameters` and `lamp_shaders._ss_recs`.
+
+For each triangle subtract the integer tile of its first corner
+from **all three** corners. Require the coarsest mip's half-texel
+clearance on both axes before and after binary16 packing, in the
+same tile. Reject the draw if any triangle fails. Translate the
+packed coordinates before applying the aligned crop above. A
+negative UV near zero can lose precision when moved to positive
+coordinates. If the final mapping cannot round-trip through binary16
+exactly, use the original sheet and UVs with DSF's wrap sampler.
+
+Of 759 players only rad_rxc_15 gains a draw, front level 2. The
+normal level 1 + 3 build is unchanged. Both sides have the same
+16 triangles, transformed UVs and BC4 mask. Fourteen triangles use
+tile (0, 0) for RADICAL SPORTSCARS. The other two use (2, −1)
+on the back of the rim. A 256 × 256 crop from (0, 128) preserves
+all packed gradients and BC3 blocks. The last mip has 0.830078125
+texel clearance. Against a repeating full-sheet reference, 21,819
+projected fragments per side had zero cutout differences at four
+mips and three halfway blends. In the packed 640-square wheel
+renders 9,047 of 9,639 samples per side pass depth face-on. The
+two repeated triangles are hidden from outside. They account for
+131 visible samples per side in the reverse view, matching the
+full-sheet trial. Forcing level 2 adds an 87,168-byte DDS and
+102,400 archive bytes.
+
+AUD_TypeD_39 crosses a tile boundary on 5/108 left triangles at
+level 1 and 2/18 at levels 2 and 3 per axle. Its right model
+selects RECHTE-SEITE with the opposite arrow. Reusing the left
+draw would put LINKE-SEITE on both sides. JEE_DebertiWrangler_13
+shares its rear mesh across sides but two triangles cross the
+boundary at both levels. Quantizing positions in the 448-square
+projection also gives 2,498/2,510 depth ties at levels 1/2.
+Both remain excluded. See `out/wheel-address` for `passes.log`,
+`second.log`, `bindings.log`, `both.log`, `compare.log`, `depth.log`,
+`survey.log`, `packedSamples.log`, `actual.log` and `controls.log`.
