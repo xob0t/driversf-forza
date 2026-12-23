@@ -514,17 +514,22 @@ class WheelEmblems(unittest.TestCase):
 
     def test_whole_sheet_checks_binary16_rounding_at_last_mip(self):
         # Last texel centre at mip 3 rounds to U=1 on a 16384-wide sheet.
-        uv = np.array([[1 - 4 / 16384, 0.5]])
-        self.assertEqual(float(np.float16(uv[0, 0])), 1)
-        self.assertFalse(fh4_emblems._whole_sheet_fits(uv, 16384, 512))
-        self.assertTrue(fh4_emblems._whole_sheet_fits(np.array([[1 - 8 / 16384, 0.5]]), 16384, 512))
+        w, h = 16384, 512
+        binding = fh4_emblems.Embossed((220, 220, 220), dds.dds_header(w, h, 1, fourcc=b"DX10"))
+        uv = np.array([[[8, 8], [w - 4, 8], [8, h - 8]]]) / (w, h)
+        self.assertEqual(float(np.float16(uv[0, 1, 0])), 1)
+        self.assertFalse(fh4_emblems._embossed_draws(binding, {1: (uv, 1)}))
+        uv[0, 1, 0] = 1 - 8 / w
+        self.assertTrue(fh4_emblems._embossed_draws(binding, {1: (uv, 1)}))
 
     def test_embossed_companion_can_prevent_cropping_but_not_exempt_outside_uvs(self):
         w = 512
         header = dds.dds_header(w, w, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
         binding = fh4_emblems.Embossed((220, 220, 220), header + bytes(w * w // 2))
         sections = {}
-        for lod, lo, hi in ((1, 4.75, 32), (2, 8, 504), (3, 224, 513)):
+        # The wide L2 triangle forces the original sheet. Only L1 has
+        # room for the last mip's bilinear taps among the edge draws.
+        for lod, lo, hi in ((1, 4.75, 32), (2, 8, 504), (3, 224, 513), (4, 1, 32)):
             uv = np.array([[lo, lo], [hi, lo], [lo, hi]]) / w
             verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
             fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
@@ -532,9 +537,23 @@ class WheelEmblems(unittest.TestCase):
         fh4_emblems.plan(alone, sections.values(), {1})
         self.assertFalse(alone.routes)
         together = decals.Plan()
-        fh4_emblems.plan(together, sections.values(), {1, 2, 3})
+        fh4_emblems.plan(together, sections.values(), {1, 2, 3, 4})
         self.assertEqual([r.lod for r in together.routes.values()], [1, 2])
         self.assertEqual(struct.unpack_from("<II", together.textures["wheel_emblem.0"], 12), (w, w))
+
+    def test_unsafe_wide_draw_does_not_prevent_companion_crop(self):
+        w = 512
+        header = dds.dds_header(w, w, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
+        binding = fh4_emblems.Embossed((220, 220, 220), header + bytes(w * w // 2))
+        sections = {}
+        for lod, lo, hi in ((1, 1, 504), (2, 48, 80)):
+            uv = np.array([[lo, lo], [hi, lo], [lo, hi]]) / w
+            verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
+            fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1, 2})
+        self.assertEqual([r.lod for r in plan.routes.values()], [2])
+        self.assertLess(len(plan.textures["wheel_emblem.0"]), w * w)
 
     def test_embossed_keeps_existing_centre_lock_uids_in_either_order(self):
         self.ns["Texture"].from_path = lambda path: Obj(buffer=bc7(98) if path == SHARED else self.data)

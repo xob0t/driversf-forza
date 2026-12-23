@@ -139,8 +139,9 @@ def _embossed(ns, fields):
     data = _texture(ns, path, "game:/media/cars/")
     if data is None:
         return None
-    # Keep the joined sheets whole. Four Alfa triangles would sample
-    # beyond the copied BC4 border at mip 3 (research/fh4-paint.md).
+    # Spelling identifies the new bindings. Preserve #988's crops pending
+    # sample comparisons on #919. Keep new sheets whole because the Alfa
+    # crop crosses the BC4 border at mip 3 (research/fh4-paint.md).
     return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data, crop=not joined)
 
 
@@ -333,17 +334,13 @@ def _embossed_draws(binding, draws):
     from dsfforza.convert import decals
 
     h, w = struct.unpack_from("<II", binding.mask, 12)
+    # A crop can fall back to the original sheet. Reject unsafe draws
+    # before layout so they cannot prevent a companion from cropping.
+    keep = {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _whole_sheet_fits(uv, w, h)}
     if not binding.crop:
-        return {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _whole_sheet_fits(uv, w, h)}
-    keep = {}
+        return keep
     edge = []
-    for sid, (uv, lod) in draws.items():
-        # Mip-zero bilinear samples straddle the edge beyond the first
-        # or last texel centre, even with UVs in [0, 1].
-        pixels = uv * (w, h)
-        if not pixels.size or (pixels < 0.5).any() or (pixels > (w - 0.5, h - 0.5)).any():
-            continue
-        keep[sid] = (uv, lod)
+    for sid, (uv, _) in keep.items():
         # Merging or splitting islands only takes extrema of these boxes.
         # A crop must also fit the real BC4 padding without wrapping.
         _, boxes, _, _ = decals._find_wrapped_regions(uv, w, h)

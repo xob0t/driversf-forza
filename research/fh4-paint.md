@@ -490,9 +490,17 @@ or together would pack three regions into 256 × 512. The BC4
 border fits at mip zero, but four of 48 triangles at **each** level
 (4, 5, 18, 19) would read across the copied region at mip 3.
 The box filters feeding the bilinear taps include nonzero source
-texels beyond that border. On the full sheet require half a texel
-of clearance on each axis at the smallest emitted mip, both before
-and after binary16 packing. That also covers every finer mip.
+texels beyond that border. The spelling scopes the new bindings.
+The older crops stay as shipped in #988 pending sample comparisons
+on #919. Either spelling can emit a whole sheet when packing cannot
+reduce its size. Before layout require half a texel of clearance on
+each source axis at the smallest emitted mip, both before and after
+binary16 packing. That also covers every finer mip and prevents an
+unsafe draw from forcing a companion to use the whole sheet.
+Replaying all seven nonempty combinations of levels 1–3 on the
+seven older players kept the same routes, UVs, IDs and packed
+textures as #988 in all 49 cases (`out/wheel-compact/reviewPlanner.log`).
+
 The Alfa keeps all 16,384 source blocks in BC3 alpha at mip zero,
 with packed UV clearances of 21.5, 10.75, 5.375 and 2.6875 texels.
 
