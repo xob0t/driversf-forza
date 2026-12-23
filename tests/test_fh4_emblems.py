@@ -12,6 +12,8 @@ from dsfforza.convert import decals, dsf_materials, fh4, fh4_emblems, fh4_paint
 from dsfforza.formats import carbin, dds
 
 PATH = r"Game:\Media\cars\_library\textures\mfr\swatches\badge.swatchbin"
+LOCAL = r"Game:\Media\cars\car\textures\symbols\swatches\car_doortags_diff_001.swatchbin"
+SHARED = "game:/media/cars/_library/textures/variant/symbols/swatches/car_doortags_diff_002.swatchbin"
 
 
 def material():
@@ -61,6 +63,13 @@ def aftermarket(name, *, cutout):
     mat.name = name
     mat.params.parameters[3165326196].path = PATH.replace("mfr", "amw_badges")
     mat.params.parameters[3780761211].value = cutout
+    return mat
+
+
+def symbols(name, path):
+    mat = diffuse()
+    mat.name = name
+    mat.params.parameters[3165326196].path = path
     return mat
 
 
@@ -406,6 +415,48 @@ class WheelEmblems(unittest.TestCase):
             self.assertEqual(list(plan.textures), ["wheel_emblem.0", "wheel_emblem.1"])
             self.assertEqual(plan.textures["wheel_emblem.0"], previous.textures["wheel_emblem.0"])
             self.assertEqual(installed_uids(plan, "wheel_emblem.0"), installed_uids(previous, "wheel_emblem.0"))
+
+    def test_symbol_sheets_require_the_verified_library_slot_and_linear_cutout(self):
+        for slot, path in (("detail2|lf", LOCAL), ("wheel_badge2|lr", SHARED)):
+            self.data = bc7(98)
+            mat = symbols(slot, path)
+            plan = wheel_plan(self.ns, [mat])
+            self.assertEqual(mat.wheel_emblem, fh4_emblems.Diffuse(self.data))
+            self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
+            for other in (path.replace("doortags", "symbols_embossed"), path.replace("symbols", "livery")):
+                self.assertIsNone(fh4_emblems.diffuse(self.ns, symbols(slot, other)))
+            mat.params.parameters[3780761211].value = False
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+            self.data = bc7(99)
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, symbols(slot, path)))
+        self.data = bc7(98)
+        for slot, path in (
+            ("detail2", SHARED),
+            ("detail2", LOCAL.replace(r"\car\textures", r"\_library\textures")),
+            ("wheel_badge2", LOCAL),
+            ("wheel_badge3", SHARED),
+        ):
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, symbols(slot, path)))
+
+    def test_shared_sheet_keeps_per_draw_uv_and_missing_rear_level(self):
+        self.data = bc7(98)
+        mat = symbols("detail2", LOCAL)
+        mat.wheel_emblem = fh4_emblems.diffuse(self.ns, mat)
+        sheets = Obj(uv=lambda *_args, **_kw: [(0.5, 0.5)] * 3)
+        sections = {}
+        for axle, lod, u in (("front", 1, 0.125), ("front", 3, 0.625), ("rear", 1, 0.25)):
+            model = Obj(uvs=[[(u, -0.0078125), (u, 0), (u + 0.0625, 0)]])
+            decoded = np.eye(3), np.eye(3), 0, np.arange(3)
+            _, verts, idx, _ = fh4.mesh_data(model, None, mat, "wheel", 0, sheets, decoded=decoded)
+            self.assertEqual([v.uv0 for v in verts], [(0.5, 0.5)] * 3)
+            fh4.add(sections, axle, lod, "rim", verts, idx, emblem=mat.wheel_emblem)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1, 3})
+        self.assertEqual(list(plan.textures), ["wheel_emblem.0"])
+        self.assertEqual(
+            [(r.lod, *r.uv[0, 0]) for r in plan.routes.values()],
+            [(1, 0.125, 1.0078125), (3, 0.625, 1.0078125), (1, 0.25, 1.0078125)],
+        )
 
     def test_linear_detail_preserves_ch2_badge_uids_in_either_order(self):
         self.ns["Texture"].from_path = lambda path: Obj(buffer=bc7(98) if path == PATH else self.data)

@@ -4,6 +4,7 @@ import io
 import math
 import struct
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 
 import numpy as np
 from PIL import Image
@@ -43,12 +44,19 @@ MANUFACTURER = tuple(
     f"game:/media/cars/_library/textures/{kind}/swatches/" for kind in ("mfr", "mfr_model", "mfr_trimlevel")
 )
 AMW_BADGES = "game:/media/cars/_library/textures/amw_badges/swatches/"
-DIFFUSE_FOLDERS = {
+BADGE_FOLDERS = {
     "wheel_badge": MANUFACTURER,
     "detail": MANUFACTURER,
     "wheel_badge3": AMW_BADGES,
     "detail2": AMW_BADGES,
 }
+# Stock symbol sheets share the t17 cutout branch. The mesh transform
+# selects the island, including a different one on the F9's third level.
+SYMBOL_SHEETS = {
+    "wheel_badge2": "game:/media/cars/_library/textures/*/symbols/swatches/*_doortags_diff_*.swatchbin",
+    "detail2": "game:/media/cars/*/textures/symbols/swatches/*_doortags_diff_*.swatchbin",
+}
+DIFFUSE_FOLDERS = BADGE_FOLDERS.keys() | SYMBOL_SHEETS.keys()
 
 
 def bind(ns):
@@ -173,17 +181,29 @@ def diffuse(ns, material):
     scale = fields.get(PAINT_SCALE)
     if getattr(scale, "type", None) != 2 or getattr(scale, "value", None) != 1.0:
         return None
-    folders = DIFFUSE_FOLDERS.get(material.name.lower().partition("|")[0])
-    if not folders:
-        return None
+    slot = material.name.lower().partition("|")[0]
+    path = getattr(fields.get(PAINT_DIFFUSE), "path", None)
     # PS lines 917-924 force coverage to one with [16].x off. Both axles
     # of the Fiesta use detail2 but only the rear enables the alpha ramp.
     cutout = getattr(fields.get(PAINT_OPACITY), "value", None)
-    if cutout is not True and not (folders == AMW_BADGES and cutout is False):
+    data = _paint_texture(ns, slot, path, cutout)
+    return Diffuse(data, cutout) if data is not None else None
+
+
+def _paint_texture(ns, slot, path, cutout):
+    if not path:
+        return None
+    if cutout is True and slot in SYMBOL_SHEETS:
+        source = PurePosixPath(path.replace("\\", "/").casefold())
+        if source.full_match(SYMBOL_SHEETS[slot]) and (
+            slot != "detail2" or not source.is_relative_to("game:/media/cars/_library")
+        ):
+            return _texture(ns, path, "game:/media/cars/", (BC7_UNORM,))
+    folders = BADGE_FOLDERS.get(slot)
+    if not folders or (cutout is not True and not (folders == AMW_BADGES and cutout is False)):
         return None
     formats = (BC7_UNORM, BC7_SRGB) if folders == MANUFACTURER else (BC7_SRGB,)
-    data = _texture(ns, getattr(fields.get(PAINT_DIFFUSE), "path", None), folders, formats)
-    return Diffuse(data, cutout) if data is not None else None
+    return _texture(ns, path, folders, formats)
 
 
 @dataclass
