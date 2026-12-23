@@ -180,7 +180,9 @@ def _emission(event):
     name = event.rsplit("/", 1)[-1].lower()
     if name.endswith(("_dec", "_offload")):
         return None
-    if "exhaust" in name:
+    # FH4 also labels exhaust modules with an EXH token. The PG bus,
+    # not the "accell" suffix, determines load (research/fh4-audio.md).
+    if "exhaust" in name or "exh" in name.split("_"):
         return "Exhaust"
     if "intake" in name or name.endswith("_int"):
         return "EngineIntake"

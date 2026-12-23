@@ -42,9 +42,19 @@ class TestBank(unittest.TestCase):
             patch.object(fev, "_rising", return_value=[bus]) as rising,
         ):
             self.assertEqual(fev.sources(Path("audio"), "A"), ("PG_B.bank", {"Exhaust": ("A_Exhaust", [LAYER])}))
+            # The same EXH module rises on one PG bus and falls on another.
+            names[load] = "A_EXH_accell"
+            self.assertEqual(fev.sources(Path("audio"), "A")[1]["Exhaust"][0], "A_EXH_accell")
+            rising.return_value = [bytes(16)]
+            self.assertEqual(fev.sources(Path("audio"), "A")[1]["Exhaust"][0], "B_Exhaust")
             rising.return_value = []
             with self.assertRaisesRegex(ValueError, "no unambiguous"):
                 fev.sources(Path("audio"), "A")
+
+    def test_exhaust_token(self):
+        self.assertEqual(fev._emission("event:/Modules/X_EXH_accell"), "Exhaust")
+        for name in ("X_EXH_OffLoad", "X_EXH_Dec", "X_Exhibit", "X_EXH/Y"):
+            self.assertIsNone(fev._emission(name))
 
     def test_names(self):
         nodes = struct.pack("<II", 0, 2 << 24 | 1) + struct.pack("<IIII", 7, 0, 9, 1)

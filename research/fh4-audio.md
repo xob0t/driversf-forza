@@ -218,3 +218,50 @@ production reader to nonempty, non-silent 48 kHz PCM
 contains 416,000 mono samples at 32 kHz, RMS 0.150 of full scale.
 The VM checks establish spooling and driving only. An in-game listening
 check and the complete FMOD mix remain open.
+
+## EXH and the stock roster (confirmed-static and offline, 2026-12-23)
+
+One direct EngineRPM module spells exhaust as a separate `EXH` token,
+`12N3_Aventador_EXH_accell`. Its 15 references in GLB_CarSource.bank
+run from stream 5704 at 800 RPM to 1653 at 8000 RPM. The PG group
+property in “Throttle routing” distinguishes its role in two banks.
+Read the endpoints as stored, without converting to a gain.
+
+| PG bank | EXH at throttle 0 → 1 | Other exhaust |
+| --- | --- | --- |
+| LAM_Veneno_13 | −15.03913 → 0 | AventadorPG_Exhaust_OffLoad falls from 0 at 0.00441 to −20.43130 at 1 |
+| LAM_LP7004_12 | −2 → −40.5 | LP640_Exhaust rises from −21.62957 to 3.40957 |
+
+Recognize the token alongside `Exhaust` and retain the existing load
+selection. The word `accell` alone would pick the wrong layer in the
+second bank. CarEngineEventMapping.xml sends LAM_LP7504SV_16 (2479)
+to the first bank. The other five players, including LAM_Veneno_13
+itself, use the second. Only the SV changes. Template 214 set B now
+uses 8 of the 15 exhaust recordings in place of 8 of 12 LP640 intake
+recordings. Set A keeps the Countach engine. VSVH remains 778..8500.
+The 13-second offline sweep has RMS 0.17869 of full scale, previously
+0.21298. The LP7004 control's SBAK and VSVH are byte-identical.
+
+The `fh4 stock --all` run in `out/audit/stock` selected 759 of 783
+scenes. With PCM decoding deferred, the production plan resolved 525
+XML routes and 232 own banks to 757 distinct Wwise namespaces. The two
+Stories misses above remain. All plans have both sets and valid VSVH
+ranges, with lower endpoints 428..1953 and upper endpoints 2600..12600.
+The split-tyre Ford Dually and Mercedes Race Truck both use engine
+and exhaust, at 1928..3800 and 800..2700 respectively. The truck's
+E63 AMG reference comes directly from XML.
+
+Across the roster the change takes engine/exhaust from 708 to 709,
+engine/intake from 45 to 44 and leaves the four electric pairs.
+Of 3,485 distinct (bank, stream) pairs, 12 leave and 15 join. All
+3,500 in the union decoded to non-silent 48 kHz channel-zero PCM
+(`out/audit/pcm.json`, `exh-streams.json`). The plan survey checks
+source selection and playback metadata. On the first ranked usable
+template for each plan, `pick_loops` and `retune` assigned 11,931
+slots. At each integer RPM from idle through redline, at least one
+player crossfade had positive weight on every car. Set B alone had
+zero weight over part of the range on ten cars (`out/audit/curves.json`).
+This tests the curve tables before the archive size check. Only
+individual controls were converted to Wwise banks
+(`out/audit/banks-before`, `banks-exh`). There was no in-game audio
+capture.
