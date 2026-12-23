@@ -106,3 +106,64 @@ rear-three-quarter view, 120 of 122 changed day-lit pixels landed
 on the dials through the side window. These are offline checks.
 Local evidence is in `out/panels` under `verified.jsonl`, `packed.log`,
 `translation.log`, `rear.log`, `packed.jpg` and `rc/diff.html`.
+
+## Periodic daytime faces (#986, confirmed static)
+
+The inset test above leaves out triangles whose bilinear footprint
+crosses a texture edge. Check the sampler register as well as TXMP.
+In `media/_library/Shaders.zip`, disassemble the six PC pixel shaders
+under `int_gauges` with `tools/re/gpch.py`. CarLightScenario reads
+`T5[16]` with `S1[1]`. All six use s1 in space 0 for t16, including
+ShadowDepth's local `S0[1]` declared `S0[1:1]`. The declaration's
+`mode_default` alone doesn't specify addressing. As in
+`fh4-glass.md`, the three reflected DXBCs at file offsets 0x56742a0,
+0x56807d0 and 0x5688760 in the supplied PC executable agree on
+`g_samplerLinearWrap` at s1 and `g_samplerLinearClamp` at s0.
+
+Use the same unit tiling, BC7 transfer, alpha test for eligibility,
+pass and unique allocation as above. For an edge-crossing face take
+both R16G16_UNORM endpoints per axis in texels. Call the ordered
+values L and H. At native scale `dsf_materials._find_regions_arr`
+extends floor/ceil by one texel, `_pack` adds PAD = 4 to both sides
+and rounds each block size up to ALIGN = 4. A split inside the face
+can therefore read up to three more texels at the high end. Round
+[L − 5, H + 8] outwards to whole blocks. Decline if the result
+exceeds the free 2048 × 1024 slot. For integer origin O, put
+source texel (i + O) modulo the source dimensions at window texel i.
+Map the reader's UV to (u W, (1 − v) H) − O in that window.
+An integer translation preserves interpolation even across a seam.
+Wrapping vertices independently would change the interior of a triangle.
+This covers the native source padding. The final shared atlas has its
+own mip filters and block palettes.
+
+Repeat the stock survey above against b2cc41e7. On all 65 cars with
+misses also check the complete selected parts for allocation conflicts.
+Of 74 missing draws, set aside 21 Dash, eight non-BC7 and 11 remaining
+maps with zero alpha. Of 34 left, eight exceed the slot even with a
+one-texel margin (half a texel for bilinear and at most half for binary16
+at 2048). BMW_Z4_11 and LAM_LP6704SV_10 already have a gauge allocation.
+Of the remaining 24, LAN_037Stradale_82 and MER_C63AMG_12 need
+1028 × 1028 and 1044 × 1036 with the native padding. Keep both unchanged.
+
+The 22 additions are ALF_33Stradale_68, AST_V8VantageBond_87,
+AST_Vanquish_13, CHE_CamaroIROCZ_90, FER_250GT_60, FER_575_02,
+FER_F12_13, FER_F12tdf_15, FER_F430Scuderia_07, FER_GTO_84,
+FOR_Capri_74, FOR_Capri_HE_74, JEE_Cherokee_14, LAN_DeltaS4_86,
+LOT_2Eleven_09, LOT_ExigeS_12, MCL_650S_15, MCL_650SSpider_14,
+MCL_F1_93, MCL_MP412C_11, SUB_WRXSTi_05 and VW_GolfR_14.
+The Bond Vantage and both Capris also use the file on a Dash draw.
+Only the Gauges material instance changes. The survey now counts
+595/647 draws on 574/604 cars. The other 52 misses on 46 cars
+include Dash labels. These counts measure source coverage, not
+the number of visibly blank speedometers.
+
+Compare source DriverViewProjection_analog red planes and front
+projections of the indexed UV0 faces for all 22 (sheets on #986).
+Fourteen cross the texture domain, eight only the half-texel inset.
+All 32,979 indexed corners matched the translated coordinates exactly.
+All 15,942,096 window texels matched independent periodic indexing
+and the transfer above (10 linear, 12 sRGB). For each triangle sample
+the 45 barycentrics (i,j,8−i−j)/8 with nonnegative numerators.
+Of 494,685 points, 4,143 cross a base bilinear boundary. Window and
+periodic source agree within 2e−11 byte levels. Clamping changes
+86 by at least one level, peaking at 73.97 on the Vanquish.

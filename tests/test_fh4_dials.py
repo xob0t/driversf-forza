@@ -93,6 +93,24 @@ class PrintedDials(unittest.TestCase):
             self.assertEqual(face.getpixel((6, 3)), (high, 3, mid, 254))
             sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
 
+    def test_wrapped_face_keeps_interpolation_and_owns_only_its_material(self):
+        dash, draw = part("Dash"), part()
+        model = draw[1]
+        model.meshes[0].uv_transforms[0] = ((0, 1.25), (-0.25, 1))
+        model.uvs[0] = [(0.875, 1.125), (1.125, 0.875)]
+        sheets = planned(dash, draw, data=texture(fmt=99))
+        mat = model.materials[0]
+        self.assertTrue(fh4.gauge_art(mat, sheets))
+        self.assertFalse(fh4.gauge_art(dash[1].materials[0], sheets))
+        self.assertEqual(sheets.counts["gayge_001"], 1)
+        pixels = np.array(sheets.uv(mat, model, 0, 2)) * fh4.SIZE
+        np.testing.assert_array_equal(pixels, [[15, 7.5], [17, 8.5]])
+        # The U=1 seam still falls midway between the two vertices.
+        face = sheets.images[0, 0]
+        self.assertEqual(face.getpixel((15, 7)), (128, 3, 64, 254))
+        self.assertEqual(face.getpixel((16, 8)), (3, 64, 225, 254))
+        sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
+
     def test_other_draw_does_not_claim_the_face(self):
         for path in ("odd.swatchbin", "clock.swatchbin"):
             dash, draw = part("Dash", path), part()
@@ -112,14 +130,14 @@ class PrintedDials(unittest.TestCase):
             sheets.ns["Texture"].from_path.assert_not_called()
 
     def test_unsupported_draws_leave_the_slot_free(self):
-        wrapped, scaled, exterior, shared, other_art = part(), part(), part(), part(), part()
-        wrapped[1].meshes[0].uv_transforms[0] = ((0, 1), (-0.1, 1))
+        oversize, scaled, exterior, shared, other_art = part(), part(), part(), part(), part()
+        oversize[1].meshes[0].uv_transforms[0] = ((0, 1), (0, 256))  # No room for padding.
         scaled[1].materials[0].params.parameters[1972415244].value = (1.0, 2.0)
         exterior[1].draw_groups = fh4.EXTERIOR
         shared[1].meshes.append(Obj(**(vars(shared[1].meshes[0]) | {"levels_of_detail": 8})))
         other_art[1].materials[0].name = "symbols"
         for sheet in (
-            planned(wrapped),
+            planned(oversize),
             planned(scaled),
             planned(exterior),
             planned((shared[0], shared[1], 10)),
