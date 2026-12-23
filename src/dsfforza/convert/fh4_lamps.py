@@ -9,7 +9,7 @@ LIGHT_OFFSET = 423718142
 LIGHT_MASK_ENABLED = 145932671  # normlite PS sets its indexed contribution to zero without the mask
 EMISSIVE_OFFSET = 1227912096
 EMISSIVE_ENABLED = 200487307
-# glm_ch1_illuminatingglass_ch1mask CBMP. See fh4-lenses.md, "Black emission".
+# glm_ch1_illuminatingglass_ch1mask CBMP. See fh4-emitters.md, "Rear turn glass".
 GLASS_EMISSION_RGB_MAP = 4285001346  # [11].w
 GLASS_EMISSION_COLOUR = 2614023278  # [1].rgb
 GLASS_EMISSION_GAINS = (1866843633, 325377669)  # [8].w, [9].x

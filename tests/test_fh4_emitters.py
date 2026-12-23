@@ -118,6 +118,16 @@ class Controller(unittest.TestCase):
             mat.params.shader_name = "glm_ch2_illuminatingglass_ch1mask"
             self.assertIsNone(lamps.emitter("SecondaryLights", part, "turn", mat.params))
 
+    def test_black_turn_glass_keeps_passive_transmission(self):
+        for part, index in (("glassltl", 21), ("glassrtl", 20)):
+            with self.subTest(part=part):
+                mat = emitting_glass(index)
+                fields = mat.params.parameters
+                fields[fh4.GLASS_TINT] = Obj(value=(0.8307699, 0.2704978, 0.0, 1.0))
+                fields[fh4.LENS_MASK_ENABLED] = Obj(value=False)
+                fields[lamps.GLASS_EMISSION_COLOUR].value = (0.0, 0.0, 0.0, 1.0)
+                self.assertEqual(fh4.role("SecondaryLights", part, mat), "detail_glass_fh4")
+
     def test_glass_turn_requires_active_scalar_emission(self):
         for key, inactive in (
             (lamps.EMISSIVE_ENABLED, False),

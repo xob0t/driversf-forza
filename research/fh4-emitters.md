@@ -28,6 +28,7 @@ The other family uses 1227912096 and a separate enable switch, 200487307.
 | int_m_ch1normglossalphaemissive | [9].y |
 | m_ch1normglossalphaemissive, m_ch2normglossalphaemissive | [13].x, [12].x |
 | gls_ch1glossopacityemissive | [10].x |
+| glm_ch1_illuminatingglass_ch1mask | [10].x |
 
 In the first shader, the indexed operation is
 
@@ -98,6 +99,51 @@ centre-plane split for merged lamp geometry. On the 2016 MX-5,
 under lighting_ shaders. Both use the same linear colour
 (0.6239604, 0.1778884, 0) as the RX-7's named `turn_signal`.
 This is a cross-check. No colour threshold or per-car mapping is used.
+
+### Rear turn glass (#926, confirmed static)
+
+In `glm_ch1_illuminatingglass_ch1mask.shaderbin`, CBMP maps gain
+1866843633 to byte 140 ([8].w), gain 325377669 to byte 144 ([9].x)
+and controller 1227912096 to byte 160 ([10].x). With [11].w clear,
+the CarLightScenario PS takes T13[23].r, multiplies by T8[18].r if
+[11].z is set, then multiplies by [1].rgb. With [12].x enabled it
+applies the controller and both gains before the angle term.
+
+```text
+mul r2.y, CB0[0][8].w, CB0[0][9].x
+ushr r2.z, CB0[0][10].x, l(2)
+and r7.x, l(3), CB0[0][10].x
+dp4 r2.z, CB3[4][r2.z + 0].xyzw, icb[r7.x + 0].xyzw
+mul r6.xzw, r2.zzzz, r6.xxzw
+mul r6.xzw, r2.yyyy, r6.xxzw
+```
+
+Require positive gains and at least one positive emission component
+on this scalar path. Black emission leaves the passive transmission
+path available even at index 20 or 21 (see `fh4-lenses.md`, “Black
+emission and constant transmission”). On `bmw_isetta_62`, `glassLTL`
+uses 21 and `glassRTL` uses 20, matching each labelled indicator
+backing. Both masks contribute at all 1,552 triangle centroids.
+
+Of 161,649 selected lamp draws on 759 stock cars, 146 bind 20 or 21
+in the two controller fields. 136 already use indicators. Only the
+Isetta's ten exterior glass draws change, 776 triangles per side.
+In the ten packed pairs, nine control spools match byte for byte.
+At LOD 1 the Isetta keeps slots 4 and 5 and goes from 272 to 944
+indicator triangles per side. In 512 by 244 axial rear views centred
+on the covers, compare off to masks 8 and 16 separately. Only the
+selected side responds, also at lateral camera offsets of ±0.65 m.
+
+| Packed LOD | Left pixels before / after | Right pixels before / after |
+| --- | ---: | ---: |
+| 1 | 7 / 283 | 5 / 281 |
+| 3 and 4 | 4 / 253 | 3 / 252 |
+| 5 | 0 / 425 | 0 / 425 |
+
+The DSF indicator material makes the unlit rings darker. It transfers
+the switching function without reproducing FH4 transmission, intensity
+masks or angular falloff. See `out/turn20/{check,mask,final971}.log`
+and `out/turn20/latest/{target,compare_all,paired}.log`.
 
 ## Verification
 
