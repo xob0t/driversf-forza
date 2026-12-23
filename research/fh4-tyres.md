@@ -737,8 +737,13 @@ give POSITION0 format 13 as signed code / 32767 times mesh scale plus
 translation, followed by weighted half-float morphs. Use identity model
 and mesh bone frames only. The source cell width on each axis is
 abs(scale) / 32767. Require the mount residual on every drawn point to
-fit half a cell. Largest observed residual on the two cars is 0.0298
-micrometres, under 1.4 percent of a half cell.
+fit half a cell. The reader's `SetWheelAndTireTransforms` block sets the
+wheel transform to the spindle matrix. `process_mesh` multiplies the
+morphed row vector by that matrix before changing axes. Undo the tyre
+shift and Z reversal from `fh4.decode` before testing the difference
+from the hub basis. Across both cars at L1 through L3 the maximum is
+0.02228 micrometres (1.046 percent of a half cell) on the Eagle and
+0.01734 micrometres on the TR3 (`out/handed/review/bounds.log`).
 
 At the finest level require the projected part to surround the axle and
 have depth at a common YZ. Match the unique positions one-to-one under
@@ -772,7 +777,10 @@ At every selected level require matching CH2 finishes, equal multisets
 of scaled UV1 samples and opposite angular order in physical YZ. A
 rotation preserves radii and the signed area determinant of any two
 radial vectors. Take only mutually unique radii within the norm e of
-the combined YZ half cells, with reflected YZ coordinates. A pair must
+the combined YZ half cells, with reflected YZ coordinates. Use the
+match with the largest minimum radius across both sides as the first
+vector. An on-axis point contributes no direction to the enclosure
+test and would have zero determinant against every vector. A pair must
 have opposite determinant signs, clear of the maximum perturbation
 e (r1 + r2) + e squared from expanding the determinant. This excludes
 spin, reordered indices and UV-only differences.
@@ -787,12 +795,24 @@ with the originals against the same 1,392,768-byte scratch DDS.
 
 After the normal axle split, use the per-hub parts in `wheels.md` only
 when this attempt draws a handed level. Both entries need independent
-vertex and index ranges for every wheel draw. The shared template
-fallback retains its original arch set. A split pair gets individual
-arch frames in `wheel_arches` order (DSF +X left, -X right). This
+vertex and index ranges for every wheel draw. If either entry still
+shares a single template across both axles, keep that template and
+its original arch set. A spinner alone never forces a rear split.
+Of the 16 full/exterior ladder combinations per car, 13 use a spinner
+level and all 13 have distinct axle templates. The Eagle keeps two
+axle templates for its staggered tyres on all 16. The TR3's rotors
+differ at exactly L1 through L3, so the other three combinations share
+one template (`out/handed/review/matrix.log`).
+
+A split pair gets individual arch frames in `wheel_arches` order
+(DSF +X left, -X right). This
 changes baked s0.w on **both** sides even on tyre-only L4 and L5.
 The 264-triangle fade discs at L1 and L3 keep their geometry and take
 their own wheel's ring lighting. The body shadow mask stays identical.
+FH4 supplies no `wheel2.xds`. Both original and added blur sections
+use the shared `SPOKE_DISC` in full and `SPOKE_DISC_LOD1` in exterior
+(`wheels.wheel_material`, `out/handed/review/discs-base.log`). This
+route assumes the shared disc and does not plan a separate blur atlas.
 Loose rotor and caliper builds keep the original axle path. FH4 already
 puts its rotors in the wheel section and supplies no loose caliper mounts.
 

@@ -71,7 +71,10 @@ def _draws(lib, mount, size, sheets):
         # that moves a drawn position by more than half a source cell.
         sign = 1 if mount.transform[3][0] < 0 else -1
         delta = np.asarray(mount.transform)[:3, :3] - np.diag([sign, 1, sign])
-        if not np.all(half_cell > 0) or not np.all(abs(points @ delta) <= half_cell):
+        # SetWheelAndTireTransforms applies the mount before process_mesh
+        # and decode change axes and shift the tyre to its centre.
+        source = (points + (width / 2000, 0, 0)) * (1, 1, -1)
+        if not np.all(half_cell > 0) or not np.all(abs(source @ delta) <= half_cell):
             return {}
         draws.update(dict.fromkeys(lods, _Draw(finish, points, origin, half_cell, vertices, indices)))
     return draws
@@ -80,8 +83,14 @@ def _draws(lib, mount, size, sheets):
 def _solid(points):
     # Enclose the spindle in projection, with actual depth at a projected point.
     yz = np.unique(points[:, 1:], axis=0)
+    if len(yz) == len(points):
+        return False
+    # A point on the spindle has no direction. Enclosure needs at least three.
+    yz = yz[np.any(yz != 0, axis=1)]
+    if len(yz) < 3:
+        return False
     angles = np.sort(np.arctan2(yz[:, 1], yz[:, 0]))
-    return len(yz) < len(points) and np.diff(angles, append=angles[0] + 2 * np.pi).max() < np.pi
+    return np.diff(angles, append=angles[0] + 2 * np.pi).max() < np.pi
 
 
 def _reflected(left, right, step):
@@ -124,12 +133,16 @@ def _opposite(p, q, step):
     if len(i) < 2:
         return False
 
+    # Use the longest matched radius for leverage. A centre point or a
+    # near-zero radius can give an inconclusive area against every other point.
+    anchor = np.argmax(np.minimum(r[i], s[j]))
+
     def area(v):
-        return v[0, 0] * v[:, 1] - v[0, 1] * v[:, 0]
+        return v[anchor, 0] * v[:, 1] - v[anchor, 1] * v[:, 0]
 
     left, right = area(a[i]), area(b[j])
     # Bilinearity bounds a determinant's error by e*(r1+r2)+e**2.
-    margin = tol * (np.maximum(r[i[0]] + r[i], s[j[0]] + s[j]) + tol)
+    margin = tol * (np.maximum(r[i[anchor]] + r[i], s[j[anchor]] + s[j]) + tol)
     return np.any((left * right < 0) & (np.minimum(abs(left), abs(right)) > margin))
 
 

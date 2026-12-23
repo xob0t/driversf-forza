@@ -53,6 +53,20 @@ def test_chirality_requires_depth_and_reversed_angular_order():
     assert sp._handed(left, replace(right, points=edited), finest=False)
 
 
+def test_centre_is_neither_an_angular_witness_nor_an_enclosing_direction():
+    # The negative-Y pair has equal radii, so the centre sorts first among
+    # the unique matches. The two positive-Y radii still prove handedness.
+    points = np.array([(0, -4, -3), (0, -4, 3), (0, 0, 0), (1, 0, 0), (0, 2, 1), (0, 1, -3)])
+    step = np.full(3, 1 / 32767)
+    assert sp._solid(points)
+    assert sp._opposite(points, points * (1, 1, -1), step)
+    assert not sp._opposite(points, points * (1, -1, -1), step)
+    assert not sp._solid(points[:0])
+    assert not sp._solid(points[2:4])
+    # All three nonzero directions lie in the negative-Y half-plane.
+    assert not sp._solid(np.vstack((points[:4], (0, -1, 0))))
+
+
 def _scene():
     mounts = []
     for corner in ("RR", "LF", "LR", "RF"):
@@ -111,6 +125,14 @@ def test_reader_preserves_authored_indices_and_rejects_ambiguous_or_clocked_draw
         select.return_value = [row, row]
         assert not sp._draws(None, front, (205, 50, 16), None)
         select.return_value = [row]
+        # A small XZ rotation fits half a cell for the centred wheel (|Z|
+        # <= 80 mm), but misses at the source mount (X >= 102.5 mm).
+        angle = (mesh.scale[0] / (2 * 32767)) / 0.09
+        c, s = np.cos(angle), np.sin(angle)
+        tilted = front.transform.copy()
+        tilted[:3, :3] = tilted[:3, :3] @ np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        with patch.object(front, "transform", tilted):
+            assert not sp._draws(None, front, (205, 50, 16), None)
         front.transform[1:3] *= -1
         assert not sp._draws(None, front, (205, 50, 16), None)
 
