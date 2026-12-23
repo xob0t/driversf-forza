@@ -258,3 +258,46 @@ Compare within each run because the car settles a few pixels differently.
 Before, both lamps brightened on left. After, the right lamp alone
 brightened on right. Neither left-phase capture after the change caught
 a clear flash, so they do not establish left-side timing.
+
+## Rear plate lights sharing a stop assembly (#957, confirmed static)
+
+The stock SecondaryLights part name `taillightCHMSL` covers more than
+the high stop. On CAD_ATSV_16, `lights_smooth_CH1_custom_br` and
+`Chrome` use controller 0. In the same mesh `Chrome_platelight` uses
+13. All three use `lighting_ch1normlite_ch1mask` with [9].w enabled.
+The shader above multiplies the masked RGB by HeadlightAmount for 13
+and BrakeLightAmount for 0. Neither the assembly name nor 13 by itself
+identifies a plate lamp. The CRX's labelled side marker brake surfaces
+also use 13.
+
+Compare each candidate to its own stock LOD1 Plate model, before DSF
+placement. Metres in decoded FH4 coordinates, positive y up. The normals
+are triangle-area weighted, split by side for the two flanking pairs.
+
+| Car | Light surface | Plate base | Direction |
+| --- | --- | --- | --- |
+| AH_Sprite_58 | `platelight`, y 0.346..0.348 | top 0.297 | y -0.942 |
+| CAD_ATSV_16 | `Chrome_platelight`, y 0.712..0.715 | top 0.687 | y -0.940 |
+| LAM_Jarama_76 | `light`, abs(x) 0.163..0.183, y 0.422..0.525 | half width 0.137, y 0.412..0.548 | inward 0.366 |
+| CIT_DS23_75 | `Plate_light`, abs(x) 0.304..0.312, y 0.288..0.369 | half width 0.260, y 0.269..0.377 | inward 0.770 |
+
+In the first three assemblies the generic stop fallback overrides
+the plate function. In the last, the sided taillights' explicit
+`plate_light` default selects white_brake. Keep the plate surfaces as
+non-emitting trim like disc numplate (plates.md). Of 2,179 vanilla
+UPVH lights on 150 cars, 1,124 are behind z = 0. The only rear white
+or xenon lights are 257 reverse and 10 siren entries. None is a rear
+headlight or white brake. Keep the Bel Airs' separate PlatelightUS
+glass path out of this rule. Its index is 0 on a different shader.
+
+Across 759 stock scenes, 179 SecondaryLights draws use lighting index
+13. Require the exact active shader above, the centre assembly or an
+explicit plate_light in a sided taillight, and retain existing labelled
+functions first. This changes 19 draws (392 triangles). In the packed
+Cadillac, look at the underside above the plate from 1.2 m behind and
+0.36 m below, FOV 28 degrees at 512 by 244. The 564 brake-responsive
+pixels in the changed region disappear. The 198 actual centre stop
+triangles switch from combined type 24 to brake-only type 2. From
+straight behind the brake image is identical and running loses the
+1,000 centre stop pixels. See `out/plate13/{source,platepos,vanilla,
+scope,packed,packed2,views,more}.log`.

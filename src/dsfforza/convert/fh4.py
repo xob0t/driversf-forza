@@ -389,7 +389,7 @@ def labelled_lamp(kind, part, name, shader):
     return None
 
 
-def lamp_role(kind, part, name, shader):
+def lamp_role(kind, part, name, shader, *, fields=None):
     if labelled := labelled_lamp(kind, part, name, shader):
         return labelled
     if kind == "PrimaryLights":
@@ -401,6 +401,9 @@ def lamp_role(kind, part, name, shader):
             return "oldhead"
     if kind != "SecondaryLights":
         return None
+    if fh4_lamps.plate_light(part, name, shader, fields):
+        # Like disc numplate, retain the surface without a DSF light slot.
+        return "dsf_trim_art"
     if "bulbs" in part:
         if name.endswith("_custom_tail"):
             return "drlred"
@@ -516,7 +519,7 @@ def emitter_role(kind, part, name, params):
     # The generic headlight and unsided turn defaults below lose that detail.
     if controller in ("indicator_left", "indicator_right"):
         return controller
-    if lamp := lamp_role(kind, part, name, params.shader_name):
+    if lamp := lamp_role(kind, part, name, params.shader_name, fields=params.parameters):
         # A red running surface can carry an indexed running or combined
         # tail/brake signal. Keep other explicit model roles on conflicts.
         if lamp == "drlred" and controller in ("taillightst", "taillight2S"):

@@ -52,6 +52,24 @@ def bind(ns):
     parameter.deserialize = deserialize
 
 
+def plate_light(part, name, shader, fields):
+    """Rear plate lighting verified against the stock plate meshes (#957)."""
+    if shader != "lighting_ch1normlite_ch1mask" or not fields:
+        return False
+    # The centre assembly can include plate lamps below the actual stop.
+    # On sided assemblies require the explicit label. Other rear surfaces
+    # also use HeadlightAmount (13). See research/fh4-emitters.md.
+    if part != "taillightchmsl" and not (part in ("taillightl", "taillightr") and name == "plate_light"):
+        return False
+    field = fields.get(LIGHT_OFFSET)
+    return (
+        field is not None
+        and field.type == 4
+        and field.value == 13
+        and getattr(fields.get(LIGHT_MASK_ENABLED), "value", None) is True
+    )
+
+
 def emitter(kind, part, name, params):
     """Select an emitter without replacing a separate lens or damage draw."""
     if kind not in ("PrimaryLights", "SecondaryLights") or part.startswith(("glass", "lens", "damage")):
