@@ -1,4 +1,4 @@
-"""Daytime t16 artwork for int_gauges faces. See research/fh4-dials.md."""
+"""Printed faces and clear instrument covers. See research/fh4-dials.md."""
 
 import io
 import struct
@@ -8,6 +8,43 @@ import numpy as np
 from PIL import Image
 
 from dsfforza.convert import paint
+
+
+@dataclass
+class GaugeCover:
+    vertices: list
+    indices: np.ndarray
+    half_cell: np.ndarray | None
+
+    @classmethod
+    def read(cls, model, mesh, vertices, indices):
+        # process_mesh decodes POSITION0 format 13 as SNORM16 * scale +
+        # translate. Only compare unmodified cells in common model axes.
+        position = model.vertex_layouts[mesh.vertex_layout_id].elements["POSITION0"]
+        bones = model.skeleton.bones
+        half_cell = None
+        if (
+            position.format == 13
+            and not mesh.morph_weights_count
+            and not mesh.skinning_elements_count
+            and 0 <= mesh.bone_index < len(bones)
+            and bones[mesh.bone_index].name == "root"
+            and np.array_equal(model.transform, np.eye(4))
+            and np.array_equal(bones[mesh.bone_index].transform, np.eye(4))
+        ):
+            half_cell = np.abs(mesh.scale[:3]) / (2 * 32767)
+        return cls(vertices, indices, half_cell)
+
+    def duplicates(self, other):
+        """The same indexed surface encoded on two modelbin grids (#1006)."""
+        if self.half_cell is None or other.half_cell is None or not np.array_equal(self.indices, other.indices):
+            return False
+        limit = self.half_cell + other.half_cell
+        for i in np.unique(self.indices):
+            a, b = self.vertices[i], other.vertices[i]
+            if a.normal != b.normal or not np.all(np.abs(np.subtract(a.position, b.position)) <= limit):
+                return False
+        return True
 
 
 def decode_face(data, capacity):

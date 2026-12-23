@@ -22,6 +22,7 @@ from PIL import Image
 from dsfforza import REPO
 from dsfforza.convert import active_aero, fh4_backing, fh4_emblems, fh4_gauges, fh4_glass, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
+from dsfforza.convert.fh4_dials import GaugeCover
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
 from dsfforza.formats import forza_gr2 as gr
@@ -813,9 +814,9 @@ def insert_panels(parts, panes):
     return panels
 
 
-# int_simpleglass CBMP bytes 0, 16, 20 and 24 in the clear Gauges pass
+# int_simpleglass CBMP bytes 0, 16, 20 and 24 in the clear instrument pass
 # (0x1c). The shader uses (1 - CB0[0][1].y) * tint in transmission.
-# See #967 for the source survey and vanilla Zonda's chassis-linked cover.
+# See #967 and #1006 for the source surveys and vanilla Zonda's chassis-linked cover.
 CLEAR_GAUGE_GLASS = {
     GLASS_TINT: (1.0, 1.0, 1.0, 1.0),
     1087173465: 0.25,
@@ -826,8 +827,7 @@ CLEAR_GAUGE_GLASS = {
 
 def driver_binding(kind, part, mat, name, tech, *, render_pass=None):
     if (
-        kind == "Gauges"
-        and part == "glassgaugecluster"
+        (kind, part) in (("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod"))
         and tech == "interior"
         and render_pass == 0x1C
         and mat.params.shader_name == "int_simpleglass"
@@ -835,7 +835,7 @@ def driver_binding(kind, part, mat, name, tech, *, render_pass=None):
     ):
         # Surface only. Keep the chassis link in glass_link, independent
         # of the windscreen's crack state. The exterior keeps its own role.
-        return "glassgaugecluster_fh4", "glass"
+        return part + "_fh4", "glass"
     if tech == "detail_glass_fh4":
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.
@@ -1781,6 +1781,28 @@ def _window_panels(parts, panes, archive, door_panes):
     return panels, inserts
 
 
+class _DriverMeshes:
+    def __init__(self, cabin):
+        self.cabin = cabin
+        self.pods = []
+        self.clusters = []
+
+    def add(self, section, material, model, mesh, vertices, indices):
+        if section == "glassgaugepod_fh4":
+            self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
+            return
+        add(self.cabin, section, 0, material, vertices, indices)
+        if section == "glassgaugecluster_fh4":
+            self.clusters.append(GaugeCover.read(model, mesh, vertices, indices))
+
+    def finish(self):
+        # Dash can precede Gauges. Only an emitted driver cover can replace
+        # a duplicate pod. Both exterior draws keep their original materials.
+        for pod in self.pods:
+            if not any(pod.duplicates(cluster) for cluster in self.clusters):
+                add(self.cabin, "glassgaugepod_fh4", 0, "glass", pod.vertices, pod.indices)
+
+
 def read_parts(
     lib,
     scene,
@@ -1799,6 +1821,7 @@ def read_parts(
     door_panes=None,
 ):
     displays = []
+    driver_meshes = _DriverMeshes(cabin)
     backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
@@ -1857,12 +1880,13 @@ def read_parts(
                 continue
             if driver:
                 section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass)
-                add(cabin, section, 0, material, vertices, indices)
+                driver_meshes.add(section, material, model, mesh, vertices, indices)
                 if decoded is not None:
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
         backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
+    driver_meshes.finish()
     return displays
 
 
