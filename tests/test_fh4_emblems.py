@@ -44,6 +44,29 @@ def badge():
     return Obj(name="wheel_badge|lf", params=Obj(shader_name="m_ch2normglossalphaemissive", parameters=fields))
 
 
+def diffuse():
+    fields = {
+        1: Obj(value=False),
+        2: Obj(value=True),
+        3: Obj(value=False),
+        3780761211: Obj(value=True),
+        1948413061: Obj(value=1.0),
+        3165326196: Obj(path=PATH),
+    }
+    return Obj(name="detail|lf", params=Obj(shader_name="carpaint_standard", parameters=fields))
+
+
+def bc7():
+    # BC7 mode 6, constant red endpoints. Alpha 126 and 128 straddle the wheel clip.
+    def block(alpha):
+        bits = 1 << 6
+        for i, value in enumerate((254, 254, 0, 0, 0, 0, alpha, alpha)):
+            bits |= (value >> 1) << (7 + 7 * i)
+        return bits.to_bytes(16, "little")
+
+    return dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", 99, 3, 0, 1, 0) + block(126) + block(128)
+
+
 class WheelEmblems(unittest.TestCase):
     def setUp(self):
         # Two BC4 blocks, transparent then opaque. The colour's W is zero.
@@ -237,3 +260,68 @@ class WheelEmblems(unittest.TestCase):
         np.testing.assert_array_equal(mapped % 4, corners % 4)
         x, y = mapped.astype(int).T // 4
         np.testing.assert_array_equal(cropped[y, x], [255, 240, 15])
+
+    def test_wheel_paint_diffuse_uses_t17_rgb_and_alpha(self):
+        self.data = bc7()
+        mat = diffuse()
+        lib = Obj(ns=self.ns, model=lambda _: Obj(materials=[mat]), read=lambda _: None)
+        fh4_paint.apply(lib, Obj(path="", paint_flags={mat.name: 0}), wheel=True)
+        self.assertEqual(mat.wheel_emblem, fh4_emblems.Diffuse(self.data))
+        model = Obj(uvs=[[(0, 1), (1, 1), (0, 0)]])
+        sheets = Obj(uv=lambda *_args, **_kw: [(0.5, 0.5)] * 3)
+        with patch.object(fh4, "decode", return_value=(np.eye(3), np.eye(3), 0, np.arange(3))):
+            _, verts, indices, _ = fh4.mesh_data(model, None, mat, "wheel", 0, sheets)
+        self.assertEqual([v.uv0 for v in verts], [(0.5, 0.5)] * 3)
+        sections = {}
+        fh4.add(sections, "front", 1, "rim", verts, indices, emblem=mat.wheel_emblem)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1})
+        (route,) = plan.routes.values()
+        np.testing.assert_array_equal(route.uv, [[[0, 0], [1, 0], [0, 1]]])
+        self.assertEqual(plan.materials[route.name][1].clip, 0.5)
+        texture = plan.textures[route.name]
+        self.assertTrue(struct.unpack_from("<I", texture, 108)[0] & 0x8000)
+        _, _, raw = dds.decode_dds(texture)
+        self.assertEqual(list(raw[:4]), [255, 0, 0, 126])
+        self.assertEqual(list(raw[16:20]), [255, 0, 0, 128])
+
+    def test_only_explicit_manufacturer_cutouts_on_stock_wheels(self):
+        self.data = bc7()
+        for key in diffuse().params.parameters:
+            mat = diffuse()
+            del mat.params.parameters[key]
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+        for key, value in ((1, True), (2, False), (3, True), (1948413061, 0.5), (3780761211, False)):
+            mat = diffuse()
+            mat.params.parameters[key].value = value
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+        mat = diffuse()
+        mat.params.parameters[3165326196].path = PATH.replace("mfr", "symbols")
+        self.assertIsNone(fh4_emblems.diffuse(self.ns, mat))
+        for self.data in (bc7()[:-1], bc7()[:128] + struct.pack("<I", 98) + bc7()[132:]):
+            self.assertIsNone(fh4_emblems.diffuse(self.ns, diffuse()))
+        self.data = bc7()
+        for name, wheel, flag in (("detail", False, 0), ("detail", True, 1), ("rim", True, 0)):
+            mat = diffuse()
+            mat.name = name
+            lib = Obj(ns=self.ns, model=lambda _, mat=mat: Obj(materials=[mat]), read=lambda _: None)
+            fh4_paint.apply(lib, Obj(path="", paint_flags={name: flag}), wheel=wheel)
+            self.assertFalse(hasattr(mat, "wheel_emblem"))
+
+    def test_nonfinite_artwork_uv_keeps_the_rim(self):
+        verts = [carbin.Vertex(tuple(p), (0, 0), (np.nan, 0), (1, 0, 0)) for p in np.eye(3)]
+        sections = {}
+        fh4.add(sections, "front", 1, "rim", verts, np.arange(3), emblem=fh4_emblems.Diffuse(bc7()))
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1})
+        self.assertFalse(plan.routes)
+        self.assertFalse(plan.textures)
+
+    def test_ch2_requires_representable_denominator_when_tint_is_nonzero(self):
+        mat = badge()
+        # sRGB 4 rounds to 0 in five bits, 1 in six bits.
+        small = fh4.paint.srgb_to_linear(4 / 255)
+        mat.params.parameters[530277512].value = (2 * small, small, 1, 1)
+        self.assertIsNone(fh4_emblems.badge(self.ns, mat))
+        mat.params.parameters[2434032491].value = (0, 0.25, 0, 1)
+        self.assertIsNotNone(fh4_emblems.badge(self.ns, mat))

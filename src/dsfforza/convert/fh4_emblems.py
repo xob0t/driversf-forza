@@ -29,7 +29,13 @@ CH2_DIFFUSE = 1870714593  # [13].y
 CH2_LERP = 582772019  # [13].z
 CH2_OPACITY = 2680666280  # [15].x
 GLOSS = 2837404023  # t17.r
-BC4_START = dds.DDS_HEADER_SIZE + 20  # DDS_HEADER_DXT10
+
+# carpaint_standardCarLightScenario.pc.pso CBMP and TXMP.
+PAINT_DIFFUSE = 3165326196  # t17, unlike the CH1/CH2 programs above
+PAINT_SCALE = 1948413061  # [9].x
+PAINT_OPACITY = 3780761211  # [16].x
+BC4, BC7_SRGB = 80, 99  # DDS_HEADER_DXT10.dxgiFormat
+BLOCK_START = dds.DDS_HEADER_SIZE + 20  # DDS_HEADER_DXT10
 
 # Stock manufacturer art only. The same slot also binds screws, local
 # symbol sheets and even the library's CH_1 placeholder.
@@ -52,7 +58,7 @@ def bind(ns):
     parameter.deserialize = deserialize
 
 
-def _mask(ns, path, folders):
+def _texture(ns, path, folders, fmt=BC4):
     if not path or not path.replace("\\", "/").casefold().startswith(folders):
         return None
     try:
@@ -62,12 +68,12 @@ def _mask(ns, path, folders):
     if texture is None:
         return None
     data = texture.buffer
-    # DDS_HEADER_DXT10.dxgiFormat = DXGI_FORMAT_BC4_UNORM.
-    if data[:4] != b"DDS " or data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", 80):
+    if data[:4] != b"DDS " or data[84:88] != b"DX10" or data[128:132] != struct.pack("<I", fmt):
         return None
     h, w = struct.unpack_from("<II", data, 12)
-    # The DSF mip path needs powers of two and complete 4x4 BC4 blocks.
-    if any(d < 4 or d & (d - 1) for d in (w, h)) or len(data) < BC4_START + w * h // 2:
+    # The DSF mip path needs powers of two and complete 4x4 blocks.
+    block_bytes = 8 if fmt == BC4 else 16
+    if any(d < 4 or d & (d - 1) for d in (w, h)) or len(data) < BLOCK_START + (w * h // 16) * block_bytes:
         return None
     return bytes(data)
 
@@ -85,7 +91,7 @@ def image(ns, material):
     colour, scale = fields.get(COLOUR), fields.get(MULTIPLIER)
     if not colour or colour.type != 1 or not scale or scale.type != 0:
         return None
-    data = _mask(ns, getattr(fields.get(OPACITY), "path", None), MANUFACTURER)
+    data = _texture(ns, getattr(fields.get(OPACITY), "path", None), MANUFACTURER)
     if data is None:
         return None
     rgb = tuple(
@@ -123,17 +129,56 @@ def badge(ns, material):
         return None
     if not all(math.isfinite(x) and x > 0 for x in tiling):
         return None
-    data = _mask(ns, getattr(fields.get(GLOSS), "path", None), "game:/media/cars/_library/textures/roughness/swatches/")
+    rgb = tuple(round(paint.linear_to_srgb(x) * 255) for x in b)
+    # A/B cannot recover nonzero A from a zero BC3 colour channel.
+    # For constant RGB, dds._colour_blocks_chunk quantizes both endpoints identically.
+    if any(x and (c * levels + 127) // 255 == 0 for x, c, levels in zip(a, rgb, (31, 63, 31), strict=True)):
+        return None
+    path = getattr(fields.get(GLOSS), "path", None)
+    data = _texture(ns, path, "game:/media/cars/_library/textures/roughness/swatches/")
     if data is None:
         return None
-    rgb = tuple(round(paint.linear_to_srgb(x) * 255) for x in b)
     return Badge(rgb, data, tuple(x / y for x, y in zip(a, b, strict=True)), tiling)
+
+
+@dataclass(frozen=True)
+class Diffuse:
+    texture: bytes
+
+
+def diffuse(ns, material):
+    """Stock manufacturer artwork with both colour and coverage from t17 on UV0."""
+    if material.params.shader_name != "carpaint_standard":
+        return None
+    keys = ns["ShaderParameterName"]
+    fields = material.params.parameters
+    if any(
+        getattr(fields.get(k), "value", None) is not False
+        for k in (keys.UniqueBaseColorSwitchBool, keys.ColorGroupSwitchBool)
+    ):
+        return None
+    if any(
+        getattr(fields.get(k), "value", None) is not True for k in (keys.CH1DiffuseTextureSwitchBool, PAINT_OPACITY)
+    ):
+        return None
+    if getattr(fields.get(PAINT_SCALE), "value", None) != 1.0:
+        return None
+    data = _texture(ns, getattr(fields.get(PAINT_DIFFUSE), "path", None), MANUFACTURER, BC7_SRGB)
+    return Diffuse(data) if data is not None else None
 
 
 @dataclass
 class Emblem(carbin.SubSection):
     # Include the binding in section equality when comparing LF and LR.
-    image: tuple[tuple[int, ...], bytes] | Badge
+    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse
+
+
+def _srgb(pixels, *, skip_mip0_alpha=False):
+    h, w = pixels.shape[:2]
+    result = bytearray(dds.dds_file(pixels, w, h, skip_mip0_alpha=skip_mip0_alpha))
+    # DSF sRGB read, as in decals.pack.
+    struct.pack_into("<I", result, 108, struct.unpack_from("<I", result, 108)[0] | 0x8000)
+    return result
 
 
 def _pack(rgb, data):
@@ -142,12 +187,10 @@ def _pack(rgb, data):
     pixels = np.empty((h, w, 4), np.uint8)
     pixels[:, :, :3] = rgb
     pixels[:, :, 3] = np.asarray(mask)
-    result = bytearray(dds.dds_file(pixels, w, h, skip_mip0_alpha=True))
-    # DSF sRGB read, as in decals.pack. A BC4 block is exactly the alpha
-    # half of a BC3 block. Keep the authored endpoints and indices.
-    struct.pack_into("<I", result, 108, struct.unpack_from("<I", result, 108)[0] | 0x8000)
+    result = _srgb(pixels, skip_mip0_alpha=True)
+    # BC4 is the alpha half of a BC3 block. Keep the authored endpoints and indices.
     blocks = np.frombuffer(result, np.uint8, w * h, dds.DDS_HEADER_SIZE).reshape(-1, 16)
-    blocks[:, :8] = np.frombuffer(data, np.uint8, w * h // 2, BC4_START).reshape(-1, 8)
+    blocks[:, :8] = np.frombuffer(data, np.uint8, w * h // 2, BLOCK_START).reshape(-1, 8)
     return bytes(result)
 
 
@@ -162,14 +205,14 @@ def _crop(data, routes):
         return data
     slices = [(route, route.selected) for route in routes]
     width, height, rects = decals._apply_layout(slices, uv, w, h, layout)
-    src = np.frombuffer(data, "V8", w * h // 16, BC4_START).reshape(h // 4, w // 4)
+    src = np.frombuffer(data, "V8", w * h // 16, BLOCK_START).reshape(h // 4, w // 4)
     dst = np.zeros((height // 4, width // 4), "V8")
     for (x, y), (dx, dy), (u, v) in rects:
         xs = np.arange(x // 4, (x + dx) // 4) % (w // 4)
         ys = np.arange(y // 4, (y + dy) // 4) % (h // 4)
         dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4] = src[ys[:, None], xs]
     header = dds.dds_header(width, height, 1, fourcc=b"DX10", linear_size=dst.nbytes)
-    return header + data[dds.DDS_HEADER_SIZE : BC4_START] + dst.tobytes()
+    return header + data[dds.DDS_HEADER_SIZE : BLOCK_START] + dst.tobytes()
 
 
 def plan(artwork, sections, lods):
@@ -182,12 +225,14 @@ def plan(artwork, sections, lods):
             if not isinstance(sub, Emblem) or sub.lod not in lods or id(sub) in artwork.routes:
                 continue
             uv = carbin.pool_arrays(section.vertices_for(sub))[3][sub.tri_array()]
+            if not np.isfinite(uv).all():
+                continue
             groups.setdefault(sub.image, {})[id(sub)] = (uv, sub.lod)
     if not groups:
         return
     # Install the existing cutouts first so their UIDs stay stable.
     spec = decals.spec("wheel_emblem", {})
-    for i, binding in enumerate(sorted(groups, key=lambda b: isinstance(b, Badge))):
+    for i, binding in enumerate(sorted(groups, key=lambda b: (isinstance(b, Diffuse), isinstance(b, Badge)))):
         name = f"wheel_badge.{i}" if isinstance(binding, Badge) else f"wheel_emblem.{i}"
         routes = []
         for sid, (uv, lod) in groups[binding].items():
@@ -199,5 +244,11 @@ def plan(artwork, sections, lods):
             # Alpha carries the colour weight. Use the opaque depth passes.
             artwork.materials[name] = (name, replace(spec, clip=-1.0, tint=(*binding.tint, 0.0)))
         else:
-            artwork.textures[name] = _pack(*binding)
+            if isinstance(binding, Diffuse):
+                # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
+                # half-alpha clip at exactly .5. Preserve a before filtering.
+                pixels = np.asarray(Image.open(io.BytesIO(binding.texture)).convert("RGBA"))
+                artwork.textures[name] = bytes(_srgb(pixels))
+            else:
+                artwork.textures[name] = _pack(*binding)
             artwork.materials[name] = (name, spec)

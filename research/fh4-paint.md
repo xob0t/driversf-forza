@@ -245,3 +245,54 @@ and seven controls, `finalaudit.log` and `finalbudget.log` check the
 sharp draws, unchanged speed discs and material counts. Only the rear
 changes on SHE_CobraDaytona_65. All three MAZ_RX7_97 visual digests
 match the build with the manufacturer cutouts alone.
+
+## Manufacturer artwork on standard wheel paint (#919, confirmed-static)
+
+In the 759-player survey (`out/wheel-art/slots.json`), 22 players have
+a non-default t17 on `carpaint_standard` wheel draws. Replaying the
+stock wheel models and merged parent and instance parameters gives
+34 bindings with explicit zero scene masks and no override bundle.
+Only 27 bindings on 18 cars enable [14].w. The other seven select
+[14].y and have [14].w off (Civic Type R, NSX-R, NSX-R GT and Jesko).
+Their BC4 opacity maps in t17 do not supply RGB.
+
+Disassemble `carpaint_standardCarLightScenario.pc.{vso,pso}` from
+`Shaders.zip` and match CBMP and TXMP as above. See
+`out/wheel-art/chpaint.{vso,pso}.txt` and `cp.log`.
+
+* VS line 370 applies the first mesh transform to TEXCOORD0 (v4)
+  and writes o0.xy. Use the sharp wheel's UV0 with the reader's V
+  inversion undone. The PS samples t17 (3165326196) at v0.xy with
+  no extra tiling.
+* PS lines 142–168 replace r7 and r1.w with t17.rgba and t17.a when
+  [14].w is on. This supersedes the earlier t16.r sample, including
+  the separate Ford opacity swatch. Require unique base colour and
+  group off and [9].x = 1 so r6.rgb and r7.rgb both start at t17.rgb.
+  The previous swatch (140,28,4) came from the disabled unique base.
+* With [16].x (3780761211) on, lines 917–924 give
+  `saturate((r1.w - 0.3) * 2.5)`. Line 2613 multiplies by object fade.
+  This crosses half coverage at source alpha 0.5. Preserve the
+  original alpha for filtering before the DSF wheel decal's half-alpha
+  test in both depth and colour passes. DSF still supplies hard edges
+  and lighting. This recovers the paint input before FH4 shading.
+
+Restrict the path to `wheel_badge` and `detail` with manufacturer
+swatches and DXGI 99 (BC7 sRGB, from TXCH encoding and colour profile).
+Transcode to sRGB BC3 at source size. Leave linear BC7, parts brands,
+aftermarket badges, symbol sheets, liveries and opaque branches alone.
+The existing blur swatch is unchanged. Reject nonfinite sharp UVs.
+For the separate two-colour path, reject a nonzero A when the constant
+B channel rounds to zero in the encoder's RGB565 representation.
+
+`out/wheel-paint/lit.json`, `verified.json` and `projected.jpg` cover
+the inputs and all selected levels. Five bindings on four players
+pass. The Vantage GT12 has two triangles on each axle at levels 1–3.
+The TR6 has 40, 20 and 20 on a shared wheel. The two 2017 Fiestas
+have 16 at levels 1 and 2 only. Packed renders confirm the wings,
+TR6 lettering and Ford ovals. The full Fiesta entry lacks those
+triangles. Compression changes the half-alpha decision on 27 of
+131,072 Aston texels, 36 of 262,144 Triumph texels and 14 of 32,768
+Ford texels at mip zero. Each car adds one DDS of 43,648 to 348,288
+bytes. In 12 paired builds all eight controls match, including the
+1997 RX-7 cutout and 190E star. See `paired.log`, `rear.log`,
+`audit.log` and `budget.log`.
