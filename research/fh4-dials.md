@@ -167,3 +167,94 @@ the 45 barycentrics (i,j,8−i−j)/8 with nonnegative numerators.
 Of 494,685 points, 4,143 cross a base bilinear boundary. Window and
 periodic source agree within 2e−11 byte levels. Clamping changes
 86 by at least one level, peaking at 73.97 on the Vanquish.
+
+### Packed comparisons and filter reach
+
+Use the fleet command and merge procedure above, once per side of
+the change on b2cc41e7. In order, build AST_Vanquish_13, FER_F12_13,
+FOR_Capri_74, BMW_Z4_11, LAM_LP6704SV_10, ASC_KZ1R_12 and MAZ_MX5_16.
+Build LAN_037Stradale_82 and MER_C63AMG_12 as a separate pair.
+All 18 builds linted. `render_compare diff` found the first three
+changed and six unchanged. It could not score the three against
+Forza because none had a matching FH1/FM4 cache. Repeat the five
+`render_compare.VIEWS` and the cockpit camera with the two packed
+DSF scenes at 800 × 450, same framing and lighting, using
+`car_render.rasterize` and `shade`. Match the source triangles by
+placed position and count changed output pixels by triangle ID.
+
+| Car | Cockpit triangles / LOD 1 | Day face pixels | Other day / dark cockpit pixels |
+| --- | ---: | ---: | ---: |
+| Vanquish | 1925 / 1925 | 6668 | 0 / 0 |
+| F12 | 411 / 411 | 3465 | 17 / 15 |
+| Capri | 891 / 892 | 10698 | 7 / 7 |
+
+The Capri cockpit omits the same triangle on both sides. Positions,
+normals, UPVH, VO3D, needle IDs and channels, pose and VEHC sizes
+agree. The other cockpit differences are F12 wheel symbols and
+embossed symbols, and Capri dash symbols. The only exterior differences
+are Vanquish rear heater lines in day and day_lit. Rear three-quarter
+loses two bright pixels and gains one, rear loses one and gains three.
+The matched crops show changed strokes without losing a readable
+label, gauge marking or complete heater line. All affected outside
+triangles have identical decoded base texture boxes under whole BC
+block translation. Their packed UVs differ from that translation by
+up to half a texel. This also holds for the 45/134/24 exterior and
+0/1/2 cockpit non-face triangles whose centroid samples change.
+
+For the three changed cars and the existing inset Ascari, record each
+`Texturing` region, raw atlas and DDS at encoding. Match DDS payloads
+to the final archives. All dial regions pack at 1×. Adding dst + PAD
+and subtracting src from sheet pixels predicts all packed corners
+after binary16 conversion (maximum rounding 0.480 texel). All padded
+RGB texels on the three new faces agree with the periodic source.
+
+For each triangle and mip m divide packed pixel coordinates by 2^m.
+Bound bilinear taps by floor(min − 0.5) through ceil(max − 0.5)
+and expand to enclosing 4 × 4 BC blocks. Each mip texel covers a
+2^m square of original atlas pixels. The first column pair below
+gives first exit from the triangle's own padded rectangle. Separately
+test the 45 positive-weight sample footprints per triangle against
+occupied regions and solid cells outside all dial blocks. The last
+column is the first level where replacing those unrelated regions
+by the atlas background, then rebuilding the DDS, changes a sampled
+RGB channel by at least one byte level. Values are cockpit / exterior,
+mips 0–9 DXT1 and 0–3 DXT5 respectively. A dash means no hit.
+
+| Face | Exit taps | Exit BC | Unrelated taps | Unrelated BC | Replacement delta |
+| --- | --- | --- | --- | --- | --- |
+| Ascari | 3/3 | 2/2 | 7/– | 6/– | 6/– |
+| Vanquish | 4/3 | 2/2 | 4/3 | 2/2 | 2/2 |
+| F12 | 3/3 | 2/2 | 3/– | 2/– | 2/– |
+| Capri | 3/– | 2/2 | 3/– | 2/3 | 2/3 |
+
+An isolated periodic 2048-square reference at each region's packed
+offset gives identical samples at levels 0 and 1 on all three new
+faces. The Ascari's old placement already differs at level 1 because
+its source padding stops at the original image edge. At level 9 the
+entire cockpit shares one BC block. Even without neighbors, samples
+can change from half rounding, a different box-filter origin, or a
+different BC palette. For example the F12 cockpit peaks at 23.89,
+87.26 and 106.56 levels respectively across mips. Compare in sequence
+the periodic base with source-aligned box mips, the same at rounded
+coordinates, the translated uncompressed mips and their BC encoding.
+These are encoded-byte diagnostics, not screen colours.
+
+Estimate relevance with the packed cockpit ID buffer, 75° horizontal
+FOV and `cockpit_camera`. For each visible sample, evaluate the same
+triangle's perspective UVs across its 2 × 2 pixel quad. Blend adjacent
+levels at log2(max(length(dx), length(dy))) in atlas pixels, clamped
+to the emitted levels. At 1280 × 720 the maximum estimates are
+3.41/3.40/4.03/4.71 in table order, reaching levels 4/4/5/5.
+No active dial tap hits unrelated occupied art. Shared BC palettes
+still let the replacement experiment change 0/1/11/0 dial pixels
+by at least one level (peak 7.26). At 1920 × 1080 those counts are
+0/1/19/0 (peak 3.74). In the reverse experiment replace only the
+dial regions. At 720p, 20 Capri symbol pixels change (peak 8.09,
+level 3 contributes), none on the others or at 1080p. These probes
+keep the layout fixed. They are separate from the actual before/after
+renders and do not establish runtime LOD, filtering or visibility.
+
+Local evidence under `out/day` includes `sampler.log`, `verified.jsonl`,
+`guarded.log`, `base`, `after`, `base2`, `after2`, `rc.log`, `rc2.log`,
+`views.log`, `ident.log`, `show.log`, `match.log`, `filter-asc.log`,
+`filter-packed.log`, `eye.log`, `opposite.log`, `packed.jpg` and `other.jpg`.
