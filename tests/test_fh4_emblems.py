@@ -73,10 +73,23 @@ def symbols(name, path):
     return mat
 
 
-def wheel_plan(ns, materials):
+def embossed(path=SHARED):
+    fields = {
+        83425786: Obj(value=False),
+        4285728127: Obj(value=False),
+        2797540840: Obj(value=True),
+        1334899531: Obj(value=(1, 1)),
+        4111874494: Obj(type=1, value=(0.25, 1, 0, 0)),
+        1770825295: Obj(path=path.replace("doortags_diff", "symbols_embossed_opac")),
+        2582529718: Obj(path=PATH.replace("mfr", "globaltextures").replace("badge", "flatcolor_maskonechnblack_001")),
+    }
+    return Obj(name="wheel_emblem", params=Obj(shader_name="ch1diffnormglossalphaemissive", parameters=fields))
+
+
+def wheel_plan(ns, materials, *, inset=0):
     lib = Obj(ns=ns, model=lambda _: Obj(materials=materials), read=lambda _: None)
     fh4_paint.apply(lib, Obj(path="", paint_flags=dict.fromkeys((m.name for m in materials), 0)), wheel=True)
-    verts = [carbin.Vertex(tuple(p), (0, 0), tuple(p[:2]), (1, 0, 0)) for p in np.eye(3)]
+    verts = [carbin.Vertex(tuple(p), (0, 0), tuple(inset + (1 - 2 * inset) * p[:2]), (1, 0, 0)) for p in np.eye(3)]
     sections = {}
     for mat in materials:
         fh4.add(sections, mat.name, 1, "rim", verts, np.arange(3), emblem=mat.wheel_emblem)
@@ -437,6 +450,77 @@ class WheelEmblems(unittest.TestCase):
             ("wheel_badge3", SHARED),
         ):
             self.assertIsNone(fh4_emblems.diffuse(self.ns, symbols(slot, path)))
+
+    def test_embossed_uses_diffuse_rgb_and_separate_bc4_even_with_zero_colour_alpha(self):
+        for path in (LOCAL, SHARED):
+            mat = embossed(path)
+            plan = wheel_plan(self.ns, [mat], inset=0.25)
+            self.assertEqual(mat.wheel_emblem, fh4_emblems.Embossed((137, 255, 0), self.data))
+            texture = plan.textures["wheel_emblem.0"]
+            self.assertEqual(texture[128:136] + texture[144:152], self.data[148:])
+            self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
+
+    def test_embossed_requires_constant_diffuse_black_emission_and_unit_opacity_uv(self):
+        for key in embossed().params.parameters:
+            mat = embossed()
+            del mat.params.parameters[key]
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        for key, value in ((83425786, True), (4285728127, True), (2797540840, False), (1334899531, (2, 1))):
+            mat = embossed()
+            mat.params.parameters[key].value = value
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        for key in (1770825295, 2582529718):
+            mat = embossed()
+            mat.params.parameters[key].path = PATH
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        mat = embossed(LOCAL)
+        opacity = mat.params.parameters[1770825295]
+        opacity.path = opacity.path.replace("symbols_embossed", "symbolsembossed")
+        self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        self.data = bc7(98)
+        self.assertIsNone(fh4_emblems.image(self.ns, embossed()))
+
+    def test_embossed_keeps_existing_centre_lock_uids_in_either_order(self):
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=bc7(98) if path == SHARED else self.data)
+        ring = symbols("wheel_badge2", SHARED)
+        previous = wheel_plan(self.ns, [ring], inset=0.25)
+        for order in ([ring, embossed()], [embossed(), ring]):
+            plan = wheel_plan(self.ns, order, inset=0.25)
+            self.assertEqual(list(plan.textures), ["wheel_emblem.0", "wheel_emblem.1"])
+            self.assertEqual(plan.textures["wheel_emblem.0"], previous.textures["wheel_emblem.0"])
+            self.assertEqual(installed_uids(plan, "wheel_emblem.0"), installed_uids(previous, "wheel_emblem.0"))
+
+    def test_embossed_uncropped_requires_the_bilinear_footprint_inside_the_sheet(self):
+        sections = {}
+        binding = fh4_emblems.image(self.ns, embossed())
+        # 8 by 4 cannot be cropped. The bottom texel centre is at V=3.5/4.
+        for lod, v in ((1, 3.5 / 4), (2, 3.75 / 4), (3, 0.25 / 4), (4, -0.125), (5, 1.01)):
+            verts = [carbin.Vertex(tuple(p), (0, 0), (0.25 + p[0] / 2, v), (1, 0, 0)) for p in np.eye(3)]
+            fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1, 2, 3, 4, 5})
+        self.assertEqual([r.lod for r in plan.routes.values()], [1])
+
+    def test_embossed_crop_rejects_wrapped_padding_per_draw_and_skips_empty_materials(self):
+        w, h = 512, 256
+        header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0)
+        binding = fh4_emblems.Embossed((220, 220, 220), header + bytes(w * h // 2))
+        sections = {}
+        for lod, x in ((1, 5), (2, 4.75), (3, w - 32 - 4.75)):
+            uv = np.array([[x, 48], [x + 32, 48], [x, 80]]) / (w, h)
+            verts = [carbin.Vertex(tuple(p), (0, 0), tuple(t), (1, 0, 0)) for p, t in zip(np.eye(3), uv, strict=True)]
+            fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
+        # Both rejected draws have valid bilinear samples. The cropper's
+        # extra texel and whole-block border would read the opposite edge.
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1, 2, 3})
+        self.assertEqual([r.lod for r in plan.routes.values()], [1])
+        self.assertLess(len(plan.textures["wheel_emblem.0"]), w * h)
+        rejected = decals.Plan()
+        fh4_emblems.plan(rejected, sections.values(), {2, 3})
+        self.assertFalse(rejected.routes)
+        self.assertFalse(rejected.materials)
+        self.assertFalse(rejected.textures)
 
     def test_shared_sheet_keeps_per_draw_uv_and_missing_rear_level(self):
         self.data = bc7(98)

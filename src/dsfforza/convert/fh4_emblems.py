@@ -22,6 +22,12 @@ EMISSION = 200487307  # [15].z
 USE_OPACITY = 2797540840  # [16].y
 OPACITY = 1770825295  # t16.r
 
+# ch1diffnormglossalphaemissiveCarLightScenario.pc.pso CBMP and TXMP.
+BASE_COLOUR = 4111874494  # [1] diffuse colour
+BASE_MAP = 83425786  # [15].x
+OVERLAY = 4285728127  # [15].y
+EMISSION_MAP = 2582529718  # t27
+
 # m_ch2normglossalphaemissiveCarLightScenario.pc.pso. [1], [2] and
 # the emission switch retain the same hashes as the CH1 program.
 FIRST = 2434032491  # [0]
@@ -96,15 +102,52 @@ def _texture(ns, path, folders, formats=(BC4,)):
     return bytes(data)
 
 
+@dataclass(frozen=True)
+class Embossed:
+    rgb: tuple[int, ...]
+    mask: bytes
+
+
+def _embossed(ns, fields):
+    # PS 166-190 select [1].rgb when the t17 and overlay switches
+    # are off. The t27 emission mask is black on these stock wheels.
+    if any(getattr(fields.get(k), "value", None) is not False for k in (BASE_MAP, OVERLAY)):
+        return None
+    colour = fields.get(BASE_COLOUR)
+    if not colour or colour.type != 1:
+        return None
+    emission = getattr(fields.get(EMISSION_MAP), "path", None)
+    if not emission or not PurePosixPath(emission.replace("\\", "/").casefold()).full_match(
+        "game:/media/cars/_library/textures/globaltextures/swatches/flatcolor_maskonechnblack_*.swatchbin"
+    ):
+        return None
+    path = getattr(fields.get(OPACITY), "path", None)
+    if not path:
+        return None
+    source = PurePosixPath(path.replace("\\", "/").casefold())
+    if not any(
+        source.full_match(f"game:/media/cars/{folder}/symbols/swatches/*_symbols_embossed_opac_*.swatchbin")
+        for folder in ("*/textures", "_library/textures/*")
+    ):
+        return None
+    data = _texture(ns, path, "game:/media/cars/")
+    if data is None:
+        return None
+    return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data)
+
+
 def image(ns, material):
-    if material.params.shader_name != "m_ch1normglossalphaemissive":
-        return None
     fields = material.params.parameters
-    if any(getattr(fields.get(k), "value", None) is not False for k in (DIFFUSE_MAP, LERP, EMISSION)):
-        return None
+    # Both CH1 variants sample t16.r on transformed UV0 when enabled.
     if getattr(fields.get(USE_OPACITY), "value", None) is not True:
         return None
     if getattr(fields.get(TILING), "value", None) != (1, 1):
+        return None
+    if material.params.shader_name == "ch1diffnormglossalphaemissive":
+        return _embossed(ns, fields)
+    if material.params.shader_name != "m_ch1normglossalphaemissive":
+        return None
+    if any(getattr(fields.get(k), "value", None) is not False for k in (DIFFUSE_MAP, LERP, EMISSION)):
         return None
     colour, scale = fields.get(COLOUR), fields.get(MULTIPLIER)
     if not colour or colour.type != 1 or not scale or scale.type != 0:
@@ -209,7 +252,7 @@ def _paint_texture(ns, slot, path, cutout):
 @dataclass
 class Emblem(carbin.SubSection):
     # Include the binding in section equality when comparing LF and LR.
-    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse
+    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse | Embossed
 
 
 def _srgb(pixels, *, skip_mip0_alpha=False):
@@ -263,10 +306,33 @@ def _crop(data, routes):
     return header + data[dds.DDS_HEADER_SIZE : BLOCK_START] + dst.tobytes()
 
 
-def plan(artwork, sections, lods):
-    """Override only the sharp draw. Blur still samples the original rim swatch."""
+def _embossed_draws(data, draws):
+    """Keep draws independent of the unresolved t16 address mode (#919)."""
     from dsfforza.convert import decals
 
+    h, w = struct.unpack_from("<II", data, 12)
+    keep = {}
+    edge = []
+    for sid, (uv, lod) in draws.items():
+        # Mip-zero bilinear samples straddle the edge beyond the first
+        # or last texel centre, even with UVs in [0, 1].
+        pixels = uv * (w, h)
+        if not pixels.size or (pixels < 0.5).any() or (pixels > (w - 0.5, h - 0.5)).any():
+            continue
+        keep[sid] = (uv, lod)
+        # Merging or splitting islands only takes extrema of these boxes.
+        # A crop must also fit the real BC4 padding without wrapping.
+        _, boxes, _, _ = decals._find_wrapped_regions(uv, w, h)
+        origin, size = decals._padded_boxes(boxes)
+        if (origin < 0).any() or (origin + size > (w, h)).any():
+            edge.append(sid)
+    if edge and decals._layout(np.concatenate([uv for uv, _ in keep.values()]), w, h) is not None:
+        for sid in edge:
+            del keep[sid]
+    return keep
+
+
+def _groups(artwork, sections, lods):
     groups = {}
     for section in sections:
         for sub in section.subsections:
@@ -276,11 +342,23 @@ def plan(artwork, sections, lods):
             if not np.isfinite(uv).all():
                 continue
             groups.setdefault(sub.image, {})[id(sub)] = (uv, sub.lod)
+    for binding, draws in list(groups.items()):
+        if isinstance(binding, Embossed):
+            groups[binding] = _embossed_draws(binding.mask, draws)
+    return {binding: draws for binding, draws in groups.items() if draws}
+
+
+def plan(artwork, sections, lods):
+    """Override only the sharp draw. Blur still samples the original rim swatch."""
+    from dsfforza.convert import decals
+
+    groups = _groups(artwork, sections, lods)
     if not groups:
         return
     # Install the existing cutouts first so their UIDs stay stable.
     spec = decals.spec("wheel_emblem", {})
-    for i, binding in enumerate(sorted(groups, key=lambda b: (isinstance(b, Diffuse), isinstance(b, Badge)))):
+    order = (tuple, Badge, Diffuse, Embossed)
+    for i, binding in enumerate(sorted(groups, key=lambda b: order.index(type(b)))):
         opaque = isinstance(binding, Badge) or (isinstance(binding, Diffuse) and not binding.cutout)
         name = f"wheel_badge.{i}" if opaque else f"wheel_emblem.{i}"
         finish = replace(spec, clip=-1.0) if opaque else spec
@@ -289,10 +367,11 @@ def plan(artwork, sections, lods):
             route = decals.Route(name, uv, np.ones(len(uv), bool), lod=lod)
             artwork.routes[sid] = route
             routes.append(route)
-        if isinstance(binding, Badge):
+        if isinstance(binding, (Badge, Embossed)):
             artwork.textures[name] = _pack(binding.rgb, _crop(binding.mask, routes))
-            # Alpha carries the colour weight.
-            finish = replace(finish, tint=(*binding.tint, 0.0))
+            if isinstance(binding, Badge):
+                # Alpha carries the colour weight.
+                finish = replace(finish, tint=(*binding.tint, 0.0))
         elif isinstance(binding, Diffuse):
             # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
             # half-alpha clip at exactly .5. Preserve a before filtering.
