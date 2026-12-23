@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_emblems, fh4_lamps, fh4_paint, paint
+from dsfforza.convert import active_aero, fh4_emblems, fh4_gauges, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
@@ -1637,8 +1637,8 @@ def heater_geometry(xyz, normals, indices, uv, mask, tiling, *, cutout=False):
     return tiled_uv(xyz, normals, indices, np.asarray(uv, dtype=float))
 
 
-def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
-    xyz, nrm, start, indices = decode(model, mesh, shift)
+def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, decoded=None):
+    xyz, nrm, start, indices = decoded if decoded is not None else decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
     samples = None
@@ -1691,6 +1691,7 @@ def detached_dash(xyz, indices, hubs):
 
 
 def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
+    displays = []
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
@@ -1718,8 +1719,15 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
                 name = panels.get(pane_position(part, mat.params.shader_name), name)
             if not tech or tech.startswith("blur"):
                 continue
+            # Save UV0 before the sheet maps it to a generic interior swatch.
+            digital = (
+                driver
+                and kind == "Gauges"
+                and mat.params.shader_name.lower() in ("digitalgauge", "digitalgauge_clearcoat")
+            )
+            decoded = decode(model, mesh, shift) if digital else None
             xyz, vertices, indices, heater = mesh_data(
-                model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4"
+                model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4", decoded=decoded
             )
             if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
                 continue
@@ -1739,6 +1747,11 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
             if driver:
                 section, material = driver_binding(kind, part, mat, name, tech)
                 add(cabin, section, 0, material, vertices, indices)
+                if decoded is not None:
+                    start = decoded[2]
+                    uv = np.asarray(model.uvs[0][start : start + len(xyz)])
+                    displays.append((section, cabin[section].subsections[-1], uv, indices))
+    return displays
 
 
 def _rotor_draws(wheel, common, centre):
@@ -1819,9 +1832,10 @@ def read_car(cars, folder, spec, *, layout=None):
         hidden = _placeholders(lib, scene)
         tyres = tyre_sources(cars, spec, hidden=hidden)
         inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
-        read_parts(
+        displays = read_parts(
             lib, scene, tyres, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden, inputs=inputs
         )
+        panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
         dials = dict(gauges(inputs, pivots, cabin))
     missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()
@@ -1831,7 +1845,9 @@ def read_car(cars, folder, spec, *, layout=None):
     wheel = [sections.pop("wheel")]
     rear = sections.pop("rear_wheel", None)
     body = list(sections.values())
-    inputs = SceneInputs(list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None)
+    inputs = SceneInputs(
+        list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None, digital_panel=panel
+    )
     separate_tyres = tyres[1] is not None
     if rear is not None:
         _bind_rear(inputs, spec, wheel[0], rear, separate_tyres=separate_tyres, shared=_shared_rim(scene, tyres))

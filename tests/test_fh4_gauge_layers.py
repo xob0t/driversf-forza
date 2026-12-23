@@ -1,10 +1,19 @@
 """Literal gauge-layer controls with synthetic premultiplied swatches."""
 
 import unittest
+from io import BytesIO
+from unittest.mock import patch
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import numpy as np
-from tools.re.fh4_gauge_layers import native_crop
+
+from dsfforza.convert import digital_dash
+from dsfforza.convert import fh4_gauges as gauges
+from dsfforza.convert.cockpit.geometry import CockpitFit
+from dsfforza.convert.cockpit.visibility import cull_sections
+from dsfforza.convert.fh4_gauge_layers import native_crop
+from dsfforza.formats import carbin
 
 _IMAGE = '<Image x:Name="Art" Source="art" Stretch="Fill" Width="2" Height="1" />'
 _PIXELS = np.array([[[128, 32, 0, 128], [12, 20, 60, 255]]], np.uint8)
@@ -139,3 +148,84 @@ class GaugeLayerTests(unittest.TestCase):
             self.assertNotIn("Art", result.layers)
         with self.assertRaises(ValueError):
             native_crop(_page(_IMAGE + '<Image Canvas.ZIndex="1"/>'), (0, 0, 1, 1), {}.__getitem__)
+
+
+class GaugeIslandTests(unittest.TestCase):
+    def setUp(self):
+        # A four-texel mark on the first of two disjoint displays. The
+        # second has only a reading. Use a non-zero section vertex offset.
+        self.art = np.full((2, 2, 4), (220, 80, 40, 255), np.uint8)
+        self.capture = np.zeros((360, 640, 1), np.uint8)
+        self.capture[12, 8] = 220
+        self.capture[13, 8] = 123  # a reading in the capture, absent from the source art
+        self.image = """<Image x:Name="Mark" Stretch="Fill" Width="2" Height="2"
+            Canvas.Left="16" Canvas.Top="24" Source="game:/media/cars/TEST/UI/Art.png"/>"""
+        self.reading = '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Gear}"/>'
+        self.xy = np.array([[14, 22], [22, 22], [22, 30], [14, 30], [40, 40], [60, 40], [60, 60]])
+        self.ix = np.array([[0, 1, 2], [4, 5, 6], [0, 2, 3]])
+        zero = (0, 0, 0)
+        self.section = carbin.Section("dash", zero, zero, zero)
+        self.section.lod0_vertices = [carbin.Vertex((i, 0, 0), (), (), zero) for i in range(9)]
+        self.sub = carbin.SubSection("interior", 0, 4, (), (self.ix + 2).ravel().tolist())
+        self.section.subsections.append(self.sub)
+        self.fit = CockpitFit(None, {}, (), (), "", {}, {}, {})
+
+    def find(self, reading=None, width=1280):
+        page = _page(self.image + (self.reading if reading is None else reading), background="Black")
+        root = page.find("{*}Canvas")
+        root.set("Width", str(width))
+        root.set("Height", "720")
+        uv = (self.xy - (0, 720)) / (1280, -720)
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/art.swatchbin", b"art")
+            archive.writestr("Textures/Gauges/DigitalGaugeCapture.swatchbin", b"capture")
+            data = {(b"art", 13): self.art, (b"capture", 19): self.capture}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                return gauges.find({}, archive, "Test", [("dash", self.sub, uv, self.ix)])
+
+    def test_visible_faces_only_preserve_source_and_chase(self):
+        panel = self.find()
+        sections = cull_sections([self.section], {(0, 0): {1, 2}})
+        fit = panel.bind(self.fit, sections)
+        self.assertEqual(fit.digital, 1)
+        self.assertEqual(fit.digital_displays["provides"], [])
+        self.assertEqual(sections[0].subsections[0].indices, [6, 7, 8])
+        self.assertEqual(len(self.sub.indices), 9)
+        plan = fit.digital_plan
+        self.assertEqual((plan.width, plan.height), (512, 512))
+        (quad,) = plan.quads
+        self.assertEqual(quad.slot, digital_dash.STATIC)
+        self.assertEqual(quad.corners, [(2, 0, 0), (4, 0, 0), (5, 0, 0)])
+        np.testing.assert_allclose(np.asarray(quad.uvs) * 512, [[2, 2], [10, 10], [2, 10]])
+        pixels = np.frombuffer(plan.rgba, np.uint8).reshape(512, 512, 4)
+        np.testing.assert_array_equal(pixels[4:6, 4:6], self.art)
+        np.testing.assert_array_equal(pixels[6, 4], [0, 0, 0, 255])
+        hidden = cull_sections([self.section], {(0, 0): {1}})
+        self.assertIs(panel.bind(self.fit, hidden), self.fit)
+        self.assertEqual(hidden[0].subsections[0].indices, [6, 7, 8])
+
+    def test_no_capture_evidence_or_wrong_registration(self):
+        self.assertIsNone(self.find(width=640))
+        self.capture[12, 8] -= 1
+        self.assertIsNone(self.find())
+        self.capture[12, 8] = 220
+        self.xy[:, 1] = 720 - self.xy[:, 1]
+        self.assertIsNone(self.find())
+
+    def test_reject_ambiguous_art_or_layer(self):
+        for layer in ("", self.reading.replace("{Binding Gear}", "8"), "<Grid/>", self.image + self.reading):
+            self.assertIsNone(self.find(layer))
+        self.art[0, 0, :3] = [0, 220, 0]
+        self.assertIsNone(self.find())
+
+    def test_pointer_layer_never_baked(self):
+        pointer = """<Image RenderTransformOrigin="0.5,0.5"><Image.RenderTransform>
+            <TransformGroup><RotateTransform Angle="90"/></TransformGroup></Image.RenderTransform></Image>"""
+        self.assertIsNone(self.find(pointer.replace('Angle="90"', "")))
+        self.assertEqual(self.find(pointer).image, "Mark")
+
+    def test_capture_witness_must_be_inside_mesh(self):
+        # The mark is still inside the crop but wholly outside this triangle.
+        self.ix = np.array([[1, 2, 3]])
+        self.assertIsNone(self.find())
