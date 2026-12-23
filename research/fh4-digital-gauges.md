@@ -279,3 +279,217 @@ Each of R and 1 through 6 fits entirely inside the Mazda's right UV
 island at 640 by 360. This checks geometry only. Font selection,
 edge coverage, compositing and the live inputs are still separate work.
 Local measurements are in `out/digi/verify-text.log` and `details.log`.
+
+## Native image layers (#935, confirmed-static)
+
+The first artwork on the MX-5 is usable as a **background**. Treating
+it as a finished display would lose both needles and every text field.
+A screen capture would instead freeze the needles. The following probe
+stops before unsupported content and leaves the converter unchanged.
+
+### Alpha and order
+
+In the same Steam executable, disassemble the DXBC at file offsets
+`0x56f9cf0` and `0x56fa760`. The textured UI pixel shaders multiply
+the sample RGB by diffuse RGB and vertex opacity times diffuse alpha.
+They multiply sample alpha by that same opacity factor. After
+`finalOutputMultiply`, the SDR branch divides RGB by output alpha
+plus 0.000010, applies `SDRGamma` (cb3[0].w) and multiplies by alpha.
+There is no second multiplication by sample alpha at the texture read.
+This establishes a candidate convention. Neither the actual constants
+for these pages nor the hardware blend state follow from DXBC alone.
+
+Across the 485 player pages above, all 2,941 `UI/*.swatchbin` files
+(including subdirectories) have TXCH encoding 13. At the first level
+2,394 contain fractional alpha. In all 2,941 every RGB byte is at most
+alpha. For untinted images over an opaque base the capture checks below
+support premultiplied source-over in encoded bytes. With opacity p, use
+`p * RGB + (1 - p * A / 255) * background`. Round to nearest byte
+after each layer for the diagnostic. The negative control multiplies
+source RGB by A/255 again. These checks compare only red with the one
+capture plane. They cannot establish full colour, HDR or runtime gamma.
+
+| Car and native layer | Pixels with 0 < alpha < 255 | Absolute red error > 1 | Same test multiplying twice |
+| --- | ---: | ---: | ---: |
+| REN_Clio197_07 Graphic_Diag, 48 × 66 at (614,396) | 1,210 | 0 | 1,184 |
+| POR_918Spyder_14 Graphics_Battery, 194 × 242 at (948,310) | 5,998 | 0 | 5,595 |
+| MAZ_MX5_16 Graphics, 244 × 362 at (227,236) | 2,042 | 6 | 1,679 |
+| FIA_124Spider_17 Graphics, 244 × 362 at (224,236) | 2,082 | 1,721 | 1,787 |
+
+Use black under the first two, #FF1C1C1C under the others. For half-size
+captures average each **page-aligned** 2 × 2 after composition, including
+transparent padding, then round. Average source alpha on the same grid
+to select partial samples. All 3,168 Clio samples agree exactly. On
+the RX-7 the nested opaque km artwork gives 118 exact matches of 128,
+the others within one. In the Holden, black Text_Graphics_3 at opacity
+0.7 over #FF428D6C gives 755 exact of 795 complete blocks, all within
+one (capture x=321..373, y=172..186). This precision is a measurement,
+not a tolerance for deciding what to draw.
+
+**Fiat counterexample.** In capture [0,112) × [0,118), the MX-5 has
+13,216 samples of 28. The Fiat has 11,552 of 43 and 1,664 of 42 despite
+the same declared base. On row 190, x=116..229, the white divider is
+255 on the Mazda and 235 or 236 on the Fiat. The discrepancy extends
+to flat areas independent of glyph placement. Capture transfer and
+different revisions of the artwork remain possible. Apply no correction.
+
+**Order controls.** On the Porsche, Graphics_Center_Console at (409,0)
+is opaque. A later black rectangle of opacity 0.3 covers its width on
+rows 52..295. Of 81,095 nonzero red samples there, 78,785 differ by
+more than one if the image goes last. With the mask last,
+`round(0.7 * R)` matches 64,964 exactly and all within one.
+On the I-PACE, for an independent overlap check only, take nearest
+texels at pixel centres for Fuel_Animation/Background and the later
+Graphics_Main (first pixels at (854,331) and (182,64)). At 7,618
+pixels both are opaque with different red. 7,528 equal Graphics_Main
+and zero equal Background. The transparent area admits fuel fill as
+described above. These checks test order, leaving fractional filtering
+and the fuel transform open.
+
+### Reproducing the offline probe
+
+Given an open player car ZIP `z`, its archive stem `car` and
+`ns = fh4.reader()`, the MX-5 check uses
+
+```python
+from xml.etree import ElementTree
+import struct
+import numpy as np
+from tools.re.fh4_gauge_layers import native_crop
+
+page = ElementTree.fromstring(z.read(next(f for f in z.namelist() if f.lower().endswith(".xaml"))))
+files = {f"game:/media/cars/{car}/{f}".lower(): f for f in z.namelist() if f.lower().startswith("ui/")}
+
+
+def resolve(source):
+    path = files[source.lower().removesuffix(".png") + ".swatchbin"]
+    bundle = ns["Bundle"]()
+    bundle.deserialize(ns["BinaryStream"](z.read(path)))
+    blob = bundle.blobs[ns["Tag"].TXCB][0]
+    header = blob.metadata[ns["Tag"].TXCH].stream.read()
+    w, h = struct.unpack_from("<II", header, 24)
+    assert struct.unpack_from("<I", header, 64)[0] == 13
+    return np.frombuffer(blob.stream.read(), np.uint8, w * h * 4).reshape(h, w, 4)
+
+
+prefix = native_crop(page, (0, 0, 1280, 720), resolve)
+print(prefix.layers, prefix.images, prefix.stopped_at, prefix.reason)
+```
+
+The probe reads literal Canvas positions, opaque colours, Rectangles
+and native Fill images in document order. It neither executes XAML
+nor resolves styles. A crop wholly inside a fractional rectangle avoids
+its edges. The MX-5 stops at Needle_Temp, the I-PACE at Fuel_Animation.
+For RX-7 use (532,332,748,420) to reach Text_Trip_Odo, for the Holden
+(56,328,1230,380) to reach Start_Up_Mask. Upper bounds are exclusive.
+The Porsche order and battery controls above isolate individual
+layers separately because earlier elements use unsupported properties.
+
+### Full-page census and first stops
+
+Of 367 matched cars, 13 reject explicit Z order before drawing.
+Of the rest, 58 return `rgb is None`, 247 return fills only and 49
+composite 56 images in total. Test `bool(prefix.images)` to count
+pages and sum `len(prefix.images)` for draws. The list records an
+entry for each intersecting Image after composition succeeds. On 48
+pages it contains a name. QDA_VTech_77 returns `[None]` for an unnamed
+image before the Tach_Fill storyboard target. Matching display labels
+against names had incorrectly counted that page as fills only.
+
+Group the first stop by `prefix.reason` (plus the Z-order exception).
+For the unsupported layer split, look up `stopped_at` by x:Name or
+the local element tag when unnamed. Multiple matches on these pages
+agree on the element kind.
+
+| First stop | Pages | Detail |
+| --- | ---: | --- |
+| Unsupported geometry | 106 | 86 Rectangles, 20 Images with unsupported attributes, children or dimensions |
+| Fractional edge inside crop | 96 | 74 Rectangles, 22 Images |
+| Storyboard target | 42 | 24 Rectangles, 10 Images, 8 Canvases |
+| Fractional child Canvas offset | 31 | Integral decimals such as 2.0 are accepted |
+| Unsupported layer | 30 | 26 FastTextBlocks (24 bindings and two literal 8s), three StoryboardControllers, one Grid |
+| Unsupported Canvas attributes | 16 | Outside the probe's literal subset |
+| Missing opaque base at draw | 15 | 12 Rectangles, three Images |
+| Explicit Z order | 13 | Rejected at page level |
+| Integer placement or native RGBA8 check | 8 | Image |
+| Unsupported colour | 4 | Three #00000000 and one #b0d400 |
+| Active visual states | 3 | Beyond empty named states |
+| Unresolved source | 3 | Local UI lookup failed |
+
+These stops describe the probe's limits. For example, geometry or
+placement can stop it before any binding. Independently count
+FastTextBlock and StoryboardController descendants across the entire
+root Canvas. 244 pages have both, 117 just text, five just controllers.
+This includes literal text. Of the 361 pages with FastTextBlock, 105
+have both a literal and a binding in Text attributes, and one has only
+a literal (MAZ_Twerkstallion_92, 12.94). Both surveys precede UV
+intersection and occlusion. Neither establishes which moving content
+is visible or rules out a complete static region on a particular mesh.
+
+The sole page with neither element, HOL_HSVGTSR_96, contains literal
+OFF and .0 L/100KM in the alpha masks of Text_Graphics_1 and _3.
+The UV union includes
+all 1,506 and 985 nonzero texels respectively. Even this case would
+bake readings. The per-page results are in `out/digi/census-review.log`.
+
+### DSF binding check, offline only
+
+Put the MX-5 prefix or RX-7 crop at its original coordinates in an
+opaque 1280 × 720 RGBA buffer (unused RX-7 area zero RGB). Pass to
+`digital_dash.dxt5_dds` and decode with Pillow. Each DDS is 921,728
+bytes with one mip and caps 0x409008. Over the respective UV unions
+mean absolute RGB byte error is 4.23 and 1.75, maximum 35 and 22.
+Under the [Volt unlit path](cockpit.md#digital-displays), apply
+`paint.srgb_to_linear` to each decoded byte divided by 255 then
+`255 * paint.screen(rgb)` at LA_REF. The Mazda background decodes to
+(24,28,24) and predicts (35.6,41.9,47.8) on screen. Divider pixel
+(320,380) decodes to (239,243,239) and predicts (226.4,219.2,214.1).
+This includes DSF grading without adjusting gain.
+
+Feed the original indexed triangles as a single `digital_dash.Quad`
+with UV = xy / (1280,720), STATIC, single_sided=True for a packing
+check. With identity placement, `vertices(plan, place, 16)` keeps
+50 vertices and 49 triangles on the MX-5, 12 and 10 on the RX-7.
+Unpack four half floats at +8 and compare indexed corners. All slots
+are (5,0). Maximum absolute UV errors in page pixels are (0.297,0.175)
+and (0.154,0.161). This checks encoding only. The converter's tested
+[digital atlases](cockpit.md#digital-displays) are 512 or 2048 square.
+The diagnostic keeps the source's non-power-of-two 1280 × 720 size.
+Runtime BC3 loading and sampler compatibility at this size, especially
+wrap addressing, remain unverified, as do culling, placement and
+illumination in the car.
+
+### First unsupported MX-5 layer
+
+Check Needle_Temp separately, without baking it. Let C be
+RenderTransformOrigin times the native image dimensions, R the
+RotateTransform matrix (positive angles turn right towards down)
+and T the TranslateTransform vector. For image point P the prediction
+is `LeftTop + C + R(P - C) + T`. Invert this at capture centres
+(2x+1,2y+1), keep points inside the image, floor and test the red high
+bit. These direct children have identity Scale and Skew and no named
+storyboard target. Compare to the capture high bit as for glyphs.
+
+On the MX-5, using 189.802 degrees and T=(−5.34,261), 77 of 80
+predicted samples are bright. Inside the transformed image there are
+79 bright capture samples where the averaged Graphics prefix was dark.
+Omitting T gives zero of 78 and translating before rotation misses
+the page. The Fiat has 78 of 80. Independently CHE_CorvetteZ06_15's
+11 × 270 Needle_Oil_Pressure and Needle_Oil_Temperature use angles
+−99.731 and −262.815 with T=(134.539,−136.541). They give 76 of 80
+and 79 of 82. Omitting T gives zero of 79 and zero of 80. This checks
+position only.
+
+Filtering remains unresolved. Restrict the MX-5 comparison to the 97
+capture samples with all four page pixel centres inside the transformed
+image. Inverse-map the capture centre and bilinearly sample RGBA at
+texel centres, clamping at the edges. Blend over the averaged prefix.
+Seven red predictions miss by more than one byte (maximum 33), versus
+35 using nearest and 44 sampling bilinearly at page resolution before
+2 × 2 averaging. On the native I-PACE logo over black, 150 of 11,218
+miss by more than one with bilinear and 1,221 with nearest. Next check
+the UI vertex shader's final screen coordinates and sampler state
+before adding fractional placement. A live fuel value still needs a
+source. Local evidence is in `out/digi/`
+(`census-review.log`, `pairs-round.log`, `layer-controls-final.log`,
+`verify-fixed.log`, `edge-interior.log` and `layer-controls.png`).
