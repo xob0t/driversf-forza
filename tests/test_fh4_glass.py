@@ -2,6 +2,10 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
 
 from dsfforza.convert import fh4, glass
 from dsfforza.convert import forza_materials as fm
@@ -57,6 +61,74 @@ class WindowRoles(unittest.TestCase):
 
 
 class DriverDraws(unittest.TestCase):
+    def test_windscreen_strip_is_opaque_only_with_forced_coverage(self):
+        mat = material("gls_clear", "int_ch1_windshieldlivery_001")
+        mat.banner_flags = 0
+        fields = mat.params.parameters
+        fields.update(
+            {
+                2561877057: SimpleNamespace(value=(0, 0, 0, 1)),
+                65870207: SimpleNamespace(value=1.0),
+                3073366582: SimpleNamespace(value=False),
+                1395131121: SimpleNamespace(value=True),
+                4238628311: SimpleNamespace(path="banner"),
+            }
+        )
+        mesh = SimpleNamespace(name="glassFIntLivery_a", render_pass=0x3C, material_id=0, levels_of_detail=3)
+        model = SimpleNamespace(draw_groups=38, meshes=[mesh], materials=[mat])
+
+        def selected():
+            return list(fh4.selected_meshes("InteriorWindows", model, 3, set()))
+
+        self.assertEqual(selected(), [(mesh, "glassfintlivery", mat, [], True)])
+        self.assertFalse(fh4.driver_draw("Windows", "glassf", mesh, mat, set()))
+        self.assertEqual(fh4.role("InteriorWindows", "glassfintlivery", mat), "dsf_trim_art")
+        self.assertFalse(fh4.inner_panes([("InteriorWindows", model, 3, 0)]))
+        image = Image.new("RGBA", (4, 4), (240, 240, 240, 254))
+        image.info["gamma"] = 0.45455
+        fields[2561877057].value = (0.2050787,) * 3 + (1,)
+        model.uvs = [[(0.0, 0.0)] + [(0.375, 0.625)] * 3]
+        sheets = fh4.Sheets(None)
+        with (
+            patch.object(fh4, "decode", return_value=(np.eye(3), np.eye(3), 1, np.arange(3))),
+            patch.object(sheets, "texture", return_value=image),
+        ):
+            _, vertices, indices, _ = fh4.mesh_data(model, mesh, mat, "glassfintlivery", 0, sheets)
+            self.assertEqual(sheets.cells, {(240, 240, 240): 0})
+            self.assertEqual(len(vertices), 3)
+            np.testing.assert_array_equal(indices, np.arange(3))
+            model.uvs[0][2] = (0.5, 0.625)
+            _, _, indices, _ = fh4.mesh_data(model, mesh, mat, "glassfintlivery", 0, sheets)
+            self.assertEqual(len(indices), 0)
+        for key, value in ((65870207, 0.85), (1395131121, False), (3073366582, True)):
+            with self.subTest(key=key), patch.object(fields[key], "value", value):
+                self.assertFalse(selected())
+            with patch.dict(fields):
+                del fields[key]
+                self.assertFalse(selected())
+        for flag in (256, None):
+            with patch.object(mat, "banner_flags", flag):
+                self.assertFalse(selected())
+        model.draw_groups = 1
+        self.assertFalse(selected())
+
+    def test_constant_banner_mixes_linear_colour_and_rejects_ambiguous_samples(self):
+        fields = {
+            fh4.BANNER_BASE: SimpleNamespace(value=(0, 0, 0, 1)),
+            fh4.BANNER_DIFFUSE: SimpleNamespace(path="banner"),
+        }
+        image = Image.new("RGBA", (4, 4), (255, 0, 0, 128))
+        image.info["gamma"] = 0.45455
+        image.putpixel((1, 2), (0, 0, 255, 255))
+        sheets = SimpleNamespace(texture=lambda _: image)
+        # The reader stores V flipped. The red sample at (1,1) mixes over black.
+        uv = np.array([(0.375, 0.625)] * 3)
+        self.assertEqual(fh4.banner_colour(sheets, fields, uv), (188, 0, 0))
+        uv[:, 1] = 0.5  # Point and linear filtering disagree at the row boundary.
+        self.assertIsNone(fh4.banner_colour(sheets, fields, uv))
+        uv[1, 1] = 0.625
+        self.assertIsNone(fh4.banner_colour(sheets, fields, uv))
+
     def test_view_and_lod_are_independent(self):
         # LODS0 is shared. SLOD alone is not a second source for the same view.
         self.assertEqual(fh4.view_lods("Doors", 39, 3), ([1], True))

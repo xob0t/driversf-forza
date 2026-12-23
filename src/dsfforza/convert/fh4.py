@@ -581,6 +581,8 @@ def inner_panes(parts):
 
 
 def window_role(kind, shader, part):
+    if kind == "InteriorWindows" and shader == WINDSCREEN_LIVERY:
+        return "dsf_trim_art"  # Only an opaque strip can pass driver_draw.
     if shader == "carmirrors":
         # Both sides can share one material called mirrorleft.
         return {"wingmirrorl": "mirrorLeft", "wingmirrorr": "mirrorRight", "rearviewmirror": "mirrorMiddle"}.get(part)
@@ -791,11 +793,64 @@ def heater_mask(part, mat):
     return opacity
 
 
+# int_ch1_windshieldlivery_001 CBMP bytes 0, 36, 48 and 52, TXMP t17.
+# See research/fh4-glass.md, "Interior windscreen liveries".
+WINDSCREEN_LIVERY = "int_ch1_windshieldlivery_001"
+BANNER_BASE = 2561877057
+BANNER_OPACITY = 65870207
+BANNER_USE_MASK = 3073366582
+BANNER_FORCE_COVERAGE = 1395131121
+BANNER_DIFFUSE = 4238628311
+
+
+def opaque_banner(mat):
+    """Only the forced-coverage branch can guarantee opacity at every mip."""
+    fields = mat.params.parameters
+    return (
+        getattr(mat, "banner_flags", None) == 0
+        and getattr(fields.get(BANNER_FORCE_COVERAGE), "value", None) is True
+        and getattr(fields.get(BANNER_OPACITY), "value", None) == 1
+        and getattr(fields.get(BANNER_USE_MASK), "value", None) is False
+        and getattr(fields.get(BANNER_BASE), "value", None) is not None
+        and bool(getattr(fields.get(BANNER_DIFFUSE), "path", None))
+    )
+
+
+def banner_colour(sheets, fields, uv):
+    """Resolve a constant UV0 with zero derivatives. Never flatten varying artwork."""
+    if not np.all(uv == uv[0]):
+        return None
+    src = sheets.texture(fields[BANNER_DIFFUSE].path)
+    if src.mode != "RGBA" or "gamma" not in src.info:
+        return None
+    u, v = uv[0]
+    xy = np.array([u, 1 - v]) * src.size - 0.5
+    x, y = np.floor(xy).astype(int)
+    if not (0 <= x < src.width - 1 and 0 <= y < src.height - 1):
+        return None
+    # The shader mixes linear diffuse RGB over the base using diffuse alpha.
+    # s12 is material-bound. Require point and bilinear to agree at DSF precision.
+    texels = np.asarray(src.crop((x, y, x + 2, y + 2)), dtype=float) / 255
+    texels[:, :, :3] = np.vectorize(paint.srgb_to_linear)(texels[:, :, :3])
+    base = np.asarray(fields[BANNER_BASE].value[:3])
+
+    def mix(sample):
+        rgb = base + sample[3] * (sample[:3] - base)
+        return tuple(round(paint.linear_to_srgb(c) * 255) for c in rgb)
+
+    fx, fy = xy - (x, y)
+    point = mix(texels[int(fy >= 0.5), int(fx >= 0.5)])
+    linear = mix(np.einsum("i,j,ijc->c", [1 - fy, fy], [1 - fx, fx], texels))
+    return point if point == linear else None
+
+
 def driver_draw(kind, part, mesh, mat, panes):
     """Keep a single pane for DSF and only supported inside window passes."""
     if kind not in ("Windows", "InteriorWindows"):
         return True
     shader = mat.params.shader_name
+    if shader == WINDSCREEN_LIVERY:
+        return kind == "InteriorWindows" and opaque_banner(mat)
     if shader in PANE_SHADERS:
         return kind == "InteriorWindows" or pane_position(part, shader) not in panes
     if face := clear_window_view(kind, mat):
@@ -1200,6 +1255,11 @@ def models(lib, scene, tyres, spec, *, hidden=()):
             raise ValueError(md.bone_name)
         model = fh4_paint.apply(lib, md)
         model.draw_groups = md.draw_groups
+        if kind == "InteriorWindows":
+            # A nonzero group or a scene override can replace the material.
+            for mat in model.materials:
+                if getattr(mat, "params", None) and mat.params.shader_name == WINDSCREEN_LIVERY:
+                    mat.banner_flags = getattr(md, "paint_flags", {}).get(mat.name)
         yield kind, model, md.levels_of_detail, 0, False
     front, rear = tyres
     shared = _shared_rim(scene, tyres)
@@ -1470,7 +1530,14 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
         if mask:
             source = source * mat.params.parameters[LENS_TILING].value
         xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
-    uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
+    if mat.params.shader_name == WINDSCREEN_LIVERY and opaque_banner(mat):
+        stored = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+        colour = banner_colour(sheets, mat.params.parameters, stored[indices])
+        if colour is None:
+            return xyz[:0], [], indices[:0], False
+        uv = sheets.solid(colour, len(xyz))
+    else:
+        uv = sheets.uv(mat, model, start, len(xyz), samples=samples, heater=heater, lamp_lens=lamp_lens)
     vertices = [carbin.Vertex(tuple(p), u, u, tuple(n)) for p, n, u in zip(xyz.tolist(), nrm.tolist(), uv, strict=True)]
     return xyz, vertices, indices, heater
 
