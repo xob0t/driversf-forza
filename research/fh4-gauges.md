@@ -248,3 +248,139 @@ predicted words. AMC_Hornet_74 gains 88 speed faces (199) and
 ASC_KZ1R_12 gains 61 tach faces (169). HUM_H1Alpha_06, MAZ_RX7_97
 and SHE_1000_12 keep identical visual digests. Existing equation and
 explicit calibrations still have their original endpoint semantics.
+
+## Opposing automatic sweeps (#924, confirmed static)
+
+The endpoint quaternion difference `last conjugate(first)` gives a
+rotation vector in the hand's **parent** frame. The modelbin hand
+transform has already accumulated the parent. The parent can turn the
+axis around even when the positive sweep word and dial maximum are
+correct. See the [scene skeleton](fh4-skeleton.md) for the independent
+bind hierarchy and [face comparison](https://github.com/xob0t/driversf-forza/issues/924#issuecomment-7990122437)
+for the seven affected hands.
+
+### Direction and tilt
+
+Let a be the existing `needle_arc` unit direction. It includes the axial
+reflection det(B) B and preserves signed quaternion travel past 180 degrees.
+B here flips Z. Let H be the hand's parent world bind before placement.
+With identity placement, R is the linear part of B H inverse(B). The
+source direction b is normalize(R a). Recover the existing DSF axis u
+by encoding the placed normal into the float32 seat quaternion, rotating
++Z and undoing the placement half turn. DSF rotates about that axis with
+positive slope k (Driver.exe 0x008A2610).
+
+For a fixed axis line and source angular velocity w per input, the squared
+error of k u minus that of -k u is -4 k dot(u,w). Thus a negative
+integrated projection identifies opposing travel. Only consider a change
+if both dot(u,b) and dot(a,b) are negative. Disagreement or zero is
+ambiguous. Preserve all agreeing channels, including counterclockwise
+dials. For an opposing hand use b itself. Negating a retains the wrong
+tilt. On AUD_RS6_09 tach that leaves 66.09 degrees of tilt. At 1,025
+evenly spaced inputs, the vertex farthest from the pivot in the dial
+plane travels just 13.34 degrees net with 52.22 degrees backwards.
+Using b gives 262.40 degrees against 262.35 in the source.
+
+### Guards without dense sampling
+
+Work on already bound automatic hands. Read one scene skeleton per car
+and reuse the decoded clip and track. Require one matching hand track,
+an unambiguous model group, matching basis, identity placements, zero
+track flags and no ancestor track in that group. Test that R is a proper
+rotation allowing float32 accumulation error in both matrix chains of
+R transpose times R. Require a constant pivot and identity scale for
+the candidate. Preserve manual inputs. Bad scene data leave both axes
+intact. A failed clip check affects only its hand and logs a warning.
+
+For a candidate also verify the **sign throughout the quadratic spans**.
+For normalized span coordinate x, the three weights in
+`forza_gr2.Curve._sample_fast` are A = a0 (1-x)^2, C = c0 x^2 and
+D = 1-A-C, in order A, D, C. Both a0 and c0 are span length divided
+by the corresponding two-span length, in [0,1]. The ends extend the
+outer controls. For the unnormalized quaternion q the angular velocity
+is proportional to vector(q' conjugate(q)) / norm(q)^2. The coefficients
+of the three ordered pair increments are
+
+```text
+A D' - A' D = 2 a0 (1-x) (1-c0 x)
+D C' - D' C = 2 c0 x (1-a0 (1-x))
+A C' - A' C = 2 a0 c0 x (1-x)
+```
+
+They are nonnegative. Adjacent positive quaternion dots keep the blend
+in the middle control's hemisphere. With increasing knots from zero,
+check each control pair one or two indices apart. Transport the vector
+part of later times conjugate(earlier) by R det(B) B. Require negative
+projection on the old stored axis and positive on the proposed one.
+This sufficient test rejects ambiguous candidates without fitting a
+cutoff or sampling the input grid during conversion.
+
+### Offline verification
+
+Repeat the stock verification above. Accumulate adjacent spatial
+quaternion increments over 65,536 equally spaced GSF inputs per hand,
+applying the equation or identity remap. Cross-check using adjacent
+world matrix deltas at 33 inputs. Both net signs agree with the endpoint
+test on all 592. The seven negative dots span -0.999985 to -0.405248.
+The other 585 are at least +0.996484, including all 14 true
+counterclockwise hands. These ranges describe the survey. Dually speed
+has some backwards movement but positive net travel and stays unchanged.
+
+At 33 inputs compare indexed hand vertices to source playback, holding
+bind pose, pivot and sweep word fixed. Errors are peak 3D displacement
+in mm. The last column counts peak hidden hand pixels at 33 actual VO3D
+clamp inputs against retained static opaque interiors, in order source,
+current and transported, at the UPVH eye, 480 square and 16 degrees
+horizontal field.
+
+| Hand | Current | Negated | Transported | Packed hidden |
+| --- | ---: | ---: | ---: | --- |
+| LAN_037Stradale_82 speed | 82.29 | 10.90 | 0.46 | 7 / 77 / 11 |
+| LAN_037Stradale_82 tach | 82.33 | 9.96 | 0.26 | 11 / 76 / 12 |
+| AUD_RS6_09 tach | 95.09 | 83.19 | 0.05 | 13 / 810 / 14 |
+| POR_CarreraGT_03 speed | 71.74 | 11.29 | 0.84 | 0 / 79 / 1 |
+| POR_CarreraGT_03 tach | 82.49 | 0.56 | 0.33 | 0 / 9 / 0 |
+| JAG_FTypeCoupe_15 tach | 97.44 | 5.17 | 0.10 | 31 / 16 / 30 |
+| PLY_AtomicPunkBJ_59 speed | 58.31 | 17.24 | 0.09 | 16 / 223 / 17 |
+
+The Jaguar can lose 23 more pixels than current at an individual input.
+Across the seven the largest same-input excess over source is seven
+pixels on packed interiors and two on source gauge faces alone. These
+are geometric tests before runtime verification. The Hoonigan Nova
+has an identity parent and a 133.8834-degree first-key offset. Its
+initial reading and off-axis motion remain open in #1007.
+
+### Integrated stock and package checks
+
+Across 759 ZIPs, run `dial_inputs` with clip capture, bind the stock
+DriverEye Dash and Gauges parts, then call `corrected_inputs` and `gauges`.
+The correction read 399 skeletons and no additional clips, matched all
+592 predicted float32 quaternions and emitted no warnings. The correction
+alone took 17.90 s wall and 17.52 s CPU on one Idle slot including ZIP
+reads, median 43.7 ms and p90 56.3 ms per bound car. Overriding each
+affected scale individually preserved that hand. Overriding both on
+MAZ_RX7_97 skipped the skeleton. The shared motion reader gave identical
+durations, bases and 10,625 tick matrices on 89 headlamp clips and the
+same four unsupported results.
+
+Build with `uv run dsff fh4 fleet $cars --db $db --jobs 2 --out $out`
+on 210b50cf and the candidate. Append one `--car` per distinct car in
+table order, then PAG_Huayra_12 and CHE_HooniganNova_72. Merge each set
+in order with IDs 1 to 7. Both packages and merged fleets differ in
+vehicle payload only at the seven predicted seat quaternions
+(`UPVH.seats + 48 * seat + 16`, 16 bytes each). Both controls, package
+images and generated Lua are byte-identical. At 33 VO3D inputs per hand,
+compare the packed grid vertices turned by `previews.gauge_pose` with
+the corresponding source vertices driven by the scene and clip. Peak
+errors on the seven fall from 58.38–97.48 mm to 0.19–1.00 mm and
+reproduce the hidden counts above. The [matched crops](https://github.com/xob0t/driversf-forza/issues/924#issuecomment-7991559178)
+use 80 mph and 5,000 rpm. The 037 and RS 6 still lack printed scales
+in both crops (#986).
+
+`render_compare diff` found five changed digests, two unchanged and no
+static region differences for Lancia, Audi or Porsche. Jaguar and
+Plymouth lack reference cache folders. Direct packed renders on those
+two matched in RGB and alpha in all 11 static view and lighting
+combinations per car. Local `out/sign` contains `travel.jsonl`,
+`integrated.jsonl`, `actual.jsonl`, `vm-reference.json`, `before`,
+`after`, `rc/diff.json` and `static.log`. Runtime verification is open.

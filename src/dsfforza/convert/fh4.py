@@ -20,7 +20,17 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_backing, fh4_emblems, fh4_gauges, fh4_glass, fh4_lamps, fh4_paint, paint
+from dsfforza.convert import (
+    active_aero,
+    fh4_backing,
+    fh4_emblems,
+    fh4_gauges,
+    fh4_glass,
+    fh4_lamps,
+    fh4_needles,
+    fh4_paint,
+    paint,
+)
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.fh4_dials import GaugeCover
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
@@ -1536,13 +1546,15 @@ class ClipData(gr._Data):
             self.links[src] = target, dest
 
 
-def motion(z, name, bone):
+def motion(z, name, bone, *, clips=None):
     data = ClipData(z.read(member(z, "Animations/" + name + ".gr2")))
     (animation,) = data.refs(120)
     duration, _step = data.read(animation + 8, "ff")
     tracks = [b for pos in data.refs(animation + 20) for b in data.array(pos + 20, 60) if data.name(b) == bone]
     (base,) = tracks
     track = gr.Track(*(gr._curve(data, data.ptr(base + off), dim) for off, dim in ((20, 4), (36, 3), (52, 9))))
+    if clips is not None:
+        clips[bone] = data, track
     return duration, track, data.basis()
 
 
@@ -1605,7 +1617,7 @@ def needle_arc(first, last, basis):
     return tuple((axis / length).tolist()), sweep
 
 
-def dial_inputs(z, speed_kmh, tach_rpm):
+def dial_inputs(z, speed_kmh, tach_rpm, *, clips=None):
     """Resolve scale and clip before separating a needle from the static cabin."""
     scales = fh4_gsf.read_archive(z) if speed_kmh is None or tach_rpm is None else {}
     inputs = {}
@@ -1613,7 +1625,7 @@ def dial_inputs(z, speed_kmh, tach_rpm):
         if limit is None and family not in scales:
             continue
         try:
-            _, track, basis = motion(z, family + "ometer", "bone" + family.title())
+            _, track, basis = motion(z, family + "ometer", "bone" + family.title(), clips=clips)
             first, last = track.orientation.controls[[0, -1]]
             axis, sweep = needle_arc(first, last, basis)
         except (ValueError, IndexError, KeyError, struct.error):
@@ -1969,7 +1981,8 @@ def read_car(cars, folder, spec, *, layout=None):
         lib = Library(stack, cars, z, ns, spec.media)
         hidden = _placeholders(lib, scene)
         tyres = tyre_sources(cars, spec, hidden=hidden)
-        inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
+        clips = {}
+        inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm, clips=clips)
         backing = []
         door_panes = set()
         displays = read_parts(
@@ -1991,6 +2004,9 @@ def read_car(cars, folder, spec, *, layout=None):
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
+        inputs = fh4_needles.corrected_inputs(
+            z, inputs, pivots, clips, speed_kmh=spec.speed_kmh, tach_rpm=spec.tach_rpm
+        )
         dials = dict(gauges(inputs, pivots, cabin))
     missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()
     if missing:
