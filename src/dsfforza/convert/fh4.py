@@ -11,8 +11,8 @@ import os
 import struct
 import zipfile
 import zlib
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from functools import partial
 from uuid import UUID
 
@@ -1078,7 +1078,13 @@ def _axle_binding(hidden, axle):
     return (right if left in hidden else left), (left in hidden or right in hidden)
 
 
-def _wheel_models(lib, scene, source, size, hidden, *, rear):
+def _rotors(scene, bone):
+    for md in scene.part_brakes.models if scene.part_brakes is not None else ():
+        if spindle(md.bone_name) == bone and "rotor" in md.path.lower():
+            yield md
+
+
+def _wheel_models(lib, scene, source, size, hidden, *, rear, shared=False):
     bone, single = _axle_binding(hidden, "R" if rear else "F")
     width, aspect, rim = size
     wheel = next(m for m in scene.part_wheels.models if spindle(m.bone_name) == bone)
@@ -1096,18 +1102,22 @@ def _wheel_models(lib, scene, source, size, hidden, *, rear):
     model = lib.model(source)
     model.set_weights(((width * aspect / 100 - 225 + rim * 12.7) / 275, (rim - 10) / 14, 0, 0, 0), width / 1000)
     yield "TireCompound", model, 127, -width / 2000, rear
-    for md in scene.part_brakes.models if scene.part_brakes is not None else ():
-        if spindle(md.bone_name) == bone and "rotor" in md.path.lower():
-            # The single wheel is centred on the vehicle. Its scene
-            # translation is not an outer face. Project the brake offset
-            # onto the wheel axis (reversed for the right-side model).
-            x = md.transform[3][0]
-            if single:
-                shift = x * wheel.transform[0][0]
-            else:
-                offset = spindle_x if spindle_x is not None else x - wheel.transform[3][0]
-                shift = offset - width / 2000
-            yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, shift, rear
+    for md in _rotors(scene, bone):
+        # The single wheel is centred on the vehicle. Its scene
+        # translation is not an outer face. Project the brake offset
+        # onto the wheel axis (reversed for the right-side model).
+        x = md.transform[3][0]
+        if single:
+            shift = x * wheel.transform[0][0]
+        else:
+            offset = spindle_x if spindle_x is not None else x - wheel.transform[3][0]
+            shift = offset - width / 2000
+        yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, shift, rear
+    if shared and spindle_x is not None:
+        # A common rim has one local spindle X, but CarScene still binds
+        # each rotor independently, including a missing LR rotor.
+        for md in _rotors(scene, "spindleLR"):
+            yield "Brakes", lib.model(lib.read(md.path)), md.levels_of_detail, spindle_x - width / 2000, True
 
 
 def tyre_sources(cars, spec, *, hidden=()):
@@ -1134,6 +1144,10 @@ def _distinct_rims(scene):
     return len(paths) > 1
 
 
+def _shared_rim(scene, tyres):
+    return tyres[1] is None and not _distinct_rims(scene)
+
+
 def models(lib, scene, tyres, spec, *, hidden=()):
     for md in stock(scene):
         kind = part_type(md.type)
@@ -1145,8 +1159,9 @@ def models(lib, scene, tyres, spec, *, hidden=()):
         model.draw_groups = md.draw_groups
         yield kind, model, md.levels_of_detail, 0, False
     front, rear = tyres
-    yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False)
-    if rear is not None or _distinct_rims(scene):
+    shared = _shared_rim(scene, tyres)
+    yield from _wheel_models(lib, scene, front, spec.tyre, hidden, rear=False, shared=shared)
+    if not shared:
         source = front if rear is None else rear
         yield from _wheel_models(lib, scene, source, spec.rear_tyre or spec.tyre, hidden, rear=True)
 
@@ -1432,9 +1447,20 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
     panels = insert_panels(parts, panes)
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts, panes)
+    shared = _shared_rim(scene, tyres)
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
+        if shared and kind == "Brakes" and "rear_wheel" not in sections:
+            # The common rim and tyre precede both rotors. Fork their
+            # lists before the first brake, even if only LF is present.
+            wheel = sections["wheel"]
+            sections["rear_wheel"] = replace(
+                wheel,
+                lod_vertices=wheel.lod_vertices.copy(),
+                lod0_vertices=wheel.lod0_vertices.copy(),
+                subsections=wheel.subsections.copy(),
+            )
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
             tech = role(kind, part, mat)
@@ -1463,6 +1489,65 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
             if driver:
                 section, material = driver_binding(kind, part, mat, name, tech)
                 add(cabin, section, 0, material, vertices, indices)
+
+
+def _rotor_draws(wheel, common, centre):
+    from dsfforza.convert.forza2dsf.vertices import RIGID, encode_vertices_batch
+
+    result = defaultdict(Counter)
+    brakes = wheel.subsections[common:]
+    if not brakes:
+        return result
+    # Same measured tyre on both axles, so wheel_point has unit scale.
+    # Compare DSF's actual position and normal encoding, before baking
+    # axle-specific sky. FH4 solid UVs are exact half floats on one sheet.
+    start = min(min(sub.indices) for sub in brakes)
+    p, n, uv, *_ = carbin.pool_arrays(wheel.lod_vertices)
+    pos = (p[start:] - centre) * (-1, 1, -1)
+    normal = n[start:] * (-1, 1, -1)
+    # Use the compact encoding of the undamaged attributes shared by
+    # all three strides. The rotor's actual material can use 28 or 32.
+    stride = 20
+    data = encode_vertices_batch(stride, pos, uv[start:], None, normal, [RIGID] * len(pos), np.zeros(len(pos)))
+    corners = np.frombuffer(data, dtype=f"V{stride}").tolist()
+    for sub in brakes:
+        for indices in sub.triangles():
+            a, b, c = (corners[i - start] for i in indices)
+            result[sub.lod][sub.material, min((a, b, c), (b, c, a), (c, a, b))] += 1
+    return result
+
+
+def _rotor_lods(front, rear):
+    """Changed draws after the shared rim and tyre. Keep winding and triangle multiplicity."""
+
+    # The shared lists contain the same subsection objects up to the first brake.
+    common = 0
+    for left, right in zip(front.subsections, rear.subsections, strict=False):
+        if left is not right:
+            break
+        common += 1
+
+    centre = tyre_centre([front])
+    a, b = (_rotor_draws(wheel, common, centre) for wheel in (front, rear))
+    return {lod for lod in a.keys() | b.keys() if a[lod] != b[lod]}
+
+
+def _bind_rear(inputs, spec, front, rear, *, separate_tyres, shared):
+    rear.name = "wheel"
+    if shared:
+        inputs.rear_wheel_lods = _rotor_lods(front, rear)
+        if not inputs.rear_wheel_lods:
+            return
+    elif not separate_tyres and rear == front:
+        # Different CarScene paths can decode to identical sections (C-Type, MG TA).
+        return
+    inputs.rear_wheel = [rear]
+    # A rim or rotor change alone keeps the shared tyre's measured fit.
+    if separate_tyres:
+        inputs.tyres = {}
+        for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre or spec.tyre)):
+            # Same Data_Car units and shared rear-part split as wheels.axle_tyres.
+            inputs.tyres[axle] = ((rim * 25.4 + 2 * width * aspect / 100) / 1000, width / 1000)
 
 
 def read_car(cars, folder, spec, *, layout=None):
@@ -1499,17 +1584,7 @@ def read_car(cars, folder, spec, *, layout=None):
     inputs = SceneInputs(list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None)
     separate_tyres = tyres[1] is not None
     if rear is not None:
-        rear.name = "wheel"
-        # Different CarScene rim paths can decode to identical sections
-        # (C-Type, MG TA). Compare all LODs including the spindle-mounted
-        # rotor. A rim change alone keeps the shared tyre's measured fit.
-        if separate_tyres or rear != wheel[0]:
-            inputs.rear_wheel = [rear]
-    if separate_tyres and rear is not None:
-        inputs.tyres = {}
-        for axle, (width, aspect, rim) in (("front", spec.tyre), ("rear", spec.rear_tyre or spec.tyre)):
-            # Same Data_Car units and shared rear-part split as wheels.axle_tyres.
-            inputs.tyres[axle] = ((rim * 25.4 + 2 * width * aspect / 100) / 1000, width / 1000)
+        _bind_rear(inputs, spec, wheel[0], rear, separate_tyres=separate_tyres, shared=_shared_rim(scene, tyres))
     car = ForzaCar(spec.media, folder, body + wheel, body, wheel, scene=inputs)
     dims = dimensions(
         scene,

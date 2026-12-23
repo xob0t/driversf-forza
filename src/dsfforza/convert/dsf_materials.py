@@ -1275,6 +1275,7 @@ class Texturing:
         wheel_blur: bool = False,
         *,
         pack: bool = True,
+        shared_rim=None,
     ) -> Texturing:
         """Resolve every subsection at `lods` and lay out the atlas.
         extra_solids: key -> RGBA cells to reserve as well (`solid_uv(key)`).
@@ -1296,7 +1297,7 @@ class Texturing:
             self.weights.setdefault(fm.WHEEL, WHEEL_WEIGHT * min(1.0, WHEEL_TEXELS / side))
             self.wheel_ids |= {id(section) for section in wheels[0]}
             work += [(section, set(wheels[1])) for section in wheels[0]]
-            self.wheel_paint = self._wheel_paint_scale(wheels[0], set(wheels[1]))
+            self.wheel_paint = self._wheel_paint_scale(wheels[0], set(wheels[1]), shared_rim=shared_rim)
         blur_slot = None
         if wheels is not None and wheel_blur and self._has(fm.WHEEL_BLUR):
             if fm.WHEEL_BLUR not in self.families:
@@ -1448,7 +1449,7 @@ class Texturing:
                     self.planned[id(sub)] = (sub, m)
         self._plan_gloss(work)
         if blur_slot is not None:
-            ramp = self._wheel_blur_ramp(wheels[0], set(wheels[1]), *blur_slot)
+            ramp = self._wheel_blur_ramp(shared_rim or wheels[0], set(wheels[1]), *blur_slot)
             if ramp is not None:
                 self.atlases.get(fm.WHEEL_BLUR)[2][:] = ramp[0]
                 self.wheel_blur_tint, self.wheel_blur_params = ramp[1], ramp[2]
@@ -1935,24 +1936,17 @@ class Texturing:
         car_dir = self.car_dir if self.car_dir.is_dir() else None
         return brake_rotor_section(rotor, lod, self.rotor_fits.get(axle, (1.0, 1.0)), car_dir=car_dir, plain=want_plain)
 
-    def _wheel_paint_scale(self, sections, lods) -> dict[str, float]:
-        """Scale, in place, the RGB of the wheel texture's texels by the PaintScale
-        of the rim technique whose UV triangles cover them (fm.wheel_paint_scale):
-        Forza's rim shaders multiply the texel by it, DSF's Chassis material draws
-        the texel as is. Texels no triangle covers take the scale that covers the
-        most texels. Without it a light grey rim texture (the Lotus Carlton's 182,
-        the median rim 156) drew near white (research/wheels.md, "Rim
-        brightness"). Returns {technique: scale} of the wheel's techniques."""
+    @staticmethod
+    def _wheel_paint_groups(sections, lods, settings, size, scales, *, skip=()):
+        """UV triangles by scale, most frequent first so smaller groups draw on top."""
         from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
-        settings = fm.wheel_shader_settings(self.car_dir)
-        w, h, rgba = self.atlases.get(fm.WHEEL)
-        scales: dict[str, float] = {}
+        w, h = size
         tri_chunks: dict[float, list] = {}
         tri_counts: dict[float, int] = {}
         for section in sections:
             for sub in section.subsections:
-                if sub.lod not in lods:
+                if sub.lod not in lods or id(sub) in skip:
                     continue
                 m = fm.resolve(section, sub, fm.classify_wheel)
                 if m.family != fm.WHEEL or m.kind not in ("textured", "swatch"):
@@ -1969,26 +1963,55 @@ class Texturing:
                 uv[..., 1] *= h
                 tri_chunks.setdefault(k, []).append(uv)
                 tri_counts[k] = tri_counts.get(k, 0) + len(t_arr)
-        if all(k == 1.0 for k in tri_chunks):
-            return scales
-        px = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
-        u8 = np.arange(256, dtype=np.float64)
-        if len(tri_chunks) == 1:
-            k = next(iter(tri_chunks))
-            lut = np.clip(np.rint(u8 * k), 0, 255).astype(np.uint8)
-            px[:, :, :3] = lut[px[:, :, :3]]
-            return scales
+        return {k: tri_chunks[k] for k in sorted(tri_chunks, key=lambda k: -tri_counts[k])}
+
+    def _wheel_paint_scale(self, sections, lods, *, shared_rim=None) -> dict[str, float]:
+        """Scale, in place, the RGB of the wheel texture's texels by the PaintScale
+        of the rim technique whose UV triangles cover them (fm.wheel_paint_scale):
+        Forza's rim shaders multiply the texel by it, DSF's Chassis material draws
+        the texel as is. Texels no triangle covers take the scale that covers the
+        most texels. Without it a light grey rim texture (the Lotus Carlton's 182,
+        the median rim 156) drew near white (research/wheels.md, "Rim
+        brightness"). Returns {technique: scale} of the wheel's techniques."""
         from dsfforza import _accel
         from dsfforza.convert import _geom
 
-        label = np.full((h, w), -1, dtype=np.int16)
-        order = sorted(tri_chunks, key=lambda k: -tri_counts[k])  # the fewer triangles drawn last, on top
-        for n, k in enumerate(order):
-            if not tri_chunks[k]:
-                continue
-            ys, xs, _ = _geom.triangles_cells((h, w), np.concatenate(tri_chunks[k], axis=0))
-            label[ys, xs] = n
+        settings = fm.wheel_shader_settings(self.car_dir)
+        w, h, rgba = self.atlases.get(fm.WHEEL)
+        scales: dict[str, float] = {}
+        primary = self._wheel_paint_groups(shared_rim or sections, lods, settings, (w, h), scales)
+        extra = {}
+        if shared_rim:
+            # Keep the common rim's original paint priority and blur picture.
+            # Only the independent LR brake can introduce new swatches.
+            seen = {id(sub) for section in shared_rim for sub in section.subsections}
+            extra = self._wheel_paint_groups(sections, lods, settings, (w, h), scales, skip=seen)
+        order = list(primary | extra)
+        if all(k == 1.0 for k in order):
+            return scales
+        px = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
+        u8 = np.arange(256, dtype=np.float64)
         luts = np.clip(np.rint(np.array(order, dtype=np.float64)[:, None] * u8[None, :]), 0, 255).astype(np.uint8)
+        if len(order) == 1:
+            px[:, :, :3] = luts[0, px[:, :, :3]]
+            return scales
+
+        label = np.full((h, w), -1, dtype=np.int16)
+        for k, chunks in primary.items():
+            if chunks:
+                ys, xs, _ = _geom.triangles_cells((h, w), np.concatenate(chunks))
+                label[ys, xs] = order.index(k)
+        if extra:
+            # Freeze the front fallback before adding rear-only coverage so
+            # even unreferenced texels keep their original scale.
+            free = label < 0
+            covered = label[~free]
+            label[free] = int(np.bincount(covered).argmax()) if len(covered) else 0
+            for k, chunks in extra.items():
+                if chunks:
+                    ys, xs, _ = _geom.triangles_cells((h, w), np.concatenate(chunks))
+                    take = free[ys, xs]
+                    label[ys[take], xs[take]] = order.index(k)
         if not _accel.wheel_paint_scale_apply(px, label, luts):
             covered = label[label >= 0]
             base = int(np.bincount(covered).argmax()) if len(covered) else 0
@@ -4521,6 +4544,7 @@ def prepare(
     defer_dds: bool = False,
     retry_cache: dict | None = None,
     glass_materials: dict | None = None,
+    shared_rim=None,
 ) -> tuple[Binding, Binding | None]:
     """Plan and encode the car's atlas and install it in a host vehicle's full
     entry (and its clean exterior entry). Call before rebuilding the DRSPs,
@@ -4547,6 +4571,7 @@ def prepare(
             tuple(sorted(lods)),
             tuple(sorted(wheels[1])) if wheels is not None else (),
             tuple(id(s) for s in wheels[0]) if wheels is not None else (),
+            tuple(id(s) for s in shared_rim) if shared_rim is not None else (),
             use_blur,
             use_native_optics,
             size,
@@ -4570,7 +4595,7 @@ def prepare(
             native_decals=True,
             native_optics=use_native_optics,
         )
-        t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur)
+        t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur, shared_rim=shared_rim)
         if tex_key is not None:
             retry_cache[tex_key] = t
     if wheels is not None and fm.WHEEL not in t.families:

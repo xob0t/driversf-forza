@@ -8,6 +8,8 @@ from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
 from dsfforza.convert import fh4
+from dsfforza.convert.forza2dsf.conversion import _rear_wheel_for_lods
+from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
 from dsfforza.formats.fh4_db import AxleLayout
 
 
@@ -226,7 +228,6 @@ class StockWheels(unittest.TestCase):
 
     def test_shared_equal_or_unspecified_sizes_keep_one_wheel(self):
         self.left_rear.path = self.front.path
-        self.scene.part_brakes = Obj(models=[spindle("hubLR", 0, -1.5, "rear_rotor")])
         with zipfile.ZipFile(self.path, "w") as z:
             z.writestr("tireL_pair.modelbin", b"shared")
         for size in (None, list(self.spec.tyre), self.spec.tyre):
@@ -234,6 +235,100 @@ class StockWheels(unittest.TestCase):
                 self.spec.rear_tyre = size
                 parts = self.parts()
                 self.assertEqual([p[1].source for p in parts], ["front", b"shared"])
+
+    def decoded_wheels(self, *brakes, shared=True):
+        if shared:
+            self.left_rear.path = self.front.path
+        self.spec.rear_tyre = self.spec.tyre
+        self.scene.part_brakes = Obj(models=list(brakes))
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("tireL_pair.modelbin", b"shared")
+        tyres = fh4.tyre_sources(self.cars, self.spec)
+
+        def triangle(source):
+            result = model(source)
+            mesh = result.meshes[0]
+            mesh.name = "disc"
+            mesh.levels_of_detail = 10  # exterior LODs 1 and 2
+            mat = result.materials[0]
+            mat.params = Obj(parameters={}, shader_name="solid")
+            mat.wheel_paint = (1, 0, 0) if source == "red_rotor" else (0, 1, 0)
+            points = [(0, 0, 0), (0, 1, 0), (0, 0, 1)]
+            if isinstance(source, bytes):  # tyre spans the specified width about its centre
+                points[0] = (-self.spec.tyre[0] / 1000, 0, 0)
+            if source in ("same_cell_rotor", "next_cell_rotor"):
+                offset = 0.25 if source == "same_cell_rotor" else 1
+                points[0] = (offset / POSITION_SCALE, 0, 0)
+            face = {"cyclic_rotor": (1, 2, 0), "reversed_rotor": (1, 0, 2)}.get(source, (0, 1, 2))
+            normal = (0, 1, 0) if source == "normal_rotor" else (1, 0, 0)
+            faces = [face, face] if source == "double_rotor" else [face]
+            result.process_mesh = lambda _: (None, faces, points, [normal] * 3, 0, None)
+            return result
+
+        self.lib.model = triangle
+        sections = {}
+        fh4.read_parts(
+            self.lib,
+            self.scene,
+            tyres,
+            self.spec,
+            fh4.Sheets({}),
+            sections,
+            {},
+            {},
+            has_clips=False,
+            hidden=(),
+            inputs={},
+        )
+        return self.read_wheels(sections["wheel"], sections["rear_wheel"])
+
+    def test_distinct_rim_paths_compare_real_sections_after_renaming(self):
+        front = spindle("spindleLF", 0, 0, "front_rotor")
+        rear = spindle("spindleLR", 0, 0, "rear_rotor")
+        self.assertIsNone(self.decoded_wheels(front, rear, shared=False).scene.rear_wheel)
+        rear.path = "normal_rotor"
+        scene = self.decoded_wheels(front, rear, shared=False).scene
+        self.assertIsNotNone(scene.rear_wheel)
+        self.assertIsNone(scene.rear_wheel_lods)
+        self.assertIsNone(scene.tyres)
+
+    def test_shared_rim_compares_decoded_rotors_including_materials_and_coarse_lods(self):
+        front = spindle("hubLF", -0.8, 1.5, "front_rotor")
+        rear = spindle("spindleLR", 0.6, -1.5, "rear_rotor")
+        car = self.decoded_wheels(front, rear)
+        self.assertIsNone(car.scene.rear_wheel)
+        self.assertAlmostEqual(car.wheel[0].lod_vertices[-1].position[0], 0.1 - 0.235 / 2)
+        rear.path = "cyclic_rotor"
+        self.assertIsNone(self.decoded_wheels(front, rear).scene.rear_wheel)
+        for path in ("reversed_rotor", "normal_rotor", "double_rotor"):
+            rear.path = path
+            self.assertEqual(self.decoded_wheels(front, rear).scene.rear_wheel_lods, {1, 2})
+        rear.path = "red_rotor"
+        car = self.decoded_wheels(front, rear)
+        self.assertIsNone(car.scene.tyres)
+        self.assertNotEqual(car.scene.rear_wheel[0].lod_vertices[-1].uv0, car.wheel[0].lod_vertices[-1].uv0)
+        rear.path = "rear_rotor"
+        rear.levels_of_detail = 2
+        car = self.decoded_wheels(front, rear)
+        self.assertEqual([s.lod for s in car.wheel[0].subsections], [1, 2, 1, 2, 1, 2])
+        self.assertEqual(car.scene.rear_wheel[0].subsections, car.wheel[0].subsections[:-1])
+        self.assertEqual(car.scene.rear_wheel_lods, {2})
+        self.assertIsNone(_rear_wheel_for_lods(car.scene, (1, 3, 4, 5)))
+        self.assertIs(_rear_wheel_for_lods(car.scene, (2, 3, 4, 5)), car.scene.rear_wheel)
+
+    def test_rotor_positions_compare_at_dsf_vertex_precision(self):
+        self.spec.tyre = (200, 50, 16)  # half-width equals the fixture's spindle X
+        front = spindle("spindleLF", 0, 0, "front_rotor")
+        rear = spindle("spindleLR", 0, 0, "same_cell_rotor")
+        self.assertIsNone(self.decoded_wheels(front, rear).scene.rear_wheel)
+        rear.path = "next_cell_rotor"
+        self.assertEqual(self.decoded_wheels(front, rear).scene.rear_wheel_lods, {1, 2})
+
+    def test_missing_rotor_stays_absent_on_its_own_axle(self):
+        for bone, counts in (("hubLF", (6, 4)), ("hubLR", (4, 6))):
+            car = self.decoded_wheels(spindle(bone, 0, 0, "rotor"))
+            self.assertEqual((len(car.wheel[0].subsections), len(car.scene.rear_wheel[0].subsections)), counts)
+            self.assertIsNone(car.scene.tyres)
 
     def test_incomplete_pair_fails(self):
         with zipfile.ZipFile(self.path, "w") as z:
