@@ -772,6 +772,24 @@ def load_scene(
         return _load_scene(archive, stream, spool_id, entries, interior, entry, mask, physical)
 
 
+def _wheel_part_hubs(h, part_ids: list[bytes], *, kind: int) -> dict[int, list[int]]:
+    """Map each named MODL wheel part to its hubs. Unnamed parts keep the all-hubs fallback."""
+    # UPVH type 2 names the full part at +0x00. The link at +0x3E is an
+    # (interior, exterior) pair (research/wheels.md, "Rear wheel parts").
+    links = h.lod_links() if kind == 2 else []
+    part_hubs: dict[int, list[int]] = {}
+    for r in h.records:
+        if r.type != 2 or not 0 <= r.wheel < h.counts["wheels"]:
+            continue
+        if kind == 0:
+            uid = r.uid
+        else:
+            uid = links[r.lod_link][1] if 0 <= r.lod_link < len(links) else None
+        if uid in part_ids:
+            part_hubs.setdefault(part_ids.index(uid), []).append(r.wheel)
+    return part_hubs
+
+
 def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
     """Rest wheel hubs and per-exterior-part hub indices for load_silhouette."""
     from dsfforza.formats import upvh as uv
@@ -785,14 +803,8 @@ def _silhouette_hubs(stream, full, ext) -> tuple[list, dict[int, list[int]]]:
         for i in range(h.counts["wheels"])
     ]
     hubs = _rest_hubs(stream, full, hubs)
-    links = h.lod_links()
     part_ids = uv.modl_part_uids(payload(stream, child(child(ext, "NONR"), "MODL")))
-    part_hubs: dict[int, list[int]] = {}
-    for r in h.records:
-        link = links[r.lod_link][1] if 0 <= r.lod_link < len(links) else None
-        if r.type == 2 and 0 <= r.wheel < len(hubs) and link in part_ids:
-            part_hubs.setdefault(part_ids.index(link), []).append(r.wheel)
-    return hubs, part_hubs
+    return hubs, _wheel_part_hubs(h, part_ids, kind=2)
 
 
 def _parse_vehc_nonr(stream, orig):
@@ -1311,17 +1323,9 @@ def _build_scene(
             (np.array(struct.unpack_from("<3f", h.data, o), np.float32), struct.unpack_from("<4f", h.data, o + 16))
         )
     hubs = _rest_hubs(stream, kinds[0], hubs)
-    # Which hubs each wheel part goes on: the wheel records' LOD links (hosts with front
-    # and rear wheel parts, forza2dsf.split_rear_wheel); a part no record names, all.
-    # A link is (full entry part, exterior part).
-    links = h.lod_links()
     wheel_kind = 0 if entry == "full" else 2
     part_ids = uv.modl_part_uids(payload(stream, child(child(kinds[wheel_kind], "NONR"), "MODL")))
-    part_hubs: dict[int, list[int]] = {}
-    for r in h.records:
-        link = links[r.lod_link][1 if wheel_kind == 2 else 0] if 0 <= r.lod_link < len(links) else None
-        if r.type == 2 and 0 <= r.wheel < len(hubs) and link in part_ids:
-            part_hubs.setdefault(part_ids.index(link), []).append(r.wheel)
+    part_hubs = _wheel_part_hubs(h, part_ids, kind=wheel_kind)
     paint_lin = np.array(car_paint.c2, np.float32)
     lamp_of = light_table(stream, kinds[0]) if physical else {}
 

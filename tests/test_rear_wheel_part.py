@@ -11,6 +11,7 @@ import struct
 from dsfforza.convert import forza2dsf
 from dsfforza.formats import chnk, upvh
 from dsfforza.formats.vehicle_mesh import child
+from dsfforza.game import car_render
 
 HUBS = [(-0.76, 0.0, 1.37), (0.76, 0.0, 1.37), (-0.76, 0.0, -1.37), (0.76, 0.0, -1.37)]
 BODY, WHEEL, EXT_BODY, EXT_WHEEL = (bytes([n, 0x12, 0, 0, 0, 0, 0x28, 0x2D]) for n in (0x10, 0x20, 0x30, 0x40))
@@ -45,13 +46,13 @@ def _sub(n: int) -> bytes:
     return bytes([n, 0x12, 1, 2, 3, 4, 0x28, 0x2D])
 
 
-def _hierarchy(wheel_uids: list[bytes], ext_uids: list[bytes]) -> bytes:
-    """A UPVH with four wheel records, each with its own LOD link, and the wheel table."""
+def _hierarchy(wheel_uids: list[bytes], ext_uids: list[bytes], hubs) -> bytes:
+    """A UPVH with one record and LOD link per hub, and the wheel table."""
     head = bytearray(upvh.HEADER_SIZE)
     head[:4] = b"AWHF"
-    struct.pack_into("<6I", head, 4, 0, 0, 26, 4, 1, 0)
-    struct.pack_into("<H", head, 0x36, 4)  # LOD links
-    struct.pack_into("<H", head, 0x52, 4)  # wheels
+    struct.pack_into("<6I", head, 4, 0, 0, 26, len(wheel_uids), 1, 0)
+    struct.pack_into("<H", head, 0x36, len(ext_uids))  # LOD links
+    struct.pack_into("<H", head, 0x52, len(hubs))  # wheels
     records = bytearray()
     for n, uid in enumerate(wheel_uids):
         r = bytearray(upvh.RECORD_SIZE)
@@ -65,8 +66,32 @@ def _hierarchy(wheel_uids: list[bytes], ext_uids: list[bytes]) -> bytes:
         struct.pack_into("<h", r, 0x42, n)
         records += r
     links = b"".join(upvh.NONE_UID + upvh.swap_uid(u) for u in ext_uids)
-    wheels = b"".join(struct.pack("<4f4f", *h, 1.0, 0, 0, 0, 1) for h in HUBS)
+    wheels = b"".join(struct.pack("<4f4f", *h, 1.0, 0, 0, 0, 1) for h in hubs)
     return bytes(head + records) + links + wheels
+
+
+def test_render_wheel_parts_follow_full_records_and_exterior_links():
+    full = [BODY, WHEEL, _sub(5)]
+    ext = [EXT_BODY, EXT_WHEEL, _sub(6)]
+    hubs = [*HUBS, (-0.76, 0.0, -2.5), (0.76, 0.0, -2.5)]
+    # Vanilla 250, 126, 284 and 286. On 286 the last pair reuses the first part.
+    for parts, expected in [
+        ([1, 1, 1, 1], {1: [0, 1, 2, 3]}),
+        ([1, 1, 2, 2], {1: [0, 1], 2: [2, 3]}),
+        ([1, 1, 2, 2, 2, 2], {1: [0, 1], 2: [2, 3, 4, 5]}),
+        ([1, 1, 2, 2, 1, 1], {1: [0, 1, 4, 5], 2: [2, 3]}),
+    ]:
+        h = upvh.parse(_hierarchy([full[p] for p in parts], [ext[p] for p in parts], hubs[: len(parts)]))
+        assert car_render._wheel_part_hubs(h, full, kind=0) == expected
+        assert car_render._wheel_part_hubs(h, ext, kind=2) == expected
+
+
+def test_render_full_wheels_need_a_hub_but_no_lod_link():
+    h = upvh.parse(_hierarchy([WHEEL] * 4, [EXT_WHEEL] * 4, HUBS))
+    h.records[0].lod_link = -1
+    h.records[1].wheel = -1  # vanilla 123 and 131 also have type-2 records without hubs
+    assert car_render._wheel_part_hubs(h, [WHEEL], kind=0) == {0: [0, 2, 3]}
+    assert car_render._wheel_part_hubs(h, [EXT_WHEEL], kind=2) == {0: [2, 3]}
 
 
 def _leaf(tag: str, data: bytes) -> chnk.Entry:
@@ -90,7 +115,7 @@ def _host(rear_wheel: bytes = WHEEL, rear_ext: bytes = EXT_WHEEL):
         full_parts.append((rear_wheel, [(4, [_sub(12)])]))
     if rear_ext != EXT_WHEEL:
         ext_parts.append((rear_ext, [(2, [_sub(13)])]))
-    data = _hierarchy([WHEEL, WHEEL, rear_wheel, rear_wheel], [EXT_WHEEL, EXT_WHEEL, rear_ext, rear_ext])
+    data = _hierarchy([WHEEL, WHEEL, rear_wheel, rear_wheel], [EXT_WHEEL, EXT_WHEEL, rear_ext, rear_ext], HUBS)
     full = _vehc(_leaf("UPVH", data), _leaf("MODL", _modl(full_parts)))
     exterior = _vehc(_leaf("MODL", _modl(ext_parts)))
     return full, exterior
