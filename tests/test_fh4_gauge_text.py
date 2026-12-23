@@ -51,6 +51,28 @@ class GaugeTextTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gauge.position(font, text, left=0, width=20, size=8, alignment="Center", baseline=10)
 
+    def test_dg2_local_pen_and_fractional_baseline(self):
+        # Local pen 2.625 rounds to 3. After scaling about 3.625 and
+        # adding 1.625, the triangle starts at capture x=2, baseline y=3.625.
+        tri = np.array([[0.5, 0, 0, 0.25], [1.5, 0, 0, 0.25], [0.5, 1, 0, -0.75]])
+        font = gauge.Font("DG2_LCD", 0.75, {"1": gauge.Glyph(0.25, tri[None])}, set())
+        layout = {"left": 1.625, "top": 1.25, "width": 7.25, "size": 8, "scale_x": 2}
+        # The v=0 line is y=2.625. Row 2 centres are 0.125 above it.
+        a = gauge.dg2_coverage(font, "1", (1, 1, 4, 5), **layout)
+        np.testing.assert_array_equal(a, [[0, 0, 0], [0, 0.375, 0.375], [0, 1, 1], [0, 0, 0]])
+        # Horizontal gradient, zero at x=2.75. Two overlapping draws
+        # with opacity 1/2 apply 1/8 coverage twice at x=2.5.
+        tri[:, 3] = [-0.09375, 0.90625, -0.09375]
+        font = gauge.Font("DG2_LCD", 0.75, {"1": gauge.Glyph(0.25, np.stack([tri, tri]))}, set())
+        b = gauge.dg2_coverage(font, "1", (2, 3, 4, 4), opacity=0.5, **layout)
+        np.testing.assert_array_equal(b, [[1 - (7 / 8) ** 2, 0.75]])
+
+    def test_dg2_rejects_curved_glyph(self):
+        fixture = gauge.read_font(*_fixture())
+        font = gauge.Font("DG2_LCD", fixture.ascent, fixture.glyphs, set())
+        with self.assertRaisesRegex(ValueError, "linear"):
+            gauge.dg2_coverage(font, "1", (0, 0, 8, 8), left=0, top=0, width=8, size=8)
+
     def test_bad_directory_or_geometry(self):
         for buf, pos, fmt, value in [
             (0, 132, "H", 2),

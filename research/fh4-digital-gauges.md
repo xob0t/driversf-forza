@@ -281,6 +281,66 @@ island at 640 by 360. This checks geometry only. Font selection,
 edge coverage, compositing and the live inputs are still separate work.
 Local measurements are in `out/digi/verify-text.log` and `details.log`.
 
+### DG2 gear edges at 640 × 360 (#935, confirmed-static capture checks)
+
+The Ferrari captures distinguish a fractional baseline from a rounded
+horizontal pen. For a single centred DG2 glyph, round
+`(Width - FontSize * advance) / 2` to the nearest **local Canvas unit**
+before ScaleX about the block centre. Keep the fractional Canvas offsets
+and `Top + FontSize * ascent`. The 575 pen is 15.4 → 15, the 599 GTO
+23.2 → 23 and the 355 30.6 → 31. The 355's Left is 560.793. Rounding
+the absolute origin instead misses 48 high bits there. The captures
+do not settle half ties or the CPU implementation of posOffset.
+
+All DG2 gear vertices have u = 0 and positive sign. The PS above
+therefore uses an affine distance field v. The float4 immediately
+after the candidate origin at file `0x5c8f530` is (1, 0.5, 1, 1).
+Testing it as AAtweak gives `saturate(0.5 + v / length(gradient(v)))`,
+with derivatives in **capture pixels**. Apply opacity to each triangle
+and combine coverage by source-over. The controls below check the
+result independently of the untraced constant upload. The offline
+probe samples pixel centres with inclusive edges. It does not emulate
+GPU subpixel rounding or shared-edge tie rules.
+
+Read DG2_LCD-BOLD from the font ZIP as above. Compare rounded red
+against the top-level encoding 19 DigitalGaugeCapture in each half-open
+crop. For example, on the 575 the matching BGmerged source rectangle
+is solid opaque black at [18,42) × [3,55).
+
+```python
+f = gt.read_font(z.read("DG2_LCD-BOLD.vfont"), z.read("DG2_LCD-BOLD.vfont0"))
+a = gt.dg2_coverage(f, "1", (329, 90, 341, 116), left=640, top=185, width=56, size=48)
+red = np.rint(247 * a)
+```
+
+| Car | Left, Top, Width, size | Capture crop | Red within one byte |
+| --- | --- | --- | --- |
+| FER_575_02 | 640,185,56,48 | 329,90–341,116 | 312/312 |
+| FER_599GTO_11 | 893,333,80,64 | 460,164–475,185 | 315/315 |
+| FER_355Berlinetta_94 | 560.793,285.06,120,112 | 288,140–333,191 | 2,295/2,295 |
+
+The 599 uses red 255 on black. Stop above Gear_Graphics at page
+y=371. For the 575 and 599, all 48 partially covered samples in
+each crop agree within one byte. Leaving the pen fractional misses
+every predicted partial sample on both. Averaging a 2×2 native
+raster after rounding the pen leaves maximum errors of 72 and 30.
+The 355 has a second DG2 block at the same position with literal
+8 and Opacity 0.3. Use `b = dg2_coverage(..., "8", ..., opacity=0.3)`
+and red `238 * (a + (1 - a) * b)`. Applying 0.3 to the finished 8
+instead misses seven samples by 2–4 bytes, all at triangle overlaps.
+
+For FIA_124Spider_17 and MAZ_MX5_16 use (789,392,100,64), ScaleX
+1.2, pen 33 and baseline 446.464. Clip to the small UV0 island
+at (640u,360(1−v)). All 1,587 Fiat samples agree by class for 1.
+The 1,451 uncovered samples have red 42–43, the 71 solid samples
+235–236 and the 65 partial samples lie between. Keeping the fractional
+pen misclassifies 19 samples and rounding the scaled page origin
+misclassifies 20. The declared
+28 → 255 red blend still misses by up to 20 bytes. The Mazda's
+2,191 samples are all 28. Its driverViewProjection_digital also
+shows blank gear, odometer and trip fields. Neither capture establishes
+live behaviour. This probe supplies no readings to the converter.
+
 ## Native image layers (#935, confirmed-static)
 
 The first artwork on the MX-5 is usable as a **background**. Treating

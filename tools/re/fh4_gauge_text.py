@@ -1,7 +1,7 @@
 """Offline geometry for one unkerned FH4 instrument readout.
 
-See research/fh4-digital-gauges.md. Supply the resolved Canvas coordinates
-and a baseline to test. No XAML execution, font substitution or antialiasing.
+See research/fh4-digital-gauges.md. Supply the resolved Canvas coordinates.
+No XAML execution or font substitution.
 """
 
 import math
@@ -97,3 +97,56 @@ def position(font: Font, text: str, *, left, width, size, alignment, baseline, s
         result.append(np.stack((canvas_x, baseline - size * y, u, v, np.sign(x)), axis=-1))
         pen += size * glyph.advance
     return np.concatenate(result)
+
+
+def dg2_coverage(font: Font, char: str, crop, *, left, top, width, size, scale_x=1.0, opacity=1.0):
+    """Predict a centred DG2 glyph in a 640 x 360 capture crop (left, top, right, bottom).
+
+    Layout is in 1280 x 720 Canvas units. Return coverage before colour,
+    any other layers or mesh clipping. See the DG2 edge checks in the note.
+    """
+    if font.family != "DG2_LCD" or len(char) != 1 or char not in font.glyphs or not 0 <= opacity <= 1:
+        raise ValueError("Expected one DG2 character and a valid opacity")
+    x0, y0, x1, y1 = crop
+    if not (0 <= x0 < x1 <= 640 and 0 <= y0 < y1 <= 360):
+        raise ValueError("Invalid half-size crop")
+    # Ferrari 355 distinguishes rounding the local pen from rounding
+    # the page position. The Fiat checks that ScaleX applies afterwards.
+    pen = (width - size * font.glyphs[char].advance) / 2
+    tris = position(
+        font,
+        char,
+        left=left,
+        width=width,
+        size=size,
+        alignment="Center",
+        baseline=top + size * font.ascent,
+        scale_x=scale_x,
+    )
+    tris[:, :, 0] += scale_x * (round(pen) - pen)
+    if np.any(tris[:, :, 2] != 0) or np.any(tris[:, :, 4] != 1):
+        raise ValueError("Only linear positive DG2 triangles verified")
+    result = np.zeros((y1 - y0, x1 - x0))
+    for tri in tris:
+        xy = tri[:, :2] / 2 - (x0, y0)
+        x, y = np.maximum(0, np.floor(xy.min(0))).astype(int)
+        right, bottom = np.minimum(result.shape[::-1], np.ceil(xy.max(0))).astype(int)
+        if x >= right or y >= bottom:
+            continue
+        basis = xy[:2] - xy[2]
+        if np.linalg.det(basis) == 0:
+            continue
+        yy, xx = np.mgrid[y:bottom, x:right]
+        inverse = np.linalg.inv(basis)
+        weights = (np.stack((xx, yy), axis=-1) + 0.5 - xy[2]) @ inverse
+        inside = (weights >= 0).all(axis=-1) & (weights.sum(axis=-1) <= 1)
+        # PS at 0x56c9970. For u=0, sign=+1 the distance field is
+        # affine v. Test AAtweak=(1, .5, 1, 1) from file 0x5c8f530.
+        v = tri[:, 3]
+        delta = v[:2] - v[2]
+        length = np.linalg.norm(inverse @ delta)
+        distance = weights @ delta + v[2]
+        alpha = np.clip(0.5 + distance / length, 0, 1) if length else (distance > 0)
+        dst = result[y:bottom, x:right]
+        dst += inside * opacity * alpha * (1 - dst)
+    return result
