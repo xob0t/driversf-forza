@@ -1,4 +1,4 @@
-"""Stock FH4 wheel cutouts and two-colour caps. See research/fh4-paint.md."""
+"""Stock FH4 wheel artwork and two-colour caps. See research/fh4-paint.md."""
 
 import io
 import math
@@ -37,11 +37,18 @@ PAINT_OPACITY = 3780761211  # [16].x
 BC4, BC7_SRGB = 80, 99  # DDS_HEADER_DXT10.dxgiFormat
 BLOCK_START = dds.DDS_HEADER_SIZE + 20  # DDS_HEADER_DXT10
 
-# Stock manufacturer art only. The same slot also binds screws, local
+# Restrict each slot to its supported library. It can also bind screws, local
 # symbol sheets and even the library's CH_1 placeholder.
 MANUFACTURER = tuple(
     f"game:/media/cars/_library/textures/{kind}/swatches/" for kind in ("mfr", "mfr_model", "mfr_trimlevel")
 )
+AMW_BADGES = "game:/media/cars/_library/textures/amw_badges/swatches/"
+DIFFUSE_FOLDERS = {
+    "wheel_badge": MANUFACTURER,
+    "detail": MANUFACTURER,
+    "wheel_badge3": AMW_BADGES,
+    "detail2": AMW_BADGES,
+}
 
 
 def bind(ns):
@@ -144,10 +151,11 @@ def badge(ns, material):
 @dataclass(frozen=True)
 class Diffuse:
     texture: bytes
+    cutout: bool = True
 
 
 def diffuse(ns, material):
-    """Stock manufacturer artwork with both colour and coverage from t17 on UV0."""
+    """Standard wheel paint with t17 RGB on UV0 and explicit opacity selection."""
     if material.params.shader_name != "carpaint_standard":
         return None
     keys = ns["ShaderParameterName"]
@@ -157,14 +165,21 @@ def diffuse(ns, material):
         for k in (keys.UniqueBaseColorSwitchBool, keys.ColorGroupSwitchBool)
     ):
         return None
-    if any(
-        getattr(fields.get(k), "value", None) is not True for k in (keys.CH1DiffuseTextureSwitchBool, PAINT_OPACITY)
-    ):
+    if getattr(fields.get(keys.CH1DiffuseTextureSwitchBool), "value", None) is not True:
         return None
-    if getattr(fields.get(PAINT_SCALE), "value", None) != 1.0:
+    scale = fields.get(PAINT_SCALE)
+    if getattr(scale, "type", None) != 2 or getattr(scale, "value", None) != 1.0:
         return None
-    data = _texture(ns, getattr(fields.get(PAINT_DIFFUSE), "path", None), MANUFACTURER, BC7_SRGB)
-    return Diffuse(data) if data is not None else None
+    folders = DIFFUSE_FOLDERS.get(material.name.lower().partition("|")[0])
+    if not folders:
+        return None
+    # PS lines 917-924 force coverage to one with [16].x off. Both axles
+    # of the Fiesta use detail2 but only the rear enables the alpha ramp.
+    cutout = getattr(fields.get(PAINT_OPACITY), "value", None)
+    if cutout is not True and not (folders == AMW_BADGES and cutout is False):
+        return None
+    data = _texture(ns, getattr(fields.get(PAINT_DIFFUSE), "path", None), folders, BC7_SRGB)
+    return Diffuse(data, cutout) if data is not None else None
 
 
 @dataclass
@@ -233,7 +248,9 @@ def plan(artwork, sections, lods):
     # Install the existing cutouts first so their UIDs stay stable.
     spec = decals.spec("wheel_emblem", {})
     for i, binding in enumerate(sorted(groups, key=lambda b: (isinstance(b, Diffuse), isinstance(b, Badge)))):
-        name = f"wheel_badge.{i}" if isinstance(binding, Badge) else f"wheel_emblem.{i}"
+        opaque = isinstance(binding, Badge) or (isinstance(binding, Diffuse) and not binding.cutout)
+        name = f"wheel_badge.{i}" if opaque else f"wheel_emblem.{i}"
+        finish = replace(spec, clip=-1.0) if opaque else spec
         routes = []
         for sid, (uv, lod) in groups[binding].items():
             route = decals.Route(name, uv, np.ones(len(uv), bool), lod=lod)
@@ -241,14 +258,13 @@ def plan(artwork, sections, lods):
             routes.append(route)
         if isinstance(binding, Badge):
             artwork.textures[name] = _pack(binding.rgb, _crop(binding.mask, routes))
-            # Alpha carries the colour weight. Use the opaque depth passes.
-            artwork.materials[name] = (name, replace(spec, clip=-1.0, tint=(*binding.tint, 0.0)))
+            # Alpha carries the colour weight.
+            finish = replace(finish, tint=(*binding.tint, 0.0))
+        elif isinstance(binding, Diffuse):
+            # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
+            # half-alpha clip at exactly .5. Preserve a before filtering.
+            pixels = np.asarray(Image.open(io.BytesIO(binding.texture)).convert("RGBA"))
+            artwork.textures[name] = bytes(_srgb(pixels))
         else:
-            if isinstance(binding, Diffuse):
-                # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
-                # half-alpha clip at exactly .5. Preserve a before filtering.
-                pixels = np.asarray(Image.open(io.BytesIO(binding.texture)).convert("RGBA"))
-                artwork.textures[name] = bytes(_srgb(pixels))
-            else:
-                artwork.textures[name] = _pack(*binding)
-            artwork.materials[name] = (name, spec)
+            artwork.textures[name] = _pack(*binding)
+        artwork.materials[name] = (name, finish)

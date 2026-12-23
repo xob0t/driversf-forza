@@ -278,8 +278,8 @@ Disassemble `carpaint_standardCarLightScenario.pc.{vso,pso}` from
 
 Restrict the path to `wheel_badge` and `detail` with manufacturer
 swatches and DXGI 99 (BC7 sRGB, from TXCH encoding and colour profile).
-Transcode to sRGB BC3 at source size. Leave linear BC7, parts brands,
-aftermarket badges, symbol sheets, liveries and opaque branches alone.
+Transcode to sRGB BC3 at source size. The manufacturer path requires
+the opacity ramp. Aftermarket badges have a separate check below.
 The existing blur swatch is unchanged. Reject nonfinite sharp UVs.
 For the separate two-colour path, reject a nonzero A when the constant
 B channel rounds to zero in the encoder's RGB565 representation.
@@ -296,3 +296,36 @@ Ford texels at mip zero. Each car adds one DDS of 43,648 to 348,288
 bytes. In 12 paired builds all eight controls match, including the
 1997 RX-7 cutout and 190E star. See `paired.log`, `rear.log`,
 `audit.log` and `budget.log`.
+
+## Aftermarket wheel artwork on standard paint (#919, confirmed-static)
+
+The same shader selects t17 RGB independently of coverage. On
+`FOR_FiestaSTRX43_15` both stock axles use `detail2` and [14].w.
+The front binds `52_emblem_001_diff` with [16].x off. PS lines
+917–924 move 1 into r1.w in this branch. Only 33,380 of 262,144
+source texels pass a half-alpha test. Clipping the face would retain
+just 9,878 of 69,328 pixels in a 320-square orthographic projection
+of the first level using nearest samples. Use the opaque wheel badge
+passes with unit RGB tint, so alpha affects neither colour nor depth.
+The rear binds `52_badge_002_diff` with [16].x on. All 65,536 texels
+pass the clip (alpha 253–255). Include the switch in binding equality.
+
+Of the 14 active cars left after the manufacturer check, four have
+BC7 sRGB in `_library/textures/amw_badges/swatches` on `detail2` or
+`wheel_badge3`. All seven bindings have a zero scene mask, no override,
+ordinary base, group off and type 2 float 1 at [9].x (1948413061).
+Require these inputs and an explicit opacity switch. The other ten
+cars use linear BC7 (F9, two Nismos, three Porsches), parts brands
+(Nova), local symbols (Woody) or liveries (Agera and Pro2). Leave
+those on their existing swatches.
+
+In `out/wheel-amw`, see `summary.json`, `opacity.log`, `confirmed.jpg`,
+`corners.log`, `paired.log` and `other.log`. The Fiesta front has
+683/216/86 triangles at levels 1–3. Its rear and the Focus RS RX rear
+have two each at all three levels. The Focus front stays plain.
+The Viper FD and Maloo FD use `cos_badge_002_diff` on both axles,
+two triangles each at levels 1 and 2 only. The packed full entry has
+no Cosmis triangles. BC3 changes 14 of 131,072 mip-zero half-alpha
+decisions on that swatch and none on the Ford badges. Packed UVs on
+both sides match source UV0 rounded to binary16. All seven paired
+controls and the speed-blur draws on all eleven cars match the baseline.
