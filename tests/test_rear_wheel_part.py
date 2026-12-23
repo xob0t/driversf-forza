@@ -6,12 +6,14 @@ research/wheels.md "Rear wheel parts"); no game files needed.
 
 from __future__ import annotations
 
+import copy
 import struct
 from unittest.mock import patch
 
 import numpy as np
 
 from dsfforza.convert import forza2dsf
+from dsfforza.convert.forza2dsf import entry as wheel_entry
 from dsfforza.formats import chnk, upvh
 from dsfforza.formats import vehicle_mesh as vm
 from dsfforza.formats.vehicle_mesh import child
@@ -223,3 +225,127 @@ def test_split_leaves_split_hosts_alone():
     upvh_before, modl_before = _payload(full, "UPVH"), _payload(full, "MODL")
     assert forza2dsf.split_rear_wheel(None, full, exterior, b"\x01\x02\x03\x04") is None
     assert _payload(full, "UPVH") == upvh_before and _payload(full, "MODL") == modl_before
+
+
+def _axle_host():
+    full, exterior = _host()
+    assert forza2dsf.split_rear_wheel(None, full, exterior, b"abc\x66")
+    interior = _vehc(_leaf("MODL", _modl([(_sub(20), [(1, [_sub(21)])])])))
+    for vehc in (full, exterior, interior):
+        drsp = chnk.Entry("DRSP", 0, 0, 1, 2, None, children=[])
+        vehc.children.append(chnk.Entry("MDXN", 0, 0, 1, 2, None, children=[drsp]))
+    return full, exterior, interior
+
+
+def _reject(entries, corners=("RF", "RR")):
+    before = copy.deepcopy(entries)
+    assert wheel_entry.split_wheel_hubs(None, *entries, b"abc\0", corners=corners) == {}
+    assert entries == before
+
+
+def test_split_follows_physical_hubs_and_preserves_inactive_rows_links_and_trails():
+    entries = _axle_host()
+    full, exterior, _ = entries
+    ue = child(child(full, "NONR"), "UPVH")
+    data = bytearray(ue.payload)
+    # Neither hub indices nor links can be inferred from the record order.
+    for i, wheel in enumerate((1, 0, 3, 2)):
+        at = upvh.HEADER_SIZE + i * upvh.RECORD_SIZE
+        struct.pack_into("<h", data, at + 0x42, wheel)
+        struct.pack_into("<h", data, at + 0x3E, (0, 1, 3, 2)[i])
+    links = upvh.parse(data).offsets["lod_links"]
+    data[links + 16 : links + 24] = upvh.swap_uid(_sub(20))  # interior half like spool 293
+    trail = struct.pack("<4f", 1, 2, 3, 1) + upvh.swap_uid(EXT_WHEEL) + bytes(8)
+    data[links + 64 : links + 64] = trail
+    struct.pack_into("<H", data, 0x50, 1)
+    inactive = bytearray(data[upvh.HEADER_SIZE : upvh.HEADER_SIZE + upvh.RECORD_SIZE])
+    struct.pack_into("<hhh", inactive, 0x3E, -1, -1, -1)
+    data[links:links] = inactive
+    struct.pack_into("<I", data, 0x10, 5)
+    ue.payload = bytes(data)
+    split = wheel_entry.split_wheel_hubs(None, *entries, b"abc\0", corners=("RF", "RR"))
+    assert split == {"RF": (3, 3), "RR": (4, 4)}
+    h = upvh.parse(ue.payload)
+    new = set()
+    for kind, vehc in ((0, full), (2, exterior)):
+        modl = _payload(vehc, "MODL")
+        ids = upvh.modl_part_uids(modl)
+        assert car_render._wheel_part_hubs(h, ids, kind=kind) == {1: [1], 2: [3], 3: [0], 4: [2]}
+        for part, record in ((3, 1), (4, 3)):
+            assert forza2dsf.modl_part_lods(modl, part) == forza2dsf.modl_part_lods(modl, part - 2)
+            r = h.records[record]
+            at = (
+                upvh.HEADER_SIZE + record * upvh.RECORD_SIZE
+                if kind == 0
+                else h.offsets["lod_links"] + 16 * r.lod_link + 8
+            )
+            data[at : at + 8] = upvh.swap_uid(ids[part])
+            new.add(ids[part])
+    assert ue.payload == bytes(data)
+    assert len(new) == 4 and all(uid[1] == 0x12 and uid[7] == 0x2D for uid in new)
+    _reject(entries)  # already split
+
+
+def test_split_one_corner_only():
+    entries = _axle_host()
+    assert wheel_entry.split_wheel_hubs(None, *entries, b"xyz\0", corners=("LR",)) == {"LR": (3, 3)}
+    h = upvh.parse(_payload(entries[0], "UPVH"))
+    for kind, vehc in ((0, entries[0]), (2, entries[1])):
+        ids = upvh.modl_part_uids(_payload(vehc, "MODL"))
+        assert car_render._wheel_part_hubs(h, ids, kind=kind) == {1: [0, 1], 2: [2], 3: [3]}
+
+
+def test_split_rejects_ambiguous_hubs_and_links():
+    _reject((*_host(), _axle_host()[2]))  # one part shared across both axles
+    for corners in ((), ("RF", "RF"), ("LF", "RF"), ("RF", "unknown")):
+        _reject(_axle_host(), corners)
+    for offset, value in ((0x42, -1), (0x42, 4), (0x42, 1), (0x3E, -1), (0x3E, 4), (0x3E, 1)):
+        entries = _axle_host()
+        ue = child(child(entries[0], "NONR"), "UPVH")
+        data = bytearray(ue.payload)
+        struct.pack_into("<h", data, upvh.HEADER_SIZE + offset, value)
+        ue.payload = bytes(data)
+        _reject(entries)
+    for hubs in ([*HUBS, (-0.76, 0, -2.5), (0.76, 0, -2.5)], [HUBS[1], *HUBS[1:]], [(0, 0, 1), *HUBS[1:]]):
+        entries = _axle_host()
+        ue = child(child(entries[0], "NONR"), "UPVH")
+        h = upvh.parse(ue.payload)
+        parts = [0, 1, 2, 3, 2, 3][: len(hubs)]
+        ue.payload = _hierarchy([h.records[p].uid for p in parts], [h.lod_links()[p][1] for p in parts], hubs)
+        _reject(entries)
+
+
+def test_split_rejects_a_link_also_used_by_a_non_wheel():
+    entries = _axle_host()
+    ue = child(child(entries[0], "NONR"), "UPVH")
+    data = bytearray(ue.payload)
+    at = upvh.parse(data).offsets["lod_links"]
+    extra = bytearray(upvh.RECORD_SIZE)
+    extra[:8] = upvh.swap_uid(BODY)
+    struct.pack_into("<H", extra, 0x08, 1)
+    struct.pack_into("<hhh", extra, 0x3E, 2, -1, -1)
+    data[at:at] = extra
+    struct.pack_into("<I", data, 0x10, 5)
+    ue.payload = bytes(data)
+    _reject(entries)
+
+
+def test_split_rejects_missing_ambiguous_or_empty_templates_in_either_entry():
+    for index in (0, 1):
+        entries = _axle_host()
+        me = child(child(entries[index], "NONR"), "MODL")
+        original = me.payload
+        rear = upvh.modl_part_uids(original)[2]
+        duplicate, _ = forza2dsf.add_modl_part(original, 2, rear)
+        for bad in (original.replace(rear, _sub(77)), duplicate, forza2dsf.rebuild_modl(original, {})):
+            me.payload = bad
+            _reject(entries)
+
+
+def test_split_rejects_late_uid_collision_without_editing_the_first_corner():
+    entries = _axle_host()
+    # Last exterior copy collides with an interior resource after the first corner was staged.
+    uid = forza2dsf.Builder(b"abc\x66", counter=5).new_uid()
+    drsp = child(child(entries[2], "MDXN"), "DRSP")
+    drsp.children.append(chnk.Entry("TEXC", 0, 0, 1, 2, None, children=[_leaf("UIDC", uid)]))
+    _reject(entries)
