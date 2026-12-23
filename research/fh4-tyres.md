@@ -174,8 +174,9 @@ four decimals round each value separately in metres.
   `Ordinal` and each axle's `*SpringDamperPhysicsID` to
   `List_SpringDamperPhysics.SpringDamperPhysicsID`. `TirePivotX`
   equals the nominal width in metres on all 1,518 axles.
-  `DefRideHeight` differs from the model height at four decimals
-  on 11 front and 12 rear axles (`spring-summary.json`).
+  Comparing `DefRideHeight` and model height with Python's `round(x, 4)`
+  flags 11 front and 12 rear axles (`spring-summary.json`). One rear
+  flag is a rounding artefact. See [the stock settings check](#what-the-saved-y-values-constrain-936-confirmed-static).
 
 ### Six wheels
 
@@ -297,6 +298,130 @@ new ones. Applying the mean height without the lateral offset changes
 universal replacement for the current ground plane. Confirm the
 suspension state and ride-height fields before changing it. No
 placement rule switches between sources based on these readings.
+
+### What the saved Y values constrain (#936, confirmed static)
+
+The wheel attachment, the skeleton bind pose and the stock suspension
+setting can be read independently. None of the three records a sprung
+body at rest under a measured load.
+
+**Stock settings.** Repeat the stock body and spring joins above on the
+759 specifications, once per axle. For `Front` and `Rear`, compare
+`Data_Car.*StockRideHeight` with `Data_CarBody.Model*StockRideHeight`
+and the corresponding `List_SpringDamperPhysics` row. In metres,
+`Decimal(str(model)).quantize(Decimal("0.0001"), ROUND_HALF_UP)` equals
+the car value read as a decimal on all 1,518 axles. 341 need rounding.
+The extra rear flag in the earlier 11 front / 12 rear comparison is
+MIT_EclipseGSX_95. Its model value 0.19035 is exactly halfway in
+decimal. The binary float lies just below halfway, so `round(x, 4)`
+gives 0.1903. Decimal half-up gives 0.1904, matching both the car
+and `DefRideHeight`. That leaves 11 front and 11 rear exceptions.
+
+All 1,062 fixed settings (`MinRideHeight == MaxRideHeight`) have
+`DefRideHeight` equal to the car value. Of 456 adjustable settings,
+434 agree. The 22 exceptions are both axles of 11 cars. Five car
+values are outside the stock adjustment interval, both ends of
+FOR_TransitSSV_HE_11 and AST_DB11_RETAIL_17 and the rear of
+MCL_720S_RETAIL_18. All defaults lie inside their intervals.
+`ChassisPivotY` is zero and `UseProgressiveSpring` is one on every
+axle. The adjustment interval is distinct from travel. For example,
+the Clio 197 has fixed settings of 209/196 mm, `MaxCompressHeight`
+120/107 mm and `MaxStretchDeltaFromRideHeight` 133.5/133.5 mm.
+These fields alone supply neither a loaded deflection nor a force law.
+
+**Saved transforms.** Read `scene.skeleton_path` from the same ZIP as
+the CarScene. The pinned reader's `Skeleton.deserialize` multiplies each
+bone by its parent. In LF, RF, LR, RR order (expand hub aliases), compare
+the four wheel `model.transform` matrices and the four accumulated
+`skeleton.bones[model.bone_index].transform` matrices. Use exact numeric
+equality on all entries and count unordered pairs of cars. 69 pairs
+share all four wheel matrices, 68 also share all four bone matrices.
+Of those 68, 50 give different `hub_y` predictions above, including 24
+with identical tyre size tuples at both ends. The saved matrices cannot
+identify the stock height setting. Even the exact same pair of LF/LR
+bone Y values (212.12452/235.54833 mm displayed) occurs on 322 cars.
+
+| Stock car | Saved LF/LR Y (mm) | Skeleton LF/LR Y (mm) | Model H front/rear (mm) | B.y (mm) | Reference hub Y (mm) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| REN_Clio197_07 | 143.77 / 143.77 | 144.21 / 144.21 | 209 / 196 | 0 | 103.65 / 116.65 |
+| FOR_RoadsterBJ_32 | 162.11 / 163.37 | 161.22 / 160.72 | 140 / 220 | 0 | 153 / 135.5 |
+| VW_Type2_HE_63 | 0 / 0 | 0 / 0 | 120 / 150 | 110 | 287.75 / 283 |
+| JAG_IPACE_18 | 211.09 / 195.44 | 211.09 / 195.44 | 158 / 165 | 0 | 223.4 / 216.4 |
+
+**Independent ground check.** Test the reference centres against the
+body without fitting the arches. Assume circular nominal tyres on a flat
+road with no roll. In model Y,Z coordinates let the upward unit normal
+be `(cos(a), sin(a))`. Each centre must be its radius above the same
+plane. Subtracting the two distance equations gives the near-level
+solution below. This allows for body pitch even with unequal radii.
+
+```python
+dy, dz = rear_y - front_y, rear_z - front_z
+a = asin((rear_radius - front_radius) / hypot(dy, dz)) - atan2(dy, dz)
+clearance = front_radius + (y - front_y) * cos(a) + (z - front_z) * sin(a)
+```
+
+Use `fh4.stock`, exterior draw bit 0 and `selected_meshes` at imported
+level 1 with a resolved `role` and the attachment's draw groups and
+LOD mask. Exclude InteriorWindows, ControlArm,
+Plate, Wheels, Brakes and TireCompound. Take the minimum over
+`xyz[np.unique(indices)]` from `fh4.decode` per mesh. A plane's distance
+is linear over a triangle. For a pair compare multisets of those
+position arrays in index order, retaining duplicate meshes.
+
+Tested the 25 nonzero B.y cars and the 11 spring exceptions (two in
+both), plus the Clio 197, Roadster, I-PACE, standard Type 2, both
+Clio 200 Cup and Alfa 8C variants, standard DB11 and Transit SSV.
+Of 44 bodies only VW_Type2_HE_63 goes below the plane. The Clio 197,
+Roadster and I-PACE minima are +143.82, +100.80 and +103.22 mm.
+Substituting the spring defaults gives the same single failure.
+
+Both Type 2 variants share all 283 position arrays. The same
+`Chassis/exhaust_a_LODS0` Steel vertex at Y,Z = −77.239, 1965.223 mm
+is 167.76 mm above the road on the standard car and **27.65 mm below**
+on the HE. Reproduce the latter with wheelbase 2400 mm, B.z zero,
+radii 297.75/323 mm and the centres above. The normal angle is
+0.7162°. Adding B.y to both centres reduces clearance by
+`B.y * cos(a)`. Omitting it gives +82.35 mm but still leaves the
+previous rear arch failure. This falsifies universal ground clearance
+under these assumptions. It cannot establish the runtime sign of B.y.
+
+**Discriminating measurement.** For every car in each pair, record
+body-relative spindle Y, active ride setting, suspension compression
+and tyre deflection per wheel in the same stationary FH4 frame.
+Compare the measured changes with these static predictions. Each
+pair shares all eight matrices and both tyre sizes.
+
+- AST_DB11_17 and AST_DB11_RETAIL_17 (ordinals 2527 and 3098) share
+  394 body position arrays. Model height predicts 191/192.25 mm on
+  both. The spring defaults predict the same on the base car but
+  261/262.25 mm on RETAIL (95 instead of 165 mm). Curb weight differs.
+- REN_Clio200Cup_10 and REN_Clio200Cup_HE_10 share 287 position arrays,
+  curb weight and weight distribution. Equal load can still compress
+  different springs by different amounts. Front/rear `DefSpringRate`
+  changes from 40.9657/33.3 to 85.7304/62.16 and `MaxCompressHeight`
+  from 124.5/123.5 to 100/100 mm. Both database sources predict HE
+  centres 39.9/38.9 mm higher. The saved matrices predict no change.
+- As a separate control, ast_vulcan_16 and AST_Vulcan_HE_16 share all
+  292 surveyed position arrays, curb weight, weight distribution and
+  `DefSpringRate` (116.964/110.4). Both model and default heights fall
+  from 60/80 to 40/60 mm, predicting HE centres **20 mm higher** at
+  both ends. Saved matrices predict no change. The HE also shifts
+  `MaxCompressHeight` down 20 mm and has wider tracks, so still record
+  compression and tyre deflection.
+
+**DSF rest is a separate check.** In 21 existing four-wheel packages
+(18 cars from `next-wheel/after`, `rotors/final` and
+`rotors/coverage/after`), add `rest_offsets` from the final VO3D to each UPVH wheel Y
+as in `car_render._rest_hubs`. All 84 agree within 0.045 mm with
+`placement.host_hub_y` or `rear_hub_y` reported to four decimals.
+On the Clio 197 the raw −421.683/−409.440 mm plus +11.821/−0.422 mm
+returns −409.862 mm at both ends in DSF space. This checks
+[`settle_wheels`](wheels.md#engine-visual-rest-offset-confirmed-static)
+against the converter's target. It does not measure FH4 or DSF at runtime.
+Local evidence in `out/pose` includes `roster.json`, `reuse.log`,
+`matrices.json`, `geometry/`, `detail.log`, `dsf.json`, `review.log`
+and the separate Vulcan comparison in `control.log`.
 
 ### Partial exports and manifest checks
 
