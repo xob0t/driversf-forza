@@ -7,6 +7,7 @@ No XAML execution or font substitution.
 import math
 import struct
 from dataclasses import dataclass
+from numbers import Integral
 
 import numpy as np
 
@@ -99,6 +100,22 @@ def position(font: Font, text: str, *, left, width, size, alignment, baseline, s
     return np.concatenate(result)
 
 
+def _pixel_bounds(crop):
+    """Keep NumPy's fixed-width integer arithmetic out of the crop calculation."""
+    try:
+        left, top, right, bottom = crop
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid half-size crop") from exc
+    bounds = (left, top, right, bottom)
+    # NumPy registers timedelta64 as Integral too, despite its time units.
+    if any(isinstance(v, (bool, np.bool_, np.timedelta64)) or not isinstance(v, Integral) for v in bounds):
+        raise ValueError("Invalid half-size crop")
+    x0, y0, x1, y1 = map(int, bounds)
+    if not (0 <= x0 < x1 <= 640 and 0 <= y0 < y1 <= 360):
+        raise ValueError("Invalid half-size crop")
+    return x0, y0, x1, y1
+
+
 def dg2_coverage(font: Font, char: str, crop, *, left, top, width, size, scale_x=1.0, opacity=1.0):
     """Predict a centred DG2 glyph in a 640 x 360 capture crop (left, top, right, bottom).
 
@@ -107,9 +124,7 @@ def dg2_coverage(font: Font, char: str, crop, *, left, top, width, size, scale_x
     """
     if font.family != "DG2_LCD" or len(char) != 1 or char not in font.glyphs or not 0 <= opacity <= 1:
         raise ValueError("Expected one DG2 character and a valid opacity")
-    x0, y0, x1, y1 = crop
-    if not (0 <= x0 < x1 <= 640 and 0 <= y0 < y1 <= 360):
-        raise ValueError("Invalid half-size crop")
+    x0, y0, x1, y1 = _pixel_bounds(crop)
     # Ferrari 355 distinguishes rounding the local pen from rounding
     # the page position. The Fiat checks that ScaleX applies afterwards.
     pen = (width - size * font.glyphs[char].advance) / 2
