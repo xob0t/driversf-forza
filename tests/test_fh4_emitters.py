@@ -15,6 +15,20 @@ def material(name, shader, offset, *, enabled=True):
     return Obj(name=name, params=Obj(shader_name=shader, parameters=params))
 
 
+def emitting_glass(offset):
+    # Isetta glassLTL and glassRTL, including both scalar gain factors.
+    mat = material("gls_ML_CH1_Custom", "glm_ch1_illuminatingglass_ch1mask", offset)
+    mat.params.parameters.update(
+        {
+            4285001346: Obj(value=False),
+            2614023278: Obj(value=(1.0, 0.6653873, 0.4178851, 1.0)),
+            1866843633: Obj(value=0.035),
+            325377669: Obj(value=0.03125),
+        }
+    )
+    return mat
+
+
 class Controller(unittest.TestCase):
     def test_integer_reader(self):
         class Stream:
@@ -91,6 +105,48 @@ class Controller(unittest.TestCase):
             self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", m), "indicator_right")
         m = material("turnsignal", "m_ch2normglossalphaemissive", 70)
         self.assertEqual(fh4.role("SecondaryLights", "taillightr", m), "indicator_right")
+
+    def test_glass_turn_needs_a_matching_rear_controller(self):
+        for part, index, side in (("glassltl", 21, "left"), ("glassrtl", 20, "right")):
+            mat = emitting_glass(index)
+            self.assertEqual(fh4.role("SecondaryLights", part, mat), "indicator_" + side)
+            for other in (0, 1, 13, 69, 70, 20 if index == 21 else 21):
+                self.assertIsNone(lamps.emitter("SecondaryLights", part, "turn", emitting_glass(other).params))
+            for other in ("taillightchmsl", "platelightus", "damage", "lensrtl", "taillightr"):
+                self.assertIsNone(lamps.emitter("SecondaryLights", other, "turn", mat.params))
+            self.assertIsNone(lamps.emitter("PrimaryLights", part, "turn", mat.params))
+            mat.params.shader_name = "glm_ch2_illuminatingglass_ch1mask"
+            self.assertIsNone(lamps.emitter("SecondaryLights", part, "turn", mat.params))
+
+    def test_black_turn_glass_keeps_passive_transmission(self):
+        for part, index in (("glassltl", 21), ("glassrtl", 20)):
+            with self.subTest(part=part):
+                mat = emitting_glass(index)
+                fields = mat.params.parameters
+                fields[fh4.GLASS_TINT] = Obj(value=(0.8307699, 0.2704978, 0.0, 1.0))
+                fields[fh4.LENS_MASK_ENABLED] = Obj(value=False)
+                fields[lamps.GLASS_EMISSION_COLOUR].value = (0.0, 0.0, 0.0, 1.0)
+                self.assertEqual(fh4.role("SecondaryLights", part, mat), "detail_glass_fh4")
+
+    def test_glass_turn_requires_active_scalar_emission(self):
+        for key, inactive in (
+            (lamps.EMISSIVE_ENABLED, False),
+            (lamps.GLASS_EMISSION_RGB_MAP, True),
+            (lamps.GLASS_EMISSION_COLOUR, (0.0, 0.0, 0.0, 1.0)),
+            (1866843633, 0.0),
+            (325377669, 0.0),
+        ):
+            with self.subTest(key=key):
+                mat = emitting_glass(20)
+                mat.params.parameters[key].value = inactive
+                self.assertIsNone(lamps.emitter("SecondaryLights", "glassrtl", "turn", mat.params))
+                del mat.params.parameters[key]
+                self.assertIsNone(lamps.emitter("SecondaryLights", "glassrtl", "turn", mat.params))
+        mat = emitting_glass(20)
+        mat.params.parameters[lamps.EMISSIVE_OFFSET].type = 1
+        self.assertIsNone(lamps.emitter("SecondaryLights", "glassrtl", "turn", mat.params))
+        del mat.params.parameters[lamps.EMISSIVE_OFFSET]
+        self.assertIsNone(lamps.emitter("SecondaryLights", "glassrtl", "turn", mat.params))
 
     def test_inactive_mask(self):
         m = material("LBK_standardCH1_001", "lighting_ch1normlite_ch1mask", 1, enabled=False)

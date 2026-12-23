@@ -9,6 +9,10 @@ LIGHT_OFFSET = 423718142
 LIGHT_MASK_ENABLED = 145932671  # normlite PS sets its indexed contribution to zero without the mask
 EMISSIVE_OFFSET = 1227912096
 EMISSIVE_ENABLED = 200487307
+# glm_ch1_illuminatingglass_ch1mask CBMP. See fh4-emitters.md, "Rear turn glass".
+GLASS_EMISSION_RGB_MAP = 4285001346  # [11].w
+GLASS_EMISSION_COLOUR = 2614023278  # [1].rgb
+GLASS_EMISSION_GAINS = (1866843633, 325377669)  # [8].w, [9].x
 LIGHTING = {
     "lighting_ch1normlite_ch1mask",
     "lighting_ch1normlite_ch1mask_ch1opacity",
@@ -70,8 +74,29 @@ def plate_light(part, name, shader, fields):
     )
 
 
+def _glass_turn(part, fields):
+    # CarLightScenario PS multiplies T13.r (optionally times T8.r) by
+    # [1].rgb, both gains and controller [10].x on the scalar path.
+    # On the Isetta these covers and the backing below them independently
+    # bind the same turn. Never infer the function from tint or index 70.
+    index = fields.get(EMISSIVE_OFFSET)
+    colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
+    if (
+        getattr(index, "type", None) != 4
+        or getattr(fields.get(EMISSIVE_ENABLED), "value", None) is not True
+        or getattr(fields.get(GLASS_EMISSION_RGB_MAP), "value", None) is not False
+        or not colour
+        or not any(channel > 0 for channel in colour[:3])
+        or not all((getattr(fields.get(key), "value", None) or 0) > 0 for key in GLASS_EMISSION_GAINS)
+    ):
+        return None
+    return {("glassltl", 21): "indicator_left", ("glassrtl", 20): "indicator_right"}.get((part, index.value))
+
+
 def emitter(kind, part, name, params):
-    """Select an emitter without replacing a separate lens or damage draw."""
+    """Select an emitter without replacing a passive lens or damage draw."""
+    if kind == "SecondaryLights" and params.shader_name == "glm_ch1_illuminatingglass_ch1mask":
+        return _glass_turn(part, params.parameters)
     if kind not in ("PrimaryLights", "SecondaryLights") or part.startswith(("glass", "lens", "damage")):
         return None
     shader, fields = params.shader_name, params.parameters
