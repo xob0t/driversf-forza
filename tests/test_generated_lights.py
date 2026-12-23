@@ -356,6 +356,115 @@ def hierarchy():
     )
 
 
+class FirstLights(unittest.TestCase):
+    def setUp(self):
+        from dataclasses import replace
+
+        from dsfforza.formats.upvh_writer import Tree
+
+        tree = Tree.decode(hierarchy())
+        root = tree.root
+        root.record = replace(root.record, raw=root.record.raw[:0x44] + struct.pack("<III", 1, 4, 1234))
+        body = root.children[0]
+        body.children.pop(0)
+        front = body.children[-1]
+        raw = bytearray(front.record.raw)
+        struct.pack_into("<bB", raw, 0x28, -1, 0)
+        front.record = replace(front.record, role=50, raw=bytes(raw))
+        tree.anim_descriptors = tree.anim_keys = b""
+        self.empty = tree.encode(reindex={"lights"})
+        body.entries["mirrors"] = b"A" * 16
+        front.entries["mirrors"] = b"B" * 16
+        self.data = tree.encode(reindex={"lights", "mirrors"})
+        self.body, self.front = (r for r in upvh.parse(self.data).records if r.type == 1)
+
+    def assign(self, data, groups):
+        sub = SimpleNamespace(lod=1)
+        plan = make_plan([lamp for lamp, _ in groups])
+        plan.tri_lamp = {}
+        assigned = {}
+        for group, records in groups:
+            for record in records:
+                tri = (id(sub), len(assigned))
+                plan.tri_lamp[tri] = group.key
+                assigned[tri] = record.index
+        damage = SimpleNamespace(
+            car=SimpleNamespace(body=[SimpleNamespace(subsections=[sub])]),
+            panels={r.index: SimpleNamespace(records=[r], record=r, part=0) for r in (self.body, self.front)},
+            assignment=lambda *_: assigned,
+        )
+        return plan, *gen.assign(plan, data, damage)
+
+    def test_first_rows_and_unproven_groups(self):
+        head = lamp(lights.HEAD, front=True)
+        mixed = lamp(lights.HEAD, side="R", front=True)
+        position = lamp(lights.POSITION, front=True)
+        tail = lamp(lights.TAIL)
+        plan, entries, reason = self.assign(
+            self.data,
+            [(head, [self.front]), (mixed, [self.front, self.body]), (position, [self.body]), (tail, [self.body])],
+        )
+        self.assertIsNone(reason)
+        self.assertEqual({head.light_id, tail.light_id}, {0, 1})
+        self.assertEqual(head.type, lights.HEAD_DAYTIME)
+        self.assertCountEqual(plan.unlit, [position.key, mixed.key])
+        self.assertIsNone(mixed.light_id)
+        self.assertIsNone(position.light_id)
+        result = gen.rebuild(self.data, entries)
+        self.assertEqual(gen.rebuild(result, entries), result)
+        h = upvh.parse(result)
+        self.assertEqual(gen._invariants(h), gen._invariants(upvh.parse(self.data)))
+        self.assertEqual([r.type for r in h.records], [4, 1, 17, 3, 1, 17, 3])
+        self.assertEqual([r.marker for r in h.records if r.type == 3], [1, 0])
+        rows = h.table("lights")
+        self.assertEqual(
+            [struct.unpack_from("<II", r, 0x28) for r in rows],
+            [(tail.light_id, tail.flags), (head.light_id, head.flags)],
+        )
+        for r in (h.records[2], h.records[5]):
+            self.assertEqual(rows[r.light][0x30:], b"B" * 16)
+            self.assertEqual(r.raw[0x44:], h.records[0].raw[0x44:])
+            self.assertEqual(r.raw[0x24:0x30], bytes.fromhex("ffff ffff ff00 ffff 0300 ffff"))
+            self.assertEqual(r.raw[0x32:0x44], b"\xff" * 10 + b"\0\0" + b"\xff" * 6)
+            self.assertEqual(r.raw[0x0C:0x14], bytes(8))
+
+    def test_no_proven_parent_or_padding_keeps_empty_table(self):
+        unknown = bytearray(self.data)
+        unknown[upvh.HEADER_SIZE + 0x44] = 0
+        for data, parent in ((self.data, self.body), (self.empty, self.front), (bytes(unknown), self.front)):
+            head = lamp(lights.HEAD, front=True)
+            plan, entries, reason = self.assign(data, [(head, [parent])])
+            self.assertIsNone(entries)
+            self.assertTrue(reason)
+            self.assertEqual(plan.unlit, [head.key])
+            self.assertIsNone(head.light_id)
+            self.assertEqual(plan.patch_upvh(data), data)
+
+    def test_no_mirrors_uses_last_gauge_vector(self):
+        # Exercise the serialized table lookup in isolation.
+        raw = bytearray(self.empty)
+        offset = upvh.parse(self.empty).offsets["seats"]
+        raw[0x2C] = 1
+        raw[offset:offset] = bytes(32) + b"G" * 16
+        self.assertEqual(gen._first_tail(upvh.parse(bytes(raw))), b"G" * 16)
+
+    def test_new_tracks_do_not_supply_row_padding(self):
+        from dsfforza.formats.upvh_writer import Tree
+
+        head = lamp(lights.HEAD, front=True)
+        _, entries, _ = self.assign(self.data, [(head, [self.front])])
+        tree = Tree.decode(self.data)
+        tree.anim_descriptors = b"D" * 16
+        tree.anim_keys = b"K" * 64
+        tracked = tree.encode(preserve_indices=True)
+        new = gen.rebuild(tracked, entries)
+        self.assertEqual(upvh.parse(new).table("lights")[0][0x30:], b"B" * 16)
+        self.assertEqual(gen._invariants(upvh.parse(tracked)), gen._invariants(upvh.parse(new)))
+        _, untouched, reason = self.assign(tracked, [(lamp(lights.HEAD, front=True), [self.front])])
+        self.assertIsNone(untouched)
+        self.assertIn("layout", reason)
+
+
 class GeneratedHierarchy(unittest.TestCase):
     def test_donor_refresh_preserves_marker_traversal_and_other_bits(self):
         data = bytearray(hierarchy())
