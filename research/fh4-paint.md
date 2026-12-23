@@ -131,3 +131,57 @@ The three VEHC visual digests in `comparison.json` all match on the DB5.
 The Miata also received [moving gauges](fh4-gauges.md), changing the
 vehicle data. A separate five-car disc comparison in `out/rc/fh4-next`
 found no changed cars.
+
+## Manufacturer wheel emblems (#919, confirmed-static)
+
+In `media/_library/Shaders.zip`, disassemble
+`m_ch1normglossalphaemissiveCarLightScenario.pc.{vso,pso}` with
+`tools/re/gpch.py`. Match the material CBMP byte offsets (16 bytes per
+float4) and TXMP slots to the merged model parameters.
+
+* VS `mad o0.xy, v4.xyxx, CB0[1][1].ywyy, CB0[1][1].xzxx` applies the
+  mesh scale and offset to TEXCOORD0. The reader already did this and
+  then inverted V for Blender. Undo that last inversion once.
+* PS [14].y (259058124) selects the diffuse texture t28 over [1]
+  (237580586). [14].z (1898331831) blends from [0] using t17.r.
+  With both off, `mul r11.xyzw, r10.xyzw, CB0[0][2].xyzw` gives
+  [1] times [2] (530277512, type 0 vector) as the base before weather
+  and lighting. The old white swatch came from [3] (3272132913) on the
+  emission path. Require the emission switch [15].z (200487307) off.
+* With [16].y (2797540840) set, the PS multiplies v0.xy by [9].xy
+  (1334899531), samples `r4.w` from `T6[16].yzwx` (1770825295,
+  **red**) and writes `mul o0.w, r4.w, CB3[4][28].w`. Colour W does
+  not supply opacity. t23 supplies normal data.
+
+Only unoverridden zero-mask `wheel_emblem` slots with explicit switches,
+unit tiling and BC4_UNORM manufacturer swatches (`mfr`, `mfr_model`,
+`mfr_trimlevel`) use this path. The slot can also contain screw heads,
+symbol sheets, aftermarket badges or the CH_1 default image. Preserve
+the original rim swatch for blur and keep the sharp UVs separately.
+The [wheel decal](forza-decal-re.md) receives sRGB colour and the
+original BC4 blocks as BC3 alpha at mip zero. Its existing half-alpha
+clip, gloss and lighting are DSF conversion choices. FH4 outputs opacity.
+This does not reproduce the normal map, metallic shading or soft edges.
+
+In `out/wheel-art/slots.json`, 340 of 759 stock players have a
+`wheel_emblem` draw and 64 use this shader. Of those, three have
+opacity off and one lacks the explicit scene mask. Of the remaining
+60, 33 have eligible manufacturer masks (45 bindings, counting shared
+rims once). `manufacturer.py` projected the selected triangles before
+and after packing, checking the mip-zero alpha blocks byte for byte.
+See `mfr.json` and `mfr0.jpg` through `mfr4.jpg`. A single DDS per
+selected car costs 87,168 to 696,448 bytes before spool fitting.
+
+On MAZ_RX7_97 the rim, rim2 and inner_rim still read ordinary paint
+(240,240,240). The emblem's linear base (0.549585,0.556114,0.554256)
+predicts sRGB (196,197,196) before BC3. The 532 triangles at exterior
+LOD 1 sample a solid patch in `maz_badge_001_opac` (U 0.489–0.517,
+V 0.553–0.575). At 2 and 3 two triangles sample the whole logo. The
+packed exterior keeps the raised shape and the full entry replaces
+a rectangle with the Mazda silhouette (`caps-final.jpg`).
+The separate wheel_badge, hub and lug use `m_ch2normglossalphaemissive`
+with [13].z (582772019) enabled, mixing colours via t17.r on v0.zw.
+These remain unresolved. Of 22 players binding a non-default diffuse
+texture on `carpaint_standard` wheels, 18 enable it and four select
+the colour group. None of those bindings justify applying a texture
+to the RX-7 rim.
