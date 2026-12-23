@@ -6,7 +6,7 @@ each Source to the local UI swatch's top level (premultiplied RGBA8).
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from xml.etree.ElementTree import Element
 
@@ -21,6 +21,8 @@ _BOX = {_NAME, "Canvas.Left", "Canvas.Top", "Width", "Height"}
 class Prefix:
     rgb: np.ndarray | None  # None until an opaque base covers the crop
     layers: list[str]
+    # Actual Image draws, independent of display labels. Unnamed images count too.
+    images: list[str | None] = field(default_factory=list)
     stopped_at: str | None = None
     reason: str | None = None
 
@@ -37,8 +39,8 @@ def _colour(value: str) -> tuple[int, int, int]:
 def _over(dst: np.ndarray, source: np.ndarray, opacity: float) -> None:
     # The UI PS scales both RGB and alpha by opacity. The source RGB
     # already includes coverage. Compare the encoded bytes before DSF.
-    if not 0 <= opacity <= 1 or np.any(source[..., :3] > source[..., 3:]):
-        raise ValueError("invalid opacity or premultiplication")
+    if np.any(source[..., :3] > source[..., 3:]):
+        raise ValueError("invalid premultiplication")
     weight = 1 - source[..., 3:] * (opacity / 255)
     dst[:] = np.rint(source[..., :3] * opacity + dst * weight)
 
@@ -56,6 +58,8 @@ def _draw(
     x, y = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
     w, h = float(node.attrib["Width"]), float(node.attrib["Height"])
     opacity = float(node.get("Opacity", 1))
+    if not 0 <= opacity <= 1:
+        raise ValueError("invalid opacity")
     allowed = {"Fill"} if rect else {"Source", "Stretch"}
     if len(node) or node.attrib.keys() - _BOX - {"Opacity"} - allowed or not (w > 0 and h > 0):
         raise ValueError("unsupported geometry")
@@ -108,10 +112,15 @@ def native_crop(page: Element, crop: tuple[int, int, int, int], resolve: Callabl
             if node.tag != _UI + "Canvas":
                 if _draw(node, box, result, resolve):
                     result.layers.append(name)
+                    if node.tag == _UI + "Image":
+                        result.images.append(node.get(_NAME))
                 return
             if node.attrib.keys() - _BOX - ({"Background"} if node is root else set()):
                 raise ValueError("unsupported canvas")
-            x, y = int(node.get("Canvas.Left", 0)), int(node.get("Canvas.Top", 0))
+            x, y = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
+            if not x.is_integer() or not y.is_integer():
+                raise ValueError("expected finite integer canvas offset")
+            x, y = int(x), int(y)
             # No implicit parent clip. Reject explicit property elements
             # even when they follow the content they affect.
             groups = node.findall(_UI + "VisualStateManager.VisualStateGroups")

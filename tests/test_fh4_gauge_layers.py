@@ -27,6 +27,7 @@ class GaugeLayerTests(unittest.TestCase):
         result = native_crop(page, (0, 0, 3, 1), {"art": _PIXELS}.__getitem__)
         self.assertIsNone(result.stopped_at)
         self.assertEqual(result.layers, ["Root", "Art", "Rectangle"])
+        self.assertEqual(result.images, ["Art"])
         # (128,32,0) + (32,64,96) * 127/255, then the black mask.
         np.testing.assert_array_equal(result.rgb, [[[72, 32, 24], [12, 20, 60], [32, 64, 96]]])
 
@@ -50,7 +51,60 @@ class GaugeLayerTests(unittest.TestCase):
         result = native_crop(_page(_IMAGE), (2, 0, 3, 1), {}.__getitem__)
         self.assertIsNone(result.stopped_at)
         self.assertEqual(result.layers, ["Root"])
+        self.assertEqual(result.images, [])
         np.testing.assert_array_equal(result.rgb, [[[32, 64, 96]]])
+
+    def test_unnamed_image_and_rectangle_named_image(self):
+        unnamed = _IMAGE.replace('x:Name="Art"', "")
+        page = _page('<Rectangle x:Name="Image" Fill="Black" Width="2" Height="1"/>' + unnamed)
+        result = native_crop(page, (0, 0, 2, 1), {"art": _PIXELS}.__getitem__)
+        self.assertIsNone(result.stopped_at)
+        self.assertEqual(result.layers, ["Root", "Image", "Image"])
+        self.assertEqual(result.images, [None])
+        np.testing.assert_array_equal(result.rgb, _PIXELS[:, :, :3])
+
+    def test_unpainted_transparent_root(self):
+        result = native_crop(_page(_IMAGE, background="Transparent"), (0, 0, 1, 1), {"art": _PIXELS}.__getitem__)
+        self.assertEqual(result.reason, "missing opaque base")
+        self.assertIsNone(result.rgb)
+        self.assertEqual(result.images, [])
+
+    def test_empty_visual_states(self):
+        group = """<VisualStateManager.VisualStateGroups>
+            <VisualStateGroup x:Name="NightDaySplit">
+                <VisualState x:Name="Day"/><VisualState x:Name="Night"/>
+            </VisualStateGroup>
+        </VisualStateManager.VisualStateGroups>"""
+        for states in ("<VisualStateManager.VisualStateGroups/>", group):
+            result = native_crop(_page(states + _IMAGE), (0, 0, 1, 1), {"art": _PIXELS}.__getitem__)
+            self.assertIsNone(result.stopped_at)
+            self.assertEqual(result.images, ["Art"])
+
+    def test_decimal_canvas_offsets(self):
+        page = _page(f'<Canvas Canvas.Left="2.0" Canvas.Top="1.000">{_IMAGE}</Canvas>')
+        result = native_crop(page, (3, 1, 4, 2), {"art": _PIXELS}.__getitem__)
+        self.assertIsNone(result.stopped_at)
+        np.testing.assert_array_equal(result.rgb, _PIXELS[:, 1:, :3])
+        for attr, value in [("Left", "1.5"), ("Top", "-0.2"), ("Top", "NaN"), ("Left", "inf")]:
+            page = _page(f'<Canvas x:Name="Child" Canvas.{attr}="{value}">{_IMAGE}</Canvas>')
+            result = native_crop(page, (0, 0, 2, 1), {"art": _PIXELS}.__getitem__)
+            self.assertEqual(result.stopped_at, "Child")
+            self.assertEqual(result.reason, "expected finite integer canvas offset")
+            self.assertEqual(result.images, [])
+
+    def test_nested_canvas_properties_block_children_and_siblings(self):
+        for attrs, prop in [('ClipToBounds="True"', ""), ("", "<Canvas.RenderTransform/>")]:
+            page = _page(f'<Canvas x:Name="Child" {attrs}>{_IMAGE}{prop}</Canvas>{_IMAGE}')
+            result = native_crop(page, (0, 0, 2, 1), {"art": _PIXELS}.__getitem__)
+            self.assertEqual(result.stopped_at, "Child")
+            self.assertEqual(result.layers, ["Root"])
+
+    def test_invalid_off_crop_opacity(self):
+        for value in ("-0.1", "1.1", "NaN", "inf"):
+            page = _page(_IMAGE.replace("/>", f'Opacity="{value}"/>'))
+            result = native_crop(page, (2, 0, 3, 1), {}.__getitem__)
+            self.assertEqual(result.reason, "invalid opacity")
+            self.assertEqual(result.stopped_at, "Art")
 
     def test_stop_before_target_and_following_siblings(self):
         page = _page(f"<Canvas>{_IMAGE}</Canvas><Image/>", '<Storyboard Storyboard.TargetName="Art"/>')
