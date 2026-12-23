@@ -106,7 +106,6 @@ def _texture(ns, path, folders, formats=(BC4,)):
 class Embossed:
     rgb: tuple[int, ...]
     mask: bytes
-    crop: bool = True
 
 
 def _embossed(ns, fields):
@@ -139,10 +138,7 @@ def _embossed(ns, fields):
     data = _texture(ns, path, "game:/media/cars/")
     if data is None:
         return None
-    # Spelling identifies the new bindings. Preserve #988's crops pending
-    # sample comparisons on #919. Keep new sheets whole because the Alfa
-    # crop crosses the BC4 border at mip 3 (research/fh4-paint.md).
-    return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data, crop=not joined)
+    return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data)
 
 
 def image(ns, material):
@@ -294,13 +290,42 @@ def _pack(rgb, data):
     return bytes(result)
 
 
-def _crop(data, routes):
-    """Use the decal packer's wrapped UV islands and copy whole BC4 blocks."""
+def _last_mip_scale(w, h):
+    # _texture requires powers of two. dds_file stops before either
+    # dimension would shrink below one four-texel compression block.
+    return min(1 << (dds.DEFAULT_MIPS - 1), min(w, h) // 4)
+
+
+def _embossed_layout(uv, w, h):
+    """Keep the whole sheet's sampling grid at every mip (research/fh4-paint.md)."""
+    scale = _last_mip_scale(w, h)
+    block = 4 * scale
+    pixels = uv * (w, h)
+    # Include both bilinear taps at the last mip. Align to complete BC3
+    # blocks there so every box filter and every alpha palette sees the
+    # same texels as on the original sheet, including at finer mips.
+    lo = np.floor((pixels.min(axis=(0, 1)) - scale / 2) / block).astype(int) * block
+    hi = np.ceil((pixels.max(axis=(0, 1)) + scale / 2) / block).astype(int) * block
+    size = tuple(1 << (int(span) - 1).bit_length() for span in hi - lo)
+    if size == (w, h):
+        return None
+    origin = np.minimum(lo, (w - size[0], h - size[1]))
+    return *size, (pixels - origin) / size, [(origin, size, (0, 0))]
+
+
+def _crop(data, routes, *, embossed=False):
+    """Copy whole BC4 blocks. Only two-colour badges allow wrapped islands."""
     from dsfforza.convert import decals
 
     h, w = struct.unpack_from("<II", data, 12)
     uv = np.concatenate([route.uv for route in routes])
-    layout = decals._layout(uv, w, h)
+    if embossed:
+        # Round in the original binary16 UV space. Translating first
+        # changes the rounding step and can flip even mip-zero cutouts.
+        uv = uv.astype(np.float16).astype(np.float32)
+        layout = _embossed_layout(uv, w, h)
+    else:
+        layout = decals._layout(uv, w, h)
     if layout is None:
         return data
     slices = [(route, route.selected) for route in routes]
@@ -316,13 +341,9 @@ def _crop(data, routes):
 
 
 def _whole_sheet_fits(uv, w, h):
-    # dds_file halves each dimension up to DEFAULT_MIPS, stopping
-    # before a level smaller than a 4x4 block. Check the widest
-    # bilinear footprint before and after DSF's binary16 UV packing.
-    for _ in range(1, dds.DEFAULT_MIPS):
-        if min(w, h) // 2 < 4:
-            break
-        w, h = w // 2, h // 2
+    # Check the widest bilinear footprint before and after UV packing.
+    scale = _last_mip_scale(w, h)
+    w, h = w // scale, h // scale
     if not uv.size or (np.minimum(uv, 1 - uv) * (w, h) < 0.5).any():
         return False
     packed = uv.astype(np.float16).astype(np.float32)
@@ -331,26 +352,8 @@ def _whole_sheet_fits(uv, w, h):
 
 def _embossed_draws(binding, draws):
     """Keep draws independent of the unresolved t16 address mode (#919)."""
-    from dsfforza.convert import decals
-
     h, w = struct.unpack_from("<II", binding.mask, 12)
-    # A crop can fall back to the original sheet. Reject unsafe draws
-    # before layout so they cannot prevent a companion from cropping.
-    keep = {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _whole_sheet_fits(uv, w, h)}
-    if not binding.crop:
-        return keep
-    edge = []
-    for sid, (uv, _) in keep.items():
-        # Merging or splitting islands only takes extrema of these boxes.
-        # A crop must also fit the real BC4 padding without wrapping.
-        _, boxes, _, _ = decals._find_wrapped_regions(uv, w, h)
-        origin, size = decals._padded_boxes(boxes)
-        if (origin < 0).any() or (origin + size > (w, h)).any():
-            edge.append(sid)
-    if edge and decals._layout(np.concatenate([uv for uv, _ in keep.values()]), w, h) is not None:
-        for sid in edge:
-            del keep[sid]
-    return keep
+    return {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _whole_sheet_fits(uv, w, h)}
 
 
 def _groups(artwork, sections, lods):
@@ -389,7 +392,7 @@ def plan(artwork, sections, lods):
             artwork.routes[sid] = route
             routes.append(route)
         if isinstance(binding, (Badge, Embossed)):
-            mask = binding.mask if isinstance(binding, Embossed) and not binding.crop else _crop(binding.mask, routes)
+            mask = _crop(binding.mask, routes, embossed=isinstance(binding, Embossed))
             artwork.textures[name] = _pack(binding.rgb, mask)
             if isinstance(binding, Badge):
                 # Alpha carries the colour weight.
