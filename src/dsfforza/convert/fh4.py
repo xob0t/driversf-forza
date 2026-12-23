@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza import REPO
-from dsfforza.convert import active_aero, fh4_emblems, fh4_gauges, fh4_lamps, fh4_paint, paint
+from dsfforza.convert import active_aero, fh4_emblems, fh4_fenders, fh4_gauges, fh4_lamps, fh4_paint, paint
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
@@ -1383,6 +1383,8 @@ def models(lib, scene, tyres, spec, *, hidden=()):
             raise ValueError(md.bone_name)
         model = fh4_paint.apply(lib, md)
         model.draw_groups = md.draw_groups
+        if kind.casefold() == "fenders" and md.draw_groups & EXTERIOR:
+            model.fender_flags = getattr(md, "paint_flags", {})
         if kind == "InteriorWindows":
             # A nonzero group or a scene override can replace the material.
             for mat in model.materials:
@@ -1691,8 +1693,9 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
-def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs):
+def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_clips, hidden, inputs, backing=None):
     displays = []
+    backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
@@ -1703,6 +1706,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
+        first = len(getattr(sections.get("body"), "subsections", ()))
         if shared and kind == "Brakes" and "rear_wheel" not in sections:
             # The common rim and tyre precede both rotors. Fork their
             # lists before the first brake, even if only LF is present.
@@ -1752,6 +1756,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
+        backing.extend(fh4_fenders.collect(model, mask, sections.get("body"), first))
     return displays
 
 
@@ -1833,8 +1838,20 @@ def read_car(cars, folder, spec, *, layout=None):
         hidden = _placeholders(lib, scene)
         tyres = tyre_sources(cars, spec, hidden=hidden)
         inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm)
+        backing = []
         displays = read_parts(
-            lib, scene, tyres, spec, sheets, sections, cabin, pivots, has_clips=has_clips, hidden=hidden, inputs=inputs
+            lib,
+            scene,
+            tyres,
+            spec,
+            sheets,
+            sections,
+            cabin,
+            pivots,
+            has_clips=has_clips,
+            hidden=hidden,
+            inputs=inputs,
+            backing=backing,
         )
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
@@ -1847,7 +1864,12 @@ def read_car(cars, folder, spec, *, layout=None):
     rear = sections.pop("rear_wheel", None)
     body = list(sections.values())
     inputs = SceneInputs(
-        list(cabin.values()), dials, colours, partial(groups, tracks) if tracks else None, digital_panel=panel
+        list(cabin.values()),
+        dials,
+        colours,
+        partial(groups, tracks) if tracks else None,
+        digital_panel=panel,
+        fender_backing=backing,
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:
