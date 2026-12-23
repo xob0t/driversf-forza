@@ -415,6 +415,46 @@ class WheelAtlas(unittest.TestCase):
         start = (8 * 32 + 24) * 4
         self.assertEqual(tuple(pixels[start : start + 3]), (130, 39, 6))
 
+    def test_shared_rim_rear_rotor_only_paints_unclaimed_texels(self):
+        # The common rim owns the first swatch even when the rear rotor
+        # also samples it. Only the second needs the inner_rim scale.
+        from dsfforza import _accel
+
+        for technique, expected, has_front_rotor in (
+            ("rim", (130, 39, 6), False),
+            ("wheel_emblem", (200, 60, 10), False),
+            ("rim", (130, 39, 6), True),
+        ):
+            common = _Sub(technique, [(0, 1, 2)], (0.25, 0, 0.25, 0))
+            rear_only = _Sub("inner_rim", [(0, 1, 2)], (0.75, 0, 0.75, 0))
+            overlap = _Sub("inner_rim", [(0, 1, 2)], common.uv_transform)
+            front = _Section("wheel", self.wheel.vertices, [common, self.tire])
+            if has_front_rotor:
+                # A tie for coverage on LF goes to the rim. Adding LR to
+                # the vote would change the fallback for unused texels.
+                front.subsections.append(_Sub("inner_rim", [(0, 1, 2)], (0.5, 0, 0.5, 0)))
+            rear = _Section("wheel", self.wheel.vertices, [common, self.tire, overlap, rear_only])
+            for apply in (_accel.wheel_paint_scale_apply, lambda *_: False):
+                with (
+                    self.subTest(technique=technique, front_rotor=has_front_rotor, apply=apply),
+                    mock.patch.object(_accel, "wheel_paint_scale_apply", apply),
+                ):
+                    t = dm.Texturing(Path())
+                    pixels = fm.AtlasCache(Path()).get(fm.WHEEL)[2]
+                    pixels[:] = bytes((200, 60, 10, 123)) * (32 * 32)
+                    t.plan([], {1}, wheels=([front, rear], {1}), shared_rim=[front])
+                    self.assertEqual(t.wheel_paint["inner_rim"], 0.4)
+                    self.assertEqual(self.pixel(pixels, 8, 8), (*expected, 123))
+                    if has_front_rotor:
+                        self.assertEqual(self.pixel(pixels, 16, 16), (80, 24, 4, 123))
+                    self.assertEqual(self.pixel(pixels, 24, 24), (80, 24, 4, 123))
+                    self.assertEqual(self.pixel(pixels, 0, 0), (*expected, 123))
+
+    @staticmethod
+    def pixel(pixels, x, y):
+        start = (32 * y + x) * 4
+        return tuple(pixels[start : start + 4])
+
     def test_paint_scale_from_the_wheel_archive(self):
         """A wheel takes its settings from Tire/Normal.xml and the wheel archive's own
         ShaderSettings.xml, its race (`_V2`) sections (#424): the archive's rim_V2 0.5 is

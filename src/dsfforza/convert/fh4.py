@@ -1505,7 +1505,9 @@ def _rotor_draws(wheel, common, centre):
     p, n, uv, *_ = carbin.pool_arrays(wheel.lod_vertices)
     pos = (p[start:] - centre) * (-1, 1, -1)
     normal = n[start:] * (-1, 1, -1)
-    stride = 20  # wheel VDCL, see encode_vertices_batch
+    # Use the compact encoding of the undamaged attributes shared by
+    # all three strides. The rotor's actual material can use 28 or 32.
+    stride = 20
     data = encode_vertices_batch(stride, pos, uv[start:], None, normal, [RIGID] * len(pos), np.zeros(len(pos)))
     corners = np.frombuffer(data, dtype=f"V{stride}").tolist()
     for sub in brakes:

@@ -533,10 +533,28 @@ texels in triangle-count order. On FOR_HooniganF150_77 the 0.4 and
 1.0 groups went from 2158 and 1932 triangles to 2468 and 3864.
 This reversed their order and darkened the white rim details. Across
 the 281 selections, 29 have overlapping swatches whose scale can
-change when both assemblies contribute to coverage. Plan
-both assemblies' material bindings but use the original single rim
-for paint and the common blur picture. The front swatches then match
-exactly. See `paint.json`, `sample.log` and `final-sample.log`.
+change when both assemblies contribute to coverage. Plan both
+assemblies' material bindings. Keep the original rim and LF brake
+for the common blur picture, paint priority and uncovered texels'
+fallback. See `paint.json`, `sample.log` and `final-sample.log`.
+
+The comparison in `paint.json` only checked common cells. LR also
+has swatches that no front triangle samples. Let the additional LR
+subsections paint those texels with their own technique before
+applying the lookup tables. The rotors map to `inner_rim`, so
+`forza_materials.wheel_paint_scale` gives the existing race
+`inner_rim_V2` PaintScale of 0.4 (Tire/Normal.xml, #424).
+Using the front fallback alone gave 1.0 on the Gremlin and 0.65
+on the Capri. Both have a grey 150 rear swatch and must give 60.
+
+Confirmed static in `out/rotors/coverage/survey.json`. Replay both
+paint passes on all 281 selected cars' 2048-square wheel atlases.
+All 1591 front cells match, including 393 also used by LR.
+Of 21 LR-only cells on 20 cars, 17 change on 16 cars (two on the
+Capri HE). The Hornet, Commodore VK, MINI Convertible and Skyline
+2000GTR already had the correct fallback. All other atlas bytes
+match. Native and Python application agree on the 20 and the
+Hoonigan. See `swatches.jpg` for all 20.
 
 In `out/rotors/{before,final}`, the packed I-PACE exterior changes
 1152 triangles per rear wheel, reaching 175.1 then 162.5 mm from
@@ -553,4 +571,17 @@ reader uses wheel record UIDs as documented in `upvh.md` (#947).
 One alternating eight-car wheel decode took 6.97 then 7.86 CPU
 seconds (`final-cpu.json`). The loaded machine's package timings
 also varied on unchanged controls.
+
+The paint correction alone in `out/rotors/coverage/{before,after}`
+changes rear texture samples on 4752 exterior triangles across both
+rear wheels on the Gremlin, 432 on the Capri, 4942 on the Capri HE,
+2876 on the Mustang GT390 and 64 on the E-Type. Packed grey 150 on
+the Gremlin decodes to RGB (148,149,148) before and (57,60,57)
+after. The Capri goes from (98,97,98) to the same result. At full
+mask 4 the standard Capri never samples the changed cell. On both
+entries front and body samples, positions, normals and sky match.
+Rear atlas UVs and derived gloss can change with the swatches.
+The Hornet and Hoonigan have identical visual digests. Package
+sizes, hubs and collision dimensions match on all seven. See
+`coverage/packed.json`, `coverage/full.jpg` and `coverage/wheels.jpg`.
 These are static checks. Ride height and steering remain open.
