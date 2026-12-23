@@ -58,9 +58,9 @@ class DoorPanes(unittest.TestCase):
         parts = [(*part, 0, False) for part in self.parts]
         scene = SimpleNamespace(part_wheels=SimpleNamespace(models=[]))
         triangle = (None, [None] * 3, np.arange(3), False)
-        sections, cabin = {}, {}
+        sections, cabin, names = {}, {}, set()
         with patch.object(fh4, "models", return_value=parts), patch.object(fh4, "mesh_data", return_value=triangle):
-            _, names = fh4.read_parts(
+            displays = fh4.read_parts(
                 None,
                 scene,
                 (0, 1),
@@ -73,7 +73,9 @@ class DoorPanes(unittest.TestCase):
                 hidden=(),
                 inputs={},
                 archive=object(),
+                door_panes=names,
             )
+        self.assertEqual(displays, [])
         self.assertEqual(names, {"glassLF"})
         self.assertIn("glassLF", sections)
         self.assertNotIn("glassLF_fh4", sections)

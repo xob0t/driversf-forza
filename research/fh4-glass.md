@@ -1038,3 +1038,60 @@ normal. The Giulia's key then contains `glassLF = 10,11,0,1`,
 `glassRF = 8,9,0,1` and both names, and hits twice. BMW_M5_12
 has no level 5 front pane at all. Its cabin also needs the
 independent source and swinging-door evidence at this retry.
+
+### Stock assignment coverage and integrated pairs
+
+Replay the 193 eligible stock cars at 4f39d7e0 with the current
+database-selected hosts, before and after the door override. Run
+the normal scene, placement, material, panel and mirror planning,
+then stop before mesh packing. Compare bound pairs on each selected
+window triangle at levels 1–5 and each driver triangle for finest
+full level 3, 4 or 5. Check the assignment and member cache on
+177 cars. The other 16 plans disable reuse. The later #1003 front
+bumper backing draws run after this assignment.
+
+Of the 375 sides, 298 on 153 cars have a swinging match. The
+other 77 sides on 40 cars keep their original decisions. At the
+default exterior level 1 and full levels 3/4/5, 256 sides on
+133 cars change. Of these, 252 on 131 cars were split across
+records within a level. The rest missed their door without a split.
+These are assignment counts, before any individual car's size check.
+
+| Source level | Changed sides | Cars |
+| --- | ---: | ---: |
+| Exterior 1 | 87 | 48 |
+| Exterior 2 (retry) | 97 | 52 |
+| Full 3 | 117 | 62 |
+| Full 4 | 157 | 84 |
+| Full 5 | 205 | 109 |
+| Cabin via 3 | 31 | 18 |
+| Cabin via 4 | 69 | 42 |
+| Cabin via 5 | 93 | 56 |
+
+The union over all retry choices adds only the BMW M5's two
+sides. Its left pane also changes at exterior level 2. Of the
+moving sides, 95 on 58 cars previously changed cabin links with
+the selected full level. Now none do. All 19 previously varying
+held sides on 12 cars retain their original variation. No changes
+to other section counts or the swinging set in the replay.
+See `out/door-glass/review.log` and the [paired views and all
+258 projected sides](https://github.com/xob0t/driversf-forza/issues/937#issuecomment-7987055897).
+
+The integrated `before` and `after` pairs use 6f97664e on both
+sides, including the Giulia's front bumper. The six original
+controls and witnesses repeat the results above. Add MAZ_RX7_85
+(held doors and independent headlamps), BMW_M5_12 and ALF_Giulia_16.
+Only the 1986 Audi, I-PACE and Giulia change default chunks. The
+Giulia's full mask 8 and 16 door-only centre residue drops from
+22% and 100% to zero on both sides. Placement, wheels, brakes
+and dial calibration reports agree on all nine. The M5's
+report changes only at the unused exterior level 2.
+
+In `rbase` and `warm`, run the reverse order above on the Giulia,
+M5, Peel and 1986 Audi. Each car's cold and warm 5/5/5 chunks
+match byte for byte within each build. Its middle 3/4/5 chunk
+matches the separate default build. Both M5 cabin sides now keep
+all 97 triangles on the correct door at 5/5/5. All three Peel
+chunks are identical across the change, and all three Audi right
+pane link sets agree. The two orders test cache reuse deliberately,
+independently of whether the default car needs a size retry.
