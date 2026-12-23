@@ -111,13 +111,16 @@ def _waves(records):
     return result
 
 
-def _rpm_bindings(p):
+def _bindings(p):
     # PMLB +48 counts instrument GUID / start / span entries. Empty lists
     # omit the stride (research/fh4-audio.md, FMOD event and wave references).
-    if len(p) == 50 and _short(p, 48) >> 1 == 0:
+    if len(p) < 50:
+        raise ValueError("Truncated PMLB header")
+    count = _short(p, 48) >> 1
+    if not count and len(p) == 50:
         return ()
-    if len(p) < 52 or _short(p, 50) != 24 or 52 + 24 * (_short(p, 48) >> 1) != len(p):
-        raise ValueError("Invalid EngineRPM layer table")
+    if not count or len(p) != 52 + 24 * count or _short(p, 50) != 24:
+        raise ValueError("Invalid PMLB instrument table")
     return struct.iter_unpack("<16sff", p[52:])
 
 
@@ -129,7 +132,7 @@ def _layers(bank):
         p = _records(raw)[b"PMLB"][0]
         if params.get(p[16:32]) != "EngineRPM":
             continue
-        for key, start, span in _rpm_bindings(p):
+        for key, start, span in _bindings(p):
             if key not in waves:
                 continue
             stream, param, rpm = waves[key]
@@ -200,18 +203,18 @@ def _emission(event):
 
 
 def _exhaust_instruments(records):
-    """RPM instruments on a local exhaust event, identified by its parameter lists."""
+    """Instruments belonging exclusively to one local exhaust event."""
     params = {r[:16]: _parameter(r) for r in records[b"PRMB"]}
     events = {e[:16] for e in records[b"EVTB"]}
     parameters = defaultdict(set)
     owners = defaultdict(set)
     for raw in records[b"PMLO"]:
         p = _records(raw)[b"PMLB"][0]
-        param, owner = params.get(p[16:32]), p[32:48]
-        parameters[owner].add(param)
-        if param == "EngineRPM":
-            for key, _, _ in _rpm_bindings(p):
-                owners[key].add(owner)
+        owner = p[32:48]
+        parameters[owner].add(params.get(p[16:32]))
+        # PG triggers can be Throttle alone even for shared EngineRPM waves.
+        for key, _, _ in _bindings(p):
+            owners[key].add(owner)
     # The car event itself exposes both parameters. Only the local exhaust
     # event has ExhaustUpgradeLevel alone (research/fh4-audio.md, Exhaust routing).
     exhaust = {

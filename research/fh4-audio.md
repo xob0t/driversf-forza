@@ -310,21 +310,28 @@ in each family. Compare the first and last values of the Throttle
 property in “Throttle routing”. A falling curve alone cannot establish
 an off-load trigger.
 
-| Family | Rising | Falling | Equal endpoints | No matching curve |
-| --- | ---: | ---: | ---: | ---: |
-| Engine | 383 | 197 | 85 | 77 |
-| Intake | 731 | 0 | 0 | 2 |
-| Exhaust | 197 | 5 | 0 | 0 |
+| Family | Rising | Falling | One point | Two equal values | No matching curve |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Engine | 383 | 197 | 64 | 21 | 77 |
+| Intake | 731 | 0 | 0 | 0 | 2 |
+| Exhaust | 197 | 5 | 0 | 0 | 0 |
 
 The five falling exhausts share one of the 83 banks with a single
 eligible exhaust name. In `PG_BEN_ContinentalGTS_13`, grouping by name
 alone hides the rising sibling.
 
 **Reconstruct the parent.** Join the PG instrument (EVIB +0) to the
-EngineRPM entries described in “FMOD event and wave references”.
-Group all PMLB lists by the owning local EVTB (+32 in PMLB), including
-empty lists. Resolve PMLB +16 to PRMB. Of the following two parameters,
-all 315 resolved car events have both, 314 local exhaust events have
+entries of every PMLB, regardless of trigger parameter. Across all
+316 PG banks the 23,726 empty lists are 50 bytes and the 3,437
+populated lists each have the 24-byte stride described in “FMOD
+event and wave references”. All 4,720 EVIB IDs resolve within their
+bank to exactly one local EVTB via PMLB +32, even when an instrument
+has several triggers. The other 341 instrument IDs match exactly
+the set of PG wave instruments (WAIB +0) in their respective banks.
+
+Group all PMLB lists by owner, including empty lists. Resolve
+PMLB +16 to PRMB. Of the following two parameters, all 315 resolved
+car events have both, 314 local exhaust events have
 only the first and 315 local engine events have only the second.
 
 * `ExhaustUpgradeLevel` — `47c80c41ada5334f8cb067e26780479e`
@@ -333,13 +340,26 @@ only the first and 315 local engine events have only the second.
 The calling EVIB's parameter references (count u16(+36) >> 1,
 24-byte entries from +40, parameter ID at entry +4) agree with the
 parent classification for all 1,263 shared module placements with
-direct RPM waves. An OVERRUN sibling occurs on 313 exhaust parents
-and zero engine parents. All 548 eligible exhaust names fall under
-exhaust parents, all 319 engine names and 311 of 312 intake names
-under engine parents, counting placements. Treat an intake placement
-as exhaust when it has one EngineRPM owner and that local event has
-the exhaust parameter alone of the two. Keep the existing unique
-rising choice within each family.
+direct RPM waves in the 315 routed banks. An OVERRUN sibling occurs on
+313 exhaust parents and zero engine parents.
+
+| Placement by leaf name | PG EngineRPM trigger | Any PG trigger | Exhaust parent | Engine parent |
+| --- | ---: | ---: | ---: | ---: |
+| Eligible exhaust | 544 | 548 | 548 | 0 |
+| Engine | 319 | 319 | 0 | 319 |
+| Intake | 312 | 312 | 1 | 311 |
+| Excluded | 84 | 84 | 84 | 0 |
+| Total | 1259 | 1263 | 633 | 630 |
+
+In both `PG_AUD_RS3_11` and `PG_AUD_SportQuattro_83`, the PG
+placements of `5T3_S60R_Exhaust_B` and `5T1_S40_Exhaust` have only
+a Throttle trigger (0..1.00001). The shared events still have direct
+EngineRPM waves. Restrict wave extraction to EngineRPM in the shared
+banks. For PG ownership, require agreement across all populated
+lists referencing the instrument. Treat an intake placement as
+exhaust only when that unique local event has the exhaust parameter
+alone of the two. Keep the existing unique rising choice within
+each family.
 
 **Bentley.** Parent `b4c34a912cbb0d44a3db016100e45cd4` has triggers
 EngineRPM 0..20000 and LOD 0..3.9. Its two module instruments each
@@ -386,4 +406,9 @@ So do the two other banks using the 300ZX layer, Buick Regal GNX and
 Porsche MecanTurbo, in `out/audit/banks-singleton-{before,after}`.
 They already select the rising BuickGN and SkylineGT-S respectively.
 vgmstream and the WEM reader agreed on all 316 loop decodes across the
-ten pairs. This is offline verification only.
+ten pairs. Checking ownership across all parameters instead of
+EngineRPM alone left the 759 source selections, 757 plans and 11,931
+loop assignments unchanged. The 15 standalone SBAK and VSVH pairs
+in `out/audit/banks-{ae1feec,joined}` were byte-identical, including
+the two Audis, I-PACE and both split-tyre cars. This is offline
+verification only.

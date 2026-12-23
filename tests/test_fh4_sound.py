@@ -25,6 +25,13 @@ def _param(key, name):
     return _chunk(b"PRMB", key + bytes(5) + struct.pack("<H", len(name)) + name)
 
 
+def _param_list(owner, param, *instruments):
+    data = bytes(16) + param + owner + struct.pack("<H", 2 * len(instruments) + 1)
+    if instruments:
+        data += struct.pack("<H", 24) + b"".join(i + struct.pack("<ff", 0, 1) for i in instruments)
+    return _list(b"PMLO", _chunk(b"PMLB", data))
+
+
 BANK = Path("GLB.bank")
 LAYER = fev.Layer(BANK, 4, 900, 1500, 1234)
 
@@ -60,22 +67,16 @@ class TestBank(unittest.TestCase):
         intake, load, coast, bus = (bytes([i]) * 16 for i in range(6, 10))
         names = {car: "event:/Master/Cars/X", intake: "A_Intake", load: "B_Intake_Stereo_A", coast: "C_Exhaust"}
 
-        def param_list(owner, param, *instruments):
-            data = bytes(16) + param + owner + struct.pack("<H", 2 * len(instruments) + 1)
-            if instruments:
-                data += struct.pack("<H", 24) + b"".join(i + struct.pack("<ff", 0, 20000) for i in instruments)
-            return _list(b"PMLO", _chunk(b"PMLB", data))
-
         data = b"".join(_chunk(b"EVTB", key) for key in (car, engine, exhaust))
         data += (
             _param(rpm, b"EngineRPM")
             + _param(eng_level, b"EngineUpgradeLevel")
             + _param(exh_level, b"ExhaustUpgradeLevel")
         )
-        data += param_list(engine, eng_level) + param_list(exhaust, exh_level)
-        data += param_list(car, eng_level) + param_list(car, exh_level)
+        data += _param_list(engine, eng_level) + _param_list(exhaust, exh_level)
+        data += _param_list(car, eng_level) + _param_list(car, exh_level)
         a, b, c = (bytes([i]) * 16 for i in range(10, 13))
-        data += param_list(engine, rpm, a) + param_list(exhaust, rpm, b, c)
+        data += _param_list(engine, rpm, a) + _param_list(exhaust, rpm, b, c)
         for instrument, event, group in ((a, intake, bus), (b, load, bus), (c, coast, bytes(16))):
             data += _list(b"EVIT", _chunk(b"EVIB", instrument + event), _chunk(b"INST", bytes(83) + group))
         with (
@@ -91,15 +92,28 @@ class TestBank(unittest.TestCase):
             self.assertNotIn("Exhaust", fev.sources(Path("audio"), "X")[1])
             rising.return_value = [bus]
             # Conflicting owners or both parameters leave the original singleton intact.
-            for extra in (param_list(car, rpm, b), param_list(exhaust, eng_level)):
+            for extra in (_param_list(car, rpm, b), _param_list(exhaust, eng_level)):
                 project.return_value = data + extra
                 self.assertEqual(fev.sources(Path("audio"), "X")[1]["Exhaust"][0], names[coast])
 
-    def test_empty_and_truncated_rpm_list(self):
+    def test_exhaust_owner_across_parameters(self):
+        exhaust, other, unknown, level, rpm, throttle = (bytes([i]) * 16 for i in range(6))
+        only, both, conflict, orphan = (bytes([i]) * 16 for i in range(6, 10))
+        data = _chunk(b"EVTB", exhaust) + _chunk(b"EVTB", other)
+        data += _param(level, b"ExhaustUpgradeLevel") + _param(rpm, b"EngineRPM") + _param(throttle, b"Throttle")
+        data += _param_list(exhaust, level) + _param_list(unknown, level)
+        # The Volvo exhaust modules in the RS3 and Sport Quattro banks have only a Throttle trigger.
+        data += _param_list(exhaust, throttle, only, both) + _param_list(exhaust, rpm, both, conflict)
+        data += _param_list(other, throttle, conflict) + _param_list(unknown, rpm, orphan)
+        self.assertEqual(fev._exhaust_instruments(fev._records(data)), {only, both})
+
+    def test_empty_and_malformed_parameter_lists(self):
         empty = bytes(48) + struct.pack("<H", 1)
-        self.assertEqual(list(fev._rpm_bindings(empty)), [])
-        with self.assertRaisesRegex(ValueError, "EngineRPM layer table"):
-            fev._rpm_bindings(bytes(48) + struct.pack("<H", 3))
+        self.assertEqual(list(fev._bindings(empty)), [])
+        one = bytes(48) + struct.pack("<H", 3)
+        for p in (empty[:-1], one, one + struct.pack("<H", 16) + bytes(24), one + struct.pack("<H", 24) + bytes(23)):
+            with self.subTest(p=p), self.assertRaisesRegex(ValueError, "PMLB"):
+                fev._exhaust_instruments(fev._records(_list(b"PMLO", _chunk(b"PMLB", p))))
 
     def test_exhaust_token(self):
         self.assertEqual(fev._emission("event:/Modules/X_EXH_accell"), "Exhaust")
