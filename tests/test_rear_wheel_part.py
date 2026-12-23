@@ -7,9 +7,13 @@ research/wheels.md "Rear wheel parts"); no game files needed.
 from __future__ import annotations
 
 import struct
+from unittest.mock import patch
+
+import numpy as np
 
 from dsfforza.convert import forza2dsf
 from dsfforza.formats import chnk, upvh
+from dsfforza.formats import vehicle_mesh as vm
 from dsfforza.formats.vehicle_mesh import child
 from dsfforza.game import car_render
 
@@ -94,6 +98,17 @@ def test_render_full_wheels_need_a_hub_but_no_lod_link():
     assert car_render._wheel_part_hubs(h, [EXT_WHEEL], kind=2) == {0: [2, 3]}
 
 
+def test_render_does_not_instance_unlinked_parts_or_cabin_at_hubs():
+    h = upvh.parse(_hierarchy([WHEEL] * 4, [EXT_WHEEL] * 4, HUBS))
+    h.records[0].lod_link = -1
+    h.records[1].lod_link = 4
+    h.records[2].wheel = 4
+    parts = car_render._wheel_part_hubs(h, [EXT_BODY, EXT_WHEEL], kind=2)
+    assert car_render._wheel_instances(HUBS, parts, 0, kind=2) == []
+    assert car_render._wheel_instances(HUBS, parts, 1, kind=2) == [HUBS[3]]
+    assert car_render._wheel_instances(HUBS, parts, 1, kind=1) == []
+
+
 def _leaf(tag: str, data: bytes) -> chnk.Entry:
     e = chnk.Entry(tag, 0, len(data), 1, 2, None)
     e.payload = data
@@ -123,6 +138,40 @@ def _host(rear_wheel: bytes = WHEEL, rear_ext: bytes = EXT_WHEEL):
 
 def _payload(vehc: chnk.Entry, tag: str) -> bytes:
     return child(child(vehc, "NONR"), tag).payload
+
+
+def test_render_only_instances_record_named_parts():
+    # One triangle per part. A chassis can contain tyre material (162) and
+    # a gauge can use stride 20 (287). Neither belongs on the hubs.
+    hierarchy = _hierarchy([WHEEL] * 4, [EXT_WHEEL] * 4, HUBS)
+    kinds = {}
+    for kind, mask, ids in [(0, 4, [BODY, WHEEL, _sub(7)]), (2, 2, [EXT_BODY, EXT_WHEEL, _sub(8)])]:
+        modl = _modl([(uid, [(mask, [_sub(n)])]) for n, uid in enumerate(ids)])
+        vehc = _vehc(_leaf("UPVH", hierarchy), _leaf("MODL", modl))
+        drsp = chnk.Entry("DRSP", 0, 0, 2, 4, None, children=[])
+        vehc.children.append(chnk.Entry("MDXN", 0, 0, 2, 4, None, children=[drsp]))
+        kinds[kind] = vehc
+    mesh = vm.Mesh()
+    mesh.index_buffers[b"i"] = struct.pack("<3H", 0, 1, 2)
+    for n, (stride, material) in enumerate([(32, forza2dsf.TYRE), (32, b"rim"), (20, b"dial")]):
+        uid = _sub(n)
+        data = b"".join(struct.pack("<4h", x, y, 0, 4096).ljust(stride, b"\0") for x, y in [(0, 0), (1, 0), (0, 1)])
+        mesh.vertex_buffers[uid] = vm.VertexBuffer(uid, 3, stride, [vm.VertexElement(0, 4, 1, 0, 0)], data)
+        mesh.submodels.append(vm.SubModel(uid, material, uid, 0, b"i", 0, 3))
+    with (
+        patch.object(vm, "load", return_value=(None, mesh)),
+        patch.object(car_render, "paint_colour", return_value=car_render.Paint.flat((0, 0, 0))),
+        patch.object(car_render, "_rest_hubs", side_effect=lambda _stream, _full, hubs: hubs),
+    ):
+        for kind, entry in [(0, "full"), (2, "exterior")]:
+            mesh.parts = vm.parse_modl(_payload(kinds[kind], "MODL"), mesh.submodels)
+            scene = car_render._build_scene(
+                None, None, [], kinds, {0: 0, 2: 2}, None, {}, {}, {}, {}, interior=False, entry=entry
+            )
+            # Full skips secondary non-wheel parts. Exterior draws the gauge once in car space.
+            assert scene.info["wheel"].tolist() == [False] + [True] * 4 + ([False] if entry == "exterior" else [])
+            np.testing.assert_allclose(scene.pos[1:5, 0], HUBS)
+            assert not scene.pos[~scene.info["wheel"], 0].any()
 
 
 def test_add_modl_part_copies_the_part_and_keeps_the_others():
