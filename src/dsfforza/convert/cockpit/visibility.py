@@ -326,13 +326,10 @@ NEAR_PLANE = 0.01  # m, cube-face near plane for the visibility pass
 # - 0x005b84c2..0x005b8870: 3D G-force sway vector is clamped to Euclidean norm
 #   <= [0x00f08c88] = 0.10 m, with vertical component scaled by 1 + [0x00f08c94]
 #   = 1 + (-1.7) = -0.7 (|dx| <= 0.10 m, |dy| <= 0.07 m, |dz| <= 0.10 m).
-# - 0x005b8a3e..0x005b8b06: speed pullback shifts backward (-forward = +z Forza)
-#   by p542 * speed_frac * (1 - look_frac) on top of sway; across 150 vanilla hosts
-#   p542 is 0.125..0.275 m (default 0.20 m, 12 hosts > 0.20 m; with 3 more via p583,
-#   15 hosts have max(p542, p583) > 0.20 m, max 0.275 m on host 286).
-# - 0x005b8180..0x005b82a7: sideways look shifts backward by clamp(-look, 0, 1) * p583
-#   (0.0..0.25 m, median 0.20 m), mutually exclusive with speed pullback via (1 - look_frac),
-#   so per-host backward travel is max(p542, p583) combined with G-force sway.
+# - 0x005b8a3e..0x005b8b06: the separate speed term p542 * speed_frac * (1 - look_frac)
+#   vanishes at full look. Retain the existing rearward samples pending a moving check.
+# - 0x005b8159..0x005b82a7: right look advances along neutral forward by
+#   clamp(-look, 0, 1) * p583. Confirmed in both seats (research/cockpit.md, #937).
 # - 0x005b6c20: collision-spring clamp keeps x=0, y in [-p462, +p461] = +-0.125 m,
 #   z in [-p418, +p419] = [-0.30, +0.125] m; longitudinal surge 0x005b6a50 params
 #   (p442/446/447/449/450) are 0 on 150/150 vanilla hosts.
@@ -343,11 +340,10 @@ SPEED_PULLBACK_MAX = 0.275  # 150-host max of max(p542, p583) (host 286)
 
 
 def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, float]]:
-    """Cockpit head-motion envelope (Forza space, m) derived from Driver.exe 1.04:
-    G-force sway (+-0.10 X/Z, +-0.07 Y) at rest and combined with the host's backward
-    pullback max(p542, p583) (falling back to the 150-host max 0.275 m when no VO3D
-    is given)."""
+    """Forza-space eye samples in metres. Keep the sway and rearward samples
+    and add the parked full-right eye when the host is known."""
     pullback = SPEED_PULLBACK_MAX
+    p583 = 0.0
     if vo3d_data is not None:
         from dsfforza.formats.vo3d import VO3D
 
@@ -377,6 +373,10 @@ def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, flo
                 (0.0, -dy, pb),
             ]
         )
+    # camera_params sets a level target along DSF +Z, hence Forza -Z for either seat.
+    right_eye = (0.0, 0.0, -round(p583, 6))
+    if right_eye not in offsets:
+        offsets.append(right_eye)
     return offsets
 
 
