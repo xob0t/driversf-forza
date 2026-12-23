@@ -798,7 +798,29 @@ def insert_panels(parts, panes):
     return panels
 
 
-def driver_binding(kind, part, mat, name, tech):
+# int_simpleglass CBMP bytes 0, 16, 20 and 24 in the clear Gauges pass
+# (0x1c). The shader uses (1 - CB0[0][1].y) * tint in transmission.
+# See #967 for the source survey and vanilla Zonda's chassis-linked cover.
+CLEAR_GAUGE_GLASS = {
+    GLASS_TINT: (1.0, 1.0, 1.0, 1.0),
+    1087173465: 0.25,
+    3255745165: float(np.float32(0.02)),
+    3179414405: 1.0,
+}
+
+
+def driver_binding(kind, part, mat, name, tech, *, render_pass=None):
+    if (
+        kind == "Gauges"
+        and part == "glassgaugecluster"
+        and tech == "interior"
+        and render_pass == 0x1C
+        and mat.params.shader_name == "int_simpleglass"
+        and {key: getattr(p, "value", None) for key, p in mat.params.parameters.items()} == CLEAR_GAUGE_GLASS
+    ):
+        # Surface only. Keep the chassis link in glass_link, independent
+        # of the windscreen's crack state. The exterior keeps its own role.
+        return "glassgaugecluster_fh4", "glass"
     if tech == "detail_glass_fh4":
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.
@@ -1750,7 +1772,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
-                section, material = driver_binding(kind, part, mat, name, tech)
+                section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass)
                 add(cabin, section, 0, material, vertices, indices)
                 if decoded is not None:
                     start = decoded[2]

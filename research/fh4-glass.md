@@ -348,6 +348,81 @@ but took the windscreen record in body. See
 The cockpit glass is neutral and cannot reproduce the exterior tint
 and mask. Emitter roles are unchanged.
 
+### Clear instrument covers (#967, confirmed static and VM trial)
+
+The stock Clio 197 has a separate 74-triangle cover over the dials.
+Its material `ID01_gls_clear|glassgaugecluster_a` falls through to opaque
+`interior`. The DBS uses `Glass` for the same program over its clock.
+Both source meshes also draw outside. Only change the driver binding
+for `Gauges`, normalised part `glassgaugecluster`, pass 0x1c, shader
+`int_simpleglass`, with the complete clear parameter set below and
+the existing `interior` role.
+
+| int_simpleglass.shaderbin CBMP | Key | Byte | Stored value |
+| --- | ---: | ---: | --- |
+| 0x646 | 421910975 | 0 | (1, 1, 1, 1) |
+| 0x65c | 1087173465 | 16 | 0.25 |
+| 0x672 | 3255745165 | 20 | float32(0.02) |
+| 0x688 | 3179414405 | 24 | 1 |
+
+The end of `int_simpleglassCarLightScenario.pc.pso` computes a
+transmission term from the tint and the scalar at byte 20.
+
+```text
+add r0.z, l(1.000000), -CB0[0][1].y
+mul r1.xyz, r0.zzzz, CB0[0][0].xyzx
+mul r1.xyz, r0.xxxx, r1.xyzx
+mad r0.yzw, r1.xxyz, r0.yyyy, l(0, -1, -1, -1)
+mad o1.xyz, CB3[4][28].wwww, r0.yzwy, l(1, 1, 1, 0)
+```
+
+Further factors affect the output, so 0.02 alone cannot specify opacity.
+The same shader occurs on tinted indicators. Of 262 `int_simpleglass`
+driver draws on Gauges across 759 players, 229 have the cluster part
+and 224 of those have this quartet. Keep the 140 skipped, three `detail_glass_clear`
+and one chrome binding unchanged. The 80 opaque bindings account for
+6,699 source triangles on 80 cars.
+
+DSF has a vanilla instrument cover on the Zonda Cinque (232). From
+the head camera, rays to the unique vertices and triangle centres of
+`Digital_Dials` intersect ten `GLOBAL_Glass_LOD5` faces 1.82–4.71 mm
+ahead of the display (278/278 samples, versus 0/150 on `Dials`).
+They have UID `0012cc8576953429`, stride 28 and chassis s9 (0,0,0,1).
+Use the existing cockpit `glass` technique on `glassgaugecluster_fh4`.
+Its `/lamp/` surface group gets no donor cracks, shards or windscreen
+cut. The section keeps the default chassis link. The Clio and DBS use
+the ordinary DSF surface mapping. All 304 packed corner and centroid
+samples pass the blue-channel discard at mip zero in glass bands 0–2
+and fail in band 3. This tests the UVs independently of the runtime
+chassis damage state.
+
+The [source projections and VM trial](https://github.com/xob0t/driversf-forza/issues/967#issuecomment-7979127142)
+cover the same 80 bindings as the current survey. From the wheel-derived
+eye, 73 covers have an analogue target, 34 digital, 29 both (78 distinct).
+Only 76 have one inside a straight-ahead 70° horizontal view and 77
+at 100°. The Racing Puma also has eight opaque `Dash/glassgaugepod`
+triangles matching the Gauges cover within 13 micrometres. This leaves
+the duplicate in place. The drift 370Z's three circles face carbon fibre.
+The DBS clock appears in a tilted detail view. Its downward slope of
+0.678 exceeds the 0.670 vertical half-extent at 100° horizontal, 16:9.
+
+VM1 runs `vm1-20261223-071012` and `vm1-20261223-071331` compared
+0a2c709d with an in-memory trial. The Clio scales and lower car graphic
+became visible, both main needles moved from rest to 20 mph and the
+cover stayed clear through the visual damage sequence. The scales
+are faint at night. The upper display remains blank (#935). The Mazda
+left the cockpit view during damage. The probe did not measure the
+chassis crack state.
+
+Rebuilt the Clio, DBS and MX-5 in that order on 074b24e1 before and
+after this change. All six kind 1 payloads match their respective VM
+archives byte for byte. Only the Clio and DBS cockpit entries change
+within the new pair, gaining 74 and two glass faces. The original
+glass UV, s9 and s12 data and DashboardInstrument buffers match.
+The Clio lower display goes from zero to 754 visible pixels at the
+1280 × 720 report eye and 8,064 in the tilted 720 × 400 detail.
+See `out/glass967/{scope,confirm,more,bands,views}.log`.
+
 ### Diffuse swatches and checks
 
 The opaque limo program has reflection but no diffuse base. Match
