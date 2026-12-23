@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from dsfforza.convert import dsf_materials as dm
-from dsfforza.convert import fh4, lamp_shaders, lights
+from dsfforza.convert import fh4, fh4_lamps, lamp_shaders, lights
 from dsfforza.convert import forza_materials as fm
 
 
@@ -20,7 +20,46 @@ def glass(name, shader="glm_ch1bumpglass"):
     return Obj(name=name, params=Obj(shader_name=shader, parameters={fh4.GLASS_TINT: tint}))
 
 
+def patterned_glass():
+    # RSX glassRTL, gls_amber. The second colour is white.
+    fields = {
+        1833211687: Obj(value=(1.0, 0.3613068163394928, 0.0, 1.0)),
+        4104581414: Obj(value=(1.0, 1.0, 1.0, 1.0)),
+        1037986871: Obj(value=False),
+        fh4_lamps.EMISSIVE_ENABLED: Obj(value=False),
+    }
+    return Obj(name="gls_amber", params=Obj(shader_name="gls_ch1normmaskglossch2norm", parameters=fields))
+
+
 class LampLenses(unittest.TestCase):
+    def test_passive_pattern_uses_first_colour_on_lamp_covers_only(self):
+        mat = patterned_glass()
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "detail_glass_fh4")
+        mat.name = "unlabelled"
+        self.assertEqual(fh4.role("PrimaryLights", "lenslhl", mat), "detail_glass_fh4")
+        self.assertEqual(fh4.role("PrimaryLights", "headlightlbulbs", mat), "dsf_trim_art")
+        self.assertEqual(fh4.role("Platform", "glassrtl", mat), "dsf_trim_art")
+        sheet = fh4.Sheets(None)
+        sheet.uv(mat, None, 0, 3, lamp_lens=True)
+        self.assertEqual(list(sheet.cells), [(255, 162, 0)])
+        mat.name = "reverse"
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "reverse_light")
+        mat.name = "gls_patternch1_003"
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "glass")
+
+    def test_pattern_requires_both_switches_off_and_a_tint(self):
+        for key in (1037986871, fh4_lamps.EMISSIVE_ENABLED, 1833211687):
+            with self.subTest(key=key):
+                mat = patterned_glass()
+                if key != 1833211687:
+                    mat.params.parameters[key].value = True
+                    self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "dsf_trim_art")
+                del mat.params.parameters[key]
+                self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "dsf_trim_art")
+        ascari = glass("gls_colored_turn_00", "glm_ch1_illuminatingglass_ch1mask")
+        ascari.params.parameters[fh4_lamps.EMISSIVE_ENABLED] = Obj(value=True)
+        self.assertEqual(fh4.role("PrimaryLights", "glassrhl", ascari), "dsf_trim_art")
+
     def test_only_lamp_glass_with_a_bound_tint(self):
         for shader in fh4.LENS_SHADERS:
             with self.subTest(shader=shader):

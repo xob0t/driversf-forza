@@ -128,6 +128,56 @@ native optics (126 textured, 10 swatches). The full RX-7 build in
 `out/fh4-systems/rx-verified.log` reports one lights#fh4 region at 1.000x
 and zero lint problems.
 
+## Passive patterned covers (#926, confirmed static)
+
+On the RSX the amber cover in front of the rear indicator used opaque
+trim. The material uses a different tint binding from the six shaders
+above. In `gls_ch1normmaskglossch2norm.shaderbin` the first two CBMP
+records at 0x766 and 0x77c bind 1833211687 and 4104581414 to bytes 0
+and 16. Hash 1037986871 is at byte 208, and 200487307 at byte 248.
+In the matching `CarLightScenario.pc.pso`, T18[28].r interpolates the
+two colours. CB0[0][13].x selects the result or the first colour alone.
+
+```text
+sample r0.x, v0.xyxx, T18[28].xyzw, S1[1]
+add r0.yzw, -CB0[0][0].xxyz, CB0[0][1].xxyz
+mad r0.yzw, r0.xxxx, r0.yyzw, CB0[0][0].xxyz
+ine r1.xyzw, l(0, 0, 0, 0), CB0[0][13].xyzw
+ieq r1.xyzw, r1.xyzw, l(-1, -1, -1, -1)
+if_nz r1.x
+  mov r2.xyz, r0.yzwy
+else
+  mov r2.xyz, CB0[0][0].xyzx
+endif
+```
+
+The last four RGB operations producing o1 multiply r2.xyz by the
+view and scene terms as in the source tint section. Independently,
+CB0[0][15].z enables an indexed emission term. The branch on r13.z
+uses [12].x to read the controller, or writes zero to r6.xyz when
+disabled. Require both switches present and false. Only replace
+otherwise opaque trim on glass or lens parts of the two light groups.
+Use the first colour with the existing native multiply and reflection
+passes. For the RSX `glassRTL` this predicts linear (1, 0.3613068, 0),
+or sRGB (255, 162, 0) before compression.
+
+Of the 759 player scenes, 40 have this shader in the selected lamp
+groups. Replay both views on those 40 against the existing bindings.
+The only changes are 243 opaque trim draws on 17 cars (17,666 source
+triangles), all pass 0x3c, none in the cockpit. The five exterior
+detail levels have 65, 54, 44, 42 and 38 changes respectively. The
+E39 M5 only changes at levels 2 through 4. All seven distinct tints
+produce the expected swatches. The 20 turn and 10 reverse draws of
+this shader retain their assigned functions. See `out/passive/selected.json`
+and `survey.log`.
+
+The Ascari's `glm_ch1_illuminatingglass_ch1mask` has its own emission
+on both front turn covers. Its [12].x switch is on and [10].x reads
+index 70. T13[23] (1156339763) supplies the radial and gradient masks,
+both nonzero at every triangle centroid. The two covers still need a
+separate emitting glass path. See `out/vis/binding.log` and
+`out/vis/masks.log`.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients
