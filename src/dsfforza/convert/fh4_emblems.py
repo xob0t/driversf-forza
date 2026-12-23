@@ -300,7 +300,9 @@ def _embossed_layout(uv, w, h):
     """Keep the whole sheet's sampling grid at every mip (research/fh4-paint.md)."""
     scale = _last_mip_scale(w, h)
     block = 4 * scale
-    pixels = uv * (w, h)
+    # Translate the three packed corners together. The periodic shift
+    # preserves gradients and _apply_layout records each triangle's offset.
+    pixels = (uv - np.floor(uv[:, :1])) * (w, h)
     # Include both bilinear taps at the last mip. Align to complete BC3
     # blocks there so every box filter and every alpha palette sees the
     # same texels as on the original sheet, including at finer mips.
@@ -310,7 +312,12 @@ def _embossed_layout(uv, w, h):
     if size == (w, h):
         return None
     origin = np.minimum(lo, (w - size[0], h - size[1]))
-    return *size, (pixels - origin) / size, [(origin, size, (0, 0))]
+    mapped = (pixels - origin) / size
+    # A negative UV near zero can lose precision after translation.
+    # In that case keep the original UVs and let DSF wrap the full sheet.
+    if not np.array_equal(mapped.astype(np.float16), mapped):
+        return None
+    return *size, mapped, [(origin, size, (0, 0))]
 
 
 def _crop(data, routes, *, embossed=False):
@@ -340,20 +347,24 @@ def _crop(data, routes, *, embossed=False):
     return header + data[dds.DDS_HEADER_SIZE : BLOCK_START] + dst.tobytes()
 
 
-def _whole_sheet_fits(uv, w, h):
-    # Check the widest bilinear footprint before and after UV packing.
+def _fits_one_tile_per_triangle(uv, w, h):
+    # CH1 t16 uses s1 (LinearWrap) and FORZA_Decal wraps on both axes.
+    # Check the same tile before and after packing. A triangle crossing
+    # its boundary still needs separate treatment (research/fh4-paint.md).
     scale = _last_mip_scale(w, h)
     w, h = w // scale, h // scale
-    if not uv.size or (np.minimum(uv, 1 - uv) * (w, h) < 0.5).any():
+    tile = np.floor(uv[:, :1])
+    local = uv - tile
+    if not uv.size or (np.minimum(local, 1 - local) * (w, h) < 0.5).any():
         return False
-    packed = uv.astype(np.float16).astype(np.float32)
+    packed = uv.astype(np.float16).astype(np.float32) - tile
     return (np.minimum(packed, 1 - packed) * (w, h) >= 0.5).all()
 
 
 def _embossed_draws(binding, draws):
-    """Keep draws independent of the unresolved t16 address mode (#919)."""
+    """Require every triangle in a draw to fit its own repeat of the mask."""
     h, w = struct.unpack_from("<II", binding.mask, 12)
-    return {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _whole_sheet_fits(uv, w, h)}
+    return {sid: (uv, lod) for sid, (uv, lod) in draws.items() if _fits_one_tile_per_triangle(uv, w, h)}
 
 
 def _groups(artwork, sections, lods):

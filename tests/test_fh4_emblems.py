@@ -566,16 +566,18 @@ class WheelEmblems(unittest.TestCase):
             self.assertEqual(plan.textures["wheel_emblem.0"], previous.textures["wheel_emblem.0"])
             self.assertEqual(installed_uids(plan, "wheel_emblem.0"), installed_uids(previous, "wheel_emblem.0"))
 
-    def test_embossed_uncropped_requires_the_bilinear_footprint_inside_the_sheet(self):
+    def test_embossed_uncropped_requires_the_bilinear_footprint_inside_one_tile(self):
         sections = {}
         binding = fh4_emblems.image(self.ns, embossed())
-        # 8 by 4 cannot be cropped. The bottom texel centre is at V=3.5/4.
+        # 8 by 4 cannot be cropped. V=3.5/4 and V=-0.125 both address
+        # the bottom texel centre, in two different repeats.
         for lod, v in ((1, 3.5 / 4), (2, 3.75 / 4), (3, 0.25 / 4), (4, -0.125), (5, 1.01)):
             verts = [carbin.Vertex(tuple(p), (0, 0), (0.25 + p[0] / 2, v), (1, 0, 0)) for p in np.eye(3)]
             fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
         plan = decals.Plan()
         fh4_emblems.plan(plan, sections.values(), {1, 2, 3, 4, 5})
-        self.assertEqual([r.lod for r in plan.routes.values()], [1])
+        self.assertEqual([r.lod for r in plan.routes.values()], [1, 4])
+        self.assertEqual(list(plan.routes.values())[1].uv[0, 0, 1], -0.125)
 
     def test_embossed_crop_keeps_packed_uvs_and_compression_blocks_at_every_mip(self):
         w, h = 512, 256
@@ -605,14 +607,49 @@ class WheelEmblems(unittest.TestCase):
             region = src.reshape(-1, w >> (i + 2))[16 >> i : 32 >> i, 64 >> i : 96 >> i]
             np.testing.assert_array_equal(dst, region.ravel())
 
-    def test_short_sheet_crop_stays_inside_the_right_edge(self):
+    def test_short_sheet_repeated_triangles_keep_all_three_mips(self):
         # A 16-high sheet ends at mip 2. The taps span three 16-wide
         # blocks, so the power-of-two crop must start one block earlier.
-        uv = np.array([[[87, 2], [126, 2], [87, 14]]]) / (128, 16)
-        w, h, mapped, rects = fh4_emblems._embossed_layout(uv, 128, 16)
-        self.assertEqual((w, h), (64, 16))
-        np.testing.assert_array_equal(rects[0][0], (64, 0))
-        np.testing.assert_array_equal(mapped * (w, h) + (64, 0), uv * (128, 16))
+        header = dds.dds_header(128, 16, 1, fourcc=b"DX10") + self.data[128:148]
+        binding = fh4_emblems.Embossed((220, 220, 220), header + np.random.default_rng(1).bytes(128 * 16 // 2))
+        uv = np.array([[87, 2], [126, 2], [87, 14]]) / (128, 16)
+        sections = {}
+        verts = [
+            carbin.Vertex(tuple(p), (0, 0), tuple(t + tile), (1, 0, 0))
+            for tile in ((0, 0), (2, -1))
+            for p, t in zip(np.eye(3), uv, strict=True)
+        ]
+        fh4.add(sections, "wheel", 2, "rim", verts, np.arange(6), emblem=binding)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {2})
+        (route,) = plan.routes.values()
+        for mapped in route.uv:
+            np.testing.assert_array_equal(mapped * (64, 16) + (64, 0), uv * (128, 16))
+        cropped = plan.textures[route.name]
+        full = fh4_emblems._pack(binding.rgb, binding.mask)
+        self.assertEqual(struct.unpack_from("<II", cropped, 12), (16, 64))
+        self.assertEqual(struct.unpack_from("<I", cropped, 28)[0], 3)
+        for i in range(3):
+            src = np.frombuffer(full, "V16", 128 >> (2 * i), dds.dds_size(128, 16, i))
+            dst = np.frombuffer(cropped, "V16", 64 >> (2 * i), dds.dds_size(64, 16, i))
+            np.testing.assert_array_equal(dst, src.reshape(-1, 32 >> i)[:, 16 >> i :].ravel())
+
+    def test_embossed_repeat_rejects_the_draw_if_any_triangle_straddles_a_seam(self):
+        binding = fh4_emblems.Embossed((220, 220, 220), dds.dds_header(512, 512, 1, fourcc=b"DX10"))
+        good = np.array([[2.25, -0.5], [2.5, -0.5], [2.25, -0.75]])
+        # Crossing a tile, lacking mip-3 clearance, or rounding to a
+        # seam in binary16 invalidates the whole draw.
+        for shift, u in ((0, 1.75), (0, 2 + 3.75 / 512), (30, 32 + 4 / 512)):
+            bad = good + (shift, 0)
+            bad[0, 0] = u
+            draws = {1: (good[None], 1), 2: (np.stack([good, bad]), 2)}
+            self.assertEqual(list(fh4_emblems._embossed_draws(binding, draws)), [1])
+
+    def test_repeated_crop_falls_back_if_binary16_would_change_the_gradient(self):
+        # Near zero, negative U has finer precision than its positive
+        # equivalent in the right half of the sheet.
+        uv = np.array([[[-0.25, 0.25], [-0.01, 0.25], [-0.25, 0.5]]], dtype="f2").astype(float)
+        self.assertIsNone(fh4_emblems._embossed_layout(uv, 512, 512))
 
     def test_embossed_crop_excludes_unsafe_draws_and_skips_empty_materials(self):
         w, h = 512, 256
