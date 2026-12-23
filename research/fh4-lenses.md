@@ -178,6 +178,46 @@ both nonzero at every triangle centroid. The two covers still need a
 separate emitting glass path. See `out/vis/binding.log` and
 `out/vis/masks.log`.
 
+## Black emission and constant transmission (#926, confirmed static)
+
+In `glm_ch1_illuminatingglass_ch1mask.shaderbin`, CBMP maps 4285001346
+to byte 188 ([11].w), 2614023278 to byte 16 ([1].rgb), 200487307 to
+byte 192 ([12].x) and 1227912096 to byte 160 ([10].x). In the PC
+CarLightScenario pixel shader the compare on [11].xzw puts the last
+switch, [11].w, in r2.z. After sampling T13[23] and optionally
+multiplying by T8[18], the shader executes
+
+```text
+if_z r2.z
+  mul r6.xzw, r6.xxxx, CB0[0][1].xxyz
+endif
+```
+
+With this scalar path selected and the bound colour exactly black,
+all three emission components are zero. Even with [12].x enabled, the
+controller, gain and angular factors that follow multiply zero. The
+index does not enter the decision. This proof fails for the RGB map
+branch and for any nonzero colour, including Ascari's amber turn glass.
+
+The independent transmission path uses the same fields as the glass
+transmission masks above. T9[19] is 3243737750. When [11].x is false,
+the shader copies [0].rgb (421910975) into r3.xyz. Otherwise it uses
+that tint times max(T9.r, [6].x). The final o1 calculation uses r3.xyz.
+For a minimum of one and a BC4_UNORM sample the multiplier is one at
+every UV. Check DXGI format 80 in the actual DDS header before taking
+that branch. A floating-point texture can exceed one.
+
+Replay both views of the two lamp groups across the 759 player scenes.
+Of 6,603 active glass or lens draws of this shader, 870 opaque trim
+draws have a black scalar emission term. Only 99 on 14 cars have the
+constant transmission above (8,136 source triangles, all pass 0x3c,
+none in the cockpit). The mask is off on 23. All 76 enabled masks
+with minimum one are BC4_UNORM. The five predicted swatches are
+(255,255,255), (255,30,10), (232,95,0), (255,130,30) and (240,10,10).
+The other 771 draws need variable transmission, including the Karmann
+Ghia turn covers. See `out/emitting/flatcheck.log`, `variable.log`
+and `out/zero/selected.json`.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients

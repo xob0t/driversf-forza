@@ -423,7 +423,10 @@ GLASS_TINT = 421910975
 PATTERN_GLASS = "gls_ch1normmaskglossch2norm"
 PATTERN_TINT = 1833211687
 PATTERN_MASK_ENABLED = 1037986871
-# gls_ch1glossopacityemissive CBMP/TXMP, see research/fh4-lenses.md.
+# glm_ch1_illuminatingglass_ch1mask CB0[0][1] and [11].w (fh4-lenses.md).
+EMISSION_COLOUR = 2614023278
+EMISSION_RGB_MAP = 4285001346
+# Also used by gls_ch1glossopacityemissive (CBMP/TXMP, fh4-lenses.md).
 LENS_MASK_ENABLED = 3570293091
 LENS_MASK = 3243737750
 LENS_MIN = 4148941383
@@ -452,6 +455,35 @@ def passive_pattern_lens(kind, part, mat):
         and PATTERN_TINT in fields
         and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
         and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False
+    )
+
+
+def constant_transmission(fields, sheets):
+    switch = getattr(fields.get(LENS_MASK_ENABLED), "value", None)
+    if switch is False:
+        return True
+    # max(T9.r, 1) is constant for the stock BC4_UNORM masks. Float
+    # textures can exceed one, so check the actual binding.
+    if switch is not True or getattr(fields.get(LENS_MIN), "value", None) != 1.0:
+        return False
+    path = getattr(fields.get(LENS_MASK), "path", None)
+    return bool(path and sheets is not None and sheets.bc4_mask(path))
+
+
+def zero_emission_lens(kind, part, mat, sheets):
+    # In the scalar branch the shader multiplies the mask by this RGB
+    # before the controller and angle terms. See fh4-lenses.md.
+    if mat.params.shader_name != "glm_ch1_illuminatingglass_ch1mask" or not lamp_cover(kind, part):
+        return False
+    fields = mat.params.parameters
+    colour = getattr(fields.get(EMISSION_COLOUR), "value", None)
+    return (
+        getattr(fields.get(GLASS_TINT), "value", None) is not None
+        and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is True
+        and getattr(fields.get(EMISSION_RGB_MAP), "value", None) is False
+        and colour is not None
+        and colour[:3] == (0.0, 0.0, 0.0)
+        and constant_transmission(fields, sheets)
     )
 
 
@@ -567,7 +599,7 @@ def window_role(kind, shader, part):
     return None
 
 
-def role(kind, part, mat):
+def role(kind, part, mat, *, sheets=None):
     kind = part_type(kind)
     name = mat.name.lower().split("|")[0]
     if kind == "TireCompound":
@@ -595,10 +627,10 @@ def role(kind, part, mat):
         return None
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
-    return ROLES.get(name) or fallback_role(kind, part, mat)
+    return ROLES.get(name) or fallback_role(kind, part, mat, sheets)
 
 
-def fallback_role(kind, part, mat):
+def fallback_role(kind, part, mat, sheets):
     if section_name(kind, part) in ("interior", "steering_wheel"):
         return "interior"
     if getattr(mat, "primary_paint", False):
@@ -607,7 +639,7 @@ def fallback_role(kind, part, mat):
     # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
     if mat.params.shader_name == "car_limotintglass":
         return "black_glass"
-    if passive_pattern_lens(kind, part, mat):
+    if passive_pattern_lens(kind, part, mat) or zero_emission_lens(kind, part, mat, sheets):
         return "detail_glass_fh4"
     return "dsf_trim_art"
 
@@ -832,6 +864,17 @@ class Sheets:
                 if name in ART and (param := mat.params.parameters.get(ART[name][0])):
                     paths[name].add(param.path.casefold())
         self.counts.update({name: len(group) for name, group in paths.items()})
+
+    def bc4_mask(self, path):
+        try:
+            dds = self.ns["Texture"].from_path(path)
+        except KeyError:
+            return False  # unresolved library reference
+        if dds is None:
+            return False
+        data = dds.buffer
+        # DDS_HEADER_DXT10.dxgiFormat at byte 128, DXGI_FORMAT_BC4_UNORM.
+        return data[84:88] == b"DX10" and data[128:132] == struct.pack("<I", 80)
 
     def texture(self, path):
         dds = self.ns["Texture"].from_path(path)
@@ -1463,7 +1506,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
             )
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
-            tech = role(kind, part, mat)
+            tech = role(kind, part, mat, sheets=sheets)
             if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
                 name = panels.get(pane_position(part, mat.params.shader_name), name)
             if not tech or tech.startswith("blur"):
