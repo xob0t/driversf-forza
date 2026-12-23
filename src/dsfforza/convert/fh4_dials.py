@@ -2,13 +2,14 @@
 
 import io
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
 
 from dsfforza.convert import paint
 from dsfforza.convert.damage.parts import part_components_arrays
+from dsfforza.formats import carbin
 
 
 @dataclass
@@ -187,6 +188,38 @@ class PrivateGauge:
         if not (np.abs(corners) <= np.finfo(np.float16).max).all():
             return None
         return corners
+
+    def vertex_uv(self, mesh, reader_uv, indices):
+        corners = self.corners(mesh, reader_uv, indices)
+        if corners is None:
+            return None
+        uv = np.full((len(reader_uv), 2), np.nan)
+        uv[indices] = corners.reshape(-1, 2)
+        if np.array_equal(uv[indices], corners.reshape(-1, 2)):
+            return uv
+        return None
+
+
+@dataclass
+class DialSection(carbin.SubSection):
+    """Track UV0 by original pool index through subsets and the actual DSF weld."""
+
+    vertices: tuple = field(compare=False, repr=False)
+    offset: int = field(compare=False, repr=False)
+    uv: np.ndarray = field(compare=False, repr=False)
+
+    def dial_trace(self, pool, start, source, dest):
+        ids = np.asarray(source).reshape(-1, 3).astype(np.int64) - self.offset
+        uv = None
+        # cutout can copy the list and append decal vertices. Each retained
+        # index must still address the exact object emitted by the importer.
+        if (
+            ids.min() >= 0
+            and ids.max() < len(self.uv)
+            and all(pool[i + self.offset] is self.vertices[i] for i in np.unique(ids))
+        ):
+            uv = self.uv[ids]
+        return start, np.asarray(dest).ravel().copy(), uv
 
 
 def welded_uv(indices, corners):

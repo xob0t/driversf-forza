@@ -120,6 +120,12 @@ def run(cars, out, spec, database=None, *, previews=True):
                 forza_sound_report=reason,
                 game="FH4",
             )
+        if sheets.private_gauge is not None:
+            from dsfforza.build import fh4_dial_art
+
+            clones = fh4_dial_art.install(
+                stream, clones, report, sheets.private_gauge, folder, limits, port_car.read_capacity(args)
+            )
         report["fh4"] = {
             "specification": asdict(spec),
             "axle_layout": asdict(layout) if layout is not None else None,

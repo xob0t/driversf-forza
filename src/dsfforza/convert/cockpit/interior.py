@@ -1611,6 +1611,7 @@ def convert_interior(
     return {
         "glass_windows": glass_windows,
         "submodels": len(builder.subs),
+        **({"_dial": builder.dial_trace} if builder.dial_trace else {}),
         "vertex_bytes": vertex_bytes,
         "indices": len(builder.indices),
         "cockpit_sections": names,

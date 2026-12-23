@@ -36,6 +36,23 @@ class Builder:
     # host materials (convert shares one dict between its builders).
     layout: dict[bytes, tuple[int, int]] = field(default_factory=lambda: dict(MATERIAL_LAYOUT))
 
+    # Optional private face. Keep only the trace of the winning conversion.
+    dial_trace: list = field(default_factory=list)
+
+    def rebase_dial(self, sources):
+        """Follow the exterior panel merge. compact moved the merged draws
+        and left each discarded source's first index and base intact."""
+        mapped = []
+        for draw, group in sources:
+            first = draw.first_index
+            for sub in group:
+                for start, ids, uv in self.dial_trace:
+                    offset = start - sub.first_index
+                    if offset >= 0 and offset + ids.size <= sub.index_count:
+                        mapped.append((first + offset, ids + (sub.base_vertex - draw.base_vertex), uv))
+                first += sub.index_count
+        self.dial_trace = sorted(mapped, key=lambda t: t[0]) if len(mapped) == len(self.dial_trace) else []
+
     def split_scene_draws(self, part_lods: dict) -> None:
         """Keep every index in order while fitting DSF's 16-bit primitive count."""
         # Chiron, vm1-20261222-062410: 65,535 triangles visible, 65,536

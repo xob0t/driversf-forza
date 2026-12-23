@@ -32,7 +32,7 @@ from dsfforza.convert import (
     paint,
 )
 from dsfforza.convert.cockpit import geometry as instruments
-from dsfforza.convert.fh4_dials import GaugeCover
+from dsfforza.convert.fh4_dials import DialSection, GaugeCover, PrivateGauge
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
 from dsfforza.formats import forza_gr2 as gr
@@ -1041,6 +1041,7 @@ class Sheets:
         self.unresolved = set()
         self.printed_gauge = None
         self.gauge_window = None
+        self.private_gauge = None
 
     def plan(self, parts, panes):
         # Count actual source images before allocating any UVs. A family owns
@@ -1092,6 +1093,7 @@ class Sheets:
             # placement of inset faces and repeat only when a footprint crosses.
             self.gauge_window = gauge_window(model, mesh, image.size, (w, h))
             if self.gauge_window is None:
+                self.private_gauge = PrivateGauge.from_overflow(model, mesh, image, (w, h))
                 return
             image = self.gauge_window.repeat(image)
         # Another attachment may sample this same file with different UVs.
@@ -1345,13 +1347,15 @@ def indicator_faces(xyz, indices):
             yield "indicator_" + side, used, local
 
 
-def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None):
+def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None):
     zero = (0.0, 0.0, 0.0)
     sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
     pool = sec.lod_vertices if lod else sec.lod0_vertices
     args = tech, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, (indices + len(pool)).tolist()
     if origin is not None:
         sub = fh4_glass.DoorSection(*args, origin)
+    elif dial is not None:
+        sub = DialSection(*args, tuple(vertices), len(pool), dial)
     else:
         sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
     pool.extend(vertices)
@@ -1805,11 +1809,11 @@ class _DriverMeshes:
         self.pods = []
         self.clusters = []
 
-    def add(self, section, material, model, mesh, vertices, indices, *, origin=None):
+    def add(self, section, material, model, mesh, vertices, indices, *, origin=None, dial=None):
         if section == "glassgaugepod_fh4":
             self.pods.append(GaugeCover.read(model, mesh, vertices, indices))
             return
-        add(self.cabin, section, 0, material, vertices, indices, origin=origin)
+        add(self.cabin, section, 0, material, vertices, indices, origin=origin, dial=dial)
         if section == "glassgaugecluster_fh4":
             self.clusters.append(GaugeCover.read(model, mesh, vertices, indices))
 
@@ -1877,7 +1881,16 @@ def read_parts(
                 and kind == "Gauges"
                 and mat.params.shader_name.lower() in ("digitalgauge", "digitalgauge_clearcoat")
             )
-            decoded = decode(model, mesh, shift) if digital else None
+            face = sheets.private_gauge
+            private = (
+                face is not None
+                and mesh is face.mesh
+                and driver
+                and kind == "Gauges"
+                and tech == "interior"
+                and lods == [1]
+            )
+            decoded = decode(model, mesh, shift) if digital or private else None
             xyz, vertices, indices, heater = mesh_data(
                 model, mesh, mat, part, shift, sheets, lamp_lens=tech == "detail_glass_fh4", decoded=decoded
             )
@@ -1885,6 +1898,11 @@ def read_parts(
                 continue
             if heater:
                 tech = "cockpit_badge"
+            dial = (
+                face.vertex_uv(mesh, model.uvs[0][decoded[2] : decoded[2] + len(xyz)], indices)
+                if private and indices is decoded[3] and len(xyz) == len(decoded[0])
+                else None
+            )
             origin = fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
             if tech.startswith("indicator_") and "|" in mesh.name:
                 for side, used, local in indicator_faces(xyz, indices):
@@ -1902,14 +1920,15 @@ def read_parts(
                     indices,
                     emblem=getattr(mat, "wheel_emblem", None),
                     origin=origin,
+                    dial=dial,
                 )
             if driver and kind == "Dash" and part in inputs and part in pivots:
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
                 section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass)
-                driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin)
-                if decoded is not None:
+                driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin, dial=dial)
+                if digital:
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
