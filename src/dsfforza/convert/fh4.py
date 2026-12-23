@@ -1950,6 +1950,8 @@ def _bind_rear(inputs, spec, front, rear, *, separate_tyres, shared):
 
 
 def read_car(cars, folder, spec, *, layout=None):
+    from dsfforza.convert import fh4_spinners
+
     ns = reader()
     sheets = Sheets(ns)
     sections = {}
@@ -1986,6 +1988,7 @@ def read_car(cars, folder, spec, *, layout=None):
             archive=z,
             door_panes=door_panes,
         )
+        right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
         dials = dict(gauges(inputs, pivots, cabin))
@@ -2004,6 +2007,7 @@ def read_car(cars, folder, spec, *, layout=None):
         digital_panel=panel,
         exterior_backing=backing,
         door_panes=frozenset(door_panes),
+        right_spinners=right_spinners,
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:
