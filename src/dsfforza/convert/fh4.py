@@ -419,6 +419,10 @@ def lamp_role(kind, part, name, shader):
 # Keep emissive bulbs and LEGO's combined emitter/glass on their own routes.
 # See research/fh4-lenses.md.
 GLASS_TINT = 421910975
+# gls_ch1normmaskglossch2norm CB0[0][0] and [13].x, see fh4-lenses.md.
+PATTERN_GLASS = "gls_ch1normmaskglossch2norm"
+PATTERN_TINT = 1833211687
+PATTERN_MASK_ENABLED = 1037986871
 # gls_ch1glossopacityemissive CBMP/TXMP, see research/fh4-lenses.md.
 LENS_MASK_ENABLED = 3570293091
 LENS_MASK = 3243737750
@@ -434,12 +438,20 @@ LENS_SHADERS = {
 }
 
 
-def lens(kind, part, mat):
+def lamp_cover(kind, part):
+    return kind in ("PrimaryLights", "SecondaryLights") and part.startswith(("glass", "lens"))
+
+
+def passive_pattern_lens(kind, part, mat):
+    # The mask blends two tints. The independent [15].z switch enables
+    # indexed emission. Require both switches explicitly off.
+    fields = mat.params.parameters
     return (
-        kind in ("PrimaryLights", "SecondaryLights")
-        and part.startswith(("glass", "lens"))
-        and mat.params.shader_name in LENS_SHADERS
-        and GLASS_TINT in mat.params.parameters
+        mat.params.shader_name == PATTERN_GLASS
+        and lamp_cover(kind, part)
+        and PATTERN_TINT in fields
+        and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
+        and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False
     )
 
 
@@ -577,20 +589,27 @@ def role(kind, part, mat):
         return "cockpit_badge"
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
-    if lens(kind, part, mat):
+    if lamp_cover(kind, part) and shader in LENS_SHADERS and GLASS_TINT in mat.params.parameters:
         return "detail_glass_fh4"
     if name in {"gls_clear", "backfacinggeo"}:
         return None
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
-    fallback = "interior" if section_name(kind, part) in ("interior", "steering_wheel") else "dsf_trim_art"
-    if fallback == "dsf_trim_art" and getattr(mat, "primary_paint", False):
-        fallback = "body_fh4"
+    return ROLES.get(name) or fallback_role(kind, part, mat)
+
+
+def fallback_role(kind, part, mat):
+    if section_name(kind, part) in ("interior", "steering_wheel"):
+        return "interior"
+    if getattr(mat, "primary_paint", False):
+        return "body_fh4"
     # car_limotintglass writes only the opaque reflection target. Reuse the
     # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
-    if fallback == "dsf_trim_art" and shader == "car_limotintglass":
-        fallback = "black_glass"
-    return ROLES.get(name, fallback)
+    if mat.params.shader_name == "car_limotintglass":
+        return "black_glass"
+    if passive_pattern_lens(kind, part, mat):
+        return "detail_glass_fh4"
+    return "dsf_trim_art"
 
 
 def swatch(ns, mat):
@@ -847,7 +866,8 @@ class Sheets:
         if lamp_lens:
             # The native filter multiplies by the sampled RGB. Encode the
             # linear tint once for the Lights sRGB sampler.
-            tint = mat.params.parameters[GLASS_TINT].value
+            key = PATTERN_TINT if mat.params.shader_name == PATTERN_GLASS else GLASS_TINT
+            tint = mat.params.parameters[key].value
             if masked_lens(mat):
                 return self.lens_uv(mat.params.parameters, tint, samples)
             rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in tint[:3])
