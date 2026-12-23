@@ -1275,6 +1275,7 @@ class Texturing:
         wheel_blur: bool = False,
         *,
         pack: bool = True,
+        shared_rim=None,
     ) -> Texturing:
         """Resolve every subsection at `lods` and lay out the atlas.
         extra_solids: key -> RGBA cells to reserve as well (`solid_uv(key)`).
@@ -1289,6 +1290,11 @@ class Texturing:
         if self.atlases is None or self.filler or wheels is not None:
             self.atlases = fm.AtlasCache(self.car_dir, lod0=self.lod0)
         work = [(section, lods) for section in sections]
+        # A second brake on the same FH4 rim needs its own atlas bindings,
+        # but counting that rim twice can change the winning PaintScale on
+        # shared swatches. Keep the original rim for paint and the common
+        # blur picture (research/fh4-tyres.md).
+        rim = shared_rim if shared_rim is not None else wheels[0] if wheels is not None else None
         if wheels is not None and self.wheel_texture():
             if fm.WHEEL not in self.families:
                 self.families = tuple(self.families) + (fm.WHEEL,)
@@ -1296,7 +1302,7 @@ class Texturing:
             self.weights.setdefault(fm.WHEEL, WHEEL_WEIGHT * min(1.0, WHEEL_TEXELS / side))
             self.wheel_ids |= {id(section) for section in wheels[0]}
             work += [(section, set(wheels[1])) for section in wheels[0]]
-            self.wheel_paint = self._wheel_paint_scale(wheels[0], set(wheels[1]))
+            self.wheel_paint = self._wheel_paint_scale(rim, set(wheels[1]))
         blur_slot = None
         if wheels is not None and wheel_blur and self._has(fm.WHEEL_BLUR):
             if fm.WHEEL_BLUR not in self.families:
@@ -1448,7 +1454,7 @@ class Texturing:
                     self.planned[id(sub)] = (sub, m)
         self._plan_gloss(work)
         if blur_slot is not None:
-            ramp = self._wheel_blur_ramp(wheels[0], set(wheels[1]), *blur_slot)
+            ramp = self._wheel_blur_ramp(rim, set(wheels[1]), *blur_slot)
             if ramp is not None:
                 self.atlases.get(fm.WHEEL_BLUR)[2][:] = ramp[0]
                 self.wheel_blur_tint, self.wheel_blur_params = ramp[1], ramp[2]
@@ -4521,6 +4527,7 @@ def prepare(
     defer_dds: bool = False,
     retry_cache: dict | None = None,
     glass_materials: dict | None = None,
+    shared_rim=None,
 ) -> tuple[Binding, Binding | None]:
     """Plan and encode the car's atlas and install it in a host vehicle's full
     entry (and its clean exterior entry). Call before rebuilding the DRSPs,
@@ -4547,6 +4554,7 @@ def prepare(
             tuple(sorted(lods)),
             tuple(sorted(wheels[1])) if wheels is not None else (),
             tuple(id(s) for s in wheels[0]) if wheels is not None else (),
+            tuple(id(s) for s in shared_rim) if shared_rim is not None else (),
             use_blur,
             use_native_optics,
             size,
@@ -4570,7 +4578,7 @@ def prepare(
             native_decals=True,
             native_optics=use_native_optics,
         )
-        t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur)
+        t.plan(sections, set(lods), wheels=wheels, wheel_blur=use_blur, shared_rim=shared_rim)
         if tex_key is not None:
             retry_cache[tex_key] = t
     if wheels is not None and fm.WHEEL not in t.families:

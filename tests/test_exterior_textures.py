@@ -403,6 +403,18 @@ class WheelAtlas(unittest.TestCase):
         self.assertEqual(texel(28, 20), (80, 24, 4))  # inner_rim (its lower right triangle)
         self.assertEqual(texel(31, 0), (130, 39, 6))  # no triangle: the rim's scale
 
+    def test_shared_rim_with_front_rotor_keeps_its_paint_scale(self):
+        # An overlapping swatch takes the less frequent technique. Counting
+        # the same two rim faces again would outvote the three rotor faces.
+        rotor = _Sub("inner_rim", [(0, 1, 2)] * 3)
+        front = _Section("wheel", self.wheel.vertices, [self.rim, self.tire, rotor])
+        t = dm.Texturing(Path())
+        t.plan([], {1}, wheels=([front, self.wheel], {1}), shared_rim=[front])
+        self.assertEqual(t.wheel_ids, {id(front), id(self.wheel)})
+        _, _, pixels = t.atlases.get(fm.WHEEL)
+        start = (8 * 32 + 24) * 4
+        self.assertEqual(tuple(pixels[start : start + 3]), (130, 39, 6))
+
     def test_paint_scale_from_the_wheel_archive(self):
         """A wheel takes its settings from Tire/Normal.xml and the wheel archive's own
         ShaderSettings.xml, its race (`_V2`) sections (#424): the archive's rim_V2 0.5 is

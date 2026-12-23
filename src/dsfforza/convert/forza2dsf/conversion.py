@@ -158,6 +158,15 @@ def _remap_panel_bindings(moved, brakes, host_cp, skin: dict[str, bytes], report
         skin[name] = bytes((int(moved[0, raw[0]]), int(moved[1, raw[1]]), raw[2], raw[3]))
 
 
+def _rear_wheel_for_lods(scene, lods):
+    # A retry can choose another wheel LOD. Only split for an FH4 rotor
+    # difference if this attempt draws it (research/fh4-tyres.md).
+    rotor_lods = getattr(scene, "rear_wheel_lods", None)
+    if rotor_lods is not None and rotor_lods.isdisjoint(lods):
+        return None
+    return getattr(scene, "rear_wheel", None)
+
+
 def convert(
     stream,
     full: Entry,
@@ -200,7 +209,8 @@ def convert(
     scene = getattr(car, "scene", None)
     tyres = scene.tyres if scene is not None else axle_tyres(car.name, opts.gamedbs)
     fits = axle_fits(dims.radius, dims.tyre_width, tyres)
-    rear_wheel = getattr(scene, "rear_wheel", None)
+    swapped = {lod: wheel_lod(car.wheel, lod) for lod in [*opts.lods.values(), opts.exterior_lod]}
+    rear_wheel = _rear_wheel_for_lods(scene, swapped.values())
     rear_split = None
     if (
         opts.split_rear_wheel
@@ -299,7 +309,6 @@ def convert(
         f"{car.name}: {len(car.body)} vanilla body sections, wheelbase {dims.wheelbase:.3f}, "
         f"tyre radius {front_radius:.3f} (model {dims.radius:.3f}), track {2 * half_track:.3f} ({dims.source})"
     )
-    swapped = {lod: wheel_lod(car.wheel, lod) for lod in [*opts.lods.values(), opts.exterior_lod]}
     if any(a != b for a, b in swapped.items()):
         log(
             "wheel LODs without a tyre, using the nearest that has one: "
@@ -463,6 +472,7 @@ def convert(
             interior_vehc=interior,
             uid_seed=seed,
             wheels=wheels,
+            shared_rim=car.wheel if rear_wheel and getattr(scene, "rear_wheel_lods", None) else None,
             blur_materials=opts.blur_materials,
             # the fit each axle's rotor is drawn with (wheel_sections), for the blur ramp (#596)
             rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *rear_centre)},
