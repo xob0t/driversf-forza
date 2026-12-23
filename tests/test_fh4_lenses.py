@@ -31,7 +31,77 @@ def patterned_glass():
     return Obj(name="gls_amber", params=Obj(shader_name="gls_ch1normmaskglossch2norm", parameters=fields))
 
 
+def black_emission_glass():
+    mat = glass("gls_ML_CH1_Custom", "glm_ch1_illuminatingglass_ch1mask")
+    mat.params.parameters.update(
+        {
+            200487307: Obj(value=True),
+            1227912096: Obj(value=70),
+            4285001346: Obj(value=False),
+            2614023278: Obj(value=(0.0, 0.0, 0.0, 1.0)),
+            3570293091: Obj(value=False),
+        }
+    )
+    return mat
+
+
 class LampLenses(unittest.TestCase):
+    def test_black_emission_only_replaces_opaque_lamp_trim(self):
+        mat = black_emission_glass()
+        self.assertEqual(fh4.role("SecondaryLights", "lensrtl", mat), "detail_glass_fh4")
+        self.assertEqual(fh4.role("PrimaryLights", "glasslhl", mat), "detail_glass_fh4")
+        self.assertEqual(fh4.role("SecondaryLights", "taillightrbulbs", mat), "dsf_trim_art")
+        self.assertEqual(fh4.role("Platform", "lensrtl", mat), "dsf_trim_art")
+        sheet = fh4.Sheets(None)
+        sheet.uv(mat, None, 0, 3, lamp_lens=True)
+        self.assertEqual(list(sheet.cells), [(255, 30, 10)])
+        for name, expected in (("gls_clear", None), ("reverse", "reverse_light"), ("gls_patternch1_003", "glass")):
+            mat.name = name
+            self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), expected)
+
+    def test_black_emission_requires_explicit_scalar_colour_and_switches(self):
+        for key in (200487307, 4285001346, 2614023278, 3570293091, fh4.GLASS_TINT):
+            with self.subTest(key=key):
+                mat = black_emission_glass()
+                del mat.params.parameters[key]
+                self.assertEqual(fh4.role("PrimaryLights", "glassrhl", mat), "dsf_trim_art")
+        for key, value in (
+            (200487307, False),
+            (4285001346, True),
+            (2614023278, (0.6239604, 0.1778884, 0.0, 1.0)),  # Ascari turn cover at the same index
+            (2614023278, (0.0, 0.0, 1e-8, 1.0)),
+        ):
+            with self.subTest(key=key, value=value):
+                mat = black_emission_glass()
+                mat.params.parameters[key].value = value
+                self.assertEqual(fh4.role("PrimaryLights", "glassrhl", mat), "dsf_trim_art")
+
+    def test_black_emission_mask_must_be_constant(self):
+        mat = black_emission_glass()
+        fields = mat.params.parameters
+        fields[3570293091].value = True
+        fields[3243737750] = Obj(path="glass.swatchbin")
+        dds = bytearray(132)
+        dds[84:88] = b"DX10"
+        dds[128] = 80  # DXGI_FORMAT_BC4_UNORM
+        sheets = fh4.Sheets({"Texture": Obj(from_path=lambda _: Obj(buffer=dds))})
+
+        def role():
+            return fh4.role("SecondaryLights", "glassrtl", mat, sheets=sheets)
+
+        self.assertEqual(role(), "dsf_trim_art")
+        fields[4148941383] = Obj(value=0.34666669)  # Karmann Ghia, variable transmission
+        self.assertEqual(role(), "dsf_trim_art")
+        fields[4148941383].value = 1.0
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "dsf_trim_art")
+        self.assertEqual(role(), "detail_glass_fh4")
+        with patch.object(sheets.ns["Texture"], "from_path", side_effect=KeyError):
+            self.assertEqual(role(), "dsf_trim_art")
+        dds[128] = 95  # BC6H_UF16 can exceed one
+        self.assertEqual(role(), "dsf_trim_art")
+        del fields[3243737750]
+        self.assertEqual(role(), "dsf_trim_art")
+
     def test_passive_pattern_uses_first_colour_on_lamp_covers_only(self):
         mat = patterned_glass()
         self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "detail_glass_fh4")
