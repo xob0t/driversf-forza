@@ -111,17 +111,25 @@ def _waves(records):
     return result
 
 
+def _rpm_bindings(p):
+    # PMLB +48 counts instrument GUID / start / span entries. Empty lists
+    # omit the stride (research/fh4-audio.md, FMOD event and wave references).
+    if len(p) == 50 and _short(p, 48) >> 1 == 0:
+        return ()
+    if len(p) < 52 or _short(p, 50) != 24 or 52 + 24 * (_short(p, 48) >> 1) != len(p):
+        raise ValueError("Invalid EngineRPM layer table")
+    return struct.iter_unpack("<16sff", p[52:])
+
+
 def _layers(bank):
     records = _records(_project(bank))
     waves = _waves(records)
     params = {r[:16]: _parameter(r) for r in records[b"PRMB"]}
     for raw in records[b"PMLO"]:
         p = _records(raw)[b"PMLB"][0]
-        if len(p) == 50 or params.get(p[16:32]) != "EngineRPM":
+        if params.get(p[16:32]) != "EngineRPM":
             continue
-        if _short(p, 50) != 24 or 52 + 24 * (_short(p, 48) >> 1) != len(p):
-            raise ValueError("Invalid EngineRPM layer table")
-        for key, start, span in struct.iter_unpack("<16sff", p[52:]):
+        for key, start, span in _rpm_bindings(p):
             if key not in waves:
                 continue
             stream, param, rpm = waves[key]
@@ -191,6 +199,27 @@ def _emission(event):
     return None
 
 
+def _exhaust_instruments(records):
+    """RPM instruments on a local exhaust event, identified by its parameter lists."""
+    params = {r[:16]: _parameter(r) for r in records[b"PRMB"]}
+    events = {e[:16] for e in records[b"EVTB"]}
+    parameters = defaultdict(set)
+    owners = defaultdict(set)
+    for raw in records[b"PMLO"]:
+        p = _records(raw)[b"PMLB"][0]
+        param, owner = params.get(p[16:32]), p[32:48]
+        parameters[owner].add(param)
+        if param == "EngineRPM":
+            for key, _, _ in _rpm_bindings(p):
+                owners[key].add(owner)
+    # The car event itself exposes both parameters. Only the local exhaust
+    # event has ExhaustUpgradeLevel alone (research/fh4-audio.md, Exhaust routing).
+    exhaust = {
+        e for e in events if "ExhaustUpgradeLevel" in parameters[e] and "EngineUpgradeLevel" not in parameters[e]
+    }
+    return {key for key, parents in owners.items() if len(parents) == 1 and parents <= exhaust}
+
+
 @lru_cache(maxsize=1)
 def _mapping(audio):
     return {
@@ -211,11 +240,15 @@ def sources(audio, media):
     if not any(names.get(e[:16], "").casefold() == f"event:/master/cars/{name}".casefold() for e in records[b"EVTB"]):
         raise ValueError(f"Missing car event in {bank.name}")
     rising = set(_rising(records))
+    exhaust = _exhaust_instruments(records)
     groups = defaultdict(dict)
     for data in records[b"EVIT"]:
         row = _records(data)
-        guid = row[b"EVIB"][0][16:32]
+        instrument = row[b"EVIB"][0]
+        guid = instrument[16:32]
         if guid in layers and (family := _emission(names[guid])):
+            if family == "EngineIntake" and instrument[:16] in exhaust:
+                family = "Exhaust"
             groups[family][guid] = groups[family].get(guid, False) or row[b"INST"][0][83:99] in rising
     selected = {}
     for family, events in groups.items():

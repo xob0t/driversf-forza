@@ -51,6 +51,55 @@ class TestBank(unittest.TestCase):
             rising.return_value = []
             with self.assertRaisesRegex(ValueError, "no unambiguous"):
                 fev.sources(Path("audio"), "A")
+            # PG_LAM_Veneno_13 has only EXH and an excluded OffLoad sibling.
+            names[coast] = "B_Exhaust_OffLoad"
+            self.assertEqual(fev.sources(Path("audio"), "A")[1], {"Exhaust": ("A_EXH_accell", [LAYER])})
+
+    def test_intake_recording_on_exhaust_event(self):
+        car, engine, exhaust, rpm, eng_level, exh_level = (bytes([i]) * 16 for i in range(6))
+        intake, load, coast, bus = (bytes([i]) * 16 for i in range(6, 10))
+        names = {car: "event:/Master/Cars/X", intake: "A_Intake", load: "B_Intake_Stereo_A", coast: "C_Exhaust"}
+
+        def param_list(owner, param, *instruments):
+            data = bytes(16) + param + owner + struct.pack("<H", 2 * len(instruments) + 1)
+            if instruments:
+                data += struct.pack("<H", 24) + b"".join(i + struct.pack("<ff", 0, 20000) for i in instruments)
+            return _list(b"PMLO", _chunk(b"PMLB", data))
+
+        data = b"".join(_chunk(b"EVTB", key) for key in (car, engine, exhaust))
+        data += (
+            _param(rpm, b"EngineRPM")
+            + _param(eng_level, b"EngineUpgradeLevel")
+            + _param(exh_level, b"ExhaustUpgradeLevel")
+        )
+        data += param_list(engine, eng_level) + param_list(exhaust, exh_level)
+        data += param_list(car, eng_level) + param_list(car, exh_level)
+        a, b, c = (bytes([i]) * 16 for i in range(10, 13))
+        data += param_list(engine, rpm, a) + param_list(exhaust, rpm, b, c)
+        for instrument, event, group in ((a, intake, bus), (b, load, bus), (c, coast, bytes(16))):
+            data += _list(b"EVIT", _chunk(b"EVIB", instrument + event), _chunk(b"INST", bytes(83) + group))
+        with (
+            patch.object(fev, "_mapping", return_value={}),
+            patch.object(fev, "_project", return_value=data) as project,
+            patch.object(fev, "_library", return_value=(names, {i: [LAYER] for i in (intake, load, coast)})),
+            patch.object(fev, "_rising", return_value=[bus]) as rising,
+        ):
+            selected = fev.sources(Path("audio"), "X")[1]
+            self.assertEqual(selected["Exhaust"][0], names[load])
+            self.assertEqual(selected["EngineIntake"][0], names[intake])
+            rising.return_value = [bus, bytes(16)]
+            self.assertNotIn("Exhaust", fev.sources(Path("audio"), "X")[1])
+            rising.return_value = [bus]
+            # Conflicting owners or both parameters leave the original singleton intact.
+            for extra in (param_list(car, rpm, b), param_list(exhaust, eng_level)):
+                project.return_value = data + extra
+                self.assertEqual(fev.sources(Path("audio"), "X")[1]["Exhaust"][0], names[coast])
+
+    def test_empty_and_truncated_rpm_list(self):
+        empty = bytes(48) + struct.pack("<H", 1)
+        self.assertEqual(list(fev._rpm_bindings(empty)), [])
+        with self.assertRaisesRegex(ValueError, "EngineRPM layer table"):
+            fev._rpm_bindings(bytes(48) + struct.pack("<H", 3))
 
     def test_exhaust_token(self):
         self.assertEqual(fev._emission("event:/Modules/X_EXH_accell"), "Exhaust")
