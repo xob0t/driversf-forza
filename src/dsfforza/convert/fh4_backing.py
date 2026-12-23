@@ -195,10 +195,15 @@ def rear_panel(panels):
     if panel.part is None or panel.part <= 0 or len(panel.records) != 1:
         return None
     r = panel.record
-    if r.hinge < 0 or r.body < 0 or r.slot <= 0 or (r.slot, r.model) != panel.pair:
+    if r.hinge < 0 or r.body < 0 or r.slot <= 0 or r.model <= 0 or (r.slot, r.model) != panel.pair:
         return None
     for other in panels.values():
-        if other is not panel and (other.part == panel.part or other.pair[0] == r.slot or other.pair[1] == r.model):
+        if other is panel:
+            continue
+        # host_panels groups by s9 pair. Panel.role only describes the first record.
+        if any(record.role == REAR_BUMPER for record in other.records[1:]):
+            return None
+        if other.part == panel.part or other.pair[0] == r.slot or other.pair[1] == r.model:
             return None
     return panel.pair
 

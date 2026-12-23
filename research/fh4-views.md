@@ -310,6 +310,10 @@ model index and detachable MODL part. Every contact must already
 belong to this drawn bumper before any slot collapse. Append after
 assignment and box measurement and use the bumper's normal vertex
 finish and merge paths. The chassis cannot take over the lining.
+In 150 vanilla full entries all 126 grouped role-36 records have
+positive model indices. None is secondary in its s9 pair. Check
+secondary records too, since `host_panels` sets the group's role
+from its first record and model zero is the chassis index.
 
 Of 759 player cars, 435 have stock rear bumper backing draws and
 349 have candidate meshes (1,775 across source levels). Checking
@@ -384,6 +388,50 @@ See `out/bumper966` for `survey.jsonl`, `selected.jsonl`,
 sheets. Final pairs are in `verified/bound/{master,new}`.
 See `verified/summary.log`, `motion-*.log`, `tiny.log`,
 `closestall.log`, `lightfinal.log` and `backfill.log`.
+
+### One-sided bumper returns (confirmed static, #966)
+
+Rebuilding all 16 changed cars and three controls on `4c3755d2`
+reproduced all 38 previous chunks byte for byte. Rechecking the
+decoded positions of the added pieces at all 26 car/mask pairs
+found seven with a return on just one side, 15 with pieces on both
+sides and four crossing the centreline. FH4 +X maps to DSF −X,
+the camera at yaw +90°. The opposite camera is at −90°.
+
+The counts below are pixels in level 800 × 450 views. Restored
+means a nearer surface where the first stock body hit on the DSF
+grid is bumper lining. Missing counts stock bumper hits still in
+front of the revised pack on the opposite side. They can cover
+other geometry as well as background.
+
+| Car | Mask | Restored FH4 side | Restored | Missing opposite | Opposite source |
+| --- | ---: | --- | ---: | ---: | --- |
+| Integra | 2 | +X | 686 | 679 | 31 triangles, one free edge |
+| F142 | 4 | −X | 996 | 996 | 11 + 1 split triangles |
+| Commodore VL | 8 | −X | 195 | 195 | 5 + 1 split triangles |
+| SL65 | 4 | −X | 492 | 492 | 6 + 1 split triangles |
+| SL65 | 8 | −X | 431 | 455 | 4 + 1 split triangles |
+| SL65 HE | 4 | −X | 436 | 436 | 6 + 1 split triangles |
+| SL65 HE | 8 | −X | 375 | 399 | 4 + 1 split triangles |
+
+The Integra's −X return has 28 paint contacts and four frame
+contacts. Its last edge has no opposite. At masks 4 and 8 both
+sides qualify. In the six other cases the excluded pieces each
+share one boundary edge with a separate lining triangle. Neither
+piece closes directly against the original skin. Keep the authored
+splits. The SL65 and HE also miss 13 samples each on the restored
+side at mask 8. The few nearer pixels on their unrestored sides
+(3/18 and 0/20 at masks 4/8) have Platform lining ahead of them.
+
+Both side cameras at zero pitch and at 7° (640 × 280) kept all
+six lamp switch responses in 104 comparisons. At zero pitch the
+R390 mask 2 lost one transparent far-side lamp sample per view
+(IDs 2 and 5). Raw and grid projections hit bumper lining first
+on both rays. Removing it exposes `SecondaryLights/glassLRFL`
+and `glassRRFL` respectively. The other 102 comparisons kept
+all visible IDs. See `out/bumper966/revision` for `rawsides.log`,
+`sides.jpg`, `sides-*.log`, `depth-*.log`, `overlay.log`,
+`impact-0.log` and `suite.log`.
 
 ## Verification
 

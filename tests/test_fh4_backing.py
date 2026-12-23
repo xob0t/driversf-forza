@@ -233,9 +233,43 @@ class BackingTests(unittest.TestCase):
             for call in get.call_args_list[1:]:
                 self.assertEqual(call.args[3:], (self.body, 1))
 
+    def test_closed_bumper_requires_both_paint_and_frame_without_chrome(self):
+        self.skin([2, 1, 3])
+        self.skin([0, 2, 3])
+        self.assertEqual(self.bumper(frame="carpaint"), [])
+        self.body.subsections[-1].material = "chrome"
+        self.body.subsections[1].material = "dsf_trim_art"
+        self.assertEqual(self.bumper(), [])
+
+    def test_bumper_cannot_borrow_a_split_neighbours_edge(self):
+        # Two independently indexed triangles meet in space. Each has
+        # direct paint and trim but the third edge meets only the other lining.
+        xyz = self.xyz[[0, 1, 2, 2, 1, 3]]
+        pieces = list(ff._pieces(xyz, np.arange(6)))
+        self.xyz = np.vstack((self.xyz, [(0, -1, 0), (-1, 0, 0), (1, 2, 0), (2, 1, 0)]))
+        self.sections = {}
+        self.skin([1, 0, 4, 3, 1, 7])
+        self.skin([0, 2, 5, 2, 3, 6], "dsf_trim_art")
+        body = self.sections["body"]
+        hits = dict(ff._contacts(body, body.subsections, 1, pieces, trim=True))
+        self.assertEqual([len(hits[i]) for i in range(2)], [2, 2])
+        self.assertEqual(list(ff._bumper_pieces(self.model, [], 1, pieces, hits)), [])
+
     @staticmethod
     def rear_panel():
-        return Panel((22, 26), [Obj(slot=22, model=26, hinge=19, body=23)], 2, 36)
+        return Panel((22, 26), [Obj(slot=22, model=26, hinge=19, body=23, role=36)], 2, 36)
+
+    def test_bumper_rejects_another_role_36_hidden_by_pair_grouping(self):
+        p = self.rear_panel()
+        other = Panel((9, 10), [Obj(role=35), Obj(role=36)], 4, 35)
+        panels = {p.pair: p, other.pair: other}
+        self.assertIsNone(ff.rear_panel(panels))
+        other.records[1].role = 35
+        self.assertEqual(ff.rear_panel(panels), p.pair)
+        for model in (0, -1):
+            p.record.model = model
+            p.pair = (22, model)
+            self.assertIsNone(ff.rear_panel({p.pair: p}))
 
     def test_rear_bumper_requires_one_independent_transform_and_part(self):
         p = self.rear_panel()
@@ -252,7 +286,7 @@ class BackingTests(unittest.TestCase):
 
     def test_damage_hook_appends_after_original_box_without_recording_another(self):
         _, trim = self.closed_return()
-        self.check_damage_hook(trim, (0, 0), Obj(role=38))
+        self.check_damage_hook(trim, (0, 0), Obj(role=38, records=[]))
 
     def test_bumper_uses_original_panel_and_never_falls_back_to_chassis(self):
         self.skin([2, 1, 3], "dsf_trim_art")
@@ -260,24 +294,43 @@ class BackingTests(unittest.TestCase):
         (piece,) = self.bumper()
         panel = self.rear_panel()
         self.check_damage_hook(piece, panel.pair, panel)
-        self.check_damage_hook(piece, (0, 0), Obj(role=38), accepted=False)
+        self.check_damage_hook(piece, (0, 0), Obj(role=38, records=[]), accepted=False)
         with patch.object(panel.record, "hinge", -1):
             self.check_damage_hook(piece, panel.pair, panel, accepted=False)
 
-    def check_damage_hook(self, trim, pair, panel, *, accepted=True):
+    def test_bumper_needs_drawn_owner_with_body_and_unanimous_contacts(self):
+        self.skin([2, 1, 3], "dsf_trim_art")
+        self.skin([0, 2, 3], "dsf_trim_art")
+        (piece,) = self.bumper()
+        panel = self.rear_panel()
+        pair = panel.pair
+        child = Obj(groups={pair: object()}, owners={pair: (0, 0)})
+        self.check_damage_hook(piece, pair, panel, accepted=False, independent=child)
+        self.check_damage_hook(piece, pair, panel, accepted=False, drawn=False)
+        votes = {(id(sub), i): pair for sub, i in piece.contacts}
+        for key in votes:
+            self.check_damage_hook(piece, pair, panel, accepted=False, votes=votes | {key: (0, 0)})
+            self.check_damage_hook(
+                piece, pair, panel, accepted=False, votes={k: v for k, v in votes.items() if k != key}
+            )
+
+    def check_damage_hook(self, trim, pair, panel, *, accepted=True, independent=None, drawn=True, votes=None):
         sections = [self.body]
         plan = object.__new__(DamagePlan)
         plan.car = Obj(scene=Obj(exterior_backing=[trim]))
         plan.panels = {pair: panel}
+        plan.independent = independent
         plan.place = Placement(0, 0)
-        plan.assignment = Mock(return_value={(id(s), 0): pair for s in self.body.subsections})
+        plan.assignment = Mock(
+            return_value=votes if votes is not None else {(id(s), 0): pair for s in self.body.subsections}
+        )
         plan._members = {(id(sections), 1): {pair: {id(self.body)}}}
         plan._boxes_lod = 1
         plan._group_sub_tris = Mock(return_value=({}, {}))
         plan._seam_map = plan._pin_map = Mock(return_value={})
         plan._seam_written, plan.report, plan.drawn = set(), {}, set()
         original = object()
-        plan.f2d = Obj(add_geometry=Mock(return_value=[original]))
+        plan.f2d = Obj(add_geometry=Mock(return_value=[original] if drawn else []))
         plan._finish = Mock(return_value="original points")
         plan._record_box = Mock()
         mat = b"material"
@@ -288,7 +341,7 @@ class BackingTests(unittest.TestCase):
         result = plan._geometry(builder, sections, 1, None, record_box=True, textures=textures, glass_rect=None)
         plan._record_box.assert_called_once_with(pair, "original points")
         if not accepted:
-            self.assertEqual(result[pair], [original])
+            self.assertEqual(result, {pair: [original]} if drawn else {})
             self.assertEqual(builder.subs, [])
             return
         self.assertEqual(result[pair], [original, builder.subs[0]])
@@ -311,6 +364,7 @@ class BackingTests(unittest.TestCase):
         key = ("swatch", 15, 15, 15, 0)
         atlas.solids[key] = (8, 8)
         self.assertEqual(draw({(0, 0): 38}), [])
+        self.assertEqual(draw({owner: 36}), [])
         self.assertEqual(builder.subs, [])
         ((pair, drawn),) = draw({owner: 33})
         self.assertEqual((pair, drawn.index_count), (owner, 6))
@@ -319,4 +373,5 @@ class BackingTests(unittest.TestCase):
         self.mesh.name = "body_a_LODS0"
         (piece,) = self.collect(kind="Platform")
         self.assertEqual(draw({owner: 33}), [])
+        self.assertEqual(draw({owner: 36}), [])
         self.assertEqual(len(draw({owner: 38})), 1)
