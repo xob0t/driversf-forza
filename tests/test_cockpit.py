@@ -2108,7 +2108,7 @@ def test_chase_camera_reads_vo3d_p301_p302_p304():
 def test_head_motion_cull_and_preview_offsets_derived_from_driver_exe():
     # Issue #507: visibility.cull_offsets / CULL_OFFSETS matches Driver.exe 1.04 G-force sway
     # ([0x00f08c88]=0.10 m, vertical scale |1 + (-1.7)| = 0.7 -> 0.07 m) combined with per-host
-    # backward pullback max(p542, p583) (defaulting to 150-host max 0.275 m); previews.HEAD_OFFSETS
+    # retained rearward samples at max(p542, p583) (defaulting to 150-host max 0.275 m); previews.HEAD_OFFSETS
     # applies Placement's 180-degree Y turn (-x, y, -z).
     from dsfforza.convert.cockpit import previews, visibility
     from dsfforza.formats.vo3d import VO3D, patch_vo3d
@@ -2116,6 +2116,7 @@ def test_head_motion_cull_and_preview_offsets_derived_from_driver_exe():
     assert visibility.GFORCE_SWAY_MAX == 0.10
     assert visibility.GFORCE_SWAY_Y_SCALE == 0.7
     assert visibility.SPEED_PULLBACK_MAX == 0.275
+    assert len(visibility.CULL_OFFSETS) == 12
     assert (0.10, 0.0, 0.0) in visibility.CULL_OFFSETS
     assert (-0.10, 0.0, 0.0) in visibility.CULL_OFFSETS
     assert (0.0, 0.07, 0.0) in visibility.CULL_OFFSETS
@@ -2131,6 +2132,50 @@ def test_head_motion_cull_and_preview_offsets_derived_from_driver_exe():
     host147 = patch_vo3d(VO3D(147, {}).build(), {542: 0.15, 583: 0.20})
     off147 = visibility.cull_offsets(host147)
     assert (0.0, 0.0, 0.30) in off147 and (0.10, 0.0, 0.20) in off147
+
+
+def test_parked_right_look_uses_only_p583_and_keeps_previous_samples():
+    from dsfforza.convert.cockpit import visibility
+    from dsfforza.formats.vo3d import VO3D, patch_vo3d
+
+    # VM1 20261223-163301, Clio (179) and DBS (135) share p542 but advance
+    # different distances along the neutral forward axis. Left stays at rest.
+    def offsets(advance):
+        return visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: 0.175, 583: advance}))
+
+    original = offsets(0.0)
+    assert len(original) == 12
+    assert offsets(0.10) == original  # already sampled by sway, including float32 rounding
+    assert offsets(0.15) == [*original, (0.0, 0.0, -0.15)]
+    clio = offsets(0.20)
+    assert clio[-1] == (0.0, 0.0, -0.20)
+    assert len(clio) == 13 and (0.0, 0.0, 0.30) in clio
+    assert visibility.cull_offsets() == visibility.CULL_OFFSETS
+
+
+def test_parked_right_look_reveals_trim_from_either_seat_without_losing_other_faces():
+    from dsfforza.convert.cockpit import visibility
+    from dsfforza.convert.dsf_common import Placement
+    from dsfforza.formats.vo3d import VO3D, patch_vo3d
+
+    # Right-side trim behind the forward edge of a pillar. From z=-0.10,
+    # rays cross the pillar at z >= -0.285. From z=-0.20 they clear its edge.
+    def panel(name, x, z0, z1):
+        return _quad_section(name, [(x, -0.3, z0), (x, 0.3, z0), (x, 0.3, z1), (x, -0.3, z1)])
+
+    place = Placement(dy=-0.4, dz=0.05)
+    for seat in (-0.35, 0.35):
+        sections = [panel("pillar", seat + 0.3, -0.31, 0.4), panel("trim", seat + 0.6, -0.47, -0.44)]
+        eye = place.point((seat, 0.0, 0.0))
+        params = cockpit.camera_params(eye, eye[0])
+        assert params[433] == 0 and params[434] == params[431] and params[435] < 0
+        data = patch_vo3d(VO3D(1, {}).build(), {**params, 542: 0.175, 583: 0.20})
+        eyes = [(seat + x, y, z) for x, y, z in visibility.cull_offsets(data)]
+        assert place.point(eyes[-1]) == (eye[0], eye[1], eye[2] + 0.20)
+        old = visibility.visible_triangles(sections, eyes[:-1], resolution=64)
+        new = visibility.visible_triangles(sections, eyes, resolution=64)
+        assert old == {(0, 0): {0, 1}}
+        assert new == {**old, (1, 0): {0, 1}}
 
 
 def test_park_mid_removed_and_eval_gauge_ticks_matches_forza():
