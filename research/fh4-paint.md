@@ -371,3 +371,44 @@ the two triangles per level. At levels 1 and 2 the detail is in front
 at every sample. At level 3 the rim covers every sample by 0.165 to
 0.482 mm on both cars (`sourceDepth.log`). The packed full draw is
 occluded before and after (`depth.log`). No geometry offset applied.
+
+## Linear wheel symbol sheets (#919, confirmed-static)
+
+Eight stock bindings on four of 759 players use linear BC7
+`*_doortags_diff_*` under `symbols/swatches`. The Porsches bind a
+shared library variant on `wheel_badge2`. The F9 binds its local
+sheet on `detail2`. Keep the standard paint checks above, including
+the explicit [16].x ramp. The Woody's embossed sRGB sheet and the
+Fiesta's aftermarket `detail2` are separate inputs.
+
+Read TEXCOORD0 as R16G16_UNORM and apply the first mesh transform
+(VS line 370). This agrees with the reader after undoing its V flip
+on all 21 draws. The PS samples that UV directly at line 142. SPMP
+at 0xb0a maps hash 4027804077 to s12, with the same type 7 words
+(1, 1, 4) on all eight bindings. Keep the original UV range. Porsche
+V reaches 1.007947. On the actual triangles, wrap and clamp gave zero
+different mip-zero coverage decisions under both point and bilinear
+sampling in 864-square projections. F9 UVs stay inside the sheet.
+The F9 front level 3 selects a different island from levels 1 and 2.
+No atlas remap or extra tiling is needed.
+
+| Source | Front triangles at levels 1/2/3 | Rear |
+| --- | --- | --- |
+| 911 GT3 RS and retail variant | 60/48/31 | 60/48/31 |
+| Raymond | 72/43/0 | 72/43/0 |
+| F9 | 12/12/12 | 23/19/0 |
+
+The packed exterior shows both GT3 RS centre locks, the Raymond
+rear and both F9 logos. At the Raymond front, the source layer clears
+the rim by 0.079–0.137 mm. DSF rounds positions to 1/4096 m.
+Only 199 of 12,679 ink pixels are visible in the packed crop, the
+same 199 locations as on the old swatch (#984). In the full F9 front
+crop 94,828 of 100,246 pass depth before and after. The source tyre
+already hides part of the level-3 logo. Leave the geometry alone.
+
+Each car adds one 348,288-byte DDS shared between axles. BC3 changes
+50 of 262,144 half-alpha decisions for the Porsche sheet and 77 for
+the F9 at mip zero. See `out/wheel-symbols` for `mapping.log`,
+`sampling.log`, `tyres.log`, `check.log`, `packedDepth.log` and the
+per-car paired renders. These are static checks of the standard
+paint layer. The separate rectangular centre emblems remain swatches.
