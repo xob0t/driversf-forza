@@ -499,15 +499,17 @@ def lens_key(fields):
     return fields[LENS_MASK].path.casefold(), fields[GLASS_TINT].value, fields[LENS_MIN].value
 
 
-def inset_lens_uv(model, mesh, size):
+def inset_lens_uv(model, mesh, size, *, wrapped=False):
     # R16G16_UNORM maps [0, 1] to offset + scale * [0, 1] before
     # the importer's V flip. Keep the base mip's whole bilinear footprint
     # inside the tile so atlas_uv needs no clamp or repeat cuts.
     uv = model.vertex_layouts[mesh.vertex_layout_id].elements.get("TEXCOORD0")
-    if getattr(uv, "format", None) != 35 or not mesh.uv_transforms:
+    if getattr(uv, "format", None) != 35 or not mesh.uv_transforms or mesh.uv_transforms[0] is None:
         return False
+    # A periodic copy on either side. Leave the bilinear half texel
+    # plus half a texel for binary16 rounding at 2048 (fh4-lenses.md).
     return all(
-        0.5 <= edge * length <= length - 0.5
+        min(edge, 1 - edge) * length >= (1.0 - length if wrapped else 0.5)
         for (offset, scale), length in zip(mesh.uv_transforms[0], size, strict=True)
         for edge in (offset, offset + scale)
     )
@@ -984,6 +986,7 @@ class Sheets:
         self.ns = ns
         self.cells = {}
         self.lens_cells = {}
+        self.wrapped_lenses = set()
         self.variable_lenses = set()
         self.images = {}
         self.paths = {}
@@ -1011,18 +1014,29 @@ class Sheets:
                 if name in ART and (param := mat.params.parameters.get(ART[name][0])):
                     paths[name].add(param.path.casefold())
         self.counts.update({name: len(group) for name, group in paths.items()})
-        # Never crowd out an existing filter or pick a subset by draw order.
-        fits = {key for key, draws in candidates.items() if self.lens_fits(draws)}
+        self.plan_lenses(existing, candidates)
+
+    def plan_lenses(self, existing, candidates):
+        fits = set()
+        wrapped = set()
+        for key, draws in candidates.items():
+            size = self.bc4_size(draws[0][2])
+            if size is None or not all(0 < length <= LENS_CELL for length in size):
+                continue
+            if all(inset_lens_uv(model, mesh, size) for model, mesh, _ in draws):
+                fits.add(key)
+            elif (
+                key not in existing
+                and 3 * max(size) <= LENS_CELL
+                and all(inset_lens_uv(model, mesh, size, wrapped=True) for model, mesh, _ in draws)
+            ):
+                wrapped.add(key)
+        # Even an unused source cell can move existing filters in the
+        # packed DSF atlas (fh4-lenses.md). Only use an empty strip.
         capacity = (SIZE - LENS_STRIP_X) // LENS_CELL
         self.variable_lenses = fits if len(existing | fits) <= capacity else set()
-
-    def lens_fits(self, draws):
-        size = self.bc4_size(draws[0][2])
-        return (
-            size is not None
-            and all(0 < d <= LENS_CELL for d in size)
-            and all(inset_lens_uv(model, mesh, size) for model, mesh, _ in draws)
-        )
+        self.wrapped_lenses = wrapped if not existing and not fits and len(wrapped) <= capacity else set()
+        self.variable_lenses.update(self.wrapped_lenses)
 
     def bc4_size(self, path):
         try:
@@ -1056,6 +1070,7 @@ class Sheets:
 
     def lens_uv(self, params, samples):
         key = lens_key(params)
+        wrapped = key in self.wrapped_lenses
         cell = self.lens_cells.setdefault(key, len(self.lens_cells))
         pos = LENS_STRIP_X + cell * LENS_CELL, 1536
         if pos not in self.images:
@@ -1063,7 +1078,13 @@ class Sheets:
             if max(src.size) > LENS_CELL or pos[0] + src.width > SIZE:
                 raise ValueError("FH4 lamp mask exceeds sheet space")
             _, tint, minimum = key
-            self.images[pos] = lens_filter(src, tint, minimum)
+            image = lens_filter(src, tint, minimum)
+            if wrapped:
+                image = Image.fromarray(np.tile(np.asarray(image), (3, 3, 1)))
+            self.images[pos] = image
+        if wrapped:
+            # Keep the unwrapped interpolation across each triangle.
+            samples = (samples + 1) / 3
         return atlas_uv(samples, *pos, *self.images[pos].size)
 
     def uv(self, mat, model, start, count, *, samples=None, heater=False, lamp_lens=False):
@@ -1638,7 +1659,10 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False):
         source = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
         if mask:
             source = source * mat.params.parameters[LENS_TILING].value
-        xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
+        if mask and lens_key(mat.params.parameters) in sheets.wrapped_lenses:
+            samples = source
+        else:
+            xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
     if mat.params.shader_name == WINDSCREEN_LIVERY and opaque_banner(mat):
         stored = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
         colour = banner_colour(sheets, mat.params.parameters, stored[indices])

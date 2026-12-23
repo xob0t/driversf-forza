@@ -75,7 +75,7 @@ def planned_sheet(*materials, fmt=80, width=32, uv_format=35, offsets=None):
                 levels_of_detail=2,
                 render_pass=60,
                 vertex_layout_id=0,
-                uv_transforms=[transform],
+                uv_transforms=[None] * 5 if offset is None else [transform],
             )
         )
     layout = Obj(elements={"TEXCOORD0": Obj(format=uv_format)})
@@ -174,9 +174,43 @@ class LampLenses(unittest.TestCase):
     def test_variable_mask_needs_the_whole_filter_footprint_on_every_draw(self):
         mat = variable_glass()
         self.assertFalse(planned_sheet(mat, uv_format=37).variable_lenses)
-        for offset in (-0.01, 0.0, 1 / 32):
+        for offset in (None, -1.0, 1.1):
             sheet = planned_sheet(mat, mat, offsets=[0.5 / 32, offset])
             self.assertFalse(sheet.variable_lenses)
+        self.assertFalse(planned_sheet(mat, width=256, offsets=[0.0]).variable_lenses)
+
+    def test_periodic_mask_preserves_interpolation_and_wraps_both_axes(self):
+        mat = variable_glass(minimum=0.0)
+        sheet = planned_sheet(mat, offsets=[-0.01])
+        self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat, sheets=sheet), "detail_glass_fh4")
+        points = [(0, 2, 0), (0, 2, 1), (1, 2, 0)]
+        uvs = [(-0.01, 1.0), (0.0, 1.0), (0.75, 0.25)]
+        model = Obj(process_mesh=lambda _: (None, [(0, 1, 2)], points, points, 0, None), uvs=[uvs])
+        src = Image.new("L", (32, 32))
+        src.putpixel((31, 31), 255)
+        with patch.object(sheet, "texture", return_value=src):
+            _, verts, idx, _ = fh4.mesh_data(model, Obj(name="glassrtl"), mat, "glassrtl", 0, sheet, lamp_lens=True)
+        np.testing.assert_array_equal(idx, [0, 1, 2])
+        image = sheet.images[1280, 1536]
+        self.assertEqual(image.size, (96, 96))
+        # At (0, 0) a quarter of the footprint comes from the far corner.
+        red = np.asarray(image)[:, :, 0]
+        self.assertEqual(red[31:33, 31:33].mean(), 255 / 4)
+        self.assertEqual(red[63:65, 63:65].mean(), 255 / 4)
+        pixels = np.array([v.uv0 for v in verts]) * 2048 - (1280, 1536)
+        np.testing.assert_allclose(pixels, [(31.68, 32), (32, 32), (56, 56)])
+
+    def test_periodic_filters_do_not_displace_inset_cells(self):
+        inset = variable_glass()
+        first, second, third, fourth = [variable_glass(path) for path in ("a", "b", "c", "d")]
+        for pair, offsets in (((first, inset), [0, 0.5 / 32]), ((inset, first), [0.5 / 32, 0])):
+            sheet = planned_sheet(*pair, offsets=offsets)
+            self.assertFalse(sheet.wrapped_lenses)
+            self.assertEqual(sheet.variable_lenses, {fh4.lens_key(inset.params.parameters)})
+        inset.params.shader_name = "gls_ch1glossopacityemissive"
+        self.assertFalse(planned_sheet(first, inset, offsets=[0, 0]).wrapped_lenses)
+        self.assertEqual(len(planned_sheet(first, second, third, offsets=[0] * 3).wrapped_lenses), 3)
+        self.assertFalse(planned_sheet(first, second, third, fourth, offsets=[0] * 4).variable_lenses)
 
     def test_capacity_counts_unique_bindings_and_preserves_existing_masks(self):
         first = variable_glass()
