@@ -91,6 +91,73 @@ the actual inward-facing glass together. The driver view retains
 0x440800. The blank digital display is a separate issue (#935).
 
 
+## Fender backing (confirmed static, #966)
+
+The stock Integra has a black inner return on the front wheel arch.
+Its `Fenders` attachment stores the painted skin and the return in
+separate meshes. Dropping the latter leaves 145 transparent pixels in
+the 800 × 450 clean front control after the winding correction (#968).
+Feeding the whole return into body segmentation changes both wing
+swings, hinges 9 and 10 and 93 of the 3,200 PDL bytes.
+
+Read only stock root fender attachments with the exterior bit and
+matching mesh and attachment LOD. Require unskinned root draws, a
+single `fenders_a_LOD*` name, opaque pass 0x11, the exact unsuffixed
+`backfacingGeo` material (case insensitive), paint flags zero and
+`simplediffuse`. Across 759 stock player scenes, the material stem
+alone occurs with 32 shaders. The narrow filter gives 1,603 meshes on
+371 cars. In `simplediffuse.shaderbin`, CBMP at 0x614 maps 0x57C321A6
+to byte 0. The PC CarLightScenario pixel program reads the clean RGB
+with `mov r7.xyz, CB0[0][0].xyzx` (disassembly line 677). It has no
+discard and gets output alpha from CB3. The type 1 constant gives
+sRGB 0 on 1,569 meshes and 15 on 34. Reuse the matching chassis atlas
+swatch after the ordinary nodamage conversion. Skip missing cells.
+
+Keep the source index components separate, as for the authored shut
+lines in `damage.md`. Match boundary edges by exact endpoint positions
+against the same attachment and LOD. Each contact must have one
+oppositely wound painted neighbour. Require every contacted triangle
+to have the same existing body panel assignment. The Integra has two
+41-triangle returns with 33 such edges each. Each adjacent 28-triangle
+piece touches a wing on 22 edges and the front structure on three.
+Leave both mixed pieces out. The eight-triangle pieces touch only the
+undercarriage. Other attachments can meet the fender at a shut line.
+Their transforms remain independent.
+
+Append to the owner's draw list after assignment, seam inference and
+box collection. Bake the extra vertices against the original body,
+then use the owner's ordinary s9, s12 and normal delta path. Keep
+the original sections for cabin AO, hinges, collision and shadows.
+
+The source sheets in `out/coverage966/bound/grid-*.png` cover all 302
+cars with paint contacts at the four standard packed levels. A separate
+cross-check located the contacted source triangles in older fleet
+chunks by their ordered packed positions, allowing for the report's
+four-decimal translation rounding. Of 6,300 pieces, 5,534 had a single
+stored s9 pair on 294 cars, 760 were mixed and six unresolved. This
+estimates ownership only. Host choice, the uncollapsed panel assignment
+and atlas availability still matter in a current conversion.
+
+Matched offline builds in `out/coverage966/bound/{master,verified}`
+give these extra part-0 triangles by mask. All four other controls
+(Bel Air, RX-7, I-PACE and DS23) have byte-identical chunks.
+
+| Car | Clean 2 | Full 4 | Full 8 | Full 16 |
+| --- | ---: | ---: | ---: | ---: |
+| ACU_IntegraR_01 | 82 | 4 | 10 | 6 |
+| HOL_HSVGTS_14 | 102 | 78 | 48 | 14 |
+| FOR_Hoonicorn_65 | 82 | 19 | 51 | 0 |
+
+The Integra fills 143 of 145 clean front pixels. The remaining two,
+rear gaps and coarser front gaps still need separate evidence. The
+HSV gains 1,177 front pixels at mask 2 and 921 at mask 4. All seven
+retain original packed triangle vertex bytes, UPVH including PDL,
+swings and cockpit AO. In a synthetic 25° rotation about the packed
+wing hinges and a separate full s12 crush, all 66 Integra and 74 HSV
+clean fender contacts stay coincident. The separate sill and bumper
+edges can part during these tests. See `stress966.log`, `seams966.log`
+and `packed-final.log` under `out/coverage966`. No runtime claim.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
