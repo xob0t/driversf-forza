@@ -252,15 +252,68 @@ def _entry(lamp: lights.Lamp, tail: bytes) -> bytes:
     )
 
 
+def _first_tail(h: upvh.Hierarchy) -> bytes:
+    # Driver 0088EF9E..A4 overwrites +30/+34/+38 from the parent.
+    # Reproduce the repeated last mirror or gauge vector on disk
+    # (research/lights.md, "First light records").
+    rows = h.table("mirrors") or h.table("seats")
+    if not rows:
+        raise UnsupportedError("no mirror or gauge for light row padding")
+    return rows[-1][-16:]
+
+
+def _first_entries(plan: lights.LampPlan, by_key: dict, h: upvh.Hierarchy) -> tuple[list[Entry] | None, str | None]:
+    """Without a donor switch, leave unproven groups unlit. Never borrow a new ID."""
+    # Check the original export before conversion can add panel tracks.
+    # The last-vector copy holds on all 131 untracked exports with the
+    # (1, 4) record trailer and a mirror or gauge, but not other layouts.
+    if (
+        h.counts["anim_descriptors"]
+        or h.counts["anim_keys"]
+        or struct.unpack_from("<II", h.records[0].raw, 0x44) != (1, 4)
+    ):
+        raise UnsupportedError("unknown light row padding layout")
+    _first_tail(h)
+    order = plan.drawn_lamps()
+    if len(order) > MAX_LIGHTS:
+        raise UnsupportedError(f"{len(order)} emitting groups exceed {MAX_LIGHTS}")
+    front = _front_path(h)
+    rear = {identity(r) for r in h.records if r.type == 1 and (r.role in REAR_PARTS or r.role == CHASSIS)}
+    entries = []
+    unlit = []
+    for lamp in order:
+        parent = by_key[lamp.key]
+        # No existing front switch can rescue a chassis assignment. See
+        # research/mixed-lights.md, "Front lamps on the chassis".
+        if parent not in (front if lamp.front else rear):
+            unlit.append(lamp.key)
+        else:
+            entries.append(Entry(parent, lamp))
+    if not entries:
+        raise UnsupportedError("no independent groups")
+    # HEAD (0x01) gains a flare when promoted to HEAD_DAYTIME (0x1D).
+    plan.set_daytime(order, [e.lamp for e in entries])
+    if _coincident_flares(entries):
+        # The ordinary donor fallback would promote the heads again with
+        # zero owners. Leave every group off and unassigned instead.
+        for lamp in order:
+            lamp.daytime = False
+        plan.unlit = [lamp.key for lamp in order]
+        return None, "coincident flare positions"
+    plan.unlit = unlit
+    return _install(plan, entries, {}), None
+
+
 def assign(plan: lights.LampPlan, data: bytes, damage, chase=None) -> tuple[list[Entry] | None, str | None]:
     """Select the complete plan before building s9, backing materials or cover uniforms."""
     if damage is None:
         reason = "no damage plan"
-    elif not upvh.parse(data).counts["lights"]:
-        reason = "no donor light record template"
     else:
         try:
+            h = upvh.parse(data)
             by_key = parents(plan, damage, chase)
+            if not h.counts["lights"]:
+                return _first_entries(plan, by_key, h)
             if len(by_key) <= MAX_LIGHTS and None not in by_key.values():
                 guarded = guard_front(plan, by_key, data)
                 reason = f"preserved front parents {list(guarded)}" if guarded else None
@@ -322,6 +375,38 @@ def _invariants(h: upvh.Hierarchy) -> tuple:
     )
 
 
+def _first_record(root: upvh.Record) -> upvh.Record:
+    # All 2,179 vanilla type-17 leaves agree here. The writer fills UID,
+    # type, role, subtree, pops and table bindings. Keep the vehicle's
+    # common record trailer. See research/lights.md, "First light records".
+    raw = bytearray(upvh.RECORD_SIZE)
+    raw[0x1A:0x44] = b"\xff" * (0x44 - 0x1A)
+    raw[0x29] = 0  # No animation descriptors, first index -1.
+    struct.pack_into("<H", raw, 0x2C, 3)
+    struct.pack_into("<H", raw, 0x3C, 0)
+    raw[0x44:] = root.raw[0x44:]
+    return upvh.Record(
+        index=-1,
+        uid=None,
+        type=LIGHT,
+        role=0,
+        subtree=1,
+        marker=-1,
+        hinge=-1,
+        body=-1,
+        collision=-1,
+        seat=-1,
+        mirror=-1,
+        model=-1,
+        light=-1,
+        slot=-1,
+        lod_link=-1,
+        attachment=-1,
+        wheel=-1,
+        raw=bytes(raw),
+    )
+
+
 def rebuild(data: bytes, entries: list[Entry]) -> bytes:
     """Replace type-17 leaves and their table after mirror/gauge/exhaust edits."""
     from dsfforza.formats.upvh_writer import Node, Tree
@@ -329,11 +414,15 @@ def rebuild(data: bytes, entries: list[Entry]) -> bytes:
     tree = Tree.decode(data)
     nodes = list(tree.root.walk())
     template = next((n for n in nodes if n.record.type == LIGHT), None)
-    if template is None:
-        raise ValueError("no donor leaf template")
     if not 0 < len(entries) <= MAX_LIGHTS or any(e.lamp.light_id != i for i, e in enumerate(entries)):
         raise ValueError("invalid generated light IDs")
-    tail = template.entries["lights"][0x30:]
+    original = upvh.parse(data)
+    if template is None:
+        record = _first_record(tree.root.record)
+        tail = _first_tail(original)
+    else:
+        record = template.record
+        tail = template.entries["lights"][0x30:]
     parts = defaultdict(list)
     for node in nodes:
         if node.record.type == 1:
@@ -344,10 +433,10 @@ def rebuild(data: bytes, entries: list[Entry]) -> bytes:
         if len(matches) != 1:
             raise ValueError(f"generated light parent changed or ambiguous: {entry.parent}")
         # Every vanilla parent lists lights before gauges and other children.
-        leaf = Node(template.record, entries={"lights": _entry(entry.lamp, tail)})
+        leaf = Node(record, entries={"lights": _entry(entry.lamp, tail)})
         matches[0].children.insert(0, leaf)
     result = refresh_flags(tree.encode(reindex={"lights"}))
-    if _invariants(upvh.parse(data)) != _invariants(upvh.parse(result)):
+    if _invariants(original) != _invariants(upvh.parse(result)):
         raise ValueError("light edit changed unrelated records or tables")
     verify(result, entries)
     return result

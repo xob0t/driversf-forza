@@ -146,7 +146,7 @@ roles 50/51, high stop under boot role 5).
 | `0x20` | `f32, f32` | `pi, pi` in all 2,179 vanilla entries (cone angles?) |
 | `0x28` | `u32` | `id`: permutation of `0..n-1` per vehicle |
 | `0x2C` | `u32` | Flags (little-endian bytes `b0..b3`) |
-| `0x30` | `16 B` | Constant exporter leftover across all entries |
+| `0x30` | `16 B` | Constant within a vehicle on disk. DSF fills the first three words from the parent on load. See [First light records](#first-light-records). |
 
 Flags (`b0..b3`):
 
@@ -1071,9 +1071,10 @@ subsection edits. Resolve every emitting triangle of each nonempty
 LOD. Check the filtered chase body too, using the same subsection objects
 as exterior geometry. Include that check on full-only budget probes.
 Passive `optics_tri_lamp` bindings never choose a parent. Require one panel
-with a single MODL-backed record. A missing template or damage plan, an
-empty plan, any ambiguous group or more than 31 drawn groups keeps the
-complete donor allocation.
+with a single MODL-backed record. A missing damage plan or an empty
+plan keeps the donor allocation. See [mixed parents](mixed-lights.md)
+for ambiguous groups and overflow, and [first light records](#first-light-records)
+for an empty host table.
 
 Assign IDs before the backing, glass, cover and s9 maps. Apply the
 existing car-wide daytime decision to the groups owning entries. On a
@@ -1287,6 +1288,72 @@ Earlier `-Damage -DamagePanels -DamageSide` runs
 chunks for IDs 1 and 2 on each side. They completed full visual damage,
 opening and removing panels and side hits. Crushed panels can hide
 individual lights.
+
+### First light records
+
+**Confirmed-static, #903.** Of 150 vanilla full UPVH hierarchies, only
+187 has zero lights. It still has the ordinary front structure, left and
+right headlight parts and chassis. No other vehicle is needed to create
+its first light.
+
+* **Leaf.** Across all 2,179 type-17 leaves, the only varying bytes
+  before +44 are the hinge pops at +16/+18 and table index at +30
+  (offsets in hex). The tree writer supplies those, the null UID, type,
+  role 0, subtree size 1 and absent table bindings. Flags +0C..13 are
+  zero. The unused words in +1A..43 are FFFF except the animation
+  bytes FF 00, +2C = 3 and +3C = 0. The 12 bytes at +44 match the
+  root on **every record** within each vehicle. Replacing all light
+  records with this layout and reindexing the light table in preorder
+  reproduced all 150 UPVHs byte for byte, including 137 leaves with
+  nonzero pops.
+* **Row.** Driver 1.04 at `0089038F..39E` sets the light table pointer
+  and advances by header count +32 times 64. At `0088EF24..54` it finds
+  a type-17 leaf, follows its signed +30 index and walks back to the
+  enclosing parent using subtree sizes. `0088EF9E..A4` writes the
+  parent's hinge, first descriptor and rotating-light slot to row
+  +30/+34/+38. The last is -1 unless a hinged parent starts with
+  animation kind 4. `008E8360..83B2` constructs the lamp by row ID
+  and flags, then checks this slot before using the descriptor.
+* **On-disk tail.** With no animation keys or descriptors, root dwords
+  +44/+48 of 1 and 4, and a mirror or gauge, all 1,942 rows repeat the
+  final 16 bytes of the mirror table (127 vehicles) or, absent mirrors,
+  the gauge table (4). Rewriting those tails too kept every byte.
+  The other 18 lit vehicles include 13 with tracks, three lacking both
+  tables and two with different record trailers (192 and 257).
+  Require the observed layout for an empty host. Check the input before
+  panel edits and copy the final mirror or gauge vector when writing.
+  This preserves +3C without assigning it a runtime meaning. Existing
+  light tables always supply their own template and tail.
+
+**Ownership.** A zero-row host has no switch to borrow. Keep each
+unanimous damage assignment on a [verified front path or rear part](mixed-lights.md),
+including rear chassis. Leave conflicts and front chassis groups unlit.
+Apply the ordinary daytime decision with only the new owners before
+checking for coincident float32 flare positions. Driver's flare masks
+at `008E65D0` exclude head type `0x01` and include its daytime type
+`0x1D`. On a collision discard the promotion and leave every group
+unassigned. Overflow and no eligible group also keep the empty table.
+Each new ID costs 80 bytes for its leaf and 64 for its row before
+archive alignment.
+
+**Packed check.** In `out/firstlamp` the FH4 stock selection has 17/759
+on the empty host. The 721-car disc plan has none. Paired FH4 builds
+of all 17 add 58 entries on 15 cars, leaving 48 of 106 groups unlit.
+The Monte Carlo and Crown Victoria keep empty tables. The non-light
+parent tree, other UPVH tables, PDL and triangle multisets of position,
+damage pair and s12 agree. Four normal-host package payloads match.
+
+On `for_superdeluxewoody_46` the two left rear groups on chassis 38
+receive IDs 0 (tail and brake) and 1 (position). Each head mixes 320
+LOD 1 triangles on its headlight part with 88 on front structure 37.
+Both stay dark. In the 388 × 206 rear crop, running and brake masks
+change 113 and 102 pixels from off (both zero before). The extra 11
+running pixels belong to the position bulb. Head, turn and reverse
+masks leave the crop unchanged. LODs 3 and 4 retain 14 and 9 tail
+triangles, but opaque textured faces cover all 650 and 604 projected
+pixels. LOD 5 shows 412 pixels. See `probe.log`, `views.log`,
+`depth.log` and `geo.log`. These are offline views. In-game damage
+and flare behaviour remain untested.
 
 ### Open
 
