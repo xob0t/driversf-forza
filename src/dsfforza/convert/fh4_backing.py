@@ -1,4 +1,4 @@
-"""Stock FH4 exterior linings. See research/fh4-views.md, Fender and Platform backing."""
+"""Stock FH4 exterior linings. See research/fh4-views.md."""
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -9,7 +9,8 @@ from dsfforza.convert import paint
 
 # simplediffuse.shaderbin CBMP, PC CarLightScenario CB0[0].xyz
 DIFFUSE = 0x57C321A6
-PREFIX = {"fenders": "fenders_a_lod", "platform": "body_a_lod"}
+PREFIX = {"fenders": "fenders_a_lod", "platform": "body_a_lod", "bumperr": "bumperr_a_lod"}
+REAR_BUMPER = 36  # UPVH part role, see damage/core.py
 
 
 @dataclass
@@ -19,8 +20,9 @@ class Backing:
     normals: np.ndarray
     triangles: np.ndarray
     colour: tuple
-    contacts: list  # (original body subsection, triangle) in this attachment
+    contacts: list  # (original subsection, triangle) in this attachment
     chassis_only: bool
+    rear_bumper: bool = False
 
     def owner(self, assign):
         owners = {assign.get((id(sub), k)) for sub, k in self.contacts}
@@ -48,11 +50,9 @@ def _pieces(xyz, indices):
             yield np.asarray(tris), [(a, b) for a, b in edges if (b, a) not in unique]
 
 
-def _contacts(body, subs, lod, pieces, *, platform):
-    # Platform paint returns also meet underbody trim and chrome strips.
-    # Keep every contact in the ownership vote. A trim-only piece needs
-    # the additional source checks in _platform_trim.
-    allowed = {"body_fh4", "dsf_trim_art", "chrome"} if platform else {"body_fh4"}
+def _contacts(body, subs, lod, pieces, *, trim):
+    # Platform and bumper paint returns also meet frame trim and chrome.
+    allowed = {"body_fh4", "dsf_trim_art", "chrome"} if trim else {"body_fh4"}
     wanted = {(a, b) for _, edges in pieces for a, b in edges}
     wanted |= {(b, a) for a, b in wanted}
     links = defaultdict(list)
@@ -104,13 +104,12 @@ def _closed_trim(pieces, contacts, painted):
             yield group, anchors
 
 
-def _source_counts(model, meshes, lod, wanted):
+def _source_edges(model, meshes, lod, wanted):
     """Include omitted draws and other sections of this attachment."""
     from dsfforza.convert import fh4
 
     endpoints = {p for edge in wanted for p in edge}
-    counts = Counter()
-    for mesh, _, _, lods, _ in meshes:
+    for mesh, part, mat, lods, _ in meshes:
         if lod not in lods:
             continue
         xyz, _, _, indices = fh4.decode(model, mesh)
@@ -121,8 +120,7 @@ def _source_counts(model, meshes, lod, wanted):
             for a, b in _edges(tri):
                 edge = points[a], points[b]
                 if edge in wanted:
-                    counts[edge] += 1
-    return counts
+                    yield edge, part, mat
 
 
 def _platform_trim(model, meshes, lod, pieces, contacts, painted):
@@ -131,7 +129,8 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
         return
     needed = {i for group, anchors in groups for i in (*group, *anchors)}
     wanted = {e for i in needed for e in pieces[i][1]}
-    counts = _source_counts(model, meshes, lod, wanted | {(b, a) for a, b in wanted})
+    wanted |= {(b, a) for a, b in wanted}
+    counts = Counter(edge for edge, _, _ in _source_edges(model, meshes, lod, wanted))
     borders = {e for _, edges in pieces for e in edges}
     valid = set()
     for i in needed:
@@ -152,6 +151,56 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
         yield np.vstack([pieces[i][0] for i in group]), hits
 
 
+def _bumper_pieces(model, meshes, lod, pieces, contacts):
+    """An entire return between the bumper's own frame and painted skin."""
+    from dsfforza.convert import fh4
+
+    closed = {
+        i: hits
+        for i, hits in contacts.items()
+        if len(hits) == len(pieces[i][1]) and {sub.material for sub, _ in hits} == {"body_fh4", "dsf_trim_art"}
+    }
+    if not closed:
+        return
+    wanted = {e for i in closed for e in pieces[i][1]}
+    wanted |= {(b, a) for a, b in wanted}
+    counts = Counter()
+    source = {}
+    for edge, part, mat in _source_edges(model, meshes, lod, wanted):
+        counts[edge] += 1
+        if part == "bumperr":
+            if mat.name.casefold() == "frame":
+                source[edge] = "dsf_trim_art"
+            elif fh4.role("BumperR", part, mat) == "body_fh4":
+                source[edge] = "body_fh4"
+    for i, hits in closed.items():
+        tris, edges = pieces[i]
+        # Exactly one hit per edge, in _contacts order. An omitted face,
+        # another lining or a split that changed the contact vetoes it.
+        if all(
+            counts[a, b] == counts[b, a] == 1 and source.get((b, a)) == sub.material
+            for (a, b), (sub, _) in zip(edges, hits, strict=True)
+        ):
+            yield tris, hits
+
+
+def rear_panel(panels):
+    """Require a single rear bumper with its own transform and detached part."""
+    rear = [p for p in panels.values() if p.role == REAR_BUMPER]
+    if len(rear) != 1:
+        return None
+    panel = rear[0]
+    if panel.part is None or panel.part <= 0 or len(panel.records) != 1:
+        return None
+    r = panel.record
+    if r.hinge < 0 or r.body < 0 or r.slot <= 0 or (r.slot, r.model) != panel.pair:
+        return None
+    for other in panels.values():
+        if other is not panel and (other.part == panel.part or other.pair[0] == r.slot or other.pair[1] == r.model):
+            return None
+    return panel.pair
+
+
 def collect(kind, model, mask, body, first):
     prefix = PREFIX.get(kind.casefold())
     if body is None or not prefix or not hasattr(model, "backing_flags"):
@@ -160,9 +209,14 @@ def collect(kind, model, mask, body, first):
     from dsfforza.convert import fh4
 
     platform = kind.casefold() == "platform"
+    bumper = kind.casefold() == "bumperr"
+    if bumper and body.name != "bumperRa":
+        return
     meshes = list(fh4.selected_meshes(kind, model, mask, set()))
     if any(
-        mesh.skinning_elements_count or model.skeleton.bones[mesh.bone_index].name != "root"
+        mesh.skinning_elements_count
+        or not 0 <= mesh.bone_index < len(model.skeleton.bones)
+        or model.skeleton.bones[mesh.bone_index].name != "root"
         for mesh, _, _, lods, _ in meshes
         if lods
     ):
@@ -185,7 +239,11 @@ def collect(kind, model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces, platform=platform))
+            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces, trim=platform or bumper))
+            if bumper:
+                for tris, hits in _bumper_pieces(model, meshes, lod, pieces, contacts):
+                    yield Backing(lod, xyz, normals, tris, colour, hits, chassis_only=False, rear_bumper=True)
+                continue
             painted = set()
             for i, hits in contacts.items():
                 if any(sub.material == "body_fh4" for sub, _ in hits):
@@ -208,6 +266,8 @@ def draw(backing, lod, sections, assign, builder, place, textures, roles):
     groups = defaultdict(list)
     for piece in backing:
         if piece.lod != lod or (pair := piece.owner(assign)) not in roles:
+            continue
+        if piece.rear_bumper != (roles[pair] == REAR_BUMPER):
             continue
         if piece.chassis_only and roles[pair] != 38:  # UPVH chassis, see damage/core.py
             continue

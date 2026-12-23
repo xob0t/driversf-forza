@@ -10,6 +10,7 @@ import numpy as np
 from dsfforza.convert import dsf_materials, fh4
 from dsfforza.convert import fh4_backing as ff
 from dsfforza.convert.damage import DamagePlan
+from dsfforza.convert.damage.host import Panel
 from dsfforza.convert.dsf_common import Placement
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.formats import carbin
@@ -60,6 +61,8 @@ class BackingTests(unittest.TestCase):
             (self.mesh, "levels_of_detail", 16),
             (self.mesh, "render_pass", 0x31),
             (self.mesh, "skinning_elements_count", 1),
+            (self.mesh, "bone_index", -1),
+            (self.mesh, "bone_index", 1),
             (self.model.skeleton.bones[0], "name", "boneHood"),
             (self.model, "draw_groups", 0),
             (self.model, "backing_flags", {}),
@@ -172,13 +175,97 @@ class BackingTests(unittest.TestCase):
         pieces[2][1].append((3, 4))
         self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [])
 
+    def bumper(self, *, extra=None, first=0, frame="frame", variant="bumperR_a_LODS0"):
+        self.mesh.name = "bumperR_a_LODS0"
+        self.body.name = "bumperRa"
+        self.model.meshes = [self.mesh]
+        self.model.materials = [self.mat]
+        for name in ("carpaint", frame):
+            self.model.meshes.append(Obj(**(vars(self.mesh) | {"material_id": len(self.model.materials)})))
+            self.model.materials.append(Obj(name=name, params=self.mat.params))
+        self.mesh.name = variant
+        draws = [[0, 1, 2], [1, 0, 3], [2, 1, 3, 0, 2, 3]]
+        if extra:
+            self.model.meshes.append(Obj(**(vars(self.mesh) | {"name": "trunkbay_a_LODS0"})))
+            draws.append(extra)
+
+        def decode(model, mesh):
+            return self.xyz, np.tile([0, 0, 1], (4, 1)), 0, np.array(draws[model.meshes.index(mesh)])
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect("BumperR", self.model, 2, self.body, first))
+
+    def test_bumper_needs_closed_paint_contacts_in_this_attachment(self):
+        self.assertEqual(self.bumper(), [])
+        self.skin([2, 1, 3], "dsf_trim_art")
+        self.skin([0, 2, 3], "dsf_trim_art")
+        (piece,) = self.bumper()
+        self.assertTrue(piece.rear_bumper)
+        self.assertEqual(len(piece.contacts), 3)
+        self.assertEqual(self.bumper(first=1), [])
+        self.assertEqual(self.bumper(frame="painted_metal_RGH"), [])
+        for variant in ("bumperR_b_LODS0", "bumperR_a_LODS0|other", "bumperF_a_LODS0"):
+            self.assertEqual(self.bumper(variant=variant), [])
+        for extra in ([2, 0, 3], [0, 2, 3]):
+            self.assertEqual(self.bumper(extra=extra), [])
+        self.body.subsections[0].material = "dsf_trim_art"
+        self.assertEqual(self.bumper(), [])
+        self.body.name = "body"
+        self.assertEqual(self.collect(kind="BumperR"), [])
+
+    def test_read_parts_keeps_bumper_section_and_attachment_start_separate(self):
+        scene = Obj(part_wheels=Obj(models=[]))
+        empty = Obj(meshes=[])
+        parts = [(k, empty, 2, 0, False) for k in ("BumperR", "Platform", "Fenders", "BumperF")]
+        rear = Obj(subsections=[1, 2])
+        for section in (None, rear):
+            sections = {"body": self.body}
+            if section:
+                sections["bumperRa"] = section
+            with patch.object(fh4, "models", return_value=parts), patch.object(ff, "collect", return_value=[]) as get:
+                fh4.read_parts(
+                    None, scene, (0, 1), None, Mock(), sections, {}, {}, has_clips=False, hidden=(), inputs={}
+                )
+            self.assertEqual(get.call_args_list[0].args[3:], (section, 2 if section else 0))
+            for call in get.call_args_list[1:]:
+                self.assertEqual(call.args[3:], (self.body, 1))
+
+    @staticmethod
+    def rear_panel():
+        return Panel((22, 26), [Obj(slot=22, model=26, hinge=19, body=23)], 2, 36)
+
+    def test_rear_bumper_requires_one_independent_transform_and_part(self):
+        p = self.rear_panel()
+        panels = {p.pair: p}
+        self.assertEqual(ff.rear_panel(panels), p.pair)
+        for attr, value in [("slot", 0), ("body", -1), ("hinge", -1), ("model", 27)]:
+            with patch.object(p.record, attr, value):
+                self.assertIsNone(ff.rear_panel(panels))
+        for attr, value in [("part", None), ("part", 0), ("records", p.records * 2)]:
+            with patch.object(p, attr, value):
+                self.assertIsNone(ff.rear_panel(panels))
+        for pair, part, role in [((22, 9), 1, 35), ((9, 26), 1, 35), ((9, 9), 2, 35), ((9, 9), 1, 36)]:
+            self.assertIsNone(ff.rear_panel(panels | {pair: Panel(pair, [], part, role)}))
+
     def test_damage_hook_appends_after_original_box_without_recording_another(self):
         _, trim = self.closed_return()
-        pair = (0, 0)
+        self.check_damage_hook(trim, (0, 0), Obj(role=38))
+
+    def test_bumper_uses_original_panel_and_never_falls_back_to_chassis(self):
+        self.skin([2, 1, 3], "dsf_trim_art")
+        self.skin([0, 2, 3], "dsf_trim_art")
+        (piece,) = self.bumper()
+        panel = self.rear_panel()
+        self.check_damage_hook(piece, panel.pair, panel)
+        self.check_damage_hook(piece, (0, 0), Obj(role=38), accepted=False)
+        with patch.object(panel.record, "hinge", -1):
+            self.check_damage_hook(piece, panel.pair, panel, accepted=False)
+
+    def check_damage_hook(self, trim, pair, panel, *, accepted=True):
         sections = [self.body]
         plan = object.__new__(DamagePlan)
         plan.car = Obj(scene=Obj(exterior_backing=[trim]))
-        plan.panels = {pair: Obj(role=38)}
+        plan.panels = {pair: panel}
         plan.place = Placement(0, 0)
         plan.assignment = Mock(return_value={(id(s), 0): pair for s in self.body.subsections})
         plan._members = {(id(sections), 1): {pair: {id(self.body)}}}
@@ -197,6 +284,10 @@ class BackingTests(unittest.TestCase):
         textures = Obj(texturing=atlas, installed=Obj(materials={dsf_materials.CHASSIS: mat}))
         result = plan._geometry(builder, sections, 1, None, record_box=True, textures=textures, glass_rect=None)
         plan._record_box.assert_called_once_with(pair, "original points")
+        if not accepted:
+            self.assertEqual(result[pair], [original])
+            self.assertEqual(builder.subs, [])
+            return
         self.assertEqual(result[pair], [original, builder.subs[0]])
         plan._finish.assert_called_with(builder, [builder.subs[0]], pair, None, record_box=False)
 

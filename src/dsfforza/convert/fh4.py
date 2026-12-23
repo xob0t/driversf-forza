@@ -1788,7 +1788,8 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
-        first = len(getattr(sections.get("body"), "subsections", ()))
+        backing_section = "bumperRa" if kind == "BumperR" else "body"
+        first = len(getattr(sections.get(backing_section), "subsections", ()))
         if shared and kind == "Brakes" and "rear_wheel" not in sections:
             # The common rim and tyre precede both rotors. Fork their
             # lists before the first brake, even if only LF is present.
@@ -1838,7 +1839,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
                     start = decoded[2]
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
-        backing.extend(fh4_backing.collect(kind, model, mask, sections.get("body"), first))
+        backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
     return displays
 
 
