@@ -22,6 +22,12 @@ EMISSION = 200487307  # [15].z
 USE_OPACITY = 2797540840  # [16].y
 OPACITY = 1770825295  # t16.r
 
+# ch1diffnormglossalphaemissiveCarLightScenario.pc.pso CBMP and TXMP.
+BASE_COLOUR = 4111874494  # [1] diffuse colour
+BASE_MAP = 83425786  # [15].x
+OVERLAY = 4285728127  # [15].y
+EMISSION_MAP = 2582529718  # t27
+
 # m_ch2normglossalphaemissiveCarLightScenario.pc.pso. [1], [2] and
 # the emission switch retain the same hashes as the CH1 program.
 FIRST = 2434032491  # [0]
@@ -96,15 +102,52 @@ def _texture(ns, path, folders, formats=(BC4,)):
     return bytes(data)
 
 
+@dataclass(frozen=True)
+class Embossed:
+    rgb: tuple[int, ...]
+    mask: bytes
+
+
+def _embossed(ns, fields):
+    # PS 166-190 select [1].rgb when the t17 and overlay switches
+    # are off. The t27 emission mask is black on these stock wheels.
+    if any(getattr(fields.get(k), "value", None) is not False for k in (BASE_MAP, OVERLAY)):
+        return None
+    colour = fields.get(BASE_COLOUR)
+    if not colour or colour.type != 1:
+        return None
+    emission = getattr(fields.get(EMISSION_MAP), "path", None)
+    if not emission or not PurePosixPath(emission.replace("\\", "/").casefold()).full_match(
+        "game:/media/cars/_library/textures/globaltextures/swatches/flatcolor_maskonechnblack_*.swatchbin"
+    ):
+        return None
+    path = getattr(fields.get(OPACITY), "path", None)
+    if not path:
+        return None
+    source = PurePosixPath(path.replace("\\", "/").casefold())
+    if not any(
+        source.full_match(f"game:/media/cars/{folder}/symbols/swatches/*_symbols_embossed_opac_*.swatchbin")
+        for folder in ("*/textures", "_library/textures/*")
+    ):
+        return None
+    data = _texture(ns, path, "game:/media/cars/")
+    if data is None:
+        return None
+    return Embossed(tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3]), data)
+
+
 def image(ns, material):
-    if material.params.shader_name != "m_ch1normglossalphaemissive":
-        return None
     fields = material.params.parameters
-    if any(getattr(fields.get(k), "value", None) is not False for k in (DIFFUSE_MAP, LERP, EMISSION)):
-        return None
+    # Both CH1 variants sample t16.r on transformed UV0 when enabled.
     if getattr(fields.get(USE_OPACITY), "value", None) is not True:
         return None
     if getattr(fields.get(TILING), "value", None) != (1, 1):
+        return None
+    if material.params.shader_name == "ch1diffnormglossalphaemissive":
+        return _embossed(ns, fields)
+    if material.params.shader_name != "m_ch1normglossalphaemissive":
+        return None
+    if any(getattr(fields.get(k), "value", None) is not False for k in (DIFFUSE_MAP, LERP, EMISSION)):
         return None
     colour, scale = fields.get(COLOUR), fields.get(MULTIPLIER)
     if not colour or colour.type != 1 or not scale or scale.type != 0:
@@ -209,7 +252,7 @@ def _paint_texture(ns, slot, path, cutout):
 @dataclass
 class Emblem(carbin.SubSection):
     # Include the binding in section equality when comparing LF and LR.
-    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse
+    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse | Embossed
 
 
 def _srgb(pixels, *, skip_mip0_alpha=False):
@@ -275,12 +318,17 @@ def plan(artwork, sections, lods):
             uv = carbin.pool_arrays(section.vertices_for(sub))[3][sub.tri_array()]
             if not np.isfinite(uv).all():
                 continue
+            # The embossed sampler's edge mode is unresolved. Wrap and
+            # clamp disagree on the Radical's second level (#919).
+            if isinstance(sub.image, Embossed) and ((uv < 0).any() or (uv > 1).any()):
+                continue
             groups.setdefault(sub.image, {})[id(sub)] = (uv, sub.lod)
     if not groups:
         return
     # Install the existing cutouts first so their UIDs stay stable.
     spec = decals.spec("wheel_emblem", {})
-    for i, binding in enumerate(sorted(groups, key=lambda b: (isinstance(b, Diffuse), isinstance(b, Badge)))):
+    order = (tuple, Badge, Diffuse, Embossed)
+    for i, binding in enumerate(sorted(groups, key=lambda b: order.index(type(b)))):
         opaque = isinstance(binding, Badge) or (isinstance(binding, Diffuse) and not binding.cutout)
         name = f"wheel_badge.{i}" if opaque else f"wheel_emblem.{i}"
         finish = replace(spec, clip=-1.0) if opaque else spec
@@ -289,10 +337,11 @@ def plan(artwork, sections, lods):
             route = decals.Route(name, uv, np.ones(len(uv), bool), lod=lod)
             artwork.routes[sid] = route
             routes.append(route)
-        if isinstance(binding, Badge):
+        if isinstance(binding, (Badge, Embossed)):
             artwork.textures[name] = _pack(binding.rgb, _crop(binding.mask, routes))
-            # Alpha carries the colour weight.
-            finish = replace(finish, tint=(*binding.tint, 0.0))
+            if isinstance(binding, Badge):
+                # Alpha carries the colour weight.
+                finish = replace(finish, tint=(*binding.tint, 0.0))
         elif isinstance(binding, Diffuse):
             # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
             # half-alpha clip at exactly .5. Preserve a before filtering.

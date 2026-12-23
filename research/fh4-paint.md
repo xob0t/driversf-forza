@@ -411,4 +411,51 @@ Each car adds one 348,288-byte DDS shared between axles. BC3 changes
 the F9 at mip zero. See `out/wheel-symbols` for `mapping.log`,
 `sampling.log`, `tyres.log`, `check.log`, `packedDepth.log` and the
 per-car paired renders. These are static checks of the standard
-paint layer. The separate rectangular centre emblems remain swatches.
+paint layer. The separate rectangular centre emblems use the shader below.
+
+## Embossed wheel symbols (#919, confirmed-static)
+
+In `ch1diffnormglossalphaemissiveCarLightScenario.pc`, VS line 370
+applies the TEXCOORD0 mesh transform. The shaderbin CBMP at 0x794
+and TXMP at 0xa6c give the following PS inputs.
+
+* With [15].x (83425786) and [15].y (4285728127) off, lines 166–190
+  select [1].rgb (4111874494) without t17 or the overlay. The
+  [3] × [4] calculation at 206–208 belongs to the specular path.
+  All ten bindings have the black t27 emission mask (2582529718,
+  lines 855–870). Their t23 embossed normal maps affect lighting.
+* [16].w (2797540840) enables t16.r (1770825295) at 877–881.
+  Multiply UV0 by [10].xy (1334899531), unit on all ten. Line 2356
+  writes the sample times object fade. The Dino's [1].w is zero
+  but its letters still have coverage.
+
+Use the existing DSF half-alpha wheel decal and lighting. Keep the
+stock diffuse RGB, crop whole BC4 blocks into BC3 alpha and append
+these materials after the existing wheel artwork. The 2016 ring
+retains its original texture and material IDs. This recovers the
+cutout, without reproducing the embossed normal or specular response.
+
+Of 759 stock players, 54 bind this shader on `wheel_emblem` (77
+bindings counting shared wheels once). Seven use embossed symbols
+(ten bindings). Replaying R16G16_UNORM and the first transform matched
+all 34 axle/level draws including both uses of shared rims. Restrict
+the path to UVs inside the sheet. The DeBerti Wrangler rear reaches
+V 1.00896 at levels 1 and 2. Radical front level 2 reaches U 2.37152
+and V −0.39788. Wrap and clamp disagree on 543 samples in its
+448-square source projection. Leave these draws on the swatch path.
+
+| Stock player | Triangles per affected wheel at levels 1/2/3 | sRGB before BC3 | DDS bytes |
+| --- | --- | --- | --- |
+| 911 GT3 RS 2016 and retail, both axles | 2/2/2 | 220 grey | 43,648 |
+| 911 GT3 RS 2012, both axles | 2/2/2 | 220 grey | 43,648 |
+| Nomad, both axles | 80/32/32 | 20 grey | 43,648 |
+| Dino Coupé, both axles | 28/24/8 | 180 grey | 174,208 |
+| Radical RXC, front | 16/skipped/absent | 20 grey | 11,008 |
+
+The stock builds use levels 1 and 3. Every ink sample passes depth
+on the three Porsches. In the matched crops the Nomad tyre covers
+798 ink samples per wheel at level 3. On the Dino 4,318 of 20,569
+are behind other wheel surfaces at level 1, by 4.45–33.16 mm. The
+source projections also show both occlusions. See `out/wheel-centres`
+for `fresh.json`, `verifySrc.log`, `check.log`, `paired.log`,
+`detail.log`, `audit.log`, `controls.log` and the six paired crops.

@@ -73,6 +73,19 @@ def symbols(name, path):
     return mat
 
 
+def embossed(path=SHARED):
+    fields = {
+        83425786: Obj(value=False),
+        4285728127: Obj(value=False),
+        2797540840: Obj(value=True),
+        1334899531: Obj(value=(1, 1)),
+        4111874494: Obj(type=1, value=(0.25, 1, 0, 0)),
+        1770825295: Obj(path=path.replace("doortags_diff", "symbols_embossed_opac")),
+        2582529718: Obj(path=PATH.replace("mfr", "globaltextures").replace("badge", "flatcolor_maskonechnblack_001")),
+    }
+    return Obj(name="wheel_emblem", params=Obj(shader_name="ch1diffnormglossalphaemissive", parameters=fields))
+
+
 def wheel_plan(ns, materials):
     lib = Obj(ns=ns, model=lambda _: Obj(materials=materials), read=lambda _: None)
     fh4_paint.apply(lib, Obj(path="", paint_flags=dict.fromkeys((m.name for m in materials), 0)), wheel=True)
@@ -437,6 +450,51 @@ class WheelEmblems(unittest.TestCase):
             ("wheel_badge3", SHARED),
         ):
             self.assertIsNone(fh4_emblems.diffuse(self.ns, symbols(slot, path)))
+
+    def test_embossed_uses_diffuse_rgb_and_separate_bc4_even_with_zero_colour_alpha(self):
+        for path in (LOCAL, SHARED):
+            mat = embossed(path)
+            plan = wheel_plan(self.ns, [mat])
+            self.assertEqual(mat.wheel_emblem, fh4_emblems.Embossed((137, 255, 0), self.data))
+            texture = plan.textures["wheel_emblem.0"]
+            self.assertEqual(texture[128:136] + texture[144:152], self.data[148:])
+            self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
+
+    def test_embossed_requires_constant_diffuse_black_emission_and_unit_opacity_uv(self):
+        for key in embossed().params.parameters:
+            mat = embossed()
+            del mat.params.parameters[key]
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        for key, value in ((83425786, True), (4285728127, True), (2797540840, False), (1334899531, (2, 1))):
+            mat = embossed()
+            mat.params.parameters[key].value = value
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        for key in (1770825295, 2582529718):
+            mat = embossed()
+            mat.params.parameters[key].path = PATH
+            self.assertIsNone(fh4_emblems.image(self.ns, mat))
+        self.data = bc7(98)
+        self.assertIsNone(fh4_emblems.image(self.ns, embossed()))
+
+    def test_embossed_keeps_existing_centre_lock_uids_in_either_order(self):
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=bc7(98) if path == SHARED else self.data)
+        ring = symbols("wheel_badge2", SHARED)
+        previous = wheel_plan(self.ns, [ring])
+        for order in ([ring, embossed()], [embossed(), ring]):
+            plan = wheel_plan(self.ns, order)
+            self.assertEqual(list(plan.textures), ["wheel_emblem.0", "wheel_emblem.1"])
+            self.assertEqual(plan.textures["wheel_emblem.0"], previous.textures["wheel_emblem.0"])
+            self.assertEqual(installed_uids(plan, "wheel_emblem.0"), installed_uids(previous, "wheel_emblem.0"))
+
+    def test_embossed_keeps_only_draws_inside_the_sheet(self):
+        sections = {}
+        binding = fh4_emblems.image(self.ns, embossed())
+        for lod, v in ((1, 0.5), (2, -0.125), (3, 1.01)):
+            verts = [carbin.Vertex(tuple(p), (0, 0), (p[0], v), (1, 0, 0)) for p in np.eye(3)]
+            fh4.add(sections, "wheel", lod, "rim", verts, np.arange(3), emblem=binding)
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, sections.values(), {1, 2, 3})
+        self.assertEqual([r.lod for r in plan.routes.values()], [1])
 
     def test_shared_sheet_keeps_per_draw_uv_and_missing_rear_level(self):
         self.data = bc7(98)
