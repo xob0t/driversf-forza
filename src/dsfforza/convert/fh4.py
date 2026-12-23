@@ -1785,7 +1785,7 @@ def read_parts(lib, scene, tyres, spec, sheets, sections, cabin, pivots, *, has_
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
-        backing_section = "bumperRa" if kind == "BumperR" else "body"
+        backing_section = PANELS[kind.casefold()] if kind in fh4_backing.BUMPER_ROLES else "body"
         first = len(getattr(sections.get(backing_section), "subsections", ()))
         if shared and kind == "Brakes" and "rear_wheel" not in sections:
             # The common rim and tyre precede both rotors. Fork their

@@ -589,6 +589,147 @@ See `out/joins966` for `scope2.log`, `auditgroups.log`, `islands.log`,
 `truehits-0.log`, `angles.log`, `identify.log`, `lower.log`, `top.log`,
 `underside.log`, `above.log`, `shell.jpg`, `R390.jpg` and `Integra.jpg`.
 
+## Front bumper returns (confirmed static, #966)
+
+The Integra's front wheel openings show the background and, from
+behind, the inside of the front indicators. In the stock
+`bumperF_a_LODS0/backfacingGeo` draw, two 26-triangle arch returns
+meet an 84-triangle lower strip and two single-triangle end caps.
+The five pieces meet at four whole edges with reversed winding.
+The perimeter meets 124 paint, 14 frame and two rubber edges.
+Each cap reaches frame and rubber. At masks 4 and 8 the lower end
+of the five-piece chain reaches paint alone. The 35 triangles
+meet 28 paint and nine frame edges at each level.
+
+Use the stock root, pass 0x11, flags, `simplediffuse` colour and
+unmerged mesh checks above with `bumperF_a_LOD*`. Check every
+directed triangle edge across the selected draws of this attachment.
+Require exactly one occurrence in each direction. A split can close
+only against another piece of the same lining draw and level.
+For each island connected by whole decoded edges within a piece,
+require at least one direct reversed edge against the bumper's
+own frame or paint. Then require both on every island of the
+complete group. A shared point cannot transfer either contact.
+Front `bumperf/rubbertrim` can close a boundary and must vote for
+the same panel, but supplies neither anchor. The rear rule still
+requires both per island within each piece.
+
+`BumperF` maps to `bumperFa`. In 150 vanilla full entries, 139 have
+a primary UPVH role 35 and none has it as a secondary record.
+Three (127, 161, 248) lack a hinge. Without role 35 the section
+falls back to 37 on eight hosts and 38 on three. Add lining only
+on a unique drawn role 35 with its own slot, model, body, hinge
+and detached part. Require every original boundary triangle in
+this attachment to have that assignment before slot collapse.
+Append after the original panel and box calculations.
+
+Of 759 player cars, 429 have front bumper backing draws. On 381
+cars the draw checks select 1,933 draws and 16,502 index components.
+All 45 accepted groups also pass the incidence check across other
+stock body attachments. The table counts added part-0 triangles.
+Mask 16 stays unchanged. The last column is the total surviving
+if every piece needs both materials on every island. That admits
+22 groups and 381 triangles on eight cars. It loses both 122-face
+FF wheel returns, the coarser C63 and all three Integra returns.
+The complete groups add 1,805 triangles on 19 cars.
+
+| FH4 media | Host | Slot/model | Mask 2 | Mask 4 | Mask 8 | Both per island |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ACU_IntegraR_01 | 179 | 15/18 | 138 | 35 | 35 | 0 |
+| ALF_Giulia_16 | 196 | 16/18 | 8 | 0 | 0 | 0 |
+| ALF_Giulia_HE_16 | 196 | 16/18 | 8 | 0 | 0 | 0 |
+| BMW_E46M3_05 | 227 | 16/18 | 38 | 14 | 12 | 64 |
+| CHE_ImpalaSS_96 | 165 | 16/18 | 96 | 27 | 21 | 0 |
+| FER_355Berlinetta_94 | 176 | 14/16 | 74 | 0 | 0 | 74 |
+| FER_599XX_10 | 134 | 15/18 | 0 | 66 | 54 | 0 |
+| FER_F142_10 | 176 | 14/16 | 0 | 25 | 8 | 33 |
+| FER_F151_11 | 134 | 15/18 | 284 | 0 | 0 | 40 |
+| MAZ_MX5_13 | 203 | 19/21 | 0 | 20 | 0 | 20 |
+| MAZ_RX7_85 | 208 | 15/18 | 100 | 0 | 0 | 0 |
+| MER_AMGGTR_17 | 147 | 16/18 | 166 | 0 | 0 | 0 |
+| MER_AMGGTR_RETAIL_17 | 147 | 16/18 | 166 | 0 | 0 | 0 |
+| MER_C63AMG_12 | 176 | 14/16 | 64 | 26 | 0 | 64 |
+| por_928gts_93 | 176 | 14/16 | 0 | 42 | 0 | 0 |
+| TOY_GT86_13 | 179 | 15/18 | 124 | 14 | 0 | 0 |
+| TOY_SupraRZ_98 | 229 | 16/18 | 2 | 0 | 0 | 2 |
+| VAU_CorsaVXR_09 | 274 | 16/18 | 0 | 0 | 54 | 0 |
+| VW_SciroccoR_11 | 274 | 16/18 | 52 | 18 | 14 | 84 |
+
+### Visibility and motion
+
+At 800 × 450 and level yaw +90° and −90°, count previously
+transparent pixels where the added face also comes first in the
+stock body projection on DSF's grid. The Integra gains 140/134,
+153/154 and 153/154 at masks 2, 4 and 8. The Scirocco gains
+292/292, 288/288 and 282/282. The C63 gains 291/296 and 454/452.
+Some new surfaces still lack stock fender lining in front.
+On the 1985 RX-7 that covers all 70 filled pixels per side.
+On the F142 at mask 8, fender lining precedes all 611 nearer
++X pixels. The −X view fills 183 pixels with the stock first hit.
+
+For each of 31 changed car and mask pairs, compare those two views,
+level front and eight directions at 7° pitch (640 × 280) with six
+lamp switches. In 26 of 341 comparisons, lining hides 320 visible
+lamp pixels across the Integra, F142, FF, Scirocco and C63. None
+appear. All 320 hit the added lining first on the grid. Before
+rounding, 318 hit it and two Scirocco mask 4 rear-quarter rays
+hit opaque bumper frame. From yaw −143.5° and +143.5° the clean
+Integra loses 20 and 19 indicator pixels. Stock lining is at least
+317.8 mm ahead. Front responses stay at 372 and 375 pixels, each
+visible side at 79.
+
+The 1,613 external and 1,901 internal edges stay joined at rest,
+at the hinge limit, at full s12 crush, at the opposite limit
+with crush and at 0.5 m separation. Where the full entry includes
+the added triangles the detached part has identical records.
+Another 152 edges coincide with other panels after packing and can
+separate. Both AMG GT R variants have four faces opposite packed
+fender frame faces. Their source vertices differ by 0.0094 to
+0.0207 mm. No new collapsed or same-winding duplicate faces.
+
+For the Integra, repeat the front, sides and rear quarters at
+400 × 226 with each moving pose and the isolated full-entry part
+13 (70 comparisons). Front indicator responses survive every pose.
+The isolated bumper retains all 34 triangles per indicator at each
+full-entry level. Front switches affect 105/98 pixels on mask 4
+and 100/97 on mask 8. With crush and negative hinge travel at
++90° yaw, 14 and 28 far-side ID 5 pixels disappear. Reprojecting
+the source triangles at their packed damage endpoints puts the
+18-triangle lower strip at least 380.88 and 381.18 mm ahead.
+Both near-side ID 6 pixels remain at each level.
+
+The standard comparison flags side trim on the M3, FF, C63 and
+Scirocco. In the FF front view the 101 cabin and 36 wheel pixels
+lost along the bonnet seam all hit added lining in the new pack.
+The stock body on DSF's grid puts that lining first on 101 cabin
+and 31 wheel rays. Five wheel rays first hit omitted
+`PrimaryLights/headlightL_a_LODS0/backfacinggeo`. Without rounding,
+one cabin ray first hits bonnet paint. All 56,425 cabin and 45,828
+wheel triangle positions agree. From the reported driver's eye
+(0.4002, 0.7441, −0.4898), day and dark images match pixel for
+pixel at 1280 × 720.
+
+Seven cars lack the legacy reference cache (both Giulias, both AMG
+GT Rs, GT86, MX-5 and 928). Paired packed renders in the five
+standard views found no reportable material changes on them.
+The original triangle records, panel assignments, UPVH, PDL, lamp
+IDs and cockpit bytes survive. The 19 chunks grow by 57,344 bytes
+in total, with 17 more full-entry submodels and no additional
+clean-entry submodels. The 1957 Bel Air, R390 and 1997 RX-7 chunks
+are identical. The Bel Air's 172-face chrome return has
+two free edges and no transparent loss in the sampled views.
+The Integra still loses 198 pixels per side on the two open
+mask 16 returns.
+
+See `out/front966` for `scope.log`, `census.log`, `eligible*.jsonl`,
+`auditfront.log`, `hosts.log`, `bound/{master,new,rc}`, `finalcheck-*`,
+`proofalias-*`, `overlap-*`, `near.log`, `seamcheck-*`, `paired-*`,
+`rays-*`, `backfill-*`, `ffsource.log`, `loss.log`, `leaks.log`,
+`switch.log`, `poseproof.log`, `cost.log`, `arch.jpg`, `others.jpg`,
+`motion.jpg`, `rearproof.jpg`, `ff.jpg`, `other.jpg` and `remaining.jpg`.
+The paired rebuilds against `4f39d7e0` are in
+`bound/{latest-base,latest-new}` and `rebased-*.log`.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular

@@ -10,8 +10,9 @@ from dsfforza.convert import paint
 
 # simplediffuse.shaderbin CBMP, PC CarLightScenario CB0[0].xyz
 DIFFUSE = 0x57C321A6
-PREFIX = {"fenders": "fenders_a_lod", "platform": "body_a_lod", "bumperr": "bumperr_a_lod"}
-REAR_BUMPER = 36  # UPVH part role, see damage/core.py
+PREFIX = {"fenders": "fenders_a_lod", "platform": "body_a_lod", "bumperr": "bumperr_a_lod", "bumperf": "bumperf_a_lod"}
+BUMPER_ROLES = {"BumperF": 35, "BumperR": 36}  # UPVH part roles, see damage/core.py
+BUMPER_MATERIALS = {"body_fh4", "dsf_trim_art"}
 
 
 @dataclass
@@ -23,7 +24,7 @@ class Backing:
     colour: tuple
     contacts: list  # (original subsection, triangle) in this attachment
     chassis_only: bool
-    rear_bumper: bool = False
+    bumper_role: int | None = None
 
     def owner(self, assign):
         owners = {assign.get((id(sub), k)) for sub, k in self.contacts}
@@ -155,13 +156,16 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
         yield np.vstack([pieces[i][0] for i in group]), hits
 
 
-def _bumper_groups(pieces, contacts):
+def _bumper_groups(pieces, contacts, *, front=False):
     """Close whole groups across split edges of one lining draw."""
     from dsfforza.convert.damage.parts import part_components
 
     seams = {}
     for i, hits in contacts.items():
-        if {hit[0].material for hit in hits if hit} != {"body_fh4", "dsf_trim_art"}:
+        materials = {hit[0].material for hit in hits if hit}
+        if not materials or not materials <= BUMPER_MATERIALS:
+            continue
+        if not front and materials != BUMPER_MATERIALS:
             continue
         seams[i] = [e for e, hit in zip(pieces[i][1], hits, strict=True) if hit is None]
 
@@ -173,17 +177,19 @@ def _bumper_groups(pieces, contacts):
         groups[group].append(i)
     # Keep the draw order of closed pieces and previously supported pairs.
     for group in sorted(groups.values(), key=lambda members: members[-1]):
+        if front and {hit[0].material for i in group for hit in contacts[i] if hit} != BUMPER_MATERIALS:
+            continue
         counts = Counter(edge for i in group for edge in seams[i])
         if all(n == 1 and counts[b, a] == 1 for (a, b), n in counts.items()):
             yield group
 
 
-def _anchored_islands(edges, boundary):
+def _anchored_islands(edges, boundary, *, both=True):
     """A shared index at a point cannot supply another island's contacts."""
     from dsfforza.convert.damage.parts import part_components
 
-    # Keep the original index component intact, but require each region
-    # connected by full source edges to reach both materials (Focus RS mask 8).
+    # Keep the original index component intact. Test every region connected
+    # by full source edges independently (Focus RS mask 8).
     # A hard split within a piece can duplicate the indices of a whole edge.
     triangles = list(batched(edges, 3, strict=True))
     keys = [[frozenset(edge) for edge in tri] for tri in triangles]
@@ -193,14 +199,36 @@ def _anchored_islands(edges, boundary):
         for edge in tri:
             if edge in boundary:
                 votes.add(boundary[edge][0].material)
-    return all(votes == {"body_fh4", "dsf_trim_art"} for votes in materials.values())
+    return all(votes == BUMPER_MATERIALS if both else bool(votes) for votes in materials.values())
 
 
-def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
-    """An entire return between the bumper's own frame and painted skin."""
+def _bumper_source(kind, model, meshes, lod, wanted):
     from dsfforza.convert import fh4
 
-    groups = list(_bumper_groups(pieces, contacts))
+    counts = Counter()
+    source = {}
+    rubber = set()
+    for edge, part, mat in _source_edges(model, meshes, lod, wanted):
+        counts[edge] += 1
+        if fh4.section_name(kind, part) != fh4.PANELS[kind.casefold()]:
+            continue
+        if part == kind.casefold() and mat.name.casefold() == "frame":
+            source[edge] = "dsf_trim_art"
+        elif kind == "BumperF" and part == "bumperf" and mat.name.casefold() == "rubbertrim":
+            # The front wheel opening can end at a rubber strip. It votes
+            # for the owner but cannot stand in for frame or paint.
+            source[edge] = "dsf_trim_art"
+            rubber.add(edge[::-1])
+        elif fh4.role(kind, part, mat) == "body_fh4":
+            # The painted bumper may share a draw with its embossing.
+            source[edge] = "body_fh4"
+    return counts, source, rubber
+
+
+def _bumper_pieces(kind, model, meshes, lod, xyz, pieces, contacts):
+    """An entire return between the bumper's own frame and painted skin."""
+    front = kind == "BumperF"
+    groups = list(_bumper_groups(pieces, contacts, front=front))
     if not groups:
         return
     # Check every split and internal edge. An extra incidence anywhere
@@ -212,17 +240,7 @@ def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
     }
     wanted = {e for values in edges.values() for e in values}
     wanted |= {(b, a) for a, b in wanted}
-    counts = Counter()
-    source = {}
-    for edge, part, mat in _source_edges(model, meshes, lod, wanted):
-        counts[edge] += 1
-        if fh4.section_name("BumperR", part) != "bumperRa":
-            continue
-        if part == "bumperr" and mat.name.casefold() == "frame":
-            source[edge] = "dsf_trim_art"
-        elif fh4.role("BumperR", part, mat) == "body_fh4":
-            # The painted bumper may share a draw with its embossing.
-            source[edge] = "body_fh4"
+    counts, source, rubber = _bumper_source(kind, model, meshes, lod, wanted)
     for group in groups:
         if any(counts[a, b] != 1 or counts[b, a] != 1 for i in group for a, b in edges[i]):
             continue
@@ -231,18 +249,25 @@ def _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
         boundary = {
             edge: hit for i in group for edge, hit in zip(pieces[i][1], contacts[i], strict=True) if hit is not None
         }
-        if not all(_anchored_islands(edges[i], boundary) for i in group):
+        if not all(source.get((b, a)) == sub.material for (a, b), (sub, _) in boundary.items()):
             continue
-        if all(source.get((b, a)) == sub.material for (a, b), (sub, _) in boundary.items()):
-            yield np.vstack([pieces[i][0] for i in group]), list(boundary.values())
+        # Front returns can split at the end of the frame. Each island
+        # must touch frame or paint directly, and each complete return
+        # must touch both even when an index joins two islands at a point.
+        anchors = {edge: hit for edge, hit in boundary.items() if edge not in rubber} if rubber else boundary
+        if not all(_anchored_islands(edges[i], anchors, both=not front) for i in group):
+            continue
+        if front and not _anchored_islands([e for i in group for e in edges[i]], anchors):
+            continue
+        yield np.vstack([pieces[i][0] for i in group]), list(boundary.values())
 
 
-def rear_panel(panels):
-    """Require a single rear bumper with its own transform and detached part."""
-    rear = [p for p in panels.values() if p.role == REAR_BUMPER]
-    if len(rear) != 1:
+def bumper_panel(panels, role):
+    """Require a single bumper with its own transform and detached part."""
+    matches = [p for p in panels.values() if p.role == role]
+    if len(matches) != 1:
         return None
-    panel = rear[0]
+    panel = matches[0]
     if panel.part is None or panel.part <= 0 or len(panel.records) != 1:
         return None
     r = panel.record
@@ -252,7 +277,7 @@ def rear_panel(panels):
         if other is panel:
             continue
         # host_panels groups by s9 pair. Panel.role only describes the first record.
-        if any(record.role == REAR_BUMPER for record in other.records[1:]):
+        if any(record.role == role for record in other.records[1:]):
             return None
         if other.part == panel.part or other.pair[0] == r.slot or other.pair[1] == r.model:
             return None
@@ -266,9 +291,10 @@ def collect(kind, model, mask, body, first):
 
     from dsfforza.convert import fh4
 
+    kind = fh4.part_type(kind)
     platform = kind.casefold() == "platform"
-    bumper = kind.casefold() == "bumperr"
-    if bumper and body.name != "bumperRa":
+    bumper = kind in BUMPER_ROLES
+    if bumper and body.name != fh4.PANELS[kind.casefold()]:
         return
     meshes = list(fh4.selected_meshes(kind, model, mask, set()))
     if any(
@@ -301,8 +327,10 @@ def collect(kind, model, mask, body, first):
                 _contacts(body, body.subsections[first:], lod, pieces, trim=platform or bumper, keep_open=bumper)
             )
             if bumper:
-                for tris, hits in _bumper_pieces(model, meshes, lod, xyz, pieces, contacts):
-                    yield Backing(lod, xyz, normals, tris, colour, hits, chassis_only=False, rear_bumper=True)
+                for tris, hits in _bumper_pieces(kind, model, meshes, lod, xyz, pieces, contacts):
+                    yield Backing(
+                        lod, xyz, normals, tris, colour, hits, chassis_only=False, bumper_role=BUMPER_ROLES[kind]
+                    )
                 continue
             painted = set()
             for i, hits in contacts.items():
@@ -327,7 +355,8 @@ def draw(backing, lod, sections, assign, builder, place, textures, roles):
     for piece in backing:
         if piece.lod != lod or (pair := piece.owner(assign)) not in roles:
             continue
-        if piece.rear_bumper != (roles[pair] == REAR_BUMPER):
+        role = roles[pair]
+        if piece.bumper_role != (role if role in BUMPER_ROLES.values() else None):
             continue
         if piece.chassis_only and roles[pair] != 38:  # UPVH chassis, see damage/core.py
             continue

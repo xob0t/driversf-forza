@@ -201,7 +201,7 @@ class BackingTests(unittest.TestCase):
         self.skin([2, 1, 3], "dsf_trim_art")
         self.skin([0, 2, 3], "dsf_trim_art")
         (piece,) = self.bumper()
-        self.assertTrue(piece.rear_bumper)
+        self.assertEqual(piece.bumper_role, 36)
         self.assertEqual(len(piece.contacts), 3)
         self.assertEqual(self.bumper(first=1), [])
         self.assertEqual(len(self.bumper(paint="bumperREmboss_a_LODS0|bumperR_a_LODS0")), 1)
@@ -221,17 +221,20 @@ class BackingTests(unittest.TestCase):
         empty = Obj(meshes=[])
         parts = [(k, empty, 2, 0, False) for k in ("BumperR", "Platform", "Fenders", "BumperF")]
         rear = Obj(subsections=[1, 2])
+        front = Obj(subsections=[1, 2, 3])
         for section in (None, rear):
             sections = {"body": self.body}
             if section:
                 sections["bumperRa"] = section
+                sections["bumperFa"] = front
             with patch.object(fh4, "models", return_value=parts), patch.object(ff, "collect", return_value=[]) as get:
                 fh4.read_parts(
                     None, scene, (0, 1), None, Mock(), sections, {}, {}, has_clips=False, hidden=(), inputs={}
                 )
             self.assertEqual(get.call_args_list[0].args[3:], (section, 2 if section else 0))
-            for call in get.call_args_list[1:]:
+            for call in get.call_args_list[1:3]:
                 self.assertEqual(call.args[3:], (self.body, 1))
+            self.assertEqual(get.call_args_list[3].args[3:], (front, 3) if section else (None, 0))
 
     def test_closed_bumper_requires_both_paint_and_frame_without_chrome(self):
         self.skin([2, 1, 3])
@@ -355,6 +358,78 @@ class BackingTests(unittest.TestCase):
         hits[3, 4] = paint
         self.assertTrue(ff._anchored_islands(edges, hits))
 
+    def front_return(self, *, joint="split", start="carpaint", end="frame", cap="rubbertrim", extra=None, first=0):
+        # The two source triangles have opposite edges at (1, 2), unless
+        # they meet only at 0. Index 4 duplicates 1 with a different normal.
+        self.xyz = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0), (0, 0, 1)])
+        normals = np.tile([0, 0, 1], (len(self.xyz), 1))
+        normals[4] = (1, 0, 0)
+        other = {"split": 3, "internal": 2, "point": 0}[joint]
+        paint = [1, 0, 6, 0, 2, 6]
+        frame = [5, 4, 6]
+        if joint == "point":
+            # Put the second triangle entirely on the opposite side of 0.
+            self.xyz[4:6] *= -1
+            paint.extend([2, 1, 6])
+            frame.extend([4, 0, 6])
+        draws = [[0, 1, 2, other, 4, 5], paint, frame, [other, 5, 6]]
+        materials = ["backfacingGeo", start, end, cap]
+        if extra:
+            draws.append(extra)
+            materials.append("backfacingGeo")
+        self.sections = {}
+        self.model.meshes = []
+        self.model.materials = []
+        for i, name in enumerate(materials):
+            mesh = Obj(**(vars(self.mesh) | {"name": "bumperF_a_LODS0", "material_id": i}))
+            self.model.meshes.append(mesh)
+            self.model.materials.append(Obj(name=name, params=self.mat.params))
+            if i in (1, 2, 3):
+                self.skin(draws[i], "body_fh4" if name == "carpaint" else "dsf_trim_art")
+        self.body = self.sections["body"]
+        self.body.name = "bumperFa"
+
+        def decode(model, mesh):
+            return self.xyz, normals, 0, np.array(draws[model.meshes.index(mesh)])
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect("BumperF", self.model, 2, self.body, first))
+
+    def test_front_return_needs_a_whole_edge_between_paint_and_frame(self):
+        (piece,) = self.front_return()
+        self.assertEqual(piece.bumper_role, 35)
+        self.assertEqual(len(piece.contacts), 4)
+        self.assertEqual(self.front_return(joint="point"), [])
+        self.assertEqual(self.front_return(end="rubbertrim"), [])
+        # Both materials on the second piece cannot supply the first.
+        self.assertEqual(self.front_return(start="rubbertrim", cap="carpaint"), [])
+        self.assertEqual(self.front_return(cap="chrome"), [])
+        self.assertEqual(self.front_return(cap="turn_signal"), [])
+        self.assertEqual(self.front_return(first=1), [])
+        self.assertEqual(self.front_return(extra=[2, 1, 6]), [])
+
+    def test_front_internal_reverse_edge_keeps_duplicate_indices_and_normals(self):
+        (piece,) = self.front_return(joint="internal")
+        self.assertEqual(piece.triangles.tolist(), [[0, 1, 2], [2, 4, 5]])
+        np.testing.assert_array_equal(piece.positions[1], piece.positions[4])
+        self.assertFalse(np.array_equal(piece.normals[1], piece.normals[4]))
+        self.assertEqual(self.front_return(joint="internal", extra=[1, 2, 6]), [])
+
+    def test_front_return_requires_independent_role_35_including_rubber_contact(self):
+        (piece,) = self.front_return()
+        pair = (15, 18)
+        panel = Panel(pair, [Obj(slot=15, model=18, hinge=11, body=14, role=35)], 13, 35)
+        votes = {(id(sub), i): pair for sub, i in piece.contacts}
+        self.check_damage_hook(piece, pair, panel, votes=votes)
+        for key in votes:
+            self.check_damage_hook(piece, pair, panel, votes=votes | {key: (0, 0)}, accepted=False)
+        with patch.object(panel.record, "hinge", -1):
+            self.check_damage_hook(piece, pair, panel, votes=votes, accepted=False)
+        for role in (37, 38):
+            self.check_damage_hook(piece, pair, Obj(role=role, records=[]), votes=votes, accepted=False)
+        rear = self.rear_panel()
+        self.check_damage_hook(piece, rear.pair, rear, votes=dict.fromkeys(votes, rear.pair), accepted=False)
+
     @staticmethod
     def rear_panel():
         return Panel((22, 26), [Obj(slot=22, model=26, hinge=19, body=23, role=36)], 2, 36)
@@ -363,26 +438,26 @@ class BackingTests(unittest.TestCase):
         p = self.rear_panel()
         other = Panel((9, 10), [Obj(role=35), Obj(role=36)], 4, 35)
         panels = {p.pair: p, other.pair: other}
-        self.assertIsNone(ff.rear_panel(panels))
+        self.assertIsNone(ff.bumper_panel(panels, 36))
         other.records[1].role = 35
-        self.assertEqual(ff.rear_panel(panels), p.pair)
+        self.assertEqual(ff.bumper_panel(panels, 36), p.pair)
         for model in (0, -1):
             p.record.model = model
             p.pair = (22, model)
-            self.assertIsNone(ff.rear_panel({p.pair: p}))
+            self.assertIsNone(ff.bumper_panel({p.pair: p}, 36))
 
     def test_rear_bumper_requires_one_independent_transform_and_part(self):
         p = self.rear_panel()
         panels = {p.pair: p}
-        self.assertEqual(ff.rear_panel(panels), p.pair)
+        self.assertEqual(ff.bumper_panel(panels, 36), p.pair)
         for attr, value in [("slot", 0), ("body", -1), ("hinge", -1), ("model", 27)]:
             with patch.object(p.record, attr, value):
-                self.assertIsNone(ff.rear_panel(panels))
+                self.assertIsNone(ff.bumper_panel(panels, 36))
         for attr, value in [("part", None), ("part", 0), ("records", p.records * 2)]:
             with patch.object(p, attr, value):
-                self.assertIsNone(ff.rear_panel(panels))
+                self.assertIsNone(ff.bumper_panel(panels, 36))
         for pair, part, role in [((22, 9), 1, 35), ((9, 26), 1, 35), ((9, 9), 2, 35), ((9, 9), 1, 36)]:
-            self.assertIsNone(ff.rear_panel(panels | {pair: Panel(pair, [], part, role)}))
+            self.assertIsNone(ff.bumper_panel(panels | {pair: Panel(pair, [], part, role)}, 36))
 
     def test_damage_hook_appends_after_original_box_without_recording_another(self):
         _, trim = self.closed_return()
