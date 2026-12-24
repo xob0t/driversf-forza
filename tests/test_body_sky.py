@@ -412,3 +412,112 @@ def test_pool_has_ao_invalidates_on_pool_append():
     assert not v._pool_has_ao(pool)
     pool.append(carbin.Vertex((0.0, 0.0, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), bytes([90, 0, 0, 0])))
     assert v._pool_has_ao(pool)
+
+
+def test_tangent_basis_orthonormal_and_smooth_across_nx_09():
+    """#975: _tangent_basis is right-handed orthonormal everywhere and smooth across |nx| == 0.9."""
+    # Cover poles, near-pole singularity (1 + ny <= 1e-12), equator, and normals straddling |nx| = 0.9.
+    raw = np.array(
+        [
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1e-7, -1.0 + 5e-15, 0.0],
+            [1e-5, -1.0 + 5e-11, 0.0],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.899, 0.1, math.sqrt(1.0 - 0.899**2 - 0.1**2)],
+            [0.901, 0.1, math.sqrt(1.0 - 0.901**2 - 0.1**2)],
+            [-0.899, -0.1, math.sqrt(1.0 - 0.899**2 - 0.1**2)],
+            [-0.901, -0.1, math.sqrt(1.0 - 0.901**2 - 0.1**2)],
+        ],
+        dtype=np.float64,
+    )
+    nl = np.linalg.norm(raw, axis=1)
+    nx, ny, nz, tx, ty, tz, btx, bty, btz = v._tangent_basis(raw, nl)
+    n = np.column_stack((nx, ny, nz))
+    t = np.column_stack((tx, ty, tz))
+    b = np.column_stack((btx, bty, btz))
+    assert np.all(np.isfinite(t)) and np.all(np.isfinite(b))
+    np.testing.assert_allclose(np.linalg.norm(t, axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(b, axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(np.sum(t * n, axis=1), 0.0, atol=1e-12)
+    np.testing.assert_allclose(np.sum(b * n, axis=1), 0.0, atol=1e-12)
+    np.testing.assert_allclose(np.sum(t * b, axis=1), 0.0, atol=1e-12)
+    # Right-handed: (t x b) . n == +1
+    np.testing.assert_allclose(np.sum(np.cross(t, b) * n, axis=1), 1.0, atol=1e-12)
+    # Continuous across |nx| == 0.9 (old basis jumped by sqrt(2) ~= 1.414)
+    assert float(np.linalg.norm(t[8] - t[9])) < 0.01
+    assert float(np.linalg.norm(b[8] - b[9])) < 0.01
+    assert float(np.linalg.norm(t[10] - t[11])) < 0.01
+    assert float(np.linalg.norm(b[10] - b[11])) < 0.01
+
+
+def test_low_visibility_interior_box_convergence_and_parity():
+    """#975: closed-cabin sky visibility converges smoothly without false zeros or |nx|==0.9 jumps."""
+    assert v.BODY_SKY_RAYS == 256
+
+    def slab_box(x0, x1, y0, y1, z0, z1):
+        """Outward-facing solid box spanning [x0, x1] x [y0, y1] x [z0, z1]."""
+        c = np.array(
+            [
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
+            ],
+            dtype=np.float64,
+        )
+        faces = [
+            (0, 1, 5),
+            (0, 5, 4),  # bottom (-y)
+            (3, 7, 6),
+            (3, 6, 2),  # top (+y)
+            (0, 3, 2),
+            (0, 2, 1),  # front (-z)
+            (4, 5, 6),
+            (4, 6, 7),  # back (+z)
+            (0, 4, 7),
+            (0, 7, 3),  # left (-x)
+            (1, 2, 6),
+            (1, 6, 5),  # right (+x)
+        ]
+        return c[faces]
+
+    # Solid cabin roof + left/right walls + rear wall, leaving a narrow front windscreen opening.
+    tris = np.concatenate(
+        (
+            slab_box(-1.0, 1.0, 0.50, 0.55, -0.45, 1.0),  # roof
+            slab_box(-1.05, -1.0, -0.5, 0.55, -1.0, 1.0),  # left wall
+            slab_box(1.0, 1.05, -0.5, 0.55, -1.0, 1.0),  # right wall
+            slab_box(-1.0, 1.0, -0.5, 0.55, 0.95, 1.0),  # back wall
+        )
+    )
+    # Curved steering-wheel-like points sweeping smoothly across |nx| == 0.9, plus near-pole -Y.
+    angles = np.linspace(0.35, 1.50, 16)
+    pts = np.zeros((len(angles) + 2, 3), dtype=np.float64)
+    nrm = np.zeros_like(pts)
+    for idx, ang in enumerate(angles):
+        nrm[idx] = [math.sin(ang), 0.15, -math.cos(ang)]
+    nrm[-2] = [1e-7, -1.0, 0.0]
+    nrm[-1] = [0.0, -1.0, 0.0]
+
+    got = np.array(v.body_sky(pts, nrm, tris))
+    ref = np.array(v.body_sky(pts, nrm, tris, rays=2048))
+    # Lit cabin normals match 2048-ray reference tightly with zero false zeros.
+    assert np.all(got[:-2] > 0.0)
+    assert float(np.max(np.abs(got[:-2] - ref[:-2]))) < 0.02
+    # Downward poles return exact 0.0 without NaN.
+    assert got[-2] == 0.0 and got[-1] == 0.0
+    # Adjacent smooth steps across |nx| == 0.9 have no abrupt jump.
+    assert float(np.max(np.abs(np.diff(got[:-2])))) < 0.06
+    # Native C++ and pure-NumPy match bit-for-bit on all vertices including near-pole -Y.
+    if _accel.load() is not None:
+        with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
+            py = v.body_sky(pts, nrm, tris)
+        assert got.tolist() == py
