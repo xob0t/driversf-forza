@@ -211,7 +211,7 @@ unverified in game.
 
 ## Rim brightness
 
-Confirmed-static and confirmed-runtime (#108, #109, #143, #424).
+Confirmed-static and confirmed-runtime (#108, #109, #143, #424, #1020).
 
 Forza does **not** use the car's `ShaderSettings.xml` or `ShaderSettings/Normal.xml` for wheels.
 Wheel settings are built from `Shared.zip` `ShaderSettings/Tire/Normal.xml` (`Tire/Slod.xml` for
@@ -219,8 +219,29 @@ far LOD) overridden by the wheel archive's own `ShaderSettings.xml` (FH1 `0x8254
 `0x82407848`; `forza-lamps-blur-re.md` section 2.5). Races draw the `_V2` techniques
 (`forza-recomp.md` section 4; showrooms use `Tire/ui.xml`).
 
+**Shader verification (`shaders_v16.fxobj`, confirmed-static, #1020):**
+- **`rim_V2` / `inner_rim_V2` / `outer_rim` (`FH1 ps 0xe87d0 / 0xeb8e4 / 0xea2cc`, `FM4 ps 0x44104 / 0x4587c`):**
+  sample `baseSampler` (`wheel.xds`; all 675/675 cached `wheel.xds` have Xenos `+0x1C` low byte
+  `0xFE`, hardware gamma-to-linear) and multiply linear RGB by `PaintScale` (0/675 cars override
+  `TintColor` away from white). Because DSF's chassis atlas sets `dwCaps = 0x409008`
+  (`D3DSAMP_SRGBTEXTURE = 1`, `Driver.exe 0xbc017e -> 0xbc3b2c`), scaling sRGB bytes directly
+  (`scale * u8`) scaled linear light by `scale^2.2` (`0.65` became `0.39` linear; `0.10` became
+  `0.0063`). `_wheel_paint_scale` now scales in linear light before sRGB encoding:
+  `_srgb_encode(_srgb_decode(u8 / 255) * scale) * 255`.
+- **`chrome_rim` / `chrome_rim_V2` (`FH1 ps 0xe9304 / 0xe9ae8`, `FM4 ps 0x44d48`):**
+  never sample `baseSampler` (`wheel.xds`); their samplers are strictly `envSampler(s1)`,
+  `envStaticSampler(s2)`, `ShadowMaskSamp(s13)` (+ `trackLightmapSampler(s10)` in FM4). Diffuse
+  is uniform scalar `ChromeDiffuseScale` (linear; `Tire/Normal.xml` default `0.10`, 5 roster
+  overrides `0.02..0.05`: `AH_Sprite_58`, `MER_300SLR_55`, `VW_Beetle_66`, `VW_BEETLE_68`,
+  `LIN_Continental_62`), reflection is uniform `CubeScale` (default `0.75`) with no Fresnel, and
+  specular is `0`. Because Forza ignores `wheel.xds` on `chrome_rim`, 53/104 non-tiling cached
+  `chrome_rim` cars have `raw_g min <= 16` (`25/104` literally `0`, e.g. `VW_Beetle_66`, which
+  previously projected unrelated dark/striped texels onto its hubcap), and `JAG_XK120_54` tiles
+  its unused UVs.
+
 **Rule (`forza_materials.wheel_shader_settings`, `WHEEL_RACE_V2`, `WHEEL_PAINT_SCALE`,
-`GLOSS_DEFAULTS`, `CHROME_GLOSS_DEFAULTS`, `dsf_materials.Texturing._wheel_paint_scale`):**
+`GLOSS_DEFAULTS`, `CHROME_GLOSS_DEFAULTS`, `dsf_materials.Texturing._wheel_paint_scale`,
+`Texturing._resolve`, `Texturing.wheel_albedo`):**
 - Defaults from `Tire/Normal.xml` race sections (FH1 & FM4 alike):
   - `rim`: `PaintScale 0.65`, `SpecularAmount 5.5`, `SpecularPower 6.5`, `FresnelScalar 0.7`,
     `CubeScale 0.2`, `FresnelIndex 2.05`
@@ -230,15 +251,33 @@ far LOD) overridden by the wheel archive's own `ShaderSettings.xml` (FH1 `0x8254
 - Overridden by the wheel archive's `wheel_shadersettings.xml` (`port_car.WHEEL_FILES`, `_V2`
   section where defined in `WHEEL_RACE_V2`, else plain); car `ShaderSettings.xml` is ignored for
   wheels.
-- `Texturing.plan` scales `wheel.xds` RGB by the covering technique's scale before atlas packing
-  (alpha follows scaled luminance).
+- `Texturing._resolve` maps `chrome_rim` / `chrome_rim_V2` on wheel sections directly to a
+  procedural solid swatch `(c, c, c, 255)` with `c = round(_srgb_encode(ChromeDiffuseScale) * 255)`
+  (`89` for `0.10`, `48` for `0.03`, `39` for `0.02`), and `_wheel_paint_groups` skips
+  `chrome_rim` so its unused UVs never touch `rim` / `inner_rim` texels in `wheel.xds`.
+  `Texturing.wheel_albedo` reads swatch wheel subsections alongside textured ones, so speed-blur
+  discs inherit the chrome swatch and `gloss_material` reflection automatically.
+- `Texturing.plan` scales `wheel.xds` RGB for `rim` / `inner_rim` / `outer_rim` in linear light
+  by the covering technique's `PaintScale` before atlas packing (alpha follows scaled luminance).
 
-**Roster (573 cars):** 521 ship `wheel.xds` (508 `rim`), 56 wheel archives carry their own
-`ShaderSettings.xml` (35 with race sections). Raw rim luminance median was 156 (205 cars > 170,
-131 > 190 vs vanilla tyre atlas rim swatch 131); `#109` (0.75) brought median to 117 (21 > 170),
-and `#424` moved 546 cars to 0.65 (and `inner_rim` 1.0 -> 0.4 on 572, `chrome_rim` 0.5 -> 0.1 on
-571, plus > 1.5x corrections on 23 cars such as Focus RS500, Shelby GT500, Sesto Elemento,
-Viper '13, E-Type). Confirmed in game next to vanilla 229.
+**Roster & verification:**
+- Earlier (#424, 573 cars): 521 shipped `wheel.xds` (508 `rim`), 56 wheel archives carried their
+  own `ShaderSettings.xml` (35 with race sections).
+- #1020 (721 unique cached cars, 669 with `wheel.xds`; `107` `chrome_rim` cars at any LOD, `105`
+  at finest LOD (`104` with `wheel.xds`), `663` non-chrome `rim` / `inner_rim` cars with
+  `wheel.xds`): effective/target reflection ratio on `chrome_rim` rises from median `0.085`
+  (`p10..p90 0.047..0.093`, min `0.0015`, max `0.099`) to median `1.066` (`p10..p90 1.066..1.066`,
+  min `0.530`, max `1.863`, strictly within `GLOSS_STEPS["reflection"] = 4x`), and on non-chrome
+  `rim` / `inner_rim` (`n = 644`) from median `0.394` (`p10..p90 0.224..0.497`) to median `1.088`
+  (`p10..p90 0.583..1.656`).
+- 7-car paired `render_compare diff` (`out/rc/issue-1020`): 6 cars drawn differently solely in
+  `wheels`, 1 byte-identical control (`ACU_26_ARX01b_08`), 0 new flags, 3 fixed flags
+  (`FOR_F350SuperDuty_08` `2.35 -> 1.78`, `FER_250GT_60` `3.749 -> 3.017`, `JAG_XK120_54`
+  `7.002 -> 6.884`). Paired headless VM runs (`vm1-20261224-221949` before vs
+  `vm1-20261224-222415` after; IDs 1–5 + vanilla 227, `wheel`, `fq`, `wheel+mph50`) confirm
+  mirror-chrome stationary and 50 mph spinning wheels on `FOR_F350SuperDuty_08`, `VW_Beetle_66`,
+  `FER_250GT_60`, and `JAG_XK120_54`, with clean non-chrome rim brightness on
+  `NIS_SkylineGTRVSpecII_02`.
 
 ## Speed blur
 
@@ -384,9 +423,10 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
     AUD_R8LMS_09 1.28.
   - 11 cars clip a ring at red 1 (up to level 1.12, POR_17_962C_87).
   - Nine cars' rims were left out of M on master: their Forza UVs tile (`fm.resolve` kind
-    "tiling"), so the build draws them on GLOBAL_Tyre's rim swatch. They are POR_Cayenne_12,
+    "tiling"), so the build drew them on GLOBAL_Tyre's rim swatch. They are POR_Cayenne_12,
     MIT_GTO_97, BMW_MCoupe_02, REN_Clio_03 and AST_DB5Vantage_64 (`rim`), JAG_XK120_54
-    (`chrome_rim`), and AMC_JavelinAMX_71, BMW_2_M3GTR_05 and CHE_CorvetteGrandSport_96
+    (`chrome_rim`, since #1020 resolved directly to the procedural `chrome_rim` swatch on
+    `gloss_material`), and AMC_JavelinAMX_71, BMW_2_M3GTR_05 and CHE_CorvetteGrandSport_96
     (`inner_rim`). `wheel_albedo` now gives them their swatch: the Cayenne's built disc /
     rim albedo went from 0.25 to 0.95 (`dsf_blur.py`).
 - **Built check** (`dsf_blur.py vanilla`, one car per run, `blur407-before/out/before` vs
