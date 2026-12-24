@@ -17,6 +17,7 @@ from dsfforza.convert.dsf_common import (  # noqa: F401 - SPOKE_DISC_LOD1 re-exp
     SPOKE_DISC,
     SPOKE_DISC_LOD1,
     TYRE,
+    WHEEL_BLUR_SHARED,
 )
 from dsfforza.formats import carbin
 from dsfforza.formats.vo3d import VO3D
@@ -180,7 +181,16 @@ def wheel_material(textures, section, sub, shared: dict) -> bytes | None:
             return None
     if is_blur_disc(sub):  # no blur picture in the atlas: the shared disc and its texture
         return shared.get("spoke_disc") or SPOKE_DISC
-    return None if wheel_role(sub.material) is None else tyre
+    role = wheel_role(sub.material)
+    if role is None:
+        return None
+    if (
+        role in ("rim", "inner", "chrome")
+        and textures is not None
+        and getattr(textures.texturing, "wheel_blur_enabled", False)
+    ):
+        return shared.get("wheel_blur") or WHEEL_BLUR_SHARED
+    return tyre
 
 
 def is_blur_disc(sub) -> bool:
@@ -366,6 +376,7 @@ class TyreMap:
 # Forza's own LOD 5 wheel (503 of the 573 roster cars; 17 at LOD 3) has no sharp rim at all,
 # only its blur_rim disc; there the disc is the rim and stays (byte 3 = 1).
 WHEEL_BLUR_SECTION = "dsf_wheel_blur"
+WHEEL_BLUR_FADE_OUT = bytes((0, 0, 0, 0))  # s9: sharp rim fades out with the wheel's speed
 WHEEL_BLUR_FADE_IN = bytes((0, 0, 0, 2))  # s9: fades in with the wheel's speed
 WHEEL_BLUR_ALWAYS = bytes((0, 0, 0, 1))  # s9: always drawn (a LOD whose rim is the disc)
 WHEEL_BLUR_RINGS = 6  # rings of the dish, centre to rim edge (fewer where the face is flat)
@@ -804,9 +815,25 @@ def _eval_sub_luma(fn, ks: np.ndarray, pos: np.ndarray, w_flat: np.ndarray, lum_
 _rim_rings_cache: dict = {}
 
 
+def _remap_sky_evaluator(fn, keep: np.ndarray):
+    if fn is None:
+        return None
+    batch_fn = getattr(fn, "batch", None)
+
+    def wrapped(k, wts):
+        return fn(int(keep[k]), wts)
+
+    if batch_fn is not None:
+
+        def wrapped_batch(ks, wts):
+            return batch_fn(keep[ks], wts)
+
+        wrapped.batch = wrapped_batch
+    return wrapped
+
+
 def _rim_rings_collect(drawn_subs, skies, albedo):
-    tri_chunks, sky_chunks, sub_spans = [], [], []
-    total_tris = 0
+    raw_items = []
     known = albedo is not None
     for section, sub in drawn_subs:
         pool = section.vertices_for(sub)
@@ -816,7 +843,6 @@ def _rim_rings_collect(drawn_subs, skies, albedo):
         if not len(t_arr):
             continue
         pos = carbin.pool_arrays(pool)[0]
-        tri_chunks.append(pos[t_arr])
         pool_id = id(pool)
         skies_get = skies.get
         pool_sky = np.full(len(pos), np.nan, dtype=np.float64)
@@ -824,9 +850,36 @@ def _rim_rings_collect(drawn_subs, skies, albedo):
             val = skies_get((pool_id, i))
             if val is not None:
                 pool_sky[i] = val
-        sky_chunks.append(pool_sky[t_arr])
+        raw_items.append((pos[t_arr], pool_sky[t_arr], fn))
+    if not raw_items:
+        return None, None, [], False
+    # Backface-cull rear-facing rim geometry (inner_rim backs) when viewing the face from -x,
+    # matching _blur_rim_normal_profile and dsf_materials._wheel_blur_ramp (#974 Part B).
+    cull_front = False
+    for tri_pos, _, _ in raw_items:
+        fn_x = (tri_pos[:, 1, 1] - tri_pos[:, 0, 1]) * (tri_pos[:, 2, 2] - tri_pos[:, 0, 2]) - (
+            tri_pos[:, 1, 2] - tri_pos[:, 0, 2]
+        ) * (tri_pos[:, 2, 1] - tri_pos[:, 0, 1])
+        if (fn_x < 0.0).any():
+            cull_front = True
+            break
+    tri_chunks, sky_chunks, sub_spans = [], [], []
+    total_tris = 0
+    for tri_pos, tri_sky, fn in raw_items:
+        if cull_front:
+            fn_x = (tri_pos[:, 1, 1] - tri_pos[:, 0, 1]) * (tri_pos[:, 2, 2] - tri_pos[:, 0, 2]) - (
+                tri_pos[:, 1, 2] - tri_pos[:, 0, 2]
+            ) * (tri_pos[:, 2, 1] - tri_pos[:, 0, 1])
+            keep = np.flatnonzero(fn_x < 0.0)
+            if not len(keep):
+                continue
+            tri_pos = tri_pos[keep]
+            tri_sky = tri_sky[keep]
+            fn = _remap_sky_evaluator(fn, keep)
+        tri_chunks.append(tri_pos)
+        sky_chunks.append(tri_sky)
         start_tri = total_tris
-        total_tris += len(t_arr)
+        total_tris += len(tri_pos)
         sub_spans.append((start_tri, total_tris, fn))
     if not total_tris:
         return None, None, [], False
@@ -836,14 +889,19 @@ def _rim_rings_collect(drawn_subs, skies, albedo):
 def _rim_rings(sections, lod: int, skies_at, drawn, albedo, centre, radii, angles: int):
     """(M, S, (lowest, highest) sky) of the rim on each ring of `radii` (wheel_blur_skies): M the
     mean luminance it is drawn with, S the mean of sky x luminance (gaps 0); by coverage (1 where
-    covered) when the albedo isn't known or is black wherever the rim is. None without a rim."""
+    covered) when the albedo isn't known or is black wherever the rim is. Excludes brake rotors
+    (which draw behind the transparent blur disc) and back-facing rim backs. None without a rim."""
     from dsfforza.convert.dsf_materials import _LUMA
 
     drawn_subs = [
         (section, sub)
         for section in sections
         for sub in section.subsections
-        if sub.lod == lod and not is_blur_disc(sub) and wheel_role(sub.material) != "tyre" and drawn(section, sub)
+        if sub.lod == lod
+        and not is_blur_disc(sub)
+        and not is_rotor(sub)
+        and wheel_role(sub.material) != "tyre"
+        and drawn(section, sub)
     ]
     if not drawn_subs:
         return None, None, None

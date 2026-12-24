@@ -1332,14 +1332,79 @@ def _check_optics_maco(
     return missing, bad_marps
 
 
+def _check_wheel_maco(
+    stream, kind: int, name: str, role: str, maco: Entry, gpch_uids: set[bytes], mdid_uids: set[bytes], get_view=None
+) -> tuple[list[str], list[str]]:
+    from dsfforza.convert import lamp_shaders as ls
+    from dsfforza.convert import wheel_shaders as ws
+
+    lod1 = kind == 2
+    if role == "wheel_rim":
+        want_gpch = ws.UIDS[ws.RIM_EXTERIOR if lod1 else ws.RIM_FULL]
+        want_zwrite = 1
+    else:
+        want_gpch = ws.UIDS[ws.BLUR_EXTERIOR if lod1 else ws.BLUR_FULL]
+        want_zwrite = 0
+    missing: list[str] = []
+    bad_marps: list[str] = []
+    unpack_10u32 = struct.Struct("<10I").unpack_from
+    unpack_u32 = struct.Struct("<I").unpack_from
+    view = get_view or (lambda e: _leaf_view_fallback(stream, e))
+    colour_passes_seen = 0
+    for marc in maco.children:
+        if marc.tag != "MARC":
+            continue
+        hbuf, hoff, _ = view(child(marc, "MARH"))
+        mh = unpack_10u32(hbuf, hoff)
+        if mh[0] not in ls.COLOUR_PASSES:
+            continue
+        colour_passes_seen += 1
+        gp_uid = bytes(hbuf[hoff + 16 : hoff + 24])
+        if gp_uid not in gpch_uids or gp_uid not in mdid_uids:
+            missing.append(f"kind {kind} {name} -> {gp_uid.hex()}")
+        if gp_uid != want_gpch:
+            bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: GPCH {gp_uid.hex()} != {want_gpch.hex()}")
+        rs: dict[str, int] = {}
+        tex_uids: dict[str, bytes] = {}
+        for marp in marc.children:
+            if marp.tag != "MARP":
+                continue
+            pbuf, poff, _ = view(marp)
+            ptype = unpack_u32(pbuf, poff + 48)[0]
+            if ptype in (10, 11):
+                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+                rs[pname] = unpack_u32(pbuf, poff + 36)[0]
+            elif ptype == 9:
+                pname = bytes(pbuf[poff : poff + 32]).split(b"\0", 1)[0].decode("latin-1", "replace")
+                tex_uids[pname] = bytes(pbuf[poff + 32 : poff + 40])
+        bad = (
+            rs.get("rs_alphablendenable") != 1
+            or rs.get("rs_srcblend") != ls.RS_BLEND_SRCALPHA
+            or rs.get("rs_destblend") != ls.RS_BLEND_INVSRCALPHA
+            or rs.get("rs_blendfunction") != ls.RS_BLENDOP_ADD
+            or rs.get("rs_cullmode") != ls.RS_CULL_CW
+            or rs.get("SortMode") != 1
+            or (want_zwrite == 0 and rs.get("rs_zwriteenable") != 0)
+            or (want_zwrite == 1 and rs.get("rs_zwriteenable", 1) != 1)
+            or "g_texDiffuseMap" not in tex_uids
+        )
+        if bad:
+            bad_marps.append(f"kind {kind} {name} pass {mh[0]:#x}: rs={rs} tex={list(tex_uids)}")
+    if not colour_passes_seen:
+        bad_marps.append(f"kind {kind} {name}: no colour passes")
+    return missing, bad_marps
+
+
 def _valid_transparent_role_order(roles: list[str]) -> bool:
-    """Valid transparent pass order: optional alpha-blended grilles (`grille_alpha`), optional
-    inner lamp_glass/covers before `mul`, all `mul` before all `refl`, optional outer
-    lamp_glass/covers after `refl`, and `glass` strictly last."""
-    # Phase state machine: 0=grille_alpha/inner lamp_glass/cover, 1=mul, 2=refl, 3=outer lamp_glass/cover, 4=glass.
+    """Valid transparent pass order: optional alpha-blended grilles (`grille_alpha`) and sharp
+    wheel rims (`wheel_rim`), optional inner lamp_glass/covers before `mul`, all `mul` before all
+    `refl`, optional outer lamp_glass/covers and wheel blur discs (`wheel_blur`) after `refl`,
+    and `glass` strictly last."""
+    # Phase state machine: 0=grille_alpha/wheel_rim/inner lamp_glass/cover, 1=mul, 2=refl,
+    # 3=outer lamp_glass/cover/wheel_blur, 4=glass.
     phase = 0
     for role in roles:
-        if role == "grille_alpha":
+        if role in ("grille_alpha", "wheel_rim"):
             if phase > 0:
                 return False
         elif role in ("cover", "lamp_glass"):
@@ -1347,6 +1412,10 @@ def _valid_transparent_role_order(roles: list[str]) -> bool:
                 return False
             if phase == 2:
                 phase = 3
+        elif role == "wheel_blur":
+            if phase > 3:
+                return False
+            phase = 3
         elif role == "mul":
             if phase > 1:
                 return False
@@ -1358,6 +1427,16 @@ def _valid_transparent_role_order(roles: list[str]) -> bool:
         else:  # glass
             phase = 4
     return True
+
+
+def _shared_transparent_role(mat_uid: bytes) -> str:
+    from dsfforza.convert.dsf_common import SPOKE_DISC, SPOKE_DISC_LOD1, WHEEL_BLUR_UIDS
+
+    if mat_uid in WHEEL_BLUR_UIDS:
+        return "wheel_rim"
+    if mat_uid in (SPOKE_DISC, SPOKE_DISC_LOD1):
+        return "wheel_blur"
+    return "glass"
 
 
 def _check_optics_lod(
@@ -1391,7 +1470,7 @@ def _check_optics_lod(
             bad.append(f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 7)")
         if flags[i] != 7:
             continue
-        role = optics_role or "glass"
+        role = optics_role or _shared_transparent_role(mat_uid)
         roles.append(role)
         if role == "mul":
             mul_slices.append(sl)
@@ -1438,6 +1517,10 @@ def _check_optics_modl(
 
 
 def _optics_role(name: str, ls) -> str | None:
+    if name.startswith("FORZA_WheelRim_"):
+        return "wheel_rim"
+    if name.startswith("FORZA_WheelBlur"):
+        return "wheel_blur"
     if name.startswith("FORZA_Decal_"):
         from dsfforza.convert import trims
 
@@ -1457,11 +1540,22 @@ def _optics_role(name: str, ls) -> str | None:
 
 
 def _check_optics_strides(kind: int, uid_role: dict[bytes, str], sub_by_uid: dict, vb_stride: dict[bytes, int]):
-    return [
-        f"kind {kind} sub {suid.hex()} optics {uid_role[mat_uid]}: stride {vb_stride[sl[0]]} != 32"
-        for suid, (mat_uid, sl) in sub_by_uid.items()
-        if mat_uid in uid_role and sl[0] in vb_stride and vb_stride[sl[0]] != 32
-    ]
+    bad = []
+    for suid, (mat_uid, sl) in sub_by_uid.items():
+        if mat_uid not in uid_role or sl[0] not in vb_stride:
+            continue
+        role = uid_role[mat_uid]
+        want = 20 if role in ("wheel_rim", "wheel_blur") else 32
+        if vb_stride[sl[0]] != want:
+            bad.append(f"kind {kind} sub {suid.hex()} optics {role}: stride {vb_stride[sl[0]]} != {want}")
+    return bad
+
+
+def _check_custom_maco(stream, kind: int, name: str, role: str, entry: Entry, gpch_uids, mdid_uids, get_view):
+    if role in ("wheel_rim", "wheel_blur"):
+        return _check_wheel_maco(stream, kind, name, role, entry, gpch_uids, mdid_uids, get_view)
+    check = _check_decal_maco if role in ("decal", "grille_alpha") else _check_optics_maco
+    return check(stream, kind, name, entry, gpch_uids, mdid_uids, get_view)
 
 
 def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int, bytes], report) -> None:
@@ -1524,8 +1618,7 @@ def _lint_lamp_optics(ctx: LintContext, kinds: dict[int, Entry], modls: dict[int
                 custom_count += 1
                 hbuf, hoff, _ = _get_view(child(entry, "MAHE"))
                 uid_role[bytes(hbuf[hoff : hoff + 8])] = role
-                check = _check_decal_maco if role in ("decal", "grille_alpha") else _check_optics_maco
-                miss, bad = check(stream, kind, name, entry, gpch_uids, mdid_uids, _get_view)
+                miss, bad = _check_custom_maco(stream, kind, name, role, entry, gpch_uids, mdid_uids, _get_view)
                 missing_gpch.extend(miss)
                 bad_marps.extend(bad)
         if uid_role:

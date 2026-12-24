@@ -42,7 +42,7 @@ from pathlib import Path
 import numpy as np
 
 from dsfforza import REPO
-from dsfforza.convert import dash_shader, decal_shaders
+from dsfforza.convert import dash_shader, decal_shaders, wheel_shaders
 from dsfforza.convert import forza_materials as fm
 from dsfforza.formats.chnk import Entry, child, leaf_bytes, write_chunk
 
@@ -98,6 +98,7 @@ LAMP_GPCH_UIDS = frozenset(SHADER_UIDS.values())
 SHADER_UIDS.update(decal_shaders.UIDS)
 SHADER_UIDS.update(decal_shaders.TRIM_UIDS)
 SHADER_UIDS.update(dash_shader.SHADERS)
+SHADER_UIDS.update(wheel_shaders.UIDS)
 ALL_GPCH_UIDS = frozenset(SHADER_UIDS.values())
 
 # Retired GPCH UIDs (v1 0xF024A001..05, v2 LampCover 0xF024A014..15, v3 LampCover 0xF024A024..25);
@@ -832,6 +833,7 @@ HLSL_SOURCES: dict[str, str] = {
     "FORZA_LampGlass_Full": _make_lamp_backing_fx(lod1=False, translucent=True),
     "FORZA_LampGlass_LOD1": _make_lamp_backing_fx(lod1=True, translucent=True),
     **decal_shaders.sources(_env_snippets),
+    **wheel_shaders.sources(_env_snippets),
     dash_shader.NAME: dash_shader.source(dash_shader.SIZE),
     dash_shader.HD_NAME: dash_shader.source(dash_shader.HD_SIZE),
 }
@@ -1685,6 +1687,7 @@ def build_gpch_entries(shaders_dir: Path = SHADERS_DIR) -> dict[str, tuple[bytes
         out[name] = (uid, _backing_gpch_entry(name, uid, lod1=lod1, translucent=True, shaders_dir=shaders_dir))
 
     out.update(decal_shaders.gpchs(shaders_dir))
+    out.update(wheel_shaders.gpchs(shaders_dir))
     for name, uid in dash_shader.SHADERS.items():
         out[name] = (uid, dash_shader.gpch(shaders_dir, name))
     return out

@@ -37,6 +37,7 @@ from dsfforza.convert.forza2dsf.wheels import (
     TYRE_TREAD_UV,
     WHEEL_BLUR_ALWAYS,
     WHEEL_BLUR_FADE_IN,
+    WHEEL_BLUR_FADE_OUT,
     WHEEL_BLUR_SECTION,
     WHEEL_UV,
     TyreMap,
@@ -970,6 +971,14 @@ def _resolve_sub_uv_and_tyre(
     return tris_idx, k_arr, uv0_out, tag_ids, tag_table, all_tag_none, do_tyre, tyre_uv_corners, tyre_qkeys
 
 
+def _resolve_base_s9(section, sub, skin: dict[str, bytes], *, disc: bool, fade_rim: bool, role, route) -> bytes:
+    if disc:
+        return WHEEL_BLUR_ALWAYS if getattr(sub, "always", False) else WHEEL_BLUR_FADE_IN
+    if fade_rim and not is_rotor(sub) and role != "tyre" and route is None:
+        return WHEEL_BLUR_FADE_OUT
+    return skin.get(section.name, RIGID)
+
+
 def _try_add_material_fast(
     builder: Builder,
     material: bytes,
@@ -994,6 +1003,7 @@ def _try_add_material_fast(
     wheel_fit: tuple = (1.0, 1.0),
     tyre_map=None,
     disc_pool_skies: dict | None = None,
+    fade_rim: bool = False,
 ) -> list[NewSub] | None:
     """Vectorized / fused-C++ fast path for add_geometry on non-glass, non-keep batches.
     Returns list[NewSub] on success, or None to fall back to the per-triangle loop."""
@@ -1019,11 +1029,7 @@ def _try_add_material_fast(
     for section, sub, tris_idx, k_arr, pool, role, grey_uv, shown, route, sub_key in item_meta:
         p_arrays = pool_arrays(pool)
         disc = wheel and is_blur_disc(sub)
-        base_s9 = (
-            (WHEEL_BLUR_ALWAYS if getattr(sub, "always", False) else WHEEL_BLUR_FADE_IN)
-            if disc
-            else skin.get(section.name, RIGID)
-        )
+        base_s9 = _resolve_base_s9(section, sub, skin, disc=disc, fade_rim=fade_rim, role=role, route=route)
         single_use = sub_key_counts[sub_key] == 1 and use_fused_c
         ut = _resolve_sub_uv_and_tyre(
             section,
@@ -1242,7 +1248,8 @@ def add_geometry(
     else:
         pool_skies = body_skies(sections, lod) if sky_map is None else sky_map
     shared = SHARED if shared is None else shared
-    if wheel and any(is_blur_disc(sub) and sub.lod == lod for s in sections for sub in s.subsections):
+    has_blur_disc = wheel and any(is_blur_disc(sub) and sub.lod == lod for s in sections for sub in s.subsections)
+    if has_blur_disc:
         # The blur disc's sky: the rim's, ring by ring (wheel_blur_skies), as drawn here.
         # For an always-visible lower-LOD disc, `wheel_source_sections(source)` supplies the
         # source sharp-rim LOD's sections (including its axle-specific brake rotor) even when
@@ -1347,7 +1354,8 @@ def add_geometry(
     pool_view_cache: dict = {}
     for groups in batches:
         for material, items in groups.items():
-            stride = builder.layout[material][0]
+            stride, mat_flag = builder.layout[material]
+            fade_rim = has_blur_disc and mat_flag == 7
             is_glass = material in glass_materials
             is_paint = material in paint_mats
             is_trim = material in trim_mats
@@ -1376,6 +1384,7 @@ def add_geometry(
                     wheel_fit=wheel_fit,
                     tyre_map=tyre_map,
                     disc_pool_skies=disc_pool_skies,
+                    fade_rim=fade_rim,
                 )
                 if fast_added is not None:
                     added.extend(fast_added)
@@ -1447,10 +1456,9 @@ def add_geometry(
                 # Shared chrome: its grey's texel (bare metal's own, chrome_uv); in the vertex
                 # key, so metal of two greys on one vertex pool keeps both.
                 grey_uv = chrome_uv(sub.material) if is_chrome else None
-                base_s9 = skin.get(section.name, RIGID)
+                route = getattr(textures, "decals", {}).get(id(sub))
                 disc = wheel and is_blur_disc(sub)  # wheel_blur_section: fades in, or always drawn
-                if disc:
-                    base_s9 = WHEEL_BLUR_ALWAYS if getattr(sub, "always", False) else WHEEL_BLUR_FADE_IN
+                base_s9 = _resolve_base_s9(section, sub, skin, disc=disc, fade_rim=fade_rim, role=role, route=route)
                 is_plate = sub.material == PLATE_TECHNIQUE
                 shown = getattr(sub, "exposed_uv", None) if exposed and not wheel else None
                 use_tex = textured and not (wheel and is_rotor(sub))
@@ -1464,7 +1472,6 @@ def add_geometry(
                     uv_fn = None
                 do_tyre = tyre_map is not None and role == "tyre"
                 do_lamps = lamps is not None and not wheel
-                route = getattr(textures, "decals", {}).get(id(sub))
                 sub_key = (
                     pool_id,
                     x_off,

@@ -398,8 +398,30 @@ the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 52
       - `FOR_F350SuperDuty_08`: spec `26.81 -> 0.950`, refl `0.072 -> 0.956`
       - `VW_Beetle_66`: spec `326.95 -> 0.911`, refl `1.230 -> 0.870`
       - `POR_Cayenne_12`: spec `0.086 -> 0.976`, refl `0.173 -> 0.976`
+  - **Fading sharp rims, brake transparency & live HDR blur reflections** (#974 Part B,
+    `wheel_shaders.py`, `dsf_materials.wheel_blur_gloss_hdr`, `Texturing._plan_wheel_rims`;
+    `forza-lamps-blur-re.md` §2.8): replaces the static-cubemap opaque `SpokeDisc` clone with four
+    custom stride-20 SSIC GPCH programs (`FORZA_WheelRim_{Full,LOD1}`,
+    `FORZA_WheelBlur_{Full,LOD1}`, capability `archive.wheel_shaders_v1`):
+    - Sharp atlas rims draw on `FORZA_WheelRim` (`s9.byte3 = 0`, `1.15 - b` fade-out,
+      `rs_zwriteenable = 1`, `clip(opacity - 0.0039)`), and off-atlas / no-`wheel.xds` rims route
+      to vanilla `GLOBAL_Wheel_Blur(_LOD1)` (`s9.byte3 = 0`), eliminating sharp-spoke ghosting at
+      speed.
+    - The blur disc draws on `FORZA_WheelBlur` (`rs_zwriteenable = 0`), sampling DSF's live HDR
+      `g_samSphericalEnvMap` on both `Full` and `LOD1` (matching vanilla `Lights` `d3f06377` and
+      `Lights_LOD1` `ef85326d`). Front-facing rim triangles only (excluding brake rotors and
+      back-facing `inner_rim` backs) supply per-ring coverage `cov(r)` -> sRGB-encoded `tex.b(r)`,
+      rim-conditioned albedo `tex.r(r)`, normalized reflection `tex.g(r)` with Schlick Fresnel
+      (`g_hFresnelPower` in `{1, 5, 16}`), and decoupled linear specular `tex.a(r)`. Rimless far
+      LODs (`s9.byte3 = 1`) draw opaque `rgb * cov(r)` so the wheel well stays solid.
+    - **675-car cached wheel survey (`out/cache`, 0 errors):** 591 spoked (`cov_mean < 0.90`), 84
+      solid; `cov_mean` p10/p50/p90 = `0.532 / 0.668 / 0.919`; HDR reflection and specular flux
+      conservation `1.0000` min/p50/max, Schlick Fresnel rel RMSE p50 `0.0011` (max `0.0379`).
+      Verified with 6-car `render_compare diff` (`0 drawn differently, 6 alike`) and paired
+      headless VM runs `vm1-20261224-234216` vs `vm1-20261224-235247`.
   - 53 roster cars without a wheel archive keep the shared `SpokeDisc` (and the host's colour)
-    with the rim's sky. `--no-wheel-blur` disables the disc.
+    with the rim's sky and fade their sharp rims out via `GLOBAL_Wheel_Blur(_LOD1)`.
+    `--no-wheel-blur` disables the disc and keeps sharp rims on opaque `Chassis`/`Lights`/`Tyre`.
 - **Isolated sky-rule roster survey** (`tools/re/blur_sky_survey.py`, 722 cached cars, 669 with a
   disc on the atlas; front wheel part at the exterior LOD, arches at Forza's static pose,
   split-axle approximated by unequal front/rear tyre fits rather than `split_rear_wheel`). Both

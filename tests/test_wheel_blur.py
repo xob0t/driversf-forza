@@ -449,28 +449,28 @@ class DiscSky(unittest.TestCase):
         self.assertEqual(set(asked), {1})
         self.assertAlmostEqual(rings[0.15], 0.4, places=3)
 
-    def test_always_disc_includes_source_lod_rotor_behind_dark_spokes(self):
-        """A lower-LOD always-visible disc omits the rotor from its drawn sections, but its sky
-        must still see the source LOD's axle rotor behind dark spokes (matching the shared ramp)."""
-        # LOD 1 dark spokes cover half the disc at high sky (0.8) with very low albedo (0.01);
-        # the rotor sits behind them at low sky (0.1) with bright albedo (0.5).
+    def test_always_disc_excludes_brake_rotor_and_uses_source_lod_rim_only(self):
+        """With a transparent blur disc (#974 Part B), real 3D brake rotors draw behind the disc
+        and are excluded from `_rim_rings` so the disc's sky matches the spinning rim alone;
+        non-rotor rim parts from `sections_at(source)` still supply the rimless `always` disc."""
         spokes = _section("wheel", [("dark_spoke", 1, _annulus(0.0, 0.2, -0.10, 0.0, math.pi))])
-        rotor = _section("brake_rotor", [("rotor_disc", 1, _annulus(0.0, 0.2, -0.02))])
+        inner_rim = _section("wheel_extra", [("inner_rim", 1, _annulus(0.0, 0.2, -0.05))])
+        rotor = _section("brake_rotor", [(forza2dsf.ROTOR_DISC, 1, _annulus(0.0, 0.2, -0.02))])
         disc = _dish([0.0, 0.05, 0.15], lods=(1, 5), always=(5,))
         skies = {}
         for i in spokes.subsections[0].indices:
             skies[(id(spokes.lod_vertices), i)] = 0.8
+        for i in inner_rim.subsections[0].indices:
+            skies[(id(inner_rim.lod_vertices), i)] = 0.2
         for i in rotor.subsections[0].indices:
             skies[(id(rotor.lod_vertices), i)] = 0.1
-        alb = {"dark_spoke": 0.01, "rotor_disc": 0.5}
+        alb = {"dark_spoke": 0.01, "inner_rim": 0.5, forza2dsf.ROTOR_DISC: 0.9}
 
         def albedo(_s, sub):
             return lambda _k, w, v=alb[sub.material]: [[v] * 3] * len(w)
 
-        # Without sections_at (old bug): rotor missing at LOD 5 -> disc takes spokes' sky 0.8 (~7x too bright).
-        without = forza2dsf.wheel_blur_skies([spokes, disc], 5, lambda _at: skies, lambda _s, _u: True, albedo=albedo)
-        # With sections_at(1) supplying [spokes, rotor]: rotor dominates luminance -> sky near (0.01*0.8 + 0.5*0.1)/(0.01 + 0.5) = 0.1137.
-        with_rotor = forza2dsf.wheel_blur_skies(
+        # Rotor alone behind spokes: excluded by is_rotor(sub) -> sky stays at spokes' 0.8
+        with_rotor_only = forza2dsf.wheel_blur_skies(
             [spokes, disc],
             5,
             lambda _at: skies,
@@ -478,9 +478,20 @@ class DiscSky(unittest.TestCase):
             albedo=albedo,
             sections_at=lambda at: [spokes, rotor] if at == 1 else [spokes],
         )
-        expected = (0.01 * 0.8 + 0.5 * 0.1) / (0.01 + 0.5)
-        self.assertGreater(min(without.values()), 0.75)
-        for v in with_rotor.values():
+        for v in with_rotor_only.values():
+            self.assertAlmostEqual(v, 0.8, places=2)
+
+        # Non-rotor rim geometry from sections_at(1) IS included (rotor still excluded)
+        with_extra_rim = forza2dsf.wheel_blur_skies(
+            [spokes, disc],
+            5,
+            lambda _at: skies,
+            lambda _s, _u: True,
+            albedo=albedo,
+            sections_at=lambda at: [spokes, inner_rim, rotor] if at == 1 else [spokes],
+        )
+        expected = (0.01 * 0.8 + 0.5 * 0.2) / (0.01 + 0.5)
+        for v in with_extra_rim.values():
             self.assertAlmostEqual(v, expected, places=2)
 
     def test_past_the_face_and_nothing_at_all(self):
@@ -814,16 +825,24 @@ class Atlas(unittest.TestCase):
         rgba = t.render()
         x, y = (int(c * n) for c, n in zip(uvs[0], t.size))
         o = (y * t.size[0] + x) * 4
-        # The disc is the converted rim spinning: the rim texels (200 x the rim's PaintScale) over
-        # the spokes and nothing between them, so a ring is darker than the rim texel and not black,
-        # and its green & MACO params come from the rim's GlossMaterial (power 5.66).
-        rim = round(200 * fm.WHEEL_PAINT_SCALE["rim"])
+        # Rim-conditioned blur disc (#974 Part B): red encodes the rim's own linear-scaled
+        # brightness (NOT diluted by spoke gaps), blue encodes sRGB spoke coverage cov(r) (1/3
+        # of the circle here -> sRGB ~156), green encodes normalized radial reflection (255 on a
+        # uniform rim), and alpha encodes linear radial specular (255 on a uniform rim).
+        import numpy as np
+
+        rim_srgb = round(
+            255 * float(dm._srgb_encode(dm._srgb_decode(np.array(200 / 255.0)) * fm.WHEEL_PAINT_SCALE["rim"]))
+        )
+        cov_srgb = round(255 * float(dm._srgb_encode(np.array(1.0 / 3.0))))
         red, green, blue, alpha = rgba[o : o + 4]
-        self.assertTrue(0 < red < rim, (red, rim))
-        self.assertTrue(0 < green < 255, green)
-        self.assertEqual((blue, alpha), (255, 255))
+        self.assertAlmostEqual(red, rim_srgb, delta=3)
+        self.assertEqual(green, 255)
+        self.assertAlmostEqual(blue, cov_srgb, delta=6)
+        self.assertEqual(alpha, 255)
         self.assertIsNotNone(t.wheel_blur_params)
         self.assertAlmostEqual(t.wheel_blur_params["g_hSpecularPower"], 5.66, delta=0.2)
+        self.assertGreater(t.wheel_blur_params["g_hSpecularIntensity"], 0.0)
         self.assertGreater(t.wheel_blur_params["g_hReflectionAmount"], 0.0)
 
     def test_without_the_picture(self):
