@@ -225,12 +225,63 @@ car, both versions were opened and compared:
 The data picks neither version on these cars, so they keep the version they
 are built from today.
 
-**Disc overlaps keep the game order.** The same rule over the 102 cars on
-both FH1 and the FM4 discs would move one built car: `NIS_Leaf_11`. Its FH1
-zip has no `physics/maxdata.xml` and its FM4 one does (car_dims falls back to
-the gamedb for it). On 11 others the FM4 version lacks `ShaderSettings.xml`,
-and the rule keeps them on FH1. So `pick_source` uses the rule only where a
-DLC version is one of the candidates, and disc cars keep FH1-first as before.
+**Disc overlaps keep the game order among player-selectable cars.** Among the 97
+playable cars on both FH1 and the FM4 discs, 9 FM4 versions lack `ShaderSettings.xml`
+(and none lacks `physics/maxdata.xml`), so `pick_source` uses the file-count vote only
+where a DLC version is one of the candidates, and playable disc overlaps keep FH1-first.
+
+### FH1 AI-traffic stubs
+
+Surveyed 2026-12-24 across all 175 FH1 cars, 500 FM4 disc cars, and 176 FM4 DLC cars
+(130 overlaps total: 102 FH1/FM4 disc, 28 FH1/FM4 DLC; #1017).
+
+**Engine rule (confirmed-static).** Both games' `Media/db/gamedb.slt` `Data_Car` tables
+contain a row for every `kind="car"` archive (175/175 FH1, 676/676 FM4). Disassembly/string
+inspection of the unpacked `default.xex` images shows how each engine defines a
+player-selectable car:
+
+- **FH1 `default.xex` (`0x8202796d`, `0x82043ee8`, `0x82046eae`, `0x8205aaf5`):**
+  SQL queries for the garage, autoshow, and maker counts filter `Data_Car` with
+  `IsDrivable=1 AND IsSelectable=1` (`Drivable_Data_Car` view at `0x82004f77`:
+  `IsDrivable = 1 OR IsDrivableCar(Id)`).
+- **FM4 `default.xex` (`0x82066787`):** `Data_Car` has `IsDrivable` only (no
+  `IsSelectable` column); `Drivable_Data_Car` filters `IsDrivable = 1`.
+
+**Roster check (all 851 car archives).**
+
+- **FH1 (175 cars + `NUL_Car_00`):** `IsDrivable=1` on all 176 `Data_Car` rows;
+  `IsSelectable=0` on 23 rows: `NUL_Car_00` (placeholder), 4 FH1-only event/showcase
+  variants (`AUS_ShowCaseMiniCooperS_65`, `FIA_ShowCase500AbarthSS_10`,
+  `PEU_ShowCase205T16_84`, `VW_IECorrado_95`; full cockpits, no FM4 overlap), and all
+  **18** FH1 AI-traffic stub cars (3 without `_cockpit.carbin`: `FOR_Explorer_10`,
+  `FOR_F350SuperDuty_08`, `FOR_FocusZX4_05`; 15 with 6.8–17.5 KB placeholder
+  `_cockpit.carbin`s of 24–136 triangles where `cockpit.fit.is_stub` is true, and
+  11.7k–16.5k LOD-1 exteriors). Every one of the 153 `IsSelectable=1` FH1 cars is a full
+  player model (`_cockpit.carbin` >= 1.68 MB, `is_stub == False`).
+- **FM4 (500 disc + 176 DLC):** `IsDrivable=1` on all 676 `kind="car"` archives (the
+  only two `IsDrivable=0` rows are Autovista-only `BEN_8Litre_31` and `BUN_Warthog_10`).
+  Every FM4 car has a full cockpit (`_cockpit.carbin` >= 1.19 MB, `MAZ_Furai_08`,
+  `is_stub == False`).
+
+**Effect on source selection.** `forza_roster.roster` populates `Source.playable` from
+each game's `Data_Car` (`IsDrivable` and, when present, `IsSelectable`). Both
+`port_car.pick_source` and `forza_roster.choose_source` prefer `Source.playable == True`
+before file count or `GAME_PREFERENCE` (explicit `@fh1`/`@fm4` overrides and
+single-source FH1 traffic cars still keep their FH1 source). Across all 130 overlaps,
+exactly **5 cars** change from FH1 AI-traffic stubs to full FM4 player models (all 125
+other overlaps stay on FH1):
+
+| Car | FH1 traffic stub (`IsSelectable=0`) | FM4 player car (`IsDrivable=1`) |
+|---|---|---|
+| `CHR_PTCruiser_04` | main 894 KB (13,935 LOD1 tris), cockpit 7.9 KB (30 tris, stub) | FM4 disc 2: main 3.31 MB (47,041 tris), cockpit 2.42 MB (76,173 tris) |
+| `FOR_TaurusSHO_10` | main 1.05 MB (16,490 LOD1 tris), cockpit 17.5 KB (136 tris, stub) | FM4 disc 1: main 2.55 MB (38,461 tris), cockpit 2.23 MB (68,555 tris) |
+| `NIS_Leaf_11` | main 1.41 MB (12,570 LOD1 tris), cockpit 17.5 KB (136 tris, stub), no `MAXData.xml` | FM4 disc 1: main 2.21 MB (33,859 tris), cockpit 1.95 MB (65,800 tris) |
+| `TOY_Prius_11` | main 1.36 MB (12,676 LOD1 tris), cockpit 6.8 KB (24 tris, stub) | FM4 disc 1: main 3.83 MB (57,404 tris), cockpit 1.95 MB (59,384 tris) |
+| `VW_Beetle_04` | main 1.02 MB (12,053 LOD1 tris), cockpit 6.9 KB (26 tris, stub) | FM4 disc 2: main 3.60 MB (55,660 tris), cockpit 2.35 MB (72,391 tris) |
+
+Note that `FOR_TaurusSHO_10` and `TOY_Prius_11` lack `ShaderSettings.xml` on FM4 disc 1
+while FH1 ships one; ranking `playable` ahead of missing optional inputs ensures neither
+stays on its FH1 stub.
 
 ## Roster
 
