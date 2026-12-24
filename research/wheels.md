@@ -315,8 +315,17 @@ Confirmed-static and confirmed-runtime (#211).
 Forza ships `wheel0..3.xds` on 520 cars (planar `blur_rim` on all but 23) and uses `blur_rim` as
 the sole rim at LOD 5 on 503/573 cars (previously leaving far LODs rimless on 526/539/15 cars).
 
-- **Geometry:** Dish `WHEEL_BLUR_LIFT (3 mm)` proud of all non-tyre rim geometry per ring out to
-  rim edge (24–264 triangles, median 168; flat rings pruned).
+- **Geometry:** Dish hugging the front-most front-facing sharp-rim swept envelope `x_env(r)`
+  (excluding Forza's `blur_*` subsections when a sharp rim covers both radial halves, falling back
+  to the LOD's own `blur_*` geometry with `always = True` on hollow-barrel / partial-rim far LODs;
+  sampled on 64 rings × 180 angles via `face_raster`, simplified iteratively until both
+  `WHEEL_BLUR_FLAT` = 1 mm depth and `WHEEL_BLUR_NORMAL_FLAT` = 0.05 rotational-mean normal bounds
+  hold simultaneously, lifted by `WHEEL_BLUR_LIFT = WHEEL_BLUR_FLAT + 2/4096 m` ≈ 1.488 mm so the
+  `rs_zwriteenable = 0` disc stays strictly in front of the `rs_zwriteenable = 1` sharp rim even
+  after int16 quantization during the 15 mph cross-fade and on vanilla `GLOBAL_Wheel_Blur` wheels),
+  out to the rim's outer radius clamped by the pooled outboard tyre inner bead (`x < tx_mid`).
+  LOD 1 median 20 rings / 936 triangles (`p10..p90` 15..27 rings, 696..1,272 triangles); flat rims
+  prune to 1 ring (24 triangles). See `forza-lamps-blur-re.md` §2.9.
 - **Material & binding:** Cloned `GLOBAL_Wheel_Blur_SpokeDisc` (`_LOD1` ext) pointing at car's
   atlas (stride 20, MODL flag 7). `s9 = (0, 0, 0, 2)` (fades in), or `(0, 0, 0, 1)` (always
   drawn) on LODs with no sharp rim (`wheel_has_rim`). `car_render` omits fading discs for garage

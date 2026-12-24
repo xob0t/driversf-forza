@@ -603,6 +603,92 @@ vanilla `227` at `0, 15, 50, 70 mph` confirm crisp 0 mph rims, smooth 15 mph cro
 orange Brembo calipers and slotted rotors behind the spinning Skyline rim at 70 mph with zero
 spoke ghosting, and seamless live HDR `g_samSphericalEnvMap` chrome reflections from 0 to 50+ mph.
 
+### 2.9 Flush blur-disc geometry and outboard tyre bead fit (confirmed-static + confirmed-runtime)
+
+**Cause of unflush/floating blur discs:** Before this fix, `forza2dsf.wheel_blur_section` sampled
+6 uniform rings (`step = edge / 6 ~= 35–48 mm`), took `min(x)` over a `±step` radial window across
+all non-tyre subsections (including Forza's own `blur_rim` / `blur_lip` even when a sharp rim
+existed), subtracted `WHEEL_BLUR_LIFT = 3 mm`, and clamped `edge` to the minimum inner radius of
+both tyre sidewalls (`inboard` and `outboard`). That inflated deep dishes, domed hubcaps, lug
+bowls, and knock-off spinners 30–114+ mm outward into flat saucers (`p50` worst `33.42 mm`, `p90`
+`65.42 mm`, max `314.29 mm` against `x_env(r)` across 721 cached cars), pushed the outer blur lip
+`-4.93 mm` median (`-8.15 mm` p10, up to `-64.10 mm`) proud of the rim lip and past the tyre
+sidewall, and left `> 0.5 mm` radial gaps inside the outboard tyre bead on `253/721` cars (up to
+`27.47 mm` on `SUZ_1_SX4_11`, `24.0 mm` on `SUB_Impreza22b_98`, `22.1 mm` on
+`FOR_MustangBoss302_13`) whenever the inboard tyre bead had a smaller radius than the outboard
+bead.
+
+**Confirmed-static vanilla DSF & Forza measurements:**
+- **Vanilla DSF (`out/vanilla/Install/dngvehicles.sp`, 138 wheel parts with disc + sharp rim):**
+  `GLOBAL_Wheel_Blur(_LOD1)` (GPCH 108/124) has `rs_zwriteenable = 1` and no pixel-shader `clip()`
+  (continues writing Z at `opacity = 0`), while `SpokeDisc`/`Disc` (GPCH 114/120) have
+  `rs_zwriteenable = 0`. Consequently, vanilla discs sit flush to slightly proud of the outermost
+  sharp rim (`disc_x - rim_out_x` `p10..p50..p90 = +1.9..+5.1..+14.3 mm`; `+1.5..+2.2 mm` on
+  225/241/266; `frac_behind` median `0.0%`, p75 `1.3%`) and follow the dish with `2–4` rings
+  (`depth` median `41.7 mm`).
+- **Forza `blur_rim + blur_lip` (716 cached cars):** sits at the front-most front-facing sharp-rim
+  per-ring envelope `x_env(r)` (`forza_blur - x_env` `p10 / p50 / p90 = -2.79 / -0.52 / +0.70 mm`),
+  not the rotational mean `x_mean(r)` (which plunges 15–35 mm inward into recessed barrel walls
+  between spoke tips on spoked wheels and into the rear lace behind calipers on wire wheels).
+
+**Derived rule (`wheels._collect_blur_lod_geometry`, `_blur_rim_profile`, `_lod_blur_profile`,
+`_select_blur_knots`):**
+- Sample only front-facing sharp-rim triangles (`fn_x < 0`; excluding Forza's `blur_*` when
+  `wheel_has_rim` is True) on `dsf_materials.WHEEL_BLUR_RINGS × WHEEL_BLUR_ANGLES` (`64 × 180`)
+  plus endpoints `r = 0` and `r = edge` in a single `face_raster` pass, taking the per-ring swept
+  outer envelope `x_env(r) = min_theta x_rim(r, theta)` alongside the rotational-mean normal
+  profile `(u_ax(r), u_rad(r))`. When a far LOD's sharp rim leaves over half of either the inner
+  (`r < 0.5 * edge`) or outer (`r >= 0.5 * edge`) radial band uncovered (12 hollow-barrel /
+  partial-rim LOD 5 wheels across the 728-car fleet, whereas every real sharp rim covers `>= 22/32`
+  inner and `32/32` outer rings) and Forza's `blur_*` fills the missing face, fall back to the
+  LOD's `blur_*` geometry with `has_rim = False` (`always = True`).
+- Pool all tyre vertices at `lod` and clamp `edge` to the **outboard** tyre sidewall's inner bead
+  using the tyre's own axial midpoint `tx_mid = 0.5 * (x_min + x_max)` (`x < tx_mid`,
+  `> 0.5 * r_max`), eliminating radial gaps from smaller inboard beads while staying independent of
+  `centre[0]`.
+- Select ring knots by looping Douglas-Peucker on `x_env(r)` (`WHEEL_BLUR_FLAT = 0.001 m`, 1 mm)
+  with normal-curvature refinement (`WHEEL_BLUR_NORMAL_FLAT = 0.05` weighted RMS chord error on
+  intervals with `>= 2` covered rings) until both tolerances hold simultaneously. Both
+  `_knot_skies` and `_knot_normals` require non-trivial hat-basis support (`basis.max(0) > 1e-5`)
+  so floating-point / `np.round(radius, 9)` noise near a knot at `rr[-1]` never produces a
+  rank-deficient `lstsq` column.
+- Lift by `WHEEL_BLUR_LIFT = WHEEL_BLUR_FLAT + 2/4096 m` (`1.488 mm`: one polyline tolerance plus
+  two DSF stride-20 `short4` position quantization LSBs covering `±0.5 LSB` rounding on both rim
+  and disc plus `1 LSB` strict separation), guaranteeing the `rs_zwriteenable = 0` blur disc stays
+  strictly in front of the `rs_zwriteenable = 1` sharp rim even after int16 quantization during
+  the 15 mph cross-fade and on the 53+9 no-`wheel.xds`/tiling-rim cars using vanilla
+  `GLOBAL_Wheel_Blur`.
+
+**728-car cached roster audit (`out/cache` FH1 + FM4, 2,140 LODs across LODs 1/3/5, 0 errors):**
+- Invariants: `0` rank-deficient `_knot_skies` LODs, `0` rank-deficient `_knot_normals` LODs, `0`
+  LODs with `dp_err > WHEEL_BLUR_FLAT` (`max = 0.9985 mm`), `0` continuous or `1/4096 m`-quantized
+  behind/tied LODs; all 12 hollow-barrel / partial-rim LOD 5 wheels (`MER_35_SLSAMG_11`,
+  `SUZ_1_SX4_11`, `PEU_207RC_07`, `AST_V12Zagato_12`, `MAZ_RX7_85`, `PEU_205T16_84`,
+  `PEU_ShowCase205T16_84`, `JAG_XKRS_09`, `RAD_SR8LM_10`, `FER_Dino246_69`, `LOT_Cortina_66`,
+  `DOD_RampageChallenger_11`) cleanly fall back to `always = True` with full-face coverage.
+- `|x_disc - x_rim_env|` per-car median: `8.16 -> 1.49 mm` (`p90 15.74 -> 1.49 mm`, max
+  `38.99 -> 1.57 mm`); per-car worst: `33.25 -> 1.90 mm` (`p90 65.25 -> 2.35 mm`, max
+  `314.29 -> 2.47 mm`).
+- `|x_disc - x_rim_mean|` per-car median: `12.90 -> 4.09 mm` (`p90 22.70 -> 9.02 mm`).
+- Outer lip axial delta `x_disc[-1] - x_rim_env[-1]`: `-4.96 mm` median (`-8.16 mm` p10,
+  `-64.10 mm` min) -> **`-1.49 mm`** on all 728/728 cars.
+- Radial gap (`tyre_in_out - disc_edge`): `254/728` cars `> 0.5 mm` (max `27.47 mm`) -> **`0/728`**
+  (`0.00 mm` min/p50/max).
+- LOD 1 geometry budget: median `20` rings / `936` tris (`p10..p90` `15..27` rings / `696..1,272`
+  tris, max `39` rings / `1,848` tris).
+- Brake clearance: `0` new rotor or caliper conflicts beyond Forza's own sharp rim (`rotor 20 -> 19`,
+  `caliper 27 -> 27`).
+
+**Verification:** 6-car paired `render_compare diff` (`out/rc/blur-flush`, before `e34c6427` vs
+after): `6 changed (0 drawn differently, 6 alike)` (zero 0 mph regressions). Paired headless VM
+runs `vm1-20261225-020418` (before) vs `vm1-20261225-021005` (after) across
+`NIS_SkylineGTRVSpecII_02`, `JAG_XK120_54`, `FER_250GT_60`, `VW_Beetle_66`, `RUF_Yellowbird_87`,
+`LAM_LP7004_12`, and vanilla `227` at `wheel`, `wheel+mph15`, `wheel+mph50`, `fq+mph50`, and
+`lock+mph50` confirm flush spinning rims, preserved deep dishes (`RUF_Yellowbird_87`), sculpted
+domed hubcap troughs (`VW_Beetle_66`), crisp knock-off spinners over recessed wire spokes
+(`JAG_XK120_54`, `FER_250GT_60`), zero floating outer lips (`NIS_SkylineGTRVSpecII_02`,
+`LAM_LP7004_12`), zero radial tyre-bead gaps, and zero Z-fighting during the 15 mph cross-fade.
+
 ## Open
 
 - **Lamps:** Forza's unlit lighting against DSF's (`forza-lenses-re.md` open item 5). It is

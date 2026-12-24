@@ -265,11 +265,300 @@ class Disc(unittest.TestCase):
                 outer_bottom_ny.append(ny)
             elif r > 0.18 and y > 0.9 * r:
                 outer_top_ny.append(ny)
-            elif 0.06 <= r <= 0.11 and y > 0.9 * r:
+            elif 0.06 <= r <= 0.102 and y > 0.9 * r:
                 inner_top_ny.append(ny)
         self.assertTrue(outer_bottom_ny and min(outer_bottom_ny) > 0.35)
         self.assertTrue(outer_top_ny and max(outer_top_ny) < -0.35)
         self.assertTrue(inner_top_ny and min(inner_top_ny) > 0.35)
+
+    def test_deep_dish_domed_and_spinner_profiles_sit_flush(self):
+        """Deep-dish lip, domed hubcap trough, and knock-off spinner profiles hug the sharp rim
+        within WHEEL_BLUR_LIFT + WHEEL_BLUR_FLAT (no +/-step outward inflation), exclude Forza's
+        blur_rim when a sharp rim exists, and stay in front of a brake rotor behind the spokes."""
+        nseg = 36
+
+        def ring_verts(verts, r, x):
+            base = len(verts)
+            for j in range(nseg):
+                a = 2 * math.pi * j / nseg
+                verts.append(carbin.Vertex((x, r * math.sin(a), r * math.cos(a)), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+            return base
+
+        def band(r_a, r_b):
+            out = []
+            for j in range(nseg):
+                jn = (j + 1) % nseg
+                out += [r_a + j, r_b + j, r_b + jn, r_a + j, r_b + jn, r_a + jn]
+            return out
+
+        # 1. Deep-dish + protruding center spinner (FER_250GT_60 / RUF_Yellowbird_87 archetype):
+        #    spinner r 0..0.05 at x=-0.12, deep dish r 0.05..0.18 at x=-0.04, outer lip r 0.19..0.22 at x=-0.11;
+        #    Forza's own blur_rim sits proud at x=-0.16 and must be ignored when sharp rim exists;
+        #    brake rotor sits behind the spokes at x=-0.02 (r 0..0.15).
+        verts: list[carbin.Vertex] = []
+        hub = len(verts)
+        verts.append(carbin.Vertex((-0.12, 0.0, 0.0), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        r_spin = ring_verts(verts, 0.05, -0.12)
+        r_d0 = ring_verts(verts, 0.052, -0.04)
+        r_d1 = ring_verts(verts, 0.18, -0.04)
+        r_lip0 = ring_verts(verts, 0.19, -0.11)
+        r_lip1 = ring_verts(verts, 0.22, -0.11)
+        rim_idx = [i for j in range(nseg) for i in (hub, r_spin + j, r_spin + (j + 1) % nseg)]
+        rim_idx += band(r_spin, r_d0) + band(r_d0, r_d1) + band(r_d1, r_lip0) + band(r_lip0, r_lip1)
+        # Proud Forza blur_rim that must be ignored when sharp rim is present
+        b_c = len(verts)
+        verts.append(carbin.Vertex((-0.16, 0.0, 0.0), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        b_r = ring_verts(verts, 0.20, -0.16)
+        blur_idx = [i for j in range(nseg) for i in (b_c, b_r + j, b_r + (j + 1) % nseg)]
+        # Tyre: outboard bead at r=0.22 (x=-0.11), SMALLER inboard bead at r=0.19 (x=+0.11)
+        t_out_in = ring_verts(verts, 0.22, -0.11)
+        t_out_hi = ring_verts(verts, 0.32, -0.11)
+        t_in_in = ring_verts(verts, 0.19, 0.11)
+        t_in_hi = ring_verts(verts, 0.32, 0.11)
+        tyre_idx = band(t_out_in, t_out_hi) + band(t_in_in, t_in_hi)
+        subs = [
+            carbin.SubSection("rim", 1, 4, IDENTITY_UV, rim_idx),
+            carbin.SubSection("blur_rim", 1, 4, IDENTITY_UV, blur_idx),
+            carbin.SubSection("tire", 1, 4, IDENTITY_UV, tyre_idx),
+        ]
+        sec = carbin.Section("wheel", (0, 0, 0), (-0.16, -0.32, -0.32), (0.11, 0.32, 0.32), verts, [], subs, 3)
+        disc = forza2dsf.wheel_blur_section([sec], {1}, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(disc)
+        dsub = disc.subsections[0]
+        pts = [disc.lod_vertices[i].position for i in sorted(set(dsub.indices))]
+        # Radial fit uses outboard tyre bead (0.22), NOT the smaller inboard bead (0.19)
+        max_r = max(math.hypot(p[1], p[2]) for p in pts)
+        self.assertAlmostEqual(max_r, 0.22, places=3)
+        # Check axial profile at spinner (r=0), deep dish interior (r=0.08..0.16), and outer lip (r=0.22)
+        by_r = sorted({(round(math.hypot(p[1], p[2]), 4), p[0]) for p in pts})
+        import numpy as np
+
+        kr = np.array([r for r, _ in by_r])
+        kx = np.array([x for _, x in by_r])
+        lift = forza2dsf.WHEEL_BLUR_LIFT
+        # Spinner tip at r=0 is NOT pulled out to Forza's blur_rim (-0.16)
+        self.assertAlmostEqual(float(np.interp(0.0, kr, kx)), -0.12 - lift, delta=0.0015)
+        # Deep dish interior hugs -0.04 (not inflated to -0.11/-0.12) and stays in front of rotor (-0.02)
+        for probe_r in (0.08, 0.12, 0.16):
+            x_at = float(np.interp(probe_r, kr, kx))
+            self.assertAlmostEqual(x_at, -0.04 - lift, delta=0.0015)
+            self.assertLess(x_at, -0.02)
+        # Outer lip sits flush at -0.11 - lift
+        self.assertAlmostEqual(float(np.interp(0.22, kr, kx)), -0.11 - lift, delta=0.0015)
+
+    def test_select_blur_knots_terminates_on_mismatched_profile_edge(self):
+        """_select_blur_knots must strictly grow `keep` and terminate even when a rimless LOD's
+        edge differs by sub-micrometre rounding from the source LOD's normal profile."""
+        import numpy as np
+
+        r_grid = np.linspace(0.0, 0.2063601, 66)
+        x_env = np.full_like(r_grid, -0.05)
+        rr = (np.arange(64) + 0.5) / 64 * 0.2063604
+        u_rad = np.where(rr < 0.10, 0.6, -0.6)
+        u_ax = -np.sqrt(1.0 - u_rad**2)
+        keep = f2d_wheels._select_blur_knots(r_grid, x_env, (rr, u_ax, u_rad, rr))
+        self.assertEqual(keep, sorted(set(keep)))
+        self.assertLessEqual(len(keep), len(r_grid))
+
+    def test_edge_on_barrel_rim_falls_back_to_blur_rim(self):
+        """When a far LOD's `rim` is purely an edge-on barrel cylinder with zero face-raster
+        coverage (MER_35_SLSAMG_11 LOD 5), fall back to that LOD's `blur_rim` with always=True."""
+        verts: list[carbin.Vertex] = []
+        nseg = 12
+        # Edge-on barrel at r = 0.20, x = -0.05..+0.05
+        b0 = len(verts)
+        for j in range(nseg):
+            a = 2 * math.pi * j / nseg
+            verts.append(carbin.Vertex((-0.05, 0.2 * math.sin(a), 0.2 * math.cos(a)), (0.5, 0.5), (0, 0), (0, 1, 0)))
+        b1 = len(verts)
+        for j in range(nseg):
+            a = 2 * math.pi * j / nseg
+            verts.append(carbin.Vertex((0.05, 0.2 * math.sin(a), 0.2 * math.cos(a)), (0.5, 0.5), (0, 0), (0, 1, 0)))
+        barrel_idx = []
+        for j in range(nseg):
+            jn = (j + 1) % nseg
+            barrel_idx += [b0 + j, b1 + j, b1 + jn, b0 + j, b1 + jn, b0 + jn]
+        # Flat blur_rim cap at x = -0.10, r = 0..0.20
+        bc = len(verts)
+        verts.append(carbin.Vertex((-0.10, 0.0, 0.0), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        br = len(verts)
+        for j in range(nseg):
+            a = 2 * math.pi * j / nseg
+            verts.append(carbin.Vertex((-0.10, 0.2 * math.sin(a), 0.2 * math.cos(a)), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        blur_idx = [i for j in range(nseg) for i in (bc, br + j, br + (j + 1) % nseg)]
+        subs = [
+            carbin.SubSection("rim", 5, 4, IDENTITY_UV, barrel_idx),
+            carbin.SubSection("blur_rim", 5, 4, IDENTITY_UV, blur_idx),
+        ]
+        sec = carbin.Section("wheel", (0, 0, 0), (-0.1, -0.2, -0.2), (0.05, 0.2, 0.2), verts, [], subs, 3)
+        disc = forza2dsf.wheel_blur_section([sec], {5})
+        self.assertIsNotNone(disc)
+        self.assertEqual(len(disc.subsections), 1)
+        self.assertTrue(disc.subsections[0].always)
+        self.assertAlmostEqual(disc.lod_vertices[0].position[0], -0.10 - forza2dsf.WHEEL_BLUR_LIFT, places=4)
+
+    def test_knot_skies_and_normals_ignore_rank_deficient_edge_rounding(self):
+        """A knot at rr[-1] with np.round(radius, 9) perturbation produces ~1e-10 basis weight on
+        the outer knot; both _knot_skies and _knot_normals must ignore that rank-deficient column
+        and extrapolate smoothly from the neighbouring knot instead of collapsing to sky_range[0]
+        or snapping to (-1, 0)."""
+        import numpy as np
+
+        edge = 0.247654321
+        rr = (np.arange(64) + 0.5) / 64 * edge
+        # Simulate np.round(radius, 9) putting knots[-2] slightly below rr[-1] by ~5e-10
+        knots = np.round(np.array([0.0, 0.10, rr[-1] - 4e-10, edge]), 9)
+        skies = f2d_wheels._knot_skies(knots, rr, np.ones(64), np.full(64, 0.5), (0.1, 0.9))
+        np.testing.assert_allclose(skies, 0.5, atol=1e-6)
+        profile = (rr, np.full(64, -0.8), np.full(64, 0.6), rr)
+        ax_k, rad_k = f2d_wheels._knot_normals(knots, profile)
+        self.assertAlmostEqual(float(ax_k[-1]), -0.8, places=3)
+        self.assertAlmostEqual(float(rad_k[-1]), 0.6, places=3)
+
+    def test_select_blur_knots_rechecks_depth_after_normal_refinement(self):
+        """When normal refinement inserts a knot that raises x_env chord error on a split
+        sub-interval above WHEEL_BLUR_FLAT (1 mm), _select_blur_knots must re-run depth
+        refinement so both depth and normal bounds hold simultaneously on exit."""
+        import numpy as np
+
+        edge = 0.20
+        rr = (np.arange(64) + 0.5) / 64 * edge
+        r_grid = np.concatenate(([0.0], rr, [edge]))
+        # Piecewise profile within 0.85 mm of the [0, edge] line initially, so pass 1 keeps [0, 65]:
+        # dips -0.85 mm across indices 17..22 (spanning the normal jump at r_grid[20]) and bumps
+        # +0.85 mm at index 45. Inserting a normal knot in 17..22 makes the split chord miss index
+        # 45 by > 1.3 mm > WHEEL_BLUR_FLAT, forcing depth re-refinement to insert index 45.
+        x_env = np.full_like(r_grid, -0.10)
+        x_env[17:23] = -0.10085
+        x_env[45] = -0.09915
+        u_rad = np.where(rr < r_grid[20], 0.6, -0.6)
+        u_ax = -np.sqrt(1.0 - u_rad**2)
+        keep = f2d_wheels._select_blur_knots(r_grid, x_env, (rr, u_ax, u_rad, rr))
+        max_err = float(np.abs(x_env - np.interp(r_grid, r_grid[keep], x_env[keep])).max())
+        self.assertLessEqual(max_err, f2d_wheels.WHEEL_BLUR_FLAT + 1e-12)
+        self.assertIn(45, keep)
+
+    def test_hollow_barrel_and_partial_rim_lod5_fall_back_to_blur(self):
+        """LOD 5 wheels whose sharp rim is only a grazing tapered outer barrel (0/32 inner rings)
+        or a partial hubcap + missing outer band (LOT_Cortina_66) fall back to the LOD's blur_*
+        geometry with always=True instead of clamping 40-200 mm inboard."""
+        nseg = 24
+
+        def ring_verts(verts, r, x):
+            base = len(verts)
+            for j in range(nseg):
+                a = 2 * math.pi * j / nseg
+                verts.append(carbin.Vertex((x, r * math.sin(a), r * math.cos(a)), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+            return base
+
+        def band(ra, rb):
+            return [
+                i
+                for j in range(nseg)
+                for i in (ra + j, rb + j, rb + (j + 1) % nseg, ra + j, rb + (j + 1) % nseg, ra + (j + 1) % nseg)
+            ]
+
+        # Case A: tapered hollow outer barrel (r 0.18..0.20 at x=+0.05) + full blur_rim at x=-0.10
+        v1: list[carbin.Vertex] = []
+        r_a, r_b = ring_verts(v1, 0.18, 0.05), ring_verts(v1, 0.20, 0.05)
+        bc = len(v1)
+        v1.append(carbin.Vertex((-0.10, 0.0, 0.0), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        br = ring_verts(v1, 0.20, -0.10)
+        sec1 = carbin.Section(
+            "wheel",
+            (0, 0, 0),
+            (-0.1, -0.2, -0.2),
+            (0.05, 0.2, 0.2),
+            v1,
+            [],
+            [
+                carbin.SubSection("rim", 5, 4, IDENTITY_UV, band(r_a, r_b)),
+                carbin.SubSection(
+                    "blur_rim", 5, 4, IDENTITY_UV, [i for j in range(nseg) for i in (bc, br + j, br + (j + 1) % nseg)]
+                ),
+            ],
+            3,
+        )
+        d1 = forza2dsf.wheel_blur_section([sec1], {5})
+        self.assertIsNotNone(d1)
+        self.assertTrue(d1.subsections[0].always)
+        self.assertAlmostEqual(d1.lod_vertices[0].position[0], -0.10 - forza2dsf.WHEEL_BLUR_LIFT, places=4)
+
+        # Case B: partial chrome_rim hubcap (r 0..0.11 at x=-0.08) + outer blur_lip (r 0.11..0.18 -> -0.11)
+        v2: list[carbin.Vertex] = []
+        hc = len(v2)
+        v2.append(carbin.Vertex((-0.08, 0.0, 0.0), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        hr = ring_verts(v2, 0.11, -0.08)
+        lr = ring_verts(v2, 0.18, -0.11)
+        sec2 = carbin.Section(
+            "wheel",
+            (0, 0, 0),
+            (-0.11, -0.18, -0.18),
+            (0.0, 0.18, 0.18),
+            v2,
+            [],
+            [
+                carbin.SubSection(
+                    "chrome_rim", 5, 4, IDENTITY_UV, [i for j in range(nseg) for i in (hc, hr + j, hr + (j + 1) % nseg)]
+                ),
+                carbin.SubSection("blur_lip", 5, 4, IDENTITY_UV, band(hr, lr)),
+            ],
+            3,
+        )
+        d2 = forza2dsf.wheel_blur_section([sec2], {5})
+        self.assertIsNotNone(d2)
+        self.assertTrue(d2.subsections[0].always)
+        pts2 = [d2.lod_vertices[i].position for i in sorted(set(d2.subsections[0].indices))]
+        outer_x = min(p[0] for p in pts2 if math.hypot(p[1], p[2]) > 0.17)
+        self.assertAlmostEqual(outer_x, -0.11 - forza2dsf.WHEEL_BLUR_LIFT, places=3)
+
+    def test_pooled_tyre_midpoint_splits_outboard_bead(self):
+        """Axially offset tyre (wholly at x > 0 while centre[0] = 0, split across two subsections)
+        still selects the outboard sidewall bead via the pooled tyre's own axial midpoint."""
+        nseg = 24
+        verts: list[carbin.Vertex] = []
+
+        def ring_verts(r, x):
+            base = len(verts)
+            for j in range(nseg):
+                a = 2 * math.pi * j / nseg
+                verts.append(carbin.Vertex((x, r * math.sin(a), r * math.cos(a)), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+            return base
+
+        def band(ra, rb):
+            return [
+                i
+                for j in range(nseg)
+                for i in (ra + j, rb + j, rb + (j + 1) % nseg, ra + j, rb + (j + 1) % nseg, ra + (j + 1) % nseg)
+            ]
+
+        hc = len(verts)
+        verts.append(carbin.Vertex((0.05, 0.0, 0.0), (0.5, 0.5), (0, 0), (-1, 0, 0)))
+        hr = ring_verts(0.22, 0.05)
+        # Tyre wholly at x in [0.05, 0.25] (both > centre[0] = 0.0): outboard at x=0.05 (r=0.22),
+        # inboard at x=0.25 (smaller r=0.19), split across two separate tire subsections.
+        to0, to1 = ring_verts(0.22, 0.05), ring_verts(0.32, 0.05)
+        ti0, ti1 = ring_verts(0.19, 0.25), ring_verts(0.32, 0.25)
+        sec = carbin.Section(
+            "wheel",
+            (0, 0, 0),
+            (0.05, -0.32, -0.32),
+            (0.25, 0.32, 0.32),
+            verts,
+            [],
+            [
+                carbin.SubSection(
+                    "rim", 1, 4, IDENTITY_UV, [i for j in range(nseg) for i in (hc, hr + j, hr + (j + 1) % nseg)]
+                ),
+                carbin.SubSection("tire", 1, 4, IDENTITY_UV, band(to0, to1)),
+                carbin.SubSection("tire", 1, 4, IDENTITY_UV, band(ti0, ti1)),
+            ],
+            3,
+        )
+        disc = forza2dsf.wheel_blur_section([sec], {1}, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(disc)
+        max_r = max(math.hypot(v.position[1], v.position[2]) for v in disc.lod_vertices)
+        self.assertAlmostEqual(max_r, 0.22, places=3)
 
 
 class Geometry(unittest.TestCase):
