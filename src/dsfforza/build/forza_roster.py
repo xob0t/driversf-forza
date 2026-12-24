@@ -74,6 +74,10 @@ class Source:
     # STFS package: its path on the disc (disc 2 car packs), or the package file itself when
     # iso is "" (DLC); "" for a loose car zip on a disc
     package: str = ""
+    # Player-selectable car per Data_Car (FH1 default.xex 0x8202796d/0x82043ee8/0x82046eae:
+    # IsDrivable=1 AND IsSelectable=1; FM4 default.xex 0x82066787: IsDrivable=1). False on
+    # FH1's 18 AI-traffic stub cars (and 4 FH1-only showcase/IE variants).
+    playable: bool = True
 
     @property
     def dlc(self) -> bool:
@@ -150,7 +154,39 @@ def classify(name: str, files: list[str]) -> str:
     return "other"
 
 
-def model_years(image: XIso) -> dict[str, int]:
+def _read_gamedb_cars(db: sqlite3.Connection) -> tuple[dict[str, int], dict[str, bool]]:
+    """(model years, player-selectable flags) keyed by lower-case MediaName from Data_Car.
+
+    FH1's engine filters player-selectable cars by `IsDrivable=1 AND IsSelectable=1`
+    (FH1 default.xex 0x8202796d, 0x82043ee8, 0x82046eae, 0x8205aaf5); its 18 AI-traffic
+    stub cars all have `IsSelectable=0`. FM4 has `IsDrivable` only (FM4 default.xex
+    0x82066787); all drivable cars have `IsDrivable=1` (research/forza-sources.md,
+    "FH1 AI-traffic stubs").
+    """
+    if not _has_table(db, "Data_Car"):
+        return {}, {}
+    cols = {row[1].lower(): row[1] for row in db.execute("PRAGMA table_info(Data_Car)")}
+    if "medianame" not in cols:
+        return {}, {}
+    year_col = cols.get("year")
+    flag_cols = [cols[c] for c in ("isdrivable", "isselectable") if c in cols]
+    select_cols = [cols["medianame"], year_col or "NULL", *flag_cols]
+    years: dict[str, int] = {}
+    playable: dict[str, bool] = {}
+    for row in db.execute(f"SELECT {', '.join(select_cols)} FROM Data_Car"):
+        media = row[0]
+        if not media:
+            continue
+        key = str(media).lower()
+        if year_col and row[1] is not None:
+            years[key] = row[1]
+        if flag_cols:
+            playable[key] = all(bool(v) for v in row[2:] if v is not None)
+    return years, playable
+
+
+def car_db_info(image: XIso) -> tuple[dict[str, int], dict[str, bool]]:
+    """(model years, player-selectable flags) from a disc's Media/db/gamedb.slt Data_Car."""
     for path in ("Media/db/gamedb.slt", "media/db/gamedb.slt"):
         try:
             entry = image.find(path)
@@ -159,10 +195,16 @@ def model_years(image: XIso) -> dict[str, int]:
         db = sqlite3.connect(":memory:")
         try:
             db.deserialize(image.read(entry))
-            return {m.lower(): y for m, y in db.execute("SELECT MediaName, Year FROM Data_Car") if m}
+            return _read_gamedb_cars(db)
+        except sqlite3.DatabaseError:
+            continue
         finally:
             db.close()
-    return {}
+    return {}, {}
+
+
+def model_years(image: XIso) -> dict[str, int]:
+    return car_db_info(image)[0]
 
 
 def scan_disc_zips(image: XIso, game: str, where: str) -> list[Source]:
@@ -368,20 +410,24 @@ def source_files(source: Source) -> set[str]:
 def choose_source(
     sources: list[Source], wanted: list[str], order: tuple[str, ...], files=source_files
 ) -> tuple[Source, list[str]]:
-    """The version of a car to build when it is in several sources, and why. First the
-    source missing the fewest of `wanted` (the files the conversion reads, lower case:
-    port_car.WANTED for the car); on a tie, `order`'s game first (port_car.GAME_PREFERENCE),
-    a disc before a DLC pack. On the 28 cars in both FH1 and the FM4 DLC, both versions
-    hold every wanted file, so they tie and keep FH1's (research/forza-sources.md, "Cars in
-    several sources")."""
+    """The version of a car to build when it is in several sources, and why. First a
+    player-selectable source over a non-selectable AI-traffic stub (`Source.playable`,
+    Data_Car IsDrivable/IsSelectable); then the source missing the fewest of `wanted`
+    (the files the conversion reads, lower case: port_car.WANTED for the car); on a tie,
+    `order`'s game first (port_car.GAME_PREFERENCE), a disc before a DLC pack. On the 28
+    cars in both FH1 and the FM4 DLC, both versions are playable and hold every wanted
+    file, so they tie and keep FH1's (research/forza-sources.md, "Cars in several
+    sources")."""
     listings = {id(s): files(s) for s in sources}  # each source's zip directory, read once
     missing = {id(s): [w for w in wanted if w not in listings[id(s)]] for s in sources}
     notes = [
-        f"{s.where}: " + (f"no {', '.join(missing[id(s)])}" if missing[id(s)] else f"all {len(wanted)} inputs")
+        f"{s.where}: "
+        + (f"no {', '.join(missing[id(s)])}" if missing[id(s)] else f"all {len(wanted)} inputs")
+        + ("" if s.playable else ", not player-selectable")
         for s in sources
     ]
     rank = {g: i for i, g in enumerate(order)}
-    best = min(sources, key=lambda s: (len(missing[id(s)]), rank.get(s.game, len(rank)), s.dlc))
+    best = min(sources, key=lambda s: (not s.playable, len(missing[id(s)]), rank.get(s.game, len(rank)), s.dlc))
     return best, notes
 
 
@@ -461,7 +507,7 @@ def pack_info(package: Package, disc_db: Path | None = None, disc_strings=None) 
     return {m.lower(): v for m, v in names.items()}
 
 
-ROSTER_CACHE_VERSION = 1
+ROSTER_CACHE_VERSION = 2
 
 
 def _roster_cache_key(isos: list[Path], packages: list[Package] | None) -> str | None:
@@ -556,6 +602,22 @@ def _save_roster_cache(key: str, cars: dict[str, Car], notes: list[str]) -> None
         _fs.write_atomic(path, json.dumps(blob, indent=1).encode("utf-8"), keep_if_locked=True)
 
 
+def _pack_db_info(package: Package) -> tuple[dict[str, int], dict[str, bool]]:
+    """(model years, player-selectable flags) from a DLC pack's Data_Car patch tables."""
+    dbs, _, _ = pack_contents(package)
+    years: dict[str, int] = {}
+    playable: dict[str, bool] = {}
+    try:
+        for db in dbs:
+            y, p = _read_gamedb_cars(db)
+            years.update(y)
+            playable.update(p)
+    finally:
+        for db in dbs:
+            db.close()
+    return years, playable
+
+
 def _scan_roster_dlc(
     packages: list[Package] | None, cars: dict[str, Car], notes: list[str], dlc_years: dict[str, int]
 ) -> bool:
@@ -564,21 +626,43 @@ def _scan_roster_dlc(
     for package in unique_packages(packages or []):
         try:  # a damaged package is skipped, as scan_packages skips one on a disc
             found = scan_dlc(package)
-            info = pack_info(package)
+            pack_years, pack_playable = _pack_db_info(package)
         except (OSError, LookupError, ValueError, sqlite3.Error, struct.error, zipfile.BadZipFile) as error:
             if isinstance(error, OSError):
                 incomplete = True
             notes.append(f"{package.path.name}: {package.where}; skipped ({type(error).__name__}: {error})")
             continue
-        dlc_years.update({k: v["year"] for k, v in info.items() if v.get("year")})
+        dlc_years.update(pack_years)
         notes.append(
             f"{package.path.name}: {package.where}, {sum(s.kind == 'car' for s in found)} cars, "
             f"{sum(s.kind == 'autovista' for s in found)} Autovista models"
         )
         for source in found:
             name = source.path.rstrip("/").rsplit("/", 1)[-1]
-            cars.setdefault(name.lower(), Car(name)).sources.append(source)
+            key = name.lower()
+            if key in pack_playable:
+                source.playable = pack_playable[key]
+            cars.setdefault(key, Car(name)).sources.append(source)
     return incomplete
+
+
+def _apply_car_metadata(
+    cars: dict[str, Car],
+    years: dict[str, dict[str, int]],
+    playable: dict[str, dict[str, bool]],
+    dlc_years: dict[str, int],
+) -> None:
+    """Attach Data_Car model years and per-source player-selectable flags after scanning discs."""
+    for key, car in cars.items():
+        base = key[:-5] if key.endswith("_slod") else key
+        for game in ("FM4", "FH1"):
+            if car.year is None and base in years.get(game, {}):
+                car.year = years[game][base]
+        if car.year is None:  # a DLC car: its pack's own Data_Car row
+            car.year = dlc_years.get(base)
+        for source in car.sources:
+            if not source.dlc and key in playable.get(source.game, {}):
+                source.playable = playable[source.game][key]
 
 
 def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dict[str, Car], list[str]]:
@@ -592,6 +676,7 @@ def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dic
     cars: dict[str, Car] = {}
     notes = []
     years: dict[str, dict[str, int]] = {}
+    playable: dict[str, dict[str, bool]] = {}
     dlc_years: dict[str, int] = {}
     incomplete = False
     for disc in identify_all(isos):
@@ -607,7 +692,9 @@ def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dic
             found = scan_disc_zips(image, game, where) + scan_packages(image, game, where)
             for source in found:
                 source.iso = str(iso)
-            years.setdefault(game, {}).update(model_years(image))
+            disc_years, disc_playable = car_db_info(image)
+            years.setdefault(game, {}).update(disc_years)
+            playable.setdefault(game, {}).update(disc_playable)
             notes.append(
                 f"{iso.name}: {where}, {sum(s.kind == 'car' for s in found)} cars, "
                 f"{sum(s.kind == 'autovista' for s in found)} Autovista models, "
@@ -622,13 +709,7 @@ def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dic
             car.sources.append(source)
     if _scan_roster_dlc(packages, cars, notes, dlc_years):
         incomplete = True
-    for key, car in cars.items():
-        base = key[:-5] if key.endswith("_slod") else key
-        for game in ("FM4", "FH1"):
-            if car.year is None and base in years.get(game, {}):
-                car.year = years[game][base]
-        if car.year is None:  # a DLC car: its pack's own Data_Car row
-            car.year = dlc_years.get(base)
+    _apply_car_metadata(cars, years, playable, dlc_years)
     if cache_key is not None and not incomplete:
         _save_roster_cache(cache_key, cars, notes)
     return cars, notes

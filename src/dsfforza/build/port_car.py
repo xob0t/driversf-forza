@@ -6,8 +6,9 @@
 For each --car NAME[@fh1|@fm4]:
 
 1. Find it on the user's discs (assets/*.iso, src/dsfforza/build/forza_roster.py). Without
-   a suffix, FH1 is used when the car is on both games' discs (the FH1 path
-   is the one tested in game); @fm4 picks FM4 (disc 1 zips or disc 2 packs).
+   a suffix, a player-selectable source (`Source.playable`, Data_Car IsDrivable/IsSelectable)
+   is preferred over a non-selectable AI-traffic stub, then FH1 when the car is on both
+   games' discs; @fm4 or @fh1 picks that game explicitly (disc 1 zips or disc 2 packs).
 2. Extract the main and cockpit carbins, the nodamage/Lights atlases and
    their LOD0 versions, interior_LOD0, MAXData.xml and carattribs.xml into
    out/cache/<game>/<NAME>/ (once; re-extracted when this list grows), and
@@ -323,9 +324,17 @@ def pick_source(cars: dict, request: CarRequest):
     sources = [s for s in car.sources if s.kind == "car"]
     if request.game:
         sources = [s for s in sources if s.game == request.game]
+    if not sources:
+        raise SystemExit(f"{request.media}: not on the {request.game} discs (only {car.games})")
+    # Prefer player-selectable sources over non-selectable AI-traffic stubs when both exist
+    # (Data_Car IsDrivable/IsSelectable: research/forza-sources.md, "FH1 AI-traffic stubs").
+    # Single-source traffic cars and explicit @fh1 requests still fall through to `sources`.
+    playable = [s for s in sources if s.playable]
+    if playable:
+        sources = playable
     if len(sources) > 1 and any(s.dlc for s in sources):
-        # A DLC car also on a disc: the version by its files (forza_roster.choose_source). Disc
-        # cars keep the game order below: by files, NIS_Leaf_11 would move from FH1 to FM4.
+        # A DLC car also on a disc: the version by its files (forza_roster.choose_source).
+        # Playable disc overlaps keep GAME_PREFERENCE: 9 FM4 disc cars lack ShaderSettings.xml.
         wanted = [w.format(name=car.name).lower() for w in WANTED]
         return car, choose_source(sources, wanted, GAME_PREFERENCE)[0]
     for game in [request.game] if request.game else GAME_PREFERENCE:
