@@ -118,6 +118,7 @@ CAPABILITIES = {
     vehicle_spool.CAPABILITY_V2,
     car_compression.CAPABILITY,
     "archive.trim_shaders_v1",
+    "archive.wheel_shaders_v1",
     "archive.dash_shaders_v1",
     "archive.dash_shaders_v2",
 }
@@ -1203,7 +1204,7 @@ def _shader_problems(
     - Extended reads require the v4 root and a buffer capability covering the largest read.
     - Compressed DSFZ packages require `archive.compressed_packages`.
     """
-    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
+    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders, wheel_shaders
 
     info = inspect_car_sp(car_sp) if summary is None else summary
     uids = info.shader_uids
@@ -1227,6 +1228,12 @@ def _shader_problems(
         and (not isinstance(requires, list) or decal_shaders.TRIM_CAPABILITY not in requires)
     ):
         out.append(f"{CAR}: uses trim GPCH shaders but manifest.requires lacks 'archive.trim_shaders_v1'")
+    if (
+        requires is not None
+        and uids.intersection(wheel_shaders.UIDS.values())
+        and (not isinstance(requires, list) or wheel_shaders.CAPABILITY not in requires)
+    ):
+        out.append(f"{CAR}: uses wheel GPCH shaders but manifest.requires lacks 'archive.wheel_shaders_v1'")
     if requires is not None:
         for uid, cap in dash_shader.CAPABILITIES.items():
             if uid in uids and (not isinstance(requires, list) or cap not in requires):
@@ -1240,7 +1247,7 @@ def _shader_problems(
 
 def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -> list[str]:
     """Only require runtime features present in the final car."""
-    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders
+    from dsfforza.convert import dash_shader, decal_shaders, lamp_shaders, wheel_shaders
     from dsfforza.convert.forza2dsf import hubs
 
     info = inspect_car_sp(car_sp) if summary is None else summary
@@ -1258,6 +1265,8 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         requires.append(decal_shaders.CAPABILITY)
     if uids.intersection(decal_shaders.TRIM_UIDS.values()):
         requires.append(decal_shaders.TRIM_CAPABILITY)
+    if uids.intersection(wheel_shaders.UIDS.values()):
+        requires.append(wheel_shaders.CAPABILITY)
     requires.extend(cap for uid, cap in dash_shader.CAPABILITIES.items() if uid in uids)
     if info.needs_rear_hubs:
         requires.append(hubs.CAPABILITY)

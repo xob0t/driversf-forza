@@ -1042,9 +1042,11 @@ def _shared_build_materials(stream, entries) -> tuple[dict, dict]:
         hit = _SHARED_MACOS_CACHE.get(key)
         if hit is not None and hit[0]() is ssic:
             return hit[1], hit[2]
-    all_uids = (*dsf_materials.SPOKE_DISC_MATERIALS, *dsf_materials.GLASS_TEMPLATES)
+    all_uids = (*dsf_materials.SPOKE_DISC_MATERIALS, *dsf_materials.WHEEL_RIM_TEMPLATES, *dsf_materials.GLASS_TEMPLATES)
     found = dsf_materials.shared_macos(stream, entries, all_uids)
-    blur = {u: found[u] for u in dsf_materials.SPOKE_DISC_MATERIALS if u in found}
+    blur = {
+        u: found[u] for u in (*dsf_materials.SPOKE_DISC_MATERIALS, *dsf_materials.WHEEL_RIM_TEMPLATES) if u in found
+    }
     glass = {u: found[u] for u in dsf_materials.GLASS_TEMPLATES if u in found}
     if key is not None:
         if len(_SHARED_MACOS_CACHE) >= 4:

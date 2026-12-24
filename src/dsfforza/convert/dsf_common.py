@@ -28,6 +28,9 @@ TYRE_LOD1 = bytes.fromhex("10122b9b53b14e2a")
 # amount 1, specular power 150; the trim material has specular intensity 0.01).
 CHROME = bytes.fromhex("a012f01306d57a2a")  # GLOBAL_LOD_Chrome
 CHROME_LOD1 = bytes.fromhex("00128338d7fd1027")  # GLOBAL_Chassis_Chrome
+# GLOBAL_Wheel_Blur(_LOD1): alpha-blended sharp rim on shared tyre atlas, MODL flag 7.
+WHEEL_BLUR_SHARED = bytes.fromhex("001251d20eeac228")  # GLOBAL_Wheel_Blur (SSIC)
+WHEEL_BLUR_SHARED_LOD1 = bytes.fromhex("10122b9d53b14e2a")  # GLOBAL_Wheel_Blur_LOD1
 # GLOBAL_Wheel_Blur_SpokeDisc(_LOD1): alpha-blended, MODL flag 7 in every vanilla wheel part
 # that has it.
 SPOKE_DISC = bytes.fromhex("001262258aa7c428")  # GLOBAL_Wheel_Blur_SpokeDisc (SSIC)
@@ -47,6 +50,8 @@ MATERIAL_LAYOUT: dict[bytes, tuple[int, int]] = {
     TRIM_LOD1: (28, 5),
     TYRE_LOD1: (20, 5),
     CHROME_LOD1: (32, 5),
+    WHEEL_BLUR_SHARED: (20, 7),
+    WHEEL_BLUR_SHARED_LOD1: (20, 7),
     SPOKE_DISC: (20, 7),
     SPOKE_DISC_LOD1: (20, 7),
 }
@@ -57,6 +62,7 @@ SHARED: dict[str, bytes | None] = {
     "trim": TRIM,
     "tyre": TYRE,
     "chrome": CHROME,
+    "wheel_blur": WHEEL_BLUR_SHARED,
     "spoke_disc": SPOKE_DISC,
     "skip": None,
 }
@@ -66,6 +72,7 @@ SHARED_EXTERIOR: dict[str, bytes | None] = {
     "trim": TRIM_LOD1,
     "tyre": TYRE_LOD1,
     "chrome": CHROME_LOD1,
+    "wheel_blur": WHEEL_BLUR_SHARED_LOD1,
     "spoke_disc": SPOKE_DISC_LOD1,
     "skip": None,
 }
@@ -82,6 +89,7 @@ SHARED_ATLAS_MATERIALS: frozenset[bytes] = frozenset(
     }
 )
 TYRE_UIDS: frozenset[bytes] = frozenset({TYRE, TYRE_LOD1})
+WHEEL_BLUR_UIDS: frozenset[bytes] = frozenset({WHEEL_BLUR_SHARED, WHEEL_BLUR_SHARED_LOD1})
 
 
 @dataclass

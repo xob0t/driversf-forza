@@ -44,7 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from dsfforza import REPO
-from dsfforza.convert.dsf_common import TYRE_UIDS
+from dsfforza.convert.dsf_common import TYRE_UIDS, WHEEL_BLUR_UIDS
 from dsfforza.formats.vehicle_mesh import child, payload
 
 PAINT_UIDS = {bytes.fromhex("001283358afd1027"), bytes.fromhex("10122b9653b14e2a")}
@@ -1060,7 +1060,8 @@ def dsf_shading(program: str, params: dict[str, float] | None = None) -> Shading
     if program == "chrome":
         return Shading(1.0, 1.0, 1.0, 1.0, DSF_SPECULAR, 150.0, True, "g", 5.0, "g")
     if program == "tyre":
-        return Shading(1.0, 0.2, 0.5, 1.0, DSF_SPECULAR, 30.0, True, "g", 1.0, "g")
+        p = params or {}
+        return Shading(1.0, 0.2, float(p.get("g_hReflectionAmount", 0.5)), 1.0, DSF_SPECULAR, 30.0, True, "g", 1.0, "g")
     if program in ("lights", "gloss"):
         p = params or {}
         return Shading(
@@ -1212,7 +1213,7 @@ _OPTICS_MARP_PARAMS = frozenset(
         "g_v4BackingGlass",
     }
 )
-_GLOBAL_MAT_UIDS = PAINT_UIDS | GLASS_UIDS | INTERIOR_GLASS_UIDS | TRIM_UIDS | TYRE_UIDS | CHROME_UIDS
+_GLOBAL_MAT_UIDS = PAINT_UIDS | GLASS_UIDS | INTERIOR_GLASS_UIDS | TRIM_UIDS | TYRE_UIDS | WHEEL_BLUR_UIDS | CHROME_UIDS
 
 
 def _ensure_maco_parsed(stream, maco):
@@ -1395,6 +1396,8 @@ def _build_scene(
             return "trim", None
         if uid in TYRE_UIDS:
             return "tyre", None
+        if uid in WHEEL_BLUR_UIDS:
+            return "wheel", None
         if uid in CHROME_UIDS:
             return "chrome", None
         if inside:
@@ -1640,6 +1643,13 @@ def _physical(m: Material, uid: bytes, info: dict, name: str, texture_of) -> Non
         m.program = m.kind
         if m.kind == "chrome":
             m.texture, m.packed = texture_of(uid)
+    elif uid in WHEEL_BLUR_UIDS:
+        m.program = "tyre"
+    elif name.startswith("forza_wheelrim_"):
+        floats = info.get("floats", {})
+        m.program = "chassis" if floats.get("g_hSpecAlphaMask", 0.0) >= 0.5 else "gloss"
+    elif name.startswith("forza_wheelblur"):
+        m.program = "gloss"
     elif "_lights" in name or "g_texDecalNormalMap" in info.get("params", ()):
         floats = info.get("floats", {})
         # The host's Lights material keeps specular 1; its gloss copies (dsf_materials
@@ -1651,7 +1661,10 @@ def _physical(m: Material, uid: bytes, info: dict, name: str, texture_of) -> Non
         m.cull_backfaces = m.kind == "textured" and info.get("cull_backfaces", False)
     m.name, m.uid = info.get("path", ""), uid
     if m.program != "glass":
-        m.shading = dsf_shading(m.program, info.get("floats"))
+        floats = info.get("floats")
+        if uid in WHEEL_BLUR_UIDS and not floats:
+            floats = {"g_hReflectionAmount": 1.0}
+        m.shading = dsf_shading(m.program, floats)
 
 
 def _srgb_to_linear(c):

@@ -814,16 +814,24 @@ class Atlas(unittest.TestCase):
         rgba = t.render()
         x, y = (int(c * n) for c, n in zip(uvs[0], t.size))
         o = (y * t.size[0] + x) * 4
-        # The disc is the converted rim spinning: the rim texels (200 x the rim's PaintScale) over
-        # the spokes and nothing between them, so a ring is darker than the rim texel and not black,
-        # and its green & MACO params come from the rim's GlossMaterial (power 5.66).
-        rim = round(200 * fm.WHEEL_PAINT_SCALE["rim"])
+        # Rim-conditioned blur disc (#974 Part B): red encodes the rim's own linear-scaled
+        # brightness (NOT diluted by spoke gaps), blue encodes sRGB spoke coverage cov(r) (1/3
+        # of the circle here -> sRGB ~156), green encodes normalized radial reflection (255 on a
+        # uniform rim), and alpha encodes linear radial specular (255 on a uniform rim).
+        import numpy as np
+
+        rim_srgb = round(
+            255 * float(dm._srgb_encode(dm._srgb_decode(np.array(200 / 255.0)) * fm.WHEEL_PAINT_SCALE["rim"]))
+        )
+        cov_srgb = round(255 * float(dm._srgb_encode(np.array(1.0 / 3.0))))
         red, green, blue, alpha = rgba[o : o + 4]
-        self.assertTrue(0 < red < rim, (red, rim))
-        self.assertTrue(0 < green < 255, green)
-        self.assertEqual((blue, alpha), (255, 255))
+        self.assertAlmostEqual(red, rim_srgb, delta=3)
+        self.assertEqual(green, 255)
+        self.assertAlmostEqual(blue, cov_srgb, delta=6)
+        self.assertEqual(alpha, 255)
         self.assertIsNotNone(t.wheel_blur_params)
         self.assertAlmostEqual(t.wheel_blur_params["g_hSpecularPower"], 5.66, delta=0.2)
+        self.assertGreater(t.wheel_blur_params["g_hSpecularIntensity"], 0.0)
         self.assertGreater(t.wheel_blur_params["g_hReflectionAmount"], 0.0)
 
     def test_without_the_picture(self):

@@ -148,6 +148,7 @@ void* alloc_exec(size_t n);
 // archive.compressed_packages: DSFZ v1 car.sp with raw-DEFLATE VEHC payloads
 // archive.dash_shaders_v2: FORZA_Dashboard2K with 2048-square control and artwork addressing
 // archive.dash_shaders_v1: FORZA_Dashboard GPCH and live digital gauge inputs
+// archive.wheel_shaders_v1: FORZA_WheelRim / FORZA_WheelBlur GPCHs (0xF024A070..0xF024A073)
 #define DSF_CAPABILITIES_MARKER "DSFCARS-CAPABILITIES: "
-#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem hud.hires_emblem archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.compressed_packages archive.roster_2k"
+#define DSF_CAPABILITIES "archive.packages archive.ids archive.redirect_chain lua.packages archive.slots lua.bootstrap archive.gui_pictures locale.strings hud.fonts hud.multi_emblem hud.hires_emblem archive.lamp_shaders_v4 archive.decal_shaders_v1 archive.rear_hubs_v1 archive.trim_shaders_v1 archive.wheel_shaders_v1 archive.vehicle_buffer_v1 archive.dash_shaders_v1 archive.vehicle_buffer_v2 archive.dash_shaders_v2 archive.compressed_packages archive.roster_2k"
 extern const char dsf_capabilities[];
