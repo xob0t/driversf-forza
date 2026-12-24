@@ -387,19 +387,20 @@ WHEEL_BLUR_FLAT = 0.001  # m: radial polyline simplification bound on the rim de
 # segment RMS normal error above this inserts a knot, paralleling WHEEL_BLUR_FLAT.
 WHEEL_BLUR_NORMAL_FLAT = 0.05
 WHEEL_BLUR_SEGMENTS = 24
-# Axial clearance over x_env(r): one radial polyline tolerance (WHEEL_BLUR_FLAT = 1 mm) plus one
-# DSF stride-20 short4 position LSB (1/4096 m ~= 0.244 mm, vertices.py), keeping the zwrite=0
-# blur disc in front of the zwrite=1 sharp rim during the 15 mph cross-fade and on vanilla
+# Axial clearance over x_env(r): one radial polyline tolerance (WHEEL_BLUR_FLAT = 1 mm) plus two
+# DSF stride-20 short4 position LSBs (2/4096 m ~= 0.488 mm, vertices.py: +/-0.5 LSB rounding on
+# rim and disc plus 1 LSB strict separation), keeping the zwrite=0 blur disc strictly in front of
+# the zwrite=1 sharp rim even after int16 quantization during the 15 mph cross-fade and on vanilla
 # GLOBAL_Wheel_Blur wheels (GPCH 124, no PS clip).
-WHEEL_BLUR_LIFT = WHEEL_BLUR_FLAT + 1.0 / 4096.0
+WHEEL_BLUR_LIFT = WHEEL_BLUR_FLAT + 2.0 / 4096.0
 
 
 def _collect_blur_lod_geometry(sections, lod: int, centre, *, has_rim: bool):
     """Front-facing rim triangles, their vertex normals, and outboard tyre inner bead radius at
     `lod` (Forza wheel frame: axle along x, rim face toward -x). Excludes shadows, ghosts, our own
     blur disc, and Forza's `blur_*` subsections when a sharp rim exists at `lod`."""
-    cx, cy, cz = centre
-    tri_chunks, nrm_chunks, tyre_r = [], [], []
+    _, cy, cz = centre
+    tri_chunks, nrm_chunks, tyre_chunks = [], [], []
     for s in sections:
         for sub in s.subsections:
             n = sub.material.lower()
@@ -411,19 +412,7 @@ def _collect_blur_lod_geometry(sections, lod: int, centre, *, has_rim: bool):
             arrs = carbin.pool_arrays(s.vertices_for(sub))
             tris = arrs[0][t_arr]
             if wheel_role(sub.material) == "tyre":
-                v = tris.reshape(-1, 3)
-                tr = np.hypot(v[:, 1] - cy, v[:, 2] - cz)
-                r_max = float(tr.max())
-                # Outboard tyre sidewall (x < cx) inner bead radius; avoids clamping the disc to a
-                # smaller inboard tyre bead (253/721 Forza cars have an inboard bead > 0.5 mm
-                # smaller than the outboard bead, up to 27.5 mm on SUZ_1_SX4_11). DOD_ViperSRT10_03
-                # also closes the wheel at r = 0, hence the > 0.5 * r_max guard.
-                out_r = tr[v[:, 0] < cx]
-                outer = out_r[out_r > 0.5 * r_max]
-                if not len(outer):
-                    outer = tr[tr > 0.5 * r_max]
-                if len(outer):
-                    tyre_r.append(float(outer.min()))
+                tyre_chunks.append(tris.reshape(-1, 3))
                 continue
             if has_rim and "blur" in n:
                 continue
@@ -441,23 +430,37 @@ def _collect_blur_lod_geometry(sections, lod: int, centre, *, has_rim: bool):
     if front.any():
         tris, nrms = tris[front], nrms[front]
     edge = float(np.hypot(tris[..., 1] - cy, tris[..., 2] - cz).max())
-    if tyre_r:
-        edge = min(edge, *tyre_r)
+    if tyre_chunks:
+        tv = np.concatenate(tyre_chunks, axis=0)
+        tr = np.hypot(tv[:, 1] - cy, tv[:, 2] - cz)
+        r_max = float(tr.max())
+        # Split pooled tyre vertices at the tyre's own axial midpoint to measure the outboard
+        # sidewall inner bead (avoids clamping to a smaller inboard tyre bead on 253/721 Forza
+        # cars, up to 27.5 mm on SUZ_1_SX4_11). DOD_ViperSRT10_03 also closes the wheel at r = 0,
+        # hence the > 0.5 * r_max guard.
+        tx_mid = 0.5 * (float(tv[:, 0].min()) + float(tv[:, 0].max()))
+        out_r = tr[tv[:, 0] < tx_mid]
+        outer = out_r[out_r > 0.5 * r_max]
+        if not len(outer):
+            outer = tr[tr > 0.5 * r_max]
+        if len(outer):
+            edge = min(edge, float(outer.min()))
     return tris, nrms, edge
 
 
 def _blur_rim_profile(tris: np.ndarray, nrms: np.ndarray, centre, edge: float):
-    """Combined axial outer-envelope depth profile `x_env(r)` and rotational-mean outward normal
-    profile `(u_ax(r), u_rad(r))` of the front-most rim surface on `dsf_materials.WHEEL_BLUR_RINGS`
-    x `WHEEL_BLUR_ANGLES` (64 x 180) plus endpoints `r = 0` and `r = edge` (Forza wheel frame:
-    axle along x, rim face toward -x, outward radial vector e_r in (y, z)).
-    Returns `(r_grid, x_env, normal_profile)` where `normal_profile = (rr, u_ax, u_rad, weight)`
-    (or None if no normals were sampled)."""
+    """Combined axial outer-envelope depth profile `x_env(r)`, rotational-mean outward normal
+    profile `(u_ax(r), u_rad(r))`, and per-ring radial coverage mask `ring_cov` of the front-most
+    rim surface on `dsf_materials.WHEEL_BLUR_RINGS` x `WHEEL_BLUR_ANGLES` (64 x 180) plus endpoints
+    `r = 0` and `r = edge` (Forza wheel frame: axle along x, rim face toward -x, outward radial
+    vector e_r in (y, z)).
+    Returns `(r_grid, x_env, normal_profile, ring_cov)` where `normal_profile = (rr, u_ax, u_rad,
+    weight)` (or None if no normals were sampled)."""
     from dsfforza.convert.dsf_materials import WHEEL_BLUR_ANGLES as _ANGLES
     from dsfforza.convert.dsf_materials import WHEEL_BLUR_RINGS as _RINGS
 
     if edge <= 0.0 or tris is None or not len(tris):
-        return None, None, None
+        return None, None, None, None
     cy, cz = centre[1], centre[2]
     rr = (np.arange(_RINGS) + 0.5) / _RINGS * edge
     # Sample r = 0 and just inside edge (0.999 * edge so polygonal rim outer chords still hit)
@@ -466,7 +469,7 @@ def _blur_rim_profile(tris: np.ndarray, nrms: np.ndarray, centre, edge: float):
     idx, bw = face_raster(tris, (cy, cz), r_sample, _ANGLES)
     cov = idx >= 0
     if not cov.any():
-        return None, None, None
+        return None, None, None, None
     rx = (bw * tris[np.where(cov, idx, 0), :, 0]).sum(-1)
     x_env = np.array([float(rx[k, cov[k]].min()) if cov[k].any() else np.nan for k in range(len(r_sample))])
     if not cov[-1].any():
@@ -482,11 +485,12 @@ def _blur_rim_profile(tris: np.ndarray, nrms: np.ndarray, centre, edge: float):
 
     # Rotational-mean outward normals on the 64 interior rings (research/forza-lamps-blur-re.md 2.7).
     idx_in, bw_in, cov_in = idx[1:-1], bw[1:-1], cov[1:-1]
+    ring_cov = cov_in.any(1)
     hit_n = (bw_in[..., None] * nrms[np.where(cov_in, idx_in, 0)]).sum(-2)
     nlen = np.linalg.norm(hit_n, axis=-1, keepdims=True)
     ok_n = cov_in & np.isfinite(hit_n).all(-1) & (nlen[..., 0] > 1e-6) & (hit_n[..., 0] < 0.0)
     if not ok_n.any():
-        return r_grid, x_env, None
+        return r_grid, x_env, None, ring_cov
     hit_n = np.where(ok_n[..., None], hit_n / np.where(ok_n[..., None], nlen, 1.0), 0.0)
     theta = (np.arange(_ANGLES) + 0.5) / _ANGLES * 2 * np.pi
     cos, sin = np.cos(theta), np.sin(theta)
@@ -501,7 +505,7 @@ def _blur_rim_profile(tris: np.ndarray, nrms: np.ndarray, centre, edge: float):
     u_ax = np.where(length > 1e-6, m_ax / np.maximum(length, 1e-6), -1.0)
     u_rad = np.where(length > 1e-6, m_rad / np.maximum(length, 1e-6), 0.0)
     weight = rr * (cnt / _ANGLES)
-    return r_grid, x_env, (rr, u_ax, u_rad, weight)
+    return r_grid, x_env, (rr, u_ax, u_rad, weight), ring_cov
 
 
 def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
@@ -510,7 +514,7 @@ def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
     tris, nrms, _ = _collect_blur_lod_geometry(sections, lod, centre, has_rim=has_rim)
     if tris is None:
         return None
-    _, _, normal_profile = _blur_rim_profile(tris, nrms, centre, edge)
+    _, _, normal_profile, _ = _blur_rim_profile(tris, nrms, centre, edge)
     return normal_profile
 
 
@@ -530,7 +534,9 @@ def _knot_normals(knots: np.ndarray, profile) -> tuple[np.ndarray, np.ndarray]:
     root = np.sqrt(weight[on])
     b0 = basis[on, 0]
     a = basis[on, 1:] * root[:, None]
-    seen = np.abs(a).sum(0) > 0.0
+    # Require non-trivial hat-basis support (> 1e-5) so rounding noise (~1e-16..5e-10 when a knot
+    # sits at rr[-1]) never yields a rank-deficient lstsq column that snaps the outer lip to (-1, 0).
+    seen = basis[on, 1:].max(0) > 1e-5
     if seen.any():
         ax_fit = np.linalg.lstsq(a[:, seen], (u_ax[on] + b0) * root, rcond=None)[0]
         rad_fit = np.linalg.lstsq(a[:, seen], u_rad[on] * root, rcond=None)[0]
@@ -547,27 +553,31 @@ def _knot_normals(knots: np.ndarray, profile) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _select_blur_knots(r_grid: np.ndarray, x_env: np.ndarray, profile) -> list[int]:
-    """Select ring knots on `r_grid` (endpoints 0 and edge always kept):
-    1. Douglas-Peucker on `x_env` so max |x_interp - x_env| <= WHEEL_BLUR_FLAT (1 mm) everywhere,
-       hugging deep-dish steps, domed hubcaps, lug recesses and knock-off spinners cleanly.
-    2. Refine any interval with >= 2 covered normal rings whose area-weighted RMS normal chord
-       error against `_knot_normals` exceeds WHEEL_BLUR_NORMAL_FLAT (0.05)."""
+    """Select ring knots on `r_grid` (endpoints 0 and edge always kept) so BOTH hold on exit:
+    1. max |x_interp - x_env| <= WHEEL_BLUR_FLAT (1 mm) everywhere (Douglas-Peucker);
+    2. every interval with >= 2 covered normal rings has area-weighted RMS normal chord error
+       against `_knot_normals` <= WHEEL_BLUR_NORMAL_FLAT (0.05).
+    Looping depth + normal refinement guarantees that inserting a normal knot never leaves a split
+    sub-interval exceeding WHEEL_BLUR_FLAT; strictly increasing len(keep) <= len(r_grid) bounds
+    termination."""
     keep = [0, len(r_grid) - 1]
+    rr = u_ax = u_rad = weight = on = None
+    if profile is not None:
+        rr, u_ax, u_rad, weight = profile
+        on = weight > 0.0
+        if not on.any():
+            on = None
     while True:
-        errs = np.abs(x_env - np.interp(r_grid, r_grid[keep], x_env[keep]))
-        errs[keep] = 0.0
-        worst = int(np.argmax(errs))
-        if float(errs[worst]) <= WHEEL_BLUR_FLAT:
-            break
-        keep.append(worst)
-        keep.sort()
-    if profile is None:
-        return keep
-    rr, u_ax, u_rad, weight = profile
-    on = weight > 0.0
-    if not on.any():
-        return keep
-    while True:
+        while True:
+            errs = np.abs(x_env - np.interp(r_grid, r_grid[keep], x_env[keep]))
+            errs[keep] = 0.0
+            worst = int(np.argmax(errs))
+            if float(errs[worst]) <= WHEEL_BLUR_FLAT:
+                break
+            keep.append(worst)
+            keep.sort()
+        if on is None:
+            return keep
         knots_r = r_grid[keep]
         ax_k, rad_k = _knot_normals(knots_r, profile)
         ax_hat = np.interp(rr, knots_r, ax_k)
@@ -589,10 +599,9 @@ def _select_blur_knots(r_grid: np.ndarray, x_env: np.ndarray, profile) -> list[i
                 cands = r_grid[ka + 1 : kb]
                 best_idx = ka + 1 + int(np.argmin(np.abs(cands - rr[j_rr])))
         if best_idx is None:
-            break
+            return keep
         keep.append(best_idx)
         keep.sort()
-    return keep
 
 
 def _build_blur_dish(
@@ -671,6 +680,42 @@ def wheel_has_rim(sections, lod: int, centre=(0.0, 0.0, 0.0)) -> bool:
     return rim > 0 and rim >= 0.5 * whole
 
 
+def _incomplete_rim_coverage(ring_cov: np.ndarray | None) -> bool:
+    """Whether a front-facing sharp rim leaves over half of either the inner (r < 0.5*edge) or
+    outer (r >= 0.5*edge) radial band uncovered (e.g. hollow-barrel LOD 5 rims where Forza's
+    blur_rim/blur_lip carries the face; across all 728 cached cars every real sharp rim covers
+    >= 22/32 inner rings and 32/32 outer rings, while the 12 hollow/partial LOD 5 wheels cover
+    0/32 inner or <= 7/32 outer rings)."""
+    if ring_cov is None:
+        return True
+    half = len(ring_cov) // 2
+    return int(ring_cov[:half].sum()) < half // 2 or int(ring_cov[half:].sum()) < half // 2
+
+
+def _lod_blur_profile(sections, lod: int, centre):
+    """Resolve `(r_grid, x_env, own_profile, edge, has_rim)` for one wheel LOD, falling back to
+    the LOD's own `blur_*` geometry (`has_rim = False`, `always = True`) when `wheel_has_rim` is
+    True only because of an edge-on/tapered barrel or partial hubcap/emblem and Forza's `blur_*`
+    fills the missing face."""
+    has_rim = wheel_has_rim(sections, lod, centre)
+    tris, nrms, edge = _collect_blur_lod_geometry(sections, lod, centre, has_rim=has_rim)
+    if tris is None or edge < 0.05:
+        return None
+    r_grid, x_env, own_profile, ring_cov = _blur_rim_profile(tris, nrms, centre, edge)
+    if has_rim:
+        b_tris, b_nrms, b_edge = _collect_blur_lod_geometry(sections, lod, centre, has_rim=False)
+        incomplete = _incomplete_rim_coverage(ring_cov) or (b_tris is not None and edge < 0.75 * b_edge)
+        if incomplete and b_tris is not None and b_edge >= 0.05:
+            b_rg, b_xe, b_prof, b_cov = _blur_rim_profile(b_tris, b_nrms, centre, b_edge)
+            rim_n = 0 if ring_cov is None else int(ring_cov.sum())
+            blur_n = 0 if b_cov is None else int(b_cov.sum())
+            if b_rg is not None and (blur_n > rim_n or b_edge > edge):
+                return b_rg, b_xe, b_prof, b_edge, False
+    if r_grid is None:
+        return None
+    return r_grid, x_env, own_profile, edge, has_rim
+
+
 def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section | None:
     """The speed-blur disc of the Forza wheel model (Forza wheel frame, like the model):
     for each Forza wheel LOD in `lods`, a dish round the axle through `centre`
@@ -685,22 +730,9 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
     _, cy, cz = centre  # the face's x is the model's own
     raw_dishes = []  # (lod, r_grid, x_env, own_normal_profile, edge, has_rim)
     for lod in sorted(set(lods)):
-        has_rim = wheel_has_rim(sections, lod, centre)
-        tris, nrms, edge = _collect_blur_lod_geometry(sections, lod, centre, has_rim=has_rim)
-        if tris is None or edge < 0.05:
-            continue
-        r_grid, x_env, own_profile = _blur_rim_profile(tris, nrms, centre, edge)
-        if r_grid is None and has_rim:
-            # Rim subsections at this LOD are purely edge-on barrel (e.g. MER_35_SLSAMG_11 LOD 5):
-            # fall back to the LOD's own blur_rim/blur_lip geometry and mark always=True.
-            has_rim = False
-            tris, nrms, edge = _collect_blur_lod_geometry(sections, lod, centre, has_rim=False)
-            if tris is None or edge < 0.05:
-                continue
-            r_grid, x_env, own_profile = _blur_rim_profile(tris, nrms, centre, edge)
-        if r_grid is None:
-            continue
-        raw_dishes.append((lod, r_grid, x_env, own_profile, edge, has_rim))
+        resolved = _lod_blur_profile(sections, lod, centre)
+        if resolved is not None:
+            raw_dishes.append((lod, *resolved))
     finest_rim = min((d[0] for d in raw_dishes if d[5]), default=None)
     profiles: dict[tuple[int, float], tuple | None] = {
         (lod, float(edge)): prof for lod, _, _, prof, edge, _ in raw_dishes
@@ -1043,7 +1075,10 @@ def _knot_skies(knots, rr, mean, lit, sky_range) -> np.ndarray:
     values = np.zeros(len(knots))
     root = np.sqrt(weight[on])
     a = basis[on] * root[:, None]
-    seen = np.abs(a).sum(0) > 0
+    # Require non-trivial hat-basis support (> 1e-5) so rounding noise (~1e-16..5e-10 when a knot
+    # sits at rr[-1] or after np.round(radius, 9)) never yields a rank-deficient lstsq column that
+    # collapses the outer lip sky to sky_range[0].
+    seen = basis[on].max(0) > 1e-5
     if seen.any():
         values[seen] = np.linalg.lstsq(a[:, seen], lit[on] / mean[on] * root, rcond=None)[0]
         values = np.interp(knots, knots[seen], values[seen])  # a ring nothing lights: its neighbours'

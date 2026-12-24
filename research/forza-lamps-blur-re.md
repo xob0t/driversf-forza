@@ -631,31 +631,48 @@ bead.
   not the rotational mean `x_mean(r)` (which plunges 15–35 mm inward into recessed barrel walls
   between spoke tips on spoked wheels and into the rear lace behind calipers on wire wheels).
 
-**Derived rule (`wheels._collect_blur_lod_geometry`, `_blur_rim_profile`, `_select_blur_knots`):**
+**Derived rule (`wheels._collect_blur_lod_geometry`, `_blur_rim_profile`, `_lod_blur_profile`,
+`_select_blur_knots`):**
 - Sample only front-facing sharp-rim triangles (`fn_x < 0`; excluding Forza's `blur_*` when
   `wheel_has_rim` is True) on `dsf_materials.WHEEL_BLUR_RINGS × WHEEL_BLUR_ANGLES` (`64 × 180`)
   plus endpoints `r = 0` and `r = edge` in a single `face_raster` pass, taking the per-ring swept
   outer envelope `x_env(r) = min_theta x_rim(r, theta)` alongside the rotational-mean normal
-  profile `(u_ax(r), u_rad(r))`.
-- Clamp `edge` to the **outboard** tyre sidewall's inner bead (`x < centre[0]`, `> 0.5 * r_max`),
-  eliminating radial gaps from smaller inboard beads while keeping inner-rim flanges tucked inside
-  the tyre.
-- Select ring knots by Douglas-Peucker on `x_env(r)` within `WHEEL_BLUR_FLAT = 0.001 m` (1 mm),
-  then refine any interval with `>= 2` covered normal rings whose weighted RMS normal chord error
-  against `_knot_normals` exceeds `WHEEL_BLUR_NORMAL_FLAT = 0.05`.
-- Lift by `WHEEL_BLUR_LIFT = WHEEL_BLUR_FLAT + 1/4096 m` (`1.244 mm`: one polyline tolerance plus
-  one DSF stride-20 `short4` position quantization LSB), guaranteeing the `rs_zwriteenable = 0`
-  blur disc clears the `rs_zwriteenable = 1` sharp rim during the 15 mph cross-fade and on the
-  53+9 no-`wheel.xds`/tiling-rim cars using vanilla `GLOBAL_Wheel_Blur`.
+  profile `(u_ax(r), u_rad(r))`. When a far LOD's sharp rim leaves over half of either the inner
+  (`r < 0.5 * edge`) or outer (`r >= 0.5 * edge`) radial band uncovered (12 hollow-barrel /
+  partial-rim LOD 5 wheels across the 728-car fleet, whereas every real sharp rim covers `>= 22/32`
+  inner and `32/32` outer rings) and Forza's `blur_*` fills the missing face, fall back to the
+  LOD's `blur_*` geometry with `has_rim = False` (`always = True`).
+- Pool all tyre vertices at `lod` and clamp `edge` to the **outboard** tyre sidewall's inner bead
+  using the tyre's own axial midpoint `tx_mid = 0.5 * (x_min + x_max)` (`x < tx_mid`,
+  `> 0.5 * r_max`), eliminating radial gaps from smaller inboard beads while staying independent of
+  `centre[0]`.
+- Select ring knots by looping Douglas-Peucker on `x_env(r)` (`WHEEL_BLUR_FLAT = 0.001 m`, 1 mm)
+  with normal-curvature refinement (`WHEEL_BLUR_NORMAL_FLAT = 0.05` weighted RMS chord error on
+  intervals with `>= 2` covered rings) until both tolerances hold simultaneously. Both
+  `_knot_skies` and `_knot_normals` require non-trivial hat-basis support (`basis.max(0) > 1e-5`)
+  so floating-point / `np.round(radius, 9)` noise near a knot at `rr[-1]` never produces a
+  rank-deficient `lstsq` column.
+- Lift by `WHEEL_BLUR_LIFT = WHEEL_BLUR_FLAT + 2/4096 m` (`1.488 mm`: one polyline tolerance plus
+  two DSF stride-20 `short4` position quantization LSBs covering `±0.5 LSB` rounding on both rim
+  and disc plus `1 LSB` strict separation), guaranteeing the `rs_zwriteenable = 0` blur disc stays
+  strictly in front of the `rs_zwriteenable = 1` sharp rim even after int16 quantization during
+  the 15 mph cross-fade and on the 53+9 no-`wheel.xds`/tiling-rim cars using vanilla
+  `GLOBAL_Wheel_Blur`.
 
-**721-car cached roster survey (`out/cache`, 0 errors):**
-- `|x_disc - x_rim_env|` per-car median: `8.18 -> 1.24 mm` (`p90 15.88 -> 1.24 mm`, max
-  `38.99 -> 1.33 mm`); per-car worst: `33.42 -> 1.67 mm` (`p90 65.42 -> 2.13 mm`, max
-  `314.29 -> 2.57 mm`).
-- `|x_disc - x_rim_mean|` per-car median: `12.90 -> 3.85 mm` (`p90 22.80 -> 8.75 mm`).
-- Outer lip axial delta `x_disc[-1] - x_rim_env[-1]`: `-4.93 mm` median (`-8.15 mm` p10,
-  `-64.10 mm` min) -> **`-1.24 mm`** on all 721/721 cars.
-- Radial gap (`tyre_in_out - disc_edge`): `253/721` cars `> 0.5 mm` (max `27.47 mm`) -> **`0/721`**
+**728-car cached roster audit (`out/cache` FH1 + FM4, 2,140 LODs across LODs 1/3/5, 0 errors):**
+- Invariants: `0` rank-deficient `_knot_skies` LODs, `0` rank-deficient `_knot_normals` LODs, `0`
+  LODs with `dp_err > WHEEL_BLUR_FLAT` (`max = 0.9985 mm`), `0` continuous or `1/4096 m`-quantized
+  behind/tied LODs; all 12 hollow-barrel / partial-rim LOD 5 wheels (`MER_35_SLSAMG_11`,
+  `SUZ_1_SX4_11`, `PEU_207RC_07`, `AST_V12Zagato_12`, `MAZ_RX7_85`, `PEU_205T16_84`,
+  `PEU_ShowCase205T16_84`, `JAG_XKRS_09`, `RAD_SR8LM_10`, `FER_Dino246_69`, `LOT_Cortina_66`,
+  `DOD_RampageChallenger_11`) cleanly fall back to `always = True` with full-face coverage.
+- `|x_disc - x_rim_env|` per-car median: `8.16 -> 1.49 mm` (`p90 15.74 -> 1.49 mm`, max
+  `38.99 -> 1.57 mm`); per-car worst: `33.25 -> 1.90 mm` (`p90 65.25 -> 2.35 mm`, max
+  `314.29 -> 2.47 mm`).
+- `|x_disc - x_rim_mean|` per-car median: `12.90 -> 4.09 mm` (`p90 22.70 -> 9.02 mm`).
+- Outer lip axial delta `x_disc[-1] - x_rim_env[-1]`: `-4.96 mm` median (`-8.16 mm` p10,
+  `-64.10 mm` min) -> **`-1.49 mm`** on all 728/728 cars.
+- Radial gap (`tyre_in_out - disc_edge`): `254/728` cars `> 0.5 mm` (max `27.47 mm`) -> **`0/728`**
   (`0.00 mm` min/p50/max).
 - LOD 1 geometry budget: median `20` rings / `936` tris (`p10..p90` `15..27` rings / `696..1,272`
   tris, max `39` rings / `1,848` tris).
