@@ -1355,6 +1355,97 @@ pixels. LOD 5 shows 412 pixels. See `probe.log`, `views.log`,
 `depth.log` and `geo.log`. These are offline views. In-game damage
 and flare behaviour remain untested.
 
+### FH1 headlamp colour and daytime level (#973)
+
+**Confirmed-static (`FH1` `media/tracks/colorado/Ribbon_00/TimeOfDayA.xml`,
+`TimeOfDay.xml`, `default.xex` `0x82c44740` / `0x8244d220`; `Driver.exe`
+`2F0359F4`, `0x008E6F00`, `0x008E6C80`, `0x00F3FB68`).** PR #790 switched
+FH1's five low-beam headlamp emitters (`oldhead`, `hidhead`, `xenonhead`,
+`lights_gls_oldhead`, `lights_gls_hidhead`) to `FORZA_LampBacking` /
+`FORZA_LampGlass` emitting raw linearised Forza `<HeadlightColor>` and placed
+them in `_RUNNING_ONLY_TECHS`. Two data-level mismatches caused purple-blue,
+orange, and pink daytime headlights across the FH1 roster:
+
+1. **Per-channel night Hable filmic (FH1) vs luminance-preserving ClearDay
+   Reinhard (DSF):** In FH1's `TimeOfDayA.xml`, `SwitchOnLights`
+   (`dynamicLights2.x`) is `0.0` throughout daytime (`08:02`–`18:50`,
+   `t = 482..1130`), so FH1 low-beam emitters only light at night/dusk.
+   FH1's post-processor (`TimeOfDay.xml`: `filmicTone`,
+   `toneAdaptiveExposure`) runs per-channel Hable filmic compression
+   (`A=0.90, B=0.038, C=0.634, D=0.22, E=0.003, F=0.107, W=1.0`) with a
+   +2.1 EV night exposure lift (`exp_extraDark=+1.3` vs `exp_extraLight=-0.8`).
+   Per-channel shoulder compression desaturates strongly skewed linear RGB
+   colours into warm/cool white at night:
+   - `RUF_Yellowbird_87` `oldhead` (`Normal.xml` `(1.4, 0.9, 0.6)` ->
+     `0x8244d220` linear `(2.163, 0.787, 0.319)`): night filmic `(255, 255, 253)`
+     warm white, vs DSF ClearDay luminance-preserving Reinhard (`2F0359F4`,
+     `e ≈ 1.7, W = 5.0`) preserving the 6.8:1 R:B ratio verbatim -> solid
+     bright orange.
+   - `NIS_SkylineGTRVSpecII_02` `hidhead` (`(0.8, 0.8, 1.2)` -> linear
+     `(0.604, 0.604, 1.517)`): night filmic `(255, 255, 255)` cool white, vs
+     DSF ClearDay Reinhard preserving the 2.5:1 B:R ratio -> bright
+     purple-blue.
+   - Other severe FH1 raw defaults/overrides: `hidhead` `Normal.xml` default
+     `(1.0, 0.8, 0.8)` -> `(1.0, 0.604, 0.604)` pink (`FOR_F350SuperDuty_08`),
+     `lights_gls_oldhead` default `(1.0, 0.75, 0.5)` -> `(1.0, 0.523, 0.214)`
+     orange (22/23 cars), `PAG_ZondaR_10` `(0.319, 0.319, 1.517)`,
+     `LEX_ISF_09` `(1.0, 1.0, 4.954)`, `LR_RangeRover_12` `(1.517, 1.517, 12.83)`.
+   - By contrast, `Driver.exe` `0x008E6F00` provides Reinhard-calibrated linear
+     headlamp colours (`LAMP_COLOUR[WHITE=8] = (1.0, 0.957607, 0.760489)` for
+     halogen, `LAMP_COLOUR[XENON=9] = (0.875801, 0.891845, 1.0)` for xenon/HID),
+     already used by FM4 `head_light` (`lamp_shaders.py`).
+2. **Broken `0x1D` daytime vs full-Headlights level:** Placing
+   `FH1_HEAD_EMITTER_TECHS` in `_RUNNING_ONLY_TECHS` set
+   `glow_run_rgb_lin == glow_rgb_lin` at `run_lvl = 0.1`, making all `97`
+   daytime-running (`0x1D`) FH1 cars emit 100% night colour in daytime free
+   roam with zero response when `Headlights` toggled on.
+
+**Derived rule (`lamp_shaders._resolve_fh1_head_glow`, `lights.TECHNIQUE_COLOUR`):**
+For the five `FH1_HEAD_EMITTER_TECHS`, preserve Forza's `tex.a` glow mask
+(`mask_mode = 0`, whose `mean tex.a` across all 175 FH1 cars is p10/50/90
+`0.189 / 0.365 / 0.593`, p95 median `0.996`, matching vanilla `DAY_HEAD_ALPHA`)
+and disabled-bulb check (`max(c_forza) <= 0` -> off, preserving the 3
+intentionally zeroed secondary bulbs: `AUD_RS4_06` `hidhead`,
+`DOD_ViperSRT10ACRX_12` `oldhead`, `VW_Beetle_04` `oldhead`), and emit DSF's
+`LAMP_COLOUR[TECHNIQUE_COLOUR.get(t, WHITE)]` (`XENON` for `hidhead` /
+`xenonhead` / `lights_gls_hidhead`, `WHITE` for `oldhead` / `lights_gls_oldhead`)
+at `Driver.exe`'s exact levels:
+- Daytime running (`0x1D`, `run_frac > 0`):
+  `VEH_COLOUR_BOOST * RUNNING_LEVEL[0x1D] * LAMP_COLOUR` = `5.0 * LAMP_COLOUR`
+  (`0x008E6C80`).
+- Full Headlights (`0x01` or `0x1D` lit):
+  `VEH_COLOUR_BOOST * TYPE_SCALE[0x01] * LAMP_COLOUR` = `10.0 * LAMP_COLOUR`
+  (`0x00F3FB68`).
+- `0x01` daytime: `(0, 0, 0)` (off until Headlights are switched on).
+
+**721-car roster survey (v1.0.0 manifest: 175 FH1, 546 FM4):**
+- FM4 (546 cars): 0 cars changed.
+- FH1 (175 cars, 248 active technique-car pairs; 97 `0x1D`, 78 `0x01`; 3 zeroed
+  bulbs preserved off):
+  - Linear saturation `(max - min) / max > 0.4`: `164` pairs on `128` cars
+    (`79` daytime `0x1D`) -> `0`.
+  - Severe linear saturation `> 0.6` (orange/purple-blue/pink): `103` pairs on
+    `88` cars (`57` daytime `0x1D`) -> `0`.
+  - `0x1D` cars with `day == full` (no Headlights-on step): `97` -> `0`.
+
+**Verification (confirmed-runtime):**
+- **Offline `render_compare diff`** (`out/rc/issue-973`, 7 cars: 5 FH1
+  `NIS_SkylineGTRVSpecII_02`, `RUF_Yellowbird_87`, `PAG_ZondaR_10`,
+  `BMW_M3E30_91`, `LR_RangeRover_12`, plus 2 FM4 controls
+  `NIS_SkylineMinesR34_02`, `POR_911Turbo_82`): 2 FM4 controls unchanged,
+  `LR_RangeRover_12` (`0x01`) drawn alike in `day_lit`, and all 4 `0x1D` FH1
+  cars changed strictly on `front_lamps` in `day_lit` (`PAG_ZondaR_10` 100%,
+  `RUF_Yellowbird_87` 57%/48%, `BMW_M3E30_91` 35%/31%,
+  `NIS_SkylineGTRVSpecII_02` 26%/18%).
+- **Paired headless VM series (`nose,nose+lit,nose+night`, IDs `1..6`):**
+  `vm1-20261224-202120` (`before`) vs `vm1-20261224-202521` (`after`), both
+  `stage=finished crashed=False`. In game, `NIS_SkylineGTRVSpecII_02` and
+  `PAG_ZondaR_10` turn from purple-blue to cool xenon white, `RUF_Yellowbird_87`
+  and `BMW_M3E30_91` turn from solid orange to warm halogen white with a clear
+  brightness step on `nose+lit`, `LR_RangeRover_12` (`0x01`) keeps white DRL
+  rings in daytime and turns from electric blue to cool xenon white on
+  `nose+lit`, and FM4 control `NIS_SkylineMinesR34_02` is unchanged.
+
 ### Open
 
 1. **Throttle check:** ZR1 `lindtailside` braking-vs-running not yet driven

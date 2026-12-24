@@ -201,6 +201,7 @@ FUNCTION_COLOUR = {
 TECHNIQUE_COLOUR = {
     "hidhead": XENON,
     "xenonhead": XENON,
+    "lights_gls_hidhead": XENON,
     "drlred": RED,
     "drlorange": AMBER,
     "slorange": AMBER,
