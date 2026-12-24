@@ -1379,6 +1379,10 @@ def _check_wheel_maco(
                 tex_uids[pname] = bytes(pbuf[poff + 32 : poff + 40])
         bad = (
             rs.get("rs_alphablendenable") != 1
+            or rs.get("rs_srcblend") != ls.RS_BLEND_SRCALPHA
+            or rs.get("rs_destblend") != ls.RS_BLEND_INVSRCALPHA
+            or rs.get("rs_blendfunction") != ls.RS_BLENDOP_ADD
+            or rs.get("rs_cullmode") != ls.RS_CULL_CW
             or rs.get("SortMode") != 1
             or (want_zwrite == 0 and rs.get("rs_zwriteenable") != 0)
             or (want_zwrite == 1 and rs.get("rs_zwriteenable", 1) != 1)
@@ -1425,6 +1429,16 @@ def _valid_transparent_role_order(roles: list[str]) -> bool:
     return True
 
 
+def _shared_transparent_role(mat_uid: bytes) -> str:
+    from dsfforza.convert.dsf_common import SPOKE_DISC, SPOKE_DISC_LOD1, WHEEL_BLUR_UIDS
+
+    if mat_uid in WHEEL_BLUR_UIDS:
+        return "wheel_rim"
+    if mat_uid in (SPOKE_DISC, SPOKE_DISC_LOD1):
+        return "wheel_blur"
+    return "glass"
+
+
 def _check_optics_lod(
     kind: int,
     p: int,
@@ -1456,7 +1470,7 @@ def _check_optics_lod(
             bad.append(f"kind {kind} part {p} mask {mask} sub {i}: optics {optics_role} has extra={flags[i]} (want 7)")
         if flags[i] != 7:
             continue
-        role = optics_role or "glass"
+        role = optics_role or _shared_transparent_role(mat_uid)
         roles.append(role)
         if role == "mul":
             mul_slices.append(sl)

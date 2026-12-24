@@ -527,7 +527,7 @@ def convert(
             uid_seed=seed,
             wheels=wheels,
             shared_rim=car.wheel if rear_wheel and getattr(scene, "rear_wheel_lods", None) else None,
-            blur_materials=opts.blur_materials,
+            blur_materials=opts.blur_materials if opts.wheel_blur else None,
             # the fit each axle's rotor is drawn with (wheel_sections), for the blur ramp (#596)
             rotor_fits={"front": (*fits["front"], *dims.tyre_centre), "rear": (*rear_fit, *rear_centre)},
             brake_rotors=opts.brake_rotors,

@@ -4966,11 +4966,6 @@ def _prepare_ext_binding(
         blur=blur_ext,
     )
     _with_wheel_rims(stream, ext_drsp, ext, wheel_rims_ext, lod1=True)
-    if t.wheel_blur_enabled:
-        from dsfforza.convert.dsf_common import SPOKE_DISC_LOD1, WHEEL_BLUR_SHARED_LOD1
-
-        ext.optics_order.setdefault(WHEEL_BLUR_SHARED_LOD1, 0)
-        ext.optics_order.setdefault(SPOKE_DISC_LOD1, 2)
     ext_lights_tpl = _find_lights_template(stream, ext_drsp, fallback)
     if use_native_optics:
         _install_optics_macos(stream, ext_drsp, ext, t, seed, ext_glass_tpl, lod1=True)

@@ -4,13 +4,17 @@ reflection/specular conservation, fading sharp rims (s9.byte3 = 0), and upvh lin
 
 from __future__ import annotations
 
+import io
 import struct
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import forza2dsf
+from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import lamp_shaders as ls
 from dsfforza.convert import wheel_shaders as ws
 from dsfforza.convert.dsf_common import SPOKE_DISC, WHEEL_BLUR_SHARED, WHEEL_BLUR_SHARED_LOD1
@@ -362,6 +366,121 @@ class TestFadingSharpRimS9(unittest.TestCase):
         rim_mod = {x & 0x7F for x in wheel_rim_xors}
         self.assertEqual(len(rim_mod), 2)
         self.assertTrue(rim_mod.isdisjoint(other_mod))
+
+    def test_upvh_check_optics_lod_accepts_mixed_shared_and_custom_wheel_materials(self) -> None:
+        """Tiling-rim cars (e.g. POR_Cayenne_12) mix GLOBAL_Wheel_Blur(_LOD1) with FORZA_WheelRim
+        and FORZA_WheelBlur; _check_optics_lod must recognize shared wheel UIDs rather than
+        treating them as 'glass'."""
+        from dsfforza.convert.dsf_common import SPOKE_DISC_LOD1
+
+        rim_uid = b"R" * 8
+        blur_uid = b"B" * 8
+        uid_role = {rim_uid: "wheel_rim", blur_uid: "wheel_blur"}
+        sub_ids = [bytes([i]) * 8 for i in range(1, 5)]
+        dummy_sl = (b"V" * 8, b"I" * 8, 0, 3, 0)
+        # Sharp custom rim + shared sharp rim before custom blur disc passes order check.
+        sub_by_uid = {
+            sub_ids[0]: (rim_uid, dummy_sl),
+            sub_ids[1]: (WHEEL_BLUR_SHARED_LOD1, dummy_sl),
+            sub_ids[2]: (blur_uid, dummy_sl),
+        }
+        modl = b"".join(sub_ids[:3])
+        self.assertEqual(upvh._check_optics_lod(2, 4, 2, 3, 0, [7, 7, 7], modl, uid_role, sub_by_uid), [])
+        # Sharp custom rim before shared SpokeDisc passes order check.
+        sub_shared_disc = {
+            sub_ids[0]: (rim_uid, dummy_sl),
+            sub_ids[1]: (SPOKE_DISC_LOD1, dummy_sl),
+        }
+        self.assertEqual(
+            upvh._check_optics_lod(2, 4, 2, 2, 0, [7, 7], b"".join(sub_ids[:2]), uid_role, sub_shared_disc), []
+        )
+        # Blur disc before shared sharp rim fails order check.
+        bad = upvh._check_optics_lod(2, 4, 2, 2, 0, [7, 7], sub_ids[2] + sub_ids[1], uid_role, sub_by_uid)
+        self.assertTrue(any("out of order" in msg for msg in bad), bad)
+
+    def test_upvh_check_wheel_maco_rejects_bad_blend_states(self) -> None:
+        """_check_wheel_maco must verify rs_srcblend, rs_destblend, rs_blendfunction, and rs_cullmode."""
+        tmpl = _template_maco(WHEEL_BLUR_SHARED, bytes.fromhex("b0c89fd464000000"))
+        drsp = _e("DRSP", children=[_e("TEXC"), _e("SBMC")])
+        spec = dm.WheelRimSpec(0.05, 32.0, 0.4, 5.0, 0.1, 0.0)
+        dm.add_wheel_rims(None, drsp, tmpl, b"T" * 8, [spec], b"RRRR", lod1=False)
+        maco = drsp.children[1]
+        gpch_uids = set(ws.UIDS.values())
+        # Corrupt rs_srcblend on the colour MARC
+        for marc in maco.children:
+            if marc.tag == "MARC":
+                for p in marc.children:
+                    if p.tag == "MARP" and p.payload[:11] == b"rs_srcblend":
+                        p.payload = p.payload[:36] + struct.pack("<I", ls.RS_BLEND_ONE) + p.payload[40:]
+        _, bad = upvh._check_wheel_maco(None, 0, "FORZA_WheelRim_0", "wheel_rim", maco, gpch_uids, gpch_uids)
+        self.assertTrue(bad, "expected corrupted rs_srcblend to fail _check_wheel_maco")
+
+    def test_no_wheel_blur_emits_no_wheel_shaders_and_keeps_opaque_rims(self) -> None:
+        """With wheel_blur=False (--no-wheel-blur), no FORZA_Wheel* MACOs or wheel blur atlas
+        slots are emitted, rims stay on opaque GlossMaterial/Chassis/Tyre, and dsfcar does not
+        require archive.wheel_shaders_v1."""
+        from dsfforza.build import dsfcar
+
+        picture = bytearray(bytes((120, 120, 120, 255)) * (64 * 64))
+        wheel_tex = bytearray(bytes((200, 200, 200, 0)) * (32 * 32))
+        atlases = {
+            fm.WHEEL: (32, 32, wheel_tex),
+            fm.WHEEL_BLUR: (64, 64, picture),
+            fm.NODAMAGE: (16, 16, bytearray(16 * 16 * 4)),
+            fm.LIGHTS: (16, 16, bytearray(16 * 16 * 4)),
+        }
+
+        class FakeAtlases:
+            def __init__(self, _car_dir, *, lod0: bool = False):
+                _ = lod0
+
+            def get(self, family):
+                return atlases[family]
+
+        verts = [
+            carbin.Vertex((-0.10, 0.0, 0.0), (0.5, 0.5), (0.5, 0.5), (-1.0, 0.0, 0.0)),
+            carbin.Vertex((-0.10, 0.2, 0.0), (0.7, 0.5), (0.5, 0.5), (-1.0, 0.0, 0.0)),
+            carbin.Vertex((-0.10, 0.0, 0.2), (0.5, 0.7), (0.5, 0.5), (-1.0, 0.0, 0.0)),
+        ]
+        wheel = carbin.Section(
+            "wheel",
+            (0.0, 0.0, 0.0),
+            (-0.1, -0.3, -0.3),
+            (0.1, 0.3, 0.3),
+            verts,
+            [],
+            [carbin.SubSection("rim", 1, 4, IDENTITY_UV, [0, 1, 2])],
+            3,
+        )
+        with (
+            mock.patch.object(fm, "AtlasCache", FakeAtlases),
+            mock.patch.object(dm.Texturing, "_has", lambda _self, f: f in atlases),
+        ):
+            t = dm.Texturing(Path())
+            t.plan([], {1}, wheels=([wheel], {1}), wheel_blur=False)
+        self.assertFalse(t.wheel_blur_enabled)
+        self.assertEqual(t.wheel_rim_specs, [])
+        self.assertNotIn(fm.WHEEL_BLUR, t.families)
+        self.assertFalse(t.material(wheel, wheel.subsections[0]).startswith(dm.WHEEL_RIM_PREFIX))
+        # Verify off-atlas rim also stays on GLOBAL_Tyre (not GLOBAL_Wheel_Blur) when wheel_blur=False
+        off_rim = carbin.SubSection("rim", 1, 4, IDENTITY_UV, [0, 1, 2])
+        binding = dm.Binding(t, dm.Installed({}, b"T" * 8, {}))
+        self.assertEqual(forza2dsf.wheel_material(binding, wheel, off_rim, forza2dsf.SHARED), forza2dsf.TYRE)
+        # Verify shader_requirements includes archive.wheel_shaders_v1 iff a FORZA_Wheel* GPCH is present
+        from dsfforza.formats import chnk as chnk_mod
+
+        def _car_sp(gp_uid: bytes) -> bytes:
+            marh = bytearray(40)
+            struct.pack_into("<I", marh, 0, next(iter(ls.COLOUR_PASSES)))
+            marh[16:24] = gp_uid
+            maco = _e("MACO", children=[_e("MARC", children=[_e("MARH", payload=bytes(marh))])])
+            vehc = _e("VEHC", children=[_e("MDXN", children=[_e("DRSP", children=[maco])])])
+            out = io.BytesIO()
+            chnk_mod.write_chunk(out, None, [vehc])
+            return out.getvalue()
+
+        self.assertNotIn(ws.CAPABILITY, dsfcar.shader_requirements(_car_sp(b"\x11" * 8)))
+        self.assertIn(ws.CAPABILITY, dsfcar.shader_requirements(_car_sp(ws.UIDS[ws.RIM_FULL])))
 
 
 if __name__ == "__main__":
