@@ -240,23 +240,36 @@ class Disc(unittest.TestCase):
             self.assertTrue(outer_rads and max(outer_rads) < -0.35)
 
     def test_rotational_mean_normals_dsf_encoding(self):
-        """Round-trip through add_geometry (DSF wheel frame +x face): concave outer lip's bottom
-        vertex (y < 0) tilts upward (ny > 0) so overhead sky/sun reflect off the lower lip."""
+        """Round-trip through add_geometry (DSF wheel frame +x face, stride-20 spherical s5
+        normals): concave outer lip tilts upward at the bottom (ny > 0.35) and downward at the
+        top (ny < -0.35), while the domed inner hub tilts upward at the top (ny > 0.35)."""
         sec = self._curved_wheel()
         disc = forza2dsf.wheel_blur_section([sec], {1})
         builder = forza2dsf.Builder(b"\x01\x02\x03\x04")
         built_subs = forza2dsf.add_geometry(builder, [sec, disc], 1, forza2dsf.Placement(0.0, 0.0), wheel=True)
         (dsub,) = [s for s in built_subs if s.material == forza2dsf.SPOKE_DISC]
         buf = builder.buffers[20]
-        outer_bottom_ny = []
+        outer_bottom_ny, outer_top_ny, inner_top_ny = [], [], []
         for idx in sorted(set(builder.indices[dsub.first_index : dsub.first_index + dsub.index_count])):
             raw = buf[(dsub.base_vertex + idx) * 20 : (dsub.base_vertex + idx + 1) * 20]
             _px, py, pz, _ = struct.unpack_from("<4h", raw)
-            nx, ny, _nz = (b / 127.5 - 1.0 for b in raw[16:19])
+            # DSF stride-20 s5 spherical normal (vertices.spherical): (b_pol, b_azi, 128, 128)
+            polar = (raw[16] - 128) / 127.0 * math.pi
+            azimuth = (raw[17] - 128) / 128.0 * math.pi
+            nx = math.sin(polar) * math.sin(azimuth)
+            ny = math.cos(polar)
             self.assertGreater(nx, 0.0)
-            if math.hypot(py, pz) > 0.18 * 4096 and py < -0.15 * 4096:
+            r = math.hypot(py, pz) / 4096.0
+            y = py / 4096.0
+            if r > 0.18 and y < -0.9 * r:
                 outer_bottom_ny.append(ny)
+            elif r > 0.18 and y > 0.9 * r:
+                outer_top_ny.append(ny)
+            elif 0.06 <= r <= 0.11 and y > 0.9 * r:
+                inner_top_ny.append(ny)
         self.assertTrue(outer_bottom_ny and min(outer_bottom_ny) > 0.35)
+        self.assertTrue(outer_top_ny and max(outer_top_ny) < -0.35)
+        self.assertTrue(inner_top_ny and min(inner_top_ny) > 0.35)
 
 
 class Geometry(unittest.TestCase):

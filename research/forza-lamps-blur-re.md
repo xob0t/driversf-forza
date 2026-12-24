@@ -519,25 +519,26 @@ In ClearDay (`s_LightSpecularDirection = (-0.384, -0.768, 0.512)`, side/chase ca
 
 **Derived rule (`wheels._blur_rim_normal_profile`, `_knot_normals`, `_prune_blur_rings`):**
 By rotational symmetry around the spin axis `x`, the rotational mean of the spinning rim's front-most
-3D vertex normals `(n_x, n_y, n_z)` (sampled with `face_raster` over 32 rings × 72 angles after
-D3D9 backface culling `cross(v1 - v0, v2 - v0).x < 0`) cancels the tangential component to `0` and
-preserves the axial and radial components `(n_ax(r), n_rad(r))`. Each fine ring's vector mean is
-normalised to unit `(u_ax, u_rad)` and projected onto the disc's `WHEEL_BLUR_RINGS` knots by area ×
-coverage weighted least squares (matching `_knot_skies`), with the spin axis (`r = 0`) pinned to
-`(-1, 0)` by axial symmetry and knots clipped to the rim's own `(u_ax, u_rad)` range. Ring pruning
-keeps rings whose depth bends `>= WHEEL_BLUR_FLAT` (1 mm) or whose normal bends
-`>= WHEEL_BLUR_NORMAL_FLAT` (0.05 chord, ~3°). LODs without a sharp rim (`always`, e.g. LOD 5)
-inherit the finest sharp-rim LOD's normal profile. Because the field is axially symmetric, it stays
-stationary as the wheel spins.
+3D vertex normals `(n_x, n_y, n_z)` (sampled with `face_raster` over `dsf_materials.WHEEL_BLUR_RINGS`
+× `WHEEL_BLUR_ANGLES` = 64 rings × 180 angles after D3D9 backface culling
+`cross(v1 - v0, v2 - v0).x < 0`) cancels the tangential component to `0` and preserves the axial and
+radial components `(n_ax(r), n_rad(r))`. Each fine ring's vector mean is normalised to unit
+`(u_ax, u_rad)` and projected onto the disc's `WHEEL_BLUR_RINGS` knots by area × coverage weighted
+least squares (matching `_knot_skies`), with the spin axis (`r = 0`) pinned to `(-1, 0)` by axial
+symmetry and knots clipped to the rim's own `(u_ax, u_rad)` range. Ring pruning keeps rings whose
+depth bends `>= WHEEL_BLUR_FLAT` (1 mm) or whose normal bends `>= WHEEL_BLUR_NORMAL_FLAT` (0.05
+chord, ~2 DSF `s5` spherical-normal quantization steps `pi / 127 ≈ 0.0247 rad`). LODs without a
+sharp rim (`always`, e.g. LOD 5) inherit the finest sharp-rim LOD's normal profile. Because the
+field is axially symmetric, it stays stationary as the wheel spins.
 
-**675-car roster survey (`out/cache`):** `675/675` (100%) gain 3D blur-disc normals (`674/675` with
-`max |n_rad| > 0.15`; `max |n_rad|` p10 `0.387`, median `0.601`, p90 `0.804`, max `0.959`; vertex
-DSF `nx` median `0.977` vs vanilla `0.970`; LOD 1 blur disc triangles median `264`, max `264`).
-ClearDay GPCH 120 simulation: side-cam sky reflection fraction `0.000 -> 0.333` median (`0.417` p90),
-chase-cam sky reflection `0.000 -> 0.118` median (`0.201` p90), peak `(R.L)^30` `0.000 -> 0.518`
-median (`0.975` p90). Confirmed in-game via paired headless VM runs `vm2-20261224-203658` (before)
-and `vm2-20261224-204030` (after) at 50–70 mph (`NIS_SkylineGTRVSpecII_02`, `JAG_XK120_54`,
-`VW_Beetle_66`, `FER_250GT_60`, vanilla `227` control).
+**675-car roster survey (`out/cache`, 64 × 180):** `675/675` (100%) gain 3D blur-disc normals
+(`675/675` with `max |n_rad| > 0.15`; `max |n_rad|` p10 `0.382`, median `0.590`, p90 `0.781`, max
+`0.968`; vertex DSF `nx` median `0.977` vs vanilla `0.970`; LOD 1 blur disc triangles median `264`,
+max `264`). ClearDay GPCH 120 simulation: side-cam sky reflection fraction `0.000 -> 0.326` median
+(`0.417` p90), chase-cam sky reflection `0.000 -> 0.118` median (`0.201` p90), peak `(R.L)^30`
+`0.000 -> 0.498` median (`0.975` p90). Confirmed in-game via paired headless VM runs
+`vm2-20261224-203658` (before) and `vm2-20261224-204030` (after) at 50–70 mph
+(`NIS_SkylineGTRVSpecII_02`, `JAG_XK120_54`, `VW_Beetle_66`, `FER_250GT_60`, vanilla `227` control).
 
 ### 2.8 Brake transparency behind the spinning rim: 198-GPCH SSIC audit (confirmed-static, #974)
 

@@ -370,11 +370,11 @@ WHEEL_BLUR_FADE_IN = bytes((0, 0, 0, 2))  # s9: fades in with the wheel's speed
 WHEEL_BLUR_ALWAYS = bytes((0, 0, 0, 1))  # s9: always drawn (a LOD whose rim is the disc)
 WHEEL_BLUR_RINGS = 6  # rings of the dish, centre to rim edge (fewer where the face is flat)
 WHEEL_BLUR_FLAT = 0.001  # m: a ring this close to the line through its neighbours is left out
-WHEEL_BLUR_NORMAL_FLAT = 0.05  # chord length (~3 deg): ring normal bend under this is left out
+# ~2 DSF s5 spherical-normal quantization steps (pi / 127 ~= 0.0247 rad in vertices.spherical);
+# ring normal bend under this is left out, paralleling WHEEL_BLUR_FLAT.
+WHEEL_BLUR_NORMAL_FLAT = 0.05
 WHEEL_BLUR_SEGMENTS = 24
 WHEEL_BLUR_LIFT = 0.003  # m in front of the rim face
-_BLUR_NORMAL_RINGS = 32  # fine radial rings sampled for the spinning rim's rotational-mean normal
-_BLUR_NORMAL_ANGLES = 72  # angular samples per ring (5 deg, matching dsf_materials.WHEEL_BLUR_ANGLES)
 # Barycentric samples of each triangle for the rim face's envelope: corners, edge midpoints,
 # centroid.
 _FACE_SAMPLES = (
@@ -394,6 +394,9 @@ def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
     By rotational symmetry of a spinning wheel, the tangential component averages to 0 while the
     axial and radial components survive, producing a stationary 3D normal field that matches the
     rim's hub dome, spoke curvature and concave outer lip (research/forza-lamps-blur-re.md 2.7)."""
+    from dsfforza.convert.dsf_materials import WHEEL_BLUR_ANGLES as _ANGLES
+    from dsfforza.convert.dsf_materials import WHEEL_BLUR_RINGS as _RINGS
+
     if edge <= 0.0:
         return None
     cy, cz = centre[1], centre[2]
@@ -429,8 +432,8 @@ def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
     front = fn_x < 0.0
     if front.any():
         tris, nrms = tris[front], nrms[front]
-    rr = (np.arange(_BLUR_NORMAL_RINGS) + 0.5) / _BLUR_NORMAL_RINGS * edge
-    idx, bw = face_raster(tris, (cy, cz), rr, _BLUR_NORMAL_ANGLES)
+    rr = (np.arange(_RINGS) + 0.5) / _RINGS * edge
+    idx, bw = face_raster(tris, (cy, cz), rr, _ANGLES)
     cov = idx >= 0
     if not cov.any():
         return None
@@ -440,7 +443,7 @@ def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
     if not ok.any():
         return None
     hit_n = np.where(ok[..., None], hit_n / np.where(ok[..., None], nlen, 1.0), 0.0)
-    theta = (np.arange(_BLUR_NORMAL_ANGLES) + 0.5) / _BLUR_NORMAL_ANGLES * 2 * np.pi
+    theta = (np.arange(_ANGLES) + 0.5) / _ANGLES * 2 * np.pi
     cos, sin = np.cos(theta), np.sin(theta)
     cnt = ok.sum(1)
     m_ax = np.where(cnt > 0, (hit_n[..., 0] * ok).sum(1) / np.maximum(cnt, 1), -1.0)
@@ -452,7 +455,7 @@ def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
     length = np.hypot(m_ax, m_rad)
     u_ax = np.where(length > 1e-6, m_ax / np.maximum(length, 1e-6), -1.0)
     u_rad = np.where(length > 1e-6, m_rad / np.maximum(length, 1e-6), 0.0)
-    weight = rr * (cnt / _BLUR_NORMAL_ANGLES)
+    weight = rr * (cnt / _ANGLES)
     return rr, u_ax, u_rad, weight
 
 
@@ -481,7 +484,7 @@ def _knot_normals(knots: np.ndarray, profile) -> tuple[np.ndarray, np.ndarray]:
         rad_k = np.interp(knots, knots[seen_idx], np.concatenate([[0.0], rad_fit]))
     ax_lo, ax_hi = float(u_ax[on].min()), float(u_ax[on].max())
     rad_lo, rad_hi = float(u_rad[on].min()), float(u_rad[on].max())
-    ax_k[1:] = np.clip(ax_k[1:], ax_lo, min(ax_hi, -1e-3))
+    ax_k[1:] = np.clip(ax_k[1:], min(ax_lo, -1e-3), min(ax_hi, -1e-3))
     rad_k[1:] = np.clip(rad_k[1:], rad_lo, rad_hi)
     ax_k[0], rad_k[0] = -1.0, 0.0
     norm = np.hypot(ax_k, rad_k)
