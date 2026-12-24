@@ -370,8 +370,11 @@ WHEEL_BLUR_FADE_IN = bytes((0, 0, 0, 2))  # s9: fades in with the wheel's speed
 WHEEL_BLUR_ALWAYS = bytes((0, 0, 0, 1))  # s9: always drawn (a LOD whose rim is the disc)
 WHEEL_BLUR_RINGS = 6  # rings of the dish, centre to rim edge (fewer where the face is flat)
 WHEEL_BLUR_FLAT = 0.001  # m: a ring this close to the line through its neighbours is left out
+WHEEL_BLUR_NORMAL_FLAT = 0.05  # chord length (~3 deg): ring normal bend under this is left out
 WHEEL_BLUR_SEGMENTS = 24
 WHEEL_BLUR_LIFT = 0.003  # m in front of the rim face
+_BLUR_NORMAL_RINGS = 32  # fine radial rings sampled for the spinning rim's rotational-mean normal
+_BLUR_NORMAL_ANGLES = 72  # angular samples per ring (5 deg, matching dsf_materials.WHEEL_BLUR_ANGLES)
 # Barycentric samples of each triangle for the rim face's envelope: corners, edge midpoints,
 # centroid.
 _FACE_SAMPLES = (
@@ -383,6 +386,130 @@ _FACE_SAMPLES = (
     (0.5, 0.0, 0.5),
     (1 / 3, 1 / 3, 1 / 3),
 )
+
+
+def _blur_rim_normal_profile(sections, lod: int, centre, edge: float):
+    """Rotational-mean outward normal (u_ax(r), u_rad(r)) of the front-most rim surface at `lod`
+    (Forza wheel frame: axle along x, rim face toward -x, outward radial vector e_r in (y, z)).
+    By rotational symmetry of a spinning wheel, the tangential component averages to 0 while the
+    axial and radial components survive, producing a stationary 3D normal field that matches the
+    rim's hub dome, spoke curvature and concave outer lip (research/forza-lamps-blur-re.md 2.7)."""
+    if edge <= 0.0:
+        return None
+    cy, cz = centre[1], centre[2]
+    has_rim = wheel_has_rim(sections, lod, centre)
+    tri_chunks, nrm_chunks = [], []
+    for s in sections:
+        for sub in s.subsections:
+            n = sub.material.lower()
+            if (
+                sub.lod != lod
+                or "shadow" in n
+                or n.startswith("ghost")
+                or is_blur_disc(sub)
+                or wheel_role(sub.material) == "tyre"
+            ):
+                continue
+            if has_rim and "blur" in n:
+                continue
+            t_arr = carbin.sub_tri_array(sub)
+            if not len(t_arr):
+                continue
+            arrs = carbin.pool_arrays(s.vertices_for(sub))
+            tri_chunks.append(arrs[0][t_arr])
+            nrm_chunks.append(arrs[1][t_arr])
+    if not tri_chunks:
+        return None
+    tris = np.concatenate(tri_chunks, axis=0)
+    nrms = np.concatenate(nrm_chunks, axis=0)
+    # D3D9 backface culling when viewing the rim face from outside (-x): keep front-facing winding.
+    fn_x = (tris[:, 1, 1] - tris[:, 0, 1]) * (tris[:, 2, 2] - tris[:, 0, 2]) - (tris[:, 1, 2] - tris[:, 0, 2]) * (
+        tris[:, 2, 1] - tris[:, 0, 1]
+    )
+    front = fn_x < 0.0
+    if front.any():
+        tris, nrms = tris[front], nrms[front]
+    rr = (np.arange(_BLUR_NORMAL_RINGS) + 0.5) / _BLUR_NORMAL_RINGS * edge
+    idx, bw = face_raster(tris, (cy, cz), rr, _BLUR_NORMAL_ANGLES)
+    cov = idx >= 0
+    if not cov.any():
+        return None
+    hit_n = (bw[..., None] * nrms[np.where(cov, idx, 0)]).sum(-2)
+    nlen = np.linalg.norm(hit_n, axis=-1, keepdims=True)
+    ok = cov & np.isfinite(hit_n).all(-1) & (nlen[..., 0] > 1e-6) & (hit_n[..., 0] < 0.0)
+    if not ok.any():
+        return None
+    hit_n = np.where(ok[..., None], hit_n / np.where(ok[..., None], nlen, 1.0), 0.0)
+    theta = (np.arange(_BLUR_NORMAL_ANGLES) + 0.5) / _BLUR_NORMAL_ANGLES * 2 * np.pi
+    cos, sin = np.cos(theta), np.sin(theta)
+    cnt = ok.sum(1)
+    m_ax = np.where(cnt > 0, (hit_n[..., 0] * ok).sum(1) / np.maximum(cnt, 1), -1.0)
+    m_rad = np.where(
+        cnt > 0,
+        ((hit_n[..., 1] * cos[None, :] + hit_n[..., 2] * sin[None, :]) * ok).sum(1) / np.maximum(cnt, 1),
+        0.0,
+    )
+    length = np.hypot(m_ax, m_rad)
+    u_ax = np.where(length > 1e-6, m_ax / np.maximum(length, 1e-6), -1.0)
+    u_rad = np.where(length > 1e-6, m_rad / np.maximum(length, 1e-6), 0.0)
+    weight = rr * (cnt / _BLUR_NORMAL_ANGLES)
+    return rr, u_ax, u_rad, weight
+
+
+def _knot_normals(knots: np.ndarray, profile) -> tuple[np.ndarray, np.ndarray]:
+    """Fit unit (n_ax, n_rad) at the disc's ring radii `knots` to `_blur_rim_normal_profile`,
+    linear between rings and area-weighted like `_knot_skies`, with the hub axis (`knots[0] = 0`)
+    pinned to `(-1, 0)` by rotational symmetry and bounded by the rim's own normal range."""
+    ax_k = np.full(len(knots), -1.0, dtype=np.float64)
+    rad_k = np.zeros(len(knots), dtype=np.float64)
+    if profile is None or len(knots) < 2 or knots[-1] <= 0.0:
+        return ax_k, rad_k
+    rr, u_ax, u_rad, weight = profile
+    on = weight > 0.0
+    if not on.any():
+        return ax_k, rad_k
+    basis = np.stack([np.interp(rr, knots, np.eye(len(knots))[j]) for j in range(len(knots))], 1)
+    root = np.sqrt(weight[on])
+    b0 = basis[on, 0]
+    a = basis[on, 1:] * root[:, None]
+    seen = np.abs(a).sum(0) > 0.0
+    if seen.any():
+        ax_fit = np.linalg.lstsq(a[:, seen], (u_ax[on] + b0) * root, rcond=None)[0]
+        rad_fit = np.linalg.lstsq(a[:, seen], u_rad[on] * root, rcond=None)[0]
+        seen_idx = np.concatenate([[0], np.flatnonzero(seen) + 1])
+        ax_k = np.interp(knots, knots[seen_idx], np.concatenate([[-1.0], ax_fit]))
+        rad_k = np.interp(knots, knots[seen_idx], np.concatenate([[0.0], rad_fit]))
+    ax_lo, ax_hi = float(u_ax[on].min()), float(u_ax[on].max())
+    rad_lo, rad_hi = float(u_rad[on].min()), float(u_rad[on].max())
+    ax_k[1:] = np.clip(ax_k[1:], ax_lo, min(ax_hi, -1e-3))
+    rad_k[1:] = np.clip(rad_k[1:], rad_lo, rad_hi)
+    ax_k[0], rad_k[0] = -1.0, 0.0
+    norm = np.hypot(ax_k, rad_k)
+    return ax_k / norm, rad_k / norm
+
+
+def _prune_blur_rings(rings: np.ndarray, face: list[float], ax: np.ndarray, rad: np.ndarray) -> list[int]:
+    """Drop interior rings whose depth and normal profiles stay within WHEEL_BLUR_FLAT and
+    WHEEL_BLUR_NORMAL_FLAT of linear interpolation between their neighbours."""
+    keep = list(range(len(rings)))
+    while len(keep) > 2:
+        bend = []
+        for a, k, b in zip(keep, keep[1:], keep[2:]):
+            t = float((rings[k] - rings[a]) / (rings[b] - rings[a]))
+            bx = abs(face[k] - (face[a] + t * (face[b] - face[a]))) / WHEEL_BLUR_FLAT
+            bn = (
+                math.hypot(
+                    ax[k] - (ax[a] + t * (ax[b] - ax[a])),
+                    rad[k] - (rad[a] + t * (rad[b] - rad[a])),
+                )
+                / WHEEL_BLUR_NORMAL_FLAT
+            )
+            bend.append(max(bx, bn))
+        n = int(np.argmin(bend))
+        if bend[n] >= 1.0:
+            break
+        del keep[n + 1]
+    return keep
 
 
 def wheel_has_rim(sections, lod: int, centre=(0.0, 0.0, 0.0)) -> bool:
@@ -429,7 +556,7 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
 
     _, cy, cz = centre  # the face's x is the model's own
     weights = np.array(_FACE_SAMPLES)
-    dishes = []  # (lod, ring radii, face x per ring, edge)
+    raw_dishes = []  # (lod, ring radii, face x per ring, edge, has_rim)
     for lod in sorted(set(lods)):
         pts, tyre_r = [], []
         for s in sections:
@@ -459,43 +586,50 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
             continue
         rings = np.linspace(0.0, edge, WHEEL_BLUR_RINGS + 1)
         step = rings[1] - rings[0]
-        face = []
-        for rk in rings:
-            near = (r >= rk - step) & (r <= rk + step)
-            face.append(float(p[near, 0].min()) if near.any() else None)
+        face = [
+            float(p[near, 0].min()) if (near := (r >= rk - step) & (r <= rk + step)).any() else None for rk in rings
+        ]
         known = [k for k, x in enumerate(face) if x is not None]
         face = [float(x) for x in np.interp(range(len(face)), known, [face[k] for k in known])]
-        keep = list(range(len(rings)))
-        while len(keep) > 2:  # drop the ring that bends the profile least, while under WHEEL_BLUR_FLAT
-            bend = [
-                abs(face[k] - np.interp(rings[k], [rings[a], rings[b]], [face[a], face[b]]))
-                for a, k, b in zip(keep, keep[1:], keep[2:])
-            ]
-            n = int(np.argmin(bend))
-            if bend[n] >= WHEEL_BLUR_FLAT:
-                break
-            del keep[n + 1]
-        dishes.append((lod, rings[keep], [face[k] for k in keep], edge))
+        raw_dishes.append((lod, rings, face, edge, wheel_has_rim(sections, lod, centre)))
+    finest_rim = min((d[0] for d in raw_dishes if d[4]), default=None)
+    profiles: dict[tuple[int, float], tuple | None] = {}
+    dishes = []  # (lod, ring radii, face x, ax, rad, edge, has_rim)
+    for lod, rings, face, edge, has_rim in raw_dishes:
+        src_lod = lod if has_rim or finest_rim is None else finest_rim
+        key = (src_lod, round(edge, 6))
+        if key not in profiles:
+            profiles[key] = _blur_rim_normal_profile(sections, src_lod, centre, edge)
+        ax, rad = _knot_normals(rings, profiles[key])
+        keep = _prune_blur_rings(rings, face, ax, rad)
+        dishes.append((lod, rings[keep], [face[k] for k in keep], ax[keep], rad[keep], edge, has_rim))
     # UV0: one map for every LOD, the largest edge at the slot's border, so the LODs share the
     # slot's radial ramp (dsf_materials._disc_map inverts it) and no vertex leaves the slot.
-    slot = max((d[3] for d in dishes), default=1.0)
+    slot = max((d[5] for d in dishes), default=1.0)
     verts: list[carbin.Vertex] = []
     subs = []
-    for lod, rings, face, edge in dishes:
+    for lod, rings, face, ax, rad, edge, has_rim in dishes:
         base = len(verts)
 
-        def add(x, y, z, edge=edge):
+        def add(x, y, z, normal, edge=edge):
             dy, dz = y - cy, z - cz
             plain = (0.5 + dz / (2 * edge), 0.5 - dy / (2 * edge))  # the vanilla map, before the turn
             uv0 = (0.5 + dz / (2 * slot), 0.5 - dy / (2 * slot))
-            verts.append(carbin.Vertex((x, y, z), uv0, plain, (-1.0, 0.0, 0.0)))
+            verts.append(carbin.Vertex((x, y, z), uv0, plain, normal))
 
-        add(face[0] - WHEEL_BLUR_LIFT, cy, cz)
+        add(face[0] - WHEEL_BLUR_LIFT, cy, cz, (-1.0, 0.0, 0.0))
         count = WHEEL_BLUR_SEGMENTS
         for k in range(1, len(rings)):
+            n_ax, n_rad = float(ax[k]), float(rad[k])
             for j in range(count):
                 a = 2 * math.pi * j / count
-                add(face[k] - WHEEL_BLUR_LIFT, cy + rings[k] * math.sin(a), cz + rings[k] * math.cos(a))
+                sin_a, cos_a = math.sin(a), math.cos(a)
+                add(
+                    face[k] - WHEEL_BLUR_LIFT,
+                    cy + rings[k] * sin_a,
+                    cz + rings[k] * cos_a,
+                    (n_ax, n_rad * sin_a, n_rad * cos_a),
+                )
         idx = []
         for j in range(count):  # the centre fan
             idx += [base, base + 1 + j, base + 1 + (j + 1) % count]
@@ -506,7 +640,7 @@ def wheel_blur_section(sections, lods, centre=(0.0, 0.0, 0.0)) -> carbin.Section
                 c, d = outer + j, outer + (j + 1) % count
                 idx += [a, c, d, a, d, b]
         sub = carbin.SubSection(fm.WHEEL_BLUR_TECHNIQUE, lod, 4, (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0), idx)
-        sub.always = not wheel_has_rim(sections, lod, centre)
+        sub.always = not has_rim
         subs.append(sub)
     if not subs:
         return None

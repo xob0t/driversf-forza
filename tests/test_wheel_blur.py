@@ -157,6 +157,107 @@ class Disc(unittest.TestCase):
             alone = forza2dsf.wheel_skies([self.wheel], 1)
         self.assertEqual(with_disc, alone)
 
+    def _curved_wheel(self) -> carbin.Section:
+        """A synthetic wheel with a flat face (x = -0.10) but domed hub (n_rad +0.6 at r 0.10)
+        and concave outer lip (n_rad -0.6 over r 0.12..0.20), plus a back-facing inner cap at
+        x = -0.11 that must be culled, and a flat LOD 5 blur_rim without a sharp rim."""
+        verts: list[carbin.Vertex] = []
+        subs: list[carbin.SubSection] = []
+        nseg = 24
+
+        def add_ring(r: float, x: float, n_ax: float, n_rad: float) -> int:
+            base = len(verts)
+            for j in range(nseg):
+                a = 2 * math.pi * j / nseg
+                sin_a, cos_a = math.sin(a), math.cos(a)
+                verts.append(
+                    carbin.Vertex(
+                        (x, r * sin_a, r * cos_a),
+                        (0.5, 0.5),
+                        (0.0, 0.0),
+                        (n_ax, n_rad * sin_a, n_rad * cos_a),
+                    )
+                )
+            return base
+
+        hub = len(verts)
+        verts.append(carbin.Vertex((-0.10, 0.0, 0.0), (0.5, 0.5), (0.0, 0.0), (-1.0, 0.0, 0.0)))
+        r1 = add_ring(0.10, -0.10, -0.8, 0.6)
+        r2 = add_ring(0.12, -0.10, -0.8, -0.6)
+        r3 = add_ring(0.20, -0.10, -0.8, -0.6)
+        rim_idx = []
+        for j in range(nseg):
+            jn = (j + 1) % nseg
+            rim_idx += [hub, r1 + j, r1 + jn]
+            for inner, outer in ((r1, r2), (r2, r3)):
+                rim_idx += [inner + j, outer + j, outer + jn, inner + j, outer + jn, inner + jn]
+        subs.append(carbin.SubSection("rim", 1, 4, IDENTITY_UV, rim_idx))
+        back_c = len(verts)
+        verts.append(carbin.Vertex((-0.11, 0.0, 0.0), (0.5, 0.5), (0.0, 0.0), (1.0, 0.0, 0.0)))
+        back_r = add_ring(0.20, -0.11, 1.0, 0.0)
+        back_idx = [i for j in range(nseg) for i in (back_c, back_r + (j + 1) % nseg, back_r + j)]
+        subs.append(carbin.SubSection("inner_rim", 1, 4, IDENTITY_UV, back_idx))
+        b_c = len(verts)
+        verts.append(carbin.Vertex((-0.10, 0.0, 0.0), (0.5, 0.5), (0.0, 0.0), (-1.0, 0.0, 0.0)))
+        b_r = add_ring(0.20, -0.10, -1.0, 0.0)
+        b_idx = [i for j in range(nseg) for i in (b_c, b_r + j, b_r + (j + 1) % nseg)]
+        subs.append(carbin.SubSection("blur_rim", 5, 4, IDENTITY_UV, b_idx))
+        return carbin.Section("wheel", (0.0, 0.0, 0.0), (-0.11, -0.2, -0.2), (0.0, 0.2, 0.2), verts, [], subs, 3)
+
+    def test_rotational_mean_normals_dome_and_concave_lip(self):
+        """Curved rims transfer their rotational-mean (n_ax, n_rad) profile onto the blur disc:
+        domed inner hubcap (n_rad > 0), concave outer lip (n_rad < 0), exact (-1, 0, 0) at the
+        centre, zero tangential component, back-facing triangles culled, and LOD 5 inherits
+        LOD 1's curved normal profile."""
+        sec = self._curved_wheel()
+        disc = forza2dsf.wheel_blur_section([sec], {1, 5})
+        self.assertIsNotNone(disc)
+        by_lod = {sub.lod: sub for sub in disc.subsections}
+        for lod in (1, 5):
+            # Normal curvature retains interior rings even though x is constant (-0.10).
+            self.assertGreater(len(by_lod[lod].triangles()), forza2dsf.WHEEL_BLUR_SEGMENTS)
+            pts = [disc.lod_vertices[i] for i in sorted(set(by_lod[lod].indices))]
+            by_r: dict[float, list[carbin.Vertex]] = {}
+            for v in pts:
+                by_r.setdefault(round(math.hypot(v.position[1], v.position[2]), 4), []).append(v)
+            self.assertEqual(by_r[0.0][0].normal, (-1.0, 0.0, 0.0))
+            inner_rads, outer_rads = [], []
+            for r, rverts in by_r.items():
+                if r == 0.0:
+                    continue
+                for v in rverts:
+                    nx, ny, nz = v.normal
+                    self.assertAlmostEqual(math.sqrt(nx * nx + ny * ny + nz * nz), 1.0, places=5)
+                    self.assertLess(nx, 0.0)
+                    ey, ez = v.position[1] / r, v.position[2] / r
+                    self.assertAlmostEqual(-ny * ez + nz * ey, 0.0, places=5)
+                    n_rad = ny * ey + nz * ez
+                    if 0.06 <= r <= 0.10:
+                        inner_rads.append(n_rad)
+                    elif r >= 0.14:
+                        outer_rads.append(n_rad)
+            self.assertTrue(inner_rads and min(inner_rads) > 0.35)
+            self.assertTrue(outer_rads and max(outer_rads) < -0.35)
+
+    def test_rotational_mean_normals_dsf_encoding(self):
+        """Round-trip through add_geometry (DSF wheel frame +x face): concave outer lip's bottom
+        vertex (y < 0) tilts upward (ny > 0) so overhead sky/sun reflect off the lower lip."""
+        sec = self._curved_wheel()
+        disc = forza2dsf.wheel_blur_section([sec], {1})
+        builder = forza2dsf.Builder(b"\x01\x02\x03\x04")
+        built_subs = forza2dsf.add_geometry(builder, [sec, disc], 1, forza2dsf.Placement(0.0, 0.0), wheel=True)
+        (dsub,) = [s for s in built_subs if s.material == forza2dsf.SPOKE_DISC]
+        buf = builder.buffers[20]
+        outer_bottom_ny = []
+        for idx in sorted(set(builder.indices[dsub.first_index : dsub.first_index + dsub.index_count])):
+            raw = buf[(dsub.base_vertex + idx) * 20 : (dsub.base_vertex + idx + 1) * 20]
+            _px, py, pz, _ = struct.unpack_from("<4h", raw)
+            nx, ny, _nz = (b / 127.5 - 1.0 for b in raw[16:19])
+            self.assertGreater(nx, 0.0)
+            if math.hypot(py, pz) > 0.18 * 4096 and py < -0.15 * 4096:
+                outer_bottom_ny.append(ny)
+        self.assertTrue(outer_bottom_ny and min(outer_bottom_ny) > 0.35)
+
 
 class Geometry(unittest.TestCase):
     """add_geometry writes the disc like vanilla discs: stride 20, MODL flag 7, semantic 9

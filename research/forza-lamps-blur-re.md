@@ -501,6 +501,74 @@ Not needed for the rule above.
   emulator exactly on 100 random cases per game.
 - The rim switches to the disc at 175 rpm, and the disc shows `wheel3` from 350 rpm.
 
+### 2.7 Blur-disc normals: rotational-mean 3D normals (confirmed-static + confirmed-runtime, #974)
+
+Before #974, `forza2dsf.wheel_blur_section` set every blur-disc vertex normal to the flat axial
+vector `(-1, 0, 0)` (DSF `(+1, 0, 0)` after the 180° Y turn). Across all 9,214 vertices of vanilla
+DSF's `GLOBAL_Wheel_Blur_SpokeDisc_LOD1` / `_Disc_LOD1` meshes in `out/vanilla/Install/dngvehicles.sp`,
+normals are genuinely 3D (`nx` p10 = `0.214`, median = `0.970`; `|ny|` p90 = `0.696`, max = `1.000`),
+matching Forza's own `blur_rim` / `blur_lip` dishes (`|ny|, |nz|` up to `0.97`).
+
+In ClearDay (`s_LightSpecularDirection = (-0.384, -0.768, 0.512)`, side/chase camera view ray
+`I.y < 0`), a flat `N = (+1, 0, 0)` gives:
+
+- **Zero sun specular**: `R = reflect(I, (+1, 0, 0))` has `R.y = I.y < 0`, so `dot(R, L_sun) <= 0.32`
+  everywhere (`(R.L)^30 ≈ 0` at every pixel; even at power `6.4`, `(0.32)^6.4 = 0.0007`).
+- **Zero sky reflection**: `R.y < 0` samples exclusively the dark lower hemisphere of static
+  cubemap `00122b6970fa1227` (horizontal faces median linear luminance `0.035` vs sky `0.36..0.91`).
+
+**Derived rule (`wheels._blur_rim_normal_profile`, `_knot_normals`, `_prune_blur_rings`):**
+By rotational symmetry around the spin axis `x`, the rotational mean of the spinning rim's front-most
+3D vertex normals `(n_x, n_y, n_z)` (sampled with `face_raster` over 32 rings × 72 angles after
+D3D9 backface culling `cross(v1 - v0, v2 - v0).x < 0`) cancels the tangential component to `0` and
+preserves the axial and radial components `(n_ax(r), n_rad(r))`. Each fine ring's vector mean is
+normalised to unit `(u_ax, u_rad)` and projected onto the disc's `WHEEL_BLUR_RINGS` knots by area ×
+coverage weighted least squares (matching `_knot_skies`), with the spin axis (`r = 0`) pinned to
+`(-1, 0)` by axial symmetry and knots clipped to the rim's own `(u_ax, u_rad)` range. Ring pruning
+keeps rings whose depth bends `>= WHEEL_BLUR_FLAT` (1 mm) or whose normal bends
+`>= WHEEL_BLUR_NORMAL_FLAT` (0.05 chord, ~3°). LODs without a sharp rim (`always`, e.g. LOD 5)
+inherit the finest sharp-rim LOD's normal profile. Because the field is axially symmetric, it stays
+stationary as the wheel spins.
+
+**675-car roster survey (`out/cache`):** `675/675` (100%) gain 3D blur-disc normals (`674/675` with
+`max |n_rad| > 0.15`; `max |n_rad|` p10 `0.387`, median `0.601`, p90 `0.804`, max `0.959`; vertex
+DSF `nx` median `0.977` vs vanilla `0.970`; LOD 1 blur disc triangles median `264`, max `264`).
+ClearDay GPCH 120 simulation: side-cam sky reflection fraction `0.000 -> 0.333` median (`0.417` p90),
+chase-cam sky reflection `0.000 -> 0.118` median (`0.201` p90), peak `(R.L)^30` `0.000 -> 0.518`
+median (`0.975` p90). Confirmed in-game via paired headless VM runs `vm2-20261224-203658` (before)
+and `vm2-20261224-204030` (after) at 50–70 mph (`NIS_SkylineGTRVSpecII_02`, `JAG_XK120_54`,
+`VW_Beetle_66`, `FER_250GT_60`, vanilla `227` control).
+
+### 2.8 Brake transparency behind the spinning rim: 198-GPCH SSIC audit (confirmed-static, #974)
+
+Exhaustive scan of all 198 GPCH programs in `out/vanilla/Install/dngvehicles.sp` SSIC confirms that
+only GPCH `108..127` (`GLOBAL_Wheel_Blur`, `_Disc`, `_SpokeDisc`, and `_LOD1`) read `s9.byte3`
+(`v2.w`) and `g_v4PerPanelData[s9.byte1].y` (`b = 1.15 * c96[a0.x].y`):
+
+- **GPCH `108..113, 124..127` (`GLOBAL_Wheel_Blur(_LOD1)`)**: fade out with `s9.byte3 = 0` (`1.15 - b`),
+  but shade monochrome `tex.r` only (no RGB albedo, no `g_vec4WheelBlurColour`). Assigning a port's
+  sharp rim to these destroys bronze, gold, painted and multi-tone rims.
+- **GPCH `114..123` (`GLOBAL_Wheel_Blur_SpokeDisc(_LOD1)` / `_Disc(_LOD1)`)**: shade monochrome
+  `tex.r * g_vec4WheelBlurColour.rgb` and output `oC0.w = tex.b * opacity`. Using them on an RGB
+  `wheel.xds` sharp rim makes low-blue colours (bronze, gold, red, dark spokes) transparent at 0 mph
+  and still loses multi-colour rim artwork.
+- **All other SSIC vehicle shaders** (`Lights` 130/155/173, `Chassis` 133, `GLOBAL_Chassis` 14/26,
+  `GLOBAL_Chrome` 20/66, `GLOBAL_Tyre` 96/104): never read `s9.byte3` and treat `c96[a0.x].y` as
+  dirt/rust. `Driver.exe` performs no CPU-side hide/swap of sharp rims at speed.
+
+Consequently, lowering the blur disc's `tex.b` below `255` without fading out the sharp rim leaves
+the 100%-opaque sharp spokes ghosting behind the disc. True brake visibility at speed — and live
+HDR `g_samSphericalEnvMap` (`T#6`) reflections on the blur disc instead of static LDR cubemap
+`00122b6970fa1227` — requires a dedicated custom-GPCH / ASI shader follow-up:
+
+1. `FORZA_WheelRim` / `_LOD1`: RGB `Lights` shader with `s9.byte3 = 0` speed fade `1.15 - b`
+   (alpha-blended, `SortMode` matching `GLOBAL_Wheel_Blur`), so ports' sharp RGB rims fade out at
+   speed like vanilla rims.
+2. `FORZA_WheelBlur` / `_LOD1`: `SpokeDisc` shader sampling live `g_samSphericalEnvMap` (`T#6`),
+   with per-ring disc alpha `tex.b(r)` derived directly from `face_raster` spoke coverage `cov(r)`
+   (verified against Forza's `wheel2.xds` alpha: `NIS_SkylineGTRVSpecII_02` spoke rings `0.13..0.27`
+   vs `0.20..0.28`; `FER_250GT_60` `0.44..0.54` vs `0.40..0.50`; `VW_Beetle_66` `1.00` vs `1.00`).
+
 ## Open
 
 - **Lamps:** Forza's unlit lighting against DSF's (`forza-lenses-re.md` open item 5). It is
@@ -511,6 +579,8 @@ Not needed for the rule above.
   per-wheel `.y`) is not traced. (The sRGB-read state of the disc's sampler is now
   confirmed-static via `Driver.exe` `0xbc017e` and `dwCaps = 0x409008` on vanilla `SpokeDisc`,
   `GLOBAL_Tyre`, and 150/150 host chassis textures.)
+- **Blur (#974 follow-up):** brake transparency behind spinning rims and live HDR `g_samSphericalEnvMap`
+  reflections on the blur disc require custom SSIC GPCH shaders (`FORZA_WheelRim` + `FORZA_WheelBlur`,
+  §2.8) installed via `dsfcars.asi`, as no stock SSIC program fades out an RGB sharp rim.
 - **Blur:** on mixed-material rims, GPCH 120's single `tex.g(r)` cannot separate radial specular
-  and reflection profiles, and `SpokeDisc_LOD1` samples cubemap `00122b6970fa1227` rather than
-  `Lights_LOD1`'s live spherical env map.
+  and reflection profiles.
