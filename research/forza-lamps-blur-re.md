@@ -558,17 +558,50 @@ only GPCH `108..127` (`GLOBAL_Wheel_Blur`, `_Disc`, `_SpokeDisc`, and `_LOD1`) r
   dirt/rust. `Driver.exe` performs no CPU-side hide/swap of sharp rims at speed.
 
 Consequently, lowering the blur disc's `tex.b` below `255` without fading out the sharp rim leaves
-the 100%-opaque sharp spokes ghosting behind the disc. True brake visibility at speed — and live
-HDR `g_samSphericalEnvMap` (`T#6`) reflections on the blur disc instead of static LDR cubemap
-`00122b6970fa1227` — requires a dedicated custom-GPCH / ASI shader follow-up:
+the 100%-opaque sharp spokes ghosting behind the disc.
 
-1. `FORZA_WheelRim` / `_LOD1`: RGB `Lights` shader with `s9.byte3 = 0` speed fade `1.15 - b`
-   (alpha-blended, `SortMode` matching `GLOBAL_Wheel_Blur`), so ports' sharp RGB rims fade out at
-   speed like vanilla rims.
-2. `FORZA_WheelBlur` / `_LOD1`: `SpokeDisc` shader sampling live `g_samSphericalEnvMap` (`T#6`),
-   with per-ring disc alpha `tex.b(r)` derived directly from `face_raster` spoke coverage `cov(r)`
-   (verified against Forza's `wheel2.xds` alpha: `NIS_SkylineGTRVSpecII_02` spoke rings `0.13..0.27`
-   vs `0.20..0.28`; `FER_250GT_60` `0.44..0.54` vs `0.40..0.50`; `VW_Beetle_66` `1.00` vs `1.00`).
+**Implemented (#974 Part B, confirmed-static + confirmed-runtime):** Four custom stride-20
+(`GPVD_WHEEL20`) SSIC GPCH shaders (`src/dsfforza/convert/wheel_shaders.py`, bundled via
+`lamp_shaders.py` / `tools/asi/src/lamp_shaders_data.h`, capability `archive.wheel_shaders_v1`):
+
+1. `FORZA_WheelRim_Full` (`0xF024A070`) / `FORZA_WheelRim_LOD1` (`0xF024A071`): RGB `Lights` /
+   `Chassis` (`g_hSpecAlphaMask`) shading with vanilla `s9.byte3 = 0` speed fade `1.15 - b`,
+   `rs_zwriteenable = 1` + `SortMode = 1` (matching vanilla `GLOBAL_Wheel_Blur(_LOD1)` so 0 mph
+   spokes self-occlude cleanly), `clip(opacity - 0.0039)` so fully faded spokes write zero color
+   and zero depth at speed, and live HDR `g_samSphericalEnvMap` on both `Full` (matching vanilla
+   kind-0 `Lights` `d3f06377`) and `LOD1` (matching `Lights_LOD1` `ef85326d`, adding PSSM).
+   Off-atlas / no-`wheel.xds` sharp rims route to vanilla `GLOBAL_Wheel_Blur(_LOD1)` with
+   `s9.byte3 = 0`.
+2. `FORZA_WheelBlur_Full` (`0xF024A072`) / `FORZA_WheelBlur_LOD1` (`0xF024A073`): transparent
+   (`rs_zwriteenable = 0`, `SortMode = 1`) blur disc sampling live HDR `g_samSphericalEnvMap` on
+   both `Full` and `LOD1`, with physically derived rim-conditioned channels (front-facing rim
+   triangles only, excluding brake rotors and back-facing `inner_rim` backs):
+   - `tex.r`: rim-conditioned albedo `encode_sRGB(lum(M_rim(r)) / lum(C))` (not diluted by empty
+     spoke gaps, avoiding `cov(r)^2` double-attenuation under `SrcAlpha / InvSrcAlpha`);
+   - `tex.g`: normalized per-ring reflection mask `R_hem(r) / max_r R_hem` with exact Schlick /
+     chrome / linear Fresnel (`g_hFresnelPower` in `{1, 5, 16}`);
+   - `tex.b`: sRGB-encoded spoke coverage `_srgb_encode(cov(r))` so hardware `D3DSAMP_SRGBTEXTURE`
+     decodes exact linear `cov(r)` (`oC0.w = tex.b * opacity`); on rimless far LODs (`s9.byte3 = 1`,
+     `always`, no rotor/caliper behind), outputs opaque `rgb * cov(r)` with `alpha = 1.0`;
+   - `tex.a`: linear 8-bit normalized radial specular mask `e_rim(r) / max_r e_rim` multiplied by
+     `g_hSpecularIntensity`, fully decoupling specular from reflection (exact `0.0` specular on
+     pure chrome rims).
+   - `wheel_blur_skies` (`wheels._rim_rings`) likewise excludes rotors and back-facing rim backs
+     to stay consistent with the rim-only blur disc.
+
+**675-car cached wheel survey (`out/cache`, LOD 1 + 5, 0 errors):** 591 spoked (`cov_mean < 0.90`),
+84 solid (`>= 0.90`); `cov_mean` min `0.353`, p10 `0.532`, p50 `0.668`, p90 `0.919`, max `1.000`;
+`wheel_rim_specs` per car `1..4` (p50 `2`); `g_hFresnelPower` `{1.0: 5, 5.0: 591, 16.0: 79}`;
+exact zero-specular chrome discs `12`; HDR reflection conservation ratio `1.0000` min/p50/max
+(`n = 673`), Schlick Fresnel relative RMSE p50 `0.0011`, p90 `0.0110`, max `0.0379`; specular flux
+conservation ratio `1.0000` min/p50/max (`n = 663`).
+**Verification:** 6-car paired `render_compare diff` (`out/rc/issue-974-partb`, before `5e1a0155` vs
+after): `0 drawn differently, 6 alike` (zero 0 mph regressions). Paired headless VM runs
+`vm1-20261224-234216` (before) vs `vm1-20261224-235247` (after) across `NIS_SkylineGTRVSpecII_02`,
+`FOR_F350SuperDuty_08`, `VW_Beetle_66`, `FER_250GT_60`, `JAG_XK120_54`, `LAM_LP7004_12`, and
+vanilla `227` at `0, 15, 50, 70 mph` confirm crisp 0 mph rims, smooth 15 mph cross-fade, visible
+orange Brembo calipers and slotted rotors behind the spinning Skyline rim at 70 mph with zero
+spoke ghosting, and seamless live HDR `g_samSphericalEnvMap` chrome reflections from 0 to 50+ mph.
 
 ## Open
 
@@ -580,8 +613,5 @@ HDR `g_samSphericalEnvMap` (`T#6`) reflections on the blur disc instead of stati
   per-wheel `.y`) is not traced. (The sRGB-read state of the disc's sampler is now
   confirmed-static via `Driver.exe` `0xbc017e` and `dwCaps = 0x409008` on vanilla `SpokeDisc`,
   `GLOBAL_Tyre`, and 150/150 host chassis textures.)
-- **Blur (#974 follow-up):** brake transparency behind spinning rims and live HDR `g_samSphericalEnvMap`
-  reflections on the blur disc require custom SSIC GPCH shaders (`FORZA_WheelRim` + `FORZA_WheelBlur`,
-  §2.8) installed via `dsfcars.asi`, as no stock SSIC program fades out an RGB sharp rim.
-- **Blur:** on mixed-material rims, GPCH 120's single `tex.g(r)` cannot separate radial specular
-  and reflection profiles.
+- **Blur:** spoke-mounted `wheel_emblem` decals on ~76 cars (`r_max > 0.08 m`) remain on opaque
+  `FORZA_Decal` (`s9.byte3 = 1`) rather than fading out with the sharp rim.

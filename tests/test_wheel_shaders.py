@@ -338,6 +338,31 @@ class TestFadingSharpRimS9(unittest.TestCase):
         self.assertEqual(m_shared.program, "tyre")
         self.assertAlmostEqual(m_shared.shading.reflect, 1.0, places=5)
 
+    def test_wheel_rim_uid_namespaces_disjoint_from_all_other_gloss_uid_namespaces(self) -> None:
+        """All gloss_uid XOR bytes must be distinct mod 0x7F (gloss_uid masks prefix[3] & 0x7F)."""
+        other_xors = {
+            0x3C,  # gloss full
+            0xC3,  # gloss ext
+            0x5B,  # blur full
+            0xB5,  # blur ext
+            0x7D,  # optics mul/refl/cov full
+            0xD7,  # optics mul/refl/cov ext
+            0xE2,  # backing full
+            0xEA,  # backing ext
+            0xE3,  # lamp glass full
+            0xEB,  # lamp glass ext
+            0xE7,  # cover emit map
+            0x71,  # decals
+            0x72,
+            0x73,
+            0x2B,  # cockpit interior
+        }
+        wheel_rim_xors = {0x4A, 0x4B}
+        other_mod = {x & 0x7F for x in other_xors}
+        rim_mod = {x & 0x7F for x in wheel_rim_xors}
+        self.assertEqual(len(rim_mod), 2)
+        self.assertTrue(rim_mod.isdisjoint(other_mod))
+
 
 if __name__ == "__main__":
     unittest.main()

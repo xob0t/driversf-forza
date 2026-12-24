@@ -5116,7 +5116,7 @@ def prepare(
         gloss_prefix=seed[:3] + bytes([seed[3] ^ 0x3C]),
         blur=blur(0, 0x5B),
     )
-    _with_wheel_rims(stream, full_drsp, full, _wheel_rims_arg(t, blur_materials, seed, 0, 0x6A), lod1=False)
+    _with_wheel_rims(stream, full_drsp, full, _wheel_rims_arg(t, blur_materials, seed, 0, 0x4A), lod1=False)
     _install_wheel_blur_order(full, t, lod1=False)
     if use_native_optics:
         _install_optics_macos(stream, full_drsp, full, t, seed, glass_materials[GLASS_TEMPLATES[0]], lod1=False)
@@ -5142,7 +5142,7 @@ def prepare(
         t,
         seed,
         blur(1, 0xB5),
-        _wheel_rims_arg(t, blur_materials, seed, 1, 0xA6),
+        _wheel_rims_arg(t, blur_materials, seed, 1, 0x4B),
         ext_glass_tpl,
         host,
         use_native_optics=use_native_optics,
