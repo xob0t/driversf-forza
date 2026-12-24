@@ -565,12 +565,18 @@ class GlossMaterial:
 
 def gloss_material(g: fm.Gloss, green: float, floor: float = GLOSS_GREEN_FLOOR) -> GlossMaterial | None:
     """The DSF material for a Forza technique's gloss `g` on texels whose green averages
-    `green` (0..255, as drawn; at least `floor`); None when both terms are negligible."""
+    `green` (0..255 sRGB, as drawn; at least `floor`); None when both terms are negligible.
+
+    GPCH 155 (`Lights_LOD1`) and GPCH 130 (`Lights`) sample `g_samDiffuseMap` with
+    `D3DSAMP_SRGBTEXTURE = 1` (confirmed-static: `Driver.exe` `0xbc017e` -> `0xbc3b2c`,
+    `dwCaps = 0x409008 & 0x8000` on all 150/150 vanilla host chassis textures), so the
+    shader multiplies `g_hReflectionAmount` by linear `_srgb_decode(tex.g)`."""
     specular = min(GLOSS_INTENSITY_MAX, GLOSS_SPECULAR_SCALE * g.specular)
     intensity = _q(specular, GLOSS_STEPS["intensity"]) if specular >= GLOSS_MIN else 0.0
     power = _q(min(GLOSS_POWER_RANGE[1], max(GLOSS_POWER_RANGE[0], g.power / GLOSS_POWER_RATIO)), GLOSS_STEPS["power"])
     reflection = GLOSS_REFLECTION_SCALE * g.reflection
-    amount = _q(min(GLOSS_REFLECTION_MAX, reflection * 255 / max(green, floor)), GLOSS_STEPS["reflection"])
+    g_lin = float(_srgb_decode(np.array(min(255.0, max(green, floor)) / 255.0)))
+    amount = _q(min(GLOSS_REFLECTION_MAX, reflection / g_lin), GLOSS_STEPS["reflection"])
     if not intensity and reflection < GLOSS_MIN:
         return None
     if g.fresnel_scalar is None:
@@ -1541,11 +1547,15 @@ class Texturing:
                     texels = self._gloss_texels(section, sub, m, images[m.family])
                     if texels is None:
                         continue
-                    green = float(texels[:, 1].mean())
                     base = fm.base_family(m.family)
                     if self.lift.get(base) or self.tone.get(base):  # the cockpit's lifted trims
                         mean = [int(round(c)) for c in texels.mean(0)]
                         green = float(self._convert_texel(m.family, *mean)[1])
+                    else:
+                        # Average linear green (what GPCH 155/130 multiplies by g_hReflectionAmount)
+                        # and pass its equivalent sRGB 0..255 value to gloss_material.
+                        g_lin_mean = float(_srgb_decode_u8_lut()[texels[:, 1]].mean())
+                        green = float(_srgb_encode(np.array(g_lin_mean)) * 255.0)
                 mat = gloss_material(g, green, floor)
                 if mat is not None:
                     picks[id(sub)] = (mat, technique, len(sub.triangles()))
@@ -1853,7 +1863,7 @@ class Texturing:
         what isn't drawn (Forza's blur discs, shadows; an emblem off the atlas) and the tyre."""
         from dsfforza.convert.forza2dsf.wheels import is_blur_disc, is_rotor, wheel_role
 
-        m = fm.resolve(section, sub, fm.classify_wheel)
+        m = self.submaterial(section, sub)
         atlas = (
             not is_rotor(sub)
             and m.family == fm.WHEEL
@@ -1872,6 +1882,15 @@ class Texturing:
 
             const_colours.batch = const_colours
             return const_colours
+        if m.kind == "swatch" and m.colour is not None:
+            conv = self._convert_texel(m.family, *m.colour)
+            rgb = _srgb_decode(np.array(conv[:3], dtype=np.float64) / 255.0)
+
+            def swatch_colours(_k, wts):
+                return np.broadcast_to(rgb, (len(wts), 3))
+
+            swatch_colours.batch = swatch_colours
+            return swatch_colours
         from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
         linear = self._wheel_linear()
@@ -1953,6 +1972,12 @@ class Texturing:
                     continue
                 k = fm.wheel_paint_scale(sub.material, settings)
                 scales[sub.material] = k
+                # chrome_rim / chrome_rim_V2 never sample baseSampler (wheel.xds) in Forza
+                # (FH1 ps 0xe9304 / 0xe9ae8, FM4 ps 0x44d48); they resolve to a solid
+                # ChromeDiffuseScale swatch, so skip their unused UVs here to avoid
+                # overwriting rim / inner_rim texels in wheel.xds.
+                if fm.chrome_diffuse_scale(settings, sub.material) is not None:
+                    continue
                 t_arr = sub_tri_array(sub)
                 if not len(t_arr):
                     tri_chunks.setdefault(k, [])
@@ -1987,11 +2012,15 @@ class Texturing:
             seen = {id(sub) for section in shared_rim for sub in section.subsections}
             extra = self._wheel_paint_groups(sections, lods, settings, (w, h), scales, skip=seen)
         order = list(primary | extra)
-        if all(k == 1.0 for k in order):
+        if not order or all(k == 1.0 for k in order):
             return scales
         px = np.frombuffer(rgba, dtype=np.uint8).reshape(h, w, 4)
-        u8 = np.arange(256, dtype=np.float64)
-        luts = np.clip(np.rint(np.array(order, dtype=np.float64)[:, None] * u8[None, :]), 0, 255).astype(np.uint8)
+        # Forza's rim / inner_rim / outer_rim pixel shaders (FH1 0xe87d0 / 0xeb8e4 / 0xea2cc,
+        # FM4 0x44104 / 0x4587c) multiply linear baseSampler RGB by PaintScale, and DSF's
+        # g_samDiffuseMap is sRGB-decoded by D3D9 (dwCaps 0x409008 & 0x8000): scale in linear
+        # light before sRGB encoding (matching fm.scale_texels).
+        lin = _srgb_decode(np.arange(256, dtype=np.float64) / 255.0)
+        luts = np.rint(_srgb_encode(np.array(order, dtype=np.float64)[:, None] * lin[None, :]) * 255.0).astype(np.uint8)
         if len(order) == 1:
             px[:, :, :3] = luts[0, px[:, :, :3]]
             return scales
@@ -2591,9 +2620,29 @@ class Texturing:
             return False
         return True
 
+    def _wheel_settings(self) -> dict[str, dict[str, float]]:
+        hit = self.__dict__.get("_wheel_settings_cache")
+        if hit is None:
+            try:
+                hit = fm.wheel_shader_settings(self.car_dir)
+            except OSError:
+                hit = {}
+            self.__dict__["_wheel_settings_cache"] = hit
+        return hit
+
     def _resolve(self, section, sub) -> fm.SubMaterial:
         if id(section) in self.wheel_ids:
-            return fm.resolve(section, sub, fm.classify_wheel)
+            m = fm.resolve(section, sub, fm.classify_wheel)
+            chrome_diff = fm.chrome_diffuse_scale(self._wheel_settings(), sub.material)
+            if chrome_diff is not None and m.family == fm.WHEEL:
+                # Confirmed-static (FH1 ps 0xe9304 / 0xe9ae8, FM4 ps 0x44d48): chrome_rim and
+                # chrome_rim_V2 have no baseSampler fetch; their diffuse albedo is scalar
+                # ChromeDiffuseScale in linear light, encoded to sRGB for DSF's sRGB sampler.
+                import dataclasses
+
+                c = int(round(float(_srgb_encode(np.array(chrome_diff))) * 255.0))
+                return dataclasses.replace(m, kind="swatch", colour=(c, c, c, 255))
+            return m
         m = fm.resolve(section, sub, self.classifier or fm.classify)
         technique, scale = fm.technique_scale(m.technique)
         if scale != 1.0 and m.family:

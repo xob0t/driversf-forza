@@ -790,7 +790,7 @@ fixed in #173/#177).
 
 ## Gloss: Forza's specular and reflection on trims and rims
 
-Confirmed-static and confirmed-runtime (#87, #108, #143, #176).
+Confirmed-static and confirmed-runtime (#87, #108, #143, #176, #1020).
 
 **Forza defaults (`ShaderSettings/Normal.xml`; `ShaderSettings/Tire/` differs for wheel carbins;
 `forza_materials.GLOSS_DEFAULTS` and `SPECULAR_COLOUR_DEFAULTS`):**
@@ -838,8 +838,17 @@ badges/emblems, and rims (`chrome_rim` scales texels by `ChromeDiffuseScale`). P
 - **Specular power:** `SpecularPower * GLOSS_POWER_RATIO (1)` clamped to `4..150` (#176 fixed the
   initial `/4` Blinn assumption and added `SpecularColor` RGB mean).
 - **Reflection:** Schlick Fresnel (power 5, bias `F0(FresnelIndex)`; chrome: power 16, bias 1),
-  amount `GLOSS_REFLECTION_SCALE (0.5) * CubeScale * FresnelScalar * 255 / green`, capped at 16
-  (`green` = mean drawn texel green, floor 16 on atlas regions and 2 on colour cells).
+  amount `GLOSS_REFLECTION_SCALE (0.5) * CubeScale * FresnelScalar / _srgb_decode(max(green, floor) / 255)`,
+  capped at 16 (`green` = equivalent sRGB of the mean drawn linear texel green, floor
+  `GLOSS_GREEN_FLOOR = 16` on atlas regions and `GLOSS_CELL_GREEN_FLOOR = 2` on colour cells).
+  Confirmed-static (#1020): GPCH 155 (`Lights_LOD1`) and GPCH 130 (`Lights`) sample
+  `g_samDiffuseMap` with `D3DSAMP_SRGBTEXTURE = 1` (`Driver.exe 0xbc017e -> 0xbc3b2c`,
+  `dwCaps = 0x409008 & 0x8000` on 150/150 vanilla host chassis textures), so the pixel shader
+  multiplies `g_hReflectionAmount` by linear `_srgb_decode(tex.g)`. Dividing by raw sRGB
+  `green / 255` previously left dark rims and `chrome_rim` with only 0.15%–10% of their intended
+  reflection (`research/wheels.md`, "Rim brightness"). `car_render._channel` likewise decodes
+  `"r"`, `"g"`, `"b"` from sRGB to linear (keeping `"a"` linear) to match D3D9 hardware fetches
+  on `Lights_LOD1`, `GLOBAL_Tyre`, `GLOBAL_Chassis_Simple`, and `GLOBAL_Wheel_Blur_SpokeDisc`.
 - Quantised on geometric steps (`GLOSS_STEPS`: intensity 2x, power 1.41x, reflection 4x); rarest
   merge past 12 materials.
 

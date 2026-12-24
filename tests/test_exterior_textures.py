@@ -381,11 +381,11 @@ class WheelAtlas(unittest.TestCase):
         self.assertEqual(key, (fm.WHEEL, 0))
         rgba = t.render()
         x, y = (int(c * n) for c, n in zip(uvs[2], t.size))
-        # times the rim's race PaintScale, Tire/Normal.xml's rim_V2 0.65 (fm.WHEEL_PAINT_SCALE)
-        self.assertEqual(tuple(rgba[(y * t.size[0] + x) * 4 : (y * t.size[0] + x) * 4 + 3]), (130, 39, 6))
+        # times the rim's race PaintScale in linear light, Tire/Normal.xml's rim_V2 0.65 (fm.WHEEL_PAINT_SCALE)
+        self.assertEqual(tuple(rgba[(y * t.size[0] + x) * 4 : (y * t.size[0] + x) * 4 + 3]), (165, 48, 6))
 
     def test_paint_scale_per_technique(self):
-        """Forza's rim shaders scale the texel by PaintScale, a race's from Tire/Normal.xml's
+        """Forza's rim shaders scale the linear texel by PaintScale, a race's from Tire/Normal.xml's
         `_V2` sections: rim 0.65, inner_rim 0.4 (#424); texels no triangle covers take the
         scale covering the most texels (the rim's)."""
         rim = _Sub("rim", [(0, 1, 2), (0, 2, 3)], uv_transform=(0.0, 0.5, 0.0, 0.5))  # u, v 0.05..0.45
@@ -399,9 +399,9 @@ class WheelAtlas(unittest.TestCase):
         def texel(x, y):
             return tuple(rgba[(y * 32 + x) * 4 : (y * 32 + x) * 4 + 3])
 
-        self.assertEqual(texel(8, 8), (130, 39, 6))  # rim
-        self.assertEqual(texel(28, 20), (80, 24, 4))  # inner_rim (its lower right triangle)
-        self.assertEqual(texel(31, 0), (130, 39, 6))  # no triangle: the rim's scale
+        self.assertEqual(texel(8, 8), (165, 48, 6))  # rim (linear * 0.65 -> sRGB)
+        self.assertEqual(texel(28, 20), (132, 37, 4))  # inner_rim (linear * 0.40 -> sRGB)
+        self.assertEqual(texel(31, 0), (165, 48, 6))  # no triangle: the rim's scale
 
     def test_shared_rim_with_front_rotor_keeps_its_paint_scale(self):
         # An overlapping swatch takes the less frequent technique. Counting
@@ -413,7 +413,7 @@ class WheelAtlas(unittest.TestCase):
         self.assertEqual(t.wheel_ids, {id(front), id(self.wheel)})
         _, _, pixels = t.atlases.get(fm.WHEEL)
         start = (8 * 32 + 24) * 4
-        self.assertEqual(tuple(pixels[start : start + 3]), (130, 39, 6))
+        self.assertEqual(tuple(pixels[start : start + 3]), (165, 48, 6))
 
     def test_shared_rim_rear_rotor_only_paints_unclaimed_texels(self):
         # The common rim owns the first swatch even when the rear rotor
@@ -421,9 +421,9 @@ class WheelAtlas(unittest.TestCase):
         from dsfforza import _accel
 
         for technique, expected, has_front_rotor in (
-            ("rim", (130, 39, 6), False),
+            ("rim", (165, 48, 6), False),
             ("wheel_emblem", (200, 60, 10), False),
-            ("rim", (130, 39, 6), True),
+            ("rim", (165, 48, 6), True),
         ):
             common = _Sub(technique, [(0, 1, 2)], (0.25, 0, 0.25, 0))
             rear_only = _Sub("inner_rim", [(0, 1, 2)], (0.75, 0, 0.75, 0))
@@ -446,8 +446,8 @@ class WheelAtlas(unittest.TestCase):
                     self.assertEqual(t.wheel_paint["inner_rim"], 0.4)
                     self.assertEqual(self.pixel(pixels, 8, 8), (*expected, 123))
                     if has_front_rotor:
-                        self.assertEqual(self.pixel(pixels, 16, 16), (80, 24, 4, 123))
-                    self.assertEqual(self.pixel(pixels, 24, 24), (80, 24, 4, 123))
+                        self.assertEqual(self.pixel(pixels, 16, 16), (132, 37, 4, 123))
+                    self.assertEqual(self.pixel(pixels, 24, 24), (132, 37, 4, 123))
                     self.assertEqual(self.pixel(pixels, 0, 0), (*expected, 123))
 
     @staticmethod
@@ -478,7 +478,7 @@ class WheelAtlas(unittest.TestCase):
             t = dm.Texturing(Path(tmp))
             t.plan([], {1}, wheels=([self.wheel], {1}))
         _, _, rgba = t.atlases.get(fm.WHEEL)
-        self.assertEqual(tuple(rgba[:3]), (100, 30, 5))
+        self.assertEqual(tuple(rgba[:3]), (146, 41, 5))
 
     def test_wheel_material(self):
         t = dm.Texturing(Path())

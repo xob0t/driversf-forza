@@ -2722,7 +2722,10 @@ def _shade(
 def _channel(t: np.ndarray | None, mask: str | None, n: int) -> np.ndarray:
     if mask is None or t is None:
         return np.ones(n, np.float32)
-    return t[:, {"r": 0, "g": 1, "b": 2, "a": 3}[mask]]
+    ch = t[:, {"r": 0, "g": 1, "b": 2, "a": 3}[mask]]
+    # D3D9 sRGB-decodes RGB channels on DSF vehicle textures (dwCaps 0x409008 & 0x8000,
+    # Driver.exe 0xbc017e -> 0xbc3b2c), while alpha stays linear.
+    return ch if mask == "a" else _srgb_to_linear(ch)
 
 
 SUN_ELEVATION = 25.0  # degrees: compare renders' sun, beyond the car as the camera sees it

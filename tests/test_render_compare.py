@@ -117,6 +117,13 @@ def test_alpha_test_cuts_holes():
     assert set(np.unique(_frame(scene).tri)) <= {2, 3, -1}
 
 
+def test_channel_decodes_rgb_srgb_keeps_alpha_linear():
+    """D3D9 sRGB-decodes RGB masks on vehicle textures (dwCaps & 0x8000) while alpha stays linear."""
+    t = np.array([[89 / 255.0, 89 / 255.0, 89 / 255.0, 0.5]], dtype=np.float32)
+    assert abs(float(cr._channel(t, "g", 1)[0]) - 0.10) < 0.002
+    assert abs(float(cr._channel(t, "a", 1)[0]) - 0.50) < 1e-6
+
+
 def test_lens_tints_and_lamp_glows():
     """A red lens over a white lamp: the lamp shows red through it, and in the dark mood
     an emissive lamp glows by its texel alpha with its lamp's colour."""
