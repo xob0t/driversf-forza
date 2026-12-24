@@ -76,6 +76,25 @@ class DsfGloss(unittest.TestCase):
         # the Boss 429's plastic2 (SpecularAmount 12) is capped at the vanilla Lights intensity
         self.assertLessEqual(dm.gloss_material(fm.Gloss(12.0, 14.0, 0.0, 1.0), 20).intensity, dm.GLOSS_INTENSITY_MAX)
 
+    def test_linear_green_reflection_denominator(self):
+        # GPCH 155 (Lights_LOD1) and GPCH 130 (Lights) multiply g_hReflectionAmount by
+        # D3D9 sRGB-decoded linear tex.g (dwCaps 0x409008 & 0x8000): issue #1020.
+        import numpy as np
+
+        chrome_default = fm.gloss_params({}, "chrome_rim")  # CubeScale 0.75 -> target 0.375
+        c_default = round(float(dm._srgb_encode(np.array(0.10))) * 255)  # 89 (linear 0.10)
+        m_default = dm.gloss_material(chrome_default, green=c_default, floor=dm.GLOSS_CELL_GREEN_FLOOR)
+        eff_default = float(dm._srgb_decode(np.array(c_default / 255.0))) * m_default.reflection
+        self.assertEqual(m_default.reflection, 4.0)
+        self.assertAlmostEqual(eff_default, 0.375, delta=0.05)
+        # VW_Beetle_66 override: ChromeDiffuseScale 0.03 (sRGB 49, linear 0.0307), CubeScale 0.77
+        beetle = fm.gloss_params({"chrome_rim": {"CubeScale": 0.77, "ChromeDiffuseScale": 0.03}}, "chrome_rim")
+        c_beetle = round(float(dm._srgb_encode(np.array(0.03))) * 255)  # 49
+        m_beetle = dm.gloss_material(beetle, green=c_beetle, floor=dm.GLOSS_CELL_GREEN_FLOOR)
+        self.assertEqual(m_beetle.reflection, 16.0)
+        eff_beetle = float(dm._srgb_decode(np.array(c_beetle / 255.0))) * m_beetle.reflection
+        self.assertGreater(eff_beetle, 0.35)
+
     def test_power_as_forza(self):
         # Forza's specular is Phong like DSF's, (R.L)^SpecularPower, so the power carries
         # over as is (#176): the Camaro ZL1 12's plastic2 (SpecularAmount 2.478, power
@@ -287,6 +306,37 @@ class TexturingGloss(unittest.TestCase):
         t.plan([self.body], {1}, wheels=([self.wheel], {1}))
         self.assertEqual(t.material(self.wheel, self.rim), dm.CHASSIS)
         self.assertEqual(t.gloss_materials, [])
+
+    def test_chrome_rim_procedural_swatch_and_wheel_albedo(self):
+        # Confirmed-static (FH1 0xe9ae8, FM4 0x44d48): chrome_rim has no baseSampler fetch;
+        # it resolves to a procedural solid swatch of linear ChromeDiffuseScale even when
+        # wheel.xds has black (0) texels or tiling UVs, without overwriting rim texels.
+        import numpy as np
+
+        t = dm.Texturing(Path(), size=(64, 64))
+        # Put black (0, 0, 0) in the chrome_rim UV quadrant and tiling UVs on a second chrome sub.
+        px = np.frombuffer(fm.AtlasCache(Path()).get(fm.WHEEL)[2], dtype=np.uint8).reshape(32, 32, 4)
+        px[:16, :16, :3] = 0
+        tiling_chrome = _Sub("chrome_rim", [(0, 1, 2)], uv_transform=(2.0, 1.0, 0.0, 1.0))
+        wheel = _Section("wheel", self.wheel.vertices, [self.rim, self.chrome, tiling_chrome])
+        t.plan([self.body], {1}, wheels=([wheel], {1}))
+        for sub in (self.chrome, tiling_chrome):
+            sm = t.submaterial(wheel, sub)
+            self.assertEqual(sm.kind, "swatch")
+            self.assertEqual(sm.colour, (89, 89, 89, 255))
+            kind = t.material(wheel, sub)
+            self.assertTrue(kind.startswith(dm.GLOSS_PREFIX))
+            gm = t.gloss_materials[int(kind[len(dm.GLOSS_PREFIX) :])]
+            self.assertEqual(gm.reflection, 4.0)
+            self.assertEqual((gm.fresnel_power, gm.bias), dm.CHROME_FRESNEL)
+            # wheel_albedo and wheel_gloss both reflect the procedural chrome swatch
+            albedo = t.wheel_albedo(wheel, sub)(0, np.array([[1.0, 0.0, 0.0]]))
+            self.assertAlmostEqual(float(albedo[0, 1]), 0.10, places=2)
+            _si, _se, rmu, _ramt = t.wheel_gloss(wheel, sub)(0, np.array([[1.0, 0.0, 0.0]]))
+            self.assertAlmostEqual(float(rmu[0].min()), 0.40, places=2)
+            self.assertGreater(float(rmu[0].mean()), 0.40)
+        # Rim texels in the unblacked quadrant got linear * 0.65 (180 -> 148), not chrome's 0.1
+        self.assertEqual(int(px[24, 24, 1]), 148)
 
 
 class TrimArtGloss(unittest.TestCase):
