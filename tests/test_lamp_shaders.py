@@ -2180,7 +2180,7 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         self.assertGreater(s_sw.glow_run_rgb_lin[0], 0.5)
         self.assertEqual(s_sw.glow_rgb_lin, (0.0, 0.0, 0.0))
 
-        # 5. FH1 oldhead restores warm halogen tint from .fxobj default
+        # 5. FH1 oldhead uses DSF warm halogen WHITE on 0x01 (full=10*WHITE, run=0)
         s_old = ls.backing_spec("oldhead", {}, fm4=False, dsf_type=0x01, dsf_colour=8)
         self.assertGreater(s_old.glow_rgb_lin[0], s_old.glow_rgb_lin[2])
 
@@ -2230,6 +2230,61 @@ class TestV4LampBackingAndLampGlass(unittest.TestCase):
         )
         self.assertEqual((ch.slot_l[0], ch.slot_r[0]), (4.0, 8.0))
         self.assertEqual((ch.slot_l[1], ch.slot_r[1]), (1.0, 5.0))
+
+    def test_fh1_headlamp_emitters_use_dsf_colour_and_levels(self) -> None:
+        """FH1 low-beam emitters use DSF Reinhard-calibrated WHITE/XENON colours & 0x01/0x1D levels (#973)."""
+        # 1. 0x01 (headlights-only): off in daytime, 10*WHITE when Headlights turn on, keeps tex.a mask
+        s_old_01 = ls.backing_spec("oldhead", {}, fm4=False, dsf_type=0x01, dsf_colour=8)
+        self.assertEqual(s_old_01.mask_mode, 0)
+        self.assertEqual(s_old_01.glow_run_rgb_lin, (0.0, 0.0, 0.0))
+        self.assertEqual(s_old_01.run_lvl, 0.0)
+        self.assertAlmostEqual(s_old_01.glow_rgb_lin[0], 10.0, places=4)
+        self.assertAlmostEqual(s_old_01.glow_rgb_lin[2], 10.0 * lights.LAMP_COLOUR[lights.WHITE][2], places=4)
+
+        # 2. 0x1D (daytime running + Headlights): 5*WHITE in daytime, 10*WHITE when Headlights turn on
+        s_old_1d = ls.backing_spec(
+            "oldhead",
+            {"oldhead": {"oldheadlightcolor": (1.4, 0.9, 0.6, 1.0)}},  # RUF_Yellowbird_87 orange raw
+            fm4=False,
+            dsf_type=0x1D,
+            dsf_colour=8,
+        )
+        self.assertAlmostEqual(s_old_1d.run_lvl, 0.1, places=5)
+        self.assertAlmostEqual(s_old_1d.glow_run_rgb_lin[0], 5.0, places=4)
+        self.assertAlmostEqual(s_old_1d.glow_run_rgb_lin[2], 5.0 * lights.LAMP_COLOUR[lights.WHITE][2], places=4)
+        self.assertAlmostEqual(s_old_1d.glow_rgb_lin[0], 10.0, places=4)
+        self.assertGreater(s_old_1d.glow_rgb_lin[0], s_old_1d.glow_run_rgb_lin[0])
+
+        # 3. Mixed cluster with WHITE UPVH slot (e.g. NIS_SkylineGTRVSpecII_02): hidhead still gets XENON
+        s_hid_1d = ls.backing_spec(
+            "hidhead",
+            {"hidhead": {"hidheadlightcolor": (0.8, 0.8, 1.2, 1.0)}},
+            fm4=False,
+            dsf_type=0x1D,
+            dsf_colour=8,
+        )
+        self.assertAlmostEqual(s_hid_1d.run_lvl, 0.1, places=5)
+        self.assertAlmostEqual(s_hid_1d.glow_run_rgb_lin[2], 5.0, places=4)
+        self.assertAlmostEqual(s_hid_1d.glow_run_rgb_lin[0], 5.0 * lights.LAMP_COLOUR[lights.XENON][0], places=4)
+        self.assertAlmostEqual(s_hid_1d.glow_rgb_lin[2], 10.0, places=4)
+
+        # 4. Zeroed secondary bulb in Forza ShaderSettings.xml stays off (AUD_RS4_06, VW_Beetle_04, Viper ACR-X)
+        s_zero = ls.backing_spec(
+            "hidhead",
+            {"hidhead": {"hidheadlightcolor": (0.0, 0.0, 0.0, 1.0)}},
+            fm4=False,
+            dsf_type=0x01,
+            dsf_colour=9,
+        )
+        self.assertEqual(s_zero.glow_rgb_lin, (0.0, 0.0, 0.0))
+        self.assertEqual(s_zero.glow_run_rgb_lin, (0.0, 0.0, 0.0))
+        self.assertEqual(s_zero.inv_slot_scale, 0.0)
+
+        # 5. lights_gls_hidhead uses XENON, lights_gls_oldhead uses WHITE
+        s_gls_hid = ls.backing_spec("lights_gls_hidhead", {}, fm4=False, dsf_type=0x1D, dsf_colour=8)
+        self.assertGreater(s_gls_hid.glow_run_rgb_lin[2], s_gls_hid.glow_run_rgb_lin[0])
+        s_gls_old = ls.backing_spec("lights_gls_oldhead", {}, fm4=False, dsf_type=0x1D, dsf_colour=8)
+        self.assertGreater(s_gls_old.glow_run_rgb_lin[0], s_gls_old.glow_run_rgb_lin[2])
 
     def test_car_render_backing_and_glass_preserve_hdr_and_two_state(self) -> None:
         """car_render FORZA_LampBacking writes unclamped HDR (> 6) and transitions two-state running->brake."""

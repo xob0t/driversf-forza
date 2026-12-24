@@ -946,11 +946,6 @@ _RUNNING_ONLY_TECHS = frozenset(
         "drlred",
         "drlorange",
         "slorange",
-        "oldhead",
-        "hidhead",
-        "xenonhead",
-        "lights_gls_oldhead",
-        "lights_gls_hidhead",
     }
 )
 _TWO_STATE_TAIL_TECHS = frozenset({"taillight2s", "lights_gls_taillight2s", "lindtailside", "rindtailside"})
@@ -983,6 +978,37 @@ def _r3(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
     return (round(max(0.0, float(rgb[0])), 5), round(max(0.0, float(rgb[1])), 5), round(max(0.0, float(rgb[2])), 5))
 
 
+def _resolve_fh1_head_glow(
+    t: str, fl, inv_scale: float, run_frac: float
+) -> tuple[int, float, tuple[float, float, float], tuple[float, float, float], float]:
+    """Resolve DSF-calibrated glow for FH1 low-beam headlamp emitters (`FH1_HEAD_EMITTER_TECHS`).
+
+    FH1 low-beam emitters (`dynamicLights2.x`) are off by day (`SwitchOnLights = 0`,
+    `TimeOfDayA.xml`) and authored for FH1's per-channel Hable filmic tone mapper with
+    +2.1 EV night exposure (`TimeOfDay.xml`), so their raw linear RGBs turn orange,
+    purple-blue, or pink under DSF's luminance-preserving ClearDay Reinhard (`2F0359F4`).
+    Keep Forza's disabled-bulb check (`max <= 0`, e.g. AUD_RS4_06 `hidhead`, VW_Beetle_04
+    `oldhead`, DOD_ViperSRT10ACRX_12 `oldhead`) and `tex.a` mask (`mask_mode = 0`), and emit
+    DSF's headlamp colour (`Driver.exe` `0x008E6F00`, halogen `WHITE` vs xenon `XENON`) at
+    DSF's `0x01` full-headlight level (`VEH_COLOUR_BOOST * TYPE_SCALE[0x01]`, `0x00F3FB68`)
+    and `0x1D` daytime running level (`VEH_COLOUR_BOOST * RUNNING_LEVEL[0x1D]`, `0x008E6C80`).
+    See `research/lights.md`, "FH1 headlamp colour and daytime level".
+    """
+    from dsfforza.convert import lights
+    from dsfforza.harness import forza_render as fr
+
+    if max(fl.glow_color(fr._FH1_SIMPLE_GLOW[t][0])) <= 0.0:
+        return 0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
+    col = lights.LAMP_COLOUR[lights.TECHNIQUE_COLOUR.get(t, lights.WHITE)]
+    full_scale = lights.VEH_COLOUR_BOOST * float(lights.TYPE_SCALE[0x01])
+    full_glow = tuple(full_scale * float(c) for c in col)
+    if run_frac > 0.0:
+        run_scale = lights.VEH_COLOUR_BOOST * float(lights.RUNNING_LEVEL[0x1D])
+        run_glow = tuple(run_scale * float(c) for c in col)
+        return 0, inv_scale, full_glow, run_glow, run_frac
+    return 0, inv_scale, full_glow, (0.0, 0.0, 0.0), 0.0
+
+
 def _resolve_fh1_emitter_glow(
     t: str, fl, dsf_type: int | None, dsf_colour: int | None, inv_scale: float, run_frac: float
 ) -> tuple[int, float, tuple[float, float, float], tuple[float, float, float], float]:
@@ -993,6 +1019,8 @@ def _resolve_fh1_emitter_glow(
         # DSF has no high-beam state, and all 66 Forza `fullbeam` cars have separate low-beam
         # emitters (`oldhead`/`hidhead`/`xenonhead`/`head_light`). Keep `fullbeam` passive.
         return 0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
+    if t in FH1_HEAD_EMITTER_TECHS:
+        return _resolve_fh1_head_glow(t, fl, inv_scale, run_frac)
     if t in _TWO_STATE_TAIL_TECHS:
         if t in ("lindtailside", "rindtailside") and dsf_type in (0x04, 0x05):
             return 0, inv_scale, fl.glow_color("indicatorredlightcolor"), (0.0, 0.0, 0.0), 0.0
