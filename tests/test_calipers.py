@@ -187,10 +187,10 @@ def test_capability():
 
 
 def test_caliper_sky():
-    # Front-facing plane above the upright. The stationary arch blocks
-    # the same rays on every turn, even when the wheel blocks them too.
+    # Front-facing plane above the upright (wide enough to cover grazing hemisphere rays).
+    # The stationary arch blocks the same rays on every turn, even when the wheel blocks them too.
     empty = np.empty((0, 3, 3))
-    roof = np.array([[[-10, 1, -10], [10, 1, -10], [0, 1, 10]]], float)
+    roof = np.array([[[-100, 1, -100], [100, 1, -100], [0, 1, 100]]], float)
     p = np.zeros((3, 3))
     n = np.array([[0, 1, 0], [0, -1, 0], [0, 1, 0]])
     np.testing.assert_array_equal(calipers._sky(p, n, empty, empty), [1, 0, 1])

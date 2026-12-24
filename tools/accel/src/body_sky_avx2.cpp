@@ -1418,16 +1418,16 @@ int32_t query_range_avx2(
     const double inv_rays = 1.0 / static_cast<double>(n_rays);
     const CompactTri* tdata = view.tris;
 
-    int32_t order_stack[128];
-    int32_t lf_stack[128];
-    int32_t lb_stack[128];
+    int32_t order_stack[256];
+    int32_t lf_stack[256];
+    int32_t lb_stack[256];
     size_t ray_bytes = 0;
-    if (n_rays > 128 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
+    if (n_rays > 256 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
         return -1;
     }
-    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_front = n_rays <= 128 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_back = n_rays <= 128 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* ray_order = n_rays <= 256 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_front = n_rays <= 256 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_back = n_rays <= 256 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
     if (!ray_order || !last_front || !last_back) {
         if (ray_order != order_stack) std::free(ray_order);
         if (last_front != lf_stack) std::free(last_front);
@@ -1477,18 +1477,8 @@ int32_t query_range_avx2(
         const __m256 voz = _mm256_set1_ps(static_cast<float>(orig.z));
         const __m256 vo_l1 = _mm256_set1_ps(static_cast<float>(o_l1_d));
 
-        const double hx = std::fabs(nx) < 0.9 ? 1.0 : 0.0;
-        const double hy = std::fabs(nx) < 0.9 ? 0.0 : 1.0;
-        double tx = -nz * hy;
-        double ty = nz * hx;
-        double tz = nx * hy - ny * hx;
-        const double tl = std::sqrt(tx * tx + ty * ty + tz * tz);
-        tx /= tl;
-        ty /= tl;
-        tz /= tl;
-        const double btx = ny * tz - nz * ty;
-        const double bty = nz * tx - nx * tz;
-        const double btz = nx * ty - ny * tx;
+        double tx, ty, tz, btx, bty, btz;
+        build_tangent_basis(nx, ny, nz, tx, ty, tz, btx, bty, btz);
 
         int32_t open_sky = 0;
         int32_t na = 0;
@@ -1614,18 +1604,18 @@ int32_t query_range_union_avx2(
     constexpr double T_MIN = 1e-6;
     const double inf_d = std::numeric_limits<double>::infinity();
     const double inv_rays = 1.0 / static_cast<double>(n_rays);
-    int32_t order_stack[128];
-    int32_t lf_b_stack[128], lb_b_stack[128];
-    int32_t lf_e_stack[128], lb_e_stack[128];
+    int32_t order_stack[256];
+    int32_t lf_b_stack[256], lb_b_stack[256];
+    int32_t lf_e_stack[256], lb_e_stack[256];
     size_t ray_bytes = 0;
-    if (n_rays > 128 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
+    if (n_rays > 256 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
         return -1;
     }
-    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lf_b = n_rays <= 128 ? lf_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lb_b = n_rays <= 128 ? lb_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* ray_order = n_rays <= 256 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lf_b = n_rays <= 256 ? lf_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lb_b = n_rays <= 256 ? lb_b_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lf_e = n_rays <= 256 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lb_e = n_rays <= 256 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
     if (!ray_order || !lf_b || !lb_b || !lf_e || !lb_e) {
         if (ray_order != order_stack) std::free(ray_order);
         if (lf_b != lf_b_stack) std::free(lf_b);
@@ -1675,18 +1665,8 @@ int32_t query_range_union_avx2(
         const __m256 voz = _mm256_set1_ps(static_cast<float>(orig.z));
         const __m256 vo_l1 = _mm256_set1_ps(static_cast<float>(o_l1_d));
 
-        const double hx = std::fabs(nx) < 0.9 ? 1.0 : 0.0;
-        const double hy = std::fabs(nx) < 0.9 ? 0.0 : 1.0;
-        double tx = -nz * hy;
-        double ty = nz * hx;
-        double tz = nx * hy - ny * hx;
-        const double tl = std::sqrt(tx * tx + ty * ty + tz * tz);
-        tx /= tl;
-        ty /= tl;
-        tz /= tl;
-        const double btx = ny * tz - nz * ty;
-        const double bty = nz * tx - nx * tz;
-        const double btz = nx * ty - ny * tx;
+        double tx, ty, tz, btx, bty, btz;
+        build_tangent_basis(nx, ny, nz, tx, ty, tz, btx, bty, btz);
 
         int32_t open_sky = 0;
         int32_t na = 0;

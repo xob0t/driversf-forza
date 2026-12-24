@@ -31,6 +31,46 @@ inline Vec3 cross3(Vec3 a, Vec3 b) {
 
 inline double dot3(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
+// Smooth right-handed orthonormal tangent basis (Duff et al. 2017 / Frisvad 2012)
+// with its single singularity at n = (0, -1, 0), where no cosine-hemisphere ray
+// points above the horizon (d_y <= 0). For n_y < 0, evaluates 1 + n_y = (n_x^2 + n_z^2) / (1 - n_y)
+// to avoid catastrophic cancellation near n_y = -1. Matches vertices._tangent_basis IEEE-754 order.
+inline void build_tangent_basis(
+    double nx, double ny, double nz,
+    double& tx, double& ty, double& tz,
+    double& btx, double& bty, double& btz
+) {
+    if (ny >= 0.0) {
+        const double a = -1.0 / (1.0 + ny);
+        const double b = (nx * nz) * a;
+        tx = 1.0 + (nx * nx) * a;
+        ty = -nx;
+        tz = b;
+        btx = -b;
+        bty = nz;
+        btz = -(1.0 + (nz * nz) * a);
+    } else {
+        const double r2 = nx * nx + nz * nz;
+        if (r2 > 1e-24) {
+            const double a = -(1.0 - ny) / r2;
+            const double b = (nx * nz) * a;
+            tx = 1.0 + (nx * nx) * a;
+            ty = -nx;
+            tz = b;
+            btx = -b;
+            bty = nz;
+            btz = -(1.0 + (nz * nz) * a);
+        } else {
+            tx = 1.0;
+            ty = 0.0;
+            tz = 0.0;
+            btx = 0.0;
+            bty = 0.0;
+            btz = 1.0;
+        }
+    }
+}
+
 inline double neumaier3(double a, double b, double c) {
     double total = a;
     double comp = 0.0;

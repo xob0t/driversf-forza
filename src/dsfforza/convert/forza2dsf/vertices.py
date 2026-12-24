@@ -131,22 +131,30 @@ def encode_vertices_batch(stride: int, pos, uv0, uv1, normal, s9_list: list[byte
 #
 # `body_sky` / `body_skies` bakes this sky-visibility integral on Forza's own
 # geometry via a solid entry-before-exit BVH ray trace (`dsff_body_sky` in
-# tools/accel/src/body_sky.cpp; #597, #895): an upward ray is occluded iff it
+# tools/accel/src/body_sky.cpp; #597, #895, #975): an upward ray is occluded iff it
 # enters a front face (`det > 1e-12`) and subsequently exits a back face
 # (`det < -1e-12`, `min_t_front < max_t_back`). Requiring solid exit after entry
 # ignores coarse inward-facing underside/inner liners poking 0.1-2 mm outside
 # curved outer skins (lone front hits with open sky beyond, or grazing backface
 # then poking liner `[B, F]`) while preserving occlusion from every real solid
-# occluder (`[F, B]`). This removes reliance on Forza's L=1 SH bytes
-# (`extra4`/`extra8`, inferred to carry multi-bounce PRT) and handles pools
-# without valid AO bytes (FM4 glass and lamp housings) uniformly.
+# occluder (`[F, B]`). A smooth right-handed orthonormal tangent frame (Duff et
+# al. 2017 / Frisvad 2012, single singularity at `n_y = -1` where all rays point
+# below the horizon) and 256 cosine-weighted Fibonacci rays prevent coarse
+# quantization and tangent-frame seams on curved low-visibility surfaces
+# (steering wheels, A-pillars, dashboard brows, door cards, recessed bodywork;
+# #975). This removes reliance on Forza's L=1 SH bytes (`extra4`/`extra8`,
+# inferred to carry multi-bounce PRT) and handles pools without valid AO bytes
+# (FM4 glass and lamp housings) uniformly.
 # `vertex_sky` stays as the per-vertex analytical fallback (Forza AO x (1 + n_y) / 2,
 # open default 1.0 matching vanilla exterior glass) for standalone callers without
 # scene geometry.
 FORZA_AO_FULL = 105  # Forza PRT c0 byte (~105..107 / 127) for a fully open vertex
 DEFAULT_AO = 1.0  # open-hemisphere sky factor when no AO byte is present (vanilla exterior glass median 0.961)
 SKY_FLOOR, SKY_RANGE = 0.0, 1.0  # cosine-weighted sky visibility above the horizon: (1 + n_y) / 2
-BODY_SKY_RAYS = 32  # cosine-weighted Fibonacci hemisphere directions (RMSE 0.025 vs 256 rays)
+# 256 cosine-weighted Fibonacci hemisphere directions: RMSE ~0.006 vs 2048-ray ground truth,
+# 0.00% false zeros on lit cabin surfaces (true sky >= 0.015), eliminating 32-ray polygonal
+# banding inside closed cabins and exterior recesses (research/wheels.md, #975).
+BODY_SKY_RAYS = 256
 # Ray-origin offset along unit normal (0.1 mm): just above one carbin int16 position quantum
 # (~5 m / 65535 ~= 7.6e-5 m across a full-length body pool), clearing quantized seams without
 # skipping real panels separated by 1-2 mm (research/wheels.md).
@@ -588,16 +596,26 @@ def _trace_packet_bvh_solid(bvh, rox, roy, roz, dx, dy, dz, *, any_two_sided: bo
 
 
 def _tangent_basis(n_ok, nl):
-    """Unit normal and orthonormal tangent basis matching body_sky.cpp IEEE-754 order."""
+    """Unit normal and smooth orthonormal tangent basis (Duff et al. 2017 / Frisvad 2012,
+    singularity at n_y = -1 where no cosine-hemisphere ray points above the horizon; for
+    n_y < 0 uses 1 + n_y = (n_x^2 + n_z^2) / (1 - n_y) to avoid cancellation), matching
+    body_sky_internal.h IEEE-754 order."""
     import numpy as np
 
     nx, ny, nz = n_ok[:, 0] / nl, n_ok[:, 1] / nl, n_ok[:, 2] / nl
-    lt = np.abs(nx) < 0.9
-    hx, hy = np.where(lt, 1.0, 0.0), np.where(lt, 0.0, 1.0)
-    tx, ty, tz = -nz * hy, nz * hx, nx * hy - ny * hx
-    tl = np.sqrt((tx * tx + ty * ty) + tz * tz)
-    tx, ty, tz = tx / tl, ty / tl, tz / tl
-    btx, bty, btz = ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx
+    upper = ny >= 0.0
+    r2 = nx * nx + nz * nz
+    ok = upper | (r2 > 1e-24)
+    a_up = -1.0 / np.where(upper, 1.0 + ny, 1.0)
+    a_dn = -(1.0 - ny) / np.where(~upper & (r2 > 1e-24), r2, 1.0)
+    a = np.where(upper, a_up, np.where(r2 > 1e-24, a_dn, 0.0))
+    b = (nx * nz) * a
+    tx = np.where(ok, 1.0 + (nx * nx) * a, 1.0)
+    ty = np.where(ok, -nx, 0.0)
+    tz = np.where(ok, b, 0.0)
+    btx = np.where(ok, -b, 0.0)
+    bty = np.where(ok, nz, 0.0)
+    btz = np.where(ok, -(1.0 + (nz * nz) * a), 1.0)
     return nx, ny, nz, tx, ty, tz, btx, bty, btz
 
 

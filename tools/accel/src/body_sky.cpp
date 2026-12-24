@@ -1895,17 +1895,17 @@ static int32_t body_sky_query_range_impl(
     constexpr double T_MIN = 1e-6;
     const double inf_d = std::numeric_limits<double>::infinity();
 
-    int32_t order_stack[128];
-    int32_t lf_stack[128], lb_stack[128], lf_e_stack[128], lb_e_stack[128];
+    int32_t order_stack[256];
+    int32_t lf_stack[256], lb_stack[256], lf_e_stack[256], lb_e_stack[256];
     size_t ray_bytes = 0;
-    if (n_rays > 128 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
+    if (n_rays > 256 && !dsff_mul_size(static_cast<uint64_t>(n_rays), sizeof(int32_t), ray_bytes)) {
         return -1;
     }
-    int32_t* ray_order = n_rays <= 128 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_front = n_rays <= 128 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* last_back = n_rays <= 128 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lf_e = n_rays <= 128 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
-    int32_t* lb_e = n_rays <= 128 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* ray_order = n_rays <= 256 ? order_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_front = n_rays <= 256 ? lf_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* last_back = n_rays <= 256 ? lb_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lf_e = n_rays <= 256 ? lf_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
+    int32_t* lb_e = n_rays <= 256 ? lb_e_stack : static_cast<int32_t*>(std::malloc(ray_bytes));
     if (!ray_order || !last_front || !last_back || !lf_e || !lb_e) {
         if (ray_order != order_stack) std::free(ray_order);
         if (last_front != lf_stack) std::free(last_front);
@@ -1929,13 +1929,6 @@ static int32_t body_sky_query_range_impl(
     int32_t r_orig[32];
     double r_min_tf[32], r_max_tb[32];
     const CompactTri* base_tdata = bvh.tris.data;
-#else
-    int32_t last_front_arr[64];
-    int32_t last_back_arr[64];
-    for (int i = 0; i < 64; ++i) {
-        last_front_arr[i] = -1;
-        last_back_arr[i] = -1;
-    }
 #endif
 
     for (int64_t oi = v_begin; oi < v_end; ++oi) {
@@ -1969,18 +1962,8 @@ static int32_t body_sky_query_range_impl(
         const bool orig_ok_f32 = o_l1_d < 1e4;
         const float o_l1 = static_cast<float>(o_l1_d);
 
-        const double hx = std::fabs(nx) < 0.9 ? 1.0 : 0.0;
-        const double hy = std::fabs(nx) < 0.9 ? 0.0 : 1.0;
-        double tx = -nz * hy;
-        double ty = nz * hx;
-        double tz = nx * hy - ny * hx;
-        const double tl = std::sqrt(tx * tx + ty * ty + tz * tz);
-        tx /= tl;
-        ty /= tl;
-        tz /= tl;
-        const double btx = ny * tz - nz * ty;
-        const double bty = nz * tx - nx * tz;
-        const double btz = nx * ty - ny * tx;
+        double tx, ty, tz, btx, bty, btz;
+        dsff_sky::build_tangent_basis(nx, ny, nz, tx, ty, tz, btx, bty, btz);
 
         int32_t open_sky = 0;
 #if DSFF_HAS_SSE2
@@ -2082,8 +2065,8 @@ static int32_t body_sky_query_range_impl(
                 blocked = extra_bvh->solid_hit_scalar(orig, dir, ox, oy, oz, T_MIN, min_tf, max_tb, dlf, dlb);
             }
             if (!blocked) {
-                int32_t& lf = last_front_arr[r & 63];
-                int32_t& lb = last_back_arr[r & 63];
+                int32_t& lf = last_front[r];
+                int32_t& lb = last_back[r];
                 blocked = bvh.solid_hit_scalar(orig, dir, ox, oy, oz, T_MIN, min_tf, max_tb, lf, lb);
             }
             if (!blocked) ++open_sky;

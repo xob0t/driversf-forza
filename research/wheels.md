@@ -1408,12 +1408,58 @@ parts and blur discs; including body tyre pieces on hosts 119, 208, 215, 217; cl
       -Views fq,nose,left,right`, both `stage=finished crashed=False`) confirmed all four charcoal
       hood blotches on white `FER_355Berlinetta_94` and the nose roundel halo on silver `BMW_M6_13`
       are eliminated in game, with clean sides and interiors on both cars.
-- **CPU cost:** Native `dsff_body_sky` (ABI 8, binned-SAH compact BVH) takes `0.27–0.36 s` per
-  car for all four body LODs (`1, 3, 4, 5`) combined (`NIS_370Z_10` `0.271 s` body, `1.235 s`
-  full uncropped cockpit against body+cockpit). Pure-NumPy packet-BVH fallback (`_body_sky_py`,
-  bit-for-bit identical) takes `6.872 s` on `NIS_370Z_10` body (4 LODs) and `32.804 s` on the
-  full cockpit; a complete end-to-end `DSFFORZA_NO_ACCEL=1` single-car `port_batch build` of
-  `NIS_370Z_10` finishes in `210 s` convert / `259 s` total (well under the 45-min batch timeout).
+- **Smooth tangent frame & 256-ray convergence (#975, confirmed-static & confirmed-runtime):**
+  Under `BODY_SKY_RAYS = 32` and the discontinuous `_tangent_basis` (`|n_x| < 0.9` 90° flip),
+  closed cabins (where roof/pillars/dash block 85–100% of the upper hemisphere) quantized `s0.w`
+  to 0–4/32 steps with 100% p90 relative error on lit dark surfaces (`0.005 < V_sky < 0.20`),
+  `3.24%` median false zeros (`V_sky >= 0.015` clamped to `0.000`), and `|n_x| = 0.9` seams
+  crossing A-pillars, door cards, steering-wheel sides, and fenders (`mean 0.0333 / p99 0.1250 /
+  max 0.1562` across a `0.002` normal step at `|n_x| = 0.9`), producing polygonal dark shading
+  blotches in game (`DOD_ChargerSRT8_06`, `CHR_JeepGCSRT8_09`, `OLD_442_69`, `CHE_ImpalaSS_96`,
+  `LAM_LP7004_12`).
+  - **Vanilla kind-1 interior check (147 vanilla `_Interior` meshes in `dngvehicles.sp`):**
+    median zero-sky `4.70%` (IQR `2.32..7.00%`), median `s0.w = 0.160`, dropping smoothly to
+    `p50 = 0.014` on downward faces (`n_y in [-1.0, -0.8]`). On 8 vanilla kind-1 interiors,
+    direct sky visibility matches vanilla best (`r = 0.72..0.85`); 1-bounce diffuse skylight
+    (unconstrained `corr(gt - e0, b1) = 0.02..0.20`, does not improve `r` or MAE, overshoots
+    downward faces `0.015 -> 0.049`) and gamma encoding (`r` degrades, MAE worsens) are ruled out.
+  - **Derived fix (`vertices.py`, `body_sky_internal.h`, `body_sky.cpp`, `body_sky_avx2.cpp`, ABI 17):**
+    1. Replace the `|n_x| < 0.9` flip with a smooth right-handed Duff/Frisvad orthonormal basis
+       whose single singularity sits at `n = (0, -1, 0)` (where no cosine-hemisphere ray has
+       `d_y > 0`, using `1 + n_y = (n_x^2 + n_z^2) / (1 - n_y)` for `n_y < 0` to avoid
+       cancellation; zero discontinuity anywhere `sky > 0`, cutting the `|n_x| = 0.9` jump by
+       `8.5x` to `mean 0.0039 / p99 0.0156`).
+    2. Raise `BODY_SKY_RAYS` uniformly from `32` to `256` (stack buffers in `body_sky.cpp` /
+       `body_sky_avx2.cpp` raised `128 -> 256`; bit-for-bit C++ AVX2/SSE2 vs pure-NumPy parity:
+       `0` diffs across 2,000 `DOD_ChargerSRT8_06` vertices at 32/128/256 rays).
+  - **30-car cockpit survey (15 FM4 + 15 FH1, 2,500 vertices/car vs 2,048-ray reference):**
+    median zero-sky drops `17.26% -> 8.44%` (steering wheels `9.2..16.9% -> 2.2..5.6%`, matching
+    vanilla's `2.3..7.0%` IQR), false zeros (`V_sky >= 0.015 -> 0`) drop median `3.24% -> 0.00%`
+    (max `5.28% -> 0.04%`, 29/30 cars at `0.00%`), RMSE drops `4.4x` (`0.0279 -> 0.0063`), and
+    p99 error drops `0.0811 -> 0.0183` (max `0.0942 -> 0.0215`). Exterior LOD-1 `body` RMSE vs
+    512 rays drops `0.025 -> 0.006`, with shadowed-recess zeros (`10–20%` at 32r) eliminated.
+  - **Paired 5-car build, `render_compare diff`, and VM 1 verification (confirmed-runtime):**
+    Built `DOD_ChargerSRT8_06` (ID 1), `CHR_JeepGCSRT8_09` (ID 2), `OLD_442_69` (ID 3),
+    `CHE_ImpalaSS_96` (ID 4), and `LAM_LP7004_12` (ID 5) before (`4fbe8026`, `out/before`, 5/5
+    lint ok) vs after (`ab032859`, `out/after`, 5/5 lint ok, `15–26 s`/car at Idle priority).
+    Vertex audit confirms 100% identical XYZ across all 5 cars x int/ext/full, with kind-1
+    zero-sky cut more than in half (`15.3 -> 6.8%`, `20.1 -> 9.1%`, `16.0 -> 7.1%`,
+    `18.1 -> 8.1%`, `20.0 -> 10.6%`). `render_compare diff` (`out/rc/interior-sky-975`) reported
+    `5 changed (3 drawn differently, 2 alike), 0 unchanged`: `DOD_ChargerSRT8_06` `2.02 -> 1.207`
+    (`cabin rear day_lit 9%; cabin rear day 9%; added side day 8%` — spoiler underside, chase
+    cabin, calipers), `OLD_442_69` `4.261 -> 4.454` (`trims cockpit day 4%` — gauge pods),
+    `CHR_JeepGCSRT8_09` `1.952 -> 1.986` (`added side day 2%` — calipers/recesses),
+    `CHE_ImpalaSS_96` `0.541 -> 0.541`, `LAM_LP7004_12` `0.716 -> 0.716`. Paired headless VM 1
+    probe (`vm1-20261224-192644` before vs `vm1-20261224-193016` after; `-ProbeIds '1,2,3,4,5'
+    -ShotSeconds 3 -WaitSeconds 360 -Asi out\asi\dsfcars.asi`, both `stage=finished
+    crashed=False`) confirmed polygonal dark shading blotches on steering wheel rims, dashboard
+    brows, gauge pods, and A-pillars are eliminated in game across all 5 cars.
+- **CPU cost:** Native AVX2 `dsff_body_sky` (ABI 17, 256 rays) takes `0.726 s` 1-thread /
+  `0.177 s` 4-thread on `NIS_370Z_10` body (4 LODs, 23,280 unique verts), and `2.87–3.78 s`
+  1-thread on full 52k–61k-vertex cockpits (`DOD_ChargerSRT8_06`, `CHR_JeepGCSRT8_09`); full
+  end-to-end `port_batch build` at Idle priority finishes in `15–26 s`/car. Earlier 32-ray
+  pure-NumPy fallback (`_body_sky_py`, bit-for-bit identical) took `6.872 s` body / `32.804 s`
+  cockpit on `NIS_370Z_10` (`210 s` convert / `259 s` total).
 
 ### Converted body survey & in-game check (#597, confirmed-runtime)
 
@@ -1562,7 +1608,7 @@ limit), **tooling** (surveys/checks only).
 | `axle_fits`: wheel scaling to `Data_Car` tyre | clamped `0.6..1.6` width, `0.77..1.3` radial | unclamped | Forza draws its wheel at exact `Data_Car` size. Roster radial `0.865..1.202` (never clamped), axial `0.637..1.654` (clamped only on rear of `AST_007_AMRLola_09`, `AST_6_AMRLola_11`, `AUD_2_R15TDI_09`: +12.2 / +12.2 / +10.8 mm wider, hubs 6.1 / 6.1 / 5.4 mm inboard; outer wall unchanged) |
 | `car.arch_fit` track/ride-height source selection (#526) | `wheel_fit.VANILLA_BAND` (vanilla 5th–95th percentiles) | coherent per-source pose, coverage first then strict lexicographic containment violation (`gap`, `lateral`) and arch alignment (`\|lateral\| + \|dy\|`), zero tie tolerance | Pure tyre-to-own-arch geometry on Forza's body; 721-car roster (192 disagreeing): 134/192 pick gamedb, 85 cars change vs master (83 MAXData -> gamedb, 2 gamedb -> MAXData), 6 listed misses ("Track and ride height per car") |
 | Wheel sky (#525) | open 0.64, side share 0.5 | open 0.5, body visibility integrated per ray | Cosine sky and the port's own arches at every hub sharing the part ("Wheel sky term") |
-| Body sky (#597, #895) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | solid entry-before-exit BVH ray-traced sky visibility `body_sky` (32 cosine rays, `d_y > 0`, `min_t_front < max_t_back`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, 8 matched cockpits, and 721-car roster survey ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
+| Body sky (#597, #895, #975) | `ForzaAO * (0.25 + 0.55 * (1 + n_y)/2)`, `DEFAULT_AO = 0.8` | solid entry-before-exit BVH ray-traced sky visibility `body_sky` (256 cosine rays, smooth `-Y`-pole ONB, `d_y > 0`, `min_t_front < max_t_back`, glass excluded); fallback `SKY_FLOOR = 0`, `SKY_RANGE = 1`, `DEFAULT_AO = 1` | Vanilla's body bake across 140 exteriors, 147 vanilla interiors, 16 ray-traced vanilla cars, 19 matched vanilla/Forza pairs, 8 matched cockpits, 721-car exterior & 30-car cockpit surveys ("Vanilla's body bake", "Forza's PRT bytes and body sky derivation") |
 | Blur disc texels (#560, #407) | Forza's `wheel2.xds` over a grey backdrop 60, x rim PaintScale; UV0 Forza's planar picture map (`blur_picture_map`) | red the converted rim's rotational mean (rims off the atlas at their GLOBAL_Tyre swatch), tint its chroma; UV0 the vanilla disc map | `forza-lamps-blur-re.md` 2.4 and the decoded GPCH 120 ("Speed blur") |
 | Blur disc sky (#407) | `WHEEL_BLUR_SKY` 0.9 (vanilla discs' 0.9..1.0, a 370Z shot) | the rim's sky weighted by its drawn luminance, least squares on the dish's rings (`wheel_blur_skies`) | the light function is affine in the sky (GPCH 120/124, "What the engine does with `s0.w`"); roster lit ratio 2.57 -> 0.997 ("Speed blur") |
 | Blur disc texel green & params (#700) | `WHEEL_BLUR_GLOSS` 0.44 x red; cloned vanilla `SpokeDisc` params unchanged | per-ring linear `tex.g(r)` + cloned MACO's `g_hSpecularPower`, `g_hReflectionAmount`, `g_fCubemapFresnelMin`, `g_hReflectionFresnelBias` (`wheel_blur_gloss`) | GPCH 120 shader + `Driver.exe` `0xbc017e` -> `0xbc3b2c` sRGB decode + rim's own drawn `GlossMaterial` / `Chassis` / `GLOBAL_Tyre` terms ("Speed blur") |
