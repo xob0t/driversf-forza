@@ -480,8 +480,12 @@ async function opfsWriteFile(root, relPath, bytes) {
     const writable = await fh.createWritable();
     try {
       await writable.write(bytes);
-    } finally {
       await writable.close();
+    } catch (err) {
+      if (typeof writable.abort === "function") {
+        await writable.abort().catch(() => {});
+      }
+      throw err;
     }
   }
 }
@@ -1167,16 +1171,16 @@ async function initPyodide(id, { manifest, baseUrl }) {
 
   sendProgress(id, "boot", `Loading Pyodide ${runtimeInfo.pyodideVersion}...`);
   const { loadPyodide } = await import(new URL("pyodide.mjs", indexURL).href);
-  py = await loadPyodide({
+  const instance = await loadPyodide({
     indexURL,
     stdout: (line) => self.postMessage({ type: "log", id, stream: "stdout", line }),
     stderr: (line) => self.postMessage({ type: "log", id, stream: "stderr", line }),
   });
 
   sendProgress(id, "packages", "Loading NumPy, Pillow...");
-  await py.loadPackage(["numpy", "pillow"]);
+  await instance.loadPackage(["numpy", "pillow"]);
 
-  const FS = py.FS;
+  const FS = instance.FS;
   FS.mkdirTree("/repo/web");
   FS.mkdirTree("/repo/out/cache");
   FS.mkdirTree("/repo/out/accel");
@@ -1193,7 +1197,7 @@ async function initPyodide(id, { manifest, baseUrl }) {
   if (!unpackedFast) {
     FS.writeFile("/tmp/dsfforza.zip", zipRes.bytes);
   }
-  py.runPython(`
+  instance.runPython(`
 import sys, types
 ${unpackedFast ? "" : 'import zipfile\nwith zipfile.ZipFile("/tmp/dsfforza.zip") as z:\n    z.extractall("/repo")\n'}for p in ("/repo/src", "/repo/web"):
     if p not in sys.path:
@@ -1231,7 +1235,7 @@ if "threadpoolctl" not in sys.modules:
         if (stampBytes) {
           FS.writeFile("/repo/out/accel/dsff_accel.wasm.build.json", stampBytes);
         }
-        await py._module.loadDynamicLibrary("/repo/out/accel/dsff_accel.so", {
+        await instance._module.loadDynamicLibrary("/repo/out/accel/dsff_accel.so", {
           loadAsync: true,
           global: false,
           nodelete: true,
@@ -1256,6 +1260,7 @@ if "threadpoolctl" not in sys.modules:
   sendProgress(id, "cache", "Restoring shared caches from OPFS...");
   await syncFromOpfs(FS);
 
+  py = instance;
   return { ok: true, runtime: runtimeInfo };
 }
 
