@@ -121,14 +121,90 @@ Structure (checked on Desanne 266, 227, 147, 229, 130, 62):
   driven car deforms and swings like the full entry. Extra parts are front/rear suspension
   (records 31, 63), a small gauge-record part, and the wheel, linked via UPVH LOD links.
 
-## Hypotheses (not traced in the exe)
+## Hinge `(limit, param)` and panel body `mass` (`Driver.exe` 1.04, confirmed-static)
 
-1. The CPU sets `g_v4PerPanelData[model].x` from impacts on the panel's collision box and
-   `g_PanelTransforms[slot]` from its hinge (`param` likely break-off threshold: 4000 bumpers,
-   24/15 bonnet/boot) or detached debris body. Doors/wings have `limit 0` yet swing wide under
-   `forceOpenPanels` (confirmed-runtime); the meaning of `limit 0` is untraced.
-2. Detached panels draw from their own MODL part.
-3. Glass crack state (confirmed-static): damage-aware glass programs (SSIC 47, 50, 55, 61, 63)
+Exhaustive static RE of all readers of `spec+0x4868` / `obj+0xAB4` (`hinges`, stride `0x30`) and
+`spec+0x4864` / `obj+0xAB0` (`bodies`, stride `0xB0`) in `Driver.exe` 1.04 (`0089A8E0`, `0089AAE0`,
+`0089BC80`, `0089C330`, `0089B140`, `0089B790`, `0089D650`, `008716E0`, `0087EC50`, `0087E9E0`,
+`0086FAF0`, `00BE6C50..00BE6E70`, `00BD1440`, `00BD14E0`, `00C1DF30`, `00C1E080`), checked against
+all 2,616 hinges and 3,462 bodies across the 150 vanilla UPVHs:
+
+### UPVH `hinges` (`+0x20` = `limit`, `+0x24` = `param`)
+
+Only two functions read `hinge +0x20` (`limit`) and one reads `hinge +0x24` (`param`) — both
+exclusively when a hinged damage panel enters damage state 3 (open / swinging, excluding roles
+`0x75`/`0x78`):
+
+- **`0089D0A4..0089D11B` (panel state-3 joint setup in `0089C330`):**
+  1. Calls `0089A8E0(role, &k, &c, &aero, &rest_tol)` to load hardcoded per-role joint defaults:
+     spring stiffness `k` (`+0x3BC`), viscous damping `c` (`+0x3C0`), aerodynamic wind coefficient
+     `aero` (`+0x3B8`, used by `00C1DF30` when vehicle speed `> 10 m/s`), and joint tolerance
+     (`+0x1C`).
+  2. Calls `0089AAE0(role, flag=1, &lo, &hi, &init, &off)` to load hardcoded per-role angular stops
+     in radians: lower limit `lo` (`+0x14`), upper limit `hi` (`+0x18`), initial angle `init`
+     (`+0x08`), and rest-angle offset `off` (`+0x24`).
+  3. Overwrites **`hi = hinge->limit`** (`+0x20`), clamps `init` to `[off + lo, off + hi]`
+     (`0040A340`), and overwrites **`k = hinge->param`** (`+0x24`).
+  4. In the joint solver `00C1E080..00C1E144` (mode `+0x3B4 == 1`), total hinge torque is:
+     `τ = (θ - θ_rest) * k + ω * c + τ_aero`, where `k` is **`hinge->param` (return-spring
+     stiffness, N·m/rad — NOT a break-off threshold)** and `τ_aero = sign(a) * a^2` from
+     `00C1DF30`.
+  5. For doors (`0087E9E0`: roles `31, 32, 52..57`), `0089D1AD` also applies an initial opening
+     angular velocity `+2.0 rad/s` (`0086FAF0 -> 00BE8DC0 -> joint +0x0C`).
+- **`0089BC80` (called by `008803D0`, e.g. `forceOpenPanels`):** reads `hinge->limit` (`+0x20`) in
+  state 3 as `hi` and sets `angle = (hi - lo) * open_fraction + off + lo`.
+- **`008716E0` (blow-off check):** reads `hinge +0x10` (`axis.x < 0`, rear-hinged lid) and joint
+  `lo`/`hi`/`off`/`angle`; if `|angle - (lo + off)| >= 0.8 * |(hi - lo)|` for `0.2 s`, detaches
+  the panel (`0089C330(..., state=4)`).
+- **Steering wheel (`1`), wheels (`type 2`), suspension (`188, 190`), hubs (`155, 156`), gauges
+  (`185`):** `limit` and `param` are never read at runtime (`00879406`, `0087A9DD`, `00873B39`,
+  `008756D0`, `0087B2CC`, `0087C933` read only `pivot` and `axis`).
+
+| Role (`0089AAE0` / `0089A8E0`) | `lo` (`+0x14`) | Engine `hi` | Vanilla `limit` (`+0x20`) | Engine `k` | Vanilla `param` (`+0x24`) | `c` / `aero` | Meaning |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `4` bonnet (140) | `-0.7697` (`-44.1°`) | `+0.5655` (`0.18π`) | `0.5655` (123/140) | `24.0` | `24.0` (140/140) | `1.0` / `2.0` | `76.5°` default arc; 17 exceptions are authored integer-degree arcs (`20°–45°`) from `-44.1°` |
+| `5` boot (124) | `-0.7697` (`-44.1°`) | `+0.5655` (`0.18π`) | `0.5655` (112/124) | `15.0` | `15.0` (123/124) | `8.0` / `0.1` | `76.5°` arc; 11 limit exceptions are authored integer-degree arcs (`5°–90°`), `sid=144` has `k=150` |
+| `31, 32, 52..55` doors (386) | `-0.7697` (`-44.1°`) | `+0.5655` | **`0.0` (386/386)** | `0.0` | **`0.0` (386/386)** | `9.0` / `1.5` | **`hi = 0.0` is the closed stop:** door swings strictly outward across `[-44.1°, 0°]` (`k=0` free-swinging) |
+| `33, 34` wings (214) | `-0.0785` (`-4.5°`) | `+0.0785` | **`0.0` (214/214)** | `3000.0` | **`0.0` (214/214)** | `90.0` / `0.5` | Swings outward across `[-4.5°, 0°]` with `k=0` (`off = -0.7069`) |
+| `35, 36` bumpers (260) | `-0.0314` (`-1.8°`) | `+0.1257` (`0.04π`) | `0.1257` (256/260) | `4000.0` | `4000.0` (260/260) | `90.0` / `0.1` | `9.0°` stiff arc (`off = -0.7540`); 4 exceptions are `30°` (`179`) and `5°` (`211, 212, 300`) |
+| `0` misc (43) | `-0.7697` (`-44.1°`) | `-0.6283` (`-0.2π`) | `-0.6283` (31/43) | `20.0` | `20.0` (33/43) | `9.0` / `0.5` | `8.1°` default; 10 animated/fixed `(0, 0)`, 2 `15°` (`214`) |
+| Other `type 1` (721) | — | `+0.5655` | `0.5655` (713/721) | `0.0` | `0.0` (721/721) | `9.0` / `1.5` | Exporter default `(0.18π, 0.0)`; `4` animated spoilers `124` use `(0, 0)` |
+| `type 2` wheels (624) | — | — | `0.0` (624/624) | — | `0.0` (624/624) | — | Unread by runtime |
+
+This resolves why doors with `limit = 0` swing wide: `0089AAE0` supplies `lo = -0.76969 rad`
+(`-44.1°`), and `limit = 0.0` sets the upper stop at the shut line (`0°`) so doors never swing into
+the cabin. `src/dsfforza/convert/damage/tree.py` exposes these confirmed-static defaults as
+`HINGE_ROLE_DEFAULTS` / `hinge_defaults(role, record_type=1)`.
+
+### UPVH `bodies` (`0xB0` bytes: transform, inertia, mass, damaged swap, pivot shift)
+
+- **`+0x00..+0x3F` (`4×4` matrix):** car-to-body rigid transform `[R_body, 0; -(c @ R_body), 1]`
+  read by `0089B140` (actor spawn), `00878A72` (`g_PanelTransforms`), `00880B2B` (impact hit test),
+  and `0089C330` (hinge setup).
+- **`+0x40..+0x4B` (`vec3 inertia`) & `+0x4C` (`f32 mass`):** passed directly to `00BD14E0`
+  (principal inertia) and `00BD1440` (stores `1/mass` at actor `+0xD0` and `mass` at `+0x3B0`) by
+  `0089B140` (`0089B3BB`/`0089B3CC`) and `0089B790` (`0089B7FC`/`0089B816`). On full detachment
+  (state 4), `0089D650..0089D71C` overrides mass and inertia for roles `37` (front structure), `39`,
+  and `14` to `1/3` of the vehicle's VO3D chassis mass and inertia (`spec +0x2960/+0x299C..+0x29A4`).
+- **Exact vanilla mass formula (3,462 / 3,462 = 100.0000% exact to float32 precision, max relative
+  error `0.0000%` across all 2,838 panels and 624 wheels):**
+  `mass = max(5.0, 20.0 * sum(V_active))` (`20.0 kg/m³` uniform collision-volume density with a
+  `5.0 kg` floor, where `V_box = 8 * ex * ey * ez` and `V_cyl = 2 * pi * r^2 * h`; `2,276` bodies
+  hit the `5.0 kg` floor with `V <= 0.2500 m³` and `1,186` bodies have `mass / V ∈ [19.999997,
+  20.000002]`). Exposed as `BODY_DENSITY`, `BODY_MIN_MASS`, `pdl_volume`, and `panel_body_mass` in
+  `tree.py`.
+- **`+0x50..+0x8F` & `+0x90..+0x9F`:** alternate/damaged `4×4` transform and `vec4(inertia, mass)`
+  paired with record `+0x38` when panel state bit 6 is set (`0089B206`, `0089B367`, `0089B7C5`,
+  `00878A79`, `00880B3A`). Identity / zero on `3,461 / 3,462` vanilla bodies; non-identity/non-zero
+  only on `sid=273 rec=29` (left mirror, damaged `mass = 5.0`, `inertia = (0.031, 0.026, 0.028)`).
+- **`+0xA0..+0xAF` (`vec4`):** car-space hinge-pivot damage shift read by `0087EC50` (called from
+  `0089C929` and `0089C179`), offsetting the hinge pivot linearly by `(d0 + d1) / 2 * vec`. Zero on
+  `3,439 / 3,462` vanilla bodies; non-zero on 23 bonnets, boots and headlights.
+
+## Remaining untraced hypotheses
+
+1. Detached panels draw from their own MODL part.
+2. Glass crack state (confirmed-static): damage-aware glass programs (SSIC 47, 50, 55, 61, 63)
    shift UV0 by `0.25 * floor(g_v4PerPanelData[s9.byte1].y)` (`vehicle-model.md`, "Glass"); what
    writes `.y` on the CPU side is untraced.
 
@@ -258,9 +334,12 @@ Fix (`src/dsfforza/convert/damage/uv.py`, `host_cache.py`, `plan.py`):
 Each panel's triangles go into its own MODL part (masks 4, 8, 16) and merged per material into
 part 0 (split if vertex span > 16 bits; exterior gets merged part 0 only; shadow LOD on chassis).
 `patch_upvh` maps hinge pivots (centred hinges stay at `x = 0` only if Forza panel spans centre;
-shifts > 0.35 m keep host), rigid-body CoMs, inertia ratios, and collision boxes (scaled within
-0.67–1.5x) from host to Forza 2nd–98th percentile boxes. Steering, gauges, suspension, and hubs
-are left to cockpit/wheel converters.
+shifts > 0.35 m keep host), builds single-box panel rigid bodies and PDL boxes directly from
+intact Forza panel vertices (pure-X min-area YZ OBB for tilted roles `4, 5, 8`, exact AABB for
+other roles, `t_prim = 0`, `R_prim = I`, exact `mass = max(5, 20*V)`, exact cuboid inertia, exact
+`00BD5200` radius; `pdl.md`), and retains donor-box scaling (`COLLISION_SCALE`, `TODO(fit, #903)`)
+only as fallback for rare compound/cylinder/shared-model panels (`~0.3%`). Steering, gauges,
+suspension, and hubs are left to cockpit/wheel converters.
 
 ### 5. Exposed inner geometry (`split_exposed`, `DamagePlan._expose`)
 
