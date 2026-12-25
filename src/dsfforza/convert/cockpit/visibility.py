@@ -326,8 +326,11 @@ NEAR_PLANE = 0.01  # m, cube-face near plane for the visibility pass
 # - 0x005b84c2..0x005b8870: 3D G-force sway vector is clamped to Euclidean norm
 #   <= [0x00f08c88] = 0.10 m, with vertical component scaled by 1 + [0x00f08c94]
 #   = 1 + (-1.7) = -0.7 (|dx| <= 0.10 m, |dy| <= 0.07 m, |dz| <= 0.10 m).
-# - 0x005b8a3e..0x005b8b06: the separate speed term p542 * speed_frac * (1 - look_frac)
-#   vanishes at full look. Retain the existing rearward samples pending a moving check.
+# - 0x005b6660..0x005b6792, 0x005b8a3e..0x005b8b06, 0x008d4470: the speed term
+#   advances along yawed forward (+Z DSF / -Z Forza) by p542 * s * (1 - |u|),
+#   combining with parked right look to dZ_DSF <= max(p583, p542 * s) across all
+#   150 vanilla hosts (research/cockpit.md, #937). Retain the existing rearward
+#   samples for compatibility.
 # - 0x005b8159..0x005b82a7: right look advances along neutral forward by
 #   clamp(-look, 0, 1) * p583. Confirmed in both seats (research/cockpit.md, #937).
 # - 0x005b6c20: collision-spring clamp keeps x=0, y in [-p462, +p461] = +-0.125 m,
@@ -340,9 +343,11 @@ SPEED_PULLBACK_MAX = 0.275  # 150-host max of max(p542, p583) (host 286)
 
 
 def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, float]]:
-    """Forza-space eye samples in metres. Keep the sway and rearward samples
-    and add the parked full-right eye when the host is known."""
+    """Forza-space eye samples in metres. Keep the sway and rearward samples,
+    and when the host is known add the parked full-right eye (p583) plus the
+    steady-state driving forward eye (p542) when it extends past sway and p583."""
     pullback = SPEED_PULLBACK_MAX
+    p542 = 0.0
     p583 = 0.0
     if vo3d_data is not None:
         from dsfforza.formats.vo3d import VO3D
@@ -374,9 +379,15 @@ def cull_offsets(vo3d_data: bytes | None = None) -> list[tuple[float, float, flo
             ]
         )
     # camera_params sets a level target along DSF +Z, hence Forza -Z for either seat.
-    right_eye = (0.0, 0.0, -round(p583, 6))
+    p583_r = round(p583, 6)
+    right_eye = (0.0, 0.0, -p583_r)
     if right_eye not in offsets:
         offsets.append(right_eye)
+    # Steady-state speed advance (0x005b6660..0x005b6792, 0x005b8a3e..0x005b8b06, 0x008d4470):
+    # advances forward (+Z DSF / -Z Forza) by p542 * s * (1 - |u|), bounded by max(p583, p542).
+    p542_r = round(p542, 6)
+    if p542_r > max(GFORCE_SWAY_MAX, p583_r):
+        offsets.append((0.0, 0.0, -p542_r))
     return offsets
 
 

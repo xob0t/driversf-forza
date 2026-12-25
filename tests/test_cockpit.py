@@ -2138,19 +2138,83 @@ def test_parked_right_look_uses_only_p583_and_keeps_previous_samples():
     from dsfforza.convert.cockpit import visibility
     from dsfforza.formats.vo3d import VO3D, patch_vo3d
 
-    # VM1 20261223-163301, Clio (179) and DBS (135) share p542 but advance
-    # different distances along the neutral forward axis. Left stays at rest.
+    # VM1 20261223-163301: parked right look advances along neutral forward by p583.
+    # Keep p542 <= 0.10 here so only the parked right-look eye varies.
     def offsets(advance):
-        return visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: 0.175, 583: advance}))
+        return visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: 0.10, 583: advance}))
 
     original = offsets(0.0)
     assert len(original) == 12
     assert offsets(0.10) == original  # already sampled by sway, including float32 rounding
-    assert offsets(0.15) == [*original, (0.0, 0.0, -0.15)]
-    clio = offsets(0.20)
+    assert offsets(0.15) == [
+        *original[:7],
+        (0.0, 0.0, 0.25),
+        (0.10, 0.0, 0.15),
+        (-0.10, 0.0, 0.15),
+        (0.0, 0.07, 0.15),
+        (0.0, -0.07, 0.15),
+        (0.0, 0.0, -0.15),
+    ]
+    clio = visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: 0.175, 583: 0.20}))
     assert clio[-1] == (0.0, 0.0, -0.20)
     assert len(clio) == 13 and (0.0, 0.0, 0.30) in clio
     assert visibility.cull_offsets() == visibility.CULL_OFFSETS
+
+
+def test_steady_state_speed_forward_eye_uses_p542_past_sway_and_p583():
+    from dsfforza.convert.cockpit import visibility
+    from dsfforza.formats.vo3d import VO3D, patch_vo3d
+
+    def offsets(p542, p583):
+        return visibility.cull_offsets(patch_vo3d(VO3D(1, {}).build(), {542: p542, 583: p583}))
+
+    # p542 <= max(0.100, p583): unchanged (including float32 rounding of 0.10 and p542 == p583)
+    assert len(offsets(0.10, 0.0)) == 12
+    assert len(offsets(0.10, 0.10)) == 12
+    clio = offsets(0.175, 0.20)  # host 179
+    assert len(clio) == 13 and clio[-1] == (0.0, 0.0, -0.20) and (0.0, 0.0, -0.175) not in clio
+    ipace = offsets(0.20, 0.20)  # host 250
+    assert len(ipace) == 13 and ipace[-1] == (0.0, 0.0, -0.20)
+
+    # p542 > max(0.100, p583): 12 -> 13 eyes when p583 <= 0.10 (host 134 LP700-4 / F50)
+    lp700 = offsets(0.15, 0.10)
+    assert len(lp700) == 13 and lp700[-1] == (0.0, 0.0, -0.15)
+    assert (0.0, 0.0, -0.10) in lp700 and (0.0, 0.0, 0.25) in lp700
+
+    # p542 > max(0.100, p583): 13 -> 14 eyes when p583 > 0.10 (host 135 DBS, host 286)
+    dbs = offsets(0.175, 0.15)
+    assert len(dbs) == 14
+    assert dbs[-2] == (0.0, 0.0, -0.15) and dbs[-1] == (0.0, 0.0, -0.175)
+    assert (0.0, 0.0, 0.275) in dbs
+
+    # No-host preview set remains 12 eyes
+    assert visibility.cull_offsets() == visibility.CULL_OFFSETS
+
+
+def test_steady_state_speed_forward_eye_reveals_occluded_forward_trim():
+    from dsfforza.convert.cockpit import visibility
+    from dsfforza.convert.dsf_common import Placement
+    from dsfforza.formats.vo3d import VO3D, patch_vo3d
+
+    # Forward trim occluded by a baffle from z=-0.15 (parked right look), revealed from z=-0.175.
+    # Ray from (seat, 0, -0.15) past baffle's forward edge (x=seat+0.25, z=-0.31) reaches
+    # x=seat+0.55 at z = -0.15 + (-0.16) * (0.55 / 0.25) = -0.502; from z=-0.175 it reaches
+    # z = -0.175 + (-0.135) * (0.55 / 0.25) = -0.472, clearing the trim at z in [-0.495, -0.478].
+    def panel(name, x, z0, z1):
+        return _quad_section(name, [(x, -0.3, z0), (x, 0.3, z0), (x, 0.3, z1), (x, -0.3, z1)])
+
+    place = Placement(dy=-0.4, dz=0.05)
+    for seat in (-0.35, 0.35):
+        sections = [panel("baffle", seat + 0.25, -0.31, 0.4), panel("trim", seat + 0.55, -0.495, -0.478)]
+        eye = place.point((seat, 0.0, 0.0))
+        params = cockpit.camera_params(eye, eye[0])
+        data = patch_vo3d(VO3D(1, {}).build(), {**params, 542: 0.175, 583: 0.15})
+        eyes = [(seat + x, y, z) for x, y, z in visibility.cull_offsets(data)]
+        assert place.point(eyes[-1]) == (eye[0], eye[1], eye[2] + 0.175)
+        old = visibility.visible_triangles(sections, eyes[:-1], resolution=64)
+        new = visibility.visible_triangles(sections, eyes, resolution=64)
+        assert old == {(0, 0): {0, 1}}
+        assert new == {**old, (1, 0): {0, 1}}
 
 
 def test_parked_right_look_reveals_trim_from_either_seat_without_losing_other_faces():

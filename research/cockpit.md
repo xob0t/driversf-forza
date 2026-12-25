@@ -223,6 +223,41 @@ radians(p436)` for near (`0x005b8b0c..0x005b8b38`, `0x005aba02`), 0.140 m
 at full look. The visibility cube itself still clips at 0.010 m. Neither
 the extra origin nor this check guarantees coverage throughout a turn.
 
+**Steady-state driving DriverEye speed advance (#937, confirmed static and runtime).**
+In `Driver.exe` 1.04 (`0x005b6660..0x005b6792`, `0x005b8a3e..0x005b8b06`, `0x008d4470`),
+the speed term `p542` advances the DriverEye camera **forward** along the yawed viewing
+direction (`+Z` DSF / `-Z` Forza, opposite the legacy rearward "speed pullback" comment):
+
+```text
+dZ_DSF(q, s) = max(-u, 0) * p583 + cos(yaw) * p542 * s * (1 - q) <= max(p583, p542 * s)
+```
+
+where `q = abs(u)` and `s` is the speed fraction (0.0000 mm excess across all 150 vanilla
+hosts). Confirmed-runtime on 5 archived cars across 8 runs (Clio 197 host 179, `AST_DBS_09`
+host 135, MX-5 host 179, RX-7 host 278, I-PACE host 250): forward `+Z` sign, `p542` field
+identity, LHD/RHD independence, and linear scaling up to 13.5 m/s (`resid = +0.13 mm` at
+steady 20 mph).
+
+When `round(p542, 6) > max(GFORCE_SWAY_MAX, round(p583, 6))`, `cull_offsets(vo3d)` adds
+the steady-state full-speed forward eye `(0.0, 0.0, -round(p542, 6))` while preserving the
+parked right-look eye `(0.0, 0.0, -round(p583, 6))`, the 5 legacy rearward samples, and
+the 12-eye no-host preview set (`CULL_OFFSETS`). Intermediate `-p542` eyes where
+`p542 <= max(0.100, p583)` and collision-sway forward eyes (`-p542 - 0.10`) are not added.
+
+Scope: 51/150 vanilla hosts (13 move 12 → 13 eyes, 38 move 13 → 14 eyes; 99 unchanged),
+172/759 stock FH4 assignments (72 move 12 → 13 eyes, 100 move 13 → 14 eyes; 587 unchanged),
+and 228/721 legacy FM4/FH1 build assignments (54/170 FH1, 174/551 FM4; 39 move 12 → 13,
+189 move 13 → 14; 493 unchanged). Adding 1 eye adds 6 cube faces per pose (+7.7–8.3%
+culling work on affected cars, including the 5 popup poses where used). Matched packed
+FH4 builds (`out/before-5` vs `out/after-5`) kept kind 0 and kind 2 byte-identical on all
+5 cars and kept unchanged controls (`REN_Clio197_07` host 179, `JAG_IPACE_18` host 250)
+byte-identical in `.chnk`; affected cars gained only interior triangles with 0 lost:
+`LAM_LP7004_12` (host 134, 12 → 13) +543 tris (`44,832 → 45,375`, MDXN +18 KiB, +450
+opaque pixels at `+0.150 m` closing the dash/wiper holes), `AST_DBS_09` (host 135, 13 → 14)
++203 tris (`52,503 → 52,706`, MDXN +6 KiB, +269 opaque pixels at `+0.175 m` closing the
+overhead mirror-stem hole), and `FER_F50_95` (host 134, 12 → 13) +212 tris (`43,687 →
+43,899`, MDXN +4 KiB).
+
 ## Forza side
 
 Confirmed-static. `<car>_cockpit.carbin` (LOD 0 only) parses with
@@ -340,8 +375,9 @@ side mirror centres, eye, digital displays, and shell LOD.
    workaround for windscreen streaks).
 4. **Visibility culling (`visible_triangles`):** 256² cube-map ID buffer from the
    head camera (`cf.eye`) + `cull_offsets(vo3d)` (`Driver.exe` 1.04 G-force sway
-   `±10 cm` X/Z, `±7 cm` Y, retained rearward samples at `max(p542, p583)`
-   and the parked right-look advance `p583`), glass transparent, near-plane triangle clipping, sub-pixel
+   `±10 cm` X/Z, `±7 cm` Y, retained rearward samples at `max(p542, p583)`,
+   parked right-look advance `p583`, and steady-state speed-forward advance `p542`
+   when `p542 > max(0.100, p583)`), glass transparent, near-plane triangle clipping, sub-pixel
    triangles kept within 3% depth slack, everything within 25 cm + 1-ring
    neighbours kept. Across 40 cars, hole pixels dropped from median 1,497
    (worst 5,748) to <=23 edge noise; kept triangles grow ~50% (e.g. IS F
@@ -2638,7 +2674,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | Dash-scene clock & standalone race counters (`dash_scene.apply_state`): `TEXT_CLOCK` `"12:00"`, lap/place/lap-time defaults (blanked in DSF via `BLANK_TEXT`) | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); fuel, water/oil/oil-pressure bars & texts, external temp (°F/°C), odometer/trip (mi/km), G-accel and boost are now derived from FM4/FH1 XEX (`Undriven digital-dash readouts` above) | #506 |
 | `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS` scenes use transforms, masks or nested flashing sub-components not yet covered by `dash_tracks`; `_shown_box` now serves legacy `edge_pieces()` only (digit/gear cells clip via exact triangle partition); sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT`, undriven readouts, and Anark Xenos EDRAM blend/resolve (#813) derived | #506 |
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
-| `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards. `CULL_OFFSETS` / `HEAD_OFFSETS` retain the sway and rearward samples (#507). Host-aware `cull_offsets` also samples parked right look (`0x005b8252..0x005b82a7`, #937). Per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
+| `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards. `CULL_OFFSETS` / `HEAD_OFFSETS` retain the sway and rearward samples (#507). Host-aware `cull_offsets` also samples parked right look (`0x005b8252..0x005b82a7`, #937) and steady-state speed advance `p542` (`0x005b6660..0x005b6792`, `0x005b8a3e..0x005b8b06`, #937). Per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped from the un-culled LOD-5 shell so coarse shell headlights do not poke through exterior LOD-1 headlights when kind 1 renders inside kind 2 (#507) | #507 |
 | `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `1.3 r + 5 cm`, rim >=75% radius, `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | 722-car survey measured continuous distributions (main radii `0.101..0.232 m`, moves max `0.349 m`, 0/703 rejected; driver-end slice wins on 15/703 cars with `0.34..0.97 m` columns); main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
 | `steering_axle` `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey bounds only (chase grips now use `BODY_GRIPS`/`BODY_GRIP_OUT` and head uses `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`, #509) | — |
@@ -2663,6 +2699,8 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   vertical scale `|1 + [0x00f08c94]| = 0.7 -> 0.07 m` at `0x005b84c2..0x005b8870`,
   retained rearward sampling distance `max(p542, p583)` up to `0.275 m` on host 286,
   host-specific right-look advance `p583` at `0x005b8252..0x005b82a7` (#937),
+  steady-state speed-forward advance `p542` at `0x005b6660..0x005b6792` /
+  `0x005b8a3e..0x005b8b06` / `0x008d4470` when `p542 > max(0.100, p583)` (#937),
   collision clamp `0x005b6c20` `x=0, y=±0.125, z=-0.30..+0.125`),
   per-host rest chase camera (`chase.chase_camera`: `p302` distance `4.70..18.50 m`
   med `5.88 m`, `p301 + p304` height `1.25..8.32 m` med `1.71 m`, `Driver.exe`
@@ -2933,9 +2971,10 @@ decimation, 0 straddling triangles, exact triangle-count match with PR #912).
    alpha `r2.w`. DXT1 forces full `0.03` specular across the cabin to save
    175 KiB toward `INTERIOR_MDXN_LIMIT` (`0x12D000`) (`TODO(fit, #507)`).
 3. **Visibility culling:** `cull_offsets(vo3d)` covers `Driver.exe` 1.04's
-   G-force head sway (`±0.10 m` X/Z, `±0.07 m` Y) and parked full-right
-   eye (`p583` forward, #937). Rearward samples still use `max(p542, p583)`
-   (`CULL_OFFSETS` defaults to the 150-host max `0.275 m`).
+   G-force head sway (`±0.10 m` X/Z, `±0.07 m` Y), parked full-right
+   eye (`p583` forward, #937), and steady-state driving speed advance (`p542`
+   forward when `p542 > max(0.100, p583)`, #937). Rearward samples still use
+   `max(p542, p583)` (`CULL_OFFSETS` defaults to the 150-host max `0.275 m`).
    Look-back (`0x005b6420`, `p451..453`) jumps behind the cabin and is not included.
 4. **Interior paint:** Samples `PAINT_TEXEL_UV` on `GLOBAL_Chassis_LOD1`, as
    vanilla interiors do (`lights.md`, "Paint").
