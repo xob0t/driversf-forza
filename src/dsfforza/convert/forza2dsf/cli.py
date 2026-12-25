@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> None:
         "hinge, gauges and head camera (src/dsfforza/convert/cockpit/); use with --keep-host-materials",
     )
     parser.add_argument(
-        "--cockpit-shell-lod", type=int, default=5, help="main-carbin LOD for the outer body in the interior entry"
+        "--cockpit-shell-lod", type=int, default=1, help="main-carbin LOD for the outer body in the interior entry"
     )
     parser.add_argument(
         "--cockpit-decimate",
