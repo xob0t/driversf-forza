@@ -63,13 +63,13 @@ PARAMS: dict[int, Param] = {
         "front_crush_zone_length",
         "m",
         0,
-        "S: FUN_0087F730, FUN_0087F9C0, FUN_00874700 front crush falloff zone length",
+        "S: FUN_0087F730/87F9C0/874700 linear front crush zone from +0.5*L back by p38 m",
     ),
     39: Param(
         "rear_crush_zone_length",
         "m",
         0,
-        "S: FUN_0087F730, FUN_0087F9C0, FUN_00874700 rear crush falloff zone length",
+        "S: FUN_0087F730/87F9C0/874700 linear rear crush zone from -0.5*L forward by p39 m",
     ),
     40: Param("idle_rpm", "rpm", 2383, "S: gearbox E[1]: torque curve start, downshift point"),
     42: Param("redline_rpm", "rpm", 13000, "S: gearbox E[2]: torque curve end, upshift base; D: = Forza RedlineRPM"),
@@ -175,12 +175,21 @@ PARAMS: dict[int, Param] = {
         0.8,
         "S: FUN_005B67A0 cockpit camera roll-tracking multiplier on vehicle body roll",
     ),
-    451: Param("camera_head_rear_x", "m", 0, "S: FUN_005B6420 cockpit look-back camera position X"),
-    452: Param("camera_head_rear_y", "m", 0.8, "S: FUN_005B6420 cockpit look-back camera position Y"),
-    453: Param("camera_head_rear_z", "m", 0.3, "S: FUN_005B6420 cockpit look-back camera position Z"),
-    454: Param("camera_head_rear_look_x", "m", 0, "S: FUN_005B6420 cockpit look-back camera target X"),
-    455: Param("camera_head_rear_look_y", "m", 0, "S: FUN_005B6420 cockpit look-back camera target Y"),
-    456: Param("camera_head_rear_look_z", "m", 10, "S: FUN_005B6420 cockpit look-back camera target Z"),
+    451: Param("camera_head_rear_x", "m", 0, "S: FUN_005B6420 cockpit look-back eye X (model space)"),
+    452: Param(
+        "camera_head_rear_y", "m", 0.8, "S: FUN_005B6420 cockpit look-back eye Y (model space, same frame as p431)"
+    ),
+    453: Param(
+        "camera_head_rear_z", "m", 0.3, "S: FUN_005B6420 cockpit look-back eye -Z (model space, same sign as p432)"
+    ),
+    454: Param("camera_head_rear_look_x", "m", 0, "S: FUN_005B6420 cockpit look-back target X (model space)"),
+    455: Param(
+        "camera_head_rear_look_y",
+        "m",
+        0,
+        "S: FUN_005B6420 cockpit look-back target Y (model space, same frame as p434)",
+    ),
+    456: Param("camera_head_rear_look_z", "m", 10, "S: FUN_005B6420 cockpit look-back target -Z (+10 looks backward)"),
     458: Param(
         "camera_head_look_right_deg",
         "deg",
@@ -267,9 +276,14 @@ PARAMS: dict[int, Param] = {
         "camera_bonnet_rear_y",
         "m",
         0.9,
-        "S: FUN_005CCEA0 bonnet look-back (rear view) camera Y (with p545 X, p547 Z)",
+        "S: FUN_005CCEA0 bonnet look-back Y (adds 0.30 m BONNET_LIFT above ground like p536)",
     ),
-    547: Param("camera_bonnet_rear_z", "m", -0.8, "S: FUN_005CCEA0 bonnet look-back (rear view) camera Z"),
+    547: Param(
+        "camera_bonnet_rear_z",
+        "m",
+        -0.8,
+        "S: FUN_005CCEA0 bonnet look-back Z in model space (+Z forward, like p537)",
+    ),
     561: Param(
         "camera_head_speed_curve",
         "-1..1",
@@ -536,14 +550,58 @@ BOOL_PIDS = frozenset({239, 594, 604})  # stored as raw integer bits, not floats
 # Statically proven unread by any gameplay code in Driver.exe 1.04 (initialized by
 # FUN_0088AC20 and readable only via debug $VEdit$GETP/$VEdit$GETD; research/handling.md).
 DEAD_PIDS = frozenset({310, 313, 410, 513})
-# Rare single-host / non-car overrides where unrelated ports should inherit Driver.exe's
-# FUN_0088AC20 defaults instead of a donor quirk: 438/443 (1/150: 226 SLR cockpit roll),
-# 540 (1/150: 189 Ford GT max FOV 90), 594 (11/150: trailers/rigs/buggies/vintage no tyre
-# smoke), 600 (1/150: 194 GT500 chase pullback 0.5).
-DONOR_QUIRK_PIDS = frozenset({438, 443, 540, 594, 600})
+# Rare single-host / non-car overrides (each at FUN_0088AC20 default on >=134/137 4-wheel
+# vanilla cars and >=142/150 total) where unrelated ports should inherit Driver.exe's
+# FUN_0088AC20 defaults instead of a donor quirk (research/handling.md, #903):
+# - 187: reverse speed cap 30 on 160 Chevelle (1/150)
+# - 305: chase target Z override on 217 Stratos + 3 non-cars (4/150)
+# - 438, 443: cockpit horizon roll on 226 SLR (1/150)
+# - 451, 454: off-centre cockpit look-back X on 224 McLaren F1 + 3 vans (4/150)
+# - 456: cockpit look-back target Z on 167 Bus, 257 Beetle + 6 non-cars (8/150)
+# - 469: suspension droop term 56000 on 240 CTR3 (1/150)
+# - 540: cockpit max FOV 90 on 189 Ford GT (1/150)
+# - 544: 60 on 167 Bus + 1 non-car (2/150)
+# - 550..554: camera7/8 overrides on 156 C10, 287 TowTruck + trailers/rigs (1..4/150)
+# - 568: 0.75 on 287 TowTruck (1/150)
+# - 594: tyre smoke disabled on trailers/rigs/buggies/vintage (11/150)
+# - 597: inverted audio wheel-slip throttle scale -1 on 129 Spider, 217 Stratos (2/150)
+# - 600: chase pullback 0.5 on 194 GT500 (1/150)
+# - 601: chase speed pivot Z 0 on 212 Gallardo, 217 Stratos + 3 trailers (5/150)
+# - 606: speedometer min mph 15 on 215 Miura (1/150)
+DONOR_QUIRK_PIDS = frozenset(
+    {
+        187,
+        305,
+        438,
+        443,
+        451,
+        454,
+        456,
+        469,
+        540,
+        544,
+        550,
+        551,
+        552,
+        553,
+        554,
+        568,
+        594,
+        597,
+        600,
+        601,
+        606,
+    }
+)
 # FUN_00873B00 visual wheel lateral flex scale: set to 0.5 on 150/150 vanilla vehicles
 # (FUN_0088AC20 default is 0.0).
 WHEEL_LATERAL_FLEX_SCALE = 0.5
+# FUN_00885E80 engine critical/fire damage threshold: set to 0.9 on 145/147 powered vanilla
+# vehicles (135/137 four-wheel cars, 48/48 pairs; FUN_0088AC20 default is 0.75, trailers 1.0).
+ENGINE_FIRE_DAMAGE_THRESHOLD = 0.9
+# FUN_005B6660 cockpit speed-effect curve blend: linear 0.0 on 141/150 vanilla vehicles
+# (132/137 four-wheel cars, 47/48 pairs; FUN_0088AC20 default -1.0 remains only on Desanne).
+CAMERA_HEAD_SPEED_CURVE = 0.0
 
 
 def _bool_bits(i: int) -> float:

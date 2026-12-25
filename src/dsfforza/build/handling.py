@@ -38,9 +38,11 @@ from dsfforza.formats.vehicles import find, parse_sslp
 from dsfforza.formats.vo3d import (  # noqa: F401 - re-exported for callers/tests
     BOOL_PIDS,
     CAMERA_DEFAULTS,
+    CAMERA_HEAD_SPEED_CURVE,
     CAMERA_VECTORS,
     DEAD_PIDS,
     DONOR_QUIRK_PIDS,
+    ENGINE_FIRE_DAMAGE_THRESHOLD,
     EXE_DEFAULTS,
     FILL,
     HEADER,
@@ -160,7 +162,9 @@ class ForzaCar:
     spring_rear: float
     # Data_Drivetrain.EngineMountingDirection: 0 unspecified, 1 longitudinal, 2 transverse.
     engine_mounting: int = 0
-    # List_SpringDamperPhysics.SuspensionPhysicsTypeID == 1 (SOLID) on stock rear axle.
+    # List_SpringDamperPhysics: SuspensionPhysicsTypeID == 1 (SOLID) or
+    # CamberChangeRatioCompression == 0.0 on stock rear axle (0 false positives across 855
+    # FH1+FM4 rows; catches 5 solid-axle cars where Turn 10 left TypeID=0 with zero bump camber).
     rear_solid_axle: bool = False
 
     @property
@@ -295,8 +299,12 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
             "SELECT * FROM List_SpringDamperPhysics WHERE SpringDamperPhysicsID = ?", (spring_id,)
         ).fetchone()
         rates.append(row["DefSpringRate"] if row else 0.0)
-        if idx == 1 and row and "SuspensionPhysicsTypeID" in set(row.keys()):
-            rear_solid_axle = row["SuspensionPhysicsTypeID"] == 1
+        if idx == 1 and row:
+            cols = set(row.keys())
+            is_solid = ("SuspensionPhysicsTypeID" in cols and row["SuspensionPhysicsTypeID"] == 1) or (
+                "CamberChangeRatioCompression" in cols and row["CamberChangeRatioCompression"] == 0.0
+            )
+            rear_solid_axle = bool(is_solid)
     return ForzaCar(
         media=car["MediaName"],
         source=str(db),
@@ -505,7 +513,7 @@ def _apply_decoded_visual_params(car: ForzaCar, base: VO3D, put, out: dict[int, 
         put(512, rock, f"Forza EngineMountingDirection={car.engine_mounting}")
     if car.rear_solid_axle and base.get(592) >= 0:
         for pid, val in ((591, 0.0), (592, -1.0), (593, 0.0)):
-            put(pid, val, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
+            put(pid, val, "Forza solid rear axle (SuspensionPhysicsTypeID=1 or CamberChangeRatioCompression=0)")
     put(595, WHEEL_LATERAL_FLEX_SCALE, "FUN_00873B00 visual wheel lateral flex scale (150/150 vanilla)")
     for pid in DEAD_PIDS:
         out.pop(pid, None)

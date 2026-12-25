@@ -546,8 +546,37 @@ def test_blind_vo3d_params_decoded_and_metadata():
         assert pid in H.PARAMS, f"p{pid} missing from vo3d.PARAMS"
         assert H.PARAMS[pid].evidence.startswith("S:"), f"p{pid} missing confirmed-static evidence"
     assert frozenset({310, 313, 410, 513}) == H.DEAD_PIDS
-    assert frozenset({438, 443, 540, 594, 600}) == H.DONOR_QUIRK_PIDS
+    assert (
+        frozenset(
+            {
+                187,
+                305,
+                438,
+                443,
+                451,
+                454,
+                456,
+                469,
+                540,
+                544,
+                550,
+                551,
+                552,
+                553,
+                554,
+                568,
+                594,
+                597,
+                600,
+                601,
+                606,
+            }
+        )
+        == H.DONOR_QUIRK_PIDS
+    )
     assert H.WHEEL_LATERAL_FLEX_SCALE == 0.5
+    assert H.ENGINE_FIRE_DAMAGE_THRESHOLD == 0.9
+    assert H.CAMERA_HEAD_SPEED_CURVE == 0.0
     assert H.DEAD_PIDS <= D.NOT_HANDLING
     decoded_cameras = {
         433,
@@ -681,6 +710,9 @@ def test_decoded_vo3d_derivations_and_cleanups():
         assert math.isclose(out_unrel[512], -math.pi / 2, rel_tol=1e-6)
         assert (out_unrel[591], out_unrel[592], out_unrel[593]) == (0.0, -1.0, 0.0)
         assert out_unrel[595] == 0.5
+        assert out_unrel[503] == 0.9 and out_unrel[561] == 0.0
+        # p599 is always synced to p30 even when the host omitted p599 (e.g. 211 Diablo, 266 Desanne).
+        assert math.isclose(out_unrel[599], out_unrel[30], rel_tol=1e-6)
         # Bool p594 change was logged in build() changes (not missed by float 1e-9 threshold).
         assert any(pid == 594 for pid, *_ in rep_unrel["changes"])
 
@@ -809,3 +841,285 @@ def test_read_car_reads_engine_mounting_and_rear_solid_axle():
         car_min = H.load_forza("TEST_Car_99", [minimal_db])
     assert car_full.engine_mounting == 2 and car_full.rear_solid_axle is True
     assert car_min.engine_mounting == 0 and car_min.rear_solid_axle is False
+
+
+def test_read_car_detects_solid_rear_axle_via_zero_bump_camber():
+    # Issue #903: 5 Forza solid-axle cars leave SuspensionPhysicsTypeID=0 with
+    # CamberChangeRatioCompression=0.0 (0 false positives across 855 FH1+FM4 rows).
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "zero_camber.slt"
+        con = sqlite3.connect(db)
+        con.execute(
+            "CREATE TABLE Data_Car ("
+            "Id INT, MediaName TEXT, FrontTireWidthMM REAL, FrontTireAspect REAL, "
+            "FrontWheelDiameterIN REAL, RearTireWidthMM REAL, RearTireAspect REAL, RearWheelDiameterIN REAL, "
+            'SimPeakTorque REAL, SimPeakPower REAL, SimTopSpeed REAL, "TopSpeed-mph" REAL, '
+            "SteerMaxAngle REAL, BodyAeroLongitudinalDrag REAL, GameDragScale REAL)"
+        )
+        con.executemany(
+            "INSERT INTO Data_Car VALUES (?, ?, 225, 45, 17, 245, 40, 17, 3.0, 2.0, 70, 155, 42, 0.3, 1)",
+            [(1, "TEST_SolidZero_77"), (2, "TEST_IRS_10")],
+        )
+        con.execute("CREATE TABLE List_UpgradeCarBody (Ordinal INT, IsStock INT, CarBodyID INT)")
+        con.executemany("INSERT INTO List_UpgradeCarBody VALUES (?, 1, 10)", [(1,), (2,)])
+        con.execute(
+            "CREATE TABLE Data_CarBody ("
+            "Id INT, ModelWheelbase REAL, ModelFrontTrackOuter REAL, ModelRearTrackOuter REAL, "
+            "PristineBoundingBoxMinX REAL, PristineBoundingBoxMinY REAL, PristineBoundingBoxMinZ REAL, "
+            "PristineBoundingBoxMaxX REAL, PristineBoundingBoxMaxY REAL, PristineBoundingBoxMaxZ REAL)"
+        )
+        con.execute("INSERT INTO Data_CarBody VALUES (10, 2.6, 1.55, 1.56, -0.9, 0, -2.2, 0.9, 1.3, 2.2)")
+        con.execute(
+            "CREATE TABLE List_UpgradeCarBodyWeight ("
+            "CarBodyId INT, IsStock INT, Mass REAL, CMBackFront REAL, CMHeight REAL, "
+            "BlockDimX REAL, BlockDimY REAL, BlockDimZ REAL)"
+        )
+        con.execute("INSERT INTO List_UpgradeCarBodyWeight VALUES (10, 1, 1400, 0.52, 0.45, 1.8, 1.2, 4.3)")
+        con.execute("CREATE TABLE List_UpgradeDrivetrain (Ordinal INT, IsStock INT, DrivetrainID INT)")
+        con.executemany("INSERT INTO List_UpgradeDrivetrain VALUES (?, 1, 20)", [(1,), (2,)])
+        con.execute("CREATE TABLE Data_Drivetrain (DrivetrainID INT, DrivetypeID INT, EngineMountingDirection INT)")
+        con.execute("INSERT INTO Data_Drivetrain VALUES (20, 2, 1)")
+        con.execute(
+            "CREATE TABLE List_UpgradeDrivetrainTransmission ("
+            "DrivetrainID INT, IsStock INT, FinalDriveRatio REAL, GearShiftTime REAL, NumGears INT, "
+            "GearRatio0 REAL, GearRatio1 REAL, GearRatio2 REAL, GearRatio3 REAL, GearRatio4 REAL, "
+            "GearRatio5 REAL, GearRatio6 REAL)"
+        )
+        con.execute(
+            "INSERT INTO List_UpgradeDrivetrainTransmission VALUES (20, 1, 3.5, 0.2, 6, -3.4, 3.5, 2.2, 1.5, 1.1, 0.85, -1)"
+        )
+        con.execute(
+            "CREATE TABLE List_UpgradeDrivetrainDifferential (DrivetrainID INT, IsStock INT, RearToqueSplit REAL)"
+        )
+        con.execute("INSERT INTO List_UpgradeDrivetrainDifferential VALUES (20, 1, 1.0)")
+        con.execute("CREATE TABLE List_UpgradeEngine (Ordinal INT, IsStock INT, EngineID INT)")
+        con.executemany("INSERT INTO List_UpgradeEngine VALUES (?, 1, 30)", [(1,), (2,)])
+        con.execute(
+            "CREATE TABLE List_UpgradeEngineCamshaft ("
+            "EngineID INT, IsStock INT, RedlineRPM REAL, TorqueCurveMaxRPM REAL, TorqueCurveFullThrottleID INT, StallRPM REAL)"
+        )
+        con.execute("INSERT INTO List_UpgradeEngineCamshaft VALUES (30, 1, 7000, 7000, 50, 800)")
+        con.execute(
+            "CREATE TABLE List_TorqueCurve ("
+            "TorqueCurveID INT, NumTorqueValues INT, TorqueScale REAL, v0 REAL, v1 REAL, v2 REAL, v3 REAL)"
+        )
+        con.execute("INSERT INTO List_TorqueCurve VALUES (50, 4, 300, 0.7, 1.0, 0.85, -999)")
+        con.execute(
+            "CREATE TABLE List_UpgradeSpringDamper ("
+            "Ordinal INT, IsStock INT, FrontSpringDamperPhysicsID INT, RearSpringDamperPhysicsID INT)"
+        )
+        con.executemany("INSERT INTO List_UpgradeSpringDamper VALUES (?, 1, 40, ?)", [(1, 41), (2, 42)])
+        con.execute(
+            "CREATE TABLE List_SpringDamperPhysics ("
+            "SpringDamperPhysicsID INT, DefSpringRate REAL, SuspensionPhysicsTypeID INT, CamberChangeRatioCompression REAL)"
+        )
+        con.executemany(
+            "INSERT INTO List_SpringDamperPhysics VALUES (?, ?, ?, ?)",
+            [(40, 80.0, 0, 0.125), (41, 90.0, 0, 0.0), (42, 90.0, 0, 0.125)],
+        )
+        con.commit()
+        con.close()
+        solid_car = H.load_forza("TEST_SolidZero_77", [db])
+        irs_car = H.load_forza("TEST_IRS_10", [db])
+    assert solid_car.rear_solid_axle is True
+    assert irs_car.rear_solid_axle is False
+
+
+def test_decoded_rear_cameras_and_chase_pivot_helpers():
+    # Issue #903: confirmed-static FUN_005CCEA0 (bonnet rear), FUN_005B6420 (cockpit rear),
+    # and FUN_005B0400 (chase pivot Y = p30) helpers in vehicle_cameras.py.
+    from dsfforza.convert import vehicle_cameras as vc
+
+    ground = -0.73
+    rear_cam = (0.0, 0.56, -1.25)
+    b_params = vc.bonnet_rear_params(rear_cam, ground)
+    assert math.isclose(b_params[546], 0.56 - 0.30 - ground, rel_tol=1e-9)
+    assert b_params[547] == -1.25
+    blob = vc.patch_vo3d(H.VO3D(304, {0: 1500.0}).build(), b_params)
+    got_rear = vc.bonnet_rear_camera(blob, ground)
+    assert max(abs(a - b) for a, b in zip(got_rear, rear_cam)) < 1e-6
+
+    c_params = vc.cockpit_rear_params(eye_y=0.48, rear_z=-0.76, look_y=0.35)
+    assert c_params == {451: 0.0, 452: 0.48, 453: 0.76, 454: 0.0, 455: 0.35, 456: 10.0}
+    c_blob = vc.patch_vo3d(H.VO3D(304, {0: 1500.0}).build(), c_params)
+    eye, target = vc.cockpit_rear_camera(c_blob)
+    assert max(abs(a - b) for a, b in zip(eye, (0.0, 0.48, -0.76))) < 1e-6
+    assert max(abs(a - b) for a, b in zip(target, (0.0, 0.35, -10.0))) < 1e-6
+
+    assert vc.cockpit_rear_vertical_from_head({}) == {}
+    assert vc.cockpit_rear_vertical_from_head({431: 0.42, 434: 0.36}) == {452: 0.42, 455: 0.36}
+    assert vc.cockpit_rear_vertical_from_head({431: 0.42}) == {452: 0.42, 455: 0.42}
+    assert vc.chase_pivot_y_for_cog(-0.12) == -0.12
+
+
+def test_host_free_synthesize_vo3d_decouples_from_template():
+    # Issue #903: synthesize_vo3d starts from FUN_0088AC20 defaults with zero dependency on
+    # any UPVH template VO3D, uses the car's own hub_y/axle_mid, preserves forza_overlays,
+    # aligns cockpit look-back Y to p431/p434, drops dead/quirk/unused-gear entries, and
+    # produces identical results regardless of any template host.
+    from unittest import mock
+
+    from dsfforza.build import host_select as HS
+
+    car = _forza_car(42.0)
+    car.gears = [3.5, 2.2, 1.5, 1.1, 0.85]  # 5-speed: p281 must be omitted
+    car.engine_mounting = 2
+    car.rear_solid_axle = True
+
+    fleet = {}
+    for i, (w, kw, tq, yr, p302, p453, p527, p574, p585) in enumerate(
+        (
+            (1350.0, 210.0, 340.0, 2009.0, 5.5, 0.72, 0.24, 0.25, 0.07),
+            (1420.0, 230.0, 370.0, 2010.0, 5.7, 0.76, 0.25, 0.25, 0.07),
+            (1480.0, 250.0, 400.0, 2011.0, 5.8, 0.80, 0.26, 0.25, 0.07),
+            (1550.0, 270.0, 430.0, 2008.0, 6.0, 0.84, 0.25, 0.20, 0.08),
+            (1300.0, 190.0, 310.0, 2007.0, 5.4, 0.68, 0.23, 0.15, 0.05),
+            (1700.0, 300.0, 480.0, 2010.0, 6.2, 0.90, 0.27, 0.25, 0.07),
+        ),
+        start=200,
+    ):
+        # Put dead & single-host quirk entries on catalog anchor 200 to verify they never leak!
+        extra = (
+            {187: 30.0, 310: 35.0, 410: 1.1, 451: -0.32, 469: 56000.0, 594: 0.0, 597: -1.0, 606: 15.0}
+            if i == 200
+            else {}
+        )
+        fleet[i] = {
+            "id": i,
+            "params": {
+                0: w,
+                1: 2600.0,
+                2: 2900.0,
+                13: 9.0,
+                14: 0.005,
+                18: 620.0,
+                30: -0.10,
+                32: 0.10,
+                38: 1.30,
+                40: 650.0,
+                42: 7000.0,
+                160: 145.0,
+                183: 0.95,
+                184: 0.85,
+                185: 0.85,
+                186: 0.99,
+                275: -0.30,
+                276: 0.35,
+                277: 0.55,
+                278: 0.75,
+                279: 1.00,
+                280: 1.25,
+                281: 1.50,
+                282: 6.0,
+                298: 40.0,
+                301: 1.20,
+                302: p302,
+                304: 0.42,
+                345: 0.50,
+                355: 0.009,
+                356: 0.01,
+                358: 0.006,
+                360: 0.33,
+                361: 0.25,
+                366: 0.20,
+                367: 8500.0,
+                368: 920.0,
+                369: 9000.0,
+                371: 0.0,
+                392: 2.6,
+                453: p453,
+                492: 0.30,
+                502: -2.0,
+                503: 0.90,
+                504: 0.70,
+                505: 1.10,
+                509: 0.02,
+                522: 0.65,
+                523: 0.75,
+                524: 0.50,
+                527: p527,
+                528: 0.38,
+                532: 0.03,
+                542: 0.175,
+                546: 0.95,
+                547: -1.20,
+                561: 0.0,
+                574: p574,
+                580: -p574,
+                583: 0.20,
+                584: 35.0,
+                585: p585,
+                588: 1.0,
+                589: 0.5,
+                591: 1.0,
+                592: 0.25,
+                595: 0.5,
+                598: 0.10,
+                599: -0.10,
+                **extra,
+            },
+            "stats": {
+                "WeightMetric": str(w),
+                "PowerMetric": str(kw),
+                "TorqueMetric": str(tq),
+                "Drivetrain": "RWD",
+                "Year": str(int(yr)),
+            },
+            "wheelbase": 2.6,
+            "track": 1.55,
+            "hub_y": -0.35,
+            "axle_mid": 0.05,
+            "wheels": 4,
+            "category": "Sports",
+            "model": f"Catalog_{i}",
+            "problems": [],
+        }
+
+    specs = D.Specs(1400.0, 240.0, 400.0, "RWD", 2010.0)
+    overlays = {431: 0.44, 432: 0.12, 434: 0.38, 536: 0.88, 537: 0.82, 538: 0.02, 559: -0.04, 596: 0.0, 605: 180.0}
+    with (
+        mock.patch.object(H, "load_forza", return_value=car),
+        mock.patch.object(D, "ranked_hosts", return_value=([200, 201, 202, 203, 204, 205], set())),
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car.media}),
+        mock.patch.object(HS, "survey", return_value=[{"id": i} for i in fleet]),
+        mock.patch.object(HS, "identity_score", return_value=(0, "")),
+    ):
+        out, rep = D.synthesize_vo3d(
+            car.media,
+            [],
+            hub_y=-0.42,
+            axle_mid=-0.08,
+            forza_overlays=overlays,
+            fleet=fleet,
+            log=lambda *_: None,
+        )
+
+    assert rep["source"] == "dsf-synth" and rep["catalog_ref"] == 200 and not rep["same_model"]
+    # CoG uses the car's own hub_y (-0.42) & axle_mid (-0.08), NOT catalog anchor's (-0.35, +0.05).
+    want_cy = -0.42 + car.cm_height - car.drive_radius + D.COG_HEIGHT_OFFSET
+    want_cz = -0.08 + (car.front_weight - 0.5) * car.wheelbase
+    assert math.isclose(out[30], want_cy, rel_tol=1e-6)
+    assert math.isclose(out[599], want_cy, rel_tol=1e-6)
+    assert math.isclose(out[32], want_cz, rel_tol=1e-6)
+    # 5-speed gearbox omits stale gear_6 p281.
+    assert out[282] == 5.0 and 281 not in out
+    # Decoded Forza & universal constants applied.
+    assert math.isclose(out[512], -math.pi / 2, rel_tol=1e-6)
+    assert out[592] == -1.0 and 591 not in out and 593 not in out  # 0.0 equals exe_default, pruned cleanly
+    assert out[503] == 0.9 and out[561] == 0.0 and out[595] == 0.5
+    # Overlays preserved & cockpit look-back Y aligned to p431/p434.
+    assert out[431] == 0.44 and out[434] == 0.38 and out[536] == 0.88 and out[605] == 180.0
+    assert out[452] == 0.44 and out[455] == 0.38
+    # Dead IDs and single-host quirks from catalog anchor 200 never leak!
+    for bad in H.DEAD_PIDS | {187, 451, 469, 594, 597, 606}:
+        assert bad not in out, f"leaked p{bad}"
+    # Coherent non-handling groups populated from 5-neighbor medoid.
+    assert 5.4 <= out[302] <= 6.0 and out[574] == -out[580] and out[585] > 0 and out[38] == 1.30
+    # Valid VO3D binary round-trip.
+    rt = H.VO3D.parse(H.VO3D(304, out).build())
+    assert set(rt.params) == set(out)
