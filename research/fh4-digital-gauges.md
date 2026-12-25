@@ -873,7 +873,132 @@ static, `MAZ_RX7_97` static-only):
   `MCL_650SSpider_14` `Moire` Loop-Blinn amber, and `AST_DBS_09`
   `DG4_PF_Ronda_Seven`).
 
-Remaining open in #935: `DG1_Arial` vertical offset, live 3-digit `{Binding Speed}`
-UV quad slicing (`TOY_GT86_13`, `343_Warthog_15`), `AnalogGear`/`AnalogSpeed`
-image-backed gauges (`JAG_IPACE_18`), non-`Gauges` pod attachments, and
+## Live right-aligned digital speedometers (Part 3, confirmed-runtime)
+
+`convert.fh4_gauges` extends the island finder to drive planar right-aligned
+`{Binding Speed}` digital speedometers live on DSF's native `SPEED_DIGITS`
+(`id = 2, comp = 0..2`, `Driver.exe FUN_00891670`) or `KMH_DIGITS`
+(`id = 3, comp = 0..2`, `tools/asi/src/mod_dash.cpp`), while rendering the
+complement of the island (backing + unit label such as `MPH`/`mph`) on
+`STATIC (5, 0)` on the same 512 × 512 sRGB BC3 Volt digital atlas alongside
+any static markings or live gear island.
+
+### Derived rules and capture verification (zero fitting)
+
+Every rule comes directly from FH4's `.vfont`/`.vfont0`, XAML, DXBC shaders,
+`Driver.exe`, and `mod_dash.cpp`:
+
+1. **Monospace verification and exact slant derivation from `.vfont` data**
+   (`_speed_font_metrics`, `_glyph_contour_xy`, `_convex_hull_2d`):
+   rather than hardcoding font names, verifies directly from `.vfont` glyph
+   records that digits `'0'..'9'` all share an identical positive advance
+   (`DG2_LCD` `0.525 em`, `DG5_QuartzMS` `0.62598 em`, `Moire` `0.70215 em`;
+   rejects non-monospace `DG4_PF_Ronda_Seven` where `'1'` is `0.375 em` vs
+   `0.75 em`) and have zero digit–digit kerning pairs. Computes the 2D convex
+   hull of exact `d >= 0` interior vertices and `d = 0` triangle-edge crossings
+   across `'0'..'9'` and solves for the minimum-width parallel strip slope
+   `slant_em = argmin_m [max(gx - m*gy) - min(gx - m*gy)]`: `+0.13991` on
+   `DG2_LCD` (eliminating `-0.0373 em` axis-aligned slot overlap with symmetric
+   inter-digit clearance) and `0.0` on `DG5_QuartzMS` and `Moire`.
+2. **Units from FH4 XAML (`_page_use_mph`)**: reads `<local:DigitalGaugeConfig
+   UseMPH="True|False"/>` case-insensitively (5 Porsche pages spell `"TRue"`),
+   routing `UseMPH="True"` to `SPEED_DIGITS (2, 0..2)` and `UseMPH="False"` to
+   `KMH_DIGITS (3, 0..2)`, and rejecting missing, duplicate, or invalid values.
+   Only `TextAlignment="Right"` maps without horizontal drift onto DSF's fixed
+   `comp 0, 1, 2` digit slots (`Center` shifts X with digit count).
+3. **Multi-digit `Right` pen placement and fractional native RGBA8 `Image`
+   filtering (confirmed-static on 640 × 360 captures)**:
+   - Right-aligned multi-digit pen: `pen_0 = round(W - N * size * advance)`,
+     `pen_i = pen_0 + i * size * advance` matches `MAZ_RX8R3_11` (`"50"`,
+     `DG2_LCD`, `ScaleX="0.8"`) **675/675 within 1 byte** (648 exact, max err 1;
+     negative controls: fractional `542/675` max 107, per-slot round `598/675`
+     max 28) and `TOY_GT86_13` (`"0"`, `DG2_LCD`) **1,924/1,924 within 1 byte**.
+     Fixed 3-slot pens `pen_k = round(W - step) - k * step` (`k = 0, 1, 2`)
+     match 1-digit `0` identically and maintain exact `size * advance` spacing.
+   - Fractional-placed native premultiplied RGBA8 `Image` (`_composite_frac_image`):
+     D3D11 bilinear clamp at pixel centre `(x + 0.5)/scale - rx`,
+     `(y + 0.5)/scale - ry` weighted by exact pixel-box edge coverage matches
+     `MAZ_RX8R3_11` (`txt_mph_baked` at `(661.0, 406.03)`) **209/209 within
+     1 byte** (206 exact, max err 1) and `MCL_650S_15` (`mph` at `(777.5, 464.5)`)
+     **203/209 within 1 byte** (max err 4 vs 63 without edge coverage), while
+     leaving the integer-placed path byte-identical.
+4. **Planar UV→3D zero-T-junction slicing (`_is_planar_3d`, `_slice_speed_island`)**:
+   requires strict 3D planarity of the island mesh (max plane deviation
+   `<= 0.1 mm`), consistent UV winding, and complete coverage of all 3 digit
+   parallelograms by the island's UV0 triangle union. Clips every original 3D
+   triangle in 5D `(x, y, px, py, pz)` across the full 3 × 5 grid
+   (`y_top`, `y_bot` and slanted lines `x - m*y = s_edge`) so adjacent
+   `STATIC (5, 0)` and `SPEED_DIGITS`/`KMH_DIGITS` cells share exact boundary
+   edges with zero T-junctions, exact area conservation, and coplanar `lift = 0`.
+5. **11-state BC3 isolation and units cell 0 (`_speed_cells_layout`,
+   `_render_speed_slot_column`)**:
+   at `DIGIT_PITCH = float32(23/256)` (`46` texels/cell on 512 × 512,
+   `11 × 46 = 506 <= 512`), selects `shift_v in (2, 1, 0)` yielding 11 strictly
+   pairwise-disjoint 4-row BC3 block ranges `[b0_i, b1_i)`. Tries `digit_scale`
+   `1.0`, `0.5`, and exact analytical vector scale `39.0 / h_ink_nat` (when
+   `h_ink_nat * 0.5 > 39.0` and no raster `Image` overlaps the digit crop;
+   `42 - 1 phase - 2 padding = 39` texels guarantees BC3 disjointness for every
+   fractional phase). Because `Driver.exe FUN_00891670`
+   (`0x008917A1..0x008918E0`) sets `offset_add = 23/256` only after the first
+   nonzero digit, it writes `0.0f` for all places including units (`comp = 0`)
+   at `0 mph`, while `10, 20, ... mph` and `mod_dash.cpp` `0 km/h` write
+   `1 * 23/256` (cell 1). Putting `'0'` in both cell 0 and cell 1 of the units
+   column (`slot_idx == 0`, matching vanilla McLaren MP4-12C `sid=225`'s
+   `0, 0, 1..9` strip) shows `"  0"` at rest while keeping cell 0 blank on tens
+   and hundreds (`slot_idx in (1, 2)`).
+6. **Digital-only `VO3D p605` plumbing (`cockpit/fit.py`,
+   `forza2dsf/conversion.py`)**:
+   `Panel.provides(static_sections)` verifies 3D planarity and containment before
+   `patch_vo3d` (`conversion.py`), passing `provides` into
+   `cockpit.gauge_params(cf, provides=...)` so digital-only speedo cars receive
+   `VO3D p605 = 255.0, p606 = 0.0` while analog+digital cars keep their
+   calibrated `dial_max` and FM4/FH1 cars are unchanged.
+
+### 759-car roster survey (Part 3)
+
+Across all 759 FH4 stock cars (783 player archives, `0` errors), all 3 static
+markings cars and all 20 Part 2 live gear cars remain intact, and **5** cars
+gain live right-aligned digital speedometers (**22 -> 26** total FH4
+digital-panel cars; `MCL_650SSpider_14` combines live `Moire` gear + live
+`Moire` speed on the same 512 × 512 atlas), all 5 verified planar with `0`
+cross-cell BC3 bleed:
+
+| Car | Font | Units | `comp_scale` | `digit_scale` | `slant_em` | Tris | Atlas comp / digit columns | Coexists with |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `TOY_GT86_13` | `DG2_LCD` | mph | 1.0 | 0.4570 | +0.1399 | 42 | `(0,0) 288×192` / `3×36w @ 476,440,404` | — |
+| `MAZ_RX8R3_11` | `DG2_LCD` | mph | 1.0 | 1.0000 | +0.1399 | 85 | `(0,0) 100×80` / `3×28w @ 484,456,428` | — |
+| `POR_911GT2_12` | `DG5_QuartzMS` | mph | 0.5 | 0.5000 | 0.0000 | 152 | `(0,0) 208×112` / `3×36w @ 476,440,404` | — |
+| `MCL_650S_15` | `Moire` | mph | 1.0 | 0.5000 | 0.0000 | 42 | `(0,0) 184×100` / `3×28w @ 484,456,428` | — |
+| `MCL_650SSpider_14` | `Moire` | mph | 1.0 | 0.5000 | 0.0000 | 42 | `(0,0) 184×100` / `3×28w @ 432,404,376` | `Moire` live gear (`52w @ 460`, 4t) |
+
+### Paired build and headless VM verification (Part 3)
+
+Matched 6-car paired builds (`out/digital-935-p3/before` at `a3df9bc0` vs
+`out/digital-935-p3/after`) covering 4 newly unlocked live-speed cars across all
+3 verified monospace fonts (`TOY_GT86_13`, `MAZ_RX8R3_11`, `POR_911GT2_12`,
+`MCL_650SSpider_14`) plus 2 unchanged controls (`MAZ_MX5_16`,
+`POR_911GT3RS_16`):
+
+- `port_car.run_lint`: `0 problem(s)` on all 6 cars before and after.
+- `render_compare diff` (`out/rc/fh4-digital-speed-935`): `4 changed (0 drawn
+  differently, 2 alike), 2 unchanged` (`MAZ_MX5_16` and `POR_911GT3RS_16`
+  byte-identical across all 3 VEHC kinds and `0` changed offline pixels).
+- `VO3D p605` & `DashboardInstrument` audit: `TOY_GT86_13` preserves analog
+  `p605 = 161.0` (`kind1 +266,240 B`); `MAZ_RX8R3_11`, `POR_911GT2_12`, and
+  `MCL_650SSpider_14` set `VO3D p605 = 255.0` (`kind0 +0 B`, `kind1 +266,240 B`
+  and `+4,096 B` on `MCL_650SSpider_14` reusing its existing 512 × 512 atlas);
+  all 4 emit slots `(2, 0..2)` + `(5, 0)`, with `(6, 0)` preserved on
+  `MCL_650SSpider_14`.
+- Paired headless VM `-HoldMph '0,40,80'` series on `VM 1: dsfforza-test`
+  (`vm1-20261226-010246` before vs `vm1-20261226-012140` after, plus initial
+  paired check `vm1-20261226-010538` that caught `FUN_00891670`'s 0-mph blank
+  units write; all `stage=finished`, `crashed=False`): confirmed live in-game
+  `0 -> 40 -> 82` mph progression on all 4 cars (including simultaneous live
+  `Moire` gear `1 -> 3` + speed `0 -> 40 -> 82` on `MCL_650SSpider_14`) with
+  zero clipping, zero BC3 bleed, and zero z-fighting.
+
+Remaining open in #935: `DG1_Arial` vertical offset, centered / non-monospace
+`{Binding Speed}` (`Center` alignment, `DG4_PF_Ronda_Seven`, `ScaleY != 1` /
+`SkewTransform`), `AnalogGear`/`AnalogSpeed` image-backed gauges
+(`JAG_IPACE_18`), non-`Gauges` pod attachments, and
 temperature/odometer/trip/fuel readouts without DSF channels.
