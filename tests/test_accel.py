@@ -220,9 +220,10 @@ def _exposed_ray_nofma_ref(tris: np.ndarray, occ_tris: np.ndarray, occ_zid: np.n
 class AccelParityTest(unittest.TestCase):
     def setUp(self):
         if _accel.load() is None:
+            lib_name = _accel._default_lib_name()
             if os.environ.get("DSFFORZA_REQUIRE_ACCEL") == "1" and os.environ.get("DSFFORZA_NO_ACCEL") != "1":
-                self.fail("DSFFORZA_REQUIRE_ACCEL=1 but dsff_accel.dll failed to load")
-            self.skipTest("dsff_accel.dll not built")
+                self.fail(f"DSFFORZA_REQUIRE_ACCEL=1 but {lib_name} failed to load ({_accel.status().detail})")
+            self.skipTest(f"{lib_name} not built")
 
     def test_visibility_raster_parity(self):
         rng = np.random.default_rng(101)
@@ -3028,16 +3029,37 @@ class AccelLoaderTest(unittest.TestCase):
         _accel.reset()
         with (
             mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch.object(_accel.sys, "platform", "linux"),
+            mock.patch.object(_accel.sys, "platform", "darwin"),
+            mock.patch.object(_accel.platform, "machine", return_value="arm64"),
+            mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
         ):
             os.environ.pop("DSFFORZA_NO_ACCEL", None)
             self.assertIsNone(_accel.load())
             st = _accel.status()
             self.assertEqual(st.state, "wrong-arch")
             self.assertIn("64-bit Windows", st.detail)
+            self.assertIn("64-bit Linux x86_64", st.detail)
             warn = _accel.warning()
             self.assertIsNotNone(warn)
             self.assertIn("WARNING:", warn)
+
+        # Non-x86_64 Linux (e.g. aarch64) and 32-bit Linux are rejected as wrong-arch.
+        for arch, ptr_size in (("aarch64", 8), ("x86_64", 4)):
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel.sys, "platform", "linux"),
+                mock.patch.object(_accel.platform, "machine", return_value=arch),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=ptr_size),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertIsNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "wrong-arch")
+                self.assertIn(arch, st.detail)
+                warn = _accel.warning()
+                self.assertIsNotNone(warn)
+                self.assertIn("libdsff_accel.so", warn)
 
     def test_status_loaded_and_warn_if_unavailable(self):
         import io
@@ -3301,6 +3323,221 @@ class AccelLoaderTest(unittest.TestCase):
                 os.environ.pop("DSFFORZA_NO_ACCEL", None)
                 self.assertIsNone(_accel.load())
                 self.assertEqual(_accel.status().state, "wrong-arch")
+
+    def test_linux_x86_64_loader_and_candidates(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION
+
+        class FakeLib:
+            def __init__(self):
+                for name in _accel._SIGNATURES:
+                    setattr(self, name, FakeFn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            accel_dir = checkout / "tools" / "accel"
+            (accel_dir / "src").mkdir(parents=True)
+            (accel_dir / "src" / "a.cpp").write_bytes(b"int a = 1;\n")
+            (accel_dir / "build.ps1").write_bytes(b"# win\n")
+            (accel_dir / "build-wasm.sh").write_bytes(b"# wasm\n")
+            (accel_dir / "build-linux.sh").write_bytes(b"#!/usr/bin/env sh\n")
+
+            linux_digest = _accel.sources_digest(accel_dir, linux=True)
+            self.assertNotEqual(linux_digest, _accel.sources_digest(accel_dir))
+            self.assertNotEqual(linux_digest, _accel.sources_digest(accel_dir, wasm=True))
+            with self.assertRaises(ValueError):
+                _accel.sources_digest(accel_dir, wasm=True, linux=True)
+
+            # LF normalization and script scoping: editing build.ps1 does not change linux digest.
+            (accel_dir / "build.ps1").write_bytes(b"# win modified\n")
+            self.assertEqual(_accel.sources_digest(accel_dir, linux=True), linux_digest)
+            (accel_dir / "build-linux.sh").write_bytes(b"#!/usr/bin/env sh\r\n")
+            self.assertEqual(_accel.sources_digest(accel_dir, linux=True), linux_digest)
+
+            so = checkout / "out" / "accel" / "libdsff_accel.so"
+            so.parent.mkdir(parents=True)
+            so.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+            self.assertEqual(_accel.stamp_path(so).name, "libdsff_accel.build.json")
+            self.assertEqual(_accel.stamp_path(so.with_name("dsff_accel.so")).name, "dsff_accel.wasm.build.json")
+            self.assertEqual(_accel.stamp_path(so.with_name("dsff_accel.dll")).name, "dsff_accel.build.json")
+
+            _accel.stamp_path(so).write_text(
+                json.dumps(
+                    {
+                        "sources": linux_digest,
+                        "sha256": _accel.sha256_file(so),
+                        "abi": _accel.ABI_VERSION,
+                        "platform": "linux_x86_64",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for arch in ("x86_64", "amd64"):
+                _accel.reset()
+                with (
+                    mock.patch.dict(os.environ, {}, clear=False),
+                    mock.patch.object(_accel, "REPO", checkout),
+                    mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                    mock.patch.object(_accel.sys, "platform", "linux"),
+                    mock.patch.object(_accel.platform, "machine", return_value=arch),
+                    mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+                ):
+                    os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                    os.environ.pop("DSFFORZA_ACCEL_PATH", None)
+                    self.assertTrue(_accel._is_supported_platform())
+                    self.assertEqual(_accel._default_lib_name(), "libdsff_accel.so")
+                    self.assertEqual(
+                        _accel._dll_candidates(),
+                        (
+                            checkout / "out" / "accel" / "libdsff_accel.so",
+                            checkout / "plugin" / "libdsff_accel.so",
+                        ),
+                    )
+                    self.assertIsNotNone(_accel.load())
+                    st = _accel.status()
+                    self.assertEqual(st.state, "loaded")
+                    self.assertEqual(st.stamp, "current")
+                    self.assertTrue(st.active)
+                    self.assertIsNone(_accel.warning())
+
+    def test_linux_x86_64_stamp_staleness_and_warnings(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION
+
+        class FakeLib:
+            def __init__(self):
+                for name in _accel._SIGNATURES:
+                    setattr(self, name, FakeFn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            accel_dir = checkout / "tools" / "accel"
+            (accel_dir / "src").mkdir(parents=True)
+            (accel_dir / "src" / "a.cpp").write_bytes(b"int a = 1;\n")
+            (accel_dir / "build-linux.sh").write_bytes(b"#!/usr/bin/env sh\n")
+
+            so = checkout / "out" / "accel" / "libdsff_accel.so"
+            so.parent.mkdir(parents=True)
+            so.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+            orig_digest = _accel.sources_digest(accel_dir, linux=True)
+            _accel.stamp_path(so).write_text(
+                json.dumps(
+                    {
+                        "sources": orig_digest,
+                        "sha256": _accel.sha256_file(so),
+                        "abi": _accel.ABI_VERSION,
+                        "platform": "linux_x86_64",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Modifying build-linux.sh makes check_stamp auto-detect staleness with build-linux.sh guidance.
+            (accel_dir / "build-linux.sh").write_bytes(b"#!/usr/bin/env sh\n# changed\n")
+            st_kind, st_detail = _accel.check_stamp(so, repo=checkout, abi_ok=True)
+            self.assertEqual(st_kind, "stale")
+            self.assertIn("tools/accel sources", st_detail)
+
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib()),
+                mock.patch.object(_accel.sys, "platform", "linux"),
+                mock.patch.object(_accel.platform, "machine", return_value="x86_64"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                os.environ.pop("DSFFORZA_ACCEL_PATH", None)
+                self.assertEqual(_accel.status().state, "stale")
+                warn_stale = _accel.warning()
+                self.assertIsNotNone(warn_stale)
+                self.assertIn("tools/accel/build-linux.sh", warn_stale)
+
+            # Platform mismatch in Linux stamp flags stale.
+            updated_digest = _accel.sources_digest(accel_dir, linux=True)
+            _accel.stamp_path(so).write_text(
+                json.dumps(
+                    {
+                        "sources": updated_digest,
+                        "sha256": _accel.sha256_file(so),
+                        "abi": _accel.ABI_VERSION,
+                        "platform": "linux_aarch64",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            release = root / "release"
+            release.mkdir()
+            missing_st = _accel.AccelStatus(state="missing", detail="not found at out/accel/libdsff_accel.so")
+            stale_st = _accel.AccelStatus(
+                state="stale",
+                path=release / "plugin" / "libdsff_accel.so",
+                detail="shared library SHA-256 does not match libdsff_accel.build.json",
+            )
+            with (
+                mock.patch.object(_accel.sys, "platform", "linux"),
+                mock.patch.object(_accel.platform, "machine", return_value="x86_64"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                st_plat, det_plat = _accel.check_stamp(so, repo=checkout, abi_ok=True)
+                self.assertEqual(st_plat, "stale")
+                self.assertIn("platform", det_plat)
+
+                chk_warn = _accel.warning(missing_st, repo=checkout)
+                self.assertIsNotNone(chk_warn)
+                self.assertIn("libdsff_accel.so", chk_warn)
+                self.assertIn("tools/accel/build-linux.sh", chk_warn)
+
+                rel_missing_warn = _accel.warning(missing_st, repo=release)
+                self.assertIsNotNone(rel_missing_warn)
+                self.assertIn("plugin/libdsff_accel.so", rel_missing_warn)
+                self.assertNotIn("build-linux.sh", rel_missing_warn)
+
+                rel_stale_warn = _accel.warning(stale_st, repo=release)
+                self.assertIsNotNone(rel_stale_warn)
+                self.assertIn("integrity check", rel_stale_warn)
+                self.assertIn("plugin/libdsff_accel.build.json", rel_stale_warn)
+                self.assertNotIn("build-linux.sh", rel_stale_warn)
+
+    def test_build_linux_script_line_endings_and_flags(self):
+        script = _accel.REPO / "tools" / "accel" / "build-linux.sh"
+        raw = script.read_bytes()
+        self.assertNotIn(b"\r\n", raw, "build-linux.sh must use LF line endings")
+        text = raw.decode("utf-8")
+        self.assertTrue(text.startswith("#!/usr/bin/env sh\n"))
+        for token in (
+            "-std=c++17",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-mavx2 -mfma",
+            "-msse2",
+            "-shared",
+            "-lm",
+            "libdsff_accel.so",
+            "libdsff_accel.build.json",
+            "linux_x86_64",
+        ):
+            self.assertIn(token, text)
 
 
 if __name__ == "__main__":
