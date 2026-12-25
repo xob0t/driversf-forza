@@ -394,10 +394,32 @@ extent error `109.9 mm → 54.7 mm` (pitch median error `1.29°`, mass error
 `panel_body_mass`) and `plan.py` (`_try_direct_panel_box`) now generate every
 unique single-box `0x900` panel directly from its intact Forza vertices,
 eliminating `COLLISION_SCALE`, donor `R_body`, donor `t_prim`, and donor mass
-on `~99.7%` of all port panels (including host 128's oversized `role 51` box).
-Rare compound/cylinder/shared-`(slot, model)`/`alt_collision` panels (`~0.3%`)
-retain the donor-scaling fallback (`COLLISION_SCALE`, `TODO(fit, #903)`) with
-updated `panel_body_mass` and `rebuild_pdl_bounds`.
+on `10,806 / 10,828` (`99.80%`) drawn panels across all `721 / 721` cars
+(including host 128's oversized `role 51` box). Only `22` compound panels across
+the 721-car roster retain the donor-scaling fallback (`COLLISION_SCALE`,
+`TODO(fit, #903)`), updated with exact `panel_body_mass` and `rebuild_pdl_bounds`.
+Across the 721-car baseline (`out/build/work`), direct panel boxes eliminate
+`79.59 mm` median (`347.64 mm` p90, `3,778.42 mm` max) panel-to-mesh
+discrepancy and `4,600 / 10,806` panels with `> 5%` mass error (`p90 = 49.74%`,
+`max = 232.49%`).
+
+**5-car verification (`26d7ed3b` before vs host-free single-box panels after):**
+
+| Car | Panels | Mesh discrepancy (med / max) | Max panel `radius` err | Max mass err | Max inertia err |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `AST_009_DBR9_08` (race coupe) | 10 | `212.01 / 575.67 mm → 0.00 / 0.00 mm` | `0.06 µm` | `122.88% → 0.00%` | `0.000%` |
+| `AUD_2_R15TDI_09` (LMP1 prototype) | 12 | `248.42 / 496.99 mm → 0.00 / 0.00 mm` | `0.06 µm` | `110.41% → 0.00%` | `0.000%` |
+| `CHE_Express2500Cargo_05` (van) | 16 | `118.28 / 1,210.70 mm → 0.00 / 0.00 mm` | `0.10 µm` | `61.21% → 0.00%` | `0.000%` |
+| `FOR_F350SuperDuty_08` (pickup) | 17 | `79.71 / 1,743.19 mm → 0.00 / 0.00 mm` | `0.09 µm` | `40.85% → 0.00%` | `0.000%` |
+| `HON_CRXDelSol_95` (open-top targa) | 16 | `55.38 / 413.02 mm → 0.00 / 0.00 mm` | `0.03 µm` | `53.67% → 0.00%` | `0.000%` |
+
+- **Offline render diff (`out/rc/host-free-panel-pdl/diff.html`):** `5 changed (0 drawn differently, 5 alike)` — zero visual regressions; `Tree.decode().encode(preserve_indices=True)` passes on all 5 cars.
+- **Confirmed-runtime (paired headless VM runs `vm1-20261225-190256` before vs
+  `vm1-20261225-191043` after):** all 5 cars (`1..5`) loaded, passed 3 side
+  `applyDamage` hits (`008809F0`), `fullVisualDamage`, `forceOpenPanels`, and
+  `removeAllPanels` with `stage=finished crashed=False`, clean detached/open
+  panel physics (checked visually on `FOR_F350SuperDuty_08`, `HON_CRXDelSol_95`,
+  and `CHE_Express2500Cargo_05`), and unchanged rest heights (`<= 0.1 mm`).
 
 ### Source coordinate comparison & root compound hull findings (`#903`)
 
