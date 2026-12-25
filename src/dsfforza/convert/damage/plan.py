@@ -909,6 +909,7 @@ class DamagePlan:
         self.opts = opts or DamageOptions()
         self.place = place
         self.car = car
+        self.engine = engine
         self.log = log
         nonr = child(full, "NONR")
         self._entries = stream, full, exterior, interior
@@ -4455,7 +4456,14 @@ class DamagePlan:
                 if hb is not None and fb is not None:
                     bumper_boxes = (hb, fb)
                     break
-        data, markers = patch_markers(data, car, place, bumper_boxes=bumper_boxes, lamps=getattr(self, "_lamps", None))
+        data, markers = patch_markers(
+            data,
+            car,
+            place,
+            bumper_boxes=bumper_boxes,
+            lamps=getattr(self, "_lamps", None),
+            engine=getattr(self, "engine", None),
+        )
         if markers:
             report["markers"] = markers
         return data
