@@ -82,6 +82,9 @@ CHASSIS_ROLE = 38
 _ENGINE_BODY_SKIP = ("wing", "spoiler", "mirror")
 # Driver.exe 00890320 reads header+0x28 marker count as u8.
 _MAX_MARKERS = 0xFF
+# Record +0x0C bit 2 (1 << (type - 1) for type 3): marker descendant mask read by
+# Driver.exe 0088E310 / 0088EFB4 (research/upvh.md).
+_MARKER_SUBTREE_BIT = 1 << (3 - 1)
 
 
 def glass_normal_quat(ny: float, nz: float) -> tuple[float, float, float, float]:
@@ -322,20 +325,15 @@ def _wheel_axle_z(h: upvh_mod.Hierarchy) -> tuple[float, float] | None:
 
 
 def _section_boxes(car, place) -> tuple[dict[str, Box], Box | None]:
-    """Placed finest-LOD AABB per lowercased section name, plus mirror/wing-free body AABB."""
+    """Placed per-section finest-LOD AABB keyed by lowercased name, plus mirror/wing-free body AABB."""
     body = getattr(car, "body", None) or ()
     dy, dz = place.dy, place.dz
-    lods = [
-        sub.lod
-        for section in body
-        for sub in section.subsections
-        if sub.lod > 0 and fm.classify(sub.material)[0] != fm.SKIP
-    ]
-    if not lods:
-        return {}, None
-    finest = min(lods)
     by_name: dict[str, list[np.ndarray]] = {}
     for section in body:
+        lods = [sub.lod for sub in section.subsections if sub.lod > 0 and fm.classify(sub.material)[0] != fm.SKIP]
+        if not lods:
+            continue
+        finest = min(lods)
         sn = section.name.lower()
         for sub in section.subsections:
             if sub.lod != finest or fm.classify(sub.material)[0] == fm.SKIP:
@@ -345,6 +343,8 @@ def _section_boxes(car, place) -> tuple[dict[str, Box], Box | None]:
                 continue
             pos = pool_arrays(section.vertices_for(sub))[0][np.unique(t_arr)]
             by_name.setdefault(sn, []).append(np.column_stack((-pos[:, 0], pos[:, 1] + dy, -pos[:, 2] + dz)))
+    if not by_name:
+        return {}, None
     sec_boxes: dict[str, Box] = {}
     body_corners: list[tuple[float, float, float]] = []
     all_corners: list[tuple[float, float, float]] = []
@@ -388,18 +388,18 @@ def engine_marker_target(
     if placement not in ("front", "mid", "rear"):
         return None
     sec_boxes, body_box = _section_boxes(car, place)
+    if body_box is None:
+        return None
     hood_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("hood"))
     trunk_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("trunk"))
     glass_f_box = _merge_section_boxes(sec_boxes, lambda n: fm.glass_name(n) == "glassf")
-    if body_box is None and hood_box is None and trunk_box is None:
-        return None
     axles = _wheel_axle_z(h)
     fallback_y = glass_f_box.lo[1] if glass_f_box is not None else body_box.centre[1]
 
     if placement == "front":
         if hood_box is not None:
             return (0.0, hood_box.centre[1], hood_box.centre[2])
-        if glass_f_box is not None and body_box is not None:
+        if glass_f_box is not None:
             z = 0.5 * (glass_f_box.hi[2] + body_box.hi[2])
         elif axles is not None:
             z = axles[1]
@@ -417,10 +417,8 @@ def engine_marker_target(
     # Rear engine placement.
     if trunk_box is not None:
         return (0.0, trunk_box.centre[1], trunk_box.centre[2])
-    if axles is not None and body_box is not None:
+    if axles is not None:
         z = 0.5 * (axles[0] + body_box.lo[2])
-    elif axles is not None:
-        z = axles[0]
     else:
         z = 0.5 * (body_box.lo[2] + body_box.centre[2])
     return (0.0, fallback_y, z)
@@ -428,7 +426,13 @@ def engine_marker_target(
 
 def _insert_engine_marker(data: bytes, target: tuple[float, float, float]) -> tuple[bytes, int] | None:
     """Append a role-81 engine marker leaf under chassis (role 38) on anchorless hosts
-    (e.g. vanilla 161/185/186/242/244) preserving all existing record and table indices."""
+    (e.g. vanilla 161/185/186/242/244) preserving all existing record and table indices.
+
+    Copies the vehicle's existing marker trailer (`+0x2C`, `+0x44:0x50`) so downstream
+    `exhaust_mounts._template` sees a uniform trailer across all markers, and sets
+    record `+0x0C` bit 2 (`0x04`, type-3 descendant) on chassis and its ancestors so
+    `Driver.exe 0088E310` / `0088EFB4` traverses the subtree even on a markerless chassis.
+    """
     h = upvh_mod.parse(data)
     m_idx = h.counts["markers"]
     if m_idx >= _MAX_MARKERS:
@@ -437,11 +441,33 @@ def _insert_engine_marker(data: bytes, target: tuple[float, float, float]) -> tu
         tree = Tree.decode(data)
     except ValueError:
         return None
+    parent_of: dict[Node, Node | None] = {tree.root: None}
+    for node in tree.root.walk():
+        for child_node in node.children:
+            parent_of[child_node] = node
     chassis = next((n for n in tree.root.walk() if n.record.type == 1 and n.record.role == CHASSIS_ROLE), tree.root)
-    rec = replace(make_record(3, ENGINE_MARKER_ROLE), marker=m_idx)
+    base_rec = make_record(3, ENGINE_MARKER_ROLE)
+    raw = bytearray(base_rec.raw)
+    sample_marker = next((n.record for n in tree.root.walk() if n.record.type == 3), None)
+    if sample_marker is not None:
+        raw[0x2C:0x2E] = sample_marker.raw[0x2C:0x2E]
+        raw[0x44:] = sample_marker.raw[0x44:]
+    else:
+        raw[0x44:] = tree.root.record.raw[0x44:]
+    rec = replace(base_rec, marker=m_idx, raw=bytes(raw))
     entry = struct.pack("<8f", *target, 1.0, *ENGINE_MARKER_QUAT)
     leaf = Node(rec, {"markers": entry})
     chassis.children.append(leaf)
+    anc: Node | None = chassis
+    while anc is not None:
+        r_anc = anc.record
+        mask = struct.unpack_from("<I", r_anc.raw, 0x0C)[0]
+        if not (mask & _MARKER_SUBTREE_BIT):
+            anc.record = replace(
+                r_anc,
+                raw=r_anc.raw[:0x0C] + struct.pack("<I", mask | _MARKER_SUBTREE_BIT) + r_anc.raw[0x10:],
+            )
+        anc = parent_of[anc]
     try:
         out = tree.encode(preserve_indices=True)
     except ValueError:

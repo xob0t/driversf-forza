@@ -321,31 +321,49 @@ def _wheel_body_bytes(x: float, y: float, z: float) -> bytes:
     return bytes(raw)
 
 
+def _with_vanilla_marker_trailer(rec: upvh_mod.Record, trailer: bytes) -> upvh_mod.Record:
+    """Stamp vanilla marker exporter fields (+0x2C = 3, +0x44:0x50 = trailer) onto a record."""
+    from dataclasses import replace
+
+    raw = bytearray(rec.raw)
+    struct.pack_into("<H", raw, 0x2C, 3)
+    raw[0x44:] = trailer
+    return replace(rec, raw=bytes(raw))
+
+
 def _build_tree_upvh(
     *,
     with_role81: bool = True,
+    with_markers: bool = True,
+    marker_trailer: bytes = b"\x01\x00\x00\x00\x04\x00\x00\x00\x10\xd8\x18\x00",
     role81_pos: tuple[float, float, float] = (0.0, 0.4, 1.5),
     front_z: float = 1.3,
     rear_z: float = -1.3,
 ) -> bytes:
-    """Build a valid Tree-decodable UPVH with root, chassis, wheels, and optional role 81."""
+    """Build a valid Tree-decodable UPVH with wheels before chassis (matching vanilla
+    161/185/186/242/244 where chassis is root's last child) and optional role 81."""
     root = Node(make_record(4, 0))
+    for role, (wx, wz) in ((27, (0.8, front_z)), (28, (-0.8, front_z)), (29, (0.8, rear_z)), (30, (-0.8, rear_z))):
+        w = Node(make_record(2, role, uid=bytes([role]) * 8), {"bodies": _wheel_body_bytes(wx, 0.0, wz)})
+        root.children.append(w)
     chassis = Node(make_record(1, 38, uid=b"\x01" * 8, slot=0, model=0), {"bodies": _wheel_body_bytes(0, 0, 0)})
-    steer = Node(
-        make_record(3, 47),
-        {"markers": struct.pack("<8f", 0.35, 0.5, 0.2, 1.0, 0.0, 0.0, 0.0, 1.0)},
-    )
-    chassis.children.append(steer)
+    if with_markers:
+        seat = Node(
+            _with_vanilla_marker_trailer(make_record(3, 10), marker_trailer),
+            {"markers": struct.pack("<8f", 0.35, 0.3, -0.2, 1.0, 0.0, 0.0, 0.0, 1.0)},
+        )
+        steer = Node(
+            _with_vanilla_marker_trailer(make_record(3, 47), marker_trailer),
+            {"markers": struct.pack("<8f", 0.35, 0.5, 0.2, 1.0, 0.0, 0.0, 0.0, 1.0)},
+        )
+        chassis.children.extend([seat, steer])
     if with_role81:
         eng = Node(
-            make_record(3, 81),
+            _with_vanilla_marker_trailer(make_record(3, 81), marker_trailer),
             {"markers": struct.pack("<8f", *role81_pos, 1.0, 0.0, 0.0, 0.0, 1.0)},
         )
         chassis.children.append(eng)
     root.children.append(chassis)
-    for role, (wx, wz) in ((27, (0.8, front_z)), (28, (-0.8, front_z)), (29, (0.8, rear_z)), (30, (-0.8, rear_z))):
-        w = Node(make_record(2, role, uid=bytes([role]) * 8), {"bodies": _wheel_body_bytes(wx, 0.0, wz)})
-        root.children.append(w)
     return Tree(make_header(b"\x02" * 8), root).encode(derive_flags=True)
 
 
@@ -420,10 +438,11 @@ def test_engine_marker_front_mid_rear_and_fallbacks() -> None:
 
 def test_engine_marker_inserts_on_anchorless_host_preserving_indices() -> None:
     import dsfforza.convert.damage.markers as markers_mod
+    from dsfforza.convert import exhaust_mounts
 
-    raw = _build_tree_upvh(with_role81=False, front_z=1.25, rear_z=-1.25)
+    trailer = b"\x01\x00\x00\x00\x04\x00\x00\x00\x10\xd8\x18\x00"
+    raw = _build_tree_upvh(with_role81=False, marker_trailer=trailer, front_z=1.25, rear_z=-1.25)
     h0 = upvh_mod.parse(raw)
-    steer0 = next(r for r in h0.records if r.type == 3 and r.role == 47)
 
     trunk = _fake_section("trunk", [[(-0.5, 0.5, -2.0), (0.5, 0.5, -2.0), (0.0, 0.7, -1.5)]], material="body")
     body = _fake_section("body", [[(-0.8, 0.0, -2.1), (0.8, 0.0, -2.1), (0.0, 1.1, 2.0)]], material="body")
@@ -433,17 +452,31 @@ def test_engine_marker_inserts_on_anchorless_host_preserving_indices() -> None:
     with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
         patched, rep = patch_markers(raw, car, place, engine="rear")
 
-    # Roundtrips cleanly through Tree.decode and preserves steering record & marker indices.
-    Tree.decode(patched)
+    # Roundtrips cleanly through Tree.decode, preserves EVERY existing record & table
+    # index (wheels + chassis + markers), and keeps the uniform vanilla marker trailer
+    # so exhaust_mounts._template(tree) still succeeds on anchorless hosts 161/185/186.
+    tree1 = Tree.decode(patched)
+    assert exhaust_mounts._template(tree1) is not None
     h1 = upvh_mod.parse(patched)
-    steer1 = next(r for r in h1.records if r.type == 3 and r.role == 47)
-    assert steer1.index == steer0.index
-    assert steer1.marker == steer0.marker
+    assert len(h1.records) == len(h0.records) + 1
+    for r0, r1 in zip(h0.records, h1.records[:-1], strict=True):
+        assert (r1.index, r1.type, r1.role, r1.marker, r1.body, r1.hinge, r1.slot, r1.model) == (
+            r0.index,
+            r0.type,
+            r0.role,
+            r0.marker,
+            r0.body,
+            r0.hinge,
+            r0.slot,
+            r0.model,
+        )
 
     r81s = [r for r in h1.records if r.type == 3 and r.role == 81]
     assert len(r81s) == 1
     r81 = r81s[0]
     assert r81.marker == h0.counts["markers"]
+    assert struct.unpack_from("<H", r81.raw, 0x2C)[0] == 3
+    assert r81.raw[0x44:] == trailer
     px, py, pz, pw, qx, qy, qz, qw = struct.unpack("<8f", h1.table("markers")[r81.marker])
     assert math.isclose(px, 0.0, abs_tol=1e-5)
     assert math.isclose(py, 0.6, abs_tol=1e-5)
@@ -452,3 +485,35 @@ def test_engine_marker_inserts_on_anchorless_host_preserving_indices() -> None:
     assert (qx, qy, qz, qw) == (0.0, 0.0, 0.0, 1.0)
     assert rep[f"role 81 (rec {r81.index})"]["inserted"] is True
     assert rep[f"role 81 (rec {r81.index})"]["engine"] == "rear"
+
+
+def test_engine_marker_sets_marker_subtree_bit_on_markerless_chassis() -> None:
+    import dsfforza.convert.damage.markers as markers_mod
+
+    raw = _build_tree_upvh(with_role81=False, with_markers=False, front_z=1.25, rear_z=-1.25)
+    h0 = upvh_mod.parse(raw)
+    chassis0 = next(r for r in h0.records if r.type == 1 and r.role == 38)
+    assert struct.unpack_from("<I", chassis0.raw, 0x0C)[0] == 0
+
+    hood = _fake_section("hooda", [[(-0.7, 0.5, 0.9), (0.7, 0.5, 0.9), (0.0, 0.7, 2.1)]], material="body")
+    body = _fake_section("body", [[(-0.8, 0.0, -2.1), (0.8, 0.0, -2.1), (0.0, 1.1, 2.2)]], material="body")
+    car = SimpleNamespace(body=[body, hood])
+    place = SimpleNamespace(dy=0.0, dz=0.0)
+
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        patched, _ = patch_markers(raw, car, place, engine="front")
+
+    h1 = upvh_mod.parse(patched)
+    root1 = h1.records[0]
+    chassis1 = next(r for r in h1.records if r.type == 1 and r.role == 38)
+    r81 = next(r for r in h1.records if r.type == 3 and r.role == 81)
+    assert struct.unpack_from("<I", chassis1.raw, 0x0C)[0] & 0x04
+    assert struct.unpack_from("<I", root1.raw, 0x0C)[0] & 0x04
+    # Verify 0088EFB4 preorder walk reaches the inserted role-81 leaf.
+    reached: set[int] = set()
+    i = 0
+    while i < len(h1.records):
+        reached.add(i)
+        r = h1.records[i]
+        i += 1 if any(r.raw[12:16]) else r.subtree
+    assert r81.index in reached
