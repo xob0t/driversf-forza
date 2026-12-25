@@ -80,6 +80,28 @@ PLATE_TECHNIQUE = "dsf_plate"
 SECTION_SUFFIX = "_plate_"  # <surface>_plate_front / _plate_rear
 # The plate in the shared paint atlas 00122b73d1fa1227: u0, v0, u1, v1 (texels 505..613 x 454..510).
 PLATE_UV = (0.4929, 0.8867, 0.5986, 0.9971)
+# Shared DSF plate resources (confirmed-static across all 150 vanilla vehicles in
+# out/vanilla/Install/dngvehicles.sp; research/host-free-mesh.md, Part A):
+# - Full entry: GLOBAL_Chassis (139/153 plate submodels; GPCH passes [14, 15, 2, 16..19, 7]).
+# - Exterior entry: GLOBAL_Chassis_LOD1 (140/148 plate submodels; GPCH [26, 27, 10, 28..32]).
+# - Shared 1024x512 DXT1 chassis atlas holding the "SAN FRANCISCO / DRV SF" plate at PLATE_UV.
+PLATE_MATERIAL_FULL = bytes.fromhex("001283358afd1027")
+PLATE_MATERIAL_EXTERIOR = bytes.fromhex("10122b9653b14e2a")
+PLATE_ATLAS_TEXTURE = bytes.fromhex("00122b73d1fa1227")
+# Vanilla stride-32 plate vertex declaration (148/153 full, 142/148 exterior submodels):
+# (semantic, components, type): s0 int16x4 pos+sky, s8 f16x4 UV0+UV1, s9 u8x4, s5 u8x4 normal, s12 f16x4 crush.
+PLATE_STRIDE = 32
+PLATE_VDCL = ((0, 4, 1), (8, 4, 8), (9, 4, 2), (5, 4, 6), (12, 4, 8))
+# Unscratched clean corner of SSIC 00122b6db3fa1227 (median across 100/148 clean-corner vanilla plate
+# submodels, 1,086 vertices; range u 0.9702..0.9995, v 0.0002..0.0235; research/host-free-mesh.md).
+PLATE_CLEAN_UV1 = (0.9836, 0.0119)
+# Standard DSF San Francisco plate dimensions and relative body-box height (y - y_min) / (y_max - y_min):
+# exact 150-car vanilla fleet medians (front n=131: 0.2598 x 0.1230 m at 0.1988; rear n=141:
+# 0.2603 x 0.1221 m at 0.3248; passenger-car medians agree within 0.8 mm; research/host-free-mesh.md).
+STANDARD_PLATE_SIZE = {"front": (0.2598, 0.1230), "rear": (0.2603, 0.1221)}
+STANDARD_PLATE_REL_Y = {"front": 0.1988, "rear": 0.3248}
+# Exact 150-car vanilla median baked sky term (s0.w / 4096) on plate vertices (research/host-free-mesh.md).
+STANDARD_PLATE_SKY = 0.477
 FORZA_PLATE_TECHNIQUES = ("numberplate",)
 PX = 0.01  # depth-map cell (m)
 # TODO(fit, #527): the search's remaining thresholds, bands and costs below (FLAT_RMS, COPLANAR,
@@ -196,9 +218,30 @@ def _vb_col_view(vb, element, n_comp: int) -> np.ndarray:
     )
 
 
-def host_plates(stream, vehc) -> HostPlates:
+def standard_plates(ends: tuple[str, ...] = ("rear", "front")) -> HostPlates:
+    """Donor-free DSF San Francisco plate specification from all 150 vanilla vehicles
+    (research/host-free-mesh.md, Part A): vanilla fleet median front/rear plate sizes
+    and body-box relative heights, with zero reads from any donor MODL."""
+    plates = {}
+    for end in ends:
+        if end not in STANDARD_PLATE_SIZE:
+            raise ValueError(f"unknown plate end {end!r}")
+        z = 1.0 if end == "front" else -1.0
+        plates[end] = HostPlate(
+            end=end,
+            centre=(0.0, STANDARD_PLATE_REL_Y[end], z),
+            size=STANDARD_PLATE_SIZE[end],
+            pair=(0, 0),
+            triangles=2,
+            tilt=0.0,
+        )
+    return HostPlates(plates=plates, body_y=(0.0, 1.0))
+
+
+def host_plates(stream, vehc, *, fallback_standard: bool = False) -> HostPlates:
     """Plates of a vanilla vehicle's full entry (MODL part 0, mask 4): triangles on
-    a shared-atlas material whose UV0 centroid is on the plate."""
+    a shared-atlas material whose UV0 centroid is on the plate. When `fallback_standard`
+    is True, any end missing from the donor host is filled from `standard_plates()`."""
     from dsfforza.convert.damage import load_mesh
     from dsfforza.formats import vehicle_mesh as vm
 
@@ -265,7 +308,15 @@ def host_plates(stream, vehc) -> HostPlates:
         plates[end] = HostPlate(
             end, tuple((lo[a] + hi[a]) / 2 for a in range(3)), (hi[0] - lo[0], hi[1] - lo[1]), pair, len(tris), tilt
         )
-    return HostPlates(plates, (y_min, y_max) if math.isfinite(y_min) else (0.0, 1.0))
+    body_y = (y_min, y_max) if math.isfinite(y_min) else (0.0, 1.0)
+    if fallback_standard:
+        hy0, hy1 = body_y
+        hspan = max(1e-6, hy1 - hy0)
+        std = standard_plates()
+        for end, sp in std.plates.items():
+            if end not in plates:
+                plates[end] = dataclasses.replace(sp, centre=(0.0, hy0 + sp.centre[1] * hspan, sp.centre[2]))
+    return HostPlates(plates, body_y)
 
 
 # --- depth maps of the Forza body ---------------------------------------------------------
@@ -1549,8 +1600,12 @@ class PlatePlan:
         return [plate_section(p, template_version, lods) for p in self.plates]
 
 
-def plan(car_body, place, ground: float, host: HostPlates, lods, log=print) -> PlatePlan:
-    """Plates for the converted car: one per end the host has a plate at."""
+def plan(car_body, place, ground: float, host: HostPlates | None, lods, log=print) -> PlatePlan:
+    """Plates for the converted car: one per end in `host` (or standard DSF front+rear
+    plates from `standard_plates()` when `host` is None — zero donor MODL reads)."""
+    host_is_standard = host is None
+    if host is None:
+        host = standard_plates()
     first = 1 if 1 in lods else min(lods)
     pack = _body_triangles_arrays(car_body, first, place)
     corners = pack[0]
@@ -1599,6 +1654,7 @@ def plan(car_body, place, ground: float, host: HostPlates, lods, log=print) -> P
                 "size": [round(c, 3) for c in hp.size],
                 "pair": list(hp.pair),
                 "tilt": round(hp.tilt, 3),
+                **({"spec": "standard"} if host_is_standard else {}),
             },
             "prior_y": round(prior_y, 3),
             **({"host_y": round(host_y, 3), "plate_lamps": [[round(c, 3) for c in b] for b in lamps]} if lamps else {}),
@@ -1681,8 +1737,99 @@ def without_forza_plates(sections) -> list:
     return out
 
 
-def apply(car, place, ground: float, host: HostPlates, log=print, *, planning_body=None):
-    """(new body section list, PlatePlan): Forza plate quads replaced by DSF plates."""
+@dataclass(frozen=True)
+class PlateMesh:
+    """Synthesized DSF-native stride-32 plate geometry (zero donor MODL reads)."""
+
+    end: str
+    material: bytes
+    atlas_texture: bytes
+    stride: int
+    vdcl: tuple[tuple[int, int, int], ...]
+    vertex_count: int
+    vertices: bytes
+    indices: bytes
+    positions: tuple[tuple[float, float, float], ...]
+    normals: tuple[tuple[float, float, float], ...]
+    uv0: tuple[tuple[float, float], ...]
+
+
+def synthesize_plate_mesh(
+    p: Plate,
+    *,
+    lod: int | None = None,
+    exterior: bool = False,
+    s9: tuple[int, int, int, int] = (0, 0, 0, 1),
+    uv1: tuple[float, float] = PLATE_CLEAN_UV1,
+    sky: float | None = None,
+    crush_positions: list[tuple[float, float, float]] | None = None,
+    material: bytes | None = None,
+) -> PlateMesh:
+    """Synthesize a DSF-native stride-32 plate vertex/index buffer directly from `Plate`
+    using vanilla's exact shared paint material UID, PLATE_UV mapping, outward normals,
+    and VDCL layout — with zero reads from any donor host MODL."""
+    import struct
+
+    from dsfforza.convert.forza2dsf.vertices import encode_vertices_batch
+
+    u0, v0, u1, v1 = PLATE_UV
+    w, h = p.size
+    columns = [(-w / 2, u0, -1), (w / 2, u1, 1)]
+    if p.bend:
+        columns.insert(1, (0.0, (u0 + u1) / 2, 0))
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uv0_list: list[tuple[float, float]] = []
+    for dy, v in ((h / 2, v0), (-h / 2, v1)):
+        for ds, u, side in columns:
+            positions.append(p.point(ds, dy, lod))
+            normals.append(p.normal(side))
+            uv0_list.append((u, v))
+    n_verts = len(positions)
+    idx: list[int] = []
+    n_cols = len(columns)
+    for c in range(n_cols - 1):
+        tl, tr, bl, br = c, c + 1, n_cols + c, n_cols + c + 1
+        idx += [tl, bl, br, tl, br, tr]
+    sky_val = STANDARD_PLATE_SKY if sky is None else float(sky)
+    s9_bytes = bytes(s9)
+    if len(s9_bytes) != 4:
+        raise ValueError(f"s9 must be 4 uint8 values, got {s9!r}")
+    raw_verts = bytearray(
+        encode_vertices_batch(
+            PLATE_STRIDE,
+            positions,
+            uv0_list,
+            [uv1] * n_verts,
+            normals,
+            [s9_bytes] * n_verts,
+            [sky_val] * n_verts,
+        )
+    )
+    if crush_positions is not None:
+        if len(crush_positions) != n_verts:
+            raise ValueError(f"crush_positions length {len(crush_positions)} != {n_verts}")
+        for i, cp in enumerate(crush_positions):
+            struct.pack_into("<4e", raw_verts, i * PLATE_STRIDE + 24, cp[0], cp[1], cp[2], 1.0)
+    mat_uid = material if material is not None else (PLATE_MATERIAL_EXTERIOR if exterior else PLATE_MATERIAL_FULL)
+    return PlateMesh(
+        end=p.end,
+        material=mat_uid,
+        atlas_texture=PLATE_ATLAS_TEXTURE,
+        stride=PLATE_STRIDE,
+        vdcl=PLATE_VDCL,
+        vertex_count=n_verts,
+        vertices=bytes(raw_verts),
+        indices=struct.pack(f"<{len(idx)}H", *idx),
+        positions=tuple(positions),
+        normals=tuple(normals),
+        uv0=tuple(uv0_list),
+    )
+
+
+def apply(car, place, ground: float, host: HostPlates | None = None, log=print, *, planning_body=None):
+    """(new body section list, PlatePlan): Forza plate quads replaced by DSF plates.
+    When `host` is None, uses `standard_plates()` with zero donor MODL reads."""
     lods = sorted({sub.lod for s in car.body for sub in s.subsections if sub.lod > 0})
     pp = plan(car.body if planning_body is None else planning_body, place, ground, host, lods, log=log)
     version = car.body[0].version if car.body else 3
@@ -1746,9 +1893,10 @@ def main(argv: list[str] | None = None) -> None:
     h = sub.add_parser("host", help="a vanilla vehicle's plates")
     h.add_argument("archive", type=Path)
     h.add_argument("--id", type=int, action="append", required=True)
-    p = sub.add_parser("plan", help="where a Forza car's plates go on a host")
+    p = sub.add_parser("plan", help="where a Forza car's plates go on a host or host-free")
     p.add_argument("car", type=Path, help="extracted car folder (out/cache/<game>/<media>)")
-    p.add_argument("--host", type=int, required=True)
+    p.add_argument("--host", type=int, default=None)
+    p.add_argument("--host-free", action="store_true", help="use standard DSF plates with zero donor MODL reads")
     p.add_argument("--dsf", type=Path, default=None, help="vanilla dngvehicles.sp (default: from $DSF_GAME_DIR)")
     p.add_argument("--png", type=Path, help="depth maps of both ends with the plates")
     p.add_argument("--raw", action="store_true", help="the Forza sections as loaded (no cut-outs, no trim artwork)")
@@ -1793,19 +1941,26 @@ def main(argv: list[str] | None = None) -> None:
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
         body, _, _ = decals.prepare_body(car, lods, for_plates=True)
         car = dataclasses.replace(car, body=body)
-    path = game_paths.vanilla(args.dsf, quiet=True)
-    with path.open("rb") as stream:
-        root = read_chunk(stream, 0)
-        kinds = upvh_mod.entries_for(stream, root.entries, args.host, None)
-        full, exterior = kinds[0], kinds[2]
-        hw = forza2dsf.host_wheels(
-            payload(stream, child(child(full, "NONR"), "UPVH")),
-            payload(stream, child(child(full, "NONR"), "MODL")),
-            payload(stream, child(child(exterior, "NONR"), "MODL")),
-        )
-        hp = host_plates(stream, full)
-    place = forza2dsf.Placement(dy=hw.hub_y - dims.radius + dims.ride_height, dz=hw.axle_mid + dims.mid_z)
-    ground = hw.hub_y - dims.radius
+    if args.host_free or args.host is None:
+        if not args.host_free:
+            parser.error("plan requires --host ID or --host-free")
+        place = forza2dsf.Placement(dy=dims.ride_height, dz=dims.mid_z)
+        ground = 0.0
+        hp = None
+    else:
+        path = game_paths.vanilla(args.dsf, quiet=True)
+        with path.open("rb") as stream:
+            root = read_chunk(stream, 0)
+            kinds = upvh_mod.entries_for(stream, root.entries, args.host, None)
+            full, exterior = kinds[0], kinds[2]
+            hw = forza2dsf.host_wheels(
+                payload(stream, child(child(full, "NONR"), "UPVH")),
+                payload(stream, child(child(full, "NONR"), "MODL")),
+                payload(stream, child(child(exterior, "NONR"), "MODL")),
+            )
+            hp = host_plates(stream, full)
+        place = forza2dsf.Placement(dy=hw.hub_y - dims.radius + dims.ride_height, dz=hw.axle_mid + dims.mid_z)
+        ground = hw.hub_y - dims.radius
     _body, pp = apply(car, place, ground, hp)
     import json
 
