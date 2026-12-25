@@ -1124,7 +1124,7 @@ def convert_interior(
     # changes material. The original section still occludes sky and chase.
     panel = getattr(getattr(car, "scene", None), "digital_panel", None)
     if panel is not None and mats.needles is not None and cf.digital_plan is None:
-        cf = panel.bind(cf, sections)
+        cf = panel.bind(cf, sections, vo3d_data=vo3d_data)
 
     chase_whole: list = []  # the whole cabin; ring/rear cullings run lazily only if the exterior overflows
     if chase is not None:

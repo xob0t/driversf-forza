@@ -229,3 +229,329 @@ class GaugeIslandTests(unittest.TestCase):
         # The mark is still inside the crop but wholly outside this triangle.
         self.ix = np.array([[1, 2, 3]])
         self.assertIsNone(self.find())
+
+
+def _dg2_synthetic_font():
+    """Minimal DG2_LCD font with distinct linear-positive glyph squares for R,1-6 and 8."""
+    glyphs = {}
+    for idx, ch in enumerate("R1234568"):
+        # Distinct horizontal band per character so all 7 gear cells produce unique pixels.
+        x0 = 0.55 + 0.05 * idx
+        x1 = x0 + 0.15
+        y0 = 0.1 + 0.06 * idx
+        y1 = y0 + 0.25
+        # Two linear positive triangles (u=0, x>0) with v>0 inside the rectangle.
+        tri_a = np.array([[x0, y0, 0.0, 1.0], [x1, y0, 0.0, 1.0], [x1, y1, 0.0, 1.0]])
+        tri_b = np.array([[x0, y0, 0.0, 1.0], [x1, y1, 0.0, 1.0], [x0, y1, 0.0, 1.0]])
+        glyphs[ch] = gauges._Glyph(0.525, np.stack([tri_a, tri_b]))
+    return gauges._Font("DG2_LCD", 0.851, glyphs, set())
+
+
+def _fake_vo3d(gears: int | None, rev: float = -3.5) -> bytes:
+    from dsfforza.build.handling import VO3D
+
+    params = {}
+    if rev is not None:
+        params[275] = rev
+    if gears is not None:
+        params[282] = float(gears)
+        for i in range(max(0, min(gears, 6))):
+            params[276 + i] = 3.0 - 0.3 * i
+    return VO3D(1, params).build()
+
+
+class LiveGearIslandTests(unittest.TestCase):
+    def setUp(self):
+        self.font = _dg2_synthetic_font()
+        # Two disjoint islands on the same subsection: left static markings + right gear island.
+        self.art = np.full((2, 2, 4), (220, 80, 40, 255), np.uint8)
+        self.capture = np.full((360, 640, 1), 28, np.uint8)
+        self.capture[12, 8] = 220
+        self.xy = np.array(
+            [
+                # Left static island: x in [14, 22], y in [22, 30]
+                [14, 22],
+                [22, 22],
+                [22, 30],
+                [14, 30],
+                # Right gear island: x in [798, 914], y in [382, 492] (116x110 -> half-scale 7-cell fit)
+                [798, 382],
+                [914, 382],
+                [914, 492],
+                [798, 492],
+            ],
+            dtype=float,
+        )
+        self.ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]])
+        zero = (0, 0, 0)
+        self.section = carbin.Section("dash", zero, zero, zero)
+        self.section.lod0_vertices = [carbin.Vertex((i, 0, 0), (), (), zero) for i in range(10)]
+        self.sub = carbin.SubSection("interior", 0, 4, (), (self.ix + 1).ravel().tolist())
+        self.section.subsections.append(self.sub)
+        self.fit = CockpitFit(None, {}, (), (), "", {}, {}, {})
+
+    def _build_xaml(
+        self,
+        *,
+        include_static=True,
+        include_startup=True,
+        extra_text="",
+        font_family="DG2_LCD",
+        ctrl_startup=False,
+        rto="0.5,0.5",
+        target_canvas=False,
+        style_ref="{StaticResource TextBlockStyle}",
+        visibility=None,
+        startup_end_opacity="0",
+    ):
+        static_img = (
+            '<Image x:Name="Mark" Stretch="Fill" Width="2" Height="2" Canvas.Left="16" Canvas.Top="24" '
+            'Source="game:/media/cars/TEST/UI/Art.png"/>'
+            if include_static
+            else ""
+        )
+        startup = (
+            '<Rectangle x:Name="Start_Up_Mask" Fill="Black" Width="1280" Height="720" Opacity="0"/>'
+            if include_startup
+            else ""
+        )
+        ctrl = (
+            '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" '
+            'Target="{StaticResource Start Up Animation}"/>'
+            if ctrl_startup
+            else ""
+        )
+        canvas_anim = (
+            """
+            <Storyboard x:Key="Canvas Fade">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Text">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+            """
+            if target_canvas
+            else ""
+        )
+        resources = f"""
+            <Style x:Key="TextBlockStyle" TargetType="{{x:Type f:FastTextBlock}}" xmlns:f="clr-namespace:ForzaUI">
+                <Setter Property="FontFamily" Value="DG2_LCD"/>
+                <Setter Property="Foreground" Value="White"/>
+            </Style>
+            <Storyboard x:Key="Start Up Animation">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Start_Up_Mask">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:1" Value="{startup_end_opacity}"/>
+                </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+            {canvas_anim}
+        """
+        rto_attr = f'RenderTransformOrigin="{rto}"' if rto is not None else ""
+        vis_attr = f'Visibility="{visibility}"' if visibility is not None else ""
+        children = f"""
+            {static_img}
+            <Canvas x:Name="Text" Canvas.Left="640" Canvas.Top="177" Width="512" Height="311">
+                <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" TextAlignment="Center"
+                    Text="{{Binding Gear}}" Width="100" FontSize="64" Style="{style_ref}" {rto_attr} {vis_attr}
+                    FontFamily="{font_family}" Canvas.Left="149" Canvas.Top="215" Foreground="White">
+                    <f:FastTextBlock.RenderTransform>
+                        <TransformGroup><ScaleTransform ScaleX="1.2"/></TransformGroup>
+                    </f:FastTextBlock.RenderTransform>
+                </f:FastTextBlock>
+                {extra_text}
+            </Canvas>
+            {startup}
+            {ctrl}
+        """
+        page = _page(children, resources=resources, background="#FF1C1C1C")
+        root = page.find("{*}Canvas")
+        root.set("Width", "1280")
+        root.set("Height", "720")
+        return page
+
+    def _find(self, page, *, with_capture=True):
+        uv = (self.xy - (0, 720)) / (1280, -720)
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/art.swatchbin", b"art")
+            data = {(b"art", 13): self.art}
+            if with_capture:
+                archive.writestr("Textures/Gauges/DigitalGaugeCapture.swatchbin", b"capture")
+                data[(b"capture", 19)] = self.capture
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                return gauges.find({}, archive, "Test", [("dash", self.sub, uv, self.ix)], font=self.font)
+
+    def test_combined_static_and_live_gear_bc3_isolation(self):
+        from PIL import Image
+
+        page = self._build_xaml()
+        panel = self._find(page)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.static)
+        self.assertIsNotNone(panel.gear)
+        self.assertEqual(panel.image, "Mark")
+
+        sections = cull_sections([self.section], {(0, 0): {0, 1, 2, 3}})
+        fit = panel.bind(self.fit, sections, vo3d_data=_fake_vo3d(6))
+        self.assertEqual(fit.digital, 4)
+        self.assertEqual(sections[0].subsections, [])
+        self.assertEqual(fit.digital_displays["gear"], 1)
+        self.assertEqual(fit.digital_displays["image"], "Mark")
+        plan = fit.digital_plan
+        self.assertEqual(len(plan.quads), 2)
+        self.assertEqual([q.slot for q in plan.quads], [digital_dash.STATIC, digital_dash.GEAR])
+
+        # Verify 7 distinct BC3-decoded gear cells and zero cross-cell bleed when mutating unused rows.
+        rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        dds1 = digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes()))
+        dec1 = np.asarray(Image.open(BytesIO(dds1)).convert("RGB"))
+
+        g = panel.gear
+        rgba2 = rgba1.copy()
+        occupied = np.zeros(512, bool)
+        for _, b0, b1 in g.cells:
+            occupied[b0:b1] = True
+        rgba2[~occupied, g.col_x : g.col_x + g.col_w, :3] = (255, 0, 255)
+        dds2 = digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes()))
+        dec2 = np.asarray(Image.open(BytesIO(dds2)).convert("RGB"))
+
+        uv16 = g.uv.astype(np.float16).astype(float)
+        u0 = int(np.floor(uv16[:, 0].min() * 512)) - 1
+        u1 = int(np.ceil(uv16[:, 0].max() * 512)) + 1
+        vmin, vmax = uv16[:, 1].min() * 512, uv16[:, 1].max() * 512
+        seen = set()
+        for i in range(7):
+            dv = float(np.float32(i) * np.float32(1.0 / 7.0)) * 512
+            r0, r1 = int(np.floor(vmin + dv)) - 1, int(np.ceil(vmax + dv)) + 1
+            np.testing.assert_array_equal(dec1[r0:r1, u0:u1], dec2[r0:r1, u0:u1])
+            seen.add(dec1[r0:r1, u0:u1].tobytes())
+        self.assertEqual(len(seen), 7)
+
+    def test_vo3d_gearbox_validation_rejects_invalid_counts(self):
+        from dsfforza.build.handling import VO3D
+
+        page = self._build_xaml()
+        panel = self._find(page)
+        zero_ratio = VO3D(1, {275: -3.5, 282: 2.0, 276: 2.0, 277: 0.0}).build()
+        for bad_vo3d in (_fake_vo3d(0), _fake_vo3d(7), _fake_vo3d(6, rev=0.0), zero_ratio, b"bad"):
+            sections = cull_sections([self.section], {(0, 0): {0, 1, 2, 3}})
+            fit = panel.bind(self.fit, sections, vo3d_data=bad_vo3d)
+            # Static island still binds; live gear island is dropped and left in cabin.
+            self.assertEqual(fit.digital, 2)
+            self.assertNotIn("gear", fit.digital_displays)
+            self.assertEqual(len(sections[0].subsections[0].indices), 6)
+
+    def test_rejects_controlled_mask_and_non_dg2_font(self):
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, ctrl_startup=True), with_capture=False))
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, font_family="Moire"), with_capture=False))
+
+    def test_literal_ghost_digit_overlay_supported(self):
+        ghost = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Ghost" TextAlignment="Center" '
+            'Text="8" Width="100" FontSize="64" Style="{StaticResource TextBlockStyle}" '
+            'Canvas.Left="149" Canvas.Top="215" Foreground="#FFEE091E" Opacity="0.3"/>'
+        )
+        panel = self._find(self._build_xaml(include_static=False, extra_text=ghost), with_capture=False)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.gear)
+        # Background pixel inside glyph '8' should be tinted above flat backing (28) even on gear 'R'.
+        self.assertGreater(int(panel.gear.tiles[0][:, :, 0].max()), 28)
+
+    def test_blit_gear_column_clamps_strictly_to_bc3_block_bounds(self):
+        # Construct cells where row_i < b0 (cell 1) and row_i + th > b1 (cell 0) on adjacent BC3 blocks.
+        rgba = np.full((512, 512, 4), (11, 22, 33, 255), np.uint8)
+        tile_a = np.full((12, 6, 3), (200, 10, 20), np.uint8)
+        tile_b = np.full((12, 6, 3), (30, 210, 40), np.uint8)
+        gear = gauges._GearIsland(
+            "dash",
+            self.sub,
+            np.array([True]),
+            np.zeros((1, 2)),
+            col_x=504,
+            col_w=8,
+            scale=1.0,
+            cells=[(0, 0, 8), (7, 8, 16)],
+            tiles=[tile_a, tile_b],
+        )
+        gauges._blit_gear_column(rgba, gear)
+        # Cell 0 must occupy strictly [0, 8) without spilling into row 8; cell 1 strictly [8, 16) without touching row 7.
+        self.assertTrue((rgba[0:8, 504:512, :3] == (200, 10, 20)).all())
+        self.assertTrue((rgba[8:16, 504:512, :3] == (30, 210, 40)).all())
+        # Rows >= 16 and columns < 504 remain untouched.
+        self.assertTrue((rgba[16:, 504:512, :3] == (11, 22, 33)).all())
+        self.assertTrue((rgba[:, :504, :3] == (11, 22, 33)).all())
+
+    def test_gear_island_exception_does_not_drop_valid_static_island(self):
+        # Add an unresolvable image overlapping only the right gear island (x=800..900) so _gear_island raises KeyError.
+        bad_img = (
+            '<Image x:Name="Missing" Stretch="Fill" Width="20" Height="20" Canvas.Left="800" Canvas.Top="400" '
+            'Source="game:/media/cars/TEST/UI/DoesNotExist.png"/>'
+        )
+        page = self._build_xaml(extra_text="")
+        root = page.find("{*}Canvas")
+        root.append(
+            ElementTree.fromstring(
+                bad_img.replace("x:Name", 'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Name')
+            )
+        )
+        panel = self._find(page)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.static)
+        self.assertEqual(panel.image, "Mark")
+        self.assertIsNone(panel.gear)
+
+    def test_read_vfont_valid_and_malformed(self):
+        import struct
+
+        def make_vfont(
+            *, count=1, pairs=0, pages=1, chunks=1, ascent=0.85, advance=0.5, offset=0, idx=(0, 1, 2), trailer=None
+        ):
+            verts = np.array([[0.5, 0.0, 0.0, 1.0], [0.9, 0.0, 0.0, 1.0], [0.7, 0.8, 0.0, 1.0]], dtype="<f2").tobytes()
+            idxs = struct.pack("<3H", *idx)
+            page = struct.pack("<III", ord("1"), 3, 3) + verts + idxs
+            hdr = bytearray(196 + count * 28 + 12 * (pairs + 1))
+            hdr[:7] = b"DG2_LCD"
+            struct.pack_into("<4H", hdr, 128, count, pairs, pages, chunks)
+            struct.pack_into("<f", hdr, 144, ascent)
+            if count:
+                struct.pack_into("<IfHHI", hdr, 196, ord("1"), advance, 3, 3, offset)
+            tr = (count, len(page), count) if trailer is None else trailer
+            struct.pack_into("<III", hdr, len(hdr) - 12, *tr)
+            return bytes(hdr), page
+
+        hdr, page = make_vfont()
+        font = gauges.read_vfont(hdr, page)
+        self.assertEqual(font.family, "DG2_LCD")
+        self.assertIn("1", font.glyphs)
+        self.assertEqual(font.glyphs["1"].triangles.shape, (1, 3, 4))
+
+        for bad_hdr, bad_page in [
+            (b"short", b""),
+            make_vfont(pages=2),
+            make_vfont(ascent=0.0),
+            make_vfont(offset=4),
+            make_vfont(idx=(0, 1, 9)),
+            make_vfont(trailer=(1, 999, 1)),
+        ]:
+            with self.assertRaises(ValueError):
+                gauges.read_vfont(bad_hdr, bad_page)
+
+    def test_rejects_storyboard_canvas_non_centre_rto_missing_style_visibility_and_fadein(self):
+        # Storyboard targeting ancestor Canvas
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, target_canvas=True), with_capture=False))
+        # Non-centre or omitted RenderTransformOrigin when ScaleX != 1.0
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, rto=None), with_capture=False))
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, rto="0,0"), with_capture=False))
+        # Missing StaticResource style key
+        self.assertIsNone(
+            self._find(
+                self._build_xaml(include_static=False, style_ref="{StaticResource MissingStyle}"), with_capture=False
+            )
+        )
+        # Non-Visible Visibility attribute
+        self.assertIsNone(
+            self._find(self._build_xaml(include_static=False, visibility="Collapsed"), with_capture=False)
+        )
+        # Startup storyboard ending at non-zero opacity on Opacity="0" mask
+        self.assertIsNone(
+            self._find(self._build_xaml(include_static=False, startup_end_opacity="1"), with_capture=False)
+        )
