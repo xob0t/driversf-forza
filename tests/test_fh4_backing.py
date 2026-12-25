@@ -167,13 +167,86 @@ class BackingTests(unittest.TestCase):
 
     def test_every_piece_must_be_closed_and_independently_attached(self):
         # Two trim pieces meet each other and each touches the original
-        # paint-backed return. Neither can borrow the other's trim vote.
+        # paint-backed return. An unclosed seam or missing contact vetoes both.
         pieces = [(None, edges) for edges in [[(0, 1), (1, 2)], [(1, 0), (0, 3), (3, 1)], [(2, 1), (1, 3), (3, 2)]]]
-        contacts = {i: [object()] for i in range(3)}
+        hit = (Obj(material="dsf_trim_art"), 0)
+        contacts = {0: [None, None], 1: [None, hit, None], 2: [None, None, hit]}
         self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [([1, 2], {0})])
-        self.assertEqual(list(ff._closed_trim(pieces, {0: [1], 1: [1]}, {0})), [])
+        self.assertEqual(list(ff._closed_trim(pieces, {0: [None, None], 1: [None, hit, None]}, {0})), [])
         pieces[2][1].append((3, 4))
+        contacts[2].append(None)
         self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [])
+
+    def test_platform_closed_trim_bridges_and_multi_hop_chains(self):
+        # Piece 0 (painted) -> Piece 1 (0-contact seam-only bridge) -> Piece 2 (2-hop trim).
+        pieces = [
+            (None, [(0, 1), (1, 9)]),
+            (None, [(1, 0), (0, 2), (2, 1)]),
+            (None, [(2, 0), (1, 2), (0, 3), (3, 1)]),
+        ]
+        hit = (Obj(material="chrome"), 0)
+        contacts = {0: [None, (Obj(material="body_fh4"), 0)], 1: [None, None, None], 2: [None, None, hit, hit]}
+        self.assertEqual(list(ff._closed_trim(pieces, contacts, {0})), [([1, 2], {0})])
+        # A free edge anywhere in the chain vetoes the whole group.
+        self.assertEqual(list(ff._closed_trim(pieces, contacts | {2: [None, None, hit, None]}, {0})), [])
+        # A closed trim-only loop with no painted anchor is rejected.
+        self.assertEqual(list(ff._closed_trim(pieces, contacts, set())), [])
+        # A duplicate directed seam edge vetoes the whole group.
+        dup_pieces = [*pieces, (None, [(1, 0)])]
+        self.assertEqual(list(ff._closed_trim(dup_pieces, contacts | {3: [None]}, {0})), [])
+
+    def test_platform_collect_seam_enclosed_bridge_and_multi_hop_chain(self):
+        # End-to-end Platform: P0 (painted) -> P1 (0-contact bridge) -> P2 (2-hop chrome trim).
+        self.mesh.name = "body_a_LODS0"
+        pts = np.array(
+            [
+                (0, 0, 0),
+                (1, 0, 0),
+                (0, 1, 0),
+                (1, 1, 0),
+                (2, 1, 0),
+                (0, -1, 0),
+                (2, 0, 0),
+                (1, 2, 0),
+            ],
+            float,
+        )
+        # Split indices so P0=(0,1,2) painted, P1=(2,1,3) 0-contact bridge,
+        # P2=(1,4,3) 2-hop chrome trim, P3=(3,4,2) 2-hop trim.
+        # Edges of P1=(2,1,3): (2,1)->P0, (1,3)->P2, (3,2)->P3 (0 external edges!).
+        backing_xyz = pts[[0, 1, 2, 2, 1, 3, 1, 4, 3, 3, 4, 2]]
+        backing_idx = np.arange(12)
+        self.xyz = pts
+        self.sections = {}
+        self.skin([1, 0, 5], "body_fh4")  # opposes P0 (0,1)
+        self.skin([4, 1, 6], "chrome")  # opposes P2 (1,4)
+        self.skin([2, 4, 7], "dsf_trim_art")  # opposes P3 (4,2)
+        self.body = self.sections["body"]
+        # Note: P2=(1,4,3) has (1,4)->chrome, (4,3)->P3(3,4), (3,1)->P1(1,3).
+        # P3=(3,4,2) has (3,4)->P2(4,3), (4,2)->trim, (2,3)->P1(3,2).
+        # P1=(2,1,3) has 0 direct skin contacts: (2,1)->P0, (1,3)->P2, (3,2)->P3!
+        skin_idx = np.array([1, 0, 5, 4, 1, 6, 2, 4, 7])
+        draws = [(backing_xyz, backing_idx), (pts, skin_idx)]
+        self.model.meshes = [self.mesh, Obj(**(vars(self.mesh) | {"name": "bodyTrim_a_LODS0"}))]
+
+        def decode(model, mesh):
+            p, idx = draws[model.meshes.index(mesh)]
+            return p, np.tile([0, 0, 1], (len(p), 1)), 0, idx
+
+        with patch.object(fh4, "decode", decode):
+            paint_b, trim_b = list(ff.collect("Platform", self.model, 2, self.body, 0))
+        self.assertEqual(paint_b.triangles.tolist(), [[0, 1, 2]])
+        self.assertEqual(trim_b.triangles.tolist(), [[3, 4, 5], [6, 7, 8], [9, 10, 11]])
+        self.assertEqual(trim_b.required_role, 38)
+        votes = {(id(s), 0): (0, 0) for s in self.body.subsections}
+        self.assertEqual(trim_b.owner(votes), (0, 0))
+        for sub in self.body.subsections:
+            self.assertIsNone(trim_b.owner(votes | {(id(sub), 0): (18, 22)}))
+        # An extra omitted face on the 0-contact bridge vetoes the entire group.
+        self.model.meshes.append(Obj(**(vars(self.mesh) | {"name": "hood_a_LODS0"})))
+        draws.append((pts, np.array([1, 3, 6])))
+        with patch.object(fh4, "decode", decode):
+            self.assertEqual(len(list(ff.collect("Platform", self.model, 2, self.body, 0))), 1)
 
     def bumper(self, *, extra=None, first=0, frame="frame", variant="bumperR_a_LODS0", paint="bumperR_a_LODS0"):
         self.mesh.name = "bumperR_a_LODS0"
@@ -613,3 +686,154 @@ class BackingTests(unittest.TestCase):
         self.assertEqual(draw({owner: 33}), [])
         self.assertEqual(draw({owner: 36}), [])
         self.assertEqual(len(draw({owner: 38})), 1)
+
+    def bridge_return(self, *, kind="Fenders", end="frame", cap="undercarriage", extra=None, unanchored_ext=False):
+        # Three split pieces: P0 (paint), P1 (0-external-edge seam-enclosed bridge),
+        # P2 (frame), P3 (cap/undercarriage). P1 meets P0, P2, P3 on all 3 edges.
+        pts = np.array(
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0), (0, -1, 0), (2, 0, 0), (1, 2, 0)],
+            float,
+        )
+        # P0=(0,1,2) paint on (0,1),(2,0), seam (1,2) with P1
+        # P1=(2,1,3) 0-contact bridge: (2,1)->P0, (1,3)->P2, (3,2)->P3
+        # P2=(1,4,3) frame on (1,4), seam (4,3)->P3, seam (3,1)->P1
+        # P3=(3,4,2) cap on (4,2), seam (3,4)->P2, seam (2,3)->P1
+        backing_xyz = pts[[0, 1, 2, 2, 1, 3, 1, 4, 3, 3, 4, 2]]
+        backing_idx = np.arange(12)
+        normals = np.tile([0, 0, 1], (len(backing_xyz), 1))
+        normals[3:6] = (1, 0, 0)
+        paint_idx = [1, 0, 5, 0, 2, 5]
+        frame_idx = [4, 1, 6]
+        cap_idx = [2, 4, 7]
+        if unanchored_ext:
+            # Move frame contact to P3 and put opaque non-anchor rubbertrim on P2.
+            # P2 now has an external edge with no direct anchor -> must be rejected.
+            cap_mat, frame_mat = "frame", "rubbertrim"
+        else:
+            cap_mat, frame_mat = cap, end
+        self.xyz = pts
+        self.sections = {}
+        self.model.meshes = []
+        self.model.materials = []
+        specs = [
+            ("backfacingGeo", backing_xyz, backing_idx, None),
+            ("carpaint", pts, np.array(paint_idx), "body_fh4"),
+            (frame_mat, pts, np.array(frame_idx), "body_fh4" if frame_mat == "carpaint" else "dsf_trim_art"),
+            (cap_mat, pts, np.array(cap_idx), "body_fh4" if cap_mat == "carpaint" else "dsf_trim_art"),
+        ]
+        if extra is not None:
+            specs.append(("backfacingGeo", pts, np.array(extra), None))
+        draws = []
+        for i, (mname, p, idx, tech) in enumerate(specs):
+            mesh = Obj(**(vars(self.mesh) | {"name": kind + "_a_LODS0", "material_id": i}))
+            self.model.meshes.append(mesh)
+            self.model.materials.append(Obj(name=mname, params=self.mat.params))
+            draws.append((p, idx))
+            if tech is not None:
+                self.skin(idx.tolist(), tech)
+        self.body = self.sections["body"]
+        if kind in ff.BUMPER_ROLES:
+            self.body.name = fh4.PANELS[kind.casefold()]
+
+        def decode(model, mesh):
+            p, idx = draws[model.meshes.index(mesh)]
+            n = normals if len(p) == len(normals) else np.tile([0, 0, 1], (len(p), 1))
+            return p, n, 0, idx
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect(kind, self.model, 2, self.body, 0))
+
+    def test_closed_returns_accepts_zero_external_edge_seam_enclosed_bridge(self):
+        # Fenders: P0 drawn as paint-only; P1 (0-contact bridge) + P2 + P3 close on role 37.
+        paint_b, ret_b = self.bridge_return(kind="Fenders", cap="undercarriage")
+        self.assertEqual(paint_b.triangles.tolist(), [[0, 1, 2]])
+        self.assertEqual(ret_b.required_role, 37)
+        self.assertEqual(ret_b.triangles.tolist(), [[3, 4, 5], [6, 7, 8], [9, 10, 11]])
+        self.assertEqual(len(ret_b.contacts), 4)
+        # Extra incidence on the bridge vetoes the return (only P0 paint remains).
+        (only_paint,) = self.bridge_return(kind="Fenders", cap="undercarriage", extra=[1, 3, 6])
+        self.assertEqual(only_paint.triangles.tolist(), [[0, 1, 2]])
+        # BumperF: 0-contact bridge accepted alongside paint + frame.
+        (bumper_b,) = self.bridge_return(kind="BumperF", cap="frame")
+        self.assertEqual(bumper_b.required_role, 35)
+        self.assertEqual(len(bumper_b.triangles), 4)
+        # A piece WITH external boundary edges still requires its own direct anchor
+        # (opaque non-anchor rubbertrim alone on P3 or P2 cannot anchor that piece).
+        self.assertEqual(self.bridge_return(kind="BumperF", cap="rubbertrim"), [])
+        self.assertEqual(self.bridge_return(kind="BumperF", cap="rubbertrim", unanchored_ext=True), [])
+        # Paint-only group with 0-contact bridge (no frame) stays rejected.
+        self.assertEqual(self.bridge_return(kind="BumperR", end="carpaint", cap="carpaint"), [])
+
+    def t_junction_bumper(self, *, extra_mid_edge=False, second_path=False, half_mat="carpaint", half_pass=0x11):
+        # Single backing triangle (0, 1, 2):
+        # - (1, 2) meets frame directly
+        # - (2, 0) meets carpaint directly
+        # - (0, 1) has NO direct reverse edge; instead carpaint has a 2-hop unpaired path (1 -> 3 -> 0)
+        pts = np.array([(0, 0, 0), (2, 0, 0), (1, 1, 0), (1, -0.05, 0), (2, -1, 0), (0, -1, 0), (2, 1, 0), (0, 1, 0)])
+        if second_path:
+            pts = np.vstack((pts, [(1, -0.2, 0)]))
+        backing = [0, 1, 2]
+        # Skin triangles:
+        #   paint1: (1, 3, 4) -> edge (1, 3) unpaired; close (3, 4) and (4, 1) with dummy paint tris?
+        # Wait: in _t_junction_bridges, ONLY (1, 3) and (3, 0) need to be unpaired at mid=3!
+        # Let's make a closed skin loop around mid=3 so unpaired_deg(3) == (1, 1):
+        #   tri A: (1, 3, 4) and tri B: (3, 0, 4) share internal edge (3, 4)/(4, 3)!
+        #   Then at vertex 3:
+        #     edges incident to 3: (1, 3), (3, 4), (4, 3), (3, 0).
+        #     (3, 4) and (4, 3) pair each other!
+        #     So the ONLY unpaired edges at 3 are (1, 3) in and (3, 0) out -> unpaired_deg(3) == (1, 1)!
+        paint_main = [0, 2, 7, 1, 3, 4]
+        paint_half2 = [3, 0, 4]
+        frame = [2, 1, 6]
+        if extra_mid_edge:
+            # Add an extra unpaired edge leaving vertex 3 so unpaired_deg(3) != (1, 1).
+            paint_main.extend([3, 5, 6])
+        if second_path:
+            # Add a second 2-hop path (1 -> 8 -> 0) with unpaired_deg(8) == (1, 1).
+            paint_main.extend([1, 8, 5, 8, 0, 5])
+        self.xyz = pts
+        self.sections = {}
+        self.model.meshes = []
+        self.model.materials = []
+        draws = [
+            ("backfacingGeo", backing, None, 0x11),
+            ("carpaint", paint_main, "body_fh4", 0x11),
+            (half_mat, paint_half2, "body_fh4" if half_mat == "carpaint" else half_mat, half_pass),
+            ("frame", frame, "dsf_trim_art", 0x11),
+        ]
+        for i, (mname, idx, tech, rpass) in enumerate(draws):
+            mesh = Obj(**(vars(self.mesh) | {"name": "bumperR_a_LODS0", "material_id": i, "render_pass": rpass}))
+            self.model.meshes.append(mesh)
+            self.model.materials.append(Obj(name=mname, params=self.mat.params))
+            if tech is not None:
+                self.skin(idx, "dsf_trim_art" if tech == "metalPainted_001" else tech)
+        self.body = self.sections["body"]
+        self.body.name = "bumperRa"
+
+        def decode(model, mesh):
+            idx = draws[model.meshes.index(mesh)][1]
+            return pts, np.tile([0, 0, 1], (len(pts), 1)), 0, np.array(idx)
+
+        with patch.object(fh4, "decode", decode):
+            return list(ff.collect("BumperR", self.model, 2, self.body, 0))
+
+    def test_t_junction_2hop_bridge_resolves_unique_path_and_votes_both_skin_tris(self):
+        (piece,) = self.t_junction_bumper()
+        self.assertEqual(piece.required_role, 36)
+        # Original backing triangle kept unmodified (no synthetic subdivision).
+        self.assertEqual(piece.triangles.tolist(), [[0, 1, 2]])
+        # 2 direct contacts (paint + frame) + 2 skin triangles from the 2-hop bridge = 4 votes.
+        self.assertEqual(len(piece.contacts), 4)
+        panel = self.rear_panel()
+        votes = {(id(sub), k): panel.pair for sub, k in piece.contacts}
+        self.assertEqual(len(votes), 4)
+        self.check_damage_hook(piece, panel.pair, panel, votes=votes)
+        # Changing ANY of the 4 skin triangles (including either 2-hop half) vetoes ownership.
+        for key in votes:
+            self.check_damage_hook(piece, panel.pair, panel, votes=votes | {key: (0, 0)}, accepted=False)
+        # Ambiguous multi-path or extra unpaired degree at mid is rejected.
+        self.assertEqual(self.t_junction_bumper(second_path=True), [])
+        self.assertEqual(self.t_junction_bumper(extra_mid_edge=True), [])
+        # Disallowed material or non-opaque pass on a 2-hop half is rejected.
+        self.assertEqual(self.t_junction_bumper(half_mat="chrome"), [])
+        self.assertEqual(self.t_junction_bumper(half_mat="metalPainted_001", half_pass=0x38), [])
