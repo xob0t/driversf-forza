@@ -187,6 +187,14 @@ LOD_PUSH_LIMIT = 0.08  # coarser LODs move the plate out by at most this
 # vertical face, sky term ~0.48 against vanilla plates' ~0.5.
 PLATE_AO = (95, 96, 97, 96)
 SURFACE_CLASSES = (1, 2)  # paint, trim (depth-map classes below)
+# Aspect ratio (width / slant_height) separating US (12x6 in = 2.00:1) and EU
+# (520x110 mm = 4.73:1) FH4 stock Plate base slabs. Confirmed-static across all 707
+# cars / 709 draws: US slabs span 1.944..2.034 and EU slabs span 4.095..5.165,
+# with an empty gap from 2.034 to 4.095 (midpoint 3.0; research/plates.md).
+EU_PLATE_ASPECT = 3.0
+# Sub-millimetre half-plate deflection threshold below which a locator slab is flat
+# (flat FH4 slabs measure bend <= 0.002 -> < 0.3 mm across half a US plate).
+LOCATOR_FLAT_DEFLECTION = 0.001
 
 
 # --- the host's plates ------------------------------------------------------------------
@@ -1029,7 +1037,7 @@ class Plate:
     size: tuple[float, float]
     tilt: float  # dd/dy
     depth: float  # d at the centre (plate surface)
-    source: str  # forza-mesh / recess / flat / host
+    source: str  # forza-mesh / forza-locator / pocket / recess / flat / host
     surface: str  # Forza section under the plate
     lod_depth: dict = field(default_factory=dict)  # lod -> plate d at the centre
     note: str = ""
@@ -1472,8 +1480,154 @@ def _rest_fallback(
     return b, bend, depth, (on_face if on_face.sum() >= 6 else ok)
 
 
+def _bone_section(bone: str) -> str:
+    """Fallback damage section name from an FH4 plate locator's skeleton bone."""
+    low = bone.lower()
+    if "trunk" in low:
+        return "trunk"
+    if "bumperr" in low:
+        return "bumperRa"
+    if "bumperf" in low:
+        return "bumperFa"
+    return "body"
+
+
+def _scene_locator(plate_locators, end: str, place, z_mid: float):
+    """(dsf_pts, dsf_nrm, bone) of the FH4 scene Plate locator at `end`, or None.
+
+    End classification uses geometry centroid (cz > z_mid) and outward normal sign,
+    never filename (`fplate*` files are rear plates on 21 FH4 player cars).
+    """
+    picked = None
+    for loc in plate_locators:
+        pos = np.asarray(loc.positions, dtype=np.float64)
+        nrm = np.asarray(loc.normals, dtype=np.float64)
+        if pos.ndim != 2 or pos.shape[1] != 3 or not len(pos) or not np.isfinite(pos).all():
+            continue
+        dsf_pts = np.empty_like(pos)
+        dsf_pts[:, 0] = -pos[:, 0]
+        dsf_pts[:, 1] = pos[:, 1] + place.dy
+        dsf_pts[:, 2] = -pos[:, 2] + place.dz
+        cz = float(dsf_pts[:, 2].mean())
+        if (cz > z_mid) != (end == "front"):
+            continue
+        dsf_nrm = np.empty_like(nrm)
+        dsf_nrm[:, 0] = -nrm[:, 0]
+        dsf_nrm[:, 1] = nrm[:, 1]
+        dsf_nrm[:, 2] = -nrm[:, 2]
+        nd = dsf_nrm[:, 2] if end == "rear" else -dsf_nrm[:, 2]
+        if not np.any(nd < -0.5):
+            continue
+        if picked is None or (cz > picked[0] if end == "front" else cz < picked[0]):
+            picked = (cz, dsf_pts, dsf_nrm, loc.bone)
+    return None if picked is None else picked[1:]
+
+
+def _locator_depth_and_surface(
+    tris,
+    end: str,
+    centre: tuple[float, float],
+    size: tuple[float, float],
+    tilt: float,
+    bend: float,
+    d_back: float,
+    bone: str,
+) -> tuple[float, str, bool]:
+    """Snap locator depth and damage section to LOD-1 body behind the plate rectangle.
+
+    Falls back to the locator's rear plane and skeleton bone when unbacked within OPENING.
+    """
+    cs, cy = centre
+    w, h = size
+    window = (cs - w / 2, cs + w / 2), (cy - h / 2, cy + h / 2)
+    is_pack = isinstance(tris, tuple) and len(tris) == 4 and isinstance(tris[0], np.ndarray)
+    if is_pack and len(tris[0]):
+        w_tris = _body_tris_slice(tris, window_triangles(tris[0], end, *window))
+    elif not is_pack and tris:
+        corners = np.array([t[0] for t in tris], dtype=np.float64).reshape(-1, 3, 3)
+        w_tris = [tris[i] for i in window_triangles(corners, end, *window)]
+    else:
+        w_tris = tris
+    dm = depth_map(w_tris, end, *window)
+    win = dm.depth
+    ok = np.isfinite(win)
+    if ok.any():
+        ii, jj = np.mgrid[0 : win.shape[0], 0 : win.shape[1]]
+        plane_off = tilt * (dm.y_of(ii) - cy) + bend * np.abs(dm.s_of(jj) - cs)
+        body_rel = win - plane_off
+        backed = ok & (body_rel - d_back <= OPENING)
+        if backed.sum() / max(1, win.size) > 1.0 - UNBACKED_DROP:
+            depth = float(np.min(body_rel[backed])) - PROUD
+            sec_idx = Counter(dm.sec[backed].ravel().tolist()).most_common(1)[0][0]
+            surface = dm.names[sec_idx] if sec_idx >= 0 else _bone_section(bone)
+            return depth, surface, True
+        if backed.any():
+            return min(d_back, float(np.min(body_rel[backed]))) - PROUD, _bone_section(bone), False
+    return d_back - PROUD, _bone_section(bone), False
+
+
+def _plan_scene_locator(tris, end: str, host: HostPlate, scene_locator) -> Plate:
+    """Place a DSF plate from an FH4 stock Plate base slab (US or EU aspect fitted)."""
+    dsf_pts, dsf_nrm, bone = scene_locator
+    v = np.empty_like(dsf_pts, dtype=np.float64)
+    if end == "rear":
+        v[:, 0], v[:, 1], v[:, 2] = -dsf_pts[:, 0], dsf_pts[:, 1], dsf_pts[:, 2]
+        nd = dsf_nrm[:, 2]
+    else:
+        v[:, 0], v[:, 1], v[:, 2] = dsf_pts[:, 0], dsf_pts[:, 1], -dsf_pts[:, 2]
+        nd = -dsf_nrm[:, 2]
+    if not v.size or not np.isfinite(v).all():
+        raise ValueError(f"{end} plate: non-finite scene plate locator")
+    fv = v[nd < -0.5]
+    if len(fv) < 4:
+        fv = v
+    bv = v[nd > 0.5]
+    if not len(bv):
+        bv = v
+    s0, s1 = float(fv[:, 0].min()), float(fv[:, 0].max())
+    y0, y1 = float(fv[:, 1].min()), float(fv[:, 1].max())
+    cs, cy = 0.5 * (s0 + s1), 0.5 * (y0 + y1)
+    w, hy = s1 - s0, y1 - y0
+    if not (w > 0 and hy > 0):
+        raise ValueError(f"{end} plate: degenerate scene plate locator ({w:.4f} x {hy:.4f})")
+    a_full = np.c_[fv[:, 1] - cy, np.abs(fv[:, 0] - cs), np.ones(len(fv))]
+    (tilt_raw, _, _), *_ = np.linalg.lstsq(a_full, fv[:, 2], rcond=None)
+    tilt = float(np.clip(tilt_raw, -MAX_TILT, MAX_TILT))
+    slant = math.hypot(1.0, tilt)
+    h_slant = hy * slant
+    aspect = w / h_slant
+    is_eu = aspect > EU_PLATE_ASPECT
+    if is_eu:
+        base_w, base_h = host.size
+        k = min(1.0, w / base_w, h_slant / base_h)
+        size = (base_w * k, (base_h * k) / slant)
+    else:
+        size = (w, hy)
+    in_w = np.abs(fv[:, 0] - cs) <= size[0] / 2 + PX / 2
+    fvw = fv[in_w] if in_w.sum() >= 6 else fv
+    a_bend = np.c_[np.abs(fvw[:, 0] - cs), np.ones(len(fvw))]
+    (bend_raw, _), *_ = np.linalg.lstsq(a_bend, fvw[:, 2] - tilt * (fvw[:, 1] - cy), rcond=None)
+    bend = float(np.clip(bend_raw, 0.0, BEND_MAX))
+    if bend * (size[0] / 2) < LOCATOR_FLAT_DEFLECTION:
+        bend = 0.0
+    d_back = float(np.median(bv[:, 2] - tilt * (bv[:, 1] - cy) - bend * np.abs(bv[:, 0] - cs)))
+    depth, surface, snapped = _locator_depth_and_surface(tris, end, (cs, cy), size, tilt, bend, d_back, bone)
+    kind = "eu" if is_eu else "us"
+    note = f"fh4 locator ({kind} {w:.2f} x {h_slant:.2f} m, {'body snap' if snapped else 'unbacked'})"
+    return Plate(end, (cs, cy), size, tilt, depth, "forza-locator", surface, note=note, bend=bend)
+
+
 def plan_end(
-    tris, end: str, host: HostPlate, prior_y: float, ground: float, half_width: float, forza_mesh=None, lamps=()
+    tris,
+    end: str,
+    host: HostPlate,
+    prior_y: float,
+    ground: float,
+    half_width: float,
+    forza_mesh=None,
+    lamps=(),
+    *,
+    scene_locator=None,
 ) -> Plate:
     base = host.size
     if not (math.isfinite(base[0]) and math.isfinite(base[1]) and base[0] > 0 and base[1] > 0):
@@ -1495,6 +1649,8 @@ def plan_end(
         cs, cy = float(lo[0] + hi[0]) / 2, float(lo[1] + hi[1]) / 2
         depth = float(min(v[:, 2] - b * (v[:, 1] - cy))) - 0.002
         return Plate(end, (cs, cy), size, b, depth, "forza-mesh", name)
+    if scene_locator is not None:
+        return _plan_scene_locator(tris, end, host, scene_locator)
 
     dm = depth_map(tris, end, (-half_width, half_width), (ground + 0.05, ground + 1.6))
     height, width = dm.depth.shape
@@ -1600,7 +1756,9 @@ class PlatePlan:
         return [plate_section(p, template_version, lods) for p in self.plates]
 
 
-def plan(car_body, place, ground: float, host: HostPlates | None, lods, log=print) -> PlatePlan:
+def plan(
+    car_body, place, ground: float, host: HostPlates | None, lods, log=print, *, plate_locators=()
+) -> PlatePlan:
     """Plates for the converted car: one per end in `host` (or standard DSF front+rear
     plates from `standard_plates()` when `host` is None — zero donor MODL reads)."""
     host_is_standard = host is None
@@ -1635,12 +1793,13 @@ def plan(car_body, place, ground: float, host: HostPlates | None, lods, log=prin
         t = (hp.centre[1] - hy0) / max(1e-6, hy1 - hy0)
         prior_y = y_min + t * (y_max - y_min)
         mesh = _forza_mesh(car_body, end, place, z_mid)
+        locator = _scene_locator(plate_locators, end, place, z_mid) if plate_locators and mesh is None else None
         lamps = plate_lamps(car_body, end, place, z_mid, first)
         host_y = prior_y
         if lamps and end in POCKET_ENDS:
             prior_y = lamp_height(lamps, hp.size[1], lamp_aim(car_body, end, place, z_mid, first))
         try:
-            p = plan_end(by_end[end], end, hp, prior_y, ground, half_width, mesh, lamps)
+            p = plan_end(by_end[end], end, hp, prior_y, ground, half_width, mesh, lamps, scene_locator=locator)
         except ValueError as error:
             report[end] = {"source": "none", "note": str(error)}
             log(f"plates: {error}")
@@ -1836,7 +1995,16 @@ def apply(car, place, ground: float, host: HostPlates | None = None, log=print, 
     """(new body section list, PlatePlan): Forza plate quads replaced by DSF plates.
     When `host` is None, uses `standard_plates()` with zero donor MODL reads."""
     lods = sorted({sub.lod for s in car.body for sub in s.subsections if sub.lod > 0})
-    pp = plan(car.body if planning_body is None else planning_body, place, ground, host, lods, log=log)
+    locators = getattr(getattr(car, "scene", None), "plate_locators", ())
+    pp = plan(
+        car.body if planning_body is None else planning_body,
+        place,
+        ground,
+        host,
+        lods,
+        log=log,
+        plate_locators=locators,
+    )
     version = car.body[0].version if car.body else 3
     new = [to_forza(s, place) for s in pp.sections(version, lods)]
     body = (without_forza_plates(car.body) if pp.plates else list(car.body)) + new

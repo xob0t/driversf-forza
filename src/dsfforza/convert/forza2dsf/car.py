@@ -7,10 +7,14 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dsfforza.convert.forza2dsf.materials import vanilla_sections
 from dsfforza.convert.forza2dsf.wheels import ROTOR_CARBINS
 from dsfforza.formats import carbin
+
+if TYPE_CHECKING:
+    import numpy as np
 
 # --- the Forza car --------------------------------------------------------------
 
@@ -27,6 +31,19 @@ def find_file(folder: Path, relative: str) -> Path | None:
         if here is None:
             return None
     return here
+
+
+@dataclass(frozen=True)
+class PlateLocator:
+    """Forza-space exterior plate base slab extracted from a stock scene attachment.
+
+    Stored on SceneInputs (never on car.body) so --no-plates and plateless hosts
+    never emit source plate geometry.
+    """
+
+    positions: np.ndarray  # (N, 3) float64 unique vertices in Forza model space
+    normals: np.ndarray  # (N, 3) float64 vertex normals in Forza model space
+    bone: str = ""  # skeleton bone name (e.g. "boneTrunk", "boneBumperF_license")
 
 
 @dataclass
@@ -47,6 +64,7 @@ class SceneInputs:
     door_hinges: dict = field(default_factory=dict)  # UPVH role (31/32) -> fh4_doors.DoorHinge (Forza space)
     right_spinners: dict[str, carbin.Section] = field(default_factory=dict)  # RF/RR, only the handed CH2 draws
     rake_pose: tuple[float, float, float] | None = None  # (y_pivot, mid_z, theta) applied by fh4._apply_rake_pitch
+    plate_locators: tuple[PlateLocator, ...] = ()  # FH4 stock Plate base slabs (never in car.body)
 
 
 @dataclass
