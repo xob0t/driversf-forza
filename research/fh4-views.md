@@ -800,6 +800,106 @@ See `out/front966` for `scope.log`, `census.log`, `eligible*.jsonl`,
 The paired rebuilds against `4f39d7e0` are in
 `bound/{latest-base,latest-new}` and `rebased-*.log`.
 
+### Unified front and rear bumper returns with opaque bumper trim (confirmed static + runtime, #966)
+
+Two asymmetries remained in `_closed_returns` and `_return_source` after
+#1000 and #1003:
+
+- Rear bumper returns (`BumperR`) still required every split component
+  individually to touch both `paint` and `frame` (`both_per_piece=True`),
+  while front bumpers (`BumperF`) and front-structure fenders already
+  required direct anchor contacts on every piece's edge-connected islands
+  and both anchors (`paint` + `frame`) on every island of the joined
+  closed group.
+- Non-anchor bumper trim contacts were special-cased to
+  `part == "bumperf"` and `name == "rubbertrim"`. In stock FH4 bumper
+  meshes, closed `paint + frame` returns also close against other opaque
+  (`render_pass == 0x11`) same-attachment `dsf_trim_art` draws on both
+  front and rear bumpers — notably `undercarriage` / `undercarriage_001`
+  (e.g. `AST_Vanquish_13`, `FER_LaFerrari_13`, `BUG_EB110SS_92`),
+  `metalPainted_001` (`FER_F142_10` clean front wheel arches),
+  `blkplastic_*` and `carbonfiber_*`.
+
+Unifying `_closed_returns` so `BumperR` uses the same group-level
+closure as `BumperF`, and generalizing `_return_source` on
+`BUMPER_ROLES` so any opaque (`render_pass == 0x11`) same-attachment
+(`part == attachment`) bumper draw with `role == "dsf_trim_art"` closes
+a boundary edge and votes on the unique independent role-35/36 bumper
+owner (anchor `None`, never substituting for `paint` or `frame`), keeps
+alpha-cutout `0x38` badges/screws, other parts (`trunkBay`, etc.) and
+`chrome` excluded.
+
+Across all 759 stock FH4 player scenes at standard output levels
+(LOD1/3/4/5 -> masks 2/4/8/16):
+
+- Source-level census: **76 newly affected cars**, **+249 closed
+  groups**, **+11,223 triangles** (`BumperF`: +45 cars, +132 groups,
+  +5,249 triangles; `BumperR`: +44 cars, +117 groups, +5,974 triangles,
+  of which +20 cars / +2,482 triangles come from `BumperR` split-group
+  parity alone).
+- Host `bumper_panel` filter: **74 host-eligible cars** (+244 groups,
+  +11,031 triangles: 44 `BumperF` cars / +5,207 triangles and 43
+  `BumperR` cars / +5,824 triangles, including 19 `BumperR` split-only
+  cars / +2,332 triangles). Two cars are properly rejected because their
+  selected hosts lack an independent role-35/36 bumper panel
+  (`MER_190E_90` host 205 `BumperF`; `REN_ClioWilliams_93` host 126
+  `BumperR`).
+- Safety audit across all 74 host-eligible cars: **0** non-opaque
+  (`render_pass != 0x11`) `dsf_trim_art` contacts and **0** exact
+  cross-attachment edge incidences against other stock exterior
+  attachments.
+
+Matched paired builds against `6a38a133` in
+`out/verify966-rebased/{before,after}` (4 affected cars + 3 unchanged
+controls):
+
+| FH4 car | Host | Clean 2 | Full 4 | Full 8 | Full 16 | Detached part | Owner / internal edges | Chunk delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FER_F142_10 | 176 | +72 | 0 | 0 | 0 | 0 | 76 / 70 | +0 B |
+| NIS_FairladyZ_03 | 227 | +382 | +202 | +38 | 0 | +114 (p10), +126 (p2) | 422 / 722 | +24,576 B |
+| AST_Vanquish_13 | 134 | +276 | +88 | +72 | +52 | +212 (p2) | 358 / 553 | +16,384 B |
+| TOY_GT86_13 | 179 | +182 | +36 | +36 | 0 | +72 (p2) | 256 / 253 | +12,288 B |
+
+- All three controls (`CHE_BelAir_57`, `MER_AMGGTR_17`, `ACU_IntegraR_01`)
+  are **byte-identical** (`render_compare diff`: 4 changed, 3 unchanged).
+- All four affected cars preserve byte-identical UPVH (including PDL,
+  hinges, bodies and light tables), byte-identical interior entries,
+  all original packed triangle vertex bytes, and exact part-0 /
+  detached-bumper triangle parity. All 1,112 owner edges and 1,598
+  internal joins share identical packed `s9` pairs with **0.0000 mm**
+  maximum `s12` crush error.
+- Offline 800 × 450 physical renders across 11 views (`front3q`,
+  `rear3q`, `left`, `right`, `left_low`, `right_low`, `front_obL/R`,
+  `rear_obL/R`, `rear_low`) at clean mask 2 and full masks 4/8:
+  - `FER_F142_10` clean mask 2 fills **+326 / +328** transparent
+    background pixels and **+779 / +784** nearer pixels on left / right
+    front wheel openings (0 lit lamp diffs in side views; 2 pixels on
+    each rear oblique where added lining blocks rear-shining front lamp
+    backs through the open arch).
+  - `AST_Vanquish_13` fills **+343** (clean 2), **+360** (full 4) and
+    **+366** (full 8) transparent background pixels beneath the rear
+    taillights and boot shut line in `rear3q` (0 lamp ID diffs).
+  - `TOY_GT86_13` fills **+106 / +105** (full 4) and **+123 / +123**
+    (full 8) transparent background pixels and **+783 / +799** nearer
+    pixels in the rear wheel openings (0 lamp ID diffs across all views).
+  - `NIS_FairladyZ_03` adds **+522** nearer clean rear lower bumper
+    pixels and fills **+25** (`full4:rear3q`) and **+62 / +63**
+    (`full8:left_low/right_low`) transparent pixels (0 lit lamp diffs).
+- Paired headless VM verification (`vm2-20261225-161821` before vs
+  `vm2-20261225-162058` after, `ProbeIds 304,306,305`, `Views left,right`):
+  both runs finished with `crashed=False`, and `AST_Vanquish_13`
+  `observe-08.png` confirms the lower taillight-housing road see-through
+  and boot shut-line gap are closed in game.
+
+Remaining open cases under #966: `ACU_IntegraR_01` clean `-X` rear
+bumper return (one open boundary edge spanning a two-edge `carpaint`
+path with 1.63 mm deviation) and open mask-16 front bumper returns (no
+`frame` contacts at LOD5, eight open inner edges); `CHE_BelAir_57`
+chrome-only front and `metalPainted_001` rear bumper returns (no
+`carpaint` + `frame`); `MAZ_RX7_85` mixed wing/chassis fender arch
+components; `FER_F142_10` open/mixed mask-8 fender returns; and
+closed paint-only, chrome-only or trim-only bumper returns.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
