@@ -1353,22 +1353,39 @@ and `handling_dsf.py` strip them from emitted VO3Ds (`671` `p410`, `663` `p313`,
 | ID | Name | Offset (`Driver.exe`) | Default (vanilla n) | Engine maths & source |
 | ---: | --- | --- | --- | --- |
 | 512 | `engine_torque_rock_angle` | `block+0x3160` (`spec+0x3470`) | `0` (`23/150`) | `FUN_008BEE70`: whenever grounded wheel count `*(vehicle+0xDB0) != 0` (`0x008BC2BF`), applies engine-torque reaction along `(sin p512, 0, -cos p512)`: `0` = longitudinal engine roll about Z, `-pi/2` = transverse engine pitch about X. Derived from Forza `Data_Drivetrain.EngineMountingDirection` (`1 -> 0.0`, `2 -> -pi/2`; `0` is an unpopulated default in Forza DB so keeps host). Matches **48/48 (100%)** vanilla/Forza pairs (`26` emd=1 -> `0`, `7` emd=2 -> `-pi/2`, `15` emd=0). Flips mismatched orientation on **51/723** ports. |
-| 591, 592, 593 | `susp_rear_arm_length`, `susp_rear_camber_gain`, `susp_rear_camber_rest_y` | `spec+0x35AC..35B4` -> `FUN_0088F630` -> `spec+0x491C/4924/492C` | `0, 0, 0` (`83, 141, 63 / 150`) | `FUN_00873B00`: visual rear wheel camber. When `p592 < 0`, **solid/live rear axle** (`atan2((y_this - y_opp - p593) * side, 2 * |hub_x|)`); when `p592 >= 0`, **IRS** (`(y_this - p593) * p592 * side`), rotated about arm `p591 * side` (`((cos c - 1) * arm * side, sin c * arm * side, 0)`). On `74/74` vanilla solid-axle vehicles, `p592 = -1.0` and `p593 = 0.0` (`58` also have `p591 = 0.0`; `16` muscle cars/vans have `p591 = 1.0` or `2.0`). Forza `List_SpringDamperPhysics.SuspensionPhysicsTypeID == 1` (`SOLID`) matches **7/7** solid-axle pairs (Forza leaves `0` on some real solid-axle cars, so only overrides IRS hosts `p592 >= 0` when explicitly `1` -> `(0.0, -1.0, 0.0)`). Fixes **41/723** ports. |
+| 591, 592, 593 | `susp_rear_arm_length`, `susp_rear_camber_gain`, `susp_rear_camber_rest_y` | `spec+0x35AC..35B4` -> `FUN_0088F630` -> `spec+0x491C/4924/492C` | `0, 0, 0` (`83, 141, 63 / 150`) | `FUN_00873B00`: visual rear wheel camber. When `p592 < 0`, **solid/live rear axle** (`atan2((y_this - y_opp - p593) * side, 2 * |hub_x|)`); when `p592 >= 0`, **IRS** (`(y_this - p593) * p592 * side`), rotated about arm `p591 * side` (`((cos c - 1) * arm * side, sin c * arm * side, 0)`). On `74/74` vanilla solid-axle vehicles, `p592 = -1.0` and `p593 = 0.0` (`58` also have `p591 = 0.0`; `16` muscle cars/vans have `p591 = 1.0` or `2.0`). Forza `List_SpringDamperPhysics.SuspensionPhysicsTypeID == 1` (`SOLID`) or `CamberChangeRatioCompression == 0.0` matches **7/7** solid-axle pairs (0 false positives across all `855` FH1+FM4 rows; catches 5 extra live-axle cars where Turn 10 left `TypeID = 0` with zero bump camber: `PON_FirebirdTransAm_77`, `CHR_Cuda426_71`, `DOD_Durango_99`, `KEN_T440_12`, `GMC_Syclone_92`). Overrides IRS hosts (`p592 >= 0`) -> `(0.0, -1.0, 0.0)`. |
 | 595 | `wheel_lateral_flex_scale` | `spec+0x35BC` | `0` (**`150/150` = `0.5`**) | `FUN_00873B00` (`0x00874160`): shifts rendered wheel X by `*(param_3 + 0xA0 + wheel*4) * p595`. Every vanilla vehicle sets `0.5`; `vo3d.WHEEL_LATERAL_FLEX_SCALE = 0.5` writes it explicitly. |
+| 503 | `engine_fire_damage_threshold` | `spec+0x344C` | `0.75` (**`145/147` powered = `0.9`**) | `FUN_00885E80`: vehicle damage threshold for engine critical/fire ramp (`135/137` four-wheel cars, `48/48` pairs = `0.9`; `1.0` only on unpowered trailers; `183 Fiat 500` omits -> `0.75`). `vo3d.ENGINE_FIRE_DAMAGE_THRESHOLD = 0.9` writes it on unrelated hosts and host-free synthesis. |
+| 561 | `camera_head_speed_curve` | `spec+0x3534` | `-1` (**`141/150` = `0.0`**) | `FUN_005B6660`: cockpit speed-effect curve blend (`-1` ease-out, `0` linear, `+1` ease-in; `132/137` four-wheel cars, `47/48` pairs = `0.0`; `-1.0` default remains only on Desanne `266..268`). `vo3d.CAMERA_HEAD_SPEED_CURVE = 0.0` writes it on unrelated hosts and host-free synthesis. |
+| 599 | `camera_chase_pivot_y` | `spec+0x35CC` | `0` (`131/150` exact `= p30`) | `FUN_005B0400` (`0x005B04B3..0x005B0552`) transforms `(0, p599, p598)` by the vehicle matrix and adds it to the vehicle position, cancelling `FUN_008902C0`'s `(0, -p30, -p32)` hierarchy CoG shift (`141/150` within `0.05 m`, 48-pair MAE `0.011 m` vs `0.168 m` host). Now written unconditionally (`p599 = p30`) whenever `p30` is set (fixing hosts omitting `p599` such as `211` Diablo and `266` Desanne). |
+| 452, 455 | `camera_head_rear_y`, `camera_head_rear_look_y` | `spec+0x3380`, `spec+0x338C` | `0.8`, `0` (`r = 0.984 / 0.886` with `p431 / p434`) | `FUN_005B6420` (`0x005B6420..0x005B6659`) shifts the vehicle matrix by `spec+0x35F0` into model space and passes eye `(p451, p452, p453)` and target `(p454, p455, p456)` to `FUN_005B5F80` in the exact same coordinate frame and negated-Z sign as `p430..p435`. Aligning `p452 = p431` and `p455 = p434` (zero fitted constants; `vehicle_cameras.cockpit_rear_vertical_from_head`) cuts 48-pair MAE from `0.173 / 0.193 m` (LOO host) and `0.153 / 0.204 m` (template `266`) to **`0.044 / 0.072 m`**. |
 
-### 3. Single-host / non-car donor quirks (5 IDs — reset to `FUN_0088AC20` defaults on unrelated hosts)
+### 3. Single-host / non-car donor quirks (21 IDs — reset to `FUN_0088AC20` defaults on unrelated hosts)
 
-`vo3d.DONOR_QUIRK_PIDS = {438, 443, 540, 594, 600}`. On unrelated hosts (`not (same_model or
-family)`), `handling_dsf.py` restores `FUN_0088AC20`'s default and omits the entry from the
-VO3D so donor-specific quirks never leak onto other cars:
+`vo3d.DONOR_QUIRK_PIDS = {187, 305, 438, 443, 451, 454, 456, 469, 540, 544, 550..554, 568,
+594, 597, 600, 601, 606}`. Every one sits at `FUN_0088AC20`'s default on `>= 134/137`
+four-wheel vanilla cars (`>= 142/150` total; except `p594` on 11 non-cars/vintage). On
+unrelated hosts (`not (same_model or family)`), `handling_dsf.py` restores `FUN_0088AC20`'s
+default and omits the entry from the VO3D so donor-specific quirks never leak onto other cars:
 
-| ID | Name | Offset | Default | Vanilla override(s) | Reader(s) & roster impact |
+| ID | Name | Offset | Default | Vanilla override(s) | Reader(s) & 720-car roster impact |
 | ---: | --- | --- | ---: | --- | --- |
+| 187 | `reverse_speed_limit` | `block+0x2C4C` | `50` | `1/150` (`160 Chevelle = 30`) | `FUN_008B2DF0` (`p187 * 0.6705 m/s`). Fixed on **3/720** ports. |
+| 305 | `camera1_z` | `spec+0x3134` | `-2.0` m | `4/150` (`217 Stratos = -1` + 3 non-cars) | `FUN_0088E230` chase target Z. Fixed on **2/720** ports. |
 | 438 | `camera_head_roll_smooth` | `spec+0x3348` | `0.05` | `1/150` (`226 SLR = 1`) | `FUN_005B62E0`, `FUN_005B77E0`, `FUN_005B8350` cockpit horizon-roll smoothing. Fixed on **8/723** ports. |
 | 443 | `camera_head_roll_track` | `spec+0x335C` | `0.8` | `1/150` (`226 SLR = 1`) | `FUN_005B67A0` cockpit body-roll tracking multiplier. Fixed on **8/723** ports. |
+| 451, 454 | `camera_head_rear_x`, `_look_x` | `spec+0x337C`, `3388` | `0.0` m | `4/150` (`224 McLaren F1 = -0.32/-0.2` + 3 vans) | `FUN_005B6420` cockpit look-back X. Fixed on **5/720** ports. |
+| 456 | `camera_head_rear_look_z` | `spec+0x3390` | `10.0` m | `8/150` (`167 Bus = 20`, `257 Beetle = 7` + 6 non-cars) | `FUN_005B6420` cockpit look-back target -Z. Fixed on **1/720** ports. |
+| 469 | `p469` | `spec+0x33C4` | `100000` | `1/150` (`240 CTR3 = 56000`) | `FUN_0088D620` suspension clamp. Fixed on **13/720** ports. |
 | 540 | `camera_head_max_fov` | `spec+0x34E0` | `100` deg | `1/150` (`189 Ford GT = 90`) | `FUN_005B77E0`, `FUN_005B8350` cockpit FOV at top speed (lerped from `p436`). Fixed on **8/723** ports. |
-| 594 | `enable_tyre_smoke` | `spec+0x35B8` -> `spec+0x4930` | `1` (bool) | `11/150` (`0` on trailers, rigs, buggies, `154 Blazer`, `183 Abarth`, `257 Beetle`) | `FUN_0088F630` -> `FUN_00877720` (`0x00877790`): gates tyre smoke/skid emitters `0xb`/`0xc`. Restored on **3/723** ports (`FIA_595_68`, `GMC_Typhoon_93`, `VW_KarmannGhia_67`). |
-| 600 | `camera_chase_speed_pullback_z` | `spec+0x35D0` | `1.0` m | `1/150` (`194 GT500 = 0.5`) | `FUN_005B0A90` (`0x005B2C7D`): chase camera Z pullback at speed. `0` unrelated ports currently on `194`. |
+| 544 | `p544` | `spec+0x34F0` | `85` | `2/150` (`167 Bus = 60` + 1 non-car) | Rare bus override. `0/720` unrelated ports. |
+| 550..554 | `camera7/8` | `spec+0x3508..3518` | `4.5, 14, 0, 1, -5` | `1..4/150` (`156 C10`, `287 TowTruck` + trailers/rigs) | `FUN_0088DF80`/`88E230`. `0/720` unrelated ports. |
+| 568 | `p568` | `spec+0x3550` | `1.0` | `1/150` (`287 TowTruck = 0.75`) | `FUN_008AF6A0`. `0/720` unrelated ports. |
+| 594 | `enable_tyre_smoke` | `spec+0x35B8` -> `spec+0x4930` | `1` (bool) | `11/150` (`0` on trailers, rigs, buggies, `154 Blazer`, `183 Abarth`, `257 Beetle`) | `FUN_0088F630` -> `FUN_00877720` (`0x00877790`): gates tyre smoke/skid emitters `0xb`/`0xc`. Restored on **3/723** ports. |
+| 597 | `p597` | `spec+0x35C4` | `1.0` | `2/150` (`129 Spider = -1`, `217 Stratos = -1`) | `FUN_008B2370` engine audio wheel-slip throttle scale (inverted `-1`). Fixed on **17/720** ports. |
+| 600 | `camera_chase_speed_pullback_z` | `spec+0x35D0` | `1.0` m | `1/150` (`194 GT500 = 0.5`) | `FUN_005B0A90` (`0x005B2C7D`): chase camera Z pullback at speed. `0/720` unrelated ports. |
+| 601 | `camera_chase_speed_pivot_z` | `spec+0x35D4` | `1.5` m | `5/150` (`212 Gallardo = 0`, `217 Stratos = 0` + 3 trailers) | `FUN_005B0A90` chase speed-sensitive pivot Z. Fixed on **5/720** ports. |
+| 606 | `p606` | `spec+0x35E8` | `0.0` mph | `1/150` (`215 Miura = 15`) | `FUN_00891670` speedometer minimum mph. Fixed on **2/720** ports. |
 
 ### 4. Dangling wing-mirror pendulums (12 IDs — host-kept, no Forza source)
 
@@ -1437,10 +1454,90 @@ all four in `FUN_008BD9B0`), `p527, p528` (`roll_center_front_y`, `roll_center_r
 and `p532` (`air_stabilize_gain`, `block+0x31B0`, `FUN_008BE410`: airborne pitch/roll
 attitude stabilization).
 
-**Roster impact (`723` convertible FH1/FM4 cars):** `720/723` VO3Ds shrink by removing
-dead IDs (`p410`: 671, `p313`: 663, `p513`: 45, `p310`: 13); `103/723` cars receive
-meaningful runtime fixes (`p512`: 51 engine-mount orientation flips, `p591..p593`: 41 solid
-rear axles on IRS hosts, `p438/p443`: 8, `p540`: 8, `p594`: 3).
+**Roster impact (`720` convertible FH1/FM4 + 16 DLC cars):** `p452/p455` cockpit look-back
+vertical alignment updates `605/643` cars; stale upper gear slots above `p282` stripped on
+`231` cars; `p597`: 17, `p469`: 13, `p561`: 5, `p451/p454`: 5, `p601`: 5, `p599` on hosts
+omitting it: 3, `p187`: 3, `p305`: 2, `p606`: 2, `p456`: 1, `p503`: 1 (on top of PR #1098's
+dead-ID stripping and `p512`/`p591..593`/`p438`/`p443`/`p540`/`p594` fixes).
+
+## Host-free VO3D synthesis (`handling_dsf.synthesize_vo3d`, #903)
+
+Full audit of all **192 distinct VO3D parameter IDs** across the 150 vanilla vehicles in
+`dngvehicles.sp` (137 four-wheel cars with `vehicleStats`) and exact disassembly of
+`FUN_005B6420`, `FUN_005CCEA0`, `FUN_005B0400`, `FUN_00874B00`/`0086DF80`, and `FUN_0087F730`
+(confirmed-static, 2026-12-25):
+
+### Decodable vs authored classification of remaining host-copied parameters
+
+- **Wing-mirror pendulums (`p571..p582`, `FUN_00874B00` -> `FUN_0086DF80`):** `FUN_00874B00`
+  sets `mat.pos = M_pos` (the UPVH mirror position at `spec+0x4880 + idx*0x10`) and
+  `target = M_pos + arm_vec`, and `FUN_0086DF80` normalizes `target - mat.pos = arm_vec` into
+  unit direction (`+0xD0..+0xD8`) and pendulum length `|arm_vec|` (`+0xDC`). Across 142
+  vanilla vehicles with role-40 mirrors, `p574/p580` (`arm_x` = `±0.25` on 73/69 cars,
+  `±0.15` default on 44/48) does not correlate with mirror mesh width (`r = +0.023`) or
+  centroid offset (`r = +0.088`); `p575/p581` = `+0.05` default on 126/125 of 137 cars
+  (negative only on top-bracket bus/truck mirrors, `r = +0.785` with `cy - pivot_y`). No
+  Forza database field describes dangling wire limits (`p571..573`, `p577..579`). Kept as a
+  coherent 12-parameter medoid tuple in `synthesize_vo3d` (48-pair MAE `0.036 m` vs `0.046 m`
+  single host and `0.045 m` template `266`).
+- **Visual wheel kinematics (`p585..p593`, `p604`):** Forza `List_SpringDamperPhysics` sets
+  `SteerRotAxisTireOffsetX = 0.1` and `Caster = 5.0` on **100%** of FH1 (`176/176`) and FM4
+  (`679/679`) stock cars, and `FrontSpringDamperPhysicsID.SuspensionPhysicsTypeID = 0` on
+  100% (`CamberChangeRatioCompression = 0.0` on only 2 front axles: `JEE_Wrangler_12` and
+  `POR_550ASpyder_56`); `TirePivotX` has `r = +0.047` vs `p588` on the 48 pairs. Rear
+  `SuspensionPhysicsTypeID == 1` or `CamberChangeRatioCompression == 0.0` matches **47/48**
+  pairs (48/48 physically: sole mismatch `SHE_COBRA427_65` has real-life IRS) and sets
+  `(0, -1, 0)`. Front (`p585..590`) and non-solid rear (`p591..593`) stay coherent catalog
+  medoid tuples in `synthesize_vo3d` (48-pair MAE `0.070 / 0.150` vs `0.088 / 0.207` single
+  host and `0.090 / 0.707` template `266`, where `266` is solid-axle `p592 = -1`). `p604`
+  (`dual_rear_tyres`) has no Forza DB flag and is copied only when the catalog reference is a
+  dually (`BUS_TOUR_12`, `KEN_T440_12`).
+- **Cameras (`p301..p601`):**
+  - `FUN_005CCEA0` (`0x005CCEA0..0x005CD051`) adds `BONNET_LIFT = 0.30 m` (`0x00DD6868`) to
+    both `p536` and `p546`, proving `p545..p547` share the exact ground-relative coordinate
+    frame of `p535..p537` (`vehicle_cameras.bonnet_rear_camera` / `bonnet_rear_params`).
+  - `FUN_005B6420` (`0x005B6420..0x005B6659`) shares the model-space coordinate frame and
+    negated-Z convention of `p430..p435` (`vehicle_cameras.cockpit_rear_camera` /
+    `cockpit_rear_params`), giving zero-fit vertical alignment `p452 = p431, p455 = p434`
+    (48-pair MAE `0.044 / 0.072 m` vs `0.173 / 0.193 m` LOO host).
+  - `FUN_005B0400` (`0x005B04B3..0x005B0552`) adds `(0, p599, p598)` in vehicle space, giving
+    exact `p599 = p30` (48-pair MAE `0.011 m` vs `0.168 m` LOO host).
+  - Chase framing (`p301, p302, p304`), `p598`, `p453`, `p542/583/584`, and `p546/547` have
+    no `Driver.exe` formula; in `synthesize_vo3d` they come from 5-neighbor catalog medoids
+    (zero fitted constants; beats template `266` by 2–3x and beats single donor `order[0]` on
+    chase pos `0.132 vs 0.141`, `p598 0.066 vs 0.072`, `p453 0.239 vs 0.268`, bonnet rear
+    `0.148 vs 0.173`).
+- **Damage / crush (`p38..p39`, `p138`, `p492..p493`, `p502..p504`):** `FUN_0087F730`
+  (`0x0087F77C..0x0087F9B5`) applies linear front crush `u = 1 - (0.5*L - z) / p38` (up to
+  `-p492` m along Z, where `L = *(spec + 0x48E4)`) and linear rear crush
+  `u = 1 - (z + 0.5*L) / p39` (up to `+p493` m). Across 137 cars, `p38` correlates only
+  moderately with length (`r = +0.532`) and `p492` not at all (`r = -0.075`). `p503 = 0.9`
+  is universal on powered cars (`145/147`); `p38/39/492/493` and `p138/502/504` stay coherent
+  5-neighbor catalog medoids in `synthesize_vo3d` (`0.215 / 0.251` MAE vs `0.253 / 0.304`
+  single donor and `0.243 / 0.552` template `266`).
+
+### Held-out 48-pair LOO validation of decoupling VO3D handling from the UPVH host
+
+`handling_dsf.synthesize_vo3d()` builds a complete VO3D starting from `FUN_0088AC20` defaults
+(`{}`) with **zero bytes copied from any UPVH template VO3D** (taking the car's own `hub_y`
+and `axle_mid` and using the offline vanilla fleet catalog solely as a handling/visual
+reference database). Tested leave-one-model-out across all 48 vanilla/Forza pairs over the
+106 pure handling parameters (`NOT_HANDLING` excluding cameras, cockpit, dead IDs, mirrors,
+visual wheel kinematics, and damage/crush):
+
+| Variant | Handling W-MAD mean / med | `handling_sim` `60-100` med / mean [n] | `v20` mph | `v60` mph | Notes |
+| --- | ---: | --- | ---: | ---: | --- |
+| `current_host` (`apply()` on LOO host `order[0]`) | 0.5938 / 0.5371 | 0.1061 / 0.1386 [46/47] | 4.79 | 4.78 | Reads per-car host VO3D |
+| `naive_266` (`apply()` on template `266` Desanne) | 0.5951* / 0.5296* | 0.114 / 0.173 [47/47] | 5.57 | 5.72 | Fails `60-100` (+25%) & cameras (`p302` 0.89 m MAE) |
+| `pure_spec_dims` (no `host_select`, `Specs+dims` kNN) | 0.6253 / 0.5867 | 0.121 / 0.190 [47/47] | 5.64 | 5.87 | Loses body/aero class matching |
+| `synth_host_misc` (from `{}`, catalog anchor misc) | 0.5741 / 0.5303 | 0.1061 / 0.1387 [46/47] | 4.78 | 4.79 | Drops stale `p281` + quirks; 46/48 sim identical |
+| **`synthesize_vo3d` (from `{}`, 5-nb median misc)** | **0.5681 / 0.5203** | **0.1061 / 0.1375** [46/47] | **4.79** | **4.79** | **Zero UPVH template dependency; beats host** |
+
+(*`naive_266` W-MAD scored on 138 pids before visual/damage separation; non-handling MAE on
+`266` degrades severely: `p302` `0.891 m`, `p547` `0.705 m`, `p591..593` `0.707`, `p502..504`
+`0.552`.) Across all **720 convertible FH1 + FM4 + 16 DLC** cars, `synthesize_vo3d()` builds
+`720/720` valid VO3Ds (`0` NaN/non-positive/mismatch anomalies, `99..124` median `112`
+overrides per car).
 
 ## Confidence and open items
 

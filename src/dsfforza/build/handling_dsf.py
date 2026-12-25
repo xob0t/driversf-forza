@@ -42,6 +42,7 @@ from pathlib import Path
 from dsfforza import REPO
 from dsfforza.build import handling as H
 from dsfforza.build import host_select as HS
+from dsfforza.convert import vehicle_cameras
 from dsfforza.formats.chnk import read_root
 from dsfforza.formats.vehicle_mesh import payload
 
@@ -107,15 +108,21 @@ def default_dbs() -> list[Path]:
     return [fm4_dlc.gamedb_path(game) for game in ("FH1", "FM4")]
 
 
-# Parameters set by other steps, tied to cameras/cockpit geometry, or statically unread in
-# Driver.exe 1.04 (538/559 are the cockpit driver hand-anchor offsets, steering_axle.py;
-# 310/313/410/513 are dead; 433..435/438/443/451..456/458/540/542/546/547/561/583/584/598/
-# 600/601 are camera parameters decoded in research/handling.md).
+# Parameters set by other steps, tied to cameras/cockpit/damage/mirror/wheel visuals, or
+# statically unread in Driver.exe 1.04 (538/559 are the cockpit driver hand-anchor offsets,
+# steering_axle.py; 310/313/410/513 are dead; 433..435/438/443/451..456/458/540/542/546/547/
+# 561/583/584/598/599/600/601 are cameras; 38/39/138/492/493/502..504 are damage/crush;
+# 571..582 are wing-mirror pendulums; 585..595/604 are visual wheel kinematics/smoke/dually;
+# research/handling.md, #903).
 NOT_HANDLING = (
     set(range(300, 306))
     | set(range(327, 343))
+    | set(range(571, 596))
     | set(H.DEAD_PIDS)
     | {
+        38,
+        39,
+        138,
         394,
         395,
         396,
@@ -134,6 +141,11 @@ NOT_HANDLING = (
         455,
         456,
         458,
+        492,
+        493,
+        502,
+        503,
+        504,
         535,
         536,
         537,
@@ -153,8 +165,10 @@ NOT_HANDLING = (
         583,
         584,
         598,
+        599,
         600,
         601,
+        604,
         605,
         606,
     }
@@ -757,16 +771,44 @@ FEEL_GROUPS = {
 # from a donor, the GT-R got the R33 drift car's 0.25 s and launched slowly.
 DRIVE_GROUP = (371, 497, 517, 519, 520, 521, 525, 526, 529, 530, 531, 24, 166, 239, 365, 393)
 
+# Authored handling parameters outside RULES/FEEL_GROUPS/DRIVE_GROUP: taken as the 5-neighbor
+# median in host-free synthesize_vo3d() (48-pair held-out LOO: weighted MAD 0.5681 vs 0.5938
+# current host, handling_sim 60-100 0.1375 vs 0.1386; research/handling.md, #903).
+MISC_HANDLING_PIDS = (14, 40, 183, 184, 185, 186, 527, 528, 532)
+
+# Coherent non-handling visual/camera/mirror/wheel-kinematics/damage sets synthesized from
+# the 5-neighbor catalog medoid in synthesize_vo3d() (zero UPVH template dependency; beats
+# both template 266 and single donor order[0] on 9/10 groups across the 48 pairs;
+# research/handling.md, #903).
+SYNTH_NON_HANDLING_SETS: dict[str, tuple[int, ...]] = {
+    "chase_pos": (301, 302, 304),
+    "chase_piv_z": (598,),
+    "cockpit_rear_z": (453,),
+    "cockpit_look": (542, 583, 584),
+    "bonnet_rear": (546, 547),
+    "mirrors": tuple(range(571, 583)),
+    "wheel_front": tuple(range(585, 591)),
+    "wheel_rear": (591, 592, 593),
+    "crush_zone": (38, 39, 492, 493),
+    "damage_other": (138, 502, 504),
+}
+
+
+def _medoid_of(cands: list[dict], pids: tuple[int, ...], scales: dict[int, float]) -> dict:
+    if len(cands) < 3 or not scales:
+        return cands[0]
+
+    def dist(a: dict, b: dict) -> float:
+        return sum(abs(value(a["params"], p) - value(b["params"], p)) / scales.get(p, 1.0) for p in pids)
+
+    return min(cands, key=lambda c: (sum(dist(c, o) for o in cands), c["id"] != cands[0]["id"]))
+
 
 def feel_donor(ctx: Context, pids: tuple[int, ...]) -> dict:
     cands = ctx.neighbors
     if len(cands) < 3 or not ctx.scales:
         return ctx.host
-
-    def dist(a: dict, b: dict) -> float:
-        return sum(abs(value(a["params"], p) - value(b["params"], p)) / ctx.scales.get(p, 1.0) for p in pids)
-
-    return min(cands, key=lambda c: (sum(dist(c, o) for o in cands), c["id"] != ctx.host["id"]))
+    return _medoid_of(cands, pids, ctx.scales)
 
 
 def _aero_drag_median(ctx: Context) -> float | None:
@@ -894,26 +936,30 @@ def build(
     if rules.get(30) == "CY" and not ctx.same_model:
         cy = ctx.host["hub_y"] + ctx.car.cm_height - ctx.car.drive_radius + COG_HEIGHT_OFFSET
         put(30, cy, "CY")
-        if 599 in b:
-            put(599, cy, "CY (p599 = p30)")
-    # Statically decoded visual / orientation parameters (research/handling.md, #903):
+        put(599, vehicle_cameras.chase_pivot_y_for_cog(cy), "CY (p599 = p30, FUN_005B0400)")
+    # Statically decoded visual / camera / orientation parameters (research/handling.md, #903):
     # - p595: FUN_00873B00 wheel lateral flex scale, 0.5 on 150/150 vanilla vehicles.
     # - p512: FUN_008BEE70 engine torque reaction axis from Forza EngineMountingDirection
     #   (48/48 exact match on vanilla/Forza pairs).
-    # - p591..593: FUN_00873B00 solid rear axle visual camber (0, -1, 0) when Forza explicitly
-    #   marks SuspensionPhysicsTypeID == 1 (SOLID) on the stock rear axle (7/7 solid pairs).
-    # - DONOR_QUIRK_PIDS (438, 443, 540, 594, 600): restore Driver.exe FUN_0088AC20 defaults
-    #   on unrelated hosts so single-host camera/tyre-smoke quirks never leak onto other cars.
+    # - p591..593: FUN_00873B00 solid rear axle visual camber (0, -1, 0) when Forza marks
+    #   SuspensionPhysicsTypeID == 1 or CamberChangeRatioCompression == 0.0 on the stock rear axle.
+    # - p452, p455: FUN_005B6420 cockpit look-back Y aligned to cockpit forward head Y (p431/p434).
+    # - p503 (0.9) & p561 (0.0): universal vanilla fire threshold (145/147) & linear cockpit curve (141/150).
+    # - DONOR_QUIRK_PIDS: restore Driver.exe FUN_0088AC20 defaults on unrelated hosts.
     put(595, H.WHEEL_LATERAL_FLEX_SCALE, "FUN_00873B00 visual wheel lateral flex scale (150/150 vanilla)")
     if not ctx.same_model:
         rock = H.engine_rock_angle(ctx.car)
         if rock is not None:
             put(512, rock, f"Forza EngineMountingDirection={ctx.car.engine_mounting}")
         if ctx.car.rear_solid_axle and value(b, 592) >= 0:
-            put(591, 0.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
-            put(592, -1.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
-            put(593, 0.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
+            put(591, 0.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1 or CamberChangeRatioCompression=0)")
+            put(592, -1.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1 or CamberChangeRatioCompression=0)")
+            put(593, 0.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1 or CamberChangeRatioCompression=0)")
+        for pid, val in vehicle_cameras.cockpit_rear_vertical_from_head(b).items():
+            put(pid, val, "FUN_005B6420 cockpit look-back Y = head Y")
     if not (ctx.same_model or ctx.family):
+        put(503, H.ENGINE_FIRE_DAMAGE_THRESHOLD, "FUN_00885E80 fire threshold (145/147 powered vanilla)")
+        put(561, H.CAMERA_HEAD_SPEED_CURVE, "FUN_005B6660 linear cockpit speed curve (141/150 vanilla)")
         for pid in sorted(H.DONOR_QUIRK_PIDS):
             if pid in b:
                 put(pid, H.exe_default(pid), "FUN_0088AC20 default (drop donor quirk)")
@@ -1010,9 +1056,13 @@ def apply(
     out = dict(base)
     out.update(new)
     # Strip statically unread VO3D parameters (Driver.exe 1.04 never reads them outside debug
-    # VEdit) and drop donor-quirk entries that were restored to FUN_0088AC20's defaults.
+    # VEdit), unused upper gear slots above p282, and donor-quirk entries restored to defaults.
     for pid in H.DEAD_PIDS:
         out.pop(pid, None)
+    if not ctx.same_model:
+        n_gears = max(1, int(value(out, 282)))
+        for gpid in range(276 + n_gears, 282):
+            out.pop(gpid, None)
     if not (ctx.same_model or ctx.family):
         for pid in H.DONOR_QUIRK_PIDS:
             if pid in out and H.same_f32(out[pid], H.exe_default(pid)):
@@ -1035,6 +1085,161 @@ def apply(
         "bars": bars,
         "feel_donors": donors,
         "changes": [[pid, old, val, rule] for pid, old, val, rule in changes],
+    }
+
+
+def _synth_non_handling(
+    out: dict[int, float],
+    ctx: Context,
+    body_cands: list[dict],
+    rows: list[dict],
+) -> None:
+    """Populate coherent non-handling visual/camera/mirror/wheel-kinematics/damage sets
+    from the 5-neighbor catalog medoid (or catalog anchor on family hosts), overriding with
+    confirmed-static Forza/vanilla derivations."""
+    nh_pids = {p for grp in SYNTH_NON_HANDLING_SETS.values() for p in grp}
+    nh_scales = {pid: _scale(rows, pid) for pid in nh_pids}
+    use_anchor = ctx.family or len(body_cands) < 3
+    for gpids in SYNTH_NON_HANDLING_SETS.values():
+        donor = ctx.host if use_anchor else _medoid_of(body_cands, gpids, nh_scales)
+        for pid in gpids:
+            out[pid] = value(donor["params"], pid)
+    if ctx.car.rear_solid_axle:
+        out[591], out[592], out[593] = 0.0, -1.0, 0.0
+    if value(ctx.host["params"], 604) != 0.0:
+        out[604] = value(ctx.host["params"], 604)
+    out[503] = H.ENGINE_FIRE_DAMAGE_THRESHOLD
+    out[561] = H.CAMERA_HEAD_SPEED_CURVE
+    out[595] = H.WHEEL_LATERAL_FLEX_SCALE
+
+
+def _prune_defaults(params: dict[int, float]) -> dict[int, float]:
+    """Drop dead IDs, unused gear slots above p282, and entries equal to FUN_0088AC20 defaults
+    (keeping p30/p599 explicit so post-handling settle_wheels always shifts both together)."""
+    out = dict(params)
+    for pid in H.DEAD_PIDS:
+        out.pop(pid, None)
+    n_gears = max(1, int(value(out, 282)))
+    for gpid in range(276 + n_gears, 282):
+        out.pop(gpid, None)
+    for pid in list(out):
+        if pid not in (30, 599) and H.same_f32(out[pid], H.exe_default(pid)):
+            out.pop(pid, None)
+    return out
+
+
+def synthesize_vo3d(
+    media: str,
+    dbs: list[Path],
+    *,
+    hub_y: float,
+    axle_mid: float,
+    forza_overlays: dict[int, float] | None = None,
+    feel: str = "medoid",
+    log=print,
+    fh4: bool = False,
+    fleet: dict[int, dict] | None = None,
+    exclude: set[int] | None = None,
+) -> tuple[dict[int, float], dict]:
+    """Host-free VO3D synthesis: build a complete VO3D starting from FUN_0088AC20 defaults
+    with zero dependency on any UPVH template host VO3D (issue #903).
+
+    Uses the car's own wheel geometry (`hub_y`, `axle_mid`), Forza physics, optional
+    already-computed Forza overlays (`p430..435`, `p535..537`, `p538`, `p559`, `p605`,
+    `p596`), and the offline vanilla fleet catalog purely as a handling/visual reference
+    database. Held-out validated over all 48 vanilla/Forza pairs: weighted MAD 0.5681 vs
+    0.5938 host-dependent, handling_sim 60-100 0.1375 vs 0.1386 (research/handling.md, #903)."""
+    fleet = load_fleet() if fleet is None else fleet
+    car = H.load_forza(media, dbs)
+    gamedbs = {"FH4": dbs[0]} if fh4 else None
+    order, same = ranked_hosts(media, gamedbs=gamedbs)
+    loo = os.environ.get("DSF_HANDLING_LOO") == "1"
+    excl = (same if loo else set()) | set(exclude or ())
+    order = [i for i in order if i in fleet and i not in excl]
+    if not order:
+        raise ValueError(f"{media}: no catalog reference hosts left after exclusions")
+    anchor_id = order[0]
+    same_model = anchor_id in same and not loo and not exclude
+    ctx = context(
+        anchor_id,
+        media,
+        fleet,
+        order,
+        exclude=excl,
+        base=dict(fleet[anchor_id]["params"]),
+        car=car,
+        dbs=dbs,
+        same_model=same_model,
+        gamedbs=gamedbs,
+    )
+    rules = None
+    if fh4 and car.top_speed_mph <= 0:
+        rules = (SAME_MODEL_RULES if ctx.same_model else RULES) | {160: "H"}
+        log("  handling: no positive TopSpeed-mph, keeping catalog p160")
+    new_h, changes = build(ctx, rules=rules, feel=feel)
+    rows = fit_set({k: v for k, v in fleet.items() if k not in excl})
+
+    if ctx.same_model:
+        out = dict(fleet[anchor_id]["params"])
+        out.update(new_h)
+        out[30] = value(out, 30) + hub_y - ctx.host["hub_y"]
+        out[599] = vehicle_cameras.chase_pivot_y_for_cog(out[30])
+        out[32] = value(out, 32) + axle_mid - ctx.host["axle_mid"]
+    else:
+        out = {}
+        use_medoid = feel == "medoid" and not ctx.family
+        for gpids in FEEL_GROUPS.values():
+            donor = feel_donor(ctx, gpids) if use_medoid else ctx.host
+            for pid in gpids:
+                out[pid] = value(donor["params"], pid)
+        dd = ctx.drive_donor or ctx.host
+        for pid in DRIVE_GROUP:
+            out[pid] = value(dd["params"], pid)
+        for mpid in MISC_HANDLING_PIDS:
+            out[mpid] = (
+                statistics.median(value(n["params"], mpid) for n in ctx.neighbors)
+                if use_medoid
+                else value(ctx.host["params"], mpid)
+            )
+        for pid, val in new_h.items():
+            if pid in NOT_HANDLING or (use_medoid and pid in MISC_HANDLING_PIDS):
+                continue
+            out[pid] = val
+        # Re-anchor CoG directly to the car's own wheel hubs (not the catalog anchor's).
+        fw = min(max(car.front_weight, H.FRONT_WEIGHT_CLAMP[0]), H.FRONT_WEIGHT_CLAMP[1])
+        out[30] = hub_y + car.cm_height - car.drive_radius + COG_HEIGHT_OFFSET
+        out[599] = vehicle_cameras.chase_pivot_y_for_cog(out[30])
+        out[32] = axle_mid + (fw - 0.5) * car.wheelbase
+        rock = H.engine_rock_angle(car)
+        if rock is not None:
+            out[512] = rock
+        else:
+            out[512] = value(ctx.host["params"], 512)
+        body_cands = [fleet[i] for i in order[:FEEL_DONOR_COUNT]]
+        _synth_non_handling(out, ctx, body_cands, rows)
+
+    if forza_overlays:
+        out.update(forza_overlays)
+    if not ctx.same_model:
+        out.update(vehicle_cameras.cockpit_rear_vertical_from_head(out))
+    out = _prune_defaults(out)
+
+    donors = sorted({rule.split(" from ")[1] for _, _, _, rule in changes if " from " in rule})
+    bars = stat_bars(out, ctx.specs)
+    log(
+        f"  handling (dsf synth): {len(out)} VO3D overrides from catalog ref {anchor_id}"
+        + (" (same model)" if ctx.same_model else "")
+        + (f", feel sets from {', '.join(donors)}" if donors else "")
+        + f"; {car.mass:.0f} kg, {car.drive}, {ctx.specs.power:.0f} kW, {ctx.specs.torque:.0f} Nm"
+    )
+    return out, {
+        "source": "dsf-synth",
+        **({"game": "FH4", "host_speed_limit": rules is not None} if fh4 else {}),
+        "catalog_ref": anchor_id,
+        "same_model": ctx.same_model,
+        "params": len(out),
+        "bars": bars,
+        "feel_donors": donors,
     }
 
 
@@ -1300,6 +1505,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--host", type=int, help="default: host_select's choice")
     p.add_argument("--exclude-self", action="store_true", help="skip hosts of the car's own vanilla model")
     p.add_argument("--feel", choices=("medoid", "host"), default="medoid")
+    p = sub.add_parser("synth", help="synthesize a host-free VO3D from FUN_0088AC20 defaults")
+    p.add_argument("--car", required=True)
+    p.add_argument("--hub-y", type=float, default=-0.35, help="car wheel hub Y in DSF model space (m)")
+    p.add_argument("--axle-mid", type=float, default=0.0, help="car axle midpoint Z in DSF model space (m)")
+    p.add_argument("--exclude-self", action="store_true", help="skip hosts of the car's own vanilla model")
+    p.add_argument("--feel", choices=("medoid", "host"), default="medoid")
     sub.add_parser("refresh", help="rebuild the fleet cache")
     sub.add_parser("gears", help="vanilla gearing vs DSF's display function over the pairs")
     args = parser.parse_args(argv)
@@ -1309,6 +1520,22 @@ def main(argv: list[str] | None = None) -> None:
         gear_check()
     elif args.cmd == "refresh":
         print(len(load_fleet(refresh=True)), "vehicles")
+    elif args.cmd == "synth":
+        fleet = load_fleet()
+        _, same = ranked_hosts(args.car)
+        params, rep = synthesize_vo3d(
+            args.car,
+            default_dbs(),
+            hub_y=args.hub_y,
+            axle_mid=args.axle_mid,
+            feel=args.feel,
+            fleet=fleet,
+            exclude=same if args.exclude_self else None,
+            log=lambda msg: print(f"# {msg}"),
+        )
+        print(f"# {args.car}: {rep['params']} params (catalog ref {rep['catalog_ref']}); bars {rep['bars']}")
+        for pid in sorted(params):
+            print(f"{pid}\t{H.name(pid)}\t{H.fmt(params[pid])}\t(def {H.fmt(H.exe_default(pid))})")
     else:
         fleet = load_fleet()
         order, same = ranked_hosts(args.car)

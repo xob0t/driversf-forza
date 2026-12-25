@@ -31,7 +31,12 @@ from dsfforza.convert.forza_materials import glass_name
 from dsfforza.formats.vo3d import VO3D, patch_vo3d  # noqa: F401 - re-exported for callers/tests
 
 BONNET = (535, 536, 537)
-BONNET_LIFT = 0.30  # in game: p536 + 0.30 above the ground
+BONNET_REAR = (545, 546, 547)  # FUN_005CCEA0: same ground-relative frame + BONNET_LIFT as BONNET
+COCKPIT_REAR = (451, 452, 453)  # FUN_005B6420: model-space eye (x, y, -z), same frame as p430..432
+COCKPIT_REAR_LOOK = (454, 455, 456)  # FUN_005B6420: model-space target (x, y, -z); p456=+10 looks back
+COCKPIT_REAR_LOOK_BACK = 10.0  # FUN_0088AC20 default p456 (135/137 four-wheel vanilla cars)
+CHASE_PIVOT = (598, 599)  # FUN_005B0400/5B0A90: chase pivot (z, y); p599 = p30 cancels CoG Y shift
+BONNET_LIFT = 0.30  # in game: p536 + 0.30 and p546 + 0.30 above the ground (0x00DD6868 in FUN_005CCEA0)
 BONNET_OFFSET = (0.0, 0.058, 0.085)  # camera - windscreen centre, vanilla fleet median (DSF model space)
 WINDSCREEN_HEIGHT = 0.57  # the role-63 marker's place up the windscreen (vanilla median)
 CENTRE_BAND = (
@@ -267,3 +272,59 @@ def bonnet_camera(vo3d_data: bytes, ground: float) -> tuple[float, float, float]
 def bonnet_params(cam, ground: float) -> dict[int, float]:
     """VO3D p535..537 that put the Bonnet camera at `cam` (DSF model space)."""
     return {BONNET[0]: cam[0], BONNET[1]: cam[1] - BONNET_LIFT - ground, BONNET[2]: cam[2]}
+
+
+def bonnet_rear_camera(vo3d_data: bytes, ground: float) -> tuple[float, float, float]:
+    """Where the Bonnet look-back camera is, in DSF model space (FUN_005CCEA0 adds
+    BONNET_LIFT = 0.30 m to p546 in the same ground-relative frame as p536)."""
+    v = VO3D.parse(vo3d_data)
+    return (v.get(BONNET_REAR[0]), v.get(BONNET_REAR[1]) + BONNET_LIFT + ground, v.get(BONNET_REAR[2]))
+
+
+def bonnet_rear_params(cam, ground: float) -> dict[int, float]:
+    """VO3D p545..547 that put the Bonnet look-back camera at `cam` (DSF model space)."""
+    return {BONNET_REAR[0]: cam[0], BONNET_REAR[1]: cam[1] - BONNET_LIFT - ground, BONNET_REAR[2]: cam[2]}
+
+
+def cockpit_rear_camera(vo3d_data: bytes) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """(eye, look_at) of the Cockpit look-back camera in DSF model space (+Z forward).
+
+    Confirmed-static (FUN_005B6420, 0x005B6420..0x005B6659): shifts the vehicle matrix by
+    spec+0x35F0 (0, -p30, -p32) into model space and passes eye (p451, p452, p453) and
+    target (p454, p455, p456) to FUN_005B5F80 using the same negated-Z sign as p432/p435."""
+    v = VO3D.parse(vo3d_data)
+    eye = (v.get(COCKPIT_REAR[0]), v.get(COCKPIT_REAR[1]), -v.get(COCKPIT_REAR[2]))
+    target = (v.get(COCKPIT_REAR_LOOK[0]), v.get(COCKPIT_REAR_LOOK[1]), -v.get(COCKPIT_REAR_LOOK[2]))
+    return eye, target
+
+
+def cockpit_rear_params(eye_y: float, rear_z: float, look_y: float | None = None) -> dict[int, float]:
+    """VO3D p451..456 placing the centred Cockpit look-back camera at (0, eye_y, rear_z)
+    in DSF model space (+Z forward), looking straight backward at height `look_y` (default
+    `eye_y`)."""
+    return {
+        COCKPIT_REAR[0]: 0.0,
+        COCKPIT_REAR[1]: eye_y,
+        COCKPIT_REAR[2]: -rear_z,
+        COCKPIT_REAR_LOOK[0]: 0.0,
+        COCKPIT_REAR_LOOK[1]: eye_y if look_y is None else look_y,
+        COCKPIT_REAR_LOOK[2]: COCKPIT_REAR_LOOK_BACK,
+    }
+
+
+def cockpit_rear_vertical_from_head(params: dict[int, float]) -> dict[int, float]:
+    """Align Cockpit look-back vertical eye (p452) and look-at target (p455) to the car's
+    Cockpit forward head height (p431, p434). Confirmed-static (FUN_005B6420 uses the same
+    model-space Y frame as FUN_005B62E0/p431/p434); zero fitted constants (cuts 48-pair MAE
+    from 0.173/0.193 m on LOO hosts to 0.044/0.072 m)."""
+    if 431 not in params:
+        return {}
+    eye_y = float(params[431])
+    look_y = float(params[434]) if 434 in params else eye_y
+    return {COCKPIT_REAR[1]: eye_y, COCKPIT_REAR_LOOK[1]: look_y}
+
+
+def chase_pivot_y_for_cog(cog_y: float) -> float:
+    """VO3D p599 (camera_chase_pivot_y) matching CoG height p30: FUN_005B0400/5B0A90 adds
+    (0, p599, p598) to the vehicle position to cancel FUN_008902C0's -p30 hierarchy shift."""
+    return float(cog_y)
