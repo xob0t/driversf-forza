@@ -75,10 +75,15 @@ def apply(lib, attachment, *, wheel=False):
         mask = flags.get(material.name)
         if wheel and mask == 0:
             name = material.name.lower().split("|")[0]
+            shader = material.params.shader_name
             if name == "wheel_emblem":
-                material.wheel_emblem = fh4_emblems.image(lib.ns, material)
-            elif name in fh4_emblems.DIFFUSE_FOLDERS and material.params.shader_name == "carpaint_standard":
-                material.wheel_emblem = fh4_emblems.diffuse(lib.ns, material)
+                material.wheel_emblem = fh4_emblems.image(lib.ns, material) or fh4_emblems.wheel_badge(lib.ns, material)
+            elif name in fh4_emblems.DIFFUSE_FOLDERS and shader == "carpaint_standard":
+                material.wheel_emblem = fh4_emblems.diffuse(lib.ns, material) or fh4_emblems.paint_cutout(
+                    lib.ns, material
+                )
+            elif name in fh4_emblems.DIFFUSE_FOLDERS and shader in ("badge_simplemetal", "badge_ch1difnormglossao"):
+                material.wheel_emblem = fh4_emblems.wheel_badge(lib.ns, material)
             elif name == "wheel_badge" and not layered:
                 material.wheel_emblem = fh4_emblems.badge(lib.ns, material)
         if mask is None or not constant_paint(keys, material):

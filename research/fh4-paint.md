@@ -698,3 +698,108 @@ affected axle only, and packed speed-blur discs remaining strictly in front by
 views `wheel`, `wheels`, `wheel+mph60`) confirmed the `POR_Raymond_17` front
 centre-lock lettering and `MER_AMGGTR_17` rear `AMG` lip lettering render
 cleanly in game with intact 60 mph speed blur.
+
+## Colour-group paint cutouts, `badge_simplemetal` and `badge_ch1difnormglossao` (#919, confirmed-static)
+
+Disassembling the three `CarLightScenario.pc.{vso,pso}` programs in
+`media/_library/Shaders.zip` and matching CBMP/TXMP blobs gives three further
+unoverridden zero-mask wheel artwork paths on stock badge/detail slots
+(`wheel_emblem`, `wheel_badge`, `wheel_badge2`, `wheel_badge3`, `detail`,
+`detail2`), all reading transformed UV0 (`VS mad o0.xy, v4.xyxx, CB0[1][1].ywyy,
+CB0[1][1].xzxx`; undo the reader's V flip once):
+
+1. **`carpaint_standard` `[14].y` (`ColorGroupSwitchBool`, hash `2013285020`)
+   wheel cutouts (`PaintCutout`).**
+   * PS lines 144–168: with `[14].x` (`2518010538`, `UniqueBaseTextureSwitchBool`),
+     `[14].z` (`3494355569`, `UseDiffuseAlphaBool`), `[14].w` (`1902750849`,
+     `CH1DiffuseTextureSwitchBool`) and `[15].x` (`3789039613`,
+     `UniqueBaseColorSwitchBool`) all `False`, `[14].y` `True` and `[9].x`
+     (`1948413061`, type 2) `= 1.0`, the base linear RGB is `CB0[0][1]`
+     (`PaintColorGroupColorParam`, hash `1352962`, type 1) and `r1.w` is sampled
+     from `T7[16].r` (`3719701651`, DXGI 80 `BC4_UNORM`).
+   * PS lines 917–924 and 2613: with `[16].x` (`3780761211`, `CH1AlphaSwitchBool`)
+     `True`, coverage is `saturate((r1.w - 0.3) * 2.5)`, crossing `0.5` at
+     `t16.r = 0.5` (matching DSF `FORZA_Decal` `clip(t.a - 0.5)`). Pack
+     `linear_to_srgb(CB0[0][1].rgb)` with the authored mip-0 BC4 blocks into sRGB
+     BC3 (`_pack`).
+   * Across all 759 stock players (58 `[14].y=True` wheel bindings on 25 cars;
+     54 are solid paint with `[16].x=False` and `[9].x=0.3`), exactly **4 cars
+     (4 bindings)** match with `MANUFACTURER` BC4 masks: `HON_CivicTypeR_07`
+     (`wheel_emblem`, red `(199, 0, 0)`), `HON_NSXR_05` (`wheel_badge`),
+     `HON_NSXRGT_05` (`wheel_badge`), and `KOE_Jesko_20` (`wheel_badge3`, silver
+     `(220, 220, 220)`).
+
+2. **`badge_simplemetal` wheel cutouts (`BadgeMetal`).**
+   * PS lines 128–136: explicit bool `[5].x` (`2560295535`) selects metallic F0
+     `CB0[0][1].rgb * CB0[0][2].rgb` (`237580586` type 1 × `530277512` type 0,
+     diffuse `0`) when `True`, or dielectric diffuse `CB0[0][0].rgb` (`4111874494`
+     type 1, F0 `0.04`) when `False`.
+   * PS lines 699–700, 772–774 and 2246: samples `T10[21].w` (`4192733069`,
+     DXGI 28 `R8G8B8A8_UNORM` normal alpha) at `v0.xy * CB0[0][3].xy`
+     (`2485952580`, require unit `(1, 1)`) when `[5].z` (`2797540840`) is `True`,
+     writing `o0.w = r11.x * CB3[4][28].w`. Pack constant `linear_to_srgb(rgb)`
+     with mip-0 `t21.a` into sRGB BC3.
+   * Across all 759 stock players (100 bindings on 73 cars; 25 use `amw_badges`),
+     **58 cars (75 bindings)** use `MANUFACTURER` DXGI 28 normal maps (all on the
+     six badge/detail slots, including `POR_Raymond_17`'s `RS` centre cap).
+
+3. **`badge_ch1difnormglossao` wheel badges (`BadgeDiffuse`).**
+   * PS lines 132–154: with `[9].x` (`83425786`) `True` and `[9].y` (`259058124`)
+     `False`, samples `T5[16]` (`2165207588`, DXGI 99 `BC7_UNORM_SRGB` or DXGI 98
+     `BC7_UNORM`, under `MANUFACTURER`) at `v0.xy * CB0[0][4].xy` (`1972415244`,
+     require `(1, 1)`), clamping linear `t16.rgb` to `[0.02, 0.75]`. Line 150
+     always computes `f0_hi = CB0[0][2] * CB0[0][3]` (`237580586` type 1 ×
+     `530277512` type 0). When `[9].z` (`1898331831`) is `True`, lines 152–153
+     blend `F0 = lerp(CB0[0][1], f0_hi, t16.a)` (`2434032491` type 0); when
+     `[9].z` is `False`, `F0 = f0_hi`. Lines 1716–1727 scale diffuse by `1 - F0`
+     and add Fresnel `F0` at normal incidence, giving total normal-incidence
+     linear reflectance `R_fh4 = diff_lin * (1 - F0) + F0`. Because DSF's
+     `FORZA_Decal` (`decal_shaders.py`, `wheel_emblem` `FresnelIndex = 1.65`,
+     `f0_dsf = ((1.65 - 1) / (1.65 + 1))^2 ≈ 0.06016`) outputs
+     `R_dsf(A) = A * (1 - f0_dsf) + f0_dsf`, solving `R_dsf(A) = R_fh4` recovers
+     `A = clip((R_fh4 - f0_dsf) / (1 - f0_dsf), 0, 1)` before sRGB encoding.
+     This handles both normal (`CB0[0][1]` metal, `f0_hi` dielectric) and
+     inverted (`MER_ProjectEAT_17`, `POR_356ACoupe_59`: `CB0[0][1] = 0.04`
+     dielectric, `f0_hi` chrome/gold) endpoint layouts, as well as
+     dielectric-both-ends badges that use `t16.a` solely for gloss variation
+     (`HON_CivicTypeR_97`, `SUB_WRXSTi_08`, `HON_CivicRS_74`), without lifting
+     dark dielectrics (`diff_lin = 0.02`, `F0 = 0.04` -> `A = 0`).
+   * PS lines 717–718, 797–809 and 2283: when `[10].z` (`2797540840`) is `True`,
+     opacity is `T12[23].w` (`4192733069`, DXGI 28 `R8G8B8A8_UNORM` under
+     `MANUFACTURER`) at `v0.xy * CB0[0][5].zw` (`2485952580`, require `(1, 1)`),
+     bilinearly resized to `t16`'s dimensions if they differ (`AST_Vantage_18`:
+     `1024×1024` vs `512×512`). When `[10].z` is `False`, line 808 forces opacity
+     to `1.0`, routed as an opaque `wheel_badge` (`clip = -1.0`, alpha `255`).
+   * Across all 759 stock players (145 bindings on 112 cars), **45 cars
+     (58 bindings)** match on the six badge/detail slots (all 58 pass `COLOUR` /
+     `MULTIPLIER` / `FIRST` type and `[0, 1]` bounds checks: 50 with `[9].z=True,
+     [10].z=True`, 6 with `[9].z=False, [10].z=True`, 1 with `[9].z=True,
+     [10].z=False` on `CHE_CamaroZ28_79`, and 1 with `[9].z=False, [10].z=False`
+     on `HEN_VenomGT_12`). Non-badge slots (`POR_911Turbo_82` `valve_stem`,
+     `ALF_Giulia_16` / `ALF_Giulia_HE_16` `alf_badges_013`, `JAG_XFRS_15` `rim3`,
+     `LAM_DiabloSV_97` `wheel_emblem_002`), missing `t16` (`FOR_MustangGT390_68`),
+     `[9].x=False` constant-diffuse bindings and `amw_badges` remain excluded.
+
+In `fh4_emblems.plan`, `(PaintCutout, BadgeMetal, BadgeDiffuse)` are appended
+after `Embossed` in `order`, preserving existing `wheel_emblem.0` /
+`wheel_badge.0` UIDs on all 7 overlapping cars (`ARI_Nomad_16`,
+`EAE_Speedster_12`, `HON_CivicRS_74`, `NIS_GTRLM_HE_95`, `POR_Raymond_17`,
+`VW_KarmannGhia_67`, `nis_gtrlm_95`). All new cutout draws inherit `#984`
+`_clear_grid`. In total **107 stock players (137 bindings, 0 packing errors,
+DDS 21,888–1,392,768 bytes)** gain wheel badges/cutouts.
+
+Paired 9-car builds (`out/verify-919`, `port_car.run_lint` `0 problem(s)` on
+all 18 archives; before at `273d9478`, after on `fix/fh4-wheel-badges-919`)
+confirmed:
+* Controls `MAZ_RX7_97` and `MER_AMGGTR_17`: byte-identical VEHC visual digests
+  across kinds 0, 1 and 2 (`+0 B`).
+* Targets `HON_CivicTypeR_07` (`+364,544 B`), `POR_Raymond_17` (`+188,416 B`),
+  `JAG_IPACE_18` (`+364,544 B`), `for_superdeluxewoody_46` (`+364,544 B`),
+  `MER_ProjectEAT_17` (`+364,544 B`), `POR_356ACoupe_59` (`+364,544 B`) and
+  `HON_CivicTypeR_97` (`+364,544 B`): changes confined strictly to kinds 0 and 2
+  (kind 1 interior byte-identical).
+* Close-up physical wheel renders (`out/rc/wheel-badges-919/wheel-badges-before-after.jpg`)
+  confirm the Honda red H cutout, Porsche `RS` cap alongside the preserved `#984`
+  centre-lock ring, Jaguar silver-metallic/red growler badge, Ford hubcap script,
+  Mercedes-Benz chrome star (inverted F0 endpoints), Porsche 356A gold/crimson
+  crest (inverted F0 endpoints), and 1997 Civic Type R red H (dielectric `t16.a = 0`).

@@ -38,11 +38,27 @@ CH2_OPACITY = 2680666280  # [15].x
 GLOSS = 2837404023  # t17.r
 
 # carpaint_standardCarLightScenario.pc.pso CBMP and TXMP.
+PAINT_GROUP_COLOUR = 1352962  # [1] PaintColorGroupColorParam
+PAINT_UNIQUE_TEX = 2518010538  # [14].x UniqueBaseTextureSwitchBool
+PAINT_USE_DIFFUSE_ALPHA = 3494355569  # [14].z UseDiffuseAlphaBool
+PAINT_OPACITY_MAP = 3719701651  # T7[16].r BC4 opacity mask
 PAINT_DIFFUSE = 3165326196  # t17, unlike the CH1/CH2 programs above
 PAINT_SCALE = 1948413061  # [9].x
 PAINT_OPACITY = 3780761211  # [16].x
-BC4, BC7_UNORM, BC7_SRGB = 80, 98, 99  # DDS_HEADER_DXT10.dxgiFormat
+
+# badge_simplemetalCarLightScenario.pc.pso and badge_ch1difnormglossaoCarLightScenario.pc.pso.
+# They reuse the parameter hashes above for BASE_COLOUR, FIRST, COLOUR, MULTIPLIER,
+# BASE_MAP, DIFFUSE_MAP, LERP and USE_OPACITY.
+BADGE_DIFFUSE_TILING = 1972415244  # badge_ch1difnormglossao [4].xy
+BADGE_NORMAL_TILING = 2485952580  # badge_simplemetal [3].xy, badge_ch1difnormglossao [5].zw
+BADGE_METAL_SWITCH = 2560295535  # badge_simplemetal [5].x
+BADGE_DIFFUSE_MAP = 2165207588  # badge_ch1difnormglossao T5[16]
+BADGE_NORMAL_MAP = 4192733069  # badge_simplemetal T10[21].w, badge_ch1difnormglossao T12[23].w
+
+RGBA8_UNORM, BC4, BC7_UNORM, BC7_SRGB = 28, 80, 98, 99  # DDS_HEADER_DXT10.dxgiFormat
+_BLOCK_BYTES = {RGBA8_UNORM: 64, BC4: 8, BC7_UNORM: 16, BC7_SRGB: 16}
 BLOCK_START = dds.DDS_HEADER_SIZE + 20  # DDS_HEADER_DXT10
+_SRGB_TO_LINEAR = np.array([paint.srgb_to_linear(i / 255) for i in range(256)], dtype=np.float64)
 
 # Restrict each slot to its supported library. It can also bind screws, local
 # symbol sheets and even the library's CH_1 placeholder.
@@ -95,8 +111,8 @@ def _texture(ns, path, folders, formats=(BC4,)):
     if fmt not in formats:
         return None
     h, w = struct.unpack_from("<II", data, 12)
-    # The DSF mip path needs powers of two and complete 4x4 blocks.
-    block_bytes = 8 if fmt == BC4 else 16
+    # The DSF mip path needs powers of two and complete 4x4 blocks (or RGBA8 rows).
+    block_bytes = _BLOCK_BYTES[fmt]
     if any(d < 4 or d & (d - 1) for d in (w, h)) or len(data) < BLOCK_START + (w * h // 16) * block_bytes:
         return None
     return bytes(data)
@@ -254,10 +270,162 @@ def _paint_texture(ns, slot, path, cutout):
     return _texture(ns, path, folders, formats)
 
 
+@dataclass(frozen=True)
+class PaintCutout:
+    """carpaint_standard [14].y ColorGroupSwitchBool wheel cutout (T7[16].r BC4 mask)."""
+
+    rgb: tuple[int, ...]
+    mask: bytes
+
+
+@dataclass(frozen=True)
+class BadgeMetal:
+    """badge_simplemetal wheel cutout (constant metallic/dielectric colour + T10[21].w)."""
+
+    rgb: tuple[int, ...]
+    normal: bytes
+
+
+@dataclass(frozen=True)
+class BadgeDiffuse:
+    """badge_ch1difnormglossao wheel badge (T5[16] diffuse + F0 endpoints + optional T12[23].w)."""
+
+    diffuse: bytes
+    normal: bytes | None
+    f0_lo: tuple[float, ...] | None
+    f0_hi: tuple[float, ...]
+    cutout: bool = True
+
+
+def paint_cutout(ns, material):
+    """Standard wheel paint with [14].y ColourGroup constant RGB and T7[16].r BC4 opacity."""
+    if material.params.shader_name != "carpaint_standard":
+        return None
+    keys = ns["ShaderParameterName"]
+    fields = material.params.parameters
+    false_keys = (
+        keys.UniqueBaseColorSwitchBool,
+        keys.CH1DiffuseTextureSwitchBool,
+        PAINT_UNIQUE_TEX,
+        PAINT_USE_DIFFUSE_ALPHA,
+    )
+    if any(getattr(fields.get(k), "value", None) is not False for k in false_keys):
+        return None
+    if getattr(fields.get(keys.ColorGroupSwitchBool), "value", None) is not True:
+        return None
+    if getattr(fields.get(PAINT_OPACITY), "value", None) is not True:
+        return None
+    scale = fields.get(PAINT_SCALE)
+    if getattr(scale, "type", None) != 2 or getattr(scale, "value", None) != 1.0:
+        return None
+    colour = fields.get(PAINT_GROUP_COLOUR)
+    if getattr(colour, "type", None) != 1 or not all(0.0 <= x <= 1.0 for x in colour.value[:3]):
+        return None
+    data = _texture(ns, getattr(fields.get(PAINT_OPACITY_MAP), "path", None), MANUFACTURER)
+    if data is None:
+        return None
+    rgb = tuple(round(paint.linear_to_srgb(x) * 255) for x in colour.value[:3])
+    return PaintCutout(rgb, data)
+
+
+def badge_metal(ns, material):
+    """badge_simplemetal wheel cutout: [5].x picks [1]*[2] (metal) vs [0] (dielectric), [5].z enables T10[21].w."""
+    if material.params.shader_name != "badge_simplemetal":
+        return None
+    fields = material.params.parameters
+    if getattr(fields.get(USE_OPACITY), "value", None) is not True:
+        return None
+    if getattr(fields.get(BADGE_NORMAL_TILING), "value", None) != (1, 1):
+        return None
+    metal = getattr(fields.get(BADGE_METAL_SWITCH), "value", None)
+    if not isinstance(metal, bool):
+        return None
+    if metal:
+        colour, scale = fields.get(COLOUR), fields.get(MULTIPLIER)
+        if getattr(colour, "type", None) != 1 or getattr(scale, "type", None) != 0:
+            return None
+        linear_rgb = tuple(a * b for a, b in zip(colour.value[:3], scale.value[:3], strict=True))
+    else:
+        base = fields.get(BASE_COLOUR)
+        if getattr(base, "type", None) != 1:
+            return None
+        linear_rgb = base.value[:3]
+    if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in linear_rgb):
+        return None
+    data = _texture(ns, getattr(fields.get(BADGE_NORMAL_MAP), "path", None), MANUFACTURER, (RGBA8_UNORM,))
+    if data is None:
+        return None
+    rgb = tuple(round(paint.linear_to_srgb(x) * 255) for x in linear_rgb)
+    return BadgeMetal(rgb, data)
+
+
+def _badge_f0(fields, *, lerp_on: bool):
+    # PS line 150 always multiplies CB0[0][2] (COLOUR) by CB0[0][3] (MULTIPLIER).
+    colour, scale = fields.get(COLOUR), fields.get(MULTIPLIER)
+    if getattr(colour, "type", None) != 1 or getattr(scale, "type", None) != 0:
+        return None
+    f0_hi = tuple(a * b for a, b in zip(colour.value[:3], scale.value[:3], strict=True))
+    if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in f0_hi):
+        return None
+    if not lerp_on:
+        return None, f0_hi
+    first = fields.get(FIRST)
+    if getattr(first, "type", None) != 0:
+        return None
+    f0_lo = tuple(first.value[:3])
+    if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in f0_lo):
+        return None
+    return f0_lo, f0_hi
+
+
+def badge_diffuse(ns, material):
+    """badge_ch1difnormglossao wheel badge: T5[16] clamped [0.02, 0.75], F0 endpoints and optional T12[23].w."""
+    if material.params.shader_name != "badge_ch1difnormglossao":
+        return None
+    fields = material.params.parameters
+    if getattr(fields.get(BASE_MAP), "value", None) is not True:
+        return None
+    if getattr(fields.get(DIFFUSE_MAP), "value", None) is not False:
+        return None
+    if getattr(fields.get(BADGE_DIFFUSE_TILING), "value", None) != (1, 1):
+        return None
+    lerp_on = getattr(fields.get(LERP), "value", None)
+    cutout = getattr(fields.get(USE_OPACITY), "value", None)
+    if not isinstance(lerp_on, bool) or not isinstance(cutout, bool):
+        return None
+    endpoints = _badge_f0(fields, lerp_on=lerp_on)
+    if endpoints is None:
+        return None
+    f0_lo, f0_hi = endpoints
+    diff_data = _texture(ns, getattr(fields.get(BADGE_DIFFUSE_MAP), "path", None), MANUFACTURER, (BC7_UNORM, BC7_SRGB))
+    if diff_data is None:
+        return None
+    normal_data = None
+    if cutout:
+        if getattr(fields.get(BADGE_NORMAL_TILING), "value", None) != (1, 1):
+            return None
+        normal_data = _texture(ns, getattr(fields.get(BADGE_NORMAL_MAP), "path", None), MANUFACTURER, (RGBA8_UNORM,))
+        if normal_data is None:
+            return None
+    return BadgeDiffuse(diff_data, normal_data, f0_lo, f0_hi, cutout)
+
+
+def wheel_badge(ns, material):
+    """Dispatch the newer FH4 wheel cutout/badge shaders without affecting legacy paths."""
+    shader = material.params.shader_name
+    if shader == "carpaint_standard":
+        return paint_cutout(ns, material)
+    if shader == "badge_simplemetal":
+        return badge_metal(ns, material)
+    if shader == "badge_ch1difnormglossao":
+        return badge_diffuse(ns, material)
+    return None
+
+
 @dataclass
 class Emblem(carbin.SubSection):
     # Include the binding in section equality when comparing LF and LR.
-    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse | Embossed
+    image: tuple[tuple[int, ...], bytes] | Badge | Diffuse | Embossed | PaintCutout | BadgeMetal | BadgeDiffuse
 
 
 def _srgb(pixels, *, skip_mip0_alpha=False):
@@ -274,6 +442,52 @@ def _pack_diffuse(data):
     # on sample. Alpha stays linear in both formats for the opacity ramp.
     if struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)[0] == BC7_UNORM:
         pixels[:, :, :3] = np.rint(255 * paint.encode_srgb(pixels[:, :, :3] / 255))
+    return bytes(_srgb(pixels))
+
+
+def _rgba8_alpha(data: bytes) -> np.ndarray:
+    h, w = struct.unpack_from("<II", data, 12)
+    return np.frombuffer(data, np.uint8, w * h * 4, BLOCK_START).reshape(h, w, 4)[:, :, 3]
+
+
+def _pack_badge_metal(rgb: tuple[int, ...], normal: bytes) -> bytes:
+    alpha = _rgba8_alpha(normal)
+    h, w = alpha.shape
+    pixels = np.empty((h, w, 4), np.uint8)
+    pixels[:, :, :3] = rgb
+    pixels[:, :, 3] = alpha
+    return bytes(_srgb(pixels))
+
+
+def _pack_badge_diffuse(binding: BadgeDiffuse, f0_dsf: float) -> bytes:
+    raw = np.array(Image.open(io.BytesIO(binding.diffuse)).convert("RGBA"))
+    fmt = struct.unpack_from("<I", binding.diffuse, dds.DDS_HEADER_SIZE)[0]
+    diff_lin = _SRGB_TO_LINEAR[raw[:, :, :3]] if fmt == BC7_SRGB else raw[:, :, :3] / 255.0
+    # badge_ch1difnormglossaoCarLightScenario.pc.pso lines 137-138 clamp diffuse to [0.02, 0.75].
+    diff_lin = np.clip(diff_lin, 0.02, 0.75)
+    # Lines 148-154: F0 = lerp(CB0[0][1], CB0[0][2]*CB0[0][3], t16.a) when [9].z is on,
+    # else F0 = CB0[0][2]*CB0[0][3]. Lines 1716-1727: normal-incidence linear reflectance
+    # is R_fh4 = diff_lin * (1 - F0) + F0. Invert DSF FORZA_Decal's normal-incidence
+    # reflectance R_dsf(A) = A * (1 - f0_dsf) + f0_dsf (decal_shaders.py, wheel_emblem
+    # FresnelIndex=1.65) to recover the linear decal albedo A without lifting dielectrics.
+    f0_hi = np.asarray(binding.f0_hi, dtype=np.float64)
+    if binding.f0_lo is not None:
+        weight = raw[:, :, 3:4] / 255.0
+        f0 = np.asarray(binding.f0_lo, dtype=np.float64) * (1.0 - weight) + f0_hi * weight
+    else:
+        f0 = f0_hi
+    r_fh4 = diff_lin * (1.0 - f0) + f0
+    lin = np.clip((r_fh4 - f0_dsf) / (1.0 - f0_dsf), 0.0, 1.0)
+    h, w = raw.shape[:2]
+    pixels = np.empty((h, w, 4), np.uint8)
+    pixels[:, :, :3] = np.rint(255 * paint.encode_srgb(lin))
+    if binding.normal is not None:
+        alpha = _rgba8_alpha(binding.normal)
+        if alpha.shape != (h, w):
+            alpha = np.asarray(Image.fromarray(alpha, mode="L").resize((w, h), Image.Resampling.BILINEAR))
+        pixels[:, :, 3] = alpha
+    else:
+        pixels[:, :, 3] = 255
     return bytes(_srgb(pixels))
 
 
@@ -663,9 +877,9 @@ def plan(artwork, sections, lods, *, fits=None):
         return
     # Install the existing cutouts first so their UIDs stay stable.
     spec = decals.spec("wheel_emblem", {})
-    order = (tuple, Badge, Diffuse, Embossed)
+    order = (tuple, Badge, Diffuse, Embossed, PaintCutout, BadgeMetal, BadgeDiffuse)
     for i, binding in enumerate(sorted(groups, key=lambda b: order.index(type(b)))):
-        opaque = isinstance(binding, Badge) or (isinstance(binding, Diffuse) and not binding.cutout)
+        opaque = isinstance(binding, Badge) or (isinstance(binding, (Diffuse, BadgeDiffuse)) and not binding.cutout)
         name = f"wheel_badge.{i}" if opaque else f"wheel_emblem.{i}"
         finish = replace(spec, clip=-1.0) if opaque else spec
         routes = []
@@ -683,6 +897,12 @@ def plan(artwork, sections, lods, *, fits=None):
             # The FH4 ramp saturate((a - .3) * 2.5) crosses the DSF
             # half-alpha clip at exactly .5. Preserve a before filtering.
             artwork.textures[name] = _pack_diffuse(binding.texture)
+        elif isinstance(binding, PaintCutout):
+            artwork.textures[name] = _pack(binding.rgb, binding.mask)
+        elif isinstance(binding, BadgeMetal):
+            artwork.textures[name] = _pack_badge_metal(binding.rgb, binding.normal)
+        elif isinstance(binding, BadgeDiffuse):
+            artwork.textures[name] = _pack_badge_diffuse(binding, finish.gloss[2])
         else:
             artwork.textures[name] = _pack(*binding)
         artwork.materials[name] = (name, finish)

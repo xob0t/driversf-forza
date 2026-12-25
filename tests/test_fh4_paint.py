@@ -100,3 +100,44 @@ class PaintTests(unittest.TestCase):
         mat = material("rim")
         mat.params.shader_name = "carpaint_standard_interior"
         self.assertFalse(hasattr(self.apply(mat, {"rim": 0}, wheel=True), "wheel_paint"))
+
+    def test_wheel_badge_and_colorgroup_cutout_routing(self):
+        from dsfforza.convert import fh4_emblems
+        from dsfforza.formats import dds
+
+        bc4 = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", 80, 3, 0, 1, 0) + bytes(16)
+        rgba = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", 28, 3, 0, 1, 0) + bytes(8 * 4 * 4)
+        self.ns["Texture"] = Obj(from_path=lambda p: Obj(buffer=rgba if "nrml" in p else bc4))
+        mfr = r"Game:\Media\cars\_library\textures\mfr\swatches\hon_badge_007_opac.swatchbin"
+        cg = material("wheel_badge|lf", group_on=True)
+        cg.params.parameters.update(
+            {
+                2518010538: Obj(value=False),
+                3494355569: Obj(value=False),
+                3780761211: Obj(value=True),
+                1948413061: Obj(type=2, value=1.0),
+                1352962: Obj(type=1, value=(0.5, 0.0, 0.0, 1.0)),
+                3719701651: Obj(path=mfr),
+            }
+        )
+        applied = self.apply(cg, {"wheel_badge|lf": 0}, wheel=True)
+        self.assertIsInstance(applied.wheel_emblem, fh4_emblems.PaintCutout)
+        self.assertFalse(hasattr(applied, "wheel_paint"))
+
+        # Unsupported slot names like valve_stem stay on their existing path.
+        stem = Obj(
+            name="valve_stem",
+            params=Obj(
+                shader_name="badge_simplemetal",
+                parameters={
+                    4111874494: Obj(type=1, value=(0.5, 0.5, 0.5, 1.0)),
+                    2485952580: Obj(type=11, value=(1.0, 1.0)),
+                    2560295535: Obj(type=3, value=False),
+                    2797540840: Obj(type=3, value=True),
+                    4192733069: Obj(path=mfr.replace("opac", "nrml")),
+                },
+            ),
+        )
+        self.assertFalse(hasattr(self.apply(stem, {"valve_stem": 0}, wheel=True), "wheel_emblem"))
+        stem.name = "wheel_emblem"
+        self.assertIsInstance(self.apply(stem, {"wheel_emblem": 0}, wheel=True).wheel_emblem, fh4_emblems.BadgeMetal)
