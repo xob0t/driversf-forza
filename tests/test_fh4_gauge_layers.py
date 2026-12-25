@@ -1422,3 +1422,117 @@ class LiveSpeedIslandTests(unittest.TestCase):
         self.assertEqual(fit.digital_displays["speed"], 3)
         self.assertEqual(fit.digital_displays["provides"], ["speed"])
         self.assertEqual(fit.digital_displays["image"], "Mark")
+
+    def test_clip_poly_halfplane_near_boundary_and_complementary_partition(self):
+        # Vertex within 1e-9 of split line (0 < vi <= 1e-9 < vj) must never extrapolate outside bounds.
+        tri = np.array(
+            [
+                [10.0 + 5e-10, 0.0, 0.0, 0.0, 0.5],
+                [20.0, 0.0, 1.0, 0.0, 0.5],
+                [5.0, 10.0, -0.5, 1.0, 0.5],
+            ],
+            dtype=float,
+        )
+        left = gauges._clip_poly_halfplane(tri, 1.0, 0.0, 10.0)
+        right = gauges._clip_poly_halfplane(tri, -1.0, 0.0, -10.0)
+        self.assertGreaterEqual(len(left), 3)
+        self.assertGreaterEqual(len(right), 3)
+        for poly in (left, right):
+            self.assertGreaterEqual(float(poly[:, 0].min()), 5.0 - 1e-12)
+            self.assertLessEqual(float(poly[:, 0].max()), 20.0 + 1e-12)
+            self.assertGreaterEqual(float(poly[:, 1].min()), -1e-12)
+            self.assertLessEqual(float(poly[:, 1].max()), 10.0 + 1e-12)
+        self.assertAlmostEqual(
+            gauges._poly_area_2d(left) + gauges._poly_area_2d(right), gauges._poly_area_2d(tri), places=9
+        )
+
+        # Vertex sitting exactly on boundary (vi == 0.0) must not emit duplicate vertices.
+        on_line = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]], dtype=float)
+        clipped = gauges._clip_poly_halfplane(on_line, 1.0, 0.0, 10.0)
+        self.assertEqual(len(clipped), 3)
+        for i in range(len(clipped)):
+            nxt = clipped[(i + 1) % len(clipped)]
+            self.assertGreater(float(np.linalg.norm(clipped[i] - nxt)), 1e-9)
+
+    def test_pack_speed_comp_rejects_static_overlap_and_negative_right_x(self):
+        static = gauges._StaticIsland(
+            section="dash",
+            subsection=carbin.SubSection("interior", 0, 4, (), [0, 1, 2]),
+            selected=np.array([True]),
+            uv=np.zeros((3, 2), float),
+            pixels=np.zeros((200, 264, 3), np.uint8),
+            image="Mark",
+        )
+        # Speed columns start at right_x = 240 < static.width (264): must reject before packing below static.
+        self.assertIsNone(gauges._pack_speed_comp(100, 100, 240, static))
+        self.assertIsNone(gauges._pack_speed_comp(100, 100, -4, None))
+        self.assertIsNone(gauges._pack_speed_comp(100, 100, -4, static))
+        # Exact fit right_x == 264 succeeds below static at (0, 200).
+        self.assertEqual(gauges._pack_speed_comp(100, 100, 264, static), (0, 200))
+
+    def test_glyph_contour_xy_convex_loop_blinn_bulge_and_quadratic_edge_root(self):
+        # Convex Loop-Blinn triangle (sign = +1): P0=(0,0) uv=(0,0), P1=(0.4,0.5) uv=(0.5,0), P2=(0,1) uv=(1,1).
+        # Curve P(s) = (1-s)^2 P0 + 2s(1-s) P1 + s^2 P2 bulges outward to max_gx = 0.20 at s = 0.5.
+        convex_tri = np.array(
+            [[[0.5, 0.0, 0.0, 0.0], [0.9, 0.5, 0.5, 0.0], [0.5, 1.0, 1.0, 1.0]]],
+            dtype=np.float32,
+        )
+        contour = gauges._glyph_contour_xy(convex_tri)
+        self.assertIsNotNone(contour)
+        gx, gy = contour
+        self.assertAlmostEqual(float(gx.max()), 0.20, places=6)
+        self.assertAlmostEqual(float(gx.min()), 0.0, places=6)
+        self.assertAlmostEqual(float(gy.min()), 0.0, places=6)
+        self.assertAlmostEqual(float(gy.max()), 1.0, places=6)
+
+        # Curved edge with u in [0, 1], v = 0.25 -> d(t) = 0.25 - t^2 = 0 at exact t = 0.5 (not linear 0.25).
+        edge_tri = np.array(
+            [[[0.5, 0.0, 0.0, 0.25], [1.5, 0.0, 1.0, 0.25], [0.5, 1.0, 0.0, 0.25]]],
+            dtype=np.float32,
+        )
+        edge_contour = gauges._glyph_contour_xy(edge_tri)
+        self.assertIsNotNone(edge_contour)
+        self.assertAlmostEqual(float(edge_contour[0].max()), 0.5, places=6)
+
+    def test_slice_speed_island_post_culling_partial_occlusion(self):
+        # Split the planar speed rectangle into a 2x2 grid (8 tris) so culling one corner reduces one slot's area.
+        xs = np.linspace(450.0, 770.0, 3)
+        ys = np.linspace(110.0, 270.0, 3)
+        xy_grid = np.array([[x, y] for y in ys for x in xs], dtype=float)
+        pos_grid = [((x - 450.0) / 320.0 * 0.14, (270.0 - y) / 160.0 * 0.09, 0.5) for x, y in xy_grid]
+        tris = []
+        for r in range(2):
+            for c in range(2):
+                v00, v01 = r * 3 + c, r * 3 + c + 1
+                v10, v11 = (r + 1) * 3 + c, (r + 1) * 3 + c + 1
+                tris.append([v00, v01, v11])
+                tris.append([v00, v11, v10])
+        ix_grid = np.asarray(tris, dtype=np.int32)
+        zero = (0.0, 0.0, 0.0)
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex(p, (), (), zero) for p in pos_grid]
+        sub = carbin.SubSection("interior", 0, 4, (), ix_grid.ravel().tolist())
+        sec.subsections.append(sub)
+
+        page = self._build_xaml(use_mph="True")
+        uv_grid = (xy_grid - (0, 720)) / (1280, -720)
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/mph.swatchbin", b"mph")
+            data = {(b"mph", 13): self.mph_img}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                panel = gauges.find({}, archive, "Test", [("dash", sub, uv_grid, ix_grid)], font=self.font)
+        self.assertIsNotNone(panel)
+        self.assertEqual(panel.provides({"dash": sec}), ("speed",))
+
+        # Post-culling drops one corner triangle (simulating wheel-rim occlusion): must still emit surviving quads.
+        partial = ix_grid[1:]
+        sliced_partial = gauges._slice_speed_island(sec, panel.speed, visible_tris=partial)
+        self.assertIsNotNone(sliced_partial)
+        quads, n_tris = sliced_partial
+        self.assertGreater(n_tris, 0)
+        self.assertGreaterEqual(len(quads), 3)
+
+        # Duplicate overlapping triangles in visible_tris (area > expected) must still be rejected.
+        doubled = np.vstack((ix_grid, ix_grid))
+        self.assertIsNone(gauges._slice_speed_island(sec, panel.speed, visible_tris=doubled))

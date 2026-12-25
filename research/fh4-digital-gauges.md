@@ -927,7 +927,9 @@ Every rule comes directly from FH4's `.vfont`/`.vfont0`, XAML, DXBC shaders,
    `<= 0.1 mm`), consistent UV winding, and complete coverage of all 3 digit
    parallelograms by the island's UV0 triangle union. Clips every original 3D
    triangle in 5D `(x, y, px, py, pz)` across the full 3 × 5 grid
-   (`y_top`, `y_bot` and slanted lines `x - m*y = s_edge`) so adjacent
+   (`y_top`, `y_bot` and Canvas-space `y`-down slanted lines
+   `x + s_slope * y = s_edge`, corresponding to glyph-space `y`-up
+   `gx - m_em * gy`) so adjacent
    `STATIC (5, 0)` and `SPEED_DIGITS`/`KMH_DIGITS` cells share exact boundary
    edges with zero T-junctions, exact area conservation, and coplanar `lift = 0`.
 5. **11-state BC3 isolation and units cell 0 (`_speed_cells_layout`,

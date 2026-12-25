@@ -111,8 +111,58 @@ def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]
     return lo[:-1] + hi[:-1]
 
 
+def _edge_d_zero_roots(u0: float, v0: float, s0: float, u1: float, v1: float, s1: float) -> list[float]:
+    """Exact interior roots t in (0, 1) of d(t) = (v(t) - u(t)^2) * s(t) = 0 along a triangle edge."""
+    roots: list[float] = []
+    if (s0 > 0.0) != (s1 > 0.0):
+        roots.append(-s0 / (s1 - s0))
+    du, dv = u1 - u0, v1 - v0
+    c = v0 - u0 * u0
+    b = dv - 2.0 * u0 * du
+    a = -du * du
+    if abs(a) <= 1e-12:
+        if abs(b) > 1e-12:
+            roots.append(-c / b)
+    else:
+        disc = b * b - 4.0 * a * c
+        if disc >= 0.0:
+            sq = math.sqrt(disc)
+            roots.append((-b - sq) / (2.0 * a))
+            roots.append((-b + sq) / (2.0 * a))
+    return [t for t in roots if 1e-7 < t < 1.0 - 1e-7]
+
+
+def _append_curve_interior(
+    pts_x: list[float], pts_y: list[float], gx: np.ndarray, gy: np.ndarray, u: np.ndarray, v: np.ndarray
+) -> None:
+    """Append exact interior points and x/y extrema of the Loop-Blinn curve v = u^2 inside one triangle."""
+    mat = np.array([u, v, [1.0, 1.0, 1.0]], dtype=float)
+    if abs(float(np.linalg.det(mat))) <= 1e-12:
+        return
+    inv = np.linalg.inv(mat)
+    # Barycentric coordinates w(u) = c0 + c1*u + c2*u^2 along v = u^2.
+    c0, c1, c2 = inv[:, 2], inv[:, 0], inv[:, 1]
+    u_lo, u_hi = float(u.min()), float(u.max())
+    if u_hi <= u_lo + 1e-12:
+        return
+    # Exact analytical x and y extrema of P(u) = a2*u^2 + a1*u + a0 plus uniform arc samples.
+    us = list(np.linspace(u_lo, u_hi, 33))
+    for coord in (gx, gy):
+        a2 = float(c2 @ coord)
+        a1 = float(c1 @ coord)
+        if abs(a2) > 1e-12:
+            u_ext = -a1 / (2.0 * a2)
+            if u_lo < u_ext < u_hi:
+                us.append(u_ext)
+    for ut in us:
+        w = c0 + c1 * ut + c2 * (ut * ut)
+        if float(w.min()) >= -1e-7:
+            pts_x.append(float(w @ gx))
+            pts_y.append(float(w @ gy))
+
+
 def _glyph_contour_xy(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return exact (gx, gy) points of the d >= 0 glyph interior (vertices and d=0 edge crossings)."""
+    """Return exact (gx, gy) points of the d >= 0 glyph interior (vertices, d=0 edge roots, and Loop-Blinn curves)."""
     pts_x: list[float] = []
     pts_y: list[float] = []
     for tri in triangles:
@@ -122,16 +172,21 @@ def _glyph_contour_xy(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray] | 
             return None
         gx = np.abs(x) - 0.5
         gy = tri[:, 1]
-        d = (tri[:, 3] - tri[:, 2] * tri[:, 2]) * sign
+        u = tri[:, 2].astype(float)
+        v = tri[:, 3].astype(float)
+        d = (v - u * u) * sign
         for i in range(3):
             if d[i] >= -1e-6:
                 pts_x.append(float(gx[i]))
                 pts_y.append(float(gy[i]))
             j = (i + 1) % 3
-            if (d[i] > 1e-6 and d[j] < -1e-6) or (d[i] < -1e-6 and d[j] > 1e-6):
-                t = float(d[i] / (d[i] - d[j]))
+            for t in _edge_d_zero_roots(
+                float(u[i]), float(v[i]), float(sign[i]), float(u[j]), float(v[j]), float(sign[j])
+            ):
                 pts_x.append(float(gx[i] + t * (gx[j] - gx[i])))
                 pts_y.append(float(gy[i] + t * (gy[j] - gy[i])))
+        if np.any(u != 0.0):
+            _append_curve_interior(pts_x, pts_y, gx.astype(float), gy.astype(float), u, v)
     if not pts_x:
         return None
     return np.asarray(pts_x, dtype=float), np.asarray(pts_y, dtype=float)
@@ -1458,19 +1513,19 @@ def _clip_poly_halfplane(poly: np.ndarray, a: float, b: float, c: float) -> np.n
     if n < 3:
         return poly[:0]
     vals = a * poly[:, 0] + b * poly[:, 1] - c
-    if np.all(vals <= 1e-9):
+    if np.all(vals <= 0.0):
         return poly
-    if np.all(vals > 1e-9):
+    if np.all(vals >= 0.0):
         return poly[:0]
     out: list[np.ndarray] = []
     for i in range(n):
         j = (i + 1) % n
-        vi, vj = vals[i], vals[j]
-        in_i, in_j = vi <= 1e-9, vj <= 1e-9
+        vi, vj = float(vals[i]), float(vals[j])
+        in_i, in_j = vi <= 0.0, vj <= 0.0
         if in_i:
             out.append(poly[i])
-        if in_i != in_j:
-            t = vi / (vi - vj)
+        if in_i != in_j and vi != 0.0 and vj != 0.0:
+            t = min(1.0, max(0.0, vi / (vi - vj)))
             out.append(poly[i] + t * (poly[j] - poly[i]))
     return np.asarray(out, dtype=float) if len(out) >= 3 else poly[:0]
 
@@ -1790,9 +1845,13 @@ def _render_speed_slot_column(
 
 
 def _pack_speed_comp(comp_w: int, comp_h: int, right_x: int, static: _StaticIsland | None) -> tuple[int, int] | None:
+    if right_x < 0:
+        return None
     if static is None:
         return (0, 0) if comp_w <= right_x and comp_h <= _SIZE else None
     sh, sw = static.pixels.shape[:2]
+    if sw > right_x:
+        return None
     if comp_w <= right_x and sh + comp_h <= _SIZE:
         return (0, sh)
     if sw + comp_w <= right_x and comp_h <= _SIZE:
@@ -2051,24 +2110,9 @@ def _emit_sliced_quad(
     return digital_dash.Quad(corners, uvs, slot, tris, single_sided=True), len(tris)
 
 
-def _slice_speed_island(
-    section: carbin.Section, isl: _SpeedIsland, visible_tris: np.ndarray | None = None
-) -> tuple[list[digital_dash.Quad], int] | None:
-    """Verify strict 3D planarity and slice visible island triangles into zero-T-junction complement + 3 digit quads."""
-    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
-    orig_verts = np.unique(orig_indices[isl.selected])
-    if visible_tris is None:
-        chosen = orig_indices[isl.selected]
-    else:
-        keep = np.isin(visible_tris[:, 0], orig_verts)
-        if not keep.any():
-            return None
-        chosen = visible_tris[keep]
-    used_verts = np.unique(chosen)
-    pos3_all = np.asarray([section.lod0_vertices[i].position for i in used_verts], dtype=float)
-    if not _is_planar_3d(pos3_all):
-        return None
-
+def _slice_tris_into_grid(
+    section: carbin.Section, isl: _SpeedIsland, orig_verts: np.ndarray, chosen: np.ndarray
+) -> tuple[list[np.ndarray], list[list[np.ndarray]], list[float]]:
     y_bands = ((None, isl.y_top), (isl.y_top, isl.y_bot), (isl.y_bot, None))
     s2, s1, s0, s_hi = isl.s_edges
     s_bands = ((None, s2), (s2, s1), (s1, s0), (s0, s_hi), (s_hi, None))
@@ -2095,10 +2139,35 @@ def _slice_speed_island(
                     digit_areas[slot_k] += _poly_area_2d(cell_poly)
                 else:
                     comp_polys.append(cell_poly)
+    return comp_polys, digit_polys, digit_areas
 
+
+def _slice_speed_island(
+    section: carbin.Section, isl: _SpeedIsland, visible_tris: np.ndarray | None = None
+) -> tuple[list[digital_dash.Quad], int] | None:
+    """Verify strict 3D planarity and slice visible island triangles into zero-T-junction complement + 3 digit quads."""
+    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    orig_verts = np.unique(orig_indices[isl.selected])
+    if visible_tris is None:
+        chosen = orig_indices[isl.selected]
+    else:
+        keep = np.isin(visible_tris[:, 0], orig_verts)
+        if not keep.any():
+            return None
+        chosen = visible_tris[keep]
+    used_verts = np.unique(chosen)
+    pos3_all = np.asarray([section.lod0_vertices[i].position for i in used_verts], dtype=float)
+    if not _is_planar_3d(pos3_all):
+        return None
+
+    comp_polys, digit_polys, digit_areas = _slice_tris_into_grid(section, isl, orig_verts, chosen)
+    s2, s1, s0, s_hi = isl.s_edges
     h = isl.y_bot - isl.y_top
     expected = [(s_hi - s0) * h, (s0 - s1) * h, (s1 - s2) * h]
-    if any(abs(a - e) > 1e-4 * e for a, e in zip(digit_areas, expected, strict=True)):
+    if visible_tris is None:
+        if any(abs(a - e) > 1e-4 * e for a, e in zip(digit_areas, expected, strict=True)):
+            return None
+    elif any(a > e * (1.0 + 1e-4) for a, e in zip(digit_areas, expected, strict=True)):
         return None
 
     quads: list[digital_dash.Quad] = []
@@ -2120,9 +2189,13 @@ def _slice_speed_island(
         col = isl.columns[k]
         dq, dn = _emit_sliced_quad(digit_polys[k], slots[k], isl.digit_scale, col.ox, col.oy, col.col_x, col.shift_v)
         if dq is None:
-            return None
+            if visible_tris is None:
+                return None
+            continue
         quads.append(dq)
         total_tris += dn
+    if not quads:
+        return None
     return quads, total_tris
 
 
