@@ -1908,7 +1908,19 @@ class DamagePlan:
         return cached[2]
 
     def _assign_nearest_fast(
-        self, section, lod: int, roles, f: HostField, dy: float, dz: float, pool_cache: dict, pending, keys_of
+        self,
+        section,
+        lod: int,
+        roles,
+        f: HostField,
+        dy: float,
+        dz: float,
+        pool_cache: dict,
+        pending,
+        keys_of,
+        *,
+        exclude=None,
+        skip_subs=None,
     ) -> bool:
         from dsfforza.convert import forza_materials as fm
 
@@ -1924,7 +1936,7 @@ class DamagePlan:
         sec_vid_chunks: list[np.ndarray] = []
         sec_qcode_chunks: list[np.ndarray] = []
         for sub in section.subsections:
-            if sub.lod != lod:
+            if sub.lod != lod or (skip_subs and id(sub) in skip_subs):
                 continue
             t_arr = sub.tri_array()
             n_t = len(t_arr)
@@ -1960,7 +1972,7 @@ class DamagePlan:
         good_arr = good_chunks[0] if len(good_chunks) == 1 else np.concatenate(good_chunks)
         areas_list = (area_chunks[0] if len(area_chunks) == 1 else np.concatenate(area_chunks)).tolist()
         paint_arr = paint_chunks[0] if len(paint_chunks) == 1 else np.concatenate(paint_chunks)
-        allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
+        allowed = ({p.pair for p in self.panels_with(roles)} & set(f.by_pair) - (exclude or set())) or {self.chassis}
         labels = [
             pr or self.chassis
             for pr in self._nearest_pairs_arrays(cents_arr, allowed, f, nrms_arr, good_arr, paint_arr)
@@ -1983,6 +1995,163 @@ class DamagePlan:
         )
         keys_of[section.name] = ("arr", tri_vids, q2000_verts)
         return True
+
+    def _assign_fh4_body_doors(
+        self, sections, lod: int, dy: float, dz: float, pool_cache: dict, active_doors: dict, out, per_section: dict
+    ) -> tuple[set[int], dict, dict[str, Counter]]:
+        """Assign proved rigid FH4 front-door body subsections directly to their swinging door."""
+        from dsfforza.convert import fh4_doors, fh4_glass
+
+        skip_subs: set[int] = set()
+        by_pair: dict[tuple, list[np.ndarray]] = defaultdict(list)
+        door_counts: dict[str, Counter] = {}
+        for section in sections:
+            if section_rule(section.name)[0] != "nearest":
+                continue
+            counts = Counter()
+            for sub in section.subsections:
+                if sub.lod != lod or not isinstance(sub, fh4_glass.DoorSection):
+                    continue
+                pair = active_doors.get(sub.origin.bone)
+                if pair is None:
+                    continue
+                t_arr = sub.tri_array()
+                n_t = len(t_arr)
+                if not n_t:
+                    continue
+                skip_subs.add(id(sub))
+                out.set_sub_uniform(id(sub), pair, n_t)
+                counts[pair] += n_t
+                _, cached = self._get_placed_pool(section, sub, pool_cache, dy, dz)
+                placed_arr = cached[1]
+                by_pair[pair].append(
+                    (placed_arr[t_arr[:, 0]] + placed_arr[t_arr[:, 1]] + placed_arr[t_arr[:, 2]]) / 3.0
+                )
+            if counts:
+                door_counts[section.name] = counts
+                per_section[section.name] = counts.copy()
+        door_spans = {pair: fh4_doors.span_from_centroids(chunks) for pair, chunks in by_pair.items()}
+        return skip_subs, door_spans, door_counts
+
+    def _assign_nearest_slow(
+        self,
+        section,
+        lod: int,
+        roles,
+        f: HostField,
+        dy: float,
+        dz: float,
+        pool_cache: dict,
+        pending,
+        keys_of,
+        exclude,
+        skip_subs,
+    ) -> None:
+        from dsfforza.convert import forza_materials as fm
+
+        tris, shape = [], []
+        for sub in section.subsections:
+            if sub.lod != lod or (skip_subs and id(sub) in skip_subs):
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            pid, cached_pool = self._get_placed_pool(section, sub, pool_cache, dy, dz)
+            placed_arr = cached_pool[1]
+            sid = id(sub)
+            i0, i1, i2 = t_arr[:, 0], t_arr[:, 1], t_arr[:, 2]
+            p0, p1, p2 = placed_arr[i0], placed_arr[i1], placed_arr[i2]
+            cents = (p0 + p1 + p2) / 3.0
+            cents_list = list(zip(cents[:, 0].tolist(), cents[:, 1].tolist(), cents[:, 2].tolist(), strict=True))
+            cr = np.cross(p1 - p0, p2 - p0)
+            clen = np.sqrt((cr * cr).sum(axis=1))
+            good = clen > 1e-12
+            safe = np.where(good, clen, 1.0)[:, None]
+            nrms = np.where(good[:, None], cr / safe, 0.0)
+            nrms_list = [
+                nrm if ok else None
+                for nrm, ok in zip(
+                    zip(nrms[:, 0].tolist(), nrms[:, 1].tolist(), nrms[:, 2].tolist(), strict=True),
+                    good.tolist(),
+                    strict=True,
+                )
+            ]
+            is_paint = fm.classify(sub.material)[0] == fm.PAINT
+            areas = (clen * 0.5).tolist()
+            q_arr_p = np.rint(placed_arr * 2000.0).astype(np.int64)
+            q2000 = list(zip(q_arr_p[:, 0].tolist(), q_arr_p[:, 1].tolist(), q_arr_p[:, 2].tolist(), strict=True))
+            i0_l, i1_l, i2_l = i0.tolist(), i1.tolist(), i2.tolist()
+            for k in range(len(t_arr)):
+                a0, a1, a2 = i0_l[k], i1_l[k], i2_l[k]
+                tris.append((sid, k, cents_list[k]))
+                shape.append(
+                    (
+                        nrms_list[k],
+                        areas[k],
+                        [q2000[a0], q2000[a1], q2000[a2]],
+                        is_paint,
+                        [(pid, a0), (pid, a1), (pid, a2)],
+                    )
+                )
+        if not tris:
+            return
+        allowed = ({p.pair for p in self.panels_with(roles)} & set(f.by_pair) - exclude) or {self.chassis}
+        labels = [
+            pair or self.chassis
+            for pair in self._nearest_pairs(
+                [t[2] for t in tris], allowed, f, [s[0] for s in shape], [s[3] for s in shape]
+            )
+        ]
+        labels, merged = smooth_labels(labels, [s[1] for s in shape], [s[2] for s in shape])
+        self.report.setdefault("islands_merged", {})[str(lod)] = (
+            self.report.get("islands_merged", {}).get(str(lod), 0) + merged
+        )
+        comps = part_components([s[4] for s in shape])
+        pending.append((section.name, tris, [s[1] for s in shape], comps, labels))
+        keys_of[section.name] = [(s[4], s[2]) for s in shape]
+
+    def _repartition_fh4_body(
+        self,
+        sections,
+        lod: int,
+        f: HostField,
+        dy: float,
+        dz: float,
+        pool_cache: dict,
+        active_doors: dict,
+        out,
+        per_section,
+    ):
+        """Re-run nearest-surface body voting at finest LOD excluding proved swinging front doors."""
+        active_pairs = set(active_doors.values())
+        self.report.setdefault("islands_merged", {})[str(lod)] = 0
+        skip_subs, door_spans, door_counts = self._assign_fh4_body_doors(
+            sections, lod, dy, dz, pool_cache, active_doors, out, per_section
+        )
+        pending, keys_of = [], {}
+        use_fast = "_nearest_pairs" not in self.__dict__ and hasattr(self, "_grids")
+        for section in sections:
+            kind, roles = section_rule(section.name)
+            if kind != "nearest":
+                continue
+            if use_fast and self._assign_nearest_fast(
+                section,
+                lod,
+                roles,
+                f,
+                dy,
+                dz,
+                pool_cache,
+                pending,
+                keys_of,
+                exclude=active_pairs,
+                skip_subs=skip_subs,
+            ):
+                continue
+            self._assign_nearest_slow(
+                section, lod, roles, f, dy, dz, pool_cache, pending, keys_of, active_pairs, skip_subs
+            )
+        return pending, keys_of, door_spans, door_counts
 
     @staticmethod
     def _apply_cabin_door_cards(cabin: list, doors: list, span: dict, out, per_section: dict) -> None:
@@ -2079,6 +2248,21 @@ class DamagePlan:
         dy, dz = self.place.dy, self.place.dz
         mixed_lamps = self._mixed_lamps()
         pool_cache: dict[int, list] = {}
+        door_bones = getattr(getattr(self.car, "scene", None), "door_bones", ())
+        active_doors = {}
+        active_pairs: set = set()
+        door_sub_ids: set[int] = set()
+        door_spans: dict = {}
+        door_counts: dict[str, Counter] = {}
+        if door_bones and lod != finest:
+            from dsfforza.convert import fh4_doors
+
+            active_doors = fh4_doors.swinging_doors(self, door_bones)
+            active_pairs = set(active_doors.values())
+            if active_doors:
+                door_sub_ids, door_spans, door_counts = self._assign_fh4_body_doors(
+                    sections, lod, dy, dz, pool_cache, active_doors, out, per_section
+                )
         for section in sections:
             kind, roles = section_rule(section.name)
             is_interior_sec = section.name.lower() == "interior"
@@ -2109,7 +2293,19 @@ class DamagePlan:
                 and kind == "nearest"
                 and "_nearest_pairs" not in self.__dict__
                 and hasattr(self, "_grids")
-                and self._assign_nearest_fast(section, lod, roles, f, dy, dz, pool_cache, pending, keys_of)
+                and self._assign_nearest_fast(
+                    section,
+                    lod,
+                    roles,
+                    f,
+                    dy,
+                    dz,
+                    pool_cache,
+                    pending,
+                    keys_of,
+                    exclude=active_pairs,
+                    skip_subs=door_sub_ids,
+                )
             ):
                 continue
             rear = []
@@ -2117,7 +2313,7 @@ class DamagePlan:
             need_full_shape = mixed or kind not in ("fixed", "side") or is_interior_sec
             tris, shape = [], []  # (sub id, index, centroid); (unit normal, area, corner keys, paint)
             for sub in section.subsections:
-                if sub.lod != lod:
+                if sub.lod != lod or (kind == "nearest" and id(sub) in door_sub_ids):
                     continue
                 t_arr = sub.tri_array()
                 if not len(t_arr):
@@ -2229,7 +2425,10 @@ class DamagePlan:
                 if section.name.lower() == "interior":
                     cabin.append((section.name, tris, [s[0] for s in shape]))
                 continue
-            allowed = {p.pair for p in self.panels_with(roles)} & set(f.by_pair) or {self.chassis}
+            allowed = (
+                {p.pair for p in self.panels_with(roles)}
+                & set(f.by_pair) - (active_pairs if kind == "nearest" else set())
+            ) or {self.chassis}
             labels = [
                 pair or self.chassis
                 for pair in self._nearest_pairs(
@@ -2275,12 +2474,21 @@ class DamagePlan:
                     for p in sorted(swings)
                     if stats[1][p]
                 }
+                if door_bones:
+                    from dsfforza.convert import fh4_doors
+
+                    active_doors = fh4_doors.swinging_doors(self, door_bones)
+                    active_pairs = set(active_doors.values())
+                    if active_doors:
+                        pending, keys_of, door_spans, door_counts = self._repartition_fh4_body(
+                            sections, lod, f, dy, dz, pool_cache, active_doors, out, per_section
+                        )
+            rem_swing = self.swinging - active_pairs
             relabelled = [
-                part_relabel(labels, areas, comps, self.swinging, self.chassis)
-                for _, _, areas, comps, labels in pending
+                part_relabel(labels, areas, comps, rem_swing, self.chassis) for _, _, areas, comps, labels in pending
             ]
-            span = part_spans([(t, a, c, lab) for (_, t, a, c, _), lab in zip(pending, relabelled)], self.swinging)
-            swings = {p.pair for p in self.panels_with(SWINGS)}
+            span = part_spans([(t, a, c, lab) for (_, t, a, c, _), lab in zip(pending, relabelled)], rem_swing)
+            swings = {p.pair for p in self.panels_with(SWINGS)} - active_pairs
             for (name, tris, areas, comps, before), labels in zip(pending, relabelled):
                 labels = part_trim(tris, areas, comps, labels, span, self.chassis)
                 tears = self.report.setdefault("door_tears_m", {}).setdefault(str(lod), [0.0, 0.0])
@@ -2288,11 +2496,11 @@ class DamagePlan:
                 if isinstance(k_entry, tuple) and len(k_entry) == 3 and k_entry[0] == "arr":
                     edges_arr = surface_edges_arrays(k_entry[1], k_entry[2])
                     tears[0] += tear_length_arrays(before, edges_arr, swings)
-                    tears[1] += tear_length_arrays(labels, edges_arr, self.swinging)
+                    tears[1] += tear_length_arrays(labels, edges_arr, rem_swing)
                 else:
                     edges = surface_edges(k_entry)
                     tears[0] += tear_length(before, k_entry, swings, edges=edges)
-                    tears[1] += tear_length(labels, k_entry, self.swinging, edges=edges)
+                    tears[1] += tear_length(labels, k_entry, rem_swing, edges=edges)
                 if isinstance(tris, tuple) and len(tris) == 3 and tris[0] == "arr":
                     off_l = 0
                     for sid, cnt in tris[1]:
@@ -2301,11 +2509,16 @@ class DamagePlan:
                 else:
                     for (sid, k, _), pair in zip(tris, labels):
                         out[(sid, k)] = pair
-                per_section[name] = Counter(labels)
+                per_section[name] = Counter(labels) + door_counts.get(name, Counter())
+            span.update(door_spans)
         else:
-            span = {}
-        doors = [d for d in span if self.panels[d].role in DOORS]
+            span = dict(door_spans)
+        doors = [d for d in span if self.panels[d].role in DOORS and d not in active_pairs]
         self._apply_cabin_door_cards(cabin, doors, span, out, per_section)
+        if active_doors:
+            from dsfforza.convert import fh4_doors
+
+            fh4_doors.assign_interior_doors(sections, lod, active_doors, out, per_section)
         # The finest assignment has now resolved the moving door pairs.
         # Leave other draws (including trim in the same section) to the
         # original majority and span votes, before caching part membership.
@@ -2321,6 +2534,10 @@ class DamagePlan:
                 for sub in s.subsections
                 if sub.lod == lod and sub.material == "window"
             }
+        if active_doors:
+            from dsfforza.convert import fh4_doors
+
+            pane_owners.update(fh4_doors.majority_door_subs(sections, lod, active_doors))
         for group, members_ in majority.items():
             total = sum((v for _, _, v in members_), Counter())
             pair = total.most_common(1)[0][0]
@@ -4080,6 +4297,32 @@ class DamagePlan:
             if exact_i is not None:
                 struct.pack_into("<3f", out, bat + 0x40, *exact_i)
 
+    def _patch_hinge(self, r, out, h, hb, fb, pair, centred, entry) -> None:
+        at = h.offsets["hinges"] + r.hinge * 0x30
+        old = struct.unpack_from("<3f", out, at)
+        # The animation pivot is already in placed vehicle coordinates.
+        group = self.independent.groups.get(pair) if self.independent else None
+        door_hinges = getattr(getattr(self.car, "scene", None), "door_hinges", None) or {}
+        fh4_hinge = door_hinges.get(r.role) if door_hinges and pair in getattr(self, "swinging", ()) else None
+        if group is not None:
+            new = group.pivot
+        elif fh4_hinge is not None:
+            new = self.place.point(fh4_hinge.pivot)
+            ax = (-fh4_hinge.axis[0], fh4_hinge.axis[1], -fh4_hinge.axis[2])
+            struct.pack_into("<3f", out, at + 0x10, *ax)
+            entry["hinge_source"] = "fh4"
+            entry["hinge_axis"] = [round(c, 4) for c in ax]
+        else:
+            new = hb.to(fb, old)
+            if abs(old[0]) < 0.02 and centred:
+                new = (old[0],) + new[1:]  # keep centred hinges centred
+            if math.dist(old, new) > MAX_HINGE_MOVE:
+                entry["hinge_kept"] = round(math.dist(old, new), 3)  # implausible: keep the host's
+                new = old
+        struct.pack_into("<3f", out, at, *new)
+        entry["hinge"] = [round(c, 3) for c in new]
+        entry["hinge_moved"] = round(math.dist(old, new), 3)
+
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
         """Move each panel's hinge pivot, rigid body (centre, inertia) and
         collision boxes from the host panel's box to the Forza panel's, by
@@ -4104,19 +4347,7 @@ class DamagePlan:
                 # RX-7's one-sided pipe gets its body moved onto the pipe.
                 centred = fb.lo[0] < 0 < fb.hi[0]
                 if r.hinge >= 0:
-                    at = h.offsets["hinges"] + r.hinge * 0x30
-                    old = struct.unpack_from("<3f", out, at)
-                    # The animation pivot is already in placed vehicle coordinates.
-                    group = self.independent.groups.get(pair) if self.independent else None
-                    new = group.pivot if group else hb.to(fb, old)
-                    if not group and abs(old[0]) < 0.02 and centred:
-                        new = (old[0],) + new[1:]  # keep centred hinges centred
-                    if not group and math.dist(old, new) > MAX_HINGE_MOVE:
-                        entry["hinge_kept"] = round(math.dist(old, new), 3)  # implausible: keep the host's
-                        new = old
-                    struct.pack_into("<3f", out, at, *new)
-                    entry["hinge"] = [round(c, 3) for c in new]
-                    entry["hinge_moved"] = round(math.dist(old, new), 3)
+                    self._patch_hinge(r, out, h, hb, fb, pair, centred, entry)
                 scale = tuple(min(COLLISION_SCALE[1], max(COLLISION_SCALE[0], c)) for c in hb.scale_to(fb))
                 resize = r.body < 0 or self._move_body(r, out, h, hb, fb, scale, centred, entry)
                 if resize and r.collision >= 0:
