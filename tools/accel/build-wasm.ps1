@@ -55,7 +55,13 @@ $self = [Diagnostics.Process]::GetCurrentProcess()
 $saved = $self.PriorityClass
 try {
     $self.PriorityClass = 'Idle'
-    $verOut = (cmd /c $verFull 2>&1) -join "`n"
+    # Under PowerShell 5.1 'Stop', 2>&1 turns any stderr line into a terminating NativeCommandError
+    # before $LASTEXITCODE is checked.
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $verOut = (cmd /c $verFull 2>&1) -join "`n"
+    } finally { $ErrorActionPreference = $prevErr }
     if ($LASTEXITCODE -ne 0) { throw "em++ --version failed ($LASTEXITCODE): $verOut" }
     cmd /c $cmd
     if ($LASTEXITCODE -ne 0) { throw "WASM build failed ($LASTEXITCODE)" }

@@ -221,16 +221,25 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _world_ready(runs: str, prefix: str, since: float) -> bool:
-    """A run folder <runs>\\<prefix>* made after `since` whose game reached the Story world
-    (events.json) or that has its result (result.json: done, loaded or not)."""
+def _world_ready(runs: str, prefix: str, since: float, ignore: set[str] | frozenset[str] = frozenset()) -> bool:
+    """A run folder <runs>\\<prefix>* made after `since` (excluding `ignore`) whose game reached
+    the Story world (events.json) or that has its result (result.json: done, loaded or not)."""
     try:
         folders = [e for e in os.scandir(runs) if e.name.startswith(prefix) and e.is_dir()]
     except OSError:
         return False
+    skip = {name.lower() for name in ignore}
     for e in folders:
+        if e.name.lower() in skip:
+            continue
         try:
-            if e.stat().st_mtime < since - 2:
+            st = e.stat()
+            # Creation time on NTFS (st_birthtime) ignores post-run writes inside an older run
+            # folder (result.json / cpu-gate.txt / overlay cleanup bumping st_mtime right before
+            # the next archive starts). Fall back to st_mtime where birthtime is unavailable.
+            created = getattr(st, "st_birthtime", None)
+            when = created if created is not None and created > 0 else st.st_mtime
+            if when < since - 2:
                 continue
             folder = Path(e.path)
             if (folder / "result.json").exists():
@@ -241,6 +250,15 @@ def _world_ready(runs: str, prefix: str, since: float) -> bool:
         except OSError:
             continue
     return False
+
+
+def _hold_ignore(hold: dict) -> set[str]:
+    raw = hold.get("ignore")
+    if isinstance(raw, str):
+        return {raw} if raw else set()
+    if isinstance(raw, list):
+        return {str(x) for x in raw if x}
+    return set()
 
 
 def holds(folder: Path | None = None, now: float | None = None) -> list[dict]:
@@ -263,7 +281,10 @@ def holds(folder: Path | None = None, now: float | None = None) -> list[dict]:
         ended = (
             now > until
             or not _alive(pid)
-            or (hold.get("runs") and _world_ready(str(hold["runs"]), str(hold.get("prefix", "")), since))
+            or (
+                hold.get("runs")
+                and _world_ready(str(hold["runs"]), str(hold.get("prefix", "")), since, _hold_ignore(hold))
+            )
         )
         if ended:
             with contextlib.suppress(OSError):

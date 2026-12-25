@@ -565,6 +565,45 @@ def test_a_hold_reserves_cpus_until_the_world_loads():
         slot.release()
 
 
+def test_world_ready_ignores_prior_run_folder_and_mtime_bump():
+    """#1093: archive 2's CPU hold is not ended immediately by archive 1's finished folder,
+    even when archive 1's mtime was just bumped by cpu-gate.txt / overlay cleanup."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "pool"
+        runs = Path(tmp) / "runs"
+        runs.mkdir()
+        # Archive 1 finished right before archive 2 calls Enter-PoolHold.
+        prior = runs / "vm1-20261225-190000"
+        prior.mkdir()
+        (prior / "result.json").write_text('{"stage": "finished"}', encoding="utf-8")
+        (prior / "events.json").write_text('[{"message": "Story world ready"}]', encoding="utf-8")
+        (prior / "cpu-gate.txt").write_text("CPU gate: passed\n", encoding="utf-8")
+
+        # Hold with `ignore` listing archive 1 stays active even when created in the same millisecond.
+        hold = _hold(folder, runs=str(runs), prefix="vm1-", ignore=["VM1-20261225-190000"])
+        assert jobpool.capacity(folder, 4) == 1 and hold.exists()
+
+        # Single-string `ignore` (e.g. if a caller didn't wrap a 1-element array) is also honored.
+        hold_str = _hold(folder, runs=str(runs), prefix="vm1-", ignore="vm1-20261225-190000", cpus=1)
+        assert jobpool.capacity(folder, 4) == 0 and hold_str.exists()
+        hold_str.unlink()
+
+        # On NTFS (st_birthtime available), even an older hold without `ignore` ignores a prior
+        # folder whose creation time predates `since - 2`, despite a fresh st_mtime bump.
+        if getattr(prior.stat(), "st_birthtime", None):
+            later_since = prior.stat().st_birthtime + 10
+            (prior / "overlay.txt").write_text("C:\\mod\n", encoding="utf-8")  # bumps st_mtime to now
+            assert not jobpool._world_ready(str(runs), "vm1-", later_since)
+
+        # Archive 2's new run folder ends the hold once it reaches Story world ready or result.json.
+        run2 = runs / "vm1-20261225-190100"
+        run2.mkdir()
+        (run2 / "events.json").write_text('[{"message": "launch"}]', encoding="utf-8")
+        assert jobpool.capacity(folder, 4) == 1 and hold.exists()
+        (run2 / "events.json").write_text('[{"message": "Story world ready after 5 presses"}]', encoding="utf-8")
+        assert jobpool.capacity(folder, 4) == 4 and not hold.exists()
+
+
 def test_a_hold_ends_with_its_process_or_its_time():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)

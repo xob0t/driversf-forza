@@ -23,8 +23,14 @@ while (-not (Get-Process Driver -ErrorAction SilentlyContinue)) {
 Start-Sleep -Seconds $DelaySeconds
 $csv = "C:\dsf\fps.csv"   # local first: PresentMon writes many small lines
 Remove-Item $csv -ErrorAction SilentlyContinue
-& $exe.FullName --process_name Driver.exe --output_file $csv --timed $Seconds --terminate_after_timed `
-    --no_console_stats --stop_existing_session --session_name dsfforza_fps *> "$Out.log"
+# Under PowerShell 5.1 'Stop', *> turns any stderr warning/status line from PresentMon into a
+# terminating NativeCommandError before the CSV can be copied and summarized.
+$prevErr = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & $exe.FullName --process_name Driver.exe --output_file $csv --timed $Seconds --terminate_after_timed `
+        --no_console_stats --stop_existing_session --session_name dsfforza_fps *> "$Out.log"
+} finally { $ErrorActionPreference = $prevErr }
 if (-not (Test-Path $csv)) { throw "PresentMon wrote no CSV (exit $LASTEXITCODE; see $Out.log)" }
 $rows = @(Import-Csv $csv)
 $column = @('MsBetweenPresents', 'FrameTime', 'msBetweenPresents') | Where-Object { $rows.Count -and $rows[0].PSObject.Properties.Name -contains $_ } | Select-Object -First 1

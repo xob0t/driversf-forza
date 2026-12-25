@@ -109,7 +109,12 @@ function Step-Create {
         Get-ChildItem $VmDir -Force | Where-Object { $_.Name -notin 'config.iso', 'config-iso' } | Remove-Item -Recurse -Force
     }
     $disk = Join-Path $VmDir "$VmName.vmdk"
-    $out = & (Join-Path $vmware 'vmware-vdiskmanager.exe') -c -s "${DiskGB}GB" -a lsilogic -t 0 $disk 2>&1
+    # Under PowerShell 5.1 'Stop', 2>&1 turns any stderr line into a terminating NativeCommandError.
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & (Join-Path $vmware 'vmware-vdiskmanager.exe') -c -s "${DiskGB}GB" -a lsilogic -t 0 $disk 2>&1
+    } finally { $ErrorActionPreference = $prevErr }
     if ($LASTEXITCODE -ne 0) { throw "vmware-vdiskmanager failed: $out" }
 
     $shared = @(
@@ -230,48 +235,56 @@ function Step-Snapshot {
     Say 'snapshot clean taken'
 }
 
-function Step-Clone {
+function Get-CloneSource {
     $source = Get-VmInfo $VmDefaultPool[0]
     if ($VmVmx -eq $source.Vmx) { throw "VM 1 ($($source.Vmx)) is the clone source; pick the clone with -Vm 2 (or another id)" }
     if (-not (Test-Path -LiteralPath $source.Vmx)) { throw "no $($source.Vmx) to clone" }
     if ((Test-Path -LiteralPath $VmVmx) -and -not $Force) { throw "$VmVmx exists; use -Force to replace it" }
-    # VM 1's run mutexes, so no series uses it meanwhile: deleting and making a clone also
-    # write VM 1's .vmsd (snapshot0.cloneN). And the old clone's, so no series runs on it while
-    # it is deleted. Queued behind the series already waiting (vm-common.ps1 Enter-VmPool).
-    $held = @()
-    try {
-        foreach ($one in @($source) + @(if (Test-Path -LiteralPath $VmVmx) { $VmInfo })) {
-            $got = Enter-VmPool -Pool @($one) -Timeout ([TimeSpan]::FromHours(3)) -Label 'vm-build.ps1 Clone' -Say { param($t) Say "$($one.Name): $t" | Out-Host }
-            if (-not $got) { throw "$($one.Name) is still in use after 3 hours" }
-            $held += $got.Mutexes
-        }
-        if (Test-Path -LiteralPath $VmVmx) {
-            if (Test-VmRunning) { Stop-Vm | Out-Null }
-            Invoke-Vmrun @('deleteVM', $VmVmx) | Out-Null
-            Say "deleted the old $VmVmx"
-        }
-        Say "cloning $($source.Name) (snapshot clean) to $VmVmx, linked"
-        Invoke-Vmrun @('clone', $source.Vmx, $VmVmx, 'linked', '-snapshot=clean', "-cloneName=$VmName") | Out-Null
-    } finally { Exit-VmMutexes $held }
+    return $source
+}
+
+function Step-Clone {
+    $source = Get-CloneSource
+    if (Test-Path -LiteralPath $VmVmx) {
+        if (Test-VmRunning) { Stop-Vm | Out-Null }
+        Invoke-Vmrun @('deleteVM', $VmVmx) | Out-Null
+        Say "deleted the old $VmVmx"
+    }
+    Say "cloning $($source.Name) (snapshot clean) to $VmVmx, linked"
+    Invoke-Vmrun @('clone', $source.Vmx, $VmVmx, 'linked', '-snapshot=clean', "-cloneName=$VmName") | Out-Null
     $changed = Set-VmxValues (@{ 'displayName' = $VmName } + [hashtable]$VmSettings)
     Say "set $($changed -join ', ')"
     Step-Snapshot
 }
 
-# -Step Provision of a VM in the pool: its run mutexes first (a series takes them before the lifecycle
-# mutex too), so no series runs while C:\Game is rewritten and the VM powered off; queued behind the
-# series already waiting (vm-common.ps1 Enter-VmPool).
-$held = $null
-if ($Step -eq 'Provision') {
-    $got = Enter-VmPool -Pool @($VmInfo) -Timeout ([TimeSpan]::FromHours(3)) -Label 'vm-build.ps1 Provision' -Say { param($t) Say "${VmName}: $t" | Out-Host }
-    if (-not $got) { throw "$VmName is still in use after 3 hours" }
-    $held = $got.Mutexes
-}
-try {
-    $lifecycle = Enter-VmLifecycle
+function Invoke-VmBuildStep {
+    # -Step Provision and -Step Clone take run mutexes BEFORE the lifecycle mutex (matching
+    # run-series.ps1 and vm.ps1, avoiding AB-BA deadlocks), and hold them until the whole step
+    # (including Set-VmxValues and Step-Snapshot for Clone) finishes. Queued behind series already
+    # waiting (vm-common.ps1 Enter-VmPool).
+    $runVms = @()
+    if ($Step -eq 'Provision') {
+        $runVms = @($VmInfo)
+    } elseif ($Step -eq 'Clone') {
+        # Validate before taking mutexes so invalid arguments fail fast.
+        $source = Get-CloneSource
+        # VM 1's run mutexes (deleting and making a clone also write VM 1's .vmsd), plus the
+        # clone's so no series runs on it while it is replaced, configured, and snapshotted.
+        $runVms = @($source, $VmInfo)
+    }
+    $held = @()
     try {
-        foreach ($s in 'Iso', 'Create', 'Install', 'Provision', 'Snapshot', 'Clone') {
-            if (($Step -eq 'All' -and $s -ne 'Clone') -or $Step -eq $s) { & "Step-$s" }
+        foreach ($one in $runVms) {
+            $got = Enter-VmPool -Pool @($one) -Timeout ([TimeSpan]::FromHours(3)) -Label "vm-build.ps1 $Step" -Say { param($t) Say "$($one.Name): $t" | Out-Host }
+            if (-not $got) { throw "$($one.Name) is still in use after 3 hours" }
+            $held += $got.Mutexes
         }
-    } finally { $lifecycle.ReleaseMutex() }
-} finally { if ($held) { Exit-VmMutexes $held } }
+        $lifecycle = Enter-VmLifecycle
+        try {
+            foreach ($s in 'Iso', 'Create', 'Install', 'Provision', 'Snapshot', 'Clone') {
+                if (($Step -eq 'All' -and $s -ne 'Clone') -or $Step -eq $s) { & "Step-$s" }
+            }
+        } finally { $lifecycle.ReleaseMutex(); $lifecycle.Dispose() }
+    } finally { if ($held.Count) { Exit-VmMutexes $held } }
+}
+Invoke-VmBuildStep

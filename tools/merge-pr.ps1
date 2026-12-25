@@ -33,7 +33,9 @@ $ErrorActionPreference = 'Stop'
 $main = (git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir).Trim() | Split-Path
 function Say([string]$Text) { Write-Host "  $Text" }
 
-$pr = gh pr view $Number --json headRefName,state,mergeable,title | ConvertFrom-Json
+$prJson = gh pr view $Number --json headRefName,state,mergeable,title
+if ($LASTEXITCODE) { throw "gh pr view $Number failed" }
+$pr = $prJson | ConvertFrom-Json
 if ($pr.state -ne 'OPEN') { throw "PR #${Number} is $($pr.state)" }
 Write-Host "#${Number}: $($pr.title)"
 if ($pr.mergeable -eq 'CONFLICTING') { throw "PR #$Number has conflicts: rebase its branch $($pr.headRefName) first" }
@@ -61,8 +63,10 @@ if ($worktree) {
 
 # PRs stacked on this one: point them at master first. Deleting their base branch
 # closes them, and a closed PR's base can't be changed.
-$stacked = gh pr list --state open --base $pr.headRefName --json number --jq '.[].number'
+$stacked = @(gh pr list --state open --base $pr.headRefName --json number --jq '.[].number')
+if ($LASTEXITCODE) { throw "gh pr list failed for open PRs based on $($pr.headRefName)" }
 foreach ($n in $stacked) {
+    if (-not $n) { continue }
     gh pr edit $n --base master | Out-Null
     if ($LASTEXITCODE) { throw "could not retarget stacked PR #$n to master" }
     Say "retargeted stacked PR #$n to master (rebase it onto master after this merge)"
@@ -87,7 +91,11 @@ if ($worktree -and (Test-Path -LiteralPath $worktree)) {
 git -C $main worktree prune
 $checkedOut = (git -C $main worktree list --porcelain) -contains "branch refs/heads/$($pr.headRefName)"
 if ($checkedOut) { Say "kept the local branch: a kept worktree has it checked out" }
-elseif (git -C $main branch --list $pr.headRefName) { git -C $main branch -D $pr.headRefName | Out-Null; Say "deleted the local branch" }
+elseif (git -C $main branch --list $pr.headRefName) {
+    git -C $main branch -D $pr.headRefName | Out-Null
+    if ($LASTEXITCODE) { Say "could not delete the local branch $($pr.headRefName) (exit $LASTEXITCODE)" }
+    else { Say "deleted the local branch" }
+}
 try { & (Join-Path $PSScriptRoot 'worktree-setup.ps1') -Sweep | ForEach-Object { Say $_ } } catch { Say "sweep failed: $($_.Exception.Message)" }
 
 if ($NoPull) { return }
@@ -97,6 +105,9 @@ if ($busy) {
     Say "not pulling: a build is running from the main checkout (PIDs $(($busy | ForEach-Object ProcessId) -join ', ')); pull master when it ends"
     return
 }
-if ((git -C $main rev-parse --abbrev-ref HEAD).Trim() -ne 'master') { Say 'not pulling: the main checkout is not on master'; return }
+$head = git -C $main rev-parse --abbrev-ref HEAD
+if ($LASTEXITCODE) { throw "git rev-parse failed in $main" }
+if ($head.Trim() -ne 'master') { Say 'not pulling: the main checkout is not on master'; return }
 git -C $main pull -q --ff-only
+if ($LASTEXITCODE) { throw "git pull --ff-only failed in $main (exit $LASTEXITCODE)" }
 Say "master at $((git -C $main log --oneline -1).Trim())"

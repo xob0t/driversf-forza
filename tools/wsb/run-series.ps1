@@ -179,6 +179,7 @@ $runMutex = New-Object System.Threading.Mutex($false, 'Local\dsfforza-wsb-run')
 $script:ownsMutex = $false
 $script:vmHeld = $null
 $script:ramHold = $null   # the job pool RAM hold's path while this series holds one (Enter-RamHold)
+$script:cpuHold = $null   # the job pool CPU hold's path while an archive's game loads (Enter-PoolHold)
 function Enter-RunMutex([TimeSpan]$Timeout) {
     try { $script:ownsMutex = $runMutex.WaitOne($Timeout) } catch [System.Threading.AbandonedMutexException] { $script:ownsMutex = $true }
     return $script:ownsMutex
@@ -405,11 +406,25 @@ function Enter-PoolHold {
     Get-ChildItem -LiteralPath $holds -Filter "series-$PID-*.json" -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
     $cpus = if ($Vm) { [int]$VmSettings['numvcpus'] } else { [Environment]::ProcessorCount }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $runsDir = Join-Path $outputHost 'runs'
+    $prefix = if ($Vm) { "vm$($vmTarget.Id)-" } else { 'host-' }
+    # Exclude prior run folders already on disk (e.g. archive 1 of a multi-archive series whose
+    # mtime was just bumped by result.json / cpu-gate.txt / overlay cleanup) so _world_ready does
+    # not immediately unlink this archive's CPU hold.
+    $cutoff = [DateTimeOffset]::FromUnixTimeSeconds($now - 300).UtcDateTime
+    $ignore = [string[]]@(Get-ChildItem -LiteralPath $runsDir -Directory -Filter "$prefix*" -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -ge $cutoff -or $_.CreationTimeUtc -ge $cutoff } |
+        ForEach-Object Name)
     $hold = [ordered]@{ pid = $PID; since = $now; until = $now + $CpuGateSeconds + $StorySeconds + 600; cpus = $cpus
-        runs = (Join-Path $outputHost 'runs'); prefix = $(if ($Vm) { "vm$($vmTarget.Id)-" } else { 'host-' }) }
-    $hold | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $holds "series-$PID-$now.json") -Encoding UTF8
+        runs = $runsDir; prefix = $prefix; ignore = $ignore }
+    $script:cpuHold = Join-Path $holds "series-$PID-$now.json"
+    $hold | ConvertTo-Json | Set-Content -LiteralPath $script:cpuHold -Encoding UTF8
     $script:poolFolder = $folder
     $cpus
+}
+
+function Exit-PoolHold {
+    if ($script:cpuHold) { Remove-Item -LiteralPath $script:cpuHold -ErrorAction SilentlyContinue; $script:cpuHold = $null }
 }
 
 function Enter-RamHold {
@@ -444,8 +459,14 @@ function Wait-RamGate {
     if (-not $name) { return $null }
     $start = Get-Date; $said = $false; $last = ''
     while ($true) {
-        $last = (& uv run --project $repo dsff jobpool vm-gate --hold $name 2>$null | Select-Object -Last 1)
-        $code = $LASTEXITCODE
+        # uv writes venv/sync/progress messages to stderr; under PowerShell 5.1 'Stop', 2>$null
+        # would turn the first stderr line into a terminating NativeCommandError.
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $last = (& uv run --project $repo dsff jobpool vm-gate --hold $name 2>$null | Select-Object -Last 1)
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $prevErr }
         $waited = [math]::Round(((Get-Date) - $start).TotalSeconds)
         if ($code -eq 0) { return "RAM gate: passed after $waited s ($last)" }
         if ($code -ne 1) { return "RAM gate: jobpool vm-gate failed (exit $code); going on" }
@@ -511,6 +532,7 @@ try {
     for ($qi = 0; $qi -lt $queue.Count; $qi++) {
         $archive = $queue[$qi].Archive
         if ($OnHost) { Wait-HostPause }
+        try {
         $gate = Wait-CpuGate
         if ($gate) { "  $gate" }
         $guestValues = Get-GuestArgs $archive $queue[$qi].Index
@@ -523,7 +545,13 @@ try {
             if ($overlayDir) { $guestValues.Overlay = (Resolve-Path -LiteralPath $overlayDir).Path }   # read in place
             $hostArgs = @(ConvertTo-ArgList $guestValues) + @('-OnHost', '-RunDir', $runDir,
                 '-GameDir', $GamePath, '-RepoDir', $repo, '-OutputDir', $outputHost, '-RunPath', $HostRunPath)
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runTest @hostArgs *>> (Join-Path $runDir 'host.log')
+            # Under PowerShell 5.1 'Stop', *>> turns any child stderr line into a terminating
+            # NativeCommandError and would abort the series before reading result.json.
+            $prevErr = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runTest @hostArgs *>> (Join-Path $runDir 'host.log')
+            } finally { $ErrorActionPreference = $prevErr }
         }
         else {
             # Same script in the VM's desktop session, waited for; the guest writes straight into
@@ -635,6 +663,7 @@ try {
         $speeds = @($r.probeLines | Where-Object { $_ -match 'cockpit t\d+ speed ([\d.]+) m/s ([\d.]+) mph' } |
             ForEach-Object { [double]($_ -replace '.* ([\d.]+) mph.*', '$1') })
         if ($speeds.Count) { "  $($speeds.Count) speed samples in cockpit view, top $(($speeds | Measure-Object -Maximum).Maximum) mph" }
+        } finally { Exit-PoolHold }
     }
 } finally {
     try {
@@ -660,7 +689,9 @@ try {
                 Set-Content -LiteralPath $stampFile $seriesStamp
             } catch { $idle = -1; "  idle stop not armed: $($_.Exception.Message)" }
         }
-        # The RAM hold goes before the VM does: a later series' hold of this VM is the only one then.
+        # Both holds go before the VM does: a later series' holds are the only ones then, and
+        # in an interactive PowerShell session $PID stays alive after the series exits or aborts.
+        Exit-PoolHold
         if ($script:ramHold) { Remove-Item -LiteralPath $script:ramHold -ErrorAction SilentlyContinue; $script:ramHold = $null }
         Exit-RunMutex
         if ($idle -ge 0) { Start-Detached $vmScript "StopIdle -Vm $($vmTarget.Id) -IdleMinutes $idle -Stamp $seriesStamp" }
