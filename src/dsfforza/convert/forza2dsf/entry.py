@@ -481,6 +481,38 @@ def split_wheel_hubs(
     return result
 
 
+_IDENTITY_BODY_ROT = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+
+def _record_reachable(h, parents: list[int | None], index: int) -> bool:
+    """True if every ancestor of ``index`` has non-zero +0x0C flags (Driver.exe
+    0088EFB4..EFCB skips a record's subtree when +0x0C is zero)."""
+    parent = parents[index]
+    while parent is not None:
+        if struct.unpack_from("<I", h.records[parent].raw, 0x0C)[0] == 0:
+            return False
+        parent = parents[parent]
+    return True
+
+
+def _wheel_pdl_centre(upvh: bytes, h, collision: int) -> tuple[float, float, float] | None:
+    """Local centre c_pdl (primitive +0x30) of a single-cylinder wheel PDL model,
+    (0, 0, 0) when unbound, or None when the bound collision model is not a cylinder."""
+    if collision < 0:
+        return (0.0, 0.0, 0.0)
+    if h.pdl_size <= 0:
+        return None
+    at = h.pdl_offset + 0x10 + collision
+    if at + 0x70 > len(upvh):
+        return None
+    n_prims = struct.unpack_from("<I", upvh, at + 12)[0]
+    prim_type = upvh[at + 0x10 + 0x44]
+    ext_z = struct.unpack_from("<f", upvh, at + 0x10 + 0x58)[0]
+    if n_prims != 1 or prim_type != 1 or ext_z != 0.0:
+        return None
+    return struct.unpack_from("<3f", upvh, at + 0x10 + 0x30)
+
+
 def patch_hubs(
     upvh: bytes,
     front_z: float,
@@ -495,10 +527,20 @@ def patch_hubs(
     """Move the wheel hubs to (+-half_track, hub_y, front_z/rear_z) in the
     host's hierarchy: the wheel table, every hinge pivot within 10 cm of a hub
     (the wheel hinges and the steering knuckles next to the front hubs, Desanne
-    hinges 3 to 6, 14, 15), which move with their hub, and the wheel records'
-    bodies, whose position is the negated hub (they move by minus the hub's
-    offset). Hubs come from the host's own wheel table, so this works for any
-    host.
+    hinges 3 to 6, 14, 15), which move with their hub, and every reachable
+    indexed wheel record's rigid body.
+
+    Driver.exe uses a wheel body transform M_body = [R, 0; b, 1] in two ways
+    (research/wheels.md, "Wheel body center"):
+      - 0088E549 populates spec +0x3800 (Havok raycast/contact hardpoints via
+        004155F0 and resting height via 005B3B30/0088F595) from -b directly,
+        ignoring R;
+      - 008828F7 / 00882BD6 (DetachWheel) inverts M_body to place the rolling
+        PDL cylinder (local centre c_pdl, axis +-X) and composes M_hub * M_body
+        = [Q R, 0; W R + b, 1] for the detached visual wheel mesh.
+    For a recentered replacement wheel at hub W, the unique simultaneous
+    solution is R = I and b = c_pdl - W, applied by explicit indexed type-2
+    ownership (leaving unbound r.wheel < 0 records on hosts 123/131 untouched).
     rear_half_track / rear_hub_y: the rear axle's, when it differs (Veyron: rear
     track outer 2.003 with 365 mm tyres against 1.999 with 265 mm at the front)."""
     from dsfforza.formats import upvh as upvh_mod
@@ -534,15 +576,25 @@ def patch_hubs(
         if d is not None:
             struct.pack_into("<3f", data, at, *(p + o for p, o in zip(pivot, d)))
             patched += 1
+
+    parents = upvh_mod.parents(h)
+    body_users = Counter(r.body for r in h.records if r.body >= 0)
+    wheel_users = Counter(r.wheel for r in h.records if r.type == 2 and r.wheel >= 0)
     for r in h.records:
-        if r.type == 2 and r.body >= 0 and r.hinge >= 0:
-            pivot = struct.unpack_from("<3f", upvh, h.offsets["hinges"] + r.hinge * 0x30)
-            d = offset_near(pivot)
-            at = h.offsets["bodies"] + r.body * 0xB0 + 0x30
-            pos = struct.unpack_from("<3f", data, at)
-            if d is not None and math.dist(pos, tuple(-c for c in pivot)) < 0.1:
-                struct.pack_into("<3f", data, at, *(p - o for p, o in zip(pos, d)))
-                patched += 1
+        if r.type != 2 or not (0 <= r.wheel < len(hubs)) or not (0 <= r.body < h.counts["bodies"]):
+            continue
+        if body_users[r.body] != 1 or wheel_users[r.wheel] != 1:
+            continue
+        if not _record_reachable(h, parents, r.index):
+            continue
+        c_pdl = _wheel_pdl_centre(upvh, h, r.collision)
+        if c_pdl is None:
+            continue
+        wx, wy, wz = struct.unpack_from("<3f", data, h.offsets["wheels"] + r.wheel * 0x20)
+        at = h.offsets["bodies"] + r.body * 0xB0
+        struct.pack_into("<12f", data, at, *_IDENTITY_BODY_ROT)
+        struct.pack_into("<4f", data, at + 0x30, c_pdl[0] - wx, c_pdl[1] - wy, c_pdl[2] - wz, 1.0)
+        patched += 1
     return bytes(data), patched
 
 
