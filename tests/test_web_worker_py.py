@@ -1666,6 +1666,160 @@ class PerformanceAndParityTest(unittest.TestCase):
             self.assertEqual((v4, calls), ("git v3", 3))
         _ = orig_read
 
+    def test_staged_apply_manager_emits_traffic_lua_seeds_ini_and_deletes_stale_traffic(self) -> None:
+        """Issue #1087: staged apply_manager emits traffic.lua, seeds plugins/dsfcars.ini,
+        and emits deletes for removed dsfcars/traffic/* files (plus empty dsfcars/generated/)."""
+        from types import SimpleNamespace
+
+        from dsfforza.build import runtime_traffic, traffic
+
+        pkgs = self.tmp / "traffic-pkgs"
+        pkgs.mkdir()
+        pkg_a, pkg_b = _make_package(pkgs, "TRF_A_10"), _make_package(pkgs, "TRF_B_10")
+
+        (self.game / car_manager.PLUGIN).write_bytes(
+            b"MZ\0DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages archive.slots\0"
+            + runtime_traffic.MARKER
+            + b"\0"
+        )
+        (self.game / traffic.PLUGIN_INI).write_text("[archive]\nvehicle_slots=50\n[traffic]\nruntime_pool=0\n", "utf-8")
+        (self.game / traffic.AI_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (self.game / traffic.AI_FILE).write_bytes(b"AIEX-STUB")
+
+        mgr = car_manager.Manager(self.game, log=lambda *_: None)
+        with mgr.batch():
+            key_a = mgr.install(pkg_a)
+            tc = traffic.TrafficControl(mgr)
+            tc.set_traffic([key_a], on=False)
+            tc.pin([key_a], [6, 9])
+            tc.t["iv"] = {"ports": False, "per_region": 12}
+            tc.t["ambient"] = {"on": True, "default": {"ports": "fill"}}
+
+        # Seed stale pools.bin and static redirect from an earlier state on disk.
+        (self.game / runtime_traffic.POOL_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (self.game / runtime_traffic.POOL_FILE).write_bytes(b"STALE-POOLS")
+        (self.game / traffic.AI_COPY).write_bytes(b"OLD-STATIC-AI")
+        (self.game / traffic.AI_SLOTS).write_text("35\n", encoding="utf-8")
+        car_gui.set_redirect(self.game, traffic.AI_FILE, traffic.AI_COPY)
+
+        # 1. With [traffic] runtime_pool=0 in plugins/dsfcars.ini, _seed_staging copies dsfcars.ini
+        # so TrafficControl sees runtime_pool=0 (static path -> unlinks pools.bin) and vehicle_slots=50.
+        stage1 = self.tmp / "stage-traffic-static"
+        observed: list[tuple[bool, int]] = []
+
+        def fake_plan(tc_self):
+            slots = traffic.plugin_slots(
+                tc_self.m.game, car_manager.plugin_capabilities(tc_self.m.game / car_manager.PLUGIN)
+            )
+            observed.append((tc_self.live_pools(), slots))
+            tc_self.planned_slots = slots
+            ai = SimpleNamespace(edits=SimpleNamespace(ranges={0: b"x"}, lists={}), to_bytes=lambda: b"NEW-STATIC-AI")
+            return ai, []
+
+        with mock.patch.object(traffic.TrafficControl, "plan", fake_plan):
+            res1 = worker_py.apply_manager(
+                self.game, [{"type": "install", "package": pkg_b.name}], pkgs, out_dir=stage1
+            )
+        self.assertTrue(res1["ok"], res1.get("error"))
+        self.assertEqual(observed, [(False, 50)])
+
+        traffic_lua_rel = traffic.TRAFFIC_LUA.as_posix()
+        self.assertIn(traffic_lua_rel, res1["writes"])
+        lua_text = (stage1 / traffic.TRAFFIC_LUA).read_text(encoding="utf-8")
+        for needle in ("traffic = false", "regions = { 6, 9 }", "ports = false", "per_region = 12"):
+            self.assertIn(needle, lua_text)
+
+        self.assertIn(runtime_traffic.POOL_FILE.as_posix(), res1["deletes"])
+        self.assertIn(traffic.AI_COPY.as_posix(), res1["writes"])
+        self.assertIn(traffic.AI_SLOTS.as_posix(), res1["writes"])
+        self.assertEqual((stage1 / traffic.AI_SLOTS).read_text(encoding="utf-8"), "50\n")
+
+        # 2. Switch runtime_pool=1 -> live pools write pools.bin, unlink static AI + .slots,
+        # and unlink dsfcars/generated/redirect.txt (leaving an empty dsfcars/generated/ dir in stage!).
+        (self.game / traffic.PLUGIN_INI).write_text("[archive]\nvehicle_slots=50\n[traffic]\nruntime_pool=1\n", "utf-8")
+        stage2 = self.tmp / "stage-traffic-live"
+        with mock.patch.object(runtime_traffic, "build", return_value=(b"DSFPOOL2-LIVE", [])):
+            res2 = worker_py.apply_manager(self.game, [{"type": "disable", "key": key_a}], out_dir=stage2)
+        self.assertTrue(res2["ok"], res2.get("error"))
+        self.assertIn(traffic_lua_rel, res2["writes"])
+        self.assertIn(runtime_traffic.POOL_FILE.as_posix(), res2["writes"])
+        self.assertIn(traffic.AI_COPY.as_posix(), res2["deletes"])
+        self.assertIn(traffic.AI_SLOTS.as_posix(), res2["deletes"])
+        self.assertIn(car_gui.GENERATED.as_posix(), res2["deletes"])
+
+    def test_render_car_images_uses_stock_model_normalization(self) -> None:
+        """Issue #1090: _render_car_images matches vanilla plates via gui_assets.stock_model
+        (punctuation/spacing/diacritics normalization) in parity with desktop gui_assets.py."""
+        worker_py.clear_caches()
+        game = self.tmp / "norm-plate-game"
+        (game / "Install").mkdir(parents=True)
+        (game / "Install" / "gui.sp").write_bytes(b"gui")
+        (game / "media").mkdir(parents=True)
+        (game / "media" / "Fonts.fchunk").write_bytes(b"fonts")
+        (game / "Locale" / "English").mkdir(parents=True)
+        (game / "Locale" / "English" / "global.fchunk").write_bytes(b"loc")
+
+        vanilla_plate_img = gui_assets.Image(16, 8, bytearray(16 * 8 * 4))
+        vanilla_plate_img.kind = "plate"
+        vanilla_badge_img = gui_assets.Image(16, 16, bytearray(16 * 16 * 4))
+        vanilla_badge_img.kind = "badge"
+        synth_plate_img = gui_assets.Image(12, 6, bytearray(12 * 6 * 4))
+        synth_plate_img.kind = "plate"
+
+        # Vanilla strings use accented "TT RS COUPÉ" while Forza car text has unaccented "TT RS COUPE".
+        makes = {"AUDI": (0x1001, "ID:MAKE")}
+        models = {("AUDI", "TT RS COUP\u00c9"): (0x2002, "ID:MODEL")}
+        seen_compose: list[tuple[object, object]] = []
+
+        def fake_vanilla_glyph(_sheet, _recs, code, kind):
+            if kind == "badge" and code == 0x1001:
+                return vanilla_badge_img
+            if kind == "plate" and code == 0x2002:
+                return vanilla_plate_img
+            return None
+
+        def fake_compose(_rendered, badge, plate, _backdrop):
+            seen_compose.append((badge, plate))
+            return gui_assets.Image(4, 4, bytearray(4 * 4 * 4))
+
+        with (
+            mock.patch.object(worker_py._RENDER_CACHE, "get_template", return_value=b"tpl"),
+            mock.patch.object(worker_py._RENDER_CACHE, "get_ui", return_value=(object(), "ui-k")),
+            mock.patch.object(
+                worker_py._RENDER_CACHE,
+                "get_car_text",
+                return_value={"make": "AUDI", "model": "TT RS COUPE", "family": None, "year": 2010},
+            ),
+            mock.patch.object(worker_py._RENDER_CACHE, "get_logo", return_value=None),
+            mock.patch.object(worker_py._RENDER_CACHE, "get_emblem", return_value=dds()),
+            mock.patch.object(worker_py._RENDER_CACHE, "get_backdrop", return_value=object()),
+            mock.patch.object(worker_py._RENDER_CACHE, "get_fonts", return_value=(object(), {})),
+            mock.patch.object(gui_assets, "read_strings", return_value={1: "stub"}),
+            mock.patch.object(gui_assets, "vanilla_codes", return_value=(makes, models)),
+            mock.patch.object(gui_assets, "vanilla_glyph", side_effect=fake_vanilla_glyph),
+            mock.patch.object(gui_assets, "badge_glyph", return_value=vanilla_badge_img),
+            mock.patch.object(gui_assets, "maker_badge", return_value=vanilla_badge_img),
+            mock.patch.object(gui_assets, "nameplate", return_value=synth_plate_img),
+            mock.patch.object(gui_assets, "render_car", return_value=object()),
+            mock.patch.object(gui_assets, "compose_picture", side_effect=fake_compose),
+            mock.patch.object(gui_assets, "picture_dds", return_value=dds()),
+            mock.patch.object(gui_assets, "preview_rgba", return_value=bytearray(4 * 4 * 4)),
+        ):
+            worker_py._render_car_images(
+                {"media": "AUD_TTRS_10", "game": "FH1", "spool_id": 1},
+                game / "Install" / "dngvehicles.sp",
+                self.tmp / "chunk.bin",
+                game,
+                [],
+                render_picture=True,
+                render_preview_png=False,
+            )
+
+        self.assertEqual(len(seen_compose), 1)
+        self.assertIs(seen_compose[0][0], vanilla_badge_img)
+        self.assertIs(seen_compose[0][1], vanilla_plate_img)
+        worker_py.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

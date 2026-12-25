@@ -487,13 +487,16 @@ class _RenderAssetsCache:
             self.backdrop_key = key
         return self.backdrop
 
-    def get_vanilla_codes(self, locale_eng: Path) -> tuple[dict[str, Any], dict[Any, Any]]:
+    def get_vanilla_codes(
+        self, locale_eng: Path
+    ) -> tuple[dict[str, Any], dict[Any, Any], dict[tuple[str, str], tuple[int, str]]]:
         from dsfforza.game import gui_assets
 
         key = (_path_stamp(locale_eng), _path_stamp(gui_assets.VEHICLE_STATS_LUA))
         if self.codes is None or self.codes_key != key:
             strings = gui_assets.read_strings(locale_eng) if locale_eng.is_file() else {}
-            self.codes = gui_assets.vanilla_codes(strings)
+            makes, models = gui_assets.vanilla_codes(strings)
+            self.codes = (makes, models, gui_assets.normalized_models(models))
             self.codes_key = key
         return self.codes
 
@@ -1588,7 +1591,7 @@ def _render_car_images(
     if render_picture and gui_sp.is_file() and fonts_path.is_file():
         backdrop = _RENDER_CACHE.get_backdrop(gui_sp, dsf, fonts_path)
         locale_eng = game_dir / "Locale" / "English" / "global.fchunk"
-        makes, models = _RENDER_CACHE.get_vanilla_codes(locale_eng)
+        makes, models, norm_models = _RENDER_CACHE.get_vanilla_codes(locale_eng)
         font_sheet, font_records = _RENDER_CACHE.get_fonts(fonts_path)
 
         pic_badge = (
@@ -1596,8 +1599,8 @@ def _render_car_images(
         )
         if pic_badge is None:
             pic_badge = badge_img
-        exact = models.get((group, t["model"]))
-        pic_plate = gui_assets.vanilla_glyph(font_sheet, font_records, exact[0], "plate") if exact else None
+        stock = gui_assets.stock_model(models, group, t["model"], norm_models)
+        pic_plate = gui_assets.vanilla_glyph(font_sheet, font_records, stock[0], "plate") if stock else None
         if pic_plate is None:
             pic_plate = plate_img
 
@@ -2105,7 +2108,7 @@ def _seed_staging(game_dir: Path, stage_dir: Path) -> set[str]:
     Returns the set of car keys whose `emblem.dds` was seeded as a 0-byte stub (real bytes live
     in `game_dir` and are read on demand by `_with_staged_emblems()`).
     """
-    from dsfforza.build import car_manager
+    from dsfforza.build import car_manager, traffic
 
     stage_dir.mkdir(parents=True, exist_ok=True)
     stub_files = _staging_stub_files(game_dir)
@@ -2136,6 +2139,12 @@ def _seed_staging(game_dir: Path, stage_dir: Path) -> set[str]:
         plugin_dst = stage_dir / car_manager.PLUGIN
         plugin_dst.parent.mkdir(parents=True, exist_ok=True)
         _link_or_copy(plugin_src, plugin_dst)
+
+    ini_src = game_dir / traffic.PLUGIN_INI
+    if ini_src.is_file():
+        ini_dst = stage_dir / traffic.PLUGIN_INI
+        ini_dst.parent.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(ini_src, ini_dst)
 
     return seeded_emblem_keys
 
@@ -2368,6 +2377,29 @@ def _collect_compat_emblem_ops(stage_dir: Path, game_dir: Path | None) -> tuple[
     return written, deleted
 
 
+def _collect_traffic_ops(stage_dir: Path, game_dir: Path | None) -> tuple[list[str], list[str]]:
+    """Collect writes and stale deletions for `dsfcars/traffic/*` files."""
+    traffic_rel = Path("dsfcars") / "traffic"
+    stage_traffic = stage_dir / traffic_rel
+    written = (
+        [f.relative_to(stage_dir).as_posix() for f in sorted(stage_traffic.rglob("*")) if f.is_file()]
+        if stage_traffic.is_dir()
+        else []
+    )
+    if game_dir is None:
+        return written, []
+    src_traffic = game_dir / traffic_rel
+    if not src_traffic.is_dir():
+        return written, []
+    written_set = set(written)
+    deleted = [
+        f.relative_to(game_dir).as_posix()
+        for f in sorted(src_traffic.rglob("*"))
+        if f.is_file() and f.relative_to(game_dir).as_posix() not in written_set
+    ]
+    return written, deleted
+
+
 def _collect_staged_writes(
     stage_dir: Path,
     installed_full_keys: set[str],
@@ -2375,7 +2407,7 @@ def _collect_staged_writes(
     game_dir: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """List relative paths in `stage_dir` to write to the game folder, and paths to delete."""
-    from dsfforza.build import car_gui, car_manager
+    from dsfforza.build import car_gui, car_manager, traffic
 
     writes: list[str] = []
     deletes: list[str] = [f"dsfcars/cars/{k}" for k in sorted(removed_keys)]
@@ -2388,10 +2420,9 @@ def _collect_staged_writes(
         car_gui.PICTURES_LIST,
         car_gui.STRINGS_LIST,
         car_gui.GLYPHS_LIST,
+        traffic.TRAFFIC_LUA,
     ]
-    for rel in always_files:
-        if (stage_dir / rel).is_file():
-            writes.append(rel.as_posix())
+    writes.extend(rel.as_posix() for rel in always_files if (stage_dir / rel).is_file())
 
     compat_writes, compat_deletes = _collect_compat_emblem_ops(stage_dir, game_dir)
     writes.extend(compat_writes)
@@ -2400,18 +2431,21 @@ def _collect_staged_writes(
     for key in sorted(installed_full_keys):
         car_folder = stage_dir / car_manager.CARS_DIR / key
         if car_folder.is_dir():
-            for f in sorted(car_folder.rglob("*")):
-                if f.is_file():
-                    writes.append(f.relative_to(stage_dir).as_posix())
+            writes.extend(f.relative_to(stage_dir).as_posix() for f in sorted(car_folder.rglob("*")) if f.is_file())
 
-    for subtree in (car_gui.GENERATED, Path("dsfcars") / "traffic"):
-        root = stage_dir / subtree
-        if root.is_dir():
-            for f in sorted(root.rglob("*")):
-                if f.is_file():
-                    writes.append(f.relative_to(stage_dir).as_posix())
+    generated_root = stage_dir / car_gui.GENERATED
+    generated_writes = (
+        [f.relative_to(stage_dir).as_posix() for f in sorted(generated_root.rglob("*")) if f.is_file()]
+        if generated_root.is_dir()
+        else []
+    )
+    writes.extend(generated_writes)
 
-    if not (stage_dir / car_gui.GENERATED).is_dir():
+    traffic_writes, traffic_deletes = _collect_traffic_ops(stage_dir, game_dir)
+    writes.extend(traffic_writes)
+    deletes.extend(traffic_deletes)
+
+    if not generated_writes:
         deletes.append(car_gui.GENERATED.as_posix())
     for optional_file in (car_gui.HUD_LUA, car_gui.PICTURES_LIST, car_gui.STRINGS_LIST, car_gui.GLYPHS_LIST):
         if not (stage_dir / optional_file).is_file():

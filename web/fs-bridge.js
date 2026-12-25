@@ -44,12 +44,32 @@ const BASE_WORKER_FILES = [
   "Install/dngvehicles.sp",
   "Install/gui.sp",
   "media/ScriptsLuaScripts.fchunk",
+  "media/san_franciscoAI.fchunk",
   "media/Fonts.fchunk",
   "media/SfxMisc.fchunk",
   "media/WWiseDefault.pck",
   "plugins/dsfcars.asi",
+  "plugins/dsfcars.ini",
   "dsfcars/cars/manager.json",
 ];
+
+function isCompatEmblemFile(name) {
+  const low = String(name).toLowerCase();
+  return low.startsWith("emblem_compat_") && low.endsWith(".dds");
+}
+
+async function writeFileHandleAtomically(handle, data) {
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(data);
+    await writable.close();
+  } catch (err) {
+    if (typeof writable.abort === "function") {
+      await writable.abort().catch(() => {});
+    }
+    throw err;
+  }
+}
 
 function parseDsfcarsCapabilities(bytes) {
   const mLen = DSFCARS_CAPABILITIES_MARKER.length;
@@ -411,12 +431,7 @@ export class DirectoryGameSource {
       }
     }
     const handle = await dir.getFileHandle(fileName, { create: true });
-    const writable = await handle.createWritable();
-    try {
-      await writable.write(data);
-    } finally {
-      await writable.close();
-    }
+    await writeFileHandleAtomically(handle, data);
   }
 
   async _ensureCarsDir() {
@@ -463,12 +478,7 @@ export class DirectoryGameSource {
       await Promise.all(
         list.map(async ([fileName, data]) => {
           const handle = await carDir.getFileHandle(fileName, { create: true });
-          const writable = await handle.createWritable();
-          try {
-            await writable.write(data);
-          } finally {
-            await writable.close();
-          }
+          await writeFileHandleAtomically(handle, data);
           if (String(fileName).toLowerCase() === CAR_PICTURE_FILE) {
             pictureHandle = handle;
           }
@@ -556,12 +566,7 @@ export class DirectoryGameSource {
       const settled = await Promise.allSettled(
         list.map(async ([fileName, data]) => {
           const handle = await stageDir.getFileHandle(fileName, { create: true });
-          const writable = await handle.createWritable();
-          try {
-            await writable.write(data);
-          } finally {
-            await writable.close();
-          }
+          await writeFileHandleAtomically(handle, data);
         }),
       );
       const rejected = settled.find((r) => r.status === "rejected");
@@ -632,6 +637,19 @@ export class DirectoryGameSource {
       );
       const { pictureStamp } = await this.writeCarFiles(key, entries);
       if (pictureStamp) stamps.set(key, pictureStamp);
+      const keepLower = new Set(entries.map(([name]) => String(name).toLowerCase()));
+      const carDir = await this._getCarDir(key);
+      if (carDir && typeof carDir.entries === "function" && typeof carDir.removeEntry === "function") {
+        const stale = [];
+        for await (const [existingName, existingHandle] of carDir.entries()) {
+          if (!keepLower.has(existingName.toLowerCase())) {
+            stale.push([existingName, existingHandle.kind === "directory"]);
+          }
+        }
+        for (const [staleName, isDir] of stale) {
+          await carDir.removeEntry(staleName, { recursive: isDir });
+        }
+      }
       await this.removePath(`dsfcars/.staging/${sid}/${key}`);
     }
     await this._removeEmptyDir("dsfcars/.staging", sid);
@@ -749,32 +767,46 @@ export class DirectoryGameSource {
         this._carDirHandles.clear();
         const policy = await resolveCarImagePolicy(includeCarImages, asiFile);
         const carDirs = [];
+        const compatHandles = [];
         for await (const [carKey, handle] of carsDir.entries()) {
           if (handle.kind === "directory") {
             carDirs.push([carKey, handle]);
             this._carDirHandles.set(carKey.toLowerCase(), handle);
+          } else if (handle.kind === "file" && isCompatEmblemFile(carKey)) {
+            compatHandles.push([carKey.toLowerCase(), handle]);
           }
         }
-        const perCar = await mapWithConcurrency(carDirs, concurrency, async ([carKey, handle]) => {
-          if (!policy.includeImages) {
-            const manifestHandle = await findChildCaseInsensitive(handle, CAR_MANIFEST_FILE, "file");
-            return manifestHandle
-              ? [{ path: `dsfcars/cars/${carKey}/${CAR_MANIFEST_FILE}`, file: await manifestHandle.getFile() }]
-              : [];
-          }
-          const entries = [];
-          for await (const [fname, fhandle] of handle.entries()) {
-            if (fhandle.kind !== "file") continue;
-            const low = fname.toLowerCase();
-            if (!LIGHTWEIGHT_CAR_FILES.has(low)) continue;
-            const file = shouldStubCarFile(low, policy) ? new File([], low) : await fhandle.getFile();
-            entries.push({ path: `dsfcars/cars/${carKey}/${low}`, file });
-          }
-          return entries;
-        });
+        const [perCar, compatFiles] = await Promise.all([
+          mapWithConcurrency(carDirs, concurrency, async ([carKey, handle]) => {
+            if (!policy.includeImages) {
+              const manifestHandle = await findChildCaseInsensitive(handle, CAR_MANIFEST_FILE, "file");
+              return manifestHandle
+                ? [{ path: `dsfcars/cars/${carKey}/${CAR_MANIFEST_FILE}`, file: await manifestHandle.getFile() }]
+                : [];
+            }
+            const entries = [];
+            for await (const [fname, fhandle] of handle.entries()) {
+              if (fhandle.kind !== "file") continue;
+              const low = fname.toLowerCase();
+              if (!LIGHTWEIGHT_CAR_FILES.has(low)) continue;
+              const file = shouldStubCarFile(low, policy) ? new File([], low) : await fhandle.getFile();
+              entries.push({ path: `dsfcars/cars/${carKey}/${low}`, file });
+            }
+            return entries;
+          }),
+          policy.includeImages && compatHandles.length
+            ? Promise.all(
+                compatHandles.map(async ([low, fhandle]) => ({
+                  path: `dsfcars/cars/${low}`,
+                  file: await fhandle.getFile(),
+                })),
+              )
+            : Promise.resolve([]),
+        ]);
         for (const entries of perCar) {
           for (const item of entries) files.push(item);
         }
+        for (const item of compatFiles) files.push(item);
       } else {
         this.invalidateCarHandleCache();
       }
@@ -950,6 +982,15 @@ export class FileListGameSource {
       const parts = rel.split("/");
       if (parts.length === 3 && parts[0].toLowerCase() === "locale" && parts[2].toLowerCase() === "global.fchunk") {
         files.push({ path: `Locale/${parts[1]}/global.fchunk`, file });
+      } else if (
+        includeCars &&
+        policy.includeImages &&
+        parts.length === 3 &&
+        parts[0].toLowerCase() === "dsfcars" &&
+        parts[1].toLowerCase() === "cars" &&
+        isCompatEmblemFile(parts[2])
+      ) {
+        files.push({ path: `dsfcars/cars/${parts[2].toLowerCase()}`, file });
       } else if (
         includeCars &&
         parts.length === 4 &&

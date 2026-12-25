@@ -172,6 +172,9 @@ const state = {
   cancelRequested: false,
   busy: false,
   checklistBusy: false,
+  checklistGeneration: 0,
+  checklistInFlight: null,
+  installingTextRuntime: false,
   accelerated: false,
   status: "",
   source: "",
@@ -469,8 +472,8 @@ async function getDiscoveryWorker() {
       const initRes = await worker.ensureInit(state.manifest);
       updateRuntimePills(initRes?.runtime);
     } catch (err) {
-      setIndicator(dom.pillPyodide, "warn", "Failed to start");
       if (state.discoveryWorker === worker) {
+        setIndicator(dom.pillPyodide, "warn", "Failed to start");
         worker.terminate();
         state.discoveryWorker = null;
       }
@@ -575,30 +578,35 @@ async function runOperation(task) {
 }
 
 async function rescan() {
+  const gs = state.gameSource;
+  if (!gs) return;
   state.lastPrewarmSig = null;
-  state.gameSource?.invalidateCarHandleCache?.();
+  gs.invalidateCarHandleCache?.();
   clearCarThumbs();
   prebootDiscoveryWorker();
   const [checklist, autoForza] = await Promise.all([
-    runRuntimeChecklist(),
-    state.gameSource.scanForzaSources(),
+    runRuntimeChecklist({ force: true }),
+    gs.scanForzaSources(),
   ]);
+  if (state.gameSource !== gs) return;
   state.autoForza = autoForza;
   renderSources();
   await refreshRoster(checklist);
 }
 
 async function refreshRoster(checklist) {
-  if (checklist.gameValid) return runDiscover();
+  if (checklist?.gameValid) return runDiscover();
   state.roster = [];
   populateMakeFilter();
   applyFilters();
 }
 
-async function recheck() {
+async function recheck({ force = false } = {}) {
+  const gs = state.gameSource;
+  if (!gs) return;
   const previous = state.checklist?.gameValid;
-  const checklist = await runRuntimeChecklist();
-  if (checklist && previous !== checklist.gameValid && !state.discovering && !state.building) {
+  const checklist = await runRuntimeChecklist({ force });
+  if (checklist && state.gameSource === gs && previous !== checklist.gameValid && !state.discovering && !state.building) {
     await runOperation(() => refreshRoster(checklist));
   }
 }
@@ -617,6 +625,10 @@ async function onGameSourceSelected(gameSource) {
   state.lastPrewarmSig = null;
   state.discoveryWorker?.invalidateMount();
   clearCarThumbs();
+  state.checklistGeneration++;
+  state.checklistInFlight = null;
+  state.checklistBusy = false;
+  state.installingTextRuntime = false;
   state.gameSource = gameSource;
   state.autoForza = [];
   state.roster = [];
@@ -651,26 +663,53 @@ async function onGameSourceSelected(gameSource) {
 
 // --- Step 2: Runtime & Game Integrity Checklist ---------------------------------------------
 
-async function runRuntimeChecklist() {
-  if (!state.gameSource || state.checklistBusy) return state.checklist;
+async function runRuntimeChecklist({ force = false } = {}) {
+  const gs = state.gameSource;
+  if (!gs) return null;
+  if (
+    !force &&
+    state.checklistInFlight &&
+    state.checklistInFlight.gameSource === gs &&
+    state.checklistInFlight.gen === state.checklistGeneration
+  ) {
+    return state.checklistInFlight.promise;
+  }
+  const gen = ++state.checklistGeneration;
   const firstCheck = !state.checklist;
   state.checklistBusy = true;
   dom.btnRecheck.disabled = true;
   dom.btnRecheck.textContent = "Checking…";
-  try {
-    const res = await checkGameRuntime(state.gameSource, state.manifest, msg => {
-      $("runtime-status").title = msg;
-    });
-    state.checklist = res;
-    renderChecklist(res);
-    if (firstCheck && !res.ok) dom.sectionChecklist.showModal();
-    return res;
-  } finally {
-    state.checklistBusy = false;
-    dom.btnRecheck.disabled = false;
-    dom.btnRecheck.textContent = "Re-check";
-    $("runtime-status").title = "Runtime setup";
-  }
+  const promise = (async () => {
+    try {
+      const res = await checkGameRuntime(gs, state.manifest, (msg) => {
+        if (gen === state.checklistGeneration && state.gameSource === gs) {
+          $("runtime-status").title = msg;
+        }
+      });
+      if (gen !== state.checklistGeneration || state.gameSource !== gs) {
+        return null;
+      }
+      state.checklist = res;
+      renderChecklist(res);
+      if (firstCheck && !res.ok) dom.sectionChecklist.showModal();
+      return res;
+    } catch (err) {
+      if (gen !== state.checklistGeneration || state.gameSource !== gs) {
+        return null;
+      }
+      throw err;
+    } finally {
+      if (gen === state.checklistGeneration) {
+        state.checklistBusy = false;
+        state.checklistInFlight = null;
+        dom.btnRecheck.disabled = false;
+        dom.btnRecheck.textContent = "Re-check";
+        $("runtime-status").title = "Runtime setup";
+      }
+    }
+  })();
+  state.checklistInFlight = { gen, gameSource: gs, promise };
+  return promise;
 }
 
 function checklistRowMeta(item, res, writable) {
@@ -857,33 +896,39 @@ function showFeedback(message, kind) {
 }
 
 async function handleInstallTextRuntime() {
-  if (!state.gameSource || !state.manifest || state.checklistBusy || state.building) return;
-  state.checklistBusy = true;
+  const gs = state.gameSource;
+  if (!gs || !state.manifest || state.installingTextRuntime || state.checklistBusy || state.building) return;
+  state.installingTextRuntime = true;
   const buttons = [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")];
   for (const b of buttons) {
     b.disabled = true;
     if (b.hasAttribute("data-install-text")) b.textContent = "Installing…";
   }
   try {
-    if (state.gameSource.writable) {
-      const written = await installTextRuntimeFiles(state.gameSource, state.manifest);
+    if (gs.writable) {
+      const written = await installTextRuntimeFiles(gs, state.manifest);
+      if (state.gameSource !== gs) return;
       appendLog(`Installed text runtime files: ${written.join(", ")}`);
-      showFeedback(`Installed Lua & INI into ${state.gameSource.name}.`, "ok");
-      state.checklistBusy = false;
-      await runRuntimeChecklist();
+      showFeedback(`Installed Lua & INI into ${gs.name}.`, "ok");
+      await runRuntimeChecklist({ force: true });
     } else {
-      const files = await buildTextRuntimeFiles(state.gameSource, state.manifest);
+      const files = await buildTextRuntimeFiles(gs, state.manifest);
+      if (state.gameSource !== gs) return;
       const blob = buildStoredZipBlob(files.map((f) => ({ path: f.path, data: f.content })));
       triggerDownload(blob, "dsfcars-lua-ini.zip");
       showFeedback("Downloaded dsfcars-lua-ini.zip. Extract it into your Driver: San Francisco folder.", "ok");
     }
   } catch (err) {
-    showFeedback(`Failed to install Lua & INI files: ${err.message}`, "err");
+    if (state.gameSource === gs) {
+      showFeedback(`Failed to install Lua & INI files: ${err.message}`, "err");
+    }
   } finally {
-    state.checklistBusy = false;
-    const enabled = Boolean(state.checklist?.gameValid && state.manifest);
-    for (const b of [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")]) {
-      b.disabled = !enabled;
+    if (state.gameSource === gs) {
+      state.installingTextRuntime = false;
+      const enabled = Boolean(state.checklist?.gameValid && state.manifest);
+      for (const b of [dom.btnReinstallTextRuntime, ...dom.checklistGrid.querySelectorAll("[data-install-text]")]) {
+        b.disabled = !enabled;
+      }
     }
   }
 }
@@ -891,7 +936,7 @@ async function handleInstallTextRuntime() {
 // Auto re-check when returning to the browser tab after dropping .asi/.dll files.
 let focusTimer = null;
 window.addEventListener("focus", () => {
-  if (!state.gameSource || state.building || state.checklistBusy) return;
+  if (!state.gameSource || state.building || state.busy || state.checklistBusy || state.installingTextRuntime) return;
   clearTimeout(focusTimer);
   focusTimer = setTimeout(() => {
     recheck().catch(err => showFeedback(err.message, "err"));
@@ -2098,7 +2143,7 @@ async function startBuild() {
       try {
         const written = await installTextRuntimeFiles(state.gameSource, state.manifest);
         appendLog(`[runtime] Installed ${written.join(", ")}`);
-        await runRuntimeChecklist();
+        await runRuntimeChecklist({ force: true });
       } catch (err) {
         appendLog(`[runtime] Warning: could not auto-install Lua/INI: ${err.message}`);
       }
@@ -2762,7 +2807,7 @@ function wireEvents() {
   dom.btnRescan.addEventListener("click", () => runOperation(rescan));
   dom.btnRecheck.addEventListener("click", () => {
     clearSha256Cache();
-    recheck().catch(err => showFeedback(err.message, "err"));
+    recheck({ force: true }).catch(err => showFeedback(err.message, "err"));
   });
   dom.alertRuntimeOpen.addEventListener("click", () => dom.sectionChecklist.showModal());
   dom.btnReinstallTextRuntime.addEventListener("click", () => handleInstallTextRuntime());
@@ -2783,6 +2828,8 @@ function wireEvents() {
   }
 
   dom.btnClearCache.addEventListener("click", async () => {
+    if (dom.btnClearCache.disabled) return;
+    dom.btnClearCache.disabled = true;
     try {
       clearSha256Cache();
       buildWorkerPool.terminateAll();
@@ -2792,9 +2839,19 @@ function wireEvents() {
       state.discoveryWorker?.invalidateMount();
       if (state.discoveryWorker?.initialized) {
         await state.discoveryWorker.call("clearCache", {});
-      } else if (navigator.storage?.getDirectory) {
-        const root = await navigator.storage.getDirectory();
-        await root.removeEntry("dsfforza-web-cache-v1", { recursive: true }).catch(() => {});
+      } else {
+        const prebooting = state.discoveryWorker;
+        if (prebooting) {
+          state.discoveryWorker = null;
+          prebooting.terminate();
+        }
+        if (navigator.storage?.getDirectory) {
+          const root = await navigator.storage.getDirectory();
+          await root.removeEntry("dsfforza-web-cache-v1", { recursive: true }).catch(() => {});
+        }
+        if (prebooting && state.manifest) {
+          prebootDiscoveryWorker();
+        }
       }
       await thumbCache.clearAll();
       clearCarThumbs();
@@ -2802,6 +2859,8 @@ function wireEvents() {
       showBanner(dom.globalBanner, "Cleared browser OPFS shared cache and thumbnail cache.", "ok");
     } catch (err) {
       showBanner(dom.globalBanner, `Could not clear cache: ${err.message}`, "err");
+    } finally {
+      dom.btnClearCache.disabled = false;
     }
   });
 

@@ -3909,12 +3909,14 @@ assert.equal(stampsA.has("forza.fh1.CarA"), true);
 assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "sp-A");
 assert.equal(await dec("dsfcars/.staging/build-B/forza.fh1.CarA/car.sp"), "sp-B");
 
-// Commit B promotes sp-B and removes empty .staging cleanly.
+// Commit B promotes sp-B (without picture.dds), prunes stale picture.dds from the live car dir,
+// and removes empty .staging cleanly.
 await srcB.commitStagedCarFiles(["forza.fh1.CarA"], {{
   stageId: "build-B",
   expectedCarSpSha256: new Map([["forza.fh1.CarA", shaB]]),
 }});
 assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/car.sp"), "sp-B");
+assert.equal(await dec("dsfcars/cars/forza.fh1.CarA/picture.dds"), null, "stale picture.dds must be pruned on upgrade");
 assert.equal(await src.exists("dsfcars/.staging"), false);
 
 // 3. Committing missing staged files rejects explicitly instead of silently succeeding.
@@ -4000,6 +4002,362 @@ assert.equal(await failSrc.exists("dsfcars/.staging/build-concurrent-B/forza.fh1
 """
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_writable_stream_aborts_instead_of_committing_on_write_error(self) -> None:
+        """Issue #1086: writeFile, writeCarFiles, writeStagedCarFiles, and worker.js opfsWriteFile
+        must call abort() (never close()) when writable.write() rejects, preserving live files
+        and propagating the original write error."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        worker_url = (REPO / "web" / "worker.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ DirectoryGameSource }} from {json.dumps(fs_bridge_url)};
+import {{ syncSubsetToOpfsNoMtimes }} from {json.dumps(worker_url)};
+
+function makeSwapDir(name, failPredicate) {{
+  const dirs = new Map();
+  const files = new Map();
+  const events = [];
+  const makeNode = (dirName, prefix) => {{
+    const localDirs = new Map();
+    const localFiles = new Map();
+    const node = {{
+      kind: "directory",
+      name: dirName,
+      _dirs: localDirs,
+      _files: localFiles,
+      async getDirectoryHandle(child, opts = {{}}) {{
+        if (localDirs.has(child)) return localDirs.get(child);
+        if (opts.create) {{
+          const d = makeNode(child, prefix ? `${{prefix}}/${{child}}` : child);
+          localDirs.set(child, d);
+          return d;
+        }}
+        const err = new Error("NotFoundError: " + child);
+        err.name = "NotFoundError";
+        throw err;
+      }},
+      async getFileHandle(child, opts = {{}}) {{
+        const rel = prefix ? `${{prefix}}/${{child}}` : child;
+        if (!localFiles.has(child)) {{
+          if (!opts.create) {{
+            const err = new Error("NotFoundError: " + child);
+            err.name = "NotFoundError";
+            throw err;
+          }}
+          localFiles.set(child, {{ bytes: new Uint8Array(0), lastModified: 1 }});
+        }}
+        return {{
+          kind: "file",
+          name: child,
+          async getFile() {{
+            const rec = localFiles.get(child);
+            return {{
+              name: child,
+              size: rec.bytes.byteLength,
+              lastModified: rec.lastModified,
+              async arrayBuffer() {{ return rec.bytes.slice().buffer; }},
+            }};
+          }},
+          async createWritable() {{
+            // File System Access API swap-file semantics: close() commits swap over live file,
+            // abort() discards swap without touching live file.
+            let swap = new Uint8Array(0);
+            return {{
+              async write(data) {{
+                if (failPredicate(rel)) {{
+                  throw new DOMException("Quota exceeded for " + rel, "QuotaExceededError");
+                }}
+                swap = new Uint8Array(data);
+              }},
+              async close() {{
+                events.push({{ op: "close", rel }});
+                localFiles.set(child, {{ bytes: swap, lastModified: 2 }});
+              }},
+              async abort() {{
+                events.push({{ op: "abort", rel }});
+                // Even if abort() rejects, the original write error must not be masked.
+                throw new Error("abort cleanup failed");
+              }},
+            }};
+          }},
+        }};
+      }},
+      async removeEntry(child) {{
+        localDirs.delete(child);
+        localFiles.delete(child);
+      }},
+      async *entries() {{
+        for (const [k, d] of localDirs.entries()) yield [k, d];
+        for (const [k] of localFiles.entries()) yield [k, await node.getFileHandle(k)];
+      }},
+    }};
+    return node;
+  }};
+  const root = makeNode(name, "");
+  root._events = events;
+  return root;
+}}
+
+const enc = (s) => new TextEncoder().encode(s);
+const dec = async (src, rel) => new TextDecoder().decode(await (await src.getFile(rel)).arrayBuffer());
+
+// 1-3. DirectoryGameSource: writeFile, writeCarFiles, writeStagedCarFiles
+let failRel = null;
+const root = makeSwapDir("Game", (rel) => rel === failRel);
+const src = new DirectoryGameSource(root, "readwrite");
+await src.writeFile("dsfcars/cars/manager.json", enc("LIVE-MANAGER"));
+await src.writeCarFiles("forza.fh1.CarA", new Map([["car.sp", enc("LIVE-SP")], ["car.json", enc("LIVE-JSON")]]));
+root._events.length = 0;
+
+// writeFile write failure must abort, never close, preserve LIVE-MANAGER, and propagate QuotaExceededError.
+failRel = "dsfcars/cars/manager.json";
+await assert.rejects(() => src.writeFile("dsfcars/cars/manager.json", enc("NEW")), /Quota exceeded/);
+assert.equal(await dec(src, "dsfcars/cars/manager.json"), "LIVE-MANAGER");
+assert.deepEqual(root._events, [{{ op: "abort", rel: "dsfcars/cars/manager.json" }}]);
+
+// writeCarFiles write failure must abort, never close, preserve LIVE-SP.
+root._events.length = 0;
+failRel = "dsfcars/cars/forza.fh1.CarA/car.sp";
+await assert.rejects(
+  () => src.writeCarFiles("forza.fh1.CarA", new Map([["car.sp", enc("TRUNC")]])),
+  /Quota exceeded/,
+);
+assert.equal(await dec(src, "dsfcars/cars/forza.fh1.CarA/car.sp"), "LIVE-SP");
+assert.deepEqual(root._events, [{{ op: "abort", rel: "dsfcars/cars/forza.fh1.CarA/car.sp" }}]);
+
+// writeStagedCarFiles write failure must abort, never close, and propagate original error.
+root._events.length = 0;
+failRel = "dsfcars/.staging/s1/forza.fh1.CarA/car.sp";
+await assert.rejects(
+  () => src.writeStagedCarFiles("forza.fh1.CarA", new Map([["car.sp", enc("TRUNC")]]), "s1"),
+  /Quota exceeded/,
+);
+assert.deepEqual(root._events, [{{ op: "abort", rel: "dsfcars/.staging/s1/forza.fh1.CarA/car.sp" }}]);
+
+// 4. worker.js opfsWriteFile createWritable() fallback branch (no createSyncAccessHandle)
+let opfsFail = false;
+const opfsRoot = makeSwapDir("opfs", (rel) => opfsFail && rel === "cache/host-survey.json");
+const cacheDir = await opfsRoot.getDirectoryHandle("cache", {{ create: true }});
+const seedHandle = await cacheDir.getFileHandle("host-survey.json", {{ create: true }});
+const seedW = await seedHandle.createWritable();
+await seedW.write(enc("LIVE-OPFS"));
+await seedW.close();
+opfsRoot._events.length = 0;
+
+const memfs = {{
+  files: new Map([["/repo/out/cache/host-survey.json", enc("NEW-OPFS")]]),
+  stat(p) {{
+    const b = this.files.get(p);
+    if (!b) throw new Error("ENOENT");
+    return {{ mode: 0o100644, mtime: new Date(1000), size: b.byteLength }};
+  }},
+  isFile(mode) {{ return (mode & 0o170000) === 0o100000; }},
+  readFile(p) {{ return this.files.get(p); }},
+}};
+opfsFail = true;
+await assert.rejects(
+  () => syncSubsetToOpfsNoMtimes(memfs, ["cache/host-survey.json"], [], opfsRoot),
+  /Quota exceeded/,
+);
+assert.deepEqual(opfsRoot._events, [{{ op: "abort", rel: "cache/host-survey.json" }}]);
+const stillLive = new TextDecoder().decode(await (await (await cacheDir.getFileHandle("host-survey.json")).getFile()).arrayBuffer());
+assert.equal(stillLive, "LIVE-OPFS");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_collect_worker_files_mounts_traffic_ai_ini_and_compat_emblems(self) -> None:
+        """Issues #1087 & #1090: both DirectoryGameSource and FileListGameSource mount
+        media/san_franciscoAI.fchunk, plugins/dsfcars.ini, and dsfcars/cars/emblem_compat_*.dds."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        fs_bridge_url = (REPO / "web" / "fs-bridge.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{ DirectoryGameSource, FileListGameSource }} from {json.dumps(fs_bridge_url)};
+
+function makeFileHandle(name, content) {{
+  const bytes = new TextEncoder().encode(content);
+  return {{
+    kind: "file",
+    name,
+    async getFile() {{ return new File([bytes], name, {{ lastModified: 1700000000000 }}); }},
+  }};
+}}
+function makeDirHandle(name, children) {{
+  const map = new Map(Object.entries(children));
+  return {{
+    kind: "directory",
+    name,
+    async getFileHandle(c) {{
+      const h = map.get(c);
+      if (!h || h.kind !== "file") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async getDirectoryHandle(c) {{
+      const h = map.get(c);
+      if (!h || h.kind !== "directory") throw new DOMException("not found", "NotFoundError");
+      return h;
+    }},
+    async *entries() {{ for (const e of map.entries()) yield e; }},
+  }};
+}}
+
+const dirSrc = new DirectoryGameSource(
+  makeDirHandle("DSF", {{
+    media: makeDirHandle("media", {{
+      "san_franciscoAI.fchunk": makeFileHandle("san_franciscoAI.fchunk", "AIEX"),
+    }}),
+    plugins: makeDirHandle("plugins", {{
+      "dsfcars.asi": makeFileHandle("dsfcars.asi", "MZ\\0DSFCARS-CAPABILITIES: archive.gui_pictures hud.fonts\\0"),
+      "dsfcars.ini": makeFileHandle("dsfcars.ini", "[traffic]\\nruntime_pool=0\\n"),
+    }}),
+    dsfcars: makeDirHandle("dsfcars", {{
+      cars: makeDirHandle("cars", {{
+        "manager.json": makeFileHandle("manager.json", "{{}}"),
+        "emblem_compat_1.dds": makeFileHandle("emblem_compat_1.dds", "DDS1"),
+        "EMBLEM_COMPAT_2.DDS": makeFileHandle("EMBLEM_COMPAT_2.DDS", "DDS2"),
+        "unrelated.dds": makeFileHandle("unrelated.dds", "SKIP"),
+        "forza.fh1.CarA": makeDirHandle("forza.fh1.CarA", {{
+          "car.json": makeFileHandle("car.json", "{{}}"),
+        }}),
+      }}),
+    }}),
+  }}),
+  "readwrite",
+);
+
+function mkListFile(relPath, text) {{
+  const f = new File([text], relPath.split("/").pop());
+  Object.defineProperty(f, "webkitRelativePath", {{ value: `DSF/${{relPath}}` }});
+  return f;
+}}
+const listSrc = new FileListGameSource([
+  mkListFile("media/san_franciscoAI.fchunk", "AIEX"),
+  mkListFile("plugins/dsfcars.asi", "MZ\\0DSFCARS-CAPABILITIES: archive.gui_pictures hud.fonts\\0"),
+  mkListFile("plugins/dsfcars.ini", "[traffic]\\nruntime_pool=0\\n"),
+  mkListFile("dsfcars/cars/manager.json", "{{}}"),
+  mkListFile("dsfcars/cars/emblem_compat_1.dds", "DDS1"),
+  mkListFile("dsfcars/cars/EMBLEM_COMPAT_2.DDS", "DDS2"),
+  mkListFile("dsfcars/cars/unrelated.dds", "SKIP"),
+  mkListFile("dsfcars/cars/forza.fh1.CarA/car.json", "{{}}"),
+]);
+
+for (const [label, src] of [["DirectoryGameSource", dirSrc], ["FileListGameSource", listSrc]]) {{
+  const auto = new Set((await src.collectWorkerFiles({{ includeCarImages: "auto" }})).map((f) => f.path));
+  assert.ok(auto.has("media/san_franciscoAI.fchunk"), `${{label}}: missing san_franciscoAI.fchunk`);
+  assert.ok(auto.has("plugins/dsfcars.ini"), `${{label}}: missing dsfcars.ini`);
+  assert.ok(auto.has("dsfcars/cars/emblem_compat_1.dds"), `${{label}}: missing emblem_compat_1.dds`);
+  assert.ok(auto.has("dsfcars/cars/emblem_compat_2.dds"), `${{label}}: missing normalized emblem_compat_2.dds`);
+  assert.ok(!auto.has("dsfcars/cars/unrelated.dds"), `${{label}}: must not mount unrelated top-level dds`);
+
+  // includeCarImages: false skips compat emblems, includeCars: false skips all dsfcars/cars/*.
+  const noImgs = new Set((await src.collectWorkerFiles({{ includeCarImages: false }})).map((f) => f.path));
+  assert.ok(!noImgs.has("dsfcars/cars/emblem_compat_1.dds"), `${{label}}: skip compat emblems when includeCarImages=false`);
+  const noCars = new Set((await src.collectWorkerFiles({{ includeCars: false }})).map((f) => f.path));
+  assert.ok(!noCars.has("dsfcars/cars/emblem_compat_1.dds"), `${{label}}: skip compat emblems when includeCars=false`);
+  assert.ok(noCars.has("media/san_franciscoAI.fchunk"), `${{label}}: keep san_franciscoAI.fchunk`);
+  assert.ok(noCars.has("plugins/dsfcars.ini"), `${{label}}: keep dsfcars.ini`);
+}}
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+    def test_dds_decode_main_thread_serializes_concurrent_fallback_and_races(self) -> None:
+        """Issue #1088: concurrent main-thread DDS decodes must not race on sharedMainCanvas /
+        sharedMainImageData across async WebP->PNG convertToBlob fallback; worker.js must not
+        publish py before init finishes; app.js guards checklist generation and preboot cache clear."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        from dsfforza.formats import dds as dds_fmt
+
+        red_dds = dds_fmt.dds_file(bytes([255, 0, 0, 255] * 16), 4, 4, mips=1, fourcc=b"DXT5")
+        blue_dds = dds_fmt.dds_file(bytes([0, 0, 255, 255] * 16), 4, 4, mips=1, fourcc=b"DXT5")
+        dds_decode_url = (REPO / "web" / "dds-decode.js").resolve().as_uri()
+
+        script = f"""
+import assert from "node:assert/strict";
+
+const toBuf = (hex) => {{
+  const b = Buffer.from(hex, "hex");
+  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+}};
+const redHex = {json.dumps(red_dds.hex())};
+const blueHex = {json.dumps(blue_dds.hex())};
+
+let inFlightEncodes = 0;
+let maxInFlightEncodes = 0;
+globalThis.ImageData = class ImageData {{
+  constructor(data, width, height) {{ this.data = data; this.width = width; this.height = height; }}
+}};
+globalThis.OffscreenCanvas = class OffscreenCanvas {{
+  constructor(w, h) {{ this.width = w; this.height = h; this.lastPixel = null; }}
+  getContext() {{
+    const canvas = this;
+    return {{
+      putImageData(imgData) {{
+        // Snapshot the current first pixel placed onto the shared canvas.
+        canvas.lastPixel = Array.from(imgData.data.subarray(0, 4));
+      }},
+    }};
+  }}
+  async convertToBlob(opts) {{
+    inFlightEncodes++;
+    if (inFlightEncodes > maxInFlightEncodes) maxInFlightEncodes = inFlightEncodes;
+    await new Promise((r) => setTimeout(r, 10));
+    const snap = this.lastPixel.slice();
+    inFlightEncodes--;
+    if (opts.type === "image/webp") {{
+      throw new Error("WebP unsupported");
+    }}
+    return new Blob([new Uint8Array(snap)], {{ type: "image/png" }});
+  }}
+}};
+delete globalThis.Worker;
+
+const mod = await import({json.dumps(dds_decode_url)} + "?case=concurrent-race");
+const [blobRed, blobBlue] = await Promise.all([
+  mod.ddsBufferToBlob(toBuf(redHex)),
+  mod.ddsBufferToBlob(toBuf(blueHex)),
+]);
+const pxRed = Array.from(new Uint8Array(await blobRed.arrayBuffer()));
+const pxBlue = Array.from(new Uint8Array(await blobBlue.arrayBuffer()));
+assert.equal(maxInFlightEncodes, 1, "main-thread canvas encodes must be serialized");
+assert.deepEqual(pxRed, [255, 0, 0, 255], "first call must encode red pixels even after WebP->PNG fallback");
+assert.deepEqual(pxBlue, [0, 0, 255, 255], "second call must encode blue pixels");
+
+// Verify queue recovers cleanly after a corrupt-buffer rejection.
+await assert.rejects(() => mod.ddsBufferToBlob(new ArrayBuffer(8)), /DDS file too short/);
+const blobAfterErr = await mod.ddsBufferToBlob(toBuf(redHex));
+assert.deepEqual(Array.from(new Uint8Array(await blobAfterErr.arrayBuffer())), [255, 0, 0, 255]);
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+        # Verify worker.js only publishes `py` after init finishes (not immediately on loadPyodide).
+        worker_text = (REPO / "web" / "worker.js").read_text(encoding="utf-8")
+        self.assertNotIn("py = await loadPyodide(", worker_text)
+        self.assertIn("const instance = await loadPyodide(", worker_text)
+        self.assertIn("py = instance;\n  return { ok: true, runtime: runtimeInfo };", worker_text)
+
+        # Verify app.js guards checklist generation/source across folder switches and terminates
+        # a prebooting (not-yet-initialized) discoveryWorker on Clear Cache.
+        app_text = (REPO / "web" / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            "checklistGeneration: 0",
+            "checklistInFlight: null",
+            "if (checklist?.gameValid) return runDiscover();",
+            "gen !== state.checklistGeneration || state.gameSource !== gs",
+            "const prebooting = state.discoveryWorker;",
+            "prebooting.terminate();",
+        ):
+            self.assertIn(needle, app_text)
 
 
 if __name__ == "__main__":

@@ -376,6 +376,7 @@ let preferredMainMime = "image/webp";
 let sharedMainCanvas = null;
 let sharedMainCtx = null;
 let sharedMainImageData = null;
+let mainDecodeQueue = Promise.resolve();
 
 async function encodeCanvasToBlob(canvas, isOffscreen) {
   if (isOffscreen) {
@@ -408,7 +409,7 @@ async function encodeCanvasToBlob(canvas, isOffscreen) {
   return toBlob("image/png");
 }
 
-async function decodeDdsToBlobMainThread(buffer) {
+async function decodeDdsToBlobMainThreadImpl(buffer) {
   const { width, height, rgba } = decodeDds(buffer, sharedMainImageData?.data ?? null);
   if (
     !sharedMainImageData ||
@@ -437,6 +438,13 @@ async function decodeDdsToBlobMainThread(buffer) {
   const ctx = canvas.getContext("2d");
   ctx.putImageData(sharedMainImageData, 0, 0);
   return encodeCanvasToBlob(canvas, false);
+}
+
+function decodeDdsToBlobMainThread(buffer) {
+  const run = () => decodeDdsToBlobMainThreadImpl(buffer);
+  const next = mainDecodeQueue.then(run, run);
+  mainDecodeQueue = next.catch(() => {});
+  return next;
 }
 
 function toTransferableBuffer(input) {
