@@ -298,6 +298,11 @@ class LiveGearIslandTests(unittest.TestCase):
         extra_text="",
         font_family="DG2_LCD",
         ctrl_startup=False,
+        rto="0.5,0.5",
+        target_canvas=False,
+        style_ref="{StaticResource TextBlockStyle}",
+        visibility=None,
+        startup_end_opacity="0",
     ):
         static_img = (
             '<Image x:Name="Mark" Stretch="Fill" Width="2" Height="2" Canvas.Left="16" Canvas.Top="24" '
@@ -316,23 +321,37 @@ class LiveGearIslandTests(unittest.TestCase):
             if ctrl_startup
             else ""
         )
-        resources = """
-            <Style x:Key="TextBlockStyle" TargetType="{x:Type f:FastTextBlock}" xmlns:f="clr-namespace:ForzaUI">
+        canvas_anim = (
+            """
+            <Storyboard x:Key="Canvas Fade">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Text">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+            """
+            if target_canvas
+            else ""
+        )
+        resources = f"""
+            <Style x:Key="TextBlockStyle" TargetType="{{x:Type f:FastTextBlock}}" xmlns:f="clr-namespace:ForzaUI">
                 <Setter Property="FontFamily" Value="DG2_LCD"/>
                 <Setter Property="Foreground" Value="White"/>
             </Style>
             <Storyboard x:Key="Start Up Animation">
                 <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Start_Up_Mask">
                     <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
-                    <EasingDoubleKeyFrame KeyTime="0:0:1" Value="0"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:1" Value="{startup_end_opacity}"/>
                 </DoubleAnimationUsingKeyFrames>
             </Storyboard>
+            {canvas_anim}
         """
+        rto_attr = f'RenderTransformOrigin="{rto}"' if rto is not None else ""
+        vis_attr = f'Visibility="{visibility}"' if visibility is not None else ""
         children = f"""
             {static_img}
             <Canvas x:Name="Text" Canvas.Left="640" Canvas.Top="177" Width="512" Height="311">
                 <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" TextAlignment="Center"
-                    Text="{{Binding Gear}}" Width="100" FontSize="64" Style="{{StaticResource TextBlockStyle}}"
+                    Text="{{Binding Gear}}" Width="100" FontSize="64" Style="{style_ref}" {rto_attr} {vis_attr}
                     FontFamily="{font_family}" Canvas.Left="149" Canvas.Top="215" Foreground="White">
                     <f:FastTextBlock.RenderTransform>
                         <TransformGroup><ScaleTransform ScaleX="1.2"/></TransformGroup>
@@ -436,3 +455,103 @@ class LiveGearIslandTests(unittest.TestCase):
         self.assertIsNotNone(panel.gear)
         # Background pixel inside glyph '8' should be tinted above flat backing (28) even on gear 'R'.
         self.assertGreater(int(panel.gear.tiles[0][:, :, 0].max()), 28)
+
+    def test_blit_gear_column_clamps_strictly_to_bc3_block_bounds(self):
+        # Construct cells where row_i < b0 (cell 1) and row_i + th > b1 (cell 0) on adjacent BC3 blocks.
+        rgba = np.full((512, 512, 4), (11, 22, 33, 255), np.uint8)
+        tile_a = np.full((12, 6, 3), (200, 10, 20), np.uint8)
+        tile_b = np.full((12, 6, 3), (30, 210, 40), np.uint8)
+        gear = gauges._GearIsland(
+            "dash",
+            self.sub,
+            np.array([True]),
+            np.zeros((1, 2)),
+            col_x=504,
+            col_w=8,
+            scale=1.0,
+            cells=[(0, 0, 8), (7, 8, 16)],
+            tiles=[tile_a, tile_b],
+        )
+        gauges._blit_gear_column(rgba, gear)
+        # Cell 0 must occupy strictly [0, 8) without spilling into row 8; cell 1 strictly [8, 16) without touching row 7.
+        self.assertTrue((rgba[0:8, 504:512, :3] == (200, 10, 20)).all())
+        self.assertTrue((rgba[8:16, 504:512, :3] == (30, 210, 40)).all())
+        # Rows >= 16 and columns < 504 remain untouched.
+        self.assertTrue((rgba[16:, 504:512, :3] == (11, 22, 33)).all())
+        self.assertTrue((rgba[:, :504, :3] == (11, 22, 33)).all())
+
+    def test_gear_island_exception_does_not_drop_valid_static_island(self):
+        # Add an unresolvable image overlapping only the right gear island (x=800..900) so _gear_island raises KeyError.
+        bad_img = (
+            '<Image x:Name="Missing" Stretch="Fill" Width="20" Height="20" Canvas.Left="800" Canvas.Top="400" '
+            'Source="game:/media/cars/TEST/UI/DoesNotExist.png"/>'
+        )
+        page = self._build_xaml(extra_text="")
+        root = page.find("{*}Canvas")
+        root.append(
+            ElementTree.fromstring(
+                bad_img.replace("x:Name", 'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Name')
+            )
+        )
+        panel = self._find(page)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.static)
+        self.assertEqual(panel.image, "Mark")
+        self.assertIsNone(panel.gear)
+
+    def test_read_vfont_valid_and_malformed(self):
+        import struct
+
+        def make_vfont(
+            *, count=1, pairs=0, pages=1, chunks=1, ascent=0.85, advance=0.5, offset=0, idx=(0, 1, 2), trailer=None
+        ):
+            verts = np.array([[0.5, 0.0, 0.0, 1.0], [0.9, 0.0, 0.0, 1.0], [0.7, 0.8, 0.0, 1.0]], dtype="<f2").tobytes()
+            idxs = struct.pack("<3H", *idx)
+            page = struct.pack("<III", ord("1"), 3, 3) + verts + idxs
+            hdr = bytearray(196 + count * 28 + 12 * (pairs + 1))
+            hdr[:7] = b"DG2_LCD"
+            struct.pack_into("<4H", hdr, 128, count, pairs, pages, chunks)
+            struct.pack_into("<f", hdr, 144, ascent)
+            if count:
+                struct.pack_into("<IfHHI", hdr, 196, ord("1"), advance, 3, 3, offset)
+            tr = (count, len(page), count) if trailer is None else trailer
+            struct.pack_into("<III", hdr, len(hdr) - 12, *tr)
+            return bytes(hdr), page
+
+        hdr, page = make_vfont()
+        font = gauges.read_vfont(hdr, page)
+        self.assertEqual(font.family, "DG2_LCD")
+        self.assertIn("1", font.glyphs)
+        self.assertEqual(font.glyphs["1"].triangles.shape, (1, 3, 4))
+
+        for bad_hdr, bad_page in [
+            (b"short", b""),
+            make_vfont(pages=2),
+            make_vfont(ascent=0.0),
+            make_vfont(offset=4),
+            make_vfont(idx=(0, 1, 9)),
+            make_vfont(trailer=(1, 999, 1)),
+        ]:
+            with self.assertRaises(ValueError):
+                gauges.read_vfont(bad_hdr, bad_page)
+
+    def test_rejects_storyboard_canvas_non_centre_rto_missing_style_visibility_and_fadein(self):
+        # Storyboard targeting ancestor Canvas
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, target_canvas=True), with_capture=False))
+        # Non-centre or omitted RenderTransformOrigin when ScaleX != 1.0
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, rto=None), with_capture=False))
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, rto="0,0"), with_capture=False))
+        # Missing StaticResource style key
+        self.assertIsNone(
+            self._find(
+                self._build_xaml(include_static=False, style_ref="{StaticResource MissingStyle}"), with_capture=False
+            )
+        )
+        # Non-Visible Visibility attribute
+        self.assertIsNone(
+            self._find(self._build_xaml(include_static=False, visibility="Collapsed"), with_capture=False)
+        )
+        # Startup storyboard ending at non-zero opacity on Opacity="0" mask
+        self.assertIsNone(
+            self._find(self._build_xaml(include_static=False, startup_end_opacity="1"), with_capture=False)
+        )

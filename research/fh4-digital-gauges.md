@@ -675,34 +675,52 @@ All rules follow directly from FH4's XAML, `.vfont`/`.vfont0`, DXBC shaders
 
 1. **Font and coverage**: only `DG2_LCD` (`DG2_LCD-BOLD.vfont` + `.vfont0` in
    `media/ui/Fonts.zip`), where every gear glyph vertex has `u = 0` and
-   `sign = +1` (affine distance field). Local pen `(Width - size * advance) / 2`
-   is rounded to nearest Canvas unit before `ScaleX` about block centre, with
-   fractional `Top + size * ascent` baseline and per-triangle source-over
-   coverage `saturate(0.5 + v / length(grad(v)))` at the output cell scale.
-   `DG1_Arial` (unsolved vertical offset), `DG3`/`Moire`, `DG4` and `DG5`
-   remain excluded until their placement and edge filtering are verified.
+   `sign = +1` (affine distance field). Local pen is rounded to nearest Canvas
+   unit before `ScaleX` about block centre (`round((Width - size * advance) / 2)`
+   for `Center` and `round(Width - size * advance)` for `Right`, requiring
+   `RenderTransformOrigin="0.5,0.5"` when `ScaleX != 1`), with fractional
+   `Top + size * ascent` baseline and per-triangle source-over coverage
+   `saturate(0.5 + v / length(grad(v)))` at the output cell scale.
+   `TextAlignment="Right"` local pen rounding is independently verified to
+   1 byte on 3 captures (`Left=601.192, Top=273.209, Width=60, FontSize=42.667`,
+   `remaining=37.5998 -> 38`): `FER_F430Scuderia_07` (1,292/1,292 within 1 byte,
+   1,264 exact), `MAS_MC12_04` (1,292/1,292, 1,267 exact), and `MAS_MC12_HE_04`
+   (1,292/1,292, 1,267 exact); negative controls fail badly (fractional
+   `remaining` max err 118–121, `floor(remaining)` max err 132–137, absolute
+   `round(left + remaining)` max err 93–95). `DG1_Arial` (unsolved vertical
+   offset), `DG3`/`Moire`, `DG4` and `DG5` remain excluded until their
+   placement and edge filtering are verified.
 2. **Per-island XAML subset**: evaluates root/nested `Canvas` elements in
    document order for the island crop, allowing literal backing colours,
    integer-placed native RGBA8 `Image` layers (`BG_Merged`, `Background_Gear`),
-   un-controlled `Opacity="0"` `Start_Up_Mask`, literal static `DG2_LCD`
-   overlays (e.g. `FER_355Berlinetta_94`'s 0.3-opacity `"8"`), and one
-   `FastTextBlock` binding `{Binding Gear}` (with style inheritance). Off-crop
-   rotated needles and off-crop text are skipped using conservative bounds;
-   explicit `ZIndex`, `Grid`, `ClipToBounds`, active `StoryboardController`
-   targets, and non-`DG2_LCD` fonts are rejected.
+   un-controlled `Opacity="0"` masks whose startup storyboard ends at opacity
+   `0` (all 8 live gear cars have only `Start_Up_Mask` fading `1 -> 0` at
+   `0:0:1`), literal static `DG2_LCD` overlays (e.g. `FER_355Berlinetta_94`'s
+   0.3-opacity `"8"`), and one `FastTextBlock` binding `{Binding Gear}` (with
+   strict `StaticResource` style resolution). Off-crop rotated needles (guarding
+   `CenterX/Y` and transform order) and off-crop text (derived from FH4's
+   `DG1`–`DG5` `.vfont` bounds: max `ascent - min(y) = 1.628 em`, min
+   `ascent - max(y) = +0.011 em`, and `<= 0.5 em` bearing overhang on the
+   non-overflowing side) are skipped; explicit `ZIndex`, `Grid`, `ClipToBounds`,
+   non-`"Visible"` `Visibility`, storyboard-targeted `<Canvas>` nodes, active
+   `StoryboardController` targets, and non-`DG2_LCD` fonts are rejected.
 3. **UV containment and 7-state BC3 block isolation**: tries cell scale `1.0`
    then `0.5` so all 7 rendered cells (`R, 1..6`) fit strictly in one vertical
    column of the 512 × 512 atlas without overlapping any static crop. Every
-   interior sample of all 7 glyphs must lie strictly inside the island's UV0
-   triangle union (this excludes 3D bezel components such as the three outer
-   bezel groups on `FER_355Berlinetta_94`). The 7 enclosing 4-row BC3 block
-   ranges `[b0_i, b1_i)` at DSF's `float32(i) * float32(1/7)` offsets must be
-   strictly pairwise disjoint, and each cell's edge rows are padded through its
-   enclosing BC3 block boundaries so bilinear filtering and BC3 compression
-   never bleed across gears.
-4. **DSF gearbox check**: `Panel.bind(..., vo3d_data=vo3d_data)` binds the live
-   gear island only when the target car's `VO3D` has a valid 1..6-speed DSF
-   gearbox (`1 <= p282 <= 6`, `p275 < 0`, positive forward ratios `p276..`).
+   scaled glyph triangle coordinate must lie inside the tile crop and every
+   interior sample (`cov > 0.5`) of all 7 glyphs must lie strictly inside the
+   island's UV0 triangle union (this excludes 3D bezel components such as the
+   three outer bezel groups on `FER_355Berlinetta_94`). The 7 enclosing 4-row
+   BC3 block ranges `[b0_i, b1_i)` at DSF's `float32(i) * float32(1/7)` offsets
+   must be strictly pairwise disjoint; `_blit_gear_column` clamps each tile's
+   write strictly to `[b0_i, b1_i)` and pads edge rows through block boundaries
+   so bilinear filtering and BC3 compression never bleed across gears.
+4. **DSF gearbox check**: `Panel.bind(..., vo3d_data=vo3d_data)` checks that
+   the passed `VO3D` has a valid 1..6-speed DSF gearbox (`1 <= p282 <= 6`,
+   `p275 < 0`, positive forward ratios `p276..`). At `Panel.bind` time
+   (`cockpit/interior.py`), `vo3d_data` is the host's `VO3D` before
+   `handling.apply` runs later in `port_car` (all 8 live gear FH4 cars have
+   6 forward gears in both FH4 `Data_Car` and their matched hosts).
 
 ### Roster survey and paired verification
 
