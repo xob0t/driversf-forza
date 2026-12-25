@@ -410,7 +410,7 @@ def _wheel_corners(h):
     return corners if len(corners) == 4 else {}
 
 
-def _axle_parts(modl: bytes, by_corner: dict[str, bytes | None]) -> dict[str, int]:
+def _axle_parts(modl: bytes, by_corner: dict[str, bytes | None], *, allow_empty: bool = False) -> dict[str, int]:
     """Require two distinct axle templates, each shared by the two sides."""
     from dsfforza.formats import upvh
 
@@ -423,13 +423,21 @@ def _axle_parts(modl: bytes, by_corner: dict[str, bytes | None]) -> dict[str, in
         return {}
     parts = {corner: ids.index(uid) for corner, uid in by_corner.items()}
     for part in set(parts.values()):
-        if not any(subs for _, subs in modl_part_lods(modl, part)):
+        lods = modl_part_lods(modl, part)
+        if not lods or (not allow_empty and not any(subs for _, subs in lods)):
             return {}
     return parts
 
 
 def split_wheel_hubs(
-    stream, full: Entry, exterior: Entry, interior: Entry, uid_seed: bytes, *, corners: tuple[str, ...]
+    stream,
+    full: Entry,
+    exterior: Entry,
+    interior: Entry,
+    uid_seed: bytes,
+    *,
+    corners: tuple[str, ...],
+    allow_empty: bool = False,
 ) -> dict[str, tuple[int, int]]:
     """Copy a wheel template for one requested side per axle, after the axle split.
 
@@ -437,6 +445,9 @@ def split_wheel_hubs(
     in one call. Return corner -> (full, exterior) part indices, or {} without
     edits for an unsupported layout or UID clash. The caller must rebuild the
     copies with independent draw ranges (research/wheels.md, "Per-hub parts").
+    Pass ``allow_empty=True`` when splitting an empty generated MODL skeleton
+    (``--host-free-hierarchy``) whose LOD submodels are populated later by
+    ``rebuild_modl``.
     """
     from dsfforza.formats import upvh
 
@@ -451,8 +462,8 @@ def split_wheel_hubs(
         return {}
     links = h.lod_links()
     full_modl, ext_modl = payload(stream, full_entry), payload(stream, ext_entry)
-    full_parts = _axle_parts(full_modl, {c: r.uid for c, r in records.items()})
-    ext_parts = _axle_parts(ext_modl, {c: links[r.lod_link][1] for c, r in records.items()})
+    full_parts = _axle_parts(full_modl, {c: r.uid for c, r in records.items()}, allow_empty=allow_empty)
+    ext_parts = _axle_parts(ext_modl, {c: links[r.lod_link][1] for c, r in records.items()}, allow_empty=allow_empty)
     if not full_parts or not ext_parts:
         return {}
 

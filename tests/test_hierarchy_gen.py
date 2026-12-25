@@ -300,10 +300,109 @@ class SyntheticHierarchyGen(unittest.TestCase):
             "port_options": ["--vehicle-buffer", "--damage", "--host-free-hierarchy"],
             "requested_options": ["--vehicle-buffer", "--damage", "--host-free-hierarchy"],
         }
+        full_hf_job = {
+            **base_job,
+            "port_options": ["--vehicle-buffer", "--damage", "--host-free"],
+            "requested_options": ["--vehicle-buffer", "--damage", "--host-free"],
+        }
         self.assertNotEqual(builder_version.car_key(base_job), builder_version.car_key(hf_job))
+        self.assertNotEqual(builder_version.car_key(base_job), builder_version.car_key(full_hf_job))
+        self.assertNotEqual(builder_version.car_key(hf_job), builder_version.car_key(full_hf_job))
         self.assertIsNotNone(builder_version.why_not(base_job, hf_job))
+        self.assertIsNotNone(builder_version.why_not(base_job, full_hf_job))
+        self.assertIsNotNone(builder_version.why_not(hf_job, full_hf_job))
         store = carstore.Store(Path("out/_dummy_store"))
         self.assertNotEqual(store.folder(base_job), store.folder(hf_job))
+        self.assertNotEqual(store.folder(base_job), store.folder(full_hf_job))
+        self.assertNotEqual(store.folder(hf_job), store.folder(full_hf_job))
+
+        # --host-free CLI parsing and template 266 pinning (with explicit --host override kept).
+        self.assertEqual(port_car.HOST_FREE_TEMPLATE_ID, 266)
+        self.assertFalse(pc_default.host_free)
+        pc_full_hf = port_car.build_parser().parse_args(
+            ["--dsf", "v.sp", "--out", "o.sp", "--car", "NIS_370Z_10", "--host-free"]
+        )
+        self.assertTrue(pc_full_hf.host_free)
+        self.assertFalse(pb_default.host_free)
+        pb_full_hf = port_batch.build_parser().parse_args(
+            ["build", "--out", "out/b", "--car", "NIS_370Z_10", "--host-free"]
+        )
+        self.assertTrue(pb_full_hf.host_free)
+
+        from unittest import mock
+
+        from dsfforza.build import host_select as hs
+
+        with (
+            mock.patch.object(hs, "survey", return_value=[{"id": 266, "model": "ASYM_Desanne_2007_Civ"}]),
+            mock.patch.object(hs, "forza_info", return_value={"media": "NIS_370Z_10"}),
+            mock.patch.object(hs, "same_vehicle", return_value=None),
+            mock.patch.object(hs, "rank", side_effect=AssertionError("rank must be skipped for --host-free")),
+        ):
+            host, sound, choice, _ = port_car._pick_hosts(
+                pc_full_hf, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+        self.assertEqual(host, 266)
+        self.assertIsNone(sound)
+        self.assertEqual(choice["mode"], "host-free")
+        self.assertEqual(choice["template"], 266)
+
+        pc_override = port_car.build_parser().parse_args(
+            ["--dsf", "v.sp", "--out", "o.sp", "--car", "NIS_370Z_10", "--host-free", "--host", "227"]
+        )
+        with (
+            mock.patch.object(hs, "survey", return_value=[{"id": 227, "model": "Nissan_370Z_2009_Civ"}]),
+            mock.patch.object(hs, "forza_info", return_value={"media": "NIS_370Z_10"}),
+            mock.patch.object(hs, "same_vehicle", return_value=None),
+            mock.patch.object(hs, "rank", side_effect=AssertionError("rank must be skipped for forced --host")),
+        ):
+            host_ov, _, choice_ov, _ = port_car._pick_hosts(
+                pc_override, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+        self.assertEqual(host_ov, 227)
+        self.assertEqual(choice_ov["mode"], "forced")
+
+    def test_split_wheel_hubs_allow_empty_on_generated_skeleton(self):
+        from dsfforza.convert.forza2dsf.entry import split_wheel_hubs
+        from dsfforza.formats.chnk import Entry
+
+        layout = _synthetic_layout(split_rear_wheel=True)
+        gen = hg.generate_hierarchy(layout, spool_id=346, uid_prefix=b"spnr")
+        fm = hg.build_modl_skeleton(gen, kind=0)
+        im = hg.build_modl_skeleton(gen, kind=1)
+        em = hg.build_modl_skeleton(gen, kind=2)
+
+        def _vehc(nonr_children):
+            drsp = Entry("DRSP", 0, 0, 1, 2, None, children=[])
+            return Entry(
+                "VEHC",
+                0,
+                0,
+                1,
+                2,
+                "SPNR",
+                children=[
+                    Entry("NONR", 0, 0, 1, 2, None, children=nonr_children),
+                    Entry("MDXN", 0, 0, 1, 2, None, children=[drsp]),
+                ],
+            )
+
+        full = _vehc([Entry("UPVH", 0, 0, 1, 2, None, payload=gen.upvh), Entry("MODL", 0, 0, 1, 2, None, payload=fm)])
+        interior = _vehc([Entry("MODL", 0, 0, 1, 2, None, payload=im)])
+        exterior = _vehc([Entry("MODL", 0, 0, 1, 2, None, payload=em)])
+
+        # Default allow_empty=False still rejects empty MODL skeletons (preserves vanilla guard).
+        self.assertEqual(split_wheel_hubs(None, full, exterior, interior, b"spnr", corners=("RF", "RR")), {})
+        # allow_empty=True splits both axles cleanly on the generated skeleton.
+        split = split_wheel_hubs(None, full, exterior, interior, b"spnr", corners=("RF", "RR"), allow_empty=True)
+        self.assertEqual(set(split), {"RF", "RR"})
+        new_upvh = full.children[0].children[0].payload
+        new_fm = full.children[0].children[1].payload
+        new_em = exterior.children[0].children[0].payload
+        self.assertEqual(
+            hg.validate_invariants(new_upvh, full_modl=new_fm, int_modl=im, ext_modl=new_em, strict_modl=True),
+            [],
+        )
 
     def test_finalize_host_free_upvh_undoes_double_transforms_and_keeps_independent(self):
         from types import SimpleNamespace

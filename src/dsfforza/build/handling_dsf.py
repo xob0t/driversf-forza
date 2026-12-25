@@ -783,8 +783,9 @@ MISC_HANDLING_PIDS = (14, 40, 183, 184, 185, 186, 527, 528, 532)
 SYNTH_NON_HANDLING_SETS: dict[str, tuple[int, ...]] = {
     "chase_pos": (301, 302, 304),
     "chase_piv_z": (598,),
-    "cockpit_rear_z": (453,),
-    "cockpit_look": (542, 583, 584),
+    "cockpit_rear_z": (452, 453, 455),
+    "cockpit_look": (458, 542, 583, 584),
+    "bonnet_pos": (535, 536, 537),
     "bonnet_rear": (546, 547),
     "mirrors": tuple(range(571, 583)),
     "wheel_front": tuple(range(585, 591)),
@@ -944,7 +945,7 @@ def build(
     # - p591..593: FUN_00873B00 solid rear axle visual camber (0, -1, 0) when Forza marks
     #   SuspensionPhysicsTypeID == 1 or CamberChangeRatioCompression == 0.0 on the stock rear axle.
     # - p452, p455: FUN_005B6420 cockpit look-back Y aligned to cockpit forward head Y (p431/p434).
-    # - p503 (0.9) & p561 (0.0): universal vanilla fire threshold (145/147) & linear cockpit curve (141/150).
+    # - p503 (0.9) & p561 (0.0): universal vanilla fire threshold (145/147) & linear cockpit curve (142/150).
     # - DONOR_QUIRK_PIDS: restore Driver.exe FUN_0088AC20 defaults on unrelated hosts.
     put(595, H.WHEEL_LATERAL_FLEX_SCALE, "FUN_00873B00 visual wheel lateral flex scale (150/150 vanilla)")
     if not ctx.same_model:
@@ -959,7 +960,7 @@ def build(
             put(pid, val, "FUN_005B6420 cockpit look-back Y = head Y")
     if not (ctx.same_model or ctx.family):
         put(503, H.ENGINE_FIRE_DAMAGE_THRESHOLD, "FUN_00885E80 fire threshold (145/147 powered vanilla)")
-        put(561, H.CAMERA_HEAD_SPEED_CURVE, "FUN_005B6660 linear cockpit speed curve (141/150 vanilla)")
+        put(561, H.CAMERA_HEAD_SPEED_CURVE, "FUN_005B6660 linear cockpit speed curve (142/150 vanilla)")
         for pid in sorted(H.DONOR_QUIRK_PIDS):
             if pid in b:
                 put(pid, H.exe_default(pid), "FUN_0088AC20 default (drop donor quirk)")
@@ -1113,9 +1114,14 @@ def _synth_non_handling(
     out[595] = H.WHEEL_LATERAL_FLEX_SCALE
 
 
+# Parameters kept explicit even when equal to FUN_0088AC20 defaults so post-handling
+# settle_wheels always shifts CoG (p30/p599) and active camera Y mounts together.
+_KEEP_EXPLICIT_PIDS = frozenset({30, 599, 301, 304, 536})
+
+
 def _prune_defaults(params: dict[int, float]) -> dict[int, float]:
     """Drop dead IDs, unused gear slots above p282, and entries equal to FUN_0088AC20 defaults
-    (keeping p30/p599 explicit so post-handling settle_wheels always shifts both together)."""
+    (keeping p30/p599 and active chase/bonnet Y mounts explicit for settle_wheels)."""
     out = dict(params)
     for pid in H.DEAD_PIDS:
         out.pop(pid, None)
@@ -1123,8 +1129,72 @@ def _prune_defaults(params: dict[int, float]) -> dict[int, float]:
     for gpid in range(276 + n_gears, 282):
         out.pop(gpid, None)
     for pid in list(out):
-        if pid not in (30, 599) and H.same_f32(out[pid], H.exe_default(pid)):
+        if pid not in _KEEP_EXPLICIT_PIDS and H.same_f32(out[pid], H.exe_default(pid)):
             out.pop(pid, None)
+    return out
+
+
+def _synth_same_model(
+    anchor_params: dict[int, float],
+    new_h: dict[int, float],
+    ctx: Context,
+    hub_y: float,
+    axle_mid: float,
+) -> dict[int, float]:
+    """Re-anchor a same-model catalog VO3D to the target car's own wheel hubs."""
+    out = dict(anchor_params)
+    out.update(new_h)
+    dy_hub = hub_y - ctx.host["hub_y"]
+    dz_mid = axle_mid - ctx.host["axle_mid"]
+    out[30] = value(out, 30) + dy_hub
+    out[599] = vehicle_cameras.chase_pivot_y_for_cog(out[30])
+    out[32] = value(out, 32) + dz_mid
+    for pid in (452, 455):
+        if pid in out:
+            out[pid] = out[pid] + dy_hub
+    if 453 in out:
+        out[453] = out[453] - dz_mid
+    return out
+
+
+def _synth_from_catalog(
+    ctx: Context,
+    new_h: dict[int, float],
+    body_cands: list[dict],
+    rows: list[dict],
+    *,
+    hub_y: float,
+    axle_mid: float,
+    feel: str,
+) -> dict[int, float]:
+    """Assemble a fresh VO3D from FUN_0088AC20 defaults + catalog medoids + Forza geometry."""
+    out: dict[int, float] = {}
+    use_medoid = feel == "medoid" and not ctx.family
+    for gpids in FEEL_GROUPS.values():
+        donor = feel_donor(ctx, gpids) if use_medoid else ctx.host
+        for pid in gpids:
+            out[pid] = value(donor["params"], pid)
+    dd = ctx.drive_donor or ctx.host
+    for pid in DRIVE_GROUP:
+        out[pid] = value(dd["params"], pid)
+    for mpid in MISC_HANDLING_PIDS:
+        out[mpid] = (
+            statistics.median(value(n["params"], mpid) for n in ctx.neighbors)
+            if use_medoid
+            else value(ctx.host["params"], mpid)
+        )
+    for pid, val in new_h.items():
+        if pid in NOT_HANDLING or (use_medoid and pid in MISC_HANDLING_PIDS):
+            continue
+        out[pid] = val
+    # Re-anchor CoG directly to the car's own wheel hubs (not the catalog anchor's).
+    fw = min(max(ctx.car.front_weight, H.FRONT_WEIGHT_CLAMP[0]), H.FRONT_WEIGHT_CLAMP[1])
+    out[30] = hub_y + ctx.car.cm_height - ctx.car.drive_radius + COG_HEIGHT_OFFSET
+    out[599] = vehicle_cameras.chase_pivot_y_for_cog(out[30])
+    out[32] = axle_mid + (fw - 0.5) * ctx.car.wheelbase
+    rock = H.engine_rock_angle(ctx.car)
+    out[512] = rock if rock is not None else value(ctx.host["params"], 512)
+    _synth_non_handling(out, ctx, body_cands, rows)
     return out
 
 
@@ -1180,47 +1250,14 @@ def synthesize_vo3d(
     rows = fit_set({k: v for k, v in fleet.items() if k not in excl})
 
     if ctx.same_model:
-        out = dict(fleet[anchor_id]["params"])
-        out.update(new_h)
-        out[30] = value(out, 30) + hub_y - ctx.host["hub_y"]
-        out[599] = vehicle_cameras.chase_pivot_y_for_cog(out[30])
-        out[32] = value(out, 32) + axle_mid - ctx.host["axle_mid"]
+        out = _synth_same_model(fleet[anchor_id]["params"], new_h, ctx, hub_y, axle_mid)
     else:
-        out = {}
-        use_medoid = feel == "medoid" and not ctx.family
-        for gpids in FEEL_GROUPS.values():
-            donor = feel_donor(ctx, gpids) if use_medoid else ctx.host
-            for pid in gpids:
-                out[pid] = value(donor["params"], pid)
-        dd = ctx.drive_donor or ctx.host
-        for pid in DRIVE_GROUP:
-            out[pid] = value(dd["params"], pid)
-        for mpid in MISC_HANDLING_PIDS:
-            out[mpid] = (
-                statistics.median(value(n["params"], mpid) for n in ctx.neighbors)
-                if use_medoid
-                else value(ctx.host["params"], mpid)
-            )
-        for pid, val in new_h.items():
-            if pid in NOT_HANDLING or (use_medoid and pid in MISC_HANDLING_PIDS):
-                continue
-            out[pid] = val
-        # Re-anchor CoG directly to the car's own wheel hubs (not the catalog anchor's).
-        fw = min(max(car.front_weight, H.FRONT_WEIGHT_CLAMP[0]), H.FRONT_WEIGHT_CLAMP[1])
-        out[30] = hub_y + car.cm_height - car.drive_radius + COG_HEIGHT_OFFSET
-        out[599] = vehicle_cameras.chase_pivot_y_for_cog(out[30])
-        out[32] = axle_mid + (fw - 0.5) * car.wheelbase
-        rock = H.engine_rock_angle(car)
-        if rock is not None:
-            out[512] = rock
-        else:
-            out[512] = value(ctx.host["params"], 512)
         body_cands = [fleet[i] for i in order[:FEEL_DONOR_COUNT]]
-        _synth_non_handling(out, ctx, body_cands, rows)
+        out = _synth_from_catalog(ctx, new_h, body_cands, rows, hub_y=hub_y, axle_mid=axle_mid, feel=feel)
 
     if forza_overlays:
         out.update(forza_overlays)
-    if not ctx.same_model:
+    if not ctx.same_model or (forza_overlays and 431 in forza_overlays):
         out.update(vehicle_cameras.cockpit_rear_vertical_from_head(out))
     out = _prune_defaults(out)
 

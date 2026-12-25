@@ -1123,3 +1123,231 @@ def test_host_free_synthesize_vo3d_decouples_from_template():
     # Valid VO3D binary round-trip.
     rt = H.VO3D.parse(H.VO3D(304, out).build())
     assert set(rt.params) == set(out)
+
+
+def test_synthesize_vo3d_cockpit_rear_look_right_bonnet_fallback_and_same_model_shift():
+    # Follow-ups from PR #1116 + --host-free integration (#903):
+    # - SYNTH_NON_HANDLING_SETS includes (452, 453, 455), 458, and (535, 536, 537).
+    # - Without forza_overlays (--no-cockpit / standalone synth), 452/453/455, 458, and
+    #   535/536/537 come from the 5-neighbor catalog medoid instead of exe defaults (0.80 m).
+    # - With same_model=True and shifted hub_y (e.g. MP4-12C on template 266), p452/p455
+    #   track hub_y (or align to forza_overlays[431/434] when Forza cockpit ran).
+    from unittest import mock
+
+    from dsfforza.build import host_select as HS
+
+    assert D.SYNTH_NON_HANDLING_SETS["cockpit_rear_z"] == (452, 453, 455)
+    assert 458 in D.SYNTH_NON_HANDLING_SETS["cockpit_look"]
+    assert D.SYNTH_NON_HANDLING_SETS["bonnet_pos"] == (535, 536, 537)
+
+    car = _forza_car(42.0)
+    fleet = {}
+    for i, (w, p452, p453, p455, p458, p536, p537) in enumerate(
+        (
+            (1350.0, 0.42, 0.72, 0.30, 35.0, 0.76, 0.20),
+            (1420.0, 0.44, 0.76, 0.32, 35.0, 0.78, 0.22),
+            (1480.0, 0.46, 0.80, 0.34, 35.0, 0.80, 0.24),
+            (1550.0, 0.48, 0.84, 0.36, 40.0, 0.82, 0.26),
+            (1300.0, 0.40, 0.68, 0.28, 30.0, 0.74, 0.18),
+        ),
+        start=210,
+    ):
+        fleet[i] = {
+            "id": i,
+            "params": {
+                0: w,
+                1: 2600.0,
+                2: 2900.0,
+                13: 9.0,
+                18: 620.0,
+                30: -0.10,
+                32: 0.10,
+                40: 650.0,
+                42: 7000.0,
+                160: 145.0,
+                275: -0.30,
+                276: 0.35,
+                277: 0.55,
+                278: 0.75,
+                279: 1.00,
+                280: 1.25,
+                281: 1.50,
+                282: 6.0,
+                298: 40.0,
+                301: 1.05,  # intentionally equal to exe_default to verify _KEEP_EXPLICIT_PIDS
+                302: 5.7,
+                304: 0.2,  # intentionally equal to exe_default
+                345: 0.50,
+                355: 0.009,
+                356: 0.01,
+                358: 0.006,
+                360: 0.33,
+                361: 0.25,
+                366: 0.20,
+                367: 8500.0,
+                368: 920.0,
+                369: 9000.0,
+                371: 0.0,
+                392: 2.6,
+                452: p452,
+                453: p453,
+                455: p455,
+                458: p458,
+                505: 1.10,
+                509: 0.02,
+                536: p536,
+                537: p537,
+                542: 0.175,
+                583: 0.20,
+                584: 35.0,
+                595: 0.5,
+                599: -0.10,
+            },
+            "stats": {
+                "WeightMetric": str(w),
+                "PowerMetric": "230",
+                "TorqueMetric": "370",
+                "Drivetrain": "RWD",
+                "Year": "2010",
+            },
+            "wheelbase": 2.6,
+            "track": 1.55,
+            "hub_y": -0.01,
+            "axle_mid": 0.01,
+            "wheels": 4,
+            "category": "Sports",
+            "model": f"Catalog_{i}",
+            "problems": [],
+        }
+
+    specs = D.Specs(1400.0, 230.0, 370.0, "RWD", 2010.0)
+    with (
+        mock.patch.object(H, "load_forza", return_value=car),
+        mock.patch.object(D, "ranked_hosts", return_value=([210, 211, 212, 213, 214], set())),
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car.media}),
+        mock.patch.object(HS, "survey", return_value=[{"id": i} for i in fleet]),
+        mock.patch.object(HS, "identity_score", return_value=(0, "")),
+    ):
+        # 1. Standalone / --no-cockpit (no forza_overlays): 452/453/455, 458, 536/537 from medoid.
+        out_no_ov, _ = D.synthesize_vo3d(
+            car.media, [], hub_y=-0.40, axle_mid=0.11, forza_overlays=None, fleet=fleet, log=lambda *_: None
+        )
+    assert math.isclose(out_no_ov[452], 0.44, rel_tol=1e-6)
+    assert math.isclose(out_no_ov[453], 0.76, rel_tol=1e-6)
+    assert math.isclose(out_no_ov[455], 0.32, rel_tol=1e-6)
+    assert math.isclose(out_no_ov[458], 35.0, rel_tol=1e-6)
+    assert math.isclose(out_no_ov[536], 0.78, rel_tol=1e-6)
+    assert math.isclose(out_no_ov[537], 0.22, rel_tol=1e-6)
+    # 301/304 stay explicit even when equal to FUN_0088AC20 defaults so settle_wheels shifts them.
+    assert 301 in out_no_ov and 304 in out_no_ov
+
+    # 2. Same-model car on template 266 (hub_y shifted by -0.39 m, like MP4-12C):
+    with (
+        mock.patch.object(H, "load_forza", return_value=car),
+        mock.patch.object(D, "ranked_hosts", return_value=([210, 211, 212, 213, 214], {210})),
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car.media}),
+        mock.patch.object(HS, "survey", return_value=[{"id": i} for i in fleet]),
+        mock.patch.object(HS, "identity_score", return_value=(60, "same")),
+    ):
+        out_sm_no_ov, rep_sm = D.synthesize_vo3d(
+            car.media, [], hub_y=-0.40, axle_mid=0.11, forza_overlays=None, fleet=fleet, log=lambda *_: None
+        )
+        out_sm_ov, _ = D.synthesize_vo3d(
+            car.media,
+            [],
+            hub_y=-0.40,
+            axle_mid=0.11,
+            forza_overlays={431: 0.23, 434: 0.20, 536: 0.90, 537: 0.85},
+            fleet=fleet,
+            log=lambda *_: None,
+        )
+    assert rep_sm["same_model"] is True
+    # Without cockpit overlays, p452/p455 shift by dy_hub (-0.39 m) and p453 by -dz_mid (-0.10 m).
+    assert math.isclose(out_sm_no_ov[452], 0.42 - 0.39, rel_tol=1e-6)
+    assert math.isclose(out_sm_no_ov[455], 0.30 - 0.39, rel_tol=1e-6)
+    assert math.isclose(out_sm_no_ov[453], 0.72 - 0.10, rel_tol=1e-6)
+    # With Forza cockpit overlays, p452/p455 align directly to p431/p434 and p536 stays explicit.
+    assert math.isclose(out_sm_ov[452], 0.23, rel_tol=1e-6)
+    assert math.isclose(out_sm_ov[455], 0.20, rel_tol=1e-6)
+    assert 536 in out_sm_ov and math.isclose(out_sm_ov[536], 0.90, rel_tol=1e-6)
+
+
+def test_port_car_host_free_extract_overlays_and_apply_handling():
+    # Issue #903: verify port_car._extract_forza_overlays and apply_handling(..., host_free=True)
+    # preserve Forza cockpit + grip + gauge + windscreen bonnet overlays without leaking template
+    # 266 bonnet/quirk entries when no windscreen or cockpit ran.
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.build import port_car
+    from dsfforza.formats.chnk import Entry
+
+    base_params = {
+        0: 1700.0,
+        87: 0.08,
+        95: 0.175,
+        430: 0.01,
+        431: 0.44,
+        432: 0.12,
+        433: 0.0,
+        434: 0.38,
+        435: -10.0,
+        535: 0.0,
+        536: 0.94,
+        537: 0.94,
+        538: 0.0,
+        559: 0.0,
+        605: 180.0,
+        606: 15.0,
+    }
+    ov_full = port_car._extract_forza_overlays(
+        base_params, {"cockpit": {"eye": [0, 0.44, -0.12]}, "bonnet_camera": {"vo3d": {"536": 0.94}}}
+    )
+    assert set(ov_full) == {87, 95, 430, 431, 432, 433, 434, 435, 535, 536, 537, 538, 559, 605, 606}
+    assert 0 not in ov_full
+
+    # Open-top car without windscreen and without cockpit: drops template 535..537 and p606 quirk.
+    ov_open = port_car._extract_forza_overlays(base_params, {"bonnet_camera": {"kept": "no glassF section"}})
+    assert 535 not in ov_open and 536 not in ov_open and 537 not in ov_open and 606 not in ov_open
+    assert ov_open[431] == 0.44 and ov_open[605] == 180.0
+
+    # End-to-end apply_handling(..., host_free=True) wires hub_geometry + overlays -> synthesize_vo3d.
+    vo3d_e = Entry("VO3D", 0, 0, 1, 2, None, payload=H.VO3D(304, base_params).build())
+    upvh_e = Entry("UPVH", 0, 0, 1, 2, None, payload=b"upvh")
+    full = Entry("VEHC", 0, 0, 1, 2, "TEST", children=[Entry("NONR", 0, 0, 1, 2, None, children=[vo3d_e, upvh_e])])
+    captured = {}
+
+    def fake_synth(media, dbs, *, hub_y, axle_mid, forza_overlays, log, fh4):
+        _ = (dbs, log)
+        captured.update({"media": media, "hub_y": hub_y, "axle_mid": axle_mid, "overlays": forza_overlays, "fh4": fh4})
+        return {0: 1400.0, 30: -0.15, 599: -0.15, **forza_overlays}, {"source": "dsf-synth", "catalog_ref": 227}
+
+    car = _forza_car(42.0)
+    with (
+        mock.patch.object(H, "load_forza", return_value=car),
+        mock.patch.object(H, "hub_geometry", return_value=(2.6, 1.55, -0.3984, 0.1148)),
+        mock.patch.object(D, "synthesize_vo3d", side_effect=fake_synth),
+    ):
+        rep = port_car.apply_handling(
+            None,
+            full,
+            304,
+            "NIS_370Z_10",
+            Path("fake.slt"),
+            lambda *_: None,
+            host=266,
+            mode="dsf",
+            host_free=True,
+            report={"cockpit": {}, "bonnet_camera": {"vo3d": {"536": 0.94}}},
+        )
+    assert rep["source"] == "dsf-synth"
+    assert captured["hub_y"] == -0.3984 and captured["axle_mid"] == 0.1148
+    assert math.isclose(captured["overlays"][87], 0.08, rel_tol=1e-6)
+    assert math.isclose(captured["overlays"][95], 0.175, rel_tol=1e-6)
+    assert math.isclose(captured["overlays"][431], 0.44, rel_tol=1e-6)
+    assert math.isclose(captured["overlays"][536], 0.94, rel_tol=1e-6)
+    out_vo3d = H.VO3D.parse(vo3d_e.payload)
+    assert out_vo3d.spool_id == 304 and math.isclose(out_vo3d.params[0], 1400.0, rel_tol=1e-6)
+    assert math.isclose(out_vo3d.params[431], 0.44, rel_tol=1e-6)

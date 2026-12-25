@@ -125,6 +125,10 @@ def write_atomic(path: Path | str, data: bytes | str) -> None:
 
 
 GAME_PREFERENCE = ("FH1", "FM4")
+# Single-template host for opt-in --host-free mode: 266 = ASYM Desanne, the best-documented
+# four-door vanilla vehicle with all standard panel roles and no animation or marker quirks
+# (research/host-free.md, #903).
+HOST_FREE_TEMPLATE_ID = 266
 FULL_LADDER = ("4:3,8:4,16:5", "4:4,8:4,16:5", "4:4,8:5,16:5", "4:5,8:5,16:5")
 EXTERIOR_LADDER = (1, 2, 3, 4)
 SHADOW_LOD = 5
@@ -1111,12 +1115,15 @@ def _apply_post_convert(
     nonr = child(full, "NONR")
     vo3d_e, upvh_e = child(nonr, "VO3D"), child(nonr, "UPVH")
     vsrt_idx = next((i for i, c in enumerate(nonr.children) if c.tag == "VSRT"), None)
+    host_free = bool(getattr(args, "host_free", False))
     key = (
         "_post_convert",
         payload(stream, vo3d_e),
         payload(stream, upvh_e),
         entry_size(nonr),
         not args.no_handling,
+        args.handling,
+        host_free,
         not getattr(args, "no_settle", False),
         forza_sound is not None,
     )
@@ -1134,7 +1141,18 @@ def _apply_post_convert(
         return dict(sound_rep)
     handling_rep = settle_rep = None
     if not args.no_handling:
-        handling_rep = apply_handling(stream, full, spool_id, car_name, gamedb, log, host=host, mode=args.handling)
+        handling_rep = apply_handling(
+            stream,
+            full,
+            spool_id,
+            car_name,
+            gamedb,
+            log,
+            host=host,
+            mode=args.handling,
+            host_free=host_free,
+            report=report,
+        )
         report["handling"] = handling_rep
     if not getattr(args, "no_settle", False):  # on the final VO3D
         settle_rep = forza2dsf.settle_wheels(stream, full, log)
@@ -1295,7 +1313,7 @@ def build_car(
             full_only=probe,
             retry_cache=retry_cache,
             occupant_rig=host_rig,
-            host_free_hierarchy=bool(getattr(args, "host_free_hierarchy", False)),
+            host_free_hierarchy=bool(getattr(args, "host_free_hierarchy", False) or getattr(args, "host_free", False)),
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
@@ -1479,13 +1497,47 @@ def build_car(
     return clones, report
 
 
+# VO3D parameters written by forza2dsf.convert() before apply_handling() that
+# host-free synthesize_vo3d() must preserve on top of its synthesized defaults:
+# - cockpit eye & look-at (p430..435), driver hand offsets/rim grip (p538, p559, p87, p95),
+#   and speedometer dial range (p605, plus p606 when Forza cockpit wrote it);
+# - bonnet camera (p535..537) when Forza's windscreen placed it (otherwise synthesize_vo3d's
+#   5-neighbor catalog medoid supplies it, avoiding template 266's sedan mount on open-top cars).
+_COCKPIT_OVERLAY_PIDS = (87, 95, 430, 431, 432, 433, 434, 435, 538, 559, 605)
+_BONNET_OVERLAY_PIDS = (535, 536, 537)
+
+
+def _extract_forza_overlays(base_params: dict[int, float], report: dict | None = None) -> dict[int, float]:
+    """Return the pre-handling Forza VO3D overlays written during convert()."""
+    overlays = {pid: base_params[pid] for pid in _COCKPIT_OVERLAY_PIDS if pid in base_params}
+    if 606 in base_params and (report is None or "cockpit" in report):
+        overlays[606] = base_params[606]
+    if report is None or bool((report.get("bonnet_camera") or {}).get("vo3d")):
+        for pid in _BONNET_OVERLAY_PIDS:
+            if pid in base_params:
+                overlays[pid] = base_params[pid]
+    return overlays
+
+
 def apply_handling(
-    stream, full, spool_id: int, media: str, gamedb: Path | None, log, host: int | None = None, mode: str = "dsf"
+    stream,
+    full,
+    spool_id: int,
+    media: str,
+    gamedb: Path | None,
+    log,
+    host: int | None = None,
+    mode: str = "dsf",
+    *,
+    host_free: bool = False,
+    report: dict | None = None,
 ) -> dict:
     """Replace the clone's VO3D. mode "dsf" (default, src/dsfforza/build/handling_dsf.py): the host's
     VO3D changed only where Reflections' own fleet rules say the car's specs require
-    it, with steering/assist/tyre/suspension sets from similar hosts. Mode "fh4"
-    applies the same rules with the FH4 export as the only donor-ranking source. Mode "forza" (src/dsfforza/build/handling.py): mass, inertia, torque curve, gearbox,
+    it, with steering/assist/tyre/suspension sets from similar hosts (or, with
+    ``host_free=True``, synthesized from FUN_0088AC20 defaults via ``synthesize_vo3d``
+    with zero dependency on the template host's VO3D). Mode "fh4" applies the same rules
+    with the FH4 export as the only donor-ranking source. Mode "forza" (src/dsfforza/build/handling.py): mass, inertia, torque curve, gearbox,
     top speed, drive split, wheelbase and CoG from Forza; springs, dampers and tyres
     scaled from the host by mass. Runs after the hub patch, so the hierarchy already
     has the Forza wheelbase."""
@@ -1499,13 +1551,30 @@ def apply_handling(
     except (SystemExit, LookupError, ValueError, sqlite3.Error) as error:
         log(f"  handling: {media} not usable in {gamedb.name} ({error}); keeping the host's")
         return {"source": "host", "error": str(error)}
+    if host_free and mode in ("dsf", "fh4"):
+        from dsfforza.build import handling_dsf
+
+        base = handling.VO3D.parse(payload(stream, vo3d_entry))
+        _, _, hub_y, axle_mid = handling.hub_geometry(payload(stream, upvh_entry))
+        overlays = _extract_forza_overlays(base.params, report)
+        params, rep = handling_dsf.synthesize_vo3d(
+            media,
+            [gamedb],
+            hub_y=hub_y,
+            axle_mid=axle_mid,
+            forza_overlays=overlays,
+            log=log,
+            fh4=mode == "fh4",
+        )
+        vo3d_entry.payload = handling.VO3D(base.spool_id, params, base.version).build()
+        return rep
     if mode in ("dsf", "fh4") and host is not None:
         from dsfforza.build import handling_dsf
 
         base = handling.VO3D.parse(payload(stream, vo3d_entry))
-        params, report = handling_dsf.apply(dict(base.params), host, media, [gamedb], log=log, fh4=mode == "fh4")
+        params, rep = handling_dsf.apply(dict(base.params), host, media, [gamedb], log=log, fh4=mode == "fh4")
         vo3d_entry.payload = handling.VO3D(base.spool_id, params, base.version).build()
-        return report
+        return rep
     host = handling.Host(
         spool_id,
         handling.VO3D.parse(payload(stream, vo3d_entry)),
@@ -1766,8 +1835,14 @@ def _pick_hosts(
     ForzaInfo once across host/sound selection and same-vehicle checks."""
     from dsfforza.build import host_select
 
-    choice: dict = {"mode": "forced" if args.host != "auto" else "auto"}
+    host_free = bool(getattr(args, "host_free", False))
     host, sound = args.host, args.sound_host
+    if host_free and host == "auto":
+        host = HOST_FREE_TEMPLATE_ID
+        choice: dict = {"mode": "host-free", "template": HOST_FREE_TEMPLATE_ID}
+        log(f"{media}: host-free template {HOST_FREE_TEMPLATE_ID} (skipping per-car host selection)")
+    else:
+        choice = {"mode": "forced" if host != "auto" else "auto"}
     db = gamedb or extract_gamedb(isos, game, args.cache)
     dbs = {game: db} if db else None
     hosts = host_select.survey(args.dsf)
@@ -2137,6 +2212,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="opt-in: generate the UPVH and MODL skeleton from Forza geometry + 266 Desanne schema "
         "(src/dsfforza/convert/damage/hierarchy_gen.py, #903) instead of keeping the donor's hierarchy",
     )
+    parser.add_argument(
+        "--host-free",
+        action="store_true",
+        help=f"opt-in: single-template host-free build against {HOST_FREE_TEMPLATE_ID} Desanne "
+        "(unless --host overrides it), enabling --host-free-hierarchy and synthesizing VO3D from "
+        "FUN_0088AC20 defaults via handling_dsf.synthesize_vo3d (#903)",
+    )
     return parser
 
 
@@ -2172,7 +2254,8 @@ def main(argv: list[str] | None = None) -> None:
     manifest = {
         "archive": str(args.out),
         "vanilla": str(args.dsf),
-        "host": args.host,
+        "host": HOST_FREE_TEMPLATE_ID if args.host_free and args.host == "auto" else args.host,
+        **({"host_free": True} if args.host_free else {}),
         "sound_host": args.sound_host,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "textures": args.textures,
