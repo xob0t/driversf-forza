@@ -289,7 +289,16 @@ PART_TYPES = {
         "Plate",
     }
 }
-PART_TYPES.update({"plates": "Plate", "seat": "Seats", "interior": "InteriorLOD"})
+PART_TYPES.update(
+    {
+        "plates": "Plate",
+        "seat": "Seats",
+        "interior": "InteriorLOD",
+        # Stock CarScene spelling typos on LOT_ExigeS_12 and FER_F40Competizione_89.
+        "secondaylights": "SecondaryLights",
+        "secondaryights": "SecondaryLights",
+    }
+)
 
 
 def part_type(name):
@@ -446,7 +455,13 @@ LENS_MASK_ENABLED = 3570293091
 LENS_MASK = 3243737750
 LENS_MIN = 4148941383
 LENS_TILING = 4083908582
-ILLUMINATING_GLASS = "glm_ch1_illuminatingglass_ch1mask"
+ILLUMINATING_GLASS = frozenset(
+    {
+        "glm_ch1_illuminatingglass",
+        "glm_ch1_illuminatingglass_ch1mask",
+        "glm_ch2_illuminatingglass_ch1mask",
+    }
+)
 # Free strip below the rivet and heater masks, above the solid swatches
 # (research/fh4-lenses.md). Each binding keeps its source resolution.
 LENS_STRIP_X = 1280
@@ -459,10 +474,15 @@ LENS_SHADERS = {
     "rad_gls_ch2bumpglass",
     "rad_glm_ch1bumpglass",
 }
+SIDEMARKER_COVER_KINDS = frozenset({"bumperf", "bumperr", "fenders", "doors", "platform"})
 
 
 def lamp_cover(kind, part):
     return kind in ("PrimaryLights", "SecondaryLights") and part.startswith(("glass", "lens"))
+
+
+def sidemarker_cover(kind, part):
+    return kind.casefold() in SIDEMARKER_COVER_KINDS and part.startswith(("glass", "lens")) and "sidemarker" in part
 
 
 def passive_pattern_lens(kind, part, mat):
@@ -493,7 +513,7 @@ def constant_transmission(fields, sheets):
 def zero_emission_cover(kind, part, mat):
     # In the scalar branch the shader multiplies the mask by this RGB
     # before the controller and angle terms. See fh4-lenses.md.
-    if mat.params.shader_name != ILLUMINATING_GLASS or not lamp_cover(kind, part):
+    if mat.params.shader_name not in ILLUMINATING_GLASS or not lamp_cover(kind, part):
         return False
     fields = mat.params.parameters
     colour = getattr(fields.get(EMISSION_COLOUR), "value", None)
@@ -549,7 +569,7 @@ def zero_emission_lens(kind, part, mat, sheets):
 
 
 def masked_lens(mat):
-    if mat.params.shader_name == ILLUMINATING_GLASS:
+    if mat.params.shader_name in ILLUMINATING_GLASS:
         return variable_transmission(mat.params.parameters)
     switch = mat.params.parameters.get(LENS_MASK_ENABLED)
     return mat.params.shader_name == "gls_ch1glossopacityemissive" and switch is not None and switch.value
@@ -575,9 +595,9 @@ def atlas_uv(uv, x, y, w, h):
 
 def emitter_role(kind, part, name, params):
     controller = fh4_lamps.emitter(kind, part, name, params)
-    # Sided turns identify the bulb even inside a headlight assembly.
+    # Sided turns identify the bulb even inside a headlight or bumper assembly.
     # The generic headlight and unsided turn defaults below lose that detail.
-    if controller in ("indicator_left", "indicator_right"):
+    if controller in ("indicator_left", "indicator_right", "slinlorange", "slinrorange"):
         return controller
     if lamp := lamp_role(kind, part, name, params.shader_name, fields=params.parameters):
         # A red running surface can carry an indexed running or combined
@@ -686,7 +706,11 @@ def role(kind, part, mat, *, sheets=None):
         return "cockpit_badge"
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
-    if lamp_cover(kind, part) and shader in LENS_SHADERS and GLASS_TINT in mat.params.parameters:
+    if (
+        (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
+        and shader in LENS_SHADERS
+        and GLASS_TINT in mat.params.parameters
+    ):
         return "detail_glass_fh4"
     if name in {"gls_clear", "backfacinggeo"}:
         return None

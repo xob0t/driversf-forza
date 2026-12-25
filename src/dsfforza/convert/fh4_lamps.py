@@ -33,13 +33,48 @@ EMISSIVE = {
     "gls_ch1glossopacityemissive",
 }
 
-# Controller outputs in cars/_library/DefaultLightControllers.xml. DSF
-# decides when to switch each lamp. Its running and brake combination is
-# taillight2S. The two high-beam combinations also respond to Headlight.
-FRONT = {13: "oldhead", 15: "drlwhite", 17: "oldhead", 18: "fogwhite", 71: "oldhead"}
-REAR = {0: "tail_light", 1: "reverse_light", 15: "drlred", 32: "taillightst", 48: "fogred", 69: "taillight2S"}
+# Controller outputs in cars/_library/DefaultLightControllers.xml and the
+# 64-entry enum table in ForzaHorizon4.exe (VA 0x145501640; index 70 is
+# Offset_Null). DSF decides when to switch each lamp. Its running and brake
+# combination is taillight2S. High-beam outputs also respond to Headlight;
+# FogLightAmount (18) and FogLightRearAmount (48) share the same Fog input.
+FRONT = {
+    13: "oldhead",
+    15: "drlwhite",
+    17: "oldhead",
+    18: "fogwhite",
+    37: "oldhead",
+    38: "drlwhite",
+    71: "oldhead",
+}
+REAR = {
+    0: "tail_light",
+    1: "reverse_light",
+    15: "drlred",
+    18: "fogred",
+    32: "taillightst",
+    48: "fogred",
+    69: "taillight2S",
+}
 TURN = re.compile(r"(?:^|[_ (])(?:turn|turn_?signal|turnlight|indicators?)\)?$")
-SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs\d*)?")
+SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs?\d*)?")
+# Non-light exterior attachments that carry dedicated turn or reverse housings.
+EXTERIOR_TURN_KINDS = frozenset({"bumperf", "fenders", "doors", "platform"})
+EXTERIOR_REVERSE_KINDS = frozenset({"bumperr", "platform"})
+EXTERIOR_SIDE = re.compile(r"[^|]*([lr])(?:bulbs?\d*)?$")
+EXTERIOR_TURNS = {
+    (21, "l"): "indicator_left",
+    (20, "r"): "indicator_right",
+    (67, "l"): "slinlorange",
+    (68, "r"): "slinrorange",
+}
+GLASS_TURN_SHADERS = frozenset({"glm_ch1_illuminatingglass", "glm_ch1_illuminatingglass_ch1mask"})
+GLASS_TURN_PARTS = {
+    ("secondarylights", "glassltl", 21): "indicator_left",
+    ("secondarylights", "glassrtl", 20): "indicator_right",
+    ("platform", "glassbodysidemarkerl", 21): "indicator_left",
+    ("platform", "glassbodysidemarkerr", 20): "indicator_right",
+}
 
 
 def bind(ns):
@@ -74,11 +109,11 @@ def plate_light(part, name, shader, fields):
     )
 
 
-def _glass_turn(part, fields):
+def _glass_turn(kind, part, fields):
     # CarLightScenario PS multiplies T13.r (optionally times T8.r) by
-    # [1].rgb, both gains and controller [10].x on the scalar path.
-    # On the Isetta these covers and the backing below them independently
-    # bind the same turn. Never infer the function from tint or index 70.
+    # [1].rgb, both gains and controller [10].x/[9].x on the scalar path.
+    # On the Isetta and 1953 Corvette these covers bind verified turn slots.
+    # Never infer the function from tint or index 70 (Offset_Null).
     index = fields.get(EMISSIVE_OFFSET)
     colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
     if (
@@ -90,32 +125,49 @@ def _glass_turn(part, fields):
         or not all((getattr(fields.get(key), "value", None) or 0) > 0 for key in GLASS_EMISSION_GAINS)
     ):
         return None
-    return {("glassltl", 21): "indicator_left", ("glassrtl", 20): "indicator_right"}.get((part, index.value))
+    return GLASS_TURN_PARTS.get((kind.casefold(), part, index.value))
 
 
-def emitter(kind, part, name, params):
-    """Select an emitter without replacing a passive lens or damage draw."""
-    if kind == "SecondaryLights" and params.shader_name == "glm_ch1_illuminatingglass_ch1mask":
-        return _glass_turn(part, params.parameters)
-    if kind not in ("PrimaryLights", "SecondaryLights") or part.startswith(("glass", "lens", "damage")):
-        return None
+def _active_offset(part, params):
     shader, fields = params.shader_name, params.parameters
     if shader in LIGHTING:
         if "normlite_" in shader and not getattr(fields.get(LIGHT_MASK_ENABLED), "value", False):
             return None
         field = fields.get(LIGHT_OFFSET)
     elif shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
-        if shader == "gls_ch1glossopacityemissive" and "bulbs" not in part:
+        if shader == "gls_ch1glossopacityemissive" and "bulb" not in part:
             return None
         field = fields.get(EMISSIVE_OFFSET)
     else:
         return None
-    if field is None or field.type != 4:
+    return field.value if field is not None and field.type == 4 else None
+
+
+def emitter(kind, part, name, params):
+    """Select an emitter without replacing a passive lens or damage draw."""
+    if params.shader_name in GLASS_TURN_SHADERS and (turn := _glass_turn(kind, part, params.parameters)):
+        return turn
+    if part.startswith(("glass", "lens", "damage")):
         return None
-    offset = field.value
-    # 20 and 21 bind the right and left turn controllers. Offset 70 is
-    # shared by many unrelated materials, including explicit (turn) slots.
-    # Use a named turn surface only on a sided light assembly.
-    if (side := SIDED.fullmatch(part)) and (offset in (20, 21) or (offset == 70 and TURN.search(name))):
-        return "indicator_left" if side[1] == "l" else "indicator_right"
-    return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
+    offset = _active_offset(part, params)
+    if offset is None:
+        return None
+    if kind in ("PrimaryLights", "SecondaryLights"):
+        # 20 and 21 bind the right and left turn controllers. Offset 70
+        # (Offset_Null) is shared by unrelated materials and named (turn) slots.
+        # Use a named turn surface only on a sided light assembly.
+        if (side := SIDED.fullmatch(part)) and (offset in (20, 21) or (offset == 70 and TURN.search(name))):
+            return "indicator_left" if side[1] == "l" else "indicator_right"
+        return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
+    klow = kind.casefold()
+    # Require controller side and part side suffix to agree (rejects
+    # artist-swapped fenders such as DOD_ChargerRT_69).
+    if (
+        klow in EXTERIOR_TURN_KINDS
+        and (side := EXTERIOR_SIDE.fullmatch(part))
+        and (turn := EXTERIOR_TURNS.get((offset, side[1])))
+    ):
+        return turn
+    if klow in EXTERIOR_REVERSE_KINDS and offset == 1:
+        return "reverse_light"
+    return None
