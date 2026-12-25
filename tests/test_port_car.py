@@ -1,0 +1,406 @@
+"""Stock wheel archive resolution (`Data_Car.StockWheelID -> List_Wheels.MediaName`) and
+cache-stamp invalidation in `port_car.extract_wheel` / `prepare_car` (issue #1033)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+from tests.test_discs import FH1, FM4, _disc, _zip
+from tests.test_dlc import _live
+
+from dsfforza.build import fm4_dlc, forza_roster, port_car
+
+
+def _wheel_db(
+    cars: list[tuple[str, int | None]],
+    wheels: list[tuple[int, str | None]],
+    *,
+    first_car_id: int = 1,
+) -> bytes:
+    """In-memory SQLite gamedb with Data_Car(MediaName, StockWheelID) and List_Wheels(ID, MediaName)."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE Data_Car (Id INTEGER PRIMARY KEY, MediaName TEXT, StockWheelID INTEGER)")
+    db.execute("CREATE TABLE List_Wheels (ID INTEGER PRIMARY KEY, MediaName TEXT)")
+    for idx, (media, swid) in enumerate(cars, start=first_car_id):
+        db.execute("INSERT INTO Data_Car VALUES (?, ?, ?)", (idx, media, swid))
+    for wid, wmedia in wheels:
+        db.execute("INSERT INTO List_Wheels VALUES (?, ?)", (wid, wmedia))
+    blob = db.serialize()
+    db.close()
+    return blob
+
+
+def _write_db(path: Path, blob: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(blob)
+    return path
+
+
+def test_read_stock_wheels_and_stock_wheel_media_lookup():
+    """DB helper resolves Data_Car.StockWheelID -> List_Wheels.MediaName case-insensitively
+    and returns None gracefully on missing/partial DBs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db_path = _write_db(
+            root / "gamedb.slt",
+            _wheel_db(
+                [
+                    ("HOL_1_CommodoreVE_11", 751),
+                    ("AUS_ShowCaseMiniCooperS_65", 11111),
+                    ("ORPHAN_Car_00", 99999),
+                    ("NULL_Wheel_00", None),
+                ],
+                [(751, "HOL_88_CommodoreVE_11"), (11111, "AUS_MiniCooperS_65")],
+            ),
+        )
+        assert port_car.stock_wheel_media(db_path, "HOL_1_CommodoreVE_11") == "HOL_88_CommodoreVE_11"
+        assert port_car.stock_wheel_media(db_path, "hol_1_commodoreve_11") == "HOL_88_CommodoreVE_11"
+        assert port_car.stock_wheel_media(db_path, "AUS_ShowCaseMiniCooperS_65") == "AUS_MiniCooperS_65"
+        assert port_car.stock_wheel_media(db_path, "ORPHAN_Car_00") is None
+        assert port_car.stock_wheel_media(db_path, "NULL_Wheel_00") is None
+        assert port_car.stock_wheel_media(None, "HOL_1_CommodoreVE_11") is None
+        assert port_car.stock_wheel_media(root / "missing.slt", "HOL_1_CommodoreVE_11") is None
+
+        # A minimal DB without List_Wheels returns None without raising.
+        minimal = root / "minimal.slt"
+        con = sqlite3.connect(minimal)
+        con.execute("CREATE TABLE Data_Car (MediaName TEXT)")
+        con.execute("INSERT INTO Data_Car VALUES ('HOL_1_CommodoreVE_11')")
+        con.commit()
+        con.close()
+        assert port_car.stock_wheel_media(minimal, "HOL_1_CommodoreVE_11") is None
+
+
+def test_extract_wheel_resolves_fh1_and_fm4_disc_stock_wheels_and_invalidates_empty_cache():
+    """FH1 Showcase and FM4 disc 1 race cars resolve StockWheelID -> List_Wheels.MediaName,
+    invalidate pre-existing empty wheel_source.json stamps, and hit cache on subsequent calls."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "cache"
+
+        # FH1: AUS_ShowCaseMiniCooperS_65 -> AUS_MiniCooperS_65
+        fh1_db = _write_db(
+            root / "fh1_gamedb.slt",
+            _wheel_db([("AUS_ShowCaseMiniCooperS_65", 11111)], [(11111, "AUS_MiniCooperS_65")]),
+        )
+        fh1_iso = _disc(
+            root / "fh1.iso",
+            FH1,
+            files={
+                "media/cars/AUS_ShowCaseMiniCooperS_65.zip": _zip({"AUS_ShowCaseMiniCooperS_65.carbin": b"car"}),
+                "media/wheels/AUS_MiniCooperS_65.zip": _zip(
+                    {
+                        "wheel.xds": b"mini-wheel-xds",
+                        "AUS_MiniCooperS_65.carbin": b"mini-wheel-carbin",
+                        "wheel2.xds": b"mini-blur-xds",
+                    }
+                ),
+            },
+        )
+        fh1_src = forza_roster.Source(
+            "FH1", "FH1", "media/cars/AUS_ShowCaseMiniCooperS_65.zip", 0, 1, "car", iso=str(fh1_iso)
+        )
+        # Pre-seed an old empty wheel_source.json (pre-fix cache state).
+        fh1_car_dir = cache / "fh1" / "AUS_ShowCaseMiniCooperS_65"
+        fh1_car_dir.mkdir(parents=True)
+        (fh1_car_dir / port_car.WHEEL_STAMP).write_text(
+            json.dumps(
+                {
+                    "path": "media/wheels/AUS_ShowCaseMiniCooperS_65.zip",
+                    "prefix": "",
+                    "wanted": list(port_car.WHEEL_FILES),
+                    "files": [],
+                }
+            )
+        )
+
+        logs: list[str] = []
+        files = port_car.extract_wheel(fh1_src, "AUS_ShowCaseMiniCooperS_65", cache, log=logs.append, gamedb=fh1_db)
+        assert files == ["wheel.carbin", "wheel.xds", "wheel2.xds"]
+        assert (fh1_car_dir / "wheel.xds").read_bytes() == b"mini-wheel-xds"
+        assert (fh1_car_dir / "wheel.carbin").read_bytes() == b"mini-wheel-carbin"
+        assert (fh1_car_dir / "wheel2.xds").read_bytes() == b"mini-blur-xds"
+        assert len(logs) == 1 and "AUS_MiniCooperS_65.zip" in logs[0]
+
+        # Second call hits cache without opening the ISO.
+        logs.clear()
+        with mock.patch.object(port_car, "XIso", side_effect=AssertionError("ISO should not be reopened")):
+            files2 = port_car.extract_wheel(
+                fh1_src, "AUS_ShowCaseMiniCooperS_65", cache, log=logs.append, gamedb=fh1_db
+            )
+        assert files2 == files and logs == []
+
+        # FM4 disc 1: HOL_1_CommodoreVE_11 -> HOL_88_CommodoreVE_11 (including ShaderSettings.xml)
+        fm4_db = _write_db(
+            root / "fm4_gamedb.slt",
+            _wheel_db([("HOL_1_CommodoreVE_11", 751)], [(751, "HOL_88_CommodoreVE_11")]),
+        )
+        fm4_iso = _disc(
+            root / "fm4.iso",
+            FM4,
+            1,
+            2,
+            files={
+                "Media/cars/HOL_1_CommodoreVE_11.zip": _zip({"HOL_1_CommodoreVE_11.carbin": b"car"}),
+                "Media/wheels/HOL_88_CommodoreVE_11.zip": _zip(
+                    {
+                        "wheel.xds": b"hol88-xds",
+                        "HOL_88_CommodoreVE_11.carbin": b"hol88-carbin",
+                        "wheel2.xds": b"hol88-blur",
+                        "ShaderSettings.xml": b"<ShaderSettings/>",
+                    }
+                ),
+            },
+        )
+        fm4_src = forza_roster.Source(
+            "FM4", "FM4 disc 1", "Media/cars/HOL_1_CommodoreVE_11.zip", 0, 1, "car", iso=str(fm4_iso)
+        )
+        fm4_car_dir = cache / "fm4" / "HOL_1_CommodoreVE_11"
+        fm4_car_dir.mkdir(parents=True)
+        (fm4_car_dir / port_car.WHEEL_STAMP).write_text(
+            json.dumps(
+                {
+                    "path": "Media/wheels/HOL_1_CommodoreVE_11.zip",
+                    "prefix": "",
+                    "wanted": list(port_car.WHEEL_FILES),
+                    "files": [],
+                }
+            )
+        )
+        files_fm4 = port_car.extract_wheel(fm4_src, "HOL_1_CommodoreVE_11", cache, log=lambda _: None, gamedb=fm4_db)
+        assert files_fm4 == ["wheel.carbin", "wheel.xds", "wheel2.xds", "wheel_shadersettings.xml"]
+        assert (fm4_car_dir / "wheel_shadersettings.xml").read_bytes() == b"<ShaderSettings/>"
+
+
+def test_extract_wheel_resolves_fm4_disc2_pack_and_invalidates_empty_prefix_stamp():
+    """FM4 disc 2 pack cars (e.g. BMW_6_M3GTR_01 -> BMW_2_M3GTR_05) resolve inside the pack's
+    inner zip and invalidate pre-existing empty stamps whose prefix named the car."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "cache"
+        fm4_db = _write_db(
+            root / "fm4_gamedb.slt",
+            _wheel_db([("BMW_6_M3GTR_01", 234)], [(234, "BMW_2_M3GTR_05")]),
+        )
+        inner = _zip(
+            {
+                "media/cars/BMW_6_M3GTR_01/bmw_6_m3gtr_01.carbin": b"car",
+                "media/wheels/BMW_2_M3GTR_05/wheel.xds": b"bmw2-xds",
+                "media/wheels/BMW_2_M3GTR_05/bmw_2_m3gtr_05.carbin": b"bmw2-carbin",
+                "media/wheels/BMW_2_M3GTR_05/wheel2.xds": b"bmw2-blur",
+            }
+        )
+        pack_bytes = _live({"Media/DLCZips/0002_pri_65.zip": inner}, "2001-2005 Car Pack")
+        pkg_path = "content/0000000000000000/4d530910/00000002/4d53091000000002"
+        d2_iso = _disc(root / "fm4_d2.iso", FM4, 2, 2, files={pkg_path: pack_bytes})
+        src = forza_roster.Source(
+            "FM4",
+            "FM4 disc 2 / 2001-2005 Car Pack",
+            "Media/DLCZips/0002_pri_65.zip::media/cars/BMW_6_M3GTR_01/",
+            0,
+            1,
+            "car",
+            iso=str(d2_iso),
+            package=pkg_path,
+        )
+        car_dir = cache / "fm4" / "BMW_6_M3GTR_01"
+        car_dir.mkdir(parents=True)
+        (car_dir / port_car.WHEEL_STAMP).write_text(
+            json.dumps(
+                {
+                    "path": "Media/DLCZips/0002_pri_65.zip",
+                    "prefix": "media/wheels/bmw_6_m3gtr_01/",
+                    "wanted": list(port_car.WHEEL_FILES),
+                    "files": [],
+                }
+            )
+        )
+        files = port_car.extract_wheel(src, "BMW_6_M3GTR_01", cache, log=lambda _: None, gamedb=fm4_db)
+        assert files == ["wheel.carbin", "wheel.xds", "wheel2.xds"]
+        assert (car_dir / "wheel.xds").read_bytes() == b"bmw2-xds"
+        assert (car_dir / "wheel.carbin").read_bytes() == b"bmw2-carbin"
+        stamp = json.loads((car_dir / port_car.WHEEL_STAMP).read_text())
+        assert stamp["prefix"] == "media/wheels/bmw_2_m3gtr_05/"
+
+
+def test_extract_wheel_fallback_when_stock_target_missing_and_both_missing():
+    """If List_Wheels.MediaName is absent on disc, falls back to <CarMediaName>.zip and caches
+    the fallback; if neither exists, returns [] gracefully and caches the miss."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "cache"
+        db_path = _write_db(
+            root / "fh1_gamedb.slt",
+            _wheel_db(
+                [("LOT_ElanSprint_72", 77), ("GHOST_Car_99", 88)],
+                [(77, "LOT_ElanElanSprint_72"), (88, "MISSING_Wheel_99")],
+            ),
+        )
+        # Disc has LOT_ElanSprint_72.zip only (missing the typo'd LOT_ElanElanSprint_72.zip)
+        # and neither archive for GHOST_Car_99.
+        iso = _disc(
+            root / "fh1.iso",
+            FH1,
+            files={
+                "media/cars/LOT_ElanSprint_72.zip": _zip({"LOT_ElanSprint_72.carbin": b"car"}),
+                "media/wheels/LOT_ElanSprint_72.zip": _zip(
+                    {"wheel.xds": b"elan-xds", "LOT_ElanSprint_72.carbin": b"elan-carbin"}
+                ),
+                "media/cars/GHOST_Car_99.zip": _zip({"GHOST_Car_99.carbin": b"car"}),
+            },
+        )
+        elan_src = forza_roster.Source("FH1", "FH1", "media/cars/LOT_ElanSprint_72.zip", 0, 1, "car", iso=str(iso))
+        files = port_car.extract_wheel(elan_src, "LOT_ElanSprint_72", cache, log=lambda _: None, gamedb=db_path)
+        assert files == ["wheel.carbin", "wheel.xds"]
+        assert (cache / "fh1" / "LOT_ElanSprint_72" / "wheel.xds").read_bytes() == b"elan-xds"
+        stamp = json.loads((cache / "fh1" / "LOT_ElanSprint_72" / port_car.WHEEL_STAMP).read_text())
+        assert stamp["path"] == "media/wheels/LOT_ElanSprint_72.zip"
+        assert stamp["stock"] == ["media/wheels/LOT_ElanElanSprint_72.zip", ""]
+        # Second call hits fallback cache without opening ISO.
+        with mock.patch.object(port_car, "XIso", side_effect=AssertionError("ISO should not be reopened")):
+            assert (
+                port_car.extract_wheel(elan_src, "LOT_ElanSprint_72", cache, log=lambda _: None, gamedb=db_path)
+                == files
+            )
+
+        # Neither stock nor car media archive exists -> [] cached without reopening ISO.
+        ghost_src = forza_roster.Source("FH1", "FH1", "media/cars/GHOST_Car_99.zip", 0, 1, "car", iso=str(iso))
+        assert port_car.extract_wheel(ghost_src, "GHOST_Car_99", cache, log=lambda _: None, gamedb=db_path) == []
+        with mock.patch.object(port_car, "XIso", side_effect=AssertionError("ISO should not be reopened")):
+            assert port_car.extract_wheel(ghost_src, "GHOST_Car_99", cache, log=lambda _: None, gamedb=db_path) == []
+
+
+def test_extract_wheel_case_only_difference_preserves_existing_cache_stamp():
+    """When List_Wheels.MediaName differs from Car.MediaName only in case (e.g. CHE_VOLT_11 vs
+    CHE_Volt_11), existing wheel_source.json stays a cache hit with zero re-extraction."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "cache"
+        db_path = _write_db(
+            root / "fm4_gamedb.slt",
+            _wheel_db([("CHE_Volt_11", 500)], [(500, "CHE_VOLT_11")]),
+        )
+        src = forza_roster.Source("FM4", "FM4 disc 1", "Media/cars/CHE_Volt_11.zip", 0, 1, "car", iso="unused.iso")
+        car_dir = cache / "fm4" / "CHE_Volt_11"
+        car_dir.mkdir(parents=True)
+        (car_dir / port_car.WHEEL_STAMP).write_text(
+            json.dumps(
+                {
+                    "path": "Media/wheels/CHE_Volt_11.zip",
+                    "prefix": "",
+                    "wanted": list(port_car.WHEEL_FILES),
+                    "files": ["wheel.carbin", "wheel.xds"],
+                }
+            )
+        )
+        with mock.patch.object(port_car, "XIso", side_effect=AssertionError("ISO should not be opened")):
+            files = port_car.extract_wheel(src, "CHE_Volt_11", cache, log=lambda _: None, gamedb=db_path)
+        assert files == ["wheel.carbin", "wheel.xds"]
+
+
+def test_extract_wheel_with_fm4_dlc_merged_gamedb():
+    """FM4 DLC merge preserves List_Wheels rows so a DLC pack car resolves StockWheelID."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "cache"
+        disc_db = _write_db(root / "disc.slt", _wheel_db([("BASE_Car_10", 1)], [(1, "BASE_Car_10")]))
+        patch_bytes = _wheel_db([("DLC_Race_12", 9001)], [(9001, "DLC_Base_12")], first_car_id=2001)
+        merged_db = root / "merged.slt"
+        fm4_dlc.merge(disc_db, [(34000, "media/db/patch/34000_merge.slt", patch_bytes)], merged_db)
+
+        inner = _zip(
+            {
+                "media/cars/DLC_Race_12/dlc_race_12.carbin": b"car",
+                "media/wheels/DLC_Base_12/wheel.xds": b"dlc-wheel-xds",
+                "media/wheels/DLC_Base_12/dlc_base_12.carbin": b"dlc-wheel-carbin",
+            }
+        )
+        pack_path = root / "dlc_pack"
+        pack_path.write_bytes(_live({"Media/DLCZips/34_pri_65.zip": inner}, "Test DLC Pack"))
+        src = forza_roster.Source(
+            "FM4",
+            "FM4 DLC / Test DLC Pack",
+            "Media/DLCZips/34_pri_65.zip::media/cars/DLC_Race_12/",
+            0,
+            1,
+            "car",
+            iso="",
+            package=str(pack_path),
+        )
+        files = port_car.extract_wheel(src, "DLC_Race_12", cache, log=lambda _: None, gamedb=merged_db)
+        assert files == ["wheel.carbin", "wheel.xds"]
+        assert (cache / "fm4" / "DLC_Race_12" / "wheel.xds").read_bytes() == b"dlc-wheel-xds"
+        assert (cache / "fm4" / "DLC_Race_12" / "wheel.carbin").read_bytes() == b"dlc-wheel-carbin"
+
+
+def test_extract_wheel_cleans_stale_files_on_reextract():
+    """Re-extracting from a different wheel archive removes stale optional files (e.g.
+    wheel_shadersettings.xml) that the new archive does not provide."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cache = root / "cache"
+        db_path = _write_db(root / "fm4.slt", _wheel_db([("CAR_A_10", 2)], [(2, "CAR_B_10")]))
+        iso = _disc(
+            root / "fm4.iso",
+            FM4,
+            1,
+            2,
+            files={"Media/wheels/CAR_B_10.zip": _zip({"wheel.xds": b"new-xds"})},
+        )
+        src = forza_roster.Source("FM4", "FM4 disc 1", "Media/cars/CAR_A_10.zip", 0, 1, "car", iso=str(iso))
+        car_dir = cache / "fm4" / "CAR_A_10"
+        car_dir.mkdir(parents=True)
+        (car_dir / "wheel_shadersettings.xml").write_bytes(b"stale-settings")
+        (car_dir / port_car.WHEEL_STAMP).write_text(
+            json.dumps(
+                {
+                    "path": "Media/wheels/CAR_A_10.zip",
+                    "prefix": "",
+                    "wanted": list(port_car.WHEEL_FILES),
+                    "files": ["wheel.xds", "wheel_shadersettings.xml"],
+                }
+            )
+        )
+        files = port_car.extract_wheel(src, "CAR_A_10", cache, log=lambda _: None, gamedb=db_path)
+        assert files == ["wheel.xds"]
+        assert not (car_dir / "wheel_shadersettings.xml").exists()
+
+
+def test_prepare_car_passes_for_source_gamedb_to_extract_wheel():
+    """prepare_car resolves gamedb via fm4_dlc.for_source before extract_wheel and passes it in
+    (shared by port_car, port_batch.worker, and web/worker_py.build_car)."""
+    from types import SimpleNamespace
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fake_db = root / "fm4" / "gamedb.slt"
+        fake_folder = root / "fm4" / "HOL_1_CommodoreVE_11"
+        src = forza_roster.Source("FM4", "FM4 disc 1", "Media/cars/HOL_1_CommodoreVE_11.zip", 0, 1, "car", iso="d1.iso")
+        args = SimpleNamespace(cache=root, damage=None, no_cockpit=True)
+        seen_wheel_kwargs: dict = {}
+
+        def fake_extract_wheel(_source, _media, _cache, _log, **kwargs):
+            seen_wheel_kwargs.update(kwargs)
+            return []
+
+        fake_car = SimpleNamespace(body=[])
+        with (
+            mock.patch.object(fm4_dlc, "for_source", return_value=fake_db) as mock_for_source,
+            mock.patch.object(port_car, "extract_car", return_value=fake_folder),
+            mock.patch.object(port_car, "extract_wheel", side_effect=fake_extract_wheel),
+            mock.patch.object(port_car, "extract_brakes", return_value=[]),
+            mock.patch.object(port_car, "extract_colour_settings", return_value=[]),
+            mock.patch.object(port_car, "extract_trim_media", return_value=None),
+            mock.patch.object(port_car.forza2dsf, "load_car", return_value=fake_car),
+            mock.patch.object(port_car.forza2dsf, "car_dims", return_value=SimpleNamespace()),
+            mock.patch.object(port_car, "_pick_hosts", return_value=(266, None, {}, None)),
+        ):
+            prep = port_car.prepare_car(args, src, "HOL_1_CommodoreVE_11", [Path("d1.iso")], log=lambda _: None)
+
+        mock_for_source.assert_called_once_with(src, [Path("d1.iso")], root)
+        assert seen_wheel_kwargs == {"gamedb": fake_db}
+        assert prep.gamedb == fake_db

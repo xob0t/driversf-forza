@@ -283,6 +283,60 @@ Note that `FOR_TaurusSHO_10` and `TOY_Prius_11` lack `ShaderSettings.xml` on FM4
 while FH1 ships one; ranking `playable` ahead of missing optional inputs ensures neither
 stays on its FH1 stub.
 
+## Stock wheel archives
+
+Surveyed 2026-12-25 across all 851 car sources (175 FH1, 500 FM4 disc 1 + disc 2 packs,
+176 FM4 DLC = 721 unique built cars; #1033).
+
+**Engine rule (confirmed-static).** Neither game looks up a car's stock wheel archive by
+`Data_Car.MediaName`. Both engines resolve `Data_Car.StockWheelID -> List_Wheels.MediaName`
+and open `game:\media\wheels\<WheelMediaName>\` (`wheel.xds`, `<WheelMediaName>.carbin`,
+`wheel2.xds`, `ShaderSettings.xml`):
+
+- **FH1 `default.xex`:**
+  - `0x82009a10` (xref `0x824c4f84`): `SELECT List_Wheels.MediaName AS WheelMediaName FROM Data_Car JOIN List_Wheels ON List_Wheels.Id = ` + `StockWheelID` (`0x82009a00`) + ` WHERE Data_Car.Id = ` (`0x820099e8`).
+  - `0x8200b110` (xref `0x824d21b4`): `SELECT * FROM List_Wheels JOIN Data_Car ON List_Wheels.Id = Data_Car.StockWheelID WHERE Data_Car.Id = `.
+  - `0x8200b61c` / `0x8200b668` (xref `0x824d1524`): `SELECT *,List_UpgradeBrakes.Level AS BrakeLevel, List_Wheels.MediaName AS WheelMediaName ... JOIN List_Wheels ON List_Wheels.Id = StockWheelID `.
+  - `0x82005b14`: `game:\media\wheels\`, `0x8205eb30`: `%swheel.xds`.
+- **FM4 `default.xex`:**
+  - `0x8200afb0` (xref `0x823c5384`): `SELECT List_Wheels.MediaName AS WheelMediaName FROM Data_Car JOIN List_Wheels ON List_Wheels.Id = ` + `StockWheelID` (`0x8200afa0`) + ` WHERE Data_Car.Id = ` (`0x8200af88`).
+  - `0x8200c598` (xref `0x823d4d8c`): `SELECT * FROM List_Wheels JOIN Data_Car ON List_Wheels.Id = Data_Car.StockWheelID WHERE Data_Car.Id = `.
+  - `0x8200caa4` / `0x8200caf0` (xref `0x823d407c`): `SELECT *,List_UpgradeBrakes.Level AS BrakeLevel, List_Wheels.MediaName AS WheelMediaName ... JOIN List_Wheels ON List_Wheels.Id = StockWheelID `.
+  - `0x82049f0c`: `game:\media\wheels\`, `0x82047d14`: `%swheel.xds`.
+
+**Roster survey (all 851 car sources / 721 unique built cars).**
+
+- **Before (`Media/wheels/<CarMediaName>` only):** 52 built cars (49 FM4 race/livery
+  variants: 29 on disc 1, 20 in disc 2 packs; plus 3 FH1 Showcase variants:
+  `AUS_ShowCaseMiniCooperS_65`, `FIA_ShowCase500AbarthSS_10`, `PEU_ShowCase205T16_84`)
+  had no archive under their own media name and cached empty `wheel_source.json`
+  (`"files": []`), falling back to generic `GLOBAL_Wheel_Blur_LOD1`.
+- **After (`Data_Car.StockWheelID -> List_Wheels.MediaName`):** **851/851** car sources
+  (and **52/52** previously empty cars) resolve inside their **own** disc or STFS car
+  pack (0 missing, 0 cross-disc lookups), and every resolved archive holds `wheel.xds`,
+  `<WheelMediaName>.carbin`, and `wheel2.xds` (plus `ShaderSettings.xml` on 11 of the
+  52: all 9 V8 Supercars and both `CHE_89/99_FLM09_10`).
+- **Notable cases confirmed on disc/pack:**
+  - Every FM4 disc 2 pack is self-contained for its cars' stock wheels (12 shared wheel
+    archives such as `HOL_88_CommodoreVE_11`, `FER_62_F430GT_06`, `AUD_A4Touring_08`,
+    and `AUD_8_R10_06` are duplicated byte-for-byte between FM4 disc 1 and the disc 2
+    packs that reference them).
+  - `BMW_6_M3GTR_01` -> `BMW_2_M3GTR_05` (both in FM4 disc 2 / `0002_pri_65.zip`).
+  - `MCL_41_McLarenF1GTR_98` -> `MCL_43_McLarenF1GTR_97` (in FM4 disc 2 /
+    `0001_pri_65.zip`), while `MCL_43_McLarenF1GTR_97` (FM4 disc 1) has `StockWheelID =
+    241` -> `CHE_4_CorvetteC6R_06` (on FM4 disc 1). No chaining is needed.
+  - `TOY_25_SC430_08` -> `TOY_36_SC430_08` and `DOD_11_ViperCC_08` ->
+    `POR_3_911GT3Cup_05`: both targets live inside FM4 disc 2 / `0003_pri_65.zip` (the
+    same pack as both cars), each with valid 256x256 `wheel.xds`, `wheel2.xds`, and
+    `<WheelMediaName>.carbin`.
+  - `LOT_ElanSprint_72` (FH1): `List_Wheels.MediaName` is `LOT_ElanElanSprint_72`, and
+    both `media/wheels/LOT_ElanSprint_72.zip` and `media/wheels/LOT_ElanElanSprint_72.zip`
+    exist on the FH1 disc with byte-identical `wheel.xds`, `wheel_LOD0.xds`,
+    `wheel0..3.xds`, and `.carbin`.
+  - On 16 cars whose `List_Wheels.MediaName` differs from `Data_Car.MediaName` only in
+    letter case (e.g. `CHE_Volt_11` vs `CHE_VOLT_11`), `port_car.extract_wheel` keeps
+    `media` so existing `wheel_source.json` stamps remain valid without re-extraction.
+
 ## Roster
 
 `src/dsfforza/build/forza_roster.py` reads only zip central directories, so a full run

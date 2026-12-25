@@ -185,6 +185,31 @@ def _read_gamedb_cars(db: sqlite3.Connection) -> tuple[dict[str, int], dict[str,
     return years, playable
 
 
+def read_stock_wheels(db: sqlite3.Connection) -> dict[str, str]:
+    """{car MediaName lower: List_Wheels.MediaName} from Data_Car JOIN List_Wheels.
+
+    Both FH1 (default.xex 0x82009a10 / 0x8200b110) and FM4 (default.xex 0x8200afb0 /
+    0x8200c598) resolve a car's stock wheel archive via `Data_Car.StockWheelID =
+    List_Wheels.Id` -> `List_Wheels.MediaName` (research/forza-sources.md,
+    "Stock wheel archives").
+    """
+    if not (_has_table(db, "Data_Car") and _has_table(db, "List_Wheels")):
+        return {}
+    car_cols = {row[1].lower(): row[1] for row in db.execute("PRAGMA table_info(Data_Car)")}
+    wheel_cols = {row[1].lower(): row[1] for row in db.execute("PRAGMA table_info(List_Wheels)")}
+    if not ({"medianame", "stockwheelid"} <= car_cols.keys() and {"id", "medianame"} <= wheel_cols.keys()):
+        return {}
+    query = (
+        f'SELECT c."{car_cols["medianame"]}", w."{wheel_cols["medianame"]}" '
+        f'FROM Data_Car c JOIN List_Wheels w ON c."{car_cols["stockwheelid"]}" = w."{wheel_cols["id"]}"'
+    )
+    return {
+        str(car_media).lower(): str(wheel_media)
+        for car_media, wheel_media in db.execute(query)
+        if car_media and wheel_media
+    }
+
+
 def car_db_info(image: XIso) -> tuple[dict[str, int], dict[str, bool]]:
     """(model years, player-selectable flags) from a disc's Media/db/gamedb.slt Data_Car."""
     for path in ("Media/db/gamedb.slt", "media/db/gamedb.slt"):
