@@ -759,12 +759,15 @@ def _is_empty_path(node: ET.Element, name: str, st: _GearEvalState) -> bool:
 
 
 def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, name: str, st: _GearEvalState) -> bool:
-    if tag == "Rectangle" and "Stroke" in node.attrib:
-        return False
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw < 0 or rh < 0:
         return False
+    if tag == "Rectangle" and "Stroke" in node.attrib:
+        sw = float(node.get("StrokeThickness", 1.0))
+        if not math.isfinite(sw) or sw < 0:
+            return False
+        rx, ry, rw, rh = rx - sw / 2.0, ry - sw / 2.0, rw + sw, rh + sw
     if tag == "Image" and (rw <= 0 or rh <= 0):
         return False
     rto = _parse_rto(node)
@@ -876,6 +879,8 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or name in st.all_targets:
+        return False
+    if "Stroke" in node.attrib and node.get("Stroke") != node.get("Fill"):
         return False
     bounds = _rect_transformed_bounds(node, rx, ry, rw, rh)
     if bounds is None:
