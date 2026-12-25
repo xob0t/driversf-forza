@@ -14,8 +14,10 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
+#include <libavutil/samplefmt.h>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -76,6 +78,12 @@ static int drain_frames(
         if (ret < 0) {
             return ret;
         }
+        if (frame->format != AV_SAMPLE_FMT_FLTP ||
+            frame->ch_layout.nb_channels < channels ||
+            !frame->extended_data) {
+            av_frame_unref(frame);
+            return AVERROR_INVALIDDATA;
+        }
         int n = frame->nb_samples;
         if (*written + n > num_samples) {
             n = num_samples - *written;
@@ -83,11 +91,21 @@ static int drain_frames(
         if (n > 0) {
             if (channels == 1) {
                 const float *src = (const float *)frame->extended_data[0];
+                if (!src) {
+                    av_frame_unref(frame);
+                    return AVERROR_INVALIDDATA;
+                }
                 int16_t *dst = pcm + *written;
                 for (int s = 0; s < n; s++) {
                     dst[s] = flt_to_s16(src[s]);
                 }
             } else {
+                for (int ch = 0; ch < channels; ch++) {
+                    if (!frame->extended_data[ch]) {
+                        av_frame_unref(frame);
+                        return AVERROR_INVALIDDATA;
+                    }
+                }
                 for (int ch = 0; ch < channels; ch++) {
                     const float *src = (const float *)frame->extended_data[ch];
                     int16_t *dst = pcm + (*written) * channels + ch;
@@ -255,15 +273,30 @@ XMA_EXPORT uint8_t *xma_decode_subsong_wav(
         off += chunk;
 
         int sret = avcodec_send_packet(ctx, pkt);
+        if (sret == AVERROR(EAGAIN)) {
+            /* Per FFmpeg's send/receive contract, EAGAIN means the packet was not accepted;
+             * drain buffered frames and resend the same packet before releasing it. */
+            drain_frames(ctx, frame, pcm, channels, num_samples, &written);
+            if (written < num_samples) {
+                sret = avcodec_send_packet(ctx, pkt);
+            }
+        }
         av_packet_unref(pkt);
-        if (sret < 0 && sret != AVERROR(EAGAIN)) {
+        if (sret < 0) {
             continue;
         }
         drain_frames(ctx, frame, pcm, channels, num_samples, &written);
     }
 
     if (written < num_samples) {
-        if (avcodec_send_packet(ctx, NULL) == 0) {
+        int fret = avcodec_send_packet(ctx, NULL);
+        if (fret == AVERROR(EAGAIN)) {
+            drain_frames(ctx, frame, pcm, channels, num_samples, &written);
+            if (written < num_samples) {
+                fret = avcodec_send_packet(ctx, NULL);
+            }
+        }
+        if (fret == 0) {
             drain_frames(ctx, frame, pcm, channels, num_samples, &written);
         }
     }

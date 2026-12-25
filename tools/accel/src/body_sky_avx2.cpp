@@ -367,7 +367,12 @@ inline bool solid_hit_one_exact_avx2(
     const __m256 vabs = _mm256_set1_ps(1e-4f);
     const __m256 vsign = _mm256_set1_ps(-0.0f);
 
-    int32_t stack[192];
+    // build_node caps binary BVH depth at 56, so collapse_oct produces at most 56 internal
+    // ONode levels with up to 8 children pushed per level (+7 net): worst-case sp = 1 + 7 * 56 = 393.
+    constexpr int OCT_STACK_CAP = 512;
+    static_assert(OCT_STACK_CAP >= 1 + 7 * 56, "ONode stack must cover binary depth 56 worst case");
+
+    int32_t stack[OCT_STACK_CAP];
     int sp = 0;
     stack[sp++] = view.root;
     while (sp > 0) {
@@ -476,7 +481,10 @@ inline bool solid_hit_one_from_avx2(
     const __m256 vabs = _mm256_set1_ps(1e-4f);
     const __m256 vsign = _mm256_set1_ps(-0.0f);
 
-    int32_t stack[192];
+    constexpr int OCT_STACK_CAP = 512;
+    static_assert(OCT_STACK_CAP >= 1 + 7 * 56, "ONode stack must cover binary depth 56 worst case");
+
+    int32_t stack[OCT_STACK_CAP];
     int sp = 0;
     stack[sp++] = start_node;
 
@@ -654,7 +662,9 @@ inline void solid_hit_packet_avx2(
         int32_t node;
         uint32_t mask;
     };
-    StackItem stack[256];
+    constexpr int OCT_STACK_CAP = 512;
+    static_assert(OCT_STACK_CAP >= 1 + 7 * 56, "ONode stack must cover binary depth 56 worst case");
+    StackItem stack[OCT_STACK_CAP];
     int sp = 0;
     stack[sp++] = {view.root, alive};
 
@@ -1094,6 +1104,8 @@ inline bool hit_leaf_oct_any_avx2_impl(
     bool has_tmax,
     float f_tmin,
     float f_tmax,
+    float f_tmin_cert,
+    float f_tmax_cert,
     bool two_sided,
     bool compensated_dot,
     bool inclusive_max,
@@ -1174,7 +1186,10 @@ inline bool hit_leaf_oct_any_avx2_impl(
                         const __m256 tt_c = _mm256_mul_ps(t_tol, v125);
                         const __m256 uvt_c = _mm256_mul_ps(uv_tol, v125);
                         const __m256 uvt2_c = _mm256_add_ps(uvt_c, uvt_c);
-                        const __m256 tmin_c = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(f_tmin), _mm256_add_ps(abs_det, dt_c)), tt_c);
+                        const __m256 det_for_tmin = (f_tmin_cert >= 0.0f)
+                            ? _mm256_add_ps(abs_det, dt_c)
+                            : _mm256_sub_ps(abs_det, dt_c);
+                        const __m256 tmin_c = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(f_tmin_cert), det_for_tmin), tt_c);
                         __m256 mc = _mm256_and_ps(
                             m,
                             _mm256_and_ps(
@@ -1189,7 +1204,10 @@ inline bool hit_leaf_oct_any_avx2_impl(
                             )
                         );
                         if (has_tmax) {
-                            const __m256 tmax_c = _mm256_sub_ps(_mm256_mul_ps(_mm256_set1_ps(f_tmax), _mm256_sub_ps(abs_det, dt_c)), tt_c);
+                            const __m256 det_for_tmax = (f_tmax_cert >= 0.0f)
+                                ? _mm256_sub_ps(abs_det, dt_c)
+                                : _mm256_add_ps(abs_det, dt_c);
+                            const __m256 tmax_c = _mm256_sub_ps(_mm256_mul_ps(_mm256_set1_ps(f_tmax_cert), det_for_tmax), tt_c);
                             mc = _mm256_and_ps(mc, _mm256_cmp_ps(dist, tmax_c, _CMP_LT_OQ));
                         }
                         const uint32_t cm = static_cast<uint32_t>(_mm256_movemask_ps(mc));
@@ -1235,6 +1253,8 @@ inline bool any_hit_ray_avx2_impl(
     bool has_tmax,
     float f_tmin,
     float f_tmax,
+    float f_tmin_cert,
+    float f_tmax_cert,
     bool can_f32_leaf,
     bool two_sided,
     bool compensated_dot,
@@ -1265,13 +1285,18 @@ inline bool any_hit_ray_avx2_impl(
     const __m256 vdy = _mm256_set1_ps(static_cast<float>(dir_bvh.y));
     const __m256 vdz = _mm256_set1_ps(static_cast<float>(dir_bvh.z));
     const __m256 vo_l1 = _mm256_set1_ps(static_cast<float>(o_l1_d));
-    const __m256 vzero = _mm256_setzero_ps();
+    const float f_tmin_slab = (t_min < 0.0)
+        ? (std::isfinite(f_tmin) ? (f_tmin - std::fabs(f_tmin) * 2e-4f - 1e-4f) : -1e38f)
+        : 0.0f;
+    const __m256 vtmin_slab = _mm256_set1_ps(f_tmin_slab);
     const __m256 v2e4 = _mm256_set1_ps(2e-4f);
     const __m256 vabs = _mm256_set1_ps(1e-4f);
     const __m256 vsign = _mm256_set1_ps(-0.0f);
     const __m256 vtmax = _mm256_set1_ps(f_tmax);
 
-    int32_t stack[256];
+    constexpr int OCT_STACK_CAP = 512;
+    static_assert(OCT_STACK_CAP >= 1 + 7 * 56, "ONode stack must cover binary depth 56 worst case");
+    int32_t stack[OCT_STACK_CAP];
     int sp = 0;
     stack[sp++] = view.root;
 
@@ -1301,6 +1326,8 @@ inline bool any_hit_ray_avx2_impl(
                         has_tmax,
                         f_tmin,
                         f_tmax,
+                        f_tmin_cert,
+                        f_tmax_cert,
                         two_sided,
                         compensated_dot,
                         inclusive_max,
@@ -1325,7 +1352,7 @@ inline bool any_hit_ray_avx2_impl(
         const ONode& on = odata[cur];
         const __m256 tx0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.lx), vox), vix);
         const __m256 tx1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.hx), vox), vix);
-        __m256 tmin = _mm256_max_ps(vzero, _mm256_min_ps(tx0, tx1));
+        __m256 tmin = _mm256_max_ps(vtmin_slab, _mm256_min_ps(tx0, tx1));
         __m256 tmax = _mm256_max_ps(tx0, tx1);
 
         const __m256 ty0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(on.ly), voy), viy);
@@ -1815,6 +1842,8 @@ bool any_hit_ray_avx2(
     bool has_tmax,
     float f_tmin,
     float f_tmax,
+    float f_tmin_cert,
+    float f_tmax_cert,
     bool can_f32_leaf,
     bool two_sided,
     bool compensated_dot,
@@ -1823,7 +1852,7 @@ bool any_hit_ray_avx2(
 ) {
     return any_hit_ray_avx2_impl<false>(
         view, orig, dir, orig, dir, {0.0, 0.0, 0.0}, 1.0,
-        t_min, t_max, has_tmax, f_tmin, f_tmax, can_f32_leaf,
+        t_min, t_max, has_tmax, f_tmin, f_tmax, f_tmin_cert, f_tmax_cert, can_f32_leaf,
         two_sided, compensated_dot, inclusive_max, last_hit
     );
 }
@@ -1841,6 +1870,8 @@ bool any_hit_ray_transformed_avx2(
     bool has_tmax,
     float f_tmin,
     float f_tmax,
+    float f_tmin_cert,
+    float f_tmax_cert,
     bool can_f32_leaf,
     bool two_sided,
     bool compensated_dot,
@@ -1849,7 +1880,7 @@ bool any_hit_ray_transformed_avx2(
 ) {
     return any_hit_ray_avx2_impl<true>(
         view, orig_hub, dir_hub, orig_body, dir_body, hub, side,
-        t_min, t_max, has_tmax, f_tmin, f_tmax, can_f32_leaf,
+        t_min, t_max, has_tmax, f_tmin, f_tmax, f_tmin_cert, f_tmax_cert, can_f32_leaf,
         two_sided, compensated_dot, inclusive_max, last_hit
     );
 }

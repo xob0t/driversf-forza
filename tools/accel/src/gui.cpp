@@ -901,7 +901,9 @@ DSFF_API int32_t dsff_emblem_rasterize(
     uint8_t* out_rgba,
     float* out_ndot
 ) {
-    if (img_w <= 0 || img_h <= 0 || n_tris < 0 || !normal || !out_rgba || !out_ndot) return -2;
+    if (img_w <= 0 || img_h <= 0 || tw <= 0 || th <= 0 || !tex_rgba || n_tris < 0 || !normal || !out_rgba || !out_ndot) {
+        return -2;
+    }
     const size_t npix = static_cast<size_t>(img_h) * static_cast<size_t>(img_w);
     std::memset(out_rgba, 0, npix * 4u);
     for (size_t i = 0; i < npix; ++i) out_ndot[i] = 1.0f;

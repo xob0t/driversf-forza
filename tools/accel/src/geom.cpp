@@ -943,10 +943,11 @@ DSFF_API int64_t dsff_remap_indices_i32(
     int32_t* out_new_i,
     int32_t* out_first_pos
 ) {
-    if (n_pool < 0 || n_flat < 0 || cur_verts < 0 || max_verts < 0) return -2;
+    if (n_pool < 0 || n_flat < 0 || cur_verts < 0) return -2;
     if (n_flat == 0) return 0;
     if (!remap || !flat_i || !out_idx || !out_new_i || !out_first_pos) return -2;
 
+    const bool check_max = (max_verts >= 0);
     int64_t n_new = 0;
     for (int64_t p = 0; p < n_flat; ++p) {
         const int32_t vi = flat_i[p];
@@ -956,7 +957,7 @@ DSFF_API int64_t dsff_remap_indices_i32(
         }
         int32_t mapped = remap[vi];
         if (mapped < 0) {
-            if (static_cast<int64_t>(cur_verts) + n_new >= static_cast<int64_t>(max_verts)) {
+            if (check_max && static_cast<int64_t>(cur_verts) + n_new >= static_cast<int64_t>(max_verts)) {
                 for (int64_t r = 0; r < n_new; ++r) remap[out_new_i[r]] = -1;
                 return -3;
             }
@@ -1466,7 +1467,10 @@ DSFF_API int32_t dsff_tyre_uvs(
             const int64_t idx = t * 3 + c;
             uv_out[idx * 2 + 0] = ru;
             uv_out[idx * 2 + 1] = rv;
-            qkey_out[idx] = (static_cast<int64_t>(qu) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(qv));
+            qkey_out[idx] = static_cast<int64_t>(
+                (static_cast<uint64_t>(static_cast<uint32_t>(qu)) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(qv))
+            );
         }
     }
     return 0;

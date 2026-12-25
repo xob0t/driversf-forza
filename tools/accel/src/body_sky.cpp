@@ -43,6 +43,15 @@ namespace dsff_sky {
 bool cpu_has_avx2() {
 #if defined(_MSC_VER) && defined(_M_X64)
     static const bool detected = []() -> bool {
+#if defined(_WIN32)
+        char env_buf[8] = {};
+        const DWORD env_len = GetEnvironmentVariableA(
+            "DSFF_ACCEL_NO_AVX2", env_buf, static_cast<DWORD>(sizeof(env_buf))
+        );
+        if (env_len > 0 && (env_len >= sizeof(env_buf) || env_buf[0] != '0')) {
+            return false;
+        }
+#endif
         int regs[4] = {0, 0, 0, 0};
         __cpuid(regs, 0);
         if (regs[0] < 7) return false;
@@ -312,6 +321,8 @@ inline bool hit_leaf_quad_any_sse2(
     bool has_tmax,
     float f_tmin,
     float f_tmax,
+    float f_tmin_cert,
+    float f_tmax_cert,
     bool two_sided,
     bool compensated_dot,
     bool inclusive_max,
@@ -389,7 +400,10 @@ inline bool hit_leaf_quad_any_sse2(
                         const __m128 tt_c = _mm_mul_ps(t_tol, v125);
                         const __m128 uvt_c = _mm_mul_ps(uv_tol, v125);
                         const __m128 uvt2_c = _mm_add_ps(uvt_c, uvt_c);
-                        const __m128 tmin_c = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(f_tmin), _mm_add_ps(abs_det, dt_c)), tt_c);
+                        const __m128 det_for_tmin = (f_tmin_cert >= 0.0f)
+                            ? _mm_add_ps(abs_det, dt_c)
+                            : _mm_sub_ps(abs_det, dt_c);
+                        const __m128 tmin_c = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(f_tmin_cert), det_for_tmin), tt_c);
                         __m128 mc = _mm_and_ps(
                             m,
                             _mm_and_ps(
@@ -404,7 +418,10 @@ inline bool hit_leaf_quad_any_sse2(
                             )
                         );
                         if (has_tmax) {
-                            const __m128 tmax_c = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(f_tmax), _mm_sub_ps(abs_det, dt_c)), tt_c);
+                            const __m128 det_for_tmax = (f_tmax_cert >= 0.0f)
+                                ? _mm_sub_ps(abs_det, dt_c)
+                                : _mm_add_ps(abs_det, dt_c);
+                            const __m128 tmax_c = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(f_tmax_cert), det_for_tmax), tt_c);
                             mc = _mm_and_ps(mc, _mm_cmplt_ps(dist, tmax_c));
                         }
                         const int cm = _mm_movemask_ps(mc);
@@ -1627,24 +1644,30 @@ struct SkyBvh {
         const float ix = static_cast<float>(invd0);
         const float iy = static_cast<float>(invd1);
         const float iz = static_cast<float>(invd2);
-        const bool has_tmax = std::isfinite(t_max) && t_max < 1e29;
-        const float f_tmin = static_cast<float>(t_min);
-        const float f_tmax = has_tmax ? (f32_hi(t_max) * (1.0f + 2e-4f) + 1e-4f) : 1e38f;
+        const bool has_tmax = std::isfinite(t_max) && t_max < 1e29 && t_max > -1e29;
+        const float f_tmin = f32_lo(t_min);
+        const float f_tmin_cert = f32_hi(t_min);
+        const float f_tmax_hi = has_tmax ? f32_hi(t_max) : 1e38f;
+        const float f_tmax = has_tmax ? (f_tmax_hi + std::fabs(f_tmax_hi) * 2e-4f + 1e-4f) : 1e38f;
+        const float f_tmax_cert = has_tmax ? f32_lo(t_max) : 1e38f;
+        const float f_tmin_slab = (t_min < 0.0)
+            ? (std::isfinite(f_tmin) ? (f_tmin - std::fabs(f_tmin) * 2e-4f - 1e-4f) : -1e38f)
+            : 0.0f;
         const double d_l1_d = std::fabs(dir_bvh.x) + std::fabs(dir_bvh.y) + std::fabs(dir_bvh.z);
-        const bool can_f32_leaf = (d_l1_d > 1e-3 && d_l1_d < 1e4 && std::fabs(t_min) < 1e4 && (!has_tmax || f_tmax < 1e4f));
+        const bool can_f32_leaf = (d_l1_d > 1e-3 && d_l1_d < 1e4 && std::fabs(t_min) < 1e4 && (!has_tmax || std::fabs(f_tmax) < 1e4f));
 
 #if defined(_MSC_VER) && defined(_M_X64)
         if (use_avx2) {
             if (TRANSFORMED) {
                 return dsff_sky::any_hit_ray_transformed_avx2(
                     view(), orig_exact, dir_exact, orig_bvh, dir_bvh, hub, side,
-                    t_min, t_max, has_tmax, f_tmin, f_tmax, can_f32_leaf,
+                    t_min, t_max, has_tmax, f_tmin, f_tmax, f_tmin_cert, f_tmax_cert, can_f32_leaf,
                     two_sided, compensated_dot, inclusive_max, last_hit
                 );
             }
             return dsff_sky::any_hit_ray_avx2(
                 view(), orig_exact, dir_exact, t_min, t_max, has_tmax, f_tmin, f_tmax,
-                can_f32_leaf, two_sided, compensated_dot, inclusive_max, last_hit
+                f_tmin_cert, f_tmax_cert, can_f32_leaf, two_sided, compensated_dot, inclusive_max, last_hit
             );
         }
 #endif
@@ -1660,7 +1683,7 @@ struct SkyBvh {
         const __m128 vdy = _mm_set1_ps(static_cast<float>(dir_bvh.y));
         const __m128 vdz = _mm_set1_ps(static_cast<float>(dir_bvh.z));
         const __m128 vo_l1 = _mm_set1_ps(static_cast<float>(o_l1_d));
-        const __m128 vzero = _mm_setzero_ps();
+        const __m128 vtmin_slab = _mm_set1_ps(f_tmin_slab);
         const __m128 v2e4 = _mm_set1_ps(2e-4f);
         const __m128 vabs = _mm_set1_ps(1e-4f);
         const __m128 vsign = _mm_set1_ps(-0.0f);
@@ -1668,6 +1691,8 @@ struct SkyBvh {
 #else
         (void)quaddata;
         (void)f_tmin;
+        (void)f_tmin_cert;
+        (void)f_tmax_cert;
         (void)can_f32_leaf;
 #endif
 
@@ -1702,6 +1727,8 @@ struct SkyBvh {
                             has_tmax,
                             f_tmin,
                             f_tmax,
+                            f_tmin_cert,
+                            f_tmax_cert,
                             two_sided,
                             compensated_dot,
                             inclusive_max,
@@ -1731,7 +1758,7 @@ struct SkyBvh {
 #if DSFF_HAS_SSE2
             const __m128 tx0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.lx), vox), vix);
             const __m128 tx1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.hx), vox), vix);
-            __m128 tmin = _mm_max_ps(vzero, _mm_min_ps(tx0, tx1));
+            __m128 tmin = _mm_max_ps(vtmin_slab, _mm_min_ps(tx0, tx1));
             __m128 tmax = _mm_max_ps(tx0, tx1);
 
             const __m128 ty0 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(qn.ly), voy), viy);
@@ -1764,7 +1791,7 @@ struct SkyBvh {
                 const float tx1 = (qn.hx[c] - ox) * ix;
                 float tn = tx0 < tx1 ? tx0 : tx1;
                 float tf = tx0 > tx1 ? tx0 : tx1;
-                if (tn < 0.0f) tn = 0.0f;
+                if (tn < f_tmin_slab) tn = f_tmin_slab;
 
                 const float ty0 = (qn.ly[c] - oy) * iy;
                 const float ty1 = (qn.hy[c] - oy) * iy;
