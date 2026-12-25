@@ -641,3 +641,113 @@ crops changed 0 pixels outside the matched dial face on all 12 cars
 (10 visibly restored; `TOY_1_BajaTruck_93` and `TOY_1_BajaTruckWP_93`
 restore all 196 triangles / 50,268 projected pixels underneath an
 unrelated opaque `gls_ch2glossopacityemissive` cluster cover, #1029).
+
+## Duplicate-GUID gauges, shared-t16 Dash and footprint opacity (#986 Part 2, confirmed-static)
+
+Of the 35 remaining `int_gauges` misses on 759 stock scenes after
+`PrivateGauge`, nine draws across nine cars are opaque daytime dials
+blocked only by three overly restrictive planner checks:
+
+1. **Duplicate-GUID occupied `gayge_001` slots (`LAM_LP6704SV_10`,
+   `BMW_Z4_11`, plus `VW_GolfGTi16vMk2_92` across `Gauges` + `Dash`):**
+   One draw matches the legacy `"gauges_diff"` filename check while a
+   second `int_gauges` draw references the same source texture under a
+   `_library` path. On `LAM_LP6704SV_10` (158 of 195 cluster tris flat)
+   and `VW_GolfGTi16vMk2_92` (2-tri `Dash` coolant gauge), decoded base
+   BC7 levels are bit-for-bit identical (`0` differing pixels). On
+   `BMW_Z4_11` (28 of 480 warning-indicator tris flat), both swatchbins
+   share TXCH GUID `{7561468F-ABC8-4EB5-8DB5-56CDB8E4EACE}` (`DXGI 99`,
+   1024 × 512) and 32,766 of 32,768 BC7 blocks; the remaining two Mode-1
+   blocks differ by 1–2 RGB levels on 7 pixels, all outside `gauge_001`'s
+   covered + `PAD=4` wrap footprint (`0` differing pixels hit within
+   `r = 5.0` texels). By contrast, `CHE_CorvetteStingray_67` reuses TXCH
+   GUID `{051C1F1F-57E8-43DB-B4D9-E73B488124AB}` on two differently laid
+   out textures (`33,034` differing pixels, `2,624` inside the `Dash`
+   ROI). `resolve_shared_face` (`fh4_dials.py`) therefore accepts
+   identical decoded images immediately and allows distinct swatchbins
+   with a matching TXCH GUID only when one image agrees byte-for-byte
+   with every other draw over that draw's covered + `PAD` bilinear wrap
+   footprint (`radius = 1 + PAD`). Legacy `"gayge_001"` slots are
+   superseded only when all legacy draws are unified alongside at least
+   one previously uncovered `int_gauges` draw under one joint
+   `GaugeWindow` (`joint_gauge_window`) fitting inside 2048 × 1024,
+   leaving all single-draw and already-covered legacy `"gauges_diff"`
+   cars byte-identical.
+
+2. **Shared-`t16` `Dash` and lone `Dash`-only `int_gauges` draws:**
+   `Sheets.plan` previously ignored `kind == "Dash"`. Secondary DriverEye
+   `Dash` `int_gauges` draws (pass `0x38`, unit diffuse tiling, not in
+   `ART`) whose `t16` resolves to the exact same face via
+   `resolve_shared_face` and whose joint padded window fits inside
+   2048 × 1024 now join `Sheets.printed_gauges` without splitting
+   `gayge_001` (`AST_V8VantageBond_87`, `AUD_SportQuattro_83`,
+   `FOR_Capri_74`, `FOR_Capri_HE_74`, `VW_GolfGTi16vMk2_92`). On
+   `AST_V8VantageBond_87` and both Capris the `Dash` window lies
+   strictly inside the existing `Gauges` window; on `AUD_SportQuattro_83`
+   both remain inset at native 1024². `HOL_CommodoreVK_85` has no
+   `Gauges` `int_gauges` draw at all; its entire 52-triangle instrument
+   cluster lives on `Dash/gaugePod_a_LODS0` (1024² `DXGI 98`, opaque,
+   padded window `((-4, 4), (1048, 1012))`) and is admitted into the
+   vacant slot. Distinct-`t16` `Dash` draws (`DOD_ViperGTSACR_99`,
+   `CHE_CorvetteStingray_67`, `TVR_Sagaris_05`, `TVR_Sagaris_HE_05`,
+   `FER_250TestaRossa_57`, `FIA_124Spider_17`, `CHR_Cuda426_71`,
+   `PLY_HemiCudaBJ_70`, `POR_Panamera_17`) stay excluded so `gayge_001`
+   never halves the main cluster's resolution.
+
+3. **Triangle-covered ±1 bilinear wrap opacity gate and `out_a = 255`:**
+   `int_gauges` samples `t16` with `s1` (`g_samplerLinearWrap`). A
+   continuous point `(x, y)` on a triangle reads texel `(tx, ty)` via
+   bilinear filtering iff `|x - (tx + 0.5)| <= 1` and
+   `|y - (ty + 0.5)| <= 1`. When whole-image `getextrema()[3][0] < 16`
+   (`PAINT_THROUGH_ALPHA`), `footprint_opaque` tests exact Separating
+   Axis Theorem intersection of each unwrapped triangle with
+   `L_inf <= 1.0` squares in wrap coordinates. On `AUD_RS6_15`,
+   `a_min = 186` across the `L_inf <= 1.0` bilinear footprint (`17` even
+   at `L_inf <= 1.5`), whereas all 11 other zero-alpha `Gauges` cars
+   (`AUD_RS4_06`, `AUD_TypeD_39`, `BMW_850CSi_96`, `BUG_EB110SS_92`,
+   `FER_599GTO_11`, `MAZ_MX5_05`, `MIT_LancerEvoIXMR_06`,
+   `POR_911TurboS_14`, `SHE_Cobra427_65`, `SUB_LegacyRS_90`,
+   `SUN_Tiger_67`) hit `a_min = 0` (`39` to `575,334` texels `< 16`) and
+   remain excluded. `decode_face` writes `out_a = 255` once opacity
+   passes so unused zero-alpha canvas texels inside `Texturing`'s
+   `PAD = 4, ALIGN = 4` bounding box cannot trigger `NODAMAGE`
+   `_paint_through`; for all already-opaque cars (`a >= 247`),
+   `Texturing._convert_texels_batch` computes `out_a` from luminance
+   alone, keeping packed outputs byte-identical.
+
+### Roster survey and paired 7-car production check
+
+Across all 759 stock FH4 player scenes (before vs after `Sheets.plan`
+comparison), coverage rises from **612 to 621 of 647** DriverEye
+`int_gauges` draws (`+9`) and from **591 to 593 of 604** cars (`+2`:
+`AUD_RS6_15`, `HOL_CommodoreVK_85`). Exactly the nine expected cars
+change (`AST_V8VantageBond_87`, `AUD_RS6_15`, `AUD_SportQuattro_83`,
+`BMW_Z4_11`, `FOR_Capri_74`, `FOR_Capri_HE_74`, `HOL_CommodoreVK_85`,
+`LAM_LP6704SV_10`, `VW_GolfGTi16vMk2_92`), each with
+`counts["gayge_001"] == 1`, `roles = 1` (`interior -> gauge_emissive`),
+and all indexed UVs inside the placed sheet image; the other 750 scenes
+are unchanged. The 26 remaining misses across 20 cars are the 11 `2b`
+alpha-blended/rim-grazing `Gauges` draws (plus 2 zero-alpha `Dash` draws
+on `BUG_EB110SS_92` and `SUB_LegacyRS_90`) and 13 distinct-`t16` `Dash`
+draws across 9 cars; `t17` night illumination also remains open.
+
+Built a paired 7-car fleet before (`227a9f16`) and after under
+`out/verify986p2` (`LAM_LP6704SV_10`, `BMW_Z4_11`, `AUD_RS6_15`,
+`FOR_Capri_74`, `HOL_CommodoreVK_85`, plus unchanged controls
+`DOD_ViperGTSACR_99` and `MAZ_MX5_05`), merged IDs 1–7 with
+`port_batch.merge`. All 14 archive lints passed (`0 problem(s)`). Both
+controls produced byte-identical CHNK payloads (`17,481,728 B` on
+`DOD_ViperGTSACR_99`, `16,596,992 B` on `MAZ_MX5_05`).
+`render_compare diff` (`out/verify986p2/rc/diff.html`) reported 5
+changed and 2 unchanged, with reference-cached changes restricted solely
+to `gauges cockpit` (`LAM_LP6704SV_10`: `20.432 -> 20.417`, 48% day /
+41% dark; `BMW_Z4_11`: `11.358 -> 11.358`, 6% day). Packed 1280 × 720
+physical DriverEye renders (`out/verify986p2/shots/fh4_dials_part2_before_after.jpg`)
+visibly restore the four center auxiliary gauges and dark surround on
+`LAM_LP6704SV_10` (`14,826` px), warning-icon quads on `BMW_Z4_11`
+(`4,719` px), both dials on `AUD_RS6_15` (`17,530` px), and the full
+instrument cluster on `HOL_CommodoreVK_85` (`18,197` px). On
+`FOR_Capri_74`, all 168 center-console clock triangles map to the
+printed clock artwork underneath an unrelated opaque
+`Dash/dashStructureBezels_a_LODS0` `gls_clear_Radio` cover (filed as
+#1122).
