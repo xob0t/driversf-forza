@@ -72,12 +72,16 @@ def _git_version(repo: Path) -> str | None:
     if not head:
         return None
     changed = _git(repo, "status", "--porcelain", "--untracked-files=normal", "--", *DIRTY_PATHS)
+    if changed is None:
+        return None
     return f"git {head}" + (DIRTY if changed else "")
 
 
 def _git(repo: Path, *argv: str) -> str | None:
     try:
-        out = subprocess.run(["git", *argv], cwd=repo, capture_output=True, text=True, check=False)
+        out = subprocess.run(
+            ["git", "--no-optional-locks", *argv], cwd=repo, capture_output=True, text=True, check=False
+        )
     except OSError:
         return None
     return out.stdout.strip() if out.returncode == 0 else None

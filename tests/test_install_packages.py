@@ -405,6 +405,33 @@ class InstallPackagesTest(unittest.TestCase):
         self.assertEqual(self.ids(), ids)
         self.assertEqual(car_manager.old_layout(self.game), [])
 
+    def test_reinstall_preserves_disabled_cars_and_keeps_uninstall_separate(self):
+        """#938: a forced desktop reinstall preserves disabled flags for overlapping cars,
+        while an explicit -Uninstall followed by a fresh install starts enabled again."""
+        self.install()
+        ids = self.ids()
+        code, msg = self.manager("disable", "forza.fh1.CAR_A_10")
+        self.assertEqual(code, 0, msg)
+
+        self.install("-Force")
+        self.assertEqual(self.ids(), ids)
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertFalse(state["cars"]["forza.fh1.CAR_A_10"]["enabled"])
+        self.assertTrue(state["cars"]["forza.fh1.CAR_B_10"]["enabled"])
+        self.assertTrue(state["cars"]["forza.fh1.CAR_C_10"]["enabled"])
+        listed = (self.game / car_manager.CARS_DIR / car_manager.LIST).read_text(encoding="utf-8")
+        self.assertNotIn("forza.fh1.CAR_A_10", listed)
+        self.assertIn("forza.fh1.CAR_B_10", listed)
+        code, problems = self.manager("verify")
+        self.assertEqual(code, 0, problems)
+
+        # Explicit uninstall forgets disabled flags while keeping the ID map.
+        self.run_ps1("-Uninstall")
+        self.install()
+        self.assertEqual(self.ids(), ids)
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertTrue(all(c["enabled"] for c in state["cars"].values()))
+
 
 if __name__ == "__main__":
     unittest.main()

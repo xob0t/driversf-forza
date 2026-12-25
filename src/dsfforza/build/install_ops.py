@@ -821,12 +821,29 @@ def _roster_ids(path: Path, files: list[Path], game: Path) -> dict[str, int]:
     return ids
 
 
+def _disabled_car_keys(game: Path) -> set[str]:
+    """Package keys currently disabled in `manager.json`, or empty when none/unreadable."""
+    from dsfforza.build import car_manager
+
+    state_path = Path(game) / car_manager.CARS_DIR / car_manager.STATE
+    if not state_path.is_file():
+        return set()
+    try:
+        cars = json.loads(state_path.read_text(encoding="utf-8")).get("cars")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    if not isinstance(cars, dict):
+        return set()
+    return {key for key, entry in cars.items() if isinstance(entry, dict) and entry.get("enabled") is False}
+
+
 def _install_car_packages(
     game: Path,
     package_files: list[Path],
     *,
     roster_ids: dict[str, int] | None = None,
     compact: Path | None = None,
+    disabled_keys: set[str] | frozenset[str] = frozenset(),
     log=print,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
@@ -859,6 +876,10 @@ def _install_car_packages(
             else:
                 for pkg in package_files:
                     manager.install(pkg)
+            # Preserve disabled flags for overlapping keys across a forced desktop reinstall (#938).
+            for key in sorted(disabled_keys):
+                if key in manager.state["cars"]:
+                    manager.set_enabled(key, enabled=False)
     except SystemExit as exc:
         raise InstallError(f"the car manager failed: {exc}") from exc
 
@@ -1476,13 +1497,19 @@ def _handle_previous_install(
     ini_text: str,
     *,
     log,
-) -> None:
-    """Migrate legacy names, uninstall merged or forced previous installs, and clear leftovers."""
+) -> set[str]:
+    """Migrate legacy names, uninstall merged or forced previous installs, and clear leftovers.
+
+    Returns the set of previously disabled package keys when replacing an existing package
+    install with `--force`, so overlapping cars keep their disabled state (#938). Explicit
+    uninstalls and non-package upgrades return an empty set.
+    """
     migrated = False
     if is_legacy_install(game):
         migrate_legacy(game, asi_file=asi_file, ini_text=ini_text, repo=opts.repo, log=log)
         migrated = True
     existing = read_manifest(game)
+    disabled_keys: set[str] = set()
     if installed(existing):
         earlier = [c for c in (existing.get("cars") or []) if c]
         if not existing.get("packages"):
@@ -1498,6 +1525,7 @@ def _handle_previous_install(
                 "Run --uninstall first, or add --force to reinstall."
             )
         else:
+            disabled_keys = _disabled_car_keys(game)
             preview = ", ".join(earlier[:6]) + (", ..." if len(earlier) > 6 else "")
             log(
                 f"Removing the earlier install first (--force): its {len(earlier)} cars ({preview}) "
@@ -1509,6 +1537,7 @@ def _handle_previous_install(
         _seed_merged_ids(game, log=log)
     _remove_merged_lua(game, log=log)
     resolve_leftover_backup(game, force=opts.force, log=log)
+    return disabled_keys
 
 
 def _rollback_failed_install(game: Path, *, log) -> None:
@@ -1582,6 +1611,7 @@ def _apply_install(
     has_lua_bootstrap: bool = False,
     roster_ids: dict[str, int] | None = None,
     compact: Path | None = None,
+    disabled_keys: set[str] | frozenset[str] = frozenset(),
     loader_check,
     log,
 ) -> dict[str, Any]:
@@ -1643,7 +1673,14 @@ def _apply_install(
                 "-- written by dsff install\nreturn { register = { writeProfile = true } }\n",
                 "Common\\UserLuaScripts\\dsfcars\\config.lua",
             )
-        _install_car_packages(game, package_files, roster_ids=roster_ids, compact=compact, log=log)
+        _install_car_packages(
+            game,
+            package_files,
+            roster_ids=roster_ids,
+            compact=compact,
+            disabled_keys=disabled_keys,
+            log=log,
+        )
         manifest["state"] = "installed"
         write_manifest(game, manifest)
     except BaseException:
@@ -1699,7 +1736,7 @@ def install_build(
         if opts.dry_run:
             log(f"[dry-run] would install {len(package_files)} car packages into {game} using {asi_file}")
             return None
-        _handle_previous_install(game, opts, asi_file, ini_text, log=log)
+        disabled_keys = _handle_previous_install(game, opts, asi_file, ini_text, log=log)
         manifest = _apply_install(
             game,
             opts,
@@ -1710,6 +1747,7 @@ def install_build(
             has_lua_bootstrap=has_lua_bootstrap,
             roster_ids=roster_ids,
             compact=compact,
+            disabled_keys=disabled_keys,
             loader_check=loader_check,
             log=log,
         )

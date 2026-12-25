@@ -653,9 +653,11 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
                 )
             self.assertFalse(done)
             self.assertFalse((out_dir / "packages.new").exists())
-            self.assertTrue((existing / "keep.dsfcar").is_file())
+            self.assertFalse(existing.exists())  # stale packages/ dropped on gui_error (#1073)
 
             # 3. When both succeed, packages.new/ commits atomically into packages/.
+            existing.mkdir(parents=True, exist_ok=True)
+            (existing / "keep.dsfcar").write_bytes(b"old-pkg")
             timings_ok: dict = {}
             with (
                 mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
@@ -745,7 +747,126 @@ class TestTrack4DesktopFastPaths(unittest.TestCase):
                 )
             self.assertEqual(timings.get("gui_error"), "RuntimeError: gui boom")
             self.assertFalse((out_dir / "packages.new").exists())
-            self.assertEqual([p.name for p in existing.iterdir()], ["keep.dsfcar"])
+            self.assertFalse(existing.exists())
+
+    def test_run_lint_gui_packages_awaits_pack_before_second_write_manifest_and_disables_gui_sp(self) -> None:
+        """#1073: overlapped packaging finishes reading dngvehicles.json before the second
+        write_manifest() replaces it, and disables gui.sp fallback while build_gui writes it."""
+        import argparse
+        import json
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "build"
+            out_dir.mkdir()
+            args = argparse.Namespace(
+                gui=True,
+                packages=True,
+                no_archive=True,
+                jobs=2,
+                car_compression="deflate",
+                no_pack_reuse=True,
+                pack_reuse=None,
+            )
+            cars_out = [{"media": "CAR_A", "game": "FH1", "spool_id": 1}]
+            timings: dict = {}
+            events: list[str] = []
+            pack_allow_gui_sp: list[bool] = []
+            pack_started = threading.Event()
+
+            def fake_write_manifest(*_a, **_kw):
+                events.append("write_manifest")
+                p = out_dir / "dngvehicles.json"
+                p.write_text(json.dumps({"cars": cars_out}), encoding="utf-8")
+                return p
+
+            def fake_pack_all(_out, _media, folder, _isos, **kwargs):
+                pack_started.set()
+                pack_allow_gui_sp.append(kwargs.get("allow_gui_sp", True))
+                time.sleep(0.08)
+                events.append("pack_done")
+                folder.mkdir(parents=True, exist_ok=True)
+                p = folder / "forza.fh1.CAR_A.dsfcar"
+                p.write_bytes(b"pkg")
+                return [p]
+
+            def fake_build_gui(_args, _dsf, _out, _arch, _man, _cars, _merged, _pack, _timings, *, on_pictures_ready):
+                on_pictures_ready({"logo": "in-mem"})
+                assert pack_started.wait(timeout=5)
+
+            with (
+                mock.patch.object(port_batch, "write_manifest", side_effect=fake_write_manifest),
+                mock.patch.object(port_batch, "lint_merged"),
+                mock.patch.object(port_batch, "report_lint"),
+                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui),
+                mock.patch.object(port_batch, "pack_all", side_effect=fake_pack_all),
+            ):
+                done = port_batch._run_lint_gui_packages(
+                    args,
+                    out_dir / "vanilla.sp",
+                    out_dir,
+                    out_dir / "dngvehicles.sp",
+                    cars_out,
+                    [],
+                    {},
+                    None,
+                    [],
+                    None,
+                    timings,
+                    None,
+                )
+
+            self.assertTrue(done)
+            self.assertEqual(pack_allow_gui_sp, [False])
+            self.assertEqual(events, ["write_manifest", "pack_done", "write_manifest"])
+
+    def test_finish_drops_stale_packages_on_gui_error_without_pipelining(self) -> None:
+        """#1073: even with --jobs 1 (no async pipelining), gui_error removes stale packages/."""
+        import argparse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "build"
+            existing = out_dir / "packages"
+            existing.mkdir(parents=True)
+            (existing / "stale.dsfcar").write_bytes(b"old-pkg")
+            args = argparse.Namespace(
+                gui=True,
+                packages=True,
+                no_archive=True,
+                jobs=1,
+                car_compression="deflate",
+                no_pack_reuse=True,
+                pack_reuse=None,
+            )
+            cars_out = [{"media": "CAR_A", "game": "FH1", "spool_id": 1}]
+            timings: dict = {}
+
+            def fake_build_gui_err(_args, _dsf, _out, _arch, _man, _cars, _merged, _pack, t_dict, **_kw):
+                t_dict["gui_error"] = "RuntimeError: gui boom"
+
+            with (
+                mock.patch.object(port_batch, "merge_built", return_value=(cars_out, [])),
+                mock.patch.object(port_batch, "write_manifest", return_value=out_dir / "dngvehicles.json"),
+                mock.patch.object(port_batch, "lint_merged"),
+                mock.patch.object(port_batch, "report_lint"),
+                mock.patch.object(port_batch, "build_gui", side_effect=fake_build_gui_err),
+                mock.patch.object(port_batch, "write_report"),
+            ):
+                port_batch.finish(
+                    args,
+                    out_dir / "vanilla.sp",
+                    out_dir,
+                    out_dir / "work",
+                    cars_out,
+                    [],
+                    None,
+                    [],
+                    timings,
+                    0.0,
+                    {},
+                )
+            self.assertFalse(existing.exists())
 
 
 if __name__ == "__main__":

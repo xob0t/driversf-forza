@@ -98,8 +98,8 @@ class InstallOpsTest(unittest.TestCase):
         self.assertEqual(path.stat().st_size, stamp.st_size)
         self.assertEqual(car_manager.archive_ids(path), {1, 2, 4, 62})
 
-    def _make_build(self, media: list[str]) -> Path:
-        build = self.tmp / "build"
+    def _make_build(self, media: list[str], *, folder: str = "build") -> Path:
+        build = self.tmp / folder
         (build / "packages").mkdir(parents=True)
         cars = []
         for idx, name in enumerate(media):
@@ -610,6 +610,40 @@ class InstallOpsTest(unittest.TestCase):
         )
         self.assertEqual(hook_path.read_bytes(), b"MZ replaced by felony rework")
         self.assertTrue(any("WARNING" in line and "VC++ x86" in line for line in logs), logs)
+
+    def test_force_reinstall_preserves_disabled_overlapping_keys_only(self):
+        """#938: forced reinstall preserves disabled flags for overlapping keys, drops omitted
+        cars' disabled state, and keeps explicit uninstall semantics separate."""
+        full = self._make_build(["CAR_A_10", "CAR_B_10", "CAR_C_10"], folder="build-full")
+        install_ops.install_build(self._opts(build=full), log=lambda _: None)
+        ids = self._ids()
+        mgr = car_manager.Manager(self.game, log=lambda _: None)
+        mgr.set_enabled("forza.fh1.CAR_A_10", enabled=False)
+        mgr.set_enabled("forza.fh1.CAR_C_10", enabled=False)
+
+        # Replacement build omits CAR_C_10: CAR_A_10 stays disabled, CAR_B_10 stays enabled.
+        subset = self._make_build(["CAR_A_10", "CAR_B_10"], folder="build-subset")
+        install_ops.install_build(self._opts(build=subset, force=True), log=lambda _: None)
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertEqual(self._ids(), {"CAR_A_10": ids["CAR_A_10"], "CAR_B_10": ids["CAR_B_10"]})
+        self.assertFalse(state["cars"]["forza.fh1.CAR_A_10"]["enabled"])
+        self.assertTrue(state["cars"]["forza.fh1.CAR_B_10"]["enabled"])
+        self.assertNotIn("forza.fh1.CAR_C_10", state["cars"])
+        self.assertEqual(car_manager.Manager(self.game, log=lambda _: None).verify(), [])
+
+        # Re-adding previously omitted CAR_C_10 enables it, while CAR_A_10 stays disabled.
+        install_ops.install_build(self._opts(build=full, force=True), log=lambda _: None)
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertEqual(self._ids(), ids)
+        self.assertFalse(state["cars"]["forza.fh1.CAR_A_10"]["enabled"])
+        self.assertTrue(state["cars"]["forza.fh1.CAR_B_10"]["enabled"])
+        self.assertTrue(state["cars"]["forza.fh1.CAR_C_10"]["enabled"])
+
+        # Explicit uninstall clears disabled state; subsequent install enables all cars.
+        install_ops.uninstall_game(self.game, check_running=False, log=lambda _: None)
+        install_ops.install_build(self._opts(build=full), log=lambda _: None)
+        state = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertTrue(all(c["enabled"] for c in state["cars"].values()))
 
 
 if __name__ == "__main__":

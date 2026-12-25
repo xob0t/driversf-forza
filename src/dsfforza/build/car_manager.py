@@ -1460,6 +1460,34 @@ class Manager:
         self.log(f"{key}: {how} as ID {model_id} ({manifest['names']['display']})")
         return key
 
+    def _rollback_commit(
+        self,
+        key: str,
+        folder: Path,
+        staged: Path,
+        backup: Path,
+        old_copy: dict | None,
+        id_snap,
+        *,
+        moved: bool,
+        new_key: bool,
+    ) -> None:
+        if not staged.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+        if moved:
+            backup.replace(folder)
+        shutil.rmtree(staged, ignore_errors=True)
+        self._manifests.pop(key, None)  # read again from the folder that is back
+        if old_copy is not None:
+            self.state["cars"][key] = old_copy
+        else:
+            self.state["cars"].pop(key, None)
+        if new_key:
+            self.state["ids"].pop(key, None)
+        self._restore_id_caches(key, id_snap)
+        if not self.defer_gui:
+            self.save()
+
     def _commit(
         self,
         key: str,
@@ -1524,19 +1552,7 @@ class Manager:
             self.save()
         except BaseException:
             # The new folder goes if it got in place; the old one comes back.
-            if not staged.exists():
-                shutil.rmtree(folder, ignore_errors=True)
-            if moved:
-                backup.replace(folder)
-            shutil.rmtree(staged, ignore_errors=True)
-            self._manifests.pop(key, None)  # read again from the folder that is back
-            if old_copy is not None:
-                self.state["cars"][key] = old_copy
-            else:
-                self.state["cars"].pop(key, None)
-            self._restore_id_caches(key, id_snap)
-            if not self.defer_gui:
-                self.save()
+            self._rollback_commit(key, folder, staged, backup, old_copy, id_snap, moved=moved, new_key=new_key)
             raise
         shutil.rmtree(backup, ignore_errors=True)
 
@@ -1655,10 +1671,21 @@ class Manager:
             self.log(f"{key}: removed; ID {car['id']} stays reserved for it")
             return
         gone = self._set_aside(key)
-        del self.state["cars"][key]
-        self._manifests.pop(key, None)
-        self._drop_state_uids(key)
-        self.save()
+        try:
+            del self.state["cars"][key]
+            self._manifests.pop(key, None)
+            self._drop_state_uids(key)
+            self.save()
+        except BaseException:
+            if gone is not None and gone.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+                gone.replace(folder)
+            self.state["cars"][key] = car
+            self._manifests.pop(key, None)
+            self._restore_id_caches(key, id_snap)
+            with contextlib.suppress(Exception):
+                self.save()
+            raise
         if gone:
             shutil.rmtree(gone)
         self.log(f"{key}: removed; ID {car['id']} stays reserved for it")

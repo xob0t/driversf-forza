@@ -916,3 +916,146 @@ def test_executor_propagates_task_and_initializer_errors():
                 pass
             else:
                 raise AssertionError("expected BrokenProcessPool")
+
+
+def test_can_reuse_yields_when_another_pid_waits_in_queue():
+    """#1071: _has_queue_waiters checks queue/*.lock (not .json) so persistent workers yield
+    their slot to waiting processes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        slot = jobpool.try_acquire("car1", folder=folder, total=2)
+        assert slot is not None
+        try:
+            assert jobpool.can_reuse(slot, "car2", running_count=1)
+            queue = folder / "queue"
+            queue.mkdir(exist_ok=True)
+            # Our own process's ticket (main or thread) and stray .json files do not force a yield.
+            (queue / f"{os.getpid()}.lock").write_text("{}", encoding="utf-8")
+            (queue / f"{os.getpid()}-12345.lock").write_text("{}", encoding="utf-8")
+            (queue / "999999.json").write_text("{}", encoding="utf-8")
+            assert jobpool.can_reuse(slot, "car3", running_count=1)
+            # Another process's .lock ticket makes can_reuse() return False immediately.
+            stale = queue / "999999.lock"
+            stale.write_text("{}", encoding="utf-8")
+            assert not jobpool.can_reuse(slot, "car4", running_count=1)
+        finally:
+            slot.release()
+        # A stale unlocked queue ticket is unlinked on try_acquire() so can_reuse() recovers,
+        # and probing a missing ticket via _slot_busy() never recreates it.
+        reacquired = jobpool.try_acquire("car4", folder=folder, total=2)
+        assert reacquired is not None
+        try:
+            assert not stale.exists()
+            assert not jobpool._slot_busy(stale)
+            assert not stale.exists()
+            assert jobpool.can_reuse(reacquired, "car5", running_count=1)
+        finally:
+            reacquired.release()
+
+
+def test_concurrent_threads_acquire_and_queue_safely():
+    """#1073: concurrent threads in the same process acquiring/queuing/releasing against a
+    contended pool never corrupt _TICKETS/_HELD or unlink each other's queue tickets."""
+    import concurrent.futures
+    import threading
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        barrier = threading.Barrier(6)
+
+        def worker(idx: int) -> int:
+            barrier.wait(timeout=10)
+            for _ in range(3):
+                slot = jobpool.acquire(f"t-{idx}", folder=folder, total=1, poll=0.01)
+                assert slot is not None
+                time.sleep(0.01)
+                slot.release()
+            return idx
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            done = [f.result(timeout=30) for f in [pool.submit(worker, i) for i in range(6)]]
+        assert sorted(done) == list(range(6))
+        assert jobpool.held() == 0
+        assert not list((folder / "queue").glob("*.lock"))
+
+
+def test_run_workers_closes_idle_workers_when_pool_denies_slot():
+    """#1072: when a persistent port_batch worker yields its slot (can_reuse -> False) and the
+    pool denies a new slot (e.g. VM hold) while cars are still pending, run_workers closes the
+    idle worker immediately instead of keeping its process alive and pinning RAM."""
+    from unittest import mock
+
+    from dsfforza.build import port_batch
+
+    created_workers: list[port_batch._PoolWorker] = []
+
+    class FakeWorker(port_batch._PoolWorker):
+        def __init__(self, _flags: int, **_kw):
+            self.closed = False
+            self.killed = False
+            self.jobs = 0
+            self._alive = True
+            self._current: tuple[dict, Path] | None = None
+            self.proc = type("P", (), {"pid": 1000 + len(created_workers), "_handle": 0})()
+            created_workers.append(self)
+
+        def alive(self) -> bool:
+            return self._alive and not self.closed and not self.killed
+
+        def should_recycle(self) -> bool:
+            return False
+
+        def send(self, job: dict, work: Path) -> None:
+            self.jobs += 1
+            self._current = (job, work)
+
+        def poll_done(self) -> tuple[bool, int | None]:
+            if self._current is None:
+                return False, None
+            job, _work = self._current
+            self._current = None
+            Path(job["report"]).write_text(json.dumps({"media": job["media"], "ok": True}), encoding="utf-8")
+            return True, 0
+
+        def close(self) -> None:
+            self.closed = True
+            self._alive = False
+
+        def kill(self) -> None:
+            self.killed = True
+            self._alive = False
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        jobs = [
+            {"media": "CAR_1", "spool_id": 1, "report": str(work / "CAR_1.json")},
+            {"media": "CAR_2", "spool_id": 2, "report": str(work / "CAR_2.json")},
+        ]
+        # Allow slot for CAR_1, deny twice (simulating an active VM hold), then allow CAR_2.
+        acquire_calls = 0
+        closed_while_denied = False
+
+        def fake_try_acquire(label, *_a, **_kw):
+            nonlocal acquire_calls, closed_while_denied
+            acquire_calls += 1
+            if acquire_calls == 1:
+                return jobpool.Slot(None, None, label)
+            if acquire_calls in (2, 3):
+                if acquire_calls == 3 and created_workers:
+                    closed_while_denied = created_workers[0].closed
+                return None
+            return jobpool.Slot(None, None, label)
+
+        with (
+            mock.patch.object(port_batch, "_PoolWorker", FakeWorker),
+            mock.patch.object(jobpool, "try_acquire", side_effect=fake_try_acquire),
+            mock.patch.object(jobpool, "can_reuse", return_value=False),
+            mock.patch.object(jobpool, "adopt"),
+            mock.patch.object(jobpool, "leave_queue"),
+        ):
+            results = port_batch.run_workers(jobs, work, parallel=1, log=lambda *_: None)
+
+        assert results["CAR_1"]["ok"] and results["CAR_2"]["ok"]
+        assert len(created_workers) == 2
+        assert closed_while_denied, "yielded worker must be closed while pool denies slots"
+        assert all(w.closed for w in created_workers)
