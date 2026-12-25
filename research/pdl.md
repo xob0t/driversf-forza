@@ -1,11 +1,12 @@
 # Collision shapes in the two vehicle formats
 
-The converter maps donor root hulls and panel collision boxes onto Forza
-extents (`damage.md#collision-hull-210`) and rebuilds compound aggregate
-bounds, car-space bounding radii (`00BD5200`), and single-box panel cuboid
-inertias (`m/3 * (ej^2 + ek^2)`) from the decoded `Driver.exe` 1.04 rules below.
-Donor-derived root and panel box outlines remain until host-free hull/panel
-generation rules are derived (`#903`).
+The converter generates single-box panel rigid bodies and PDL collision boxes
+directly from intact Forza panel vertices (`tree.py`: pure-X OBB for tilted
+bonnets/boots/glass, exact AABB for other panels, exact `mass = max(5, 20*V)`,
+exact cuboid inertia `m/3 * (ej^2 + ek^2)`, exact `00BD5200` car-space radius),
+while donor-scaled root compound hulls (`damage.md#collision-hull-210`,
+`HULL_TRIM`) and the rare (`~0.3%`) compound/cylinder/shared-model panel
+fallback (`COLLISION_SCALE`) remain marked `TODO(fit, #903)`.
 
 Run against the 721-car batch with the original car archives,
 prepared databases and cache available.
@@ -339,7 +340,89 @@ build (`out/build/work`), this produced:
   `removeAllPanels` (`0089C330 -> 00BD01E0 -> 00C007D0`) with
   `stage=finished crashed=False` and rest height unchanged (`<= 0.1 mm`).
 
-### Source coordinate comparison & remaining host-free work (`#903`)
+### Host-free single-box panel PDL generation (`#903`, confirmed-static)
+
+Auditing all 2,832 single-primitive type-1 panels (`2,827` `0x900` boxes + `1`
+`0x21600` ramp box + `4` `0x901` cylinders) across the 150 vanilla UPVHs against
+their intact MODL part-0 vertices establishes the exact geometric rule vanilla's
+exporter uses:
+
+- **Primitive frame:** **2,832 / 2,832 (100%)** have `|t_prim| <= 0.1 mm`
+  (the rigid-body origin IS the box centre, `bodies +0x30 = -(c @ R_body)`);
+  `98.6%` have `R_prim == I` (only 41 exceptions).
+- **Body orientation (`R_body`):** **100%** of tilted bonnets (`119 / 119`
+  of 140), boots (`110 / 110` of 133), glass panels (`190 / 190` of 358),
+  bumpers (`13 / 13` front, `18 / 18` rear) and spoilers (`8 / 8`) use a
+  **pure X-axis pitch rotation** `Rx(theta)` (`|theta| <= 45°`, off-Rx error
+  `< 0.01`). All doors (`291 / 291`), headlights (`280 / 280`), front
+  structures (`147 / 147`) and chassis (`148 / 148`) are axis-aligned
+  (`R_body = I`). Pure-X minimum-area 2D OBB in the YZ plane matches vanilla
+  glass pitch to `0.65°` median (`p90 2.13°`) and bonnet/boot pitch to
+  `3.3° / 3.9°` median.
+- **Untrimmed intact bounds:** untrimmed min..max in the body frame matches
+  tight vanilla panel faces to `2.8–5.6 mm` median (`headlights 2.8–3.1 mm`,
+  `glass 4.0 mm`, `exhausts 3.9–4.2 mm`, `mirrors 4.5–4.8 mm`, `spoilers
+  4.5 mm`, `rear doors 5.3 mm`, `wings 5.6 mm`; median extent ratios
+  `1.000 ± 0.01`), strictly outperforming percentile trimming (`1%`/`2%`/`5%`)
+  across all panel roles. Even flat zero-thickness glass panes (`10` vanilla
+  panels with one extent `== 0.0`) still compute positive solid-cuboid inertia
+  (`m/3 * (ej^2 + ek^2)`).
+- **Exact body mass (`3,462 / 3,462 = 100.0000%` vanilla bodies):**
+  `mass = max(5.0, 20.0 * sum(V_active))` (`damage.md`).
+
+**48-pair validation (Forza vs matched vanilla car, Desanne 266 cross-host
+vs direct host-free `panel_box_from_points`):**
+
+| Panel role | N | Donor ctr / ext err (mm) | Direct ctr / ext err (mm) | Donor mass err | Direct mass err |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `4` bonnet (pure-X OBB) | 47 | `38.4 / 51.6` | **`28.8 / 23.4`** | `142.0%` | **`7.1%`** |
+| `5` boot (pure-X OBB) | 46 | `112.8 / 82.2` | **`77.3 / 50.6`** | `64.8%` | **`8.5%`** |
+| `33/34` front wings | 36 | `128.7 / 90.4` | **`105.2 / 77.0`** | `16.2%` | **`6.1%`** |
+| `35` front bumper | 43 | `34.8 / 43.5` | `38.5 / 43.4` | `27.8%` | **`7.8%`** |
+| `36` rear bumper | 40 | `40.2 / 63.4` | **`30.4 / 39.0`** | `73.1%` | **`7.0%`** |
+| `37` front structure | 48 | `89.1 / 109.9` | **`77.7 / 81.4`** | `15.6%` | **`12.0%`** |
+| `40/41` mirrors | 45/37 | `34.7 / 31.7` | **`33.7 / 15.3`** | `0.0%` | `0.0%` |
+| `50/51` headlights | 47 | `53.9 / 47.1` | **`43.5 / 19.8`** | `0.0%` | `0.0%` |
+| `54/55` rear doors | 8 | `31.6 / 58.3` | `41.7 / 40.4` | `18.6%` | **`12.7%`** |
+
+On same-car 48-pair tilted panels, pure-X OBB vs AABB cuts bonnet extent error
+from `83.1 mm → 23.1 mm` (pitch median error `1.30°`, mass error `72.3% → 6.8%`),
+boot extent error `92.8 mm → 29.4 mm` (mass error `24.0% → 1.9%`), and glass
+extent error `109.9 mm → 54.7 mm` (pitch median error `1.29°`, mass error
+`9.5% → 0.0%`).
+
+`tree.py` (`pure_x_obb`, `panel_box_from_points`, `write_single_box_panel`,
+`panel_body_mass`) and `plan.py` (`_try_direct_panel_box`) now generate every
+unique single-box `0x900` panel directly from its intact Forza vertices,
+eliminating `COLLISION_SCALE`, donor `R_body`, donor `t_prim`, and donor mass
+on `10,806 / 10,828` (`99.80%`) drawn panels across all `721 / 721` cars
+(including host 128's oversized `role 51` box). Only `22` compound panels across
+the 721-car roster retain the donor-scaling fallback (`COLLISION_SCALE`,
+`TODO(fit, #903)`), updated with exact `panel_body_mass` and `rebuild_pdl_bounds`.
+Across the 721-car baseline (`out/build/work`), direct panel boxes eliminate
+`79.59 mm` median (`347.64 mm` p90, `3,778.42 mm` max) panel-to-mesh
+discrepancy and `4,600 / 10,806` panels with `> 5%` mass error (`p90 = 49.74%`,
+`max = 232.49%`).
+
+**5-car verification (`26d7ed3b` before vs host-free single-box panels after):**
+
+| Car | Panels | Mesh discrepancy (med / max) | Max panel `radius` err | Max mass err | Max inertia err |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `AST_009_DBR9_08` (race coupe) | 10 | `212.01 / 575.67 mm → 0.00 / 0.00 mm` | `0.06 µm` | `122.88% → 0.00%` | `0.000%` |
+| `AUD_2_R15TDI_09` (LMP1 prototype) | 12 | `248.42 / 496.99 mm → 0.00 / 0.00 mm` | `0.06 µm` | `110.41% → 0.00%` | `0.000%` |
+| `CHE_Express2500Cargo_05` (van) | 16 | `118.28 / 1,210.70 mm → 0.00 / 0.00 mm` | `0.10 µm` | `61.21% → 0.00%` | `0.000%` |
+| `FOR_F350SuperDuty_08` (pickup) | 17 | `79.71 / 1,743.19 mm → 0.00 / 0.00 mm` | `0.09 µm` | `40.85% → 0.00%` | `0.000%` |
+| `HON_CRXDelSol_95` (open-top targa) | 16 | `55.38 / 413.02 mm → 0.00 / 0.00 mm` | `0.03 µm` | `53.67% → 0.00%` | `0.000%` |
+
+- **Offline render diff (`out/rc/host-free-panel-pdl/diff.html`):** `5 changed (0 drawn differently, 5 alike)` — zero visual regressions; `Tree.decode().encode(preserve_indices=True)` passes on all 5 cars.
+- **Confirmed-runtime (paired headless VM runs `vm1-20261225-190256` before vs
+  `vm1-20261225-191043` after):** all 5 cars (`1..5`) loaded, passed 3 side
+  `applyDamage` hits (`008809F0`), `fullVisualDamage`, `forceOpenPanels`, and
+  `removeAllPanels` with `stage=finished crashed=False`, clean detached/open
+  panel physics (checked visually on `FOR_F350SuperDuty_08`, `HON_CRXDelSol_95`,
+  and `CHE_Express2500Cargo_05`), and unchanged rest heights (`<= 0.1 mm`).
+
+### Source coordinate comparison & root compound hull findings (`#903`)
 
 - **`MAXData.xml` BoundingBox vs `Data_CarBody` / carbin (573 cached cars: 170 FH1, 403 FM4):**
   `MAXData.xml` mirrors carbin Z (`-z_carbin`), excludes door mirrors
@@ -348,8 +431,19 @@ build (`out/build/work`), this produced:
   `Data_CarBody` tyre bottom), and differs from carbin Z endpoints by `105 mm`
   median (`292 mm` max). Neither `physicsdefinition.bin` (175/721 FH1-only) nor
   `MAXData.xml` provides per-panel boxes or a multi-box DSF compound layout.
-- **Open for `#903`:** replacing the donor-scaled root compound (`HULL_TRIM`,
-  `5`-box silhouette) and donor-scaled panel boxes (`COLLISION_SCALE`) with
-  host-free box decompositions derived from Forza body/panel meshes while
-  preserving DSF ground clearance (`>= 119.3 mm` vanilla solid minimum) and
-  tilted bonnet/boot OBB frames.
+- **Root compound hulls across 150 vanilla cars & 48 pairs:** `110 / 150`
+  vanilla roots are 4-active-box compounds (`102` of which use 2 axis-aligned
+  boxes for lower tub + greenhouse roof and 2 pure-X pitched boxes for
+  windscreen/rear-deck slopes), while the remaining 40 span `1..9` active
+  primitives (including bit-1 ramps, bit-2 drive-in walls, bit-3 under-run
+  guards, and open-wheel cylinders). Across the 48 same-car pairs, vanilla
+  root hulls show wide artist-authored endpoint variation relative to Forza's
+  mirror-free body mesh (`dx_half ∈ [-281, +66] mm`, `dy_lo ∈ [-79, +328] mm`,
+  `dz_lo ∈ [-181, +157] mm`, `dz_hi ∈ [-256, +212] mm`), while enforcing
+  solid ground clearance `>= 119.3 mm` (`min = 120.9 mm`, `med = 173.1 mm` on
+  the 48 pairs, vs Forza body clearance down to `73.0 mm` on pairs and `51 mm`
+  on race cars). Because no single geometric formula in Forza or DSF data
+  defines the multi-box root silhouette, root hull mapping (`_map_collision`,
+  `_floor_collision`, `HULL_TRIM = 0.002`) remains marked `TODO(fit, #903)`
+  until a host-free multi-box root silhouette builder is designed and verified
+  on kerb/crest/wall impacts.

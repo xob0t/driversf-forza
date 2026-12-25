@@ -78,6 +78,8 @@ from dsfforza.convert.damage.parts import (
     within_span,
 )
 from dsfforza.convert.damage.tree import (
+    PDL_CAR_BOX_FLAGS,
+    TILTED_PANEL_ROLES,
     _collision_bottom,
     _floor_collision,
     _map_collision,
@@ -86,9 +88,12 @@ from dsfforza.convert.damage.tree import (
     _scale_collision,
     compact,
     move_subtrees_renumber,
+    panel_body_mass,
+    panel_box_from_points,
     panel_box_inertia,
     robust_box,
     trimmed_box,
+    write_single_box_panel,
 )
 from dsfforza.convert.damage.uv import _closest, _tri_arrays, closest_on_triangle, local_materials, stored_normal
 from dsfforza.formats import upvh as upvh_mod
@@ -4296,8 +4301,9 @@ class DamagePlan:
 
     @staticmethod
     def _resize_panel_collision(r, out: bytearray, h, scale) -> None:
-        """Scale a panel's PDL primitives, rebuild 00BD5200 bounds/radius in car space,
-        and update single-box body inertia to exact cuboid m/3 * (ej^2 + ek^2)."""
+        """Scale a panel's PDL primitives (donor fallback for compound/cylinder/
+        shared-model panels), rebuild 00BD5200 bounds/radius in car space, and update
+        body mass (`max(5, 20*V)`) and single-box cuboid inertia."""
         coll_at = h.pdl_offset + 0x10 + r.collision
         body_rot = None
         if r.body >= 0:
@@ -4305,7 +4311,11 @@ class DamagePlan:
             body_rot = np.array(struct.unpack_from("<12f", out, bat), dtype=float).reshape(3, 4)[:, :3]
         _scale_collision(out, coll_at, scale, body_rot=body_rot)
         if r.body >= 0:
-            mass = struct.unpack_from("<f", out, bat + 0x4C)[0]
+            mass = panel_body_mass(out, coll_at)
+            if mass is not None:
+                struct.pack_into("<f", out, bat + 0x4C, mass)
+            else:
+                mass = struct.unpack_from("<f", out, bat + 0x4C)[0]
             exact_i = panel_box_inertia(out, coll_at, mass)
             if exact_i is not None:
                 struct.pack_into("<3f", out, bat + 0x40, *exact_i)
@@ -4325,21 +4335,69 @@ class DamagePlan:
             struct.pack_into("<3f", out, at + 0x10, *ax)
             entry["hinge_source"] = "fh4"
             entry["hinge_axis"] = [round(c, 4) for c in ax]
-        else:
+        elif hb is not None:
             new = hb.to(fb, old)
             if abs(old[0]) < 0.02 and centred:
                 new = (old[0],) + new[1:]  # keep centred hinges centred
             if math.dist(old, new) > MAX_HINGE_MOVE:
                 entry["hinge_kept"] = round(math.dist(old, new), 3)  # implausible: keep the host's
                 new = old
+        else:
+            return
         struct.pack_into("<3f", out, at, *new)
         entry["hinge"] = [round(c, 3) for c in new]
         entry["hinge_moved"] = round(math.dist(old, new), 3)
 
+    @staticmethod
+    def _try_direct_panel_box(r, panel, pts, out: bytearray, h, entry: dict) -> bool:
+        """Build a single-box panel's rigid body and PDL collision box directly from
+        its intact Forza vertices (host-free, no donor scaling or COLLISION_SCALE).
+        Returns True when written, False to fall back to donor scaling."""
+        if len(panel.records) != 1 or r.body < 0 or r.collision < 0:
+            return False
+        if upvh_mod.read_alt_collision(r.raw) >= 0:
+            return False
+        coll_at = h.pdl_offset + 0x10 + r.collision
+        if out[coll_at + 12] != 1 or struct.unpack_from("<I", out, coll_at + 0x10 + 0x44)[0] != PDL_CAR_BOX_FLAGS:
+            return False
+        box = panel_box_from_points(pts, tilted=r.role in TILTED_PANEL_ROLES)
+        if box is None:
+            return False
+        bat = h.offsets["bodies"] + r.body * 0xB0
+        written = write_single_box_panel(out, bat, coll_at, box)
+        if written is None:
+            return False
+        mass, _ = written
+        _, centre_car, half_ext = box
+        entry["centre"] = [round(float(c), 3) for c in centre_car]
+        entry["extents"] = [round(float(e), 3) for e in half_ext]
+        entry["mass"] = round(mass, 3)
+        entry["collision_source"] = "forza_box"
+        return True
+
+    def _patch_panel_record(self, r, panel, pair, pts, hb, fb, out: bytearray, h) -> dict:
+        entry = {"role": role_name(r.role)}
+        # Centred hinges and bodies stay centred while the Forza panel
+        # spans the centre line too; a host twin exhaust taken by the
+        # RX-7's one-sided pipe gets its body moved onto the pipe.
+        centred = fb.lo[0] < 0 < fb.hi[0]
+        if r.hinge >= 0:
+            self._patch_hinge(r, out, h, hb, fb, pair, centred, entry)
+        if self._try_direct_panel_box(r, panel, pts, out, h, entry):
+            return entry
+        if hb is None:
+            return entry
+        scale = tuple(min(COLLISION_SCALE[1], max(COLLISION_SCALE[0], c)) for c in hb.scale_to(fb))
+        resize = r.body < 0 or self._move_body(r, out, h, hb, fb, scale, centred, entry)
+        if resize and r.collision >= 0:
+            self._resize_panel_collision(r, out, h, scale)
+            entry["collision_scale"] = [round(s, 3) for s in scale]
+        return entry
+
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
-        """Move each panel's hinge pivot, rigid body (centre, inertia) and
-        collision boxes from the host panel's box to the Forza panel's, by
-        relative position in the box. With opts.hull, scale the root hull too."""
+        """Build host-free single-box panel bodies/PDLs directly from Forza panel
+        vertices (with donor-box scaling fallback for compounds/cylinders/shared
+        models), and map panel hinge pivots. With opts.hull, scale the root hull too."""
         h = upvh_mod.parse(data)
         out = bytearray(data)
         report = {}
@@ -4347,26 +4405,14 @@ class DamagePlan:
         for pair, pts in sorted(self.boxes.items()):
             panel = self.panels.get(pair)
             hb, fb = self._host_box(pair), robust_box(pts)
-            if panel is None or hb is None or fb is None:
+            if panel is None or fb is None:
                 continue
             for r in panel.records:
                 if r.role in NOT_MOVED or r.type != 1:
                     continue
                 if r.role == 38 and not self.opts.hull:
                     continue  # the chassis body/box is the car's; only with the hull option
-                entry = {"role": role_name(r.role)}
-                # Centred hinges and bodies stay centred while the Forza panel
-                # spans the centre line too; a host twin exhaust taken by the
-                # RX-7's one-sided pipe gets its body moved onto the pipe.
-                centred = fb.lo[0] < 0 < fb.hi[0]
-                if r.hinge >= 0:
-                    self._patch_hinge(r, out, h, hb, fb, pair, centred, entry)
-                scale = tuple(min(COLLISION_SCALE[1], max(COLLISION_SCALE[0], c)) for c in hb.scale_to(fb))
-                resize = r.body < 0 or self._move_body(r, out, h, hb, fb, scale, centred, entry)
-                if resize and r.collision >= 0:
-                    self._resize_panel_collision(r, out, h, scale)
-                    entry["collision_scale"] = [round(s, 3) for s in scale]
-                report[f"record {r.index}"] = entry
+                report[f"record {r.index}"] = self._patch_panel_record(r, panel, pair, pts, hb, fb, out, h)
         out, mirrors = self._remount_mirrors(bytes(out))
         planned_mirrors = self.__dict__.get("_mirror_plan_report")
         if planned_mirrors:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import struct
 from dataclasses import replace
 
@@ -384,6 +385,56 @@ PDL_FLAG_DISABLED = 0x0001  # skipped in raycast/prim/world (00BCC3D8, 00BE90CF,
 PDL_FLAG_NO_STATIC = 0x0002  # ignores static world & static bodies (00BF9E94, 00BE90FC)
 PDL_FLAG_TRAILER_WALL = 0x0004  # drive-in trailer wall check (0089590B -> 00895C15)
 PDL_FLAG_TRAILER_GUARD = 0x0008  # trailer under-run normal clamp (0089591A -> 00895F1B)
+# Standard car panel/body box +0x44 u32: shape 0 (box), material 0x09 (Car), flags 0.
+PDL_CAR_BOX_FLAGS = 0x00000900
+
+# UPVH rigid-body mass formula (Driver.exe 0089B3BB -> 00BD1440; confirmed-static across
+# 3,462/3,462 vanilla bodies — 2,838 panels + 624 wheels — to 0.0000% float32 error):
+#   mass = max(BODY_MIN_MASS, BODY_DENSITY * sum(active primitive volumes)).
+BODY_DENSITY = 20.0  # kg/m^3 uniform collision-volume density
+BODY_MIN_MASS = 5.0  # kg minimum rigid-body mass floor
+
+# Panel roles whose vanilla body frame R_body tilts around car X (pitch only: 119/140 bonnets,
+# 110/133 boots, 190/358 glass; 100% of tilted vanilla instances are pure X-axis rotations).
+TILTED_PANEL_ROLES = frozenset({4, 5, 8})
+
+# Confirmed-static UPVH hinge (+0x20 limit [rad], +0x24 spring stiffness k [N*m/rad])
+# defaults from Driver.exe 0089AAE0 / 0089A8E0 / 0089D0D6 / 0089D10D / 00C1E11A and the
+# 150-car vanilla fleet (2,565+/2,616 hinges; research/damage.md):
+# - Bonnet/boot/default upper limit: 0.18*pi = 0.56548667 rad (+32.4 deg; 0x00E39FAC),
+#   swinging from lo = -0.245*pi = -0.7696902 rad (-44.1 deg) -> 76.5 deg arc.
+# - Doors (31, 32, 52..57): limit = 0.0 (closed stop) so doors swing strictly outward
+#   across [-0.76969, 0.0] (-44.1 deg) with k = 0.0 (free-swinging; 0089A969).
+# - Front wings (33, 34): limit = 0.0, k = 0.0 (swings across [-0.07854, 0.0], 4.5 deg).
+# - Bumpers (35, 36): limit = 0.04*pi = 0.12566371 rad (+7.2 deg; 0x00E2E7E4), k = 4000.0.
+# - Misc (0): limit = -0.2*pi = -0.62831855 rad (-36.0 deg; 0x00E39FB0), k = 20.0.
+HINGE_DEFAULT_LIMIT = 0.18 * math.pi  # 0.56548667 rad (0x00E39FAC)
+HINGE_ROLE_DEFAULTS: dict[int, tuple[float, float]] = {
+    0: (-0.2 * math.pi, 20.0),
+    4: (HINGE_DEFAULT_LIMIT, 24.0),
+    5: (HINGE_DEFAULT_LIMIT, 15.0),
+    31: (0.0, 0.0),
+    32: (0.0, 0.0),
+    33: (0.0, 0.0),
+    34: (0.0, 0.0),
+    35: (0.04 * math.pi, 4000.0),
+    36: (0.04 * math.pi, 4000.0),
+    52: (0.0, 0.0),
+    53: (0.0, 0.0),
+    54: (0.0, 0.0),
+    55: (0.0, 0.0),
+    56: (0.0, 0.0),
+    57: (0.0, 0.0),
+}
+
+
+def hinge_defaults(role: int, *, record_type: int = 1) -> tuple[float, float]:
+    """Confirmed-static default `(limit, param)` for a UPVH hinge entry (Driver.exe
+    0089AAE0 / 0089A8E0). Wheels (type 2) store `(0.0, 0.0)`; other non-listed
+    type-1 roles default to `(0.18*pi, 0.0)` matching 0x00E39FAC and 0089AA40."""
+    if record_type != 1:
+        return (0.0, 0.0)
+    return HINGE_ROLE_DEFAULTS.get(role, (HINGE_DEFAULT_LIMIT, 0.0))
 
 
 def _active_primitives(data, at: int) -> range:
@@ -466,23 +517,278 @@ def rebuild_pdl_bounds(data: bytearray, at: int, body_rot: np.ndarray | None = N
     struct.pack_into("<f", data, at + 8, float(np.linalg.norm(half_car)))
 
 
+def pdl_volume(data, at: int) -> float | None:
+    """Total collision volume (m^3) over active primitives of one PDL model
+    (Driver.exe 00BD1E90 / 00BD4340). Returns None on empty/negative extents."""
+    active = _active_primitives(data, at)
+    if not active:
+        return None
+    total = 0.0
+    for k in active:
+        p = at + 0x10 + k * 0x60
+        shape = data[p + 0x44]
+        e0, e1, e2 = struct.unpack_from("<3f", data, p + 0x50)
+        if shape == PDL_SHAPE_BOX:
+            if e0 < 0.0 or e1 < 0.0 or e2 < 0.0:
+                return None
+            total += 8.0 * e0 * e1 * e2
+        elif shape == PDL_SHAPE_CYLINDER:
+            if e0 < 0.0 or e1 < 0.0:
+                return None
+            total += 2.0 * math.pi * e1 * e1 * e0
+        elif shape == PDL_SHAPE_SPHERE:
+            if e0 < 0.0:
+                return None
+            total += (4.0 / 3.0) * math.pi * (e0**3)
+        else:
+            return None
+    return total if math.isfinite(total) else None
+
+
+def panel_body_mass(data, at: int) -> float | None:
+    """Exact UPVH rigid-body mass `max(5.0, 20.0 * sum(V_active))` in kg.
+    Verified on all 3,462/3,462 vanilla bodies (2,838 panels + 624 wheels)
+    to 0.0000% relative error (research/damage.md)."""
+    vol = pdl_volume(data, at)
+    if vol is None:
+        return None
+    return max(BODY_MIN_MASS, BODY_DENSITY * vol)
+
+
+def _valid_f32_inertia(vals: tuple[float, float, float]) -> bool:
+    """True when every inertia component packs to a strictly positive finite float32
+    whose float32 reciprocal (`Driver.exe 00BD1B70` unchecked `divss 1.0f / I_a`) is
+    also finite."""
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        for v in vals:
+            if not math.isfinite(v) or v <= 0.0:
+                return False
+            f32 = np.float32(v)
+            if not np.isfinite(f32) or f32 <= np.float32(0.0) or not np.isfinite(np.float32(1.0) / f32):
+                return False
+    return True
+
+
 def panel_box_inertia(data, at: int, mass: float) -> tuple[float, float, float] | None:
     """Exact solid-cuboid principal inertia in the body frame for a single-box PDL
     model: diag(R_prim^T * diag(m/3 * (ej^2 + ek^2)) * R_prim). Verified on all
-    2,738/2,738 vanilla single-box panels to < 2% (research/pdl.md)."""
-    if mass <= 0.0 or data[at + 12] != 1:
+    2,738/2,738 vanilla single-box panels to < 2%, including flat zero-thickness
+    glass panes where one half-extent is 0 (research/pdl.md)."""
+    if not math.isfinite(mass) or mass <= 0.0 or data[at + 12] != 1:
         return None
     p = at + 0x10
     if data[p + 0x44] != PDL_SHAPE_BOX:
         return None
     ex, ey, ez = struct.unpack_from("<3f", data, p + 0x50)
-    if ex <= 0.0 or ey <= 0.0 or ez <= 0.0:
+    if (
+        not (math.isfinite(ex) and math.isfinite(ey) and math.isfinite(ez))
+        or ex < 0.0
+        or ey < 0.0
+        or ez < 0.0
+        or (ex > 0.0) + (ey > 0.0) + (ez > 0.0) < 2
+    ):
+        return None
+    r = np.array(struct.unpack_from("<12f", data, p), dtype=float).reshape(3, 4)[:, :3]
+    if not np.all(np.isfinite(r)):
         return None
     c = mass / 3.0
     i_local = np.diag([c * (ey * ey + ez * ez), c * (ex * ex + ez * ez), c * (ex * ex + ey * ey)])
-    r = np.array(struct.unpack_from("<12f", data, p), dtype=float).reshape(3, 4)[:, :3]
     i_body = r.T @ i_local @ r
-    return (float(i_body[0, 0]), float(i_body[1, 1]), float(i_body[2, 2]))
+    vals = (float(i_body[0, 0]), float(i_body[1, 1]), float(i_body[2, 2]))
+    return vals if _valid_f32_inertia(vals) else None
+
+
+def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
+    """Andrew's monotone chain 2D convex hull over an (N, 2) float array."""
+    uniq = np.unique(pts, axis=0)
+    if len(uniq) < 3:
+        return uniq
+
+    def _cross(o, a, b) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower: list[np.ndarray] = []
+    for p in uniq:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[np.ndarray] = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return np.asarray(lower[:-1] + upper[:-1], dtype=float)
+
+
+def pure_x_obb(points) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Minimum-area 2D OBB in the car YZ plane extruded along X (`|pitch| <= 45 deg`).
+
+    Matches vanilla's pure-X body frame convention (`body = car @ R_body + pos_body`,
+    with `R_body = [[1, 0, 0], [0, cos t, sin t], [0, -sin t, cos t]]`), where all
+    119/119 tilted bonnets, 110/110 tilted boots, and 190/190 tilted glass panels
+    use pure X-axis rotations within [-45, +45] deg (research/pdl.md).
+    Returns `(R_body (3x3), center_car (3,), half_extents (3,))`."""
+    p = np.asarray(points, dtype=float).reshape(-1, 3)
+    hull = _convex_hull_2d(p[:, 1:3])
+    best_theta = 0.0
+    if len(hull) >= 2:
+        edges = np.roll(hull, -1, axis=0) - hull
+        best_area = math.inf
+        quarter_pi = math.pi * 0.25 + 1e-9
+        two_pi = 2.0 * math.pi
+        for dy, dz in edges.tolist():
+            if dy == 0.0 and dz == 0.0:
+                continue
+            ang = math.atan2(dy, dz)
+            for shift in (0.0, math.pi * 0.5, -math.pi * 0.5, math.pi):
+                t = (ang + shift + math.pi) % two_pi - math.pi
+                if abs(t) > quarter_pi:
+                    continue
+                c, s = math.cos(t), math.sin(t)
+                u = hull[:, 0] * c - hull[:, 1] * s
+                v = hull[:, 0] * s + hull[:, 1] * c
+                area = float((u.max() - u.min()) * (v.max() - v.min()))
+                if area < best_area:
+                    best_area = area
+                    best_theta = t
+    c, s = math.cos(best_theta), math.sin(best_theta)
+    r_body = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]], dtype=float)
+    rot_p = p @ r_body
+    lo, hi = rot_p.min(axis=0), rot_p.max(axis=0)
+    mid_body = (lo + hi) * 0.5
+    ext = (hi - lo) * 0.5
+    scale = float(np.max(np.abs(rot_p)))
+    if math.isfinite(scale):
+        ext = np.where(ext <= 1e-12 * max(1.0, scale), 0.0, ext)
+    return r_body, mid_body @ r_body.T, ext
+
+
+def panel_box_from_points(points, *, tilted: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Host-free single-box panel OBB/AABB directly from intact car-space panel
+    vertices. Uses pure-X min-area YZ OBB when `tilted=True` (`TILTED_PANEL_ROLES`)
+    and exact car-aligned AABB otherwise. Returns `(R_body, center_car, half_extents)`."""
+    p = (
+        np.asarray(points, dtype=float).reshape(-1, 3)
+        if isinstance(points, np.ndarray)
+        else np.array(list(points), dtype=float).reshape(-1, 3)
+    )
+    if not len(p):
+        return None
+    if tilted:
+        return pure_x_obb(p)
+    lo, hi = p.min(axis=0), p.max(axis=0)
+    return np.eye(3, dtype=float), (lo + hi) * 0.5, (hi - lo) * 0.5
+
+
+def _validated_single_box(
+    box: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float], float, tuple[float, float, float]] | None:
+    """Validate `(R_body, center_car, half_extents)` and precompute float32-safe
+    `(r32, pos32, (ex, ey, ez), mass, inertia)` before mutating any UPVH buffer."""
+    r_arr = np.asarray(box[0], dtype=float)
+    c_arr = np.asarray(box[1], dtype=float)
+    e_arr = np.asarray(box[2], dtype=float)
+    if (
+        r_arr.shape != (3, 3)
+        or c_arr.shape != (3,)
+        or e_arr.shape != (3,)
+        or not (np.all(np.isfinite(r_arr)) and np.all(np.isfinite(c_arr)) and np.all(np.isfinite(e_arr)))
+    ):
+        return None
+    with np.errstate(over="ignore", under="ignore"):
+        r32 = np.asarray(r_arr, dtype=np.float32)
+        pos32 = np.asarray(-(c_arr @ r_arr), dtype=np.float32)
+        e32 = np.asarray(e_arr, dtype=np.float32)
+    if not (np.all(np.isfinite(r32)) and np.all(np.isfinite(pos32)) and np.all(np.isfinite(e32))):
+        return None
+    ex, ey, ez = (float(e32[0]), float(e32[1]), float(e32[2]))
+    if ex < 0.0 or ey < 0.0 or ez < 0.0 or (ex > 0.0) + (ey > 0.0) + (ez > 0.0) < 2:
+        return None
+    mass = max(BODY_MIN_MASS, BODY_DENSITY * (8.0 * ex * ey * ez))
+    with np.errstate(over="ignore", under="ignore"):
+        mass_ok = math.isfinite(mass) and bool(np.isfinite(np.float32(mass)))
+    if not mass_ok:
+        return None
+    c = mass / 3.0
+    inertia = (
+        float(c * (ey * ey + ez * ez)),
+        float(c * (ex * ex + ez * ez)),
+        float(c * (ex * ex + ey * ey)),
+    )
+    if not _valid_f32_inertia(inertia):
+        return None
+    return r32, pos32, (ex, ey, ez), mass, inertia
+
+
+def write_single_box_panel(
+    out: bytearray,
+    body_at: int,
+    coll_at: int,
+    box: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[float, tuple[float, float, float]] | None:
+    """Write a host-free single-box panel rigid body (`bodies +0x00..+0x4F`) and PDL
+    collision model (`+0x08` radius, prim 0 identity frame + half-extents) directly
+    from `(R_body, center_car, half_extents)`.
+
+    Matches vanilla's exact invariants: `t_prim == 0` and `R_prim == I` (2,832/2,832
+    vanilla single-box panels), `bodies +0x30 = -(center_car @ R_body)`, `00BD5200`
+    car-space bounding radius, `mass = max(5.0, 20.0 * 8*ex*ey*ez)` (3,462/3,462),
+    and solid-cuboid principal inertia (2,738/2,738). Validates all inputs and
+    float32 mass/inertia before mutating `out`; returns `(mass, inertia)` or None
+    leaving `out` untouched."""
+    if out[coll_at + 12] != 1 or out[coll_at + 0x10 + 0x44] != PDL_SHAPE_BOX:
+        return None
+    checked = _validated_single_box(box)
+    if checked is None:
+        return None
+    r32, pos32, (ex, ey, ez), mass, inertia = checked
+    struct.pack_into(
+        "<16f",
+        out,
+        body_at,
+        float(r32[0, 0]),
+        float(r32[0, 1]),
+        float(r32[0, 2]),
+        0.0,
+        float(r32[1, 0]),
+        float(r32[1, 1]),
+        float(r32[1, 2]),
+        0.0,
+        float(r32[2, 0]),
+        float(r32[2, 1]),
+        float(r32[2, 2]),
+        0.0,
+        float(pos32[0]),
+        float(pos32[1]),
+        float(pos32[2]),
+        1.0,
+    )
+    p0 = coll_at + 0x10
+    struct.pack_into(
+        "<16f",
+        out,
+        p0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    )
+    struct.pack_into("<4f", out, p0 + 0x50, ex, ey, ez, 0.0)
+    rebuild_pdl_bounds(out, coll_at, body_rot=r32.astype(float))
+    struct.pack_into("<4f", out, body_at + 0x40, *inertia, mass)
+    return mass, inertia
 
 
 def _scale_collision(data: bytearray, at: int, scale, body_rot: np.ndarray | None = None) -> None:
