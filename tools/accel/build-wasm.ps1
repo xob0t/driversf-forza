@@ -76,7 +76,15 @@ if ($vm.Success) {
 }
 
 $so = Get-Item -LiteralPath $soPath
-$hash = (Get-FileHash -LiteralPath $so.FullName -Algorithm SHA256).Hash
+# Avoid Get-FileHash (breaks under powershell.exe 5.1 when invoked from pwsh with PS7's PSModulePath).
+$soSha = [Security.Cryptography.SHA256]::Create()
+$soStream = [IO.File]::OpenRead($so.FullName)
+try {
+    $hash = ([BitConverter]::ToString($soSha.ComputeHash($soStream)) -replace '-', '').ToUpperInvariant()
+} finally {
+    $soStream.Dispose()
+    $soSha.Dispose()
+}
 
 # Write dsff_accel.wasm.build.json matching _accel.sources_digest(wasm=True) (CRLF -> LF, NUL-separated).
 $latin1 = [Text.Encoding]::GetEncoding('iso-8859-1')

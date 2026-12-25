@@ -34,13 +34,17 @@ RUN_TEST = WSB / "guest" / "run-test.ps1"
 
 
 def _run_ps_file(ps_file: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    # Strip PSModulePath so powershell.exe 5.1 does not inherit PowerShell 7's module path
+    # (e.g. under GitHub Actions pwsh runners, which breaks module auto-loading).
+    base_env = os.environ if env is None else env
+    child_env = {k: v for k, v in base_env.items() if k.lower() != "psmodulepath"}
     return subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file), *args],
         check=False,
         capture_output=True,
         text=True,
         timeout=120,
-        env=env,
+        env=child_env,
     )
 
 
