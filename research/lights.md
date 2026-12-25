@@ -1446,6 +1446,96 @@ at `Driver.exe`'s exact levels:
   rings in daytime and turns from electric blue to cool xenon white on
   `nose+lit`, and FM4 control `NIS_SkylineMinesR34_02` is unchanged.
 
+### FM4 HDR BrakeColor daytime running blowout
+
+**#1034, confirmed-static + confirmed-runtime.**
+
+In the 721-car visual sweep (`out/sweep-1026/rc` at `da576fd`), FM4 cars with
+HDR `BrakeColor > 1.0` blew out their rear tail lamps into blinding pink/white
+blobs during daytime free roam (`day_lit`, `mask = 4`, brakes off), flagging
+`LEX_1_SC430_10` (`glare_day_lit p95 = 123.1`, `BrakeColor = (60, 0, 0)` ->
+`16,319.7` linear), `TES_RoadsterS_11` (`p95 = 10.5`, `(20, 1, 1)` ->
+`(1173.6, 1.0, 1.0)`), and `MOR_AeroSS_10` (`p95 = 4.7`, `(4, 0, 0)` ->
+`25.3`), alongside `AMC_Pacer_77` (`(18, 0, 0)` -> `912.1`), `MAZ_16_B09_10`
+(`(15, 0.2, 0.2)` -> `589.7`), `FER_512TR_91` (`(15, 1, 1)` -> `589.7`), and
+`ACU_NSX_97` (`(8, 0.1, 0.1)` -> `131.4`).
+
+**Decoded root cause (confirmed-static: FM4 & FH1 `default.xex`, `shaders_v16.fxobj`, `TrackSettings.xml`, `Driver.exe`):**
+1. **FM4 & FH1 post-process tone mapper (`FM4` `0x8210de20`/`0x82110788`, VS `0x8210861c`, XML loader `0x82918520..0x829186f4`, CPU packing `0x822c0720..0x822c0808`; `FH1` `0x821b2dd0`/`0x821b5928`, VS `0x821aab54`):**
+   Both games execute the same **per-channel** Hable filmic tone mapper
+   `H(2^ev * c_lin) / H(W)` over squared EDRAM `7e3` samples (`[0, 1024)`),
+   using track `<filmicTone>` parameters (e.g. FM4 `Silverstone/TrackSettings.xml`:
+   `W=1.0, A=0.80, B=0.036, C=0.634, D=0.18, E=0.003, F=0.141, exposure=0.31` EV;
+   FH1 `TimeOfDay.xml`: `W=1.0, A=0.90, B=0.038, C=0.634, D=0.22, E=0.003, F=0.107,
+   exposure=0.31` EV). Turn 10 authored HDR `BrakeColor` up to `60.0` (`^2.4`
+   unclamped via `FM4 0x82346b90`) specifically for braking punch-through behind
+   opaque `lights_glass` covers (`AMC_Pacer_77`/`FOR_Pinto_71` `GlassMaxOpacity =
+   0.98`, `(1 - a)^2 = 0.0004`) and dark texels, where per-channel Hable clips
+   each channel cleanly at `1.0`.
+2. **FM4 `tail_light*` has no running-tail state (`shaders_v16.fxobj`):**
+   FM4 `tail_light*` emits `BrakeColor * brakeReverseAmount.x * L` only when
+   braking (`forza-lenses-re.md` §2). Previously `lamp_shaders._resolve_backing_glow`
+   passed FM4 `tail_light*` single-state (`run_lvl = 0.0`) on DSF `0x18..0x1C`
+   (`Brakes | DaytimeRunning`, `RUNNING_LEVEL = 0.2`, `Driver.exe` `0x008A78E0` /
+   `0x008E6C80`), multiplying `0.2` straight into `BrakeColor_lin` during
+   daytime free roam (`3,263.9` linear on `LEX_1_SC430_10`, `(234.7, 0.2, 0.2)`
+   on `TES_RoadsterS_11`, `0.991` even on FM4 default `BrakeColor = 2.0`), which
+   saturates DSF's luminance-preserving ClearDay Reinhard (`2F0359F4`,
+   `e ≈ 1.7, W = 5.0`) + ClearDay LUT (`purest red = (234, 92, 98)`) across the
+   entire lamp face while driving with no brakes.
+3. **Why braking (`lvl = 1.0`) keeps `BrakeColor_lin`:** Replacing or clamping
+   `BrakeColor_lin` before `FORZA_LampCover` kills braking behind opaque
+   `lights_glass` covers (`AMC_Pacer_77` / `FOR_Pinto_71` / `PAN_050_Abruzzi_11`
+   drop to `0.01..0.03` linear). At `lvl = 1.0`, `Driver.exe`'s post-cover
+   `C0305A02` `[0, 6]` clamp and `0CFF7616` `sat(Y - (La + 0.5))` bloom cap
+   render crisp, non-blown-out brake lights in game (verified below).
+
+**Derived rule (`lamp_shaders._resolve_fm4_glow`):**
+For FM4 `_FM4_GLOW` techniques (`tail_light*`, `reverse_light*`), keep Forza's
+disabled-bulb check (`max(glow) <= 0` -> off) and RGB glow mask (`mask_mode = 1`).
+On DSF `RUNNING_LEVEL` slots (`0x18..0x1C`, `run_frac = 0.2`), emit two-state
+`run_lvl = run_frac`:
+- Running (`day_lit` / night driving, `lvl = 0.2`): DSF's decoded running tail
+  colour `VEH_COLOUR_BOOST * RUNNING_LEVEL[dsf_type] * LAMP_COLOUR[dsf_colour]`
+  (`(0.587755, 0, 0)` on `0x18` red), capped per channel at `run_frac * BrakeColor_lin`
+  so dim lamps (`BrakeColor_lin < 2.94`, e.g. `POR_911Turbo_82`, `tail_light2`)
+  keep their exact 5:1 brake-to-running step. `FORZA_LampCover` (`_resolve_v4_cover_channels`)
+  automatically inherits `col0_run` and `run_lvl0` from `BackingSpec`.
+- Full braking (`lvl = 1.0`) and single-state slots (`0x02` high stop, `0x08`
+  reverse): full decoded Forza `BrakeColor_lin` / `ReverseLightColor_lin`.
+
+**728-car cached roster survey (`555` FM4, `173` FH1):**
+- FM4 (`555` cars, `573` `tail_light*` pairs on `0x18`): `524` cars (`531` pairs)
+  updated, `31` dim-only cars (`BrakeColor_lin < 2.94`) unchanged.
+  - Daytime running `R > 1.0`: `74 -> 0`; `R > 10.0`: `18 -> 0`; multi-channel
+    `G/B > 0` in running: `12 -> 0`.
+  - Daytime running linear `R` quantiles `p10/50/90/95/99/max`:
+    `0.991 / 0.991 / 2.566 / 5.063 / 82.838 / 3263.94` -> `0.588` across the board.
+- FH1 (`173` cars): `0` cars changed (FH1 `taillight2s` / `lindtailside` /
+  `rindtailside` already decode separate `TailLightColor` vs `BrakeColor`; auditing
+  all 21 non-headlight FH1 cars with raw overrides `> 3.0` confirmed zero
+  `rear_lamps` glare flags in `sweep-1026`, with only `SAL_S5SRaptor_10` `drlwhite`
+  at `4.62` on `front3q` vs vanilla `0x03` p90 `4.79`, matching Forza).
+
+**Verification (confirmed-runtime):**
+- **Offline `render_compare diff`** (`out/rc/issue-1034`, 8 cars: `LEX_1_SC430_10`,
+  `TES_RoadsterS_11`, `AMC_Pacer_77`, `MOR_AeroSS_10`, `ACU_NSX_97`, plus FM4 dim
+  control `POR_911Turbo_82` and FH1 controls `NIS_370Z_10`, `ULT_GTR_12`):
+  `6 changed (5 drawn differently, 1 alike), 2 unchanged`. All 5 changes are
+  strictly `rear_lamps` in `day_lit`; all three `glare_day_lit` flags vanish
+  (`LEX_1_SC430_10` `10.911 -> 4.911`, `TES_RoadsterS_11` `6.785 -> 0.785`,
+  `MOR_AeroSS_10` `6.121 -> 2.838`); `POR_911Turbo_82` is drawn alike (`0%`) and
+  both FH1 controls are unchanged.
+- **Paired headless VM series (`rear,rear+mph20,rear+night`, IDs `1..4`):**
+  `vm2-20261225-163236` (`before`) vs `vm2-20261225-163617` (`after`), both
+  `stage=finished crashed=False`. In game while driving (`rear+mph20`),
+  `TES_RoadsterS_11` changes from blinding solid hot-pink discs to crisp red LED
+  rings with dark centers, `LEX_1_SC430_10` and `MOR_AeroSS_10` drop their
+  daytime glare to clean running lamps, and `AMC_Pacer_77` loses its pink running
+  strip; while parked/braking (`rear`), all 4 cars light crisp, vivid red brake
+  lamps (including `AMC_Pacer_77` punching cleanly through `max_op = 0.98` glass)
+  with zero blowout.
+
 ### Open
 
 1. **Throttle check:** ZR1 `lindtailside` braking-vs-running not yet driven

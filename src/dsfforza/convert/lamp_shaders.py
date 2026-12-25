@@ -1047,6 +1047,53 @@ def _resolve_fh1_emitter_glow(
     return 0, inv_scale, fl.glow_color(fr._FH1_SIMPLE_GLOW[t][0]), (0.0, 0.0, 0.0), 0.0
 
 
+def _resolve_fm4_glow(
+    t: str,
+    fl,
+    dsf_type: int | None,
+    dsf_colour: int | None,
+    inv_scale: float,
+    run_frac: float,
+) -> tuple[int, float, tuple[float, float, float], tuple[float, float, float], float]:
+    """Resolve backing glow for FM4 emitting techniques (`_FM4_GLOW`).
+
+    FM4's race shaders (`shaders_v16.fxobj`, `tail_light*` / `reverse_light*`) have no
+    running-tail state: `tail_light*` emits `BrakeColor * brakeReverseAmount.x * L` only
+    when braking (`research/forza-lenses-re.md`, section 2). In DSF (`Driver.exe`
+    `0x008A78E0`, `0x008E6C80`, `0x008E6F00`), rear tail/brake lamps sit on combined
+    `DaytimeRunning + Brakes` slots (`0x18..0x1C`, `run_frac = 0.2`), where vanilla cars
+    emit `VEH_COLOUR_BOOST * RUNNING_LEVEL[b3] * LAMP_COLOUR[b2]` (`(0.587755, 0, 0)` on
+    `0x18` red) while driving and `TYPE_SCALE[b3]` when braking.
+
+    Passing FM4 `tail_light*` single-state (`run_lvl = 0.0`) multiplied `0.2` straight
+    into FM4's HDR `BrakeColor` (authored for FM4's per-channel Hable filmic tone mapper
+    at `0x82110788` and opaque `lights_glass` covers, up to `16,319.7` linear on
+    `LEX_1_SC430_10` and `(1173.6, 1.0, 1.0)` on `TES_RoadsterS_11`), blowing out daytime
+    free-roam tail lamps under DSF's luminance-preserving ClearDay Reinhard (`2F0359F4`).
+
+    Use two-state `run_lvl = run_frac` on `RUNNING_LEVEL` slots: full braking keeps
+    Forza's decoded `BrakeColor_lin` (preserving emission behind opaque `lights_glass`
+    covers like `AMC_Pacer_77` and `FOR_Pinto_71`), while the daytime/night running state
+    emits DSF's `VEH_COLOUR_BOOST * RUNNING_LEVEL[dsf_type] * LAMP_COLOUR[dsf_colour]`
+    capped per-channel at `run_frac * BrakeColor_lin` so dim lamps (`BrakeColor_lin < 2.94`,
+    e.g. `tail_light2`) keep their 5:1 brake-to-running step and zeroed bulbs stay off.
+    See `research/lights.md`, "FM4 HDR BrakeColor daytime running blowout".
+    """
+    from dsfforza.convert import lights
+    from dsfforza.harness import forza_render as fr
+
+    glow = fl.glow_color(fr._FM4_GLOW[t][0])
+    if max(glow) <= 0.0:
+        return 1, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
+    if run_frac > 0.0 and dsf_type in lights.RUNNING_LEVEL:
+        col = lights.LAMP_COLOUR.get(dsf_colour, lights.LAMP_COLOUR[lights.RED])
+        run_scale = lights.VEH_COLOUR_BOOST * float(lights.RUNNING_LEVEL[dsf_type])
+        dsf_run = tuple(run_scale * float(c) for c in col)
+        run_glow = tuple(min(run_frac * float(b), r) for b, r in zip(glow, dsf_run))
+        return 1, inv_scale, glow, run_glow, run_frac
+    return 1, inv_scale, glow, (0.0, 0.0, 0.0), 0.0
+
+
 def _resolve_backing_glow(
     technique: str,
     fl,
@@ -1066,7 +1113,7 @@ def _resolve_backing_glow(
         return 0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
     t = technique.lower()
     if fm4 and t in fr._FM4_GLOW:
-        return 1, inv_scale, fl.glow_color(fr._FM4_GLOW[t][0]), (0.0, 0.0, 0.0), 0.0
+        return _resolve_fm4_glow(t, fl, dsf_type, dsf_colour, inv_scale, run_frac)
     if not fm4 and fr.is_forza_emitter(t, fm4=False):
         return _resolve_fh1_emitter_glow(t, fl, dsf_type, dsf_colour, inv_scale, run_frac)
     is_bare_head = dsf_type in (0x01, 0x1D) and (
