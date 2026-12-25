@@ -771,6 +771,99 @@ def _popup_swap_report(cf: CockpitFit, current: list, swap_down_names: tuple[str
     }
 
 
+def _cockpit_occluder_sets(
+    car_body,
+    uncropped_sections: list,
+    *,
+    kept_swap_up: set[str],
+    swap_down_set: frozenset[str],
+    swap_up_raw: list,
+    popup_open_mats: dict,
+) -> tuple[tuple, tuple, tuple, tuple]:
+    """Build complete uncropped occluder tuples for cockpit/shell/chase sky baking (#597, #1026):
+    `(cockpit_occluders, apillar_occluders, swap_up_occluders, popup_open_occluders)`.
+
+    Deduplicates coarse LOD-1 `car.body` sections whose lowercased names already exist in
+    `uncropped_sections` (`hooda`, `mirrorL`, `mirrorR`, ...) so LOD-1 chords cannot
+    falsely self-occlude LOD-0 exterior cockpit geometry. Keeps LOD-1 `body` in
+    `cockpit_occluders` for cabin/shell/chase (supplying the outer roof skin paired with
+    inward `interior:headliner`), while omitting LOD-1 `body` from `apillar_occluders`
+    because `_cockpit.carbin` splits the A-pillars, windscreen frame and cowl out of `body`
+    into LOD-0 `a_pillar`.
+    """
+    from dsfforza.convert.cockpit.chase import LOD1_CABIN
+
+    cp_names = {s.name.lower() for s in uncropped_sections}
+    body_occ = tuple(
+        s
+        for s in car_body
+        if s.name.lower() not in LOD1_CABIN
+        and s.name.lower() not in cp_names
+        and not s.name.lower().startswith(("wheel", "blur"))
+    )
+    cockpit_occluders = (*body_occ, *uncropped_sections)
+    apillar_occluders = (*(s for s in body_occ if s.name.lower() != "body"), *uncropped_sections)
+    swap_up_occluders = (
+        (
+            *(s for s in body_occ if s.name not in swap_down_set),
+            *(s for s in uncropped_sections if s.name not in swap_down_set),
+            *swap_up_raw,
+        )
+        if kept_swap_up
+        else ()
+    )
+    popup_open_occluders = (
+        (
+            *(s for s in body_occ if s.name not in popup_open_mats),
+            *(
+                transform_section_lod0(s, popup_open_mats[s.name]) if s.name in popup_open_mats else s
+                for s in uncropped_sections
+            ),
+        )
+        if popup_open_mats
+        else ()
+    )
+    return cockpit_occluders, apillar_occluders, swap_up_occluders, popup_open_occluders
+
+
+def _trace_cockpit_skies(
+    current: list,
+    shell: list,
+    shell_lod: int,
+    chase_current: list,
+    *,
+    cockpit_occluders: tuple,
+    apillar_occluders: tuple,
+    popup_open_mats: dict,
+    popup_open_occluders: tuple,
+    kept_swap_up: set[str],
+    swap_up_occluders: tuple,
+    want_chase: bool,
+) -> tuple[dict, dict, dict | None]:
+    """Compute `(cur_sky, shell_sky, chase_sky)` for one cockpit ladder attempt (#597, #1026)."""
+    from dsfforza.convert import forza2dsf
+
+    stationary_cur = [s for s in current if s.name not in kept_swap_up] if kept_swap_up else current
+    apillar_cur = [s for s in stationary_cur if s.name.lower() == "a_pillar"]
+    other_cur = [s for s in stationary_cur if s.name.lower() != "a_pillar"]
+    sky_groups = [(other_cur, 0)]
+    if shell:
+        sky_groups.append((shell, shell_lod))
+    if want_chase and chase_current:
+        sky_groups.append((chase_current, 0))
+    skies_all = forza2dsf.body_skies_multi(sky_groups, occluders=cockpit_occluders)
+    cur_sky = dict(skies_all[0])
+    if apillar_cur:
+        cur_sky.update(forza2dsf.body_skies(apillar_cur, 0, occluders=apillar_occluders))
+    if popup_open_mats:
+        _merge_popup_open_sky(cur_sky, current, popup_open_mats, popup_open_occluders)
+    if kept_swap_up:
+        _merge_swap_up_sky(cur_sky, current, kept_swap_up, swap_up_occluders)
+    shell_sky = skies_all[1] if shell else {}
+    chase_sky = skies_all[-1] if (want_chase and chase_current) else None
+    return cur_sky, shell_sky, chase_sky
+
+
 def _merge_popup_open_sky(cur_sky: dict, current: list, open_mats: dict, open_occluders: tuple) -> None:
     """Pop-up pods stowed inside the nose have near-zero closed-pose sky AO; combine with
     their raised open-pose sky AO so pods lifted above the bonnet match outdoor lighting."""
@@ -1172,46 +1265,13 @@ def convert_interior(
     if cf.lod0_atlases and need_main_lt:
         atlas_weights[MAIN_LIGHTS] = atlas_weights.get(fm.LIGHTS, 1.0)
 
-    from dsfforza.convert.cockpit.chase import LOD1_CABIN
-
-    # Complete uncropped car occluders (exterior body minus coarse LOD-1 cabin & wheels,
-    # plus full uncropped static cockpit before head-camera culling or decimation) so sky
-    # visibility on interior, shell, and chase-cabin variants never depends on camera culling (#597).
-    cockpit_occluders = (
-        *(s for s in car.body if s.name.lower() not in LOD1_CABIN and not s.name.lower().startswith(("wheel", "blur"))),
-        *uncropped_sections,
-    )
-    swap_up_occluders = (
-        (
-            *(
-                s
-                for s in car.body
-                if s.name.lower() not in LOD1_CABIN
-                and not s.name.lower().startswith(("wheel", "blur"))
-                and s.name not in swap_down_set
-            ),
-            *uncropped_sections,
-            *swap_up_raw,
-        )
-        if kept_swap_up
-        else ()
-    )
-    popup_open_occluders = (
-        (
-            *(
-                s
-                for s in car.body
-                if s.name.lower() not in LOD1_CABIN
-                and not s.name.lower().startswith(("wheel", "blur"))
-                and s.name not in popup_open_mats
-            ),
-            *(
-                transform_section_lod0(s, popup_open_mats[s.name]) if s.name in popup_open_mats else s
-                for s in uncropped_sections
-            ),
-        )
-        if popup_open_mats
-        else ()
+    cockpit_occluders, apillar_occluders, swap_up_occluders, popup_open_occluders = _cockpit_occluder_sets(
+        car.body,
+        uncropped_sections,
+        kept_swap_up=kept_swap_up,
+        swap_down_set=swap_down_set,
+        swap_up_raw=swap_up_raw,
+        popup_open_mats=popup_open_mats,
     )
     popup_skin = {n: p.skin for n, p in popup_map.items()}
     if cf.popup_swap is not None:
@@ -1527,20 +1587,19 @@ def convert_interior(
         # Each vanilla window to one converted window, cockpit sections first; side glass
         # behind the driver's eye takes none (glass.InteriorGlass._kind).
         host_left = host_glass.fresh(place.point(cf.eye)[2])
-        stationary_cur = [s for s in current if s.name not in kept_swap_up] if kept_swap_up else current
-        sky_groups = [(stationary_cur, 0)]
-        if shell:
-            sky_groups.append((shell, lod))
-        if chase is not None and chase_current:
-            sky_groups.append((chase_current, 0))
-        skies_all = forza2dsf.body_skies_multi(sky_groups, occluders=cockpit_occluders)
-        cur_sky = skies_all[0]
-        if popup_open_mats:
-            _merge_popup_open_sky(cur_sky, current, popup_open_mats, popup_open_occluders)
-        if kept_swap_up:
-            _merge_swap_up_sky(cur_sky, current, kept_swap_up, swap_up_occluders)
-        shell_sky = skies_all[1] if shell else {}
-        chase_sky = skies_all[-1] if (chase is not None and chase_current) else None
+        cur_sky, shell_sky, chase_sky = _trace_cockpit_skies(
+            current,
+            shell,
+            lod,
+            chase_current,
+            cockpit_occluders=cockpit_occluders,
+            apillar_occluders=apillar_occluders,
+            popup_open_mats=popup_open_mats,
+            popup_open_occluders=popup_open_occluders,
+            kept_swap_up=kept_swap_up,
+            swap_up_occluders=swap_up_occluders,
+            want_chase=chase is not None,
+        )
         builder, size, read_size, over, digital_report, binding, needle_subs = build_pass(
             t, current, lod, mats.shared, host_left, cur_sky, shell_sky
         )
