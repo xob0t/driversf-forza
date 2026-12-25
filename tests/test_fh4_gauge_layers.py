@@ -1233,11 +1233,13 @@ class LiveSpeedIslandTests(unittest.TestCase):
         orig_area = 0.14 * 0.09
         self.assertAlmostEqual(total_area, orig_area, places=6)
 
-        # Verify 11 distinct BC3-decoded states (blank, 0..9) and zero cross-cell bleed on all 3 digit columns.
+        # Verify BC3-decoded states and zero cross-cell bleed on all 3 digit columns:
+        # units (slot 0) puts '0' in both cell 0 (Driver.exe 0 mph writes 0.0f) and cell 1 (10/20/.. mph),
+        # while tens/hundreds (slots 1, 2) keep cell 0 blank (11 distinct states: blank, 0..9).
         rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(512, 512, 4).copy()
         dds1 = digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes()))
         dec1 = np.asarray(Image.open(BytesIO(dds1)).convert("RGB"))
-        for col in panel.speed.columns:
+        for slot_idx, col in enumerate(panel.speed.columns):
             self.assertEqual(len(col.cells), 11)
             rgba2 = rgba1.copy()
             occ = np.zeros(512, bool)
@@ -1246,12 +1248,18 @@ class LiveSpeedIslandTests(unittest.TestCase):
             rgba2[~occ, col.col_x : col.col_x + col.col_w, :3] = (0, 255, 255)
             dds2 = digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes()))
             dec2 = np.asarray(Image.open(BytesIO(dds2)).convert("RGB"))
-            seen = set()
+            seen_digits = set()
             u0, u1 = col.col_x, col.col_x + col.col_w
-            for _, b0, b1 in col.cells:
+            for idx, (row_i, b0, b1) in enumerate(col.cells):
                 np.testing.assert_array_equal(dec1[b0:b1, u0:u1], dec2[b0:b1, u0:u1])
-                seen.add(dec1[b0:b1, u0:u1].tobytes())
-            self.assertEqual(len(seen), 11)
+                if idx > 0:
+                    seen_digits.add(dec1[row_i : row_i + col.tiles[idx].shape[0], u0:u1].tobytes())
+            self.assertEqual(len(seen_digits), 10)
+            if slot_idx == 0:
+                np.testing.assert_array_equal(col.tiles[0], col.tiles[1])
+                self.assertGreater(int((col.tiles[0] != col.tiles[0][0, 0]).sum()), 0)
+            else:
+                self.assertEqual(int((col.tiles[0] != col.tiles[0][0, 0]).sum()), 0)
 
     def test_use_mph_false_routes_kmh_and_rejects_missing_or_ambiguous(self):
         sec, sub = self._make_section()

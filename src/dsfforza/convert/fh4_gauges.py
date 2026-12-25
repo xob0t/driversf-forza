@@ -1757,8 +1757,14 @@ def _render_speed_slot_column(
         s_hi=s_hi,
     ):
         return None
+    # Driver.exe FUN_00891670 (0x008917A1..0x008918E0) sets offset_add = 23/256 only after the
+    # first nonzero digit, so at 0 mph it writes 0.0f for all places including units (comp=0),
+    # while 10/20/... writes 1*23/256 (cell 1) and mod_dash.cpp writes 1*23/256 at 0 km/h.
+    # Putting '0' in cell 0 of the units column (slot_idx == 0, matching vanilla MP4-12C's
+    # 0,0,1..9 strip) shows "  0" at rest while keeping cell 0 blank on tens and hundreds.
+    chars = ("0", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9") if slot_idx == 0 else _SPEED_CHARS
     tiles: list[np.ndarray] = []
-    for ch in _SPEED_CHARS:
+    for ch in chars:
         st = _GearEvalState(
             crop_s,
             box_n,
