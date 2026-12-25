@@ -429,33 +429,45 @@ box, as today's host field does, but always from the same well-understood car.
     (`006C0690`/`006C0DE0` read only `+0x48`/`+0x4C`; `008C7430` uses vehicle
     bounds; `006A52B0` only checks finite/non-degenerate axes at load).
 - **Still remaining before a single-template UPVH generator can replace host selection:**
-  - **Hinge `(limit, param)` and body `(mass, inertia)`:** role defaults or
-    physical derivation from panel dimensions/box mass.
-  - **PDL primitive flags (`0x900`/`0x901`), root hull and panel collision boxes**
-    (#903 Item 4).
+  - **Root hull collision (`#903` Item 4c):** single-box panel OBBs, `20 kg/m³`
+    mass (`5 kg` floor), exact cuboid inertia, and confirmed-static hinge
+    defaults (PR #1110) are now wired directly into `hierarchy_gen.py`; only
+    the 5-box compound root hull (`ROOT_HULL_266_PRIMS`) still maps from `266`
+    Desanne until Item 4c lands.
   - **Crush displacement field (`s12`) and decal `UV1`** per panel role:
-    per-vertex data with no Forza counterpart (still mapped from a single
-    template car's per-role field through normalised panel boxes).
-  - **Remaining markers (`69–76`, `92`) and attachment markers (`85`/`86`)**
-    (#394), plus the light `+0x30` tail (constant exporter junk per vehicle).
+    per-vertex data with no Forza counterpart (remapped by role in
+    `install_host_free_hierarchy`, with spatial vertex seeding for roles absent
+    from the donor such as active-aero role `124` or 4-door rear doors on a
+    2-door donor).
+  - **6-wheel vehicles (`dims.middle_axle`):** FH4 6x6 trucks are not yet
+    supported by `hierarchy_gen.py` (guarded with a clear `ValueError`; 0 of
+    721 FH1/FM4 cars are 6-wheelers).
   - **Materials (`MACO`), chassis texture slot, `SSIC` category, `VSRT`
-    template bank, and unresolved `VO3D` parameters** (`p571..p593` etc.).
+    template bank, and unresolved `VO3D` parameters** (`p571..p593` etc., #903
+    Item 6).
   - Start with no inherited animation; add tracks only for verified moving parts.
 
 Candidate single template: 266 (Desanne). It is the best-documented car in
 these notes. It has every standard role (4 doors, wings, bonnet, boot, both
 bumpers, head lamp parts, mirrors, two exhausts, the 185 cluster) and no
 animation blob, variant chassis or marker quirk. With `make_header` /
-`make_record` / `derive_flags=True` and the single-template generator
-(`src/dsfforza/convert/damage/hierarchy_gen.py`), the hierarchy itself is now
-generated from Forza geometry with zero blind header/record bytes, zero dead
-`kind=0` MODL shadow parts, direct mirror mounting, and active markers only
-(validated offline across **721 / 721** cached FH1+FM4 cars and confirmed-runtime
-in paired headless VM runs `vm1-20261225-174811` vs `vm1-20261225-175010` on
-`NIS_370Z_10` + `BMW_M5_12`; see `hierarchy.md`, "Single-template host-free
-generator"). Only `RoleTemplate` defaults (hinge limits/params, panel masses,
-default hull/box fallback), per-role crush/decal fields, and Items 4b / 6
-remain before production switchover.
+`make_record` / `derive_flags=True`, PR #1110 panel physics, and the
+end-to-end opt-in `--host-free-hierarchy` flag wired across `forza2dsf`,
+`port_car`, and `port_batch` (`src/dsfforza/convert/damage/hierarchy_gen.py`),
+any 4-wheel Forza car now builds its entire UPVH + MODL skeleton from Forza
+geometry + the 266 structural schema with zero blind header/record bytes, zero
+dead `kind=0` MODL shadow parts, direct mirror mounting, and active markers
+only. Validated offline across **721 / 721** cached FH1+FM4 cars (`0` failures,
+`2,651` pure-X tilted panel OBBs), **24 / 24** diverse FH1+FM4 cars through
+`install_host_free_hierarchy` -> `DamagePlan` -> `generated_lights` ->
+`finalize_host_free_upvh` on single host `266` (`0` failures, `24/24` generated
+lights), `render_compare diff` across 8 diverse archetypes (`0 drawn
+differently, 8 alike`), and confirmed-runtime in paired headless VM runs `vm1-20261225-213755` (`default`) vs `vm1-20261225-214135`
+(`--host-free-hierarchy`) across 5 diverse archetypes (`BMW_M5_12`,
+`MER_300SLR_55`, `CHE_Express2500Cargo_05`, `FER_512TR_91`, `MCL_MP412C_11`;
+see `hierarchy.md`, "Single-template host-free generator"). Only root hull
+derivation (Item 4c), crush/decal template decoupling, 6-wheelers, and VO3D
+handling (Item 6) remain before production switchover.
 
 ## Validation before replacing a donor
 
@@ -496,5 +508,12 @@ paired builds, VM tests and remaining ownership conflicts.
    unreferenced kind-0 MODL parts unreachable (`vehicle-model.md`).
 5. VO3D p571..p593 (`FUN_00874B00`, `FUN_0088F630`) and the other blind
    parameters.
-6. Hinge `(limit, param)` and panel body `(mass, inertia)` derivation for the
-   single-template UPVH generator.
+6. ~~Hinge `(limit, param)` and panel body `(mass, inertia)` derivation for the
+   single-template UPVH generator.~~ **Resolved (confirmed-static, PR #1110 +
+   wired into `hierarchy_gen.py`):** `panel_box_from_points`, `panel_body_mass`
+   (`max(5 kg, 20 kg/m³ * V)`), `panel_box_inertia`, and `hinge_defaults`.
+7. Remaining edge cases for `--host-free-hierarchy` before production default:
+   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks), single-template
+   root hull derivation (Item 4c), per-role crush/decal template decoupling
+   (currently remapped from the chosen host, or `266` with `--host 266`), and
+   handling/VO3D host independence (Item 6).

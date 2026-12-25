@@ -1295,6 +1295,7 @@ def build_car(
             full_only=probe,
             retry_cache=retry_cache,
             occupant_rig=host_rig,
+            host_free_hierarchy=bool(getattr(args, "host_free_hierarchy", False)),
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
@@ -1531,6 +1532,7 @@ _CALIPER_RETRY_KEEP = frozenset(
         "_dmg_grids",
         "_dmg_disp_cache",
         "_dmg_uv1_cache",
+        "hf_gen",
     }
 )
 
@@ -2128,6 +2130,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="no brake rotors behind the spokes (default: Forza's front and rear rotor in the "
         "wheel parts, forza2dsf.brake_rotor_section, research/wheels.md 'Brake rotors')",
+    )
+    parser.add_argument(
+        "--host-free-hierarchy",
+        action="store_true",
+        help="opt-in: generate the UPVH and MODL skeleton from Forza geometry + 266 Desanne schema "
+        "(src/dsfforza/convert/damage/hierarchy_gen.py, #903) instead of keeping the donor's hierarchy",
     )
     return parser
 
