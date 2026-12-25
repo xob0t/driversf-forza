@@ -1325,8 +1325,12 @@ def convert(
         camera = cockpit.camera_params(eye, hier["steering"]["pivot"][0])
         cf.camera = None
         vo3d = child(nonr, "VO3D")
-        # The speedometer stops at the Forza dial's last mark (p605).
-        gauge_vo3d = cockpit.gauge_params(cf)
+        # The speedometer stops at the Forza dial's last mark (p605). For FH4 cars
+        # whose digital speedometer binds later in convert_interior(), surface its
+        # live speed capability before patching VO3D so digital-only speedos get p605=255.
+        panel = getattr(car.scene, "digital_panel", None)
+        panel_provides = panel.provides(cf.static) if panel is not None and cf.digital_plan is None else ()
+        gauge_vo3d = cockpit.gauge_params(cf, provides=panel_provides)
         # The hand rig's offset from the steering marker would move the wheel off its Forza place;
         # dsfcars.asi [hands] puts the hands on the rim the steering report describes.
         vo3d.payload = cockpit.patch_vo3d(
