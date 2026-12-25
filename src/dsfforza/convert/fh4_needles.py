@@ -1,10 +1,11 @@
-"""Correct opposing FH4 automatic needle sweeps. See research/fh4-gauges.md."""
+"""Correct opposing FH4 automatic needle sweeps and first-key start poses. See research/fh4-gauges.md."""
 
 import logging
 import math
 import struct
 import zipfile
 import zlib
+from dataclasses import replace
 
 import numpy as np
 
@@ -73,7 +74,7 @@ def _parent(scene, clip, bone):
     rounding = 2 * 3 * depth * np.finfo(np.float32).eps
     if np.linalg.det(R) <= 0 or not np.allclose(R.T @ R, np.eye(3), atol=rounding, rtol=0):
         raise ValueError("non-rigid hand parent")
-    return R
+    return R, depth
 
 
 def _stored_axis(axis):
@@ -104,9 +105,8 @@ def _check_travel(track, rotation, old, new):
             raise ValueError("ambiguous hand travel")
 
 
-def _correct(scene, bone, clip, track, axis):
-    R = _parent(scene, clip, bone)
-    target = R @ axis
+def _correct(scene, track, rotation, axis):
+    target = rotation @ axis
     target /= np.linalg.norm(target)
     old = _stored_axis(axis)
     dot = old @ target
@@ -116,35 +116,124 @@ def _correct(scene, bone, clip, track, axis):
         raise ValueError("indeterminate sweep direction")
     # needle_arc already applies det(B) B to the local rotation vector.
     # Transport the entire signed axis, including tilt, only for opposing
-    # travel. The original mesh bind, pivot and sweep word stay intact.
-    lift = R @ (-scene.basis[:3, :3])
+    # travel. The original sweep word stays intact.
+    lift = rotation @ (-scene.basis[:3, :3])
     _check_travel(track, lift, old, _stored_axis(target))
     return tuple(target.tolist())
 
 
-def corrected_inputs(archive, inputs, pivots, clips, *, speed_kmh, tach_rpm):
-    """Use the already parsed (ClipData, Track) pairs keyed by bone after binding."""
+def _start_pose(scene, bone, track, pivot, depth):
+    """Forza-space delta D0 = B H G(0) K B and pivot (B H G(0))[:3, 3] at playback zero."""
+    curve = track.orientation
+    if (
+        not len(curve.knots)
+        or curve.knots[0] != 0
+        or not np.isfinite(curve.knots).all()
+        or not np.isfinite(curve.controls[0]).all()
+        or not np.linalg.norm(curve.controls[0]) > 0
+    ):
+        raise ValueError("unsupported hand start key")
+    if (
+        len(track.position.controls) != 1
+        or not np.isfinite(track.position.controls).all()
+        or not np.array_equal(track.scale.controls, np.eye(3).reshape(1, 9))
+    ):
+        raise ValueError("moving pivot or scaled hand")
+    B = scene.basis
+    hand = scene.bones[bone]
+    eps = np.finfo(np.float32).eps
+    bind_world = hand.parent_world @ hand.local
+    bind_scale = max(1.0, float(np.linalg.norm(bind_world[:3, 3])))
+    bind_tol = 2 * 3 * (depth + 2) * eps * bind_scale
+    if not np.allclose(bind_world @ hand.inverse_world, np.eye(4), atol=bind_tol, rtol=0):
+        raise ValueError("inconsistent scene inverse bind")
+    bind_pivot = (B @ bind_world)[:3, 3]
+    pivot_tol = 2 * 3 * (depth + 1) * eps * max(1.0, float(np.linalg.norm(bind_pivot)))
+    if not np.allclose(pivot, bind_pivot, atol=pivot_tol, rtol=0):
+        raise ValueError("hand pivot disagrees with scene bind")
+    first = track.matrix(0.0)
+    delta = B @ hand.parent_world @ first @ hand.inverse_world @ B
+    rotation = delta[:3, :3]
+    # Rigidity of D0 = B H G(0) K B allowing float32 accumulation across the
+    # ancestor chain, the first key and the stored inverse world bind.
+    rot_tol = 2 * 3 * (depth + 2) * eps
+    if (
+        not np.isfinite(delta).all()
+        or not np.array_equal(delta[3], [0, 0, 0, 1])
+        or np.linalg.det(rotation) <= 0
+        or not np.allclose(rotation.T @ rotation, np.eye(3), atol=rot_tol, rtol=0)
+    ):
+        raise ValueError("non-rigid hand start pose")
+    start_pivot = (B @ hand.parent_world @ first)[:3, 3]
+    if np.allclose(start_pivot, pivot, atol=pivot_tol, rtol=0):
+        return delta, pivot
+    return delta, tuple(start_pivot.tolist())
+
+
+def _transform_vertices(vertices, delta):
+    if not vertices:
+        return []
+    rot = delta[:3, :3]
+    shift = delta[:3, 3]
+    pos = np.asarray([v.position for v in vertices], dtype=np.float64) @ rot.T + shift
+    nrm = np.asarray([v.normal for v in vertices], dtype=np.float64) @ rot.T
+    length = np.linalg.norm(nrm, axis=1, keepdims=True)
+    nrm = np.divide(nrm, length, out=nrm.copy(), where=length > 0)
+    return [
+        replace(v, position=tuple(p), normal=tuple(n))
+        for v, p, n in zip(vertices, pos.tolist(), nrm.tolist(), strict=True)
+    ]
+
+
+def _transform_section(section, delta):
+    if np.array_equal(delta, np.eye(4)):
+        return section
+    return replace(
+        section,
+        lod0_vertices=_transform_vertices(section.lod0_vertices, delta),
+        lod_vertices=_transform_vertices(section.lod_vertices, delta),
+    )
+
+
+def corrected_dials(archive, inputs, pivots, cabin, clips, *, speed_kmh, tach_rpm):
+    """Correct opposing axes and apply GR2 first-key start poses to bound automatic hands."""
     automatic = {family for family, limit in (("speed", speed_kmh), ("tach", tach_rpm)) if limit is None}
     bound = automatic.intersection(inputs, pivots)
     if not bound:
-        return inputs
+        return inputs, pivots, cabin
     try:
         scene = _scene(archive)
     except (ValueError, OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
-        _LOG.warning("%s: keeping original needle axes (%s)", archive.filename, exc)
-        return inputs
+        _LOG.warning("%s: keeping original needle poses (%s)", archive.filename, exc)
+        return inputs, pivots, cabin
 
-    result = inputs.copy()
+    out_inputs = inputs.copy()
+    out_pivots = pivots.copy()
+    out_cabin = cabin.copy() if cabin is not None else None
     for family in sorted(bound):
         bone = "bone" + family.title()
         axis, sweep, limit, source = inputs[family]
         try:
             clip, track = clips[bone]
             with np.errstate(invalid="raise", divide="raise", over="raise"):
-                corrected = _correct(scene, bone, clip, track, axis)
+                R, depth = _parent(scene, clip, bone)
+                corrected = _correct(scene, track, R, axis)
+                pose = None
+                section_name = family + "_min"
+                if out_cabin is not None and section_name in out_cabin:
+                    pose = _start_pose(scene, bone, track, pivots[family], depth)
         except (ValueError, KeyError, IndexError, struct.error, ArithmeticError) as exc:
-            _LOG.warning("%s: keeping original %s axis (%s)", archive.filename, family, exc)
+            _LOG.warning("%s: keeping original %s pose (%s)", archive.filename, family, exc)
             continue
         if corrected is not axis:
-            result[family] = corrected, sweep, limit, source
-    return result
+            out_inputs[family] = corrected, sweep, limit, source
+        if pose is not None:
+            delta, start_pivot = pose
+            out_pivots[family] = start_pivot
+            out_cabin[section_name] = _transform_section(out_cabin[section_name], delta)
+    return out_inputs, out_pivots, out_cabin
+
+
+def corrected_inputs(archive, inputs, pivots, clips, *, speed_kmh, tach_rpm):
+    """Use the already parsed (ClipData, Track) pairs keyed by bone after binding."""
+    return corrected_dials(archive, inputs, pivots, None, clips, speed_kmh=speed_kmh, tach_rpm=tach_rpm)[0]

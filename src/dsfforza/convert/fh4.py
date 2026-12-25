@@ -2039,8 +2039,8 @@ def read_car(cars, folder, spec, *, layout=None):
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
-        inputs = fh4_needles.corrected_inputs(
-            z, inputs, pivots, clips, speed_kmh=spec.speed_kmh, tach_rpm=spec.tach_rpm
+        inputs, pivots, cabin = fh4_needles.corrected_dials(
+            z, inputs, pivots, cabin, clips, speed_kmh=spec.speed_kmh, tach_rpm=spec.tach_rpm
         )
         dials = dict(gauges(inputs, pivots, cabin))
     missing = {"body", "interior", "steering_wheel", "wheel"} - sections.keys()
