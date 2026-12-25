@@ -103,16 +103,18 @@ def untile(data: bytes) -> tuple[bytes, int, int, bytes]:
     fourcc, block_size = FORMATS[fmt]
     payload = memoryview(data)[HEADER_SIZE:]
     blocks_w, blocks_h = max(1, (width + 3) // 4), max(1, (height + 3) // 4)
-    fast = _accel.xds_untile(payload, blocks_w, blocks_h, block_size)
-    if fast is not None:
-        return fast, width, height, fourcc
+    ox, oy = packed_base_offset(data)
+    if ox == 0 and oy == 0:
+        fast = _accel.xds_untile(payload, blocks_w, blocks_h, block_size)
+        if fast is not None:
+            return fast, width, height, fourcc
     aligned_w, aligned_h = (blocks_w + 31) & ~31, (blocks_h + 31) & ~31
     out = np.zeros((blocks_w * blocks_h, block_size), dtype=np.uint8)
     # Every whole block of the payload, up to the aligned surface (as the block loop read them).
     count = min(aligned_w * aligned_h, len(payload) // block_size)
     n = np.arange(count, dtype=np.int64)
-    x, y = tiled_x(n, blocks_w, block_size), tiled_y(n, blocks_w, block_size)
-    inside = (x < blocks_w) & (y < blocks_h)
+    x, y = tiled_x(n, blocks_w, block_size) - ox, tiled_y(n, blocks_w, block_size) - oy
+    inside = (x >= 0) & (y >= 0) & (x < blocks_w) & (y < blocks_h)
     src = np.frombuffer(payload, dtype=np.uint8, count=count * block_size).reshape(count, block_size)[inside]
     dst = (y * blocks_w + x)[inside]
     # A later block wins where two land on one place (never seen; the loop's order).
@@ -202,17 +204,17 @@ def decode_rgba(blocks: bytes, width: int, height: int, fourcc: bytes) -> bytear
         g3 = np.where(four, (g0 + 2 * g1) // 3, 0)
         b3 = np.where(four, (b0 + 2 * b1) // 3, 0)
         c_u32 = np.empty((n_blk, 4), dtype=np.uint32)
-        c_u32[:, 0] = r0.astype(np.uint32) | (g0.astype(np.uint32) << 8) | (b0.astype(np.uint32) << 16)
-        c_u32[:, 1] = r1.astype(np.uint32) | (g1.astype(np.uint32) << 8) | (b1.astype(np.uint32) << 16)
-        c_u32[:, 2] = r2.astype(np.uint32) | (g2.astype(np.uint32) << 8) | (b2.astype(np.uint32) << 16)
-        c_u32[:, 3] = r3.astype(np.uint32) | (g3.astype(np.uint32) << 8) | (b3.astype(np.uint32) << 16)
+        a_opaque = np.uint32(0) if block_size == 16 else np.uint32(0xFF000000)
+        a3 = np.uint32(0) if block_size == 16 else np.where(four, np.uint32(0xFF000000), np.uint32(0))
+        c_u32[:, 0] = r0.astype(np.uint32) | (g0.astype(np.uint32) << 8) | (b0.astype(np.uint32) << 16) | a_opaque
+        c_u32[:, 1] = r1.astype(np.uint32) | (g1.astype(np.uint32) << 8) | (b1.astype(np.uint32) << 16) | a_opaque
+        c_u32[:, 2] = r2.astype(np.uint32) | (g2.astype(np.uint32) << 8) | (b2.astype(np.uint32) << 16) | a_opaque
+        c_u32[:, 3] = r3.astype(np.uint32) | (g3.astype(np.uint32) << 8) | (b3.astype(np.uint32) << 16) | a3
         base4 = np.arange(0, n_blk * 4, 4, dtype=np.int32)[:, None]
         texel = ((idx[:, None] >> _SHIFTS_C) & np.uint32(3)).astype(np.int32)
         rgba_u32 = c_u32.ravel()[base4 + texel]
         if block_size == 16:
             rgba_u32 |= _decode_dxt5_alpha(b_u8, n_blk).astype(np.uint32) << np.uint32(24)
-        else:
-            rgba_u32 |= np.uint32(0xFF000000)
         img = (
             rgba_u32.view(np.uint8)
             .reshape(nh, blocks_w, 4, 4, 4)

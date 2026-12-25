@@ -8,6 +8,7 @@ out/asi/xref.pickle. Queries:
   uv run dsff xref any 0x130          either
   uv run dsff xref call 0x6c57d0      calls/jumps to an address
   uv run dsff xref dis 0x6c57d0 [n]   disassemble n instructions (default 40)
+  uv run dsff xref rebuild            rebuild the cached disassembly index
 
 Linear sweep can mis-decode the odd jump table, so treat a hit as a lead and
 confirm it with `dis` (or Ghidra). Runs at Idle priority (src/dsfforza/build/gentle.py).
@@ -111,14 +112,14 @@ def disasm(va: int, count: int = 40) -> list[str]:
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv if argv is None else argv
+    if len(argv) >= 2 and argv[1] == "rebuild":
+        build()
+        return
     if len(argv) < 3:
         raise SystemExit(__doc__)
     mode, value = argv[1], int(argv[2], 16)
     if mode == "dis":
         print("\n".join(disasm(value, int(argv[3]) if len(argv) > 3 else 40)))
-        return
-    if mode == "rebuild":
-        build()
         return
     idx = index()
     hits: list[int] = []

@@ -1044,8 +1044,18 @@ def _reference_decal(m, t, own, gloss, paint, *, wheel):
     m.paint = paint
     m.paint_blend = t in decals.BODY | decals.TRIMS | {"badge2", "emblem", "stripe_badge"}
     m.paint_scale = own.get("PaintScale", 1.0)
-    if t in decals.BODY or t == "stripe_badge":
+    if t in decals.BODY:
+        m.program = "paint"
         m.shading = cr.dsf_shading("paint")
+    elif t == "stripe_badge":
+        # FH1 0xDDABC / FM4 0x3F4F4 CTAB defaults; separate stripe coat optics
+        # from the underlying live body palette (#806, car_render._configure_vehicle_material).
+        index = max(1.0, own.get("FresnelIndex", 1.65))
+        f0 = ((index - 1.0) / (index + 1.0)) ** 2
+        scalar = max(0.0, own.get("FresnelScalar", 1.0))
+        m.program = "paint"
+        m.decal_coat = (f0, scalar)
+        m.shading = cr.Shading(1.0, f0, scalar, 1.0, 0.0, 1.0, True)
     else:
         m.shading = _gloss_shading(gloss)
         if gloss is not None:

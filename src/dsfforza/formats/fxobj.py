@@ -253,7 +253,7 @@ def disassemble(code: bytes, names: dict[int, str] | None = None) -> list[str]:
             if (seq >> (2 * k)) & 1:
                 if _bits(a0, 0, 5) == 1:
                     dst = "".join("xyzw01?_"[_bits(a1, 3 * j, 3)] for j in range(4))
-                    src = _swizzle(_bits(a0, 26, 6), 3)
+                    src = "".join("xyzw"[_bits(a0, 26 + 2 * j, 2)] for j in range(3))
                     out.append(f"    tfetch r{_bits(a0, 12, 6)}.{dst}, r{_bits(a0, 5, 6)}.{src}, tf{_bits(a0, 20, 5)}")
                 else:
                     out.append(f"    fetch op{_bits(a0, 0, 5)} {a0:08x} {a1:08x} {a2:08x}")
@@ -269,18 +269,21 @@ def disassemble(code: bytes, names: dict[int, str] | None = None) -> list[str]:
             if vmask or not smask:
                 vop = VECTOR_OPS[_bits(a2, 24, 5)]
                 args = [operand(sel1, r1, n1, s1), operand(sel2, r2, n2, s2)]
-                if vop in ("mad", "cndeq", "cndge", "cndgt"):
+                if vop in ("mad", "cndeq", "cndge", "cndgt", "dp2add"):
                     args.append(operand(sel3, r3, n3, s3))
                 dst = f"oC{vdst}" if export else f"r{vdst}"
                 sat = "_sat" if _bits(a0, 24, 1) else ""
                 out.append(f"    {pred}{vop}{sat} {dst}.{_mask(vmask)}, {', '.join(args)}")
             if smask:
                 name = SCALAR_OPS[sop] if sop < len(SCALAR_OPS) else f"sop{sop}"
-                if 42 <= sop <= 47:  # src3 temp with a constant
-                    arg = f"r{r3 & 63}.{_swizzle(s3)[:2]}, c{r2 if not sel2 else r1}"
+                if 42 <= sop <= 47:  # constant src3.w with temp (sop & 1) | (sel3 << 1) | (s3 & 0x3c) .x
+                    sw3 = _swizzle(s3)
+                    cname = f"c{r3}" + (f"{{{names[r3]}}}" if names and r3 in names else "")
+                    temp = (sop & 1) | (sel3 << 1) | (s3 & 0x3C)
+                    arg = f"{'-' if n3 else ''}{cname}.{sw3[3]}, r{temp}.{sw3[0]}"
                 else:
                     arg = operand(sel3, r3, n3, s3)
-                dst = f"oC{sdst}" if export else f"r{sdst}"
+                dst = f"oC{vdst}" if export else f"r{sdst}"
                 sat = "_sat" if _bits(a0, 25, 1) else ""
                 out.append(f"    {pred}+{name}{sat} {dst}.{_mask(smask)}, {arg}")
         if op in EXEC_ENDS:

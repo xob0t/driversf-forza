@@ -161,15 +161,18 @@ def encode_dxt1(rgba: bytes | bytearray, width: int, height: int) -> bytes:
 def downsample(rgba: bytes | bytearray, width: int, height: int) -> tuple[bytearray, int, int]:
     """2x2 box filter."""
     w2, h2 = max(1, width // 2), max(1, height // 2)
-    if width < 2 or height < 2:  # a one-texel row or column: the texel loop as it was
+    if width < 2 or height < 2:  # a one-texel row or column: clamp neighbour indices
         out = bytearray(w2 * h2 * 4)
         for y in range(h2):
-            r0, r1 = (2 * y) * width * 4, (2 * y + 1) * width * 4
+            r0 = (2 * y) * width * 4
+            r1 = min(2 * y + 1, height - 1) * width * 4
             for x in range(w2):
-                a, b = r0 + 8 * x, r1 + 8 * x
+                x0 = (2 * x) * 4
+                x1 = min(2 * x + 1, width - 1) * 4
+                a0, a1, b0, b1 = r0 + x0, r0 + x1, r1 + x0, r1 + x1
                 o = (y * w2 + x) * 4
                 for c in range(4):
-                    out[o + c] = (rgba[a + c] + rgba[a + 4 + c] + rgba[b + c] + rgba[b + 4 + c] + 2) // 4
+                    out[o + c] = (rgba[a0 + c] + rgba[a1 + c] + rgba[b0 + c] + rgba[b1 + c] + 2) // 4
         return out, w2, h2
     from dsfforza import _accel
 
