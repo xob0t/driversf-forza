@@ -55,7 +55,13 @@ $self = [Diagnostics.Process]::GetCurrentProcess()
 $saved = $self.PriorityClass
 try {
     $self.PriorityClass = 'Idle'
-    $verOut = (cmd /c $verFull 2>&1) -join "`n"
+    # Under PowerShell 5.1 'Stop', 2>&1 turns any stderr line into a terminating NativeCommandError
+    # before $LASTEXITCODE is checked.
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $verOut = (cmd /c $verFull 2>&1) -join "`n"
+    } finally { $ErrorActionPreference = $prevErr }
     if ($LASTEXITCODE -ne 0) { throw "em++ --version failed ($LASTEXITCODE): $verOut" }
     cmd /c $cmd
     if ($LASTEXITCODE -ne 0) { throw "WASM build failed ($LASTEXITCODE)" }
@@ -70,7 +76,15 @@ if ($vm.Success) {
 }
 
 $so = Get-Item -LiteralPath $soPath
-$hash = (Get-FileHash -LiteralPath $so.FullName -Algorithm SHA256).Hash
+# Avoid Get-FileHash (breaks under powershell.exe 5.1 when invoked from pwsh with PS7's PSModulePath).
+$soSha = [Security.Cryptography.SHA256]::Create()
+$soStream = [IO.File]::OpenRead($so.FullName)
+try {
+    $hash = ([BitConverter]::ToString($soSha.ComputeHash($soStream)) -replace '-', '').ToUpperInvariant()
+} finally {
+    $soStream.Dispose()
+    $soSha.Dispose()
+}
 
 # Write dsff_accel.wasm.build.json matching _accel.sources_digest(wasm=True) (CRLF -> LF, NUL-separated).
 $latin1 = [Text.Encoding]::GetEncoding('iso-8859-1')

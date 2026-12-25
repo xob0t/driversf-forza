@@ -1041,15 +1041,22 @@ try {
         $stream = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
         try {
             if ($stream.Length -lt $script:logPos) { $script:logPos = 0 }
-            $stream.Seek($script:logPos, 'Begin') | Out-Null
-            $reader = New-Object IO.StreamReader($stream)
-            $text = $reader.ReadToEnd()
-            $cut = $text.LastIndexOf("`n")
-            if ($cut -lt 0) { return @() }
-            $script:logPos += [Text.Encoding]::UTF8.GetByteCount($text.Substring(0, $cut + 1))
-            return $text.Substring(0, $cut).Split("`n")
+            $rem = $stream.Length - $script:logPos
+            if ($rem -le 0) { return @() }
+            [void]$stream.Seek($script:logPos, 'Begin')
+            $bytes = New-Object byte[] $rem
+            $read = 0
+            while ($read -lt $bytes.Length) {
+                $n = $stream.Read($bytes, $read, $bytes.Length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
         }
         finally { $stream.Dispose() }
+        $cut = if ($read -gt 0) { [Array]::LastIndexOf($bytes, [byte]10, $read - 1) } else { -1 }
+        if ($cut -lt 0) { return @() }
+        $script:logPos += $cut + 1
+        return [Text.Encoding]::UTF8.GetString($bytes, 0, $cut).Split("`n")
     }
     # -Lights: for each "[dsfforza.lights] id N: ready K phases" line, ask lightstest.lua for
     # phases 1..K in turn (dsfcars\lightsync.lua, re-read by the Lua every update) and take two
