@@ -196,6 +196,33 @@ class IndependentPanels(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shared"):
             allocate(tree.encode(), modl, (_GROUP,), b"seed")
 
+    def test_allocate_accepts_32_slots_and_rejects_33(self):
+        # Issue #1060: g_PanelTransforms[32] holds slots 0..31 (32 slots total).
+        # 30 existing slots (0..29) + 2 new children = 32 slots (0..31) must succeed.
+        tree, modl = _fixture()
+        body = tree.root.children[0]
+        for i in range(5, 30):
+            body.children.append(_node(1, 36, i, i))
+        a = allocate(tree.encode(), modl, (_GROUP, _ARM), b"seed")
+        Tree.decode(a.hierarchy)
+        h = upvh.parse(a.hierarchy)
+        slots = [r.slot for r in h.records if r.type == 1 and r.slot >= 0]
+        self.assertEqual(slots, list(range(32)))
+
+        # 31 existing slots (0..30) + 1 non-reused child = 32 slots (0..31) must also succeed.
+        tree1, modl1 = _fixture()
+        body1 = tree1.root.children[0]
+        for i in range(5, 31):
+            body1.children.append(_node(1, 36, i, i))
+        a1 = allocate(tree1.encode(), modl1, (replace(_GROUP, reuse_owner=False),), b"seed")
+        Tree.decode(a1.hierarchy)
+        h1 = upvh.parse(a1.hierarchy)
+        self.assertEqual([r.slot for r in h1.records if r.type == 1 and r.slot >= 0], list(range(32)))
+
+        # 31 existing slots (0..30) + 2 new children = 33 slots must still fail.
+        with self.assertRaisesRegex(ValueError, "limit"):
+            allocate(tree1.encode(), modl1, (_GROUP, _ARM), b"seed")
+
     def test_rollback_on_field_failure(self):
         target = SimpleNamespace(payload=b"old")
         buf = bytearray(b"\x04\x04XY")

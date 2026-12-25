@@ -488,11 +488,12 @@ def test_disp_prefetch_matches_disp():
         keys += keys[:20]  # asked twice
         plan._disp_prefetch(f, keys)
         cache = dict(plan._disp_cache)
-        assert len(cache) == len({(id(f), pair, p) for pair, p in keys})
+        fid = damage.plan._field_token(f)
+        assert len(cache) == len({(fid, pair, p) for pair, p in keys})
         fresh = _plan()
         for pair, p in keys:
             want = _disp_reference(fresh, f, pair, p)
-            assert cache[(id(f), pair, p)] == want == fresh._disp(f, pair, p)
+            assert cache[(fid, pair, p)] == want == fresh._disp(f, pair, p)
 
 
 def test_uv1_prefetch_matches_uv1():
@@ -508,13 +509,14 @@ def test_uv1_prefetch_matches_uv1():
     plan._forza_norm = lambda p: tuple(x * 0.9 for x in p)
     plan._uv1_prefetch(f, items + items[:10])
     cache = dict(plan._uv1_cache)
+    fid = damage.plan._field_token(f)
     fresh = _plan(f2d)
     fresh._forza_norm = plan._forza_norm
     for p, pair, material, any_panel, normal, chart in items:
         want = _lookup_reference(
             field, fresh._forza_norm(p), pair, material, fresh._is_local(f, material), any_panel, normal, chart
         )
-        got = cache[(id(f), pair, material, p, any_panel, normal, chart)]
+        got = cache[(fid, pair, material, p, any_panel, normal, chart)]
         assert got == want == fresh._uv1(f, p, pair, material, any_panel, normal, chart)
 
 

@@ -175,3 +175,88 @@ def test_assign_cache_key_changes_on_subsection_mutation():
     sub.indices = [0, 1, 3, 0, 3, 2]
     k3 = plan._assign_cache_key([sec], 5)
     assert len({k1, k2, k3}) == 3
+
+
+def _make_retry_field(
+    box: damage.Box, disp_val: tuple[float, float, float], pair: tuple[int, int], uv: tuple[float, float]
+) -> damage.HostField:
+    pts = [(0.0, 0.0, 0.0)]
+    f = damage.HostField(pts, [disp_val], [pair], box)
+    f.by_pair[pair] = damage.Grid([f.normalise(pts[0])], [0])
+    f.all_grid = damage.Grid([f.normalise(pts[0])], [0])
+    f.tris = [(((0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.0, 0.2, 0.0)), pair, (0.0, 0.0, 1.0), True)]
+    f.uv1 = damage.Uv1Field(
+        [(((0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.0, 0.2, 0.0)), (uv, uv, uv), pair, b"shared01", False, (0, 0, 1))],
+        box,
+    )
+    return f
+
+
+def _make_retry_plan(f: damage.HostField, box: damage.Box, host_cache: dict) -> damage.DamagePlan:
+    from dsfforza.convert import forza2dsf
+
+    p = damage.DamagePlan.__new__(damage.DamagePlan)
+    p.f2d = forza2dsf
+    p.opts = damage.DamageOptions()
+    p.forza_box = box
+    p.full_field = f
+    p.ext_field = f
+    p.panels = {pair: damage.Panel(pair, [], None, 38) for pair in f.by_pair}
+    p.chassis = (0, 0)
+    p.report = {}
+    p._host_cache = host_cache
+    p._grids = host_cache.setdefault("_dmg_grids", {})
+    p._motion = host_cache.setdefault("_dmg_motion", {})
+    box_ns = (box.lo, box.hi)
+    p._disp_cache = host_cache.setdefault(("_dmg_disp_cache", box_ns, p.opts.k), {})
+    p._uv1_cache = host_cache.setdefault(("_dmg_uv1_cache", box_ns), {})
+    return p
+
+
+def test_retry_cache_does_not_collide_when_host_field_id_reused():
+    """#1058: persistent retry_cache dicts must not return stale/swapped hits when
+    a caliper retry drops ('damage_host', ...) and CPython reuses freed id(HostField)."""
+    import dataclasses
+    import gc
+
+    box = damage.Box((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+    retry_cache: dict = {}
+    f_same = _make_retry_field(box, (0.1, 0.0, 0.0), (0, 0), (0.2, 0.3))
+    p_a = _make_retry_plan(f_same, box, retry_cache)
+    p_b = _make_retry_plan(f_same, box, retry_cache)
+    d_a = p_a._disp(f_same, (0, 0), (0.0, 0.0, 0.0))
+    idx_a = p_a._tri_index(f_same, {(0, 0)})
+    assert p_b._disp(f_same, (0, 0), (0.0, 0.0, 0.0)) == d_a
+    assert p_b._tri_index(f_same, {(0, 0)}) is idx_a
+
+    # Drop the old HostField shell (as _drop_caliper_retry_entries drops 'damage_host')
+    # and allocate replacement shells until pymalloc reuses an exact id() (or across 30 tries).
+    base = _make_retry_field(box, (0.1, 0.0, 0.0), (0, 0), (0.2, 0.3))
+    reused_id = False
+    for step in range(30):
+        f1 = dataclasses.replace(base)
+        old_id = id(f1)
+        p1 = _make_retry_plan(f1, box, retry_cache)
+        assert p1._disp(f1, (0, 0), (0.0, 0.0, 0.0)) == (0.1, 0.0, 0.0)
+        p1._disp_prefetch(f1, [((0, 0), (0.05, 0.0, 0.0))])
+        uv1_old = p1._uv1(f1, (0.0, 0.0, 0.0), (0, 0), b"shared01")
+        assert uv1_old is not None and abs(uv1_old[0][0] - 0.2) < 1e-6
+        idx1 = p1._tri_index(f1, {(0, 0)})
+        ak1 = p1._assign_cache_key([], 1)
+        del p1, f1
+        gc.collect()
+
+        f2 = _make_retry_field(box, (0.5, 0.0, 0.0), (0, 0), (0.8, 0.9))
+        if id(f2) == old_id:
+            reused_id = True
+        p2 = _make_retry_plan(f2, box, retry_cache)
+        assert p2._disp(f2, (0, 0), (0.0, 0.0, 0.0)) == (0.5, 0.0, 0.0), f"stale _disp hit at step {step}"
+        p2._disp_prefetch(f2, [((0, 0), (0.05, 0.0, 0.0))])
+        assert p2._disp(f2, (0, 0), (0.05, 0.0, 0.0)) == (0.5, 0.0, 0.0), f"stale _disp_prefetch hit at step {step}"
+        uv1_new = p2._uv1(f2, (0.0, 0.0, 0.0), (0, 0), b"shared01")
+        assert uv1_new is not None and abs(uv1_new[0][0] - 0.8) < 1e-6, f"stale _uv1 hit at step {step}"
+        assert p2._tri_index(f2, {(0, 0)}) is not idx1, f"stale _tri_index hit at step {step}"
+        assert p2._assign_cache_key([], 1) != ak1, f"stale _assign_cache_key collision at step {step}"
+        if reused_id:
+            break
+    assert reused_id, "expected CPython pymalloc to reuse a freed HostField id() within 30 iterations"

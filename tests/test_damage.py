@@ -531,6 +531,45 @@ class ExposedVisible(unittest.TestCase):
         self.assertIsNone(tags["black"])  # blocked only by fixed grille1, not trunk or bumperRa
         self.assertEqual(tags["frame"], "rear-z")  # hidden by bumperRa, reassigned from bay to rear
 
+    def test_native_bay_not_retagged_to_bay_by_ray_occlusion(self):
+        # Issue #1061: a native_bay trim triangle that initially wins a non-bay zone
+        # (front bumper) in zone_votes, but whose true ray occluder is the hood (bay),
+        # must drop its zone tag rather than being retagged to "bay" and losing UV0.
+        body = [
+            # Hood covers z = -1.8..-0.6 at y = 0.8 (Forza -z is front -> DSF +z = +0.6..+1.8).
+            _quad_section(
+                "hooda", [("body", [(-0.8, 0.8, -1.8), (-0.8, 0.8, -0.6), (0.8, 0.8, -0.6), (0.8, 0.8, -1.8)])]
+            ),
+            # Front bumper spans z = -2.2..-1.9 at y = 0.1..0.78 (front face at z = -2.2, DSF z = +2.2).
+            _quad_section(
+                "bumperFa", [("body", [(-0.8, 0.1, -2.2), (0.8, 0.1, -2.2), (0.8, 0.78, -2.2), (-0.8, 0.78, -2.2)])]
+            ),
+            _quad_section(
+                "body",
+                [
+                    # Side walls, rear wall, front inner wall (z = -2.10), and nose header (z = -2.2..-1.8).
+                    ("body", [(-0.8, 0.1, -2.2), (-0.8, 0.8, -2.2), (-0.8, 0.8, -0.6), (-0.8, 0.1, -0.6)]),
+                    ("body", [(0.8, 0.1, -2.2), (0.8, 0.1, -0.6), (0.8, 0.8, -0.6), (0.8, 0.8, -2.2)]),
+                    ("body", [(-0.8, 0.1, -0.6), (0.8, 0.1, -0.6), (0.8, 0.8, -0.6), (-0.8, 0.8, -0.6)]),
+                    ("body", [(-0.8, 0.1, -2.10), (0.8, 0.1, -2.10), (0.8, 0.8, -2.10), (-0.8, 0.8, -2.10)]),
+                    ("body", [(-0.8, 0.8, -2.2), (-0.8, 0.8, -1.8), (0.8, 0.8, -1.8), (0.8, 0.8, -2.2)]),
+                    # Upward-facing engine-bay frame shelf spanning z = -2.05..-1.65 at y = 0.5:
+                    # - in zone_votes: z in [-2.05, -1.8) is only under front bumper (behind z = -2.2),
+                    #   while z in [-1.8, -1.65] is under BOTH hood (priority 0 -> bay) and front bumper,
+                    #   so "front" gets > 50% of sample votes and wins initial zone_votes;
+                    # - in ray occlusion: facing straight +y, rays hit hooda ("bay"), NOT bumperFa.
+                    ("frame", [(-0.5, 0.5, -2.05), (-0.5, 0.5, -1.65), (0.5, 0.5, -1.65), (0.5, 0.5, -2.05)]),
+                ],
+            ),
+        ]
+        # Without native_bay, the triangle is retagged from "front" to "bay+y" by ray occlusion.
+        no_native, _ = damage.split_exposed(body, self.place, engine="front", native_bay=())
+        self.assertEqual(self.tags(no_native)["frame"], "bay+y")
+        # With native_bay containing "frame" (case-insensitively), it must keep its native UV0.
+        for nb in ({"frame"}, {"Frame"}):
+            with_native, _ = damage.split_exposed(body, self.place, engine="front", native_bay=nb)
+            self.assertIsNone(self.tags(with_native)["frame"])
+
 
 def _record(
     type_: int, role: int, subtree: int, slot: int = -1, model: int = -1, flags: int = 0, hinge: int = -1, pops=(0, 0)
@@ -789,6 +828,76 @@ class MirrorMount(unittest.TestCase):
         fields = damage._tree_fields([r.raw for r in h.records])
         self.assertEqual([damage._read_tree_fields(r.raw) for r in h.records], fields)
 
+    def test_move_subtree_skips_leading_lights_and_gauges(self):
+        # Issue #1059: like Van 02 rec 44 -> rec 40 and Truck 01 rec 45 -> rec 40, moving a
+        # type-1 subtree under a parent with leading type-17 lights (or type-18 gauges)
+        # must insert after them so upvh_writer.Tree.decode stays valid.
+        from dsfforza.formats.upvh_writer import Tree
+
+        root = _w_node(4, 0, collision_tag=100)
+        chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+        hl = _w_node(1, 51, 1, 1, collision_tag=2, bodies=_body_bytes(2))
+        hl.children.append(_w_node(17, 0, lights=struct.pack("<10II5I", *([0] * 16))))
+        mirror = _w_node(1, 40, 2, 2, collision_tag=3, bodies=_body_bytes(3), mirrors=_mirror_bytes(0.8))
+        gauge_cluster = _w_node(1, 185, 3, 3, hinges=_hinge_bytes(1))
+        gauge_cluster.children.append(_w_node(18, 0, seats=bytes(48)))
+        extra = _w_node(1, 0, 4, 4, collision_tag=4, bodies=_body_bytes(4))
+        chassis.children = [hl, mirror, gauge_cluster, extra]
+        root.children = [chassis]
+        data = Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+        h0 = upvh.parse(data)
+        hl_idx = next(r.index for r in h0.records if r.role == 51)
+        light_idx = next(r.index for r in h0.records if r.type == 17)
+        mirror_idx = next(r.index for r in h0.records if r.role == 40)
+        cluster_idx = next(r.index for r in h0.records if r.role == 185)
+        extra_idx = next(r.index for r in h0.records if r.role == 0 and r.type == 1)
+
+        out = damage.move_subtree(data, mirror_idx, hl_idx)
+        self.assertIsNotNone(out)
+        Tree.decode(out)
+        h1 = upvh.parse(out)
+        self.assertEqual([r.type for r in h1.records[hl_idx : hl_idx + 3]], [1, 17, 1])
+
+        out2 = damage.move_subtree(data, extra_idx, cluster_idx)
+        self.assertIsNotNone(out2)
+        Tree.decode(out2)
+        h2 = upvh.parse(out2)
+        self.assertEqual([r.type for r in h2.records[cluster_idx : cluster_idx + 3]], [1, 18, 1])
+
+        # Moving under a type-17 light leaf is invalid.
+        self.assertIsNone(damage.move_subtree(data, mirror_idx, light_idx))
+
+    def test_move_subtree_preserves_pdl_order_across_wheels(self):
+        # Issue #1059: wheel (type 2) records carry PDL collision models. Moving a part
+        # with a collision model must not cross a wheel and invert reverse-record PDL order.
+        from dsfforza.formats.upvh_writer import Tree
+
+        root = _w_node(4, 0, collision_tag=100)
+        chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+        mirror = _w_node(1, 41, 1, 1, collision_tag=2, bodies=_body_bytes(2), mirrors=_mirror_bytes(-0.8))
+        hub = _w_node(1, 155, 2, 2, hinges=_hinge_bytes(1))
+        wheel = _w_node(2, 27, 0, 0, collision_tag=3, bodies=_body_bytes(3), hinges=_hinge_bytes(2), wheels=bytes(32))
+        hub.children = [wheel]
+        door = _w_node(1, 32, 3, 3, collision_tag=4, bodies=_body_bytes(4))
+        chassis.children = [mirror, hub, door]
+        root.children = [chassis]
+        data = Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+        h0 = upvh.parse(data)
+        mirror_idx = next(r.index for r in h0.records if r.role == 41)
+        hub_idx = next(r.index for r in h0.records if r.role == 155)
+        wheel_idx = next(r.index for r in h0.records if r.type == 2)
+        door_idx = next(r.index for r in h0.records if r.role == 32)
+
+        # Moving door (after wheel) under hub inserts it AFTER wheel, keeping PDL order intact.
+        out = damage.move_subtree(data, door_idx, hub_idx)
+        self.assertIsNotNone(out)
+        Tree.decode(out)
+        h1 = upvh.parse(out)
+        self.assertEqual([r.type for r in h1.records[hub_idx : hub_idx + 3]], [1, 2, 1])
+
+        # Moving mirror (before wheel) under wheel would cross the wheel's PDL model -> None.
+        self.assertIsNone(damage.move_subtree(data, mirror_idx, wheel_idx))
+
 
 def _w_node(kind: int, role: int, slot: int = -1, model: int = -1, *, collision_tag: int | None = None, **entries):
     from dsfforza.formats.upvh_writer import Node
@@ -1036,6 +1145,32 @@ class MirrorRenumber(unittest.TestCase):
         h = upvh.parse(out)
         models = [r.model for r in h.records if r.type == 1]
         self.assertEqual(models, [0, 1, 1, 2])
+
+    def test_move_subtrees_renumber_accepts_32_slot_hierarchy(self):
+        # Issue #1060: g_PanelTransforms[32] supports slots 0..31 (32 slots total).
+        from dsfforza.formats.upvh_writer import Tree
+
+        root = _w_node(4, 0, collision_tag=100)
+        chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+        bonnet = _w_node(1, 4, 1, 1, collision_tag=2, bodies=_body_bytes(2), hinges=_hinge_bytes(1))
+        m_neg = _w_node(1, 41, 2, 2, collision_tag=3, bodies=_body_bytes(3), mirrors=_mirror_bytes(-0.8))
+        m_pos = _w_node(1, 40, 3, 3, collision_tag=4, bodies=_body_bytes(4), mirrors=_mirror_bytes(0.8))
+        bonnet.children = [m_neg, m_pos]
+        chassis.children = [bonnet]
+        for s in range(4, 32):
+            chassis.children.append(_w_node(1, 0, s, s, collision_tag=s + 1, bodies=_body_bytes(s + 1)))
+        root.children = [chassis]
+        data = Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+        h0 = upvh.parse(data)
+        self.assertEqual(max(r.slot for r in h0.records if r.type == 1), 31)
+        m_neg_idx = next(r.index for r in h0.records if r.role == 41)
+        chassis_idx = next(r.index for r in h0.records if r.role == 38)
+        res = damage.move_subtrees_renumber(data, [(m_neg_idx, chassis_idx)])
+        self.assertIsNotNone(res)
+        out, _ = res
+        Tree.decode(out)
+        h1 = upvh.parse(out)
+        self.assertEqual([r.slot for r in h1.records if r.type == 1], list(range(32)))
 
     def test_plan_mirrors_remounts_and_renumbers_blocked_mirror(self):
         import io

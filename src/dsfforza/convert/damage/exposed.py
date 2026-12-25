@@ -578,6 +578,7 @@ def split_exposed(
     lod_set = set(active_lods)
     zones = exposed_zones(engine)
     maps = zone_maps(body, place, active_lods, zones)
+    native_bay_set = {m.lower() for m in native_bay}
     zone_packed: dict[int, tuple] = {}
     report = Counter()
     tagged = {}  # (section index, subsection index) -> (triangles, [tag per triangle])
@@ -647,7 +648,7 @@ def split_exposed(
                     v_tris = np.stack((p0[vi], p1[vi], p2[vi]), axis=1)
                     votes = zone_votes(maps, sub.lod, v_tris, zones, _packed=zone_packed)
                     for ti, kind in zip(vi.tolist(), votes, strict=True):
-                        if kind == "bay" and sub.material.lower() in native_bay:
+                        if kind == "bay" and sub.material.lower() in native_bay_set:
                             # The original engine artwork owns UV0, including behind glass.
                             # Damage still writes the host decal UV1 and crush positions.
                             continue
@@ -656,7 +657,7 @@ def split_exposed(
             if any(tags):
                 tagged[(si, ui)] = (tris, tags)
     if visible and tagged:
-        _apply_seen_filter(body, tagged, zones, maps, place, report)
+        _apply_seen_filter(body, tagged, zones, maps, place, report, native_bay=native_bay_set)
     out = []
     for si, section in enumerate(body):
         if not any(key[0] == si and any(tagged[key][1]) for key in tagged):
@@ -885,6 +886,8 @@ def _retag_or_drop_by_rays(
     place,
     out: dict,
     retagged: dict,
+    *,
+    native_bay_keys=(),
 ) -> None:
     """Keep triangles occluded by their voted panel (not more face-on unobstructed intact),
     reassign behind-bumper triangles occluded by another covering zone, and drop the rest."""
@@ -905,6 +908,7 @@ def _retag_or_drop_by_rays(
             and best_z2 != zi
             and best_panel[r_i, best_z2] > 0.0
             and miss_d <= float(best_panel[r_i, best_z2])
+            and not (zones[best_z2][0] == "bay" and key in native_bay_keys)
         ):
             placed = [place.point(p) for p in corners]
             if zone_vote(maps, lod, placed, (zones[best_z2],)) is not None:
@@ -916,9 +920,9 @@ def _retag_or_drop_by_rays(
         out[key].add(k)
 
 
-def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Counter) -> None:
+def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Counter, *, native_bay=()) -> None:
     """Apply _seen_zone_triangles in place on `tagged` and record dropped counts in `report`."""
-    seen_map, retagged = _seen_zone_triangles(body, tagged, zones=zones, maps=maps, place=place)
+    seen_map, retagged = _seen_zone_triangles(body, tagged, zones=zones, maps=maps, place=place, native_bay=native_bay)
     for key, updates in retagged.items():
         tags = tagged[key][1]
         for k, new_tag in updates.items():
@@ -931,7 +935,9 @@ def _apply_seen_filter(body, tagged: dict, zones, maps: dict, place, report: Cou
             tags[k] = None
 
 
-def _seen_zone_triangles(body, tagged: dict, zones=EXPOSED_ZONES, maps=None, place=None) -> tuple[dict, dict]:
+def _seen_zone_triangles(
+    body, tagged: dict, zones=EXPOSED_ZONES, maps=None, place=None, *, native_bay=()
+) -> tuple[dict, dict]:
     """(seen, retagged) for the zone-tagged (not "inner") triangles in `tagged`, LOD by LOD.
     First runs trim_art.seen_from_outside (reusing its cached depth buffers), then exact
     front-facing ray-triangle visibility and panel occlusion on remaining non-downward
@@ -939,6 +945,12 @@ def _seen_zone_triangles(body, tagged: dict, zones=EXPOSED_ZONES, maps=None, pla
     from dsfforza.convert import trim_art
     from dsfforza.formats.carbin import pool_arrays, sub_tri_array
 
+    native_bay_set = {m.lower() for m in native_bay} if native_bay else frozenset()
+    native_bay_keys = (
+        {key for key in tagged if body[key[0]].subsections[key[1]].material.lower() in native_bay_set}
+        if native_bay_set
+        else frozenset()
+    )
     found = defaultdict(list)  # lod -> [(key, triangle index, corners, tag)]
     for key, (_tris, tags) in tagged.items():
         section = body[key[0]]
@@ -967,7 +979,19 @@ def _seen_zone_triangles(body, tagged: dict, zones=EXPOSED_ZONES, maps=None, pla
                 rem_idx.append(idx)
         if rem_idx:
             best_miss, best_panel = _ray_panel_visibility(body, lod, candidates[rem_idx], zones)
-            _retag_or_drop_by_rays(items, rem_idx, best_miss, best_panel, lod, zones, maps, place, out, retagged)
+            _retag_or_drop_by_rays(
+                items,
+                rem_idx,
+                best_miss,
+                best_panel,
+                lod,
+                zones,
+                maps,
+                place,
+                out,
+                retagged,
+                native_bay_keys=native_bay_keys,
+            )
     return dict(out), {k: v for k, v in retagged.items() if v}
 
 
