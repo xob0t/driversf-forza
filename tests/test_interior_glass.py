@@ -508,19 +508,20 @@ def test_wraparound_aeroscreen_uses_windscreen_slot_before_sideways():
     """A wraparound glassF/lexanF aeroscreen (like JAG_DType_56) whose projected area is
     larger along x than z still classifies as ("front", 0) and picks a windscreen donor
     instead of a side-window donor (#614)."""
-    # Front strip facing +z (0.4 x 0.3 = 0.12 m2) plus a deeper side wrap facing -x
-    # (0.7 x 0.3 = 0.21 m2): _sideways is True, yet SlotMapper knows glassF is windscreen.
-    front_tris = _quad(-0.4, 0.0, 0.5, 0.8, 0.4)
+    # Front strip facing +z (0.4 x 0.4 = 0.16 m2) plus a deeper side wrap facing -x
+    # (0.7 x 0.4 = 0.28 m2, projected pane >= MIN_WINDSCREEN_AREA): _sideways is True,
+    # yet SlotMapper knows glassF is windscreen.
+    front_tris = _quad(-0.4, 0.0, 0.5, 0.9, 0.4)
     side_wrap = [
-        ((-0.4, 0.5, -0.3), (-0.4, 0.5, 0.4), (-0.4, 0.8, 0.4)),
-        ((-0.4, 0.5, -0.3), (-0.4, 0.8, 0.4), (-0.4, 0.8, -0.3)),
+        ((-0.4, 0.5, -0.3), (-0.4, 0.5, 0.4), (-0.4, 0.9, 0.4)),
+        ((-0.4, 0.5, -0.3), (-0.4, 0.9, 0.4), (-0.4, 0.9, -0.3)),
     ]
     aeroscreen = front_tris + side_wrap
     assert glass._sideways(aeroscreen)
 
-    front_shard = (((0.18, 0.28, 1.0), (0.16, 0.28, 1.0), (0.18, 0.26, 1.0)), SHARD_UV, (0.5,) * 3)
+    front_shard = (((0.18, 0.38, 1.0), (0.16, 0.38, 1.0), (0.18, 0.36, 1.0)), SHARD_UV, (0.5,) * 3)
     side_crack = (((-0.8, 0.5, 0.0), (-0.8, 0.5, 0.05), (-0.8, 0.505, 0.05)), CRACK_UV, (0.5,) * 3)
-    front_donor = _host_window((0, 5), 0.6, 0.3, 1.0, [front_shard])
+    front_donor = _host_window((0, 5), 0.6, 0.4, 1.0, [front_shard])
     front_donor.car = 205
     side_donor = _side_window((15, 19), -0.8, -0.3, 0.4, [side_crack], car=186)
 
@@ -995,3 +996,63 @@ def test_build_host_window_filters_overlay_only_and_preserves_multi_window_recor
     # 4. Overlay-only window with NO exterior glass (like 231 (0, 0) and 278 (7, 9))
     w_no_ext = glass._build_host_window((0, 0), [fin_z], [], car=231)
     assert not w_no_ext.sideways and w_no_ext.side == 0 and w_no_ext.exterior == []
+
+
+def test_small_windscreen_omits_oversized_donor_and_keeps_surface():
+    """A front windscreen smaller than MIN_WINDSCREEN_AREA (0.2774 m2, vanilla car=161)
+    such as NAP_Railton_33's 0.043 m2 Brooklands aeroscreen keeps its intact surface
+    without grafting a full-size vanilla windscreen crack/shard donor (#937)."""
+    z = 1.0
+    # Vanilla smallest overlay-bearing front donor: car=183 (0.97 x 0.39 m, 0.3587 m2)
+    shard = (((0.46, 0.37, z), (0.44, 0.37, z), (0.46, 0.35, z)), SHARD_UV, (0.5,) * 3)
+    crack = (((0.46, 0.20, z), (0.42, 0.20, z), (0.42, 0.21, z)), CRACK_UV, (0.5,) * 3)
+    donor_183 = _host_window((0, 5), 0.97, 0.39, z, [shard, crack])
+    donor_183.car = 183
+
+    # NAP_Railton_33 Brooklands aeroscreen: 0.305 x 0.139 m (~0.042 m2)
+    donors = glass.Donors(windows=[donor_183])
+    g = _windscreen(0.305, 0.139, 1.1, donors)
+    tris = g.triangles()
+    assert [r for _, r in tris] == ["surface", "surface"]
+    assert not donors.taken
+    info = g.report["glassf/windscreen"]
+    assert info["area"] < glass.MIN_WINDSCREEN_AREA
+    assert "host_window" not in info
+    assert g._kind("glassf/windscreen") == ("front", 0)
+    assert not g._behind_eye("glassf/windscreen")
+    from dsfforza.build import port_batch
+
+    assert port_batch.plain_glass({"cockpit": {"interior": {"glass_windows": g.report}}})
+
+
+def test_normal_windscreen_and_small_side_rear_keep_donors():
+    """Windscreens at or above MIN_WINDSCREEN_AREA (e.g. 0.90 x 0.32 m = 0.288 m2 and
+    0.97 x 0.39 m = 0.378 m2) still take front donors, while small side (>= 0.02 m2)
+    and rear (>= 0.02 m2) windows below MIN_WINDSCREEN_AREA keep their own donors (#937)."""
+    z = 1.0
+    f_shard = (((0.46, 0.37, z), (0.44, 0.37, z), (0.46, 0.35, z)), SHARD_UV, (0.5,) * 3)
+    r_shard = (((0.25, 0.18, -z), (0.23, 0.18, -z), (0.25, 0.16, -z)), SHARD_UV, (0.5,) * 3)
+    s_crack = (((0.8, 0.45, 0.10), (0.8, 0.45, 0.15), (0.8, 0.455, 0.15)), CRACK_UV, (0.5,) * 3)
+    front_donor = _host_window((0, 5), 0.97, 0.39, z, [f_shard])
+    front_donor.car = 183
+    rear_front_dummy = _host_window((0, 5), 1.4, 0.7, z, [])
+    rear_front_dummy.car = 210
+    rear_donor = _host_window((0, 23), 0.64, 0.20, -z, [r_shard])
+    rear_donor.car = 210
+    side_donor = _side_window((10, 13), 0.8, 0.0, 0.25, [s_crack], car=129)
+
+    for w, h in ((0.90, 0.32), (0.97, 0.39)):
+        g = _windscreen(w, h, 1.1, [front_donor])
+        layers = [r for _, r in g.triangles() if r != "surface"]
+        assert layers == ["shard_bright"]
+        assert g.report["glassf/windscreen"]["donor_car"] == 183
+
+    # Small rear (0.60 x 0.18 = 0.108 m2) and small side (0.25 x 0.40 = 0.10 m2) < MIN_WINDSCREEN_AREA
+    donors = glass.Donors(windows=[front_donor, rear_front_dummy, rear_donor, side_donor], eye_z=-0.2)
+    g2 = glass.InteriorGlass(host=donors)
+    for pts in _quad(-0.30, 0.30, 0.0, 0.18, -1.1):
+        g2.add("glassR", pts, [(0.0, 0.0, -1.0)] * 3, [0.5] * 3, b"\x00\x17\x00\x01")
+    _add_side(g2, "glassLF", 0.8, 0.0, 0.25)
+    g2.triangles()
+    assert g2.report["glassr/rear"]["donor_car"] == 210
+    assert g2.report["glasslf/side_front"]["donor_car"] == 129

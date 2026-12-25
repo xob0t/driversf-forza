@@ -1143,3 +1143,121 @@ Those 24,916 triangles were already drawn. Only the attribution changed.
 The original edge study's 27 ambiguous matches remain excluded. Source
 identity alone cannot resolve a contact with multiple opposing faces or
 establish a safe reassignment.
+
+## Offline glass texkill and small-windscreen donors (#937, confirmed static)
+
+### `GLOBAL_Glass*` state-0 `texkill` in `car_render.py`
+
+Disassembling the `GPUS` pixel shaders in `out/vanilla/Install/dngvehicles.sp`
+confirms that `GLOBAL_Glass` (GPCH 47), `GLOBAL_Glass_LOD1` (GPCH 55) and
+`GLOBAL_Glass_LOD5` (GPCH 60/61/62/63) execute the same blue-channel discard
+(`R:\Resources\Shaders\Uber2_0\Vehicles\Vehicles_Functions.hlsl:93`):
+
+```text
+texld_pp r0, v0, s0            // 00122b77dffa1227, DDS dwCaps 0x409008 (sRGB bit 0x8000)
+add_pp   r1, r0.z, -0.01       // def -0.00999999978
+texkill  r1
+```
+
+Because `g_texDiffuseMap` (`00122b77dffa1227`) carries DDS `dwCaps 0x409008`
+(hardware sRGB decode on `s0`), DSF discards every fragment where
+`srgb_to_linear(tex.b) < 0.01`. Sampling all 150 vanilla interiors in
+`dngvehicles.sp` at triangle centroids confirms `0 / 216,181` (`0.000%`) of
+`crack`, `shard_dull` and `shard_bright` overlay triangles survive `texkill`
+in intact state 0, whereas `surface` (`SMEAR_RECT`, median B = 90, linear
+`0.102`) and all four exterior slots (B = 189–193, linear `>= 0.508`) survive.
+
+Previously `car_render.rasterize` passed all `GLOBAL_Glass_LOD5` fragments
+into `_peel_transparent` without `texkill`, causing intact state-0 offline
+cockpit renders (such as `NAP_Railton_33`) to display dark overlapping crack
+and shard patches and exhaust the two-layer transparent peel budget.
+`car_render._glass_texkill` now discards `GLOBAL_Glass*` fragments with
+`srgb_to_linear(tex.b) < 0.01` before depth biasing and transparent peeling,
+and `INTERIOR_GLASS_UIDS` loads `00122b77dffa1227` in both `physical=True`
+and `physical=False` interior loads.
+
+### Vanilla-derived small-windscreen donor floor (`glass.MIN_WINDSCREEN_AREA`)
+
+Surveying all 150 vanilla hosts in `out/vanilla/Install/dngvehicles.sp`
+(`527` `DonorSet`s: `143` front, `112` rear, `272` side; plus `1` overlay-free
+front windscreen and `6` interiors without glass) gives these exact lower
+bounds for `HostWindow.glass.area`:
+
+| Vanilla kind | Count (with overlay) | Smallest with overlay | Smallest overall |
+| --- | ---: | --- | --- |
+| Front (`windscreen`) | 143 | `car=183` Mini Car 04 (`0.3587 m²`, `0.970 × 0.390 m`, 685 ov tris) | `car=161` Classic 10 (`0.2774 m²`, `0.910 × 0.320 m`, **0 ov tris**) |
+| Rear (`rear`) | 112 | `car=210` (`0.0752 m²`, `0.640 × 0.120 m`, 479 ov tris) | — |
+| Side (`side`) | 272 | `car=278` (`0.0024 m²`, 11 ov tris); next `car=129` (`0.0250 m²`, 64 ov tris) | — |
+
+`InteriorGlass.triangles()` previously gated every window on `MIN_WINDOW_AREA = 0.02 m²`,
+so tiny frameless Brooklands/GP aeroscreens such as `NAP_Railton_33`
+(`0.0427 m²`, `0.310 × 0.140 m` — 6.5× smaller than `car=161` and 8.4× smaller
+than `car=183`) still received `604 / 685` full-windscreen overlay triangles
+from `car=183` (`rms = 276.0 mm`, protruding up to `15.6 mm` past the frameless
+top edge).
+
+Gating front-windscreen donor matching on `MIN_WINDSCREEN_AREA = 0.2774`
+(the exact area of `dngvehicles.sp` `car=161`, Classic 10, the smallest
+vanilla front windscreen, which itself carries `0` overlay triangles) keeps
+the intact `surface` smear while omitting oversized crack/shard overlays.
+Side and rear windows continue to use `MIN_WINDOW_AREA = 0.02 m²`.
+
+Surveying all `783` FH4 player car archives (`768` interior windscreen groups)
+at `829a11b9` shows a clean gap around `0.2774 m²`:
+
+* **Unaffected (`>= 0.2774 m²`, 715 windscreens):** starts at `PEE_P50_62`
+  (`0.2833 m²`), `DON_D8GTO_13` (`0.2836 m²`), `pol_rzr1000_15` (`0.2838 m²`),
+  `CIT_2CV6Bond_81` (`0.2856 m²`), `AUS_Seven_24` (`0.2871 m²`),
+  `bmw_isetta_62` (`0.2894 m²`), `BEN_8Litre_31` (`0.2988 m²`),
+  `VW_Beetle_66` (`0.3323 m²`), `FIA_595SS_68` (`0.3459 m²`, `rms = 9.0 mm`
+  on `car=183`), and all `694` windscreens `>= 0.3587 m²`. All remain
+  byte-identical.
+* **Affected (`0.02 <= area < 0.2774 m²`, 47 panes across 45 cars):**
+  * **29 `glassf/windscreen` aeroscreens, barchettas, GP screens and microcar
+    domes (`0.0253`–`0.2482 m²`):** `ARI_Atom_13` (`0.0253`), `BUG_Type35_24`
+    (`0.0327`), `AUD_TypeD_39` (`0.0341`), `MAS_8CTF_39` (`0.0345`),
+    `ALF_P3_34` (`0.0361`), `NAP_Railton_33` (`0.0427`), `LOT_3Eleven_16`
+    (`0.0561`), `MER_W154_47` (`0.0632`), `MOR_3Wheeler_14` (`0.0724`),
+    `FER_166MMB_49` (`0.0905`), `KTM_Xbow_13` (`0.0948`),
+    `FOR_DoubleDownBJ_32` (`0.1033`), `LOT_2Eleven_09` (`0.1143`),
+    `FER_500TR_54` (`0.1286`), `JAG_CType_53` (`0.1331`), `LOT_Eleven_56`
+    (`0.1531`), `por_550aspyder_56` (`0.1584`), `VUH_05_17` (`0.1699`),
+    `JAG_DType_56` (`0.1861`), `MER_300slr_55` (`0.1901`), `MG_TA_38`
+    (`0.1931`), `MER_SSK_29` (`0.1964`), `HOT_RipRod_17` (`0.2059`),
+    `FOR_RoadsterBJ_32` (`0.2109`), `HOT_2JetZ_18` (`0.2258`),
+    `SHE_95_MonacoKingCobra_63` (`0.2417`), `AST_DBR1_58` (`0.2440`),
+    `PEE_Trident_65` (`0.2465`), `BEN_Blower_31` (`0.2482`).
+  * **18 non-`glassf` cabin partitions, hood glass and rear corner panes
+    slotted as `windscreen` (`0.0208`–`0.2156 m²`):** `LAM_Huracan_15`
+    (`window_glasshood`, `0.0208`), `VW_Type2_63` & `VW_Type2_HE_63`
+    (`window_glassrintcustom` `0.0628`, `window_glasslintcustom` `0.0638`),
+    `LAM_Bellissima_17` (`window_glassm`, `0.0672`), `LAM_Reventon_08` &
+    `LAM_Reventon_HE_08` (`window_glassm`, `0.0680`), `REN_AlpineA110_17`
+    (`window_glassm`, `0.0951`), `LOT_EvoraS_11` (`window_glassc`, `0.0985`),
+    `ACU_NSX_16` (`window_glassc`, `0.1062`), `BMW_i8_15` (`window_glassc`,
+    `0.1127`), `FOR_HooniganRS200_86` (`window_glassm`, `0.1199`),
+    `FOR_2_GT40_66` (`window_glassm`, `0.1245`), `MCL_720Spider_19`
+    (`window_glassc`, `0.1281`), `FOR_GT40_64` (`window_glassc`, `0.1706`),
+    `LAM_GallardoLP570_11` (`window_glassm`, `0.1816`), `LOT_Esprit_02`
+    (`window_glassm`, `0.2156`).
+
+### Paired 5-car FH4 verification (`out/rc-937`)
+
+Paired `--jobs 1` builds at `829a11b9` (`out/rc-937/before` vs
+`out/rc-937/after`) over three aeroscreens (`NAP_Railton_33`,
+`BUG_Type35_24`, `MOR_3Wheeler_14`) and two normal-windscreen controls
+(`JAG_IPACE_18`, `MAZ_MX5_16`):
+
+| Car | Area | `car.sp` delta | Changed kinds | Removed overlay tris | `run_lint` | DriverEye `day` diff (`old→new` / `mesh`) |
+| --- | ---: | ---: | --- | ---: | --- | --- |
+| `NAP_Railton_33` | 0.043 m² | −28,672 B | kind 1 only | 604 (13 crack, 591 shard) | `0 problem(s)` | 15,169 px / 0 px |
+| `BUG_Type35_24` | 0.033 m² | −28,672 B | kind 1 only | 594 (13 crack, 581 shard) | `0 problem(s)` | 16,425 px / 0 px |
+| `MOR_3Wheeler_14` | 0.072 m² | −20,480 B | kind 1 only | 422 (23 crack, 399 shard) | `0 problem(s)` | 10,326 px / 0 px |
+| `JAG_IPACE_18` | normal | 0 B | none | 0 | `0 problem(s)` | 1,610 px / 0 px |
+| `MAZ_MX5_16` | normal | 0 B | none | 0 | `0 problem(s)` | 3,338 px / 0 px |
+
+All five garage `picture.dds` files are byte-identical before and after. Under
+the new `car_render.py` `texkill`, the `before` and `after` meshes render with
+`0 px` difference in state 0 (`day` and `day_lit`), confirming surface glass is
+preserved while eliminating protruding oversized `car=183` overlays in damaged
+states.

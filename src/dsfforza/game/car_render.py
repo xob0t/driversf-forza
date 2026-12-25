@@ -172,6 +172,7 @@ class Material:
     trim: object | None = None  # trims.Surface, from the MACO or source settings
     weave: np.ndarray | None = None
     cull_backfaces: bool = False  # verified opaque DSF colour passes in physical renders
+    glass_texkill: bool = False  # GLOBAL_Glass* pixel shader texkill (linear tex.b < 0.01)
 
 
 @dataclass(frozen=True)
@@ -1412,7 +1413,7 @@ def _build_scene(
         kind, opt = _classify_material(uid, info, name, inside=inside, wheel=wheel)
         key = (uid, kind)
         if key not in mat_index:
-            if kind == "glass" and not physical:
+            if kind == "glass" and not physical and uid not in INTERIOR_GLASS_UIDS:
                 tex, packed = None, False
             else:
                 tex, packed = texture_of(uid)
@@ -1440,6 +1441,7 @@ def _build_scene(
                 car_paint if kind in PAINT_KINDS else None,
                 optics=opt,
                 emit_texture=emit_tex,
+                glass_texkill=uid in GLASS_UIDS or uid in INTERIOR_GLASS_UIDS,
             )
             _configure_vehicle_material(m, uid, info, name, texture_of, car_paint, physical=physical)
             if m.trim and m.trim.mode[3]:
@@ -2285,6 +2287,39 @@ def _alpha_cut(scene: Scene, view: _View, sx, sy, sw, k, w, t):
     return k[keep], w[keep], t[keep]
 
 
+# DSF GLOBAL_Glass / _LOD1 / _LOD5 pixel shader (GPCH 47/55/60/61/62/63,
+# Vehicles_Functions.hlsl:93): add_pp r1, r0.z, -0.01; texkill r1 on sRGB-decoded
+# g_texDiffuseMap (00122b77dffa1227, DDS dwCaps 0x409008 & 0x8000). Discards intact
+# state-0 interior crack/shard overlay fragments (blue == 0) and shattered holes.
+GLASS_TEXKILL_THRESHOLD = 0.01
+
+
+def _glass_texkill(scene: Scene, view: _View, sx, sy, sw, k, w, t):
+    """Drop GLOBAL_Glass* fragments whose linearised blue texel fails DSF's texkill."""
+    if not len(k):
+        return k, w, t
+    tested = np.array([m.glass_texkill and m.texture is not None for m in scene.materials])
+    if not tested.any():
+        return k, w, t
+    sel = np.flatnonzero(tested[scene.mat[t]])
+    if not len(sel):
+        return k, w, t
+    lam = _barycentrics(view, sx, sy, sw, k[sel], t[sel])
+    uv = np.einsum("nc,nci->ni", lam, scene.uv[t[sel]])
+    drop = np.zeros(len(sel), bool)
+    mats = scene.mat[t[sel]]
+    for m in np.unique(mats):
+        on = mats == m
+        raw = _sample_raw(scene.materials[m].texture, uv[on])[:, 2]
+        blue = _U8_SRGB_LIN[raw] if raw.dtype == np.uint8 else _srgb_to_linear(raw)
+        drop[on] = blue < GLASS_TEXKILL_THRESHOLD
+    if not drop.any():
+        return k, w, t
+    keep = np.ones(len(k), bool)
+    keep[sel[drop]] = False
+    return k[keep], w[keep], t[keep]
+
+
 def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     """The frame's ID buffer: nearest opaque triangle per pixel and the see-through
     layers in front of it."""
@@ -2333,7 +2368,7 @@ def rasterize(scene: Scene, view: _View, layers: int = 2) -> Frame:
     gk, gw, gt = _fragments(
         sx[glass_t], sy[glass_t], sw[glass_t], width, height, top_left=has_optics or has_forza_trans
     )
-    gt = glass_t[gt]
+    gk, gw, gt = _glass_texkill(scene, view, sx, sy, sw, gk, gw, glass_t[gt])
     has_alpha_test = any(m.alpha_test and m.texture is not None for m in scene.materials)
     depth = np.full(size, -np.inf, np.float32)
     tri = np.full(size, _MAX_TRI, np.int64)
