@@ -1771,6 +1771,7 @@ def pack(
     compression: str = car_compression.DEFAULT,
     image_cache: dict[str, object] | None = None,
     jobs: int | None = None,
+    allow_gui_sp: bool = True,
 ) -> list[Path]:
     """One package per car of a port_batch build (its manifest dngvehicles.json, work/<media>.chnk,
     pack/pictures or gui/gui.sp, and pack/images): car.sp with the build's model ID, the garage
@@ -1805,11 +1806,15 @@ def pack(
     fallback_builder = None if resolved_builder is not None else _clean_builder(builder_version.current())
 
     img_index = {} if image_cache is not None else _build_images_index(build)
-    missing_pictures = [
-        car["media"]
-        for car in chosen
-        if not (build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds").is_file()
-    ]
+    missing_pictures = (
+        [
+            car["media"]
+            for car in chosen
+            if not (build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds").is_file()
+        ]
+        if allow_gui_sp
+        else []
+    )
     gui_pictures = _gui_sp_pictures(build / "gui" / "gui.sp", missing_pictures) if missing_pictures else {}
     out_dir.mkdir(parents=True, exist_ok=True)
     reuse_candidates = _load_package_reuse_candidates(reuse_dirs) if reuse_dirs else {}

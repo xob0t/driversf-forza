@@ -67,6 +67,7 @@ import contextlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -74,7 +75,8 @@ POOL_ENV = "DSFFORZA_POOL"  # the pool folder; "off" turns the pool off (each bu
 LOCK_AT = 1 << 30  # the byte each slot file is locked at: past the end, so its text can be read
 POLL = 0.5  # seconds between tries while waiting for a slot
 READY_TEXT = "story world ready"  # run-test.ps1 Note "story world ready after N presses" (events.json)
-_HELD: list = []  # this process's slots (Slot)
+_STATE_LOCK = threading.Lock()
+_HELD: list = []  # this process's slots (Slot); guarded by _STATE_LOCK
 RAM_ENV = "DSFFORZA_POOL_RAM"  # "off": no RAM check (the tests' own pools, for their few small jobs)
 SPARE_ENV = "DSFFORZA_POOL_SPARE"  # GB of RAM left to the owner's programs (default SPARE)
 GB = 1 << 30
@@ -567,15 +569,17 @@ class Slot:
         return False
 
     def release(self) -> None:
-        if self.fd is not None:
-            with contextlib.suppress(OSError):
-                os.ftruncate(self.fd, 0)
-            _unlock(self.fd)
-            with contextlib.suppress(OSError):
-                os.close(self.fd)
+        with _STATE_LOCK:
+            fd = self.fd
             self.fd = None
-        if self in _HELD:
-            _HELD.remove(self)
+            if self in _HELD:
+                _HELD.remove(self)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, 0)
+            _unlock(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def __enter__(self) -> Slot:
         return self
@@ -586,32 +590,59 @@ class Slot:
 
 def held() -> int:
     """Slots this process holds."""
-    return len(_HELD)
+    with _STATE_LOCK:
+        return len(_HELD)
 
 
-# The queue: a process that found no free slot waits in line (queue/<pid>.lock, locked while it
-# waits, its text the time it joined). A free slot goes to the earliest waiter, so a build
-# that just freed a slot doesn't take it again before a build that has been waiting.
-_TICKET: list = []  # [fd, path, since, ram] while this process waits
+# The queue: a thread that found no free slot waits in line (queue/<pid>.lock for the main
+# thread, queue/<pid>-<tid>.lock for secondary threads, locked while it waits, its text the
+# time it joined). A free slot goes to the earliest waiter, so a build that just freed a slot
+# doesn't take it again before a build that has been waiting. Per-thread state is guarded by
+# _STATE_LOCK so overlapping threads in one process (e.g. port_batch._run_lint_gui_packages,
+# #1073) never corrupt or unlink each other's queue tickets.
+_TICKETS: dict[int, tuple[int, Path, float, int]] = {}  # tid -> (fd, path, since, ram)
 
 
 def _ticket_text(since: float, ram: int) -> bytes:
     return json.dumps({"pid": os.getpid(), "since": since, "ram": ram}).encode()
 
 
+def _ticket_name(tid: int) -> str:
+    if threading.current_thread() is threading.main_thread():
+        return f"{os.getpid()}.lock"
+    return f"{os.getpid()}-{tid}.lock"
+
+
+def _close_ticket(fd: int, path: Path) -> None:
+    _unlock(fd)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
 def _join_queue(folder: Path, ram: int = 0) -> None:
-    if _TICKET:
-        if _TICKET[3] != ram:  # this process waits for a job of another kind now
-            fd, _, since, _ = _TICKET
-            with contextlib.suppress(OSError):
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.ftruncate(fd, 0)
-                os.write(fd, _ticket_text(since, ram))
-            _TICKET[3] = ram
-        return
+    tid = threading.get_ident()
     queue = folder / "queue"
+    old: tuple[int, Path] | None = None
+    with _STATE_LOCK:
+        entry = _TICKETS.get(tid)
+        if entry is not None:
+            fd, path, since, cur_ram = entry
+            if path.parent == queue:
+                if cur_ram != ram:  # this thread waits for a job of another kind now
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        os.ftruncate(fd, 0)
+                        os.write(fd, _ticket_text(since, ram))
+                    _TICKETS[tid] = (fd, path, since, ram)
+                return
+            _TICKETS.pop(tid, None)
+            old = (fd, path)
+    if old is not None:
+        _close_ticket(*old)
     queue.mkdir(exist_ok=True)
-    path = queue / f"{os.getpid()}.lock"
+    path = queue / _ticket_name(tid)
     fd = _open(path)
     if not _try_lock(fd):
         os.close(fd)
@@ -621,28 +652,30 @@ def _join_queue(folder: Path, ram: int = 0) -> None:
         os.lseek(fd, 0, os.SEEK_SET)
         os.ftruncate(fd, 0)
         os.write(fd, _ticket_text(since, ram))
-    _TICKET.extend((fd, path, since, ram))
+    with _STATE_LOCK:
+        _TICKETS[tid] = (fd, path, since, ram)
 
 
 def leave_queue() -> None:
     """Stop waiting in line (try_acquire does when it gets a slot)."""
-    if not _TICKET:
+    tid = threading.get_ident()
+    with _STATE_LOCK:
+        entry = _TICKETS.pop(tid, None)
+    if entry is None:
         return
-    fd, path, _, _ = _TICKET
-    _TICKET.clear()
-    _unlock(fd)
-    with contextlib.suppress(OSError):
-        os.close(fd)
-    with contextlib.suppress(OSError):
-        path.unlink()
+    fd, path, _, _ = entry
+    _close_ticket(fd, path)
 
 
 def _ahead(folder: Path) -> tuple[int, int]:
-    """Waiters of other processes that joined the queue before this one (before now, when
-    this one doesn't wait), and the RAM their jobs want: a later, smaller job doesn't take
-    the RAM an earlier, larger one waits for."""
-    mine = _TICKET[2] if _TICKET else time.time()
-    own = _TICKET[1] if _TICKET else None
+    """Waiters of other processes (or other threads) that joined the queue before this one
+    (before now, when this one doesn't wait), and the RAM their jobs want: a later, smaller
+    job doesn't take the RAM an earlier, larger one waits for."""
+    tid = threading.get_ident()
+    with _STATE_LOCK:
+        entry = _TICKETS.get(tid)
+    mine = entry[2] if entry is not None else time.time()
+    own = entry[1] if entry is not None else None
     n = ram = 0
     try:
         tickets = list((folder / "queue").glob("*.lock"))
@@ -802,7 +835,8 @@ def try_acquire(
                     os.ftruncate(fd, 0)
                     os.write(fd, json.dumps(info).encode())
                 slot = Slot(path, fd, label)
-                _HELD.append(slot)
+                with _STATE_LOCK:
+                    _HELD.append(slot)
                 leave_queue()
                 return slot
     except OSError as error:  # an unusable pool folder: run as before rather than not at all
@@ -863,11 +897,15 @@ def _has_hold_files(folder: Path) -> bool:
 
 
 def _has_queue_waiters(folder: Path) -> bool:
-    """Fast check (< 0.1 ms, no lock): whether another process is waiting in queue/."""
-    own = f"{os.getpid()}.json"
+    """Fast check (< 0.1 ms, no lock): whether another process is waiting in queue/ (#1071)."""
+    pid = os.getpid()
+    own = f"{pid}.lock"
+    own_prefix = f"{pid}-"
     try:
         with os.scandir(folder / "queue") as entries:
-            return any(e.name.endswith(".json") and e.name != own for e in entries)
+            return any(
+                e.name.endswith(".lock") and e.name != own and not e.name.startswith(own_prefix) for e in entries
+            )
     except OSError:
         return False
 

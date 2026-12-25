@@ -2234,11 +2234,20 @@ def main(argv: list[str] | None = None) -> None:
     Path(temp).replace(args.out)
     log(f"wrote {args.out} ({args.out.stat().st_size:#x} bytes), {len(manifest['cars'])} cars")
 
+    from dsfforza.build import port_batch
+
     failed = 0
     for c in manifest["cars"]:
         if args.no_lint:
             break
-        ok, text = run_lint(args.out, c["spool_id"], args.dsf, c["host"], args.share_host_uids)
+        ok, text = run_lint(
+            args.out,
+            c["spool_id"],
+            args.dsf,
+            c["host"],
+            args.share_host_uids,
+            plain_glass=port_batch.plain_glass(c),
+        )
         c["lint"] = "ok" if ok else text
         failed += not ok
         log(f"lint {c['spool_id']} {c['media']}: {'ok' if ok else 'FAILED'}")

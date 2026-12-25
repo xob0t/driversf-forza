@@ -213,6 +213,66 @@ def test_an_interrupted_build_becomes_partial_and_a_finished_one_replaces_the_la
         assert not dirs.out.with_name("build.old").exists()
 
 
+def test_promote_rewrites_merge_plan_and_read_plan_prefers_build_work():
+    """#939: promoting build.new -> build rewrites dngvehicles.plan.json away from build.new,
+    and port_batch.read_plan always resolves a build's own work/ chunks even if a subsequent
+    build later populates build.new/work/."""
+    from dsfforza.build import port_batch
+
+    with _tmp() as tmp:
+        root = Path(tmp)
+        dirs = install.BuildDirs.of(root / "build")
+        (dirs.staging / "work").mkdir(parents=True)
+        (dirs.staging / "work" / "CAR_A.chnk").write_bytes(b"promoted-a")
+        (dirs.staging / "work" / "CAR_B.chnk").write_bytes(b"promoted-b")
+        vanilla = root / "vanilla.sp"
+        port_batch.write_plan(
+            dirs.staging / port_batch.MERGE_PLAN,
+            vanilla,
+            [
+                {
+                    "chunk": str((dirs.staging / "work" / "CAR_A.chnk").resolve()),
+                    "chunk_id": 1,
+                    "spool_id": 1,
+                    "host": 205,
+                },
+                {"chunk": str(dirs.staging / "work" / "CAR_B.chnk"), "chunk_id": 2, "spool_id": 2, "host": 205},
+            ],
+        )
+
+        assert install.promote(dirs) == dirs.out
+        raw_plan = json.loads((dirs.out / port_batch.MERGE_PLAN).read_text(encoding="utf-8"))
+        assert all("build.new" not in c["chunk"] for c in raw_plan["cars"]), raw_plan
+        assert Path(raw_plan["cars"][0]["chunk"]).read_bytes() == b"promoted-a"
+        assert Path(raw_plan["cars"][1]["chunk"]).read_bytes() == b"promoted-b"
+
+        # Even if an older/unrewritten plan points at build.new and a later build creates
+        # unrelated chunks in build.new/work/, port_batch.read_plan reads build/work/.
+        stale_chunk = dirs.staging / "work" / "CAR_A.chnk"
+        stale_chunk.parent.mkdir(parents=True)
+        stale_chunk.write_bytes(b"unrelated-next-build")
+        port_batch.write_plan(
+            dirs.out / port_batch.MERGE_PLAN,
+            vanilla,
+            [{"chunk": str(stale_chunk.resolve()), "chunk_id": 1, "spool_id": 1, "host": 205}],
+        )
+        dsf, cars = port_batch.read_plan(dirs.out / port_batch.MERGE_PLAN)
+        assert dsf == vanilla
+        assert Path(cars[0]["chunk"]) == dirs.out / "work" / "CAR_A.chnk"
+        assert Path(cars[0]["chunk"]).read_bytes() == b"promoted-a"
+
+        # A remerge build has no work/ directory and keeps its recorded source path.
+        remerge = root / "remerged"
+        remerge.mkdir()
+        port_batch.write_plan(
+            remerge / port_batch.MERGE_PLAN,
+            vanilla,
+            [{"chunk": str(dirs.out / "work" / "CAR_A.chnk"), "chunk_id": 1, "spool_id": 10, "host": 205}],
+        )
+        _, rc = port_batch.read_plan(remerge / port_batch.MERGE_PLAN)
+        assert Path(rc[0]["chunk"]) == dirs.out / "work" / "CAR_A.chnk"
+
+
 def test_space_needed_counts_converted_cars_more():
     build_reuse, game = install.space_needed(573, reusing=True)
     build_new, game2 = install.space_needed(573, reusing=False)

@@ -388,6 +388,48 @@ def start_staging(dirs: BuildDirs) -> str | None:
     return f"continuing an interrupted build ({built_cars(dirs.partial)} cars kept in {dirs.partial.name})"
 
 
+def _rebase_path(path: Path, old_root: Path, new_root: Path) -> Path | None:
+    """If `path` lies under `old_root`, return its counterpart under `new_root`."""
+    try:
+        rel = path.relative_to(old_root)
+    except ValueError:
+        real_path = Path(os.path.realpath(path))
+        real_old = Path(os.path.realpath(old_root))
+        try:
+            Path(os.path.normcase(str(real_path))).relative_to(os.path.normcase(str(real_old)))
+        except ValueError:
+            return None
+        rel = Path(*real_path.parts[len(real_old.parts) :])
+    base = Path(os.path.realpath(new_root)) if path.is_absolute() else new_root
+    return base / rel
+
+
+def _rewrite_promoted_plan(dirs: BuildDirs) -> None:
+    """Rewrite chunk paths in `dngvehicles.plan.json` from `dirs.staging` to `dirs.out` (#939)."""
+    from dsfforza.build import _fs, port_batch
+
+    plan_path = dirs.out / port_batch.MERGE_PLAN
+    if not plan_path.is_file():
+        return
+    try:
+        data = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    cars = data.get("cars")
+    if not isinstance(cars, list):
+        return
+    changed = False
+    for car in cars:
+        if not isinstance(car, dict) or not isinstance(car.get("chunk"), str):
+            continue
+        rebased = _rebase_path(Path(car["chunk"]), dirs.staging, dirs.out)
+        if rebased is not None:
+            car["chunk"] = str(rebased)
+            changed = True
+    if changed:
+        _fs.write_atomic(plan_path, json.dumps(data, indent=1) + "\n")
+
+
 def promote(dirs: BuildDirs) -> Path:
     """After a finished build: out/build.new becomes out/build (the old one and an
     interrupted one are deleted; their reused files are hard links in the new one).
@@ -403,6 +445,7 @@ def promote(dirs: BuildDirs) -> Path:
         if old.exists() and not dirs.out.exists():
             old.rename(dirs.out)
         return dirs.staging
+    _rewrite_promoted_plan(dirs)
     shutil.rmtree(old, ignore_errors=True)
     if dirs.partial.exists():
         shutil.rmtree(dirs.partial, ignore_errors=True)

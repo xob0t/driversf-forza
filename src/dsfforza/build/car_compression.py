@@ -276,6 +276,39 @@ def inflate_entry(data: bytes | bytearray | memoryview, entry: DsfzEntryInfo) ->
     return out
 
 
+def _compress_payloads(payloads: list[memoryview], level: int, want: int) -> list[tuple[bytes, int]]:
+    """Compress raw VEHC payloads, leasing extra jobpool slots without blocking when nested (#1070)."""
+
+    def _compress_one(payload: memoryview) -> tuple[bytes, int]:
+        return _deflate_raw(payload, level=level), zlib.crc32(payload) & 0xFFFFFFFF
+
+    if want <= 1:
+        return [_compress_one(p) for p in payloads]
+    from dsfforza.build import jobpool
+
+    if jobpool.held() > 0:
+        # Caller already holds a pool slot: never block in jobpool.acquire() (nested
+        # acquire across workers deadlocks a full pool, #1070). Only take free extra slots.
+        slots: list[jobpool.Slot] = []
+        while len(slots) < want - 1:
+            slot = jobpool.try_acquire("car_compression", 0, queue=False)
+            if slot is None:
+                break
+            slots.append(slot)
+        workers = 1 + len(slots)
+    else:
+        slots = jobpool.lease("car_compression", want, 0)
+        workers = len(slots)
+    try:
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                return list(pool.map(_compress_one, payloads))
+        return [_compress_one(p) for p in payloads]
+    finally:
+        for slot in slots:
+            slot.release()
+
+
 def _compress_vehc_entries(
     mv: memoryview, n: int, level: int, *, parallel: bool = True, max_workers: int | None = None
 ) -> tuple[list[tuple[bytes, int, int, int, int, int, int, int, bytes, bytes, int, int]], int]:
@@ -295,9 +328,6 @@ def _compress_vehc_entries(
         total_span += span
         raw_entries.append((tag_b, offset, ver, name_len, align_log2, flag, size, nonr, name_raw, payload, span))
 
-    def _compress_one(payload: memoryview) -> tuple[bytes, int]:
-        return _deflate_raw(payload, level=level), zlib.crc32(payload) & 0xFFFFFFFF
-
     # Parallelize the 3 independent GIL-releasing zlib streams on desktop (100% bit-identical),
     # leasing slots from the shared jobpool and honoring max_workers so --jobs and active holds
     # are never exceeded.
@@ -308,21 +338,7 @@ def _compress_vehc_entries(
         cap = max(1, jobpool.capacity())
         limit = KINDS if max_workers is None else max(1, max_workers)
         want = min(KINDS, limit, cap)
-    if want > 1:
-        from dsfforza.build import jobpool
-
-        slots = jobpool.lease("car_compression", want, 0)
-        try:
-            if len(slots) > 1:
-                with ThreadPoolExecutor(max_workers=len(slots)) as pool:
-                    comp_crc = list(pool.map(_compress_one, (item[9] for item in raw_entries)))
-            else:
-                comp_crc = [_compress_one(item[9]) for item in raw_entries]
-        finally:
-            for slot in slots:
-                slot.release()
-    else:
-        comp_crc = [_compress_one(item[9]) for item in raw_entries]
+    comp_crc = _compress_payloads([item[9] for item in raw_entries], level, want)
 
     packed = [
         (tag_b, offset, ver, name_len, align_log2, flag, size, nonr, name_raw, comp, span, crc)

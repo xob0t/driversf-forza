@@ -1276,7 +1276,10 @@ def run_workers(jobs: list[dict], work: Path, parallel: int, log=print, progress
                     fallback=job.get("fallback"),
                     verify=bool(job.get("verify")),
                 )
-            if not pending:
+            # Close any idle worker that could not be re-dispatched (no pending car, at the
+            # parallel cap, or pool denied a slot due to a VM hold/contraction/queue, #1072)
+            # so Windows immediately reclaims its working set.
+            if idle:
                 _close_idle(idle)
             if wake is not None and running:
                 wake.wait(timeout=0.05)
@@ -1936,9 +1939,28 @@ def write_plan(path: Path, dsf: Path, plan: list[dict]) -> Path:
 
 
 def read_plan(path: Path) -> tuple[Path, list[dict]]:
-    """The vanilla archive and the cars of a merge plan file (write_plan)."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return Path(data["vanilla"]), data["cars"]
+    """The vanilla archive and the cars of a merge plan file (write_plan).
+
+    When the plan's build folder owns `work/`, each car's chunk resolves to that
+    `work/<name>` so a promoted or moved build never reads from a stale or reused
+    staging folder (#939). A `remerge` build has no `work/` of its own and keeps its
+    recorded chunk paths, anchoring relative paths to the plan's checkout."""
+    plan_path = Path(path)
+    data = json.loads(plan_path.read_text(encoding="utf-8"))
+    cars = data["cars"]
+    work = plan_path.parent / "work"
+    if work.is_dir():
+        for car in cars:
+            car["chunk"] = str(work / Path(car["chunk"]).name)
+    else:
+        root: Path | None = None
+        for car in cars:
+            chunk = Path(car["chunk"])
+            if not chunk.is_absolute():
+                if root is None:
+                    root = next((p for p in plan_path.resolve().parents if (p / ".git").exists()), plan_path.parent)
+                car["chunk"] = str(root / chunk)
+    return Path(data["vanilla"]), cars
 
 
 class DirectChunks:
@@ -3179,6 +3201,35 @@ def open_pack_reuse(args, dsf: Path, out_dir: Path, root_limit: int, reuse: Reus
     return pack_reuse.PackReuse(out_dir, reuse.sources if reuse is not None else [], settings, store=store)
 
 
+def _finish_staged_packages(
+    out_dir: Path,
+    pkg_fut,
+    pkg_pool,
+    timings: dict,
+    progress,
+    *,
+    abort: bool,
+    drop_existing: bool,
+    stage_result: dict | None = None,
+) -> bool:
+    """Join any pending async package stage and commit or abort it; returns True if committed."""
+    committed = False
+    try:
+        if abort:
+            if pkg_fut is not None:
+                with contextlib.suppress(BaseException):
+                    pkg_fut.result()
+            _abort_staged_packages(out_dir, drop_existing=drop_existing)
+        elif stage_result is not None or pkg_fut is not None:
+            result = stage_result if stage_result is not None else pkg_fut.result()
+            _commit_staged_packages(out_dir, result, timings, progress)
+            committed = True
+    finally:
+        if pkg_pool is not None:
+            pkg_pool.shutdown(wait=True)
+    return committed
+
+
 def _run_lint_gui_packages(
     args,
     dsf: Path,
@@ -3203,6 +3254,7 @@ def _run_lint_gui_packages(
     pkg_builder = pack.version if pack is not None else builder_version.current()
     pkg_pool = None
     pkg_fut = None
+    stage_result: dict | None = None
 
     def _start_packages_async(images_snapshot: dict[str, object] | None = None) -> None:
         nonlocal pkg_pool, pkg_fut
@@ -3211,6 +3263,8 @@ def _run_lint_gui_packages(
         from concurrent.futures import ThreadPoolExecutor
 
         pkg_pool = ThreadPoolExecutor(max_workers=1)
+        # build_gui is still writing gui/gui.sp after on_pictures_ready; read pictures only
+        # from pack/pictures/ so dsfcar.pack never races with add_pictures (#1073).
         pkg_fut = pkg_pool.submit(
             _stage_packages,
             args,
@@ -3220,6 +3274,7 @@ def _run_lint_gui_packages(
             builder=pkg_builder,
             pack=pack,
             image_cache=images_snapshot,
+            allow_gui_sp=False,
         )
 
     on_pics = _start_packages_async if pipeline_packages else None
@@ -3246,6 +3301,15 @@ def _run_lint_gui_packages(
                 )
                 lint_fut.result()
             report_lint(cars_out, progress)
+            # Wait for async dsfcar.pack to finish reading dngvehicles.json before atomically
+            # replacing it on Windows (#1073).
+            if pkg_fut is not None:
+                if timings.get("gui_error"):
+                    with contextlib.suppress(BaseException):
+                        pkg_fut.result()
+                else:
+                    stage_result = pkg_fut.result()
+                pkg_fut = None
             write_manifest(args, dsf, out_dir, archive, cars_out, failed, port_args, port_options)
         else:
             lint_merged(args, dsf, out_dir, archive, cars_out, merged, pack, timings)
@@ -3268,21 +3332,20 @@ def _run_lint_gui_packages(
         primary_failed = True
         raise
     finally:
-        if pkg_fut is not None:
-            try:
-                if primary_failed or timings.get("gui_error"):
-                    with contextlib.suppress(BaseException):
-                        pkg_fut.result()
-                    _abort_staged_packages(out_dir, drop_existing=False)
-                else:
-                    stage_result = pkg_fut.result()
-                    _commit_staged_packages(out_dir, stage_result, timings, progress)
-                    committed = True
-            finally:
-                if pkg_pool is not None:
-                    pkg_pool.shutdown(wait=True)
-        elif pkg_pool is not None:
-            pkg_pool.shutdown(wait=True)
+        gui_failed = bool(timings.get("gui_error"))
+        if pkg_fut is not None or stage_result is not None or pkg_pool is not None:
+            committed = _finish_staged_packages(
+                out_dir,
+                pkg_fut,
+                pkg_pool,
+                timings,
+                progress,
+                abort=primary_failed or gui_failed,
+                drop_existing=not primary_failed and gui_failed,
+                stage_result=stage_result,
+            )
+        elif not primary_failed and gui_failed and getattr(args, "packages", False):
+            _abort_staged_packages(out_dir, drop_existing=True)
     return committed
 
 
@@ -3346,16 +3409,19 @@ def finish(
         )
         timings["pack_record"] = round(time.time() - t, 1)
         timings["pack_reuse_stats"] = pack.stats
-    if getattr(args, "packages", False) and not packages_done and not timings.get("gui_error"):
-        write_packages(
-            args,
-            out_dir,
-            cars_out,
-            timings,
-            progress,
-            builder=pack.version if pack is not None else builder_version.current(),
-            pack=pack,
-        )
+    if getattr(args, "packages", False) and not packages_done:
+        if timings.get("gui_error"):
+            _abort_staged_packages(out_dir, drop_existing=True)
+        else:
+            write_packages(
+                args,
+                out_dir,
+                cars_out,
+                timings,
+                progress,
+                builder=pack.version if pack is not None else builder_version.current(),
+                pack=pack,
+            )
     if verify is not None:
         t = time.time()
         verify_pack(args, dsf, out_dir, work, verify[0], verify[1], port_args, port_options, results)
@@ -3653,6 +3719,7 @@ def _stage_packages(
     builder: str | None = None,
     pack=None,
     image_cache: dict[str, object] | None = None,
+    allow_gui_sp: bool = True,
 ) -> dict:
     """Stage `.dsfcar` packages into `<build>/packages.new` without modifying `<build>/packages`."""
     import shutil
@@ -3691,6 +3758,7 @@ def _stage_packages(
             compression=getattr(args, "car_compression", None),
             image_cache=image_cache,
             jobs=getattr(args, "jobs", None),
+            allow_gui_sp=allow_gui_sp,
         )
         return {
             "ok": True,
@@ -3774,6 +3842,7 @@ def pack_all(
     compression: str | None = None,
     image_cache: dict[str, object] | None = None,
     jobs: int | None = None,
+    allow_gui_sp: bool = True,
 ) -> list[Path]:
     """dsfcar.pack for every car, or ValueError when a car got no package."""
     from dsfforza.build import dsfcar
@@ -3791,6 +3860,8 @@ def pack_all(
         kwargs["image_cache"] = image_cache
     if jobs is not None:
         kwargs["jobs"] = jobs
+    if not allow_gui_sp:
+        kwargs["allow_gui_sp"] = False
     written = dsfcar.pack(out_dir, media, folder, isos=isos, builder=builder, **kwargs)
     if len(written) != len(media):
         raise ValueError(f"{len(written)} packages for {len(media)} cars")

@@ -404,3 +404,99 @@ def test_prepare_car_passes_for_source_gamedb_to_extract_wheel():
         mock_for_source.assert_called_once_with(src, [Path("d1.iso")], root)
         assert seen_wheel_kwargs == {"gamedb": fake_db}
         assert prep.gamedb == fake_db
+
+
+def test_main_passes_plain_glass_to_run_lint():
+    """#1074: standalone port_car.main() passes plain_glass=port_batch.plain_glass(c) to run_lint()."""
+    from types import SimpleNamespace
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dsf = root / "vanilla.sp"
+        dsf.write_bytes(b"vanilla")
+        out_sp = root / "out.sp"
+
+        roadster_report = {
+            "lods": {"full": 0, "exterior": 0},
+            "placement": {"source": "test"},
+            "cockpit": {"eye": [0.0, 1.0, 0.0], "interior": {"glass_windows": {"lamp": {"triangles": 4}}}},
+        }
+        coupe_report = {
+            "lods": {"full": 0, "exterior": 0},
+            "placement": {"source": "test"},
+            "cockpit": {
+                "eye": [0.0, 1.0, 0.0],
+                "interior": {"glass_windows": {"windscreen": {"host_window": 0, "triangles": 4}}},
+            },
+        }
+        src_r = forza_roster.Source("FH1", "FH1", "p1", 0, 1, "car", iso="fh1.iso")
+        src_c = forza_roster.Source("FH1", "FH1", "p2", 0, 1, "car", iso="fh1.iso")
+        rcars = {
+            "ROADSTER_01": SimpleNamespace(name="ROADSTER_01", year=2010, games="FH1"),
+            "COUPE_01": SimpleNamespace(name="COUPE_01", year=2010, games="FH1"),
+        }
+        preps = {
+            "ROADSTER_01": SimpleNamespace(source=src_r, host=205),
+            "COUPE_01": SimpleNamespace(source=src_c, host=205),
+        }
+        reports = {"ROADSTER_01": roadster_report, "COUPE_01": coupe_report}
+
+        def fake_pick(_cars, req):
+            rc = rcars[req.media]
+            return rc, preps[req.media].source
+
+        def fake_prepare(_args, _src, media, _isos, _log):
+            return preps[media]
+
+        def fake_convert(_stream, _entries, prep, _sid, *_a, **_kw):
+            media = "ROADSTER_01" if prep.source is src_r else "COUPE_01"
+            return [object(), object(), object()], reports[media]
+
+        def fake_car_entry(media, _year, _games, source, _cache, sid, host, _host_name, report, **_kw):
+            return {"media": media, "game": source.game, "spool_id": sid, "host": host, **report}
+
+        def fake_write_chunk(handle, *_a, **_kw):
+            handle.write(b"merged")
+
+        lint_calls: list[tuple[int, bool]] = []
+
+        def fake_run_lint(_out, sid, _dsf, _host, _share, *, plain_glass=False):
+            lint_calls.append((sid, plain_glass))
+            return True, "ok"
+
+        fake_root = SimpleNamespace(entries=[SimpleNamespace(name="Host")] * 7)
+        sslp_rows = [(205, 0, 0), (1, 1, 0), (1001, 2, 1), (2001, 3, 2), (2, 4, 0), (1002, 5, 1), (2002, 6, 2)]
+        argv = [
+            "--dsf",
+            str(dsf),
+            "--out",
+            str(out_sp),
+            "--iso",
+            "fh1.iso",
+            "--first-id",
+            "1",
+            "--car",
+            "ROADSTER_01",
+            "--car",
+            "COUPE_01",
+        ]
+        with (
+            mock.patch.object(port_car, "roster", return_value=(rcars, {})),
+            mock.patch.object(port_car, "pick_source", side_effect=fake_pick),
+            mock.patch.object(port_car, "prepare_car", side_effect=fake_prepare),
+            mock.patch.object(port_car, "read_chunk", return_value=fake_root),
+            mock.patch.object(port_car, "build_limits", return_value=({}, {})),
+            mock.patch.object(port_car.clone_vehicle, "sslp_records", return_value=sslp_rows),
+            mock.patch.object(port_car.clone_vehicle, "taken_ids", return_value={205}),
+            mock.patch.object(port_car, "convert_car", side_effect=fake_convert),
+            mock.patch.object(port_car.clone_vehicle, "register_clones"),
+            mock.patch.object(port_car, "car_entry", side_effect=fake_car_entry),
+            mock.patch.object(port_car, "_check_merge_clashes"),
+            mock.patch.object(port_car.vehicle_spool, "output_version", return_value=3),
+            mock.patch.object(port_car, "write_chunk", side_effect=fake_write_chunk),
+            mock.patch.object(port_car, "run_lint", side_effect=fake_run_lint),
+            mock.patch.object(port_car, "lua_snippet", return_value="return {}\n"),
+        ):
+            port_car.main(argv)
+
+        assert lint_calls == [(1, True), (2, False)]

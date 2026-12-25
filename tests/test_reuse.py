@@ -448,3 +448,24 @@ def test_memo_keeps_a_result_per_builder_version():
             assert set(json.loads(path.read_text())["versions"]) == {VERSION}
         finally:
             builder_version.read = real
+
+
+def test_git_version_fails_closed_when_git_status_fails():
+    """#1074: a failed `git status` must not report a dirty tree as clean/reusable, and git
+    invocations pass `--no-optional-locks` to avoid index.lock contention."""
+    from unittest import mock
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef1234\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: index.lock exists")
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run", side_effect=fake_run):
+        ver = builder_version._git_version(Path(tmp))
+    assert ver is None
+    assert not builder_version.reusable(ver)
+    assert len(seen_cmds) == 2
+    assert all(cmd[:2] == ["git", "--no-optional-locks"] for cmd in seen_cmds)

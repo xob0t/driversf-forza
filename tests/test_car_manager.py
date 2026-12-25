@@ -417,6 +417,46 @@ class ManagerTest(unittest.TestCase):
             m.install(self.package("CAR_B_10"))
         self.assertNotIn("forza.fh1.CAR_B_10", m.state["ids"])
 
+        # #1074: if non-batch save() fails on a new key, the rollback save() must NOT persist
+        # the failed car's allocated ID into manager.json on disk.
+        calls_new: list[int] = []
+
+        def failing_save_new():
+            calls_new.append(1)
+            if len(calls_new) == 1:
+                raise OSError("disk full")
+            real_save()
+
+        with mock.patch.object(m, "save", side_effect=failing_save_new), self.assertRaises(OSError):
+            m.install(self.package("CAR_B_10"))
+        self.assertNotIn("forza.fh1.CAR_B_10", m.state["ids"])
+        self.assertNotIn("forza.fh1.CAR_B_10", m.state["cars"])
+        on_disk = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertNotIn("forza.fh1.CAR_B_10", on_disk["ids"])
+        self.assertNotIn("forza.fh1.CAR_B_10", on_disk["cars"])
+        self.assertEqual(m.verify(), [])
+
+    def test_failed_non_batch_remove_rolls_back_folder_and_state(self):
+        """#1074: when non-batch remove() fails during save(), the set-aside folder and state
+        are restored instead of leaving <key>.removed on disk while manager.json lists <key>."""
+        from unittest import mock
+
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10"))
+        folder = self.game / car_manager.CARS_DIR / a
+        before_sp = (folder / "car.sp").read_bytes()
+
+        with mock.patch.object(m, "save", side_effect=OSError("save failed")), self.assertRaises(OSError):
+            m.remove(a)
+
+        self.assertTrue(folder.is_dir())
+        self.assertFalse(folder.with_name(a + ".removed").exists())
+        self.assertEqual((folder / "car.sp").read_bytes(), before_sp)
+        self.assertIn(a, m.state["cars"])
+        on_disk = json.loads((self.game / car_manager.CARS_DIR / car_manager.STATE).read_text(encoding="utf-8"))
+        self.assertIn(a, on_disk["cars"])
+        self.assertEqual(m.verify(), [])
+
     def test_interrupted_swap_is_recovered(self):
         """A swap that stopped after the installed folder went to <key>.old: the next install
         puts it back before staging, so a failing one leaves the car installed."""

@@ -291,6 +291,60 @@ class TestDsfzCodec(unittest.TestCase):
         self.assertIn('id="setting-car-compression"', html)
         self.assertIn("car_compression: state.carCompression", app_js)
 
+    def test_fh4_package_and_saturated_pool_avoid_nested_slot_deadlock(self):
+        """#1070: fh4.package passes parallel=False under build_package's outer jobpool slot,
+        and compress_car_sp never blocks in jobpool.acquire when the caller already holds a slot."""
+        import concurrent.futures
+        import os
+
+        from dsfforza.build import fh4, jobpool
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Build a plain car.sp larger than the 128 KiB parallel threshold.
+            plain, _, _ = _make_plain_car_sp(root, with_names=True, pad_bytes=140_000)
+            self.assertGreaterEqual(len(plain), 128 << 10)
+            expected = car_compression.compress_car_sp(plain, "deflate", parallel=False)
+
+            # 1. fh4.package() passes parallel=False to compress_car_sp().
+            seen: list[dict] = []
+
+            def fake_compress(raw, mode, **kwargs):
+                seen.append({"mode": mode, **kwargs})
+                return raw
+
+            spec = fh4.Spec("TEST_Car_10", 1, "Test", "Car", 2010, 205, [255, 35, 19], "street", "test", None, None)
+            with (
+                mock.patch("dsfforza.build.car_package.make_bytes", return_value=(1, plain)),
+                mock.patch("dsfforza.build.car_compression.compress_car_sp", side_effect=fake_compress),
+                mock.patch("dsfforza.build.fh4.images", return_value={}),
+                mock.patch("dsfforza.build.dsfcar.write", return_value=root / "packages" / "x.dsfcar"),
+                mock.patch("dsfforza.build.dsfcar.validate", return_value=[]),
+            ):
+                fh4.package(None, None, root, None, spec, None, {}, compression="deflate")
+            self.assertEqual(seen, [{"mode": "deflate", "parallel": False}])
+
+            # 2. Even with parallel=True, two concurrent callers holding every slot of a 2-slot
+            # pool finish without deadlocking and produce bit-exact compressed output.
+            pool_dir = root / "pool"
+            pool_dir.mkdir()
+            with (
+                mock.patch.dict(os.environ, {jobpool.POOL_ENV: str(pool_dir), jobpool.RAM_ENV: "off"}),
+                mock.patch.object(jobpool, "size", return_value=2),
+            ):
+                s1 = jobpool.try_acquire("worker1", folder=pool_dir, total=2)
+                s2 = jobpool.try_acquire("worker2", folder=pool_dir, total=2)
+                assert s1 is not None and s2 is not None
+                try:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as tp:
+                        f1 = tp.submit(car_compression.compress_car_sp, plain, "deflate", parallel=True)
+                        f2 = tp.submit(car_compression.compress_car_sp, plain, "deflate", parallel=True)
+                        self.assertEqual(f1.result(timeout=15), expected)
+                        self.assertEqual(f2.result(timeout=15), expected)
+                finally:
+                    s1.release()
+                    s2.release()
+
 
 if __name__ == "__main__":
     unittest.main()

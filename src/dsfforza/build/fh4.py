@@ -338,7 +338,9 @@ def images(out, backdrop, spec, game_emblem):
 
 def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off"):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf)
-    raw = car_compression.compress_car_sp(raw, compression)
+    # build_package() already holds an outer jobpool slot; nested parallel compression would
+    # acquire extra slots and deadlock full fleet runs (#1070).
+    raw = car_compression.compress_car_sp(raw, compression, parallel=False)
     key = dsfcar.key_of("FH4", spec.media)
     manifest = {
         "format": dsfcar.FORMAT,
