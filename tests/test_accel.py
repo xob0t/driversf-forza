@@ -2756,6 +2756,170 @@ class AccelParityTest(unittest.TestCase):
         )
         self.assertEqual(rc_null, -2)
 
+    def test_atlas_render_block_params_and_lights_fh4_regression(self):
+        """Issue #1049: _render_block_params maps LIGHTS_FH4 to mode 0 and matches Python."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert import lamp_shaders
+
+        tex_p = dm.Texturing.__new__(dm.Texturing)
+        tex_p.lift = {fm.NODAMAGE: 18, fm.INTERIOR: 12, fm.LIGHTS: 9, fm.WHEEL: 6, fm.BADGE2: 4}
+        tex_p.tone = {
+            fm.NODAMAGE: (0.88, 0.94),
+            fm.INTERIOR: (0.91, 0.97),
+            fm.LIGHTS: (0.85, 0.9),
+            fm.WHEEL: (0.95, 0.92),
+            fm.BADGE2: (0.9, 0.85),
+        }
+        expected_params = {
+            fm.WHEEL_BLUR: (0, False, 0.0, None, None),
+            fm.LIGHTS_FH4: (0, False, 0.0, None, None),
+            fm.LIGHTS: (1, False, 0.0, None, lamp_shaders.PWL_TO_SRGB_LUT),
+            fm.LIGHTS_RAW: (1, False, 0.0, None, lamp_shaders.PWL_TO_SRGB_LUT),
+            fm.NODAMAGE: (2, True, 18.0, (0.88, 0.94), None),
+            fm.scaled_family(fm.NODAMAGE, 0.25): (2, True, 18.0, (0.88, 0.94), None),
+            fm.INTERIOR: (2, False, 12.0, (0.91, 0.97), None),
+            fm.BADGE2: (2, False, 4.0, (0.9, 0.85), None),
+            fm.WHEEL: (2, False, 6.0, (0.95, 0.92), None),
+            fm.scaled_family(fm.LIGHTS, 0.5): (2, False, 9.0, (0.85, 0.9), None),
+        }
+        for family, (exp_mode, exp_nd, exp_lift, exp_tone, exp_lut) in expected_params.items():
+            mode, is_nd, lift_f, tone, lut = tex_p._render_block_params(family)
+            self.assertEqual((mode, is_nd, lift_f, tone), (exp_mode, exp_nd, exp_lift, exp_tone), family)
+            if exp_lut is None:
+                self.assertIsNone(lut, family)
+            else:
+                self.assertIs(lut, exp_lut, family)
+
+        # Direct regression check from issue #1049: [200, 100, 50, 255] on LIGHTS_FH4
+        # must preserve alpha=255 (not chassis-corrupted to 39) in both _render_block and _render_block_direct.
+        repro_src = np.full((16, 16, 4), [200, 100, 50, 255], dtype=np.uint8)
+        repro_src[:4, :4] = [200, 100, 50, 0]
+        repro_src[4:8, 4:8] = [10, 20, 30, 180]
+        repro_reg = dm.Region(fm.LIGHTS_FH4, (2, 2, 14, 14), (1, 1), (12, 12), 1.0)
+        tex_r = dm.Texturing.__new__(dm.Texturing)
+        tex_r.lift = {fm.LIGHTS: 15}
+        tex_r.tone = {fm.LIGHTS: (0.8, 0.9)}
+        tex_r.plain = dm.DEFAULT_PLAIN
+        tex_r.cutout_colour = None
+        blk_acc, cut_acc = tex_r._render_block(fm.LIGHTS_FH4, repro_reg, 1.0, repro_src)
+        with _no_accel():
+            blk_py, cut_py = tex_r._render_block(fm.LIGHTS_FH4, repro_reg, 1.0, repro_src)
+        np.testing.assert_array_equal(blk_acc, blk_py)
+        np.testing.assert_array_equal(cut_acc, cut_py)
+        np.testing.assert_array_equal(blk_acc[11, 11], np.array([200, 100, 50, 255], dtype=np.uint8))
+
+    def test_atlas_render_block_all_families_parity(self):
+        """Bit-exact Python vs _accel parity across all Texturing families, scales, and render paths."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+
+        rng = np.random.default_rng(1049)
+        src = rng.integers(0, 256, size=(64, 64, 4), dtype=np.uint8)
+        src[0:4, 0:4] = [200, 100, 50, 255]  # issue #1049 texel
+        src[4:10, 4:10] = [240, 230, 220, 8]  # paint-through candidate (a < 16, min RGB > 200)
+        src[10:16, 10:16] = [12, 34, 56, 60]  # cutout candidate (a < 128)
+        src[16:20, 16:20] = [255, 255, 255, 255]
+        src[20:24, 20:24] = [0, 0, 0, 0]
+
+        cases = [
+            (fm.LIGHTS_FH4, 1.0, 0.0, None, None),
+            (fm.LIGHTS_FH4, 0.5, 15.0, (0.85, 0.92), None),
+            (fm.LIGHTS_FH4, 0.11, 0.0, None, (9, 8, 7, 255)),
+            (fm.WHEEL_BLUR, 1.0, 0.0, None, None),
+            (fm.WHEEL_BLUR, 0.37, 0.0, None, (9, 8, 7, 255)),
+            (fm.LIGHTS, 1.0, 0.0, None, None),
+            (fm.LIGHTS, 0.5, 0.0, None, None),
+            (fm.LIGHTS_RAW, 1.0, 0.0, None, None),
+            (fm.LIGHTS_RAW, 0.37, 0.0, None, (9, 8, 7, 255)),
+            (fm.NODAMAGE, 1.0, 0.0, None, None),
+            (fm.NODAMAGE, 0.5, 18.0, (0.88, 0.94), (17, 23, 31, 255)),
+            (fm.scaled_family(fm.NODAMAGE, 0.25), 0.37, 14.0, (0.9, 0.95), None),
+            (fm.INTERIOR, 1.0, 0.0, None, None),
+            (fm.INTERIOR, 0.11, 12.0, (0.91, 0.97), (17, 23, 31, 255)),
+            (fm.BADGE2, 0.5, 10.0, (0.9, 0.85), (5, 6, 7, 255)),
+            (fm.WHEEL, 0.5, 6.0, (0.95, 0.92), None),
+            (fm.scaled_family(fm.LIGHTS, 0.5), 0.5, 9.0, (0.85, 0.9), None),
+        ]
+        plain = (120, 45, 200, 15)
+        for family, scale, lift, tone, cut in cases:
+            dst_w = max(8, int(round(48 * scale)))
+            dst_h = max(8, int(round(44 * scale)))
+            region = dm.Region(family, (4, 6, 52, 50), (5, 3), (dst_w, dst_h), scale)
+            tex = dm.Texturing.__new__(dm.Texturing)
+            base_fam = fm.base_family(family)
+            tex.lift = {base_fam: lift} if lift else {}
+            tex.tone = {base_fam: tone} if tone is not None else {}
+            tex.plain = plain
+            tex.cutout_colour = cut
+            with _no_accel():
+                ref_blk, ref_cut = tex._render_block(family, region, scale, src)
+            got_blk, got_cut = tex._render_block(family, region, scale, src)
+            np.testing.assert_array_equal(got_blk, ref_blk, f"_render_block mismatch {family} s={scale}")
+            np.testing.assert_array_equal(got_cut, ref_cut, f"_render_block cut_mask mismatch {family} s={scale}")
+
+            out_acc = np.full((dst_h + 10, dst_w + 12, 4), 77, dtype=np.uint8)
+            self.assertTrue(tex._render_block_direct(family, region, scale, src, out_acc, cut=cut is not None))
+            expected = ref_blk.copy()
+            if cut is not None:
+                expected[ref_cut] = cut
+            np.testing.assert_array_equal(
+                out_acc[3 : 3 + dst_h, 5 : 5 + dst_w],
+                expected,
+                f"_render_block_direct mismatch {family} s={scale}",
+            )
+
+    def test_atlas_render_end_to_end_lights_fh4_parity(self):
+        """End-to-end Texturing.render() parity (direct, cached, and scalar paths) with LIGHTS_FH4."""
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert import forza_materials as fm
+
+        rng = np.random.default_rng(10490)
+        src = rng.integers(0, 256, size=(64, 64, 4), dtype=np.uint8)
+        src[0:4, 0:4] = [200, 100, 50, 255]
+        src[4:10, 4:10] = [240, 230, 220, 8]
+        plain = (120, 45, 200, 15)
+
+        class _FakeAtlases:
+            def __init__(self, data: bytes):
+                self._data = data
+
+            def get(self, _family: str):
+                return 64, 64, self._data
+
+        def _make_atlas_tex():
+            t = dm.Texturing.__new__(dm.Texturing)
+            t.size = (64, 64)
+            t.families = (fm.LIGHTS_FH4, fm.LIGHTS_RAW, fm.WHEEL_BLUR, fm.NODAMAGE)
+            t.regions = {
+                fm.LIGHTS_FH4: [dm.Region(fm.LIGHTS_FH4, (0, 0, 16, 16), (0, 0), (16, 16), 1.0)],
+                fm.LIGHTS_RAW: [dm.Region(fm.LIGHTS_RAW, (0, 0, 16, 16), (16, 0), (16, 16), 0.5)],
+                fm.WHEEL_BLUR: [dm.Region(fm.WHEEL_BLUR, (0, 0, 16, 16), (32, 0), (16, 16), 1.0)],
+                fm.NODAMAGE: [dm.Region(fm.NODAMAGE, (0, 0, 16, 16), (0, 16), (16, 16), 0.5)],
+            }
+            t.scale = dict.fromkeys(t.families, 1.0)
+            t.solids = {("paint",): (48, 48)}
+            t.solid_colours = {("paint",): plain}
+            t.plain = plain
+            t.lift = {fm.NODAMAGE: 10}
+            t.tone = {fm.NODAMAGE: (0.9, 0.95)}
+            t.cutout_colour = (1, 2, 3, 255)
+            t.alpha_only = {(fm.NODAMAGE, 0)}
+            t.atlases = _FakeAtlases(src.tobytes())
+            return t
+
+        t_acc = _make_atlas_tex()
+        first_acc = t_acc.render()
+        second_acc = t_acc.render()
+        with _no_accel():
+            t_py = _make_atlas_tex()
+            first_py = t_py.render()
+            second_py = t_py.render()
+            scalar_py = t_py._render_texels()
+        self.assertEqual(first_acc, first_py)
+        self.assertEqual(second_acc, second_py)
+        self.assertEqual(first_acc, scalar_py)
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):
