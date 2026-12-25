@@ -137,37 +137,81 @@ def car_row(db, media, ordinal):
 
 @dataclass(frozen=True)
 class AxleLayout:
-    """Stock tyre face spans and axle locations in model space, in metres."""
+    """Stock tyre face spans, axle locations, body origin Y and stock ride heights in metres."""
 
     front_outer: float
     rear_outer: float
     wheelbase: float
     mid_z: float
     middle_z: float | None = None
+    mid_y: float = 0.0
+    front_ride_height: float | None = None
+    rear_ride_height: float | None = None
+
+
+def _ride_heights(db, body_cols, body_id, ordinal):
+    """ForzaTech showroom (FH1 0x8265BE18) and driving equilibrium (0x82BF6904) use
+    List_SpringDamperPhysics.DefRideHeight when present, else Data_CarBody.Model*StockRideHeight."""
+    front = rear = None
+    if {"modelfrontstockrideheight", "modelrearstockrideheight"} <= body_cols:
+        row = db.execute(
+            "SELECT ModelFrontStockRideHeight, ModelRearStockRideHeight FROM Data_CarBody WHERE Id=?",
+            (body_id,),
+        ).fetchone()
+        if row is not None:
+            front, rear = row
+    spring_cols = _columns(db, "List_UpgradeSpringDamper")
+    phys_cols = _columns(db, "List_SpringDamperPhysics")
+    if {"ordinal", "isstock", "frontspringdamperphysicsid", "rearspringdamperphysicsid"} <= spring_cols and {
+        "springdamperphysicsid",
+        "defrideheight",
+    } <= phys_cols:
+        rows = db.execute(
+            "SELECT sf.DefRideHeight, sr.DefRideHeight "
+            "FROM List_UpgradeSpringDamper u "
+            "LEFT JOIN List_SpringDamperPhysics sf ON sf.SpringDamperPhysicsID=u.FrontSpringDamperPhysicsID "
+            "LEFT JOIN List_SpringDamperPhysics sr ON sr.SpringDamperPhysicsID=u.RearSpringDamperPhysicsID "
+            "WHERE u.Ordinal=? AND u.IsStock=1",
+            (ordinal,),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ValueError(f"Expected one stock FH4 spring damper row for ordinal {ordinal}")
+        if rows:
+            if rows[0][0] is not None:
+                front = rows[0][0]
+            if rows[0][1] is not None:
+                rear = rows[0][1]
+    if front is None and rear is None:
+        return None, None
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (front, rear)) or min(front, rear) <= 0:
+        raise ValueError(f"Invalid FH4 stock ride heights for ordinal {ordinal}")
+    return float(front), float(rear)
 
 
 def axle_layout(db, ordinal):
     """Read the stock body independently of optional powertrain tables."""
+    body_cols = _columns(db, "Data_CarBody")
     required = {"id", "modelfronttrackouter", "modelreartrackouter", "modelwheelbase", "bottomcenterwheelbaseposz"}
-    if not required <= _columns(db, "Data_CarBody") or not {"ordinal", "isstock", "carbodyid"} <= _columns(
-        db, "List_UpgradeCarBody"
-    ):
+    if not required <= body_cols or not {"ordinal", "isstock", "carbodyid"} <= _columns(db, "List_UpgradeCarBody"):
         return None
+    y_col = "b.BottomCenterWheelbasePosy" if "bottomcenterwheelbaseposy" in body_cols else "0.0"
     rows = db.execute(
-        "SELECT b.Id, b.ModelFrontTrackOuter, b.ModelRearTrackOuter, b.ModelWheelbase, b.BottomCenterWheelbasePosZ "
+        f"SELECT b.Id, b.ModelFrontTrackOuter, b.ModelRearTrackOuter, b.ModelWheelbase, "
+        f"b.BottomCenterWheelbasePosZ, {y_col} "
         "FROM Data_CarBody b JOIN List_UpgradeCarBody u ON u.CarBodyID=b.Id WHERE u.Ordinal=? AND u.IsStock=1",
         (ordinal,),
     ).fetchall()
     if len(rows) != 1:
         raise ValueError(f"Expected one stock FH4 body for ordinal {ordinal}")
-    body_id, front, rear, wheelbase, z = rows[0]
+    body_id, front, rear, wheelbase, z, y = rows[0]
     if (
-        not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (front, rear, wheelbase, z))
+        not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (front, rear, wheelbase, z, y))
         or min(front, rear, wheelbase) <= 0
     ):
         raise ValueError(f"Invalid FH4 stock wheel dimensions for ordinal {ordinal}")
     middle = _middle_axle(db, body_id, ordinal, wheelbase, z)
-    return AxleLayout(front, rear, wheelbase, z, middle)
+    front_h, rear_h = _ride_heights(db, body_cols, body_id, ordinal)
+    return AxleLayout(front, rear, wheelbase, z, middle, float(y), front_h, rear_h)
 
 
 def _middle_axle(db, body_id, ordinal, wheelbase, z):

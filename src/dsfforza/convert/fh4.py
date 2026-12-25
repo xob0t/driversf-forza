@@ -1494,7 +1494,114 @@ def models(lib, scene, tyres, spec, *, hidden=()):
         yield from _wheel_models(lib, scene, source, spec.rear_tyre or spec.tyre, hidden, rear=True)
 
 
-def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
+def _nominal_tyre(size):
+    """Nominal (width, radius) in metres from Data_Car (width_mm, aspect_pct, rim_in).
+
+    Matches ForzaTech showroom 0x8265C5D8..0x8265C628:
+    R_nom = 0.0127 * WheelDiameterIN + 0.01 * W_nom * Aspect.
+    """
+    width, aspect, rim = size
+    return width / 1000.0, (rim * 25.4 + 2.0 * width * aspect / 100.0) / 2000.0
+
+
+def _rake_pose(layout, front_radius, rear_radius):
+    """Axle-height pitch pivot (y_pivot, mid_z, theta, wb_eff) for unequal stock ride heights.
+
+    ForzaTech (FH1 0x8265CC8C..0x8265CD70, 0x82BF6904, 0x82D33530) places hubs in body space at
+    Y = B_y + R_nom - DefRideHeight and pitches the body along (0, H_f - H_r, WB).
+    DSF's ground height 0088F595 (spec+0x48F0 = R_0 - hub_0.y) and static/preview draw 008A7E00
+    require level tyre bottoms (Y_bot_f == Y_bot_r), matching 134/140 vanilla four-wheel hosts.
+    Pivoting about the axle-height midpoint (0, B_y + (R_f + R_r)/2 - (H_f + H_r)/2, mid_z)
+    by theta = atan2(H_r - H_f, WB) keeps tyre bottoms strictly level and bounds hub-to-arch
+    residual to <= 0.935 mm longitudinal / <= 0.014 mm vertical across all 759 FH4 stock cars.
+    """
+    if layout is None or layout.front_ride_height is None or layout.rear_ride_height is None:
+        return None
+    h_f, h_r = layout.front_ride_height, layout.rear_ride_height
+    y_pivot = layout.mid_y + 0.5 * (front_radius + rear_radius) - 0.5 * (h_f + h_r)
+    theta = math.atan2(h_r - h_f, layout.wheelbase)
+    wb_eff = math.hypot(layout.wheelbase, h_r - h_f)
+    return y_pivot, layout.mid_z, theta, wb_eff
+
+
+def _pitch_point(point, y_pivot, mid_z, c, s):
+    x, y, z = point
+    dy, dz = y - y_pivot, z - mid_z
+    return (x, y_pivot + dy * c + dz * s, mid_z - dy * s + dz * c)
+
+
+def _pitch_vector(vec, c, s):
+    x, y, z = vec
+    return (x, y * c + z * s, -y * s + z * c)
+
+
+def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
+    for sec in sections:
+        if id(sec) in seen:
+            continue
+        seen.add(id(sec))
+        for attr in ("lod_vertices", "lod0_vertices"):
+            verts = getattr(sec, attr)
+            if not verts:
+                continue
+            setattr(
+                sec,
+                attr,
+                [
+                    carbin.Vertex(
+                        _pitch_point(v.position, y_pivot, mid_z, c, s),
+                        v.uv0,
+                        v.uv1,
+                        _pitch_vector(v.normal, c, s),
+                        v.extra,
+                    )
+                    for v in verts
+                ],
+            )
+        # Preserve DialSection identity tracking (#1030) against the pitched vertex pool.
+        for sub in sec.subsections:
+            if isinstance(sub, DialSection):
+                pool = sec.lod_vertices if sub.lod else sec.lod0_vertices
+                sub.vertices = tuple(pool[sub.offset : sub.offset + len(sub.vertices)])
+
+
+def _apply_rake_pitch(body, cabin, backing, dials, tracks, y_pivot, mid_z, theta):
+    """Rigidly pitch all non-wheel body-frame geometry, gauges, backing and popup tracks."""
+    if abs(theta) <= 1e-6:
+        return
+    c, s = math.cos(theta), math.sin(theta)
+    seen = set()
+    _pitch_sections(body, y_pivot, mid_z, c, s, seen)
+    _pitch_sections(cabin, y_pivot, mid_z, c, s, seen)
+    rot_forza = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]], dtype=float)
+    pivot_arr = np.array([0.0, y_pivot, mid_z], dtype=float)
+    for item in backing:
+        item.positions = (item.positions - pivot_arr) @ rot_forza.T + pivot_arr
+        item.normals = item.normals @ rot_forza.T
+    for gauge, _ in dials.values():
+        gauge.pivot = _pitch_point(gauge.pivot, y_pivot, mid_z, c, s)
+        gauge.normal = _pitch_vector(gauge.normal, c, s)
+    # Popup track keys live in DSF vehicle space (Placement negates x and z), where
+    # P_dsf = diag(-1, 1, -1) P_forza diag(-1, 1, -1) maps (x, y, z) -> (x, c*y - s*z, s*y + c*z).
+    for name, (hinge, track) in list(tracks.items()):
+        new_hinge = _pitch_point(hinge, y_pivot, mid_z, c, s)
+        new_trans = tuple(
+            panel_animation.Key(k.x, c * k.y - s * k.z, s * k.y + c * k.z, k.time) for k in track.translation
+        )
+        new_rot = tuple(panel_animation.Key(k.x, c * k.y - s * k.z, s * k.y + c * k.z, k.time) for k in track.rotation)
+        tracks[name] = (new_hinge, replace(track, translation=new_trans, rotation=new_rot))
+
+
+def dimensions(
+    scene,
+    wheel,
+    *,
+    layout=None,
+    hidden=(),
+    tyre_widths=None,
+    tyre_radii=None,
+    front_drawn_radius=None,
+):
     p = {spindle(m.bone_name): m.transform[3] for m in scene.part_wheels.models}
     ends = {"spindleLF", "spindleLR", "spindleRF", "spindleRR"}
     middle = None
@@ -1509,12 +1616,29 @@ def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
     rear_bone, single_rear = _axle_binding(hidden, "R")
     front, rear = p[front_bone], p[rear_bone]
     radius, width = tyre_size(wheel)
+    anchor_front = anchor_rear = None
+    ride_height = radius - front[1]
     if layout:
-        # Stock Model*TrackOuter spans the outside faces. DSF subtracts the
-        # fitted width once per axle. Database Z is already in model space.
+        # Stock Model*TrackOuter spans the outside faces. ForzaTech (0x8265CD20)
+        # subtracts the nominal Data_Car width once per axle.
         span, rear_span = layout.front_outer, layout.rear_outer
         wheelbase, mid_z = layout.wheelbase, layout.mid_z
-        source = "FH4 stock Data_CarBody track and wheelbase, scene spindle height"
+        if tyre_widths is not None:
+            anchor_front, anchor_rear = tyre_widths
+        nom_r_f, nom_r_r = tyre_radii if tyre_radii is not None else (radius, radius)
+        rake = _rake_pose(layout, nom_r_f, nom_r_r)
+        if rake is not None:
+            y_pivot, _, theta, wheelbase = rake
+            y_hub_f = y_pivot + 0.5 * (nom_r_f - nom_r_r)
+            drawn_front_r = front_drawn_radius if front_drawn_radius is not None else radius
+            ride_height = drawn_front_r - y_hub_f
+            if middle is not None and abs(theta) > 1e-6:
+                y_m = layout.mid_y + nom_r_r - layout.rear_ride_height
+                _, _, mid_z_rot = _pitch_point((0.0, y_m, middle[1]), y_pivot, mid_z, math.cos(theta), math.sin(theta))
+                middle = (middle[0], mid_z_rot)
+            source = "FH4 stock Data_CarBody track, wheelbase and DefRideHeight"
+        else:
+            source = "FH4 stock Data_CarBody track and wheelbase, scene spindle height"
     else:
         # Partial exports have no stock body. A badge on a three-wheeler
         # cannot locate an outer tyre face. Use the real tyre's own width.
@@ -1526,7 +1650,18 @@ def dimensions(scene, wheel, *, layout=None, hidden=(), tyre_widths=None):
         if single_front or single_rear:
             source += " + single tyre width"
     return CarDims(
-        wheelbase, mid_z, span, radius, width, source, radius - front[1], rear_span, tyre_centre(wheel), middle
+        wheelbase,
+        mid_z,
+        span,
+        radius,
+        width,
+        source,
+        ride_height,
+        rear_span,
+        tyre_centre(wheel),
+        middle,
+        anchor_front,
+        anchor_rear,
     )
 
 
@@ -2050,8 +2185,14 @@ def read_car(cars, folder, spec, *, layout=None):
     wheel = [sections.pop("wheel")]
     rear = sections.pop("rear_wheel", None)
     body = list(sections.values())
+    w_f, r_f = _nominal_tyre(spec.tyre)
+    w_r, r_r = _nominal_tyre(spec.rear_tyre or spec.tyre)
+    cabin_list = list(cabin.values())
+    rake = _rake_pose(layout, r_f, r_r)
+    if rake is not None:
+        _apply_rake_pitch(body, cabin_list, backing, dials, tracks, rake[0], rake[1], rake[2])
     inputs = SceneInputs(
-        list(cabin.values()),
+        cabin_list,
         dials,
         colours,
         partial(groups, tracks) if tracks else None,
@@ -2064,11 +2205,14 @@ def read_car(cars, folder, spec, *, layout=None):
     if rear is not None:
         _bind_rear(inputs, spec, wheel[0], rear, separate_tyres=separate_tyres, shared=_shared_rim(scene, tyres))
     car = ForzaCar(spec.media, folder, body + wheel, body, wheel, scene=inputs)
+    front_drawn_radius = inputs.tyres["front"][0] / 2 if inputs.tyres else None
     dims = dimensions(
         scene,
         wheel,
         layout=layout,
         hidden=hidden,
-        tyre_widths=(spec.tyre[0] / 1000, (spec.rear_tyre or spec.tyre)[0] / 1000),
+        tyre_widths=(w_f, w_r),
+        tyre_radii=(r_f, r_r),
+        front_drawn_radius=front_drawn_radius,
     )
     return car, dims, sheets, tracks

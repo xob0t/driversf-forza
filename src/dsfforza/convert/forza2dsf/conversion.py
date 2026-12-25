@@ -342,8 +342,8 @@ def convert(
             log(f"brake rotor ({axle}, LOD {key[2]}): {tris} triangles{' (plain disc)' if section.plain else ''}")
         return wheel if section is None else [*wheel, section]
 
-    half_track = (dims.track_outer - front_width) / 2
-    rear_half_track = ((dims.rear_track_outer or dims.track_outer) - rear_width) / 2
+    half_track = (dims.track_outer - (dims.anchor_front_width or front_width)) / 2
+    rear_half_track = ((dims.rear_track_outer or dims.track_outer) - (dims.anchor_rear_width or rear_width)) / 2
     rear_hub_y = hw.hub_y + rear_radius - front_radius
     # patch_hubs' rest positions, in the same frame as the source body.
     arches = wheel_arches(
@@ -1003,7 +1003,7 @@ def convert(
         middle = None
         if dims.middle_axle:
             outer, model_z = dims.middle_axle
-            middle = ((outer - rear_width) / 2, place.dz - model_z)
+            middle = ((outer - (dims.anchor_rear_width or rear_width)) / 2, place.dz - model_z)
         upvh.payload, hubs = patch_hubs(
             payload(stream, upvh),
             axle_mid + dims.wheelbase / 2,
