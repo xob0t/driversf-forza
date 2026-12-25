@@ -446,9 +446,16 @@ Candidate single template: 266 (Desanne). It is the best-documented car in
 these notes. It has every standard role (4 doors, wings, bonnet, boot, both
 bumpers, head lamp parts, mirrors, two exhausts, the 185 cluster) and no
 animation blob, variant chassis or marker quirk. With `make_header` /
-`make_record` / `derive_flags=True`, the hierarchy itself no longer inherits
-any blind words from 266; only the per-role crush/decal fields and remaining
-unsolved items above remain to wire up.
+`make_record` / `derive_flags=True` and the single-template generator
+(`src/dsfforza/convert/damage/hierarchy_gen.py`), the hierarchy itself is now
+generated from Forza geometry with zero blind header/record bytes, zero dead
+`kind=0` MODL shadow parts, direct mirror mounting, and active markers only
+(validated offline across **721 / 721** cached FH1+FM4 cars and confirmed-runtime
+in paired headless VM runs `vm1-20261225-174811` vs `vm1-20261225-175010` on
+`NIS_370Z_10` + `BMW_M5_12`; see `hierarchy.md`, "Single-template host-free
+generator"). Only `RoleTemplate` defaults (hinge limits/params, panel masses,
+default hull/box fallback), per-role crush/decal fields, and Items 4b / 6
+remain before production switchover.
 
 ## Validation before replacing a donor
 

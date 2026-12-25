@@ -10,7 +10,7 @@ little-endian, checked against all 150 vanilla vehicles (see research/upvh.md):
       0x0C u32 type = 26          0x10 u32 record count
       0x14 u32 hierarchy ID = spool ID    0x18 u32 PDL size (PDL runs to the end)
       0x26 u16 animation key count (13 vehicles)
-      0x28 u16 markers  0x2A u8 hinges  0x2B u8 bodies  0x2C u8 seats  0x2D u8 mirrors
+      0x28 u8 markers   0x29 u8 opt_29  0x2A u8 hinges  0x2B u8 bodies  0x2C u8 seats  0x2D u8 mirrors
       0x2E u16 animation descriptor count
       0x32 u16 lights   0x34 u16 0x0CE8   0x36 u16 lod_links
       0x50 u16 attachments  0x52 u16 wheels  0x54 12 constant bytes
@@ -93,7 +93,7 @@ TABLES = [
 
 
 _RECORD_STRUCT = struct.Struct("<8sHH8xH4xhhhixxbbxxh4xh2xh8xhhh12x")
-_HEADER_COUNTS_STRUCT = struct.Struct("<HHBBBBH2xH2xH24xHH")
+_HEADER_COUNTS_STRUCT = struct.Struct("<HBxBBBBH2xH2xH24xHH")
 
 
 def swap_uid(uid: bytes) -> bytes:
@@ -357,12 +357,15 @@ def read_alt_collision(raw: bytes | bytearray) -> int:
 def tree_fields(records, sub_of=None) -> list[tuple[int, int, int]]:
     """Per raw record, what vanilla hierarchies write from the tree's shape (10,956 of
     10,959 vanilla records; the rest are three headlights on hosts 210 and 217):
-    +0x0C bit 0, set if the record has a part (type 1) child; +0x18, how many hinged
-    records among it and its ancestors end their subtree where its own ends (the hinge
-    transforms the engine pops there); +0x16, the same on a leaf but the list's last,
-    else 0. A door left with bit 0 and no mirror crashed forceOpenPanels, and so did a
-    mirror moved under the chassis with its old pop counts (research/damage.md)."""
+    +0x0C bit 0, set if the record has any strict part (type 1) descendant (aligned with
+    ``subtree_masks`` bit 0); +0x18, how many hinged records among it and its ancestors
+    end their subtree where its own ends (the hinge transforms the engine pops there);
+    +0x16, the same on a leaf but the list's last, else 0. A door left with bit 0 and no
+    mirror crashed forceOpenPanels, and so did a mirror moved under the chassis with its
+    old pop counts (research/damage.md)."""
     sub = sub_of or [struct.unpack_from("<H", r, 0x14)[0] for r in records]
+    types = [struct.unpack_from("<H", r, 0x08)[0] for r in records]
+    hinged = [struct.unpack_from("<h", r, 0x1C)[0] >= 0 for r in records]
     par: list[int | None] = [None] * len(records)
     stack: list[tuple[int, int]] = []
     for k in range(len(records)):
@@ -372,16 +375,14 @@ def tree_fields(records, sub_of=None) -> list[tuple[int, int, int]]:
         stack.append((k, k + sub[k]))
     out = []
     for k in range(len(records)):
-        kids, c = [], k + 1
-        while c < k + sub[k]:
-            kids.append(struct.unpack_from("<H", records[c], 0x08)[0])
-            c += sub[c]
-        end, pops, x = k + sub[k], 0, k
+        end = k + sub[k]
+        has_part = int(any(types[j] == 1 for j in range(k + 1, end)))
+        pops, x = 0, k
         while x is not None:
-            pops += struct.unpack_from("<h", records[x], 0x1C)[0] >= 0 and x + sub[x] == end
+            pops += hinged[x] and x + sub[x] == end
             x = par[x]
         leaf = pops if sub[k] == 1 and end < len(records) else 0
-        out.append((int(1 in kids), leaf, pops))
+        out.append((has_part, leaf, pops))
     return out
 
 

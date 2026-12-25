@@ -383,6 +383,34 @@ class HostFreeDerivation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "too many markers"):
             tree.encode()
 
+    def test_header_marker_count_is_u8_ignoring_byte_29(self):
+        # Driver.exe 00890326 reads +0x28 as u8 markers and +0x29 as a separate u8 count.
+        data = bytearray(_tree().encode(derive_flags=True))
+        self.assertEqual(upvh.parse(bytes(data)).counts["markers"], 2)
+        data[0x29] = 1
+        h = upvh.parse(bytes(data))
+        self.assertEqual(h.counts["markers"], 2)
+
+    def test_derive_flags_roundtrip_on_body_marker_part_chain(self):
+        # Synthetic body -> marker -> part tree: +0x0C bit 0 must agree between
+        # upvh.subtree_masks and upvh.tree_fields so Tree.decode round-trips cleanly.
+        def uid(n):
+            return struct.pack("<Q", 0x2000 + n)
+
+        root = Node(make_record(4, 0), collision=_model(1))
+        body = Node(make_record(1, 38, uid=uid(1), slot=0, model=0), {"bodies": bytes(0xB0)})
+        marker = Node(make_record(3, 0), {"markers": bytes(0x20)})
+        part = Node(make_record(1, 31, uid=uid(2), slot=1, model=1))
+        marker.children.append(part)
+        body.children.append(marker)
+        root.children.append(body)
+
+        data = Tree(make_header(uid(1), hierarchy_id=266), root).encode(derive_flags=True)
+        h = upvh.parse(data)
+        self.assertEqual(upvh.read_subtree_mask(h.records[1].raw) & 1, 1)
+        self.assertEqual(upvh.tree_fields([r.raw for r in h.records])[1][0], 1)
+        self.assertEqual(Tree.decode(data).encode(derive_flags=True), data)
+
     def test_all_150_vanilla_subtree_masks_and_host_free_reconstruction(self):
         vanilla = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
         if not vanilla.exists():
