@@ -192,45 +192,65 @@ def test_nonzero_pdl_centre_and_repeat_settle_idempotency():
 
 def test_negative_controls_skip_unbound_disabled_shared_and_non_cylinder():
     """Unbound r.wheel == -1 (hosts 123/131), disabled ancestor (+0x0C == 0), shared r.body,
-    duplicate r.wheel, and non-cylinder PDL must all leave their bodies untouched."""
-    hubs = [(-0.8, -0.3, 1.3), (0.8, -0.3, 1.3), (-0.8, -0.3, -1.3), (0.8, -0.3, -1.3)]
+    duplicate r.wheel, and non-cylinder PDLs (ext_z != 0, prim_type != 1, n_prims != 1) must
+    all leave their bodies untouched, while unbound collision == -1 resolves c_pdl = (0, 0, 0)."""
+    hubs = [
+        (-0.8, -0.3, 1.3),
+        (0.8, -0.3, 1.3),
+        (-0.8, -0.3, -1.3),
+        (0.8, -0.3, -1.3),
+        (-0.8, -0.3, -0.2),
+        (0.8, -0.3, -0.2),
+        (-0.8, -0.3, 0.2),
+        (0.8, -0.3, 0.2),
+    ]
     sentinel_rot = _rot_y(7.0)
     sentinel_pos = (0.123, -0.456, 0.789)
-    # 7 bodies:
-    # 0: valid indexed wheel 0 (must change)
+    # 10 bodies:
+    # 0: valid indexed wheel 0 with cylinder PDL (must change)
     # 1: unbound r.wheel == -1 (must stay)
     # 2: wheel 1 under disabled parent (flags == 0) (must stay)
     # 3: shared between wheel 2 and a type-1 part (must stay)
     # 4: wheel 3 with non-cylinder PDL (ext_z != 0) (must stay)
-    # 5, 6: duplicate wheel index 0 on another test below
-    bodies = [_make_body(sentinel_rot, sentinel_pos, tail_marker=float(i)) for i in range(5)]
+    # 5: wheel 4 with non-cylinder PDL (prim_type != 1, ext_z == 0.0) (must stay)
+    # 6: wheel 5 with multi-primitive PDL (n_prims == 2) (must stay)
+    # 7, 8: duplicate r.wheel == 6 across two type-2 records (both must stay)
+    # 9: valid indexed wheel 7 with unbound collision == -1 (must change with c_pdl = (0, 0, 0))
+    bodies = [_make_body(sentinel_rot, sentinel_pos, tail_marker=float(i)) for i in range(10)]
     pdl_models = [
-        _make_pdl_cylinder(),  # 0: valid cylinder (offset 0x00)
-        _make_pdl_cylinder(ext_z=0.25),  # 1: box/non-cylinder (offset 0x70)
+        _make_pdl_cylinder(),  # 0: valid cylinder (offset 0x00, size 0x70)
+        _make_pdl_cylinder(ext_z=0.25),  # 1: box/non-cylinder ext_z != 0 (offset 0x70, size 0x70)
+        _make_pdl_cylinder(prim_type=2, ext_z=0.0),  # 2: wrong prim_type with ext_z == 0 (offset 0xE0, size 0x70)
+        _make_pdl_cylinder(n_prims=2),  # 3: multi-primitive PDL (offset 0x150, size 0xD0)
     ]
     recs = [
-        _make_record(rtype=4, flags=1, subtree=7),  # 0: root
-        _make_record(rtype=2, role=28, hinge=0, body=0, collision=0x00, wheel=0),  # 1: valid
-        _make_record(rtype=2, role=28, body=1, collision=0x00, wheel=-1),  # 2: unbound
-        _make_record(rtype=1, role=99, flags=0, subtree=2),  # 3: disabled parent!
-        _make_record(rtype=2, role=27, hinge=1, body=2, collision=0x00, wheel=1),  # 4: unreachable
+        _make_record(rtype=4, flags=1, subtree=13),  # 0: root (covers all 13 records)
+        _make_record(rtype=2, role=28, hinge=0, body=0, collision=0x00, wheel=0),  # 1: valid cylinder PDL
+        _make_record(rtype=2, role=28, body=1, collision=0x00, wheel=-1),  # 2: unbound r.wheel
+        _make_record(rtype=1, role=99, flags=0, subtree=2),  # 3: disabled parent
+        _make_record(rtype=2, role=27, hinge=1, body=2, collision=0x00, wheel=1),  # 4: unreachable child
         _make_record(rtype=2, role=30, hinge=2, body=3, collision=0x00, wheel=2),  # 5: shared body 3
         _make_record(rtype=1, role=5, body=3),  # 6: shares body 3
-        _make_record(rtype=2, role=29, hinge=3, body=4, collision=0x70, wheel=3),  # 7: non-cylinder PDL
+        _make_record(rtype=2, role=29, hinge=3, body=4, collision=0x70, wheel=3),  # 7: ext_z != 0
+        _make_record(rtype=2, role=29, hinge=4, body=5, collision=0xE0, wheel=4),  # 8: prim_type != 1
+        _make_record(rtype=2, role=29, hinge=5, body=6, collision=0x150, wheel=5),  # 9: n_prims != 1
+        _make_record(rtype=2, role=28, hinge=6, body=7, collision=0x00, wheel=6),  # 10: duplicate wheel 6 (a)
+        _make_record(rtype=2, role=28, body=8, collision=0x00, wheel=6),  # 11: duplicate wheel 6 (b)
+        _make_record(rtype=2, role=27, hinge=7, body=9, collision=-1, wheel=7),  # 12: valid unbound collision == -1
     ]
-    # Root subtree covers all 8 records
-    recs[0] = _make_record(rtype=4, flags=1, subtree=len(recs))
+    assert len(recs) == 13
     raw = _build_upvh(recs, hubs, bodies, hubs, pdl_models)
 
     patched, count = entry.patch_hubs(raw, 1.5, -1.5, 0.9, -0.2)
-    assert count == 4 + 4 + 1  # only body 0 updated!
+    assert count == len(hubs) + len(hubs) + 2  # only bodies 0 and 9 updated
     h = upvh.parse(patched)
-    rot0, pos0, _, _ = _body_mat(patched, h, 0)
-    assert rot0 == _ID_ROT
-    w0 = h.vec4s("wheels")[0][:3]
-    for a, b in zip(pos0, (-w0[0], -w0[1], -w0[2]), strict=True):
-        assert abs(a - b) < 1e-6
-    for idx in (1, 2, 3, 4):
+    for body_idx, wheel_idx in ((0, 0), (9, 7)):
+        rot, pos, _, _ = _body_mat(patched, h, body_idx)
+        assert rot == _ID_ROT
+        w = h.vec4s("wheels")[wheel_idx][:3]
+        for a, b in zip(pos, (-w[0], -w[1], -w[2]), strict=True):
+            assert abs(a - b) < 1e-6
+    for idx in (1, 2, 3, 4, 5, 6, 7, 8):
         off = h.offsets["bodies"] + idx * 0xB0
         assert patched[off : off + 0xB0] == bodies[idx]
 

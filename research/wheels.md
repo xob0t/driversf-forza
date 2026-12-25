@@ -1173,8 +1173,9 @@ Each indexed vanilla wheel record (`r.type == 2`, `0 <= r.wheel < N`, 620 record
 hosts; four extra `r.wheel == -1` records on hosts 123 and 131 are unbound auxiliary bodies)
 uniquely owns one `0xB0`-byte body entry (`r.body`, `M_body = [R, 0; b, 1]` at `+0x00..+0x3F`,
 vehicle-to-body-local `p_body = p_veh R + b`, identity secondary matrix at `+0x50..+0x8F`) and one
-single-cylinder PDL model (`|c_pdl| < 0.5 mm`, local cylinder axis `(±1, 0, 0)` to `8.6e-6` on all
-620/620).
+single-cylinder PDL model (`|c_pdl| < 0.5 µm`, max `0.000481 mm`; local cylinder axis `(±1, 0, 0)`
+to `2.30e-4` Euclidean / `0.013°` on hosts `175` and `303` wheels `0`/`2`, `max(1 - |axis.x|) =
+5.96e-8` across all 620/620).
 
 - **Engine consumers (`Driver.exe` 1.04):**
   - **`0088E549..0088E6A8` (`spec + 0x3800`):** loads `body + 0x30` (`b`), negates it directly

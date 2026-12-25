@@ -506,7 +506,7 @@ def _wheel_pdl_centre(upvh: bytes, h, collision: int) -> tuple[float, float, flo
     if at + 0x70 > len(upvh):
         return None
     n_prims = struct.unpack_from("<I", upvh, at + 12)[0]
-    prim_type = upvh[at + 0x54]
+    prim_type = upvh[at + 0x10 + 0x44]
     ext_z = struct.unpack_from("<f", upvh, at + 0x10 + 0x58)[0]
     if n_prims != 1 or prim_type != 1 or ext_z != 0.0:
         return None
