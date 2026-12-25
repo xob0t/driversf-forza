@@ -772,3 +772,32 @@ def test_fm4_bare_headlight_promotion_per_lod_and_detail_glass_clear():
         native_lenses=frozenset({id(hks[0].subsections[0]), id(hks[1].subsections[0])}),
     )
     assert not any(l.function == lights.HEAD for l in plan_hks.lamps.values())
+
+
+def test_position_lamps_preserve_technique_colour():
+    """Issue #1046: explicit TECHNIQUE_COLOUR entries for POSITION lamps (slorange, drlorange,
+    drlred) must not be overwritten with WHITE (front) / RED (rear)."""
+    car = [
+        _quad("front_slo", "slorange", 0.7, 2.0),
+        _quad("rear_slo", "slorange", 0.7, -2.0),
+        _quad("front_drlo", "drlorange", -0.7, 2.0),
+        _quad("rear_drlo", "drlorange", -0.7, -2.0),
+        _quad("front_drlr", "drlred", 0.3, 2.0),
+        _quad("rear_drlr", "drlred", 0.3, -2.0),
+        _quad("front_drlw", "drlwhite", -0.3, 2.0),
+        _quad("rear_drlw", "drlwhite", -0.3, -2.0),
+    ]
+    plan = lights.LampPlan.build(car, _Place(), 0.0, fh1=True)
+
+    def colour_of(sec):
+        key = plan.tri_lamp[(id(sec.subsections[0]), 0)]
+        return plan.lamps[key].colour
+
+    assert colour_of(car[0]) == lights.AMBER  # front slorange
+    assert colour_of(car[1]) == lights.AMBER  # rear slorange
+    assert colour_of(car[2]) == lights.AMBER  # front drlorange
+    assert colour_of(car[3]) == lights.AMBER  # rear drlorange
+    assert colour_of(car[4]) == lights.RED  # front drlred
+    assert colour_of(car[5]) == lights.RED  # rear drlred
+    assert colour_of(car[6]) == lights.WHITE  # front drlwhite (fallback)
+    assert colour_of(car[7]) == lights.RED  # rear drlwhite (fallback)

@@ -242,6 +242,7 @@ def test_parity_with_forza_lens_emulator_when_extracted():
             "oldhead",
             "hidhead",
             "xenonhead",
+            "white_brake",
         ),
         "fm4": (
             "detail_glass_clear",
@@ -256,6 +257,7 @@ def test_parity_with_forza_lens_emulator_when_extracted():
             "tail_light_on",
             "tail_light2",
             "reverse_light",
+            "white_brake",
         ),
     }
     sc = fl.Scene(

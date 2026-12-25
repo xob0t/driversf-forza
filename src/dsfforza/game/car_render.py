@@ -3040,34 +3040,42 @@ def _eval_backing_rgb(
 
     gc = np.asarray(opt.glass_color[:3], np.float32)[None, :]
     amb_c = np.asarray(opt.ambient_color, np.float32)[None, :]
-    dir_term = gc * opt.paint_scale * dir_light
-    if opt.is_lamp_glass:
-        unlit = tex_lin * (gc * amb_c * amb + dir_term + (env_lit - dir_term) * fr[:, None])
-    elif opt.is_fm4:
-        unlit = amb_c * amb + tex_lin * (dir_term + opt.cube_scale * env_lit)
-    else:
-        unlit = tex_lin * (gc * (opt.paint_scale * dir_light + amb_c * amb) + opt.cube_scale * env_lit)
-
-    emission = np.zeros_like(unlit)
+    brake_tint = np.ones((len(n), 3), np.float32)
+    emission = np.zeros((len(n), 3), np.float32)
     if opt.inv_slot_scale > 0.0 and lamp is not None and lamp_rgb is not None:
         on = lamp >= 0
         if on.any():
             lc = np.maximum(lamp_rgb[lamp[on]], 0.0)
             lvl = np.clip(lc.max(axis=1) * opt.inv_slot_scale, 0.0, 1.0)
             glow_c = np.asarray(opt.glow_color, np.float32)[None, :]
-            if opt.run_lvl > 0.0:
-                run_c = np.asarray(opt.glow_run_color, np.float32)[None, :]
-                run_t = np.clip(lvl / opt.run_lvl, 0.0, 1.0)[:, None]
-                brk_t = np.clip((lvl - opt.run_lvl) / max(1.0 - opt.run_lvl, 1e-4), 0.0, 1.0)[:, None]
-                g_col = (run_c + (glow_c - run_c) * brk_t) * run_t
+            if opt.mask_mode >= 3:
+                thresh = opt.run_lvl + 0.005 if opt.run_lvl > 0.0 else 0.005
+                brake_on = lvl > thresh
+                if brake_on.any():
+                    idx_on = np.flatnonzero(on)[brake_on]
+                    brake_tint[idx_on] = glow_c
             else:
-                g_col = glow_c * lvl[:, None]
-            if opt.mask_mode >= 2:
-                emission[on] = g_col
-            elif opt.mask_mode == 1:
-                emission[on] = tex_lin[on] * g_col
-            else:
-                emission[on] = tex_a[on, None] * g_col
+                if opt.run_lvl > 0.0:
+                    run_c = np.asarray(opt.glow_run_color, np.float32)[None, :]
+                    run_t = np.clip(lvl / opt.run_lvl, 0.0, 1.0)[:, None]
+                    brk_t = np.clip((lvl - opt.run_lvl) / max(1.0 - opt.run_lvl, 1e-4), 0.0, 1.0)[:, None]
+                    g_col = (run_c + (glow_c - run_c) * brk_t) * run_t
+                else:
+                    g_col = glow_c * lvl[:, None]
+                if opt.mask_mode >= 2:
+                    emission[on] = g_col
+                elif opt.mask_mode == 1:
+                    emission[on] = tex_lin[on] * g_col
+                else:
+                    emission[on] = tex_a[on, None] * g_col
+
+    dir_term = gc * opt.paint_scale * dir_light
+    if opt.is_lamp_glass:
+        unlit = tex_lin * (gc * amb_c * amb + dir_term + (env_lit - dir_term) * fr[:, None])
+    elif opt.is_fm4:
+        unlit = amb_c * amb + tex_lin * (dir_term * brake_tint + opt.cube_scale * env_lit)
+    else:
+        unlit = tex_lin * (gc * brake_tint * (opt.paint_scale * dir_light + amb_c * amb) + opt.cube_scale * env_lit)
     return np.clip(unlit + emission, 0.0, 1024.0).astype(np.float32), tex_a, fr_raw
 
 

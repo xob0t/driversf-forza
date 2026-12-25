@@ -52,6 +52,8 @@ class TestAtlasRenderBlock(unittest.TestCase):
             (fm.INTERIOR, 0.37, 0.15, (0.91, 0.97), (17, 23, 31, 255)),
             (fm.INTERIOR, 0.11, 0.0, None, None),  # max_nx > 8 wide box path
             (fm.LIGHTS, 0.5, 0.0, None, None),  # lights PWL
+            (fm.LIGHTS_FH4, 1.0, 0.0, None, None),  # FH4 lens sheet raw passthrough (#1049)
+            (fm.LIGHTS_FH4, 0.5, 0.0, None, None),  # FH4 lens sheet box-averaged raw passthrough
             (fm.WHEEL_BLUR, 0.37, 0.0, None, None),  # wheel_blur
         ]
         plain = (120, 45, 200, 255)
@@ -73,7 +75,7 @@ class TestAtlasRenderBlock(unittest.TestCase):
 
             # Also verify direct-write into a larger destination atlas matches block copy.
             atlas = np.full((dst_h + 10, dst_w + 12, 4), 77, dtype=np.uint8)
-            mode = 0 if family == fm.WHEEL_BLUR else (1 if family in (fm.LIGHTS, fm.LIGHTS_RAW) else 2)
+            mode = 0 if family in (fm.WHEEL_BLUR, fm.LIGHTS_FH4) else (1 if family in (fm.LIGHTS, fm.LIGHTS_RAW) else 2)
             pwl = lamp_shaders.PWL_TO_SRGB_LUT if mode == 1 else None
             direct = _accel.atlas_render_block(
                 src,
