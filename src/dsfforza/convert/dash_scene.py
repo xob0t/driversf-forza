@@ -948,18 +948,24 @@ class QuadCache:
             self.size -= _layer_bytes(old)
 
 
-_TEX_ALPHA_CACHE: dict[int, tuple[object, np.ndarray, np.ndarray, bool]] = {}
+_TEX_ALPHA_CACHE: dict[int, tuple[object, np.ndarray, np.ndarray, bool, bool]] = {}
 
 
-def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Cached (row_nz (H,) bool, col_nz (W,) bool, all_opaque bool) for a texture image."""
+def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool, bool]:
+    """Cached (row_nz (H,) bool, col_nz (W,) bool, no_zero_alpha bool, all_opaque bool) for a texture image."""
     key = id(img)
     hit = _TEX_ALPHA_CACHE.get(key)
     if hit is not None and hit[0] is img:
-        return hit[1], hit[2], hit[3]
+        return hit[1], hit[2], hit[3], hit[4]
     alpha = img[..., 3]
-    all_opaque = bool(alpha.min() > 0.0) if alpha.size else False
-    if all_opaque:
+    if alpha.size:
+        amin = float(alpha.min())
+        no_zero_alpha = amin > 0.0
+        all_opaque = amin >= 1.0
+    else:
+        no_zero_alpha = False
+        all_opaque = False
+    if no_zero_alpha:
         row_nz = np.ones(img.shape[0], dtype=bool)
         col_nz = np.ones(img.shape[1], dtype=bool)
     else:
@@ -968,13 +974,13 @@ def _tex_alpha_info(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
         col_nz = nz.any(axis=0)
     if len(_TEX_ALPHA_CACHE) >= 256:
         _TEX_ALPHA_CACHE.clear()
-    _TEX_ALPHA_CACHE[key] = (img, row_nz, col_nz, all_opaque)
-    return row_nz, col_nz, all_opaque
+    _TEX_ALPHA_CACHE[key] = (img, row_nz, col_nz, no_zero_alpha, all_opaque)
+    return row_nz, col_nz, no_zero_alpha, all_opaque
 
 
 def _crop_sep_uv_by_alpha(tex, u_f: np.ndarray, v_f: np.ndarray):
     """Tightly crop 1D (u_f, v_f) to pixels whose bilinear neighborhood touches non-zero texture alpha.
-    Returns (ux0, ux1, uy0, uy1, all_opaque) or None if completely transparent."""
+    Returns (ux0, ux1, uy0, uy1, no_zero_alpha, all_opaque) or None if completely transparent."""
     if isinstance(tex, tuple):
         _, img, (pu, pv, su, sv) = tex
         tu = np.float32(su) * (u_f + np.float32(pu))
@@ -983,9 +989,9 @@ def _crop_sep_uv_by_alpha(tex, u_f: np.ndarray, v_f: np.ndarray):
         img = tex
         tu = u_f
         tv = np.float32(1.0) - v_f
-    row_nz, col_nz, all_opaque = _tex_alpha_info(img)
-    if all_opaque:
-        return 0, len(u_f), 0, len(v_f), True
+    row_nz, col_nz, no_zero_alpha, all_opaque = _tex_alpha_info(img)
+    if no_zero_alpha:
+        return 0, len(u_f), 0, len(v_f), True, all_opaque
     if not row_nz.any():
         return None
     h, w = img.shape[:2]
@@ -1003,7 +1009,7 @@ def _crop_sep_uv_by_alpha(tex, u_f: np.ndarray, v_f: np.ndarray):
     vy = np.flatnonzero(row_nz[y0] | row_nz[y1])
     if not len(vy):
         return None
-    return int(vx[0]), int(vx[-1]) + 1, int(vy[0]), int(vy[-1]) + 1, False
+    return int(vx[0]), int(vx[-1]) + 1, int(vy[0]), int(vy[-1]) + 1, False, False
 
 
 def _layer_bytes(layer) -> int:
@@ -1291,7 +1297,7 @@ class Canvas:
         crop = _crop_sep_uv_by_alpha(tex, u_f, v_f)
         if crop is None:
             return True
-        ux0, ux1, uy0, uy1, all_opaque = crop
+        ux0, ux1, uy0, uy1, _no_zero_alpha, all_opaque = crop
         if self.square_mesh_alpha and not (op_a == 1.0 and all_opaque):
             return False
         if ux0 > 0 or ux1 < len(u_f):
@@ -1358,7 +1364,7 @@ class Canvas:
         crop = _crop_sep_uv_by_alpha(tex, u_f, v_f)
         if crop is None:
             return ("empty",)
-        ux0, ux1, uy0, uy1, all_opaque = crop
+        ux0, ux1, uy0, uy1, _no_zero_alpha, all_opaque = crop
         if ux0 > 0 or ux1 < len(u_f):
             u_f = u_f[ux0:ux1]
             nx0 += ux0
@@ -1478,7 +1484,7 @@ class Canvas:
         if op_a == 0.0:
             return ("empty",)
         can_accel = not self.square_mesh_alpha or (
-            op_a == np.float32(1.0) and (tex is None or _tex_alpha_info(tex[1] if isinstance(tex, tuple) else tex)[2])
+            op_a == np.float32(1.0) and (tex is None or _tex_alpha_info(tex[1] if isinstance(tex, tuple) else tex)[3])
         )
         if can_accel:
             from dsfforza import _accel

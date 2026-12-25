@@ -859,14 +859,38 @@ CLEAR_GAUGE_GLASS = {
     3179414405: 1.0,
 }
 
+# gls_ch2glossopacityemissive CBMP bytes 0, 16, 20, 24 and 28 in pass 0x3c.
+# In gls_ch2glossopacityemissiveCarLightScenario.pc.pso (L535-544, L2616-2620),
+# CB0[0][0].xyz is tint, CB0[0][1].y is opacity (0.02), and CB0[0][1].z is the
+# shatter threshold (0.5 -> undamaged r1.w=0.02, o1.xyz=(1-0.02)*tint*(1-F)).
+# CB0[0][2..3] are unread in the CarLightScenario PS (#1029).
+CLEAR_GAUGE_GLASS_CH2 = {
+    GLASS_TINT: (1.0, 1.0, 1.0, 1.0),
+    1087173465: 0.25,
+    3255745165: float(np.float32(0.02)),
+    4193360806: 0.5,
+    2807857874: 1.0,
+}
+
+
+def _clear_gauge_glass(mat, render_pass: int | None) -> bool:
+    shader = mat.params.shader_name
+    params = mat.params.parameters
+    if render_pass == 0x1C and shader == "int_simpleglass":
+        return {key: getattr(p, "value", None) for key, p in params.items()} == CLEAR_GAUGE_GLASS
+    if render_pass == 0x3C and shader == "gls_ch2glossopacityemissive":
+        return all(
+            key in params and getattr(params[key], "value", None) == value
+            for key, value in CLEAR_GAUGE_GLASS_CH2.items()
+        )
+    return False
+
 
 def driver_binding(kind, part, mat, name, tech, *, render_pass=None):
     if (
         (kind, part) in (("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod"))
         and tech == "interior"
-        and render_pass == 0x1C
-        and mat.params.shader_name == "int_simpleglass"
-        and {key: getattr(p, "value", None) for key, p in mat.params.parameters.items()} == CLEAR_GAUGE_GLASS
+        and _clear_gauge_glass(mat, render_pass)
     ):
         # Surface only. Keep the chassis link in glass_link, independent
         # of the windscreen's crack state. The exterior keeps its own role.
@@ -1748,21 +1772,29 @@ def popups(z, pivots):
         inv = np.linalg.inv(origin)
         rot = []
         disp = []
+        prev_rv = np.zeros(3)
         ticks = round(seconds * active_aero._TICKS)
         if ticks <= 0:
             raise ValueError("Expected a positive headlamp clip duration")
         for i in range(ticks + 1):
             t = i / active_aero._TICKS
+            if i == 0:
+                zero = panel_animation.Key(0.0, 0.0, 0.0, 0.0)
+                disp.append(zero)
+                rot.append(zero)
+                continue
             pose = track.matrix(seconds * i / ticks)
-            # The mesh pivot is the first pose's origin. Send its movement
-            # in the same reflected file basis as the relative rotation.
-            movement = basis[:3, :3] @ (pose[:3, 3] - origin[:3, 3])
+            # The mesh pivot is the first pose's origin. Convert its Forza-space
+            # movement into DSF vehicle space with active_aero._AXES, matching _rotvec.
+            movement = active_aero._AXES @ (basis[:3, :3] @ (pose[:3, 3] - origin[:3, 3]))
             matrix = basis @ pose @ inv @ basis
             rv = active_aero._rotvec(matrix)
             if rv is None:
                 raise ValueError("lamp rotation")
-            disp.append(panel_animation.Key(*movement, t))
-            rot.append(panel_animation.Key(*rv, t) if i else disp[-1])
+            rv = active_aero._align_rotvec(prev_rv, rv)
+            prev_rv = rv
+            disp.append(panel_animation.Key(float(movement[0]), float(movement[1]), float(movement[2]), t))
+            rot.append(panel_animation.Key(float(rv[0]), float(rv[1]), float(rv[2]), t))
         tracks[name] = (
             pivots[name],
             panel_animation.Track(panel_animation.POPUP_HEADLAMP, tuple(disp), tuple(rot), active_aero._ZERO_TAIL),
@@ -2234,8 +2266,10 @@ def read_car(cars, folder, spec, *, layout=None):
     w_r, r_r = _nominal_tyre(spec.rear_tyre or spec.tyre)
     cabin_list = list(cabin.values())
     rake = _rake_pose(layout, r_f, r_r)
-    if rake is not None:
+    rake_pose = None
+    if rake is not None and abs(rake[2]) > 1e-6:
         _apply_rake_pitch(body, cabin_list, backing, dials, tracks, rake[0], rake[1], rake[2], door_hinges=door_hinges)
+        rake_pose = (rake[0], rake[1], rake[2])
     inputs = SceneInputs(
         cabin_list,
         dials,
@@ -2247,6 +2281,7 @@ def read_car(cars, folder, spec, *, layout=None):
         door_bones=frozenset(door_bones),
         door_hinges=door_hinges,
         right_spinners=right_spinners,
+        rake_pose=rake_pose,
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:

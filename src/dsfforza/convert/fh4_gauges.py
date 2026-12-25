@@ -335,7 +335,7 @@ def _page_context(page: ET.Element):
             controlled_sbs.add(match.group(1).strip())
     all_targets = {v for e in page.iter() for k, v in e.items() if k.endswith("TargetName")}
     active_zero_targets: set[str] = set()
-    geom_targets: set[str] = set()
+    geom_props: dict[str, set[str]] = {}
     for sb in page.findall(f".//{_UI}Storyboard"):
         is_controlled = sb.get(f"{_X}Key", "") in controlled_sbs
         for e in sb.iter():
@@ -344,10 +344,10 @@ def _page_context(page: ET.Element):
                 continue
             prop = e.get("Storyboard.TargetProperty", "")
             if prop not in ("(UIElement.Opacity)", "(UIElement.Visibility)"):
-                geom_targets.add(target)
+                geom_props.setdefault(target, set()).add(prop)
             if is_controlled or not _opacity_ends_zero(e):
                 active_zero_targets.add(target)
-    return styles, all_targets, active_zero_targets, geom_targets
+    return styles, all_targets, active_zero_targets, set(geom_props), geom_props
 
 
 def _gear_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> list[tuple[int, int, int]] | None:
@@ -559,6 +559,7 @@ class _GearEvalState:
     all_targets: set[str]
     controlled_targets: set[str]
     geom_targets: set[str]
+    geom_props: dict[str, set[str]]
     resolve: object
     gear_char: str
     rgb: np.ndarray | None = None
@@ -568,6 +569,69 @@ class _GearEvalState:
         self.gear_blocks = []
 
 
+_RECT_PAINT_CHILDREN = frozenset({f"{_UI}Rectangle.Fill", f"{_UI}Rectangle.OpacityMask"})
+_RECT_X_PROPS = ("(ScaleTransform.ScaleX)", "(TranslateTransform.X)")
+_RECT_Y_PROPS = ("(ScaleTransform.ScaleY)", "(TranslateTransform.Y)")
+
+
+def _rect_render_transform(rt: ET.Element) -> tuple[float, float, float, float] | None:
+    """Return (sx, sy, tx, ty) for an axis-aligned scale/translate RenderTransform, else None."""
+    sx, sy, tx, ty = 1.0, 1.0, 0.0, 0.0
+    for el in rt.iter():
+        etag = el.tag.split("}")[-1]
+        if etag == "ScaleTransform":
+            if float(el.get("CenterX", 0)) != 0.0 or float(el.get("CenterY", 0)) != 0.0:
+                return None
+            sx *= float(el.get("ScaleX", 1))
+            sy *= float(el.get("ScaleY", 1))
+        elif etag == "TranslateTransform":
+            tx += float(el.get("X", 0))
+            ty += float(el.get("Y", 0))
+        elif etag in ("RotateTransform", "SkewTransform"):
+            if any(float(v) != 0.0 for v in el.attrib.values()):
+                return None
+        elif etag not in ("Rectangle.RenderTransform", "TransformGroup"):
+            return None
+    if not all(math.isfinite(v) for v in (sx, sy, tx, ty)):
+        return None
+    return sx, sy, tx, ty
+
+
+def _rect_outside_crop(
+    node: ET.Element, rx: float, ry: float, rw: float, rh: float, name: str, st: _GearEvalState
+) -> bool:
+    """True when a Rectangle cannot reach `st.box_n`, accounting for RenderTransform and Storyboards."""
+    nx0, ny0, nx1, ny1 = st.box_n
+    props = st.geom_props.get(name, ())
+    rt = None
+    for child in node:
+        if child.tag == f"{_UI}Rectangle.RenderTransform":
+            if rt is not None:
+                return False
+            rt = child
+        elif child.tag not in _RECT_PAINT_CHILDREN:
+            return False
+    if "Stroke" in node.attrib:
+        return False
+    if rt is None and not props:
+        return rx + rw <= nx0 or rx >= nx1 or ry + rh <= ny0 or ry >= ny1
+    vals = _rect_render_transform(rt) if rt is not None else (1.0, 1.0, 0.0, 0.0)
+    if vals is None:
+        return False
+    sx, sy, tx, ty = vals
+    if not props:
+        if sx == 1.0 and sy == 1.0:
+            return rx + tx + rw <= nx0 or rx + tx >= nx1 or ry + ty + rh <= ny0 or ry + ty >= ny1
+        if sy == 1.0 and ty == 0.0 and (ry + rh <= ny0 or ry >= ny1):
+            return True
+        return sx == 1.0 and tx == 0.0 and (rx + rw <= nx0 or rx >= nx1)
+    if sy == 1.0 and ty == 0.0 and all(p.endswith(_RECT_X_PROPS) for p in props):
+        return ry + rh <= ny0 or ry >= ny1
+    if sx == 1.0 and tx == 0.0 and all(p.endswith(_RECT_Y_PROPS) for p in props):
+        return rx + rw <= nx0 or rx >= nx1
+    return False
+
+
 def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
     nx0, ny0, nx1, ny1 = st.box_n
     ox, oy, x_end, y_end = st.crop_s
@@ -575,11 +639,13 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
         return False
-    ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
-    if ex0 >= ex1 or ey0 >= ey1:
+    if _rect_outside_crop(node, rx, ry, rw, rh, name, st):
         return True
     if name in st.all_targets or len(node):
         return False
+    ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
+    if ex0 >= ex1 or ey0 >= ey1:
+        return True
     col = _xaml_colour(node.get("Fill"))
     if col is None:
         return False
@@ -604,7 +670,12 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
     if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
         return False
     if len(node):
+        props = st.geom_props.get(name, ())
+        if any(not p.endswith("(RotateTransform.Angle)") for p in props):
+            return False
         return _rotated_image_outside(node, rx, ry, rw, rh, st.box_n)
+    if name in st.geom_targets:
+        return False
     ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
     if ex0 >= ex1 or ey0 >= ey1:
         return True
@@ -640,7 +711,11 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     if not all(math.isfinite(v) for v in (left, top, w, sz, sx, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
         return False
     rto_centre = _is_centre_origin(rto)
-    if not other and _text_outside_crop(left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_centre):
+    if (
+        name not in st.geom_targets
+        and not other
+        and _text_outside_crop(left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_centre)
+    ):
         return True
     if name in st.all_targets or other or skew_x != 0.0 or (sx != 1.0 and not rto_centre):
         return False
@@ -753,7 +828,7 @@ def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, t
     if (lo_n < 0).any() or (hi_n > _PAGE).any():
         return None
     (root,) = page.findall(_UI + "Canvas")
-    styles, all_targets, controlled_targets, geom_targets = _page_context(page)
+    styles, all_targets, controlled_targets, geom_targets, geom_props = _page_context(page)
     for scale in (1.0, 0.5):
         xmin_s, ymin_s = float(lo_n[0] * scale), float(lo_n[1] * scale)
         xmax_s, ymax_s = float(hi_n[0] * scale), float(hi_n[1] * scale)
@@ -769,7 +844,7 @@ def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, t
         box_n = (int(ox / scale), int(oy / scale), int(x_end / scale), int(y_end / scale))
         crop_s = (ox, oy, x_end, y_end)
         probe = _GearEvalState(
-            crop_s, box_n, scale, font, styles, all_targets, controlled_targets, geom_targets, resolve, "1"
+            crop_s, box_n, scale, font, styles, all_targets, controlled_targets, geom_targets, geom_props, resolve, "1"
         )
         if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.gear_blocks) != 1:
             continue
@@ -780,7 +855,17 @@ def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, t
         tiles = []
         for ch in _GEAR_CHARS:
             st = _GearEvalState(
-                crop_s, box_n, scale, font, styles, all_targets, controlled_targets, geom_targets, resolve, ch
+                crop_s,
+                box_n,
+                scale,
+                font,
+                styles,
+                all_targets,
+                controlled_targets,
+                geom_targets,
+                geom_props,
+                resolve,
+                ch,
             )
             if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
                 tiles = []

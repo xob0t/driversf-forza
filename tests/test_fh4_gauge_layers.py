@@ -555,3 +555,110 @@ class LiveGearIslandTests(unittest.TestCase):
         self.assertIsNone(
             self._find(self._build_xaml(include_static=False, startup_end_opacity="1"), with_capture=False)
         )
+
+    def test_rejects_off_crop_transformed_or_storyboard_animated_elements(self):
+        # #1063: _eval_rect, _eval_image, and _eval_text must not trust static outside-crop
+        # bounds when an element has a RenderTransform or geometry Storyboard that can move it
+        # into the gear crop (x=798..914, y=382..492), while keeping safe off-crop needles and
+        # strictly axis-separated bars (MX-5 Needle_Fuel, F430/MC12 Fuel_Fill).
+        def with_extra(node_xml, sb_xml=""):
+            page = self._build_xaml(include_static=False)
+            if sb_xml:
+                res = page.find("{*}Page.Resources")
+                res.append(
+                    ElementTree.fromstring(
+                        sb_xml.replace(
+                            "<Storyboard",
+                            '<Storyboard xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"',
+                        )
+                    )
+                )
+            root = page.find("{*}Canvas")
+            root.append(
+                ElementTree.fromstring(
+                    node_xml.replace(
+                        "<",
+                        "<",
+                        1,
+                    )
+                )
+            )
+            return page
+
+        ns_attrs = (
+            'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" '
+            'xmlns:f="clr-namespace:ForzaUI"'
+        )
+        # 1. Rectangle translated into the gear crop by RenderTransform -> rejected.
+        rect_xform = (
+            f'<Rectangle {ns_attrs} x:Name="MovedRect" Fill="Red" Canvas.Left="0" Canvas.Top="400" Width="50" Height="50">'
+            '<Rectangle.RenderTransform><TranslateTransform X="820"/></Rectangle.RenderTransform></Rectangle>'
+        )
+        self.assertIsNone(self._find(with_extra(rect_xform), with_capture=False))
+
+        # 2. Rectangle with rest box outside crop targeted by Canvas.Left Storyboard -> rejected.
+        rect_anim = f'<Rectangle {ns_attrs} x:Name="AnimRect" Fill="Red" Canvas.Left="0" Canvas.Top="400" Width="50" Height="50"/>'
+        sb_rect = (
+            '<Storyboard x:Key="MoveRect"><DoubleAnimation Storyboard.TargetName="AnimRect" '
+            'Storyboard.TargetProperty="(Canvas.Left)" To="820"/></Storyboard>'
+        )
+        self.assertIsNone(self._find(with_extra(rect_anim, sb_rect), with_capture=False))
+
+        # 3. Image with RenderTransform targeted by TranslateTransform.X Storyboard -> rejected.
+        img_xform_anim = (
+            f'<Image {ns_attrs} x:Name="SlideNeedle" Source="game:/media/cars/TEST/UI/Art.png" Stretch="Fill" '
+            'Canvas.Left="10" Canvas.Top="400" Width="10" Height="10" RenderTransformOrigin="0.5,0.5">'
+            '<Image.RenderTransform><TransformGroup><RotateTransform Angle="10"/><TranslateTransform/></TransformGroup>'
+            "</Image.RenderTransform></Image>"
+        )
+        sb_img_slide = (
+            '<Storyboard x:Key="Slide"><DoubleAnimation Storyboard.TargetName="SlideNeedle" '
+            'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[1].(TranslateTransform.X)" To="820"/></Storyboard>'
+        )
+        self.assertIsNone(self._find(with_extra(img_xform_anim, sb_img_slide), with_capture=False))
+
+        # 4. Untransformed Image targeted by Canvas.Left Storyboard -> rejected.
+        img_anim = (
+            f'<Image {ns_attrs} x:Name="AnimImg" Source="game:/media/cars/TEST/UI/Art.png" Stretch="Fill" '
+            'Canvas.Left="10" Canvas.Top="400" Width="10" Height="10"/>'
+        )
+        sb_img_left = (
+            '<Storyboard x:Key="MoveImg"><DoubleAnimation Storyboard.TargetName="AnimImg" '
+            'Storyboard.TargetProperty="(Canvas.Left)" To="820"/></Storyboard>'
+        )
+        self.assertIsNone(self._find(with_extra(img_anim, sb_img_left), with_capture=False))
+
+        # 5. Off-crop FastTextBlock targeted by Canvas.Left Storyboard -> rejected.
+        txt_anim = (
+            f'<f:FastTextBlock {ns_attrs} x:Name="AnimText" Text="0" Canvas.Left="10" Canvas.Top="10" '
+            'Width="40" FontSize="20" FontFamily="DG2_LCD" Foreground="White"/>'
+        )
+        sb_txt = (
+            '<Storyboard x:Key="MoveTxt"><DoubleAnimation Storyboard.TargetName="AnimText" '
+            'Storyboard.TargetProperty="(Canvas.Left)" To="820"/></Storyboard>'
+        )
+        self.assertIsNone(self._find(with_extra(txt_anim, sb_txt), with_capture=False))
+
+        # 6. Positive controls: pure RotateTransform.Angle needle proven outside crop for all
+        # angles (MX-5 Needle_Fuel) and Y-separated X-only bar (F430/MC12 Fuel_Fill) stay accepted.
+        sb_img_rot = (
+            '<Storyboard x:Key="Rot"><DoubleAnimation Storyboard.TargetName="SlideNeedle" '
+            'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[0].(RotateTransform.Angle)" To="180"/></Storyboard>'
+        )
+        self.assertIsNotNone(self._find(with_extra(img_xform_anim, sb_img_rot), with_capture=False))
+
+        fuel_bar = (
+            f'<Rectangle {ns_attrs} x:Name="Fuel_Fill" Fill="#FF8AC90D" Canvas.Left="22" Canvas.Top="600" '
+            'Width="20" Height="50" RenderTransformOrigin="0.5,0.5">'
+            "<Rectangle.RenderTransform><TransformGroup><ScaleTransform/><TranslateTransform/></TransformGroup>"
+            "</Rectangle.RenderTransform></Rectangle>"
+        )
+        sb_fuel = (
+            '<Storyboard x:Key="Fuel"><DoubleAnimation Storyboard.TargetName="Fuel_Fill" '
+            'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[0].(ScaleTransform.ScaleX)" To="5"/>'
+            '<DoubleAnimation Storyboard.TargetName="Fuel_Fill" '
+            'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[1].(TranslateTransform.X)" To="50"/></Storyboard>'
+        )
+        self.assertIsNotNone(self._find(with_extra(fuel_bar, sb_fuel), with_capture=False))

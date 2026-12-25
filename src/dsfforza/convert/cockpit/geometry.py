@@ -1640,11 +1640,15 @@ def eye_anchor(
     gamedbs: list[Path],
     header_midpoint: tuple[float, float, float] | None = None,
     wheel: Wheel | None = None,
+    *,
+    rake_pose: tuple[float, float, float] | None = None,
 ) -> tuple[tuple[float, float, float], str]:
     """Forza cockpit camera anchor in carbin space (front -z).
     CCamDriver::vt[27] (FM4 0x8267ce90 via CCar+0x24::vt[7](9), FH1 0x8284cdf8 via
     CCar+0x28::vt[7](9)) reads CarPartPositions[PartId=9] (loaded by FM4 0x823c3be0). Falls back to the
-    carbin header's CDriverControls hand-outer midpoint, then wheel.centre for stubs."""
+    carbin header's CDriverControls hand-outer midpoint, then wheel.centre for stubs.
+    When `rake_pose = (y_pivot, mid_z, theta)` is supplied (FH4 axle-pivot rake pitch),
+    the unpitched database coordinate is pitched to match the cabin geometry."""
     for db in gamedbs:
         if not db or not Path(db).exists():
             continue
@@ -1665,7 +1669,13 @@ def eye_anchor(
             # FH1 placeholder/traffic cars (13 rows, e.g. BUS_TOUR_12, AUD_A4Avant_04)
             # carry an empty (0, 0, 0) PartId=9 entry; fall back to header/wheel.centre.
             if x != 0.0 or y != 0.0 or z != 0.0:
-                return (x, y, -z), f"{Path(db).name} CarPartPositions[9]"
+                pt = (x, y, -z)
+                if rake_pose is not None and abs(rake_pose[2]) > 1e-6:
+                    y_pivot, mid_z, theta = rake_pose
+                    c, s = math.cos(theta), math.sin(theta)
+                    dy, dz = pt[1] - y_pivot, pt[2] - mid_z
+                    pt = (pt[0], y_pivot + dy * c + dz * s, mid_z - dy * s + dz * c)
+                return pt, f"{Path(db).name} CarPartPositions[9]"
     if header_midpoint is not None:
         return header_midpoint, "cockpit header CDriverControls midpoint"
     if wheel is not None:

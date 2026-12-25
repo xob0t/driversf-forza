@@ -1226,6 +1226,34 @@ def _probe_size_upper(
     return mdxn_upper, read_size(interior, vehc_upper)
 
 
+def _plan_chase_solids(t, texturing, current, chase_current, needle_colours, *, packed: bool):
+    """Compute chase cabin flats/swatches against `t` and ensure every required solid key is packed.
+
+    When `t.add_extra_solids(extra)` returns False (because `t._has_art` is True), replanning `t`
+    with the extra solids can drop trim-art regions under ART_MIN_SCALE_SHARE; recompute flats and
+    swatches against the replanned `t` until every key needed by `ChaseBinding` is in `t.solids`.
+    """
+    from dsfforza.convert.cockpit.chase import chase_flats, chase_swatches
+
+    needed_extra: dict = {}
+    while True:
+        flats = chase_flats(t, chase_current)
+        swatches = chase_swatches(t, chase_current)
+        extra = {
+            k: k[1:] for k in (*flats.values(), *(v for v in swatches.values() if v is not None)) if k not in t.solids
+        }
+        if not extra:
+            break
+        if t.add_extra_solids(extra):
+            packed = True
+            break
+        needed_extra.update(extra)
+        t = texturing()
+        t.plan(current, {0}, extra_solids={**needle_colours, **needed_extra})
+        packed = True
+    return t, flats, swatches, packed
+
+
 def convert_interior(
     stream,
     interior,
@@ -1710,20 +1738,9 @@ def convert_interior(
         flats, swatches = {}, {}
         packed = is_last
         if chase_current:
-            from dsfforza.convert.cockpit.chase import chase_flats, chase_swatches
-
-            flats = chase_flats(t, chase_current)
-            swatches = chase_swatches(t, chase_current)
-            extra = {
-                k: k[1:]
-                for k in (*flats.values(), *(v for v in swatches.values() if v is not None))
-                if k not in t.solids
-            }
-            if extra:
-                if not t.add_extra_solids(extra):
-                    t = texturing()
-                    t.plan(current, {0}, extra_solids={**needle_colours, **extra})
-                packed = True
+            t, flats, swatches, packed = _plan_chase_solids(
+                t, texturing, current, chase_current, needle_colours, packed=packed
+            )
         if not packed:
             t.solids = {}
             t._pack()

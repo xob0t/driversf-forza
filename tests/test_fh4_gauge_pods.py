@@ -132,3 +132,34 @@ class GaugePod(unittest.TestCase):
         ):
             with patch.object(obj, field, value):
                 self.assertEqual(read(cluster, dash), ["interior", "interior", "glass", "glass"])
+
+    def test_ch2_gloss_opacity_emissive_cluster_and_pod_covers(self):
+        # #1029: gls_ch2glossopacityemissive (pass 0x3c) with CLEAR_GAUGE_GLASS_CH2
+        # on Gauges/glassgaugecluster (Baja Truck, Blower, Nova SS) and Dash/glassgaugepod
+        # (EAE Speedster) maps to driver-only glass while exterior stays interior.
+        for kind in ("Gauges", "Dash"):
+            item = cover(kind)
+            item[1].meshes[0].render_pass = 0x3C
+            mat = item[1].materials[0]
+            mat.name = "glass_clear|glassgaugecluster_a" if kind == "Gauges" else "plastic_lgl"
+            mat.params.shader_name = "gls_ch2glossopacityemissive"
+            # Include unread CB0[0][2..3] scalars and TXMP entries matching stock FH4 materials.
+            mat.params.parameters = {
+                **{k: Obj(value=v) for k, v in fh4.CLEAR_GAUGE_GLASS_CH2.items()},
+                745336678: Obj(value=1.0),
+                2839033447: Obj(value=2.2282609939575195),
+                3248323409: Obj(value=True),
+                99535750: Obj(path="Game:\\Media\\cars\\_library\\textures\\mudfx.swatchbin"),
+            }
+            self.assertEqual(read(item), ["interior", "glass"])
+            # Unread CB0[0][3].x flag (False on CHE_NovaSS_69) must not block classification.
+            mat.params.parameters[3248323409] = Obj(value=False)
+            self.assertEqual(read(item), ["interior", "glass"])
+            # Mutating any shader-read CB0[0][0..1] parameter or pass rejects glass classification.
+            for key in fh4.CLEAR_GAUGE_GLASS_CH2:
+                with patch.dict(mat.params.parameters, {key: Obj(value=0.0)}):
+                    self.assertEqual(read(item), ["interior", "interior"])
+            item[1].meshes[0].render_pass = 0x1C
+            self.assertEqual(read(item), ["interior", "interior"])
+            item[1].meshes[0].render_pass = 0x11
+            self.assertEqual(read(item), ["interior", "interior"])

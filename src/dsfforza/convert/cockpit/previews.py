@@ -53,18 +53,24 @@ def _entry_triangles(
 
     _, mesh = vm.load(archive, vehc_index)
     textures, materials = {}, {}
-    if textured:
+    dials_uid: bytes | None = None
+    if textured or instruments is not None:
         with archive.open("rb") as stream:
             root = read_chunk(stream, 0)
-            for i in range(max(0, vehc_index - 2), min(len(root.entries), vehc_index + 3)):
-                if root.entries[i].tag != "VEHC":
-                    continue
-                for e in child(child(root.entries[i], "MDXN"), "DRSP").children:
-                    if e.tag == "TEXC":
-                        textures[payload(stream, child(e, "UIDC"))[:8]] = decode_dds(payload(stream, child(e, "DXTC")))
-                    elif e.tag == "MACO":
-                        info = dm.material_info(stream, e)
-                        materials[info["uid"]] = info
+            if instruments is not None:
+                dials_uid = dials_material(stream, root.entries[vehc_index])
+            if textured:
+                for i in range(max(0, vehc_index - 2), min(len(root.entries), vehc_index + 3)):
+                    if root.entries[i].tag != "VEHC":
+                        continue
+                    for e in child(child(root.entries[i], "MDXN"), "DRSP").children:
+                        if e.tag == "TEXC":
+                            textures[payload(stream, child(e, "UIDC"))[:8]] = decode_dds(
+                                payload(stream, child(e, "DXTC"))
+                            )
+                        elif e.tag == "MACO":
+                            info = dm.material_info(stream, e)
+                            materials[info["uid"]] = info
     subs = vm.lod_submodels(mesh, mask) if mask is not None else mesh.submodels
     flags = {n: x for part in mesh.parts for lod in part.lods for n, x in zip(lod.submodels, lod.extra)}
     out = []
@@ -74,12 +80,13 @@ def _entry_triangles(
         info = materials.get(sub.material)
         tex = textures.get(next(iter(info["textures"]))) if info and info["textures"] else None
         colour = flat or dm.FLAT.get(sub.material.hex(), (150, 150, 160))
-        needle = instruments is not None and vb_needle(mesh, sub)
+        needle = instruments is not None and dials_uid is not None and vb_needle(mesh, sub, dials_uid)
         for vb, tri in vm.triangles(mesh, sub):
             pts = [vm.position(vb, i) for i in tri]
             if needle:
+                e8 = vb.element(8)
                 for k, i in enumerate(tri):
-                    turn = instruments.get(int(round(vb.read(vb.element(8), i)[2])))
+                    turn = instruments.get(int(round(vb.read(e8, i)[2])))
                     if turn:
                         pts[k] = rotate_about(pts[k], turn[0], turn[1], turn[2])
             uvs = [vb.read(vb.element(8), i)[:2] for i in tri] if tex else None
@@ -87,9 +94,14 @@ def _entry_triangles(
     return out
 
 
-def vb_needle(mesh, sub) -> bool:
+def vb_needle(mesh, sub, dials_uid: bytes | None = None) -> bool:
+    if dials_uid is not None and sub.material != dials_uid:
+        return False
     vb = mesh.vertex_buffers.get(sub.vertex_buffer)
-    return bool(vb and vb.stride in (16, 20) and vb.element(8))
+    e8 = vb.element(8) if vb else None
+    return bool(
+        vb and vb.stride in (16, 20) and e8 is not None and e8.name_hash == DASHBOARD_INSTRUMENT and e8.components >= 3
+    )
 
 
 def dials_material(stream, interior) -> bytes | None:
