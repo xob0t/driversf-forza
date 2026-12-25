@@ -1,10 +1,11 @@
-"""Optional native accelerator (`dsff_accel.dll` on 64-bit Windows, `dsff_accel.so` on Emscripten wasm32).
+"""Optional native accelerator (`dsff_accel.dll` on 64-bit Windows, `libdsff_accel.so` on Linux x86_64, `dsff_accel.so` on Emscripten wasm32).
 
-Built by `tools/accel/build.ps1` (MSVC x64) or `tools/accel/build-wasm.ps1` / `build-wasm.sh`
-(Emscripten 5.0.3 SIDE_MODULE). Every kernel matches the pure-Python/NumPy implementation
-bit-for-bit under strict IEEE-754 semantics (`/fp:precise` or `-fno-fast-math -ffp-contract=off`).
-If the library is missing, wrong architecture, ABI-mismatched, or disabled via
-`DSFFORZA_NO_ACCEL=1`, `load()` returns `None` and callers fall back transparently to Python/NumPy.
+Built by `tools/accel/build.ps1` (MSVC x64), `tools/accel/build-linux.sh` (GCC/Clang Linux x86_64),
+or `tools/accel/build-wasm.ps1` / `build-wasm.sh` (Emscripten 5.0.3 SIDE_MODULE). Every kernel
+matches the pure-Python/NumPy implementation bit-for-bit under strict IEEE-754 semantics
+(`/fp:precise` or `-fno-fast-math -ffp-contract=off`). If the library is missing, wrong
+architecture, ABI-mismatched, or disabled via `DSFFORZA_NO_ACCEL=1`, `load()` returns `None` and
+callers fall back transparently to Python/NumPy.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import ctypes
 import hashlib
 import json
 import os
+import platform
 import re
 import sys
 import sysconfig
@@ -64,9 +66,27 @@ def _is_emscripten() -> bool:
     return sys.platform == "emscripten"
 
 
+def _is_linux_x86_64() -> bool:
+    return (
+        sys.platform.startswith("linux")
+        and platform.machine().lower() in ("x86_64", "amd64")
+        and ctypes.sizeof(ctypes.c_void_p) == 8
+    )
+
+
 def _is_supported_platform() -> bool:
     ptr_size = ctypes.sizeof(ctypes.c_void_p)
-    return (sys.platform == "win32" and ptr_size == 8) or (sys.platform == "emscripten" and ptr_size == 4)
+    return (
+        (sys.platform == "win32" and ptr_size == 8)
+        or _is_linux_x86_64()
+        or (sys.platform == "emscripten" and ptr_size == 4)
+    )
+
+
+def _wrong_arch_detail() -> str:
+    bits = ctypes.sizeof(ctypes.c_void_p) * 8
+    arch = platform.machine() or "unknown"
+    return f"requires 64-bit Windows, 64-bit Linux x86_64, or Emscripten wasm32 (got {sys.platform} {arch} {bits}-bit)"
 
 
 def _runtime_emscripten_platform() -> str | None:
@@ -80,7 +100,18 @@ def _runtime_emscripten_platform() -> str | None:
 
 
 def _default_lib_name() -> str:
-    return "dsff_accel.so" if _is_emscripten() else "dsff_accel.dll"
+    if _is_emscripten():
+        return "dsff_accel.so"
+    if sys.platform.startswith("linux"):
+        return "libdsff_accel.so"
+    return "dsff_accel.dll"
+
+
+def _is_linux_lib(path: Path) -> bool:
+    name = path.name.lower()
+    if name == "libdsff_accel.so":
+        return True
+    return sys.platform.startswith("linux") and path.suffix.lower() == ".so" and name != "dsff_accel.so"
 
 
 def _display_path(path: Path | None, repo: Path | None = None) -> str:
@@ -108,8 +139,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().upper()
 
 
-def sources_digest(source: Path | None = None, *, wasm: bool = False) -> str:
+def sources_digest(source: Path | None = None, *, wasm: bool = False, linux: bool = False) -> str:
     """SHA-256 digest of `tools/accel/src` (skipping dot-files/dirs) and its build script(s), LF-normalized."""
+    if wasm and linux:
+        raise ValueError("wasm and linux cannot both be True")
     root = (REPO / "tools" / "accel") if source is None else Path(source)
     digest = hashlib.sha256()
     src_dir = root / "src"
@@ -121,7 +154,12 @@ def sources_digest(source: Path | None = None, *, wasm: bool = False) -> str:
         ),
         key=lambda p: p.relative_to(root).as_posix(),
     )
-    scripts = [root / "build-wasm.ps1", root / "build-wasm.sh"] if wasm else [root / "build.ps1"]
+    if wasm:
+        scripts = [root / "build-wasm.ps1", root / "build-wasm.sh"]
+    elif linux:
+        scripts = [root / "build-linux.sh"]
+    else:
+        scripts = [root / "build.ps1"]
     files = [*src_files, *scripts]
     for path in files:
         if not path.is_file():
@@ -132,9 +170,14 @@ def sources_digest(source: Path | None = None, *, wasm: bool = False) -> str:
 
 
 def stamp_path(dll: Path) -> Path:
-    """Build stamp beside the accelerator library: `dsff_accel.build.json` (DLL) or `dsff_accel.wasm.build.json` (WASM)."""
+    """Build stamp beside the accelerator library: `dsff_accel.build.json` (DLL), `libdsff_accel.build.json` (Linux), or `dsff_accel.wasm.build.json` (WASM)."""
     path = Path(dll)
-    name = "dsff_accel.wasm.build.json" if path.suffix.lower() == ".so" else "dsff_accel.build.json"
+    if _is_linux_lib(path):
+        name = "libdsff_accel.build.json"
+    elif path.suffix.lower() == ".so":
+        name = "dsff_accel.wasm.build.json"
+    else:
+        name = "dsff_accel.build.json"
     return path.with_name(name)
 
 
@@ -147,6 +190,19 @@ def read_stamp(dll: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _check_stamp_platform(stamp: dict, *, is_wasm: bool, is_linux: bool) -> str | None:
+    stamp_plat = stamp.get("platform")
+    if not isinstance(stamp_plat, str) or not stamp_plat:
+        return None
+    if is_wasm and _is_emscripten():
+        rt_plat = _runtime_emscripten_platform()
+        if rt_plat is not None and stamp_plat != rt_plat:
+            return f"stamp platform {stamp_plat!r} != runtime {rt_plat!r}"
+    elif is_linux and _is_linux_x86_64() and stamp_plat != "linux_x86_64":
+        return f"stamp platform {stamp_plat!r} != runtime 'linux_x86_64'"
+    return None
+
+
 def check_stamp(
     dll: Path,
     digest: str | None = None,
@@ -154,18 +210,19 @@ def check_stamp(
     repo: Path | None = None,
     abi_ok: bool | None = None,
 ) -> tuple[str, str]:
-    """Validate `dll` against its build stamp (`dsff_accel.build.json` or `dsff_accel.wasm.build.json`).
+    """Validate `dll` against its build stamp (`dsff_accel.build.json`, `libdsff_accel.build.json`, or `dsff_accel.wasm.build.json`).
 
     Returns `(state, detail)` where `state` is one of:
     - `"missing"`: `dll` does not exist
     - `"unverified"`: build stamp JSON is absent
     - `"invalid"`: `abi_ok is False`, stamp JSON is corrupt/non-dict, or stamp ABI != `ABI_VERSION`
-    - `"stale"`: SHA-256 differs from stamp, platform differs on Emscripten, or (in a checkout) `sources` differs
-    - `"current"`: stamp matches SHA-256, `ABI_VERSION`, platform (on Emscripten), and (in a checkout) `tools/accel` sources
+    - `"stale"`: SHA-256 differs from stamp, platform differs, or (in a checkout) `sources` differs
+    - `"current"`: stamp matches SHA-256, `ABI_VERSION`, platform, and (in a checkout) `tools/accel` sources
     """
     dll = Path(dll)
-    is_wasm = dll.suffix.lower() == ".so"
-    label = "WASM module" if is_wasm else "DLL"
+    is_linux = _is_linux_lib(dll)
+    is_wasm = dll.suffix.lower() == ".so" and not is_linux
+    label = "WASM module" if is_wasm else ("shared library" if is_linux else "DLL")
     if not dll.is_file():
         return "missing", f"not found at {_display_path(dll, repo)}"
     if abi_ok is False:
@@ -181,15 +238,13 @@ def check_stamp(
     stamp_sha = stamp.get("sha256")
     if not isinstance(stamp_sha, str) or stamp_sha.upper() != sha256_file(dll):
         return "stale", f"{label} SHA-256 does not match {sp.name}"
-    if is_wasm and _is_emscripten():
-        stamp_plat = stamp.get("platform")
-        rt_plat = _runtime_emscripten_platform()
-        if isinstance(stamp_plat, str) and stamp_plat and rt_plat is not None and stamp_plat != rt_plat:
-            return "stale", f"stamp platform {stamp_plat!r} != runtime {rt_plat!r}"
+    plat_err = _check_stamp_platform(stamp, is_wasm=is_wasm, is_linux=is_linux)
+    if plat_err is not None:
+        return "stale", plat_err
     if digest is None and repo is not None and is_checkout(repo):
         accel_src = Path(repo) / "tools" / "accel"
         if (accel_src / "src").is_dir():
-            digest = sources_digest(accel_src, wasm=is_wasm)
+            digest = sources_digest(accel_src, wasm=is_wasm, linux=is_linux)
     if digest is not None and stamp.get("sources") != digest:
         return "stale", "does not match tools/accel sources"
     return "current", ""
@@ -207,19 +262,27 @@ def stamp_state(
 
 
 def _free_library(lib: ctypes.CDLL) -> None:
-    """Release a loaded Windows DLL handle so failed/probed files are not left locked."""
+    """Release a loaded accelerator library handle so failed/probed files are not left locked or cached."""
     handle = getattr(lib, "_handle", None)
-    if sys.platform != "win32" or not handle:
+    if not handle:
         return
-    try:
-        from ctypes import wintypes
+    if sys.platform == "win32":
+        try:
+            from ctypes import wintypes
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
-        k32.FreeLibrary.restype = wintypes.BOOL
-        k32.FreeLibrary(wintypes.HMODULE(handle))
-    except (OSError, AttributeError, ValueError):
-        pass
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+            k32.FreeLibrary.restype = wintypes.BOOL
+            k32.FreeLibrary(wintypes.HMODULE(handle))
+        except (OSError, AttributeError, ValueError):
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            import _ctypes
+
+            _ctypes.dlclose(handle)
+        except (ImportError, OSError, AttributeError, ValueError):
+            pass
 
 
 def reset() -> None:
@@ -1284,11 +1347,10 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
 def _try_load_dll(path: Path, *, unload: bool) -> tuple[ctypes.CDLL | None, AccelStatus]:
     """Attempt to load `path`, verify its ABI version and exports, and optionally unload it."""
     if not _is_supported_platform():
-        bits = ctypes.sizeof(ctypes.c_void_p) * 8
         return None, AccelStatus(
             state="wrong-arch",
             path=path,
-            detail=f"requires 64-bit Windows or Emscripten wasm32 (got {sys.platform} {bits}-bit)",
+            detail=_wrong_arch_detail(),
         )
     if not path.is_file():
         return None, AccelStatus(state="missing", path=path, detail=f"not found at {_display_path(path)}")
@@ -1328,12 +1390,11 @@ def probe_dll(path: Path) -> AccelStatus:
 
 def _resolve() -> None:
     if not _is_supported_platform():
-        bits = ctypes.sizeof(ctypes.c_void_p) * 8
         _CACHE.append(None)
         _STATUS.append(
             AccelStatus(
                 state="wrong-arch",
-                detail=f"requires 64-bit Windows or Emscripten wasm32 (got {sys.platform} {bits}-bit)",
+                detail=_wrong_arch_detail(),
             )
         )
         return
@@ -1398,9 +1459,46 @@ def _guidance(repo: Path | None, *, verb: str = "Build") -> str:
         if is_checkout(repo):
             return f"{verb} it with tools/accel/build-wasm.ps1 (or build-wasm.sh)"
         return "Ensure plugin/dsff_accel.so is mounted alongside the web builder."
+    if sys.platform.startswith("linux"):
+        if is_checkout(repo):
+            return f"{verb} it with tools/accel/build-linux.sh"
+        return "Ensure plugin/libdsff_accel.so is present alongside the installation."
     if is_checkout(repo):
         return rf"{verb} it with .\tools\accel\build.ps1"
     return r"Check your antivirus quarantine for plugin\dsff_accel.dll or unzip the release archive again."
+
+
+def _stale_warning(st: AccelStatus, repo: Path | None) -> str:
+    loc = _display_path(st.path, repo)
+    if _is_emscripten():
+        if is_checkout(repo):
+            return (
+                f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
+                "rebuild it with tools/accel/build-wasm.ps1 (or build-wasm.sh)"
+            )
+        return (
+            f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
+            "refresh plugin/dsff_accel.so and plugin/dsff_accel.wasm.build.json."
+        )
+    if sys.platform.startswith("linux"):
+        if is_checkout(repo):
+            return (
+                f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
+                "rebuild it with tools/accel/build-linux.sh"
+            )
+        return (
+            f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
+            "rebuild or refresh plugin/libdsff_accel.so and plugin/libdsff_accel.build.json."
+        )
+    if is_checkout(repo):
+        return (
+            f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
+            r"rebuild it with .\tools\accel\build.ps1"
+        )
+    return (
+        f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
+        r"re-extract plugin\dsff_accel.dll and plugin\dsff_accel.build.json from the release archive."
+    )
 
 
 def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str | None:
@@ -1415,26 +1513,7 @@ def warning(st: AccelStatus | None = None, *, repo: Path | None = None) -> str |
             "falling back to pure Python (~5x slower)."
         )
     if st.state == "stale":
-        loc = _display_path(st.path, repo)
-        if _is_emscripten():
-            if is_checkout(repo):
-                return (
-                    f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
-                    "rebuild it with tools/accel/build-wasm.ps1 (or build-wasm.sh)"
-                )
-            return (
-                f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
-                "refresh plugin/dsff_accel.so and plugin/dsff_accel.wasm.build.json."
-            )
-        if is_checkout(repo):
-            return (
-                f"WARNING: native accelerator ({loc}) is stale ({st.detail}); "
-                r"rebuild it with .\tools\accel\build.ps1"
-            )
-        return (
-            f"WARNING: native accelerator ({loc}) failed integrity check ({st.detail}); "
-            r"re-extract plugin\dsff_accel.dll and plugin\dsff_accel.build.json from the release archive."
-        )
+        return _stale_warning(st, repo)
     if st.state == "abi-mismatch":
         return (
             f"WARNING: native accelerator ({lib_name}) is not active "
