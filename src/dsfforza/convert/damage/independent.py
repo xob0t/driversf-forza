@@ -253,7 +253,7 @@ def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
     for node in deferred_hidden:
         next_model += 1
         node.record = replace(node.record, model=next_model)
-    if next_slot >= 32 or next_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
+    if next_slot > 32 or next_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
         raise ValueError("independent panel exceeds slot or damage limit")
     return moved
 

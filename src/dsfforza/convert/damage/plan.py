@@ -106,6 +106,18 @@ _SEAM_FWD13 = tuple(off for off in itertools.product((-1, 0, 1), repeat=3) if of
 _KEEP_HEAD_MOUNT_ROLES = frozenset({37, 50, 51})
 _MOUNT_SKIP_SECTIONS = frozenset({"interior", "steering_wheel", "cagerace"})
 _MOUNT_CHUNK_PAIRS = 65_536
+_FIELD_TOKENS = itertools.count(1)
+
+
+def _field_token(f) -> int | tuple[str, int]:
+    """Monotonic per-instance cache key for a HostField, immune to id() address reuse."""
+    d = getattr(f, "__dict__", None)
+    if d is None:
+        return ("id", id(f))
+    tok = d.get("_cache_token")
+    if tok is None:
+        tok = d["_cache_token"] = next(_FIELD_TOKENS)
+    return tok
 
 
 class _AssignMap(Mapping):
@@ -939,7 +951,7 @@ class DamagePlan:
         else:
             self.forza_box, self.forza_hull_box, self.exposed_boxes = _body_boxes(box_body, place, engine)
             self._grids: dict[tuple, Grid] = {}
-            self._motion: dict = {}  # id(HostField) -> {frozenset of roles: median host border crush}
+            self._motion: dict = {}  # _field_token(HostField) -> {frozenset of roles: median host border crush}
         self._assign: dict[tuple, dict] = {}
         self._members: dict[tuple, dict] = {}
         self.boxes: dict[tuple, list] = defaultdict(list)  # pair -> placed points (finest LOD built)
@@ -1549,7 +1561,7 @@ class DamagePlan:
         """Host part-0 triangles of the allowed panels (paint: only the shared
         paint ones), with cell boxes for _votes and a lazy cell hash grid for _vote."""
         sig = (frozenset(allowed), bool(paint))
-        key = (id(f), sig[0], "tris", sig[1])
+        key = (_field_token(f), sig[0], "tris", sig[1])
         if key not in self._grids:
             f_idx_cache = f.__dict__.setdefault("_tri_index_cache", {})
             if sig in f_idx_cache:
@@ -1648,7 +1660,7 @@ class DamagePlan:
             if sub.lod == lod
             for idx in (getattr(sub, "indices", None),)
         )
-        return ("dmg_assign", id(self.full_field), tuple(id(s) for s in sections), lod, geo_sig)
+        return ("dmg_assign", _field_token(self.full_field), tuple(id(s) for s in sections), lod, geo_sig)
 
     def _assign_cache_get(self, sections, lod: int):
         hc = self._host_cache
@@ -2978,7 +2990,7 @@ class DamagePlan:
     def _border_motion(self, f: HostField) -> dict:
         """{frozenset of the two roles: median crush (m) of the host's vertices
         where panels of those roles meet} over the host's rigid panels."""
-        key = id(f)
+        key = _field_token(f)
         if key in self._motion:
             out = self._motion[key]
             self.report.setdefault(
@@ -3153,7 +3165,7 @@ class DamagePlan:
         panel's, inverse-distance weighted over its nearest vertices in
         normalised coordinates, scaled by the car size ratio."""
         cache = self.__dict__.setdefault("_disp_cache", {})
-        key = (id(f), pair, p)
+        key = (_field_token(f), pair, p)
         if key not in cache:
             src, flip = self._source(f, pair)
             grid = f.by_pair[src] if src is not None else f.all_grid
@@ -3274,7 +3286,7 @@ class DamagePlan:
         """_disp for many (pair, p) at once into its cache (Grid.nearest_arrays per
         host grid; exact math.dist on the k winners matches _disp bit-for-bit)."""
         cache = self.__dict__.setdefault("_disp_cache", {})
-        fid = id(f)
+        fid = _field_token(f)
         groups = defaultdict(dict)  # (source panel, flip) -> {p: [pairs]}
         for pair, p in keys:
             if (fid, pair, p) not in cache:
@@ -3409,10 +3421,11 @@ class DamagePlan:
         lamp: bool = False,
     ):
         """(UV1, host chart) or None."""
+        fid = _field_token(f)
         key = (
-            (id(f), pair, material, p, any_panel, normal, chart, True)
+            (fid, pair, material, p, any_panel, normal, chart, True)
             if lamp
-            else (id(f), pair, material, p, any_panel, normal, chart)
+            else (fid, pair, material, p, any_panel, normal, chart)
         )
         cache = self.__dict__.setdefault("_uv1_cache", {})
         if key not in cache:
@@ -3425,7 +3438,7 @@ class DamagePlan:
         """_uv1 for many (p, pair, material, any_panel, normal, chart[, lamp]) at once into
         its cache (Uv1Field.lookup_many)."""
         cache = self.__dict__.setdefault("_uv1_cache", {})
-        fid = id(f)
+        fid = _field_token(f)
         todo_keys = []
         todo_raw = []
         seen = set()
@@ -3894,7 +3907,7 @@ class DamagePlan:
         points: list = []
         rigid = self._rigid(pair)
         b0_bnd, b1_bnd = self.bound(pair)
-        fid = id(f)
+        fid = _field_token(f)
         parsed_subs, non_seam_pos, non_seam_rc, seam_disp_asks = self._parse_finish_subs(
             builder, subs, pair, rigid=rigid
         )

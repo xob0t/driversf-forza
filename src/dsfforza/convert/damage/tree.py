@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import struct
 from dataclasses import replace
 
@@ -38,14 +39,77 @@ def _move_in_turn(data: bytes, records: list, parent) -> bytes | None:
     return data
 
 
+def _child_phase(rec) -> int:
+    """Child ordering phase matching upvh_writer._check_node: lights (17), gauges (18), others."""
+    kind = struct.unpack_from("<H", rec, 0x08)[0]
+    return 0 if kind == 17 else 1 if kind == 18 else 2
+
+
+def _valid_parent_for(parent_rec, moved_rec) -> bool:
+    p_kind, p_role = struct.unpack_from("<HH", parent_rec, 0x08)
+    if p_kind in (17, 18):
+        return False
+    m_kind = struct.unpack_from("<H", moved_rec, 0x08)[0]
+    if m_kind == 17 and p_kind != 1:
+        return False
+    return not (m_kind == 18 and p_role != 185)
+
+
+def _child_bounds(rest_raw, rest_sub, pp: int, moved_phase: int) -> list[int]:
+    children = []
+    c = pp + 1
+    end = pp + rest_sub[pp]
+    while c < end:
+        children.append(c)
+        c += rest_sub[c]
+    phases = [_child_phase(rest_raw[c]) for c in children]
+    return [
+        children[i] if i < len(children) else end
+        for i in range(len(children) + 1)
+        if (i == 0 or phases[i - 1] <= moved_phase) and (i == len(children) or moved_phase <= phases[i])
+    ]
+
+
+def _collisions(records) -> list[int]:
+    return [c for r in records if (c := struct.unpack_from("<i", r, 0x20)[0]) >= 0]
+
+
+def _part_numbers(records) -> list[tuple[int, int]]:
+    return [
+        (struct.unpack_from("<h", r, 0x34)[0], struct.unpack_from("<h", r, 0x2A)[0])
+        for r in records
+        if struct.unpack_from("<H", r, 0x08)[0] == 1
+    ]
+
+
+def _find_insert_bound(rest_raw, block_raw, bounds: list[int], *, check_pdl: bool) -> int | None:
+    mine = _part_numbers(block_raw)
+    mine_coll = _collisions(block_raw) if check_pdl else []
+    for b in bounds:
+        before, after = _part_numbers(rest_raw[:b]), _part_numbers(rest_raw[b:])
+        if not all(
+            all(v[a] < m[a] for v in before if v[a] >= 0 for m in mine if m[a] >= 0)
+            and all(v[a] > m[a] for v in after if v[a] >= 0 for m in mine if m[a] >= 0)
+            for a in (0, 1)
+        ):
+            continue
+        if mine_coll:
+            before_coll, after_coll = _collisions(rest_raw[:b]), _collisions(rest_raw[b:])
+            if (before_coll and before_coll[-1] <= mine_coll[0]) or (after_coll and after_coll[0] >= mine_coll[-1]):
+                continue
+        return b
+    return None
+
+
 def move_subtree(data: bytes, index: int, parent: int) -> bytes | None:
     """Move record `index` and its subtree to be a child of record `parent` (UPVH
     records are depth-first with subtree sizes). Every vanilla hierarchy numbers its
     part records' transform slots (+0x34) and panel-data indices (+0x2A) in record
     order, and vertices carry those numbers, so the subtree goes between the new
-    parent's children where that order holds; None if there is no such place (a
-    mirror moved under a bonnet after it crashed forceOpenPanels, VM run
-    vm2-20261029-030631)."""
+    parent's children where that order holds (and after leading light/gauge
+    children, without breaking reverse-record PDL collision offsets); None if
+    there is no such place (a mirror moved under a bonnet after it crashed
+    forceOpenPanels, VM run vm2-20261029-030631)."""
     if index <= parent < index + upvh_mod.parse(data).records[index].subtree:
         raise ValueError(f"record {parent} is inside record {index}'s subtree")
     h = upvh_mod.parse(data)
@@ -55,6 +119,8 @@ def move_subtree(data: bytes, index: int, parent: int) -> bytes | None:
     if any(r.type == 2 for r in h.records[index : index + count]):
         raise ValueError(f"record {index}'s subtree holds a wheel (+0x0C bit 1 isn't kept)")
     raw = [bytearray(r.raw) for r in h.records]
+    if not _valid_parent_for(raw[parent], raw[index]):
+        return None
     sub = [r.subtree for r in h.records]
     p = par[index]
     while p is not None:
@@ -71,31 +137,10 @@ def move_subtree(data: bytes, index: int, parent: int) -> bytes | None:
     rest_raw, rest_sub = [raw[i] for i in keep], [sub[i] for i in keep]
     block_raw, block_sub = raw[index : index + count], sub[index : index + count]
     pp = where[parent]
-    bounds, c = [], pp + 1
-    while c < pp + rest_sub[pp]:
-        bounds.append(c)
-        c += rest_sub[c]
-    bounds.append(pp + rest_sub[pp])
-
-    def numbers(records):
-        return [
-            v
-            for r in records
-            if struct.unpack_from("<H", r, 0x08)[0] == 1
-            for v in [(struct.unpack_from("<h", r, 0x34)[0], struct.unpack_from("<h", r, 0x2A)[0])]
-        ]
-
-    mine = numbers(block_raw)
-
-    def fits(b) -> bool:
-        before, after = numbers(rest_raw[:b]), numbers(rest_raw[b:])
-        return all(
-            all(v[a] < m[a] for v in before if v[a] >= 0 for m in mine if m[a] >= 0)
-            and all(v[a] > m[a] for v in after if v[a] >= 0 for m in mine if m[a] >= 0)
-            for a in (0, 1)
-        )
-
-    at = next((b for b in bounds if fits(b)), None)
+    bounds = _child_bounds(rest_raw, rest_sub, pp, _child_phase(block_raw[0]))
+    all_coll = _collisions(raw)
+    check_pdl = len(all_coll) >= 2 and all(a > b for a, b in itertools.pairwise(all_coll))
+    at = _find_insert_bound(rest_raw, block_raw, bounds, check_pdl=check_pdl)
     if at is None:
         return None
     for a in ancestors:
@@ -217,7 +262,7 @@ def _renumber_part_nodes(nodes: list[Node]) -> np.ndarray | None:
         node.record = replace(r, slot=new_slot, model=new_model)
     final_model = _assign_deferred_models(deferred_hidden, next_model, model_map, moved)
     # Shader arrays g_PanelTransforms[32] and g_v4PerPanelData[64]; chassis stays (0, 0).
-    if final_model is None or next_slot >= 32 or final_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
+    if final_model is None or next_slot > 32 or final_model >= 64 or moved[0, 0] != 0 or moved[1, 0] != 0:
         return None
     return moved
 
