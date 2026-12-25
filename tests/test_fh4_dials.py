@@ -194,3 +194,100 @@ class PrintedDials(unittest.TestCase):
         ):
             self.assertFalse(sheet.images)
             self.assertFalse(sheet.counts.get("gayge_001"))
+
+
+class PrivateDials(unittest.TestCase):
+    def setUp(self):
+        self.model = part()[1]
+        self.mesh = self.model.meshes[0]
+        self.mesh.uv_transforms[0] = ((0, 1), (1, -1))
+        self.capacity = fh4.ART["gayge_001"][-2:]
+        self.image = Image.new("RGBA", (1024, 1024))
+
+    def face(self):
+        return fh4_dials.PrivateGauge.from_overflow(self.model, self.mesh, self.image, self.capacity)
+
+    def test_keep_native_map_and_draw_identity(self):
+        for fmt in (71, 72, 98, 99):
+            blocks = (bc1(fmt) if fmt in (71, 72) else texture(fmt))[148:]
+            header = dds.dds_header(1024, 1024, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
+            self.image = fh4_dials.decode_face(header + blocks * (256 * 128), self.capacity)
+            face = self.face()
+            self.assertIs(face.image, self.image)
+            self.assertIs(face.mesh, self.mesh)
+            # Even a structurally identical draw using the same material is unrelated.
+            self.assertIsNone(face.corners(Obj(**vars(self.mesh)), np.zeros((3, 2)), [0, 1, 2]))
+
+    def test_only_a_valid_oversized_window(self):
+        self.assertIsNone(fh4_dials.gauge_window(self.model, self.mesh, self.image.size, self.capacity))
+        self.assertIsNotNone(self.face())
+        self.assertIsNone(fh4_dials.PrivateGauge.from_overflow(self.model, self.mesh, self.image, (2048, 512)))
+        self.mesh.uv_transforms[0] = ((0, 1), (0, 0.5))
+        self.assertIsNotNone(fh4_dials.gauge_window(self.model, self.mesh, self.image.size, self.capacity))
+        self.assertIsNone(self.face())
+        for transform in (None, ((0, 1),), ((0, 1), (0, float("inf")))):
+            self.mesh.uv_transforms[0] = transform
+            self.assertIsNone(self.face())
+        self.mesh.uv_transforms[0] = ((0, 1), (0, 2))
+        self.model.vertex_layouts[0].elements["TEXCOORD0"].format = 16
+        self.assertIsNone(self.face())
+        self.model.vertex_layouts[0].elements["TEXCOORD0"].format = 35
+        self.image = Image.new("RGBA", (512, 1024))
+        self.assertIsNone(self.face())
+        self.image = None
+        self.assertIsNone(self.face())
+
+    def test_index_components_preserve_seams_and_multi_tile_interpolation(self):
+        # Two triangles share only index 2. Index 5 duplicates its UV but
+        # belongs to an independent island with a different integer shift.
+        source = np.array(
+            [
+                (0.875, -28.25),
+                (1.125, -28.25),
+                (1, -27.75),
+                (4.25, -26),
+                (4, -26),
+                (1, -27.75),
+                (1.125, -28.25),
+                (0.875, -28),
+            ]
+        )
+        reader = source * (1, -1) + (0, 1)
+        ids = np.array([[0, 1, 2], [5, 6, 7], [2, 3, 4]])
+        corners = self.face().corners(self.mesh, reader, ids.ravel())
+        shifts = np.array([[3, -27], [1, -28], [3, -27]])
+        np.testing.assert_array_equal(corners, source[ids] - shifts[:, None])
+        np.testing.assert_array_equal(corners[0, 2], corners[2, 0])
+        # The midpoint of the seam edge is still an integer U.
+        self.assertEqual(corners[0, :2, 0].mean(), -2)
+        weights = np.array([0.25, 0.25, 0.5])
+        np.testing.assert_array_equal((weights @ corners) % 1, (weights @ source[ids]) % 1)
+        np.testing.assert_array_equal(reader, source * (1, -1) + (0, 1))
+        # vertex_uv accepts both 1D flat and 2D (T, 3) index arrays.
+        v_flat = self.face().vertex_uv(self.mesh, reader, ids.ravel())
+        v_2d = self.face().vertex_uv(self.mesh, reader, ids)
+        np.testing.assert_array_equal(v_2d, v_flat)
+        np.testing.assert_array_equal(v_2d[ids], corners)
+
+    def test_conflicting_weld_declines_the_face(self):
+        ids = np.array([[9, 5, 12], [12, 5, 88]])
+        corners = np.array([[(0, 0), (0.5, 1), (1, 1)], [(1, 1), (0.5, 1), (1, 0)]], dtype=float)
+        corners[1, 1, 0] = np.nextafter(0.5, 1)
+        vertices, uv = fh4_dials.welded_uv(ids, corners)
+        self.assertEqual(uv.dtype, np.float16)
+        np.testing.assert_array_equal(uv[np.searchsorted(vertices, ids)], corners.astype(np.float16))
+        # Equal wrapped samples at a vertex do not imply equal gradients.
+        corners[1, 0, 0] -= 1
+        self.assertIsNone(fh4_dials.welded_uv(ids, corners))
+        self.assertIsNone(fh4_dials.welded_uv(ids, corners[:1]))
+
+    def test_invalid_source_or_unrepresentable_corners(self):
+        face = self.face()
+        uv = np.zeros((3, 2))
+        for ids in ([], [0, 1], [1, -1, 2], [0, 1, 3], [0.5, 1, 2], [[0], [1], [2]]):
+            self.assertIsNone(face.corners(self.mesh, uv, ids))
+        self.assertIsNone(fh4_dials.welded_uv([[0], [1], [2]], uv[None]))
+        for value in (float("nan"), float("inf"), 200000):
+            uv[0, 0] = value
+            self.assertIsNone(face.corners(self.mesh, uv, [0, 1, 2]))
+            self.assertIsNone(fh4_dials.welded_uv([0, 1, 2], uv[None]))

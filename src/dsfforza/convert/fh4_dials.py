@@ -2,12 +2,14 @@
 
 import io
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
 
 from dsfforza.convert import paint
+from dsfforza.convert.damage.parts import part_components_arrays
+from dsfforza.formats import carbin
 
 
 @dataclass
@@ -83,6 +85,9 @@ class GaugeWindow:
     origin: tuple[int, int]
     size: tuple[int, int]
 
+    def fits(self, capacity):
+        return all(n <= limit for n, limit in zip(self.size, capacity, strict=True))
+
     def repeat(self, image):
         # Repeat texels, never individual vertex UVs. A triangle can cross
         # a seam or span several copies of the same source texel.
@@ -97,7 +102,7 @@ class GaugeWindow:
         return (uv * (1, -1) + (0, 1)) * self.source_size - self.origin
 
 
-def gauge_window(model, mesh, source_size, capacity):
+def _padded_window(model, mesh, source_size):
     """Bound the whole TEXCOORD0 domain without clipping or rescaling."""
     from dsfforza.convert.dsf_materials import ALIGN, PAD
 
@@ -117,6 +122,124 @@ def gauge_window(model, mesh, source_size, capacity):
     before, after = 1 + PAD, 1 + PAD + ALIGN - 1
     lo = np.floor((low - before) / ALIGN) * ALIGN
     hi = np.ceil((high + after) / ALIGN) * ALIGN
-    if not ((low - lo >= before) & (hi - high >= after) & (hi - lo <= capacity)).all():
+    if not ((low - lo >= before) & (hi - high >= after)).all():
         return None
     return GaugeWindow(source_size, tuple(map(int, lo)), tuple(map(int, hi - lo)))
+
+
+def gauge_window(model, mesh, source_size, capacity):
+    window = _padded_window(model, mesh, source_size)
+    if window is not None and window.fits(capacity):
+        return window
+    return None
+
+
+def _triangles(indices):
+    ids = np.asarray(indices)
+    if not ids.size or ids.dtype.kind not in "iu" or ids.min() < 0:
+        return None
+    if ids.size % 3 or ids.shape not in ((ids.size,), (ids.size // 3, 3)):
+        return None
+    return ids.reshape(-1, 3)
+
+
+@dataclass(frozen=True, eq=False)
+class PrivateGauge:
+    """Native t16 for one selected draw. Leave its baseline sheet assignment intact."""
+
+    mesh: object
+    image: Image.Image
+
+    @classmethod
+    def from_overflow(cls, model, mesh, image, capacity):
+        """After plan_gauge's draw, decode_face and inset checks, accept only a size miss."""
+        # Only the native 1024-square t16 maps were verified with both donor
+        # materials and their distinct mip chains (#986).
+        if image is None or image.size != (1024, 1024) or min(capacity) < 1024:
+            return None
+        window = _padded_window(model, mesh, image.size)
+        if window is None or window.fits(capacity):
+            return None
+        return cls(mesh, image)
+
+    def corners(self, mesh, reader_uv, indices):
+        """Return UV0 in original triangle/corner order, before culling or welding."""
+        if mesh is not self.mesh:
+            return None
+        uv = np.asarray(reader_uv, dtype=float)
+        triangles = _triangles(indices)
+        if triangles is None or uv.ndim != 2 or uv.shape[1] != 2 or triangles.max() >= len(uv):
+            return None
+        # Undo the reader's V flip. FH4 t16/s1 and the DSF Interior and
+        # Chassis_LOD1 diffuse samplers all wrap on both axes (GPPM
+        # 4256497666 ss_addressu/v = 0, research/fh4-dials.md and #986).
+        corners = uv[triangles] * (1, -1) + (0, 1)
+        if not np.isfinite(corners).all():
+            return None
+        # One integer translation per indexed component preserves every
+        # interpolated sample and derivative, including seam crossings.
+        # Centre each axis to minimise the largest magnitude for binary16.
+        groups = np.asarray(part_components_arrays(triangles, len(uv)))
+        low = np.full((groups.max() + 1, 2), np.inf)
+        high = -low
+        np.minimum.at(low, groups, corners.min(axis=1))
+        np.maximum.at(high, groups, corners.max(axis=1))
+        corners -= np.rint(low / 2 + high / 2)[groups, None, :]
+        if not (np.abs(corners) <= np.finfo(np.float16).max).all():
+            return None
+        return corners
+
+    def vertex_uv(self, mesh, reader_uv, indices):
+        corners = self.corners(mesh, reader_uv, indices)
+        if corners is None:
+            return None
+        flat = np.asarray(indices).ravel()
+        uv = np.full((len(reader_uv), 2), np.nan)
+        uv[flat] = corners.reshape(-1, 2)
+        if np.array_equal(uv[flat], corners.reshape(-1, 2)):
+            return uv
+        return None
+
+
+@dataclass
+class DialSection(carbin.SubSection):
+    """Track UV0 by original pool index through subsets and the actual DSF weld."""
+
+    vertices: tuple = field(compare=False, repr=False)
+    offset: int = field(compare=False, repr=False)
+    uv: np.ndarray = field(compare=False, repr=False)
+
+    def dial_trace(self, pool, start, source, dest):
+        ids = np.asarray(source).reshape(-1, 3).astype(np.int64) - self.offset
+        uv = None
+        # cutout can copy the list and append decal vertices. Each retained
+        # index must still address the exact object emitted by the importer.
+        if (
+            ids.size
+            and ids.min() >= 0
+            and ids.max() < len(self.uv)
+            and all(pool[i + self.offset] is self.vertices[i] for i in np.unique(ids))
+        ):
+            uv = self.uv[ids]
+        return start, np.asarray(dest).ravel().copy(), uv
+
+
+def welded_uv(indices, corners):
+    """Resolve retained face corners to DSF vertex IDs, or decline a conflicting weld.
+
+    The caller must separately ensure these IDs are exclusive to the face.
+    """
+    triangles = _triangles(indices)
+    if triangles is None:
+        return None
+    corners = np.asarray(corners, dtype=float)
+    if corners.shape != (*triangles.shape, 2) or not (np.abs(corners) <= np.finfo(np.float16).max).all():
+        return None
+    # Compare exactly what the DSF binary16 stream can represent. Choosing
+    # one side of a seam would change interpolation on the other triangle.
+    packed = corners.astype(np.float16).reshape(-1, 2)
+    vertices, first, inverse = np.unique(triangles.ravel(), return_index=True, return_inverse=True)
+    values = packed[first]
+    if not np.array_equal(values[inverse], packed):
+        return None
+    return vertices, values

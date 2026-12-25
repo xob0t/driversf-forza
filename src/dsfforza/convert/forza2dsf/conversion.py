@@ -1168,6 +1168,8 @@ def convert(
         )
         log(f"exterior entry: {len(ext_builder.subs)} submodels")
         report["exterior"] = {"submodels": len(ext_builder.subs)}
+        if ext_builder.dial_trace:
+            report["exterior"]["_dial"] = ext_builder.dial_trace
 
     def build_exterior_with_cabin(chase) -> None:
         """build_exterior with the cockpit's whole cabin; where that puts the entry over

@@ -3827,7 +3827,7 @@ class DamagePlan:
                 if copies[key] is not None:
                     builder.indices[t + j] = copies[key] - sub.base_vertex
 
-    def _merge(self, builder, panel_subs: dict[tuple, list]) -> list:
+    def _merge(self, builder, panel_subs: dict[tuple, list], *, sources=None) -> list:
         """Part-0 submodels: every panel's triangles again, one submodel per
         material (split when the vertex span passes 16 bits), on the same vertices."""
         by_material = defaultdict(list)
@@ -3875,6 +3875,8 @@ class DamagePlan:
                 )
                 builder.subs.append(new)
                 merged.append(new)
+                if sources is not None:
+                    sources.append((new, group))
         return merged
 
     def full_lod(self, builder, part_lods: dict, mask: int, lod: int, **kwargs) -> None:
@@ -3897,9 +3899,12 @@ class DamagePlan:
         panel_subs = self._geometry(
             builder, self.car.body if sections is None else sections, lod, self.ext_field, **kwargs
         )
-        merged = self._merge(builder, panel_subs)
+        sources = [] if builder.dial_trace else None
+        merged = self._merge(builder, panel_subs, sources=sources)
         drop = {id(s) for subs in panel_subs.values() for s in subs}
         compact(builder, [s for s in builder.subs if id(s) not in drop])
+        if sources is not None:
+            builder.rebase_dial(sources)
         return merged
 
     @staticmethod

@@ -1021,6 +1021,7 @@ def _try_add_material_fast(
     chunks: list[list[np.ndarray]] = [[] for _ in range(7)]
     raw_chunks: list[bytes] = []
     idx_chunks: list[np.ndarray] = []
+    pending = []
     batch_remap: dict[tuple, np.ndarray] = {}
     cur_verts = 0
     tangent_angles = []
@@ -1070,6 +1071,10 @@ def _try_add_material_fast(
         if rres is None:
             return None
         out_idx, new_i, first_pos, new_s9, new_s9_idx, tag_not_none = rres
+        if trace := getattr(sub, "dial_trace", None):
+            prior = idx_chunks if use_fused_c else chunks[6]
+            start = len(builder.indices) + sum(chunk.size for chunk in prior)
+            pending.append(trace(pool, start, tris_idx, out_idx))
         if use_fused_c:
             idx_chunks.append(out_idx)
             if len(new_i):
@@ -1135,6 +1140,8 @@ def _try_add_material_fast(
 
     if cur_verts > 0xFFFF:
         raise ValueError(f"{items[0][0].name}: {cur_verts} vertices in one submodel")
+    # If any fast remap failed the slow path will collect its own trace.
+    builder.dial_trace.extend(pending)
     if use_fused_c:
         if not idx_chunks:
             return []
@@ -1496,6 +1503,7 @@ def add_geometry(
                 )
                 sky_disc = disc_skies if disc else None
 
+                trace = getattr(sub, "dial_trace", None)
                 for k, tri in tri_pairs if tri_pairs is not None else enumerate(sub.triangles()):
                     if only_ks_set is not None and k not in only_ks_set:
                         continue
@@ -1581,6 +1589,9 @@ def add_geometry(
                             v_s9.append(s9)
                             v_sky.append(sky)
                         tris_flat.append(idx)
+                    if trace:
+                        start = len(builder.indices) + len(tris_flat) - 3
+                        builder.dial_trace.append(trace(pool, start, tri, tris_flat[-3:]))
             if window is not None:
                 for corners, _region in window.triangles():
                     if merge and len(v_pos) > 0xFFFF - 3:
