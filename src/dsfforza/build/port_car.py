@@ -95,7 +95,14 @@ from dsfforza.build import (
     handling,
     spool_limits,
 )
-from dsfforza.build.forza_roster import Source, choose_source, default_images, open_package, roster
+from dsfforza.build.forza_roster import (
+    Source,
+    choose_source,
+    default_images,
+    open_package,
+    read_stock_wheels,
+    roster,
+)
 from dsfforza.convert import (
     HD_ATLAS_SIZE,
     cockpit,
@@ -456,11 +463,15 @@ def extract_car(source: Source, media: str, cache: Path, log=print) -> Path:
     return folder
 
 
-# The car's wheel texture (forza_materials.WHEEL): every car of both games has its own
-# wheel archive next to the cars, media/wheels/<car>.zip on the discs and
-# media/wheels/<car>/ in the disc 2 packs (all 40 testdrive cars). It holds the
-# wheel carbin (the main carbin's wheel section plus LOD 0), wheel.xds (what the
-# rim techniques sample at LOD 1+), wheel_LOD0.xds and the blur discs wheel0..3.xds.
+# The car's wheel texture (forza_materials.WHEEL): both FH1 (default.xex 0x82009a10 /
+# 0x8200b110) and FM4 (default.xex 0x8200afb0 / 0x8200c598) resolve a car's stock wheel
+# archive via `Data_Car.StockWheelID = List_Wheels.Id` -> `List_Wheels.MediaName`, then open
+# `media/wheels/<WheelMediaName>.zip` on the discs or `media/wheels/<WheelMediaName>/` in the
+# car's disc 2 / DLC pack (all 851 car sources resolve inside their own disc or pack; 52 race
+# and Showcase variants share another car's wheel archive: research/forza-sources.md,
+# "Stock wheel archives"). It holds the wheel carbin (the main carbin's wheel section plus
+# LOD 0), wheel.xds (what the rim techniques sample at LOD 1+), wheel_LOD0.xds and the blur
+# discs wheel0..3.xds.
 # The archive's carbin ({name}.carbin) is cached as wheel.carbin (the main carbin has
 # the car's name too): forza2dsf.load_car takes its wheel when the main carbin has none.
 # wheel2.xds, the middle blur picture, is the wheel's speed-blur disc (fm.WHEEL_BLUR).
@@ -470,6 +481,39 @@ def extract_car(source: Source, media: str, cache: Path, log=print) -> Path:
 WHEEL_FILES = ("wheel.xds", "{name}.carbin", "wheel2.xds", "ShaderSettings.xml")
 WHEEL_RENAME = {"{name}.carbin": forza2dsf.WHEEL_CARBIN, "ShaderSettings.xml": fm.WHEEL_SETTINGS_FILE}
 WHEEL_STAMP = "wheel_source.json"
+_WHEEL_TARGETS = frozenset(WHEEL_RENAME.get(w, w).lower() for w in WHEEL_FILES)
+_STOCK_WHEELS_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+
+
+def stock_wheel_media(gamedb: Path | None, media: str) -> str | None:
+    """Resolve `Data_Car.StockWheelID -> List_Wheels.MediaName` for `media` from `gamedb`.
+
+    Cached per `(resolved_path, size, mtime_ns)`. Returns None if `gamedb` is absent,
+    unreadable, lacks Data_Car/List_Wheels, or has no row for `media`.
+    """
+    if gamedb is None:
+        return None
+    path = Path(gamedb)
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    resolved = path.resolve()
+    key = (os.path.normcase(str(resolved)), st.st_size, st.st_mtime_ns)
+    mapping = _STOCK_WHEELS_CACHE.get(key)
+    if mapping is None:
+        try:
+            db = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
+            try:
+                mapping = read_stock_wheels(db)
+            finally:
+                db.close()
+        except sqlite3.DatabaseError:
+            return None
+        if len(_STOCK_WHEELS_CACHE) >= 8:
+            _STOCK_WHEELS_CACHE.clear()
+        _STOCK_WHEELS_CACHE[key] = mapping
+    return mapping.get(media.lower())
 
 
 def wheel_source(source: Source, media: str) -> tuple[str, str]:
@@ -563,43 +607,123 @@ def extract_animation(source: Source, folder: Path, log=print) -> forza_animatio
         return None
 
 
-def extract_wheel(source: Source, media: str, cache: Path, log=print) -> list[str]:
-    """Put the car's wheel texture (WHEEL_FILES) into its cache folder, beside the
-    car files; its own stamp, so caches made before stay valid. Returns the files
-    written (cached: the stamp's list; none if the car has no wheel archive)."""
-    folder = cache / source.game.lower() / media
-    path, prefix = wheel_source(source, media)
-    wanted = {w.format(name=media).lower(): WHEEL_RENAME.get(w, w).lower() for w in WHEEL_FILES}
+def _wheel_candidates(source: Source, media: str, gamedb: Path | None) -> list[tuple[str, str, str]]:
+    """Ordered `(wheel_media, archive_path, prefix)` candidates for `media`.
 
-    def open_wheel():
-        if source.package:
-            image, package = open_package(source)
-            try:
-                return image, ForzaZip(package.open(path)), prefix
-            except Exception:
-                image.close()
-                raise
-        image = XIso(source.iso)
+    Uses `Data_Car.StockWheelID -> List_Wheels.MediaName` first (matching FH1/FM4
+    `default.xex`), keeping `media` directly when the names match case-insensitively so
+    existing cache stamps stay valid, and falling back to `media` if the resolved archive
+    is missing from `source`.
+    """
+    resolved = stock_wheel_media(gamedb, media)
+    if resolved and resolved.lower() != media.lower():
+        return [(resolved, *wheel_source(source, resolved)), (media, *wheel_source(source, media))]
+    return [(media, *wheel_source(source, media))]
+
+
+def _read_wheel_stamp(stamp: Path) -> dict:
+    try:
+        data = json.loads(stamp.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _wheel_stamp_hit(old: dict, candidates: list[tuple[str, str, str]]) -> list[str] | None:
+    """Return cached wheel file list when `old` matches `candidates`, else None."""
+    if old.get("wanted") != list(WHEEL_FILES):
+        return None
+    _, p_path, p_prefix = candidates[0]
+    if len(candidates) == 1:
+        if old.get("path") == p_path and old.get("prefix") == p_prefix and "stock" not in old:
+            return list(old.get("files", []))
+        return None
+    _, f_path, f_prefix = candidates[1]
+    if old.get("path") == p_path and old.get("prefix") == p_prefix:
+        files = list(old.get("files", []))
+        if files or old.get("fallback") == [f_path, f_prefix]:
+            return files
+    if old.get("path") == f_path and old.get("prefix") == f_prefix and old.get("stock") == [p_path, p_prefix]:
+        return list(old.get("files", []))
+    return None
+
+
+def _extract_wheel_candidate(source: Source, folder: Path, wheel_media: str, path: str, prefix: str) -> list[str]:
+    """Extract `WHEEL_FILES` for `wheel_media` from `(path, prefix)` inside `source`."""
+    wanted = {w.format(name=wheel_media).lower(): WHEEL_RENAME.get(w, w).lower() for w in WHEEL_FILES}
+    if source.package:
+        handle, package = open_package(source)
         try:
-            archive = ForzaZip(image.open(image.find(path)))
+            archive = ForzaZip(package.open(path))
+        except Exception:
+            handle.close()
+            raise
+    else:
+        handle = XIso(source.iso)
+        try:
+            archive = ForzaZip(handle.open(handle.find(path)))
         except KeyError:
             archive = None
         except Exception:
-            image.close()
+            handle.close()
             raise
-        return image, archive, prefix
+    written: list[str] = []
+    try:
+        for info in archive.entries() if archive is not None else []:
+            name = info.filename.replace("\\", "/")
+            if info.is_dir() or not name.lower().startswith(prefix):
+                continue
+            target = wanted.get(name[len(prefix) :].lower())
+            if target is None:
+                continue
+            dest = folder / target
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(dest, archive.read(info))
+            written.append(target)
+    finally:
+        handle.close()
+    return sorted(written)
 
-    def match(rel: str, _written: list[str]):
-        target = wanted.get(rel.lower())
-        return (folder / target, target) if target is not None else None
 
-    cached, written = _extract_stamped(
-        folder, WHEEL_STAMP, {"path": path, "prefix": prefix, "wanted": list(WHEEL_FILES)}, open_wheel, match
+def extract_wheel(source: Source, media: str, cache: Path, log=print, *, gamedb: Path | None = None) -> list[str]:
+    """Put the car's wheel texture (WHEEL_FILES) into its cache folder, beside the
+    car files; its own stamp, so caches made before stay valid. Resolves
+    `Data_Car.StockWheelID -> List_Wheels.MediaName` from `gamedb` (falling back to
+    `media` if the resolved archive is absent). Returns the files written (cached: the
+    stamp's list; none if the car has no wheel archive)."""
+    folder = cache / source.game.lower() / media
+    candidates = _wheel_candidates(source, media, gamedb)
+    stamp = folder / WHEEL_STAMP
+    old = _read_wheel_stamp(stamp)
+    hit = _wheel_stamp_hit(old, candidates)
+    if hit is not None:
+        return hit
+
+    p_media, p_path, p_prefix = candidates[0]
+    written = _extract_wheel_candidate(source, folder, p_media, p_path, p_prefix)
+    chosen_path, chosen_prefix = p_path, p_prefix
+    extra: dict = {}
+    if not written and len(candidates) > 1:
+        f_media, f_path, f_prefix = candidates[1]
+        written = _extract_wheel_candidate(source, folder, f_media, f_path, f_prefix)
+        if written:
+            chosen_path, chosen_prefix = f_path, f_prefix
+            extra["stock"] = [p_path, p_prefix]
+        else:
+            extra["fallback"] = [f_path, f_prefix]
+
+    kept = {w.lower() for w in written}
+    for stale in old.get("files", ()):
+        if isinstance(stale, str) and stale.lower() in _WHEEL_TARGETS and stale.lower() not in kept:
+            (folder / stale).unlink(missing_ok=True)
+
+    folder.mkdir(parents=True, exist_ok=True)
+    record = {"path": chosen_path, "prefix": chosen_prefix, **extra, "wanted": list(WHEEL_FILES), "files": written}
+    write_atomic(stamp, json.dumps(record, indent=1).encode())
+    log(
+        f"{media}: wheel texture {', '.join(written) if written else 'not found'} "
+        f"({chosen_path}{'::' + chosen_prefix if chosen_prefix else ''})"
     )
-    if not cached:
-        log(
-            f"{media}: wheel texture {', '.join(written) if written else 'not found'} ({path}{'::' + prefix if prefix else ''})"
-        )
     return written
 
 
@@ -1724,22 +1848,23 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
     """Extract the car's files (cached), load and measure it (MAXData.xml, else the
     game's gamedb.slt), get the gamedb for the cockpit eye point and the handling,
     and pick its hosts. Shared by main and every port_batch worker."""
-    with _shared_car_zip(source):
-        folder = extract_car(source, media, args.cache, log)
-        animation = extract_animation(source, folder, log) if args.damage else None
-        # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
-        extract_wheel(source, media, args.cache, log)
-        extract_brakes(source, media, args.cache, log)  # brake rotors behind the spokes
-        extract_colour_settings(source, media, args.cache, log)  # per-colour paint (paint.colour_settings)
-        has_dash = not args.no_cockpit and bool(extract_dash(source, media, args.cache, log))
-    if has_dash:  # cockpit digital displays
-        extract_dash_media(isos, source.game, args.cache)
-    # Wheelbase and its midpoint (car_dims), stock part selection (load_car -> vanilla_sections),
+    # Wheelbase and its midpoint (car_dims), stock wheel resolution (extract_wheel ->
+    # Data_Car.StockWheelID), stock part selection (load_car -> vanilla_sections),
     # the cockpit eye point and the handling: the disc gamedb for a disc car, FM4's with the DLC
     # packs' rows for a DLC car (fm4_dlc).
     from dsfforza.build import fm4_dlc
 
     gamedb = fm4_dlc.for_source(source, isos, args.cache)
+    with _shared_car_zip(source):
+        folder = extract_car(source, media, args.cache, log)
+        animation = extract_animation(source, folder, log) if args.damage else None
+        # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
+        extract_wheel(source, media, args.cache, log, gamedb=gamedb)
+        extract_brakes(source, media, args.cache, log)  # brake rotors behind the spokes
+        extract_colour_settings(source, media, args.cache, log)  # per-colour paint (paint.colour_settings)
+        has_dash = not args.no_cockpit and bool(extract_dash(source, media, args.cache, log))
+    if has_dash:  # cockpit digital displays
+        extract_dash_media(isos, source.game, args.cache)
     car = forza2dsf.load_car(folder, media, gamedb=gamedb)
     extract_trim_media(isos, source.game, args.cache)
     # Shared.zip textures.xml gives Badge2Sampler its own race texture.
