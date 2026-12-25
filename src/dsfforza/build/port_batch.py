@@ -2915,6 +2915,8 @@ def cmd_build(args) -> None:
     port_options = shlex.split(args.port if args.port is not None else DEFAULT_PORT_OPTIONS, posix=True)
     if getattr(args, "host_free_hierarchy", False) and "--host-free-hierarchy" not in port_options:
         port_options.append("--host-free-hierarchy")
+    if getattr(args, "host_free", False) and "--host-free" not in port_options:
+        port_options.append("--host-free")
     port_args = port_car_args(["--dsf", str(dsf), "--out", str(archive), "--car", "X"] + port_options)
     progress = getattr(args, "progress", None)
 
@@ -3565,11 +3567,13 @@ def write_manifest(
     manifest's path."""
     from dsfforza.build import port_car
 
+    host_free = bool(getattr(port_args, "host_free", False))
     manifest = {
         "archive": str(archive),
         "vanilla": str(dsf),
         "vanilla_sha256": _sha256_file_cached(dsf).upper(),
-        "host": port_args.host,
+        "host": port_car.HOST_FREE_TEMPLATE_ID if host_free and port_args.host == "auto" else port_args.host,
+        **({"host_free": True} if host_free else {}),
         "sound_host": port_args.sound_host,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "textures": port_args.textures,
@@ -4172,6 +4176,12 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="opt-in: pass --host-free-hierarchy to port_car (generate UPVH + MODL skeleton from "
                 "Forza geometry + 266 Desanne schema; isolated in carstore/reuse keys)",
+            )
+            p.add_argument(
+                "--host-free",
+                action="store_true",
+                help="opt-in: pass --host-free to port_car (single-template 266 Desanne + host-free "
+                "hierarchy + synthesized VO3D; isolated in carstore/reuse keys)",
             )
             p.add_argument("--gui", action="store_true", help="also build gui.sp, Fonts.fchunk and hud.lua")
             p.add_argument(

@@ -599,8 +599,9 @@ WHEEL_LATERAL_FLEX_SCALE = 0.5
 # FUN_00885E80 engine critical/fire damage threshold: set to 0.9 on 145/147 powered vanilla
 # vehicles (135/137 four-wheel cars, 48/48 pairs; FUN_0088AC20 default is 0.75, trailers 1.0).
 ENGINE_FIRE_DAMAGE_THRESHOLD = 0.9
-# FUN_005B6660 cockpit speed-effect curve blend: linear 0.0 on 141/150 vanilla vehicles
-# (132/137 four-wheel cars, 47/48 pairs; FUN_0088AC20 default -1.0 remains only on Desanne).
+# FUN_005B6660 cockpit speed-effect curve blend: linear 0.0 on 142/150 vanilla vehicles
+# (132/137 four-wheel cars, 46/48 pairs; 214/216 set +1.0, Desanne 266..268, 277 and
+# 2 trailers omit -> FUN_0088AC20 default -1.0).
 CAMERA_HEAD_SPEED_CURVE = 0.0
 
 

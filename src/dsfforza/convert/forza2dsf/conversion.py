@@ -318,7 +318,9 @@ def convert(
         and not car.rotors
     ):
         sides = _side_wheels(car, rear_wheel, swapped)
-        split_parts = split_wheel_hubs(stream, full, exterior, interior, seed, corners=tuple(sides))
+        split_parts = split_wheel_hubs(
+            stream, full, exterior, interior, seed, corners=tuple(sides), allow_empty=hf_gen is not None
+        )
         if split_parts:
             hw = replace(read_wheels(), hub_y=host_hub_y) if hf_gen is not None else read_wheels()
             log(f"handed wheel spinners (full, exterior): {split_parts}")
