@@ -288,11 +288,12 @@ class BadgeMetal:
 
 @dataclass(frozen=True)
 class BadgeDiffuse:
-    """badge_ch1difnormglossao wheel badge (T5[16] diffuse/metal mask + optional T12[23].w)."""
+    """badge_ch1difnormglossao wheel badge (T5[16] diffuse + F0 endpoints + optional T12[23].w)."""
 
     diffuse: bytes
     normal: bytes | None
-    metal: tuple[float, ...] | None
+    f0_lo: tuple[float, ...] | None
+    f0_hi: tuple[float, ...]
     cutout: bool = True
 
 
@@ -358,8 +359,27 @@ def badge_metal(ns, material):
     return BadgeMetal(rgb, data)
 
 
+def _badge_f0(fields, *, lerp_on: bool):
+    # PS line 150 always multiplies CB0[0][2] (COLOUR) by CB0[0][3] (MULTIPLIER).
+    colour, scale = fields.get(COLOUR), fields.get(MULTIPLIER)
+    if getattr(colour, "type", None) != 1 or getattr(scale, "type", None) != 0:
+        return None
+    f0_hi = tuple(a * b for a, b in zip(colour.value[:3], scale.value[:3], strict=True))
+    if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in f0_hi):
+        return None
+    if not lerp_on:
+        return None, f0_hi
+    first = fields.get(FIRST)
+    if getattr(first, "type", None) != 0:
+        return None
+    f0_lo = tuple(first.value[:3])
+    if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in f0_lo):
+        return None
+    return f0_lo, f0_hi
+
+
 def badge_diffuse(ns, material):
-    """badge_ch1difnormglossao wheel badge: T5[16] clamped [0.02, 0.75], optional [9].z metal F0 and [10].z T12[23].w."""
+    """badge_ch1difnormglossao wheel badge: T5[16] clamped [0.02, 0.75], F0 endpoints and optional T12[23].w."""
     if material.params.shader_name != "badge_ch1difnormglossao":
         return None
     fields = material.params.parameters
@@ -373,14 +393,10 @@ def badge_diffuse(ns, material):
     cutout = getattr(fields.get(USE_OPACITY), "value", None)
     if not isinstance(lerp_on, bool) or not isinstance(cutout, bool):
         return None
-    metal = None
-    if lerp_on:
-        first = fields.get(FIRST)
-        if getattr(first, "type", None) != 0:
-            return None
-        metal = tuple(first.value[:3])
-        if not all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in metal):
-            return None
+    endpoints = _badge_f0(fields, lerp_on=lerp_on)
+    if endpoints is None:
+        return None
+    f0_lo, f0_hi = endpoints
     diff_data = _texture(ns, getattr(fields.get(BADGE_DIFFUSE_MAP), "path", None), MANUFACTURER, (BC7_UNORM, BC7_SRGB))
     if diff_data is None:
         return None
@@ -391,7 +407,7 @@ def badge_diffuse(ns, material):
         normal_data = _texture(ns, getattr(fields.get(BADGE_NORMAL_MAP), "path", None), MANUFACTURER, (RGBA8_UNORM,))
         if normal_data is None:
             return None
-    return BadgeDiffuse(diff_data, normal_data, metal, cutout)
+    return BadgeDiffuse(diff_data, normal_data, f0_lo, f0_hi, cutout)
 
 
 def wheel_badge(ns, material):
@@ -443,19 +459,25 @@ def _pack_badge_metal(rgb: tuple[int, ...], normal: bytes) -> bytes:
     return bytes(_srgb(pixels))
 
 
-def _pack_badge_diffuse(binding: BadgeDiffuse) -> bytes:
+def _pack_badge_diffuse(binding: BadgeDiffuse, f0_dsf: float) -> bytes:
     raw = np.array(Image.open(io.BytesIO(binding.diffuse)).convert("RGBA"))
     fmt = struct.unpack_from("<I", binding.diffuse, dds.DDS_HEADER_SIZE)[0]
     diff_lin = _SRGB_TO_LINEAR[raw[:, :, :3]] if fmt == BC7_SRGB else raw[:, :, :3] / 255.0
     # badge_ch1difnormglossaoCarLightScenario.pc.pso lines 137-138 clamp diffuse to [0.02, 0.75].
     diff_lin = np.clip(diff_lin, 0.02, 0.75)
-    if binding.metal is not None:
-        # Lines 152-153: F0 = lerp(CB0[0][1], CB0[0][2]*CB0[0][3], t16.a).
-        # Composite metallic F0 where t16.a == 0 with clamped dielectric diffuse where t16.a == 1.
-        dielectric = raw[:, :, 3:4] / 255.0
-        lin = np.asarray(binding.metal, dtype=np.float64) * (1.0 - dielectric) + diff_lin * dielectric
+    # Lines 148-154: F0 = lerp(CB0[0][1], CB0[0][2]*CB0[0][3], t16.a) when [9].z is on,
+    # else F0 = CB0[0][2]*CB0[0][3]. Lines 1716-1727: normal-incidence linear reflectance
+    # is R_fh4 = diff_lin * (1 - F0) + F0. Invert DSF FORZA_Decal's normal-incidence
+    # reflectance R_dsf(A) = A * (1 - f0_dsf) + f0_dsf (decal_shaders.py, wheel_emblem
+    # FresnelIndex=1.65) to recover the linear decal albedo A without lifting dielectrics.
+    f0_hi = np.asarray(binding.f0_hi, dtype=np.float64)
+    if binding.f0_lo is not None:
+        weight = raw[:, :, 3:4] / 255.0
+        f0 = np.asarray(binding.f0_lo, dtype=np.float64) * (1.0 - weight) + f0_hi * weight
     else:
-        lin = diff_lin
+        f0 = f0_hi
+    r_fh4 = diff_lin * (1.0 - f0) + f0
+    lin = np.clip((r_fh4 - f0_dsf) / (1.0 - f0_dsf), 0.0, 1.0)
     h, w = raw.shape[:2]
     pixels = np.empty((h, w, 4), np.uint8)
     pixels[:, :, :3] = np.rint(255 * paint.encode_srgb(lin))
@@ -880,7 +902,7 @@ def plan(artwork, sections, lods, *, fits=None):
         elif isinstance(binding, BadgeMetal):
             artwork.textures[name] = _pack_badge_metal(binding.rgb, binding.normal)
         elif isinstance(binding, BadgeDiffuse):
-            artwork.textures[name] = _pack_badge_diffuse(binding)
+            artwork.textures[name] = _pack_badge_diffuse(binding, finish.gloss[2])
         else:
             artwork.textures[name] = _pack(*binding)
         artwork.materials[name] = (name, finish)

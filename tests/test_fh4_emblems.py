@@ -1099,13 +1099,21 @@ class WheelEmblems(unittest.TestCase):
             self.assertIsNone(fh4_emblems.badge_metal(self.ns, badge_metal_mat()))
 
     def test_badge_diffuse_composites_metal_f0_clamped_diffuse_and_normal_alpha(self):
-        # Left block alpha=0 (metallic -> CB0[0][1]=(0.5, 0.5, 0.5) -> sRGB 188),
-        # Right block alpha=254/255 (dielectric -> lerp(0.5, clamp(t16.rgb, 0.02, 0.75), 254/255)).
+        # Exact normal-incidence inversion: R_fh4 = diff_lin * (1 - F0) + F0,
+        # A = clip((R_fh4 - f0_dsf) / (1 - f0_dsf), 0, 1).
+        f0_dsf = decals.spec("wheel_emblem", {}).gloss[2]
+
+        def expect_srgb(diff_lin, f0):
+            return [
+                round(fh4.paint.linear_to_srgb(max(0.0, min(1.0, (d * (1 - f) + f - f0_dsf) / (1 - f0_dsf)))) * 255)
+                for d, f in zip(diff_lin, f0, strict=True)
+            ]
+
         nrm = rgba8_dds(8, 4, alphas=np.array([[255] * 4 + [0] * 4] * 4, dtype=np.uint8))
-        w_d = 254 / 255
-        exp_r = round(fh4.paint.linear_to_srgb(0.5 * (1 - w_d) + 0.75 * w_d) * 255)
-        exp_gb = round(fh4.paint.linear_to_srgb(0.5 * (1 - w_d) + 0.02 * w_d) * 255)
-        exp_m = round(fh4.paint.linear_to_srgb(0.5) * 255)
+        w_hi = 254 / 255
+        f0_right = tuple(0.5 * (1 - w_hi) + 0.04 * w_hi for _ in range(3))
+        exp_left = expect_srgb((0.75, 0.02, 0.02), (0.5, 0.5, 0.5))
+        exp_right = expect_srgb((0.75, 0.02, 0.02), f0_right)
         for fmt in (99, 98):
             diff = bc7(fmt, rgb=(254, 0, 0), alphas=(0, 254))
             self.ns["Texture"].from_path = lambda path, d=diff, n=nrm: Obj(buffer=n if "nrml" in path else d)
@@ -1113,35 +1121,92 @@ class WheelEmblems(unittest.TestCase):
             with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
                 plan = wheel_plan(self.ns, [mat])
             pixels = pack.call_args.args[0]
-            self.assertEqual(pixels[0, 0].tolist(), [exp_m, exp_m, exp_m, 255])
-            self.assertEqual(pixels[0, 4].tolist(), [exp_r, exp_gb, exp_gb, 0])
+            self.assertEqual(pixels[0, 0].tolist(), [*exp_left, 255])
+            self.assertEqual(pixels[0, 4].tolist(), [*exp_right, 0])
             self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
 
-        # Mid-tone RGB (128, 64, 32) stays strictly inside [0.02, 0.75] so DXGI 99 (sRGB)
-        # preserves the encoded bytes while DXGI 98 (linear) applies linear_to_srgb once.
-        for fmt, expected_rgb in ((99, [128, 64, 39]), (98, [188, 137, 99])):
+        # Mid-tone RGB (128, 64, 32) stays inside [0.02, 0.75] so DXGI 99 (sRGB) decodes
+        # before clamping while DXGI 98 (linear) stays linear.
+        for fmt, raw_lin in (
+            (99, (fh4.paint.srgb_to_linear(128 / 255), fh4.paint.srgb_to_linear(64 / 255), 0.02)),
+            (98, (128 / 255, 64 / 255, 32 / 255)),
+        ):
             diff = bc7(fmt, rgb=(128, 64, 32), alphas=(254, 254))
             self.ns["Texture"].from_path = lambda path, d=diff, n=nrm: Obj(buffer=n if "nrml" in path else d)
             mat = badge_diffuse_mat("wheel_badge", lerp=False, cutout=True)
             with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
                 wheel_plan(self.ns, [mat])
-            self.assertEqual(pack.call_args.args[0][0, 0].tolist()[:3], expected_rgb)
+            self.assertEqual(pack.call_args.args[0][0, 0].tolist()[:3], expect_srgb(raw_lin, (0.04, 0.04, 0.04)))
+
+    def test_badge_diffuse_inverted_endpoints_dielectric_both_ends_and_non_lerp_f0(self):
+        f0_dsf = decals.spec("wheel_emblem", {}).gloss[2]
+
+        def expect_srgb(diff_lin, f0):
+            return [
+                round(fh4.paint.linear_to_srgb(max(0.0, min(1.0, (d * (1 - f) + f - f0_dsf) / (1 - f0_dsf)))) * 255)
+                for d, f in zip(diff_lin, f0, strict=True)
+            ]
+
+        nrm = rgba8_dds(8, 4, alphas=np.full((4, 8), 255, dtype=np.uint8))
+
+        # 1. Inverted endpoints (MER_ProjectEAT_17 / POR_356ACoupe_59):
+        # CB0[0][1] = 0.04 dielectric at t16.a==0, CB0[0][2]*CB0[0][3] = gold/chrome at t16.a==1.
+        diff_inv = bc7(99, rgb=(0, 0, 0), alphas=(0, 254))
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=nrm if "nrml" in path else diff_inv)
+        mat_inv = badge_diffuse_mat("detail2", lerp=True, cutout=True)
+        mat_inv.params.parameters[2434032491].value = (0.04, 0.04, 0.04, 1.0)
+        mat_inv.params.parameters[237580586].value = (1.0, 1.0, 1.0, 1.0)
+        mat_inv.params.parameters[530277512].value = (1.0, 0.766, 0.336, 1.0)
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            wheel_plan(self.ns, [mat_inv])
+        pixels_inv = pack.call_args.args[0]
+        # t16.a==0 black dielectric stays true black [0, 0, 0] (not lifted to gray).
+        self.assertEqual(pixels_inv[0, 0].tolist()[:3], [0, 0, 0])
+        # t16.a==254/255 takes the metallic gold CB0[0][2]*CB0[0][3].
+        w_hi = 254 / 255
+        f0_gold = tuple(0.04 * (1 - w_hi) + g * w_hi for g in (1.0, 0.766, 0.336))
+        self.assertEqual(pixels_inv[0, 4].tolist()[:3], expect_srgb((0.02, 0.02, 0.02), f0_gold))
+
+        # 2. Dielectric both ends with t16.a==0 bright red diffuse (HON_CivicTypeR_97 / SUB_WRXSTi_08):
+        # t16.a only blends F0 (still 0.04) and never overwrites diffuse albedo with CB0[0][1].
+        diff_red = bc7(99, rgb=(200, 0, 0), alphas=(0, 254))
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=nrm if "nrml" in path else diff_red)
+        mat_diel = badge_diffuse_mat("wheel_emblem", lerp=True, cutout=True)
+        mat_diel.params.parameters[2434032491].value = (0.04, 0.04, 0.04, 1.0)
+        mat_diel.params.parameters[237580586].value = (1.0, 1.0, 1.0, 1.0)
+        mat_diel.params.parameters[530277512].value = (0.04, 0.04, 0.04, 1.0)
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            wheel_plan(self.ns, [mat_diel])
+        red_lin = fh4.paint.srgb_to_linear(200 / 255)
+        self.assertEqual(
+            pack.call_args.args[0][0, 0].tolist()[:3], expect_srgb((red_lin, 0.02, 0.02), (0.04, 0.04, 0.04))
+        )
+
+        # 3. [9].z==False reads CB0[0][2]*CB0[0][3] (PS line 150) rather than hardcoding 0.04.
+        diff_blk = bc7(99, rgb=(0, 0, 0), alphas=(0, 254))
+        self.ns["Texture"].from_path = lambda path: Obj(buffer=nrm if "nrml" in path else diff_blk)
+        mat_nolerp = badge_diffuse_mat("wheel_badge", lerp=False, cutout=True)
+        del mat_nolerp.params.parameters[2434032491]
+        mat_nolerp.params.parameters[237580586].value = (1.0, 1.0, 1.0, 1.0)
+        mat_nolerp.params.parameters[530277512].value = (0.8, 0.8, 0.8, 1.0)
+        with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
+            wheel_plan(self.ns, [mat_nolerp])
+        self.assertEqual(pack.call_args.args[0][0, 0].tolist()[:3], expect_srgb((0.02, 0.02, 0.02), (0.8, 0.8, 0.8)))
 
     def test_badge_diffuse_dielectric_only_opaque_and_mismatched_normal_size(self):
+        f0_dsf = decals.spec("wheel_emblem", {}).gloss[2]
         diff = bc7(99, rgb=(254, 0, 0), alphas=(0, 254))
         small_nrm = rgba8_dds(4, 4, alphas=np.array([[0, 0, 255, 255]] * 4, dtype=np.uint8))
         self.ns["Texture"].from_path = lambda path: Obj(buffer=small_nrm if "nrml" in path else diff)
 
-        # [9].z=False ignores metallic CB0[0][1] even where t16.a==0, and resizes 4x4 t23 to 8x4.
+        # [9].z=False ignores CB0[0][1] and uses CB0[0][2]*CB0[0][3]=0.04, resizing 4x4 t23 to 8x4.
         mat_diel = badge_diffuse_mat("detail2", lerp=False, cutout=True)
         del mat_diel.params.parameters[2434032491]
         with patch.object(fh4_emblems, "_srgb", wraps=fh4_emblems._srgb) as pack:
             plan = wheel_plan(self.ns, [mat_diel])
         pixels = pack.call_args.args[0]
-        self.assertEqual(
-            pixels[0, 0].tolist()[:3],
-            [round(fh4.paint.linear_to_srgb(0.75) * 255)] + [round(fh4.paint.linear_to_srgb(0.02) * 255)] * 2,
-        )
+        exp_r = round(fh4.paint.linear_to_srgb((0.75 * 0.96 + 0.04 - f0_dsf) / (1 - f0_dsf)) * 255)
+        self.assertEqual(pixels[0, 0].tolist()[:3], [exp_r, 0, 0])
         self.assertEqual(pixels[0, 0, 3], 0)
         self.assertEqual(pixels[0, 7, 3], 255)
         self.assertEqual(plan.materials["wheel_emblem.0"][1].clip, 0.5)
@@ -1167,9 +1232,14 @@ class WheelEmblems(unittest.TestCase):
             (2485952580, (2.0, 1.0)),
             (1898331831, 1),
             (2797540840, 1),
+            (530277512, (2.0, 0.0, 0.0, 1.0)),
         ):
             mat = badge_diffuse_mat()
             mat.params.parameters[key].value = value
+            self.assertIsNone(fh4_emblems.badge_diffuse(self.ns, mat))
+        for missing_key in (237580586, 530277512):
+            mat = badge_diffuse_mat(lerp=False)
+            del mat.params.parameters[missing_key]
             self.assertIsNone(fh4_emblems.badge_diffuse(self.ns, mat))
         mat = badge_diffuse_mat()
         mat.params.parameters[2165207588].path = PATH.replace("mfr", "amw_badges")
@@ -1207,7 +1277,7 @@ class WheelEmblems(unittest.TestCase):
             [101, 101, 101],
         )
         # Opaque BadgeDiffuse (clip < 0) stays unshifted.
-        opaque_binding = fh4_emblems.BadgeDiffuse(bc7(99), None, (0.5, 0.5, 0.5), cutout=False)
+        opaque_binding = fh4_emblems.BadgeDiffuse(bc7(99), None, (0.5, 0.5, 0.5), (0.04, 0.04, 0.04), cutout=False)
         wheel_op = self._wheel_with_layer(rim_pts, emb_pts, emb_uvs, binding=opaque_binding)
         orig_sub = wheel_op.subsections[1]
         fh4_emblems.plan(decals.Plan(), [wheel_op], {1})

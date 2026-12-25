@@ -747,15 +747,23 @@ CB0[1][1].xzxx`; undo the reader's V flip once):
    * PS lines 132–154: with `[9].x` (`83425786`) `True` and `[9].y` (`259058124`)
      `False`, samples `T5[16]` (`2165207588`, DXGI 99 `BC7_UNORM_SRGB` or DXGI 98
      `BC7_UNORM`, under `MANUFACTURER`) at `v0.xy * CB0[0][4].xy` (`1972415244`,
-     require `(1, 1)`), clamping linear `t16.rgb` to `[0.02, 0.75]`. When `[9].z`
-     (`1898331831`) is `True`, lines 152–153 compute F0 `lerp(CB0[0][1],
-     CB0[0][2] * CB0[0][3], t16.a)` (`2434032491` type 0) and lines 1726–1727
-     scale diffuse by `1 - F0`: metallic regions (`t16.a = 0`) take `CB0[0][1]`
-     and dielectric regions (`t16.a = 1`) take `clamp(t16.rgb, 0.02, 0.75)`,
-     composited linearly as `lerp(CB0[0][1], clamp(t16.rgb, 0.02, 0.75), t16.a)`
-     before sRGB encoding. When `[9].z` is `False`, the shader skips lines
-     152–153 and uses pure dielectric F0 (`0.04`), so base linear colour is
-     `clamp(t16.rgb, 0.02, 0.75)`.
+     require `(1, 1)`), clamping linear `t16.rgb` to `[0.02, 0.75]`. Line 150
+     always computes `f0_hi = CB0[0][2] * CB0[0][3]` (`237580586` type 1 ×
+     `530277512` type 0). When `[9].z` (`1898331831`) is `True`, lines 152–153
+     blend `F0 = lerp(CB0[0][1], f0_hi, t16.a)` (`2434032491` type 0); when
+     `[9].z` is `False`, `F0 = f0_hi`. Lines 1716–1727 scale diffuse by `1 - F0`
+     and add Fresnel `F0` at normal incidence, giving total normal-incidence
+     linear reflectance `R_fh4 = diff_lin * (1 - F0) + F0`. Because DSF's
+     `FORZA_Decal` (`decal_shaders.py`, `wheel_emblem` `FresnelIndex = 1.65`,
+     `f0_dsf = ((1.65 - 1) / (1.65 + 1))^2 ≈ 0.06016`) outputs
+     `R_dsf(A) = A * (1 - f0_dsf) + f0_dsf`, solving `R_dsf(A) = R_fh4` recovers
+     `A = clip((R_fh4 - f0_dsf) / (1 - f0_dsf), 0, 1)` before sRGB encoding.
+     This handles both normal (`CB0[0][1]` metal, `f0_hi` dielectric) and
+     inverted (`MER_ProjectEAT_17`, `POR_356ACoupe_59`: `CB0[0][1] = 0.04`
+     dielectric, `f0_hi` chrome/gold) endpoint layouts, as well as
+     dielectric-both-ends badges that use `t16.a` solely for gloss variation
+     (`HON_CivicTypeR_97`, `SUB_WRXSTi_08`, `HON_CivicRS_74`), without lifting
+     dark dielectrics (`diff_lin = 0.02`, `F0 = 0.04` -> `A = 0`).
    * PS lines 717–718, 797–809 and 2283: when `[10].z` (`2797540840`) is `True`,
      opacity is `T12[23].w` (`4192733069`, DXGI 28 `R8G8B8A8_UNORM` under
      `MANUFACTURER`) at `v0.xy * CB0[0][5].zw` (`2485952580`, require `(1, 1)`),
@@ -763,7 +771,8 @@ CB0[1][1].xzxx`; undo the reader's V flip once):
      `1024×1024` vs `512×512`). When `[10].z` is `False`, line 808 forces opacity
      to `1.0`, routed as an opaque `wheel_badge` (`clip = -1.0`, alpha `255`).
    * Across all 759 stock players (145 bindings on 112 cars), **45 cars
-     (58 bindings)** match on the six badge/detail slots (50 with `[9].z=True,
+     (58 bindings)** match on the six badge/detail slots (all 58 pass `COLOUR` /
+     `MULTIPLIER` / `FIRST` type and `[0, 1]` bounds checks: 50 with `[9].z=True,
      [10].z=True`, 6 with `[9].z=False, [10].z=True`, 1 with `[9].z=True,
      [10].z=False` on `CHE_CamaroZ28_79`, and 1 with `[9].z=False, [10].z=False`
      on `HEN_VenomGT_12`). Non-badge slots (`POR_911Turbo_82` `valve_stem`,
@@ -779,15 +788,18 @@ after `Embossed` in `order`, preserving existing `wheel_emblem.0` /
 `_clear_grid`. In total **107 stock players (137 bindings, 0 packing errors,
 DDS 21,888–1,392,768 bytes)** gain wheel badges/cutouts.
 
-Paired 6-car builds (`out/verify-919`, `port_car.run_lint` `0 problem(s)` on
-all 12 archives; before at `273d9478`, after on `fix/fh4-wheel-badges-919`)
+Paired 9-car builds (`out/verify-919`, `port_car.run_lint` `0 problem(s)` on
+all 18 archives; before at `273d9478`, after on `fix/fh4-wheel-badges-919`)
 confirmed:
 * Controls `MAZ_RX7_97` and `MER_AMGGTR_17`: byte-identical VEHC visual digests
   across kinds 0, 1 and 2 (`+0 B`).
 * Targets `HON_CivicTypeR_07` (`+364,544 B`), `POR_Raymond_17` (`+188,416 B`),
-  `JAG_IPACE_18` (`+364,544 B`) and `for_superdeluxewoody_46` (`+364,544 B`):
-  changes confined strictly to kinds 0 and 2 (kind 1 interior byte-identical).
+  `JAG_IPACE_18` (`+364,544 B`), `for_superdeluxewoody_46` (`+364,544 B`),
+  `MER_ProjectEAT_17` (`+364,544 B`), `POR_356ACoupe_59` (`+364,544 B`) and
+  `HON_CivicTypeR_97` (`+364,544 B`): changes confined strictly to kinds 0 and 2
+  (kind 1 interior byte-identical).
 * Close-up physical wheel renders (`out/rc/wheel-badges-919/wheel-badges-before-after.jpg`)
   confirm the Honda red H cutout, Porsche `RS` cap alongside the preserved `#984`
-  centre-lock ring on both front and rear axles, Jaguar silver-metallic/red
-  growler badge, and Ford hubcap script.
+  centre-lock ring, Jaguar silver-metallic/red growler badge, Ford hubcap script,
+  Mercedes-Benz chrome star (inverted F0 endpoints), Porsche 356A gold/crimson
+  crest (inverted F0 endpoints), and 1997 Civic Type R red H (dielectric `t16.a = 0`).
