@@ -1132,45 +1132,107 @@ class Hull(unittest.TestCase):
 
     def test_root_hull_maps_onto_the_forza_box(self):
         # One box primitive the size of the host box, mapped onto a longer and narrower body.
+        import math
+
         model = bytearray(0x10 + 0x60)
         struct.pack_into("<IIfI", model, 0, 0x70, 0x60, 2.5, 1)
         struct.pack_into("<16f", model, 0x10, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.0, 0.1, 0.0, 1)
+        struct.pack_into("<II", model, 0x10 + 0x40, 0x60, 0x900)
         struct.pack_into("<3f", model, 0x10 + 0x50, 1.0, 0.6, 2.2)
         host = damage.Box((-1.0, -0.5, -2.2), (1.0, 0.7, 2.2))
         forza = damage.Box((-0.9, -0.5, -2.8), (0.9, 0.7, 2.6))
         damage._map_collision(model, 0, host, forza)
         centre = struct.unpack_from("<3f", model, 0x10 + 0x30)
         extent = struct.unpack_from("<3f", model, 0x10 + 0x50)
+        radius = struct.unpack_from("<f", model, 8)[0]
         for got, want in zip(centre, (0.0, 0.1, -0.1), strict=True):
             self.assertAlmostEqual(got, want, places=5)
         for got, want in zip(extent, (0.9, 0.6, 2.7), strict=True):
             self.assertAlmostEqual(got, want, places=5)
+        self.assertAlmostEqual(radius, math.sqrt(0.9**2 + 0.6**2 + 2.7**2), places=5)
 
     def test_mapped_hull_ends_no_lower_than_the_host_hull(self):
-        # A deck box tilted 0.3 rad about x and a lower-body box; the Forza body reaches lower,
-        # so the mapped boxes would too: their bottoms stop at the host hull's, tops kept.
+        # Compound root: prim 0 aggregate (flags 0) + lower-body box + deck box tilted 0.3 rad about x.
+        # The Forza body reaches lower, so the mapped children would too: their bottoms stop at
+        # the host hull's, tops kept, and prim 0 + radius match the final child union (00BD5200).
         import math
 
         c, s = math.cos(0.3), math.sin(0.3)
-        model = bytearray(0x10 + 2 * 0x60)
-        struct.pack_into("<IIfI", model, 0, len(model), 2 * 0x60, 2.5, 2)
-        struct.pack_into("<16f", model, 0x10, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.0, -0.1, 0.0, 1)
-        struct.pack_into("<3f", model, 0x10 + 0x50, 1.0, 0.4, 2.2)
-        struct.pack_into("<16f", model, 0x70, 1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, 0.0, 0.3, -1.7, 1)
-        struct.pack_into("<3f", model, 0x70 + 0x50, 0.8, 0.4, 0.6)
+        model = bytearray(0x10 + 3 * 0x60)
+        struct.pack_into("<IIfI", model, 0, len(model), 3 * 0x60, 9.9, 3)
+        struct.pack_into("<II", model, 0x10 + 0x40, 0x60, 0)
+        struct.pack_into("<16f", model, 0x70, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.0, -0.1, 0.0, 1)
+        struct.pack_into("<II", model, 0x70 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", model, 0x70 + 0x50, 1.0, 0.4, 2.2)
+        struct.pack_into("<16f", model, 0xD0, 1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, 0.0, 0.3, -1.7, 1)
+        struct.pack_into("<II", model, 0xD0 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", model, 0xD0 + 0x50, 0.8, 0.4, 0.6)
+        damage.rebuild_pdl_bounds(model, 0)
         floor = damage._collision_bottom(model, 0)
         self.assertAlmostEqual(floor, -0.5, places=5)
         host = damage.Box((-1.0, -0.5, -2.2), (1.0, 0.7, 2.2))
         forza = damage.Box((-1.0, -0.9, -2.2), (1.0, 0.7, 2.2))
         damage._map_collision(model, 0, host, forza)
-        tops = [damage._primitive_bottom(model, p)[0] for p in (0x10, 0x70)]
+        tops = [damage._primitive_bottom(model, p)[0] for p in (0x70, 0xD0)]
         self.assertLess(min(tops), floor)
-        top_before = [-damage._primitive_bottom(_flipped(model, p), 0)[0] for p in (0x10, 0x70)]
+        top_before = [-damage._primitive_bottom(_flipped(model, p), 0)[0] for p in (0x70, 0xD0)]
         raised = damage._floor_collision(model, 0, floor)
         self.assertGreater(raised, 0.0)
-        for p, top in zip((0x10, 0x70), top_before, strict=True):
+        for p, top in zip((0x70, 0xD0), top_before, strict=True):
             self.assertGreaterEqual(damage._primitive_bottom(model, p)[0], floor - 1e-5)
             self.assertAlmostEqual(-damage._primitive_bottom(_flipped(model, p), 0)[0], top, places=5)
+        # Prim 0 aggregate and radius agree with the lifted child union to float32 rounding.
+        c0 = struct.unpack_from("<3f", model, 0x10 + 0x30)
+        e0 = struct.unpack_from("<3f", model, 0x10 + 0x50)
+        self.assertAlmostEqual(c0[1] - e0[1], floor, places=5)
+        self.assertAlmostEqual(struct.unpack_from("<f", model, 8)[0], math.dist((0, 0, 0), e0), places=5)
+
+    def test_rebuild_pdl_bounds_handles_rotated_body_and_cylinders(self):
+        # Cylinder along local Y rotated 90 deg about Z (axle along X): AABB half-extents are (h, r, r).
+        import math
+
+        import numpy as np
+
+        model = bytearray(0x10 + 0x60)
+        struct.pack_into("<IIfI", model, 0, len(model), 0x60, 0.0, 1)
+        struct.pack_into("<16f", model, 0x10, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", model, 0x10 + 0x40, 0x60, 0x901)
+        struct.pack_into("<3f", model, 0x10 + 0x50, 0.15, 0.35, 0.0)
+        damage.rebuild_pdl_bounds(model, 0)
+        self.assertAlmostEqual(struct.unpack_from("<f", model, 8)[0], math.sqrt(0.15**2 + 2 * 0.35**2), places=5)
+        self.assertAlmostEqual(damage._collision_bottom(model, 0), -0.35, places=5)
+
+        # Rotated single-box panel body: radius is car-space AABB half-diagonal and inertia is m/3*(ej^2+ek^2).
+        c, s = math.cos(0.4), math.sin(0.4)
+        body_rot = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+        panel = bytearray(0x10 + 0x60)
+        struct.pack_into("<IIfI", panel, 0, len(panel), 0x60, 99.0, 1)
+        struct.pack_into("<16f", panel, 0x10, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", panel, 0x10 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", panel, 0x10 + 0x50, 0.7, 0.1, 0.8)
+        damage.rebuild_pdl_bounds(panel, 0, body_rot=body_rot)
+        hy = 0.1 * abs(c) + 0.8 * abs(s)
+        hz = 0.1 * abs(s) + 0.8 * abs(c)
+        self.assertAlmostEqual(struct.unpack_from("<f", panel, 8)[0], math.sqrt(0.7**2 + hy**2 + hz**2), places=5)
+        ix, iy, iz = damage.panel_box_inertia(panel, 0, 15.0)
+        self.assertAlmostEqual(ix, 5.0 * (0.1**2 + 0.8**2), places=5)
+        self.assertAlmostEqual(iy, 5.0 * (0.7**2 + 0.8**2), places=5)
+        self.assertAlmostEqual(iz, 5.0 * (0.7**2 + 0.1**2), places=5)
+
+    def test_floor_collision_ignores_flag_bit1_ramps(self):
+        # Prim 2 has +0x46 bit 1 (PDL_FLAG_NO_STATIC = 0x20000, trailer ramp/floor): ignored by floor check.
+        model = bytearray(0x10 + 3 * 0x60)
+        struct.pack_into("<IIfI", model, 0, len(model), 3 * 0x60, 0.0, 3)
+        struct.pack_into("<II", model, 0x10 + 0x40, 0x60, 0)
+        struct.pack_into("<16f", model, 0x70, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.0, 0.2, 0.0, 1)
+        struct.pack_into("<II", model, 0x70 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", model, 0x70 + 0x50, 1.0, 0.5, 2.0)
+        struct.pack_into("<16f", model, 0xD0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.0, -0.7, -3.0, 1)
+        struct.pack_into("<II", model, 0xD0 + 0x40, 0x60, 0x20900)
+        struct.pack_into("<3f", model, 0xD0 + 0x50, 1.0, 0.2, 1.0)
+        self.assertAlmostEqual(damage._collision_bottom(model, 0), -0.3, places=5)
+        self.assertEqual(damage._floor_collision(model, 0, -0.3), 0.0)
+        self.assertAlmostEqual(struct.unpack_from("<f", model, 0xD0 + 0x34)[0], -0.7, places=5)
 
 
 class Uv1DecalProtection(unittest.TestCase):

@@ -329,69 +329,194 @@ def trimmed_box(points, trim: float = HULL_TRIM) -> Box | None:
     return Box(tuple(float(c) for c in lo), tuple(float(c) for c in hi))
 
 
-def _scale_collision(data: bytearray, at: int, scale) -> None:
-    """Scale every primitive of one PDL collision model (in its body's frame):
-    translation and extents per axis, radius by the largest factor."""
-    _size, _nbytes, radius, n = struct.unpack_from("<IIfI", data, at)
-    struct.pack_into("<f", data, at + 8, radius * max(scale))
-    for k in range(n):
+# PDL primitive shape types at +0x44 u8 (Driver.exe 00BD1E00 / 00BD4340).
+PDL_SHAPE_BOX = 0
+PDL_SHAPE_CYLINDER = 1  # local Y axis: +0x50 half-length, +0x54 radius (00BD44D6..00BD4542)
+PDL_SHAPE_SPHERE = 2  # +0x50 radius (00BD4578..00BD45C9)
+
+# PDL primitive collision bitflags at +0x46 u16 (Driver.exe 00BD1E50 / 00BD2090).
+PDL_FLAG_DISABLED = 0x0001  # skipped in raycast/prim/world (00BCC3D8, 00BE90CF, 00BF9E87)
+PDL_FLAG_NO_STATIC = 0x0002  # ignores static world & static bodies (00BF9E94, 00BE90FC)
+PDL_FLAG_TRAILER_WALL = 0x0004  # drive-in trailer wall check (0089590B -> 00895C15)
+PDL_FLAG_TRAILER_GUARD = 0x0008  # trailer under-run normal clamp (0089591A -> 00895F1B)
+
+
+def _active_primitives(data, at: int) -> range:
+    """Indices of active collision primitives in one PDL model (Driver.exe 00BD1E90).
+    Model +0x0C is a u8 primitive count; compounds (count > 1) store an aggregate
+    AABB in primitive 0 and collide only with primitives 1..count-1."""
+    n = data[at + 12]
+    return range(1, n) if n > 1 else range(n)
+
+
+def _shape_half_extents(data, p: int) -> tuple[float, float, float]:
+    """Local half-extents of one PDL primitive's AABB (Driver.exe 00BD4340)."""
+    shape = data[p + 0x44]
+    e0, e1, e2 = struct.unpack_from("<3f", data, p + 0x50)
+    if shape == PDL_SHAPE_BOX:
+        return (e0, e1, e2)
+    if shape == PDL_SHAPE_CYLINDER:
+        return (e1, e0, e1)
+    if shape == PDL_SHAPE_SPHERE:
+        return (e0, e0, e0)
+    raise ValueError(f"unsupported PDL primitive shape type {shape}")
+
+
+def _primitive_aabb(data, p: int, body_rot: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """World/car-aligned AABB (lo, hi) of one PDL primitive (Driver.exe 00BD4340).
+    When `body_rot` (UPVH bodies +0x00, car-to-body 3x3 rotation) is supplied, the
+    primitive is rotated back to car space via `body_rot.T` before projection."""
+    mat = np.array(struct.unpack_from("<16f", data, p), dtype=float).reshape(4, 4)
+    rot, pos = mat[:3, :3], mat[3, :3]
+    if body_rot is not None:
+        rot = rot @ body_rot.T
+        pos = pos @ body_rot.T
+    half = np.array(_shape_half_extents(data, p), dtype=float) @ np.abs(rot)
+    return pos - half, pos + half
+
+
+def rebuild_pdl_bounds(data: bytearray, at: int, body_rot: np.ndarray | None = None) -> None:
+    """Recompute a PDL model's compound aggregate primitive 0 (when count > 1) and
+    bounding radius at +8 using Driver.exe 00BD4340 / 00BD4C10 / 00BD5200.
+
+    Vanilla UPVH builds every PDL model in car space, runs 00BD5200 there, and then
+    multiplies all primitives (including prim 0) into the body's local frame by
+    `body_rot` (verified across 3,612/3,612 vanilla models to <= 1.25 um and all
+    151/151 vanilla compound prim 0 boxes; research/pdl.md). Panel PDLs are never
+    recomputed on load (0088C820 runs only on the root), while 008809F0 reads
+    panel radius (+8) for impact hit-sphere gating and 00C007D0 reads prim 0 for
+    detached-panel (actor type 0x65) broadphase AABBs."""
+    active = _active_primitives(data, at)
+    if not active:
+        return
+    boxes = [_primitive_aabb(data, at + 0x10 + k * 0x60, body_rot) for k in active]
+    lo = np.min([b[0] for b in boxes], axis=0)
+    hi = np.max([b[1] for b in boxes], axis=0)
+    mid_car = (lo + hi) * 0.5
+    half_car = (hi - lo) * 0.5
+    if data[at + 12] > 1:
+        r0 = body_rot if body_rot is not None else np.eye(3)
+        t0 = mid_car @ body_rot if body_rot is not None else mid_car
+        mat0 = (
+            float(r0[0, 0]),
+            float(r0[0, 1]),
+            float(r0[0, 2]),
+            0.0,
+            float(r0[1, 0]),
+            float(r0[1, 1]),
+            float(r0[1, 2]),
+            0.0,
+            float(r0[2, 0]),
+            float(r0[2, 1]),
+            float(r0[2, 2]),
+            0.0,
+            float(t0[0]),
+            float(t0[1]),
+            float(t0[2]),
+            1.0,
+        )
+        p0 = at + 0x10
+        struct.pack_into("<16f", data, p0, *mat0)
+        struct.pack_into("<4f", data, p0 + 0x50, float(half_car[0]), float(half_car[1]), float(half_car[2]), 0.0)
+    struct.pack_into("<f", data, at + 8, float(np.linalg.norm(half_car)))
+
+
+def panel_box_inertia(data, at: int, mass: float) -> tuple[float, float, float] | None:
+    """Exact solid-cuboid principal inertia in the body frame for a single-box PDL
+    model: diag(R_prim^T * diag(m/3 * (ej^2 + ek^2)) * R_prim). Verified on all
+    2,738/2,738 vanilla single-box panels to < 2% (research/pdl.md)."""
+    if mass <= 0.0 or data[at + 12] != 1:
+        return None
+    p = at + 0x10
+    if data[p + 0x44] != PDL_SHAPE_BOX:
+        return None
+    ex, ey, ez = struct.unpack_from("<3f", data, p + 0x50)
+    if ex <= 0.0 or ey <= 0.0 or ez <= 0.0:
+        return None
+    c = mass / 3.0
+    i_local = np.diag([c * (ey * ey + ez * ez), c * (ex * ex + ez * ez), c * (ex * ex + ey * ey)])
+    r = np.array(struct.unpack_from("<12f", data, p), dtype=float).reshape(3, 4)[:, :3]
+    i_body = r.T @ i_local @ r
+    return (float(i_body[0, 0]), float(i_body[1, 1]), float(i_body[2, 2]))
+
+
+def _scale_collision(data: bytearray, at: int, scale, body_rot: np.ndarray | None = None) -> None:
+    """Scale active primitives of one PDL collision model (in its body's frame)
+    and rebuild compound prim 0 and bounding radius via Driver.exe 00BD5200."""
+    for k in _active_primitives(data, at):
         p = at + 0x10 + k * 0x60
         t = struct.unpack_from("<3f", data, p + 0x30)
         struct.pack_into("<3f", data, p + 0x30, *(t[a] * scale[a] for a in range(3)))
         e = struct.unpack_from("<3f", data, p + 0x50)
         struct.pack_into("<3f", data, p + 0x50, *(e[a] * scale[a] for a in range(3)))
+    rebuild_pdl_bounds(data, at, body_rot=body_rot)
 
 
 def _map_collision(data: bytearray, at: int, host: Box, forza: Box) -> None:
-    """Root hull: primitive centres mapped host box -> Forza box, extents scaled."""
+    """Root hull: map active primitive centres host box -> Forza box, scale extents,
+    and rebuild compound prim 0 and bounding radius via Driver.exe 00BD5200."""
     scale = host.scale_to(forza)
-    _size, _nbytes, radius, n = struct.unpack_from("<IIfI", data, at)
-    struct.pack_into("<f", data, at + 8, radius * max(scale))
-    for k in range(n):
+    for k in _active_primitives(data, at):
         p = at + 0x10 + k * 0x60
         t = struct.unpack_from("<3f", data, p + 0x30)
         struct.pack_into("<3f", data, p + 0x30, *host.to(forza, t))
         e = struct.unpack_from("<3f", data, p + 0x50)
         struct.pack_into("<3f", data, p + 0x50, *(e[a] * scale[a] for a in range(3)))
+    rebuild_pdl_bounds(data, at)
 
 
 def _primitive_bottom(data, p) -> tuple[float, int]:
-    """(lowest y of one PDL box primitive's corners, the box axis nearest vertical)."""
+    """(lowest y of one PDL primitive's AABB, the primitive axis nearest vertical)."""
     m = struct.unpack_from("<12f", data, p)
     rows = (m[0:3], m[4:7], m[8:11])
     t = struct.unpack_from("<3f", data, p + 0x30)
-    e = struct.unpack_from("<3f", data, p + 0x50)
+    e = _shape_half_extents(data, p)
     return t[1] - sum(abs(e[a] * rows[a][1]) for a in range(3)), max(range(3), key=lambda a: abs(rows[a][1]))
 
 
+def _solid_primitives(data, at: int) -> list[int]:
+    """Active primitive indices that collide with the static world (excluding
+    +0x46 bit 1 / PDL_FLAG_NO_STATIC trailer ramps/floors; 00BF9E94)."""
+    active = list(_active_primitives(data, at))
+    solid = [
+        k for k in active if not (struct.unpack_from("<H", data, at + 0x10 + k * 0x60 + 0x46)[0] & PDL_FLAG_NO_STATIC)
+    ]
+    return solid or active
+
+
 def _collision_bottom(data, at: int) -> float:
-    """Lowest corner (y) over every primitive of one PDL collision model."""
-    n = struct.unpack_from("<I", data, at + 12)[0]
-    return min(_primitive_bottom(data, at + 0x10 + k * 0x60)[0] for k in range(n))
+    """Lowest corner (y) over active static-colliding primitives of one PDL model."""
+    return min(_primitive_bottom(data, at + 0x10 + k * 0x60)[0] for k in _solid_primitives(data, at))
 
 
 def _floor_collision(data: bytearray, at: int, floor: float) -> float:
-    """Raise the bottom of every primitive that reaches below `floor` to it, keeping its top:
-    the box shrinks and moves up along its most vertical axis. Returns the largest raise.
+    """Raise the bottom of every active static-colliding primitive that reaches
+    below `floor` to it, keeping its top (boxes shrink and move up along their
+    most vertical axis; cylinders/spheres shift up), then rebuild prim 0 and
+    bounding radius via 00BD5200. Returns the largest raise.
     The mapped root hull may end no lower than the host's own (mapped onto a low
-    race car's sill, the R8 LMS's ended 5 cm above the ground, lower than any vanilla
-    hull's 8 cm)."""
-    n = struct.unpack_from("<I", data, at + 12)[0]
+    race car's sill, the R8 LMS's ended 5 cm above the ground, lower than any
+    vanilla solid hull's 11.9 cm clearance)."""
     most = 0.0
-    for k in range(n):
+    for k in _solid_primitives(data, at):
         p = at + 0x10 + k * 0x60
         low, a = _primitive_bottom(data, p)
         if low >= floor - 1e-6:
             continue
-        row = struct.unpack_from("<3f", data, p + a * 0x10)
-        e = list(struct.unpack_from("<3f", data, p + 0x50))
-        half = min((floor - low) / 2 / abs(row[1]), e[a])  # along the axis: half the raise each side
         t = struct.unpack_from("<3f", data, p + 0x30)
-        up = 1.0 if row[1] > 0 else -1.0
-        struct.pack_into("<3f", data, p + 0x30, *(t[c] + up * half * row[c] for c in range(3)))
-        e[a] -= half
-        struct.pack_into("<3f", data, p + 0x50, *e)
+        if data[p + 0x44] == PDL_SHAPE_BOX:
+            row = struct.unpack_from("<3f", data, p + a * 0x10)
+            e = list(struct.unpack_from("<3f", data, p + 0x50))
+            half = min((floor - low) / 2 / abs(row[1]), e[a])  # along the axis: half the raise each side
+            up = 1.0 if row[1] > 0 else -1.0
+            struct.pack_into("<3f", data, p + 0x30, *(t[c] + up * half * row[c] for c in range(3)))
+            e[a] -= half
+            struct.pack_into("<3f", data, p + 0x50, *e)
+        else:
+            struct.pack_into("<3f", data, p + 0x30, t[0], t[1] + (floor - low), t[2])
         most = max(most, floor - low)
+    if most > 0.0:
+        rebuild_pdl_bounds(data, at)
     return most
 
 
