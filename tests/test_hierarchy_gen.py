@@ -410,7 +410,7 @@ class VanillaAndCacheValidation(unittest.TestCase):
             self.assertNotIn(41, lay_mx5.panels)
 
         # Shared rear wheel (split_rear_wheel=False) uses front_tyre for hub_y_r and cylinder PDL.
-        lay_rs3 = _layout("fh1", "AUD_RS3_11")
+        lay_rs3 = _layout("fm4", "AUD_RS3_11")
         if lay_rs3 is not None:
             self.assertFalse(lay_rs3.split_rear_wheel)
             self.assertEqual(lay_rs3.rear_tyre, lay_rs3.front_tyre)
