@@ -205,6 +205,11 @@ _DEFAULT_STEERING_AXIS: Vec3 = (0.0, 0.4134, -0.9105)
 _DEFAULT_SUSP_LIMIT = 0.5654867
 _BUMPER_LIMIT_266 = 0.1256637
 _BUMPER_PARAM_266 = 4000.0
+# Exact suspension pivot Y above wheel hub on vanilla 266 Desanne:
+# front (rec 31 role 188 hinge Y -0.265066 minus rec 35 role 27 hub Y -0.398422)
+# rear  (rec 63 role 190 hinge Y -0.278320 minus rec 65 role 29 hub Y -0.398422)
+_FRONT_SUSP_DY_266 = 0.133355
+_REAR_SUSP_DY_266 = 0.120102
 _MIN_HALF_EXTENT = 0.01  # m: non-degenerate box half-extent for flat/thin Forza panels
 
 
@@ -368,26 +373,30 @@ def _role_templates_266() -> dict[int, RoleTemplate]:
             has_collision=True,
             default_half_extents=(0.147176, 0.563759, 0.604954),
         ),
-        # Van side doors (not on 266; vanilla fleet mode, e.g. vans 198/200).
+        # Van/utility side doors (not on 266; vanilla dngvehicles.sp fleet mode:
+        # role 53 has 7 rows, mode 3/7 on spool 186 recs 18/27/78: mass 5.0 kg, axis (0, 0, -1),
+        # rec 18 half-extents (0.053699, 0.457772, 0.518380);
+        # role 52 has 4 rows, mode 3/4 on spool 186 recs 19/28/79: mass 5.0 kg, axis (0, 0, +1),
+        # rec 19 half-extents (0.053699, 0.457772, 0.518380)).
         RoleTemplate(
             53,
             can_detach=True,
             has_hinge=True,
-            hinge_axis=(0.0, 1.0, 0.0),
+            hinge_axis=(0.0, 0.0, -1.0),
             has_body=True,
-            mass=7.41,
+            mass=5.0,
             has_collision=True,
-            default_half_extents=(0.15, 0.65, 0.60),
+            default_half_extents=(0.053699, 0.457772, 0.518380),
         ),
         RoleTemplate(
             52,
             can_detach=True,
             has_hinge=True,
-            hinge_axis=(0.0, -1.0, 0.0),
+            hinge_axis=(0.0, 0.0, 1.0),
             has_body=True,
-            mass=7.41,
+            mass=5.0,
             has_collision=True,
-            default_half_extents=(0.15, 0.65, 0.60),
+            default_half_extents=(0.053699, 0.457772, 0.518380),
         ),
         # Mirrors (266 recs 37, 42).
         RoleTemplate(
@@ -498,14 +507,15 @@ def _role_templates_266() -> dict[int, RoleTemplate]:
             has_collision=True,
             default_half_extents=(0.665177, 0.164553, 0.470536),
         ),
-        # Spoiler / hatch (not on 266; vanilla fleet mode: 46/49 unhinged detachable, mass 5.0 kg).
+        # Spoiler / hatch (not on 266; vanilla dngvehicles.sp 49 rows: 43/49 unhinged
+        # detachable, 46/49 mass 5.0 kg; median PDL half-extents across all 49 rows).
         RoleTemplate(
             124,
             can_detach=True,
             has_body=True,
             mass=5.0,
             has_collision=True,
-            default_half_extents=(0.65, 0.10, 0.25),
+            default_half_extents=(0.675230, 0.065844, 0.143094),
         ),
         # Exhaust parts (266 recs 14, 24).
         RoleTemplate(
@@ -1247,9 +1257,46 @@ def _detect_tail_trails(sec_tris: dict[str, np.ndarray], body_box: Box, lamps) -
     return (-x, y, z), (x, y, z)
 
 
+def _collect_headlights(
+    tris: np.ndarray,
+    body_box: Box,
+    role_chunks: dict[int, list[np.ndarray]],
+) -> None:
+    """Route headlight/glassHL triangles to role 50 (+x) / 51 (-x), splitting merged
+    both-sides/front+rear sections and rejecting FH1 origin-dummy placeholder cubes.
+
+    Measured across all 721 cached FH1+FM4 cars:
+    - 3 cars (CHE_Express2500Cargo_05, BUS_TOUR_12, DOD_Durango_99) merge left+right
+      and front+rear lenses into one ``glassLHL`` section; filtering to forward
+      triangles (``tri_cz > body_box.centre[2]``) and splitting by ``tri_cx`` recovers
+      both front headlights cleanly.
+    - All 32 origin-dummy sections (13 FH1 traffic/utility cars) have
+      ``|cx| / half_w <= 0.061`` and ``(cz - body_cz) / half_l <= 0.259``; the closest
+      real headlights (``fm4/AH_Sprite_58``) sit at ``|cx| / half_w >= 0.466`` and
+      ``z_frac >= 0.942`` (all real headlights have ``z_frac >= 0.4``).
+    """
+    centres = tris.mean(axis=1)
+    fwd = tris[centres[:, 2] > body_box.centre[2]]
+    if not len(fwd):
+        return
+    fwd_c = fwd.mean(axis=1)
+    half_w = max(abs(body_box.lo[0]), abs(body_box.hi[0]), 1e-6)
+    half_l = max(body_box.size[2] * 0.5, 1e-6)
+    for role, sub in ((50, fwd[fwd_c[:, 0] >= 0.0]), (51, fwd[fwd_c[:, 0] < 0.0])):
+        if not len(sub):
+            continue
+        box = _box_from_tris(sub)
+        if box is None:
+            continue
+        if abs(box.centre[0]) < 0.20 * half_w or (box.centre[2] - body_box.centre[2]) < 0.35 * half_l:
+            continue
+        role_chunks[role].append(sub)
+
+
 def _detect_exterior_panels(
     sec_tris: dict[str, np.ndarray],
     car_folder: Path,
+    body_box: Box,
 ) -> tuple[dict[int, Box], dict[int, np.ndarray]]:
     """Detect explicit Forza exterior panel sections (bonnet, boot, spoiler, bumpers,
     headlights, mirrors, exhausts) and their placed point clouds."""
@@ -1266,11 +1313,14 @@ def _detect_exterior_panels(
         elif name.startswith(("bumperr", "bumperframer")):
             role_chunks[36].append(tris)
         elif name.startswith("headlight") or name in ("glasslhl", "glassrhl"):
-            pts = tris.reshape(-1, 3)
-            cx = float(pts[:, 0].mean())
-            role_chunks[50 if cx >= 0.0 else 51].append(tris)
+            _collect_headlights(tris, body_box, role_chunks)
         elif name.startswith("mirror"):
             pts = tris.reshape(-1, 3)
+            # Across all 721 cached cars, mirror sections straddling x = 0
+            # (lo_x < 0 < hi_x) are centreline interior rearview / cowl mirrors
+            # (MAZ_MX5SL_10, MAS_300S_57, AST_DBR1_58), not exterior wing mirrors.
+            if float(pts[:, 0].min()) < 0.0 < float(pts[:, 0].max()):
+                continue
             cx = float(pts[:, 0].mean())
             role_chunks[40 if cx >= 0.0 else 41].append(tris)
         elif name.startswith("exhaust"):
@@ -1327,10 +1377,13 @@ def _detect_wheel_geometry(car, dims, place, db: Path | None):
     f_rad, f_wid = dims.radius * fits["front"][1], dims.tyre_width * fits["front"][0]
     r_rad, r_wid = dims.radius * fits["rear"][1], dims.tyre_width * fits["rear"][0]
     split_rear = abs(r_rad - f_rad) > REAR_PART_RADIUS or abs(r_wid - f_wid) > REAR_PART_WIDTH
+    # When front and rear share one wheel MODL part (not split_rear), both axles use
+    # the front wheel geometry for hub height, track offset, cylinder PDL, and inertia.
+    r_rad_eff, r_wid_eff = (r_rad, r_wid) if split_rear else (f_rad, f_wid)
     f_ht = (dims.track_outer - f_wid) * 0.5
-    r_ht = ((dims.rear_track_outer or dims.track_outer) - r_wid) * 0.5
+    r_ht = ((dims.rear_track_outer or dims.track_outer) - r_wid_eff) * 0.5
     hub_y_f = place.dy - dims.ride_height + f_rad
-    hub_y_r = place.dy - dims.ride_height + r_rad
+    hub_y_r = place.dy - dims.ride_height + r_rad_eff
     front_z = -(dims.mid_z - dims.wheelbase * 0.5) + place.dz
     rear_z = -(dims.mid_z + dims.wheelbase * 0.5) + place.dz
     wheel_hubs: dict[int, Vec3] = {
@@ -1339,7 +1392,7 @@ def _detect_wheel_geometry(car, dims, place, db: Path | None):
         29: (r_ht, hub_y_r, rear_z),
         30: (-r_ht, hub_y_r, rear_z),
     }
-    return wheel_hubs, (f_rad, f_wid), (r_rad, r_wid), split_rear, front_z, rear_z
+    return wheel_hubs, (f_rad, f_wid), (r_rad_eff, r_wid_eff), split_rear, front_z, rear_z
 
 
 def detect_layout(
@@ -1381,7 +1434,7 @@ def detect_layout(
     doors = info.doors if info.doors is not None else (4 if body_class in ("sedan", "suv", "wagon") else 2)
     has_side_doors = body_class == "van"
 
-    panels, panel_pts = _detect_exterior_panels(sec_tris, car.folder)
+    panels, panel_pts = _detect_exterior_panels(sec_tris, car.folder, body_box)
     dw_panels, dw_pts, chassis_pts = _detect_doors_and_wings(
         car, place, body_box, front_z, rear_z, doors, has_side_doors=has_side_doors
     )
@@ -1451,9 +1504,9 @@ def detect_layout(
 def _panel_hinge_pose(role: int, box: Box, tmpl: RoleTemplate) -> tuple[Vec3, Vec3]:
     """Derive hinge (pivot, axis) in DSF model space from a Forza panel's ``Box``."""
     cx, cy, cz = box.centre
-    if role in (31, 54, 52):  # +x doors: front shut line, vertical -Y axis
+    if role in (31, 54, 52):  # +x doors: front shut line, template hinge axis
         return (box.hi[0], cy, box.hi[2]), tmpl.hinge_axis
-    if role in (32, 55, 53):  # -x doors: front shut line, vertical +Y axis
+    if role in (32, 55, 53):  # -x doors: front shut line, template hinge axis
         return (box.lo[0], cy, box.hi[2]), tmpl.hinge_axis
     if role == 33:  # +x front wing: rear shut line, vertical +Y axis
         return (box.hi[0], cy, box.lo[2]), tmpl.hinge_axis
@@ -1582,12 +1635,22 @@ class _TreeBuilder:
             entries["hinges"] = pack_hinge(piv, ax, lim, par)
             h_axis_bits = upvh.hinge_axis_bit(ax)
 
-        if tmpl.has_collision or (ov is not None and ov.pdl_model is not None):
-            body_rot_t = ov.body_rot if ov and ov.body_rot is not None else tmpl.body_rot
-            rot_mat = np.array(body_rot_t, dtype=float).reshape(3, 4)[:, :3]
-            if ov is not None and ov.pdl_model is not None:
-                collision = ov.pdl_model
+        has_custom_pdl = ov is not None and ov.pdl_model is not None
+        # Only keep a non-identity template body_rot (e.g. 266 bonnet/boot tilt) when a
+        # matching PDL model or explicit body_rot override is supplied; rotating an
+        # axis-aligned fallback box by a tilted frame inflates its 00BD5200 radius.
+        if ov is not None and ov.body_rot is not None:
+            body_rot_t = ov.body_rot
+        elif has_custom_pdl:
+            body_rot_t = tmpl.body_rot
+        else:
+            body_rot_t = _IDENT_3X4
+
+        if tmpl.has_collision or has_custom_pdl:
+            if has_custom_pdl:
+                collision = ov.pdl_model  # type: ignore[union-attr]
             else:
+                rot_mat = np.array(body_rot_t, dtype=float).reshape(3, 4)[:, :3]
                 half = (box.size[0] * 0.5, box.size[1] * 0.5, box.size[2] * 0.5)
                 if max(half) < 1e-3 and any(tmpl.default_half_extents):
                     half = tmpl.default_half_extents
@@ -1595,7 +1658,6 @@ class _TreeBuilder:
 
         if tmpl.has_body:
             mass = ov.mass if ov and ov.mass is not None else tmpl.mass
-            body_rot_t = ov.body_rot if ov and ov.body_rot is not None else tmpl.body_rot
             inertia = panel_box_inertia(collision, 0, mass) if collision is not None else None
             if inertia is None:
                 hx, hy, hz = (max(_MIN_HALF_EXTENT, box.size[a] * 0.5) for a in range(3))
@@ -1626,7 +1688,7 @@ class _TreeBuilder:
         tmpl = self.templates[role]
         front = role in (27, 28)
         hub = self.layout.wheel_hubs[role]
-        rad, wid = self.layout.front_tyre if front else self.layout.rear_tyre
+        rad, wid = self.layout.front_tyre if (front or not self.layout.split_rear_wheel) else self.layout.rear_tyre
         full_uid = self.wheel_full_f if front else self.wheel_full_r
         ext_uid = self.wheel_ext_f if front else self.wheel_ext_r
         collision = make_cylinder_pdl(rad, wid)
@@ -1755,7 +1817,7 @@ def _append_front_assembly(
             parent_node.children.append(m_node)
 
     hub_rf, hub_lf = layout.wheel_hubs[28], layout.wheel_hubs[27]
-    fsusp_piv = (0.0, 0.5 * (hub_rf[1] + hub_lf[1]) + 0.13, 0.5 * (hub_rf[2] + hub_lf[2]))
+    fsusp_piv = (0.0, 0.5 * (hub_rf[1] + hub_lf[1]) + _FRONT_SUSP_DY_266, 0.5 * (hub_rf[2] + hub_lf[2]))
     fsusp_node = b.make_panel_node(188, Box(fsusp_piv, fsusp_piv), hinge_pivot=fsusp_piv)
     for k_role, w_role, hub in ((156, 28, hub_rf), (155, 27, hub_lf)):
         k_node = b.make_panel_node(k_role, Box(hub, hub), hinge_pivot=hub)
@@ -1817,7 +1879,7 @@ def _append_rear_assembly(b: _TreeBuilder, layout: CarLayout, body_node: Node, r
         body_node.children.append(rg_node)
 
     hub_rr, hub_lr = layout.wheel_hubs[30], layout.wheel_hubs[29]
-    rsusp_piv = (0.0, 0.5 * (hub_rr[1] + hub_lr[1]) + 0.12, 0.5 * (hub_rr[2] + hub_lr[2]))
+    rsusp_piv = (0.0, 0.5 * (hub_rr[1] + hub_lr[1]) + _REAR_SUSP_DY_266, 0.5 * (hub_rr[2] + hub_lr[2]))
     rsusp_node = b.make_panel_node(190, Box(rsusp_piv, rsusp_piv), hinge_pivot=rsusp_piv)
     for w_role in (30, 29):
         rsusp_node.children.append(b.make_wheel_node(w_role))
@@ -2122,16 +2184,19 @@ def _check_pdl_and_siblings(upvh_data: bytes, h: upvh.Hierarchy, errors: list[st
             errors.append(f"record {r.index}: gauge children invalid or out of order")
 
 
-def _check_tables(h: upvh.Hierarchy, errors: list[str]) -> None:
+def _check_tables(h: upvh.Hierarchy, errors: list[str], *, strict_wheels: bool) -> None:
     par = upvh.parents(h)
-    for i, e in enumerate(h.table("hinges")):
+    hinges = h.table("hinges")
+    bodies = h.table("bodies")
+    wheels = h.table("wheels")
+    for i, e in enumerate(hinges):
         if (
             e[0x28:] != bytes(8)
             or struct.unpack_from("<f", e, 12)[0] != 1.0
             or struct.unpack_from("<f", e, 28)[0] != 0.0
         ):
             errors.append(f"hinge {i}: invalid w or tail")
-    for i, e in enumerate(h.table("bodies")):
+    for i, e in enumerate(bodies):
         m4 = struct.unpack_from("<16f", e, 0x50)
         if not all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(m4, _IDENT_4X4, strict=True)) or e[0x90:] != bytes(
             0x20
@@ -2140,12 +2205,23 @@ def _check_tables(h: upvh.Hierarchy, errors: list[str]) -> None:
     for i, e in enumerate(h.table("seats")):
         if e[0x29:] != bytes(7) or struct.unpack_from("<I", e, 0x20)[0] not in (1, 2):
             errors.append(f"seat {i}: invalid gauge id or tail")
-    for i, e in enumerate(h.table("wheels")):
+    for i, e in enumerate(wheels):
         x = struct.unpack_from("<f", e, 0)[0]
         want_q = _LEFT_WHEEL_QUAT if x < 0.0 else _IDENT_QUAT
         got_q = struct.unpack_from("<4f", e, 16)
         if not all(math.isclose(a, b, abs_tol=1e-4) for a, b in zip(got_q, want_q, strict=True)):
             errors.append(f"wheel {i}: invalid quaternion")
+    if strict_wheels:
+        for r in h.records:
+            if r.type != 2:
+                continue
+            hp = struct.unpack_from("<3f", hinges[r.hinge], 0)
+            wp = struct.unpack_from("<3f", wheels[r.wheel], 0)
+            bp = struct.unpack_from("<3f", bodies[r.body], 0x30)
+            if not all(math.isclose(a, b, abs_tol=1e-5) for a, b in zip(hp, wp, strict=True)):
+                errors.append(f"wheel record {r.index}: hinge.pivot != wheel.hub")
+            if not all(math.isclose(a, -b, abs_tol=1e-5) for a, b in zip(wp, bp, strict=True)):
+                errors.append(f"wheel record {r.index}: wheel.hub != -body.pos")
     _check_lights_and_attachments(h, par, errors)
 
 
@@ -2176,34 +2252,46 @@ def _check_lights_and_attachments(h: upvh.Hierarchy, par: list[int | None], erro
             errors.append(f"record {r.index}: attachment xyz != marker xyz")
 
 
+def _check_modl_set(
+    label: str,
+    modl: bytes,
+    refs: set[bytes],
+    errors: list[str],
+    *,
+    strict_modl: bool,
+) -> list[bytes]:
+    parts = upvh.modl_part_uids(modl)
+    pset = set(parts)
+    missing = refs - pset
+    if missing:
+        errors.append(f"{label} MODL missing {len(missing)} referenced UID(s)")
+    if strict_modl and pset != refs:
+        errors.append(f"{label} MODL has {len(pset - refs)} unreferenced dead part(s)")
+    return parts
+
+
 def _check_modls(
     h: upvh.Hierarchy,
     full_modl: bytes | None,
     int_modl: bytes | None,
     ext_modl: bytes | None,
     errors: list[str],
+    *,
+    strict_modl: bool,
 ) -> None:
     if full_modl is not None:
-        f_parts = upvh.modl_part_uids(full_modl)
+        ref_full = {r.uid for r in h.records if r.uid is not None}
+        f_parts = _check_modl_set("full", full_modl, ref_full, errors, strict_modl=strict_modl)
         if not f_parts or h.model_uid != f_parts[0]:
             errors.append("model_uid != full MODL part 0")
-        f_set = set(f_parts)
-        for r in h.records:
-            if r.uid is not None and r.uid not in f_set:
-                errors.append(f"record {r.index}: UID missing from full MODL")
     if int_modl is not None:
-        i_set = set(upvh.modl_part_uids(int_modl))
-        for n_ll, (iu, _) in enumerate(h.lod_links()):
-            if iu is not None and iu not in i_set:
-                errors.append(f"lod_link {n_ll}: interior UID missing from interior MODL")
+        ref_int = {iu for iu, _ in h.lod_links() if iu is not None}
+        _check_modl_set("interior", int_modl, ref_int, errors, strict_modl=strict_modl)
     if ext_modl is not None:
-        e_set = set(upvh.modl_part_uids(ext_modl))
-        for n_ll, (_, eu) in enumerate(h.lod_links()):
-            if eu is not None and eu not in e_set:
-                errors.append(f"lod_link {n_ll}: exterior UID missing from exterior MODL")
-        for n_at, att in enumerate(h.table("attachments")):
-            if upvh.swap_uid(att[0x10:0x18]) not in e_set:
-                errors.append(f"attachment {n_at}: exterior UID missing from exterior MODL")
+        ref_ext = {eu for _, eu in h.lod_links() if eu is not None} | {
+            upvh.swap_uid(att[0x10:0x18]) for att in h.table("attachments")
+        }
+        _check_modl_set("exterior", ext_modl, ref_ext, errors, strict_modl=strict_modl)
 
 
 def validate_invariants(
@@ -2214,6 +2302,8 @@ def validate_invariants(
     ext_modl: bytes | None = None,
     allow_unread_markers: bool = False,
     strict_models: bool = True,
+    strict_wheels: bool = True,
+    strict_modl: bool = False,
 ) -> list[str]:
     """Check every runtime-meaningful vanilla fleet invariant from ``tools/re/host_free.py``
     and ``upvh.lint`` on a generated (or vanilla) UPVH. Returns a list of violations (empty = pass)."""
@@ -2232,6 +2322,6 @@ def validate_invariants(
     _check_header_and_shape(upvh_data, h, errors)
     _check_indices_and_flags(h, errors, allow_unread_markers=allow_unread_markers, strict_models=strict_models)
     _check_pdl_and_siblings(upvh_data, h, errors)
-    _check_tables(h, errors)
-    _check_modls(h, full_modl, int_modl, ext_modl, errors)
+    _check_tables(h, errors, strict_wheels=strict_wheels)
+    _check_modls(h, full_modl, int_modl, ext_modl, errors, strict_modl=strict_modl)
     return errors

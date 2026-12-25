@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import struct
 import unittest
+from pathlib import Path
+
+import numpy as np
 
 from dsfforza import REPO
 from dsfforza.convert.damage import hierarchy_gen as hg
@@ -111,7 +115,10 @@ class SyntheticHierarchyGen(unittest.TestCase):
                 fm = hg.build_modl_skeleton(gen, kind=0)
                 im = hg.build_modl_skeleton(gen, kind=1)
                 em = hg.build_modl_skeleton(gen, kind=2)
-                self.assertEqual(hg.validate_invariants(gen.upvh, full_modl=fm, int_modl=im, ext_modl=em), [])
+                self.assertEqual(
+                    hg.validate_invariants(gen.upvh, full_modl=fm, int_modl=im, ext_modl=em, strict_modl=True),
+                    [],
+                )
                 self.assertEqual(Tree.decode(gen.upvh).encode(derive_flags=True), gen.upvh)
                 h = upvh.parse(gen.upvh)
                 self.assertEqual(h.hierarchy_id, 304)
@@ -190,6 +197,108 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertAlmostEqual(iy, 0.16422, places=4)
         self.assertEqual(iy, iz)
 
+    def test_shared_rear_wheel_uses_front_tyre_even_when_rear_tyre_differs(self):
+        base = _synthetic_layout(split_rear_wheel=False)
+        # Deliberately pass a mismatched rear_tyre while split_rear_wheel=False.
+        layout = hg.CarLayout(**{**base.__dict__, "front_tyre": (0.31, 0.22), "rear_tyre": (0.36, 0.30)})
+        gen = hg.generate_hierarchy(layout, spool_id=340, uid_prefix=b"shrw")
+        self.assertEqual(hg.validate_invariants(gen.upvh), [])
+        h = upvh.parse(gen.upvh)
+        bodies = h.table("bodies")
+        by_role = {r.role: r for r in h.records if r.type == 2}
+        # Front and rear share the same wheel MODL UID, cylinder PDL, and inertia.
+        self.assertEqual(by_role[27].uid, by_role[29].uid)
+        f_pdl = gen.upvh[
+            h.pdl_offset + 0x10 + by_role[27].collision : h.pdl_offset + 0x10 + by_role[27].collision + 112
+        ]
+        r_pdl = gen.upvh[
+            h.pdl_offset + 0x10 + by_role[29].collision : h.pdl_offset + 0x10 + by_role[29].collision + 112
+        ]
+        self.assertEqual(f_pdl, r_pdl)
+        f_iner = struct.unpack_from("<3f", bodies[by_role[27].body], 0x40)
+        r_iner = struct.unpack_from("<3f", bodies[by_role[29].body], 0x40)
+        self.assertEqual(f_iner, r_iner)
+
+    def test_fallback_aabb_panel_uses_identity_body_rot(self):
+        layout = _synthetic_layout()
+        gen = hg.generate_hierarchy(layout, spool_id=341, uid_prefix=b"aabb")
+        h = upvh.parse(gen.upvh)
+        bodies = h.table("bodies")
+        for role in (4, 5):
+            rec = next(r for r in h.records if r.type == 1 and r.role == role)
+            rot = struct.unpack_from("<12f", bodies[rec.body], 0)
+            self.assertEqual(rot, hg._IDENT_3X4)
+            box = layout.panels[role]
+            want_r = math.sqrt(sum((s * 0.5) ** 2 for s in box.size))
+            got_r = struct.unpack_from("<f", gen.upvh, h.pdl_offset + 0x10 + rec.collision + 8)[0]
+            self.assertAlmostEqual(got_r, want_r, places=5)
+        # Supplying a custom PDL keeps the template's tilted body_rot by default.
+        ov = hg.PanelOverride(pdl_model=hg.make_box_pdl((0.5, 0.1, 0.5)))
+        gen_ov = hg.generate_hierarchy(layout, spool_id=342, uid_prefix=b"tilt", overrides={4: ov})
+        h_ov = upvh.parse(gen_ov.upvh)
+        bonnet = next(r for r in h_ov.records if r.type == 1 and r.role == 4)
+        rot_ov = struct.unpack_from("<12f", h_ov.table("bodies")[bonnet.body], 0)
+        for a, b in zip(rot_ov, hg._BONNET_ROT_266, strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+
+    def test_detect_exterior_panels_headlight_split_dummy_and_centreline_mirror(self):
+        def _tri(lo, hi):
+            return np.array([[[lo[0], lo[1], lo[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]]]], dtype=float)
+
+        body_box = Box((-1.0, -0.4, -2.5), (1.0, 1.0, 2.5))
+        sec_tris = {
+            # Merged both-sides + front-and-rear glasslhl (like CHE_Express2500Cargo_05 / BUS_TOUR_12).
+            "glasslhl": np.concatenate(
+                [
+                    _tri((0.55, 0.10, 2.10), (0.90, 0.30, 2.40)),
+                    _tri((-0.90, 0.10, 2.10), (-0.55, 0.30, 2.40)),
+                    _tri((0.55, 0.10, -2.40), (0.90, 0.30, -2.10)),
+                    _tri((-0.90, 0.10, -2.40), (-0.55, 0.30, -2.10)),
+                ],
+                axis=0,
+            ),
+            # Origin-dummy cubes (like FH1 traffic/utility placeholders) must be rejected.
+            "headlightl": _tri((-0.10, -0.25, -0.05), (0.10, -0.05, 0.15)),
+            "headlightr": _tri((-0.10, -0.25, -0.05), (0.10, -0.05, 0.15)),
+            # Centreline interior rearview mirror (like MAZ_MX5SL_10) must be rejected.
+            "mirrorl": _tri((-0.08, 0.48, 0.48), (0.08, 0.60, 0.73)),
+            # Real exterior right wing mirror must be kept.
+            "mirrorr": _tri((-1.05, 0.22, 0.45), (-0.85, 0.36, 0.62)),
+        }
+        panels, _ = hg._detect_exterior_panels(sec_tris, Path(), body_box)
+        self.assertIn(50, panels)
+        self.assertIn(51, panels)
+        self.assertGreater(panels[50].lo[0], 0.5)
+        self.assertLess(panels[51].hi[0], -0.5)
+        self.assertGreater(panels[50].lo[2], 2.0)
+        self.assertGreater(panels[51].lo[2], 2.0)
+        self.assertNotIn(40, panels)
+        self.assertIn(41, panels)
+
+    def test_validate_invariants_catches_wheel_alignment_and_dead_modl_parts(self):
+        layout = _synthetic_layout()
+        gen = hg.generate_hierarchy(layout, spool_id=343, uid_prefix=b"invt")
+        fm = hg.build_modl_skeleton(gen, kind=0)
+        self.assertEqual(hg.validate_invariants(gen.upvh, full_modl=fm, strict_modl=True), [])
+
+        # Corrupt wheel hinge pivot X by 5 cm -> caught by strict_wheels=True.
+        t = Tree.decode(gen.upvh)
+        fsusp = next(n for n in t.root.children[1].children if n.record.role == 188)
+        w28 = fsusp.children[0].children[0]
+        hg_buf = bytearray(w28.entries["hinges"])
+        struct.pack_into("<f", hg_buf, 0, struct.unpack_from("<f", hg_buf, 0)[0] + 0.05)
+        w28.entries["hinges"] = bytes(hg_buf)
+        bad_wheel = t.encode(derive_flags=True)
+        errs = hg.validate_invariants(bad_wheel)
+        self.assertTrue(any("hinge.pivot != wheel.hub" in e for e in errs), errs)
+
+        # Add an unreferenced dead part to full_modl -> caught by strict_modl=True.
+        extra = dataclasses.replace(gen, full_part_uids=[*gen.full_part_uids, hg.vanilla_like_uid(b"dead", 99)])
+        dead_fm = hg.build_modl_skeleton(extra, kind=0)
+        self.assertEqual(hg.validate_invariants(gen.upvh, full_modl=dead_fm, strict_modl=False), [])
+        errs_dead = hg.validate_invariants(gen.upvh, full_modl=dead_fm, strict_modl=True)
+        self.assertTrue(any("unreferenced dead part" in e for e in errs_dead), errs_dead)
+
 
 class VanillaAndCacheValidation(unittest.TestCase):
     def test_role_templates_266_match_live_vanilla_desanne(self):
@@ -221,6 +330,9 @@ class VanillaAndCacheValidation(unittest.TestCase):
                 self.assertEqual(getattr(rt, fld), getattr(ref, fld), f"role {role} {fld}")
             for fld in ("hinge_limit", "hinge_param", "mass"):
                 self.assertAlmostEqual(getattr(rt, fld), getattr(ref, fld), places=3, msg=f"role {role} {fld}")
+            for fld in ("hinge_axis", "body_rot", "default_half_extents"):
+                for a, b in zip(getattr(rt, fld), getattr(ref, fld), strict=True):
+                    self.assertAlmostEqual(a, b, places=4, msg=f"role {role} {fld}")
 
     def test_cached_diverse_forza_body_classes(self):
         cache = REPO / "out" / "cache"
@@ -251,4 +363,55 @@ class VanillaAndCacheValidation(unittest.TestCase):
                 fm = hg.build_modl_skeleton(gen, kind=0)
                 im = hg.build_modl_skeleton(gen, kind=1)
                 em = hg.build_modl_skeleton(gen, kind=2)
-                self.assertEqual(hg.validate_invariants(gen.upvh, full_modl=fm, int_modl=im, ext_modl=em), [])
+                self.assertEqual(
+                    hg.validate_invariants(gen.upvh, full_modl=fm, int_modl=im, ext_modl=em, strict_modl=True),
+                    [],
+                )
+
+    def test_cached_headlight_mirror_and_shared_wheel_regressions(self):
+        cache = REPO / "out" / "cache"
+        if not cache.is_dir():
+            self.skipTest("no cached Forza cars present")
+        from dsfforza.convert.forza2dsf import Placement, car_dims, load_car
+
+        def _layout(game: str, name: str):
+            folder = cache / game / name
+            if not folder.is_dir():
+                return None
+            car = load_car(folder, name)
+            dims = car_dims(car, fit_arches=False)
+            place = Placement(dy=-0.3984 + dims.radius - dims.ride_height, dz=0.1155 + dims.mid_z)
+            return hg.detect_layout(car, dims, place)
+
+        # Merged both-sides + front/rear glassLHL must split cleanly into 50 (+x) and 51 (-x).
+        for name in ("CHE_Express2500Cargo_05", "BUS_TOUR_12", "DOD_Durango_99"):
+            lay = _layout("fh1", name)
+            if lay is None:
+                continue
+            self.assertIn(50, lay.panels, name)
+            self.assertIn(51, lay.panels, name)
+            self.assertGreater(lay.panels[50].lo[0], 0.4, name)
+            self.assertLess(lay.panels[51].hi[0], -0.4, name)
+            self.assertGreater(lay.panels[50].lo[2], lay.body_box.centre[2], name)
+            self.assertGreater(lay.panels[51].lo[2], lay.body_box.centre[2], name)
+
+        # Origin-dummy headlight placeholders must not emit phantom headlight panels.
+        for name in ("AUD_A4Avant_04", "KEN_T440_12", "TOY_Camry_07"):
+            lay = _layout("fh1", name)
+            if lay is None:
+                continue
+            self.assertNotIn(50, lay.panels, name)
+            self.assertNotIn(51, lay.panels, name)
+
+        # Centreline interior mirror on MAZ_MX5SL_10 must not be classified as exterior mirror 40.
+        lay_mx5 = _layout("fh1", "MAZ_MX5SL_10")
+        if lay_mx5 is not None:
+            self.assertNotIn(40, lay_mx5.panels)
+            self.assertNotIn(41, lay_mx5.panels)
+
+        # Shared rear wheel (split_rear_wheel=False) uses front_tyre for hub_y_r and cylinder PDL.
+        lay_rs3 = _layout("fh1", "AUD_RS3_11")
+        if lay_rs3 is not None:
+            self.assertFalse(lay_rs3.split_rear_wheel)
+            self.assertEqual(lay_rs3.rear_tyre, lay_rs3.front_tyre)
+            self.assertAlmostEqual(lay_rs3.wheel_hubs[27][1], lay_rs3.wheel_hubs[29][1], places=6)

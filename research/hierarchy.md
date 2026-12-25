@@ -399,16 +399,22 @@ and **zero** unread donor markers (`69–76`, `92`).
   glass, `77` exhaust `<= 4`, `81` engine, `85` light-trail attachments).
 - **Roster-wide offline validation (721 / 721 cached FH1+FM4 cars, 0 failures):**
   Every generated car passes `upvh.parse`, `Tree.decode(data).encode(derive_flags=True) == data`,
-  and `validate_invariants` (all runtime-meaningful `host_free.py` rules + MODL
-  UID / LOD-link / attachment checks):
-  - Slots: max `23` (`<= 31`); panel-data models: max `26` (`<= 63`); records:
+  and `validate_invariants(..., strict_wheels=True, strict_modl=True)` (all
+  runtime-meaningful `host_free.py` rules, wheel `hinge.pivot == wheel.hub == -body.pos`
+  alignment, and zero-dead-part MODL UID / LOD-link / attachment checks):
+  - Slots: max `24` (`<= 31`); panel-data models: max `27` (`<= 63`); records:
     `35..50` (vs `77` on donor 266).
   - Body classes covered: 213 coupes, 112 hatches, 111 race, 99 supercars, 69
     sedans, 47 convertibles, 39 muscle, 18 SUVs, 7 pickups, 3 vans, 1 wagon, 1
-    truck, 1 bus (`54` open-top, `347` split rear wheels).
+    truck, 1 bus (`54` open-top, `347` split rear wheels; all `374` shared-wheel
+    cars use `front_tyre` for rear wheel cylinder, inertia, and hub height).
   - Doors: `606` 2-door, `115` 4-door.
-  - Direct mirror mounts: `281` (+x door `31`), `264` (-x door `32`), `753`
-    chassis (`38`), `38` bonnet (`4`), `2` front wings (`33`/`34`).
+  - Headlights: `711` cars with symmetric `(50, 51)` pairs (including forward-split
+    merged `glassLHL` on `CHE_Express2500Cargo_05`, `BUS_TOUR_12`, `DOD_Durango_99`),
+    `10` FH1 traffic/utility cars with none (origin-dummy placeholders rejected).
+  - Direct mirror mounts (`1,335` exterior wing mirrors; 3 centreline interior/cowl
+    mirrors spanning `x = 0` rejected): `280` (+x door `31`), `264` (-x door `32`),
+    `751` chassis (`38`), `38` bonnet (`4`), `2` front wings (`33`/`34`).
 - **Paired headless VM proof-of-concept (confirmed-runtime):** Swapping
   zero-template-byte generated UPVHs + MODL part tables into host-266 ports of
   `NIS_370Z_10` (2-door coupe, `80 -> 63` records, `33 -> 27` full parts) and
