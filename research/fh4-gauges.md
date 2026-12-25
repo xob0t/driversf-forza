@@ -384,3 +384,132 @@ two matched in RGB and alpha in all 11 static view and lighting
 combinations per car. Local `out/sign` contains `travel.jsonl`,
 `integrated.jsonl`, `actual.jsonl`, `vm-reference.json`, `before`,
 `after`, `rc/diff.json` and `static.log`. Runtime verification is open.
+
+## First-key start poses (#1007, confirmed static and runtime)
+
+A bound Dash needle mesh is stored at the skeleton bind pose
+$W_{\text{bind}} = H L_{\text{bind}}$, while its GR2 clip starts at
+local transform $G(0)$ at playback time $t = 0$. When $G(0) \neq
+L_{\text{bind}}$ — in rotation (e.g. `CHE_HooniganNova_72` speed,
+133.8834°; `VW_Beetle_66` speed, 179.2426°; `BMW_E46M3_05` tach,
+123.1684°) or in local pivot translation (e.g. `FER_F12tdf_15` tach,
+13.4963 mm; `PON_FirebirdTransAm_77` tach, 2.7870 mm) — leaving the
+rest mesh at bind puts DSF's zero reading on the wrong dial mark or
+off the hub.
+
+### Derived start-pose transform
+
+With common art basis $B = \operatorname{diag}(1, 1, -1, 1)$
+($B^{-1} = B$), identity scene and group placements, parent world bind
+$H$ (`hand.parent_world`), stored inverse world bind $K$
+(`hand.inverse_world`) and first-key local matrix $G(0) =
+\text{track.matrix}(0)$, the Forza-space deformation from bind to
+playback zero and the corresponding rotation pivot are:
+
+```text
+D0 = B H G(0) K B
+p0 = (B H G(0))[:3, 3]
+```
+
+Every subsequent pose along the clip satisfies
+$B H G(t) K B = (B H G(t) G(0)^{-1} H^{-1} B) D_0$, so with a constant
+local pivot (`len(track.position.controls) == 1`) and identity scale,
+transforming rest vertices by $D_0$ (and normals by $D_{0,:3,:3}$,
+renormalized) and setting the gauge pivot to $p_0$ places playback zero
+on Forza's exact $t = 0$ pose and rotates about the animation's own
+pivot. Updating vertices without $p_0$ doubles the error on translated
+pivots (`FER_F12tdf_15`: 13.53 mm → 26.99 mm vs 0.17 mm with $p_0$).
+
+`fh4_needles.corrected_dials` reuses the single scene skeleton read per
+car and runs after `dial_bindings` on bound automatic hands. Before
+applying `(D0, p0)` it requires: the existing parent rigidity and
+no-animated-ancestor checks (`_parent`), `knots[0] == 0` with finite
+nonzero first orientation control, constant local position, identity
+scale, `W_bind @ K ≈ I` and `pivots[family] ≈ (B @ W_bind)[:3, 3]`
+within float32 chain roundoff, and a proper rigid `D0[:3, :3]`. When
+`p0` agrees with `pivots[family]` within that same float32 accumulation
+bound, the original pivot is preserved verbatim so unchanged cars keep
+byte-identical UPVH records. Any guard failure warns and leaves that
+hand's axis, pivot and rest section untouched without affecting the
+other dial.
+
+### 759-car roster survey and offline depth checks
+
+Across all 759 stock player archives:
+
+- **Bound automatic hands (592 hands across 399 cars)**: Dash modelbin
+  bind matches the scene skeleton bind to 0.0001 mm on all 592 hands;
+  `max |W_bind @ K - I| = 9.013e-7`, `max |R0.T @ R0 - I| = 1.158e-6`,
+  and 0/592 fail any track or rigidity guard (`corrected_dials` logged
+  0 warnings across 399 cars; 22.50 s CPU total, ~56 ms/car CPU).
+- **Changed bound hands**: 165 hands across 144 cars change at least
+  one quantized DSF vertex (1/4096 m grid) or move pivot ≥ 0.01 mm
+  (427 bound hands are quantized-identical; 360 cars without automatic
+  bound needles are untouched). 59 hands (53 cars) have first-key
+  displacement ≥ 0.1 mm, 39 hands (37 cars) ≥ 1.0 mm, and 21 hands
+  (21 cars) ≥ 5.0 mm. Seven bound hands have real pivot translations
+  ≥ 0.05 mm (`FER_F12tdf_15` tach 13.50 mm, `PON_FirebirdTransAm_77`
+  tach 2.79 mm, `FOR_DuallyHotRod_49` tach 2.33 mm & speed 1.43 mm,
+  `por_928gts_93` speed 0.41 mm, `SAL_S7_04` tach 0.25 mm & speed
+  0.08 mm).
+- **Unbound / parked gauges (surveyed, left unchanged)**: among clips
+  not in automatic `dial_inputs` (angle ≥ 0.5° or pivot ≥ 0.1 mm,
+  excluding stray `boneAntenna_001` tracks), 45 `speedometer`, 71
+  `tachometer`, 119 `fuel`, 18 `boost`, 3 `temp`/`temperature` and 1
+  `speed` tracks also differ from bind. `fuel`, `boost` and `temp` do
+  not rest at `t = 0` in Forza (fuel drives to full, `t = 1`; boost to
+  idle manifold vacuum), so moving them to `t = 0` would show empty
+  fuel tanks; unbound `speed`/`tach` clips lack verified linear/identity
+  GSF scales and will pick up the same start-pose rule once their GSF
+  remaps or bone bindings are supported.
+
+Over 33 evenly spaced inputs on all 59 hands with ≥ 0.1 mm first-key
+displacement, peak 3D vertex error drops dramatically (selected
+extremes below), and offline depth checks from the wheel-derived eye
+(480 × 480 centred on `p0`, 16° HFOV against opaque stock Dash/Gauges
+faces) show at most +14 excess hidden pixels over exact source playback
+(`MCL_F1_93` / `MCL_F1GT_97`, 0.5% of 2,831 hand pixels) and +5 on
+`CHE_HooniganNova_72` (0.3% of 1,607 hand pixels):
+
+| Hand | First-key offset | Peak 3D err before (mm) | Peak 3D err after (mm) | Peak hidden (src / cur / after) |
+| --- | --- | ---: | ---: | --- |
+| BMW_E46M3_05 tach | 123.17° | 72.21 | 0.26 | 10 / 30 / 2 |
+| MER_CLKGTR_98 speed | 102.97° | 69.49 | 0.27 | 29 / 30 / 29 |
+| CHE_HooniganNova_72 speed | 133.88° | 68.91 | 1.44 | 39 / 0 / 5 |
+| VW_Beetle_66 speed | 179.24° | 66.57 | 4.09 | 0 / 0 / 0 |
+| PON_GTOJudge_69 tach | 177.08° | 60.47 | 0.20 | 0 / 0 / 0 |
+| FER_F12tdf_15 tach | 0.00°, 13.50 mm | 13.53 | 0.17 | 110 / 52 / 112 |
+
+`CHE_HooniganNova_72`'s remaining 1.44 mm error comes from 4.857° of
+off-axis swing in the GR2 clip (1.433 mm along the endpoint axis at
+50 mph), which DSF's single-axis gauge rotation cannot reproduce.
+
+### Paired package builds and verification
+
+Matched six-car `fh4 fleet` builds (`CHE_HooniganNova_72`,
+`VW_Beetle_66`, `BMW_E46M3_05`, `FER_F12tdf_15`, plus bound controls
+`MAZ_Miata_94` and `PAG_Huayra_12`) on `da576fdc` before and after,
+merged with IDs 1 to 6 under `out/needle-pose-v2`:
+
+- Both controls (`MAZ_Miata_94`, `PAG_Huayra_12`) have byte-identical
+  `car.sp`, images, and all three VEHC entries (`render_compare diff`:
+  4 changed, 2 unchanged).
+- All four affected cars have byte-identical kind-2 exterior entries
+  and images; diffs are confined solely to the kind-1 interior needle
+  vertex buffer (`VXDT`) on all four plus 8 bytes of the kind-0 UPVH
+  seat pivot on `CHE_HooniganNova_72` and `FER_F12tdf_15`.
+- Offline `previews.render_gauges` crops confirm 0/40/80 mph on
+  `CHE_HooniganNova_72` and `VW_Beetle_66`, 0/3000/6000 rpm on
+  `BMW_E46M3_05`, and centered 0/4000/8000 rpm hub alignment on
+  `FER_F12tdf_15`.
+- Headless VM runtime check (`tools\wsb\run-series.ps1 -Vm -Asi
+  out\asi\dsfcars.asi -ProbeIds '1,2,3,4,5' -HoldMph '0,40,80'
+  -ShotSeconds 3 -WaitSeconds 360`; `before` run
+  `vm1-20261225-153857`, `after` run `vm1-20261225-154205`, both
+  `stage=finished crashed=False`, 80 cockpit speed samples each):
+  `CHE_HooniganNova_72` moves from 120/160 mph to printed 40/80 mph
+  with no visible face clipping; `VW_Beetle_66` moves from wrapped
+  ~25 mph to printed 80 mph (and printed 0 mph at rest);
+  `BMW_E46M3_05` idle tach moves from >9,000 rpm to ~900 rpm;
+  `FER_F12tdf_15` tach hub centers on the yellow dial; and
+  `MAZ_Miata_94` (control) renders unchanged.
