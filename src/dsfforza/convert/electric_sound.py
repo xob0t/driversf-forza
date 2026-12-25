@@ -204,6 +204,10 @@ def _voices(areas, gains, top, defs, fsb):
         else:
             points.append((start + width, level, 9))
         curve = [(x * top, y * 255, shape) for x, y, shape in points]
+        if k == 0 and curve[0] == (0.0, 0.0, 4):
+            # Driver.exe FUN_00552920 / FUN_00554230 require VSVH+0x94 != 0, so zero-idle
+            # motor banks sit at vehicle_rpm = 1 at standstill; keep gain exact 0.0 there.
+            curve[0] = (1.0, 0.0, 4)
         if any(a[0] >= b[0] for a, b in itertools.pairwise(curve)):
             raise ValueError("non-increasing motor crossfade")
         voices.append(Voice(index, rpm, curve, gain))

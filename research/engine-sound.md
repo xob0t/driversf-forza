@@ -133,8 +133,9 @@ v10, v12, v6, vr6). Effect in game not heard yet.
    (`FUN_0053DDC0` on +0xC4 and +0xFC). The value is multiplied by
    1 + (1 − rec+0xB0)·(2·rand − 1)·0.05 (`DAT_00DD6974`), where rec+0xB0 is `FUN_008BBDE0`'s 1.0, or 0.8
    (`DAT_00DD6870`) while vehicle+0xD84 is above 0.9: ±1% at most. The mapping is used only when
-   +94 < 5000 and +98 < 15000 (integers here, floats `0x00DE2574`/`0x00DE37A8` in the state-3
-   path `FUN_00554230`, which uses the same mapping without the floor).
+   0 < +94 < 5000 and 0 < +98 < 15000 (both `FUN_00552920` and the state-3 path `FUN_00554230`,
+   which uses the same mapping without the floor, explicitly test `+94 != 0` and `+98 != 0`;
+   writing `0` at `+94` skips the mapping and sends raw shaped physics RPM directly to Wwise).
 3. The engine drives itself up to p42·(1 + p364), where its torque reaches 0 (`FUN_008C3CF0`,
    `research/handling.md`).
 
@@ -523,12 +524,21 @@ are zero. The port uses DSF's sample playback path to carry the Forza
 recordings. Like 250, motor-only ports clear throttle and backfire
 event references. They replace every template RPM voice and remove its
 media. The template's gear events and shared HUD tone switch remain.
-`FUN_00552920` accepts zero at +94 (see “VSVH”). The converter allows
-zero idle only with the separate motor. The archive lint checks for
-all four motor references in both sets with pitch curves ending at
-16000. A structure comparison checks the original template against
-the retuned bank before adding motor children. A second comparison
-checks the expanded bank across the final ID remap.
+Both `FUN_00552920` and state-3 `FUN_00554230` reject zero at +94
+(`+94 != 0` and `+98 != 0`, see “VSVH”): writing `0` disables DSF's
+`(p40..p42) -> (VSVH+94..+98)` mapping and sends raw physics RPM
+directly to Wwise `vehicle_rpm` (capping `CHE_Volt_11` near its physics
+redline instead of 13999 RPM and breaking `NIS_Leaf_11`,
+`TES_RoadsterS_11`, and `HON_CRZ_11`). `build_sound` therefore allows
+`idle == 0` in the Forza ET only with the separate motor, writes
+`VSVH+94 = max(1, round(idle))` (`1` for zero-idle motor banks, keeping
+`0 < VSVH+94 < 5000` active in both paths), and starts direct-layer
+voice 0's crossfade at `(1.0, 0.0, 4)` so standstill `vehicle_rpm = 1`
+evaluates to exact `0.0` gain. The archive lint requires
+`0 < VSVH+94 < 5000` on every `dsfforza` bank (rejecting `VSVH+94 == 0`
+even when motor layers are present). A structure comparison checks the
+original template against the retuned bank before adding motor children.
+A second comparison checks the expanded bank across the final ID remap.
 
 Each RPM layer gets four motor voices sharing the same four recordings
 per set. B carries the direct recordings so AI can hear them. A adds
