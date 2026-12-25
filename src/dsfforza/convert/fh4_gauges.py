@@ -1,11 +1,14 @@
-"""FH4 printed instrument markings and live vector-font gear displays on DSF's Volt digital dial path.
+"""FH4 printed instrument markings and live vector-font gear/speed displays on DSF's Volt digital dial path.
 
 Static markings use the first flat-backed image under a separate reading layer,
 cross-checked against the shipped capture. Live gear islands composite literal
 XAML layers and FH4's decoded `.vfont` glyphs (DG2_LCD, Moire, DG4_PF_Ronda_Seven,
 DG5_QuartzMS) via the disassembled VS (0x5b0fbc0) and Loop-Blinn/linear PS
 (0x56c9970) onto a 7-cell R,1-6 column with disjoint 4x4 BC3 block rows for DSF's
-gear channel (6, 0). Neither path copies capture pixels. See
+gear channel (6, 0). Live right-aligned `{Binding Speed}` islands slice strictly
+planar meshes along `.vfont`-derived (optionally slanted) digit parallelograms
+onto DSF's 11-cell `SPEED_DIGITS` (2, 0..2) or `KMH_DIGITS` (3, 0..2) channels
+with the complement on `STATIC` (5, 0). Neither path copies capture pixels. See
 research/fh4-digital-gauges.md.
 """
 
@@ -36,6 +39,13 @@ _NAME = f"{_X}Name"
 _LOCAL = "{clr-namespace:ForzaUI}"
 _GEAR_CHARS = digital_dash.GEAR_CHARS  # R123456: DSF FUN_00891896 gear / 7
 _GEAR_STEP = np.float32(1.0 / 7.0)  # float32(1/7) at Driver.exe 0x00891896
+_DIGITS = "0123456789"
+_SPEED_CHARS = ("", *_DIGITS)  # blank, 0..9: DSF FUN_00891670 / mod_dash.cpp
+_DIGIT_STEP = np.float32(digital_dash.DIGIT_PITCH)  # float32(23/256) exact
+_SPEED_SLOTS = 3  # units, tens, hundreds (VO3D p605 = 255 mph / 410 km/h)
+# Max point-to-plane deviation for planar UV->3D slicing (m): FH4 16-bit cabin
+# vertex quantization is ~0.02-0.03 mm; curved screens and 3D bezels exceed 0.2 mm.
+_PLANAR_MAX_DEV_M = 1e-4
 # Capture-verified FH4 digital-gauge .vfont families (media/ui/Fonts.zip).
 # DG1_ArialBold is loaded solely for off-crop literal text advance bounds; it is
 # never rendered on-crop because of its unsolved vertical offset (research/fh4-digital-gauges.md).
@@ -67,6 +77,159 @@ class _Font:
     ascent: float
     glyphs: dict[str, _Glyph]
     pairs: set[str]
+
+
+@dataclass(frozen=True)
+class _SpeedFontMetrics:
+    advance: float
+    slant_em: float  # m_em where x - m_em * y minimizes width over 0..9 interior vertices
+    u_min: float
+    u_max: float
+    y_min: float
+    y_max: float
+    gap_em: float  # advance - (u_max - u_min), strictly positive
+
+
+def _convex_hull_2d(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    uniq = sorted(set(pts))
+    if len(uniq) <= 2:
+        return uniq
+
+    def cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lo: list[tuple[float, float]] = []
+    for p in uniq:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], p) <= 0.0:
+            lo.pop()
+        lo.append(p)
+    hi: list[tuple[float, float]] = []
+    for p in reversed(uniq):
+        while len(hi) >= 2 and cross(hi[-2], hi[-1], p) <= 0.0:
+            hi.pop()
+        hi.append(p)
+    return lo[:-1] + hi[:-1]
+
+
+def _edge_d_zero_roots(u0: float, v0: float, s0: float, u1: float, v1: float, s1: float) -> list[float]:
+    """Exact interior roots t in (0, 1) of d(t) = (v(t) - u(t)^2) * s(t) = 0 along a triangle edge."""
+    roots: list[float] = []
+    if (s0 > 0.0) != (s1 > 0.0):
+        roots.append(-s0 / (s1 - s0))
+    du, dv = u1 - u0, v1 - v0
+    c = v0 - u0 * u0
+    b = dv - 2.0 * u0 * du
+    a = -du * du
+    if abs(a) <= 1e-12:
+        if abs(b) > 1e-12:
+            roots.append(-c / b)
+    else:
+        disc = b * b - 4.0 * a * c
+        if disc >= 0.0:
+            sq = math.sqrt(disc)
+            roots.append((-b - sq) / (2.0 * a))
+            roots.append((-b + sq) / (2.0 * a))
+    return [t for t in roots if 1e-7 < t < 1.0 - 1e-7]
+
+
+def _append_curve_interior(
+    pts_x: list[float], pts_y: list[float], gx: np.ndarray, gy: np.ndarray, u: np.ndarray, v: np.ndarray
+) -> None:
+    """Append exact interior points and x/y extrema of the Loop-Blinn curve v = u^2 inside one triangle."""
+    mat = np.array([u, v, [1.0, 1.0, 1.0]], dtype=float)
+    if abs(float(np.linalg.det(mat))) <= 1e-12:
+        return
+    inv = np.linalg.inv(mat)
+    # Barycentric coordinates w(u) = c0 + c1*u + c2*u^2 along v = u^2.
+    c0, c1, c2 = inv[:, 2], inv[:, 0], inv[:, 1]
+    u_lo, u_hi = float(u.min()), float(u.max())
+    if u_hi <= u_lo + 1e-12:
+        return
+    # Exact analytical x and y extrema of P(u) = a2*u^2 + a1*u + a0 plus uniform arc samples.
+    us = list(np.linspace(u_lo, u_hi, 33))
+    for coord in (gx, gy):
+        a2 = float(c2 @ coord)
+        a1 = float(c1 @ coord)
+        if abs(a2) > 1e-12:
+            u_ext = -a1 / (2.0 * a2)
+            if u_lo < u_ext < u_hi:
+                us.append(u_ext)
+    for ut in us:
+        w = c0 + c1 * ut + c2 * (ut * ut)
+        if float(w.min()) >= -1e-7:
+            pts_x.append(float(w @ gx))
+            pts_y.append(float(w @ gy))
+
+
+def _glyph_contour_xy(triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return exact (gx, gy) points of the d >= 0 glyph interior (vertices, d=0 edge roots, and Loop-Blinn curves)."""
+    pts_x: list[float] = []
+    pts_y: list[float] = []
+    for tri in triangles:
+        x = tri[:, 0]
+        sign = np.where(x > 0, 1.0, np.where(x < 0, -1.0, 0.0))
+        if np.any(sign == 0):
+            return None
+        gx = np.abs(x) - 0.5
+        gy = tri[:, 1]
+        u = tri[:, 2].astype(float)
+        v = tri[:, 3].astype(float)
+        d = (v - u * u) * sign
+        for i in range(3):
+            if d[i] >= -1e-6:
+                pts_x.append(float(gx[i]))
+                pts_y.append(float(gy[i]))
+            j = (i + 1) % 3
+            for t in _edge_d_zero_roots(
+                float(u[i]), float(v[i]), float(sign[i]), float(u[j]), float(v[j]), float(sign[j])
+            ):
+                pts_x.append(float(gx[i] + t * (gx[j] - gx[i])))
+                pts_y.append(float(gy[i] + t * (gy[j] - gy[i])))
+        if np.any(u != 0.0):
+            _append_curve_interior(pts_x, pts_y, gx.astype(float), gy.astype(float), u, v)
+    if not pts_x:
+        return None
+    return np.asarray(pts_x, dtype=float), np.asarray(pts_y, dtype=float)
+
+
+def _speed_font_metrics(font: _Font) -> _SpeedFontMetrics | None:
+    """Derive monospace digit spacing and minimum-width slant directly from `.vfont` data."""
+    if font.family not in _RENDER_VFONTS or not all(d in font.glyphs for d in _DIGITS):
+        return None
+    advances = {font.glyphs[d].advance for d in _DIGITS}
+    if len(advances) != 1:
+        return None
+    advance = next(iter(advances))
+    if not (math.isfinite(advance) and advance > 0):
+        return None
+    if any(len(p) == 2 and p[0] in _DIGITS and p[1] in _DIGITS for p in font.pairs):
+        return None
+    vx_parts: list[np.ndarray] = []
+    vy_parts: list[np.ndarray] = []
+    for d in _DIGITS:
+        contour = _glyph_contour_xy(font.glyphs[d].triangles)
+        if contour is None:
+            return None
+        vx_parts.append(contour[0])
+        vy_parts.append(contour[1])
+    vx = np.concatenate(vx_parts)
+    vy = np.concatenate(vy_parts)
+    hull = _convex_hull_2d(list(zip(vx.tolist(), vy.tolist(), strict=True)))
+    slopes = [0.0]
+    for i in range(len(hull)):
+        a, b = hull[i], hull[(i + 1) % len(hull)]
+        if abs(b[1] - a[1]) > 1e-6:
+            slopes.append((b[0] - a[0]) / (b[1] - a[1]))
+    w0 = float(vx.max() - vx.min())
+    best_w, best_m = min((float((vx - m * vy).max() - (vx - m * vy).min()), m) for m in slopes)
+    m_em = 0.0 if w0 <= best_w + 1e-6 else best_m
+    proj = vx - m_em * vy
+    u_min, u_max = float(proj.min()), float(proj.max())
+    y_min, y_max = float(vy.min()), float(vy.max())
+    gap_em = advance - (u_max - u_min)
+    if gap_em <= 0.0 or y_max <= y_min:
+        return None
+    return _SpeedFontMetrics(advance, m_em, u_min, u_max, y_min, y_max, gap_em)
 
 
 def _read_vfont_glyph(page: bytes, offset: int, code: int, vertices: int, indices: int) -> tuple[np.ndarray, int]:
@@ -143,6 +306,7 @@ def _vfont_glyph_xy(
     size: float,
     align: str,
     scale_x: float,
+    pen: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (canvas_x, canvas_y, u, v, sign) per triangle for one FH4 .vfont glyph (VS 0x5b0fbc0)."""
     if (
@@ -156,10 +320,11 @@ def _vfont_glyph_xy(
     ):
         raise ValueError("Expected one supported DG glyph and finite positive metrics")
     glyph = font.glyphs[char]
-    remaining = width - size * glyph.advance
-    # Local Canvas pen rounding verified to 1 byte on Center (DG2, DG4, DG5, Moire)
-    # and Right (FER_F430Scuderia_07, MAS_MC12_04, MAS_MC12_HE_04).
-    pen = {"Center": round(remaining / 2.0), "Right": round(remaining)}[align]
+    if pen is None:
+        remaining = width - size * glyph.advance
+        # Local Canvas pen rounding verified to 1 byte on Center (DG2, DG4, DG5, Moire)
+        # and Right (FER_F430Scuderia_07, MAS_MC12_04, MAS_MC12_HE_04, TOY_GT86_13, MAZ_RX8R3_11).
+        pen = {"Center": round(remaining / 2.0), "Right": round(remaining)}[align]
     centre = width / 2.0
     baseline = top + size * font.ascent
     x, y, u, v = np.moveaxis(glyph.triangles, -1, 0)
@@ -186,12 +351,13 @@ def _vfont_coverage(
     scale_x: float,
     opacity: float,
     scale: float,
+    pen: float | None = None,
 ) -> np.ndarray:
     """Evaluate FH4's .vfont VS (0x5b0fbc0) and Loop-Blinn/linear PS (0x56c9970) with AAtweak=(1,0.5,1,1)."""
     if not (math.isfinite(opacity) and 0 <= opacity <= 1 and math.isfinite(scale) and scale > 0):
         raise ValueError("Expected finite valid opacity and positive scale")
     canvas_x, canvas_y, u, v, sign = _vfont_glyph_xy(
-        font, char, left=left, top=top, width=width, size=size, align=align, scale_x=scale_x
+        font, char, left=left, top=top, width=width, size=size, align=align, scale_x=scale_x, pen=pen
     )
     x0, y0, x1, y1 = crop
     result = np.zeros((y1 - y0, x1 - x0))
@@ -935,9 +1101,14 @@ class _GearEvalState:
     gear_char: str
     rgb: np.ndarray | None = None
     gear_blocks: list[tuple[_Font, float, float, float, float, str, float]] | None = None
+    speed_slot: int | None = None  # None: gear mode, -1: speed complement, 0..2: digit slot
+    speed_char: str = ""
+    speed_blocks: list[tuple[_Font, float, float, float, float, float]] | None = None
+    used_image: bool = False
 
     def __post_init__(self):
         self.gear_blocks = []
+        self.speed_blocks = []
 
 
 def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
@@ -983,6 +1154,45 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     return True
 
 
+def _composite_frac_image(
+    dst: np.ndarray, img: np.ndarray, rx: float, ry: float, crop_s: tuple[int, int, int, int], scale: float, op: float
+) -> bool:
+    """D3D11 bilinear clamp + pixel-box edge coverage for fractional-placed native RGBA8 images.
+
+    Verified to <=1 byte on 640x360 DX11 captures (MAZ_RX8R3_11 209/209, MCL_650S_15 203/209).
+    """
+    if scale not in (1.0, 0.5) or np.any(img[..., :3] > img[..., 3:]):
+        return False
+    ox, oy, x_end, y_end = crop_s
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[oy:y_end, ox:x_end]
+    cov_x = np.clip(np.minimum(xx + 1.0, (rx + w) * scale) - np.maximum(xx, rx * scale), 0.0, 1.0)
+    cov_y = np.clip(np.minimum(yy + 1.0, (ry + h) * scale) - np.maximum(yy, ry * scale), 0.0, 1.0)
+    cov = cov_x * cov_y
+    if not np.any(cov > 0):
+        return True
+    px = (xx + 0.5) / scale - rx
+    py = (yy + 0.5) / scale - ry
+    u = np.clip(px - 0.5, 0.0, w - 1.0)
+    v = np.clip(py - 0.5, 0.0, h - 1.0)
+    ix0 = np.floor(u).astype(int)
+    iy0 = np.floor(v).astype(int)
+    ix1 = np.minimum(ix0 + 1, w - 1)
+    iy1 = np.minimum(iy0 + 1, h - 1)
+    fx = (u - ix0)[..., None]
+    fy = (v - iy0)[..., None]
+    fimg = img.astype(float)
+    sampled = (
+        (1.0 - fx) * (1.0 - fy) * fimg[iy0, ix0]
+        + fx * (1.0 - fy) * fimg[iy0, ix1]
+        + (1.0 - fx) * fy * fimg[iy1, ix0]
+        + fx * fy * fimg[iy1, ix1]
+    ) * cov[..., None]
+    weight = 1.0 - sampled[..., 3:] * (op / 255.0)
+    dst[:] = np.rint(sampled[..., :3] * op + dst * weight).astype(np.uint8)
+    return True
+
+
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
@@ -997,7 +1207,12 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
     if len(node) or name in st.all_targets or node.get("Stretch") != "Fill" or st.rgb is None:
         return False
     img = st.resolve(node.attrib["Source"])
-    if img.dtype != np.uint8 or img.shape != (rh, rw, 4) or not rx.is_integer() or not ry.is_integer():
+    if img.dtype != np.uint8 or img.shape != (rh, rw, 4):
+        return False
+    st.used_image = True
+    if not rx.is_integer() or not ry.is_integer():
+        return _composite_frac_image(st.rgb, img, rx, ry, st.crop_s, st.scale, op)
+    if st.scale not in (1.0, 0.5):
         return False
     ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
     ix0, iy0, ix1, iy1 = int(ex0), int(ey0), int(ex1), int(ey1)
@@ -1040,7 +1255,19 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     if font is None or fg is None or st.rgb is None or align not in ("Center", "Right"):
         return False
     text = node.get("Text", "")
-    if text == "{Binding Gear}":
+    pen: float | None = None
+    if text == "{Binding Speed}":
+        if st.speed_slot is None or align != "Right" or _speed_font_metrics(font) is None:
+            return False
+        st.speed_blocks.append((font, left, top, w, sz, sx))
+        if st.speed_slot < 0 or not st.speed_char:
+            return True
+        step = sz * font.glyphs["0"].advance
+        pen = round(w - step) - st.speed_slot * step
+        ch = st.speed_char
+    elif text == "{Binding Gear}":
+        if st.speed_slot is not None:
+            return False
         st.gear_blocks.append((font, left, top, w, sz, align, sx))
         ch = st.gear_char
     elif len(text) == 1 and text in font.glyphs:
@@ -1059,6 +1286,7 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
         scale_x=sx,
         opacity=op,
         scale=st.scale,
+        pen=pen,
     )
     st.rgb[:] = np.rint(st.rgb * (1.0 - cov[..., None]) + np.array(fg, float) * cov[..., None]).astype(np.uint8)
     return True
@@ -1236,6 +1464,185 @@ def _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, sc
     return True
 
 
+def _page_use_mph(page: ET.Element) -> bool | None:
+    """Read FH4's `<local:DigitalGaugeConfig UseMPH="True|False"/>` (case-insensitive XAML bool)."""
+    cfgs = list(page.iter(f"{_LOCAL}DigitalGaugeConfig"))
+    if len(cfgs) != 1:
+        return None
+    raw = cfgs[0].get("UseMPH")
+    if raw is None:
+        return None
+    low = raw.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return None
+
+
+def _speed_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> tuple[int, list[tuple[int, int, int]]] | None:
+    """Find shift_v in (0, 1, 2) giving 11 pairwise-disjoint 4x4 BC3 block rows at DIGIT_PITCH = 23/256."""
+    for shift_v in (2, 1, 0):
+        used: set[int] = set()
+        cells: list[tuple[int, int, int]] = []
+        ok = True
+        for i in range(len(_SPEED_CHARS)):
+            dv = float(np.float32(i) * _DIGIT_STEP) * _SIZE
+            row_i = round(dv) + shift_v
+            lo = (ymin_s - oy) + shift_v + dv - 1.0
+            hi = (ymax_s - oy) + shift_v + dv + 1.0
+            b0 = math.floor(lo) // 4
+            b1 = (math.ceil(hi) + 3) // 4
+            if b0 < 0 or b1 > _SIZE // 4:
+                ok = False
+                break
+            blocks = set(range(b0, b1))
+            if used & blocks:
+                ok = False
+                break
+            used |= blocks
+            cells.append((row_i, b0 * 4, b1 * 4))
+        if ok:
+            return shift_v, cells
+    return None
+
+
+def _clip_poly_halfplane(poly: np.ndarray, a: float, b: float, c: float) -> np.ndarray:
+    """Clip convex polygon (N, D) with xy in columns 0..1 to half-plane a*x + b*y <= c."""
+    n = len(poly)
+    if n < 3:
+        return poly[:0]
+    vals = a * poly[:, 0] + b * poly[:, 1] - c
+    if np.all(vals <= 0.0):
+        return poly
+    if np.all(vals >= 0.0):
+        return poly[:0]
+    out: list[np.ndarray] = []
+    for i in range(n):
+        j = (i + 1) % n
+        vi, vj = float(vals[i]), float(vals[j])
+        in_i, in_j = vi <= 0.0, vj <= 0.0
+        if in_i:
+            out.append(poly[i])
+        if in_i != in_j and vi != 0.0 and vj != 0.0:
+            t = min(1.0, max(0.0, vi / (vi - vj)))
+            out.append(poly[i] + t * (poly[j] - poly[i]))
+    return np.asarray(out, dtype=float) if len(out) >= 3 else poly[:0]
+
+
+def _clip_poly_cell(
+    poly: np.ndarray,
+    y_lo: float | None,
+    y_hi: float | None,
+    s_slope: float,
+    s_lo: float | None,
+    s_hi: float | None,
+) -> np.ndarray:
+    cur = poly
+    if y_lo is not None and len(cur) >= 3:
+        cur = _clip_poly_halfplane(cur, 0.0, -1.0, -y_lo)
+    if y_hi is not None and len(cur) >= 3:
+        cur = _clip_poly_halfplane(cur, 0.0, 1.0, y_hi)
+    if s_lo is not None and len(cur) >= 3:
+        cur = _clip_poly_halfplane(cur, -1.0, -s_slope, -s_lo)
+    if s_hi is not None and len(cur) >= 3:
+        cur = _clip_poly_halfplane(cur, 1.0, s_slope, s_hi)
+    return cur
+
+
+def _poly_area_2d(poly: np.ndarray) -> float:
+    if len(poly) < 3:
+        return 0.0
+    x, y = poly[:, 0], poly[:, 1]
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _consistent_uv_winding(xy: np.ndarray, triangles: np.ndarray) -> bool:
+    """Require all non-degenerate island UV triangles to share the same 2D orientation (no UV folds)."""
+    pts = xy[triangles]
+    a, b, c = pts[:, 0], pts[:, 1], pts[:, 2]
+    cross = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    nz = cross[np.abs(cross) > 1e-6]
+    return bool(len(nz) and (np.all(nz > 0) or np.all(nz < 0)))
+
+
+def _slots_covered_by_triangles(
+    pts_2d: np.ndarray, y_top: float, y_bot: float, s_slope: float, s_edges: tuple[float, float, float, float]
+) -> bool:
+    """Verify exact 2D triangle-union containment of all 3 digit parallelograms."""
+    s2, s1, s0, s_hi = s_edges
+    h = y_bot - y_top
+    if h <= 0:
+        return False
+    slot_bounds = [(s0, s_hi), (s1, s0), (s2, s1)]
+    for slo, shi in slot_bounds:
+        expected = (shi - slo) * h
+        if expected <= 0:
+            return False
+        covered = 0.0
+        for tri in pts_2d:
+            clipped = _clip_poly_cell(tri, y_top, y_bot, s_slope, slo, shi)
+            if len(clipped) >= 3:
+                covered += _poly_area_2d(clipped)
+        if abs(covered - expected) > 1e-4 * expected:
+            return False
+    return True
+
+
+def _speed_slot_glyphs_fit(
+    font: _Font,
+    tri_mask: np.ndarray,
+    crop_s: tuple[int, int, int, int],
+    *,
+    left: float,
+    top: float,
+    width: float,
+    size: float,
+    scale_x: float,
+    pen: float,
+    scale: float,
+    y_top: float,
+    y_bot: float,
+    s_slope: float,
+    s_lo: float,
+    s_hi: float,
+) -> bool:
+    x0, y0, x1, y1 = crop_s
+    for ch in _DIGITS:
+        cx, cy, _, _, _ = _vfont_glyph_xy(
+            font, ch, left=left, top=top, width=width, size=size, align="Right", scale_x=scale_x, pen=pen
+        )
+        sx_pts, sy_pts = cx * scale, cy * scale
+        if sx_pts.min() < x0 or sx_pts.max() > x1 or sy_pts.min() < y0 or sy_pts.max() > y1:
+            return False
+        cov = _vfont_coverage(
+            font,
+            ch,
+            crop_s,
+            left=left,
+            top=top,
+            width=width,
+            size=size,
+            align="Right",
+            scale_x=scale_x,
+            opacity=1.0,
+            scale=scale,
+            pen=pen,
+        )
+        lit = cov > 0.5
+        if not lit.any():
+            return False
+        yy, xx = np.nonzero(lit)
+        if not tri_mask[yy, xx].all():
+            return False
+        px = (xx + x0 + 0.5) / scale
+        py = (yy + y0 + 0.5) / scale
+        ps = px + s_slope * py
+        if (py < y_top).any() or (py > y_bot).any() or (ps < s_lo).any() or (ps > s_hi).any():
+            return False
+    return True
+
+
 def _valid_dsf_gearbox(vo3d_data: bytes | None) -> bool:
     """Confirm DSF's gearbox count stays inside 1..6 forward gears with reverse < 0.
 
@@ -1285,38 +1692,569 @@ class _GearIsland:
     font: str = "DG2_LCD"
 
 
-def _blit_gear_column(rgba: np.ndarray, gear: _GearIsland) -> None:
-    """Blit 7 gear tiles into [col_x, col_x + col_w), clamped strictly inside each cell's [b0, b1) BC3 rows."""
-    cx, cw = gear.col_x, gear.col_w
-    for (row_i, b0, b1), tile in zip(gear.cells, gear.tiles, strict=True):
+@dataclass
+class _SpeedSlotColumn:
+    ox: int
+    oy: int
+    col_w: int
+    shift_v: int
+    cells: list[tuple[int, int, int]]
+    tiles: list[np.ndarray]  # 11 RGB tiles: blank, 0..9
+    col_x: int = 0
+
+
+@dataclass
+class _SpeedIsland:
+    section: str
+    subsection: carbin.SubSection
+    selected: np.ndarray
+    orig_xy: np.ndarray  # Canvas (x, y) matching sorted unique vertices of isl.subsection.indices[selected]
+    use_mph: bool
+    font: str
+    slant_em: float
+    comp_scale: float
+    comp_ox: int
+    comp_oy: int
+    comp_pixels: np.ndarray
+    comp_dst_x: int
+    comp_dst_y: int
+    digit_scale: float
+    y_top: float
+    y_bot: float
+    s_slope: float
+    s_edges: tuple[float, float, float, float]  # (s_2_lo, s_1_lo, s_0_lo, s_0_hi)
+    columns: tuple[_SpeedSlotColumn, _SpeedSlotColumn, _SpeedSlotColumn]  # units, tens, hundreds
+
+
+def _blit_strip_column(
+    rgba: np.ndarray, col_x: int, col_w: int, cells: list[tuple[int, int, int]], tiles: list[np.ndarray]
+) -> None:
+    """Blit strip tiles into [col_x, col_x + col_w), clamped strictly inside each cell's [b0, b1) BC3 rows."""
+    for (row_i, b0, b1), tile in zip(cells, tiles, strict=True):
         th, tw = tile.shape[:2]
-        padded = np.empty((th, cw, 3), np.uint8)
+        padded = np.empty((th, col_w, 3), np.uint8)
         padded[:, :tw] = tile
-        if tw < cw:
+        if tw < col_w:
             padded[:, tw:] = tile[:, -1:]
         dst0, dst1 = max(row_i, b0), min(row_i + th, b1)
         if dst0 < dst1:
-            rgba[dst0:dst1, cx : cx + cw, :3] = padded[dst0 - row_i : dst1 - row_i]
+            rgba[dst0:dst1, col_x : col_x + col_w, :3] = padded[dst0 - row_i : dst1 - row_i]
         if b0 < dst0:
-            rgba[b0:dst0, cx : cx + cw, :3] = padded[0:1]
+            rgba[b0:dst0, col_x : col_x + col_w, :3] = padded[0:1]
         if dst1 < b1:
-            rgba[dst1:b1, cx : cx + cw, :3] = padded[-1:]
+            rgba[dst1:b1, col_x : col_x + col_w, :3] = padded[-1:]
+
+
+def _blit_gear_column(rgba: np.ndarray, gear: _GearIsland) -> None:
+    """Blit 7 gear tiles into [col_x, col_x + col_w), clamped strictly inside each cell's [b0, b1) BC3 rows."""
+    _blit_strip_column(rgba, gear.col_x, gear.col_w, gear.cells, gear.tiles)
+
+
+def _render_speed_slot_column(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts_2d: np.ndarray,
+    block: tuple[_Font, float, float, float, float, float],
+    slot_idx: int,
+    *,
+    digit_scale: float,
+    y_top: float,
+    y_bot: float,
+    s_slope: float,
+    s_lo: float,
+    s_hi: float,
+) -> _SpeedSlotColumn | None:
+    styles, all_targets, ctrl_targets, geom_targets, anim_map = page_ctx
+    font, left, top, w, sz, sx = block
+    x_corners = [s_lo - s_slope * y_top, s_hi - s_slope * y_top, s_lo - s_slope * y_bot, s_hi - s_slope * y_bot]
+    xmin_s, xmax_s = min(x_corners) * digit_scale, max(x_corners) * digit_scale
+    ymin_s, ymax_s = y_top * digit_scale, y_bot * digit_scale
+    ox, oy = math.floor(xmin_s - 1.0), math.floor(ymin_s - 1.0)
+    x_end, y_end = math.ceil(xmax_s + 1.0), math.ceil(ymax_s + 1.0)
+    tw, th = x_end - ox, y_end - oy
+    col_w = ((tw + 3) // 4) * 4
+    if ox < 0 or oy < 0 or x_end > math.ceil(_PAGE[0] * digit_scale) or y_end > math.ceil(_PAGE[1] * digit_scale):
+        return None
+    if col_w <= 0 or col_w > _SIZE:
+        return None
+    layout = _speed_cells_layout(ymin_s, ymax_s, oy)
+    if layout is None:
+        return None
+    shift_v, cells = layout
+    box_n = (
+        max(0, math.floor(ox / digit_scale)),
+        max(0, math.floor(oy / digit_scale)),
+        min(_PAGE[0], math.ceil(x_end / digit_scale)),
+        min(_PAGE[1], math.ceil(y_end / digit_scale)),
+    )
+    crop_s = (ox, oy, x_end, y_end)
+    tri_mask = _mask(pts_2d * digit_scale - (ox, oy), tw, th)
+    step = sz * font.glyphs["0"].advance
+    pen = round(w - step) - slot_idx * step
+    if not _speed_slot_glyphs_fit(
+        font,
+        tri_mask,
+        crop_s,
+        left=left,
+        top=top,
+        width=w,
+        size=sz,
+        scale_x=sx,
+        pen=pen,
+        scale=digit_scale,
+        y_top=y_top,
+        y_bot=y_bot,
+        s_slope=s_slope,
+        s_lo=s_lo,
+        s_hi=s_hi,
+    ):
+        return None
+    # Driver.exe FUN_00891670 (0x008917A1..0x008918E0) sets offset_add = 23/256 only after the
+    # first nonzero digit, so at 0 mph it writes 0.0f for all places including units (comp=0),
+    # while 10/20/... writes 1*23/256 (cell 1) and mod_dash.cpp writes 1*23/256 at 0 km/h.
+    # Putting '0' in cell 0 of the units column (slot_idx == 0, matching vanilla MP4-12C's
+    # 0,0,1..9 strip) shows "  0" at rest while keeping cell 0 blank on tens and hundreds.
+    chars = ("0", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9") if slot_idx == 0 else _SPEED_CHARS
+    tiles: list[np.ndarray] = []
+    for ch in chars:
+        st = _GearEvalState(
+            crop_s,
+            box_n,
+            digit_scale,
+            fonts,
+            all_fonts,
+            styles,
+            all_targets,
+            ctrl_targets,
+            geom_targets,
+            anim_map,
+            resolve,
+            "",
+            speed_slot=slot_idx,
+            speed_char=ch,
+        )
+        if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or len(st.speed_blocks) != 1:
+            return None
+        if digit_scale not in (1.0, 0.5) and st.used_image:
+            return None
+        tiles.append(st.rgb)
+    return _SpeedSlotColumn(ox, oy, col_w, shift_v, cells, tiles)
+
+
+def _pack_speed_comp(comp_w: int, comp_h: int, right_x: int, static: _StaticIsland | None) -> tuple[int, int] | None:
+    if right_x < 0:
+        return None
+    if static is None:
+        return (0, 0) if comp_w <= right_x and comp_h <= _SIZE else None
+    sh, sw = static.pixels.shape[:2]
+    if sw > right_x:
+        return None
+    if comp_w <= right_x and sh + comp_h <= _SIZE:
+        return (0, sh)
+    if sw + comp_w <= right_x and comp_h <= _SIZE:
+        return (sw, 0)
+    return None
+
+
+def _speed_island(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    section: str,
+    sub: carbin.SubSection,
+    selected: np.ndarray,
+    static_hit: _StaticIsland | None,
+    gear_hit: _GearIsland | None,
+) -> _SpeedIsland | None:
+    """One verified right-aligned monospace `{Binding Speed}` island, packed alongside static/gear."""
+    try:
+        return _speed_island_inner(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            xy,
+            triangles,
+            section=section,
+            sub=sub,
+            selected=selected,
+            static_hit=static_hit,
+            gear_hit=gear_hit,
+        )
+    except (KeyError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+
+
+def _try_speed_digit_scale(
+    root: ET.Element,
+    page_ctx: tuple,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    pts: np.ndarray,
+    block: tuple[_Font, float, float, float, float, float],
+    metrics: _SpeedFontMetrics,
+    *,
+    digit_scale: float,
+    comp_w: int,
+    comp_h: int,
+    right_limit: int,
+    static_hit: _StaticIsland | None,
+) -> (
+    tuple[float, float, float, tuple[float, float, float, float], tuple[_SpeedSlotColumn, ...], tuple[int, int]] | None
+):
+    font, left, top, w, sz, sx = block
+    baseline = top + sz * font.ascent
+    s_slope = sx * metrics.slant_em
+    step_local = sz * metrics.advance
+    pen_0 = round(w - step_local)
+    centre = w / 2.0
+    s_orig_0 = left + centre + sx * (pen_0 - centre) + s_slope * baseline
+    s_slot_w = sx * step_local
+    s_0_lo = s_orig_0 + sx * sz * (metrics.u_min - metrics.gap_em / 2.0)
+    s_0_hi = s_orig_0 + sx * sz * (metrics.u_max + metrics.gap_em / 2.0)
+    s_edges = (s_0_lo - 2.0 * s_slot_w, s_0_lo - s_slot_w, s_0_lo, s_0_hi)
+    y_top = (baseline - sz * metrics.y_max) - 1.0 / digit_scale
+    y_bot = (baseline - sz * metrics.y_min) + 1.0 / digit_scale
+    if not _slots_covered_by_triangles(pts, y_top, y_bot, s_slope, s_edges):
+        return None
+    slot_bounds = [(s_edges[2], s_edges[3]), (s_edges[1], s_edges[2]), (s_edges[0], s_edges[1])]
+    cols: list[_SpeedSlotColumn] = []
+    for k, (slo, shi) in enumerate(slot_bounds):
+        col = _render_speed_slot_column(
+            root,
+            page_ctx,
+            resolve,
+            fonts,
+            all_fonts,
+            pts,
+            block,
+            k,
+            digit_scale=digit_scale,
+            y_top=y_top,
+            y_bot=y_bot,
+            s_slope=s_slope,
+            s_lo=slo,
+            s_hi=shi,
+        )
+        if col is None:
+            return None
+        cols.append(col)
+    total_col_w = sum(c.col_w for c in cols)
+    comp_dst = _pack_speed_comp(comp_w, comp_h, right_limit - total_col_w, static_hit)
+    if comp_dst is None:
+        return None
+    cur_x = right_limit
+    for col in cols:
+        cur_x -= col.col_w
+        col.col_x = cur_x
+    return y_top, y_bot, s_slope, s_edges, (cols[0], cols[1], cols[2]), comp_dst
+
+
+def _speed_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    section: str,
+    sub: carbin.SubSection,
+    selected: np.ndarray,
+    static_hit: _StaticIsland | None,
+    gear_hit: _GearIsland | None,
+) -> _SpeedIsland | None:
+    use_mph = _page_use_mph(page)
+    if use_mph is None or not _consistent_uv_winding(xy, triangles):
+        return None
+    pts = xy[triangles]
+    lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
+    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+        return None
+    (root,) = page.findall(_UI + "Canvas")
+    page_ctx = _page_context(page)
+    styles, all_targets, ctrl_targets, geom_targets, anim_map = page_ctx
+    right_limit = gear_hit.col_x if gear_hit is not None else _SIZE
+
+    for comp_scale in (1.0, 0.5):
+        ox = (math.floor(float(lo_n[0] * comp_scale) - 1.0) // 4) * 4
+        oy = (math.floor(float(lo_n[1] * comp_scale) - 1.0) // 4) * 4
+        x_end = ((math.ceil(float(hi_n[0] * comp_scale) + 1.0) + 3) // 4) * 4
+        y_end = ((math.ceil(float(hi_n[1] * comp_scale) + 1.0) + 3) // 4) * 4
+        if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * comp_scale) or y_end > int(_PAGE[1] * comp_scale):
+            continue
+        comp_w, comp_h = x_end - ox, y_end - oy
+        if comp_w <= 0 or comp_h <= 0 or comp_w > right_limit or comp_h > _SIZE:
+            continue
+        box_n = (int(ox / comp_scale), int(oy / comp_scale), int(x_end / comp_scale), int(y_end / comp_scale))
+        crop_s = (ox, oy, x_end, y_end)
+        probe = _GearEvalState(
+            crop_s,
+            box_n,
+            comp_scale,
+            fonts,
+            all_fonts,
+            styles,
+            all_targets,
+            ctrl_targets,
+            geom_targets,
+            anim_map,
+            resolve,
+            "",
+            speed_slot=-1,
+        )
+        if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.speed_blocks) != 1:
+            continue
+        block = probe.speed_blocks[0]
+        font, _, _, _, sz, _ = block
+        metrics = _speed_font_metrics(font)
+        if metrics is None:
+            continue
+        h_ink_nat = sz * (metrics.y_max - metrics.y_min)
+        cand_scales = [1.0, 0.5]
+        # When 0.5x ink height exceeds the 39-texel guaranteed phase-independent interior of
+        # the 42-texel BC3-disjoint cell (42 - 1 integer row phase - 2 +/-1 texel padding),
+        # evaluate the exact analytical vector scale (39.0 / h_ink_nat) if no raster Image overlaps.
+        if h_ink_nat * 0.5 > 39.0:
+            cand_scales.append(39.0 / h_ink_nat)
+        for digit_scale in cand_scales:
+            built = _try_speed_digit_scale(
+                root,
+                page_ctx,
+                resolve,
+                fonts,
+                all_fonts,
+                pts,
+                block,
+                metrics,
+                digit_scale=digit_scale,
+                comp_w=comp_w,
+                comp_h=comp_h,
+                right_limit=right_limit,
+                static_hit=static_hit,
+            )
+            if built is None:
+                continue
+            y_top, y_bot, s_slope, s_edges, cols, comp_dst = built
+            used = np.unique(triangles)
+            return _SpeedIsland(
+                section=section,
+                subsection=sub,
+                selected=selected,
+                orig_xy=xy[used],
+                use_mph=use_mph,
+                font=font.family,
+                slant_em=metrics.slant_em,
+                comp_scale=comp_scale,
+                comp_ox=ox,
+                comp_oy=oy,
+                comp_pixels=probe.rgb,
+                comp_dst_x=comp_dst[0],
+                comp_dst_y=comp_dst[1],
+                digit_scale=digit_scale,
+                y_top=y_top,
+                y_bot=y_bot,
+                s_slope=s_slope,
+                s_edges=s_edges,
+                columns=cols,
+            )
+    return None
+
+
+def _is_planar_3d(pts3: np.ndarray) -> bool:
+    if len(pts3) < 3:
+        return False
+    c = pts3 - pts3.mean(axis=0)
+    _, sv, vh = np.linalg.svd(c, full_matrices=False)
+    if sv[1] <= 1e-6:
+        return False
+    return float(np.abs(c @ vh[-1]).max()) <= _PLANAR_MAX_DEV_M
+
+
+def _emit_sliced_quad(
+    polys: list[np.ndarray],
+    slot: tuple[int, int],
+    uv_scale: float,
+    uv_ox: int,
+    uv_oy: int,
+    dst_x: int,
+    dst_y: int,
+) -> tuple[digital_dash.Quad | None, int]:
+    corners: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    tris: list[list[int]] = []
+    for poly in polys:
+        if len(poly) < 3 or _poly_area_2d(poly) <= 1e-9:
+            continue
+        base = len(corners)
+        for v in poly:
+            corners.append((float(v[2]), float(v[3]), float(v[4])))
+            uvs.append(
+                (
+                    (float(v[0]) * uv_scale - uv_ox + dst_x) / _SIZE,
+                    (float(v[1]) * uv_scale - uv_oy + dst_y) / _SIZE,
+                )
+            )
+        for j in range(1, len(poly) - 1):
+            tris.append([base, base + j, base + j + 1])
+    if not tris:
+        return None, 0
+    return digital_dash.Quad(corners, uvs, slot, tris, single_sided=True), len(tris)
+
+
+def _slice_tris_into_grid(
+    section: carbin.Section, isl: _SpeedIsland, orig_verts: np.ndarray, chosen: np.ndarray
+) -> tuple[list[np.ndarray], list[list[np.ndarray]], list[float]]:
+    y_bands = ((None, isl.y_top), (isl.y_top, isl.y_bot), (isl.y_bot, None))
+    s2, s1, s0, s_hi = isl.s_edges
+    s_bands = ((None, s2), (s2, s1), (s1, s0), (s0, s_hi), (s_hi, None))
+    comp_polys: list[np.ndarray] = []
+    digit_polys: list[list[np.ndarray]] = [[], [], []]
+    digit_areas = [0.0, 0.0, 0.0]
+
+    for tri in chosen:
+        v_idx = np.searchsorted(orig_verts, tri)
+        xy_tri = isl.orig_xy[v_idx]
+        p3_tri = np.asarray([section.lod0_vertices[int(vi)].position for vi in tri], dtype=float)
+        poly5 = np.hstack((xy_tri, p3_tri))
+        for iy, (ylo, yhi) in enumerate(y_bands):
+            y_clipped = _clip_poly_cell(poly5, ylo, yhi, isl.s_slope, None, None)
+            if len(y_clipped) < 3:
+                continue
+            for is_idx, (slo, shi) in enumerate(s_bands):
+                cell_poly = _clip_poly_cell(y_clipped, None, None, isl.s_slope, slo, shi)
+                if len(cell_poly) < 3:
+                    continue
+                if iy == 1 and is_idx in (1, 2, 3):
+                    slot_k = 3 - is_idx  # is_idx 3->0 (units), 2->1 (tens), 1->2 (hundreds)
+                    digit_polys[slot_k].append(cell_poly)
+                    digit_areas[slot_k] += _poly_area_2d(cell_poly)
+                else:
+                    comp_polys.append(cell_poly)
+    return comp_polys, digit_polys, digit_areas
+
+
+def _slice_speed_island(
+    section: carbin.Section, isl: _SpeedIsland, visible_tris: np.ndarray | None = None
+) -> tuple[list[digital_dash.Quad], int] | None:
+    """Verify strict 3D planarity and slice visible island triangles into zero-T-junction complement + 3 digit quads."""
+    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    orig_verts = np.unique(orig_indices[isl.selected])
+    if visible_tris is None:
+        chosen = orig_indices[isl.selected]
+    else:
+        keep = np.isin(visible_tris[:, 0], orig_verts)
+        if not keep.any():
+            return None
+        chosen = visible_tris[keep]
+    used_verts = np.unique(chosen)
+    pos3_all = np.asarray([section.lod0_vertices[i].position for i in used_verts], dtype=float)
+    if not _is_planar_3d(pos3_all):
+        return None
+
+    comp_polys, digit_polys, digit_areas = _slice_tris_into_grid(section, isl, orig_verts, chosen)
+    s2, s1, s0, s_hi = isl.s_edges
+    h = isl.y_bot - isl.y_top
+    expected = [(s_hi - s0) * h, (s0 - s1) * h, (s1 - s2) * h]
+    if visible_tris is None:
+        if any(abs(a - e) > 1e-4 * e for a, e in zip(digit_areas, expected, strict=True)):
+            return None
+    elif any(a > e * (1.0 + 1e-4) for a, e in zip(digit_areas, expected, strict=True)):
+        return None
+
+    quads: list[digital_dash.Quad] = []
+    total_tris = 0
+    comp_q, comp_n = _emit_sliced_quad(
+        comp_polys,
+        digital_dash.STATIC,
+        isl.comp_scale,
+        isl.comp_ox,
+        isl.comp_oy,
+        isl.comp_dst_x,
+        isl.comp_dst_y,
+    )
+    if comp_q is not None:
+        quads.append(comp_q)
+        total_tris += comp_n
+    slots = digital_dash.SPEED_DIGITS if isl.use_mph else digital_dash.KMH_DIGITS
+    for k in range(_SPEED_SLOTS):
+        col = isl.columns[k]
+        dq, dn = _emit_sliced_quad(digit_polys[k], slots[k], isl.digit_scale, col.ox, col.oy, col.col_x, col.shift_v)
+        if dq is None:
+            if visible_tris is None:
+                return None
+            continue
+        quads.append(dq)
+        total_tris += dn
+    if not quads:
+        return None
+    return quads, total_tris
+
+
+def _bind_speed(
+    sections: list, speed: _SpeedIsland, rgba: np.ndarray, quads: list, removed: dict[tuple[int, int], np.ndarray]
+) -> int:
+    found = _locate_island(sections, speed)
+    if found is None:
+        return 0
+    si, ui = found
+    section = sections[si]
+    sub = section.subsections[ui]
+    indices = np.asarray(speed.subsection.indices).reshape(-1, 3)
+    vertices = np.unique(indices[speed.selected])
+    visible = np.asarray(sub.indices).reshape(-1, 3)
+    keep = np.isin(visible[:, 0], vertices)
+    if not keep.any():
+        return 0
+    sliced = _slice_speed_island(section, speed, visible)
+    if sliced is None:
+        return 0
+    s_quads, s_tris = sliced
+    prev = removed.get((si, ui))
+    removed[si, ui] = keep if prev is None else (prev | keep)
+    quads.extend(s_quads)
+    ch, cw = speed.comp_pixels.shape[:2]
+    dx, dy = speed.comp_dst_x, speed.comp_dst_y
+    rgba[dy : dy + ch, dx : dx + cw, :3] = speed.comp_pixels
+    for col in speed.columns:
+        _blit_strip_column(rgba, col.col_x, col.col_w, col.cells, col.tiles)
+    return s_tris
 
 
 @dataclass
 class Panel:
     static: _StaticIsland | None = None
     gear: _GearIsland | None = None
+    speed: _SpeedIsland | None = None
 
     @property
     def image(self) -> str | None:
         return self.static.image if self.static is not None else None
 
+    def provides(self, static_sections: dict[str, carbin.Section]) -> tuple[str, ...]:
+        """Return live gauge readouts this panel provides (checked before VO3D p605 patching)."""
+        if self.speed is None:
+            return ()
+        section = static_sections.get(self.speed.section)
+        if section is None:
+            return ()
+        if not any(getattr(sub, "_source_sub", sub) is self.speed.subsection for sub in section.subsections):
+            return ()
+        return ("speed",) if _slice_speed_island(section, self.speed) is not None else ()
+
     def bind(self, fit, sections, *, vo3d_data: bytes | None = None):
         """Move only surviving faces of verified islands to the digital draw."""
         active_gear = self.gear if (self.gear is not None and _valid_dsf_gearbox(vo3d_data)) else None
         islands = [isl for isl in (self.static, active_gear) if isl is not None]
-        if not islands:
+        if not islands and self.speed is None:
             return fit
         rgba = np.full((_SIZE, _SIZE, 4), 255, np.uint8)
         quads = []
@@ -1358,12 +2296,15 @@ class Panel:
             else:
                 _blit_gear_column(rgba, isl)
                 gear_tris += len(chosen)
+        speed_tris = _bind_speed(sections, self.speed, rgba, quads, removed) if self.speed is not None else 0
         if not quads:
             return fit
         _strip_moved_faces(sections, removed)
         plan = digital_dash.DigitalPlan(_SIZE, _SIZE, bytearray(rgba.tobytes()), quads)
-        report = _build_report(self.static, active_gear, static_tris, gear_tris)
-        return replace(fit, digital_plan=plan, digital_displays=report, digital=fit.digital + static_tris + gear_tris)
+        report = _build_report(self.static, active_gear, self.speed, static_tris, gear_tris, speed_tris)
+        return replace(
+            fit, digital_plan=plan, digital_displays=report, digital=fit.digital + static_tris + gear_tris + speed_tris
+        )
 
 
 def _locate_island(sections, isl) -> tuple[int, int] | None:
@@ -1392,9 +2333,17 @@ def _strip_moved_faces(sections, removed: dict[tuple[int, int], np.ndarray]) -> 
         sections[si] = updated
 
 
-def _build_report(static: _StaticIsland | None, gear: _GearIsland | None, static_tris: int, gear_tris: int) -> dict:
+def _build_report(
+    static: _StaticIsland | None,
+    gear: _GearIsland | None,
+    speed: _SpeedIsland | None,
+    static_tris: int,
+    gear_tris: int,
+    speed_tris: int,
+) -> dict:
     parts = []
-    report: dict = {"triangles": static_tris + gear_tris, "provides": []}
+    provides: list[str] = []
+    report: dict = {"triangles": static_tris + gear_tris + speed_tris, "provides": provides}
     if static_tris and static is not None:
         parts.append("FH4 static markings")
         report["image"] = static.image
@@ -1402,8 +2351,46 @@ def _build_report(static: _StaticIsland | None, gear: _GearIsland | None, static
         parts.append(f"FH4 {gear.font} live gear")
         report["gear"] = 1
         report["gear_island"] = {"font": gear.font, "scale": gear.scale, "triangles": gear_tris}
+    if speed_tris and speed is not None:
+        units = "mph" if speed.use_mph else "kmh"
+        parts.append(f"FH4 {speed.font} live speed ({units})")
+        report["speed"] = _SPEED_SLOTS
+        provides.append("speed")
+        report["speed_island"] = {
+            "font": speed.font,
+            "units": units,
+            "scale": speed.comp_scale,
+            "digit_scale": round(speed.digit_scale, 5),
+            "slant_em": round(speed.slant_em, 5),
+            "triangles": speed_tris,
+        }
     report["source"] = " + ".join(parts)
     return report
+
+
+def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, gear_hit) -> _SpeedIsland | None:
+    if not fonts:
+        return None
+    speed_hit: _SpeedIsland | None = None
+    for section, sub, selected, xy, sel_tris in unclaimed:
+        sdata = _speed_island(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            xy,
+            sel_tris,
+            section=section,
+            sub=sub,
+            selected=selected,
+            static_hit=static_hit,
+            gear_hit=gear_hit,
+        )
+        if sdata is not None:
+            if speed_hit is not None:
+                return None
+            speed_hit = sdata
+    return speed_hit
 
 
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
@@ -1412,6 +2399,7 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     ambiguous_static = False
     ambiguous_gear = False
     width, height = _PAGE
+    unclaimed: list[tuple[str, carbin.SubSection, np.ndarray, np.ndarray, np.ndarray]] = []
     for section, sub, uv, indices in meshes:
         xy = uv * (width, -height) + (0, height)
         triangles = indices.reshape(-1, 3)
@@ -1445,7 +2433,12 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
                         gear_hit = _GearIsland(
                             section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family
                         )
-    return static_hit, gear_hit
+                        continue
+            unclaimed.append((section, sub, selected, xy, sel_tris))
+    if static_hit is not None and gear_hit is not None and static_hit.pixels.shape[1] > gear_hit.col_x:
+        gear_hit = None  # Never overlap static markings' BC3 blocks.
+    speed_hit = _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, gear_hit)
+    return static_hit, gear_hit, speed_hit
 
 
 def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
@@ -1483,11 +2476,9 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
             raw_cap = _swatch(ns, z.read(cap_key), 19)[:, :, 0]
             if raw_cap.shape in ((720, 1280), (360, 640)):
                 capture = raw_cap
-        static_hit, gear_hit = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
+        static_hit, gear_hit, speed_hit = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
     except (ValueError, KeyError, OverflowError, IndexError, ET.ParseError, struct.error):
         return None
-    if static_hit is not None and gear_hit is not None and static_hit.pixels.shape[1] > gear_hit.col_x:
-        gear_hit = None  # Never overlap static markings' BC3 blocks.
-    if static_hit is None and gear_hit is None:
+    if static_hit is None and gear_hit is None and speed_hit is None:
         return None
-    return Panel(static=static_hit, gear=gear_hit)
+    return Panel(static=static_hit, gear=gear_hit, speed=speed_hit)

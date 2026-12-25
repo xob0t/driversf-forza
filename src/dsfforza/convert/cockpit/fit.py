@@ -265,12 +265,12 @@ def fit(
     )
 
 
-def gauge_params(cf: CockpitFit) -> dict[int, float]:
+def gauge_params(cf: CockpitFit, *, provides: tuple[str, ...] = ()) -> dict[int, float]:
     """VO3D: the speedometer stops at its last mark (p605), from 0 (p606). Digital
     speed digits read the same clamped value: without a needle they go to 255 mph."""
     cal = cf.calibration.get("speed")
     if cal:
         return {SPEED_DIAL_PARAM: float(cal.dial_max), SPEED_FLOOR_PARAM: 0.0}
-    if "speed" in cf.digital_displays.get("provides", ()):
+    if "speed" in cf.digital_displays.get("provides", ()) or "speed" in provides:
         return {SPEED_DIAL_PARAM: 255.0, SPEED_FLOOR_PARAM: 0.0}
     return {}

@@ -1094,3 +1094,445 @@ class LiveGearIslandTests(unittest.TestCase):
             'Canvas.Left="10" Canvas.Top="10" Width="40" FontSize="20"><f:FastTextBlock.Effect/></f:FastTextBlock>'
         )
         self.assertIsNone(self._find(self._build_xaml(include_static=False, extra_text=bad_child), with_capture=False))
+
+
+def _slanted_mono_font(
+    family: str = "DG2_LCD",
+    *,
+    slant: float = 0.18,
+    advance: float = 0.525,
+    narrow_one: bool = False,
+    pairs: set[str] | None = None,
+):
+    """Synthetic monospace font with optional italic slant m (x = u + m*y) and distinct 0..9 + R1..6 glyphs."""
+    glyphs = {}
+    for idx, ch in enumerate("0123456789R"):
+        adv = advance * 0.5 if (narrow_one and ch == "1") else advance
+        # Narrow slanted bar inside u in [0.02, 0.42] (span 0.40 < 0.525 -> +0.125 gap along slant,
+        # while at m=0.18, y in [0.0, 0.8] shifts x by +0.144 -> axis-aligned span 0.544 > 0.525!).
+        u_lo = 0.02 + 0.015 * (idx % 5)
+        u_hi = 0.42 - 0.015 * (idx // 5)
+        y0 = 0.02 + 0.03 * (idx % 3)
+        y1 = 0.78 - 0.02 * (idx // 4)
+        # Convert (u, y) -> (x_vfont = 0.5 + u + slant*y, y)
+        p00 = [0.5 + u_lo + slant * y0, y0, 0.0, 1.0]
+        p10 = [0.5 + u_hi + slant * y0, y0, 0.0, 1.0]
+        p11 = [0.5 + u_hi + slant * y1, y1, 0.0, 1.0]
+        p01 = [0.5 + u_lo + slant * y1, y1, 0.0, 1.0]
+        tris = np.array([[p00, p10, p11], [p00, p11, p01]], dtype=float)
+        glyphs[ch] = gauges._Glyph(adv, tris)
+    return gauges._Font(family, 0.851, glyphs, set(pairs or ()))
+
+
+class LiveSpeedIslandTests(unittest.TestCase):
+    def setUp(self):
+        self.font = _slanted_mono_font("DG2_LCD", slant=0.18, advance=0.525)
+        # Planar 2-triangle speed display matching TOY_GT86_13 scale: x in [493, 772], y in [95, 281].
+        self.xy = np.array([[493.0, 95.0], [772.0, 95.0], [772.0, 281.0], [493.0, 281.0]], dtype=float)
+        self.ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        # 3D planar quad at z = 0.5 (x, y linear in Canvas coords).
+        self.pos3 = np.array(
+            [[0.0, 0.2, 0.5], [0.14, 0.2, 0.5], [0.14, 0.11, 0.5], [0.0, 0.11, 0.5]],
+            dtype=float,
+        )
+        self.mph_img = np.zeros((16, 32, 4), np.uint8)
+        self.mph_img[4:12, 6:26] = (254, 50, 50, 255)
+        self.fit = CockpitFit(None, {}, (), (), "", {}, {}, {})
+
+    def _make_section(self, pos3=None, offset=2):
+        pts = self.pos3 if pos3 is None else pos3
+        zero = (0.0, 0.0, 0.0)
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex(zero, (), (), zero) for _ in range(offset)] + [
+            carbin.Vertex(tuple(p.tolist()), (), (), zero) for p in pts
+        ]
+        sub = carbin.SubSection("interior", 0, 4, (), (self.ix + offset).ravel().tolist())
+        sec.subsections.append(sub)
+        return sec, sub
+
+    def _build_xaml(
+        self,
+        *,
+        use_mph: str | None = "True",
+        align: str = "Right",
+        font_family: str = "DG2_LCD",
+        font_size: float = 106.667,
+        img_pos: tuple[float, float] = (500.0, 232.0),
+        extra_config: str = "",
+        extra_children: str = "",
+    ):
+        cfg = (
+            f'<f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Config" UseMPH="{use_mph}"/>'
+            if use_mph is not None
+            else ""
+        )
+        resources = f"""
+            <Style x:Key="TextBlockStyle" TargetType="{{x:Type f:FastTextBlock}}" xmlns:f="clr-namespace:ForzaUI">
+                <Setter Property="FontFamily" Value="{font_family}"/>
+                <Setter Property="Foreground" Value="#FFFE3232"/>
+                <Setter Property="TextAlignment" Value="{align}"/>
+            </Style>
+            {cfg}
+            {extra_config}
+        """
+        children = f"""
+            <Rectangle x:Name="Background_Speedo" Fill="Black" Canvas.Left="480" Canvas.Top="90" Width="304" Height="196"/>
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Speed" Canvas.Left="455" Canvas.Top="119.893"
+                Text="{{Binding Speed}}" Width="300" FontSize="{font_size}" Style="{{StaticResource TextBlockStyle}}"/>
+            <Image x:Name="Text_mph" Stretch="Fill" Width="32" Height="16"
+                Canvas.Left="{img_pos[0]}" Canvas.Top="{img_pos[1]}" Source="game:/media/cars/TEST/UI/mph.png"/>
+            {extra_children}
+        """
+        page = _page(children, resources=resources, background="#FF3B3B3B")
+        root = page.find("{*}Canvas")
+        root.set("Width", "1280")
+        root.set("Height", "720")
+        return page
+
+    def _find(self, page, sub, *, font=None, extra_meshes=(), extra_imgs=None):
+        uv = (self.xy - (0, 720)) / (1280, -720)
+        meshes = [("dash", sub, uv, self.ix), *extra_meshes]
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/mph.swatchbin", b"mph")
+            data = {(b"mph", 13): self.mph_img}
+            for fname, blob, arr in extra_imgs or ():
+                archive.writestr(fname, blob)
+                data[(blob, 13)] = arr
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                return gauges.find({}, archive, "Test", meshes, font=self.font if font is None else font)
+
+    def test_slanted_planar_slicing_bc3_isolation_and_coplanar_area(self):
+        from PIL import Image
+
+        sec, sub = self._make_section()
+        page = self._build_xaml(use_mph="True", img_pos=(500.5, 232.25))  # also exercises fractional image placement
+        panel = self._find(page, sub)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.speed)
+        self.assertTrue(panel.speed.use_mph)
+        self.assertGreater(panel.speed.slant_em, 0.15)  # derived directly from slanted glyph vertices
+        self.assertEqual(panel.provides({"dash": sec}), ("speed",))
+
+        sections = cull_sections([sec], {(0, 0): {0, 1}})
+        fit = panel.bind(self.fit, sections)
+        self.assertEqual(sections[0].subsections, [])
+        self.assertEqual(fit.digital_displays["speed"], 3)
+        self.assertEqual(fit.digital_displays["provides"], ["speed"])
+        self.assertEqual(fit.digital_displays["speed_island"]["units"], "mph")
+
+        plan = fit.digital_plan
+        self.assertEqual([q.slot for q in plan.quads], [digital_dash.STATIC, *digital_dash.SPEED_DIGITS[:3]])
+        # Every sliced 3D vertex must stay strictly coplanar at z == 0.5 (lift = 0) and conserve total 3D area.
+        total_area = 0.0
+        for q in plan.quads:
+            pts = np.asarray(q.corners, dtype=float)
+            np.testing.assert_allclose(pts[:, 2], 0.5, atol=1e-9)
+            for a, b, c in q.triangles():
+                total_area += 0.5 * float(np.linalg.norm(np.cross(pts[b] - pts[a], pts[c] - pts[a])))
+        orig_area = 0.14 * 0.09
+        self.assertAlmostEqual(total_area, orig_area, places=6)
+
+        # Verify BC3-decoded states and zero cross-cell bleed on all 3 digit columns:
+        # units (slot 0) puts '0' in both cell 0 (Driver.exe 0 mph writes 0.0f) and cell 1 (10/20/.. mph),
+        # while tens/hundreds (slots 1, 2) keep cell 0 blank (11 distinct states: blank, 0..9).
+        rgba1 = np.frombuffer(plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        dds1 = digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes()))
+        dec1 = np.asarray(Image.open(BytesIO(dds1)).convert("RGB"))
+        for slot_idx, col in enumerate(panel.speed.columns):
+            self.assertEqual(len(col.cells), 11)
+            rgba2 = rgba1.copy()
+            occ = np.zeros(512, bool)
+            for _, b0, b1 in col.cells:
+                occ[b0:b1] = True
+            rgba2[~occ, col.col_x : col.col_x + col.col_w, :3] = (0, 255, 255)
+            dds2 = digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes()))
+            dec2 = np.asarray(Image.open(BytesIO(dds2)).convert("RGB"))
+            seen_digits = set()
+            u0, u1 = col.col_x, col.col_x + col.col_w
+            for idx, (row_i, b0, b1) in enumerate(col.cells):
+                np.testing.assert_array_equal(dec1[b0:b1, u0:u1], dec2[b0:b1, u0:u1])
+                if idx > 0:
+                    seen_digits.add(dec1[row_i : row_i + col.tiles[idx].shape[0], u0:u1].tobytes())
+            self.assertEqual(len(seen_digits), 10)
+            if slot_idx == 0:
+                np.testing.assert_array_equal(col.tiles[0], col.tiles[1])
+                self.assertGreater(int((col.tiles[0] != col.tiles[0][0, 0]).sum()), 0)
+            else:
+                self.assertEqual(int((col.tiles[0] != col.tiles[0][0, 0]).sum()), 0)
+
+    def test_use_mph_false_routes_kmh_and_rejects_missing_or_ambiguous(self):
+        sec, sub = self._make_section()
+        # Case-insensitive "False" -> KMH_DIGITS (3, 0..2)
+        panel_kmh = self._find(self._build_xaml(use_mph="False"), sub)
+        self.assertIsNotNone(panel_kmh)
+        self.assertFalse(panel_kmh.speed.use_mph)
+        fit = panel_kmh.bind(self.fit, cull_sections([sec], {(0, 0): {0, 1}}))
+        self.assertEqual([q.slot for q in fit.digital_plan.quads], [digital_dash.STATIC, *digital_dash.KMH_DIGITS[:3]])
+        self.assertEqual(fit.digital_displays["speed_island"]["units"], "kmh")
+
+        # Case-insensitive "TRue" (seen on 5 Porsche FH4 pages) -> SPEED_DIGITS (2, 0..2)
+        panel_true = self._find(self._build_xaml(use_mph="TRue"), sub)
+        self.assertIsNotNone(panel_true)
+        self.assertTrue(panel_true.speed.use_mph)
+
+        # Missing, invalid, or duplicate DigitalGaugeConfig rejected.
+        self.assertIsNone(self._find(self._build_xaml(use_mph=None), sub))
+        self.assertIsNone(self._find(self._build_xaml(use_mph="Maybe"), sub))
+        dup = '<f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Config2" UseMPH="True"/>'
+        self.assertIsNone(self._find(self._build_xaml(use_mph="True", extra_config=dup), sub))
+
+    def test_rejects_non_monospace_kerning_center_and_non_planar_mesh(self):
+        _sec, sub = self._make_section()
+        # Non-monospace font ('1' narrower than '0') rejected automatically from .vfont data.
+        non_mono = _slanted_mono_font("DG4_PF_Ronda_Seven", slant=0.0, narrow_one=True)
+        self.assertIsNone(self._find(self._build_xaml(font_family="DG4_PF_Ronda_Seven"), sub, font=non_mono))
+
+        # Font with digit-digit kerning pair rejected.
+        kerned = _slanted_mono_font("DG2_LCD", slant=0.18, pairs={"11"})
+        self.assertIsNone(self._find(self._build_xaml(), sub, font=kerned))
+
+        # Center and Left alignments rejected.
+        for bad_align in ("Center", "Left"):
+            self.assertIsNone(self._find(self._build_xaml(align=bad_align), sub))
+
+        # Non-planar 3D mesh (1 mm out-of-plane bend) rejected in both provides() and bind().
+        bent = self.pos3.copy()
+        bent[2, 2] += 0.001
+        bent_sec, bent_sub = self._make_section(pos3=bent)
+        panel = self._find(self._build_xaml(), bent_sub)
+        self.assertIsNotNone(panel)
+        self.assertEqual(panel.provides({"dash": bent_sec}), ())
+        sections = cull_sections([bent_sec], {(0, 0): {0, 1}})
+        fit = panel.bind(self.fit, sections)
+        self.assertIs(fit, self.fit)
+        self.assertEqual(len(sections[0].subsections[0].indices), 6)
+
+    def test_vo3d_p605_plumbing_digital_only_vs_analog_speedo(self):
+        from types import SimpleNamespace
+
+        from dsfforza.convert import cockpit
+
+        sec, sub = self._make_section()
+        panel = self._find(self._build_xaml(), sub)
+        prov = panel.provides({"dash": sec})
+        self.assertEqual(prov, ("speed",))
+
+        # Digital-only speedo (no analog speed calibration) receives VO3D p605=255, p606=0 before patch_vo3d.
+        self.assertEqual(cockpit.gauge_params(self.fit, provides=prov), {605: 255.0, 606: 0.0})
+        # Without provides (FM4/FH1 or non-speed panel): unchanged empty dict.
+        self.assertEqual(cockpit.gauge_params(self.fit), {})
+        # Analog speedo calibration keeps its own dial_max.
+        cal = SimpleNamespace(dial_max=180.0)
+        fit_analog = CockpitFit(None, {}, (), (), "", {}, {}, {}, calibration={"speed": cal})
+        self.assertEqual(cockpit.gauge_params(fit_analog, provides=prov), {605: 180.0, 606: 0.0})
+
+    def test_combined_static_gear_and_speed_packing_on_single_atlas(self):
+        # Pack static markings (left), live gear (right col), and live speed (complement + 3 digit cols) on one 512x512 atlas.
+        art = np.full((2, 2, 4), (220, 80, 40, 255), np.uint8)
+        capture = np.full((360, 640, 1), 59, np.uint8)
+        capture[12, 8] = 220
+        # Three disjoint islands on one subsection: static (14..22, 22..30), gear (800..900, 390..490), speed (493..772, 95..281).
+        xy_all = np.array(
+            [
+                # Static island (0..3)
+                [14.0, 22.0],
+                [22.0, 22.0],
+                [22.0, 30.0],
+                [14.0, 30.0],
+                # Gear island (4..7)
+                [800.0, 390.0],
+                [900.0, 390.0],
+                [900.0, 490.0],
+                [800.0, 490.0],
+                # Speed island (8..11)
+                [493.0, 95.0],
+                [772.0, 95.0],
+                [772.0, 281.0],
+                [493.0, 281.0],
+            ],
+            dtype=float,
+        )
+        ix_all = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7], [8, 9, 10], [8, 10, 11]], dtype=int)
+        zero = (0.0, 0.0, 0.0)
+        pos_all = [
+            (0.0, 0.0, 0.0),
+            (0.02, 0.0, 0.0),
+            (0.02, 0.02, 0.0),
+            (0.0, 0.02, 0.0),
+            (0.2, 0.0, 0.0),
+            (0.25, 0.0, 0.0),
+            (0.25, 0.05, 0.0),
+            (0.2, 0.05, 0.0),
+            (0.0, 0.2, 0.5),
+            (0.14, 0.2, 0.5),
+            (0.14, 0.11, 0.5),
+            (0.0, 0.11, 0.5),
+        ]
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex(p, (), (), zero) for p in pos_all]
+        sub = carbin.SubSection("interior", 0, 4, (), ix_all.ravel().tolist())
+        sec.subsections.append(sub)
+
+        # Put Mark before the bound FastTextBlocks so static native_crop sees Mark then stops at Text_Speed.
+        page = self._build_xaml(font_size=64.0, extra_children="")
+        root = page.find("{*}Canvas")
+        ns_x = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:f="clr-namespace:ForzaUI"'
+        root.insert(
+            0,
+            ElementTree.fromstring(
+                f'<Image {ns_x} x:Name="Mark" Stretch="Fill" Width="2" Height="2" Canvas.Left="16" Canvas.Top="24" '
+                'Source="game:/media/cars/TEST/UI/Art.png"/>'
+            ),
+        )
+        root.append(
+            ElementTree.fromstring(
+                f'<f:FastTextBlock {ns_x} x:Name="Text_Gear" TextAlignment="Center" '
+                'Text="{Binding Gear}" Width="80" FontSize="48" Style="{StaticResource TextBlockStyle}" '
+                'Canvas.Left="810" Canvas.Top="405" Foreground="White"/>'
+            )
+        )
+        uv_all = (xy_all - (0, 720)) / (1280, -720)
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/mph.swatchbin", b"mph")
+            archive.writestr("UI/art.swatchbin", b"art")
+            archive.writestr("Textures/Gauges/DigitalGaugeCapture.swatchbin", b"cap")
+            data = {(b"mph", 13): self.mph_img, (b"art", 13): art, (b"cap", 19): capture}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                panel = gauges.find({}, archive, "Test", [("dash", sub, uv_all, ix_all)], font=self.font)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.static)
+        self.assertIsNotNone(panel.gear)
+        self.assertIsNotNone(panel.speed)
+        # Verify strictly disjoint atlas rectangles across static, speed complement, gear column, and 3 speed columns.
+        used = np.zeros((512, 512), int)
+        sh, sw = panel.static.pixels.shape[:2]
+        used[:sh, :sw] += 1
+        ch, cw = panel.speed.comp_pixels.shape[:2]
+        dx, dy = panel.speed.comp_dst_x, panel.speed.comp_dst_y
+        used[dy : dy + ch, dx : dx + cw] += 1
+        used[:, panel.gear.col_x : panel.gear.col_x + panel.gear.col_w] += 1
+        for col in panel.speed.columns:
+            used[:, col.col_x : col.col_x + col.col_w] += 1
+        self.assertEqual(int(used.max()), 1)
+
+        fit = panel.bind(self.fit, cull_sections([sec], {(0, 0): {0, 1, 2, 3, 4, 5}}), vo3d_data=_fake_vo3d(6))
+        self.assertEqual(fit.digital_displays["gear"], 1)
+        self.assertEqual(fit.digital_displays["speed"], 3)
+        self.assertEqual(fit.digital_displays["provides"], ["speed"])
+        self.assertEqual(fit.digital_displays["image"], "Mark")
+
+    def test_clip_poly_halfplane_near_boundary_and_complementary_partition(self):
+        # Vertex within 1e-9 of split line (0 < vi <= 1e-9 < vj) must never extrapolate outside bounds.
+        tri = np.array(
+            [
+                [10.0 + 5e-10, 0.0, 0.0, 0.0, 0.5],
+                [20.0, 0.0, 1.0, 0.0, 0.5],
+                [5.0, 10.0, -0.5, 1.0, 0.5],
+            ],
+            dtype=float,
+        )
+        left = gauges._clip_poly_halfplane(tri, 1.0, 0.0, 10.0)
+        right = gauges._clip_poly_halfplane(tri, -1.0, 0.0, -10.0)
+        self.assertGreaterEqual(len(left), 3)
+        self.assertGreaterEqual(len(right), 3)
+        for poly in (left, right):
+            self.assertGreaterEqual(float(poly[:, 0].min()), 5.0 - 1e-12)
+            self.assertLessEqual(float(poly[:, 0].max()), 20.0 + 1e-12)
+            self.assertGreaterEqual(float(poly[:, 1].min()), -1e-12)
+            self.assertLessEqual(float(poly[:, 1].max()), 10.0 + 1e-12)
+        self.assertAlmostEqual(
+            gauges._poly_area_2d(left) + gauges._poly_area_2d(right), gauges._poly_area_2d(tri), places=9
+        )
+
+        # Vertex sitting exactly on boundary (vi == 0.0) must not emit duplicate vertices.
+        on_line = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]], dtype=float)
+        clipped = gauges._clip_poly_halfplane(on_line, 1.0, 0.0, 10.0)
+        self.assertEqual(len(clipped), 3)
+        for i in range(len(clipped)):
+            nxt = clipped[(i + 1) % len(clipped)]
+            self.assertGreater(float(np.linalg.norm(clipped[i] - nxt)), 1e-9)
+
+    def test_pack_speed_comp_rejects_static_overlap_and_negative_right_x(self):
+        static = gauges._StaticIsland(
+            section="dash",
+            subsection=carbin.SubSection("interior", 0, 4, (), [0, 1, 2]),
+            selected=np.array([True]),
+            uv=np.zeros((3, 2), float),
+            pixels=np.zeros((200, 264, 3), np.uint8),
+            image="Mark",
+        )
+        # Speed columns start at right_x = 240 < static.width (264): must reject before packing below static.
+        self.assertIsNone(gauges._pack_speed_comp(100, 100, 240, static))
+        self.assertIsNone(gauges._pack_speed_comp(100, 100, -4, None))
+        self.assertIsNone(gauges._pack_speed_comp(100, 100, -4, static))
+        # Exact fit right_x == 264 succeeds below static at (0, 200).
+        self.assertEqual(gauges._pack_speed_comp(100, 100, 264, static), (0, 200))
+
+    def test_glyph_contour_xy_convex_loop_blinn_bulge_and_quadratic_edge_root(self):
+        # Convex Loop-Blinn triangle (sign = +1): P0=(0,0) uv=(0,0), P1=(0.4,0.5) uv=(0.5,0), P2=(0,1) uv=(1,1).
+        # Curve P(s) = (1-s)^2 P0 + 2s(1-s) P1 + s^2 P2 bulges outward to max_gx = 0.20 at s = 0.5.
+        convex_tri = np.array(
+            [[[0.5, 0.0, 0.0, 0.0], [0.9, 0.5, 0.5, 0.0], [0.5, 1.0, 1.0, 1.0]]],
+            dtype=np.float32,
+        )
+        contour = gauges._glyph_contour_xy(convex_tri)
+        self.assertIsNotNone(contour)
+        gx, gy = contour
+        self.assertAlmostEqual(float(gx.max()), 0.20, places=6)
+        self.assertAlmostEqual(float(gx.min()), 0.0, places=6)
+        self.assertAlmostEqual(float(gy.min()), 0.0, places=6)
+        self.assertAlmostEqual(float(gy.max()), 1.0, places=6)
+
+        # Curved edge with u in [0, 1], v = 0.25 -> d(t) = 0.25 - t^2 = 0 at exact t = 0.5 (not linear 0.25).
+        edge_tri = np.array(
+            [[[0.5, 0.0, 0.0, 0.25], [1.5, 0.0, 1.0, 0.25], [0.5, 1.0, 0.0, 0.25]]],
+            dtype=np.float32,
+        )
+        edge_contour = gauges._glyph_contour_xy(edge_tri)
+        self.assertIsNotNone(edge_contour)
+        self.assertAlmostEqual(float(edge_contour[0].max()), 0.5, places=6)
+
+    def test_slice_speed_island_post_culling_partial_occlusion(self):
+        # Split the planar speed rectangle into a 2x2 grid (8 tris) so culling one corner reduces one slot's area.
+        xs = np.linspace(450.0, 770.0, 3)
+        ys = np.linspace(110.0, 270.0, 3)
+        xy_grid = np.array([[x, y] for y in ys for x in xs], dtype=float)
+        pos_grid = [((x - 450.0) / 320.0 * 0.14, (270.0 - y) / 160.0 * 0.09, 0.5) for x, y in xy_grid]
+        tris = []
+        for r in range(2):
+            for c in range(2):
+                v00, v01 = r * 3 + c, r * 3 + c + 1
+                v10, v11 = (r + 1) * 3 + c, (r + 1) * 3 + c + 1
+                tris.append([v00, v01, v11])
+                tris.append([v00, v11, v10])
+        ix_grid = np.asarray(tris, dtype=np.int32)
+        zero = (0.0, 0.0, 0.0)
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex(p, (), (), zero) for p in pos_grid]
+        sub = carbin.SubSection("interior", 0, 4, (), ix_grid.ravel().tolist())
+        sec.subsections.append(sub)
+
+        page = self._build_xaml(use_mph="True")
+        uv_grid = (xy_grid - (0, 720)) / (1280, -720)
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/mph.swatchbin", b"mph")
+            data = {(b"mph", 13): self.mph_img}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                panel = gauges.find({}, archive, "Test", [("dash", sub, uv_grid, ix_grid)], font=self.font)
+        self.assertIsNotNone(panel)
+        self.assertEqual(panel.provides({"dash": sec}), ("speed",))
+
+        # Post-culling drops one corner triangle (simulating wheel-rim occlusion): must still emit surviving quads.
+        partial = ix_grid[1:]
+        sliced_partial = gauges._slice_speed_island(sec, panel.speed, visible_tris=partial)
+        self.assertIsNotNone(sliced_partial)
+        quads, n_tris = sliced_partial
+        self.assertGreater(n_tris, 0)
+        self.assertGreaterEqual(len(quads), 3)
+
+        # Duplicate overlapping triangles in visible_tris (area > expected) must still be rejected.
+        doubled = np.vstack((ix_grid, ix_grid))
+        self.assertIsNone(gauges._slice_speed_island(sec, panel.speed, visible_tris=doubled))
