@@ -1,10 +1,13 @@
 # Collision shapes in the two vehicle formats
 
-This is a read-only survey. The converter still uses the mapped donor
-primitives described in [damage](damage.md#collision-hull-210).
-There is no new collision parameter or conversion rule here.
+The converter maps donor root hulls and panel collision boxes onto Forza
+extents (`damage.md#collision-hull-210`) and rebuilds compound aggregate
+bounds, car-space bounding radii (`00BD5200`), and single-box panel cuboid
+inertias (`m/3 * (ej^2 + ek^2)`) from the decoded `Driver.exe` 1.04 rules below.
+Donor-derived root and panel box outlines remain until host-free hull/panel
+generation rules are derived (`#903`).
 
-Run against the 721-car batch at 9e7c2aa0 with the original car archives,
+Run against the 721-car batch with the original car archives,
 prepared databases and cache available.
 
 ```
@@ -156,9 +159,197 @@ transform each position by the stored inverse body frame then the
 inverse primitive frame. Compare its per-axis bounds with ±half extent
 in that frame. The median maximum face discrepancy is 7.09 mm on 2,751
 vanilla panels and 78.97 mm on 10,876 port panels. No vanilla example
-agrees within 10 µm on all faces. Even the AABB half-diagonal only
-predicts 2,263 of the 2,751 vanilla panel radii within 10 µm.
-This rules out using these vertices' raw extents as an exact exporter
-rule. The root recomputation above does not imply every panel gets the
-same treatment. Detached panel contacts and break thresholds still
-need separate evidence.
+agrees within 10 µm on all faces (int16 vertex quantization accounts for
+2–5 mm on tight panels such as mirrors, headlights, wings, glass,
+exhausts, spoilers and rear doors, while artist-authored bonnets, boots
+and open-frame doors omit lower lips or upper window frames by
+20–73 mm median).
+
+## PDL binary layout, primitive flags and runtime consumers (confirmed-static, PC 1.04)
+
+Disassembly of `Driver.exe` 1.04 (`00BD1DE0..00BD2260`, `00BD4340`,
+`00BD4C10`, `00BD5200`, `00BE90C0`, `00BF9E70`, `00BF9F30`, `00BCC340`,
+`008954B0`, `008809F0`, `0089C330`, `0089D058`, `0089B790`, `00C007D0`)
+and a full audit of all 3,612 bound + 1 damaged PDL models (4,236
+primitives) across all 150 vanilla UPVHs decode every header and
+primitive field.
+
+### Model header (`0x10` bytes)
+
+| Offset | Type | Meaning | Evidence |
+| ---: | --- | --- | --- |
+| `+0x00` | `u32` | `total_size` (`0x10 + primitives_size`) | `00BD2180`, `00BD21D0`; 3,612/3,612 vanilla |
+| `+0x04` | `u32` | `primitives_size` (byte length of primitives) | `00BD1ED0`, `00BD2220`; 3,612/3,612 vanilla |
+| `+0x08` | `f32` | `bounding_radius` (car-space AABB half-diagonal) | `00BD1FA0` (called by `00880BB1`), `00BD5346`, `00BD2210` |
+| `+0x0C` | `u8` | `primitive_count` (when `> 1`, prim 0 is aggregate AABB and active count is `count - 1`) | `00BD1E94`, `00BD1F34`, `00BD5261` |
+| `+0x0D` | `u8` | `model_flags` (bit 1 clears `0x20` on actor collision mask `0x25 -> 0x05`; bit 0 sets `0x10`) | `00BD1F90`, `00BD21F0`, `00C005D0`, `00C00CCC`; `0` on all 3,612 vanilla |
+| `+0x0E..+0x0F` | `u16` | padding (`0` on all 3,612 vanilla) | static survey |
+
+### Primitive record (`0x60` bytes for shapes `0..2`, variable for shape `3`)
+
+| Offset | Type | Meaning | Evidence |
+| ---: | --- | --- | --- |
+| `+0x00..+0x3F` | `4×4 f32` | Row-vector local transform (`R` in rows 0..2, translation `t` in row 3, `w = 1`) | `00BD1E60`, `00BD2060`, `00408F70` |
+| `+0x40` | `u32` | Byte size (`0x60` for shapes 0/1/2; variable for shape 3) | `00BD1DE0`, `00BD1E10`, `00BD1E20`; all 4,236 vanilla are `0x60` |
+| `+0x44` | `u8` | **Shape type**: `0` = OBB box `(ex, ey, ez)`, `1` = Cylinder along **local Y** (`+0x50` half-length `h`, `+0x54` radius `r`, AABB extents `(r, h, r)`), `2` = Sphere (`+0x50` radius `r`, AABB `(r, r, r)`), `3` = Convex polyhedron (support query `00C06930`) | `00BD1E00`, `00BD4340` jump table `00BD4770` (`00BD4386`, `00BD4465`, `00BD4578`, `00BD45E9`) |
+| `+0x45` | `u8` | **Collision surface material ID**: copied to contact struct `+0x38`/`+0x3C`/`+0x18`; indexes surface name table at `0x00F2F6D0` (`007D8CD8`) | `00BD1E80` (11 callers: `00BCC48B`, `00BE990A`, `00BE9D09`, `00BEA014`, `00BEA185`, `00BFA31B`) |
+| `+0x46` | `u16` | **Collision bitflags** (see table below) | `00BD1E50` (11 callers), mutated at runtime by `00BD2090` |
+| `+0x48..+0x4F` | `8 bytes` | Reserved (`0` on all 4,236 vanilla primitives) | static survey |
+| `+0x50..+0x5F` | `4 f32` | Shape extents + `0.0` (`ew = 0.0` on all 4,236 vanilla) | `00BD4340`, `00BD4140` |
+
+### Every primitive flag value across all 150 vanilla UPVHs (4,236 primitives)
+
+| `+0x44` u32 | Count | Shape (`+0x44`) | Material (`+0x45` at `0x00F2F6D0`) | Flags (`+0x46`) | Vanilla occurrences & engine meaning |
+| --- | ---: | --- | --- | --- | --- |
+| `0x00000000` | 151 | `0` (box) | `0x00` (`Default`) | `0` | Compound aggregate `prim 0` (145 roots + 6 type-1 compound panels); skipped by `00BD1E90` |
+| `0x00000900` | 3,438 | `0` (box) | `0x09` (`Car`) | `0` | Standard car body, chassis and panel boxes |
+| `0x00000901` | 633 | `1` (cylinder) | `0x09` (`Car`) | `0` | 621 wheels, 8 open-wheel root cylinders (`292`, `293`), 4 spare/misc cylinders (`195`, `208`, `284`) |
+| `0x00000A01` | 3 | `1` (cylinder) | `0x0A` (`Tyre`) | `0` | 3 wheels on box trailer `289` |
+| `0x00001600` | 4 | `0` (box) | `0x16` (`CarRough`) | `0` | 4 deck/ramp boxes on car carrier `298` |
+| `0x00020900` | 1 | `0` (box) | `0x09` (`Car`) | `0x0002` (bit 1) | Low drop-floor box on box trailer `289` (`y = -0.741`) |
+| `0x00021600` | 2 | `0` (box) | `0x16` (`CarRough`) | `0x0002` (bit 1) | Lowered rear ramp on car carrier `298` (root prim 8 + rec 14 role 61) |
+| `0x00040900` | 2 | `0` (box) | `0x09` (`Car`) | `0x0004` (bit 2) | Side walls on drive-in box trailer `289` (root prims 2–3) |
+| `0x00080900` | 2 | `0` (box) | `0x09` (`Car`) | `0x0008` (bit 3) | Under-chassis boxes on trailer `123` (root prims 2–3) |
+
+Decoded `+0x46` flag bits (`00BD1E50`):
+
+- **Bit 0 (`0x0001`, word `0x00010000`) — disabled / non-collidable:** skipped
+  in raycasts (`00BCC3D8`, `00BCC531`), prim-vs-prim (`00BE90CF`, `00BE90E4`),
+  and world-mesh collision (`00BF9E87`, `00BF9F47`). Never set statically;
+  toggled dynamically at runtime via `00BD2090` from `0089C582`/`0089C5FC`
+  using UPVH record `+0x36` (`i16` byte offset in root PDL) and `+0x3C` (`u16`
+  count, active on 17 vanilla records such as `298` rear ramp and `123`
+  detachable frame) when a part detaches or reattaches.
+- **Bit 1 (`0x0002`, word `0x00020000`) — ignore static world / static bodies:**
+  skipped unconditionally in world-mesh collision (`00BF9E94`, `00BF9F58`) and
+  against static bodies in prim-vs-prim (`00BE90FC`, `00BE9114`). Allows low
+  ramps (`298`) and drop floors (`289`) to clear road geometry while still
+  colliding with vehicles. Excluding bit-1 ramps, every vanilla root hull has
+  solid ground clearance `>= 119.3 mm` (`sid=156`, median `216.1 mm`, max
+  `567.8 mm` on `197`).
+- **Bit 2 (`0x0004`, word `0x00040000`) — drive-in trailer wall:** checked only
+  in vehicle-vs-vehicle contact handler `0089590B -> 00895C15..00895C99`,
+  testing whether the colliding vehicle fits inside `(2.3, 2.0, 7.0)` m.
+- **Bit 3 (`0x0008`, word `0x00080000`) — trailer under-run guard:** checked
+  only in `0089591A -> 00895922..008959E3` / `00895F1B..00895FC8` (clamps
+  contact response when contact normal dot exceeds `0.8`).
+
+### Damaged PDL offset (`+0x38`) and `bodies +0x50`
+
+UPVH record `+0x38` (`i32`) holds a damaged PDL model offset paired with the
+second 4×4 matrix at `bodies +0x50` when panel state bit 6 is set (`00880B3A`,
+`00885A21`, `0089B1CD`, `0089B7A0`, `0089C7CA`, `0089D635`). Across all 150
+vanilla UPVHs, exactly one record uses `+0x38` and non-identity `bodies +0x50`:
+spool `273` record `29` (role `41`, left mirror, intact `+0x20 = 1568`,
+damaged `+0x38 = 2960`), which accounts for the single previously "unowned"
+trailing model on `273`.
+
+### Exact bounds, car-space exporter rule and cuboid inertia (100% vanilla fit)
+
+Vanilla builds every PDL model in car space, executes `00BD5200` there (writing
+`prim 0` with `R = I`, `pos = mid_car`, `ext = half_car`, and `radius = ||half_car||`),
+and then transforms all primitives (including `prim 0`) into the body's local
+frame via `R_body` (`bodies +0x00`, `R_prim_local = R_car @ R_body`,
+`pos_local = pos_car @ R_body`). Inverting back to car space (`R_car = R_prim @ R_body.T`)
+with cylinder extents `(r, h, r)` matches **all 3,612 / 3,612** bound vanilla
+PDL models:
+
+| Vanilla category | Count | Radius within `10 µm` | Max radius error | Compound `prim 0` match |
+| --- | ---: | ---: | ---: | --- |
+| Type 1 single-prim panels | 2,832 | 2,832 / 2,832 | `0.47 µm` | n/a |
+| Type 1 compound panels | 6 | 6 / 6 | `1.25 µm` | 6 / 6 (`<= 1 µm` in car space) |
+| Type 2 wheel cylinders | 624 | 624 / 624 | `0.18 µm` | n/a |
+| Type 4 singleton roots | 5 | 5 / 5 | `0.47 µm` | n/a |
+| Type 4 compound roots | 145 | 145 / 145 | `0.57 µm` | 145 / 145 (`<= 0.72 µm`) |
+
+Single-box panel rigid-body inertia (`bodies +0x40`) matches the exact
+solid-cuboid principal inertia `diag(R_prim^T * diag(m/3 * (ej^2 + ek^2)) * R_prim)`
+on **2,738 / 2,738 (100.00%)** vanilla single-box panels (`< 2%`; 40 panels with
+`R_prim != I` match to `0.000%` once rotated by `R_prim`).
+
+### Runtime panel PDL consumers (why stale panel bounds matter in game)
+
+Unlike the root hull (`spec+0x48A0`), which `0089059F -> 0088C820 -> 00BD5200`
+recomputes on load, **type-1 panel PDL models are never passed through
+`0088C820` or `00BD5200` on load**. Their serialized `radius` (`+0x08`) and
+`prim 0` are read directly at runtime:
+
+- **Impact-to-panel damage hit test (`008809F0`):** transforms the impact point
+  into the panel's body frame, gates on `|impact_body - prim0.center|^2 < (radius + 0.35)^2`
+  via `00880BB1 -> 00BD1FA0`, then checks exact point-to-primitive distance
+  `< 0.35` via `00880C92 -> 00BD4960`.
+- **Hinged & detached panel physics (`0089C330`, `0089D058`, `0089B140`, `0089B790`):**
+  creates a physics actor of type `0x65` (`0089C683`), collision layer `13`
+  (`0089C796`), and binds the panel PDL via `00BD01E0 -> 00C007D0`. In
+  `00C00878`, actor type `0x65` dispatches to slot `0` (`00C00810`), computing
+  the detached panel's broadphase AABB strictly from `prim 0` (`00BD1F10 -> 00BCCBE0`),
+  while narrowphase contacts iterate active primitives (`00BD1E90..00BD1ED0`).
+- **Root primary box & dimensions (`008905C3..0089074B`, `0088F154`, `0088FA0E`):**
+  for root models with `< 6` active children, `008905C3` selects the largest
+  half-diagonal child (`spec+0x48E8`) and its longest axis (`spec+0x4934`);
+  `0088F154`/`0088FA0E` read `prim 0` half-extents (`00BD4140`).
+
+### Converter fix (`rebuild_pdl_bounds` & `panel_box_inertia`, `#903`)
+
+Previously, `_map_collision` and `_scale_collision` scaled `radius` by
+`max(scale)` and scaled compound `prim 0` independently of rotated children,
+while `_move_body` scaled inertia by `(sj^2 + sk^2) / 2`. Across the 721-car
+build (`out/build/work`), this produced:
+
+- **Root hulls (721):** `566 / 721` with `prim 0` drift `> 10 µm` (max `95.57 mm`);
+  `721 / 721` with `radius` drift `> 10 µm` (median `80.89 mm`, max `+945.76 mm`
+  on `AST_009_DBR9_08`).
+- **Panel PDLs (13,413 total, 25 compounds):** `10,865 / 13,413` with stale
+  `radius` (`9,906 > 10 mm`, `3,176 > 100 mm`, median `+37.5 mm`, max
+  `+1,906.0 mm` on `FOR_F350SuperDuty_08` role 136 when shrinking along the long
+  axis and growing along a thin axis inflated `radius` by `1.5 / 0.67 = 2.24x`);
+  `25 / 25` compound panels with `prim 0` drift (median `193.3 mm`, max
+  `725.9 mm`); `10,494 / 13,374` single-box panels with inertia error `> 2%`
+  (median `11.5%`, p90 `40.8%`, max `200.6%`).
+
+`src/dsfforza/convert/damage/tree.py` (`rebuild_pdl_bounds`, `panel_box_inertia`,
+`_active_primitives`, `_solid_primitives`) and `plan.py` now:
+
+1. Rebuild compound `prim 0` and car-space `radius` via exact `00BD4340` /
+   `00BD4C10` / `00BD5200` rules on both root hulls and all resized panel PDLs.
+2. Compute exact solid-cuboid principal inertia from the resized single-box PDL
+   extents and mass.
+3. Skip compound `prim 0` (`00BD1E90`) and `+0x46` bit-1 (`0x20000`) ramps in
+   `_collision_bottom`/`_floor_collision`, using `00BD4340` cylinder/sphere
+   extents.
+
+**5-car verification (before vs after):**
+
+| Car | Root `prim 0` | Root `radius` | Max panel `radius` | Max panel inertia |
+| --- | ---: | ---: | ---: | ---: |
+| `AST_009_DBR9_08` (race coupe) | `8.14 mm → 0.06 µm` | `945.76 mm → 0.01 µm` | `494.89 mm → 0.08 µm` | `64.19% → 0.000%` |
+| `AUD_2_R15TDI_09` (LMP1 prototype) | `10.10 mm → 0.04 µm` | `35.66 mm → 0.10 µm` | `566.27 mm → 0.05 µm` | `128.84% → 0.000%` |
+| `CHE_Express2500Cargo_05` (van) | `95.57 mm → 0.03 µm` | `96.46 mm → 0.02 µm` | `733.87 mm → 0.06 µm` | `187.90% → 0.000%` |
+| `FOR_F350SuperDuty_08` (pickup) | `0.00 mm → 0.03 µm` | `67.16 mm → 0.08 µm` | `1,906.01 mm → 0.18 µm` | `200.06% → 0.000%` |
+| `HON_CRXDelSol_95` (open-top targa) | `76.31 mm → 0.01 µm` | `86.10 mm → 0.08 µm` | `322.15 mm → 0.04 µm` | `36.30% → 0.000%` |
+
+- **Offline render diff (`out/rc/pdl-bounds/diff.html`):** `0 drawn differently, 5 alike`
+  (only UPVH `bodies` inertia floats and PDL `prim 0`/`radius` bytes change;
+  UPVH lengths and all non-PDL/non-bodies tables and MODL/mesh/material data
+  are byte-identical, and `Tree.decode().encode(preserve_indices=True)` passes
+  on all 5 cars).
+- **Confirmed-runtime (paired headless VM runs `vm2-20261225-170916` before vs
+  `vm2-20261225-171208` after):** all 5 cars (`1..5`) loaded, passed 3 side
+  `applyDamage` hits (`008809F0`), `fullVisualDamage`, `forceOpenPanels`, and
+  `removeAllPanels` (`0089C330 -> 00BD01E0 -> 00C007D0`) with
+  `stage=finished crashed=False` and rest height unchanged (`<= 0.1 mm`).
+
+### Source coordinate comparison & remaining host-free work (`#903`)
+
+- **`MAXData.xml` BoundingBox vs `Data_CarBody` / carbin (573 cached cars: 170 FH1, 403 FM4):**
+  `MAXData.xml` mirrors carbin Z (`-z_carbin`), excludes door mirrors
+  (`median |dx| = 93–103 mm` vs `Data_CarBody` pristine width), sits near body
+  bottom (`Y_lo` within `-7 mm` median of carbin body mesh, `+193–223 mm` above
+  `Data_CarBody` tyre bottom), and differs from carbin Z endpoints by `105 mm`
+  median (`292 mm` max). Neither `physicsdefinition.bin` (175/721 FH1-only) nor
+  `MAXData.xml` provides per-panel boxes or a multi-box DSF compound layout.
+- **Open for `#903`:** replacing the donor-scaled root compound (`HULL_TRIM`,
+  `5`-box silhouette) and donor-scaled panel boxes (`COLLISION_SCALE`) with
+  host-free box decompositions derived from Forza body/panel meshes while
+  preserving DSF ground clearance (`>= 119.3 mm` vanilla solid minimum) and
+  tilted bonnet/boot OBB frames.

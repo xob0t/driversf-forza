@@ -86,6 +86,7 @@ from dsfforza.convert.damage.tree import (
     _scale_collision,
     compact,
     move_subtrees_renumber,
+    panel_box_inertia,
     robust_box,
     trimmed_box,
 )
@@ -4063,6 +4064,22 @@ class DamagePlan:
         entry["centre"] = [round(c, 3) for c in new_c]
         return True
 
+    @staticmethod
+    def _resize_panel_collision(r, out: bytearray, h, scale) -> None:
+        """Scale a panel's PDL primitives, rebuild 00BD5200 bounds/radius in car space,
+        and update single-box body inertia to exact cuboid m/3 * (ej^2 + ek^2)."""
+        coll_at = h.pdl_offset + 0x10 + r.collision
+        body_rot = None
+        if r.body >= 0:
+            bat = h.offsets["bodies"] + r.body * 0xB0
+            body_rot = np.array(struct.unpack_from("<12f", out, bat), dtype=float).reshape(3, 4)[:, :3]
+        _scale_collision(out, coll_at, scale, body_rot=body_rot)
+        if r.body >= 0:
+            mass = struct.unpack_from("<f", out, bat + 0x4C)[0]
+            exact_i = panel_box_inertia(out, coll_at, mass)
+            if exact_i is not None:
+                struct.pack_into("<3f", out, bat + 0x40, *exact_i)
+
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
         """Move each panel's hinge pivot, rigid body (centre, inertia) and
         collision boxes from the host panel's box to the Forza panel's, by
@@ -4103,7 +4120,7 @@ class DamagePlan:
                 scale = tuple(min(COLLISION_SCALE[1], max(COLLISION_SCALE[0], c)) for c in hb.scale_to(fb))
                 resize = r.body < 0 or self._move_body(r, out, h, hb, fb, scale, centred, entry)
                 if resize and r.collision >= 0:
-                    _scale_collision(out, pdl + 0x10 + r.collision, scale)
+                    self._resize_panel_collision(r, out, h, scale)
                     entry["collision_scale"] = [round(s, 3) for s in scale]
                 report[f"record {r.index}"] = entry
         out, mirrors = self._remount_mirrors(bytes(out))

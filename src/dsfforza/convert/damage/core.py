@@ -76,9 +76,11 @@ NOT_MOVED = {1, 185, 188, 190, 155, 156}
 # Vertex layout of the converter's damage-capable strides: offsets of s9, s5, s12.
 LAYOUT = {32: (16, 20, 24), 28: (12, 16, 20)}
 K_NEAREST = 6
-COLLISION_SCALE = (0.67, 1.5)  # clamp for a panel's collision box scale
-# The root hull is mapped between boxes that leave out this share of the vertices at each
-# end per axis: 8 stray vertices 0.4 m above the Spark's roof made its hull that tall.
+# TODO(fit, #903): clamp for scaling donor panel collision boxes until panels
+# generate their own host-free collision boxes from Forza geometry.
+COLLISION_SCALE = (0.67, 1.5)
+# TODO(fit, #903): outlier trim for donor-to-Forza root hull mapping; 8 stray
+# vertices 0.4 m above the Spark's roof made its hull that tall (#210).
 HULL_TRIM = 0.002
 FACING_WEIGHT = 0.15  # normalised-distance penalty per unit of normal mismatch (UV1 lookup)
 MAX_HINGE_MOVE = 0.35  # m; a panel hinge mapped further than this keeps the host's

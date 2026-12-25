@@ -72,3 +72,18 @@ class CollisionSurveyTest(unittest.TestCase):
         self.assertAlmostEqual(row["half_diagonal"], math.sqrt(45) / 2)
         self.assertAlmostEqual(row["protrusion"], 3)
         self.assertNotIn("union", pdl_survey.compound(header + first + rotated + _box(0x901, (0, 0, 0), (1, 1, 0))))
+
+    def test_decode_flags_and_cylinder_bounds(self):
+        self.assertEqual(
+            pdl_survey.decode_flags(0x21600),
+            {"shape": 0, "material": 0x16, "material_name": "CarRough", "bits": 2},
+        )
+        self.assertEqual(
+            pdl_survey.decode_flags(0xA01),
+            {"shape": 1, "material": 0x0A, "material_name": "Tyre", "bits": 0},
+        )
+        # Cylinder rotated 90 deg about Z (local Y -> world X): AABB half-extents are (h, r, r).
+        header = struct.pack("<IIfI", 112, 96, math.sqrt(0.12**2 + 2 * 0.34**2), 1)
+        cyl = _box(0x901, (0, 0, 0), (0.12, 0.34, 0), math.pi / 2)
+        mb = pdl_survey.model_bounds(header + cyl)
+        self.assertAlmostEqual(mb["radius_error"], 0.0, places=6)
