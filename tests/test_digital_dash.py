@@ -1423,3 +1423,36 @@ def test_live_track_byte61_square_alpha_dxt5_and_preview():
         plan_bc3.quads.append(q)
         im = np.asarray(dd.preview(plan_bc3, 0, 0, 1, 8000, window=(0, 16, 0, 16), label=False))
         assert abs(int(im[8, 8, 0]) - want) <= 2, (track.square_alpha, im[8, 8], want)
+
+
+def test_semitransparent_texture_without_zero_alpha_still_squares_on_fm4():
+    # #1055: textures with 0 < alpha.min() < 1.0 (e.g. HON_CivicSi_12 shift LEDs,
+    # POR_26_GT1_98 shadows) have no zero-alpha texels for UV cropping, but are NOT
+    # all_opaque (alpha == 1.0) and must still square alpha on FM4 (square_mesh_alpha=True).
+    tex = np.full((8, 8, 4), [1.0, 0.5, 0.25, 0.5], dtype=np.float32)
+    row_nz, col_nz, no_zero, all_opaque = ds._tex_alpha_info(tex)
+    assert row_nz.all() and col_nz.all() and no_zero and not all_opaque
+
+    m = np.eye(4, dtype=np.float64)
+    m[0, 0] = 2.0
+    m[1, 1] = 2.0
+
+    # Both streamed (_draw_quad_box / _draw_quad_box_accel) and cached (_quad_layer_box) paths
+    # must produce alpha = 0.5^2 = 0.25 when square_mesh_alpha=True, and 0.5 when False.
+    for use_cache in (False, True):
+        cache = ds.QuadCache() if use_cache else None
+        cv_fm4 = ds.Canvas(64, ss=1, cache=cache, square_mesh_alpha=True)
+        cv_fm4.quad(m, (1.0, 1.0, 1.0, 1.0), 1.0, tex)
+        assert abs(float(cv_fm4.alpha.max()) - 0.25) < 1e-5, (use_cache, float(cv_fm4.alpha.max()))
+        assert abs(float(cv_fm4.rgb[..., 0].max()) - 0.25) < 1e-5
+
+        cv_fh1 = ds.Canvas(64, ss=1, cache=cache, square_mesh_alpha=False)
+        cv_fh1.quad(m, (1.0, 1.0, 1.0, 1.0), 1.0, tex)
+        assert abs(float(cv_fh1.alpha.max()) - 0.50) < 1e-5, (use_cache, float(cv_fh1.alpha.max()))
+
+    # Fully opaque texture (alpha == 1.0 everywhere) reports all_opaque=True and stays 1.0.
+    opaque_tex = np.full((8, 8, 4), [1.0, 0.5, 0.25, 1.0], dtype=np.float32)
+    assert ds._tex_alpha_info(opaque_tex)[3] is True
+    cv_op = ds.Canvas(64, ss=1, cache=ds.QuadCache(), square_mesh_alpha=True)
+    cv_op.quad(m, (1.0, 1.0, 1.0, 1.0), 1.0, opaque_tex)
+    assert abs(float(cv_op.alpha.max()) - 1.0) < 1e-5

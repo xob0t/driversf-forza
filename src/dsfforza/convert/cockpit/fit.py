@@ -123,6 +123,7 @@ def fit(
     main_sections: list[carbin.Section] | None = None,
     *,
     hd_dash: bool = False,
+    rake_pose: tuple[float, float, float] | None = None,
 ) -> CockpitFit:
     """Measure the cockpit; `folder` (the extracted car) supplies the
     CarAttribs.xml tick tables for the gauge calibration. `main_sections`
@@ -187,7 +188,7 @@ def fit(
         if moved is not static["steering_wheel"]:
             static["steering_wheel"] = moved
             wheel = fit_wheel(moved)
-    anchor, anchor_source = eye_anchor(name, valid_dbs, hdr_hand_mid, raw_wheel)
+    anchor, anchor_source = eye_anchor(name, valid_dbs, hdr_hand_mid, raw_wheel, rake_pose=rake_pose)
     eye = eye_point(anchor, ov.eye_offset)
     gauges = {}
     for family, poses in needles.items():

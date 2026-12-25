@@ -46,6 +46,7 @@ class SceneInputs:
     door_bones: frozenset[str] = frozenset()  # proved rigid FH4 front-door bones ("boneDoorLF", "boneDoorRF")
     door_hinges: dict = field(default_factory=dict)  # UPVH role (31/32) -> fh4_doors.DoorHinge (Forza space)
     right_spinners: dict[str, carbin.Section] = field(default_factory=dict)  # RF/RR, only the handed CH2 draws
+    rake_pose: tuple[float, float, float] | None = None  # (y_pivot, mid_z, theta) applied by fh4._apply_rake_pitch
 
 
 @dataclass

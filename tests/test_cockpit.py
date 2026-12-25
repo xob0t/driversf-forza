@@ -4776,3 +4776,172 @@ def test_convert_interior_decimate_ladder_with_lod1_shell_and_zero_lod_guard():
         )
         assert rep_lod0["shell_sections"] == 0
         assert rep_lod0["shell_lod"] is None
+
+
+def test_plan_chase_solids_recomputes_flats_after_art_replan():
+    # #1056: when t.add_extra_solids(extra) returns False (t._has_art=True) and the replanned
+    # Texturing drops a region under ART_MIN_SCALE_SHARE, _plan_chase_solids must recompute
+    # chase_flats/chase_swatches against the replanned Texturing and pack any newly required
+    # flat solid keys so ChaseBinding never sees missing keys or None flat UVs.
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert.cockpit import chase
+    from dsfforza.convert.cockpit.interior import _plan_chase_solids
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, 0.0), (0.1, 0.1), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((1.0, 0.0, 0.0), (0.2, 0.1), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.0, 1.0, 0.0), (0.1, 0.2), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.0, 0.0, 1.0), (0.8, 0.8), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((1.0, 0.0, 1.0), (0.9, 0.8), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.0, 1.0, 1.0), (0.8, 0.9), (0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    sub_a = carbin.SubSection("leather", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])
+    sub_b = carbin.SubSection("plastic", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [3, 4, 5])
+    sec = carbin.Section("interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod0_vertices=verts, subsections=[sub_a, sub_b])
+
+    # 8x8 atlas: top-left quadrant red (sub_a), bottom-right quadrant blue (sub_b).
+    rgba = bytearray(8 * 8 * 4)
+    for y in range(8):
+        for x in range(8):
+            o = (y * 8 + x) * 4
+            rgba[o : o + 4] = bytes((200, 20, 20, 255) if y < 4 else (20, 20, 200, 255))
+
+    class _FakeTexturing:
+        def __init__(self, *, drop_region_a: bool = False):
+            self.drop_region_a = drop_region_a
+            self.size = (64, 64)
+            self.src_sizes = {fm.INTERIOR: (8, 8)}
+            self.atlases = SimpleNamespace(get=lambda _f: (8, 8, bytes(rgba)))
+            self.filler = {}
+            self.solids = {}
+            self.regions = {}
+            self._has_art = True
+            self._plan_calls = 0
+
+        def plan(self, _sections, _lods, *, extra_solids=None):
+            self._plan_calls += 1
+            self.solids = {k: (i * 4, 0) for i, k in enumerate(extra_solids or {})}
+            # Initial plan covers sub_a (0..4, 0..4) only; replan drops sub_a's region.
+            if self.drop_region_a:
+                self.regions = {fm.INTERIOR: []}
+            else:
+                self.regions = {fm.INTERIOR: [SimpleNamespace(src=(0, 0, 4, 4))]}
+
+        def add_extra_solids(self, _extra):
+            return False  # simulates _has_art=True forcing full replan
+
+        def submaterial(self, _sec, _sub):
+            return SimpleNamespace(
+                technique="leather",
+                role=fm.TEXTURED,
+                family=fm.INTERIOR,
+                kind="textured",
+                uv_transform=(0.0, 1.0, 0.0, 1.0),
+                bounds=(0.0, 1.0, 0.0, 1.0),
+            )
+
+        @staticmethod
+        def _uses_atlas(_m):
+            return True
+
+        @staticmethod
+        def _convert_texel(_fam, r, g, b, a):
+            return (r, g, b, a)
+
+        def solid_uv(self, key):
+            x, y = self.solids[key]
+            return ((x + 2.0) / 64.0, (y + 2.0) / 64.0)
+
+    t0 = _FakeTexturing(drop_region_a=False)
+    t0.plan([sec], {0}, extra_solids={})
+    replans = []
+
+    def make_texturing():
+        t_new = _FakeTexturing(drop_region_a=True)
+        replans.append(t_new)
+        return t_new
+
+    t_final, flats, swatches, packed = _plan_chase_solids(t0, make_texturing, [sec], [sec], {}, packed=False)
+    assert packed is True
+    assert len(replans) == 2  # 1st replan drops sub_a region; 2nd packs sub_a's newly discovered flat key
+    assert id(sub_a) in flats and id(sub_b) in flats
+    for key in flats.values():
+        assert key in t_final.solids
+    inner = SimpleNamespace(texturing=t_final, outside=lambda _s: False, materials=SimpleNamespace(textured=b"\0" * 8))
+    binding = chase.ChaseBinding(inner, flats, swatches)
+    for sub in (sub_a, sub_b):
+        key, suv = binding._flat_uv(sec, sub)
+        assert key is not None and suv is not None
+        res = binding.sub_uv_batch(sec, sub, np.array([0]), np.zeros((1, 3, 2), dtype=np.float64))
+        assert res is not None and res[1] is not None
+
+
+def test_previews_vb_needle_ignores_digital_dash_and_2comp_uv_submodels():
+    # #1057: vb_needle / _entry_triangles must only rotate submodels using the interior's
+    # dials material with semantic-8 DashboardInstrument and >= 3 components, never
+    # digital_dash submodels (whose slot_id 1/2 collides with tach/speed gauge IDs) or
+    # stride-20 submodels with 2-component semantic-8 UVs.
+    from unittest import mock
+
+    from dsfforza.convert.cockpit import previews
+    from dsfforza.convert.cockpit.geometry import DASHBOARD_INSTRUMENT
+    from dsfforza.formats import vehicle_mesh as vm
+
+    dials_uid = b"\x01" * 8
+    digi_uid = b"\x02" * 8
+    trim_uid = b"\x03" * 8
+
+    e_pos = vm.VertexElement(semantic=0, components=4, type=1, name_hash=0, offset=0)
+    e8_needle = vm.VertexElement(semantic=8, components=4, type=8, name_hash=DASHBOARD_INSTRUMENT, offset=8)
+    e8_uv2 = vm.VertexElement(semantic=8, components=2, type=8, name_hash=0x12345678, offset=8)
+
+    def make_vb(stride, e8, verts):
+        buf = bytearray()
+        for pos, uv in verts:
+            buf.extend(struct.pack("<4h", *(round(c / vm.POSITION_SCALE) for c in pos), 0))
+            buf.extend(struct.pack(f"<{e8.components}e", *uv))
+            buf.extend(b"\x00" * (stride - 8 - 2 * e8.components))
+        return vm.VertexBuffer(b"\x00" * 8, len(verts), stride, [e_pos, e8], bytes(buf))
+
+    tri_pts = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    vb_analog = make_vb(20, e8_needle, [(p, (0.5, 0.5, 1.0, 0.0)) for p in tri_pts])
+    vb_digital = make_vb(16, e8_needle, [(p, (0.5, 0.5, 1.0, 0.0)) for p in tri_pts])
+    vb_uv2 = make_vb(20, e8_uv2, [(p, (0.5, 0.5)) for p in tri_pts])
+
+    sub_analog = vm.SubModel(b"\x10" * 8, dials_uid, b"\x20" * 8, 0, b"\x30" * 8, 0, 3)
+    sub_digital = vm.SubModel(b"\x11" * 8, digi_uid, b"\x21" * 8, 0, b"\x30" * 8, 0, 3)
+    sub_uv2 = vm.SubModel(b"\x12" * 8, trim_uid, b"\x22" * 8, 0, b"\x30" * 8, 0, 3)
+
+    mesh = vm.Mesh(
+        parts=[vm.Part(b"\x00" * 8, (0.0,) * 12, [vm.Lod(64, [0, 1, 2], [1, 1, 5])], 0)],
+        submodels=[sub_analog, sub_digital, sub_uv2],
+        vertex_buffers={b"\x20" * 8: vb_analog, b"\x21" * 8: vb_digital, b"\x22" * 8: vb_uv2},
+        index_buffers={b"\x30" * 8: struct.pack("<3H", 0, 1, 2)},
+    )
+
+    assert previews.vb_needle(mesh, sub_analog, dials_uid) is True
+    assert previews.vb_needle(mesh, sub_digital, dials_uid) is False
+    assert previews.vb_needle(mesh, sub_uv2, dials_uid) is False
+    assert previews.vb_needle(mesh, sub_uv2) is False
+
+    # End-to-end _entry_triangles with a 90 deg rotation on gauge id 1: only sub_analog rotates.
+    pose = {1: ((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 90.0)}
+    fake_root = mock.MagicMock(entries=[mock.MagicMock()])
+    fake_archive = mock.MagicMock()
+    fake_archive.open.return_value.__enter__.return_value = mock.MagicMock()
+    with (
+        mock.patch.object(vm, "load", return_value=(None, mesh)),
+        mock.patch("dsfforza.formats.chnk.read_chunk", return_value=fake_root),
+        mock.patch.object(previews, "dials_material", return_value=dials_uid),
+    ):
+        tris = previews._entry_triangles(fake_archive, 0, None, textured=False, instruments=pose)
+    assert len(tris) == 3
+    # Analog needle rotated by 90 deg about +Z: (1, 0, 0) -> (0, 1, 0).
+    assert abs(tris[0][0][1][0]) < 1e-5 and abs(tris[0][0][1][1] - 1.0) < 1e-5
+    # Digital dash and 2-component UV submodels must stay untouched at (1, 0, 0).
+    assert abs(tris[1][0][1][0] - 1.0) < 1e-5 and abs(tris[1][0][1][1]) < 1e-5
+    assert abs(tris[2][0][1][0] - 1.0) < 1e-5 and abs(tris[2][0][1][1]) < 1e-5

@@ -536,3 +536,95 @@ class StockWheels(unittest.TestCase):
         self.assertIsNotNone(traced_uv)
         self.assertEqual(traced_uv.shape, (1, 3, 2))
         self.assertTrue(np.allclose(traced_uv[0], uv))
+
+    def test_rake_pitch_pitches_part9_eye_anchor_without_double_pitching_wheel_fallback(self):
+        # #1039: FH4 raked cars must pitch CarPartPositions[PartId=9] with the same rigid
+        # axle-pivot pitch as body/cabin meshes, without double-pitching raw_wheel.centre.
+        import math
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        from dsfforza.convert.cockpit import geometry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "fh4_gamedb.slt"
+            con = sqlite3.connect(db)
+            con.executescript(
+                """
+                CREATE TABLE Data_Car (Id INT, MediaName TEXT);
+                CREATE TABLE CarPartPositions (Ordinal INT, PartId INT, PartPosX REAL, PartPosY REAL, PartPosZ REAL);
+                INSERT INTO Data_Car VALUES (1, 'TEST_RAKE_11'), (2, 'TEST_FALLBACK_11');
+                INSERT INTO CarPartPositions VALUES (1, 9, -0.40, 1.35, 0.85);
+                """
+            )
+            con.commit()
+            con.close()
+
+            y_pivot, mid_z, theta = 0.25, 0.10, math.radians(0.958)
+            raw_anchor, _ = geometry.eye_anchor("TEST_RAKE_11", [db])
+            pitched_anchor, src = geometry.eye_anchor("TEST_RAKE_11", [db], rake_pose=(y_pivot, mid_z, theta))
+            expected = fh4._pitch_point(raw_anchor, y_pivot, mid_z, math.cos(theta), math.sin(theta))
+            self.assertIn("CarPartPositions[9]", src)
+            for a, b in zip(pitched_anchor, expected, strict=True):
+                self.assertAlmostEqual(a, b, places=9)
+            # Zero rake stays byte-identical.
+            noop_anchor, _ = geometry.eye_anchor("TEST_RAKE_11", [db], rake_pose=(y_pivot, mid_z, 0.0))
+            self.assertEqual(noop_anchor, raw_anchor)
+            # Fallback to an already-pitched wheel centre must not be double-pitched.
+            from types import SimpleNamespace
+
+            wheel = SimpleNamespace(centre=(-0.40, 1.0, -0.8))
+            fb_anchor, fb_src = geometry.eye_anchor(
+                "TEST_FALLBACK_11", [db], wheel=wheel, rake_pose=(y_pivot, mid_z, theta)
+            )
+            self.assertEqual(fb_anchor, wheel.centre)
+            self.assertEqual(fb_src, "wheel centre fallback")
+
+    def test_fh4_popups_convert_translation_to_dsf_space_and_align_rotvec_across_pi(self):
+        # #1062: fh4.popups() must apply active_aero._AXES = diag(-1, 1, -1) to translation
+        # keys and call active_aero._align_rotvec so >180 deg rolling drums never snap across +/-pi.
+        import math
+        from unittest.mock import patch
+
+        import numpy as np
+
+        from dsfforza.convert import active_aero
+
+        class _FakeTrack:
+            def matrix(self, t):
+                # Rotate 0 -> 195 deg about X in GR2 space and translate by (+0.02, -0.05, +0.03) in GR2 space.
+                # basis = diag(1, 1, -1, 1) -> Forza movement (+0.02, -0.05, -0.03)
+                # active_aero._AXES = diag(-1, 1, -1) -> DSF movement (-0.02, -0.05, +0.03).
+                ang = math.radians(195.0) * t
+                c, s = math.cos(ang), math.sin(ang)
+                m = np.eye(4, dtype=float)
+                m[1, 1], m[1, 2] = c, -s
+                m[2, 1], m[2, 2] = s, c
+                m[:3, 3] = np.array([0.5, 0.6, 1.2]) + t * np.array([0.02, -0.05, 0.03])
+                return m
+
+        basis = np.diag([1.0, 1.0, -1.0, 1.0])
+        with patch.object(fh4, "motion", return_value=(1.0, _FakeTrack(), basis)):
+            tracks = fh4.popups(None, {"headlightL": (0.5, 0.6, -1.2)})
+        _, track = tracks["headlightL"]
+        # t = 0 key is exact zero.
+        self.assertEqual((track.translation[0].x, track.translation[0].y, track.translation[0].z), (0.0, 0.0, 0.0))
+        self.assertEqual((track.rotation[0].x, track.rotation[0].y, track.rotation[0].z), (0.0, 0.0, 0.0))
+        # t = 1 translation is in DSF vehicle space: (-0.02, -0.05, +0.03).
+        end_t = track.translation[-1]
+        self.assertAlmostEqual(end_t.x, -0.02, places=6)
+        self.assertAlmostEqual(end_t.y, -0.05, places=6)
+        self.assertAlmostEqual(end_t.z, 0.03, places=6)
+        # Rotation vectors stay continuous across pi (no jump > 0.2 rad between consecutive ticks).
+        import itertools
+
+        rvs = [np.array([k.x, k.y, k.z]) for k in track.rotation]
+        max_step = max(float(np.linalg.norm(b - a)) for a, b in itertools.pairwise(rvs))
+        self.assertLess(max_step, 0.2)
+        self.assertAlmostEqual(float(np.linalg.norm(rvs[-1])), math.radians(195.0), places=5)
+        # Matches active_aero.rodrigues_matrix at end pose.
+        got_rot = active_aero.rodrigues_matrix(tuple(rvs[-1]))
+        end_m = basis @ _FakeTrack().matrix(1.0) @ np.linalg.inv(_FakeTrack().matrix(0.0)) @ basis
+        want_rot = active_aero._AXES @ end_m[:3, :3] @ active_aero._AXES
+        np.testing.assert_allclose(got_rot, want_rot, atol=1e-6)

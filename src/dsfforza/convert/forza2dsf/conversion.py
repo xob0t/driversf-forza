@@ -612,6 +612,7 @@ def convert(
                         folder=car.folder,
                         main_sections=car.sections,
                         hd_dash=hd_dash,
+                        rake_pose=car.scene.rake_pose if car.scene is not None else None,
                     )
                     if car.scene is not None:
                         for family, (gauge, calibration) in car.scene.gauges.items():
