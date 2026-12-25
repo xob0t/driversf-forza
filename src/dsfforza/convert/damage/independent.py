@@ -201,15 +201,43 @@ def _hinge(node: Node, group: PanelGroup) -> None:
     node.entries["hinges"] = struct.pack("<3f", *group.pivot) + node.entries.get("hinges", default)[12:]
 
 
-def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
+def _renumber_new_node(
+    node: Node,
+    next_slot: int,
+    next_model: int,
+    share_prev: set[Node] | frozenset[Node],
+    deferred_hidden: list[Node],
+) -> tuple[int, int]:
+    r = node.record
+    if struct.unpack_from("<H", r.raw, 0x32)[0] == 0:
+        node.record = replace(r, slot=next_slot, model=0)
+        deferred_hidden.append(node)
+        return next_slot + 1, next_model
+    if node in share_prev:
+        if next_model < 0:
+            raise ValueError("shared panel child has no preceding visible model")
+        new_model = next_model
+    else:
+        next_model += 1
+        new_model = next_model
+    node.record = replace(r, slot=next_slot, model=new_model)
+    return next_slot + 1, next_model
+
+
+def _renumber_with_new(
+    tree: Tree,
+    new_nodes: set[Node],
+    share_prev: set[Node] | frozenset[Node] = frozenset(),
+) -> np.ndarray:
     """Renumber type-1 transform slots (+0x34) and panel-data indices (+0x2A) in
-    preorder, keeping shared-model variant groups contiguous and chassis at (0, 0).
+    preorder, keeping shared-model groups contiguous and chassis at (0, 0).
 
     Driver.exe 0088CD89 builds the spawn variant_initial_mask with a 32-bit shift
-    (`1u << model`) for records whose vmask (+0x32) is non-zero, while 0088CD83 skips
-    vmask == 0 records and 008A3D6E/008A456B test the full 64-bit snapshot mask.
-    Assign all vmask != 0 models first (strictly < 32), then any vmask == 0 new
-    records afterwards (< 64), so hidden swap panels never wrap a visible panel past 31."""
+    (`1u << model`) for records whose vmask (+0x32) is non-zero, and 008E63E0 zeroes
+    the upper 32 bits of [vehicle + 0x1300]. 0088CD83 skips vmask == 0 records while
+    008A3D6E/008A456B test the full 64-bit snapshot mask. Assign all vmask != 0 models
+    first (strictly < 32), then any vmask == 0 new records afterwards (< 64), so no
+    visible panel can ever wrap past 31."""
     moved = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
     next_slot = 0
     next_model = -1
@@ -220,15 +248,7 @@ def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
         if r.type != 1:
             continue
         if node in new_nodes:
-            new_slot = next_slot
-            next_slot += 1
-            if struct.unpack_from("<H", r.raw, 0x32)[0] == 0:
-                node.record = replace(r, slot=new_slot, model=0)
-                deferred_hidden.append(node)
-                continue
-            next_model += 1
-            new_model = next_model
-            node.record = replace(r, slot=new_slot, model=new_model)
+            next_slot, next_model = _renumber_new_node(node, next_slot, next_model, share_prev, deferred_hidden)
             continue
         if r.model < 0:
             raise ValueError("invalid panel data index")
@@ -248,7 +268,7 @@ def _renumber_with_new(tree: Tree, new_nodes: set[Node]) -> np.ndarray:
             new_slot = -1
         moved[1, r.model] = new_model
         node.record = replace(r, slot=new_slot, model=new_model)
-    if deferred_hidden and next_model >= 32:
+    if next_model >= 32:
         raise ValueError("visible panel model exceeds 32-bit variant mask limit")
     for node in deferred_hidden:
         next_model += 1
@@ -297,12 +317,45 @@ def _bind(
     return result
 
 
+def _child_shares_prev(role: int, role_groups: list[PanelGroup]) -> list[bool]:
+    """Per-child flag for whether a new bodyless child shares the preceding visible
+    panel-data model (+0x2A) in preorder.
+
+    - Role 124 (reserved empty spoiler owner with zero drawn vertices and only
+      type-17 light children, enforced by ``_spoiler``): every bodyless child
+      immediately follows the owner in preorder and shares the owner's model index,
+      tying its 64-bit visibility bit (008A456B/008A3D6E) and panel-data slot
+      (008A3410) directly to its collision owner without consuming extra < 32 bits.
+    - Role 37 (active front structure with drawn stationary geometry): children do
+      not share role 37's model, but contiguous ``vmask != 0`` siblings of the same
+      mode (e.g. L/R animated ``POPUP_HEADLAMP`` pods) share one bodyless model
+      index while keeping distinct transform slots and hinges; ``POPUP_SWAP``
+      ``DOWN`` (``vmask != 0``) and ``UP`` (``vmask == 0``) stay distinct.
+    """
+    flags: list[bool] = []
+    prev_key: tuple[int, bool] | None = None
+    for group in role_groups:
+        if group.vmask == 0:
+            flags.append(False)
+            prev_key = None
+            continue
+        if role == 124:
+            flags.append(True)
+            continue
+        key = (group.vmask, any(t.kind == panel_animation.POPUP_SWAP for t in group.tracks))
+        flags.append(key == prev_key)
+        prev_key = key
+    return flags
+
+
 def _plan_owners(tree: Tree, parts: list[bytes], groups: tuple[PanelGroup, ...]):
     by_role: dict[int, list[PanelGroup]] = {}
     for group in groups:
         by_role.setdefault(group.owner_role, []).append(group)
-    plan_roles: list[tuple[int, Node, list[PanelGroup], bool]] = []
+    plan_roles: list[tuple[int, Node, list[PanelGroup], bool, list[bool]]] = []
     total_children = 0
+    total_added_vis_models = 0
+    total_added_models = 0
     total_added_hinges = 0
     for role, role_groups in by_role.items():
         owner = _owner(tree, role)
@@ -310,14 +363,19 @@ def _plan_owners(tree: Tree, parts: list[bytes], groups: tuple[PanelGroup, ...])
         if parts.count(r.uid) != 1 or parts[0] == r.uid:
             raise ValueError(f"unresolved owner part for role {role}")
         reuse = len(role_groups) == 1 and role_groups[0].reuse_owner
+        share_flags = [] if reuse else _child_shares_prev(role, role_groups)
         count = 0 if reuse else len(role_groups)
         total_children += count
         if reuse:
             total_added_hinges += int(role_groups[0].needs_hinge and r.hinge < 0)
         else:
             total_added_hinges += sum(1 for g in role_groups if g.needs_hinge)
-        plan_roles.append((role, owner, role_groups, reuse))
-    return plan_roles, total_children, total_added_hinges
+            added_vis = sum(1 for g, sh in zip(role_groups, share_flags, strict=True) if g.vmask != 0 and not sh)
+            added_hid = sum(1 for g in role_groups if g.vmask == 0)
+            total_added_vis_models += added_vis
+            total_added_models += added_vis + added_hid
+        plan_roles.append((role, owner, role_groups, reuse, share_flags))
+    return plan_roles, total_children, total_added_vis_models, total_added_models, total_added_hinges
 
 
 def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: bytes) -> Allocation:
@@ -330,12 +388,21 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
     h = upvh.parse(data)
     tree = Tree.decode(data)
     parts = upvh.modl_part_uids(modl)
-    plan_roles, total_children, total_added_hinges = _plan_owners(tree, parts, groups)
+    plan_roles, total_children, total_added_vis_models, total_added_models, total_added_hinges = _plan_owners(
+        tree, parts, groups
+    )
 
-    # Shader c0..95, c96..159, and 32 hinge states at 0089A850.
+    # Shader c0..95 (32 transforms), 0088CD89 32-bit variant_initial_mask
+    # (model < 32 for every vmask != 0 record; 008E63E0 zeroes upper 32 bits),
+    # c96..159 (64 panel-data entries), and 32 hinge states at 0089A850.
+    max_vis_model = max(
+        (x.model for x in h.records if x.type == 1 and upvh.read_variant_mask(x.raw) != 0),
+        default=-1,
+    )
     if (
         max(x.slot for x in h.records) + total_children >= 32
-        or max(x.model for x in h.records) + total_children >= 64
+        or max_vis_model + total_added_vis_models >= 32
+        or max(x.model for x in h.records) + total_added_models >= 64
         or h.counts["hinges"] + total_added_hinges > 32
     ):
         raise ValueError("independent panel exceeds slot, damage or hinge limit")
@@ -345,12 +412,13 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
     # children first under each owner (append places new type-1 children after).
     ids = Builder(seed[:3] + bytes([seed[3] ^ 0x31]))
     new_nodes: set[Node] = set()
+    share_prev: set[Node] = set()
     next_hinge = h.counts["hinges"]
     reused_owners: list[Node] = []
     targets: list[tuple[Node, Node, PanelGroup]] = []
     reserved_owner_nodes: list[Node] = []
 
-    for role, owner, role_groups, reuse in plan_roles:
+    for role, owner, role_groups, reuse, share_flags in plan_roles:
         if role == 124:
             reserved_owner_nodes.append(owner)
             reused_owners.append(owner)
@@ -362,7 +430,7 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
             _hinge(owner, group)
             targets.append((owner, owner, group))
             continue
-        for group in role_groups:
+        for group, share in zip(role_groups, share_flags, strict=True):
             uid = ids.new_uid()
             if uid in parts:
                 raise ValueError("duplicate panel part UID")
@@ -375,9 +443,15 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
                 _hinge(child, group)
             owner.children.append(child)
             new_nodes.add(child)
+            if share:
+                share_prev.add(child)
             targets.append((owner, child, group))
 
-    moved = _renumber_with_new(tree, new_nodes) if new_nodes else np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    moved = (
+        _renumber_with_new(tree, new_nodes, share_prev)
+        if new_nodes
+        else np.tile(np.arange(256, dtype=np.uint8), (2, 1))
+    )
     result = _bind(tree, reused_owners, [(node, group) for _, node, group in targets])
     _check_existing(h, upvh.parse(result), moved, {n.record.uid for n in new_nodes})
 
