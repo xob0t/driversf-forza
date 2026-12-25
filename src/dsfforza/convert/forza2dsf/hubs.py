@@ -179,15 +179,23 @@ def install(stream, full, exterior, interior, corners, prefix):
         for r in existing.values()
         if r.role in wanted and r.slot < 0 and r.hinge < 0 and r.subtree == 2
     }
-    # 32 panel matrices, 64-bit panel mask. Never wrap either index.
+    max_vis_model = max(
+        (r.model for r in h.records if r.type == 1 and upvh.read_variant_mask(r.raw) != 0),
+        default=-1,
+    )
+    # 32 panel matrices, 32-bit variant_initial_mask (0088CD89: 1u << model for
+    # vmask != 0), 64-bit runtime panel mask. Never wrap any index.
     if (
         max(r.slot for r in h.records) + len(missing) + len(unhinged) >= 32
+        or max_vis_model + len(missing) >= 32
         or max(r.model for r in h.records) + len(missing) >= 64
     ):
         return {}
     ids = Builder(prefix, counter=_UID_BASE)
     modl, ext = payload(stream, me), payload(stream, ee)
     h, modl, moved = _insert(h, missing, unhinged, modl, ids)
+    if any(r.type == 1 and r.model >= 32 and upvh.read_variant_mask(r.raw) != 0 for r in h.records):
+        return {}
     parts = upvh.modl_part_uids(modl)
     links = bytearray()
     data = bytearray(h.data)

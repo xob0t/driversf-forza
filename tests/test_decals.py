@@ -508,3 +508,93 @@ class DecalTests(unittest.TestCase):
         px_back = render_fg(fg_back)
         self.assertGreater(float(px_front.mean()), 0.05)
         np.testing.assert_allclose(px_back, 0.0, atol=1e-6)
+
+    def test_add_geometry_slow_path_preserves_uv1_for_decal_regions(self):
+        """Native decals/RGB trims with route.regions must preserve p_uv1 (for wear()) across
+        fused C++, vectorized Python, and slow add_geometry paths, while non-decal atlas
+        subsections continue setting uv1 = uv0 (issue #1054)."""
+        from types import SimpleNamespace
+
+        from dsfforza import _accel
+        from dsfforza.convert import dsf_materials as dm
+        from dsfforza.convert.forza2dsf import geometry as f2d_geom
+        from dsfforza.convert.forza2dsf.builder import Builder
+        from dsfforza.convert.forza2dsf.vertices import Placement
+        from dsfforza.formats import carbin
+
+        mat_uid = bytes((0xAA, 0x12, 0, 0, 0, 0, 0x28, 0x2D))
+        verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (0.1, 0.1), (0.8, 0.9), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.2, 0.0, 0.0), (0.2, 0.1), (0.8, 0.9), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.2, 0.0), (0.1, 0.2), (0.8, 0.9), (0.0, 1.0, 0.0)),
+        ]
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        place = Placement(0.0, 0.0)
+
+        for wheel_mode, tech in ((False, "misc"), (True, "wheel_emblem")):
+            with self.subTest(wheel=wheel_mode, tech=tech):
+                sub = carbin.SubSection(tech, 1, 4, xform, [0, 1, 2])
+                sec = carbin.Section("body", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, verts, [], [sub])
+                route = decals.Route(
+                    tech,
+                    np.array([[[0.25, 0.25], [0.25, 0.25], [0.25, 0.25]]], dtype=np.float64),
+                    np.ones(1, dtype=bool),
+                    lod=1,
+                    regions=np.array([[10, 20]], dtype=np.int32),
+                )
+                installed = dm.Installed({decals.PREFIX + tech: mat_uid}, b"T" * 8, {mat_uid: (32, 5)})
+                texturing = SimpleNamespace(optics_cov_dual_end={}, optics_sub_lb_map={}, paint_uv=(0.0, 0.0))
+                binding = dm.Binding(texturing, installed, decals={id(sub): route})
+
+                def run(*, use_accel: bool, keep=None, _sec=sec, _binding=binding, _wheel=wheel_mode):
+                    b = Builder(b"test", layout={mat_uid: (32, 5)})
+                    ctx = (
+                        mock.patch.object(_accel, "load", return_value=None)
+                        if not use_accel
+                        else mock.patch.object(_accel, "load", wraps=_accel.load)
+                    )
+                    with ctx:
+                        f2d_geom.add_geometry(b, [_sec], 1, place, wheel=_wheel, textures=_binding, keep=keep)
+                    return bytes(b.buffers[32])
+
+                raw_slow = run(use_accel=False, keep=lambda *_: True)
+                raw_py_fast = run(use_accel=False, keep=None)
+                self.assertEqual(raw_slow, raw_py_fast)
+                if _accel.load() is not None:
+                    raw_c_fast = run(use_accel=True, keep=None)
+                    self.assertEqual(raw_slow, raw_c_fast)
+                # Stride 32 layout: UV0 at +8 (2xf16), UV1 at +12 (2xf16).
+                uv0 = np.frombuffer(raw_slow, "<f2", count=2, offset=8)
+                uv1 = np.frombuffer(raw_slow, "<f2", count=2, offset=12)
+                np.testing.assert_allclose(uv0, [0.25, 0.25], atol=1e-3)
+                np.testing.assert_allclose(uv1, [0.8, 0.9], atol=1e-3)
+
+        # Control: non-decal (route is None) atlas-textured subsection with integer region tag
+        # still copies UV0 into UV1 on both fast and slow paths.
+        sub_lit = carbin.SubSection("tail_light", 1, 4, xform, [0, 1, 2])
+        sec_lit = carbin.Section("body", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, verts, [], [sub_lit])
+
+        class _AtlasTex:
+            def __init__(self):
+                self.optics_cov_dual_end = {}
+                self.optics_sub_lb_map = {}
+                self.paint_uv = (0.0, 0.0)
+
+            def material(self, *_args):
+                return "lights"
+
+            def sub_uv_fn(self, *_args):
+                return lambda _k, _raw: ([(0.25, 0.25)] * 3, 0)
+
+            def sub_uv_batch(self, _s, _u, k_arr, _raw):
+                return None, np.full((len(k_arr), 3, 2), 0.25, dtype=np.float64), None, (0,)
+
+        installed_lit = dm.Installed({"lights": mat_uid}, b"T" * 8, {mat_uid: (32, 5)})
+        binding_lit = dm.Binding(_AtlasTex(), installed_lit, decals={})
+        b_fast = Builder(b"test", layout={mat_uid: (32, 5)})
+        b_slow = Builder(b"test", layout={mat_uid: (32, 5)})
+        f2d_geom.add_geometry(b_fast, [sec_lit], 1, place, wheel=False, textures=binding_lit)
+        f2d_geom.add_geometry(b_slow, [sec_lit], 1, place, wheel=False, textures=binding_lit, keep=lambda *_: True)
+        self.assertEqual(bytes(b_fast.buffers[32]), bytes(b_slow.buffers[32]))
+        uv1_lit = np.frombuffer(bytes(b_slow.buffers[32]), "<f2", count=2, offset=12)
+        np.testing.assert_allclose(uv1_lit, [0.25, 0.25], atol=1e-3)

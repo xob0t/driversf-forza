@@ -694,7 +694,8 @@ def cut_alpha_tested(
                 changed = True
                 subs.append(dataclasses.replace(sub, index_type=4, indices=indices))
             else:
-                report.pop(f"{section.name}/{sub.material}", None)
+                if stats["cut"] == 0:
+                    report.pop(f"{section.name}/{sub.material}", None)
                 subs.append(sub)
         if not changed:
             out.append(section)

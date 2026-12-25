@@ -848,7 +848,7 @@ def _encode_sub_fused(
     baked_arg = sky_src.get(id(pool)) if sky_src is not None else None
     uv0_mode, const_uv, uvc_arg, uv1_mode, uv1_mask = _resolve_uv_encode_mode(
         uv0_out,
-        tag_not_none if (wheel or not route) else False,
+        False if route else tag_not_none,
         wheel=wheel,
         disc=disc,
         do_tyre=do_tyre,
@@ -1572,7 +1572,7 @@ def add_geometry(
                                 uv0 = TRIM_UV
                             elif is_chrome:
                                 uv0 = grey_uv
-                            elif tag is not None and tag != "decal":
+                            elif tag is not None and tag != "decal" and route is None:
                                 uv1 = uv0  # atlas-textured; the Lights material's UV1 feeds its decal map
                             if shown:
                                 uv0 = shown
