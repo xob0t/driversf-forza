@@ -1165,6 +1165,50 @@ Confirmed-static and confirmed-runtime (#317).
   `(tyre_width / 2, tyre_radius)` and recomputes header radius (`--no-wheel` skips). Zero entry
   size change; confirmed in game on H1 Alpha, SVT Raptor, Mini Cooper S, Range Rover, Bus, T440.
 
+## Wheel body center
+
+Confirmed-static (`Driver.exe` 1.04 + 150-host / 620-wheel vanilla survey, #936).
+
+Each indexed vanilla wheel record (`r.type == 2`, `0 <= r.wheel < N`, 620 records across all 150
+hosts; four extra `r.wheel == -1` records on hosts 123 and 131 are unbound auxiliary bodies)
+uniquely owns one `0xB0`-byte body entry (`r.body`, `M_body = [R, 0; b, 1]` at `+0x00..+0x3F`,
+vehicle-to-body-local `p_body = p_veh R + b`, identity secondary matrix at `+0x50..+0x8F`) and one
+single-cylinder PDL model (`|c_pdl| < 0.5 mm`, local cylinder axis `(±1, 0, 0)` to `8.6e-6` on all
+620/620).
+
+- **Engine consumers (`Driver.exe` 1.04):**
+  - **`0088E549..0088E6A8` (`spec + 0x3800`):** loads `body + 0x30` (`b`), negates it directly
+    (`-b`, dropping `R`), adds the CoG shift `spec + 0x35F0`, and stores the wheel slot origin at
+    `spec + 0x3800 + 0x10 * slot`. Consumed by `004155F0` (`spec[0x3800] - spec[0x3880]`, 34
+    callers: `008B0809` `PhysicsWheel::Init` hardpoints, `008B0AAC` per-frame Havok suspension
+    raycasts/contacts, deformation/AI bounds), `005B3B30` (`004155F0 - (0, radius, 0)` -> `0088F595`
+    resting ground height `spec + 0x48F0`), and `0088D9A0` (wheelbase/track readout).
+  - **Attached visuals (`008A3F40` -> `008A28D0` gameplay; `008A78E0` / `008A7EA8` preview):** read
+    `wheels[r.wheel]` (`spec + 0x4898`) and `hinges[r.hinge].pivot`, not `body`.
+  - **Detached wheels (`008827C0` `DetachWheel`):** `008828F7` inverts `M_body`
+    (`M_body^-1 = [R^T, 0; -b R^T, 1]`) to spawn the detached Havok cylinder body (`00BD0650`);
+    `00882BD6` computes `M_vis_in_body = M_hub * M_body = [Q R, 0; W R + b, 1]` for the detached
+    visual wheel mesh (`00887780`). Every other `vehicle + 0xAB0` consumer (`00873499`, `00878A70`,
+    `00880B29`, `00883955`, `00885F72`, `0089C384`, `0089C4EB`) treats `M_body` uniformly as
+    vehicle-to-body-local; `0087EC78` copies `+0xA0..+0xAF`.
+- **Vanilla survey (150 hosts, 620 indexed wheels):** `inv_c = (c_pdl - b) R^T` tracks the full
+  opaque wheel mesh midpoint (`p50 = 0.73 mm`; on off-center vanilla meshes 123, 164, 288, `inv_c`
+  matches the full mesh midpoint within `0.02–0.04 mm` on 164/288 with `pdl_w == all_w` to
+  `0.2 mm`, whereas `|-b - W|` exceeds 100 mm). On the 23 rotated wheel bodies (16 hosts, all
+  left-side pure Y-yaw `0.275°–4.044°`), `inv_c` matches `W` to `0.000 mm` on exact-hub hosts
+  (`144, 159, 190, 214, 252`), while `-b` drifts `8.42–94.79 mm` (median `32.92 mm`) because
+  `0088E549` drops `R^T`.
+- **Derived rule (`forza2dsf.entry.patch_hubs`):** Replacement Forza wheels are recentered on
+  their hub `W` (`wheels.wheel_point` shifts by `-tyre_centre`). Aligning both `spec + 0x3800`
+  (`-b = W`) and detached rolling cylinders (`W R + b = c_pdl`, `(±X) R = ±X`) has the unique
+  simultaneous solution `R = I` and `b = c_pdl - W` (with `|c_pdl| < 0.001 mm` on all 620 vanilla
+  wheel PDLs). Applied strictly to reachable, uniquely owned indexed wheel records (`r.type == 2`,
+  `0 <= r.wheel < N`, `0 <= r.body < M`, cylinder PDL), leaving unbound `r.wheel == -1` records
+  untouched. Eliminates the 100 mm proximity guard (which skipped 3 of 4 bodies on host 164 /
+  `CHE_ElCaminoSS_70`), removes donor mesh offsets and rotated-body `spec + 0x3800` drift across
+  the 16 rotated hosts, and is exact/idempotent across repeated `patch_hubs` / `settle_wheels`
+  calls.
+
 ## Body height and wheelbase
 
 Confirmed-static and confirmed-runtime (#301, #406, #421).
