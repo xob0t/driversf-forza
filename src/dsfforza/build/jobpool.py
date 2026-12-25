@@ -134,8 +134,11 @@ def _unlock(fd: int) -> None:
             fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _open(path: Path) -> int:
-    return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0), 0o666)
+def _open(path: Path, *, create: bool = True) -> int:
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    if create:
+        flags |= os.O_CREAT
+    return os.open(path, flags, 0o666)
 
 
 @contextlib.contextmanager
@@ -160,7 +163,9 @@ def _pool_lock(folder: Path, timeout: float = 30.0):
 def _slot_busy(path: Path) -> bool:
     """Whether another process holds the slot file (this process's own count too)."""
     try:
-        fd = _open(path)
+        fd = _open(path, create=False)
+    except FileNotFoundError:
+        return False
     except OSError:
         return True
     try:
@@ -667,10 +672,12 @@ def leave_queue() -> None:
     _close_ticket(fd, path)
 
 
-def _ahead(folder: Path) -> tuple[int, int]:
+def _ahead(folder: Path, *, clean: bool = False) -> tuple[int, int]:
     """Waiters of other processes (or other threads) that joined the queue before this one
     (before now, when this one doesn't wait), and the RAM their jobs want: a later, smaller
-    job doesn't take the RAM an earlier, larger one waits for."""
+    job doesn't take the RAM an earlier, larger one waits for. When `clean` is True (called
+    under pool.lock), stale unlocked queue tickets are unlinked so they do not permanently
+    disable `can_reuse()`."""
     tid = threading.get_ident()
     with _STATE_LOCK:
         entry = _TICKETS.get(tid)
@@ -682,7 +689,12 @@ def _ahead(folder: Path) -> tuple[int, int]:
     except OSError:
         return 0, 0
     for path in tickets:
-        if path == own or not _slot_busy(path):  # not waiting any more (its process ended)
+        if path == own:
+            continue
+        if not _slot_busy(path):  # not waiting any more (its process ended)
+            if clean:
+                with contextlib.suppress(OSError):
+                    path.unlink()
             continue
         try:
             ticket = json.loads(path.read_text(encoding="utf-8") or "{}")
@@ -729,14 +741,16 @@ def wait_text(why: dict) -> str:
     return "waiting for the job pool"
 
 
-def _verdict(folder: Path, paths: list[Path], ram: int, *, checked: bool, free, procs, vm_holds) -> tuple[list, dict]:
+def _verdict(
+    folder: Path, paths: list[Path], ram: int, *, checked: bool, free, procs, vm_holds, clean: bool = False
+) -> tuple[list, dict]:
     """try_acquire's decision, under pool.lock: the busy slot files, and {} (a slot), {"reason":
     "over"} (a slot past the RAM budget) or why there is none (try_acquire's `why`). Busy counts
     every held slot file (_slot_paths), also those past `paths` while out/gentle shrank the pool."""
     total = len(paths)
     cap = capacity(folder, total)
     busy = [p for _, p in _slot_paths(folder, total) if _slot_busy(p)]
-    waiting, wanted = _ahead(folder)
+    waiting, wanted = _ahead(folder, clean=clean)
     if checked:
         avail, table = _host(free, procs)
         held_vms = ram_holds(folder) if vm_holds is None else vm_holds
@@ -807,7 +821,9 @@ def try_acquire(
             if checked and not locked:
                 busy, verdict = [], {"reason": "lock"}
             else:
-                busy, verdict = _verdict(folder, paths, ram, checked=checked, free=free, procs=procs, vm_holds=vm_holds)
+                busy, verdict = _verdict(
+                    folder, paths, ram, checked=checked, free=free, procs=procs, vm_holds=vm_holds, clean=locked
+                )
             if why is not None:
                 why.update(verdict)
             if verdict.get("reason") not in (None, "over"):

@@ -286,20 +286,20 @@ def _compress_payloads(payloads: list[memoryview], level: int, want: int) -> lis
         return [_compress_one(p) for p in payloads]
     from dsfforza.build import jobpool
 
-    if jobpool.held() > 0:
-        # Caller already holds a pool slot: never block in jobpool.acquire() (nested
-        # acquire across workers deadlocks a full pool, #1070). Only take free extra slots.
-        slots: list[jobpool.Slot] = []
-        while len(slots) < want - 1:
-            slot = jobpool.try_acquire("car_compression", 0, queue=False)
-            if slot is None:
-                break
-            slots.append(slot)
-        workers = 1 + len(slots)
-    else:
-        slots = jobpool.lease("car_compression", want, 0)
-        workers = len(slots)
+    slots: list[jobpool.Slot] = []
     try:
+        if jobpool.held() > 0:
+            # Caller already holds a pool slot: never block in jobpool.acquire() (nested
+            # acquire across workers deadlocks a full pool, #1070). Only take free extra slots.
+            while len(slots) < want - 1:
+                slot = jobpool.try_acquire("car_compression", 0, queue=False)
+                if slot is None:
+                    break
+                slots.append(slot)
+            workers = 1 + len(slots)
+        else:
+            slots = jobpool.lease("car_compression", want, 0)
+            workers = len(slots)
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 return list(pool.map(_compress_one, payloads))

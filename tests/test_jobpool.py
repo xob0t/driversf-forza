@@ -935,10 +935,22 @@ def test_can_reuse_yields_when_another_pid_waits_in_queue():
             (queue / "999999.json").write_text("{}", encoding="utf-8")
             assert jobpool.can_reuse(slot, "car3", running_count=1)
             # Another process's .lock ticket makes can_reuse() return False immediately.
-            (queue / "999999.lock").write_text("{}", encoding="utf-8")
+            stale = queue / "999999.lock"
+            stale.write_text("{}", encoding="utf-8")
             assert not jobpool.can_reuse(slot, "car4", running_count=1)
         finally:
             slot.release()
+        # A stale unlocked queue ticket is unlinked on try_acquire() so can_reuse() recovers,
+        # and probing a missing ticket via _slot_busy() never recreates it.
+        reacquired = jobpool.try_acquire("car4", folder=folder, total=2)
+        assert reacquired is not None
+        try:
+            assert not stale.exists()
+            assert not jobpool._slot_busy(stale)
+            assert not stale.exists()
+            assert jobpool.can_reuse(reacquired, "car5", running_count=1)
+        finally:
+            reacquired.release()
 
 
 def test_concurrent_threads_acquire_and_queue_safely():
