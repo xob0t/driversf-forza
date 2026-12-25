@@ -44,8 +44,11 @@ bool cpu_has_avx2() {
 #if defined(_MSC_VER) && defined(_M_X64)
     static const bool detected = []() -> bool {
 #if defined(_WIN32)
-        char env_buf[8];
-        if (GetEnvironmentVariableA("DSFF_ACCEL_NO_AVX2", env_buf, sizeof(env_buf)) > 0 && env_buf[0] != '0') {
+        char env_buf[8] = {};
+        const DWORD env_len = GetEnvironmentVariableA(
+            "DSFF_ACCEL_NO_AVX2", env_buf, static_cast<DWORD>(sizeof(env_buf))
+        );
+        if (env_len > 0 && (env_len >= sizeof(env_buf) || env_buf[0] != '0')) {
             return false;
         }
 #endif
@@ -1641,13 +1644,15 @@ struct SkyBvh {
         const float ix = static_cast<float>(invd0);
         const float iy = static_cast<float>(invd1);
         const float iz = static_cast<float>(invd2);
-        const bool has_tmax = std::isfinite(t_max) && t_max < 1e29;
+        const bool has_tmax = std::isfinite(t_max) && t_max < 1e29 && t_max > -1e29;
         const float f_tmin = f32_lo(t_min);
         const float f_tmin_cert = f32_hi(t_min);
         const float f_tmax_hi = has_tmax ? f32_hi(t_max) : 1e38f;
         const float f_tmax = has_tmax ? (f_tmax_hi + std::fabs(f_tmax_hi) * 2e-4f + 1e-4f) : 1e38f;
         const float f_tmax_cert = has_tmax ? f32_lo(t_max) : 1e38f;
-        const float f_tmin_slab = (t_min < 0.0) ? (f_tmin - std::fabs(f_tmin) * 2e-4f - 1e-4f) : 0.0f;
+        const float f_tmin_slab = (t_min < 0.0)
+            ? (std::isfinite(f_tmin) ? (f_tmin - std::fabs(f_tmin) * 2e-4f - 1e-4f) : -1e38f)
+            : 0.0f;
         const double d_l1_d = std::fabs(dir_bvh.x) + std::fabs(dir_bvh.y) + std::fabs(dir_bvh.z);
         const bool can_f32_leaf = (d_l1_d > 1e-3 && d_l1_d < 1e4 && std::fabs(t_min) < 1e4 && (!has_tmax || std::fabs(f_tmax) < 1e4f));
 

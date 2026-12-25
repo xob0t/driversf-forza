@@ -787,7 +787,7 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
                                 if (it_lo > cjs) consider_pos(static_cast<int32_t>((it_lo - cjs) - 1));
                             }
                         }
-                        if (row_best_r > min_r) return true;
+                        if (row_best_r == INT32_MAX || row_best_r > min_r) return true;
                         if (row_best_r < min_r) {
                             min_r = row_best_r;
                             min_r_flats.len = 0;

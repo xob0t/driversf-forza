@@ -2407,10 +2407,15 @@ class AccelParityTest(unittest.TestCase):
                 self.assertTrue(bool(bvh.ray_hits(orig, direc, t_min=-1.0, t_max=-0.25, two_sided=True)[0]))
             with _accel.body_sky_bvh_create(tri_neg_past_max) as bvh:
                 self.assertFalse(bool(bvh.ray_hits(orig, direc, t_min=-1.0, t_max=-0.25, two_sided=True)[0]))
+            # Extreme negative t_max / t_min (< -FLT_MAX) must not produce NaN in float32 bounds.
+            with _accel.body_sky_bvh_create(tri_neg_in) as bvh:
+                self.assertFalse(bool(bvh.ray_hits(orig, direc, t_min=-1e50, t_max=-1e40, two_sided=True)[0]))
+                self.assertTrue(bool(bvh.ray_hits(orig, direc, t_min=-1e40, t_max=1.0, two_sided=True)[0]))
 
         _check_cases()
 
-        # Also exercise the SSE2 QNode/LeafQuad path explicitly via DSFF_ACCEL_NO_AVX2=1.
+        # Also exercise the SSE2 QNode/LeafQuad path explicitly via DSFF_ACCEL_NO_AVX2
+        # (including a >= 8-char value to cover GetEnvironmentVariableA buffer-overflow handling).
         sse2_script = (
             "import numpy as np; from dsfforza import _accel; "
             "orig = np.array([[0.0, 0.0, 0.0]], dtype=np.float64); "
@@ -2422,11 +2427,16 @@ class AccelParityTest(unittest.TestCase):
             "assert not _accel.body_sky_bvh_create(t_past).ray_hits(orig, d, t_min=0.0, t_max=1.0, two_sided=True, compensated_dot=True, inclusive_max=False)[0]; "
             "assert not _accel.body_sky_bvh_create(t_neg_out).ray_hits(orig, d, t_min=-1.0, t_max=1.0, two_sided=True)[0]; "
             "assert _accel.body_sky_bvh_create(t_neg_in).ray_hits(orig, d, t_min=-1.0, t_max=-0.25, two_sided=True)[0]; "
-            "assert not _accel.body_sky_bvh_create(t_neg_hi).ray_hits(orig, d, t_min=-1.0, t_max=-0.25, two_sided=True)[0]"
+            "assert not _accel.body_sky_bvh_create(t_neg_hi).ray_hits(orig, d, t_min=-1.0, t_max=-0.25, two_sided=True)[0]; "
+            "assert not _accel.body_sky_bvh_create(t_neg_in).ray_hits(orig, d, t_min=-1e50, t_max=-1e40, two_sided=True)[0]; "
+            "assert _accel.body_sky_bvh_create(t_neg_in).ray_hits(orig, d, t_min=-1e40, t_max=1.0, two_sided=True)[0]"
         )
-        env = dict(os.environ, DSFF_ACCEL_NO_AVX2="1")
-        proc = subprocess.run([sys.executable, "-c", sse2_script], env=env, capture_output=True, text=True, check=False)
-        self.assertEqual(proc.returncode, 0, f"SSE2 check failed: {proc.stderr}")
+        for env_val in ("1", "disable_avx2_long_value"):
+            env = dict(os.environ, DSFF_ACCEL_NO_AVX2=env_val)
+            proc = subprocess.run(
+                [sys.executable, "-c", sse2_script], env=env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(proc.returncode, 0, f"SSE2 check ({env_val}) failed: {proc.stderr}")
 
     def test_body_sky_deep_onode_stack_regression(self):
         # Issue #1076: deep nested mesh whose greedy 8-way collapse exceeds 192/256 ONode stack entries.
@@ -2585,6 +2595,51 @@ class AccelParityTest(unittest.TestCase):
         self.assertIsNotNone(res2)
         self.assertTrue(bool(res2[0][0]))
         self.assertAlmostEqual(float(res2[1][0, 0]), 200.0, places=9)
+
+        # First-row no-valid-cell case (row_best_r == INT32_MAX with min_r == INT32_MAX):
+        # row 0 has only a degenerate cell at cj=11 (< r_floor=4), row 1 has a valid cell at cj=15 (x=300).
+        gw3, gh3 = 2, 20
+        tri_q3 = np.array(
+            [
+                [[0.0, 11.0], [0.0, 11.0], [0.0, 11.0]],  # degenerate at (0, 11)
+                [[1.0, 15.0], [2.0, 15.0], [1.0, 16.0]],  # valid at (1, 15)
+            ],
+            dtype=np.float64,
+        )
+        tri_pts3 = np.array(
+            [
+                [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                [[300.0, 0.0, 0.0], [300.0, 1.0, 0.0], [300.0, 0.0, 1.0]],
+            ],
+            dtype=np.float64,
+        )
+        tri_nrm3 = np.tile(np.array([[[0.0, 0.0, 1.0]]], dtype=np.float64), (2, 3, 1))
+        c_starts3 = np.zeros(gw3 * gh3, dtype=np.int32)
+        c_ends3 = np.zeros(gw3 * gh3, dtype=np.int32)
+        c_starts3[11], c_ends3[11] = 0, 1
+        c_starts3[gh3 + 15], c_ends3[gh3 + 15] = 1, 2
+        res3 = _accel.glass_pane_lift_batch(
+            tri_q3,
+            tri_pts3,
+            tri_nrm3,
+            outward,
+            gw3,
+            gh3,
+            c_starts3,
+            c_ends3,
+            np.array([0, 1], dtype=np.int32),
+            np.array([0, 1], dtype=np.int32),
+            np.array([11, 15], dtype=np.int32),
+            np.array([11, gh3 + 15], dtype=np.int32),
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            qpts,
+        )
+        self.assertIsNotNone(res3)
+        self.assertTrue(bool(res3[0][0]))
+        self.assertAlmostEqual(float(res3[1][0, 0]), 300.0, places=9)
 
     def test_issue_1078_edge_case_regressions(self):
         import ctypes

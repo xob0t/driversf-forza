@@ -1285,7 +1285,9 @@ inline bool any_hit_ray_avx2_impl(
     const __m256 vdy = _mm256_set1_ps(static_cast<float>(dir_bvh.y));
     const __m256 vdz = _mm256_set1_ps(static_cast<float>(dir_bvh.z));
     const __m256 vo_l1 = _mm256_set1_ps(static_cast<float>(o_l1_d));
-    const float f_tmin_slab = (t_min < 0.0) ? (f_tmin - std::fabs(f_tmin) * 2e-4f - 1e-4f) : 0.0f;
+    const float f_tmin_slab = (t_min < 0.0)
+        ? (std::isfinite(f_tmin) ? (f_tmin - std::fabs(f_tmin) * 2e-4f - 1e-4f) : -1e38f)
+        : 0.0f;
     const __m256 vtmin_slab = _mm256_set1_ps(f_tmin_slab);
     const __m256 v2e4 = _mm256_set1_ps(2e-4f);
     const __m256 vabs = _mm256_set1_ps(1e-4f);
