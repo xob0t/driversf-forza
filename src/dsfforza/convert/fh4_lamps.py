@@ -36,7 +36,9 @@ EMISSIVE = {
 # Controller outputs in cars/_library/DefaultLightControllers.xml and the
 # 64-entry enum table in ForzaHorizon4.exe (VA 0x145501640; index 70 is
 # Offset_Null). DSF decides when to switch each lamp. Its running and brake
-# combination is taillight2S. High-beam outputs also respond to Headlight;
+# combination is taillight2S. High-beam outputs 17 and 71 respond to both
+# Headlight and Highbeam, while 37 (Offset_HighBeamSepAmount) responds to
+# Highbeam alone and maps to oldhead because DSF has one headlamp state;
 # FogLightAmount (18) and FogLightRearAmount (48) share the same Fog input.
 FRONT = {
     13: "oldhead",
@@ -61,7 +63,7 @@ SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs?\d*)?")
 # Non-light exterior attachments that carry dedicated turn or reverse housings.
 EXTERIOR_TURN_KINDS = frozenset({"bumperf", "fenders", "doors", "platform"})
 EXTERIOR_REVERSE_KINDS = frozenset({"bumperr", "platform"})
-EXTERIOR_SIDE = re.compile(r"[^|]*([lr])(?:bulbs?\d*)?$")
+EXTERIOR_SIDE = re.compile(r"(?:(?:bumperf|fenders|body)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$")
 EXTERIOR_TURNS = {
     (21, "l"): "indicator_left",
     (20, "r"): "indicator_right",
@@ -110,10 +112,11 @@ def plate_light(part, name, shader, fields):
 
 
 def _glass_turn(kind, part, fields):
-    # CarLightScenario PS multiplies T13.r (optionally times T8.r) by
-    # [1].rgb, both gains and controller [10].x/[9].x on the scalar path.
-    # On the Isetta and 1953 Corvette these covers bind verified turn slots.
-    # Never infer the function from tint or index 70 (Offset_Null).
+    # CarLightScenario PS multiplies T13.r (optionally times T8.r) on
+    # glm_ch1_illuminatingglass_ch1mask, or T12[22] (no optional T8.r) on
+    # glm_ch1_illuminatingglass, by [1].rgb, both gains and controller
+    # [10].x/[9].x on the scalar path. On the Isetta and 1953 Corvette these
+    # covers bind verified turn slots. Never infer from tint or 70 (Offset_Null).
     index = fields.get(EMISSIVE_OFFSET)
     colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
     if (

@@ -215,7 +215,7 @@ class Controller(unittest.TestCase):
             fh4.role("PrimaryLights", "headlightl", material("lbk", "lbk_ch1normal_ch1illumination", 38)),
             "drlwhite",
         )
-        # Singular 'bulb' parts on gls_ch1glossopacityemissive (2002 Turbo, ZR1).
+        # Singular 'bulb' parts on gls_ch1glossopacityemissive and SIDED (2002 Turbo, ZR1).
         self.assertEqual(
             fh4.role(
                 "PrimaryLights", "headlightllightbulb", material("incandescent_1", "gls_ch1glossopacityemissive", 71)
@@ -225,6 +225,14 @@ class Controller(unittest.TestCase):
         self.assertEqual(
             fh4.role("PrimaryLights", "foglightbulbl", material("solid_glass", "gls_ch1glossopacityemissive", 18)),
             "fogwhite",
+        )
+        self.assertEqual(
+            fh4.role("SecondaryLights", "taillightlbulb", material("gls_lightbulb", "gls_ch1glossopacityemissive", 21)),
+            "indicator_left",
+        )
+        self.assertEqual(
+            fh4.role("SecondaryLights", "taillightrbulb", material("gls_lightbulb", "gls_ch1glossopacityemissive", 20)),
+            "indicator_right",
         )
 
     def test_exterior_turn_and_reverse_controllers(self):
@@ -247,6 +255,20 @@ class Controller(unittest.TestCase):
         m_sr = material("lbk_projector_001", "lighting_ch1normlitertint", 68)
         self.assertEqual(fh4.role("BumperF", "sidemarkerl", m_sl), "slinlorange")
         self.assertEqual(fh4.role("BumperF", "sidemarkerr", m_sr), "slinrorange")
+        # Unsided nouns ending in 'r' or 'l' must not match EXTERIOR_SIDE.
+        for kind, unsided in (
+            ("BumperF", "sidemarker"),
+            ("Fenders", "fender"),
+            ("Doors", "door"),
+            ("Doors", "wingmirror"),
+            ("BumperF", "signal"),
+            ("Platform", "tail"),
+        ):
+            for offset in (20, 21, 67, 68):
+                self.assertEqual(
+                    fh4.role(kind, unsided, material("lbk_custom", "lighting_ch1normlitertint", offset)),
+                    "dsf_trim_art",
+                )
         # Cabin Dash turn arrows stay interior.
         self.assertEqual(fh4.role("Dash", "dashl", material("arrow", "lighting_ch1simple", 21)), "interior")
         # Platform active turn glass on glm_ch1_illuminatingglass (1953 Corvette).

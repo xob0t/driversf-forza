@@ -381,8 +381,10 @@ above:
 * **Exterior turn and reverse housings**: stock `BumperF`, `Fenders`,
   `Doors` and `Platform` carry dedicated turn emitters on controllers
   `20`/`21` (`indicator_right`/`indicator_left`) and `67`/`68`
-  (`slinlorange`/`slinrorange`). Require the part side suffix (`[^|]*([lr])`)
-  to agree with the controller side, which rejects artist-swapped fenders
+  (`slinlorange`/`slinrorange`). Require an anchored exterior lamp stem
+  and matching side suffix
+  (`(?:(?:bumperf|fenders|body)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$`),
+  which rejects unsided nouns ending in `l`/`r` and artist-swapped fenders
   such as `DOD_ChargerRT_69`. Stock `BumperR` and `Platform` carry active
   `ReverseLightAmount` (`1`) emitters (`reverse_light`). On `CHE_Corvette_53`,
   `Platform` `glassbodysidemarkerl`/`r` use `glm_ch1_illuminatingglass`
