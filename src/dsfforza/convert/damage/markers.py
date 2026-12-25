@@ -16,6 +16,15 @@ consumers of every marker and attachment role outside steering (47), seats
   0087BC30 / 0087E6D0 during tow coupling. Sits at the front bumper (role 35)
   on 127/140 vanilla vehicles and maps from host front bumper box to Forza
   front bumper box with the same box-map rule used for panel hinges and bodies.
+- Engine marker 81: cached at spec+0x3B00..+0x3B28 by 0088E310 (adding model
+  offset spec+0x35F0) and read by engine audio source A (00550F2F: forward dot
+  product >= 0 -> sound+0x78=0 and length at +0x68; < 0 -> sound+0x78=1 and
+  1.0 m default) and engine damage smoke/fire effect 16 (008811F7..00881304,
+  gated by vehicle+0x113C > 0.05). Relocated (and inserted under chassis on
+  anchorless hosts 161/185/186/242/244) from Forza Data_Car.EnginePlacementID
+  (front/mid/rear) and Forza's engine-bay cover section (hood* for front,
+  trunk* for mid/rear, with geometric cowl/axle/rear-overhang fallback when a
+  car has no separate engine-cover section; #892).
 - Role 85 attachments (attachment+0x18 == 0, two per vehicle): read directly
   from spec+0x4894 by 008E8950 (called exclusively by 008D5A90, Lua
   GameVehicleResource.setTrail and 7 C++ trail callers). Vanilla places the
@@ -24,14 +33,15 @@ consumers of every marker and attachment role outside steering (47), seats
   marker row (296/296 vanilla rows).
 
 Roles 69-76 and 92 have zero static readers in Driver.exe 1.04 and are left
-untouched. Role 81 (engine) and role 86 (ETrailType=1) have no single
-unambiguous Forza mesh across the roster and are left untouched.
+untouched. Role 86 (ETrailType=1) has no single unambiguous Forza mesh across
+the roster and is left untouched.
 """
 
 from __future__ import annotations
 
 import math
 import struct
+from dataclasses import replace
 
 import numpy as np
 
@@ -39,6 +49,7 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.damage.core import Box
 from dsfforza.formats import upvh as upvh_mod
 from dsfforza.formats.carbin import pool_arrays
+from dsfforza.formats.upvh_writer import Node, Tree, make_record
 
 # Forza LampPlan functions for rear tail/brake light trails (lights.py).
 TAIL_LAMP_FUNCTIONS = frozenset({"tail", "brake_ind"})
@@ -60,6 +71,17 @@ CENTRE_X_EPS = 0.02
 
 # Role-46 parent panel (front bumper).
 FRONT_BUMPER_ROLE = 35
+
+# Role-81 engine marker (Driver.exe 0088E310 -> spec+0x3B00, read by 00550F2F
+# engine sound A and 008811F7..00881304 damage smoke/fire effect 16).
+ENGINE_MARKER_ROLE = 81
+# Identity quaternion (138/142 vanilla role-81 markers; spec+0x3B10 has 0 static readers).
+ENGINE_MARKER_QUAT = (0.0, 0.0, 0.0, 1.0)
+CHASSIS_ROLE = 38
+# Exterior appendages excluded from fallback body bounds when a car lacks hood*/trunk*.
+_ENGINE_BODY_SKIP = ("wing", "spoiler", "mirror")
+# Driver.exe 00890320 reads header+0x28 marker count as u8.
+_MAX_MARKERS = 0xFF
 
 
 def glass_normal_quat(ny: float, nz: float) -> tuple[float, float, float, float]:
@@ -286,19 +308,200 @@ def _patch_trail_attachments(out: bytearray, h: upvh_mod.Hierarchy, report: dict
         }
 
 
+def _wheel_axle_z(h: upvh_mod.Hierarchy) -> tuple[float, float] | None:
+    """`(rear_axle_z, front_axle_z)` in car space from UPVH type-2 wheel bodies."""
+    bodies = h.table("bodies")
+    zs: list[float] = []
+    for r in h.records:
+        if r.type != 2 or r.body < 0 or r.body >= len(bodies):
+            continue
+        m = np.array(struct.unpack_from("<16f", bodies[r.body], 0), dtype=float).reshape(4, 4)
+        c = -m[3, :3] @ m[:3, :3].T
+        zs.append(float(c[2]))
+    return (min(zs), max(zs)) if zs else None
+
+
+def _section_boxes(car, place) -> tuple[dict[str, Box], Box | None]:
+    """Placed finest-LOD AABB per lowercased section name, plus mirror/wing-free body AABB."""
+    body = getattr(car, "body", None) or ()
+    dy, dz = place.dy, place.dz
+    lods = [
+        sub.lod
+        for section in body
+        for sub in section.subsections
+        if sub.lod > 0 and fm.classify(sub.material)[0] != fm.SKIP
+    ]
+    if not lods:
+        return {}, None
+    finest = min(lods)
+    by_name: dict[str, list[np.ndarray]] = {}
+    for section in body:
+        sn = section.name.lower()
+        for sub in section.subsections:
+            if sub.lod != finest or fm.classify(sub.material)[0] == fm.SKIP:
+                continue
+            t_arr = sub.tri_array()
+            if not len(t_arr):
+                continue
+            pos = pool_arrays(section.vertices_for(sub))[0][np.unique(t_arr)]
+            by_name.setdefault(sn, []).append(np.column_stack((-pos[:, 0], pos[:, 1] + dy, -pos[:, 2] + dz)))
+    sec_boxes: dict[str, Box] = {}
+    body_corners: list[tuple[float, float, float]] = []
+    all_corners: list[tuple[float, float, float]] = []
+    for sn, chunks in by_name.items():
+        arr = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+        lo = tuple(float(c) for c in arr.min(axis=0))
+        hi = tuple(float(c) for c in arr.max(axis=0))
+        sec_boxes[sn] = Box(lo, hi)
+        all_corners.extend((lo, hi))
+        if not sn.startswith(_ENGINE_BODY_SKIP):
+            body_corners.extend((lo, hi))
+    body_box = Box.of(body_corners) if body_corners else Box.of(all_corners)
+    return sec_boxes, body_box
+
+
+def _merge_section_boxes(sec_boxes: dict[str, Box], pred) -> Box | None:
+    pts = [p for name, box in sec_boxes.items() if pred(name) for p in (box.lo, box.hi)]
+    return Box.of(pts) if pts else None
+
+
+def engine_marker_target(
+    car,
+    place,
+    h: upvh_mod.Hierarchy,
+    engine: str | None,
+) -> tuple[float, float, float] | None:
+    """Centreline `(0.0, y, z)` for engine marker role 81 from Forza's engine placement
+    (`Data_Car.EnginePlacementID`: `'front'`, `'mid'`, `'rear'`) and Forza body geometry.
+
+    Zero fitted constants:
+    - Front: `hood*` section box centre (514/525 cars); fallback midpoint between
+      `glassF` front edge and body nose (or front axle) at windscreen cowl height `glassF.lo.y`.
+    - Mid: `trunk*` engine-cover box centre when its forward edge reaches ahead of
+      the rear axle (`trunk.hi.z > rear_z`, excluding rear luggage boots behind the
+      axle such as Miura/XJ220/Boxster/Clio V6/MR2; 144/165 cars); fallback rear
+      axle `rear_z` at `glassF.lo.y` (or body centre y).
+    - Rear: `trunk*` engine-lid box centre (20/31 cars); fallback midpoint of the
+      rear overhang between `rear_z` and body tail at `glassF.lo.y` (or body centre y).
+    """
+    placement = (engine or "").strip().lower()
+    if placement not in ("front", "mid", "rear"):
+        return None
+    sec_boxes, body_box = _section_boxes(car, place)
+    hood_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("hood"))
+    trunk_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("trunk"))
+    glass_f_box = _merge_section_boxes(sec_boxes, lambda n: fm.glass_name(n) == "glassf")
+    if body_box is None and hood_box is None and trunk_box is None:
+        return None
+    axles = _wheel_axle_z(h)
+    fallback_y = glass_f_box.lo[1] if glass_f_box is not None else body_box.centre[1]
+
+    if placement == "front":
+        if hood_box is not None:
+            return (0.0, hood_box.centre[1], hood_box.centre[2])
+        if glass_f_box is not None and body_box is not None:
+            z = 0.5 * (glass_f_box.hi[2] + body_box.hi[2])
+        elif axles is not None:
+            z = axles[1]
+        else:
+            z = 0.5 * (body_box.centre[2] + body_box.hi[2])
+        return (0.0, fallback_y, z)
+
+    if placement == "mid":
+        rear_z = axles[0] if axles is not None else None
+        if trunk_box is not None and (rear_z is None or trunk_box.hi[2] > rear_z):
+            return (0.0, trunk_box.centre[1], trunk_box.centre[2])
+        z = rear_z if rear_z is not None else 0.5 * (body_box.lo[2] + body_box.centre[2])
+        return (0.0, fallback_y, z)
+
+    # Rear engine placement.
+    if trunk_box is not None:
+        return (0.0, trunk_box.centre[1], trunk_box.centre[2])
+    if axles is not None and body_box is not None:
+        z = 0.5 * (axles[0] + body_box.lo[2])
+    elif axles is not None:
+        z = axles[0]
+    else:
+        z = 0.5 * (body_box.lo[2] + body_box.centre[2])
+    return (0.0, fallback_y, z)
+
+
+def _insert_engine_marker(data: bytes, target: tuple[float, float, float]) -> tuple[bytes, int] | None:
+    """Append a role-81 engine marker leaf under chassis (role 38) on anchorless hosts
+    (e.g. vanilla 161/185/186/242/244) preserving all existing record and table indices."""
+    h = upvh_mod.parse(data)
+    m_idx = h.counts["markers"]
+    if m_idx >= _MAX_MARKERS:
+        return None
+    try:
+        tree = Tree.decode(data)
+    except ValueError:
+        return None
+    chassis = next((n for n in tree.root.walk() if n.record.type == 1 and n.record.role == CHASSIS_ROLE), tree.root)
+    rec = replace(make_record(3, ENGINE_MARKER_ROLE), marker=m_idx)
+    entry = struct.pack("<8f", *target, 1.0, *ENGINE_MARKER_QUAT)
+    leaf = Node(rec, {"markers": entry})
+    chassis.children.append(leaf)
+    try:
+        out = tree.encode(preserve_indices=True)
+    except ValueError:
+        return None
+    rec_index = next(i for i, n in enumerate(tree.root.walk()) if n is leaf)
+    return out, rec_index
+
+
+def _patch_engine_marker(
+    data: bytes,
+    car,
+    place,
+    engine: str | None,
+    report: dict,
+) -> bytes:
+    h = upvh_mod.parse(data)
+    target = engine_marker_target(car, place, h, engine)
+    if target is None:
+        return data
+    recs = [r for r in h.records if r.type == 3 and r.role == ENGINE_MARKER_ROLE and r.marker >= 0]
+    if recs:
+        out = bytearray(data)
+        base = h.offsets["markers"]
+        for r in recs:
+            at = base + r.marker * 0x20
+            old = struct.unpack_from("<3f", out, at)
+            struct.pack_into("<3f", out, at, *target)
+            report[f"role {ENGINE_MARKER_ROLE} (rec {r.index})"] = {
+                "pos": [round(c, 3) for c in target],
+                "moved": round(math.dist(old, target), 3),
+                "engine": (engine or "").strip().lower(),
+            }
+        return bytes(out)
+    inserted = _insert_engine_marker(data, target)
+    if inserted is not None:
+        new_data, rec_index = inserted
+        report[f"role {ENGINE_MARKER_ROLE} (rec {rec_index})"] = {
+            "pos": [round(c, 3) for c in target],
+            "inserted": True,
+            "engine": (engine or "").strip().lower(),
+        }
+        return new_data
+    return data
+
+
 def patch_markers(
     data: bytes,
     car,
     place,
     bumper_boxes: tuple[Box, Box] | None = None,
     lamps=None,
+    engine: str | None = None,
 ) -> tuple[bytes, dict]:
-    """Relocate active glass (63/64/65/67), front coupling (46) and light-trail
-    (85) markers/attachments onto the ported Forza geometry."""
+    """Relocate active glass (63/64/65/67), front coupling (46), engine (81) and
+    light-trail (85) markers/attachments onto the ported Forza geometry."""
     h = upvh_mod.parse(data)
     out = bytearray(data)
     report: dict = {}
     _patch_glass_markers(out, h, car, place, report)
     _patch_coupling_marker(out, h, bumper_boxes, report)
     _patch_trail_attachments(out, h, report, lamps=lamps)
-    return bytes(out), report
+    patched = _patch_engine_marker(bytes(out), car, place, engine, report)
+    return patched, report

@@ -422,7 +422,7 @@ discrepancy and `4,600 / 10,806` panels with `> 5%` mass error (`p90 = 49.74%`,
   panel physics (checked visually on `FOR_F350SuperDuty_08`, `HON_CRXDelSol_95`,
   and `CHE_Express2500Cargo_05`), and unchanged rest heights (`<= 0.1 mm`).
 
-### Source coordinate comparison & root compound hull findings (`#903`)
+### Source coordinate comparison, 48-pair 4-box root hull analysis & remaining 22 compound panels (`#903`)
 
 - **`MAXData.xml` BoundingBox vs `Data_CarBody` / carbin (573 cached cars: 170 FH1, 403 FM4):**
   `MAXData.xml` mirrors carbin Z (`-z_carbin`), excludes door mirrors
@@ -431,19 +431,55 @@ discrepancy and `4,600 / 10,806` panels with `> 5%` mass error (`p90 = 49.74%`,
   `Data_CarBody` tyre bottom), and differs from carbin Z endpoints by `105 mm`
   median (`292 mm` max). Neither `physicsdefinition.bin` (175/721 FH1-only) nor
   `MAXData.xml` provides per-panel boxes or a multi-box DSF compound layout.
-- **Root compound hulls across 150 vanilla cars & 48 pairs:** `110 / 150`
-  vanilla roots are 4-active-box compounds (`102` of which use 2 axis-aligned
-  boxes for lower tub + greenhouse roof and 2 pure-X pitched boxes for
-  windscreen/rear-deck slopes), while the remaining 40 span `1..9` active
-  primitives (including bit-1 ramps, bit-2 drive-in walls, bit-3 under-run
-  guards, and open-wheel cylinders). Across the 48 same-car pairs, vanilla
-  root hulls show wide artist-authored endpoint variation relative to Forza's
-  mirror-free body mesh (`dx_half ∈ [-281, +66] mm`, `dy_lo ∈ [-79, +328] mm`,
-  `dz_lo ∈ [-181, +157] mm`, `dz_hi ∈ [-256, +212] mm`), while enforcing
-  solid ground clearance `>= 119.3 mm` (`min = 120.9 mm`, `med = 173.1 mm` on
-  the 48 pairs, vs Forza body clearance down to `73.0 mm` on pairs and `51 mm`
-  on race cars). Because no single geometric formula in Forza or DSF data
-  defines the multi-box root silhouette, root hull mapping (`_map_collision`,
-  `_floor_collision`, `HULL_TRIM = 0.002`) remains marked `TODO(fit, #903)`
-  until a host-free multi-box root silhouette builder is designed and verified
-  on kerb/crest/wall impacts.
+- **Root compound hulls across 150 vanilla cars & 48 pairs (confirmed-static):**
+  `110 / 150` vanilla roots are 4-active-box compounds, **110 / 110** using
+  pure-X rotations (`off-Rx < 0.01`), and `104 / 110` sharing the exact `(2 AA,
+  2 tilted)` silhouette anatomy: lower tub (box 0), flat roof (box 1), front
+  windscreen slope (`+pitch`), and rear slope (`-pitch`). The remaining 40 span
+  `1..9` active primitives (including `5` singletons, `13` 3-box pickups/wedges,
+  bit-1 ramps, bit-2 drive-in walls, bit-3 under-run guards, and open-wheel
+  cylinders). Disassembly of `Driver.exe 008905C3..0089074B` confirms that for
+  any root model with `< 6` active primitives (`008905E2: cmp eax, 6`), the
+  engine selects the largest half-diagonal primitive (`spec+0x48E8`) and stores
+  its longest axis (`spec+0x4934`; `2 = Z` on every car tub).
+- **48-pair geometric correspondence (`43 / 48` `(2 AA, 2 tilted)` 4-box pairs;
+  `2 / 48` pickups `181`/`252` are 3-box with vertical cab back; `216` is 3-box;
+  `214`/`228` have 1 or 3 tilted boxes):** comparing vanilla's 4 boxes directly
+  against mirror/wing-free Forza intact body geometry shows the 4-box root
+  silhouette tracks Forza geometry tightly rather than arbitrary noise:
+  - Lower tub half-width vs Forza mirror-free body half-width: `med = -1.6 cm`
+    (`p10..p90 = [-5.4, +1.1] cm`, `IQR = 2.9 cm`).
+  - Lower tub top (`y_belt`) vs Forza `hood*` top: `med = -0.6 cm`
+    (`IQR = 6.0 cm`); vs `glassF` bottom: `med = +1.8 cm` (`IQR = 7.1 cm`).
+  - Roof top vs Forza mirror/wing-free body top: `med = -2.3 cm`
+    (`IQR = 4.6 cm`), except cars with whip antennas in `body` (`PON_SolsticeGXP_09`
+    `1.77 m` vs `1.24 m` roof, `CHE_Spark_11` `1.78 m`, `FOR_F350SuperDuty_08`
+    `2.23 m` + integrated mirrors at `x = ±1.31 m`).
+  - Windscreen ramp pitch vs Forza `glassF` pitch: `med = +0.99 deg`
+    (`IQR = 2.28 deg`).
+  - Lower tub floor clearance vs Forza `ride_height` (`Data_CarBody`):
+    `med = +1.9 cm` (`p10..p90 = [-2.8, +5.3] cm`, `IQR = 4.4 cm`; 4-box fleet
+    `min = 12.1 cm`, `p10 = 14.8 cm`, `med = 20.0 cm`; 150-car solid minimum
+    `119.3 mm` on `sid=156`).
+- **Prototype 3D IoU benchmark (48 pairs, 5 cm voxel grid):** a zero-parameter
+  geometric 4-box silhouette builder (lower tub + flat roof + windscreen/rear
+  ramps with `y_floor = max(sill, 119.3 mm)`) reaches **median 3D IoU `0.782`**
+  (`mean 0.764`, `min 0.533`), beating donor-scaled Desanne `266` (`med 0.765`,
+  `mean 0.762`, `min 0.531`) on **27 / 48 pairs** (e.g. `189 FOR_GT_05`
+  `0.821` vs `0.738`, and automatic 3-box pickup layout on `181 DOD_RamSRT10_06`
+  `0.693` vs `0.612`). Replacing `_map_collision`/`_floor_collision`/`HULL_TRIM`
+  in production is left for a dedicated host-free root hull PR so it can (1)
+  filter whip antennas and body-integrated mirrors geometrically without
+  percentile trimming, (2) extend rear slopes past `glassR` on fastbacks/911s,
+  (3) rewrite non-4-box donor roots cleanly via `upvh_writer.Tree`, and (4)
+  share one builder between `plan.py` and `hierarchy_gen.py` with dedicated
+  kerb/crest/rollover VM verification.
+- **Remaining `22` compound panels (`25` total across 721 ports):** across all
+  150 vanilla UPVHs, only `6` type-1 panels are compound (`205` rec 30 role 8
+  glass, `243` rec 28 role 8 glass, `257` rec 22 role 8 glass, `221` rec 2 role
+  38 chassis, plus trailer `123` recs 6 and 21 which never host ports). Across
+  the 721-car roster, those 4 car hosts account for all 25 compound panel
+  records (`11` on `205` glass, `9` on `221` chassis, `3` on `257` glass, `2`
+  on `243` glass; `22` drawn). They already receive exact `panel_body_mass` and
+  `rebuild_pdl_bounds` in `plan.py` and disappear under `--host-free-hierarchy`
+  where every panel is single-box.

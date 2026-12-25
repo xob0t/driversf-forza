@@ -11,11 +11,13 @@ import numpy as np
 
 from dsfforza.convert.damage.core import Box
 from dsfforza.convert.damage.markers import (
+    engine_marker_target,
     glass_normal_quat,
     patch_markers,
     tail_trail_targets,
 )
 from dsfforza.formats import upvh as upvh_mod
+from dsfforza.formats.upvh_writer import Node, Tree, make_header, make_record
 
 
 def _make_record(rec_type: int, role: int, *, marker: int = -1, attachment: int = -1, subtree: int = 1) -> bytes:
@@ -310,3 +312,143 @@ def test_patch_markers_relocates_glass_coupling_and_trails_leaving_unread_intact
     assert poses[by_role[69][0][0].marker] == orig_poses[by_role[69][0][0].marker]
     assert poses[by_role[92][0][0].marker] == orig_poses[by_role[92][0][0].marker]
     assert len(rep) == 7
+
+
+def _wheel_body_bytes(x: float, y: float, z: float) -> bytes:
+    """Identity-rotation UPVH body row (0xB0 bytes) centred at car-space (x, y, z)."""
+    raw = bytearray(0xB0)
+    struct.pack_into("<16f", raw, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, -y, -z, 1)
+    return bytes(raw)
+
+
+def _build_tree_upvh(
+    *,
+    with_role81: bool = True,
+    role81_pos: tuple[float, float, float] = (0.0, 0.4, 1.5),
+    front_z: float = 1.3,
+    rear_z: float = -1.3,
+) -> bytes:
+    """Build a valid Tree-decodable UPVH with root, chassis, wheels, and optional role 81."""
+    root = Node(make_record(4, 0))
+    chassis = Node(make_record(1, 38, uid=b"\x01" * 8, slot=0, model=0), {"bodies": _wheel_body_bytes(0, 0, 0)})
+    steer = Node(
+        make_record(3, 47),
+        {"markers": struct.pack("<8f", 0.35, 0.5, 0.2, 1.0, 0.0, 0.0, 0.0, 1.0)},
+    )
+    chassis.children.append(steer)
+    if with_role81:
+        eng = Node(
+            make_record(3, 81),
+            {"markers": struct.pack("<8f", *role81_pos, 1.0, 0.0, 0.0, 0.0, 1.0)},
+        )
+        chassis.children.append(eng)
+    root.children.append(chassis)
+    for role, (wx, wz) in ((27, (0.8, front_z)), (28, (-0.8, front_z)), (29, (0.8, rear_z)), (30, (-0.8, rear_z))):
+        w = Node(make_record(2, role, uid=bytes([role]) * 8), {"bodies": _wheel_body_bytes(wx, 0.0, wz)})
+        root.children.append(w)
+    return Tree(make_header(b"\x02" * 8), root).encode(derive_flags=True)
+
+
+def test_engine_marker_front_mid_rear_and_fallbacks() -> None:
+    import dsfforza.convert.damage.markers as markers_mod
+
+    raw_mid_donor = _build_tree_upvh(with_role81=True, role81_pos=(0.0, 0.3, -1.2), front_z=1.35, rear_z=-1.35)
+    raw_front_donor = _build_tree_upvh(with_role81=True, role81_pos=(0.0, 0.3, 1.5), front_z=1.30, rear_z=-1.30)
+    place = SimpleNamespace(dy=0.1, dz=-0.05)
+
+    # 1. Front-engine with hood* on mid-engine donor -> hood box centre (x=0, y=0.6+0.1, z=1.5-0.05)
+    hood = _fake_section("hooda", [[(-0.7, 0.5, 0.9), (0.7, 0.5, 0.9), (0.0, 0.7, 2.1)]], material="body")
+    body = _fake_section("body", [[(-0.9, 0.0, -2.1), (0.9, 0.0, -2.1), (0.0, 1.1, 2.2)]], material="body")
+    car_front = SimpleNamespace(body=[body, hood])
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        patched, rep = patch_markers(raw_mid_donor, car_front, place, engine="front")
+    h = upvh_mod.parse(patched)
+    r81 = next(r for r in h.records if r.type == 3 and r.role == 81)
+    p81 = struct.unpack_from("<3f", h.table("markers")[r81.marker], 0)
+    assert math.isclose(p81[0], 0.0, abs_tol=1e-5)
+    assert math.isclose(p81[1], 0.7, abs_tol=1e-5)
+    assert math.isclose(p81[2], 1.45, abs_tol=1e-5)
+    assert rep[f"role 81 (rec {r81.index})"]["engine"] == "front"
+
+    # 2. Front-engine WITHOUT hood* -> midpoint(glassF.hi.z, body.hi.z) at glassF.lo.y
+    glass_f = _fake_section("glassF", [[(-0.6, 0.8, 0.4), (0.6, 0.8, 1.0), (0.0, 1.2, 0.4)]], material="glass")
+    car_no_hood = SimpleNamespace(body=[body, glass_f])
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        t_no_hood = engine_marker_target(car_no_hood, place, upvh_mod.parse(raw_mid_donor), "front")
+    assert t_no_hood is not None
+    # glassF.lo.y = 0.8 + 0.1 = 0.9; glassF.hi.z = 1.0 - 0.05 = 0.95; body.hi.z = 2.2 - 0.05 = 2.15 -> mid = 1.55
+    assert math.isclose(t_no_hood[1], 0.9, abs_tol=1e-5)
+    assert math.isclose(t_no_hood[2], 1.55, abs_tol=1e-5)
+
+    # 3. Mid-engine with engine-cover trunk* reaching ahead of rear axle on front-engine donor
+    trunk_eng = _fake_section("trunk", [[(-0.6, 0.6, -1.7), (0.6, 0.6, -1.7), (0.0, 0.8, -0.5)]], material="body")
+    car_mid = SimpleNamespace(body=[body, trunk_eng])
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        patched_mid, _ = patch_markers(raw_front_donor, car_mid, place, engine="mid")
+    h_mid = upvh_mod.parse(patched_mid)
+    r81_mid = next(r for r in h_mid.records if r.type == 3 and r.role == 81)
+    p81_mid = struct.unpack_from("<3f", h_mid.table("markers")[r81_mid.marker], 0)
+    assert math.isclose(p81_mid[0], 0.0, abs_tol=1e-5)
+    assert math.isclose(p81_mid[1], 0.8, abs_tol=1e-5)
+    assert math.isclose(p81_mid[2], -1.15, abs_tol=1e-5)
+
+    # 4. Mid-engine whose trunk* is a rear luggage boot strictly behind rear axle (z=-1.30) -> falls back to rear_z
+    trunk_boot = _fake_section("trunk", [[(-0.5, 0.5, -2.0), (0.5, 0.5, -2.0), (0.0, 0.7, -1.5)]], material="body")
+    car_miura = SimpleNamespace(body=[body, glass_f, trunk_boot])
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        t_miura = engine_marker_target(car_miura, place, upvh_mod.parse(raw_front_donor), "mid")
+    assert t_miura is not None
+    assert math.isclose(t_miura[1], 0.9, abs_tol=1e-5)
+    assert math.isclose(t_miura[2], -1.30, abs_tol=1e-5)
+
+    # 5. Rear-engine WITHOUT trunk* (911/RUF) -> midpoint(rear_z, body.lo.z) ignoring winga
+    wing = _fake_section("winga", [[(-0.8, 1.5, -2.6), (0.8, 1.5, -2.6), (0.0, 1.6, -2.4)]], material="body")
+    car_rear_911 = SimpleNamespace(body=[body, glass_f, wing])
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        t_rear = engine_marker_target(car_rear_911, place, upvh_mod.parse(raw_front_donor), "rear")
+    assert t_rear is not None
+    # rear_z = -1.30, body.lo.z = -2.1 - 0.05 = -2.15 -> mid = -1.725 (wing at -2.6 ignored!)
+    assert math.isclose(t_rear[1], 0.9, abs_tol=1e-5)
+    assert math.isclose(t_rear[2], -1.725, abs_tol=1e-5)
+
+    # 6. engine=None leaves role 81 untouched
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        untouched, rep_none = patch_markers(raw_front_donor, car_mid, place, engine=None)
+    assert untouched == raw_front_donor
+    assert not any(k.startswith("role 81") for k in rep_none)
+
+
+def test_engine_marker_inserts_on_anchorless_host_preserving_indices() -> None:
+    import dsfforza.convert.damage.markers as markers_mod
+
+    raw = _build_tree_upvh(with_role81=False, front_z=1.25, rear_z=-1.25)
+    h0 = upvh_mod.parse(raw)
+    steer0 = next(r for r in h0.records if r.type == 3 and r.role == 47)
+
+    trunk = _fake_section("trunk", [[(-0.5, 0.5, -2.0), (0.5, 0.5, -2.0), (0.0, 0.7, -1.5)]], material="body")
+    body = _fake_section("body", [[(-0.8, 0.0, -2.1), (0.8, 0.0, -2.1), (0.0, 1.1, 2.0)]], material="body")
+    car = SimpleNamespace(body=[body, trunk])
+    place = SimpleNamespace(dy=0.0, dz=0.0)
+
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        patched, rep = patch_markers(raw, car, place, engine="rear")
+
+    # Roundtrips cleanly through Tree.decode and preserves steering record & marker indices.
+    Tree.decode(patched)
+    h1 = upvh_mod.parse(patched)
+    steer1 = next(r for r in h1.records if r.type == 3 and r.role == 47)
+    assert steer1.index == steer0.index
+    assert steer1.marker == steer0.marker
+
+    r81s = [r for r in h1.records if r.type == 3 and r.role == 81]
+    assert len(r81s) == 1
+    r81 = r81s[0]
+    assert r81.marker == h0.counts["markers"]
+    px, py, pz, pw, qx, qy, qz, qw = struct.unpack("<8f", h1.table("markers")[r81.marker])
+    assert math.isclose(px, 0.0, abs_tol=1e-5)
+    assert math.isclose(py, 0.6, abs_tol=1e-5)
+    assert math.isclose(pz, -1.75, abs_tol=1e-5)
+    assert pw == 1.0
+    assert (qx, qy, qz, qw) == (0.0, 0.0, 0.0, 1.0)
+    assert rep[f"role 81 (rec {r81.index})"]["inserted"] is True
+    assert rep[f"role 81 (rec {r81.index})"]["engine"] == "rear"
