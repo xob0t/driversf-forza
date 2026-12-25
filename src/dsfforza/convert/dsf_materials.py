@@ -3567,14 +3567,20 @@ class Texturing:
 
         Channel 0 (DXT5 A) supports two-state `col0_run/run_lvl0` and gets `tail` (rear) or
         `head` (front); channel 1 (R) gets `reverse`/`position`; channel 2 (G) gets `indicator`;
-        channel 3 (B) gets any remaining function (`brake`, `brake_ind`, `fog`, etc.). When a
-        rear end has 5 functions because one side uses `tail` (`0x18`) and the other `brake_ind`
-        (`0x19`/`0x1A`, identical `inv_slot_scale` & `run_frac=0.2`), `brake_ind` shares channel
-        0 via its per-side `slot_l`/`slot_r` uniform."""
+        channel 3 (B) gets any remaining function (`brake`, `brake_ind`, `drl_ind`, `fog`, etc.).
+        When a rear end has >4 functions because one side uses `tail` (`0x18`) and the other
+        `brake_ind` (`0x19`/`0x1A`, identical `inv_slot_scale` & `run_frac=0.2`), `brake_ind`
+        shares channel 0 via its per-side `slot_l`/`slot_r` uniform. If >4 incompatible
+        functions still remain (e.g. `fog`, which DSF never lights, alongside 4 active rear
+        functions on `fh1/FER_F50_95`), keep the 4 highest-priority functions (`lights.PRIORITY`)
+        in the cross-term map; omitted functions still transmit `(1 - a)^2 * B_emit` directly
+        from `FORZA_LampBacking` (#1050)."""
+        from dsfforza.convert import lights
+
         preferred = (
-            {0: ("head",), 1: ("position",), 2: ("indicator",), 3: ("tail", "fog")}
+            {0: ("head",), 1: ("position",), 2: ("indicator",), 3: ("drl_ind", "tail", "fog")}
             if front
-            else {0: ("tail",), 1: ("reverse",), 2: ("indicator",), 3: ("brake", "brake_ind", "fog")}
+            else {0: ("tail",), 1: ("reverse",), 2: ("indicator",), 3: ("brake", "brake_ind", "drl_ind", "fog")}
         )
         out: dict[str, int] = {}
         used_ch: set[int] = set()
@@ -3587,13 +3593,11 @@ class Texturing:
         if not front and "brake_ind" in funcs and "brake_ind" not in out and "tail" in out and len(funcs) > 4:
             out["brake_ind"] = out["tail"]
         free_ch = [c for c in range(4) if c not in used_ch]
-        for fn in funcs:
-            if fn not in out:
-                if not free_ch:
-                    raise ValueError(
-                        f"cover end ({'front' if front else 'rear'}) has > 4 incompatible functions: {funcs}"
-                    )
-                out[fn] = free_ch.pop(0)
+        remaining = sorted((fn for fn in funcs if fn not in out), key=lambda fn: (lights.PRIORITY.get(fn, 9), fn))
+        for fn in remaining:
+            if not free_ch:
+                break
+            out[fn] = free_ch.pop(0)
         return out
 
     @staticmethod
@@ -3685,6 +3689,7 @@ class Texturing:
                 spec = self._backing_spec_for_tri(sid, lb) if lb > 0 else None
                 is_emit = (
                     spec is not None
+                    and spec.mask_mode < 3
                     and spec.inv_slot_scale > 0.0
                     and (max(spec.glow_rgb_lin) > 0.0 or max(spec.glow_run_rgb_lin) > 0.0)
                     and lb in lb_info
@@ -3714,7 +3719,9 @@ class Texturing:
 
         by_ch: dict[int, list] = {}
         for fn, entries in active_funcs.items():
-            by_ch.setdefault(func_to_ch[fn], []).extend(entries)
+            ch = func_to_ch.get(fn)
+            if ch is not None:
+                by_ch.setdefault(ch, []).extend(entries)
         slot_l = [0.0, 0.0, 0.0, 0.0]
         slot_r = [0.0, 0.0, 0.0, 0.0]
         inv_sc = [0.0, 0.0, 0.0, 0.0]
@@ -3856,7 +3863,9 @@ class Texturing:
             bak_z[s_w], ch_buf[:, s_w] = z_f[win], 0.0
             if fn is None or spec is None:
                 continue
-            ch = func_to_ch[fn]
+            ch = func_to_ch.get(fn)
+            if ch is None:
+                continue
             ratio = min(1.0, max(*spec.glow_rgb_lin, *spec.glow_run_rgb_lin) / ch_peak[ch])
             ch_buf[ch, s_w] = np.clip(
                 self._eval_v4_group_mask(spec, sw_col, ratio, u_f[win], v_f[win], raw_img, pwl_lut), 0.0, 1.0
@@ -4031,7 +4040,7 @@ class Texturing:
         return buf
 
     def _render_block_params(self, family: str):
-        if family == fm.WHEEL_BLUR:
+        if family in (fm.WHEEL_BLUR, fm.LIGHTS_FH4):
             return 0, False, 0.0, None, None
         if family in (fm.LIGHTS_RAW, fm.LIGHTS):
             from dsfforza.convert import lamp_shaders

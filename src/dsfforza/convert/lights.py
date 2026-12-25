@@ -1119,7 +1119,7 @@ class LampPlan:
                     normal = (n_row[0], n_row[1], n_row[2])
                     oc = on_centre[k]
                     side = named_side or ("C" if oc is not None else ("L" if centre[0] > 0 else "R"))
-                    c = (WHITE if front else RED) if function == POSITION else colour
+                    c = (WHITE if front else RED) if (function == POSITION and mat not in TECHNIQUE_COLOUR) else colour
                     records.append(
                         Tri(sub, k, function, side, front, c, areas_l[k], centre, normal, sub.lod, pts_t, section.name)
                     )

@@ -765,8 +765,8 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float decalA = (i.nrmB.w > 0.005) ? rawDecalA : 1.0;
 
     float ao = saturate(i.lightAo.w);
-    float ambT = saturate(dot(N, -g_LightAmbVariationDirection.xyz) * 0.5 + 0.5);
-    float3 ambCol = lerp(g_LightAmbVariationColBoundLower.rgb, g_LightAmbVariationColBoundUpper.rgb, ambT);
+    float3 ambCol = g_LightAmbVariationColBoundUpper.rgb
+                  - dot(N, g_LightAmbVariationDirection.xyz) * g_LightAmbVariationColBoundLower.rgb;
     float3 amb = ambAmt * ao * ambCol;
 
     float hl = saturate(0.5 * dot(N, -s_LightDirectionalDirection.xyz) + 0.5);
@@ -787,16 +787,22 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     float Fr_raw = g_v4BackingFresnel.y * F;
     float Fr = saturate(Fr_raw);
 
-    float3 dirTerm = gc * paintScale * dir;
-    float3 glsUnlit = tex.rgb * (gc * ambC * amb + lerp(dirTerm, envLit, Fr));
-    float3 fm4Unlit = ambC * amb + tex.rgb * (dirTerm + cubeScale * envLit);
-    float3 fh1Unlit = tex.rgb * (gc * (paintScale * dir + ambC * amb) + cubeScale * envLit);
-    float3 lampUnlit = lerp(fh1Unlit, fm4Unlit, isFm4);
-    float3 unlit = lerp(lampUnlit, glsUnlit, isLampGlass);
-
     float3 lc = max(i.lightAo.xyz, 0.0);
     float lvl = saturate(max(lc.r, max(lc.g, lc.b)) * g_v4BackingFlags.z);
     float runLvl = g_v4GlowRunColor.w;
+    float maskMode = g_v4BackingFlags.y;
+    // Forza white_brake (shaders_v16.fxobj FH1 & FM4 p0): no additive emission; swaps
+    // diffuse tint to WhiteBrakeColor when braking (cndgt c58.x, WhiteBrakeColor, 1).
+    float brakeOn = (runLvl > 0.0) ? step(runLvl + 0.005, lvl) : step(0.005, lvl);
+    float3 brakeTint = (maskMode > 2.5 && brakeOn > 0.5) ? g_v4GlowColor.rgb : float3(1.0, 1.0, 1.0);
+
+    float3 dirTerm = gc * paintScale * dir;
+    float3 glsUnlit = tex.rgb * (gc * ambC * amb + lerp(dirTerm, envLit, Fr));
+    float3 fm4Unlit = ambC * amb + tex.rgb * (dirTerm * brakeTint + cubeScale * envLit);
+    float3 fh1Unlit = tex.rgb * (gc * brakeTint * (paintScale * dir + ambC * amb) + cubeScale * envLit);
+    float3 lampUnlit = lerp(fh1Unlit, fm4Unlit, isFm4);
+    float3 unlit = lerp(lampUnlit, glsUnlit, isLampGlass);
+
     float3 glowCol;
     if (runLvl > 0.0) {{
         float run_t = saturate(lvl / runLvl);
@@ -805,9 +811,9 @@ float4 mainPS(VS_OUT i) : COLOR0 {{
     }} else {{
         glowCol = g_v4GlowColor.rgb * lvl;
     }}
-    float maskMode = g_v4BackingFlags.y;
-    float3 mask = (maskMode > 1.5) ? float3(1.0, 1.0, 1.0)
-                : ((maskMode > 0.5) ? tex.rgb : tex.aaa);
+    float3 mask = (maskMode > 2.5) ? float3(0.0, 0.0, 0.0)
+                : ((maskMode > 1.5) ? float3(1.0, 1.0, 1.0)
+                : ((maskMode > 0.5) ? tex.rgb : tex.aaa));
     float3 emission = mask * glowCol;
 {output_block}
 }}
@@ -909,7 +915,7 @@ class BackingSpec:
     env_dampner: float
     is_lamp_glass: bool
     is_fm4: bool
-    mask_mode: int  # 0=FH1 tex.a, 1=FM4 tex.rgb, 2=uniform 1.0
+    mask_mode: int  # 0=FH1 tex.a, 1=FM4 tex.rgb, 2=uniform 1.0, 3=Forza white_brake diffuse tint swap
     inv_slot_scale: float
     glow_rgb_lin: tuple[float, float, float] = (0.0, 0.0, 0.0)
     glow_run_rgb_lin: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -1043,7 +1049,10 @@ def _resolve_fh1_emitter_glow(
         cname = "brakecolor" if (dsf_colour == lights.RED or dsf_type in (0x02, 0x18)) else "reverselightcolor"
         return 0, inv_scale, fl.glow_color(cname), (0.0, 0.0, 0.0), 0.0
     if t in ("brinl", "brinr"):
-        return 0, inv_scale, fl.glow_color("brakecolor"), (0.0, 0.0, 0.0), 0.0
+        # Forza FH1 brinl/brinr: BrakeColor * lerp(brake, indicator, ind_mode) -> 0 during
+        # daytime running (research/forza-lenses-re.md §2). Pass run_frac so combined DSF
+        # slots (0x19/0x1A, fallback 0x18; run_frac=0.2) stay off at lvl=0.2 (#1047).
+        return 0, inv_scale, fl.glow_color("brakecolor"), (0.0, 0.0, 0.0), run_frac
     return 0, inv_scale, fl.glow_color(fr._FH1_SIMPLE_GLOW[t][0]), (0.0, 0.0, 0.0), 0.0
 
 
@@ -1112,6 +1121,13 @@ def _resolve_backing_glow(
     if inv_scale <= 0.0:
         return 0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
     t = technique.lower()
+    if t == "white_brake":
+        # Decoded FH1 & FM4 shaders_v16.fxobj p0 (0.000000 max error vs Xenos emulator):
+        # no additive emission; swaps diffuse tint from (1,1,1) to WhiteBrakeColor when braking.
+        wc = fl.glow_color("whitebrakecolor")
+        if max(wc) <= 0.0:
+            return 0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
+        return 3, inv_scale, wc, (0.0, 0.0, 0.0), run_frac
     if fm4 and t in fr._FM4_GLOW:
         return _resolve_fm4_glow(t, fl, dsf_type, dsf_colour, inv_scale, run_frac)
     if not fm4 and fr.is_forza_emitter(t, fm4=False):
