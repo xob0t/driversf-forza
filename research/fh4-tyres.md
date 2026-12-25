@@ -821,3 +821,90 @@ The packed trial, direct source comparison and contact sheets are in
 Forcing the Eagle from exterior L1 and nearest full L3 to L4 on both
 removed the side split and reproduced all 11,583,488 bytes of a fresh
 coarse control (`dispatch_retry.log`). No ride height or hub pose edits.
+
+## Static ride height, nominal hub spacing and body rake (`#936`, confirmed static)
+
+### ForzaTech showroom and 1g equilibrium (`FH1 default.xex`)
+
+Disassembly of `FH1 default.xex` showroom placement
+(`0x8265BE18..0x8265CF30`) and driving suspension initialization
+(`0x82BF6904`, `0x82D32B10`, `0x82D33530`, `0x82D2EC70`) proves that
+both showroom and 1g static equilibrium place wheels at the same
+body-local position (`out/loaded936/report.md`):
+
+- **Nominal tyre radius** (`0x8265C5D8..0x8265C628`):
+  `R_nom = 0.0127 * WheelDiameterIN + 0.01 * W_nom * Aspect`.
+- **Ride height** (`0x8265C798`, `0x8265C8C0`): `List_SpringDamperPhysics.DefRideHeight`
+  via stock `List_UpgradeSpringDamper` (`IsStock = 1`), falling back to
+  `Data_CarBody.ModelFrontStockRideHeight` / `ModelRearStockRideHeight`.
+  In driving physics `0x82D33530` solves a 2x2 spring preload (`wheel+0x35c`)
+  so static 1g equilibrium sits at `DefRideHeight` with zero extra sag.
+- **Body-local hub coordinates** (`0x8265CCE4..0x8265CD70`):
+  `X = ±(T_axle - W_nom) / 2 + B_x` (always nominal `W_nom`, even when
+  morphed tyre meshes remain unscaled),
+  `Y = B_y + R_nom - DefRideHeight` (`+B_y`, confirmed in both showroom
+  `vaddfp128` at `0x8265CD64` and driving scalar `fadds`/`fmadds` at
+  `0x82D32B88..0x82D32BCC`),
+  `Z = ±WB / 2 + B_z`.
+- **Body rake** (`0x8265CC8C..0x8265CCD0`): body world orientation is
+  pitched along `(0, H_f - H_r, WB)`.
+- **Legacy `CarTrackOffsets`** (`0x8265CC50`): across all 130 nonzero
+  axles of the 79 FH4 cars carrying legacy `CarTrackOffsets` rows, both
+  signs degrade LOD0 arch alignment at `(T - W_nom)/2 + Y_def`
+  (`-offset`: 49 improved vs 81 worsened, fender-protruding axles
+  `11 -> 47`, `paint` crossings `0 -> 4`; `+offset`: 43 improved vs 87
+  worsened, `|lat|` 27 vs 102, `paint 0 -> 1`). Keep `CarTrackOffsets`
+  ignored for FH4.
+
+### 759-car FH4 tyre-to-body crossing sweep (`out/rake936/report.md`)
+
+Across all 759 FH4 stock cars (3,040 corners including 6x6 middle
+axles), moving from saved `CarScene` spindle `Y` + measured equal-axle
+width (`base`) to `(T - W_nom)/2` + `Y_def = B_y + R_nom - DefRideHeight`
+cuts crossings across every category:
+
+- Any crossing: `219 -> 178` cars (`-41`), `593 -> 462` corners (`-131`).
+- Outboard half: `143 -> 113` cars (`-30`), `381 -> 295` corners (`-86`).
+- Painted exterior body: `39 -> 16` cars (`-23`, `-59%`), `89 -> 42`
+  corners (`-47`, `-53%`); outboard painted body `30 -> 13` cars
+  (`33 -> 13` vs nominal X + `saved_y`).
+- All three `span936` paint-crossing blockers (`POR_356CEmory_64`,
+  `FOR_Capri_HE_74`, `TOY_LandCruiserArctic_16`) plus
+  `FOR_RoadsterBJ_32`, `REN_Clio197_07`, `BMW_M3E30_91` and
+  `FOR_RangerRaptor_19` clear painted/body crossings. All 9
+  `saved_LF_Y == 0` cars have zero painted crossings. Zero regular
+  production road cars gain an outboard painted crossing (all 11
+  outboard new paint hits are factory-slammed, wide-track `_HE_`,
+  `_RETAIL_`, `WP`, `Hoonigan` or drift variants; 5 of the 11 clear to
+  zero under Forza's `StaticCamber`).
+
+### DSF rake requirement (`Driver.exe` 1.04 + 150 vanilla hosts)
+
+- **150 vanilla hosts** (`out/rake936/vanilla_rake_survey.log`,
+  `vanilla_body_rake.log`): among the 140 four-wheel hosts,
+  `hub_y - mesh_r` agrees between front and rear within `0.5 mm` on 94,
+  `2 mm` on 120, `5 mm` on 129, `10 mm` on 134, and `20 mm` on all 140
+  (`p50 = 0.00 mm`). All 13 classic staggered supercars keep
+  `hub_y_f - hub_y_r == R_f - R_r` (`|d_bot| <= 1.97 mm`) and author
+  rake directly into the body mesh (e.g. host 210 Countach has
+  `-110.4 mm` sill slope with `-0.79 mm` tyre-bottom delta).
+- **`Driver.exe` 1.04** (`out/rake936/dsf_rake_analysis.md`):
+  `0088F550` / `0088F595` computes the single scalar ground height
+  `spec + 0x48F0 = R_0 - hub_0.y` from **slot 0 only** (11 call sites +
+  35 direct reads: spawn `00749C0A`/`0082F60A`, cameras
+  `005B7858`/`0088DF80`, shadow/ground contact `00872353`, undercarriage
+  `008A9300`), and static/preview rendering (`008A7E00`) + offline
+  `car_render.py` apply no chassis pitch. Leaving unequal tyre bottoms
+  would spawn one axle up to 80–92 mm underground or floating and tilt
+  cameras up to `±1.7°`.
+- **Rigid axle-height pivot**: for the 492/759 stock FH4 cars with
+  `|H_f - H_r| > 0.5 mm` (`-80.0 mm` on `FOR_RoadsterBJ_32` to
+  `+92.0 mm` on `HON_TrophyTruck_15`, `|theta| <= 1.772°`), pitching all
+  non-wheel body-frame geometry, gauges, exterior backing, popup tracks
+  and 6x6 `middle_z` around the axle-height midpoint
+  `(0, B_y + (R_f + R_r)/2 - (H_f + H_r)/2, mid_z)` by
+  `theta = atan2(H_r - H_f, WB)` with `WB' = hypot(WB, H_r - H_f)` keeps
+  tyre bottoms strictly level (`Y_bot_f == Y_bot_r`), avoids the
+  `R * sin(theta)` longitudinal arch shift of a ground-plane pivot (up
+  to `13.53 mm`), and bounds hub-to-arch residual to `<= 0.935 mm`
+  longitudinal and `<= 0.014 mm` vertical across all 759 cars.

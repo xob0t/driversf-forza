@@ -185,11 +185,15 @@ class CarDims:
     tyre_centre: tuple[float, float, float] = (0.0, 0.0, 0.0)
     # FH4 LM/RM spindle outer track and longitudinal position in model space.
     middle_axle: tuple[float, float] | None = None
+    # Nominal tyre widths used by ForzaTech (FH1 0x8265CD20) to anchor hubs at
+    # (TrackOuter - W_nom) / 2 even when the drawn wheel mesh stays unscaled (None on FM4/FH1).
+    anchor_front_width: float | None = None
+    anchor_rear_width: float | None = None
 
     @property
     def track(self) -> float:
-        """Hub to hub, at the model's tyre width (convert scales the wheel to Data_Car's)."""
-        return self.track_outer - self.tyre_width
+        """Hub to hub, using the nominal anchor width when set, else the model's tyre width."""
+        return self.track_outer - (self.anchor_front_width or self.tyre_width)
 
 
 def _tyre_bounds(wheel_sections) -> tuple[tuple[float, float, float], tuple[float, float, float]]:

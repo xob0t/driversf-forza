@@ -201,6 +201,40 @@ class Stock(unittest.TestCase):
         with fh4_db.connect(self.db) as db:
             self.assertIsNone(fh4_db.axle_layout(db, 424).middle_z)
 
+    def test_axle_layout_reads_mid_y_and_def_ride_height_over_model_fallback(self):
+        self.add_body_geometry()
+        self.sql("""
+            ALTER TABLE Data_CarBody ADD COLUMN BottomCenterWheelbasePosy;
+            ALTER TABLE Data_CarBody ADD COLUMN ModelFrontStockRideHeight;
+            ALTER TABLE Data_CarBody ADD COLUMN ModelRearStockRideHeight;
+            UPDATE Data_CarBody SET BottomCenterWheelbasePosy=-0.045,
+                ModelFrontStockRideHeight=0.165, ModelRearStockRideHeight=0.180 WHERE Id=1;
+        """)
+        with fh4_db.connect(self.db) as db:
+            layout = fh4_db.axle_layout(db, 424)
+            self.assertAlmostEqual(layout.mid_y, -0.045)
+            self.assertEqual((layout.front_ride_height, layout.rear_ride_height), (0.165, 0.180))
+        self.sql("""
+            CREATE TABLE List_UpgradeSpringDamper(Ordinal,IsStock,FrontSpringDamperPhysicsID,RearSpringDamperPhysicsID);
+            CREATE TABLE List_SpringDamperPhysics(SpringDamperPhysicsID,DefRideHeight);
+            INSERT INTO List_SpringDamperPhysics VALUES (10, 0.140), (20, 0.220);
+            INSERT INTO List_UpgradeSpringDamper VALUES (424, 1, 10, 20), (424, 0, 10, 10);
+        """)
+        with fh4_db.connect(self.db) as db:
+            layout = fh4_db.axle_layout(db, 424)
+            self.assertEqual((layout.front_ride_height, layout.rear_ride_height), (0.140, 0.220))
+        self.sql("UPDATE List_SpringDamperPhysics SET DefRideHeight=NULL WHERE SpringDamperPhysicsID=20")
+        with fh4_db.connect(self.db) as db:
+            layout = fh4_db.axle_layout(db, 424)
+            self.assertEqual((layout.front_ride_height, layout.rear_ride_height), (0.140, 0.180))
+        self.sql("UPDATE List_SpringDamperPhysics SET DefRideHeight=0 WHERE SpringDamperPhysicsID=10")
+        with fh4_db.connect(self.db) as db, self.assertRaisesRegex(ValueError, "ride heights"):
+            fh4_db.axle_layout(db, 424)
+        self.sql("UPDATE List_SpringDamperPhysics SET DefRideHeight=0.140 WHERE SpringDamperPhysicsID=10")
+        self.sql("INSERT INTO List_UpgradeSpringDamper VALUES (424, 1, 10, 20)")
+        with fh4_db.connect(self.db) as db, self.assertRaisesRegex(ValueError, "one stock"):
+            fh4_db.axle_layout(db, 424)
+
     def test_partial_export_rejects_stale_year_or_either_tyre_before_reading_scene(self):
         self.add_body_geometry()
         spec = self.spec("--db", str(self.db))
