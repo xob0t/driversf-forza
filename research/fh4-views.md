@@ -900,6 +900,119 @@ chrome-only front and `metalPainted_001` rear bumper returns (no
 components; `FER_F142_10` open/mixed mask-8 fender returns; and
 closed paint-only, chrome-only or trim-only bumper returns.
 
+## Cockpit `backfacingGeo` with real `MATI` parents (confirmed static + runtime, #937)
+
+`fh4.role()` previously dropped every mesh whose DCC material slot stem
+(`Tag.Name` metadata in `.modelbin`) was `backfacingGeo`. In Forza's
+`MaterialSystemObject`, however, the slot name is only an author-assigned
+slot label; the actual shader and material properties come from the
+`MATI` blob's parent `.materialbin` path inside the serialized material
+instance (`MaterialInstance.stream`).
+
+Across all 759 stock FH4 player scenes (2,761 cockpit LOD0 draws on 600
+cars whose slot stem is `backfacingGeo`, `out/survey937/meta.jsonl`):
+
+| Category (`MATI` parent / pass / shader) | Draws | Cars | Outcome |
+| --- | ---: | ---: | --- |
+| `specificuse/backfacinggeo.materialbin` (`simplediffuse`, 0x11) | 2,598 | 587 | Rejected (true cavity backing; includes all 19/19 covered `mirrorBase` losses) |
+| `interior_donotuse/backfacinggeo.materialbin` (`zeroblack`, 0x11) | 1 | 1 | Rejected (true cavity backing) |
+| `specificuse/zeroblack.materialbin` (`simplediffuse`, 0x11) | 60 | 46 | Rejected (cavity backing) |
+| `specificuse/frame.materialbin` (`simplediffuse`, 0x11) | 24 | 15 | Rejected (cavity backing; 0/24 front-visible in cockpit) |
+| Non-opaque passes (`0x38` cutout decals: 8; `0x3c` glass: 1) | 9 | 6 | Rejected (`render_pass != 0x11`) |
+| Real `MATI` parent, `0x11`, unresolved swatch & non-chrome metal | 15 | 10 | Rejected (avoids unresolved white fallback) |
+| **Real `MATI` parent, `0x11`, resolved colour or `chrome`** | **54** | **31** | **Recovered in cockpit only (34,147 source tris)** |
+
+The 2,683 draws with shader in `{"simplediffuse", "zeroblack"}` match
+the four backing parents (`specificuse/backfacinggeo.materialbin`,
+`interior_donotuse/backfacinggeo.materialbin`,
+`specificuse/zeroblack.materialbin`, `specificuse/frame.materialbin`)
+1-to-1 with zero exceptions across all 759 cars.
+
+For cockpit LOD0 draws (`driver=True`) with slot stem `backfacingGeo`,
+opaque pass `0x11`, a `MATI` parent filename stem outside
+`BACKING_PARENTS = {"backfacinggeo", "zeroblack", "frame"}` (matching the
+four backing library paths 1-to-1 across all 759 cars), and a shader
+(case-insensitive) outside `BACKING_SHADERS = {"simplediffuse", "zeroblack"}`,
+`fh4.cockpit_backfacing_role()` resolves:
+
+- `chrome` on exterior cockpit sections (`forza_materials.is_cockpit_exterior(section_name(kind, part))`)
+  directly to `"chrome"` (routed to `GLOBAL_LOD_Chrome` by `CockpitBinding.material()`,
+  with unit-square placeholder UVs so `Sheets.uv()` neither allocates an
+  unused white swatch nor records `"backfacinggeo"` as unresolved);
+- otherwise requires a resolved `swatch()` (keeping unresolved non-chrome
+  metals and any unresolved cabin `chrome` rejected so they never fall back
+  to flat white), mapping `blackglass`/`gls_limotint` to `"black_glass"` and
+  delegating all other materials to `fallback_role()`.
+
+Notable recoveries among the 54 draws / 31 cars:
+
+- `ACU_RSXTypeS_02` and `POR_MecanTurbo_15`: complete `mirrorBaseL/R`
+  (`exterior_plastic/plastic_rgh.materialbin`, `ch2diffnormglossalphaemissive`),
+  separated cleanly from all 19/19 covered `specificuse/backfacinggeo.materialbin`
+  `mirrorBase` losses (e.g. `HON_CivicTypeR_18`).
+- `AST_One77_10`: all six `InteriorWindows` opaque trims (`glass*Int`,
+  `specificuse/blackglass.materialbin`, `int_simplediffuse`).
+- `HOL_CommodoreVK_85`: `Dash/dashStructure_a_LODS0` (2,287 tris,
+  `interior_plastic/plastic_textured_001.materialbin`,
+  `int_ch2_simplenormalao_glossvar_001`), restoring the entire missing
+  dashboard pad and instrument binnacle surround.
+- `NIS_SilviaK_92`: `Doors/doorR_a_LODS0` corner weatherstrip
+  (`exterior_misc/rubbertrim.materialbin`) and `Dash/dash_a_LODS0`
+  (`exterior_plastic/plastic_smooth.materialbin`), while all of its
+  `specificuse/backfacinggeo.materialbin` draws remain rejected.
+
+Recovered draws stay cockpit-only (`lods = []`), pass through
+`fh4_doors.door_origin` so door-mounted trims keep `DoorSection`
+ownership, and are deferred until after the exterior `read_parts` loop
+so solid swatch indices in `Sheets.cells` never shift exterior UVs
+(keeping `kind 0`, `kind 2`, `kind 3` and `picture.dds` byte-identical
+even when a cockpit attachment such as `AST_One77_10`'s
+`InteriorWindows` precedes exterior attachments).
+
+Matched paired builds against `bfad3cd3` in `out/verify937/{before,after}`:
+
+| FH4 car | Host | `k0` / `k2` / garage | `k1` visible tris | `k1` MDXN | Rest / Left / Right RGB diff px |
+| --- | ---: | --- | ---: | ---: | --- |
+| `ACU_RSXTypeS_02` | 274 | SAME / SAME / SAME | 52,403 → 52,688 (+285) | +8,192 B | 1,551 / 686 / 402 |
+| `POR_MecanTurbo_15` | 223 | SAME / SAME / SAME | 51,167 → 51,873 (+706) | +18,432 B | 97 / 136 / 152 |
+| `AST_One77_10` | 134 | SAME / SAME / SAME | 61,079 → 61,662 (+583) | +18,432 B | 49 / 70 / 5 |
+| `HOL_CommodoreVK_85` | 179 | SAME / SAME / SAME | 65,469 → 63,005 (−2,464) | −55,296 B | 49,264 / 70,182 / 17,773 (+433/+91/+203 opaque) |
+| `NIS_SilviaK_92` | 229 | SAME / SAME / SAME | 58,808 → 58,937 (+129) | +4,096 B | 3,267 / 620 / 2,716 |
+| `HON_CivicTypeR_18` (control) | 274 | SAME / SAME / SAME | 52,186 → 52,186 (+0) | +0 B | 0 / 0 / 0 (`k1` byte-identical) |
+
+Note on `HOL_CommodoreVK_85`: restoring the solid 2,287-tri dashboard
+shell occludes behind-the-dash cabin/firewall geometry during
+`visible_triangles`, reducing final `k1` triangle count by 2,464 and
+`k1` MDXN by 55,296 B while filling 433 previously see-through rest
+pixels.
+
+Paired headless VM verification (`vm1-20261225-193724` before vs
+`vm1-20261225-194804` after, `ProbeIds 304,305,306,307,308`,
+`Palette 0`, `ShotSeconds 3`, both `stage=finished`, `crashed=False`):
+
+- `ACU_RSXTypeS_02` (304, `observe-04.png` before vs `observe-04.png`
+  after): road see-through under the left mirror housing is closed by
+  the solid black `plastic_rgh` `mirrorBaseL` mount in DriverEye.
+- `POR_MecanTurbo_15` (305, `observe-09.png` before vs `observe-08.png`
+  after): left `mirrorBaseL` stalk connects the mirror housing solidly
+  to the door sill in DriverEye.
+- `AST_One77_10` (306, `observe-16.png` before vs `observe-13.png`
+  after): `glassLFInt` `blackglass` corner trim closes cleanly in
+  DriverEye with zero occlusion or flicker.
+- `HOL_CommodoreVK_85` (307, `observe-18.png` after) and
+  `NIS_SilviaK_92` (308, `observe-22.png` after): restored dashboard pad
+  and right-door `rubbertrim` corner seal render cleanly in DriverEye
+  (`vm1-20261225-193724` timed out at `id 307: requesting` after slow
+  mid-run VM frames; paired before/after crops for all five cars are
+  also verified in packed physical DriverEye renders).
+
+Remaining open under #937: the 15 unresolved non-chrome metal
+`backfacingGeo` draws on 10 cars (which lack a decoded metallic albedo
+constant in `swatch()`, e.g. `PLY_AtomicPunkBJ_59` exposed engine
+`metal_anodized`, `AUD_TypeD_39` `metal_smooth`), plus non-`backfacingGeo`
+cockpit drop paths (`gls_clear` opaque `0x11` slots, window overlays and
+cockpit damage).
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular

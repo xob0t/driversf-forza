@@ -32,6 +32,9 @@ from dsfforza.convert import (
     fh4_paint,
     paint,
 )
+from dsfforza.convert import (
+    forza_materials as fm,
+)
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.fh4_dials import DialSection, GaugeCover, PrivateGauge
 from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
@@ -159,11 +162,14 @@ class Library:
         def load(instance, blob):
             instance.name = blob.metadata[ns["Tag"].Name].read_string()
             instance.params = ns["MaterialSystemObject"]()
+            instance.parent_material = None
             # Empty slots (ErrorShader, wheel_badge2) have a name but no
             # material bundle. Report them as unresolved like other absent swatches.
             if not blob.stream._stream.getvalue():
                 instance.params.shader_name = ""
                 return
+            if instance.name.lower().split("|")[0] == "backfacinggeo":
+                instance.parent_material = _parent_material(ns, blob.stream)
             instance.params.deserialize(blob.stream)
 
         return load
@@ -718,6 +724,60 @@ def role(kind, part, mat, *, sheets=None):
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
     return ROLES.get(name) or fallback_role(kind, part, mat, sheets)
+
+
+# FH4 specificuse/ and interior_donotuse/ cavity-backing library materials
+# (confirmed-static across all 759 stock player scenes, research/fh4-views.md).
+# Every simplediffuse / zeroblack draw on a backfacingGeo slot inherits from
+# these backing materials; other MATI parents are real authored surface
+# materials whose DCC slot happened to be named backfacingGeo.
+BACKING_PARENTS = frozenset({"backfacinggeo", "zeroblack", "frame"})
+BACKING_SHADERS = frozenset({"simplediffuse", "zeroblack"})
+
+
+def _parent_material(ns, stream):
+    start = stream.tell()
+    bundle = ns["Bundle"]()
+    bundle.deserialize(stream)
+    stream.seek(start)
+    blobs = bundle.blobs[ns["Tag"].MATI] or bundle.blobs[ns["Tag"].MATL]
+    if not blobs:
+        return None
+    return blobs[0].stream.read_7bit_string()
+
+
+def cockpit_backfacing_role(kind, part, mesh, mat, *, sheets=None):
+    """Recover cockpit-only opaque draws whose DCC slot is named backfacingGeo
+    but whose MATI parent is a real authored surface material (research/fh4-views.md)."""
+    if mesh.render_pass != 0x11 or mat.name.lower().split("|")[0] != "backfacinggeo":
+        return None
+    parent = getattr(mat, "parent_material", None)
+    if not parent:
+        return None
+    stem = parent.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".materialbin")
+    shader = (mat.params.shader_name or "").lower()
+    if stem in BACKING_PARENTS or shader in BACKING_SHADERS:
+        return None
+    if stem == "chrome" and fm.is_cockpit_exterior(section_name(kind, part)):
+        return "chrome"
+    # Require a resolved diffuse swatch so bare-metal shaders without a colour
+    # decoder (ext_simplemetal / m_ch2normglossalphaemissive) never fall back to white.
+    if sheets is None or swatch(sheets.ns, mat) is None:
+        return None
+    if stem in ("blackglass", "gls_limotint"):
+        return "black_glass"
+    return fallback_role(kind, part, mat, sheets)
+
+
+def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
+    insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
+    tech = "window" if insert else role(kind, part, mat, sheets=sheets)
+    if not tech and driver:
+        # Keep exterior draws (lods) untouched so damage panels and fh4_backing stay intact.
+        tech = cockpit_backfacing_role(kind, part, mesh, mat, sheets=sheets)
+        if tech:
+            return tech, [], True
+    return tech, lods, False
 
 
 def fallback_role(kind, part, mat, sheets):
@@ -1935,7 +1995,7 @@ def heater_geometry(xyz, normals, indices, uv, mask, tiling, *, cutout=False):
     return tiled_uv(xyz, normals, indices, np.asarray(uv, dtype=float))
 
 
-def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, decoded=None):
+def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, chrome=False, decoded=None):
     xyz, nrm, start, indices = decoded if decoded is not None else decode(model, mesh, shift)
     opacity = mat.params.parameters.get(OPACITY)
     heater = False
@@ -1961,7 +2021,11 @@ def mesh_data(model, mesh, mat, part, shift, sheets, *, lamp_lens=False, decoded
             samples = source
         else:
             xyz, nrm, indices, samples = tiled_uv(xyz, nrm, indices, source)
-    if mat.params.shader_name == WINDSCREEN_LIVERY and opaque_banner(mat):
+    if chrome:
+        # Cockpit exterior chrome routes to GLOBAL_LOD_Chrome (CHROME_UV); keep UVs in
+        # [0, 1]^2 without allocating an unused white swatch or flagging unresolved.
+        uv = [(0.5, 0.5)] * len(xyz)
+    elif mat.params.shader_name == WINDSCREEN_LIVERY and opaque_banner(mat):
         stored = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
         colour = banner_colour(sheets, mat.params.parameters, stored[indices])
         if colour is None:
@@ -2027,6 +2091,39 @@ class _DriverMeshes:
                 add(self.cabin, "glassgaugepod_fh4", 0, "glass", pod.vertices, pod.indices)
 
 
+def _fork_rear_wheel(sections, *, shared, kind):
+    if shared and kind == "Brakes" and "rear_wheel" not in sections:
+        # The common rim and tyre precede both rotors. Fork their
+        # lists before the first brake, even if only LF is present.
+        wheel = sections["wheel"]
+        sections["rear_wheel"] = replace(
+            wheel,
+            lod_vertices=wheel.lod_vertices.copy(),
+            lod0_vertices=wheel.lod0_vertices.copy(),
+            subsections=wheel.subsections.copy(),
+        )
+
+
+def _door_origin(bindings, door_bones, kind, model, mesh, part, mat, *, dial=None):
+    if dial is not None:
+        return None
+    if door_bones is not None:
+        return fh4_doors.door_origin(bindings, kind, model, mesh, part, mat)
+    return fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
+
+
+def _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones):
+    for kind, part, mat, name, tech, model, mesh, shift in deferred_cockpit:
+        xyz, vertices, indices, heater = mesh_data(model, mesh, mat, part, shift, sheets, chrome=tech == "chrome")
+        if not len(indices) or (kind == "Dash" and detached_dash(xyz, indices, hubs)):
+            continue
+        origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat)
+        section, material = driver_binding(
+            kind, part, mat, name, "cockpit_badge" if heater else tech, render_pass=mesh.render_pass
+        )
+        driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin)
+
+
 def read_parts(
     lib,
     scene,
@@ -2047,6 +2144,7 @@ def read_parts(
 ):
     displays = []
     driver_meshes = _DriverMeshes(cabin)
+    deferred_cockpit = []
     backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
@@ -2060,23 +2158,17 @@ def read_parts(
         kind, model, mask, shift, rear = parts.pop()
         backing_section = PANELS[kind.casefold()] if kind in fh4_backing.BUMPER_ROLES else "body"
         first = len(getattr(sections.get(backing_section), "subsections", ()))
-        if shared and kind == "Brakes" and "rear_wheel" not in sections:
-            # The common rim and tyre precede both rotors. Fork their
-            # lists before the first brake, even if only LF is present.
-            wheel = sections["wheel"]
-            sections["rear_wheel"] = replace(
-                wheel,
-                lod_vertices=wheel.lod_vertices.copy(),
-                lod0_vertices=wheel.lod0_vertices.copy(),
-                subsections=wheel.subsections.copy(),
-            )
+        _fork_rear_wheel(sections, shared=shared, kind=kind)
         for mesh, part, mat, lods, driver in selected_meshes(kind, model, mask, panes):
             name = "rear_wheel" if rear else section_for_mesh(kind, part, model, mesh, pivots, articulated=has_clips)
-            insert = lods and kind == "Windows" and part in inserts and mat.params.shader_name == "int_simpleglass"
-            tech = "window" if insert else role(kind, part, mat, sheets=sheets)
+            tech, lods, deferred = _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets)
             if panels and kind in ("Windows", "InteriorWindows") and tech == "window":
                 name = panels.get(pane_position(part, mat.params.shader_name), name)
             if not tech or tech.startswith("blur"):
+                continue
+            if deferred:
+                # Emit after exterior draws so exterior swatch cell indices stay byte-identical.
+                deferred_cockpit.append((kind, part, mat, name, tech, model, mesh, shift))
                 continue
             # Save UV0 before the sheet maps it to a generic interior swatch.
             digital = (
@@ -2106,13 +2198,7 @@ def read_parts(
                 if private and indices is decoded[3] and len(xyz) == len(decoded[0])
                 else None
             )
-            origin = (
-                None
-                if dial is not None
-                else fh4_doors.door_origin(bindings, kind, model, mesh, part, mat)
-                if door_bones is not None
-                else fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
-            )
+            origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat, dial=dial)
             if tech.startswith("indicator_") and "|" in mesh.name:
                 for side, used, local in indicator_faces(xyz, indices):
                     subset = [vertices[i] for i in used]
@@ -2142,6 +2228,7 @@ def read_parts(
                     uv = np.asarray(model.uvs[0][start : start + len(xyz)])
                     displays.append((section, cabin[section].subsections[-1], uv, indices))
         backing.extend(fh4_backing.collect(kind, model, mask, sections.get(backing_section), first))
+    _emit_deferred_cockpit(deferred_cockpit, driver_meshes, sheets, hubs, bindings, door_bones)
     driver_meshes.finish()
     return displays
 
