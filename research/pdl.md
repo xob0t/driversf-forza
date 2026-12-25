@@ -342,9 +342,10 @@ build (`out/build/work`), this produced:
 
 ### Host-free single-box panel PDL generation (`#903`, confirmed-static)
 
-Auditing all 2,832 single-box (`0x900`) type-1 panels across the 150 vanilla
-UPVHs against their intact MODL part-0 vertices establishes the exact geometric
-rule vanilla's exporter uses:
+Auditing all 2,832 single-primitive type-1 panels (`2,827` `0x900` boxes + `1`
+`0x21600` ramp box + `4` `0x901` cylinders) across the 150 vanilla UPVHs against
+their intact MODL part-0 vertices establishes the exact geometric rule vanilla's
+exporter uses:
 
 - **Primitive frame:** **2,832 / 2,832 (100%)** have `|t_prim| <= 0.1 mm`
   (the rigid-body origin IS the box centre, `bodies +0x30 = -(c @ R_body)`);

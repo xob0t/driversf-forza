@@ -542,7 +542,7 @@ def pdl_volume(data, at: int) -> float | None:
             total += (4.0 / 3.0) * math.pi * (e0**3)
         else:
             return None
-    return total
+    return total if math.isfinite(total) else None
 
 
 def panel_body_mass(data, at: int) -> float | None:
@@ -555,29 +555,52 @@ def panel_body_mass(data, at: int) -> float | None:
     return max(BODY_MIN_MASS, BODY_DENSITY * vol)
 
 
+def _valid_f32_inertia(vals: tuple[float, float, float]) -> bool:
+    """True when every inertia component packs to a strictly positive finite float32
+    whose float32 reciprocal (`Driver.exe 00BD1B70` unchecked `divss 1.0f / I_a`) is
+    also finite."""
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        for v in vals:
+            if not math.isfinite(v) or v <= 0.0:
+                return False
+            f32 = np.float32(v)
+            if not np.isfinite(f32) or f32 <= np.float32(0.0) or not np.isfinite(np.float32(1.0) / f32):
+                return False
+    return True
+
+
 def panel_box_inertia(data, at: int, mass: float) -> tuple[float, float, float] | None:
     """Exact solid-cuboid principal inertia in the body frame for a single-box PDL
     model: diag(R_prim^T * diag(m/3 * (ej^2 + ek^2)) * R_prim). Verified on all
     2,738/2,738 vanilla single-box panels to < 2%, including flat zero-thickness
     glass panes where one half-extent is 0 (research/pdl.md)."""
-    if mass <= 0.0 or data[at + 12] != 1:
+    if not math.isfinite(mass) or mass <= 0.0 or data[at + 12] != 1:
         return None
     p = at + 0x10
     if data[p + 0x44] != PDL_SHAPE_BOX:
         return None
     ex, ey, ez = struct.unpack_from("<3f", data, p + 0x50)
-    if ex < 0.0 or ey < 0.0 or ez < 0.0 or (ex > 0.0) + (ey > 0.0) + (ez > 0.0) < 2:
+    if (
+        not (math.isfinite(ex) and math.isfinite(ey) and math.isfinite(ez))
+        or ex < 0.0
+        or ey < 0.0
+        or ez < 0.0
+        or (ex > 0.0) + (ey > 0.0) + (ez > 0.0) < 2
+    ):
+        return None
+    r = np.array(struct.unpack_from("<12f", data, p), dtype=float).reshape(3, 4)[:, :3]
+    if not np.all(np.isfinite(r)):
         return None
     c = mass / 3.0
     i_local = np.diag([c * (ey * ey + ez * ez), c * (ex * ex + ez * ez), c * (ex * ex + ey * ey)])
-    r = np.array(struct.unpack_from("<12f", data, p), dtype=float).reshape(3, 4)[:, :3]
     i_body = r.T @ i_local @ r
-    return (float(i_body[0, 0]), float(i_body[1, 1]), float(i_body[2, 2]))
+    vals = (float(i_body[0, 0]), float(i_body[1, 1]), float(i_body[2, 2]))
+    return vals if _valid_f32_inertia(vals) else None
 
 
 def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
     """Andrew's monotone chain 2D convex hull over an (N, 2) float array."""
-    uniq = np.unique(np.round(pts, 5), axis=0)
+    uniq = np.unique(pts, axis=0)
     if len(uniq) < 3:
         return uniq
 
@@ -608,7 +631,7 @@ def pure_x_obb(points) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     p = np.asarray(points, dtype=float).reshape(-1, 3)
     hull = _convex_hull_2d(p[:, 1:3])
     best_theta = 0.0
-    if len(hull) >= 3:
+    if len(hull) >= 2:
         edges = np.roll(hull, -1, axis=0) - hull
         best_area = math.inf
         quarter_pi = math.pi * 0.25 + 1e-9
@@ -633,7 +656,11 @@ def pure_x_obb(points) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rot_p = p @ r_body
     lo, hi = rot_p.min(axis=0), rot_p.max(axis=0)
     mid_body = (lo + hi) * 0.5
-    return r_body, mid_body @ r_body.T, (hi - lo) * 0.5
+    ext = (hi - lo) * 0.5
+    scale = float(np.max(np.abs(rot_p)))
+    if math.isfinite(scale):
+        ext = np.where(ext <= 1e-12 * max(1.0, scale), 0.0, ext)
+    return r_body, mid_body @ r_body.T, ext
 
 
 def panel_box_from_points(points, *, tilted: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
@@ -653,6 +680,46 @@ def panel_box_from_points(points, *, tilted: bool = False) -> tuple[np.ndarray, 
     return np.eye(3, dtype=float), (lo + hi) * 0.5, (hi - lo) * 0.5
 
 
+def _validated_single_box(
+    box: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float], float, tuple[float, float, float]] | None:
+    """Validate `(R_body, center_car, half_extents)` and precompute float32-safe
+    `(r32, pos32, (ex, ey, ez), mass, inertia)` before mutating any UPVH buffer."""
+    r_arr = np.asarray(box[0], dtype=float)
+    c_arr = np.asarray(box[1], dtype=float)
+    e_arr = np.asarray(box[2], dtype=float)
+    if (
+        r_arr.shape != (3, 3)
+        or c_arr.shape != (3,)
+        or e_arr.shape != (3,)
+        or not (np.all(np.isfinite(r_arr)) and np.all(np.isfinite(c_arr)) and np.all(np.isfinite(e_arr)))
+    ):
+        return None
+    with np.errstate(over="ignore", under="ignore"):
+        r32 = np.asarray(r_arr, dtype=np.float32)
+        pos32 = np.asarray(-(c_arr @ r_arr), dtype=np.float32)
+        e32 = np.asarray(e_arr, dtype=np.float32)
+    if not (np.all(np.isfinite(r32)) and np.all(np.isfinite(pos32)) and np.all(np.isfinite(e32))):
+        return None
+    ex, ey, ez = (float(e32[0]), float(e32[1]), float(e32[2]))
+    if ex < 0.0 or ey < 0.0 or ez < 0.0 or (ex > 0.0) + (ey > 0.0) + (ez > 0.0) < 2:
+        return None
+    mass = max(BODY_MIN_MASS, BODY_DENSITY * (8.0 * ex * ey * ez))
+    with np.errstate(over="ignore", under="ignore"):
+        mass_ok = math.isfinite(mass) and bool(np.isfinite(np.float32(mass)))
+    if not mass_ok:
+        return None
+    c = mass / 3.0
+    inertia = (
+        float(c * (ey * ey + ez * ez)),
+        float(c * (ex * ex + ez * ez)),
+        float(c * (ex * ex + ey * ey)),
+    )
+    if not _valid_f32_inertia(inertia):
+        return None
+    return r32, pos32, (ex, ey, ez), mass, inertia
+
+
 def write_single_box_panel(
     out: bytearray,
     body_at: int,
@@ -666,32 +733,34 @@ def write_single_box_panel(
     Matches vanilla's exact invariants: `t_prim == 0` and `R_prim == I` (2,832/2,832
     vanilla single-box panels), `bodies +0x30 = -(center_car @ R_body)`, `00BD5200`
     car-space bounding radius, `mass = max(5.0, 20.0 * 8*ex*ey*ez)` (3,462/3,462),
-    and solid-cuboid principal inertia (2,738/2,738). Returns `(mass, inertia)` or
-    None when fewer than two box extents are positive."""
-    r_body, center_car, half_extents = box
-    ex, ey, ez = (float(half_extents[0]), float(half_extents[1]), float(half_extents[2]))
-    if (ex > 0.0) + (ey > 0.0) + (ez > 0.0) < 2:
+    and solid-cuboid principal inertia (2,738/2,738). Validates all inputs and
+    float32 mass/inertia before mutating `out`; returns `(mass, inertia)` or None
+    leaving `out` untouched."""
+    if out[coll_at + 12] != 1 or out[coll_at + 0x10 + 0x44] != PDL_SHAPE_BOX:
         return None
-    pos_body = -(center_car @ r_body)
+    checked = _validated_single_box(box)
+    if checked is None:
+        return None
+    r32, pos32, (ex, ey, ez), mass, inertia = checked
     struct.pack_into(
         "<16f",
         out,
         body_at,
-        float(r_body[0, 0]),
-        float(r_body[0, 1]),
-        float(r_body[0, 2]),
+        float(r32[0, 0]),
+        float(r32[0, 1]),
+        float(r32[0, 2]),
         0.0,
-        float(r_body[1, 0]),
-        float(r_body[1, 1]),
-        float(r_body[1, 2]),
+        float(r32[1, 0]),
+        float(r32[1, 1]),
+        float(r32[1, 2]),
         0.0,
-        float(r_body[2, 0]),
-        float(r_body[2, 1]),
-        float(r_body[2, 2]),
+        float(r32[2, 0]),
+        float(r32[2, 1]),
+        float(r32[2, 2]),
         0.0,
-        float(pos_body[0]),
-        float(pos_body[1]),
-        float(pos_body[2]),
+        float(pos32[0]),
+        float(pos32[1]),
+        float(pos32[2]),
         1.0,
     )
     p0 = coll_at + 0x10
@@ -717,13 +786,7 @@ def write_single_box_panel(
         1.0,
     )
     struct.pack_into("<4f", out, p0 + 0x50, ex, ey, ez, 0.0)
-    rebuild_pdl_bounds(out, coll_at, body_rot=r_body)
-    mass = panel_body_mass(out, coll_at)
-    if mass is None:
-        return None
-    inertia = panel_box_inertia(out, coll_at, mass)
-    if inertia is None:
-        return None
+    rebuild_pdl_bounds(out, coll_at, body_rot=r32.astype(float))
     struct.pack_into("<4f", out, body_at + 0x40, *inertia, mass)
     return mass, inertia
 

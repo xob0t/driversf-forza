@@ -1492,6 +1492,96 @@ class Hull(unittest.TestCase):
         for a, b in zip(e_got, ext_true, strict=True):
             self.assertAlmostEqual(a, b, places=5)
 
+    def test_pure_x_obb_handles_planar_tilted_glass_and_steep_slabs(self):
+        import math
+
+        import numpy as np
+
+        from dsfforza.convert.damage import tree
+
+        # Perfectly planar 35 deg windscreen quad -> len(hull) == 2 in YZ.
+        pitch = math.radians(35.0)
+        c, s = math.cos(pitch), math.sin(pitch)
+        r_true = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+        ctr = np.array([0.0, 0.72, 0.55])
+        quad_local = np.array([[-0.7, 0.0, -0.4], [0.7, 0.0, -0.4], [-0.7, 0.0, 0.4], [0.7, 0.0, 0.4]])
+        r_got, c_got, e_got = tree.pure_x_obb(quad_local @ r_true.T + ctr)
+        self.assertAlmostEqual(math.atan2(r_got[1, 2], r_got[1, 1]), pitch, places=5)
+        for a, b in zip(c_got, ctr, strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+        for a, b in zip(e_got, (0.7, 0.0, 0.4), strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+
+        # Steep 60 deg slab: |pitch| <= 45 deg selects -30 deg (swapping local Y/Z) with exact volume/tightness.
+        steep = math.radians(60.0)
+        cs, ss = math.cos(steep), math.sin(steep)
+        r_steep = np.array([[1.0, 0.0, 0.0], [0.0, cs, ss], [0.0, -ss, cs]])
+        ext_steep = np.array([0.7, 0.04, 0.4])
+        slab = (
+            np.array(
+                [
+                    [sx * ext_steep[0], sy * ext_steep[1], sz * ext_steep[2]]
+                    for sx in (-1, 1)
+                    for sy in (-1, 1)
+                    for sz in (-1, 1)
+                ]
+            )
+            @ r_steep.T
+            + ctr
+        )
+        rs_got, cs_got, es_got = tree.pure_x_obb(slab)
+        self.assertAlmostEqual(math.atan2(rs_got[1, 2], rs_got[1, 1]), math.radians(-30.0), places=5)
+        for a, b in zip(cs_got, ctr, strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+        for a, b in zip(es_got, (0.7, 0.4, 0.04), strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+
+    def test_single_box_rejects_degenerate_and_f32_underflow_without_mutating_buffer(self):
+        import math
+
+        import numpy as np
+
+        from dsfforza.convert.damage import tree
+
+        # Helper: sentinel buffer holding body (0xB0) + single-box PDL (0x70).
+        def _sentinel_buf() -> bytearray:
+            buf = bytearray(0xB0 + 0x70)
+            struct.pack_into("<4f", buf, 0x40, 1.25, 2.5, 3.75, 12.0)
+            struct.pack_into("<IIfI", buf, 0xB0, 0x70, 0x60, 7.5, 1)
+            struct.pack_into("<16f", buf, 0xC0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.1, 0.2, 0.3, 1)
+            struct.pack_into("<II", buf, 0xC0 + 0x40, 0x60, 0x900)
+            struct.pack_into("<3f", buf, 0xC0 + 0x50, 0.5, 0.4, 0.3)
+            return buf
+
+        # Float32 inertia underflow & subnormal reciprocal overflow (00BD1B70 unchecked divss).
+        for bad_ext in ((1e-23, 0.5, 0.0), (1e-20, 0.5, 0.0), (-0.1, 0.5, 0.3), (math.nan, 0.5, 0.3)):
+            pdl = bytearray(0x70)
+            struct.pack_into("<IIfI", pdl, 0, 0x70, 0x60, 1.0, 1)
+            struct.pack_into("<16f", pdl, 0x10, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+            struct.pack_into("<II", pdl, 0x10 + 0x40, 0x60, 0x900)
+            struct.pack_into("<3f", pdl, 0x10 + 0x50, *bad_ext)
+            self.assertIsNone(tree.panel_box_inertia(pdl, 0, 5.0), bad_ext)
+
+            buf = _sentinel_buf()
+            before = bytes(buf)
+            self.assertIsNone(
+                tree.write_single_box_panel(buf, 0, 0xB0, (np.eye(3), np.zeros(3), np.array(bad_ext))),
+                bad_ext,
+            )
+            self.assertEqual(bytes(buf), before, bad_ext)
+
+        # Degenerate 1-point and rotated 1D YZ line (must clamp rotation noise -> 0, leave buffer untouched).
+        pitch = math.radians(35.0)
+        c, s = math.cos(pitch), math.sin(pitch)
+        r35 = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+        line_pts = np.array([[0.2, 0.0, -0.5], [0.2, 0.0, 0.0], [0.2, 0.0, 0.5]]) @ r35.T
+        for pts in ([[0.1, 0.2, 0.3]], line_pts):
+            box = tree.pure_x_obb(pts)
+            buf = _sentinel_buf()
+            before = bytes(buf)
+            self.assertIsNone(tree.write_single_box_panel(buf, 0, 0xB0, box))
+            self.assertEqual(bytes(buf), before)
+
     def test_host_free_panel_patch_upvh_replaces_donor_boxes(self):
         import math
 
