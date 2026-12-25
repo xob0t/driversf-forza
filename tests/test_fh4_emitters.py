@@ -194,3 +194,96 @@ class Controller(unittest.TestCase):
         for name, role in [("reverse", "reverse_light"), ("turn", "indicator_right"), ("tail", "taillight2S")]:
             m = material(name, "lighting_ch1simple", 69)
             self.assertEqual(fh4.role("SecondaryLights", "taillightr", m), role)
+
+    def test_secondary_lights_spelling_typos_and_additional_controllers(self):
+        # Stock CarScene typos on LOT_ExigeS_12 and FER_F40Competizione_89.
+        tail = material("lbk_standardch1_004", "lighting_ch1normlite_ch1mask", 69)
+        rev = material("lbk_standardch1_005", "lighting_ch1normlite_ch1mask", 1)
+        for typo in ("SecondayLights", "Secondaryights"):
+            self.assertEqual(fh4.part_type(typo), "SecondaryLights")
+            self.assertEqual(fh4.role(typo, "taillightl", tail), "taillight2S")
+            self.assertEqual(fh4.role(typo, "taillightr", rev), "reverse_light")
+        # FogLightAmount (18) in SecondaryLights shares Fog input with 48.
+        fog = material("lbk_smoothchrome_custom_fog", "lighting_ch1normlite_ch1mask", 18)
+        self.assertEqual(fh4.role("SecondaryLights", "taillightc", fog), "fogred")
+        # HighBeamSepAmount (37) and DayTimeRLAmountDay (38) in PrimaryLights.
+        self.assertEqual(
+            fh4.role("PrimaryLights", "headlightl", material("lbk", "lighting_ch1normlite_ch1mask", 37)),
+            "oldhead",
+        )
+        self.assertEqual(
+            fh4.role("PrimaryLights", "headlightl", material("lbk", "lbk_ch1normal_ch1illumination", 38)),
+            "drlwhite",
+        )
+        # Singular 'bulb' parts on gls_ch1glossopacityemissive and SIDED (2002 Turbo, ZR1).
+        self.assertEqual(
+            fh4.role(
+                "PrimaryLights", "headlightllightbulb", material("incandescent_1", "gls_ch1glossopacityemissive", 71)
+            ),
+            "oldhead",
+        )
+        self.assertEqual(
+            fh4.role("PrimaryLights", "foglightbulbl", material("solid_glass", "gls_ch1glossopacityemissive", 18)),
+            "fogwhite",
+        )
+        self.assertEqual(
+            fh4.role("SecondaryLights", "taillightlbulb", material("gls_lightbulb", "gls_ch1glossopacityemissive", 21)),
+            "indicator_left",
+        )
+        self.assertEqual(
+            fh4.role("SecondaryLights", "taillightrbulb", material("gls_lightbulb", "gls_ch1glossopacityemissive", 20)),
+            "indicator_right",
+        )
+
+    def test_exterior_turn_and_reverse_controllers(self):
+        # Explicit turn controllers on non-light exterior attachments require matching L/R suffix.
+        for kind, part_l, part_r in (
+            ("BumperF", "bumperfsidemarkerl", "bumperfsidemarkerr"),
+            ("Fenders", "fenderssidemarkerl", "fenderssidemarkerr"),
+            ("Doors", "wingmirrorl", "wingmirrorr"),
+            ("Platform", "bodysidemarkerl", "bodysidemarkerr"),
+        ):
+            m_l = material("lbk_custom", "lighting_ch1normlitertint", 21)
+            m_r = material("lbk_custom", "lighting_ch1normlitertint", 20)
+            self.assertEqual(fh4.role(kind, part_l, m_l), "indicator_left")
+            self.assertEqual(fh4.role(kind, part_r, m_r), "indicator_right")
+            # Swapped side/controller (e.g. DOD_ChargerRT_69 fenders) is rejected.
+            self.assertEqual(fh4.role(kind, part_l, m_r), "dsf_trim_art")
+            self.assertEqual(fh4.role(kind, part_r, m_l), "dsf_trim_art")
+        # SidelightIndicatorLeft/Right (67/68) map to DRL + indicator.
+        m_sl = material("lbk_projector_001", "lighting_ch1normlitertint", 67)
+        m_sr = material("lbk_projector_001", "lighting_ch1normlitertint", 68)
+        self.assertEqual(fh4.role("BumperF", "sidemarkerl", m_sl), "slinlorange")
+        self.assertEqual(fh4.role("BumperF", "sidemarkerr", m_sr), "slinrorange")
+        # Unsided nouns ending in 'r' or 'l' must not match EXTERIOR_SIDE.
+        for kind, unsided in (
+            ("BumperF", "sidemarker"),
+            ("Fenders", "fender"),
+            ("Doors", "door"),
+            ("Doors", "wingmirror"),
+            ("BumperF", "signal"),
+            ("Platform", "tail"),
+        ):
+            for offset in (20, 21, 67, 68):
+                self.assertEqual(
+                    fh4.role(kind, unsided, material("lbk_custom", "lighting_ch1normlitertint", offset)),
+                    "dsf_trim_art",
+                )
+        # Cabin Dash turn arrows stay interior.
+        self.assertEqual(fh4.role("Dash", "dashl", material("arrow", "lighting_ch1simple", 21)), "interior")
+        # Platform active turn glass on glm_ch1_illuminatingglass (1953 Corvette).
+        for part, offset, expected in (
+            ("glassbodysidemarkerl", 21, "indicator_left"),
+            ("glassbodysidemarkerr", 20, "indicator_right"),
+        ):
+            glass_turn = emitting_glass(offset)
+            glass_turn.params.shader_name = "glm_ch1_illuminatingglass"
+            self.assertEqual(fh4.role("Platform", part, glass_turn), expected)
+        # Exterior rear reverse controllers on BumperR and Platform.
+        rev_lit = material("chrome_ridges", "lighting_ch1normlite_ch1mask", 1)
+        rev_bulb = material("reverslight", "gls_ch1glossopacityemissive", 1)
+        self.assertEqual(fh4.role("BumperR", "bumperrsidemarkerr", rev_lit), "reverse_light")
+        self.assertEqual(fh4.role("BumperR", "bumperrsidemarkerrbulbs", rev_bulb), "reverse_light")
+        self.assertEqual(fh4.role("Platform", "bodysidemarkerr", rev_lit), "reverse_light")
+        # Front bumper does not bind ReverseLightAmount.
+        self.assertEqual(fh4.role("BumperF", "bumperfsidemarkerr", rev_lit), "dsf_trim_art")
