@@ -349,3 +349,171 @@ class IndependentPanels(unittest.TestCase):
             self.assertEqual(assign, {(id(moving), 0): (3, 3), (id(fixed), 0): (0, 0)})
         with self.assertRaisesRegex(ValueError, "before assigning"):
             plan.bind_panels((_GROUP,), seed=b"seed")
+
+    def test_native_non124_spoiler_and_multi_124_rejection(self):
+        tree, modl = _fixture()
+        flap = tree.root.children[0].children[-2]
+        flap.record = replace(flap.record, role=0)
+        flap.entries["hinges"] = bytes(48)
+        brake = replace(_SPEED, kind=0)
+        data = pa.write(tree.encode(), pa.Animation((brake,), {6: range(1)}))
+        a = allocate(data, modl, (replace(_GROUP, tracks=(brake,)),), b"seed")
+        self.assertEqual(a.owner, (3, 3))
+        self.assertEqual(a.reserved_owners, frozenset({(3, 3)}))
+        self.assertEqual(a.modl, modl)
+        self.assertEqual(pa.read(a.hierarchy).bindings, {6: range(1, 2)})
+        self.assertEqual(a.finish(a.hierarchy), a.hierarchy)
+
+        # Two role-124 records (host 217) must fail allocation.
+        tree_dup, _ = _fixture()
+        extra = _node(1, 124, 5, 5, bodies=bytes(176))
+        extra.collision = _model(3)
+        extra.record.uid = (99).to_bytes(8, "little")
+        tree_dup.root.children[0].children.append(extra)
+        with self.assertRaisesRegex(ValueError, "expected one spoiler"):
+            allocate(tree_dup.encode(), modl, (_GROUP,), b"seed")
+
+    def test_structural_boot_and_chassis_spoiler_owners(self):
+        # Role 5 (boot) with a type-17 CHMSL light AND a pre-existing type-1 child (host 203 shape):
+        # new bodyless spoiler children insert right after the type-17 light, share boot's model
+        # (tying 008A456B visibility to boot detachment, 0 extra < 32 visible models), and leave
+        # the boot unreserved for stationary trunk geometry.
+        tree, _ = _fixture()
+        chassis = tree.root.children[0]
+        chassis.entries["bodies"] = bytes(176)
+        chassis.collision = _model(0)
+        boot = chassis.children[-2]
+        boot.record = replace(boot.record, role=5)
+        boot.entries["hinges"] = bytes(48)
+        boot.children.append(_node(17, 0, lights=bytes(64)))
+        existing_sub = _node(1, 0, 4, 4, bodies=bytes(176))
+        existing_sub.collision = _model(3)
+        boot.children.append(existing_sub)
+        bumper = tree.root.children[0].children[-1]
+        bumper.record = replace(bumper.record, slot=5, model=5)
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        data = tree.encode()
+
+        g1 = replace(_GROUP, owner_role=5, reuse_owner=False)
+        g2 = replace(_ARM, owner_role=5, reuse_owner=False)
+        validate_groups((g1, g2), [SimpleNamespace(name="blade"), SimpleNamespace(name="arm")])
+        a5 = allocate(data, bytes(modl), (g1, g2), b"seed")
+        Tree.decode(a5.hierarchy)
+        h5 = upvh.parse(a5.hierarchy)
+        self.assertEqual(a5.owner, (3, 3))
+        self.assertEqual(a5.reserved_owners, frozenset())
+        self.assertEqual(a5.sections, {"blade": (4, 3), "arm": (5, 3)})
+        # Boot (idx 6) -> CHMSL light (idx 7) -> blade (idx 8) -> arm (idx 9) -> pre-existing sub (idx 10).
+        self.assertEqual([r.type for r in h5.records[6:11]], [1, 17, 1, 1, 1])
+        self.assertEqual([(r.slot, r.model) for r in h5.records[8:11]], [(4, 3), (5, 3), (6, 4)])
+        self.assertEqual(a5.finish(a5.hierarchy), a5.hierarchy)
+
+        # Role 38 (chassis) appends children at the end sharing 1 new visible model index (< 32).
+        c1 = replace(_GROUP, owner_role=38, reuse_owner=False)
+        c2 = replace(_ARM, owner_role=38, reuse_owner=False)
+        validate_groups((c1, c2), [SimpleNamespace(name="blade"), SimpleNamespace(name="arm")])
+        a38 = allocate(data, bytes(modl), (c1, c2), b"seed")
+        Tree.decode(a38.hierarchy)
+        h38 = upvh.parse(a38.hierarchy)
+        self.assertEqual(a38.owner, (0, 0))
+        self.assertEqual(a38.reserved_owners, frozenset())
+        self.assertEqual(a38.sections, {"blade": (6, 6), "arm": (7, 6)})
+        self.assertEqual(max(r.model for r in h38.records if r.type == 1), 6)
+        self.assertEqual(a38.finish(a38.hierarchy), a38.hierarchy)
+
+    def test_structural_spoiler_negative_controls(self):
+        tree, modl = _fixture()
+        chassis = tree.root.children[0]
+        chassis.entries["bodies"] = bytes(176)
+        chassis.collision = _model(0)
+        boot = chassis.children[-2]
+        boot.record = replace(boot.record, role=5)
+        boot.entries["hinges"] = bytes(48)
+        data = tree.encode()
+
+        g1 = replace(_GROUP, owner_role=5, reuse_owner=False)
+        c1 = replace(_GROUP, owner_role=38, reuse_owner=False)
+        # reuse_owner=True on 5/38, animated boot (289), and max_vis == 31 on role 38 (186).
+        for role in (5, 38):
+            with self.assertRaisesRegex(ValueError, "structural spoiler"):
+                validate_groups((replace(_GROUP, owner_role=role, reuse_owner=True),), [SimpleNamespace(name="blade")])
+        data_ramp = pa.write(data, pa.Animation((replace(_SPEED, kind=2),), {6: range(1)}))
+        with self.assertRaisesRegex(ValueError, "animated boot"):
+            allocate(data_ramp, modl, (g1,), b"seed")
+
+        tree_full, _ = _fixture()
+        body_full = tree_full.root.children[0]
+        body_full.entries["bodies"] = bytes(176)
+        body_full.collision = _model(0)
+        body_full.children[-2].record = replace(body_full.children[-2].record, role=35)
+        for m in range(5, 32):
+            body_full.children.append(_node(1, 8, -1, m))
+        ids_f = [b"mainpart"]
+        for n in tree_full.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids_f).to_bytes(8, "little")
+                ids_f.append(n.record.uid)
+        modl_f = bytearray(16 + 96 * len(ids_f))
+        struct.pack_into("<3I", modl_f, 0, len(ids_f), 0, len(modl_f))
+        for i, uid in enumerate(ids_f):
+            struct.pack_into("<8sII", modl_f, 16 + 96 * i + 64, uid, 0, len(modl_f))
+        with self.assertRaisesRegex(ValueError, "limit"):
+            allocate(tree_full.encode(), bytes(modl_f), (c1,), b"seed")
+
+    def test_option_b_root_reuse_and_mixed_invalid_controls(self):
+        # Host 206 shape: max_slot=24, max_vis=31, 8-part hierarchical wing (1 reuse_owner=True + 7 False)
+        # fits in 31 < 32 slots and 31 < 32 visible models; 25 + 7 or mixed 2-True rejects cleanly.
+        tree, _ = _fixture()
+        body = tree.root.children[0]
+        for i in range(5, 25):
+            body.children.append(_node(1, 36, i, i))
+        for m in range(25, 32):
+            body.children.append(_node(1, 8, -1, m))
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        data = tree.encode()
+
+        root_g = replace(_GROUP, sections=("winga",), reuse_owner=True)
+        child_gs = tuple(
+            replace(_ARM, sections=(f"part{k}",), pivot=(0.1 * k, 0.0, -1.0), reuse_owner=False) for k in range(1, 8)
+        )
+        a = allocate(data, bytes(modl), (root_g, *child_gs), b"seed")
+        Tree.decode(a.hierarchy)
+        h = upvh.parse(a.hierarchy)
+        self.assertEqual(max(r.slot for r in h.records), 31)
+        self.assertEqual(max(r.model for r in h.records if r.type == 1), 31)
+        self.assertEqual(a.sections["winga"], (3, 3))
+        self.assertEqual([a.sections[f"part{k}"] for k in range(1, 8)], [(4 + k - 1, 3) for k in range(1, 8)])
+        self.assertEqual(a.finish(a.hierarchy), a.hierarchy)
+        # Verify tree_fields pops on the nested hinged owner + 7 hinged children.
+        stray = [
+            r.index
+            for r, f in zip(h.records, upvh.tree_fields([r.raw for r in h.records]), strict=True)
+            if upvh.read_tree_fields(r.raw) != f
+        ]
+        self.assertEqual(stray, [])
+
+        # Mixed invalid reuse_owner (2 True + 1 False) rejects.
+        bad_mixed = (root_g, replace(child_gs[0], reuse_owner=True), child_gs[1])
+        with self.assertRaisesRegex(ValueError, "at most one"):
+            allocate(data, bytes(modl), bad_mixed, b"seed")
+
+        # 25 existing slots (0..25 -> max_slot=25) + 7 children = 32 >= 32 -> rejects.
+        body.children.append(_node(1, 36, 25, 31))
+        with self.assertRaisesRegex(ValueError, "limit"):
+            allocate(tree.encode(), bytes(modl), (root_g, *child_gs), b"seed")

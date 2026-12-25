@@ -165,15 +165,118 @@ cars of `9e7c2aa0` enables **21 active-aero cars** (up from 3 in #837;
 | `VW_Corrado_95` | 274 | 1 | `1:240` | 0.1735 | 0.0000 | Trackless host with CHMSL light child; XML 2.0 s |
 | `MIN_CoupeJCW_12` | 275 | 6 | `1:120` | 0.2216 | 0.0001 | Trackless host with CHMSL light child; `arm1` LookAt flip |
 
-Five matched `RearWing` cars remain outside this path due to donor
-hierarchy limits:
+Five matched `RearWing` cars were previously outside the single-124 path due to donor
+hierarchy limits (`MCL_F1_93` on `224`, `VW_Beetle_04` on `258`, `VW_IECorrado_95`
+on `171`, `AUD_RS5_11` on `119`, and `POR_Panamera_10` on `206`). All five are now
+covered by the host-owner and slot-reclamation extensions below.
 
-* `MCL_F1_93` (host `224`): donor air-brake flap uses `role=0` (`rec[3]`)
-  rather than `role=124`.
-* `VW_Beetle_04` (`258`), `VW_IECorrado_95` (`171`), `AUD_RS5_11` (`119`):
-  host has no `role=124` spoiler record.
-* `POR_Panamera_10` (`206`): 8 moving wing meshes on a host with
-  `max_slot=24` (`24 + 8 = 32`) exceeds DSF's 32-transform shader limit.
+## Native non-124 owners, no-124 structural hosts, and Option B slot reclamation (confirmed-static)
+
+### 150-host vanilla UPVH survey
+
+Scanning all 150 vanilla vehicles in `out/vanilla/Install/dngvehicles.sp` (`kind == 0`
+full `NONR/UPVH` + `NONR/MODL`):
+
+| Category | Hosts | Details |
+| --- | ---: | --- |
+| Unique `role=124` spoiler | 47 | `43` allocate cleanly (`4` hosts `163, 181, 244, 265` have non-5/38 parent, unchanged); `94/94` (1-part & 2-part) byte-identical to prior path |
+| Multiple `role=124` spoilers | 1 | Host `217` (two `role=124` records) — rejected cleanly as ambiguous |
+| No `role=124`, unique native non-124 aero record | 1 | Host `224` `rec[3]` (`role=0`, `anim=[0]`, `slot=1`, `model=1`, `hinge=0`, `body=1`, `vmask=0xFFFF`, parent `role=38`, `0` children, native `40`-tick timing `0.33333334 s` preserved) |
+| No `role=124`, trackless hosts | 101 | `100/101` allocate cleanly under structural owners (`74` boot `role=5` + `26` chassis `role=38` fallback under trunk-contact; `100/101` under chassis-contact); only fire truck `186` (`max_vis=31`, no `role=5`) is rejected on the 32-bit visible model limit |
+
+Across all 150 vanilla hosts, the secondary native-owner predicate (applied only when
+`len(r124) == 0`: unique `type=1` record with non-empty bound `anim` descriptors all in
+`kind in (0, 1)`, `slot > 0`, `body >= 0`, `collision >= 0`, `hinge >= 0`, `lod_link < 0`,
+`vmask == 0xFFFF`, parent `role in (5, 38)`, and only `type=17` children) uniquely selects
+host `224` `rec[3]` (filtering out `160` `kind=3` bodyless scoop, `202` `kind=3`, `289`
+`kind=2` tow ramp, and `188/287/302` `kind=4` rotating beacons).
+
+### No-124 structural owners (`role=5` boot vs `role=38` chassis) and `Driver.exe` `008A456B`
+
+Static disassembly of `Driver.exe` PC 1.04 (`008759B0..00875A40`, `0089D8B0..0089D920`,
+`008E5F40..008E5F85`, `008A3D6E..008A3F27`, `008A43C0..008A4648`) establishes how panel
+detachment interacts with bodyless (`body == -1`) hinged children:
+
+1. On panel detachment (`state == 4`), `0089D8F0 -> 008E5F40(vehicle+0x1300, model, 4)`
+   clears bit `model` in the 64-bit visibility mask copied into snapshot `+0xA0..+0xA4`.
+   `008759F0..00875A21` skips every record with `body == -1` (`cmp ax, -1; je 0x875a21`),
+   so a bodyless child with its own distinct `model` bit never has its bit cleared when its
+   parent detaches.
+2. In the active transform-stack loop (`008A43F6..008A4500`, `[ebp+0x18c] == 0`), a detached
+   `role=5` boot's `008A3D6E` check zeroes `g_PanelTransforms[boot.slot]` (`0049A440`) and
+   pushes that zero matrix onto the transform stack (`008A44D7`), collapsing descendants.
+   **However**, in the no-stack fast loop (`008A450D..008A4648`, `[ebp+0x18c] != 0`),
+   `008A456B..008A4597` tests **only** `bit(record.model)` in `[ebp+0xA0..+0xA4]` and leaves
+   `g_PanelTransforms[slot]` at `M_world` if set — which would leave a detached-boot child
+   with an independent model bit floating in mid-air.
+3. Mounting boot-contacting wings under `owner_role=5` (`reuse_owner=False`) and inserting
+   their bodyless hinged children immediately after any leading `type=17` light children of
+   `role=5` (before any pre-existing `type=1` child, e.g. host `203`) lets all wing children
+   **share `boot.model`** contiguously in preorder. Consequently:
+   - `008E5F40` clearing `bit(boot.model)` on `state == 4` hides the wing in **both**
+     `008A3D6E` and `008A456B` (zero floating wing in every render path);
+   - opening/swinging the boot pushes `boot`'s hinge transform onto the stack (`008A44D7`),
+     so the wing tilts up with the boot;
+   - `s12 = rest` on `_bodyless_child` keeps crush displacement zero while consuming `0`
+     extra `< 32` visible model bits;
+   - leaving `role=5` out of `reserved_owners` keeps stationary `trunk` geometry on `role=5`.
+4. Mounting body-contacting wings (or hosts lacking a unique un-animated `role=5` boot under
+   `role=38`, i.e. 22 bootless hosts, 3 multi-boot hosts `230/271/280`, `290` with a `role=0`
+   boot parent, and `289` with a `kind=2` animated boot ramp) under `owner_role=38`
+   (`reuse_owner=False`) appends children at the end of `role=38.children`, sharing `1` new
+   visible model index (`< 32`). Chassis `(0, 0)` never detaches, so `008A456B` never
+   desyncs.
+5. Parent choice (`role=5` vs `role=38`) is derived purely from Forza's carbin geometry via
+   `MOUNT_TOUCH = 0.02 m` vertex contact against `trunk` vs `body` (`(hits, -min_dist)`),
+   selecting `role=5` only when `trunk` has strictly stronger within-2 cm contact and the
+   donor has a valid unique `role=5` boot, falling back to `role=38` otherwise.
+
+### Option B slot reclamation for multi-part `role=124` assemblies (`POR_Panamera_10` on host `206`)
+
+Static disassembly of `008A43F6..008A4500`, `008A3E5E..008A3EC5`, and `0040A5D0`/`00408F70`
+confirms that when a hinged `role=124` record (`hinge >= 0`) has hinged bodyless children,
+`008A44CC..008A44E0` pushes `&g_PanelTransforms[owner.slot]` onto the transform stack, and
+`008A3EB5` multiplies each child's local hinge matrix on the left in row-vector convention
+(`M_local_row @ M_parent_row`), which in column-vector coordinates is exact nested composition
+`M_child_world = M_parent_world @ M_rel`. `upvh.tree_fields` computes the exact nested
+`+0x16`/`+0x18` hinge pop counts automatically (e.g. `pops = 3` at the last child on host
+`206`, where `role=5` boot -> `role=124` spoiler -> 7 wing children are all hinged).
+
+When `owner_role == 124`, `len(pivots) > 1`, and `max_slot + len(pivots) == 32` (overflowing
+DSF's 32-transform shader limit by 1, e.g. `POR_Panamera_10` 8 meshes on host `206` with
+`max_slot=24`), `active_aero.groups` looks for a unique drawn wing mesh whose GR2 bone path
+(`path[:-1]`) is a strict prefix of every other drawn wing mesh's bone path (true on
+`POR_Panamera_10`, where `bone_winga_LOD0` is the ancestor of all 7 other meshes):
+
+* The root mesh binds directly to the `role=124` owner (`reuse_owner=True`, reclaiming
+  `slot=22` and adding 1 hinge), sampled with its absolute pose `M_parent(t_i)`.
+* The remaining `N - 1` (`7`) descendants emit as bodyless hinged children (`reuse_owner=False`)
+  under `role=124`, sharing `role=124`'s visible model index (`27`, keeping `max_vis = 31 < 32`),
+  with exact per-tick relative transforms `M_rel(t_i) = M_parent(t_i)^-1 @ M_child(t_i)`
+  (rigid inverse `[R^T, -R^T t; 0, 1]`).
+* Total slots drop from `24 + 8 = 32` (rejected) to `24 + 7 = 31 < 32` (`0..31`), hinges
+  `20 + 8 = 28 <= 32`, and `max_vis = 31 < 32`. Non-hierarchical 8-part assemblies (no unique
+  bone-path ancestor) do not reclaim and reject cleanly on the 32-slot limit. Existing
+  single-124 multi-part hosts with `max_slot + N < 32` stay untouched (byte-identical).
+
+### Offline verification (all 150 real vanilla hosts)
+
+* **Host `224` (`MCL_F1_93` air brake):** uniquely resolves `rec[3]` (`(1, 1)`), preserves
+  native `40`-tick timing, `modl` unchanged, `upvh.lint_vehicle` `0` non-glass problems.
+* **Hosts `119`, `171`, `258` (and all 101 trackless no-124 hosts):** `100/101` allocate
+  cleanly (`74` under `role=5` including `119, 171, 258, 203`; `26` fallback to `role=38`;
+  only fire truck `186` with `max_vis=31` rejects cleanly); `upvh.lint_vehicle` `0` non-glass
+  problems on `119`, `171`, `258`.
+* **Host `206` (`POR_Panamera_10` 8-part hierarchical wing):** allocates in `31 < 32` slots
+  (`0..31`), `max_vis = 31 < 32`, `hinges = 28 <= 32`, `upvh.lint_vehicle` `0` non-glass
+  problems; exact world-space composition `D_parent(t_i) @ D_rel(t_i) == D_child(t_i)` across
+  all `121` ticks × `7` children has max matrix error `3.745e-8` (`0.000020 mm`; deployed
+  `t = 1.0` `2.284e-8`, `0.000012 mm`).
+* **Single-124 byte-identity:** `94/94` cases (`47` single-124 hosts × 1-part & 2-part)
+  are SHA-256 byte-identical (`UPVH` + `MODL`) to `origin/master`.
+* **Deferred:** In-game VM playback on `MCL_F1_93`, `AUD_RS5_11`, `VW_IECorrado_95`,
+  `VW_Beetle_04`, and `POR_Panamera_10` awaits a host with FM4/FH1 ISOs; FH4 active wings
+  follow in PR 2 of #823.
 
 ## `POR_997Turbo_07` stationary base under the moving posts (confirmed-static)
 

@@ -14,11 +14,13 @@ from tools.re import active_aero as audit
 
 from dsfforza.build import port_car
 from dsfforza.convert import active_aero as aero
+from dsfforza.convert.damage import independent as ind
 from dsfforza.convert.dsf_common import Placement
-from dsfforza.formats import carbin, vehicle_mesh
+from dsfforza.formats import carbin, upvh, vehicle_mesh
 from dsfforza.formats import forza_animation as fa
 from dsfforza.formats import forza_gr2 as gr2
 from dsfforza.formats import panel_animation as pa
+from dsfforza.formats.upvh_writer import Tree
 
 EVENTS = b"""<CarAnimationEvents><Part Name="RearWing" DefaultState="rest">
 <State Name="up"><Trigger Target="rest" AnimationName="down" Duration="1">
@@ -58,9 +60,10 @@ AIRBRAKE_EVENTS = b"""<CarAnimationEvents><Part Name="RearWing" DefaultState="re
 PLACE = Placement(-0.5, 0.25)
 
 
-def section(name):
+def section(name, pts=None):
     s = carbin.Section(name, (0,) * 3, (0,) * 3, (1,) * 3)
-    s.lod_vertices = [carbin.Vertex((x, 0, 0), (0, 0), (0, 0), (0, 1, 0)) for x in range(3)]
+    verts = pts if pts is not None else [(x, 0, 0) for x in range(3)]
+    s.lod_vertices = [carbin.Vertex(p, (0, 0), (0, 0), (0, 1, 0)) for p in verts]
     s.subsections = [carbin.SubSection("paint", lod, 4, (), [0, 1, 2]) for lod in (1, 4)]
     return s
 
@@ -268,3 +271,215 @@ class TestAero(unittest.TestCase):
                 for data in (b"<Car/>", attrs.replace(b"true", b"false"), attrs.replace(b"wing", b"door")):
                     attribs.write_bytes(data)
                     assert port_car.extract_animation(source, folder) is None
+
+    def test_native_non124_aero_owner_and_multi_124_rejection(self):
+        from tests.test_independent_panels import _fixture
+        from tests.test_upvh_writer import _model, _node
+
+        source = linkage()
+        source.clips = [fa.Clip("airbrake", "hinge", 0, 2, True), fa.Clip("release", "hinge", 2, 4, True)]
+        source.events = fa.read_events(AIRBRAKE_EVENTS)
+
+        # Host 224 shape: no role-124 record, unique role-0 record bound to kind 0 with own slot/body/hinge/collision.
+        tree, modl = _fixture()
+        body_node = tree.root.children[0]
+        flap = body_node.children[-2]
+        flap.record = replace(flap.record, role=0)
+        flap.entries["hinges"] = bytes(48)
+        raw_tree = tree.encode()
+        brake = replace(test_panel_animation.TRACK, kind=0, tail=b"f1tail")
+        data_224 = pa.write(raw_tree, pa.Animation((brake,), {6: range(1)}))
+
+        (group,) = aero.groups(source, [section("wing")], PLACE, data_224)
+        assert group.owner_role == 124 and group.reuse_owner
+        assert len(group.tracks) == 1 and group.tracks[0].kind == 0 and group.tracks[0].tail == b"f1tail"
+        alloc = ind.allocate(data_224, modl, (group,), b"seed")
+        assert alloc.owner == (3, 3) and alloc.modl == modl
+        assert alloc.finish(alloc.hierarchy) == alloc.hierarchy
+
+        # Multiple role-124 records (host 217 shape) must be rejected without falling back to role 5/38.
+        tree_217, _ = _fixture()
+        second = _node(1, 124, 5, 5, bodies=bytes(176))
+        second.collision = _model(3)
+        second.record.uid = (99).to_bytes(8, "little")
+        tree_217.root.children[0].children.append(second)
+        assert not aero.groups(source, [section("wing")], PLACE, tree_217.encode())
+
+        # Multiple non-124 kind-0/1 aero records on a no-124 host must also be rejected.
+        data_ambig = pa.write(raw_tree, pa.Animation((brake, brake), {6: range(1), 7: range(1, 2)}))
+        assert not aero.groups(source, [section("wing")], PLACE, data_ambig)
+
+    def test_no124_structural_mount_choice_boot_vs_chassis(self):
+        from tests.test_independent_panels import _fixture
+        from tests.test_upvh_writer import _model
+
+        source = linkage()
+        # No-124 donor with a unique role-5 boot and chassis collision body (re-role the fixture's role-124 leaf to role 5).
+        tree, modl = _fixture()
+        chassis = tree.root.children[0]
+        chassis.entries["bodies"] = bytes(176)
+        chassis.collision = _model(0)
+        boot = chassis.children[-2]
+        boot.record = replace(boot.record, role=5)
+        boot.entries["hinges"] = bytes(48)
+        data_with_boot = tree.encode()
+
+        wing_pts = [(0.0, 0.80, 1.90), (0.10, 0.80, 1.90), (0.0, 0.80, 2.00)]
+        near_pts = [(0.0, 0.79, 1.90), (0.10, 0.79, 1.90), (0.0, 0.79, 2.00)]  # 1 cm <= MOUNT_TOUCH (2 cm)
+        far_pts = [(0.0, 0.50, 1.50), (0.10, 0.50, 1.50), (0.0, 0.50, 1.60)]
+
+        # Wing contacts trunk within 2 cm -> mounts under role 5 (boot), reuse_owner=False.
+        body_trunk = [section("wing", wing_pts), section("trunk", near_pts), section("body", far_pts)]
+        (g_boot,) = aero.groups(source, body_trunk, PLACE, data_with_boot)
+        assert g_boot.owner_role == 5 and not g_boot.reuse_owner
+        a_boot = ind.allocate(data_with_boot, modl, (g_boot,), b"seed")
+        assert a_boot.owner == (3, 3) and a_boot.sections == {"wing": (4, 3)}
+        assert a_boot.finish(a_boot.hierarchy) == a_boot.hierarchy
+
+        # Wing contacts body (not trunk) -> mounts under role 38 (chassis), reuse_owner=False.
+        body_chassis = [section("wing", wing_pts), section("trunk", far_pts), section("body", near_pts)]
+        (g_body,) = aero.groups(source, body_chassis, PLACE, data_with_boot)
+        assert g_body.owner_role == 38 and not g_body.reuse_owner
+        a_body = ind.allocate(data_with_boot, modl, (g_body,), b"seed")
+        assert a_body.owner == (0, 0) and a_body.sections == {"wing": (5, 5)}
+        assert a_body.finish(a_body.hierarchy) == a_body.hierarchy
+
+        # Donor with no role-5 boot falls back cleanly to role 38 even when wing contacts trunk.
+        boot.record = replace(boot.record, role=35)
+        data_no_boot = tree.encode()
+        (g_fb,) = aero.groups(source, body_trunk, PLACE, data_no_boot)
+        assert g_fb.owner_role == 38 and not g_fb.reuse_owner
+
+        # Donor whose role-5 boot has a kind-2 animation (tow ramp 289) falls back to role 38.
+        boot.record = replace(boot.record, role=5)
+        ramp = replace(test_panel_animation.TRACK, kind=2)
+        data_ramp = pa.write(tree.encode(), pa.Animation((ramp,), {6: range(1)}))
+        (g_ramp,) = aero.groups(source, body_trunk, PLACE, data_ramp)
+        assert g_ramp.owner_role == 38 and not g_ramp.reuse_owner
+
+    def _make_8part_wing(self, *, hierarchical: bool):
+        identity = [0, 0, 0, 1]
+        scale = constant(np.eye(3).ravel())
+        p_root = np.eye(4)
+        p_root[:3, 3] = (0.0, 0.8, 1.9)
+        inv_root = np.linalg.inv(p_root)
+        bones = [
+            gr2.Bone("wing", -1, np.eye(4), np.eye(4)),
+            gr2.Bone("bone_winga_LOD0", 0, p_root, inv_root),
+            gr2.Bone("winga_LOD0", 1, np.eye(4), inv_root),
+        ]
+        meshes = {"winga_LOD0": "wing|bone_winga_LOD0|winga_LOD0"}
+        tracks = {
+            "wing": gr2.Track(constant(identity), constant([0, 0, 0]), scale),
+            "bone_winga_LOD0": gr2.Track(
+                gr2.Curve(
+                    8, np.array([0, 0, 1]), np.array([identity, identity, [math.sin(0.15), 0, 0, math.cos(0.15)]])
+                ),
+                gr2.Curve(18, np.array([0, 0, 1]), np.array([[0, 0.8, 1.9], [0, 0.8, 1.9], [0, 0.95, 1.95]])),
+                scale,
+            ),
+            "winga_LOD0": gr2.Track(constant(identity), constant([0, 0, 0]), scale),
+        }
+        body = [section("winga")]
+        for k in range(1, 8):
+            parent_idx = 1 if hierarchical else 0
+            parent_path = "wing|bone_winga_LOD0" if hierarchical else "wing"
+            loc = np.eye(4)
+            loc[:3, 3] = (0.1 * k - 0.4, 0.02 * k, 0.05)
+            inv = np.linalg.inv((p_root @ loc) if hierarchical else loc)
+            bname, mname = f"bone_part{k}_LOD0", f"part{k}_LOD0"
+            bi = len(bones)
+            bones.append(gr2.Bone(bname, parent_idx, loc, inv))
+            bones.append(gr2.Bone(mname, bi, np.eye(4), inv))
+            meshes[mname] = f"{parent_path}|{bname}|{mname}"
+            axis = np.array([0.3, 0.4, 0.866])
+            axis /= np.linalg.norm(axis)
+            ang = 0.05 * k
+            q = [*(axis * math.sin(ang / 2)), math.cos(ang / 2)]
+            end_pos = (loc[:3, 3] + np.array([0.02 * k, 0.01 * k, -0.01])).tolist()
+            tracks[bname] = gr2.Track(
+                gr2.Curve(8, np.array([0, 0, 1]), np.array([identity, identity, q])),
+                gr2.Curve(18, np.array([0, 0, 1]), np.array([loc[:3, 3].tolist(), loc[:3, 3].tolist(), end_pos])),
+                scale,
+            )
+            tracks[mname] = gr2.Track(constant(identity), constant([0, 0, 0]), scale)
+            body.append(section(f"part{k}"))
+        model = gr2.Model("wing", bones, meshes, np.eye(4))
+        anim = gr2.Animation(2, 1 / 60, {"wing": tracks}, np.eye(4))
+        clips = [fa.Clip("raise", "wing", 0, 1, True), fa.Clip("down", "wing", 1, 2, True)]
+        return fa.Source(clips, fa.read_events(EVENTS), {"wing": model}, anim), body
+
+    def test_option_b_slot_reclamation_and_world_space_equivalence(self):
+        from tests.test_independent_panels import _fixture
+        from tests.test_upvh_writer import _node
+
+        def dsf_mat(pivot, disp, rv):
+            r_mat = aero.rodrigues_matrix(rv)
+            p = np.asarray(pivot, dtype=float)
+            m = np.eye(4)
+            m[:3, :3] = r_mat
+            m[:3, 3] = p + np.asarray(disp, dtype=float) - r_mat @ p
+            return m
+
+        # Donor with max_slot = 24 (like host 206): 24 + 8 = 32 overflows by 1, Option B reclaims 1 -> 31 < 32.
+        tree, _ = _fixture()
+        body_node = tree.root.children[0]
+        for i in range(5, 25):
+            body_node.children.append(_node(1, 36, i, i))
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        donor_206 = tree.encode()
+
+        src_h, body_h = self._make_8part_wing(hierarchical=True)
+        groups_h = aero.groups(src_h, body_h, PLACE, donor_206)
+        assert len(groups_h) == 8
+        assert groups_h[0].sections == ("winga",) and groups_h[0].reuse_owner is True
+        assert all(not g.reuse_owner for g in groups_h[1:])
+
+        alloc = ind.allocate(donor_206, bytes(modl), groups_h, b"seed")
+        Tree.decode(alloc.hierarchy)
+        assert alloc.finish(alloc.hierarchy) == alloc.hierarchy
+        h = upvh.parse(alloc.hierarchy)
+        assert max(r.slot for r in h.records) == 31
+        assert alloc.sections["winga"] == alloc.owner
+
+        # Exact world-space equivalence D_parent(t_i) @ D_rel(t_i) == D_child(t_i) at every tick!
+        anim = pa.read(alloc.hierarchy)
+        p_mat = np.eye(4)
+        p_mat[:3, :3] = np.diag((-1.0, 1.0, -1.0))
+        p_mat[1, 3], p_mat[2, 3] = PLACE.dy, PLACE.dz
+        p_inv = np.linalg.inv(p_mat)
+        root_rec = next(r for r in h.records if r.type == 1 and (r.slot, r.model) == alloc.sections["winga"])
+        root_track = anim.tracks[anim.bindings[root_rec.index].start]
+        root_piv = h.vec4s("hinges")[root_rec.hinge][:3]
+        for k in range(1, 8):
+            crec = next(r for r in h.records if r.type == 1 and (r.slot, r.model) == alloc.sections[f"part{k}"])
+            ctrack = anim.tracks[anim.bindings[crec.index].start]
+            cpiv = h.vec4s("hinges")[crec.hinge][:3]
+            for i in (0, 30, 60, 90, 120):
+                kp_t, kp_r = root_track.translation[i], root_track.rotation[i]
+                kc_t, kc_r = ctrack.translation[i], ctrack.rotation[i]
+                composed = dsf_mat(root_piv, (kp_t.x, kp_t.y, kp_t.z), (kp_r.x, kp_r.y, kp_r.z)) @ dsf_mat(
+                    cpiv, (kc_t.x, kc_t.y, kc_t.z), (kc_r.x, kc_r.y, kc_r.z)
+                )
+                expected = p_mat @ src_h.sample(src_h.clips[0], i / 120.0)[f"part{k}_LOD0"] @ p_inv
+                np.testing.assert_allclose(composed, expected, atol=1e-6)
+
+        # Non-hierarchical 8-part assembly on the same max_slot=24 donor cannot reclaim and rejects cleanly.
+        src_flat, body_flat = self._make_8part_wing(hierarchical=False)
+        groups_flat = aero.groups(src_flat, body_flat, PLACE, donor_206)
+        assert all(g.reuse_owner for g in groups_flat)
+        with self.assertRaisesRegex(ValueError, "limit"):
+            ind.allocate(donor_206, bytes(modl), groups_flat, b"seed")
+
+        # When plenty of slot headroom exists (max_slot + 8 < 32), Option B stays off (legacy all-children preserved).
+        tree_small, _ = _fixture()
+        groups_small = aero.groups(src_h, body_h, PLACE, tree_small.encode())
+        assert len(groups_small) == 8 and all(g.reuse_owner for g in groups_small)
