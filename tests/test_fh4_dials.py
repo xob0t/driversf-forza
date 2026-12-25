@@ -263,6 +263,11 @@ class PrivateDials(unittest.TestCase):
         weights = np.array([0.25, 0.25, 0.5])
         np.testing.assert_array_equal((weights @ corners) % 1, (weights @ source[ids]) % 1)
         np.testing.assert_array_equal(reader, source * (1, -1) + (0, 1))
+        # vertex_uv accepts both 1D flat and 2D (T, 3) index arrays.
+        v_flat = self.face().vertex_uv(self.mesh, reader, ids.ravel())
+        v_2d = self.face().vertex_uv(self.mesh, reader, ids)
+        np.testing.assert_array_equal(v_2d, v_flat)
+        np.testing.assert_array_equal(v_2d[ids], corners)
 
     def test_conflicting_weld_declines_the_face(self):
         ids = np.array([[9, 5, 12], [12, 5, 88]])

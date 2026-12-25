@@ -193,9 +193,10 @@ class PrivateGauge:
         corners = self.corners(mesh, reader_uv, indices)
         if corners is None:
             return None
+        flat = np.asarray(indices).ravel()
         uv = np.full((len(reader_uv), 2), np.nan)
-        uv[indices] = corners.reshape(-1, 2)
-        if np.array_equal(uv[indices], corners.reshape(-1, 2)):
+        uv[flat] = corners.reshape(-1, 2)
+        if np.array_equal(uv[flat], corners.reshape(-1, 2)):
             return uv
         return None
 
@@ -214,7 +215,8 @@ class DialSection(carbin.SubSection):
         # cutout can copy the list and append decal vertices. Each retained
         # index must still address the exact object emitted by the importer.
         if (
-            ids.min() >= 0
+            ids.size
+            and ids.min() >= 0
             and ids.max() < len(self.uv)
             and all(pool[i + self.offset] is self.vertices[i] for i in np.unique(ids))
         ):

@@ -269,7 +269,7 @@ def _attach(stream, entries, resources, used, kind, trace, rgba, variants):
 
 def install(stream, clones, report, face, folder, limits, read_limit):
     """Try both views on a disposable copy only after the baseline won all retries."""
-    cockpit = report.get("cockpit", {}).get("interior") or {}
+    cockpit = (report.get("cockpit") or {}).get("interior") or {}
     exterior = report.get("exterior") or {}
     variants = report.get("chassis_variants", {})
     traces = [cockpit.pop("_dial", None), exterior.pop("_dial", None)]
