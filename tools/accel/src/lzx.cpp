@@ -453,9 +453,6 @@ struct Decoder {
     }
 
     int32_t read_block_header(BitReader& bits) {
-        if (block_type == UNCOMPRESSED && (block_length & 1u)) {
-            bits.pos += 1;
-        }
         block_type = bits.read(3);
         block_length = (bits.read(16) << 8) | bits.read(8);
         block_remaining = static_cast<int64_t>(block_length);
@@ -591,6 +588,9 @@ struct Decoder {
                     wp = (wp + first) & mask;
                 }
                 bits.pos += run32;
+                if (block_remaining == 0 && (block_length & 1u)) {
+                    bits.pos += 1;
+                }
                 window_pos = wp;
                 continue;
             }

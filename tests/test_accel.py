@@ -903,6 +903,8 @@ class AccelParityTest(unittest.TestCase):
         self.assertIsNone(_accel.visibility_raster(np.zeros((1, 3, 3)), np.zeros(1, np.int64), 16, np.zeros(10)))
 
     def test_dds_decode_rgba_parity(self):
+        import struct
+
         from dsfforza.formats import xds
 
         rng = np.random.default_rng(901)
@@ -917,6 +919,15 @@ class AccelParityTest(unittest.TestCase):
                 with _no_accel():
                     p = xds.decode_rgba(raw, w, h, fourcc)
                 self.assertEqual(a, p, f"mismatch for {fourcc} {w}x{h}")
+
+        # Explicit DXT1 1-bit alpha blocks (c0 <= c1, index 3 = transparent black)
+        dxt1_1bit = struct.pack("<HHI", 0x001F, 0xF800, 0xFFFFFFE4) + struct.pack("<HHI", 0xFFFF, 0xFFFF, 0xFFFFFFFF)
+        a1 = xds.decode_rgba(dxt1_1bit, 8, 4, b"DXT1")
+        with _no_accel():
+            p1 = xds.decode_rgba(dxt1_1bit, 8, 4, b"DXT1")
+        self.assertEqual(a1, p1)
+        self.assertEqual(tuple(a1[12:16]), (0, 0, 0, 0))
+        self.assertEqual(tuple(a1[16:20]), (0, 0, 0, 0))
 
     def test_dash_curves_raster_signed_parity(self):
         rng = np.random.default_rng(902)
@@ -1185,11 +1196,28 @@ class AccelParityTest(unittest.TestCase):
         _lzx_build_block(w4, lzx.VERBATIM, [ord("a"), ord("b"), ord("c"), ("off", 3, 5)], 8, window_bits=15)
         blob_cross = _lzx_xmem([(4, w4.finish()), (4, b"\x00\x00")])
 
+        # 6. Odd-length uncompressed block ending at an XMemCompress chunk boundary (#1064).
+        w5a = _LzxBitWriter()
+        w5a.write(0, 1)
+        w5a.write(lzx.UNCOMPRESSED, 3)
+        w5a.write(0, 16)
+        w5a.write(3, 8)
+        w5a.align_uncompressed()
+        chunk5a = bytes(w5a.out) + struct.pack("<3I", 1, 1, 1) + b"abc" + b"\x00"
+        w5b = _LzxBitWriter()
+        w5b.write(lzx.UNCOMPRESSED, 3)
+        w5b.write(0, 16)
+        w5b.write(4, 8)
+        w5b.align_uncompressed()
+        chunk5b = bytes(w5b.out) + struct.pack("<3I", 1, 1, 1) + b"DEFG"
+        blob_odd_boundary = _lzx_xmem([(3, chunk5a), (4, chunk5b)])
+
         for name, blob, sz, wb in (
             ("verbatim+e8", blob_verb, total, 17),
             ("aligned", blob_aligned, total2, 17),
             ("uncomp+odd+verb", blob_uncomp, 11, 17),
             ("cross-frame-w15", blob_cross, 8, 15),
+            ("odd-uncomp-boundary", blob_odd_boundary, 7, 17),
         ):
             acc = lzx.xmem_decompress(blob, sz, wb)
             with _no_accel():
@@ -1199,29 +1227,10 @@ class AccelParityTest(unittest.TestCase):
     def test_lzx_error_handling_parity(self):
         import struct
 
-        # Unsupported window_bits
-        for bad_wb in (14, 22):
-            with self.assertRaises(lzx.LzxError):
-                lzx.xmem_decompress(b"", 0, bad_wb)
-        # Negative size
-        with self.assertRaises(lzx.LzxError):
-            lzx.xmem_decompress(b"", -1)
-        # Output size mismatch (empty stream wanting 4 bytes)
-        with self.assertRaises(lzx.LzxError):
-            lzx.xmem_decompress(b"", 4)
-        # Truncated framing header (0xFF short header < 5 bytes, default header < 2 bytes)
-        with self.assertRaises(lzx.LzxError):
-            lzx.xmem_decompress(b"\xff\x00\x10", 16)
-        with self.assertRaises(lzx.LzxError):
-            lzx.xmem_decompress(b"\x01", 16)
         # Bad block type (0)
         bad_blk = b"\xff" + struct.pack(">HH", 8, 4) + b"\x00\x00\x00\x00"
-        with self.assertRaises(lzx.LzxError):
-            lzx.xmem_decompress(bad_blk, 8)
         # Over-subscribed pretree (all 20 symbols length 1)
-        # 1 bit header (0), 3 bits VERBATIM (001), 24 bits len (8), then 20*4 bits all 1 -> 0x1111...
         bits_val = (0 << 27) | (1 << 24) | 8
-        # Pack MSB-first into 16-bit LE words
         stream = bytearray()
         word, n = 0, 0
         for val, nb in [(bits_val, 28)] + [(1, 4)] * 20:
@@ -1234,8 +1243,27 @@ class AccelParityTest(unittest.TestCase):
         if n:
             stream += struct.pack("<H", word << (16 - n))
         over = b"\xff" + struct.pack(">HH", 8, len(stream)) + bytes(stream)
-        with self.assertRaises(lzx.LzxError):
-            lzx.xmem_decompress(over, 8)
+
+        def check_errors():
+            for bad_wb in (14, 22):
+                with self.assertRaises(lzx.LzxError):
+                    lzx.xmem_decompress(b"", 0, bad_wb)
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(b"", -1)
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(b"", 4)
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(b"\xff\x00\x10", 16)
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(b"\x01", 16)
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(bad_blk, 8)
+            with self.assertRaises(lzx.LzxError):
+                lzx.xmem_decompress(over, 8)
+
+        check_errors()
+        with _no_accel():
+            check_errors()
 
     def test_gui_harmonic_fill_median_and_match_glyph_parity(self):
         rng = np.random.default_rng(1001)

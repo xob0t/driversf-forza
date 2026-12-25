@@ -3,7 +3,7 @@
 Each card of the garage's card browser has its disc (`Spr3D.unlocked<N>`) at
 its own top right corner, where it overlaps the picture of the next card
 behind it. dsfcars.asi `[hud] card_emblem` shows the Forza logo there for a
-car with `GarageEmblem = 1` and the vanilla SF disc otherwise
+car with `GarageEmblem >= 1` and the vanilla SF disc otherwise
 (research/gui-assets.md, "Garage card emblem").
 
 The run needs `[garage] menu_debug=1` and `[hud] emblem_debug=1` in the
@@ -20,7 +20,7 @@ even pace leave nearly tied with one tap off; check such an offset by hand.
     uv run dsff emblem_check %LOCALAPPDATA%/Temp/dsfforza-wsb/runs/<stamp> [--hud out/x/gui/hud.lua]
 
 `--hud` also checks each logged decision against the hud.lua the run used
-(Forza logo exactly for its `GarageEmblem = 1` cars). Exit code 1 on a mismatch.
+(Forza logo exactly for its `GarageEmblem >= 1` cars). Exit code 1 on a mismatch.
 """
 
 from __future__ import annotations
@@ -74,11 +74,14 @@ def parse_log(lines) -> dict:
         if not m:
             continue
         t = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
-        if m := re.search(r"hud: emblem: fill (\d+) card (\d+) model (\d+) -> (\w)", line):
+        if m := re.search(r"hud: emblem: fill (\d+) card (\d+) model (\d+) -> (?:slot (\d+)|(\w))", line):
             if int(m[1]) != fill_no:
                 fill_no = int(m[1])
                 out["fills"].append((t, {}))
-            emblem = "S" if m[4] == "S" else "F"  # "emblem" (before the rename: "Forza logo") or "SF"
+            if m[4] is not None:
+                emblem = "S" if int(m[4]) == 0 else "F"  # mod_hud.cpp: slot 0 = SF, 1..12 = emblem atlas
+            else:
+                emblem = "S" if m[5] == "S" else "F"  # legacy: "SF" vs "Forza logo" / "emblem"
             out["fills"][-1][1][int(m[2]) - 1] = (int(m[3]), emblem)
             cars = out["lists"][-1][1]["cars"] if out["lists"] else 0
             out["decisions"][int(m[3])] = (emblem, cars)
@@ -120,6 +123,11 @@ def last_before(records: list, t: float):
             break
         best = record
     return best
+
+
+def hud_emblem_ids(text: str) -> set[int]:
+    """Model IDs with GarageEmblem >= 1 in a hud.lua file."""
+    return {int(m) for m in re.findall(r"\[(\d+)\] = \{[^\n]*GarageEmblem = [1-9]\d*\b", text)}
 
 
 def check(run: Path, hud: Path | None = None) -> int:
@@ -176,7 +184,7 @@ def check(run: Path, hud: Path | None = None) -> int:
     )
     if hud:
         text = hud.read_text(encoding="utf-8")
-        forza = {int(m) for m in re.findall(r"\[(\d+)\] = \{[^\n]*GarageEmblem = 1", text)}
+        forza = hud_emblem_ids(text)
         # Groups of 20 cars or more are shown 19 cards at a time, so card 20's spare sprite is
         # always free for the logo (with [garage] max_cars=20, no window, a group of 20 keeps SF).
         wrong = sorted(k for k, (e, _cars) in log["decisions"].items() if (k in forza) != (e == "F"))

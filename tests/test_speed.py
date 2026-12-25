@@ -454,14 +454,17 @@ def _decode_reference(blocks: bytes, width: int, height: int, fourcc: bytes) -> 
                     tuple((2 * x + y) // 3 for x, y in zip(p0, p1)),
                     tuple((x + 2 * y) // 3 for x, y in zip(p0, p1)),
                 ]
+                dxt1_transparent = False
             else:
                 colours = [p0, p1, tuple((x + y) // 2 for x, y in zip(p0, p1)), (0, 0, 0)]
+                dxt1_transparent = True
             for i in range(16):
                 x, y = bx * 4 + i % 4, by * 4 + i // 4
                 if x < width and y < height:
+                    ci = (idx >> (2 * i)) & 3
                     o = (y * width + x) * 4
-                    out[o : o + 3] = bytes(colours[(idx >> (2 * i)) & 3])
-                    out[o + 3] = alpha[i]
+                    out[o : o + 3] = bytes(colours[ci])
+                    out[o + 3] = 0 if (dxt1_transparent and ci == 3) else alpha[i]
     return out
 
 

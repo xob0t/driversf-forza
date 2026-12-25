@@ -141,27 +141,30 @@ class LzxDecoder:
         while x < last:
             z = _read_symbol(bits, table, max_len)
             if z == 17:
-                for _ in range(bits.read(4) + 4):
-                    lengths[x] = 0
-                    x += 1
+                run = bits.read(4) + 4
+                if x + run > last:
+                    raise LzxError("corrupt or truncated LZX stream")
+                lengths[x : x + run] = [0] * run
+                x += run
             elif z == 18:
-                for _ in range(bits.read(5) + 20):
-                    lengths[x] = 0
-                    x += 1
+                run = bits.read(5) + 20
+                if x + run > last:
+                    raise LzxError("corrupt or truncated LZX stream")
+                lengths[x : x + run] = [0] * run
+                x += run
             elif z == 19:
                 run = bits.read(1) + 4
+                if x + run > last:
+                    raise LzxError("corrupt or truncated LZX stream")
                 z = _read_symbol(bits, table, max_len)
                 value = (lengths[x] - z) % 17
-                for _ in range(run):
-                    lengths[x] = value
-                    x += 1
+                lengths[x : x + run] = [value] * run
+                x += run
             else:
                 lengths[x] = (lengths[x] - z) % 17
                 x += 1
 
     def _read_block_header(self, bits: _Bits) -> None:
-        if self.block_type == UNCOMPRESSED and self.block_length & 1:
-            bits.pos += 1  # uncompressed blocks are padded to even length
         self.block_type = bits.read(3)
         self.block_length = self.block_remaining = (bits.read(16) << 8) | bits.read(8)
         if self.block_type == ALIGNED:
@@ -182,6 +185,8 @@ class LzxDecoder:
                 bits.pos -= 2
             bits.buf, bits.left = 0, 0
             data = bits.data
+            if bits.pos + 12 > len(data):
+                raise LzxError("uncompressed block truncated")
             self.r0 = int.from_bytes(data[bits.pos : bits.pos + 4], "little")
             self.r1 = int.from_bytes(data[bits.pos + 4 : bits.pos + 8], "little")
             self.r2 = int.from_bytes(data[bits.pos + 8 : bits.pos + 12], "little")
@@ -190,6 +195,8 @@ class LzxDecoder:
             raise LzxError(f"bad block type {self.block_type}")
 
     def decompress_chunk(self, data: bytes, out_len: int) -> bytes:
+        if out_len > self.window_size:
+            raise LzxError("corrupt or truncated LZX stream")
         bits = _Bits(data)
         if not self.header_read:
             if bits.read(1):
@@ -208,8 +215,12 @@ class LzxDecoder:
         start_pos = self.frame_pos
         togo = out_len - ((self.window_pos - start_pos) & mask)
         while togo > 0:
+            if self.block_remaining < 0:
+                raise LzxError("corrupt or truncated LZX stream")
             if self.block_remaining == 0:
                 self._read_block_header(bits)
+                if self.block_remaining == 0:
+                    continue
             this_run = min(self.block_remaining, togo)
             togo -= this_run
             self.block_remaining -= this_run
@@ -228,6 +239,8 @@ class LzxDecoder:
                 else:
                     wp = (wp + first) & mask
                 bits.pos += this_run
+                if self.block_remaining == 0 and (self.block_length & 1):
+                    bits.pos += 1  # uncompressed blocks are padded to even length
                 self.window_pos = wp
                 continue
 
@@ -480,8 +493,10 @@ class LzxDecoder:
             if this_run < 0:
                 # A match ran past the end of the frame: its extra bytes belong to
                 # the block and to the next frame (frame_pos, below).
-                self.block_remaining -= -this_run
+                self.block_remaining += this_run
                 togo += this_run
+                if self.block_remaining < 0:
+                    raise LzxError("corrupt or truncated LZX stream")
 
         self.frame_pos = (start_pos + out_len) & mask
         if start_pos + out_len <= win_size:
@@ -523,10 +538,14 @@ def _xmem_decompress_py(data: bytes, size: int, window_bits: int = 17) -> bytes:
     pos = 0
     while len(out) < size and pos < len(data):
         if data[pos] == 0xFF:
+            if pos + 5 > len(data):
+                raise LzxError("corrupt or truncated LZX stream")
             frame = (data[pos + 1] << 8) | data[pos + 2]
             chunk = (data[pos + 3] << 8) | data[pos + 4]
             pos += 5
         else:
+            if pos + 2 > len(data):
+                raise LzxError("corrupt or truncated LZX stream")
             frame = 32768
             chunk = (data[pos] << 8) | data[pos + 1]
             pos += 2

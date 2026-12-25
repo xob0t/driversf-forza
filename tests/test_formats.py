@@ -212,6 +212,76 @@ def test_lzx_short_uncompressed_block() -> None:
     raise AssertionError("a truncated uncompressed block decoded")
 
 
+def _lzx_uncompressed_block(payload: bytes, *, first_block: bool, r: tuple[int, int, int] = (1, 1, 1)) -> bytes:
+    w = _BitWriter()
+    if first_block:
+        w.write(0, 1)  # no E8 translation
+    w.write(lzx.UNCOMPRESSED, 3)
+    w.write(len(payload) >> 8, 16)
+    w.write(len(payload) & 0xFF, 8)
+    was_aligned = w.n == 0
+    raw = bytearray(w.bytes())
+    if was_aligned:
+        raw += b"\x00\x00"
+    raw += struct.pack("<3I", *r) + payload
+    if len(payload) & 1:
+        raw.append(0)
+    return bytes(raw)
+
+
+def test_lzx_odd_uncompressed_at_chunk_boundary() -> None:
+    """Issue #1064: odd-length UNCOMPRESSED block ending at a chunk boundary must not skip byte 0 of chunk 2."""
+    c1 = _lzx_uncompressed_block(b"abc", first_block=True, r=(3, 2, 1))
+    c2 = _lzx_uncompressed_block(b"DEFG", first_block=False, r=(1, 1, 1))
+    blob = _xmem([(3, c1), (4, c2)])
+    assert lzx.xmem_decompress(blob, 7) == b"abcDEFG"
+    assert lzx._xmem_decompress_py(blob, 7) == b"abcDEFG"
+
+    # Also test odd-length uncompressed chunk 1 followed by a verbatim chunk 2 using persisted R0=3.
+    w = _BitWriter()
+    w.write(lzx.VERBATIM, 3)
+    w.write(0, 16)
+    w.write(3, 8)
+    main_elements = lzx.NUM_CHARS + lzx.POSITION_SLOTS[17] * 8
+
+    def lengths(count: int, z: int) -> None:
+        for sym in range(lzx.PRETREE_SYMBOLS):
+            w.write(1 if sym == z else 0, 4)
+        for _ in range(count):
+            w.write(0, 1)
+
+    lengths(256, 7)
+    lengths(main_elements - 256, 7)
+    lengths(249, 0)
+    w.write(lzx.NUM_CHARS + (0 << 3) + (3 - 2), 10)  # repeat R0=3, length 3 -> "abc"
+    blob2 = _xmem([(3, c1), (3, w.bytes())])
+    assert lzx.xmem_decompress(blob2, 6) == b"abcabc"
+    assert lzx._xmem_decompress_py(blob2, 6) == b"abcabc"
+
+
+def test_lzx_match_overrun_and_truncated_framing_py() -> None:
+    """Issue #1064: match overrun past block_remaining and truncated framing raise LzxError in pure-Python fallback."""
+    # Block length 3, but tokens emit 1 literal + match of length 5 -> overruns block_remaining (-3).
+    overrun = _xmem([(10, _lzx_verbatim([ord("a"), (1, 5)], 3))])
+    for fn in (lzx.xmem_decompress, lzx._xmem_decompress_py):
+        try:
+            fn(overrun, 10)
+        except lzx.LzxError:
+            pass
+        else:
+            raise AssertionError(f"{fn.__name__} accepted match overrun past block_remaining")
+
+    # Truncated XMemCompress framing headers must raise LzxError (not IndexError).
+    for bad in (b"\xff\x00\x10", b"\x01"):
+        for fn in (lzx.xmem_decompress, lzx._xmem_decompress_py):
+            try:
+                fn(bad, 16)
+            except lzx.LzxError:
+                pass
+            else:
+                raise AssertionError(f"{fn.__name__} accepted truncated framing {bad!r}")
+
+
 def test_forzazip_lzx_entry() -> None:
     """A method-21 entry reads back through ForzaZip (LZX + CRC check)."""
     content = b"abcabcabcz"
@@ -487,10 +557,106 @@ def test_xds_packed_base_offset() -> None:
     for (w, h), offset in (((8, 90), (4, 0)), ((16, 16), (4, 0)), ((32, 8), (0, 4)), ((56, 12), (0, 4))):
         data = _packed_xds(w, h, offset)
         assert xds.packed_base_offset(data) == offset, (w, h)
+        blocks, uw, uh, fourcc = xds.untile(data)
+        assert (uw, uh, fourcc) == (w, h, b"DXT5")
+        rgba = xds.decode_rgba(blocks, uw, uh, fourcc)
+        assert min(rgba[3::4]) == 255 and min(rgba[0::4]) == 255, (w, h)
         img = dash_scene.decode_xds(data)
         assert img.shape == (h, w, 4) and img[..., 3].min() == 1.0, (w, h)
     assert xds.packed_base_offset(_packed_xds(32, 32, (0, 0))) == (0, 0)  # no side under 32 px
     assert xds.packed_base_offset(_packed_xds(8, 90, (0, 0), packed=False)) == (0, 0)
+
+
+def test_dds_downsample_thin_dimensions() -> None:
+    """Issue #1065: dds.downsample clamps neighbour coordinates when width < 2 or height < 2."""
+    from dsfforza.formats import dds
+
+    # 1x1 preserves pixel verbatim
+    out, w, h = dds.downsample(bytes([10, 20, 30, 40]), 1, 1)
+    assert (w, h) == (1, 1) and bytes(out) == bytes([10, 20, 30, 40])
+    # 1x4 averages vertical pairs (0,1) and (2,3)
+    col = bytes([0, 10, 20, 255, 100, 30, 40, 255, 50, 60, 70, 0, 150, 80, 90, 255])
+    out, w, h = dds.downsample(col, 1, 4)
+    assert (w, h) == (1, 2) and bytes(out) == bytes([50, 20, 30, 255, 100, 70, 80, 128])
+    # 4x1 averages horizontal pairs (0,1) and (2,3)
+    out, w, h = dds.downsample(col, 4, 1)
+    assert (w, h) == (2, 1) and bytes(out) == bytes([50, 20, 30, 255, 100, 70, 80, 128])
+    # 1x2 and 2x1
+    pair = bytes([10, 20, 30, 40, 20, 30, 40, 50])
+    for dims in ((1, 2), (2, 1)):
+        out, w, h = dds.downsample(pair, *dims)
+        assert (w, h) == (1, 1) and bytes(out) == bytes([15, 25, 35, 45])
+
+
+def test_dxt1_1bit_alpha_decode() -> None:
+    """Issue #1065: DXT1 blocks with c0 <= c1 decode palette index 3 as transparent black (0, 0, 0, 0)."""
+    # c0=0x001F (blue), c1=0xF800 (red) -> c0 <= c1 (3-colour + 1-bit alpha mode)
+    # Row 0 indices: 0, 1, 2, 3; remaining rows: 3
+    idx = 0 | (1 << 2) | (2 << 4) | (3 << 6) | (0xFFFFFF00)
+    block_1bit = struct.pack("<HHI", 0x001F, 0xF800, idx)
+    rgba = xds.decode_rgba(block_1bit, 4, 4, b"DXT1")
+    assert tuple(rgba[0:4]) == (0, 0, 255, 255)
+    assert tuple(rgba[4:8]) == (255, 0, 0, 255)
+    assert tuple(rgba[8:12]) == (127, 0, 127, 255)
+    assert tuple(rgba[12:16]) == (0, 0, 0, 0)
+    # c0 == c1 also uses 1-bit alpha mode for index 3
+    block_eq = struct.pack("<HHI", 0xFFFF, 0xFFFF, 0xFFFFFFFF)
+    assert tuple(xds.decode_rgba(block_eq, 4, 4, b"DXT1")[0:4]) == (0, 0, 0, 0)
+    # c0 > c1 uses 4-colour opaque mode for index 3
+    block_4col = struct.pack("<HHI", 0xF800, 0x001F, 0xFFFFFFFF)
+    assert tuple(xds.decode_rgba(block_4col, 4, 4, b"DXT1")[0:4]) == (85, 0, 170, 255)
+
+
+def test_fxobj_disassemble_xenos_encoding() -> None:
+    """Issue #1066: fxobj.disassemble matches Xenos encoding for tfetch swizzle, mulsc/addsc/subsc, export dst, dp2add."""
+    from dsfforza.formats import fxobj
+
+    def pack_program(insns: list[tuple[bool, int, int, int]]) -> bytes:
+        # One 48-bit exec_end CF at slot 0 (addr=1, count=len(insns), seq bits) + nop at slot 1.
+        seq = sum((1 << (2 * k)) for k, (is_fetch, _, _, _) in enumerate(insns) if is_fetch)
+        cf0 = (2 << 44) | (seq << 16) | (len(insns) << 12) | 1
+        d0 = cf0 & 0xFFFFFFFF
+        d1 = (cf0 >> 32) & 0xFFFF
+        d2 = 0
+        words = [d0, d1, d2]
+        for _, a0, a1, a2 in insns:
+            words.extend((a0, a1, a2))
+        return struct.pack(f">{len(words)}I", *words)
+
+    # 1. tfetch: op=1, src=r2, dst=r3, slot=tf4, absolute src_swiz=.xyz (0 | 1<<2 | 2<<4 = 0x24), dst=.xyzw
+    tf_xyz = (True, 1 | (2 << 5) | (3 << 12) | (4 << 20) | (0x24 << 26), 0 | (1 << 3) | (2 << 6) | (3 << 9), 0)
+    # tfetch with .xyx (0 | 1<<2 | 0<<4 = 0x04)
+    tf_xyx = (True, 1 | (5 << 5) | (6 << 12) | (1 << 20) | (0x04 << 26), 0 | (1 << 3) | (2 << 6) | (3 << 9), 0)
+
+    # 2. dp2add (vop=17): vdst=r1, vmask=0xF, src1=r2, src2=r3, src3=c7
+    dp2add = (False, 1 | (0xF << 16), 0, 7 | (3 << 8) | (2 << 16) | (17 << 24) | (1 << 30) | (1 << 31))
+
+    # 3. mulsc1 (sop=43) + export=1 (vdst=0, sdst=5 -> must export to oC0, NOT oC5!)
+    #    r3=12 (constant c12), sel3=1, s3 = 0x10 (temp bits 2..5 = 16, x-slot=0->x, w-slot=(0+3)&3=3->w), n3=1
+    #    expected temp = (43 & 1) | (1 << 1) | (0x10 & 0x3C) = 1 | 2 | 16 = 19 -> r19.x
+    mulsc1_export = (
+        False,
+        0 | (5 << 8) | (1 << 15) | (0x8 << 20) | (43 << 26),
+        0x10 | (1 << 24),
+        12 | (1 << 29),
+    )
+
+    # 4. subsc0 (sop=46), non-export (sdst=4), r3=9, sel3=0, s3=0xC9 (bits 0..1=1->y, bits 2..5=8, bits 6..7=3->(3+3)&3=2->z)
+    #    expected temp = (46 & 1) | (0 << 1) | (0xC9 & 0x3C) = 8 -> r8.y; constant c9.z
+    subsc0 = (
+        False,
+        0 | (4 << 8) | (0x1 << 20) | (46 << 26),
+        0xC9,
+        9,
+    )
+
+    lines = fxobj.disassemble(pack_program([tf_xyz, tf_xyx, dp2add, mulsc1_export, subsc0]), names={12: "PaintScale"})
+    text = "\n".join(lines)
+    assert "tfetch r3.xyzw, r2.xyz, tf4" in text, text
+    assert "tfetch r6.xyzw, r5.xyx, tf1" in text, text
+    assert "dp2add r1.xyzw, r2.xyzw, r3.xyzw, c7.xyzw" in text, text
+    assert "+mulsc1 oC0.___w, -c12{PaintScale}.w, r19.x" in text, text
+    assert "+subsc0 r4.x___, c9.z, r8.y" in text, text
 
 
 def test_xds_dds_header() -> None:

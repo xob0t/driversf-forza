@@ -598,3 +598,53 @@ class DecalTests(unittest.TestCase):
         self.assertEqual(bytes(b_fast.buffers[32]), bytes(b_slow.buffers[32]))
         uv1_lit = np.frombuffer(bytes(b_slow.buffers[32]), "<f2", count=2, offset=12)
         np.testing.assert_allclose(uv1_lit, [0.25, 0.25], atol=1e-3)
+
+    def test_reference_decal_matches_vehicle_material_for_body_and_stripe_badge(self):
+        """Issue #1067: forza_render._reference_decal sets program='paint' and stripe_badge coat optics."""
+        from types import SimpleNamespace
+
+        from dsfforza.harness import forza_render as fr
+
+        p = cr.Paint((0.01,) * 3, (0.001,) * 3, 5.0, (0.55 / 2.55) ** 2, reflection=1.0)
+        tex = np.full((2, 2, 4), [222 / 255, 194 / 255, 139 / 255, 1.0], np.float32)
+        view = SimpleNamespace(eye_dir=np.array([0.0, 0.0, -1.0]))
+        light = np.array([0.0, 0.0, 1.0], np.float32)
+        nn = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], np.float32)
+        rr = np.array(
+            [[0.0, 0.0, -1.0], [np.sqrt(1 - 0.3**2), 0.0, -0.3], [np.sqrt(1 - 0.1**2), 0.0, -0.1]], np.float32
+        )
+        uv = np.full((3, 2), 0.5, np.float32)
+        occ = np.ones(3, np.float32)
+        lighting = cr.Lighting(ambient=1.0, key=1.0, env=1.0)
+
+        for tech, settings in (
+            ("body", {}),
+            ("body_2", {}),
+            ("body_3", {"body_3": {"PaintScale": 0.4}}),
+            ("stripe_badge", {}),
+            ("stripe_badge", {"stripe_badge": {"PaintScale": 0.1, "FresnelIndex": 1.0, "FresnelScalar": 0.0}}),
+        ):
+            s = decals.spec(tech, settings)
+            built = cr.Material("textured", tex, (0, 0, 0))
+            info = {
+                "vec4s": {"g_v4DecalMode": s.mode, "g_v4DecalTint": s.tint, "g_v4DecalGloss": s.gloss},
+                "floats": {"g_fAlphaClip": s.clip},
+                "path": f"FORZA_Decal_{tech}",
+            }
+            cr._configure_vehicle_material(built, bytes(8), info, tech, None, p, physical=True)
+            built.pwl = True
+
+            ref = cr.Material(
+                "textured", tex, (0, 0, 0), program="forza_paint" if tech != "stripe_badge" else "forza_textured"
+            )
+            fr._reference_decal(ref, tech, settings.get(tech, {}), fm.gloss_params(settings, tech), p, wheel=False)
+
+            self.assertEqual(ref.program, "paint", tech)
+            self.assertEqual(ref.alpha_test, built.alpha_test, tech)
+            self.assertEqual(ref.decal_coat, built.decal_coat, tech)
+            self.assertEqual(ref.shading, built.shading, tech)
+
+            out_built, f_built = cr._shade_physical(built, view, light, nn, uv, occ, rr, lighting)
+            out_ref, f_ref = cr._shade_physical(ref, view, light, nn, uv, occ, rr, lighting)
+            np.testing.assert_allclose(out_ref, out_built, atol=1e-6, err_msg=tech)
+            np.testing.assert_allclose(f_ref, f_built, atol=1e-6, err_msg=tech)

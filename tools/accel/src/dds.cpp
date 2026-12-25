@@ -634,7 +634,7 @@ static void decode_dxt1_rgba(const uint8_t* blocks, int32_t width, int32_t heigh
                 pal[3] = pack_rgba32((r0 + 2 * r1) / 3, (g0 + 2 * g1) / 3, (b0 + 2 * b1) / 3, 255u);
             } else {
                 pal[2] = pack_rgba32((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2, 255u);
-                pal[3] = 0xFF000000u;
+                pal[3] = 0x00000000u;
             }
             const int32_t px_base = bx * 4;
             uint8_t* dst0 = out_y + static_cast<int64_t>(px_base) * 4;

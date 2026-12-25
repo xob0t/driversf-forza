@@ -126,10 +126,11 @@ def analyse(r: Run) -> dict:
     if len(launch) >= 3:
         mt = statistics.mean(x for x, _ in launch)
         mv = statistics.mean(y for _, y in launch)
-        slope = sum((x - mt) * (y - mv) for x, y in launch) / sum((x - mt) ** 2 for x, _ in launch)
-        t0 = mt - (mv - rest) / slope if slope > 0 else t[go]
+        denom = sum((x - mt) ** 2 for x, _ in launch)
+        slope = sum((x - mt) * (y - mv) for x, y in launch) / denom if denom > 0 else 0.0
+        t0 = mt - (mv - rest) / slope if slope > 0 else t[go - first]
     else:
-        t0 = t[go]
+        t0 = t[go - first]
     t = [x - t0 for x in t]
     dist = [0.0]
     for i in range(1, len(pos)):
@@ -408,6 +409,20 @@ def dirt_table(runs: list[Run]) -> list[dict]:
     return rows
 
 
+def _load_labels(manifests: list[Path]) -> dict[int, str]:
+    labels: dict[int, str] = {}
+    for manifest in manifests:
+        data = json.loads(manifest.read_text())
+        cars = data.get("cars", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+        for car in cars:
+            if not isinstance(car, dict):
+                continue
+            car_id = car.get("spool_id", car.get("id"))
+            if car_id is not None:
+                labels[int(car_id)] = f"{car.get('name', car.get('car', '?'))} on {car.get('host', '?')}"
+    return labels
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("logs", type=Path, nargs="+", help="Driver.log files or run folders")
@@ -427,12 +442,7 @@ def main(argv: list[str] | None = None) -> None:
             print("\t".join(fmt(row.get(c)) for c in DIRT_COLUMNS))
         return
 
-    labels: dict[int, str] = {}
-    for manifest in args.labels:
-        data = json.loads(manifest.read_text())
-        for car in data.get("cars", data if isinstance(data, list) else []):
-            if isinstance(car, dict) and "id" in car:
-                labels[int(car["id"])] = f"{car.get('name', car.get('car', '?'))} on {car.get('host', '?')}"
+    labels = _load_labels(args.labels)
     runs, info = parse(args.logs)
     rows = [analyse(r) for r in runs]
     mans = [m for m in (manoeuvre(r) for r in runs) if m]
