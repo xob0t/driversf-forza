@@ -387,7 +387,10 @@ def _track_values(track: ET.Element) -> list[float] | None:
     children = list(track)
     try:
         if children:
-            if any("KeyFrame" not in k.tag or len(k) > 0 or "KeySpline" in k.attrib for k in children):
+            if any(
+                "KeyFrame" not in k.tag or len(k) > 0 or "KeySpline" in k.attrib or "EasingFunction" in k.attrib
+                for k in children
+            ):
                 return None
             vals = [float(k.get("Value", "")) for k in children]
         else:
@@ -947,7 +950,7 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or name in st.all_targets:
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or rw < 0 or rh < 0 or name in st.all_targets:
         return False
     if "Stroke" in node.attrib and node.get("Stroke") != node.get("Fill"):
         return False
@@ -966,7 +969,11 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     if op == 1.0 and (ex0, ey0, ex1, ey1) == st.box_n:
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
         return True
-    if st.rgb is None:
+    if "Stroke" in node.attrib:
+        sw = float(node.get("StrokeThickness", 1.0))
+        if not math.isfinite(sw) or sw != 0.0:
+            return False
+    if st.rgb is None or ex1 <= ex0 or ey1 <= ey0:
         return False
     se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
     if any(abs(v - round(v)) > 1e-6 for v in se):

@@ -904,6 +904,9 @@ class LiveGearIslandTests(unittest.TestCase):
             f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}">'
             '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="50"><EasingDoubleKeyFrame.EasingFunction>'
             "<BackEase/></EasingDoubleKeyFrame.EasingFunction></EasingDoubleKeyFrame></DoubleAnimationUsingKeyFrames>",
+            f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}">'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="50" EasingFunction="{StaticResource Ease}"/>'
+            "</DoubleAnimationUsingKeyFrames>",
         ]
         for track in bad_tracks:
             page = self._build_xaml(include_static=False)
@@ -970,6 +973,25 @@ class LiveGearIslandTests(unittest.TestCase):
             ),
         )
         self.assertIsNone(self._find(page, with_capture=False))
+
+        # Static Stroke == Fill rectangle whose fill box is outside crop (774+20=794 < 796)
+        # but whose stroke overhang (pad=5 -> 799 > 796) enters the crop must be rejected.
+        page = self._build_xaml(include_static=False)
+        page.find("{*}Canvas").append(
+            ElementTree.fromstring(
+                f'<Rectangle {ns} Fill="White" Stroke="White" StrokeThickness="10" '
+                'Canvas.Left="774" Canvas.Top="400" Width="20" Height="20"/>'
+            )
+        )
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # Negative Width / Height rectangles must be rejected.
+        for dims in ('Width="-10" Height="20"', 'Width="20" Height="-10"'):
+            page = self._build_xaml(include_static=False)
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(f'<Rectangle {ns} Fill="White" Canvas.Left="10" Canvas.Top="400" {dims}/>')
+            )
+            self.assertIsNone(self._find(page, with_capture=False), dims)
 
     def test_rejects_radius_and_unsupported_wpf_attributes(self):
         ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
