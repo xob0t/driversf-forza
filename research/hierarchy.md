@@ -26,13 +26,26 @@ JSON records comparisons and uncovered source cases per vehicle.
 
 ## Round trip
 
-Each node owns the template record, its indexed entries, its collision model
+Each node owns the record, its indexed entries, its collision model
 and its ordered children. Flattening writes the record count, subtree sizes,
-wheel-descendant bit, nine table counts and indices, both animation counts,
-and the PDL header, lengths and record offsets. Hinge pops and the direct
-type-1 child bit come from `upvh.tree_fields` **after** assigning hinges.
-Part UIDs are written in swapped order. Unknown record and header words,
-table payloads, animation descriptors and keys remain explicit input.
+wheel-descendant bit, nine table counts and indices (with markers as `u8` at
+`+0x28` per `00890326`), both animation counts, and the PDL header, lengths
+and record offsets. Hinge pops and the direct type-1 child bit come from
+`upvh.tree_fields` **after** assigning hinges. Part UIDs are written in
+swapped order.
+
+With `derive_flags=True` (and host-free constructors `make_header` and
+`make_record`), `Tree.encode()` also derives the full confirmed-static 32-bit
+`+0x0C` descendant bitmask (`upvh.subtree_masks`: bit `d.type - 1` plus bit 30
+for any hinged descendant, 10,959/10,959 vanilla exact), syncs `+0x10` bit 2
+(`FLAG_HAS_MIRROR`) with `"mirrors" in node.entries`, and clears load-time
+damage-zone bits 22..23 (`0088E401..0088E439`). Rebuilding all 150 vanilla
+hierarchies from scratch with `make_header` + `make_record` +
+`encode(preserve_indices=True, derive_flags=True)` (zero host template bytes)
+matches every confirmed-static runtime-read header and record byte across all
+10,959 vanilla records (`tests/test_upvh_writer.py`). Default
+`encode()` (with `derive_flags=False`) preserves existing template bits for
+compatibility with incremental passes (`generated_lights._invariants`).
 
 The check compares the complete UPVH with the original bytes. It also
 resolves record UIDs against the full MODL, rewrites every table in
@@ -65,8 +78,12 @@ which record actually uses that entry.
 
 - Every referenced collision model starts at the next model boundary in
   reverse record order. On 273 the root points at offset 2,464, followed
-  by an unreferenced model at 2,960, both relative to PDL+16. All 24 models
-  survive. Dropping the last model or counting only references loses data.
+  by a trailing model at 2,960, both relative to PDL+16. Static RE confirms
+  that 2,960 is not unreferenced: record 29 (role 41 mirror) points to it
+  via `+0x38` (`i32` alternate/damaged PDL collision offset, read at
+  `00883904`, `0089B1CD`, `0089B7A0`, `0089C7CA`, `0089D635`), the sole
+  non-`-1` value in the 150-car fleet (and the sole non-identity `body[+0x50]`
+  matrix). All 24 models survive in `trailing_models`.
 - The three outer headlights of nested same-role pairs on 210 and 217
   have +0x18 = 1 where the hinge stack predicts zero. Preserve these
   imported exceptions. Never infer an extra pop for a new headlight.

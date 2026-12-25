@@ -3,9 +3,10 @@
 import struct
 import unittest
 
+from dsfforza import REPO
 from dsfforza.formats import panel_animation as pa
 from dsfforza.formats import upvh
-from dsfforza.formats.upvh_writer import Node, Tree
+from dsfforza.formats.upvh_writer import Node, Tree, make_header, make_record
 
 
 def _node(kind, role, slot=-1, model=-1, *, tracks=(-1, 0), **entries):
@@ -271,3 +272,212 @@ class SourceReplay(unittest.TestCase):
         before = tree.encode()
         self.assertEqual(upvh_survey._exhausts(tree, tips[:1]), "multiple parents")
         self.assertEqual(tree.encode(), before)
+
+
+class HostFreeDerivation(unittest.TestCase):
+    def test_hinge_axis_bit_and_record_flags(self):
+        cases = [
+            ((-1.0, 0.0, 0.0), 0x01),
+            ((0.0, -0.9, 0.1), 0x02),
+            ((0.0, 0.0, -1.0), 0x04),
+            ((1.0, 0.0, 0.0), 0x08),
+            ((0.1, 0.99, 0.0), 0x10),
+            ((0.0, 0.0, 1.0), 0x20),
+            ((0.0, 0.0, 0.0), 0x00),
+        ]
+        for axis, want in cases:
+            self.assertEqual(upvh.hinge_axis_bit(axis), want)
+        self.assertEqual(
+            upvh.record_flags(1, can_detach=True, has_mirror=True, hinge_axis_bits=0x10),
+            0x00100007,
+        )
+        self.assertEqual(upvh.record_flags(3), 0)
+        self.assertEqual(upvh.record_flags(2, hinge_axis_bits=0x01), 0x00010000)
+
+    def test_host_free_tree_from_scratch_and_derive_flags(self):
+        def uid(n):
+            return struct.pack("<Q", 0x1000 + n)
+
+        root = Node(make_record(4, 0), collision=_model(3))
+        chassis = Node(make_record(5, 256, uid=uid(1)))
+        body = Node(make_record(1, 38, uid=uid(2), slot=0, model=0), {"bodies": bytes(0xB0)})
+        light = Node(make_record(17, 0), {"lights": struct.pack("<10I24x", *([0] * 10))})
+        door = Node(
+            make_record(1, 32, uid=uid(3), slot=1, model=1, hinge_axis_bits=upvh.HINGE_AXIS_BITS["-Y"]),
+            {"hinges": struct.pack("<12f", 0, 0, 0, 1, 0, -1, 0, 0, 0, 0, 0, 0)},
+            collision=_model(1),
+        )
+        mirror = Node(
+            make_record(1, 41, uid=uid(4), slot=2, model=2, can_detach=True),
+            {"mirrors": bytes(0x10)},
+        )
+        mirror.children.append(Node(make_record(3, 73), {"markers": bytes(0x20)}))
+        door.children.append(mirror)
+        cluster = Node(make_record(1, 185, uid=uid(5), slot=3, model=3))
+        cluster.children.append(Node(make_record(18, 0), {"seats": bytes(0x30)}))
+        wheel = Node(
+            make_record(2, 27, uid=uid(6), model=0, hinge_axis_bits=upvh.HINGE_AXIS_BITS["-X"]),
+            {"wheels": bytes(0x20), "hinges": bytes(0x30)},
+        )
+        body.children = [light, door, cluster, wheel]
+        root.children = [chassis, body]
+
+        header = make_header(uid(1), hierarchy_id=266)
+        tree = Tree(header, root)
+        data = tree.encode(derive_flags=True)
+        self.assertEqual(Tree.decode(data).encode(derive_flags=True), data)
+
+        h = upvh.parse(data)
+        self.assertEqual(h.hierarchy_id, 266)
+        self.assertEqual(h.model_uid, uid(1))
+        self.assertEqual(data[0x38:0x50], b"\xff" * 0x18)
+        # Verify exact 32-bit +0x0C descendant masks for every node:
+        # 0: root -> chassis(5), body(1), light(17), door(1,hinged), mirror(1), marker(3), cluster(1), seat(18), wheel(2,hinged)
+        # 1: chassis -> leaf (0)
+        # 2: body -> light(17), door(1,hinged), mirror(1), marker(3), cluster(1), seat(18), wheel(2,hinged)
+        # 3: light -> leaf (0)
+        # 4: door -> mirror(1), marker(3) (neither hinged)
+        # 5: mirror -> marker(3)
+        # 6: marker -> leaf (0)
+        # 7: cluster -> seat(18)
+        # 8: seat -> leaf (0)
+        # 9: wheel -> leaf (0)
+        want_masks = [
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 16) | (1 << 17) | upvh.SUBTREE_HINGED_BIT,
+            0,
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 16) | (1 << 17) | upvh.SUBTREE_HINGED_BIT,
+            0,
+            (1 << 0) | (1 << 2),
+            1 << 2,
+            0,
+            1 << 17,
+            0,
+            0,
+        ]
+        self.assertEqual([upvh.read_subtree_mask(r.raw) for r in h.records], want_masks)
+        # Mirror record had has_mirror=False at make_record time, synced True by derive_flags=True.
+        self.assertEqual(upvh.read_record_flags(h.records[5].raw), 0x00000007)
+        # Removing mirror entry clears FLAG_HAS_MIRROR; dirty load-time zone bits 22..23 are cleared.
+        t2 = Tree.decode(data)
+        m_node = t2.root.children[1].children[1].children[0]
+        del m_node.entries["mirrors"]
+        dirty = bytearray(m_node.record.raw)
+        struct.pack_into("<I", dirty, 0x10, upvh.read_record_flags(dirty) | upvh.FLAG_FRONT_ZONE | upvh.FLAG_REAR_ZONE)
+        m_node.record = upvh.Record(*(getattr(m_node.record, f) for f in upvh.Record.__slots__[:-1]), bytes(dirty))
+        h2 = upvh.parse(t2.encode(derive_flags=True))
+        self.assertEqual(upvh.read_record_flags(h2.records[5].raw), 0x00000003)
+
+    def test_make_header_and_record_validation(self):
+        with self.assertRaisesRegex(ValueError, "8 bytes"):
+            make_header(b"short")
+        with self.assertRaisesRegex(ValueError, "part UID"):
+            make_record(1, 38)
+        with self.assertRaisesRegex(ValueError, "part UID"):
+            make_record(3, 77, uid=b"12345678")
+        with self.assertRaisesRegex(ValueError, "invalid MODL"):
+            make_record(1, 38, uid=upvh.NONE_UID)
+        # Header +0x28 marker count is u8 (00890326); >255 must raise ValueError.
+        tree = _tree()
+        body = tree.root.children[0]
+        body.children.extend(_node(3, 92, markers=bytes(32)) for _ in range(256))
+        with self.assertRaisesRegex(ValueError, "too many markers"):
+            tree.encode()
+
+    def test_all_150_vanilla_subtree_masks_and_host_free_reconstruction(self):
+        vanilla = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
+        if not vanilla.exists():
+            self.skipTest("vanilla dngvehicles.sp not present")
+        from dsfforza.formats.chnk import read_chunk
+        from dsfforza.formats.vehicle_mesh import child, payload
+        from dsfforza.formats.vehicles import find, parse_sslp
+
+        checked_cars = 0
+        checked_records = 0
+        with vanilla.open("rb") as stream:
+            root = read_chunk(stream, 0)
+            ssic = find(root.entries, "SSIC")
+            sslp = parse_sslp(payload(stream, find(find(ssic.children, "NONR").children, "SSLP")))
+            for sid, idx, kind in sorted(sslp):
+                if kind != 0:
+                    continue
+                data = payload(stream, child(child(root.entries[idx], "NONR"), "UPVH"))
+                h = upvh.parse(data)
+                checked_cars += 1
+                raws = [r.raw for r in h.records]
+                # 1. Exact 32-bit +0x0C mask matches 100% of records.
+                self.assertEqual([upvh.read_subtree_mask(r) for r in raws], upvh.subtree_masks(raws))
+                # 2. derive_flags=True roundtrips 100% byte-for-byte on every vanilla vehicle.
+                decoded = Tree.decode(data)
+                self.assertEqual(decoded.encode(preserve_indices=True, derive_flags=True), data)
+                # 3. Reconstruct from scratch with ZERO host template bytes and compare every
+                #    confirmed-static runtime-read header and record field.
+                for node in decoded.root.walk():
+                    r = node.record
+                    checked_records += 1
+                    fl = upvh.read_record_flags(r.raw)
+                    hp_off, hp_cnt = upvh.read_hull_primitives(r.raw)
+                    built = make_record(
+                        r.type,
+                        r.role,
+                        uid=r.uid,
+                        slot=r.slot,
+                        model=r.model,
+                        can_detach=bool(fl & upvh.FLAG_CAN_DETACH),
+                        has_mirror=r.mirror >= 0,
+                        hinge_axis_bits=(fl >> 16) & 0x3F,
+                        vmask=upvh.read_variant_mask(r.raw),
+                        tracks=struct.unpack_from("<bB", r.raw, 0x28),
+                        hull_prim_offset=hp_off,
+                        hull_prim_count=hp_cnt,
+                        alt_collision=upvh.read_alt_collision(r.raw),
+                    )
+                    # Carry table indices only so preserve_indices=True keeps vanilla table order.
+                    node.record = upvh.Record(
+                        r.index,
+                        built.uid,
+                        built.type,
+                        built.role,
+                        built.subtree,
+                        r.marker,
+                        r.hinge,
+                        r.body,
+                        r.collision,
+                        r.seat,
+                        r.mirror,
+                        built.model,
+                        r.light,
+                        built.slot,
+                        r.lod_link,
+                        r.attachment,
+                        r.wheel,
+                        built.raw,
+                    )
+                rebuilt = Tree(
+                    make_header(h.model_uid, hierarchy_id=h.hierarchy_id, header_type=h.type),
+                    decoded.root,
+                    decoded.anim_descriptors,
+                    decoded.anim_keys,
+                    decoded.trailing_models,
+                ).encode(preserve_indices=True, derive_flags=True)
+                rh = upvh.parse(rebuilt)
+                # Header runtime-read slices: 0x00..0x33, 0x36..0x37, 0x50..0x53.
+                self.assertEqual(rebuilt[:0x34], data[:0x34], f"sid {sid} header[:0x34]")
+                self.assertEqual(rebuilt[0x36:0x38], data[0x36:0x38], f"sid {sid} header[0x36:0x38]")
+                self.assertEqual(rebuilt[0x50:0x54], data[0x50:0x54], f"sid {sid} header[0x50:0x54]")
+                # Tables + PDL byte-for-byte identical.
+                tables_start = upvh.HEADER_SIZE + len(h.records) * upvh.RECORD_SIZE
+                self.assertEqual(rebuilt[tables_start:], data[tables_start:], f"sid {sid} tables+pdl")
+                # Every runtime-read record field identical (modulo 14 wheel bit-0 quirks ignored by 00880460
+                # and 3 nested-headlight pop quirks on 210/217).
+                for orig, new in zip(h.records, rh.records, strict=True):
+                    self.assertEqual(new.raw[:0x10], orig.raw[:0x10], f"sid {sid} rec {orig.index} [:0x10]")
+                    of = upvh.read_record_flags(orig.raw) & upvh.FLAG_RUNTIME_MASK
+                    nf = upvh.read_record_flags(new.raw) & upvh.FLAG_RUNTIME_MASK
+                    if orig.type == 2:
+                        of &= ~upvh.FLAG_CAN_OPEN
+                    self.assertEqual(nf, of, f"sid {sid} rec {orig.index} +0x10 runtime flags")
+                    if not (sid in (210, 217) and orig.role in (50, 51)):
+                        self.assertEqual(new.raw[0x14:0x2C], orig.raw[0x14:0x2C], f"sid {sid} rec {orig.index} [14:2C]")
+                    self.assertEqual(new.raw[0x2E:0x44], orig.raw[0x2E:0x44], f"sid {sid} rec {orig.index} [2E:44]")
+        self.assertEqual(checked_cars, 150)
+        self.assertEqual(checked_records, 10959)

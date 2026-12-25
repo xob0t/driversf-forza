@@ -1,7 +1,8 @@
 """Assemble an AWHF hierarchy from a tree of records and their owned payloads.
 
-Only the layout is generated. Supply the record template (including unknown
-flags), MODL bindings and s9 numbers explicitly. See research/hierarchy.md.
+Layout, table indices, tree fields and all confirmed-static runtime-read header/record
+words can be generated directly (see ``make_header``, ``make_record``, and
+``Tree.encode(derive_flags=True)``). See research/hierarchy.md and research/upvh.md.
 """
 
 from __future__ import annotations
@@ -26,7 +27,75 @@ _INDEX = {
     "wheels": ("wheel", 0x42, "h", 0x52),
 }
 _SIZES = dict(upvh.TABLES)
-_BYTE_COUNTS = {"hinges", "bodies", "seats", "mirrors"}
+# 008902F0..00890368 read hinges, bodies, markers (+0x28), seats, mirrors as u8;
+# +0x29 is an optional u8 table count (0 on 150/150 vanilla).
+_BYTE_COUNTS = {"hinges", "bodies", "markers", "seats", "mirrors"}
+
+
+def make_header(
+    model_uid: bytes,
+    *,
+    hierarchy_id: int = 0,
+    header_type: int = 26,
+) -> bytes:
+    """Build a host-free 96-byte AWHF header with zero donor template bytes.
+
+    All table counts, record count (+0x10) and PDL size (+0x18) are filled by
+    ``Tree.encode()``. Optional table counts (+0x1C, +0x24, +0x29, +0x30) are 0;
+    unread bytes (+0x34, +0x54..+0x5F) are 0 and +0x38..+0x4F is 0xFF (vanilla fill).
+    """
+    if len(model_uid) != 8:
+        raise ValueError("model_uid must be 8 bytes")
+    header = bytearray(upvh.HEADER_SIZE)
+    header[:4] = b"AWHF"
+    header[4:12] = upvh.swap_uid(model_uid)
+    struct.pack_into("<III", header, 0x0C, header_type, 0, hierarchy_id)
+    header[0x38:0x50] = b"\xff" * 0x18
+    return bytes(header)
+
+
+def make_record(
+    kind: int,
+    role: int,
+    *,
+    uid: bytes | None = None,
+    slot: int = -1,
+    model: int = -1,
+    can_detach: bool = False,
+    has_mirror: bool = False,
+    hinge_axis_bits: int = 0,
+    vmask: int = 0xFFFF,
+    tracks: tuple[int, int] = (-1, 0),
+    hull_prim_offset: int = -1,
+    hull_prim_count: int = 0,
+    alt_collision: int = -1,
+) -> upvh.Record:
+    """Build a host-free 80-byte UPVH Record from confirmed-static fields alone.
+
+    All tree-derived fields (+0x0C subtree mask, +0x14 subtree size, +0x16/+0x18 hinge
+    pops) and table/PDL indices are populated by ``Tree.encode(derive_flags=True)``.
+    Unread exporter words (+0x2C, +0x44..+0x4F) are 0; unused optional table indices
+    (+0x24, +0x2E) are -1.
+    """
+    if (uid is not None) != (kind in (1, 2, 5)):
+        raise ValueError("part UID must be set iff kind is 1, 2 or 5")
+    if uid is not None and (len(uid) != 8 or uid == upvh.NONE_UID):
+        raise ValueError("invalid MODL part UID")
+    raw = bytearray(upvh.RECORD_SIZE)
+    raw[:8] = upvh.swap_uid(uid) if uid is not None else upvh.NONE_UID
+    struct.pack_into("<HH", raw, 0x08, kind, role)
+    struct.pack_into(
+        "<I",
+        raw,
+        0x10,
+        upvh.record_flags(kind, can_detach=can_detach, has_mirror=has_mirror, hinge_axis_bits=hinge_axis_bits),
+    )
+    struct.pack_into("<HHH", raw, 0x14, 1, 0, 0)
+    struct.pack_into("<hhhihbb", raw, 0x1A, -1, -1, -1, -1, -1, -1, -1)
+    struct.pack_into("<bBh", raw, 0x28, tracks[0], tracks[1], model)
+    struct.pack_into("<BBhhH", raw, 0x2C, 0, 0, -1, -1, vmask)
+    struct.pack_into("<hhiHhhh", raw, 0x34, slot, hull_prim_offset, alt_collision, hull_prim_count, -1, -1, -1)
+    return upvh.Record(0, uid, kind, role, 1, -1, -1, -1, -1, -1, -1, model, -1, slot, -1, -1, -1, bytes(raw))
 
 
 def _check_model(model: bytes) -> None:
@@ -201,11 +270,20 @@ def _nested_headlight(node):
     )
 
 
-def _tree_fields(nodes, rows):
+def _tree_fields(nodes, rows, *, derive_flags: bool = False):
     # Compute after indexing: +0x1C says which nodes actually have hinges.
-    for node, raw, fields in zip(nodes, rows, upvh.tree_fields(rows), strict=True):
+    masks = upvh.subtree_masks(rows) if derive_flags else None
+    for i, (node, raw, fields) in enumerate(zip(nodes, rows, upvh.tree_fields(rows), strict=True)):
         part, leaf, pops = fields
-        raw[12] = (raw[12] & ~1) | part
+        if masks is not None:
+            struct.pack_into("<I", raw, 0x0C, masks[i])
+            fl = struct.unpack_from("<I", raw, 0x10)[0]
+            fl &= ~(upvh.FLAG_HAS_MIRROR | upvh.FLAG_FRONT_ZONE | upvh.FLAG_REAR_ZONE)
+            if "mirrors" in node.entries:
+                fl |= upvh.FLAG_HAS_MIRROR
+            struct.pack_into("<I", raw, 0x10, fl)
+        else:
+            raw[12] = (raw[12] & ~1) | part
         if node._extra_pop:
             if fields != (1, 0, 0) or not _nested_headlight(node):
                 raise ValueError("edit changes an unresolved headlight pop")
@@ -227,6 +305,9 @@ def _table(name, nodes, rows, header, *, reindex):
         struct.pack_into("<" + fmt, raw, offset, index)
     if entries.keys() != set(range(len(entries))):
         raise ValueError(f"gap in {name} indices")
+    limit = 0xFF if name in _BYTE_COUNTS else 0xFFFF
+    if len(entries) > limit:
+        raise ValueError(f"too many {name} entries: {len(entries)}")
     struct.pack_into("<B" if name in _BYTE_COUNTS else "<H", header, at, len(entries))
     return b"".join(entries[i] for i in range(len(entries)))
 
@@ -254,7 +335,9 @@ class Tree:
     root: Node
     anim_descriptors: bytes = b""
     anim_keys: bytes = b""
-    trailing_models: tuple[bytes, ...] = ()  # 273 has one after the root
+    # Trailing PDL models after the root's (vanilla 273 has one at offset 2960,
+    # referenced by record 29's +0x38 alternate/damaged PDL collision offset).
+    trailing_models: tuple[bytes, ...] = ()
 
     @classmethod
     def decode(cls, data: bytes) -> Tree:
@@ -284,11 +367,20 @@ class Tree:
         keys = data[h.offsets["anim_keys"] : h.offsets["lights"]]
         return cls(data[: upvh.HEADER_SIZE], nodes[0], descriptors, keys, tuple(models[used:]))
 
-    def encode(self, *, preserve_indices: bool = False, reindex: set[str] | None = None) -> bytes:
+    def encode(
+        self,
+        *,
+        preserve_indices: bool = False,
+        reindex: set[str] | None = None,
+        derive_flags: bool = False,
+    ) -> bytes:
         """Write tables in preorder, or only those named in reindex.
 
         preserve_indices=True is shorthand for an empty reindex set, for
         ports whose existing tables are permutations of the vanilla order.
+        When derive_flags=True, recompute the full 32-bit +0x0C subtree
+        bitmask (upvh.subtree_masks), sync +0x10 bit 2 (FLAG_HAS_MIRROR)
+        with ``mirrors`` entries, and clear load-time zone bits 22..23.
         """
         if preserve_indices:
             if reindex is not None:
@@ -315,7 +407,7 @@ class Tree:
                 tables.append(shared[name])
             else:
                 tables.append(_table(name, nodes, rows, header, reindex=reindex is None or name in reindex))
-        _tree_fields(nodes, rows)
+        _tree_fields(nodes, rows, derive_flags=derive_flags)
         pdl = _pdl(nodes, rows, self.trailing_models)
         struct.pack_into("<I", header, 0x18, len(pdl))
         return b"".join([header, *rows, *tables, pdl])

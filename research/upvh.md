@@ -1,6 +1,6 @@
 # UPVH vehicle hierarchy, and why converted cars crashed
 
-Updated: 2026-11-05
+Updated: 2026-12-25
 
 Static analysis of build 1.04. File offsets are relative to the UPVH payload
 (Saloon 15, VEHC 3, spool 266, 0x42B0 bytes, unless stated). Code addresses
@@ -140,23 +140,26 @@ never exceed their table's count.
 | 0x0C | u32 | 26 | hierarchy type |
 | 0x10 | u32 | 77 | record count |
 | 0x14 | u32 | 266 | hierarchy ID = spool ID |
-| 0x18 | u32 | 0xC80 | PDL size |
-| 0x1C | 10 bytes | 0 | |
-| 0x26 | u16 | 0 | animation key count (13 vehicles, 4 to 24) |
-| 0x28 | u16 | 28 | markers |
-| 0x2A | u8 | 20 | hinges |
-| 0x2B | u8 | 24 | bodies |
-| 0x2C | u8 | 2 | seats |
-| 0x2D | u8 | 2 | mirrors |
-| 0x2E | u16 | 0 | animation descriptor count |
-| 0x30 | 2 bytes | 0 | zero on all 150 stock vehicles, purpose unknown. The tree writer preserves both bytes. |
-| 0x32 | u16 | 15 | lights |
-| 0x34 | u16 | 0x0CE8 | in 148 of 150; 192 and 257 hold other values here and at 0x54 |
-| 0x36 | u16 | 8 | LOD links |
-| 0x38 | 24 bytes | 0xFF | |
-| 0x50 | u16 | 6 | attachments |
-| 0x52 | u16 | 4 | wheels (6 in 10 vehicles: VEHC 96, 210, 270, 330, 345, 399, 414, 417, 423, 432) |
-| 0x54 | 12 bytes | `ecf31c3d 4dcafb46 82e5e6a5` | the same in 148 of 150 (not 192, 257) |
+| 0x18 | u32 | 0xC80 | PDL size (`spec+0x489C`, passed to `00BD6490`) |
+| 0x1C | u32 | 0 | optional post-PDL blob byte size (`spec+0x48A4`, passed to `00BD64A0`; 0 on 150/150) |
+| 0x20 | 4 bytes | 0 | unused (0 on 150/150) |
+| 0x24 | u16 | 0 | optional table count (`spec+0x4878`, stride 0x40, indexed by rec `+0x24`; 0 on 150/150) |
+| 0x26 | u16 | 0 | animation key count (`spec+0x4888`, stride 0x10; 13 vehicles, 4 to 24) |
+| 0x28 | u8 | 28 | markers (`00890326: movzx edx, byte ptr [eax+0x28]`, `spec+0x486C`, stride 0x20) |
+| 0x29 | u8 | 0 | optional table count (`spec+0x4870`, stride 0x30, looped at `008903E3..008904B4`; 0 on 150/150) |
+| 0x2A | u8 | 20 | hinges (`spec+0x4868`, stride 0x30) |
+| 0x2B | u8 | 24 | bodies (`spec+0x4864`, stride 0xB0) |
+| 0x2C | u8 | 2 | seats / gauges (`spec+0x487C`, stride 0x30) |
+| 0x2D | u8 | 2 | mirrors (`spec+0x4880`, stride 0x10) |
+| 0x2E | u16 | 0 | animation descriptor count (`spec+0x4884`, stride 0x10) |
+| 0x30 | u16 | 0 | optional table count (`spec+0x4874`, stride 0x30, between bodies and markers, indexed by rec `+0x2E`; 0 on 150/150) |
+| 0x32 | u16 | 15 | lights (`spec+0x488C`, stride 0x40) |
+| 0x34 | u16 | 0x0CE8 | unread in `Driver.exe` 1.04 (`008902C0` skips it; 148/150 = 0x0CE8, 192 and 257 differ here and at 0x54) |
+| 0x36 | u16 | 8 | LOD links (`spec+0x4890`, stride 0x10) |
+| 0x38 | 24 bytes | 0xFF | unread in `Driver.exe` 1.04 (0xFF fill on 150/150) |
+| 0x50 | u16 | 6 | attachments (`spec+0x4894`, stride 0x20) |
+| 0x52 | u16 | 4 | wheels (`spec+0x4898`, stride 0x20; 6 in 10 vehicles: VEHC 96, 210, 270, 330, 345, 399, 414, 417, 423, 432) |
+| 0x54 | 12 bytes | `ecf31c3d 4dcafb46 82e5e6a5` | unread in `Driver.exe` 1.04 (same exporter constant in 148/150, not 192, 257) |
 
 DPL kept a format byte in the low byte of 0x04. DSF doesn't: 0x52 is part of
 the UID.
@@ -206,26 +209,31 @@ probably right.
 | 0x00 | u64 | part UID with halves swapped (MODL order = bytes 4..7, 0..3), or -1 | confirmed-static |
 | 0x08 | u16 | record type: 4 root, 5 chassis, 1 part, 2 wheel, 3 marker, 17 light, 18 seat | confirmed-static |
 | 0x0A | u16 | role enum: wheels 27 to 30, body part kinds, marker kinds. Not a submodel index (tested). | confirmed-static |
-| 0x0C | u16 | bit field: bit 0 the record has a part (type 1) child, bit 1 a wheel below it, bit 2 on most part records with a body (doors, mirrors, glass, the chassis part; not bonnets, boots, bumpers), bit 4 the root (23). Bits 0 and 1 hold on all 10,959 vanilla records; a door left with bit 0 and no part child crashed `forceOpenPanels` (`damage.md`, "Mirrors that hang beside the car") | bits 0, 1 confirmed-static and runtime; bit 2 unknown |
-| 0x0E | u16 | flags (0x4000 group, low bits 0..3) | unknown |
-| 0x10, 0x12 | u16 | small values and bit flags | unknown |
+| 0x0C | u32 | **descendant subtree bitmask** (spans `+0x0C..+0x0F`, 10,959/10,959 exact via `upvh.subtree_masks`): bit `(d.type - 1)` for every strict descendant `d` (bit 0 = type-1 part, bit 1 = type-2 wheel, bit 2 = type-3 marker, bit 4 = type-5 chassis, bit 16 = `+0x0E` bit 0 type-17 light, bit 17 = `+0x0E` bit 1 type-18 seat/gauge), plus bit 30 (`0x40000000`, `+0x0E` bit 14) iff any strict descendant has `hinge >= 0`. Bit 31 is always 0. Read by `0088D810` / `0088D930` (mask table `0x00E39C88`: `0x21`, `0x42`, `0x40000000`), `0088D440`, `00885E80`, `0088D540`, `0086FBD0`, and `== 0` leaf-skip checks in `0088E310` (`0088EFB4`) and 12 other walkers | confirmed-static (and runtime for bit 0) |
+| 0x10 | u32 | **panel damage / swing / mirror flags** (spans `+0x10..+0x13`): bit 0 = `can_open` / panel damage enabled (`00880280`, `0087EA00`, `0089DE20`; 1 on all 3,717 type-1 records, 0 on all non-parts except 14 wheels ignored by `00880460`); bit 1 = `can_detach` (`00880280`, `00884BF0`, `0089DE20`; cleared at load time on doors `31,32,52..57` and roles `{0x0E,0x58,0x8F,0x90,0xC0}` + sid 289 role 5 by `0088E3F0..0088E3F6`); bit 2 = `has_spring_mirror` (`00874B00`, `008A3820`; `mirror >= 0` on 10,959/10,959); bits 16..21 (`+0x12` bits 0..5) = signed hinge axis (`0x01=-X, 0x02=-Y, 0x04=-Z, 0x08=+X, 0x10=+Y, 0x20=+Z`; runtime tests only `!= 0` alongside bit 0 to allow damage states 2/3); bits 22..23 = front/rear damage zone (0 on 10,959/10,959 on disk, overwritten at load time by `0088E401..0088E439` using `0088C770`). Bit 24 read only by dead uncalled `0088CE30`; bits 3..15 and 25..31 have **zero readers** in `Driver.exe` 1.04 | confirmed-static |
 | 0x14 | u16 | subtree size, self included (root = record count) | confirmed-static |
 | 0x16, 0x18 | u16 | 0x18: how many hinged records among this one and its ancestors end their subtree where this one's ends (the hinge transforms popped there); 0x16 the same on a leaf (not the list's last), else 0. 10,956 of 10,959 vanilla records (recounted 2026-10-29 with `damage._tree_fields`); three headlights on hosts 210 and 217 differ. Left stale by a record move, the game crashed (`damage.md`, "Mirrors that hang beside the car") | confirmed-static; the crash confirmed-runtime |
 | 0x1A | i16 | marker index | confirmed-static |
 | 0x1C | i16 | hinge index | confirmed-static |
 | 0x1E | i16 | body index | confirmed-static |
 | 0x20 | i32 | collision model offset from PDL+0x10, or -1 | confirmed-static |
+| 0x24 | i16 | optional `spec+0x4878` table index (wheels in `008A3820`/`008A3F40`, type 6 in `0089D79F`); `-1` on 10,959/10,959 | confirmed-static |
 | 0x26 | i8 | seat index | confirmed-static |
 | 0x27 | i8 | mirror index | confirmed-static |
 | 0x28, 0x29 | i8, u8 | first animation descriptor and count, -1 and 0 if none | confirmed-static |
 | 0x2A | i16 | running number over part and wheel records (wheels share 0): the panel-data index (vertex semantic 9 byte 1, `damage.md`) | confirmed-static |
-| 0x2C | u8, u8 | 1 or 3; 0 or 4 | unknown |
+| 0x2C, 0x2D | u8, u8 | `+0x2C` (1/2/3/5 on disk): **zero readers** in `Driver.exe` 1.04. `+0x2D`: cargo detach flags read only by `0089DAA0` (`0089DBA4`/`0089DBD4`) when `role == 0x58` (0 vanilla instances; bits 0..1 are 0 on 10,959/10,959) | confirmed-static |
+| 0x2E | i16 | optional `spec+0x4874` table index (`0088E4BD`, `0088E720`, `0088C9F0`); `-1` on 10,959/10,959 | confirmed-static |
 | 0x30 | i16 | light index | confirmed-static |
+| 0x32 | u16 | chassis-variant visibility bitmask (`vmask`; `0088CC50`, `00871EC0`; `0xFFFF` on 10,878/10,959) | confirmed-static |
 | 0x34 | i16 | running number over most part records: the panel-transform slot (vertex semantic 9 byte 0, `damage.md`) | confirmed-static |
+| 0x36 | i16 | root-hull PDL primitive byte offset (multiples of `0x60`), paired with `+0x3C` count (`00871F59`, `0089C51F`); `-1` on 10,942/10,959 | confirmed-static |
+| 0x38 | i32 | alternate/damaged PDL collision model offset from PDL+0x10 (`00883904`, `0089B1CD`, `0089B7A0`, `0089C7CA`, `0089D635`); `-1` on 10,958/10,959 (`sid=273 rec=29` = `2960`, the sole trailing PDL model in vanilla) | confirmed-static |
+| 0x3C | u16 | root-hull PDL primitive count paired with `+0x36` (`0` on 10,942/10,959; `1` or `4` on 17 records) | confirmed-static |
 | 0x3E | i16 | LOD-link index | confirmed-static |
 | 0x40 | i16 | attachment index | confirmed-static |
 | 0x42 | i16 | wheel index | confirmed-static |
-| 0x44 | 12 bytes | usually 1, 4, then an exporter pointer | junk |
+| 0x44 | u32[3] | `+0x44` is overwritten in place at load time on wheel records (`+0x42 >= 0`) with the `00494390(uid)` part handle (`008907D5..008907F5`), never read before overwrite; `+0x48` and `+0x4C` have **zero readers** in `Driver.exe` 1.04 (exporter leftovers `(1, 4, ptr)` on 148/150 cars) | confirmed-static |
 
 Marker roles seen (type 3 records): 47 steering-wheel hub (`cockpit.md`);
 **10 driver seat and 11 passenger seat** (Desanne (±0.425, -0.306, 0.067);
@@ -243,8 +251,52 @@ semantic 9 (`vehicle-model.md`).
 
 Saloon 15 has 77 records: root, chassis (MODL part 0), 26 parts, 4 wheels
 (all pointing at MODL part 31), 28 markers, 15 lights, 2 seats. MODL parts 7,
-8, 23 and 25 have no record. They are the parts with a shadow (mask 1) LOD,
-apart from 0 and 1.
+8, 23 and 25 have no record; static RE confirms all 620 such unreferenced
+kind-0 MODL parts across the 150 vanilla vehicles are unreachable dead
+exporter duplicates of the role-38 chassis (`vehicle-model.md`, "Runtime use
+of MODL part boxes and unreferenced parts").
+
+### Why 3–4% of vanilla records differed from their `(type, role)` mode (confirmed-static)
+
+Exhaustive static RE across `Driver.exe` 1.04 (all 385 2-hop vehicle/hierarchy
+functions rooted at `008902C0` and `0088E310`) explains every single deviation
+previously observed in `+0x0C` bits 2..15, `+0x0E`, `+0x10`, `+0x12`, and `+0x2C`:
+
+1. **`+0x0C` bits 2..15 & `+0x0E` (really one `u32` at `+0x0C`):** They are
+   not a function of `(type, role)` at all — they are a pure tree-shape
+   descendant bitmask (`upvh.subtree_masks`: bit `d.type - 1` for every strict
+   descendant `d`, plus bit 30 if any strict descendant has `hinge >= 0`).
+   This matches **10,959 / 10,959 (100.000%)** vanilla records. A panel has
+   `+0x0C` bit 2 (`0x04`) iff it has a type-3 marker descendant; `+0x0E` bit 0
+   (`0x00010000`) iff it has a type-17 light descendant; `+0x0E` bit 1
+   (`0x00020000`) iff it has a type-18 gauge descendant; and `+0x0E` bit 14
+   (`0x40000000`) iff it has a hinged descendant.
+2. **`+0x10` & `+0x12` (really one `u32` at `+0x10`):**
+   - Only bits `0`, `1`, `2`, and `(bits 16..21 != 0)` are read from disk at
+     runtime (`FLAG_RUNTIME_MASK = 0x003F0007`).
+   - Bit 2 (`0x04`, wing-mirror spring) equals `mirror >= 0` on **10,959 / 10,959**.
+   - Bit 0 (`0x01`, panel damage) equals `type == 1` on **10,945 / 10,959**
+     (100% of all 3,717 type-1 parts; the 14 exceptions are type-2 wheels
+     skipped by `00880460`).
+   - Bits 16..21 (`+0x12` bits 0..5) encode which signed hinge axis the panel
+     swings around (`-X=1, -Y=2, -Z=4, +X=8, +Y=16, +Z=32`), explaining why
+     front- vs rear-hinged bonnets, suicide rear doors, and left/right parts
+     differ in `+0x12`; runtime readers (`00880280`, `0087EA00`, `0089DE20`)
+     only test `(flags & 0x003F0000) != 0`.
+   - Bits 22..23 are always 0 on disk (`10,959 / 10,959`) and overwritten at
+     load time by `0088E401..0088E439` (`front_damage_zone` / `rear_damage_zone`).
+   - Bits 3..15 (including `0x0100..0x0500` on wheels and `0x8000`) and bits
+     25..31 (`+0x12` `0x0200`, `0x8000`) have **zero readers** in `Driver.exe`
+     1.04 (bit 24 is read only by dead uncalled `0088CE30`), accounting for the
+     remaining `+0x10`/`+0x12` spread.
+3. **`+0x2C` / `+0x2D`:** `+0x2C` (`u8`) has **zero readers** in `Driver.exe`
+   1.04; `+0x2D` (`u8`) is read only for `role == 0x58` cargo props (`0089DAA0`,
+   0 vanilla instances, bits 0..1 always 0 on 10,959/10,959).
+
+Consequently, `upvh_writer.make_header` + `upvh_writer.make_record` +
+`Tree.encode(derive_flags=True)` reconstruct all **150 vanilla UPVHs (10,959
+records)** with zero host template bytes, matching 100% of every confirmed-static
+runtime-read header and record byte (`tests/test_upvh_writer.py`).
 
 ### Panel animations
 

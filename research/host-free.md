@@ -89,6 +89,14 @@ generated hierarchy has to keep, and whether a generator can rely on them.
 | +0x0C bit 0, +0x16, +0x18 = `damage._tree_fields` | 10,956 / 10,959 records |
 | +0x0C bit 1 = a wheel record below this one (not counting itself) | 10,959 / 10,959 |
 | +0x0C bit 4 only on the root | 10,959 / 10,959 |
+| +0x0C u32 = full descendant type + hinged-descendant bitmask (`upvh.subtree_masks`) | 10,959 / 10,959 |
+| +0x10 bit 0 = type 1 (panel damage enabled; 14 wheels ignored by `00880460`) | 10,945 / 10,959 (3,717 / 3,717 type-1) |
+| +0x10 bit 2 = mirror index >= 0 (wing-mirror spring, `00874B00`/`008A3820`) | 10,959 / 10,959 |
+| +0x10 bits 22..23 = 0 on disk (overwritten at load time by `0088E401..0088E439`) | 10,959 / 10,959 |
+| +0x24, +0x2E optional table indices = -1 | 10,959 / 10,959 |
+| +0x2D cargo detach bits 0..1 = 0 (`role == 0x58` in `0089DAA0`, 0 vanilla) | 10,959 / 10,959 |
+| +0x36, +0x3C root-hull primitive link = (-1, 0) | 10,942 / 10,959 |
+| +0x38 alternate PDL collision offset = -1 | 10,958 / 10,959 (`273` rec 29 = `2960`) |
 | a parent lists its light children before all its other children | 2,917 / 2,917 parents |
 | gauge children come right after the lights (all under role 185) | 145 / 145 |
 | a light's parent is a part record | 2,179 / 2,179 |
@@ -122,9 +130,20 @@ type / for their (type, role), of 10,959):
 | +0x44, +0x48 | 10,817 | 10,817 | 1, 4 |
 | +0x4C | 8,215 | 8,226 | exporter pointers |
 
-So these words are about 96% a function of (type, role). A template can carry
-them as a lookup table without knowing what they mean. The 4% that isn't is
-where an unknown runtime meaning may hide.
+So these words were about 96% a function of `(type, role)` in the original
+offline survey. **Static RE (`Driver.exe` 1.04, December 2026) has now decoded
+100% of them** (`upvh.md`, "Why 3–4% of vanilla records differed from their
+`(type, role)` mode"): `+0x0C/+0x0E` is a single 32-bit descendant type +
+hinged-descendant bitmask (`10,959/10,959` exact via `upvh.subtree_masks`);
+`+0x10/+0x12` is a single 32-bit flags dword where only bits `0`, `1`, `2`
+(`mirror >= 0`, `10,959/10,959`), and `(bits 16..21 != 0)` (hinge axis) are
+read from disk (bits 22..23 are overwritten at load time; bits 3..15 and
+25..31 are unread; bit 24 is read only by dead uncalled `0088CE30`); `+0x2C`
+is unread and `+0x2D` is cargo-only (`role 0x58`); `+0x24/+0x2E` are optional
+table indices (`-1` everywhere); `+0x32` is `vmask`; `+0x36/+0x3C` is the
+root-hull primitive link; `+0x38` is the alternate/damaged PDL offset
+(`sid=273 rec=29 = 2960`); and `+0x44..+0x4F` is load-overwritten on wheels
+(`+0x44`) / unread (`+0x48..+0x4F`). No blind record template words remain.
 
 Where lights hang (parent role, 2,179 lights): rear lamps under the chassis
 part 38 (802), the rear bumper 36 (131), the boot 5 (115), misc 0 (61), the
@@ -393,23 +412,43 @@ box, as today's host field does, but always from the same well-understood car.
 
 ### What stays from the template, and why
 
-- The (type, role) table of the blind record words, the PDL primitive flags,
-  the light +0x30 tail, the header constants: not understood, constant or
-  near-constant in the fleet.
-- The crush displacement field (s12) and the decal UV1 layout per panel role:
-  per-vertex data with no Forza counterpart.
-- MODL parts without records (vanilla's shadow copies of the chassis, parts 7,
-  8, 23, 25 on the Desanne), the part box kinds: untraced at runtime.
-- Materials (MACO) and the chassis texture slot, the SSIC category, the VSRT
-  template bank (already), the unresolved VO3D parameters.
-- Start with no inherited animation. Add tracks only for verified moving parts.
+*Updated 2026-12-25 after #903 Item 5 static RE (`upvh.md`, `vehicle-model.md`):*
 
-Candidate: 266 (Desanne). It is the best-documented car in these notes. It has
-every standard role (4 doors, wings, bonnet, boot, both bumpers, head lamp parts,
-mirrors, two exhausts, the 185 cluster) and no animation blob, variant chassis
-or marker quirk. A coupe template (227, 370Z) as a second one for the 2-door
-door layout is worth checking against the generator's needs. With generated
-door records it probably isn't needed.
+- **No longer needed from a template (confirmed-static decoded / unread):**
+  - Every UPVH header constant (`+0x1C/+0x24/+0x29/+0x30` optional counts = 0;
+    `+0x34`, `+0x38..+0x4F`, `+0x54..+0x5F` unread) and every UPVH record word
+    (`+0x0C..+0x0F` derived 10,959/10,959 by `upvh.subtree_masks`; `+0x10..+0x13`
+    derived by `upvh.record_flags`; `+0x24/+0x2E = -1`; `+0x2C/+0x2D/+0x44..+0x4F`
+    unread or load-overwritten). `upvh_writer.make_header`, `make_record`, and
+    `Tree.encode(derive_flags=True)` build UPVHs with zero template bytes.
+  - Unreferenced `kind=0` MODL parts (the 620 chassis shadow duplicates across
+    150 vanilla cars, e.g. Desanne parts 7, 8, 23, 25): 100% unreachable at
+    runtime (zero UID references outside their own MODL header; `006A5A70`
+    registers by UID only).
+  - MODL part oriented boxes (`+0x00..+0x3F`): unread at runtime on vehicles
+    (`006C0690`/`006C0DE0` read only `+0x48`/`+0x4C`; `008C7430` uses vehicle
+    bounds; `006A52B0` only checks finite/non-degenerate axes at load).
+- **Still remaining before a single-template UPVH generator can replace host selection:**
+  - **Hinge `(limit, param)` and body `(mass, inertia)`:** role defaults or
+    physical derivation from panel dimensions/box mass.
+  - **PDL primitive flags (`0x900`/`0x901`), root hull and panel collision boxes**
+    (#903 Item 4).
+  - **Crush displacement field (`s12`) and decal `UV1`** per panel role:
+    per-vertex data with no Forza counterpart (still mapped from a single
+    template car's per-role field through normalised panel boxes).
+  - **Remaining markers (`69–76`, `92`) and attachment markers (`85`/`86`)**
+    (#394), plus the light `+0x30` tail (constant exporter junk per vehicle).
+  - **Materials (`MACO`), chassis texture slot, `SSIC` category, `VSRT`
+    template bank, and unresolved `VO3D` parameters** (`p571..p593` etc.).
+  - Start with no inherited animation; add tracks only for verified moving parts.
+
+Candidate single template: 266 (Desanne). It is the best-documented car in
+these notes. It has every standard role (4 doors, wings, bonnet, boot, both
+bumpers, head lamp parts, mirrors, two exhausts, the 185 cluster) and no
+animation blob, variant chassis or marker quirk. With `make_header` /
+`make_record` / `derive_flags=True`, the hierarchy itself no longer inherits
+any blind words from 266; only the per-role crush/decal fields and remaining
+unsolved items above remain to wire up.
 
 ## Validation before replacing a donor
 
@@ -441,9 +480,14 @@ paired builds, VM tests and remaining ownership conflicts.
 
 1. The position consumers of roles 69–76 and 92, and activation of
    attachments 85/86 (#394).
-2. The 3-4% of records whose +0x0E/+0x10/+0x12/+0x2C differ from their (type,
-   role) mode: what reads those words.
+2. ~~The 3-4% of records whose +0x0E/+0x10/+0x12/+0x2C differ from their (type,
+   role) mode: what reads those words.~~ **Resolved (confirmed-static,
+   2026-12-25):** see `upvh.md` and `upvh.subtree_masks` / `upvh.record_flags`.
 3. PDL primitive flags, source hull coordinates and detached panel contacts.
-4. Whether MODL part boxes are used at runtime (culling?); ports keep the host's.
+4. ~~Whether MODL part boxes are used at runtime (culling?); ports keep the host's.~~
+   **Resolved (confirmed-static, 2026-12-25):** unread on vehicles; 620
+   unreferenced kind-0 MODL parts unreachable (`vehicle-model.md`).
 5. VO3D p571..p593 (`FUN_00874B00`, `FUN_0088F630`) and the other blind
    parameters.
+6. Hinge `(limit, param)` and panel body `(mass, inertia)` derivation for the
+   single-template UPVH generator.
