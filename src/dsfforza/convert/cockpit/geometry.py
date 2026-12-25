@@ -458,9 +458,11 @@ def derived_flat_colour(
     shaders, Normal.xml / ShaderSettings.xml, Shared.zip means, or car atlases supply it)."""
     from dsfforza.convert import forza_materials as fm
 
-    tech = sub.material.lower()
-    if tech in ("dsf_dial_display", "dsf_dial_bezel"):
+    raw_tech = sub.material.lower()
+    if raw_tech in ("dsf_dial_display", "dsf_dial_bezel"):
         return flat_colour(sub.material)
+    src_name = fm.technique_source(sub.material)
+    tech = src_name.lower()
     ss = settings or {}
     cc = colours or {}
     proc = _procedural_flat_colour(tech, ss, cc, outside=outside, wood_rgb=wood_rgb)
@@ -480,7 +482,7 @@ def derived_flat_colour(
             if scales is not None and scales != (1.0, 1.0, 1.0):
                 return _scale_srgb_rgb(sampled, scales)
         elif outside:
-            k = fm.texel_scale(ss, sub.material)
+            k = fm.texel_scale(ss, src_name)
             if k != 1.0:
                 return _scale_srgb_rgb(sampled, (k, k, k))
         return (round(sampled[0]), round(sampled[1]), round(sampled[2]), 255)

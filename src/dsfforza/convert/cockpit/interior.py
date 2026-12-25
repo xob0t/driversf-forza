@@ -204,9 +204,7 @@ class CockpitOptions:
     # budget choices toward INTERIOR_MDXN_LIMIT (0x12D000).
     # 147/703 cached cars (all FH1) carry headlight* sections in cockpit.carbin, 28 with
     # non-glass triangles visible from the eye; kept off by default so lights_LOD0 does not
-    # take a third atlas family or keep 3-7k uncullable lights_glass tris (and kept skipped
-    # from the un-culled LOD-5 shell so coarse shell headlights cannot poke through exterior
-    # LOD-1 headlights when kind 1 renders inside kind 2).
+    # take a third atlas family or keep 3-7k uncullable lights_glass tris.
     headlights: bool = False  # the cockpit carbin's headlight sections (lights_LOD0)
     atlas_size: tuple[int, int] | None = None
     # DXT1 halves the atlas (175 KiB vs 349 KiB for 512^2 w/ mips toward INTERIOR_MDXN_LIMIT).
@@ -250,11 +248,21 @@ class CockpitBinding:
         gloss: dict | None = None,
         outside=None,
         flat_map: dict[tuple, tuple[int, int, int, int]] | None = None,
+        shell_ids: set[int] | None = None,
     ):
         self.texturing, self.materials, self._paint_uv = texturing, materials, paint_uv
         self.gloss = gloss or {}
         self.outside = outside or (lambda _section: False)
         self.flat_map = flat_map or {}
+        self.shell_ids = shell_ids if shell_ids is not None else set()
+
+    def _is_shell_flat(self, section, sub) -> bool:
+        """True for main-carbin outer-shell subsections drawn flat via `flat_map`:
+        never route them through `self.texturing.material()`, whose `_art_swatch()`
+        samples cockpit `nodamage_LOD0.xds` instead of main-carbin `nodamage.xds`."""
+        if id(section) not in self.shell_ids or sub.material.lower().startswith("mirror"):
+            return False
+        return fm.classify(sub.material)[0] not in (fm.PAINT, fm.GLASS, fm.SKIP, fm.CHROME)
 
     def _flat(self, section, sub) -> bool:
         """Borrowed main-carbin sections (`section.flat`, a steering wheel
@@ -273,7 +281,7 @@ class CockpitBinding:
             return self.materials.textured
         if sub.material.lower().startswith("mirror") and shared.get("chrome"):
             return shared["chrome"]  # GLOBAL_Chassis_Chrome (147/147 vanilla interiors' mirror glass)
-        if FORCE_FLAT.match(sub.material) or self._flat(section, sub):
+        if self._is_shell_flat(section, sub) or FORCE_FLAT.match(sub.material) or self._flat(section, sub):
             return self.materials.textured
         kind = self.texturing.material(section, sub)
         if (
@@ -302,7 +310,8 @@ class CockpitBinding:
             suv = self.texturing.solid_uv(key)
             return lambda _k, raw, _suv=suv, _key=key: ([_suv] * len(raw), _key)
         if (
-            FORCE_FLAT.match(sub.material)
+            self._is_shell_flat(section, sub)
+            or FORCE_FLAT.match(sub.material)
             or self._flat(section, sub)
             or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
         ):
@@ -316,7 +325,8 @@ class CockpitBinding:
             key = ("display",) + DISPLAY_COLOUR
             return None, self.texturing.solid_uv(key), None, (key,)
         if (
-            FORCE_FLAT.match(sub.material)
+            self._is_shell_flat(section, sub)
+            or FORCE_FLAT.match(sub.material)
             or self._flat(section, sub)
             or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
         ):
@@ -329,7 +339,8 @@ class CockpitBinding:
             key = ("display",) + DISPLAY_COLOUR
             return [self.texturing.solid_uv(key)] * len(raw_uvs), key
         if (
-            FORCE_FLAT.match(sub.material)
+            self._is_shell_flat(section, sub)
+            or FORCE_FLAT.match(sub.material)
             or self._flat(section, sub)
             or (self.texturing.material(section, sub) == fm.TRIM and not self._chrome(section, sub))
         ):
@@ -806,20 +817,41 @@ def _cull_shell(
     lod: int,
     uncropped_sections: list[carbin.Section],
     popup_names: set[str],
+    swap_down_set: frozenset[str],
     eyes: list[tuple],
     resolution: int,
 ) -> list[carbin.Section]:
     """Visibility-cull the exterior shell at `lod` against stationary cockpit occluders
-    (excluding animated pop-up headlamp lids so raised-pod pockets stay visible) plus
-    the shell itself."""
+    (excluding animated pop-up headlamp lids and stowed FM4 `0x4C53` `swap_down_set` lids
+    so shell geometry behind opening/stowed lids stays visible) plus the shell itself."""
     from dsfforza.convert.cockpit.visibility import visible_triangles
 
-    occ = [s for s in uncropped_sections if s.name not in popup_names]
+    occ = [s for s in uncropped_sections if s.name not in popup_names and s.name not in swap_down_set]
     base = len(occ)
-    vis = visible_triangles([*occ, *shell], eyes, resolution, lods=[0] * base + [lod] * len(shell))
-    kept = {(si - base, ui): tris for (si, ui), tris in vis.items() if si >= base}
-    culled = cull_sections(shell, kept, lod=lod)
-    return [s for s in culled if any(sub.lod == lod and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
+    if not swap_down_set or not any(s.name in swap_down_set for s in shell):
+        vis = visible_triangles([*occ, *shell], eyes, resolution, lods=[0] * base + [lod] * len(shell))
+        kept = {(si - base, ui): tris for (si, ui), tris in vis.items() if si >= base}
+        culled = cull_sections(shell, kept, lod=lod)
+        return [s for s in culled if any(sub.lod == lod and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
+
+    stationary = [s for s in shell if s.name not in swap_down_set]
+    down = [s for s in shell if s.name in swap_down_set]
+    # Stationary shell sections are culled without stowed DOWN lids in the occluder set.
+    vis_stat = visible_triangles([*occ, *stationary], eyes, resolution, lods=[0] * base + [lod] * len(stationary))
+    kept_stat = {(si - base, ui): tris for (si, ui), tris in vis_stat.items() if si >= base}
+    culled_stat = dict(zip((id(s) for s in stationary), cull_sections(stationary, kept_stat, lod=lod), strict=True))
+    # Stowed DOWN lids are culled against stationary cockpit + stationary shell + DOWN lids.
+    down_base = base + len(stationary)
+    vis_down = visible_triangles(
+        [*occ, *stationary, *down],
+        eyes,
+        resolution,
+        lods=[0] * base + [lod] * (len(stationary) + len(down)),
+    )
+    kept_down = {(si - down_base, ui): tris for (si, ui), tris in vis_down.items() if si >= down_base}
+    culled_down = dict(zip((id(s) for s in down), cull_sections(down, kept_down, lod=lod), strict=True))
+    merged = [culled_stat[id(s)] if id(s) in culled_stat else culled_down[id(s)] for s in shell]
+    return [s for s in merged if any(sub.lod == lod and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
 
 
 def _prepare_shell(
@@ -1218,10 +1250,11 @@ def convert_interior(
     Cockpit sections (LOD 0) minus the race cage and, by default, the
     headlights; triangles never seen from the head (cube-map visibility from
     the eye and 8 cm either side, glass transparent) are dropped. The outer
-    body from the main carbin at `shell_lod` fills the window views. If the
-    MDXN is over `mdxn_limit` or the kind-1 VEHC spool read size is over
-    `read_limit`, the cockpit is vertex-clustered with growing cells
-    (DECIMATE_LADDER), then the shell drops to its coarsest LOD.
+    body from the main carbin at `shell_lod` (default 1), visibility-culled
+    from the head alongside the cockpit, fills the window views. If the MDXN
+    is over `mdxn_limit` or the kind-1 VEHC spool read size is over
+    `read_limit`, both cockpit and shell are vertex-clustered with growing
+    cells (DECIMATE_LADDER).
     lights_template: (Lights MACO, its texture UID) of the car (forza2dsf.lights_template):
     the outside parts the cockpit holds then take Forza's specular and reflection from
     copies of it, as on the exterior; None: no gloss.
@@ -1277,9 +1310,12 @@ def convert_interior(
     popup_open_mats = {n: popup_forza_matrix(p, place, 1.0) for n, p in popup_map.items()}
     shell, shell_lods, shell_ids, shell_lod = _shell_plan(car, cf, opts, log)
     target_shell_lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
-    shell, shell_ids = _prepare_shell(
-        car, shell, shell_ids, target_shell_lod, native_trim_lods, lod0_atlases=cf.lod0_atlases
-    )
+    if not target_shell_lod:
+        shell, shell_ids = [], set()
+    else:
+        shell, shell_ids = _prepare_shell(
+            car, shell, shell_ids, target_shell_lod, native_trim_lods, lod0_atlases=cf.lod0_atlases
+        )
     culled_report = None
     if opts.cull:
         # From the head camera (cf.camera if overridden, else cf.eye) and a
@@ -1307,7 +1343,9 @@ def convert_interior(
             sh_before = sum(
                 len(carbin.sub_tri_array(sub)) for s in shell for sub in s.subsections if sub.lod == target_shell_lod
             )
-            shell = _cull_shell(shell, target_shell_lod, uncropped_sections, popup_names, eyes, opts.cull_resolution)
+            shell = _cull_shell(
+                shell, target_shell_lod, uncropped_sections, popup_names, swap_down_set, eyes, opts.cull_resolution
+            )
             shell_ids = {id(s) for s in shell}
             sh_after = sum(
                 len(carbin.sub_tri_array(sub)) for s in shell for sub in s.subsections if sub.lod == target_shell_lod
@@ -1487,7 +1525,9 @@ def convert_interior(
             prefix = seed[:3] + bytes([seed[3] ^ 0x2B])
             gloss = dm.add_gloss(stream, drsp, template, t_cur.gloss_materials, prefix, {template_tex: mats.texture})
             layout.update(dict.fromkeys(gloss.values(), dm.STRIDES[dm.LIGHTS_MAT]))
-        binding_cur = CockpitBinding(t_cur, mats, paint_uv, gloss, outside, flat_map=flat_map)
+        binding_cur = CockpitBinding(
+            t_cur, mats, paint_uv, gloss, outside, flat_map=flat_map, shell_ids=active_shell_ids
+        )
         builder_cur = forza2dsf.Builder(seed[:3] + bytes([seed[3] ^ 0x55]), layout=layout)
         cabin = forza2dsf.add_geometry(
             builder_cur,

@@ -4480,3 +4480,299 @@ def test_collect_flat_colours_samples_main_atlas_for_shell():
     )
     assert flat_map[("body", 1, "weatherstrip", (0, 1, 0, 1, 0, 1, 0, 1))] == (12, 14, 16, 255)
     assert flat_map[("body", 1, "badge", (0, 1, 0, 1, 0, 1, 0, 1))] == (12, 14, 16, 255)
+
+
+def test_cockpit_binding_uses_flat_map_for_classified_shell_trims_even_on_swatch_collision():
+    """PR #1040 review blocking bug 1: `dsf_trim_grey~*` / `dsf_trim_gloss~*` shell subsections
+    must bypass `Texturing.material()` / `_art_swatch()` (which samples cockpit `nodamage_LOD0`)
+    and emit their `atlases._main` `flat_map` colour; `derived_flat_colour` must unwrap
+    `fm.technique_source` for procedural trims (`rubber_trim`) and `fm.texel_scale`."""
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert.cockpit import geometry as cg
+    from dsfforza.convert.cockpit import interior as ci
+
+    # Cockpit nodamage_LOD0 is bright red (200, 10, 10); main nodamage.xds is dark blue (20, 40, 60).
+    lod0_rgba = bytes([200, 10, 10, 255] * 16)
+    main_rgba = bytes([20, 40, 60, 255] * 16)
+    lod0_atlas = types.SimpleNamespace(get=lambda _f: (4, 4, lod0_rgba))
+    main_atlas = types.SimpleNamespace(get=lambda _f: (4, 4, main_rgba))
+    lod0_atlas._main = main_atlas
+
+    v_cp = [
+        carbin.Vertex((0.0, 0.5, -1.0), (0.25, 0.25), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.1, 0.5, -1.0), (0.25, 0.25), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.0, 0.6, -1.0), (0.25, 0.25), (0.0, 0.0), (0.0, 1.0, 0.0)),
+    ]
+    cp_sec = carbin.Section(
+        "a_pillar",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=v_cp,
+        subsections=[carbin.SubSection("badge", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    sub_plastic = carbin.SubSection("dsf_trim_grey~plastic2", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])
+    sub_rubber = carbin.SubSection("dsf_trim_gloss~rubber_trim", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])
+    shell_body = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=v_cp,
+        subsections=[sub_plastic, sub_rubber],
+    )
+
+    # derived_flat_colour unwraps technique_source for procedural rubber_trim (RGB 0.15 -> 38).
+    assert cg.derived_flat_colour(shell_body, sub_rubber, main_atlas, outside=True, classifier=fm.classify) == (
+        38,
+        38,
+        38,
+        255,
+    )
+    # And samples main_atlas for dsf_trim_grey~plastic2 (applying plastic2 PaintScale via source name).
+    c_plastic = cg.derived_flat_colour(
+        shell_body, sub_plastic, main_atlas, {"plastic2": {"PaintScale": 1.0}}, outside=True, classifier=fm.classify
+    )
+    assert c_plastic == (20, 40, 60, 255)
+
+    shell_ids = {id(shell_body)}
+    flat_map, _ = ci._collect_flat_colours(
+        [cp_sec],
+        [shell_body],
+        [],
+        shell_ids=shell_ids,
+        used_shell_lods={1},
+        outside=lambda s: id(s) in shell_ids or fm.is_cockpit_exterior(s.name),
+        classifier=fm.classify_cockpit,
+        families=(fm.NODAMAGE, fm.INTERIOR),
+        atlases=lod0_atlas,
+        car_settings={"plastic2": {"PaintScale": 1.0}},
+        car_colours={},
+        wood_rgb=None,
+    )
+    extra_solids = {("flat",) + c: c for c in set(flat_map.values())}
+    with tempfile.TemporaryDirectory() as tmp:
+        t = dm.Texturing(
+            Path(tmp),
+            size=(64, 64),
+            mips=1,
+            lod0=True,
+            classifier=fm.classify_cockpit,
+            families=(fm.NODAMAGE, fm.INTERIOR),
+            atlases=lod0_atlas,
+        )
+        t.plan([cp_sec], {0}, extra_solids=extra_solids)
+        # Confirm the collision condition: without CockpitBinding's shell_ids bypass,
+        # Texturing.material() resolves dsf_trim_grey~plastic2 to CHASSIS via nodamage_LOD0 swatch.
+        assert t.material(shell_body, sub_plastic) == dm.CHASSIS
+        mats = ci.InteriorMaterials(b"INT00000", None, b"TEX00000", {"paint": b"PNT00000"}, {}, None, 0)
+        unfixed = ci.CockpitBinding(
+            t, mats, (0.5, 0.5), outside=lambda s: id(s) in shell_ids, flat_map=flat_map, shell_ids=set()
+        )
+        _, bad_key = unfixed.triangle_uvs(shell_body, sub_plastic, 0, [(0.25, 0.25)] * 3)
+        assert bad_key[0] == "swatch"
+
+        binding = ci.CockpitBinding(
+            t,
+            mats,
+            (0.5, 0.5),
+            outside=lambda s: id(s) in shell_ids,
+            flat_map=flat_map,
+            shell_ids=shell_ids,
+        )
+        for sub, want_rgba in ((sub_plastic, (20, 40, 60, 255)), (sub_rubber, (38, 38, 38, 255))):
+            want_key = ("flat",) + want_rgba
+            want_uv = t.solid_uv(want_key)
+            assert binding.material(shell_body, sub, mats.shared) == mats.textured
+            uvs_fn, key_fn = binding.sub_uv_fn(shell_body, sub)(0, [(0.25, 0.25)] * 3)
+            assert key_fn == want_key and uvs_fn == [want_uv] * 3
+            _, uv_b, _, keys_b = binding.sub_uv_batch(
+                shell_body, sub, np.array([0]), np.full((1, 3, 2), 0.25, dtype=np.float64)
+            )
+            assert keys_b == (want_key,) and uv_b == want_uv
+            uvs_t, key_t = binding.triangle_uvs(shell_body, sub, 0, [(0.25, 0.25)] * 3)
+            assert key_t == want_key and uvs_t == [want_uv] * 3
+
+
+def test_cull_shell_excludes_swap_down_lids_from_occluding_stationary_shell():
+    """PR #1040 review blocking bug 2: stowed FM4 0x4C53 `swap_down_set` lids vanish at
+    runtime when headlights open, so they must not occlude stationary shell geometry behind
+    them during `_cull_shell`, while preserving section order."""
+    from dsfforza.convert.cockpit import interior as ci
+
+    def _v(p):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0))
+
+    # Stowed lid in front of the pocket at z = -1.2; pocket triangle right behind it at z = -1.6;
+    # plus a fully occluded triangle behind a stationary cockpit bulkhead at z = -0.6.
+    bulkhead = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=[_v((-3.0, -2.0, -0.6)), _v((3.0, -2.0, -0.6)), _v((3.0, 0.25, -0.6)), _v((-3.0, 0.25, -0.6))],
+        subsections=[carbin.SubSection("plastic", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    lid_down = carbin.Section(
+        "headlightLdown",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[_v((-0.8, 0.3, -1.2)), _v((0.8, 0.3, -1.2)), _v((0.8, 0.9, -1.2)), _v((-0.8, 0.9, -1.2))],
+        subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    body = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[
+            # Tri 0: directly behind stowed lid (must survive when lid is in swap_down_set)
+            _v((-0.2, 0.45, -1.6)),
+            _v((0.2, 0.45, -1.6)),
+            _v((0.0, 0.70, -1.6)),
+            # Tri 1: hidden behind stationary cockpit bulkhead (must still be culled)
+            _v((-0.2, -0.8, -1.6)),
+            _v((0.2, -0.8, -1.6)),
+            _v((0.0, -0.6, -1.6)),
+        ],
+        subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 3, 4, 5])],
+    )
+    eyes = [(0.0, 0.35, 0.0)]
+    # Without swap_down_set, the lid completely hides body tri 0.
+    culled_no_swap = ci._cull_shell([lid_down, body], 1, [bulkhead], set(), frozenset(), eyes, 128)
+    assert [s.name for s in culled_no_swap] == ["headlightLdown"]
+
+    # With swap_down_set={"headlightLdown"}, both lid_down and body tri 0 survive in original order
+    # while body tri 1 (behind stationary bulkhead) is still culled.
+    culled = ci._cull_shell([lid_down, body], 1, [bulkhead], set(), frozenset({"headlightLdown"}), eyes, 128)
+    assert [s.name for s in culled] == ["headlightLdown", "body"]
+    assert len(carbin.sub_tri_array(culled[1].subsections[0])) == 1
+
+
+def test_convert_interior_decimate_ladder_with_lod1_shell_and_zero_lod_guard():
+    """PR #1040 review minor items 3 & 4: DECIMATE_LADDER vertex-clusters LOD-1 shell
+    alongside cockpit without dropping back to LOD 5, and a shell with no `lod > 0`
+    subsections (`target_shell_lod == 0`) is cleanly skipped."""
+    import copy
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import interior as ci
+
+    def _grid(nx: int, ny: int, z: float, y0: float, step: float = 0.002):
+        verts = [
+            carbin.Vertex((ix * step, y0 + iy * step, z), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0))
+            for iy in range(ny)
+            for ix in range(nx)
+        ]
+        idx = []
+        for iy in range(ny - 1):
+            for ix in range(nx - 1):
+                a = iy * nx + ix
+                idx += [a, a + 1, a + nx, a + 1, a + nx + 1, a + nx]
+        return verts, idx
+
+    cp_v, cp_i = _grid(40, 20, -0.6, 0.0)
+    sh_v, sh_i = _grid(50, 30, -1.2, 0.2)
+    cp_sec = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=cp_v,
+        subsections=[carbin.SubSection("wood", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), cp_i)],
+    )
+    sh_sec = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=sh_v,
+        subsections=[carbin.SubSection("rubber_trim", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), sh_i)],
+    )
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": cp_sec},
+        eye=(0.0, 0.35, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        lod0_atlases=True,
+    )
+    place = forza2dsf.Placement(dy=0.0, dz=0.0)
+    base_interior = _minimal_kind1_interior()
+    fake_donors = types.SimpleNamespace(fresh=lambda _z: None)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=fake_donors),
+        mock.patch.object(fm.AtlasCache, "get", return_value=(4, 4, bytes([64, 64, 64, 255] * 16))),
+    ):
+        car = types.SimpleNamespace(name="SYNTH_DEC_10", folder=Path(tmp), body=[sh_sec])
+        rep0 = ci.convert_interior(
+            None,
+            copy.deepcopy(base_interior),
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(cull=False, mdxn_limit=0x2C0000, read_limit=None),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+        assert rep0["decimate"] == 0.0 and rep0["shell_lod"] == 1
+        mdxn0 = rep0["attempts"][0]["mdxn"]
+
+        # Force DECIMATE_LADDER to step past 0 mm by tightening mdxn_limit below the 0 mm size.
+        rep1 = ci.convert_interior(
+            None,
+            copy.deepcopy(base_interior),
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(cull=False, mdxn_limit=mdxn0 - 0x400, read_limit=None),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+        assert rep1["decimate"] > 0.0
+        assert rep1["shell_lod"] == 1
+        assert rep1["attempts"][-1]["mdxn"] < mdxn0
+
+        # Guard target_shell_lod == 0: a shell section with only lod==0 subsections is skipped.
+        lod0_only = carbin.Section(
+            "body",
+            (0, 0, 0),
+            (0, 0, 0),
+            (0, 0, 0),
+            lod0_vertices=sh_v[:3],
+            subsections=[carbin.SubSection("rubber_trim", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+        )
+        car0 = types.SimpleNamespace(name="SYNTH_LOD0_10", folder=Path(tmp), body=[lod0_only])
+        rep_lod0 = ci.convert_interior(
+            None,
+            copy.deepcopy(base_interior),
+            car0,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(cull=True, cull_resolution=64, mdxn_limit=0x2C0000, read_limit=None),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+        assert rep_lod0["shell_sections"] == 0
+        assert rep_lod0["shell_lod"] is None

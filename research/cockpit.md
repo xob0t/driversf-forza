@@ -2989,10 +2989,12 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
 - **Derived rules (`cockpit/interior.py`, `cockpit/visibility.py`):**
   1. **`shell_lod = 1` + head-eye visibility culling:** `_cull_shell` culls the
      LOD-1 shell against stationary uncropped cockpit sections (excluding
-     animated pop-up headlamp lids so raised-pod pockets remain visible) plus
-     the shell itself across `cull_offsets(vo3d_data)`. Across 697 non-stub
-     cars, culled LOD-1 shell drops from median `16,660` (p90 `18,599`, max
-     `24,242`) to median `2,067` (p90 `3,577`, max `11,707`) triangles — a
+     animated pop-up headlamp lids, including FM4 `0x4C53` stowed `swap_down_set`
+     lids which vanish when `Headlights == 1`, so pocket geometry behind stowed
+     lids — e.g. 25 triangles on `FM4/MAZ_RX7_90` — is preserved) plus the
+     stationary shell itself across `cull_offsets(vo3d_data)`. Across 697
+     non-stub cars, culled LOD-1 shell drops from median `16,660` (p90 `18,599`,
+     max `24,242`) to median `2,067` (p90 `3,577`, max `11,707`) triangles — a
      median delta of `+1,150` tris over unculled LOD 5 while saving up to
      `16,980` tris on cars that previously stepped to unculled LOD 1. When
      `DECIMATE_LADDER` runs (`cell > 0`), `decimate_section(..., lod=lod)`
@@ -3018,7 +3020,13 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
      subsections instead of cockpit `nodamage_LOD0.xds` (which landed
      `POR_911GT2_95` `body:weatherstrip` wipers on white `(255, 255, 255)`
      filler instead of `(3, 5, 6)` and fell back to `FLAT_DEFAULT` on shell
-     badges).
+     badges). `derived_flat_colour` unwraps `fm.technique_source(sub.material)`
+     for procedural trims and `fm.texel_scale`, and `CockpitBinding` routes
+     non-paint/glass/chrome/skip shell subsections directly to `flat_map`
+     instead of `Texturing.material()`, preventing `dsf_trim_grey~*` /
+     `dsf_trim_gloss~*` subsections from colliding with cockpit `nodamage_LOD0`
+     swatches (`POR_17_962C_87`, `MER_300SLR_55`, `DOD_ChargerSRT8_06`,
+     `PEU_10_908_11`, `POR_17_911GT3RSR_11`).
 - **Verification (11-car `out/before` vs `out/after`):** Kind 0 and kind 2 are
   byte-identical on all 11 cars; kind-1 MDXN grew by `+34..+150 KiB` (0 mm
   decimation, 11/11 lint ok). `render_compare run --entries interior` dropped
