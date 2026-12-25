@@ -751,7 +751,7 @@ BC3 blocks byte-for-byte, and change 100% of offline `car_render` interior
 pixels strictly inside the new digital-display islands (`+534`, `+485`, `+241`,
 `+278`, `+179` px; `0` outside; `0` on `MAZ_RX7_97`).
 
-## Multi-font Loop-Blinn live gear islands (Part 2, confirmed-static)
+## Multi-font Loop-Blinn live gear islands (Part 2, confirmed-runtime)
 
 `convert.fh4_gauges` extends live gear islands from `DG2_LCD` only to all four
 capture-verified FH4 digital-gauge `.vfont` families (`DG2_LCD`, `Moire` /
@@ -846,6 +846,31 @@ Note on DSF 6-gear cap: `Driver.exe FUN_008C2420` and `build/handling.py`
 (`MAX_GEARS = 6`) cap DSF vehicles to `<= 6` forward gears, so DSF's 7-state
 `GEAR` channel `(R, 1..6)` drives 7-speed Forza cars (`POR_911GT3RS_16`,
 `MCL_650SSpider_14`, `POR_MecanTurbo_15`) without wrapping.
+
+### Paired build and headless VM verification (Part 2)
+
+Matched 6-car paired builds (`out/digital-935-p2/before` at `ab2db062` vs
+`out/digital-935-p2/after` at `869fea39`) covering 4 newly unlocked cars across
+all 3 new fonts (`POR_911GT3RS_16`, `NIS_GTR_17`, `MCL_650SSpider_14`,
+`AST_DBS_09`) plus 2 controls (`MAZ_MX5_16` `DG2_LCD` + static, `MAZ_RX7_97`
+static-only):
+
+- `port_car.run_lint`: `0 problem(s)` on all 6 cars before and after.
+- `render_compare diff` (`out/rc/fh4-digital-dash-part2-935`): `4 changed,
+  2 unchanged` (`MAZ_MX5_16` and `MAZ_RX7_97` byte-identical across all VEHC
+  kinds `0/1/2` and `0` changed offline pixels).
+- Offline archive & DriverEye pixel diff: only VEHC kind 1 changed on the 4 new
+  cars (`+262,144` to `+266,240` bytes each), all 7 DSF `GEAR (6,0)` shift
+  states `(R, 1..6)` are distinct (`7/7`), and 100% of changed offline interior
+  pixels land strictly inside the new digital-display islands (`+108`, `+525`,
+  `+281`, `+298` px; `0` outside).
+- Paired headless VM `-HoldMph '0,40,80'` series on `VM 1: dsfforza-test`
+  (`vm1-20261225-191832` before vs `vm1-20261225-192612` after,
+  `stage=finished`, `crashed=False`): confirmed live in-game gear progression
+  `1 -> 3` from rest to 40/80 mph on all 4 cars (`POR_911GT3RS_16`
+  `DG5_QuartzMS` over ghost `"8"`, `NIS_GTR_17` `DG5_QuartzMS` on blue backing,
+  `MCL_650SSpider_14` `Moire` Loop-Blinn amber, and `AST_DBS_09`
+  `DG4_PF_Ronda_Seven`).
 
 Remaining open in #935: `DG1_Arial` vertical offset, live 3-digit `{Binding Speed}`
 UV quad slicing (`TOY_GT86_13`, `343_Warthog_15`), `AnalogGear`/`AnalogSpeed`
