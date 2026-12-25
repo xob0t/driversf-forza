@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +16,7 @@ from unittest import mock
 
 import numpy as np
 
+from dsfforza import REPO
 from dsfforza.build import port_car
 from dsfforza.build.forza_roster import Source
 from dsfforza.convert import paint
@@ -269,10 +271,10 @@ class ClearCoat(unittest.TestCase):
         np.testing.assert_allclose(entry["g_vec3TintColour3"][:3], np.array(entry["g_vec3TintColour2"][:3]) * 0.9)
 
     def test_extra_colour_layer_keeps_the_existing_mapping(self):
-        # The live tint has only one power. MetalScale and a saturated
-        # Fresnel cannot be expressed by the same transmission rule (Tint3 == Tint2),
-        # while bright finishes still receive ClearDay's bloom highlight bound (#810).
-        for body in ({"MetalScale": 0.03}, {"FresnelScalar": 1.1}):
+        # Saturating FresnelScalar (> 1) and nonpositive FresnelIndex cannot be expressed
+        # by the Schlick transmission rule (Tint3 == Tint2), while bright finishes still
+        # receive ClearDay's bloom highlight bound (#810).
+        for body in ({"FresnelScalar": 1.1}, {"FresnelIndex": 0.0}):
             q = paint.shade(paint.ForzaColour(1, WHITE.rgb, True, "White", body))
             expected = tuple(map(float, paint.albedo_for(np.array(WHITE.rgb) / 255, relative=False, bloom=True)))
             self.assertEqual(q["g_vec3TintColour2"][:3], expected)
@@ -280,6 +282,114 @@ class ClearCoat(unittest.TestCase):
             q_mid = paint.shade(paint.ForzaColour(1, GREY.rgb, True, "Gray", body))
             self.assertEqual(q_mid["g_vec3TintColour2"][:3], paint.swatch_albedo(GREY.rgb, relative=False))
             self.assertEqual(q_mid["g_vec3TintColour3"], q_mid["g_vec3TintColour2"])
+
+    def test_metal_scale_without_two_tone_receives_schlick_transmission(self):
+        # Forza 0x7a3e8 applies (1 - fr) after MetalColor blending, and paint.py does not
+        # use Tint3 for MetalColor when TwoToneScale == 0 (#733).
+        for rgb, body in (
+            ((0xFF, 0xFF, 0xF5), {"MetalScale": 0.03}),  # TOY_RAV4Sport_04 [0]
+            ((0xFA, 0xFA, 0xFA), {"MetalScale": 0.03}),  # TOY_RAV4Sport_04 [1]
+            (GREY.rgb, {"MetalScale": 0.5}),
+            ((0x10, 0x40, 0x93), {"MetalScale": 0.7, "FresnelIndex": 1.4, "FresnelScalar": 0.8}),
+        ):
+            with self.subTest(rgb=rgb, body=body):
+                q = paint.shade(paint.ForzaColour(1, rgb, True, "", body))
+                full = paint.FORZA_BODY | paint.FORZA_METALLIC_BODY | body
+                f0 = ((full["FresnelIndex"] - 1.0) / (full["FresnelIndex"] + 1.0)) ** 2
+                self.assertEqual(q["g_fresnelpower"], 5.0)
+                self.assertAlmostEqual(q["g_fresnelbias"], f0)
+                np.testing.assert_allclose(
+                    q["g_vec3TintColour3"][:3],
+                    np.array(q["g_vec3TintColour2"][:3]) * (1.0 - full["FresnelScalar"]),
+                )
+        # Active TwoToneScale with MetalScale still keeps the two-tone flip branch.
+        sagaris = paint.ForzaColour(
+            1, (0x00, 0x4C, 0x4F), True, "Blue", paint.parse_body(SAGARIS) | {"MetalScale": 0.5}
+        )
+        q_tt = paint.shade(sagaris)
+        self.assertLess(q_tt["g_fresnelpower"], 0.5)
+        self.assertEqual(q_tt["g_fresnelbias"], 0.0)
+
+    def test_custom_fresnel_power_derived_and_monotonic(self):
+        # Exact N.E-weighted L2 projection of GPCH 26 reflection onto Forza's Schlick curve (#733).
+        p155 = paint.custom_fresnel_power(1.55)
+        self.assertAlmostEqual(p155, 1.4348, places=3)
+        self.assertEqual(paint.clear_coat(paint.FORZA_BODY)["g_hCustomFresnelPower"], 1.435)
+
+        # Verify against dense numerical quadrature and confirm RMSE halves vs cfp = 1.0.
+        mu = (np.arange(4096) + 0.5) / 4096
+        f0 = (0.55 / 2.55) ** 2
+        forza = 0.9 * (f0 + (1.0 - f0) * (1.0 - mu) ** 5)
+
+        def rmse(p: float) -> float:
+            dsf = paint._DSF_REFL_SCALE * np.maximum(paint._DSF_REFL_MIN, (1.0 - mu) ** p + paint._DSF_REFL_BIAS)
+            return math.sqrt(float(np.mean(mu * (dsf - forza) ** 2)) / 0.5)
+
+        self.assertLess(rmse(p155), 0.028)
+        self.assertGreater(rmse(1.0), 0.058)
+        self.assertLess(rmse(p155), rmse(p155 - 0.02))
+        self.assertLess(rmse(p155), rmse(p155 + 0.02))
+
+        # Monotonically non-increasing for FresnelIndex >= 1.0 within the numeric search bracket [0.02, 4.0].
+        indices = (1.0, 1.145, 1.2, 1.33, 1.5, 1.55, 1.65, 2.0, 2.5, 3.0, 4.0, 7.0)
+        powers = [paint.custom_fresnel_power(n) for n in indices]
+        for lo_n, hi_n, p_lo, p_hi in zip(indices, indices[1:], powers, powers[1:]):
+            self.assertGreaterEqual(p_lo, p_hi, f"expected cfp({lo_n}) >= cfp({hi_n})")
+        self.assertTrue(all(0.02 <= p <= 4.0 for p in powers))
+        # High-index FM4 finish (BEN_PMContinental_11, n = 7.0) reaches its unconstrained L2 optimum ~0.112.
+        p7 = paint.custom_fresnel_power(7.0)
+        self.assertAlmostEqual(p7, 0.112, places=3)
+        self.assertLess(p7, 0.5)
+        f0_7 = (6.0 / 8.0) ** 2
+        forza_7 = 0.9 * (f0_7 + (1.0 - f0_7) * (1.0 - mu) ** 5)
+
+        def rmse_7(p: float) -> float:
+            dsf = paint._DSF_REFL_SCALE * np.maximum(paint._DSF_REFL_MIN, (1.0 - mu) ** p + paint._DSF_REFL_BIAS)
+            return math.sqrt(float(np.mean(mu * (dsf - forza_7) ** 2)) / 0.5)
+
+        self.assertLess(rmse_7(p7), rmse_7(0.5))
+        self.assertLess(rmse_7(p7), rmse_7(p7 - 0.01))
+        self.assertLess(rmse_7(p7), rmse_7(p7 + 0.01))
+        self.assertEqual(paint.custom_fresnel_power(0.0), 1.0)
+        self.assertEqual(paint.custom_fresnel_power(-1.0), 1.0)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                paint.custom_fresnel_power(bad)
+
+    def test_pure_whites_stay_below_reinhard_white_across_grazing_angles(self):
+        # Under ClearDay uniform_panel with unit environment reflection at La = 0.2,
+        # derived custom_fresnel_power + Schlick transmission keep #ffffff, #fcfcfc, and
+        # RAV4 MetalScale whites strictly below Reinhard white W = 5.0 for all N.E in [0, 1] (#733).
+        spec = importlib.util.spec_from_file_location("paint_model", REPO / "tools" / "re" / "paint_model.py")
+        pm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+
+        light = pm.CLEAR_DAY
+        ndv = np.linspace(0.0, 1.0, 201)
+        exp_ref = paint.exposure(paint.LA_REF)
+        cases = (
+            paint.ForzaColour(1, (255, 255, 255), False, "White"),
+            paint.ForzaColour(1, (255, 255, 255), True, "White"),
+            WHITE,
+            paint.ForzaColour(1, (252, 252, 252), False, "White"),
+            paint.ForzaColour(1, (255, 255, 245), True, "White", {"MetalScale": 0.03}),
+            paint.ForzaColour(2, (250, 250, 250), False, "White", {"MetalScale": 0.03}),
+        )
+        for colour in cases:
+            with self.subTest(rgb=colour.rgb, metallic=colour.metallic, body=colour.body):
+                entry = paint.shade(colour)
+                base = np.array(entry["g_vec3TintColour2"][:3])
+                weights = base * paint.REC601
+                normal = pm.unit(
+                    -(weights @ light["sun"]) * pm.unit(light["sun_dir"])
+                    - (weights @ light["amb_lower"]) * pm.unit(light["amb_dir"])
+                )
+                tangent = pm.unit(np.cross(normal, [0, 1, 0]))
+                eye = ndv[:, None] * normal + np.sqrt(np.maximum(0.0, 1.0 - ndv**2))[:, None] * tangent
+                _, parts = pm.shade(entry, normal, eye, env=np.ones(3), parts=True)
+                panel = pm.uniform_panel(parts["ambient"] + parts["sun"] + parts["refl"], paint.LA_REF)
+                exposed_y709 = exp_ref * (panel @ paint.REC709)
+                self.assertLess(float(exposed_y709.max()), paint.WHITE)
 
     def test_conflicting_paint_colour_is_not_a_dark_pigment_source(self):
         colour = paint.ForzaColour(1, (0, 35, 0), False, "", {"PaintColor": (0.4, 0.3, 0.2)})
@@ -533,8 +643,9 @@ class Palette(unittest.TestCase):
         self.assertEqual(paint.pick_colours(colours, 2), colours[:2])
         self.assertEqual(paint.pick_colours(colours, 0), [])
 
-    def test_rav4_preserves_factory_order_across_the_palette_limit(self):
-        # 1530 has two groups of nine. Only the first group has a MetalScale.
+    def test_distinct_groups_preserve_factory_order_across_the_palette_limit(self):
+        # Two groups of nine with distinct DSF clearcoat settings stay ordered across the 16-slot limit,
+        # while MetalScale-only overrides resolve identically and deduplicate cleanly (#733).
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             db = folder / "gamedb.slt"
@@ -543,6 +654,13 @@ class Palette(unittest.TestCase):
             for i in range(1, 10):
                 (folder / f"ColorShaderSettings{i}.xml").write_text(
                     '<ShaderSettings><body><MetalScale value="0.03"/></body></ShaderSettings>', encoding="utf-8"
+                )
+            deduped = paint.forza_colours(db, "car", folder)
+            self.assertEqual([c.sequence for c in deduped], list(range(1, 10)))
+
+            for i in range(1, 10):
+                (folder / f"ColorShaderSettings{i}.xml").write_text(
+                    '<ShaderSettings><body><FresnelScalar value="0.4"/></body></ShaderSettings>', encoding="utf-8"
                 )
             colours = paint.forza_colours(db, "car", folder)
         self.assertEqual([c.sequence for c in colours], list(range(1, 19)))
@@ -589,9 +707,10 @@ class Palette(unittest.TestCase):
         self.assertNotEqual(s15["g_vec3TintColour2"], s15["g_vec3TintColour3"])
 
     def test_identical_resolved_finishes_still_deduplicate(self):
-        # A metal layer needs its own finish. Overrides that repeat defaults
-        # or differ only in SpecularPower2 when s2i == 0 resolve to the same DSF finish and drop.
-        layered = (
+        # Overrides that only touch unmapped Forza fields (PaintColor, Metal*), repeat defaults,
+        # differ only in FresnelIndex when FresnelScalar == 0, or differ only in SpecularPower2
+        # when s2i == 0 resolve to the same DSF finish and drop.
+        unmapped_only = (
             "<ShaderSettings><body>"
             '<PaintColor r="0.5" g="0.5" b="0.5" a="1.0"/>'
             '<MetalScale value="0.03"/>'
@@ -610,6 +729,12 @@ class Palette(unittest.TestCase):
             '<SpecularAmount3 value="0.0"/>'
             "</body></ShaderSettings>"
         )
+        satin_a = (
+            '<ShaderSettings><body><FresnelScalar value="0.0"/><FresnelIndex value="1.2"/></body></ShaderSettings>'
+        )
+        satin_b = (
+            '<ShaderSettings><body><FresnelScalar value="0.0"/><FresnelIndex value="2.0"/></body></ShaderSettings>'
+        )
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             db_path = folder / "gamedb.slt"
@@ -617,19 +742,23 @@ class Palette(unittest.TestCase):
                 db_path,
                 [
                     (1, 0x37373A, 1),
-                    (2, 0x37373A, 1),  # no XML: single pigment, unlike sequence 1
+                    (2, 0x37373A, 1),  # no XML: same DSF finish as sequence 1 (unmapped_only)
                     (3, 0x37373A, 1),  # explicit Metallic.xml defaults: same DSF finish
                     (4, 0xFAFAFA, 0),
                     (5, 0xFAFAFA, 0),  # zero-lobe with different SpecularPower2: same DSF finish
                     (6, 0x002300, 0),  # Verde and black stay separate
                     (7, 0x050505, 0),
+                    (8, 0x808080, 0),  # satin with FresnelIndex 1.2
+                    (9, 0x808080, 0),  # satin with FresnelIndex 2.0: same DSF finish (refl == 0)
                 ],
             )
-            (folder / "ColorShaderSettings1.xml").write_text(layered, encoding="utf-8")
+            (folder / "ColorShaderSettings1.xml").write_text(unmapped_only, encoding="utf-8")
             (folder / "ColorShaderSettings3.xml").write_text(metallic_defaults, encoding="utf-8")
             (folder / "ColorShaderSettings5.xml").write_text(zero_lobe_alt_power, encoding="utf-8")
+            (folder / "ColorShaderSettings8.xml").write_text(satin_a, encoding="utf-8")
+            (folder / "ColorShaderSettings9.xml").write_text(satin_b, encoding="utf-8")
             colours = paint.forza_colours(db_path, "car", folder)
-        self.assertEqual([c.sequence for c in colours], [1, 2, 4, 6, 7])
+        self.assertEqual([c.sequence for c in colours], [1, 4, 6, 7, 8])
 
 
 class Apparent(unittest.TestCase):

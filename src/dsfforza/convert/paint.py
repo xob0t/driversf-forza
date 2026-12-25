@@ -109,17 +109,19 @@ def colour_settings(folder: Path | None, sequence: int) -> dict:
 
 def _finish_key(colour: ForzaColour) -> tuple:
     """Equivalence key for the DSF GPCH 26 paint parameters shade(colour) emits.
-    When Tint2 == Tint3 the fresnel mix drops out identically; when s2i == 0 the
-    broad specular power drops out identically (paint-re.md section 1)."""
+    When Tint2 == Tint3 the fresnel mix drops out identically; when refl == 0
+    custom Fresnel power drops out identically; when s2i == 0 the broad specular
+    power drops out identically (paint-re.md section 1)."""
     params = shade(colour)
     c2, c3 = params["g_vec3TintColour2"], params["g_vec3TintColour3"]
+    refl = params["g_hCustomReflectionAmount"]
     s2i = params["g_hSecondSpecularIntensity"]
     return (
         c2,
         c3,
         (params["g_fresnelpower"], params["g_fresnelbias"]) if c2 != c3 else (),
-        params["g_hCustomFresnelPower"],
-        params["g_hCustomReflectionAmount"],
+        params["g_hCustomFresnelPower"] if refl > 0 else 0.0,
+        refl,
         s2i,
         params["g_hSecondSpecularPower"] if s2i > 0 else 0.0,
     )
@@ -682,6 +684,16 @@ FORZA_METALLIC_BODY |= {"SpecularAmount3": 6.0, "SpecularPower3": 4.0}
 # 1.55, times FresnelScalar and reflectionScaler, 1.0 in both games: RE round 3b, #379) 0.042
 # and 0.9: 1.0 matches both ends. Vanilla has 0.5 on 917 of 946 entries.
 REFLECTION = 1.0
+# GPCH 26 reflection curve constants (research/paint-re.md sections 1-2):
+# specMask from the sRGB-decoded (255, 198, 255) atlas paint block, g_fTexMul2.z = 3,
+# g_fCubemapFresnelMin = 0.025, g_hReflectionFresnelBias = -0.5.
+_DSF_SPEC_MASK = srgb_to_linear(198 / 255)
+_DSF_REFL_SCALE = _DSF_SPEC_MASK * 3.0
+_DSF_REFL_MIN = 0.025
+_DSF_REFL_BIAS = -0.5
+# Numeric positive search bracket for custom_fresnel_power (matching two_tone_power's
+# 0.02 lower bound; GPCH 26 pow_sat_pp accepts any positive finite float).
+_CUSTOM_FRESNEL_POWER_RANGE = (0.02, 4.0)
 
 # ClearDay GPCH 26 lighting (research/paint-re.md sections 1-2; specMask 0.565 from the
 # sRGB-decoded (255, 198, 255) atlas paint block).
@@ -789,6 +801,68 @@ def two_tone_power(power: float, bias: float) -> float:
     return float(min(np.geomspace(0.02, 20, 300), key=lambda q: float(np.sum(ndv * ((1 - ndv) ** q - want) ** 2))))
 
 
+def _integral_1mx_xk(a: float, b: float, k: float) -> float:
+    """Exact integral_a^b (1 - x) * x^k dx for 0 <= a <= b <= 1 and k >= 0."""
+    return (b ** (k + 1.0) - a ** (k + 1.0)) / (k + 1.0) - (b ** (k + 2.0) - a ** (k + 2.0)) / (k + 2.0)
+
+
+@functools.cache
+def custom_fresnel_power(index: float) -> float:
+    """DSF g_hCustomFresnelPower in the numeric positive search bracket [0.02, 4.0]
+    whose GPCH 26 reflection curve 0.5647115 * 3 * max(0.025, (1 - mu)^p - 0.5) best
+    matches Forza's Schlick clearcoat 0.9 * (F0(index) + (1 - F0(index)) * (1 - mu)^5)
+    in N.E-weighted L2 over mu in [0, 1] (research/paint-re.md section 9). For
+    0 < FresnelScalar <= 1, FresnelScalar / 0.9 scales both sides identically and
+    cancels out (at FresnelScalar == 0, reflection is zero regardless of power)."""
+    if not math.isfinite(index):
+        raise ValueError(f"FresnelIndex must be finite: {index}")
+    if index <= 0.0:
+        return 1.0
+    f0 = ((index - 1.0) / (index + 1.0)) ** 2
+    a = _DSF_REFL_SCALE
+    b = FORZA_BODY["FresnelScalar"]
+    c0 = b * f0
+    c5 = b * (1.0 - f0)
+    knee_x = _DSF_REFL_MIN - _DSF_REFL_BIAS
+    u0 = a * _DSF_REFL_MIN - c0
+    u1 = a * _DSF_REFL_BIAS - c0
+
+    def loss(p: float) -> float:
+        # Substitute x = 1 - mu; kink at x0 = 0.525^(1/p). Piecewise polynomial in x.
+        x0 = knee_x ** (1.0 / p)
+        lo_part = (
+            u0 * u0 * _integral_1mx_xk(0.0, x0, 0.0)
+            - 2.0 * u0 * c5 * _integral_1mx_xk(0.0, x0, 5.0)
+            + c5 * c5 * _integral_1mx_xk(0.0, x0, 10.0)
+        )
+        hi_part = (
+            a * a * _integral_1mx_xk(x0, 1.0, 2.0 * p)
+            + u1 * u1 * _integral_1mx_xk(x0, 1.0, 0.0)
+            + c5 * c5 * _integral_1mx_xk(x0, 1.0, 10.0)
+            + 2.0 * a * u1 * _integral_1mx_xk(x0, 1.0, p)
+            - 2.0 * a * c5 * _integral_1mx_xk(x0, 1.0, p + 5.0)
+            - 2.0 * u1 * c5 * _integral_1mx_xk(x0, 1.0, 5.0)
+        )
+        return lo_part + hi_part
+
+    lo, hi = _CUSTOM_FRESNEL_POWER_RANGE
+    phi = (5.0**0.5 - 1.0) / 2.0
+    c = hi - phi * (hi - lo)
+    d = lo + phi * (hi - lo)
+    fc, fd = loss(c), loss(d)
+    for _ in range(64):
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - phi * (hi - lo)
+            fc = loss(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + phi * (hi - lo)
+            fd = loss(d)
+    best = 0.5 * (lo + hi)
+    return min((_CUSTOM_FRESNEL_POWER_RANGE[0], best, _CUSTOM_FRESNEL_POWER_RANGE[1]), key=loss)
+
+
 def clear_coat(body: dict[str, float]) -> dict[str, float]:
     """The palette's reflection and second specular for Forza `body` parameters."""
     # PaintScale multiplies diffuse (D + H) and both broad terms (B2 + B3) equally in the
@@ -800,7 +874,7 @@ def clear_coat(body: dict[str, float]) -> dict[str, float]:
         body["SpecularPower3"],
     )
     return {
-        "g_hCustomFresnelPower": 1.0,
+        "g_hCustomFresnelPower": round(custom_fresnel_power(body["FresnelIndex"]), 3),
         "g_hCustomReflectionAmount": REFLECTION * body["FresnelScalar"] / FORZA_BODY["FresnelScalar"],
         "g_hSecondSpecularIntensity": round(sheen, 4),
         "g_hSecondSpecularPower": round(sheen_power, 3),
@@ -914,14 +988,14 @@ def _transmitted_finish(albedo: tuple, body: dict, rgb: tuple[int, int, int]) ->
 
 def shade(colour: ForzaColour) -> dict:
     """Live palette for a factory finish. Keep the previous mapping where
-    a second angle-dependent colour or saturating Fresnel needs another mix."""
+    TwoToneScale or a saturating Fresnel needs another mix."""
     body = body_settings(colour)
-    single = (
-        not body.get("MetalScale")
-        and not body.get("TwoToneScale")
-        and 0 <= body["FresnelScalar"] <= 1
-        and body["FresnelIndex"] > 0
-    )
+    # FH1 0x7a3e8 and FM4 0x16600 apply clearcoat transmission (1 - fr) after
+    # MetalColor blending, and paint.py does not use Tint3 for MetalColor when
+    # TwoToneScale == 0. Allowing MetalScale > 0 (TwoToneScale == 0) to share
+    # _transmitted_finish gives bright metallic whites (e.g. TOY_RAV4Sport_04 [0,1])
+    # the same Schlick grazing transmission (paint-re.md section 9).
+    single = not body.get("TwoToneScale") and 0 <= body["FresnelScalar"] <= 1 and body["FresnelIndex"] > 0
     rgb = tuple(colour.rgb)
     c2 = c3 = swatch_albedo(rgb, relative=single)
     power, bias = 10.0, 0.01

@@ -161,14 +161,21 @@ class Albedo(unittest.TestCase):
             diffuse = pigment @ pm.paint.REC601
             peak = pm.paint.diffuse_peak(base)
             np.testing.assert_allclose(diffuse, peak * np.array([0.95813149, 0.67693896, 0.45141343]))
-            np.testing.assert_allclose(parts["refl"][:, 0], pm.TEXEL[1] * 3 * np.array([0.025, 0.3, 0.4]))
+            expected_fr = np.maximum(
+                pm.CUBEMAP_FRESNEL_MIN, (1 - ndv) ** entry["g_hCustomFresnelPower"] + pm.REFLECTION_FRESNEL_BIAS
+            )
+            np.testing.assert_allclose(parts["refl"][:, 0], pm.TEXEL[1] * 3 * expected_fr)
+            # With derived g_hCustomFresnelPower (~1.435), combined sunlit diffuse + unit-env
+            # reflection stays below Reinhard white W = 5.0 after 6-pass uniform bloom (#733).
+            e = pm.paint.exposure(pm.LA_REF)
+            post_grazing = pm.paint.tonemap(pm.uniform_panel(pigment + parts["refl"]), e)
+            self.assertLess((post_grazing @ pm.REC709).max(), 1.0)
 
             # Undo transmission to isolate the pre-coat pigment. The two
             # luma maxima occur on slightly different normals. Pure white (255)
             # sits right at Reinhard white; near-white (252) stays strictly
             # below it so light finishes stay distinct (#810).
             precoat = pigment[0] / (1 - 0.9 * entry["g_fresnelbias"])
-            e = pm.paint.exposure(pm.LA_REF)
             post = pm.paint.tonemap(pm.uniform_panel(precoat), e)
             self.assertLessEqual(post @ pm.REC709, 1 + 1e-12)
             if byte == 255:
