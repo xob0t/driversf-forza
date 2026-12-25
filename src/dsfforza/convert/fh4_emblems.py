@@ -405,12 +405,12 @@ def _clip_halfspace(poly, a: float, b: float, c: float):
         y1, z1 = poly[(i + 1) % n]
         d0 = a + b * y0 + c * z0
         d1 = a + b * y1 + c * z1
-        if d0 >= -_CLIP_EPS:
+        if d0 >= 0.0:
             out.append((y0, z0))
-            if d1 < -_CLIP_EPS:
+            if d1 < 0.0:
                 t = d0 / (d0 - d1)
                 out.append((y0 + t * (y1 - y0), z0 + t * (z1 - z0)))
-        elif d1 >= -_CLIP_EPS:
+        elif d1 >= 0.0:
             t = d0 / (d0 - d1)
             out.append((y0 + t * (y1 - y0), z0 + t * (z1 - z0)))
     return out
@@ -569,7 +569,7 @@ def _grid_steps(etris: np.ndarray, euv: np.ndarray, rtris: np.ndarray, texture_d
                 min_gq = min(min_gq, gq_min)
     if not math.isfinite(min_gq):
         return 0
-    return math.floor(max(0.0, -min_gq) * _POS_SCALE) + 1
+    return math.floor(max(0.0, -min_gq + _CLIP_EPS) * _POS_SCALE) + 1
 
 
 def _shift_sub(section, sub_idx: int, fit: tuple[float, ...], steps: int) -> Emblem:
@@ -585,8 +585,9 @@ def _shift_sub(section, sub_idx: int, fit: tuple[float, ...], steps: int) -> Emb
     for i in used:
         v = pool[i]
         x_dsf = -(v.position[0] - cx) * sx
-        # Snap to the exact integer tick (rint + steps) so both round-half-to-even
-        # (NumPy) and round-half-away-from-zero (C++ _accel) advance by exactly +steps.
+        # Snap to the exact integer tick (rint + steps) so round-half-to-even
+        # (both NumPy np.rint and C++ _accel std::nearbyint) advances by exact +steps
+        # instead of 0 on odd .5 half-ticks or 2 on even .5 half-ticks.
         qx = float(np.rint(x_dsf * _POS_SCALE)) + steps
         x_new = cx - qx / (_POS_SCALE * sx)
         pool.append(replace(v, position=(x_new, v.position[1], v.position[2])))

@@ -660,10 +660,11 @@ the quantized overlap `T_{E,q} ∩ T_{R,q}` and `x_{E,q} - x_{R,q} <= 0`, and
 require wrapped mip-zero packed alpha `>= 128` (`FORZA_Decal`'s
 `clip(t.a - 0.5)`). Over all such alpha-bearing overlaps, the minimum integer
 quantum shift that restores strict positive clearance on the grid is
-`steps = floor(max(0, -min_gq) * 4096) + 1`. Affected vertices are appended as
-fresh entries in the section's vertex pool at `qx = rint(x_dsf * 4096) + steps`,
-leaving shared rim vertices untouched and eliminating exact half-tick rounding
-ambiguity between NumPy and the native pack path.
+`steps = floor(max(0, -min_gq + 1e-12) * 4096) + 1`. Affected vertices are
+appended as fresh entries in the section's vertex pool at
+`qx = rint(x_dsf * 4096) + steps`, leaving shared rim vertices untouched and
+advancing odd and even `.5` half-ticks by exact `+steps` under round-half-to-even
+(both NumPy `np.rint` and C++ `_accel` `std::nearbyint`).
 
 Across all 759 stock FH4 players (0 errors; 4,484 wheel overlay draws; 319
 planned draws across 80 cars: 201 cutout draws on 52 cars and 118 opaque cap
