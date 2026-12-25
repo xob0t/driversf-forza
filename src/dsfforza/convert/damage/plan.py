@@ -916,7 +916,7 @@ class DamagePlan:
         self.opts = opts or DamageOptions()
         self.place = place
         self.car = car
-        self.engine = engine
+        self.engine = engine or self.opts.engine
         self.log = log
         nonr = child(full, "NONR")
         self._entries = stream, full, exterior, interior

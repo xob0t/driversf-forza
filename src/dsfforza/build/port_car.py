@@ -1479,7 +1479,11 @@ def build_car(
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
 
-            opts.damage, opts.damage_opts = True, damage.DamageOptions(hull=args.damage == "hull")
+            opts.damage = True
+            opts.damage_opts = damage.DamageOptions(
+                hull=args.damage == "hull",
+                engine=damage.engine_placement(car.name, (gamedb,)) if game == "FH4" and gamedb else None,
+            )
             if getattr(car, "scene", None) is not None:
                 opts.active_aero = car.scene.panel_groups
             elif animation is not None:

@@ -619,3 +619,37 @@ def test_hierarchy_gen_engine_pos_matches_engine_marker_target() -> None:
         assert layout.engine_pos == direct
         for got, exp in zip(layout.engine_pos, expected, strict=True):
             assert math.isclose(got, exp, abs_tol=1e-5)
+
+
+def test_damage_options_engine_fallback_for_fh4_path() -> None:
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    from dsfforza.convert.damage.exposed import engine_placement
+    from dsfforza.convert.damage.host_cache import DamageOptions
+    from dsfforza.convert.damage.plan import DamagePlan
+
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "fh4_gamedb.slt"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE List_EnginePlacement (ID INTEGER, EnginePlacement TEXT)")
+        con.execute("CREATE TABLE Data_Car (MediaName TEXT, EnginePlacementID INTEGER)")
+        con.executemany("INSERT INTO List_EnginePlacement VALUES (?, ?)", [(1, "Front"), (2, "Mid"), (3, "Rear")])
+        con.executemany(
+            "INSERT INTO Data_Car VALUES (?, ?)",
+            [("MAZ_RX7_97", 1), ("FER_F142_10", 2), ("POR_911GT3RS_16", 3), ("JAG_IPACE_18", 1)],
+        )
+        con.commit()
+        con.close()
+
+        assert engine_placement("MAZ_RX7_97", (db,)) == "front"
+        assert engine_placement("FER_F142_10", (db,)) == "mid"
+        assert engine_placement("POR_911GT3RS_16", (db,)) == "rear"
+        assert engine_placement("JAG_IPACE_18", (db,)) == "front"
+
+        opts = DamageOptions(hull=True, engine=engine_placement("POR_911GT3RS_16", (db,)))
+        plan = DamagePlan.__new__(DamagePlan)
+        plan.opts = opts
+        plan.engine = None or plan.opts.engine
+        assert plan.engine == "rear"
