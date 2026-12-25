@@ -658,3 +658,79 @@ See `out/islands/` locally for `final-survey.log`, `verify.log`,
 `gauges.jpg`. This checks archive geometry and offline visibility.
 Runtime sampling, illumination and motion still need a driving check.
 Gear, temperature, distance and fuel readings remain open in #935.
+
+## Live DG2_LCD gear islands (confirmed-static)
+
+`convert.fh4_gauges` extends the island finder to drive verified single-field
+`{Binding Gear}` islands live on DSF's native `GEAR` channel (`slot (6, 0)`,
+`v_offset = float32(gear) * float32(1 / 7)` for `R, 1..6` at `Driver.exe`
+`0x00891896`; [digital displays](cockpit.md#digital-displays)), on the same
+512 × 512 sRGB BC3 Volt digital atlas alongside any static markings island.
+
+### Eligibility and derivation
+
+All rules follow directly from FH4's XAML, `.vfont`/`.vfont0`, DXBC shaders
+(`0x5b0fbc0` VS, `0x56c9970` PS, `(-0.5, 0)` origin at `0x5c8f520`,
+`AAtweak = (1, 0.5, 1, 1)` at `0x5c8f530`), and DSF's `GEAR` channel:
+
+1. **Font and coverage**: only `DG2_LCD` (`DG2_LCD-BOLD.vfont` + `.vfont0` in
+   `media/ui/Fonts.zip`), where every gear glyph vertex has `u = 0` and
+   `sign = +1` (affine distance field). Local pen `(Width - size * advance) / 2`
+   is rounded to nearest Canvas unit before `ScaleX` about block centre, with
+   fractional `Top + size * ascent` baseline and per-triangle source-over
+   coverage `saturate(0.5 + v / length(grad(v)))` at the output cell scale.
+   `DG1_Arial` (unsolved vertical offset), `DG3`/`Moire`, `DG4` and `DG5`
+   remain excluded until their placement and edge filtering are verified.
+2. **Per-island XAML subset**: evaluates root/nested `Canvas` elements in
+   document order for the island crop, allowing literal backing colours,
+   integer-placed native RGBA8 `Image` layers (`BG_Merged`, `Background_Gear`),
+   un-controlled `Opacity="0"` `Start_Up_Mask`, literal static `DG2_LCD`
+   overlays (e.g. `FER_355Berlinetta_94`'s 0.3-opacity `"8"`), and one
+   `FastTextBlock` binding `{Binding Gear}` (with style inheritance). Off-crop
+   rotated needles and off-crop text are skipped using conservative bounds;
+   explicit `ZIndex`, `Grid`, `ClipToBounds`, active `StoryboardController`
+   targets, and non-`DG2_LCD` fonts are rejected.
+3. **UV containment and 7-state BC3 block isolation**: tries cell scale `1.0`
+   then `0.5` so all 7 rendered cells (`R, 1..6`) fit strictly in one vertical
+   column of the 512 × 512 atlas without overlapping any static crop. Every
+   interior sample of all 7 glyphs must lie strictly inside the island's UV0
+   triangle union (this excludes 3D bezel components such as the three outer
+   bezel groups on `FER_355Berlinetta_94`). The 7 enclosing 4-row BC3 block
+   ranges `[b0_i, b1_i)` at DSF's `float32(i) * float32(1/7)` offsets must be
+   strictly pairwise disjoint, and each cell's edge rows are padded through its
+   enclosing BC3 block boundaries so bilinear filtering and BC3 compression
+   never bleed across gears.
+4. **DSF gearbox check**: `Panel.bind(..., vo3d_data=vo3d_data)` binds the live
+   gear island only when the target car's `VO3D` has a valid 1..6-speed DSF
+   gearbox (`1 <= p282 <= 6`, `p275 < 0`, positive forward ratios `p276..`).
+
+### Roster survey and paired verification
+
+Across all 759 FH4 player archives (`fh4_gauges.find` with `media/ui/Fonts.zip`),
+the three existing static-markings cars (`MAZ_MX5_16`, `MAZ_RX7_97`,
+`REN_Clio197_07`) remain unchanged and **8** cars gain a live `DG2_LCD` gear
+island (**10** total FH4 digital-panel cars; `MAZ_MX5_16` carries both static
+markings and live gear on the same 512 × 512 atlas, +0 archive bytes):
+
+| Car | Scale | Atlas column | Island tris | 7-state BC3 bleed | Capture full-crop check |
+| --- | ---: | --- | ---: | ---: | --- |
+| MAZ_MX5_16 | 0.5 | 64w @ x=448 | 20 (+29 static) | 0 (7/7 distinct) | blank capture (28), identical geometry to Fiat |
+| FIA_124Spider_17 | 0.5 | 56w @ x=456 | 10 | 0 (7/7 distinct) | 1,587/1,587 class-exact (known Fiat transfer curve) |
+| FER_575_02 | 1.0 | 52w @ x=460 | 10 | 0 (7/7 distinct) | 840/840 within 1 byte |
+| FER_F430Scuderia_07 | 1.0 | 60w @ x=452 | 11 | 0 (7/7 distinct) | 1,020/1,020 within 1 byte |
+| FER_355Berlinetta_94 | 0.5 | 48w @ x=464 | 8 | 0 (7/7 distinct) | 3,072/3,072 within 1 byte |
+| FER_360Challenge_03 | 0.5 | 36w @ x=476 | 2 | 0 (7/7 distinct) | — |
+| MAS_MC12_04 | 0.5 | 32w @ x=480 | 14 | 0 (7/7 distinct) | 1,408/1,408 within 1 byte |
+| MAS_MC12_HE_04 | 0.5 | 32w @ x=480 | 14 | 0 (7/7 distinct) | 1,408/1,408 within 1 byte |
+
+Paired before (`1425322e`) vs after builds of 6 cars (`MAZ_MX5_16`,
+`FIA_124Spider_17`, `FER_575_02`, `FER_F430Scuderia_07`, `FER_355Berlinetta_94`,
+and control `MAZ_RX7_97`) pass `port_car.run_lint` (`0 problem(s)`), show
+`render_compare` visual digests `5 changed, 1 unchanged` (`MAZ_RX7_97`
+unchanged), change only VEHC kind 1 on the 5 affected cars, preserve all
+pre-existing `DashboardInstrument` vertices and `MAZ_MX5_16`'s static `264 × 372`
+BC3 blocks byte-for-byte, and change 100% of offline `car_render` interior
+pixels strictly inside the new digital-display islands (`+534`, `+485`, `+241`,
+`+278`, `+179` px; `0` outside; `0` on `MAZ_RX7_97`). Temperature, odometer,
+trip, fuel needles, non-`DG2_LCD` fonts, and multi-field digital clusters remain
+open in #935.
