@@ -38,7 +38,11 @@ _X = "{http://schemas.microsoft.com/winfx/2006/xaml}"
 _NAME = f"{_X}Name"
 _LOCAL = "{clr-namespace:ForzaUI}"
 _GEAR_CHARS = digital_dash.GEAR_CHARS  # R123456: DSF FUN_00891896 gear / 7
+_GEAR_VALUES = (-1, 1, 2, 3, 4, 5, 6)  # integer gears matching DSF GEAR (6, 0) slots
 _GEAR_STEP = np.float32(1.0 / 7.0)  # float32(1/7) at Driver.exe 0x00891896
+# 7 cells on 512px atlas => 73.14px pitch => 18 BC3 blocks (72px); reserving 1 block (4px) for
+# phase + 1 block (4px) for +/-1 texel padding and integer rounding leaves 16 BC3 blocks (64px).
+_GEAR_MAX_CELL_PX = 64.0
 _DIGITS = "0123456789"
 _SPEED_CHARS = ("", *_DIGITS)  # blank, 0..9: DSF FUN_00891670 / mod_dash.cpp
 _DIGIT_STEP = np.float32(digital_dash.DIGIT_PITCH)  # float32(23/256) exact
@@ -516,7 +520,242 @@ def _xaml_colour(value: str | None) -> tuple[int, int, int] | None:
 
 
 _OPACITY_PROPS = frozenset({"(UIElement.Opacity)", "Opacity"})
-_VIS_OR_OPACITY_PROPS = frozenset({"(UIElement.Opacity)", "Opacity", "(UIElement.Visibility)", "Visibility"})
+_VISIBILITY_PROPS = frozenset({"(UIElement.Visibility)", "Visibility"})
+_VIS_OR_OPACITY_PROPS = _OPACITY_PROPS | _VISIBILITY_PROPS
+_VIS_VALUES = {
+    "Visible": "Visible",
+    "Hidden": "Hidden",
+    "Collapsed": "Collapsed",
+    "{x:Static Visibility.Visible}": "Visible",
+    "{x:Static Visibility.Hidden}": "Hidden",
+    "{x:Static Visibility.Collapsed}": "Collapsed",
+}
+
+
+@dataclass(frozen=True)
+class _AnalogGearPlan:
+    sb_key: str
+    min_gear: int
+    max_gear: int
+    # target_name -> prop_key ("vis" | "op" | "tx" | "ty") -> sorted tuple of (t, value, is_discrete)
+    tracks: dict[str, dict[str, tuple[tuple[float, str | float, bool], ...]]]
+
+    def seek_pct(self, gear: int) -> float:
+        return min(1.0, max(0.0, (gear - self.min_gear) / (self.max_gear - self.min_gear)))
+
+    def eval_visibility(self, target: str, t: float, base: str) -> str:
+        kfs = self.tracks.get(target, {}).get("vis")
+        if not kfs:
+            return base
+        val = base
+        for kt, kv, _ in kfs:
+            if kt <= t + 1e-12:
+                val = str(kv)
+            else:
+                break
+        return val
+
+    def eval_double(self, target: str, prop: str, t: float, base: float) -> float:
+        kfs = self.tracks.get(target, {}).get(prop)
+        if not kfs:
+            return base
+        t0, v0, d0 = kfs[0]
+        if t < t0:
+            if d0 or t0 <= 0.0:
+                return base
+            return base + (t / t0) * (float(v0) - base)
+        for i in range(len(kfs) - 1):
+            ti, vi, _ = kfs[i]
+            tj, vj, dj = kfs[i + 1]
+            if ti <= t < tj:
+                if dj or tj <= ti:
+                    return float(vi)
+                return float(vi) + ((t - ti) / (tj - ti)) * (float(vj) - float(vi))
+        return float(kfs[-1][1])
+
+
+def _parse_keytime(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    parts = raw.strip().split(":")
+    try:
+        if len(parts) == 1:
+            sec = float(parts[0])
+        elif len(parts) == 3:
+            sec = float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+        else:
+            return None
+    except ValueError:
+        return None
+    return sec if math.isfinite(sec) and 0.0 <= sec <= 1.0 else None
+
+
+def _parse_vis_keyframe(kf: ET.Element) -> tuple[float, str, bool] | None:
+    if kf.tag.split("}")[-1] != "DiscreteObjectKeyFrame" or "KeySpline" in kf.attrib or "EasingFunction" in kf.attrib:
+        return None
+    kt = _parse_keytime(kf.get("KeyTime"))
+    if kt is None:
+        return None
+    raw = kf.get("Value")
+    if raw is None:
+        if len(kf) != 1 or not kf[0].tag.endswith("DiscreteObjectKeyFrame.Value") or len(kf[0]) != 1:
+            return None
+        inner = kf[0][0]
+        if inner.tag.split("}")[-1] != "Visibility" or len(inner) > 0:
+            return None
+        raw = (inner.text or "").strip()
+    elif len(kf) > 0:
+        return None
+    val = _VIS_VALUES.get(raw)
+    return (kt, val, True) if val is not None else None
+
+
+def _parse_double_keyframe(kf: ET.Element, *, unit_range: bool) -> tuple[float, float, bool] | None:
+    tag = kf.tag.split("}")[-1]
+    if tag not in {"LinearDoubleKeyFrame", "EasingDoubleKeyFrame", "DiscreteDoubleKeyFrame"}:
+        return None
+    if len(kf) > 0 or "KeySpline" in kf.attrib or "EasingFunction" in kf.attrib:
+        return None
+    kt = _parse_keytime(kf.get("KeyTime"))
+    if kt is None:
+        return None
+    try:
+        val = float(kf.get("Value", ""))
+    except ValueError:
+        return None
+    if not math.isfinite(val) or (unit_range and not (0.0 <= val <= 1.0)):
+        return None
+    return (kt, val, tag == "DiscreteDoubleKeyFrame")
+
+
+def _has_default_timing(elem: ET.Element) -> bool:
+    """True when BeginTime is 0 (or omitted), SpeedRatio is 1.0 (or omitted), and FillBehavior is HoldEnd."""
+    if "BeginTime" in elem.attrib:
+        bt = _parse_keytime(elem.get("BeginTime"))
+        if bt is None or bt != 0.0:
+            return False
+    if "SpeedRatio" in elem.attrib:
+        try:
+            sr = float(elem.get("SpeedRatio", ""))
+        except ValueError:
+            return False
+        if not math.isfinite(sr) or sr != 1.0:
+            return False
+    return elem.get("FillBehavior", "HoldEnd") == "HoldEnd"
+
+
+def _parse_analog_track(track: ET.Element) -> tuple[str, str, tuple[tuple[float, str | float, bool], ...]] | None:
+    if (
+        not _is_single_play(track)
+        or not _has_default_timing(track)
+        or "Duration" in track.attrib
+        or "By" in track.attrib
+        or "EasingFunction" in track.attrib
+        or track.get("IsAdditive", "False") != "False"
+        or track.get("IsCumulative", "False") != "False"
+    ):
+        return None
+    target = next((v for k, v in track.items() if k.endswith("TargetName")), None)
+    prop = track.get("Storyboard.TargetProperty", "")
+    tag = track.tag.split("}")[-1]
+    if not target or not len(track):
+        return None
+    if tag == "ObjectAnimationUsingKeyFrames" and prop in _VISIBILITY_PROPS:
+        prop_key = "vis"
+        parsed = [_parse_vis_keyframe(kf) for kf in track]
+    elif tag == "DoubleAnimationUsingKeyFrames":
+        if prop in _OPACITY_PROPS:
+            prop_key, unit_range = "op", True
+        elif prop.startswith("(UIElement.RenderTransform).") and prop.endswith(".(TranslateTransform.X)"):
+            prop_key, unit_range = "tx", False
+        elif prop.startswith("(UIElement.RenderTransform).") and prop.endswith(".(TranslateTransform.Y)"):
+            prop_key, unit_range = "ty", False
+        else:
+            return None
+        parsed = [_parse_double_keyframe(kf, unit_range=unit_range) for kf in track]
+    else:
+        return None
+    if any(p is None for p in parsed):
+        return None
+    kfs = tuple(p for p in parsed if p is not None)
+    if any(kfs[i + 1][0] <= kfs[i][0] for i in range(len(kfs) - 1)):
+        return None
+    return target, prop_key, kfs
+
+
+def _page_gear_range(page: ET.Element) -> tuple[int, int] | None:
+    cfgs = list(page.iter(f"{_LOCAL}DigitalGaugeConfig"))
+    if len(cfgs) != 1:
+        return None
+    lo_raw, hi_raw = cfgs[0].get("MinGear"), cfgs[0].get("MaxGear")
+    if lo_raw is None or hi_raw is None:
+        return None
+    try:
+        lo_f, hi_f = float(lo_raw), float(hi_raw)
+    except ValueError:
+        return None
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f) and lo_f.is_integer() and hi_f.is_integer()):
+        return None
+    lo, hi = int(lo_f), int(hi_f)
+    return (lo, hi) if hi > lo else None
+
+
+def _other_sbs_compatible(page: ET.Element, sb_key: str, tracks: dict, controlled_sbs: set[str]) -> bool:
+    """Confirm no other storyboard conflicts with AnalogGear targets (allows overridden single-play startup)."""
+    for other_sb in page.findall(f".//{_UI}Storyboard"):
+        okey = other_sb.get(f"{_X}Key", "")
+        if okey == sb_key:
+            continue
+        is_ctrl = okey in controlled_sbs
+        for tr in other_sb.iter():
+            tn = next((v for k, v in tr.items() if k.endswith("TargetName")), None)
+            if tn not in tracks:
+                continue
+            if is_ctrl or not (_is_single_play(other_sb) and _is_single_play(tr)):
+                return False
+            prop = tr.get("Storyboard.TargetProperty", "")
+            pk = "vis" if prop in _VISIBILITY_PROPS else ("op" if prop in _OPACITY_PROPS else None)
+            if pk is None or pk not in tracks[tn] or tracks[tn][pk][0][0] != 0.0:
+                return False
+    return True
+
+
+def _parse_analog_gear(page: ET.Element) -> _AnalogGearPlan | None:
+    """Parse `<StoryboardController SeekPct="{Binding AnalogGear}"/>` + `DigitalGaugeConfig`."""
+    ctrls = [c for c in page.findall(f".//{_LOCAL}StoryboardController") if c.get("SeekPct") == "{Binding AnalogGear}"]
+    if len(ctrls) != 1:
+        return None
+    match = _TARGET_REF.search(ctrls[0].get("Target", ""))
+    if match is None:
+        return None
+    sb_key = match.group(1).strip()
+    gear_range = _page_gear_range(page)
+    if gear_range is None:
+        return None
+    sbs = [sb for sb in page.findall(f".//{_UI}Storyboard") if sb.get(f"{_X}Key") == sb_key]
+    if len(sbs) != 1:
+        return None
+    sb = sbs[0]
+    if not _is_single_play(sb) or not _has_default_timing(sb) or "Duration" in sb.attrib or not len(sb):
+        return None
+    tracks: dict[str, dict[str, tuple[tuple[float, str | float, bool], ...]]] = {}
+    for tr in sb:
+        parsed = _parse_analog_track(tr)
+        if parsed is None:
+            return None
+        tn, pk, kfs = parsed
+        t_entry = tracks.setdefault(tn, {})
+        if pk in t_entry:
+            return None
+        t_entry[pk] = kfs
+    controlled_sbs = {
+        m.group(1).strip()
+        for c in page.findall(f".//{_LOCAL}StoryboardController")
+        if (m := _TARGET_REF.search(c.get("Target", ""))) is not None
+    }
+    if not _other_sbs_compatible(page, sb_key, tracks, controlled_sbs):
+        return None
+    return _AnalogGearPlan(sb_key, gear_range[0], gear_range[1], tracks)
 
 
 def _is_single_play(elem: ET.Element) -> bool:
@@ -794,19 +1033,33 @@ def _animated_outside(
     return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
 
 
-def _rect_transformed_bounds(
-    node: ET.Element, rx: float, ry: float, rw: float, rh: float
+def _elem_transformed_bounds(
+    node: ET.Element,
+    tag: str,
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    *,
+    override_tx: float | None = None,
+    override_ty: float | None = None,
 ) -> tuple[float, float, float, float] | None:
-    """Exact axis-aligned bounds of a solid Rectangle with pure Scale/Translate RenderTransform."""
+    """Exact axis-aligned bounds of a Rectangle/Image with pure Scale/Translate RenderTransform."""
     if not len(node):
+        if override_tx is not None or override_ty is not None:
+            return None
         return (rx, ry, rx + rw, ry + rh)
-    rt = node.find(f"{_UI}Rectangle.RenderTransform")
+    rt = node.find(f"{_UI}{tag}.RenderTransform")
     if rt is None or len(node) != 1:
         return None
     tg = _parse_transform_group(rt)
     if tg is None or tg[4] or tg[0] <= 0 or tg[1] <= 0:
         return None
     sx, sy, tx, ty, _ = tg
+    if override_tx is not None:
+        tx = override_tx
+    if override_ty is not None:
+        ty = override_ty
     if (sx != 1.0 or sy != 1.0) and "RenderTransformOrigin" not in node.attrib:
         return None
     rto = _parse_rto(node)
@@ -926,7 +1179,7 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
     if (
         other
         or not all(math.isfinite(v) for v in (left, top, w, sz, h_decl, sx, sy, skew_x))
-        or w <= 0
+        or w < 0
         or sz <= 0
         or h_decl < 0
         or sx <= 0
@@ -935,6 +1188,9 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
         return False
     g_max = sz * _DG_MAX_BOT_EM
     h_max = max(h_decl, g_max)
+    if w == 0.0:
+        _, ny0, _, ny1 = st.box_n
+        return ff in _DG_ALL_FAMILIES and sy == 1.0 and skew_x == 0.0 and (top >= ny1 or top + g_max <= ny0)
     if sy != 1.0:
         if ff not in _DG_ALL_FAMILIES or skew_x != 0.0:
             return False
@@ -1105,10 +1361,86 @@ class _GearEvalState:
     speed_char: str = ""
     speed_blocks: list[tuple[_Font, float, float, float, float, float]] | None = None
     used_image: bool = False
+    analog_gear: _AnalogGearPlan | None = None
+    analog_t: float | None = None
+    analog_hits: int = 0
 
     def __post_init__(self):
         self.gear_blocks = []
         self.speed_blocks = []
+
+    def is_analog_target(self, name: str) -> bool:
+        return self.analog_gear is not None and self.analog_t is not None and name in self.analog_gear.tracks
+
+
+def _vs_aa_cov(xx: np.ndarray, yy: np.ndarray, rx: float, ry: float, rw: float, rh: float, scale: float) -> np.ndarray:
+    """1-pixel screen-space edge AA ramp from ForzaHorizon4.exe VS 0x5a688c0."""
+    qx0, qx1 = rx * scale, (rx + rw) * scale
+    qy0, qy1 = ry * scale, (ry + rh) * scale
+    cov_x = np.clip(np.minimum((xx + 0.5) - (qx0 - 0.5), (qx1 + 0.5) - (xx + 0.5)), 0.0, 1.0)
+    cov_y = np.clip(np.minimum((yy + 0.5) - (qy0 - 0.5), (qy1 + 0.5) - (yy + 0.5)), 0.0, 1.0)
+    return cov_x * cov_y
+
+
+def _composite_dx11_rect(
+    dst: np.ndarray,
+    col: tuple[int, int, int],
+    bounds: tuple[float, float, float, float],
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    op: float,
+) -> None:
+    """Composite a solid unrounded Rectangle with VS 0x5a688c0 1-px AA ramp + PS 0x56f9cf0 blend."""
+    ox, oy, x_end, y_end = crop_s
+    yy, xx = np.mgrid[oy:y_end, ox:x_end]
+    bx0, by0, bx1, by1 = bounds
+    cov = _vs_aa_cov(xx, yy, bx0, by0, bx1 - bx0, by1 - by0, scale)
+    if not np.any(cov > 0):
+        return
+    p = (op * cov)[..., None]
+    dst[:] = np.rint(p * np.array(col, float) + (1.0 - p) * dst).astype(np.uint8)
+
+
+def _analog_tx_ty(name: str, st: _GearEvalState, node: ET.Element, tag: str) -> tuple[float | None, float | None]:
+    if not st.is_analog_target(name):
+        return None, None
+    assert st.analog_gear is not None and st.analog_t is not None
+    tracks = st.analog_gear.tracks[name]
+    if "tx" not in tracks and "ty" not in tracks:
+        return None, None
+    tg = _element_transform(node, tag)
+    if tg is None:
+        return None, None
+    tx = st.analog_gear.eval_double(name, "tx", st.analog_t, tg[2]) if "tx" in tracks else None
+    ty = st.analog_gear.eval_double(name, "ty", st.analog_t, tg[3]) if "ty" in tracks else None
+    return tx, ty
+
+
+def _fill_rect_pixels(
+    st: _GearEvalState,
+    col: tuple[int, int, int],
+    bounds: tuple[float, float, float, float],
+    clipped: tuple[float, float, float, float],
+    op: float,
+    *,
+    is_ag: bool,
+) -> bool:
+    ox, oy, x_end, y_end = st.crop_s
+    ex0, ey0, ex1, ey1 = clipped
+    if op == 1.0 and clipped == st.box_n:
+        st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        return True
+    if st.rgb is None:
+        return False
+    se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
+    if any(abs(v - round(v)) > 1e-6 for v in se):
+        if not is_ag:
+            return False
+        _composite_dx11_rect(st.rgb, col, bounds, st.crop_s, st.scale, op)
+        return True
+    ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
+    _over(st.rgb[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox], np.array((*col, 255), np.uint8), op)
+    return True
 
 
 def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
@@ -1116,81 +1448,100 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
         return False
     if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
         return True
-    nx0, ny0, nx1, ny1 = st.box_n
-    ox, oy, x_end, y_end = st.crop_s
+    is_ag = st.is_analog_target(name)
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
     rad_x, rad_y = float(node.get("RadiusX", 0)), float(node.get("RadiusY", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y)) or rw < 0 or rh < 0 or name in st.all_targets:
+    if (
+        not all(math.isfinite(v) for v in (rx, ry, rw, rh, rad_x, rad_y))
+        or rw < 0
+        or rh < 0
+        or (name in st.all_targets and not is_ag)
+    ):
         return False
-    if "Stroke" in node.attrib and node.get("Stroke") != node.get("Fill"):
+    has_stroke = "Stroke" in node.attrib
+    if has_stroke and node.get("Stroke") != node.get("Fill"):
         return False
-    bounds = _rect_transformed_bounds(node, rx, ry, rw, rh)
-    if bounds is None:
-        return False
-    ex0, ey0, ex1, ey1 = max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3])
+    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Rectangle")
+    bounds = _elem_transformed_bounds(node, "Rectangle", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
     col = _xaml_colour(node.get("Fill"))
-    if col is None:
+    if bounds is None or col is None:
         return False
+    if is_ag:
+        st.analog_hits += 1
+    nx0, ny0, nx1, ny1 = st.box_n
+    clipped = (max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3]))
+    if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
+        return is_ag and not has_stroke
     # Identical colour over an already-uniform buffer is an exact no-op even on fractional or rounded edges.
     if st.rgb is not None and (st.rgb == np.array(col, np.uint8)).all():
         return True
     if rad_x != 0.0 or rad_y != 0.0:
         return False
-    if op == 1.0 and (ex0, ey0, ex1, ey1) == st.box_n:
+    if op == 1.0 and clipped == st.box_n:
+        ox, oy, x_end, y_end = st.crop_s
         st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
         return True
-    if "Stroke" in node.attrib:
-        sw = float(node.get("StrokeThickness", 1.0))
-        if not math.isfinite(sw) or sw != 0.0:
-            return False
-    if st.rgb is None or ex1 <= ex0 or ey1 <= ey0:
+    if has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0):
         return False
-    se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
-    if any(abs(v - round(v)) > 1e-6 for v in se):
-        return False
-    ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
-    _over(st.rgb[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox], np.array((*col, 255), np.uint8), op)
-    return True
+    return _fill_rect_pixels(st, col, bounds, clipped, op, is_ag=is_ag)
 
 
-def _composite_frac_image(
-    dst: np.ndarray, img: np.ndarray, rx: float, ry: float, crop_s: tuple[int, int, int, int], scale: float, op: float
+def _composite_dx11_image(
+    dst: np.ndarray,
+    img: np.ndarray,
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    op: float,
 ) -> bool:
-    """D3D11 bilinear clamp + pixel-box edge coverage for fractional-placed native RGBA8 images.
+    """DX11 fractional/scaled Image compositing (ForzaHorizon4.exe VS 0x5a688c0 + PS 0x56f9cf0).
 
-    Verified to <=1 byte on 640x360 DX11 captures (MAZ_RX8R3_11 209/209, MCL_650S_15 203/209).
+    Bilinear half-texel sampling with D3D11_TEXTURE_ADDRESS_BORDER = (0, 0, 0, 0),
+    weighted by the 1-px screen-space edge AA ramp, premultiplied source-over.
     """
-    if scale not in (1.0, 0.5) or np.any(img[..., :3] > img[..., 3:]):
+    if scale <= 0 or rw <= 0 or rh <= 0 or np.any(img[..., :3] > img[..., 3:]):
         return False
     ox, oy, x_end, y_end = crop_s
-    h, w = img.shape[:2]
+    sh, sw = img.shape[:2]
     yy, xx = np.mgrid[oy:y_end, ox:x_end]
-    cov_x = np.clip(np.minimum(xx + 1.0, (rx + w) * scale) - np.maximum(xx, rx * scale), 0.0, 1.0)
-    cov_y = np.clip(np.minimum(yy + 1.0, (ry + h) * scale) - np.maximum(yy, ry * scale), 0.0, 1.0)
-    cov = cov_x * cov_y
+    cov = _vs_aa_cov(xx, yy, rx, ry, rw, rh, scale)
     if not np.any(cov > 0):
         return True
-    px = (xx + 0.5) / scale - rx
-    py = (yy + 0.5) / scale - ry
-    u = np.clip(px - 0.5, 0.0, w - 1.0)
-    v = np.clip(py - 0.5, 0.0, h - 1.0)
-    ix0 = np.floor(u).astype(int)
-    iy0 = np.floor(v).astype(int)
-    ix1 = np.minimum(ix0 + 1, w - 1)
-    iy1 = np.minimum(iy0 + 1, h - 1)
-    fx = (u - ix0)[..., None]
-    fy = (v - iy0)[..., None]
-    fimg = img.astype(float)
+    cx = (xx + 0.5) / scale
+    cy = (yy + 0.5) / scale
+    fx = ((cx - rx) / rw) * sw - 0.5
+    fy = ((cy - ry) / rh) * sh - 0.5
+    ix0 = np.floor(fx).astype(int)
+    iy0 = np.floor(fy).astype(int)
+    wx = (fx - ix0)[..., None]
+    wy = (fy - iy0)[..., None]
+    # 1-texel transparent border yields exact D3D11_TEXTURE_ADDRESS_BORDER = (0, 0, 0, 0).
+    pad = np.pad(img.astype(float), ((1, 1), (1, 1), (0, 0)))
+    x0i = np.clip(ix0 + 1, 0, sw + 1)
+    x1i = np.clip(ix0 + 2, 0, sw + 1)
+    y0i = np.clip(iy0 + 1, 0, sh + 1)
+    y1i = np.clip(iy0 + 2, 0, sh + 1)
     sampled = (
-        (1.0 - fx) * (1.0 - fy) * fimg[iy0, ix0]
-        + fx * (1.0 - fy) * fimg[iy0, ix1]
-        + (1.0 - fx) * fy * fimg[iy1, ix0]
-        + fx * fy * fimg[iy1, ix1]
-    ) * cov[..., None]
-    weight = 1.0 - sampled[..., 3:] * (op / 255.0)
-    dst[:] = np.rint(sampled[..., :3] * op + dst * weight).astype(np.uint8)
+        (1.0 - wx) * (1.0 - wy) * pad[y0i, x0i]
+        + wx * (1.0 - wy) * pad[y0i, x1i]
+        + (1.0 - wx) * wy * pad[y1i, x0i]
+        + wx * wy * pad[y1i, x1i]
+    )
+    p = (op * cov)[..., None]
+    weight = 1.0 - p * (sampled[..., 3:] / 255.0)
+    dst[:] = np.rint(p * sampled[..., :3] + dst * weight).astype(np.uint8)
     return True
+
+
+def _valid_image_stretch(node: ET.Element, rw: float, rh: float, sw: int, sh: int) -> bool:
+    stretch = node.get("Stretch", "Uniform")
+    if stretch == "Fill":
+        return True
+    return stretch == "Uniform" and math.isclose(rw * sh, rh * sw, rel_tol=1e-6, abs_tol=1e-6)
 
 
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
@@ -1198,32 +1549,57 @@ def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st
         return False
     if _rect_or_image_outside(node, "Image", px, py, name, st):
         return True
+    is_ag = st.is_analog_target(name)
     nx0, ny0, nx1, ny1 = st.box_n
     ox, oy, x_end, y_end = st.crop_s
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw <= 0 or rh <= 0:
+    if (
+        not all(math.isfinite(v) for v in (rx, ry, rw, rh))
+        or rw <= 0
+        or rh <= 0
+        or (name in st.all_targets and not is_ag)
+        or st.rgb is None
+    ):
         return False
-    if len(node) or name in st.all_targets or node.get("Stretch") != "Fill" or st.rgb is None:
+    ov_tx, ov_ty = _analog_tx_ty(name, st, node, "Image")
+    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh, override_tx=ov_tx, override_ty=ov_ty)
+    if bounds is None:
         return False
+    bx0, by0, bx1, by1 = bounds
+    bw, bh = bx1 - bx0, by1 - by0
+    if bw <= 0 or bh <= 0:
+        return False
+    if is_ag:
+        st.analog_hits += 1
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return True
     img = st.resolve(node.attrib["Source"])
-    if img.dtype != np.uint8 or img.shape != (rh, rw, 4):
+    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 4:
+        return False
+    sh, sw = img.shape[:2]
+    if not _valid_image_stretch(node, rw, rh, sw, sh):
         return False
     st.used_image = True
-    if not rx.is_integer() or not ry.is_integer():
-        return _composite_frac_image(st.rgb, img, rx, ry, st.crop_s, st.scale, op)
-    if st.scale not in (1.0, 0.5):
-        return False
-    ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
-    ix0, iy0, ix1, iy1 = int(ex0), int(ey0), int(ex1), int(ey1)
-    src = img[iy0 - int(ry) : iy1 - int(ry), ix0 - int(rx) : ix1 - int(rx)]
-    if st.scale == 1.0:
-        _over(st.rgb[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
-    else:
-        nat = np.repeat(np.repeat(st.rgb, 2, axis=0), 2, axis=1)
-        _over(nat[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
-        st.rgb[:] = np.rint(nat.reshape(y_end - oy, 2, x_end - ox, 2, 3).mean((1, 3))).astype(np.uint8)
-    return True
+    # Keep exact screen-aligned native-size images (1.0 integer or 0.5 even-aligned) byte-identical.
+    exact_aligned = (
+        (sh, sw) == (bh, bw)
+        and bx0.is_integer()
+        and by0.is_integer()
+        and (st.scale == 1.0 or (st.scale == 0.5 and all(int(v) % 2 == 0 for v in (bx0, by0, bw, bh))))
+    )
+    if exact_aligned:
+        ex0, ey0, ex1, ey1 = max(nx0, bx0), max(ny0, by0), min(nx1, bx1), min(ny1, by1)
+        ix0, iy0, ix1, iy1 = int(ex0), int(ey0), int(ex1), int(ey1)
+        src = img[iy0 - int(by0) : iy1 - int(by0), ix0 - int(bx0) : ix1 - int(bx0)]
+        if st.scale == 1.0:
+            _over(st.rgb[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
+        else:
+            nat = np.repeat(np.repeat(st.rgb, 2, axis=0), 2, axis=1)
+            _over(nat[iy0 - ny0 : iy1 - ny0, ix0 - nx0 : ix1 - nx0], src, op)
+            st.rgb[:] = np.rint(nat.reshape(y_end - oy, 2, x_end - ox, 2, 3).mean((1, 3))).astype(np.uint8)
+        return True
+    return _composite_dx11_image(st.rgb, img, bx0, by0, bw, bh, st.crop_s, st.scale, op)
 
 
 def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
@@ -1266,7 +1642,7 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
         pen = round(w - step) - st.speed_slot * step
         ch = st.speed_char
     elif text == "{Binding Gear}":
-        if st.speed_slot is not None:
+        if st.speed_slot is not None or st.analog_gear is not None:
             return False
         st.gear_blocks.append((font, left, top, w, sz, align, sx))
         ch = st.gear_char
@@ -1307,13 +1683,26 @@ def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _Ge
         return _is_empty_path(node, name, st)
     if tag == "Canvas":
         return _eval_canvas(node, root, px, py, name, st)
-    if "Visibility" in node.attrib and node.attrib["Visibility"] != "Visible":
-        return _subtree_outside_crop(node, px, py, st)
+    is_ag = st.is_analog_target(name)
+    vis = node.get("Visibility", "Visible")
     op = float(node.get("Opacity", 1))
     if not (math.isfinite(op) and 0 <= op <= 1):
         return False
-    if op == 0.0 and name not in st.controlled_targets:
-        return True
+    if is_ag:
+        assert st.analog_gear is not None and st.analog_t is not None
+        vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
+        op = st.analog_gear.eval_double(name, "op", st.analog_t, op)
+        if not (math.isfinite(op) and 0 <= op <= 1):
+            return False
+        if vis != "Visible" or op == 0.0:
+            if not _rect_or_image_outside(node, tag, px, py, name, st):
+                st.analog_hits += 1
+            return True
+    else:
+        if vis != "Visible":
+            return _subtree_outside_crop(node, px, py, st)
+        if op == 0.0 and name not in st.controlled_targets:
+            return True
     if tag == "Rectangle":
         return _eval_rect(node, px, py, name, op, st)
     if tag == "Image":
@@ -1323,40 +1712,56 @@ def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _Ge
     return False
 
 
+def _eval_canvas_bg(node: ET.Element, root: ET.Element, px: float, py: float, cx: float, cy: float, st) -> bool:
+    bg = node.get("Background", "Transparent")
+    if bg in {"Transparent", "#00000000"}:
+        return True
+    col = _xaml_colour(bg)
+    if col is None:
+        return False
+    ox, oy, x_end, y_end = st.crop_s
+    if node is root:
+        st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+        return True
+    cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not (math.isfinite(cw) and math.isfinite(ch)):
+        return False
+    nx0, ny0, nx1, ny1 = st.box_n
+    if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
+        if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
+            st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
+            return True
+        return False
+    return True
+
+
 def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name: str, st: _GearEvalState) -> bool:
     op = float(node.get("Opacity", 1))
     if not (math.isfinite(op) and 0 <= op <= 1):
         return False
-    if op == 0.0 and name not in st.controlled_targets:
-        return True
     vis = node.get("Visibility", "Visible")
-    if name in st.all_targets or vis != "Visible" or op != 1.0:
-        return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
+    if st.is_analog_target(name):
+        assert st.analog_gear is not None and st.analog_t is not None
+        if set(st.analog_gear.tracks[name]) - {"vis"} or op != 1.0:
+            return False
+        vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
+        if vis != "Visible":
+            if not _subtree_outside_crop(node, px, py, st):
+                st.analog_hits += 1
+            return True
+        st.analog_hits += 1
+    else:
+        if op == 0.0 and name not in st.controlled_targets:
+            return True
+        if name in st.all_targets or vis != "Visible" or op != 1.0:
+            return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
     if any("." in c.tag.split("}")[-1] and not c.tag.endswith("VisualStateGroups") for c in node):
         return False
     cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
-    if not (math.isfinite(cx) and math.isfinite(cy)):
+    if not (math.isfinite(cx) and math.isfinite(cy)) or not _eval_canvas_bg(node, root, px, py, cx, cy, st):
         return False
-    bg = node.get("Background", "Transparent")
-    if bg != "Transparent":
-        col = _xaml_colour(bg)
-        if col is None:
-            return False
-        ox, oy, x_end, y_end = st.crop_s
-        if node is root:
-            st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
-        else:
-            cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
-            if not (math.isfinite(cw) and math.isfinite(ch)):
-                return False
-            nx0, ny0, nx1, ny1 = st.box_n
-            if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
-                if px + cx <= nx0 and px + cx + cw >= nx1 and py + cy <= ny0 and py + cy + ch >= ny1:
-                    st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
-                else:
-                    return False
     return all(_eval_node(child, root, px + cx, py + cy, st) for child in _sort_children_zindex(node))
 
 
@@ -1375,6 +1780,36 @@ def _gear_island(
         return None
 
 
+def _gear_candidate_scales(h_nat: float) -> list[float]:
+    scales = [1.0, 0.5]
+    if h_nat * 0.5 > _GEAR_MAX_CELL_PX:
+        scales.append(_GEAR_MAX_CELL_PX / h_nat)
+    return scales
+
+
+def _gear_crop_and_cells(
+    lo_n: np.ndarray, hi_n: np.ndarray, scale: float
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], int, list[tuple[int, int, int]]] | None:
+    xmin_s, ymin_s = float(lo_n[0] * scale), float(lo_n[1] * scale)
+    xmax_s, ymax_s = float(hi_n[0] * scale), float(hi_n[1] * scale)
+    ox, oy = math.floor(xmin_s - 1.0), math.floor(ymin_s - 1.0)
+    x_end, y_end = math.ceil(xmax_s + 1.0), math.ceil(ymax_s + 1.0)
+    tw = x_end - ox
+    col_w = ((tw + 3) // 4) * 4
+    if ox < 0 or oy < 0 or x_end > math.ceil(_PAGE[0] * scale) or y_end > math.ceil(_PAGE[1] * scale) or col_w > _SIZE:
+        return None
+    cells = _gear_cells_layout(ymin_s, ymax_s, oy)
+    if cells is None:
+        return None
+    box_n = (
+        max(0, math.floor(ox / scale)),
+        max(0, math.floor(oy / scale)),
+        min(_PAGE[0], math.ceil(x_end / scale)),
+        min(_PAGE[1], math.ceil(y_end / scale)),
+    )
+    return (ox, oy, x_end, y_end), box_n, col_w, cells
+
+
 def _gear_island_inner(
     page: ET.Element,
     resolve,
@@ -1389,20 +1824,13 @@ def _gear_island_inner(
         return None
     (root,) = page.findall(_UI + "Canvas")
     styles, all_targets, controlled_targets, geom_targets, anim_map = _page_context(page)
-    for scale in (1.0, 0.5):
-        xmin_s, ymin_s = float(lo_n[0] * scale), float(lo_n[1] * scale)
-        xmax_s, ymax_s = float(hi_n[0] * scale), float(hi_n[1] * scale)
-        ox, oy = math.floor(xmin_s - 1.0), math.floor(ymin_s - 1.0)
-        x_end, y_end = math.ceil(xmax_s + 1.0), math.ceil(ymax_s + 1.0)
+    for scale in _gear_candidate_scales(float(hi_n[1] - lo_n[1])):
+        geom = _gear_crop_and_cells(lo_n, hi_n, scale)
+        if geom is None:
+            continue
+        crop_s, box_n, col_w, cells = geom
+        ox, oy, x_end, y_end = crop_s
         tw, th = x_end - ox, y_end - oy
-        col_w = ((tw + 3) // 4) * 4
-        if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * scale) or y_end > int(_PAGE[1] * scale) or col_w > _SIZE:
-            continue
-        cells = _gear_cells_layout(ymin_s, ymax_s, oy)
-        if cells is None:
-            continue
-        box_n = (int(ox / scale), int(oy / scale), int(x_end / scale), int(y_end / scale))
-        crop_s = (ox, oy, x_end, y_end)
         probe = _GearEvalState(
             crop_s,
             box_n,
@@ -1445,6 +1873,87 @@ def _gear_island_inner(
             tiles.append(st.rgb)
         if len(tiles) == len(_GEAR_CHARS):
             return font.family, scale, (ox, oy, col_w), cells, tiles
+    return None
+
+
+def _analog_gear_island(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    analog_gear: _AnalogGearPlan,
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    max_scale: float = 1.0,
+):
+    """One live AnalogGear storyboard island rendered across DSF's 7 GEAR states (-1, 1..6)."""
+    try:
+        return _analog_gear_island_inner(
+            page, resolve, fonts, all_fonts, analog_gear, xy, triangles, max_scale=max_scale
+        )
+    except (KeyError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+
+
+def _analog_gear_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    analog_gear: _AnalogGearPlan,
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    max_scale: float = 1.0,
+):
+    pts = xy[triangles]
+    lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
+    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+        return None
+    (root,) = page.findall(_UI + "Canvas")
+    styles, all_targets, controlled_targets, geom_targets, anim_map = _page_context(page)
+    for scale in (s for s in _gear_candidate_scales(float(hi_n[1] - lo_n[1])) if s <= max_scale):
+        geom = _gear_crop_and_cells(lo_n, hi_n, scale)
+        if geom is None:
+            continue
+        crop_s, box_n, col_w, cells = geom
+        ox, oy, x_end, y_end = crop_s
+        tw, th = x_end - ox, y_end - oy
+        tiles: list[np.ndarray] = []
+        total_hits = 0
+        for g in _GEAR_VALUES:
+            st = _GearEvalState(
+                crop_s,
+                box_n,
+                scale,
+                fonts,
+                all_fonts,
+                styles,
+                all_targets,
+                controlled_targets,
+                geom_targets,
+                anim_map,
+                resolve,
+                "",
+                analog_gear=analog_gear,
+                analog_t=analog_gear.seek_pct(g),
+            )
+            if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.gear_blocks or st.speed_blocks:
+                tiles = []
+                break
+            total_hits += st.analog_hits
+            tiles.append(st.rgb)
+        if len(tiles) != len(_GEAR_VALUES) or total_hits == 0:
+            continue
+        if len({t.tobytes() for t in tiles}) < 2:
+            continue
+        stack = np.stack(tiles, axis=0)
+        diff_mask = np.any(stack != stack[0], axis=(0, 3))
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        if not np.any(diff_mask & tri_mask):
+            continue
+        return "AnalogGear", scale, (ox, oy, col_w), cells, tiles
     return None
 
 
@@ -1871,7 +2380,7 @@ def _speed_island(
     sub: carbin.SubSection,
     selected: np.ndarray,
     static_hit: _StaticIsland | None,
-    gear_hit: _GearIsland | None,
+    right_limit: int,
 ) -> _SpeedIsland | None:
     """One verified right-aligned monospace `{Binding Speed}` island, packed alongside static/gear."""
     try:
@@ -1886,7 +2395,7 @@ def _speed_island(
             sub=sub,
             selected=selected,
             static_hit=static_hit,
-            gear_hit=gear_hit,
+            right_limit=right_limit,
         )
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
@@ -1970,7 +2479,7 @@ def _speed_island_inner(
     sub: carbin.SubSection,
     selected: np.ndarray,
     static_hit: _StaticIsland | None,
-    gear_hit: _GearIsland | None,
+    right_limit: int,
 ) -> _SpeedIsland | None:
     use_mph = _page_use_mph(page)
     if use_mph is None or not _consistent_uv_winding(xy, triangles):
@@ -1982,7 +2491,6 @@ def _speed_island_inner(
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
     styles, all_targets, ctrl_targets, geom_targets, anim_map = page_ctx
-    right_limit = gear_hit.col_x if gear_hit is not None else _SIZE
 
     for comp_scale in (1.0, 0.5):
         ox = (math.floor(float(lo_n[0] * comp_scale) - 1.0) // 4) * 4
@@ -2232,8 +2740,12 @@ def _bind_speed(
 @dataclass
 class Panel:
     static: _StaticIsland | None = None
-    gear: _GearIsland | None = None
+    gears: tuple[_GearIsland, ...] = ()
     speed: _SpeedIsland | None = None
+
+    @property
+    def gear(self) -> _GearIsland | None:
+        return self.gears[0] if self.gears else None
 
     @property
     def image(self) -> str | None:
@@ -2252,8 +2764,11 @@ class Panel:
 
     def bind(self, fit, sections, *, vo3d_data: bytes | None = None):
         """Move only surviving faces of verified islands to the digital draw."""
-        active_gear = self.gear if (self.gear is not None and _valid_dsf_gearbox(vo3d_data)) else None
-        islands = [isl for isl in (self.static, active_gear) if isl is not None]
+        active_gears = self.gears if (self.gears and _valid_dsf_gearbox(vo3d_data)) else ()
+        islands: list[_StaticIsland | _GearIsland] = [
+            *([self.static] if self.static is not None else []),
+            *active_gears,
+        ]
         if not islands and self.speed is None:
             return fit
         rgba = np.full((_SIZE, _SIZE, 4), 255, np.uint8)
@@ -2261,6 +2776,7 @@ class Panel:
         removed: dict[tuple[int, int], np.ndarray] = {}
         static_tris = 0
         gear_tris = 0
+        bound_gears: list[tuple[_GearIsland, int]] = []
         for isl in islands:
             found = _locate_island(sections, isl)
             if found is None:
@@ -2296,12 +2812,13 @@ class Panel:
             else:
                 _blit_gear_column(rgba, isl)
                 gear_tris += len(chosen)
+                bound_gears.append((isl, len(chosen)))
         speed_tris = _bind_speed(sections, self.speed, rgba, quads, removed) if self.speed is not None else 0
         if not quads:
             return fit
         _strip_moved_faces(sections, removed)
         plan = digital_dash.DigitalPlan(_SIZE, _SIZE, bytearray(rgba.tobytes()), quads)
-        report = _build_report(self.static, active_gear, self.speed, static_tris, gear_tris, speed_tris)
+        report = _build_report(self.static, bound_gears, self.speed, static_tris, gear_tris, speed_tris)
         return replace(
             fit, digital_plan=plan, digital_displays=report, digital=fit.digital + static_tris + gear_tris + speed_tris
         )
@@ -2335,7 +2852,7 @@ def _strip_moved_faces(sections, removed: dict[tuple[int, int], np.ndarray]) -> 
 
 def _build_report(
     static: _StaticIsland | None,
-    gear: _GearIsland | None,
+    bound_gears: list[tuple[_GearIsland, int]],
     speed: _SpeedIsland | None,
     static_tris: int,
     gear_tris: int,
@@ -2347,10 +2864,15 @@ def _build_report(
     if static_tris and static is not None:
         parts.append("FH4 static markings")
         report["image"] = static.image
-    if gear_tris and gear is not None:
-        parts.append(f"FH4 {gear.font} live gear")
-        report["gear"] = 1
-        report["gear_island"] = {"font": gear.font, "scale": gear.scale, "triangles": gear_tris}
+    if gear_tris and bound_gears:
+        first = bound_gears[0][0]
+        parts.append(f"FH4 {first.font} live gear")
+        report["gear"] = len(bound_gears)
+        report["gear_island"] = {"font": first.font, "scale": round(first.scale, 5), "triangles": gear_tris}
+        if len(bound_gears) > 1:
+            report["gear_islands"] = [
+                {"font": g.font, "scale": round(g.scale, 5), "triangles": nt} for g, nt in bound_gears
+            ]
     if speed_tris and speed is not None:
         units = "mph" if speed.use_mph else "kmh"
         parts.append(f"FH4 {speed.font} live speed ({units})")
@@ -2368,7 +2890,7 @@ def _build_report(
     return report
 
 
-def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, gear_hit) -> _SpeedIsland | None:
+def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit) -> _SpeedIsland | None:
     if not fonts:
         return None
     speed_hit: _SpeedIsland | None = None
@@ -2384,13 +2906,61 @@ def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, g
             sub=sub,
             selected=selected,
             static_hit=static_hit,
-            gear_hit=gear_hit,
+            right_limit=right_limit,
         )
         if sdata is not None:
             if speed_hit is not None:
                 return None
             speed_hit = sdata
     return speed_hit
+
+
+def _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static_hit) -> tuple[list[_GearIsland], list]:
+    analog_gear = _parse_analog_gear(page)
+    if analog_gear is None:
+        return [], unclaimed
+    min_x = static_hit.pixels.shape[1] if static_hit is not None else 0
+    matched = []
+    other = []
+    for item in unclaimed:
+        _, _, _, xy, sel_tris = item
+        gdata = _analog_gear_island(page, resolve, fonts, all_fonts, analog_gear, xy, sel_tris)
+        if gdata is None:
+            other.append(item)
+        else:
+            matched.append((item, gdata))
+    if not matched:
+        return [], unclaimed
+    # If multiple AnalogGear islands exceed available atlas width at 1.0, downscale to 0.5 so all fit.
+    if sum(gdata[2][2] for _, gdata in matched) > _SIZE - min_x:
+        rescaled = []
+        for item, gdata in matched:
+            _, _, _, xy, sel_tris = item
+            alt = _analog_gear_island(page, resolve, fonts, all_fonts, analog_gear, xy, sel_tris, max_scale=0.5)
+            rescaled.append((item, alt if alt is not None else gdata))
+        matched = rescaled
+    right_x = _SIZE
+    hits: list[_GearIsland] = []
+    remaining = list(other)
+    for item, gdata in matched:
+        section, sub, selected, xy, sel_tris = item
+        font_family, scale, (ox, oy, col_w), cells, tiles = gdata
+        col_x = right_x - col_w
+        if col_x < min_x:
+            remaining.append(item)
+            continue
+        used = np.unique(sel_tris)
+        g_uv = np.column_stack(((xy[used, 0] * scale - ox + col_x) / _SIZE, (xy[used, 1] * scale - oy) / _SIZE))
+        hits.append(_GearIsland(section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family))
+        right_x = col_x
+    return hits, remaining
+
+
+def _safe_panel(page, resolve, capture, xy, sel_tris):
+    try:
+        return panel(page, resolve, capture, xy, sel_tris)
+    except ValueError:
+        return None
 
 
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
@@ -2409,7 +2979,7 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
             sel_tris = triangles[selected]
             used = np.unique(sel_tris)
             if capture is not None and not ambiguous_static:
-                data = panel(page, resolve, capture, xy, sel_tris)
+                data = _safe_panel(page, resolve, capture, xy, sel_tris)
                 if data is not None:
                     if static_hit is not None:
                         ambiguous_static = True
@@ -2437,8 +3007,12 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
             unclaimed.append((section, sub, selected, xy, sel_tris))
     if static_hit is not None and gear_hit is not None and static_hit.pixels.shape[1] > gear_hit.col_x:
         gear_hit = None  # Never overlap static markings' BC3 blocks.
-    speed_hit = _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, gear_hit)
-    return static_hit, gear_hit, speed_hit
+    gear_hits: list[_GearIsland] = [gear_hit] if gear_hit is not None else []
+    if not gear_hits and not ambiguous_gear:
+        gear_hits, unclaimed = _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static_hit)
+    right_limit = min((g.col_x for g in gear_hits), default=_SIZE)
+    speed_hit = _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit)
+    return static_hit, tuple(gear_hits), speed_hit
 
 
 def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
@@ -2476,9 +3050,9 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
             raw_cap = _swatch(ns, z.read(cap_key), 19)[:, :, 0]
             if raw_cap.shape in ((720, 1280), (360, 640)):
                 capture = raw_cap
-        static_hit, gear_hit, speed_hit = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
+        static_hit, gear_hits, speed_hit = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
     except (ValueError, KeyError, OverflowError, IndexError, ET.ParseError, struct.error):
         return None
-    if static_hit is None and gear_hit is None and speed_hit is None:
+    if static_hit is None and not gear_hits and speed_hit is None:
         return None
-    return Panel(static=static_hit, gear=gear_hit, speed=speed_hit)
+    return Panel(static=static_hit, gears=gear_hits, speed=speed_hit)

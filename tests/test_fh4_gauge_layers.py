@@ -1536,3 +1536,349 @@ class LiveSpeedIslandTests(unittest.TestCase):
         # Duplicate overlapping triangles in visible_tris (area > expected) must still be rejected.
         doubled = np.vstack((ix_grid, ix_grid))
         self.assertIsNone(gauges._slice_speed_island(sec, panel.speed, visible_tris=doubled))
+
+
+class Part4Dx11AndAnalogGearTests(unittest.TestCase):
+    def setUp(self):
+        self.font = _dg2_synthetic_font()
+        self.fit = CockpitFit(None, {}, (), (), "", {}, {}, {})
+        self.ns = (
+            'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" '
+            'xmlns:f="clr-namespace:ForzaUI"'
+        )
+
+    def _make_section_and_sub(self, xy: np.ndarray, ix: np.ndarray):
+        zero = (0.0, 0.0, 0.0)
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex((float(i), 0.0, 0.0), (), (), zero) for i in range(len(xy) + 2)]
+        sub = carbin.SubSection("interior", 0, 4, (), (ix + 1).ravel().tolist())
+        sec.subsections.append(sub)
+        uv = (xy - (0, 720)) / (1280, -720)
+        return sec, sub, uv
+
+    def _find_archive(self, page: ElementTree.Element, sub, uv, ix, imgs: dict[str, np.ndarray], *, font=None):
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            data = {}
+            for name, arr in imgs.items():
+                blob = name.encode("ascii")
+                archive.writestr(f"UI/{name}.swatchbin", blob)
+                data[(blob, 13)] = arr
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                return gauges.find(
+                    {}, archive, "Test", [("dash", sub, uv, ix)], font=self.font if font is None else font
+                )
+
+    def test_dx11_image_border_zero_vs_aa_and_stretch_validation(self):
+        # 2x2 opaque red premultiplied swatch placed at fractional (10.5, 10.5) on black 6x6 crop [8..14).
+        swatch = np.full((2, 2, 4), (200, 40, 20, 255), np.uint8)
+        dst = np.zeros((6, 6, 3), np.uint8)
+        ok = gauges._composite_dx11_image(dst, swatch, 10.5, 10.5, 2.0, 2.0, (8, 8, 14, 14), 1.0, 1.0)
+        self.assertTrue(ok)
+        # Pixel (10, 10) has centre (10.5, 10.5): VS_AA cov_x=0.5, cov_y=0.5 -> cov=0.25;
+        # fx = 0 - 0.5 = -0.5 -> BORDER-0 bilinear samples 0.5*0 + 0.5*swatch = 0.25*swatch -> 0.25*0.25*200 = 12.5 -> 12.
+        self.assertEqual(int(dst[2, 2, 0]), 12)
+        # Pixel (11, 11) has centre (11.5, 11.5): fully inside quad (cov=1.0) and interior of swatch -> exact 200.
+        np.testing.assert_array_equal(dst[3, 3], [200, 40, 20])
+        # Pixel (9, 10) at centre (9.5, 10.5) is outside expanded rim (qx0 - 0.5 = 10.0) -> 0.
+        np.testing.assert_array_equal(dst[2, 1], [0, 0, 0])
+
+        # Non-premultiplied RGBA8 (RGB > A) and invalid dimensions/scale rejected.
+        bad = np.array([[[255, 0, 0, 128]]], np.uint8)
+        self.assertFalse(gauges._composite_dx11_image(dst, bad, 10.0, 10.0, 1.0, 1.0, (8, 8, 14, 14), 1.0, 1.0))
+        self.assertFalse(gauges._composite_dx11_image(dst, swatch, 10.0, 10.0, 0.0, 2.0, (8, 8, 14, 14), 1.0, 1.0))
+        self.assertFalse(gauges._composite_dx11_image(dst, swatch, 10.0, 10.0, 2.0, 2.0, (8, 8, 14, 14), 0.0, 1.0))
+
+        # Stretch="Uniform" accepts matching aspect ratio and rejects mismatched aspect; Stretch="None" rejected.
+        u_ok = ElementTree.fromstring('<Image Stretch="Uniform"/>')
+        u_none = ElementTree.fromstring('<Image Stretch="None"/>')
+        self.assertTrue(gauges._valid_image_stretch(u_ok, 40.0, 20.0, 80, 40))
+        self.assertFalse(gauges._valid_image_stretch(u_ok, 40.0, 30.0, 80, 40))
+        self.assertFalse(gauges._valid_image_stretch(u_none, 80.0, 40.0, 80, 40))
+
+    def test_analog_gear_seven_state_visibility_and_dual_island_bc3_isolation(self):
+        from PIL import Image
+
+        # Two disjoint islands (like ARM_GurkhaFF_14): island 0 (6 states + blank in R = 7 distinct)
+        # and island 1 (R vs M = 2 distinct), with a fractional-placed scaled background Image.
+        xy = np.array(
+            [
+                # Island 0: x in [100, 180], y in [200, 250]
+                [100.0, 200.0],
+                [180.0, 200.0],
+                [180.0, 250.0],
+                [100.0, 250.0],
+                # Island 1: x in [300, 380], y in [200, 250]
+                [300.0, 200.0],
+                [380.0, 200.0],
+                [380.0, 250.0],
+                [300.0, 250.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        sec, sub, uv = self._make_section_and_sub(xy, ix)
+
+        # Build 7 swatches (bg + 6 distinct gear bars + R/M indicators)
+        bg = np.full((25, 40, 4), (10, 10, 10, 255), np.uint8)
+        imgs = {"bg": bg}
+        gear_nodes = []
+        vis_tracks = []
+        for g_idx, g_num in enumerate((1, 2, 3, 4, 5, 6)):
+            arr = np.zeros((20, 60, 4), np.uint8)
+            arr[4:16, g_idx * 9 + 2 : g_idx * 9 + 8] = (240, 120, 20, 255)
+            imgs[f"g{g_num}"] = arr
+            gear_nodes.append(
+                f'<Image x:Name="Gear_{g_num}" Source="game:/media/cars/TEST/UI/g{g_num}.png" Stretch="Fill" '
+                'Canvas.Left="110.25" Canvas.Top="215.5" Width="60" Height="20" Visibility="Hidden"/>'
+            )
+            t_on = (g_num - 0.05 - (-1)) / 7.0
+            kfs = ['<DiscreteObjectKeyFrame KeyTime="0" Value="Hidden"/>']
+            kfs.append(f'<DiscreteObjectKeyFrame KeyTime="0:0:{t_on:.4f}" Value="Visible"/>')
+            if g_num < 6:
+                t_off = (g_num + 0.5 - (-1)) / 7.0
+                kfs.append(f'<DiscreteObjectKeyFrame KeyTime="0:0:{t_off:.4f}" Value="Hidden"/>')
+            vis_tracks.append(
+                f'<ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Gear_{g_num}">'
+                + "".join(kfs)
+                + "</ObjectAnimationUsingKeyFrames>"
+            )
+
+        r_arr = np.zeros((20, 20, 4), np.uint8)
+        r_arr[2:18, 2:18] = (255, 40, 40, 255)
+        m_arr = np.zeros((20, 20, 4), np.uint8)
+        m_arr[2:18, 2:18] = (40, 220, 80, 255)
+        imgs["ind_r"] = r_arr
+        imgs["ind_m"] = m_arr
+        # Exercise nested <DiscreteObjectKeyFrame.Value><Visibility>...</Visibility> syntax as well.
+        vis_tracks.append(
+            '<ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Ind_R">'
+            '<DiscreteObjectKeyFrame KeyTime="0"><DiscreteObjectKeyFrame.Value><Visibility>Visible</Visibility></DiscreteObjectKeyFrame.Value></DiscreteObjectKeyFrame>'
+            '<DiscreteObjectKeyFrame KeyTime="0:0:0.14" Value="{x:Static Visibility.Collapsed}"/>'
+            "</ObjectAnimationUsingKeyFrames>"
+        )
+        vis_tracks.append(
+            '<ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Ind_M">'
+            '<DiscreteObjectKeyFrame KeyTime="0" Value="Collapsed"/>'
+            '<DiscreteObjectKeyFrame KeyTime="0:0:0.25" Value="Visible"/>'
+            "</ObjectAnimationUsingKeyFrames>"
+        )
+
+        resources = f"""
+            <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MinGear="-1" MaxGear="6" UseMPH="True"/>
+            <Storyboard x:Key="Gear Analog">{"".join(vis_tracks)}</Storyboard>
+            <Storyboard x:Key="Start Up">
+                <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Ind_R">
+                    <DiscreteObjectKeyFrame KeyTime="0" Value="Hidden"/>
+                </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        children = f"""
+            <Image x:Name="BG0" Source="game:/media/cars/TEST/UI/bg.png" Stretch="Uniform" Canvas.Left="100.5" Canvas.Top="200.5" Width="80" Height="50"/>
+            {"".join(gear_nodes)}
+            <Image x:Name="Ind_R" Source="game:/media/cars/TEST/UI/ind_r.png" Stretch="Fill" Canvas.Left="310" Canvas.Top="215" Width="20" Height="20"/>
+            <Image x:Name="Ind_M" Source="game:/media/cars/TEST/UI/ind_m.png" Stretch="Fill" Canvas.Left="340" Canvas.Top="215" Width="20" Height="20"/>
+            <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{{Binding AnalogGear}}" Target="{{StaticResource Gear Analog}}"/>
+        """
+        page = _page(children, resources=resources, background="Black")
+        root = page.find("{*}Canvas")
+        root.set("Width", "1280")
+        root.set("Height", "720")
+
+        panel = self._find_archive(page, sub, uv, ix, imgs)
+        self.assertIsNotNone(panel)
+        self.assertEqual(len(panel.gears), 2)
+        self.assertEqual(panel.gears[0].font, "AnalogGear")
+        self.assertEqual(len({t.tobytes() for t in panel.gears[0].tiles}), 7)
+        self.assertEqual(len({t.tobytes() for t in panel.gears[1].tiles}), 2)
+
+        sections = cull_sections([sec], {(0, 0): {0, 1, 2, 3}})
+        fit = panel.bind(self.fit, sections, vo3d_data=_fake_vo3d(6))
+        self.assertEqual(fit.digital_displays["gear"], 2)
+        self.assertEqual(len(fit.digital_displays["gear_islands"]), 2)
+        self.assertEqual(fit.digital_displays["source"], "FH4 AnalogGear live gear")
+        self.assertEqual([q.slot for q in fit.digital_plan.quads], [digital_dash.GEAR, digital_dash.GEAR])
+
+        # Verify zero cross-cell BC3 bleed on both packed AnalogGear columns.
+        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        dec1 = np.asarray(
+            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes())))).convert("RGB")
+        )
+        for g_isl in panel.gears:
+            rgba2 = rgba1.copy()
+            occ = np.zeros(512, bool)
+            for _, b0, b1 in g_isl.cells:
+                occ[b0:b1] = True
+            rgba2[~occ, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3] = (0, 255, 255)
+            dec2 = np.asarray(
+                Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes())))).convert("RGB")
+            )
+            for _, b0, b1 in g_isl.cells:
+                np.testing.assert_array_equal(
+                    dec1[b0:b1, g_isl.col_x : g_isl.col_x + g_isl.col_w],
+                    dec2[b0:b1, g_isl.col_x : g_isl.col_x + g_isl.col_w],
+                )
+
+    def test_analog_gear_translate_opacity_and_canvas_vis(self):
+        # Exercises TranslateTransform.X (like MER_A45AMG_13), Opacity track, and fractional DX11 Rectangle.
+        xy = np.array([[100.0, 200.0], [220.0, 200.0], [220.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_section_and_sub(xy, ix)
+        resources = """
+            <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MinGear="-1" MaxGear="1"/>
+            <Storyboard x:Key="Gear Analog">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[0].(TranslateTransform.X)" Storyboard.TargetName="Box">
+                    <LinearDoubleKeyFrame KeyTime="0" Value="0.5"/>
+                    <LinearDoubleKeyFrame KeyTime="0:0:1" Value="60.5"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Box">
+                    <DiscreteDoubleKeyFrame KeyTime="0" Value="0.5"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:1" Value="1.0"/>
+                </DoubleAnimationUsingKeyFrames>
+                <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Group">
+                    <DiscreteObjectKeyFrame KeyTime="0" Value="Visible"/>
+                    <DiscreteObjectKeyFrame KeyTime="0:0:1" Value="Visible"/>
+                </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        children = """
+            <Canvas x:Name="Group" Canvas.Left="100" Canvas.Top="200" Width="120" Height="40">
+                <Rectangle x:Name="Box" Fill="White" Canvas.Left="10" Canvas.Top="10" Width="20" Height="20">
+                    <Rectangle.RenderTransform><TransformGroup><TranslateTransform X="0"/></TransformGroup></Rectangle.RenderTransform>
+                </Rectangle>
+            </Canvas>
+            <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding AnalogGear}" Target="{StaticResource Gear Analog}"/>
+        """
+        page = _page(children, resources=resources, background="Black")
+        root = page.find("{*}Canvas")
+        root.set("Width", "1280")
+        root.set("Height", "720")
+        panel = self._find_archive(page, sub, uv, ix, {})
+        self.assertIsNotNone(panel)
+        # MinGear=-1, MaxGear=1 -> R (t=0) differs from D/1..6 (all clamped to t=1.0).
+        self.assertEqual(len({t.tobytes() for t in panel.gears[0].tiles}), 2)
+        np.testing.assert_array_equal(panel.gears[0].tiles[1], panel.gears[0].tiles[6])
+        self.assertLess(int(panel.gears[0].tiles[0].max()), int(panel.gears[0].tiles[1].max()))
+
+    def test_analog_gear_rejects_invalid_configs_conflicts_and_binding_overlap(self):
+        xy = np.array([[100.0, 200.0], [180.0, 200.0], [180.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_section_and_sub(xy, ix)
+
+        def build_ag(cfg_attrs='MinGear="-1" MaxGear="1"', sb_attrs="", extra_sb="", track_extra="", extra_child=""):
+            res = f"""
+                <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" {cfg_attrs}/>
+                <Storyboard x:Key="Gear Analog" {sb_attrs}>
+                    <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Box" {track_extra}>
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="Visible"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:1" Value="Hidden"/>
+                    </ObjectAnimationUsingKeyFrames>
+                </Storyboard>
+                {extra_sb}
+            """
+            ch = f"""
+                <Rectangle x:Name="Box" Fill="White" Canvas.Left="110" Canvas.Top="210" Width="20" Height="20"/>
+                {extra_child}
+                <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{{Binding AnalogGear}}" Target="{{StaticResource Gear Analog}}"/>
+            """
+            p = _page(ch, resources=res, background="Black")
+            p.find("{*}Canvas").set("Width", "1280")
+            p.find("{*}Canvas").set("Height", "720")
+            return p
+
+        # Baseline valid AnalogGear works (including explicit default BeginTime/SpeedRatio/FillBehavior).
+        self.assertIsNotNone(self._find_archive(build_ag(), sub, uv, ix, {}))
+        self.assertIsNotNone(
+            self._find_archive(
+                build_ag(
+                    sb_attrs='BeginTime="0:0:0" SpeedRatio="1" FillBehavior="HoldEnd"',
+                    track_extra='BeginTime="0" SpeedRatio="1.0" FillBehavior="HoldEnd"',
+                ),
+                sub,
+                uv,
+                ix,
+                {},
+            )
+        )
+        # Invalid gear ranges: inverted, equal, non-integer, missing.
+        for bad_cfg in ('MinGear="2" MaxGear="1"', 'MinGear="1" MaxGear="1"', 'MinGear="-1.5" MaxGear="1"', ""):
+            self.assertIsNone(self._find_archive(build_ag(cfg_attrs=bad_cfg), sub, uv, ix, {}), bad_cfg)
+        # Repeating / auto-reversing / Duration / non-default timing storyboards and tracks rejected.
+        for bad_sb in (
+            'AutoReverse="True"',
+            'RepeatBehavior="Forever"',
+            'Duration="0:0:2"',
+            'BeginTime="0:0:0.2"',
+            'SpeedRatio="2"',
+            'FillBehavior="Stop"',
+        ):
+            self.assertIsNone(self._find_archive(build_ag(sb_attrs=bad_sb), sub, uv, ix, {}), bad_sb)
+        for bad_tr in ('BeginTime="0.25"', 'SpeedRatio="0.5"', 'FillBehavior="Stop"'):
+            self.assertIsNone(self._find_archive(build_ag(track_extra=bad_tr), sub, uv, ix, {}), bad_tr)
+        # Non-RenderTransform TranslateTransform targets (e.g. LayoutTransform or Brush.Transform) rejected.
+        for bad_prop in (
+            "(FrameworkElement.LayoutTransform).(TransformGroup.Children)[0].(TranslateTransform.X)",
+            "(Shape.Fill).(Brush.Transform).(TranslateTransform.Y)",
+            "(TranslateTransform.X)",
+        ):
+            bad_res = f"""
+                <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MinGear="-1" MaxGear="1"/>
+                <Storyboard x:Key="Gear Analog">
+                    <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="{bad_prop}" Storyboard.TargetName="Box">
+                        <LinearDoubleKeyFrame KeyTime="0" Value="0"/>
+                        <LinearDoubleKeyFrame KeyTime="0:0:1" Value="20"/>
+                    </DoubleAnimationUsingKeyFrames>
+                </Storyboard>
+            """
+            bad_ch = """
+                <Rectangle x:Name="Box" Fill="White" Canvas.Left="110" Canvas.Top="210" Width="20" Height="20">
+                    <Rectangle.RenderTransform><TransformGroup><TranslateTransform X="0"/></TransformGroup></Rectangle.RenderTransform>
+                </Rectangle>
+                <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding AnalogGear}" Target="{StaticResource Gear Analog}"/>
+            """
+            bad_p = _page(bad_ch, resources=bad_res, background="Black")
+            bad_p.find("{*}Canvas").set("Width", "1280")
+            bad_p.find("{*}Canvas").set("Height", "720")
+            self.assertIsNone(self._find_archive(bad_p, sub, uv, ix, {}), bad_prop)
+        # Conflicting second controlled storyboard targeting same Box rejected.
+        conflict = """
+            <Storyboard x:Key="Other">
+                <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Box">
+                    <DiscreteObjectKeyFrame KeyTime="0" Value="Hidden"/>
+                </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        ctrl2 = '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" Target="{StaticResource Other}"/>'
+        self.assertIsNone(self._find_archive(build_ag(extra_sb=conflict, extra_child=ctrl2), sub, uv, ix, {}))
+        # Mutual exclusion: FastTextBlock {Binding Gear} on the same island rejects AnalogGear.
+        gear_tb = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Gear}" '
+            'FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center" Canvas.Left="110" Canvas.Top="205" Width="60" FontSize="24"/>'
+        )
+        self.assertIsNone(self._find_archive(build_ag(extra_child=gear_tb), sub, uv, ix, {}))
+
+    def test_analytical_gear_scale_fallback_for_tall_island(self):
+        # Tall island (height 145 px -> 145 * 0.5 = 72.5 > 64 -> falls back to 64 / 145 ~= 0.44138).
+        xy = np.array([[500.0, 200.0], [600.0, 200.0], [600.0, 345.0], [500.0, 345.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_section_and_sub(xy, ix)
+        children = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" Text="{Binding Gear}" '
+            'FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center" Canvas.Left="505" Canvas.Top="210" Width="90" FontSize="110"/>'
+        )
+        page = _page(children, background="Black")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        panel = self._find_archive(page, sub, uv, ix, {})
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.gear)
+        self.assertAlmostEqual(panel.gear.scale, gauges._GEAR_MAX_CELL_PX / 145.0)
+        self.assertEqual(len(panel.gear.cells), 7)
+        self.assertEqual(len({t.tobytes() for t in panel.gear.tiles}), 7)
+        # Verify all 7 BC3 block row ranges are strictly disjoint.
+        occ = set()
+        for _, b0, b1 in panel.gear.cells:
+            rows = set(range(b0, b1))
+            self.assertFalse(occ & rows)
+            occ |= rows

@@ -999,8 +999,123 @@ Matched 6-car paired builds (`out/digital-935-p3/before` at `a3df9bc0` vs
   `Moire` gear `1 -> 3` + speed `0 -> 40 -> 82` on `MCL_650SSpider_14`) with
   zero clipping, zero BC3 bleed, and zero z-fighting.
 
-Remaining open in #935: `DG1_Arial` vertical offset, centered / non-monospace
-`{Binding Speed}` (`Center` alignment, `DG4_PF_Ronda_Seven`, `ScaleY != 1` /
-`SkewTransform`), `AnalogGear`/`AnalogSpeed` image-backed gauges
-(`JAG_IPACE_18`), non-`Gauges` pod attachments, and
+Remaining open in #935 (as of Part 3): `DG1_Arial` vertical offset, centered /
+non-monospace `{Binding Speed}` (`Center` alignment, `DG4_PF_Ronda_Seven`,
+`ScaleY != 1` / `SkewTransform`), `AnalogGear`/`AnalogSpeed` image-backed
+gauges (`JAG_IPACE_18`), non-`Gauges` pod attachments, and
 temperature/odometer/trip/fuel readouts without DSF channels.
+
+## DX11 fractional/scaled `<Image>` compositing and live `AnalogGear` storyboards (Part 4, confirmed-runtime)
+
+`convert.fh4_gauges` replaces the integer-only `<Image>` compositor with the
+disassembled DX11 UI shader pair from `ForzaHorizon4.exe` and adds live
+`AnalogGear` storyboard evaluation onto DSF's native `GEAR` channel
+(`slot (6, 0)`, `v_offset = float32(gear) * float32(1 / 7)` for `R, 1..6`).
+
+### Derived rules and capture verification (zero fitting)
+
+1. **DX11 fractional/scaled `<Image>` and `<Rectangle>` compositing
+   (`_vs_aa_cov`, `_composite_dx11_image`, `_composite_dx11_rect`)**:
+   - `ForzaHorizon4.exe` VS `0x5a688c0` expands UI quad edges by `0.5` screen
+     pixels with a 1-pixel linear screen-space AA ramp (`cov_x * cov_y`), and
+     PS `0x56f9cf0` samples premultiplied RGBA8 textures bilinearly at texel
+     centres `((x + 0.5) / scale - rx) / rw * sw - 0.5` with
+     `D3D11_TEXTURE_ADDRESS_BORDER = (0, 0, 0, 0)`, composited premultiplied
+     source-over.
+   - Supports fractional placement, non-native `Width`/`Height` with
+     `Stretch="Fill"` or aspect-matched `Stretch="Uniform"`, and axis-aligned
+     `ScaleTransform`/`TranslateTransform` bounds (`_elem_transformed_bounds`),
+     while keeping exact screen-aligned native-size images (`scale=1.0` integer
+     or `scale=0.5` even-aligned) byte-identical to Parts 1–3.
+2. **Live `AnalogGear` storyboards (`_parse_analog_gear`, `_AnalogGearPlan`,
+   `_analog_gear_island`)**:
+   - Parses `<StoryboardController SeekPct="{Binding AnalogGear}"/>` targeting
+     a single-play `<Storyboard>` and reads integer `MinGear`/`MaxGear`
+     (`MaxGear > MinGear`) from `<local:DigitalGaugeConfig/>`.
+   - Evaluates Forza's linear seek percentage
+     `SeekPct(g) = clamp((g - MinGear) / (MaxGear - MinGear), 0, 1)` across
+     DSF's 7 integer gear slots `g in (-1, 1, 2, 3, 4, 5, 6)` for
+     `ObjectAnimationUsingKeyFrames` (`Visibility`), and
+     `DoubleAnimationUsingKeyFrames` (`Opacity`, `TranslateTransform.X`,
+     `TranslateTransform.Y`), rejecting conflicting secondary storyboards,
+     non-unit `KeyTime`, easing/splines, or overlapping `{Binding Gear}` /
+     `{Binding Speed}` blocks.
+   - Packs multiple disjoint `AnalogGear` islands per car (e.g. `ARM_GurkhaFF_14`
+     and `CAD_Escalade_12`) into disjoint BC3 columns on the same 512 × 512
+     atlas, downscaling to `0.5` when combined `1.0` column widths exceed the
+     remaining atlas width.
+3. **Analytical tall-island gear scale (`_gear_candidate_scales`)**:
+   - When a gear island's height at `0.5x` exceeds `_GEAR_MAX_CELL_PX = 64.0`
+     (7 cells on 512 px = 18 BC3 blocks = 72 px, minus 1 block for phase and
+     1 block for `±1` bilinear padding and integer rounding = 16 BC3 blocks =
+     64 px), evaluates exact `64.0 / h_nat` (governed directly by BC3 layout,
+     containment, and distinct-state checks), unlocking tall `{Binding Gear}`
+     islands (`FER_F12tdf_15`, `FOR_HooniganEscortCosworth_91`) with strictly
+     disjoint 4-row BC3 blocks.
+
+Comparing the rendered predictions at capture resolution against FH4's shipped
+`digitalGaugeCapture.swatchbin` red plane confirms both rules to 1 byte:
+
+| Car | Mode / unlock | Capture | Matching gear | Within 1 byte | Exact | Max abs err |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| `LAM_LP6704SV_10` | `AnalogGear` (`-1..6`, vis) | 640 × 360 | `1` | 884 / 884 | 880 / 884 | 1 |
+| `ARM_GurkhaFF_14` (island 0) | `AnalogGear` (`-1..6`, vis + frac img) | 640 × 360 | `1` | 4,290 / 4,290 | 4,229 / 4,290 | 1 |
+| `ARM_GurkhaFF_14` (island 1) | `AnalogGear` (`-1..6`, vis + frac img) | 640 × 360 | `1` | 4,312 / 4,312 | 4,216 / 4,312 | 1 |
+| `MER_A45AMG_13` | `AnalogGear` (`-1..1`, `TranslateTransform.X` + frac img) | 640 × 360 | `1` | 5,152 / 5,152 | 5,074 / 5,152 | 1 |
+| `FOR_RangerRaptor_19` | `AnalogGear` (`-1..1`, vis + scaled img) | 1280 × 720 | `1` | 38,304 / 38,304 | 38,281 / 38,304 | 1 |
+| `CAD_Escalade_12` (island 0 / 1) | `AnalogGear` (`-1..1`, `TranslateTransform.X` + fractional rect: `Reticle` X `0 -> 79 -> 159` at `Canvas.Left="118.917" Canvas.Top="-414.917"`) | 640 × 360 | `1` | 77/78, 72/72 | 60/78, 72/72 | 11 (crop rim), 0 |
+
+### 783-car roster survey (Part 4)
+
+Across all 783 FH4 player archives (`367` with stock `Gauges` digital mesh +
+XAML, `0` errors), all 26 existing digital-panel cars are preserved (3 static,
+20 `{Binding Gear}`, 5 planar `{Binding Speed}`, 1 combined gear+speed) and
+**9** new cars are unlocked (**26 -> 35** total FH4 digital-panel cars, all 9
+verified `0` cross-cell BC3 bleed after DXT5 encode/decode):
+
+- **Newly unlocked `{Binding Gear}` (+4 cars: `20 -> 24`)**:
+  - `FER_812Superfast_18` (`Moire`, `0.5`, 72w@440, 14t, `7/7` distinct)
+  - `FER_F12tdf_15` (`Moire`, `0.46022`, 80w@432, 21t, `7/7` distinct)
+  - `FOR_HooniganEscortCosworth_91` (`DG5_QuartzMS`, `0.42763`, 48w@464, 6t, `7/7` distinct)
+  - `NIS_GTR_12` (`DG5_QuartzMS`, `0.5`, 60w@452, 28t, `7/7` distinct)
+- **Newly unlocked `AnalogGear` (+5 cars: `0 -> 5`)**:
+  - `LAM_LP6704SV_10` (`1.0`, 56w@456, 2t, `7/7` distinct `R, 1..6`)
+  - `ARM_GurkhaFF_14` (2 islands at `0.5`: 200w@312 `7/7` distinct `6..1`, 200w@112 `2/7` distinct `R/M`, 4t)
+  - `CAD_Escalade_12` (2 islands at `1.0`: 28w@484 + 28w@456, `2/7` distinct `D/R` LEDs, 4t)
+  - `FOR_RangerRaptor_19` (`0.5`, 308w@204, 2t, `2/7` distinct `R/D`)
+  - `MER_A45AMG_13` (`1.0`, 324w@188, 24t, `2/7` distinct `R/D`; note: in full
+    cockpit builds on host 136 its lower `P R N D C` bar is culled by driver-eye
+    visibility)
+
+### Paired build and headless VM verification (Part 4)
+
+Matched 6-car paired builds (`out/part4-935/before-merged` from `50e0dc88` vs
+`out/part4-935/after-merged` from `e44f2057`) covering `LAM_LP6704SV_10`
+(sid 304), `MER_A45AMG_13` (sid 305), `ARM_GurkhaFF_14` (sid 306),
+`FER_812Superfast_18` (sid 307), plus controls `MCL_650SSpider_14` (sid 308)
+and `MAZ_MX5_16` (sid 309):
+
+- `port_car.run_lint`: `0 problem(s)` on all 6 cars before and after.
+- `render_compare diff` (`out/rc/part4-935`): `4 changed (0 drawn differently,
+  1 alike), 2 unchanged` (`MAZ_MX5_16` and `MER_A45AMG_13` byte-identical across
+  all 3 VEHC kinds; `LAM_LP6704SV_10`, `ARM_GurkhaFF_14`, and
+  `FER_812Superfast_18` change only VEHC kind 1 by `+266,240 B`;
+  `MCL_650SSpider_14` changes only VEHC kind 1 by `+0 B` on its fractional `mph`
+  texels).
+- Offline 1280 × 720 DriverEye cockpit render diff: `LAM_LP6704SV_10` 285 px,
+  `ARM_GurkhaFF_14` 204 px, `FER_812Superfast_18` 992 px, and `0 px` on
+  `MER_A45AMG_13`, `MCL_650SSpider_14`, and `MAZ_MX5_16`.
+- Paired headless VM `-HoldMph '-15,0,40,80'` series on `VM 1: dsfforza-test`
+  (`vm1-20261226-041626` before vs `vm1-20261226-042109` after,
+  `stage=finished`, `crashed=False`): confirmed live in-game gear shifts on
+  `LAM_LP6704SV_10` (`AnalogGear` green dot-matrix LED `1 -> 3`),
+  `ARM_GurkhaFF_14` (`AnalogGear` dual-island `6 5 4 3 2 1` highlighting
+  `1 -> 2 -> 4`), and `FER_812Superfast_18` (`Moire` orange gear `2 -> 3`;
+  note: Forza's opaque tachometer backing sits 0.275 mm behind the digital
+  display polygon, causing intermittent Z-fighting on `FER_812Superfast_18`
+  from DSF's world-space float32 depth jitter — filed as #1140).
+
+Remaining open in #935: `AnalogSpeed` 2D rotating needles, `DG1_Arial` vertical
+offset, `Dash`-kind `fh4.py:2084` broadening, centered/non-monospace
+`{Binding Speed}`, nonlinear speed curves, and non-channel readouts
+(odometer/trip/fuel/temp).
