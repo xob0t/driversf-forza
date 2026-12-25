@@ -1,10 +1,18 @@
 <#
 .SYNOPSIS
 Runs tools/wsb/guest/run-test.ps1 once per archive in a headless test VM (the
-default, or -Vm) or on the host (-OnHost), one after another, and prints each
-run's outcome and probe lines.
+default, or -Vm), on a remote Linux Wine + DXVK + lavapipe Docker host
+(-Remote), or on the host (-OnHost), one after another, and prints each run's
+outcome and probe lines.
 
 .DESCRIPTION
+-Remote <ssh-host> runs each archive on a remote Linux Docker host (for example
+-Remote ocean, or -Remote '' with $env:DSF_REMOTE_HOST) using tools\wsb\ocean\
+(host_slot.sh + run_test.py inside dsfforza-wine:latest with Mesa lavapipe and
+dsfcars.asi's built-in Lua bootstrapper, zero DriverNGHook and zero local VM or
+host CPU/RAM contention). Results land in runs\ocean-<stamp> with
+runs\latest.txt pointing at it.
+
 -OnHost runs the game on this PC instead (when nobody is using it: the game window
 takes the foreground). The run folder is built under -HostRunPath, on the game's
 volume so files can be hard links. For the series, the Driver profile in Documents
@@ -34,9 +42,11 @@ is powered off.
 .\tools\wsb\run-series.ps1 -Archives out\a.sp,out\b.sp -ProbeIds 304
 .\tools\wsb\run-series.ps1 -OnHost -Archives out\a.sp -ProbeIds 304
 .\tools\wsb\run-series.ps1 -Vm -Archives out\a.sp -ProbeIds 304
+.\tools\wsb\run-series.ps1 -Remote ocean -Archives out\a.sp -ProbeIds 304
 #>
 param(
-    [Parameter(Mandatory)] [string[]]$Archives,
+    [string[]]$Archives,
+    [string[]]$Packages,          # -Remote: per-car packages ('id=path', e.g. '304=out\pkg\car.sp' or .dsfcar); may be used without -Archives
     [string]$Override,            # game files to replace, repo-relative: 'Install\gui.sp=out\gui\gui.sp;media\Fonts.fchunk=out\gui\Fonts.fchunk';
                                   # root files too ('dsf_enhanced.asi=out\x\dsf_enhanced.asi;dsf_enhanced.ini=out\x\test.ini')
     [string]$Asi,                 # repo-relative plugin, e.g. out\asi\dsfcars.asi (its .ini is copied too)
@@ -93,6 +103,10 @@ param(
                                   # research/batch.md "Job pool", "RAM"); 45 min, a conversion worker's time limit
     [switch]$OnHost,
     [switch]$Vm,
+    [string]$Remote,              # remote Linux Docker host (SSH target, e.g. 'ocean'; '' uses $env:DSF_REMOTE_HOST)
+    [string]$RemoteRoot = '/srv/dsfforza',
+    [int]$RemoteSlots = 4,
+    [int]$RemoteThreads = 10,
     [string]$VmId,                # with -Vm: this VM only (1, 2, or a name; vm-common.ps1)
     [string]$SaveIn,              # -Vm: host savegames folder (autosave.dat + optional side file) staged into the guest instead of the host profile's savegames
     [string]$SaveOut,             # -Vm: copy the guest's savegames folder here after a finished run (the run folder also keeps its copy in <runDir>\save\)
@@ -111,8 +125,24 @@ $runTest = Join-Path $PSScriptRoot 'guest\run-test.ps1'
 . (Join-Path $PSScriptRoot 'guest\guest-game.ps1')   # the part of the game folder a guest gets
 $hostState = Join-Path $outputHost 'host-session'
 $pauseFlag = Join-Path $repo 'out\wsb-pause'
-if ($OnHost -and $Vm) { throw '-OnHost and -Vm exclude each other' }
-if (-not $OnHost) { $Vm = $true }
+$useRemote = $PSBoundParameters.ContainsKey('Remote')
+if ($useRemote) {
+    if (-not $Remote) { $Remote = $env:DSF_REMOTE_HOST }
+    if (-not $Remote) { throw '-Remote requires an SSH host (or set DSF_REMOTE_HOST)' }
+    if ($Remote -match '^\-' -or $Remote -match '\s') {
+        throw "-Remote host '$Remote' must not start with '-' or contain whitespace"
+    }
+    if ($RemoteSlots -lt 1) { throw "-RemoteSlots must be >= 1 (got $RemoteSlots)" }
+    if ($RemoteThreads -lt 1) { throw "-RemoteThreads must be >= 1 (got $RemoteThreads)" }
+}
+if (($OnHost -and $Vm) -or ($OnHost -and $useRemote) -or ($Vm -and $useRemote)) {
+    throw '-OnHost, -Vm and -Remote exclude each other'
+}
+if (-not $OnHost -and -not $useRemote) { $Vm = $true }
+if ($useRemote -and $VmId) { throw '-VmId cannot be used with -Remote' }
+if ($Packages -and -not $useRemote) { throw '-Packages is only supported with -Remote' }
+if (-not $Archives -and -not $Packages) { throw 'Specify -Archives (or -Packages with -Remote)' }
+if (-not $Archives) { $Archives = @('__packages__') }
 if ($OnHost -and ($SaveIn -or $SaveOut)) { throw '-SaveIn and -SaveOut are for -Vm only (never overwrite the host profile savegames)' }
 $saveInFull = $null
 if ($SaveIn) {
@@ -135,16 +165,46 @@ foreach ($folder in @($Overlay | Where-Object { $_ })) { if (-not (Test-Path -Li
 
 # run-test.ps1 options with the same name here are passed on as given, so a new option needs
 # only its two param lines. Archive, Asi, Override and LuaFiles become guest paths (Get-GuestArgs), Overlay a copy per run;
-# OnHost, Vm, GamePath, HostRunPath and Resolution are this script's own.
-if (-not $GamePath) { throw 'Set DSF_GAME_DIR (or pass -GamePath) to your Driver: San Francisco folder, the one with Driver.exe.' }
-if (-not $HostRunPath) { $HostRunPath = Join-Path ([IO.Path]::GetPathRoot($GamePath)) 'dsfforza-run' }
+# OnHost, Vm, Remote, GamePath, HostRunPath and Resolution are this script's own.
+if (-not $useRemote -and -not $GamePath) { throw 'Set DSF_GAME_DIR (or pass -GamePath) to your Driver: San Francisco folder, the one with Driver.exe.' }
+if (-not $useRemote -and -not $HostRunPath) { $HostRunPath = Join-Path ([IO.Path]::GetPathRoot($GamePath)) 'dsfforza-run' }
+
+# -Remote runs under Wine without DriverNGHook, so dsfcars.asi's built-in Lua bootstrapper is
+# used automatically unless -NoAsi is passed.
+$script:remoteAsiExternal = $null
+$script:remoteAsiFallback = $null
+if ($useRemote -and -not $Asi -and -not $NoAsi) {
+    $localAsi = Join-Path $repo 'out\asi\dsfcars.asi'
+    if (Test-Path -LiteralPath $localAsi -PathType Leaf) {
+        $Asi = 'out\asi\dsfcars.asi'
+        "  -Remote: defaulting -Asi to out\asi\dsfcars.asi (built-in Lua bootstrapper, no DriverNGHook)"
+    } else {
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $mainWt = ((git -C $repo worktree list --porcelain 2>$null) | Where-Object { $_ -like 'worktree *' } |
+                Select-Object -First 1)
+        } finally { $ErrorActionPreference = $prevErr }
+        $mainAsi = if ($mainWt) { Join-Path ($mainWt.Substring(9) -replace '/', '\') 'out\asi\dsfcars.asi' } else { $null }
+        if ($mainAsi -and (Test-Path -LiteralPath $mainAsi -PathType Leaf)) {
+            $script:remoteAsiExternal = $mainAsi
+            "  -Remote: defaulting -Asi to $mainAsi (built-in Lua bootstrapper, no DriverNGHook)"
+        } else {
+            $script:remoteAsiFallback = '/remote_repo/out/asi/dsfcars.asi'
+            "  -Remote: no local out\asi\dsfcars.asi; will use $RemoteRoot/repo/out/asi/dsfcars.asi on $Remote"
+        }
+    }
+} elseif ($useRemote -and $NoAsi) {
+    "  WARNING: -NoAsi on -Remote skips dsfcars.asi (Wine runs without DriverNGHook, so Lua probes will not start)"
+}
 
 # The vanilla reader holds 1100 root entries and seeks below 2 GiB (research/spool-limits.md); a
 # larger archive needs dsfcars.asi's [archive] module, which a run loads only with -Asi. Without it
 # the game shows DriverNGHook's fatal-error dialog ~40 s into the load, so stop here,
 # before waiting for a VM. tools\install.ps1 refuses such an install the same way.
-if (-not $Asi -and -not $NoAsi) {
+if (-not $Asi -and -not $script:remoteAsiExternal -and -not $script:remoteAsiFallback -and -not $NoAsi) {
     foreach ($archive in $Archives) {
+        if ($archive -eq '__packages__') { continue }
         $path = Join-Path $repo $archive.Trim()
         if (-not (Test-Path -LiteralPath $path)) { continue }   # Get-SeenPath reports it
         $stream = [IO.File]::OpenRead($path)
@@ -197,8 +257,9 @@ if ($Vm) {
 # Unless every archive's -Overlay brings its own plugins\DriverNGHook.asi, run-test.ps1 copies
 # the pinned DriverNGHook from out\tools-dl\dnghook-0.7.2-fix2\plugins. Ensure it is cached
 # here on the host before taking a VM slot so a missing download never wastes a VM launch.
+# -Remote uses Wine + dsfcars.asi's built-in Lua bootstrapper and never uses DriverNGHook.
 $needsDefaultHook = $false
-if (-not $NoHook) {
+if (-not $NoHook -and -not $useRemote) {
     for ($i = 0; $i -lt $Archives.Count; $i++) {
         $ov = if ($Overlay.Count -eq 1) { $Overlay[0] } elseif ($Overlay) { $Overlay[$i] } else { '' }
         if (-not $ov -or -not (Test-Path -LiteralPath (Join-Path $ov 'plugins\DriverNGHook.asi'))) {
@@ -226,9 +287,12 @@ if ($Vm) {
     Use-Vm $vmTarget
     "VM $($vmTarget.Id): $($vmTarget.Name)"
 }
-elseif (-not (Enter-RunMutex ([TimeSpan]::Zero))) {
+elseif ($OnHost -and -not (Enter-RunMutex ([TimeSpan]::Zero))) {
     'waiting for another host series to finish...'
     if (-not (Enter-RunMutex ([TimeSpan]::FromHours(3)))) { throw 'timed out waiting for another host series' }
+}
+elseif ($useRemote) {
+    "Remote: $Remote ($RemoteRoot, slots=$RemoteSlots, threads=$RemoteThreads)"
 }
 
 # -OnHost: the user's Driver profile and speakers (tools\wsb\host-session.ps1). Enter starts a
@@ -517,14 +581,406 @@ function Wait-CpuGate {
     }
 }
 
+function ConvertTo-ShSingleQuote([string]$Text) {
+    "'" + ($Text -replace "'", "'\''") + "'"
+}
+
+function Invoke-RemoteSsh([string]$Target, [string]$Command, [switch]$AllowFailure) {
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @(& ssh -o BatchMode=yes -o ServerAliveInterval=30 -- $Target $Command 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $prevErr }
+    if ($code -ne 0 -and -not $AllowFailure) {
+        throw "ssh $Target failed (exit $code): $($out -join "`n")"
+    }
+    [pscustomobject]@{ Exit = $code; Lines = $out }
+}
+
+function Invoke-RemoteScp([string[]]$ScpArgs, [switch]$Recursive) {
+    $flags = @('-C', '-o', 'BatchMode=yes')
+    if ($Recursive) { $flags += '-r' }
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @(& scp @flags -- @ScpArgs 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $prevErr }
+    if ($code -ne 0) {
+        throw "scp failed (exit $code): $($out -join "`n")"
+    }
+}
+
+$script:lastRemoteExit = 0
+$script:lastRemoteLog = $null
+
+function Get-PortedCarNames([string]$PortedLuaPath) {
+    $names = @{}
+    if (-not $PortedLuaPath -or -not (Test-Path -LiteralPath $PortedLuaPath -PathType Leaf)) { return $names }
+    $raw = Get-Content -LiteralPath $PortedLuaPath -Raw
+    foreach ($m in [regex]::Matches($raw, '\[(\d+)\]\s*=\s*\{\s*host\s*=\s*(\d+),\s*media\s*=\s*"([^"]*)",\s*name\s*=\s*"([^"]*)"')) {
+        $names[$m.Groups[1].Value] = "$($m.Groups[4].Value) [$($m.Groups[3].Value)] (ported, host $($m.Groups[2].Value))"
+    }
+    return $names
+}
+
+$script:remoteCarNames = $null
+function Get-RemoteCarNames {
+    if ($null -ne $script:remoteCarNames) { return $script:remoteCarNames }
+    $names = @{}
+    foreach ($tsv in 'vehicles.tsv', 'hosts.tsv') {
+        $path = Join-Path $repo "research\$tsv"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        foreach ($row in @(Import-Csv -LiteralPath $path -Delimiter "`t")) {
+            $id = if ($tsv -eq 'hosts.tsv') { $row.id } else { $row.spool_id }
+            if ($id -match '^\d+$' -and $row.model) {
+                $names["$id"] = "$(($row.model -split '\|')[0]) (vanilla)"
+            }
+        }
+    }
+    $script:remoteCarNames = $names
+    return $names
+}
+
+function Resolve-LocalRepoFile([string]$Path) {
+    $trimmed = $Path.Trim()
+    if ([IO.Path]::IsPathRooted($trimmed)) { return (Resolve-Path -LiteralPath $trimmed).Path }
+    return (Resolve-Path -LiteralPath (Join-Path $repo $trimmed)).Path
+}
+
+function Get-RepoRelativePosix([string]$FullPath) {
+    $prefix = $repo.TrimEnd('\') + '\'
+    if ($FullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        return ($FullPath.Substring($prefix.Length) -replace '\\', '/')
+    }
+    return $null
+}
+
+function Invoke-RemoteArchiveRun([string]$Archive, [int]$Index, [string]$OverlayDir, [int]$QueueIndex) {
+    $baseStamp = "ocean-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    $stamp = $baseStamp
+    $runDir = Join-Path $outputHost "runs\$stamp"
+    if (Test-Path -LiteralPath $runDir) {
+        $stamp = "$baseStamp-r$QueueIndex"
+        $runDir = Join-Path $outputHost "runs\$stamp"
+    }
+    New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+    Set-Content (Join-Path $outputHost 'runs\latest.txt') $runDir
+
+    $remoteRun = "$($RemoteRoot.TrimEnd('/'))/runs/$stamp"
+    $qRun = ConvertTo-ShSingleQuote $remoteRun
+    $qRoot = ConvertTo-ShSingleQuote ($RemoteRoot.TrimEnd('/'))
+    $stageLocal = Join-Path $runDir '_stage'
+    $stageStaged = Join-Path $stageLocal 'staged'
+    New-Item -ItemType Directory -Force -Path $stageStaged | Out-Null
+    $remoteCreated = $false
+    $script:lastRemoteExit = 0
+    $script:lastRemoteLog = Join-Path $runDir 'remote.log'
+
+    try {
+        try {
+            # Copy ocean runner + host_slot.sh (ensure pure LF for Linux bash) + repo Lua probe scripts.
+            $oceanDir = Join-Path $PSScriptRoot 'ocean'
+            Copy-Item -LiteralPath (Join-Path $oceanDir 'run_test.py') (Join-Path $stageLocal 'run_test.py') -Force
+            $slotText = [IO.File]::ReadAllText((Join-Path $oceanDir 'host_slot.sh')).Replace("`r`n", "`n")
+            [IO.File]::WriteAllText((Join-Path $stageLocal 'host_slot.sh'), $slotText, (New-Object Text.UTF8Encoding $false))
+            $luaDst = Join-Path $stageLocal 'lua'
+            New-Item -ItemType Directory -Force -Path $luaDst | Out-Null
+            Copy-Item -Path (Join-Path $repo 'tools\game\lua\*') -Destination $luaDst -Recurse -Force
+
+            $isPackagesOnly = ($Archive -eq '__packages__')
+            $localArchive = $null
+            $localArchiveSha = $null
+            $relArchivePosix = $null
+            if (-not $isPackagesOnly) {
+                $localArchive = Resolve-LocalRepoFile $Archive
+                $localArchiveSha = (Get-FileHash -LiteralPath $localArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+                $relArchivePosix = Get-RepoRelativePosix $localArchive
+            }
+
+            $localAsi = $null
+            $localAsiIni = $null
+            $localAsiSha = $null
+            $localAsiIniSha = $null
+            if ($Asi) {
+                $localAsi = Resolve-LocalRepoFile $Asi
+            } elseif ($script:remoteAsiExternal) {
+                $localAsi = $script:remoteAsiExternal
+            }
+            if ($localAsi) {
+                $localAsiSha = (Get-FileHash -LiteralPath $localAsi -Algorithm SHA256).Hash.ToLowerInvariant()
+                $candIni = [IO.Path]::ChangeExtension($localAsi, '.ini')
+                if (Test-Path -LiteralPath $candIni -PathType Leaf) {
+                    $localAsiIni = $candIni
+                    $localAsiIniSha = (Get-FileHash -LiteralPath $candIni -Algorithm SHA256).Hash.ToLowerInvariant()
+                }
+            }
+
+            # Single SSH probe: create run dir and hash remote vanilla/repo/asi files to avoid redundant uploads.
+            $probeCmds = @(
+                "mkdir -p $qRun/out"
+                "if [ -f $qRoot/game/Install/dngvehicles.sp ]; then printf 'VANILLA '; sha256sum $qRoot/game/Install/dngvehicles.sp | awk '{print `$1}'; fi"
+                "if [ -f $qRoot/repo/out/asi/dsfcars.asi ]; then printf 'ASI '; sha256sum $qRoot/repo/out/asi/dsfcars.asi | awk '{print `$1}'; fi"
+                "if [ -f $qRoot/repo/out/asi/dsfcars.ini ]; then printf 'ASI_INI '; sha256sum $qRoot/repo/out/asi/dsfcars.ini | awk '{print `$1}'; fi"
+            )
+            if ($relArchivePosix) {
+                $qRel = ConvertTo-ShSingleQuote "$($RemoteRoot.TrimEnd('/'))/repo/$relArchivePosix"
+                $probeCmds += "if [ -f $qRel ]; then printf 'REPO '; sha256sum $qRel | awk '{print `$1}'; fi"
+            }
+            $probeRes = Invoke-RemoteSsh $Remote ($probeCmds -join '; ')
+            $remoteCreated = $true
+            $remoteHashes = @{}
+            foreach ($line in $probeRes.Lines) {
+                if ($line -match '^(VANILLA|REPO|ASI|ASI_INI)\s+([0-9a-fA-F]{64})$') {
+                    $remoteHashes[$Matches[1]] = $Matches[2].ToLowerInvariant()
+                }
+            }
+
+            $jobArchive = $null
+            $useVanilla = $false
+            $uploadArchiveDirect = $null
+            $safeArchiveLeaf = $null
+            if ($isPackagesOnly) {
+                $useVanilla = $true
+            } elseif ($remoteHashes['VANILLA'] -and $localArchiveSha -eq $remoteHashes['VANILLA']) {
+                $useVanilla = $true
+                '  archive matches remote vanilla (skipping upload)' | Out-Host
+            } elseif ($relArchivePosix -and $remoteHashes['REPO'] -and $localArchiveSha -eq $remoteHashes['REPO']) {
+                $jobArchive = "/remote_repo/$relArchivePosix"
+                '  archive matches remote repo copy (skipping upload)' | Out-Host
+            } else {
+                $safeArchiveLeaf = if ((Split-Path $localArchive -Leaf) -ieq 'dngvehicles.sp') { 'dngvehicles.sp' } else { 'archive.sp' }
+                $uploadArchiveDirect = $localArchive
+                $jobArchive = "/run_work/staged/$safeArchiveLeaf"
+            }
+
+            $jobAsi = $null
+            $jobAsiIni = $null
+            if ($localAsi) {
+                $asiLeaf = Split-Path $localAsi -Leaf
+                if ($asiLeaf -eq 'dsfcars.asi' -and $remoteHashes['ASI'] -and $localAsiSha -eq $remoteHashes['ASI']) {
+                    $jobAsi = '/remote_repo/out/asi/dsfcars.asi'
+                } else {
+                    Copy-Item -LiteralPath $localAsi (Join-Path $stageStaged $asiLeaf) -Force
+                    $jobAsi = "/run_work/staged/$asiLeaf"
+                }
+                if ($localAsiIni) {
+                    $iniLeaf = Split-Path $localAsiIni -Leaf
+                    if ($iniLeaf -eq 'dsfcars.ini' -and $remoteHashes['ASI_INI'] -and $localAsiIniSha -eq $remoteHashes['ASI_INI']) {
+                        $jobAsiIni = '/remote_repo/out/asi/dsfcars.ini'
+                    } else {
+                        Copy-Item -LiteralPath $localAsiIni (Join-Path $stageStaged $iniLeaf) -Force
+                        $jobAsiIni = "/run_work/staged/$iniLeaf"
+                    }
+                }
+            } elseif ($script:remoteAsiFallback) {
+                if (-not $remoteHashes['ASI']) {
+                    throw "No local out\asi\dsfcars.asi and $RemoteRoot/repo/out/asi/dsfcars.asi not found on $Remote; pass -Asi or build tools\asi\build.ps1"
+                }
+                $jobAsi = $script:remoteAsiFallback
+                if ($remoteHashes['ASI_INI']) { $jobAsiIni = '/remote_repo/out/asi/dsfcars.ini' }
+            }
+
+            # Build-adjacent files beside local dngvehicles.sp (unless -ArchiveOnly).
+            $jobBuildFiles = [ordered]@{}
+            $portedLuaForNames = $null
+            if ($localArchive -and (Split-Path $localArchive -Leaf) -ieq 'dngvehicles.sp') {
+                $buildFolder = Split-Path $localArchive
+                $portedLua = Join-Path $buildFolder 'dngvehicles.lua'
+                if (Test-Path -LiteralPath $portedLua -PathType Leaf) {
+                    # Keep caption car names from dngvehicles.lua even under -ArchiveOnly (matching run-test.ps1).
+                    $portedLuaForNames = $portedLua
+                }
+                if (-not $ArchiveOnly -and $portedLuaForNames) {
+                    $buildStage = Join-Path $stageStaged 'build'
+                    New-Item -ItemType Directory -Force -Path $buildStage | Out-Null
+                    Copy-Item -LiteralPath $portedLuaForNames (Join-Path $buildStage 'dngvehicles.lua') -Force
+                    $jobBuildFiles['dsfcars/ported.lua'] = '/run_work/staged/build/dngvehicles.lua'
+                    $gui = Join-Path $buildFolder 'gui'
+                    if (@('gui.sp', 'Fonts.fchunk', 'hud.lua' | Where-Object { Test-Path -LiteralPath (Join-Path $gui $_) -PathType Leaf }).Count -eq 3) {
+                        $guiStage = Join-Path $buildStage 'gui'
+                        New-Item -ItemType Directory -Force -Path $guiStage | Out-Null
+                        foreach ($gf in 'gui.sp', 'Fonts.fchunk', 'hud.lua') {
+                            Copy-Item -LiteralPath (Join-Path $gui $gf) (Join-Path $guiStage $gf) -Force
+                        }
+                        $jobBuildFiles['dsfcars/hud.lua'] = '/run_work/staged/build/gui/hud.lua'
+                        $jobBuildFiles['install/gui.sp'] = '/run_work/staged/build/gui/gui.sp'
+                        $jobBuildFiles['media/fonts.fchunk'] = '/run_work/staged/build/gui/Fonts.fchunk'
+                        $locDir = Join-Path $gui 'Locale'
+                        if (Test-Path -LiteralPath $locDir -PathType Container) {
+                            foreach ($lf in Get-ChildItem -LiteralPath $locDir -Recurse -File -Filter 'global.fchunk' -ErrorAction SilentlyContinue) {
+                                $lang = $lf.Directory.Name
+                                $langStage = Join-Path $guiStage "Locale\$lang"
+                                New-Item -ItemType Directory -Force -Path $langStage | Out-Null
+                                Copy-Item -LiteralPath $lf.FullName (Join-Path $langStage 'global.fchunk') -Force
+                                $jobBuildFiles["locale/$($lang.ToLower())/global.fchunk"] = "/run_work/staged/build/gui/Locale/$lang/global.fchunk"
+                            }
+                        }
+                    }
+                }
+            }
+
+            # -Override and -LuaFiles.
+            $jobOverrides = [ordered]@{}
+            $ovIdx = 0
+            foreach ($pair in ($Override -split ';' | Where-Object { $_ })) {
+                $name, $path = $pair -split '=', 2
+                $src = Resolve-LocalRepoFile $path
+                $sub = Join-Path $stageStaged "ov\$ovIdx"
+                New-Item -ItemType Directory -Force -Path $sub | Out-Null
+                $leaf = Split-Path $src -Leaf
+                Copy-Item -LiteralPath $src (Join-Path $sub $leaf) -Force
+                $jobOverrides[$name.Trim()] = "/run_work/staged/ov/$ovIdx/$leaf"
+                $ovIdx++
+            }
+            $jobLuaFiles = [ordered]@{}
+            $luaIdx = 0
+            foreach ($pair in ($LuaFiles -split ';' | Where-Object { $_ })) {
+                $name, $path = $pair -split '=', 2
+                $src = Resolve-LocalRepoFile $path
+                if (($name.Trim() -replace '/', '\') -ieq 'dsfcars\ported.lua') { $portedLuaForNames = $src }
+                $sub = Join-Path $stageStaged "luafiles\$luaIdx"
+                New-Item -ItemType Directory -Force -Path $sub | Out-Null
+                $leaf = Split-Path $src -Leaf
+                Copy-Item -LiteralPath $src (Join-Path $sub $leaf) -Force
+                $jobLuaFiles[$name.Trim()] = "/run_work/staged/luafiles/$luaIdx/$leaf"
+                $luaIdx++
+            }
+
+            # -Packages ('id=path').
+            $jobPackages = @()
+            $pkgIdx = 0
+            foreach ($spec in @($Packages | Where-Object { $_ })) {
+                $idPart, $pathPart = $spec -split '=', 2
+                if (-not $pathPart -or $idPart.Trim() -notmatch '^\d+$') {
+                    throw "-Packages entries must have the form '<id>=<path>' (got '$spec')"
+                }
+                $src = Resolve-LocalRepoFile $pathPart
+                $sub = Join-Path $stageStaged "pkg\$pkgIdx"
+                New-Item -ItemType Directory -Force -Path $sub | Out-Null
+                $leaf = Split-Path $src -Leaf
+                Copy-Item -LiteralPath $src (Join-Path $sub $leaf) -Force
+                $jobPackages += [ordered]@{ id = [int]$idPart.Trim(); path = "/run_work/staged/pkg/$pkgIdx/$leaf" }
+                $pkgIdx++
+            }
+
+            # -Overlay and -SaveIn.
+            $jobOverlay = $null
+            if ($OverlayDir) {
+                Copy-Item -LiteralPath $OverlayDir -Destination (Join-Path $stageLocal 'overlay') -Recurse -Force
+                $jobOverlay = '/run_work/overlay'
+            }
+            $jobSaveIn = $null
+            if ($saveInFull) {
+                $saveStage = New-Item -ItemType Directory -Force -Path (Join-Path $stageLocal 'save-in')
+                Get-ChildItem -LiteralPath $saveInFull -File | Copy-Item -Destination $saveStage.FullName -Force
+                $jobSaveIn = '/run_work/save-in'
+            }
+
+            $carNames = @{}
+            foreach ($kv in (Get-RemoteCarNames).GetEnumerator()) { $carNames[$kv.Key] = $kv.Value }
+            foreach ($kv in (Get-PortedCarNames $portedLuaForNames).GetEnumerator()) { $carNames[$kv.Key] = $kv.Value }
+
+            $displayArchive = if ($isPackagesOnly) { "packages ($($Packages -join ', '))" } else { $Archive.Trim() }
+            $shotLabel = if ($Labels -and $Index -ge 0 -and $Index -lt $Labels.Count) { "$($Labels[$Index]): $displayArchive" } else { $displayArchive }
+            $job = [ordered]@{
+                archive             = $jobArchive
+                use_vanilla         = $useVanilla
+                archive_name        = $displayArchive
+                packages            = $jobPackages
+                asi                 = $jobAsi
+                asi_ini             = $jobAsiIni
+                overrides           = $jobOverrides
+                lua_files           = $jobLuaFiles
+                build_files         = $jobBuildFiles
+                archive_only        = [bool]$ArchiveOnly
+                overlay             = $jobOverlay
+                save_in             = $jobSaveIn
+                copy_save           = [bool]($CopySave -or $saveInFull -or $saveOutFull)
+                probe               = $true
+                probe_ids           = $ProbeIds
+                traffic_ids         = $TrafficIds
+                traffic             = [bool]$Traffic
+                ahead_ids           = $AheadIds
+                views               = $Views
+                palette             = $Palette
+                ui                  = [bool]$Ui
+                shot_label          = $shotLabel
+                wait_seconds        = $WaitSeconds
+                zoom_presses        = $ZoomPresses
+                shot_seconds        = $ShotSeconds
+                burst_shots         = $BurstShots
+                drive_seconds       = $DriveSeconds
+                drive_key           = $DriveKey
+                hold_mph            = $HoldMph
+                damage              = [bool]$Damage
+                damage_panels       = [bool]$DamagePanels
+                damage_side         = [bool]$DamageSide
+                glass_ladder        = [bool]$GlassLadder
+                lights              = [bool]$Lights
+                lights_drive_only   = [bool]$LightsDriveOnly
+                dyno                = [bool]$Dyno
+                brake_seconds       = $BrakeSeconds
+                dyno_runs           = $DynoRuns
+                dyno_start          = $DynoStart
+                dyno_scan           = $DynoScan
+                dyno_keep           = $DynoKeep
+                dyno_keys           = $DynoKeys
+                menu_keys           = $MenuKeys
+                menu_trigger        = $MenuTrigger
+                menu_rounds         = $MenuRounds
+                tap_ms              = $(if ($TapMs) { $TapMs } else { 120 })
+                quit_keys           = $QuitKeys
+                story_seconds       = $StorySeconds
+                pause_quiet_seconds = 20
+                resolution          = $Resolution
+                car_names           = $carNames
+            }
+            $jobJson = $job | ConvertTo-Json -Depth 6
+            [IO.File]::WriteAllText((Join-Path $stageLocal 'job.json'), $jobJson, (New-Object Text.UTF8Encoding $false))
+
+            # Upload staged files (binary-safe scp -C -r).
+            $stageItems = @(Get-ChildItem -LiteralPath $stageLocal | ForEach-Object FullName)
+            Invoke-RemoteScp -Recursive ($stageItems + @("${Remote}:${remoteRun}/"))
+            if ($uploadArchiveDirect) {
+                Invoke-RemoteScp @($uploadArchiveDirect, "${Remote}:${remoteRun}/staged/$safeArchiveLeaf")
+            }
+        } finally {
+            Remove-Item -LiteralPath $stageLocal -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # Execute inside remote slot pool and collect outputs.
+        $runCmd = "DSF_OCEAN_SLOTS=$RemoteSlots DSF_OCEAN_LP_THREADS=$RemoteThreads bash $qRun/host_slot.sh $qRun $qRoot"
+        $execRes = Invoke-RemoteSsh $Remote $runCmd -AllowFailure
+        $script:lastRemoteExit = $execRes.Exit
+        Set-Content -LiteralPath $script:lastRemoteLog -Value ($execRes.Lines -join "`r`n") -Encoding UTF8
+        foreach ($ln in $execRes.Lines) {
+            if ($ln -match '^(waiting for a free slot|acquired slot )') { "  $ln" | Out-Host }
+        }
+
+        try {
+            Invoke-RemoteScp -Recursive @("${Remote}:${remoteRun}/out/.", $runDir)
+        } catch {
+            Add-Content -LiteralPath $script:lastRemoteLog -Value "download failed: $($_.Exception.Message)"
+        }
+    } finally {
+        # Always remove large staged uploads on the remote host, even on upload/download/SSH errors.
+        if ($remoteCreated) {
+            [void](Invoke-RemoteSsh $Remote "rm -rf $qRun/staged $qRun/overlay $qRun/lua $qRun/save-in" -AllowFailure)
+        }
+    }
+    return $runDir
+}
+
 function Test-LoadFailure($r) {
     # A run that never got the Story world up: stalled, capped, crashed or exited while loading.
     $r.stage -eq 'story' -and ($r.storyStalled -or $r.crashed -or "$($r.error)" -match 'Story world not ready|exited in the frontend')
 }
 try {
-    if (-not $OnHost) { Restore-DeadHostSession }
+    if ($Vm) { Restore-DeadHostSession }
     if ($OnHost) { Wait-HostPause; Enter-HostSession }
-    else { $ramGate = Wait-RamGate; if ($ramGate) { "  $ramGate" }; Confirm-Vm }
+    elseif ($Vm) { $ramGate = Wait-RamGate; if ($ramGate) { "  $ramGate" }; Confirm-Vm }
     # Each archive once; a run that fails while the world loads is retried once,
     # right after, from a new game start.
     $queue = [System.Collections.Generic.List[object]]::new()
@@ -533,11 +989,17 @@ try {
         $archive = $queue[$qi].Archive
         if ($OnHost) { Wait-HostPause }
         try {
-        $gate = Wait-CpuGate
-        if ($gate) { "  $gate" }
-        $guestValues = Get-GuestArgs $archive $queue[$qi].Index
+        $gate = $null
+        if (-not $useRemote) {
+            $gate = Wait-CpuGate
+            if ($gate) { "  $gate" }
+        }
         $overlayDir = if ($Overlay.Count -eq 1) { $Overlay[0] } elseif ($Overlay) { $Overlay[$queue[$qi].Index] }
-        if ($OnHost) {
+        if ($useRemote) {
+            $runDir = Invoke-RemoteArchiveRun -Archive $archive -Index $queue[$qi].Index -OverlayDir $overlayDir -QueueIndex $qi
+        }
+        elseif ($OnHost) {
+            $guestValues = Get-GuestArgs $archive $queue[$qi].Index
             # Same script, run here and waited for.
             $runDir = Join-Path $outputHost "runs\host-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
             New-Item -ItemType Directory -Force -Path $runDir | Out-Null
@@ -554,6 +1016,7 @@ try {
             } finally { $ErrorActionPreference = $prevErr }
         }
         else {
+            $guestValues = Get-GuestArgs $archive $queue[$qi].Index
             # Same script in the VM's desktop session, waited for; the guest writes straight into
             # this run folder through C:\Output (a shared folder). Repo files are copied into the
             # run folder rather than linked across the shared folder.
@@ -609,11 +1072,21 @@ try {
             }
         }
         $result = Join-Path $runDir 'result.json'
-        $deadline = (Get-Date).AddSeconds($resultSeconds)
-        while (-not (Test-Path $result) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
-        "=== $archive -> $runDir"
+        if (-not $useRemote) {
+            $deadline = (Get-Date).AddSeconds($resultSeconds)
+            while (-not (Test-Path $result) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
+        }
+        $displayArchive = if ($archive -eq '__packages__') { "packages ($($Packages -join ', '))" } else { $archive }
+        "=== $displayArchive -> $runDir"
         if (-not (Test-Path $result)) {
-            "  no result after $resultSeconds s"
+            if ($useRemote) {
+                "  no result.json returned from $Remote (ssh exit $($script:lastRemoteExit); see $($script:lastRemoteLog))"
+                if ($script:lastRemoteLog -and (Test-Path -LiteralPath $script:lastRemoteLog -PathType Leaf)) {
+                    @(Get-Content -LiteralPath $script:lastRemoteLog | Select-Object -Last 10) | ForEach-Object { "    $_" }
+                }
+            } else {
+                "  no result after $resultSeconds s"
+            }
             if ($Vm -and $guestKept) {
                 # That run-test may still be going in the guest; another one would rebuild C:\Run and
                 # stop its game. vmrun can't reach the guest to stop it, so end the series here.
@@ -646,7 +1119,7 @@ try {
             $queue.Insert($qi + 1, [pscustomobject]@{ Archive = $archive; Index = $queue[$qi].Index; Retry = $true })
             $retrying = $true
         }
-        if ($Vm -and $saveOutFull -and -not $retrying) {
+        if (($Vm -or $useRemote) -and $saveOutFull -and -not $retrying) {
             $runSave = Join-Path $runDir 'save'
             if ($r.stage -eq 'finished' -and -not $r.crashed -and -not $r.error -and
                 (Test-Path -LiteralPath (Join-Path $runSave 'autosave.dat') -PathType Leaf)) {
