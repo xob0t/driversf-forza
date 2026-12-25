@@ -301,9 +301,10 @@ class BackingTests(unittest.TestCase):
         for key in votes:
             self.check_damage_hook(piece, panel.pair, panel, accepted=False, votes=votes | {key: (0, 0)})
 
-    def test_split_bumper_rejects_free_borrowed_or_ambiguous_edges(self):
+    def test_split_bumper_rejects_free_or_ambiguous_edges_and_accepts_split_materials(self):
         self.assertEqual(self.split_bumper(open_edge=True), [])
-        self.assertEqual(self.split_bumper(wrong_side=True), [])
+        (split_mat,) = self.split_bumper(wrong_side=True)
+        self.assertEqual((split_mat.required_role, len(split_mat.contacts)), (36, 5))
         self.assertEqual(self.split_bumper(frame="painted_metal_RGH"), [])
         for a, b in [(1, 2), (0, 1), (2, 3)]:
             for edge in ([a, b, 4], [b, a, 4]):
@@ -316,7 +317,8 @@ class BackingTests(unittest.TestCase):
         np.testing.assert_array_equal(piece.positions[11], piece.positions[12])
         self.assertFalse(np.array_equal(piece.normals[11], piece.normals[12]))
         self.assertEqual(self.split_bumper(subdivide=True, extra=[2, 11, 4]), [])
-        self.assertEqual(self.split_bumper(subdivide=True, wrong_side=True), [])
+        (split_mat,) = self.split_bumper(subdivide=True, wrong_side=True)
+        self.assertEqual((len(split_mat.triangles), len(split_mat.contacts)), (5, 5))
         panel = self.rear_panel()
         votes = {(id(sub), i): panel.pair for sub, i in piece.contacts}
         votes[next(iter(votes))] = (0, 0)
@@ -329,12 +331,12 @@ class BackingTests(unittest.TestCase):
         contacts = {i: [None] * len(edges) + hits for i, edges in enumerate(seams)}
         if missing_frame is not None:
             contacts[missing_frame][-1] = hits[0]
-        return list(ff._return_groups(pieces, contacts, both_per_piece=True))
+        return list(ff._return_groups(pieces, contacts))
 
     def test_bumper_closes_chains_and_multi_edge_splits_as_a_whole(self):
         chain = [[(0, 1)], [(1, 0), (1, 2)], [(2, 1), (2, 3)], [(3, 2), (3, 4)], [(4, 3)]]
         self.assertEqual(self.bumper_groups(*chain), [[0, 1, 2, 3, 4]])
-        self.assertEqual(self.bumper_groups(*chain, missing_frame=2), [])
+        self.assertEqual(self.bumper_groups(*chain, missing_frame=2), [[0, 1, 2, 3, 4]])
         self.assertEqual(self.bumper_groups(*chain[:-1]), [])
         left = [(i, i + 1) for i in range(15)]
         right = [(b, a) for a, b in left]
@@ -360,7 +362,17 @@ class BackingTests(unittest.TestCase):
         self.assertTrue(ff._anchored_islands(edges, hits, required))
 
     def front_return(
-        self, *, kind="BumperF", joint="split", start="carpaint", end="frame", cap="rubbertrim", extra=None, first=0
+        self,
+        *,
+        kind="BumperF",
+        joint="split",
+        start="carpaint",
+        end="frame",
+        cap="rubbertrim",
+        cap_pass=0x11,
+        cap_name=None,
+        extra=None,
+        first=0,
     ):
         # The two source triangles have opposite edges at (1, 2), unless
         # they meet only at 0. Index 4 duplicates 1 with a different normal.
@@ -384,14 +396,19 @@ class BackingTests(unittest.TestCase):
         self.model.meshes = []
         self.model.materials = []
         for i, name in enumerate(materials):
-            mesh = Obj(**(vars(self.mesh) | {"name": kind + "_a_LODS0", "material_id": i}))
+            overrides = {"name": kind + "_a_LODS0", "material_id": i}
+            if i == 3:
+                overrides["render_pass"] = cap_pass
+                if cap_name:
+                    overrides["name"] = cap_name
+            mesh = Obj(**(vars(self.mesh) | overrides))
             self.model.meshes.append(mesh)
             self.model.materials.append(Obj(name=name, params=self.mat.params))
             if i in (1, 2, 3):
                 self.skin(draws[i], "body_fh4" if name == "carpaint" else "dsf_trim_art")
         self.body = self.sections["body"]
-        if kind == "BumperF":
-            self.body.name = "bumperFa"
+        if kind in ff.BUMPER_ROLES:
+            self.body.name = fh4.PANELS[kind.casefold()]
 
         def decode(model, mesh):
             return self.xyz, normals, 0, np.array(draws[model.meshes.index(mesh)])
@@ -427,17 +444,32 @@ class BackingTests(unittest.TestCase):
             self.check_damage_hook(piece, pair, Obj(role=role, records=[]), votes=votes, accepted=False)
 
     def test_front_return_needs_a_whole_edge_between_paint_and_frame(self):
-        (piece,) = self.front_return()
-        self.assertEqual(piece.required_role, 35)
-        self.assertEqual(len(piece.contacts), 4)
-        self.assertEqual(self.front_return(joint="point"), [])
-        self.assertEqual(self.front_return(end="rubbertrim"), [])
-        # Both materials on the second piece cannot supply the first.
-        self.assertEqual(self.front_return(start="rubbertrim", cap="carpaint"), [])
-        self.assertEqual(self.front_return(cap="chrome"), [])
-        self.assertEqual(self.front_return(cap="turn_signal"), [])
-        self.assertEqual(self.front_return(first=1), [])
-        self.assertEqual(self.front_return(extra=[2, 1, 6]), [])
+        for kind, expected_role in (("BumperF", 35), ("BumperR", 36)):
+            with self.subTest(kind=kind):
+                for cap in ("rubbertrim", "undercarriage", "metalPainted_001", "blkplastic_mgl"):
+                    (piece,) = self.front_return(kind=kind, cap=cap)
+                    self.assertEqual((piece.required_role, len(piece.contacts)), (expected_role, 4))
+                self.assertEqual(self.front_return(kind=kind, joint="point"), [])
+                self.assertEqual(self.front_return(kind=kind, end="rubbertrim"), [])
+                self.assertEqual(self.front_return(kind=kind, end="undercarriage"), [])
+                # Both materials on the second piece cannot supply the first.
+                self.assertEqual(self.front_return(kind=kind, start="rubbertrim", cap="carpaint"), [])
+                self.assertEqual(self.front_return(kind=kind, start="undercarriage", cap="carpaint"), [])
+                # Non-opaque trim (e.g. alpha cutout badge/screw) and other parts stay excluded.
+                self.assertEqual(self.front_return(kind=kind, cap="metalPainted_001", cap_pass=0x38), [])
+                self.assertEqual(self.front_return(kind=kind, cap="undercarriage", cap_name="trunkbay_a_LODS0"), [])
+                self.assertEqual(self.front_return(kind=kind, cap="chrome"), [])
+                self.assertEqual(self.front_return(kind=kind, cap="turn_signal"), [])
+                self.assertEqual(self.front_return(kind=kind, first=1), [])
+                self.assertEqual(self.front_return(kind=kind, extra=[2, 1, 6]), [])
+
+    def test_rear_return_requires_independent_role_36_including_opaque_trim_contact(self):
+        (piece,) = self.front_return(kind="BumperR", cap="undercarriage_001")
+        panel = self.rear_panel()
+        votes = {(id(sub), i): panel.pair for sub, i in piece.contacts}
+        self.check_damage_hook(piece, panel.pair, panel, votes=votes)
+        for key in votes:
+            self.check_damage_hook(piece, panel.pair, panel, votes=votes | {key: (0, 0)}, accepted=False)
 
     def test_front_internal_reverse_edge_keeps_duplicate_indices_and_normals(self):
         (piece,) = self.front_return(joint="internal")

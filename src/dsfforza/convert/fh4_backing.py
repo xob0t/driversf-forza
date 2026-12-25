@@ -125,7 +125,7 @@ def _source_edges(model, meshes, lod, wanted):
             for a, b in _edges(tri):
                 edge = points[a], points[b]
                 if edge in wanted:
-                    yield edge, part, mat
+                    yield edge, part, mat, mesh.render_pass
 
 
 def _platform_trim(model, meshes, lod, pieces, contacts, painted):
@@ -135,7 +135,7 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
     needed = {i for group, anchors in groups for i in (*group, *anchors)}
     wanted = {e for i in needed for e in pieces[i][1]}
     wanted |= {(b, a) for a, b in wanted}
-    counts = Counter(edge for edge, _, _ in _source_edges(model, meshes, lod, wanted))
+    counts = Counter(edge for edge, _, _, _ in _source_edges(model, meshes, lod, wanted))
     borders = {e for _, edges in pieces for e in edges}
     valid = set()
     for i in needed:
@@ -156,7 +156,7 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
         yield np.vstack([pieces[i][0] for i in group]), hits
 
 
-def _return_groups(pieces, contacts, *, both_per_piece):
+def _return_groups(pieces, contacts):
     """Close whole groups across split edges of one lining draw."""
     from dsfforza.convert.damage.parts import part_components
 
@@ -164,8 +164,6 @@ def _return_groups(pieces, contacts, *, both_per_piece):
     for i, hits in contacts.items():
         materials = {hit[0].material for hit in hits if hit}
         if not materials or not materials <= RETURN_MATERIALS:
-            continue
-        if both_per_piece and materials != RETURN_MATERIALS:
             continue
         seams[i] = [e for e, hit in zip(pieces[i][1], hits, strict=True) if hit is None]
 
@@ -209,34 +207,36 @@ def _return_source(kind, model, meshes, lod, wanted):
     source = {}
     attachment = kind.casefold()
     section = fh4.PANELS.get(attachment, "body")
-    for edge, part, mat in _source_edges(model, meshes, lod, wanted):
+    bumper = kind in BUMPER_ROLES
+    for edge, part, mat, render_pass in _source_edges(model, meshes, lod, wanted):
         counts[edge] += 1
         if fh4.section_name(kind, part) != section:
             continue
         # Keep the authored material as well as its packed technique.
         # Frame and undercarriage are distinct edges of a fender return.
         name = mat.name.casefold()
+        role = fh4.role(kind, part, mat)
         if part == attachment and name == "frame":
             source[edge] = ("dsf_trim_art", "frame")
         elif part == attachment == "fenders" and name in {"undercarriage", "undercarriage_001"}:
             source[edge] = ("dsf_trim_art", "undercarriage")
-        elif part == attachment == "bumperf" and name == "rubbertrim":
-            # The front wheel opening can end at a rubber strip. It votes
-            # for the owner but cannot stand in for frame or paint.
-            source[edge] = ("dsf_trim_art", None)
-        elif fh4.role(kind, part, mat) == "body_fh4":
+        elif role == "body_fh4":
             # The painted bumper may share a draw with its embossing.
             source[edge] = ("body_fh4", "paint")
+        elif bumper and part == attachment and render_pass == 0x11 and role == "dsf_trim_art":
+            # Opaque bumper trim (rubber, undercarriage, plastic, carbon, ...)
+            # closes the boundary and votes for the owner, but cannot stand in
+            # for frame or paint.
+            source[edge] = ("dsf_trim_art", None)
     return counts, source
 
 
 def _closed_returns(kind, model, meshes, lod, xyz, pieces, contacts, painted):
     """Close the whole return before adding any still missing pieces."""
-    rear = kind == "BumperR"
     required = {"paint", "frame"}
     if kind.casefold() == "fenders":
         required.add("undercarriage")
-    groups = list(_return_groups(pieces, contacts, both_per_piece=rear))
+    groups = list(_return_groups(pieces, contacts))
     if not groups:
         return
     # Check every split and internal edge. An extra incidence anywhere
@@ -259,12 +259,12 @@ def _closed_returns(kind, model, meshes, lod, xyz, pieces, contacts, painted):
         }
         if not all((b, a) in source and source[b, a][0] == sub.material for (a, b), (sub, _) in boundary.items()):
             continue
-        # Every island has direct skin contacts. Front returns can split
-        # across materials, so check their full perimeter again after joining.
+        # Every island has direct anchor contacts. Split returns can separate
+        # across materials, so check the full perimeter again after joining.
         anchors = {e: name for e in boundary if (name := source[e[::-1]][1])}
-        if not all(_anchored_islands(edges[i], anchors, required if rear else None) for i in group):
+        if not all(_anchored_islands(edges[i], anchors) for i in group):
             continue
-        if not rear and not _anchored_islands([e for i in group for e in edges[i]], anchors, required):
+        if not _anchored_islands([e for i in group for e in edges[i]], anchors, required):
             continue
         # Existing paint-only pieces still vote on the owner. Never draw them twice.
         yield np.vstack([pieces[i][0] for i in group if i not in painted]), list(boundary.values())
