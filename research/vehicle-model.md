@@ -1,6 +1,6 @@
 # Vehicle model format (VEHC -> MDXN/NONR)
 
-Updated: 2026-12-21
+Updated: 2026-12-25
 
 Decoded from `Saloon 15` (ASYM Desanne, spool ID 266, VEHC 3–5) with
 `src/dsfforza/formats/vehicle_mesh.py` and verified across all 150 vanilla vehicles.
@@ -520,6 +520,65 @@ parts by UID (32-bit halves swapped; `upvh.md`). Part UIDs are unique global key
 the vanilla archive (6,139 in 450 entries) — clones must never reuse the host's (`upvh.md`).
 Oriented boxes give part extents (e.g. Desanne part 0 = 5.14 x 2.08 x 1.51 m whole car;
 parts 3, 5, 17, 19 = four doors; part 31 = wheel).
+
+### Runtime use of MODL part boxes and unreferenced parts (confirmed-static)
+
+Static analysis of `Driver.exe` 1.04 across `00493FC0` (`'MODL'` fourCC handler),
+`004940C0`/`006A5A70` (load), `00494110`/`006A5210` (unload), `006A52B0` (per-part
+init), and all **22 functions in `.text` that reference the global `Part*` table
+`0x0113A1F8`** resolves both questions for host-free vehicle generation (#903):
+
+1. **MODL part header fields (`0x60` bytes):**
+   - `+0x00..+0x3F` (`vec4[4]` origin + 3 box axes; `w = (1, 0, 0, 0)` on 5,520/5,521
+     vanilla parts): validated on load by `006A52B0` (`006A531D..006A58DD`), which
+     checks each axis length against `1e-4` and orthogonalizes degenerate axes to
+     `0.001` via `00483E90` (236 of 5,521 vanilla parts trigger this fallback).
+   - `+0x50..+0x58` (`f32[3]`): LOD distance scale multipliers. Always `(0, 0, 0)` on
+     disk (5,521/5,521 vanilla parts); `006A52DC..006A5318` overwrites `0.0f` to
+     `1.0f` at load time, read by `006A5010` (`006A503D`).
+   - `+0x5C` (`u32` trailer, `5` on 5,340 parts and `1` on 181 parts): bitfield flags
+     (bit 0 = initialized; bits 2..5 set by `00697E40` from `00581AA7` on world props).
+2. **MODL part oriented boxes (`+0x00..+0x3F`) are NOT read at runtime on vehicles:**
+   - World props, characters, and map geometry (`00563A41`, `00581AF0`, `00590380`,
+     `00592640`, `00593B70`, `00594570`, `00594800`, `00598110`, `006B7490`) copy
+     `Part + 0x00..+0x3F` (`rep movsd` 16 dwords) and transform via `00BA13B0` for
+     frustum culling (`006B6D20`).
+   - Vehicles never take those paths:
+     - Vehicle frustum submission (`008C7430`) builds the vehicle OBB from vehicle
+       grid/bounds (`008CBE20 -> 008CBF40`) and single-radius bounds (`008CA4C0`,
+       `[ecx+0x3D4]`), never from a MODL part.
+     - Vehicle LOD selection (`0087A1A4` main vehicle, `0086C99C` detached panel)
+       calls `006A5180` -> `006A5010` with `Part* = NULL` (`push 0` at `0087A190`
+       and `0086C988`), skipping `Part + 0x50..+0x58` as well.
+     - Vehicle part drawing (`008A51FE`, `008A5F4A`, `008A6406`, `008A8D6A`,
+       `0086CA3E` -> `00697F10`, and `008A0B4B` direct) invokes renderer `vtable+0x18`
+       (`006C0690` / `006C0DE0`), which reads **only** `Part + 0x48` (`lod_count`)
+       and `Part + 0x4C` (`lod_ptr`), never `+0x00..+0x3F` or `+0x5C`.
+   - Therefore, vehicle MODL part boxes only need to contain finite floats on load
+     (and non-degenerate axes if avoiding the `006A52B0` fallback); they have zero
+     runtime effect on vehicle culling, raycasts, damage, or LOD selection.
+3. **Unreferenced `kind=0` MODL parts (620 parts across 150/150 vanilla cars) are
+   100% unreachable dead exporter duplicates:**
+   - `004940C0` -> `006A5A70` iterates the `MODL` part array once on load to
+     register every UID via `00494390` into `0x0113A1F8`, and `00494110` ->
+     `006A5210` iterates it once on unload to clear `0x0113A1F8`. No other code in
+     `Driver.exe` 1.04 indexes a `MODL` chunk directly; every runtime consumer
+     resolves parts strictly by 8-byte UID via `00494390` (vehicles draw UIDs only
+     from UPVH record `+0x00` via `008A2490` mode 0 / `008907F0` / `008A8D41`,
+     `lod_links` via `0088D140` / `008A2490` modes 1–2 / `008A4660` / `008A63AB`,
+     `attachments` via `0089E478`, and one hardcoded UID `0x246EE7F618331200` at
+     `008A197E`).
+   - Across all 150 vanilla vehicles (`dngvehicles.sp`):
+     - All **808 / 808** `kind=1` (`SID+2000`) exterior MODL parts match `UPVH`
+       `lod_links` (32-bit halves swapped, per `008A6382..008A63AB`).
+     - All **620 / 620** unreferenced `kind=0` MODL parts (4 per car on 140 cars —
+       including Desanne 266 parts 7, 8, 23, 25 — and 6 per car on 10 six-wheel
+       cars) match the car's role-38 chassis in exact OBB, LOD masks `(4, 8, 16, 1)`,
+       submodel counts, vertex buffers, base vertices, and materials (with duplicated
+       index slices), and their 8-byte UIDs appear **zero times** anywhere else in
+       the vehicle's full or exterior entries (`620 / 620`).
+   - A host-free MODL builder does not need to emit these unreferenced duplicate
+     parts.
 
 ## Materials (confirmed-static)
 

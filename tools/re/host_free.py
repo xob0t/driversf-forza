@@ -231,7 +231,8 @@ def vanilla_rules(path: Path) -> dict:
             if r.type == 1:
                 (slotted if r.slot >= 0 else slotless)[r.role] += 1
         tf = _tree_fields([r.raw for r in recs])
-        for r, fields in zip(recs, tf, strict=True):
+        sm = U.subtree_masks([r.raw for r in recs])
+        for r, fields, mask in zip(recs, tf, sm, strict=True):
             got = (struct.unpack_from("<H", r.raw, 0x0C)[0] & 1,) + struct.unpack_from("<HH", r.raw, 0x16)
             rule("+0x0C bit 0, +0x16, +0x18 = _tree_fields", "records").check(got == fields, (v, r.index, r.role))
             wheel_below = any(x.type == 2 for x in recs[r.index + 1 : r.index + r.subtree])
@@ -240,6 +241,32 @@ def vanilla_rules(path: Path) -> dict:
             )
             rule("+0x0C bit 4 only on the root", "records").check(
                 bool(struct.unpack_from("<H", r.raw, 0x0C)[0] & 0x10) == (r.type == 4), (v, r.index)
+            )
+            rule("+0x0C u32 = full descendant type + hinged bitmask (subtree_masks)", "records").check(
+                U.read_subtree_mask(r.raw) == mask, (v, r.index)
+            )
+            fl = U.read_record_flags(r.raw)
+            rule("+0x10 bit 0 = type 1 (panel damage; 14 wheels ignored by 00880460)", "records").check(
+                bool(fl & U.FLAG_CAN_OPEN) == (r.type == 1), (v, r.index, r.type)
+            )
+            rule("+0x10 bit 2 = mirror index >= 0 (wing-mirror spring)", "records").check(
+                bool(fl & U.FLAG_HAS_MIRROR) == (r.mirror >= 0), (v, r.index)
+            )
+            rule("+0x10 bits 22..23 = 0 on disk (overwritten by 0088E401)", "records").check(
+                (fl & (U.FLAG_FRONT_ZONE | U.FLAG_REAR_ZONE)) == 0, (v, r.index)
+            )
+            rule("+0x24, +0x2E optional table indices = -1", "records").check(
+                struct.unpack_from("<h", r.raw, 0x24)[0] == -1 and struct.unpack_from("<h", r.raw, 0x2E)[0] == -1,
+                (v, r.index),
+            )
+            rule("+0x2D cargo detach bits 0..1 = 0 (role 0x58 unused in vanilla)", "records").check(
+                (r.raw[0x2D] & 3) == 0, (v, r.index)
+            )
+            rule("+0x36, +0x3C root-hull primitive link = (-1, 0)", "records").check(
+                U.read_hull_primitives(r.raw) == (-1, 0), (v, r.index, r.role)
+            )
+            rule("+0x38 alternate PDL collision offset = -1", "records").check(
+                U.read_alt_collision(r.raw) == -1, (v, r.index, r.role)
             )
             for name, off, fmt in UNDECODED:
                 val = struct.unpack_from(fmt, r.raw, off)[0]
@@ -738,7 +765,15 @@ FIELDS = [
         ["PDL header {1, model count, PDL size - 0x10, 0x10}"],
         ["header PDL size"],
     ),
-    ("header", "+0x1C..0x25 zero", BLIND, "", "", ["header +0x1C..0x25 all 0"], []),
+    (
+        "header",
+        "+0x1C..+0x25, +0x29, +0x30 optional counts",
+        COPIED,
+        "",
+        "post-PDL blob (+0x1C) and optional tables (+0x24/+0x29/+0x30) in 008902C0; all 0 on vanilla",
+        ["header +0x1C..0x25 all 0"],
+        [],
+    ),
     (
         "header",
         "+0x26 key count, +0x2E descriptor count, animation tables",
@@ -777,14 +812,22 @@ FIELDS = [
     ),
     (
         "header",
-        "+0x34 0x0CE8, +0x54 12 constant bytes",
-        BLIND,
+        "+0x34 0x0CE8, +0x54 12 bytes",
+        COPIED,
         "",
-        "not 192, 257",
+        "unread in Driver.exe 1.04 (008902C0 skips both; 192/257 differ)",
         ["header +0x34 = 0x0CE8", "header +0x54 = ecf31c3d 4dcafb46 82e5e6a5"],
         ["header +0x34", "header +0x54 constant"],
     ),
-    ("header", "+0x38..0x4F 0xFF", BLIND, "", "", ["header +0x38..0x4F all 0xFF"], []),
+    (
+        "header",
+        "+0x38..0x4F 0xFF",
+        COPIED,
+        "",
+        "unread in Driver.exe 1.04 (0xFF fill on 150/150 vanilla)",
+        ["header +0x38..0x4F all 0xFF"],
+        [],
+    ),
     # records
     (
         "records",
@@ -832,21 +875,25 @@ FIELDS = [
     ),
     (
         "records",
-        "+0x0C bit 2 (bit 4: the root)",
-        BLIND,
+        "+0x0C bits 2..31 (+0x0C hi, +0x0E)",
+        COPIED,
         "",
-        "on most part records with a body",
-        ["+0x0C bit 4 only on the root"],
-        ["record +0x0C bits 2..15"],
+        "full descendant type mask (bit type-1) + bit 30 hinged descendant (0088D810/0088D930)",
+        ["+0x0C bit 4 only on the root", "+0x0C u32 = full descendant type + hinged bitmask (subtree_masks)"],
+        ["record +0x0C bits 2..15", "record +0x0E"],
     ),
     (
         "records",
-        "+0x0E, +0x10, +0x12",
-        BLIND,
+        "+0x10..+0x13 panel/mirror/axis flags",
+        COPIED,
         "",
-        "flags; (type, role) fixes 96-97% of records",
-        [],
-        ["record +0x0E", "record +0x10", "record +0x12"],
+        "bit 0 type-1 damage, bit 1 detach, bit 2 mirror>=0, bits 16..21 hinge axis!=0; rest unread/load-overwritten (00880280/0088E310/00874B00)",
+        [
+            "+0x10 bit 0 = type 1 (panel damage; 14 wheels ignored by 00880460)",
+            "+0x10 bit 2 = mirror index >= 0 (wing-mirror spring)",
+            "+0x10 bits 22..23 = 0 on disk (overwritten by 0088E401)",
+        ],
+        ["record +0x10", "record +0x12"],
     ),
     (
         "records",
@@ -949,17 +996,37 @@ FIELDS = [
         ["+0x34 over part records: 0.. in record order (some parts have none)"],
         ["record +0x34 transform slot"],
     ),
-    ("records", "+0x2C", BLIND, "", "1 or 3; 0 or 4", [], ["record +0x2C"]),
+    (
+        "records",
+        "+0x2C..+0x2D",
+        COPIED,
+        "",
+        "+0x2C unread; +0x2D cargo-only (role 0x58 in 0089DAA0, 0 vanilla instances)",
+        ["+0x2D cargo detach bits 0..1 = 0 (role 0x58 unused in vanilla)"],
+        ["record +0x2C"],
+    ),
     (
         "records",
         "+0x24, +0x28, +0x2E, +0x32..0x3D",
-        BLIND,
+        COPIED,
         "",
-        "-1 / 0 fill on 99%+",
-        [],
+        "+0x24/+0x2E optional indices (-1); +0x28 anim range; +0x32 vmask; +0x36/+0x3C hull prim link; +0x38 alt PDL offset",
+        [
+            "+0x24, +0x2E optional table indices = -1",
+            "+0x36, +0x3C root-hull primitive link = (-1, 0)",
+            "+0x38 alternate PDL collision offset = -1",
+        ],
         ["record +0x24, +0x28, +0x2E, +0x32..0x3D (-1/0 fill)"],
     ),
-    ("records", "+0x44..0x4F", BLIND, "", "exporter leftovers (1, 4, a pointer)", [], ["record +0x44 junk"]),
+    (
+        "records",
+        "+0x44..0x4F",
+        COPIED,
+        "",
+        "+0x44 overwritten at load on wheels (008907F5); +0x48/+0x4C unread in Driver.exe 1.04",
+        [],
+        ["record +0x44 junk"],
+    ),
     # hinges
     (
         "hinges",
@@ -1269,7 +1336,7 @@ FIELDS = [
         "part records: which parts, their boxes",
         COPIED,
         "",
-        "the host's oriented boxes; runtime use untraced",
+        "boxes unread on vehicles (006A52B0 validates at load; 006C0690/006C0DE0 read only +0x48/+0x4C); 620 unreferenced kind-0 parts unreachable",
         [],
         [],
     ),

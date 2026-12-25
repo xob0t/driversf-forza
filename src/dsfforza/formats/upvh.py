@@ -55,6 +55,26 @@ NONE_UID = b"\xff" * 8
 
 RECORD_TYPES = {1: "part", 2: "wheel", 3: "marker", 4: "root", 5: "chassis", 17: "light", 18: "seat"}
 
+# +0x0C u32 descendant subtree bitmask (Driver.exe 0088D810 / 0088D930 / 0088D540 / 0086FBD0):
+# bits 0..29 = 1 << (descendant.type - 1); bit 30 = any strict descendant has hinge >= 0.
+SUBTREE_HINGED_BIT = 1 << 30
+
+# +0x10 u32 panel damage/swing/mirror flags (Driver.exe 00880280 / 0087EA00 / 00874B00 / 0088E310 / 0089DE20 / 008A3820).
+FLAG_CAN_OPEN = 0x00000001  # bit 0: panel damage enabled (type 1; 00880460 skips wheels)
+FLAG_CAN_DETACH = 0x00000002  # bit 1: panel can detach (cleared on doors / special roles by 0088E3F0)
+FLAG_HAS_MIRROR = 0x00000004  # bit 2: wing-mirror spring damper (mirror >= 0 on 10,959/10,959 vanilla)
+FLAG_HINGE_AXIS_MASK = 0x003F0000  # bits 16..21: signed hinge axis; runtime tests only != 0
+FLAG_FRONT_ZONE = 0x00400000  # bit 22: overwritten at load time by 0088E401 (0 on disk)
+FLAG_REAR_ZONE = 0x00800000  # bit 23: overwritten at load time by 0088E42B (0 on disk)
+FLAG_RUNTIME_MASK = FLAG_CAN_OPEN | FLAG_CAN_DETACH | FLAG_HAS_MIRROR | FLAG_HINGE_AXIS_MASK
+
+# Signed hinge axis bit values shifted into +0x10 bits 16..21 (i.e. +0x12 bits 0..5).
+HINGE_AXIS_BITS = {"-X": 0x01, "-Y": 0x02, "-Z": 0x04, "+X": 0x08, "+Y": 0x10, "+Z": 0x20}
+
+# Roles whose +0x10 bit 1 (can_detach) or bits 16..21 (hinge axis) are cleared at load time (0088E3F0..0088E3F6).
+LOAD_CLEAR_DETACH_ROLES = frozenset({31, 32, 52, 53, 54, 55, 56, 57, 0x0E, 0x58, 0x8F, 0x90, 0xC0})
+LOAD_CLEAR_AXIS_ROLES = frozenset({0x0E, 0x58, 0x8F, 0x90, 0xC0})
+
 # (name, entry size) in file order; counts come from the header.
 TABLES = [
     ("hinges", 0x30),
@@ -249,6 +269,89 @@ def parents(h: Hierarchy) -> list[int | None]:
 def read_tree_fields(raw: bytes | bytearray) -> tuple[int, int, int]:
     """(+0x0C bit 0, +0x16, +0x18) of one raw UPVH record."""
     return (struct.unpack_from("<H", raw, 0x0C)[0] & 1,) + struct.unpack_from("<HH", raw, 0x16)
+
+
+def read_subtree_mask(raw: bytes | bytearray) -> int:
+    """Full 32-bit descendant subtree bitmask at record +0x0C..+0x0F."""
+    return struct.unpack_from("<I", raw, 0x0C)[0]
+
+
+def subtree_masks(records, sub_of=None) -> list[int]:
+    """Confirmed-static 32-bit +0x0C subtree bitmask per raw record (10,959/10,959 vanilla).
+
+    For each strict descendant d of record k: sets bit ``d.type - 1`` (bits 0..29) and
+    bit 30 (``SUBTREE_HINGED_BIT``) if ``d.hinge >= 0``. Read by ``0088D810`` /
+    ``0088D930`` (using traversal mask table ``0x00E39C88``), ``0088D540``, ``0086FBD0``
+    and leaf-skip checks (``dword [rec+0x0C] == 0``) in ``0088E310`` and friends.
+    """
+    sub = sub_of or [struct.unpack_from("<H", r, 0x14)[0] for r in records]
+    types = [struct.unpack_from("<H", r, 0x08)[0] for r in records]
+    hinged = [struct.unpack_from("<h", r, 0x1C)[0] >= 0 for r in records]
+    out: list[int] = []
+    for k in range(len(records)):
+        mask = 0
+        for j in range(k + 1, k + sub[k]):
+            t = types[j]
+            if 1 <= t <= 30:
+                mask |= 1 << (t - 1)
+            if hinged[j]:
+                mask |= SUBTREE_HINGED_BIT
+        out.append(mask)
+    return out
+
+
+def read_record_flags(raw: bytes | bytearray) -> int:
+    """32-bit panel damage/swing/mirror flags dword at record +0x10..+0x13."""
+    return struct.unpack_from("<I", raw, 0x10)[0]
+
+
+def hinge_axis_bit(axis: tuple[float, float, float]) -> int:
+    """Dominant signed axis bit (0x01..0x20) for +0x10 bits 16..21 from a 3D hinge axis."""
+    ax, ay, az = axis
+    best = max(abs(ax), abs(ay), abs(az))
+    if best == 0.0:
+        return 0
+    if abs(ax) == best:
+        return HINGE_AXIS_BITS["+X" if ax >= 0 else "-X"]
+    if abs(ay) == best:
+        return HINGE_AXIS_BITS["+Y" if ay >= 0 else "-Y"]
+    return HINGE_AXIS_BITS["+Z" if az >= 0 else "-Z"]
+
+
+def record_flags(
+    kind: int,
+    *,
+    can_detach: bool = False,
+    has_mirror: bool = False,
+    hinge_axis_bits: int = 0,
+) -> int:
+    """Build the confirmed-static runtime-read +0x10 u32 flags dword for a UPVH record.
+
+    Bits 22..23 (front/rear damage zone) are always 0 on disk and overwritten at load
+    time by ``0088E401..0088E439``. Unread exporter bits (3..15, 24..31) are 0.
+    """
+    flags = FLAG_CAN_OPEN if kind == 1 else 0
+    if can_detach:
+        flags |= FLAG_CAN_DETACH
+    if has_mirror:
+        flags |= FLAG_HAS_MIRROR
+    flags |= (hinge_axis_bits & 0x3F) << 16
+    return flags
+
+
+def read_variant_mask(raw: bytes | bytearray) -> int:
+    """Chassis-variant visibility bitmask at record +0x32 (``0088CC50``, ``00871EC0``)."""
+    return struct.unpack_from("<H", raw, 0x32)[0]
+
+
+def read_hull_primitives(raw: bytes | bytearray) -> tuple[int, int]:
+    """(root-PDL byte offset +0x36, primitive count +0x3C) disabled on variant/detach."""
+    return struct.unpack_from("<h", raw, 0x36)[0], struct.unpack_from("<H", raw, 0x3C)[0]
+
+
+def read_alt_collision(raw: bytes | bytearray) -> int:
+    """Alternate/damaged PDL collision model offset at record +0x38 (``-1`` if none)."""
+    return struct.unpack_from("<i", raw, 0x38)[0]
 
 
 def tree_fields(records, sub_of=None) -> list[tuple[int, int, int]]:
