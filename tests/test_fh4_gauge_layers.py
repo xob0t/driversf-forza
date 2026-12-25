@@ -662,3 +662,435 @@ class LiveGearIslandTests(unittest.TestCase):
             'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[1].(TranslateTransform.X)" To="50"/></Storyboard>'
         )
         self.assertIsNotNone(self._find(with_extra(fuel_bar, sb_fuel), with_capture=False))
+
+    def _make_font(self, family: str, *, curved: bool = False):
+        glyphs = {}
+        for idx, ch in enumerate("R1234568KM/H"):
+            x0 = 0.55 + 0.03 * idx
+            x1 = x0 + 0.25
+            y0 = 0.08 + 0.04 * idx
+            y1 = y0 + 0.35
+            if curved:
+                # Negative x encodes sign=-1 in VS 0x5b0fbc0; interior is d = (v - u^2) * (-1) = u^2 - v > 0.
+                # Vertex (x1, y0) has (u=1, v=0) -> d=+1; (x0, y0) has (u=0, v=0); (x0, y1) has (u=0, v=1) -> d=-1.
+                tri_a = np.array([[-x0, y0, 0.0, 0.0], [-x1, y0, 1.0, 0.0], [-x1, y1, 1.0, 0.5]])
+                tri_b = np.array([[-x0, y0, 0.0, 0.0], [-x1, y1, 1.0, 0.5], [-x0, y1, 0.0, 1.0]])
+            else:
+                tri_a = np.array([[x0, y0, 0.0, 1.0], [x1, y0, 0.0, 1.0], [x1, y1, 0.0, 1.0]])
+                tri_b = np.array([[x0, y0, 0.0, 1.0], [x1, y1, 0.0, 1.0], [x0, y1, 0.0, 1.0]])
+            glyphs[ch] = gauges._Glyph(0.55, np.stack([tri_a, tri_b]))
+        return gauges._Font(family, 0.851, glyphs, set())
+
+    def _find_with_fonts(self, page, all_fonts):
+        uv = (self.xy - (0, 720)) / (1280, -720)
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            archive.writestr("UI/art.swatchbin", b"art")
+            data = {(b"art", 13): self.art}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, fmt: data[blob, fmt]):
+                return gauges.find({}, archive, "Test", [("dash", self.sub, uv, self.ix)], font=all_fonts)
+
+    def test_loop_blinn_curved_vfont_and_multi_font_dispatch(self):
+        # Direct Loop-Blinn evaluation on a single concave curved triangle (sign=-1, d = u^2 - v).
+        moire = self._make_font("Moire", curved=True)
+        cov = gauges._vfont_coverage(
+            moire,
+            "1",
+            (800, 400, 880, 480),
+            left=789,
+            top=392,
+            width=100,
+            size=64,
+            align="Center",
+            scale_x=1.0,
+            opacity=1.0,
+            scale=1.0,
+        )
+        # Curved triangle splits into strictly lit (u^2 > v) and strictly dark (u^2 < v) regions with smooth AA edge.
+        self.assertTrue((cov > 0.99).any())
+        self.assertTrue(((cov > 0.05) & (cov < 0.95)).any())
+
+        dg4 = self._make_font("DG4_PF_Ronda_Seven")
+        dg5 = self._make_font("DG5_QuartzMS")
+        dg1 = self._make_font("DG1_Arial")
+        renderable = {"DG2_LCD": self.font, "Moire": moire, "DG4_PF_Ronda_Seven": dg4, "DG5_QuartzMS": dg5}
+        all_fonts = {**renderable, "DG1_Arial": dg1}
+
+        for family in ("Moire", "DG4_PF_Ronda_Seven", "DG5_QuartzMS"):
+            page = self._build_xaml(include_static=False, font_family=family)
+            panel = self._find_with_fonts(page, all_fonts)
+            self.assertIsNotNone(panel, family)
+            self.assertEqual(panel.gear.font, family)
+            sections = cull_sections([self.section], {(0, 0): {2, 3}})
+            fit = panel.bind(self.fit, sections, vo3d_data=_fake_vo3d(6))
+            self.assertEqual(fit.digital_displays["source"], f"FH4 {family} live gear")
+            self.assertEqual(fit.digital_displays["gear_island"]["font"], family)
+            self.assertEqual(len({t.tobytes() for t in panel.gear.tiles}), 7)
+
+        # DG1_Arial remains excluded on-crop even when loaded for off-crop bounds.
+        dg1_page = self._build_xaml(include_static=False, font_family="DG1_Arial")
+        self.assertIsNone(self._find_with_fonts(dg1_page, all_fonts))
+
+    def test_panel_zindex_ordering_and_non_integer_rejection(self):
+        # Put an opaque backing Rectangle AFTER Text_Gear in document order, but with lower Panel.ZIndex.
+        page = self._build_xaml(include_static=False)
+        text_canvas = page.find(".//{*}Canvas[@{http://schemas.microsoft.com/winfx/2006/xaml}Name='Text']")
+        gear_tb = text_canvas.find("{*}FastTextBlock")
+        gear_tb.set("Panel.ZIndex", "2")
+        bg_rect = ElementTree.fromstring(
+            '<Rectangle xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'Fill="#FF081020" Canvas.Left="0" Canvas.Top="0" Width="512" Height="311" Panel.ZIndex="1"/>'
+        )
+        text_canvas.append(bg_rect)
+        panel = self._find(page, with_capture=False)
+        self.assertIsNotNone(panel)
+        self.assertEqual(len({t.tobytes() for t in panel.gear.tiles}), 7)
+        # Corner pixel reflects the ZIndex=1 backing colour (8, 16, 32), while glyph is drawn on top.
+        np.testing.assert_array_equal(panel.gear.tiles[0][0, 0], [8, 16, 32])
+
+        # Non-integer ZIndex must be rejected.
+        bg_rect.set("Panel.ZIndex", "1.5")
+        self.assertIsNone(self._find(page, with_capture=False))
+
+    def test_scaled_rectangle_backing_noop_fill_and_empty_path(self):
+        page = self._build_xaml(include_static=False)
+        root = page.find("{*}Canvas")
+        # Insert scaled backing Rectangle (covers crop via ScaleX=2, ScaleY=2 about 0.5,0.5) before Text.
+        scaled_bg = ElementTree.fromstring(
+            '<Rectangle xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'Fill="#FF103050" Canvas.Left="820" Canvas.Top="400" Width="80" Height="80" RenderTransformOrigin="0.5,0.5">'
+            '<Rectangle.RenderTransform><TransformGroup><ScaleTransform ScaleX="2" ScaleY="2"/></TransformGroup>'
+            "</Rectangle.RenderTransform></Rectangle>"
+        )
+        # Identical-colour fractional-edge Rectangle over that uniform buffer is a clean no-op.
+        noop_rect = ElementTree.fromstring(
+            '<Rectangle xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'Fill="#FF103050" Canvas.Left="810.3" Canvas.Top="410.7" Width="40.2" Height="40.4"/>'
+        )
+        # Zero-size unstroked Blend Path artefact (Stretch="Fill") is ignored.
+        empty_path = ElementTree.fromstring(
+            '<Path xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'Data="M-32,608" Stretch="Fill" Fill="White" Canvas.Left="-32" Canvas.Top="608" Width="0" Height="0"/>'
+        )
+        root.insert(0, scaled_bg)
+        root.insert(1, noop_rect)
+        root.insert(2, empty_path)
+        panel = self._find(page, with_capture=False)
+        self.assertIsNotNone(panel)
+        np.testing.assert_array_equal(panel.gear.tiles[0][0, 0], [16, 48, 80])
+
+        # Filled Path without Stretch="Fill" (default Stretch="None") can render outside 0x0 -> rejected.
+        del empty_path.attrib["Stretch"]
+        self.assertIsNone(self._find(page, with_capture=False))
+        empty_path.set("Stretch", "None")
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # Stroked Path must be rejected even with Stretch="Fill".
+        empty_path.set("Stretch", "Fill")
+        empty_path.set("Stroke", "White")
+        self.assertIsNone(self._find(page, with_capture=False))
+
+    def test_animated_off_crop_bounds_and_in_crop_rejection(self):
+        page = self._build_xaml(include_static=False)
+        root = page.find("{*}Canvas")
+        res = page.find("{*}Page.Resources")
+        bar = ElementTree.fromstring(
+            '<Rectangle xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" '
+            'x:Name="Fuel_Bar" Fill="White" Canvas.Left="100" Canvas.Top="400" Width="40" Height="20"/>'
+        )
+        root.append(bar)
+        sb = ElementTree.fromstring(
+            '<Storyboard xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+            'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Key="Fuel Anim">'
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Fuel_Bar" '
+            'Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[3].(TranslateTransform.X)">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="0"/>'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="200"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+        )
+        res.append(sb)
+        # Keyframes x in [100..340] stay well outside gear crop [796..916].
+        self.assertIsNotNone(self._find(page, with_capture=False))
+
+        # Moving second keyframe to X=720 pushes Fuel_Bar into the gear crop -> rejected.
+        sb.findall(".//{*}EasingDoubleKeyFrame")[-1].set("Value", "720")
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # Unknown animated property on an off-crop target -> rejected.
+        sb.findall(".//{*}EasingDoubleKeyFrame")[-1].set("Value", "200")
+        sb.find(".//{*}DoubleAnimationUsingKeyFrames").set("Storyboard.TargetProperty", "(UIElement.Clip)")
+        self.assertIsNone(self._find(page, with_capture=False))
+
+    def test_hardening_unsized_image_opacity_repeat_and_text_checks(self):
+        # 1. Unsized off-crop Image (Width=0) must be rejected.
+        page = self._build_xaml(include_static=False)
+        root = page.find("{*}Canvas")
+        root.append(
+            ElementTree.fromstring(
+                '<Image xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                'Canvas.Left="10" Canvas.Top="10" Width="0" Height="20" Source="art"/>'
+            )
+        )
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # 2. Unparenthesized "Opacity" fade-in, AutoReverse="True", and RepeatBehavior="Forever" reject Opacity="0" mask.
+        for kind in ("unparen", "autoreverse", "repeat"):
+            p = self._build_xaml(include_static=False)
+            sb = p.find(".//{*}Storyboard")
+            tr = sb.find("{*}DoubleAnimationUsingKeyFrames")
+            if kind == "unparen":
+                tr.set("Storyboard.TargetProperty", "Opacity")
+                tr.findall("{*}EasingDoubleKeyFrame")[-1].set("Value", "1")
+            elif kind == "autoreverse":
+                sb.set("AutoReverse", "True")
+            else:
+                tr.set("RepeatBehavior", "Forever")
+            self.assertIsNone(self._find(p, with_capture=False))
+
+        # 3. Off-crop text with non-DG FontFamily rejected.
+        bad_font = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" '
+            'FontFamily="Arial" Canvas.Left="10" Canvas.Top="10" Width="80" FontSize="24"/>'
+        )
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, extra_text=bad_font), with_capture=False))
+
+        # 4. Off-crop text with SkewTransform before ScaleTransform rejected.
+        bad_order = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" '
+            'FontFamily="DG2_LCD" Canvas.Left="10" Canvas.Top="10" Width="80" FontSize="24" RenderTransformOrigin="0.5,0.5">'
+            "<f:FastTextBlock.RenderTransform><TransformGroup>"
+            '<SkewTransform AngleX="-10"/><ScaleTransform ScaleX="1.1"/>'
+            "</TransformGroup></f:FastTextBlock.RenderTransform></f:FastTextBlock>"
+        )
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, extra_text=bad_order), with_capture=False))
+
+        # 5. Off-crop centered literal text uses exact .vfont advance bounds: short label passes, long label overlapping crop fails.
+        dg2_ext = self._make_font("DG2_LCD")
+        short_lit = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="KM/H" TextAlignment="Center" '
+            'FontFamily="DG2_LCD" Canvas.Left="0" Canvas.Top="215" Width="100" FontSize="20"/>'
+        )
+        self.assertIsNotNone(
+            self._find_with_fonts(self._build_xaml(include_static=False, extra_text=short_lit), {"DG2_LCD": dg2_ext})
+        )
+        long_lit = short_lit.replace('Text="KM/H"', 'Text="KM/HKM/HKM/HKM/HKM/H"')
+        self.assertIsNone(
+            self._find_with_fonts(self._build_xaml(include_static=False, extra_text=long_lit), {"DG2_LCD": dg2_ext})
+        )
+
+        # 6. Off-crop text with ScaleY > 1 uses exact Height envelope: tall Height reaching crop is rejected.
+        sy_safe = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" '
+            'FontFamily="DG2_LCD" Canvas.Left="149" Canvas.Top="50" Width="80" Height="20" FontSize="20" RenderTransformOrigin="0.5,0.5">'
+            '<f:FastTextBlock.RenderTransform><TransformGroup><ScaleTransform ScaleY="1.5"/></TransformGroup>'
+            "</f:FastTextBlock.RenderTransform></f:FastTextBlock>"
+        )
+        self.assertIsNotNone(self._find(self._build_xaml(include_static=False, extra_text=sy_safe), with_capture=False))
+        sy_hit = sy_safe.replace('Canvas.Top="50"', 'Canvas.Top="180"').replace('Height="20"', 'Height="60"')
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, extra_text=sy_hit), with_capture=False))
+
+    def test_rejects_by_additive_cumulative_easing_and_keyspline_animations(self):
+        ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
+        prop = "(UIElement.RenderTransform).(TransformGroup.Children)[3].(TranslateTransform.X)"
+        bad_tracks = [
+            f'<DoubleAnimation Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}" By="50"/>',
+            f'<DoubleAnimation Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}" To="50" IsAdditive="True"/>',
+            f'<DoubleAnimation Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}" To="50" IsCumulative="True"/>',
+            f'<DoubleAnimation Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}" To="50">'
+            "<DoubleAnimation.EasingFunction><BackEase/></DoubleAnimation.EasingFunction></DoubleAnimation>",
+            f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}">'
+            '<SplineDoubleKeyFrame KeyTime="0:0:1" Value="50" KeySpline="0,2 1,2"/></DoubleAnimationUsingKeyFrames>',
+            f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}">'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="50"><EasingDoubleKeyFrame.EasingFunction>'
+            "<BackEase/></EasingDoubleKeyFrame.EasingFunction></EasingDoubleKeyFrame></DoubleAnimationUsingKeyFrames>",
+            f'<DoubleAnimationUsingKeyFrames Storyboard.TargetName="Fuel_Bar" Storyboard.TargetProperty="{prop}">'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="50" EasingFunction="{StaticResource Ease}"/>'
+            "</DoubleAnimationUsingKeyFrames>",
+        ]
+        for track in bad_tracks:
+            page = self._build_xaml(include_static=False)
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    f'<Rectangle {ns} x:Name="Fuel_Bar" Fill="White" Canvas.Left="100" Canvas.Top="400" Width="40" Height="20"/>'
+                )
+            )
+            page.find("{*}Page.Resources").append(
+                ElementTree.fromstring(f'<Storyboard {ns} x:Key="Bad">{track}</Storyboard>')
+            )
+            self.assertIsNone(self._find(page, with_capture=False), track)
+
+    def test_rejects_out_of_order_and_duplicate_transform_group(self):
+        ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
+        bad_groups = [
+            # Out-of-order even when all values are identity defaults (0/1).
+            "<TransformGroup><TranslateTransform/><ScaleTransform/></TransformGroup>",
+            "<TransformGroup><RotateTransform/><ScaleTransform/></TransformGroup>",
+            # Duplicate transform types.
+            '<TransformGroup><TranslateTransform X="10"/><TranslateTransform X="20"/></TransformGroup>',
+            '<TransformGroup><ScaleTransform ScaleX="1"/><ScaleTransform ScaleX="1"/></TransformGroup>',
+        ]
+        for group in bad_groups:
+            page = self._build_xaml(include_static=False)
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    f'<Rectangle {ns} x:Name="Bar" Fill="White" Canvas.Left="100" Canvas.Top="400" Width="40" Height="20">'
+                    f"<Rectangle.RenderTransform>{group}</Rectangle.RenderTransform></Rectangle>"
+                )
+            )
+            self.assertIsNone(self._find(page, with_capture=False), group)
+
+    def test_stroked_rectangle_off_crop_animated_width_and_on_crop_mismatch(self):
+        ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
+        # Gear crop x starts at 796. Off-crop stroked Rectangle at Left=760 with StrokeThickness=10 (pad=5):
+        # animated Width=24 -> right edge 760+24+5=789 <= 796 (safe), Width=32 -> 760+32+5=797 > 796 (rejected).
+        for anim_w, expected_ok in ((24, True), (32, False)):
+            page = self._build_xaml(include_static=False)
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    f'<Rectangle {ns} x:Name="Bar" Fill="White" Stroke="White" StrokeThickness="10" '
+                    'Canvas.Left="760" Canvas.Top="400" Width="20" Height="20"/>'
+                )
+            )
+            page.find("{*}Page.Resources").append(
+                ElementTree.fromstring(
+                    f'<Storyboard {ns} x:Key="Grow"><DoubleAnimation Storyboard.TargetName="Bar" '
+                    f'Storyboard.TargetProperty="Width" To="{anim_w}"/></Storyboard>'
+                )
+            )
+            res = self._find(page, with_capture=False)
+            if expected_ok:
+                self.assertIsNotNone(res)
+            else:
+                self.assertIsNone(res)
+
+        # On-crop Rectangle with mismatched Stroke colour must be rejected.
+        page = self._build_xaml(include_static=False)
+        page.find("{*}Canvas").insert(
+            0,
+            ElementTree.fromstring(
+                f'<Rectangle {ns} Fill="#FF103050" Stroke="White" Canvas.Left="780" Canvas.Top="370" Width="150" Height="150"/>'
+            ),
+        )
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # Static Stroke == Fill rectangle whose fill box is outside crop (774+20=794 < 796)
+        # but whose stroke overhang (pad=5 -> 799 > 796) enters the crop must be rejected.
+        page = self._build_xaml(include_static=False)
+        page.find("{*}Canvas").append(
+            ElementTree.fromstring(
+                f'<Rectangle {ns} Fill="White" Stroke="White" StrokeThickness="10" '
+                'Canvas.Left="774" Canvas.Top="400" Width="20" Height="20"/>'
+            )
+        )
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # Negative Width / Height rectangles must be rejected.
+        for dims in ('Width="-10" Height="20"', 'Width="20" Height="-10"'):
+            page = self._build_xaml(include_static=False)
+            page.find("{*}Canvas").append(
+                ElementTree.fromstring(f'<Rectangle {ns} Fill="White" Canvas.Left="10" Canvas.Top="400" {dims}/>')
+            )
+            self.assertIsNone(self._find(page, with_capture=False), dims)
+
+    def test_rejects_radius_and_unsupported_wpf_attributes(self):
+        ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
+        # Rounded on-crop Rectangle over different backing is rejected.
+        page = self._build_xaml(include_static=False)
+        page.find("{*}Canvas").insert(
+            0,
+            ElementTree.fromstring(
+                f'<Rectangle {ns} Fill="#FF103050" RadiusX="8" Canvas.Left="780" Canvas.Top="370" Width="150" Height="150"/>'
+            ),
+        )
+        self.assertIsNone(self._find(page, with_capture=False))
+
+        # Attribute-form RenderTransform, LayoutTransform, Clip, Margin, Canvas.Right, Canvas.Bottom, Style rejected.
+        bad_attrs = [
+            'RenderTransform="1,0,0,1,800,0"',
+            'LayoutTransform="1,0,0,1,0,0"',
+            'Clip="M0,0 L10,10"',
+            'Margin="800,0,0,0"',
+            'Canvas.Right="10"',
+            'Canvas.Bottom="10"',
+            'Style="{StaticResource TextBlockStyle}"',
+        ]
+        for attr in bad_attrs:
+            # Off-crop Rectangle
+            p1 = self._build_xaml(include_static=False)
+            p1.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    f'<Rectangle {ns} Fill="White" Canvas.Left="10" Canvas.Top="400" Width="20" Height="20" {attr}/>'
+                )
+            )
+            self.assertIsNone(self._find(p1, with_capture=False), f"Rectangle {attr}")
+
+            # Off-crop Image
+            p2 = self._build_xaml(include_static=False)
+            p2.find("{*}Canvas").append(
+                ElementTree.fromstring(
+                    f'<Image {ns} Stretch="Fill" Source="art" Canvas.Left="10" Canvas.Top="400" Width="20" Height="20" {attr}/>'
+                )
+            )
+            self.assertIsNone(self._find(p2, with_capture=False), f"Image {attr}")
+
+            # Ancestor Canvas
+            p3 = self._build_xaml(include_static=False)
+            p3.find("{*}Canvas").append(ElementTree.fromstring(f'<Canvas {ns} Width="20" Height="20" {attr}/>'))
+            self.assertIsNone(self._find(p3, with_capture=False), f"Canvas {attr}")
+
+        # Unsupported attributes on FastTextBlock (excluding Style which is supported).
+        for attr in bad_attrs[:-1]:
+            extra = (
+                f'<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{{Binding Speed}}" FontFamily="DG2_LCD" '
+                f'Canvas.Left="10" Canvas.Top="10" Width="40" FontSize="20" {attr}/>'
+            )
+            self.assertIsNone(
+                self._find(self._build_xaml(include_static=False, extra_text=extra), with_capture=False),
+                f"FastTextBlock {attr}",
+            )
+
+    def test_mixed_sign_loop_blinn_gradient_and_text_skew_align_children(self):
+        # 1. Mixed-sign triangle (x>0 and x<0 on same triangle, u=0, v=1 -> d = sign) evaluates analytic grad(s) smoothly.
+        tri = np.array([[0.55, 0.0, 0.0, 1.0], [-0.96, 0.0, 0.0, 1.0], [0.55, 0.8, 0.0, 1.0]])
+        mixed_font = gauges._Font("Moire", 0.851, {"1": gauges._Glyph(0.5, tri[None, ...])}, set())
+        cov = gauges._vfont_coverage(
+            mixed_font,
+            "1",
+            (800, 400, 880, 480),
+            left=789,
+            top=392,
+            width=100,
+            size=64,
+            align="Center",
+            scale_x=1.0,
+            opacity=1.0,
+            scale=1.0,
+        )
+        self.assertTrue(((cov > 0.05) & (cov < 0.95)).any())
+
+        # 2. Tall skewed off-crop FastTextBlock reaching crop via Height * tan(AngleX) is rejected.
+        skew_hit = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" TextAlignment="Right" '
+            'FontFamily="DG2_LCD" Canvas.Left="0" Canvas.Top="215" Width="100" Height="300" FontSize="20" '
+            'RenderTransformOrigin="0.5,0.5"><f:FastTextBlock.RenderTransform><TransformGroup>'
+            '<SkewTransform AngleX="35"/></TransformGroup></f:FastTextBlock.RenderTransform></f:FastTextBlock>'
+        )
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, extra_text=skew_hit), with_capture=False))
+
+        # 3. Off-crop literal FastTextBlock with unknown TextAlignment="Justify" is rejected.
+        dg2_ext = self._make_font("DG2_LCD")
+        justify_lit = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="KM/H" TextAlignment="Justify" '
+            'FontFamily="DG2_LCD" Canvas.Left="0" Canvas.Top="215" Width="100" FontSize="20"/>'
+        )
+        self.assertIsNone(
+            self._find_with_fonts(self._build_xaml(include_static=False, extra_text=justify_lit), {"DG2_LCD": dg2_ext})
+        )
+
+        # 4. Unexpected child element on FastTextBlock is rejected.
+        bad_child = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG2_LCD" '
+            'Canvas.Left="10" Canvas.Top="10" Width="40" FontSize="20"><f:FastTextBlock.Effect/></f:FastTextBlock>'
+        )
+        self.assertIsNone(self._find(self._build_xaml(include_static=False, extra_text=bad_child), with_capture=False))
