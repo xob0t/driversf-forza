@@ -107,12 +107,57 @@ def default_dbs() -> list[Path]:
     return [fm4_dlc.gamedb_path(game) for game in ("FH1", "FM4")]
 
 
-# Parameters set by other steps or tied to the body/cockpit geometry and the converter
-# (538/559 are the cockpit driver hand-anchor offsets, steering_axle.py / cockpit.md).
+# Parameters set by other steps, tied to cameras/cockpit geometry, or statically unread in
+# Driver.exe 1.04 (538/559 are the cockpit driver hand-anchor offsets, steering_axle.py;
+# 310/313/410/513 are dead; 433..435/438/443/451..456/458/540/542/546/547/561/583/584/598/
+# 600/601 are camera parameters decoded in research/handling.md).
 NOT_HANDLING = (
     set(range(300, 306))
     | set(range(327, 343))
-    | {394, 395, 396, 430, 431, 432, 535, 536, 537, 538, 549, 550, 551, 552, 553, 554, 559, 605, 606}
+    | set(H.DEAD_PIDS)
+    | {
+        394,
+        395,
+        396,
+        430,
+        431,
+        432,
+        433,
+        434,
+        435,
+        438,
+        443,
+        451,
+        452,
+        453,
+        454,
+        455,
+        456,
+        458,
+        535,
+        536,
+        537,
+        538,
+        540,
+        542,
+        546,
+        547,
+        549,
+        550,
+        551,
+        552,
+        553,
+        554,
+        559,
+        561,
+        583,
+        584,
+        598,
+        600,
+        601,
+        605,
+        606,
+    }
 )
 GEAR_PIDS = (275, 276, 277, 278, 279, 280, 281, 282, 361)
 # Feel weights for the LOO score (grip, slides, steering, assists, power, gearing, mass).
@@ -779,7 +824,12 @@ def build(
         if leave_out(b, new, pid, val):
             return
         new[pid] = float(val)
-        if abs(val - value(b, pid)) > 1e-9 * max(1.0, abs(val)):
+        changed = (
+            not H.same_f32(val, value(b, pid))
+            if pid in H.BOOL_PIDS
+            else abs(val - value(b, pid)) > 1e-9 * max(1.0, abs(val))
+        )
+        if changed:
             changes.append((pid, b.get(pid), float(val), rule))
 
     def apply(pid: int) -> None:
@@ -846,6 +896,27 @@ def build(
         put(30, cy, "CY")
         if 599 in b:
             put(599, cy, "CY (p599 = p30)")
+    # Statically decoded visual / orientation parameters (research/handling.md, #903):
+    # - p595: FUN_00873B00 wheel lateral flex scale, 0.5 on 150/150 vanilla vehicles.
+    # - p512: FUN_008BEE70 engine torque reaction axis from Forza EngineMountingDirection
+    #   (48/48 exact match on vanilla/Forza pairs).
+    # - p591..593: FUN_00873B00 solid rear axle visual camber (0, -1, 0) when Forza explicitly
+    #   marks SuspensionPhysicsTypeID == 1 (SOLID) on the stock rear axle (7/7 solid pairs).
+    # - DONOR_QUIRK_PIDS (438, 443, 540, 594, 600): restore Driver.exe FUN_0088AC20 defaults
+    #   on unrelated hosts so single-host camera/tyre-smoke quirks never leak onto other cars.
+    put(595, H.WHEEL_LATERAL_FLEX_SCALE, "FUN_00873B00 visual wheel lateral flex scale (150/150 vanilla)")
+    if not ctx.same_model:
+        rock = H.engine_rock_angle(ctx.car)
+        if rock is not None:
+            put(512, rock, f"Forza EngineMountingDirection={ctx.car.engine_mounting}")
+        if ctx.car.rear_solid_axle and value(b, 592) >= 0:
+            put(591, 0.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
+            put(592, -1.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
+            put(593, 0.0, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
+    if not (ctx.same_model or ctx.family):
+        for pid in sorted(H.DONOR_QUIRK_PIDS):
+            if pid in b:
+                put(pid, H.exe_default(pid), "FUN_0088AC20 default (drop donor quirk)")
     return new, changes
 
 
@@ -938,6 +1009,14 @@ def apply(
     new, changes = build(ctx, rules=rules, feel=feel)
     out = dict(base)
     out.update(new)
+    # Strip statically unread VO3D parameters (Driver.exe 1.04 never reads them outside debug
+    # VEdit) and drop donor-quirk entries that were restored to FUN_0088AC20's defaults.
+    for pid in H.DEAD_PIDS:
+        out.pop(pid, None)
+    if not (ctx.same_model or ctx.family):
+        for pid in H.DONOR_QUIRK_PIDS:
+            if pid in out and H.same_f32(out[pid], H.exe_default(pid)):
+                out.pop(pid, None)
     donors = sorted({rule.split(" from ")[1] for _, _, _, rule in changes if " from " in rule})
     log(
         f"  handling (dsf): {len(changes)} parameters changed on host {host_id}"
