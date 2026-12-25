@@ -521,3 +521,179 @@ def test_low_visibility_interior_box_convergence_and_parity():
         with mock.patch.dict(os.environ, DSFFORZA_NO_ACCEL="1"):
             py = v.body_sky(pts, nrm, tris)
         assert got.tolist() == py
+
+
+def _make_slab_section(name: str, material: str, *, lod: int = 1, y: float = 0.4, thickness: float = 0.05):
+    """Build a solid horizontal slab section spanning `[y, y + thickness]` at `lod`."""
+    z = (0.0, 0.0, 0.0)
+    verts = [
+        carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), (0.0, -1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [(-1.0, y, -1.0), (1.0, y, -1.0), (1.0, y, 1.0), (-1.0, y, 1.0)]
+    ] + [
+        carbin.Vertex(tuple(p), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x69\x00\x00\x00")
+        for p in [
+            (-1.0, y + thickness, -1.0),
+            (1.0, y + thickness, -1.0),
+            (1.0, y + thickness, 1.0),
+            (-1.0, y + thickness, 1.0),
+        ]
+    ]
+    idx = [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]
+    sub = carbin.SubSection(material, lod, 4, (0.0,) * 8, idx)
+    if lod == 0:
+        return carbin.Section(name, z, z, z, [], verts, [sub])
+    return carbin.Section(name, z, z, z, verts, [], [sub])
+
+
+def _make_floor_section(name: str, material: str = "body", *, lod: int = 1, y: float = 0.0):
+    z = (0.0, 0.0, 0.0)
+    pts = [(-0.2, y, -0.2), (0.2, y, 0.2), (0.2, y, -0.2), (-0.2, y, 0.2)]
+    verts = [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0), b"\x69\x00\x00\x00") for p in pts]
+    sub = carbin.SubSection(material, lod, 4, (0.0,) * 8, [0, 1, 2, 0, 2, 3])
+    if lod == 0:
+        return carbin.Section(name, z, z, z, [], verts, [sub])
+    return carbin.Section(name, z, z, z, verts, [], [sub])
+
+
+def test_body_occluders_exclude_black_glass_and_trim_art_renamed():
+    """#1026: glass ceramic frit (`black_glass*`) casts no sky occlusion raw or trim_art-renamed,
+    while structural `solid` / `cockpit_solid` / `dsf_trim_gloss~misc` remain occluders."""
+    floor = _make_floor_section("dash", "body", lod=1)
+    excluded = (
+        "black_glass",
+        "black_glass_breakable",
+        "cockpit_black_glass",
+        "dsf_trim_gloss~black_glass",
+        "dsf_trim_grey~black_glass",
+        "dsf_trim_detail@0.2~black_glass_breakable",
+    )
+    for mat in excluded:
+        slab = _make_slab_section("glassF", mat, lod=1)
+        assert len(v.body_occluder_triangles([slab])) == 0, mat
+        v._body_sky_cache.clear()
+        sk = v.body_skies([floor, slab], 1)
+        np.testing.assert_allclose(sk[id(floor.lod_vertices)], 1.0, err_msg=mat)
+
+    for mat in ("solid", "cockpit_solid", "dsf_trim_gloss~misc", "black", "body"):
+        slab = _make_slab_section("body", mat, lod=1)
+        assert len(v.body_occluder_triangles([slab])) == 4, mat
+        v._body_sky_cache.clear()
+        sk = v.body_skies([floor, slab], 1)
+        assert float(np.mean(sk[id(floor.lod_vertices)])) < 0.25, mat
+
+
+def test_body_occluders_exclude_alpha_tested_and_floating_badges():
+    """#1026: alpha-tested overlays and Forza's floating badge/decal group do not occlude paint."""
+    floor = _make_floor_section("trunka", "body", lod=1)
+    excluded = (
+        "emblem",
+        "badge",
+        "badge2",
+        "stripe_badge",
+        "liveryBadge",
+        "cockpit_badge",
+        "brake_badge",
+        "wheel_emblem",
+        "wheel_emblem_V2",
+        "grille1_alpha",
+        "grille2_alpha",
+        "z_gauge_emissive_alpha",
+        "cockpit_z_gauge_emissive_alpha",
+        "cockpit_gauge_emissive_alpha",
+        "badge_chrome",
+        "defrost_lines",
+        "scaling_text",
+        "interior_banner",
+        "dsf_trim_art@0.5~defrost_lines",
+        "dsf_trim_metal#156~badge_chrome",
+    )
+    for mat in excluded:
+        slab = _make_slab_section("body", mat, lod=1, y=0.002, thickness=0.002)
+        assert len(v.body_occluder_triangles([slab])) == 0, mat
+        v._body_sky_cache.clear()
+        sk = v.body_skies([floor, slab], 1)
+        np.testing.assert_allclose(sk[id(floor.lod_vertices)], 1.0, err_msg=mat)
+
+
+def test_cockpit_occluder_sets_deduplicates_lod1_body_sections():
+    """#1026: LOD-1 `car.body` sections already present in `uncropped_sections` are omitted from
+    all cockpit occluder tuples, while non-overlapping body sections remain and `a_pillar` drops `body`."""
+    from dsfforza.convert.cockpit.interior import _cockpit_occluder_sets
+
+    body_body = _make_slab_section("body", "body", lod=1)
+    body_door = _make_slab_section("doorL", "body", lod=1)
+    body_hood = _make_slab_section("hooda", "body", lod=1)
+    body_mirror = _make_slab_section("mirrorL", "body", lod=1)
+    body_interior = _make_slab_section("interior", "interior", lod=1)
+    body_wheel = _make_slab_section("wheel", "tire", lod=1)
+    body_down = _make_slab_section("headlightdown", "body", lod=1)
+
+    cp_interior = _make_floor_section("interior", "leather", lod=0)
+    cp_apillar = _make_floor_section("a_pillar", "body", lod=0)
+    cp_hood = _make_floor_section("HoodA", "body", lod=0)  # case-insensitive match with body_hood
+    cp_mirror = _make_floor_section("mirrorl", "body", lod=0)
+    cp_up = _make_floor_section("headlightup", "body", lod=0)
+
+    car_body = [body_body, body_door, body_hood, body_mirror, body_interior, body_wheel, body_down]
+    uncropped = [cp_interior, cp_apillar, cp_hood, cp_mirror]
+
+    occ, ap_occ, swap_occ, popup_occ = _cockpit_occluder_sets(
+        car_body,
+        uncropped,
+        kept_swap_up={"headlightup"},
+        swap_down_set=frozenset({"headlightdown"}),
+        swap_up_raw=[cp_up],
+        popup_open_mats={"mirrorl": np.eye(4)},
+    )
+    # Deduplicated: body_hood, body_mirror, body_interior (LOD1_CABIN), body_wheel excluded.
+    assert body_body in occ and body_door in occ and body_down in occ
+    assert body_hood not in occ and body_mirror not in occ and body_interior not in occ and body_wheel not in occ
+    assert all(s in occ for s in uncropped)
+    # apillar_occluders omits LOD-1 `body` but retains doorL and all uncropped cockpit sections.
+    assert body_body not in ap_occ
+    assert body_door in ap_occ and all(s in ap_occ for s in uncropped)
+    # swap_up_occluders omits swap_down_set and duplicates, includes swap_up_raw.
+    assert body_down not in swap_occ and body_hood not in swap_occ and body_mirror not in swap_occ
+    assert cp_up in swap_occ and body_body in swap_occ
+    # popup_open_occluders omits duplicates and keeps body_body + transformed mirrorl.
+    assert body_hood not in popup_occ and body_mirror not in popup_occ and body_body in popup_occ
+
+
+def test_apillar_traces_without_lod1_body_while_interior_keeps_roof():
+    """#1026: `_trace_cockpit_skies` traces `a_pillar` without LOD-1 `body` so coarse LOD-1
+    A-pillar chords cannot occlude LOD-0 `a_pillar`, while `interior` keeps LOD-1 `body` roof."""
+    from dsfforza.convert.cockpit.interior import _cockpit_occluder_sets, _trace_cockpit_skies
+
+    # LOD-1 `body` forms a solid slab at y=0.40..0.45 above both `interior` (y=0.0) and `a_pillar` (y=0.39).
+    lod1_body = _make_slab_section("body", "body", lod=1, y=0.40, thickness=0.05)
+    cp_interior = _make_floor_section("interior", "leather", lod=0, y=0.0)
+    cp_apillar = _make_floor_section("a_pillar", "body", lod=0, y=0.39)
+
+    occ, ap_occ, swap_occ, popup_occ = _cockpit_occluder_sets(
+        [lod1_body],
+        [cp_interior, cp_apillar],
+        kept_swap_up=set(),
+        swap_down_set=frozenset(),
+        swap_up_raw=[],
+        popup_open_mats={},
+    )
+    v._body_sky_cache.clear()
+    cur_sky, shell_sky, chase_sky = _trace_cockpit_skies(
+        [cp_interior, cp_apillar],
+        [],
+        5,
+        [cp_interior],
+        cockpit_occluders=occ,
+        apillar_occluders=ap_occ,
+        popup_open_mats={},
+        popup_open_occluders=popup_occ,
+        kept_swap_up=set(),
+        swap_up_occluders=swap_occ,
+        want_chase=True,
+    )
+    # `a_pillar` is unoccluded by LOD-1 `body` (full sky 1.0); `interior` and chase remain roof-occluded.
+    np.testing.assert_allclose(cur_sky[id(cp_apillar.lod0_vertices)], 1.0)
+    assert float(np.mean(cur_sky[id(cp_interior.lod0_vertices)])) < 0.25
+    assert shell_sky == {}
+    assert chase_sky is not None
+    assert float(np.mean(chase_sky[id(cp_interior.lod0_vertices)])) < 0.25

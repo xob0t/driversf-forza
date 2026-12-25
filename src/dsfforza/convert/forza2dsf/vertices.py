@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import struct
 import weakref
@@ -692,28 +693,75 @@ def body_sky(points, normals, triangles, *, rays: int = BODY_SKY_RAYS, eps: floa
     return vis[inv].tolist()
 
 
+# Confirmed-static (FH1/FM4 media/shaders/Cars/shaders_v16.fxobj):
+# - Glass ceramic frit (`black_glass`, `black_glass_breakable`) sits directly inside
+#   Forza's glass group (FH1 #34..46, FM4 #32..42); `forza_materials` classifies them as
+#   TRIM only so DSF renders windscreen/rear-glass frit opaque, not as a solid sky wall.
+# - Floating badge/decal/overlay techniques (`badge_chrome` FH1 #174/FM4 #126,
+#   `defrost_lines` FH1 #106/FM4 #100, `scaling_text` FH1 #220/FM4 #162,
+#   `interior_banner` FH1 #179/FM4 #131, `gauge_emissive_alpha` FH1 #58) plus
+#   `forza_materials.ALPHA_TESTED` sit 0.1-3 mm above exterior paint/glass or are
+#   perforated alpha-cutout grilles; including them as solid occluders casts false
+#   polygonal shadow stars onto paint and dashboards (#1026).
+_EXTRA_NON_OCCLUDER_TECHNIQUES: frozenset[str] = frozenset(
+    {
+        "black_glass",
+        "black_glass_breakable",
+        "badge_chrome",
+        "defrost_lines",
+        "scaling_text",
+        "interior_banner",
+        "gauge_emissive_alpha",
+    }
+)
+
+
+@functools.cache
+def _non_occluder_techniques() -> frozenset[str]:
+    from dsfforza.convert import forza_materials as fm
+
+    return _EXTRA_NON_OCCLUDER_TECHNIQUES | {t.lower() for t in fm.ALPHA_TESTED}
+
+
+def _is_sky_occluder_material(material: str) -> bool:
+    """True when `material` represents opaque solid bodywork that should occlude sky rays.
+
+    Resolves `forza_materials.technique_source(material)` first because `decals.prepare_body`
+    (`trim_art`) renames trim subsections to `dsf_trim_<kind>~<source>` before `body_skies`
+    runs (e.g. `black_glass` -> `dsf_trim_gloss~black_glass`), and also checks the name with
+    any `cockpit_` prefix stripped (#1026).
+    """
+    from dsfforza.convert import forza_materials as fm
+    from dsfforza.convert import lenses
+
+    if fm.classify(material)[0] in (fm.SKIP, fm.GLASS):
+        return False
+    source = fm.technique_source(material).lower()
+    base = source.removeprefix("cockpit_")
+    non_occ = _non_occluder_techniques()
+    if source in non_occ or base in non_occ:
+        return False
+    if fm.classify(source)[0] in (fm.SKIP, fm.GLASS) or fm.classify(base)[0] in (fm.SKIP, fm.GLASS):
+        return False
+    return not (lenses.is_glass_technique(source) or lenses.is_glass_technique(base))
+
+
 def body_occluder_triangles(sections, lod: int | None = None):
     """Opaque triangles of `sections` at `lod` (default: per-section finest positive LOD, or 0
     for LOD-0-only cockpit sections).
 
-    Glass and skipped/shadow techniques are excluded, matching vanilla's body bake and
-    wheels.WheelArches.
+    Glass, glass ceramic frit (`black_glass*`), skipped/shadow techniques, and alpha-tested
+    or floating decal/badge overlays are excluded, matching vanilla's body bake (#597, #1026).
     """
     import numpy as np
 
-    from dsfforza.convert import forza_materials as fm
-    from dsfforza.convert import lenses
     from dsfforza.formats import carbin
 
     parts = []
     for sec in sections:
         sec_lod = min((s.lod for s in sec.subsections if s.lod > 0), default=0) if lod is None else lod
         for sub in sec.subsections:
-            if (
-                sub.lod != sec_lod
-                or fm.classify(sub.material)[0] in (fm.SKIP, fm.GLASS)
-                or lenses.is_glass_technique(sub.material)
-            ):
+            if sub.lod != sec_lod or not _is_sky_occluder_material(sub.material):
                 continue
             tris = sub.tri_array()
             if not len(tris):
