@@ -39,6 +39,8 @@ from dsfforza.formats.vo3d import (  # noqa: F401 - re-exported for callers/test
     BOOL_PIDS,
     CAMERA_DEFAULTS,
     CAMERA_VECTORS,
+    DEAD_PIDS,
+    DONOR_QUIRK_PIDS,
     EXE_DEFAULTS,
     FILL,
     HEADER,
@@ -46,6 +48,7 @@ from dsfforza.formats.vo3d import (  # noqa: F401 - re-exported for callers/test
     PARAMS,
     RECORD,
     VO3D,
+    WHEEL_LATERAL_FLEX_SCALE,
     Param,
     exe_default,
     name,
@@ -155,6 +158,10 @@ class ForzaCar:
     drag: float
     spring_front: float
     spring_rear: float
+    # Data_Drivetrain.EngineMountingDirection: 0 unspecified, 1 longitudinal, 2 transverse.
+    engine_mounting: int = 0
+    # List_SpringDamperPhysics.SuspensionPhysicsTypeID == 1 (SOLID) on stock rear axle.
+    rear_solid_axle: bool = False
 
     @property
     def peak_torque(self) -> tuple[float, float]:
@@ -247,7 +254,11 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
     drivetrain_id = _one(con, "SELECT DrivetrainID FROM List_UpgradeDrivetrain WHERE Ordinal = ? AND IsStock = 1", cid)[
         0
     ]
-    drive = DRIVE_TYPES[_one(con, "SELECT DrivetypeID FROM Data_Drivetrain WHERE DrivetrainID = ?", drivetrain_id)[0]]
+    drivetrain = _one(con, "SELECT * FROM Data_Drivetrain WHERE DrivetrainID = ?", drivetrain_id)
+    drive = DRIVE_TYPES[drivetrain["DrivetypeID"]]
+    engine_mounting = (
+        int(drivetrain["EngineMountingDirection"] or 0) if "EngineMountingDirection" in set(drivetrain.keys()) else 0
+    )
     gearbox = _one(
         con, "SELECT * FROM List_UpgradeDrivetrainTransmission WHERE DrivetrainID = ? AND IsStock = 1", drivetrain_id
     )
@@ -278,11 +289,14 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
         (cid,),
     ).fetchone()
     rates = []
-    for spring_id in springs or (None, None):
+    rear_solid_axle = False
+    for idx, spring_id in enumerate(springs or (None, None)):
         row = con.execute(
-            "SELECT DefSpringRate FROM List_SpringDamperPhysics WHERE SpringDamperPhysicsID = ?", (spring_id,)
+            "SELECT * FROM List_SpringDamperPhysics WHERE SpringDamperPhysicsID = ?", (spring_id,)
         ).fetchone()
-        rates.append(row[0] if row else 0.0)
+        rates.append(row["DefSpringRate"] if row else 0.0)
+        if idx == 1 and row and "SuspensionPhysicsTypeID" in set(row.keys()):
+            rear_solid_axle = row["SuspensionPhysicsTypeID"] == 1
     return ForzaCar(
         media=car["MediaName"],
         source=str(db),
@@ -312,6 +326,8 @@ def _read_car(con, car: sqlite3.Row, db: Path) -> ForzaCar:
         drag=car["BodyAeroLongitudinalDrag"] * (car["GameDragScale"] or 1.0),
         spring_front=rates[0],
         spring_rear=rates[1],
+        engine_mounting=engine_mounting,
+        rear_solid_axle=rear_solid_axle,
     )
 
 
@@ -409,6 +425,18 @@ def dsf_top_speed(car: ForzaCar) -> float:
     return world_speed(car.top_speed_mph / MPH) * MPH
 
 
+def engine_rock_angle(car: ForzaCar) -> float | None:
+    """p512 (rad; FUN_008BEE70 applies engine torque reaction along (sin p512, 0, -cos p512)
+    whenever at least one wheel is grounded): derived from Data_Drivetrain.EngineMountingDirection.
+    1 = longitudinal -> 0.0 (roll about Z), 2 = transverse -> -pi/2 (pitch about X),
+    0 = unspecified in Forza gamedb -> None (keep host). Matches 48/48 vanilla/Forza pairs."""
+    if car.engine_mounting == 2:
+        return -math.pi / 2
+    if car.engine_mounting == 1:
+        return 0.0
+    return None
+
+
 def dsf_gearbox(car: ForzaCar) -> tuple[list[float], float, float]:
     """Forza's gearbox in DSF's form: (relative forward ratios, reverse, p361).
 
@@ -469,6 +497,18 @@ def gear_set(car: ForzaCar, top_speed_mph: float) -> tuple[list[float], float, f
         rel = rel[: anchor + 1] + [base * (r / base) ** alpha for r in rel[anchor + 1 :]]
     p160 = min(top_speed_mph, rel[-1] * unit_mph)
     return rel, reference / car.reverse, p361, p160
+
+
+def _apply_decoded_visual_params(car: ForzaCar, base: VO3D, put, out: dict[int, float]) -> None:
+    rock = engine_rock_angle(car)
+    if rock is not None:
+        put(512, rock, f"Forza EngineMountingDirection={car.engine_mounting}")
+    if car.rear_solid_axle and base.get(592) >= 0:
+        for pid, val in ((591, 0.0), (592, -1.0), (593, 0.0)):
+            put(pid, val, "Forza solid rear axle (SuspensionPhysicsTypeID=1)")
+    put(595, WHEEL_LATERAL_FLEX_SCALE, "FUN_00873B00 visual wheel lateral flex scale (150/150 vanilla)")
+    for pid in DEAD_PIDS:
+        out.pop(pid, None)
 
 
 def build_vo3d(
@@ -548,6 +588,7 @@ def build_vo3d(
     put(298, car.steer_max_angle, "Forza SteerMaxAngle")
     front = _clamp(car.front_weight, FRONT_WEIGHT_CLAMP)
     put(32, host.axle_mid + (front - 0.5) * car.wheelbase, f"CoG at {front:.2f} front weight")
+    _apply_decoded_visual_params(car, base, put, out)
 
     if scale_cameras:
         host_wheelbase = base.params.get(392, host.wheelbase)

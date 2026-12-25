@@ -1,6 +1,6 @@
 # Handling (VO3D) and generating it from Forza data
 
-Updated: 2026-12-16
+Updated: 2026-12-25
 
 Static analysis of `Driver.exe` 1.04 and vanilla `dngvehicles.sp`, FH1/FM4 `gamedb.slt`
 databases, and in-game dyno measurements. Evidence levels follow `dngvehicles.md`.
@@ -159,16 +159,19 @@ Data: p1 and p2 run a median 1.4 and 1.7 per kg of mass. Their interquartile ran
 | 344..354, 372..375, 411, 412, 496, 510, 511 | stability or aligning-torque assist (speed², steering and slip terms) | `FUN_008BD9B0` |
 | 300..305, 327..329, 337..342, 394..396, 535..537, 549..554 | camera mounts, a vec3 per camera index 0x10..0x1C. Measured in game: 535..537 the Bonnet camera, 327..329 the Bumper camera, 300..302 the chase camera (`research/cockpit.md`, "Cameras") | `FUN_0088DF80`, `FUN_0088E230` |
 | 430, 431, 432 | camera 0x14 offset from hierarchy marker 0x2F | `FUN_0088DF80` |
-| 571..582, 585..594 | unknown blocks of small offsets | `FUN_00874B00`, `FUN_0088F630` |
+| 571..582 | dangling wing-mirror pendulum clamp limits and rest arm offsets (role 40 left, role 41 right; "Blind VO3D parameters decoded") | `FUN_00874B00`, `FUN_0086DF80`, `FUN_0086E2A0` |
+| 585..595 | visual wheel kingpin/caster (`585..587`), front/rear camber (`588..593`, `<0` solid axle), tyre smoke bool (`594`), wheel lateral flex (`595`) | `FUN_0088F630`, `FUN_00873B00`, `FUN_00874700`, `FUN_00877720` |
 | 605, 606 | speedometer range in mph (`research/cockpit.md`), read with p40 and p42 by the gauge code, not audio | `FUN_00891670` |
 | 596, 597 | engine audio: the rpm sent to Wwise is rpm + p596 x (rpm^2/p42 - rpm); p597 scales throttle under wheel slip (`research/engine-sound.md`) | `FUN_008B2370` |
 
 The appendix lists every ID with vanilla statistics, the default and the
-functions that read it. About 40 vanilla IDs have no reader in the vehicle
-code range (310, 313, 410, 433..458, 513, 538..547, 559, 583, 584, 595, 598,
-600, 601). AI, audio or effects code outside the range probably reads them.
-p538 and p559 turned out to be the cockpit hands' anchor offset from the
-steering marker, read by `FUN_005743E0` (`research/cockpit.md`, "Driver's hands").
+functions that read it. The ~40 vanilla IDs that had no reader inside the
+vehicle-code range `0x0086xxxx..0x008Fxxxx` have now been traced across the
+whole executable ("Blind VO3D parameters decoded"): 22 are camera parameters
+in `0x005Bxxxx`/`0x005Cxxxx`/`0x007Exxxx`, two (`p538`, `p559`) are cockpit
+hand anchors (`FUN_005743E0`, `research/cockpit.md`), `p595` is read in
+`FUN_00873B00`, and four (`p310`, `p313`, `p410`, `p513`) are statically
+unread outside debug `$VEdit$GETP`.
 
 ## Forza side
 
@@ -1318,6 +1321,127 @@ In-sample 48-pair median errors: mass 3.1%, inertia 4.7–9.0%, `p18` 5.7% (was 
 `TORQUE_FIT`), redline 1.7%, `p160` 3.8%, tyre radius 2.2%, CoG z 0.058 m (worst cases:
 Volt, F-350, Q7). `p40` (idle) stays host's (650).
 
+## Blind VO3D parameters decoded (`Driver.exe` 1.04, #903)
+
+Static RE of all 67 previously blind VO3D parameters (`p14`, `p38`, `p39`, `p138`, `p310`,
+`p313`, `p349..p351`, `p375`, `p410`, `p433..p435`, `p438`, `p443`, `p451..p456`, `p458`,
+`p492`, `p493`, `p502..p504`, `p512`, `p513`, `p527`, `p528`, `p532`, `p540`, `p542`,
+`p546`, `p547`, `p561`, `p571..p595`, `p598`, `p600`, `p601`, `p604`), plus `p599`
+(confirmed-static, 2026-12-25).
+
+**Full-binary displacement scan and indexed-getter check:** VO3D values sit at
+`spec + 0x2C70 + 4 * id` (`block + 0x2960 + 4 * id`, where `block = spec + 0x310`; note
+that `0x2C70 - 0x2960 = 0x310 = 196 * 4`, so raw displacement hits must check the struct
+base to avoid `id` vs `id - 196` overlap). The three indexed parameter getters
+(`0x008AB450`, `0x008AB4B0`, `0x008AB510`) are called **only** by the debug `$VEdit$GETP`
+command (`FUN_00626DA0`), so no gameplay code reads VO3D parameters indirectly by index.
+Scanning all of `.text` in `Driver.exe` 1.04 and decompiling every caller accounts for all
+67 IDs:
+
+### 1. Statically unread / dead (4 IDs — stripped from emitted VO3Ds)
+
+`p310` (`spec+0x3148`, def `0`, vanilla `2/150 = 35`), `p313` (`spec+0x3154`, def `-0.06`,
+`126/150`), `p410` (`spec+0x32D8`, def `1`, `131/150`), and `p513` (`spec+0x3474`, def
+`2000`, `18/150`) are written by `FUN_0088AC20` / `FUN_0088BD60` and have zero gameplay
+readers in `.text` (apparent hits in `FUN_008BA900` and `FUN_008BE410` are `block +
+0x2960 + 4 * 506` and `block + 0x2960 + 4 * 509`). `vo3d.DEAD_PIDS` lists them; `handling.py`
+and `handling_dsf.py` strip them from emitted VO3Ds (`671` `p410`, `663` `p313`, `45` `p513`,
+`13` `p310` across 723 FH1/FM4 ports).
+
+### 2. Decodable from Forza or universal constant (5 IDs — derived directly)
+
+| ID | Name | Offset (`Driver.exe`) | Default (vanilla n) | Engine maths & source |
+| ---: | --- | --- | --- | --- |
+| 512 | `engine_torque_rock_angle` | `block+0x3160` (`spec+0x3470`) | `0` (`23/150`) | `FUN_008BEE70`: whenever grounded wheel count `*(vehicle+0xDB0) != 0` (`0x008BC2BF`), applies engine-torque reaction along `(sin p512, 0, -cos p512)`: `0` = longitudinal engine roll about Z, `-pi/2` = transverse engine pitch about X. Derived from Forza `Data_Drivetrain.EngineMountingDirection` (`1 -> 0.0`, `2 -> -pi/2`; `0` is an unpopulated default in Forza DB so keeps host). Matches **48/48 (100%)** vanilla/Forza pairs (`26` emd=1 -> `0`, `7` emd=2 -> `-pi/2`, `15` emd=0). Flips mismatched orientation on **51/723** ports. |
+| 591, 592, 593 | `susp_rear_arm_length`, `susp_rear_camber_gain`, `susp_rear_camber_rest_y` | `spec+0x35AC..35B4` -> `FUN_0088F630` -> `spec+0x491C/4924/492C` | `0, 0, 0` (`83, 141, 63 / 150`) | `FUN_00873B00`: visual rear wheel camber. When `p592 < 0`, **solid/live rear axle** (`atan2((y_this - y_opp - p593) * side, 2 * |hub_x|)`); when `p592 >= 0`, **IRS** (`(y_this - p593) * p592 * side`), rotated about arm `p591 * side` (`((cos c - 1) * arm * side, sin c * arm * side, 0)`). On `74/74` vanilla solid-axle vehicles, `p592 = -1.0` and `p593 = 0.0` (`58` also have `p591 = 0.0`; `16` muscle cars/vans have `p591 = 1.0` or `2.0`). Forza `List_SpringDamperPhysics.SuspensionPhysicsTypeID == 1` (`SOLID`) matches **7/7** solid-axle pairs (Forza leaves `0` on some real solid-axle cars, so only overrides IRS hosts `p592 >= 0` when explicitly `1` -> `(0.0, -1.0, 0.0)`). Fixes **41/723** ports. |
+| 595 | `wheel_lateral_flex_scale` | `spec+0x35BC` | `0` (**`150/150` = `0.5`**) | `FUN_00873B00` (`0x00874160`): shifts rendered wheel X by `*(param_3 + 0xA0 + wheel*4) * p595`. Every vanilla vehicle sets `0.5`; `vo3d.WHEEL_LATERAL_FLEX_SCALE = 0.5` writes it explicitly. |
+
+### 3. Single-host / non-car donor quirks (5 IDs — reset to `FUN_0088AC20` defaults on unrelated hosts)
+
+`vo3d.DONOR_QUIRK_PIDS = {438, 443, 540, 594, 600}`. On unrelated hosts (`not (same_model or
+family)`), `handling_dsf.py` restores `FUN_0088AC20`'s default and omits the entry from the
+VO3D so donor-specific quirks never leak onto other cars:
+
+| ID | Name | Offset | Default | Vanilla override(s) | Reader(s) & roster impact |
+| ---: | --- | --- | ---: | --- | --- |
+| 438 | `camera_head_roll_smooth` | `spec+0x3348` | `0.05` | `1/150` (`226 SLR = 1`) | `FUN_005B62E0`, `FUN_005B77E0`, `FUN_005B8350` cockpit horizon-roll smoothing. Fixed on **8/723** ports. |
+| 443 | `camera_head_roll_track` | `spec+0x335C` | `0.8` | `1/150` (`226 SLR = 1`) | `FUN_005B67A0` cockpit body-roll tracking multiplier. Fixed on **8/723** ports. |
+| 540 | `camera_head_max_fov` | `spec+0x34E0` | `100` deg | `1/150` (`189 Ford GT = 90`) | `FUN_005B77E0`, `FUN_005B8350` cockpit FOV at top speed (lerped from `p436`). Fixed on **8/723** ports. |
+| 594 | `enable_tyre_smoke` | `spec+0x35B8` -> `spec+0x4930` | `1` (bool) | `11/150` (`0` on trailers, rigs, buggies, `154 Blazer`, `183 Abarth`, `257 Beetle`) | `FUN_0088F630` -> `FUN_00877720` (`0x00877790`): gates tyre smoke/skid emitters `0xb`/`0xc`. Restored on **3/723** ports (`FIA_595_68`, `GMC_Typhoon_93`, `VW_KarmannGhia_67`). |
+| 600 | `camera_chase_speed_pullback_z` | `spec+0x35D0` | `1.0` m | `1/150` (`194 GT500 = 0.5`) | `FUN_005B0A90` (`0x005B2C7D`): chase camera Z pullback at speed. `0` unrelated ports currently on `194`. |
+
+### 4. Dangling wing-mirror pendulums (12 IDs — host-kept, no Forza source)
+
+`FUN_00874B00` reads `p571..p582` (`spec+0x355C..0x3588`) and configures the two dangling
+part slots at `vehicle + 0xCFC` via `FUN_0086DF80` (with spring integration in `FUN_0086E1B0`
+and box clamping in `FUN_0086E2A0` / `FUN_0086DF40`):
+
+- **Role `0x28` (40, left wing mirror, `+X` on `142/142` vanilla):** `p571..p573` = pendulum
+  swing clamp half-extents `(x, y, z)` m (defaults `0.1, 0.05, 0.2`); `p574..p576` = rest
+  arm offset `(x, y, z)` m from UPVH mirror pivot (defaults `0.15, 0.05, -0.075`).
+- **Role `0x29` (41, right wing mirror, `-X` on `133/133` vanilla):** `p577..p579` = swing
+  clamp half-extents `(x, y, z)` m (defaults `0.05, 0.25, 0.3`); `p580..p582` = rest arm
+  offset `(x, y, z)` m (defaults `-0.15, 0.05, -0.075`).
+
+### 5. Visual wheel kinematics & dually skidmarks (7 IDs — host-kept / future host-free)
+
+- `p585..p587` (`spec+0x3594..359C` -> `FUN_0088F630` -> `spec+0x4904/4908/4910` ->
+  `FUN_00873B00`, `FUN_00874700`): visual steering `wheel_kingpin_offset` (scrub X, m, def
+  `0`), `wheel_kingpin_inclination` (`-p586`, axis X tilt, def `0.1`), `wheel_caster`
+  (`-p587`, axis Z tilt, def `0.1`).
+- `p588..p590` (`spec+0x35A0..35A8` -> `spec+0x4918/4920/4928` -> `FUN_00873B00`,
+  `FUN_00874700`): front visual camber `susp_front_arm_length`, `susp_front_camber_gain`
+  (`<0` solid front axle on 29 trucks/SUVs/buses), `susp_front_camber_rest_y`.
+- `p604` (`dual_rear_tyres`, bool, `spec+0x35E0`, def `0`, `19/150` dually trucks/buses/trailers
+  `= 1`): `FUN_0086D9F0` draws twin side-by-side skidmarks on rear axles (`wheels[1, 3..7]`).
+  On the roster, only `BUS_TOUR_12` and `KEN_T440_12` inherit `1` (both genuine duallies).
+
+### 6. Camera parameters (18 IDs + `p599` — added to `NOT_HANDLING`)
+
+All 22 decoded camera parameters (including quirks `438/443/540/600` above) are excluded
+from `handling_dsf.NOT_HANDLING` so handling rules never treat them as physics parameters:
+
+- **Cockpit (`0x14`):** `p433..p435` (`spec+0x3334..333C`, `FUN_005B62E0`/`5B77E0`: look-at
+  `(eye.x + p433, p434, eye.z + p435)`, already written by `convert/cockpit/hierarchy.py`);
+  `p451..p453` & `p454..p456` (`spec+0x337C..3390`, `FUN_005B6420`: look-back camera pos and
+  target); `p458` (`spec+0x3398`, `FUN_005B7EE0` & `FUN_007E3590`: look-right max yaw deg);
+  `p542` (`spec+0x34E8`, `FUN_005B8350`: speed-forward Z shift); `p561` (`spec+0x3534`,
+  `FUN_005B6660`: speed-effect curve blend `-1..1`); `p583` (`spec+0x358C`, `FUN_005B7EE0`:
+  look-left Z shift); `p584` (`spec+0x3590`, `FUN_005B7EE0`: look-left max yaw deg).
+- **Bonnet (`0x18`):** `p546, p547` (`spec+0x34F8/34FC`, `FUN_005CCEA0`: bonnet look-back
+  rear-view camera Y, Z, alongside `p545` X).
+- **Chase (`0x11`):** `p598, p599` (`spec+0x35C8/35CC`, `FUN_005B0400`/`5B0A90`: chase
+  camera pivot Z, Y — explains statically why vanilla sets `p599 == p30` to cancel the
+  `-p30` hierarchy CoG shift); `p601` (`spec+0x35D4`, `FUN_005B0A90`: chase speed-sensitive
+  pivot Z shift).
+
+### 7. Damage and crush parameters (8 IDs — host-tied until PDL/crush `s12` is host-free)
+
+`p38, p39` (`block+0x29F8/29FC`, `FUN_0087F730`/`87F9C0`/`874700`: front/rear crush falloff
+zone lengths), `p492, p493` (`block+0x3110/3114`, `FUN_0087F730`/`8831F0`/`873B00`/`5B51C0`:
+front/rear max crush displacement), `p138` (`block+0x2B88`, `FUN_008858F0`: per-panel impact
+damage propagation radius multiplier), `p502` (`spec+0x3448`, `FUN_008BF7B0`/`874EA0`:
+damaged front-wheel steer/toe deflection), `p503` (`spec+0x344C`, `FUN_00885E80`: vehicle
+damage threshold for engine critical/fire ramp), and `p504` (`spec+0x3450`, `FUN_008858F0` ->
+`FUN_00885050` -> `FUN_0089DCF0`: caps role-37 front structure damage before panel loss).
+
+### 8. Authored handling physics (8 IDs — unchanged without held-out 48-pair validation)
+
+Per `AGENTS.md` ("Authored domains"), these handling feel parameters stay host/medoid-driven
+until a held-out 48-pair study justifies replacing them: `p14` (`angular_damping`,
+`block+0x2998`, `FUN_008BE990`: `-p14 * I / p26 * omega`), `p349` (`balance_handbrake_shift`),
+`p350` (`balance_reverse_shift`), `p351` (`balance_steer_yaw_shift`, already in
+`FEEL_GROUPS["assists"]`), `p375` (`drift_grip_boost`, already in `FEEL_GROUPS["assists"]`,
+all four in `FUN_008BD9B0`), `p527, p528` (`roll_center_front_y`, `roll_center_rear_y`,
+`block+0x319C/31A0`, `FUN_008BD170`: vertical offset of front/rear tyre force application),
+and `p532` (`air_stabilize_gain`, `block+0x31B0`, `FUN_008BE410`: airborne pitch/roll
+attitude stabilization).
+
+**Roster impact (`723` convertible FH1/FM4 cars):** `720/723` VO3Ds shrink by removing
+dead IDs (`p410`: 671, `p313`: 663, `p513`: 45, `p310`: 13); `103/723` cars receive
+meaningful runtime fixes (`p512`: 51 engine-mount orientation flips, `p591..p593`: 41 solid
+rear axles on IRS hosts, `p438/p443`: 8, `p540`: 8, `p594`: 3).
+
 ## Confidence and open items
 
 - **Confidence:** High on VO3D layout/defaults, mass, inertia, CoG, gearbox, wheel radius,
@@ -1343,7 +1467,7 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 3 | suspension_travel | 134 | 0.18 / 0.28 / 0.6 | 0.3 | f | 88D620, 8AE9A0, 8B1A20, 8B2370, 8B9C40, 8BA900, 8BF3E0 |
 | 4 | suspension_min | 28 | 0.02 / 0.05 / 0.08 | 0 | f | 88D620, 88D750, 88F550, 8B7E40, 8B8110, 8B9C40, 8BA900, 8BC190, 8BD170 |
 | 13 | rolling_resistance | 147 | 2 / 10 / 40 | 15 | f | 88D9A0, 8B2DF0, 8BA760, 8BEE70, 8E1F40 |
-| 14 | p14 | 30 | 0 / 0 / 5e-05 | 0.005 | f | 8BE990 |
+| 14 | angular_damping | 30 | 0 / 0 / 5e-05 | 0.005 | f | 8BE990 |
 | 15 | inertia_x | 149 | 1273 / 8530 / 7.848e+05 | 6200 | f | 89C330, 8AE650, 8B14F0 |
 | 16 | inertia_y | 149 | 1378 / 1.003e+04 / 7.902e+05 | 1.25e+04 | f | 89C330, 8AE650, 8B14F0, 8B2DF0, 8DECD0 |
 | 17 | inertia_z | 149 | 356.2 / 2101 / 8e+04 | 3200 | f | 89C330, 8AE650, 8B14F0 |
@@ -1353,11 +1477,11 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 26 | inertia_scale | 0 |  | 1 | f | 8AE650, 8B14F0, 8BE410, 8BE990 |
 | 30 | cog_y | 135 | -0.5 / -0.1 / 0.9 | 0.2 | f | 8902C0 |
 | 32 | cog_z | 137 | -0.4 / 0.1 / 0.8 | 0 | f | 8902C0 |
-| 38 |  | 147 | 0.5 / 1.39 / 4 | 0 | f | 874700, 87F730, 87F9C0 |
-| 39 |  | 50 | 0.1 / 1 / 2.03 | 0 | f | 874700, 87F730, 87F9C0 |
+| 38 | front_crush_zone_length | 147 | 0.5 / 1.39 / 4 | 0 | f | 874700, 87F730, 87F9C0 |
+| 39 | rear_crush_zone_length | 50 | 0.1 / 1 / 2.03 | 0 | f | 874700, 87F730, 87F9C0 |
 | 40 | idle_rpm | 150 | 1 / 650 / 2211 | 2383 | f | 881DD0, 891670, 8B2370, 8C2420 |
 | 42 | redline_rpm | 150 | 2000 / 6500 / 1e+04 | 1.3e+04 | f | 881DD0, 88D9A0, 891670, 8B2370, 8C2420 |
-| 138 | p138 | 32 | 0.75 / 1.5 / 1.5 | 1 | f |  |
+| 138 | damage_radius_scale | 32 | 0.75 / 1.5 / 1.5 | 1 | f | 8858F0 |
 | 140 | gravity | 0 |  | -17 | f | 88D750, 88F550, 8AF6A0, 8B2DF0, 8BCAF0, 8BEE70 |
 | 141 | gravity_air | 0 |  | -17 | f | 8BCAF0, 8BE410, 8CFAF0 |
 | 160 | top_speed_limit | 143 | 79.89 / 122.2 / 169.8 | 160 | f | 8700F0, 88D9A0, 8B2DF0, 8BC4D0, 8BD9B0, 8CFAD0 |
@@ -1385,8 +1509,8 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 303 | camera1_x | 0 |  | 0 | f | 88E230 |
 | 304 | camera1_y | 150 | 0 / 0.45 / 3.32 | 0.2 | f | 88E230 |
 | 305 | camera1_z | 4 | -10 / -5.5 / 0 | -2 | f | 88E230 |
-| 310 |  | 2 | 35 / 35 / 35 | 0 | f |  |
-| 313 |  | 126 | -0.08 / -0.05 / 0 | -0.06 | f |  |
+| 310 | unused_p310 | 2 | 35 / 35 / 35 | 0 | f | (unread) |
+| 313 | unused_p313 | 126 | -0.08 / -0.05 / 0 | -0.06 | f | (unread) |
 | 327 | camera2_x | 0 |  | 0 | f | 88DF80 |
 | 328 | camera2_y | 0 |  | 0.48 | f | 88DF80 |
 | 329 | camera2_z | 0 |  | -0.75 | f | 88DF80 |
@@ -1398,9 +1522,9 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 342 | camera4_z | 0 |  | 0 | f | 88E230 |
 | 344 |  | 133 | 0.01 / 0.1 / 0.2 | 0.03 | f | 8B2DF0, 8BD9B0 |
 | 345 |  | 149 | 0.33 / 0.5 / 1 | 0.485 | f | 8B2DF0, 8BD9B0 |
-| 349 |  | 1 | -0.1 / -0.1 / -0.1 | 0 | f | 8BD9B0 |
-| 350 |  | 3 | -0.1 / -0.1 / -0.1 | 0 | f | 8BD9B0 |
-| 351 |  | 146 | -0.1 / -0.1 / -0.1 | 0 | f | 8BD9B0 |
+| 349 | balance_handbrake_shift | 1 | -0.1 / -0.1 / -0.1 | 0 | f | 8BD9B0 |
+| 350 | balance_reverse_shift | 3 | -0.1 / -0.1 / -0.1 | 0 | f | 8BD9B0 |
+| 351 | balance_steer_yaw_shift | 146 | -0.1 / -0.1 / -0.1 | 0 | f | 8BD9B0 |
 | 352 |  | 150 | 0 / 0.5 / 0.7 | 0.2 | f | 8B2DF0, 8BD9B0 |
 | 353 |  | 149 | 0 / 0.7 / 0.8 | 0.2 | f | 8BD9B0 |
 | 354 |  | 148 | 0 / 0.5 / 1 | 0.75 | f | 8BD9B0 |
@@ -1421,7 +1545,7 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 371 | front_drive_share | 40 | 0.15 / 0.3 / 1 | 0 | f | 8AE650, 8B2DF0, 8C0DF0 |
 | 373 |  | 149 | 0 / 4e-05 / 0.0002 | 0.0001 | f | 8B2DF0, 8BD9B0 |
 | 374 |  | 146 | 0 / 0.0001 / 0.0001 | 0.00015 | f | 8B2DF0, 8BD9B0 |
-| 375 |  | 150 | 0 / 0 / 0.5 | 0.2 | f | 8B2DF0, 8BD9B0 |
+| 375 | drift_grip_boost | 150 | 0 / 0 / 0.5 | 0.2 | f | 8B2DF0, 8BD9B0 |
 | 376 | tyre_mu_slip_scale | 24 | 2 / 5 / 15 | 10 | f | 8B2DF0, 8B6F50, 8B8110, 8B9900 |
 | 377 | tyre_mu_sliding | 0 |  | 0.9 | f | 88F630, 8B2DF0, 8B6F50, 8B8110, 8B9900, 8E1F40 |
 | 378 | tyre_mu_peak_extra | 1 | 0.25 / 0.25 / 0.25 | 0.45 | f | 88F630, 8B2DF0, 8B6F50, 8B8110, 8B9900, 8E1F40 |
@@ -1443,7 +1567,7 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 394 | camera5_x | 0 |  | 0 | f | 88DF80 |
 | 395 | camera5_y | 0 |  | 0.6 | f | 88DF80 |
 | 396 | camera5_z | 0 |  | 0.2 | f | 88DF80 |
-| 410 |  | 131 | 0.341 / 1.039 / 1.7 | 1 | f |  |
+| 410 | unused_p410 | 131 | 0.341 / 1.039 / 1.7 | 1 | f | (unread) |
 | 411 |  | 130 | 1 / 1 / 7 | 10 | f | 8BD9B0 |
 | 412 |  | 2 | 0 / 0 / 0 | 0.1 | f | 8BD9B0 |
 | 413 |  | 3 | 0.1 / 0.1 / 0.1 | 0.2 | f | 8B8110 |
@@ -1451,28 +1575,28 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 430 | camera_head_x | 1 | -0.02 / -0.02 / -0.02 | 0 | f | 88DF80 |
 | 431 | camera_head_y | 149 | 0.21 / 0.49 / 1.64 | 0.3 | f | 88DF80 |
 | 432 | camera_head_z | 146 | -5.64 / 0.11 / 0.71 | 0.19 | f | 88DF80 |
-| 433 |  | 4 | 0.2 / 0.2 / 0.35 | 0 | f |  |
-| 434 |  | 149 | -0.11 / 0.41 / 1.51 | 0 | f |  |
-| 435 |  | 1 | -2 / -2 / -2 | -10 | f |  |
-| 438 |  | 1 | 1 / 1 / 1 | 0.05 | f |  |
-| 443 |  | 1 | 1 / 1 / 1 | 0.8 | f |  |
-| 451 |  | 4 | -0.32 / -0.3 / -0.3 | 0 | f |  |
-| 452 |  | 148 | 0.25 / 0.53 / 2.78 | 0.8 | f |  |
-| 453 |  | 150 | -2.06 / 0.76 / 5.9 | 0.3 | f |  |
-| 454 |  | 4 | -0.3 / -0.3 / -0.2 | 0 | f |  |
-| 455 |  | 150 | -0.02 / 0.405 / 2.68 | 0 | f |  |
-| 456 |  | 8 | 6 / 20 / 20 | 10 | f |  |
-| 458 |  | 12 | 30 / 30 / 40 | 45 | f |  |
+| 433 | camera_head_look_x | 4 | 0.2 / 0.2 / 0.35 | 0 | f | 5B62E0, 5B77E0 |
+| 434 | camera_head_look_y | 149 | -0.11 / 0.41 / 1.51 | 0 | f | 5B62E0, 5B77E0 |
+| 435 | camera_head_look_z | 1 | -2 / -2 / -2 | -10 | f | 5B62E0, 5B77E0 |
+| 438 | camera_head_roll_smooth | 1 | 1 / 1 / 1 | 0.05 | f | 5B62E0, 5B77E0, 5B8350 |
+| 443 | camera_head_roll_track | 1 | 1 / 1 / 1 | 0.8 | f | 5B67A0 |
+| 451 | camera_head_rear_x | 4 | -0.32 / -0.3 / -0.3 | 0 | f | 5B6420 |
+| 452 | camera_head_rear_y | 148 | 0.25 / 0.53 / 2.78 | 0.8 | f | 5B6420 |
+| 453 | camera_head_rear_z | 150 | -2.06 / 0.76 / 5.9 | 0.3 | f | 5B6420 |
+| 454 | camera_head_rear_look_x | 4 | -0.3 / -0.3 / -0.2 | 0 | f | 5B6420 |
+| 455 | camera_head_rear_look_y | 150 | -0.02 / 0.405 / 2.68 | 0 | f | 5B6420 |
+| 456 | camera_head_rear_look_z | 8 | 6 / 20 / 20 | 10 | f | 5B6420 |
+| 458 | camera_head_look_right_deg | 12 | 30 / 30 / 40 | 45 | f | 5B7EE0, 7E3590 |
 | 469 | p469 | 1 | 5.6e+04 / 5.6e+04 / 5.6e+04 | 1e+05 | f | 88D620 |
 | 470 |  | 147 | 20 / 25 / 26 | 15 | f | 8AF860 |
-| 492 |  | 145 | 0.01 / 0.3 / 0.7 | 0 | f | 874700, 87F730, 8831F0 |
-| 493 |  | 64 | 0.05 / 0.15 / 0.5 | 0 | f | 874700, 87F730, 8831F0 |
+| 492 | front_crush_max | 145 | 0.01 / 0.3 / 0.7 | 0 | f | 5B51C0, 873B00, 874700, 87F730, 8831F0 |
+| 493 | rear_crush_max | 64 | 0.05 / 0.15 / 0.5 | 0 | f | 873B00, 874700, 87F730, 8831F0 |
 | 496 |  | 134 | 0.0002 / 0.005 / 0.05 | 0 | f | 8BD9B0 |
 | 497 |  | 120 | 1.15 / 1.5 / 1.95 | 1 | f | 8C0DF0 |
 | 498 |  | 1 | 1 / 1 / 1 | 0 | f | 8BD170 |
-| 502 |  | 150 | -5 / -2 / 0 | 2 | f | 874EA0, 8BF7B0 |
-| 503 |  | 149 | 0.9 / 0.9 / 1 | 0.75 | f | 885E80 |
-| 504 |  | 146 | 0.25 / 0.7 / 1 | 0.3 | f | 8858F0 |
+| 502 | damage_front_wheel_toe | 150 | -5 / -2 / 0 | 2 | f | 874EA0, 8BF7B0 |
+| 503 | engine_fire_damage_threshold | 149 | 0.9 / 0.9 / 1 | 0.75 | f | 885E80 |
+| 504 | front_struct_damage_cap | 146 | 0.25 / 0.7 / 1 | 0.3 | f | 8858F0 |
 | 505 | spring_axle_scale | 93 | 0.5 / 1.1 / 2 | 1 | f | 8BA900 |
 | 506 | damper_axle_scale | 147 | 0.85 / 1.15 / 2 | 1.25 | f | 8BA900 |
 | 507 | spring_progression | 1 | 0.1 / 0.1 / 0.1 | 0 | f | 8BA900 |
@@ -1480,8 +1604,8 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 509 | aero_drag | 104 | 0.004 / 0.02 / 0.5 | 0 | f | 88D9A0, 8BE410 |
 | 510 |  | 110 | -15 / 7.5 / 80 | 0 | f | 8BD9B0 |
 | 511 |  | 131 | 5 / 10 / 40 | 0 | f | 8BD9B0 |
-| 512 |  | 23 | -1.571 / -1.571 / 3.14 | 0 | f | 8BEE70 |
-| 513 |  | 18 | 3000 / 5000 / 5000 | 2000 | f |  |
+| 512 | engine_torque_rock_angle | 23 | -1.571 / -1.571 / 3.14 | 0 | f | 8BEE70 |
+| 513 | unused_p513 | 18 | 3000 / 5000 / 5000 | 2000 | f | (unread) |
 | 516 | shift_time | 131 | 0 / 0.1 / 0.4 | 0.2 | f | 8C2420 |
 | 517 | tyre_rear_lat_scale | 123 | 0.64 / 1.5 / 2 | 1 | f | 8B2370, 8B8110, 8B9900 |
 | 519 |  | 16 | 50 / 90 / 120 | 0 | f | 8B8110 |
@@ -1492,21 +1616,21 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 524 | torque_peak_position | 139 | 0.2644 / 0.55 / 0.85 | 0.45 | f | 8C2420 |
 | 525 |  | 5 | 1.2 / 1.2 / 1.5 | 1 | f | 8B8110 |
 | 526 |  | 13 | 1.2 / 1.2 / 1.2 | 1 | f | 8B8110 |
-| 527 |  | 150 | 0.15 / 0.25 / 1 | 0 | f | 8BD170 |
-| 528 |  | 150 | 0.24 / 0.385 / 0.8 | 0 | f | 8BD170 |
+| 527 | roll_center_front_y | 150 | 0.15 / 0.25 / 1 | 0 | f | 8BD170 |
+| 528 | roll_center_rear_y | 150 | 0.24 / 0.385 / 0.8 | 0 | f | 8BD170 |
 | 529 | handbrake_mu_base | 2 | 0.925 / 0.9375 / 0.95 | 1 | f | 8B2DF0, 8B8110, 8B9900 |
 | 530 | handbrake_mu_extra | 144 | 0 / 0.2 / 0.75 | 0.5 | f | 8B2DF0, 8B8110, 8B9900 |
 | 531 | handbrake_mu_slip | 0 |  | 15 | f | 8B2DF0, 8B8110, 8B9900 |
-| 532 |  | 145 | 0.03 / 0.03 / 0.1 | 0 | f | 8BE410 |
+| 532 | air_stabilize_gain | 145 | 0.03 / 0.03 / 0.1 | 0 | f | 8BE410 |
 | 535 | camera6_x | 0 |  | 0 | f | 88DF80 |
 | 536 | camera6_y | 140 | 0.65 / 0.935 / 4 | 0.9 | f | 88A790, 88DF80 |
 | 537 | camera6_z | 137 | -0.09 / 0.78 / 3.71 | 0.8 | f | 88DF80 |
 | 538 | hand_anchor_y (cockpit.md) | 71 | -0.1 / 0.02 / 0.1 | 0 | f |  |
-| 540 |  | 1 | 90 / 90 / 90 | 100 | f | 88A790 |
-| 542 |  | 83 | 0.125 / 0.175 / 0.275 | 0.2 | f |  |
+| 540 | camera_head_max_fov | 1 | 90 / 90 / 90 | 100 | f | 5B77E0, 5B8350 |
+| 542 | camera_head_speed_shift_z | 83 | 0.125 / 0.175 / 0.275 | 0.2 | f | 5B8350 |
 | 544 |  | 2 | 60 / 60 / 60 | 85 | f |  |
-| 546 |  | 125 | 0.72 / 1.04 / 4.5 | 0.9 | f |  |
-| 547 |  | 132 | -4 / -1.3 / 2.25 | -0.8 | f |  |
+| 546 | camera_bonnet_rear_y | 125 | 0.72 / 1.04 / 4.5 | 0.9 | f | 5CCEA0 |
+| 547 | camera_bonnet_rear_z | 132 | -4 / -1.3 / 2.25 | -0.8 | f | 5CCEA0 |
 | 549 | camera7_x | 0 |  | 0 | f | 88DF80 |
 | 550 | camera7_y | 4 | 3.65 / 4.6 / 5.49 | 4.5 | f | 88DF80 |
 | 551 | camera7_z | 3 | 10 / 20 / 22 | 14 | f | 88DF80 |
@@ -1514,41 +1638,41 @@ Default is the value `FUN_0088AC20` writes. Type comes from `0x00F3E450`
 | 553 | camera8_y | 4 | 0.77 / 1.61 / 2.6 | 1 | f | 88E230 |
 | 554 | camera8_z | 4 | -2 / -1 / 5 | -5 | f | 88E230 |
 | 559 | hand_anchor_z (cockpit.md) | 40 | -0.3 / -0.05 / 0.1 | 0 | f |  |
-| 561 |  | 144 | 0 / 0 / 1 | -1 | f |  |
+| 561 | camera_head_speed_curve | 144 | 0 / 0 / 1 | -1 | f | 5B6660 |
 | 568 |  | 1 | 0.75 / 0.75 / 0.75 | 1 | f | 8AF6A0 |
 | 569 | clutch_stiffness | 73 | 0.15 / 0.5 / 10 | 1 | f | 8C2420 |
 | 570 | clutch_torque | 0 |  | 4 | f | 8C2420 |
-| 571 |  | 45 | 0 / 0 / 0.35 | 0.1 | f | 874B00 |
-| 572 |  | 111 | 0 / 0.1 / 0.5 | 0.05 | f | 874B00 |
-| 573 |  | 96 | 0 / 0.05 / 1 | 0.2 | f | 874B00 |
-| 574 |  | 96 | 0 / 0.25 / 0.35 | 0.15 | f | 874B00 |
-| 575 |  | 14 | -0.25 / 0.025 / 0.1 | 0.05 | f | 874B00 |
-| 576 |  | 55 | -0.5 / 0 / 0.3 | -0.075 | f | 874B00 |
-| 577 |  | 32 | 0 / 0 / 0.4 | 0.05 | f | 874B00 |
-| 578 |  | 113 | 0 / 0.1 / 0.45 | 0.25 | f | 874B00 |
-| 579 |  | 108 | 0 / 0.075 / 0.4 | 0.3 | f | 874B00 |
-| 580 |  | 92 | -0.35 / -0.25 / 0 | -0.15 | f | 874B00 |
-| 581 |  | 15 | -0.25 / -0.02 / 0.1 | 0.05 | f | 874B00 |
-| 582 |  | 53 | -0.2 / 0 / 0.3 | -0.075 | f | 874B00 |
-| 583 |  | 143 | 0.1 / 0.2 / 0.25 | 0 | f |  |
-| 584 |  | 146 | 27 / 35 / 41 | 45 | f |  |
-| 585 |  | 146 | -0.01 / 0.07 / 0.2 | 0 | f | 88F630 |
-| 586 |  | 19 | -0.15 / 0.05 / 0.05 | 0.1 | f | 88F630 |
-| 587 |  | 73 | -0.15 / -0.1 / 0.2 | 0.1 | f | 88F630 |
-| 588 |  | 125 | 1 / 1 / 3 | 0 | f | 88F630 |
-| 589 |  | 150 | -1 / 0.5 / 1 | 0 | f | 88F630 |
-| 590 |  | 95 | -0.17 / -0.05 / 0.08 | 0 | f | 88F630 |
-| 591 |  | 83 | 0.7 / 1 / 2 | 0 | f | 88F630 |
-| 592 |  | 141 | -1 / -1 / 1.75 | 0 | f | 88F630 |
-| 593 |  | 63 | -0.2 / -0.1 / 0.1 | 0 | f | 88F630 |
-| 594 |  | 11 | 0 / 0 / 0 | 1 | b | 88F630 |
-| 595 |  | 150 | 0.5 / 0.5 / 0.5 | 0 | f |  |
+| 571 | mirror_left_limit_x | 45 | 0 / 0 / 0.35 | 0.1 | f | 874B00 (86DF80, 86E2A0) |
+| 572 | mirror_left_limit_y | 111 | 0 / 0.1 / 0.5 | 0.05 | f | 874B00 (86DF80, 86E2A0) |
+| 573 | mirror_left_limit_z | 96 | 0 / 0.05 / 1 | 0.2 | f | 874B00 (86DF80, 86E2A0) |
+| 574 | mirror_left_arm_x | 96 | 0 / 0.25 / 0.35 | 0.15 | f | 874B00 (86DF80) |
+| 575 | mirror_left_arm_y | 14 | -0.25 / 0.025 / 0.1 | 0.05 | f | 874B00 (86DF80) |
+| 576 | mirror_left_arm_z | 55 | -0.5 / 0 / 0.3 | -0.075 | f | 874B00 (86DF80) |
+| 577 | mirror_right_limit_x | 32 | 0 / 0 / 0.4 | 0.05 | f | 874B00 (86DF80, 86E2A0) |
+| 578 | mirror_right_limit_y | 113 | 0 / 0.1 / 0.45 | 0.25 | f | 874B00 (86DF80, 86E2A0) |
+| 579 | mirror_right_limit_z | 108 | 0 / 0.075 / 0.4 | 0.3 | f | 874B00 (86DF80, 86E2A0) |
+| 580 | mirror_right_arm_x | 92 | -0.35 / -0.25 / 0 | -0.15 | f | 874B00 (86DF80) |
+| 581 | mirror_right_arm_y | 15 | -0.25 / -0.02 / 0.1 | 0.05 | f | 874B00 (86DF80) |
+| 582 | mirror_right_arm_z | 53 | -0.2 / 0 / 0.3 | -0.075 | f | 874B00 (86DF80) |
+| 583 | camera_head_look_left_shift_z | 143 | 0.1 / 0.2 / 0.25 | 0 | f | 5B7EE0 |
+| 584 | camera_head_look_left_deg | 146 | 27 / 35 / 41 | 45 | f | 5B7EE0 |
+| 585 | wheel_kingpin_offset | 146 | -0.01 / 0.07 / 0.2 | 0 | f | 88F630 -> 873B00, 874700 |
+| 586 | wheel_kingpin_inclination | 19 | -0.15 / 0.05 / 0.05 | 0.1 | f | 88F630 -> 873B00, 874700 |
+| 587 | wheel_caster | 73 | -0.15 / -0.1 / 0.2 | 0.1 | f | 88F630 -> 873B00, 874700 |
+| 588 | susp_front_arm_length | 125 | 1 / 1 / 3 | 0 | f | 88F630 -> 873B00, 874700 |
+| 589 | susp_front_camber_gain | 150 | -1 / 0.5 / 1 | 0 | f | 88F630 -> 873B00, 874700 |
+| 590 | susp_front_camber_rest_y | 95 | -0.17 / -0.05 / 0.08 | 0 | f | 88F630 -> 873B00, 874700 |
+| 591 | susp_rear_arm_length | 83 | 0.7 / 1 / 2 | 0 | f | 88F630 -> 873B00, 874700 |
+| 592 | susp_rear_camber_gain | 141 | -1 / -1 / 1.75 | 0 | f | 88F630 -> 873B00, 874700 |
+| 593 | susp_rear_camber_rest_y | 63 | -0.2 / -0.1 / 0.1 | 0 | f | 88F630 -> 873B00, 874700 |
+| 594 | enable_tyre_smoke | 11 | 0 / 0 / 0 | 1 | b | 88F630 -> 877720 |
+| 595 | wheel_lateral_flex_scale | 150 | 0.5 / 0.5 / 0.5 | 0 | f | 873B00 |
 | 596 |  | 75 | 0 / 0 / 1 | 0.5 | f | 8B2370 |
 | 597 |  | 2 | -1 / -1 / -1 | 1 | f | 8B2370 |
-| 598 |  | 129 | -0.25 / 0.1 / 5 | 0 | f |  |
-| 599 | cog_y_2 | 144 | -0.5 / -0.1 / 0.9 | 0 | f |  |
-| 600 |  | 1 | 0.5 / 0.5 / 0.5 | 1 | f |  |
-| 601 |  | 5 | 0 / 10 / 10 | 1.5 | f |  |
-| 604 |  | 19 | 1.401e-45 / 1.401e-45 / 1.401e-45 | 0 | b | 86D9F0 |
+| 598 | camera_chase_pivot_z | 129 | -0.25 / 0.1 / 5 | 0 | f | 5B0400, 5B0A90 |
+| 599 | camera_chase_pivot_y | 144 | -0.5 / -0.1 / 0.9 | 0 | f | 5B0400, 5B0A90 |
+| 600 | camera_chase_speed_pullback_z | 1 | 0.5 / 0.5 / 0.5 | 1 | f | 5B0A90 |
+| 601 | camera_chase_speed_pivot_z | 5 | 0 / 10 / 10 | 1.5 | f | 5B0A90 |
+| 604 | dual_rear_tyres | 19 | 1.401e-45 / 1.401e-45 / 1.401e-45 | 0 | b | 86D9F0 |
 | 605 |  | 46 | 88 / 121.5 / 220 | 255 | f | 891670 |
 | 606 |  | 1 | 15 / 15 / 15 | 0 | f | 891670 |

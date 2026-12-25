@@ -491,3 +491,321 @@ def test_handling_heldout_cache_fingerprint_tracks_config() -> None:
         assert mod.Study._cache_fingerprint(study_full, [1, 2, 13]) != base
     with mock.patch.dict(D.RULES, {509: "M"}):
         assert mod.Study._cache_fingerprint(study_full, [1, 2, 13]) != base
+
+
+def test_blind_vo3d_params_decoded_and_metadata():
+    # Issue #903 item 6: all 67 previously blind VO3D parameters (plus p599) are decoded
+    # statically from Driver.exe 1.04 and documented in vo3d.PARAMS.
+    blind_67 = {
+        14,
+        38,
+        39,
+        138,
+        310,
+        313,
+        349,
+        350,
+        351,
+        375,
+        410,
+        433,
+        434,
+        435,
+        438,
+        443,
+        451,
+        452,
+        453,
+        454,
+        455,
+        456,
+        458,
+        492,
+        493,
+        502,
+        503,
+        504,
+        512,
+        513,
+        527,
+        528,
+        532,
+        540,
+        542,
+        546,
+        547,
+        561,
+        *range(571, 596),
+        598,
+        600,
+        601,
+        604,
+    }
+    assert len(blind_67) == 67
+    for pid in sorted(blind_67 | {599}):
+        assert pid in H.PARAMS, f"p{pid} missing from vo3d.PARAMS"
+        assert H.PARAMS[pid].evidence.startswith("S:"), f"p{pid} missing confirmed-static evidence"
+    assert frozenset({310, 313, 410, 513}) == H.DEAD_PIDS
+    assert frozenset({438, 443, 540, 594, 600}) == H.DONOR_QUIRK_PIDS
+    assert H.WHEEL_LATERAL_FLEX_SCALE == 0.5
+    assert H.DEAD_PIDS <= D.NOT_HANDLING
+    decoded_cameras = {
+        433,
+        434,
+        435,
+        438,
+        443,
+        451,
+        452,
+        453,
+        454,
+        455,
+        456,
+        458,
+        540,
+        542,
+        546,
+        547,
+        561,
+        583,
+        584,
+        598,
+        600,
+        601,
+    }
+    assert decoded_cameras <= D.NOT_HANDLING
+
+
+def test_decoded_vo3d_derivations_and_cleanups():
+    # Issue #903 item 6: static derivations for p512 (engine mount), p591..593 (solid rear
+    # axle), p595 (wheel lateral flex), DEAD_PIDS stripping, and DONOR_QUIRK_PIDS cleanup.
+    from unittest import mock
+
+    from dsfforza.build import host_select as HS
+
+    car_long = _forza_car(42.0)
+    car_long.engine_mounting = 1
+    car_trans = _forza_car(42.0)
+    car_trans.engine_mounting = 2
+    car_unspec = _forza_car(42.0)
+    car_unspec.engine_mounting = 0
+    assert H.engine_rock_angle(car_long) == 0.0
+    assert math.isclose(H.engine_rock_angle(car_trans), -math.pi / 2, rel_tol=1e-9)
+    assert H.engine_rock_angle(car_unspec) is None
+
+    # Legacy build_vo3d: strips DEAD_PIDS, sets p595=0.5, p512, and rear_solid_axle p591..593.
+    host_base = {
+        0: 1400.0,
+        40: 700.0,
+        298: 40.0,
+        310: 35.0,
+        313: -0.05,
+        410: 1.1,
+        512: -math.pi / 2,
+        513: 5000.0,
+        591: 1.0,
+        592: 0.75,
+        593: -0.1,
+    }
+    host = H.Host(200, H.VO3D(200, dict(host_base)), 2.6, 1.55, -0.35, 0.0)
+    car_solid = _forza_car(42.0)
+    car_solid.engine_mounting = 1
+    car_solid.rear_solid_axle = True
+    vo3d, _ = H.build_vo3d(host, car_solid)
+    for dead in H.DEAD_PIDS:
+        assert dead not in vo3d.params
+    assert vo3d.params[512] == 0.0
+    assert (vo3d.params[591], vo3d.params[592], vo3d.params[593]) == (0.0, -1.0, 0.0)
+    assert vo3d.params[595] == 0.5
+
+    # DSF-first pipeline: D.apply() on unrelated host vs family host vs same-model host.
+    quirk_base = {
+        0: 1400.0,
+        18: 600.0,
+        40: 700.0,
+        42: 7000.0,
+        160: 140.0,
+        298: 40.0,
+        310: 35.0,
+        313: -0.05,
+        345: 0.5,
+        355: 0.01,
+        358: 0.006,
+        360: 0.33,
+        361: 0.25,
+        392: 2.6,
+        410: 1.05,
+        438: 1.0,
+        443: 1.0,
+        513: 5000.0,
+        540: 90.0,
+        591: 1.0,
+        592: 0.75,
+        593: -0.1,
+        594: 0.0,  # bool false (tyre smoke disabled on non-car donor)
+        600: 0.5,
+    }
+    stats = {"WeightMetric": "1400", "PowerMetric": "250", "TorqueMetric": "400", "Drivetrain": "RWD", "Year": "2010"}
+    host_rec = {
+        "id": 200,
+        "params": dict(quirk_base),
+        "stats": stats,
+        "wheelbase": 2.6,
+        "track": 1.55,
+        "hub_y": -0.35,
+        "axle_mid": 0.0,
+        "wheels": 4,
+        "category": "Sports",
+        "model": "Test_Host_2010",
+        "problems": [],
+    }
+    fleet = {200: host_rec}
+    specs = D.Specs(1400.0, 250.0, 400.0, "RWD", 2010.0)
+    car_trans_solid = _forza_car(42.0)
+    car_trans_solid.engine_mounting = 2
+    car_trans_solid.rear_solid_axle = True
+
+    with (
+        mock.patch.object(D, "load_fleet", return_value=fleet),
+        mock.patch.object(H, "load_forza", return_value=car_trans_solid),
+        mock.patch.object(D, "ranked_hosts", return_value=([200], set())),
+        mock.patch.object(D, "specs_from_forza", return_value=specs),
+        mock.patch.object(HS, "forza_info", return_value={"media": car_trans_solid.media}),
+        mock.patch.object(HS, "survey", return_value=[{"id": 200}]),
+        mock.patch.object(HS, "identity_score", return_value=(0, "")),
+    ):
+        out_unrel, rep_unrel = D.apply(dict(quirk_base), 200, car_trans_solid.media, [], log=lambda *_: None)
+        # Dead params stripped, donor quirks restored to exe defaults and popped (including bool p594).
+        for pid in H.DEAD_PIDS | H.DONOR_QUIRK_PIDS:
+            assert pid not in out_unrel, f"p{pid} should be absent on unrelated host"
+        assert math.isclose(out_unrel[512], -math.pi / 2, rel_tol=1e-6)
+        assert (out_unrel[591], out_unrel[592], out_unrel[593]) == (0.0, -1.0, 0.0)
+        assert out_unrel[595] == 0.5
+        # Bool p594 change was logged in build() changes (not missed by float 1e-9 threshold).
+        assert any(pid == 594 for pid, *_ in rep_unrel["changes"])
+
+        # Already-solid-axle host keeps its authored p591 arm length.
+        solid_base = {**quirk_base, 591: 1.0, 592: -1.0, 593: 0.0}
+        out_solid_host, _ = D.apply(solid_base, 200, car_trans_solid.media, [], log=lambda *_: None)
+        assert (out_solid_host[591], out_solid_host[592], out_solid_host[593]) == (1.0, -1.0, 0.0)
+
+        # Unspecified engine_mounting (0) and rear_solid_axle=False preserve host p512/p591..593.
+        with mock.patch.object(H, "load_forza", return_value=car_unspec):
+            base_with_512 = {**quirk_base, 512: -math.pi / 2}
+            out_keep, _ = D.apply(base_with_512, 200, car_unspec.media, [], log=lambda *_: None)
+        assert math.isclose(out_keep[512], -math.pi / 2, rel_tol=1e-6)
+        assert (out_keep[591], out_keep[592], out_keep[593]) == (1.0, 0.75, -0.1)
+
+        # Family host preserves DONOR_QUIRK_PIDS, still applies p512/p591..593/p595 and strips DEAD_PIDS.
+        with mock.patch.object(HS, "identity_score", return_value=(30, "family")):
+            out_fam, _ = D.apply(dict(quirk_base), 200, car_trans_solid.media, [], log=lambda *_: None)
+        for dead in H.DEAD_PIDS:
+            assert dead not in out_fam
+        assert out_fam[438] == 1.0 and out_fam[540] == 90.0 and out_fam[594] == 0.0 and out_fam[600] == 0.5
+        assert math.isclose(out_fam[512], -math.pi / 2, rel_tol=1e-6)
+        assert out_fam[592] == -1.0
+
+        # Same-model host preserves DONOR_QUIRK_PIDS, p512, and p591..593, still strips DEAD_PIDS and sets p595.
+        with mock.patch.object(D, "ranked_hosts", return_value=([200], {200})):
+            out_same, _ = D.apply(dict(quirk_base), 200, car_trans_solid.media, [], log=lambda *_: None)
+        for dead in H.DEAD_PIDS:
+            assert dead not in out_same
+        assert 512 not in out_same
+        assert (out_same[591], out_same[592], out_same[593]) == (1.0, 0.75, -0.1)
+        assert out_same[595] == 0.5
+        assert out_same[438] == 1.0 and out_same[594] == 0.0
+
+
+def test_read_car_reads_engine_mounting_and_rear_solid_axle():
+    # Verify _read_car() reads EngineMountingDirection and SuspensionPhysicsTypeID when present
+    # and falls back safely when absent (e.g. FH4/synthetic schemas).
+    import sqlite3
+    import tempfile
+    from pathlib import Path
+
+    def _make_db(path: Path, *, with_extra_cols: bool) -> None:
+        con = sqlite3.connect(path)
+        con.execute(
+            "CREATE TABLE Data_Car ("
+            "Id INT, MediaName TEXT, FrontTireWidthMM REAL, FrontTireAspect REAL, "
+            "FrontWheelDiameterIN REAL, RearTireWidthMM REAL, RearTireAspect REAL, RearWheelDiameterIN REAL, "
+            'SimPeakTorque REAL, SimPeakPower REAL, SimTopSpeed REAL, "TopSpeed-mph" REAL, '
+            "SteerMaxAngle REAL, BodyAeroLongitudinalDrag REAL, GameDragScale REAL)"
+        )
+        con.execute(
+            "INSERT INTO Data_Car VALUES (1, 'TEST_Car_99', 225, 45, 17, 245, 40, 17, 3.0, 2.0, 70, 155, 42, 0.3, 1)"
+        )
+        con.execute("CREATE TABLE List_UpgradeCarBody (Ordinal INT, IsStock INT, CarBodyID INT)")
+        con.execute("INSERT INTO List_UpgradeCarBody VALUES (1, 1, 10)")
+        con.execute(
+            "CREATE TABLE Data_CarBody ("
+            "Id INT, ModelWheelbase REAL, ModelFrontTrackOuter REAL, ModelRearTrackOuter REAL, "
+            "PristineBoundingBoxMinX REAL, PristineBoundingBoxMinY REAL, PristineBoundingBoxMinZ REAL, "
+            "PristineBoundingBoxMaxX REAL, PristineBoundingBoxMaxY REAL, PristineBoundingBoxMaxZ REAL)"
+        )
+        con.execute("INSERT INTO Data_CarBody VALUES (10, 2.6, 1.55, 1.56, -0.9, 0, -2.2, 0.9, 1.3, 2.2)")
+        con.execute(
+            "CREATE TABLE List_UpgradeCarBodyWeight ("
+            "CarBodyId INT, IsStock INT, Mass REAL, CMBackFront REAL, CMHeight REAL, "
+            "BlockDimX REAL, BlockDimY REAL, BlockDimZ REAL)"
+        )
+        con.execute("INSERT INTO List_UpgradeCarBodyWeight VALUES (10, 1, 1400, 0.52, 0.45, 1.8, 1.2, 4.3)")
+        con.execute("CREATE TABLE List_UpgradeDrivetrain (Ordinal INT, IsStock INT, DrivetrainID INT)")
+        con.execute("INSERT INTO List_UpgradeDrivetrain VALUES (1, 1, 20)")
+        if with_extra_cols:
+            con.execute("CREATE TABLE Data_Drivetrain (DrivetrainID INT, DrivetypeID INT, EngineMountingDirection INT)")
+            con.execute("INSERT INTO Data_Drivetrain VALUES (20, 3, 2)")
+        else:
+            con.execute("CREATE TABLE Data_Drivetrain (DrivetrainID INT, DrivetypeID INT)")
+            con.execute("INSERT INTO Data_Drivetrain VALUES (20, 3)")
+        con.execute(
+            "CREATE TABLE List_UpgradeDrivetrainTransmission ("
+            "DrivetrainID INT, IsStock INT, FinalDriveRatio REAL, GearShiftTime REAL, NumGears INT, "
+            "GearRatio0 REAL, GearRatio1 REAL, GearRatio2 REAL, GearRatio3 REAL, GearRatio4 REAL, "
+            "GearRatio5 REAL, GearRatio6 REAL)"
+        )
+        con.execute(
+            "INSERT INTO List_UpgradeDrivetrainTransmission VALUES (20, 1, 3.5, 0.2, 6, 3.4, 3.5, 2.2, 1.5, 1.1, 0.85, -1)"
+        )
+        con.execute(
+            "CREATE TABLE List_UpgradeDrivetrainDifferential (DrivetrainID INT, IsStock INT, RearToqueSplit REAL)"
+        )
+        con.execute("INSERT INTO List_UpgradeDrivetrainDifferential VALUES (20, 1, 0.65)")
+        con.execute("CREATE TABLE List_UpgradeEngine (Ordinal INT, IsStock INT, EngineID INT)")
+        con.execute("INSERT INTO List_UpgradeEngine VALUES (1, 1, 30)")
+        con.execute(
+            "CREATE TABLE List_UpgradeEngineCamshaft ("
+            "EngineID INT, IsStock INT, RedlineRPM REAL, TorqueCurveMaxRPM REAL, TorqueCurveFullThrottleID INT, StallRPM REAL)"
+        )
+        con.execute("INSERT INTO List_UpgradeEngineCamshaft VALUES (30, 1, 7000, 7000, 50, 800)")
+        con.execute(
+            "CREATE TABLE List_TorqueCurve ("
+            "TorqueCurveID INT, NumTorqueValues INT, TorqueScale REAL, v0 REAL, v1 REAL, v2 REAL, v3 REAL)"
+        )
+        con.execute("INSERT INTO List_TorqueCurve VALUES (50, 4, 300, 0.7, 1.0, 0.85, -999)")
+        con.execute(
+            "CREATE TABLE List_UpgradeSpringDamper ("
+            "Ordinal INT, IsStock INT, FrontSpringDamperPhysicsID INT, RearSpringDamperPhysicsID INT)"
+        )
+        con.execute("INSERT INTO List_UpgradeSpringDamper VALUES (1, 1, 40, 41)")
+        if with_extra_cols:
+            con.execute(
+                "CREATE TABLE List_SpringDamperPhysics ("
+                "SpringDamperPhysicsID INT, DefSpringRate REAL, SuspensionPhysicsTypeID INT)"
+            )
+            con.executemany("INSERT INTO List_SpringDamperPhysics VALUES (?, ?, ?)", [(40, 80.0, 2), (41, 90.0, 1)])
+        else:
+            con.execute("CREATE TABLE List_SpringDamperPhysics (SpringDamperPhysicsID INT, DefSpringRate REAL)")
+            con.executemany("INSERT INTO List_SpringDamperPhysics VALUES (?, ?)", [(40, 80.0), (41, 90.0)])
+        con.commit()
+        con.close()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        full_db = Path(tmp) / "full.slt"
+        minimal_db = Path(tmp) / "minimal.slt"
+        _make_db(full_db, with_extra_cols=True)
+        _make_db(minimal_db, with_extra_cols=False)
+        car_full = H.load_forza("TEST_Car_99", [full_db])
+        car_min = H.load_forza("TEST_Car_99", [minimal_db])
+    assert car_full.engine_mounting == 2 and car_full.rear_solid_axle is True
+    assert car_min.engine_mounting == 0 and car_min.rear_solid_axle is False
