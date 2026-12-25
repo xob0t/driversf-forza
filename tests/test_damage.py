@@ -1369,6 +1369,220 @@ class Hull(unittest.TestCase):
         self.assertEqual(damage._floor_collision(model, 0, -0.3), 0.0)
         self.assertAlmostEqual(struct.unpack_from("<f", model, 0xD0 + 0x34)[0], -0.7, places=5)
 
+    def test_panel_box_inertia_non_identity_r_prim_and_flat_glass(self):
+        import math
+
+        import numpy as np
+
+        from dsfforza.convert.damage import tree
+
+        # Non-identity R_prim (30 deg rotation about X): I_body = diag(R_prim^T * I_local * R_prim).
+        theta = math.radians(30.0)
+        c, s = math.cos(theta), math.sin(theta)
+        r_prim = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+        ex, ey, ez, mass = 0.6, 0.1, 0.8, 12.0
+        panel = bytearray(0x10 + 0x60)
+        struct.pack_into("<IIfI", panel, 0, len(panel), 0x60, 0.0, 1)
+        struct.pack_into(
+            "<16f",
+            panel,
+            0x10,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            c,
+            s,
+            0.0,
+            0.0,
+            -s,
+            c,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        )
+        struct.pack_into("<II", panel, 0x10 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", panel, 0x10 + 0x50, ex, ey, ez)
+        ix_l = (mass / 3.0) * (ey**2 + ez**2)
+        iy_l = (mass / 3.0) * (ex**2 + ez**2)
+        iz_l = (mass / 3.0) * (ex**2 + ey**2)
+        want = np.diag(r_prim.T @ np.diag([ix_l, iy_l, iz_l]) @ r_prim)
+        got = tree.panel_box_inertia(panel, 0, mass)
+        self.assertIsNotNone(got)
+        for a, b in zip(got, want.tolist(), strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+        self.assertNotAlmostEqual(got[1], iy_l, places=3)  # confirms R_prim actually rotated inertia
+
+        # Flat glass pane (one extent == 0.0, matching vanilla sid=118/185/186): still positive inertia.
+        flat = bytearray(0x10 + 0x60)
+        struct.pack_into("<IIfI", flat, 0, len(flat), 0x60, 0.0, 1)
+        struct.pack_into("<16f", flat, 0x10, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", flat, 0x10 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", flat, 0x10 + 0x50, 0.0, 0.085542, 1.189892)
+        flat_i = tree.panel_box_inertia(flat, 0, 5.0)
+        self.assertIsNotNone(flat_i)
+        self.assertAlmostEqual(flat_i[0], 2.37193, places=4)
+        self.assertAlmostEqual(flat_i[1], 2.35974, places=4)
+        self.assertAlmostEqual(flat_i[2], 0.01219, places=4)
+
+    def test_panel_body_mass_and_hinge_defaults(self):
+        import math
+
+        from dsfforza.convert.damage import tree
+
+        # Small box (vol < 0.25 m^3) floors at 5.0 kg; large box uses 20.0 * 8*ex*ey*ez.
+        small = bytearray(0x10 + 0x60)
+        struct.pack_into("<IIfI", small, 0, len(small), 0x60, 0.0, 1)
+        struct.pack_into("<II", small, 0x10 + 0x40, 0x60, 0x900)
+        struct.pack_into("<3f", small, 0x10 + 0x50, 0.1, 0.1, 0.2)
+        self.assertEqual(tree.panel_body_mass(small, 0), 5.0)
+
+        large = bytearray(small)
+        struct.pack_into("<3f", large, 0x10 + 0x50, 0.5, 0.25, 0.5)  # vol = 8 * 0.0625 = 0.5 m^3 -> 10.0 kg
+        self.assertAlmostEqual(tree.panel_body_mass(large, 0), 10.0, places=5)
+
+        # Wheel cylinder: 2 * pi * r^2 * h * 20.0
+        wheel = bytearray(0x10 + 0x60)
+        struct.pack_into("<IIfI", wheel, 0, len(wheel), 0x60, 0.0, 1)
+        struct.pack_into("<II", wheel, 0x10 + 0x40, 0x60, 0x901)
+        struct.pack_into("<3f", wheel, 0x10 + 0x50, 0.2, 0.4, 0.0)  # vol = 2*pi*0.16*0.2 = 0.201 -> 5.0
+        self.assertEqual(tree.panel_body_mass(wheel, 0), 5.0)
+        struct.pack_into("<3f", wheel, 0x10 + 0x50, 0.25, 0.5, 0.0)  # vol = 2*pi*0.25*0.25 = 0.3927 -> 7.854 kg
+        self.assertAlmostEqual(tree.panel_body_mass(wheel, 0), 20.0 * 2.0 * math.pi * 0.25 * 0.25, places=4)
+
+        # Confirmed-static Driver.exe 0089AAE0/0089A8E0 hinge defaults.
+        self.assertEqual(tree.hinge_defaults(31), (0.0, 0.0))
+        self.assertEqual(tree.hinge_defaults(33), (0.0, 0.0))
+        self.assertAlmostEqual(tree.hinge_defaults(4)[0], 0.18 * math.pi, places=5)
+        self.assertEqual(tree.hinge_defaults(4)[1], 24.0)
+        self.assertEqual(tree.hinge_defaults(5)[1], 15.0)
+        self.assertAlmostEqual(tree.hinge_defaults(35)[0], 0.04 * math.pi, places=5)
+        self.assertEqual(tree.hinge_defaults(35)[1], 4000.0)
+        self.assertEqual(tree.hinge_defaults(27, record_type=2), (0.0, 0.0))
+
+    def test_pure_x_obb_recovers_sloped_bonnet(self):
+        import math
+
+        import numpy as np
+
+        from dsfforza.convert.damage import tree
+
+        # Sloped bonnet slab tilted -18 deg around X: pure_x_obb recovers exact slope & tight thickness.
+        pitch = math.radians(-18.0)
+        c, s = math.cos(pitch), math.sin(pitch)
+        r_true = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+        ctr_true = np.array([0.0, 0.45, 1.3])
+        ext_true = np.array([0.75, 0.04, 0.65])
+        corners_local = np.array(
+            [
+                [sx * ext_true[0], sy * ext_true[1], sz * ext_true[2]]
+                for sx in (-1, 1)
+                for sy in (-1, 1)
+                for sz in (-1, 1)
+            ]
+        )
+        pts_car = corners_local @ r_true.T + ctr_true
+        r_got, c_got, e_got = tree.pure_x_obb(pts_car)
+        self.assertAlmostEqual(math.atan2(r_got[1, 2], r_got[1, 1]), pitch, places=4)
+        for a, b in zip(c_got, ctr_true, strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+        for a, b in zip(e_got, ext_true, strict=True):
+            self.assertAlmostEqual(a, b, places=5)
+
+    def test_host_free_panel_patch_upvh_replaces_donor_boxes(self):
+        import math
+
+        import numpy as np
+
+        from dsfforza.formats.upvh_writer import Tree
+
+        # Donor has wildly wrong bonnet box (huge, wrong tilt, wrong mass, stale radius) and
+        # host-128-like giant headlight box. Both are rebuilt directly from Forza vertices.
+        pitch = math.radians(-18.0)
+        c, s = math.cos(pitch), math.sin(pitch)
+        r_true = np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+        ctr_true, ext_true = np.array([0.0, 0.45, 1.3]), np.array([0.75, 0.04, 0.65])
+        pts_car = (
+            np.array(
+                [
+                    [sx * ext_true[0], sy * ext_true[1], sz * ext_true[2]]
+                    for sx in (-1, 1)
+                    for sy in (-1, 1)
+                    for sz in (-1, 1)
+                ]
+            )
+            @ r_true.T
+            + ctr_true
+        )
+
+        root = _w_node(4, 0, collision_tag=100)
+        chassis = _w_node(1, 38, 0, 0, collision_tag=1, bodies=_body_bytes(1))
+        bonnet = _w_node(1, 4, 1, 1, collision_tag=2, bodies=_body_bytes(2))
+        headlight = _w_node(1, 51, 2, 2, collision_tag=3, bodies=_body_bytes(3))
+        for n, ext in ((bonnet, (2.0, 0.5, 2.0)), (headlight, (0.5, 0.2, 2.0))):
+            pdl = bytearray(0x10 + 0x60)
+            struct.pack_into("<IIfI", pdl, 0, 0x70, 0x60, 99.0, 1)
+            struct.pack_into("<16f", pdl, 0x10, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.2, 0.3, 0.4, 1)
+            struct.pack_into("<II", pdl, 0x10 + 0x40, 0x60, 0x900)
+            struct.pack_into("<3f", pdl, 0x10 + 0x50, *ext)
+            n.collision = bytes(pdl)
+            body = bytearray(0xB0)
+            struct.pack_into("<16f", body, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+            struct.pack_into("<4f", body, 0x40, 9.0, 9.0, 9.0, 50.0)
+            n.entries["bodies"] = bytes(body)
+        chassis.children = [bonnet, headlight]
+        root.children = [chassis]
+        data = Tree(struct.pack("<4s8xI80x", b"AWHF", 26), root).encode()
+
+        h0 = upvh.parse(data)
+        hl_pts = [
+            (-0.6 + sx * 0.12, 0.4 + sy * 0.08, 1.9 + sz * 0.15) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)
+        ]
+        plan = _plan({}, {(0, 0): 38, (1, 1): 4, (2, 2): 51})
+        for r in h0.records:
+            if r.type == 1:
+                plan.panels[(r.slot, r.model)].records = [r]
+        plan.boxes = {(1, 1): pts_car.tolist(), (2, 2): hl_pts}
+        plan.report = {}
+        plan.independent = None
+        plan.opts = damage.DamageOptions(hull=False)
+        out, rep = plan.patch_upvh(data)
+
+        h1 = upvh.parse(out)
+        b_rec = next(r for r in h1.records if r.role == 4)
+        hl_rec = next(r for r in h1.records if r.role == 51)
+        self.assertEqual(rep[f"record {b_rec.index}"]["collision_source"], "forza_box")
+        self.assertEqual(rep[f"record {hl_rec.index}"]["collision_source"], "forza_box")
+
+        bb = h1.table("bodies")[b_rec.body]
+        b_mat = np.array(struct.unpack_from("<16f", bb, 0)).reshape(4, 4)
+        self.assertAlmostEqual(math.atan2(b_mat[1, 2], b_mat[1, 1]), pitch, places=4)
+        for a, b in zip(-b_mat[3, :3] @ b_mat[:3, :3].T, ctr_true, strict=True):
+            self.assertAlmostEqual(a, b, places=4)
+        b_coll = h1.pdl_offset + 0x10 + b_rec.collision
+        self.assertEqual(struct.unpack_from("<3f", out, b_coll + 0x10 + 0x30), (0.0, 0.0, 0.0))
+        for a, b in zip(struct.unpack_from("<3f", out, b_coll + 0x10 + 0x50), ext_true, strict=True):
+            self.assertAlmostEqual(a, b, places=4)
+        ix, iy, iz, mass = struct.unpack_from("<4f", bb, 0x40)
+        self.assertAlmostEqual(mass, 5.0, places=5)
+        self.assertAlmostEqual(ix, (5.0 / 3.0) * (0.04**2 + 0.65**2), places=4)
+        self.assertAlmostEqual(iy, (5.0 / 3.0) * (0.75**2 + 0.65**2), places=4)
+        self.assertAlmostEqual(iz, (5.0 / 3.0) * (0.75**2 + 0.04**2), places=4)
+
+        hb = h1.table("bodies")[hl_rec.body]
+        h_mat = np.array(struct.unpack_from("<16f", hb, 0)).reshape(4, 4)
+        for a, b in zip(-h_mat[3, :3] @ h_mat[:3, :3].T, (-0.6, 0.4, 1.9), strict=True):
+            self.assertAlmostEqual(a, b, places=4)
+        hl_coll = h1.pdl_offset + 0x10 + hl_rec.collision
+        for a, b in zip(struct.unpack_from("<3f", out, hl_coll + 0x10 + 0x50), (0.12, 0.08, 0.15), strict=True):
+            self.assertAlmostEqual(a, b, places=4)
+        self.assertAlmostEqual(
+            struct.unpack_from("<f", out, hl_coll + 8)[0], math.sqrt(0.12**2 + 0.08**2 + 0.15**2), places=5
+        )
+
 
 class Uv1DecalProtection(unittest.TestCase):
     """Issue #916: non-lamp paint/decal surfaces must stay off the broken-lamp shatter tile."""
