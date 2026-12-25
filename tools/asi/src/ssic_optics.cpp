@@ -592,6 +592,13 @@ bool ssic_optics_pkg_uses_lamp_shaders(HANDLE file, const uint32_t vehc_off[3], 
            vehc_uses_lamp_shaders(src, vehc_off[1], vehc_size[1]);  // dashboard colour passes
 }
 
+bool ssic_optics_vehc_mem_uses_lamp_shaders(const uint8_t* vehc, uint32_t vehc_size)
+{
+    if (!vehc || vehc_size < 16) return true;
+    Source src = {INVALID_HANDLE_VALUE, vehc, vehc_size};
+    return vehc_uses_lamp_shaders(src, 0, vehc_size);
+}
+
 #ifdef DSF_OFFLINE_TEST
 int ssic_optics_selftest()
 {
@@ -832,6 +839,9 @@ int ssic_optics_selftest()
     SO_CHECK(vehc_uses_lamp_shaders(s4, 0, v4_sz));
     SO_CHECK(!vehc_uses_lamp_shaders(sv, 0, vv_sz));
     SO_CHECK(vehc_uses_lamp_shaders(junk_src, 0, sizeof junk));  // fail-closed
+    SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(v_custom, vc_sz));
+    SO_CHECK(!ssic_optics_vehc_mem_uses_lamp_shaders(v_vanilla, vv_sz));
+    SO_CHECK(ssic_optics_vehc_mem_uses_lamp_shaders(nullptr, 0));
 
 #undef SO_CHECK
     printf("archive ssic_optics selftest: %d failures\n", failures);

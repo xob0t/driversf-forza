@@ -287,8 +287,6 @@ local function placeFrame()
 		end
 	end
 end
-addUserUpdateFunction("dsfforza_lights_place", function() pcall(placeFrame) end, 1)
-
 -- Called by clonetest with the player's game vehicle once the player drives it
 -- (previous: the car driven before, parked out of the way).
 function M.start(id, car, previous)
@@ -299,6 +297,8 @@ function M.start(id, car, previous)
 			previous.velocity = vec.vector(0, 0, 0, 0)
 		end)
 	end
+	pcall(removeUserUpdateFunction, "dsfforza_lights_place")
+	addUserUpdateFunction("dsfforza_lights_place", function() pcall(placeFrame) end, 1)
 	placeAll()
 end
 
@@ -333,11 +333,18 @@ local function apply(k)
 end
 
 local function finish()
-	setLights(state.car, { All = false })
+	if state.car ~= nil then setLights(state.car, { All = false }) end
 	setDark(false)
-	for _, copy in ipairs({ state.rear, state.front }) do
-		pcall(function() copy:delete() end)
-		pcall(GameVehicleResource.destroy, copy)
+	state.placing = 0
+	state.car = nil
+	pcall(removeUserUpdateFunction, "dsfforza_lights_place")
+	for _, key in ipairs({ "rear", "front" }) do
+		local copy = state[key]
+		if copy ~= nil then
+			pcall(function() copy:delete() end)
+			pcall(GameVehicleResource.destroy, copy)
+			state[key] = nil
+		end
 	end
 
 	log(string.format("id %d: done", state.id))

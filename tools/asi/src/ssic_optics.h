@@ -46,11 +46,14 @@ bool ssic_optics_build_drsp0_file(HANDLE file, const SsicOpticsPlan& plan, uint8
 // the missing 8-byte GPCH UIDs and writing trailing entry name.
 bool ssic_optics_build_drsp4_file(HANDLE file, const SsicOpticsPlan& plan, uint8_t* dst, uint32_t dst_cap);
 
-// Inspects a car package's VEHC entries (kinds 0 and 2) in `file` to determine whether
+// Inspects a car package's VEHC entries (kinds 0, 1 and 2) in `file` to determine whether
 // any MACO colour pass references one of our custom FORZA_* GPCH UIDs.
 // Fails closed (returns true) on I/O or malformed CHNK error so an unreadable package
 // is not loaded when SSIC optics injection failed.
 bool ssic_optics_pkg_uses_lamp_shaders(HANDLE file, const uint32_t vehc_off[3], const uint32_t vehc_size[3]);
+
+// Same check on an in-memory VEHC CHNK (e.g. an inflated DSFZ v1 entry).
+bool ssic_optics_vehc_mem_uses_lamp_shaders(const uint8_t* vehc, uint32_t vehc_size);
 
 #ifdef DSF_OFFLINE_TEST
 int ssic_optics_selftest();

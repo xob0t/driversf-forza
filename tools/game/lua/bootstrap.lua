@@ -10,9 +10,16 @@ if not rawget(_G, "dsfcarsUserOpen") then
 	local original = user_open
 	rawset(_G, "dsfcarsUserOpen", original)
 	rawset(_G, "user_open", function(name, ...)
-		collectgarbage("stop")
+		local depth = (rawget(_G, "dsfcarsGcDepth") or 0) + 1
+		rawset(_G, "dsfcarsGcDepth", depth)
+		if depth == 1 then collectgarbage("stop") end
 		local called, ok, value = pcall(original, name, ...)
-		collectgarbage("restart")   -- also when the file raised: a stopped collector fills the Lua heap
+		depth = (rawget(_G, "dsfcarsGcDepth") or 1) - 1
+		rawset(_G, "dsfcarsGcDepth", depth)
+		if depth <= 0 then
+			rawset(_G, "dsfcarsGcDepth", 0)
+			collectgarbage("restart")   -- also when the file raised: a stopped collector fills the Lua heap
+		end
 		if not called then
 			error(ok, 0)   -- the caller sees the same error as without the wrapper
 		end

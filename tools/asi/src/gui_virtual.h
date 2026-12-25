@@ -18,6 +18,8 @@ struct GuiNonrExt {
     uint32_t spol_size;
     uint8_t* sslp;
     uint32_t sslp_size;
+    uint64_t* pic_uids;      // per-reader assigned UID per virtual picture (0 if omitted)
+    uint32_t pic_uid_count;
     uint32_t added;
 };
 
@@ -54,6 +56,8 @@ void gui_virtual_free_nonr(GuiNonrExt* ext);
 
 // Reads picture `idx`'s DDS from disk and writes the complete SPOI CHNK + trailing
 // "Spoolable Item" name into `buf` (sector-aligned capacity `buf_size`, tail zeroed).
+// `ext`, when non-null, supplies that gui.sp reader's own assigned picture UIDs.
+bool gui_virtual_read_spoi_for(const GuiNonrExt* ext, uint32_t idx, uint8_t* buf, uint32_t buf_size);
 bool gui_virtual_read_spoi(uint32_t idx, uint8_t* buf, uint32_t buf_size);
 
 #ifdef DSF_OFFLINE_TEST

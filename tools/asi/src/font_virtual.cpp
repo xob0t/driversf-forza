@@ -272,7 +272,7 @@ bool inflate_zlib(const uint8_t* src, uint32_t src_len, uint8_t* dst, uint32_t d
                 hlit += 257;
                 hdist += 1;
                 hclen += 4;
-                if (hlit > 286 || hdist > 30) return false;
+                if (hlit > 286 || hdist > 32) return false;
                 uint8_t cl_lens[19] = {};
                 for (uint32_t i = 0; i < hclen; i++) {
                     uint32_t v = 0;
@@ -1849,6 +1849,15 @@ int font_virtual_selftest(const char* dir)
         memcpy(&c0, blk + 8, 2);
         FV_CHECK(c0 == 0xF800u);  // pure red in RGB565
         HeapFree(GetProcessHeap(), 0, rgba);
+    }
+
+    // 1b. RFC 1951 §3.2.7 permits HDIST in 1..32 (distance codes 30/31 never occur in data; #1084).
+    {
+        static const uint8_t kZlibHdist32[] = {0x78, 0x01, 0x05, 0xFF, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20,
+                                               0x0C, 0x0C, 0xE8, 0xFF, 0x1B, 0xAF, 0x1C, 0x00, 0xEB, 0x00, 0x9B};
+        uint8_t ok_out[2] = {};
+        FV_CHECK(inflate_zlib(kZlibHdist32, sizeof kZlibHdist32, ok_out, sizeof ok_out) &&
+                 memcmp(ok_out, "OK", 2) == 0);
     }
 
     // 2. Full Fonts.fchunk virtual prepare + MDXN/DRSP0/FNTD build test.
