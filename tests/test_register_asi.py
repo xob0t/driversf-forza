@@ -339,3 +339,10 @@ def test_ported_lua_cars_need_no_plugin():
     ported_lua = 'return { cars = { [5] = { host = 266, media = "M5", make = "Mmake", model = "M5", year = "2010" } } }'
     registered, traffic, _, _ = run_packages(asi=False, packages=None, ported_lua=ported_lua)
     assert registered == {5} and traffic == {5}, (registered, traffic)
+
+
+def test_vanilla_match_ignores_non_numeric_vehicle_stats_keys():
+    """vanillaMatch must guard type(id) == 'number' before comparing id < 1000 (#1085)."""
+    extra = 'vehicleStats["meta"] = { Picture1 = "nissan_370z", Year = 2010 }'
+    lua, _ = run(True, cars=ported(2), stats_extra=extra)
+    assert lua.globals().vehicleStats[304] is not None

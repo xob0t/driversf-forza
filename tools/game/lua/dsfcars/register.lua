@@ -43,9 +43,16 @@ if not rawget(_G, "dsfcarsUserOpen") then
 	local original = user_open
 	rawset(_G, "dsfcarsUserOpen", original)
 	rawset(_G, "user_open", function(name, ...)
-		collectgarbage("stop")
+		local depth = (rawget(_G, "dsfcarsGcDepth") or 0) + 1
+		rawset(_G, "dsfcarsGcDepth", depth)
+		if depth == 1 then collectgarbage("stop") end
 		local called, ok, value = pcall(original, name, ...)
-		collectgarbage("restart")   -- also when the file raised: a stopped collector fills the Lua heap
+		depth = (rawget(_G, "dsfcarsGcDepth") or 1) - 1
+		rawset(_G, "dsfcarsGcDepth", depth)
+		if depth <= 0 then
+			rawset(_G, "dsfcarsGcDepth", 0)
+			collectgarbage("restart")   -- also when the file raised: a stopped collector fills the Lua heap
+		end
 		if not called then
 			error(ok, 0)   -- the caller sees the same error as without the wrapper
 		end
@@ -163,7 +170,7 @@ local function vanillaMatch(car)
 	local exact, near, nearGap
 	for id, entry in pairs(vehicleStats) do
 		local picture = type(entry) == "table" and entry.Picture1
-		if type(picture) == "string" and id < 1000 and not (car.ids and car.ids[id]) then
+		if type(picture) == "string" and type(id) == "number" and id < 1000 and not (car.ids and car.ids[id]) then
 			local prefix, rest = string.match(string.lower(picture), "^([^_]+)_(.*)$")
 			if prefix == make and make ~= "" then
 				if token(rest) == model and model ~= "" then
@@ -586,14 +593,15 @@ local function injectRegions(regions)
 	local front = {}
 	-- With more than regionCars cars, car k (in ID order) goes to every m-th
 	-- region, offset by k, so each region gets about regionCars of them.
+	local allowUnpinned = TRAFFIC.ports ~= false and (OPTIONS.regionCars == nil or OPTIONS.regionCars > 0)
 	local traffic = {}
 	for _, id in ipairs(sortedIds()) do
 		local car = CARS[id]
-		if car.traffic ~= false and (TRAFFIC.ports ~= false or type(car.regions) == "table") then
+		if car.traffic ~= false and (allowUnpinned or type(car.regions) == "table") then
 			table.insert(traffic, id)
 		end
 	end
-	local m = math.max(1, math.ceil(#traffic / math.max(1, OPTIONS.regionCars or #traffic)))
+	local m = allowUnpinned and math.max(1, math.ceil(#traffic / math.max(1, OPTIONS.regionCars or #traffic))) or 1
 	for k, id in ipairs(traffic) do
 		local car = CARS[id]
 		do

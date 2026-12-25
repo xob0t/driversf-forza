@@ -213,7 +213,13 @@ static void __fastcall hud_plate(void* elem, void*, const char* text)
 // (2 for one character), esi the string, and eax is free.
 static const uint8_t kTextLenBytes[7] = {0x80, 0xFA, 0x20, 0x77, 0x02, 0x33, 0xC9};
 static const uint32_t kTextLenChecks[2] = {0x007216BE, 0x0072487A};
-static uint32_t g_slot_mask = 0;  // bit c set for every slot code c
+#ifdef DSF_OFFLINE_TEST
+// Adjacent dword has bit 0 set in offline tests so an unguarded BT m32, r32
+// with eax == 32 (single-space string " ") reads it and fails (#1079).
+static uint32_t g_slot_mask[2] = {0, 1u};
+#else
+static uint32_t g_slot_mask[1] = {0};  // bit c set for every slot code c (< 32)
+#endif
 
 static __declspec(naked) void textlen_stub_setup()
 {
@@ -223,7 +229,9 @@ static __declspec(naked) void textlen_stub_setup()
         cmp ecx, 2
         jne empty
         movzx eax, byte ptr [esi]
-        bt g_slot_mask, eax        // eax < 0x20 here: dl, the OR of the bytes, is at most 0x20
+        cmp eax, 0x20              // dl == 0x20 (" ") gives eax == 32; BT m32, r32 would read past g_slot_mask
+        jae empty
+        bt g_slot_mask, eax
         jc keep
     empty:
         xor ecx, ecx
@@ -241,6 +249,8 @@ static __declspec(naked) void textlen_stub_key()
         cmp ecx, 2
         jne empty
         movzx eax, byte ptr [esi]
+        cmp eax, 0x20
+        jae empty
         bt g_slot_mask, eax
         jc keep
     empty:
@@ -253,8 +263,8 @@ static __declspec(naked) void textlen_stub_key()
 
 static bool textlen_init()
 {
-    for (int k = 0; k < kSlots; k++) g_slot_mask |= 1u << kSlotCodes[k];
-    g_slot_mask &= ~1u;  // never the terminator
+    for (int k = 0; k < kSlots; k++) g_slot_mask[0] |= 1u << kSlotCodes[k];
+    g_slot_mask[0] &= ~1u;  // never the terminator
     Hook hooks[2] = {
         {kTextLenChecks[0], (void*)textlen_stub_setup, sizeof kTextLenBytes, {}, false},
         {kTextLenChecks[1], (void*)textlen_stub_key, sizeof kTextLenBytes, {}, false},
@@ -263,7 +273,7 @@ static bool textlen_init()
     memcpy(hooks[1].old, kTextLenBytes, sizeof kTextLenBytes);
     if (!hooks_match("hud: text length", hooks, 2) || !apply_hooks("hud: text length", hooks, 2)) return false;
     dsf_log("hud: text length checks at %08X and %08X keep one-character slot texts (mask %08X)", kTextLenChecks[0],
-            kTextLenChecks[1], g_slot_mask);
+            kTextLenChecks[1], g_slot_mask[0]);
     return true;
 }
 

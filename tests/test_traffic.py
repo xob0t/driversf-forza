@@ -339,6 +339,16 @@ class RegisterTrafficTest(unittest.TestCase):
         self.assertEqual(len(out[0]), 128)  # 127 vanilla IDs, room for one (#562)
         self.assertEqual(out[1], [100, 1, 2, 3])
 
+    def test_per_region_zero_injects_no_unpinned_cars(self):
+        # TRAFFIC.per_region = 0 (OPTIONS.regionCars = 0) must inject 0 unpinned cars while
+        # keeping explicitly pinned car.regions intact (#1085).
+        out = self.regions("return { ports = true, per_region = 0 }", [[100], [100]])
+        self.assertEqual(out, [[100], [100]])
+        out = self.regions(
+            "return { ports = true, per_region = 0, cars = { [2] = { regions = { 1 } } } }", [[100], [100]]
+        )
+        self.assertEqual(out, [[2, 100], [100]])
+
 
 class SlotsTest(unittest.TestCase):
     def test_slots_from_the_plugin_ini(self):

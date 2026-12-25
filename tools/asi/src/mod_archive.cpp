@@ -1179,13 +1179,14 @@ void gui_slot_release(Reader* r)
     }
 }
 
-bool is_gui_spoi(const Reader* r, uint32_t i, uint32_t* out_idx)
+bool is_gui_spoi(const Reader* r, uint32_t i, uint32_t* out_idx, GuiReaderSlot** out_slot = nullptr)
 {
     GuiReaderSlot* s = gui_slot_of(r);
     if (!s || !s->first || i < s->first) return false;
     uint32_t idx = i - s->first;
     if (idx >= gui_virtual_count()) return false;
     if (out_idx) *out_idx = idx;
+    if (out_slot) *out_slot = s;
     return true;
 }
 
@@ -1480,15 +1481,18 @@ void** __fastcall h_wrap_lookup(uint8_t* self, void*, void** out, uint32_t a, ui
     WrapList* w = nullptr;
     for (WrapList& x : g_wraps)
         if (x.owner == self) w = &x;
-    uint32_t n = w ? w->count : 0;
-    ReleaseSRWLockShared(&g_wrap_lock);
-    for (uint32_t i = 0; i < n; i++) {
-        void* found = ((WrapMatch)0x006AF970)(w->items[i], nullptr, a, b);
-        if (found) {
-            *out = found;
-            break;
+    if (w) {
+        for (uint32_t i = 0; i < w->count; i++) {
+            // 0x006AF970 -> 0x006AFAD0 is a pure read-only list search; holding
+            // g_wrap_lock shared prevents UAF/OOB races with acquire/release/clear (#1080).
+            void* found = ((WrapMatch)0x006AF970)(w->items[i], nullptr, a, b);
+            if (found) {
+                *out = found;
+                break;
+            }
         }
     }
+    ReleaseSRWLockShared(&g_wrap_lock);
     return out;
 }
 
@@ -2108,6 +2112,37 @@ void __fastcall h_lod_request(uint8_t* self, void*, uint32_t id)
 // instead; a package whose ID (or +1000/+2000) the archive already has, or
 // whose NONR is larger than the slot buffer the SSLP header gives (+0x08 +
 // 4 * kind), is left out. Its root entries stay (nothing names them).
+bool pkg_uses_lamp_shaders(Pkg* q)
+{
+    if (!q->compressed) {
+        uint32_t v_off[3] = {q->e[0].offset, q->e[1].offset, q->e[2].offset};
+        uint32_t v_sz[3] = {q->e[0].size, q->e[1].size, q->e[2].size};
+        return ssic_optics_pkg_uses_lamp_shaders(q->file, v_off, v_sz);
+    }
+    // DSFZ v1: q->e[k].offset is in the original uncompressed CHNK, not in q->file (#1082).
+    // Inflate each VEHC payload via pkg_read_dsfz and scan it in memory.
+    uint32_t max_unpacked = 0;
+    for (int k = 0; k < 3; k++) {
+        if (q->e[k].size > q->unpacked_size[k]) return true;
+        if (q->unpacked_size[k] > max_unpacked) max_unpacked = q->unpacked_size[k];
+    }
+    if (max_unpacked < 16 || max_unpacked > sizeof g_vehicle_buffer) return true;
+    uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, max_unpacked, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) return true;  // fail closed on OOM
+    bool uses = false;
+    static const uint32_t kOrder[3] = {0, 2, 1};
+    for (uint32_t k : kOrder) {
+        uint32_t got = 0;
+        if (!pkg_read_dsfz(q, k, buf, q->unpacked_size[k], &got) || got < q->e[k].size ||
+            ssic_optics_vehc_mem_uses_lamp_shaders(buf, q->e[k].size)) {
+            uses = true;
+            break;
+        }
+    }
+    VirtualFree(buf, 0, MEM_RELEASE);
+    return uses;
+}
+
 static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
 {
     uint8_t* p = (uint8_t*)h_ptr(reader, nullptr, index);
@@ -2158,9 +2193,7 @@ static void sslp_load_packages(uint8_t* self, Reader* reader, uint32_t index)
             continue;
         }
         if (!ssic_optics_ready()) {
-            uint32_t v_off[3] = {q->e[0].offset, q->e[1].offset, q->e[2].offset};
-            uint32_t v_sz[3] = {q->e[0].size, q->e[1].size, q->e[2].size};
-            if (ssic_optics_pkg_uses_lamp_shaders(q->file, v_off, v_sz)) {
+            if (pkg_uses_lamp_shaders(q)) {
                 dsf_log("packages: %u (%s): requires custom shaders but SSIC injection failed; left out", q->id,
                         q->path);
                 continue;
@@ -2602,7 +2635,7 @@ void __fastcall h_set_data(Reader* r, void*, uint32_t i, void* data, uint32_t si
 {
     void** slot = P(r, i);
     if (*slot) {
-        game_free(*slot);
+        if (E(r, i)->flag != 1) game_free(*slot);
         *slot = nullptr;
         E(r, i)->name_len = 0;
     }
@@ -2661,8 +2694,9 @@ void* __fastcall h_read_entry(Reader* r, void*, uint32_t i, void* buf, int store
         return buf;
     }
     uint32_t gui_idx = 0;
-    if (is_gui_spoi(r, i, &gui_idx)) {
-        bool ok = gui_virtual_read_spoi(gui_idx, (uint8_t*)buf, size);
+    GuiReaderSlot* gui_slot = nullptr;
+    if (is_gui_spoi(r, i, &gui_idx, &gui_slot)) {
+        bool ok = gui_virtual_read_spoi_for(&gui_slot->ext, gui_idx, (uint8_t*)buf, size);
         if (InterlockedIncrement(&g_gui_spoi_reads) <= 16 || !ok)
             dsf_log("gui: served virtual SPOI #%u (root %u, %u bytes, reader %p) %s", gui_idx, i, size, r,
                     ok ? "ok" : "FAILED");
@@ -2894,12 +2928,22 @@ uint32_t __fastcall h_load_mem(Reader* r, void*, uint32_t* p, int flag, int)
 {
     if (p[0] != kCHNK) return 0;
     uint32_t n = p[2];
-    if (n > kInline) {
-        if (n > g_max_entries || !ext_ensure(r, n, r->ptr_count)) {
-            dsf_log("archive: reader %p: in-memory CHNK with %u entries refused (max_entries %u)", r, n,
-                    g_max_entries);
-            return 0;
+    if (n > kInline && (n > g_max_entries || !ext_ensure(r, n, r->ptr_count))) {
+        dsf_log("archive: reader %p: in-memory CHNK with %u entries refused (max_entries %u)", r, n, g_max_entries);
+        return 0;
+    }
+    // Release any prior slots using their old ownership flags BEFORE put_entries overwrites
+    // entries[i].flag and sets the new name_len (#1081).
+    uint32_t old_n = r->count < r->ptr_count ? r->count : r->ptr_count;
+    for (uint32_t i = 0; i < old_n; i++) {
+        void** slot = P(r, i);
+        if (*slot) {
+            if (r->mode == 0 && E(r, i)->flag != 1) game_free(*slot);
+            *slot = nullptr;
         }
+    }
+    for (uint32_t i = old_n; i < r->ptr_count; i++) *P(r, i) = nullptr;
+    if (n > kInline) {
         log_big(r, n, flag ? "parses (borrowed)" : "parses (copied)", _AddressOfReturnAddress());
         // The vanilla pointer-vector resize zeroes the new slots.
         for (uint32_t j = r->ptr_count; j < kInline; j++) r->ptrs[j] = nullptr;
@@ -4652,6 +4696,139 @@ void st_dsfz()
 
     CloseHandle(pkg.file);
     DeleteFileA(path);
+
+    // 5. DSFZ v1 lamp-shader check (#1082): vanilla-only DSFZ package must pass when
+    // SSIC injection failed (!ssic_optics_ready()), while one referencing a custom GPCH fails.
+    {
+        static const uint8_t kVehcVanillaComp[] = {
+            0x73, 0xF6, 0xF0, 0xF3, 0xBE, 0xC0, 0xC0, 0xC0, 0xC0, 0x08, 0xC4, 0xCC, 0x40, 0xEC, 0xEB, 0x12,
+            0xE1, 0xA7, 0xC0, 0x00, 0x02, 0x2C, 0x0C, 0x1B, 0x80, 0xA4, 0x33, 0x50, 0x7E, 0x03, 0x92, 0xBC,
+            0x4B, 0x50, 0x70, 0x00, 0x4C, 0x7E, 0x02, 0x54, 0x7E, 0x02, 0xB2, 0x7E, 0x47, 0x67, 0x7F, 0x98,
+            0x7C, 0x01, 0x54, 0xBE, 0x00, 0x45, 0x3E, 0xC8, 0x19, 0x26, 0x1F, 0x00, 0x95, 0x0F, 0x40, 0x95,
+            0xF7, 0x80, 0xC9, 0x6B, 0x40, 0xC5, 0x91, 0x41, 0x47, 0x79, 0x5A, 0xA8, 0x8B, 0xB1, 0x92, 0x20,
+            0x03, 0x0E, 0x00, 0x00,
+        };
+        static const uint8_t kVehcCustomComp[] = {
+            0x73, 0xF6, 0xF0, 0xF3, 0xBE, 0xC0, 0xC0, 0xC0, 0xC0, 0x08, 0xC4, 0xCC, 0x40, 0xEC, 0xEB, 0x12,
+            0xE1, 0xA7, 0xC0, 0x00, 0x02, 0x2C, 0x0C, 0x1B, 0x80, 0xA4, 0x33, 0x50, 0x7E, 0x03, 0x92, 0xBC,
+            0x4B, 0x50, 0x70, 0x00, 0x4C, 0x7E, 0x02, 0x54, 0x7E, 0x02, 0xB2, 0x7E, 0x47, 0x67, 0x7F, 0x98,
+            0x7C, 0x01, 0x54, 0xBE, 0x00, 0x45, 0x3E, 0xC8, 0x19, 0x26, 0x1F, 0x00, 0x95, 0x0F, 0x40, 0x95,
+            0xF7, 0x80, 0xC9, 0x6B, 0x40, 0xC5, 0x91, 0x81, 0xC9, 0x02, 0x95, 0x0F, 0x29, 0x0C, 0xB8, 0x01,
+            0x00,
+        };
+        auto check_dsfz_lamp = [&](const char* fname, const uint8_t* comp, uint32_t clen, uint32_t crc, bool expect) {
+            char p2[MAX_PATH];
+            GetTempPathA(sizeof p2, p2);
+            strcat_s(p2, fname);
+            uint8_t fb[512] = {};
+            DsfzHeader h2 = {kDSFZ, kDsfzVersion, kDsfzCodecDeflate, 3, 3, 0,
+                             sizeof(DsfzHeader) + 3 * sizeof(DsfzEntry), 3 * 28};
+            memcpy(fb, &h2, sizeof h2);
+            uint32_t coff = h2.vsct_offset + h2.vsct_size;
+            memcpy(fb + coff, comp, clen);
+            DsfzEntry d2[3] = {};
+            for (int k = 0; k < 3; k++) {
+                // Intentionally set uncompressed CHNK offsets past the DSFZ file size.
+                d2[k].chnk.offset = 0x10000 + k * 0x1000;
+                d2[k].chnk.size = 208;
+                d2[k].chnk.tag = kVEHC;
+                d2[k].chnk.align_log2 = 4;
+                d2[k].stored_offset = coff;
+                d2[k].stored_size = clen;
+                d2[k].unpacked_size = 208;
+                d2[k].crc32 = crc;
+            }
+            memcpy(fb + sizeof h2, d2, sizeof d2);
+            HANDLE fh = CreateFileA(p2, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            DWORD nw = 0;
+            ST_CHECK(fh != INVALID_HANDLE_VALUE && WriteFile(fh, fb, coff + clen, &nw, nullptr) && nw == coff + clen);
+            if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+            Pkg p = {};
+            p.id = 709;
+            strcpy_s(p.path, p2);
+            ST_CHECK(pkg_open(&p) && p.compressed);
+            ST_CHECK(pkg_uses_lamp_shaders(&p) == expect);
+            CloseHandle(p.file);
+            DeleteFileA(p2);
+        };
+        check_dsfz_lamp("dsfforza-st-dsfz-van.sp", kVehcVanillaComp, sizeof kVehcVanillaComp, 0xDE25BE0Cu, false);
+        check_dsfz_lamp("dsfforza-st-dsfz-cus.sp", kVehcCustomComp, sizeof kVehcCustomComp, 0x3924DF0Bu, true);
+    }
+
+    // 6. h_set_data and h_load_mem on borrowed (flag == 1) slots (#1081): reusing a Reader
+    // via h_load_mem must neither pass borrowed pointers to game_free nor wipe the new name_len.
+    {
+        uint8_t mem1[0x60] = {}, mem2[0x60] = {};
+        auto build_mem = [](uint8_t* m, const char* nm, uint8_t nlen) {
+            *(uint32_t*)(m + 0) = kCHNK;
+            *(uint32_t*)(m + 4) = 0x60;
+            *(uint32_t*)(m + 8) = 1;
+            *(uint32_t*)(m + 12) = 3;
+            Entry e = {tag4('T', 'E', 'S', 'T'), 0x30, 0, nlen, 4, 0, 16};
+            memcpy(m + 16, &e, sizeof e);
+            memcpy(m + 0x30, "0123456789ABCDEF", 16);
+            memcpy(m + 0x40, nm, nlen);
+        };
+        build_mem(mem1, "OLDNAME", 7);
+        build_mem(mem2, "NEWNAME!", 8);
+        Reader* rr = (Reader*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Reader));
+        ST_CHECK(rr != nullptr);
+        if (rr) {
+            ST_CHECK(h_load_mem(rr, nullptr, (uint32_t*)mem1, 1, 0) == 1);
+            ST_CHECK(E(rr, 0)->flag == 1 && E(rr, 0)->name_len == 7 && *P(rr, 0) == mem1 + 0x30);
+            // Direct h_set_data on a borrowed slot must not call game_free on mem1 + 0x30.
+            uint8_t stack_buf[16] = {};
+            h_set_data(rr, nullptr, 0, stack_buf, sizeof stack_buf, 1, 16);
+            ST_CHECK(*P(rr, 0) == stack_buf && E(rr, 0)->flag == 1);
+            // Re-loading the same Reader via h_load_mem must not free stack_buf and must keep name_len == 8.
+            ST_CHECK(h_load_mem(rr, nullptr, (uint32_t*)mem2, 1, 0) == 1);
+            ST_CHECK(E(rr, 0)->flag == 1 && E(rr, 0)->name_len == 8 && *P(rr, 0) == mem2 + 0x30);
+            char got_nm[32] = {};
+            h_name(rr, nullptr, 0, got_nm);
+            ST_CHECK(strcmp(got_nm, "NEWNAME!") == 0);
+            HeapFree(GetProcessHeap(), 0, rr);
+        }
+    }
+
+    // 7. h_wrap_lookup (#1080): exercises the locked lookup loop against Driver.exe's real 0x006AF970.
+    {
+        static uint8_t fake_prov[0x100];
+        static uint8_t fake_wrap[0x640];
+        static uint8_t fake_node[0x20];
+        memset(fake_prov, 0, sizeof fake_prov);
+        memset(fake_wrap, 0, sizeof fake_wrap);
+        memset(fake_node, 0, sizeof fake_node);
+        // WrapMatch (0x006AF970 -> 0x006AFAD0) searches sorted intrusive list at wrap+8, sentinel at wrap+0x618.
+        uint8_t* sentinel = fake_wrap + 0x618;
+        *(uint8_t**)(sentinel + 0) = fake_node;
+        *(uint8_t**)(sentinel + 4) = fake_node;
+        *(uint8_t**)(fake_node + 0) = sentinel;
+        *(uint8_t**)(fake_node + 4) = sentinel;
+        *(uint32_t*)(fake_node + 8) = 0x11223344u;
+        *(uint32_t*)(fake_node + 12) = 0x55667788u;
+        *(void**)(fake_node + 16) = (void*)0x12345678;
+
+        void* items[1] = {fake_wrap};
+        AcquireSRWLockExclusive(&g_wrap_lock);
+        WrapList* wl = wraps_of(fake_prov);
+        if (wl) {
+            wl->items = items;
+            wl->count = 1;
+            wl->cap = 1;
+        }
+        ReleaseSRWLockExclusive(&g_wrap_lock);
+
+        void* found = nullptr;
+        h_wrap_lookup(fake_prov, nullptr, &found, 0x11223344u, 0x55667788u);
+        ST_CHECK(found == (void*)0x12345678);
+        h_wrap_lookup(fake_prov, nullptr, &found, 0x99999999u, 0x55667788u);
+        ST_CHECK(found == nullptr);
+
+        AcquireSRWLockExclusive(&g_wrap_lock);
+        if (wl) *wl = WrapList{};
+        ReleaseSRWLockExclusive(&g_wrap_lock);
+    }
+
     printf("archive DSFZ selftest: %d failures\n", g_st_fail - before);
 }
 

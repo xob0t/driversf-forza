@@ -1609,6 +1609,16 @@ bool install_groups(int groups)
     return true;
 }
 
+void clamp_window_margins(int back, int ahead, int* out_back, int* out_ahead)
+{
+    if (back < 0) back = 0;
+    if (back > kWindowCards - 2) back = kWindowCards - 2;
+    if (ahead < 0) ahead = 0;
+    if (back + ahead > kWindowCards - 2) ahead = kWindowCards - 2 - back;
+    *out_back = back;
+    *out_ahead = ahead;
+}
+
 }  // namespace
 
 void mod_garage_init()
@@ -1638,11 +1648,8 @@ void mod_garage_init()
         int cars = cfg_int("garage", "max_cars", kExtMax);
         g_max_cars = cars < kGroupCars ? kGroupCars : (cars > kExtMax ? kExtMax : cars);
         g_menu_debug = cfg_bool("garage", "menu_debug", false);
-        g_margin_back = cfg_int("garage", "window_back", 2);
-        g_margin_ahead = cfg_int("garage", "window_ahead", 8);
-        if (g_margin_back < 0) g_margin_back = 0;
-        if (g_margin_ahead < 0) g_margin_ahead = 0;
-        if (g_margin_back + g_margin_ahead > kWindowCards - 2) g_margin_ahead = kWindowCards - 2 - g_margin_back;
+        clamp_window_margins(cfg_int("garage", "window_back", 2), cfg_int("garage", "window_ahead", 8),
+                             &g_margin_back, &g_margin_ahead);
         int max_cars = g_max_cars;
         g_max_cars = kGroupCars;   // until the window is in
         g_garage_active = install_list();
@@ -1722,6 +1729,16 @@ int mod_garage_keys_selftest()
     fails += all != (int)(sizeof g_keys / sizeof g_keys[0]);
     memcpy(g_keys, keys, sizeof keys);
     g_keys_n = keys_n;
+    // Margins must always stay non-negative and sum to at most kWindowCards - 2 (#1084).
+    int mb = -1, ma = -1;
+    clamp_window_margins(25, 8, &mb, &ma);
+    fails += mb != kWindowCards - 2 || ma != 0;
+    clamp_window_margins(-5, 25, &mb, &ma);
+    fails += mb != 0 || ma != kWindowCards - 2;
+    clamp_window_margins(10, 10, &mb, &ma);
+    fails += mb != 10 || ma != kWindowCards - 12;
+    fails += g_margin_back < 0 || g_margin_back > kWindowCards - 2;
+    fails += g_margin_ahead < 0 || g_margin_back + g_margin_ahead > kWindowCards - 2;
     if (fails) printf("garage keys selftest: %d failures\n", fails);
     return fails;
 }

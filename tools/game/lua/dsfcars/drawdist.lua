@@ -478,6 +478,14 @@ function M.step()
 			setLod(type(OPTIONS.lod) == "table" and OPTIONS.lod or HIGH)
 			flares(FLARE_DEFAULT)
 			pcall(removeUserUpdateFunction, "dsfforza_drawdist_pin")
+			pcall(removeUserUpdateFunction, "dsfforza_drawdist")
+			for _, c in ipairs(state.cars or {}) do
+				if c.gv ~= nil then
+					pcall(function() c.gv:delete() end)
+					pcall(GameVehicleResource.destroy, c.gv)
+				end
+			end
+			state.cars = {}
 			log(string.format("id %d: done", state.id))
 			return true
 		end

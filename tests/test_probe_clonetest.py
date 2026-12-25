@@ -290,3 +290,140 @@ def test_fallback_without_atlas_is_deterministic():
     assert [p[0] for p in poses] == [266, 248], (poses, out)
     # Car 1 at (0,0,0) heading 0 -> car 2 at (0,0,25) heading 0 via GameVehicleResource.create.
     assert poses[1] == (248, 0.0, 0.0, 25.0, 0.0), poses
+
+
+def test_lightstest_finish_cleans_front_copy_and_place_callback():
+    """lightstest.lua finish() must delete state.front even when state.rear is nil, and stop placeFrame (#1085)."""
+    lua = lua51.LuaRuntime(unpack_returned_tuples=True)
+    g = lua.globals()
+    g.print = lambda *_a: None
+    loader = lua.execute(LOADER)
+    sync = [0]
+
+    def user_open(name):
+        if str(name) == f"dsfcars{BS}lightsync.lua":
+            return True, lua.eval(f"{{ phase = {sync[0]} }}")
+        path = LUA_DIR / str(name).replace(BS, "/")
+        return loader(path.read_text(encoding="utf-8"), str(name)) if path.exists() else (False, "missing")
+
+    g.user_open = user_open
+    lua.execute("""
+    updates = {}
+    addUserUpdateFunction = function(name, fn) updates[name] = fn end
+    removeUserUpdateFunction = function(name) updates[name] = nil end
+    vec = { vector = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end }
+    setYRotation = function(h)
+      return {
+        [0] = vec.vector(math.cos(h), 0, -math.sin(h), 0),
+        [1] = vec.vector(0, 1, 0, 0),
+        [2] = vec.vector(math.sin(h), 0, math.cos(h), 0),
+        [3] = vec.vector(0, 0, 0, 1),
+      }
+    end
+    spoolsystem = { IsLocationResident = function() return true end }
+    ParkedVehicles = { SetEnabled = function() end }
+    spawn_n = 0
+    deleted = {}
+    GameVehicleResource = {
+      setLights = function() end,
+      getLightTypeBrightness = function() return 1 end,
+      ClearAreaOfVehicles = function() end,
+      destroy = function(v) table.insert(deleted, "destroy:" .. v.tag) end,
+      create = function()
+        spawn_n = spawn_n + 1
+        if spawn_n == 1 then return nil end  -- rear copy fails, front copy succeeds
+        local v = { tag = "front", delete = function(self) table.insert(deleted, "delete:" .. self.tag) end }
+        return v
+      end,
+    }
+    """)
+    ok, mod = user_open(f"dsfcars{BS}lightstest.lua")
+    assert ok, mod
+    # Loading lightstest.lua alone must not register dsfforza_lights_place until start().
+    assert g.updates["dsfforza_lights_place"] is None
+    player_car = lua.eval("{ position = { x = 0, y = 0, z = 0 } }")
+    mod.start(266, player_car, None)
+    assert g.updates["dsfforza_lights_place"] is not None
+    # Run 90 placeFrame ticks so placement completes and spawns rear (nil) + front (valid).
+    for _ in range(95):
+        g.updates["dsfforza_lights_place"]()
+    sync[0] = -1
+    assert mod.step() is True
+    assert g.updates["dsfforza_lights_place"] is None
+    deleted = list(g.deleted.values())
+    assert "delete:front" in deleted or "destroy:front" in deleted, deleted
+
+
+def test_drawdist_cleanup_removes_callbacks_and_lineup_cars():
+    """drawdist.lua M.step() on sync < 0 must remove dsfforza_drawdist and delete lineup cars (#1085)."""
+    for mode in ("lineup", "traffic"):
+        lua = lua51.LuaRuntime(unpack_returned_tuples=True)
+        g = lua.globals()
+        g.print = lambda *_a: None
+        loader = lua.execute(LOADER)
+        sync = [0]
+
+        def user_open(name, _mode=mode, _sync=sync, _lua=lua, _loader=loader):
+            s = str(name)
+            if s == f"dsfcars{BS}ddconfig.lua":
+                return True, _lua.eval(
+                    f'{{ mode = "{_mode}", distances = {{ 12, 24 }}, settle = 1, park = 1, travel = 0 }}'
+                )
+            if s == f"dsfcars{BS}lightsync.lua":
+                return True, _lua.eval(f"{{ phase = {_sync[0]} }}")
+            path = LUA_DIR / s.replace(BS, "/")
+            return _loader(path.read_text(encoding="utf-8"), s) if path.exists() else (False, "missing")
+
+        g.user_open = user_open
+        lua.execute("""
+        updates = {}
+        addUserUpdateFunction = function(name, fn) updates[name] = fn end
+        removeUserUpdateFunction = function(name) updates[name] = nil end
+        vec = { vector = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end }
+        setYRotation = function(h)
+          return {
+            [0] = vec.vector(math.cos(h), 0, -math.sin(h), 0),
+            [1] = vec.vector(0, 1, 0, 0),
+            [2] = vec.vector(math.sin(h), 0, math.cos(h), 0),
+            [3] = vec.vector(0, 0, 0, 1),
+          }
+        end
+        Imposters = { GetISystems = function() return {} end }
+        performance = {
+          GetEnableShaderLOD = function() return true end,
+          GetLODThreshold = function() return 0 end,
+          SetLODThreshold = function() end,
+        }
+        Sfx = { DRLFlareScale = function() end, DRLFlareTransparency = function() end, DRLFlareBrightness = function() end }
+        civilianTraffic = { setTrafficOnOff = function() end }
+        ParkedVehicles = { SetEnabled = function() end }
+        InterestingVehicleManager = { Enable = function() end }
+        deleted = 0
+        GameVehicleResource = {
+          ClearAreaOfVehicles = function() end,
+          setLights = function() end,
+          vehiclesInArea = function() return {} end,
+          destroy = function() end,
+          create = function()
+            return { position = vec.vector(0, 0, 0, 1), delete = function() deleted = deleted + 1 end }
+          end,
+        }
+        """)
+        ok, mod = user_open(f"dsfcars{BS}drawdist.lua")
+        assert ok, mod
+        mod.configure({})
+        player_car = lua.eval("{ position = vec.vector(0, 0, 0, 1) }")
+        mod.start(266, player_car)
+        if mode == "lineup":
+            assert g.updates["dsfforza_drawdist_pin"] is not None
+            assert mod.step() is False  # becomes ready at settle=1
+        else:
+            assert g.updates["dsfforza_drawdist"] is not None
+            g.updates["dsfforza_drawdist"]()  # travel=0, park=1 -> done=true
+            assert mod.step() is False  # readyPrinted=true
+        sync[0] = -1
+        assert mod.step() is True
+        assert g.updates["dsfforza_drawdist_pin"] is None, mode
+        assert g.updates["dsfforza_drawdist"] is None, mode
+        if mode == "lineup":
+            assert g.deleted == 2, g.deleted

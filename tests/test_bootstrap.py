@@ -149,3 +149,44 @@ def test_the_collector_restarts_when_a_user_file_raises():
             bootstrap.name,
             events,
         )
+
+
+def test_nested_user_open_keeps_gc_stopped_until_outer_returns():
+    """Inner user_open calls must not restart the Lua GC while the outer user_open is still running (#1085)."""
+    for bootstrap in (BOOTSTRAP, TEST_BOOTSTRAP):
+        lua = lua51.LuaRuntime(unpack_returned_tuples=True)
+        g = lua.globals()
+        g.print = lambda *_a: None
+        lua.execute("log = {}")
+        loader = lua.execute(
+            "return function(src, name) local fn, err = loadstring(src, name) "
+            "if not fn then return false, err end local ok, v = pcall(fn) "
+            "if not ok then return false, v end return true, v end"
+        )
+        files = {
+            f"dsfcars{BS}register.lua": (
+                "table.insert(log, 'outer_start')\nuser_open('inner.lua')\ntable.insert(log, 'outer_after_inner')\n"
+            ),
+            "inner.lua": "table.insert(log, 'inner')\nreturn { ok = true }\n",
+        }
+        g.py_user_open = lambda name, _loader=loader, _files=files: (
+            _loader(_files[str(name)], str(name)) if str(name) in _files else (False, "missing")
+        )
+        lua.execute("user_open = function(name) return py_user_open(name) end")
+        lua.execute(
+            "collectgarbage = (function(gc) return function(what, ...) "
+            "if what == 'stop' or what == 'restart' then table.insert(log, 'gc_' .. what) end "
+            "return gc(what, ...) end end)(collectgarbage)"
+        )
+        g.py_exists = lambda name, _files=files: str(name) in _files
+        lua.execute("user_fileExists = function(name) return py_exists(name) end")
+        ok, boot = loader(bootstrap.read_text(encoding="utf-8"), "bootstrap.lua")
+        assert ok, boot
+        boot.Launch()
+        log = list(g.log.values())
+        # Outer register.lua stops GC once before outer_start and restarts only after outer_after_inner.
+        idx_start = log.index("outer_start")
+        idx_after = log.index("outer_after_inner")
+        assert log[idx_start - 1] == "gc_stop", (bootstrap.name, log)
+        assert "gc_restart" not in log[idx_start : idx_after + 1], (bootstrap.name, log)
+        assert log[idx_after + 1] == "gc_restart", (bootstrap.name, log)

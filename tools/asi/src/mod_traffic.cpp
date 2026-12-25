@@ -784,6 +784,7 @@ void __fastcall apply_traffic_set(uint8_t* s, void*)
                 g_traffic_refs[id] = 0;
                 dsf_log("traffic-guard: retain retiring model %u (%u live refs) across traffic switch", id, refs);
             } else {
+                g_traffic_refs[id] = 0;  // 005A7490 will unload p from +330; don't leave phantom refs (#1084)
                 dsf_log("traffic-guard: resident list full (%u); cannot retain retiring model %u (%u refs)",
                         *(uint32_t*)(s + 0x5AC), id, refs);
             }
@@ -1663,8 +1664,23 @@ int mod_traffic_selftest()
         LIVE_CHECK(unloadOp[2] == 10 && unloadOp[3] == 1 && unloadOp[4] == 1);
         // Clear resets g_traffic_refs.
         LIVE_CHECK(g_traffic_refs[20] == 1);
+        // Drain the queued unload op from model 10 so the next traffic switch runs immediately.
+        *(uint32_t*)(s + 0x9A8) = 0;
+        ((uint32_t*)(s + 0xD94))[0] = ((uint32_t*)(s + 0xD94))[1] = (uint32_t)(s + 0xD94);
+        // When +5A4 is full (count == kNodes), a retiring traffic model with live refs
+        // cannot be moved to +5A4 and is unloaded by 005A7490; its g_traffic_refs must
+        // be reset to 0 so re-entering a later traffic set never leaks a slot (#1084).
+        uint32_t saved_5ac = *(uint32_t*)(s + 0x5AC);
+        *(uint32_t*)(s + 0x5AC) = kNodes;
+        uint32_t setEmpty[1] = {60};
+        ((RequestTraffic)0x005A79F0)(s, setEmpty, 1);
+        *(uint32_t*)(s + 0xDAC) = 0;
+        LIVE_CHECK(!in_traffic_list(s, 20) && g_traffic_refs[20] == 0);
+        *(uint32_t*)(s + 0x5AC) = saved_5ac;
+        LIVE_CHECK(((Request)0x005A7860)(s, 60));
+        LIVE_CHECK(g_traffic_refs[60] == 1);
         ((Clear)0x005A7360)(s);
-        LIVE_CHECK(g_traffic_refs[20] == 0);
+        LIVE_CHECK(g_traffic_refs[60] == 0);
         // 005A6F20 (IsRequestedOrLoaded) sentinel bug fix (005A6F9C cmp eax, edx):
         // when absent from +330/+5A4/+9A0 with current_op (+DA0) == 0, must return
         // false (vanilla 3B C6 returned true and deadlocked 007551CC); when active
