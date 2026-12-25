@@ -12,9 +12,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dsfforza.convert.damage.independent import PanelGroup
+from dsfforza.convert.damage.core import MOUNT_TOUCH
+from dsfforza.convert.damage.independent import PanelGroup, has_structural_owner, native_spoiler_record
 from dsfforza.convert.dsf_common import Placement
-from dsfforza.formats import forza_animation, panel_animation, upvh
+from dsfforza.formats import carbin, forza_animation, panel_animation, upvh
 
 # 00538270 steps at 120 Hz, calling 00889800 -> 008890E0 -> 0087D920 -> 008795C0
 # -> 008788F0 -> 00899E50 once per tick, advancing elapsed by DAT_00DD6D80 (1/120 s).
@@ -184,12 +185,13 @@ def _timing(track: panel_animation.Track) -> Timing | None:
 
 
 def _controller(data: bytes) -> dict[int, Timing] | None:
-    """Native timings bound to the unique role-124 spoiler, or empty dict on a trackless host."""
-    spoilers = [r for r in upvh.parse(data).records if r.type == 1 and r.role == 124]
-    if len(spoilers) != 1:
-        return None
-    spoiler = spoilers[0]
+    """Native timings bound to the unique spoiler owner (role 124, or unique native
+    non-124 aero record such as host 224 rec[3]), or empty dict on a trackless role-124 host."""
+    h = upvh.parse(data)
     animation = panel_animation.read(data)
+    spoiler = native_spoiler_record(h, animation)
+    if spoiler is None:
+        return None
     bound = animation.bindings.get(spoiler.index, range(0))
     if bound and spoiler.hinge < 0:
         return None
@@ -203,6 +205,110 @@ def _controller(data: bytes) -> dict[int, Timing] | None:
             return None
         timings[track.kind] = timing
     return timings
+
+
+def _section_points(sec) -> np.ndarray:
+    """Carbin-metre vertex coordinates referenced by the finest positive LOD (or LOD 0)."""
+    pos_lods = sorted({sub.lod for sub in sec.subsections if sub.lod > 0 and len(sub.tri_array())})
+    if pos_lods:
+        lod = pos_lods[0]
+        pool = sec.lod_vertices
+        tris = [sub.tri_array() for sub in sec.subsections if sub.lod == lod and len(sub.tri_array())]
+    else:
+        pool = getattr(sec, "lod0_vertices", None) or sec.lod_vertices
+        tris = [sub.tri_array() for sub in sec.subsections if sub.lod == 0 and len(sub.tri_array())]
+    if not pool or not tris:
+        return np.empty((0, 3), dtype=np.float64)
+    verts = carbin.pool_arrays(pool)[0]
+    idx = np.unique(np.concatenate(tris))
+    return verts[idx].astype(np.float64)
+
+
+def _contact_score(wing_pts: np.ndarray, target_pts: np.ndarray) -> tuple[int, float]:
+    """`(within_MOUNT_TOUCH_count, -min_distance_m)` matching damage mount rules."""
+    if not len(wing_pts) or not len(target_pts):
+        return (0, -math.inf)
+    lo = wing_pts.min(axis=0) - MOUNT_TOUCH
+    hi = wing_pts.max(axis=0) + MOUNT_TOUCH
+    near = target_pts[((target_pts >= lo) & (target_pts <= hi)).all(axis=1)]
+    if not len(near):
+        return (0, -math.inf)
+    thresh2 = MOUNT_TOUCH * MOUNT_TOUCH
+    hits = 0
+    best2 = math.inf
+    step = max(1, 65536 // len(near))
+    for i in range(0, len(wing_pts), step):
+        diff = wing_pts[i : i + step, None, :] - near[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff).min(axis=1)
+        hits += int((d2 <= thresh2).sum())
+        best2 = min(best2, float(d2.min()))
+    return (hits, -math.sqrt(best2)) if hits else (0, -math.inf)
+
+
+def _mount_role(body, wing_sections: frozenset[str], donor: bytes) -> int | None:
+    """Choose boot (role 5) vs chassis (role 38) from Forza MOUNT_TOUCH (2 cm) contact."""
+    wing_arrs = [_section_points(s) for s in body if s.name in wing_sections]
+    wing_arrs = [a for a in wing_arrs if len(a)]
+    trunk_arrs = [_section_points(s) for s in body if s.name not in wing_sections and s.name.casefold() == "trunk"]
+    trunk_arrs = [a for a in trunk_arrs if len(a)]
+    body_arrs = [_section_points(s) for s in body if s.name not in wing_sections and s.name.casefold() == "body"]
+    body_arrs = [a for a in body_arrs if len(a)]
+    if wing_arrs and trunk_arrs and has_structural_owner(donor, 5):
+        wing_pts = np.vstack(wing_arrs)
+        trunk_score = _contact_score(wing_pts, np.vstack(trunk_arrs))
+        body_score = _contact_score(wing_pts, np.vstack(body_arrs)) if body_arrs else (0, -math.inf)
+        if trunk_score[0] > 0 and trunk_score > body_score:
+            return 5
+    return 38 if has_structural_owner(donor, 38) else None
+
+
+def _wing_owner(donor: bytes, body, wing_sections: frozenset[str]) -> tuple[int, dict[int, Timing]] | None:
+    """Resolve `(owner_role, native_timings)` for a RearWing assembly on `donor`.
+
+    - Unique role-124 or unique native non-124 aero record (e.g. host 224 rec[3]) ->
+      `owner_role=124` (rejecting invalid/unrelated track bindings on that record).
+    - Multiple role-124 records (e.g. host 217) -> rejected (`None`).
+    - No spoiler record (101 trackless no-124 hosts) -> structural owner (`role=5`
+      boot or `role=38` chassis) derived from Forza `MOUNT_TOUCH` contact.
+    """
+    h = upvh.parse(donor)
+    anim = panel_animation.read(donor)
+    spoiler = native_spoiler_record(h, anim)
+    if spoiler is not None:
+        timings = _controller(donor)
+        return (124, timings) if timings is not None else None
+    if any(r.type == 1 and r.role == 124 for r in h.records):
+        return None
+    # Reject ambiguous hosts with multiple non-124 kind-0/1 aero records.
+    if (
+        sum(
+            1
+            for r in h.records
+            if r.type == 1 and (b := anim.bindings.get(r.index)) and all(anim.tracks[i].kind in (0, 1) for i in b)
+        )
+        > 1
+    ):
+        return None
+    role = _mount_role(body, wing_sections, donor)
+    return (role, {}) if role is not None else None
+
+
+def _bone_path(model, mesh: str) -> tuple[str, ...]:
+    parts = tuple(model.meshes[mesh].split("|"))
+    return parts[:-1] if len(parts) >= 2 else parts
+
+
+def _root_ancestor(model, meshes) -> str | None:
+    """Unique drawn mesh whose bone path is a strict prefix of every other drawn wing mesh."""
+    paths = {m: _bone_path(model, m) for m in meshes}
+    if len(paths) < 2:
+        return None
+    roots = [
+        m
+        for m, bp in paths.items()
+        if all(len(bp) < len(other) and other[: len(bp)] == bp for om, other in paths.items() if om != m)
+    ]
+    return roots[0] if len(roots) == 1 else None
 
 
 def _varies(curve) -> bool:
@@ -280,6 +386,7 @@ def _sample_track(
     pivot: np.ndarray,
     *,
     rest_identity: bool = False,
+    parent_mesh: str | None = None,
 ) -> panel_animation.Track | None:
     translations, rotations = [], []
     prev_rv = np.zeros(3)
@@ -292,7 +399,19 @@ def _sample_track(
             translations.append(panel_animation.Key(0.0, 0.0, 0.0, 0.0))
             rotations.append(panel_animation.Key(0.0, 0.0, 0.0, 0.0))
             continue
-        matrix = source.sample(stage.clip, i / timing.ticks)[mesh]
+        sampled = source.sample(stage.clip, i / timing.ticks)
+        matrix = sampled[mesh]
+        if parent_mesh is not None:
+            parent = sampled[parent_mesh]
+            if not np.isfinite(parent).all() or _rotvec(parent) is None:
+                return None
+            # Exact rigid inverse M_parent(t_i)^-1 @ M_child(t_i) so DSF's nested
+            # transform stack (008A3EB5: M_parent @ M_rel) reproduces M_child.
+            rp = parent[:3, :3]
+            inv_parent = np.eye(4)
+            inv_parent[:3, :3] = rp.T
+            inv_parent[:3, 3] = -(rp.T @ parent[:3, 3])
+            matrix = inv_parent @ matrix
         if not np.isfinite(matrix).all() or (rv := _rotvec(matrix)) is None:
             return None
         rv = _align_rotvec(prev_rv, rv)
@@ -415,13 +534,18 @@ def popup_open_transforms(allocation) -> dict[str, np.ndarray]:
 
 
 def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ...]:
-    """Rigid active-aero panel groups on any host with a role-124 spoiler."""
+    """Rigid active-aero panel groups on native spoiler hosts or structural (5/38) fallbacks."""
     plan = stages(source)
-    if not plan or (native := _controller(donor)) is None:
+    if not plan:
         return ()
     pivots = _pivots(source, plan[0].clip.root, body)
     if not pivots:
         return ()
+    wing_sections = frozenset(sec for sec, _ in pivots.values())
+    owner_info = _wing_owner(donor, body, wing_sections)
+    if owner_info is None:
+        return ()
+    owner_role, native = owner_info
     stage_timings: list[tuple[Stage, Timing]] = []
     for stage in plan:
         timing = native.get(stage.kind)
@@ -431,15 +555,35 @@ def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ..
                 return ()
             timing = Timing(ticks, _ZERO_TAIL)
         stage_timings.append((stage, timing))
+    # Reclaim the spoiler owner's own transform slot (Option B) when a multi-part
+    # assembly on a role-124/native owner overflows 32 slots by exactly 1 (e.g.
+    # POR_Panamera_10 8 meshes on host 206 max_slot=24 -> 24 + 7 = 31 < 32), leaving
+    # all existing single-124 multi-part allocations that already fit byte-identical.
+    root_mesh: str | None = None
+    if owner_role == 124 and len(pivots) > 1:
+        max_slot = max(r.slot for r in upvh.parse(donor).records)
+        if max_slot + len(pivots) == 32:
+            root_mesh = _root_ancestor(source.models[plan[0].clip.root], pivots)
+    ordered = [root_mesh, *(m for m in pivots if m != root_mesh)] if root_mesh is not None else list(pivots)
     result = []
-    for mesh, (section, pivot) in pivots.items():
+    for mesh in ordered:
+        section, pivot = pivots[mesh]
+        parent_mesh = root_mesh if (root_mesh is not None and mesh != root_mesh) else None
         tracks = []
         for stage, timing in stage_timings:
-            track = _sample_track(source, stage, timing, mesh, pivot)
+            track = _sample_track(source, stage, timing, mesh, pivot, parent_mesh=parent_mesh)
             if track is None:
                 return ()
             tracks.append(track)
-        result.append(PanelGroup((section,), place.point(pivot), tuple(tracks)))
+        if owner_role != 124:
+            reuse_owner = False
+        elif root_mesh is not None:
+            reuse_owner = mesh == root_mesh
+        else:
+            reuse_owner = True
+        result.append(
+            PanelGroup((section,), place.point(pivot), tuple(tracks), owner_role=owner_role, reuse_owner=reuse_owner)
+        )
     return tuple(result)
 
 

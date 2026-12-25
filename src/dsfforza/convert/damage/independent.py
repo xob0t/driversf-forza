@@ -12,7 +12,7 @@ import numpy as np
 from dsfforza.formats import panel_animation, upvh
 from dsfforza.formats.upvh_writer import Node, Tree
 
-_OWNER_ROLES = frozenset({124, 37})
+_OWNER_ROLES = frozenset({124, 37, 5, 38})
 _SPOILER_KINDS = frozenset({(1,), (0,), (1, 0)})
 _HEADLAMP_KINDS = frozenset({(panel_animation.POPUP_HEADLAMP,), (panel_animation.POPUP_SWAP,)})
 
@@ -48,6 +48,12 @@ def validate_groups(groups: tuple[PanelGroup, ...], body) -> None:
             # enabling kind 0 at 0087D710. Other triggers are outside this path.
             if kinds not in _SPOILER_KINDS or group.vmask != 0xFFFF or not group.needs_hinge:
                 raise ValueError("unsupported panel tracks")
+        elif group.owner_role in (5, 38):
+            # Active rear wing mounted as bodyless hinged children under boot (role 5)
+            # or chassis (role 38) on hosts with no spoiler record (#823). Never reuse
+            # the structural owner so stationary boot/chassis geometry stays intact.
+            if kinds not in _SPOILER_KINDS or group.reuse_owner or group.vmask != 0xFFFF or not group.needs_hinge:
+                raise ValueError("unsupported structural spoiler panel tracks")
         elif group.owner_role == 37:
             # Pop-up / hidden headlamps under front structure (role 37): always
             # bodyless children so stationary front-end geometry stays fixed (#122).
@@ -126,11 +132,103 @@ def _check_animation(expected: upvh.Hierarchy, actual: upvh.Hierarchy) -> None:
         raise ValueError("panel animation changed after allocation; plan lamps after bind_panels")
 
 
-def _spoiler(tree: Tree) -> Node:
-    candidates = [n for n in tree.root.walk() if n.record.type == 1 and n.record.role == 124]
+def native_spoiler_record(h: upvh.Hierarchy, anim: panel_animation.Animation) -> upvh.Record | None:
+    """Resolve the host's native active-aero owner record, or None if absent/ambiguous.
+
+    Primary: unique type-1 role-124 record (47/150 vanilla hosts).
+    Secondary (only when no role-124 record exists): unique type-1 record with non-empty
+    bound kind 0/1 descriptors, own slot/body/collision/hinge, no lod_link, vmask 0xFFFF,
+    boot or chassis parent, and only type-17 light children (uniquely matches vanilla 224
+    record 3 across all 150 hosts).
+    """
+    r124 = [r for r in h.records if r.type == 1 and r.role == 124]
+    if r124:
+        return r124[0] if len(r124) == 1 else None
+    parents = upvh.parents(h)
+    children: list[list[upvh.Record]] = [[] for _ in h.records]
+    for idx, par in enumerate(parents):
+        if par is not None:
+            children[par].append(h.records[idx])
+    candidates = []
+    for r in h.records:
+        if r.type != 1:
+            continue
+        bound = anim.bindings.get(r.index)
+        if not bound or any(anim.tracks[i].kind not in (0, 1) for i in bound):
+            continue
+        par = parents[r.index]
+        if (
+            par is None
+            or h.records[par].type != 1
+            or h.records[par].role not in (5, 38)
+            or r.slot <= 0
+            or r.body < 0
+            or r.collision < 0
+            or r.hinge < 0
+            or r.lod_link >= 0
+            or upvh.read_variant_mask(r.raw) != 0xFFFF
+            or any(c.type != 17 for c in children[r.index])
+        ):
+            continue
+        candidates.append(r)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def has_structural_owner(data: bytes, role: int) -> bool:
+    """Whether `data` has a unique, active, unshared structural owner for role 5 or 38."""
+    if role not in (5, 38):
+        return False
+    h = upvh.parse(data)
+    anim = panel_animation.read(data)
+    candidates = [r for r in h.records if r.type == 1 and r.role == role]
     if len(candidates) != 1:
+        return False
+    r = candidates[0]
+    if r.body < 0 or r.collision < 0 or r.lod_link >= 0 or upvh.read_variant_mask(r.raw) != 0xFFFF:
+        return False
+    if any(x is not r and (x.uid == r.uid or (x.type == 1 and x.model == r.model)) for x in h.records):
+        return False
+    par = upvh.parents(h)[r.index]
+    if par is None:
+        return False
+    parent = h.records[par]
+    if role == 5:
+        return parent.type == 1 and parent.role == 38 and r.index not in anim.bindings
+    return parent.type == 4
+
+
+def _spoiler(tree: Tree, anim: panel_animation.Animation) -> Node:
+    nodes = list(tree.root.walk())
+    r124 = [n for n in nodes if n.record.type == 1 and n.record.role == 124]
+    if len(r124) == 1:
+        node = r124[0]
+    elif len(r124) > 1:
         raise ValueError("expected one spoiler")
-    node = candidates[0]
+    else:
+        candidates = []
+        for idx, n in enumerate(nodes):
+            r = n.record
+            if r.type != 1:
+                continue
+            bound = anim.bindings.get(idx)
+            if not bound or any(anim.tracks[i].kind not in (0, 1) for i in bound):
+                continue
+            if (
+                r.slot <= 0
+                or r.body < 0
+                or n.collision is None
+                or r.hinge < 0
+                or r.lod_link >= 0
+                or upvh.read_variant_mask(r.raw) != 0xFFFF
+                or any(c.record.type != 17 for c in n.children)
+            ):
+                continue
+            par = next((x for x in nodes if n in x.children), None)
+            if par is not None and par.record.type == 1 and par.record.role in (5, 38):
+                candidates.append(n)
+        if len(candidates) != 1:
+            raise ValueError("expected one spoiler")
+        node = candidates[0]
     r = node.record
     if (
         r.slot <= 0
@@ -141,13 +239,36 @@ def _spoiler(tree: Tree) -> Node:
     ):
         raise ValueError("expected independent spoiler leaf with a collision body")
     if any(
-        n is not node and (n.record.uid == r.uid or (n.record.type == 1 and n.record.model == r.model))
-        for n in tree.root.walk()
+        n is not node and (n.record.uid == r.uid or (n.record.type == 1 and n.record.model == r.model)) for n in nodes
     ):
         raise ValueError("shared spoiler part or damage index")
-    parent = next(n for n in tree.root.walk() if node in n.children)
+    parent = next(n for n in nodes if node in n.children)
     if parent.record.type != 1 or parent.record.role not in (5, 38):
         raise ValueError("unsupported spoiler parent")
+    return node
+
+
+def _structural_owner(tree: Tree, role: int, anim: panel_animation.Animation) -> Node:
+    nodes = list(tree.root.walk())
+    candidates = [n for n in nodes if n.record.type == 1 and n.record.role == role]
+    if len(candidates) != 1:
+        raise ValueError(f"expected one structural owner for role {role}")
+    node = candidates[0]
+    r = node.record
+    if r.body < 0 or node.collision is None or r.lod_link >= 0 or upvh.read_variant_mask(r.raw) != 0xFFFF:
+        raise ValueError(f"expected active variant-independent owner with collision body for role {role}")
+    if any(
+        n is not node and (n.record.uid == r.uid or (n.record.type == 1 and n.record.model == r.model)) for n in nodes
+    ):
+        raise ValueError(f"shared part or damage index for role {role}")
+    parent = next(n for n in nodes if node in n.children)
+    if role == 5:
+        if parent.record.type != 1 or parent.record.role != 38:
+            raise ValueError("unsupported boot parent")
+        if nodes.index(node) in anim.bindings:
+            raise ValueError("animated boot cannot host spoiler children")
+    elif parent.record.type != 4:
+        raise ValueError("unsupported chassis parent")
     return node
 
 
@@ -170,11 +291,13 @@ def _front_structure(tree: Tree) -> Node:
     return node
 
 
-def _owner(tree: Tree, role: int) -> Node:
+def _owner(tree: Tree, role: int, anim: panel_animation.Animation) -> Node:
     if role == 124:
-        return _spoiler(tree)
+        return _spoiler(tree, anim)
     if role == 37:
         return _front_structure(tree)
+    if role in (5, 38):
+        return _structural_owner(tree, role, anim)
     raise ValueError(f"unsupported panel owner role {role}")
 
 
@@ -321,16 +444,22 @@ def _child_shares_prev(role: int, role_groups: list[PanelGroup]) -> list[bool]:
     """Per-child flag for whether a new bodyless child shares the preceding visible
     panel-data model (+0x2A) in preorder.
 
-    - Role 124 (reserved empty spoiler owner with zero drawn vertices and only
-      type-17 light children, enforced by ``_spoiler``): every bodyless child
-      immediately follows the owner in preorder and shares the owner's model index,
-      tying its 64-bit visibility bit (008A456B/008A3D6E) and panel-data slot
-      (008A3410) directly to its collision owner without consuming extra < 32 bits.
-    - Role 37 (active front structure with drawn stationary geometry): children do
-      not share role 37's model, but contiguous ``vmask != 0`` siblings of the same
-      mode (e.g. L/R animated ``POPUP_HEADLAMP`` pods) share one bodyless model
-      index while keeping distinct transform slots and hinges; ``POPUP_SWAP``
-      ``DOWN`` (``vmask != 0``) and ``UP`` (``vmask == 0``) stay distinct.
+    - Role 124 (spoiler owner, empty or root-bound with only type-17 light children,
+      enforced by ``_spoiler``): every bodyless child immediately follows the owner
+      in preorder and shares the owner's model index, tying its 64-bit visibility bit
+      (008A456B/008A3D6E) and panel-data slot (008A3410) directly to its collision
+      owner without consuming extra < 32 bits.
+    - Role 5 (boot lid, detachable): bodyless children are inserted immediately after
+      any leading type-17 light children of the boot and share the boot's model index
+      so boot detachment (0089D8F0 -> 008E5F40 clearing bit ``boot.model``) hides the
+      wing in both ``008A3D6E`` (stack loop) and ``008A456B`` (no-stack fast loop,
+      where ``008759FA`` never clears ``body == -1`` model bits), consuming 0 extra
+      visible model bits.
+    - Role 38 (non-detachable chassis) and role 37 (front structure): children sit at
+      the end of the owner's children and cannot share its model, so contiguous
+      ``vmask != 0`` siblings of the same mode share 1 new bodyless visible model index
+      while keeping distinct transform slots and hinges; ``POPUP_SWAP`` ``DOWN``
+      (``vmask != 0``) and ``UP`` (``vmask == 0``) stay distinct.
     """
     flags: list[bool] = []
     prev_key: tuple[int, bool] | None = None
@@ -339,7 +468,7 @@ def _child_shares_prev(role: int, role_groups: list[PanelGroup]) -> list[bool]:
             flags.append(False)
             prev_key = None
             continue
-        if role == 124:
+        if role in (124, 5):
             flags.append(True)
             continue
         key = (group.vmask, any(t.kind == panel_animation.POPUP_SWAP for t in group.tracks))
@@ -348,33 +477,52 @@ def _child_shares_prev(role: int, role_groups: list[PanelGroup]) -> list[bool]:
     return flags
 
 
-def _plan_owners(tree: Tree, parts: list[bytes], groups: tuple[PanelGroup, ...]):
+def _split_role_groups(role: int, role_groups: list[PanelGroup]) -> tuple[PanelGroup | None, list[PanelGroup]]:
+    """Split a role's groups into `(owner_bound_root, bodyless_children)`.
+
+    - Single group with ``reuse_owner=True`` (role 124): binds directly to owner.
+    - Multi-group role 124 with all ``reuse_owner`` equal (legacy default all-True or
+      all-False): leaves owner empty and emits all N groups as children (unchanged).
+    - Multi-group role 124 with exactly one ``reuse_owner=True`` and N-1 ``False``
+      (Option B slot reclamation): binds the root directly to the role-124 owner and
+      emits the remaining N-1 descendants as children under it.
+    """
+    if len(role_groups) == 1 and role_groups[0].reuse_owner:
+        return role_groups[0], []
+    if role == 124 and len(role_groups) > 1:
+        reused = [g for g in role_groups if g.reuse_owner]
+        if len(reused) == 1:
+            return reused[0], [g for g in role_groups if not g.reuse_owner]
+        if 1 < len(reused) < len(role_groups):
+            raise ValueError("at most one panel group may reuse the owner")
+    return None, role_groups
+
+
+def _plan_owners(tree: Tree, parts: list[bytes], groups: tuple[PanelGroup, ...], anim: panel_animation.Animation):
     by_role: dict[int, list[PanelGroup]] = {}
     for group in groups:
         by_role.setdefault(group.owner_role, []).append(group)
-    plan_roles: list[tuple[int, Node, list[PanelGroup], bool, list[bool]]] = []
+    plan_roles: list[tuple[int, Node, PanelGroup | None, list[PanelGroup], list[bool]]] = []
     total_children = 0
     total_added_vis_models = 0
     total_added_models = 0
     total_added_hinges = 0
     for role, role_groups in by_role.items():
-        owner = _owner(tree, role)
+        owner = _owner(tree, role, anim)
         r = owner.record
         if parts.count(r.uid) != 1 or parts[0] == r.uid:
             raise ValueError(f"unresolved owner part for role {role}")
-        reuse = len(role_groups) == 1 and role_groups[0].reuse_owner
-        share_flags = [] if reuse else _child_shares_prev(role, role_groups)
-        count = 0 if reuse else len(role_groups)
-        total_children += count
-        if reuse:
-            total_added_hinges += int(role_groups[0].needs_hinge and r.hinge < 0)
-        else:
-            total_added_hinges += sum(1 for g in role_groups if g.needs_hinge)
-            added_vis = sum(1 for g, sh in zip(role_groups, share_flags, strict=True) if g.vmask != 0 and not sh)
-            added_hid = sum(1 for g in role_groups if g.vmask == 0)
-            total_added_vis_models += added_vis
-            total_added_models += added_vis + added_hid
-        plan_roles.append((role, owner, role_groups, reuse, share_flags))
+        root_group, child_groups = _split_role_groups(role, role_groups)
+        share_flags = _child_shares_prev(role, child_groups)
+        total_children += len(child_groups)
+        if root_group is not None:
+            total_added_hinges += int(root_group.needs_hinge and r.hinge < 0)
+        total_added_hinges += sum(1 for g in child_groups if g.needs_hinge)
+        added_vis = sum(1 for g, sh in zip(child_groups, share_flags, strict=True) if g.vmask != 0 and not sh)
+        added_hid = sum(1 for g in child_groups if g.vmask == 0)
+        total_added_vis_models += added_vis
+        total_added_models += added_vis + added_hid
+        plan_roles.append((role, owner, root_group, child_groups, share_flags))
     return plan_roles, total_children, total_added_vis_models, total_added_models, total_added_hinges
 
 
@@ -386,10 +534,11 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
     if not groups or len(seed) != 4:
         raise ValueError("expected panel groups and a four-byte UID seed")
     h = upvh.parse(data)
+    anim = panel_animation.read(data)
     tree = Tree.decode(data)
     parts = upvh.modl_part_uids(modl)
     plan_roles, total_children, total_added_vis_models, total_added_models, total_added_hinges = _plan_owners(
-        tree, parts, groups
+        tree, parts, groups, anim
     )
 
     # Shader c0..95 (32 transforms), 0088CD89 32-bit variant_initial_mask
@@ -409,7 +558,9 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
 
     # Reserve a separate Builder namespace, independent of wheels, calipers and
     # the full and exterior submodel counters. Keep any existing type-17 light
-    # children first under each owner (append places new type-1 children after).
+    # children first under each owner (append places new type-1 children after;
+    # role 5 inserts right after leading type-17 lights so children share boot's
+    # model index contiguously even when the boot already has a type-1 child).
     ids = Builder(seed[:3] + bytes([seed[3] ^ 0x31]))
     new_nodes: set[Node] = set()
     share_prev: set[Node] = set()
@@ -418,19 +569,18 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
     targets: list[tuple[Node, Node, PanelGroup]] = []
     reserved_owner_nodes: list[Node] = []
 
-    for role, owner, role_groups, reuse, share_flags in plan_roles:
+    for role, owner, root_group, child_groups, share_flags in plan_roles:
         if role == 124:
             reserved_owner_nodes.append(owner)
             reused_owners.append(owner)
-        if reuse:
-            group = role_groups[0]
+        if root_group is not None:
             if owner.record.hinge < 0:
                 owner.record = replace(owner.record, hinge=next_hinge)
                 next_hinge += 1
-            _hinge(owner, group)
-            targets.append((owner, owner, group))
-            continue
-        for group, share in zip(role_groups, share_flags, strict=True):
+            _hinge(owner, root_group)
+            targets.append((owner, owner, root_group))
+        insert_at = sum(1 for c in owner.children if c.record.type == 17) if role == 5 else len(owner.children)
+        for group, share in zip(child_groups, share_flags, strict=True):
             uid = ids.new_uid()
             if uid in parts:
                 raise ValueError("duplicate panel part UID")
@@ -441,7 +591,8 @@ def allocate(data: bytes, modl: bytes, groups: tuple[PanelGroup, ...], seed: byt
                 child.record = replace(child.record, hinge=next_hinge)
                 next_hinge += 1
                 _hinge(child, group)
-            owner.children.append(child)
+            owner.children.insert(insert_at, child)
+            insert_at += 1
             new_nodes.add(child)
             if share:
                 share_prev.add(child)
