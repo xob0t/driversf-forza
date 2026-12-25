@@ -371,6 +371,42 @@ gain 1,890 responding pixels and the CTS-V gains 378 in the 512 by
 244 exterior comparison with all lamps toggled. The Twerkstallion
 stays at zero (`verified/under.log` and `response.log`).
 
+## Illuminating-glass parity and exterior sidemarker covers (#926, confirmed static)
+
+Disassembling `glm_ch1_illuminatingglassCarLightScenario.pc.pso` and
+`glm_ch2_illuminatingglass_ch1maskCarLightScenario.pc.pso` with
+`d3dcompiler_47.dll` confirms the same scalar-emission and transmission
+maths as `glm_ch1_illuminatingglass_ch1mask`:
+
+* `glm_ch2_illuminatingglass_ch1mask` uses the exact same CBMP register
+  offsets (`[0].rgb` tint `421910975`, `[1].rgb` emission `2614023278`,
+  `[3].xy` tiling `4083908582`, `[6].x` min `4148941383`, `[8].w`/`[9].x`
+  gains, `[10].x` offset `1227912096`, `[11].x` lens mask enable `3570293091`,
+  `[11].w` RGB map switch `4285001346`, `[12].x` emissive enable `200487307`).
+* `glm_ch1_illuminatingglass` uses the same parameter hashes shifted by one
+  register where the extra mask is absent (`[0].rgb` tint, `[1].rgb`
+  emission, `[3].xy` tiling, `[5].x` min, `[7].w`/`[8].x` gains, `[9].x`
+  offset, `[10].x` lens mask enable, `[10].z` RGB map switch, `[10].w`
+  emissive enable).
+
+Adding both shaders to `ILLUMINATING_GLASS` extends the black-emission
+passive transmission proof within `PrimaryLights`/`SecondaryLights` to 11
+additional cars (95 draws, including `MIT_EclipseGSX_95`, `BMW_X5M_11` and
+`SUB_WRXSTI_15`).
+
+Outside the two light groups, exterior `BumperF`, `BumperR`, `Fenders`,
+`Doors` and `Platform` `glass*sidemarker*` / `lens*sidemarker*` covers on
+the six `LENS_SHADERS` execute the identical multiplicative `GLASS_TINT`
+pass and often sit directly over newly bound exterior reverse and turn
+emitters (`ALF_4C_14`, `LEX_LFA_10`, `SUB_WRXSTi_08`, `PON_TransAm_73`,
+`OLD_442_69`, `NIS_GTRLM_95`). Routing unmasked `LENS_SHADERS` sidemarker
+covers (`sidemarker_cover` with `not masked_lens(mat)`) to `detail_glass_fh4`
+converts 5,831 exterior draws across the 759-car roster while keeping
+`lamp_cover` and `Sheets.plan` strictly on `PrimaryLights`/`SecondaryLights`
+so zero existing `variable_lenses` or `wrapped_lenses` allocations are
+displaced (verified unchanged on `FOR_FalconXAStreet_72` and `POR_928GTS_93`,
+and 0 masked sidemarkers exist across all 759 stock scenes).
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients

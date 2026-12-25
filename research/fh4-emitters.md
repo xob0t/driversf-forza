@@ -347,3 +347,126 @@ triangles switch from combined type 24 to brake-only type 2. From
 straight behind the brake image is identical and running loses the
 1,000 centre stop pixels. See `out/plate13/{source,platepos,vanilla,
 scope,packed,packed2,views,more}.log`.
+
+## Controller enum table, exterior housings and CarScene typos (#926, confirmed static & runtime)
+
+`ForzaHorizon4.exe` stores the 64-entry light-controller enum table at VA
+`0x145501640` (file offset `0x54ffe40`). Key entries extending the table
+above:
+
+| Scalar index | Enum name (`ForzaHorizon4.exe` VA `0x145501640`) | Mapping / status |
+| ---: | --- | --- |
+| 1 | `Offset_ReverseLightAmount` | `reverse_light` on `SecondaryLights`, `BumperR` and `Platform` |
+| 18 | `Offset_FogLightAmount` | `fogwhite` on `PrimaryLights`, `fogred` on `SecondaryLights` (same `Fog` input as `48`) |
+| 20, 21 | `Offset_RightTurnLightAmount`, `Offset_LeftTurnLightAmount` | `indicator_right` / `indicator_left` on sided light groups, exterior attachments (`BumperF`, `Fenders`, `Doors`, `Platform`), and `Platform` `glm_ch1_illuminatingglass` (`CHE_Corvette_53`) |
+| 37 | `Offset_HighBeamSepAmount` | `oldhead` on `PrimaryLights` |
+| 38 | `Offset_DayTimeRLAmountDay` | `drlwhite` on `PrimaryLights` |
+| 67, 68 | `Offset_SidelightIndicatorLeft`, `Offset_SidelightIndicatorRight` | `slinlorange` / `slinrorange` (`DRL_IND`) on exterior attachments |
+| 70 | `Offset_Null` | No XML rule; evaluates to 0 in FH4; never identifies a turn by itself |
+
+### Derived rules
+
+* **CarScene secondary-light typos**: across all 759 stock player scenes,
+  only `LOT_ExigeS_12` (`SecondayLights`) and `FER_F40Competizione_89`
+  (`Secondaryights`) misspell `SecondaryLights`. Normalising both in
+  `PART_TYPES` restores their rear tail, brake, reverse, fog and cover
+  assignments.
+* **Additional active controller slots and singular `bulb` parts**:
+  `SecondaryLights` index `18` (`FogLightAmount`) shares the `Fog` input
+  with `48` (`fogred`); `PrimaryLights` indices `37` (`HighBeamSepAmount`)
+  and `38` (`DayTimeRLAmountDay`) map to `oldhead` and `drlwhite`.
+  Relaxing `"bulbs"` to `"bulb"` on `gls_ch1glossopacityemissive` and
+  `SIDED` recovers singular bulb meshes such as `headlightllightbulb`
+  (`BMW_2002Turbo_73`) and `foglightbulbl` (`CHE_CorvetteZR1_09`).
+* **Exterior turn and reverse housings**: stock `BumperF`, `Fenders`,
+  `Doors` and `Platform` carry dedicated turn emitters on controllers
+  `20`/`21` (`indicator_right`/`indicator_left`) and `67`/`68`
+  (`slinlorange`/`slinrorange`). Require the part side suffix (`[^|]*([lr])`)
+  to agree with the controller side, which rejects artist-swapped fenders
+  such as `DOD_ChargerRT_69`. Stock `BumperR` and `Platform` carry active
+  `ReverseLightAmount` (`1`) emitters (`reverse_light`). On `CHE_Corvette_53`,
+  `Platform` `glassbodysidemarkerl`/`r` use `glm_ch1_illuminatingglass`
+  with active scalar emission (`[10].w=True`, `[10].z=False`, `[7].w>0`,
+  `[8].x>0`, `[1].rgb>0`) on indices `21`/`20`.
+
+### Roster replay and paired verification (759 player scenes vs `52b9eab6`)
+
+Replaying all 759 stock player scenes on exterior draws (including the
+passive unmasked sidemarker glass covers in `fh4-lenses.md`) changes
+7,092 draws on 494 cars: 1,145 emitter draws, 116 light-group lens draws
+and 5,831 exterior sidemarker lens draws. Every LOD-1 exterior turn
+triangle has strictly negative X on left and positive X on right (0
+violations); every LOD-1 exterior reverse triangle lies behind `z = 0`
+(0 violations); 0 masked sidemarker covers exist.
+
+| Function on at least one source mesh | Before (`52b9eab6`) | After |
+| --- | ---: | ---: |
+| Head | 758 | 758 |
+| Tail | 748 | 750 |
+| Reverse | 531 | 591 |
+| Indicator | 345 | 348 |
+| DRL + indicator (`slinlorange`/`slinrorange`) | 0 | 3 |
+| Both indicator sides (L and R) | 325 | 331 |
+| All four (head, tail, reverse, indicator/DRL+ind) | 284 | 312 |
+| Fog | 172 | 220 |
+| Position | 229 | 230 |
+| Passive lens | 745 | 748 |
+
+Paired builds against `52b9eab6` (`out/verify/before` vs `out/verify/after1`
+and `after2`, all 18 packages passing validation and archive lint):
+
+| Car | `vehc_digest` | Lamps before -> after | Missing functions before -> after |
+| --- | --- | ---: | --- |
+| `LOT_ExigeS_12` | changed | 4 -> 11 | `['indicator', 'reverse', 'tail']` -> `['indicator']` |
+| `FER_F40Competizione_89` | changed | 2 -> 6 | `['indicator', 'reverse', 'tail']` -> `['indicator']` |
+| `ALF_4C_14` | changed | 5 -> 6 | `['indicator', 'reverse']` -> `['indicator']` |
+| `SUB_WRXSTi_08` | changed | 9 -> 11 | `['indicator']` -> `[]` |
+| `PON_TransAm_73` | changed | 6 -> 8 | `['indicator']` -> `['indicator']` (+ `drl_ind` L/R) |
+| `CHE_Corvette_53` | changed | 4 -> 6 | `['indicator', 'reverse']` -> `['reverse']` |
+| `MIT_EclipseGSX_95` | changed | 10 -> 12 | `['reverse']` -> `[]` |
+| `HON_S2000_03` (control) | identical | 7 -> 7 | unchanged |
+| `VW_94_IDR_18` (control) | identical | 2 -> 2 | unchanged |
+
+On `FER_F40Competizione_89`, the emitters and UPVH lamp slots are restored
+while its outer `glassltl`/`glassrtl` covers use `glm_ch1_illuminatingglass_ch1mask`
+with nonzero emission and remain on the open active-emitting-glass path.
+
+### Headless VM runtime verification (`confirmed runtime`)
+
+Merged 5-car archives (`LOT_ExigeS_12`, `ALF_4C_14`, `SUB_WRXSTi_08`,
+`PON_TransAm_73`, `CHE_Corvette_53` on spool IDs 1..5, all 10 archive lints
+passing) run via `run-series.ps1 -Vm -Asi out\asi\dsfcars.asi -Lights
+-ProbeIds '1,2,3,4,5' -Palette 0 -ShotSeconds 3 -WaitSeconds 600`:
+
+* Before: `vm1-20261225-161055` (`stage=finished`, `crashed=False`)
+* After: `vm1-20261225-162148` (`stage=finished`, `crashed=False`)
+
+In-game captures confirm:
+* `LOT_ExigeS_12` (phases `12b`, `13b`, `15b`): restored red LED tail rings,
+  centre high-mounted stop bar, transparent red covers, and white reverse rings.
+* `ALF_4C_14` (`10b`, `15b`, `n3reverse`): opaque lower bumper slabs become
+  transmissive lenses and the right rear bumper reverse lamp illuminates white
+  in reverse gear (`n3reverse`).
+* `PON_TransAm_73` (facing copy, `12b`, `16b`, `17b`): both lower front bumper
+  `slinlorange`/`slinrorange` lamps glow in running (`12b`), and only the
+  commanded left (`16b`) or right (`17b`) side illuminates on indicators.
+* `CHE_Corvette_53` (facing copy, `10b`, `16a`, `17b`): lower front platform
+  turn glass responds on the commanded side alone.
+
+### Remaining open items for `#926`
+
+* **Unbound `Offset_Null` (70) turn surfaces** (`MAZ_RX7_90`,
+  `SUB_Impreza22b_98`, `JAG_IPACE_18` and remaining cars without indicator
+  controllers): their unlabelled turn bulbs/markers bind controller index 70
+  (`Offset_Null`), which produces zero light in FH4 and cannot select a turn
+  on its own.
+* **Active emitting rear/front glass** (`glm_ch1_illuminatingglass*` with
+  nonzero emission, e.g. `FER_F40Competizione_89`, `ASC_KZ1R_12`, Woody,
+  Commodore, Hornet): requires an independent transmissive + emissive cover
+  pass and runtime FH4 blend/constant capture.
+* **Mask-gated light-bucket and 3-channel shaders**
+  (`ch1`/`ch3_nonmetallightbuckets`, `m_ch2normglossalphaemissive` 3-channel
+  branch with `EMISSIVE_ENABLED=False`): black plastic bezels also set
+  `EMISSIVE_ENABLED=True` on `nonmetallightbuckets`, and all 3-channel
+  `m_ch2normglossalphaemissive` draws share default `(32, 69, 0)` indices,
+  so both require illumination mask texture decoding before binding.
