@@ -2095,6 +2095,13 @@ DSFF_API int64_t dsff_zbuffer_fragments(
             }
         }
     }
+    if (width == 0 || height == 0) {
+        *s_out = nullptr;
+        *z_out = nullptr;
+        *u_out = nullptr;
+        *v_out = nullptr;
+        return 0;
+    }
 
     PodBuf<int64_t> ss;
     PodBuf<double> zs;

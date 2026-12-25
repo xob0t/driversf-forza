@@ -5007,6 +5007,8 @@ def emblem_rasterize(
         or ch_c.shape != (n_tris,)
         or nrm_c.shape != (3,)
         or tex_c.ndim != 3
+        or tex_c.shape[0] <= 0
+        or tex_c.shape[1] <= 0
         or tex_c.shape[2] != 4
     ):
         return None

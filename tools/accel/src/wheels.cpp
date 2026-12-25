@@ -536,6 +536,8 @@ struct TurnBvh {
             std::memcpy(leaf_bounds.data + i * 4, src_bounds + static_cast<int64_t>(idx) * 4, 4 * sizeof(double));
             std::memcpy(leaf_tris.data + i * 24, src_tris + static_cast<int64_t>(idx) * 24, 24 * sizeof(double));
         }
+        leaf_bounds.len = n * 4;
+        leaf_tris.len = n * 24;
         root = collapse(bnodes.data, 0);
         cleanup();
         return root != TURN_CHILD_EMPTY;

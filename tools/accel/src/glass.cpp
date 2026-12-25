@@ -763,22 +763,29 @@ DSFF_API int32_t dsff_glass_pane_lift_batch(
                         const int32_t* cjs = row_cjs + s;
                         const int32_t* fls = row_flats + s;
                         const int32_t len = e - s;
-                        // Find closest cj to j via binary search.
-                        const int32_t* it = std::lower_bound(cjs, cjs + len, j);
+                        // Find closest valid cj to j (with Chebyshev distance r >= r_floor).
                         int32_t row_best_r = INT32_MAX;
                         auto consider_pos = [&](int32_t idx_p) {
                             const int32_t dj = std::abs(cjs[idx_p] - j);
                             const int32_t r = di > dj ? di : dj;
                             if (r >= r_floor && r < row_best_r) row_best_r = r;
                         };
-                        if (it < cjs + len) consider_pos(static_cast<int32_t>(it - cjs));
-                        if (it > cjs) consider_pos(static_cast<int32_t>((it - cjs) - 1));
-                        // If di < r_floor, the closest cell with r >= r_floor must have |cj - j| >= r_floor.
-                        if (di < r_floor && row_best_r == INT32_MAX) {
-                            const int32_t* it_hi = std::lower_bound(cjs, cjs + len, j + r_floor);
-                            if (it_hi < cjs + len) consider_pos(static_cast<int32_t>(it_hi - cjs));
-                            const int32_t* it_lo = std::upper_bound(cjs, cjs + len, j - r_floor);
-                            if (it_lo > cjs) consider_pos(static_cast<int32_t>((it_lo - cjs) - 1));
+                        if (di >= r_floor) {
+                            const int32_t* it = std::lower_bound(cjs, cjs + len, j);
+                            if (it < cjs + len) consider_pos(static_cast<int32_t>(it - cjs));
+                            if (it > cjs) consider_pos(static_cast<int32_t>((it - cjs) - 1));
+                        } else {
+                            // di < r_floor, so valid cells must satisfy |cj - j| >= r_floor on either side.
+                            const int64_t j_hi64 = static_cast<int64_t>(j) + static_cast<int64_t>(r_floor);
+                            if (j_hi64 <= INT32_MAX) {
+                                const int32_t* it_hi = std::lower_bound(cjs, cjs + len, static_cast<int32_t>(j_hi64));
+                                if (it_hi < cjs + len) consider_pos(static_cast<int32_t>(it_hi - cjs));
+                            }
+                            const int64_t j_lo64 = static_cast<int64_t>(j) - static_cast<int64_t>(r_floor);
+                            if (j_lo64 >= INT32_MIN) {
+                                const int32_t* it_lo = std::upper_bound(cjs, cjs + len, static_cast<int32_t>(j_lo64));
+                                if (it_lo > cjs) consider_pos(static_cast<int32_t>((it_lo - cjs) - 1));
+                            }
                         }
                         if (row_best_r > min_r) return true;
                         if (row_best_r < min_r) {

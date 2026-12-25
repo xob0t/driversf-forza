@@ -2308,6 +2308,371 @@ class AccelParityTest(unittest.TestCase):
             for k in ref:
                 np.testing.assert_allclose(got[k], ref[k], rtol=0, atol=1e-13)
 
+    def test_ray_hits_bvh_tmax_and_negative_tmin_regressions(self):
+        # Issue #1075: inflated f_tmax must not be reused in certified interior-hit early-out,
+        # and negative t_min / t_max bounds must round conservatively in both SSE2 and AVX2.
+        import subprocess
+        import sys
+
+        def _check_cases():
+            # Winding chosen so n = e1 x e2 = (0, 0, -4), making det = -dot(dir, n) = +4 > 0 (front-facing).
+            tri_past = np.array([[[-1.0, -1.0, 1.0002], [0.0, 1.0, 1.0002], [1.0, -1.0, 1.0002]]], dtype=np.float64)
+            tri_exact = np.array([[[-1.0, -1.0, 1.0], [0.0, 1.0, 1.0], [1.0, -1.0, 1.0]]], dtype=np.float64)
+            tri_in = np.array([[[-1.0, -1.0, 0.9999], [0.0, 1.0, 0.9999], [1.0, -1.0, 0.9999]]], dtype=np.float64)
+            orig = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+            direc = np.array([[0.0, 0.0, 1.0]], dtype=np.float64)
+
+            for comp_dot in (False, True):
+                for two_sided in (False, True):
+                    with _accel.body_sky_bvh_create(tri_past) as bvh:
+                        self.assertFalse(
+                            bool(
+                                bvh.ray_hits(
+                                    orig,
+                                    direc,
+                                    t_min=0.0,
+                                    t_max=1.0,
+                                    two_sided=two_sided,
+                                    compensated_dot=comp_dot,
+                                    inclusive_max=False,
+                                )[0]
+                            )
+                        )
+                        self.assertFalse(
+                            bool(
+                                bvh.ray_hits(
+                                    orig,
+                                    direc,
+                                    t_min=0.0,
+                                    t_max=1.0,
+                                    two_sided=two_sided,
+                                    compensated_dot=comp_dot,
+                                    inclusive_max=True,
+                                )[0]
+                            )
+                        )
+                    with _accel.body_sky_bvh_create(tri_exact) as bvh:
+                        self.assertFalse(
+                            bool(
+                                bvh.ray_hits(
+                                    orig,
+                                    direc,
+                                    t_min=0.0,
+                                    t_max=1.0,
+                                    two_sided=two_sided,
+                                    compensated_dot=comp_dot,
+                                    inclusive_max=False,
+                                )[0]
+                            )
+                        )
+                        self.assertTrue(
+                            bool(
+                                bvh.ray_hits(
+                                    orig,
+                                    direc,
+                                    t_min=0.0,
+                                    t_max=1.0,
+                                    two_sided=two_sided,
+                                    compensated_dot=comp_dot,
+                                    inclusive_max=True,
+                                )[0]
+                            )
+                        )
+                    with _accel.body_sky_bvh_create(tri_in) as bvh:
+                        self.assertTrue(
+                            bool(
+                                bvh.ray_hits(
+                                    orig,
+                                    direc,
+                                    t_min=0.0,
+                                    t_max=1.0,
+                                    two_sided=two_sided,
+                                    compensated_dot=comp_dot,
+                                    inclusive_max=False,
+                                )[0]
+                            )
+                        )
+
+            # Negative t_min / t_max boundaries.
+            tri_neg_out = np.array(
+                [[[-1.0, -1.0, -1.0002], [1.0, -1.0, -1.0002], [0.0, 1.0, -1.0002]]], dtype=np.float64
+            )
+            tri_neg_in = np.array([[[-1.0, -1.0, -0.5], [1.0, -1.0, -0.5], [0.0, 1.0, -0.5]]], dtype=np.float64)
+            tri_neg_past_max = np.array(
+                [[[-1.0, -1.0, -0.2499], [1.0, -1.0, -0.2499], [0.0, 1.0, -0.2499]]], dtype=np.float64
+            )
+            with _accel.body_sky_bvh_create(tri_neg_out) as bvh:
+                self.assertFalse(bool(bvh.ray_hits(orig, direc, t_min=-1.0, t_max=1.0, two_sided=True)[0]))
+            with _accel.body_sky_bvh_create(tri_neg_in) as bvh:
+                self.assertTrue(bool(bvh.ray_hits(orig, direc, t_min=-1.0, t_max=-0.25, two_sided=True)[0]))
+            with _accel.body_sky_bvh_create(tri_neg_past_max) as bvh:
+                self.assertFalse(bool(bvh.ray_hits(orig, direc, t_min=-1.0, t_max=-0.25, two_sided=True)[0]))
+
+        _check_cases()
+
+        # Also exercise the SSE2 QNode/LeafQuad path explicitly via DSFF_ACCEL_NO_AVX2=1.
+        sse2_script = (
+            "import numpy as np; from dsfforza import _accel; "
+            "orig = np.array([[0.0, 0.0, 0.0]], dtype=np.float64); "
+            "d = np.array([[0.0, 0.0, 1.0]], dtype=np.float64); "
+            "t_past = np.array([[[-1.0, -1.0, 1.0002], [1.0, -1.0, 1.0002], [0.0, 1.0, 1.0002]]], dtype=np.float64); "
+            "t_neg_out = np.array([[[-1.0, -1.0, -1.0002], [1.0, -1.0, -1.0002], [0.0, 1.0, -1.0002]]], dtype=np.float64); "
+            "t_neg_in = np.array([[[-1.0, -1.0, -0.5], [1.0, -1.0, -0.5], [0.0, 1.0, -0.5]]], dtype=np.float64); "
+            "t_neg_hi = np.array([[[-1.0, -1.0, -0.2499], [1.0, -1.0, -0.2499], [0.0, 1.0, -0.2499]]], dtype=np.float64); "
+            "assert not _accel.body_sky_bvh_create(t_past).ray_hits(orig, d, t_min=0.0, t_max=1.0, two_sided=True, compensated_dot=True, inclusive_max=False)[0]; "
+            "assert not _accel.body_sky_bvh_create(t_neg_out).ray_hits(orig, d, t_min=-1.0, t_max=1.0, two_sided=True)[0]; "
+            "assert _accel.body_sky_bvh_create(t_neg_in).ray_hits(orig, d, t_min=-1.0, t_max=-0.25, two_sided=True)[0]; "
+            "assert not _accel.body_sky_bvh_create(t_neg_hi).ray_hits(orig, d, t_min=-1.0, t_max=-0.25, two_sided=True)[0]"
+        )
+        env = dict(os.environ, DSFF_ACCEL_NO_AVX2="1")
+        proc = subprocess.run([sys.executable, "-c", sse2_script], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"SSE2 check failed: {proc.stderr}")
+
+    def test_body_sky_deep_onode_stack_regression(self):
+        # Issue #1076: deep nested mesh whose greedy 8-way collapse exceeds 192/256 ONode stack entries.
+        levels = 42
+        per_level = 64
+        tris = np.empty((levels * per_level, 3, 3), dtype=np.float64)
+        idx = 0
+        for d in range(levels):
+            s = 1e6 * (0.78**d)
+            for k in range(per_level):
+                ang = (2.0 * np.pi * k) / per_level
+                cx = s * np.cos(ang)
+                cz = s * np.sin(ang)
+                eps = s * 0.05
+                tris[idx, 0] = [cx, 1.0 + d * 0.01, cz]
+                tris[idx, 1] = [cx + eps, 1.0 + d * 0.01, cz]
+                tris[idx, 2] = [cx, 1.0 + d * 0.01, cz + eps]
+                idx += 1
+        pts = np.array([[0.0, 0.0, 0.0], [1e-3, 0.5, 1e-3]], dtype=np.float64)
+        nrm = np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+        hemi = np.array(
+            [[0.0, 1.0, 0.0], [0.1, 0.99, 0.0], [-0.1, 0.99, 0.0], [0.0, 0.99, 0.1]],
+            dtype=np.float64,
+        )
+        hemi /= np.linalg.norm(hemi, axis=1, keepdims=True)
+        with _accel.body_sky_bvh_create(tris) as bvh:
+            self.assertIsNotNone(bvh)
+            sky = bvh.query(pts, nrm, hemi, 1e-4)
+            self.assertEqual(sky.shape, (2,))
+            self.assertTrue(np.all(np.isfinite(sky)))
+            hits = bvh.ray_hits(
+                np.array([[0.0, 0.0, 0.0], [0.0, 100.0, 0.0]], dtype=np.float64),
+                np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+                two_sided=True,
+            )
+            self.assertEqual(hits.shape, (2,))
+
+    def test_wheel_turn_bvh_large_ray_fallback_regression(self):
+        # Issue #1077-1: TurnBvh::build must set leaf_bounds.len / leaf_tris.len for the ray_mag >= 1e4 fallback.
+        blocker = np.array([[[20000.0, -2.0, -2.0], [20000.0, 2.0, -2.0], [20000.0, 0.0, 2.0]]], dtype=np.float64)
+        far_dummies = np.tile(
+            np.array([[[19990.0, 5.0, 5.0], [19991.0, 5.0, 5.0], [19990.0, 6.0, 5.0]]], dtype=np.float64),
+            (31, 1, 1),
+        )
+        tris32 = np.concatenate([blocker, far_dummies], axis=0)
+        rays = np.array([[19999.0, 0.0, 0.0, 1.0, 0.0]], dtype=np.float64)
+
+        b1_a = wheels._blocked_turn(rays, blocker)
+        b32_a = wheels._blocked_turn(rays, tris32)
+        with _no_accel():
+            b1_p = wheels._blocked_turn(rays, blocker)
+            b32_p = wheels._blocked_turn(rays, tris32)
+        np.testing.assert_allclose(b1_a, b1_p, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(b32_a, b32_p, rtol=0, atol=1e-12)
+        self.assertGreater(float(b32_a[0]), 3.0)
+
+    def test_glass_pane_lift_batch_r_floor_regression(self):
+        # Issue #1077-2: check_row with di < r_floor must search both j + r_floor and j - r_floor unconditionally.
+        # Row 0 has occupied cells cjs = [2, 11, 15] (degenerate at 11, valid at 2 with x=100, valid at 15 with x=200).
+        # Query at (i=0, j=10): r < 4 visits 11 (degenerate) so r_floor advances to 4 and then 5;
+        # cell 15 (dj=5) must win over cell 2 (dj=8).
+        tri_q = np.array(
+            [
+                [[0.0, 2.0], [1.0, 2.0], [0.0, 3.0]],  # tri 0 (valid, cell 2)
+                [[0.0, 11.0], [0.0, 11.0], [0.0, 11.0]],  # tri 1 (degenerate, cell 11)
+                [[0.0, 15.0], [1.0, 15.0], [0.0, 16.0]],  # tri 2 (valid, cell 15)
+            ],
+            dtype=np.float64,
+        )
+        tri_pts = np.array(
+            [
+                [[100.0, 0.0, 0.0], [100.0, 1.0, 0.0], [100.0, 0.0, 1.0]],
+                [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                [[200.0, 0.0, 0.0], [200.0, 1.0, 0.0], [200.0, 0.0, 1.0]],
+            ],
+            dtype=np.float64,
+        )
+        tri_nrm = np.tile(np.array([[[0.0, 0.0, 1.0]]], dtype=np.float64), (3, 3, 1))
+        outward = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        gw, gh = 1, 20
+        c_starts = np.zeros(gw * gh, dtype=np.int32)
+        c_ends = np.zeros(gw * gh, dtype=np.int32)
+        c_tris = np.array([0, 1, 2], dtype=np.int32)
+        for pos, cj in enumerate((2, 11, 15)):
+            c_starts[cj] = pos
+            c_ends[cj] = pos + 1
+        c_ci = np.array([0, 0, 0], dtype=np.int32)
+        c_cj = np.array([2, 11, 15], dtype=np.int32)
+        c_flat = np.array([2, 11, 15], dtype=np.int32)
+        qpts = np.array([[0.5, 10.5]], dtype=np.float64)
+        res = _accel.glass_pane_lift_batch(
+            tri_q,
+            tri_pts,
+            tri_nrm,
+            outward,
+            gw,
+            gh,
+            c_starts,
+            c_ends,
+            c_tris,
+            c_ci,
+            c_cj,
+            c_flat,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            qpts,
+        )
+        self.assertIsNotNone(res)
+        ok, pos_out, _ = res
+        self.assertTrue(bool(ok[0]))
+        self.assertAlmostEqual(float(pos_out[0, 0]), 200.0, places=9)
+
+        # Symmetric case: cjs = [5, 9, 18], degenerate at 9, valid at 5 (x=200, dj=5) and 18 (x=100, dj=8).
+        tri_q_sym = np.array(
+            [
+                [[0.0, 5.0], [1.0, 5.0], [0.0, 6.0]],
+                [[0.0, 9.0], [0.0, 9.0], [0.0, 9.0]],
+                [[0.0, 18.0], [1.0, 18.0], [0.0, 19.0]],
+            ],
+            dtype=np.float64,
+        )
+        tri_pts_sym = np.array(
+            [
+                [[200.0, 0.0, 0.0], [200.0, 1.0, 0.0], [200.0, 0.0, 1.0]],
+                [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                [[100.0, 0.0, 0.0], [100.0, 1.0, 0.0], [100.0, 0.0, 1.0]],
+            ],
+            dtype=np.float64,
+        )
+        c_starts2 = np.zeros(gw * gh, dtype=np.int32)
+        c_ends2 = np.zeros(gw * gh, dtype=np.int32)
+        for pos, cj in enumerate((5, 9, 18)):
+            c_starts2[cj] = pos
+            c_ends2[cj] = pos + 1
+        res2 = _accel.glass_pane_lift_batch(
+            tri_q_sym,
+            tri_pts_sym,
+            tri_nrm,
+            outward,
+            gw,
+            gh,
+            c_starts2,
+            c_ends2,
+            c_tris,
+            c_ci,
+            np.array([5, 9, 18], dtype=np.int32),
+            np.array([5, 9, 18], dtype=np.int32),
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            qpts,
+        )
+        self.assertIsNotNone(res2)
+        self.assertTrue(bool(res2[0][0]))
+        self.assertAlmostEqual(float(res2[1][0, 0]), 200.0, places=9)
+
+    def test_issue_1078_edge_case_regressions(self):
+        import ctypes
+
+        from dsfforza.convert import dsf_materials
+
+        # 1. dsff_zbuffer_fragments: 0-width / 0-height grids must emit 0 fragments (matching Python).
+        pos = np.array([[[-1.0, -1.0, 0.5], [1.0, -1.0, 0.5], [0.0, 2.0, 0.5]]], dtype=np.float64)
+        uvs = np.array([[[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]], dtype=np.float64)
+        for w, h in ((0, 4), (4, 0), (0, 0)):
+            got = _accel.zbuffer_fragments(pos, uvs, 0.0, 0.0, w, h, step_x=1.0, step_y=1.0)
+            self.assertIsNotNone(got)
+            self.assertEqual(len(got[0]), 0)
+            with _no_accel():
+                ref = dsf_materials._zbuffer_fragments(pos, uvs, 0.0, 0.0, w, h, step_x=1.0, step_y=1.0)
+            for a, b in zip(got, ref, strict=True):
+                self.assertTrue(np.array_equal(a, b))
+        bad_pos = pos.copy()
+        bad_pos[0, 0, 0] = np.nan
+        self.assertIsNone(_accel.zbuffer_fragments(bad_pos, uvs, 0.0, 0.0, 0, 4, step_x=1.0, step_y=1.0))
+
+        # 2. dsff_tyre_uvs: negative qu on tread triangles (px < x_min) without C++17 signed-shift UB.
+        tread_tri = np.array([[[-2.0, 0.0, 1.0], [-1.5, 0.1, 1.0], [-1.8, -0.1, 1.0]]], dtype=np.float64)
+        tyre_res = _accel.tyre_uvs(
+            tread_tri,
+            r_in=0.2,
+            r_out=0.5,
+            x_min=0.0,
+            x_max=1.0,
+            tread_edges=np.array([-180.0, 180.0], dtype=np.float64),
+            side_edges=np.array([-180.0, 180.0], dtype=np.float64),
+            tread_uv=(0.0, 1.0, 0.0, 1.0),
+            ring_uv=(0.5, 0.5, 0.1, 0.4),
+        )
+        self.assertIsNotNone(tyre_res)
+        uv_out, qkey_out = tyre_res
+        self.assertTrue(np.all(uv_out[:, 0] < 0.0))
+        self.assertEqual(len(np.unique(qkey_out)), 3)
+
+        # 3. dsff_remap_indices_i32: max_verts = -1 means uncapped (matches geometry.py merge=False).
+        remap = np.full(10, -1, dtype=np.int32)
+        flat_i = np.array([3, 1, 3, 7, 1, 2], dtype=np.int32)
+        remapped = _accel.remap_indices_i32(remap, flat_i, cur_verts=0xFFFF, max_verts=-1)
+        self.assertIsNotNone(remapped)
+        self.assertNotEqual(remapped, -3)
+        out_idx, new_i, first_pos = remapped
+        np.testing.assert_array_equal(new_i, np.array([3, 1, 7, 2], dtype=np.int32))
+        np.testing.assert_array_equal(first_pos, np.array([0, 1, 3, 5], dtype=np.int32))
+        np.testing.assert_array_equal(out_idx, np.array([65535, 65536, 65535, 65537, 65536, 65538], dtype=np.int32))
+
+        # 4. dsff_emblem_rasterize: reject tw <= 0, th <= 0, or NULL tex_rgba cleanly.
+        px_x = np.array([[0.0, 4.0, 0.0]], dtype=np.float64)
+        px_y = np.array([[0.0, 0.0, 4.0]], dtype=np.float64)
+        z2 = np.array([[1.0, 1.0, 1.0]], dtype=np.float64)
+        f_uv = np.array([[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]], dtype=np.float64)
+        f_cn = np.array([[0.0, 0.0, 1.0]], dtype=np.float64)
+        is_chrome = np.array([0], dtype=np.uint8)
+        normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        for bad_shape in ((0, 4, 4), (4, 0, 4), (0, 0, 4)):
+            self.assertIsNone(
+                _accel.emblem_rasterize(
+                    px_x, px_y, z2, f_uv, f_cn, is_chrome, normal, np.empty(bad_shape, dtype=np.uint8), 8, 8, 128
+                )
+            )
+        lib = _accel.load()
+        self.assertIsNotNone(lib)
+        out_rgba = np.empty((8, 8, 4), dtype=np.uint8)
+        out_ndot = np.empty((8, 8), dtype=np.float32)
+        rc_null = lib.dsff_emblem_rasterize(
+            px_x.ctypes.data_as(_accel._C_DBL_P),
+            px_y.ctypes.data_as(_accel._C_DBL_P),
+            z2.ctypes.data_as(_accel._C_DBL_P),
+            f_uv.ctypes.data_as(_accel._C_DBL_P),
+            f_cn.ctypes.data_as(_accel._C_DBL_P),
+            is_chrome.ctypes.data_as(_accel._C_U8_P),
+            1,
+            normal.ctypes.data_as(_accel._C_DBL_P),
+            ctypes.cast(0, _accel._C_U8_P),
+            4,
+            4,
+            8,
+            8,
+            128,
+            out_rgba.ctypes.data_as(_accel._C_U8_P),
+            out_ndot.ctypes.data_as(_accel._C_FLT_P),
+        )
+        self.assertEqual(rc_null, -2)
+
 
 class AccelLoaderTest(unittest.TestCase):
     def tearDown(self):
