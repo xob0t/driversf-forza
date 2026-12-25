@@ -264,7 +264,7 @@ class PrintedDials(unittest.TestCase):
             self.assertEqual(len(sheets.printed_gauges), 2)
             # Chosen image must be t_tweak so both draws match their source texels bit-for-bit.
             self.assertEqual(sheets.images[0, 0].getpixel((17, 2))[1], 66)
-        # If Draw A also covers block 7 (conflict inside footprint, e.g. CHE_CorvetteStingray_67),
+        # If Draw A also covers block 4 (conflict inside footprint, e.g. CHE_CorvetteStingray_67),
         # unification declines and legacy keeps the slot untouched.
         a_conflict = part("Gauges", "car_gauges_diff.swatchbin", uvs=b_uv, faces=[[0, 1, 2]])
         b_conflict = part("Gauges", "lib_gauges_001_diff.swatchbin", uvs=b_uv, faces=[[0, 1, 2]])
@@ -272,6 +272,61 @@ class PrintedDials(unittest.TestCase):
         self.assertFalse(sheets.printed_gauges)
         self.assertTrue(fh4.gauge_art(a_conflict[1].materials[0], sheets))
         self.assertFalse(fh4.gauge_art(b_conflict[1].materials[0], sheets))
+        # Empty GUID string must not unify differing textures.
+        empty_data = {
+            "car_gauges_diff.swatchbin": Obj(buffer=t_base.buffer, guid=""),
+            "lib_gauges_001_diff.swatchbin": Obj(buffer=t_tweak.buffer, guid=""),
+        }
+        a_empty = part("Gauges", "car_gauges_diff.swatchbin", uvs=a_uv, faces=[[0, 1, 2]])
+        b_empty = part("Gauges", "lib_gauges_001_diff.swatchbin", uvs=b_uv, faces=[[0, 1, 2]])
+        self.assertFalse(planned(a_empty, b_empty, data=empty_data).printed_gauges)
+
+    def test_dash_gayge_001_slot_name_blocks_plan_gauges(self):
+        # A Dash int_gauges draw whose own slot name is "gayge_001" owns that ART slot
+        # and cannot be superseded by plan_gauges (no clobber of paths["gayge_001"]).
+        dash = part("Dash", "dash_dial.swatchbin")
+        dash[1].materials[0].name = "gayge_001|gaugepod_a"
+        draw = part("Gauges", "odd.swatchbin")
+        for draws in ((dash, draw), (draw, dash)):
+            sheets = planned(*draws, data={"dash_dial.swatchbin": texture(98), "odd.swatchbin": texture(99)})
+            self.assertFalse(sheets.printed_gauges)
+            self.assertFalse(sheets.images)
+            self.assertEqual(sheets.counts["gayge_001"], 1)
+            sheets.ns["Texture"].from_path.assert_not_called()
+
+    def test_shared_material_dash_siblings_are_admitted_atomically(self):
+        # Two Dash DriverEye int_gauges meshes sharing one material instance must pass
+        # or fail together so an invalid sibling is never promoted via id(mat).
+        dds_half = texture_blocks(
+            [(0, 64, 254, 254), (128, 0, 64, 254), (254, 254, 254, 0), (254, 254, 254, 0)], fmt=98
+        )
+        safe_uv = [(2.6 / 16, 0.75), (5.4 / 16, 0.75), (4.0 / 16, 0.25)]
+        bad_uv = [(9.0 / 16, 0.75), (12.0 / 16, 0.75), (10.5 / 16, 0.25)]
+
+        def make_dash_pair(m2_overrides, *, m2_uv=None):
+            dash = part("Dash", "odd.swatchbin", uvs=safe_uv + (m2_uv or safe_uv))
+            model = dash[1]
+            m1 = model.meshes[0]
+            m2 = Obj(**(vars(m1) | m2_overrides))
+            model.meshes.append(m2)
+            pts = np.zeros((3, 3))
+            model.process_mesh = lambda mesh, a=m1, p=pts: (None, [[0, 1, 2]], p, p, 0 if mesh is a else 3, None)
+            return dash
+
+        for dash, data in (
+            # Oversized sibling UV transform
+            (make_dash_pair({"uv_transforms": [((0, 1), (0, 256))]}), texture(98)),
+            # Non-0x38 sibling render pass
+            (make_dash_pair({"render_pass": 0x11}), texture(98)),
+            # Transparent-footprint sibling mesh
+            (make_dash_pair({}, m2_uv=bad_uv), dds_half),
+        ):
+            draw = part("Gauges", "odd.swatchbin", uvs=safe_uv, faces=[[0, 1, 2]])
+            sheets = planned(draw, dash, data=data)
+            self.assertTrue(fh4.gauge_art(draw[1].materials[0], sheets))
+            self.assertFalse(fh4.gauge_art(dash[1].materials[0], sheets))
+            self.assertEqual(len(sheets.printed_gauges), 1)
+            self.assertEqual(sheets.counts["gayge_001"], 1)
 
     def test_covered_footprint_opacity_accepts_unused_canvas_and_rejects_sampled_alpha(self):
         # 16x4 image: blocks 0..1 (x 0..7) opaque (a=254), blocks 2..3 (x 8..15) transparent (a=0).
@@ -299,6 +354,9 @@ class PrintedDials(unittest.TestCase):
         # Triangle directly over transparent block -> rejected.
         over_zero = part("Gauges", uvs=[(9.0 / 16, 0.75), (12.0 / 16, 0.75), (10.5 / 16, 0.25)], faces=[[0, 1, 2]])
         self.assertIsNone(fh4_dials.decode_face(dds_data, (16, 4), draws=[(over_zero[1], over_zero[1].meshes[0])]))
+        # Huge finite UV that overflows to inf after scaling -> cleanly rejected (no OverflowError).
+        huge = part("Gauges", uvs=[(1e308, 0.75), (1e308, 0.25), (0.5, 0.5)], faces=[[0, 1, 2]])
+        self.assertIsNone(fh4_dials.decode_face(dds_data, (16, 4), draws=[(huge[1], huge[1].meshes[0])]))
 
     def test_joint_gauge_window_unifies_or_rejects_oversize(self):
         a, b = part()[1], part()[1]

@@ -1195,8 +1195,11 @@ class Sheets:
                         existing.add(lens_key(fields))
                     elif tech == "dsf_trim_art" and zero_emission_cover(kind, part, mat):
                         candidates[lens_key(fields)].append((model, mesh, fields[LENS_MASK].path))
-                name = "gayge_001" if gauge_art(mat) else mat.name.lower().split("|")[0]
-                if name == "gayge_001" and not (driver and is_ig and kind in ("Gauges", "Dash")):
+                slot_name = mat.name.lower().split("|")[0]
+                name = "gayge_001" if gauge_art(mat) else slot_name
+                if name == "gayge_001" and (
+                    slot_name == "gayge_001" or not (driver and is_ig and kind in ("Gauges", "Dash"))
+                ):
                     other_gayge = True
                 if opacity := heater_mask(part, mat):
                     paths["heater_mask"].add(opacity.path.casefold())
@@ -1266,8 +1269,9 @@ class Sheets:
         _, x, y, w, h = ART["gayge_001"]
         capacity = (w, h)
         cache = {}
-        primary = gauges if gauges else dash_gauges
-        secondary = dash_gauges if gauges else []
+        primary_ids = {id(mat) for _, _, mat in gauges}
+        primary = [*gauges, *(d for d in dash_gauges if id(d[2]) in primary_ids)] if gauges else list(dash_gauges)
+        secondary = [d for d in dash_gauges if id(d[2]) not in primary_ids] if gauges else []
         image, chosen_path = self._resolve_gauge_group(primary, capacity, cache)
         if image is None:
             return
@@ -1277,8 +1281,11 @@ class Sheets:
                 self.private_gauge = PrivateGauge.from_overflow(primary[0][0], primary[0][1], image, capacity)
             return
         group = list(primary)
+        by_mat = defaultdict(list)
         for draw in secondary:
-            trial = [*group, draw]
+            by_mat[id(draw[2])].append(draw)
+        for mat_draws in by_mat.values():
+            trial = [*group, *mat_draws]
             trial_image, trial_path = self._resolve_gauge_group(trial, capacity, cache)
             if trial_image is None:
                 continue

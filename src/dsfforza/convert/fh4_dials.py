@@ -95,7 +95,10 @@ def _triangle_bilinear_mask(model, mesh, size, *, radius=1.0):
         return None
     w, h = size
     # Undo the reader's V flip into unwrapped source texel coordinates.
-    xy = np.column_stack((uv[:, 0] * w, (1.0 - uv[:, 1]) * h))
+    with np.errstate(over="ignore"):
+        xy = np.column_stack((uv[:, 0] * w, (1.0 - uv[:, 1]) * h))
+    if not np.isfinite(xy).all():
+        return None
     mask = np.zeros((h, w), dtype=bool)
     for a, b, c in xy[tris]:
         _mark_triangle(mask, a, b, c, radius)
@@ -132,7 +135,7 @@ def resolve_shared_face(entries):
     if all(b == raw[0] for b in raw[1:]):
         return entries[0][2]
     guid = entries[0][3]
-    if guid is None or any(g != guid for _, _, _, g in entries):
+    if not guid or any(g != guid for _, _, _, g in entries):
         return None
     arrs = [np.asarray(im) for _, _, im, _ in entries]
     masks = [_triangle_bilinear_mask(m, mesh, size, radius=1.0 + PAD) for m, mesh, _, _ in entries]
