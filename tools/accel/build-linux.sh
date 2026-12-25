@@ -9,7 +9,6 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 SRC_DIR="$SCRIPT_DIR/src"
 OUT_DIR="$REPO_DIR/out/accel"
-OBJ_DIR="$OUT_DIR/obj-linux"
 SO_PATH="$OUT_DIR/libdsff_accel.so"
 
 DEBUG_BUILD=0
@@ -42,8 +41,9 @@ if [ -z "$CXX_BIN" ] || ! command -v "$CXX_BIN" >/dev/null 2>&1; then
     exit 1
 fi
 
-mkdir -p "$OUT_DIR" "$OBJ_DIR"
-rm -f "$OBJ_DIR"/*.o
+mkdir -p "$OUT_DIR"
+OBJ_DIR=$(mktemp -d "$OUT_DIR/.obj-linux.XXXXXX")
+trap 'rm -rf "$OBJ_DIR"' EXIT INT TERM
 
 COMMON_FLAGS="-std=c++17 -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti -fno-fast-math -ffp-contract=off -pthread -Wall"
 if [ "$DEBUG_BUILD" -eq 1 ]; then

@@ -1,2 +1,6 @@
 # Windows command scripts need CRLF line ends in every checkout.
 *.cmd text eol=crlf
+
+# POSIX shell scripts need LF line ends in every checkout.
+*.sh text eol=lf
+

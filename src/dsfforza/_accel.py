@@ -108,7 +108,10 @@ def _default_lib_name() -> str:
 
 
 def _is_linux_lib(path: Path) -> bool:
-    return path.name.lower() == "libdsff_accel.so"
+    name = path.name.lower()
+    if name == "libdsff_accel.so":
+        return True
+    return sys.platform.startswith("linux") and path.suffix.lower() == ".so" and name != "dsff_accel.so"
 
 
 def _display_path(path: Path | None, repo: Path | None = None) -> str:
@@ -259,19 +262,27 @@ def stamp_state(
 
 
 def _free_library(lib: ctypes.CDLL) -> None:
-    """Release a loaded Windows DLL handle so failed/probed files are not left locked."""
+    """Release a loaded accelerator library handle so failed/probed files are not left locked or cached."""
     handle = getattr(lib, "_handle", None)
-    if sys.platform != "win32" or not handle:
+    if not handle:
         return
-    try:
-        from ctypes import wintypes
+    if sys.platform == "win32":
+        try:
+            from ctypes import wintypes
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
-        k32.FreeLibrary.restype = wintypes.BOOL
-        k32.FreeLibrary(wintypes.HMODULE(handle))
-    except (OSError, AttributeError, ValueError):
-        pass
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+            k32.FreeLibrary.restype = wintypes.BOOL
+            k32.FreeLibrary(wintypes.HMODULE(handle))
+        except (OSError, AttributeError, ValueError):
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            import _ctypes
+
+            _ctypes.dlclose(handle)
+        except (ImportError, OSError, AttributeError, ValueError):
+            pass
 
 
 def reset() -> None:

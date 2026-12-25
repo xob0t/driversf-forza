@@ -3515,6 +3515,78 @@ class AccelLoaderTest(unittest.TestCase):
                 self.assertIn("plugin/libdsff_accel.build.json", rel_stale_warn)
                 self.assertNotIn("build-linux.sh", rel_stale_warn)
 
+    def test_linux_custom_accel_path_and_free_library(self):
+        import json
+        import sys as _sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest import mock
+
+        class FakeFn:
+            def __call__(self):
+                return _accel.ABI_VERSION
+
+        class FakeLib:
+            def __init__(self, handle=0):
+                self._handle = handle
+                for name in _accel._SIGNATURES:
+                    setattr(self, name, FakeFn())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            accel_dir = checkout / "tools" / "accel"
+            (accel_dir / "src").mkdir(parents=True)
+            (accel_dir / "src" / "a.cpp").write_bytes(b"int a = 1;\n")
+            (accel_dir / "build-linux.sh").write_bytes(b"#!/usr/bin/env sh\n")
+            linux_digest = _accel.sources_digest(accel_dir, linux=True)
+
+            custom_so = Path(tmp) / "custom" / "my_native_accel.so"
+            custom_so.parent.mkdir(parents=True)
+            custom_so.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+            (custom_so.parent / "libdsff_accel.build.json").write_text(
+                json.dumps(
+                    {
+                        "sources": linux_digest,
+                        "sha256": _accel.sha256_file(custom_so),
+                        "abi": _accel.ABI_VERSION,
+                        "platform": "linux_x86_64",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            _accel.reset()
+            with (
+                mock.patch.dict(os.environ, {"DSFFORZA_ACCEL_PATH": str(custom_so)}, clear=False),
+                mock.patch.object(_accel, "REPO", checkout),
+                mock.patch.object(_accel.ctypes, "CDLL", return_value=FakeLib(handle=0x1234)),
+                mock.patch.object(_accel.sys, "platform", "linux"),
+                mock.patch.object(_accel.platform, "machine", return_value="x86_64"),
+                mock.patch.object(_accel.ctypes, "sizeof", return_value=8),
+            ):
+                os.environ.pop("DSFFORZA_NO_ACCEL", None)
+                self.assertEqual(_accel.stamp_path(custom_so).name, "libdsff_accel.build.json")
+                self.assertEqual(
+                    _accel.stamp_path(custom_so.with_name("dsff_accel.so")).name,
+                    "dsff_accel.wasm.build.json",
+                )
+                self.assertEqual(_accel.check_stamp(custom_so, repo=checkout, abi_ok=True), ("current", ""))
+                self.assertIsNotNone(_accel.load())
+                st = _accel.status()
+                self.assertEqual(st.state, "loaded")
+                self.assertEqual(st.stamp, "current")
+                self.assertEqual(st.path, custom_so)
+                self.assertIsNone(_accel.warning())
+
+                # Verify _free_library invokes _ctypes.dlclose on Linux.
+                closed: list[int] = []
+                fake_ctypes = types.SimpleNamespace(dlclose=closed.append)
+                with mock.patch.dict(_sys.modules, {"_ctypes": fake_ctypes}):
+                    _accel._free_library(FakeLib(handle=0xBEEF))
+                self.assertEqual(closed, [0xBEEF])
+
     def test_build_linux_script_line_endings_and_flags(self):
         script = _accel.REPO / "tools" / "accel" / "build-linux.sh"
         raw = script.read_bytes()
