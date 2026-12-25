@@ -383,7 +383,7 @@ def test_car_entry_dlc_make_from_pack_info_and_windows_basename():
             1,
             "car",
             iso="",
-            package=r"C:\Users\admin\assets\DLC\DBA95078",
+            package=r"C:\nonexistent\assets\DLC\DBA95078",
         )
         with (
             mock.patch.dict(os.environ, {fm4_dlc.ENV: "0"}, clear=False),
@@ -394,7 +394,7 @@ def test_car_entry_dlc_make_from_pack_info_and_windows_basename():
         assert entry["source"]["package"] == "DBA95078"
 
         disc_src = forza_roster.Source(
-            "FH1", "FH1", "media/cars/AST_One77_10.zip", 0, 1, "car", iso=r"C:\Users\admin\assets\Forza.Horizon.iso"
+            "FH1", "FH1", "media/cars/AST_One77_10.zip", 0, 1, "car", iso=r"C:\nonexistent\assets\Forza.Horizon.iso"
         )
         disc_entry = port_car.car_entry("AST_One77_10", 2010, "FH1", disc_src, cache, 305, 266, "Desanne", {}, isos=[])
         assert disc_entry["source"]["iso"] == "Forza.Horizon.iso"
@@ -602,7 +602,9 @@ def test_port_car_load_roster_for_main_modes():
             mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(port_car, "roster", side_effect=AssertionError("must not call roster")),
         ):
+            os.environ.pop(fm4_dlc.ENV, None)
             isos, cars = port_car._load_roster_for_main(args_co)
+            assert not fm4_dlc.enabled()
         assert isos == [] and "vw_sciroccogt_09" in cars
 
         # Explicit --cache-only with empty cache raises SystemExit.
@@ -615,10 +617,13 @@ def test_port_car_load_roster_for_main_modes():
         # Auto-fallback when default_images() is empty and cache has cars.
         args_auto = SimpleNamespace(cache=cache, iso=None, cache_only=False)
         with (
+            mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(port_car, "default_images", return_value=[]),
             mock.patch.object(port_car, "roster", side_effect=AssertionError("must not call roster")),
         ):
+            os.environ.pop(fm4_dlc.ENV, None)
             isos2, cars2 = port_car._load_roster_for_main(args_auto)
+            assert not fm4_dlc.enabled()
         assert isos2 == [] and "vw_sciroccogt_09" in cars2 and args_auto.cache_only is True
 
         # Normal ISO mode calls roster(isos) directly.
@@ -628,3 +633,45 @@ def test_port_car_load_roster_for_main_modes():
             isos3, cars3 = port_car._load_roster_for_main(args_iso)
         assert isos3 == [fake_iso] and "ok" in cars3
         mock_roster.assert_called_once_with([fake_iso])
+
+
+def test_open_pack_reuse_isolates_carstore_in_cache_only_mode():
+    """Cache-only builds keep local pack reuse (--resume/--reuse) but pass store=None to
+    PackReuse so text-badge logos/pictures cannot poison the shared carstore for ISO builds."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dsf = root / "dngvehicles.sp"
+        dsf.write_bytes(b"vanilla")
+        out_dir = root / "build"
+        prior = root / "prior"
+        out_dir.mkdir()
+        prior.mkdir()
+        fake_store = object()
+        fake_reuse = SimpleNamespace(sources=[prior])
+
+        args_co = SimpleNamespace(
+            no_pack_reuse=False,
+            cache_only=True,
+            id_policy="asi",
+            gui=True,
+            wide_glyphs=False,
+            no_archive=False,
+            iso=None,
+        )
+        pack_co = port_batch.open_pack_reuse(args_co, dsf, out_dir, 1100, fake_reuse, fake_store)
+        assert pack_co is not None
+        assert pack_co.store is None
+        assert pack_co.settings["discs"] == []
+
+        args_iso = SimpleNamespace(
+            no_pack_reuse=False,
+            cache_only=False,
+            id_policy="asi",
+            gui=True,
+            wide_glyphs=False,
+            no_archive=False,
+            iso=[],
+        )
+        pack_iso = port_batch.open_pack_reuse(args_iso, dsf, out_dir, 1100, fake_reuse, fake_store)
+        assert pack_iso is not None
+        assert pack_iso.store is fake_store

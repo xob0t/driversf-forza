@@ -2420,7 +2420,10 @@ def _load_roster_for_main(args) -> tuple[list[Path], dict]:
     if not isos:
         cached = scan_cache(args.cache)
         if cached:
+            from dsfforza.build import fm4_dlc
+
             args.cache_only = True
+            fm4_dlc.disable()
             return [], cached
     cars, _ = roster(isos)
     return isos, cars

@@ -3269,7 +3269,11 @@ def open_pack_reuse(args, dsf: Path, out_dir: Path, root_limit: int, reuse: Reus
     from dsfforza.build import pack_reuse
 
     settings = pack_reuse.settings_of(args, dsf, root_limit, gui_isos(args))
-    return pack_reuse.PackReuse(out_dir, reuse.sources if reuse is not None else [], settings, store=store)
+    # Cache-only builds lack disc UI textures (Textures.zip) and produce text-badge logos;
+    # keep them out of the shared carstore's image/picture caches (which aren't keyed on
+    # discs) so they cannot poison subsequent ISO builds, while keeping local pack reuse.
+    pack_store = None if getattr(args, "cache_only", False) else store
+    return pack_reuse.PackReuse(out_dir, reuse.sources if reuse is not None else [], settings, store=pack_store)
 
 
 def _finish_staged_packages(
