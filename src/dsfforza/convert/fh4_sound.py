@@ -27,14 +27,14 @@ def decode(layer, executable):
             raise ValueError(f"Truncated FH4 wave {layer.stream}")
     if not pcm.size or not pcm[:, 0].any():
         raise ValueError(f"Silent FH4 wave {layer.stream}")
-    # Same channel convention as engine_sound.read_wav. DSF supplies the
-    # crossfades and per-slot level control, not an FMOD bus simulation.
+    # Same channel convention as engine_sound.read_wav; per-wave WAIT/INST+16
+    # trim enters via layer.volume while DSF supplies crossfades and slot mix.
     return sound.ForzaLoop(
         f"{layer.bank.stem}_{layer.stream}",
         round(layer.rpm),
         round(layer.start),
         round(layer.end),
-        1.0,
+        layer.volume,
         rate,
         pcm[:, 0].astype(float) / 32768,
     )
@@ -49,7 +49,7 @@ def _unique_layers(event, layers):
             prev = result[-1]
             if (prev.bank, prev.stream, prev.rpm) != (layer.bank, layer.stream, layer.rpm) or prev.end < layer.start:
                 raise ValueError(f"Ambiguous reference RPM in {event}")
-            result[-1] = replace(prev, end=max(prev.end, layer.end))
+            result[-1] = replace(prev, end=max(prev.end, layer.end), volume=max(prev.volume, layer.volume))
         else:
             result.append(layer)
     return result

@@ -218,8 +218,9 @@ event as described in “Exhaust routing” below. For a family with
 several events, accept only a
 unique one with a rising Throttle curve on the group property above.
 This selects the RX-8 exhaust on the RX-7. It represents the on-load
-source in DSF's loop set. DSF supplies the crossfades and level contour.
-The input multiplier is unity. This path omits FMOD group gains, curve
+source in DSF's loop set. DSF supplies the crossfades and slot mix;
+per-wave `WAIT/INST+16` dB trim is applied as `10 ** (db / 20)` (see
+“Wave volume trim” below). This path omits FMOD group gains, curve
 interpolation, deceleration layers, nested instruments and granular
 synthesis.
 
@@ -412,3 +413,61 @@ loop assignments unchanged. The 15 standalone SBAK and VSVH pairs
 in `out/audit/banks-{ae1feec,joined}` were byte-identical, including
 the two Audis, I-PACE and both split-tyre cars. This is offline
 verification only.
+
+## Wave volume trim (confirmed-static and offline, 2026-12-25)
+
+In both shared banks, every `WAIT/INST` payload is 123 bytes (7,989 in
+`GLB_CarSource.bank`, 175 in `GLB_CarSourceCU.bank`). Bytes `+0..+15`
+are zero on all 8,164 records; `+16` is a finite little-endian `float32`
+per-wave volume trim in dB (0 NaN or infinite values across all 8,164
+records). Its upper bound is `+10.0 dB`, matching FMOD Studio's single
+instrument volume slider.
+
+| Bank | All `WAIT/INST` | Direct `EngineRPM` `/EngineModules/` | Non-zero modules | Non-zero waves (+ / −) | dB range |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `GLB_CarSource.bank` | 7,989 (406 non-zero, −41..+10 dB) | 6,847 | 191 / 576 | 386 (118 / 268) | −41.0..+10.0 |
+| `GLB_CarSourceCU.bank` | 175 (16 non-zero, −12..+7 dB) | 129 | 4 / 14 | 7 (1 / 6) | −12.0..+2.0 |
+
+`0E1_Tesla_Engine` (used by all four FH4 EVs: `JAG_IPACE_18`,
+`RAE_Tachyon_19`, `RIM_Concept2_19`, `VW_94_IDR_18`) stores all 23
+waves at similar PCM loudness (`−11.41` to `−10.82 dBFS` across the
+lowest five streams) and relies on `WAIT/INST+16 = −35.0 dB` on its
+lowest wave (`stream 6651`, `1500 RPM`, `0..2001`) while the other 22
+waves sit at `0.0 dB`. Hardcoding `volume = 1.0` boosted the idle floor
+of all four EVs by `+35 dB`. Combustion modules carry per-wave trim as
+well (e.g. `8N3_ElCamino_Engine` `−5/−4/−2 dB`, `8N3_ElCamino_Exhaust`
+`−6 dB`, `8N3_Camaro_Exhaust` `−5 dB`, `5T3_RS3PG_Exhaust_Acc`
+`−4/−3 dB`, `6N3_R32_EngineStereo` down to `−41 dB`, and up to
+`+10 dB` on quiet low-RPM waves).
+
+**Duplicate wave merge (`DOD_43_ViperFD_06`).** In
+`10N2_ViperGTS_Exhaust`, `stream 829` (`4869 RPM`) is bound twice: once
+on the main track (`group 8e60424b`, `4350..5555.89`, full crossfade
+curves, `0.0 dB`, shared with the other ten waves) and once on a
+secondary track (`group 4c34045e`, `2500..5500`, no fade curves,
+`−4.0 dB`). `fh4_sound._unique_layers` takes `max(prev.volume, layer.volume)`
+when merging overlapping bindings of the same stream so the earlier-starting
+secondary copy does not clobber the main track's `0.0 dB` level.
+
+**Stock roster census and bank check (offline).** Across the 759 stock
+player scenes (`757` resolved audio plans, `11,931` picked template
+slots on the first ranked usable template):
+
+* `464` of `757` plans have at least one non-zero `WAIT/INST+16` wave
+  in their unique selected modules.
+* `435` of `757` plans have at least one non-zero `WAIT/INST+16` wave
+  among their picked template slots (`884` of `11,931` slots: `203`
+  positive, `681` negative); `322` plans are unchanged.
+* Paired bank comparison (unity vs `10 ** (db / 20)`):
+  * `JAG_IPACE_18` (template 206, VSVH `1500..12600`): slot 0
+    (`1500 RPM`) drops by exact `−35.0 dB` in both sets (`Sound.volume`
+    `−0.5 → −35.5 dB` Set A, `+0.5 → −34.5 dB` Set B; effective level
+    `−13.49 → −48.49 dB`), reducing 0..1 s idle sweep RMS from
+    `0.25552` to `0.00493` (`−34.29 dB`).
+  * `CHE_ElCaminoSS_70` (template 164, VSVH `708..6500`): Set A slots
+    0..2 (`708 / 1500 / 1996 RPM`) drop by `−5.0 / −4.0 / −2.0 dB` and
+    Set B slot 0 (`1996 RPM`) drops by `−6.0 dB`, reducing 0..1 s idle
+    sweep RMS from `0.04397` to `0.02246` (`−5.84 dB`) with redline
+    hold unchanged (`0.22940`).
+  * `MAZ_RX7_97` (template 274, all waves `0.0 dB`): `SBAK`, `VSVH`,
+    and sweep RMS (`0.15548`) are byte-identical.

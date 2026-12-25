@@ -133,8 +133,19 @@ class TestBank(unittest.TestCase):
         key, wav, param, event = (bytes([i]) * 16 for i in range(4))
         header = _chunk(b"WAV ", wav + bytes(6) + struct.pack("<I", 3))
         table = bytes(16) + param + event + struct.pack("<HH16sff", 2, 24, key, 900, 600)
-        for name, rpm, expected in [(b"EngineRPM", 1234, [(event, LAYER)]), (b"Gear", 1234, []), (b"EngineRPM", 0, [])]:
-            inst = bytes(53) + param + struct.pack("<f", rpm)
+        cases = [
+            (b"EngineRPM", 1234, 0.0, [(event, LAYER)]),
+            (b"EngineRPM", 1234, -35.0, [(event, replace(LAYER, volume=10.0 ** (-35.0 / 20.0)))]),
+            (b"EngineRPM", 1234, 10.0, [(event, replace(LAYER, volume=10.0 ** (10.0 / 20.0)))]),
+            (b"EngineRPM", 1234, float("nan"), []),
+            (b"EngineRPM", 1234, float("inf"), []),
+            (b"EngineRPM", 1234, float("-inf"), []),
+            (b"EngineRPM", 1234, 1e30, []),
+            (b"Gear", 1234, 0.0, []),
+            (b"EngineRPM", 0, 0.0, []),
+        ]
+        for name, rpm, vol_db, expected in cases:
+            inst = bytes(16) + struct.pack("<f", vol_db) + bytes(33) + param + struct.pack("<f", rpm)
             data = header + _param(param, name) + _list(b"WAIT", _chunk(b"WAIB", key + wav), _chunk(b"INST", inst))
             with patch.object(fev, "_project", return_value=data + _list(b"PMLO", _chunk(b"PMLB", table))):
                 self.assertEqual(list(fev._layers(BANK)), expected)
@@ -184,6 +195,9 @@ class TestConversion(unittest.TestCase):
     def test_overlapping_same_wave(self):
         later = replace(LAYER, start=1400, end=1800)
         self.assertEqual(fh4_sound._unique_layers("test", [later, LAYER]), [replace(LAYER, end=1800)])
+        # Viper FD binds stream 829 at -4 dB on a secondary track (earlier start) and 0 dB on the main track.
+        quieter = replace(LAYER, volume=10.0 ** (-4.0 / 20.0))
+        self.assertEqual(fh4_sound._unique_layers("test", [later, quieter]), [replace(LAYER, end=1800, volume=1.0)])
         for changed in [{"bank": Path("other.bank")}, {"stream": 5}, {"rpm": 1234.1}, {"start": 1600}]:
             with self.assertRaisesRegex(ValueError, "Ambiguous"):
                 fh4_sound._unique_layers("test", [LAYER, replace(later, **changed)])
@@ -193,10 +207,12 @@ class TestConversion(unittest.TestCase):
         with wave.open(data, "wb") as output:
             output.setparams((2, 2, 48000, 0, "NONE", "NONE"))
             output.writeframes(struct.pack("<hhhh", -32768, 1, 16384, 2))
+        trimmed = replace(LAYER, volume=10.0 ** (-35.0 / 20.0))
         with patch.object(fh4_sound.subprocess, "run") as run:
             run.return_value.stdout = data.getvalue()
-            loop = fh4_sound.decode(LAYER, "decoder")
+            loop = fh4_sound.decode(trimmed, "decoder")
             self.assertEqual(loop.rate, 48000)
+            self.assertAlmostEqual(loop.volume, 10.0 ** (-35.0 / 20.0))
             self.assertEqual(loop.pcm.tolist(), [-1, 0.5])
             self.assertEqual(run.call_args.args[0], ["decoder", "-p", "-i", "-s", "4", str(BANK)])
             run.return_value.stdout = data.getvalue()[:-4]

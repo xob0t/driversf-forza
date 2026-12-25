@@ -1891,7 +1891,7 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         sets,
         new_rpm,
         (lo_old, hi_old),
-        (round(idle), round(redline)),
+        (max(1, round(idle)), round(redline)),
         span,
         slot0_min=slot0_min or None,
         idle_overlaps=idle_overlaps,
@@ -1975,7 +1975,10 @@ def build_sound(
         "max_seconds": max_seconds,
         "sets": {},
     }
-    lo_new, hi_new = int(round(idle)), int(round(redline))
+    # Driver.exe FUN_00552920 and FUN_00554230 skip the (p40..p42) -> (VSVH+94..+98)
+    # RPM mapping when VSVH+94 == 0, sending raw physics RPM instead. Clamp zero-idle
+    # motor banks to 1 so 0 < VSVH+94 < 5000 stays active (research/engine-sound.md, #497).
+    lo_new, hi_new = max(1, int(round(idle))), int(round(redline))
     span = vehicle_rpm_span(lo_new, hi_new, engine_rpm)
     report["vehicle_rpm_span"] = [round(span[0]), round(span[1])]
     from dsfforza.convert import electric_sound
@@ -2398,14 +2401,9 @@ def lint(
             else:
                 shared.add(sid)
     if forza:
-        from dsfforza.convert import electric_sound
-
         lo, hi = struct.unpack_from("<II", vsvh, 0x94)
         sets = loop_sets(bank, vsvh)
-        valid_idle = lo > 0 or electric_sound.has_motor_layers(bank, sets)
-        rows.append(
-            (valid_idle and lo < 5000 and lo < hi < 15000, f"sound: rpm range {lo}..{hi} within the VSVH+94/+98 rules")
-        )
+        rows.append((0 < lo < 5000 and lo < hi < 15000, f"sound: rpm range {lo}..{hi} within the VSVH+94/+98 rules"))
         rows.append(
             (all(sets.values()), f"sound: both loop sets hold embedded loops ({len(sets['A'])}+{len(sets['B'])})")
         )

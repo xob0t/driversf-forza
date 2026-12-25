@@ -5,6 +5,7 @@ import sqlite3
 import struct
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -90,10 +91,14 @@ def test_real_event_references_and_disabled_harmonics():
         assert [v.gain for v in motor.layers["B"]] == [0.5, 0.25, 1.0, 0.75]
         assert [v.gain for v in motor.layers["A"]] == [0.625, 0.125, 1.0, 0.75]
         sbak, vsvh = _synthetic_bank()
-        result = es.build_sound(sbak, vsvh, source, namespace=1, reserved=set(), tag="electric")
+        result = es.build_sound(
+            sbak, vsvh, source, namespace=1, reserved=set(), tag="electric", bank_name="dsfforza_fh1_TST_EV_11"
+        )
         bank = wb.Bank.parse(result.sbak)
         assert not bank.validate() and not es.lint_bank(bank, result.vsvh)
-        assert struct.unpack_from("<II", result.vsvh, 0x94) == (0, 13999)
+        # Driver.exe FUN_00552920 / FUN_00554230 disable RPM mapping when VSVH+94 == 0.
+        assert struct.unpack_from("<II", result.vsvh, 0x94) == (1, 13999)
+        assert result.report["vsvh_rpm_range"] == [1, 13999]
         assert len(bank.media) == 8
         assert electric_sound.has_motor_layers(bank, es.loop_sets(bank, result.vsvh))
         original = wb.Bank.parse(sbak)
@@ -101,8 +106,10 @@ def test_real_event_references_and_disabled_harmonics():
         assert result.report["pitch_error"]["detune"] == 0
         for rows in es.slot_curves(bank, result.vsvh).values():
             assert [round(slot.recording) for slot, _, _ in rows] == [3500, 5500, 9500, 12500]
+            assert rows[0][2][0] == (1.0, 0.0, 4)
             assert all(es.curve_at(xf, 0) == 0 for _, _, xf in rows)
-            assert all(any(es.curve_at(xf, x) > 0 for _, _, xf in rows) for x in range(1, 14000, 100))
+            assert all(es.curve_at(xf, 1) == 0 for _, _, xf in rows)
+            assert all(any(es.curve_at(xf, x) > 0 for _, _, xf in rows) for x in range(2, 14000, 100))
         # Cached WAVs must not hide a missing disc event or bank.
         for ext in ("fev", "fsb"):
             incomplete = files.copy()
@@ -203,11 +210,13 @@ def test_hybrid_preserves_motor_under_both_petrol_bands():
         source = _hybrid(Path(d))
         result = es.build_sound(*_synthetic_bank(), source, namespace=2, reserved=set(), tag="hybrid")
         bank = wb.Bank.parse(result.sbak)
+        assert struct.unpack_from("<II", result.vsvh, 0x94) == (1, 5800)
         assert len(bank.media) == 16 and not bank.validate()
         assert result.report["pitch_error"]["detune"] == 0
         for name, rows in es.slot_curves(bank, result.vsvh).items():
             curves = {round(slot.recording): xf for slot, _, xf in rows}
             cut = 1127 if name == "A" else 810
+            assert es.curve_at(curves[3500], 1) == 0
             assert es.curve_at(curves[1370], cut) == 0
             assert es.curve_at(curves[1370], cut + 1) > 0
             assert es.curve_at(curves[3500], cut) > 0
@@ -259,3 +268,33 @@ def test_hybrid_anchor_respects_both_engines_headroom():
     assert es._hybrid_anchor(3, {0: recording}, petrol, {"A": [0.5]}) == 3
     assert es._hybrid_anchor(12, {0: recording}, petrol, {"A": [0.5]}) == 20 * math.log10(2)
     assert es._hybrid_anchor(12, {0: recording}, petrol, {"A": [1.0]}) == 9
+
+
+def test_lint_rejects_zero_vsvh94_on_motor_bank():
+    with tempfile.TemporaryDirectory() as d:
+        source = _read(Path(d), FH1, _disc_files())
+        result = es.build_sound(
+            *_synthetic_bank(), source, namespace=4, reserved=set(), tag="electric", bank_name="dsfforza_fh1_TST_EV_11"
+        )
+        spool = struct.unpack_from("<I", result.vsvh, 0)[0]
+
+        def _lint(vsvh_bytes: bytes) -> list[tuple[bool, str]]:
+            vsrt = SimpleNamespace(
+                tag="VSRT",
+                children=[
+                    SimpleNamespace(tag="VSVH", payload=vsvh_bytes),
+                    SimpleNamespace(tag="SBAK", payload=result.sbak),
+                ],
+            )
+            vehc = SimpleNamespace(tag="VEHC", children=[SimpleNamespace(tag="NONR", children=[vsrt])])
+            cache = {"index": {spool: 0}, "has_vsrt": {spool: True}, "content": {}, "by_id": {}}
+            return es.lint(None, [vehc], spool, cache=cache)
+
+        ok_rows = _lint(result.vsvh)
+        assert all(ok for ok, _ in ok_rows), ok_rows
+
+        bad_vsvh = bytearray(result.vsvh)
+        struct.pack_into("<I", bad_vsvh, 0x94, 0)
+        bad_rows = _lint(bytes(bad_vsvh))
+        rpm_checks = [row for row in bad_rows if "VSVH+94/+98" in row[1]]
+        assert len(rpm_checks) == 1 and not rpm_checks[0][0]

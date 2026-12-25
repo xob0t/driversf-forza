@@ -94,6 +94,7 @@ class Layer:
     start: float
     end: float
     rpm: float
+    volume: float = 1.0
 
 
 def _parameter(data):
@@ -107,7 +108,14 @@ def _waves(records):
         row = _records(data)
         wave, inst = row[b"WAIB"][0], row[b"INST"][0]
         if len(inst) >= 73:
-            result[wave[:16]] = (waves[wave[16:32]], inst[53:69], struct.unpack_from("<f", inst, 69)[0])
+            # WAIT/INST+16 is the FMOD single-instrument volume trim in dB
+            # (research/fh4-audio.md, Wave volume trim).
+            result[wave[:16]] = (
+                waves[wave[16:32]],
+                inst[53:69],
+                struct.unpack_from("<f", inst, 69)[0],
+                struct.unpack_from("<f", inst, 16)[0],
+            )
     return result
 
 
@@ -135,14 +143,21 @@ def _layers(bank):
         for key, start, span in _bindings(p):
             if key not in waves:
                 continue
-            stream, param, rpm = waves[key]
-            if (
+            stream, param, rpm, vol_db = waves[key]
+            if not (
                 params.get(param) == "EngineRPM"
                 and math.isfinite(rpm)
                 and rpm > 0
+                and math.isfinite(vol_db)
                 and 0 <= start < start + span < math.inf
             ):
-                yield p[32:48], Layer(bank, stream, start, start + span, rpm)
+                continue
+            try:
+                volume = 10.0 ** (vol_db / 20.0)
+            except OverflowError:
+                continue
+            if volume > 0:
+                yield p[32:48], Layer(bank, stream, start, start + span, rpm, volume)
 
 
 @lru_cache(maxsize=1)
