@@ -181,6 +181,18 @@ def _side_wheels(car, rear, lods):
     return sides
 
 
+def _emblem_wheel_fits(front_wheel, rear_wheel, sides, front_fit, front_centre, rear_fit, rear_centre):
+    """Per-section wheel_point fit tuples for FH4 wheel-emblem grid clearance (#984)."""
+    front = (*front_fit, *front_centre)
+    rear = (*rear_fit, *rear_centre)
+    out = {id(s): front for s in front_wheel}
+    if rear_wheel is not None:
+        out.update({id(s): rear for s in rear_wheel})
+    for corner, wheel in sides.items():
+        out[id(wheel[0])] = rear if corner == "RR" else front
+    return out
+
+
 def _part_arch(arches, axles, sides, kind, part):
     axle = axles.get((kind, part), "both")
     arch = arches[axle]
@@ -733,7 +745,14 @@ def convert(
             from dsfforza.convert import fh4_emblems
 
             # Include the new CH2 routes without counting duplicate rims in the shared atlas.
-            fh4_emblems.plan(artwork, [*wheels[0], *(wheel[0] for wheel in sides.values())], wheels[1])
+            fh4_emblems.plan(
+                artwork,
+                [*wheels[0], *(wheel[0] for wheel in sides.values())],
+                wheels[1],
+                fits=_emblem_wheel_fits(
+                    car.wheel, rear_wheel, sides, fits["front"], dims.tyre_centre, rear_fit, rear_centre
+                ),
+            )
         if brakes:
             calipers.plan(artwork, car.folder, brakes)
         report["decals"] = artwork.report()

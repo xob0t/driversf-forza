@@ -629,3 +629,72 @@ projection also gives 2,498/2,510 depth ties at levels 1/2.
 Both remain excluded. See `out/wheel-address` for `passes.log`,
 `second.log`, `bindings.log`, `both.log`, `compare.log`, `depth.log`,
 `survey.log`, `packedSamples.log`, `actual.log` and `controls.log`.
+
+## Wheel cutout clearance on DSF's 1/4096 m position grid (#984, confirmed-static, confirmed-runtime)
+
+DSF encodes wheel vertex positions as `int16 / 4096 m` (`0.244140625 mm` per
+step; `forza2dsf/materials.py`, `vertices.py`). Zero vanilla SSIC or exterior
+MACOs set `rs_zbias`, `rs_zslopebias`, or `rs_zfunc`, and `Driver.exe` at
+`0x00BBC420` does not restore `rs_zbias` or `rs_zslopebias`
+(`forza-decal-re.md`, §2.1). Across 114 vanilla four-wheeled vehicles with
+`Chassis` wheel centre caps, overlapping caps clear the rim purely in quantized
+`int16` coordinates (`>= 1` step, median 42 steps).
+
+When an FH4 cutout wheel emblem clears the underlying rim by less than one grid
+step in source space (`0.062–0.197 mm`), fractional rounding phase—which differs
+between staggered front and rear axles because tyre fit shifts `x`—can round
+emblem vertices behind or coplanar with the rim. On `POR_Raymond_17`, the front
+LOD 1 `wheel_badge2` centre-lock lettering clears the rim bevel by
+`0.070–0.137 mm` in source but falls behind (`-0.143 mm`) on the grid, losing
+98.4% of its ink, while the wider rear axle clears. On `MER_AMGGTR_17`, the rear
+LOD 1 `AMG` rim-lip lettering clears by `+0.062 mm` in source but ties at
+`0.000 mm` on the grid.
+
+In `fh4_emblems._clear_grid`, for each planned cutout `Emblem` subsection
+(`clip >= 0`), transform front-facing emblem triangles and front-facing non-tyre
+rim triangles of the same wheel section and LOD through that section's
+`wheel_point(p, fit)`. For every pair whose exact 2D overlap `P = T_E ∩ T_R` in
+`(y, z)` has strictly positive source clearance (`min_P (x_E - x_R) > 0`,
+preserving genuine source occlusion and 3D rim intersections), clip `P` against
+the quantized overlap `T_{E,q} ∩ T_{R,q}` and `x_{E,q} - x_{R,q} <= 0`, and
+require wrapped mip-zero packed alpha `>= 128` (`FORZA_Decal`'s
+`clip(t.a - 0.5)`). Over all such alpha-bearing overlaps, the minimum integer
+quantum shift that restores strict positive clearance on the grid is
+`steps = floor(max(0, -min_gq + 1e-12) * 4096) + 1`. Affected vertices are
+appended as fresh entries in the section's vertex pool at
+`qx = rint(x_dsf * 4096) + steps`, leaving shared rim vertices untouched and
+advancing odd and even `.5` half-ticks by exact `+steps` under round-half-to-even
+(both NumPy `np.rint` and C++ `_accel` `std::nearbyint`).
+
+Across all 759 stock FH4 players (0 errors; 4,484 wheel overlay draws; 319
+planned draws across 80 cars: 201 cutout draws on 52 cars and 118 opaque cap
+draws on 29 cars), exactly **8 cars** require a shift, all by `+1/4096 m`
+(`+0.244 mm`), and all drop to `0` remaining steps afterwards:
+
+| Car | Axle & LOD | Slot | Tris | Source issue | Shift |
+| --- | --- | --- | ---: | --- | ---: |
+| `POR_Raymond_17` | front L1 | `wheel_badge2` | 72 | bevel inversion (`0.070–0.137 mm` -> `-0.143 mm`) | `+1` |
+| `MER_AMGGTR_17` | rear L1 | `wheel_emblem` | 12 | flat-lip tie (`+0.062 mm` -> `0.000 mm`) | `+1` |
+| `MER_AMGGTR_RETAIL_17` | rear L1 | `wheel_emblem` | 12 | flat-lip tie (`+0.062 mm` -> `0.000 mm`) | `+1` |
+| `NIS_GTR_17` | rear L1 | `wheel_emblem` | 2 | bevel inversion (`0.068–0.197 mm` -> `-0.213 mm`) | `+1` |
+| `NIS_GTR_RETAIL_17` | rear L1 | `wheel_emblem` | 2 | bevel inversion (`0.068–0.197 mm` -> `-0.213 mm`) | `+1` |
+| `VW_Type2_63` | front+rear L2/L3 | `wheel_emblem` | 40/20 | hubcap dome inversion | `+1` |
+| `VW_Type2_HE_63` | rear L2/L3 | `wheel_emblem` | 40/20 | hubcap dome inversion | `+1` |
+| `MAZ_MX5_05` | front+rear L3 | `wheel_emblem` | 20 | bevel inversion | `+1` |
+
+The other 751 FH4 players (including 44 other cutout cars, 29 opaque cap cars,
+and both handed-spinner cars) and all FM4/FH1 disc ports are unchanged. 374
+unplanned swatch-only wheel overlays across 166 FH4 cars also have sub-grid
+clearance; those stay unshifted until `#919` decodes their shader branches.
+
+Paired builds against `d563dd9e` on four affected cars (`POR_Raymond_17`,
+`MER_AMGGTR_17`, `NIS_GTR_17`, `VW_Type2_63`) and two controls
+(`POR_911GT3RS_16`, `MAZ_RX7_97`) confirmed byte-identical VEHC visual digests
+on both controls, changes confined to kind 2 (`POR_Raymond_17`, `MER_AMGGTR_17`,
+`NIS_GTR_17`) or kind 0 (`VW_Type2_63`), exact `+0.2441 mm` decal shifts on the
+affected axle only, and packed speed-blur discs remaining strictly in front by
+`1.221–12.695 mm` (`5.0–52.0` grid steps). Paired headless VM runs
+(`vm2-20261225-165005` before vs `vm2-20261225-165334` after, `crashed=False`,
+views `wheel`, `wheels`, `wheel+mph60`) confirmed the `POR_Raymond_17` front
+centre-lock lettering and `MER_AMGGTR_17` rear `AMG` lip lettering render
+cleanly in game with intact 60 mph speed blur.

@@ -718,3 +718,255 @@ class WheelEmblems(unittest.TestCase):
         self.assertIsNone(fh4_emblems.badge(self.ns, mat))
         mat.params.parameters[2434032491].value = (0, 0.25, 0, 1)
         self.assertIsNotNone(fh4_emblems.badge(self.ns, mat))
+
+    def _wheel_with_layer(self, rim_pts, emb_pts, emb_uvs, *, binding=None):
+        # Front-facing triangles in Forza wheel space (rim face toward -x, fn_x < 0 -> DSF fn_x > 0).
+        sections = {}
+        rim_v = [carbin.Vertex(tuple(p), (0, 0), (0, 0), (-1, 0, 0)) for p in rim_pts]
+        emb_v = [carbin.Vertex(tuple(p), (0, 0), tuple(uv), (-1, 0, 0)) for p, uv in zip(emb_pts, emb_uvs, strict=True)]
+        fh4.add(sections, "wheel", 1, "rim", rim_v, np.arange(len(rim_v)))
+        fh4.add(
+            sections,
+            "wheel",
+            1,
+            "rim",
+            emb_v,
+            np.arange(len(emb_v)),
+            emblem=((255, 255, 255), self.data) if binding is None else binding,
+        )
+        return sections["wheel"]
+
+    def test_grid_clearance_fixes_subgrid_flat_tie_and_leaves_rim_untouched(self):
+        q = 1.0 / 4096.0
+        # Forza wheel space: -x is outward. Rim at x = -100.05*q, emblem +0.25*q in front (-100.30*q).
+        # Both quantize to DSF +100*q (exact coplanar tie).
+        rim_pts = [(-100.05 * q, 0.0, 0.0), (-100.05 * q, 0.0, 0.05), (-100.05 * q, 0.05, 0.0)]
+        emb_pts = [(-100.30 * q, 0.005, 0.005), (-100.30 * q, 0.005, 0.03), (-100.30 * q, 0.03, 0.005)]
+        # Right half of self.data (u in [0.5, 1.0]) is opaque (alpha=255).
+        emb_uvs = [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)]
+        wheel = self._wheel_with_layer(rim_pts, emb_pts, emb_uvs)
+        rim_before = [wheel.lod_vertices[i].position for i in wheel.subsections[0].indices]
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, [wheel], {1})
+        emb_sub = wheel.subsections[1]
+        self.assertIn(id(emb_sub), plan.routes)
+        self.assertEqual(len(plan.routes), 1)
+        # Rim vertices stay untouched; emblem advances to DSF +101*q (Forza -101*q).
+        self.assertEqual([wheel.lod_vertices[i].position for i in wheel.subsections[0].indices], rim_before)
+        xs = [round(-wheel.lod_vertices[i].position[0] * 4096) for i in emb_sub.indices]
+        self.assertEqual(xs, [101, 101, 101])
+        # Second pass is idempotent (no further shift).
+        old_len = len(wheel.lod_vertices)
+        fh4_emblems._clear_grid(plan, [wheel], {1}, None)
+        self.assertEqual(len(wheel.lod_vertices), old_len)
+
+    def test_grid_clearance_fixes_sloped_bevel_inversion_and_respects_fit_phase(self):
+        q = 1.0 / 4096.0
+        # Sloped bevel: rim rises from x_dsf = 411.6*q at y=0 to 412.6*q at y=0.04 (rounds up to 412..413).
+        # Emblem sits +0.4*q strictly in front (412.25*q at y=0.01 to 412.45*q at y=0.018), rounding down to 412!
+        rim_pts = [(-411.6 * q, 0.0, 0.0), (-411.6 * q, 0.0, 0.04), (-412.6 * q, 0.04, 0.0)]
+        emb_pts = [(-412.25 * q, 0.01, 0.005), (-412.25 * q, 0.01, 0.015), (-412.45 * q, 0.018, 0.005)]
+        emb_uvs = [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)]
+        # Unshifted phase (front): inverts behind quantized rim -> shifts by +1 grid step.
+        front = self._wheel_with_layer(rim_pts, emb_pts, emb_uvs)
+        plan_f = decals.Plan()
+        fh4_emblems.plan(plan_f, [front], {1}, fits={id(front): (1.0, 1.0, 0.0, 0.0, 0.0)})
+        self.assertEqual(
+            [round(-front.lod_vertices[i].position[0] * 4096) for i in front.subsections[1].indices], [413, 413, 413]
+        )
+        # Phase-shifted axle (cx = -0.35*q): rim rounds down (411.25->411, 412.25->412), emblem rounds up (411.9->412, 412.1->412).
+        rear = self._wheel_with_layer(rim_pts, emb_pts, emb_uvs)
+        orig_sub = rear.subsections[1]
+        plan_r = decals.Plan()
+        fh4_emblems.plan(plan_r, [rear], {1}, fits={id(rear): (1.0, 1.0, -0.35 * q, 0.0, 0.0)})
+        self.assertIs(rear.subsections[1], orig_sub)
+
+    def test_grid_clearance_ignores_transparent_occluded_penetrating_and_opaque_layers(self):
+        q = 1.0 / 4096.0
+        rim_pts = [(-100.05 * q, 0.0, 0.0), (-100.05 * q, 0.0, 0.05), (-100.05 * q, 0.05, 0.0)]
+        emb_pts = [(-100.30 * q, 0.005, 0.005), (-100.30 * q, 0.005, 0.03), (-100.30 * q, 0.03, 0.005)]
+        # Transparent half of self.data (u in [0.0, 0.45], alpha=0): untouched.
+        w_trans = self._wheel_with_layer(rim_pts, emb_pts, [(0.1, 0.2), (0.4, 0.2), (0.1, 0.8)])
+        orig_t = w_trans.subsections[1]
+        fh4_emblems.plan(decals.Plan(), [w_trans], {1})
+        self.assertIs(w_trans.subsections[1], orig_t)
+        # Source-occluded (emblem behind rim in source): untouched.
+        occ_pts = [(-99.80 * q, 0.005, 0.005), (-99.80 * q, 0.005, 0.03), (-99.80 * q, 0.03, 0.005)]
+        w_occ = self._wheel_with_layer(rim_pts, occ_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)])
+        orig_o = w_occ.subsections[1]
+        fh4_emblems.plan(decals.Plan(), [w_occ], {1})
+        self.assertIs(w_occ.subsections[1], orig_o)
+        # Penetrating edge (one corner behind rim, two in front): untouched.
+        pen_pts = [(-99.90 * q, 0.005, 0.005), (-100.30 * q, 0.005, 0.03), (-100.30 * q, 0.03, 0.005)]
+        w_pen = self._wheel_with_layer(rim_pts, pen_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)])
+        orig_p = w_pen.subsections[1]
+        fh4_emblems.plan(decals.Plan(), [w_pen], {1})
+        self.assertIs(w_pen.subsections[1], orig_p)
+        # Opaque Badge (clip < 0): untouched.
+        opaque_binding = fh4_emblems.Badge((200, 200, 200), self.data, (0.5, 0.5, 0.5), (1.0, 1.0))
+        w_op = self._wheel_with_layer(rim_pts, emb_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)], binding=opaque_binding)
+        orig_b = w_op.subsections[1]
+        fh4_emblems.plan(decals.Plan(), [w_op], {1})
+        self.assertIs(w_op.subsections[1], orig_b)
+
+    def test_grid_clearance_handles_shared_emblem_forked_across_axles_and_half_ticks(self):
+        from dataclasses import replace
+
+        q = 1.0 / 4096.0
+        # Exact .5 tick on emblem (100.5*q -> rint 100) over rim at 100.4*q (rint 100): must advance to 101.
+        rim_pts = [(-100.4 * q, 0.0, 0.0), (-100.4 * q, 0.0, 0.05), (-100.4 * q, 0.05, 0.0)]
+        emb_pts = [(-100.5 * q, 0.005, 0.005), (-100.5 * q, 0.005, 0.03), (-100.5 * q, 0.03, 0.005)]
+        front = self._wheel_with_layer(rim_pts, emb_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)])
+        # Fork like fh4.read_parts does for shared rims with distinct rear rotors (extra trailing vertex).
+        rear = replace(
+            front,
+            lod_vertices=[*front.lod_vertices, carbin.Vertex((0.0, 0.0, 0.0), (0, 0), (0, 0), (-1, 0, 0))],
+            subsections=front.subsections.copy(),
+        )
+        old_id = id(front.subsections[1])
+        self.assertIs(front.subsections[1], rear.subsections[1])
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, [front, rear], {1})
+        self.assertNotIn(old_id, plan.routes)
+        self.assertIn(id(front.subsections[1]), plan.routes)
+        self.assertIn(id(rear.subsections[1]), plan.routes)
+        self.assertIsNot(front.subsections[1], rear.subsections[1])
+        for sec in (front, rear):
+            xs = [round(-sec.lod_vertices[i].position[0] * 4096) for i in sec.subsections[1].indices]
+            self.assertEqual(xs, [101, 101, 101])
+
+    def test_grid_clearance_computes_multistep_deficit_when_sloped_bevel_exceeds_one_quantum(self):
+        q = 1.0 / 4096.0
+        # Steep bevel (dx/dy = 3): rim at x = 100 + 3*(y - 0.49), emblem +0.1*q strictly in front.
+        # Rim y=0.49 rounds down to 0 (shifting x_R_q up by +1.47*q); emblem y=1.51 rounds up to 2
+        # (shifting x_E_q down by -1.47*q), producing a >2-quantum deficit.
+        rim_pts = [(-100.0 * q, 0.49 * q, 0.0), (-100.0 * q, 0.49 * q, 10.0 * q), (-112.0 * q, 4.49 * q, 0.0)]
+        emb_pts = [(-103.16 * q, 1.51 * q, 1.0 * q), (-103.16 * q, 1.51 * q, 6.0 * q), (-109.16 * q, 3.51 * q, 1.0 * q)]
+        wheel = self._wheel_with_layer(rim_pts, emb_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)])
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, [wheel], {1})
+        emb_sub = wheel.subsections[1]
+        pos = carbin.pool_arrays(wheel.lod_vertices)[0]
+        etris, ff = fh4_emblems._transform_wheel_tris(pos, emb_sub.tri_array(), fh4_emblems._DEFAULT_FIT)
+        rtris = fh4_emblems._rim_triangles(wheel, emb_sub, fh4_emblems._DEFAULT_FIT)
+        self.assertEqual(
+            fh4_emblems._grid_steps(etris, plan.routes[id(emb_sub)].uv[ff], rtris, plan.textures["wheel_emblem.0"]), 0
+        )
+        xs = [round(-wheel.lod_vertices[i].position[0] * 4096) for i in emb_sub.indices]
+        self.assertGreaterEqual(xs[0] - 103, 2)
+
+    def test_clip_halfspace_never_extrapolates_near_negative_boundary(self):
+        # Negative values straddling -_CLIP_EPS must yield an empty polygon rather than
+        # extrapolating t = d0 / (d0 - d1) outside [0, 1].
+        eps = fh4_emblems._CLIP_EPS
+        poly = [(0.0, 0.0), (0.0, 0.05), (0.05, 0.0)]
+        # d(y, z) = -0.5*eps - 20*eps*z: d = -0.5*eps at z=0, d = -1.5*eps at z=0.05 (all < 0).
+        self.assertEqual(fh4_emblems._clip_halfspace(poly, -0.5 * eps, 0.0, -20.0 * eps), [])
+
+        # End-to-end _pair_inv_min check: quantized clearance is strictly > _CLIP_EPS everywhere
+        # (g_q in [1.5*eps, 2.5*eps]) so -g_q + eps is strictly negative and straddles -_CLIP_EPS.
+        q = 1.0 / 4096.0
+        tr = np.array([[100.0 * q, 0.0, 0.0], [100.0 * q, 0.0, 0.05], [100.0 * q, 0.05, 0.0]], dtype=np.float64)
+        te = np.array([[101.0 * q, 0.0, 0.0], [101.0 * q, 0.0, 0.05], [101.0 * q, 0.05, 0.0]], dtype=np.float64)
+        pe, peq = fh4_emblems._plane(te), (100.0 * q + 1.5 * eps, 0.0, 20.0 * eps)
+        self.assertIsNone(fh4_emblems._pair_inv_min(te, te, tr, tr, pe, peq))
+
+    def test_grid_clearance_keeps_unshifted_axle_route_when_only_one_forked_axle_shifts(self):
+        from dataclasses import replace
+
+        q = 1.0 / 4096.0
+        # Sloped bevel: shifts on front (cx=0) but already clears on rear (cx=-0.35*q).
+        rim_pts = [(-411.6 * q, 0.0, 0.0), (-411.6 * q, 0.0, 0.04), (-412.6 * q, 0.04, 0.0)]
+        emb_pts = [(-412.25 * q, 0.01, 0.005), (-412.25 * q, 0.01, 0.015), (-412.45 * q, 0.018, 0.005)]
+        front = self._wheel_with_layer(rim_pts, emb_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)])
+        rear = replace(
+            front,
+            lod_vertices=[*front.lod_vertices, carbin.Vertex((0.0, 0.0, 0.0), (0, 0), (0, 0), (-1, 0, 0))],
+            subsections=front.subsections.copy(),
+        )
+        old_sub = front.subsections[1]
+        old_id = id(old_sub)
+        self.assertIs(rear.subsections[1], old_sub)
+        plan = decals.Plan()
+        fh4_emblems.plan(
+            plan,
+            [front, rear],
+            {1},
+            fits={
+                id(front): (1.0, 1.0, 0.0, 0.0, 0.0),
+                id(rear): (1.0, 1.0, -0.35 * q, 0.0, 0.0),
+            },
+        )
+        # Rear kept the shared Emblem so old_id must remain in plan.routes alongside front's new_id.
+        self.assertIs(rear.subsections[1], old_sub)
+        self.assertIsNot(front.subsections[1], old_sub)
+        self.assertIn(old_id, plan.routes)
+        self.assertIn(id(front.subsections[1]), plan.routes)
+        self.assertEqual(
+            [round(-front.lod_vertices[i].position[0] * 4096) for i in front.subsections[1].indices], [413, 413, 413]
+        )
+
+    def test_grid_clearance_wraps_negative_and_over_one_uvs_in_has_ink(self):
+        # Right half (u in [0.5, 1.0]) of self.data is opaque; left half ([0.0, 0.5)) is transparent.
+        q = 1.0 / 4096.0
+        te = np.array([[100.0 * q, 0.0, 0.0], [100.0 * q, 0.0, 0.05], [100.0 * q, 0.05, 0.0]], dtype=np.float64)
+        poly = [(0.005, 0.005), (0.005, 0.03), (0.03, 0.005)]
+        plan = decals.Plan()
+        w_tmp = self._wheel_with_layer(
+            [(-100.05 * q, 0.0, 0.0), (-100.05 * q, 0.0, 0.05), (-100.05 * q, 0.05, 0.0)],
+            [(-100.30 * q, 0.005, 0.005), (-100.30 * q, 0.005, 0.03), (-100.30 * q, 0.03, 0.005)],
+            [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)],
+        )
+        fh4_emblems.plan(plan, [w_tmp], {1})
+        alpha_pos = fh4_emblems._alpha_mask(plan.textures["wheel_emblem.0"])
+        # Negative UV wrapping into [0.6, 0.9] -> ink present.
+        uv_neg_ink = np.array([[-0.4, -0.8], [-0.1, -0.8], [-0.4, -0.2]], dtype=np.float64)
+        self.assertTrue(fh4_emblems._has_ink(poly, te, uv_neg_ink, alpha_pos))
+        # >1 UV wrapping into [0.6, 0.9] -> ink present.
+        uv_pos_ink = np.array([[1.6, 2.2], [1.9, 2.2], [1.6, 2.8]], dtype=np.float64)
+        self.assertTrue(fh4_emblems._has_ink(poly, te, uv_pos_ink, alpha_pos))
+        # Negative UV wrapping into transparent [0.1, 0.4] -> no ink.
+        uv_neg_clear = np.array([[-0.9, -0.8], [-0.6, -0.8], [-0.9, -0.2]], dtype=np.float64)
+        self.assertFalse(fh4_emblems._has_ink(poly, te, uv_neg_clear, alpha_pos))
+
+    def test_grid_clearance_odd_half_tick_non_unit_sx_packs_exact_step_via_encode_vertices_batch(self):
+        import struct
+
+        from dsfforza.convert.forza2dsf.vertices import encode_vertices_batch
+        from dsfforza.convert.forza2dsf.wheels import wheel_point
+
+        q = 1.0 / 4096.0
+        sx, sr, cx = 1.137, 1.023, 0.015
+        fit = (sx, sr, cx, 0.0, 0.0)
+        # Sloped rim (dx/dy = 0.5): rim_src(y) = 100.265*q + 0.5*y, rim_q(y) = 101*q + 0.5*y.
+        # Emblem vertices sit at odd .5 half-ticks (101.5*q -> rint 102, 103.5*q -> rint 104),
+        # so emb_src(y) = 100.5*q + 0.5*y is strictly +0.235*q in front while emb_q ties rim_q.
+        # Naive +1*q subtraction would land on 102.5*q / 104.5*q (still rint 102 / 104: 0 steps).
+        rim_pts = [
+            (cx - (100.51 * q) / sx, (0.49 * q) / sr, 0.0),
+            (cx - (100.51 * q) / sx, (0.49 * q) / sr, (10.0 * q) / sr),
+            (cx - (104.51 * q) / sx, (8.49 * q) / sr, 0.0),
+        ]
+        emb_pts = [
+            (cx - (101.5 * q) / sx, (2.0 * q) / sr, (1.0 * q) / sr),
+            (cx - (101.5 * q) / sx, (2.0 * q) / sr, (5.0 * q) / sr),
+            (cx - (103.5 * q) / sx, (6.0 * q) / sr, (1.0 * q) / sr),
+        ]
+        wheel = self._wheel_with_layer(rim_pts, emb_pts, [(0.6, 0.2), (0.9, 0.2), (0.6, 0.8)])
+        plan = decals.Plan()
+        fh4_emblems.plan(plan, [wheel], {1}, fits={id(wheel): fit})
+        emb_sub = wheel.subsections[1]
+        pts = np.array([wheel_point(wheel.lod_vertices[i].position, fit) for i in emb_sub.indices], dtype=np.float32)
+        n = len(pts)
+        raw = encode_vertices_batch(
+            32,
+            pts,
+            np.zeros((n, 2), dtype=np.float32),
+            np.zeros((n, 2), dtype=np.float32),
+            np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (n, 1)),
+            [b"\x00\x00\x00\x01"] * n,
+            np.ones(n, dtype=np.float32),
+        )
+        packed_x = [struct.unpack_from("<h", raw, i * 32)[0] for i in range(n)]
+        # Odd half-ticks 101.5*q / 103.5*q shifted by +1 must pack to exact 103 / 105.
+        self.assertEqual(packed_x, [103, 103, 105])
