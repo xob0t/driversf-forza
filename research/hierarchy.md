@@ -39,11 +39,15 @@ With `derive_flags=True` (and host-free constructors `make_header` and
 `+0x0C` descendant bitmask (`upvh.subtree_masks`: bit `d.type - 1` plus bit 30
 for any hinged descendant, 10,959/10,959 vanilla exact), syncs `+0x10` bit 2
 (`FLAG_HAS_MIRROR`) with `"mirrors" in node.entries`, and clears load-time
-damage-zone bits 22..23 (`0088E401..0088E439`). Rebuilding all 150 vanilla
-hierarchies from scratch with `make_header` + `make_record` +
-`encode(preserve_indices=True, derive_flags=True)` (zero host template bytes)
-matches every confirmed-static runtime-read header and record byte across all
-10,959 vanilla records (`tests/test_upvh_writer.py`). Default
+damage-zone bits 22..23 (`0088E401..0088E439`). `upvh.tree_fields` bit 0 is
+aligned with `upvh.subtree_masks` (strict type-1 descendant rather than direct
+child only), and `upvh.parse` reads header `+0x28` as `u8` markers (skipping
+`+0x29` optional count per `00890326`), so `Tree.decode(Tree.encode(derive_flags=True))`
+round-trips cleanly on all valid trees including `body -> marker -> part` chains.
+Rebuilding all 150 vanilla hierarchies from scratch with `make_header` +
+`make_record` + `encode(preserve_indices=True, derive_flags=True)` (zero host
+template bytes) matches every confirmed-static runtime-read header and record
+byte across all 10,959 vanilla records (`tests/test_upvh_writer.py`). Default
 `encode()` (with `derive_flags=False`) preserves existing template bits for
 compatibility with incremental passes (`generated_lights._invariants`).
 
@@ -361,3 +365,58 @@ independently of the removed cover. The [visible support gap on the
 997](https://github.com/xob0t/driversf-forza/issues/823#issuecomment-7891305658)
 predates the new binding. The donor behaviour gives no reason to move
 all chassis-mounted wings under the boot.
+
+## Single-template host-free generator (`hierarchy_gen.py`, #903)
+
+*December 2026, confirmed-runtime for the 2-car PoC.*
+`src/dsfforza/convert/damage/hierarchy_gen.py` assembles a complete AWHF
+hierarchy directly from a Forza car's geometry (`detect_layout` ->
+`generate_hierarchy` -> `build_modl_skeleton`) using `upvh_writer.make_header`,
+`make_record`, `Node`, and `Tree.encode(derive_flags=True)` — with **zero**
+blind-copied header or record bytes, **zero** dead `kind=0` MODL shadow parts,
+and **zero** unread donor markers (`69–76`, `92`).
+
+- **Pluggable `RoleTemplate` separation:** Fields not yet physically derived
+  from Forza meshes (hinge limits/damping params, panel masses, default
+  bonnet/boot tilt, and fallback box half-extents) live exclusively in
+  `ROLE_TEMPLATES_266` (extracted verbatim from vanilla `266` Desanne, verified
+  with 0 mismatches by `load_role_templates_from_upvh`, plus vanilla fleet
+  modes for roles `124` and `52`/`53`) and `ROOT_HULL_266_PRIMS`. Per-role
+  `PanelOverride` and `root_pdl` hooks let #903 Item 4b's derived panel
+  PDL/hinge/mass plug straight in without changing tree assembly.
+- **Direct geometry-driven topology:** Door counts (`2` vs `4`, plus van side
+  doors) come from `host_select.forza_info` / `_carbin_doors_from_car`; door
+  and wing boxes come from vertex-index shut-line components (`part_components_arrays`)
+  of Forza's `body` mesh; mirrors (`40`/`41`) are mounted directly under their
+  physical parent (`31`/`32` door, `33`/`34` wing, `4` bonnet, or `38` chassis)
+  via `MOUNT_TOUCH`/`MOUNT_REACH` before flattening (eliminating post-hoc
+  `_remount_mirrors`); open-top cars omit absent glass panels/markers; wheel
+  cylinders use exact `00BD5200` bounds (`make_cylinder_pdl`) and exact solid-cylinder
+  principal inertia (`Ix = m r²/2`, `Iy = Iz = m(3r² + w²)/12`); panel boxes
+  use `rebuild_pdl_bounds` and `panel_box_inertia`.
+- **Active markers only:** Emits only `Driver.exe` 1.04-read marker roles
+  (`10`/`11` seats, `46` front coupling, `47` steering, `63`/`64`/`65`/`67`
+  glass, `77` exhaust `<= 4`, `81` engine, `85` light-trail attachments).
+- **Roster-wide offline validation (721 / 721 cached FH1+FM4 cars, 0 failures):**
+  Every generated car passes `upvh.parse`, `Tree.decode(data).encode(derive_flags=True) == data`,
+  and `validate_invariants` (all runtime-meaningful `host_free.py` rules + MODL
+  UID / LOD-link / attachment checks):
+  - Slots: max `23` (`<= 31`); panel-data models: max `26` (`<= 63`); records:
+    `35..50` (vs `77` on donor 266).
+  - Body classes covered: 213 coupes, 112 hatches, 111 race, 99 supercars, 69
+    sedans, 47 convertibles, 39 muscle, 18 SUVs, 7 pickups, 3 vans, 1 wagon, 1
+    truck, 1 bus (`54` open-top, `347` split rear wheels).
+  - Doors: `606` 2-door, `115` 4-door.
+  - Direct mirror mounts: `281` (+x door `31`), `264` (-x door `32`), `753`
+    chassis (`38`), `38` bonnet (`4`), `2` front wings (`33`/`34`).
+- **Paired headless VM proof-of-concept (confirmed-runtime):** Swapping
+  zero-template-byte generated UPVHs + MODL part tables into host-266 ports of
+  `NIS_370Z_10` (2-door coupe, `80 -> 63` records, `33 -> 27` full parts) and
+  `BMW_M5_12` (4-door sedan, `80 -> 65` records, `33 -> 29` full parts) passed
+  `upvh lint` (`0 problem(s)` on both) and completed paired headless VM runs
+  (`vm1-20261225-174811` before vs `vm1-20261225-175010` after, `-Damage
+  -DamagePanels -DamageSide -DriveSeconds 3`) with `stage=finished crashed=False`,
+  rest height within `0.2 mm`, working cockpit/steering/gauges/driving (`83.7 mph`),
+  three side `applyDamage` hits, `fullVisualDamage`, `forceOpenPanels`, and
+  `removeAllPanels`. The generator remains self-contained and opt-in pending
+  #903 Item 4b (derived panel/hull collision) and Item 6 (handling).
