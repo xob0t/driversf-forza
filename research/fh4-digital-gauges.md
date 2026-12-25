@@ -749,6 +749,105 @@ unchanged), change only VEHC kind 1 on the 5 affected cars, preserve all
 pre-existing `DashboardInstrument` vertices and `MAZ_MX5_16`'s static `264 × 372`
 BC3 blocks byte-for-byte, and change 100% of offline `car_render` interior
 pixels strictly inside the new digital-display islands (`+534`, `+485`, `+241`,
-`+278`, `+179` px; `0` outside; `0` on `MAZ_RX7_97`). Temperature, odometer,
-trip, fuel needles, non-`DG2_LCD` fonts, and multi-field digital clusters remain
-open in #935.
+`+278`, `+179` px; `0` outside; `0` on `MAZ_RX7_97`).
+
+## Multi-font Loop-Blinn live gear islands (Part 2, confirmed-static)
+
+`convert.fh4_gauges` extends live gear islands from `DG2_LCD` only to all four
+capture-verified FH4 digital-gauge `.vfont` families (`DG2_LCD`, `Moire` /
+`DG3_Moire-Bold`, `DG4_PF_Ronda_Seven`, and `DG5_QuartzMS`), using the exact
+disassembled `.vfont` DXBC shader pair and derived WPF layout/animation bounds.
+
+### Loop-Blinn `.vfont` shader and 640 × 360 capture verification
+
+Disassembling the `.vfont` DXBC shaders in `ForzaHorizon4.exe` (`0x5b0fbc0` VS;
+`0x56c9970` and `0x576a950` PS) establishes the exact quadratic curve evaluation:
+
+- VS (`0x5b0fbc0`): transforms `(abs(x), y)` shifted by `(-0.5, 0)` (`0x5c8f520`),
+  emitting `(u, v, sign(x))` where `sign(x) = +1` for `x > 0` and `-1` for `x < 0`.
+- PS (`0x56c9970` / `0x576a950`): computes `d = (v - u * u) * sign`, screen
+  gradient `grad(d) = (grad(v) - 2 * u * grad(u)) * sign`, and
+  `alpha = saturate(d / |grad(d)| / AAtweak.x + AAtweak.y)^AAtweak.z * AAtweak.w`
+  with `AAtweak = (1, 0.5, 1, 1)` (`0x5c8f530`), i.e.
+  `saturate(0.5 + d / |grad(d)|)`. On linear-positive fonts (`DG2_LCD`,
+  `DG4_PF_Ronda_Seven`, `DG5_QuartzMS`, where `u = 0, sign = +1`), this
+  collapses identically to the affine `DG2` formula above; on `Moire`
+  (`DG3_Moire-Bold.vfont`), which contains curved quadratic Bézier triangles
+  (`u != 0, sign = -1`), it renders curved edges analytically.
+
+Testing `_vfont_coverage` at `dy = 0.00` (zero vertical offset) against shipped
+`640 × 360` DX11 `digitalGaugeCapture.swatchbin` red planes across all four
+fonts confirms exact placement and edge alpha:
+
+| Font (`Fonts.zip`) | Verification car (640 × 360 capture) | Pixels within 1 byte | Max abs error | Notes |
+| --- | --- | ---: | ---: | --- |
+| `DG2_LCD` (`DG2_LCD-BOLD.vfont`) | `FER_575_02`, `FER_355Berlinetta_94`, `FER_F430Scuderia_07`, `MAS_MC12_04`, `TOY_GT86_13` (`0`) | 100% (all 6) | 0–1 | Linear positive; `Center` and `Right` |
+| `DG4_PF_Ronda_Seven` (`DG4_PF_Ronda_Seven.vfont`) | `AST_VantageGT12_16` (316/316), `AUD_R8Plus_13` (22/22), `AST_V12Vantages_14` (316/316), `CAD_Escalade_12` (96/96) | 100% | 0–1 | Linear positive |
+| `DG5_QuartzMS` (`DG5_QuartzMS.vfont`) | `POR_911GT3RS_18` (208/208 at capture studio endpoints `16..37`) | 100% | 1 | Linear positive |
+| `Moire` (`DG3_Moire-Bold.vfont`) | `MCL_650SSpider_14` (241/241 at capture studio endpoints `16..234`) | 100% | 1 | Curved Loop-Blinn (`u != 0, sign = -1`) |
+
+Shipped `1280 × 720` captures (`AST_DBS_09`, `POR_911GT3RS_16`, `FER_488Pista_19`)
+show pixel-snapped WPF/DirectWrite authoring renders rather than runtime DX11
+`.vfont` output, whereas `640 × 360` captures match the DX11 shader directly.
+`DG1_Arial` (`DG1_ArialBold.vfont`) remains excluded on-crop because of its
+unsolved +4..6 px vertical offset and is loaded only for exact off-crop literal
+advance bounds.
+
+### Derived XAML layout and animation rules (zero fitting)
+
+Expanding beyond `DG2_LCD` uncovered five literal WPF XAML constructs present on
+production FH4 gear pages, all handled directly from WPF/Forza definitions:
+
+1. **Stable `Panel.ZIndex` ordering** (`_sort_children_zindex`): sorts direct
+   `Canvas` children by integer `Panel.ZIndex` (default `0`, rejecting
+   non-integers).
+2. **Storyboard keyframe geometry hull** (`_record_geom_anim`, `_animated_outside`):
+   for off-crop `Rectangle`/`Image` elements targeted by `Storyboard`
+   `ScaleTransform`/`RotateTransform`/`TranslateTransform`/`Width`/`Height`
+   animations (e.g. fuel/tach bars and needles on Porsche and Nissan clusters),
+   computes the exact convex hull over the base transform and every storyboard
+   keyframe and skips the element only when the entire hull stays strictly
+   outside the island crop; unknown animated properties or in-crop keyframes
+   are rejected.
+3. **Axis-aligned scaled solid `Rectangle` backing** (`_rect_transformed_bounds`):
+   evaluates exact bounds for `ScaleTransform`/`TranslateTransform` on solid
+   backing rectangles with `RenderTransformOrigin` (e.g. `Background_Gear` on
+   `NIS_GTR_17` and `POR_911GT3RS_16`), and skips identical-colour rectangles
+   over an already-uniform buffer as an exact no-op.
+4. **Zero-size unstroked Blend `Path`** (`_is_empty_path`): skips `Width="0"
+   Height="0"` unstroked untargeted Blend placeholder paths (`Data="M-32,608"`).
+5. **Exact off-crop literal text advance and `ScaleY` envelope**: checks
+   non-binding DG literal `FastTextBlock` strings against their actual `.vfont`
+   sum-of-advances span (`_literal_text_outside_crop`), and bounds `ScaleY != 1`
+   off-crop text with its exact affine `Height`/`RenderTransformOrigin` vertical
+   envelope.
+
+Hardening also applied: unsized `<Image>` (`Width <= 0` or `Height <= 0`) is
+rejected; `Opacity="0"` mask steady-state checks cover unparenthesized
+`"Opacity"`, `AutoReverse`, and `RepeatBehavior`; off-crop text requires a
+verified DG `FontFamily` and `ScaleTransform` before `SkewTransform`.
+
+### 759-car roster survey (Part 2)
+
+Across all 759 FH4 player archives, all 3 existing static-markings cars remain
+unchanged (`MAZ_MX5_16`, `MAZ_RX7_97`, `REN_Clio197_07`) and live gear coverage
+grows from **8** to **20** cars (**+12 new cars**, **22** total FH4 digital-panel
+cars), with all 20 verified `7/7 distinct` gear states and `0` cross-cell BC3
+bleed after DXT5 encode/decode:
+
+| Font | Count | Cars (`scale`, atlas column, island tris) |
+| --- | ---: | --- |
+| `DG2_LCD` (existing) | 8 | `MAZ_MX5_16` (`0.5`, 64w@448, 20t + 29t static), `FIA_124Spider_17` (`0.5`, 56w@456, 10t), `FER_575_02` (`1.0`, 52w@460, 10t), `FER_F430Scuderia_07` (`1.0`, 60w@452, 11t), `FER_355Berlinetta_94` (`0.5`, 48w@464, 8t), `FER_360Challenge_03` (`0.5`, 36w@476, 2t), `MAS_MC12_04` (`0.5`, 32w@480, 14t), `MAS_MC12_HE_04` (`0.5`, 32w@480, 14t) |
+| `DG5_QuartzMS` (new) | 9 | `FOR_FiestaSTRX43_15` (`0.5`, 36w@476, 16t), `NIS_GTR_17` (`0.5`, 60w@452, 28t), `NIS_GTR_RETAIL_17` (`0.5`, 60w@452, 28t), `POR_718CaymanGTS_18` (`0.5`, 44w@468, 16t), `POR_911GT3RS_16` (`0.5`, 40w@472, 10t), `POR_911GT3RS_RETAIL_16` (`0.5`, 40w@472, 10t), `POR_CaymanGTS_15` (`0.5`, 44w@468, 10t), `por_caymangt4_16` (`0.5`, 40w@472, 14t), `POR_MecanTurbo_15` (`0.5`, 36w@476, 14t) |
+| `Moire` (new) | 2 | `MCL_650SSpider_14` (`0.5`, 52w@460, 4t), `NIS_370Z_10` (`1.0`, 60w@452, 13t) |
+| `DG4_PF_Ronda_Seven` (new) | 1 | `AST_DBS_09` (`0.5`, 56w@456, 18t) |
+
+Note on DSF 6-gear cap: `Driver.exe FUN_008C2420` and `build/handling.py`
+(`MAX_GEARS = 6`) cap DSF vehicles to `<= 6` forward gears, so DSF's 7-state
+`GEAR` channel `(R, 1..6)` drives 7-speed Forza cars (`POR_911GT3RS_16`,
+`MCL_650SSpider_14`, `POR_MecanTurbo_15`) without wrapping.
+
+Remaining open in #935: `DG1_Arial` vertical offset, live 3-digit `{Binding Speed}`
+UV quad slicing (`TOY_GT86_13`, `343_Warthog_15`), `AnalogGear`/`AnalogSpeed`
+image-backed gauges (`JAG_IPACE_18`), non-`Gauges` pod attachments, and
+temperature/odometer/trip/fuel readouts without DSF channels.

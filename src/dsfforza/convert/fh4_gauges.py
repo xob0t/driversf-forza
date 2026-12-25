@@ -1,10 +1,12 @@
-"""FH4 printed instrument markings and live DG2 gear displays on DSF's Volt digital dial path.
+"""FH4 printed instrument markings and live vector-font gear displays on DSF's Volt digital dial path.
 
 Static markings use the first flat-backed image under a separate reading layer,
-cross-checked against the shipped capture. Live DG2_LCD gear islands composite
-literal XAML layers and the decoded .vfont glyphs onto a 7-cell R,1-6 column
-with disjoint 4x4 BC3 block rows for DSF's gear channel (6, 0). Neither path
-copies capture pixels. See research/fh4-digital-gauges.md.
+cross-checked against the shipped capture. Live gear islands composite literal
+XAML layers and FH4's decoded `.vfont` glyphs (DG2_LCD, Moire, DG4_PF_Ronda_Seven,
+DG5_QuartzMS) via the disassembled VS (0x5b0fbc0) and Loop-Blinn/linear PS
+(0x56c9970) onto a 7-cell R,1-6 column with disjoint 4x4 BC3 block rows for DSF's
+gear channel (6, 0). Neither path copies capture pixels. See
+research/fh4-digital-gauges.md.
 """
 
 from __future__ import annotations
@@ -34,8 +36,17 @@ _NAME = f"{_X}Name"
 _LOCAL = "{clr-namespace:ForzaUI}"
 _GEAR_CHARS = digital_dash.GEAR_CHARS  # R123456: DSF FUN_00891896 gear / 7
 _GEAR_STEP = np.float32(1.0 / 7.0)  # float32(1/7) at Driver.exe 0x00891896
-_DG2_FAMILY = "DG2_LCD"
-_DG2_VFONT = "DG2_LCD-BOLD.vfont"
+# Capture-verified FH4 digital-gauge .vfont families (media/ui/Fonts.zip).
+# DG1_ArialBold is loaded solely for off-crop literal text advance bounds; it is
+# never rendered on-crop because of its unsolved vertical offset (research/fh4-digital-gauges.md).
+_RENDER_VFONTS = {
+    "DG2_LCD": "DG2_LCD-BOLD.vfont",
+    "Moire": "DG3_Moire-Bold.vfont",
+    "DG4_PF_Ronda_Seven": "DG4_PF_Ronda_Seven.vfont",
+    "DG5_QuartzMS": "DG5_QuartzMS.vfont",
+}
+_ALL_DG_VFONTS = {**_RENDER_VFONTS, "DG1_Arial": "DG1_ArialBold.vfont"}
+_DG_ALL_FAMILIES = frozenset(_ALL_DG_VFONTS)
 # Max vertical glyph extent below Canvas.Top across all 5 FH4 DG .vfont files
 # (DG4_PF_Ronda_Seven.vfont: ascent 1.375 - min_y -0.253 = 1.628 em; min top is +0.011 em).
 _DG_MAX_BOT_EM = 1.63
@@ -99,18 +110,30 @@ def read_vfont(header: bytes, page: bytes) -> _Font:
 
 
 @functools.lru_cache(maxsize=4)
-def _load_dg2_font(fonts_zip: Path) -> _Font | None:
+def _load_dg_fonts(fonts_zip: Path) -> tuple[dict[str, _Font], dict[str, _Font]]:
+    """Return (renderable_fonts, all_dg_fonts) from FH4 media/ui/Fonts.zip."""
     if not fonts_zip.is_file():
-        return None
+        return {}, {}
+    renderable: dict[str, _Font] = {}
+    all_fonts: dict[str, _Font] = {}
     try:
         with zipfile.ZipFile(fonts_zip) as fz:
-            font = read_vfont(fz.read(_DG2_VFONT), fz.read(_DG2_VFONT + "0"))
-    except (OSError, KeyError, ValueError, struct.error, zipfile.BadZipFile):
-        return None
-    return font if font.family == _DG2_FAMILY else None
+            for family, filename in _ALL_DG_VFONTS.items():
+                try:
+                    font = read_vfont(fz.read(filename), fz.read(filename + "0"))
+                except (KeyError, ValueError, struct.error):
+                    continue
+                if font.family != family:
+                    continue
+                all_fonts[family] = font
+                if family in _RENDER_VFONTS:
+                    renderable[family] = font
+    except (OSError, zipfile.BadZipFile):
+        return {}, {}
+    return renderable, all_fonts
 
 
-def _dg2_glyph_xy(
+def _vfont_glyph_xy(
     font: _Font,
     char: str,
     *,
@@ -120,10 +143,10 @@ def _dg2_glyph_xy(
     size: float,
     align: str,
     scale_x: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (canvas_x, canvas_y, v) per triangle for one linear-positive DG2 glyph."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (canvas_x, canvas_y, u, v, sign) per triangle for one FH4 .vfont glyph (VS 0x5b0fbc0)."""
     if (
-        font.family != _DG2_FAMILY
+        font.family not in _RENDER_VFONTS
         or len(char) != 1
         or char not in font.glyphs
         or not all(math.isfinite(val) for val in (left, top, width, size, scale_x))
@@ -131,24 +154,26 @@ def _dg2_glyph_xy(
         or size <= 0
         or scale_x <= 0
     ):
-        raise ValueError("Expected one DG2 glyph and finite positive metrics")
+        raise ValueError("Expected one supported DG glyph and finite positive metrics")
     glyph = font.glyphs[char]
     remaining = width - size * glyph.advance
-    # Local Canvas pen rounding verified to 1 byte on Center (FER_575_02, FER_599GTO_11,
-    # FER_355Berlinetta_94) and Right (FER_F430Scuderia_07, MAS_MC12_04, MAS_MC12_HE_04).
+    # Local Canvas pen rounding verified to 1 byte on Center (DG2, DG4, DG5, Moire)
+    # and Right (FER_F430Scuderia_07, MAS_MC12_04, MAS_MC12_HE_04).
     pen = {"Center": round(remaining / 2.0), "Right": round(remaining)}[align]
     centre = width / 2.0
     baseline = top + size * font.ascent
     x, y, u, v = np.moveaxis(glyph.triangles, -1, 0)
-    if np.any(u != 0) or np.any(x <= 0):
-        raise ValueError("Only linear positive DG2 triangles supported")
+    # VS 0x5b0fbc0: abs(x) for position, sign(x) (+1 for x>0, -1 for x<0, 0 for x==0) in o1.z.
+    sign = np.where(x > 0, 1.0, np.where(x < 0, -1.0, 0.0))
+    if np.any(sign == 0):
+        raise ValueError("Zero-sign .vfont vertex unsupported")
     # Origin (-0.5, 0) from 0x5c8f520; local pen rounded before ScaleX about block centre.
-    canvas_x = left + centre + scale_x * (pen - centre + size * (x - 0.5))
+    canvas_x = left + centre + scale_x * (pen - centre + size * (np.abs(x) - 0.5))
     canvas_y = baseline - size * y
-    return canvas_x, canvas_y, v
+    return canvas_x, canvas_y, u, v, sign
 
 
-def _dg2_coverage(
+def _vfont_coverage(
     font: _Font,
     char: str,
     crop: tuple[int, int, int, int],
@@ -162,10 +187,10 @@ def _dg2_coverage(
     opacity: float,
     scale: float,
 ) -> np.ndarray:
-    """Evaluate FH4's linear DG2 .vfont VS (0x5b0fbc0) and PS (0x56c9970) with AAtweak=(1,0.5,1,1)."""
+    """Evaluate FH4's .vfont VS (0x5b0fbc0) and Loop-Blinn/linear PS (0x56c9970) with AAtweak=(1,0.5,1,1)."""
     if not (math.isfinite(opacity) and 0 <= opacity <= 1 and math.isfinite(scale) and scale > 0):
         raise ValueError("Expected finite valid opacity and positive scale")
-    canvas_x, canvas_y, v = _dg2_glyph_xy(
+    canvas_x, canvas_y, u, v, sign = _vfont_glyph_xy(
         font, char, left=left, top=top, width=width, size=size, align=align, scale_x=scale_x
     )
     x0, y0, x1, y1 = crop
@@ -183,10 +208,21 @@ def _dg2_coverage(
         inv = np.linalg.inv(basis)
         weights = (np.stack((xx, yy), axis=-1) + 0.5 - xy[2]) @ inv
         inside = (weights >= 0).all(axis=-1) & (weights.sum(axis=-1) <= 1)
-        delta = v[ti, :2] - v[ti, 2]
-        length = np.linalg.norm(inv @ delta)
-        dist = weights @ delta + v[ti, 2]
-        alpha = np.clip(0.5 + dist / length, 0.0, 1.0) if length else (dist > 0)
+        du = u[ti, :2] - u[ti, 2]
+        dv = v[ti, :2] - v[ti, 2]
+        ds = sign[ti, :2] - sign[ti, 2]
+        uu = weights @ du + u[ti, 2]
+        vv = weights @ dv + v[ti, 2]
+        ss = weights @ ds + sign[ti, 2]
+        # PS 0x56c9970 / 0x576a950: d = (v - u^2) * s, alpha = saturate(0.5 + d / |grad(d)|).
+        gu = inv @ du
+        gv = inv @ dv
+        gd = (gv[None, None, :] - 2.0 * uu[..., None] * gu[None, None, :]) * ss[..., None]
+        length = np.linalg.norm(gd, axis=-1)
+        dist = (vv - uu * uu) * ss
+        alpha = np.where(
+            length > 0, np.clip(0.5 + dist / np.where(length > 0, length, 1.0), 0.0, 1.0), (dist > 0).astype(float)
+        )
         dst = result[lo_y:hi_y, lo_x:hi_x]
         dst += inside * opacity * alpha * (1.0 - dst)
     return result
@@ -310,17 +346,73 @@ def _xaml_colour(value: str | None) -> tuple[int, int, int] | None:
     return None
 
 
-def _opacity_ends_zero(track: ET.Element) -> bool:
-    """True when an uncontrolled Opacity animation ends at steady-state 0."""
+_OPACITY_PROPS = frozenset({"(UIElement.Opacity)", "Opacity"})
+_VIS_OR_OPACITY_PROPS = frozenset({"(UIElement.Opacity)", "Opacity", "(UIElement.Visibility)", "Visibility"})
+
+
+def _is_single_play(elem: ET.Element) -> bool:
+    """True unless a Storyboard or timeline repeats or auto-reverses."""
+    if elem.get("AutoReverse", "False") != "False":
+        return False
+    repeat = elem.get("RepeatBehavior")
+    return repeat is None or repeat in {"1x", "1"}
+
+
+def _opacity_ends_zero(track: ET.Element, sb: ET.Element) -> bool:
+    """True when an uncontrolled Opacity animation plays once and ends at steady-state 0."""
     prop = track.get("Storyboard.TargetProperty", "")
-    if prop != "(UIElement.Opacity)":
+    if prop not in _OPACITY_PROPS:
         return True
+    if not (_is_single_play(sb) and _is_single_play(track)):
+        return False
     keyframes = [k for k in track if "KeyFrame" in k.tag]
     if not keyframes:
         to_val = track.get("To")
         return to_val is not None and float(to_val) == 0.0
     last_val = keyframes[-1].get("Value")
     return last_val is not None and float(last_val) == 0.0
+
+
+def _track_values(track: ET.Element) -> list[float] | None:
+    keyframes = [k for k in track if "KeyFrame" in k.tag]
+    try:
+        if keyframes:
+            vals = [float(k.get("Value", "")) for k in keyframes]
+        else:
+            vals = [float(track.attrib[a]) for a in ("From", "To") if a in track.attrib]
+    except ValueError:
+        return None
+    return vals if vals and all(math.isfinite(v) for v in vals) else None
+
+
+def _anim_prop_key(prop: str) -> str | None:
+    suffixes = {
+        "(RotateTransform.Angle)": "rot",
+        "(ScaleTransform.ScaleX)": "sx",
+        "(ScaleTransform.ScaleY)": "sy",
+        "(TranslateTransform.X)": "tx",
+        "(TranslateTransform.Y)": "ty",
+    }
+    for suffix, key in suffixes.items():
+        if prop.endswith(suffix):
+            return key
+    if prop in {"(FrameworkElement.Width)", "Width"}:
+        return "w"
+    if prop in {"(FrameworkElement.Height)", "Height"}:
+        return "h"
+    return None
+
+
+def _record_geom_anim(anim_map: dict[str, dict], target: str, track: ET.Element, prop: str) -> None:
+    entry = anim_map.setdefault(target, {})
+    key = _anim_prop_key(prop)
+    vals = _track_values(track) if key is not None else None
+    if key is None or vals is None:
+        entry["other"] = None
+        return
+    lo, hi = min(vals), max(vals)
+    prev = entry.get(key)
+    entry[key] = (lo, hi) if prev is None else (min(prev[0], lo), max(prev[1], hi))
 
 
 def _page_context(page: ET.Element):
@@ -335,7 +427,8 @@ def _page_context(page: ET.Element):
             controlled_sbs.add(match.group(1).strip())
     all_targets = {v for e in page.iter() for k, v in e.items() if k.endswith("TargetName")}
     active_zero_targets: set[str] = set()
-    geom_props: dict[str, set[str]] = {}
+    geom_targets: set[str] = set()
+    anim_map: dict[str, dict] = {}
     for sb in page.findall(f".//{_UI}Storyboard"):
         is_controlled = sb.get(f"{_X}Key", "") in controlled_sbs
         for e in sb.iter():
@@ -343,11 +436,12 @@ def _page_context(page: ET.Element):
             if target is None:
                 continue
             prop = e.get("Storyboard.TargetProperty", "")
-            if prop not in ("(UIElement.Opacity)", "(UIElement.Visibility)"):
-                geom_props.setdefault(target, set()).add(prop)
-            if is_controlled or not _opacity_ends_zero(e):
+            if prop not in _VIS_OR_OPACITY_PROPS:
+                geom_targets.add(target)
+                _record_geom_anim(anim_map, target, e, prop)
+            if is_controlled or not _opacity_ends_zero(e, sb):
                 active_zero_targets.add(target)
-    return styles, all_targets, active_zero_targets, set(geom_props), geom_props
+    return styles, all_targets, active_zero_targets, geom_targets, anim_map
 
 
 def _gear_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> list[tuple[int, int, int]] | None:
@@ -372,50 +466,155 @@ def _gear_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> list[tuple[int,
     return cells
 
 
-def _rotated_image_outside(node: ET.Element, rx: float, ry: float, rw: float, rh: float, box) -> bool:
-    """True if a rotated/translated Image stays strictly outside native crop `box` for any angle."""
-    rto = node.get("RenderTransformOrigin")
-    rt = node.find(f"{_UI}Image.RenderTransform")
-    if not rto or rt is None or len(node) != 1 or not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
-        return False
+def _parse_rto_str(rto: str | None) -> tuple[float, float] | None:
+    if not rto:
+        return (0.0, 0.0)
     parts = rto.split(",")
     if len(parts) != 2:
-        return False
+        return None
     ox_f, oy_f = float(parts[0]), float(parts[1])
-    if not (math.isfinite(ox_f) and math.isfinite(oy_f)):
-        return False
-    tx, ty = 0.0, 0.0
-    saw_translate = False
+    return (ox_f, oy_f) if (math.isfinite(ox_f) and math.isfinite(oy_f)) else None
+
+
+def _parse_rto(node: ET.Element) -> tuple[float, float] | None:
+    return _parse_rto_str(node.get("RenderTransformOrigin"))
+
+
+def _parse_transform_group(rt: ET.Element) -> tuple[float, float, float, float, bool] | None:
+    """Parse Scale/Rotate/Translate TransformGroup; returns (sx, sy, tx, ty, rotated) or None."""
+    sx, sy, tx, ty = 1.0, 1.0, 0.0, 0.0
+    rotated, saw_translate = False, False
     for el in rt.iter():
         etag = el.tag.split("}")[-1]
         if etag == "TranslateTransform":
             dx, dy = float(el.get("X", 0)), float(el.get("Y", 0))
             if not (math.isfinite(dx) and math.isfinite(dy)):
-                return False
+                return None
             tx += dx
             ty += dy
-            if dx != 0.0 or dy != 0.0:
-                saw_translate = True
+            saw_translate = saw_translate or dx != 0.0 or dy != 0.0
+        elif etag == "ScaleTransform":
+            if saw_translate or float(el.get("CenterX", 0)) != 0.0 or float(el.get("CenterY", 0)) != 0.0:
+                return None
+            s_x, s_y = float(el.get("ScaleX", 1)), float(el.get("ScaleY", 1))
+            if not (math.isfinite(s_x) and math.isfinite(s_y)) or (rotated and s_x != s_y):
+                return None
+            sx *= s_x
+            sy *= s_y
         elif etag == "RotateTransform":
             if saw_translate or float(el.get("CenterX", 0)) != 0.0 or float(el.get("CenterY", 0)) != 0.0:
-                return False
-        elif etag == "ScaleTransform":
-            if (
-                float(el.get("ScaleX", 1)) != 1.0
-                or float(el.get("ScaleY", 1)) != 1.0
-                or float(el.get("CenterX", 0)) != 0.0
-                or float(el.get("CenterY", 0)) != 0.0
-            ):
-                return False
+                return None
+            ang = float(el.get("Angle", 0))
+            if not math.isfinite(ang):
+                return None
+            rotated = rotated or ang != 0.0
         elif etag == "SkewTransform":
             if any(float(v) != 0.0 for v in el.attrib.values()):
-                return False
-        elif etag not in ("Image.RenderTransform", "TransformGroup"):
-            return False
-    px, py = rx + ox_f * rw, ry + oy_f * rh
-    rad = max(math.hypot(cx - px, cy - py) for cx, cy in ((rx, ry), (rx + rw, ry), (rx, ry + rh), (rx + rw, ry + rh)))
-    nx0, ny0, nx1, ny1 = box
-    return px + tx + rad <= nx0 or px + tx - rad >= nx1 or py + ty + rad <= ny0 or py + ty - rad >= ny1
+                return None
+        elif not etag.endswith(".RenderTransform") and etag != "TransformGroup":
+            return None
+    return sx, sy, tx, ty, rotated
+
+
+def _element_transform(node: ET.Element, tag: str) -> tuple[float, float, float, float, bool] | None:
+    """Return (sx, sy, tx, ty, rotated) for a Rectangle/Image element, rejecting unknown children."""
+    if not len(node):
+        return (1.0, 1.0, 0.0, 0.0, False)
+    rt = None
+    allowed_paint = {f"{_UI}{tag}.Fill", f"{_UI}{tag}.OpacityMask"}
+    for child in node:
+        if child.tag == f"{_UI}{tag}.RenderTransform":
+            if rt is not None:
+                return None
+            rt = child
+        elif child.tag not in allowed_paint:
+            return None
+    return _parse_transform_group(rt) if rt is not None else (1.0, 1.0, 0.0, 0.0, False)
+
+
+def _hull_for_params(rx: float, ry: float, w: float, h: float, rto, sx: float, sy: float, *, rotated: bool):
+    px, py = rx + rto[0] * w, ry + rto[1] * h
+    if rotated:
+        rad = max(
+            math.hypot((cx - px) * sx, (cy - py) * sy)
+            for cx, cy in ((rx, ry), (rx + w, ry), (rx, ry + h), (rx + w, ry + h))
+        )
+        return px - rad, py - rad, px + rad, py + rad
+    a, b = px + (rx - px) * sx, px + (rx + w - px) * sx
+    c, d = py + (ry - py) * sy, py + (ry + h - py) * sy
+    return min(a, b), min(c, d), max(a, b), max(c, d)
+
+
+def _animated_outside(
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    tg: tuple[float, float, float, float, bool],
+    rto: tuple[float, float],
+    anim: dict | None,
+    box_n: tuple[int, int, int, int],
+) -> bool:
+    """True when an element stays strictly outside `box_n` over its base transform and all storyboard keyframes."""
+    if anim and "other" in anim:
+        return False
+    base_sx, base_sy, base_tx, base_ty, rotated = tg
+    is_rot = rotated or bool(anim and "rot" in anim)
+    sx_vals = {base_sx, *(anim["sx"] if anim and "sx" in anim else ())}
+    sy_vals = {base_sy, *(anim["sy"] if anim and "sy" in anim else ())}
+    tx_vals = {base_tx, *(anim["tx"] if anim and "tx" in anim else ())}
+    ty_vals = {base_ty, *(anim["ty"] if anim and "ty" in anim else ())}
+    w_vals = {rw, *(anim["w"] if anim and "w" in anim else ())}
+    h_vals = {rh, *(anim["h"] if anim and "h" in anim else ())}
+    if any(v < 0 for v in w_vals) or any(v < 0 for v in h_vals):
+        return False
+    hulls = [
+        _hull_for_params(rx, ry, w, h, rto, sx, sy, rotated=is_rot)
+        for w in w_vals
+        for h in h_vals
+        for sx in sx_vals
+        for sy in sy_vals
+    ]
+    x0 = min(b[0] for b in hulls) + min(tx_vals)
+    y0 = min(b[1] for b in hulls) + min(ty_vals)
+    x1 = max(b[2] for b in hulls) + max(tx_vals)
+    y1 = max(b[3] for b in hulls) + max(ty_vals)
+    nx0, ny0, nx1, ny1 = box_n
+    return x1 <= nx0 or x0 >= nx1 or y1 <= ny0 or y0 >= ny1
+
+
+def _rect_transformed_bounds(
+    node: ET.Element, rx: float, ry: float, rw: float, rh: float
+) -> tuple[float, float, float, float] | None:
+    """Exact axis-aligned bounds of a solid Rectangle with pure Scale/Translate RenderTransform."""
+    if not len(node):
+        return (rx, ry, rx + rw, ry + rh)
+    rt = node.find(f"{_UI}Rectangle.RenderTransform")
+    if rt is None or len(node) != 1:
+        return None
+    tg = _parse_transform_group(rt)
+    if tg is None or tg[4] or tg[0] <= 0 or tg[1] <= 0:
+        return None
+    sx, sy, tx, ty, _ = tg
+    if (sx != 1.0 or sy != 1.0) and "RenderTransformOrigin" not in node.attrib:
+        return None
+    rto = _parse_rto(node)
+    if rto is None:
+        return None
+    x0, y0, x1, y1 = _hull_for_params(rx, ry, rw, rh, rto, sx, sy, rotated=False)
+    return x0 + tx, y0 + ty, x1 + tx, y1 + ty
+
+
+def _sort_children_zindex(node: ET.Element) -> list[ET.Element]:
+    """Stable WPF Panel.ZIndex ordering of direct Canvas children (default 0; rejects non-integers)."""
+
+    def zkey(child: ET.Element) -> int:
+        for k, v in child.attrib.items():
+            if k.endswith("ZIndex"):
+                return int(v)
+        return 0
+
+    return sorted(node, key=zkey)
 
 
 def _is_centre_origin(value: str | None) -> bool:
@@ -428,6 +627,7 @@ def _is_centre_origin(value: str | None) -> bool:
 
 
 def _text_outside_crop(
+    ff: str | None,
     left: float,
     top: float,
     w: float,
@@ -439,8 +639,8 @@ def _text_outside_crop(
     *,
     rto_centre: bool,
 ) -> bool:
-    """True when an un-rotated FastTextBlock cannot reach `box_n` regardless of string length."""
-    if abs(skew_x) >= 89.0:
+    """True when an un-rotated DG FastTextBlock cannot reach `box_n` regardless of string length."""
+    if ff not in _DG_ALL_FAMILIES or abs(skew_x) >= 89.0:
         return False
     nx0, ny0, nx1, ny1 = box_n
     if top >= ny1 or top + sz * _DG_MAX_BOT_EM <= ny0:
@@ -456,20 +656,122 @@ def _text_outside_crop(
     return align == "Left" and bx0 - pad_x >= nx1
 
 
+def _literal_text_outside_crop(
+    text: str,
+    font: _Font | None,
+    left: float,
+    w: float,
+    sz: float,
+    align: str,
+    sx: float,
+    skew_x: float,
+    box_n: tuple[int, int, int, int],
+    *,
+    rto_centre: bool,
+) -> bool:
+    """Exact horizontal bound for a literal (non-binding) string using `.vfont` glyph advances."""
+    if (
+        font is None
+        or text.startswith("{Binding ")
+        or abs(skew_x) >= 89.0
+        or ((sx != 1.0 or skew_x != 0.0) and not rto_centre)
+    ):
+        return False
+    if not all(ch in font.glyphs for ch in text):
+        return False
+    span = sum(font.glyphs[ch].advance for ch in text) * sz
+    mid_x = left + w / 2.0
+    pad_x = _DG_MAX_OVERHANG_EM * sz * sx + abs(math.tan(math.radians(skew_x))) * sz * _DG_MAX_BOT_EM
+    if align == "Right":
+        lo_x, hi_x = mid_x + sx * (w / 2.0 - span) - pad_x, mid_x + sx * (w / 2.0) + pad_x
+    elif align == "Center":
+        lo_x, hi_x = mid_x - sx * (span / 2.0) - pad_x, mid_x + sx * (span / 2.0) + pad_x
+    else:
+        lo_x, hi_x = mid_x - sx * (w / 2.0) - pad_x, mid_x + sx * (span - w / 2.0) + pad_x
+    nx0, _, nx1, _ = box_n
+    return hi_x <= nx0 or lo_x >= nx1
+
+
 def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
+    name = node.get(_NAME, "FastTextBlock")
+    if name in st.geom_targets:
+        return False
     st_props = _resolve_text_style(node, st)
     if st_props is None:
         return False
+    ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
     rto = node.get("RenderTransformOrigin") or st_props.get("RenderTransformOrigin")
     left = px + float(node.get("Canvas.Left", 0))
     top = py + float(node.get("Canvas.Top", 0))
     w = float(node.get("Width", 0))
     sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
-    sx, skew_x, other = _text_transform(node)
-    if other or not all(math.isfinite(v) for v in (left, top, w, sz, sx, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
+    sx, sy, skew_x, other = _text_transform(node)
+    if (
+        other
+        or not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x))
+        or w <= 0
+        or sz <= 0
+        or sx <= 0
+        or sy <= 0
+    ):
         return False
-    return _text_outside_crop(left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=_is_centre_origin(rto))
+    if sy != 1.0:
+        if ff not in _DG_ALL_FAMILIES or skew_x != 0.0:
+            return False
+        rto_pt = _parse_rto_str(rto)
+        h_decl = float(node.get("Height", st_props.get("Height", 0)))
+        if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0) or not math.isfinite(h_decl) or h_decl < 0:
+            return False
+        g_max = sz * _DG_MAX_BOT_EM
+        h_max = max(h_decl, g_max)
+        # Exact affine envelope for y' = (1 - sy)*py + sy*y with py in [top, top+h_max], y in [top, top+g_max].
+        y_lo = top - (sy - 1.0) * h_max if sy > 1.0 else top
+        y_hi = top + sy * g_max if sy > 1.0 else top + h_max
+        _, ny0, _, ny1 = st.box_n
+        return y_lo >= ny1 or y_hi <= ny0
+    rto_c = _is_centre_origin(rto)
+    if _text_outside_crop(ff, left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_c):
+        return True
+    return _literal_text_outside_crop(
+        node.get("Text", ""),
+        st.all_fonts.get(ff or ""),
+        left,
+        w,
+        sz,
+        align,
+        sx,
+        skew_x,
+        st.box_n,
+        rto_centre=rto_c,
+    )
+
+
+def _is_empty_path(node: ET.Element, name: str, st: _GearEvalState) -> bool:
+    """Zero-size unstroked Blend Path artefact (e.g. Data='M-32,608', Width=0, Height=0)."""
+    return (
+        float(node.get("Width", -1)) == 0.0
+        and float(node.get("Height", -1)) == 0.0
+        and "Stroke" not in node.attrib
+        and name not in st.all_targets
+        and len(node) == 0
+    )
+
+
+def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, name: str, st: _GearEvalState) -> bool:
+    if tag == "Rectangle" and "Stroke" in node.attrib:
+        return False
+    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw < 0 or rh < 0:
+        return False
+    if tag == "Image" and (rw <= 0 or rh <= 0):
+        return False
+    rto = _parse_rto(node)
+    tg = _element_transform(node, tag)
+    if rto is None or tg is None:
+        return False
+    return _animated_outside(rx, ry, rw, rh, tg, rto, st.anim_map.get(name), st.box_n)
 
 
 def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
@@ -478,11 +780,10 @@ def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalS
     name = node.get(_NAME, tag)
     if tag in {"StoryboardController", "VisualStateManager.VisualStateGroups"}:
         return True
-    if name in st.geom_targets:
-        return False
-    nx0, ny0, nx1, ny1 = st.box_n
+    if tag == "Path":
+        return _is_empty_path(node, name, st)
     if tag == "Canvas":
-        if node.get("ClipToBounds", "False") == "True":
+        if name in st.geom_targets or node.get("ClipToBounds", "False") == "True":
             return False
         if any("." in c.tag.split("}")[-1] and not c.tag.endswith("VisualStateGroups") for c in node):
             return False
@@ -491,19 +792,14 @@ def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalS
             return False
         if node.get("Background", "Transparent") != "Transparent":
             cw, ch = float(node.get("Width", 0)), float(node.get("Height", 0))
-            if not (math.isfinite(cw) and math.isfinite(ch)):
-                return False
-            if px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0:
+            nx0, ny0, nx1, ny1 = st.box_n
+            if not (math.isfinite(cw) and math.isfinite(ch)) or (
+                px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0
+            ):
                 return False
         return all(_subtree_outside_crop(child, px + cx, py + cy, st) for child in node)
     if tag in ("Rectangle", "Image"):
-        rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
-        rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-        if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
-            return False
-        if len(node):
-            return tag == "Image" and _rotated_image_outside(node, rx, ry, rw, rh, st.box_n)
-        return rx + rw <= nx0 or rx >= nx1 or ry + rh <= ny0 or ry >= ny1
+        return _rect_or_image_outside(node, tag, px, py, name, st)
     return tag == "FastTextBlock" and _text_node_outside_crop(node, px, py, st)
 
 
@@ -517,36 +813,38 @@ def _resolve_text_style(node: ET.Element, st: _GearEvalState) -> dict[str, str] 
     return st.styles.get(key)
 
 
-def _text_transform(node: ET.Element) -> tuple[float, float, bool]:
-    """Return (scale_x, skew_x, has_other_transform) for a FastTextBlock."""
-    sx, skew_x, other = 1.0, 0.0, False
+def _text_transform(node: ET.Element) -> tuple[float, float, float, bool]:
+    """Return (scale_x, scale_y, skew_x, has_other_transform) for a FastTextBlock."""
+    sx, sy, skew_x, other, saw_skew = 1.0, 1.0, 0.0, False, False
     rt = node.find(f"{_LOCAL}FastTextBlock.RenderTransform")
     if rt is None:
-        return sx, skew_x, other
+        return sx, sy, skew_x, other
     for el in rt.iter():
         tag = el.tag.split("}")[-1]
         if tag == "ScaleTransform":
-            sx = float(el.get("ScaleX", 1.0))
-            if (
-                float(el.get("ScaleY", 1.0)) != 1.0
-                or float(el.get("CenterX", 0.0)) != 0.0
-                or float(el.get("CenterY", 0.0)) != 0.0
-            ):
+            if saw_skew or float(el.get("CenterX", 0.0)) != 0.0 or float(el.get("CenterY", 0.0)) != 0.0:
                 other = True
+            sx *= float(el.get("ScaleX", 1.0))
+            sy *= float(el.get("ScaleY", 1.0))
         elif tag == "SkewTransform":
-            skew_x = float(el.get("AngleX", 0.0))
+            ax = float(el.get("AngleX", 0.0))
             if (
                 float(el.get("AngleY", 0.0)) != 0.0
                 or float(el.get("CenterX", 0.0)) != 0.0
                 or float(el.get("CenterY", 0.0)) != 0.0
             ):
                 other = True
+            if ax != 0.0:
+                if saw_skew:
+                    other = True
+                skew_x = ax
+                saw_skew = True
         elif tag in ("RotateTransform", "TranslateTransform"):
             if any(float(v) != 0.0 for v in el.attrib.values()):
                 other = True
         elif tag not in ("FastTextBlock.RenderTransform", "TransformGroup"):
             other = True
-    return sx, skew_x, other
+    return sx, sy, skew_x, other
 
 
 @dataclass
@@ -554,98 +852,35 @@ class _GearEvalState:
     crop_s: tuple[int, int, int, int]
     box_n: tuple[int, int, int, int]
     scale: float
-    font: _Font
+    fonts: dict[str, _Font]
+    all_fonts: dict[str, _Font]
     styles: dict[str, dict[str, str]]
     all_targets: set[str]
     controlled_targets: set[str]
     geom_targets: set[str]
-    geom_props: dict[str, set[str]]
+    anim_map: dict[str, dict]
     resolve: object
     gear_char: str
     rgb: np.ndarray | None = None
-    gear_blocks: list[tuple[float, float, float, float, str, float]] | None = None
+    gear_blocks: list[tuple[_Font, float, float, float, float, str, float]] | None = None
 
     def __post_init__(self):
         self.gear_blocks = []
 
 
-_RECT_PAINT_CHILDREN = frozenset({f"{_UI}Rectangle.Fill", f"{_UI}Rectangle.OpacityMask"})
-_RECT_X_PROPS = ("(ScaleTransform.ScaleX)", "(TranslateTransform.X)")
-_RECT_Y_PROPS = ("(ScaleTransform.ScaleY)", "(TranslateTransform.Y)")
-
-
-def _rect_render_transform(rt: ET.Element) -> tuple[float, float, float, float] | None:
-    """Return (sx, sy, tx, ty) for an axis-aligned scale/translate RenderTransform, else None."""
-    sx, sy, tx, ty = 1.0, 1.0, 0.0, 0.0
-    for el in rt.iter():
-        etag = el.tag.split("}")[-1]
-        if etag == "ScaleTransform":
-            if float(el.get("CenterX", 0)) != 0.0 or float(el.get("CenterY", 0)) != 0.0:
-                return None
-            sx *= float(el.get("ScaleX", 1))
-            sy *= float(el.get("ScaleY", 1))
-        elif etag == "TranslateTransform":
-            tx += float(el.get("X", 0))
-            ty += float(el.get("Y", 0))
-        elif etag in ("RotateTransform", "SkewTransform"):
-            if any(float(v) != 0.0 for v in el.attrib.values()):
-                return None
-        elif etag not in ("Rectangle.RenderTransform", "TransformGroup"):
-            return None
-    if not all(math.isfinite(v) for v in (sx, sy, tx, ty)):
-        return None
-    return sx, sy, tx, ty
-
-
-def _rect_outside_crop(
-    node: ET.Element, rx: float, ry: float, rw: float, rh: float, name: str, st: _GearEvalState
-) -> bool:
-    """True when a Rectangle cannot reach `st.box_n`, accounting for RenderTransform and Storyboards."""
-    nx0, ny0, nx1, ny1 = st.box_n
-    props = st.geom_props.get(name, ())
-    rt = None
-    for child in node:
-        if child.tag == f"{_UI}Rectangle.RenderTransform":
-            if rt is not None:
-                return False
-            rt = child
-        elif child.tag not in _RECT_PAINT_CHILDREN:
-            return False
-    if "Stroke" in node.attrib:
-        return False
-    if rt is None and not props:
-        return rx + rw <= nx0 or rx >= nx1 or ry + rh <= ny0 or ry >= ny1
-    vals = _rect_render_transform(rt) if rt is not None else (1.0, 1.0, 0.0, 0.0)
-    if vals is None:
-        return False
-    sx, sy, tx, ty = vals
-    if not props:
-        if sx == 1.0 and sy == 1.0:
-            return rx + tx + rw <= nx0 or rx + tx >= nx1 or ry + ty + rh <= ny0 or ry + ty >= ny1
-        if sy == 1.0 and ty == 0.0 and (ry + rh <= ny0 or ry >= ny1):
-            return True
-        return sx == 1.0 and tx == 0.0 and (rx + rw <= nx0 or rx >= nx1)
-    if sy == 1.0 and ty == 0.0 and all(p.endswith(_RECT_X_PROPS) for p in props):
-        return ry + rh <= ny0 or ry >= ny1
-    if sx == 1.0 and tx == 0.0 and all(p.endswith(_RECT_Y_PROPS) for p in props):
-        return rx + rw <= nx0 or rx >= nx1
-    return False
-
-
 def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
+    if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
+        return True
     nx0, ny0, nx1, ny1 = st.box_n
     ox, oy, x_end, y_end = st.crop_s
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or name in st.all_targets:
         return False
-    if _rect_outside_crop(node, rx, ry, rw, rh, name, st):
-        return True
-    if name in st.all_targets or len(node):
+    bounds = _rect_transformed_bounds(node, rx, ry, rw, rh)
+    if bounds is None:
         return False
-    ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
-    if ex0 >= ex1 or ey0 >= ey1:
-        return True
+    ex0, ey0, ex1, ey1 = max(nx0, bounds[0]), max(ny0, bounds[1]), min(nx1, bounds[2]), min(ny1, bounds[3])
     col = _xaml_colour(node.get("Fill"))
     if col is None:
         return False
@@ -654,6 +889,9 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
         return True
     if st.rgb is None:
         return False
+    # Identical colour over an already-uniform buffer is an exact no-op even on fractional edges.
+    if (st.rgb == np.array(col, np.uint8)).all():
+        return True
     se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
     if any(abs(v - round(v)) > 1e-6 for v in se):
         return False
@@ -663,27 +901,20 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
 
 
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
+    if _rect_or_image_outside(node, "Image", px, py, name, st):
+        return True
     nx0, ny0, nx1, ny1 = st.box_n
     ox, oy, x_end, y_end = st.crop_s
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw <= 0 or rh <= 0:
         return False
-    if len(node):
-        props = st.geom_props.get(name, ())
-        if any(not p.endswith("(RotateTransform.Angle)") for p in props):
-            return False
-        return _rotated_image_outside(node, rx, ry, rw, rh, st.box_n)
-    if name in st.geom_targets:
-        return False
-    ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
-    if ex0 >= ex1 or ey0 >= ey1:
-        return True
-    if name in st.all_targets or node.get("Stretch") != "Fill" or st.rgb is None:
+    if len(node) or name in st.all_targets or node.get("Stretch") != "Fill" or st.rgb is None:
         return False
     img = st.resolve(node.attrib["Source"])
     if img.dtype != np.uint8 or img.shape != (rh, rw, 4) or not rx.is_integer() or not ry.is_integer():
         return False
+    ex0, ey0, ex1, ey1 = max(nx0, rx), max(ny0, ry), min(nx1, rx + rw), min(ny1, ry + rh)
     ix0, iy0, ix1, iy1 = int(ex0), int(ey0), int(ex1), int(ey1)
     src = img[iy0 - int(ry) : iy1 - int(ry), ix0 - int(rx) : ix1 - int(rx)]
     if st.scale == 1.0:
@@ -699,6 +930,8 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     st_props = _resolve_text_style(node, st)
     if st_props is None or st_props.get("Visibility", "Visible") != "Visible":
         return False
+    if _text_node_outside_crop(node, px, py, st):
+        return True
     ff = node.get("FontFamily") or st_props.get("FontFamily")
     align = node.get("TextAlignment") or st_props.get("TextAlignment") or "Left"
     fg = _xaml_colour(node.get("Foreground") or st_props.get("Foreground"))
@@ -707,30 +940,24 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     top = py + float(node.get("Canvas.Top", 0))
     w = float(node.get("Width", 0))
     sz = float(node.get("FontSize", st_props.get("FontSize", 0)))
-    sx, skew_x, other = _text_transform(node)
-    if not all(math.isfinite(v) for v in (left, top, w, sz, sx, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
+    sx, sy, skew_x, other = _text_transform(node)
+    if not all(math.isfinite(v) for v in (left, top, w, sz, sx, sy, skew_x)) or w <= 0 or sz <= 0 or sx <= 0:
         return False
-    rto_centre = _is_centre_origin(rto)
-    if (
-        name not in st.geom_targets
-        and not other
-        and _text_outside_crop(left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_centre)
-    ):
-        return True
-    if name in st.all_targets or other or skew_x != 0.0 or (sx != 1.0 and not rto_centre):
+    if name in st.all_targets or other or sy != 1.0 or skew_x != 0.0 or (sx != 1.0 and not _is_centre_origin(rto)):
         return False
-    if ff != _DG2_FAMILY or fg is None or st.rgb is None or align not in ("Center", "Right"):
+    font = st.fonts.get(ff or "")
+    if font is None or fg is None or st.rgb is None or align not in ("Center", "Right"):
         return False
     text = node.get("Text", "")
     if text == "{Binding Gear}":
-        st.gear_blocks.append((left, top, w, sz, align, sx))
+        st.gear_blocks.append((font, left, top, w, sz, align, sx))
         ch = st.gear_char
-    elif len(text) == 1 and text in st.font.glyphs:
+    elif len(text) == 1 and text in font.glyphs:
         ch = text
     else:
         return False
-    cov = _dg2_coverage(
-        st.font,
+    cov = _vfont_coverage(
+        font,
         ch,
         st.crop_s,
         left=left,
@@ -757,6 +984,8 @@ def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _Ge
             for e in node.iter()
             if e is not node
         )
+    if tag == "Path":
+        return _is_empty_path(node, name, st)
     if tag == "Canvas":
         return _eval_canvas(node, root, px, py, name, st)
     if "Visibility" in node.attrib and node.attrib["Visibility"] != "Visible":
@@ -809,26 +1038,38 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
                     st.rgb = np.full((y_end - oy, x_end - ox, 3), col, np.uint8)
                 else:
                     return False
-    return all(_eval_node(child, root, px + cx, py + cy, st) for child in node)
+    return all(_eval_node(child, root, px + cx, py + cy, st) for child in _sort_children_zindex(node))
 
 
-def _gear_island(page: ET.Element, resolve, font: _Font, xy: np.ndarray, triangles: np.ndarray):
-    """One isolated DG2_LCD live gear island rendered for R,1-6, fitting 7 BC3-isolated cells."""
+def _gear_island(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    xy: np.ndarray,
+    triangles: np.ndarray,
+):
+    """One isolated verified-font live gear island rendered for R,1-6, fitting 7 BC3-isolated cells."""
     try:
-        return _gear_island_inner(page, resolve, font, xy, triangles)
+        return _gear_island_inner(page, resolve, fonts, all_fonts, xy, triangles)
     except (KeyError, ValueError, OverflowError, IndexError, struct.error):
         return None
 
 
-def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, triangles: np.ndarray):
-    if any(k.endswith("ZIndex") for e in page.iter() for k in e.attrib):
-        return None
+def _gear_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    xy: np.ndarray,
+    triangles: np.ndarray,
+):
     pts = xy[triangles]
     lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
     if (lo_n < 0).any() or (hi_n > _PAGE).any():
         return None
     (root,) = page.findall(_UI + "Canvas")
-    styles, all_targets, controlled_targets, geom_targets, geom_props = _page_context(page)
+    styles, all_targets, controlled_targets, geom_targets, anim_map = _page_context(page)
     for scale in (1.0, 0.5):
         xmin_s, ymin_s = float(lo_n[0] * scale), float(lo_n[1] * scale)
         xmax_s, ymax_s = float(hi_n[0] * scale), float(hi_n[1] * scale)
@@ -844,11 +1085,22 @@ def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, t
         box_n = (int(ox / scale), int(oy / scale), int(x_end / scale), int(y_end / scale))
         crop_s = (ox, oy, x_end, y_end)
         probe = _GearEvalState(
-            crop_s, box_n, scale, font, styles, all_targets, controlled_targets, geom_targets, geom_props, resolve, "1"
+            crop_s,
+            box_n,
+            scale,
+            fonts,
+            all_fonts,
+            styles,
+            all_targets,
+            controlled_targets,
+            geom_targets,
+            anim_map,
+            resolve,
+            "1",
         )
         if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.gear_blocks) != 1:
             continue
-        left, top, w, sz, align, sx = probe.gear_blocks[0]
+        font, left, top, w, sz, align, sx = probe.gear_blocks[0]
         tri_mask = _mask(pts * scale - (ox, oy), tw, th)
         if not _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale):
             continue
@@ -858,12 +1110,13 @@ def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, t
                 crop_s,
                 box_n,
                 scale,
-                font,
+                fonts,
+                all_fonts,
                 styles,
                 all_targets,
                 controlled_targets,
                 geom_targets,
-                geom_props,
+                anim_map,
                 resolve,
                 ch,
             )
@@ -872,18 +1125,18 @@ def _gear_island_inner(page: ET.Element, resolve, font: _Font, xy: np.ndarray, t
                 break
             tiles.append(st.rgb)
         if len(tiles) == len(_GEAR_CHARS):
-            return scale, (ox, oy, col_w), cells, tiles
+            return font.family, scale, (ox, oy, col_w), cells, tiles
     return None
 
 
 def _all_gear_glyphs_fit(font, tri_mask, crop_s, left, top, w, sz, align, sx, scale) -> bool:
     x0, y0, x1, y1 = crop_s
     for ch in _GEAR_CHARS:
-        cx, cy, _ = _dg2_glyph_xy(font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx)
+        cx, cy, _, _, _ = _vfont_glyph_xy(font, ch, left=left, top=top, width=w, size=sz, align=align, scale_x=sx)
         sx_pts, sy_pts = cx * scale, cy * scale
         if sx_pts.min() < x0 or sx_pts.max() > x1 or sy_pts.min() < y0 or sy_pts.max() > y1:
             return False
-        cov = _dg2_coverage(
+        cov = _vfont_coverage(
             font, ch, crop_s, left=left, top=top, width=w, size=sz, align=align, scale_x=sx, opacity=1.0, scale=scale
         )
         lit = cov > 0.5
@@ -938,6 +1191,7 @@ class _GearIsland:
     scale: float
     cells: list[tuple[int, int, int]]
     tiles: list[np.ndarray]
+    font: str = "DG2_LCD"
 
 
 def _blit_gear_column(rgba: np.ndarray, gear: _GearIsland) -> None:
@@ -1054,14 +1308,14 @@ def _build_report(static: _StaticIsland | None, gear: _GearIsland | None, static
         parts.append("FH4 static markings")
         report["image"] = static.image
     if gear_tris and gear is not None:
-        parts.append("FH4 DG2 live gear")
+        parts.append(f"FH4 {gear.font} live gear")
         report["gear"] = 1
-        report["gear_island"] = {"font": _DG2_FAMILY, "scale": gear.scale, "triangles": gear_tris}
+        report["gear_island"] = {"font": gear.font, "scale": gear.scale, "triangles": gear_tris}
     report["source"] = " + ".join(parts)
     return report
 
 
-def _find_islands(page, resolve, capture, font, meshes):
+def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     static_hit: _StaticIsland | None = None
     gear_hit: _GearIsland | None = None
     ambiguous_static = False
@@ -1085,31 +1339,43 @@ def _find_islands(page, resolve, capture, font, meshes):
                         pixels, lo, name = data
                         static_hit = _StaticIsland(section, sub, selected, (xy[used] - lo) / _SIZE, pixels, name)
                         continue
-            if font is not None and not ambiguous_gear:
-                gdata = _gear_island(page, resolve, font, xy, sel_tris)
+            if fonts and not ambiguous_gear:
+                gdata = _gear_island(page, resolve, fonts, all_fonts, xy, sel_tris)
                 if gdata is not None:
                     if gear_hit is not None:
                         ambiguous_gear = True
                         gear_hit = None
                     else:
-                        scale, (ox, oy, col_w), cells, tiles = gdata
+                        font_family, scale, (ox, oy, col_w), cells, tiles = gdata
                         col_x = _SIZE - col_w
                         g_uv = np.column_stack(
                             ((xy[used, 0] * scale - ox + col_x) / _SIZE, (xy[used, 1] * scale - oy) / _SIZE)
                         )
-                        gear_hit = _GearIsland(section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles)
+                        gear_hit = _GearIsland(
+                            section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family
+                        )
     return static_hit, gear_hit
 
 
-def find(ns, z, media, meshes, *, font: _Font | None = None):
+def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
     if not meshes:
         return None
     files = {f.lower(): f for f in z.namelist()}
     pages = [f for f in files if f.startswith("ui/") and f.endswith(".xaml")]
     if len(pages) != 1:
         return None
-    if font is None and getattr(z, "filename", None):
-        font = _load_dg2_font(Path(z.filename).parent.parent / "ui" / "Fonts.zip")
+    if font is None:
+        fonts, all_fonts = (
+            _load_dg_fonts(Path(z.filename).parent.parent / "ui" / "Fonts.zip")
+            if getattr(z, "filename", None)
+            else ({}, {})
+        )
+    elif isinstance(font, _Font):
+        fonts = {font.family: font} if font.family in _RENDER_VFONTS else {}
+        all_fonts = {font.family: font}
+    else:
+        fonts = {k: v for k, v in font.items() if k in _RENDER_VFONTS}
+        all_fonts = dict(font)
 
     def resolve(source):
         path = source.lower().removeprefix(f"game:/media/cars/{media.lower()}/ui/")
@@ -1126,7 +1392,7 @@ def find(ns, z, media, meshes, *, font: _Font | None = None):
             raw_cap = _swatch(ns, z.read(cap_key), 19)[:, :, 0]
             if raw_cap.shape in ((720, 1280), (360, 640)):
                 capture = raw_cap
-        static_hit, gear_hit = _find_islands(page, resolve, capture, font, meshes)
+        static_hit, gear_hit = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
     except (ValueError, KeyError, OverflowError, IndexError, ET.ParseError, struct.error):
         return None
     if static_hit is not None and gear_hit is not None and static_hit.pixels.shape[1] > gear_hit.col_x:
