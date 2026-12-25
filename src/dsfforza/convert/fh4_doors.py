@@ -1,0 +1,290 @@
+"""FH4 rigid front-door bone ownership and single-axis hinge derivation. See research/fh4-doors.md."""
+
+from __future__ import annotations
+
+import math
+import struct
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+import numpy as np
+
+from dsfforza.convert import fh4_glass
+from dsfforza.formats import fh4_skeleton
+
+# UPVH front-door roles: 31 is +x (LF in DSF), 32 is -x (RF in DSF).
+DOOR_ROLES = (("boneDoorLF", 31), ("boneDoorRF", 32))
+DOOR_PARTS = (("LF", "doorlf"), ("RF", "doorrf"))
+
+# Pure 1-DOF hinge kinematic gates across all 759 FH4 stock cars / 1,518 sides
+# (research/fh4-doors.md, "759-car kinematics"):
+# - 1,322 non-ancestor-animated rotating sides have 0.00 mm animated origin
+#   translation, 0 sit in (0.00, 1.00) mm, and all 87 translating sides are >= 1.24 mm.
+# - 1,371 sides have <= 0.03 deg rotation-axis drift across 17 poses, 0 sit in
+#   (0.03, 0.737) deg, and all 38 multi-axis sides are >= 0.737 deg.
+# - Every rotating door opens >= 37.3 deg; pure translation (VW_94_IDR_18) is 0.0 deg.
+# - All 1,409 rotating doors have rotation orthogonality error <= 0.00351 (1,408 are 0.0).
+HINGE_SAMPLES = 17
+MIN_SWING_DEG = 1.0
+MAX_ORIGIN_DISP_M = 1e-3
+MAX_AXIS_DRIFT_DEG = 0.5
+MAX_ORTHO_ERR = 1e-2
+
+
+@dataclass(frozen=True, slots=True)
+class DoorHinge:
+    """Rigid front-door hinge in Forza model space (pitched with body rake)."""
+
+    pivot: tuple[float, float, float]
+    axis: tuple[float, float, float]
+
+
+def door_bindings(parts, panes, archive, *, known=None):
+    """Prove rigid front-door bone transforms directly from stock Doors meshes and clips."""
+    from dsfforza.convert import fh4
+
+    groups = defaultdict(list)
+    part_to_side = {part: side for side, part in DOOR_PARTS}
+    for kind, model, mask, *_ in parts:
+        if kind != "Doors":
+            continue
+        for mesh, part, _mat, lods, _driver in fh4.selected_meshes(kind, model, mask, panes):
+            if lods and part in part_to_side:
+                groups[part_to_side[part]].append((model, mesh))
+
+    bindings = dict(known or {})
+    for side, _door_part in DOOR_PARTS:
+        bone_name = "boneDoor" + side
+        if bone_name in bindings:
+            continue
+        rows = groups.get(side)
+        if not rows:
+            continue
+        transforms = _rigid_bone_transforms(bone_name, rows)
+        if len(transforms) == 1 and fh4_glass._opens(archive, side):
+            bindings[bone_name] = next(iter(transforms))
+    return bindings
+
+
+def _rigid_bone_transforms(bone_name, rows):
+    transforms = set()
+    for model, mesh in rows:
+        bones = model.skeleton.bones
+        if mesh.skinning_elements_count or not 0 <= mesh.bone_index < len(bones):
+            return set()
+        bone = bones[mesh.bone_index]
+        if bone.name != bone_name:
+            return set()
+        transforms.add(tuple(map(tuple, bone.transform)))
+    return transforms
+
+
+def door_origin(bindings, kind, model, mesh, part, mat):
+    """Tag any direct rigid companion on a proved front-door bone (not child bones)."""
+    if not bindings or mesh.skinning_elements_count:
+        return None
+    bones = model.skeleton.bones
+    if not 0 <= mesh.bone_index < len(bones):
+        return None
+    bone = bones[mesh.bone_index]
+    transform = bindings.get(bone.name)
+    if transform is None or tuple(map(tuple, bone.transform)) != transform:
+        return None
+    index = next(i for i, item in enumerate(model.meshes) if item is mesh)
+    return fh4_glass.DoorDraw(*model.attachment, index, kind, part, mat.params.shader_name, bone.name, transform)
+
+
+def _skeleton_member(archive):
+    matches = [
+        name
+        for name in archive.namelist()
+        if name.lower().startswith("scene/") and name.lower().endswith("_skeleton.gr2")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _clip_track_names(archive, clip_name):
+    from dsfforza.convert import fh4
+
+    data = fh4.ClipData(archive.read(fh4.member(archive, "Animations/" + clip_name + ".gr2")))
+    (animation,) = data.refs(120)
+    return {data.name(b) for pos in data.refs(animation + 20) for b in data.array(pos + 20, 60)}
+
+
+def _ancestors(skeleton, bone_name):
+    names = set()
+    parent = skeleton.bones[bone_name].parent
+    while parent is not None:
+        names.add(parent)
+        parent = skeleton.bones[parent].parent
+    return names
+
+
+def _axis_angle(rot):
+    """Right-handed (unit_axis, angle_deg) of a 3x3 rotation matrix."""
+    cos_a = float(np.clip((np.trace(rot) - 1.0) * 0.5, -1.0, 1.0))
+    angle = math.degrees(math.acos(cos_a))
+    skew = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]], dtype=float)
+    norm = float(np.linalg.norm(skew))
+    if norm > 1e-6:
+        return skew / norm, angle, norm
+    if angle < 90.0:
+        return None, angle, 0.0
+    # Near-180 deg fallback: diagonal of (R + I) / 2 gives squared axis components.
+    diag = np.maximum(0.0, (np.diag(rot) + 1.0) * 0.5)
+    k = int(np.argmax(diag))
+    if diag[k] <= 1e-12:
+        return None, angle, 0.0
+    axis = np.zeros(3, dtype=float)
+    axis[k] = math.sqrt(float(diag[k]))
+    for j in range(3):
+        if j != k:
+            axis[j] = float(rot[k, j] + rot[j, k]) / (4.0 * axis[k])
+    axis /= float(np.linalg.norm(axis))
+    return axis, angle, norm
+
+
+def _pure_hinge(archive, skeleton, side, bone_name):
+    from dsfforza.convert import fh4
+
+    clip = f"door{side}_open"
+    if bone_name not in skeleton.bones:
+        return None
+    try:
+        if _ancestors(skeleton, bone_name) & _clip_track_names(archive, clip):
+            return None
+        duration, track, basis = fh4.motion(archive, clip, bone_name)
+    except (ValueError, KeyError, IndexError, struct.error):
+        return None
+    if duration <= 0:
+        return None
+    bone = skeleton.bones[bone_name]
+    parent_world = bone.parent_world
+    inv_parent = np.linalg.inv(parent_world)
+    g0 = track.matrix(0.0)
+    inv_g0 = np.linalg.inv(g0)
+    inv_basis = np.linalg.inv(basis)
+    p0_art = (parent_world @ g0)[:3, 3]
+    axes = []
+    end_angle = 0.0
+    for i in range(HINGE_SAMPLES):
+        gt = track.matrix(duration * i / (HINGE_SAMPLES - 1))
+        pt_art = (parent_world @ gt)[:3, 3]
+        if float(np.linalg.norm(pt_art - p0_art)) >= MAX_ORIGIN_DISP_M:
+            return None
+        world_delta = parent_world @ gt @ inv_g0 @ inv_parent
+        rot_forza = (basis @ world_delta @ inv_basis)[:3, :3]
+        if float(np.max(np.abs(rot_forza.T @ rot_forza - np.eye(3)))) >= MAX_ORTHO_ERR:
+            return None
+        axis, angle, skew_norm = _axis_angle(rot_forza)
+        if i == HINGE_SAMPLES - 1:
+            end_angle = angle
+        if angle >= MIN_SWING_DEG:
+            if axis is None:
+                return None
+            axes.append((skew_norm, axis))
+    if end_angle < MIN_SWING_DEG or not axes:
+        return None
+    _, ref_axis = max(axes, key=lambda item: item[0])
+    for _, axis in axes:
+        drift = math.degrees(math.acos(float(np.clip(np.dot(axis, ref_axis), -1.0, 1.0))))
+        if drift >= MAX_AXIS_DRIFT_DEG:
+            return None
+    pivot_forza = tuple(float(v) for v in (basis[:3, :3] @ p0_art))
+    axis_forza = tuple(float(v) for v in ref_axis)
+    return DoorHinge(pivot_forza, axis_forza)
+
+
+def door_hinges(archive, door_bones):
+    """Derive exact 3D Forza-space door hinges for proved pure-1-DOF front doors."""
+    if not door_bones or archive is None:
+        return {}
+    sk_name = _skeleton_member(archive)
+    if sk_name is None:
+        return {}
+    try:
+        skeleton = fh4_skeleton.read_skeleton(archive.read(sk_name))
+    except (ValueError, KeyError, struct.error):
+        return {}
+    hinges = {}
+    for bone_name, role in DOOR_ROLES:
+        if bone_name not in door_bones:
+            continue
+        hinge = _pure_hinge(archive, skeleton, bone_name[-2:], bone_name)
+        if hinge is not None:
+            hinges[role] = hinge
+    return hinges
+
+
+def swinging_doors(damage, door_bones):
+    """Map proved front-door bone names to active swinging UPVH (slot, model) pairs."""
+    result = {}
+    for bone, role in DOOR_ROLES:
+        if bone not in door_bones:
+            continue
+        panels = damage.panels_with((role,))
+        if len(panels) != 1:
+            continue
+        panel = panels[0]
+        if panel.pair in damage.swinging and panel.pair[0] and panel.part and panel.record.hinge >= 0:
+            result[bone] = panel.pair
+    return result
+
+
+def span_from_centroids(chunks):
+    """Match parts.part_spans tuple layout: (z_lo, z_hi, side, x_inner_min, y_lo, y_hi)."""
+    pts = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    side = 1.0 if float(pts[:, 0].sum()) >= 0.0 else -1.0
+    return (
+        float(pts[:, 2].min()),
+        float(pts[:, 2].max()),
+        side,
+        float(np.abs(pts[:, 0]).min()),
+        float(pts[:, 1].min()),
+        float(pts[:, 1].max()),
+    )
+
+
+def assign_interior_doors(sections, lod, active_doors, out, per_section):
+    """Assign proved interior DoorSection draws directly to their swinging front door."""
+    for section in sections:
+        if section.name.lower() != "interior":
+            continue
+        moved = False
+        for sub in section.subsections:
+            if sub.lod != lod or not isinstance(sub, fh4_glass.DoorSection):
+                continue
+            pair = active_doors.get(sub.origin.bone)
+            if pair is None:
+                continue
+            n_t = len(sub.tri_array())
+            if n_t:
+                out.set_sub_uniform(id(sub), pair, n_t)
+                moved = True
+        if moved:
+            counts = Counter()
+            for sub in section.subsections:
+                if sub.lod != lod:
+                    continue
+                n_t = len(sub.tri_array())
+                if not n_t:
+                    continue
+                for pr, ks in out.sub_pairs_ks(id(sub), n_t).items():
+                    counts[pr] += len(ks)
+            per_section[section.name] = counts
+
+
+def majority_door_subs(sections, lod, active_doors):
+    """Map every proved majority-section DoorSection subsection id to its front door pair."""
+    from dsfforza.convert.damage.host import section_rule
+
+    owners = {}
+    for section in sections:
+        if section_rule(section.name)[0] != "majority":
+            continue
+        for sub in section.subsections:
+            if sub.lod == lod and isinstance(sub, fh4_glass.DoorSection):
+                pair = active_doors.get(sub.origin.bone)
+                if pair is not None:
+                    owners[id(sub)] = pair
+    return owners

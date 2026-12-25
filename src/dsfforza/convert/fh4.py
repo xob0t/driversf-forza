@@ -23,6 +23,7 @@ from dsfforza import REPO
 from dsfforza.convert import (
     active_aero,
     fh4_backing,
+    fh4_doors,
     fh4_emblems,
     fh4_gauges,
     fh4_glass,
@@ -1589,8 +1590,8 @@ def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
                 sub.vertices = tuple(pool[sub.offset : sub.offset + len(sub.vertices)])
 
 
-def _apply_rake_pitch(body, cabin, backing, dials, tracks, y_pivot, mid_z, theta):
-    """Rigidly pitch all non-wheel body-frame geometry, gauges, backing and popup tracks."""
+def _apply_rake_pitch(body, cabin, backing, dials, tracks, y_pivot, mid_z, theta, *, door_hinges=None):
+    """Rigidly pitch all non-wheel body-frame geometry, gauges, backing, popup tracks and door hinges."""
     if abs(theta) <= 1e-6:
         return
     c, s = math.cos(theta), math.sin(theta)
@@ -1605,6 +1606,13 @@ def _apply_rake_pitch(body, cabin, backing, dials, tracks, y_pivot, mid_z, theta
     for gauge, _ in dials.values():
         gauge.pivot = _pitch_point(gauge.pivot, y_pivot, mid_z, c, s)
         gauge.normal = _pitch_vector(gauge.normal, c, s)
+    if door_hinges:
+        for role, hinge in list(door_hinges.items()):
+            door_hinges[role] = replace(
+                hinge,
+                pivot=_pitch_point(hinge.pivot, y_pivot, mid_z, c, s),
+                axis=_pitch_vector(hinge.axis, c, s),
+            )
     # Popup track keys live in DSF vehicle space (Placement negates x and z), where
     # P_dsf = diag(-1, 1, -1) P_forza diag(-1, 1, -1) maps (x, y, z) -> (x, c*y - s*z, s*y + c*z).
     for name, (hinge, track) in list(tracks.items()):
@@ -1949,7 +1957,7 @@ def detached_dash(xyz, indices, hubs):
     return all(hi[i] < min(h[i] for h in hubs) or lo[i] > max(h[i] for h in hubs) for i in (0, 2))
 
 
-def _window_panels(parts, panes, archive, door_panes):
+def _window_panels(parts, panes, archive, door_panes, door_bones=None):
     bindings = {}
     panels = insert_panels(parts, panes)
     inserts = fh4_glass.front_inserts(parts, panes)
@@ -1959,6 +1967,9 @@ def _window_panels(parts, panes, archive, door_panes):
         candidates = fh4_glass.door_panes(parts, panes, archive, bindings=bindings) - panels.keys()
         door_panes.update(DRIVER_PANELS[p] for p in candidates)
         bindings = dict(bindings[p] for p in candidates)
+    if door_bones is not None:
+        bindings = fh4_doors.door_bindings(parts, panes, archive, known=bindings)
+        door_bones.update(bindings)
     return panels, inserts, bindings
 
 
@@ -2000,6 +2011,7 @@ def read_parts(
     backing=None,
     archive=None,
     door_panes=None,
+    door_bones=None,
 ):
     displays = []
     driver_meshes = _DriverMeshes(cabin)
@@ -2007,7 +2019,7 @@ def read_parts(
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
     panes = inner_panes(parts)
-    panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes)
+    panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
     pivots.update(dial_bindings(parts, inputs))
     sheets.plan(parts, panes)
     shared = _shared_rim(scene, tyres)
@@ -2062,7 +2074,13 @@ def read_parts(
                 if private and indices is decoded[3] and len(xyz) == len(decoded[0])
                 else None
             )
-            origin = fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
+            origin = (
+                None
+                if dial is not None
+                else fh4_doors.door_origin(bindings, kind, model, mesh, part, mat)
+                if door_bones is not None
+                else fh4_glass.door_origin(bindings, kind, model, mesh, part, mat)
+            )
             if tech.startswith("indicator_") and "|" in mesh.name:
                 for side, used, local in indicator_faces(xyz, indices):
                     subset = [vertices[i] for i in used]
@@ -2179,6 +2197,7 @@ def read_car(cars, folder, spec, *, layout=None):
         inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm, clips=clips)
         backing = []
         door_panes = set()
+        door_bones = set()
         displays = read_parts(
             lib,
             scene,
@@ -2194,7 +2213,9 @@ def read_car(cars, folder, spec, *, layout=None):
             backing=backing,
             archive=z,
             door_panes=door_panes,
+            door_bones=door_bones,
         )
+        door_hinges = fh4_doors.door_hinges(z, door_bones)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
@@ -2214,7 +2235,7 @@ def read_car(cars, folder, spec, *, layout=None):
     cabin_list = list(cabin.values())
     rake = _rake_pose(layout, r_f, r_r)
     if rake is not None:
-        _apply_rake_pitch(body, cabin_list, backing, dials, tracks, rake[0], rake[1], rake[2])
+        _apply_rake_pitch(body, cabin_list, backing, dials, tracks, rake[0], rake[1], rake[2], door_hinges=door_hinges)
     inputs = SceneInputs(
         cabin_list,
         dials,
@@ -2223,6 +2244,8 @@ def read_car(cars, folder, spec, *, layout=None):
         digital_panel=panel,
         exterior_backing=backing,
         door_panes=frozenset(door_panes),
+        door_bones=frozenset(door_bones),
+        door_hinges=door_hinges,
         right_spinners=right_spinners,
     )
     separate_tyres = tyres[1] is not None

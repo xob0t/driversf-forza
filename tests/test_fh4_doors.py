@@ -1,0 +1,432 @@
+"""FH4 rigid front-door ownership, two-way assignment, and 3D source hinges."""
+
+import math
+import struct
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from dsfforza.convert import fh4, fh4_doors, fh4_glass
+from dsfforza.convert.forza2dsf.car import SceneInputs
+from dsfforza.formats import carbin, fh4_skeleton, upvh
+
+
+def _material(name, shader):
+    return SimpleNamespace(name=name, params=SimpleNamespace(shader_name=shader, parameters={}))
+
+
+def _part(kind, name, shader, *, bone="boneDoorLF", mask=10, transform=None, skinned=0):
+    mat = np.eye(4) if transform is None else np.array(transform, dtype=float)
+    rig = SimpleNamespace(bones=[SimpleNamespace(name=bone, transform=mat)])
+    mesh = SimpleNamespace(
+        name=name + "_a",
+        render_pass=28,
+        levels_of_detail=mask,
+        material_id=0,
+        bone_index=0,
+        skinning_elements_count=skinned,
+    )
+    model = SimpleNamespace(
+        attachment=(0, f"{kind}_{name}.modelbin"),
+        draw_groups=3,
+        meshes=[mesh],
+        materials=[_material("slot", shader)],
+        skeleton=rig,
+    )
+    return kind, model, mask
+
+
+def _rodrigues(axis, angle_deg):
+    u = np.asarray(axis, dtype=float)
+    u = u / np.linalg.norm(u)
+    a = math.radians(angle_deg)
+    c, s = math.cos(a), math.sin(a)
+    ux, uy, uz = u
+    k = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]])
+    return c * np.eye(3) + s * k + (1.0 - c) * np.outer(u, u)
+
+
+def _make_track(duration, axis_art, angle_deg, pivot_local=(0.0, 0.0, 0.0), *, disp_vec=(0.0, 0.0, 0.0), drift_deg=0.0):
+    def matrix(t):
+        frac = 0.0 if duration <= 0 else t / duration
+        ax = np.asarray(axis_art, dtype=float)
+        ax = ax / np.linalg.norm(ax)
+        if drift_deg:
+            # Tilt the rotation axis over time to simulate multi-axis kinematics.
+            ortho = np.cross(ax, [1.0, 0.0, 0.0])
+            if np.linalg.norm(ortho) < 1e-6:
+                ortho = np.cross(ax, [0.0, 0.0, 1.0])
+            ortho /= np.linalg.norm(ortho)
+            ax = _rodrigues(ortho, drift_deg * frac) @ ax
+        m = np.eye(4)
+        m[:3, :3] = _rodrigues(ax, angle_deg * frac)
+        m[:3, 3] = np.asarray(pivot_local, dtype=float) + np.asarray(disp_vec, dtype=float) * frac
+        return m
+
+    return SimpleNamespace(matrix=matrix)
+
+
+def _make_skeleton(bone_name, parent_world=None, local=None, parent="root"):
+    pw = np.eye(4) if parent_world is None else np.asarray(parent_world, dtype=float)
+    loc = np.eye(4) if local is None else np.asarray(local, dtype=float)
+    inv_w = np.linalg.inv(pw @ loc)
+    bones = {
+        "GrannyRootBone": fh4_skeleton.Bone(None, np.eye(4), np.eye(4), np.eye(4)),
+        "root": fh4_skeleton.Bone("GrannyRootBone", np.eye(4), np.eye(4), np.eye(4)),
+        bone_name: fh4_skeleton.Bone(parent, pw, loc, inv_w),
+    }
+    if parent not in bones:
+        bones[parent] = fh4_skeleton.Bone("root", np.eye(4), np.eye(4), np.eye(4))
+    return fh4_skeleton.Skeleton("GrannyRootBone", np.diag([1.0, 1.0, -1.0, 1.0]), np.eye(4), bones)
+
+
+class FakeArchive:
+    def __init__(self, names=()):
+        self._names = list(names)
+
+    def namelist(self):
+        return list(self._names)
+
+    def read(self, name):
+        return name.encode("ascii")
+
+
+class DoorBindingsAndOrigin(unittest.TestCase):
+    def setUp(self):
+        self.track = Mock()
+        self.track.orientation.sample.side_effect = lambda t: np.array([0, 1, 0, 0]) if t else np.array([0, 0, 0, 1])
+        self.motion = self.enterContext(patch.object(fh4, "motion", return_value=(1.0, self.track, None)))
+
+    def test_proves_door_bones_without_panes_and_tags_companion_kinds(self):
+        # Loadstar/Bronco/F50 have no ordinary door_panes, yet have rigid Doors + Details/Hood companions.
+        door = _part("Doors", "doorlf", "carpaint_standard", bone="boneDoorLF")
+        speaker = _part("Details", "speakerdoorlf", "int_simplediffuse", bone="boneDoorLF")
+        mirror_base = _part("Hood", "mirrorbaself", "ext_simpleplastic", bone="boneDoorLF")
+        child_mirror = _part("Doors", "wingmirrorl", "ext_simpleplastic", bone="boneMirrorL")
+        skinned = _part("Doors", "doorhandlelf", "ext_simplemetal", bone="boneDoorLF", skinned=1)
+        wrong_xf = _part("Doors", "doorhandlelf", "ext_simplemetal", bone="boneDoorLF", transform=np.diag([1, 1, 1, 1]))
+        wrong_xf[1].skeleton.bones[0].transform[0, 3] = 0.25
+
+        bindings = fh4_doors.door_bindings([door, speaker, mirror_base, child_mirror], set(), object())
+        self.assertEqual(set(bindings), {"boneDoorLF"})
+        for kind, model, _ in (door, speaker, mirror_base):
+            mesh = model.meshes[0]
+            part = mesh.name.split("_")[0].lower()
+            orig = fh4_doors.door_origin(bindings, kind, model, mesh, part, model.materials[0])
+            self.assertIsNotNone(orig)
+            self.assertEqual(orig.bone, "boneDoorLF")
+        for kind, model, _ in (child_mirror, skinned, wrong_xf):
+            mesh = model.meshes[0]
+            part = mesh.name.split("_")[0].lower()
+            self.assertIsNone(fh4_doors.door_origin(bindings, kind, model, mesh, part, model.materials[0]))
+
+
+class DoorHingesAndRake(unittest.TestCase):
+    def _extract(self, track, skeleton, clip_tracks=("boneDoorLF",), basis=None):
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        b = np.diag([1.0, 1.0, -1.0, 1.0]) if basis is None else basis
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=skeleton),
+            patch.object(fh4_doors, "_clip_track_names", return_value=set(clip_tracks)),
+            patch.object(fh4, "motion", return_value=(1.0, track, b)),
+        ):
+            return fh4_doors.door_hinges(archive, {"boneDoorLF"})
+
+    def test_pure_single_axis_hinges_across_conventional_tilted_butterfly_and_near_180(self):
+        # Art-space axis -> Forza-space axis via basis B = diag(1, 1, -1) (det = -1):
+        # B R_art B^-1 has right-handed axis det(B) * B * u_art = (-ux, -uy, +uz).
+        cases = [
+            ("conventional_lf", (0.0, 1.0, 0.0), 60.0, (0.0, -1.0, 0.0)),
+            ("tilted_ah", (0.046, 0.986, 0.164), 60.0, (-0.046, -0.986, 0.164)),
+            ("butterfly", (-0.528, 0.382, 0.758), 65.0, (0.528, -0.382, 0.758)),
+            ("near_180", (0.0, 0.0, -1.0), 176.1, (0.0, 0.0, -1.0)),
+        ]
+        for label, axis_art, angle, expected_forza in cases:
+            with self.subTest(label=label):
+                pivot_art = (-0.75, 0.45, 0.80)
+                loc = np.eye(4)
+                loc[:3, 3] = pivot_art
+                sk = _make_skeleton("boneDoorLF", local=loc)
+                track = _make_track(1.0, axis_art, angle, pivot_local=pivot_art)
+                hinges = self._extract(track, sk)
+                self.assertIn(31, hinges)
+                h = hinges[31]
+                np.testing.assert_allclose(h.pivot, (-0.75, 0.45, -0.80), atol=1e-6)
+                exp_u = np.asarray(expected_forza) / np.linalg.norm(expected_forza)
+                np.testing.assert_allclose(h.axis, exp_u, atol=1e-3)
+
+    def test_excludes_compound_translation_multi_axis_animated_ancestor_and_teleport(self):
+        loc = np.eye(4)
+        loc[:3, 3] = (-0.75, 0.45, 0.80)
+        sk = _make_skeleton("boneDoorLF", local=loc)
+        # Translating door (30.8 mm like BUG_EB110SS_92) -> excluded.
+        t_disp = _make_track(1.0, (1.0, 0.0, 0.0), 76.0, pivot_local=loc[:3, 3], disp_vec=(0.0, 0.0308, 0.0))
+        self.assertEqual(self._extract(t_disp, sk), {})
+        # Multi-axis rotation (17.5 deg drift like MCL_600LT_19) -> excluded.
+        t_drift = _make_track(1.0, (0.5, 0.5, 0.7), 70.0, pivot_local=loc[:3, 3], drift_deg=17.5)
+        self.assertEqual(self._extract(t_drift, sk), {})
+        # Pure translation teleport (0 deg rotation like VW_94_IDR_18) -> excluded.
+        t_tele = _make_track(1.0, (0.0, 1.0, 0.0), 0.0, pivot_local=loc[:3, 3], disp_vec=(0.0, 102.3, 0.0))
+        self.assertEqual(self._extract(t_tele, sk), {})
+        # Animated ancestor bone (like KOE_Agera_11 hinge_doorarmLF) -> excluded.
+        sk_koen = _make_skeleton("boneDoorLF", local=loc, parent="hinge_doorarmLF")
+        t_pure = _make_track(1.0, (1.0, 0.0, 0.0), 90.0, pivot_local=loc[:3, 3])
+        self.assertEqual(self._extract(t_pure, sk_koen, clip_tracks=("boneDoorLF", "hinge_doorarmLF")), {})
+
+    def test_curve_error_falls_back_cleanly(self):
+        archive = FakeArchive(["scene/car_skeleton.gr2"])
+        sk = _make_skeleton("boneDoorLF")
+        with (
+            patch.object(fh4_skeleton, "read_skeleton", return_value=sk),
+            patch.object(fh4_doors, "_clip_track_names", return_value={"boneDoorLF"}),
+            patch.object(fh4, "motion", side_effect=ValueError("unsupported packed GR2 curve 10")),
+        ):
+            self.assertEqual(fh4_doors.door_hinges(archive, {"boneDoorLF"}), {})
+
+    def test_rake_pitch_preserves_exact_door_motion_for_raked_car(self):
+        # Start with a tilted door hinge and a door vertex in Forza space; pitch both by +4 deg rake.
+        hinge = fh4_doors.DoorHinge((-0.80, 0.50, -0.60), (-0.046, -0.986, 0.164))
+        hinge = replace(hinge, axis=tuple((np.asarray(hinge.axis) / np.linalg.norm(hinge.axis)).tolist()))
+        door_pt = (-0.82, 0.65, 0.25)
+        # Rotate door_pt by 60 deg about the unpitched hinge, then pitch the open point.
+        r_open = _rodrigues(hinge.axis, 60.0)
+        open_before = np.asarray(hinge.pivot) + r_open @ (np.asarray(door_pt) - np.asarray(hinge.pivot))
+
+        y_pivot, mid_z, theta = 0.30, 0.10, math.radians(4.0)
+        sec = carbin.Section(
+            "body",
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            lod_vertices=[carbin.Vertex(door_pt, (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0))],
+            subsections=[],
+        )
+        door_hinges = {31: hinge}
+        fh4._apply_rake_pitch([sec], [], [], {}, {}, y_pivot, mid_z, theta, door_hinges=door_hinges)
+
+        pitched_pt = np.asarray(sec.lod_vertices[0].position)
+        pitched_hinge = door_hinges[31]
+        self.assertAlmostEqual(float(np.linalg.norm(pitched_hinge.axis)), 1.0, places=12)
+        open_after = np.asarray(pitched_hinge.pivot) + _rodrigues(pitched_hinge.axis, 60.0) @ (
+            pitched_pt - np.asarray(pitched_hinge.pivot)
+        )
+        c, s = math.cos(theta), math.sin(theta)
+        expected_open = np.asarray(fh4._pitch_point(tuple(open_before.tolist()), y_pivot, mid_z, c, s))
+        np.testing.assert_allclose(open_after, expected_open, atol=1e-12)
+
+
+class TwoWayAssignmentAndUpvh(unittest.TestCase):
+    @staticmethod
+    def _quad_sub(name, material, x, z, *, lod=3, origin=None, inward_normal=False):
+        y0, y1 = 0.5, 0.9
+        if inward_normal:
+            verts = [
+                carbin.Vertex((x, y0, z), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+                carbin.Vertex((x, y1, z), (0.0, 1.0), (0.0, 1.0), (1.0, 0.0, 0.0)),
+                carbin.Vertex((x, y1, z - 0.5), (1.0, 1.0), (1.0, 1.0), (1.0, 0.0, 0.0)),
+                carbin.Vertex((x, y0, z - 0.5), (1.0, 0.0), (1.0, 0.0), (1.0, 0.0, 0.0)),
+            ]
+        else:
+            verts = [
+                carbin.Vertex((x, y0, z), (0.0, 0.0), (0.0, 0.0), (-1.0, 0.0, 0.0)),
+                carbin.Vertex((x, y0, z - 0.5), (1.0, 0.0), (1.0, 0.0), (-1.0, 0.0, 0.0)),
+                carbin.Vertex((x, y1, z - 0.5), (1.0, 1.0), (1.0, 1.0), (-1.0, 0.0, 0.0)),
+                carbin.Vertex((x, y1, z), (0.0, 1.0), (0.0, 1.0), (-1.0, 0.0, 0.0)),
+            ]
+        indices = [0, 1, 2, 0, 2, 3]
+        args = (material, lod, 4, (0.0, 1.0, 0.0, 1.0) * 2, indices)
+        sub = fh4_glass.DoorSection(*args, origin) if origin is not None else carbin.SubSection(*args)
+        return carbin.Section(
+            name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), lod_vertices=verts, subsections=[sub]
+        )
+
+    @staticmethod
+    def _draw(kind, part, bone="boneDoorLF"):
+        return fh4_glass.DoorDraw(0, f"{part}.modelbin", 0, kind, part, "carpaint_standard", bone, ())
+
+    def test_two_way_body_interior_glass_and_mirror_preservation(self):
+        from tests.test_damage import _plan
+
+        chassis = (0, 0)
+        door_lf = (10, 11)
+        mirror_l = (12, 13)
+        # Body: one proved DoorSection (doorlf) and one foreign root sub (sill) at same x/z.
+        body = self._quad_sub("body", "body_fh4", -0.8, 0.2, lod=3, origin=self._draw("Doors", "doorlf"))
+        foreign_sub = carbin.SubSection("body_fh4", 3, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3])
+        body.subsections.append(foreign_sub)
+        door_sub = body.subsections[0]
+
+        # Interior: one proved DoorSection (doorcard) and one root interior sub inside geometric in_door_card slab.
+        interior = self._quad_sub(
+            "interior", "interior", -0.75, 0.2, lod=3, origin=self._draw("Doors", "doorcardlf"), inward_normal=True
+        )
+        root_card_sub = carbin.SubSection("interior", 3, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3])
+        interior.subsections.append(root_card_sub)
+        door_card_sub = interior.subsections[0]
+
+        # GlassLF: both window and opaque black_glass trim on boneDoorLF.
+        glass_lf = self._quad_sub("glassLF", "window", -0.78, 0.2, lod=3, origin=self._draw("Windows", "glasslf"))
+        trim_sub = fh4_glass.DoorSection(
+            "black_glass", 3, 4, (0.0, 1.0, 0.0, 1.0) * 2, [0, 1, 2, 0, 2, 3], self._draw("Windows", "glasslf")
+        )
+        glass_lf.subsections.append(trim_sub)
+        pane_sub = glass_lf.subsections[0]
+
+        # MirrorL: even if tagged DoorSection on boneDoorLF, mirrorL stays strictly on role 40.
+        mirror = self._quad_sub("mirrorL", "body_fh4", -0.95, 0.3, lod=3, origin=self._draw("Doors", "wingmirrorl"))
+        mirror_sub = mirror.subsections[0]
+
+        plan = _plan(
+            {chassis: [(0, 0, 0)], door_lf: [(0.8, 0.7, 0.0)], mirror_l: [(0.95, 0.8, -0.3)]},
+            {chassis: 38, door_lf: 31, mirror_l: 40},
+        )
+        plan.panels[door_lf].part = 18
+        plan.panels[door_lf].records = [SimpleNamespace(hinge=1, role=31)]
+        plan.panels[mirror_l].part = 19
+        plan.panels[mirror_l].records = [SimpleNamespace(hinge=2, role=40)]
+        plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan.car = SimpleNamespace(
+            body=[body, interior, glass_lf, mirror],
+            scene=SceneInputs([], {}, [], door_panes=frozenset({"glassLF"}), door_bones=frozenset({"boneDoorLF"})),
+        )
+        # Nearest-surface voting tries to hand EVERYTHING to door_lf when allowed, else chassis.
+        plan._nearest_pairs = lambda points, allowed, *_: [door_lf if door_lf in allowed else chassis] * len(points)
+        plan._assign, plan._members, plan.report, plan.swinging, plan._host_cache = {}, {}, {}, set(), {}
+        labels = plan.assignment(plan.car.body, 3)
+
+        self.assertIn(door_lf, plan.swinging)
+        self.assertEqual(labels[id(door_sub), 0], door_lf)
+        self.assertEqual(labels[id(foreign_sub), 0], chassis)
+        self.assertEqual(labels[id(door_card_sub), 0], door_lf)
+        self.assertEqual(labels[id(root_card_sub), 0], chassis)
+        self.assertEqual(labels[id(pane_sub), 0], door_lf)
+        self.assertEqual(labels[id(trim_sub), 0], door_lf)
+        self.assertEqual(labels[id(mirror_sub), 0], mirror_l)
+
+        # Warm cache hit preserves exact assignment and membership.
+        plan._assign.clear()
+        plan._members.clear()
+        plan.swinging.clear()
+        self.assertIs(plan.assignment(plan.car.body, 3), labels)
+        self.assertIn(door_lf, plan.swinging)
+
+    def test_held_door_and_non_fh4_stay_untouched(self):
+        from tests.test_damage import _plan
+
+        chassis = (0, 0)
+        door_lf = (10, 11)
+        body = self._quad_sub("body", "body_fh4", -0.8, 0.2, lod=3, origin=self._draw("Doors", "doorlf"))
+        plan = _plan({chassis: [(0, 0, 0)], door_lf: [(0.8, 0.7, 0.0)]}, {chassis: 38, door_lf: 31})
+        plan.panels[door_lf].part = 18
+        plan.panels[door_lf].records = [SimpleNamespace(hinge=1, role=31)]
+        plan.place = SimpleNamespace(dy=0.0, dz=0.0)
+        # Nearest votes all chassis -> door_lf is held (like PEE_P50_62).
+        plan.car = SimpleNamespace(body=[body], scene=SceneInputs([], {}, [], door_bones=frozenset({"boneDoorLF"})))
+        plan._nearest_pairs = lambda points, *_: [chassis] * len(points)
+        plan._assign, plan._members, plan.report, plan.swinging, plan._host_cache = {}, {}, {}, set(), None
+        labels = plan.assignment(plan.car.body, 3)
+        self.assertNotIn(door_lf, plan.swinging)
+        self.assertEqual(labels[id(body.subsections[0]), 0], chassis)
+
+        # Non-FH4 car (scene=None) keeps legacy nearest voting even if door_lf swings.
+        plain_body = self._quad_sub("body", "body_fh4", -0.8, 0.2, lod=3)
+        plan2 = _plan({chassis: [(0, 0, 0)], door_lf: [(0.8, 0.7, 0.0)]}, {chassis: 38, door_lf: 31})
+        plan2.panels[door_lf].part = 18
+        plan2.panels[door_lf].records = [SimpleNamespace(hinge=1, role=31)]
+        plan2.place = SimpleNamespace(dy=0.0, dz=0.0)
+        plan2.car = SimpleNamespace(body=[plain_body], scene=None)
+        plan2._nearest_pairs = lambda points, *_: [door_lf] * len(points)
+        plan2._assign, plan2._members, plan2.report, plan2.swinging, plan2._host_cache = {}, {}, {}, set(), None
+        labels2 = plan2.assignment(plan2.car.body, 3)
+        self.assertIn(door_lf, plan2.swinging)
+        self.assertEqual(labels2[id(plain_body.subsections[0]), 0], door_lf)
+
+    def test_patch_upvh_writes_fh4_pivot_and_3d_axis_and_falls_back_when_absent_or_held(self):
+        from tests.test_damage import _plan
+
+        # Build a minimal valid UPVH with 2 records (root + LF door with 1 hinge).
+        rec_root = bytearray(upvh.RECORD_SIZE)
+        struct.pack_into("<I", rec_root, 0, 1)  # type 1
+        rec_root[0x1D] = 38  # chassis
+        struct.pack_into("<h", rec_root, 0x22, -1)  # hinge
+        struct.pack_into("<h", rec_root, 0x24, -1)  # body
+        struct.pack_into("<h", rec_root, 0x26, -1)  # collision
+        struct.pack_into("<H", rec_root, 0x2A, 2)  # subtree=2
+
+        rec_door = bytearray(upvh.RECORD_SIZE)
+        struct.pack_into("<I", rec_door, 0, 1)
+        rec_door[0x1D] = 31  # front door LF
+        rec_door[0x1E] = 10  # slot
+        rec_door[0x1F] = 11  # model
+        struct.pack_into("<h", rec_door, 0x22, 0)  # hinge 0
+        struct.pack_into("<h", rec_door, 0x24, -1)
+        struct.pack_into("<h", rec_door, 0x26, -1)
+        struct.pack_into("<H", rec_door, 0x2A, 1)
+
+        hinge_buf = bytearray(0x30)
+        struct.pack_into("<4f", hinge_buf, 0x00, 0.8, 0.5, 0.5, 1.0)
+        struct.pack_into("<4f", hinge_buf, 0x10, 0.0, -1.0, 0.0, 0.0)
+        struct.pack_into("<2f", hinge_buf, 0x20, 0.0, 0.0)
+
+        header = bytearray(upvh.HEADER_SIZE)
+        struct.pack_into("<I", header, 0x18, 2)  # n_records
+        struct.pack_into("<I", header, 0x38, 1)  # n_hinges
+        hinges_off = upvh.HEADER_SIZE + 2 * upvh.RECORD_SIZE
+        # Populate UPVH table offsets matching upvh.parse.
+        raw = bytes(header) + bytes(rec_root) + bytes(rec_door) + bytes(hinge_buf)
+
+        fake_rec = SimpleNamespace(
+            index=1, type=1, role=31, slot=10, model=11, hinge=0, body=-1, collision=-1, raw=bytes(rec_door)
+        )
+        fake_h = SimpleNamespace(
+            records=[
+                SimpleNamespace(index=0, type=1, role=38, hinge=-1, body=-1, collision=-1, raw=bytes(rec_root)),
+                fake_rec,
+            ],
+            offsets={"hinges": hinges_off},
+            pdl_offset=len(raw),
+        )
+        door_lf = (10, 11)
+        plan = _plan({(0, 0): [(0, 0, 0)], door_lf: [(0.7, 0.4, 0.1), (0.9, 0.9, 0.8)]}, {(0, 0): 38, door_lf: 31})
+        plan.panels[door_lf].records = [fake_rec]
+        plan.boxes = {door_lf: [(0.7, 0.4, 0.1), (0.9, 0.9, 0.8)]}
+        plan.place = SimpleNamespace(point=lambda p: (-p[0], p[1] + 0.1, -p[2] + 0.2), dy=0.1, dz=0.2)
+        plan.swinging = {door_lf}
+        plan.report = {}
+        # Butterfly hinge > 350 mm from old host hinge (proving MAX_HINGE_MOVE is bypassed for derived hinges).
+        hinge = fh4_doors.DoorHinge((-0.85, 0.60, -1.10), (-0.528, -0.382, -0.758))
+        plan.car = SimpleNamespace(scene=SceneInputs([], {}, [], door_hinges={31: hinge}))
+        with (
+            patch.object(upvh, "parse", return_value=fake_h),
+            patch.object(plan, "_remount_mirrors", side_effect=lambda d: (d, {})),
+            patch.object(plan, "_unbind_fixed_spoiler"),
+            patch.object(plan, "_patch_markers", side_effect=lambda d, _r: d),
+        ):
+            patched, rep = plan.patch_upvh(raw)
+
+        piv = struct.unpack_from("<4f", patched, hinges_off)
+        ax = struct.unpack_from("<4f", patched, hinges_off + 0x10)
+        lim = struct.unpack_from("<2f", patched, hinges_off + 0x20)
+        np.testing.assert_allclose(piv, (0.85, 0.70, 1.30, 1.0), atol=1e-5)
+        np.testing.assert_allclose(ax, (0.528, -0.382, 0.758, 0.0), atol=1e-5)
+        self.assertEqual(lim, (0.0, 0.0))
+        self.assertEqual(rep["record 1"]["hinge_source"], "fh4")
+
+        # When door is held (not in swinging), source hinge is NOT applied and stock axis stays intact.
+        plan.swinging = set()
+        with (
+            patch.object(upvh, "parse", return_value=fake_h),
+            patch.object(plan, "_remount_mirrors", side_effect=lambda d: (d, {})),
+            patch.object(plan, "_unbind_fixed_spoiler"),
+            patch.object(plan, "_patch_markers", side_effect=lambda d, _r: d),
+        ):
+            patched_held, rep_held = plan.patch_upvh(raw)
+        np.testing.assert_allclose(struct.unpack_from("<4f", patched_held, hinges_off + 0x10), (0.0, -1.0, 0.0, 0.0))
+        self.assertNotIn("hinge_source", rep_held["record 1"])
+
+
+if __name__ == "__main__":
+    unittest.main()
