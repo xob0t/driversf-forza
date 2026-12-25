@@ -49,7 +49,109 @@ class GaugeCover:
         return True
 
 
-def decode_face(data, capacity):
+def _mark_triangle(mask, a, b, c, radius):
+    """Mark wrapped texels whose centres lie within L_inf <= radius of triangle (a, b, c)."""
+    h, w = mask.shape
+    xmin, xmax = min(a[0], b[0], c[0]), max(a[0], b[0], c[0])
+    ymin, ymax = min(a[1], b[1], c[1]), max(a[1], b[1], c[1])
+    x0, x1 = int(np.ceil(xmin - radius - 0.5)), int(np.floor(xmax + radius - 0.5))
+    y0, y1 = int(np.ceil(ymin - radius - 0.5)), int(np.floor(ymax + radius - 0.5))
+    if x1 < x0 or y1 < y0:
+        return
+    if (x1 - x0 + 1) * (y1 - y0 + 1) > 4 * w * h:
+        mask[:, :] = True
+        return
+    gx, gy = np.meshgrid(np.arange(x0, x1 + 1, dtype=float) + 0.5, np.arange(y0, y1 + 1, dtype=float) + 0.5)
+    area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    p0, p1, p2 = (a, b, c) if area >= 0 else (a, c, b)
+    hit = np.ones(gx.shape, dtype=bool)
+    for u, v in ((p0, p1), (p1, p2), (p2, p0)):
+        nx, ny = v[1] - u[1], -(v[0] - u[0])
+        hit &= nx * (gx - u[0]) + ny * (gy - u[1]) <= (abs(nx) + abs(ny)) * radius
+    yy, xx = np.nonzero(hit)
+    if yy.size:
+        mask[(y0 + yy) % h, (x0 + xx) % w] = True
+
+
+def _triangle_bilinear_mask(model, mesh, size, *, radius=1.0):
+    """Wrap-addressed texels within L_inf <= radius of any triangle in source texel space.
+
+    With radius=1.0 this is the exact base-mip bilinear tap support of the
+    continuous triangles under g_samplerLinearWrap (|x - (tx+0.5)| <= 1 and
+    |y - (ty+0.5)| <= 1).
+    """
+    process = getattr(model, "process_mesh", None)
+    if process is None:
+        return None
+    _, faces, points, _, start, _ = process(mesh)
+    tris = _triangles(faces)
+    uvs = getattr(model, "uvs", None)
+    if tris is None or not len(points) or tris.max() >= len(points) or not uvs or start < 0:
+        return None
+    if start + len(points) > len(uvs[0]):
+        return None
+    uv = np.asarray(uvs[0][start : start + len(points)], dtype=float)
+    if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
+        return None
+    w, h = size
+    # Undo the reader's V flip into unwrapped source texel coordinates.
+    with np.errstate(over="ignore"):
+        xy = np.column_stack((uv[:, 0] * w, (1.0 - uv[:, 1]) * h))
+    if not np.isfinite(xy).all():
+        return None
+    mask = np.zeros((h, w), dtype=bool)
+    for a, b, c in xy[tris]:
+        _mark_triangle(mask, a, b, c, radius)
+    return mask
+
+
+def footprint_opaque(image, draws, threshold):
+    """Return True iff every triangle-covered + +-1 bilinear wrap texel has alpha >= threshold."""
+    alpha = np.asarray(image)[:, :, 3]
+    for model, mesh in draws:
+        mask = _triangle_bilinear_mask(model, mesh, image.size, radius=1.0)
+        if mask is None or not mask.any() or int(alpha[mask].min()) < threshold:
+            return False
+    return True
+
+
+def resolve_shared_face(entries):
+    """Return one decoded image that matches every draw's t16 over its padded footprint.
+
+    Each entry is (model, mesh, image, guid). Identical decoded images pass
+    immediately; distinct swatchbins with the same TXCH GUID pass only when
+    one image agrees byte-for-byte with every other draw across its covered +
+    PAD bilinear wrap footprint (e.g. BC7 re-encode noise outside the other
+    draw's triangles).
+    """
+    from dsfforza.convert.dsf_materials import PAD
+
+    if not entries:
+        return None
+    size = entries[0][2].size
+    if any(im.size != size for _, _, im, _ in entries):
+        return None
+    raw = [im.tobytes() for _, _, im, _ in entries]
+    if all(b == raw[0] for b in raw[1:]):
+        return entries[0][2]
+    guid = entries[0][3]
+    if not guid or any(g != guid for _, _, _, g in entries):
+        return None
+    arrs = [np.asarray(im) for _, _, im, _ in entries]
+    masks = [_triangle_bilinear_mask(m, mesh, size, radius=1.0 + PAD) for m, mesh, _, _ in entries]
+    if any(mask is None for mask in masks):
+        return None
+    seen = set()
+    for b, (_, _, im, _), cand in zip(raw, entries, arrs, strict=True):
+        if b in seen:
+            continue
+        seen.add(b)
+        if all(not (np.any(cand != arr, axis=-1) & mask).any() for arr, mask in zip(arrs, masks, strict=True)):
+            return im
+    return None
+
+
+def decode_face(data, capacity, *, draws=None):
     """Decode the complete native t16 base level with the t17 controller off."""
     from dsfforza.convert.dsf_materials import PAINT_THROUGH_ALPHA
 
@@ -70,13 +172,17 @@ def decode_face(data, capacity):
         data = bytearray(data)
         struct.pack_into("<I", data, 128, 71)
     image = Image.open(io.BytesIO(data)).convert("RGBA")
-    if image.getextrema()[3][0] < PAINT_THROUGH_ALPHA:
+    if image.getextrema()[3][0] < PAINT_THROUGH_ALPHA and (
+        not draws or not footprint_opaque(image, draws, PAINT_THROUGH_ALPHA)
+    ):
         return None
-    # The PS clamps in linear light. Encode for DSF's sRGB sampler and
-    # preserve t16.a independently, including BC1 three-colour blocks.
+    # The PS clamps in linear light. Encode for DSF's sRGB sampler. Every
+    # sampled texel passed the opacity gate above; force out_a = 255 so
+    # unused canvas padding inside Texturing's PAD/ALIGN box can never
+    # trigger NODAMAGE _paint_through.
     linear = [paint.srgb_to_linear(i / 255) if fmt in (72, 99) else i / 255 for i in range(256)]
     rgb = [round(255 * paint.linear_to_srgb(min(0.75, max(0.001, x)))) for x in linear]
-    return image.point(rgb * 3 + list(range(256)))
+    return image.point(rgb * 3 + [255] * 256)
 
 
 @dataclass(frozen=True)
@@ -102,7 +208,7 @@ class GaugeWindow:
         return (uv * (1, -1) + (0, 1)) * self.source_size - self.origin
 
 
-def _padded_window(model, mesh, source_size):
+def _padded_bounds(model, mesh, source_size):
     """Bound the whole TEXCOORD0 domain without clipping or rescaling."""
     from dsfforza.convert.dsf_materials import ALIGN, PAD
 
@@ -124,7 +230,15 @@ def _padded_window(model, mesh, source_size):
     hi = np.ceil((high + after) / ALIGN) * ALIGN
     if not ((low - lo >= before) & (hi - high >= after)).all():
         return None
-    return GaugeWindow(source_size, tuple(map(int, lo)), tuple(map(int, hi - lo)))
+    return lo.astype(int), hi.astype(int)
+
+
+def _padded_window(model, mesh, source_size):
+    bounds = _padded_bounds(model, mesh, source_size)
+    if bounds is None:
+        return None
+    lo, hi = bounds
+    return GaugeWindow(source_size, tuple(lo.tolist()), tuple((hi - lo).tolist()))
 
 
 def gauge_window(model, mesh, source_size, capacity):
@@ -132,6 +246,19 @@ def gauge_window(model, mesh, source_size, capacity):
     if window is not None and window.fits(capacity):
         return window
     return None
+
+
+def joint_gauge_window(draws, source_size, capacity):
+    """Return one padded GaugeWindow covering all draws, or None if unbounded/oversized."""
+    if not draws:
+        return None
+    bounds = [_padded_bounds(model, mesh, source_size) for model, mesh in draws]
+    if any(b is None for b in bounds):
+        return None
+    lo = np.minimum.reduce([b[0] for b in bounds])
+    hi = np.maximum.reduce([b[1] for b in bounds])
+    window = GaugeWindow(source_size, tuple(lo.tolist()), tuple((hi - lo).tolist()))
+    return window if window.fits(capacity) else None
 
 
 def _triangles(indices):
