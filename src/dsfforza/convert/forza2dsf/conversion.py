@@ -137,6 +137,9 @@ class ConvertOptions:
     occupant_rig: int | str | None = None
     # Source mesh groups relative to the placed car, with the donor's native controller.
     active_aero: Callable | None = None
+    # Opt-in host-free UPVH + MODL skeleton generation from Forza geometry + 266 Desanne
+    # structural schema (src/dsfforza/convert/damage/hierarchy_gen.py, #903).
+    host_free_hierarchy: bool = False
 
 
 def parse_lods(text: str) -> dict[int, int]:
@@ -241,21 +244,59 @@ def convert(
     # differ (split_rear_wheel; the Jaguar XKR's rear tyre is 42 mm taller than its front).
     # The hubs stand the front tyres on Forza's ground; the rear hubs go to the rear track and
     # up or down by the radius difference, so all four tyres stand on the same ground.
+    # The ground the engine counts camera heights from stays the host's as shipped.
+    from dsfforza.convert import vehicle_cameras
+
+    camera_ground = vehicle_cameras.host_ground(
+        payload(stream, child(child(full, "NONR"), "UPVH")), payload(stream, child(child(full, "NONR"), "VO3D"))
+    )
+    axle_mid = hw.axle_mid if opts.host_axle_mid is None else opts.host_axle_mid
     scene = getattr(car, "scene", None)
     tyres = scene.tyres if scene is not None else axle_tyres(car.name, opts.gamedbs)
     fits = axle_fits(dims.radius, dims.tyre_width, tyres)
     swapped = {lod: wheel_lod(car.wheel, lod) for lod in [*opts.lods.values(), opts.exterior_lod]}
     rear_wheel = _rear_wheel_for_lods(scene, swapped.values())
-    rear_split = None
-    if (
+    want_rear_split = bool(
         opts.split_rear_wheel
-        and not any(axle == "rear" for axle in hw.axles.values())
         and (
             rear_wheel is not None
             or abs(dims.radius * (fits["rear"][1] - fits["front"][1])) > REAR_PART_RADIUS
             or abs(dims.tyre_width * (fits["rear"][0] - fits["front"][0])) > REAR_PART_WIDTH
         )
-    ):
+    )
+    rear_split = None
+    hf_gen = None
+    if opts.host_free_hierarchy and not opts.skip_full:
+        if dims.middle_axle:
+            raise ValueError(f"{car.name}: --host-free-hierarchy does not support 6-wheel vehicles yet")
+        from dsfforza.convert.damage import hierarchy_gen
+
+        host_hub_y = hw.hub_y
+        hf_place = Placement(
+            dy=host_hub_y - dims.radius * fits["front"][1] + dims.ride_height, dz=axle_mid + dims.mid_z
+        )
+        hf_prefix = bytes([seed[0], seed[1], seed[2] ^ 0xA5, (seed[3] ^ 0x5A) & 0x7F])
+        hf_db = next((Path(g) for g in opts.gamedbs if g and Path(g).exists()), None)
+        hf_gen = hierarchy_gen.install_host_free_hierarchy(
+            stream,
+            full,
+            exterior,
+            interior,
+            car,
+            dims,
+            hf_place,
+            uid_prefix=hf_prefix,
+            gamedb=hf_db,
+            split_rear_wheel=want_rear_split,
+            tyres=tyres,
+            occupant_rig=opts.occupant_rig,
+            retry_cache=opts.retry_cache,
+            log=log,
+        )
+        # Keep the donor's front hub_y (not the mean of staggered front+rear generated hubs)
+        # so place.dy and rear_hub_y stay aligned with the host VO3D ground height.
+        hw = replace(read_wheels(), hub_y=host_hub_y)
+    elif want_rear_split and not any(axle == "rear" for axle in hw.axles.values()):
         rear_split = split_rear_wheel(stream, full, exterior, seed[:3] + bytes([seed[3] ^ 0x66]))
         if rear_split is not None:
             hw = read_wheels()
@@ -279,20 +320,13 @@ def convert(
         sides = _side_wheels(car, rear_wheel, swapped)
         split_parts = split_wheel_hubs(stream, full, exterior, interior, seed, corners=tuple(sides))
         if split_parts:
-            hw = read_wheels()
+            hw = replace(read_wheels(), hub_y=host_hub_y) if hf_gen is not None else read_wheels()
             log(f"handed wheel spinners (full, exterior): {split_parts}")
         else:
             sides.clear()
     right_parts = {
         (kind, p): corner for corner, pair in split_parts.items() for kind, p in zip((0, 2), pair, strict=True)
     }
-    # The ground the engine counts camera heights from stays the host's as shipped.
-    from dsfforza.convert import vehicle_cameras
-
-    camera_ground = vehicle_cameras.host_ground(
-        payload(stream, child(child(full, "NONR"), "UPVH")), payload(stream, child(child(full, "NONR"), "VO3D"))
-    )
-    axle_mid = hw.axle_mid if opts.host_axle_mid is None else opts.host_axle_mid
     # With one shared part (tyres alike, or no copy) the rear wheels are front-sized.
     split = any(axle == "rear" for axle in hw.axles.values())
     rear_fit = fits["rear"] if split else fits["front"]
@@ -431,6 +465,8 @@ def convert(
         }
     }
 
+    if hf_gen is not None:
+        report["host_free_hierarchy"] = hf_gen.report
     if right_parts:
         report["placement"]["spinner_parts"] = split_parts
     if rear_wheel is not None:
@@ -1046,6 +1082,10 @@ def convert(
         if dmg is not None:
             upvh = child(nonr, "UPVH")
             upvh.payload, _ = dmg.patch_upvh(payload(stream, upvh))
+            if hf_gen is not None:
+                from dsfforza.convert.damage import hierarchy_gen
+
+                upvh.payload = hierarchy_gen.finalize_host_free_upvh(upvh.payload, dmg, hf_gen)
         vertex_bytes = sum(len(b) for b in builder.buffers.values())
         log(
             f"full entry: {len(builder.subs)} submodels, {vertex_bytes // 1024} KiB vertices, "

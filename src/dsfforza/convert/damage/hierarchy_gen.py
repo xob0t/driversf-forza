@@ -4,10 +4,11 @@ Builds a complete AWHF hierarchy from a Forza car's detected panels and geometry
 ``upvh_writer.make_header``, ``make_record``, ``Node``, and ``Tree.encode(derive_flags=True)``
 with zero blind-copied header or record template bytes.
 
-Per-role defaults that are not yet physically derived from Forza geometry (hinge limits/
-damping params, panel masses, default bonnet/boot tilt, and fallback box half-extents) are
-isolated in ``RoleTemplate`` (``ROLE_TEMPLATES_266``) and overridable via ``PanelOverride``
-so Item 4b's derived panel PDL/hinge/mass plugs straight in.
+Physical panel properties (pure-X tilted OBBs / car-aligned AABBs, 20 kg/m^3 mass with
+5 kg floor, exact solid-cuboid / cylinder inertia, and confirmed-static hinge defaults)
+are derived directly via ``damage.tree`` (PR #1110). ``ROLE_TEMPLATES_266`` holds only
+the per-role structural schema, while ``ROOT_HULL_266_PRIMS`` / ``ROOT_HULL_266_BOX``
+supply the compound root hull until Item 4c lands.
 
 See ``research/host-free.md``, ``research/hierarchy.md``, ``research/upvh.md``,
 ``research/marker-roles.md``, and ``research/pdl.md``.
@@ -33,7 +34,7 @@ from dsfforza.convert.cockpit.hierarchy import (
     roof_drop,
     seat_for_marker,
 )
-from dsfforza.convert.damage.core import MOUNT_REACH, MOUNT_TOUCH, Box
+from dsfforza.convert.damage.core import MOUNT_REACH, MOUNT_TOUCH, NOT_MOVED, Box, load_mesh
 from dsfforza.convert.damage.markers import (
     FRONT_BUMPER_ROLE,
     _glass_pose,
@@ -41,13 +42,19 @@ from dsfforza.convert.damage.markers import (
 )
 from dsfforza.convert.damage.parts import part_components_arrays
 from dsfforza.convert.damage.tree import (
+    BODY_MIN_MASS,
     PDL_SHAPE_BOX,
     PDL_SHAPE_CYLINDER,
+    TILTED_PANEL_ROLES,
     _collision_bottom,
     _floor_collision,
     _map_collision,
+    hinge_defaults,
+    panel_body_mass,
+    panel_box_from_points,
     panel_box_inertia,
     rebuild_pdl_bounds,
+    robust_box,
     trimmed_box,
 )
 from dsfforza.formats import upvh
@@ -169,62 +176,27 @@ ROOT_HULL_266_PRIMS: tuple[tuple[tuple[float, ...], Vec3], ...] = (
     ),
 )
 
-# Vanilla 266 Desanne tilted body rotations for bonnet (4) and boot (5).
-_BONNET_ROT_266: tuple[float, ...] = (
-    1.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.988523,
-    -0.151070,
-    0.0,
-    0.0,
-    0.151070,
-    0.988523,
-    0.0,
-)
-_BOOT_ROT_266: tuple[float, ...] = (
-    1.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.926432,
-    0.376461,
-    0.0,
-    0.0,
-    -0.376461,
-    0.926432,
-    0.0,
-)
-
 # Default vanilla 266 Desanne gauge sweeps (degrees per 80 mph / 5000 rpm) and steering column.
 _DEFAULT_GAUGE_SWEEP = {2: 95, 1: 137}
 _DEFAULT_STEERING_AXIS: Vec3 = (0.0, 0.4134, -0.9105)
-_DEFAULT_SUSP_LIMIT = 0.5654867
-_BUMPER_LIMIT_266 = 0.1256637
-_BUMPER_PARAM_266 = 4000.0
 # Exact suspension pivot Y above wheel hub on vanilla 266 Desanne:
 # front (rec 31 role 188 hinge Y -0.265066 minus rec 35 role 27 hub Y -0.398422)
 # rear  (rec 63 role 190 hinge Y -0.278320 minus rec 65 role 29 hub Y -0.398422)
 _FRONT_SUSP_DY_266 = 0.133355
 _REAR_SUSP_DY_266 = 0.120102
-_MIN_HALF_EXTENT = 0.01  # m: non-degenerate box half-extent for flat/thin Forza panels
+_MIN_HALF_EXTENT = 0.01  # m: non-degenerate box half-extent fallback for degenerate/synthetic boxes
 
 
-# --- per-role template defaults (266 Desanne + vanilla fleet modes) -------------------
+# --- per-role structural schema (266 Desanne + vanilla fleet modes) -------------------
 
 
 @dataclass(frozen=True)
 class RoleTemplate:
-    """Per-role physical/template defaults for a generated UPVH record.
+    """Per-role structural schema for a generated UPVH record.
 
-    Fields not yet physically derived from Forza geometry (hinge limit/param,
-    panel mass, default bonnet/boot tilt, and fallback box half-extents) come
-    from vanilla 266 (Desanne), or from the 150-car vanilla fleet mode for roles
-    absent on 266 (124 spoiler/hatch, 52/53 van side doors). Item 4b's derived
-    panel PDL/hinge/mass overrides plug directly into ``PanelOverride``.
+    Physical panel properties (pure-X tilted OBBs / car-aligned AABBs, 20 kg/m^3 mass
+    with 5 kg floor, exact solid-cuboid / cylinder inertia, and confirmed-static hinge
+    limits/stiffness) are derived directly via ``damage.tree`` (PR #1110).
     """
 
     role: int
@@ -234,55 +206,27 @@ class RoleTemplate:
     has_mirror: bool = False
     has_hinge: bool = False
     hinge_axis: Vec3 = (0.0, 0.0, 0.0)
-    hinge_limit: float = 0.0
-    hinge_param: float = 0.0
     has_body: bool = False
-    mass: float = 5.0
-    body_rot: tuple[float, ...] = _IDENT_3X4
     has_collision: bool = False
     pdl_shape: int = PDL_SHAPE_BOX
-    default_half_extents: Vec3 = (0.0, 0.0, 0.0)
     has_lod_link: bool = False
     lod_link_interior: bool = False
 
 
 def _role_templates_266() -> dict[int, RoleTemplate]:
-    """Exact per-role template table extracted from vanilla 266 (Saloon 15 / Desanne),
-    plus vanilla fleet modes for roles absent on 266 (124, 52, 53)."""
+    """Per-role structural schema matching vanilla 266 (Saloon 15 / Desanne),
+    plus vanilla fleet modes for roles absent on 266 (124 spoiler/hatch, 52/53 van side doors)."""
     rows = [
         # Chassis shell & front structure (266 recs 2, 44).
-        RoleTemplate(
-            38,
-            slotted=True,
-            has_body=True,
-            mass=187.005829,
-            has_collision=True,
-            default_half_extents=(0.957588, 0.643000, 1.898215),
-        ),
-        RoleTemplate(
-            37,
-            slotted=False,
-            has_body=True,
-            mass=41.280102,
-            has_collision=True,
-            default_half_extents=(0.868606, 0.408126, 0.727786),
-        ),
+        RoleTemplate(38, slotted=True, has_body=True, has_collision=True),
+        RoleTemplate(37, slotted=False, has_body=True, has_collision=True),
         # Steering wheel (266 rec 11) and gauge cluster (266 rec 26).
-        RoleTemplate(
-            1,
-            slotted=True,
-            has_hinge=True,
-            hinge_axis=_DEFAULT_STEERING_AXIS,
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=0.0,
-        ),
+        RoleTemplate(1, slotted=True, has_hinge=True, hinge_axis=_DEFAULT_STEERING_AXIS),
         RoleTemplate(
             185,
             slotted=True,
             has_hinge=True,
             hinge_axis=(-1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=0.0,
             has_lod_link=True,
             lod_link_interior=True,
         ),
@@ -292,8 +236,6 @@ def _role_templates_266() -> dict[int, RoleTemplate]:
             slotted=True,
             has_hinge=True,
             hinge_axis=(-1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=0.0,
             has_lod_link=True,
             lod_link_interior=True,
         ),
@@ -302,238 +244,63 @@ def _role_templates_266() -> dict[int, RoleTemplate]:
             slotted=True,
             has_hinge=True,
             hinge_axis=(-1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=0.0,
             has_lod_link=True,
             lod_link_interior=True,
         ),
-        RoleTemplate(
-            156,
-            slotted=True,
-            has_hinge=True,
-            hinge_axis=(-1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=0.0,
-        ),
-        RoleTemplate(
-            155,
-            slotted=True,
-            has_hinge=True,
-            hinge_axis=(-1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=0.0,
-        ),
+        RoleTemplate(156, slotted=True, has_hinge=True, hinge_axis=(-1.0, 0.0, 0.0)),
+        RoleTemplate(155, slotted=True, has_hinge=True, hinge_axis=(-1.0, 0.0, 0.0)),
         # Glass panels (266 rec 29 windscreen / rec 61 rear window; slotless).
-        RoleTemplate(
-            8,
-            slotted=False,
-            has_body=True,
-            mass=8.408174,
-            has_collision=True,
-            default_half_extents=(0.706792, 0.199047, 0.373537),
-        ),
+        RoleTemplate(8, slotted=False, has_body=True, has_collision=True),
         # Front doors (266 recs 36, 40) and rear doors (266 recs 66, 70).
         RoleTemplate(
-            32,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 1.0, 0.0),
-            has_body=True,
-            mass=8.722841,
-            has_collision=True,
-            default_half_extents=(0.147349, 0.563469, 0.656630),
+            32, can_detach=True, has_hinge=True, hinge_axis=(0.0, 1.0, 0.0), has_body=True, has_collision=True
         ),
         RoleTemplate(
-            31,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, -1.0, 0.0),
-            has_body=True,
-            mass=8.722837,
-            has_collision=True,
-            default_half_extents=(0.147349, 0.563469, 0.656630),
+            31, can_detach=True, has_hinge=True, hinge_axis=(0.0, -1.0, 0.0), has_body=True, has_collision=True
         ),
         RoleTemplate(
-            55,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 1.0, 0.0),
-            has_body=True,
-            mass=8.031057,
-            has_collision=True,
-            default_half_extents=(0.147176, 0.563759, 0.604955),
+            55, can_detach=True, has_hinge=True, hinge_axis=(0.0, 1.0, 0.0), has_body=True, has_collision=True
         ),
         RoleTemplate(
-            54,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, -1.0, 0.0),
-            has_body=True,
-            mass=8.031053,
-            has_collision=True,
-            default_half_extents=(0.147176, 0.563759, 0.604954),
+            54, can_detach=True, has_hinge=True, hinge_axis=(0.0, -1.0, 0.0), has_body=True, has_collision=True
         ),
-        # Van/utility side doors (not on 266; vanilla dngvehicles.sp fleet mode:
-        # role 53 has 7 rows, mode 3/7 on spool 186 recs 18/27/78: mass 5.0 kg, axis (0, 0, -1),
-        # rec 18 half-extents (0.053699, 0.457772, 0.518380);
-        # role 52 has 4 rows, mode 3/4 on spool 186 recs 19/28/79: mass 5.0 kg, axis (0, 0, +1),
-        # rec 19 half-extents (0.053699, 0.457772, 0.518380)).
+        # Van/utility side doors (not on 266; vanilla dngvehicles.sp fleet mode: spool 186).
         RoleTemplate(
-            53,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 0.0, -1.0),
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.053699, 0.457772, 0.518380),
+            53, can_detach=True, has_hinge=True, hinge_axis=(0.0, 0.0, -1.0), has_body=True, has_collision=True
         ),
         RoleTemplate(
-            52,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 0.0, 1.0),
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.053699, 0.457772, 0.518380),
+            52, can_detach=True, has_hinge=True, hinge_axis=(0.0, 0.0, 1.0), has_body=True, has_collision=True
         ),
         # Mirrors (266 recs 37, 42).
-        RoleTemplate(
-            41,
-            can_detach=True,
-            has_mirror=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.124439, 0.064078, 0.052653),
-        ),
-        RoleTemplate(
-            40,
-            can_detach=True,
-            has_mirror=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.124439, 0.064078, 0.052653),
-        ),
+        RoleTemplate(41, can_detach=True, has_mirror=True, has_body=True, has_collision=True),
+        RoleTemplate(40, can_detach=True, has_mirror=True, has_body=True, has_collision=True),
         # Headlights (266 recs 45, 50).
-        RoleTemplate(
-            51,
-            can_detach=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.260840, 0.087276, 0.213987),
-        ),
-        RoleTemplate(
-            50,
-            can_detach=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.260840, 0.087276, 0.213987),
-        ),
+        RoleTemplate(51, can_detach=True, has_body=True, has_collision=True),
+        RoleTemplate(50, can_detach=True, has_body=True, has_collision=True),
         # Front wings (266 recs 55, 56).
         RoleTemplate(
-            34,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, -1.0, 0.0),
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.104034, 0.318799, 0.694319),
+            34, can_detach=True, has_hinge=True, hinge_axis=(0.0, -1.0, 0.0), has_body=True, has_collision=True
         ),
         RoleTemplate(
-            33,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 1.0, 0.0),
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.104034, 0.318799, 0.694319),
+            33, can_detach=True, has_hinge=True, hinge_axis=(0.0, 1.0, 0.0), has_body=True, has_collision=True
         ),
         # Bumpers (266 recs 57, 72).
         RoleTemplate(
-            35,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 0.0, 1.0),
-            hinge_limit=_BUMPER_LIMIT_266,
-            hinge_param=_BUMPER_PARAM_266,
-            has_body=True,
-            mass=11.933641,
-            has_collision=True,
-            default_half_extents=(0.956756, 0.216568, 0.359963),
+            35, can_detach=True, has_hinge=True, hinge_axis=(0.0, 0.0, 1.0), has_body=True, has_collision=True
         ),
         RoleTemplate(
-            36,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(0.0, 0.0, 1.0),
-            hinge_limit=_BUMPER_LIMIT_266,
-            hinge_param=_BUMPER_PARAM_266,
-            has_body=True,
-            mass=20.057295,
-            has_collision=True,
-            default_half_extents=(0.957257, 0.259883, 0.503901),
+            36, can_detach=True, has_hinge=True, hinge_axis=(0.0, 0.0, 1.0), has_body=True, has_collision=True
         ),
         # Bonnet (266 rec 59) and boot (266 rec 68).
         RoleTemplate(
-            4,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(-1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=24.0,
-            has_body=True,
-            mass=15.014577,
-            body_rot=_BONNET_ROT_266,
-            has_collision=True,
-            default_half_extents=(0.772958, 0.153897, 0.788871),
+            4, can_detach=True, has_hinge=True, hinge_axis=(-1.0, 0.0, 0.0), has_body=True, has_collision=True
         ),
-        RoleTemplate(
-            5,
-            can_detach=True,
-            has_hinge=True,
-            hinge_axis=(1.0, 0.0, 0.0),
-            hinge_limit=_DEFAULT_SUSP_LIMIT,
-            hinge_param=15.0,
-            has_body=True,
-            mass=8.240540,
-            body_rot=_BOOT_ROT_266,
-            has_collision=True,
-            default_half_extents=(0.665177, 0.164553, 0.470536),
-        ),
-        # Spoiler / hatch (not on 266; vanilla dngvehicles.sp 49 rows: 43/49 unhinged
-        # detachable, 46/49 mass 5.0 kg; median PDL half-extents across all 49 rows).
-        RoleTemplate(
-            124,
-            can_detach=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.675230, 0.065844, 0.143094),
-        ),
+        RoleTemplate(5, can_detach=True, has_hinge=True, hinge_axis=(1.0, 0.0, 0.0), has_body=True, has_collision=True),
+        # Spoiler / hatch (not on 266; vanilla dngvehicles.sp 43/49 unhinged detachable).
+        RoleTemplate(124, can_detach=True, has_body=True, has_collision=True),
         # Exhaust parts (266 recs 14, 24).
-        RoleTemplate(
-            136,
-            can_detach=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.183851, 0.090802, 0.305289),
-        ),
-        RoleTemplate(
-            15,
-            can_detach=True,
-            has_body=True,
-            mass=5.0,
-            has_collision=True,
-            default_half_extents=(0.183795, 0.090802, 0.305289),
-        ),
+        RoleTemplate(136, can_detach=True, has_body=True, has_collision=True),
+        RoleTemplate(15, can_detach=True, has_body=True, has_collision=True),
         # Wheels (type 2; 266 recs 33, 35, 64, 65; runtime flags match 148/150 vanilla wheels).
         *(
             RoleTemplate(
@@ -543,13 +310,9 @@ def _role_templates_266() -> dict[int, RoleTemplate]:
                 can_detach=False,
                 has_hinge=True,
                 hinge_axis=(1.0, 0.0, 0.0),
-                hinge_limit=0.0,
-                hinge_param=0.0,
                 has_body=True,
-                mass=5.0,
                 has_collision=True,
                 pdl_shape=PDL_SHAPE_CYLINDER,
-                default_half_extents=(0.126093, 0.331933, 0.0),
                 has_lod_link=True,
                 lod_link_interior=False,
             )
@@ -563,36 +326,18 @@ ROLE_TEMPLATES_266: dict[int, RoleTemplate] = _role_templates_266()
 
 
 def load_role_templates_from_upvh(data: bytes) -> dict[int, RoleTemplate]:
-    """Extract per-role ``RoleTemplate`` rows directly from a vanilla UPVH (e.g. 266 Desanne).
-
-    Preserves the first occurrence of each ``(type, role)`` pair so callers can compare or
-    seed template defaults straight from ``dngvehicles.sp``.
-    """
+    """Extract per-role ``RoleTemplate`` structural rows directly from a vanilla UPVH
+    (e.g. 266 Desanne). Preserves the first occurrence of each ``(type, role)`` pair."""
     h = upvh.parse(data)
     hinges = h.table("hinges")
-    bodies = h.table("bodies")
     links = h.lod_links()
     out: dict[int, RoleTemplate] = {}
     for r in h.records:
         if r.type not in (1, 2) or r.role in out:
             continue
         fl = upvh.read_record_flags(r.raw)
-        h_axis: Vec3 = (0.0, 0.0, 0.0)
-        h_lim = h_par = 0.0
-        if r.hinge >= 0:
-            h_axis = struct.unpack_from("<3f", hinges[r.hinge], 0x10)
-            h_lim, h_par = struct.unpack_from("<2f", hinges[r.hinge], 0x20)
-        mass = 5.0
-        body_rot = _IDENT_3X4
-        if r.body >= 0:
-            body_rot = struct.unpack_from("<12f", bodies[r.body], 0x00)
-            mass = struct.unpack_from("<f", bodies[r.body], 0x4C)[0]
-        pdl_shape = PDL_SHAPE_BOX
-        ext: Vec3 = (0.0, 0.0, 0.0)
-        if r.collision >= 0:
-            at = h.pdl_offset + 0x10 + r.collision
-            pdl_shape = data[at + 0x10 + 0x44]
-            ext = struct.unpack_from("<3f", data, at + 0x10 + 0x50)
+        h_axis: Vec3 = struct.unpack_from("<3f", hinges[r.hinge], 0x10) if r.hinge >= 0 else (0.0, 0.0, 0.0)
+        pdl_shape = data[h.pdl_offset + 0x10 + r.collision + 0x10 + 0x44] if r.collision >= 0 else PDL_SHAPE_BOX
         has_ll = r.lod_link >= 0
         ll_int = has_ll and links[r.lod_link][0] is not None
         out[r.role] = RoleTemplate(
@@ -603,14 +348,9 @@ def load_role_templates_from_upvh(data: bytes) -> dict[int, RoleTemplate]:
             has_mirror=r.mirror >= 0,
             has_hinge=r.hinge >= 0,
             hinge_axis=h_axis,
-            hinge_limit=h_lim,
-            hinge_param=h_par,
             has_body=r.body >= 0,
-            mass=mass,
-            body_rot=body_rot,
             has_collision=r.collision >= 0,
             pdl_shape=pdl_shape,
-            default_half_extents=ext,
             has_lod_link=has_ll,
             lod_link_interior=ll_int,
         )
@@ -693,6 +433,9 @@ class CarLayout:
     tail_trails: tuple[Vec3, Vec3] = ((-0.6, 0.1, -2.0), (0.6, 0.1, -2.0))  # (-x, +x)
     lights: list[LightSpec] = field(default_factory=list)
     has_side_doors: bool = False
+    panel_points: dict[int, np.ndarray] = field(default_factory=dict)
+    windscreen_points: np.ndarray | None = None
+    rear_glass_points: np.ndarray | None = None
 
 
 @dataclass
@@ -747,11 +490,16 @@ def make_box_pdl(
     *,
     body_rot: np.ndarray | None = None,
     centre: Vec3 = (0.0, 0.0, 0.0),
+    allow_flat: bool = False,
 ) -> bytes:
     """Build a single-box PDL model (112 bytes) with exact 00BD5200 bounding radius."""
-    ex = max(_MIN_HALF_EXTENT, float(half_extents[0]))
-    ey = max(_MIN_HALF_EXTENT, float(half_extents[1]))
-    ez = max(_MIN_HALF_EXTENT, float(half_extents[2]))
+    raw = (float(half_extents[0]), float(half_extents[1]), float(half_extents[2]))
+    if allow_flat and all(v >= 0.0 for v in raw) and sum(v > 0.0 for v in raw) >= 2:
+        ex, ey, ez = raw
+    else:
+        ex = max(_MIN_HALF_EXTENT, raw[0])
+        ey = max(_MIN_HALF_EXTENT, raw[1])
+        ez = max(_MIN_HALF_EXTENT, raw[2])
     mat = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, centre[0], centre[1], centre[2], 1.0)
     prim = pack_pdl_primitive(mat, PDL_SHAPE_BOX, (ex, ey, ez), active=True)
     buf = bytearray(struct.pack("<IIfI", 0x10 + 0x60, 0x60, 0.0, 1) + prim)
@@ -926,10 +674,12 @@ def _merge_boxes(boxes: list[Box]) -> Box | None:
     )
 
 
-def _section_tris_by_name(car, place) -> dict[str, np.ndarray]:
+def _section_tris_by_name(car, place, *, exclude_sections: frozenset[str] = frozenset()) -> dict[str, np.ndarray]:
     """Finest-LOD placed triangles keyed by lowercase ``glass_name(section.name)``."""
     groups: dict[str, list[np.ndarray]] = defaultdict(list)
     for section in car.body:
+        if section.name in exclude_sections:
+            continue
         tris = _placed_section_tris(section, place)
         if len(tris):
             groups[fm.glass_name(section.name)].append(tris)
@@ -1368,20 +1118,32 @@ def _detect_glass(
     return windscreen, rear_glass, door_glass
 
 
-def _detect_wheel_geometry(car, dims, place, db: Path | None):
+def _detect_wheel_geometry(
+    car,
+    dims,
+    place,
+    db: Path | None,
+    *,
+    split_rear_wheel: bool | None = None,
+    tyres: dict | None = None,
+):
     """Compute placed wheel hubs (27..30), axle tyre sizes, and split_rear_wheel flag."""
     from dsfforza.convert.forza2dsf.entry import REAR_PART_RADIUS, REAR_PART_WIDTH
     from dsfforza.convert.forza2dsf.wheels import axle_fits, axle_tyres
 
-    fits = axle_fits(dims.radius, dims.tyre_width, axle_tyres(car.name, [db] if db is not None else []))
+    tyre_info = tyres if tyres is not None else axle_tyres(car.name, [db] if db is not None else [])
+    fits = axle_fits(dims.radius, dims.tyre_width, tyre_info)
     f_rad, f_wid = dims.radius * fits["front"][1], dims.tyre_width * fits["front"][0]
     r_rad, r_wid = dims.radius * fits["rear"][1], dims.tyre_width * fits["rear"][0]
-    split_rear = abs(r_rad - f_rad) > REAR_PART_RADIUS or abs(r_wid - f_wid) > REAR_PART_WIDTH
+    if split_rear_wheel is None:
+        split_rear = abs(r_rad - f_rad) > REAR_PART_RADIUS or abs(r_wid - f_wid) > REAR_PART_WIDTH
+    else:
+        split_rear = bool(split_rear_wheel)
     # When front and rear share one wheel MODL part (not split_rear), both axles use
     # the front wheel geometry for hub height, track offset, cylinder PDL, and inertia.
     r_rad_eff, r_wid_eff = (r_rad, r_wid) if split_rear else (f_rad, f_wid)
-    f_ht = (dims.track_outer - f_wid) * 0.5
-    r_ht = ((dims.rear_track_outer or dims.track_outer) - r_wid_eff) * 0.5
+    f_ht = (dims.track_outer - (getattr(dims, "anchor_front_width", None) or f_wid)) * 0.5
+    r_ht = ((dims.rear_track_outer or dims.track_outer) - (getattr(dims, "anchor_rear_width", None) or r_wid_eff)) * 0.5
     hub_y_f = place.dy - dims.ride_height + f_rad
     hub_y_r = place.dy - dims.ride_height + r_rad_eff
     front_z = -(dims.mid_z - dims.wheelbase * 0.5) + place.dz
@@ -1406,6 +1168,9 @@ def detect_layout(
     lamps=None,
     exhaust_tips=None,
     occupant_rig=None,
+    split_rear_wheel: bool | None = None,
+    tyres: dict | None = None,
+    exclude_sections: frozenset[str] = frozenset(),
 ) -> CarLayout:
     """Detect a Forza car's complete physical layout (panels, doors, mirror mounts,
     active markers, hubs, cockpit, exhausts) without reading any donor UPVH."""
@@ -1417,7 +1182,7 @@ def detect_layout(
         dbs = {car.game: db} if db is not None else None
         info = host_select.forza_info(car.name, gamedbs=dbs, game=car.game, folder=car.folder, car=car, dims=dims)
 
-    sec_tris = _section_tris_by_name(car, place)
+    sec_tris = _section_tris_by_name(car, place, exclude_sections=exclude_sections)
     exterior_chunks = [
         tris
         for name, tris in sec_tris.items()
@@ -1429,7 +1194,9 @@ def detect_layout(
     body_box = trimmed_box(ext_tris.reshape(-1, 3)) or _box_from_tris(ext_tris)
     assert body_box is not None
 
-    wheel_hubs, front_tyre, rear_tyre, split_rear, front_z, rear_z = _detect_wheel_geometry(car, dims, place, db)
+    wheel_hubs, front_tyre, rear_tyre, split_rear, front_z, rear_z = _detect_wheel_geometry(
+        car, dims, place, db, split_rear_wheel=split_rear_wheel, tyres=tyres
+    )
     body_class = info.body or "coupe"
     doors = info.doors if info.doors is not None else (4 if body_class in ("sedan", "suv", "wagon") else 2)
     has_side_doors = body_class == "van"
@@ -1448,6 +1215,9 @@ def detect_layout(
         (body_box.lo[0], body_box.lo[1], max(body_box.centre[2], front_z - 0.5)),
         body_box.hi,
     )
+    front_pts = [panel_pts[r] for r in (4, 33, 34, 35, 50, 51) if r in panel_pts and len(panel_pts[r])]
+    if front_pts:
+        panel_pts[37] = front_pts[0] if len(front_pts) == 1 else np.concatenate(front_pts, axis=0)
 
     mirror_parents = {
         m_role: _detect_mirror_parent(panel_pts.get(m_role, np.zeros((0, 3))), sign, panel_pts, panels)
@@ -1456,6 +1226,9 @@ def detect_layout(
     }
     windscreen, rear_glass, door_glass = _detect_glass(sec_tris)
     door_glass = {k: v for k, v in door_glass.items() if (31 if k == 65 else 32) in panels}
+    # Chassis rigid-body box uses the complete exterior cloud (panel_pts[38] kept chassis-only
+    # above so mirror mounting could distinguish chassis from door/wing shut-line skins).
+    panel_pts[38] = ext_tris.reshape(-1, 3)
 
     steer_piv, steer_ax, cluster_piv, gauges = _detect_steering(car, place, body_box, cockpit_fit)
     drv_seat = seat_for_marker(steer_piv, _IDENT_QUAT)
@@ -1495,6 +1268,13 @@ def detect_layout(
         engine_pos=(0.0, body_box.centre[1], eng_z),
         tail_trails=_detect_tail_trails(sec_tris, body_box, lamps),
         has_side_doors=has_side_doors,
+        panel_points=panel_pts,
+        windscreen_points=sec_tris["glassf"].reshape(-1, 3)
+        if windscreen is not None and "glassf" in sec_tris
+        else None,
+        rear_glass_points=sec_tris["glassr"].reshape(-1, 3)
+        if rear_glass is not None and "glassr" in sec_tris
+        else None,
     )
 
 
@@ -1539,6 +1319,60 @@ class _UidAlloc:
         uid = vanilla_like_uid(self._prefix, self._next)
         self._next += 1
         return uid
+
+
+def _rot3x3_to_3x4(r_mat: np.ndarray) -> tuple[float, ...]:
+    return (
+        float(r_mat[0, 0]),
+        float(r_mat[0, 1]),
+        float(r_mat[0, 2]),
+        0.0,
+        float(r_mat[1, 0]),
+        float(r_mat[1, 1]),
+        float(r_mat[1, 2]),
+        0.0,
+        float(r_mat[2, 0]),
+        float(r_mat[2, 1]),
+        float(r_mat[2, 2]),
+        0.0,
+    )
+
+
+def _derive_panel_collision(
+    role: int,
+    box: Box,
+    points: np.ndarray | None,
+    ov: PanelOverride | None,
+) -> tuple[tuple[float, ...], Vec3, bytes]:
+    """Derive host-free single-box `(body_rot_3x4, centre_car, pdl_bytes)` via PR #1110's
+    ``tree.panel_box_from_points`` (pure-X tilted OBB for roles 4/5/8, AABB otherwise)."""
+    if ov is not None and ov.pdl_model is not None:
+        return (ov.body_rot if ov.body_rot is not None else _IDENT_3X4), box.centre, ov.pdl_model
+    derived = (
+        panel_box_from_points(points, tilted=role in TILTED_PANEL_ROLES)
+        if (points is not None and len(points))
+        else None
+    )
+    if derived is not None:
+        r_mat, c_arr, e_arr = derived
+        e32 = np.asarray(e_arr, dtype=np.float32)
+        if (
+            np.all(np.isfinite(r_mat))
+            and np.all(np.isfinite(c_arr))
+            and np.all(np.isfinite(e32))
+            and (e32 >= 0.0).all()
+            and int((e32 > 0.0).sum()) >= 2
+        ):
+            body_rot_t = ov.body_rot if (ov is not None and ov.body_rot is not None) else _rot3x3_to_3x4(r_mat)
+            rot_mat = np.array(body_rot_t, dtype=float).reshape(3, 4)[:, :3]
+            pdl = make_box_pdl((float(e32[0]), float(e32[1]), float(e32[2])), body_rot=rot_mat, allow_flat=True)
+            mass_probe = panel_body_mass(pdl, 0)
+            if mass_probe is not None and panel_box_inertia(pdl, 0, mass_probe) is not None:
+                return body_rot_t, (float(c_arr[0]), float(c_arr[1]), float(c_arr[2])), pdl
+    body_rot_t = ov.body_rot if (ov is not None and ov.body_rot is not None) else _IDENT_3X4
+    rot_mat = np.array(body_rot_t, dtype=float).reshape(3, 4)[:, :3]
+    half = (box.size[0] * 0.5, box.size[1] * 0.5, box.size[2] * 0.5)
+    return body_rot_t, box.centre, make_box_pdl(half, body_rot=rot_mat)
 
 
 class _TreeBuilder:
@@ -1610,6 +1444,7 @@ class _TreeBuilder:
         role: int,
         box: Box,
         *,
+        points: np.ndarray | None = None,
         mirror_pos: Vec3 | None = None,
         hinge_pivot: Vec3 | None = None,
         hinge_axis: Vec3 | None = None,
@@ -1628,42 +1463,33 @@ class _TreeBuilder:
 
         if tmpl.has_hinge or (ov is not None and ov.hinge_axis is not None):
             dpiv, dax = _panel_hinge_pose(role, box, tmpl)
+            def_lim, def_par = hinge_defaults(role, record_type=tmpl.record_type)
             piv = (ov.hinge_pivot if ov and ov.hinge_pivot is not None else None) or hinge_pivot or dpiv
             ax = (ov.hinge_axis if ov and ov.hinge_axis is not None else None) or hinge_axis or dax
-            lim = ov.hinge_limit if ov and ov.hinge_limit is not None else tmpl.hinge_limit
-            par = ov.hinge_param if ov and ov.hinge_param is not None else tmpl.hinge_param
+            lim = ov.hinge_limit if ov and ov.hinge_limit is not None else def_lim
+            par = ov.hinge_param if ov and ov.hinge_param is not None else def_par
             entries["hinges"] = pack_hinge(piv, ax, lim, par)
             h_axis_bits = upvh.hinge_axis_bit(ax)
 
         has_custom_pdl = ov is not None and ov.pdl_model is not None
-        # Only keep a non-identity template body_rot (e.g. 266 bonnet/boot tilt) when a
-        # matching PDL model or explicit body_rot override is supplied; rotating an
-        # axis-aligned fallback box by a tilted frame inflates its 00BD5200 radius.
-        if ov is not None and ov.body_rot is not None:
-            body_rot_t = ov.body_rot
-        elif has_custom_pdl:
-            body_rot_t = tmpl.body_rot
-        else:
-            body_rot_t = _IDENT_3X4
-
+        body_rot_t = ov.body_rot if (ov is not None and ov.body_rot is not None) else _IDENT_3X4
+        centre = box.centre
         if tmpl.has_collision or has_custom_pdl:
-            if has_custom_pdl:
-                collision = ov.pdl_model  # type: ignore[union-attr]
-            else:
-                rot_mat = np.array(body_rot_t, dtype=float).reshape(3, 4)[:, :3]
-                half = (box.size[0] * 0.5, box.size[1] * 0.5, box.size[2] * 0.5)
-                if max(half) < 1e-3 and any(tmpl.default_half_extents):
-                    half = tmpl.default_half_extents
-                collision = make_box_pdl(half, body_rot=rot_mat)
+            body_rot_t, centre, collision = _derive_panel_collision(role, box, points, ov)
 
         if tmpl.has_body:
-            mass = ov.mass if ov and ov.mass is not None else tmpl.mass
+            derived_mass = panel_body_mass(collision, 0) if collision is not None else None
+            mass = (
+                ov.mass
+                if (ov is not None and ov.mass is not None)
+                else (derived_mass if derived_mass is not None else BODY_MIN_MASS)
+            )
             inertia = panel_box_inertia(collision, 0, mass) if collision is not None else None
             if inertia is None:
                 hx, hy, hz = (max(_MIN_HALF_EXTENT, box.size[a] * 0.5) for a in range(3))
                 c = mass / 3.0
                 inertia = (c * (hy * hy + hz * hz), c * (hx * hx + hz * hz), c * (hx * hx + hy * hy))
-            entries["bodies"] = pack_body(box.centre, inertia, mass, body_rot=body_rot_t)
+            entries["bodies"] = pack_body(centre, inertia, mass, body_rot=body_rot_t)
 
         if tmpl.has_mirror:
             mpos = mirror_pos if mirror_pos is not None else box.centre
@@ -1692,10 +1518,12 @@ class _TreeBuilder:
         full_uid = self.wheel_full_f if front else self.wheel_full_r
         ext_uid = self.wheel_ext_f if front else self.wheel_ext_r
         collision = make_cylinder_pdl(rad, wid)
-        inertia = wheel_cylinder_inertia(tmpl.mass, rad, wid)
+        mass = panel_body_mass(collision, 0) or BODY_MIN_MASS
+        inertia = wheel_cylinder_inertia(mass, rad, wid)
+        def_lim, def_par = hinge_defaults(role, record_type=tmpl.record_type)
         entries = {
-            "hinges": pack_hinge(hub, tmpl.hinge_axis, tmpl.hinge_limit, tmpl.hinge_param),
-            "bodies": pack_body(hub, inertia, tmpl.mass),
+            "hinges": pack_hinge(hub, tmpl.hinge_axis, def_lim, def_par),
+            "bodies": pack_body(hub, inertia, mass),
             "lod_links": pack_lod_link(None, ext_uid),
             "wheels": pack_wheel(hub),
         }
@@ -1766,7 +1594,7 @@ def _append_cockpit_and_exhaust(
         exh_by_side[ex.side].append(ex)
     for ex_role, side in ((136, -1), (15, 1)):
         if ex_role in panels:
-            ex_node = b.make_panel_node(ex_role, panels[ex_role])
+            ex_node = b.make_panel_node(ex_role, panels[ex_role], points=layout.panel_points.get(ex_role))
             role_nodes[ex_role] = ex_node
             for ex in exh_by_side.pop(side, ()):
                 ex_node.children.append(b.make_marker_node(77, ex.position, ex.quaternion))
@@ -1795,7 +1623,7 @@ def _append_cockpit_and_exhaust(
 
     if layout.windscreen is not None:
         w_box, w_pos, w_quat = layout.windscreen
-        ws_node = b.make_panel_node(8, w_box, record_role_map=True)
+        ws_node = b.make_panel_node(8, w_box, points=layout.windscreen_points, record_role_map=True)
         ws_node.children.append(b.make_marker_node(63, w_pos, w_quat))
         body_node.children.append(ws_node)
 
@@ -1809,10 +1637,11 @@ def _append_front_assembly(
 ) -> None:
     """Append front suspension/wheels, front doors, front structure (headlights, wings, bumper, bonnet), and mirrors."""
     panels = layout.panels
+    pts = layout.panel_points
 
     def _add_mirrors(parent_role: int, parent_node: Node) -> None:
         for m_role in mirrors_to_mount.pop(parent_role, ()):
-            m_node = b.make_panel_node(m_role, panels[m_role], mirror_pos=panels[m_role].centre)
+            m_node = b.make_panel_node(m_role, panels[m_role], points=pts.get(m_role), mirror_pos=panels[m_role].centre)
             role_nodes[m_role] = m_node
             parent_node.children.append(m_node)
 
@@ -1829,28 +1658,28 @@ def _append_front_assembly(
     for d_role, g_role in ((32, 67), (31, 65)):
         if d_role not in panels:
             continue
-        d_node = b.make_panel_node(d_role, panels[d_role])
+        d_node = b.make_panel_node(d_role, panels[d_role], points=pts.get(d_role))
         role_nodes[d_role] = d_node
         _add_mirrors(d_role, d_node)
         if g_role in layout.door_glass_markers:
             d_node.children.append(b.make_marker_node(g_role, layout.door_glass_markers[g_role]))
         body_node.children.append(d_node)
 
-    fs_node = b.make_panel_node(37, panels[37])
+    fs_node = b.make_panel_node(37, panels[37], points=pts.get(37))
     role_nodes[37] = fs_node
     for h_role in (51, 50):
         if h_role in panels:
-            role_nodes[h_role] = b.make_panel_node(h_role, panels[h_role])
+            role_nodes[h_role] = b.make_panel_node(h_role, panels[h_role], points=pts.get(h_role))
             fs_node.children.append(role_nodes[h_role])
     for w_role in (34, 33):
         if w_role in panels:
-            w_node = b.make_panel_node(w_role, panels[w_role])
+            w_node = b.make_panel_node(w_role, panels[w_role], points=pts.get(w_role))
             role_nodes[w_role] = w_node
             _add_mirrors(w_role, w_node)
             fs_node.children.append(w_node)
     if FRONT_BUMPER_ROLE in panels:
         fb_box = panels[FRONT_BUMPER_ROLE]
-        fb_node = b.make_panel_node(FRONT_BUMPER_ROLE, fb_box)
+        fb_node = b.make_panel_node(FRONT_BUMPER_ROLE, fb_box, points=pts.get(FRONT_BUMPER_ROLE))
         role_nodes[FRONT_BUMPER_ROLE] = fb_node
         fb_node.children.append(b.make_marker_node(46, (0.0, fb_box.lo[1] + 0.02 * fb_box.size[1], fb_box.centre[2])))
         fs_node.children.append(fb_node)
@@ -1858,7 +1687,7 @@ def _append_front_assembly(
         bb = layout.body_box
         fs_node.children.append(b.make_marker_node(46, (0.0, bb.lo[1] + 0.05, bb.hi[2] - 0.1)))
     if 4 in panels:
-        bn_node = b.make_panel_node(4, panels[4])
+        bn_node = b.make_panel_node(4, panels[4], points=pts.get(4))
         role_nodes[4] = bn_node
         _add_mirrors(4, bn_node)
         fs_node.children.append(bn_node)
@@ -1871,10 +1700,11 @@ def _append_front_assembly(
 def _append_rear_assembly(b: _TreeBuilder, layout: CarLayout, body_node: Node, role_nodes: dict[int, Node]) -> None:
     """Append driver seat (10), rear glass (8, 64), rear suspension/wheels, rear doors, boot/spoiler, rear bumper."""
     panels = layout.panels
+    pts = layout.panel_points
     body_node.children.append(b.make_marker_node(10, layout.driver_seat, layout.seat_quat))
     if layout.rear_glass is not None:
         r_box, r_pos, r_quat = layout.rear_glass
-        rg_node = b.make_panel_node(8, r_box, record_role_map=False)
+        rg_node = b.make_panel_node(8, r_box, points=layout.rear_glass_points, record_role_map=False)
         rg_node.children.append(b.make_marker_node(64, r_pos, r_quat))
         body_node.children.append(rg_node)
 
@@ -1888,27 +1718,27 @@ def _append_rear_assembly(b: _TreeBuilder, layout: CarLayout, body_node: Node, r
 
     for r_role in (55, 53):
         if r_role in panels:
-            role_nodes[r_role] = b.make_panel_node(r_role, panels[r_role])
+            role_nodes[r_role] = b.make_panel_node(r_role, panels[r_role], points=pts.get(r_role))
             body_node.children.append(role_nodes[r_role])
     if 5 in panels:
-        boot_node = b.make_panel_node(5, panels[5])
+        boot_node = b.make_panel_node(5, panels[5], points=pts.get(5))
         role_nodes[5] = boot_node
         if 124 in panels:
-            role_nodes[124] = b.make_panel_node(124, panels[124])
+            role_nodes[124] = b.make_panel_node(124, panels[124], points=pts.get(124))
             boot_node.children.append(role_nodes[124])
         body_node.children.append(boot_node)
     elif 124 in panels:
-        role_nodes[124] = b.make_panel_node(124, panels[124])
+        role_nodes[124] = b.make_panel_node(124, panels[124], points=pts.get(124))
         body_node.children.append(role_nodes[124])
     for r_role in (54, 52, 36):
         if r_role in panels:
-            role_nodes[r_role] = b.make_panel_node(r_role, panels[r_role])
+            role_nodes[r_role] = b.make_panel_node(r_role, panels[r_role], points=pts.get(r_role))
             body_node.children.append(role_nodes[r_role])
 
 
 def _build_body_children(b: _TreeBuilder, layout: CarLayout) -> tuple[Node, dict[int, Node]]:
     """Build the role-38 chassis node and all its children in canonical preorder."""
-    body_node = b.make_panel_node(38, layout.panels[38])
+    body_node = b.make_panel_node(38, layout.panels[38], points=layout.panel_points.get(38))
     role_nodes: dict[int, Node] = {38: body_node}
     mirrors_to_mount: dict[int, list[int]] = defaultdict(list)
     for m_role in (41, 40):
@@ -2325,3 +2155,483 @@ def validate_invariants(
     _check_tables(h, errors, strict_wheels=strict_wheels)
     _check_modls(h, full_modl, int_modl, ext_modl, errors, strict_modl=strict_modl)
     return errors
+
+
+# --- end-to-end conversion pipeline integration (--host-free-hierarchy) ---------------
+
+# Confirmed-static DSF light table flags (lights.py / Driver.exe 0x00A38F98):
+# canonical seed set covering all functions so generated_lights.assign (mixed-parent,
+# guard_front, or anim_descriptors) and --no-damage LampPlan.assign work without
+# copying any donor light entries.
+_SEED_HEAD_FLAGS = (0x01 << 24) | (8 << 16)
+_SEED_FOG_F_FLAGS = (0x0C << 24) | (8 << 16)
+_SEED_IND_L_FLAGS = (0x04 << 24) | (4 << 16) | 2
+_SEED_IND_R_FLAGS = (0x05 << 24) | (4 << 16) | 2
+_SEED_TAIL_FLAGS = (0x18 << 24) | (6 << 16)
+_SEED_BRAKE_FLAGS = (0x02 << 24) | (6 << 16)
+_SEED_BRAKE_C_FLAGS = (0x02 << 24) | (6 << 16) | 1
+_SEED_REV_FLAGS = (0x08 << 24) | (8 << 16)
+_SEED_FOG_R_FLAGS = (0x0C << 24) | (6 << 16)
+
+# Fallback role mapping when a donor has a panel role absent from the generated car
+# (e.g. 4-door donor -> 2-door coupe or van side doors -> rear doors -> chassis).
+_DONOR_ROLE_FALLBACK: dict[int, tuple[int, ...]] = {
+    54: (52, 38),
+    55: (53, 38),
+    52: (54, 38),
+    53: (55, 38),
+}
+_NON_BODY_ROLES = frozenset({1, 155, 156, 157, 158, 185, 188, 190})
+
+
+def default_seed_lights(layout: CarLayout) -> list[LightSpec]:
+    """Build canonical host-free seed lights on ``layout``'s own panels (zero donor bytes).
+
+    On clean cars ``generated_lights.rebuild`` replaces all seed lights with Forza's exact
+    ``LampPlan`` entries; on mixed-parent cars, animated-panel cars, or ``--no-damage``
+    builds, these seeds supply valid front/rear parent paths and DSF switch functions.
+    """
+    panels = layout.panels
+    bb = layout.body_box
+    x_f = 0.72 * max(abs(bb.lo[0]), abs(bb.hi[0]))
+    y_f = bb.lo[1] + 0.48 * bb.size[1]
+    z_f = bb.hi[2] - 0.05
+    p50 = panels[50].centre if 50 in panels else (x_f, y_f, z_f)
+    p51 = panels[51].centre if 51 in panels else (-x_f, y_f, z_f)
+    r50 = 50 if 50 in panels else 37
+    r51 = 51 if 51 in panels else 37
+    r_fog = 35 if 35 in panels else 37
+    y_fog = panels[35].centre[1] if 35 in panels else bb.lo[1] + 0.25 * bb.size[1]
+    z_fog = (panels[35].hi[2] if 35 in panels else z_f) - 0.02
+
+    tn, tp = layout.tail_trails
+    r_rear = 38
+    y_c = min(bb.hi[1] - 0.06, max(tn[1], tp[1]) + 0.18)
+    z_r = bb.lo[2] + 0.04
+
+    specs: list[tuple[int, Vec3, Vec3, int]] = [
+        (r50, p50, (0.0, 0.0, 1.0), _SEED_HEAD_FLAGS),
+        (r51, p51, (0.0, 0.0, 1.0), _SEED_HEAD_FLAGS),
+        (r50, (p50[0] + 0.04, p50[1] - 0.02, p50[2] - 0.02), (0.0, 0.0, 1.0), _SEED_IND_L_FLAGS),
+        (r51, (p51[0] - 0.04, p51[1] - 0.02, p51[2] - 0.02), (0.0, 0.0, 1.0), _SEED_IND_R_FLAGS),
+        (r_fog, (0.65 * x_f, y_fog, z_fog), (0.0, 0.0, 1.0), _SEED_FOG_F_FLAGS),
+        (r_fog, (-0.65 * x_f, y_fog, z_fog), (0.0, 0.0, 1.0), _SEED_FOG_F_FLAGS),
+        (r_rear, tp, (0.0, 0.0, -1.0), _SEED_TAIL_FLAGS),
+        (r_rear, tn, (0.0, 0.0, -1.0), _SEED_TAIL_FLAGS),
+        (r_rear, (tp[0] - 0.05, tp[1], tp[2]), (0.0, 0.0, -1.0), _SEED_BRAKE_FLAGS),
+        (r_rear, (tn[0] + 0.05, tn[1], tn[2]), (0.0, 0.0, -1.0), _SEED_BRAKE_FLAGS),
+        (r_rear, (0.0, y_c, z_r), (0.0, 0.0, -1.0), _SEED_BRAKE_C_FLAGS),
+        (r_rear, (tp[0] + 0.03, tp[1] - 0.03, tp[2]), (0.0, 0.0, -1.0), _SEED_IND_L_FLAGS),
+        (r_rear, (tn[0] - 0.03, tn[1] - 0.03, tn[2]), (0.0, 0.0, -1.0), _SEED_IND_R_FLAGS),
+        (r_rear, (tp[0] - 0.09, tp[1] - 0.03, tp[2]), (0.0, 0.0, -1.0), _SEED_REV_FLAGS),
+        (r_rear, (tn[0] + 0.09, tn[1] - 0.03, tn[2]), (0.0, 0.0, -1.0), _SEED_REV_FLAGS),
+        (r_rear, (tp[0] - 0.14, tp[1] - 0.05, tp[2]), (0.0, 0.0, -1.0), _SEED_FOG_R_FLAGS),
+        (r_rear, (tn[0] + 0.14, tn[1] - 0.05, tn[2]), (0.0, 0.0, -1.0), _SEED_FOG_R_FLAGS),
+    ]
+    return [LightSpec(parent, pos, direction, i, flags) for i, (parent, pos, direction, flags) in enumerate(specs)]
+
+
+def _donor_needle_part(stream, interior) -> int | None:
+    """Return the donor interior MODL part index carrying ``_dials`` submodels, or None."""
+    from dsfforza.convert.cockpit.interior import host_interior
+
+    try:
+        return host_interior(stream, interior).needle_part
+    except (ValueError, KeyError, struct.error):
+        return None
+
+
+def _skeleton_with_donor_lods(
+    gen: GeneratedHierarchy,
+    donor_modl: bytes,
+    *,
+    kind: int,
+    extra_parts: dict[int, int] | None = None,
+) -> bytes:
+    """Build a generated MODL skeleton whose part 0 (and optional ``extra_parts`` mapping
+    ``gen_part -> donor_part``) temporarily carries the donor's LOD submodel lists so
+    pre-rebuild readers (``plates.host_plates``, ``DamagePlan``, ``cockpit.host_interior``)
+    read donor part-0/needle geometry cleanly before ``rebuild_modl`` replaces all LODs."""
+    from dsfforza.convert.forza2dsf.entry import modl_part_lods
+
+    skel = build_modl_skeleton(gen, kind=kind)
+    part_count, _, lod_offset, _ = struct.unpack_from("<4I", skel)
+    donor_parts = struct.unpack_from("<I", donor_modl)[0]
+    copy_map = {
+        0: 0,
+        **(
+            {dst: src for dst, src in extra_parts.items() if 0 <= dst < part_count and 0 <= src < donor_parts}
+            if extra_parts
+            else {}
+        ),
+    }
+
+    out = bytearray(skel[:lod_offset])
+    lods: list[tuple[int, list[tuple[bytes, int]]]] = []
+    for p in range(part_count):
+        skel_lods = modl_part_lods(skel, p)
+        default_masks = [m for m, _ in skel_lods]
+        if p in copy_map:
+            donor_lods = modl_part_lods(donor_modl, copy_map[p])
+            by_mask = dict(donor_lods)
+            masks = list(dict.fromkeys([m for m, _ in donor_lods] + default_masks))
+            part_entries = [(m, by_mask.get(m, [])) for m in masks]
+        else:
+            part_entries = skel_lods
+        struct.pack_into("<II", out, 0x10 + p * 0x60 + 0x48, len(part_entries), lod_offset + len(lods) * 16)
+        lods.extend(part_entries)
+
+    struct.pack_into("<I", out, 4, len(lods))
+    uid_list = lod_offset + len(lods) * 16
+    extra_list = uid_list + sum(len(s) for _, s in lods) * 8
+    entries_b, uid_b, extra_b = bytearray(), bytearray(), bytearray()
+    for mask, subs in lods:
+        entries_b += struct.pack("<4I", mask, len(subs), uid_list + len(uid_b), extra_list + len(extra_b))
+        for uid, flag in subs:
+            uid_b += uid
+            extra_b += struct.pack("<I", flag)
+    return bytes(out) + bytes(entries_b) + bytes(uid_b) + bytes(extra_b)
+
+
+def _glass_side(h: upvh.Hierarchy, rec: upvh.Record) -> str:
+    """Classify a role-8 glass record as ``'front'`` or ``'rear'`` from child markers (63/64)
+    or its rigid-body centre Z."""
+    for idx in range(rec.index + 1, rec.index + rec.subtree):
+        kid = h.records[idx]
+        if kid.type == 3 and kid.role == 63:
+            return "front"
+        if kid.type == 3 and kid.role == 64:
+            return "rear"
+    if rec.body >= 0:
+        row = h.table("bodies")[rec.body]
+        m = struct.unpack_from("<12f", row, 0)
+        pos = struct.unpack_from("<3f", row, 0x30)
+        cz = -(m[8] * pos[0] + m[9] * pos[1] + m[10] * pos[2])
+        return "front" if cz >= 0.0 else "rear"
+    return "front"
+
+
+def _role_pair_table(h: upvh.Hierarchy) -> tuple[dict[int, tuple[int, int]], dict[str, tuple[int, int]]]:
+    """Map ``role -> (slot, model)`` and ``'front'/'rear' -> (slot, model)`` for role-8 glass."""
+    by_role: dict[int, tuple[int, int]] = {}
+    glass: dict[str, tuple[int, int]] = {}
+    for r in h.records:
+        if r.type != 1 or r.model < 0:
+            continue
+        pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
+        if r.role == 8:
+            glass.setdefault(_glass_side(h, r), pair)
+        else:
+            by_role.setdefault(r.role, pair)
+    return by_role, glass
+
+
+def _build_donor_to_gen_pair_lut(donor_h: upvh.Hierarchy, gen_h: upvh.Hierarchy) -> np.ndarray:
+    """Build a ``(256, 256, 2)`` uint8 LUT mapping donor ``(slot, model)`` -> generated ``(slot, model)``."""
+    gen_by_role, gen_glass = _role_pair_table(gen_h)
+    chassis = gen_by_role.get(38, (0, 0))
+    lut = np.zeros((256, 256, 2), dtype=np.uint8)
+    lut[:, :, 0] = chassis[0]
+    lut[:, :, 1] = chassis[1]
+    for r in donor_h.records:
+        if r.type != 1 or r.model < 0:
+            continue
+        d_pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
+        if r.role == 8:
+            side = _glass_side(donor_h, r)
+            target = gen_glass.get(side) or chassis
+        elif r.role in gen_by_role:
+            target = gen_by_role[r.role]
+        else:
+            target = next(
+                (gen_by_role[fb] for fb in _DONOR_ROLE_FALLBACK.get(r.role, ()) if fb in gen_by_role), chassis
+            )
+        lut[d_pair[0], d_pair[1], 0] = target[0]
+        lut[d_pair[0], d_pair[1], 1] = target[1]
+    return lut
+
+
+def _generated_panel_boxes(gen: GeneratedHierarchy, gen_h: upvh.Hierarchy) -> list[tuple[tuple[int, int], Box]]:
+    """List of ``((slot, model), forza_box)`` for every generated damageable body/glass panel."""
+    out: list[tuple[tuple[int, int], Box]] = []
+    seen: set[tuple[int, int]] = set()
+    for r in gen_h.records:
+        if r.type != 1 or r.model < 0 or r.role in _NON_BODY_ROLES or r.role == 38:
+            continue
+        pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
+        if pair in seen:
+            continue
+        if r.role == 8:
+            side = _glass_side(gen_h, r)
+            glass_spec = gen.layout.windscreen if side == "front" else gen.layout.rear_glass
+            box = glass_spec[0] if glass_spec is not None else None
+        else:
+            box = gen.layout.panels.get(r.role)
+        if box is not None:
+            seen.add(pair)
+            out.append((pair, box))
+    return out
+
+
+def _part0_s9_buffers(
+    stream,
+    vehc,
+    mask: int,
+) -> tuple[list[tuple[object, bytearray, np.ndarray, np.ndarray, np.ndarray]], set[tuple[int, int]]]:
+    """Collect ``(vxdt_entry, raw_bytes, s9_view, vert_indices, positions)`` for every
+    part-0 ``mask`` vertex buffer carrying both semantic 9 and semantic 12."""
+    from dsfforza.formats import vehicle_mesh as vm
+    from dsfforza.formats.chnk import child as chnk_child
+
+    mesh = load_mesh(stream, vehc)
+    vb_vidx: dict[bytes, set[int]] = defaultdict(set)
+    for lod in mesh.parts[0].lods:
+        if lod.mask != mask:
+            continue
+        for sub_idx in lod.submodels:
+            sub = mesh.submodels[sub_idx]
+            vb = mesh.vertex_buffers[sub.vertex_buffer]
+            if vb.element(9) is None or vb.element(12) is None:
+                continue
+            tris = vm.submodel_tris(mesh, sub)
+            if len(tris):
+                vb_vidx[vb.uid].update(int(i) for i in np.unique(tris))
+    if not vb_vidx:
+        return [], set()
+
+    drsp = chnk_child(chnk_child(vehc, "MDXN"), "DRSP")
+    vxck_by_uid = {vm.payload(stream, chnk_child(e, "VXHD"))[:8]: e for e in drsp.children if e.tag == "VXCK"}
+    buf_state: list[tuple[object, bytearray, np.ndarray, np.ndarray, np.ndarray]] = []
+    present: set[tuple[int, int]] = set()
+    for uid, vset in vb_vidx.items():
+        e = vxck_by_uid.get(uid)
+        vb = mesh.vertex_buffers[uid]
+        e9 = vb.element(9)
+        if e is None or e9 is None or e9.components != 4 or e9.type not in (2, 6):
+            continue
+        idxs = np.array(sorted(vset), dtype=np.int64)
+        pos = vm.element_array(vb, vb.elements[0])[idxs, :3].astype(np.float64) * vm.POSITION_SCALE
+        target = chnk_child(e, "VXDT")
+        raw = bytearray(vm.payload(stream, target))
+        s9 = np.ndarray((vb.count, 2), np.uint8, raw, e9.offset, (vb.stride, 1))
+        for p0, p1 in np.unique(s9[idxs], axis=0).tolist():
+            present.add((int(p0), int(p1)))
+        buf_state.append((target, raw, s9, idxs, pos))
+    return buf_state, present
+
+
+def _seed_missing_pairs_in_vehc(
+    stream,
+    vehc,
+    mask: int,
+    gen: GeneratedHierarchy,
+    gen_panels: list[tuple[tuple[int, int], Box]],
+) -> None:
+    """Retag spatially corresponding donor part-0 chassis/body vertices to any generated
+    panel pair that currently has 0 donor vertices (e.g. role 124 spoiler or 4-door rear
+    doors on a 2-door donor), preserving donor crush s12 and decal UV1 fields."""
+    buf_state, present = _part0_s9_buffers(stream, vehc, mask)
+    missing = [(pair, box) for pair, box in gen_panels if pair not in present]
+    if not missing or not buf_state:
+        return
+
+    pts_cat = np.concatenate([st[4] for st in buf_state], axis=0)
+    lo_d, hi_d = pts_cat.min(axis=0), pts_cat.max(axis=0)
+    donor_box = Box((float(lo_d[0]), float(lo_d[1]), float(lo_d[2])), (float(hi_d[0]), float(hi_d[1]), float(hi_d[2])))
+    g_buf = np.concatenate([np.full(len(st[3]), bi, dtype=np.int64) for bi, st in enumerate(buf_state)])
+    g_vtx = np.concatenate([st[3] for st in buf_state])
+    g_s9 = np.concatenate([st[2][st[3]] for st in buf_state], axis=0)
+    taken = np.zeros(len(pts_cat), dtype=bool)
+    dirty_bufs: set[int] = set()
+
+    for pair, fbox in missing:
+        d_lo = np.array(gen.layout.body_box.to(donor_box, fbox.lo), dtype=np.float64)
+        d_hi = np.array(gen.layout.body_box.to(donor_box, fbox.hi), dtype=np.float64)
+        d_lo, d_hi = np.minimum(d_lo, d_hi), np.maximum(d_lo, d_hi)
+        d_c = 0.5 * (d_lo + d_hi)
+        # Prefer chassis (0, 0) vertices not already retagged; keep at least 16 on chassis.
+        avail = (~taken) & (g_s9[:, 0] == 0) & (g_s9[:, 1] == 0)
+        if int(avail.sum()) <= 16:
+            avail = ~taken
+        cand = np.flatnonzero(avail)
+        if not len(cand):
+            break
+        in_box = cand[((pts_cat[cand] >= d_lo) & (pts_cat[cand] <= d_hi)).all(axis=1)]
+        if len(in_box) >= 4:
+            chosen = in_box
+        else:
+            d2 = ((pts_cat[cand] - d_c) ** 2).sum(axis=1)
+            chosen = cand[np.argsort(d2)[: min(8, max(1, len(cand) - 8))]]
+        chosen = chosen[: max(1, len(cand) - 16)]
+        taken[chosen] = True
+        for gi in chosen.tolist():
+            bi = int(g_buf[gi])
+            buf_state[bi][2][int(g_vtx[gi]), 0] = pair[0]
+            buf_state[bi][2][int(g_vtx[gi]), 1] = pair[1]
+            dirty_bufs.add(bi)
+
+    for bi in dirty_bufs:
+        buf_state[bi][0].payload = bytes(buf_state[bi][1])
+
+
+def _remap_donor_s9_by_role(stream, donor_upvh_data: bytes, gen: GeneratedHierarchy, full, exterior, interior) -> None:
+    """Remap donor vertex ``s9[0:2]`` in ``(full, exterior, interior)`` from donor UPVH
+    roles to ``gen``'s roles and seed any generated panel missing from the donor."""
+    from dsfforza.convert.forza2dsf import hubs
+
+    donor_h = upvh.parse(donor_upvh_data)
+    gen_h = upvh.parse(gen.upvh)
+    lut = _build_donor_to_gen_pair_lut(donor_h, gen_h)
+    for vehc in (full, exterior, interior):
+        if vehc is None:
+            continue
+        for target, data, panel, _ in hubs._buffers(stream, vehc):
+            mapped = lut[panel[:, 0], panel[:, 1]]
+            panel[:, 0] = mapped[:, 0]
+            panel[:, 1] = mapped[:, 1]
+            target.payload = bytes(data)
+
+    gen_panels = _generated_panel_boxes(gen, gen_h)
+    _seed_missing_pairs_in_vehc(stream, full, 4, gen, gen_panels)
+    _seed_missing_pairs_in_vehc(stream, exterior, 2, gen, gen_panels)
+
+
+def install_host_free_hierarchy(
+    stream,
+    full,
+    exterior,
+    interior,
+    car,
+    dims,
+    place,
+    *,
+    uid_prefix: bytes,
+    gamedb: Path | None = None,
+    split_rear_wheel: bool | None = None,
+    tyres: dict | None = None,
+    occupant_rig: int | str | None = None,
+    exclude_sections: frozenset[str] = frozenset(),
+    retry_cache: dict | None = None,
+    log=print,
+) -> GeneratedHierarchy:
+    """Replace the cloned donor's UPVH and full/exterior/interior MODL skeletons with a
+    host-free generated hierarchy from Forza geometry + 266 Desanne structural schema,
+    remapping donor vertex ``s9`` pairs by role so ``DamagePlan`` reads crush ``s12`` and
+    decal ``UV1`` cleanly on every generated panel."""
+    from dsfforza.formats.vehicle_mesh import child as vm_child
+    from dsfforza.formats.vehicle_mesh import payload as vm_payload
+
+    full_nonr = vm_child(full, "NONR")
+    upvh_e = vm_child(full_nonr, "UPVH")
+    full_modl_e = vm_child(full_nonr, "MODL")
+    ext_modl_e = vm_child(vm_child(exterior, "NONR"), "MODL")
+    donor_upvh = vm_payload(stream, upvh_e)
+    donor_full_modl = vm_payload(stream, full_modl_e)
+    donor_ext_modl = vm_payload(stream, ext_modl_e)
+    spool_id = struct.unpack_from("<I", donor_upvh, 0x14)[0]
+
+    cache_key = (
+        "hf_gen",
+        tuple(id(s) for s in car.body),
+        round(place.dy, 6),
+        round(place.dz, 6),
+        bool(split_rear_wheel),
+        spool_id,
+        uid_prefix,
+        exclude_sections,
+    )
+    gen = retry_cache.get(cache_key) if retry_cache is not None else None
+    if gen is None:
+        layout = detect_layout(
+            car,
+            dims,
+            place,
+            gamedb=gamedb,
+            occupant_rig=occupant_rig,
+            split_rear_wheel=split_rear_wheel,
+            tyres=tyres,
+            exclude_sections=exclude_sections,
+        )
+        layout.lights = default_seed_lights(layout)
+        gen = generate_hierarchy(layout, spool_id=spool_id, uid_prefix=uid_prefix)
+        if retry_cache is not None:
+            retry_cache[cache_key] = gen
+
+    upvh_e.payload = gen.upvh
+    full_modl_e.payload = _skeleton_with_donor_lods(gen, donor_full_modl, kind=0)
+    ext_modl_e.payload = _skeleton_with_donor_lods(gen, donor_ext_modl, kind=2)
+    if interior is not None:
+        int_modl_e = vm_child(vm_child(interior, "NONR"), "MODL")
+        donor_int_modl = vm_payload(stream, int_modl_e)
+        needle_part = _donor_needle_part(stream, interior)
+        extra = {1: needle_part} if needle_part is not None and needle_part > 0 else None
+        int_modl_e.payload = _skeleton_with_donor_lods(gen, donor_int_modl, kind=1, extra_parts=extra)
+
+    _remap_donor_s9_by_role(stream, donor_upvh, gen, full, exterior, interior)
+    r = gen.report
+    log(
+        f"host-free hierarchy: {r['records']} records ({r['body_class']}, {r['doors']} doors, "
+        f"slots {r['slots']}, models {r['models']}, full/int/ext parts "
+        f"{r['full_parts']}/{r['interior_parts']}/{r['exterior_parts']})"
+    )
+    return gen
+
+
+def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> bytes:
+    """Restore direct Forza-space poses on a generated hierarchy after ``DamagePlan.patch_upvh``.
+
+    ``DamagePlan.patch_upvh`` applies donor-to-Forza box mapping ``hb.to(fb, old)`` to
+    panel hinges, the root hull PDL (``opts.hull``), and the role-46 coupling marker.
+    Because ``hierarchy_gen`` already placed those in Forza space, recompute them directly
+    from the final Forza geometry (leaving ``independent`` aero/pop-up pivots and FH4
+    door hinges untouched)."""
+    h = upvh.parse(upvh_data)
+    out = bytearray(upvh_data)
+    ind_groups = dmg.independent.groups if dmg.independent is not None else {}
+    fh4_doors = getattr(getattr(dmg.car, "scene", None), "door_hinges", None) or {}
+    swinging = getattr(dmg, "swinging", ())
+
+    # 1. Hinged panel pivots directly from final Forza panel boxes (no hb.to(fb) double-map).
+    for r in h.records:
+        if r.type != 1 or r.hinge < 0 or r.role in NOT_MOVED or r.role not in ROLE_TEMPLATES_266:
+            continue
+        pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
+        if pair in ind_groups or (r.role in fh4_doors and pair in swinging):
+            continue
+        pts = dmg.boxes.get(pair)
+        fb = (robust_box(pts) if pts is not None and len(pts) else None) or gen.layout.panels.get(r.role)
+        if fb is None:
+            continue
+        piv, ax = _panel_hinge_pose(r.role, fb, ROLE_TEMPLATES_266[r.role])
+        hat = h.offsets["hinges"] + r.hinge * 0x30
+        struct.pack_into("<3f", out, hat, *piv)
+        struct.pack_into("<3f", out, hat + 0x10, *ax)
+
+    # 2. Root hull PDL mapped once from 266 Desanne onto final Forza hull box.
+    if dmg.opts.hull and h.records and h.records[0].collision >= 0:
+        target_box = dmg.forza_hull_box or gen.layout.body_box
+        fresh_hull = make_root_hull_pdl(target_box)
+        coll_at = h.pdl_offset + 0x10 + h.records[0].collision
+        if struct.unpack_from("<I", out, coll_at)[0] == len(fresh_hull):
+            out[coll_at : coll_at + len(fresh_hull)] = fresh_hull
+
+    # 3. Role-46 front coupling marker directly on final front bumper (or body front).
+    fb_box = None
+    for pair, pts in sorted(dmg.boxes.items()):
+        panel = dmg.panels.get(pair)
+        if panel is not None and panel.role == FRONT_BUMPER_ROLE and len(pts):
+            fb_box = robust_box(pts)
+            break
+    if fb_box is None:
+        fb_box = gen.layout.panels.get(FRONT_BUMPER_ROLE)
+    bb = dmg.forza_hull_box or gen.layout.body_box
+    r46_pos = (
+        (0.0, fb_box.lo[1] + 0.02 * fb_box.size[1], fb_box.centre[2])
+        if fb_box is not None
+        else (0.0, bb.lo[1] + 0.05, bb.hi[2] - 0.1)
+    )
+    for r in h.records:
+        if r.type == 3 and r.role == 46 and r.marker >= 0:
+            struct.pack_into("<3f", out, h.offsets["markers"] + r.marker * 0x20, *r46_pos)
+
+    return bytes(out)

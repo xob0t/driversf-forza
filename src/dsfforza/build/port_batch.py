@@ -2913,6 +2913,8 @@ def cmd_build(args) -> None:
     work = out_dir / "work"
     work.mkdir(exist_ok=True)
     port_options = shlex.split(args.port if args.port is not None else DEFAULT_PORT_OPTIONS, posix=True)
+    if getattr(args, "host_free_hierarchy", False) and "--host-free-hierarchy" not in port_options:
+        port_options.append("--host-free-hierarchy")
     port_args = port_car_args(["--dsf", str(dsf), "--out", str(archive), "--car", "X"] + port_options)
     progress = getattr(args, "progress", None)
 
@@ -4165,6 +4167,12 @@ def build_parser() -> argparse.ArgumentParser:
                 "allows (jobpool.py)",
             )
             p.add_argument("--port", help=f"port_car options for every car (default: {DEFAULT_PORT_OPTIONS!r})")
+            p.add_argument(
+                "--host-free-hierarchy",
+                action="store_true",
+                help="opt-in: pass --host-free-hierarchy to port_car (generate UPVH + MODL skeleton from "
+                "Forza geometry + 266 Desanne schema; isolated in carstore/reuse keys)",
+            )
             p.add_argument("--gui", action="store_true", help="also build gui.sp, Fonts.fchunk and hud.lua")
             p.add_argument(
                 "--packages",

@@ -69,6 +69,11 @@ def main(argv: list[str] | None = None) -> None:
         default=0.0,
         help="vertex-cluster cell size (m) for the cockpit sections; 0 = full detail",
     )
+    parser.add_argument(
+        "--host-free-hierarchy",
+        action="store_true",
+        help="generate the UPVH and MODL skeleton from Forza geometry + 266 Desanne schema instead of the donor's",
+    )
     args = parser.parse_args(argv)
     if args.out.resolve() == args.archive.resolve():
         raise SystemExit("refusing to overwrite the input archive")
@@ -86,6 +91,7 @@ def main(argv: list[str] | None = None) -> None:
         merge_submodels=args.merge_submodels,
         cockpit=args.cockpit,
         gamedbs=[args.gamedb] if args.gamedb else [],
+        host_free_hierarchy=args.host_free_hierarchy,
     )
     if args.cockpit:
         from dsfforza.convert import cockpit
