@@ -850,10 +850,11 @@ Note on DSF 6-gear cap: `Driver.exe FUN_008C2420` and `build/handling.py`
 ### Paired build and headless VM verification (Part 2)
 
 Matched 6-car paired builds (`out/digital-935-p2/before` at `ab2db062` vs
-`out/digital-935-p2/after` at `869fea39`) covering 4 newly unlocked cars across
-all 3 new fonts (`POR_911GT3RS_16`, `NIS_GTR_17`, `MCL_650SSpider_14`,
-`AST_DBS_09`) plus 2 controls (`MAZ_MX5_16` `DG2_LCD` + static, `MAZ_RX7_97`
-static-only):
+`out/digital-935-p2/after` from the pre-rebase Part 2 tree; all 20 unlocked
+cars remain byte-identical after rebase and hardening) covering 4 newly
+unlocked cars across all 3 new fonts (`POR_911GT3RS_16`, `NIS_GTR_17`,
+`MCL_650SSpider_14`, `AST_DBS_09`) plus 2 controls (`MAZ_MX5_16` `DG2_LCD` +
+static, `MAZ_RX7_97` static-only):
 
 - `port_car.run_lint`: `0 problem(s)` on all 6 cars before and after.
 - `render_compare diff` (`out/rc/fh4-digital-dash-part2-935`): `4 changed,
