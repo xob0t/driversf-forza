@@ -690,6 +690,140 @@ def _apply_car_metadata(
                 source.playable = playable[source.game][key]
 
 
+def cached_gamedb(game: str, cache: Path, *, db_dir: Path | None = None, dlc: bool = False) -> Path | None:
+    """Find an already-extracted gamedb.slt for `game` in `cache` or `db_dir` without touching ISOs.
+
+    Checks `<cache>/<game>/gamedb.slt`, `<db_dir>/<game>_gamedb.slt`, and
+    `<db_dir>/<game>/gamedb.slt` (default `db_dir`: `REPO / "out" / "db"`).
+    When `dlc=True` and `game` is FM4, prefers a pre-merged `<cache>/fm4/dlc-*/gamedb.slt`
+    (largest/newest first) before falling back to the disc gamedb.
+    """
+    g = game.lower()
+    cache_root = Path(cache)
+    if dlc and g == "fm4":
+        fm4_dir = cache_root / "fm4"
+        if fm4_dir.is_dir():
+            dlc_dbs = [p for p in fm4_dir.glob("dlc-*/gamedb.slt") if p.is_file()]
+            if dlc_dbs:
+                return max(dlc_dbs, key=lambda p: (p.stat().st_size, p.stat().st_mtime_ns, p.parent.name))
+    db_root = Path(db_dir) if db_dir is not None else REPO / "out" / "db"
+    for candidate in (
+        cache_root / g / "gamedb.slt",
+        db_root / f"{g}_gamedb.slt",
+        db_root / g / "gamedb.slt",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _read_gamedb_file(path: Path) -> tuple[dict[str, int], dict[str, bool]]:
+    """(model years, player-selectable flags) from an extracted gamedb.slt on disk."""
+    try:
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except (sqlite3.DatabaseError, OSError):
+        return {}, {}
+    try:
+        return _read_gamedb_cars(db)
+    except sqlite3.DatabaseError:
+        return {}, {}
+    finally:
+        db.close()
+
+
+def _cache_folder_files(folder: Path) -> tuple[list[str], int]:
+    """(relative file paths in `folder` + its Physics/ subdir, total size in bytes)."""
+    rel_files: list[str] = []
+    total_size = 0
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return [], 0
+    for item in entries:
+        if item.is_file():
+            rel_files.append(item.name)
+            with contextlib.suppress(OSError):
+                total_size += item.stat().st_size
+        elif item.is_dir() and item.name.lower() == "physics":
+            with contextlib.suppress(OSError):
+                for sub in item.iterdir():
+                    if sub.is_file():
+                        rel_files.append(f"{item.name}/{sub.name}")
+                        with contextlib.suppress(OSError):
+                            total_size += sub.stat().st_size
+    return rel_files, total_size
+
+
+def _scan_cache_folder(folder: Path, game: str) -> Source | None:
+    """Build a `Source` for an extracted car folder `<cache>/<game>/<media>/`, or None."""
+    rel_files, total_size = _cache_folder_files(folder)
+    if not any(f.lower().endswith(".carbin") for f in rel_files):
+        return None
+    media = folder.name
+    if classify(media, rel_files) != "car":
+        return None
+    stamp_path = folder / "source.json"
+    stamp: dict = {}
+    if stamp_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                stamp = parsed
+    src_game = str(stamp.get("game") or game).upper()
+    where = str(stamp.get("where") or f"{src_game} (cache)")
+    path = str(stamp.get("path") or f"media/cars/{media}.zip")
+    iso = str(stamp.get("iso") or "")
+    package = str(stamp.get("package") or "")
+    stamp_files = [str(f).replace("\\", "/") for f in stamp.get("files", ()) if isinstance(f, str)]
+    file_names = frozenset(n.lower() for n in (stamp_files or rel_files))
+    src = Source(src_game, where, path, total_size, len(file_names), "car", iso=iso, package=package)
+    src._file_names = file_names
+    return src
+
+
+def scan_cache(cache: Path, *, db_dir: Path | None = None) -> dict[str, Car]:
+    """{media lower: Car} built from already-extracted `<cache>/{fh1,fm4}/<media>/` folders
+    and extracted gamedbs (`<cache>/<game>/gamedb.slt`, `<cache>/fm4/dlc-*/gamedb.slt`,
+    `<db_dir>/{fh1,fm4}_gamedb.slt`, or `<db_dir>/{fh1,fm4}/gamedb.slt`), with zero ISO reads."""
+    cache_root = Path(cache)
+    cars: dict[str, Car] = {}
+    years: dict[str, dict[str, int]] = {}
+    playable: dict[str, dict[str, bool]] = {}
+    dlc_years: dict[str, int] = {}
+    dlc_playable: dict[str, bool] = {}
+
+    for game in ("FH1", "FM4"):
+        game_dir = cache_root / game.lower()
+        if not game_dir.is_dir():
+            continue
+        for folder in sorted(game_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not folder.is_dir():
+                continue
+            src = _scan_cache_folder(folder, game)
+            if src is None:
+                continue
+            cars.setdefault(folder.name.lower(), Car(folder.name)).sources.append(src)
+        disc_db = cached_gamedb(game, cache_root, db_dir=db_dir, dlc=False)
+        if disc_db is not None:
+            disc_y, disc_p = _read_gamedb_file(disc_db)
+            years[game] = disc_y
+            playable[game] = disc_p
+        if game == "FM4":
+            dlc_db = cached_gamedb("FM4", cache_root, db_dir=db_dir, dlc=True)
+            if dlc_db is not None and dlc_db != disc_db:
+                dlc_years, dlc_playable = _read_gamedb_file(dlc_db)
+            else:
+                dlc_years = years.get("FM4", {})
+                dlc_playable = playable.get("FM4", {})
+
+    _apply_car_metadata(cars, years, playable, dlc_years)
+    for key, car in cars.items():
+        for source in car.sources:
+            if source.dlc and key in dlc_playable:
+                source.playable = dlc_playable[key]
+    return cars
+
+
 def roster(isos: list[Path], packages: list[Package] | None = None) -> tuple[dict[str, Car], list[str]]:
     """{media lower: Car} of the disc images, plus the cars of the DLC `packages` when given
     (dlc_packages(); the build's: fm4_dlc.packages())."""

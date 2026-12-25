@@ -97,11 +97,14 @@ from dsfforza.build import (
 )
 from dsfforza.build.forza_roster import (
     Source,
+    cached_gamedb,
     choose_source,
+    classify,
     default_images,
     open_package,
     read_stock_wheels,
     roster,
+    scan_cache,
 )
 from dsfforza.convert import (
     HD_ATLAS_SIZE,
@@ -270,6 +273,41 @@ def _entry_make(entry: dict) -> tuple[str, str]:
     return make, model
 
 
+_PACK_INFO_MAKE_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+
+
+def _basename(path_str: str) -> str:
+    """File name from a Windows or POSIX path string."""
+    return path_str.replace("\\", "/").rsplit("/", 1)[-1] if path_str else ""
+
+
+def _cached_dlc_make(cache: Path, media: str) -> str | None:
+    """Look up a DLC car's List_CarMake display name from `<cache>/fm4/pack-info.json`."""
+    disk_path = Path(cache) / "fm4" / "pack-info.json"
+    try:
+        st = disk_path.stat()
+    except OSError:
+        return None
+    key = (os.path.normcase(str(disk_path.resolve())), st.st_size, st.st_mtime_ns)
+    makes = _PACK_INFO_MAKE_CACHE.get(key)
+    if makes is None:
+        makes = {}
+        with contextlib.suppress(OSError, ValueError):
+            raw = json.loads(disk_path.read_text(encoding="utf-8"))
+            entries = raw.get("entries") if isinstance(raw, dict) else None
+            if isinstance(entries, dict):
+                for entry in entries.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    for car_key, info in entry.items():
+                        if isinstance(info, dict) and info.get("make"):
+                            makes.setdefault(str(car_key).lower(), str(info["make"]))
+        if len(_PACK_INFO_MAKE_CACHE) >= 4:
+            _PACK_INFO_MAKE_CACHE.clear()
+        _PACK_INFO_MAKE_CACHE[key] = makes
+    return makes.get(media.lower())
+
+
 def car_entry(
     media: str,
     year: int | None,
@@ -288,7 +326,10 @@ def car_entry(
     if make is None and media.split("_", 1)[0].upper() not in MAKES and source.dlc:
         from dsfforza.build import fm4_dlc
 
-        make = fm4_dlc.source_make(source, media, cache=cache, isos=isos)
+        if fm4_dlc.enabled():
+            make = fm4_dlc.source_make(source, media, cache=cache, isos=isos)
+        if make is None:
+            make = _cached_dlc_make(cache, media)
     return {
         "media": media,
         "name": display_name(media, year, make=make),
@@ -296,10 +337,10 @@ def car_entry(
         "game": source.game,
         "games_available": games,
         "source": {
-            "iso": Path(source.iso).name,
+            "iso": _basename(source.iso),
             "where": source.where,
             # a DLC package by its file name, like the disc image (any folder under assets/)
-            "package": Path(source.package).name if source.dlc else source.package,
+            "package": _basename(source.package) if source.dlc else source.package,
             "path": source.path,
         },
         "cache": str(Path(cache) / source.game.lower() / media),
@@ -358,11 +399,51 @@ def pick_source(cars: dict, request: CarRequest):
 _SHARED_ZIP_STACK: list[list] = []
 
 
+def _has_live_source(source: Source) -> bool:
+    """True when `source`'s backing disc image or DLC package file exists on disk."""
+    iso = getattr(source, "iso", "")
+    if iso:
+        return Path(iso).is_file()
+    package = getattr(source, "package", "")
+    if package:
+        return Path(package).is_file()
+    return False
+
+
+def _cached_main_carbin(folder: Path, media: str) -> Path | None:
+    """Return the main carbin in `folder` if already extracted on disk, else None."""
+    if not folder.is_dir():
+        return None
+    try:
+        files = [p for p in folder.iterdir() if p.is_file()]
+    except OSError:
+        return None
+    target = f"{media}.carbin".lower()
+    for p in files:
+        if p.name.lower() == target:
+            return p
+    if classify(media, [p.name for p in files]) == "car":
+        for p in files:
+            low = p.name.lower()
+            if (
+                low.endswith(".carbin")
+                and not low.startswith("stripped_")
+                and "_" in low
+                and not any(t in low for t in ("_lod0", "_cockpit", "caliper", "rotor"))
+            ):
+                return p
+    return None
+
+
 def _open_car_zip_raw(source: Source) -> tuple[XIso | BinaryIO, ForzaZip, str]:
     if source.package:
+        if not _has_live_source(source):
+            raise FileNotFoundError(f"source image/package not found: {source.iso or source.package}")
         handle, package = open_package(source)
         inner, folder = source.path.split("::", 1)
         return handle, ForzaZip(package.open(inner)), folder.lower()
+    if not source.iso or not Path(source.iso).is_file():
+        raise FileNotFoundError(f"Forza disc image not found: {source.iso or source.path or source.where}")
     image = XIso(source.iso)
     return image, ForzaZip(image.open(image.find(source.path))), ""
 
@@ -405,7 +486,7 @@ def car_folder(cache: Path, game: str, media: str) -> Path:
     return cache / game.lower() / media
 
 
-def extract_car(source: Source, media: str, cache: Path, log=print) -> Path:
+def extract_car(source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False) -> Path:
     """Extract the files the conversion needs into cache/<game>/<media>/."""
     folder = car_folder(cache, source.game, media)
     stamp = folder / "source.json"
@@ -419,9 +500,25 @@ def extract_car(source: Source, media: str, cache: Path, log=print) -> Path:
         old.get("path") == source.path
         and old.get("wanted") == list(WANTED)
         and ("variants" in old or "nodamage.xds" in {f.lower() for f in old.get("files", [])})
+        and (not cache_only or _cached_main_carbin(folder, media) is not None)
     ):
         return folder
-    image, archive, prefix = open_car_zip(source)
+    if cache_only:
+        if _cached_main_carbin(folder, media) is not None:
+            return folder
+        raise SystemExit(
+            f"{media}: missing cached carbin ({folder / f'{media}.carbin'}) in cache-only mode; "
+            "extract from Forza disc images (assets/*.iso or --iso)"
+        )
+    try:
+        image, archive, prefix = open_car_zip(source)
+    except FileNotFoundError:
+        if _cached_main_carbin(folder, media) is not None:
+            return folder
+        raise SystemExit(
+            f"{media}: missing cached carbin ({folder / f'{media}.carbin'}) and source image/package not found "
+            f"({source.iso or source.package or source.where}); extract from Forza disc images (assets/*.iso or --iso)"
+        ) from None
     try:
         wanted = {w.format(name=media).lower() for w in WANTED}
         written, infos = [], {}
@@ -539,6 +636,8 @@ def _extract_stamped(
     match_entry,
     *,
     check_files: bool = False,
+    cache_only: bool = False,
+    fallback_files=None,
 ) -> tuple[bool, list[str]]:
     """Shared stamp-checked extraction from a Forza zip into `folder`.
 
@@ -555,7 +654,14 @@ def _extract_stamped(
         not check_files or all((folder / name).is_file() for name in old.get("files", ()))
     ):
         return True, old.get("files", [])
-    handle, archive, prefix = open_archive()
+    if cache_only:
+        return True, (fallback_files() if fallback_files is not None else [])
+    try:
+        handle, archive, prefix = open_archive()
+    except FileNotFoundError:
+        if fallback_files is not None:
+            return True, fallback_files()
+        raise
     written: list[str] = []
     try:
         for info in archive.entries() if archive is not None else []:
@@ -576,7 +682,9 @@ def _extract_stamped(
     return False, written
 
 
-def extract_animation(source: Source, folder: Path, log=print) -> forza_animation.Source | None:
+def extract_animation(
+    source: Source, folder: Path, log=print, *, cache_only: bool = False
+) -> forza_animation.Source | None:
     """Optional stock wing/headlight data. Keep this out of the WANTED source-selection vote."""
     from dsfforza.convert.damage.host import headlight_articulated, wing_articulated
 
@@ -599,7 +707,16 @@ def extract_animation(source: Source, folder: Path, log=print) -> forza_animatio
         name = rel.lower()
         return (dest / name, name) if name in members and name not in written else None
 
-    _, files = _extract_stamped(dest, "source.json", expected, lambda: open_car_zip(source), match, check_files=True)
+    _, files = _extract_stamped(
+        dest,
+        "source.json",
+        expected,
+        lambda: open_car_zip(source),
+        match,
+        check_files=True,
+        cache_only=cache_only,
+        fallback_files=lambda: [m for m in members if (dest / m).is_file()],
+    )
     if set(files) != set(members):
         return None
     blobs = [(dest / name).read_bytes() for name in members]
@@ -656,6 +773,8 @@ def _extract_wheel_candidate(source: Source, folder: Path, wheel_media: str, pat
     """Extract `WHEEL_FILES` for `wheel_media` from `(path, prefix)` inside `source`."""
     wanted = {w.format(name=wheel_media).lower(): WHEEL_RENAME.get(w, w).lower() for w in WHEEL_FILES}
     if source.package:
+        if not _has_live_source(source):
+            raise FileNotFoundError(f"source image/package not found: {source.iso or source.package}")
         handle, package = open_package(source)
         try:
             archive = ForzaZip(package.open(path))
@@ -663,6 +782,8 @@ def _extract_wheel_candidate(source: Source, folder: Path, wheel_media: str, pat
             handle.close()
             raise
     else:
+        if not source.iso or not Path(source.iso).is_file():
+            raise FileNotFoundError(f"Forza disc image not found: {source.iso or source.where}")
         handle = XIso(source.iso)
         try:
             archive = ForzaZip(handle.open(handle.find(path)))
@@ -689,7 +810,20 @@ def _extract_wheel_candidate(source: Source, folder: Path, wheel_media: str, pat
     return sorted(written)
 
 
-def extract_wheel(source: Source, media: str, cache: Path, log=print, *, gamedb: Path | None = None) -> list[str]:
+def _cached_wheel_files(folder: Path) -> list[str]:
+    """Wheel files already present in `folder` when no ISO/package is available."""
+    return sorted(name for name in _WHEEL_TARGETS if (folder / name).is_file())
+
+
+def extract_wheel(
+    source: Source,
+    media: str,
+    cache: Path,
+    log=print,
+    *,
+    gamedb: Path | None = None,
+    cache_only: bool = False,
+) -> list[str]:
     """Put the car's wheel texture (WHEEL_FILES) into its cache folder, beside the
     car files; its own stamp, so caches made before stay valid. Resolves
     `Data_Car.StockWheelID -> List_Wheels.MediaName` from `gamedb` (falling back to
@@ -702,9 +836,14 @@ def extract_wheel(source: Source, media: str, cache: Path, log=print, *, gamedb:
     hit = _wheel_stamp_hit(old, candidates)
     if hit is not None:
         return hit
+    if cache_only:
+        return _cached_wheel_files(folder)
 
     p_media, p_path, p_prefix = candidates[0]
-    written = _extract_wheel_candidate(source, folder, p_media, p_path, p_prefix)
+    try:
+        written = _extract_wheel_candidate(source, folder, p_media, p_path, p_prefix)
+    except FileNotFoundError:
+        return _cached_wheel_files(folder)
     chosen_path, chosen_prefix = p_path, p_prefix
     extra: dict = {}
     if not written and len(candidates) > 1:
@@ -740,7 +879,7 @@ BRAKE_FILES.update({"caliper" + key.lower(): file for key, file in calipers.FILE
 BRAKE_STAMP = "brake_source.json"
 
 
-def extract_brakes(source: Source, media: str, cache: Path, log=print) -> list[str]:
+def extract_brakes(source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False) -> list[str]:
     """Put the car's front and rear brake rotor and caliper carbins (BRAKE_FILES) into its cache folder.
     Returns the files written (cached: the stamp's list; none if the car has no brake parts)."""
     folder = cache / source.game.lower() / media
@@ -759,6 +898,8 @@ def extract_brakes(source: Source, media: str, cache: Path, log=print) -> list[s
         {"path": source.path, "wanted": sorted(BRAKE_FILES.values())},
         lambda: open_car_zip(source),
         match,
+        cache_only=cache_only,
+        fallback_files=lambda: sorted(target for target in BRAKE_FILES.values() if (folder / target).is_file()),
     )
     if not cached:
         log(f"{media}: brake parts {', '.join(sorted(written)) if written else 'not found'}")
@@ -772,7 +913,9 @@ COLOUR_SETTINGS = re.compile(r"colorshadersettings\d+\.xml")
 COLOUR_SETTINGS_STAMP = "colour_settings_source.json"
 
 
-def extract_colour_settings(source: Source, media: str, cache: Path, log=print) -> list[str]:
+def extract_colour_settings(
+    source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False
+) -> list[str]:
     """Put the car's ColorShaderSettings<N>.xml into its cache folder. Returns the files
     written (cached: the stamp's list; none for most cars)."""
     folder = cache / source.game.lower() / media
@@ -786,6 +929,12 @@ def extract_colour_settings(source: Source, media: str, cache: Path, log=print) 
         {"path": source.path, "wanted": COLOUR_SETTINGS.pattern},
         lambda: open_car_zip(source),
         match,
+        cache_only=cache_only,
+        fallback_files=lambda: (
+            sorted(p.name for p in folder.iterdir() if p.is_file() and COLOUR_SETTINGS.fullmatch(p.name.lower()))
+            if folder.is_dir()
+            else []
+        ),
     )
     if not cached and written:
         log(f"{media}: colour settings {', '.join(sorted(written))}")
@@ -801,7 +950,7 @@ DASH_MEDIA_ZIPS = (  # (zip on the disc, member prefix, folder under DASH_MEDIA)
 )
 
 
-def extract_dash(source: Source, media: str, cache: Path, log=print) -> list[str]:
+def extract_dash(source: Source, media: str, cache: Path, log=print, *, cache_only: bool = False) -> list[str]:
     """The car's DigitalGauge/ folder (Dash_<car>.bsg/.fbf/.bgf and its textures:
     formats/anark.py) into <cache folder>/digitalgauge/; its own stamp, so caches made
     before stay valid. Returns the files (none if the car has no dash scene)."""
@@ -813,7 +962,16 @@ def extract_dash(source: Source, media: str, cache: Path, log=print) -> list[str
         name = rel.rsplit("/", 1)[-1]
         return folder / DASH_FOLDER / name, name
 
-    cached, written = _extract_stamped(folder, DASH_STAMP, {"path": source.path}, lambda: open_car_zip(source), match)
+    dash_dir = folder / DASH_FOLDER
+    cached, written = _extract_stamped(
+        folder,
+        DASH_STAMP,
+        {"path": source.path},
+        lambda: open_car_zip(source),
+        match,
+        cache_only=cache_only,
+        fallback_files=lambda: sorted(p.name for p in dash_dir.iterdir() if p.is_file()) if dash_dir.is_dir() else [],
+    )
     if not cached and written:
         log(f"{media}: dash scene, {len(written)} files")
     return written
@@ -888,8 +1046,9 @@ def extract_dash_media(isos: list[Path], game: str, cache: Path) -> Path | None:
     return target
 
 
-def extract_gamedb(isos: list[Path], game: str, cache: Path) -> Path | None:
-    """The game's Media/db/gamedb.slt, from the first disc of that game that has it."""
+def extract_gamedb(isos: list[Path], game: str, cache: Path, *, db_dir: Path | None = None) -> Path | None:
+    """The game's Media/db/gamedb.slt, from the first disc of that game that has it (or
+    from `out/db/` when `isos` is empty in cache-only mode)."""
     target = cache / game.lower() / "gamedb.slt"
     if target.exists():
         return target
@@ -915,6 +1074,8 @@ def extract_gamedb(isos: list[Path], game: str, cache: Path) -> Path | None:
             return target
         finally:
             image.close()
+    if not isos or db_dir is not None:
+        return cached_gamedb(game, cache, db_dir=db_dir, dlc=False)
     return None
 
 
@@ -1022,7 +1183,7 @@ def forza_sound_plan(
     try:
         index = engine_sound.vanilla_index(args.dsf)
         if info is None:
-            db = gamedb or extract_gamedb(isos, game, args.cache)
+            db = gamedb or extract_gamedb([] if getattr(args, "cache_only", False) else isos, game, args.cache)
             info = host_select.forza_info(media, {game: db} if db else None, game, folder)
         ranking = host_select.rank(info, host_select.survey(args.dsf), allow_special=True, mode="sound")
         templates = engine_sound.template_order(
@@ -1843,7 +2004,7 @@ def _pick_hosts(
         log(f"{media}: host-free template {HOST_FREE_TEMPLATE_ID} (skipping per-car host selection)")
     else:
         choice = {"mode": "forced" if host != "auto" else "auto"}
-    db = gamedb or extract_gamedb(isos, game, args.cache)
+    db = gamedb or extract_gamedb([] if getattr(args, "cache_only", False) else isos, game, args.cache)
     dbs = {game: db} if db else None
     hosts = host_select.survey(args.dsf)
     info = host_select.forza_info(media, dbs, game, folder, car=car, dims=dims)
@@ -1921,6 +2082,15 @@ def _shared_car_zip(source: Source):
             slot[1][0].close()
 
 
+def _resolve_gamedb(source: Source, isos: list[Path], cache: Path, *, cache_only: bool = False) -> Path | None:
+    """Resolve `source`'s gamedb: `fm4_dlc.for_source` with ISOs/packs, else cached gamedb."""
+    if cache_only:
+        return cached_gamedb(source.game, cache, dlc=source.dlc)
+    from dsfforza.build import fm4_dlc
+
+    return fm4_dlc.for_source(source, isos, cache)
+
+
 def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCar:
     """Extract the car's files (cached), load and measure it (MAXData.xml, else the
     game's gamedb.slt), get the gamedb for the cockpit eye point and the handling,
@@ -1929,21 +2099,23 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
     # Data_Car.StockWheelID), stock part selection (load_car -> vanilla_sections),
     # the cockpit eye point and the handling: the disc gamedb for a disc car, FM4's with the DLC
     # packs' rows for a DLC car (fm4_dlc).
-    from dsfforza.build import fm4_dlc
-
-    gamedb = fm4_dlc.for_source(source, isos, args.cache)
-    with _shared_car_zip(source):
-        folder = extract_car(source, media, args.cache, log)
-        animation = extract_animation(source, folder, log) if args.damage else None
+    cache_only = bool(getattr(args, "cache_only", False)) or (not isos and not _has_live_source(source))
+    active_isos = [] if cache_only else isos
+    gamedb = _resolve_gamedb(source, active_isos, args.cache, cache_only=cache_only)
+    co_kw = {"cache_only": True} if cache_only else {}
+    zip_ctx = contextlib.nullcontext() if cache_only else _shared_car_zip(source)
+    with zip_ctx:
+        folder = extract_car(source, media, args.cache, log, **co_kw)
+        animation = extract_animation(source, folder, log, **co_kw) if args.damage else None
         # rim textures (forza_materials.WHEEL), and the wheel for cars whose main carbin has none
-        extract_wheel(source, media, args.cache, log, gamedb=gamedb)
-        extract_brakes(source, media, args.cache, log)  # brake rotors behind the spokes
-        extract_colour_settings(source, media, args.cache, log)  # per-colour paint (paint.colour_settings)
-        has_dash = not args.no_cockpit and bool(extract_dash(source, media, args.cache, log))
+        extract_wheel(source, media, args.cache, log, gamedb=gamedb, **co_kw)
+        extract_brakes(source, media, args.cache, log, **co_kw)  # brake rotors behind the spokes
+        extract_colour_settings(source, media, args.cache, log, **co_kw)  # per-colour paint (paint.colour_settings)
+        has_dash = not args.no_cockpit and bool(extract_dash(source, media, args.cache, log, **co_kw))
     if has_dash:  # cockpit digital displays
-        extract_dash_media(isos, source.game, args.cache)
+        extract_dash_media(active_isos, source.game, args.cache)
     car = forza2dsf.load_car(folder, media, gamedb=gamedb)
-    extract_trim_media(isos, source.game, args.cache)
+    extract_trim_media(active_isos, source.game, args.cache)
     # Shared.zip textures.xml gives Badge2Sampler its own race texture.
     # Extract on demand so older caches need no roster-wide invalidation.
     if any(sub.material.lower() == "badge2" for section in car.body for sub in section.subsections):
@@ -1953,9 +2125,13 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
             {"path": source.path},
             lambda: open_car_zip(source),
             lambda rel, _written: (folder / "badge2.xds", "badge2.xds") if rel.lower() == "badge2.xds" else None,
+            fallback_files=lambda: ["badge2.xds"] if (folder / "badge2.xds").is_file() else [],
+            **co_kw,
         )
     dims = forza2dsf.car_dims(car, gamedb)
-    host, sound, choice, info = _pick_hosts(args, media, source.game, folder, gamedb, isos, log, car=car, dims=dims)
+    host, sound, choice, info = _pick_hosts(
+        args, media, source.game, folder, gamedb, active_isos, log, car=car, dims=dims
+    )
     return PreparedCar(media, source, folder, car, dims, gamedb, host, sound, choice, info=info, animation=animation)
 
 
@@ -1979,6 +2155,9 @@ def convert_car(
         f"--- {prep.media} ({prep.source.game}, {prep.source.where}) -> spool ID {spool_id}, host {host} "
         f"({names[host]})" + (f", sound from {sound} ({names[sound]})" if sound not in (None, host) else "")
     )
+    cache_only = bool(getattr(args, "cache_only", False))
+    sound_isos = [] if cache_only else isos
+    sound_package = "" if cache_only else (prep.source.package if prep.source.dlc else "")
     plan, plan_report = forza_sound_plan(
         args,
         stream,
@@ -1987,10 +2166,10 @@ def convert_car(
         prep.source.game,
         prep.folder,
         prep.gamedb,
-        isos,
+        sound_isos,
         args.sound_host if isinstance(args.sound_host, int) else None,
         log,
-        package=prep.source.package if prep.source.dlc else "",
+        package=sound_package,
         info=prep.info,
     )
     car = prep.car
@@ -2213,6 +2392,11 @@ def build_parser() -> argparse.ArgumentParser:
         "(src/dsfforza/convert/damage/hierarchy_gen.py, #903) instead of keeping the donor's hierarchy",
     )
     parser.add_argument(
+        "--cache-only",
+        action="store_true",
+        help="build strictly from already-extracted out/cache and out/db without reading Forza disc images or DLC packs",
+    )
+    parser.add_argument(
         "--host-free",
         action="store_true",
         help=f"opt-in: single-template host-free build against {HOST_FREE_TEMPLATE_ID} Desanne "
@@ -2220,6 +2404,26 @@ def build_parser() -> argparse.ArgumentParser:
         "FUN_0088AC20 defaults via handling_dsf.synthesize_vo3d (#903)",
     )
     return parser
+
+
+def _load_roster_for_main(args) -> tuple[list[Path], dict]:
+    """Load `(isos, cars)` for `port_car.main`, falling back to `scan_cache` when no ISOs exist."""
+    if getattr(args, "cache_only", False):
+        from dsfforza.build import fm4_dlc
+
+        fm4_dlc.disable()
+        cars = scan_cache(args.cache)
+        if not cars:
+            raise SystemExit(f"no cached cars in {args.cache} (extract from Forza disc images first)")
+        return [], cars
+    isos = args.iso or default_images()
+    if not isos:
+        cached = scan_cache(args.cache)
+        if cached:
+            args.cache_only = True
+            return [], cached
+    cars, _ = roster(isos)
+    return isos, cars
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2240,10 +2444,8 @@ def main(argv: list[str] | None = None) -> None:
     requests = [parse_car(c) for c in args.car]
     if len({r.media.lower() for r in requests}) != len(requests):
         raise SystemExit("the same car is listed twice")
-    isos = args.iso or default_images()
     log = print
-
-    cars, _ = roster(isos)
+    isos, cars = _load_roster_for_main(args)
     picked = []
     for request in requests:
         rcar, source = pick_source(cars, request)

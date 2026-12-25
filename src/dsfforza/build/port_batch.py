@@ -232,13 +232,34 @@ class Pick:
     placeholder: bool = False
 
 
-def load_roster(isos: list[Path]):
-    """The cars of the disc images and of the FM4 DLC packs under assets/ (fm4_dlc.packages:
-    none with --no-fm4-dlc)."""
-    from dsfforza.build import fm4_dlc
-    from dsfforza.build.forza_roster import roster
+def _without_dlc(cars: dict) -> dict:
+    """Copy of `cars` with DLC sources removed (for `--no-fm4-dlc` in cache-only mode)."""
+    out = {}
+    for k, car in cars.items():
+        kept = [s for s in car.sources if not s.dlc]
+        if kept:
+            out[k] = forza_roster.Car(car.name, kept, car.year)
+    return out
 
-    cars, _ = roster(isos, fm4_dlc.packages())
+
+def load_roster(
+    isos: list[Path],
+    cache: Path | None = None,
+    *,
+    cache_only: bool = False,
+    include_dlc: bool = True,
+):
+    """The cars of the disc images and of the FM4 DLC packs under assets/ (fm4_dlc.packages:
+    none with --no-fm4-dlc), or of already-extracted `cache` when `cache_only` or `isos` is empty."""
+    if not cache_only and isos:
+        from dsfforza.build import fm4_dlc
+        from dsfforza.build.forza_roster import roster
+
+        cars, _ = roster(isos, fm4_dlc.packages())
+        return {k: c for k, c in cars.items() if c.kind == "car"}
+    cars = forza_roster.scan_cache(cache if cache is not None else REPO / "out" / "cache")
+    if not include_dlc:
+        cars = _without_dlc(cars)
     return {k: c for k, c in cars.items() if c.kind == "car"}
 
 
@@ -270,14 +291,26 @@ def dlc_slots(picks: list[Pick], path: Path = DLC_LIST) -> list[Pick]:
     return out + list(by_media.values())
 
 
-def gamedbs(isos: list[Path], cache: Path) -> dict[str, Path]:
+def gamedbs(
+    isos: list[Path],
+    cache: Path,
+    *,
+    cache_only: bool = False,
+    include_dlc: bool = True,
+) -> dict[str, Path]:
     """{game: gamedb} for the plan's lookups by media name: FM4's with the DLC packs' rows when
     they are used (fm4_dlc.gamedb; it holds every disc row as it is)."""
-    from dsfforza.build import fm4_dlc
-
     out = {}
+    if not cache_only and isos:
+        from dsfforza.build import fm4_dlc
+
+        for game in ("FH1", "FM4"):
+            db = fm4_dlc.gamedb(isos, game, cache)
+            if db:
+                out[game] = db
+        return out
     for game in ("FH1", "FM4"):
-        db = fm4_dlc.gamedb(isos, game, cache)
+        db = forza_roster.cached_gamedb(game, cache, dlc=(include_dlc and game == "FM4"))
         if db:
             out[game] = db
     return out
@@ -647,6 +680,7 @@ def assign_ids(
 CAUSES = (
     ("not a car on the discs", "not on the discs"),
     ("not on the", "not on the discs"),
+    ("missing cached carbin", "extraction"),
     ("no main carbin", "extraction"),
     ("over the size limits", "size limits"),
     ("interior entry is over", "size limits"),
@@ -739,7 +773,13 @@ def worker(job_path: Path) -> int:
             + job["port_options"]
         )
         source = Source(**job["source"])
-        isos = [Path(p) for p in job["isos"]]
+        if getattr(args, "cache_only", False):
+            from dsfforza.build import fm4_dlc
+
+            fm4_dlc.disable()
+            isos = []
+        else:
+            isos = [Path(p) for p in job["isos"]]
         # Warm long-lived read-only vanilla caches (archive root, interior glass donors)
         # before prepare_car allocates per-car objects so persistent Python objects pack
         # into initial pymalloc arenas instead of pinning mid-car sparse arenas.
@@ -2453,20 +2493,47 @@ def _lint_results(procs: list, log) -> dict[str, dict]:
 # --- commands ---------------------------------------------------------------------------------
 
 
+def _common_cache_only(
+    args, cars: dict, *, explicit: bool, include_dlc: bool
+) -> tuple[Path, list[Path], dict, dict[str, Path]]:
+    """Finish `common()` in cache-only mode without touching any Forza disc images."""
+    from dsfforza.game import game_data
+
+    why = " (--cache-only)" if explicit else " (no Forza disc images)"
+    print(f"cache-only mode{why}: {len(cars)} cars in {args.cache}")
+    if not include_dlc:
+        print("FM4 DLC packs: left out (--no-fm4-dlc)")
+    game_data.prepare(game_from_dsf(args.dsf), [], log=lambda t: print(f"prepare: {t}"))
+    dbs = gamedbs([], args.cache, cache_only=True, include_dlc=include_dlc)
+    return args.dsf, [], cars, dbs
+
+
 def common(args) -> tuple[Path, list[Path], dict, dict[str, Path]]:
     """What every command needs first: DSF_GAME_DIR from --dsf, the FM4 DLC packs (or
-    --no-fm4-dlc), Idle priority, the disc images identified by their content,
-    game_data prepare, the roster, the gamedbs and the string tables. Returns (dsf, isos,
-    cars, dbs)."""
-    set_game_env(args.dsf)
-    if getattr(args, "no_fm4_dlc", False):
-        from dsfforza.build import fm4_dlc
+    --no-fm4-dlc), Idle priority, the disc images identified by their content (or cached
+    cars when no ISOs exist or `--cache-only` is set), game_data prepare, the roster,
+    the gamedbs and the string tables. Returns (dsf, isos, cars, dbs)."""
+    from dsfforza.build import fm4_dlc
 
+    set_game_env(args.dsf)
+    no_dlc = bool(getattr(args, "no_fm4_dlc", False))
+    explicit_cache_only = bool(getattr(args, "cache_only", False))
+    if no_dlc or explicit_cache_only:
         fm4_dlc.disable()  # this process and its workers
     lower_priority()
+    if explicit_cache_only:
+        cars = load_roster([], args.cache, cache_only=True, include_dlc=not no_dlc)
+        if not cars:
+            raise SystemExit(f"no cached cars in {args.cache} (extract from Forza disc images first)")
+        return _common_cache_only(args, cars, explicit=True, include_dlc=not no_dlc)
     isos = [p.resolve() for p in (args.iso or forza_roster.default_images())]
     if not isos:
-        raise SystemExit("no Forza disc images (assets/*.iso or --iso)")
+        cached = load_roster([], args.cache, cache_only=True, include_dlc=not no_dlc)
+        if not cached:
+            raise SystemExit("no Forza disc images (assets/*.iso or --iso)")
+        args.cache_only = True
+        fm4_dlc.disable()
+        return _common_cache_only(args, cached, explicit=False, include_dlc=not no_dlc)
     # What each image is, from its default.xex (any file names); a missing game's cars are skipped.
     discs = forza_roster.identify_all(isos)
     found, notes = forza_roster.disc_summary(discs)
@@ -2475,8 +2542,6 @@ def common(args) -> tuple[Path, list[Path], dict, dict[str, Path]]:
     print(f"disc images: {', '.join(found)}")
     for note in notes:
         print(f"  {note}")
-    from dsfforza.build import fm4_dlc
-
     packs = fm4_dlc.packages()
     if packs:
         print(f"FM4 DLC packs: {len(packs)} ({', '.join(p.name for p in packs)})")
@@ -2917,6 +2982,8 @@ def cmd_build(args) -> None:
         port_options.append("--host-free-hierarchy")
     if getattr(args, "host_free", False) and "--host-free" not in port_options:
         port_options.append("--host-free")
+    if getattr(args, "cache_only", False) and "--cache-only" not in port_options:
+        port_options.append("--cache-only")
     port_args = port_car_args(["--dsf", str(dsf), "--out", str(archive), "--car", "X"] + port_options)
     progress = getattr(args, "progress", None)
 
@@ -3875,7 +3942,9 @@ def pack_all(
 
 
 def gui_isos(args) -> list[Path]:
-    """The disc images the GUI step and the packages read: --iso, else assets/*.iso."""
+    """The disc images the GUI step and the packages read: --iso, else assets/*.iso (none in cache-only mode)."""
+    if getattr(args, "cache_only", False):
+        return []
     return [Path(i) for i in (getattr(args, "iso", None) or forza_roster.default_images())]
 
 
@@ -4117,6 +4186,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument(
             "--iso", type=Path, action="append", help="Forza disc images, any file names (default: assets/*.iso)"
+        )
+        p.add_argument(
+            "--cache-only",
+            action="store_true",
+            help="build strictly from already-extracted out/cache and out/db without reading Forza disc images or DLC packs",
         )
         p.add_argument("--cache", type=Path, default=REPO / "out" / "cache", help="extraction cache")
         p.add_argument("--car", action="append", metavar="NAME[@fh1|@fm4]")
