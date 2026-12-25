@@ -12,16 +12,22 @@ from dsfforza.convert import fh4, fh4_dials
 from dsfforza.formats import dds
 
 
-def texture(fmt=98, alpha=254):
-    # Mode 6 with equal endpoints, zero p bits and selectors.
-    def block(rgb):
+def texture_blocks(blocks, *, fmt=98, width=None, height=4):
+    # Build a BC7 DX10 DDS from a sequence of (r, g, b, a) per 4x4 block.
+    def block(rgba):
         bits = 1 << 6
-        for i, value in enumerate((*rgb, alpha)):
+        for i, value in enumerate(rgba):
             bits |= (value >> 1) * 129 << (7 + 14 * i)
         return bits.to_bytes(16, "little")
 
-    header = dds.dds_header(8, 4, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
-    return header + block((0, 64, 254)) + block((128, 0, 64))
+    if width is None:
+        width = len(blocks) * 4
+    header = dds.dds_header(width, height, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
+    return header + b"".join(block(rgba) for rgba in blocks)
+
+
+def texture(fmt=98, alpha=254):
+    return texture_blocks([(0, 64, 254, alpha), (128, 0, 64, alpha)], fmt=fmt)
 
 
 def bc1(fmt, *, last=2):
@@ -33,7 +39,7 @@ def bc1(fmt, *, last=2):
     return header + four + three
 
 
-def part(kind="Gauges", path="odd.swatchbin", shader="int_gauges"):
+def part(kind="Gauges", path="odd.swatchbin", shader="int_gauges", *, uvs=None, faces=None):
     fields = {fh4.DIFFUSE: Obj(path=path), 1972415244: Obj(value=(1.0, 1.0)), 3930519298: Obj(path="lit")}
     mat = Obj(name="dial", params=Obj(shader_name=shader, parameters=fields))
     mesh = Obj(
@@ -45,14 +51,24 @@ def part(kind="Gauges", path="odd.swatchbin", shader="int_gauges"):
         uv_transforms=[((1 / 16, 7 / 8), (7 / 8, -3 / 4))],
     )
     layout = Obj(elements={"TEXCOORD0": Obj(format=35)})
-    model = Obj(
-        meshes=[mesh], materials=[mat], draw_groups=3, vertex_layouts=[layout], uvs=[[(0.25, 0.75), (0.75, 0.25)]]
-    )
+    uv_list = [(0.25, 0.75), (0.75, 0.25)] if uvs is None else list(uvs)
+    model = Obj(meshes=[mesh], materials=[mat], draw_groups=3, vertex_layouts=[layout], uvs=[uv_list])
+    if faces is not None:
+        pts = np.zeros((len(uv_list), 3))
+        model.process_mesh = lambda _mesh, f=faces, p=pts: (None, f, p, p, 0, None)
     return kind, model, 2
 
 
 def planned(*parts, data=None):
-    read = Mock(return_value=Obj(buffer=texture() if data is None else data))
+    if isinstance(data, dict):
+
+        def _read(path):
+            item = data[path]
+            return item if hasattr(item, "buffer") else Obj(buffer=item)
+
+        read = Mock(side_effect=_read)
+    else:
+        read = Mock(return_value=Obj(buffer=texture() if data is None else data))
     sheets = fh4.Sheets({"Texture": Obj(from_path=read)})
     sheets.plan(parts, set())
     return sheets
@@ -131,35 +147,167 @@ class PrintedDials(unittest.TestCase):
             np.testing.assert_allclose(np.array(uv) * fh4.SIZE, [[2, 1], [6, 3]])
             face = sheets.images[0, 0]
             self.assertEqual(face.size, (8, 4))
-            self.assertEqual(face.getpixel((2, 1)), (3, mid, 225, 254))
-            self.assertEqual(face.getpixel((6, 3)), (high, 3, mid, 254))
+            self.assertEqual(face.getpixel((2, 1)), (3, mid, 225, 255))
+            self.assertEqual(face.getpixel((6, 3)), (high, 3, mid, 255))
             sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
 
     def test_wrapped_face_keeps_interpolation_and_owns_only_its_material(self):
-        dash, draw = part("Dash"), part()
+        stack, draw = part("CenterStack"), part()
         model = draw[1]
         model.meshes[0].uv_transforms[0] = ((0, 1.25), (-0.25, 1))
         model.uvs[0] = [(0.875, 1.125), (1.125, 0.875)]
-        sheets = planned(dash, draw, data=texture(fmt=99))
+        sheets = planned(stack, draw, data=texture(fmt=99))
         mat = model.materials[0]
         self.assertTrue(fh4.gauge_art(mat, sheets))
-        self.assertFalse(fh4.gauge_art(dash[1].materials[0], sheets))
+        self.assertFalse(fh4.gauge_art(stack[1].materials[0], sheets))
         self.assertEqual(sheets.counts["gayge_001"], 1)
         pixels = np.array(sheets.uv(mat, model, 0, 2)) * fh4.SIZE
         np.testing.assert_array_equal(pixels, [[15, 7.5], [17, 8.5]])
         # The U=1 seam still falls midway between the two vertices.
         face = sheets.images[0, 0]
-        self.assertEqual(face.getpixel((15, 7)), (128, 3, 64, 254))
-        self.assertEqual(face.getpixel((16, 8)), (3, 64, 225, 254))
+        self.assertEqual(face.getpixel((15, 7)), (128, 3, 64, 255))
+        self.assertEqual(face.getpixel((16, 8)), (3, 64, 225, 255))
         sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
 
     def test_other_draw_does_not_claim_the_face(self):
-        for path in ("odd.swatchbin", "clock.swatchbin"):
-            dash, draw = part("Dash", path), part()
-            sheets = planned(dash, draw)
-            self.assertFalse(fh4.gauge_art(dash[1].materials[0], sheets))
+        # Non-Dash/Gauges and non-int_gauges never claim a shared file; a Dash
+        # int_gauges draw with a distinct t16 is also excluded without splitting.
+        distinct = {"odd.swatchbin": texture(fmt=98), "clock.swatchbin": texture(fmt=99)}
+        for other, data in (
+            (part("CenterStack", "odd.swatchbin"), None),
+            (part("Dash", "odd.swatchbin", shader="int_symbols"), None),
+            (part("Dash", "clock.swatchbin"), distinct),
+        ):
+            draw = part()
+            sheets = planned(other, draw, data=data)
+            self.assertFalse(fh4.gauge_art(other[1].materials[0], sheets))
             self.assertTrue(fh4.gauge_art(draw[1].materials[0], sheets))
             self.assertEqual(sheets.counts["gayge_001"], 1)
+
+    def test_shared_t16_dash_and_lone_dash_are_planned(self):
+        # Secondary Dash int_gauges sharing the exact same t16 joins Gauges
+        # under one GaugeWindow without splitting gayge_001.
+        dash, draw = part("Dash"), part()
+        draw[1].meshes[0].uv_transforms[0] = ((0, 1.25), (-0.25, 1))
+        draw[1].uvs[0] = [(0.875, 1.125), (1.125, 0.875)]
+        dash[1].meshes[0].uv_transforms[0] = ((0.25, 0.5), (0.25, 0.5))
+        dash[1].uvs[0] = [(0.25, 0.75), (0.75, 0.25)]
+        sheets = planned(dash, draw, data=texture(fmt=99))
+        self.assertTrue(fh4.gauge_art(draw[1].materials[0], sheets))
+        self.assertTrue(fh4.gauge_art(dash[1].materials[0], sheets))
+        self.assertEqual(sheets.counts["gayge_001"], 1)
+        sheets.ns["Texture"].from_path.assert_called_once_with("odd.swatchbin")
+        dash_px = np.array(sheets.uv(dash[1].materials[0], dash[1], 0, 2)) * fh4.SIZE
+        np.testing.assert_array_equal(dash_px, [[10, 9], [14, 11]])
+        # A lone Dash-only int_gauges car with a vacant slot (e.g. HOL_CommodoreVK_85)
+        # is also planned into gayge_001.
+        lone = part("Dash")
+        lone_sheets = planned(lone, data=texture(fmt=98))
+        self.assertTrue(fh4.gauge_art(lone[1].materials[0], lone_sheets))
+        self.assertEqual(lone_sheets.counts["gayge_001"], 1)
+
+    def test_duplicate_guid_gauges_unify_and_supersede_legacy_slot(self):
+        # Two Gauges int_gauges draws (one legacy "gauges_diff", one non-legacy)
+        # sharing identical decoded t16 unify onto one joint GaugeWindow.
+        legacy = part("Gauges", "car_gauges_diff.swatchbin")
+        extra = part("Gauges", "lib_gauges_001_diff.swatchbin")
+        legacy[1].meshes[0].uv_transforms[0] = ((0.0, 1.0), (0.0, 0.75))
+        extra[1].meshes[0].uv_transforms[0] = ((0.25, 1.0), (0.25, 1.0))
+        data = {
+            "car_gauges_diff.swatchbin": texture(fmt=99),
+            "lib_gauges_001_diff.swatchbin": texture(fmt=99),
+        }
+        sheets = planned(legacy, extra, data=data)
+        self.assertTrue(fh4.gauge_art(legacy[1].materials[0], sheets))
+        self.assertTrue(fh4.gauge_art(extra[1].materials[0], sheets))
+        self.assertEqual(len(sheets.printed_gauges), 2)
+        self.assertEqual(sheets.counts["gayge_001"], 1)
+        # Both materials map through the single unified slot without collision.
+        self.assertEqual(len(sheets.uv(legacy[1].materials[0], legacy[1], 0, 2)), 2)
+        self.assertEqual(len(sheets.uv(extra[1].materials[0], extra[1], 0, 2)), 2)
+        # Legacy "gauges_diff" Gauges + shared-t16 Dash (e.g. VW_GolfGTi16vMk2_92) also unifies.
+        leg_g = part("Gauges", "car_gauges_diff.swatchbin")
+        sh_dash = part("Dash", "lib_gauges_002_diff.swatchbin")
+        sh_sheets = planned(
+            leg_g,
+            sh_dash,
+            data={"car_gauges_diff.swatchbin": texture(99), "lib_gauges_002_diff.swatchbin": texture(99)},
+        )
+        self.assertEqual(len(sh_sheets.printed_gauges), 2)
+        self.assertTrue(fh4.gauge_art(leg_g[1].materials[0], sh_sheets))
+        self.assertTrue(fh4.gauge_art(sh_dash[1].materials[0], sh_sheets))
+        self.assertEqual(sh_sheets.counts["gayge_001"], 1)
+        # Single-draw legacy "gauges_diff" stays untouched (byte-identical).
+        single = part("Gauges", "car_gauges_diff.swatchbin")
+        single_sheets = planned(single, data=data)
+        self.assertFalse(single_sheets.printed_gauges)
+        self.assertFalse(single_sheets.images)
+        self.assertEqual(single_sheets.counts["gayge_001"], 1)
+        single_sheets.ns["Texture"].from_path.assert_not_called()
+
+    def test_duplicate_guid_with_disjoint_bc7_noise_unifies_but_conflict_rejects(self):
+        # 32x4 image: block 0 (x 0..3) and block 4 (x 16..19) are > 1+PAD apart on both wrap sides.
+        base = [(0, 64, 254, 254)] * 8
+        tweaked = list(base)
+        tweaked[4] = (0, 66, 254, 254)  # Differs only in block 4 (x 16..19).
+        t_base = Obj(buffer=texture_blocks(base, fmt=99), guid="{11111111-2222-3333-4444-555555555555}")
+        t_tweak = Obj(buffer=texture_blocks(tweaked, fmt=99), guid="{11111111-2222-3333-4444-555555555555}")
+        data = {"car_gauges_diff.swatchbin": t_base, "lib_gauges_001_diff.swatchbin": t_tweak}
+        # Draw A covers only x in [1.5, 2.0], Draw B covers only x in [17.2, 17.8].
+        a_uv = [(1.5 / 32, 0.75), (2.0 / 32, 0.75), (1.75 / 32, 0.25)]
+        b_uv = [(17.2 / 32, 0.75), (17.8 / 32, 0.75), (17.5 / 32, 0.25)]
+        for order in ((0, 1), (1, 0)):
+            a = part("Gauges", "car_gauges_diff.swatchbin", uvs=a_uv, faces=[[0, 1, 2]])
+            b = part("Gauges", "lib_gauges_001_diff.swatchbin", uvs=b_uv, faces=[[0, 1, 2]])
+            pair = (a, b) if order == (0, 1) else (b, a)
+            sheets = planned(*pair, data=data)
+            self.assertEqual(len(sheets.printed_gauges), 2)
+            # Chosen image must be t_tweak so both draws match their source texels bit-for-bit.
+            self.assertEqual(sheets.images[0, 0].getpixel((17, 2))[1], 66)
+        # If Draw A also covers block 7 (conflict inside footprint, e.g. CHE_CorvetteStingray_67),
+        # unification declines and legacy keeps the slot untouched.
+        a_conflict = part("Gauges", "car_gauges_diff.swatchbin", uvs=b_uv, faces=[[0, 1, 2]])
+        b_conflict = part("Gauges", "lib_gauges_001_diff.swatchbin", uvs=b_uv, faces=[[0, 1, 2]])
+        sheets = planned(a_conflict, b_conflict, data=data)
+        self.assertFalse(sheets.printed_gauges)
+        self.assertTrue(fh4.gauge_art(a_conflict[1].materials[0], sheets))
+        self.assertFalse(fh4.gauge_art(b_conflict[1].materials[0], sheets))
+
+    def test_covered_footprint_opacity_accepts_unused_canvas_and_rejects_sampled_alpha(self):
+        # 16x4 image: blocks 0..1 (x 0..7) opaque (a=254), blocks 2..3 (x 8..15) transparent (a=0).
+        dds_data = texture_blocks(
+            [(0, 64, 254, 254), (128, 0, 64, 254), (254, 254, 254, 0), (254, 254, 254, 0)], fmt=98
+        )
+        # Direct decode without meshes still rejects whole-image zero alpha.
+        self.assertIsNone(fh4_dials.decode_face(dds_data, (16, 4)))
+        # Triangle strictly inside x in [2.5, 5.5] (distance >= 2.5 from x=8 and x=15 wrap seam).
+        safe_uv = [(2.6 / 16, 0.75), (5.4 / 16, 0.75), (4.0 / 16, 0.25)]
+        safe = part("Gauges", uvs=safe_uv, faces=[[0, 1, 2]])
+        im = fh4_dials.decode_face(dds_data, (16, 4), draws=[(safe[1], safe[1].meshes[0])])
+        self.assertIsNotNone(im)
+        # Unused canvas gets out_a = 255 so Texturing PAD/ALIGN never triggers _paint_through.
+        self.assertEqual(im.getextrema()[3], (255, 255))
+        sheets = planned(safe, data=dds_data)
+        self.assertTrue(fh4.gauge_art(safe[1].materials[0], sheets))
+        self.assertEqual(sheets.images[0, 0].getextrema()[3], (255, 255))
+        # Triangle grazing within 1 texel of x=8 (transparent block 2) -> rejected.
+        graze_right = part("Gauges", uvs=[(5.0 / 16, 0.75), (7.6 / 16, 0.75), (6.0 / 16, 0.25)], faces=[[0, 1, 2]])
+        self.assertIsNone(fh4_dials.decode_face(dds_data, (16, 4), draws=[(graze_right[1], graze_right[1].meshes[0])]))
+        # Triangle grazing within 1 texel of x=0 (wraps to x=15 in transparent block 3) -> rejected.
+        graze_wrap = part("Gauges", uvs=[(0.4 / 16, 0.75), (3.0 / 16, 0.75), (2.0 / 16, 0.25)], faces=[[0, 1, 2]])
+        self.assertIsNone(fh4_dials.decode_face(dds_data, (16, 4), draws=[(graze_wrap[1], graze_wrap[1].meshes[0])]))
+        # Triangle directly over transparent block -> rejected.
+        over_zero = part("Gauges", uvs=[(9.0 / 16, 0.75), (12.0 / 16, 0.75), (10.5 / 16, 0.25)], faces=[[0, 1, 2]])
+        self.assertIsNone(fh4_dials.decode_face(dds_data, (16, 4), draws=[(over_zero[1], over_zero[1].meshes[0])]))
+
+    def test_joint_gauge_window_unifies_or_rejects_oversize(self):
+        a, b = part()[1], part()[1]
+        a.meshes[0].uv_transforms[0] = ((0.0, 0.5), (0.0, 0.5))
+        b.meshes[0].uv_transforms[0] = ((0.5, 0.5), (0.5, 0.5))
+        win = fh4_dials.joint_gauge_window([(a, a.meshes[0]), (b, b.meshes[0])], (8, 4), (24, 20))
+        self.assertEqual(win.origin, (-8, -8))
+        self.assertEqual(win.size, (24, 20))
+        self.assertIsNone(fh4_dials.joint_gauge_window([(a, a.meshes[0]), (b, b.meshes[0])], (8, 4), (20, 20)))
 
     def test_existing_art_keeps_the_whole_slot(self):
         legacy = part("Dash", "old_gauges_diff", "w_int_gauges")
@@ -185,7 +333,7 @@ class PrintedDials(unittest.TestCase):
             planned((shared[0], shared[1], 10)),
             planned(other_art),
             planned(part(shader="int_symbols")),
-            planned(part(), part(path="second")),
+            planned(part(), part(path="second"), data={"odd.swatchbin": texture(98), "second": texture(99)}),
             planned(part(), data=texture(alpha=0)),
             planned(part(), data=texture(fmt=74)),
             planned(part(), data=bc1(71, last=3)),
