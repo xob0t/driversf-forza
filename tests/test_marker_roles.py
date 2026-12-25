@@ -517,3 +517,105 @@ def test_engine_marker_sets_marker_subtree_bit_on_markerless_chassis() -> None:
         r = h1.records[i]
         i += 1 if any(r.raw[12:16]) else r.subtree
     assert r81.index in reached
+
+
+def test_engine_marker_tier1_engine_box_sign_guard_and_identity_quat() -> None:
+    import dsfforza.convert.damage.markers as markers_mod
+
+    # Build a donor whose role-81 quaternion is non-identity (like vanilla 62/119/172/300).
+    raw = _build_synthetic_upvh(
+        [(81, (0.0, 0.2, 1.6), (0.0, 1.0, 0.0, 0.0), None)],
+        [],
+    )
+    body = _fake_section("body", [[(-0.9, 0.0, -2.1), (0.9, 0.0, -2.1), (0.0, 1.1, 2.2)]], material="body")
+    hood = _fake_section("hooda", [[(-0.7, 0.5, 0.9), (0.7, 0.5, 0.9), (0.0, 0.7, 2.1)]], material="body")
+    # Misplaced front trunk (cz > 0) on a rear-engine car must be ignored by Tier 2 sign guard.
+    frunk = _fake_section("trunk", [[(-0.5, 0.4, 1.1), (0.5, 0.4, 1.1), (0.0, 0.6, 1.8)]], material="body")
+    glass_f = _fake_section("glassF", [[(-0.6, 0.8, 0.4), (0.6, 0.8, 1.0), (0.0, 1.2, 0.4)]], material="glass")
+    car = SimpleNamespace(body=[body, hood, frunk, glass_f])
+    place = SimpleNamespace(dy=0.0, dz=0.0)
+
+    # 1. Valid Tier 1 engine_box takes precedence over Tier 2 cover and normalises quat to identity.
+    good_mid_box = Box((-0.4, 0.2, -1.3), (0.4, 0.7, -0.7))
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        patched, rep = patch_markers(raw, car, place, engine="mid", engine_box=good_mid_box)
+    h1 = upvh_mod.parse(patched)
+    r81 = next(r for r in h1.records if r.type == 3 and r.role == 81)
+    pose = struct.unpack("<8f", h1.table("markers")[r81.marker])
+    assert math.isclose(pose[0], 0.0, abs_tol=1e-5)
+    assert math.isclose(pose[1], 0.45, abs_tol=1e-5)
+    assert math.isclose(pose[2], -1.0, abs_tol=1e-5)
+    assert pose[4:8] == (0.0, 0.0, 0.0, 1.0)
+    assert rep[f"role 81 (rec {r81.index})"]["engine"] == "mid"
+
+    # 2. Wrong-sign Tier 1 engine_box (cz < 0 for front) is rejected and falls back to Tier 2 hood*.
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        t_front = engine_marker_target(car, place, None, "front", axles=(-1.3, 1.3), engine_box=good_mid_box)
+    assert t_front is not None
+    assert math.isclose(t_front[1], 0.6, abs_tol=1e-5)
+    assert math.isclose(t_front[2], 1.5, abs_tol=1e-5)
+
+    # 3. Wrong-sign Tier 2 trunk* (cz > 0) on a rear-engined car is rejected -> Tier 3 rear overhang.
+    with patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays):
+        t_rear = engine_marker_target(car, place, None, "rear", axles=(-1.3, 1.3))
+    assert t_rear is not None
+    # rear_z=-1.3, body.lo.z=-2.1 -> midpoint -1.7 at glassF.lo.y=0.8
+    assert math.isclose(t_rear[1], 0.8, abs_tol=1e-5)
+    assert math.isclose(t_rear[2], -1.7, abs_tol=1e-5)
+
+
+def test_hierarchy_gen_engine_pos_matches_engine_marker_target() -> None:
+    import dsfforza.convert.damage.hierarchy_gen as hg
+    import dsfforza.convert.damage.markers as markers_mod
+
+    body = _fake_section("body", [[(-0.9, 0.0, -2.1), (0.9, 0.0, -2.1), (0.0, 1.1, 2.2)]], material="body")
+    glass_f = _fake_section("glassF", [[(-0.6, 0.8, 0.4), (0.6, 0.8, 1.0), (0.0, 1.2, 0.4)]], material="glass")
+    hood = _fake_section("hooda", [[(-0.7, 0.5, 0.9), (0.7, 0.5, 0.9), (0.0, 0.7, 2.1)]], material="body")
+    # Rear luggage boot behind rear axle (-1.3) for mid-engine parity check, and no trunk for 911 check.
+    rear_boot = _fake_section("trunk", [[(-0.5, 0.5, -2.0), (0.5, 0.5, -2.0), (0.0, 0.7, -1.5)]], material="body")
+
+    dims = SimpleNamespace(
+        radius=0.33,
+        tyre_width=0.24,
+        track_outer=1.7,
+        rear_track_outer=1.7,
+        ride_height=0.15,
+        mid_z=0.0,
+        wheelbase=2.6,
+    )
+    place = SimpleNamespace(dy=0.0, dz=0.0)
+    info = SimpleNamespace(body="coupe", doors=2)
+
+    cases = [
+        ("front", [body, glass_f, hood], (0.0, 0.6, 1.5)),
+        ("mid", [body, glass_f, rear_boot], (0.0, 0.8, -1.3)),
+        ("rear", [body, glass_f], (0.0, 0.8, -1.7)),
+    ]
+    for placement, sections, expected in cases:
+        car = SimpleNamespace(name="TEST_CAR_01", game="FM4", folder=".", body=sections)
+        with (
+            patch.object(markers_mod, "pool_arrays", lambda pool: pool.arrays),
+            patch.object(hg, "pool_arrays", lambda pool: pool.arrays),
+            patch.object(hg, "engine_placement", return_value=placement),
+            patch.object(hg, "_detect_doors_and_wings", return_value=({}, {}, np.zeros((0, 3)))),
+            patch.object(hg, "_detect_exhausts", return_value=[]),
+            patch.object(hg, "_detect_tail_trails", return_value=[]),
+            patch.object(hg, "roof_drop", return_value=(0.0, 0.2)),
+            patch.object(
+                hg,
+                "_detect_wheel_geometry",
+                return_value=(
+                    {27: (0.8, 0.0, 1.3), 28: (-0.8, 0.0, 1.3), 29: (0.8, 0.0, -1.3), 30: (-0.8, 0.0, -1.3)},
+                    (0.33, 0.24),
+                    (0.33, 0.24),
+                    False,
+                    1.3,
+                    -1.3,
+                ),
+            ),
+        ):
+            layout = hg.detect_layout(car, dims, place, gamedb=None, info=info)
+            direct = engine_marker_target(car, place, None, placement, axles=(-1.3, 1.3))
+        assert layout.engine_pos == direct
+        for got, exp in zip(layout.engine_pos, expected, strict=True):
+            assert math.isclose(got, exp, abs_tol=1e-5)
