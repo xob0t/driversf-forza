@@ -11,7 +11,13 @@ from tests.test_upvh_writer import _model, _node, _tree
 
 from dsfforza.convert.damage.core import Box
 from dsfforza.convert.damage.host import host_panels
-from dsfforza.convert.damage.independent import PanelGroup, allocate, rebind_fields, validate_groups
+from dsfforza.convert.damage.independent import (
+    PanelGroup,
+    _renumber_with_new,
+    allocate,
+    rebind_fields,
+    validate_groups,
+)
 from dsfforza.convert.damage.plan import DamagePlan
 from dsfforza.formats import panel_animation as pa
 from dsfforza.formats import upvh
@@ -119,14 +125,14 @@ class IndependentPanels(unittest.TestCase):
         plan.panels = host_panels(a.hierarchy, a.modl)
         self.assertEqual(plan.panels_with((124,)), [])
         h = upvh.parse(a.hierarchy)
-        self.assertEqual(a.sections, {"blade": (4, 4), "arm": (5, 5)})
+        self.assertEqual(a.sections, {"blade": (4, 3), "arm": (5, 3)})
         self.assertEqual(upvh.parents(h)[6:], [1, 6, 6, 1])
         self.assertEqual(h.records[6].raw[12], 1)
         self.assertEqual([r.hinge for r in h.records[6:]], [-1, 2, 3, 1])
         self.assertEqual([r.body for r in h.records[6:]], [1, -1, -1, 2])
         self.assertEqual(h.table("hinges")[1], b"b" * 48)
-        self.assertEqual(a.moved[:, 4].tolist(), [6, 6])
-        self.assertEqual([(r.slot, r.model) for r in h.records[6:]], [(3, 3), (4, 4), (5, 5), (6, 6)])
+        self.assertEqual(a.moved[:, 4].tolist(), [6, 4])
+        self.assertEqual([(r.slot, r.model) for r in h.records[6:]], [(3, 3), (4, 3), (5, 3), (6, 4)])
         self.assertEqual(pa.read(a.hierarchy).bindings, {7: range(1), 8: range(1, 2)})
         self.assertEqual([r.uid for r in h.records[7:9]], upvh.modl_part_uids(a.modl)[-2:])
         self.assertEqual(h.data[h.pdl_offset :], data[upvh.parse(data).pdl_offset :])
@@ -222,6 +228,72 @@ class IndependentPanels(unittest.TestCase):
         # 31 existing slots (0..30) + 2 new children = 33 slots must still fail.
         with self.assertRaisesRegex(ValueError, "limit"):
             allocate(tree1.encode(), modl1, (_GROUP, _ARM), b"seed")
+
+    def test_visible_model_limit_enforced_without_deferred_hidden(self):
+        # Issue #932: Driver.exe 0088CD89 builds variant_initial_mask with a 32-bit
+        # shift (1u << model) for vmask != 0 records and 008E63E0 zeroes the upper
+        # 32 bits, so any visible record at model >= 32 is invisible in game.
+        # _renumber_with_new must reject visible model >= 32 even when there are no
+        # deferred vmask == 0 hidden swap nodes.
+        tree, _ = _fixture()
+        body = tree.root.children[0]
+        for m in range(5, 32):
+            body.children.append(_node(1, 8, -1, m))
+        extra = _node(1, 0, 5, 0)
+        body.children.append(extra)
+        with self.assertRaisesRegex(ValueError, "32-bit variant mask limit"):
+            _renumber_with_new(tree, {extra})
+
+        # Even single-group reuse on a donor that already has visible model 32 must reject.
+        tree_over, _ = _fixture()
+        body_over = tree_over.root.children[0]
+        for m in range(5, 33):
+            body_over.children.append(_node(1, 8, -1, m))
+        ids = [b"mainpart"]
+        for n in tree_over.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl_over = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl_over, 0, len(ids), 0, len(modl_over))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl_over, 16 + 96 * i + 64, uid, 0, len(modl_over))
+        with self.assertRaisesRegex(ValueError, "limit"):
+            allocate(tree_over.encode(), bytes(modl_over), (_GROUP,), b"seed")
+
+    def test_multi_group_spoiler_shares_owner_model_below_32(self):
+        # Host 225 (MCL_MP412C_11) after rear hubs: max_vis_model == 29 with role 124
+        # at the end carrying a type-17 CHMSL light child. All 3 moving wing parts
+        # must share role 124's model (29 < 32) while getting distinct slots and hinges.
+        tree = _tree()
+        body = tree.root.children[0]
+        for m in range(3, 29):
+            body.children.append(_node(1, 8, -1, m))
+        spoiler = _node(1, 124, 3, 29, bodies=bytes(176), hinges=bytes(48))
+        spoiler.collision = _model(1)
+        spoiler.children.append(_node(17, 0, lights=bytes(64)))
+        body.children.append(spoiler)
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        piston = replace(_GROUP, sections=("winga_piston",), pivot=(0, 0.2, -1.5))
+        arm = replace(_GROUP, sections=("winga_arm",), pivot=(0, 0.4, -1.7))
+        blade = replace(_GROUP, sections=("winga",), pivot=(0, 0.6, -1.9))
+        a = allocate(tree.encode(), bytes(modl), (piston, arm, blade), b"seed")
+        Tree.decode(a.hierarchy)
+        h = upvh.parse(a.hierarchy)
+        vis_models = [r.model for r in h.records if r.type == 1 and upvh.read_variant_mask(r.raw) != 0]
+        self.assertLess(max(vis_models), 32)
+        self.assertEqual(a.owner, (3, 29))
+        self.assertEqual(a.sections, {"winga_piston": (4, 29), "winga_arm": (5, 29), "winga": (6, 29)})
+        self.assertEqual(len({r.hinge for r in h.records if r.type == 1 and (r.slot, r.model) in a.groups}), 3)
+        self.assertEqual(a.finish(a.hierarchy), a.hierarchy)
 
     def test_rollback_on_field_failure(self):
         target = SimpleNamespace(payload=b"old")

@@ -179,11 +179,14 @@ class TestPopupLamps(unittest.TestCase):
         # Existing gauge hinge index and row bytes are preserved verbatim.
         self.assertEqual(gauge_after.hinge, gauge_before.hinge)
         self.assertEqual(h_after.table("hinges")[gauge_after.hinge], b"g" * 48)
-        # Variant pair kept its shared model index, shifted by +2.
+        # Variant pair kept its shared model index, shifted by +1 because both
+        # animated role-37 pods share one bodyless visible model index (#932).
         variants = [r for r in h_after.records if r.role == 50]
         self.assertEqual(len(variants), 2)
         self.assertEqual(variants[0].model, variants[1].model)
-        self.assertEqual(variants[0].model, 6)
+        self.assertEqual(variants[0].model, 5)
+        self.assertEqual(len({pair[1] for pair in alloc.groups}), 1)
+        self.assertEqual(len({pair[0] for pair in alloc.groups}), 2)
         # Front structure (role 37) is NOT reserved so stationary front geometry still uses it.
         plan = object.__new__(DamagePlan)
         plan.independent = alloc
@@ -330,6 +333,44 @@ class TestPopupLamps(unittest.TestCase):
         stowed, raised = aero.popup_swap_sets(alloc)
         self.assertEqual(stowed, frozenset({"headlightLdown", "headlightRdown"}))
         self.assertEqual(raised, frozenset({"headlightLup", "headlightRup"}))
+
+    def test_role37_animated_pods_share_visible_model_and_enforce_32_limit(self):
+        # Hosts 146/175 (CHE_CamaroSS_69, DOD_ChargerRT_69) reach max_vis_model == 30
+        # before pop-up allocation. Sharing 1 bodyless visible model across L/R pods
+        # keeps every visible model <= 31; max_vis_model == 31 must reject rather than
+        # placing a visible pod at model 32 (invisible under 0088CD89 / 008E63E0, #932).
+        def build_host(max_model: int):
+            tree, _ = _front_fixture()
+            body = tree.root.children[0]
+            for m in range(5, max_model + 1):
+                body.children.append(_node(1, 8, -1, m, bodies=bytes(176)))
+            ids = [b"mainpart"]
+            for n in tree.root.walk():
+                if n.record.uid:
+                    n.record.uid = len(ids).to_bytes(8, "little")
+                    ids.append(n.record.uid)
+            modl = bytearray(16 + 96 * len(ids))
+            struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+            for i, uid in enumerate(ids):
+                struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+            return tree.encode(), bytes(modl)
+
+        track = replace(test_panel_animation.TRACK, kind=pa.POPUP_HEADLAMP, tail=b"\x00" * 6)
+        groups = (
+            independent.PanelGroup(("headlightL",), (0.6, 0.0, 1.75), (track,), owner_role=37, reuse_owner=False),
+            independent.PanelGroup(("headlightR",), (-0.6, 0.0, 1.75), (track,), owner_role=37, reuse_owner=False),
+        )
+        data30, modl30 = build_host(30)
+        alloc = independent.allocate(data30, modl30, groups, b"seed")
+        h = upvh.parse(alloc.hierarchy)
+        vis_models = [r.model for r in h.records if r.type == 1 and upvh.read_variant_mask(r.raw) != 0]
+        self.assertEqual(max(vis_models), 31)
+        self.assertEqual(alloc.sections["headlightL"][1], alloc.sections["headlightR"][1])
+        self.assertNotEqual(alloc.sections["headlightL"][0], alloc.sections["headlightR"][0])
+
+        data31, modl31 = build_host(31)
+        with self.assertRaisesRegex(ValueError, "limit"):
+            independent.allocate(data31, modl31, groups, b"seed")
 
     def test_lamp_plan_popup_swap_suppresses_stowed_and_handles_cover_only(self):
         # 1. Standard pod swap: stowed down head_light suppressed, raised up head_light stays 0x01,
