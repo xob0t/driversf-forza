@@ -375,3 +375,42 @@ def test_cut_alpha_tested_scales_tolerance_by_forza_lod_decimation():
             results.append((rep1["body/badge"]["made"], rep3["body/badge"]["made"]))
     if len(results) == 2:
         assert results[0] == results[1]
+
+
+def test_multi_lod_later_uncut_subsection_preserves_report_stats():
+    """A later uncut subsection sharing (section.name, sub.material) (e.g. LOD 5 after LOD 1)
+    must not pop accumulated report stats (issue #1051)."""
+    import contextlib
+    from unittest import mock
+
+    from dsfforza import _accel
+    from dsfforza.formats import carbin
+
+    # LOD 1 covers a mix of passing and hidden texels -> cut; LOD 5 sits wholly on passing texels -> uncut.
+    atl = _make_atlas(64, lambda x, _y: x >= 20)
+    verts = [
+        carbin.Vertex((u / 64, v / 64, 0.0), (u / 64, v / 64), (0.5, 0.5), (0.0, 0.0, 1.0), bytes((100, 1, 2, 3)))
+        for u, v in [(10.0, 10.0), (30.0, 10.0), (10.0, 30.0), (24.0, 10.0), (40.0, 10.0), (24.0, 30.0)]
+    ]
+    xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    sub_lod1 = carbin.SubSection("badge", 1, 4, xform, [0, 1, 2])
+    sub_lod5 = carbin.SubSection("badge", 5, 4, xform, [3, 4, 5])
+    sec = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [sub_lod1, sub_lod5])
+
+    backends = [False, True] if _accel.load() is not None else [False]
+    for use_accel in backends:
+        ctx = mock.patch.object(_accel, "load", return_value=None) if not use_accel else contextlib.nullcontext()
+        with ctx:
+            (out,), rep = cutout.cut_alpha_tested([sec], atl, lods={1, 5})
+            assert "body/badge" in rep
+            assert rep["body/badge"]["cut"] == 1
+            assert rep["body/badge"]["made"] > 0
+            assert rep["body/badge"]["area"] > 0.0
+            assert out is not sec
+            assert out.subsections[0] is not sub_lod1
+            assert out.subsections[1] is sub_lod5
+
+            # When no LOD cuts anything, the zero-cut entry is still omitted from the report.
+            (out_only5,), rep_only5 = cutout.cut_alpha_tested([sec], atl, lods={5})
+            assert out_only5 is sec
+            assert rep_only5 == {}

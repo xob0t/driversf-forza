@@ -540,6 +540,62 @@ class TextureDerivedSwatches(unittest.TestCase):
                     else:
                         self.assertGreater(dot, 0.0)
 
+    def test_inboard_only_and_outboard_only_thick_hats_emit_both_caps(self):
+        """A hat protruding inboard only (e.g. VIP_91_Viper_13, VIP_93_Viper_13) must still emit
+        its outboard centre cap (-x), and a thick outboard-only hat must emit both caps (#1053)."""
+        from dsfforza.convert.forza2dsf import wheels
+
+        cases = [
+            # Inboard-only protruding hat: flush outboard at -0.026, protrudes inboard to +0.030.
+            ((-0.026, 0.026), (-0.026, 0.030)),
+            # Outboard-only thick protruding hat: protrudes outboard to -0.040, recessed inboard at +0.010.
+            ((-0.015, 0.015), (-0.040, 0.010)),
+        ]
+        for (rx0, rx1), (hx0, hx1) in cases:
+            with self.subTest(rx=(rx0, rx1), hx=(hx0, hx1)):
+                verts: list[carbin.Vertex] = []
+                disc_f = _annulus(verts, 0.11, 0.19, rx0, 16, (-1.0, 0.0, 0.0))
+                disc_b = _annulus(verts, 0.11, 0.19, rx1, 16, (1.0, 0.0, 0.0))
+                hub_f = _annulus(verts, 0.01, 0.10, hx0, 16, (-1.0, 0.0, 0.0))
+                hub_b = _annulus(verts, 0.01, 0.10, hx1, 16, (1.0, 0.0, 0.0))
+                subs = [
+                    carbin.SubSection("brake", 0, 4, IDENTITY_UV, disc_f + disc_b),
+                    carbin.SubSection("hub", 0, 4, IDENTITY_UV, hub_f + hub_b),
+                ]
+                rotor = [
+                    carbin.Section(
+                        "rotorLF",
+                        (0.0,) * 3,
+                        (min(rx0, hx0), -0.19, -0.19),
+                        (max(rx1, hx1), 0.19, 0.19),
+                        [],
+                        verts,
+                        subs,
+                        2,
+                    )
+                ]
+                plain = forza2dsf.brake_rotor_section(rotor, 1, plain=True)
+                self.assertLessEqual(
+                    sum(len(s.triangles()) for s in plain.subsections), wheels.PLAIN_ROTOR_MAX_TRIANGLES
+                )
+                out_caps = in_caps = 0
+                for sub in plain.subsections:
+                    pool = plain.vertices_for(sub)
+                    for a, b, c in sub.triangles():
+                        ps = [pool[i].position for i in (a, b, c)]
+                        ns = [pool[i].normal for i in (a, b, c)]
+                        self.assertTrue(forza2dsf._winding([(ps, ns)]))
+                        # Centre-cap fan triangles touch the spin axis (r == 0).
+                        if any(math.hypot(p[1], p[2]) < 1e-6 for p in ps):
+                            if ns[0][0] < -0.5:
+                                self.assertAlmostEqual(ps[0][0], hx0, places=6)
+                                out_caps += 1
+                            elif ns[0][0] > 0.5:
+                                self.assertAlmostEqual(ps[0][0], hx1, places=6)
+                                in_caps += 1
+                self.assertEqual(out_caps, wheels.PLAIN_ROTOR_SEGMENTS)
+                self.assertEqual(in_caps, wheels.PLAIN_ROTOR_SEGMENTS)
+
     def test_radial_quantisation_uses_encoded_pool_position_step(self):
         """_rotor_radial_quantisation uses the decoded _VertexPool.position_step (reflecting
         carbin per-vertex scale & pool extrema) when present, overriding target_max - target_min."""

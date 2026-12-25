@@ -1665,15 +1665,12 @@ def plain_rotor(
         generated.extend([d_role] * (len(out) - len(generated)))
         if protrudes_out:
             quad(at(rx[0], rh, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), at(rx[0], rh, t1), radial)
-            tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (-1.0, 0.0, 0.0))
         if protrudes_in:
             quad(at(rx[1], rh, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), at(rx[1], rh, t1), radial)
+        out_nx = 1.0 if hx[0] == hx[1] == rx[1] and rx[1] > rx[0] else -1.0
+        tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (out_nx, 0.0, 0.0))
+        if hx[1] > hx[0]:
             tri(at(hx[1], 0.0, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), (1.0, 0.0, 0.0))
-        if not protrudes_out and not protrudes_in:
-            out_nx = 1.0 if hx[0] == hx[1] == rx[1] and rx[1] > rx[0] else -1.0
-            tri(at(hx[0], 0.0, t0), at(hx[0], rh, t0), at(hx[0], rh, t1), (out_nx, 0.0, 0.0))
-            if hx[1] > hx[0]:
-                tri(at(hx[1], 0.0, t0), at(hx[1], rh, t0), at(hx[1], rh, t1), (1.0, 0.0, 0.0))
         generated.extend([h_role] * (len(out) - len(generated)))
     return (
         out,

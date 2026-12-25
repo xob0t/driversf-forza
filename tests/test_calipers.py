@@ -158,6 +158,96 @@ def test_hub_parts():
     assert hubs.install(None, full, ext, None, calipers.FILES, b"test") == {}
 
 
+def _host_with_panel_models(extra_parts: list[tuple[int, int, int]], *, leading_parts: list[tuple[int, int, int]] = ()):
+    """Build a synthetic 4-wheel host with existing front knuckles (155, 156), bare rear
+    wheels (29, 30), and extra type-1 records specified as (model, slot, vmask)."""
+    from tests.test_rear_wheel_part import _modl
+
+    full, ext = _host()
+    for vehc in (full, ext):
+        _with_drsp(vehc)
+    u_node = chnk.child(chnk.child(full, "NONR"), "UPVH")
+    m_node = chnk.child(chnk.child(full, "NONR"), "MODL")
+    base = upvh.parse(u_node.payload)
+    part_uids = upvh.modl_part_uids(m_node.payload)
+    lf_uid = bytes((0x51, 0x12, 0, 0, 0, 0, 0x28, 0x2D))
+    rf_uid = bytes((0x52, 0x12, 0, 0, 0, 0, 0x28, 0x2D))
+    part_entries = [(u, [(4, [])]) for u in part_uids] + [(lf_uid, [(4, [])]), (rf_uid, [(4, [])])]
+    m_node.payload = _modl(part_entries)
+
+    def make_part(uid: bytes, role: int, model: int, slot: int, vmask: int, *, hinge: int = -1, subtree: int = 1):
+        rec = bytearray(upvh.RECORD_SIZE)
+        rec[:8] = upvh.swap_uid(uid)
+        struct.pack_into("<HHH", rec, 8, 1, role, 0)
+        struct.pack_into("<H", rec, 0x14, subtree)
+        rec[0x1A:0x44] = b"\xff" * (0x44 - 0x1A)
+        struct.pack_into("<h", rec, 0x1C, hinge)
+        struct.pack_into("<h", rec, 0x2A, model)
+        struct.pack_into("<H", rec, 0x32, vmask)
+        struct.pack_into("<h", rec, 0x34, slot)
+        return bytes(rec)
+
+    wheel_recs = []
+    for i, role in enumerate((28, 27, 30, 29)):
+        rec = bytearray(base.records[i].raw)
+        struct.pack_into("<H", rec, 10, role)
+        wheel_recs.append(bytes(rec))
+
+    records = [
+        make_part(rf_uid, 156, 1, 1, 0xFFFF, hinge=0, subtree=2),
+        wheel_recs[0],
+        make_part(lf_uid, 155, 2, 2, 0xFFFF, hinge=1, subtree=2),
+        wheel_recs[1],
+        *(make_part(part_uids[0], 35, model, slot, vmask) for model, slot, vmask in leading_parts),
+        wheel_recs[2],
+        wheel_recs[3],
+        *(make_part(part_uids[0], 36, model, slot, vmask) for model, slot, vmask in extra_parts),
+    ]
+    hinges = hubs._hinge(base.table("wheels"), 0) + hubs._hinge(base.table("wheels"), 1)
+    head = bytearray(base.data[: upvh.HEADER_SIZE])
+    struct.pack_into("<I", head, 16, len(records))
+    head[0x2A] = 2
+    tail = base.data[base.offsets["bodies"] :]
+    u_node.payload = bytes(head) + b"".join(records) + hinges + tail
+    return full, ext, u_node
+
+
+def test_hub_install_respects_32bit_visible_model_limit():
+    """Visible (vmask != 0) type-1 records must stay < 32 so 0088CD89's 32-bit
+    variant_initial_mask shift never wraps or culls panels (issue #1052)."""
+    # 1. Host like 175/203/302/303: max visible model = 30; adding 2 rear hubs pushes it to 32 -> rejected.
+    full, ext, u_node = _host_with_panel_models([(30, 20, 0xFFFF)])
+    before = u_node.payload
+    assert hubs.install(None, full, ext, None, ("LF", "RF", "LR", "RR"), b"test") == {}
+    assert u_node.payload == before
+
+    # 2. Same host requesting only existing front corners (len(missing) == 0) stays at 30 < 32 -> accepted.
+    res_front = hubs.install(None, full, ext, None, ("LF", "RF"), b"test")
+    assert set(res_front) == {"LF", "RF"}
+
+    # 3. Same host requesting 1 rear corner (len(missing) == 1) reaches 31 < 32 -> accepted.
+    full1, ext1, u_node1 = _host_with_panel_models([(30, 20, 0xFFFF)])
+    res_one = hubs.install(None, full1, ext1, None, ("LR",), b"test")
+    assert set(res_one) == {"LR"}
+    h1 = upvh.parse(u_node1.payload)
+    assert max(r.model for r in h1.records if r.type == 1 and upvh.read_variant_mask(r.raw) != 0) == 31
+
+    # 4. Trailing hidden (vmask == 0) record at model 32 alongside visible model 29 -> 2 rear hubs fit (vis 31, hid 34).
+    full_hid, ext_hid, u_node_hid = _host_with_panel_models([(29, 20, 0xFFFF), (32, 21, 0x0000)])
+    res_hid = hubs.install(None, full_hid, ext_hid, None, ("LR", "RR"), b"test")
+    assert set(res_hid) == {"LR", "RR"}
+    h_hid = upvh.parse(u_node_hid.payload)
+    assert max(r.model for r in h_hid.records if r.type == 1 and upvh.read_variant_mask(r.raw) != 0) == 31
+    assert max(r.model for r in h_hid.records if r.type == 1 and upvh.read_variant_mask(r.raw) == 0) == 34
+
+    # 5. Leading hidden (vmask == 0) record at model 32 before missing rear wheels would push the new
+    # visible rear knuckle itself past 31 -> rejected without mutating the host.
+    full_lead, ext_lead, u_node_lead = _host_with_panel_models([(29, 20, 0xFFFF)], leading_parts=[(32, 21, 0x0000)])
+    before_lead = u_node_lead.payload
+    assert hubs.install(None, full_lead, ext_lead, None, ("LR", "RR"), b"test") == {}
+    assert u_node_lead.payload == before_lead
+
+
 def test_capability():
     full, ext = _host()
     for vehc in (full, ext):
