@@ -1,6 +1,6 @@
 # Cockpit view: interior entry, steering wheel, gauges, head camera
 
-Updated: 2026-12-21
+Updated: 2026-12-25
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
@@ -29,14 +29,22 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
     against main-carbin `nodamage.xds`/`Lights.xds` via `_CockpitAtlasCache`)
     and skin the outer shell's `<base>down` sections to `DOWN`'s `(slot, model)`
     so stowed lids vanish when `Headlights == 1` (#909).
-  - Outer shell: main carbin's remaining body sections at LOD 5
-    (`CockpitOptions.shell_lod`), stepping finer while `shell_blocks_view` or
-    `shell_lids_cockpit` (3+ of 9 rays from eye to wheel stopped, #157) triggers
-    (20 of 573 cars step finer: 17 windscreen, 3 lid). Over the MDXN limit
-    (`0x12D000` vanilla max, `--mdxn-limit` override or the batch plugin
-    budget of `0x2000000`) or the rounded VEHC read limit, vertex
-    clustering (`DECIMATE_LADDER`) runs, then the shell coarsens unless it blocks
-    the view.
+  - Outer shell: main carbin's remaining exterior sections (excluding sections
+    matching Forza's 20-substring LOD-0 cabin allowlist `fm.is_cockpit_cabin`
+    when `cf.lod0_atlases` is true, and stripping main-carbin `body`'s
+    low-poly `interior`-technique subsection when main-carbin `interior` has 0
+    triangles at that LOD) at LOD 1 (`CockpitOptions.shell_lod = 1`),
+    visibility-culled from the driver's head eyes alongside the cockpit
+    (reducing LOD-1 shell triangles by 88%: median `16,660 -> 2,067` tris,
+    eliminating coarse LOD-5 chords across gauges, fenders, pillars, and
+    windscreens on 437/697 cars, #1035). Flat shell trims and badges sample
+    main-carbin `nodamage.xds` / `Lights.xds` (`atlases._main`). Callers that
+    explicitly request a coarser `shell_lod > 1` still step finer while
+    `shell_blocks_view` or `shell_lids_cockpit` (#157) triggers. Over the MDXN
+    limit (`0x12D000` vanilla max, `--mdxn-limit` override or the batch plugin
+    budget of `0x2000000`) or the rounded VEHC read limit, vertex clustering
+    (`DECIMATE_LADDER`) runs on both cockpit and culled shell without dropping
+    back to LOD 5.
   - Placeholder Forza cockpit (`is_stub`): main carbin's cabin at finest LOD, or
     the host's vanilla interior when `same_vehicle` is true (Express, F-350,
     Taurus SHO).
@@ -2675,7 +2683,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS` scenes use transforms, masks or nested flashing sub-components not yet covered by `dash_tracks`; `_shown_box` now serves legacy `edge_pieces()` only (digit/gear cells clip via exact triangle partition); sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT`, undriven readouts, and Anark Xenos EDRAM blend/resolve (#813) derived | #506 |
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards. `CULL_OFFSETS` / `HEAD_OFFSETS` retain the sway and rearward samples (#507). Host-aware `cull_offsets` also samples parked right look (`0x005b8252..0x005b82a7`, #937) and steady-state speed advance `p542` (`0x005b6660..0x005b6792`, `0x005b8a3e..0x005b8b06`, #937). Per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
-| `shell_lod` 5, DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped from the un-culled LOD-5 shell so coarse shell headlights do not poke through exterior LOD-1 headlights when kind 1 renders inside kind 2 (#507) | #507 |
+| DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); `shell_lod` moved to visibility-culled LOD 1 (#1035); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped by default (#507) | #507 |
 | `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `1.3 r + 5 cm`, rim >=75% radius, `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | 722-car survey measured continuous distributions (main radii `0.101..0.232 m`, moves max `0.349 m`, 0/703 rejected; driver-end slice wins on 15/703 cars with `0.34..0.97 m` columns); main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
 | `steering_axle` `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey bounds only (chase grips now use `BODY_GRIPS`/`BODY_GRIP_OUT` and head uses `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`, #509) | — |
 | `trim_art` ART/GREY/DETAIL/METAL thresholds, `METAL_WORDS`, `ART_MIN_OPAQUE`, `KEEP_TRIM*`, seen-test views | | fitted / unknown | exterior-wide; depends on `dsf_materials` & shader RE | #508 |
@@ -2956,6 +2964,71 @@ at rest and both controls `MAZ_RX7_97` / `NIS_370Z_10` byte-identical).
 
 All 16/16 FH1 `0x4C48` cars (`out/after-fh1-16`) rebuild identically (0 mm
 decimation, 0 straddling triangles, exact triangle-count match with PR #912).
+
+## Outer shell: visibility-culled LOD 1 (#1035)
+
+Confirmed-static across all 721 cached FH1+FM4 cars (697 non-stub measured, 13
+stubs, 11 missing tick tables) and confirmed-runtime on VM 2
+(`vm2-20261225-160658` before vs `vm2-20261225-161009` after).
+
+- **Root cause:** Forza's `<car>_cockpit.carbin` (LOD 0) pairs with the
+  exterior carbin's finest body (`<car>_lod0.carbin` / main-carbin LOD 1),
+  never far-distance LOD 5 (~500 triangles for the whole body). Previously
+  `CockpitOptions.shell_lod` defaulted to `5` (`TODO(fit, #507)`) only because
+  `shell` was never visibility-culled; `shell_closes()` stepped finer on just
+  26/697 cars (15 to LOD 1, 11 to LOD 4), leaving 671/697 at LOD 5. Across the
+  697 non-stub cached cars, coarse LOD-5 shell chords intruded `>= 5 mm` in
+  front of the `(cockpit LOD 0 + shell LOD 1)` DriverEye reference (`70°` hFOV,
+  16:9) over `>= 1%` of the frame on **437/697 cars (63%)** and `>= 5%` on
+  **153/697 cars (22%)** — slicing across gauges (`MER_300SLR_55` 2.1%,
+  `RAD_SR8LM_10` 4.9%), front-fender louvers (`ACU_15/26/66_ARX01b_08`
+  5.3–5.9%, `RAD_SR8LM_10`), windscreens and A-pillars (`PEU_10_908_11` 28.0%,
+  `AST_007/6_AMRLola` 26.5%, `SUZ_1_SX4_11` 26.1%, `POR_17_962C_87` 17.1%,
+  `FIA_595_68` 9.6%, `CHE_BelAir_57` 9.7%, `DOD_ChargerSRT8_06` 8.7%), and
+  open-top cowls (`LOT_2Eleven_09` 5.0%, `LOT_Eleven_56` 4.1%).
+- **Derived rules (`cockpit/interior.py`, `cockpit/visibility.py`):**
+  1. **`shell_lod = 1` + head-eye visibility culling:** `_cull_shell` culls the
+     LOD-1 shell against stationary uncropped cockpit sections (excluding
+     animated pop-up headlamp lids so raised-pod pockets remain visible) plus
+     the shell itself across `cull_offsets(vo3d_data)`. Across 697 non-stub
+     cars, culled LOD-1 shell drops from median `16,660` (p90 `18,599`, max
+     `24,242`) to median `2,067` (p90 `3,577`, max `11,707`) triangles — a
+     median delta of `+1,150` tris over unculled LOD 5 while saving up to
+     `16,980` tris on cars that previously stepped to unculled LOD 1. When
+     `DECIMATE_LADDER` runs (`cell > 0`), `decimate_section(..., lod=lod)`
+     clusters the culled LOD-1 shell alongside the cockpit instead of falling
+     back to chord-bridging LOD 5.
+  2. **Forza LOD-0 cabin allowlist on `shell`:** When `cf.lod0_atlases` is
+     true, `_shell_plan` excludes main-carbin sections matching
+     `fm.is_cockpit_cabin` (`FH1 0x82da03d0` / `FM4 0x828f9c30`), which never
+     appear in `<car>_lod0.carbin` — removing stray unskinned static
+     `steering_wheel001` (5 cars: `FIA_500AbarthSS_10`,
+     `FIA_ShowCase500AbarthSS_10`, `FOR_Coupe_40`, `POR_911GT2_95`,
+     `POR_996GT3_04`) and duplicate main-carbin `seatL`/`seatR` (11 cars).
+  3. **Merged exterior-view cabin `body:interior`:** When `cf.lod0_atlases` is
+     true and main-carbin `interior` has `0` triangles at `lod`,
+     `_strip_merged_cabin_shell` drops `body`'s low-poly `interior`-technique
+     subsection (`1/721` cars: `FM4/POR_17_911GT3RSR_11`, `1,546` tris covering
+     22.4% of DriverEye, absent from `POR_17_911GT3RSR_11_lod0.carbin`), while
+     preserving legitimate exterior headrest/hatch `interior` subsections
+     present in `_lod0.carbin` (`PAN_11_LMP_03`, `AST_DBR1_58`,
+     `CHE_CorvetteZR1_09`).
+  4. **Main-carbin atlas sampling for flat shell trims/badges:** `_collect_flat_colours`
+     samples `atlases._main` (`nodamage.xds` / `Lights.xds`) for all flat shell
+     subsections instead of cockpit `nodamage_LOD0.xds` (which landed
+     `POR_911GT2_95` `body:weatherstrip` wipers on white `(255, 255, 255)`
+     filler instead of `(3, 5, 6)` and fell back to `FLAT_DEFAULT` on shell
+     badges).
+- **Verification (11-car `out/before` vs `out/after`):** Kind 0 and kind 2 are
+  byte-identical on all 11 cars; kind-1 MDXN grew by `+34..+150 KiB` (0 mm
+  decimation, 11/11 lint ok). `render_compare run --entries interior` dropped
+  to `0.00` on `POR_17_962C_87`, `FIA_595_68`, `PEU_10_908_11`, `POR_911GT2_95`,
+  and `DOD_ChargerSRT8_06`, with zero exterior shell intrusions remaining on
+  `MER_300SLR_55`, `RAD_SR8LM_10`, `ACU_15_ARX01b_08`, `POR_17_911GT3RSR_11`,
+  `LOT_Eleven_56`, and `NIS_370Z_10`. Paired headless VM probe (`vm2-20261225-160658`
+  vs `vm2-20261225-161009`) confirmed clean DriverEye view in game on
+  `MER_300SLR_55`, `RAD_SR8LM_10`, `ACU_15_ARX01b_08`, `POR_17_962C_87`, and
+  `FIA_595_68`.
 
 ## Risks and open questions
 

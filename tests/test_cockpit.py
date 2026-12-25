@@ -4172,3 +4172,311 @@ def test_probe_size_upper_dominates_same_stride_multiple_templates():
     )
     assert est_mdxn2 >= chnk.entry_size(mdxn2)
     assert est_read2 >= ci.vehc_read_size(interior2)
+
+
+def test_shell_plan_defaults_to_lod1_and_excludes_cabin_sections():
+    """Issue #1035: default outer shell uses LOD 1 (not coarse LOD 5) and excludes
+    main-carbin cabin sections (steering_wheel001, duplicate seatL/seatR) whenever a
+    real LOD-0 cockpit is active, while preserving stub-cockpit shell selection."""
+    from dsfforza.convert.cockpit import interior as ci
+
+    def _lod_sec(name: str, lods=(1, 5), mat: str = "body") -> carbin.Section:
+        verts = [
+            carbin.Vertex((0.0, 0.0, -1.0), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.2, 0.0, -1.0), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.2, -1.0), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        ]
+        return carbin.Section(
+            name,
+            (0, 0, 0),
+            (0, 0, 0),
+            (0, 0, 0),
+            lod_vertices=verts,
+            subsections=[carbin.SubSection(mat, lod, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2]) for lod in lods],
+        )
+
+    assert ci.CockpitOptions().shell_lod == 1
+    car = types.SimpleNamespace(
+        body=[
+            _lod_sec("body"),
+            _lod_sec("trunk"),
+            _lod_sec("steering_wheel001", mat="interior"),
+            _lod_sec("seatR", mat="interior"),
+        ]
+    )
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": _lod_sec("interior", lods=(0,)), "steering_wheel": _lod_sec("steering_wheel", lods=(0,))},
+        eye=(0.0, 0.8, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        lod0_atlases=True,
+    )
+    shell, shell_lods, _ids, shell_lod = ci._shell_plan(car, cf, ci.CockpitOptions(), lambda _m: None)
+    assert shell_lod == 1
+    assert shell_lods == [1, 5]
+    assert [s.name for s in shell] == ["body", "trunk"]
+
+    # Stub cockpits (lod0_atlases=False) do not apply the LOD-0 cabin allowlist filter.
+    cf_stub = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": _lod_sec("interior", lods=(0,))},
+        eye=(0.0, 0.8, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        lod0_atlases=False,
+    )
+    shell_stub, *_ = ci._shell_plan(car, cf_stub, ci.CockpitOptions(), lambda _m: None)
+    assert [s.name for s in shell_stub] == ["body", "trunk", "steering_wheel001", "seatR"]
+
+
+def test_strip_merged_cabin_shell_only_when_main_interior_is_empty():
+    """Issue #1035: drop `body:interior` at LOD 1 when main carbin's `interior` has 0 tris
+    (POR_17_911GT3RSR_11), but keep legitimate exterior `body`/`trunk` `interior` pads when
+    main `interior` is populated (PAN_11_LMP_03, AST_DBR1_58, CHE_CorvetteZR1_09)."""
+    from dsfforza.convert.cockpit import interior as ci
+
+    verts = [
+        carbin.Vertex((0.0, 0.0, -1.0), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.2, 0.0, -1.0), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((0.0, 0.2, -1.0), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    body = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=verts,
+        subsections=[
+            carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2]),
+            carbin.SubSection("interior", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2]),
+        ],
+    )
+    empty_int = carbin.Section("interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=[], subsections=[])
+    full_int = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=verts,
+        subsections=[carbin.SubSection("interior", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+
+    stripped = ci._strip_merged_cabin_shell([body], [body, empty_int], 1, lod0_atlases=True)
+    assert [sub.material for sub in stripped[0].subsections] == ["body"]
+    # Original car.body section must not be mutated.
+    assert [sub.material for sub in body.subsections] == ["body", "interior"]
+
+    kept = ci._strip_merged_cabin_shell([body], [body, full_int], 1, lod0_atlases=True)
+    assert [sub.material for sub in kept[0].subsections] == ["body", "interior"]
+
+
+def test_cull_and_decimate_shell_at_lod1():
+    """visible_triangles(lods=...), cull_sections(lod=1) and decimate_section(lod=1) operate
+    on main-carbin `lod_vertices` without mutating LOD-0 cockpit geometry."""
+    from dsfforza.convert.cockpit import visibility as vis
+
+    def _v(p):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0))
+
+    # Cockpit dashboard wall at z = -0.6 blocking everything below y = 0.2.
+    dash = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=[_v((-1.0, -0.5, -0.6)), _v((1.0, -0.5, -0.6)), _v((1.0, 0.2, -0.6)), _v((-1.0, 0.2, -0.6))],
+        subsections=[carbin.SubSection("plastic", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    # Shell LOD 1 has one visible fender triangle above the dash (y = 0.3..0.6, z = -1.5)
+    # and one completely occluded underbody triangle behind the dash (y = -0.4..-0.2, z = -1.5).
+    sh_verts = [
+        _v((-0.3, 0.3, -1.5)),
+        _v((0.3, 0.3, -1.5)),
+        _v((0.0, 0.6, -1.5)),
+        _v((-0.2, -0.4, -1.5)),
+        _v((0.2, -0.4, -1.5)),
+        _v((0.0, -0.2, -1.5)),
+    ]
+    shell = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=sh_verts,
+        subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 3, 4, 5])],
+    )
+    found = vis.visible_triangles([dash, shell], [(0.0, 0.35, 0.0)], 128, lods=[0, 1])
+    assert found.get((1, 0)) == {0}
+    culled = vis.cull_sections([shell], {(0, 0): found[(1, 0)]}, lod=1)
+    assert len(carbin.sub_tri_array(culled[0].subsections[0])) == 1
+    assert culled[0].subsections[0].lod == 1
+
+    # Vertex clustering at lod=1 collapses a tiny 2 mm triangle when cell=0.01 m.
+    tiny = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[_v((0.0, 0.0, -1.0)), _v((0.002, 0.0, -1.0)), _v((0.0, 0.002, -1.0))],
+        subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    dec = vis.decimate_section(tiny, 0.01, lod=1)
+    assert len(carbin.sub_tri_array(dec.subsections[0])) == 0
+    assert dec.subsections[0].lod == 1
+
+
+def test_convert_interior_culls_lod1_shell_and_skips_coarse_lod5_bar():
+    """End-to-end convert_interior (#1035): selects LOD-1 shell (never coarse LOD-5 bar),
+    culls occluded LOD-1 shell triangles, drops steering_wheel001 and empty-interior
+    body:interior, and retains visible exterior shell panels."""
+    import copy
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import interior as ci
+
+    def _v(p):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), (0.0, 0.0, 1.0))
+
+    # Solid cockpit bulkhead at z = -0.6, y = -2.0..0.25; driver eye at (0, 0.35, 0).
+    cp_int = carbin.Section(
+        "interior",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod0_vertices=[
+            _v((-3.0, -2.0, -0.6)),
+            _v((3.0, -2.0, -0.6)),
+            _v((3.0, 0.25, -0.6)),
+            _v((-3.0, 0.25, -0.6)),
+        ],
+        subsections=[carbin.SubSection("wood", 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    # Main-carbin body: LOD 1 has 1 visible exterior fender tri (above bulkhead) + 1 hidden
+    # underbody tri (well behind bulkhead) + 1 merged body:interior tri; LOD 5 has a coarse bar.
+    body_verts = [
+        _v((-0.4, 0.45, -1.6)),
+        _v((0.4, 0.45, -1.6)),
+        _v((0.0, 0.75, -1.6)),
+        _v((-0.2, -0.8, -1.6)),
+        _v((0.2, -0.8, -1.6)),
+        _v((0.0, -0.6, -1.6)),
+        _v((-0.5, 0.25, -0.3)),
+        _v((0.5, 0.25, -0.3)),
+        _v((0.0, 0.45, -0.3)),
+    ]
+    main_body = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=body_verts,
+        subsections=[
+            carbin.SubSection("rubber_trim", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 3, 4, 5]),
+            carbin.SubSection("interior", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [6, 7, 8]),
+            carbin.SubSection("rubber_trim", 5, 4, (0, 1, 0, 1, 0, 1, 0, 1), [6, 7, 8]),
+        ],
+    )
+    stray_wheel = carbin.Section(
+        "steering_wheel001",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=body_verts[6:9],
+        subsections=[carbin.SubSection("interior", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    empty_main_int = carbin.Section("interior", (0, 0, 0), (0, 0, 0), (0, 0, 0), lod_vertices=[], subsections=[])
+
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": cp_int},
+        eye=(0.0, 0.35, 0.0),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        lod0_atlases=True,
+    )
+    place = forza2dsf.Placement(dy=0.0, dz=0.0)
+    base_interior = _minimal_kind1_interior()
+    fake_donors = types.SimpleNamespace(fresh=lambda _z: None)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(glass, "donor_library", return_value=fake_donors),
+        mock.patch.object(fm.AtlasCache, "get", return_value=(4, 4, bytes([128, 128, 128, 255] * 16))),
+    ):
+        car = types.SimpleNamespace(
+            name="SYNTH_OPEN_10", folder=Path(tmp), body=[main_body, stray_wheel, empty_main_int]
+        )
+        rep = ci.convert_interior(
+            None,
+            copy.deepcopy(base_interior),
+            car,
+            cf,
+            place,
+            b"\x01\x02\x03\x04",
+            (0.5, 0.5),
+            ci.CockpitOptions(cull=True, cull_resolution=64, mdxn_limit=0x2C0000, read_limit=None),
+            b"\x00\x00\x00\x01",
+            log=lambda _m: None,
+        )
+        assert rep["shell_lod"] == 1
+        assert rep["shell_sections"] == 1
+        assert rep["visibility"]["shell_before"] == 2  # body:interior and steering_wheel001 already excluded
+        assert rep["visibility"]["shell_after"] == 1  # hidden underbody tri culled, visible fender kept
+
+
+def test_collect_flat_colours_samples_main_atlas_for_shell():
+    """Main-carbin shell trims and badges have UVs in `nodamage.xds` (`atlases._main`),
+    not `_cockpit.carbin`'s `nodamage_LOD0.xds` (e.g. POR_911GT2_95 weatherstrip wipers)."""
+    from dsfforza.convert.cockpit import interior as ci
+
+    verts = [
+        carbin.Vertex((0.0, 0.8, -0.6), (0.25, 0.25), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.1, 0.8, -0.6), (0.25, 0.25), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.0, 0.9, -0.6), (0.25, 0.25), (0.0, 0.0), (0.0, 1.0, 0.0)),
+    ]
+    shell_body = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=verts,
+        subsections=[
+            carbin.SubSection("weatherstrip", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2]),
+            carbin.SubSection("badge", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2]),
+        ],
+    )
+    lod0_atlas = types.SimpleNamespace(get=lambda _f: (4, 4, bytes([255, 255, 255, 255] * 16)))
+    main_atlas = types.SimpleNamespace(get=lambda _f: (4, 4, bytes([12, 14, 16, 255] * 16)))
+    lod0_atlas._main = main_atlas
+    flat_map, _ = ci._collect_flat_colours(
+        [],
+        [shell_body],
+        [],
+        shell_ids={id(shell_body)},
+        used_shell_lods={1},
+        outside=lambda s: id(s) == id(shell_body),
+        classifier=fm.classify_cockpit,
+        families=(fm.NODAMAGE, fm.INTERIOR),
+        atlases=lod0_atlas,
+        car_settings={},
+        car_colours={},
+        wood_rgb=None,
+    )
+    assert flat_map[("body", 1, "weatherstrip", (0, 1, 0, 1, 0, 1, 0, 1))] == (12, 14, 16, 255)
+    assert flat_map[("body", 1, "badge", (0, 1, 0, 1, 0, 1, 0, 1))] == (12, 14, 16, 255)

@@ -193,10 +193,15 @@ def _interior_over(mdxn_size: int, read_size: int, opts: CockpitOptions) -> list
 
 @dataclass
 class CockpitOptions:
-    # TODO(fit, #507): shell_lod, headlights, atlas_format and atlas_weights are MDXN/resolution
-    # budget choices toward INTERIOR_MDXN_LIMIT (0x12D000).
-    shell_lod: int = 5  # main-carbin LOD for the outer body seen through the windows
+    # Forza's <_cockpit.carbin> (LOD 0) pairs with the exterior carbin's finest body
+    # (<_lod0.carbin> / main carbin LOD 1), never far-distance LOD 5 (~500 tris whose
+    # chords slice across gauges, fenders, pillars, and windscreens on 437/697 cars, #1035).
+    # Visibility-culling the LOD-1 shell against the cockpit drops ~88% of unseen shell
+    # triangles (median 16,660 -> 2,067 tris across 697 non-stub cars).
+    shell_lod: int = 1  # main-carbin LOD for the outer body seen through the windows
     shell: bool = True
+    # TODO(fit, #507): headlights, atlas_format and atlas_weights are MDXN/resolution
+    # budget choices toward INTERIOR_MDXN_LIMIT (0x12D000).
     # 147/703 cached cars (all FH1) carry headlight* sections in cockpit.carbin, 28 with
     # non-glass triangles visible from the eye; kept off by default so lights_LOD0 does not
     # take a third atlas family or keep 3-7k uncullable lights_glass tris (and kept skipped
@@ -386,6 +391,7 @@ def _collect_flat_colours(
     `Texturing.solid_uv(("flat",) + colour)` can never raise KeyError."""
     flat_map: dict[tuple, tuple[int, int, int, int]] = {}
     fallback_colours: set[tuple[int, int, int, int]] = {FLAT_DEFAULT}
+    shell_atlases = getattr(atlases, "_main", None) or atlases
     for s in (*sections, *shell, *chase_whole):
         is_shell = id(s) in shell_ids
         is_out = outside(s)
@@ -406,7 +412,8 @@ def _collect_flat_colours(
             ):
                 continue
             if (
-                FORCE_FLAT.match(sub.material)
+                is_shell
+                or FORCE_FLAT.match(sub.material)
                 or getattr(s, "flat", False)
                 or m.kind == "tiling"
                 or m.role == fm.TRIM
@@ -415,7 +422,7 @@ def _collect_flat_colours(
                 flat_map[key] = derived_flat_colour(
                     s,
                     sub,
-                    atlases,
+                    shell_atlases if is_shell else atlases,
                     car_settings,
                     car_colours,
                     outside=is_out,
@@ -731,7 +738,13 @@ def _merge_swap_up_sky(cur_sky: dict, current: list, swap_up_names: set[str], sw
 
 
 def _shell_plan(car, cf: CockpitFit, opts: CockpitOptions, log) -> tuple[list, list[int], set[int], int]:
-    """Select main-carbin outer shell sections and finest needed shell LOD."""
+    """Select main-carbin outer shell sections and finest needed shell LOD.
+
+    When a real LOD-0 cockpit is active (`cf.lod0_atlases`), Forza's `_lod0.carbin`
+    never includes cabin sections matching the 20-substring LOD-0 cabin allowlist
+    (`fm.is_cockpit_cabin`, FH1 0x82da03d0 / FM4 0x828f9c30), excluding stray main-carbin
+    `steering_wheel001` (5 cars) and duplicate `seatL`/`seatR` sections (11 cars).
+    """
     shell = []
     if opts.shell:
         skip = (
@@ -739,7 +752,13 @@ def _shell_plan(car, cf: CockpitFit, opts: CockpitOptions, log) -> tuple[list, l
             | {n.lower() for n in cf.shell_skip}
             | {p.name.lower() for poses in cf.needles.values() for p in poses.values()}
         )
-        shell = [s for s in car.body if s.name.lower() not in skip and not SHELL_SKIP.match(s.name)]
+        shell = [
+            s
+            for s in car.body
+            if s.name.lower() not in skip
+            and not SHELL_SKIP.match(s.name)
+            and not (cf.lod0_atlases and fm.is_cockpit_cabin(s.name))
+        ]
     shell_lods = sorted({sub.lod for s in shell for sub in s.subsections if sub.lod > 0})
     shell_ids = {id(s) for s in shell}
     shell_lod = opts.shell_lod
@@ -750,6 +769,78 @@ def _shell_plan(car, cf: CockpitFit, opts: CockpitOptions, log) -> tuple[list, l
         log(f"cockpit shell: LOD {shell_lod} closes the {closed}; trying LOD {shell_lod - 1}")
         shell_lod -= 1
     return shell, shell_lods, shell_ids, shell_lod
+
+
+def _strip_merged_cabin_shell(shell: list, car_body: list, lod: int, *, lod0_atlases: bool) -> list:
+    """Drop main-carbin `body`'s low-poly `interior`-technique subsections when a real
+    LOD-0 cockpit is active and `car.body`'s own `interior` section has 0 triangles at
+    `lod` (Forza merged the exterior-view cabin into `body`, e.g. POR_17_911GT3RSR_11;
+    absent from `_lod0.carbin`). Keeps legitimate exterior headrest/hatch `interior`
+    subsections on cars whose main `interior` section is populated."""
+    import copy
+
+    if not lod0_atlases or not shell or not lod:
+        return shell
+    has_main_interior = any(
+        len(carbin.sub_tri_array(sub))
+        for s in car_body
+        if s.name.lower() == "interior"
+        for sub in s.subsections
+        if sub.lod == lod
+    )
+    if has_main_interior:
+        return shell
+    out = []
+    for s in shell:
+        if s.name.lower() == "body":
+            subs = [sub for sub in s.subsections if sub.lod != lod or sub.material.lower() != "interior"]
+            if len(subs) != len(s.subsections):
+                s = copy.copy(s)
+                s.subsections = subs
+        out.append(s)
+    return out
+
+
+def _cull_shell(
+    shell: list[carbin.Section],
+    lod: int,
+    uncropped_sections: list[carbin.Section],
+    popup_names: set[str],
+    eyes: list[tuple],
+    resolution: int,
+) -> list[carbin.Section]:
+    """Visibility-cull the exterior shell at `lod` against stationary cockpit occluders
+    (excluding animated pop-up headlamp lids so raised-pod pockets stay visible) plus
+    the shell itself."""
+    from dsfforza.convert.cockpit.visibility import visible_triangles
+
+    occ = [s for s in uncropped_sections if s.name not in popup_names]
+    base = len(occ)
+    vis = visible_triangles([*occ, *shell], eyes, resolution, lods=[0] * base + [lod] * len(shell))
+    kept = {(si - base, ui): tris for (si, ui), tris in vis.items() if si >= base}
+    culled = cull_sections(shell, kept, lod=lod)
+    return [s for s in culled if any(sub.lod == lod and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
+
+
+def _prepare_shell(
+    car,
+    shell: list,
+    shell_ids: set[int],
+    lod: int,
+    native_trim_lods,
+    *,
+    lod0_atlases: bool,
+) -> tuple[list, set[int]]:
+    """Apply pre-native trim classification and strip merged exterior-cabin `body:interior`."""
+    if shell and lod and lod in native_trim_lods:
+        # Kind 1 still draws the exterior shell with its original atlas.
+        # Keep its colour classes separate from the native kind 0/2 mesh.
+        from dsfforza.convert import decals
+
+        tagged = decals.classified_body(car.body, car.folder, {lod})
+        shell = [new for old, new in zip(car.body, tagged, strict=True) if id(old) in shell_ids]
+    shell = _strip_merged_cabin_shell(shell, car.body, lod, lod0_atlases=lod0_atlases)
+    return shell, {id(s) for s in shell}
 
 
 def _popup_swap_report(cf: CockpitFit, current: list, swap_down_names: tuple[str, ...], kept_swap_up: set[str]) -> dict:
@@ -1185,6 +1276,10 @@ def convert_interior(
     sections = list(uncropped_sections)
     popup_open_mats = {n: popup_forza_matrix(p, place, 1.0) for n, p in popup_map.items()}
     shell, shell_lods, shell_ids, shell_lod = _shell_plan(car, cf, opts, log)
+    target_shell_lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
+    shell, shell_ids = _prepare_shell(
+        car, shell, shell_ids, target_shell_lod, native_trim_lods, lod0_atlases=cf.lod0_atlases
+    )
     culled_report = None
     if opts.cull:
         # From the head camera (cf.camera if overridden, else cf.eye) and a
@@ -1202,12 +1297,23 @@ def convert_interior(
             sections, visible_triangles_animated(sections, eyes, opts.cull_resolution, popup_poses)
         )
         culled_up = _cull_swap_up(
-            swap_up_raw, uncropped_sections, shell, shell_lod, swap_down_set, eyes, opts.cull_resolution
+            swap_up_raw, uncropped_sections, shell, target_shell_lod, swap_down_set, eyes, opts.cull_resolution
         )
         sections.extend(culled_up)
         after = sum(len(carbin.sub_tri_array(sub)) for s in sections for sub in s.subsections if sub.lod == 0)
         culled_report = {"triangles_before": before, "triangles_after": after}
         log(f"cockpit visibility: {after} of {before} triangles seen from the head")
+        if shell and target_shell_lod:
+            sh_before = sum(
+                len(carbin.sub_tri_array(sub)) for s in shell for sub in s.subsections if sub.lod == target_shell_lod
+            )
+            shell = _cull_shell(shell, target_shell_lod, uncropped_sections, popup_names, eyes, opts.cull_resolution)
+            shell_ids = {id(s) for s in shell}
+            sh_after = sum(
+                len(carbin.sub_tri_array(sub)) for s in shell for sub in s.subsections if sub.lod == target_shell_lod
+            )
+            culled_report.update(shell_before=sh_before, shell_after=sh_after)
+            log(f"cockpit shell visibility (LOD {target_shell_lod}): {sh_after} of {sh_before} triangles seen")
     else:
         culled_up = list(swap_up_raw)
         sections.extend(culled_up)
@@ -1282,11 +1388,13 @@ def convert_interior(
         **(dict.fromkeys(swap_down_names, cf.popup_swap.down_skin) if cf.popup_swap else {}),
     }
 
+    active_shell_ids = set(shell_ids)
+
     def outside(section) -> bool:
         """The parts of the car's outside the interior entry draws: the cockpit carbin's
         exterior sections (bonnet, A-pillars, mirrors, glazing; fm.is_cockpit_exterior),
         and the shell. Synthetic converter cabin pods (`dsf_*`) stay inside."""
-        if id(section) in shell_ids:
+        if id(section) in active_shell_ids:
             return True
         return not section.name.lower().startswith("dsf_") and fm.is_cockpit_exterior(section.name)
 
@@ -1297,21 +1405,8 @@ def convert_interior(
     # archive): each converted window takes the set of the one it matches best
     # (glass.InteriorGlass, glass.donor_library, #459).
     host_glass = glass.donor_library(stream)
-    ladder = [(cell, shell_lod) for cell in ([opts.decimate] if opts.decimate else DECIMATE_LADDER)]
-    if shell_lods and max(shell_lods) > shell_lod and not shell_closes(shell, max(shell_lods), cf):
-        ladder.append((ladder[-1][0], max(shell_lods)))
-    used_shell_lods = {
-        max((l for l in shell_lods if l <= sl), default=shell_lods[0] if shell_lods else 0) for _, sl in ladder
-    }
-
-    if shell and (levels := used_shell_lods & native_trim_lods):
-        # Kind 1 still draws the exterior shell with its original atlas.
-        # Keep its colour classes separate from the native kind 0/2 mesh.
-        from dsfforza.convert import decals
-
-        tagged = decals.classified_body(car.body, car.folder, levels)
-        shell = [new for old, new in zip(car.body, tagged, strict=True) if id(old) in shell_ids]
-        shell_ids = {id(s) for s in shell}
+    ladder = [(cell, target_shell_lod) for cell in ([opts.decimate] if opts.decimate else DECIMATE_LADDER)]
+    used_shell_lods = {target_shell_lod} if shell and target_shell_lod else set()
 
     car_settings = fm.shader_settings(car.folder)
     car_colours = parse_shader_colours(car.folder)
@@ -1383,7 +1478,7 @@ def convert_interior(
             atlases=atlases,
         )
 
-    def build_pass(t_cur, current_secs, lod_cur, shared_cur, host_left, cur_sky, shell_sky):
+    def build_pass(t_cur, current_secs, current_shell, lod_cur, shared_cur, host_left, cur_sky, shell_sky):
         drsp.children = list(original_children)
         child(texc, "DXTC").payload = dds_placeholder
         gloss = {}
@@ -1409,10 +1504,10 @@ def convert_interior(
             host_glass=host_left,
             sky_map=cur_sky,
         )
-        if shell:
+        if current_shell:
             cabin += forza2dsf.add_geometry(
                 builder_cur,
-                shell,
+                current_shell,
                 lod_cur,
                 place,
                 wheel=False,
@@ -1495,10 +1590,12 @@ def convert_interior(
     chase_current = chase_whole
     flats, swatches = {}, {}
     digital_report = None
-    for idx, (cell, shell_lod) in enumerate(ladder):
+    for idx, (cell, lod) in enumerate(ladder):
         is_last = idx == len(ladder) - 1
         current = [decimate_section(s, cell) for s in sections] if cell > 0 else sections
-        lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
+        cur_shell = [decimate_section(s, cell, lod=lod) for s in shell] if (cell > 0 and shell and lod) else shell
+        active_shell_ids.clear()
+        active_shell_ids.update(id(s) for s in cur_shell)
         # Planned for the head view alone: the chase cabin maps into those regions or draws
         # flat (chase.chase_flats) and resolves its swatches (chase.chase_swatches), so it
         # never costs the cockpit view resolution.
@@ -1511,7 +1608,7 @@ def convert_interior(
         if not is_last:
             mesh_tris = 0
             max_subs = len(animated) + (1 if digital_pre is not None else 0)
-            for sec, target_lod in (*((s, 0) for s in current), *((s, lod) for s in shell)):
+            for sec, target_lod in (*((s, 0) for s in current), *((s, lod) for s in cur_shell)):
                 for sub in sec.subsections:
                     if sub.lod == target_lod:
                         nt = len(carbin.sub_tri_array(sub))
@@ -1545,19 +1642,25 @@ def convert_interior(
                 p_builder, p_size, p_read, p_over, _, _, p_needles = build_pass(
                     t,
                     current,
+                    cur_shell,
                     lod,
                     shared_noglass,
                     None,
                     _zero_sky_map(current, 0),
-                    _zero_sky_map(shell, lod) if shell else {},
+                    _zero_sky_map(cur_shell, lod) if cur_shell else {},
                 )
                 if p_over:
                     attempts.append(
-                        {"decimate": cell, "shell_lod": lod if shell else None, "mdxn": p_size, "vehc_read": p_read}
+                        {
+                            "decimate": cell,
+                            "shell_lod": lod if cur_shell else None,
+                            "mdxn": p_size,
+                            "vehc_read": p_read,
+                        }
                     )
                     vertex_bytes = sum(len(b) for b in p_builder.buffers.values())
                     log(
-                        f"interior entry: {len(p_builder.subs)} submodels ({len(current)} cockpit sections, {len(shell)} shell "
+                        f"interior entry: {len(p_builder.subs)} submodels ({len(current)} cockpit sections, {len(cur_shell)} shell "
                         f"sections at LOD {lod}, {len(p_needles)} needles), {vertex_bytes // 1024} KiB vertices, "
                         f"{len(p_builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {p_size:#x}, "
                         f"VEHC read {p_read:#x} ({'; '.join(p_over)}, retrying)"
@@ -1589,7 +1692,7 @@ def convert_interior(
         host_left = host_glass.fresh(place.point(cf.eye)[2])
         cur_sky, shell_sky, chase_sky = _trace_cockpit_skies(
             current,
-            shell,
+            cur_shell,
             lod,
             chase_current,
             cockpit_occluders=cockpit_occluders,
@@ -1601,12 +1704,14 @@ def convert_interior(
             want_chase=chase is not None,
         )
         builder, size, read_size, over, digital_report, binding, needle_subs = build_pass(
-            t, current, lod, mats.shared, host_left, cur_sky, shell_sky
+            t, current, cur_shell, lod, mats.shared, host_left, cur_sky, shell_sky
         )
-        attempts.append({"decimate": cell, "shell_lod": lod if shell else None, "mdxn": size, "vehc_read": read_size})
+        attempts.append(
+            {"decimate": cell, "shell_lod": lod if cur_shell else None, "mdxn": size, "vehc_read": read_size}
+        )
         vertex_bytes = sum(len(b) for b in builder.buffers.values())
         log(
-            f"interior entry: {len(builder.subs)} submodels ({len(current)} cockpit sections, {len(shell)} shell "
+            f"interior entry: {len(builder.subs)} submodels ({len(current)} cockpit sections, {len(cur_shell)} shell "
             f"sections at LOD {lod}, {len(needle_subs)} needles), {vertex_bytes // 1024} KiB vertices, "
             f"{len(builder.indices)} indices, cluster cell {cell * 1000:.0f} mm: MDXN {size:#x}, "
             f"VEHC read {read_size:#x}" + (f" ({'; '.join(over)}, retrying)" if over else "")
