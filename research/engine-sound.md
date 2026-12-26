@@ -1,6 +1,6 @@
 # Engine sound: giving ports their own Forza engine
 
-Updated 2026-12-21. See “Electric and hybrid cars” for the shared motor event (#497) and “FM4 DLC cars” for FM4 VFS mount priority (#495).
+Updated 2026-12-26. See “FM4 listener balance” (#497), “Wwise RTPC interpolation” and “Original HT handoffs” (#571).
 
 Can a ported car sound like its Forza self instead of borrowing a vanilla
 DSF car's engine? Yes. Forza's engine loops can be swapped into a vanilla
@@ -469,15 +469,83 @@ the report's 0.01 dB precision. The Volt's largest error was 0.029 dB.
 The interior A path retained its -6 dB offset and all B paths matched
 the exterior reference. Every layer volume RTPC was zero.
 
-Two level questions remain on #497. The harmonic multiplier at +0x3130
-and the motor's virtual mix terms above have no demonstrated common
-factor. Even the Follow CMT gain alone differs by 6.02 dB (0.4 vs 0.8)
-between the CT200h and CR-Z. The bank comparison therefore cannot
-predict the motor-to-petrol balance at the listener. Across cars, the
-motor-only path has a 0 dB reference while hybrids inherit the petrol
-offset. Compare isolated motor output at matched RPM, load and camera
-against vanilla DSF before drawing conclusions about overall loudness.
-The combined sweep RMS below includes petrol on hybrids.
+### FM4 listener balance (#497, confirmed-static)
+
+The harmonic multiplier at `+0x3130` is a distance-ranking gain. The
+constructor stores unity (`0x82a83adc`, `0x82a83d80`). The focus branch
+(`record+0x209 != 0`, `0x822e723c..7340`) writes rank zero. Other cars
+use a distance metric with angular weighting (`0x822e7388..7418`).
+`0x82336dc8..6f7c` takes the largest of the four emission limits.
+`Media/audio/AudioEngineConfig.xml` sets intake, ambient, exhaust L/R
+to 4, 4, 4, 0 and `maxAdditionalCars` to 1. The code uses runtime getters.
+
+At `0x82336f80..7004` a count within the limit leaves the gain alone.
+Otherwise the call through `0x82dc370c`, virtual `+0x18` (table
+`0x82005d74`, function `0x82376ae0`), returns 1 for rank ≤ 0. For
+positive rank it reads `M[i]` at `+0x42cc + 0x24*i` and returns
+`sqrt(1 - M[rank]/M[limit])` when `0 < M[rank] <= M[limit]`, else 0.
+Within the additional-car range `0x8230b830..b860` limits the change
+to `0.75 * dt` per update. Outside it the target is assigned directly.
+Thus a normally initialized focus car stays at 1. The product with
+GlobalCarVolume at `0x82337080..7090` is a runtime mix term.
+
+The global mixer at `0x82dc3728` uses vtable `0x82007dac`
+(`0x828bfd88`). The engine fields are bound at `0x828c1104..116c`
+and read from the same XML.
+
+| Virtual | Implementation | Result |
+|---|---|---|
+| +0x150 | 0x822d4e48 | `[+638] * [+568]` (hex offsets) |
+| +0x158 | 0x82342d48 | `[+638] * ([+640] ? [+568] : [+56c])` |
+| +0x174 | 0x82370328 | +0x574, gamePlayerEngine = 0.6 |
+| +0x178 | 0x822c4f30 | +0x578, gameOpponentEngine = 1.0 |
+| +0x2fc | 0x828b7ab8 | Shot record, stride 0x30 |
+
+The Shot parser (`0x828b64e8..6550`) binds +0x20, +0x24, +0x28 and
++0x2c to `engIntakeVolume`, `engAmbientVolume`, `exhaustVolume` and
+`opponentVolume`. Shot index −1 at record +0x204 skips the lookup.
+Trace the harmonic calls at `0x82337184..7220` and `0x82337cfc..7d78`
+against the motor at `0x82353a50..3b98`. Both focus paths use
+`+0x150 × +0x174`. The motor shares Shot +0x24 with EngineAmbient.
+For opponents the harmonic uses `+0x158 × +0x178` and Shot +0x2c,
+the motor `+0x158 × +0x174` and Shot +0x24. The configured engine
+factors alone therefore contribute `20 log10(0.6/1.0) = −4.44 dB`
+to opponent motor relative to harmonics. The harmonic-only +0x4564
+(`0x82337a40..7a5c`) is the shift boost. `0x82a7f5fc..f674` loads
+`ShiftVolBoost{Up,Down}{Pct,Time}` for `0x82337098..7180`.
+Both percentages are 1.0 in all six ETs below.
+
+The normal harmonic listener read (`0x82337c9c..7cd8`) multiplies the
+emission curve by its mode/view entry. The alternate path at
+`0x82337c74..7c98` fixes the view to Cockpit (word index 0xed8).
+The parser binds EngineAmbient and ExhaustL at +0x3b44 and +0x3b48
+(`0x82a77d94..7dd8`, `0x82a78038..80ec`), with mode stride 0x420
+and view stride 0x10. Compare the separate motor entry above.
+Mode names start at `0x82d8ac7c`, views at `0x82d8ad88`.
+
+Read `Listener/{Basic,Advanced}/{Front,Follow,Cockpit}` in disc 1
+`CarModelTuning.zip` and the Limited Collector's Edition CMTs (CR-Z
+and Roadster agree with disc). Triples follow that view order.
+The last two columns are `20 log10(motor / harmonic)` in dB. The EV
+columns compare settings only, since their petrol groups are disabled.
+
+| Mode and car | Motor | EngineAmbient | ExhaustL | vs ambient | vs exhaust |
+|---|---|---|---|---|---|
+| Basic CT200h, Prius | .6/.4/.9 | .5/.4/.58 | .3/1/.47 | +1.58/0/+3.82 | +6.02/−7.96/+5.64 |
+| Basic CR-Z | .8/.8/.8 | .8/.8/.8 | .8/.8/.8 | 0/0/0 | 0/0/0 |
+| Basic Volt | .5/.5/.8 | .8/.8/.8 | .8/.8/.8 | −4.08/−4.08/0 | −4.08/−4.08/0 |
+| Basic Leaf | .6/.6/1 | .8/.8/.8 | .8/.8/.8 | −2.50/−2.50/+1.94 | −2.50/−2.50/+1.94 |
+| Basic Roadster | .7/.7/1 | .8/.8/.8 | .8/.8/.8 | −1.16/−1.16/+1.94 | −1.16/−1.16/+1.94 |
+| Advanced CT200h, Prius, CR-Z, Volt | .8/.8/.8 | .85/.8/.85 | .85/.8/.85 | −.53/0/−.53 | −.53/0/−.53 |
+| Advanced Leaf, Roadster | .8/.8/.8 | .8/.8/.8 | .8/.8/.8 | 0/0/0 | 0/0/0 |
+
+In Basic Follow the CT200h and CR-Z have the same motor/ambient
+ratio despite their different motor gains. Their motor/exhaust ratios
+differ by 7.96 dB. No single bank offset preserves all views. The
+converter keeps the common pre-listener reference. The motor-only
+path uses a 0 dB reference while hybrids inherit the petrol offset.
+Listener balance still needs unmuted captures at matched RPM, load
+and camera. The combined sweep RMS below includes petrol on hybrids.
 
 ### Conversion to DSF
 
@@ -766,7 +834,8 @@ Decoded from `Driver.exe` (PC 1.04) and `WWiseDefault.pck`:
   `y > 0`. Inverse: `y = sign(dB) * 96.3 * (1 - 10^(-|dB| / 20))`. Implemented in
   `wwise_bank.db963_to_db` / `db_to_db963`.
 - **`AkCurveScaling_db_255` (`scaling=1`, Layer crossfades):** `Driver.exe 0x00c857b0`:
-  `dB255(y) = (20 * log10(y / 255) + 96.3) * (255 / 96.3)`, i.e. linear amplitude `y / 255`.
+  `dB255(y) = (20 * log10(y / 255) + 96.3) * (255 / 96.3)` for positive table
+  indices, with zero mapped to zero. See the voice calculation below.
 - **`Sound.volume` (`init[0]`):** loaded as signed `int16` in tenths of dB
   (`round(vol * 10)`, `0x00c7b6b0 -> 0x00c7aa30`), read back as `movsx * 0.1` (`0x00c87f45`),
   with **no clamping on load**.
@@ -792,6 +861,137 @@ Decoded from `Driver.exe` (PC 1.04) and `WWiseDefault.pck`:
 - **FX (`0x690003`, `AKPLUGINID_PARAMETRICEQ`):** `vehicle_engineload` RTPCs `param=1, 6, 11`
   (`scaling=2`, `-90.22 -> 0.0` = `-24 -> 0 dB`) drive Parametric EQ Bands 1, 2 and 3 Gain;
   `OutputLevel` (+48) is `0.0 dB` on 732/732 instances.
+
+### Wwise RTPC interpolation (#571, #497, confirmed-static)
+
+In PC 1.04, `Driver.exe` at `0x00c65970..65a78` scans 12-byte
+`(float x, float y, u32 interp)` points. Outside the range it holds
+the endpoint. Exact matches return the first matching knot's y.
+Between knots, use the **lower** knot's type and the single-precision
+fraction `t = (x - x0)/(x1 - x0)`. Type 4 does the full linear blend
+with SSE scalar floats at `0x00c659f2..65a19`. Type 9 holds y0 up
+to the next knot (`0x00c65a1f..65a29`). The call at `0x00c65a5e`
+dispatches through `0x00c678b0` and the nine entries at `0x00c67b04`.
+The other curves finish `y0 + weight * (y1 - y0)` on the x87 stack
+and store a float.
+
+`0x00c54917..492b` passes 333 twice and mask 0xff.
+`0x00c674d0..75c4` binds three functions over [0, 1].
+`0x00c85600` computes the step in double precision and stores each
+result as float. At `u = i/332`, i = 0..332, the samples are
+
+- P at +8, `u^1.41` (`0x00c85740`, double at `0x00ea7020`,
+  power routine `0x00c2cf30`).
+- R at +0xc, `1 - sin((1-u) * 1.5707963705062866)`
+  (`0x00c85750`, double at `0x00de3010`, the float32 value of π/2).
+- C at +0x10, `u³` (`0x00c85930`, integer exponent 3).
+
+Below, P, R and C mean table lookups. `0x00c856e0` truncates the
+scaled index `332*u` and blends adjacent floats by its fractional
+part. Reflected arguments round to float before the lookup.
+
+| ID | Name | Weight | Dispatch address |
+|---|---|---|---|
+| 0 | Log3 | 1 − C(1−t) | 0x00c679bf |
+| 1 | Sine | 1 − R(1−t) | 0x00c6798b |
+| 2 | Log1 | 1 − P(1−t) | 0x00c67957 |
+| 3 | InvSCurve | (1−R(1−2t))/2 below ½, (1+R(2t−1))/2 otherwise | 0x00c67a7a |
+| 4 | Linear | t | 0x00c678c9 |
+| 5 | SCurve | R(2t)/2 below ½, 1−R(2−2t)/2 otherwise | 0x00c679f3 |
+| 6 | Exp1 | P(t) | 0x00c678eb |
+| 7 | SineRecip | R(t) | 0x00c6790f |
+| 8 | Exp3 | C(t) | 0x00c67933 |
+| 9 | Constant | 0 in the open interval | 0x00c65a24, before dispatch |
+
+Scaling follows interpolation. The scaling 2 table has 333 entries
+over the float endpoints ±96.3 (`0x00c676e7..771e`, `0x00c85800`).
+`0x00c65a8c` calls the clamped lookup at `0x00c858d0`.
+Layer associations pass **scaling 1** at `0x00c8be79..be84`,
+stored at table +8 by `0x00c6823f..824a`. The initial and live
+reads at `0x00c8bc28` and `0x00c8b6a5` go through the same evaluator.
+`0x00c65a9e` interpolates a **256-entry** table
+(`0x00c67693..76ba`, `0x00c857b0`) sampled at integers 0..255.
+
+For a single layer fade, let m be that scaled value times the float
+reciprocal of 255 (`0x00dea50c`). `0x00c758f0..75994` multiplies
+mute ratios, caps the voice at 0 dB (`0x00c7594c..75954`), then
+stores `(min(0, voiceDB) + 96.3) * m - 96.3` in single precision.
+A rising Sine 0→255 gives 180.31224 at halfway. After scaling this
+gives −3.01032 dB on a capped voice and −8.82276 dB on a −6 dB voice.
+Thus multiplying PCM by the raw fraction alone misses an interaction
+with voice level. The preview still treats a zero fade as silent and
+uses ideal dB-to-amplitude conversion. It does not simulate the final
+bus, spatial processing or the game's control update cadence.
+
+**Offline checks.** The 150 vanilla vehicle banks contain point IDs
+0, 1, 2, 4, 5, 6, 7, 8 and 9 across node RTPCs, layer RTPCs and
+associations. ID 3 has a dispatch entry but no observed point.
+All 122 eligible templates have both 1 and 7 in Player Exterior RPM
+fades. `curve_at_many` now evaluates the stored types. The sweep uses
+each distinct float RPM and passes exact indices to the mixer. The
+converter retains its existing linear coordinate maps and template
+RMS reference, including the analytic scaling 2 conversion.
+
+Emulating the 1.04 x86 functions with a stand-in allocator reproduced
+all 1,588 table floats and all 26,580 rising/falling probes (1,329
+per direction per ID). On vanilla 182, 176, 250 and 179 and rebuilt
+FM4 Carrera GT, Charger SRT8 and CR-Z banks, compare each distinct
+curve at its knots, three interior fractions and both outer clamps.
+All 11,247 raw, 1,330 scaling 1 and 1,486 scaling 2 probes agreed at
+float precision. Replacing the interpolator, volume lookup and voice
+dB calculation by emulated calls also gave identical 30-sample sweep
+probes on all seven banks. Volt 250 has no embedded loops and gives
+silence. The CR-Z uses donor 179. These checks cover the offline
+calculation only, without a live game recording.
+
+### Original HT handoffs (#571, confirmed-static)
+
+FM4 `0x823395f0..3971c` and FH1 `0x82bc4ed8..5004` use the same
+0x20-byte records, with volume at +4, minimum at +8 and maximum at
++0x10. The previous maximum at −0x10 and next minimum at +0x28 come
+from the **original neighbors**, even if their volumes are zero.
+The first record uses 0 for the previous maximum and the last uses
+32000 for the next minimum. For a multi-loop group the branches are
+
+1. Outside [minimum, maximum], the recording is inactive.
+2. Below the previous maximum, use `t = (rpm - minimum)/(previous_max - minimum)`.
+3. Otherwise, above the next minimum, use `t = (maximum - rpm)/(maximum - next_min)`.
+4. Otherwise the weight is 1.
+
+Both fades use `3.3219292163848877 * log10(1 + t)`. The float
+multipliers are at FM4 `0x82000de4` and FH1 `0x8213b144`.
+The calls at `0x823396e4` and `0x82bc4fcc` go to `0x822f8990`
+and `0x82a80d08`, which multiply the natural log by the double
+0.4342944819032518 (`0x82079540` and `0x820d8110`). The callers
+round to single precision before multiplying by the fade constant,
+then apply loop volume and emission gain. Halfway gives 0.584963.
+This describes the source data. The DSF banks still use DSF curves.
+
+- The Porsche Expansion Pack's `10N2_CGT_292_{EngAmb,Exh}_HT.xml`
+  mutes index 14 (8340 RPM). #651 already excludes it. Both final
+  recordings on donor 182 are index 13 (7577 RPM). At the ET redline
+  of 8550 the source still uses the muted neighbor's minima 7234 and
+  7534 against maxima 18584 and 13384, predicting 0.914 and 0.869.
+  The converted curves hold 255 there. This predicts no terminal gap.
+- In `8N1_SRT8_EngAmb_HT.xml` the muted 729 RPM recording ends at
+  900. The first active loop starts at 806, so FM4 gives 0.749 at
+  the Charger's 870 RPM idle. The L3 `8N3_PanozGTLM_Exh_HT.xml`
+  starts with (min, recording, max, volume) of (500, 1915, 2438, .50)
+  and (2188, 2710, 3120, .80). The source handoff is 2188–2438 RPM.
+  The rebuilt donor 176 B0 fade spans 1915.06–2710.04 RPM.
+  `_idle_overlap` does not apply because 2438 exceeds 1915.
+
+**Headroom (offline).** In the cached 721-car `dngvehicles.json`,
+718 cars have 11,346 petrol slots in `forza_sound.sets.*.loops`.
+Subtract `wav_rms_db` from `target_eff_db` per petrol slot, using
+the report's hundredths of a dB. The excess above the 0 dB ceiling
+exceeds 1 dB on 364 slots across 138 cars. The largest is 6.94 dB
+on `FER_360_99`. Subtracting `effective_db` instead gives the same
+counts. `_apply_volume_mix` limits ordinary petrol voices independently,
+so two neighbors can lose different amounts. A common limit could
+reduce overall level. It needs separate evaluation, as do preserving
+retained adjacent HT intervals and representing DSP/GlobalCarVolume
+as dynamic RTPCs instead of recording-RPM samples.
 
 ### Forza mixer maths (confirmed-static)
 
