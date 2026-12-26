@@ -1498,6 +1498,98 @@ same-metallic pairs, `paint.apparent`, `LIGHT_REF = 2.13`, 6-pass
     with crisp panel lines and badges. `MIT_LancerEvoVIGSR_99` [0]
     (`#ffffff`) unchanged.
 
+### Grazing reflection curve and `MetalScale` transmission (#733)
+
+Even with section 8's Schlick diffuse transmission and section 9's
+uniform diffuse ceiling, hardcoded `g_hCustomFresnelPower = 1.0` caused
+GPCH 26's additive reflection term
+`0.5647115 * 3 * max(0.025, (1 - mu)^p - 0.5)` to overshoot Forza's
+Schlick clearcoat `0.9 * (F0(n) + (1 - F0(n)) * (1 - mu)^5)` by
+`+0.1527..+0.1852` across `mu = N·E = 0.20..0.30` (chase-view sloping
+roofs and rear hatches), pushing `#ffffff` and `#fcfcfc` back past
+Reinhard white `W = 5.0` at unit environment (`e·Y709 = 5.938` and
+`5.653` under 6-pass `uniform_panel` at `env = 1.0, La = 0.2`). In
+addition, excluding `MetalScale > 0` from `_transmitted_finish` left
+bright metallic whites (`TOY_RAV4Sport_04 [0, 1]`, `VW_Beetle_04 [4, 5]`)
+without grazing transmission (`e·Y709 = 9.286 / 9.124` on RAV4).
+
+#### Derivation (`paint.custom_fresnel_power`, confirmed-static)
+
+Project Forza's Schlick clearcoat onto GPCH 26's reflection curve in
+projected-area (`N·E`) weighted L2 over `mu in [0, 1]` (matching
+`two_tone_power` and `broad_lobe`), optimised over the positive numeric
+search bracket `[0.02, 4.0]` (matching `two_tone_power`'s `0.02` lower
+bound; GPCH 26's `pow_sat_pp` accepts any positive finite float):
+
+```text
+cfp(n) = argmin_{p in [0.02, 4.0]} integral_0^1 mu * [
+    0.5647115 * 3 * max(0.025, (1 - mu)^p - 0.5)
+    - 0.9 * (F0(n) + (1 - F0(n)) * (1 - mu)^5)
+]^2 dmu
+```
+
+For `0 < FresnelScalar <= 1`, `FresnelScalar / 0.9` scales both GPCH 26's
+`g_hCustomReflectionAmount` and Forza's Schlick reflection equally and
+cancels out identically, leaving a function of `FresnelIndex` alone (at
+`FresnelScalar == 0`, reflection is zero regardless of power).
+Substituting `x = 1 - mu` splits the integrand at the kink
+`x0 = 0.525^(1/p)` into exact closed-form polynomials, strictly unimodal
+on `[0.02, 4.0]` for all `F0 in [0, 0.99]`.
+
+- For `Normal.xml`'s `n = 1.55`, `cfp(1.55) = 1.4348` (`1.435` rounded to
+  three decimals), halving `N·E`-weighted reflection RMSE from `0.0588`
+  to `0.0271` and cutting mid-grazing overshoot at `mu = 0.30 / 0.25 / 0.20`
+  from `+0.1527 / +0.1780 / +0.1852` to `-0.0177 / +0.0286 / +0.0598`.
+- Across `n >= 1.0`, `cfp(n)` decreases monotonically from `1.601`
+  (`n = 1.0`) through `1.435` (`n = 1.55`) and `0.940` (`n = 2.455`) to
+  `0.112` on FM4 `BEN_PMContinental_11` (`n = 7.0`, `F0 = 0.5625`,
+  `RMSE = 0.1623`).
+- **Grazing energy-conservation check** (`paint_model.uniform_panel`,
+  worst-case sunlit normal, `env = 1.0`, `La = 0.2`, excluding narrow
+  glint `(R·E)^1500`): `#ffffff` drops `5.938 -> 4.935 < 5.0` and
+  `#fcfcfc` drops `5.653 -> 4.674 < 5.0` across all `mu in [0, 1]`.
+- **`MetalScale > 0` (`TwoToneScale == 0`) transmission:** Forza's body
+  shaders (`FH1 0x7a3e8`, `FM4 0x16600`) apply `(1 - fr)` *after*
+  `MetalColor` blending, and `paint.py` does not use `Tint3` for
+  `MetalColor` when `TwoToneScale == 0`. Allowing `MetalScale > 0` with
+  `TwoToneScale == 0` and valid `0 <= FresnelScalar <= 1, FresnelIndex > 0`
+  into `_transmitted_finish` gives all 56 such picked finishes on 23 cars
+  the same Schlick grazing transmission (`TOY_RAV4Sport_04 [0, 1]`:
+  `e·Y709` `9.286 / 9.124 -> 4.935 / 4.529`; `VW_Beetle_04 [4, 5]`:
+  `8.751 / 8.935 -> 3.548 / 3.996`) and deduplicates RAV4 sequences
+  10–14 back into 1–5 (11 distinct finishes `[1..9, 15, 18]`), leaving
+  zero single-pigment or `MetalScale` finishes above `W = 5.0` across
+  all 4,195 picked finishes on 721 cars (`362 -> 1`, the sole remaining
+  case being the two-tone flip `TVR_Sagaris_05 [7]` at `mu = 0.0`,
+  `5.044`, whose `Tint3` encodes the flip colour).
+- **Shader interactions:** `FORZA_Decal_LOD1` (`decal_shaders.py`)
+  already reads `g_hCustomFresnelPower` and activates `liveBody`
+  transmission on `g_fresnelpower == 5`, so body decals match GPCH 26
+  automatically; `shows()` is diffuse-only (no reflection); GPCH 14
+  traffic ignores `g_hCustomFresnelPower` (hardcoded `cfp = 1`) and
+  inherits the transmitted tints. Darker scene adaptation (`La < 0.2`),
+  bright sky reflections (`env > 1`), and narrow sun glints `(R·E)^1500`
+  are engine-level ClearDay behaviour shared with vanilla white cars.
+- **Confirmed-runtime & offline render_compare:**
+  - Offline `render_compare diff` (`out/rc/paint-733`, 5 FH1 cars):
+    `FOR_FocusRS500_10` (satin `FresnelScalar = 0.0`, `MetalScale = 1.0`)
+    renders identically (`0%` diff); `TOY_RAV4Sport_04` (`body` up to `31%`),
+    `FER_F40_87` (`body` up to `27%`), `NIS_370Z_10` (`body` up to `9%`),
+    and `MIT_LancerEvoVIGSR_99` (`body` up to `3%`) change exclusively on
+    `body` grazing surfaces toward the Forza reference with zero unintended
+    region changes.
+  - Paired headless VM ClearDay runs `vm1-20261226-015213` (before) vs
+    `vm1-20261226-022351` (after), probing `MIT_LancerEvoVIGSR_99 [0]`
+    (`#ffffff`), `TOY_RAV4Sport_04 [0]` (`#fffff5`, `MetalScale = 0.03`),
+    `FOR_FocusRS500_10 [0]` (satin control), and vanilla `224 [0]` (white
+    control) in matched `chase` and `deck` views: on `TOY_RAV4Sport_04 [0]`
+    chase, the grazing roof strip drops from blown-out `(235, 233, 224)` /
+    `(238, 236, 230)` (`L* = 92.3..93.4`) to crisp shaded pearl white
+    `(207, 206, 193)` / `(223, 222, 215)` (`L* = 82.5..88.4`, `ΔL* = -5.0..-10.5`);
+    on `MIT_LancerEvoVIGSR_99 [0]` chase, the grazing roof tightens from
+    `(225, 222, 217)` (`L* = 88.57`) to `(221, 219, 214)` (`L* = 87.43`);
+    `FOR_FocusRS500_10 [0]` and vanilla `224 [0]` are visually unchanged.
+
 ## Fitted-rule audit (updated for #414 and #733)
 
 Every rule and constant of `convert/paint.py`, against AGENTS.md "Rules come from data,
@@ -1508,16 +1600,19 @@ numeric, budget, tooling).
 
 | Rule | Value | Class | Why it stays | Issue |
 | --- | --- | --- | --- | --- |
-| `g_hCustomFresnelPower` | 1.0 | choice | matches GPCH 14's hardcoded linear reflection term `max(0.025, 0.5 - N.E)` (890 of 946 vanilla entries); on GPCH 26 alone, area-weighted L2 against Forza's Schlick (`n = 1.55`) is `1.44` (RMSE `0.027` vs `0.059`) | none |
 | The grade without the game (`GRADE_FIT`, `src/dsfforza/data/paint_grade.json` monotone neutral diagonal) | | fitted (offline fallback only) | used only when DSF's `media/SfxMisc.fchunk` is unavailable (CI / offline); ClearDay's 16³ LUT is a copyrighted game asset that cannot be shipped in the repo. Restricted to the densely sampled monotone neutral diagonal `[i, i, i]` in #811 (0 floor collapses across 4,204 finishes; real builds read `SfxMisc.fchunk`) | #811 (resolved) |
 
 ### Derived or choice (kept)
 
 - **Section 9:** section 8's diffuse bound extended to the uniform-patch
   Reinhard white point, six filtered inputs to each factor of the bloom product,
-  and highlight-range mapping above `0CFF7616` bright-pass onset
+  highlight-range mapping above `0CFF7616` bright-pass onset
   (`highlight_bounds`: `[Y_onset, 1] -> [Y_onset, W_ref]` along the swatch's
-  linear hue ray, zero fitted parameters; #810).
+  linear hue ray, zero fitted parameters; #810), derived `custom_fresnel_power`
+  (exact `N·E`-weighted L2 projection of GPCH 26's reflection curve onto Forza's
+  Schlick clearcoat over the positive numeric search bracket `[0.02, 4.0]`;
+  `n = 1.55 -> 1.435`, halving reflection RMSE `0.0588 -> 0.0271`), and
+  `MetalScale > 0` (`TwoToneScale == 0`) Schlick transmission (#733).
 - **Section 7:** the 16 SPSP limit, prefix in factory colour order, albedo at the
   first clipped bright-pass or grade signal in sunlight, zero broad highlight when
   both Forza amounts are zero, `broad_lobe` (L2 projection of Forza's `B2 + B3` onto
@@ -1583,7 +1678,11 @@ shader, which DSF Enhanced leaves alone.
 - Broad highlight `B3` sky-axis residual (section 7): DSF's `GLOBAL_Chassis` shader has
   only one sun-aligned lobe zeroed by PSSM, so the component of Forza's upward `B3` lobe
   orthogonal to `L_spec` (and active in shadow) has no DSF counterpart.
-- Section 8 bounds diffuse and restores transmission. DSF still adds its
-  own reflected scene, which can saturate the bright pass.
+- Section 8 and 9 bound diffuse, restore Schlick transmission (including
+  `MetalScale > 0` with `TwoToneScale == 0`), and project GPCH 26's
+  `g_hCustomFresnelPower` onto Forza's Schlick reflection so unit-environment
+  white finishes stay below `W = 5.0` at every `N·E in [0, 1]`. Darker
+  adaptation (`La < 0.2`), bright sky reflections (`env > 1`), and narrow
+  glints remain engine-level ClearDay behaviour shared with vanilla cars.
 - The upload transfer and reflection scaler are known. The path from database
   colour to the input of the upload is still only partly traced.
