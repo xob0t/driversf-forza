@@ -1748,7 +1748,7 @@ def _package_plates(build, chosen, texts, logo, pool, *, isos=None):
         unnamed = [car for car in missing if car["media"] not in texts]
         if unnamed:
             texts.update(gui.car_texts(unnamed, isos))
-        fresh = gui.standalone_nameplates(missing, texts, overrides, logo, pool=pool)
+        fresh = gui.standalone_nameplates(missing, texts, overrides, logo, isos=isos, pool=pool)
         plates.update({m: (plate.source, _png_bytes(plate.image)) for m, plate in fresh.items()})
     return plates
 
