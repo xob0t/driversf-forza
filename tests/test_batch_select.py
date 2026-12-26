@@ -6,6 +6,7 @@ import argparse
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from dsfforza.build import port_batch
 
@@ -39,6 +40,38 @@ def test_named_cars_keep_their_order_and_game():
         requests, named = port_batch.selection_requests(_args(car=["BMW_M3_08@fm4"], list=[listed]), CARS)
     assert named
     assert requests == [("BMW_M3_08", "FM4"), ("NIS_GTR_12", "FH1"), ("AUD_R8_08", None)]
+
+
+def test_empty_explicit_selection_never_expands_to_the_roster():
+    with tempfile.TemporaryDirectory() as tmp:
+        listed = Path(tmp) / "cars.txt"
+        listed.write_text("# nothing selected\n", encoding="utf-8")
+        for args in (_args(list=[listed]), _args(fm4_dlc_cars=True)):
+            with mock.patch.object(port_batch, "dlc_requests", return_value=[]):
+                try:
+                    port_batch.select(args, CARS, Path(tmp), {})
+                except SystemExit as error:
+                    assert "no cars" in str(error)
+                else:
+                    raise AssertionError("empty explicit selection accepted")
+
+
+def test_mixed_selection_expands_only_the_dlc_tail():
+    args = _args(car=["BMW_M3_08"], fm4_dlc_cars=True, cache=None, exclude=None, diverse=None, max=None)
+    base, dlc = _pick("BMW_M3_08"), _pick("POR_959_87")
+    for found in ([], [dlc]):
+        with (
+            mock.patch.object(port_batch, "dlc_requests", return_value=[(p.media, None) for p in found]) as requests,
+            mock.patch.object(port_batch, "describe_cars", return_value=[base, *found]) as describe,
+            mock.patch.object(port_batch, "dlc_slots", return_value=found) as slots,
+        ):
+            assert port_batch.select(args, CARS, Path("game"), {}) == [base, *found]
+            requests.assert_called_once_with(CARS)
+            assert describe.call_args.args[1] == [(p.media, None) for p in [base, *found]]
+            if found:
+                slots.assert_called_once_with(found)
+            else:
+                slots.assert_not_called()
 
 
 def test_without_names_the_roster_by_name_of_the_game():
