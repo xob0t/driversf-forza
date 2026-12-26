@@ -1161,7 +1161,7 @@ def support(points) -> tuple[float, float]:
 
 
 def shared_grid(
-    members: dict[int, tuple[tuple[float, float], int]], span: tuple[float, float]
+    members: dict[int, tuple[tuple[float, float], int]], span: tuple[float, float], *, references=()
 ) -> dict[int, list[float]] | None:
     """x points for the pitch curves of loops crossfaded in one layer. members: Sound ->
     ((a, b) where its crossfade is above 0, its curve's point count, fixed by the template).
@@ -1170,9 +1170,9 @@ def shared_grid(
     1200 * log2(x / R) by an amount that depends only on the two x values, not on R. Loops that
     play together therefore stay in tune with each other wherever their curves share the same x
     points, as every vanilla set's curves do (one x grid per set). Here they share the knots
-    (span ends, crossfade ends, which are the loops' recording rpms) and the points added
-    between knots, so they agree everywhere both are heard, and each is exact at its own and
-    its neighbours' recording rpm. Points are added where the largest log step remains, as long
+    (span ends, crossfade ends and any required recording RPMs) and the points added
+    between knots, so they agree everywhere both are heard. Points are added where
+    the largest log step remains, as long
     as every loop heard there has a point to spare. Leftover points go below the loop's range
     (x the game never sends while it is heard). None if a loop's knots don't fit its count."""
     v_min, v_top = span
@@ -1182,7 +1182,9 @@ def shared_grid(
         a, b = max(a, v_min), min(b, v_top)
         if a < b:
             heard[sid] = (a, b)
-    raw = sorted({v_min, v_top} | {x for ab in heard.values() for x in ab})
+    raw = sorted(
+        {v_min, v_top} | {x for ab in heard.values() for x in ab} | {r for r in references if v_min < r < v_top}
+    )
     knots = [x for k, x in enumerate(raw) if k == 0 or x - raw[k - 1] > 0.5]
     segments = list(itertools.pairwise(knots))
     on = [[sid for sid, (a, b) in heard.items() if a < x1 and b > x0] for x0, x1 in segments]
@@ -1394,6 +1396,8 @@ def retune(
     span: tuple[float, float] | None = None,
     slot0_min: dict[str, float] | None = None,
     selected: dict[str, list[ForzaLoop]] | None = None,
+    *,
+    hybrid: bool = False,
 ) -> dict:
     """Every vehicle_rpm curve and layer crossfade but the loops' pitch warped from the
     template's rpm points to the new ones (a loop set's from its loops' recording rpms, the
@@ -1474,7 +1478,11 @@ def retune(
     grid = {}
     for g in _pitch_groups(groups, pitch, owner):
         members = {sid: (ab, sizes[sid]) for sid, ab in g.items() if sid in sizes}
-        xs = shared_grid(members, span) if members else None
+        # electric_sound._pitch_layer adds each petrol voice's own zero
+        # crossing. Share those knots with the motor too, since HT fade
+        # endpoints no longer necessarily include the recording RPMs.
+        refs = [new_rpm[sound_media[sid]] for sid in members] if hybrid else ()
+        xs = shared_grid(members, span, references=refs) if members else None
         grid |= {sid: xs.get(sid) if xs else None for sid in members}
     for o, rt in pitch:
         r = new_rpm[sound_media[o.id]]
@@ -2034,6 +2042,7 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
         span,
         slot0_min=slot0_min or None,
         selected={name: chosen for name, (_, _, chosen, *_) in picked.items()},
+        hybrid=bool(forza.get("motor")),
     )
     return anchor_db
 

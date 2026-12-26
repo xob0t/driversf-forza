@@ -458,6 +458,24 @@ def _ht_layer(records, indices=None):
     return slots, loops, curves
 
 
+def test_hybrid_motor_shares_petrol_pitch_knots_between_ht_fades():
+    from tests.test_electric_sound import _hybrid
+
+    with tempfile.TemporaryDirectory() as d:
+        source = _hybrid(Path(d))
+        for emission in source["emissions"].values():
+            for i, loop in enumerate(emission["loops"]):
+                loop.ht_order = i
+                loop.rpm_max = (2020, 3100, 5020, 8000)[i]
+                if i:
+                    loop.rpm_min = (0, 1750, 2750, 4800)[i]
+        sound = es.build_sound(*_synthetic_bank_with_ai(), source, namespace=2, reserved=set(), tag="hybrid")
+    assert sound.report["pitch_error"]["detune"] == 0
+    for rows in es.slot_curves(wb.Bank.parse(sound.sbak), sound.vsvh).values():
+        motor = next(pitch for slot, pitch, _ in rows if round(slot.recording) == 3500)
+        assert {1370, 2300, 4000} <= {x for x, _, _ in motor}
+
+
 def test_panoz_handoffs_keep_missing_ai_partner_on_warped_knots():
     records = [(500, 1915, 2438), (2188, 2710, 3120), (2870, 3280, 3670), (3420, 3810, 4207)]
     slots, loops, curves = _ht_layer(records)

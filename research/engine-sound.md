@@ -1047,6 +1047,88 @@ simultaneously active Forza recordings. With original neighbours counted
 even when omitted, 76 pairs cross an earlier maximum at their start
 and 85 cross a later minimum at their end.
 
+**Roster comparison.** Local `out/ht` run against b502edf8. Read the
+production VO3D (40, 42, 364), VSVH and SBAK from each cached car chunk.
+Retune the corresponding vanilla template, transfer its pitch and layer
+points to the existing bank, rebuild and reparse. For hybrids run the
+whole sound builder because adding the motor resizes the pitch grids.
+Rebuild the four zero-idle baselines too, since the cache predates
+the 1 RPM VSVH floor. All three electric-only banks are byte-identical.
+
+| Source | Cars changed / surveyed | Sets changed | Pairs changed / consecutive | Changed layer transitions |
+| --- | ---: | ---: | ---: | ---: |
+| FH1 | 167 / 170 | 324 | 978 / 985 | 2,528 |
+| FM4 | 545 / 551 | 1,068 | 3,462 / 3,484 | 8,966 |
+| Total | 712 / 721 | 1,392 | 4,440 / 4,469 | 11,494 |
+
+The 11,494 changes comprise 4,440 Player Exterior, 6,718 other
+full-width player and 336 AI transitions. In Exterior, 4,362 now use
+both HT endpoints, including all ten previous idle overrides. Another
+88 change within the adjacent fade constraints. Of the remaining 19,
+six are the unordered Mercedes pairs above and 13 already have
+both ends fixed by neighbouring fades. The unchanged cars are
+BMW_30CSL_71, BUS_TOUR_12, KEN_T440_12, NIS_Fairlady432Z_69,
+PON_SolsticeGXP_09, SAT_SkyRedline_07 and the Volt, Leaf and Tesla
+Roadster. The ten earlier idle cases retain their first intervals on
+MAZ_RX7_97 (B 799–1000), AST_V12Zagato_12, DET_Pantera_71,
+FER_599XX_10, FER_FXX_05, MAS_MC12Corsa_08, SAL_2_S7_03,
+VOL_S60R_04, MER_63_SauberC9_89 and VW_KarmannGhia_67.
+
+For each original pair in Player Exterior, sample both complete voice
+curves at integer RPM from the floor of the earliest start through
+the ceiling of the latest end across the HT, before and after windows.
+Compare `_voice_gain(0, curve_at_many(...))` with the original HT
+branches above, including original neighbours and incoming precedence.
+Use unit recording and emission gains to isolate the transition.
+Average squared amplitude error equally across the two voices and RPMs
+of each pair, then equally across pairs and take the square root.
+Widths are arithmetic means in RPM. These are normalized gain errors,
+independent of recording loudness or phase.
+
+| Exterior sample | Pairs | Width before → after | RMS error before → after |
+| --- | ---: | ---: | ---: |
+| All | 4,469 | 545.69 → 258.11 | .18673 → .07370 |
+| FH1 | 985 | 535.65 → 265.43 | .18436 → .07279 |
+| FM4 | 3,484 | 548.53 → 256.04 | .18739 → .07395 |
+| DOD_ChargerSRT8_06 | 8 | 516.34 → 250 | .16957 → .06378 |
+| Six Panoz exhaust users, B0/B1 | 6 | 794.98 → 250 | .21169 → .04344 |
+| POR_CarreraGT_03 | 6 | 488.05 → 250 | .16569 → .06355 |
+| MAZ_RX7_97 | 6 | 528.05 → 241.83 | .19531 → .08883 |
+| HON_CRZ_11 | 8 | 467.71 → 250 | .15676 → .06677 |
+
+The exact `8N3_PanozGTLM_Exh_HT.xml` is shared by CHR_300C_08,
+CHR_JeepGCSRT8_09 and _12, DOD_ChallengerSRT8_09, DOD_ChargerSRT8_06
+and _12. All six B0/B1 transitions move from 1915.06–2710.04 to
+2188–2438 in the two full layers. Their AI layers omit B1.
+
+**Coverage.** Check every RPM layer at 1 RPM steps over
+`vehicle_rpm_span` including overrun, both limits, the union of old
+and new fade knots, their adjacent float32 values and interval
+midpoints. Between knots the segments are monotone. A shared pair
+has one full-gain voice at each end and positive gain throughout
+the interior. No layer loses coverage or gains a third simultaneous
+voice. Eighteen hybrid layers mix motor and petrol in both runs.
+The four zero-idle motor sources (Volt, Leaf, Roadster and CR-Z)
+keep their existing zero at the lower boundary through 1 RPM.
+All other cars have player and AI coverage throughout. No unordered
+RTPCs, bank validation errors or unresolved VSVH events in either run.
+The minimum summed squared gain in continuously covered petrol-only
+layers stays .69435 with unit voices. This retains DSF's own fade shapes,
+including its linear first fade.
+
+**Hybrid pitch.** In `electric_sound._pitch_layer` each petrol voice
+gets its recording RPM as an exact zero-cent point. Moving the handoff
+off that RPM can omit the point from the motor grid. On the CR-Z the
+2028 RPM petrol voice then had a knot at 2028 between 1976.46 and
+2035.63 while the 3500 RPM motor voice joined those two points directly.
+Across all its voices this gave 0.5 cents maximum detuning. Include the
+petrol recording RPMs in the hybrid layer's shared grid before adding
+the motor. The motor then sees the same points. On the 10 RPM
+`pitch_error` sweep maximum detuning stays 0.0 cents across all 721
+cars and median maximum pitch error stays 5.6 cents. The bank size
+change including pitch points ranges from −60 to +408 bytes, median
++216, total +149,868 bytes.
+
 ### Forza mixer maths (confirmed-static)
 
 Decoded from `FH1 default.xex` and surveyed across all 721 cars (FH1, FM4 disc 1+2, FM4 DLC):
