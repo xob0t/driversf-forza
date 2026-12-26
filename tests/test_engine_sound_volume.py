@@ -203,6 +203,141 @@ def _synthetic_bank(
 # --------------------------------------------------------------------------- tests
 
 
+def _driver_weight(kind, t):
+    """Scalar reference for 0x00c67b04, independent of the vectorized lookup."""
+
+    def table(fn, x):
+        pos = float(np.float32(x)) * 332
+        i = min(int(pos), 331)
+        a, b = (float(np.float32(fn(k / 332))) for k in (i, i + 1))
+        return a + (pos - i) * (b - a)
+
+    def recip(x):
+        return table(lambda u: 1 - math.sin((1 - u) * 1.5707963705062866), x)
+
+    if kind == 3:
+        return (1 - recip(1 - 2 * t)) / 2 if t < 0.5 else (1 + recip(2 * t - 1)) / 2
+    if kind == 5:
+        return recip(2 * t) / 2 if t < 0.5 else 1 - recip(2 - 2 * t) / 2
+    return {
+        0: lambda: 1 - table(lambda u: u**3, 1 - t),
+        1: lambda: 1 - recip(1 - t),
+        2: lambda: 1 - table(lambda u: u**1.41, 1 - t),
+        4: lambda: t,
+        6: lambda: table(lambda u: u**1.41, t),
+        7: lambda: recip(t),
+        8: lambda: table(lambda u: u**3, t),
+        9: lambda: 0,
+    }[kind]()
+
+
+def test_rtpc_all_dispatch_entries_and_table_intervals():
+    # Every table entry and off-grid samples between them, including both S halves.
+    xs = np.linspace(0, 1, 4 * 332 + 1, dtype=np.float32)
+    for kind in range(10):
+        for a, b in ((0, 255), (255, 0)):
+            pts = [(0, a, kind), (1, b, 9)]
+            weights = [_driver_weight(kind, float(x)) for x in xs[1:-1]]
+            expected = np.array([a, *(a + (b - a) * w for w in weights), b], dtype=np.float32)
+            if kind == 4:
+                # 0x00c65a15 rounds the product to float before adding a.
+                expected = a + (b - a) * xs
+            got = es.curve_at_many(pts, xs)
+            assert np.array_equal(got, expected), kind
+            assert np.all(np.diff(got) * (b - a) >= 0)
+            for i in (0, 1, 331, 664, 997, -1):
+                assert es.curve_at(pts, xs[i]) == got[i]
+    # A sine/reciprocal pair overlaps at equal power, not half amplitude.
+    assert es.curve_at([(0, 0, 1), (1, 255, 9)], 0.5) == es.curve_at([(0, 255, 7), (1, 0, 9)], 0.5)
+
+
+def test_rtpc_uses_lower_knot_and_clamps_at_exact_knots():
+    pts = [(1, -2, 9), (2, 7, 4), (4, 21, 8), (6, -3, 9)]
+    xs = np.array([7, 6, 5, 4, 3, 2, 1.999, 1, 0])
+    assert es.curve_at_many(pts, xs).tolist() == [-3, -3, 18, 21, 14, 7, -2, -2, -2]
+    assert np.all(es.curve_at_many(pts[:1], xs) == -2)
+    assert es.curve_at_many(pts, np.array([])).size == 0
+    # The first matching knot wins even if the next span has zero width.
+    assert es.curve_at([(1, 5, 9), (2, 7, 4), (2, 9, 4)], 2) == 7
+
+
+def test_volume_scaling_uses_second_table_after_interpolation():
+    # Floats returned by emulating 1.04's 0x00c65970 with scaling 2, including
+    # the two end intervals where analytic dB conversion differs most.
+    rt = {"points": [(0, -96.3, 1), (6000, 96.3, 9)], "scaling": 2}
+    xs = np.array([0, 1, 1234, 3000, 5999, 6000])
+    expected = [-96.3, -91.78985595703125, -3.945456027984619, 4.645298004150391, 96.28905487060547, 96.3]
+    assert np.array_equal(es._volume_curve(rt, xs), np.array(expected, dtype=np.float32))
+
+
+def test_layer_scaling_and_voice_ceiling_in_driver_order():
+    # 0x00c65970 with scaling 1 followed by 0x00c758d0, no other mutes.
+    fade = es.curve_at_many([(0, 0, 1), (1, 255, 9)], np.array([0, 0.001, 0.5, 1]))
+    quiet = np.array([-96.3, -78.20811462402344, -8.822761535644531, -6], dtype=np.float32)
+    capped = np.array([-96.3, -77.00599670410156, -3.0103225708007812, 0], dtype=np.float32)
+    assert np.array_equal(es._voice_db(-6, fade), quiet)
+    assert np.array_equal(es._voice_db(3, fade), capped)
+
+
+def test_sweep_samples_a_sub_grid_constant_step_without_smearing():
+    raw, vsvh = _synthetic_bank(anc_vol_a=-3, layer_rtpc_a=[(0, 0, 4), (6000, 0, 4)])
+    bank = wb.Bank.parse(raw)
+    slot, pitch, _ = es.slot_curves(bank, vsvh)["A"][0]
+    xf = [(900, 0, 9), (901, 255, 9), (902, 0, 9)]
+
+    # One RPM per sample, followed by a hold. The old secondary grid
+    # skipped the entire interval. Compare to the same voice without a fade.
+    def render(fade):
+        with mock.patch.object(es, "slot_curves", return_value={"A": [(slot, pitch, fade)]}):
+            return es.render_sweep(bank, vsvh, seconds=(0, 5100 / es.RATE, 0.01, 0.01, 0.01))
+
+    sweep = render(xf)
+    full = render(None)
+    assert np.flatnonzero(sweep).tolist() == [1]
+    assert sweep[1] == full[1]
+    # Same -6 dB voice at the emulated Sine midpoint above.
+    sine = render([(900, 0, 1), (902, 255, 9)])
+    assert math.isclose(20 * math.log10(sine[1] / full[1]), -8.822761535644531 + 6)
+    assert bank.build() == raw
+
+
+def test_silent_bank_has_no_pitch_or_sweep_signal():
+    raw, vsvh = _synthetic_bank()
+    bank = wb.Bank.parse(raw)
+    bank.media.clear()
+    assert es.pitch_ranges(bank, vsvh) == {name: {"pitch": None, "pitch_main": None, "loops": []} for name in "AB"}
+    assert not es.render_sweep(bank, vsvh, seconds=(0.01,) * 5).any()
+
+
+def test_preview_interpolation_does_not_change_converted_bank():
+    # A nonlinear upper-half volume curve would change the anchor and
+    # every Sound.volume if the new evaluator leaked into conversion.
+    raw, vsvh = _synthetic_bank(layer_rtpc_a=[(0, -80, 8), (6000, 0, 9)])
+    bank = wb.Bank.parse(raw)
+    slot = es.loop_sets(bank, vsvh)["A"][2]
+    assert es.slot_mix_info(bank, slot, 1)[1] < es.slot_mix_info(bank, slot, 1, template=True)[1]
+    pcm = np.sin(2 * np.pi * 125 * np.arange(1024) / es.RATE)
+    loops = [es.ForzaLoop(str(r), r, 500, 6500, 0.8, es.RATE, pcm) for r in (900, 2200, 4200, 6000)]
+    forza = {
+        "idle": 900,
+        "redline": 6000,
+        "et": "test_ET.xml",
+        "emissions": {k: {"ht": "test.xml", "bank": "test.fsb", "loops": loops} for k in ("EngineAmbient", "Exhaust")},
+        "missing": {},
+    }
+
+    def build():
+        return es.build_sound(raw, vsvh, forza, namespace=1, reserved=set(), tag="test")
+
+    def linear(points, xs):
+        return es.warp_many([(x, y) for x, y, _ in points], xs)
+
+    with mock.patch.object(es, "curve_at_many", linear):
+        before = build()
+    after = build()
+    assert (before.sbak, before.vsvh) == (after.sbak, after.vsvh)
+
+
 def test_db963_matches_driver_exe_values_and_roundtrips():
     # Confirmed-static values from Driver.exe 0x00c85800 (AkCurveScaling_dB_96_3)
     cases = [
@@ -525,10 +660,17 @@ def test_render_sweep_applies_sound_volume_ancestors_rtpc_and_ceiling():
         wav_amp_b=0.1,
     )
     sec = (0.1, 0.2, 0.1, 0.2, 0.1)
-    r_loud = es.rms(es.render_sweep(wb.Bank.parse(sbak_loud), vsvh, seconds=sec))
-    r_quiet = es.rms(es.render_sweep(wb.Bank.parse(sbak_quiet), vsvh, seconds=sec))
-    r_ceiled = es.rms(es.render_sweep(wb.Bank.parse(sbak_ceiled), vsvh, seconds=sec))
-    r_rtpc = es.rms(es.render_sweep(wb.Bank.parse(sbak_rtpc), vsvh, seconds=sec))
+
+    def idle_rms(raw):
+        # At full fade the voice dB difference is preserved. During a handoff
+        # 0x00c75984 multiplies that difference by the current mute ratio.
+        sweep = es.render_sweep(wb.Bank.parse(raw), vsvh, seconds=sec)
+        return es.rms(sweep[: int(sec[0] * es.RATE)])
+
+    r_loud = idle_rms(sbak_loud)
+    r_quiet = idle_rms(sbak_quiet)
+    r_ceiled = idle_rms(sbak_ceiled)
+    r_rtpc = idle_rms(sbak_rtpc)
 
     assert abs(20.0 * math.log10(r_quiet / r_loud) - (-6.0)) < 0.05
     assert abs(20.0 * math.log10(r_rtpc / r_loud) - (-6.0)) < 0.05

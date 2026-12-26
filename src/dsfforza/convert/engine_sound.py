@@ -325,24 +325,31 @@ def _layer_vol_rtpcs(objs: dict[int, wb.HircObject], snd: wb.HircObject) -> list
     return out
 
 
-def _rtpc_db(rt: dict, rpm: float) -> float:
-    y = curve_at(rt["points"], rpm)
+def _template_rtpc_db(rt: dict, rpm: float) -> float:
+    # Preserve the existing converter's linear template reference for the
+    # upper-half RMS anchor (#571). Playback diagnostics use _volume_curve.
+    y = warp([(x, y) for x, y, _ in rt["points"]], rpm)
     return wb.db963_to_db(y) if rt["scaling"] == 2 else y
 
 
 def slot_mix_info(
-    bank: wb.Bank, slot: Slot, wav_rms: float, objs: dict[int, wb.HircObject] | None = None
+    bank: wb.Bank, slot: Slot, wav_rms: float, objs: dict[int, wb.HircObject] | None = None, *, template: bool = False
 ) -> tuple[float, float]:
     """(anc_vol_ext, effective_db) for `slot` at its recording rpm under Player Exterior routing.
 
-    Matches Driver.exe CAkParameterNode::GetAudioParameters (0x00c87e20),
+    template=True keeps the converter's original linear RMS reference.
+    Playback matches Driver.exe CAkParameterNode::GetAudioParameters (0x00c87e20),
     CAkLayer::GetAudioParameters (0x00c8bb10), and the hard 0.0 dB voice volume ceiling in
     CAkPBI::CalculateMutedEffectiveVolume (0x00c758d0..0x00c759a4).
     """
     objs = objs if objs is not None else bank.by_id()
     snd = exterior_sound(bank, slot, objs)
     anc_vol = sum(o.info.get("volume", 0.0) for o in _ancestor_chain(objs, snd.id)[1:])
-    rtpc_db = sum(_rtpc_db(rt, slot.recording) for rt in _layer_vol_rtpcs(objs, snd))
+    curves = _layer_vol_rtpcs(objs, snd)
+    if template:
+        rtpc_db = sum(_template_rtpc_db(rt, slot.recording) for rt in curves)
+    else:
+        rtpc_db = sum(float(_volume_curve(rt, np.array([slot.recording]))[0]) for rt in curves)
     v_eff = min(0.0, snd.info["volume"] + anc_vol + rtpc_db)
     wav_db = 20.0 * math.log10(wav_rms) if wav_rms > 0 else VOLUME_MIN_DB
     return anc_vol, wav_db + v_eff
@@ -1089,8 +1096,7 @@ def rms(x: np.ndarray) -> float:
 
 
 def warp(points: list[tuple[float, float]], x: float) -> float:
-    """Piecewise-linear curve evaluation clamped at both ends, matching Wwise v48
-    CAkConversionTable::Convert (Driver.exe 0x00c65970)."""
+    """Piecewise-linear coordinate map, clamped at both ends. For bank curves use curve_at."""
     if x <= points[0][0]:
         return points[0][1]
     for (x0, y0), (x1, y1) in itertools.pairwise(points):
@@ -1473,8 +1479,7 @@ def pitch_error(bank: wb.Bank, vsvh: bytes, span: tuple[float, float] | None = N
             for child, points, _ in layer["assoc"]:
                 if child not in loops:
                     continue
-                a, b = support(points)
-                heard = (xs > a) & (xs < b)
+                heard = curve_at_many(points, xs) > 0
                 err = curve(child)
                 if heard.any():
                     worst = max(worst, float(np.abs(err[heard]).max()))
@@ -1489,13 +1494,123 @@ def pitch_error(bank: wb.Bank, vsvh: bytes, span: tuple[float, float] | None = N
 # --------------------------------------------------------------------------- preview
 
 
+# Driver.exe 1.04 0x00c54917..492b, 0x00c674d0..75c4 and 0x00c85600.
+# The three [0, 1] tables store float samples of double-argument functions.
+_RTPC_INTERVALS = 333 - 1
+
+
+def _rtpc_tables():
+    u = np.arange(_RTPC_INTERVALS + 1) / _RTPC_INTERVALS
+    # 0x00c85740 (double at 0x00ea7020), 0x00c85750 (0x00de3010), 0x00c85930.
+    power = u**1.41
+    recip = 1 - np.sin((1 - u) * float(np.float32(math.pi / 2)))
+    return tuple(a.astype(np.float32) for a in (power, recip, u**3))
+
+
+_POWER, _RECIP, _CUBIC = _rtpc_tables()
+
+
+def _lookup(table, pos):
+    # 0x00c856e0 truncates the index and retains the fraction on the x87
+    # stack. At the upper endpoint use the last interval at fraction 1.
+    i = np.minimum(pos.astype(np.intp), len(table) - 2)
+    a = table[i].astype(np.float64)
+    return a + (pos - i) * (table[i + 1] - a)
+
+
+def _weight(kind, t):
+    """Driver.exe 0x00c678b0, jump table 0x00c67b04. SSE inputs, x87 blends."""
+    if kind in (3, 5):
+        # InvSCurve (0x00c67a7a) and SCurve (0x00c679f3) each use two
+        # half-height reciprocal sine arcs, one of them reflected.
+        upper = t >= 0.5
+        reflect = upper if kind == 5 else ~upper
+        u = np.where(upper, t - 0.5, t) * 2
+        y = _lookup(_RECIP, np.where(reflect, 1 - u, u).astype(np.float64) * _RTPC_INTERVALS)
+        return (upper + np.where(reflect, 1 - y, y)) * 0.5
+    # Log3/Sine/Log1 reflect Exp3/SineRecip/Exp1 in both axes.
+    table = {0: _CUBIC, 1: _RECIP, 2: _POWER, 6: _POWER, 7: _RECIP, 8: _CUBIC}[kind]
+    u = 1 - t if kind < 3 else t
+    y = _lookup(table, u.astype(np.float64) * _RTPC_INTERVALS)
+    return 1 - y if kind < 3 else y
+
+
 def curve_at(points, x: float) -> float:
-    return warp([(p[0], p[1]) for p in points], x)
+    return float(curve_at_many(points, np.array([x]))[0])
 
 
 def curve_at_many(points, xs: np.ndarray) -> np.ndarray:
-    """[curve_at(points, x) for x in xs] as a float array."""
-    return warp_many([(p[0], p[1]) for p in points], xs)
+    """Evaluate bank (x, y, interp) knots before scaling. Bare pairs are linear maps."""
+    if len(points[0]) == 2:
+        return warp_many(points, xs)
+    # 0x00c659a8..65a72: stop at the first knot >= x. Only strictly
+    # interior samples use the lower knot's type, even for Constant (9).
+    xs = np.asarray(xs, dtype=np.float32)
+    if np.any(xs[1:] < xs[:-1]):
+        grid, sample = np.unique(xs, return_inverse=True)
+        return curve_at_many(points, grid)[sample]
+    # The sweep grid is sorted. Slice each interval once instead of
+    # scanning the whole grid for every pitch knot.
+    knots, values, kinds = np.asarray(points, dtype=np.float32).T
+    left = np.searchsorted(xs, knots)
+    right = np.searchsorted(xs, knots, side="right")
+    out = np.empty_like(xs)
+    start = right[0]
+    out[:start] = values[0]
+    for i, kind in enumerate(kinds[:-1]):
+        if right[i + 1] <= start:
+            continue
+        a, b = values[i : i + 2]
+        at = slice(start, left[i + 1])
+        start = right[i + 1]
+        out[at.stop : start] = b
+        if kind >= 9 or a == b:  # 9 holds, higher IDs fall through with weight 0 at 0x00c678bd.
+            out[at] = a
+            continue
+        t = (xs[at] - knots[i]) / (knots[i + 1] - knots[i])
+        if kind == 4:  # SSE subss/divss/mulss/addss at 0x00c659f2
+            out[at] = a + t * (b - a)
+        else:
+            out[at] = float(a) + _weight(int(kind), t) * (float(b) - float(a))
+    out[start:] = values[-1]
+    return out.astype(np.float64)
+
+
+# Scaling 2 follows interpolation (0x00c65a8c). 0x00c676e7..771e builds
+# another 333 floats over the float32 endpoints of 0x00c85800.
+_DB_MAX = float(np.float32(wb.DB963_MAX))
+_DB_SCALE = float(np.float32(_RTPC_INTERVALS / (2 * _DB_MAX)))
+_DB_TABLE = np.array([wb.db963_to_db(y) for y in np.linspace(-_DB_MAX, _DB_MAX, _RTPC_INTERVALS + 1)], dtype=np.float32)
+
+
+def _volume_curve(rt, xs):
+    y = curve_at_many(rt["points"], xs)
+    if rt["scaling"] != 2:
+        return y
+    # 0x00c858d0 clamps to the actual first/last samples outside the domain.
+    pos = np.where(y >= _DB_MAX, _RTPC_INTERVALS, np.maximum(y + _DB_MAX, 0) * _DB_SCALE)
+    return _lookup(_DB_TABLE, pos).astype(np.float32).astype(np.float64)
+
+
+# 0x00c8be79 passes scaling 1 for layer associations. 0x00c67693..76ba
+# builds one float per integer 0..255 with 0x00c857b0 (zero is special).
+_FADE_MAX = 255
+_FADE_TABLE = np.zeros(_FADE_MAX + 1, dtype=np.float32)
+_FADE_TABLE[1:] = (20 * np.log10(np.arange(1, _FADE_MAX + 1) / _FADE_MAX) + wb.DB963_MAX) * (_FADE_MAX / wb.DB963_MAX)
+
+
+def _voice_db(db, fade):
+    # 0x00c65a9e scales the interpolated knot value. 0x00c758f0..75994
+    # applies this mute ratio to the distance from -96.3 dB after the ceiling.
+    scaled = _lookup(_FADE_TABLE, fade).astype(np.float32)
+    ratio = scaled * np.float32(1 / _FADE_MAX)
+    capped = np.minimum(np.float32(db), 0)
+    return (capped + _DB_MAX) * ratio - _DB_MAX
+
+
+def _voice_gain(db, fade):
+    effective = _voice_db(db, fade).astype(np.float64)
+    return np.where(fade > 0, 10.0 ** (effective / 20.0), 0.0)
 
 
 def slot_curves(bank: wb.Bank, vsvh: bytes) -> dict[str, list[tuple[Slot, list, list | None]]]:
@@ -1529,8 +1644,11 @@ def pitch_ranges(bank: wb.Bank, vsvh: bytes) -> dict[str, dict]:
     grid = np.linspace(lo, hi, 401)
     out = {}
     for name, rows in slot_curves(bank, vsvh).items():
+        if not rows:  # The vanilla Volt (250) has no RPM loops.
+            out[name] = {"pitch": None, "pitch_main": None, "loops": []}
+            continue
         loops, all_ratios = [], []
-        gains = np.array([curve_at_many(xf, grid) / 255.0 if xf else np.ones(len(grid)) for _, _, xf in rows])
+        gains = np.array([_voice_gain(0, curve_at_many(xf, grid)) if xf else np.ones(len(grid)) for _, _, xf in rows])
         cents_arr = np.array([curve_at_many(pitch, grid) for _, pitch, _ in rows])
         active = gains.max(axis=0) > 0.01
         cols = np.flatnonzero(active) if active.any() else np.arange(len(grid))
@@ -1562,6 +1680,8 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
     sets at full load, each loop pitched, crossfaded, and gain-staged by its Wwise
     Sound.volume, ancestor volumes, Layer vehicle_rpm param=0 RTPC (dB_96_3), and
     0.0 dB voice ceiling (Driver.exe 0x00c758d0..0x00c759a4)."""
+    from dsfforza import _accel
+
     lo, hi = struct.unpack_from("<II", vsvh, 0x94)
     objs = bank.by_id()
     media = {m: wb.Wem.parse(w).pcm_arrays()[0].astype(np.float64) / 32768 for m, w in bank.media}
@@ -1570,49 +1690,32 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
     hold0, up, hold1, down, hold2 = seconds
     norm = np.interp(t, np.cumsum([0, hold0, up, hold1, down, hold2]), [0, 0, 1, 1, 0, 0])
     bank_rpm = lo + (hi - lo) * norm
-    grid = np.linspace(0, max(PITCH_END, float(hi)), 1201)
+    # Use every distinct float RPM. Pass integer indices to the native
+    # mixer so each lookup hits a knot, even on steps and narrow handoffs.
+    grid, sample = np.unique(bank_rpm.astype(np.float32), return_inverse=True)
+    indices = np.arange(len(grid), dtype=np.float64)
+    positions = sample.astype(np.float64)
     out = np.zeros(n)
     for rows in slot_curves(bank, vsvh).values():
         for s, pitch, xf in rows:
             snd = exterior_sound(bank, s, objs)
             anc_vol = sum(o.info.get("volume", 0.0) for o in _ancestor_chain(objs, snd.id)[1:])
-            rtpc_grid = np.zeros_like(grid)
+            fade = curve_at_many(xf, grid) if xf else np.full(len(grid), _FADE_MAX, dtype=np.float64)
+            live = fade > 0
+            if not live.any():
+                continue
+            # Silent samples still advance phase but need no volume lookups.
+            active = grid[live]
+            db = np.full(len(active), snd.info["volume"] + anc_vol, dtype=np.float64)
             for rt in _layer_vol_rtpcs(objs, snd):
-                ys = curve_at_many(rt["points"], grid)
-                rtpc_grid += np.array([wb.db963_to_db(float(y)) for y in ys]) if rt["scaling"] == 2 else ys
-            v_eff_grid = np.minimum(0.0, snd.info["volume"] + anc_vol + rtpc_grid)
-            xf_grid = curve_at_many(xf, grid) / 255 if xf else None
-            if xf_grid is not None and not (xf_grid > 0).any():
-                continue
-            vol_grid = 10.0 ** (v_eff_grid / 20.0)
-            step_grid = 2.0 ** (curve_at_many(pitch, grid) / 1200.0)
+                db += _volume_curve(rt, active)
+            gain = np.zeros(len(grid))
+            gain[live] = _voice_gain(db, fade[live])
+            cents = curve_at_many(pitch, grid)
             src = media[s.media]
-            from dsfforza import _accel
-
-            if _accel.sound_sweep_loop(bank_rpm, grid, xf_grid, vol_grid, step_grid, src, out):
+            if _accel.sound_sweep_loop(positions, indices, None, gain, 2 ** (cents / 1200), src, out):
                 continue
-            xf_gain = np.interp(bank_rpm, grid, xf_grid) if xf_grid is not None else None
-            nz = np.flatnonzero(xf_gain > 0) if xf_gain is not None else None
-            if nz is not None and not len(nz):
-                continue
-            n_src = len(src)
-            cum = np.cumsum(np.interp(bank_rpm, grid, step_grid))
-            if nz is not None:
-                pos = np.fmod(cum[nz], n_src)
-                i0 = pos.astype(np.int64)
-                frac = pos - i0
-                i1 = i0 + 1
-                i1[i1 == n_src] = 0
-                vol_gain = np.interp(bank_rpm[nz], grid, vol_grid)
-                out[nz] += xf_gain[nz] * vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
-            else:
-                pos = np.fmod(cum, n_src)
-                i0 = pos.astype(np.int64)
-                frac = pos - i0
-                i1 = i0 + 1
-                i1[i1 == n_src] = 0
-                vol_gain = np.interp(bank_rpm, grid, vol_grid)
-                out += vol_gain * (src[i0] * (1.0 - frac) + src[i1] * frac)
+            out += _play(src, cents[sample]) * gain[sample]
     peak = float(np.abs(out).max())
     return out / peak * 0.9 if peak > 0.9 else out
 
@@ -1806,7 +1909,8 @@ def _combustion(bank, vsvh, sets, forza, emissions, report, span, decoded, recor
     host_wavs = {m: wb.Wem.parse(w).pcm_arrays()[0].astype(np.float64) / 32768 for m, w in bank.media}
     objs = bank.by_id()
     tpl_mix = {
-        name: [slot_mix_info(bank, s, rms(host_wavs[s.media]), objs) for s in slots] for name, slots in sets.items()
+        name: [slot_mix_info(bank, s, rms(host_wavs[s.media]), objs, template=True) for s in slots]
+        for name, slots in sets.items()
     }
     new_media, new_rpm = {}, {}
     idle, redline = forza["idle"], forza["redline"]
