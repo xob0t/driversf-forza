@@ -97,6 +97,11 @@ vec3 display(vec3 rgb) {
   vec3 x = pow(clamp(rgb * vec3(1.3175,1,0.68),0.0,1.0),vec3(1.25));
   return mix(1.055*pow(x,vec3(1.0/2.4))-0.055,12.92*x,lessThanEqual(x,vec3(0.0031308)));
 }
+// NumPy evaluates the constant term x**0 as 1 even at x=0. GLSL
+// leaves pow(0,0) undefined for materials with a zero exponent.
+float materialPower(float x, float exponent) {
+  return exponent == 0.0 ? 1.0 : pow(x,exponent);
+}
 vec3 environment(vec3 d) {
   vec3 floorLight = mix(vec3(0.015,0.015,0.016),vec3(0.06,0.06,0.065),clamp(1.0+4.0*d.y,0.0,1.0));
   vec3 sky = mix(vec3(0.04,0.0425,0.0475),vec3(0.25),sqrt(max(0.0,d.y)));
@@ -109,7 +114,7 @@ void main() {
   vec3 n = normalize(N), r = normalize(ray);
   if (dot(n,r)>0.0) n = -n;
   float grazing = clamp(1.0+dot(n,r),0.0,1.0);
-  vec3 paint = mix(tint2,tint3,mix(pigment.y,1.0,pow(grazing,pigment.x)));
+  vec3 paint = mix(tint2,tint3,mix(pigment.y,1.0,materialPower(grazing,pigment.x)));
   vec3 base = colour;
   if (chassis) base = paint;
   if (textured) {
@@ -124,7 +129,7 @@ void main() {
   vec3 key = normalize(-0.5*right + vec3(0,0.55,0) + 0.55*eye);
   float occ = clamp(ao,0.0,1.0), direct = 1.0 + 0.66*(occ-1.0);
   float f = mix(response.y,1.0,pow(grazing,5.0));
-  float spec = 1.6562 * specular.x * pow(max(dot(n,normalize(key-r)),0.0),specular.y);
+  float spec = 1.6562 * specular.x * materialPower(max(dot(n,normalize(key-r)),0.0),specular.y);
   vec3 diffuse = base * (0.4*(1.0+n.y)*0.5*occ + 1.15*max(dot(n,key),0.0)*direct);
   vec3 env = environment(normalize(mix(n,reflect(r,n),response.w)));
   float refl = f * response.z;
@@ -135,12 +140,19 @@ void main() {
   // for source-over blending on the browser's default framebuffer.
   float alpha = glass ? 1.0 - (1.0-f)*0.6 : 1.0;
   if (trimAlpha) alpha = t.a;
-  vec3 rgb = glass ? display(env*refl+spec)/alpha : display(light);
+  // The glass reflection is additive. Dividing by alpha here would
+  // clip highlights before blending on the fixed-point canvas.
+  vec3 rgb = glass ? display(env*refl+spec) : display(light);
   // FORZA_LensMultiply and LensReflect use the existing colour buffer.
   // See car_render._shade_optics_mul and _shade_optics_refl.
-  if (lens == 1) rgb = max(linearRGB(t.rgb)*lensScale + lensBias,vec3(0));
+  if (lens == 1) {
+    vec3 filterRGB = clamp(linearRGB(t.rgb)*lensScale + lensBias,0.0,1.0);
+    // DST_COLOR already includes the studio tint. Approximate the ratio
+    // display(dst*filter)/display(dst) using the garage and sRGB powers.
+    rgb = pow(filterRGB,vec3(1.25/2.4));
+  }
   if (lens == 2) {
-    float power = lensFresnel.y == 0.0 ? 1.0 : pow(1.0-grazing,lensFresnel.y);
+    float power = materialPower(1.0-grazing,lensFresnel.y);
     float weight = lensFresnel.x*power + lensFresnel.z;
     vec3 term = clamp(environment(reflect(r,n)),0.0,1.0)*max(mix(lensStrength.y,lensStrength.x,weight),0.0);
     rgb = display(term*term*clamp(occ*1.6,0.0,1.0));
@@ -149,7 +161,7 @@ void main() {
     vec3 edge = smoothstep(vec3(0),fwidth(bary),bary);
     rgb = mix(vec3(1,0.72,0.19),rgb*0.45,min(edge.x,min(edge.y,edge.z)));
   }
-  pixel = vec4(rgb,alpha);
+  pixel = vec4(trimAlpha ? rgb*alpha : rgb,alpha);
 }`;
 
 function compile(gl, type, source) {
@@ -285,7 +297,7 @@ export function createRenderer(canvas, bytes) {
     for (const m of transparent) {
       if (m.kind === "optics_mul") gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
       else if (m.kind === "optics_refl") gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
-      else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       draw(m);
     }
     gl.depthMask(true);

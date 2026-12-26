@@ -1850,7 +1850,9 @@ if (typeof self !== "undefined") {
         self.postMessage({ type: "result", id, result });
       } else if (type === "previewModel") {
         const result = await previewModel(py, payload);
-        self.postMessage({ type: "result", id, result }, [result.buffer]);
+        const transfer = [];
+        pushTransferableBuffer(transfer, new Set(), result);
+        self.postMessage({ type: "result", id, result }, transfer);
       } else if (type === "buildCar") {
         const { result, transfer } = await handleBuildCar(id, payload);
         self.postMessage({ type: "result", id, result }, transfer);

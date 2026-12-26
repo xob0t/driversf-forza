@@ -79,7 +79,7 @@ function controls(canvas, dialog, renderer, signal) {
   canvas.addEventListener("lostpointercapture", e => pointers.delete(e.pointerId), { signal });
   canvas.addEventListener("pointermove", e => {
     const prev = pointers.get(e.pointerId);
-    if (!prev) return;
+    if (!prev || !canvas.clientWidth || !canvas.clientHeight) return;
     pointers.set(e.pointerId, e);
     const dx = (e.clientX - prev.clientX) / canvas.clientWidth;
     const dy = (e.clientY - prev.clientY) / canvas.clientHeight;
