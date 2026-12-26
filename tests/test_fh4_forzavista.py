@@ -510,7 +510,10 @@ def test_art_does_not_displace_geometry_or_attach_to_a_different_model():
 def test_only_fully_clipped_draws_are_discarded():
     part = _model("engine")
     model = part[1]
-    model.materials = [SimpleNamespace(name="housing"), SimpleNamespace(name="badge")]
+    model.materials = [
+        SimpleNamespace(name="housing"),
+        SimpleNamespace(name="badge", params=SimpleNamespace(shader_name="int_symbols")),
+    ]
     model.meshes.append(SimpleNamespace(**dict(vars(model.meshes[0]), material_id=1, render_pass=0x38)))
     model.uvs = [[(0, 0), (1, 0), (1, 1)]]
     xyz = np.eye(3)
@@ -555,6 +558,204 @@ def test_dual_surface_uses_diffuse_alpha_and_gloss_red_independently():
         assert vista.artwork({}, mat, {}) is None
 
 
+def test_layered_badge_diffuse_alpha_is_weight_not_coverage():
+    em = fh4_emblems
+    values = {
+        3417561480: True,
+        145932671: True,
+        vista._NDO_DIFFUSE: True,
+        em.MULTIPLIER: (0.5, 0, 0),
+        em.FIRST: (0, 0.5, 0),
+        em.BADGE_NORMAL_TILING: (1, 1),
+    }
+    mat = _art_material(vista._CLC, values, {em.BADGE_NORMAL_MAP: "mfr", em.BADGE_DIFFUSE_MAP: "mfr"})
+    alpha = np.array([[0, 127, 128, 255]], np.uint8)
+    mix = np.array([[0, 0, 255, 255]], np.uint8)
+    rgb = np.ones((1, 4, 3))
+    with (
+        patch.object(vista.cal, "_decode_mask_channel", return_value=alpha) as read,
+        patch.object(vista.cal, "_decode_diffuse_lin", return_value=(rgb, mix)),
+    ):
+        tile, scale = vista.artwork({}, mat, {})
+        assert scale == (1, 1) and read.call_args.kwargs["channel"] == 3
+        np.testing.assert_array_equal(tile[0, :, 3], [0, 126, 129, 255])
+        assert tuple(tile[0, 0, :3]) == (188, 0, 0)
+        assert tuple(tile[0, 3, :3]) == vista.reflectance((0.75,) * 3, (0, 0.5, 0))
+        for key in (3417561480, 145932671):
+            mat.params.parameters[key].value = False
+            assert vista.artwork({}, mat, {}) is None
+            mat.params.parameters[key].value = True
+        mat.params.parameters[em.BADGE_NORMAL_TILING].value = (2, 1)
+        assert vista.artwork({}, mat, {}) is None
+
+
+def test_two_metal_badge_nests_the_two_red_masks():
+    em = fh4_emblems
+    mat = _art_material(
+        vista._TWO_METALS,
+        {
+            3417561480: True,
+            vista._NDO_DIFFUSE: False,
+            1661209993: (0, 0, 0.5),
+            2764571043: (1, 0, 0),
+            em.MULTIPLIER: (0, 1, 0),
+            em.FIRST: (0, 0, 0),
+            em.BADGE_NORMAL_TILING: (1, 1),
+            734603102: (1, 1),
+            4223801439: (1, 1),
+        },
+        {em.BADGE_NORMAL_MAP: "mfr", 70589296: "mfr", 1944199385: "mfr"},
+    )
+    masks = np.array([[[255, 255, 255]], [[255, 0, 255]], [[0, 255, 255]]], np.uint8)
+    with patch.object(vista.cal, "_decode_mask_channel", side_effect=masks) as read:
+        tile, _ = vista.artwork({}, mat, {})
+        assert [c.kwargs["channel"] for c in read.call_args_list] == [3, 0, 0]
+        np.testing.assert_array_equal(tile[0], [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 188, 255]])
+
+
+def test_rtint_dnu_and_metal_badges_have_different_endpoints():
+    em = fh4_emblems
+    values = {
+        em.USE_OPACITY: True,
+        em.BASE_MAP: False,
+        em.DIFFUSE_MAP: False,
+        em.LERP: True,
+        em.BASE_COLOUR: (0, 0, 1),
+        em.FIRST: (1, 0, 0),
+        em.MULTIPLIER: (0, 1, 0),
+        em.COLOUR: (0.5, 0.5, 0.5),
+        em.BADGE_NORMAL_TILING: (2, 1),
+        1711498804: (2, 1),
+    }
+    for shader, expected in [
+        (vista._RTINT, [[188, 0, 0, 55], [0, 255, 255, 255]]),
+        (vista._DNU, [[255, 0, 255, 55], [0, 188, 255, 255]]),
+        (vista._LOCAL_AO, [[255, 0, 0, 55], [0, 188, 0, 255]]),
+    ]:
+        mat = _art_material(shader, values, {em.BADGE_NORMAL_MAP: "mfr", em.GLOSS: "mfr"})
+        with patch.object(vista.cal, "_decode_mask_channel", side_effect=np.array([[[55, 255]], [[0, 255]]], np.uint8)):
+            tile, scale = vista.artwork({}, mat, {})
+            assert scale == (2, 1)
+            np.testing.assert_array_equal(tile[0], expected)
+        mat.params.parameters[em.DIFFUSE_MAP].value = True
+        assert vista.artwork({}, mat, {}) is None
+
+
+def test_grilles_use_their_own_alpha_switch_and_clean_metal_path():
+    em = fh4_emblems
+    values = {
+        1955064695: True,
+        1230746363: -360,
+        em.BADGE_NORMAL_TILING: (18, 25),
+        em.BADGE_METAL_SWITCH: True,
+        2475239088: (1, 0, 0),
+        em.BASE_COLOUR: (0, 0.5, 0),
+    }
+    alpha = np.array([[0, 255]], np.uint8)
+    with patch.object(vista.cal, "_decode_mask_channel", return_value=alpha):
+        for shader in vista._GRILLES:
+            mat = _art_material(shader, values, {em.BADGE_NORMAL_MAP: "grilles"})
+            tile, scale = vista.artwork({}, mat, {})
+            assert scale == (18, 25)
+            assert tuple(tile[0, 1]) == (255, 0, 0, 255)
+            assert tuple(tile[0, 0]) == (0 if shader == "ext_grille" else 255, 0, 0, 0)
+            mat.params.parameters[em.BADGE_METAL_SWITCH].value = False
+            tile, _ = vista.artwork({}, mat, {})
+            assert tuple(tile[0, 1, :3]) == vista.reflectance((0, 0.5, 0), (0.04,) * 3)
+            mat.params.parameters[1955064695].value = False
+            assert vista.artwork({}, mat, {}) is None
+        values[1230746363] = 45
+        assert vista.artwork({}, _art_material("ext_grille", values, {em.BADGE_NORMAL_MAP: "grilles"}), {}) is None
+
+
+def test_ch1_map_and_ch2_separate_opacity_use_distinct_switches():
+    em = fh4_emblems
+    values = {
+        em.USE_OPACITY: True,
+        em.BASE_MAP: True,
+        em.DIFFUSE_MAP: False,
+        em.OVERLAY: False,
+        em.LERP: False,
+        em.COLOUR: (1, 1, 1),
+        em.MULTIPLIER: (0, 0, 0),
+        524203945: (1, 0, 1),
+        em.BADGE_DIFFUSE_TILING: (1, 2),
+    }
+    mat = _art_material(vista._CH1, values, {em.EMISSION_MAP: "globaltextures", em.BADGE_DIFFUSE_MAP: "livery"})
+    mask = np.array([[170]], np.uint8)
+    with patch.object(vista.cal, "_decode_diffuse_lin", return_value=(np.ones((1, 1, 3)), mask)):
+        assert vista.artwork({}, mat, {}) is None
+        mat.params.parameters[em.EMISSION_MAP].path = "globaltextures/swatches/flatcolor_maskonechnblack_x.swatchbin"
+        tile, scale = vista.artwork({}, mat, {})
+        assert scale == (1, 2) and tuple(tile[0, 0]) == (*vista.reflectance((0.75, 0, 0.75), (0, 0, 0)), 170)
+        for key in (em.OVERLAY, em.DIFFUSE_MAP, em.LERP):
+            mat.params.parameters[key].value = True
+            assert vista.artwork({}, mat, {}) is None
+            mat.params.parameters[key].value = False
+    values.update(
+        {
+            2680666280: True,
+            1873099624: False,
+            1870714593: False,
+            582772019: False,
+            2964886654: 5,
+            3436818853: 6,
+            4015836681: (0, 0, 1),
+        }
+    )
+    mat = _art_material("int_ch2diffnormglossalpha", values, {em.OPACITY: "nets"})
+    with patch.object(vista.cal, "_decode_mask_channel", return_value=mask) as read:
+        tile, scale = vista.artwork({}, mat, {})
+        assert read.call_args.kwargs["channel"] == 0
+        assert scale == (5, 6) and tuple(tile[0, 0]) == (0, 0, 255, 170)
+        mat.params.parameters[1873099624].value = True
+        assert vista.artwork({}, mat, {}) is None
+
+
+def test_simple_surface_uses_separate_mask_and_red_coverage():
+    em = fh4_emblems
+    fields = {
+        em.USE_OPACITY: True,
+        em.TILING: (1, 1),
+        574333161: (1, 1),
+        1457362472: True,
+        em.LERP: True,
+        1992206344: (1, 0, 0),
+        4015836681: (0, 1, 0),
+        em.FIRST: (0, 0, 1),
+        em.MULTIPLIER: (1, 0, 0),
+        3222774398: (0.5, 1, 1),
+    }
+    mat = _art_material(vista._SIMPLE, fields, {em.OPACITY: "screws", 1362743256: "mask"})
+    masks = np.array([[[7, 200]], [[0, 255]]], np.uint8)
+    with patch.object(vista.cal, "_decode_mask_channel", side_effect=masks):
+        tile, _ = vista.artwork({}, mat, {})
+        np.testing.assert_array_equal(tile[0], [[255, 0, 255, 7], [188, 255, 0, 200]])
+    mat.params.parameters[574333161].value = (1, 2)
+    with patch.object(vista.cal, "_decode_mask_channel", side_effect=masks):
+        assert vista.artwork({}, mat, {}) is None
+
+
+def test_full_period_preserves_uv1_and_does_not_displace_other_crops():
+    xyz = np.eye(3)
+    rgba = np.ones((64, 64, 4), np.uint8)
+    uv = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]])
+    model = SimpleNamespace(uvs=[[(0, 0)] * 3, uv])
+    with patch.object(fh4, "decode", return_value=(xyz, xyz, 0, np.arange(3))), patch.object(fh4, "SIZE", 64):
+        (repeat,) = vista._art_draws("engine", model, object(), (rgba, (3, 2)), channel=1, tiled=True)
+        assert repeat.repeat and repeat.tile is rgba
+        np.testing.assert_array_equal(np.diff(repeat.uv[repeat.indices], axis=0), np.diff(uv, axis=0) * (3, -2))
+        (padded,) = vista._art_draws("engine", model, object(), (rgba, (1, 1)), channel=1)
+        assert padded.repeat
+        crop = replace(repeat, repeat=False, uv=uv * 64)
+        pages = list(vista._pages([crop, repeat, crop]))
+        assert len(pages) == 3 and all(len(d) == 1 for d, _ in pages)
+        np.testing.assert_array_equal(pages[-1][0][0].uv, repeat.uv)
+        assert pages[-1][1] is rgba
+        model.uvs.pop()
+        assert not list(vista._art_draws("engine", model, object(), (rgba, (1, 1)), channel=1))
+
+
 def test_private_cutout_installs_matching_full_colour_and_depth_passes():
     from pathlib import PureWindowsPath
 
@@ -573,10 +774,10 @@ def test_private_cutout_installs_matching_full_colour_and_depth_passes():
     tile[:, :16, 3] = 0
     item = replace(_draw("engine"), rgb=None, uv=np.array([[8, 8], [8, 12], [24, 16]]), tile=tile)
     textures = SimpleNamespace(_lights_template=None)
-    assert vista._install_art(builder, plan, textures, [item]) == ([], None, 0)
+    assert vista._install_art(builder, plan, textures, [item]) == []
     assert drsp.children == [tex]
     textures._lights_template = _template()
-    mapped, uid, size = vista._install_art(builder, plan, textures, [item])
+    [(mapped, uid, size)] = vista._install_art(builder, plan, textures, [item])
     np.testing.assert_array_equal(mapped[0].uv, item.uv / 32)
     assert builder.layout[uid] == (32, 5)
     original, private, maco = drsp.children
@@ -624,7 +825,7 @@ def test_artwork_gets_panel_binding_and_seam_reservation_in_both_modes():
         builder.layout[uid] = (32, 5)
         panels = {}
         with (
-            patch.object(vista, "_install_art", return_value=([item], uid, 123)),
+            patch.object(vista, "_install_art", return_value=[([item], uid, 123)]),
             patch.object(vista, "_palette") as palette,
         ):
             vista.Replacement({"engine": pair}, [item]).install(plan, builder, panels, object())
@@ -723,3 +924,41 @@ def test_full_entry_retry_precedes_any_driving_detail_reduction():
             calls.clear()
             port_car.build_car(None, [], 1, 2, car, None, args, {}, {0: 1, 1: 1}, Mock(), game="FH4")
             assert calls == [(detail, True, True, True, {4: 3, 8: 4, 16: 5}) for detail in (True, False)]
+
+
+def test_repeated_mesh_splits_only_when_half_precision_would_lose_a_texel():
+    xyz = np.eye(3)
+    normals = np.tile([0.0, 1.0, 0.0], (3, 1))
+    rgba = np.zeros((256, 512, 4), np.uint8)
+    uv = np.array([[0.12, 0.25], [15.002, 0.25], [0.12, 1.5]])
+    draw = vista._periodic("engine", xyz, normals, np.arange(3).reshape(1, 3), uv[None], rgba)
+    assert draw.indices.size > 3 and draw.repeat
+    # Position on this unit simplex is the barycentric coordinate.
+    residual = draw.positions @ uv - draw.uv
+    for tri in draw.indices.reshape(-1, 3):
+        np.testing.assert_allclose(residual[tri], np.tile(np.rint(residual[tri[0]]), (3, 1)), atol=1e-12)
+    assert np.all(np.abs(draw.uv - draw.uv.astype(np.float16)) * (512, 256) <= 0.5)
+    a, b, c = draw.positions[draw.indices.reshape(-1, 3)].transpose(1, 0, 2)
+    np.testing.assert_allclose(np.cross(b - a, c - a).sum(axis=0), np.ones(3))
+    np.testing.assert_allclose(draw.normals, np.tile([0.0, 1.0, 0.0], (len(draw.positions), 1)))
+
+
+def test_normal_opacity_uses_alpha_and_constant_specular_product():
+    em = fh4_emblems
+    mat = _art_material(
+        vista._NORM,
+        {
+            em.USE_OPACITY: True,
+            1472405926: (0, 0, 1),
+            em.COLOUR: (0.5, 0.5, 0),
+            2475239088: (1, 0, 0),
+            em.BADGE_NORMAL_TILING: (1, 2),
+        },
+        {em.BADGE_NORMAL_MAP: "stitch"},
+    )
+    with patch.object(vista.cal, "_decode_mask_channel", return_value=np.array([[123]], np.uint8)) as read:
+        tile, scale = vista.artwork({}, mat, {})
+        assert read.call_args.kwargs["channel"] == 3
+        assert scale == (1, 2) and tuple(tile[0, 0]) == (188, 0, 255, 123)
+        del mat.params.parameters[2475239088]
+        assert vista.artwork({}, mat, {}) is None
