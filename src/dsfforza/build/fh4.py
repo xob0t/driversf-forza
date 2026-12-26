@@ -353,21 +353,25 @@ def stage(base, packages, out, *, roster_state=None):
     print(f"{len(rows)} packages staged in {out}, including {len(additions)} supplied FH4 cars")
 
 
-def images(out, backdrop, spec, game_emblem):
+def images(out, backdrop, spec, game_emblem, *, fonts=None):
+    from dsfforza.game import plate_fonts
 
     # A wheel centre can identify a sub-brand. Use the DSF maker fallback
     # consistently across the group until we have FH4 manufacturer artwork.
     badge = gui.badge_glyph(gui.maker_badge(gui.dsf_make(spec.make, spec.model)))
     images = {dsfcar.BADGE: dsfcar._png_bytes(badge)}
     images[dsfcar.EMBLEM] = game_emblem
-    plate = gui.nameplate(spec.model)
+    plate = gui.nameplate(spec.model, face=plate_fonts.fh4_face(fonts) if fonts else None)
+    plate.kind = "plate"  # Match the HUD cell offset in the garage, including offline fallback.
     scene = gui.render_car(out / "dngvehicles.sp", SPOOL)
     images[dsfcar.PICTURE] = gui.finish_picture(scene, badge, plate, backdrop, template(), out / "garage.png")
     images[dsfcar.PLATE] = dsfcar._png_bytes(plate)
     return images
 
 
-def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off", vsct=None, vehicle_stats=None):
+def package(
+    chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off", vsct=None, vehicle_stats=None, fonts=None
+):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf, vsct_override=vsct)
     # build_package() already holds an outer jobpool slot; nested parallel compression would
     # acquire extra slots and deadlock full fleet runs (#1070).
@@ -378,7 +382,7 @@ def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="
         "format_version": dsfcar.FORMAT_VERSION,
         "key": key,
         "version": 1,
-        "source": {"game": "FH4", "media": spec.media},
+        "source": {"game": "FH4", "media": spec.media, "plate_source": "text"},
         "car": {"model_id": model_id, "host": spec.host},
         "names": {
             "display": spec.display,
@@ -393,7 +397,7 @@ def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="
     if garage:
         manifest["garage"] = garage
     path = out / "packages" / (key + ".dsfcar")
-    dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem))
+    dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem, fonts=fonts))
     errors = dsfcar.validate(path)
     if errors:
         raise ValueError(errors)
@@ -804,6 +808,7 @@ def build_package(cars, out, spec, database=None, *, previews=True, compression=
             compression=compression,
             vsct=vsct,
             vehicle_stats=report.get("vehicle_stats"),
+            fonts=cars.parent / "ui/Fonts.zip",
         )
 
 

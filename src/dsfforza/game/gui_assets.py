@@ -59,7 +59,7 @@ from dsfforza import REPO, _accel
 from dsfforza.formats import chnk, xds
 from dsfforza.formats import dds as dds_fmt
 from dsfforza.formats.vehicle_mesh import child, payload
-from dsfforza.game import game_paths
+from dsfforza.game import game_paths, plate_fonts
 
 
 def vanilla_file(relative: str) -> Path:
@@ -508,6 +508,7 @@ def _area_weights(size: int, out: int):
 # Strokes on a 4 x 6 grid (x right, y down); each glyph is a list of polylines.
 # TODO(fit, #139): the letterforms and the chrome look of _text_plate are drawn by eye "in the
 # style of" vanilla's plates, which are each car's own logotype (no typeset font to measure).
+# Model labels use this only without a usable source UI face or glyph. Also used for maker badges.
 
 STROKES = {
     "A": [[(0, 6), (0, 2), (2, 0), (4, 2), (4, 6)], [(0, 3.5), (4, 3.5)]],
@@ -856,12 +857,16 @@ def _text_plate(text: str, height: int, italic: float) -> Image:
 PLATE_RENDER_H = 76
 
 
-def nameplate(text: str, max_w: int = 98, max_h: int = 34, min_h: int = 18) -> Image:
-    """A model nameplate fitted to max_w x max_h; a long name that would come
-    out lower than min_h is set on two lines (split at the middle space), as
-    vanilla plates such as BEETLE / CONVERTIBLE are. max_w: the cell's width less one, as
-    vanilla's plates fill it (80 of 141 are 97 to 100 wide). TODO(fit, #139): max_h and min_h
-    are chosen; vanilla's plates are logotypes 8 to 47 high with no typeset rule."""
+def nameplate(
+    text: str, max_w: int = 98, max_h: int = 34, min_h: int = 18, *, face: plate_fonts.Face | None = None
+) -> Image:
+    """Fit a single source UI label into the package's plate bounds.
+
+    TODO(fit, #139): without a usable face or glyph, the stroke fallback still splits
+    a long name at the middle space below min_h. Vanilla logotypes have no typeset rule.
+    """
+    if face is not None and (rgba := face.render(text, (max_w, max_h))) is not None:
+        return Image.from_array(rgba)
     render_h = max(2 * max_h, PLATE_RENDER_H)  # one render size for picture and HUD plates (cache)
     plate = text_plate(text, render_h)
     one = plate.fit(max_w, max_h)
@@ -4510,6 +4515,33 @@ def _plate_artwork(texts, models, font, emblems) -> dict[str, Nameplate]:
     return resolved
 
 
+def _source_plates(cars, texts, resolved, isos):
+    """Resolve UI lettering before PictureCache lookup. Leave only stroke work for prefetch."""
+    faces = {}
+    rendered = {}
+    for car in cars:
+        media = car["media"]
+        if media in resolved:
+            continue
+        game = (car.get("game") or "").upper()
+        if game not in faces:
+            faces[game] = plate_fonts.xbox_face(game, isos)
+        face = faces[game]
+        if face is None:
+            continue
+        model = texts[media]["model"]
+        key = game, model
+        if key not in rendered:
+            rgba = face.render(model, EMBLEM_PLATE_BOX)
+            if rgba is None:
+                continue
+            image = Image.from_array(rgba)
+            image.kind = "plate"
+            rendered[key] = Nameplate("text", image)
+        resolved[media] = rendered[key]
+    return faces
+
+
 def _fill_text_plates(texts, resolved, *, pool=None):
     """Render once per missing name, after the GUI workers have prefetched text."""
     fallback = {}
@@ -4523,13 +4555,14 @@ def _fill_text_plates(texts, resolved, *, pool=None):
             resolved[media] = Nameplate("text", image)
 
 
-def resolve_nameplates(texts, models, font, emblems, *, pool=None) -> dict[str, Nameplate]:
+def resolve_nameplates(texts, models, font, emblems, *, cars=(), isos=None, pool=None) -> dict[str, Nameplate]:
     resolved = _plate_artwork(texts, models, font, emblems)
+    _source_plates(cars, texts, resolved, isos)
     _fill_text_plates(texts, resolved, pool=pool)
     return resolved
 
 
-def standalone_nameplates(cars, texts, overrides, logos, *, pool=None) -> dict[str, Nameplate]:
+def standalone_nameplates(cars, texts, overrides, logos, *, isos=None, pool=None) -> dict[str, Nameplate]:
     """Package an old or GUI-less build. Source files are optional offline."""
     models, font = {}, None
     if os.environ.get("DSF_GAME_DIR") and VEHICLE_STATS_LUA.is_file():
@@ -4540,7 +4573,7 @@ def standalone_nameplates(cars, texts, overrides, logos, *, pool=None) -> dict[s
             pass
     subset = {car["media"]: texts[car["media"]] for car in cars}
     emblems = _collect_emblem_plates(cars, subset, models, normalized_models(models), overrides, logos)
-    return resolve_nameplates(subset, models, font, emblems, pool=pool)
+    return resolve_nameplates(subset, models, font, emblems, cars=cars, isos=isos, pool=pool)
 
 
 def plate_car_key(car: dict) -> str:
@@ -4579,9 +4612,10 @@ def write_nameplates(out_dir, cars, texts, resolved, overrides):
 
 
 def _plate_keys(plates, resolved):
-    """Model-script identity for both code budgets, including the image shape."""
+    """A model string can have different artwork, including different games' text faces."""
     emblems = {m: p.image for m, p in resolved.items() if p.source == "emblem"} if resolved else (plates or {})
-    return emblems, {m: (img.w, img.h, bytes(img.px)) for m, img in emblems.items()}
+    images = {m: p.image for m, p in resolved.items()} if resolved else emblems
+    return emblems, {m: (img.w, img.h, bytes(img.px)) for m, img in images.items()}
 
 
 def plan_glyphs(
@@ -4594,6 +4628,7 @@ def plan_glyphs(
     *,
     plates: dict[str, Image] | None = None,
     resolved: dict[str, Nameplate] | None = None,
+    faces: dict | None = None,
 ) -> tuple[dict, dict, dict]:
     """Assign Manufacturer/Model codes. Returns ({media: entry fields},
     {code: Image}, notes). `logos(make)` gives the Forza logo Image or None.
@@ -4690,6 +4725,7 @@ def plan_glyphs(
         if len({kind for _, kind, _ in items[room:]}) > 1:
             room = max(0, len(free) - 2)
     chosen, rest = items[:room], items[room:]
+    games = {c["media"]: (c.get("game") or "").upper() for c in cars}
     for _, kind, key in chosen:
         code = free.pop(0)
         if kind == "badge":
@@ -4703,10 +4739,10 @@ def plan_glyphs(
             if resolved and text == texts[media]["model"]:
                 glyphs[code] = resolved[media].image
             else:
-                glyphs[code] = emblem_map[media] if signature else nameplate(text)
+                glyphs[code] = emblem_map[media] if signature else nameplate(text, face=(faces or {}).get(games[media]))
             glyphs[code].kind = "plate"
             notes["plates"][text if text not in notes["plates"] else f"{text} ({media})"] = code
-            if signature:
+            if signature and media in emblem_map:
                 notes["emblem_plates"].extend(plate_cars[key])
             for media in plate_cars[key]:
                 entries[media]["Model"] = code
@@ -5088,6 +5124,7 @@ def _build(
     norm_models = normalized_models(models)
     emblem_plates = _collect_emblem_plates(data["cars"], texts, models, norm_models, names, logos, jobs=jobs)
     resolved = _plate_artwork(texts, models, (font_sheet, font_records), emblem_plates)
+    faces = _source_plates(data["cars"], texts, resolved, isos)
     plate_digests = {m: plate.cache_key() for m, plate in resolved.items()}
 
     def _cache_inputs(media: str) -> dict:
@@ -5137,7 +5174,9 @@ def _build(
         _fill_text_plates(texts, resolved)
         out_dir.mkdir(parents=True, exist_ok=True)
         renders.submit(parts, preview_path)  # they render while the plates below are drawn
-        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos, resolved=resolved)
+        planned, glyphs, notes = plan_glyphs(
+            data["cars"], texts, makes, models, free, logos, resolved=resolved, faces=faces
+        )
         pictures, hud, report = {}, {}, {"_codes": notes}
         # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
         undrawn = {

@@ -483,8 +483,11 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
 
     def test_nameplate_round_trip(self):
         """The very same pixels go to the picture, the HUD, the ZIP and both installer paths."""
+        from tests.test_nameplates import xbox_dt
+
         from dsfforza.build import car_gui
         from dsfforza.game import gui_assets as g
+        from dsfforza.game import plate_fonts
 
         models = {("TEST", "STOCK"): (91, "ID:10"), ("TEST", "CORVETTE"): (92, "ID:11")}
         makes = {"TEST": (33, "ID:1")}
@@ -492,7 +495,8 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         font = sheet, {91: [91, 0, 0, 100, 47, 0, 1, 99, 99, 0]}
         media = "TEST_Car_10"
         cars = self.dng["cars"]
-        for model, source in (("STOCK", "vanilla"), ("CORVETTE SPORT", "emblem"), ("CUSTOM", "text")):
+        face = plate_fonts.read_xbox(xbox_dt(), "FH1")
+        for model, source in (("STOCK", "vanilla"), ("CORVETTE SPORT", "emblem"), ("CUSTOM", "text"), ("A", "text")):
             with self.subTest(model=model):
                 gui = self.fake_gui()
                 override = source == "text"
@@ -501,7 +505,11 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
                 gui.car_texts.return_value[media]["family"] = "CORVETTE"
                 texts = {media: dict(gui.car_texts.return_value[media], model=model)}
                 emblems = {media: g.Image(6, 4, bytes(range(96)))} if source == "emblem" else {}
-                resolved = g.resolve_nameplates(texts, models, font, emblems)
+                with mock.patch.object(plate_fonts, "xbox_face", return_value=face):
+                    resolved = g.resolve_nameplates(texts, models, font, emblems, cars=cars)
+                if model == "A":
+                    self.assertEqual(resolved[media].image.px, g.nameplate("A", face=face).px)
+                    self.assertNotEqual(resolved[media].image.px, g.nameplate("A").px)
                 self.assertEqual(resolved[media].source, source)
                 narrow, small, _ = g.plan_glyphs(cars, texts, makes, models, [212], None, resolved=resolved)
                 wide, glyphs, _ = g.plan_wide_glyphs(cars, texts, makes, models, None, resolved=resolved)
@@ -565,7 +573,10 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
                 self.assertEqual(images["plate.png"], dsfcar._png_bytes(image))
             # A new manifest can reuse a media name and still have different inputs.
             changed = [dict(cars[0], spool_id=3)]
-            with mock.patch.object(g, "_forza_car_cache_dir", return_value=None):
+            with (
+                mock.patch.object(g, "_forza_car_cache_dir", return_value=None),
+                mock.patch.object(g.plate_fonts, "xbox_face", return_value=None),
+            ):
                 result = dsfcar._package_plates(self.build, changed, {}, None, None)
             self.assertEqual(result[media], ("text", dsfcar._png_bytes(picture)))
 
@@ -579,6 +590,7 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
         with (
             mock.patch.object(dsfcar, "_gui", return_value=gui),
             mock.patch.object(g, "_forza_car_cache_dir", return_value=None),
+            mock.patch.object(g.plate_fonts, "xbox_face", return_value=None),
         ):
             [old] = dsfcar.pack(self.build, [media], self.tmp / "old", image_cache=stale, jobs=1)
             manifest, _, images = dsfcar.read(old)

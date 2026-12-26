@@ -549,9 +549,9 @@ exceptions):**
    fit aspect-preserving into `EMBLEM_PLATE_BOX = (98, 34)` (`dsfcar.image_limits`). Cars
    matching a vanilla stock plate keep their vanilla stock plate; cars without a clean
    emblem script (and offline/Web Builder builds without cached `.carbin`/`nodamage.xds`)
-   fall back cleanly to `nameplate()` (`_text_plate`).
+   use the model label described below when the source UI font is available.
 
-**721-car roster survey (49 vanilla-matched + 672 non-vanilla cars):**
+**Original 721-car emblem survey (49 vanilla-matched + 672 non-vanilla cars):**
 
 Production `gui_assets._collect_emblem_plates` extracts **289 / 672 (43.0%)** non-vanilla
 cars as authentic Forza model-script nameplates and falls back cleanly to `_text_plate` on
@@ -607,15 +607,121 @@ text and PNG bytes, while `ModelName` can still share a string ID. Family-only s
 matches (nine Corvettes) no longer displace resolved plates. Legacy archives keep
 their family fallback. The one-byte HUD can still use families under code pressure.
 
+### Source UI model labels (#139, confirmed-static)
+
+For both Xbox games, read the matching `.fbf` objects and `.bgf` elements,
+slides and tracks in `media/UI.zip` with `formats.anark`. The UIContract property
+`0xacd04674` has the low 24 bits of `h24("TEXT_CAR_MODEL")`. It identifies the
+model even when the scene author named the text node `TEXT_2`.
+
+* FM4 `scenes/ui4/245_c_cal_giftcar` binds this field to `TECT_CAR_MODEL`,
+  object 10, element 9 at BGF `0x851`. The FBF specifies
+  `d_helvetica77-condensed bold`, size 40 and tracking 0. BGF TextColor is
+  (47,47,47,255) but Opacity is 0. Both INTRO and IDLE enable the element
+  and override **only EndTime**, to 15676. Neither element 9 nor its parent
+  CAR_INFO (6) has an opacity track. The 520–1000 ms fade to 100 on element
+  **10** belongs to object **11**, WAIT_SPINNER. No visible colour follows
+  from that animation alone.
+* FM4 `104_c_car_details` binds the same field to `TITLE_BAR_LOGO.TEXT_2`
+  (object 138, element 93, BGF `0x346a`, sample “Gallardo Superleggera”).
+  FBF `d bold` and the gift-car face both map to D in `fontmap.xml`.
+  Size 34, tracking 0, TextColor (255,255,255,255), Opacity 100. LOGO ON,
+  LOGO OFF and TIME_TRIAL all enable it, with no colour or opacity override.
+  Independent check in `108_c_buy_carselect`, same binding, object 1749
+  (BGF `0xf98d`), identical face, size, tracking and opaque white.
+* FH1 `104_c_car_details`, object 27 `Text_CAR_MODEL`, element 17 at
+  BGF `0x1acc`, is active on Slide1. Face `horizon_a` maps to A, size 16,
+  tracking 0, TextColor (233,233,233,255), Opacity 100. No opacity track.
+* FH4 `media/UI.zip`, `Resources/Anthem/Shared_CarSelect.xaml`, style
+  `A_Style_FZTextBlock_CarSelectCarousel_MainTitle` converts DisplayName with
+  `A_StringToUpper`. Its base `A_Style_TextBlock_CarSelect_Car` sets Horizon_A,
+  size 34 and `A_Color_CarSelect_ItemTitle`. The inherited Heading and
+  HorizonA styles in `Global_TextStyles.xaml` add no tracking or skew.
+  The carousel supplies the uppercase full model and face. Its dark
+  `#FF3C3C3C` title (Global_Theme_Default.xaml:276) sits on a light
+  `#AAE6E6E6` banner (Shared_CarSelect.xaml:269–283).
+* For the dark DSF plate cell use FH4's light foreground. In
+  `Scenes/Anthem/A_PostRaceCarReward.xaml:24–28,122–124`, CarNameText
+  uses `A_StringToUpper` and `A_Style_FZTextBlock_CarName`, based on
+  HorizonA with `A_Color_SubHeader_Text`. In `Resources/Anthem/Global_Colors.xaml`
+  this resolves to **#FFFFFFFF** (line 112), identical to both HUD text
+  colours (117–118). Only the foreground comes from the reward screen.
+  Its inline `A_Style_FZRun_CarReward_MODEL` can switch to Horizon_B (30–32).
+  The separate NameLine layout in `A_CarSelectCarInfoLabel.xaml` uses a
+  −7° skew and a model-dependent TrackingAdjust.
+
+Check on the recovered DSF backdrop (`backdrop-v3-filled.rgba`): the
+34-row plate band centred at (20 + 99/2, 147 + 25) has median RGB (16,16,16).
+Using WCAG relative sRGB luminance for opaque pixels, the old carousel grey
+gives 1.72:1 contrast there and white gives 19.03:1. On a representative
+RGB (28,28,28) HUD background the corresponding ratios are 1.54:1 and
+17.04:1. These ratios check the source choice. They do not set the colour.
+
+The dashboard cache copies of FM4 `d_vector_aa.dt` and FH1 `a_vector_aa.dt`
+matched their disc `media/UI/Fonts.zip` members byte for byte. Read that cache
+first, then the selected game discs. The 295 / 237 glyphs have respective
+ascender, descender and units per em (879, −250, 1000) / (1115, −372, 991).
+Use em advances and header space widths 0.187 / 0.1826438, as in
+`Font::MeasureChar` (FM4 `0x823555bc..0x82355820`). The Xbox directory maps
+characters to individual glyphs. The FM4 VS `0x82216220` and PS
+`0x82215f00/0x822166c8` encode position with |x| and fill where
+`(u² − v) × sign(x) ≤ 0`. Use the dashboard rasterizer's 4 × 4 coverage.
+
+FH4 reads `Horizon_A.vfont` and `.vfont0` from `ui/Fonts.zip` next to the
+supplied cars directory. The 242 glyphs include a 0.201171875 em space.
+After the 28-byte glyph records at +196, each of the 845 little-endian
+`<IIf` records adds a signed em adjustment before the second character.
+Use the VS `0x5b0fbc0` and PS `0x56c9970` from
+[the gauge study](fh4-digital-gauges.md), including coarse 2 × 2 quad
+derivatives and alpha compositing. The synthetic curved-glyph test checks
+the batched result against `fh4_gauges._vfont_coverage`.
+
+Fit the ink bounds of the full single line, including quadratic extrema
+and excluding external AA fins. One uniform scale cancels the source font
+size, and centring cancels the common baseline and x origin. Keep the
+existing 98 × 34 package limit (`dsfcar.image_limits`). Both atlas writers
+use x offset (99 − width) div 2 and round(25 − height / 2) for y.
+`font_virtual.cpp` rejects sizes above `kCell − 1` (98) on either axis.
+Exact vanilla matches and selected physical emblems keep priority. Missing
+files or a missing character send the whole name to the marked stroke fallback.
+
+Resolve UI text before the picture cache lookup. A text plate's dimensions
+and RGBA digest distinguish it from the former literal `"text"` picture key.
+Both glyph planners distinguish different faces for the same model by image
+bytes. Packages retain `source.plate_source = "text"` and the PNG digest
+in the reuse fingerprint. The FH4 builder marks the image as a plate before
+composing the picture. Without this tag `glyph_y` used the maker badge
+offset (99 − height), placing the 759 FH4 labels 57–72 pixels below their
+HUD positions. The same placement now applies to the offline fallback.
+No font data is distributed.
+
+**Roster check.** Use the 721-car build's `dngvehicles.json` for source game
+and `gui-assets.json` for the earlier plate source. Resolve all names again
+with `car_texts` since 49 vanilla and nine family matches have localization
+IDs in that report. For FH4 use the 759 player specifications from
+`fh4 stock` (English string tables). Request UI lettering even for cars that
+keep existing artwork, and check every result for nonzero coverage, partial
+alpha and package bounds. Distinct characters include space.
+
+| Source | Characters covered | Nonempty UI renders | Stroke → UI | Missing glyphs | Still stroke |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FM4 | 45/45 | 551/551 | 309 | 0 | 0 |
+| FH1 | 44/44 | 170/170 | 74 | 0 | 0 |
+| FH4 | 54/54 | 759/759 | 759 | 0 | 0 |
+
+The 383 Xbox text fallbacks matched the direct UI renders byte for byte
+through `_source_plates`. The 49 stock and 289 emblem choices stay in place.
+In `out/139/verified/coverage.json`, all 1,480 renders have partial alpha
+and at least 240 nontransparent pixels. The single-line fit leaves 11
+labels only four pixels tall (2 FM4, 1 FH1, 8 FH4). Long names such as
+`ACU_66_JHARX02a_09` and `CHE_CORVETTEGSC_10` can be difficult to read
+at native size. Coverage does not establish in-game legibility.
+
 ### Model artwork sources still to verify (#139)
 
-No complete raster model-logo set surfaced in the UI inventories. FM4
-`245_c_cal_giftcar.fbf` object 10 (`TECT_CAR_MODEL`, BGF `0x851`) uses face D at 40,
-and FH1 `104_c_car_details.fbf` object 27 (`Text_CAR_MODEL`, BGF `0x1acc`) uses
-`Horizon_A` at 16. The respective vector faces cover 721/721 Xbox model strings.
-FH4 `Shared_CarSelect.xaml` binds uppercase `DisplayName` to `Horizon_A` at 34
-(759/759 player cars). Physical badge swatches bind `mfr_model` on 415 FH4 cars
-and `mfr_trimlevel` on 304. These are leads for extraction and fallback lettering.
+No complete raster model-logo set surfaced in the UI inventories.
+Physical badge swatches bind `mfr_model` on 415 FH4 cars
+and `mfr_trimlevel` on 304. These are leads for extraction.
 Review of all 289 Xbox selections identified 181 recognizable models, 86 partial
 or ambiguous and 22 non-identifying, plus at least 65 recognizable scripts among
 the 383 text fallbacks. Transport preserves these existing choices.
@@ -965,9 +1071,10 @@ all are horizontally centred (48.5..51) and bottom-aligned (20 exact, rest 1..9 
 58x58 square; `dsfcar.image_limits` still accepts `LEGACY_BADGE_H = 58`).
 
 The 141 vanilla plates centre at `y = 25` (`PLATE_CENTRE_Y`, range 17.5..33.5) and `x = 49..53.5`;
-widths fill up to 97..100 px, heights span 8..47 px (106 one-line, 35 two-line). Because
-their dimensions are art rather than a formula, `nameplate`'s 34 px cap and 18 px two-line
-threshold stay fitted (`TODO(fit, #139)`).
+widths fill up to 97..100 px, heights span 8..47 px (106 one-line, 35 two-line).
+The stroke fallback's original 34 px cap and 18 px two-line
+threshold stay fitted (`TODO(fit, #139)`). Source UI labels use the existing
+package bounds without splitting the line.
 
 ### Backdrop recovery (`#552`)
 
@@ -1096,7 +1203,8 @@ and mesh mismatches. No per-model correction is applied.
 | one-byte code budget: family plates, by car count, blanks | `plan_glyphs` | tooling | allocation without plugin |
 | plate width 98 | `nameplate`, `EMBLEM_PLATE_BOX` | derived | cell; vanilla plates fill it (median 97, p90 99) |
 | Forza model-script emblem extraction, maker exclusion & chrome luminance lift | `emblem_nameplate`, `_select_emblem_plate`, `_style_emblem_plate` | **derived (`#139`)** | Forza stock `emblem`/`badge`/`badge_chrome` + `nodamage.xds` (`alpha >= 128`), `ForzaUI.logo`, vanilla `vehicles_font` luminance; 721-car roster survey (289/672 non-vanilla) |
-| fallback plate height cap 34, two lines under 18 | `nameplate` | fitted | `#139` (fallback for cars without usable Forza emblem script) |
+| source UI lettering | `plate_fonts` | derived | "Source UI model labels" above, package bounds, Xbox TEXT_CAR_MODEL and FH4 carousel |
+| fallback plate height cap 34, two lines under 18 | `nameplate` | fitted | `#139` (missing UI fonts or glyphs, maker badges) |
 | text badge height 30 | `TEXT_BADGE_H` | fitted | `#139` |
 | stroke font, marks, punctuation advances | `STROKES`, `MARKS_*`, `NARROW`, `MARK_STACK` | fitted | `#139`: car script or Forza UI font |
 | chrome look: stroke 0.95, outline 0.55, italic 0.22, gradient 235/150/40, outline 20, blue x 1.03 | `_text_plate` | fitted | `#139` |
