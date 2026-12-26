@@ -1392,25 +1392,29 @@ halve `FORZA_Dashboard` layer counts on multi-LED shift bars:
 1. **Exact `.vfont` horizontal overhang (`_font_overhang_em`) and `ScaleY != 1`
    horizontal bounding (`_text_node_outside_crop`)**: computes exact max glyph
    overhang past `[0, advance]` from the loaded `.vfont` vertices (`<= 0.0596
-   em` across all five DG fonts vs the `0.5 em` placeholder) and delegates
-   `ScaleY != 1` vertically overlapping off-crop text to `_bounded_text_outside_crop`
-   with `vert_extent = y_hi - y_lo`. Unblocks `FOR_FiestaSTRX43_15`'s leftmost
-   green shift LED #1 (`8/10 -> 10/10` LEDs) and `FOR_14_FiestaGRC_17`'s
-   `ScaleY="1.2" SkewX="-5"` `Text_Gear`.
+   em` across all five DG fonts vs the `0.5 em` placeholder, without downward
+   clamping) and delegates `ScaleY != 1` vertically overlapping off-crop text to
+   `_bounded_text_outside_crop` with `vert_extent = max(h_max, sy * h_max)`.
+   Unblocks `FOR_FiestaSTRX43_15`'s leftmost green shift LED #1 (`8/10 -> 10/10`
+   LEDs) and `FOR_14_FiestaGRC_17`'s `ScaleY="1.2" SkewX="-5"` `Text_Gear`.
 2. **Exact identity `<Canvas.RenderTransform>` (`_canvas_children_ok`)**: skips
    Blend boilerplate `<Canvas.RenderTransform>` whose `_parse_transform_group`
-   equals exact identity `(1, 1, 0, 0, False)` when not geometry-animated across
-   `_eval_canvas`, `_eval_tach_canvas`, and `_subtree_outside_crop` (unlocking
-   `FOR_HooniganEscort_78`, `FOR_HooniganF150_77`, `FOR_HooniganFiestaWRC_17`,
-   `FOR_MSportFiesta_17`, `NIS_R390_98`, and live `DG2_LCD` gear on
-   `DOD_43_ViperFD_06`).
+   equals exact identity `(1, 1, 0, 0, False)` when neither the `<Canvas>` nor
+   any named child transform inside `<Canvas.RenderTransform>` is targeted by a
+   storyboard, across `_eval_canvas`, `_eval_tach_canvas`, and
+   `_subtree_outside_crop` (unlocking `FOR_HooniganEscort_78`,
+   `FOR_HooniganF150_77`, `FOR_HooniganFiestaWRC_17`, `FOR_MSportFiesta_17`,
+   `NIS_R390_98`, and live `DG2_LCD` gear on `DOD_43_ViperFD_06`).
 3. **WPF Auto single-dimension `<Image>` aspect resolution
    (`_image_resolved_dims`)**: resolves omitted `Height` or `Width` from native
-   aspect ratio (`rw * sh / sw`, matching WPF `Viewbox.ComputeScaleFactor` on
-   `FOR_14_FiestaGRC_17`'s `Width="128"` `96 × 96` shift sprites) in both
-   `_eval_tach_image` and `_rect_or_image_outside`.
+   aspect ratio (`rw * sh / sw`, matching WPF `Viewbox.ComputeScaleFactor` for
+   `Stretch in {"Uniform", "Fill"}` on `FOR_14_FiestaGRC_17`'s `Width="128"`
+   `96 × 96` shift sprites) in both `_eval_tach_image` and
+   `_rect_or_image_outside`.
 4. **Static hidden skip (`_tach_static_skip`)**: skips un-animated
-   `Visibility != "Visible"` elements (`name not in st.all_targets`) and
+   `Visibility in {"Hidden", "Collapsed"}` elements (`name not in
+   st.all_targets`, rejecting `{Binding ...}` visibility expressions such as
+   `FER_FXX_05`'s `TCS_Texture_ON` / `ABS_Texture_ON` / `STM_Texture_ON`) and
    uncontrolled `Opacity="0"` masks regardless of `Visibility`, completing
    `POR_918Spyder_14` from `46/69 -> 69/69` segments (adding its full
    23-segment acid-green right-pod ring).

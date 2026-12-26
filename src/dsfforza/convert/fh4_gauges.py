@@ -1403,7 +1403,7 @@ def _font_overhang_em(font: _Font) -> float:
         if g.triangles.size:
             gx = np.abs(g.triangles[..., 0]) - 0.5
             over = max(over, float(-gx.min()), float(gx.max() - g.advance))
-    return min(_DG_MAX_OVERHANG_EM, max(0.0, over))
+    return max(0.0, over)
 
 
 def _bounded_text_outside_crop(
@@ -1504,7 +1504,7 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
             skew_x,
             st.box_n,
             rto_centre=rto_c,
-            vert_extent=y_hi - y_lo,
+            vert_extent=max(h_max, sy * h_max),
         )
     if _text_outside_crop(ff, left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_c, vert_extent=h_max):
         return True
@@ -1550,12 +1550,10 @@ def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, nam
             return False
         stroke_pad = sw / 2.0
     if tag == "Image" and (rw <= 0 or rh <= 0):
-        src = node.get("Source", "")
-        if not src or ("Width" in node.attrib and "Height" in node.attrib):
+        if "Width" in node.attrib and "Height" in node.attrib:
             return False
-        try:
-            img = st.resolve(src)
-        except (KeyError, ValueError):
+        img = _resolve_rgba8(node, st)
+        if img is None:
             return False
         dims = _image_resolved_dims(node, img.shape[1], img.shape[0])
         if dims is None:
@@ -3350,11 +3348,25 @@ def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> boo
     """True when an un-animated element is a harmless startup opacity=0 mask or static hidden node."""
     if op == 0.0 and name not in st.controlled_targets:
         return True
-    return vis != "Visible" and name not in st.all_targets
+    return vis in {"Hidden", "Collapsed"} and name not in st.all_targets
+
+
+def _resolve_rgba8(node: ET.Element, st: _GearEvalState) -> np.ndarray | None:
+    """Resolve an Image's `Source` into a validated uint8 RGBA array, or None on missing/invalid source."""
+    src = node.get("Source", "")
+    if not src:
+        return None
+    try:
+        img = st.resolve(src)
+    except (KeyError, ValueError):
+        return None
+    return img if (img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 4) else None
 
 
 def _image_resolved_dims(node: ET.Element, sw: int, sh: int) -> tuple[float, float] | None:
     """Resolve WPF Image (width, height), supporting Auto omitted Width or Height from native aspect."""
+    if sw <= 0 or sh <= 0 or node.get("Stretch", "Uniform") not in {"Uniform", "Fill"}:
+        return None
     has_w, has_h = "Width" in node.attrib, "Height" in node.attrib
     if not has_w and not has_h:
         return (float(sw), float(sh))
@@ -3479,6 +3491,45 @@ def _eval_tach_image_live(
     return True
 
 
+def _resolve_tach_image(
+    node: ET.Element,
+    rx: float,
+    ry: float,
+    st: _GearEvalState,
+) -> tuple[np.ndarray, tuple[float, float, float, float]] | str | None:
+    """Resolve Image bounds, cull off-crop before loading explicit-sized Sources, and validate Stretch."""
+    img: np.ndarray | None = None
+    if "Width" in node.attrib and "Height" in node.attrib:
+        rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+        if not (math.isfinite(rw) and math.isfinite(rh)) or rw <= 0 or rh <= 0:
+            return None
+    else:
+        img = _resolve_rgba8(node, st)
+        if img is None:
+            return None
+        dims = _image_resolved_dims(node, img.shape[1], img.shape[0])
+        if dims is None:
+            return None
+        rw, rh = dims
+    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh)
+    if bounds is None:
+        return None
+    bx0, by0, bx1, by1 = bounds
+    nx0, ny0, nx1, ny1 = st.box_n
+    if bx1 <= bx0 or by1 <= by0:
+        return None
+    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+        return "outside"
+    if img is None:
+        img = _resolve_rgba8(node, st)
+        if img is None:
+            return None
+    sh, sw = img.shape[:2]
+    if not _valid_image_stretch(node, rw, rh, sw, sh):
+        return None
+    return img, bounds
+
+
 def _eval_tach_image(
     node: ET.Element,
     px: float,
@@ -3504,25 +3555,12 @@ def _eval_tach_image(
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
         return False
-    img = st.resolve(node.attrib["Source"])
-    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 4:
-        return False
-    sh, sw = img.shape[:2]
-    dims = _image_resolved_dims(node, sw, sh)
-    if dims is None:
-        return False
-    rw, rh = dims
-    bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh)
-    if bounds is None:
-        return False
-    bx0, by0, bx1, by1 = bounds
-    nx0, ny0, nx1, ny1 = st.box_n
-    if bx1 <= bx0 or by1 <= by0:
-        return False
-    if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
+    resolved = _resolve_tach_image(node, rx, ry, st)
+    if resolved == "outside":
         return True
-    if not _valid_image_stretch(node, rw, rh, sw, sh):
+    if resolved is None:
         return False
+    img, bounds = resolved
     if not is_live:
         if vis != "Visible":
             return False
@@ -3626,7 +3664,12 @@ def _canvas_children_ok(node: ET.Element, name: str, st: _GearEvalState) -> bool
         ctag = c.tag.split("}")[-1]
         if "." not in ctag or c.tag.endswith("VisualStateGroups"):
             continue
-        if c.tag == rt_tag and not saw_rt and name not in st.geom_targets:
+        if (
+            c.tag == rt_tag
+            and not saw_rt
+            and name not in st.geom_targets
+            and not any(e.get(_NAME) in st.all_targets for e in c.iter())
+        ):
             saw_rt = True
             if _parse_transform_group(c) != (1.0, 1.0, 0.0, 0.0, False):
                 return False
