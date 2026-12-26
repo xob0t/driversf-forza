@@ -70,10 +70,11 @@ FORZA_FI_EPS = 0.001
 # 370Z's LCD panels (research/cockpit.md, "Digital clusters"). Such faces are
 # drawn textured (DISPLAY_FACE); the rest as a blank display.
 DIGITAL_TECHNIQUES = {"digital_gauge"}
-# TODO(fit, #507): Forza's cockpit_digital_gauge (FH1 0x9f250 / FM4) samples only
-# digitalGaugeSampler (runtime Dash_<car>.bsg render target over a transparent black
-# clear; no off-state colour in interior_LOD0). Keep the off-screen colour until derived.
-DISPLAY_COLOUR = (12, 14, 16, 255)
+# Confirmed-static (FH1 cockpit_digital_gauge PS 0x9f250, FM4 PS 0x25cdc): samples only
+# digitalGaugeSampler (runtime Dash_<car>.bsg render target cleared to (0, 0, 0, 0),
+# multiplied by DigitalGaugeScale = 0.09, no base colour in interior_LOD0). Unlit or
+# undriven digital_gauge faces therefore evaluate to linear (0, 0, 0) -> (0, 0, 0, 255).
+DISPLAY_COLOUR = (0, 0, 0, 255)
 DISPLAY_FACE = "digital_gauge_face"  # renamed subsection: classify_cockpit -> textured, interior_LOD0
 # A face mapping is a real picture of the display when it is undistorted
 # (median ratio of the UV map's singular values) and at least as dense as a
@@ -82,19 +83,23 @@ DISPLAY_FACE = "digital_gauge_face"  # renamed subsection: classify_cockpit -> t
 # (anisotropy 17 to 320).
 FACE_MAX_ANISOTROPY = 2.0
 FACE_MIN_DENSITY = 1.0
-# Fallback flat colours for synthetic pod geometry (dsf_dial_display/bezel) and
-# subsections whose Forza texture isn't extracted yet (cockpit_wood's wood.xds).
+# Confirmed-static (FH1 ps 0xf5490, FM4 ps 0x1c9cc CTAB; Normal.xml <missing> omits BlackColor):
+# CCarBodyModel fallback technique `missing` uses compiled CTAB default (0.001, 0.001, 0.001) linear
+# (linear_to_srgb(0.001) * 255 = 3.29 -> (3, 3, 3, 255)).
+MISSING_BLACK_LINEAR = (0.001, 0.001, 0.001)
+MISSING_BLACK_RGBA = (3, 3, 3, 255)
+# Fallback flat colours for synthetic converter pod geometry (`dsf_dial_display`/`dsf_dial_bezel`)
+# and untextured placeholders with no finite UV mapping (`FLAT_DEFAULT` -> `missing` fallback).
 # Real Forza cabin/outside trims derive their flat colour from Forza's shaders,
-# Normal.xml / ShaderSettings.xml, Shared.zip means, and interior_LOD0/nodamage_LOD0
-# texels (derived_flat_colour); mirror glass and tiling chrome use DSF's shared chrome.
-# TODO(fit, #507): dsf_dial_bezel, wood fallback (when wood.xds is absent from cache),
-# and FLAT_DEFAULT (borrowed untextured subsections with no atlas family).
+# Normal.xml / ShaderSettings.xml, Shared.zip means, car `wood.xds`, and
+# interior_LOD0/nodamage_LOD0 texels (`derived_flat_colour`); mirror glass and tiling
+# chrome use DSF's shared chrome.
+# TODO(fit, #505): dsf_dial_bezel (synthetic converter pod housing alongside POD_BEZEL = 0.006).
 FLAT_COCKPIT = [
     (re.compile(r"^dsf_dial_display$"), DISPLAY_COLOUR),  # a virtual display's screen (pod_display)
     (re.compile(r"^dsf_dial_bezel$"), (30, 30, 32, 255)),  # ... and its housing
-    (re.compile(r"wood", re.I), (84, 48, 26, 255)),  # fallback when wood.xds is not in car.folder
 ]
-FLAT_DEFAULT = (34, 34, 36, 255)
+FLAT_DEFAULT = MISSING_BLACK_RGBA
 VIRTUAL_ONLY_FLAT = {r"^dsf_dial_display$", r"^dsf_dial_bezel$"}  # only where a wheel display moved (pod_display)
 # Confirmed-static (150-vehicle audit of out/vanilla/Install/dngvehicles.sp, 147 kind-1
 # interiors): 145/147 use GLOBAL_Chassis_LOD1 (10122b9653b14e2a, stride 32, flag 5); the
@@ -167,9 +172,6 @@ UNICOLOR_CARBON_COLOR = (0.10, 0.10, 0.10)  # cockpit_unicolor_carbon_fiber (Nor
 CARBON_NO_ENV_LINEAR = (0.20, 0.20, 0.20)  # cockpit_carbon_fiber_no_env CTAB (FH1 0xb0194 / FM4 0x30468, linear)
 HEADLINER_COLOR = (0.24, 0.24, 0.24)  # cockpit_headliner (FH1 0xa9530, FM4 0x2ca5c)
 BLACK_COLOR = (0.20, 0.20, 0.20)  # black (FH1 0x8adf4, FM4 0x1c9cc)
-# Confirmed-static (FH1 ps 0xf5490, FM4 ps 0x1c9cc CTAB; Normal.xml <missing> omits BlackColor):
-# CCarBodyModel fallback technique `missing` uses compiled CTAB default (0.001, 0.001, 0.001) linear.
-MISSING_BLACK_LINEAR = (0.001, 0.001, 0.001)
 RUBBER_TRIM_COLOR = (0.15, 0.15, 0.15)  # rubber_trim (FH1 0x89034, FM4 0x1c1a0)
 GRILLE_COLOR = (0.80, 0.80, 0.80)  # grille{1,2}{,_alpha} (Normal.xml, sRGB)
 # Confirmed-static (FH1 & FM4 Shared.zip/textures.xml): Grille1Sampler -> grille1_alpha.xds,
@@ -371,7 +373,7 @@ def _procedural_flat_colour(
     cc: dict[str, dict[str, tuple[float, float, float]]],
     *,
     outside: bool,
-    wood_rgb: tuple[float, float, float] | None,
+    wood_lin: tuple[float, float, float] | None,
 ) -> tuple[int, int, int, int] | None:
     """Forza-derived RGBA for procedural / shared-texture shaders with no car-atlas diffuse
     fetch in shaders_v16.fxobj; None for car-atlas shaders."""
@@ -394,7 +396,10 @@ def _procedural_flat_colour(
     if tech == "black":
         rgb = _rgb_param(cc, ("black",), "BlackColor", BLACK_COLOR)
         return tuple(max(0, min(255, round(c * 255))) for c in rgb) + (255,)
-    if tech == "missing" or tech in fm.BODY_WHEEL_BLUR_TECHNIQUES:
+    if tech == "missing" or tech in fm.BODY_WHEEL_BLUR_TECHNIQUES or (outside and "wood" in tech):
+        # Outside `wood` (e.g. FH1 FER_F40_87 a_pillar:wood, 3,956 tris): LOD-0 remapper
+        # (FH1 0x82da03d0 / FM4 0x828f9c30) leaves outside sections un-prefixed (`wood`),
+        # which does not exist in shaders_v16.fxobj, so Forza falls back to `missing`.
         own_missing = cc.get("missing", {}).get("BlackColor")
         if own_missing is not None:
             return tuple(max(0, min(255, round(c * 255))) for c in own_missing) + (255,)
@@ -407,11 +412,15 @@ def _procedural_flat_colour(
         t_lin = GRILLE_TEXEL_LIN[tech]
         return tuple(_srgb_byte(tl * srgb_to_linear(c)) for tl, c in zip(t_lin, gcol)) + (255,)
     if "wood" in tech:
-        if wood_rgb is not None:
+        if wood_lin is not None:
             ps = _scalar_param(ss, ("cockpit_wood",), "PaintScale", WOOD_PAINT_SCALE)
             k = ps / CABIN_BASE_PAINT_SCALE
-            return _scale_srgb_rgb(wood_rgb, (k, k, k))
-        return flat_colour(tech)
+            return tuple(_srgb_byte(c * k) for c in wood_lin) + (255,)
+        # Confirmed-static (FH1 cockpit_wood PS 0xac154, FM4 PS 0x2d740 + Shared.zip textures.xml):
+        # CockpitWoodSampler loads %CARFOLDER%/wood.xds with no shared fallback; when a car zip
+        # genuinely lacks wood.xds (MER_C32AMG_04, MIN_Clubman_11, VW_SciroccoR_11), an unbound
+        # Xenos sampler returns (0, 0, 0) -> 0 * PaintScale = (0, 0, 0, 255).
+        return (0, 0, 0, 255)
     return None
 
 
@@ -452,7 +461,7 @@ def derived_flat_colour(
     *,
     outside: bool = False,
     classifier=None,
-    wood_rgb: tuple[float, float, float] | None = None,
+    wood_lin: tuple[float, float, float] | None = None,
 ) -> tuple[int, int, int, int]:
     """Forza-derived RGBA for a flat cockpit subsection (no eye-chosen fallback where Forza's
     shaders, Normal.xml / ShaderSettings.xml, Shared.zip means, or car atlases supply it)."""
@@ -465,7 +474,7 @@ def derived_flat_colour(
     tech = src_name.lower()
     ss = settings or {}
     cc = colours or {}
-    proc = _procedural_flat_colour(tech, ss, cc, outside=outside, wood_rgb=wood_rgb)
+    proc = _procedural_flat_colour(tech, ss, cc, outside=outside, wood_lin=wood_lin)
     if proc is not None:
         return proc
 

@@ -986,6 +986,66 @@ def extract_dash(source: Source, media: str, cache: Path, log=print, *, cache_on
     return written
 
 
+WOOD_STAMP = "wood_source.json"
+
+
+def _cockpit_has_wood(folder: Path, media: str) -> bool:
+    """True when `<media>_cockpit.carbin` exists in `folder` and carries a non-empty `wood` subsection."""
+    from dsfforza.formats import carbin
+
+    sections = cockpit.load_cockpit(folder, media)
+    if not sections:
+        return False
+    return any(
+        "wood" in sub.material.lower() and len(carbin.sub_tri_array(sub))
+        for section in sections
+        for sub in section.subsections
+    )
+
+
+def _unlink_stale_wood(folder: Path) -> None:
+    if not folder.is_dir():
+        return
+    for p in list(folder.iterdir()):
+        if p.name.lower() == "wood.xds":
+            p.unlink(missing_ok=True)
+
+
+def extract_wood(source: Source, media: str, folder: Path, log=print, *, cache_only: bool = False) -> list[str]:
+    """Extract `wood.xds` (CockpitWoodSampler, Shared.zip textures.xml) on demand whenever
+    `<media>_cockpit.carbin` contains a `wood` subsection. Uses its own stamp (`wood_source.json`)
+    so older caches need no roster-wide invalidation, and clears stale `wood.xds` when a changed
+    source lacks it."""
+    pkg_id = Path(source.package).name if source.package else ""
+    expected = {"game": source.game, "package": pkg_id, "path": source.path}
+    stamp = folder / WOOD_STAMP
+    if not _cockpit_has_wood(folder, media):
+        if not cache_only and stamp.is_file():
+            try:
+                old = json.loads(stamp.read_text())
+            except (OSError, ValueError):
+                old = {}
+            if not all(old.get(k) == v for k, v in expected.items()):
+                _unlink_stale_wood(folder)
+                stamp.unlink(missing_ok=True)
+        return []
+    cached, written = _extract_stamped(
+        folder,
+        WOOD_STAMP,
+        expected,
+        lambda: open_car_zip(source),
+        lambda rel, w: (folder / "wood.xds", "wood.xds") if rel.lower() == "wood.xds" and "wood.xds" not in w else None,
+        check_files=True,
+        cache_only=cache_only,
+        fallback_files=lambda: ["wood.xds"] if (folder / "wood.xds").is_file() else [],
+    )
+    if not cached and not written:
+        _unlink_stale_wood(folder)
+    if not cached:
+        log(f"{media}: wood texture {', '.join(written) if written else 'not found'}")
+    return written
+
+
 def extract_trim_media(isos: list[Path], game: str, cache: Path) -> Path | None:
     """Race textures and settings have their own cache, independent of car and dash stamps."""
     from dsfforza.build.forza_roster import discs_of
@@ -2405,6 +2465,8 @@ def prepare_car(args, source: Source, media: str, isos, log=print) -> PreparedCa
         extract_brakes(source, media, args.cache, log, **co_kw)  # brake rotors behind the spokes
         extract_colour_settings(source, media, args.cache, log, **co_kw)  # per-colour paint (paint.colour_settings)
         has_dash = not args.no_cockpit and bool(extract_dash(source, media, args.cache, log, **co_kw))
+        if not args.no_cockpit:
+            extract_wood(source, media, folder, log, **co_kw)
     if has_dash:  # cockpit digital displays
         extract_dash_media(active_isos, source.game, args.cache)
     car = forza2dsf.load_car(folder, media, gamedb=gamedb)

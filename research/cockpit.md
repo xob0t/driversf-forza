@@ -2737,7 +2737,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `VIRTUAL_MIN_AREA`, `VIRTUAL_MAX_TILT_DEG`, `VIRTUAL_MIN_SIGHT`, `FACE_FRONT_DEPTH`, `_touching_groups` 1 cm, `VIRTUAL_INSET`, dial proportions/colours | | removed 2026-11-19 | virtual dials removed | #505, #507 |
 | Dash-scene clock & standalone race counters (`dash_scene.apply_state`): `TEXT_CLOCK` `"12:00"`, lap/place/lap-time defaults (blanked in DSF via `BLANK_TEXT`) | | fitted (TODO) | `g_fDigiData` holds rpm/speed/gear only (`FUN_00891670`); fuel, water/oil/oil-pressure bars & texts, external temp (°F/°C), odometer/trip (mi/km), G-accel and boost are now derived from FM4/FH1 XEX (`Undriven digital-dash readouts` above) | #506 |
 | `LIT_DIFFERENCE`, `SEGMENT_*`, `STATIC_DETAIL`, `STATIC_SHARE`, `CELL_BLUR`, `CELL_SHOWN`, `EDGE_SHOWN`, `PIECE_SIZE`, `MAX_BAR_COLUMNS`, `PALETTE`, morphology radii on unsupported mixed tracks | | fitted (TODO) | 102 `METER_TACH` + 3 `METER_SHIFT_LIGHTS` scenes use transforms, masks or nested flashing sub-components not yet covered by `dash_tracks`; `_shown_box` now serves legacy `edge_pieces()` only (digit/gear cells clip via exact triangle partition); sRGB flag, `SHIFT_LIGHTS_REDLINE_FRAC = 0.9` + `frac > 1.0` `FLASH` trigger, `Dash.number()`, vfont curves/metrics, `BAR_LIT_FROM`/`BAR_MAX`, `NEEDLE_ASPECT`, undriven readouts, and Anark Xenos EDRAM blend/resolve (#813) derived | #506 |
-| `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
+| `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`), on-demand `wood.xds` extraction + Xenos PWL linear decode (`port_car.extract_wood`, `interior._load_wood_linear`), outside `wood` -> `missing` (`MISSING_BLACK_LINEAR`), unbound cabin `CockpitWoodSampler` -> `(0, 0, 0, 255)`, `DISPLAY_COLOUR = (0, 0, 0, 255)` (`cockpit_digital_gauge` PS `FH1 0x9f250` / `FM4 0x25cdc`), and `FLAT_DEFAULT = MISSING_BLACK_RGBA` `(3, 3, 3, 255)` derived (#507); `dsf_dial_bezel` re-tagged to #505 alongside `POD_BEZEL`; `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards. `CULL_OFFSETS` / `HEAD_OFFSETS` retain the sway and rearward samples (#507). Host-aware `cull_offsets` also samples parked right look (`0x005b8252..0x005b82a7`, #937) and steady-state speed advance `p542` (`0x005b6660..0x005b6792`, `0x005b8a3e..0x005b8b06`, #937). Per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); `shell_lod` moved to visibility-culled LOD 1 (#1035); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped by default (#507) | #507 |
 | `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `RIM_RADIUS_FRAC` (0.75), header-less fallback `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | `SteeringWheelPositionLOD0` + `SteeringWheelAxisLOD0` (`0x228`/`0x238` FM4, `0x22C`/`0x23C` FH1) retire PCA and `COLUMN_DEPTH` / `WHEEL_DEPTH` from all 709/709 real FM4/FH1 cockpits (`header_wheel`), and `fit_main_wheel`'s `1.3 r + 5 cm` retry window is removed (0/709 retries; main radii `0.1014..0.2315 m`, moves max `0.3522 m`, 0/709 rejected); `RIM_RADIUS_FRAC` (`0.75`) beat radial-gap/Otsu/histogram alternatives on 709 cockpits and stays `TODO(fit, #507)` alongside `MAIN_WHEEL_*` and the header-less fallback guards; main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
@@ -2810,7 +2810,15 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   `cockpit_cloth` `0xa8890` / `cockpit_solid` `0xaba4c` / `cockpit_stitching`
   `0xa321c`/`0x27ec0` `PaintScale=0.50`, `cockpit_bump_stitching` `0xa5148`/`0x29fb4`
   linear CTAB default `StitchColor=0.70` vs sRGB XML overrides, `cockpit_wood`
-  `0xac154`/`0x2d740` `PaintScale=0.25` × `wood.xds`, `cockpit_carbon_fiber`
+  `0xac154`/`0x2d740` `PaintScale=0.25` (per-car `ShaderSettings.xml` overrides on 38 cars) ×
+  Xenos PWL linear mean of on-demand extracted `wood.xds` (`port_car.extract_wood`,
+  `wood_source.json`, `Wood.xds`/`wood.xds` casing, fetch `dword0 & 0xFF == 0xFE`
+  `Sign{X,Y,Z}=3` on `144/144` FM4/FH1 files; `3` cabin zips genuinely lacking `wood.xds`
+  evaluate unbound `CockpitWoodSampler` `(0, 0, 0) * PaintScale = (0, 0, 0, 255)`; outside
+  `wood` on `FH1/FER_F40_87` `a_pillar:wood` falls back to `missing` `(3, 3, 3, 255)`),
+  `DISPLAY_COLOUR = (0, 0, 0, 255)` (`cockpit_digital_gauge` PS `FH1 0x9f250` / `FM4 0x25cdc`),
+  `FLAT_DEFAULT = MISSING_BLACK_RGBA` `(3, 3, 3, 255)` (`missing` PS `FH1 0xf5490` / `FM4 0x1c9cc`),
+  `cockpit_carbon_fiber`
   `0xaca1c`/`0x2e078` 0.05/0.10 and `cockpit_carbon_fiber{2,3}` `0xad508`/`0xadff4`
   0.20/0.30 (verified to `2.2e-16` with `xenos.Machine`: `carbonFiber.xds` `alpha >= 0.5`
   splits 2048/4096 pixels 50/50 between tangent `T` and bitangent `B`, direct diffuse
@@ -3190,3 +3198,73 @@ shader ABI change to `FORZA_Dashboard` / `FORZA_Dashboard2K`):
      shutters (parent-RPM-gated shader ABI), FM4 squared-alpha `opacity + RGB`
      ramps (`WIE_GTMF5_10`/`11`), continuous-wipe transform/mask tachometers,
      2D `GEARED_RPM_PROGRESS_BAR`, and `TEXT_CLOCK`.
+
+## Derived cockpit flat colours: `wood.xds` PWL decode, `DISPLAY_COLOUR`, and `FLAT_DEFAULT` (#507 PR B)
+
+Confirmed-static across all **722** cached FM4 + FH1 cars (`shaders_v16.fxobj`,
+`Shared.zip/textures.xml`, `Shared.zip/ShaderSettings/Normal.xml`, and all 148
+car archives with cockpit `wood` subsections):
+
+1. **On-demand `wood.xds` extraction (`port_car.extract_wood`, `WOOD_STAMP = "wood_source.json"`):**
+   - Across 722 cached FM4/FH1 cars, **148** have non-empty `wood` subsections
+     in `<car>_cockpit.carbin` (**0** in main `<car>.carbin`): **144** carry
+     `wood.xds` (or capitalized `Wood.xds`) inside their Forza car archive
+     (previously `0/148` extracted into `out/cache`, causing 100% to hit the
+     fake brown `(84, 48, 26)` fallback — turning turned-aluminum, white
+     rollcage, and dark Alcantara cabins brown), **3** cabin zips genuinely lack
+     `wood.xds` (`FM4/MER_C32AMG_04` `interior:wood` 1,370 tris,
+     `FM4/MIN_Clubman_11` `interior:wood` 66 tris, `FH1/VW_SciroccoR_11`
+     `interior:wood` 81 tris), and **1** (`FH1/FER_F40_87` `a_pillar:wood`,
+     3,956 tris) is an exterior cockpit section whose zip has no `wood.xds`.
+   - `extract_wood` mirrors `badge2.xds` / `extract_brakes`: extracts both
+     `wood.xds` and `Wood.xds` to canonical `wood.xds` under its own
+     `wood_source.json` stamp (`game`, portable package basename, archive
+     `path`, `check_files=True`) with zero full-roster cache invalidation and
+     stale-`wood.xds` cleanup when a car's source changes to one lacking it.
+2. **Exact Xenos PWL linear mean (`interior._load_wood_linear`, `geometry._procedural_flat_colour`):**
+   - All **144/144** FM4/FH1 `wood.xds` headers set Xenos fetch constant
+     `dword0` (`+0x1C` BE) to `0x810000FE`, `0x820000FE`, or `0x840000FE`
+     (`dword0 & 0xFF == 0xFE`: `Sign{X,Y,Z} = 3 = GPUSIGN_GAMMA`, `SignW = 0`).
+   - `_load_wood_linear` decodes each RGB channel with `Sign == 3` through
+     `lamp_shaders._pwl_gamma_to_linear` (falling back to linear `byte / 255`
+     for non-PWL `Sign == 0` channels) and averages in linear light before
+     applying `cockpit_wood` `PaintScale / CABIN_BASE_PAINT_SCALE` (`0.25 / 0.50`
+     default, overridden by per-car `ShaderSettings.xml` on 38 cars; `FH1 0xac154`,
+     `FM4 0x2d740`). Across the 144 cars, exact linear PWL averaging fixes a
+     median `12.0` / max `57.0` RGB channel error vs naive sRGB-byte averaging
+     (e.g. `FM4/CHE_BelAir_57` `(84, 83, 84) -> (140, 140, 140)`,
+     `FM4/DOD_2_ViperCC_08` `(64, 64, 64) -> (115, 115, 115)`). Resulting RGBs
+     span `(11, 11, 11)` to `(255, 255, 255)` (e.g. `FM4/HYU_VelosterRMR_11`
+     `(255, 255, 255)`, `FM4/SPY_Aileron_12` `(155, 164, 175)`, `FH1/AUD_R8GT_11`
+     `(58, 58, 58)`, `FM4/ALF_GTA_65` `(178, 101, 57)`).
+   - **Outside `wood` (`FH1/FER_F40_87` `a_pillar:wood`):** Forza's LOD-0
+     remapper (`FH1 0x82da03d0`) leaves outside sections un-prefixed (`wood`),
+     which does not exist in `shaders_v16.fxobj`, so Forza renders `missing`
+     (`MISSING_BLACK_LINEAR = (0.001, 0.001, 0.001)` -> `(3, 3, 3, 255)`).
+   - **3 missing-`wood.xds` cabin cars:** `Shared.zip/textures.xml` binds
+     `CockpitWoodSampler` strictly to `%CARFOLDER%/wood.xds` with no shared
+     fallback; an unbound Xenos sampler (`Type = 0`) returns `(0, 0, 0)`, so
+     `cockpit_wood` evaluates `0 * PaintScale = (0, 0, 0, 255)` (retiring the
+     fitted `(84, 48, 26, 255)` fallback from `FLAT_COCKPIT`).
+3. **`DISPLAY_COLOUR`, `FLAT_DEFAULT`, and `dsf_dial_bezel`:**
+   - `DISPLAY_COLOUR = (0, 0, 0, 255)`: `cockpit_digital_gauge` PS (`FH1 0x9f250`,
+     `FM4 0x25cdc`) samples only `digitalGaugeSampler` (`DigitalGaugeTexture`
+     cleared to `(0, 0, 0, 0)`) multiplied by `DigitalGaugeScale = 0.09` with no
+     base colour in `interior_LOD0` (`11` cockpit no-BGF + `329` chase cars;
+     retires `TODO(fit, #507)`).
+   - `FLAT_DEFAULT = MISSING_BLACK_RGBA = (3, 3, 3, 255)`: matches `CCarBodyModel`
+     `missing` PS (`FH1 0xf5490`, `FM4 0x1c9cc`; `0` real cockpit hits across 722
+     cars; retires `TODO(fit, #507)`).
+   - `dsf_dial_bezel` `(30, 30, 32, 255)` re-tagged from `#507` to `#505`
+     (synthetic converter pod housing alongside `POD_BEZEL`).
+4. **Paired 7-car build & `render_compare diff` (`out/before` `a9a3223e` vs `out/after` `cb93d82e`):**
+   - `7/7` pass `port_car.run_lint` (`0` problems), `7/7` full entries (`k0`)
+     byte-identical, `NIS_370Z_10` control `k0`/`k2` byte-identical and
+     `renders_alike` (`0%` pixel diff).
+   - `render_compare diff` (`out/rc/cockpit-flat-colours-507`): `7 changed
+     (5 drawn differently, 2 alike), 0 unchanged`: `HYU_VelosterRMR_11`
+     (`added rear3q 53%`, `dE 15.8`, white interior/rollcage), `FER_F40_87`
+     (`trims cockpit 16%`, `dE 3.5`, black `a_pillar`/wipers), `SPY_Aileron_12`
+     (`cockpit 10%`, `added rear3q 13%`, turned-aluminum dash), `AUD_R8GT_11`
+     (`cockpit 10%`, dark Alcantara wheel/seats), `ALF_GTA_65` (`cockpit 4.6%`,
+     `cabin 6.4%`, warm walnut wheel), `SAA_93TurboX_08` & `NIS_370Z_10` alike.
