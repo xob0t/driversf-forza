@@ -3129,7 +3129,8 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
    after #318); head camera and hand rig accept negative `marker.x`.
 6. **Interior door cards:** Left on the chassis record rather than skinned to
    door records (full-entry door cards follow Forza door parts, `damage.md`).
-7. **Label cut-out colour:** Chosen by eye (#507).
+7. **Label cut-out colour:** Retired in `#507` PR C (`FORZA_Decal_LOD1` GPU
+   `clip(t.a - 0.5)` in kind 1; see section below).
 8. **Open issues:**
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
    #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
@@ -3268,3 +3269,76 @@ car archives with cockpit `wood` subsections):
      (`cockpit 10%`, `added rear3q 13%`, turned-aluminum dash), `AUD_R8GT_11`
      (`cockpit 10%`, dark Alcantara wheel/seats), `ALF_GTA_65` (`cockpit 4.6%`,
      `cabin 6.4%`, warm walnut wheel), `SAA_93TurboX_08` & `NIS_370Z_10` alike.
+
+## Kind-1 `FORZA_Decal_LOD1` alpha-tested cockpit cutouts (`cutout_colour` retired, #507 PR C)
+
+Confirmed-static and confirmed-runtime (`vm1-20261226-134348` vs `vm1-20261226-134704`):
+
+1. **Why fitted `cutout_colour = (34, 34, 36, 0)` failed across the roster:**
+   - Kind 1's `_Interior` atlas is DXT1 (no alpha channel), so `Texturing` previously
+     replaced alpha-0 cutout texels with a fitted dark grey `(34, 34, 36, 0)` on
+     `alpha_only` regions, leaving grey boxes over brushed-metal, light, or live-painted
+     surfaces, and leaving shared UV rectangles (`interior:badge` sharing a region with
+     opaque cabin trims, or `hooda`/`a_pillar` `emblem` / `stripe_badge`) completely
+     unclipped without live garage paint.
+2. **Engine, stride, skinning, and shader derivation (confirmed-static):**
+   - **Stride-32 VXCK & passes:** `149/150` vanilla kind-1 interiors (100% of car hosts;
+     only trailer `1123` lacks stride 32) carry a stride-32 `VXCK`, and `_Interior` MACOs
+     define the same 6 `COLOUR_PASSES` + 2 `DEPTH` passes (`0xc41d2da4`, `0x55b3fefd`) as
+     `FORZA_Decal_LOD1` (`GPCH 0xF024A041`) + `FORZA_DecalDepth` (`0xF024A044`).
+   - **Skinning & lighting:** `FORZA_Decal_LOD1` transforms positions and normals by
+     `g_PanelTransforms[(int)v.panel.x * 3]` (from `s9`, uploaded unconditionally for kind 1
+     mask `0x40`, supporting `steering_wheel` rotation and animated pop-ups), and GPCH 169
+     (`_Interior` PS) uses the identical PSSM + hemisphere ambient + directional diffuse
+     equation as `FORZA_Decal_LOD1`. It draws opaque (`MODL extra = 5`, 0 transparent slots).
+   - **Per-technique equations (`decals.cockpit_spec`):**
+     - Outside sections (`hooda`, `a_pillar`, `mirrorL`/`R`, ...; `badge`, `badge2`,
+       `emblem`, `stripe_badge`, `brake_badge`): reuse exterior `decals.spec(tech, settings)`,
+       preserving live garage paint blend and clear-coat optics.
+     - Cabin `badge` / `cockpit_badge` (`FH1 0xDB13C` / `FM4 0x3D050`): `PaintScale = 0.5`
+       relative to `_Interior`'s `CABIN_BASE_PAINT_SCALE = 0.50` (`ink = PaintScale / 0.50`,
+       default `1.0`), `SpecularAmount = 0.17`, `SpecularPower = 20.0`, `FresnelScalar = 0.0`,
+       `clip = 0.5`.
+     - Cabin `z_gauge_emissive_alpha` (`cockpit_gauge_emissive_alpha`, `Normal.xml`):
+       `CockpitPlasticPaintScale = 1.0`, `CockpitSpecularAmount2 = 0.13`,
+       `CockpitSpecularPower2 = 38.0`, `FresnelScalar = 0.0`, `clip = 0.5`.
+   - **Packing, empty cutout culling, FH4, `ChaseCabin`, and mip shedding:**
+     - `decals.plan_cockpit` packs each family (`interior`, `nodamage`, `badge2`,
+       `MAIN_NODAMAGE`) at 1:1 into block-aligned DXT5 with `dwCaps |= 0x8000` (sRGB fetch);
+       FM4/FH1 `.xds` sources convert Xenos PWL RGB to sRGB and copy mip-0 BC3 alpha blocks
+       verbatim, while FH4 `fm.decoded_atlas` buffers pack directly as sRGB without double
+       PWL conversion.
+     - Exact conservative D3D9 bilinear `alpha >= 128` support (`paint_mask`) drops
+       100%-transparent cutout subsections (e.g. `FOR_SVTRaptor_12` `hooda:stripe_badge`).
+     - Routed subsections return `(fm.SKIP, None)` to `Texturing`, freeing `_Interior` atlas
+       space and letting `ChaseBinding` fall through to `CockpitBinding`; `CockpitAtlasLayout`
+       maps UVs dynamically from `raw_uv0` + `uv_transform` so lazily-culled `ChaseCabin`
+       copies (`ensure_culled()`) work identically to unculled sections.
+     - Installed under unused kind-1 UID namespaces `seed[3] ^ 0x74` (`TEXC`) and
+       `seed[3] ^ 0x75` (`MACO`). On `mdxn_limit`/`read_limit` overflow, `decals.fit_cockpit`
+       sheds kind-1 decal mips (keeping `>= 1` mip) before `DECIMATE_LADDER` decimates geometry.
+3. **719-car FM4/FH1 offline survey (`0` errors, `0` regressions):**
+   - `705/719` cockpit carbins have `COCKPIT_CUTOUT` subsections (`705` improved, `14` zero
+     cutouts, `0` leftover non-tiling `ALPHA_TESTED` techniques outside `COCKPIT_CUTOUT`):
+     - `692` cabin `badge` cars (`134,506` tris), `560` `steering_wheel` emblem/badge cars,
+       `424` hood/A-pillar/mirror cutout cars (`377` with live garage paint blend: `376`
+       `emblem` / `217,517` tris, `89` `badge` / `6,218` tris, `3` `stripe_badge` / `1,132`
+       tris, `1` `badge2` / `62` tris), `98` `z_gauge_emissive_alpha` cars (`15,422` tris);
+       `20` empty alpha-0 cutout subsections dropped across `17` cars.
+   - Kind-1 decal DDS size across `705` cars: full mips median `340.1 KiB`, p90 `510.2 KiB`,
+     max `1,700.2 KiB`; 1-mip shedding minimum median `4.1 KiB`, p90 `6.2 KiB`, max `20.2 KiB`.
+4. **Paired 6-car fleet build, `render_compare diff`, and headless VM verification:**
+   - Fleet (`out/before` `6d43dcdd` vs `out/after`): `AMC_Gremlin_73`, `FOR_SVTRaptor_12`,
+     `TOY_6_Supra_05`, `PAG_17_ZondaGR_03`, `AUD_2_R10_08`, and untouched control
+     `LOT_2Eleven_09`. `6/6` pass `port_car.run_lint` (`0` problems), `6/6` stay at `0 mm`
+     decimation with whole cockpit cabin, and `LOT_2Eleven_09.chnk` is SHA-256 byte-identical.
+   - `render_compare diff` (`out/rc/cockpit-decal-507`): `5 changed (2 drawn differently,
+     3 alike), 1 unchanged`: `FOR_SVTRaptor_12` **`2.269 -> 1.802`** (`gauges cockpit day
+     72%`, `dark 68%`, `cabin front3q day 4%`), `AMC_Gremlin_73` **`3.607 -> 3.455`**
+     (`badges cockpit day 8%`, `dark 8%`), `TOY_6_Supra_05` (`3.744 -> 3.744`),
+     `PAG_17_ZondaGR_03` (`0.613 -> 0.613`), `AUD_2_R10_08` (`0 -> 0`).
+   - Headless VM (`vm1-20261226-134348` before vs `vm1-20261226-134704` after, `-Palette 1
+     -DriveSeconds 3 -DriveKey Left`, 0 crashes across all 5 cars): confirmed crisp GPU
+     alpha-test over live yellow hood paint (`AMC_Gremlin_73`), clean stalk/dash/hazard
+     labels (`TOY_6_Supra_05`, `FOR_SVTRaptor_12`, `AUD_2_R10_08`), and clean `s9`
+     steering-wheel rotation with zero z-fighting or skinning artifacts.

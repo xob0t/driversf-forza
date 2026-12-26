@@ -5144,3 +5144,207 @@ def test_fit_main_wheel_handles_modelled_column_without_retry():
     assert w is not None and bare is not None
     assert math.dist(w.centre, bare.centre) < 1e-9 and abs(w.radius - bare.radius) < 1e-9, (w, bare)
     assert math.dist(w.centre, centre) < 0.005 and cockpit._dot(w.axis, axis) > 0.999, w
+
+
+def _minimal_kind1_interior_with_stride32() -> tuple[chnk.Entry, chnk.Entry]:
+    """Minimal kind-1 VEHC with both stride-28 (_Interior) and stride-32 (decal/paint) VXCKs."""
+    interior = _minimal_kind1_interior()
+    drsp = chnk.child(chnk.child(interior, "MDXN"), "DRSP")
+    vb32_uid = b"W" * 8
+    vdcl32 = struct.pack(
+        "<I4I4I4I4I4I",
+        5,
+        0,
+        4,
+        1,
+        0,
+        8,
+        4,
+        8,
+        0,
+        16,
+        4,
+        5,
+        0,
+        20,
+        4,
+        9,
+        0,
+        24,
+        4,
+        12,
+        0,
+    )
+    vxck32 = _node(
+        "VXCK",
+        _leaf("VXHD", vb32_uid + struct.pack("<II", 3, 32)),
+        _leaf("VXDP", b"S" * 8 + b"\0"),
+        _leaf("VDCL", vdcl32),
+        _leaf("VXDT", bytes(3 * 32)),
+    )
+    drsp.children.insert(-1, vxck32)
+    mdid = chnk.child(drsp, "MDID")
+    mdid.payload = mdid.payload + vb32_uid
+    return interior, drsp
+
+
+def _synthetic_decal_cockpit_fit() -> cockpit.CockpitFit:
+    xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    v_cabin = [
+        carbin.Vertex((-0.3, 0.7, -0.6), (10 / 64, 10 / 64), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((-0.1, 0.7, -0.6), (22 / 64, 10 / 64), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((-0.3, 0.9, -0.6), (10 / 64, 22 / 64), (0.0, 0.0), (0.0, 0.0, 1.0)),
+        carbin.Vertex((-0.1, 0.9, -0.6), (22 / 64, 22 / 64), (0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    v_empty = [
+        carbin.Vertex((0.0, 0.7, -1.2), (42 / 64, 42 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.2, 0.7, -1.2), (54 / 64, 42 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        carbin.Vertex((0.0, 0.7, -1.0), (42 / 64, 54 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+    ]
+    sec_int = carbin.Section(
+        "interior",
+        (-0.3, 0.7, -0.6),
+        (-0.1, 0.9, -0.6),
+        (1.0, 1.0, 1.0),
+        [],
+        v_cabin,
+        [
+            carbin.SubSection("interior", 0, 4, xform, [0, 1, 2]),
+            carbin.SubSection("badge", 0, 4, xform, [0, 1, 2, 1, 3, 2]),
+        ],
+    )
+    sec_wheel = carbin.Section(
+        "steering_wheel",
+        (-0.3, 0.7, -0.6),
+        (-0.1, 0.9, -0.6),
+        (1.0, 1.0, 1.0),
+        [],
+        v_cabin,
+        [carbin.SubSection("badge", 0, 4, xform, [0, 1, 2])],
+    )
+    sec_hood = carbin.Section(
+        "hooda",
+        (-0.3, 0.7, -1.2),
+        (0.2, 0.9, -0.6),
+        (1.0, 1.0, 1.0),
+        [],
+        v_cabin[:3] + v_empty,
+        [
+            carbin.SubSection("emblem", 0, 4, xform, [0, 1, 2]),
+            carbin.SubSection("stripe_badge", 0, 4, xform, [3, 4, 5]),
+        ],
+    )
+    return cockpit.CockpitFit(
+        wheel=cockpit.Wheel((-0.2, 0.8, -0.5), (0.0, 0.0, 1.0), 0.16),
+        static={"interior": sec_int, "steering_wheel": sec_wheel, "hooda": sec_hood},
+        eye=(-0.2, 0.9, 0.1),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        lod0_atlases=True,
+    )
+
+
+def test_convert_interior_kind1_decals_skinning_chase_and_no_cutout_colour():
+    """End-to-end Path C-1 (#507 PR C): kind 1 routes alpha-tested cutouts (cabin badge,
+    steering_wheel badge, outside emblem) to FORZA_Decal_LOD1 (clip(a - 0.5), stride 32,
+    flag 5), drops empty cutouts, retires fitted cutout_colour, preserves s9 wheel skinning,
+    and maps both whole and lazily-culled ChaseCabin copies cleanly."""
+    import io
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import numpy as np
+    from tests.test_decals import _template as decal_maco_template
+
+    from dsfforza.convert import decal_shaders as fx
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import chase as chase_mod
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.convert.cockpit.visibility import cull_sections
+
+    interior, drsp = _minimal_kind1_interior_with_stride32()
+    img = np.zeros((64, 64, 4), dtype=np.uint8)
+    img[8:24, 8:24] = (210, 190, 170, 255)
+    img[0:8, 0:8] = (140, 140, 140, 255)
+    raw_atlas = img.tobytes()
+
+    class _MemAtlases:
+        def __init__(self, *_a, **_kw):
+            self._main = None
+
+        def get(self, _fam):
+            return 64, 64, raw_atlas
+
+    cf = _synthetic_decal_cockpit_fit()
+    place = forza2dsf.Placement(0.0, 0.0)
+    wheel_skin = bytes((7, 3, 0, 1))
+    chase = chase_mod.ChaseCabin(place, [], 1)
+    lt = (decal_maco_template(), b"L" * 8)
+
+    with tempfile.TemporaryDirectory() as td:
+        car = SimpleNamespace(folder=Path(td), body=[], sections=[])
+        with (
+            mock.patch.object(ci, "_CockpitAtlasCache", _MemAtlases),
+            mock.patch.object(glass, "donor_library", return_value=SimpleNamespace(fresh=lambda _z: None)),
+        ):
+            rep = ci.convert_interior(
+                io.BytesIO(),
+                interior,
+                car,
+                cf,
+                place,
+                b"\x12\x34\x56\x78",
+                (0.5, 0.5),
+                ci.CockpitOptions(cull=False, shell=False),
+                wheel_skin,
+                log=lambda _m: None,
+                lights_template=lt,
+                chase=chase,
+            )
+
+    assert sorted(rep["decals"]["materials"]) == ["cabin_badge", "emblem"]
+    assert chase.binding.inner.texturing.cutout_colour is None
+    mat_names = {}
+    for e in drsp.children:
+        if e.tag != "MACO":
+            continue
+        info = dm.material_info(io.BytesIO(), e)
+        base = info["path"].rsplit("\\", 1)[-1].removesuffix(".matxml")
+        mat_names[info["uid"]] = base
+        if base in ("FORZA_Decal_cabin_badge", "FORZA_Decal_emblem"):
+            marhs = [struct.unpack_from("<10I", chnk.child(m, "MARH").payload) for m in e.children if m.tag == "MARC"]
+            gpchs = {struct.pack("<II", h[4], h[5]) for h in marhs}
+            assert fx.UIDS[fx.EXTERIOR] in gpchs and fx.UIDS[fx.DEPTH] in gpchs
+    cabin_badge_uid = next(u for u, n in mat_names.items() if n == "FORZA_Decal_cabin_badge")
+    emblem_uid = next(u for u, n in mat_names.items() if n == "FORZA_Decal_emblem")
+    assert chase.layout[cabin_badge_uid] == (32, 5)
+    vxdt32 = next(
+        chnk.child(e, "VXDT").payload
+        for e in drsp.children
+        if e.tag == "VXCK" and struct.unpack_from("<I", chnk.child(e, "VXHD").payload, 12)[0] == 32
+    )
+    # Stride-32 layout: +0 pos (8), +8 uv0 (4), +12 uv1 (4), +16 s9 (4), +20 s5 normal (4), +24 s12 (8).
+    assert wheel_skin in {vxdt32[o + 16 : o + 20] for o in range(0, len(vxdt32), 32)}
+    culled_chase = cull_sections(chase.sections, {(0, 1): [1], (1, 0): [0]})
+    ext_builder = forza2dsf.Builder(b"\x99\x88\x77\x66", layout=dict(chase.layout))
+    ext_subs = forza2dsf.add_geometry(
+        ext_builder,
+        culled_chase,
+        0,
+        place,
+        wheel=False,
+        textures=chase.binding,
+        merge=True,
+        shared=chase.shared,
+        skin={"steering_wheel": wheel_skin},
+    )
+    assert any(s.material == cabin_badge_uid for s in ext_subs)
+    sbmcs = [chnk.child(e, "SBBH").payload for e in drsp.children if e.tag == "SBMC"]
+    assert sum(struct.unpack_from("<I", s, 0x3C)[0] // 3 for s in sbmcs if s[8:16] == emblem_uid) == 1

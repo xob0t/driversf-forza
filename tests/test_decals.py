@@ -599,6 +599,171 @@ class DecalTests(unittest.TestCase):
         uv1_lit = np.frombuffer(bytes(b_slow.buffers[32]), "<f2", count=2, offset=12)
         np.testing.assert_allclose(uv1_lit, [0.25, 0.25], atol=1e-3)
 
+    def test_cockpit_spec_outside_cabin_and_fh4_cutout(self):
+        from dsfforza.convert.dsf_materials import GLOSS_SPECULAR_SCALE
+
+        # Outside cutout techniques delegate to exterior spec() (live paint & coat preserved).
+        settings = {
+            "emblem": {"PaintScale": 0.2},
+            "cockpit_badge": {"PaintScale": 0.6, "SpecularAmount": 0.2, "SpecularPower": 24.0},
+            "cockpit_gauge_emissive_alpha": {
+                "CockpitPlasticPaintScale": 0.9,
+                "CockpitSpecularAmount2": 0.15,
+                "CockpitSpecularPower2": 40.0,
+            },
+        }
+        self.assertEqual(decals.cockpit_spec("emblem", settings, outside=True), decals.spec("emblem", settings))
+        self.assertEqual(
+            decals.cockpit_spec("stripe_badge", settings, outside=True), decals.spec("stripe_badge", settings)
+        )
+        # Cabin badge scales relative to _Interior's CABIN_BASE_PAINT_SCALE (0.50).
+        cb = decals.cockpit_spec("badge", settings, outside=False)
+        self.assertEqual(cb.clip, 0.5)
+        self.assertAlmostEqual(cb.mode[0], 1.2)
+        self.assertEqual(cb.mode[2:], (0.0, 0.0))
+        self.assertAlmostEqual(cb.gloss[0], 0.2 * GLOSS_SPECULAR_SCALE)
+        self.assertEqual(cb.gloss[1:], (24.0, 0.0, 0.0))
+        # Default cabin badge & FH4 rear-window cockpit_badge (outside=True) still clip at 0.5 with ink=1.0.
+        fh4_heater = decals.cockpit_spec("cockpit_badge", {}, outside=True)
+        self.assertEqual(fh4_heater.clip, 0.5)
+        self.assertEqual(fh4_heater.mode, (1.0, 1.0, 0.0, 0.0))
+        # z_gauge_emissive_alpha reads cockpit_gauge_emissive_alpha settings.
+        zg = decals.cockpit_spec("z_gauge_emissive_alpha", settings, outside=False)
+        self.assertEqual(zg.clip, 0.5)
+        self.assertAlmostEqual(zg.mode[0], 0.9)
+        self.assertAlmostEqual(zg.gloss[0], 0.15 * GLOSS_SPECULAR_SCALE)
+        self.assertEqual(zg.gloss[1], 40.0)
+
+    def test_plan_cockpit_packs_pwl_and_fh4_srgb_and_filters_empty(self):
+        import tempfile
+        from pathlib import Path
+
+        from dsfforza.convert import forza_materials as fm
+        from dsfforza.formats import carbin, dds
+
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        # 64x64 atlas: opaque badge patch in [8..24, 8..24] with RGB=(100,100,100), A=255;
+        # empty patch in [40..56, 40..56] with A=0.
+        img = np.zeros((64, 64, 4), dtype=np.uint8)
+        img[8:24, 8:24] = (128, 128, 128, 255)
+        raw_bytes = img.tobytes()
+
+        class _FakeAtlases:
+            def get(self, _fam):
+                return 64, 64, raw_bytes
+
+        v_vis = [
+            carbin.Vertex((0.0, 0.0, 0.0), (10 / 64, 10 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (22 / 64, 10 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (10 / 64, 22 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        v_empty = [
+            carbin.Vertex((0.0, 0.0, 0.0), (42 / 64, 42 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.1, 0.0, 0.0), (54 / 64, 42 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (42 / 64, 54 / 64), (0.0, 0.0), (0.0, 1.0, 0.0)),
+        ]
+        sub_cabin = carbin.SubSection("badge", 0, 4, xform, [0, 1, 2])
+        sub_empty = carbin.SubSection("stripe_badge", 0, 4, xform, [0, 1, 2])
+        sub_heater = carbin.SubSection("cockpit_badge", 0, 4, xform, [0, 1, 2])
+        sec_int = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_vis, [sub_cabin])
+        sec_hood = carbin.Section("hooda", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_empty, [sub_empty])
+        sec_glassr = carbin.Section("glassR", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], v_vis, [sub_heater])
+
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            # 1. FM4/FH1 PWL path: converts PWL->sRGB (100 -> LUT[100] > 120) and drops empty stripe_badge.
+            plan_pwl = decals.plan_cockpit(
+                folder,
+                [sec_int, sec_hood],
+                atlases=_FakeAtlases(),
+                classifier=fm.classify_cockpit,
+                outside=lambda s: s.name != "interior",
+                settings={},
+                lod0=True,
+            )
+            self.assertIn("cabin_badge", plan_pwl.materials)
+            self.assertIn(id(sub_empty), plan_pwl.empty_subs)
+            self.assertIn(("hooda", "stripe_badge"), plan_pwl.routed_keys)
+            blob_pwl = plan_pwl.textures[fm.INTERIOR]
+            self.assertEqual(blob_pwl[84:88], b"DXT5")
+            self.assertTrue(struct.unpack_from("<I", blob_pwl, 108)[0] & 0x8000)
+            pwl_dec = np.frombuffer(dds.decode_dds(blob_pwl)[2], np.uint8).reshape(*dds.decode_dds(blob_pwl)[1::-1], 4)
+            # Map a vertex UV and verify the decoded texel is PWL-converted (> 120) and opaque.
+            raw_u = np.array([[[16 / 64, 16 / 64], [16 / 64, 16 / 64], [16 / 64, 16 / 64]]], dtype=np.float64)
+            lay = plan_pwl.layouts[fm.INTERIOR]
+            keep, mapped, _, _ = lay.map_batch(raw_u, xform)
+            self.assertIsNone(keep)
+            single = lay.map_single(raw_u[0].tolist(), xform)
+            self.assertIsNotNone(single)
+            np.testing.assert_allclose(single[0], mapped[0], atol=1e-12)
+            dw, dh = lay.dst_size
+            px = pwl_dec[int(mapped[0, 0, 1] * dh), int(mapped[0, 0, 0] * dw)]
+            expected_pwl = int(ls.PWL_TO_SRGB_LUT[128])
+            self.assertLessEqual(abs(int(px[0]) - expected_pwl), 4)
+            self.assertGreater(expected_pwl - 128, 5)
+            self.assertGreaterEqual(int(px[3]), 250)
+
+            # 2. FH4 scene_atlas path: preserves sRGB (~128) without double-PWL and separates glassR vs interior.
+            with fm.scene_atlas(folder, 64, 64, raw_bytes):
+                plan_fh4 = decals.plan_cockpit(
+                    folder,
+                    [sec_int, sec_glassr],
+                    atlases=_FakeAtlases(),
+                    classifier=fm.classify_cockpit,
+                    outside=lambda s: s.name != "interior",
+                    settings={},
+                    lod0=True,
+                )
+            self.assertIn("cabin_badge", plan_fh4.materials)
+            self.assertIn("ext_cockpit_badge", plan_fh4.materials)
+            self.assertEqual(plan_fh4.materials["cabin_badge"][0], fm.INTERIOR)
+            self.assertEqual(plan_fh4.materials["ext_cockpit_badge"][0], fm.NODAMAGE)
+            blob_fh4 = plan_fh4.textures[fm.INTERIOR]
+            fh4_w, fh4_h, fh4_raw = dds.decode_dds(blob_fh4)
+            fh4_dec = np.frombuffer(fh4_raw, np.uint8).reshape(fh4_h, fh4_w, 4)
+            _, mapped2, _, _ = plan_fh4.layouts[fm.INTERIOR].map_batch(raw_u, xform)
+            px2 = fh4_dec[int(mapped2[0, 0, 1] * fh4_h), int(mapped2[0, 0, 0] * fh4_w)]
+            self.assertLessEqual(abs(int(px2[0]) - 128), 4)
+
+    def test_install_cockpit_and_fit_cockpit_sheds_mips_before_decimation(self):
+        from dsfforza.formats import dds
+
+        tpl = _template()
+        tex_tpl = chnk.Entry(
+            "TEXC",
+            0,
+            0,
+            0,
+            0,
+            None,
+            [
+                chnk.Entry("UIDC", 0, 0, 0, 0, None, None, b"H" * 16),
+                chnk.Entry("DXTC", 0, 0, 0, 0, None, None, b"\x00" * 16),
+            ],
+        )
+        drsp = chnk.Entry("DRSP", 0, 0, 0, 0, None, [tex_tpl])
+        big_dds = dds.dds_file(bytes([200, 100, 50, 255] * (64 * 64)), 64, 64, mips=4, fourcc=b"DXT5")
+        data = decals.CockpitDecalPlan(
+            textures={"interior": big_dds},
+            min_bytes={"interior": decals._dds_sizes(64, 64, opaque=False)[1]},
+            materials={"cabin_badge": ("interior", decals.cockpit_spec("badge", {}, outside=False))},
+        )
+        mat_uids, tex_uids, mat_layout = decals.install_cockpit(io.BytesIO(), drsp, tpl, data, b"\x11\x22\x33\x44")
+        self.assertEqual(mat_layout[mat_uids["cabin_badge"]], (32, 5))
+        # Shed 1 mip when texture > 4 KiB, then stop and keep remaining mips.
+        dxtc = next(
+            chnk.child(e, "DXTC")
+            for e in drsp.children
+            if e.tag == "TEXC" and chnk.child(e, "UIDC").payload == tex_uids["interior"]
+        )
+        orig_len = len(dxtc.payload)
+        skipped, final_bytes = decals.fit_cockpit(
+            drsp, tex_uids, lambda: len(dxtc.payload) > orig_len - 100, lambda _: None
+        )
+        self.assertEqual(skipped, {"interior": 1})
+        self.assertLess(final_bytes["interior"], orig_len)
+        self.assertEqual(struct.unpack_from("<II", dxtc.payload, 12), (32, 32))
+
     def test_reference_decal_matches_vehicle_material_for_body_and_stripe_badge(self):
         """Issue #1067: forza_render._reference_decal sets program='paint' and stripe_badge coat optics."""
         from types import SimpleNamespace
