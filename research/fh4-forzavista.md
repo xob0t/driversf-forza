@@ -143,12 +143,85 @@ opacity-aware material and their own UVs. The Mustang also has
 separate constraint and aim bones for the boot struts. SLOD bones
 containing “strut” occur on 212 cars for each liner category.
 
-The full entry gets one private copy of the existing Chassis MACO
+For fixed finishes the full entry gets one private copy of the existing Chassis MACO
 and a DXT5 sRGB texture with the converter's SOLID_CELL per colour.
 The last mip has one DXT block per cell. UVs point at cell centres.
 The alpha plane is zero, with no extra specular mask on the baked
 colour. This avoids changing the shared driving atlas or any of its
 UVs.
+
+### Selectable paint (#1153, confirmed static)
+
+The old swatch path discarded the binding already resolved by
+`fh4_paint.apply` on the stock attachment. For example, the M4's
+`carpaint_001` contributes 3,332 root triangles in the engine bay.
+Its constant swatch is (140, 43, 14) even with yellow selected.
+Use the same `primary_paint` decision as the body. See
+[attachment flags and shader inputs](fh4-paint.md). The complete
+slot name must have a primary group bit and no override, with
+`carpaint_standard` on its constant path. The unique base, CH1
+diffuse and colour group switches must all be off and the paint
+colour parameter present. A material name or group bit alone cannot
+establish this. In particular the Mustang GT's trunk and hood liners
+use `carpaint_standard_interior` with flags 1 and 4 respectively.
+Both keep their own swatches.
+
+Separate the two materials within each assembly before batching.
+The full entry's `GLOBAL_Chassis` (UID `001283358afd1027`, stride 32)
+uses the same UV0 as the outer body, `textures.paint_uv` on the
+shared SSIC paint block ([paint masks](lights.md)). No body atlas
+cell or palette entry is allocated. Omit the private texture if
+no fixed draw remains. Each batch goes through `DamagePlan._finish`
+before the next batch appends vertices. This writes the panel's s9,
+s12 and normal deltas, plus the donor decal charts or host-free
+planar UV1 for paint. The operation leaves panel boxes alone.
+
+For a paint batch of V compact vertices and T triangles, reserve
+space for V + 2T vertices within the local index range. In
+`_collect_panel_seams` the target chart is the second corner's if
+it matches the third, otherwise the first corner's. At least one
+corner already has that chart. Thus `_apply_split_seams_arr` can
+append at most two copies per triangle. Even with three distinct
+vertices per triangle, splitting at floor(65,536 / 5) triangles
+fits the unsigned 16-bit range. The merged part uses the resulting
+indices, including seam copies. Its actual draw count continues
+to determine the chassis variant UID reservation below.
+
+#### Stock paint inventory
+
+`out/inventory.py` read all player ZIPs through `_player_scene`,
+`stock`, `fh4_paint.apply` and the assembly, bone and pass filters
+above. For each candidate, `out/survey.jsonl` records the slot,
+shader, flag, binding, triangle count, original swatch and compact
+vertex count. Compare the collected draws in order against those
+bindings and counts and compare every remaining swatch against its
+old RGB. All 759 cars completed with zero errors. As in the
+extraction dry run, 711 have eligible geometry. Counts are before
+missing host parts and budget retries. Cars in the rows overlap.
+
+| SLOD paint route | Cars | Draws | Triangles |
+| --- | ---: | ---: | ---: |
+| Live before | 0 | 0 | 0 |
+| Live standard, flag 1 | 285 | 538 | 965,873 |
+| Live standard, flag 4 | 173 | 176 | 627,090 |
+| Live after | 319 | 714 | 1,592,963 |
+| Fixed before | 711 | 28,377 | 27,381,649 |
+| Fixed after | 711 | 27,663 | 25,788,686 |
+| Of which standard, flag 0 | 83 | 110 | 160,585 |
+| Of which standard interior, any flag | 331 | 772 | 1,437,046 |
+
+No other shader or flag produced a live draw. Four standard draws
+with flag 1 or 4 (7,459 triangles) also failed the constant-path
+test. Counting by slot name instead, the 134 flag-zero names
+containing `carpaint` case-insensitively on 90 cars (182,979
+triangles) all stayed fixed.
+
+The live triangles are 344,352 enginebay, 41,322 engine including
+bundled bays, 273,453 trunkbay, 672,187 hoodliner and 261,649
+trunkliner. The 1,455,698 live vertices cost 5,822,792 extra bytes
+before seam copies, headers, texture changes and alignment. The
+largest V + 2T is 56,340 on the Bel Air Stories trunkbay. None
+of these paint batches needs splitting for index range.
 
 ## DSF assembly and budget
 
@@ -305,11 +378,89 @@ parts only), panel removal still exposed the coarse surfaces. In
 vm2-20261226-084952 the same geometry also went into the merged part
 0 indices. Shots 03, 11, 19 and 27 then show the Bel Air, Mustang GT,
 RX-7 and M4 engines on the chassis with the bonnets off. This is why
-the replacement runs before the merge. The yellow M4 still shows
-fixed red bay paint (#1153). Opacity-mapped symbols (#1147) and the
+the replacement runs before the merge. In that build the yellow M4 still showed
+fixed red bay paint (#1153, resolved below). Opacity-mapped symbols (#1147) and the
 two-ended struts (#1148) are separate work.
 
 After the variant UID fix, vm2-20261226-092942 repeated the first
 three cars in the same order. Frame 29 shows the RX-7 engine again
 with both driving entries unloaded. The earlier single-car check
 vm2-20261226-092617 requested traffic model 1 and was discarded.
+
+## Paired paint builds (#1153)
+
+The one-worker stock fleets in `out/before` and `out/after` used
+the same seven specifications and SQLite export at c596222c,
+changing only the Forzavista module. The table gives uncompressed
+kind 0 bytes. Seam copies are the increase in `damage.seam_vertices`.
+The 370Z has only carpet and plastic in the selected trunkbay.
+The RX-7 has a flag-zero hood liner and a chassis variant. The
+458's hood liner uses the interior shader.
+
+| Car | Kind 0 before | Kind 0 after | Delta | Live triangles | Extra seam copies |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BMW_M4_14 | 9,531,392 | 9,580,544 | +49,152 | 8,175 | 438 |
+| CHE_BelAir_57 | 9,232,384 | 9,400,320 | +167,936 | 20,007 | 2,050 |
+| FER_F142_10 | 7,430,144 | 7,430,144 | 0 | 0 | 0 |
+| FOR_MustangGT_18 | 8,982,528 | 9,015,296 | +32,768 | 5,630 | 514 |
+| MAZ_RX7_97 | 8,830,976 | 8,830,976 | 0 | 0 | 0 |
+| NIS_370Z_10 | 7,196,672 | 7,196,672 | 0 | 0 | 0 |
+| POR_911GT3RS_16 | 8,704,000 | 8,724,480 | +20,480 | 4,096 | 103 |
+
+The net kind 0 increase is 270,336 bytes. At mask 4 the largest
+local index on paint after seam splitting is 30,556 on the Bel Air.
+No seam was skipped. Part 0 has the same multiset of paint vertex
+references as the individual panels. Its triangle increase on the
+paint material equals the sum of the new per-assembly
+`paint_triangles` counts. The three controls kept all three VEHC
+payloads byte-identical.
+
+The other four cars kept kind 1, kind 2, garage pictures and paint
+palettes byte-identical. All 14 archive lints found zero problems.
+For the clean views, `out/compare_final.py` supplied FH4 reports
+and scenes to `render_compare diff` over `out/merged-before` and
+`out/merged-after` with one worker. In `out/rc/paint/diff.json`
+three cars were unchanged and the other four rendered alike, with
+zero changed regions or errors. Comparing the raw arrays before
+scoring found zero differing RGB or alpha pixels across 64 pairs
+of exterior and cockpit images (`out/rc.log`).
+
+The stock `--host-free` pairs in `out/native-before` and
+`out/native-after` passed all four lints. Kind 0 grew by 36,864
+bytes on the M4 and 16,384 on the Mustang. The same 8,175 and
+5,630 triangles use paint respectively. The planar path makes no
+seam copies. The engine bays have 983 and 1,671 distinct UV1
+values. Both driving entries, pictures and palettes stayed
+byte-identical (`out/final-check.log`).
+
+With roles 4 and 5 removed, the offline comparisons in
+`out/BMW_M4_14.jpg` and `out/FOR_MustangGT_18.jpg` use the same
+camera for both builds and both palette entries. The M4 wheel
+housings now follow yellow and blue (entries 0 and 1) and the
+Mustang towers follow red and blue (0 and 4). For both cars, resolve
+the original bay index ranges by candidate order and compare the
+position and sky bytes to the new paint draw. They agree on every
+corner. The new UV0 is the shared paint texel throughout. The M4
+has 377 distinct UV1 values and the Mustang 276. The Mustang's
+900 flag-zero `ID21_carPaint` triangles still use the same private
+28-byte material and decoded DXT5 RGBA (139, 28, 0, 0). The brace
+stays red in both selections.
+
+### Panel-off palette check (confirmed runtime)
+
+The parked-copy test above used `out/merged-before` and
+`out/merged-after` with the same fixed copybay view. The player
+IDs 5, 6, 7, 5 kept the parked models out of the player spool.
+The probe spawned model 4 twice with ShaderParams[0] set to 0 and
+1, then model 2 with 0 and 4. Driver.log recorded successful
+`removeAllPanels` calls and both driving entries unloaded on all
+four parked cars.
+
+In vm2-20261226-113458 (baseline), frames 14 and 25 show red M4
+wheel housings with either factory colour. In vm2-20261226-112641
+(after), frames 06 and 17 show yellow and blue respectively. In
+frames 26 and 35 the Mustang towers change colour and the brace
+stays red. The last baseline Mustang frame (43) caught the camera
+transition, so use the offline pair for that comparison. Discard
+vm2-20261226-110827, where the initial local probe exceeded Lua
+5.1's upvalue limit and never ran.
