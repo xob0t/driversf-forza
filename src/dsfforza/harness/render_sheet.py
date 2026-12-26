@@ -37,6 +37,7 @@ def write(run: Path, top: int = 0, title: str | None = None, width: int = 560) -
     ranking = summary["ranking"]
     if top:
         ranking = ranking[:top]
+    links = {car["media"]: f'<a href="#{car["media"]}">{car["media"]}</a>' for car in ranking}
     rows, cars = [], []
     for n, car in enumerate(ranking, 1):
         media = car["media"]
@@ -44,7 +45,7 @@ def write(run: Path, top: int = 0, title: str | None = None, width: int = 560) -
         worst = "; ".join(html.escape(f["text"]) for f in flags[:3])
         err = f' <span class="e">{html.escape(car["error"])}</span>' if car.get("error") else ""
         rows.append(
-            f'<tr><td>{n}</td><td><a href="#{media}">{media}</a></td><td>{car.get("score") or 0:.2f}</td><td>{worst}{err}</td></tr>'
+            f"<tr><td>{n}</td><td>{links[media]}</td><td>{car.get('score') or 0:.2f}</td><td>{worst}{err}</td></tr>"
         )
         items = "".join(
             f"<li>{html.escape(f['text'])} <span class=s>({f['view']}, {f['severity']})</span></li>" for f in flags
@@ -62,7 +63,7 @@ def write(run: Path, top: int = 0, title: str | None = None, width: int = 560) -
     kinds = flag_counts(summary["ranking"])
     kind_rows = "".join(
         f"<tr><td>{html.escape(r)}</td><td>{html.escape(w)}</td><td>{len(cars)}</td>"
-        f"<td>{', '.join(f'<a href="#{m}">{m}</a>' for m in cars[:6])}</td></tr>"
+        f"<td>{', '.join(links.get(m, m) for m in cars[:6])}</td></tr>"
         for (r, w), cars in kinds
     )
     text = PAGE.format(

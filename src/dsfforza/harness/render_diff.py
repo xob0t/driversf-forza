@@ -145,6 +145,10 @@ def region_changes(ga: np.ndarray, gb: np.ndarray, d: np.ndarray, names=LISTED) 
     return out
 
 
+def _diff_name(view: str, mode: str) -> str:
+    return f"diff-{view}-{mode}.jpg"
+
+
 def compare_builds(before: Path, after: Path, car: dict, out: Path, views, size, cockpit: bool = True) -> dict:
     """One changed car: both builds' renders and scores, and what changed per region (the
     exterior views, and the cockpit view when both builds have a cockpit). car["archive_before"]
@@ -205,7 +209,7 @@ def compare_builds(before: Path, after: Path, car: dict, out: Path, views, size,
                     rc.outline(b_mark, _grow(mark, 2), (255, 200, 40))
                     gap = np.full((a_img.shape[0], 4, 3), 20, np.uint8)
                     rc.save_jpeg(
-                        folder / f"diff-{vname}-{mode}.jpg", np.concatenate([a_img, gap, b_mark, gap, f_img], axis=1)
+                        folder / _diff_name(vname, mode), np.concatenate([a_img, gap, b_mark, gap, f_img], axis=1)
                     )
         fa, fb = rc.flags_for(metrics_a), rc.flags_for(metrics_b)
         ka = {(f["region"], f["what"]): f for f in fa}
@@ -334,7 +338,8 @@ def write_sheet(out: Path, width: int = 900) -> Path:
     for car in s["cars"]:
         media = car["media"]
         lines = []
-        for c in (car.get("changes") or [])[:12]:
+        changes = car.get("changes") or []
+        for c in changes[:12]:
             extra = ""
             if c.get("drawn_as_before") is not None or c.get("drawn_as_after") is not None:
                 extra = f"; drawn as {c.get('drawn_as_before')} -> {c.get('drawn_as_after')}"
@@ -343,9 +348,11 @@ def write_sheet(out: Path, width: int = 900) -> Path:
             )
         fixed = "".join(f"<li class=g>fixed: {html.escape(t)}</li>" for t in car.get("fixed") or [])
         new = "".join(f"<li class=b>new: {html.escape(t)}</li>" for t in car.get("new") or [])
+        images = {out / "cars" / media / _diff_name(c["view"], c["mode"]) for c in changes}
         imgs = "".join(
             f'<img loading="lazy" src="{p.relative_to(out).as_posix()}"><span>{p.stem}: before | after | Forza</span>'
-            for p in sorted((out / "cars" / media).glob("diff-*.jpg"))
+            for p in sorted(images)
+            if p.is_file()
         )
         err = f" <span class=b>{html.escape(car['error'])}</span>" if car.get("error") else ""
         parts.append(

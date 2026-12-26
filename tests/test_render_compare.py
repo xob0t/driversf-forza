@@ -7,7 +7,10 @@ uv run python -m tests render_compare
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
@@ -15,6 +18,53 @@ from dsfforza.game import car_render as cr
 from dsfforza.harness import forza_render as fr
 from dsfforza.harness import render_compare as rc
 from dsfforza.harness import render_match as rm
+
+
+def test_diff_sheet_only_shows_current_changes_once_per_view():
+    from dsfforza.harness import render_diff
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        change = {"view": "front", "mode": "day", "region": "body", "changed": 0.5, "dE": 3}
+        changes = [change] * 12 + [dict(change, view="rear")]
+        cars = [{"media": "A", "changes": changes}, {"media": "B", "changes": []}]
+        summary = {
+            "before": "a",
+            "after": "b",
+            "changed": 2,
+            "unchanged": 0,
+            "new": [],
+            "gone": [],
+            "rendered": 2,
+            "seconds": 1,
+            "digest_seconds": 0,
+            "cars": cars,
+        }
+        (out / "diff.json").write_text(json.dumps(summary))
+        for media in ("A", "B"):
+            folder = out / "cars" / media
+            folder.mkdir(parents=True)
+            for view in ("front", "rear", "side"):
+                (folder / f"diff-{view}-day.jpg").touch()
+        page = render_diff.write_sheet(out).read_text(encoding="utf-8")
+        assert page.count("<img ") == 2
+        assert "cars/A/diff-front-day.jpg" in page and "cars/A/diff-rear-day.jpg" in page
+
+
+def test_top_sheet_keeps_roster_flags_but_links_only_included_cars():
+    from dsfforza.harness import render_sheet
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        flag = {"region": "body", "view": "front", "severity": 1, "what": "missing", "text": "missing body"}
+        ranking = [{"media": "A"}, {"media": "B", "flags": [flag]}]
+        summary = {"cars": 2, "errors": 0, "seconds": 1, "views": ["front"], "ranking": ranking}
+        (out / "roster.json").write_text(json.dumps(summary))
+        page = render_sheet.write(out, top=1).read_text(encoding="utf-8")
+        assert 'href="#A"' in page and 'href="#B"' not in page
+        assert "missing" in page and "<td>B</td>" in page
+        full = render_sheet.write(out).read_text(encoding="utf-8")
+        assert full.count('href="#B"') == 2 and 'id="B"' in full
 
 
 def _quad(x0, x1, y0, y1, z) -> np.ndarray:
