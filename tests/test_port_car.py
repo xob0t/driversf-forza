@@ -500,3 +500,132 @@ def test_main_passes_plain_glass_to_run_lint():
             port_car.main(argv)
 
         assert lint_calls == [(1, True), (2, False)]
+
+
+def test_extract_wood_stamped_casing_and_stale_cleanup():
+    """#507 PR B: extract_wood extracts wood.xds / Wood.xds on demand when <car>_cockpit.carbin
+    has a wood subsection, hits its wood_source.json stamp without reopening the zip, skips
+    non-wood cockpits, preserves cached wood.xds in cache_only mode, and unlinks stale wood.xds
+    when the source changes to one lacking wood.xds."""
+    from types import SimpleNamespace
+
+    from dsfforza.formats import carbin
+
+    class FakeEntry:
+        def __init__(self, filename: str):
+            self.filename = filename
+
+        def is_dir(self) -> bool:
+            return False
+
+    class FakeArchive:
+        def __init__(self, files: dict[str, bytes]):
+            self._files = files
+
+        def entries(self):
+            return [FakeEntry(k) for k in self._files]
+
+        def read(self, entry: FakeEntry) -> bytes:
+            return self._files[entry.filename]
+
+    class FakeHandle:
+        def close(self) -> None:
+            pass
+
+    def _cockpit_with(mat: str) -> list[carbin.Section]:
+        v = [carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0))] * 3
+        return [
+            carbin.Section(
+                "interior",
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                lod0_vertices=v,
+                subsections=[carbin.SubSection(mat, 0, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+            )
+        ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "fm4" / "ALF_GTA_65"
+        folder.mkdir(parents=True)
+        src1 = forza_roster.Source("FM4", "FM4 disc 1", "media/cars/ALF_GTA_65.zip", 0, 1, "car", iso="d1.iso")
+        src2 = forza_roster.Source(
+            "FM4", "FM4 DLC", "media/cars/ALF_GTA_65/", 0, 1, "car", package="/wt1/assets/dlc.pak"
+        )
+        src2_other_wt = forza_roster.Source(
+            "FM4", "FM4 DLC", "media/cars/ALF_GTA_65/", 0, 1, "car", package="/wt2/assets/dlc.pak"
+        )
+        opens = 0
+
+        def open_wood(_src):
+            nonlocal opens
+            opens += 1
+            if _src is src1:
+                return FakeHandle(), FakeArchive({"Wood.xds": b"WOOD_BYTES_1"}), ""
+            return FakeHandle(), FakeArchive({"interior_LOD0.xds": b"NO_WOOD"}), ""
+
+        # 1. Non-wood cockpit: never opens zip, writes no stamp.
+        with (
+            mock.patch.object(port_car.cockpit, "load_cockpit", return_value=_cockpit_with("leather")),
+            mock.patch.object(port_car, "open_car_zip", side_effect=open_wood),
+        ):
+            assert port_car.extract_wood(src1, "ALF_GTA_65", folder, log=lambda _: None) == []
+            assert opens == 0
+            assert not (folder / port_car.WOOD_STAMP).exists()
+
+        # 2. Wood cockpit with capitalized Wood.xds in archive: extracts canonical wood.xds and stamps it.
+        with (
+            mock.patch.object(port_car.cockpit, "load_cockpit", return_value=_cockpit_with("wood")),
+            mock.patch.object(port_car, "open_car_zip", side_effect=open_wood),
+        ):
+            assert port_car.extract_wood(src1, "ALF_GTA_65", folder, log=lambda _: None) == ["wood.xds"]
+            assert opens == 1
+            assert (folder / "wood.xds").read_bytes() == b"WOOD_BYTES_1"
+            stamp = json.loads((folder / port_car.WOOD_STAMP).read_text())
+            assert stamp["files"] == ["wood.xds"] and stamp["path"] == src1.path
+
+            # 3. Second call hits stamp without reopening zip.
+            assert port_car.extract_wood(src1, "ALF_GTA_65", folder, log=lambda _: None) == ["wood.xds"]
+            assert opens == 1
+
+            # 4. Deleted wood.xds triggers check_files=True re-extraction.
+            (folder / "wood.xds").unlink()
+            assert port_car.extract_wood(src1, "ALF_GTA_65", folder, log=lambda _: None) == ["wood.xds"]
+            assert opens == 2
+            assert (folder / "wood.xds").read_bytes() == b"WOOD_BYTES_1"
+
+            # 5. cache_only mode preserves existing wood.xds without opening zip even on a different source.
+            assert port_car.extract_wood(src2, "ALF_GTA_65", folder, log=lambda _: None, cache_only=True) == [
+                "wood.xds"
+            ]
+            assert opens == 2
+            assert (folder / "wood.xds").is_file()
+
+            # 6. Source change to an archive lacking wood.xds unlinks stale wood.xds and stamps portable package basename.
+            assert port_car.extract_wood(src2, "ALF_GTA_65", folder, log=lambda _: None) == []
+            assert opens == 3
+            assert not (folder / "wood.xds").exists()
+            stamp2 = json.loads((folder / port_car.WOOD_STAMP).read_text())
+            assert stamp2["files"] == [] and stamp2["package"] == "dlc.pak"
+            # Another worktree path to the same DLC package hits the stamp without reopening the zip.
+            assert port_car.extract_wood(src2_other_wt, "ALF_GTA_65", folder, log=lambda _: None) == []
+            assert opens == 3
+
+        # 7. prepare_car invokes extract_wood when not args.no_cockpit.
+        args = SimpleNamespace(cache=Path(tmp), damage=None, no_cockpit=False)
+        fake_car = SimpleNamespace(body=[])
+        with (
+            mock.patch.object(fm4_dlc, "for_source", return_value=None),
+            mock.patch.object(port_car, "extract_car", return_value=folder),
+            mock.patch.object(port_car, "extract_wheel", return_value=[]),
+            mock.patch.object(port_car, "extract_brakes", return_value=[]),
+            mock.patch.object(port_car, "extract_colour_settings", return_value=[]),
+            mock.patch.object(port_car, "extract_dash", return_value=[]),
+            mock.patch.object(port_car, "extract_wood", return_value=["wood.xds"]) as mock_wood,
+            mock.patch.object(port_car, "extract_trim_media", return_value=None),
+            mock.patch.object(port_car.forza2dsf, "load_car", return_value=fake_car),
+            mock.patch.object(port_car.forza2dsf, "car_dims", return_value=SimpleNamespace()),
+            mock.patch.object(port_car, "_pick_hosts", return_value=(266, None, {}, None)),
+        ):
+            port_car.prepare_car(args, src1, "ALF_GTA_65", [Path("d1.iso")], log=lambda _: None)
+        mock_wood.assert_called_once()

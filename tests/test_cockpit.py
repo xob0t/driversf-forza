@@ -2004,10 +2004,11 @@ def test_derived_flat_colour_forza_shaders_and_atlas_sampling():
     assert cg.derived_flat_colour(sec, sec.subsections[8]) == (124, 124, 124, 255)
     # cockpit_carbon_fiber2: Normal.xml defaults 0.20 / 0.30 -> sRGB 62 under ClearDay weave mix
     assert cg.derived_flat_colour(sec, sec.subsections[9]) == (62, 62, 62, 255)
-    # Wood falls back when wood_rgb is None, and scales wood_rgb by PaintScale / 0.50 when given.
-    assert cg.derived_flat_colour(sec, sec.subsections[7]) == (84, 48, 26, 255)
-    c_wood = cg.derived_flat_colour(sec, sec.subsections[7], wood_rgb=(168.0, 96.0, 34.0))
-    assert 115 <= c_wood[0] <= 130 and 65 <= c_wood[1] <= 78 and c_wood[2] < 32, c_wood
+    # Wood: unbound CockpitWoodSampler returns (0, 0, 0, 255) when wood_lin is None, and
+    # scales linear wood_lin by PaintScale / 0.50 when present.
+    assert cg.derived_flat_colour(sec, sec.subsections[7]) == (0, 0, 0, 255)
+    c_wood = cg.derived_flat_colour(sec, sec.subsections[7], wood_lin=(0.4967, 0.1456, 0.0448))
+    assert c_wood == (137, 76, 41, 255), c_wood
 
     # Outside procedural shaders: black, rubber_trim, grille1/grille1_alpha/grille2/grille2_alpha
     # (Xenos PWL gamma on grille{1,2}_alpha.xds, alpha^2 over black cavity on _alpha variants).
@@ -2648,14 +2649,13 @@ def test_wood_swatch_and_fallback_flat_colours_never_keyerror():
         atlases=None,
         car_settings={},
         car_colours={},
-        wood_rgb=None,
+        wood_lin=None,
     )
-    wood_rgba = (84, 48, 26, 255)
+    wood_rgba = (0, 0, 0, 255)
     assert flat_map[("interior", 0, "wood", swatch_tf)] == wood_rgba
     assert flat_map[("interior", 0, "wood", tex_tf)] == wood_rgba
     # Non-FORCE_FLAT swatch outside flat_map still registers its fallback colour in fallback_colours
     assert ("interior", 0, "custom_wood", swatch_tf) not in flat_map
-    assert wood_rgba in fallback_colours
     assert cg.FLAT_DEFAULT in fallback_colours
 
     solids = {("flat",) + c: (0.25, 0.75) for c in set(flat_map.values()) | fallback_colours}
@@ -2680,15 +2680,108 @@ def test_wood_swatch_and_fallback_flat_colours_never_keyerror():
     cb = chase.ChaseBinding(inner, {})
     raw_batch = np.zeros((2, 3, 2), dtype=np.float64)
     k_arr = np.arange(2, dtype=np.int32)
-    for sub in (sub_wood_chase, sub_wood_variant):
+    for sub, exp_rgba in ((sub_wood_chase, wood_rgba), (sub_wood_variant, cg.FLAT_DEFAULT)):
         assert cb.material(sec_chase, sub, mats.shared) == mats.textured
         _, suv, _, tags = cb.sub_uv_batch(sec_chase, sub, k_arr, raw_batch)
-        assert suv == (0.25, 0.75) and tags == (("flat",) + wood_rgba,)
+        assert suv == (0.25, 0.75) and tags == (("flat",) + exp_rgba,)
         fn = cb.sub_uv_fn(sec_chase, sub)
         uv_out, tag = fn(0, [(0.0, 0.0)] * 3)
-        assert uv_out == [(0.25, 0.75)] * 3 and tag == ("flat",) + wood_rgba
+        assert uv_out == [(0.25, 0.75)] * 3 and tag == ("flat",) + exp_rgba
         uv_out2, tag2 = cb.triangle_uvs(sec_chase, sub, 0, [(0.0, 0.0)] * 3)
-        assert uv_out2 == [(0.25, 0.75)] * 3 and tag2 == ("flat",) + wood_rgba
+        assert uv_out2 == [(0.25, 0.75)] * 3 and tag2 == ("flat",) + exp_rgba
+
+
+def test_derived_wood_outside_display_and_flat_default():
+    # Issue #507 PR B: DISPLAY_COLOUR = (0, 0, 0, 255) (cockpit_digital_gauge PS + cleared RT),
+    # FLAT_DEFAULT = MISSING_BLACK_RGBA = (3, 3, 3, 255), outside wood -> missing (FH1 FER_F40_87),
+    # cabin wood PaintScale scaling & clamping, and no fake brown fallback in FLAT_COCKPIT.
+    from dsfforza.convert.cockpit import geometry as cg
+
+    assert cg.DISPLAY_COLOUR == (0, 0, 0, 255)
+    assert cg.FLAT_DEFAULT == (3, 3, 3, 255) == cg.MISSING_BLACK_RGBA
+    assert not any(p.search("wood") for p, _ in cg.FLAT_COCKPIT)
+    sec = _quad_section("a_pillar", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("wood",))
+    sub = sec.subsections[0]
+    assert cg.derived_flat_colour(sec, sub, outside=True, wood_lin=(0.9, 0.9, 0.9)) == (3, 3, 3, 255)
+    assert cg.derived_flat_colour(sec, sub, colours={"missing": {"BlackColor": (0.2, 0.2, 0.2)}}, outside=True) == (
+        51,
+        51,
+        51,
+        255,
+    )
+    c_alfa = cg.derived_flat_colour(
+        sec, sub, settings={"cockpit_wood": {"PaintScale": 0.45}}, wood_lin=(0.4967, 0.1456, 0.0448)
+    )
+    assert c_alfa == (178, 101, 57, 255), c_alfa
+    c_white = cg.derived_flat_colour(
+        sec, sub, settings={"cockpit_wood": {"PaintScale": 0.65}}, wood_lin=(0.9725, 0.9704, 0.9682)
+    )
+    assert c_white == (255, 255, 255, 255), c_white
+
+
+def test_load_wood_linear_xenos_pwl_and_non_pwl():
+    # Issue #507 PR B: _load_wood_linear averages in linear light using exact Xenos PWL gamma
+    # when dword0 sets Sign{X,Y,Z}=3 (0x810000FE on 144/144 FM4/FH1 wood.xds), and linear
+    # byte/255 when Sign{X,Y,Z}=0 (non-PWL).
+    import tempfile
+    from pathlib import Path
+
+    from dsfforza.convert import lamp_shaders
+    from dsfforza.convert.cockpit import geometry as cg
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.formats import xds
+
+    def _make_dxt1_xds(dword0: int, block0: bytes, block1: bytes) -> bytes:
+        # 8x4 DXT1: 2 blocks wide, 1 block high, aligned 32x32 blocks -> 1024 blocks.
+        w, h = 8, 4
+        hdr = bytearray(xds.HEADER_SIZE)
+        struct.pack_into(">III", hdr, 0x1C, dword0, 18, (w - 1) | ((h - 1) << 13))
+        payload = bytearray(32 * 32 * 8)
+
+        def _swap16(b: bytes) -> bytes:
+            out = bytearray(len(b))
+            out[0::2], out[1::2] = b[1::2], b[0::2]
+            return bytes(out)
+
+        for n in range(32 * 32):
+            tx, ty = xds.tiled_x(n, 2, 8), xds.tiled_y(n, 2, 8)
+            if ty == 0 and tx == 0:
+                payload[n * 8 : (n + 1) * 8] = _swap16(block0)
+            elif ty == 0 and tx == 1:
+                payload[n * 8 : (n + 1) * 8] = _swap16(block1)
+        return bytes(hdr) + bytes(payload)
+
+    # Half white (255,255,255), half black (0,0,0) -> linear mean 0.500 (vs naive sRGB-byte mean 127.5 -> 0.214).
+    white_blk = struct.pack("<HHI", 0xFFFF, 0xFFFF, 0)
+    black_blk = struct.pack("<HHI", 0x0000, 0x0000, 0)
+    # Uniform mid-grey (132, 130, 132) in RGB565: (16<<11)|(32<<5)|16 = 0x8410 -> R=131, G=129, B=131
+    grey_blk = struct.pack("<HHI", 0x8410, 0x8410, 0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        car_dir = Path(tmp)
+        assert ci._load_wood_linear(car_dir) is None
+        # Case-insensitive Wood.xds with Xenos PWL flag (0x810000FE)
+        (car_dir / "Wood.xds").write_bytes(_make_dxt1_xds(0x810000FE, white_blk, black_blk))
+        lin_bw = ci._load_wood_linear(car_dir)
+        assert lin_bw is not None
+        assert all(abs(c - 0.5) < 1e-6 for c in lin_bw), lin_bw
+        sec = _quad_section("interior", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], ("wood",))
+        # PaintScale 0.25 / 0.50 = 0.5 -> linear 0.25 -> sRGB 137 (naive sRGB average gave 92!)
+        assert cg.derived_flat_colour(sec, sec.subsections[0], wood_lin=lin_bw) == (137, 137, 137, 255)
+
+        # Mid-grey: PWL decode (0x810000FE) vs linear unsigned decode (0x81000002)
+        (car_dir / "Wood.xds").unlink()
+        (car_dir / "wood.xds").write_bytes(_make_dxt1_xds(0x810000FE, grey_blk, grey_blk))
+        lin_pwl = ci._load_wood_linear(car_dir)
+        assert lin_pwl is not None
+        assert abs(lin_pwl[0] - lamp_shaders._pwl_gamma_to_linear(131)) < 1e-6
+        assert abs(lin_pwl[1] - lamp_shaders._pwl_gamma_to_linear(129)) < 1e-6
+
+        (car_dir / "wood.xds").write_bytes(_make_dxt1_xds(0x81000002, grey_blk, grey_blk))
+        lin_raw = ci._load_wood_linear(car_dir)
+        assert lin_raw is not None
+        assert abs(lin_raw[0] - 131.0 / 255.0) < 1e-6
+        assert abs(lin_raw[1] - 129.0 / 255.0) < 1e-6
 
 
 def _sized_kind1_vehc(
@@ -4476,7 +4569,7 @@ def test_collect_flat_colours_samples_main_atlas_for_shell():
         atlases=lod0_atlas,
         car_settings={},
         car_colours={},
-        wood_rgb=None,
+        wood_lin=None,
     )
     assert flat_map[("body", 1, "weatherstrip", (0, 1, 0, 1, 0, 1, 0, 1))] == (12, 14, 16, 255)
     assert flat_map[("body", 1, "badge", (0, 1, 0, 1, 0, 1, 0, 1))] == (12, 14, 16, 255)
@@ -4553,7 +4646,7 @@ def test_cockpit_binding_uses_flat_map_for_classified_shell_trims_even_on_swatch
         atlases=lod0_atlas,
         car_settings={"plastic2": {"PaintScale": 1.0}},
         car_colours={},
-        wood_rgb=None,
+        wood_lin=None,
     )
     extra_solids = {("flat",) + c: c for c in set(flat_map.values())}
     with tempfile.TemporaryDirectory() as tmp:

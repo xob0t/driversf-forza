@@ -3,6 +3,7 @@ convert_interior."""
 
 from __future__ import annotations
 
+import functools
 import struct
 from dataclasses import dataclass, field
 
@@ -360,8 +361,21 @@ class CockpitBinding:
         return self._paint_uv
 
 
-def _load_wood_rgb(car_folder) -> tuple[float, float, float] | None:
-    """Mean sRGB (0..255) of `<car_folder>/wood.xds` (CockpitWoodSampler) if present, else None."""
+@functools.lru_cache(maxsize=1)
+def _pwl_linear_lut():
+    import numpy as np
+
+    from dsfforza.convert import lamp_shaders
+
+    return np.array([lamp_shaders._pwl_gamma_to_linear(i) for i in range(256)], dtype=np.float64)
+
+
+def _load_wood_linear(car_folder) -> tuple[float, float, float] | None:
+    """Mean linear RGB (0..1) of `<car_folder>/wood.xds` (CockpitWoodSampler) if present,
+    else None. Applies Xbox 360 Xenos PWL gamma decode (`lamp_shaders._pwl_gamma_to_linear`)
+    for each RGB channel whose XDS fetch constant sets `Sign{X,Y,Z} == 3` (`GPUSIGN_GAMMA`;
+    `dword0 & 0xFF == 0xFE` on 144/144 FM4/FH1 `wood.xds` files), and linear `byte / 255`
+    for non-PWL channels."""
     from pathlib import Path
 
     if car_folder is None or not Path(car_folder).is_dir():
@@ -373,10 +387,16 @@ def _load_wood_rgb(car_folder) -> tuple[float, float, float] | None:
 
     from dsfforza.formats import xds
 
-    blocks, w, h, fourcc = xds.untile(path.read_bytes())
+    data = path.read_bytes()
+    blocks, w, h, fourcc = xds.untile(data)
+    dword0 = struct.unpack_from(">I", data, 0x1C)[0]
     arr = np.frombuffer(xds.decode_rgba(blocks, w, h, fourcc), dtype=np.uint8).reshape(h, w, 4)
-    mean = arr[..., :3].mean(axis=(0, 1))
-    return (float(mean[0]), float(mean[1]), float(mean[2]))
+    pwl = _pwl_linear_lut()
+    means = [
+        float(pwl[arr[..., ch]].mean()) if ((dword0 >> (2 + 2 * ch)) & 3) == 3 else float(arr[..., ch].mean()) / 255.0
+        for ch in range(3)
+    ]
+    return (means[0], means[1], means[2])
 
 
 def _collect_flat_colours(
@@ -392,7 +412,7 @@ def _collect_flat_colours(
     atlases,
     car_settings: dict,
     car_colours: dict,
-    wood_rgb: tuple[float, float, float] | None,
+    wood_lin: tuple[float, float, float] | None,
 ) -> tuple[dict[tuple, tuple[int, int, int, int]], set[tuple[int, int, int, int]]]:
     """Precompute Forza-derived flat colours for every subsection that may draw flat
     (FORCE_FLAT, borrowed section.flat, tiling trims, or subsections outside the
@@ -438,7 +458,7 @@ def _collect_flat_colours(
                     car_colours,
                     outside=is_out,
                     classifier=sub_cls,
-                    wood_rgb=wood_rgb,
+                    wood_lin=wood_lin,
                 )
             else:
                 fallback_colours.add(flat_colour(sub.material))
@@ -1476,7 +1496,7 @@ def convert_interior(
 
     car_settings = fm.shader_settings(car.folder)
     car_colours = parse_shader_colours(car.folder)
-    wood_rgb = _load_wood_rgb(car.folder)
+    wood_lin = _load_wood_linear(car.folder)
     flat_map, fallback_colours = _collect_flat_colours(
         sections,
         shell,
@@ -1489,7 +1509,7 @@ def convert_interior(
         atlases=atlases,
         car_settings=car_settings,
         car_colours=car_colours,
-        wood_rgb=wood_rgb,
+        wood_lin=wood_lin,
     )
     for colour in set(flat_map.values()) | fallback_colours:
         needle_colours[("flat",) + colour] = colour
