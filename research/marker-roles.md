@@ -110,13 +110,17 @@ Exhaustive `.text` audit of `spec+0x3B00..+0x3B28` in `Driver.exe` 1.04
 confirms that **only** `spec+0x3B00..+0x3B0F` (position + model offset
 `spec+0x35F0`, written at `0088EC3C..0088EC97`) is read at runtime
 (`00550F2F..0055104C` for engine sound A, and `008811F7..00881304` for
-damage smoke/fire effect 16); the quaternion at `+0x3B10..+0x3B1F`
-(identity on 138/142 vanilla cars) and ancestor body at `+0x3B20` have
-zero vehicle readers. Across all 142 vanilla cars with role 81 (`113`
-under front structure `37`, `29` under chassis `38`), role 81 sits on
-the centreline (`x` median `0.0000 m`) under the engine cover (`hood*`
-for front-engine cars, `trunk*` / rear engine bay for mid- and
-rear-engine cars).
+damage smoke/fire effect 16, placed at `(marker.x, marker.y + spec+0x48F0, marker.z)`
+with hardcoded direction `(0, 0, 1, 0)`); the quaternion at `+0x3B10..+0x3B1F`,
+ancestor body at `+0x3B20`, record at `+0x3B24`, and valid flag at `+0x3B28`
+have zero vehicle readers. Across all `150` vanilla vehicles in
+`dngvehicles.sp`, `142` carry role 81 (`113` under front structure `37`,
+`29` under chassis `38`; `138` with identity quaternion `(0, 0, 0, 1)` and
+`4` rotated 180 deg about Y on hosts `62`, `119`, `172`, `300`) and `8`
+lack role 81 (`123`, `131`, `161`, `185`, `186`, `242`, `244`, `289`). On
+the `142` vanilla cars with role 81, it sits on the centreline (`x` median
+`0.0000 m`) under the engine cover (`hood*` for front-engine cars, `trunk*`
+/ rear engine bay for mid- and rear-engine cars).
 
 On the 47 / 48 vanilla/Forza pairs carrying role 81 (`31` Front, `13`
 Mid, `3` Rear), the zero-parameter geometric placement rule in
@@ -390,3 +394,33 @@ unambiguous single Forza mesh across body styles) remain untouched.
        the front frunk to the rear mid-engine bay on `FER_355Berlinetta_94`
        and `BUG_Veyron_09`, and now rises cleanly from the open rear engine
        lid on anchorless-host `DET_Pantera_71`.
+   * **FH4 wiring & `hierarchy_gen.py` parity (follow-up on #892 / #903):**
+     * `port_car.build_car` previously withheld `opts.gamedbs` for `game == "FH4"`
+       so unverified disc camera/caliper/paint readers would not query the PC
+       export, which caused `DamagePlan.engine` to be `None` on all `783` FH4
+       cars (`555` Front, `186` Mid, `42` Rear in `fh4_gamedb.slt`). Passing
+       `engine=damage.engine_placement(car.name, (gamedb,))` through
+       `DamageOptions.engine` enables role-81 relocation/insertion on FH4
+       without exposing `opts.gamedbs` to any other stage.
+     * `hierarchy_gen.detect_layout` now calls `damage.exposed.engine_placement`
+       (fixing `148` FM4 DLC cars — `99` front, `26` mid, `23` rear — missed
+       by its removed `_engine_placement_id`) and reuses `engine_marker_target`
+       (removing its fitted `rear_z + 0.25 * dims.wheelbase` fallback).
+       `engine_marker_target` also adds a Tier 1 `engine_box` hook, Tier 2
+       placement-sign guards, and identity-quaternion normalization on in-place
+       relocation.
+     * **FH4 5-car verification** (`--jobs 1`, `out/verify/fh4-before` vs
+       `out/verify/fh4-after` + `out/verify/fh4-host242`):
+       * `MAZ_RX7_97` (front on host `278`): `(-0.032, 0.119, 1.259) -> (0.0, 0.111, 1.189)` (`0.077 m`, `10` byte diffs in `.chnk`, lint OK).
+       * `FER_F142_10` (mid on front-engine host `176`): `(0.004, 0.028, 1.849) -> (0.0, 0.192, -1.127)` (`2.981 m`, `12` byte diffs in `.chnk`, lint OK).
+       * `POR_911GT3RS_16` (rear on front-engine host `124`): `(-0.180, 0.316, 1.864) -> (0.0, 0.556, -1.883)` (`3.760 m`, `12` byte diffs in `.chnk`, lint OK).
+       * `JAG_IPACE_18` (EV, `EnginePlacementID = 1` Front on host `250`): `(0.0, 0.515, 1.750) -> (0.0, 0.506, 1.658)` (`0.092 m`, lint OK).
+       * `FER_F142_10` on anchorless host `242`: `NONE -> (0.0, 0.406, -1.227)` (`inserted` under chassis, identity quat, `Tree.decode().encode(preserve_indices=True)` exact, lint OK).
+     * **Paired 5-car `--host-free-hierarchy` verification** (`POR_911GT2_12`,
+       `LAM_MiuraP400_67`, `BUG_Veyron_09`, `ALF_33Stradale_68`, `ALF_8C_08`,
+       `out/verify/hfh-before` vs `out/verify/hfh-after`, `out/rc/role81-parity`):
+       5/5 lint OK, `detect_layout.engine_pos` now matches `engine_marker_target`
+       identically (`POR_911GT2_12`: `+1.416 -> -1.709`, `ALF_33Stradale_68`:
+       `+1.274 -> -1.261`, `LAM_MiuraP400_67`: `-1.928 -> -1.289`, `BUG_Veyron_09`:
+       `-0.724 -> -1.401`), and `render_compare diff` reports
+       `0 changed (0 drawn differently, 0 alike), 5 unchanged`.
