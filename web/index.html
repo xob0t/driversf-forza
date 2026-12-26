@@ -14,6 +14,9 @@
           <path d="M3 18V5a1 1 0 0 1 1-1h5l3 3h7a1 1 0 0 1 1 1v2M3 19l3-8h16l-3 9H4Z"/>
         </symbol>
         <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+        <symbol id="cube" viewBox="0 0 24 24">
+          <path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10"/>
+        </symbol>
         <symbol id="disc" viewBox="0 0 24 24">
           <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/><path d="M6 12a6 6 0 0 1 6-6"/>
         </symbol>
@@ -40,6 +43,8 @@
             <p id="mode-badge"></p>
             <button data-open-game>Switch folder</button>
             <button data-readonly>Read-only / ZIP export</button>
+            <button id="open-model" type="button"><svg class="icon" aria-hidden="true"><use href="#cube"/></svg>View local car in 3D</button>
+            <input type="file" id="model-file" accept=".dsfcar,.sp" hidden />
           </div>
         </details>
         <details class="menu" id="sources">
@@ -347,6 +352,38 @@
         </section>
       </section>
     </main>
+    <dialog id="model-viewer" aria-labelledby="model-title">
+      <header>
+        <div>
+          <div class="model-label">Studio preview <span class="model-stats"></span></div>
+          <h2 id="model-title"></h2>
+        </div>
+        <form method="dialog"><button autofocus aria-label="Close model viewer">&times;</button></form>
+      </header>
+      <div class="model-stage"><p role="status"></p></div>
+      <div class="model-toolbar" hidden>
+        <section class="model-colours" aria-label="Paint palette" hidden>
+          <div class="model-paint-info">
+            <strong>Paint colour</strong>
+            <span class="model-colour" aria-live="polite"></span>
+          </div>
+          <div class="model-swatches" role="radiogroup" aria-label="Paint colour"></div>
+        </section>
+        <div role="group" aria-label="Camera position">
+          <button data-camera="front">Front</button>
+          <button data-camera="side">Side</button>
+          <button data-camera="rear">Rear</button>
+          <button data-camera="top">Top</button>
+        </div>
+        <div role="group" aria-label="Inspection tools">
+          <button data-camera="wire" aria-pressed="false">Wireframe</button>
+          <button data-camera="out" aria-label="Zoom out">&minus;</button>
+          <button data-camera="in" aria-label="Zoom in">+</button>
+          <button data-camera="reset">Reset view</button>
+        </div>
+        <p id="model-help">Drag or use arrows to rotate &middot; Scroll or pinch to zoom &middot; Shift + drag to pan</p>
+      </div>
+    </dialog>
     <script type="module" src="./app.js"></script>
     <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "da816c79011e4962bfdf0e05e7d6c169"}'></script><!-- End Cloudflare Web Analytics -->
   </body>

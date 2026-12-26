@@ -1692,8 +1692,10 @@ export class WarmWorkerPool {
   constructor({
     createWorker,
     idleTimeoutMs = 180_000,
-    setTimeoutFn = setTimeout,
-    clearTimeoutFn = clearTimeout,
+    // Browser timers require the Window receiver when called as methods.
+    // An unbound timer throws during preboot and clears the discovered garage.
+    setTimeoutFn = globalThis.setTimeout.bind(globalThis),
+    clearTimeoutFn = globalThis.clearTimeout.bind(globalThis),
   }) {
     if (typeof createWorker !== "function") {
       throw new TypeError("WarmWorkerPool requires a createWorker callback");

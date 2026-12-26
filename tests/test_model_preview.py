@@ -43,7 +43,7 @@ def _unpack(packet: bytes) -> tuple[dict, bytes]:
 
 def test_model_preview_draw_ranges_and_texture_offsets():
     scene = _scene()
-    with mock.patch.object(model_preview, "_load", return_value=scene):
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
         header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
     assert header["bounds"] == [[-25, -24, -23], [17, 18, 19]]
     assert header["vertexCount"] == 15
@@ -85,15 +85,41 @@ def test_model_preview_keeps_special_material_parameters():
     wheel.decal = wheel.paint_blend = True
     wheel.paint, wheel.program = paint.paint, "paint"
     wheel.paint_scale = 0.75
-    with mock.patch.object(model_preview, "_load", return_value=scene):
+    with mock.patch.object(model_preview, "_load", return_value=(scene, [])):
         header, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
     _, grille, lens, decal = header["materials"]
     assert grille["kind"] == "trim_alpha" and grille["trim"]["tint"] == [1, 0.5, 0, 0]
     assert lens["kind"] == "optics_refl" and lens["optics"]["fresnel_power"] == 8
     assert decal["decal"]["paint_blend"] and decal["decal"]["paint_scale"] == 0.75
     assert decal["shading"] == asdict(cr.SHADING["metallic"])
+    assert decal["paletteShading"]
+    assert not grille["paletteShading"]
     wheel.shading = cr.Shading(1, 0.3, 0.75, 1, 0.5, 50, phong=True)
     assert model_preview._material(wheel)["shading"] == asdict(wheel.shading)
+    assert not model_preview._material(wheel)["paletteShading"]
+
+
+def test_model_preview_palette_preserves_entry_order_and_finish():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        plain, _, _ = _make_plain_car_sp(root)
+        chunk = root / "car.sp"
+        chunk.write_bytes(plain)
+        assert model_preview._palette(chunk) == []
+        params = [
+            {"g_vec3TintColour2": (1, 0, 0), "g_vec3TintColour3": (0, 1, 0), "g_fresnelpower": 7},
+            {"g_vec3TintColour2": (0, 0, 1), "g_vec3TintColour3": (0, 0, 1), "g_vec4TintColour1_Alpha": (0, 1, 0, 1)},
+        ]
+        palette = mock.Mock(children=params)
+        with (
+            mock.patch.object(model_preview.paint, "palette_set", return_value=palette),
+            mock.patch.object(model_preview.paint, "spsp_params", side_effect=lambda _stream, entry: entry),
+        ):
+            red, blue = model_preview._palette(chunk)
+        assert red["swatch"] == [255, 0, 0] and blue["swatch"] == [0, 0, 255]
+        assert red["paint"]["c3"] == (0, 1, 0) and red["paint"]["power"] == 7
+        assert red["shading"] == asdict(cr.SHADING["paint"])
+        assert blue["shading"] == asdict(cr.SHADING["metallic"])
 
 
 def test_model_preview_raw_and_dsfz_use_the_same_garage_scene():

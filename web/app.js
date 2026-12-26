@@ -691,7 +691,7 @@ async function runRuntimeChecklist({ force = false } = {}) {
       }
       state.checklist = res;
       renderChecklist(res);
-      if (firstCheck && !res.ok) dom.sectionChecklist.showModal();
+      if (firstCheck && res.promptSetup) dom.sectionChecklist.showModal();
       return res;
     } catch (err) {
       if (gen !== state.checklistGeneration || state.gameSource !== gs) {
@@ -747,9 +747,9 @@ function checklistRowMeta(item, res, writable) {
           : (/Missing required capabilities:\s*(.+?)\.\s+Update\b/i.exec(item.detail || "")?.[1] || "").trim();
         return {
           name,
-          note: missing
-            ? `Missing ${missing} — download and replace plugins/dsfcars.asi.`
-            : "Installed plugin is outdated — download and replace plugins/dsfcars.asi.",
+          note: (res.gameValid ? "3D view is available. " : "") +
+            "Update plugins/dsfcars.asi before installing new cars." +
+            (missing ? ` Missing ${missing}.` : ""),
           actionLabel: "Update",
         };
       }
@@ -1201,6 +1201,31 @@ function observeThumbSlots() {
   }
 }
 
+function previewButton(car, deferred = false) {
+  return `<button type="button" class="link preview-model" data-act="preview" aria-haspopup="dialog"
+      aria-label="View ${escapeHtml(car.display || car.media)} in 3D"
+      ${deferred ? 'data-deferred-dl="1" hidden disabled' : ""}>
+    <svg class="icon" aria-hidden="true"><use href="#cube"/></svg>3D view
+  </button>`;
+}
+
+async function previewCar(title, key, file = null, packaged = false) {
+  const gs = state.gameSource;
+  if (!gs || state.building) return;
+  const { openModel } = await import("./model-viewer.js");
+  await openModel(title, async signal => {
+    const [vanilla, car] = await Promise.all([
+      gs.getFile("Install/dngvehicles.sp"),
+      file || gs.getFile(`dsfcars/cars/${key}/car.sp`),
+    ]);
+    if (!vanilla) throw new Error("Select a game folder with Install/dngvehicles.sp.");
+    if (!car) throw new Error("Missing car.sp. Rescan the game folder.");
+    const worker = await getDiscoveryWorker();
+    if (signal.aborted) return;
+    return worker.call("previewModel", { vanilla, car, packaged });
+  });
+}
+
 function carActionsHtml(car) {
   if (!car.installed) return "";
   const action = car.enabled ? "disable" : "enable";
@@ -1302,6 +1327,7 @@ function renderRosterTable() {
           </div>
           <div class="garage-card-foot">
             ${statusBadgeHtml(car)}
+            ${car.installed ? previewButton(car) : ""}
           </div>
         </div>
       </article>`;
@@ -1333,7 +1359,7 @@ function renderRosterTable() {
             </div>
           </div>
         </td>
-        <td class="status">${statusBadgeHtml(car)}</td>
+        <td class="status">${statusBadgeHtml(car)} ${car.installed ? previewButton(car) : ""}</td>
         <td class="col-actions">${carActionsHtml(car)}</td>
       </tr>`;
     }).join("");
@@ -1586,6 +1612,11 @@ async function handleBatchAction(action, keys) {
 }
 
 async function handleRowAction(action, key) {
+  if (action === "preview") {
+    const car = state.roster.find(item => item.key === key);
+    if (car?.installed) await previewCar(car.display || car.media, key);
+    return;
+  }
   return handleBatchAction(action, [key]);
 }
 
@@ -1674,6 +1705,7 @@ function appendBuildCard(res) {
       <div class="car-card-meta">${escapeHtml(metaLine)}</div>
       <div class="car-card-foot">
         <span class="badge ${res.ok ? "badge-ok" : "badge-err"}">${res.ok ? "Built" : "Failed"}</span>
+        ${canDownload ? previewButton(res, deferDownload) : ""}
         ${
           canDownload
             ? `<button type="button" class="link" data-dl-pkg="${escapeHtml(res.key)}"${
@@ -1738,12 +1770,17 @@ function appendBuildCard(res) {
 
   if (canDownload) {
     const dlBtn = card.querySelector("[data-dl-pkg]");
+    const preview = card.querySelector(".preview-model");
+    const title = res.display || res.media;
+    const key = res.key;
     if (res.dsfcar_blob || res.dsfcar_bytes) {
       const blob = res.dsfcar_blob || createPackageDownloadBlob(res.dsfcar_bytes);
+      preview.addEventListener("click", () => runOperation(() => previewCar(title, key, blob, true)));
       dlBtn?.addEventListener("click", () => {
         triggerDownload(blob, `${res.key}.dsfcar`);
       });
     } else if (res.canLazyDownload) {
+      preview.addEventListener("click", () => runOperation(() => previewCar(title, key)));
       const gs = state.gameSource;
       const carKey = res.key;
       dlBtn?.addEventListener("click", async () => {
@@ -2682,6 +2719,12 @@ async function reopenSavedSession() {
 }
 
 function wireEvents() {
+  $("open-model").addEventListener("click", () => $("model-file").click());
+  $("model-file").addEventListener("change", e => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (file) runOperation(() => previewCar(file.name, null, file, /\.dsfcar$/i.test(file.name)));
+  });
   dom.workerCount.value = String(recommendedWorkerCount());
   dom.workerCount.addEventListener("change", () => {
     buildWorkerPool.trimTo(Math.max(0, (Number(dom.workerCount.value) || 1) - 1));
@@ -2706,7 +2749,7 @@ function wireEvents() {
       }
     }
     if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || e.target.matches?.("input, select")) return;
-    if (!state.gameSource || state.busy || dom.sectionRoster.hidden || dom.sectionChecklist.open) return;
+    if (!state.gameSource || state.busy || dom.sectionRoster.hidden || document.querySelector("dialog[open]")) return;
     e.preventDefault();
     dom.filterSearch.focus();
     dom.filterSearch.select();

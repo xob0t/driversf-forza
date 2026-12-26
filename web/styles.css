@@ -797,3 +797,100 @@ progress::-moz-progress-bar { background: var(--gold); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Local 3D inspection. Keep the build controls independent of the canvas. */
+.preview-model {
+  min-height: 28px;
+  font-size: 12px;
+  color: var(--gold);
+  white-space: nowrap;
+  gap: 5px;
+}
+.garage-card-foot .preview-model { margin-left: auto; }
+.status .preview-model { margin-left: 8px; }
+.car-card-foot { flex-wrap: wrap; gap: 4px 10px; }
+#section-build:has(#btn-cancel-build:not(.hidden)) .preview-model { display: none; }
+#model-viewer {
+  width: min(1120px, 100% - 24px);
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  background: #151719;
+}
+#model-viewer header, .model-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 18px 24px;
+}
+#model-viewer h2 { font-size: clamp(18px, 3vw, 26px); overflow-wrap: anywhere; }
+.model-label { color: var(--gold); font-size: 12px; font-weight: 600; }
+.model-stats { color: var(--muted); font-weight: 400; margin-left: 10px; }
+#model-viewer form button { width: 36px; border-radius: 50%; font: 24px/1 Arial, sans-serif; }
+.model-stage {
+  position: relative;
+  height: clamp(200px, min(60vw, 100dvh - 248px), 620px);
+  background: radial-gradient(ellipse at 50% 32%, #42484d, #24282d 53%, #111315);
+  border-block: 1px solid var(--line);
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+}
+.model-stage canvas { width: 100%; height: 100%; position: absolute; inset: 0; touch-action: none; cursor: grab; }
+.model-stage canvas:active { cursor: grabbing; }
+.model-stage canvas:focus-visible { outline-offset: -3px; }
+.model-stage p { max-width: 60ch; overflow-wrap: anywhere; padding: 16px; color: var(--text); }
+.model-toolbar { flex-wrap: wrap; }
+.model-toolbar [role=group] { display: flex; gap: 5px; flex-wrap: wrap; }
+#model-viewer:has(.model-toolbar:not([hidden]) .model-colours:not([hidden])) .model-stage {
+  height: clamp(200px, min(60vw, 100dvh - 320px), 620px);
+}
+.model-colours {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-basis: 100%;
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+}
+.model-paint-info { display: grid; gap: 3px; min-width: 132px; font-size: 14px; }
+.model-colour { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.model-swatches {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 5px;
+  max-height: 104px;
+  overflow: auto;
+}
+.model-swatches input {
+  appearance: none;
+  margin: 0;
+  width: 42px;
+  height: 36px;
+  border-radius: 7px;
+  border: 1px solid #ffffff50;
+  cursor: pointer;
+  scroll-margin: 5px;
+}
+.model-swatches input.metallic { background-image: linear-gradient(135deg, transparent 25%, #ffffff4d 48%, transparent 70%); }
+.model-swatches input:hover { border-color: white; }
+.model-swatches input:checked { box-shadow: 0 0 0 2px #151719, 0 0 0 4px var(--gold); }
+.model-swatches input:focus-visible {
+  outline: 2px solid white;
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 5px #151719, 0 0 0 2px #151719, 0 0 0 4px var(--gold);
+}
+.model-toolbar [aria-pressed=true] { color: var(--gold); border-color: var(--gold); }
+#model-help { flex-basis: 100%; font-size: 12px; }
+@media (max-width: 720px) {
+  #model-viewer header, .model-toolbar { padding: 12px; }
+  .model-toolbar { justify-content: center; }
+  .model-colours { display: block; }
+  .model-paint-info { display: flex; justify-content: space-between; margin-bottom: 7px; }
+  .model-swatches input { width: 36px; }
+  .model-toolbar button { padding-inline: 9px; }
+  #model-help { text-align: center; }
+}
