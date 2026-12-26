@@ -270,9 +270,9 @@ and original neighbours.
 
 On `--legacy-host`, 20 groups (574 triangles) on eight cars have a
 single role-37 owner. This includes the two F355 bridges (22
-triangles). Counting each group once per driving mask excludes a
-second visit to LOD3 for the shadow. These are existing assignments,
-not a change in output. See `out/owners.log` and `out/legacy/*.edges`.
+triangles). Count each group once per driving mask. The extra LOD3
+pass in `fh4_forzavista.original_draw_count` uses a scratch builder.
+See `out/owners.log` and `out/legacy/*.edges`.
 
 | Car | Current donor | Groups | Triangles at masks 2 / 4 / 8 / 16 |
 | --- | ---: | ---: | --- |
@@ -291,6 +291,39 @@ At mask 4 its 34 original votes split 26 / 4 / 4 between the front
 structure and the two wings. At mask 8 they split 24 / 3 / 4.
 Replaying donor 205 gives 34 and 31 votes on (0,12) respectively.
 The historical E30 measurements therefore apply to that donor.
+
+**Packed replay at `ef2947f8`.** With the six original donors
+(`out/audit`, plus `out/legacy` for the Silvia and Bugatti), all ten
+original groups occur once in part 0. Matching the 427 triangles
+by ordered grid positions on their own model gives 395 boundary
+edges and 443 internal joins. For each reversed edge both packed
+positions and s12 endpoints agree, so linear interpolation also
+agrees at half crush. The 1,281 directed edges are accounted for
+by 395 + 2 × 443.
+
+For the visual check, remove just those triangles from each packed
+scene and render both versions at the same bounds (800 × 450, pitch
+7°, distance 1.3 car lengths, yaw 0° and ±36.5°). At masks 4 / 8
+the E30 lining fills 53 / 44 transparent pixels head-on and 6 / 5
+at each quarter. The Silvia fills one at +36.5°. No view loses
+coverage. These are measurements of the existing lining in the
+current scene, separate from the earlier #1008 comparison.
+
+The two default builds of the six cars and RX-7 in
+`out/{before,after}` have identical vehicle chunks, including
+kind 1 and UPVH. All 14 lint and package checks passed.
+`out/rc/role37/diff.json` reports seven unchanged cars. See
+`out/paired.log` for the checks and `out/audit.jpg` for the donor
+diagnostic. No ownership rule changed.
+
+**Runtime spot check.** E30 304, F355 305, MGA 307 and EB110 SS
+309 loaded and drove in all three headless runs. The clean template
+run was `vm1-20261226-190722`. Both the template run
+`vm1-20261226-185910` and the original donors in
+`vm1-20261226-190225` reported `fullVisualDamage ok` for each car.
+All finished without a crash. The front, nose and cockpit views
+check the cars in play. The edge counts above come from the packed
+geometry.
 
 ## Platform backing (confirmed static, #966)
 
