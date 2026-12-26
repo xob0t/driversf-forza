@@ -209,14 +209,14 @@ trim artwork):
      (surface rises 4 mm within 3 cells, floor tilt removed vertically), gap (hole or 2 cm
      step), or stop (lamp, glass, grille, exhaust); badges/artwork decals are ignored. A
      pocket needs left/right walls and an upper or lower wall (other side wall or gap),
-     centred within `POCKET_OFF_CENTRE` (8 cm), <= 0.80 x 0.32 m, tilt within the recess
+     centred within `POCKET_OFF_CENTRE` (11.3 cm), <= 0.80 x 0.32 m, tilt within the recess
      limits, large enough for vanilla's smallest rear plate (0.226 x 0.101 m minus one cell
      for ray-stop offset), and side walls <= 0.2 m deep (excludes diffuser channels/exhaust
      surrounds). Among multiple usable pockets: pockets whose best in-pocket placement still
      covers > `POCKET_EMBLEM_DROP` (10%) emblem/lamp are rejected (`BMW_Z4GT3_10`,
      `FER_FXX_05`); then lamp-lit first (`numplate` strip within `LAMP_REACH` = 2.5 cm across,
      5 cm vertically), then most centre-line seed rows, then nearest the host height. Plate
-     shrinks to clear walls by 2 cm horizontally and 1.5 cm vertically, shifts vertically to
+     reserves 2 cm total horizontally and 1.5 cm total vertically, shifts vertically to
      avoid emblems or lamps (and shrinks down to `VANILLA_MIN_PLATE` when that clears an edge
      emblem completely), and fits its final plane/depth over exact inside-plate cell centres
      (`_plate_cells`, matching `lod_depths`). Without a usable pocket, a rear `numplate` sets
@@ -699,6 +699,151 @@ visually reviewed on 3D before/after contact sheets
   `4.464 -> 4.464`, `NIS_3_FairladyZ_03` `0 -> 0`) and 2 controls byte-identical
   (`DOD_ChallengerSRT8_09`, `BMW_M3E30_91`).
 
+### Host-free plate audit (#527, confirmed-static)
+
+The vanilla pass used all 150 full entries in `Install/dngvehicles.sp`, part 0,
+mask 4, with the same atlas materials and UV centroid test as `host_plates`.
+These are projected dimensions. Each cell gives minimum / median / maximum.
+
+| Measurement | Front (131) | Rear (141) |
+| --- | --- | --- |
+| Width (mm) | 232.42 / 259.77 / 355.47 | 225.59 / 260.25 / 460.45 |
+| Height (mm) | 100.59 / 123.05 / 164.06 | 100.59 / 122.07 / 230.22 |
+| Bottom above ground (mm) | 118.60 / 355.86 / 1396.32 | 270.92 / 528.65 / 1141.39 |
+| Top above ground (mm) | 242.14 / 477.71 / 1551.35 | 394.70 / 657.34 / 1305.45 |
+| Area-weighted tilt (degrees) | −35.103 / −0.849 / +15.392 | −19.849 / +4.419 / +32.155 |
+
+Ground is the highest UPVH hub Y minus VO3D parameter 360. This reproduces
+`VANILLA_PLATE_GROUND` and both `STANDARD_PLATE_SIZE` pairs. The asymmetric
+tilt ranges cover all mounts together. They give no symmetric bracket-only
+limit for `rest`.
+
+For bend, keep face triangles with `|nz| > 0.5` after normalization, group
+by the sign of the triangle centroid X, and sum area vectors with consistent
+winding on each side. The difference between the two `atan2(nx, nz)` angles
+measures the turn in the XZ plane used by `rest`. Of 120 front / 130 rear
+pairs, 25 / 19 exceed 2° and 4 / 1 exceed 5°. Both medians are 0°.
+The maxima are 23.65344° (158 front) and 5.30741° (135 rear). Using the
+3D angle between normals instead gives 23.59478° and 5.12548° because
+it includes the tilt. The front maximum still gives `BEND_MAX = 0.21`
+after halving, taking the tangent and rounding on the search grid.
+
+For a clearance check, remove the plate triangles, rasterize the remaining
+part on the 10 mm grid about the plate centre, and walk outward from the
+midpoint of each edge. Compare the first cell more than `RECESS_STEP` in
+front of the tilted plate plane with the plate edge. Stop at missing surface
+or a gap over `OPENING`. Count only opposing wall hits. Total horizontal
+clearance was 39 / 236 / 1330 mm on 16 fronts and 28 / 201 / 1073 mm on
+93 rears. Vertical clearance was 16 / 44 / 205 mm on 12 fronts and
+18 / 60 / 330 mm on 75 rears. These spans include distant bodywork.
+The scan uses the existing step and gap thresholds, so it cannot validate
+those thresholds independently or determine `POCKET_ROOM`.
+
+The Xbox pass used the 722 cached game/car pairs (552 FM4, 170 FH1,
+including both copies of the Miura), `38461568` host-free sizes, LOD 1
+after `decals.prepare_body(..., for_plates=True)`, and depth pushes on
+each available body LOD. There were 13 front and 13 rear `numberplate`
+ends, all FH1, with projected aspects 1.831–2.108. The 66 rear
+`numplate` cars include ten with their own plate mesh. The other 56
+can use lamp evidence in the pocket search.
+
+| Baseline observation | Front | Rear |
+| --- | ---: | ---: |
+| Pocket / recess / flat / fallback / omitted | 0 / 86 / 154 / 467 / 2 | 474 / 111 / 30 / 67 / 27 |
+| Fallback at tilt limit | 197 | 29 |
+| Fallback at bend limit | 38 | 4 |
+| Plate at `MIN_FIT` | 11 | 16 |
+| At least one LOD at push limit | 25 | 16 |
+
+Across 534 fallbacks, 248 retained full size and 286 used 90%.
+The 80% scale is narrower than `MIN_WIDTH` for either standard plate.
+The donor path can still reach it. Both ends have badge runs at every
+width from 37 through 43 cm. A separate rear ray pass out to the map
+edges, retaining the minimum size and side-depth tests, found 18, 4,
+7 and 8 floor groups at widths 80, 82, 84 and 86 cm respectively. At
+heights 29 through 35 cm the counts were 11, 10, 10, 2, 6, 5 and 5.
+Neither series separates recesses from other panels. Clipped tilt and
+push values also cannot identify an unconstrained maximum. The previous
+unconstrained studies above still apply. No new measurement gives the
+fallback weights, surface coverage or flatness tests, window score,
+walks, seam tests, search bands or height prior.
+
+The FH4 pass read all 783 stock scenes. `_player_scene` selected 759.
+There were 705 rear-only player locators and one player car with both
+ends (`AST_DB5Bond_64`). The other two draws belong to the non-player
+`pg_flatbedtruck_stories_19`. This accounts for the difference between
+706 player cars and 707 cars overall. The 709 draws split into 348 US and
+361 EU slabs. Median front-face width × slant height was 302.94 × 150.01 mm
+and 520.02 × 109.78 mm respectively, with aspects 1.934–2.021 and
+4.063–5.165 after applying player rake. Neither slab size specifies the
+width of the panel that surrounds it.
+
+The isolated locator check fed each stock slab into both versions of
+`plan_end` without backing triangles, comparing the complete returned
+`Plate`. All 709 matched. The locator branch returns before the changed
+search with any backing geometry. The same holds for Xbox plate quads.
+Front ends never call the rear pocket search. The body pass therefore
+covered all 53 player cars without locators, in addition to the Xbox pass.
+Those 53 had no rear plate lamps. The rear search selected 9 pockets,
+2 recesses, 2 flat faces and 39 fallbacks, omitting one plate. The front
+search selected 2 recesses and 47 fallbacks, omitting four. Of the 47 front
+and 39 rear fallbacks, 18 / 14 hit the tilt cap and 2 / 6 hit the bend cap.
+
+**Rejected width change.** Letting a nearby lamp override the lateral ray
+and width limits moved two FH1 plates. On `AST_DB5Vantage_64` the rays
+found an 860 × 230 mm panel around the actual inset. The plate crossed
+the lower rim, changed slope from +0.070 to −0.342 and stood 28.3 mm
+off the body at the median cell (previously 4.8 mm). On `FIA_595_68`
+they found the 840 × 210 mm boot panel, lowering the plate by 31.5 mm
+away from its lamp. `FER_Dino246_69` and `SHE_CobraDaytona_65` changed
+only the reported walls. See the source, baseline and trial contact sheets
+in `out/527/fh1_*.jpg`. The existing width and reach tests stay.
+
+**Pocket sizing.** The four rays bound the usable rectangle. For measured
+width and height W, H and the existing total clearances M, N, a plate
+of size w, h at uniform scale k must satisfy `k w <= W - M` and
+`k h <= H - N`. The largest plate that fits without enlargement has
+`k = min(1, (W - M) / w, (H - N) / h)`. The clearances themselves remain
+fitted. Window walks can terminate on a seam and have no such confirmed
+walls, so their fitted 70% floor stays in `window_search`.
+
+The smallest accepted grid height is 100 mm. After 15 mm clearance it
+allows 85 mm. The old 70% floor gave 85.47 mm on a 122.1 mm standard
+plate, and would give 161.16 mm on the 230.22 mm bus plate (246),
+exceeding even the full opening. Once the initial plate fits, any extra
+shrink to avoid an emblem must keep both dimensions at least those of
+vanilla 199. Its minimum scale is therefore
+`max(0.226 / w, 0.101 / h)`. If the opening already requires a smaller
+scale, the algorithm skips that extra shrink.
+
+**Host-free comparison.** Replanned all 722 Xbox records and the nine
+FH4 player cars with rear pocket candidates. The other 44 non-locator
+players had no rear pocket candidate. Their windows use the same scale
+expression as before. The 706 locator cars bypass the rear search.
+See `out/527/{angles,scenes,roster,fit}.jsonl`. The body survey used the
+plate tool's wheel radius for placement. A build's tyre fit translates
+the ground, body and plate together, so compare positions relative to
+ground between the two workflows.
+
+Eight 100 mm pockets now hold a 181.208 × 85.000 mm plate in place of
+182.210 × 85.470 mm. Centres, angles, surfaces, presence and the
+LOD 1 survey's gap, corner, opening, badge and lamp measurements were
+identical. `lod_depths` rasterizes again from the rectangle's new origin,
+so the per-LOD push can change. No plate moved over 5 mm or turned over
+2°. No front or FH4 plate changed. All eight rear and oblique pairs in
+`out/527/fit-sheet.jpg` retained the same mount, with no visible misses.
+
+| Source | Car | Largest absolute depth change across LODs (mm) |
+| --- | --- | ---: |
+| FH1 | BUG_EB110SS_92 | 0.011 |
+| FM4 | CHE_BelAir_57 | 0.088 |
+| FM4 | FOR_Fairlane_64 | 0.089 |
+| FM4 | FOR_MustangMach1_71 | 0.151 |
+| FM4 | NIS_SkylineGTR_93 | 4.038 |
+| FM4 | NIS_SkylineMinesR32_93 | 4.038 |
+| FM4 | POR_31_911GT3RSR_05 | 0.968 |
+| FM4 | SUB_77_Impreza_03 | 0.043 |
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |
@@ -706,7 +851,7 @@ visually reviewed on 3D before/after contact sheets
 | Fallback costs (`fallback_height`): `GAP_COST`, `HIDE_COST`, `HIDE_STEP` / `HIDE_NONE`, `MIX_COST`, `SHRINK_COST`, 0.1 x distance from prior, `FALLBACK_SCALES` | 2, 1, 0.02 / 0.005, 0.1, 0.05, 0.1, (1, 0.9, 0.8) | fitted | weights of a sum set on named cars (Delta S4, Cougar Eliminator, Evora) | #527 |
 | `LAMP_MARGIN`, `EMBLEM_AREA`, `BADGE_BAND`, `OPENING`, `face_cells`' 0.3 m | 2 cm, 15%, 0.4 m, 0.1 m, 0.3 m | fitted | continuous 721-car distributions, no clean physical gap | #527 |
 | `rest`: `BRACKET_TILT` | 0.25 | fitted | hit by 183/443 front and 28/73 rear fallbacks; not vanilla's tilt limit | #527 |
-| Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `MIN_FIT` | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
+| Window search: `FLAT_RMS`, `COPLANAR`, `RECESS_STEP`, 97% cover, 30% recess border, ±4-cell offsets, score `proud - 0.5 abs(dy) - 2 abs(s)`, `PRIOR_BAND`, `WIDE_BAND`, `FLAT_BAND`, walks (45 / 25 cells, 2 / 1.5 cm margins), 0.75 / 0.6 seam tests, `WINDOW_MIN_FIT` | | fitted | set on the 40 test-drive cars and Skyline R32, RS2, Mazda 2 | #527 |
 | Pockets: `POCKET_RISE`, `POCKET_GAP`, `POCKET_WALL`, upper bounds of `POCKET_WIDTH` and `POCKET_HEIGHT`, `POCKET_ROOM` | 3, 2 cm, 8, 0.80 / 0.32 m, (2, 1.5) cm | fitted | smooth 721-car distributions above 0.80 / 0.32 m | #527 |
 | Height prior (`plan`) | host plate's share of host body box mapped onto Forza body box | fitted | vanilla geometry as prior for Forza plate location (replaced by rear plate lamp when present) | #527 |
 | `LOD_PUSH_LIMIT` | 8 cm | unknown | LOD 3 max 4.27 cm across 721 cars; LOD 5 tail smooth to 21.2 cm | #527 |
