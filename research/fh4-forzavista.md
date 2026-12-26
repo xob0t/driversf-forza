@@ -143,12 +143,85 @@ opacity-aware material and their own UVs. The Mustang also has
 separate constraint and aim bones for the boot struts. SLOD bones
 containing “strut” occur on 212 cars for each liner category.
 
-The full entry gets one private copy of the existing Chassis MACO
+For fixed finishes the full entry gets one private copy of the existing Chassis MACO
 and a DXT5 sRGB texture with the converter's SOLID_CELL per colour.
 The last mip has one DXT block per cell. UVs point at cell centres.
 The alpha plane is zero, with no extra specular mask on the baked
 colour. This avoids changing the shared driving atlas or any of its
 UVs.
+
+### Selectable paint (#1153, confirmed static)
+
+The old swatch path discarded the binding already resolved by
+`fh4_paint.apply` on the stock attachment. For example, the M4's
+`carpaint_001` contributes 3,332 root triangles in the engine bay.
+Its constant swatch is (140, 43, 14) even with yellow selected.
+Use the same `primary_paint` decision as the body. See
+[attachment flags and shader inputs](fh4-paint.md). The complete
+slot name must have a primary group bit and no override, with
+`carpaint_standard` on its constant path. The unique base, CH1
+diffuse and colour group switches must all be off and the paint
+colour parameter present. A material name or group bit alone cannot
+establish this. In particular the Mustang GT's trunk and hood liners
+use `carpaint_standard_interior` with flags 1 and 4 respectively.
+Both keep their own swatches.
+
+Separate the two materials within each assembly before batching.
+The full entry's `GLOBAL_Chassis` (UID `001283358afd1027`, stride 32)
+uses the same UV0 as the outer body, `textures.paint_uv` on the
+shared SSIC paint block ([paint masks](lights.md)). No body atlas
+cell or palette entry is allocated. Omit the private texture if
+no fixed draw remains. Each batch goes through `DamagePlan._finish`
+before the next batch appends vertices. This writes the panel's s9,
+s12 and normal deltas, plus the donor decal charts or host-free
+planar UV1 for paint. The operation leaves panel boxes alone.
+
+For a paint batch of V compact vertices and T triangles, reserve
+space for V + 2T vertices within the local index range. In
+`_collect_panel_seams` the target chart is the second corner's if
+it matches the third, otherwise the first corner's. At least one
+corner already has that chart. Thus `_apply_split_seams_arr` can
+append at most two copies per triangle. Even with three distinct
+vertices per triangle, splitting at floor(65,536 / 5) triangles
+fits the unsigned 16-bit range. The merged part uses the resulting
+indices, including seam copies. Its actual draw count continues
+to determine the chassis variant UID reservation below.
+
+#### Stock paint inventory
+
+`out/inventory.py` read all player ZIPs through `_player_scene`,
+`stock`, `fh4_paint.apply` and the assembly, bone and pass filters
+above. For each candidate, `out/survey.jsonl` records the slot,
+shader, flag, binding, triangle count, original swatch and compact
+vertex count. Compare the collected draws in order against those
+bindings and counts and compare every remaining swatch against its
+old RGB. All 759 cars completed with zero errors. As in the
+extraction dry run, 711 have eligible geometry. Counts are before
+missing host parts and budget retries. Cars in the rows overlap.
+
+| SLOD paint route | Cars | Draws | Triangles |
+| --- | ---: | ---: | ---: |
+| Live before | 0 | 0 | 0 |
+| Live standard, flag 1 | 285 | 538 | 965,873 |
+| Live standard, flag 4 | 173 | 176 | 627,090 |
+| Live after | 319 | 714 | 1,592,963 |
+| Fixed before | 711 | 28,377 | 27,381,649 |
+| Fixed after | 711 | 27,663 | 25,788,686 |
+| Of which standard, flag 0 | 83 | 110 | 160,585 |
+| Of which standard interior, any flag | 331 | 772 | 1,437,046 |
+
+No other shader or flag produced a live draw. Four standard draws
+with flag 1 or 4 (7,459 triangles) also failed the constant-path
+test. Counting by slot name instead, the 134 flag-zero names
+containing `carpaint` case-insensitively on 90 cars (182,979
+triangles) all stayed fixed.
+
+The live triangles are 344,352 enginebay, 41,322 engine including
+bundled bays, 273,453 trunkbay, 672,187 hoodliner and 261,649
+trunkliner. The 1,455,698 live vertices cost 5,822,792 extra bytes
+before seam copies, headers, texture changes and alignment. The
+largest V + 2T is 56,340 on the Bel Air Stories trunkbay. None
+of these paint batches needs splitting for index range.
 
 ## DSF assembly and budget
 
