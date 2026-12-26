@@ -412,7 +412,7 @@ def test_ima_lookahead_tracks_interior_pulses_without_trading_block_or_wrap_erro
     assert improved[-1] == baseline[-1]
 
 
-def test_idle_ht_overlap_ends_before_recording_rpm_and_preserves_next_handoff():
+def test_ht_overlaps_keep_idle_interval_and_pitch_crossing():
     sbak, vsvh = _synthetic_bank_with_ai()
     pcm = np.sin(2 * np.pi * 125 * np.arange(1024) / es.RATE)
     # FH1 RX-7 exhaust, and the Pantera case where even the zero-cent
@@ -433,7 +433,7 @@ def test_idle_ht_overlap_ends_before_recording_rpm_and_preserves_next_handoff():
         sound = es.build_sound(sbak, vsvh, forza, namespace=5, reserved=set(), tag="test")
         bank = wb.Bank.parse(sound.sbak)
         assert not bank.validate()
-        assert sound.report["curves"]["idle_overlap"] == 3
+        assert sound.report["curves"]["ht_handoffs"] == 9  # 3 transitions in each of 3 layers
         assert sound.report["pitch_error"]["detune"] == 0
         for rows in es.slot_curves(bank, sound.vsvh).values():
             assert [round(s.recording) for s, _, _ in rows] == [first, second, 3200, 6000]
@@ -441,14 +441,88 @@ def test_idle_ht_overlap_ends_before_recording_rpm_and_preserves_next_handoff():
             assert left[1:] == [(start, 255.0, 4), (end, 0.0, 9)]
             assert right[:2] == [(start, 0.0, 1), (end, 255.0, 9)]
             assert es.curve_at(right, (end + second) / 2) == 255
-            assert right[2][0] == third[0][0]
-            assert right[3][0] == third[1][0]
-        # Muted or skipped HT neighbours, and synthetic splits, must not
-        # inherit the overlap of the original pair.
-        for order in (4, None):
-            loops[1].ht_order = order
-            assert es._idle_overlap(loops, 800) is None
-        assert not es._idle_curves(es.loop_sets(bank, sound.vsvh)["B"], (start, end), {})
+            assert right[2:] == [(2000, 255, 7), (2100, 0, 9)]
+            assert third[:2] == [(2000, 0, 1), (2100, 255, 9)]
+            assert third[-2][0] == 4500
+            assert rows[-1][2] == [(4500, 0, 1), (4600, 255, 9), (12000, 255, 9)]
+
+
+def _ht_layer(records, indices=None):
+    loops = [
+        es.ForzaLoop(str(i), rpm, low, high, 1, es.RATE, None, ht_order=i) for i, (low, rpm, high) in enumerate(records)
+    ]
+    slots = [es.Slot(i, lp.rpm, [i]) for i, lp in enumerate(loops)]
+    indices = indices or range(len(slots))
+    rpms = tuple(loops[i].rpm for i in indices)
+    curves = {i: _xf_pts(rpms, k) for k, i in enumerate(indices)}
+    return slots, loops, curves
+
+
+def test_panoz_handoffs_keep_missing_ai_partner_on_warped_knots():
+    records = [(500, 1915, 2438), (2188, 2710, 3120), (2870, 3280, 3670), (3420, 3810, 4207)]
+    slots, loops, curves = _ht_layer(records)
+    assert es._apply_ht_handoffs(slots, loops, curves) == 3
+    assert curves[0] == [(0, 255, 9), (2188, 255, 4), (2438, 0, 9)]
+    assert curves[1] == [(2188, 0, 1), (2438, 255, 9), (2870, 255, 7), (3120, 0, 9)]
+    slots, loops, ai = _ht_layer(records, [0, 2, 3])
+    original = ai.copy()
+    assert es._apply_ht_handoffs(slots, loops, ai) == 1
+    assert ai[0] == original[0]
+    assert ai[2][0] == original[2][0] and ai[2][1][0] == 3280
+    assert ai[2][2:] == [(3420, 255, 7), (3670, 0, 9)]
+
+
+def test_ht_pairs_require_original_order_and_a_positive_ordered_overlap():
+    for order in (None, 0, 2, 4):  # synthetic, repeated, skipped active or muted
+        slots, loops, curves = _ht_layer([(500, 1000, 1500), (1200, 1800, 2200)])
+        loops[1].ht_order = order
+        original = curves.copy()
+        assert es._apply_ht_handoffs(slots, loops, curves) == 0
+        assert curves == original
+    for low, high in ((1500, 2200), (1550, 2200), (400, 2200), (1200, 1400)):
+        slots, loops, curves = _ht_layer([(500, 1000, 1500), (low, 1800, high)])
+        assert es._apply_ht_handoffs(slots, loops, curves) == 0
+
+
+def test_triple_overlap_finishes_incoming_fade_first():
+    # AUD_RS6_03 B. The middle loop still fades in at the third loop's minimum.
+    slots, loops, curves = _ht_layer([(500, 891, 1116), (866, 1091, 1352), (1102, 1362, 1624)])
+    assert es._apply_ht_handoffs(slots, loops, curves) == 2
+    assert curves[1] == [(866, 0, 1), (1116, 255, 7), (1352, 0, 9)]
+    assert curves[2][0] == (1116, 0, 1)
+    live = sum(es.curve_at_many(pts, np.arange(500, 1700)) > 0 for pts in curves.values())
+    assert live.min() == 1 and live.max() == 2
+
+
+def test_fixed_neighbour_limits_ht_overlap_and_collapsed_interval_reverts():
+    slots, loops, curves = _ht_layer([(400, 800, 920), (600, 1200, 1550), (1100, 1700, 2400)])
+    loops[0].ht_order = None
+    assert es._apply_ht_handoffs(slots, loops, curves) == 1
+    assert curves[1] == [(800, 0, 1), (1200, 255, 7), (1550, 0, 9)]
+    assert curves[2][0] == (1200, 0, 1)
+    slots, loops, curves = _ht_layer([(400, 800, 920), (600, 1200, 1100), (1000, 1700, 2400)])
+    loops[0].ht_order = None
+    original = curves.copy()
+    assert es._apply_ht_handoffs(slots, loops, curves) == 0
+    assert curves == original
+
+
+def test_ht_overlap_preserves_cutoff_and_rechecks_previous_window_after_fallback():
+    slots, loops, curves = _ht_layer([(1100, 1400, 1700), (1350, 1900, 2200)])
+    assert es._apply_slot0_rpm_min(curves[0], 0, {0: "A"}, {"A": 1100})
+    assert es._apply_ht_handoffs(slots, loops, curves) == 1
+    assert curves[0] == [(1100, 0, 1), (1400, 255, 4), (1700, 0, 9)]
+    assert curves[1][0] == (1400, 0, 1)
+
+    # The last pair is fixed. B1/B2 cannot fit before it, so the B0/B1
+    # handoff must now finish at B1's warped peak.
+    slots, loops, curves = _ht_layer([(500, 900, 1700), (1100, 1500, 2300), (2100, 2000, 2600), (2400, 3000, 3800)])
+    loops[-1].ht_order = None
+    original = curves.copy()
+    assert es._apply_ht_handoffs(slots, loops, curves) == 1
+    assert curves[0][-1] == (1500, 0, 9)
+    assert curves[1][1:] == original[1][1:]
+    assert curves[2] == original[2] and curves[3] == original[3]
 
 
 def _write_test_wav(path: Path, samples: int = 256, rate: int = 32000) -> None:

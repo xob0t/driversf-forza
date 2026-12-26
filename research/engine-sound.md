@@ -978,8 +978,8 @@ This describes the source data. The DSF banks still use DSF curves.
   the Charger's 870 RPM idle. The L3 `8N3_PanozGTLM_Exh_HT.xml`
   starts with (min, recording, max, volume) of (500, 1915, 2438, .50)
   and (2188, 2710, 3120, .80). The source handoff is 2188–2438 RPM.
-  The rebuilt donor 176 B0 fade spans 1915.06–2710.04 RPM.
-  `_idle_overlap` does not apply because 2438 exceeds 1915.
+  Before the general handoff rule, donor 176 B0 spanned 1915.06–2710.04
+  RPM. The idle-only rule did not apply because 2438 exceeds 1915.
 
 **Headroom (offline).** In the cached 721-car `dngvehicles.json`,
 718 cars have 11,346 petrol slots in `forza_sound.sets.*.loops`.
@@ -989,9 +989,63 @@ exceeds 1 dB on 364 slots across 138 cars. The largest is 6.94 dB
 on `FER_360_99`. Subtracting `effective_db` instead gives the same
 counts. `_apply_volume_mix` limits ordinary petrol voices independently,
 so two neighbors can lose different amounts. A common limit could
-reduce overall level. It needs separate evaluation, as do preserving
-retained adjacent HT intervals and representing DSP/GlobalCarVolume
-as dynamic RTPCs instead of recording-RPM samples.
+reduce overall level. It needs separate evaluation, as does representing
+DSP/GlobalCarVolume as dynamic RTPCs instead of recording-RPM samples.
+
+### Retained HT handoff intervals (#571, confirmed-static, offline-checked)
+
+**Selection.** Replay `pick_loops` from the original FM4 and FH1 HT groups
+using each production car's game, DLC source, selected emissions, redline
+and template widths. Compare the recording RPMs with the 721 cached
+`dngvehicles.json` reports. All 11,346 petrol slots agree. The 170 FH1
+and 551 FM4 cars include 715 petrol cars, three hybrids and three electric
+cars. That gives 1,436 petrol sets (711 EngineAmbient, 725 Exhaust).
+A pair here means two consecutive **selected slots** within one set.
+
+| Original records between the two slots | Pairs |
+| --- | ---: |
+| None, consecutive in the same HT group | 4,469 |
+| Active only | 5,167 |
+| Muted only | 82 |
+| Both active and muted | 14 |
+| At least one synthetic split slot | 178 |
+| Total | 9,910 |
+
+Original order is assigned before filtering, as required by the offsets
+in "Original HT handoffs". A synthetic slot has no order. All 4,469
+consecutive pairs have increasing recording RPM and a positive overlap.
+Six have out-of-order bounds. In the first three A records of
+MER_CLK55AMG_03, MER_SLK55AMG_10 and MER_SLK55AMG_12 the maxima start
+2243, 2107 and the minima end 1929, 1825. Neither nominal transition
+lies entirely within both active intervals. Keep both warped fades.
+Of the 4,469 pairs, 300 start before the lower recording RPM and 233
+finish above the higher one. Recording RPM is a pitch reference.
+
+**Layer rule.** The 4,308 petrol layers all have three points per
+association. Each outgoing segment and its partner's incoming segment
+have identical x endpoints, including the wider AI transitions. Across
+the 4,469 consecutive pairs and their layers, both partners occur 11,581
+times, only one 1,486 times and neither 340 times. Move the two segments
+together only where both are present. Preserve the vanilla interpolation
+types. For an interior recording the four x coordinates are the start
+and end of its incoming transition followed by the start and end of
+its outgoing transition. Hold 255 between them (Constant, ID 9).
+Coincident middle points share one peak. A flat first or last segment
+needs no extra point. A slot-0 cutoff is a real incoming fade and stays
+fixed, as does any handoff across a missing, muted or synthetic slot.
+
+For each ordered pair start with [next minimum, previous maximum].
+The source's incoming branch takes precedence over the outgoing one.
+In 39 selected consecutive triples the third minimum precedes the
+first maximum. For example, AUD_RS6_03 B1 is still fading in at 1102,
+so B0/B1 runs 866–1116 and B1/B2 runs 1116–1352. Delay both sides of
+the second transition until the first finishes. Where the neighbouring
+transition is fixed, intersect with the remaining space. If no positive
+interval remains, restore that template handoff and recheck its neighbours.
+This preserves DSF's two-voice transitions. It cannot reproduce three
+simultaneously active Forza recordings. With original neighbours counted
+even when omitted, 76 pairs cross an earlier maximum at their start
+and 85 cross a later minimum at their end.
 
 ### Forza mixer maths (confirmed-static)
 
@@ -1237,9 +1291,10 @@ The extra plateau point costs 12 bytes per layer (v48 association count
 followed by float x, float y, u32 interpolation). Reparse before remapping
 IDs so all reference offsets include this point.
 
-Apply this only when the idle loop covers the lower end, its maximum is
+The original idle-only rule applied when the idle loop covered the lower end, its maximum was
 at or below its recording RPM, and both original HT neighbours with a
-positive overlap survive in this layer. HT order precedes filtering.
+positive overlap survived in this layer. "Retained HT handoff intervals"
+above generalizes that rule. HT order precedes filtering.
 FER_F430Scuderia_07, for instance, mutes indices 1..3. Its index 4 at
 3300 RPM cannot stand in for index 1 when reading those bounds. Retain
 the 0-cent knot even if it lies beyond the audible interval, since
