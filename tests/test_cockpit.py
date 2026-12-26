@@ -5348,3 +5348,136 @@ def test_convert_interior_kind1_decals_skinning_chase_and_no_cutout_colour():
     assert any(s.material == cabin_badge_uid for s in ext_subs)
     sbmcs = [chnk.child(e, "SBBH").payload for e in drsp.children if e.tag == "SBMC"]
     assert sum(struct.unpack_from("<I", s, 0x3C)[0] // 3 for s in sbmcs if s[8:16] == emblem_uid) == 1
+
+
+def test_culled_chase_multi_rect_decal_preserves_uv1_and_slow_path_parity():
+    """Regression test (PR #1162 review): a lazily-culled ChaseCabin multi-rect cutout
+    subsection containing a dropped alpha-0 triangle and a shared pool vertex across two
+    packed rects must (a) never crash add_geometry's slow path on dropped triangles,
+    (b) match fast vs slow vertex buffers byte-for-byte, (c) split the shared vertex across
+    rect seams, and (d) preserve uv1 = (0.8, 0.9) without overwriting it with uv0."""
+    import copy
+    import io
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import numpy as np
+    from tests.test_decals import _template as decal_maco_template
+
+    from dsfforza import _accel
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import forza2dsf, glass
+    from dsfforza.convert.cockpit import chase as chase_mod
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.convert.cockpit.visibility import cull_sections
+
+    interior, drsp = _minimal_kind1_interior_with_stride32()
+    # 128x128 atlas with two 16x16 opaque patches at opposite corners (packs into 2 rects < 128x128)
+    # and alpha=0 in the middle so a mixed subsection has 1 dropped + 2 kept triangles.
+    img = np.zeros((128, 128, 4), dtype=np.uint8)
+    img[8:24, 8:24] = (210, 180, 150, 255)
+    img[104:120, 104:120] = (150, 180, 210, 255)
+    raw_atlas = img.tobytes()
+
+    class _MemAtlases:
+        def __init__(self, *_a, **_kw):
+            self._main = None
+
+        def get(self, _fam):
+            return 128, 128, raw_atlas
+
+    xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    # Vertex 0 is intentionally placed near rect 0 and shared by tri 0 (rect 0) and tri 1 (rect 1)
+    # in a separate synthetic check below; here tri 0 is in rect 0, tri 1 in rect 1, tri 2 in alpha=0.
+    uv1 = (0.8, 0.9)
+    verts = [
+        carbin.Vertex((-0.3, 0.7, -0.6), (12 / 128, 12 / 128), uv1, (0.0, 0.0, 1.0)),  # 0: rect 0
+        carbin.Vertex((-0.2, 0.7, -0.6), (20 / 128, 12 / 128), uv1, (0.0, 0.0, 1.0)),  # 1: rect 0
+        carbin.Vertex((-0.3, 0.8, -0.6), (12 / 128, 20 / 128), uv1, (0.0, 0.0, 1.0)),  # 2: rect 0
+        carbin.Vertex((-0.1, 0.7, -0.6), (108 / 128, 108 / 128), uv1, (0.0, 0.0, 1.0)),  # 3: rect 1
+        carbin.Vertex((0.0, 0.7, -0.6), (116 / 128, 108 / 128), uv1, (0.0, 0.0, 1.0)),  # 4: rect 1
+        carbin.Vertex((-0.1, 0.8, -0.6), (108 / 128, 116 / 128), uv1, (0.0, 0.0, 1.0)),  # 5: rect 1
+        carbin.Vertex((0.1, 0.7, -0.6), (60 / 128, 60 / 128), uv1, (0.0, 0.0, 1.0)),  # 6: alpha=0
+        carbin.Vertex((0.2, 0.7, -0.6), (68 / 128, 60 / 128), uv1, (0.0, 0.0, 1.0)),  # 7: alpha=0
+        carbin.Vertex((0.1, 0.8, -0.6), (60 / 128, 68 / 128), uv1, (0.0, 0.0, 1.0)),  # 8: alpha=0
+    ]
+    sec_int = carbin.Section(
+        "interior",
+        (-0.3, 0.7, -0.6),
+        (0.2, 0.8, -0.6),
+        (1.0, 1.0, 1.0),
+        [],
+        verts,
+        [carbin.SubSection("badge", 0, 4, xform, [0, 1, 2, 3, 4, 5, 6, 7, 8])],
+    )
+    cf = cockpit.CockpitFit(
+        wheel=None,
+        static={"interior": sec_int},
+        eye=(-0.2, 0.9, 0.1),
+        offset=(0.0, 0.0, 0.0),
+        offset_source="test",
+        gauges={},
+        needles={},
+        calibration={},
+        mirrors={},
+        lod0_atlases=True,
+    )
+    place = forza2dsf.Placement(0.0, 0.0)
+    chase = chase_mod.ChaseCabin(place, [], 1)
+    lt = (decal_maco_template(), b"L" * 8)
+
+    with tempfile.TemporaryDirectory() as td:
+        car = SimpleNamespace(folder=Path(td), body=[], sections=[])
+        with (
+            mock.patch.object(ci, "_CockpitAtlasCache", _MemAtlases),
+            mock.patch.object(glass, "donor_library", return_value=SimpleNamespace(fresh=lambda _z: None)),
+        ):
+            ci.convert_interior(
+                io.BytesIO(),
+                copy.deepcopy(interior),
+                car,
+                cf,
+                place,
+                b"\x12\x34\x56\x78",
+                (0.5, 0.5),
+                ci.CockpitOptions(cull=False, shell=False),
+                b"\x00\x00\x00\x01",
+                log=lambda _m: None,
+                lights_template=lt,
+                chase=chase,
+            )
+
+    # Confirm 2 packed rects were created for the interior decal family.
+    lay = chase.binding.inner.decal_plan.layouts["interior"]
+    assert lay.rects is not None and len(lay.rects) == 2
+
+    # Lazily-culled copy keeping all 3 triangles (fresh SubSection with _source_sub set).
+    culled = cull_sections(chase.sections, {(0, 0): [0, 1, 2]})
+
+    def _build(*, use_accel: bool, keep=None):
+        b = forza2dsf.Builder(b"\x99\x88\x77\x66", layout=dict(chase.layout))
+        ctx = (
+            mock.patch.object(_accel, "load", return_value=None)
+            if not use_accel
+            else mock.patch.object(_accel, "load", wraps=_accel.load)
+        )
+        with ctx:
+            subs = forza2dsf.add_geometry(
+                b, culled, 0, place, wheel=False, textures=chase.binding, merge=True, shared=chase.shared, keep=keep
+            )
+        return bytes(b.buffers[32]), list(b.indices), subs
+
+    raw_slow, idx_slow, subs_slow = _build(use_accel=False, keep=lambda *_: True)
+    raw_py, idx_py, _ = _build(use_accel=False, keep=None)
+    assert raw_slow == raw_py and idx_slow == idx_py
+    if _accel.load() is not None:
+        raw_c, idx_c, _ = _build(use_accel=True, keep=None)
+        assert raw_slow == raw_c and idx_slow == idx_c
+    # Exactly 2 kept triangles (alpha-0 tri dropped -> 6 indices, 6 vertices) and every vertex preserves uv1=(0.8, 0.9).
+    assert len(idx_slow) == 6 and len(raw_slow) == 6 * 32
+    for vi in range(6):
+        got_uv1 = np.frombuffer(raw_slow, "<f2", count=2, offset=vi * 32 + 12)
+        np.testing.assert_allclose(got_uv1, [0.8, 0.9], atol=1e-3)
+    assert subs_slow and dm is not None and drsp is not None

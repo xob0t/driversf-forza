@@ -519,10 +519,21 @@ def _lookup_sky(pool_skies, skies, pool_id: int, idx: int, pool, normal, *, disc
     return vertex_sky(pool[idx], pool, normal)
 
 
+def _lookup_route(routes, sub):
+    """Look up a decal/trim Route for `sub`, falling back to `_source_sub` for lazily-culled
+    ChaseCabin copies (`cockpit.visibility.cull_sections`)."""
+    if not routes:
+        return None
+    route = routes.get(id(sub))
+    if route is None and (src := getattr(sub, "_source_sub", None)) is not None:
+        route = routes.get(id(src))
+    return route
+
+
 def _append_angles(angles, sub, pool, indices, routes):
     from dsfforza.convert import trims
 
-    if sub.material.lower() in trims.CARBON and id(sub) in routes:
+    if sub.material.lower() in trims.CARBON and _lookup_route(routes, sub) is not None:
         angles.append(trims.angles(pool, indices))
 
 
@@ -821,7 +832,6 @@ def _encode_sub_fused(
     new_s9_idx,
     sub,
     place: Placement,
-    routes,
     route,
     *,
     wheel: bool,
@@ -864,7 +874,7 @@ def _encode_sub_fused(
         tyre_uv_corners=tyre_uv_corners,
     )
     ang_arg = None
-    if stride == 32 and id(sub) in routes:
+    if stride == 32 and route is not None:
         from dsfforza.convert import trims
 
         if sub.material.lower() in trims.CARBON:
@@ -921,7 +931,7 @@ def _prepare_fast_items(
         role = wheel_role(sub.material) if wheel else None
         grey_uv = chrome_uv(sub.material) if is_chrome else None
         shown = getattr(sub, "exposed_uv", None) if (exposed and not wheel) else None
-        route = routes.get(id(sub))
+        route = _lookup_route(routes, sub)
         sub_key = (id(pool), x_off, x_scale, y_off, y_scale, role, shown, grey_uv, route.origin if route else None)
         sub_key_counts[sub_key] = sub_key_counts.get(sub_key, 0) + 1
         item_meta.append((section, sub, tris_idx, k_arr, pool, role, grey_uv, shown, route, sub_key))
@@ -1091,7 +1101,6 @@ def _try_add_material_fast(
                     new_s9_idx,
                     sub,
                     place,
-                    routes,
                     route,
                     wheel=wheel,
                     disc=disc,
@@ -1453,8 +1462,10 @@ def add_geometry(
                 )
                 pool = section.vertices_for(sub)
                 pool_id = id(pool)
+                routes_map = getattr(textures, "decals", {})
+                route = _lookup_route(routes_map, sub)
                 angles = None
-                if sub.material.lower().startswith("carbon_fiber") and id(sub) in getattr(textures, "decals", {}):
+                if sub.material.lower().startswith("carbon_fiber") and route is not None:
                     from dsfforza.convert import trims
 
                     angles = trims.angles(pool, slice(None))
@@ -1463,7 +1474,6 @@ def add_geometry(
                 # Shared chrome: its grey's texel (bare metal's own, chrome_uv); in the vertex
                 # key, so metal of two greys on one vertex pool keeps both.
                 grey_uv = chrome_uv(sub.material) if is_chrome else None
-                route = getattr(textures, "decals", {}).get(id(sub))
                 disc = wheel and is_blur_disc(sub)  # wheel_blur_section: fades in, or always drawn
                 base_s9 = _resolve_base_s9(section, sub, skin, disc=disc, fade_rim=fade_rim, role=role, route=route)
                 is_plate = sub.material == PLATE_TECHNIQUE

@@ -764,6 +764,108 @@ class DecalTests(unittest.TestCase):
         self.assertLess(final_bytes["interior"], orig_len)
         self.assertEqual(struct.unpack_from("<II", dxtc.payload, 12), (32, 32))
 
+    def test_cockpit_layout_drop_multi_rect_seam_and_wrap_consistency(self):
+        """Regression tests for PR #1162 review fixes:
+        1. map_single returns (None, 'drop') on alpha-0 triangles (never None).
+        2. Multi-rect CockpitAtlasLayout returns per-rect offset tags on single-triangle calls
+           so slow-path add_geometry splits shared pool vertices across rect seams.
+        3. wrapped=True shifts degenerate triangles at lo==hi==1.0 consistently with _find_wrapped_regions.
+        """
+        from dsfforza.convert import forza2dsf
+        from dsfforza.formats import carbin
+
+        # Two opaque 16x16 patches at opposite corners of a 128x128 atlas -> packs into 2 rects.
+        img = np.zeros((128, 128, 4), dtype=np.uint8)
+        img[8:24, 8:24] = (200, 150, 100, 255)
+        img[104:120, 104:120] = (100, 150, 200, 255)
+        a128 = img[:, :, 3] >= 128
+        s128 = np.pad(a128, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+        rects = [
+            (np.array([4, 4]), np.array([24, 24]), (0, 0)),
+            (np.array([100, 100]), np.array([24, 24]), (32, 0)),
+        ]
+        lay = decals.CockpitAtlasLayout((128, 128), (64, 32), rects, summed_128=s128, alpha_128=a128)
+        xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+
+        # 1. Dropped alpha-0 triangle returns (None, "drop") instead of None.
+        uvs_drop, tag_drop = lay.map_single([(0.5, 0.5), (0.52, 0.5), (0.5, 0.52)], xform)
+        self.assertIsNone(uvs_drop)
+        self.assertEqual(tag_drop, "drop")
+
+        # 2. Single-triangle calls in distinct rects return distinct offset tuples (never collapsed to "decal"),
+        # and add_geometry slow path splits a shared pool vertex across rect seams identically to the fast path.
+        _, tag0 = lay.map_single([(12 / 128, 12 / 128), (20 / 128, 12 / 128), (12 / 128, 20 / 128)], xform)
+        _, tag1 = lay.map_single([(108 / 128, 108 / 128), (116 / 128, 108 / 128), (108 / 128, 116 / 128)], xform)
+        self.assertIsInstance(tag0, tuple)
+        self.assertIsInstance(tag1, tuple)
+        self.assertNotEqual(tag0, tag1)
+        # Synthetic two-rect seam sharing pool vertex 0 (same pool & uv0 on a boundary, routed to two rects):
+        # verify slow-path remap key separates the two rect tags instead of welding vertex 0.
+        mat_uid = b"D" * 8
+        seam_lay = decals.CockpitAtlasLayout(
+            (128, 128),
+            (64, 32),
+            [
+                (np.array([0, 0]), np.array([32, 32]), (0, 0)),
+                (np.array([16, 0]), np.array([32, 32]), (32, 0)),
+            ],
+        )
+        verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (20 / 128, 12 / 128), (0.8, 0.9), (0.0, 1.0, 0.0)),  # shared v0
+            carbin.Vertex((0.1, 0.0, 0.0), (8 / 128, 12 / 128), (0.8, 0.9), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.0, 0.1, 0.0), (8 / 128, 20 / 128), (0.8, 0.9), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.2, 0.0, 0.0), (40 / 128, 12 / 128), (0.8, 0.9), (0.0, 1.0, 0.0)),
+            carbin.Vertex((0.2, 0.1, 0.0), (40 / 128, 20 / 128), (0.8, 0.9), (0.0, 1.0, 0.0)),
+        ]
+        sub = carbin.SubSection("badge", 0, 4, xform, [0, 1, 2, 0, 3, 4])
+        sec = carbin.Section("interior", (0.0,) * 3, (0.0,) * 3, (1.0,) * 3, [], verts, [sub])
+        route = decals.Route("cabin_badge", np.zeros((2, 3, 2)), np.ones(2, bool), lod=0)
+
+        class _SeamBinding:
+            paint_uv = (0.0, 0.0)
+
+            def __init__(self):
+                self.decals = {id(sub): route}
+
+            def material(self, *_a):
+                return mat_uid
+
+            def sub_uv_batch(self, _s, u, _k, raw):
+                return seam_lay.map_batch(raw, u.uv_transform)
+
+            def sub_uv_fn(self, _s, u):
+                return lambda _k, raw: seam_lay.map_single(raw, u.uv_transform)
+
+        b_fast = forza2dsf.Builder(b"fast", layout={mat_uid: (32, 5)})
+        b_slow = forza2dsf.Builder(b"slow", layout={mat_uid: (32, 5)})
+        forza2dsf.add_geometry(b_fast, [sec], 0, forza2dsf.Placement(0.0, 0.0), wheel=False, textures=_SeamBinding())
+        forza2dsf.add_geometry(
+            b_slow, [sec], 0, forza2dsf.Placement(0.0, 0.0), wheel=False, textures=_SeamBinding(), keep=lambda *_: True
+        )
+        self.assertEqual(bytes(b_fast.buffers[32]), bytes(b_slow.buffers[32]))
+        self.assertEqual(list(b_fast.indices), list(b_slow.indices))
+        # Shared vertex 0 must be split across the two rects -> 6 unique vertices (not 5!).
+        self.assertEqual(len(b_slow.buffers[32]) // 32, 6)
+
+        # 3. Wrapped family shifts a degenerate triangle at u=v=1.0 to 0.0 matching _find_wrapped_regions.
+        wrap_uv = np.array(
+            [
+                [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+                [[1.05, 0.05], [1.10, 0.05], [1.05, 0.10]],
+            ],
+            dtype=np.float64,
+        )
+        found = decals._find_wrapped_regions(wrap_uv, 64, 64)
+        self.assertIsNotNone(found)
+        w_lay_data = decals._layout(wrap_uv, 64, 64)
+        self.assertIsNotNone(w_lay_data)
+        dw, dh, expected_mapped, w_rects = w_lay_data
+        w_layout = decals.CockpitAtlasLayout((64, 64), (dw, dh), w_rects, wrapped=True)
+        _, got_mapped, _, _ = w_layout.map_batch(wrap_uv[:1], xform)
+        np.testing.assert_allclose(got_mapped[0], expected_mapped[0], atol=1e-12)
+        single_uv, _ = w_layout.map_single(wrap_uv[0].tolist(), xform)
+        np.testing.assert_allclose(single_uv, expected_mapped[0], atol=1e-12)
+
     def test_reference_decal_matches_vehicle_material_for_body_and_stripe_badge(self):
         """Issue #1067: forza_render._reference_decal sets program='paint' and stripe_badge coat optics."""
         from types import SimpleNamespace

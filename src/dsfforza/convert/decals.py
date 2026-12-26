@@ -1003,6 +1003,7 @@ class CockpitAtlasLayout:
     rects: list | None  # [(orig, sz, pos), ...] or None for full-atlas identity
     summed_128: np.ndarray | None = None
     alpha_128: np.ndarray | None = None
+    wrapped: bool = False
     _core: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
     _pad: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
     _delta: np.ndarray | None = field(default=None, init=False, repr=False)
@@ -1022,11 +1023,11 @@ class CockpitAtlasLayout:
             return uv, None, ("decal",)
         w, h = self.src_size
         dst_w, dst_h = self.dst_size
-        if (uv >= 0.0).all() and (uv <= 1.0).all():
-            uv_s = uv
-        else:
+        if self.wrapped:
             lo, hi = uv.min(axis=1), uv.max(axis=1)
             uv_s = uv - np.floor(0.5 * (lo + hi))[:, None, :]
+        else:
+            uv_s = uv
         u_px, v_px = uv_s[:, :, 0] * w, uv_s[:, :, 1] * h
         u_lo, u_hi = u_px.min(axis=1), u_px.max(axis=1)
         v_lo, v_hi = v_px.min(axis=1), v_px.max(axis=1)
@@ -1054,7 +1055,9 @@ class CockpitAtlasLayout:
         mapped = (uv_s * (w, h) + deltas[:, None, :]) / (dst_w, dst_h)
         offsets = np.rint(mapped[:, 0] * (dst_w, dst_h) - uv[:, 0] * (w, h)).astype(np.int32)
         if (offsets == offsets[0]).all():
-            return mapped, None, ("decal",)
+            if len(self.rects) == 1 and not self.wrapped:
+                return mapped, None, ("decal",)
+            return mapped, None, ((int(offsets[0, 0]), int(offsets[0, 1])),)
         uniq, inv = np.unique(offsets, axis=0, return_inverse=True)
         return mapped, inv.reshape(-1).astype(np.int32), tuple(map(tuple, uniq.tolist()))
 
@@ -1074,11 +1077,11 @@ class CockpitAtlasLayout:
         mapped, tag_ids, tags = self._map_kept_uvs(uv)
         return keep_mask, mapped, tag_ids, tags
 
-    def map_single(self, raw_uvs, uv_transform: tuple) -> tuple[list[tuple[float, float]], object] | None:
+    def map_single(self, raw_uvs, uv_transform: tuple) -> tuple[list[tuple[float, float]] | None, object]:
         raw = np.asarray(raw_uvs, dtype=np.float64).reshape(1, -1, 2)
         keep, mapped, tag_ids, tags = self.map_batch(raw, uv_transform)
         if keep is not None and not keep[0]:
-            return None
+            return None, "drop"
         tag = tags[0] if tag_ids is None else tags[int(tag_ids[0])]
         return [tuple(p) for p in mapped[0].tolist()], tag
 
@@ -1174,7 +1177,10 @@ def _pack_cockpit_family(
                 :8,
             ]
     _, min_sz = _dds_sizes(width, height, opaque=False)
-    atlas_layout = CockpitAtlasLayout((w, h), (width, height), layout_rects, summed_128=summed_128, alpha_128=alpha_128)
+    wrapped = bool(layout_rects is not None and not ((uvs >= 0.0).all() and (uvs <= 1.0).all()))
+    atlas_layout = CockpitAtlasLayout(
+        (w, h), (width, height), layout_rects, summed_128=summed_128, alpha_128=alpha_128, wrapped=wrapped
+    )
     return bytes(data), min_sz, atlas_layout
 
 
