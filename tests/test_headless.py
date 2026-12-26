@@ -110,7 +110,7 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
         for d in range(2):
             captures.append(
                 f" draw f=7 paint ps=761B0520 vs=12345678 rt=0001 d={d}\n"
-                f" state f=7 d={d} dip=4,1,0,3,3,1 vp=0,0,4,5,0,1 rs=22:2 {states}\n"
+                f" state f=7 d={d} dip=4,0,0,4,3,1 vp=0,0,4,5,0,1 rs=22:2 {states}\n"
             )
             (folder / f"f000007-d{d:04d}.bin").write_bytes(
                 bytes([d]) * 7680 + bytes(8) + bytes.fromhex("ff00000011000000")
@@ -126,8 +126,9 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
         assert packets[0].indices == struct.pack("<3H", 2, 0, 1)
         assert packets[0].encode().startswith(gpu.words(4, 2, 12) + b"AAAABBBBCCCC")
         assert len(list(scene._paint_only(car, draws[0]))) == 1
-        shifted = replace(draws[0], index=2, dip=(4, 2, 0, 3, 3, 1))
-        assert not list(scene._matched(car, [shifted]))
+        shifted = replace(draws[0], index=2, dip=(4, 1, 0, 4, 3, 1))
+        short = replace(draws[0], index=3, dip=(4, 0, 0, 3, 3, 1))
+        assert not list(scene._matched(car, [shifted, short]))
         mesh.submodels.pop()
         mesh.parts[0].lods[0].submodels.pop()
         sub.first_index = 0

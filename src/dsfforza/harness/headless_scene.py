@@ -231,19 +231,22 @@ def _unique(mesh):
             yield sub
 
 
-def _key(sub, program):
-    return program.hash, sub.base_vertex, sub.first_index, sub.index_count // 3
+def _key(car, sub):
+    # DSF supplies the whole VB range to DIP, even for nonzero SBBH
+    # offsets (research/headless.md, VM validation). geometry() uses SBBH.
+    vb = car.mesh.vertex_buffers[sub.vertex_buffer]
+    return car.programs[sub.material].hash, 0, 0, vb.count, sub.first_index, sub.index_count // 3
 
 
 def _matched(car, captures):
     """The IB range separates materials sharing a shader. Keep repeated wheel instances in draw order."""
     by_key = {}
     for sub in _unique(car.mesh):
-        key = _key(sub, car.programs[sub.material])
+        key = _key(car, sub)
         if by_key.setdefault(key, sub) != sub:
             raise ValueError(f"ambiguous exterior range {key}")
     for c in captures:
-        sub = by_key.get((c.ps, c.dip[1], *c.dip[4:]))
+        sub = by_key.get((c.ps, *c.dip[1:]))
         if sub is not None:
             yield c, sub
 
