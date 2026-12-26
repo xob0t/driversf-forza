@@ -68,6 +68,27 @@ def test_visible_engine_even_in_separate_attachment_excludes_engine_and_bay():
     assert not list(vista.candidates([_model("engine", mask=3, mesh_mask=3)]))
 
 
+def test_shared_bay_level_is_decoded_once_and_backing_is_skipped():
+    shared = _model("enginebay", mask=3, mesh_mask=3)
+    model = shared[1]
+    model.materials = [SimpleNamespace(name="frame"), SimpleNamespace(name="BackfacingGeo|enginebay_a")]
+    model.meshes.append(SimpleNamespace(**dict(vars(model.meshes[0]), material_id=1)))
+    xyz = np.arange(12).reshape(4, 3)
+    indices = np.array([3, 2, 0])
+    draws = []
+    with (
+        patch.object(fh4, "decode", return_value=(xyz, -xyz, 0, indices)) as decode,
+        patch.object(vista, "swatch", return_value=(40, 20, 10)),
+    ):
+        vista.collect(SimpleNamespace(ns={}), [shared], draws)
+    decode.assert_called_once_with(model, model.meshes[0])
+    assert len(draws) == 1
+    draw = draws[0]
+    assert len(draw.positions) == 3
+    np.testing.assert_array_equal(draw.positions[draw.indices], xyz[indices])
+    np.testing.assert_array_equal(draw.normals[draw.indices], -xyz[indices])
+
+
 def test_rake_matches_body_space_without_translation_of_normals():
     item = _draw("engine")
     pivot = (0.3, -0.5)
@@ -167,6 +188,28 @@ def test_budget_fallback_preserves_scene_and_driving_lods():
     assert reduced.body is car.body and reduced.wheel is car.wheel
     assert reduced.scene.cockpit is car.scene.cockpit
     assert reduced.scene.exterior_backing is car.scene.exterior_backing
+
+
+def test_disc_full_lod_keeps_the_original_individual_and_merged_draws():
+    pair = (0, 0)
+    plan = SimpleNamespace(
+        car=replace(_car(), scene=None),
+        panels={pair: SimpleNamespace(part=1)},
+        label=str,
+        full_field=object(),
+        report={"panels": {}},
+    )
+    individual = SimpleNamespace(index_count=6)
+    merged = SimpleNamespace(index_count=6)
+    plan._geometry = Mock(return_value={pair: [individual]})
+    plan._merge = Mock(return_value=[merged])
+    lods = {}
+    with patch.object(vista, "_palette") as palette:
+        for mask, lod in ((4, 3), (8, 4), (16, 5)):
+            DamagePlan.full_lod(plan, object(), lods, mask, lod, textures=object())
+            assert lods[0][mask] == [merged]
+            assert lods[1][mask] == [individual]
+        palette.assert_not_called()
 
 
 def test_local_indices_fit_and_split_without_losing_faces():

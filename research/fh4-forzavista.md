@@ -39,6 +39,10 @@ and Floor 1, 0x08 Platform 2, 0x0c Fenders 1, 0x20 InteriorWindows 2,
 Engine attachments proves an independent opening-panel view. Keep
 shadow-only draws out.
 
+Bit 0x20 is also distinct from Cockpit. All 759 cars have at least
+one Dash with Cockpit and without 0x20. In the other direction 19 cars
+have a BumperF and 17 have Doors with 0x20 and without Cockpit.
+
 ### Source LODs
 
 For each stock attachment with one of these filename stems, intersect
@@ -131,6 +135,14 @@ ch1_normao_diffopac_diff. Opacity 1770825295 includes screws, and
 whether the texture switch is on. Decal and transparent passes are
 excluded. No livery, labels, normal maps or ambient bakes are copied.
 
+Among exterior SLOD assemblies, pass 0x38 occurs on 565 cars with
+engine draws, 448 with enginebay, 372 with trunkbay, 338 with
+hoodliner and 304 with trunkliner. The Bel Air's 38 triangles of
+int_symbols and four of Chevy_symbol are examples. These need an
+opacity-aware material and their own UVs. The Mustang also has
+separate constraint and aim bones for the boot struts. SLOD bones
+containing “strut” occur on 212 cars for each liner category.
+
 The full entry gets one private copy of the existing Chassis MACO
 and a DXT5 sRGB texture with the converter's SOLID_CELL per colour.
 The last mip has one DXT block per cell. UVs point at cell centres.
@@ -186,4 +198,26 @@ only mask 4 on nonzero parts and matching s9 pairs for roles 38, 4
 and 5. The 370Z has no SLOD engine and gained only its trunk well.
 The FH1 MAZ_Miata_94 control in `out/disc-before` and
 `out/disc-after` has identical full three-entry CHNK bytes.
+
+The corresponding full builder counts include both intact and individual
+draws. The net change in triangles is the index delta divided by three.
+
+| Car | Vertex bytes before → after | Indices before → after | Net triangles |
+| --- | ---: | ---: | ---: |
+| Warthog | 682,260 → 779,336 | 87,660 → 98,019 | +3,453 |
+| Bel Air | 456,920 → 2,219,240 | 67,383 → 251,286 | +61,301 |
+| 458 Italia | 525,504 → 901,292 | 75,678 → 113,385 | +12,569 |
+| Mustang | 641,556 → 1,961,980 | 94,482 → 247,917 | +51,145 |
+| RX-7 | 638,892 → 1,487,096 | 100,167 → 209,337 | +36,390 |
+| 370Z | 627,940 → 637,656 | 91,254 → 92,262 | +336 |
+| 911 GT3 RS | 568,044 → 1,392,448 | 87,186 → 206,175 | +39,663 |
+
+The largest full payload was the Bel Air's 8,863,744 bytes before
+read rounding. The largest NONR was 379,184 bytes on the 458,
+leaving 67,280 bytes of 0x6d000. In `out/rc/fh4`, render_compare
+found seven changed archives and zero cars drawn differently across
+front three-quarter, rear three-quarter, side, front and rear views.
+The local adapter supplied FH4 reports, the decoded scene and its atlas
+in place of the disc cache. The ordinary disc comparison in
+`out/rc/disc` reported one unchanged car.
 
