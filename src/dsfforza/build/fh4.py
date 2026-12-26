@@ -155,7 +155,9 @@ def run(cars, out, spec, database=None, *, previews=True):
             raise ValueError(f"{spec.media}: could not apply FH4 handling. See report.json")
         if not lamps or not report.get("cockpit", {}).get("interior"):
             raise ValueError("No mapped lamps or driver interior. See report.json")
-        if tracks and len(report["damage"].get("independent_panels", {}).get("groups", ())) != len(tracks):
+        if tracks and sum(
+            1 for g in report["damage"].get("independent_panels", {}).get("groups", ()) if g["owner_role"] == 37
+        ) != len(tracks):
             raise ValueError("Missing independent headlamp panels")
         if colours and not report.get("paint", {}).get("installed"):
             raise ValueError("No manufacturer palette installed")

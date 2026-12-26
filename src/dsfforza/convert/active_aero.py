@@ -233,15 +233,41 @@ def _contact_score(wing_pts: np.ndarray, target_pts: np.ndarray) -> tuple[int, f
     near = target_pts[((target_pts >= lo) & (target_pts <= hi)).all(axis=1)]
     if not len(near):
         return (0, -math.inf)
+    # Exact 2 cm spatial hash (with 1e-6 cell margin so any pair with ||p - q|| <= MOUNT_TOUCH
+    # always lands in the same or an adjacent cell without float-division boundary misses).
+    inv_cell = 1.0 / (MOUNT_TOUCH * (1.0 + 1e-6))
+    near_cells = np.floor(near * inv_cell).astype(np.int64)
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    for idx, key in enumerate(map(tuple, near_cells.tolist())):
+        grid.setdefault(key, []).append(idx)
+    cell_pts = {k: near[idxs] for k, idxs in grid.items()}
+
+    wing_cells = np.floor(wing_pts * inv_cell).astype(np.int64)
+    wing_groups: dict[tuple[int, int, int], list[int]] = {}
+    for idx, key in enumerate(map(tuple, wing_cells.tolist())):
+        wing_groups.setdefault(key, []).append(idx)
+
     thresh2 = MOUNT_TOUCH * MOUNT_TOUCH
     hits = 0
     best2 = math.inf
-    step = max(1, 65536 // len(near))
-    for i in range(0, len(wing_pts), step):
-        diff = wing_pts[i : i + step, None, :] - near[None, :, :]
-        d2 = np.einsum("ijk,ijk->ij", diff, diff).min(axis=1)
-        hits += int((d2 <= thresh2).sum())
-        best2 = min(best2, float(d2.min()))
+    for (cx, cy, cz), w_idxs in wing_groups.items():
+        cands = [
+            cell_pts[nb]
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for dz in (-1, 0, 1)
+            if (nb := (cx + dx, cy + dy, cz + dz)) in cell_pts
+        ]
+        if not cands:
+            continue
+        nbrs = cands[0] if len(cands) == 1 else np.vstack(cands)
+        w_arr = wing_pts[w_idxs]
+        step = max(1, 65536 // len(nbrs))
+        for i in range(0, len(w_arr), step):
+            diff = w_arr[i : i + step, None, :] - nbrs[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff).min(axis=1)
+            hits += int((d2 <= thresh2).sum())
+            best2 = min(best2, float(d2.min()))
     return (hits, -math.sqrt(best2)) if hits else (0, -math.inf)
 
 

@@ -1183,7 +1183,11 @@ class DamagePlan:
         from dsfforza.formats import panel_animation
 
         roles = {g.owner_role for g in groups}
-        if 124 in roles and wing_articulated(self.car.folder) is not True:
+        if (
+            124 in roles
+            and not getattr(getattr(self.car, "scene", None), "panel_groups", None)
+            and wing_articulated(self.car.folder) is not True
+        ):
             raise ValueError("no in-race source wing")
         r37_groups = [g for g in groups if g.owner_role == 37]
         if (
