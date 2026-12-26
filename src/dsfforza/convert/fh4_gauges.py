@@ -23,6 +23,7 @@ import struct
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 import numpy as np
@@ -51,6 +52,15 @@ _DIGITS = "0123456789"
 _SPEED_CHARS = ("", *_DIGITS)  # blank, 0..9: DSF FUN_00891670 / mod_dash.cpp
 _DIGIT_STEP = np.float32(digital_dash.DIGIT_PITCH)  # float32(23/256) exact
 _SPEED_SLOTS = 3  # units, tens, hundreds (VO3D p605 = 255 mph / 410 km/h)
+# Exact international m/s -> mph conversion for DigitalGaugeConfig.MaxSpeed (1 / 0.44704).
+_MPH_PER_MS = 3.6 / digital_dash.KMH_PER_MPH
+# Max collinearity deviation (deg) across intermediate AnalogSpeed RotateTransform.Angle keyframes.
+_NEEDLE_LINEAR_TOL_DEG = 1e-3
+# Exact D3D9/WPF half-alpha (0.5) coverage boundary for opaque sprite pixels (128 / 255).
+_NEEDLE_ALPHA_CUTOFF = 128
+# Half-texel pixel-grid quantization bound (0.5 px) for Ramer-Douglas-Peucker contour simplification.
+_NEEDLE_CONTOUR_TOL_PX = 0.5
+_NEEDLE_SOURCE = "FH4 AnalogSpeed 2D needle"
 # Max point-to-plane deviation for planar UV->3D slicing (m): FH4 16-bit cabin
 # vertex quantization is ~0.02-0.03 mm; curved screens and 3D bezels exceed 0.2 mm.
 _PLANAR_MAX_DEV_M = 1e-4
@@ -1108,6 +1118,136 @@ def _record_geom_anim(anim_map: dict[str, dict], target: str, track: ET.Element,
     entry[key] = (lo, hi) if prev is None else (min(prev[0], lo), max(prev[1], hi))
 
 
+def _parse_startup_opacity_end(track: ET.Element) -> float | None:
+    tag = track.tag.split("}")[-1]
+    if tag == "DoubleAnimation":
+        if len(track) > 0:
+            return None
+        raw = track.get("To")
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) and 0.0 <= val <= 1.0 else None
+    if tag != "DoubleAnimationUsingKeyFrames" or not len(track):
+        return None
+    parsed = [_parse_double_keyframe(kf, unit_range=True, any_time=True) for kf in track]
+    if any(p is None for p in parsed):
+        return None
+    kfs = [p for p in parsed if p is not None]
+    if any(kfs[i + 1][0] < kfs[i][0] for i in range(len(kfs) - 1)):
+        return None
+    return float(kfs[-1][1])
+
+
+def _parse_startup_vis_end(track: ET.Element) -> str | None:
+    if track.tag.split("}")[-1] != "ObjectAnimationUsingKeyFrames" or not len(track):
+        return None
+    parsed = [_parse_vis_keyframe(kf, any_time=True) for kf in track]
+    if any(p is None for p in parsed):
+        return None
+    kfs = [p for p in parsed if p is not None]
+    if any(kfs[i + 1][0] < kfs[i][0] for i in range(len(kfs) - 1)):
+        return None
+    return str(kfs[-1][1])
+
+
+def _triggered_startup_sbs(
+    page: ET.Element, controlled_sbs: set[str]
+) -> tuple[dict[str, ET.Element], set[str], set[str]]:
+    """Collect valid single-play HoldEnd storyboards triggered by StartUp or FrameworkElement.Loaded."""
+    sbs: dict[str, ET.Element] = {}
+    dup_keys: set[str] = set()
+    for sb in page.findall(f".//{_UI}Storyboard"):
+        k = sb.get(f"{_X}Key", "")
+        if k in sbs:
+            dup_keys.add(k)
+        sbs[k] = sb
+    triggered: set[str] = set()
+    for tr in page.findall(f".//{_LOCAL}EventFireTrigger"):
+        if tr.get("Event") == "StartUp" and (m := _TARGET_REF.search(tr.get("Storyboard", ""))) is not None:
+            triggered.add(m.group(1).strip())
+    for trig in page.findall(f".//{_UI}EventTrigger"):
+        if trig.get("RoutedEvent") != "FrameworkElement.Loaded":
+            continue
+        for bsb in trig.findall(f".//{_UI}BeginStoryboard"):
+            if (m := _TARGET_REF.search(bsb.get("Storyboard", ""))) is not None:
+                triggered.add(m.group(1).strip())
+    valid_keys: set[str] = set()
+    for k in triggered:
+        if k in dup_keys or k in controlled_sbs or k not in sbs:
+            continue
+        sb = sbs[k]
+        if _is_single_play(sb) and _has_default_timing(sb) and "Duration" not in sb.attrib:
+            valid_keys.add(k)
+    return sbs, dup_keys, valid_keys
+
+
+def _startup_track_ok(tr: ET.Element, tn: str, non_startup_targets: set[str]) -> bool:
+    return (
+        tn not in non_startup_targets
+        and _is_single_play(tr)
+        and _has_default_timing(tr)
+        and "Duration" not in tr.attrib
+        and "By" not in tr.attrib
+        and tr.get("IsAdditive", "False") == "False"
+        and tr.get("IsCumulative", "False") == "False"
+    )
+
+
+def _startup_steady_states(page: ET.Element, controlled_sbs: set[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Return `(startup_hidden, startup_visible)` target names from triggered single-play startup storyboards."""
+    sbs, dup_keys, valid_keys = _triggered_startup_sbs(page, controlled_sbs)
+    if not valid_keys:
+        return frozenset(), frozenset()
+    non_startup_targets = {
+        tn
+        for sb in page.findall(f".//{_UI}Storyboard")
+        if sb.get(f"{_X}Key", "") not in valid_keys or sb.get(f"{_X}Key", "") in dup_keys
+        for e in sb.iter()
+        if (tn := next((v for kk, v in e.items() if kk.endswith("TargetName")), None))
+    }
+    steady_op: dict[str, float] = {}
+    steady_vis: dict[str, str] = {}
+    bad: set[str] = set()
+    for k in valid_keys:
+        for tr in sbs[k]:
+            tn = next((v for kk, v in tr.items() if kk.endswith("TargetName")), None)
+            if not tn:
+                continue
+            if not _startup_track_ok(tr, tn, non_startup_targets):
+                bad.add(tn)
+                continue
+            prop = tr.get("Storyboard.TargetProperty", "")
+            if prop in _OPACITY_PROPS:
+                val = _parse_startup_opacity_end(tr)
+                if val is None or tn in steady_op:
+                    bad.add(tn)
+                else:
+                    steady_op[tn] = val
+            elif prop in _VISIBILITY_PROPS:
+                val_s = _parse_startup_vis_end(tr)
+                if val_s is None or tn in steady_vis:
+                    bad.add(tn)
+                else:
+                    steady_vis[tn] = val_s
+            else:
+                bad.add(tn)
+    hidden = frozenset(
+        tn
+        for tn in (steady_op.keys() | steady_vis.keys()) - bad
+        if steady_op.get(tn) == 0.0 or steady_vis.get(tn) in {"Hidden", "Collapsed"}
+    )
+    visible = frozenset(
+        tn
+        for tn in (steady_vis.keys() - bad - hidden)
+        if steady_vis.get(tn) == "Visible" and steady_op.get(tn) in (None, 1.0)
+    )
+    return hidden, visible
+
+
 def _page_context(page: ET.Element):
     styles: dict[str, dict[str, str]] = {}
     for style in page.findall(f".//{_UI}Style"):
@@ -1134,7 +1274,8 @@ def _page_context(page: ET.Element):
                 _record_geom_anim(anim_map, target, e, prop)
             if is_controlled or not _opacity_ends_zero(e, sb):
                 active_zero_targets.add(target)
-    return styles, all_targets, active_zero_targets, geom_targets, anim_map
+    startup_hidden, startup_visible = _startup_steady_states(page, controlled_sbs)
+    return styles, all_targets, active_zero_targets, geom_targets, anim_map, startup_hidden, startup_visible
 
 
 def _gear_cells_layout(ymin_s: float, ymax_s: float, oy: int) -> list[tuple[int, int, int]] | None:
@@ -1376,12 +1517,13 @@ def _text_outside_crop(
     *,
     rto_centre: bool,
     vert_extent: float,
+    check_y: bool = True,
 ) -> bool:
     """True when an un-rotated DG FastTextBlock cannot reach `box_n` regardless of string length."""
     if ff not in _DG_ALL_FAMILIES or abs(skew_x) >= 89.0:
         return False
     nx0, ny0, nx1, ny1 = box_n
-    if top >= ny1 or top + sz * _DG_MAX_BOT_EM <= ny0:
+    if check_y and (top >= ny1 or top + sz * _DG_MAX_BOT_EM <= ny0):
         return True
     if (sx != 1.0 or skew_x != 0.0) and not rto_centre:
         return False
@@ -1406,6 +1548,20 @@ def _font_overhang_em(font: _Font) -> float:
     return max(0.0, over)
 
 
+def _bounded_text_span(text: str, font: _Font | None, sz: float) -> float | None:
+    if font is None:
+        return None
+    if text.startswith("{Binding "):
+        max_chars = _BINDING_MAX_CHARS.get(text)
+        if max_chars is None or not font.glyphs:
+            return None
+        max_adv = max(g.advance for g in font.glyphs.values())
+        return (max_chars * max_adv + max(0, max_chars - 1) * font.max_pos_kern) * sz
+    if not all(ch in font.glyphs for ch in text):
+        return None
+    return (sum(font.glyphs[ch].advance for ch in text) + max(0, len(text) - 1) * font.max_pos_kern) * sz
+
+
 def _bounded_text_outside_crop(
     text: str,
     font: _Font | None,
@@ -1421,23 +1577,20 @@ def _bounded_text_outside_crop(
     vert_extent: float,
 ) -> bool:
     """Provable horizontal bound for literal or bounded-binding text using `.vfont` glyph advances."""
-    if font is None or abs(skew_x) >= 89.0 or ((sx != 1.0 or skew_x != 0.0) and not rto_centre):
+    if abs(skew_x) >= 89.0 or ((sx != 1.0 or skew_x != 0.0) and not rto_centre):
         return False
-    if text.startswith("{Binding "):
-        max_chars = _BINDING_MAX_CHARS.get(text)
-        if max_chars is None or not font.glyphs:
-            return False
-        max_adv = max(g.advance for g in font.glyphs.values())
-        span = (max_chars * max_adv + max(0, max_chars - 1) * font.max_pos_kern) * sz
-    else:
-        if not all(ch in font.glyphs for ch in text):
-            return False
-        span = (sum(font.glyphs[ch].advance for ch in text) + max(0, len(text) - 1) * font.max_pos_kern) * sz
+    span = _bounded_text_span(text, font, sz)
+    if span is None:
+        return False
     mid_x = left + w / 2.0
     # Derived .vfont overhang + local round() pen shift (<= 0.5 * sx) + 1-px AA margin + skew shear.
     over_em = _font_overhang_em(font)
     pad_x = over_em * sz * sx + 0.5 * sx + 1.0 + abs(math.tan(math.radians(skew_x))) * vert_extent
-    if align == "Right":
+    if w == 0.0:
+        # Auto-width FastTextBlock: any anchor in [left-span, left+span] scaled by sx around rto_x in [0, 1]
+        # stays inside [left - (1 + sx) * span - pad_x, left + (1 + sx) * span + pad_x].
+        lo_x, hi_x = left - (1.0 + sx) * span - pad_x, left + (1.0 + sx) * span + pad_x
+    elif align == "Right":
         lo_x, hi_x = mid_x + sx * (w / 2.0 - span) - pad_x, mid_x + sx * (w / 2.0) + pad_x
     elif align == "Center":
         lo_x, hi_x = mid_x - sx * (span / 2.0) - pad_x, mid_x + sx * (span / 2.0) + pad_x
@@ -1479,7 +1632,23 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
     h_max = max(h_decl, g_max)
     if w == 0.0:
         _, ny0, _, ny1 = st.box_n
-        return ff in _DG_ALL_FAMILIES and sy == 1.0 and skew_x == 0.0 and (top >= ny1 or top + g_max <= ny0)
+        if ff not in _DG_ALL_FAMILIES or sy != 1.0 or skew_x != 0.0:
+            return False
+        if top >= ny1 or top + g_max <= ny0:
+            return True
+        return _bounded_text_outside_crop(
+            node.get("Text", ""),
+            st.all_fonts.get(ff or ""),
+            left,
+            0.0,
+            sz,
+            align,
+            sx,
+            0.0,
+            st.box_n,
+            rto_centre=_is_centre_origin(rto),
+            vert_extent=h_max,
+        )
     rto_c = _is_centre_origin(rto)
     if sy != 1.0:
         if ff not in _DG_ALL_FAMILIES:
@@ -1679,13 +1848,40 @@ class _GearEvalState:
     analog_gear: _AnalogGearPlan | None = None
     analog_t: float | None = None
     analog_hits: int = 0
+    startup_hidden: frozenset[str] = frozenset()
+    startup_visible: frozenset[str] = frozenset()
+    analog_speed_target: str | None = None
+    speed_needle_hits: list | None = None
+    post_needle_rgb: np.ndarray | None = None
 
     def __post_init__(self):
         self.gear_blocks = []
         self.speed_blocks = []
+        self.speed_needle_hits = []
 
     def is_analog_target(self, name: str) -> bool:
         return self.analog_gear is not None and self.analog_t is not None and name in self.analog_gear.tracks
+
+
+def _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, gear_char="", **kw) -> _GearEvalState:
+    styles, all_targets, ctrl_targets, geom_targets, anim_map, startup_hidden, startup_visible = page_ctx
+    return _GearEvalState(
+        crop_s,
+        box_n,
+        scale,
+        fonts,
+        all_fonts,
+        styles,
+        all_targets,
+        ctrl_targets,
+        geom_targets,
+        anim_map,
+        resolve,
+        gear_char,
+        startup_hidden=startup_hidden,
+        startup_visible=startup_visible,
+        **kw,
+    )
 
 
 def _vs_aa_cov(xx: np.ndarray, yy: np.ndarray, rx: float, ry: float, rw: float, rh: float, scale: float) -> np.ndarray:
@@ -1855,9 +2051,38 @@ def _valid_image_stretch(node: ET.Element, rw: float, rh: float, sw: int, sh: in
     return stretch == "Uniform" and math.isclose(rw * sh, rh * sw, rel_tol=1e-6, abs_tol=1e-6)
 
 
+def _eval_speed_needle_image(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
+    """Validate and record a live AnalogSpeed rotating Image needle without baking it into st.rgb."""
+    if op != 1.0 or st.rgb is None or st.speed_needle_hits is None:
+        return False
+    # Reject OpacityMask or any non-RenderTransform property-element child on the needle Image.
+    if any(child.tag != f"{_UI}Image.RenderTransform" for child in node):
+        return False
+    rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
+    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
+    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw <= 0 or rh <= 0:
+        return False
+    rto = _parse_rto(node)
+    tg = _element_transform(node, "Image")
+    if rto is None or tg is None or tg[0] == 0.0 or tg[1] == 0.0:
+        return False
+    sx, sy, tx, ty, _ = tg
+    img = st.resolve(node.attrib["Source"])
+    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 4 or np.any(img[..., :3] > img[..., 3:]):
+        return False
+    sh, sw = img.shape[:2]
+    if not _valid_image_stretch(node, rw, rh, sw, sh):
+        return False
+    st.speed_needle_hits.append((rx, ry, rw, rh, rto[0], rto[1], sx, sy, tx, ty, img))
+    st.post_needle_rgb = st.rgb.copy()
+    return True
+
+
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
+    if st.analog_speed_target is not None and name == st.analog_speed_target:
+        return _eval_speed_needle_image(node, px, py, op, st)
     if _rect_or_image_outside(node, "Image", px, py, name, st):
         return True
     is_ag = st.is_analog_target(name)
@@ -1979,6 +2204,34 @@ def _eval_text(node: ET.Element, px: float, py: float, name: str, op: float, st:
     return True
 
 
+def _eval_leaf_visibility(
+    node: ET.Element, tag: str, px: float, py: float, name: str, st: _GearEvalState
+) -> tuple[bool, float | None]:
+    """Resolve leaf visibility/opacity. Returns `(ok, opacity_or_None_if_skipped)`."""
+    vis = node.get("Visibility", "Visible")
+    op = float(node.get("Opacity", 1))
+    if not (math.isfinite(op) and 0 <= op <= 1):
+        return False, None
+    if st.is_analog_target(name):
+        assert st.analog_gear is not None and st.analog_t is not None
+        vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
+        op = st.analog_gear.eval_double(name, "op", st.analog_t, op)
+        if not (math.isfinite(op) and 0 <= op <= 1):
+            return False, None
+        if vis != "Visible" or op == 0.0:
+            if not _rect_or_image_outside(node, tag, px, py, name, st):
+                st.analog_hits += 1
+            return True, None
+        return True, op
+    if name in st.startup_hidden:
+        return True, None
+    if vis != "Visible":
+        return _subtree_outside_crop(node, px, py, st), None
+    if op == 0.0 and name not in st.controlled_targets:
+        return True, None
+    return True, op
+
+
 def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _GearEvalState) -> bool:
     tag = node.tag.split("}")[-1]
     name = node.get(_NAME, tag)
@@ -1994,26 +2247,9 @@ def _eval_node(node: ET.Element, root: ET.Element, px: float, py: float, st: _Ge
         return _is_empty_path(node, name, st)
     if tag == "Canvas":
         return _eval_canvas(node, root, px, py, name, st)
-    is_ag = st.is_analog_target(name)
-    vis = node.get("Visibility", "Visible")
-    op = float(node.get("Opacity", 1))
-    if not (math.isfinite(op) and 0 <= op <= 1):
-        return False
-    if is_ag:
-        assert st.analog_gear is not None and st.analog_t is not None
-        vis = st.analog_gear.eval_visibility(name, st.analog_t, vis)
-        op = st.analog_gear.eval_double(name, "op", st.analog_t, op)
-        if not (math.isfinite(op) and 0 <= op <= 1):
-            return False
-        if vis != "Visible" or op == 0.0:
-            if not _rect_or_image_outside(node, tag, px, py, name, st):
-                st.analog_hits += 1
-            return True
-    else:
-        if vis != "Visible":
-            return _subtree_outside_crop(node, px, py, st)
-        if op == 0.0 and name not in st.controlled_targets:
-            return True
+    ok, op = _eval_leaf_visibility(node, tag, px, py, name, st)
+    if not ok or op is None:
+        return ok
     if tag == "Rectangle":
         return _eval_rect(node, px, py, name, op, st)
     if tag == "Image":
@@ -2062,9 +2298,11 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
             return True
         st.analog_hits += 1
     else:
-        if op == 0.0 and name not in st.controlled_targets:
+        if name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
             return True
-        if name in st.all_targets or vis != "Visible" or op != 1.0:
+        if name in st.startup_visible and op == 1.0:
+            vis = "Visible"
+        elif name in st.all_targets or vis != "Visible" or op != 1.0:
             return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
@@ -2138,7 +2376,7 @@ def _gear_island_inner(
     if (lo_n < 0).any() or (hi_n > _PAGE).any():
         return None
     (root,) = page.findall(_UI + "Canvas")
-    styles, all_targets, controlled_targets, geom_targets, anim_map = _page_context(page)
+    page_ctx = _page_context(page)
     for scale in _gear_candidate_scales(float(hi_n[1] - lo_n[1])):
         geom = _gear_crop_and_cells(lo_n, hi_n, scale)
         if geom is None:
@@ -2146,20 +2384,7 @@ def _gear_island_inner(
         crop_s, box_n, col_w, cells = geom
         ox, oy, x_end, y_end = crop_s
         tw, th = x_end - ox, y_end - oy
-        probe = _GearEvalState(
-            crop_s,
-            box_n,
-            scale,
-            fonts,
-            all_fonts,
-            styles,
-            all_targets,
-            controlled_targets,
-            geom_targets,
-            anim_map,
-            resolve,
-            "1",
-        )
+        probe = _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, "1")
         if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.gear_blocks) != 1:
             continue
         font, left, top, w, sz, align, sx = probe.gear_blocks[0]
@@ -2168,20 +2393,7 @@ def _gear_island_inner(
             continue
         tiles = []
         for ch in _GEAR_CHARS:
-            st = _GearEvalState(
-                crop_s,
-                box_n,
-                scale,
-                fonts,
-                all_fonts,
-                styles,
-                all_targets,
-                controlled_targets,
-                geom_targets,
-                anim_map,
-                resolve,
-                ch,
-            )
+            st = _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, ch)
             if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None:
                 tiles = []
                 break
@@ -2227,7 +2439,7 @@ def _analog_gear_island_inner(
     if (lo_n < 0).any() or (hi_n > _PAGE).any():
         return None
     (root,) = page.findall(_UI + "Canvas")
-    styles, all_targets, controlled_targets, geom_targets, anim_map = _page_context(page)
+    page_ctx = _page_context(page)
     for scale in (s for s in _gear_candidate_scales(float(hi_n[1] - lo_n[1])) if s <= max_scale):
         geom = _gear_crop_and_cells(lo_n, hi_n, scale)
         if geom is None:
@@ -2238,19 +2450,14 @@ def _analog_gear_island_inner(
         tiles: list[np.ndarray] = []
         total_hits = 0
         for g in _GEAR_VALUES:
-            st = _GearEvalState(
+            st = _make_eval_state(
                 crop_s,
                 box_n,
                 scale,
                 fonts,
                 all_fonts,
-                styles,
-                all_targets,
-                controlled_targets,
-                geom_targets,
-                anim_map,
+                page_ctx,
                 resolve,
-                "",
                 analog_gear=analog_gear,
                 analog_t=analog_gear.seek_pct(g),
             )
@@ -2591,7 +2798,6 @@ def _render_speed_slot_column(
     s_lo: float,
     s_hi: float,
 ) -> _SpeedSlotColumn | None:
-    styles, all_targets, ctrl_targets, geom_targets, anim_map = page_ctx
     font, left, top, w, sz, sx = block
     x_corners = [s_lo - s_slope * y_top, s_hi - s_slope * y_top, s_lo - s_slope * y_bot, s_hi - s_slope * y_bot]
     xmin_s, xmax_s = min(x_corners) * digit_scale, max(x_corners) * digit_scale
@@ -2644,19 +2850,14 @@ def _render_speed_slot_column(
     chars = ("0", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9") if slot_idx == 0 else _SPEED_CHARS
     tiles: list[np.ndarray] = []
     for ch in chars:
-        st = _GearEvalState(
+        st = _make_eval_state(
             crop_s,
             box_n,
             digit_scale,
             fonts,
             all_fonts,
-            styles,
-            all_targets,
-            ctrl_targets,
-            geom_targets,
-            anim_map,
+            page_ctx,
             resolve,
-            "",
             speed_slot=slot_idx,
             speed_char=ch,
         )
@@ -2805,7 +3006,6 @@ def _speed_island_inner(
         return None
     (root,) = page.findall(_UI + "Canvas")
     page_ctx = _page_context(page)
-    styles, all_targets, ctrl_targets, geom_targets, anim_map = page_ctx
 
     for comp_scale in (1.0, 0.5):
         ox = (math.floor(float(lo_n[0] * comp_scale) - 1.0) // 4) * 4
@@ -2819,21 +3019,7 @@ def _speed_island_inner(
             continue
         box_n = (int(ox / comp_scale), int(oy / comp_scale), int(x_end / comp_scale), int(y_end / comp_scale))
         crop_s = (ox, oy, x_end, y_end)
-        probe = _GearEvalState(
-            crop_s,
-            box_n,
-            comp_scale,
-            fonts,
-            all_fonts,
-            styles,
-            all_targets,
-            ctrl_targets,
-            geom_targets,
-            anim_map,
-            resolve,
-            "",
-            speed_slot=-1,
-        )
+        probe = _make_eval_state(crop_s, box_n, comp_scale, fonts, all_fonts, page_ctx, resolve, speed_slot=-1)
         if not _eval_node(root, root, 0.0, 0.0, probe) or probe.rgb is None or len(probe.speed_blocks) != 1:
             continue
         block = probe.speed_blocks[0]
@@ -3345,7 +3531,9 @@ class _TachEvalState:
 
 
 def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> bool:
-    """True when an un-animated element is a harmless startup opacity=0 mask or static hidden node."""
+    """True when an un-animated element is a harmless startup opacity=0/hidden mask or static hidden node."""
+    if name in st.startup_hidden:
+        return True
     if op == 0.0 and name not in st.controlled_targets:
         return True
     return vis in {"Hidden", "Collapsed"} and name not in st.all_targets
@@ -3593,6 +3781,8 @@ def _eval_tach_text(
         return True
     if any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in (*anc_chain, (name, vis, op))):
         return False
+    if name in st.startup_hidden:
+        return True
     if vis != "Visible":
         return False
     if op == 0.0 and name not in st.controlled_targets:
@@ -3696,9 +3886,11 @@ def _eval_tach_canvas(
     if name in tst.plan.unsupported:
         return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if not is_tach_canvas:
-        if op == 0.0 and name not in st.controlled_targets:
+        if name in st.startup_hidden or (op == 0.0 and name not in st.controlled_targets):
             return True
-        if name in st.all_targets or vis != "Visible" or op != 1.0:
+        if name in st.startup_visible and op == 1.0:
+            vis = "Visible"
+        elif name in st.all_targets or vis != "Visible" or op != 1.0:
             return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
@@ -3954,7 +4146,7 @@ def _tach_island_inner(
     if (lo_n < 0).any() or (hi_n > _PAGE).any():
         return None
     (root,) = page.findall(_UI + "Canvas")
-    styles, all_targets, ctrl_targets, geom_targets, anim_map = _page_context(page)
+    page_ctx = _page_context(page)
     for scale in (s for s in (1.0, 0.5) if s <= max_scale):
         ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
         oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
@@ -3968,20 +4160,7 @@ def _tach_island_inner(
         step = round(1.0 / scale)
         box_n = (ox * step, oy * step, x_end * step, y_end * step)
         crop_s = (ox, oy, x_end, y_end)
-        base_st = _GearEvalState(
-            crop_s,
-            box_n,
-            scale,
-            fonts,
-            all_fonts,
-            styles,
-            all_targets,
-            ctrl_targets,
-            geom_targets,
-            anim_map,
-            resolve,
-            "",
-        )
+        base_st = _make_eval_state(crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve)
         tst = _TachEvalState(base_st, plan, [])
         if not _eval_tach_node(root, root, 0.0, 0.0, (), tst) or not tst.has_base:
             continue
@@ -4136,8 +4315,570 @@ def _pack_tach_group(
     return _TachGroup(max_rpm, bases, tuple(layer_recs), tuple(islands))
 
 
-def _find_tach_group(
+# --- Live AnalogSpeed 2D rotating speedo needles (dash_needles / GAUGE_IDS["speed"] = 2) ---
+
+
+@dataclass(frozen=True)
+class _AnalogSpeedPlan:
+    sb_key: str
+    target_name: str
+    max_speed_ms: float
+    a0: float
+    a1: float
+
+
+@dataclass
+class _SpeedNeedleIsland:
+    section: str
+    subsection: carbin.SubSection
+    selected: np.ndarray
+    orig_xy: np.ndarray  # Canvas (x, y) matching np.unique(subsection.indices[selected])
+    uv: np.ndarray  # normalized into 512x512 atlas at (dst_x, dst_y)
+    scale: float
+    pixels: np.ndarray  # static dial face WITHOUT the needle
+    dst_x: int
+    dst_y: int
+    max_speed_ms: float
+    a0: float
+    a1: float
+    pivot_canvas: tuple[float, float]
+    rt_corners: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
+    contour_quads: tuple[tuple[tuple[float, float], ...], ...]
+    main_colour: tuple[int, int, int, int]
+    target_name: str
+
+
+def _page_max_speed(page: ET.Element) -> float | None:
+    """Read FH4's `<local:DigitalGaugeConfig MaxSpeed="..."/>` (metres per second)."""
+    cfgs = list(page.iter(f"{_LOCAL}DigitalGaugeConfig"))
+    if len(cfgs) != 1:
+        return None
+    raw = cfgs[0].get("MaxSpeed")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _parse_analog_speed_track(tr: ET.Element) -> tuple[str, float, float] | None:
+    if (
+        not _is_single_play(tr)
+        or not _has_default_timing(tr)
+        or "Duration" in tr.attrib
+        or "By" in tr.attrib
+        or "EasingFunction" in tr.attrib
+        or tr.get("IsAdditive", "False") != "False"
+        or tr.get("IsCumulative", "False") != "False"
+    ):
+        return None
+    if tr.tag.split("}")[-1] != "DoubleAnimationUsingKeyFrames" or len(tr) < 2:
+        return None
+    target = next((v for k, v in tr.items() if k.endswith("TargetName")), None)
+    prop = tr.get("Storyboard.TargetProperty", "")
+    if not target or not (
+        prop.startswith("(UIElement.RenderTransform).") and prop.endswith(".(RotateTransform.Angle)")
+    ):
+        return None
+    parsed = [_parse_double_keyframe(kf, unit_range=False) for kf in tr]
+    if any(p is None or p[2] for p in parsed):
+        return None
+    kfs = [(p[0], p[1]) for p in parsed if p is not None]
+    if kfs[0][0] != 0.0 or kfs[-1][0] != 1.0 or any(kfs[i + 1][0] <= kfs[i][0] for i in range(len(kfs) - 1)):
+        return None
+    a0, a1 = kfs[0][1], kfs[-1][1]
+    if abs(a1 - a0) <= 1e-3:
+        return None
+    if any(abs(ai - (a0 + ti * (a1 - a0))) > _NEEDLE_LINEAR_TOL_DEG for ti, ai in kfs):
+        return None
+    return target, a0, a1
+
+
+def _parse_analog_speed(page: ET.Element) -> _AnalogSpeedPlan | None:
+    """Parse single-track linear `<StoryboardController SeekPct="{Binding AnalogSpeed}"/>` + `MaxSpeed`."""
+    max_speed = _page_max_speed(page)
+    if max_speed is None:
+        return None
+    ctrls = [c for c in page.findall(f".//{_LOCAL}StoryboardController") if c.get("SeekPct") == "{Binding AnalogSpeed}"]
+    if len(ctrls) != 1:
+        return None
+    match = _TARGET_REF.search(ctrls[0].get("Target", ""))
+    if match is None:
+        return None
+    sb_key = match.group(1).strip()
+    sbs = [sb for sb in page.findall(f".//{_UI}Storyboard") if sb.get(f"{_X}Key") == sb_key]
+    if len(sbs) != 1:
+        return None
+    sb = sbs[0]
+    if not _is_single_play(sb) or not _has_default_timing(sb) or "Duration" in sb.attrib or len(sb) != 1:
+        return None
+    parsed = _parse_analog_speed_track(sb[0])
+    if parsed is None:
+        return None
+    target_name, a0, a1 = parsed
+    for other_sb in page.findall(f".//{_UI}Storyboard"):
+        if other_sb is sb:
+            continue
+        for e in other_sb.iter():
+            if next((v for k, v in e.items() if k.endswith("TargetName")), None) == target_name:
+                return None
+    return _AnalogSpeedPlan(sb_key, target_name, max_speed, a0, a1)
+
+
+def _dp_joint_knots(pts_y: list[float], bnds: np.ndarray, i0: int, i1: int) -> list[int]:
+    if i1 <= i0 + 1:
+        return [i0, i1]
+    t = (np.asarray(pts_y[i0 : i1 + 1], dtype=float) - pts_y[i0]) / (pts_y[i1] - pts_y[i0])
+    interp = bnds[i0] + t[:, None] * (bnds[i1] - bnds[i0])
+    err = np.abs(bnds[i0 : i1 + 1] - interp).max(axis=1)
+    k = int(np.argmax(err))
+    if float(err[k]) <= _NEEDLE_CONTOUR_TOL_PX:
+        return [i0, i1]
+    left = _dp_joint_knots(pts_y, bnds, i0, i0 + k)
+    right = _dp_joint_knots(pts_y, bnds, i0 + k, i1)
+    return left[:-1] + right
+
+
+def _row_opaque_runs(mask: np.ndarray) -> list[list[tuple[int, int]]]:
+    """Contiguous [x0, x1) opaque pixel runs per row of a 2D boolean mask."""
+    h, w = mask.shape
+    out: list[list[tuple[int, int]]] = []
+    for y in range(h):
+        r = mask[y]
+        runs: list[tuple[int, int]] = []
+        x = 0
+        while x < w:
+            if not r[x]:
+                x += 1
+                continue
+            x0 = x
+            while x < w and r[x]:
+                x += 1
+            runs.append((x0, x))
+        out.append(runs)
+    return out
+
+
+def _extract_needle_sprite_quads(
+    img: np.ndarray,
+) -> tuple[list[tuple[tuple[float, float], ...]], tuple[int, int, int, int]] | None:
+    """Extract coplanar sprite-space contour quads and alpha-weighted linear mean RGB from an RGBA8 sprite."""
+    mask = img[..., 3] >= _NEEDLE_ALPHA_CUTOFF
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    a = img[ys, xs, 3:4].astype(float) / 255.0
+    rgb_srgb = np.clip(img[ys, xs, :3].astype(float) / img[ys, xs, 3:4].astype(float), 0.0, 1.0)
+    mean_lin = (fm.srgb_to_linear(rgb_srgb) * a).sum(axis=0) / a.sum()
+    mean_srgb = fm.linear_to_srgb(mean_lin)
+    main_col = (*tuple(int(round(float(v) * 255.0)) for v in mean_srgb), 255)
+    # Scan along the longer opaque axis so both vertical and horizontal sprites simplify cleanly.
+    transpose = int(xs.max() - xs.min()) > int(ys.max() - ys.min())
+    work = mask.T if transpose else mask
+    row_runs = _row_opaque_runs(work)
+    n_rows = work.shape[0]
+    quads: list[tuple[tuple[float, float], ...]] = []
+
+    def _emit(pts: list[tuple[float, float]]) -> None:
+        mapped = tuple((py, px) for px, py in pts) if transpose else tuple(pts)
+        quads.append(mapped)
+
+    y = 0
+    while y < n_rows:
+        runs = row_runs[y]
+        if not runs:
+            y += 1
+            continue
+        if len(runs) != 1:
+            for x0, x1 in runs:
+                _emit(
+                    [(float(x0), float(y)), (float(x1), float(y)), (float(x1), float(y + 1)), (float(x0), float(y + 1))]
+                )
+            y += 1
+            continue
+        y1 = y + 1
+        while y1 < n_rows and len(row_runs[y1]) == 1:
+            y1 += 1
+        pts_y = [float(y), *(ry + 0.5 for ry in range(y, y1)), float(y1)]
+        bnds = np.asarray(
+            [[float(row_runs[ry][0][0]), float(row_runs[ry][0][1])] for ry in (y, *range(y, y1), y1 - 1)],
+            dtype=float,
+        )
+        knots = _dp_joint_knots(pts_y, bnds, 0, len(pts_y) - 1)
+        for ka, kb in itertools.pairwise(knots):
+            ya, yb = pts_y[ka], pts_y[kb]
+            if yb <= ya + 1e-6:
+                continue
+            _emit(
+                [
+                    (float(bnds[ka, 0]), ya),
+                    (float(bnds[ka, 1]), ya),
+                    (float(bnds[kb, 1]), yb),
+                    (float(bnds[kb, 0]), yb),
+                ]
+            )
+        y = y1
+    return (quads, main_col) if quads else None
+
+
+def _needle_canvas_mapper(
+    rx: float,
+    ry: float,
+    rw: float,
+    rh: float,
+    rto_x: float,
+    rto_y: float,
+    sx: float,
+    sy: float,
+    tx: float,
+    ty: float,
+    sw: int,
+    sh: int,
+    ang_deg: float,
+):
+    piv_x = rx + rto_x * rw + tx
+    piv_y = ry + rto_y * rh + ty
+    rad = math.radians(ang_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def map_pt(u_px: float, v_px: float) -> tuple[float, float]:
+        lx = ((u_px / sw) - rto_x) * rw * sx
+        ly = ((v_px / sh) - rto_y) * rh * sy
+        return piv_x + lx * ca - ly * sa, piv_y + lx * sa + ly * ca
+
+    return (piv_x, piv_y), map_pt
+
+
+def _pack_static_box(w: int, h: int, right_x: int, occupied: list[tuple[int, int, int, int]]) -> tuple[int, int] | None:
+    """Pack a BC3-aligned (w, h) box inside [0, right_x) x [0, _SIZE), clear of `occupied`."""
+    if w <= 0 or h <= 0 or w > right_x or h > _SIZE:
+        return None
+    cand_xs = sorted({0, *(ox1 for _, _, ox1, _ in occupied)})
+    cand_ys = sorted({0, *(oy1 for _, _, _, oy1 in occupied)})
+    for cy in cand_ys:
+        if cy + h > _SIZE:
+            continue
+        for cx in cand_xs:
+            if cx + w > right_x:
+                continue
+            if all(cx + w <= ox0 or cx >= ox1 or cy + h <= oy0 or cy >= oy1 for ox0, oy0, ox1, oy1 in occupied):
+                return cx, cy
+    return None
+
+
+def _swept_disk_unchanged(
+    before: np.ndarray,
+    after: np.ndarray,
+    crop_s: tuple[int, int, int, int],
+    scale: float,
+    piv: tuple[float, float],
+    radius: float,
+) -> bool:
+    """Confirm no layer after Speedo_Needle painted pixels inside the needle's swept disk."""
+    ox, oy, x_end, y_end = crop_s
+    diff = np.any(before != after, axis=-1)
+    if not diff.any():
+        return True
+    yy, xx = np.mgrid[oy:y_end, ox:x_end]
+    cx = (xx + 0.5) / scale
+    cy = (yy + 0.5) / scale
+    inside = (cx - piv[0]) ** 2 + (cy - piv[1]) ** 2 <= (radius + 1.0 / scale) ** 2
+    return not np.any(diff & inside)
+
+
+def _speed_needle_island_inner(
+    page: ET.Element,
+    resolve,
+    fonts: dict[str, _Font],
+    all_fonts: dict[str, _Font],
+    plan: _AnalogSpeedPlan,
+    xy: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    section: str,
+    sub: carbin.SubSection,
+    selected: np.ndarray,
+    occupied: list[tuple[int, int, int, int]],
+    right_limit: int,
+) -> _SpeedNeedleIsland | None:
+    if not _consistent_uv_winding(xy, triangles):
+        return None
+    pts = xy[triangles]
+    lo_n, hi_n = pts.min((0, 1)), pts.max((0, 1))
+    if (lo_n < 0).any() or (hi_n > _PAGE).any():
+        return None
+    (root,) = page.findall(_UI + "Canvas")
+    page_ctx = _page_context(page)
+    for scale in (1.0, 0.5):
+        ox = (math.floor(float(lo_n[0] * scale) - 1.0) // 4) * 4
+        oy = (math.floor(float(lo_n[1] * scale) - 1.0) // 4) * 4
+        x_end = ((math.ceil(float(hi_n[0] * scale) + 1.0) + 3) // 4) * 4
+        y_end = ((math.ceil(float(hi_n[1] * scale) + 1.0) + 3) // 4) * 4
+        if ox < 0 or oy < 0 or x_end > int(_PAGE[0] * scale) or y_end > int(_PAGE[1] * scale):
+            continue
+        tw, th = x_end - ox, y_end - oy
+        dst = _pack_static_box(tw, th, right_limit, occupied)
+        if dst is None:
+            continue
+        box_n = (int(ox / scale), int(oy / scale), int(x_end / scale), int(y_end / scale))
+        crop_s = (ox, oy, x_end, y_end)
+        st = _make_eval_state(
+            crop_s, box_n, scale, fonts, all_fonts, page_ctx, resolve, analog_speed_target=plan.target_name
+        )
+        if not _eval_node(root, root, 0.0, 0.0, st) or st.rgb is None or st.post_needle_rgb is None:
+            continue
+        if len(st.speed_needle_hits or ()) != 1 or st.gear_blocks or st.speed_blocks:
+            continue
+        rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = st.speed_needle_hits[0]
+        extracted = _extract_needle_sprite_quads(sprite)
+        if extracted is None:
+            continue
+        spr_quads, main_col = extracted
+        sh, sw = sprite.shape[:2]
+        piv, map_pt = _needle_canvas_mapper(rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sw, sh, plan.a0)
+        # Pivot must lie inside the island's UV0 triangle union.
+        tri_mask = _mask(pts * scale - (ox, oy), tw, th)
+        px_i, py_i = int(math.floor(piv[0] * scale)) - ox, int(math.floor(piv[1] * scale)) - oy
+        if not (0 <= px_i < tw and 0 <= py_i < th and tri_mask[py_i, px_i]):
+            continue
+        contour_quads = tuple(tuple(map_pt(u, v) for u, v in q) for q in spr_quads)
+        all_pts = [pt for q in contour_quads for pt in q]
+        radius = max(math.hypot(pt[0] - piv[0], pt[1] - piv[1]) for pt in all_pts)
+        if radius <= 1.0 or not _swept_disk_unchanged(st.post_needle_rgb, st.rgb, crop_s, scale, piv, radius):
+            continue
+        ys_op, xs_op = np.nonzero(sprite[..., 3] >= _NEEDLE_ALPHA_CUTOFF)
+        rt_corners = (
+            map_pt(float(xs_op.min()), float(ys_op.min())),
+            map_pt(float(xs_op.max()) + 1.0, float(ys_op.min())),
+            map_pt(float(xs_op.max()) + 1.0, float(ys_op.max()) + 1.0),
+            map_pt(float(xs_op.min()), float(ys_op.max()) + 1.0),
+        )
+        used = np.unique(triangles)
+        uv_norm = np.column_stack(
+            ((xy[used, 0] * scale - ox + dst[0]) / _SIZE, (xy[used, 1] * scale - oy + dst[1]) / _SIZE)
+        )
+        return _SpeedNeedleIsland(
+            section=section,
+            subsection=sub,
+            selected=selected,
+            orig_xy=xy[used],
+            uv=uv_norm,
+            scale=scale,
+            pixels=st.rgb,
+            dst_x=dst[0],
+            dst_y=dst[1],
+            max_speed_ms=plan.max_speed_ms,
+            a0=plan.a0,
+            a1=plan.a1,
+            pivot_canvas=piv,
+            rt_corners=rt_corners,
+            contour_quads=contour_quads,
+            main_colour=main_col,
+            target_name=plan.target_name,
+        )
+    return None
+
+
+def _speed_needle_island(
+    page, resolve, fonts, all_fonts, plan, xy, triangles, *, section, sub, selected, occupied, right_limit
+) -> _SpeedNeedleIsland | None:
+    try:
+        return _speed_needle_island_inner(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            plan,
+            xy,
+            triangles,
+            section=section,
+            sub=sub,
+            selected=selected,
+            occupied=occupied,
+            right_limit=right_limit,
+        )
+    except (KeyError, ValueError, OverflowError, IndexError, struct.error):
+        return None
+
+
+def _find_speed_needle_island(
     page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit
+) -> _SpeedNeedleIsland | None:
+    plan = _parse_analog_speed(page)
+    if plan is None or not unclaimed:
+        return None
+    occupied: list[tuple[int, int, int, int]] = []
+    if static_hit is not None:
+        sh, sw = static_hit.pixels.shape[:2]
+        occupied.append((0, 0, ((sw + 3) // 4) * 4, ((sh + 3) // 4) * 4))
+    if speed_hit is not None:
+        ch, cw = speed_hit.comp_pixels.shape[:2]
+        occupied.append(
+            (
+                speed_hit.comp_dst_x,
+                speed_hit.comp_dst_y,
+                speed_hit.comp_dst_x + ((cw + 3) // 4) * 4,
+                speed_hit.comp_dst_y + ((ch + 3) // 4) * 4,
+            )
+        )
+    hit: _SpeedNeedleIsland | None = None
+    for section, sub, selected, xy, sel_tris in unclaimed:
+        ndata = _speed_needle_island(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            plan,
+            xy,
+            sel_tris,
+            section=section,
+            sub=sub,
+            selected=selected,
+            occupied=occupied,
+            right_limit=right_limit,
+        )
+        if ndata is not None:
+            if hit is not None:
+                return None
+            hit = ndata
+    return hit
+
+
+def _speed_needle_plane(
+    section: carbin.Section, isl: _SpeedNeedleIsland
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Verify strict 3D planarity and exact planar UV->3D affine mapping for a 2D speedo needle island."""
+    if not any(getattr(sub, "_source_sub", sub) is isl.subsection for sub in section.subsections):
+        return None
+    orig_indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    used_verts = np.unique(orig_indices[isl.selected])
+    if len(used_verts) != len(isl.orig_xy) or len(used_verts) < 3:
+        return None
+    pos3 = np.asarray([section.lod0_vertices[int(vi)].position for vi in used_verts], dtype=float)
+    if not _is_planar_3d(pos3):
+        return None
+    a_mat = np.column_stack((isl.orig_xy, np.ones(len(isl.orig_xy), dtype=float)))
+    coef, _, _, _ = np.linalg.lstsq(a_mat, pos3, rcond=None)
+    if float(np.linalg.norm(a_mat @ coef - pos3, axis=1).max()) > _PLANAR_MAX_DEV_M:
+        return None
+    n_cross = np.cross(coef[0], coef[1])
+    if float(np.linalg.norm(n_cross)) <= 1e-9:
+        return None
+    return coef, pos3.mean(axis=0), n_cross
+
+
+def _needle_contour_section(
+    contour_quads: tuple[tuple[tuple[float, float], ...], ...],
+    colour: tuple[int, int, int, int],
+    map_3d,
+    towards_eye: tuple[float, float, float],
+    version: int,
+) -> carbin.Section:
+    """Build a single-colour contoured double-sided needle carbin.Section for mats.needles."""
+    pool: list[carbin.Vertex] = []
+    idx: list[int] = []
+    for q in contour_quads:
+        base = len(pool)
+        for cx, cy in q:
+            pool.append(carbin.Vertex(map_3d(cx, cy), (0.0, 0.0), (0.0, 0.0), towards_eye, bytes(8)))
+        idx.extend((base, base + 1, base + 2, base, base + 2, base + 3))
+        idx.extend((base, base + 2, base + 1, base, base + 3, base + 2))
+    sub = carbin.SubSection("dsf_needle", 0, 4, (0.0, 1.0, 0.0, 1.0) * 2, idx)
+    sub.needle_rgba = colour
+    zero = (0.0, 0.0, 0.0)
+    return carbin.Section("speed_min", zero, zero, zero, pool, pool, [sub], version)
+
+
+def _build_speed_needle_dict(
+    section: carbin.Section, isl: _SpeedNeedleIsland, eye: tuple[float, float, float] | tuple
+) -> tuple[dict, carbin.Section] | None:
+    plane = _speed_needle_plane(section, isl)
+    if plane is None:
+        return None
+    coef, centre, n_cross = plane
+    n_unit = n_cross / float(np.linalg.norm(n_cross))
+    if len(eye) == 3 and all(math.isfinite(c) for c in eye):
+        eye_dir = np.asarray(eye, dtype=float) - centre
+        towards = n_unit if float(np.dot(n_unit, eye_dir)) >= 0.0 else -n_unit
+    else:
+        # Forza cabin faces +z toward the driver.
+        towards = n_unit if n_unit[2] >= 0.0 else -n_unit
+    towards_t = (float(towards[0]), float(towards[1]), float(towards[2]))
+    # Positive WPF RotateTransform.Angle turns +e_x toward +e_y (right-handed about n_cross).
+    # DSF gauge normal = -towards_t (into the dash); reverse=True flips that axis.
+    axis_sign = 1.0 if float(np.dot(n_cross, -towards)) > 0.0 else -1.0
+    reverse = bool(axis_sign * (isl.a1 - isl.a0) < 0.0)
+    top_mph = isl.max_speed_ms * _MPH_PER_MS
+    per_unit = abs(isl.a1 - isl.a0) / top_mph
+
+    def map_3d(cx: float, cy: float, lift: float = 0.0) -> tuple[float, float, float]:
+        p = cx * coef[0] + cy * coef[1] + coef[2] + lift * towards
+        return (float(p[0]), float(p[1]), float(p[2]))
+
+    lift = digital_dash.NEEDLE_LIFT
+    needle_dict = {
+        "family": "speed",
+        "patch": SimpleNamespace(towards_eye=towards_t),
+        "pivot": isl.pivot_canvas,
+        "pivot3d": map_3d(*isl.pivot_canvas, 0.0),
+        "rt": list(isl.rt_corners),
+        "corners": [map_3d(cx, cy, lift) for cx, cy in isl.rt_corners],
+        "colour": isl.main_colour,
+        "per_unit": per_unit,
+        "rest_deg": 0.0,
+        "reverse": reverse,
+        "top": top_mph,
+    }
+    rest_sec = _needle_contour_section(
+        isl.contour_quads, isl.main_colour, lambda x, y: map_3d(x, y, lift), towards_t, section.version
+    )
+    return needle_dict, rest_sec
+
+
+def _bind_speed_needle_face(
+    sections: list,
+    isl: _SpeedNeedleIsland,
+    rgba: np.ndarray,
+    quads: list,
+    removed: dict[tuple[int, int], np.ndarray],
+) -> tuple[int, carbin.Section | None]:
+    found = _locate_island(sections, isl)
+    if found is None:
+        return 0, None
+    si, ui = found
+    section = sections[si]
+    sub = section.subsections[ui]
+    if _speed_needle_plane(section, isl) is None:
+        return 0, None
+    indices = np.asarray(isl.subsection.indices).reshape(-1, 3)
+    vertices = np.unique(indices[isl.selected])
+    visible = np.asarray(sub.indices).reshape(-1, 3)
+    keep = np.isin(visible[:, 0], vertices)
+    if not keep.any():
+        return 0, None
+    prev = removed.get((si, ui))
+    removed[si, ui] = keep if prev is None else (prev | keep)
+    chosen = visible[keep]
+    used, local = np.unique(chosen, return_inverse=True)
+    corners = [section.lod0_vertices[i].position for i in used]
+    quads.append(
+        digital_dash.Quad(
+            corners,
+            isl.uv[np.searchsorted(vertices, used)],
+            digital_dash.STATIC,
+            local.reshape(-1, 3).tolist(),
+            single_sided=True,
+        )
+    )
+    h, w = isl.pixels.shape[:2]
+    rgba[isl.dst_y : isl.dst_y + h, isl.dst_x : isl.dst_x + w, :3] = isl.pixels
+    return len(chosen), section
+
+
+def _find_tach_group(
+    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
 ) -> _TachGroup | None:
     tach_plan = _parse_tach_plan(page)
     if tach_plan is None or not unclaimed:
@@ -4147,6 +4888,8 @@ def _find_tach_group(
         reserved_y = max(reserved_y, ((static_hit.pixels.shape[0] + 3) // 4) * 4)
     if speed_hit is not None:
         reserved_y = max(reserved_y, ((speed_hit.comp_dst_y + speed_hit.comp_pixels.shape[0] + 3) // 4) * 4)
+    if speed_needle_hit is not None:
+        reserved_y = max(reserved_y, ((speed_needle_hit.dst_y + speed_needle_hit.pixels.shape[0] + 3) // 4) * 4)
     for max_scale in (1.0, 0.5):
         matched = []
         for item in unclaimed:
@@ -4243,6 +4986,7 @@ class Panel:
     static: _StaticIsland | None = None
     gears: tuple[_GearIsland, ...] = ()
     speed: _SpeedIsland | None = None
+    speed_needle: _SpeedNeedleIsland | None = None
     tach: _TachGroup | None = None
 
     @property
@@ -4254,24 +4998,50 @@ class Panel:
         return self.static.image if self.static is not None else None
 
     def provides(self, static_sections: dict[str, carbin.Section]) -> tuple[str, ...]:
-        """Return live gauge readouts this panel provides (checked before VO3D p605 patching)."""
-        if self.speed is None:
-            return ()
-        section = static_sections.get(self.speed.section)
+        """Return live digital-digit gauge readouts this panel provides (checked before VO3D p605 patching)."""
+        if self.speed is not None:
+            section = static_sections.get(self.speed.section)
+            if (
+                section is not None
+                and any(getattr(sub, "_source_sub", sub) is self.speed.subsection for sub in section.subsections)
+                and _slice_speed_island(section, self.speed) is not None
+            ):
+                return ("speed",)
+        return ()
+
+    def bind_gauges(self, fit) -> None:
+        """Bind any live 2D AnalogSpeed needle into `fit.gauges` / `fit.calibration` via `dash_needles`."""
+        if self.speed_needle is None or "speed" in fit.gauges:
+            return
+        section = fit.static.get(self.speed_needle.section)
         if section is None:
-            return ()
-        if not any(getattr(sub, "_source_sub", sub) is self.speed.subsection for sub in section.subsections):
-            return ()
-        return ("speed",) if _slice_speed_island(section, self.speed) is not None else ()
+            return
+        built = _build_speed_needle_dict(section, self.speed_needle, fit.eye)
+        if built is None:
+            return
+        needle_dict, rest_sec = built
+        from dsfforza.convert.cockpit.displays import dash_needles
+
+        (g, cal) = dash_needles(SimpleNamespace(needles=[needle_dict]), section.version)[0]
+        g = replace(g, rest=rest_sec)
+        cal.source = _NEEDLE_SOURCE
+        fit.gauges["speed"] = g
+        fit.calibration["speed"] = cal
+
+    def _speed_needle_active(self, fit) -> bool:
+        if self.speed_needle is None or "speed" in getattr(fit, "unturned", ()):
+            return False
+        return "speed" in fit.gauges and getattr(fit.calibration.get("speed"), "source", None) == _NEEDLE_SOURCE
 
     def bind(self, fit, sections, *, vo3d_data: bytes | None = None):
         """Move only surviving faces of verified islands to the digital draw."""
         active_gears = self.gears if (self.gears and _valid_dsf_gearbox(vo3d_data)) else ()
+        active_needle = self.speed_needle if self._speed_needle_active(fit) else None
         islands: list[_StaticIsland | _GearIsland] = [
             *([self.static] if self.static is not None else []),
             *active_gears,
         ]
-        if not islands and self.speed is None and self.tach is None:
+        if not islands and self.speed is None and active_needle is None and self.tach is None:
             return fit
         rgba = np.full((_SIZE, _SIZE, 4), 255, np.uint8)
         quads = []
@@ -4316,6 +5086,16 @@ class Panel:
                 gear_tris += len(chosen)
                 bound_gears.append((isl, len(chosen)))
         speed_tris = _bind_speed(sections, self.speed, rgba, quads, removed) if self.speed is not None else 0
+        needle_tris, needle_sec = (
+            _bind_speed_needle_face(sections, active_needle, rgba, quads, removed)
+            if active_needle is not None
+            else (0, None)
+        )
+        plan_needles: list[dict] = []
+        if needle_tris and active_needle is not None and needle_sec is not None:
+            built = _build_speed_needle_dict(needle_sec, active_needle, fit.eye)
+            if built is not None:
+                plan_needles.append(built[0])
         tach_tris, bound_tach_islands, tach_tracks, tach_layers = (
             _bind_tach(sections, self.tach, rgba, quads, removed) if self.tach is not None else (0, 0, [], [])
         )
@@ -4323,16 +5103,24 @@ class Panel:
             return fit
         _strip_moved_faces(sections, removed)
         plan = digital_dash.DigitalPlan(
-            _SIZE, _SIZE, bytearray(rgba.tobytes()), quads, tracks=tach_tracks, layers=tach_layers
+            _SIZE,
+            _SIZE,
+            bytearray(rgba.tobytes()),
+            quads,
+            needles=plan_needles,
+            tracks=tach_tracks,
+            layers=tach_layers,
         )
         report = _build_report(
             self.static,
             bound_gears,
             self.speed,
+            active_needle if needle_tris else None,
             self.tach,
             static_tris,
             gear_tris,
             speed_tris,
+            needle_tris,
             tach_tris,
             bound_tach_islands,
         )
@@ -4340,7 +5128,7 @@ class Panel:
             fit,
             digital_plan=plan,
             digital_displays=report,
-            digital=fit.digital + static_tris + gear_tris + speed_tris + tach_tris,
+            digital=fit.digital + static_tris + gear_tris + speed_tris + needle_tris + tach_tris,
         )
 
 
@@ -4374,16 +5162,18 @@ def _build_report(
     static: _StaticIsland | None,
     bound_gears: list[tuple[_GearIsland, int]],
     speed: _SpeedIsland | None,
+    speed_needle: _SpeedNeedleIsland | None,
     tach: _TachGroup | None,
     static_tris: int,
     gear_tris: int,
     speed_tris: int,
+    needle_tris: int,
     tach_tris: int,
     bound_tach_islands: int,
 ) -> dict:
     parts = []
     provides: list[str] = []
-    report: dict = {"triangles": static_tris + gear_tris + speed_tris + tach_tris, "provides": provides}
+    report: dict = {"triangles": static_tris + gear_tris + speed_tris + needle_tris + tach_tris, "provides": provides}
     if static_tris and static is not None:
         parts.append("FH4 static markings")
         report["image"] = static.image
@@ -4408,6 +5198,18 @@ def _build_report(
             "digit_scale": round(speed.digit_scale, 5),
             "slant_em": round(speed.slant_em, 5),
             "triangles": speed_tris,
+        }
+    if needle_tris and speed_needle is not None:
+        parts.append("FH4 AnalogSpeed live needle")
+        report["needles"] = ["speed"]
+        if "speed" not in provides:
+            provides.append("speed")
+        report["speed_needle_island"] = {
+            "target": speed_needle.target_name,
+            "scale": speed_needle.scale,
+            "max_speed_mph": round(speed_needle.max_speed_ms * _MPH_PER_MS, 2),
+            "sweep_deg": round(speed_needle.a1 - speed_needle.a0, 2),
+            "triangles": needle_tris,
         }
     if tach_tris and tach is not None:
         parts.append("FH4 live tach LEDs")
@@ -4499,6 +5301,14 @@ def _safe_panel(page, resolve, capture, xy, sel_tris):
         return None
 
 
+def _drop_claimed(unclaimed: list, hit) -> list:
+    return [
+        item
+        for item in unclaimed
+        if not (item[0] == hit.section and item[1] is hit.subsection and np.array_equal(item[2], hit.selected))
+    ]
+
+
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     static_hit: _StaticIsland | None = None
     ambiguous_static = False
@@ -4537,18 +5347,17 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     right_limit = min((g.col_x for g in gear_hits), default=_SIZE)
     speed_hit = _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit)
     if speed_hit is not None:
-        unclaimed = [
-            item
-            for item in unclaimed
-            if not (
-                item[0] == speed_hit.section
-                and item[1] is speed_hit.subsection
-                and np.array_equal(item[2], speed_hit.selected)
-            )
-        ]
+        unclaimed = _drop_claimed(unclaimed, speed_hit)
         right_limit = min(c.col_x for c in speed_hit.columns)
-    tach_group = _find_tach_group(page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit)
-    return static_hit, tuple(gear_hits), speed_hit, tach_group
+    speed_needle_hit = _find_speed_needle_island(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, right_limit
+    )
+    if speed_needle_hit is not None:
+        unclaimed = _drop_claimed(unclaimed, speed_needle_hit)
+    tach_group = _find_tach_group(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+    )
+    return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_group
 
 
 def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
@@ -4586,9 +5395,17 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
             raw_cap = _swatch(ns, z.read(cap_key), 19)[:, :, 0]
             if raw_cap.shape in ((720, 1280), (360, 640)):
                 capture = raw_cap
-        static_hit, gear_hits, speed_hit, tach_group = _find_islands(page, resolve, capture, fonts, all_fonts, meshes)
+        static_hit, gear_hits, speed_hit, speed_needle_hit, tach_group = _find_islands(
+            page, resolve, capture, fonts, all_fonts, meshes
+        )
     except (ValueError, KeyError, OverflowError, IndexError, ET.ParseError, struct.error):
         return None
-    if static_hit is None and not gear_hits and speed_hit is None and tach_group is None:
+    if static_hit is None and not gear_hits and speed_hit is None and speed_needle_hit is None and tach_group is None:
         return None
-    return Panel(static=static_hit, gears=gear_hits, speed=speed_hit, tach=tach_group)
+    return Panel(
+        static=static_hit,
+        gears=gear_hits,
+        speed=speed_hit,
+        speed_needle=speed_needle_hit,
+        tach=tach_group,
+    )
