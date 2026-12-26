@@ -939,7 +939,11 @@ void end_frame(IFace dev)
         }
         release(g_scene_rt);
         g_scene_rt = nullptr;
-        logf("end dump f=%lu draws=%d", g_frame, g_frame_draws);
+        if (g_scenario) {
+            logf("end dump f=%lu draws=%d cap=%lu", g_frame, g_frame_draws, g_draw_cap);
+        } else {
+            logf("end dump f=%lu draws=%d", g_frame, g_frame_draws);
+        }
         fflush(g_log);
         if (g_bloom || g_scenario) {
             // A post readback on a VM can outlast the interval. Leave the
