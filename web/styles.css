@@ -842,7 +842,7 @@ progress::-moz-progress-bar { background: var(--gold); }
 .model-stage p { max-width: 60ch; overflow-wrap: anywhere; padding: 16px; color: var(--text); }
 .model-toolbar { flex-wrap: wrap; }
 .model-toolbar [role=group] { display: flex; gap: 5px; flex-wrap: wrap; }
-#model-viewer:has(.model-colours:not([hidden])) .model-stage {
+#model-viewer:has(.model-toolbar:not([hidden]) .model-colours:not([hidden])) .model-stage {
   height: clamp(200px, min(60vw, 100dvh - 320px), 620px);
 }
 .model-colours {
@@ -878,7 +878,11 @@ progress::-moz-progress-bar { background: var(--gold); }
 .model-swatches input.metallic { background-image: linear-gradient(135deg, transparent 25%, #ffffff4d 48%, transparent 70%); }
 .model-swatches input:hover { border-color: white; }
 .model-swatches input:checked { box-shadow: 0 0 0 2px #151719, 0 0 0 4px var(--gold); }
-.model-swatches input:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+.model-swatches input:focus-visible {
+  outline: 2px solid white;
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 5px #151719, 0 0 0 2px #151719, 0 0 0 4px var(--gold);
+}
 .model-toolbar [aria-pressed=true] { color: var(--gold); border-color: var(--gold); }
 #model-help { flex-basis: 100%; font-size: 12px; }
 @media (max-width: 720px) {

@@ -51,8 +51,10 @@ function controls(canvas, dialog, renderer, signal) {
     input.checked = true;
     // Keep keyboard selection visible within a large palette, without
     // scrolling the dialog or moving focus off the canvas.
-    if (input.offsetTop < panel.scrollTop) panel.scrollTop = input.offsetTop;
-    const bottom = input.offsetTop + input.offsetHeight;
+    const margin = parseFloat(getComputedStyle(input).scrollMarginTop);
+    const top = input.offsetTop - margin;
+    if (top < panel.scrollTop) panel.scrollTop = top;
+    const bottom = input.offsetTop + input.offsetHeight + margin;
     if (bottom > panel.scrollTop + panel.clientHeight) panel.scrollTop = bottom - panel.clientHeight;
     colours.querySelector(".model-colour").textContent = `${i + 1} / ${swatches.length} · ${finish(i)}`;
     redraw();
