@@ -21,22 +21,35 @@ export function unpackModel(bytes) {
   return { bounds, vertexCount, materials, palette, vertices: payload.subarray(0, vertexBytes), payload };
 }
 
+// gui_assets.render_car uses car_render.VANILLA_CAMERA. _View measures
+// positive yaw towards -X (the car's right), opposite our orbit control.
+export const garageView = {
+  yaw: -36.5 * Math.PI / 180, pitch: 13 * Math.PI / 180, lengths: 1.3,
+};
+
 // DSF coordinates are +Y up, +Z forward. Fit every corner of the bounding
 // box to the perspective frustum, reserving a small margin for the viewer UI.
-export function camera([lo, hi], aspect, { yaw, pitch, zoom }) {
+export function camera([lo, hi], aspect, { yaw, pitch, zoom, lengths }) {
   const centre = hi.map((x, i) => (x + lo[i]) / 2);
   const half = hi.map((x, i) => (x - lo[i]) / 2);
   const radius = Math.hypot(...half);
   if (!(radius > 0)) throw new Error("Empty model bounds.");
   const c = Math.cos(yaw), s = Math.sin(yaw), h = Math.cos(pitch), v = Math.sin(pitch);
   const eye = [s * h, v, c * h], right = [c, 0, -s], up = [-s * v, h, -c * v];
-  const focal = 1 / Math.tan(15 * Math.PI / 180); // 30 degree vertical field of view
+  // Keep the garage eye fixed across aspect ratios. Change only the
+  // framing. The individual inspection presets retain their 30 degree FOV.
+  const fixedDistance = lengths != null;
+  let distance = fixedDistance ? lengths * 2 * Math.max(...half) : 0;
+  let focal = fixedDistance ? Infinity : 1 / Math.tan(15 * Math.PI / 180);
   const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
-  let distance = 0;
   for (let i = 0; i < 8; i++) {
     const p = half.map((x, j) => i & (1 << j) ? x : -x);
     const span = Math.max(Math.abs(dot(right, p)) / aspect, Math.abs(dot(up, p)));
-    distance = Math.max(distance, dot(eye, p) + span * focal / 0.90);
+    if (fixedDistance) {
+      if (span > 0) focal = Math.min(focal, (distance - dot(eye, p)) * 0.90 / span);
+    } else {
+      distance = Math.max(distance, dot(eye, p) + span * focal / 0.90);
+    }
   }
   const near = Math.max(radius / 100, distance - radius), far = distance + radius;
   return { centre, eye, right, up, distance, projection: [

@@ -28,6 +28,7 @@ come from the original `Install/dngvehicles.sp` in that folder.
 An outdated car plugin can block installation. You can still use the
 viewer without updating the plugin.
 
+The opening view matches the garage thumbnail's angle and perspective.
 Drag to orbit, scroll or pinch to zoom, and Shift-drag to pan. Use the
 camera buttons for orthogonal directions, **Wireframe** to see triangle
 edges and **Reset view** to return to the starting angle. With the canvas

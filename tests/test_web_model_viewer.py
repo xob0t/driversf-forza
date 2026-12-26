@@ -1,10 +1,12 @@
 """Exercise the viewer's wire format and read-only browser worker without a GPU or game."""
 
+import json
 import shutil
 import subprocess
 import unittest
 
 from dsfforza import REPO
+from dsfforza.game import car_render
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js required for Web Builder module tests")
@@ -49,6 +51,63 @@ for (const aspect of [0.45, 1, 2.5]) {
     }
   }
 }
+""")
+
+    def test_garage_view_matches_picture_camera(self):
+        bounds = [[-1.1, -0.2, -2.0], [1.0, 1.4, 2.5]]
+        view = car_render._View(None, car_render.VANILLA_CAMERA, 900, 480, box=bounds)
+        expected = {
+            "bounds": bounds,
+            "eye": view.eye.tolist(),
+            "right": view.right.tolist(),
+            "up": view.up.tolist(),
+        }
+        self.run_module(
+            "const expected = "
+            + json.dumps(expected)
+            + """
+import assert from "node:assert/strict";
+import { camera, garageView } from "./web/model-renderer.js";
+const dot = (a,b) => a.reduce((s,x,i) => s + x*b[i], 0);
+const close = (a,b) => a.forEach((x,i) => assert(Math.abs(x-b[i]) < 1e-10));
+for (const aspect of [0.45, 1, 2.5]) {
+  const cam = camera(expected.bounds, aspect, {...garageView,zoom:1});
+  close(cam.centre.map((x,i) => x + cam.eye[i]*cam.distance), expected.eye);
+  close(cam.right,expected.right);
+  close(cam.up,expected.up);
+  for (let i=0; i<8; i++) {
+    const p = cam.centre.map((x,j) => expected.bounds[(i >> j) & 1][j] - x);
+    const z = cam.distance - dot(cam.eye,p);
+    assert(Math.abs(dot(cam.right,p)*cam.projection[0]) <= z);
+    assert(Math.abs(dot(cam.up,p)*cam.projection[1]) <= z);
+  }
+}
+"""
+        )
+
+    def test_unlit_keeps_transparency_and_skips_reflections(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { createRenderer, garageView } from "./web/model-renderer.js";
+const kinds = ["paint","trim_alpha","optics_mul","optics_refl","glass"];
+const materials = kinds.map((kind,i) => ({kind,first:i*3,count:3,colour:[1,1,1],shading:{},optics:{}}));
+const header = new TextEncoder().encode(JSON.stringify({
+  bounds:[[-1,0,-2],[1,1,2]],vertexCount:15,materials,
+}));
+const bytes = new Uint8Array(4 + header.length + 15*36);
+new DataView(bytes.buffer).setUint32(0,header.length,true);
+bytes.set(header,4);
+const frames = [];
+// Record only the mode uniform and the draw order. Other GL calls are inert.
+const gl = new Proxy({
+  NO_ERROR:0, getError:()=>0, getShaderParameter:()=>true, getProgramParameter:()=>1,
+  getActiveUniform:()=>({name:"unlit"}), getUniformLocation:(_,name)=>name,
+  uniform1i(name,value) { if (name==="unlit") frames.push([value]); },
+  drawArrays(_,first) { frames.at(-1).push(kinds[first/3]); },
+}, {get:(o,k) => o[k] ?? (()=>{})});
+const renderer = createRenderer({width:900,height:480,getContext:()=>gl},bytes);
+for (const unlit of [false,true,false]) renderer.render({...garageView,zoom:1,pan:[0,0],unlit});
+assert.deepEqual(frames,[[false,...kinds],[true,"paint","trim_alpha","optics_mul","glass"],[false,...kinds]]);
 """)
 
     def test_shader_failure_releases_context(self):
