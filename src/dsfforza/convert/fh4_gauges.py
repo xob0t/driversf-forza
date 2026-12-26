@@ -5239,6 +5239,48 @@ def _backing_camera_eyes(eye_or_fit, vo3d_data: bytes | None) -> tuple[np.ndarra
     return eye, tuple(extras)
 
 
+def _slab_bevel_planes(
+    corners: tuple[np.ndarray, np.ndarray, np.ndarray],
+    side_normals: list[np.ndarray],
+    side_pads: list[float],
+    eye: np.ndarray,
+    extra_eyes: tuple[np.ndarray, ...],
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Corner bevel planes whenever an offset corner miter exceeds the right-angle miter sqrt(2)*pad:
+    - both adjacent edges expanded: angle < 90 deg (dot(sn_prev, sn_next) < 0)
+    - one adjacent edge expanded:   angle < 45 deg (dot(sn_prev, sn_next) < -sqrt(1/2))
+    Clamps unbounded spikes on sliver display triangles (e.g. POR_911TurboS_14) to <= pad while
+    preserving the full Minkowski quantization + camera radius around every display vertex."""
+    bevel_origins: list[np.ndarray] = []
+    bevel_normals: list[np.ndarray] = []
+    for k in range(3):
+        prev_i = (k - 1) % 3
+        p_prev, p_next = side_pads[prev_i], side_pads[k]
+        if p_prev <= 0.0 and p_next <= 0.0:
+            continue
+        sn_prev, sn_next = side_normals[prev_i], side_normals[k]
+        dot_sn = float(np.dot(sn_prev, sn_next))
+        limit = 0.0 if (p_prev > 0.0 and p_next > 0.0) else -_BACKING_FACE_COS_MIN
+        if dot_sn >= limit:
+            continue
+        b = sn_prev + sn_next
+        bl = float(np.linalg.norm(b))
+        if bl <= _BACKING_MIN_AREA_M2:
+            continue
+        b /= bl
+        b_pad = max(p_prev, p_next)
+        dv = corners[k]
+        for ek in extra_eyes:
+            ray = dv - ek
+            rl = float(np.linalg.norm(ray))
+            if rl > _BACKING_F32_TOL:
+                p_back = dv + (_BACKING_SLAB_DEPTH / rl) * ray
+                b_pad = max(b_pad, -float(np.dot(p_back - eye, b)))
+        bevel_origins.append(eye - b_pad * b)
+        bevel_normals.append(b)
+    return bevel_origins, bevel_normals
+
+
 def _tri_backing_slab(
     d0: np.ndarray,
     d1: np.ndarray,
@@ -5277,6 +5319,7 @@ def _tri_backing_slab(
     q_side_pad = _DSF_QUANT_PAIR * (1.0 + _BACKING_SLAB_DEPTH / (2.0 * eye_dist))
     side_origins = []
     side_normals = []
+    side_pads = []
     max_pad = q_side_pad
     for (va, vb, opp), expand in zip(((d0, d1, d2), (d1, d2, d0), (d2, d0, d1)), expand_edges, strict=True):
         sn = np.cross(vb - eye, va - eye)
@@ -5300,10 +5343,12 @@ def _tri_backing_slab(
             max_pad = max(max_pad, pad)
         side_origins.append(eye - pad * sn)
         side_normals.append(sn)
+        side_pads.append(pad)
+    bevel_origins, bevel_normals = _slab_bevel_planes((d0, d1, d2), side_normals, side_pads, eye, extra_eyes)
     o_front = d0 + (_BACKING_F32_TOL * cos_max) * dn
     o_back = d0 - (_BACKING_SLAB_DEPTH * cos_max) * dn
-    origins = np.array((*side_origins, o_front, o_back), dtype=np.float64)
-    normals = np.array((*side_normals, -dn, dn), dtype=np.float64)
+    origins = np.array((*side_origins, *bevel_origins, o_front, o_back), dtype=np.float64)
+    normals = np.array((*side_normals, *bevel_normals, -dn, dn), dtype=np.float64)
     box_pts = [d0, d1, d2]
     for ek in (eye, *extra_eyes):
         for dv in (d0, d1, d2):
@@ -5666,10 +5711,10 @@ class _BackingSectionPool:
                 ):
                     continue
                 if np.all(np.einsum("pc,pc->p", p - slab.origins, slab.normals) >= -_BACKING_F32_TOL):
-                    dn = slab.normals[4]
+                    dn = slab.normals[-1]
                     denom = -float(np.dot(u_ray, dn))
                     if denom > _F32_EPS:
-                        needed = (float(np.dot(p - slab.origins[4], dn)) + 2.0 * _BACKING_F32_TOL) / denom
+                        needed = (float(np.dot(p - slab.origins[-1], dn)) + 2.0 * _BACKING_F32_TOL) / denom
                         shift = max(shift, needed)
             shifted = p + shift * u_ray
         else:

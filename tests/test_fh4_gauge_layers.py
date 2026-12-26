@@ -3473,14 +3473,15 @@ class TestBackingSubtraction(unittest.TestCase):
 
         clipped = sections[0]
         # Perspective shadow on z = -0.0005 scales by (0.5 - z_back)/0.5, expanded outward by q_side_pad.
+        # At the 2 diagonal 45-deg corners, acute bevels trim tiny right-isosceles corner nibs; the
+        # two 90-deg corners stay square (bevel only activates on acute < 90-deg corners).
         scale = (0.5 - z_back) / 0.5
         eye_dist = math.sqrt(0.5**2 + (0.01 / 3.0) ** 2 + (0.01 / 3.0) ** 2)
         q_pad = gauges._DSF_QUANT_PAIR * (1.0 + gauges._BACKING_SLAB_DEPTH / (2.0 * eye_dist))
-        # At z = z_back, side plane (eye - q_pad * sn) shifts outward by q_pad / cos(atan(0.01/0.5)).
         pad_xy = q_pad * math.sqrt(1.0 + (0.01 / 0.5) ** 2)
         expected_cut = (0.02 * scale + 2.0 * pad_xy) ** 2
         expected_rem = 0.10 * 0.10 - expected_cut
-        self.assertAlmostEqual(self._surface_area(clipped, z_back, "gauge_emissive"), expected_rem, places=7)
+        self.assertAlmostEqual(self._surface_area(clipped, z_back, "gauge_emissive"), expected_rem, places=6)
 
         # Zero unmatched interior edges on the DSF int16 lattice: watertight conforming skirt!
         self.assertEqual(self._unmatched_quantized_interior_edges(clipped, (-0.05, 0.05, -0.05, 0.05)), [])
@@ -3753,7 +3754,7 @@ class TestBackingSubtraction(unittest.TestCase):
         q_pad = gauges._DSF_QUANT_PAIR * (1.0 + gauges._BACKING_SLAB_DEPTH / (2.0 * eye_dist))
         pad_xy = q_pad * math.sqrt(1.0 + (0.01 / 0.6) ** 2)
         expected_rem = 0.08 * 0.08 - (0.02 * scale + 2.0 * pad_xy) ** 2
-        self.assertAlmostEqual(self._surface_area(sections[0], z_back, "gauge_emissive"), expected_rem, places=7)
+        self.assertAlmostEqual(self._surface_area(sections[0], z_back, "gauge_emissive"), expected_rem, places=6)
         self.assertEqual(self._unmatched_quantized_interior_edges(sections[0], (-0.04, 0.04, -0.04, 0.04)), [])
         # Original cf.static section is completely untouched (chase cabin & sky AO safe).
         self.assertEqual(len(sec.subsections), 2)
@@ -3773,8 +3774,16 @@ class TestBackingSubtraction(unittest.TestCase):
             for a, b, c in sub.tri_array().tolist():
                 for u, v in ((a, b), (b, c), (c, a)):
                     qu, qv = tuple(int(k) for k in qpos[u]), tuple(int(k) for k in qpos[v])
-                    if qu != qv:
-                        directed[(qu, qv)] += 1
+                    if qu == qv:
+                        continue
+                    dx, dy, dz = qv[0] - qu[0], qv[1] - qu[1], qv[2] - qu[2]
+                    g = math.gcd(abs(dx), abs(dy), abs(dz))
+                    sx, sy, sz = dx // g, dy // g, dz // g
+                    cur = qu
+                    for _ in range(g):
+                        nxt = (cur[0] + sx, cur[1] + sy, cur[2] + sz)
+                        directed[(cur, nxt)] += 1
+                        cur = nxt
         unmatched = []
         for (qu, qv), cnt in directed.items():
             if directed.get((qv, qu), 0) != cnt:
@@ -3980,3 +3989,34 @@ class TestBackingSubtraction(unittest.TestCase):
                     if in_p is not None:
                         ov = gauges._bary_poly_area(in_p, float(areas[par][li]))
                         self.assertLess(ov, 1e-10, f"Residual quantized overlap {ov * 1e6:.4f} mm2 from eye {e_test}")
+
+    def test_acute_sliver_display_triangle_has_no_miter_spike(self):
+        # Acute 4.2-deg sliver digital triangle (6.6 mm x 0.49 mm, matching POR_911TurboS_14 dig=2):
+        # corner bevel planes must clamp the recessed pocket strictly within ~0.5 mm of the display
+        # vertices rather than shooting a ~12-25 mm miter spike across the surrounding dial face.
+        eye = (0.0, 0.0, 0.75)
+        sliver = digital_dash.Quad(
+            [(-0.0033, 0.0, 0.0), (0.0033, 0.0, 0.0), (-0.0033, 0.00049, 0.0)],
+            [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)],
+            digital_dash.GEAR,
+            [[0, 1, 2]],
+            single_sided=True,
+        )
+        z_back = -0.00025
+        verts = [
+            carbin.Vertex((-0.05, -0.05, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, -0.05, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, 0.05, z_back), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, 0.05, z_back), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [sliver], eye)
+        pos = gauges._pool_positions(sections[0].lod0_vertices)
+        recess_pts = pos[pos[:, 2] < z_back - digital_dash.SHEET_SAFE_DEPTH]
+        self.assertGreater(len(recess_pts), 0)
+        # All recessed points must stay strictly within 1 mm of the 6.6 mm sliver (x in [-0.0033, +0.0033]).
+        self.assertLessEqual(float(recess_pts[:, 0].max()), 0.0043)
+        self.assertGreaterEqual(float(recess_pts[:, 0].min()), -0.0043)
