@@ -180,7 +180,10 @@ def recolour(constants: bytes, p: cr.Paint, registers: dict[str, int]) -> bytes:
         "g_fresnelpower": (p.power,),
     }
     for name, value in values.items():
-        ps[registers[name], : len(value)] = value
+        # GPCH 14 (also on some clean exteriors) fixes custom Fresnel
+        # power at one, so its CTAB has no register for that field.
+        if name in registers:
+            ps[registers[name], : len(value)] = value
     return bytes(data)
 
 

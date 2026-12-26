@@ -60,7 +60,7 @@ def test_world_texture_identified_by_frame_and_pointer():
 
 def test_palette_preserves_other_registers():
     constants = np.ones((256 + 224, 4), "<f4")
-    p = cr.Paint((0.25, 0.5, 0.75), (1, 1, 1), power=8, bias=0.25)
+    p = cr.Paint((0.25, 0.5, 0.75), (1, 1, 1), power=8, bias=0.25, reflection_power=3)
     names = (
         "g_hSecondSpecularIntensity",
         "g_hSecondSpecularPower",
@@ -75,6 +75,11 @@ def test_palette_preserves_other_registers():
     gp26 = dict(zip(names, (14, 15, 16, 17, 18, 21, 42, 43, 44)))
     decal = dict(zip(names, (36, 37, 31, 32, 33, 34, 39, 40, 38)))
     output = scene.recolour(constants.tobytes(), p, gp26)
+    fixed_power = gp26.copy()
+    del fixed_power["g_hCustomFresnelPower"]
+    fixed = np.frombuffer(scene.recolour(constants.tobytes(), p, fixed_power), "<f4").reshape(-1, 4)[256:]
+    assert np.all(fixed[18] == 1)
+    assert tuple(fixed[16]) == (*p.c2, 1)
     shifted = np.frombuffer(scene.recolour(constants.tobytes(), p, decal), "<f4").reshape(-1, 4)[256:]
     assert tuple(shifted[31]) == (*p.c2, 1)
     assert tuple(shifted[38:41, 0]) == (8, 0.25, 0.75)
