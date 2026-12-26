@@ -495,10 +495,12 @@ class App:
             return
         regions = None
         if not unpin:
+            from dsfforza.build import car_manager
+
             try:
-                regions = [int(x) for x in self.regions.get().replace(";", ",").split(",") if x.strip()]
-            except ValueError:
-                messagebox.showerror("Regions", "Regions are numbers 1 to 17, separated by commas.")
+                regions = car_manager.parse_regions(self.regions.get())
+            except ValueError as error:
+                messagebox.showerror("Regions", str(error))
                 return
         self.run(
             f"{'unpin' if unpin else 'pin'} {len(keys)} cars",

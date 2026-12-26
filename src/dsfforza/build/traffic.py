@@ -467,12 +467,16 @@ class TrafficControl:
                 del self.t["cars"][key]
 
     def pin(self, keys: list[str], regions: list[int] | None) -> None:
-        for r in regions or []:
-            if not 1 <= r <= 17:
-                raise SystemExit(f"region {r}: the game has regions 1 to 17")
+        """Pin cars to at least one region, or pass None to unpin them."""
+        if regions is not None:
+            if not regions:
+                raise SystemExit("Pin requires at least one region")
+            for r in regions:
+                if not 1 <= r <= 17:
+                    raise SystemExit(f"region {r}: the game has regions 1 to 17")
         for key in keys:
             entry = self.t["cars"].setdefault(key, {})
-            if regions:
+            if regions is not None:
                 entry["regions"] = sorted(set(regions))
             else:
                 entry.pop("regions", None)
