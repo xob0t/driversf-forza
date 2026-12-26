@@ -277,7 +277,7 @@ Presence across 150 vanilla interiors (147 with `cockpit.head_camera` eye z):
 
 | Window | With set | Without set |
 | --- | ---: | --- |
-| windscreen | 141 | 3 (161 smear-only; 1 exterior slot; 1 other) |
+| windscreen | 143 | 0 (161's sole interior pane `(2, 2)` is its hardtop rear window; its exterior windscreen `(0, 6)` has no interior `GLOBAL_Glass_LOD5` mesh; 6 interiors have no glass) |
 | rear window | 117 | 21 (10 smear-only, 11 exterior slot) |
 | side glass reaching or ahead of eye z | 267 | 19 (18 passenger-side on 17 cars, 15 smear-only, 3 exterior slot) |
 | side glass wholly behind eye z | 2 | 72 (66 exterior slot, 4 smear-only, 2 other) |
@@ -327,19 +327,23 @@ re-rank off `248 (0, 6)`. Confirmed in game via paired headless VM `-GlassLadder
 (`vm2-20261221-073353` before vs `vm2-20261221-073721` after on `FOR_GT40_66`, `KOE_CCX_06`,
 `PLY_Barracuda_68`, `BMW_30CSL_71`, `BMW_M3E30_91`: `stage=finished, crashed=False`).
 
-**Centreline-spanning windscreen selection (`host_kinds`, `_spans_centre`, #855):** Across all
-150 vanilla interiors (144 with glass, 6 without), every windscreen spans the car's `x = 0`
-longitudinal centreline (`min(x) < 0 < max(x)`): all 143 with `ov > 0` (`role=8`) plus `161
-(2, 2)` (`ov=0`, `x=[-0.45, +0.45]`). Picking the frontmost non-sideways window by `centre[2]`
+**Centreline-spanning forward-facing windscreen selection (`host_kinds`, `_spans_centre`, #855, #937):** Across all
+150 vanilla interiors (144 with glass, 6 without), all 143 interior windscreens (`ov > 0`, `role=8`) span the car's `x = 0`
+longitudinal centreline (`min(x) < 0 < max(x)`) and face forward (`normal.z >= +0.302`); `161 (2, 2)` (`ov=0`, `0.2774 m²`,
+`x=[-0.45, +0.45]`, `z=[-1.01, -0.79]`, `normal=(0, +0.675, -0.738)`) is the removable hardtop's **rear** window (its
+actual front windscreen is exterior `s9=(0, 6)`, `UPVH idx=16 role=8`, `0.5691 m²`, `z=[+0.06, +0.50]`, `normal=(0, +0.736, +0.677)`,
+with no interior `GLOBAL_Glass_LOD5` mesh). Picking the frontmost non-sideways window by `centre[2]`
 alone allowed one-sided `ov=0` glass pieces ahead of the windscreen — right headlight `216
 (10, 12)` (`role=51`, `x=[-0.80, -0.47]`, `cz=+1.823`) and spotlight/mirror `302 (0, 0)`
 (`role=38`, `x=[+0.79, +0.94]`, `cz=+0.711`) — to steal `kind="front"`, relegating the actual
 windscreens `216 (0, 3)` (`cz=+0.835`, `ov=586`) and `302 (0, 9)` (`cz=+0.648`, `ov=1,061`)
-into the `"rear"` donor pool. Restricting `host_kinds()`'s frontmost selection to
-centreline-spanning windows (falling back to all non-sideways windows if none span `x = 0`)
+into the `"rear"` donor pool, and mislabelled `161 (2, 2)` as `"front"`. Restricting `host_kinds()`'s
+and `_donor_sets_for_car()`'s frontmost selection to forward-facing (`normal.z > 0`)
+centreline-spanning windows (falling back to all forward-facing non-sideways windows if none span `x = 0`)
 restores `216 (0, 3)` and `302 (0, 9)` to `kind="front"` (donor pool `141 -> 143` front,
-`115 -> 113` rear; `0 / 215,734` identity-move drops across all 527 donors) while preserving
-`161 (2, 2)` as `kind="front"`. Roster survey (712 converted cached cockpits, 2,779 matched
+`115 -> 113` rear; `0 / 215,734` identity-move drops across all 527 donors) and classifies
+`161 (2, 2)` as `kind="rear"`, making `car=183` Mini Car 04 (`0.3587 m²`, `685` ov tris) the true
+smallest vanilla front windscreen. Roster survey (712 converted cached cockpits, 2,779 matched
 windows; 693 `lod0` non-stub, 2,699 windows): 9 cars / 9 windows change donor — 2 rear windows
 leave `216 (0, 3)` for genuine rear donors (`fm4/HON_NSXR_92` `glassr/rear` -> `230 (0, 20)`,
 `fm4/CHE_2_MonteCarloSS_11` `lexanr/rear` -> `192 (0, 23)`), and 7 windscreens switch from

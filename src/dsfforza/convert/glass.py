@@ -269,12 +269,6 @@ WINDSCREEN_OPEN_AREA = 0.3  # m2: smaller windscreens keep their whole surface
 CELL = 0.01  # occupancy grid of a window in its own plane (m)
 LIFT = 0.002  # cracks and shards sit this far inside the glass (m)
 MIN_WINDOW_AREA = 0.02  # smaller panes (and lamp covers) get the surface only
-# Smallest vanilla front windscreen in dngvehicles.sp (all 150 hosts): car=161
-# (Classic 10, s9=(2, 2), 0.910 x 0.320 m, 0.2774 m2, itself overlay-free; the
-# smallest overlay-bearing front donor is car=183 Mini Car 04 at 0.3587 m2).
-# Smaller front panes (Brooklands/GP aeroscreens, e.g. NAP_Railton_33 at 0.043 m2)
-# keep their surface intact without grafting a full-size windscreen overlay.
-MIN_WINDSCREEN_AREA = 0.2774
 RIM_BINS = 180  # directions round a window's centre in which its rim is measured (2 degrees each)
 SIDE_SPLIT = 0.2  # m: a vanilla side-glass record with triangles this far out on both sides holds two panes
 # Host crack and shard triangles that share a vertex move as one piece. Interior
@@ -1224,15 +1218,18 @@ def _spans_centre(tris) -> bool:
 
 def host_kinds(windows: list[HostWindow]) -> list[HostWindow]:
     """Set each host window's kind: "side" when it faces sideways (`HostWindow.sideways`);
-    of the others, the frontmost (largest centre z) spanning the car's `x = 0`
-    centreline is the windscreen ("front") and the rest are "rear" (falling back to
-    all non-sideways windows if none span `x = 0`). Vanilla interiors don't sit their
-    windscreen on a fixed side of z = 0 (on the 212 at z +1.0, on the 248 at -0.04),
-    so the order decides, not the sign; requiring `x = 0` excludes one-sided glass
+    of the forward-facing others (`w._axes[2][2] > 0`), the frontmost (largest centre z)
+    spanning the car's `x = 0` centreline is the windscreen ("front") and the rest are
+    "rear" (falling back to all forward-facing non-sideways windows if none span `x = 0`).
+    Vanilla interiors don't sit their windscreen on a fixed side of z = 0 (on the 212 at
+    z +1.0, on the 248 at -0.04), so the outward normal's z sign and order decide rather
+    than position sign: all 143 vanilla interior windscreens have `normal.z >= +0.302` and
+    span `x = 0`, whereas `161 (2, 2)` is a backward-facing hardtop rear window
+    (`z in [-1.01, -0.79]`, `normal.z = -0.738`; its exterior windscreen `(0, 6)` has no
+    interior `GLOBAL_Glass_LOD5` mesh). Requiring `x = 0` also excludes one-sided glass
     pieces ahead of the windscreen such as headlights (`216 (10, 12)`) and spotlight/
-    mirror glass (`302 (0, 0)`) while keeping overlay-free windscreens (`161 (2, 2)`,
-    #855)."""
-    ahead = [w for w in windows if not w.sideways]
+    mirror glass (`302 (0, 0)`, #855)."""
+    ahead = [w for w in windows if not w.sideways and w._axes[2][2] > 0]
     candidates = [w for w in ahead if _spans_centre(w._pane_tris())] or ahead
     front = max(candidates, key=lambda w: w.centre[2], default=None)
     for w in windows:
@@ -1415,6 +1412,37 @@ def donor_set(host: HostWindow) -> DonorSet | None:
     )
 
 
+def _mismatch_metrics(donor: DonorSet, rim: _Rim) -> tuple[float, float, float]:
+    """(rms_m, dropped_share, norm_rms): metre RMS corner move, share of corners
+    whose piece crosses the window's centre, and dimensionless RMS corner move
+    in the target pane's unit-box coordinates (`[-1, +1] x [-1, +1]`, matching
+    `_Rim.polar`, where 1 is the centre-to-rim half-extent along each axis).
+
+    For a corner at offset `(r_s, r_t)` from its piece centroid rotated by `phi`,
+    the mean squared unit-box move is `(ds / hs)^2 + (dt / ht)^2 +
+    (1 - cos phi) * r^2 * (1/hs^2 + 1/ht^2)` (with `r^2 = mean(r_s^2 + r_t^2)`).
+    When `norm_rms > 1`, moving the donor's rigid pieces displaces corners on
+    average by more than the target pane's own half-extent from rim to centre.
+    Leave-one-out across all 526 vanilla donors >= `MIN_WINDOW_AREA` in
+    `dngvehicles.sp` gives `0 / 526` over 1.0 (max front 0.192, rear 0.499,
+    side 0.635)."""
+    hrim = donor.rim
+    inv_hs2 = 1.0 / (rim.half[0] * rim.half[0])
+    inv_ht2 = 1.0 / (rim.half[1] * rim.half[1])
+    rot_scale = inv_hs2 + inv_ht2
+    total = squared = norm_sq = dropped = 0.0
+    for gs, gt, n, r2 in donor.pieces:
+        along, gp, turn = _carry(hrim, rim, (gs, gt))
+        ds = (gp[0] - rim.centre[0]) - (gs - hrim.centre[0])
+        dt = (gp[1] - rim.centre[1]) - (gt - hrim.centre[1])
+        one_minus_cos = 1.0 - math.cos(turn)
+        squared += n * (ds * ds + dt * dt + 2.0 * one_minus_cos * r2)
+        norm_sq += n * (ds * ds * inv_hs2 + dt * dt * inv_ht2 + one_minus_cos * r2 * rot_scale)
+        total += n
+        dropped += n * (along < 0)
+    return math.sqrt(squared / total), dropped / total, math.sqrt(norm_sq / total)
+
+
 def mismatch(donor: DonorSet, rim: _Rim) -> tuple[float, float]:
     """(RMS distance, metres, by which moving the donor's set onto a window with rim
     `rim` moves its crack and shard corners; share of the corners whose piece goes
@@ -1428,16 +1456,8 @@ def mismatch(donor: DonorSet, rim: _Rim) -> tuple[float, float]:
     nothing (0); a larger, smaller or differently shaped one moves the pieces with
     its rim and turns them with its aspect. Left-out pieces count with the move
     that takes them past the centre."""
-    hrim = donor.rim
-    total = squared = dropped = 0.0
-    for gs, gt, n, r2 in donor.pieces:
-        along, gp, turn = _carry(hrim, rim, (gs, gt))
-        ds = (gp[0] - rim.centre[0]) - (gs - hrim.centre[0])
-        dt = (gp[1] - rim.centre[1]) - (gt - hrim.centre[1])
-        squared += n * (ds * ds + dt * dt + 2.0 * (1.0 - math.cos(turn)) * r2)
-        total += n
-        dropped += n * (along < 0)
-    return math.sqrt(squared / total), dropped / total
+    rms, dropped, _ = _mismatch_metrics(donor, rim)
+    return rms, dropped
 
 
 class Donors:
@@ -1673,7 +1693,7 @@ def _arr_slot_axes(pane_pts, *, sideways: bool):
     down = -b_axis[1] if abs(b_axis[1]) > 0.2 else -b_axis[2]
     if down < 0:
         b_axis = (-b_axis[0], -b_axis[1], -b_axis[2])
-    return a_axis, b_axis
+    return a_axis, b_axis, normal
 
 
 def _arr_overlay_mask(uv_a):
@@ -1720,6 +1740,7 @@ def _build_donor_window_record(s9: tuple[int, int], pts_a, uv_a, ext_raw) -> dic
         sideways = _arr_is_sideways(pane_pts)
         side = _arr_compute_side(pts_a, sideways=sideways)
         matched_ext = _arr_match_ext(ext_raw, sideways=sideways, side=side) if ext_raw is not None else None
+    a_axis, b_axis, normal = _arr_slot_axes(pane_pts, sideways=sideways)
     return {
         "s9": s9,
         "pts": pts_a,
@@ -1729,6 +1750,8 @@ def _build_donor_window_record(s9: tuple[int, int], pts_a, uv_a, ext_raw) -> dic
         "ext": matched_ext,
         "sideways": sideways,
         "side": side,
+        "axes": (a_axis, b_axis),
+        "normal": normal,
         "centre_z": float(pts_a[:, :, 2].mean()),
     }
 
@@ -1762,7 +1785,7 @@ def _donor_sets_for_car(stream, int_vehc, car: int, ext_vehc) -> list[DonorSet]:
         )
         win_records.append(_build_donor_window_record(s9, pts_a, uv_a, ext_raw))
 
-    ahead = [r for r in win_records if not r["sideways"]]
+    ahead = [r for r in win_records if not r["sideways"] and r["normal"][2] > 0]
     cands = [r for r in ahead if _arr_spans_centre(r["pane_pts"])] or ahead
     front = max(cands, key=lambda r: r["centre_z"], default=None)
 
@@ -1771,7 +1794,7 @@ def _donor_sets_for_car(stream, int_vehc, car: int, ext_vehc) -> list[DonorSet]:
         if r["ov_count"] == 0 or r["side"] is None:
             continue
         kind = "side" if r["sideways"] else ("front" if r is front else "rear")
-        a_axis, b_axis = _arr_slot_axes(r["pane_pts"], sideways=r["sideways"])
+        a_axis, b_axis = r["axes"]
         non_ov, ext_m = r["pts"][~r["ov_mask"]], r["ext"]
         if len(non_ov) and ext_m is not None and len(ext_m):
             glass_pts = np.concatenate((non_ov, ext_m), axis=0)
@@ -1933,13 +1956,7 @@ class InteriorGlass:
         behind the driver's eye (on its exterior slot, _window)."""
         panes = self.panes()
         donors = self._match(
-            {
-                g: pane
-                for g, pane in panes.items()
-                if "/lamp/" not in g
-                and pane.area >= (MIN_WINDSCREEN_AREA if self.frames.slot(g) == "windscreen" else MIN_WINDOW_AREA)
-                and pane.rim
-            }
+            {g: pane for g, pane in panes.items() if "/lamp/" not in g and pane.area >= MIN_WINDOW_AREA and pane.rim}
         )
         out = []
         for group in sorted(self.items):
@@ -2099,8 +2116,11 @@ class InteriorGlass:
     def _match(self, panes: dict[str, _Pane]) -> dict[str, tuple[DonorSet, float]]:
         """Window group -> (the vanilla window whose cracks and shards it takes, the
         RMS move in metres): of the vanilla windows of its kind and side not yet
-        taken (_kind, Donors), the one whose set the move onto this window changes
-        least (mismatch). Pairs go best first, and each vanilla window to one window."""
+        taken (_kind, Donors) whose unit-box normalized RMS corner move does not
+        exceed 1.0 (`_mismatch_metrics`, so rigid transport does not displace
+        corners on average past the target pane's centre), the one whose set the
+        move onto this window changes least (mismatch). Pairs go best first, and
+        each vanilla window to one window."""
         pairs = []
         for group, pane in panes.items():
             kind = self._kind(group)
@@ -2108,7 +2128,9 @@ class InteriorGlass:
                 continue
             rim = _Rim(pane)
             for d in self.donors.candidates(*kind):
-                pairs.append((mismatch(d, rim)[0], group, -1 if d.car is None else d.car, d.s9, d))
+                rms, _, nrms = _mismatch_metrics(d, rim)
+                if nrms <= 1.0:
+                    pairs.append((rms, group, -1 if d.car is None else d.car, d.s9, d))
         out = {}
         for rms, group, _, _, d in sorted(pairs, key=lambda t: t[:4]):
             if group not in out and (d.car, d.s9) not in self.donors.taken:
@@ -2591,9 +2613,10 @@ def check(stream, kinds: dict, host: tuple | None = None, window_cracks: bool | 
     vanilla data, not converted: its layout isn't checked (vanilla interiors don't
     follow it either: the GMC Savana's straddles 448 of 1678 triangles).
     window_cracks: False when the cockpit report says no window took cracks and
-    shards (only lamp covers and panes under MIN_WINDOW_AREA, as in open race
-    cars and roadsters, or side glass behind the driver's eye); then glass without
-    them is expected."""
+    shards (only lamp covers, panes under MIN_WINDOW_AREA, panes with no
+    fitting vanilla donor within unit-box RMS <= 1, as in open race cars and
+    roadsters, or side glass behind the driver's eye); then glass without them
+    is expected."""
     rows = []
     for kind, masks in ((0, (4,)), (2, (2,))):
         if kind not in kinds:
@@ -2649,7 +2672,7 @@ def check(stream, kinds: dict, host: tuple | None = None, window_cracks: bool | 
                 (
                     True,
                     f"kind 1: no interior window took cracks and shards (cockpit report: lamp covers, panes "
-                    f"under {MIN_WINDOW_AREA} m2, windscreens under {MIN_WINDSCREEN_AREA} m2, or none on the "
+                    f"under {MIN_WINDOW_AREA} m2, panes without a fitting vanilla donor, or none on the "
                     f"host's interior), so its glass is surface only (surface {regions['surface']})",
                 )
             )
