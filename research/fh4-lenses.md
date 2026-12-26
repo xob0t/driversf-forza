@@ -407,6 +407,51 @@ so zero existing `variable_lenses` or `wrapped_lenses` allocations are
 displaced (verified unchanged on `FOR_FalconXAStreet_72` and `POR_928GTS_93`,
 and 0 masked sidemarkers exist across all 759 stock scenes).
 
+## Fixed instrument covers (#1122, confirmed static)
+
+Both 1974 Capris have three draws named `Dash/dashStructureBezels_a_LODS0`.
+The printed clock uses 168 triangles of `int_gauges` in pass 0x38
+([printed faces](fh4-dials.md)). The two amber patterned triangles
+use `int_gls_ch1glossopacityemissive` with opacity 0.30, an opacity
+map and a coloured tint. The remaining 24 triangles, slot
+`gls_clear_Radio|dashstructurebezels_a`, use the same clear material
+as the instrument cluster. Only the cluster reached cockpit glass
+because the driver binding checked the assembly and part name.
+
+In the Steam `_library/Shaders.zip`, disassemble
+`int_simpleglass/int_simpleglassCarLightScenario.pc.pso`. At the end,
+
+```text
+add r0.z, l(1.000000), -CB0[0][1].y
+mul r1.xyz, r0.zzzz, CB0[0][0].xyzx
+mul r1.xyz, r0.xxxx, r1.xyzx
+mad r0.yzw, r1.xxyz, r0.yyyy, l(0,-1,-1,-1)
+mad o1.xyz, CB3[4][28].wwww, r0.yzwy, l(1,1,1,0)
+```
+
+The first product is 0.98 in each channel before view and scene terms.
+Require pass 0x1c and the full `int_simpleglass.shaderbin` CBMP block
+at 0x646, white float4 at byte 0, 0.25 at 16, float32(0.02) at 20 and
+1 at 24. See [the four parameter hashes and vanilla Zonda cover](fh4-glass.md#clear-instrument-covers-967-confirmed-static-and-vm-trial).
+
+The MGA's `plastic123` bezel uses the other existing clear cluster
+program, `gls_ch2glossopacityemissive`, pass 0x3c. Its CBMP starts
+at 0x766 with the same first three bindings, then 4193360806 at byte
+24 (0.5) and 2807857874 at 28 (1). In its CarLightScenario pixel
+shader, lines 535–544 test damage against [1].z and use [1].y for
+clean opacity. Lines 2616–2620 multiply `1 - r1.w` by [0].rgb and
+the view term before writing o1. Keep both existing parameter checks.
+Neither a slot suffix nor a white tint alone establishes this pass.
+
+For Dash, Gauges, CenterStack and CenterConsole, change only the
+driver's opaque `interior` fallback. Require a rigid `root` attachment
+with no skinning or morph weights for additional covers. The M Coupe's
+gauge pod is rigid, while its shifter uses two skinning elements.
+Keep the named pod and cluster paths for [coincident covers](fh4-dials.md#one-surface-across-two-position-grids).
+The new `glass_<part>_fh4` sections get the same DSF `glass` material,
+surface-only `/lamp/` UV group and chassis link. This leaves the
+exterior role, window crack records, skipped draws and digital UVs alone.
+
 ## Remaining work
 
 FH4 normal maps, other shader layers and view-dependent coefficients

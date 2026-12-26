@@ -970,15 +970,31 @@ def _clear_gauge_glass(mat, render_pass: int | None) -> bool:
     return False
 
 
-def driver_binding(kind, part, mat, name, tech, *, render_pass=None):
+def _fixed_instrument_cover(source):
+    # Only a rigid root draw can use the chassis link. The same clear
+    # material occurs on moving steering wheels and shifters (fh4-lenses.md).
+    model, mesh = source
+    bones = model.skeleton.bones
+    return (
+        not mesh.skinning_elements_count
+        and not mesh.morph_weights_count
+        and 0 <= mesh.bone_index < len(bones)
+        and bones[mesh.bone_index].name == "root"
+    )
+
+
+def driver_binding(kind, part, mat, name, tech, *, render_pass=None, source=None):
     if (
-        (kind, part) in (("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod"))
-        and tech == "interior"
+        tech == "interior"
+        and kind in ("Dash", "Gauges", "CenterStack", "CenterConsole")
         and _clear_gauge_glass(mat, render_pass)
     ):
-        # Surface only. Keep the chassis link in glass_link, independent
-        # of the windscreen's crack state. The exterior keeps its own role.
-        return part + "_fh4", "glass"
+        # Preserve the named pair for pod/cluster deduplication. Other
+        # instrument covers get their own glass section, never a window link.
+        if (kind, part) in (("Gauges", "glassgaugecluster"), ("Dash", "glassgaugepod")):
+            return part + "_fh4", "glass"
+        if name == "interior" and source is not None and _fixed_instrument_cover(source):
+            return f"glass_{part}_fh4", "glass"
     if tech == "detail_glass_fh4":
         # The native lens passes exist only outside. DSF's cockpit glass
         # recognises lamp covers by technique, glass_link by section name.
@@ -2398,7 +2414,9 @@ def read_parts(
                 add(cabin, part + "_min", 0, tech, vertices, indices)
                 continue
             if driver:
-                section, material = driver_binding(kind, part, mat, name, tech, render_pass=mesh.render_pass)
+                section, material = driver_binding(
+                    kind, part, mat, name, tech, render_pass=mesh.render_pass, source=(model, mesh)
+                )
                 driver_meshes.add(section, material, model, mesh, vertices, indices, origin=origin, dial=dial)
                 if digital:
                     start = decoded[2]
