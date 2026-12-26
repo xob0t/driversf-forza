@@ -429,6 +429,106 @@ All 31 FM4 candidates built and passed archive lint (`out/popup-after` +
   damaged full entry (`kind 0` via `008A3D6E`) with no floating or
   duplicated covers.
 
+## FM4 exact pure-hinge derivation (confirmed-static, confirmed-runtime, #940)
+
+Where an FM4 car's `<base>down` and `<base>up` sections represent the exact
+same rigid surface rotated about a fixed hinge axis (zero axial slide and
+identical topology across all LODs 1–5), the converter upgrades the car from
+static `0x4C53` visibility swaps to smooth animated `0x4C48` (`POPUP_HEADLAMP`)
+hinge tracks without attaching `<base>up` to `car.body`.
+
+### Derivation and zero-fit acceptance bounds (`active_aero.popup_mesh_pair_groups`)
+
+Every rule comes directly from Forza's carbin encoding and rigid kinematics:
+
+1. **Pairing**: reuses `popup_swap_pairs` (explicit `<base>down` in `body`
+   paired with `<base>up` in `sections`, skipping `headlight_articulated` FH1
+   cars). All-or-nothing per car so a vehicle never mixes animated and swapped
+   pods.
+2. **Exact LOD-1 correspondence**: requires identical subsection materials and
+   triangle counts, a strict 1-to-1 vertex bijection across all LOD-1 triangles,
+   and transformed UV0 agreement within carbin's `uint16 / 65535` quantization
+   bound `(|s_down| + |s_up|) / 65535`.
+3. **Closed-form Kabsch SVD → Mozzi-Chasles pure hinge**:
+   - Centred Kabsch SVD gives `(R, t)` with `det(R) = +1`.
+   - `_rotvec(R)` gives the exact singularity-free rotation vector `rv_dsf`
+     and Forza angle `theta > 0.001 rad` (`DAT_00DD6EA8`, Driver.exe `0089A1CB`).
+   - Decompose `t = pitch * axis + t_perp`; pure hinge pivot on the screw axis
+     closest to the pod centroid `cp`:
+     `p0 = 0.5 * (t_perp + cot(theta / 2) * (axis x t_perp))`,
+     `pivot = p0 + axis * (axis . (cp - p0))`.
+4. **16-bit carbin quantization bound across all LODs 1–5**:
+   - `Q_bound = ||step_down|| + ||step_up||` directly from
+     `carbin._VertexPool.position_step` (triangle inequality on Forza's 16-bit
+     vertex encoding, zero hand-tuned mm threshold).
+   - Rejects any pair whose LOD-1 exact pure-rotation residual
+     `max_i ||(R p_i + t_perp) - q_i||` exceeds `Q_bound` (which also rejects
+     axial screw slide `|pitch| > Q_bound`) or whose positive LODs 1–5 fail
+     exact per-material triangle counts or bidirectional vertex agreement
+     `<= Q_bound` under the LOD-1 `(R, t_perp)`.
+5. **UPVH track encoding and kind-1 cockpit pods**:
+   - Emits `PanelGroup((down_name,), place.point(pivot), (track,), owner_role=37,
+     reuse_owner=False)` with a canonical 2-key `0x4C48` track (`t = 0.0` exact
+     identity so `0089A7EC` sets `state[+0x84] = 1`; `t = 1.0` matching all 16/16
+     FH1 `CarAnimationEvents.xml` `headlight` triggers, since FM4 ships no
+     headlamp event timing and stock DSF uses static chassis variants). Because
+     `00899E50` linearly interpolates the constant-axis rotation vector and zero
+     translation, 2 keys produce exact constant-angular-velocity pure rotation
+     at every 120 Hz tick.
+   - Contiguous role-37 `0x4C48` children share 1 visible model index via
+     `independent._child_shares_prev`, fitting both host-free template `266` and
+     legacy host `175` (`max_vis_model = 30 -> 31 < 32`).
+   - In kind 1 (`cockpit/interior.py`), FM4 `<base>down` pods reside in the
+     main-carbin outer `shell` (absent from `_cockpit.carbin`). Wiring
+     `PopupPanel.section` from `dmg.independent` lets `convert_interior` skin
+     shell-resident `0x4C48` pods to `(slot, model)`, sweep-cull them across
+     `POPUP_CULL_FRACS` without occluding stationary shell behind them, and
+     merge open-pose sky AO into `shell_sky`.
+
+### 30-car FM4 pure-hinge audit
+
+Across all 30 FM4 `0x4C53` cars (and all 16 FH1 `0x4C48` controls, 0 affected):
+
+- **2 upgraded to `0x4C48` pure hinge**:
+  - `DOD_ChargerDaytona_69`: `53.888°` about `+X`, L/R LOD 1–5 max error
+    `0.0150 / 0.0149 mm <= Q_bound 0.0234 mm`, UV0 diff `0.0`.
+  - `TOY_MR2GT_95`: `35.116°` about `+X`, L/R LOD 1–5 max error
+    `0.0133 / 0.0150 mm <= Q_bound 0.0215 mm`, UV0 diff `<= 9.2e-7`.
+- **4 rigid screw-motion cars (remain on `0x4C53`)**:
+  `MAZ_RX7_85` (pitch `4.265 mm`), `MAZ_RX7_90` (pitch `1.118 mm`),
+  `MIT_Starion_88` (pitch `0.660 mm`), `PON_TransAm_02` (pitch `0.872 mm`) —
+  all 4 have axial translation far above `Q_bound` plus LOD 2–5 or UV0 drift.
+- **24 non-rigid / LOD 2–5 mismatch / remodelled cars (remain on `0x4C53`)**:
+  - 3 LOD-1 pure-hinge but LOD 2–5 mismatch (`BMW_M1Design_81` `94.8 mm`,
+    `PON_FieroGT_88` `15.6 mm`, `PON_TransAmGTA_87` `43.3 mm` + R `0.114 mm`).
+  - 3 non-rigid LOD-1 deformations (`LOT_Esprit_02` `0.092/0.128 mm`,
+    `TOY_CelicaSupra_84` `0.175 mm`, `DET_Pantera_71` `3.55 mm`).
+  - 18 cars failing exact LOD-1 topology/bijection (e.g. `HON_NSXR_92` 98 vs
+    512/514 tris, `CHE_CamaroZ28_69` 150 vs 2 tris, `BMW_850CSi_96`,
+    `FER_355Berlinetta_94`, `FER_512TR_91`, `MRC_CougarEliminator_70`, etc.).
+
+### Verification (`render_compare` + headless VM, confirmed-runtime)
+
+- **Paired 5-car build (`out/before` at `df59746e` vs `out/after`, host-free
+  template `266`) + `render_compare diff` (`out/rc/fm4-popup-hinges`)**:
+  `DOD_ChargerDaytona_69` and `TOY_MR2GT_95` built and archive-linted cleanly
+  with `0x4C48` tracks (`renders_alike: 2`, `0` drawn differently at rest);
+  all 3 unchanged controls (`HON_NSXR_92` FM4 `0x4C53`, `MAZ_RX7_97` FH1
+  `0x4C48`, `POR_997Turbo_07` active aero) were byte-identical (`unchanged: 3`).
+  Legacy-host `--legacy-host` build of `DOD_ChargerDaytona_69` on host `175`
+  also built and linted cleanly (`0x4C48`, `hinges=20`, `max_slot=25`,
+  `max_vis_model=31`).
+- **Paired headless VM runs (`vm1-20261226-153337` before vs
+  `vm1-20261226-153626` after)** on IDs `1,2` (`DOD_ChargerDaytona_69`,
+  `TOY_MR2GT_95`) with `-Views 'nose,nose+lit,nose,DriverEye,DriverEye+lit,DriverEye'
+  -ShotSeconds 2`: `stage=finished crashed=False`. Both cars capture smooth
+  mid-travel closing hinge poses (`observe-06` Daytona, `observe-21` MR2 GT)
+  where `before` (`0x4C53`) snapped shut instantaneously, full lit raised poses
+  (`observe-05`, `observe-20`), clean flush closed poses (`observe-04`/`07`,
+  `observe-19`/`22`), and clean raised shell-resident pods in `DriverEye+lit`
+  cockpit view (`observe-09`, `observe-24`) with zero z-fighting, detached
+  panels, or left-side shading bleed.
+
 ## Bodyless panel `g_v4PerPanelData.w` initialisation (`Driver.exe` PC 1.04, confirmed-static, confirmed-runtime, #916)
 
 When any hinge is displaced from identity (such as raising an FH1

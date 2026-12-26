@@ -1190,12 +1190,23 @@ class DamagePlan:
         ):
             raise ValueError("no in-race source wing")
         r37_groups = [g for g in groups if g.owner_role == 37]
+        hl_groups = [g for g in r37_groups if any(t.kind == panel_animation.POPUP_HEADLAMP for t in g.tracks)]
         if (
-            any(t.kind == panel_animation.POPUP_HEADLAMP for g in r37_groups for t in g.tracks)
+            hl_groups
             and not getattr(getattr(self.car, "scene", None), "panel_groups", None)
             and headlight_articulated(self.car.folder) is not True
         ):
-            raise ValueError("no in-race source headlight")
+            # Allow geometry-derived FM4 pure-hinge pop-up groups only when every
+            # target section is an explicit `<base>down` paired with `<base>up` in
+            # `self.car.sections` (#940).
+            from dsfforza.convert import active_aero
+
+            pair_downs, _ = active_aero.popup_swap_pairs(
+                getattr(self.car, "sections", ()), self.car.body, self.car.folder
+            )
+            hl_sections = {name for g in hl_groups for name in g.sections}
+            if not hl_sections or not hl_sections <= set(pair_downs):
+                raise ValueError("no in-race source headlight")
         swap_groups = [g for g in r37_groups if any(t.kind == panel_animation.POPUP_SWAP for t in g.tracks)]
         if swap_groups and not (any(g.vmask == 0xFFFF for g in swap_groups) and any(g.vmask == 0 for g in swap_groups)):
             raise ValueError("mesh-swap pop-up requires both stowed (0xFFFF) and raised (0x0000) groups")

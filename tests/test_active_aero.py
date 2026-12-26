@@ -483,3 +483,206 @@ class TestAero(unittest.TestCase):
         tree_small, _ = _fixture()
         groups_small = aero.groups(src_h, body_h, PLACE, tree_small.encode())
         assert len(groups_small) == 8 and all(g.reuse_owner for g in groups_small)
+
+    @staticmethod
+    def _popup_donor(*, max_vis_model: int = 10):
+        from tests.test_independent_panels import _fixture
+        from tests.test_upvh_writer import _model, _node
+
+        tree, _ = _fixture()
+        chassis = tree.root.children[0]
+        front = _node(1, 37, -1, 5, bodies=bytes(176))
+        front.collision = _model(2)
+        chassis.children.append(front)
+        slot_cur = 5
+        for m in range(6, max_vis_model + 1):
+            slot = slot_cur if slot_cur < 23 else -1
+            if slot >= 0:
+                slot_cur += 1
+            chassis.children.append(_node(1, 36, slot, m))
+        ids = [b"mainpart"]
+        for n in tree.root.walk():
+            if n.record.uid:
+                n.record.uid = len(ids).to_bytes(8, "little")
+                ids.append(n.record.uid)
+        modl = bytearray(16 + 96 * len(ids))
+        struct.pack_into("<3I", modl, 0, len(ids), 0, len(modl))
+        for i, uid in enumerate(ids):
+            struct.pack_into("<8sII", modl, 16 + 96 * i + 64, uid, 0, len(modl))
+        return tree.encode(), bytes(modl)
+
+    @staticmethod
+    def _make_hinge_pair(
+        base_name: str,
+        pivot: np.ndarray,
+        axis: np.ndarray,
+        angle_deg: float,
+        *,
+        pitch: float = 0.0,
+        step: float = 6.7e-6,
+        noise_scale: float = 0.0,
+        uv_shift: float = 0.0,
+        lod5_deform: float = 0.0,
+    ):
+        axis = axis / np.linalg.norm(axis)
+        rv = axis * math.radians(angle_deg)
+        rot = aero.rodrigues_matrix(tuple(rv))
+        # Non-coplanar 6-vertex pod across LODs 1..5.
+        base_pts = np.array(
+            [
+                [-0.12, -0.05, -0.10],
+                [0.12, -0.05, -0.10],
+                [0.12, 0.06, -0.04],
+                [-0.12, 0.06, -0.04],
+                [0.0, 0.04, 0.08],
+                [0.0, -0.04, 0.08],
+            ],
+            dtype=np.float64,
+        )
+        p_down = pivot + np.array([0.0, -0.08, -0.12]) + base_pts
+        p_up = pivot + (p_down - pivot) @ rot.T + pitch * axis
+        if noise_scale:
+            rng = np.random.default_rng(42)
+            p_up = p_up + rng.uniform(-noise_scale, noise_scale, size=p_up.shape)
+        p_up_lod5 = p_up.copy()
+        if lod5_deform:
+            p_up_lod5[0, 1] += lod5_deform
+        n_down = np.tile(np.array([[0.0, 1.0, 0.0]]), (len(p_down), 1))
+        n_up = n_down @ rot.T
+        uv0 = np.array([[0.1 * i, 0.15 * i] for i in range(len(p_down))], dtype=np.float64)
+        uv0_u = uv0 + uv_shift
+        uv1 = np.zeros_like(uv0)
+
+        def _pool(pts, nrms, uvs):
+            return carbin._VertexPool(
+                None,
+                (pts, nrms, uvs, uv1, None),
+                position_step=(step, step, step),
+            )
+
+        # Combine LOD1..4 vertices (0..5) and LOD5 vertices (6..11) in the same pool.
+        down_sec = carbin.Section(f"{base_name}down", (0,) * 3, (0,) * 3, (1,) * 3)
+        up_sec = carbin.Section(f"{base_name}up", (0,) * 3, (0,) * 3, (1,) * 3)
+        down_sec.lod_vertices = _pool(np.vstack([p_down, p_down]), np.vstack([n_down, n_down]), np.vstack([uv0, uv0]))
+        up_sec.lod_vertices = _pool(np.vstack([p_up, p_up_lod5]), np.vstack([n_up, n_up]), np.vstack([uv0_u, uv0_u]))
+        tris_l1 = [0, 1, 2, 0, 2, 3]
+        tris_l1_b = [3, 2, 4, 0, 5, 1]
+        tris_l5 = [6, 7, 8, 6, 8, 9]
+        uv_xf = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+        for lod in (1, 2, 3, 4):
+            down_sec.subsections.append(carbin.SubSection("body", lod, 4, uv_xf, list(tris_l1)))
+            down_sec.subsections.append(carbin.SubSection("head_light", lod, 4, uv_xf, list(tris_l1_b)))
+            up_sec.subsections.append(carbin.SubSection("body", lod, 4, uv_xf, list(tris_l1)))
+            up_sec.subsections.append(carbin.SubSection("head_light", lod, 4, uv_xf, list(tris_l1_b)))
+        down_sec.subsections.append(carbin.SubSection("body", 5, 4, uv_xf, list(tris_l5)))
+        up_sec.subsections.append(carbin.SubSection("body", 5, 4, uv_xf, list(tris_l5)))
+        return down_sec, up_sec
+
+    def test_popup_mesh_pair_groups_pure_hinge_and_host175_headroom(self):
+        # Synthetic pure-hinge L/R pair matching Daytona's 53.888 deg and 16-bit quantization bound.
+        piv_l = np.array([-0.50, 0.43, -2.58])
+        piv_r = np.array([0.50, 0.43, -2.58])
+        axis = np.array([1.0, 0.0, 0.0])
+        dl, ul = self._make_hinge_pair("headlightL", piv_l, axis, 53.888, noise_scale=3e-6)
+        dr, ur = self._make_hinge_pair("headlightR", piv_r, axis, 53.888, noise_scale=3e-6)
+        body = [section("body"), dl, dr]
+        sections = [*body, ul, ur]
+
+        # Works on both standard donor and host-175 shape (max_vis_model = 30 -> 31 < 32).
+        for max_vis in (10, 30):
+            donor_upvh, donor_modl = self._popup_donor(max_vis_model=max_vis)
+            groups = aero.popup_mesh_pair_groups(sections, body, PLACE, donor_upvh)
+            assert [g.sections for g in groups] == [("headlightLdown",), ("headlightRdown",)]
+            for grp, down_sec, up_sec in zip(groups, (dl, dr), (ul, ur), strict=True):
+                assert grp.owner_role == 37 and not grp.reuse_owner and grp.needs_hinge and grp.vmask == 0xFFFF
+                (trk,) = grp.tracks
+                assert trk.kind == pa.POPUP_HEADLAMP and trk.tail == b"\x00" * 6
+                assert trk.pose(0.0) == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+                disp, rv = trk.pose(trk.translation[-1].time)
+                assert disp == (0.0, 0.0, 0.0)
+                assert abs(math.degrees(math.hypot(*rv)) - 53.888) < 1e-2
+                rot_dsf = aero.rodrigues_matrix(rv)
+                piv_dsf = np.asarray(grp.pivot, dtype=float)
+                q_bound = aero._position_quant_bound(down_sec, up_sec)
+                p_d = carbin.pool_arrays(down_sec.lod_vertices)[0][:6]
+                p_u = carbin.pool_arrays(up_sec.lod_vertices)[0][:6]
+                for pd_pt, pu_pt in zip(p_d, p_u, strict=True):
+                    got = piv_dsf + rot_dsf @ (np.asarray(PLACE.point(pd_pt)) - piv_dsf)
+                    exp = np.asarray(PLACE.point(pu_pt))
+                    assert float(np.linalg.norm(got - exp)) <= q_bound
+            alloc = ind.allocate(donor_upvh, donor_modl, groups, b"seed")
+            assert alloc.finish(alloc.hierarchy) == alloc.hierarchy
+            h = upvh.parse(alloc.hierarchy)
+            got_vis = max(r.model for r in h.records if r.type == 1 and upvh.read_variant_mask(r.raw) != 0)
+            assert got_vis == max_vis + 1 < 32
+
+    def test_popup_mesh_pair_groups_rejects_screw_uv_lod_mismatch_and_fh1(self):
+        piv_l = np.array([-0.50, 0.43, -2.58])
+        piv_r = np.array([0.50, 0.43, -2.58])
+        axis = np.array([1.0, 0.0, 0.0])
+        donor_upvh, _ = self._popup_donor()
+
+        # Pure hinge baseline passes.
+        dl, ul = self._make_hinge_pair("headlightL", piv_l, axis, 35.116)
+        dr, ur = self._make_hinge_pair("headlightR", piv_r, axis, 35.116)
+        assert len(aero.popup_mesh_pair_groups([dl, dr, ul, ur], [dl, dr], PLACE, donor_upvh)) == 2
+
+        # Axial screw slide (0.66 mm pitch > Q_bound) rejects cleanly.
+        dl_s, ul_s = self._make_hinge_pair("headlightL", piv_l, axis, 52.266, pitch=0.00066)
+        dr_s, ur_s = self._make_hinge_pair("headlightR", piv_r, axis, 52.266, pitch=0.00066)
+        assert aero.popup_mesh_pair_groups([dl_s, dr_s, ul_s, ur_s], [dl_s, dr_s], PLACE, donor_upvh) == ()
+
+        # All-or-nothing: one pure side + one screw side rejects both.
+        assert aero.popup_mesh_pair_groups([dl, dr_s, ul, ur_s], [dl, dr_s], PLACE, donor_upvh) == ()
+
+        # Non-rigid noise exceeding Q_bound rejects cleanly.
+        dl_n, ul_n = self._make_hinge_pair("headlightL", piv_l, axis, 35.116, noise_scale=5e-4)
+        assert aero.popup_mesh_pair_groups([dl_n, ul_n], [dl_n], PLACE, donor_upvh) == ()
+
+        # UV0 shift exceeding 16-bit quantization rejects cleanly.
+        dl_u, ul_u = self._make_hinge_pair("headlightL", piv_l, axis, 35.116, uv_shift=1e-3)
+        assert aero.popup_mesh_pair_groups([dl_u, ul_u], [dl_u], PLACE, donor_upvh) == ()
+
+        # LOD1 exact pure hinge but LOD5 deformed > Q_bound rejects cleanly.
+        dl_5, ul_5 = self._make_hinge_pair("headlightL", piv_l, axis, 35.116, lod5_deform=1e-3)
+        assert aero.popup_mesh_pair_groups([dl_5, ul_5], [dl_5], PLACE, donor_upvh) == ()
+
+        # FH1 cars (headlight_articulated == True) always skip mesh-pair derivation.
+        with patch("dsfforza.convert.damage.host.headlight_articulated", return_value=True):
+            assert aero.popup_mesh_pair_groups([dl, dr, ul, ur], [dl, dr], PLACE, donor_upvh, Path("fh1")) == ()
+
+    def test_allocate_panels_headlight_guard_accepts_fm4_pairs_only(self):
+        from types import SimpleNamespace
+
+        from dsfforza.convert.damage.plan import DamagePlan
+
+        donor_upvh, donor_modl = self._popup_donor()
+        piv_l = np.array([-0.50, 0.43, -2.58])
+        dl, ul = self._make_hinge_pair("headlightL", piv_l, np.array([1.0, 0.0, 0.0]), 53.888)
+        groups = aero.popup_mesh_pair_groups([dl, ul], [dl], PLACE, donor_upvh)
+        assert len(groups) == 1
+
+        def _fake_plan(car_body, car_sections):
+            dp = object.__new__(DamagePlan)
+            dp.car = SimpleNamespace(folder=Path("fm4"), body=car_body, sections=car_sections, scene=None)
+            dp.upvh = donor_upvh
+            h = upvh.parse(donor_upvh)
+            r37 = next(r for r in h.records if r.type == 1 and r.role == 37)
+            dp.full_field = SimpleNamespace(by_pair={(max(r37.slot, 0), r37.model): object()})
+            return dp
+
+        with patch("dsfforza.convert.damage.plan.headlight_articulated", return_value=False):
+            # FM4 paired `<base>down`/`<base>up` passes the guard and allocates cleanly.
+            alloc = _fake_plan([dl], [dl, ul])._allocate_panels(groups, donor_modl, b"seed")
+            assert "headlightLdown" in alloc.sections
+
+            # Unrelated car (no `<base>up` counterpart) is still rejected by the guard.
+            with self.assertRaisesRegex(ValueError, "no in-race source headlight"):
+                _fake_plan([dl], [dl])._allocate_panels(groups, donor_modl, b"seed")
+
+            # Non-paired section on an FM4 car is still rejected.
+            bogus = (replace(groups[0], sections=("body",)),)
+            with self.assertRaisesRegex(ValueError, "no in-race source headlight"):
+                _fake_plan([section("body"), dl], [section("body"), dl, ul])._allocate_panels(
+                    bogus, donor_modl, b"seed"
+                )
