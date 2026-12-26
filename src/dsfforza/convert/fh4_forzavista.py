@@ -12,7 +12,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import PureWindowsPath
 
 import numpy as np
+from PIL import Image
 
+from dsfforza.convert import fh4_calipers as cal
 from dsfforza.convert import fh4_emblems as em
 from dsfforza.convert import paint
 from dsfforza.formats import carbin
@@ -43,10 +45,12 @@ class Draw:
     indices: np.ndarray
     rgb: tuple[int, int, int] | None  # None uses the full entry's selectable body paint.
     bundled_bay: bool = False
+    uv: np.ndarray | None = None
+    tile: np.ndarray | None = None
 
     @property
     def primary_paint(self):
-        return self.rgb is None
+        return self.rgb is None and self.uv is None
 
 
 def model_assembly(model):
@@ -114,7 +118,285 @@ def swatch(ns, mat):
     return fh4.swatch(ns, mat) or (255, 255, 255)
 
 
-def candidates(parts):
+# CarLightScenario PS inputs, indexed by CBMP/TXMP hash. The artwork
+# programs and their switch paths are listed in research/fh4-forzavista.md.
+ART_PASS = 0x38
+_SYMBOL_COLOUR = 623365166  # int_symbols [6].x
+_SYMBOL_LIGHT = 3154614827  # [6].z
+_MAP_TEXTURE = 82358208  # int_ch1diffusemap t16
+_MAP_TILING = 4135425886  # [1].xy
+_NDO_DIFFUSE = 94634471  # int_ch1_normdiffuseopacity [7].x
+_NDO_TILING = 142355561  # [4].xy
+
+
+def _colour_sheet(ns, shader, fields, cache):
+    """Single-sample RGB and coverage. int_symbols always uses the texture alpha."""
+    metal = False
+    if shader in ("int_symbols", "w_int_symbols"):
+        if fields[_SYMBOL_COLOUR].value is not False or fields[_SYMBOL_LIGHT].value is not False:
+            return None
+        texture, scale, specular = em.BADGE_DIFFUSE_MAP, em.BADGE_DIFFUSE_TILING, em.MULTIPLIER
+    elif shader == "int_ch1diffusemap":
+        texture, scale, specular = _MAP_TEXTURE, _MAP_TILING, 2475239088
+        metal = fields[em.BADGE_METAL_SWITCH].value
+    else:
+        # int_ch1_normdiffuseopacity [7].x replaces BOTH the colour and the mask.
+        texture, scale, specular = em.PAINT_DIFFUSE, _NDO_TILING, 707099360
+        if fields[em.BADGE_METAL_SWITCH].value is not False:
+            return None
+    if not _art_path(fields[texture].path):
+        return None
+    tiling = fields[scale].value
+    f0 = np.asarray(fields[specular].value[:3])
+    decoded = cal._decode_diffuse_lin(ns, fields[texture].path, cache)
+    if decoded is None:
+        return None
+    rgb, alpha = decoded
+    if shader != "int_ch1_normdiffuseopacity":
+        if metal:
+            rgb *= f0
+            f0 = 0
+        else:
+            # int_symbols PS 117-118 and int_ch1diffusemap PS 120-121.
+            rgb = np.clip(rgb, 0.02, 0.75)
+    return cal._compose_rgba_tile(rgb, f0, alpha), tiling
+
+
+def _badge_sheet(ns, shader, fields, cache):
+    # Mapped badges use diffuse.a for F0. Coverage is normal.a on
+    # badge_ch1difnormglossao and separate opacity.r on badge_ch1difgloss.
+    if fields[em.BASE_MAP].value is not True or fields[em.DIFFUSE_MAP].value is not False:
+        return None
+    normal = shader == "badge_ch1difnormglossao"
+    scale = fields[em.BADGE_NORMAL_TILING if normal else em.TILING].value
+    if scale != fields[em.BADGE_DIFFUSE_TILING].value:
+        return None
+    endpoints = em._badge_f0(fields, lerp_on=fields[em.LERP].value)
+    if endpoints is None:
+        return None
+    key = em.BADGE_NORMAL_MAP if normal else em.OPACITY
+    mask = cal._decode_mask_channel(ns, fields[key].path, channel=3 if normal else 0, cache=cache)
+    decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
+    if mask is None or decoded is None:
+        return None
+    rgb, weight = decoded
+    low, high = endpoints
+    f0 = np.asarray(high)
+    if low is not None:
+        f0 = low + (f0 - low) * (weight[:, :, None] / 255)
+    if mask.shape != weight.shape:
+        mask = np.asarray(Image.fromarray(mask).resize(weight.shape[::-1], Image.Resampling.BILINEAR))
+    return cal._compose_rgba_tile(np.clip(rgb, 0.02, 0.75), f0, mask), scale
+
+
+def _solid_sheet(ns, shader, fields, cache):
+    # Validate every constant the caliper paths consume. Their fallback
+    # endpoints for incomplete materials do not establish an artwork colour.
+    if shader == "badge_simplemetal":
+        keys = (em.COLOUR, em.MULTIPLIER) if fields[em.BADGE_METAL_SWITCH].value else (em.BASE_COLOUR,)
+        scale = em.BADGE_NORMAL_TILING
+    elif shader == "int_ch1_normdiffuseopacity":
+        # PS 126 metal [1]*[2], or 123/129 dielectric [0] and [3].
+        keys = (1559741323, 2395847380) if fields[em.BADGE_METAL_SWITCH].value else (em.BASE_COLOUR, 707099360)
+        scale = em.TILING
+    else:
+        keys = _constant_inputs(shader, fields)
+        scale = em.TILING
+    if not keys or not all(len(fields[k].value) >= 3 for k in keys):
+        return None
+    tiling = fields[scale].value
+    decoded = cal.decode_cutout_tile(ns, shader, fields, tex_cache=cache)
+    return (decoded[1], tiling) if decoded is not None else None
+
+
+def _constant_inputs(shader, fields):
+    metal = shader in ("m_ch1normglossalphaemissive", "int_m_ch1normglossalphaemissive")
+    if not metal and shader not in ("int_ch1diffnormglossalpha", "ch1diffnormglossalphaemissive", "badge_ch1difgloss"):
+        return None
+    if fields[em.DIFFUSE_MAP].value or fields[em.LERP].value:
+        return None
+    if shader in ("m_ch1normglossalphaemissive", "ch1diffnormglossalphaemissive") and fields[em.OVERLAY].value:
+        return None
+    if metal:
+        return None if fields[em.EMISSION].value else (em.COLOUR, em.MULTIPLIER)
+    if shader == "ch1diffnormglossalphaemissive":
+        # Same all-black t27 as fh4_emblems._embossed.
+        emission = PureWindowsPath(fields[em.EMISSION_MAP].path)
+        if not emission.match("globaltextures/swatches/flatcolor_maskonechnblack_*.swatchbin"):
+            return None
+    return None if fields[em.BASE_MAP].value else (em.BASE_COLOUR, em.COLOUR, em.MULTIPLIER)
+
+
+def _dual_sheet(ns, fields, cache):
+    # int_ch1_dualsurface_diffuse PS 117-132 and 164-173. t18.r mixes
+    # diffuse endpoints and, separately, the two F0s when [9].w is set.
+    mapped = fields[em.BASE_MAP].value
+    path = fields[em.BADGE_DIFFUSE_MAP if mapped else em.OPACITY].path
+    scale = fields[em.BADGE_DIFFUSE_TILING if mapped else em.TILING].value
+    if not _art_path(path) or fields[em.DIFFUSE_MAP].value or scale != fields[1711498804].value:
+        return None
+    if mapped:
+        decoded = cal._decode_diffuse_lin(ns, path, cache)
+        if decoded is None:
+            return None
+        rgb, alpha = decoded
+        rgb = np.clip(rgb, 0.005, 0.75)
+    else:
+        alpha = cal._decode_mask_channel(ns, path, channel=0, cache=cache)
+        if alpha is None:
+            return None
+        rgb = np.asarray(fields[1472405926].value[:3])
+    mask = cal._decode_mask_channel(ns, fields[em.GLOSS].path, channel=0, cache=cache)
+    if mask is None:
+        return None
+    if mask.shape != alpha.shape:
+        mask = np.asarray(Image.fromarray(mask).resize(alpha.shape[::-1], Image.Resampling.BILINEAR))
+    weight = mask[:, :, None] / 255
+    base = np.asarray(fields[1525282501].value[:3])
+    f0 = np.asarray(fields[em.COLOUR].value[:3]) * fields[1535809763].value[:3]
+    if fields[em.LERP].value:
+        f0 = f0 + (fields[1141578547].value[:3] - f0) * weight
+    return cal._compose_rgba_tile(base + (rgb - base) * weight, f0, alpha), scale
+
+
+def _art_path(path):
+    # The same bindings carry grille mesh, fasteners and tiling perforations.
+    # Restrict this pass to Forza's own marking and manufacturer libraries.
+    if not path:
+        return False
+    source = PureWindowsPath(path)
+    return source.parent.name.lower() == "swatches" and (
+        "_symbols_" in source.name.lower()
+        or source.parent.parent.name.lower()
+        in {
+            "symbols",
+            "symbol",
+            "livery",
+            "mfr",
+            "mfr_badges",
+            "mfr_model",
+            "mfr_trimlevel",
+            "mfr_emblems",
+            "mfr_plates",
+            "mfr_engineplates",
+            "mfr_partsbrands",
+        }
+    )
+
+
+def artwork(ns, mat, cache):
+    shader = mat.params.shader_name
+    fields = mat.params.parameters
+    try:
+        if shader not in ("int_symbols", "w_int_symbols") and fields[em.USE_OPACITY].value is not True:
+            return None
+        if shader in ("int_symbols", "w_int_symbols", "int_ch1diffusemap") or (
+            shader == "int_ch1_normdiffuseopacity" and fields[_NDO_DIFFUSE].value is True
+        ):
+            return _colour_sheet(ns, shader, fields, cache)
+        if shader == "int_ch1_dualsurface_diffuse":
+            return _dual_sheet(ns, fields, cache)
+        key = em.BADGE_NORMAL_MAP if shader in ("badge_simplemetal", "badge_ch1difnormglossao") else em.OPACITY
+        if not _art_path(fields[key].path):
+            return None
+        if shader == "badge_ch1difnormglossao" or (shader == "badge_ch1difgloss" and fields[em.BASE_MAP].value):
+            return _badge_sheet(ns, shader, fields, cache)
+        return _solid_sheet(ns, shader, fields, cache)
+    except (KeyError, AttributeError):
+        # Missing CBMP value or TXMP path. Never substitute a default sheet.
+        return None
+
+
+def _art_draws(name, model, mesh, sheet):
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import fh4
+    from dsfforza.formats import dds
+
+    rgba, tiling = sheet
+    if tiling is None or np.shape(tiling) != (2,) or not np.isfinite(tiling).all():
+        return
+    xyz, nrm, start, indices = fh4.decode(model, mesh)
+    tris = indices.reshape(-1, 3)
+    if not len(model.uvs) or not len(tris):
+        return
+    uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+    if uv.shape != (len(xyz), 2) or not np.isfinite(uv).all():
+        return
+    # process_mesh applies the VS transform, then flips V for Blender.
+    uv = uv[tris]
+    uv[:, :, 1] = 1 - uv[:, :, 1]
+    h, w = rgba.shape[:2]
+    uv *= tiling
+    # Translate whole triangles across periodic seams, never individual corners.
+    shifts = np.floor((uv.min(axis=1) + uv.max(axis=1)) / 2)
+    pixels = (uv - shifts[:, None, :]) * (w, h)
+    # Copy whole BC3 blocks including both bilinear taps at the last mip,
+    # as in fh4_emblems._embossed_layout. Preserve gradients through wraps.
+    last = 1 << (dds.DEFAULT_MIPS - 1)
+    block = 4 * last
+    lo = np.floor((pixels.min(axis=1) - last / 2) / block).astype(int) * block
+    hi = np.ceil((pixels.max(axis=1) + last / 2) / block).astype(int) * block
+    rects, owners = dm._find_regions_np_arr(np.column_stack((lo, hi)))
+    # Keep the same half-texel binary16 precision limit as the FH4 atlas.
+    if any(x1 - x > fh4.SIZE or y1 - y > fh4.SIZE for x, y, x1, y1 in rects):
+        return
+    for i, (x, y, x1, y1) in enumerate(rects):
+        tile = rgba[np.arange(y, y1)[:, None] % h, np.arange(x, x1) % w]
+        selected = owners == i
+        # A shared source vertex may need a different repeat in each face.
+        corners = np.column_stack((tris[selected].ravel(), np.repeat(shifts[selected], 3, axis=0)))
+        _, first, local = np.unique(corners, axis=0, return_index=True, return_inverse=True)
+        used = tris[selected].ravel()[first]
+        coords = pixels[selected].reshape(-1, 2)[first] - (x, y)
+        yield Draw(name, xyz[used], nrm[used], local, None, uv=coords, tile=tile)
+
+
+def _atlas(draws):
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.convert import fh4
+
+    sizes = [d.tile.shape[1::-1] for d in draws]
+    area = sum(w * h for w, h in sizes)
+    dims = [1 << i for i in range(fh4.SIZE.bit_length())]
+    fits = [(w, h) for w in dims for h in dims if w * h >= area]
+    for size in sorted(fits, key=lambda s: (s[0] * s[1], max(s))):
+        positions = dm.skyline_pack(sizes, *size)
+        if positions is None:
+            continue
+        image = np.zeros((*size[::-1], 4), dtype=np.uint8)
+        mapped = []
+        for d, (w, h), (x, y) in zip(draws, sizes, positions, strict=True):
+            image[y : y + h, x : x + w] = d.tile
+            mapped.append(replace(d, uv=(d.uv + (x, y)) / size, tile=None))
+        return mapped, image
+    return [], None
+
+
+def _install_art(builder, damage, textures, draws):
+    from dsfforza.convert import decals
+    from dsfforza.convert import dsf_materials as dm
+    from dsfforza.formats.vehicle_mesh import child
+
+    if not draws or textures._lights_template is None:
+        return [], None, 0
+    mapped, image = _atlas(draws)
+    if not mapped:
+        return [], None, 0
+    stream, full, _, _ = damage._entries
+    drsp = child(child(full, "MDXN"), "DRSP")
+    tex, uid = builder.new_uid(), builder.new_uid()
+    blob = bytes(em._srgb(image))
+    # Same full-entry cutout, unit ink, no palette blend, colour and both
+    # depth passes as the brake badges. Reflectance already includes F0,
+    # so use decals.spec's no-gloss vector. The full program consumes s9/s12.
+    spec = replace(decals.spec("brake_badge", {}), gloss=(0.0, 1.0, 0.0, 0.0))
+    maco = decals._maco(stream, textures._lights_template, uid, "badge.bay", tex, spec, False)
+    drsp.children.extend((dm.texture_entry(child(drsp, "TEXC"), blob, tex), maco))
+    builder.layout[uid] = (32, 5)  # decals.install GPVD_STANDARD, opaque MODL
+    return mapped, uid, len(blob)
+
+
+def candidates(parts, *, render_pass=0x11):
     """Use one complete source level. Do not overlay a visible driving engine."""
     from dsfforza.convert import fh4
 
@@ -133,7 +415,7 @@ def candidates(parts):
             if not mask & SLOD:
                 continue
             for mesh in model.meshes:
-                if mesh.material_id < 0 or mesh.render_pass != 0x11 or not mesh.levels_of_detail & SLOD:
+                if mesh.material_id < 0 or mesh.render_pass != render_pass or not mesh.levels_of_detail & SLOD:
                     continue
                 if mesh.skinning_elements_count or mesh.bone_index < 0:
                     continue
@@ -147,6 +429,7 @@ def collect(lib, parts, draws):
 
     if draws is None:
         return
+    opaque = set()
     for name, model, mesh in candidates(parts):
         mat = model.materials[mesh.material_id]
         if mat.name.lower().split("|")[0] == "backfacinggeo":
@@ -160,12 +443,29 @@ def collect(lib, parts, draws):
         # constant carpaint_standard switches. Even a named carpaint can be fixed.
         rgb = None if getattr(mat, "primary_paint", False) else swatch(lib.ns, mat)
         draws.append(Draw(name, xyz[used], nrm[used], local, rgb, bundled_bay))
+        opaque.add((name, id(model)))
+
+    # Artwork must never take ownership or evict a driving bay by itself.
+    cache = {}
+    for name, model, mesh in candidates(parts, render_pass=ART_PASS):
+        if (name, id(model)) not in opaque:
+            continue
+        mat = model.materials[mesh.material_id]
+        if mat.name.lower().partition("|")[0] == "backfacinggeo":
+            continue
+        sheet = artwork(lib.ns, mat, cache)
+        if sheet is not None:
+            regions = list(_art_draws(name, model, mesh, sheet))
+            # Neither bilinear filtering nor box mips can lift an entire
+            # source draw below decals.spec's 0.5 cutout past that threshold.
+            if any(d.tile[:, :, 3].max() >= 128 for d in regions):
+                draws.extend(regions)
 
 
 def _span(draw):
     # DamagePlan._collect_panel_seams picks one corner's UV1 chart. At
     # most the other two corners get copies appended by _apply_split_seams_arr.
-    return len(draw.positions) + (2 * (draw.indices.size // 3) if draw.primary_paint else 0)
+    return len(draw.positions) + (2 * (draw.indices.size // 3) if draw.rgb is None else 0)
 
 
 def _split(draw):
@@ -175,10 +475,16 @@ def _split(draw):
         return
     # Three distinct vertices plus any chart copies per triangle. The
     # builder handles the separate primitive count (split_scene_draws).
-    step = 3 * (0x10000 // (5 if draw.primary_paint else 3))
+    step = 3 * (0x10000 // (5 if draw.rgb is None else 3))
     for start in range(0, draw.indices.size, step):
         ids, local = np.unique(draw.indices[start : start + step], return_inverse=True)
-        yield replace(draw, positions=draw.positions[ids], normals=draw.normals[ids], indices=local)
+        yield replace(
+            draw,
+            positions=draw.positions[ids],
+            normals=draw.normals[ids],
+            indices=local,
+            uv=None if draw.uv is None else draw.uv[ids],
+        )
 
 
 def batches(draws):
@@ -243,7 +549,7 @@ def _emit(builder, damage, material, cells, draws, pair):
     indices = []
     for draw in draws:
         indices.extend((draw.indices + len(uv)).tolist())
-        uv.extend([cells[draw.rgb]] * len(draw.positions))
+        uv.extend(draw.uv.tolist() if draw.uv is not None else [cells[draw.rgb]] * len(draw.positions))
     # Use the same facing terms as DSF's exposed chassis, without a closed lid as an AO occluder.
     tag = {"engine": "bay", "enginebay": "bay", "trunkbay": "boot", "hoodliner": "inner", "trunkliner": "inner"}[
         draws[0].assembly
@@ -308,22 +614,27 @@ class Replacement:
         for subs in panels.values():
             subs[:] = [s for s in subs if s.uid not in self.coarse]
         compact(builder, [s for s in builder.subs if s.uid not in self.coarse])
-        fixed = [d for d in self.draws if not d.primary_paint]
+        fixed = [d for d in self.draws if d.rgb is not None]
+        live = [d for d in self.draws if d.primary_paint]
+        art, cutout, art_size = _install_art(builder, damage, textures, [d for d in self.draws if d.uv is not None])
         material, cells, size = _palette(builder, damage, textures, fixed) if fixed else (None, {}, 0)
-        if len(fixed) != len(self.draws):
+        if live:
             # Same plain UV0 as the outer skin. _finish supplies UV1, s9,
             # s12 and damage normals before the panel and part 0 share indices.
             cells[None] = textures.paint_uv
-        report = {"texture_bytes": size, "parts": {}}
+        report = {"texture_bytes": size + art_size, "artwork_bytes": art_size, "parts": {}}
         for name, pair in self.owners.items():
-            draws = [d for d in self.draws if d.assembly == name]
-            for primary, uid in ((False, material), (True, PAINT)):
-                for batch in batches(d for d in draws if d.primary_paint == primary):
+            draws = []
+            for group, uid in ((fixed, material), (live, PAINT), (art, cutout)):
+                selected = [d for d in group if d.assembly == name]
+                draws.extend(selected)
+                for batch in batches(selected):
                     panels.setdefault(pair, []).append(_emit(builder, damage, uid, cells, batch, pair))
             report["parts"][name] = {
                 "pair": pair,
                 "triangles": sum(d.indices.size // 3 for d in draws),
                 "paint_triangles": sum(d.indices.size // 3 for d in draws if d.primary_paint),
+                "artwork_triangles": sum(d.indices.size // 3 for d in draws if d.uv is not None),
                 "vertices": sum(len(d.positions) for d in draws),
             }
         damage.report["forzavista"] = report
