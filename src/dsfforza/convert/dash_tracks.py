@@ -18,6 +18,20 @@ HALF = ROW // 2
 # The last word of the first half-row is TACH_MAX, zero for shift lights.
 KEYS = (HALF - 3 - 8 - 2) // 8
 _COLOUR_CHANNELS = ("diffuse.r", "diffuse.g", "diffuse.b")
+# Byte 61 layer mode values (dash_shader.py):
+#   0   (< 0.25): linear opacity / colour-ramp (FH1, colour ramps, FH4)
+#   128 (0.25..0.75): monotonic reveal-threshold wipe
+#   255 (> 0.75): FM4 squared opacity (FixedFunction PS 0x820db328)
+WIPE_MODE = 128
+# 1..253 hold active reveal thresholds; 255 marks static/never-lit texels with a
+# 2-step float32 margin so w == 0 at frac == 1.0 even under GPU rounding.
+WIPE_LEVELS = 253
+# Exact O(log N) spatial-bisection wipe schedule: 16 coarse bins x 2^4 = 256 bins
+# (matching 8-bit BC3 alpha precision).
+WIPE_COARSE_STEPS = 16
+WIPE_REFINE_LEVELS = 4
+# 1 LSB of Xbox 360 COLOR_FORMAT_8_8_8_8 EDRAM (0x18280186, confirmed-static #813).
+EDRAM_LSB = 1.0
 
 
 @dataclass(frozen=True)
@@ -39,14 +53,17 @@ class Track:
     flash: Slide | None
     tach_max: int
     square_alpha: bool = False
+    wipe: bool = False
 
     def pack(self) -> bytes:
         # Byte 60: guard coverage flag (set by Layers.encode).
-        # Byte 61: 255 for FM4 opacity tracks (FixedFunction PS 0x820db328 squares oC0.w = (tex.a * op)^2);
+        # Byte 61: 128 for monotonic reveal-threshold wipe;
+        #          255 for FM4 opacity tracks (FixedFunction PS 0x820db328 squares oC0.w = (tex.a * op)^2);
         #          0 for FH1 tracks (0x82185bb8 linear alpha) and colour-ramp tracks.
+        mode = WIPE_MODE if self.wipe else (255 if self.square_alpha else 0)
         return (
             self.progress.pack()[:-3]
-            + bytes((255 if self.square_alpha else 0,))
+            + bytes((mode,))
             + struct.pack("<H", self.tach_max)
             + (self.flash.pack() if self.flash else bytes(HALF))
         )
@@ -203,12 +220,13 @@ def _static_signature(dash, elem: int) -> tuple:
     return (sig, ())
 
 
-def _classify_meter_tracks(dash, comp: int, slides: dict, names: tuple[str, ...]):
-    """Inspect all active tracks on `names` for component `comp`."""
+def _classify_meter_tracks(dash, comp: int, slides: dict, names: tuple[str, ...], *, exclude: set[int] = frozenset()):
+    """Inspect all active tracks on `names` for component `comp`, skipping elements in `exclude`."""
     op_curves: dict[int, dict[str, Slide]] = {}
     nested_curves: dict[int, Slide] = {}
     colour_models: set[int] = set()
     unsupported: set[int] = set()
+    excluded_tracks = 0
     for name in names:
         slide = slides.get(name)
         if not slide or not 0 < slide["dur"] < 65536:
@@ -219,6 +237,9 @@ def _classify_meter_tracks(dash, comp: int, slides: dict, names: tuple[str, ...]
                     continue
                 tr = dash.bgf["tracks"][index]
                 i = tr["elem"]
+                if exclude and (i in exclude or _has_ancestor(dash, i, comp, exclude)):
+                    excluded_tracks += 1
+                    continue
                 prop_name = ds.HP.get(tr["prop"] & 0xFFFFFF)
                 e = dash.E[i]
                 obj = dash.objs.get(e.id)
@@ -239,7 +260,7 @@ def _classify_meter_tracks(dash, comp: int, slides: dict, names: tuple[str, ...]
                     while owner >= 0 and dash.E[owner].type != 1 and owner != comp:
                         owner = dash.E[owner].parent
                     unsupported.add(owner if owner >= 0 else i)
-    return op_curves, nested_curves, colour_models, unsupported
+    return op_curves, nested_curves, colour_models, unsupported, excluded_tracks
 
 
 def _resolve_opacity_slides(dash, comp: int, slides: dict, names: tuple[str, ...], op_curves: dict):
@@ -275,11 +296,11 @@ def _resolve_opacity_slides(dash, comp: int, slides: dict, names: tuple[str, ...
     return alt_slide
 
 
-def _extract_opacity_meter(dash, key: str, tach_max: float):
+def _extract_opacity_meter(dash, key: str, tach_max: float, *, exclude: set[int] = frozenset()):
     """Extract opacity and static-child nested type-7 tracks for `key`.
 
     Returns `(tracks, alt_slides, opaque_ancestors, full_meter, has_unsupported, has_colour)`
-    where `full_meter` is True iff every animated track on `comp` is accounted for by `tracks`.
+    where `full_meter` is True iff every non-excluded animated track on `comp` is accounted for.
     """
     empty = ({}, {}, {}, False, False, False)
     comp = dash.bound(key)
@@ -290,10 +311,10 @@ def _extract_opacity_meter(dash, key: str, tach_max: float):
         return empty
     names = ("PROGRESS", "FLASH") if shift else ("PROGRESS",)
     slides = {s["name"].upper(): s for s in dash.slides.get(comp, [])}
-    classified = _classify_meter_tracks(dash, comp, slides, names)
+    classified = _classify_meter_tracks(dash, comp, slides, names, exclude=exclude)
     if classified is None:
         return empty
-    op_curves, nested_curves, colour_models, unsupported = classified
+    op_curves, nested_curves, colour_models, unsupported, excluded_tracks = classified
     if shift and (colour_models or unsupported or nested_curves):
         return empty
 
@@ -301,7 +322,9 @@ def _extract_opacity_meter(dash, key: str, tach_max: float):
     op_curves = {i: pair for i, pair in op_curves.items() if not _has_ancestor(dash, i, comp, blocked)}
     nested_curves = {c: sl for c, sl in nested_curves.items() if not _has_ancestor(dash, c, comp, blocked)}
     if not op_curves and not nested_curves:
-        return ({}, {}, {}, False, bool(unsupported), bool(colour_models))
+        # All active tracks on this meter were already extracted as DSF needles.
+        only_excluded = bool(excluded_tracks) and not unsupported and not colour_models
+        return ({}, {}, {}, only_excluded, bool(unsupported), bool(colour_models))
 
     alt_slides = _resolve_opacity_slides(dash, comp, slides, names, op_curves)
     if alt_slides is None:
@@ -389,6 +412,117 @@ def _filtered_tile(image, size):
     return rgba
 
 
+def _voronoi_fill(val: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Extend a scalar field from `mask` to all pixels via Jump Flooding nearest-neighbour."""
+    h, w = mask.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.int32)
+    sy = np.where(mask, yy, -1)
+    sx = np.where(mask, xx, -1)
+    best_d2 = np.where(mask, 0, np.int32(1 << 29))
+    step = 1
+    while step < max(h, w):
+        step <<= 1
+    step >>= 1
+    while step >= 1:
+        for dy in (-step, 0, step):
+            y0_d, y1_d = max(0, dy), min(h, h + dy)
+            y0_s, y1_s = max(0, -dy), min(h, h - dy)
+            if y0_d >= y1_d:
+                continue
+            for dx in (-step, 0, step):
+                if dy == 0 and dx == 0:
+                    continue
+                x0_d, x1_d = max(0, dx), min(w, w + dx)
+                x0_s, x1_s = max(0, -dx), min(w, w - dx)
+                if x0_d >= x1_d:
+                    continue
+                cy = sy[y0_s:y1_s, x0_s:x1_s]
+                cx = sx[y0_s:y1_s, x0_s:x1_s]
+                valid = cy >= 0
+                if not valid.any():
+                    continue
+                dy_c = yy[y0_d:y1_d, x0_d:x1_d] - cy
+                dx_c = xx[y0_d:y1_d, x0_d:x1_d] - cx
+                d2 = dy_c * dy_c + dx_c * dx_c
+                better = valid & (d2 < best_d2[y0_d:y1_d, x0_d:x1_d])
+                if better.any():
+                    best_d2[y0_d:y1_d, x0_d:x1_d] = np.where(better, d2, best_d2[y0_d:y1_d, x0_d:x1_d])
+                    sy[y0_d:y1_d, x0_d:x1_d] = np.where(better, cy, sy[y0_d:y1_d, x0_d:x1_d])
+                    sx[y0_d:y1_d, x0_d:x1_d] = np.where(better, cx, sx[y0_d:y1_d, x0_d:x1_d])
+        step >>= 1
+    return val[np.maximum(sy, 0), np.maximum(sx, 0)]
+
+
+def _pad_edge_block(arr: np.ndarray, cw: int, ch: int) -> np.ndarray:
+    """Place `arr` (th, tw, ...) at (1, 1) inside a (ch, cw, ...) BC3-aligned canvas with edge clamping."""
+    th, tw = arr.shape[:2]
+    out = np.empty((ch, cw, *arr.shape[2:]), arr.dtype)
+    out[1 : 1 + th, 1 : 1 + tw] = arr
+    out[0, 1 : 1 + tw] = arr[0]
+    out[1 + th :, 1 : 1 + tw] = arr[-1:]
+    out[:, 0] = out[:, 1]
+    out[:, 1 + tw :] = out[:, tw : tw + 1]
+    return out
+
+
+def _filtered_wipe_tile(
+    full_edram: np.ndarray,
+    t_act: np.ndarray,
+    changed: np.ndarray,
+    box: tuple[int, int, int, int],
+    tile_rect: tuple[int, int, int, int],
+    protect_rects: list[tuple[float, float, float, float]],
+) -> np.ndarray:
+    """Build a BC3-block-aligned wipe tile: sRGB(E_full^2) RGB + 1..253 reveal-threshold alpha (255 = static)."""
+    from PIL import Image
+
+    a, b, c, d = tile_rect
+    tw, th = b - a, d - c
+    cw, ch = ((tw + 5) // 4) * 4, ((th + 5) // 4) * 4
+
+    # Encode full EDRAM state into the same sRGB(E^2) space as base artwork.
+    full_srgb = ds.edram_to_srgb_u8(full_edram.astype(np.float32) * np.float32(1.0 / 255.0))
+    rgb_res = np.asarray(Image.fromarray(full_srgb, mode="RGB").resize((tw, th), Image.LANCZOS), np.uint8)
+    pad_rgb = _pad_edge_block(rgb_res, cw, ch)
+
+    # Extend t_act smoothly across static neighbours before bilinear resizing so silhouette
+    # boundaries and 4x4 BC3 alpha blocks never mix active thresholds with 255.
+    t_smooth = _voronoi_fill(t_act, changed)
+    t_res = np.asarray(Image.fromarray(t_smooth, mode="F").resize((tw, th), Image.BILINEAR), np.float32)
+    pad_t = _pad_edge_block(t_res, cw, ch)
+
+    # Active mask at tile resolution (BOX keeps any sub-pixel changed contribution nonzero).
+    ch_u8 = changed.astype(np.uint8) * 255
+    ch_res = np.asarray(Image.fromarray(ch_u8, mode="L").resize((tw, th), Image.BOX), np.uint8) > 0
+    pad_ch = np.zeros((ch, cw), bool)
+    pad_ch[1 : 1 + th, 1 : 1 + tw] = ch_res
+    # Dilate by 1 texel for bilinear tap safety, then expand to whole 4x4 BC3 blocks.
+    dil = pad_ch.copy()
+    dil[1:] |= pad_ch[:-1]
+    dil[:-1] |= pad_ch[1:]
+    dil[:, 1:] |= pad_ch[:, :-1]
+    dil[:, :-1] |= pad_ch[:, 1:]
+    blk_active = dil.reshape(ch // 4, 4, cw // 4, 4).any(axis=(1, 3))
+    tex_active = np.repeat(np.repeat(blk_active, 4, axis=0), 4, axis=1)
+
+    t_byte = np.clip(np.rint(pad_t * WIPE_LEVELS + 0.5), 1, WIPE_LEVELS).astype(np.uint8)
+    pad_a = np.where(tex_active, t_byte, np.uint8(255))
+
+    # Protect any live digit/gear cell or sibling layer rect inside the wipe bbox so w == 0 there.
+    x0, x1, y0, y1 = box
+    dx, dy = max(1e-9, float(x1 - x0)), max(1e-9, float(y1 - y0))
+    for rx0, rx1, ry0, ry1 in protect_rects:
+        if rx1 <= x0 or rx0 >= x1 or ry1 <= y0 or ry0 >= y1:
+            continue
+        u0 = max(0, int(np.floor((rx0 - x0) * tw / dx)))
+        u1 = min(cw, int(np.ceil((rx1 - x0) * tw / dx)) + 2)
+        v0 = max(0, int(np.floor((ry0 - y0) * th / dy)))
+        v1 = min(ch, int(np.ceil((ry1 - y0) * th / dy)) + 2)
+        if u1 > u0 and v1 > v0:
+            pad_a[v0:v1, u0:u1] = 255
+    return np.concatenate((pad_rgb, pad_a[..., None]), axis=-1)
+
+
 def _guard_boxes(boxes, tracks, digits):
     """Give separated tach layers a raster footprint outside the source box.
 
@@ -400,7 +534,7 @@ def _guard_boxes(boxes, tracks, digits):
     obstacles = [box for box, _ in boxes] + [d[:4] for d in digits]
     for i, (box, index) in enumerate(boxes):
         x0, x1, y0, y1 = box
-        if not tracks[index].tach_max:
+        if not tracks[index].tach_max or tracks[index].wipe:
             yield box
             continue
         gap = min(
@@ -419,12 +553,16 @@ class Layers:
     boxes: list = field(default_factory=list)
 
     images: list = field(default_factory=list)
+    wipes: dict = field(default_factory=dict)
 
-    def add(self, box, track, image):
+    def add(self, box, track, image, *, wipe_data=None):
         if track not in self.tracks:
             self.tracks.append(track)
+        idx = len(self.images)
         self.images.append(image)
         self.boxes.append((box, self.tracks.index(track)))
+        if wipe_data is not None:
+            self.wipes[idx] = wipe_data
 
     def layout(self, width, height, view):
         """Fit the artwork and the source layers at a common scale, aligned to BC3 blocks."""
@@ -459,12 +597,21 @@ class Layers:
         if len(self.boxes) > ROW:
             raise ValueError("dashboard layer index exceeds seven bits")
         alpha = np.frombuffer(plan.rgba, np.uint8).reshape(plan.height, plan.width, 4)[:, :, 3]
+        digit_rects = [d[:4] for d in digs]
         guards = list(_guard_boxes(self.boxes, self.tracks, digs)) if coverage else []
         for i, (box, index) in enumerate(self.boxes):
             x0, x1, y0, y1 = box
             a, b, c, d = tiles[i]
-            tile = _filtered_tile(self.images[i], (b - a, d - c))
-            plan.blit(a - 1, c - 1, Image.fromarray(np.pad(tile, ((1, 1), (1, 1), (0, 0)), mode="edge")))
+            if i in self.wipes:
+                other_layers = [ob for j, (ob, _) in enumerate(self.boxes) if j != i]
+                t_act, changed = self.wipes[i]
+                padded = _filtered_wipe_tile(
+                    self.images[i][:, :, :3], t_act, changed, box, tiles[i], digit_rects + other_layers
+                )
+                plan.blit(a - 1, c - 1, Image.fromarray(padded))
+            else:
+                tile = _filtered_tile(self.images[i], (b - a, d - c))
+                plan.blit(a - 1, c - 1, Image.fromarray(np.pad(tile, ((1, 1), (1, 1), (0, 0)), mode="edge")))
             data = bytearray(self.tracks[index].pack())
             struct.pack_into("<4H", data, 52, *box)
             struct.pack_into("<4H", data, HALF + 52, *tiles[i])
@@ -798,6 +945,246 @@ def _opacity_layers(dash, view, layers, models, exclude, *, alt_slides=None, opa
         layers.add(box, track, image)
 
 
+def _split_dynamic_span(frames_drawables: list[list]) -> tuple[int, int]:
+    """Return `(prefix, suffix)` lengths of drawables identical across all frames."""
+    ref = frames_drawables[0]
+    pref = len(ref)
+    for fr in frames_drawables[1:]:
+        n = min(pref, len(fr))
+        k = 0
+        while k < n and ds._drawable_key(ref[k]) == ds._drawable_key(fr[k]):
+            k += 1
+        pref = k
+    suff = len(ref) - pref
+    for fr in frames_drawables[1:]:
+        n = min(suff, len(fr) - pref)
+        k = 0
+        while k < n and ds._drawable_key(ref[len(ref) - 1 - k]) == ds._drawable_key(fr[len(fr) - 1 - k]):
+            k += 1
+        suff = k
+    return pref, suff
+
+
+def _coarse_wipe_bins(
+    crops: list[tuple],
+    base_u8: np.ndarray,
+    full_u8: np.ndarray,
+    shown: np.ndarray,
+) -> tuple | None:
+    """Verify monotonic reveal fidelity over the coarse sweep and return per-pixel coarse bins.
+
+    Accepts iff changed pixels exist on `shown` and the mean EDRAM reconstruction error across
+    all ever-changing shown pixels (including transient/returning pixels) is < EDRAM_LSB (1/255
+    of Xbox 360 COLOR_FORMAT_8_8_8_8 EDRAM 0x18280186).
+    """
+    n_coarse = len(crops)
+    b_f = base_u8.astype(np.float32)
+    f_f = full_u8.astype(np.float32)
+    d_f = f_f - b_f
+    changed = (np.max(np.abs(d_f), axis=-1) > EDRAM_LSB) & shown
+    if not changed.any():
+        return None
+    ever = changed.copy()
+    for dirty, crop_u8 in crops:
+        if crop_u8 is None:
+            continue
+        x0, x1, y0, y1 = dirty
+        ever[y0:y1, x0:x1] |= (
+            np.max(np.abs(crop_u8.astype(np.float32) - b_f[y0:y1, x0:x1]), axis=-1) > EDRAM_LSB
+        ) & shown[y0:y1, x0:x1]
+
+    ys, xs = np.nonzero(changed)
+    bx0, bx1, by0, by1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+    bh, bw = by1 - by0, bx1 - bx0
+    ch_crop = changed[by0:by1, bx0:bx1]
+    b_crop = b_f[by0:by1, bx0:bx1]
+    d_crop = d_f[by0:by1, bx0:bx1]
+    d2_crop = np.sum(d_crop * d_crop, axis=-1)
+    inv_d2 = np.where(ch_crop, 1.0 / np.maximum(d2_crop, 1e-6), 0.0)
+
+    bin_idx = np.full((bh, bw), n_coarse - 1, np.int32)
+    crossed = np.zeros((bh, bw), bool)
+    prev_a = np.zeros((bh, bw), np.float32)
+    err_sum = 0.0
+    ever_count = int(ever.sum())
+
+    for k, (dirty, crop_u8) in enumerate(crops, start=1):
+        if crop_u8 is None:
+            continue
+        cx0, cx1, cy0, cy1 = dirty
+        sub_c = crop_u8.astype(np.float32)
+        # Transient/returning error on shown pixels outside `changed` (e.g. passing needles).
+        ret_mask = ever[cy0:cy1, cx0:cx1] & (~changed[cy0:cy1, cx0:cx1])
+        if ret_mask.any():
+            err_sum += float(np.max(np.abs(sub_c - b_f[cy0:cy1, cx0:cx1]), axis=-1)[ret_mask].sum())
+        ix0, ix1 = max(cx0, bx0), min(cx1, bx1)
+        iy0, iy1 = max(cy0, by0), min(cy1, by1)
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        oy0, oy1, ox0, ox1 = iy0 - by0, iy1 - by0, ix0 - bx0, ix1 - bx0
+        cur_sub = sub_c[iy0 - cy0 : iy1 - cy0, ix0 - cx0 : ix1 - cx0]
+        sub_ch = ch_crop[oy0:oy1, ox0:ox1]
+        proj = (
+            np.sum((cur_sub - b_crop[oy0:oy1, ox0:ox1]) * d_crop[oy0:oy1, ox0:ox1], axis=-1) * inv_d2[oy0:oy1, ox0:ox1]
+        )
+        alpha = np.clip(proj, 0.0, 1.0)
+        mono = np.maximum(prev_a[oy0:oy1, ox0:ox1], alpha)
+        prev_a[oy0:oy1, ox0:ox1] = mono
+        recon = b_crop[oy0:oy1, ox0:ox1] + mono[..., None] * d_crop[oy0:oy1, ox0:ox1]
+        err_sum += float(np.max(np.abs(cur_sub - recon), axis=-1)[sub_ch].sum())
+        newly = sub_ch & (~crossed[oy0:oy1, ox0:ox1]) & (alpha >= 0.5)
+        if newly.any():
+            bin_idx[oy0:oy1, ox0:ox1][newly] = k - 1
+            crossed[oy0:oy1, ox0:ox1] |= newly
+
+    if err_sum / max(1, ever_count * n_coarse) >= EDRAM_LSB:
+        return None
+    return (bx0, bx1, by0, by1), ch_crop, b_crop, d_crop, inv_d2, bin_idx
+
+
+def _refine_wipe_thresholds(
+    dash,
+    comp: int,
+    sub_view: tuple[int, int, int, int],
+    coarse_fr0: list,
+    pref: int,
+    suff: int,
+    keep,
+    ch_crop: np.ndarray,
+    b_crop: np.ndarray,
+    d_crop: np.ndarray,
+    inv_d2: np.ndarray,
+    bin_idx: np.ndarray,
+) -> np.ndarray:
+    """Refine coarse bins to 256 levels via 4-level spatial-bisection rasterization."""
+    is_fm4 = bool(getattr(dash, "is_fm4", False))
+    bh, bw = ch_crop.shape
+    scale = 1 << WIPE_REFINE_LEVELS
+    total_bins = WIPE_COARSE_STEPS * scale
+
+    bg_cv = ds.Canvas(ds.PRES_W, ss=1, view=sub_view, cache=dash.quad_cache, square_mesh_alpha=is_fm4)
+    ds._draw_list(bg_cv, dash, coarse_fr0[:pref])
+    fg_cv = ds.Canvas(ds.PRES_W, ss=1, view=sub_view, cache=dash.quad_cache, square_mesh_alpha=is_fm4)
+    if suff:
+        ds._draw_list(fg_cv, dash, coarse_fr0[len(coarse_fr0) - suff :])
+    bg_rgb = bg_cv.rgb.copy()
+    fg_rgb = fg_cv.rgb.copy()
+    fg_inv_a = (1.0 - fg_cv.alpha)[..., None]
+
+    intervals = []
+    for k in range(WIPE_COARSE_STEPS):
+        m = ch_crop & (bin_idx == k)
+        if m.any():
+            intervals.append((k * scale, (k + 1) * scale, m))
+
+    for _ in range(WIPE_REFINE_LEVELS):
+        next_intervals = []
+        for a_n, b_n, mask in intervals:
+            mid_n = (a_n + b_n) // 2
+            mys, mxs = np.nonzero(mask)
+            ry0, ry1 = int(mys.min()), int(mys.max()) + 1
+            rx0, rx1 = int(mxs.min()), int(mxs.max()) + 1
+            dash.set_slide(comp, "PROGRESS", frac=mid_n / total_bins)
+            fr = [d for d in dash.drawables() if keep(d[-2])]
+            end = len(fr) - suff if suff else len(fr)
+            cv = ds.Canvas(
+                ds.PRES_W,
+                ss=1,
+                view=sub_view,
+                buf_rect=(rx0, rx1, ry0, ry1),
+                cache=dash.quad_cache,
+                square_mesh_alpha=is_fm4,
+            )
+            cv.rgb[:] = bg_rgb[ry0:ry1, rx0:rx1]
+            ds._draw_list(cv, dash, fr[pref:end])
+            if suff:
+                cv.rgb *= fg_inv_a[ry0:ry1, rx0:rx1]
+                cv.rgb += fg_rgb[ry0:ry1, rx0:rx1]
+            cur = np.clip(cv.rgb, 0.0, 1.0) * 255.0
+            sub_m = mask[ry0:ry1, rx0:rx1]
+            proj = (
+                np.sum((cur - b_crop[ry0:ry1, rx0:rx1]) * d_crop[ry0:ry1, rx0:rx1], axis=-1) * inv_d2[ry0:ry1, rx0:rx1]
+            )
+            hit_hi = sub_m & (proj >= 0.5)
+            hit_lo = sub_m & (~hit_hi)
+            if hit_hi.any():
+                m1 = np.zeros((bh, bw), bool)
+                m1[ry0:ry1, rx0:rx1] = hit_hi
+                next_intervals.append((a_n, mid_n, m1))
+            if hit_lo.any():
+                m2 = np.zeros((bh, bw), bool)
+                m2[ry0:ry1, rx0:rx1] = hit_lo
+                next_intervals.append((mid_n, b_n, m2))
+        intervals = next_intervals
+
+    t_act = np.zeros((bh, bw), np.float32)
+    for a_n, b_n, mask in intervals:
+        t_act[mask] = (a_n + b_n) * 0.5 / total_bins
+    return t_act
+
+
+def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers, exclude_set: set[int]) -> None:
+    """Extract a monotonic continuous-wipe METER_TACH into one reveal-threshold FORZA_Dashboard layer."""
+    key = "METER_TACH"
+    comp = dash.bound(key)
+    if (
+        comp is None
+        or key in layers.meters
+        or len(layers.boxes) >= ROW
+        or dash.behaviours.get(comp) == "GEARED_RPM_PROGRESS_BAR"
+        or not (0 < tach_max < 65536 and int(tach_max) == tach_max)
+    ):
+        return
+    slides = {s["name"].upper(): s for s in dash.slides.get(comp, [])}
+    prog = slides.get("PROGRESS")
+    if not prog or not 0 < prog["dur"] < 65536:
+        return
+
+    saved = dash.comp_state[comp]
+
+    def keep(i: int) -> bool:
+        return i not in exclude_set and i not in layers.elements
+
+    try:
+        coarse_fr = []
+        for k in range(WIPE_COARSE_STEPS + 1):
+            dash.set_slide(comp, "PROGRESS", frac=k / WIPE_COARSE_STEPS)
+            coarse_fr.append([d for d in dash.drawables() if keep(d[-2])])
+        it = ds.iter_frame_diffs_rgb(dash, coarse_fr, ds.PRES_W, view=view, edram=True)
+        _, base_u8 = next(it)
+        crops = list(it)
+        full_u8 = base_u8.copy()
+        if crops[-1][1] is not None:
+            x0, x1, y0, y1 = crops[-1][0]
+            full_u8[y0:y1, x0:x1] = crops[-1][1]
+
+        coarse = _coarse_wipe_bins(crops, base_u8, full_u8, shown)
+        if coarse is None:
+            return
+        (bx0, bx1, by0, by1), ch_crop, b_crop, d_crop, inv_d2, bin_idx = coarse
+        # Changed wipe pixels must not overlap any existing native layer box.
+        for (lx0, lx1, ly0, ly1), _ in layers.boxes:
+            ox0, ox1 = max(lx0 - view[0], bx0), min(lx1 - view[0], bx1)
+            oy0, oy1 = max(ly0 - view[2], by0), min(ly1 - view[2], by1)
+            if ox1 > ox0 and oy1 > oy0 and ch_crop[oy0 - by0 : oy1 - by0, ox0 - bx0 : ox1 - bx0].any():
+                return
+
+        pref, suff = _split_dynamic_span(coarse_fr)
+        sub_view = (view[0] + bx0, view[0] + bx1, view[2] + by0, view[2] + by1)
+        t_act = _refine_wipe_thresholds(
+            dash, comp, sub_view, coarse_fr[0], pref, suff, keep, ch_crop, b_crop, d_crop, inv_d2, bin_idx
+        )
+        full_rgba = np.empty((by1 - by0, bx1 - bx0, 4), np.uint8)
+        full_rgba[:, :, :3] = full_u8[by0:by1, bx0:bx1]
+        full_rgba[:, :, 3] = 255
+        slide = Slide(prog["dur"], ((0, 0.0, 0, 0.0, 0, 100.0), (prog["dur"], 100.0, 0, -1.0, 0, -1.0)))
+        track = Track(slide, None, int(tach_max), wipe=True)
+        layers.meters.add(key)
+        layers.add(sub_view, track, full_rgba, wipe_data=(t_act, ch_crop))
+    finally:
+        dash.comp_state[comp] = saved
+
+
 def collect(dash, view, tach_max, shown, *, exclude=()):
     layers = Layers()
     models = {}
@@ -806,9 +1193,11 @@ def collect(dash, view, tach_max, shown, *, exclude=()):
     exclude_set = set(exclude)
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
         curves, comp_alt, comp_anc, full_meter, has_unsupported, has_colour = _extract_opacity_meter(
-            dash, key, tach_max
+            dash, key, tach_max, exclude=exclude_set
         )
         if not curves:
+            if full_meter:
+                layers.meters.add(key)
             continue
         curves = {i: tr for i, tr in curves.items() if i not in exclude_set}
         if not curves:
@@ -834,4 +1223,5 @@ def collect(dash, view, tach_max, shown, *, exclude=()):
     _opacity_layers(dash, view, layers, models, exclude_set, alt_slides=alt_slides, opaque_ancestors=opaque_ancestors)
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
         _colour_layers(dash, view, tach_max, shown, layers, key)
+    _wipe_layers(dash, view, tach_max, shown, layers, exclude_set)
     return layers

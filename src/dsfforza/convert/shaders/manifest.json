@@ -85,15 +85,15 @@
   },
   "FORZA_Dashboard": {
     "uid": "60a024f064000000",
-    "hlsl_sha256": "08a67b3e44b0afd6c197807588ec8410c5747b6407efdbb37387bf3db83c1c73",
-    "fxb_sha256": "cf154c36abce03cc197d2ff0313411b9a46ac5b317b4610337477935df626f42",
-    "bytes": 7476
+    "hlsl_sha256": "83c7dc377ac54eb9ed7bbc422bec3d352d6c0f36fb75da28f98caa685aa84286",
+    "fxb_sha256": "7925ac7e9c575974d73afa93e4db2da6530588045b28d1fedbe08349058cd2ed",
+    "bytes": 7992
   },
   "FORZA_Dashboard2K": {
     "uid": "61a024f064000000",
-    "hlsl_sha256": "1aa26cc8d04faf715cd48c5f412b2e434e2ac9d16f443bbb87a6bb018946cd13",
-    "fxb_sha256": "45f82a9d9be3b93d6a6a01aab2dd319943c5727cffb307d8b5a21432bc4ec5f8",
-    "bytes": 8972
+    "hlsl_sha256": "59bdf0b03950dcc1d8f97eecd842d9b2144b70816c16c7957bf6c3603b2bf55c",
+    "fxb_sha256": "a1de4cdebd7de93803901839a1aac9f0dc4de2c8a5efacba83d8121af6a88332",
+    "bytes": 9488
   },
   "FORZA_WheelRim_Full": {
     "uid": "70a024f064000000",

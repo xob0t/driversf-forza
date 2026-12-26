@@ -321,8 +321,10 @@ def vertices(plan: DigitalPlan, place, stride: int) -> tuple[list[bytes], list[t
 RT_W, RT_H = 1280, 720  # the scene's presentation (render-target) size
 SCALE = 2  # render-target pixels are drawn this many texels wide before fitting
 RPM_STEPS = 40  # rpm thresholds tried for the bar pieces (0 .. the scene's tach full scale)
-# TODO(fit, #506): RPM-piece discretization heuristics below stay until a scene-graph
-# extraction handles both discrete opacity segments and continuous rotating/sliding/UV masks.
+# TODO(fit, #506): RPM-piece discretization heuristics below stay only for the remaining
+# non-monotonic scenes (VIP_Viper_13 rotating needle+fan, KOE_Agera_11 rotating textured
+# arc, and WIE_GTMF5_10/11 FM4 squared-alpha opacity+RGB shift lights); monotonic
+# continuous-wipe tachometers use native FORZA_Dashboard reveal-threshold layers.
 LIT_DIFFERENCE = 0.06  # a pixel is lit when its colour moved this far from the rest state
 MAX_BAR_COLUMNS = 16  # bar columns at most (rarer colour sequences fold onto these)
 PALETTE = 12  # flat colours of the bar pieces (one texture column each)
@@ -372,7 +374,10 @@ BLANK_TEXT = (  # readouts DSF has no value for: drawn empty
     "TEXT_LAST_LAP_TIME",
     "TEXT_BEST_LAP_TIME",
 )
-RPM_METERS = ("METER_TACH", "METER_TACH_MEMORY", "METER_SHIFT_LIGHTS")
+# METER_TACH_MEMORY (only fh1/LEX_LFA_10 and fh1/VIP_Viper_13) is a peak-hold ghost
+# needle (opacity 0 at rest); DSF's FUN_00891670 has no peak-hold RPM channel, and
+# scrubbing it on instantaneous RPM only leaves a spurious frozen needle tip at redline.
+RPM_METERS = ("METER_TACH", "METER_SHIFT_LIGHTS")
 
 
 @dataclass
@@ -2965,7 +2970,7 @@ def _axis_coverage(centre, width, lo, hi):
     return (left + right) / 2, np.clip((right - left) / width, 0, 1)
 
 
-def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent):
+def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent, rpm: float = 0.0):
     from dsfforza.convert import dash_tracks
 
     rgb = np.sqrt(np.maximum(texel[..., :3], 0.0))
@@ -2992,10 +2997,21 @@ def _live_rgb(plan, slot, tex, texel, rx, ry, weights, extent):
         v = v0 + (ry[hit] - top) * (v1 - v0) / (bottom - top)
         colour = _sample(tex, u, v)
         a = colour[:, 3:4]
-        w = weights[index]
-        if plan.width >= dash_shader.SIZE and tex[j // 2 * 4 + 1, j % 2 * 256 + 2 * 61, 3] > 0:
-            w *= w
-        rgb[hit] += w * (np.minimum(colour[:, :3], a) - rgb[hit] * a)
+        row_y = j // 2 * 4 + 1
+        col_x = j % 2 * 256
+        mode = float(tex[row_y, col_x + 2 * 61, 3]) if plan.width >= dash_shader.SIZE else 0.0
+        if 0.25 < mode < 0.75:
+            t_lo = round(255.0 * float(tex[row_y, col_x + 2 * 62, 3]))
+            t_hi = round(255.0 * float(tex[row_y, col_x + 2 * 63, 3]))
+            tach_max = max(1.0, float(t_lo + 256 * t_hi))
+            p = min(1.0, max(0.0, rpm / tach_max)) * (dash_tracks.WIPE_LEVELS / 255.0)
+            w = np.clip((p - a) * 255.0 + 1.0, 0.0, 1.0)
+            rgb[hit] += (np.sqrt(np.maximum(colour[:, :3], 0.0)) - rgb[hit]) * w
+        else:
+            w = weights[index]
+            if mode > 0.75:
+                w *= w
+            rgb[hit] += w * (np.minimum(colour[:, :3], a) - rgb[hit] * a)
     linear = np.clip(rgb, 0.0, 1.0) ** 2
     if area is not None:
         linear = texel[..., :3] + area * (linear - texel[..., :3])
@@ -3068,7 +3084,7 @@ def preview(
                 scene = [l1 * uvs[tri[0], k] + l2 * uvs[tri[1], k] + l3 * uvs[tri[2], k] for k in (2, 3)]
                 span = q.slot if q.slot[0] < 0 else (-(1 + 128 * (len(plan.layers) - 1)), 0)
                 extent = np.linalg.norm(grad[:, 2:], axis=0)
-                _live_rgb(plan, span, tex, texel, scene[0] + RT_W / 2, scene[1] + RT_H / 2, weights, extent)
+                _live_rgb(plan, span, tex, texel, scene[0] + RT_W / 2, scene[1] + RT_H / 2, weights, extent, rpm)
             region = out[by0:by1, bx0:bx1]
             region[m] = np.rint(255 * fm.linear_to_srgb(texel[..., :3])).astype(np.uint8)
     for n in plan.needles:  # turned as the engine turns them (clockwise unless reverse)

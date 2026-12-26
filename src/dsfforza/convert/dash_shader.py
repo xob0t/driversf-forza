@@ -159,12 +159,24 @@ float4 mainPS(VS_OUT i) : COLOR0 {
                 float2 uv0 = float2(word(a,116), word(a,120));
                 float2 uv1 = float2(word(a,118), word(a,122));
                 float4 on = tex2Dlod(g_samDiffuseMap, float4(lerp(uv0,uv1,st)/@SIZE@,0,0));
-                // Byte 61 flags FM4 opacity tracks: FM4 FixedFunction PS (0x820db328)
-                // squares oC0.w = (tex.a * op)^2; tex.a^2 is baked into on.a.
-                float op = opacity(i.track, a);
-                if (field(a, 61) > 0) op *= op;
-                // Premultiplied before BC3 encoding and bilinear filtering.
-                rgb += (min(on.rgb, on.a) - rgb * on.a) * op;
+                // Byte 61 selects the layer blend mode:
+                //   0   (< 0.25): linear opacity / colour-ramp (FH1, colour ramps, FH4).
+                //   128 (0.25..0.75): monotonic reveal-threshold wipe; on.rgb stores
+                //     sRGB(E_full^2) matching base and on.a stores threshold in 1..253/255
+                //     (255/255 = static/never-lit).
+                //   255 (> 0.75): FM4 opacity tracks; FM4 FixedFunction PS (0x820db328)
+                //     squares oC0.w = (tex.a * op)^2 (tex.a^2 is baked into on.a).
+                float mode = field(a, 61);
+                [branch] if (mode > 0.25 && mode < 0.75) {
+                    float p = saturate(i.track.w / max(1, word(a, 62))) * (253.0 / 255.0);
+                    float w = saturate((p - on.a) * 255.0 + 1.0);
+                    rgb += (sqrt(max(on.rgb, 0)) - rgb) * w;
+                } else {
+                    float op = opacity(i.track, a);
+                    if (mode > 0.75) op *= op;
+                    // Premultiplied before BC3 encoding and bilinear filtering.
+                    rgb += (min(on.rgb, on.a) - rgb * on.a) * op;
+                }
             }
         }
         rgb = saturate(rgb);
