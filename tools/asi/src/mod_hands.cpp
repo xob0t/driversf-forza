@@ -1,6 +1,6 @@
 // Driver's hands on each car's own steering rim (issues #99, #117).
 // See research/cockpit.md ("Hands on Forza's rim", "Hands in the chase views") and
-// research/asi.md.
+// research/asi.md. RHD poses and steering inputs: research/rhd-animations.md.
 //
 // Vanilla path (Driver.exe 1.04, confirmed-static): the in-car arms object
 // (class vtable 0x00DE3D38, 0x3A4 bytes, two of them at [engine+0x2A8]+0x10,
@@ -36,6 +36,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <utility>
 
 struct Xf {   // joint transform: p -> rotate(q, p) + t
     float q[4];
@@ -90,6 +91,7 @@ static float g_far = 0.09f;      // m: from here on not at all (the hand is off 
 static float g_max_move = 0.12f; // m: largest move of a hand
 
 static int g_body = 1;           // [hands] chase=0 leaves the occupants alone
+static bool g_mirror_arms, g_mirror_body;  // enabled only with the corresponding steering hooks
 
 // The circle DSF's animations grip. In the arms' pose (A-relative, the car's axes) the fist
 // sits 0.177 m from a column 26.6 degrees up (Regal GNX probe, research/cockpit.md).
@@ -202,7 +204,38 @@ struct Rig {
     Arm arm[2];    // [0] right, [1] left (arms: joints 2..23 released by +0x350, 24..45 by +0x34C)
     bool body;     // the occupant's full-body skeleton, not the in-car arms
     bool ok;
+    int opposite[64];
+    bool paired;
 };
+
+// character_global.fchunk: each joint record starts with the name (36 bytes before
+// the parent). skel_gm and skel_gf even order their arms and faces differently.
+// Require a complete, parent-preserving involution before reversing any input.
+static bool pair_joints(Rig& r)
+{
+    for (int j = 0; j < r.n; j++) {
+        const char* name = (const char*)r.skel + 0x30 + 0x70 * j;
+        if (!*name || !memchr(name, 0, 36) || name_hash(name) != hash_of(r.skel, j)) return false;
+        size_t n = strlen(name);
+        char other[40];
+        if (!strncmp(name, "Right", 5)) sprintf_s(other, "Left%s", name + 5);
+        else if (!strncmp(name, "Left", 4)) sprintf_s(other, "Right%s", name + 4);
+        else {
+            strcpy_s(other, name);
+            if (n >= 2 && name[n - 2] == '_' && (name[n - 1] == 'L' || name[n - 1] == 'R'))
+                other[n - 1] = name[n - 1] == 'L' ? 'R' : 'L';
+        }
+        int k = 0;
+        while (k < r.n && strncmp((const char*)r.skel + 0x30 + 0x70 * k, other, 36)) k++;
+        if (k == r.n || (j && (r.parent[j] < 0 || r.parent[j] >= j))) return false;
+        r.opposite[j] = k;
+    }
+    for (int j = 0; j < r.n; j++) {
+        int k = r.opposite[j];
+        if (r.opposite[k] != j || (j ? r.parent[k] != r.opposite[r.parent[j]] : k != 0)) return false;
+    }
+    return true;
+}
 
 // The occupants are posed on the engine's task threads: rig_for runs under this lock,
 // and a Rig doesn't change once it is filled in.
@@ -290,6 +323,7 @@ static Rig* rig_for_locked(const uint8_t* skel, bool body)
     // body is rooted at the hips.
     r->ok = arms && (body ? !r->arm[0].hanging && !r->arm[1].hanging
                           : r->arm[0].hand >= 2 && r->arm[0].hand <= 23 && r->arm[1].hand >= 24 && r->arm[1].hand <= 45);
+    r->paired = r->ok && pair_joints(*r);
     dsf_log("hands: %s skeleton %p, %d joints: right hand/forearm/arm/shoulder %d/%d/%d/%d, left %d/%d/%d/%d%s%s",
             body ? "occupant" : "arms", skel, r->n, r->arm[0].hand, r->arm[0].fore, r->arm[0].arm, r->arm[0].shoulder,
             r->arm[1].hand, r->arm[1].fore, r->arm[1].arm, r->arm[1].shoulder,
@@ -401,26 +435,229 @@ static void apply(Xf* pose, int j, const float* q, V3 t)
 // The translation of T(x) = q(x - p) + p2: turn by q about p, then p goes to p2.
 static V3 about(const float* q, V3 p, V3 p2) { return sub(p2, rotate(q, p)); }
 
-// Moves one hand onto the rim (both in the pose's frame). `anim` is the circle the
-// animations grip; `model`, when given, gets the same moves (the occupant's model-space
-// transforms, which the skin transforms are built from).
-static void fix_arm(const Rig& rig, Xf* pose, Xf* model, const Arm& a, const Rim& rim, const Circle& anim, float hold,
-                    int side, bool log)
+// ---- right-hand drive (research/rhd-animations.md) ----------------------------
+// DSF +X is left. The car centreline passes between a centred driver's hips
+// even if the wheel isn't numerically at X=0. skel_gm LeftUpleg bind X, metres.
+static bool right_seat(float x) { return x < -0.09634926f; }
+
+static Rig* mirror_rig(uint8_t* object, bool body)
 {
-    V3 W = joint_pos(rig, pose, a.hand);
-    // Hanging arms: Forearm sits at the wrist, Arm at the elbow, Shoulder at the shoulder.
-    // Hip-rooted: Arm at the shoulder, Forearm at the elbow.
-    V3 E = joint_pos(rig, pose, a.hanging ? a.arm : a.fore);
-    V3 S = joint_pos(rig, pose, a.hanging ? a.shoulder : a.arm);
-    // The grip: the middle of the fist (the wrist and the finger joints). On DSF's own
-    // wheels it sits on the rim: 0.177 m from the column, in the rim's plane (Regal GNX
-    // probe, at rest and at full lock).
+    if (!object || !(body ? g_mirror_body : g_mirror_arms)) return nullptr;
+    if (body && *(int*)(object + 0x364) != 0) return nullptr;
+    const uint8_t* spec = vehicle_spec(*(uint8_t**)(object + (body ? 0x360 : 0x348)));
+    if (!spec || !right_seat(*(const float*)(spec + 0x37E0))) return nullptr;
+    const uint8_t* skel = *(const uint8_t**)(object + (body ? 0xD4 : 0xD8));
+    Rig* r = skel ? rig_for(skel, body) : nullptr;
+    return r && r->paired ? r : nullptr;
+}
+
+static V3 reflect_x(V3 v) { return {-v.x, v.y, v.z}; }
+
+// K = model * inverse_bind. Reflect its rotation by S R S (det +1), then
+// put the destination bind pivot exactly at the reflected source pivot.
+static Xf reflected_skin(Xf k, V3 src, V3 dst)
+{
+    V3 p = reflect_x(add(rotate(k.q, src), v3(k.t)));
+    k.q[1] = -k.q[1];
+    k.q[2] = -k.q[2];
+    V3 t = about(k.q, dst, p);
+    k.t[0] = t.x;
+    k.t[1] = t.y;
+    k.t[2] = t.z;
+    return k;
+}
+
+static Xf inverse(const Xf& x)
+{
+    Xf inv = x;
+    quat_conj(x.q, inv.q);
+    V3 t = mul(rotate(inv.q, v3(x.t)), -1);
+    inv.t[0] = t.x;
+    inv.t[1] = t.y;
+    inv.t[2] = t.z;
+    return inv;
+}
+
+static void mirror_pose(const Rig& r, Xf* skin, Xf* model = nullptr, Xf* local = nullptr)
+{
+    for (int j = 0; j < r.n; j++) {
+        int k = r.opposite[j];
+        if (j > k) continue;
+        Xf a = skin[j];
+        skin[j] = reflected_skin(skin[k], r.bind[k], r.bind[j]);
+        if (k != j) skin[k] = reflected_skin(a, r.bind[j], r.bind[k]);
+    }
+    // FUN_005650A0 reads model for head aiming, rewrites Head in local, then
+    // may rebuild the entire pose. Give it a consistent mirrored hierarchy.
+    if (!model) return;
+    for (int j = 0; j < r.n; j++) {
+        Xf bind = inverse(*inverse_bind(r.skel, j));
+        ((ComposeFn)kCompose)(&skin[j], &model[j], &bind);
+        if (!j) local[j] = model[j];
+        else {
+            Xf parent = inverse(model[r.parent[j]]);
+            ((ComposeFn)kCompose)(&parent, &local[j], &model[j]);
+        }
+    }
+}
+
+// Reverse steering before DSF filters it and picks the hand-over-hand side.
+// Restore the physical wheel output after the graph, without changing physics.
+using SampleFn = void(__thiscall*)(uint8_t*);
+using SubmitFn = void(__thiscall*)(uint8_t*, void*);
+
+static void __fastcall arms_sample(uint8_t* driver, void*)
+{
+    ((SampleFn)0x00574130)(driver);
+    if (mirror_rig(*(uint8_t**)(driver + 0x40), false)) {
+        *(float*)(driver + 0x54) *= -1;  // FUN_008AF790
+        *(float*)(driver + 0x70) *= -1;  // additive wheel shake, FUN_005756E0
+    }
+}
+
+static void publish_reach(uint8_t* arms, const Rig& rig, float gear);
+
+static void restore_wheel(uint8_t* arms)
+{
+    // FUN_00514150: transpose only the rotation of this frame's axis-angle
+    // matrix. The hub translation and the previous frame stay in car space.
+    float* m = (float*)(arms + 4);
+    std::swap(m[1], m[4]);
+    std::swap(m[2], m[8]);
+    std::swap(m[6], m[9]);
+    // Both fix_arm and the later counter-turn in FUN_00566FD0 read these.
+    std::swap(*(float*)(arms + 0x34C), *(float*)(arms + 0x350));
+}
+
+static void __fastcall arms_submit(uint8_t* driver, void*, void* packet)
+{
+    ((SubmitFn)0x00573E10)(driver, packet);
+    uint8_t* arms = *(uint8_t**)(driver + 0x40);
+    Rig* rig = mirror_rig(arms, false);
+    if (!rig) return;
+    restore_wheel(arms);
+    if (g_mirror_body) publish_reach(arms, *rig, *(float*)(driver + 0x58));
+}
+
+static void __fastcall body_sample(uint8_t* driver, void*)
+{
+    ((SampleFn)0x0057DC50)(driver);
+    if (!driver[0x92] && mirror_rig(*(uint8_t**)(driver + 0x60), true)) {
+        *(float*)(driver + 0x70) *= -1;  // FUN_008CE950, before FUN_0057E9A0
+        *(float*)(driver + 0x50) *= -1;  // lateral impact, shunt selector at 0057E953
+    }
+}
+
+// FUN_0057E9A0 projects acceleration onto (-forward.z, 0, forward.x).
+// Both the 2D blend and its scalar copy carry (1 + lateral) / 2. Reflect
+// this coordinate only, leaving the longitudinal blend and history alone.
+static void reflect_lean(uint8_t* packet)
+{
+    unsigned count = *(unsigned*)(packet + 0xA4);
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t* param = packet + 0x64 + 8 * i;  // FUN_0057DF60
+        uint32_t key = *(uint32_t*)param;
+        if (key == 0x938DCBF9 || key == 0xDBCF3747) {  // 0057EE70, 0057EEAB
+            float& x = ((float*)(packet + 0xA8))[param[4]];
+            x = 1 - x;
+        }
+    }
+}
+
+static void __fastcall body_submit(uint8_t* driver, void*, void* packet)
+{
+    if (!driver[0x92] && mirror_rig(*(uint8_t**)(driver + 0x60), true)) {
+        reflect_lean((uint8_t*)packet);
+        *(float*)(driver + 0x84) *= -1;  // wheel angle sent to FUN_008CE980
+    }
+    ((SubmitFn)0x0057DF20)(driver, packet);
+}
+
+// The body graphs have no gear-change clip. For a local player's console
+// reach use the cockpit graph's actual fist in car space. Only the main
+// thread samples that graph. The worker receives a copy, never a graph.
+struct Reach {
+    uint8_t* vehicle;
+    V3 fist;
+    float weight;
+};
+static constexpr unsigned kPlayers = 2;  // FUN_0055AF30: one arms object per local player
+static Reach g_reach[kPlayers];
+
+static V3 fist(const Rig& rig, const Xf* pose, const Arm& a)
+{
     V3 g = {0, 0, 0};
     int count = 0;
     for (int j = 0; j < rig.n; j++)
         if (a.group[j] == kHand) g = add(g, joint_pos(rig, pose, j)), count++;
-    if (!count) return;
-    g = mul(g, 1.0f / count);
+    return count ? mul(g, 1.0f / count) : g;
+}
+
+static float grip_weight(V3 g, const Circle& anim, float miss, float* distance)
+{
+    V3 rv = sub(g, anim.centre);
+    V3 rp = sub(rv, mul(anim.axis, dot(rv, anim.axis)));
+    float radial = fabsf(len(rp) - anim.radius) - anim.band, along = dot(rv, anim.axis);
+    if (radial < 0) radial = 0;
+    float off_rig = sqrtf(radial * radial + along * along);
+    if (distance) *distance = off_rig;
+    float off = off_rig < miss ? off_rig : miss;
+    return off <= g_near ? 1.0f : off >= g_far ? 0.0f : (g_far - off) / (g_far - g_near);
+}
+
+static void publish_reach(uint8_t* arms, const Rig& rig, float gear)
+{
+    unsigned player = *(unsigned*)(arms + 0x358);  // FUN_005672B0
+    if (player >= kPlayers) return;
+    Reach reach = {};
+    const uint8_t* state = *(const uint8_t**)(arms + 0xDC);
+    uint32_t clip = state ? *(const uint32_t*)(state + 0x74) : 0;
+    Rim rim;
+    if ((clip == name_hash("GearChange_OffScreen") || clip == name_hash("HandBrakeOn") ||
+         clip == name_hash("HandBrakeOff")) && arms_rim(arms, &rim)) {
+        // FUN_008609C0 interpolates previous*(1-t) + current*t. This packet
+        // has the current matrix, so sample its endpoint into private storage.
+        Xf pose[64] = {};
+        ((EvalFn)kEval)(arms + 0xD4, pose, 64, 0, 1.0f);
+        V3 g = reflect_x(fist(rig, pose, rig.arm[0]));
+        V3 plane = sub(g, mul(rim.axis, dot(g, rim.axis)));
+        V3 target = add(rim.centre, mul(unit(plane), rim.radius));
+        reach.weight = 1 - grip_weight(g, kArmsCircle, len(sub(target, g)), nullptr);
+        reach.fist = mat_point((float*)(arms + 4), g);
+        reach.vehicle = *(uint8_t**)(arms + 0x348);
+        if (g_debug) dsf_log("hands: gear %.0f reach %08X %.3f fist in car %.3f %.3f %.3f", gear, clip, reach.weight,
+                             reach.fist.x, reach.fist.y, reach.fist.z);
+    }
+    EnterCriticalSection(&g_lock);
+    g_reach[player] = reach;
+    LeaveCriticalSection(&g_lock);
+}
+
+static Reach occupant_reach(uint8_t* body)
+{
+    uint8_t* vehicle = *(uint8_t**)(body + 0x360);
+    uint8_t* mgr = *(uint8_t**)(*(uint8_t**)dsf_addr::kEngine + 0x2A8);
+    Reach result = {};
+    EnterCriticalSection(&g_lock);
+    for (unsigned i = 0; i < kPlayers; i++) {
+        // Also check the live attachment. A recycled vehicle address is not a player.
+        if (g_reach[i].vehicle == vehicle && *(uint8_t**)(mgr + 0x10 + 0x3A4 * i + 0x348) == vehicle)
+            result = g_reach[i];
+    }
+    LeaveCriticalSection(&g_lock);
+    return result;
+}
+
+// Moves one hand onto the rim (both in the pose's frame). `anim` is the circle the
+// animations grip; `model`, when given, gets the same moves (the occupant's model-space
+// transforms, which the skin transforms are built from).
+static void fix_arm(const Rig& rig, Xf* pose, Xf* model, const Arm& a, const Rim& rim, const Circle& anim, float hold,
+                    int side, bool log, const Reach* reach = nullptr)
+{
+    // The grip: the middle of the fist (the wrist and the finger joints). On DSF's own
+    // wheels it sits on the rim: 0.177 m from the column, in the rim's plane (Regal GNX
+    // probe, at rest and at full lock).
+    V3 g = fist(rig, pose, a);
     // The hand keeps its angle about the circle the animations turn it on, now about the
     // rim's hub: so it turns with the wheel even where that circle's centre is off the
     // wheel's column (the occupant's seat, cockpit.seat_anchor). For the arms the circle's
@@ -436,21 +673,25 @@ static void fix_arm(const Rig& rig, Xf* pose, Xf* model, const Arm& a, const Rim
     // A hand off the wheel (over the top while turning hand over hand, at the gear stick)
     // is left alone, and fades in as it comes back. On the wheel the fist is near the
     // circle the animations grip or near the rim.
-    V3 rv = sub(g, anim.centre);
-    V3 rp = sub(rv, mul(anim.axis, dot(rv, anim.axis)));
-    float radial = fabsf(len(rp) - anim.radius) - anim.band, along = dot(rv, anim.axis);
-    if (radial < 0) radial = 0;
-    float off_rig = sqrtf(radial * radial + along * along);
-    float off = off_rig < miss ? off_rig : miss;
-    float w = hold * (off <= g_near ? 1.0f : off >= g_far ? 0.0f : (g_far - off) / (g_far - g_near));
+    float off_rig;
+    float w = hold * grip_weight(g, anim, miss, &off_rig);
     if (miss > g_max_move) delta = mul(delta, g_max_move / miss);
     delta = mul(delta, w);
+    // The cap limits rim correction only. A console reach follows the clip
+    // as the cockpit IK lets go, subject to the occupant's bone lengths.
+    if (reach && reach->weight > 0)
+        delta = add(mul(delta, 1 - reach->weight), mul(sub(reach->fist, g), reach->weight));
     if (log)
         dsf_log("hands: %s %s grip (%.3f %.3f %.3f) %.1f cm from the column, %.1f cm off the rim (r %.1f cm), %.1f cm off "
                 "the animations' circle; hold %.2f weight %.2f, moved %.1f cm",
                 rig.body ? "occupant" : "arms", side ? "left" : "right", g.x, g.y, g.z, from_column * 100, miss * 100,
                 rim.radius * 100, off_rig * 100, hold, w, len(delta) * 100);
     if (len(delta) < 1e-4f) return;
+    V3 W = joint_pos(rig, pose, a.hand);
+    // Hanging arms: Forearm sits at the wrist, Arm at the elbow, Shoulder at the shoulder.
+    // Hip-rooted: Arm at the shoulder, Forearm at the elbow.
+    V3 E = joint_pos(rig, pose, a.hanging ? a.arm : a.fore);
+    V3 S = joint_pos(rig, pose, a.hanging ? a.shoulder : a.arm);
     // Two-bone IK: the shoulder stays, the wrist goes to W + delta, the elbow stays in
     // the plane of shoulder, elbow and wrist, and both bones keep their length.
     float l1 = len(sub(E, S)), l2 = len(sub(W, E));
@@ -498,10 +739,11 @@ static void __fastcall eval_hook(void* graph, void*, void* pose, int count, int 
     if (pose != (void*)kPose) return;
     uint8_t* arms = (uint8_t*)graph - 0xD4;
     if (!*(void**)(arms + 0x348)) return;
-    if (g_debug) probe(arms, *(uint32_t*)((uint8_t*)_AddressOfReturnAddress() + 0xAC));
     Rim rim;
     if (g_qmode < 0) check_convention();   // here, not in DllMain: it calls the game's math
     if (g_qmode != 0 && g_qmode != 1) return;
+    if (Rig* mirror = mirror_rig(arms, false)) mirror_pose(*mirror, (Xf*)pose);
+    if (g_debug) probe(arms, *(uint32_t*)((uint8_t*)_AddressOfReturnAddress() + 0xAC));
     if (!arms_rim(arms, &rim)) return;
     Rig* rig = rig_for(*(const uint8_t**)(arms + 0xD8), false);
     if (!rig) return;
@@ -547,6 +789,7 @@ static bool is_occupant(const uint8_t* body)
     return off < kOccupantSize * kOccupants && off % kOccupantSize == 0;
 }
 
+template<bool First>
 static void __fastcall body_skin_hook(void* skel, void*, Xf* local, Xf* model, Xf* skin)
 {
     ((SkinBuildFn)kSkinBuild)(skel, local, model, skin);
@@ -567,6 +810,8 @@ static void __fastcall body_skin_hook(void* skel, void*, Xf* local, Xf* model, X
         return;
     }
     if (!*(uint8_t**)(body + 0x360) || *(int*)(body + 0x364) != 0) return;
+    Rig* mirror = mirror_rig(body, true);
+    if (First && mirror && mirror->skel == skel) mirror_pose(*mirror, skin, model, local);
     Rim rim;
     bool has_rim = body_rim(body, &rim);
     DWORD now = GetTickCount();
@@ -576,11 +821,20 @@ static void __fastcall body_skin_hook(void* skel, void*, Xf* local, Xf* model, X
         log = now - (DWORD)last >= 1500 && InterlockedCompareExchange(&g_body_last_log, (LONG)now, last) == last;
     }
     if (!has_rim && !log) return;
-    Rig* rig = rig_for((const uint8_t*)skel, true);
+    Rig* rig = mirror && mirror->skel == skel ? mirror : rig_for((const uint8_t*)skel, true);
     if (log) body_probe(slot, body, rig, skin, has_rim ? &rim : nullptr);
     if (!rig || !has_rim) return;
     fix_arm(*rig, skin, model, rig->arm[0], rim, kBodyCircle, 1.0f, 0, log);
-    fix_arm(*rig, skin, model, rig->arm[1], rim, kBodyCircle, 1.0f, 1, log);
+    Reach reach = {};
+    if (mirror == rig) {
+        reach = occupant_reach(body);
+        if (reach.weight > 0 && !mat_inverse_point((float*)body, reach.fist, false, &reach.fist)) reach.weight = 0;
+    }
+    fix_arm(*rig, skin, model, rig->arm[1], rim, kBodyCircle, 1.0f, 1, log, &reach);
+    if (g_debug && reach.weight > 0) {
+        V3 car = mat_point((float*)body, fist(*rig, skin, rig->arm[1]));
+        dsf_log("hands: occupant reach %.3f left in car %.3f %.3f %.3f", reach.weight, car.x, car.y, car.z);
+    }
 }
 
 // ---- debug probe ---------------------------------------------------------------
@@ -648,15 +902,6 @@ static void probe(uint8_t* arms, uint32_t caller)
     }
 }
 
-static V3 fist(const Rig& rig, const Xf* pose, const Arm& a)
-{
-    V3 g = {0, 0, 0};
-    int count = 0;
-    for (int j = 0; j < rig.n; j++)
-        if (a.group[j] == kHand) g = add(g, joint_pos(rig, pose, j)), count++;
-    return count ? mul(g, 1.0f / count) : g;
-}
-
 // One occupant every 1.5 s: the car, his seat matrix and world matrix, the rim in his
 // frame, and both fists (the wrist and finger joints) with their elbows and shoulders.
 static void body_probe(uint8_t* slot, uint8_t* body, const Rig* rig, const Xf* skin, const Rim* rim)
@@ -713,6 +958,15 @@ void mod_hands_init()
         return;
     }
     dsf_log("hands: pose hook at %08X (debug %d)", kEvalCall, g_debug);
+    bool rhd = cfg_bool("hands", "rhd_mirror", true);
+    if (rhd) {
+        Hook hooks[] = {
+            {0x005745FC, (void*)arms_sample, 5, {0xE8, 0x2F, 0xFB, 0xFF, 0xFF}, true}, // initial state
+            {0x00570CE2, (void*)arms_sample, 5, {0xE8, 0x49, 0x34, 0x00, 0x00}, true},
+            {0x00570D5C, (void*)arms_submit, 5, {0xE8, 0xAF, 0x30, 0x00, 0x00}, true},
+        };
+        g_mirror_arms = hooks_match("hands: RHD arms", hooks, 3) && apply_hooks("hands: RHD arms", hooks, 3);
+    }
     // The occupant: all three sites or none.
     if (!g_body) {
         dsf_log("hands: chase=0; the occupants (chase views, AI drivers) are left alone");
@@ -721,8 +975,8 @@ void mod_hands_init()
     g_tls = TlsAlloc();
     // The skin builds first: without the task hook they find no slot and do nothing.
     Hook body_hooks[3] = {
-        {kBodySkinCalls[0], (void*)body_skin_hook, 5, {}, true},
-        {kBodySkinCalls[1], (void*)body_skin_hook, 5, {}, true},
+        {kBodySkinCalls[0], (void*)body_skin_hook<true>, 5, {}, true},
+        {kBodySkinCalls[1], (void*)body_skin_hook<false>, 5, {}, true},
         {kBodyTaskCall, (void*)body_task_hook, 5, {}, true},
     };
     memcpy(body_hooks[0].old, kBodySkinCallBytes[0], 5);
@@ -737,6 +991,14 @@ void mod_hands_init()
         return;
     }
     dsf_log("hands: occupant hooks at %08X, %08X, %08X", kBodyTaskCall, kBodySkinCalls[0], kBodySkinCalls[1]);
+    if (rhd) {
+        Hook hooks[] = {
+            {0x0057105A, (void*)body_sample, 5, {0xE8, 0xF1, 0xCB, 0x00, 0x00}, true},
+            {0x005710DC, (void*)body_submit, 5, {0xE8, 0x3F, 0xCE, 0x00, 0x00}, true},
+        };
+        g_mirror_body = hooks_match("hands: RHD occupants", hooks, 2) && apply_hooks("hands: RHD occupants", hooks, 2);
+        dsf_log("hands: RHD mirror arms=%d occupants=%d", g_mirror_arms, g_mirror_body);
+    }
 }
 
 #ifdef DSF_OFFLINE_TEST
@@ -750,6 +1012,74 @@ int mod_hands_selftest()
     g_qmode = -1;
     check_convention();
     fails += g_qmode != 0;
+    fails += !g_mirror_arms || !g_mirror_body;
+    fails += !right_seat(-0.127936f) || right_seat(-0.000628f) || right_seat(0.37607f);
+    {
+        uint8_t arms[0x3A4] = {};
+        float* m = (float*)(arms + 4);
+        m[1] = m[10] = m[15] = 1;
+        m[4] = -1;
+        m[12] = -0.3f;
+        *(float*)(arms + 0x350) = 1;
+        restore_wheel(arms);
+        fails += m[1] != -1 || m[4] != 1 || m[12] != -0.3f ||
+                 *(float*)(arms + 0x350) != 0 || *(float*)(arms + 0x34C) != 1;
+        uint8_t packet[0xD4] = {};
+        *(unsigned*)(packet + 0xA4) = 3;
+        *(uint32_t*)(packet + 0x64) = 0x938DCBF9;
+        *(uint32_t*)(packet + 0x6C) = 0xDBCF3747;
+        *(uint32_t*)(packet + 0x74) = 0x2F250D44;
+        packet[0x70] = 2;
+        packet[0x78] = 3;
+        float* values = (float*)(packet + 0xA8);
+        values[0] = values[2] = 0.25f;
+        reflect_lean(packet);
+        fails += values[0] != 0.75f || values[1] != 0 || values[2] != 0.75f || values[3] != 0;
+    }
+    // Asymmetric bind pivots and axes. Check the posed pivots and a direction
+    // on each side, including a self-paired root. DSF's second skin build
+    // (after head aiming) must reproduce the mirrored pose from local alone.
+    {
+        uint8_t skel[0x30 + 5 * 0x70] = {};
+        *(int*)(skel + 0x24) = 5;
+        Rig r = {};
+        r.skel = skel;
+        r.n = 5;
+        const char* names[] = {"Hips", "LeftHand", "RightHand", "Lip_R", "Lip_L"};
+        Xf original[5], skin[5], local[5], model[5], rebuilt[5];
+        for (int j = 0; j < r.n; j++) {
+            uint8_t* rec = skel + 0x30 + j * 0x70;
+            strcpy_s((char*)rec, 36, names[j]);
+            *(int*)(rec + 0x24) = r.parent[j] = j ? 0 : -1;
+            *(uint32_t*)(rec + 0x28) = name_hash(names[j]);
+            Xf bind = {{}, {j % 2 ? 0.3f : -0.31f, j * 0.02f, 0.4f, 1}};
+            quat_axis({0, 1, 0}, j * 0.2f, bind.q);
+            *(Xf*)(rec + 0x50) = inverse(bind);
+            r.bind[j] = v3(bind.t);
+            original[j] = {{}, {0.1f * j, 0.02f, -0.3f, 1}};
+            quat_axis(unit({1, 2, 3}), 0.4f * j, original[j].q);
+            skin[j] = original[j];
+        }
+        bool ok = pair_joints(r) && r.opposite[1] == 2 && r.opposite[4] == 3;
+        if (ok) {
+            mirror_pose(r, skin, model, local);
+            ((SkinBuildFn)kSkinBuild)(skel, local, model, rebuilt);
+            for (int j = 0; j < r.n; j++) {
+                int k = r.opposite[j];
+                V3 p = reflect_x(joint_pos(r, original, k));
+                V3 v = {1, 2, 3};
+                ok &= near3(joint_pos(r, rebuilt, j), p) && near3(v3(model[j].t), p);
+                ok &= near3(rotate(rebuilt[j].q, v), reflect_x(rotate(original[k].q, reflect_x(v))));
+            }
+            mirror_pose(r, skin);
+            for (int j = 0; j < r.n; j++) ok &= near3(v3(skin[j].t), v3(original[j].t));
+        }
+        r.parent[4] = 1;
+        if (!ok || pair_joints(r)) {
+            printf("hands selftest: mirror pairing, bind pivot or second skin build failed\n");
+            fails++;
+        }
+    }
     const float radii[2] = {0.20f, 0.15f};
     float near_was = g_near, far_was = g_far;
     g_near = 1.0f, g_far = 2.0f;   // the IK alone: every hand on the wheel
@@ -866,6 +1196,11 @@ int mod_hands_selftest()
              fabsf(len(sub(W, E)) - len(sub(at[5], at[4]))) < 1e-3f &&
              fabsf(len(sub(joint_pos(rig, pose, 3), S)) - len(sub(at[3], at[2]))) < 1e-3f;
         for (int j = 0; j < 8; j++) ok = ok && len(sub(joint_pos(rig, model, j), joint_pos(rig, pose, j))) < 1e-5f;
+        // A console target beyond the rim correction cap, still within reach.
+        Reach reach = {nullptr, {0.32f, 0.24f, 0.25f}, 1.0f};
+        fix_arm(rig, pose, model, a, rim, c, 1.0f, 1, false, &reach);
+        ok = ok && near3(fist(rig, pose, a), reach.fist) && near3(fist(rig, model, a), reach.fist) &&
+             near3(joint_pos(rig, pose, 2), S);
         if (!ok)
             printf("hands selftest occupant r %.2f drop %.2f: fist %.4f (off %.4f), shoulder moved %.4f\n", r, drop, radial,
                    off, len(sub(S, at[2])));
