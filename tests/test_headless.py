@@ -74,13 +74,13 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
         captures = []
         for d in range(2):
             captures.append(
-                f" draw f=7 paint ps=761B0520 vs=12345678 d={d}\n"
+                f" draw f=7 paint ps=761B0520 vs=12345678 rt=0001 d={d}\n"
                 f" state f=7 d={d} dip=4,1,0,3,3,1 vp=0,0,4,5,0,1 rs=22:2 {states}\n"
             )
             (folder / f"f000007-d{d:04d}.bin").write_bytes(
                 bytes([d]) * 7680 + bytes(8) + bytes.fromhex("ff00000011000000")
             )
-        log.write_text("".join(captures) + " exposure f=7 La=0.25\n")
+        log.write_text("".join(captures) + " exposure f=7 La=0.25\nend dump f=7 draws=2 cap=3\n")
         draws, la = scene.scenario(log, folder, 7)
         size, textures, packets, report = scene.submit(car, draws, None)
         assert la == 0.25 and size == (4, 5) and not textures and not report["unmatched"]
@@ -93,6 +93,9 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
             scene.submit(car, draws, None)
         with TestCase().assertRaisesRegex(ValueError, "incomplete scenario"):
             scene.scenario(log, folder, 8)
+        log.write_text(log.read_text().replace("cap=3", "cap=2"))
+        with TestCase().assertRaisesRegex(ValueError, "draw cap"):
+            scene.scenario(log, folder, 7)
 
 
 def test_reference_orientation_and_scoring():

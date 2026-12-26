@@ -119,11 +119,18 @@ def _capture(folder, frame, index, draw, state):
 def scenario(log: Path, folder: Path, frame: int) -> tuple[list[Capture], float]:
     draws, states = {}, {}
     la = None
+    end = None
     for line in log.read_text(errors="replace").splitlines():
-        if not line.lstrip().startswith((f"draw f={frame} ", f"state f={frame} ", f"exposure f={frame} ")):
+        if not line.lstrip().startswith(
+            (f"draw f={frame} ", f"state f={frame} ", f"exposure f={frame} ", f"end dump f={frame} ")
+        ):
             continue
         fields = _pairs(line)
-        if "La" in fields:
+        if "draws" in fields:
+            end = int(fields["draws"])
+            if "cap" in fields and end >= int(fields["cap"]):
+                raise ValueError(f"draw cap reached in frame {frame}")
+        elif "La" in fields:
             la = float(fields["La"])
         elif "d" in fields:
             table = states if "dip" in fields else draws
@@ -131,9 +138,14 @@ def scenario(log: Path, folder: Path, frame: int) -> tuple[list[Capture], float]
             if index in table:
                 raise ValueError(f"duplicate draw {index} in frame {frame}")
             table[index] = fields
-    if not draws or draws.keys() != states.keys() or la is None or not np.isfinite(la) or la <= 0:
+    if not draws or end != len(draws) or draws.keys() != set(range(end)) or draws.keys() != states.keys():
+        raise ValueError(f"incomplete scenario for frame {frame}")
+    if la is None or not np.isfinite(la) or la <= 0:
         raise ValueError(f"incomplete scenario or missing exposure for frame {frame}")
-    return [_capture(folder, frame, i, draws[i], states[i]) for i in sorted(draws)], la
+    targets = {d["rt"] for d in draws.values() if d["ps"] == PAINT_PS}
+    if len(targets) != 1:
+        raise ValueError(f"expected one player paint target in frame {frame}")
+    return [_capture(folder, frame, i, draws[i], states[i]) for i in range(end) if draws[i]["rt"] in targets], la
 
 
 def geometry(mesh: vm.Mesh, sub: vm.SubModel) -> tuple[int, bytes, bytes]:
