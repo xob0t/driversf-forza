@@ -159,6 +159,17 @@ def test_cube(shaders):
     verify([cube], draws, rectangles)
 
 
+def test_alpha(shaders):
+    white = words(1, 1, 113, 1) + blob(rgba(1, 1, 1, 1))
+    box = (0, 0, 8, H)
+    # D3DBLEND_SRCALPHA / INVSRCALPHA. Green at half opacity over opaque red.
+    src = draw(shaders, box, 0, 0, (1, 0, 0, 1))
+    glass = draw(shaders, box, 1, 0, (0, 1, 0, 0.5), states=[(7, 0), (27, 1), (19, 5), (20, 6)])
+    # Alpha test GREATER than zero must leave the remaining stencil clear.
+    clear = draw(shaders, (8, 0, W, H), 0, 0, (1, 1, 1, 0), states=[(15, 1), (25, 5), (185, 1)])
+    verify([white], [src, glass, clear], [(box, rgba(0.5, 0.5, 0, 0.75))])
+
+
 def test_invalid(tex, first, vertex):
     data = frame([tex], [first])
     index = 24 + len(tex) + 8 + 4 + 4 * 24 + 4
@@ -184,6 +195,7 @@ if __name__ == "__main__":
     shaders = vertex, compile_shader("pixel", "ps_3_0", PS)
     verify([], [], [])
     test_invalid(*test_scene(shaders), vertex)
+    test_alpha(shaders)
     test_compressed(shaders)
     test_cube((vertex, compile_shader("cube", "ps_3_0", CUBE)))
     print("PASS: SM3, constants, depth, culling, state reset, FP16, stencil, DXT1/3/5, cube mips, invalid streams")

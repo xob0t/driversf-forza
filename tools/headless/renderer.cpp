@@ -73,6 +73,15 @@ static ComPtr<IDirect3DDevice9> createDevice(HWND window, D3DCAPS9& caps) {
     ComPtr<IDirect3D9> api;
     api.Attach(Direct3DCreate9(D3D_SDK_VERSION));
     require(api != nullptr, "Direct3DCreate9 failed");
+    // Creating an FP16 surface alone does not guarantee alpha blending or
+    // alpha test support. Vehicle glass and decals need both.
+    D3DDISPLAYMODE mode{};
+    CHECK(api->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &mode));
+    CHECK(api->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format,
+          D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING,
+          D3DRTYPE_SURFACE, D3DFMT_A16B16G16R16F));
+    for (auto fmt : {D3DFMT_A16B16G16R16F, D3DFMT_A8R8G8B8})
+        CHECK(api->CheckDepthStencilMatch(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format, fmt, D3DFMT_D24S8));
     D3DPRESENT_PARAMETERS pp{};
     pp.hDeviceWindow = window;
     pp.Windowed = TRUE;
@@ -299,7 +308,7 @@ static void coverage(Device dev, IDirect3DSurface9* mask, UINT w, UINT h) {
     CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex)));
 }
 
-static void readback(Device dev, IDirect3DSurface9* rt, std::ofstream& out) {
+static std::vector<char> readback(Device dev, IDirect3DSurface9* rt) {
     D3DSURFACE_DESC desc;
     CHECK(rt->GetDesc(&desc));
     Surface cpu;
@@ -307,18 +316,18 @@ static void readback(Device dev, IDirect3DSurface9* rt, std::ofstream& out) {
     CHECK(dev->GetRenderTargetData(rt, cpu.Get()));
     D3DLOCKED_RECT lock;
     CHECK(cpu->LockRect(&lock, nullptr, D3DLOCK_READONLY));
-    std::vector<char> mask(desc.Width);
+    const bool hdr = desc.Format == D3DFMT_A16B16G16R16F;
+    const size_t stride = size_t(desc.Width) * (hdr ? 8 : 1);
+    require(lock.Pitch > 0 && size_t(lock.Pitch) >= (hdr ? stride : 4 * stride), "short readback pitch");
+    std::vector<char> pixels(stride * desc.Height);
     for (UINT y = 0; y < desc.Height; ++y) {
         const auto* row = static_cast<const char*>(lock.pBits) + size_t(y) * lock.Pitch;
-        if (desc.Format == D3DFMT_A16B16G16R16F) {
-            out.write(row, 8 * desc.Width);
-        } else {
-            for (UINT x = 0; x < desc.Width; ++x) mask[x] = row[4 * x] != 0;
-            out.write(mask.data(), desc.Width);
-        }
+        auto* dst = pixels.data() + y * stride;
+        if (hdr) memcpy(dst, row, stride);
+        else for (size_t x = 0; x < desc.Width; ++x) dst[x] = row[4 * x] != 0;
     }
     CHECK(cpu->UnlockRect());
-    require(out.good(), "output write failed");
+    return pixels;
 }
 
 static void render(Input& in, const wchar_t* path) {
@@ -371,10 +380,13 @@ static void render(Input& in, const wchar_t* path) {
     CHECK(dev->EndScene());
     // A lost D3D9 device can silently discard draws. We never Present.
     CHECK(dev->TestCooperativeLevel());
+    auto hdr = readback(dev, colour.Get());
+    auto coverageBytes = readback(dev, mask.Get());
+    CHECK(dev->TestCooperativeLevel());
     std::ofstream out(path, std::ios::binary);
     require(out.good(), "cannot open output");
-    readback(dev, colour.Get(), out);
-    readback(dev, mask.Get(), out);
+    out.write(hdr.data(), std::streamsize(hdr.size()));
+    out.write(coverageBytes.data(), std::streamsize(coverageBytes.size()));
     out.close();
     require(out.good(), "output close failed");
 }

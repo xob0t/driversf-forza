@@ -13,7 +13,7 @@ programs and checks the output byte for byte. All build and test files go in
 One invocation renders one frame. It creates a hidden, non-activating window
 and uses the default adapter's D3D9 HAL with hardware vertex processing.
 It never calls `Present`. The adapter must support SM3, the requested texture
-formats and an FP16 render target with D24S8. Use trusted shader bytecode.
+formats and FP16 blending and D24S8 with both targets. Use trusted shader bytecode.
 The reader checks stream boundaries and shader token lengths, then relies on
 D3D9 for program semantics. Check the exit code before reading the output.
 Zero means success, 1 indicates an input, device or I/O failure, and 2 means
