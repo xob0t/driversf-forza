@@ -518,6 +518,43 @@ skipping per-car `host_select` for vehicle cloning:
      `dims.middle_axle is not None` and falls back to legacy `host_select` with
      `host_free=False` / `host_free_hierarchy=False`.
 
+**Production default switchover & 721-car roster sweep (2026-12-26):**
+- Host-free mode is now the production default for `port_car` and `port_batch`
+  (`build` and `plan`; `--host-free` kept for compatibility; `--legacy-host`
+  opts out to per-car `host_select`; an explicit `--host <id>` without
+  `--host-free` honors legacy donor `<id>`, while `--host <id> --host-free`
+  runs host-free against template `<id>`). `forza2dsf.ConvertOptions.host_free_hierarchy`
+  remains `False` as the low-level default.
+- **Template `266` `VSRT` `NONR` starvation fix (`HOST_FREE_SOUND_FALLBACK_ID = 236`):**
+  An earlier 721-car `--host-free --cache-only --packages` sweep on `ocean`
+  (`a9a3223e`) exposed two bugs from template `266`'s `408,592`-byte (`0x63C10`,
+  `VSVH+SBAK+GRBK`) `VSRT` — the 2nd largest `VSRT` in all 150 vanilla vehicles,
+  leaving only `37,872` B (`36,848` B before `paint.install`'s `0x400` margin)
+  under the `0x6D000` (`446,464` B) SSLP `NONR` buffer: `13/721` active-spoiler
+  cars overflowed `0x6D000` (`0x70xxx..0x71xxx`) without Forza audio, and
+  `206/708` cars hit `NONR >= 440,000` inside `paint.install` (truncating
+  factory paint palettes before `fit_forza_sound` ran, e.g. `LAM_LP7004_12`
+  crushed to 1 colour). Swapping the fallback `VSRT` before `forza2dsf.convert`
+  to `236` (`Pontiac Trans Am 1980`, `284,384` B = `0x456E0`, `VSVH+SBAK` only,
+  `124,208` B smaller than `266`, unless `--sound-host` overrides it) fixes both
+  issues while keeping Forza engine sound primary when discs are present.
+- **6-wheeler guard (`dims.middle_axle`):** `port_car` detects
+  `dims.middle_axle is not None` (FH4 6x6 trucks; `0/721` FH1/FM4 cars) and
+  automatically falls back to legacy `host_select` with `host_free=False` /
+  `host_free_hierarchy=False`.
+- **Full 721-car `ocean` sweep (`--roster --cache-only --packages --no-archive`,
+  default host-free, commit `74c7c004`):** **`721/721` built, `0` failed**,
+  `721/721` `upvh lint ok`, `721/721` `fallback=None`, `721/721` derived `VSCT`
+  and `vehicleStats`, `721/721` `host_free_mesh=True`, `721/721` `dsfcar.validate`
+  with `0` problems, `0/721` cars with `NONR >= 440,000` (max `NONR = 362,464` B
+  = `0x587E0` on `AUD_TT_07`, `+84,000` B headroom under `0x6D000`), and
+  `0/721` paint truncations (`LAM_LP7004_12` keeps all 11/11 factory colours,
+  `LAM_DiabloSV_97` 10/10, `MAZ_RX7_97` 5/5, all 13 active-spoiler cars pass
+  with `+84,000..+113,952` B headroom). Local ISO + `--no-forza-sound` checks on
+  `BUG_VeyronSS_11` (`NONR 0x5F290` with Forza sound / `0x52D10` without) and
+  `LAM_LP7004_12` (`0x56E00` / `0x50CB0`, 11/11 colours in both modes) confirmed
+  full palette preservation alongside Forza engine audio.
+
 **Confirmed-runtime validation (2026-12-26, full 5-pillar `--host-free`):**
 7 diverse archetypes built paired (`default` per-car hosts `227/147/211/252/248/250/135`
 vs `--host-free` single-template `266` Desanne with `--packages --gui`):
@@ -626,9 +663,10 @@ paired builds, VM tests and remaining ownership conflicts.
    single-template UPVH generator.~~ **Resolved (confirmed-static, PR #1110 +
    wired into `hierarchy_gen.py`):** `panel_box_from_points`, `panel_body_mass`
    (`max(5 kg, 20 kg/m³ * V)`), `panel_box_inertia`, and `hinge_defaults`.
-7. Remaining items before `--host-free` can become the production default:
-   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks), fallback-only
-   `VSRT`/interior paths, template `266` `MACO` shader slots, and full 721-car
-   roster validation. (UPVH/MODL generation, root collision hull, `s12`/`UV1`
-   mesh fields, host-free licence plates, SSIC `VSCT`, `vehicleStats` metadata,
-   and VO3D synthesis are all wired end-to-end under opt-in `--host-free`.)
+7. Remaining host-free follow-ups after the production default switchover:
+   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks — currently auto-falling
+   back to legacy `host_select`), template `266` `MACO` shader slots, and
+   fallback-only `VSRT` (`236`) / interior `N+1000` (`266`) paths. (UPVH/MODL
+   generation, root collision hull, `s12`/`UV1` mesh fields, host-free licence
+   plates, SSIC `VSCT`, `vehicleStats` metadata, VO3D synthesis, and full
+   `721/721` roster validation are complete and enabled by default.)
