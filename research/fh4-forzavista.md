@@ -874,7 +874,70 @@ before seams, variants, resource headers and alignment.
 
 All 81 grille sources and all 21 badge sources in the requested
 programs are present. Apart from the Honda layered shader above,
-the Jeep DeBerti Wrangler's four trunkbay blackHole triangles do
-not yield an eligible sheet. On the Jarama both screw_015_tarnished
+the Jeep DeBerti Wrangler's four trunkbay blackHole triangles have
+a decodable circle mask but no opaque draw on the same eligible
+model. They cannot claim a bay on their own. On the Jarama both screw_015_tarnished
 crops (four engine and eight trunkliner triangles) have maximum
 alpha zero and stay out.
+
+### Paired builds and panel removal
+
+Build the same stock selections on ef2947f8 and with the new paths
+using `fh4 fleet --jobs 1`. The first seven rows use the default
+template 266 in `out/before` and `out/after`. The last two repeat
+with `--legacy-host` in `out/legacy-before` and `out/legacy-after`.
+Sizes are the aligned kind 0 entries. The triangle counts include
+the panel geometry once and exclude its merged duplicate.
+
+| Car | Artwork T before | After | Bytes before | After |
+| --- | ---: | ---: | ---: | ---: |
+| ALF_Giulia_16 | 50 | 67 | 11,251,712 | 11,251,712 |
+| BMW_M3E92_08 | 43 | 57 | 9,969,664 | 9,969,664 |
+| ast_vulcan_16 | 250 | 638 | 11,603,968 | 11,624,448 |
+| HON_CRXMugen_84 | 49 | 85 | 14,671,872 | 20,254,720 |
+| AUD_2_SportQuattro_86 | 2 | 197 | 9,211,904 | 9,334,784 |
+| CHE_HooniganNova_72 | 32 | 257 | 9,555,968 | 10,285,056 |
+| MAZ_RX7_97 | 0 | 0 | 8,798,208 | 8,798,208 |
+| ALF_Giulia_16 legacy | 50 | 67 | 11,280,384 | 11,284,480 |
+| HON_CRXMugen_84 legacy | 49 | 85 | 14,712,832 | 20,295,680 |
+
+All 18 archives had zero lint problems and all 18 packages passed
+`dsfcar.validate`. Kinds 1 and 2 and the garage DDS matched byte for
+byte on all nine pairs. The RX-7's full entry also matched. In
+`out/check.py`, resolve the new materials through MODL, SBMC and
+VXCK. All use mask 4, stride 32, the six full colour and two depth
+programs and the expected s9 owner. The absolute vertex indices of
+each merged draw set match the individual panels as a multiset.
+The highest local artwork index was 942 on the Vulcan. Legacy
+templates 196 and 184 kept the same triangle totals as template 266.
+
+Run `render_compare diff --jobs 1` with the FH4 scene and report
+adapter used above. The merged host-free comparison in `out/rc/art`
+has six changed cars rendering alike and one unchanged control.
+Both legacy pairs in `out/rc/legacy` render alike. The view callback
+also compared RGB and alpha directly on the five exterior views
+and cockpit across their lighting modes. All 96 host-free and 32
+legacy image pairs have zero differing pixels.
+
+In `out/open_bay.py`, draw the individual mask 4 panels excluding
+roles 4 and 5 with physical palette 0. At 1200 by 850 with the same
+47 degree horizontal field of view, the six changed cars in table
+order differ at 499, 740, 947, 3,813, 1,712 and 2,032 pixels.
+`out/zoom.py` uses a closer view of each detail. In particular the
+Vulcan adds markings on the suspension, and the Nova adds the mesh
+around the air filter. These are offline renders.
+
+For the game check use `run-series.ps1 -Remote ocean -Packages`
+(headless Wine and DXVK). Assign IDs 304 through 310 in table order.
+Drive 310 and request each subject separately as a parked copy.
+The probe logs `removeAllPanels ok` for both vehicles before the
+fixed views. The parked models report both interior and exterior
+LODs unloaded, so these views exercise the full entry. Compare
+the following `observe` frames under the local run root.
+
+| Before run | After run | Frames before / after | Visible change |
+| --- | --- | --- | --- |
+| ocean-20261226-222727 | ocean-20261226-224308 | 49 / 49 | Giulia green cloverleaf on the white triangle |
+| ocean-20261226-222727 | ocean-20261226-224308 | 109 / 109 | BMW tricolour M beside V8 |
+| ocean-20261226-223532 | ocean-20261226-224309 | 34 / 33 | CRX battery, cap and front crossmember labels |
+| ocean-20261226-223532 | ocean-20261226-224309 | 68 / 67 | Sport quattro mesh below the windscreen |
