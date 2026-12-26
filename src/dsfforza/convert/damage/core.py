@@ -80,8 +80,10 @@ K_NEAREST = 6
 # (compound panels, cylinders, shared-model groups, alt_collision; ~0.3% of panels).
 # Single-box panels (99.7%) now build directly from Forza panel vertices in tree.py.
 COLLISION_SCALE = (0.67, 1.5)
-# TODO(fit, #903): outlier trim for donor-to-Forza root hull mapping; 8 stray
-# vertices 0.4 m above the Spark's roof made its hull that tall (#210).
+# TODO(fit, #903): outlier trim retained only for the donor-mapping fallback on
+# non-standard (trailer/ramp/cylinder) donor root hulls; standard car hosts and
+# --host-free-hierarchy now build root hulls directly in damage/hull.py without
+# percentile trimming (#210, #903 Item 4c).
 HULL_TRIM = 0.002
 FACING_WEIGHT = 0.15  # normalised-distance penalty per unit of normal mismatch (UV1 lookup)
 MAX_HINGE_MOVE = 0.35  # m; a panel hinge mapped further than this keeps the host's

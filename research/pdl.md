@@ -1,12 +1,15 @@
 # Collision shapes in the two vehicle formats
 
-The converter generates single-box panel rigid bodies and PDL collision boxes
-directly from intact Forza panel vertices (`tree.py`: pure-X OBB for tilted
-bonnets/boots/glass, exact AABB for other panels, exact `mass = max(5, 20*V)`,
-exact cuboid inertia `m/3 * (ej^2 + ek^2)`, exact `00BD5200` car-space radius),
-while donor-scaled root compound hulls (`damage.md#collision-hull-210`,
-`HULL_TRIM`) and the rare (`~0.3%`) compound/cylinder/shared-model panel
-fallback (`COLLISION_SCALE`) remain marked `TODO(fit, #903)`.
+The converter generates both single-box panel rigid bodies / PDL collision boxes
+(`tree.py`: pure-X OBB for tilted bonnets/boots/glass, exact AABB for other
+panels, exact `mass = max(5, 20*V)`, exact cuboid inertia `m/3 * (ej^2 + ek^2)`,
+exact `00BD5200` car-space radius) and host-free compound root collision hulls
+(`hull.py`: 1–4 pure-X oriented boxes directly from Forza's structural exterior
+shell and `Data_CarBody` ride height, replacing template 266's
+`ROOT_HULL_266_PRIMS` and donor root-hull scaling on all standard `0x900` car
+hosts). Only the rare (`~0.3%`) compound/cylinder/shared-model panel fallback
+(`COLLISION_SCALE`) and special non-`0x900` trailer/ramp/cylinder donor roots
+(`HULL_TRIM`) remain marked `TODO(fit, #903)`.
 
 Run against the 721-car batch with the original car archives,
 prepared databases and cache available.
@@ -483,3 +486,97 @@ discrepancy and `4,600 / 10,806` panels with `> 5%` mass error (`p90 = 49.74%`,
   on `243` glass; `22` drawn). They already receive exact `panel_body_mass` and
   `rebuild_pdl_bounds` in `plan.py` and disappear under `--host-free-hierarchy`
   where every panel is single-box.
+
+### Host-free compound root collision hull (`damage/hull.py`, `#903` Item 4c, confirmed-runtime)
+
+`src/dsfforza/convert/damage/hull.py` replaces template `266`'s hardcoded
+`ROOT_HULL_266_PRIMS` / `ROOT_HULL_266_BOX` in `hierarchy_gen.py` and donor
+root-hull scaling (`_map_collision` / `_floor_collision` / `HULL_TRIM`) on all
+standard `0x900` car hosts in `plan.py` (keeping `_map_collision` only for
+special trailer ramps, drive-in walls, under-run guards, open-wheel cylinders,
+and `+0x36` linked-primitive donor roots):
+
+1. **Geometric structural shell filtering (zero percentile trimming):**
+   - Excludes non-structural Forza sections by role (`interior`,
+     `steering_wheel`, `cagerace`, `seat*`, `undercarriage*`, `mirror*`,
+     `wing*`, `spoiler*`, `exhaust*`, `headlight*`, `taillight*`, lamp glass)
+     and FH1 origin-dummy placeholder cubes (`max(size) < 0.25 m` near `x=0`).
+   - Filters non-glass exterior sections (`body`, `bumper*`, `hood*`, `trunk*`,
+     `skirt*`) by vertex-index connected-component surface area
+     `>= 0.03 m²` (eliminates 100% of whip antennas and body-integrated mirror
+     brackets `<= 0.020 m²` across all 721 cached cars, including
+     `PON_SolsticeGXP_09`, `CHE_Spark_11`, `FOR_F350SuperDuty_08`,
+     `CHE_BelAir_57`, `BMW_M1_81`, and `AST_009_DBR9_08`).
+   - Computes lower-tub half-width from the solid lower-body flank (`y <= y_belt`)
+     requiring longitudinal Z-span `>= 0.35 m` (strictly above wing mirror
+     housings `<= 0.25 m` and below every wheel diameter `>= 0.50 m`), excluding
+     welded mirror stubs such as `FOR_FocusZX4_05`.
+2. **Exact 2D YZ triangle-envelope L1-optimal trapezoid decomposition:**
+   - Ground clearance floor:
+     `y_floor = max(y_shell_min, y_ground + max(0.1193, ride_height))` using
+     `Data_CarBody` ride height and `Driver.exe`'s 150-car solid clearance
+     minimum (`119.3 mm`, `sid=156`).
+   - Beltline `y_belt` from Forza cowl (`glassF` bottom) and `hood*` top
+     (falling back to side glass bottom).
+   - Rasterizes the exact triangle-edge upper envelope `y_env(z)` along Z,
+     bridges bimodal open-cockpit rollover peaks (`>= 75%` cabin height,
+     matching vanilla `sid=248 Shelby_Cobra_427_1966` on `SHE_Cobra427_65` and
+     `MER_300SLR_55`), and solves the exact global L1-optimal trapezoid
+     `(z_rb, z_rt, z_ft, z_fb)` via separable prefix sums.
+   - Slopes steeper than `65°` (vanilla 150-car car-compound maximum `64.8°` on
+     `sid=150`) or shorter than `8 cm` horizontal run are treated as vertical
+     walls, emitting automatic 3-box pickups/vans (`FOR_F350SuperDuty_08`,
+     `DOD_RamSRT10_06`, `CHE_Express2500Cargo_05`) and 2-box vertical-front
+     buses/trucks (`BUS_TOUR_12`, `HUM_H1Alpha_06`).
+   - Tilted box thickness equals the exact inscribed right-triangle altitude
+     `0.5 * dy_cab * cos(theta)` (capped above `y_floor`), and Box 0 (lower
+     tub) enforces `Driver.exe 008905C3..0089074B` (strictly largest
+     half-diagonal, longest axis Z).
+   - Aggregate `prim 0` and car-space radius are written via `rebuild_pdl_bounds`
+     (`00BD5200`); size changes (e.g. 4-box <-> 3-box) rewrite cleanly via
+     `upvh_writer.Tree.encode(preserve_indices=True)`, shifting any trailing
+     `+0x38` alternate PDL offset.
+
+**48-pair 3D IoU benchmark (5 cm voxel grid, production `damage/hull.py` vs
+template `266` scaled):**
+
+| Method | Median IoU | Mean IoU | p10 IoU | Min IoU | Wins vs 266 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Template `266` scaled (`ROOT_HULL_266_PRIMS`) | `0.7945` | `0.7929` | `0.7397` | `0.5566` | — |
+| **Host-free `damage/hull.py`** | **`0.8523`** | **`0.8520`** | **`0.7852`** | **`0.7465`** | **`39 / 48`** |
+
+Selected pair gains: `252 FOR_F350SuperDuty_08` (`3/3` boxes) `0.557 → 0.804`
+(`+0.247`), `181 DOD_RamSRT10_06` (`3/3`) `0.638 → 0.830` (`+0.193`),
+`275 VW_SCIROCCOR_11` `0.737 → 0.889` (`+0.151`), `228 NIS_GTR_12`
+`0.795 → 0.928` (`+0.133`), `182 DOD_VIPERSRT10ACR_08` `0.804 → 0.937`
+(`+0.133`), `225 MCL_MP412C_11` `0.754 → 0.879` (`+0.125`), `189 FOR_GT_05`
+`0.775 → 0.862` (`+0.087`).
+
+**721-car cached roster audit (`721 / 721` FH1 + FM4 cars):**
+
+- Box count distribution: `651` 4-box, `52` 3-box, `17` 2-box, `1` 1-box.
+- `0 / 721` failures, `0 / 721` inverted/degenerate boxes, `0 / 721`
+  `008905C3` lower-tub violations, `0 / 721` ground clearance violations
+  (`< 119.3 mm`), `0 / 721` whip antennas remaining.
+- Max `00BD5200` `prim 0` error: `0.115 µm`; max bounding radius error:
+  `0.214 µm`.
+
+**6-archetype `--host-free` build & confirmed-runtime verification
+(`FOR_GT_05`, `FOR_F350SuperDuty_08`, `MER_300SLR_55`,
+`CHE_Express2500Cargo_05`, `PON_SolsticeGXP_09`, `POR_911GT2_12`):**
+
+- `6 / 6` pass archive lint and exact `Tree.decode/encode(preserve_indices=True)`
+  round-trip (`3` active boxes on `FOR_F350SuperDuty_08` and
+  `CHE_Express2500Cargo_05`, `4` active boxes on `FOR_GT_05`, `MER_300SLR_55`,
+  `PON_SolsticeGXP_09`, and `POR_911GT2_12`; `00BD5200` `prim 0` error
+  `0.000–0.082 µm`, radius error `0.025–0.105 µm`).
+- **Offline render diff (`out/rc/host-free-root-hull/diff.html`, `50e0dc88`
+  before vs host-free root hull after):** `6 changed (0 drawn differently,
+  6 alike), 0 unchanged` — zero visual regressions.
+- **Confirmed-runtime (`ocean` remote Wine + DXVK runs `ocean-20261226-030431`
+  ids `1..2` with `-Damage -DamagePanels -DamageSide -DriveSeconds 4` and
+  `ocean-20261226-031721` ids `3..6` with `-Damage -DamageSide
+  -DriveSeconds 4`):** `6 / 6` `stage=finished crashed=False`, level rest
+  matrices (`0.9998–1.0000` Y-up), clean road/kerb clearance on low supercars
+  (`FOR_GT_05`, `POR_911GT2_12`), clean side-impact & full visual damage on
+  all 6 cars, and clean panel open/remove physics.
