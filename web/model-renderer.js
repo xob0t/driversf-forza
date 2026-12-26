@@ -176,6 +176,12 @@ function compile(gl, type, source) {
   return shader;
 }
 
+function releaseContext(gl) {
+  // Each opening owns its canvas. Retire the context before a later
+  // opening can hit the browser's per-page WebGL context limit.
+  if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
+}
+
 function programFor(gl) {
   const program = gl.createProgram();
   try {
@@ -190,6 +196,7 @@ function programFor(gl) {
     return program;
   } catch (error) {
     gl.deleteProgram(program);
+    releaseContext(gl);
     throw error;
   }
 }
@@ -211,9 +218,7 @@ export function createRenderer(canvas, bytes) {
     for (const texture of textures.values()) gl.deleteTexture(texture);
     gl.deleteBuffer(buffer);
     gl.deleteProgram(program);
-    // Each opening owns its canvas. Retire the context before a later
-    // opening can hit the browser's per-page WebGL context limit.
-    if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
+    releaseContext(gl);
   }
   const { bounds, vertexCount, materials } = model;
   try {

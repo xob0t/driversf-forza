@@ -51,6 +51,29 @@ for (const aspect of [0.45, 1, 2.5]) {
 }
 """)
 
+    def test_shader_failure_releases_context(self):
+        self.run_module("""
+import assert from "node:assert/strict";
+import { createRenderer } from "./web/model-renderer.js";
+const header = new TextEncoder().encode(JSON.stringify({
+  bounds: [[0,0,0],[1,1,1]], vertexCount: 3, materials: [{first: 0, count: 3}],
+}));
+const bytes = new Uint8Array(4 + header.length + 108);
+new DataView(bytes.buffer).setUint32(0, header.length, true);
+bytes.set(header, 4);
+const freed = [];
+const gl = {
+  createProgram: () => "program", createShader: () => "shader",
+  shaderSource() {}, compileShader() {}, getShaderParameter: () => false,
+  getShaderInfoLog: () => "compile failure",
+  deleteShader: x => freed.push(x), deleteProgram: x => freed.push(x),
+  isContextLost: () => false, getExtension: name => ({loseContext: () => freed.push(name)}),
+};
+assert.throws(() => createRenderer({getContext: () => gl}, bytes), /compile failure/);
+assert.deepEqual(freed, ["shader","program","WEBGL_lose_context"]);
+assert.throws(() => createRenderer({getContext: () => null}, bytes), /WebGL 2/);
+""")
+
     def test_worker_preserves_mounts_and_releases_proxy(self):
         self.run_module("""
 import assert from "node:assert/strict";
