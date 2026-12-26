@@ -343,9 +343,10 @@ the last finished build and any interrupted one.
 `fingerprint.py` of #588/#636). A built car is reused when `work/<media>.job.json` matches:
 
 - **builder version**: release `VERSION` or git commit. Uncommitted changes to converter
-  inputs (`src/`, `research/vehicles.tsv`, `research/forza-roster.tsv`, `tools/re/`,
+  inputs (`src/`, `research/vehicles.tsv`, `research/forza-roster.tsv`, `tools/accel/`,
   `pyproject.toml`, `uv.lock`, `.python-version`) mark it `+dirty`, disabling all reuse and
-  car-store reads/writes;
+  car-store reads/writes. A stale active accelerator does the same, since a locally
+  rebuilt DLL may still run after its source edits are restored;
 - **media** and requested `--port` options;
 - **own source**: disc identity (`FH1`, `FM4 disc 1`, from `default.xex`) and path on disc,
   or DLC pack name — never the host file path or filename.

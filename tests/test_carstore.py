@@ -124,6 +124,48 @@ def test_nothing_is_kept_or_taken_from_a_dirty_tree():
         assert not (folder / "store" / "cars").exists()
 
 
+def test_eviction_between_lookup_and_copy_never_counts_an_incomplete_hit():
+    for missing in ("chnk", "json", "job.json", "log"):
+        with tempfile.TemporaryDirectory() as tmp, _checkout():
+            root = Path(tmp)
+            job = _job(root)
+            store = carstore.Store(root / "store")
+            _built(root / "old", job)
+            store.put(root / "old" / "work", MEDIA, None)
+            entry, why = store.find(job)
+            assert why is None
+            entry.work(missing).unlink()
+            work = root / "new" / "work"
+            work.mkdir(parents=True)
+            report = store.take(entry, work, None)
+            if missing == "log":
+                assert report and store.stats["hits"] == 1
+            else:
+                assert report is None and not any(work.iterdir()) and store.stats["hits"] == 0, missing
+
+
+def test_failed_sound_copy_removes_the_partial_car():
+    with tempfile.TemporaryDirectory() as tmp, _checkout():
+        root = Path(tmp)
+        job = _job(root)
+        store = carstore.Store(root / "store")
+        _built(root / "old", job)
+        entry = store.put(root / "old" / "work", MEDIA, root / "old" / "sound")
+        work = root / "new" / "work"
+        sound = work.parent / "sound"
+        copy = carstore.link_or_copy
+
+        def interrupted(src, dst):
+            copy(src, dst)
+            if Path(dst).suffix == ".wav":
+                raise OSError("interrupted")
+
+        with mock.patch.object(carstore, "link_or_copy", interrupted):
+            assert store.take(entry, work, sound) is None
+        assert not any(work.iterdir()) and not (sound / MEDIA).exists()
+        assert store.stats["hits"] == 0
+
+
 def test_the_entries_used_longest_ago_go_first():
     with tempfile.TemporaryDirectory() as tmp, _checkout():
         folder = Path(tmp)

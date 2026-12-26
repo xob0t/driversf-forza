@@ -147,12 +147,19 @@ def test_the_version_is_the_commit_or_dirty_or_the_release():
         (repo / "src" / "dsfforza").mkdir(parents=True)
         (repo / "src" / "dsfforza" / "a.py").write_text("A = 1\n")
         (repo / "README.md").write_text("readme\n")
+        kernel = repo / "tools" / "accel" / "src" / "kernel.cpp"
+        kernel.parent.mkdir(parents=True)
+        kernel.write_text("int x = 1;")
         _git(repo, "init", "-q")
         _git(repo, "add", ".")
         _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one")
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
         ).stdout.strip()
+        assert builder_version.read(repo) == f"git {head}"
+        kernel.write_text("int x = 2;")
+        assert not builder_version.reusable(builder_version.read(repo))
+        _git(repo, "checkout", "-q", "--", "tools/accel")
         assert builder_version.read(repo) == f"git {head}"
         (repo / "README.md").write_text("docs only\n")  # not what the converter reads
         assert builder_version.read(repo) == f"git {head}"
@@ -448,6 +455,22 @@ def test_memo_keeps_a_result_per_builder_version():
             assert set(json.loads(path.read_text())["versions"]) == {VERSION}
         finally:
             builder_version.read = real
+
+
+def test_restored_sources_with_a_stale_native_accelerator_are_not_reusable():
+    from unittest import mock
+
+    import dsfforza
+    from dsfforza import _accel
+
+    with (
+        mock.patch.object(builder_version, "_git", side_effect=["head", "", "head", ""]),
+        mock.patch.object(_accel, "status") as status,
+    ):
+        status.return_value.state = "stale"
+        assert not builder_version.reusable(builder_version._git_version(dsfforza.REPO))
+        status.return_value.state = "disabled"
+        assert builder_version._git_version(dsfforza.REPO) == "git head"
 
 
 def test_git_version_fails_closed_when_git_status_fails():

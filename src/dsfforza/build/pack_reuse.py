@@ -54,7 +54,8 @@ RECORD = "pack.json"
 PICTURES = "pictures"
 IMAGES = "images"
 MANIFEST = "dngvehicles.json"
-MERGE_PLAN = "dngvehicles.plan.json"  # port_batch.MERGE_PLAN: the merge when the archive isn't written
+ARCHIVE = "dngvehicles.sp"
+MERGE_PLAN = "dngvehicles.plan.json"  # the merge when the archive isn't written
 
 
 sha256_file = _fs.sha256_file
@@ -274,6 +275,9 @@ class PackReuse:
             r = e.record
             if r.get("cars") != self.cars or r.get("gui_error") or "merge_failed" not in r:
                 continue
+            outputs = r.get("outputs", {})
+            if (ARCHIVE in outputs) == (MERGE_PLAN in outputs):
+                continue  # older reruns could record both, one stale
             if not e.outputs_unchanged():
                 self.log(f"pack reuse: {e.folder}'s archive or gui/ changed since its pack")
                 continue
@@ -300,6 +304,8 @@ class PackReuse:
                     copy_fresh(src, dst)
                 else:
                     link_or_copy(src, dst)
+        stale = MERGE_PLAN if ARCHIVE in e.record["outputs"] else ARCHIVE
+        (self.out_dir / stale).unlink(missing_ok=True)
         self.used.append(e)
         self.pictures = dict(e.record.get("pictures", {}))
         self.images = dict(e.record.get("images", {}))

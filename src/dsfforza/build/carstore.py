@@ -47,7 +47,8 @@ STORE_ENV = "DSFFORZA_STORE"
 CAP_ENV = "DSFFORZA_STORE_GB"
 DEFAULT_CAP_GB = 25  # a full build's cars are about 4.4 GiB (721 cars, 2026-11-04): five or so builds
 FORMAT = 3  # 3: ID-neutral chunks, spool_id dropped from car_key (#635); older entries are not read
-WORK_FILES = ("chnk", "json", "job.json", "log", "first-try.json", "first-try.log")
+REQUIRED_WORK_FILES = ("chnk", "json", "job.json")
+WORK_FILES = (*REQUIRED_WORK_FILES, "log", "first-try.json", "first-try.log")
 LINK_FROM = 1 << 20  # files from 1 MiB are hard-linked, smaller ones copied
 _UNSET = object()
 
@@ -100,6 +101,38 @@ def _tree_size(folder: Path) -> int:
         except OSError:
             pass
     return total
+
+
+def _copy_work(src: Path, dst: Path, media: str, copy_file) -> None:
+    """Only diagnostics are optional. A source can disappear after the reuse check."""
+    for suffix in WORK_FILES:
+        path = src / f"{media}.{suffix}"
+        if suffix in REQUIRED_WORK_FILES or path.exists():
+            copy_file(path, dst / path.name)
+
+
+def take_car(source: Path, media: str, work: Path, sound_dir: Path | None, copy_file=_fs.link_or_copy) -> dict | None:
+    """Take a complete car from a build or store entry. Roll back a failed copy."""
+    sound = source / "sound" / media
+    dst = None
+    try:
+        _copy_work(source / "work", work, media, copy_file)
+        if sound_dir is not None and sound.is_dir():
+            dst = Path(sound_dir) / media
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(sound, dst, copy_function=copy_file)
+        report = read_json(work / f"{media}.json")
+        # Eviction renames the whole entry, including any sound directory.
+        if isinstance(report, dict) and report.get("ok") and source.is_dir():
+            return report
+    except OSError:
+        pass
+    for suffix in WORK_FILES:
+        (work / f"{media}.{suffix}").unlink(missing_ok=True)
+    if dst is not None:
+        shutil.rmtree(dst, ignore_errors=True)
+    return None
 
 
 class Entry:
@@ -163,22 +196,8 @@ class Store:
     def take(self, e: Entry, work: Path, sound_dir: Path | None) -> dict | None:
         """The entry's files into a build's work/ (and sound/); its report, or None when
         the entry went meanwhile (evicted by another build)."""
-        media = e.media
-        try:
-            for name in WORK_FILES:
-                src = e.work(name)
-                if src.exists():
-                    link_or_copy(src, work / f"{media}.{name}")
-            sound = e.folder / "sound" / media
-            if sound_dir is not None and sound.is_dir():
-                dst = Path(sound_dir) / media
-                if dst.exists():
-                    shutil.rmtree(dst)
-                shutil.copytree(sound, dst, copy_function=link_or_copy)
-            report = json.loads((work / f"{media}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            for name in WORK_FILES:
-                (work / f"{media}.{name}").unlink(missing_ok=True)
+        report = take_car(e.folder, e.media, work, sound_dir, link_or_copy)
+        if report is None:
             return None
         e.touch()
         self.stats["hits"] += 1
@@ -215,9 +234,7 @@ class Store:
         temp = self.root / "tmp" / f"{final.name}-{os.getpid()}-{threading.get_ident()}"
         try:
             shutil.rmtree(temp, ignore_errors=True)
-            for name in WORK_FILES:
-                if (work / f"{media}.{name}").exists():
-                    link_or_copy(work / f"{media}.{name}", temp / "work" / f"{media}.{name}")
+            _copy_work(work, temp / "work", media, link_or_copy)
             sound = Path(sound_dir) / media if sound_dir is not None else None
             if sound is not None and sound.is_dir():
                 shutil.copytree(sound, temp / "sound" / media, copy_function=link_or_copy)
