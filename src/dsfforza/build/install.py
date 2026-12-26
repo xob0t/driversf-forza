@@ -1429,6 +1429,7 @@ def execute(run: Run) -> int:
             run_stage(run, "install", run.install)
         else:
             reporter.stage("install", "skipped", "--build-only")
+            log("stage install: skipped --build-only")
     except StageError as error:
         if current == "build" and reporter.tracker.stage == "pack":
             current = "pack"
@@ -1446,6 +1447,7 @@ def execute(run: Run) -> int:
         return 130
     except Exception as error:  # noqa: BLE001 - the run's last stop: shown with its traceback and logged
         traceback.print_exc()
+        log(f"FAILED in {current}: {type(error).__name__}: {error}")
         reporter.stage(current, "failed", f"{type(error).__name__}: {error}"[:100])
         reporter.note(f"{type(error).__name__}: {error} (traceback in {run.summary.log})", "error")
         return 1
