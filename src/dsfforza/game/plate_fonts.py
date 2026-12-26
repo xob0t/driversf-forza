@@ -182,8 +182,9 @@ def _fh4_face(path: Path, _stamp: tuple[int, int]) -> Face:
     end = 196 + 28 * len(font.glyphs)
     kern = {chr(a) + chr(b): v for a, b, v in struct.iter_unpack("<IIf", header[end:-12])}
     glyphs = {c: Glyph(g.advance, g.triangles) for c, g in font.glyphs.items()}
-    # Shared_CarSelect.xaml MainTitle -> A_Color_CarSelect_ItemTitle (#FF3C3C3C).
-    return Face(glyphs, glyphs[" "].advance, 0x3C, kern)
+    # Keep Shared_CarSelect's Horizon_A. On DSF's dark panel use A_PostRaceCarReward's
+    # A_Color_SubHeader_Text (#FFFFFFFF), also the colour of both FH4 HUD text styles.
+    return Face(glyphs, glyphs[" "].advance, 0xFF, kern)
 
 
 def fh4_face(path: Path) -> Face | None:

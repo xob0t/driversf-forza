@@ -635,12 +635,27 @@ model even when the scene author named the text node `TEXT_2`.
 * FH4 `media/UI.zip`, `Resources/Anthem/Shared_CarSelect.xaml`, style
   `A_Style_FZTextBlock_CarSelectCarousel_MainTitle` converts DisplayName with
   `A_StringToUpper`. Its base `A_Style_TextBlock_CarSelect_Car` sets Horizon_A,
-  size 34 and `A_Color_CarSelect_ItemTitle`. The default theme resolves that
-  colour to **#FF3C3C3C**. The inherited Heading and HorizonA styles in
-  `Global_TextStyles.xaml` add no tracking or skew. White and a −7° skew
-  occur in the separate `A_CarSelectCarInfoLabel.xaml` NameLine layout,
-  which uses a size 112 car name and a model-dependent TrackingAdjust.
-  The carousel supplies the uppercase full model used here.
+  size 34 and `A_Color_CarSelect_ItemTitle`. The inherited Heading and
+  HorizonA styles in `Global_TextStyles.xaml` add no tracking or skew.
+  The carousel supplies the uppercase full model and face. Its dark
+  `#FF3C3C3C` title (Global_Theme_Default.xaml:276) sits on a light
+  `#AAE6E6E6` banner (Shared_CarSelect.xaml:269–283).
+* For the dark DSF plate cell use FH4's light foreground. In
+  `Scenes/Anthem/A_PostRaceCarReward.xaml:24–28,122–124`, CarNameText
+  uses `A_StringToUpper` and `A_Style_FZTextBlock_CarName`, based on
+  HorizonA with `A_Color_SubHeader_Text`. In `Resources/Anthem/Global_Colors.xaml`
+  this resolves to **#FFFFFFFF** (line 112), identical to both HUD text
+  colours (117–118). Only the foreground comes from the reward screen.
+  Its inline `A_Style_FZRun_CarReward_MODEL` can switch to Horizon_B (30–32).
+  The separate NameLine layout in `A_CarSelectCarInfoLabel.xaml` uses a
+  −7° skew and a model-dependent TrackingAdjust.
+
+Check on the recovered DSF backdrop (`backdrop-v3-filled.rgba`): the
+34-row plate band centred at (20 + 99/2, 147 + 25) has median RGB (16,16,16).
+Using WCAG relative sRGB luminance for opaque pixels, the old carousel grey
+gives 1.72:1 contrast there and white gives 19.03:1. On a representative
+RGB (28,28,28) HUD background the corresponding ratios are 1.54:1 and
+17.04:1. These ratios check the source choice. They do not set the colour.
 
 The dashboard cache copies of FM4 `d_vector_aa.dt` and FH1 `a_vector_aa.dt`
 matched their disc `media/UI/Fonts.zip` members byte for byte. Read that cache
@@ -674,8 +689,11 @@ Resolve UI text before the picture cache lookup. A text plate's dimensions
 and RGBA digest distinguish it from the former literal `"text"` picture key.
 Both glyph planners distinguish different faces for the same model by image
 bytes. Packages retain `source.plate_source = "text"` and the PNG digest
-in the reuse fingerprint. The FH4 builder uses the same image for picture
-and plate. No font data is distributed.
+in the reuse fingerprint. The FH4 builder marks the image as a plate before
+composing the picture. Without this tag `glyph_y` used the maker badge
+offset (99 − height), placing the 759 FH4 labels 57–72 pixels below their
+HUD positions. The same placement now applies to the offline fallback.
+No font data is distributed.
 
 **Roster check.** Use the 721-car build's `dngvehicles.json` for source game
 and `gui-assets.json` for the earlier plate source. Resolve all names again

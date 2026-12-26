@@ -76,7 +76,7 @@ def test_fh4_ui_font_and_kerning():
         assert [x for x, _ in face.layout("aa a")] == [0, 0.625, 1.625]
         plate = g.nameplate("aa", max_h=32, face=face)
         assert (plate.w, plate.h) == (36, 32)
-        assert plate.array()[-1, 0].tolist() == [60, 60, 60, 255]
+        assert plate.array()[-1, 0].tolist() == [255, 255, 255, 255]
         assert plate.array()[-1, 20, 3] == 255
         path.write_bytes(b"invalid")
         assert pf.fh4_face(path) is None
@@ -96,10 +96,19 @@ def test_fh4_picture_and_plate_use_same_source_pixels():
         path = Path(tmp) / "Fonts.zip"
         _write_vfont(path)
         spec = SimpleNamespace(make="TEST", model="aa")
-        images = fh4.images(Path(tmp), None, spec, b"", fonts=path)
-        direct = finish.call_args.args[2]
-        assert direct.px == g.nameplate("AA", face=pf.fh4_face(path)).px
-        assert xds.png_rgba(images[dsfcar.PLATE]) == (direct.w, direct.h, direct.px)
+        for fonts in (path, None):
+            images = fh4.images(Path(tmp), None, spec, b"", fonts=fonts)
+            direct = finish.call_args.args[2]
+            assert direct.px == g.nameplate("AA", face=pf.fh4_face(path) if fonts else None).px
+            assert xds.png_rgba(images[dsfcar.PLATE]) == (direct.w, direct.h, direct.px)
+            # Exercise the garage compositor's actual cell coordinates, including the
+            # offline fallback. An untagged image is bottom-aligned like a maker badge.
+            layer = g._glyph_layer(None, direct)
+            x = g.PLATE_CELL[0] + (g.CELL - direct.w) // 2
+            y = g.PLATE_CELL[1] + round(g.PLATE_CENTRE_Y - direct.h / 2)
+            np.testing.assert_array_equal(
+                layer.crop(x, y, x + direct.w, y + direct.h).array()[:, :, 3], direct.array()[:, :, 3]
+            )
 
 
 def test_quad_coverage_matches_fh4_shader():

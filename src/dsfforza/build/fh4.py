@@ -362,6 +362,7 @@ def images(out, backdrop, spec, game_emblem, *, fonts=None):
     images = {dsfcar.BADGE: dsfcar._png_bytes(badge)}
     images[dsfcar.EMBLEM] = game_emblem
     plate = gui.nameplate(spec.model, face=plate_fonts.fh4_face(fonts) if fonts else None)
+    plate.kind = "plate"  # Match the HUD cell offset in the garage, including offline fallback.
     scene = gui.render_car(out / "dngvehicles.sp", SPOOL)
     images[dsfcar.PICTURE] = gui.finish_picture(scene, badge, plate, backdrop, template(), out / "garage.png")
     images[dsfcar.PLATE] = dsfcar._png_bytes(plate)
