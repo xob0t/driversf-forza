@@ -457,18 +457,163 @@ In-game captures confirm:
 
 ### Remaining open items for `#926`
 
-* **Unbound `Offset_Null` (70) turn surfaces** (`MAZ_RX7_90`,
-  `SUB_Impreza22b_98`, `JAG_IPACE_18` and remaining cars without indicator
-  controllers): their unlabelled turn bulbs/markers bind controller index 70
-  (`Offset_Null`), which produces zero light in FH4 and cannot select a turn
-  on its own.
-* **Active emitting rear/front glass** (`glm_ch1_illuminatingglass*` with
-  nonzero emission, e.g. `FER_F40Competizione_89`, `ASC_KZ1R_12`, Woody,
-  Commodore, Hornet): requires an independent transmissive + emissive cover
-  pass and runtime FH4 blend/constant capture.
+* **Same-GUID `2019041490` turn controllers (PR 2)**: 19 additional cars
+  bind `Offset_RightTurnLightAmount` (`20`) / `Offset_LeftTurnLightAmount`
+  (`21`) through parameter hash `2019041490` rather than `423718142` /
+  `1227912096`.
+* **Active emitting rear/front glass (`R5`, PR 3)** (`glm_ch1_illuminatingglass*`
+  and `gls_ch1glossopacityemissive` on `glass*`/`lens*` covers with nonzero
+  emission, e.g. `ALF_GTA_65`, `ALF_4C_14`, `FER_F40Competizione_89`,
+  `ASC_KZ1R_12`, Woody, Commodore, Hornet; plus `AUD_RS5_11` `lenslhl/rhl`
+  `hl_hb` on `lighting_ch1normlite_ch1mask_wrad`): requires an independent
+  transmissive + emissive cover pass and runtime FH4 blend/constant capture.
+* **Unbound `Offset_Null` (70) turn-signal ceiling (confirmed static)**:
+  after PR 1, `407` of `759` stock player cars lack an indicator assignment
+  (`0` bind `20`/`21` in `423718142` or `1227912096`; `323` bind `70`
+  [`Offset_Null`] on at least one exterior lamp/attachment draw, `292` on
+  an active `LIGHTING`/`EMISSIVE`/`GLASS_EMISSIVE_SHADERS` surface).
+  Excluding the `19` PR 2 `2019041490` cars leaves the **388-car** hard
+  ceiling where FH4 itself supplies no active turn-signal controller —
+  including `MAZ_RX7_90` (`68` draws at `70`, `0` at `20`/`21`),
+  `SUB_Impreza22b_98` (`48` draws at `70`, `0` at `20`/`21`),
+  `JAG_IPACE_18` (`14` draws at `70`, `0` at `20`/`21`),
+  `CHE_BelAir_57` (`2` draws at `70`, `0` at `20`/`21`), and
+  `VW_94_IDR_18` (`0` draws at `70`, `0` at `20`/`21`, pure track car).
+  Because `Offset_Null` (`70`) evaluates to `0` in FH4 and cannot identify
+  a turn or side on its own, these cars cannot receive turn signals without
+  inventing data outside Forza.
 * **Mask-gated light-bucket and 3-channel shaders**
   (`ch1`/`ch3_nonmetallightbuckets`, `m_ch2normglossalphaemissive` 3-channel
   branch with `EMISSIVE_ENABLED=False`): black plastic bezels also set
   `EMISSIVE_ENABLED=True` on `nonmetallightbuckets`, and all 3-channel
   `m_ch2normglossalphaemissive` draws share default `(32, 69, 0)` indices,
   so both require illumination mask texture decoding before binding.
+
+## Controller precedence, non-bulb emissive glass and LEGO `69` (#926 PR 1, confirmed static)
+
+### Shader disassembly (`Shaders.zip`, `CarLightScenario.pc.pso`)
+
+Disassembling both `gls_ch1glossopacityemissive` and its LEGO variant with
+`d3dcompiler_47.dll` and parsing each shaderbin's `CBMP` table confirms
+identical emission gating across the same six parameter hashes:
+
+| Shader | CBMP offset | `2614023278` (colour) | `1866843633`, `325377669` (gains) | `1227912096` (offset) | `4285001346` (RGB map) | `200487307` (enable) |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `gls_ch1glossopacityemissive` | `0x766` (29) | `[1].rgb` | `[8].w`, `[9].x` | `[10].x` | `[12].y` | `[12].z` |
+| `gls_ch1glossopacityemissive_lego` | `0xa1a` (26) | `[1].rgb` | `[8].z`, `[8].w` | `[9].x` | `[10].w` | `[11].x` |
+
+In `gls_ch1glossopacityemissiveCarLightScenario.pc.pso` (lines 1184–1195;
+and equivalently lines 1113–1126 of `gls_ch1glossopacityemissive_legoCarLightScenario.pc.pso`):
+
+```text
+mul r5.xy, v0.xyxx, CB0[0][5].xyxx
+sample r5.xyz, r5.xyxx, T10[22].xyzw, S1[1]
+if_z r9.y                  ; 4285001346 == False (scalar emission branch)
+  mul r5.xyz, r5.xxxx, CB0[0][1].xyzx   ; 2614023278
+endif
+if_nz r9.z                 ; 200487307 == True
+  ushr r0.w, CB0[0][10].x, l(2)         ; 1227912096
+  and r6.w, l(3), CB0[0][10].x
+  dp4 r0.w, CB3[4][r0.w + 0].xyzw, icb[r6.w + 0].xyzw
+  mul r5.xyz, r0.wwww, r5.xyzx
+  mul r0.w, CB0[0][8].w, CB0[0][9].x    ; 1866843633 * 325377669
+  mul r5.xyz, r0.wwww, r5.xyzx
+```
+
+When `200487307` is `True`, both gains are positive, and either
+`4285001346` is `True` (RGB texture emission) or `4285001346` is `False`
+with nonzero `2614023278` RGB, the shader emits through controller
+`1227912096`. Conversely, a black `(0, 0, 0)` colour on the scalar branch
+produces identically zero emission regardless of part name.
+
+### Derived rules (`R1a`, `R1b`, `R2`, `R3`)
+
+* **`R1a` front controller precedence (`fh4.py`)**: confirmed-static
+  `drlwhite` (`15`/`38`) and `fogwhite` (`18`) controllers take precedence
+  over the generic `PrimaryLights` `part.startswith("headlight")` /
+  `headlightlbulbs` / `headlightrbulbs` fallback, while explicit material
+  labels (`turn`, `_custom_headhigh`, `"head"` in `headlight*` material
+  names such as `lights_smooth_CH1_HIGHhead` and `headlightLivery_Emmisive`,
+  `gls_sealedbeam_014`, and `EMITTERS["drl"]`) remain intact.
+* **`R1b` rear controller precedence (`fh4.py`)**: confirmed-static
+  `reverse_light` (`1`) and `fogred` (`18`/`48`) controllers take precedence
+  over the generic `SecondaryLights` `part == "taillightchmsl"` fallback and
+  the generic `"tail"` -> `"drlred"` fallback (joining existing
+  `taillightst`/`taillight2S`), while explicit `brake`, `reverse`, and
+  `turn` labels remain intact.
+* **`R2` non-bulb `gls_ch1glossopacityemissive` (`fh4_lamps.py`)**: drop
+  the `"bulb" not in part` restriction while keeping passive cover and
+  damage parts excluded (`part.startswith(("glass", "lens", "damage"))` or
+  `part.endswith(("glass", "covers"))`) and requiring `_glass_emissive_active`
+  (positive gains `1866843633`, `325377669`, `EMISSIVE_ENABLED=True`, and
+  nonzero `2614023278` RGB on the scalar branch `4285001346=False`, or
+  `4285001346=True`). Because `emitter_role` runs before `ROLES.get(name)`,
+  active emitters on `POR_718CaymanGTS_18` (`taillightl/r` `gls_windsheild`
+  at `1` and `blackGlass` at `0`) resolve to `reverse_light` and `tail_light`
+  without per-car exceptions. Enforcing the same zero-emission proof on
+  `"bulb"` parts also removes `46` false-positive black `(0, 0, 0)` bulb
+  draws across `25` cars (e.g. `unlit`, `unl_incandescent_1`, and
+  `MER_190E_90` `gls_lightbulb_c`).
+* **`R3` LEGO `gls_ch1glossopacityemissive_lego` (`fh4_lamps.py`)**:
+  enable `gls_ch1glossopacityemissive_lego` under the identical
+  `_glass_emissive_active` and non-cover checks, recovering `LEG_Senna_19`
+  `SecondaryLights/taillightl` (`gls_colored`, controller `69` -> `taillight2S`)
+  while leaving LEGO outer `glass*` covers on `labelled_lamp`.
+
+### 759-car roster replay (`0b01478e` -> PR 1)
+
+Replaying all 759 stock player scenes across exterior `PrimaryLights`,
+`SecondaryLights`, `BumperF`, `BumperR`, `Fenders`, `Doors`, and `Platform`
+draws changes `2,738` draws (`758` unique `(car, kind, part, mat, shader)`
+entries) on `268` cars: `112` cars via `R1a`, `6` via `R1b`, `172` via `R2`
+non-bulb emitters, `25` via `R2` black-bulb rejections, and `1` (`LEG_Senna_19`)
+via `R3`. Passive-lens conflicts: `0`.
+
+| Function on at least one source mesh | Before (`0b01478e`) | After | Delta |
+| --- | ---: | ---: | ---: |
+| Head | 758 | 756 | -2 (`ALF_4C_14`, `AUD_RS5_11`*) |
+| Tail | 750 | 753 | +3 (`ALF_GTA_65`, `HOL_530_MalooFD_16`, `LEG_Senna_19`) |
+| Reverse | 591 | 595 | +4 (`BMW_Z4_19`, `JEE_Wrangler_12`, `POR_718CaymanGTS_18`, `QDA_VTech_77`) |
+| Indicator | 350 | 352 | +2 (`AST_Vanquish_13`, `SHE_Cobra427_65`) |
+| Both indicator sides (L and R) | 331 | 333 | +2 |
+| DRL + indicator (`slinlorange`/`slinrorange`) | 3 | 3 | 0 |
+| All four (head, tail, reverse, indicator) | 312 | 313 | +1 (+2 `ALF_GTA_65`, `AST_Vanquish_13`; -1 `AUD_RS5_11`*) |
+| Fog | 220 | 223 | +3 (+4 `AST_One77_10`, `FER_512S_70`, `JAG_FTypeProject7_16`, `NIS_370Z_10`; -1 `MER_190E_90` black bulb) |
+| Position (DRL) | 230 | 301 | +71 (0 lost) |
+| Passive lens | 748 | 748 | 0 (0 conflicts) |
+
+\*On `ALF_4C_14` (`headlightl/r` `lbk_ch1_reflectMap_006`, controller `15` =
+`DayTimeRLAmount`) and `AUD_RS5_11` (`headlightl/r` `fog`, controller `18` =
+`FogLightAmount`), `0b01478e` only reported `head` because the generic
+`headlight*` fallback misclassified their DRL/fog buckets as `oldhead`; their
+actual `71` (`HighHeadLightAmount`) headlamps live inside `lenslhl`/`lensrhl`
+(`gls_projector_002` on `ALF_4C_14`, `hl_hb` on `AUD_RS5_11`) awaiting PR 3
+(`R5`).
+
+### Paired 6-car build, lint and offline render verification
+
+Paired builds (`out/verify-926/{before,after}`, merged archives at
+`out/verify-926/merged/{before,after}/dngvehicles.sp`, all 12 spools passing
+`port_car.run_lint` with `0` problems):
+
+| Car | Spool | `vehc_digest` | Lamps before -> after | Missing functions before -> after | Offline `car_render.DARK` responding px |
+| --- | ---: | --- | ---: | --- | --- |
+| `ALF_GTA_65` | 1 | changed | 7 -> 9 | `['tail']` -> `[]` | 0 -> 0 (outer `glassltl/rtl` awaits R5) |
+| `POR_718CaymanGTS_18` | 2 | changed | 7 -> 9 | `['indicator', 'reverse']` -> `['indicator']` | mask 32: 0 -> 20 |
+| `LEG_Senna_19` | 3 | changed | 2 -> 4 | `['indicator', 'reverse', 'tail']` -> `['indicator', 'reverse']` | mask 6: 0 -> 2,088 |
+| `BMW_Z4_19` | 4 | changed | 10 -> 10 | `['indicator', 'reverse']` -> `['indicator']` | mask 32: 0 -> 20 |
+| `ACU_NSX_16` | 5 | changed | 7 -> 9 | `['indicator']` -> `['indicator']` (+ `position`) | mask 4: 358 -> 142 (DRL blade isolated from headlights) |
+| `MAZ_MX5_16` (control) | 6 | identical | 13 -> 13 | `[]` -> `[]` | front/rear `max_pixel_diff = 0` |
+
+### Headless VM runtime verification (`confirmed runtime`)
+
+Run `.\tools\wsb\run-series.ps1 -Vm -VmId 2 -Asi out\asi\dsfcars.asi -Lights -ProbeIds '1,2,3,4,5' -Palette 0 -ShotSeconds 3 -WaitSeconds 600` on `out/verify-926/merged/{before,after}/dngvehicles.sp`:
+
+* Before (`0b01478e`): `vm2-20261226-131100` (`stage=finished`, `crashed=False`)
+* After (PR 1): `vm2-20261226-132427` (`stage=finished`, `crashed=False`)
+
+In-game captures confirm:
+* `LEG_Senna_19` (`13b` dark brake): previously dead grey rear brick bars now illuminate bright red under brake/running (both bars lit on the undamaged rear copy; the player car's left rear bar also shattered cleanly from a spawn traffic tap, confirming breakage linkage).
+* `POR_718CaymanGTS_18` (`n3reverse` night reverse): white reverse strips inside both left and right taillights (`gls_windsheild`, controller `1`) now illuminate and cast white reverse light behind the car.
+* `BMW_Z4_19` (`n3reverse` night reverse): the centre lower diffuser lamp (`taillightchmsl`, controller `1`) now illuminates white in reverse gear instead of behaving as a stop lamp.
+* `ACU_NSX_16` (`12b` dark running vs `11b` dark headlights on the facing copy): only the lower DRL blade (`15` -> `drlwhite`) illuminates in running (`12b`), while the six Jewel-Eye main headlamp pods light independently in headlights (`11b`).
