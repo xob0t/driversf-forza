@@ -1378,6 +1378,105 @@ Matched 6-car paired builds (`out/part5b-935/before-merged` from `5843223c` vs
   to `~9,000 RPM` at 134 mph and dimming back down to `~7,500 RPM` when coasting
   at 87 mph).
 
+Remaining open in #935 (as of Part 5B #1157): Part 5C `AnalogSpeed` 2D rotating
+needles, `Dash`-kind `fh4.py:2084` / `SteeringWheel` broadening, true wall-clock
+flashing at arbitrary `MaxRpm`-scaled thresholds, `DG1_Arial` runtime RE,
+`#1140`, centered / non-monospace `{Binding Speed}`, and non-channel readouts.
+
+### Part 5B follow-up: exact `.vfont` overhang, identity `Canvas.RenderTransform`, Auto `<Image>`, static hidden skip, and time-disjoint commutation (confirmed-runtime)
+
+Five derived WPF/shader refinements extend Part 5B (`#1157`) from **10 -> 16**
+live `{Binding Tach}` LED cars (**53 -> 60** total FH4 digital-panel cars) and
+halve `FORZA_Dashboard` layer counts on multi-LED shift bars:
+
+1. **Exact `.vfont` horizontal overhang (`_font_overhang_em`) and `ScaleY != 1`
+   horizontal bounding (`_text_node_outside_crop`)**: computes exact max glyph
+   overhang past `[0, advance]` from the loaded `.vfont` vertices (`<= 0.0596
+   em` across all five DG fonts vs the `0.5 em` placeholder, without downward
+   clamping) and delegates `ScaleY != 1` vertically overlapping off-crop text to
+   `_bounded_text_outside_crop` with `vert_extent = max(h_max, sy * h_max)`.
+   Unblocks `FOR_FiestaSTRX43_15`'s leftmost green shift LED #1 (`8/10 -> 10/10`
+   LEDs) and `FOR_14_FiestaGRC_17`'s `ScaleY="1.2" SkewX="-5"` `Text_Gear`.
+2. **Exact identity `<Canvas.RenderTransform>` (`_canvas_children_ok`)**: skips
+   Blend boilerplate `<Canvas.RenderTransform>` whose `_parse_transform_group`
+   equals exact identity `(1, 1, 0, 0, False)` when neither the `<Canvas>` nor
+   any named child transform inside `<Canvas.RenderTransform>` is targeted by a
+   storyboard, across `_eval_canvas`, `_eval_tach_canvas`, and
+   `_subtree_outside_crop` (unlocking `FOR_HooniganEscort_78`,
+   `FOR_HooniganF150_77`, `FOR_HooniganFiestaWRC_17`, `FOR_MSportFiesta_17`,
+   `NIS_R390_98`, and live `DG2_LCD` gear on `DOD_43_ViperFD_06`).
+3. **WPF Auto single-dimension `<Image>` aspect resolution
+   (`_image_resolved_dims`)**: resolves omitted `Height` or `Width` from native
+   aspect ratio (`rw * sh / sw`, matching WPF `Viewbox.ComputeScaleFactor` for
+   `Stretch in {"Uniform", "Fill"}` on `FOR_14_FiestaGRC_17`'s `Width="128"`
+   `96 × 96` shift sprites) in both `_eval_tach_image` and
+   `_rect_or_image_outside`.
+4. **Static hidden skip (`_tach_static_skip`)**: skips un-animated
+   `Visibility in {"Hidden", "Collapsed"}` elements (`name not in
+   st.all_targets`, rejecting `{Binding ...}` visibility expressions such as
+   `FER_FXX_05`'s `TCS_Texture_ON` / `ABS_Texture_ON` / `STM_Texture_ON`) and
+   uncontrolled `Opacity="0"` masks regardless of `Visibility`, completing
+   `POR_918Spyder_14` from `46/69 -> 69/69` segments (adding its full
+   23-segment acid-green right-pod ring).
+5. **Time-disjoint commutation in `_merge_identical_live_ops`**: allows
+   identical-box/RGBA `*_On` + `*_Flashing` ops to commute past intervening
+   live ops whenever every spatially overlapping intervening op has strictly
+   disjoint non-zero time support (`_sum_curves(k, j) is not None`), cutting
+   layer counts by `41–50%` (`FOR_FiestaSTRX43_15` `44 -> 26`,
+   `HON_CivicTypeR_07` `12 -> 6`, `TVR_Sagaris_05`/`_HE_05` `14 -> 7`,
+   `CHE_DebertiDriftTruck_18` `38 -> 19`).
+
+#### Roster survey delta (759 FH4 players, 367 `Gauges` + XAML, `0` errors)
+
+- **Zero regressions** on all 53 `#1157` cars (`3` static, `36` prior gear, `8`
+  speed, `10` prior tach).
+- **+6 new live `{Binding Tach}` LED cars** (`10 -> 16`, all `0` BC3 control
+  errors and `0` gear bleed): `FOR_14_FiestaGRC_17` (`MaxRpm=8500`, `10` isl,
+  `26` layers, `150t`), `FOR_HooniganEscort_78` (`9500`, `16` isl, `25` layers,
+  `96t`), `FOR_HooniganF150_77` (`10000`, `6` isl, `6` layers, `12t`; studio
+  capture `5,057/5,207` within 1), `FOR_HooniganFiestaWRC_17` (`9000`, `20` isl,
+  `10` layers, `40t`; studio capture `20,743/21,645` within 1),
+  `FOR_MSportFiesta_17` (`8500`, `20` isl, `10` layers, `40t`), `NIS_R390_98`
+  (`8000`, `2` isl, `2` layers, `96t`; capture `106/111` within 1).
+- **+1 new live `DG2_LCD` gear car** (`36 -> 37`): `DOD_43_ViperFD_06`
+  (`scale=1.0`, `44w@468`, `2t`, `7/7` distinct, `0` BC3 bleed).
+- **Upgraded existing tach cars**: `FOR_FiestaSTRX43_15` (`8 -> 10` islands,
+  `44 -> 26` layers, `120 -> 150` tris, `625/626` w1), `POR_918Spyder_14`
+  (`46 -> 69` islands, `51 -> 76` layers, `7,284/7,284` w1 at `800` RPM sim
+  covering both 62 dark + 7 idle-lit bars), `HON_CivicTypeR_07` (`12 -> 6`
+  layers), `TVR_Sagaris_05`/`_HE_05` (`14 -> 7` layers),
+  `CHE_DebertiDriftTruck_18` (`38 -> 19` layers).
+
+#### Paired build, `render_compare`, and headless VM verification
+
+Matched 6-car paired builds (`out/part5b-935/before-merged` from `5843223c` vs
+`out/part5b-935/after-merged`) covering `FOR_FiestaSTRX43_15` (304),
+`POR_918Spyder_14` (305), `HON_CivicTypeR_07` (306), `TVR_Sagaris_05` (307),
+`MIN_JCWBuggy_18` (308), and untouched control `MAZ_MX5_16` (309):
+
+- `port_car.run_lint`: `0 problem(s)` on all 6 cars before and after; all 5
+  tach `.dsfcar` packages declare `archive.dash_shaders_v1`; `MAZ_MX5_16` is
+  byte-identical across all 3 VEHC kinds.
+- `render_compare diff` (`out/rc/fh4-tach-part5b-935`): `5 changed (0 drawn
+  differently, 2 alike), 1 unchanged` (`HON_CivicTypeR_07` `20.912 -> 20.912`,
+  `TVR_Sagaris_05` `15.213 -> 15.213`).
+- Offline 1280 × 720 DriverEye interior pixel diff (`entry="interior"`,
+  `physical=True`): `FOR_FiestaSTRX43_15` `94/94 px` (up from `74 px` in
+  `#1157`), `POR_918Spyder_14` `179/179 px` (up from `143 px` in `#1157`),
+  `HON_CivicTypeR_07` `133/133 px`, `TVR_Sagaris_05` `158/158 px`,
+  `MIN_JCWBuggy_18` `153/153 px` (`0 px` outside digital material on all 5),
+  and `MAZ_MX5_16` `0 px`.
+- Paired headless VM `-DriveSeconds 10 -ShotSeconds 2 -Asi out\asi\dsfcars.asi`
+  series on `VM 1: dsfforza-test` (`vm1-20261226-123825` before vs
+  `vm1-20261226-124315` after, both `stage=finished`, `70` cockpit speed
+  samples up to `123.1 mph`): confirmed live in-game LED illumination with zero
+  z-fighting on `FOR_FiestaSTRX43_15` (all 5/5 shift LEDs glowing green-green-red-red-red
+  at `117 mph` alongside live `DG5_QuartzMS` gear `4 -> 6`), `TVR_Sagaris_05`
+  (all 3 amber/red/green shift LEDs lit), `MIN_JCWBuggy_18` (progressive LED
+  `#1 -> #2` on the 10-LED arc across `44.6 -> 45.6 mph`), and
+  `POR_918Spyder_14` (newly unlocked 23-segment acid-green right-pod ring
+  glowing live at `8,000+` RPM).
+
 Remaining open in #935: Part 5C `AnalogSpeed` 2D rotating needles, `Dash`-kind
 `fh4.py:2084` / `SteeringWheel` broadening (unlocking steering-wheel Ferrari
 shift lights and `CAT_R500_13`), true wall-clock flashing at arbitrary
