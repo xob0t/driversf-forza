@@ -13,7 +13,7 @@ from dsfforza.game import gui_assets
 
 class WritePackagesTest(unittest.TestCase):
     def setUp(self):
-        self.out = Path(tempfile.mkdtemp())
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.out / port_batch.PACKAGES).mkdir()
         self.args = argparse.Namespace(iso=None, packages=True)
         self.cars = [{"media": "CAR_A_10"}, {"media": "CAR_B_10"}]
@@ -70,7 +70,7 @@ class WritePackagesTest(unittest.TestCase):
 
 class PackageProblemTest(unittest.TestCase):
     def setUp(self):
-        self.build = Path(tempfile.mkdtemp())
+        self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cars = [{"media": "CAR_A_10", "game": "FH1"}, {"media": "CAR_B_10", "game": "FM4"}]
         (self.build / "dngvehicles.json").write_text(json.dumps({"cars": cars}))
         (self.build / "batch-report.json").write_text(json.dumps({"timings_s": {"packages": 2}}))
