@@ -146,3 +146,44 @@ transforms in slots 7 and 11. The F40 in frame 3317 has zeros at 6 and
 cross-car preview, repeat c0..2 across all slots. This removes the
 donor's moving and hidden parts from the pose. Same-car replays retain
 the original registers.
+
+### Pixel comparisons
+
+Same-frame scene PFM and backbuffer BMP, 1280 × 720, game ClearDay
+grade. All three screen statistics are absolute channel errors in
+8-bit levels. The Alfa rows are diagnostic because of the range above.
+
+| Car | View | Frame | Draws | Covered pixels | HDR MAE | Screen MAE | Median | p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 126 | Front 3/4 | 2356 | 20 | 62,437 | 0.0019 | 3.59 | 2.0 | 13.0 |
+| 126 | Chase | 1988 | 20 | 149,971 | 0.0015 | 3.57 | 2.0 | 9.0 |
+| 126 | Rear 3/4 | 2588 | 20 | 59,208 | 0.0751 | 21.48 | 3.0 | 147.0 |
+| 1 | Front 3/4 | 3317 | 52 | 99,145 | 0.0017 | 3.32 | 2.0 | 10.0 |
+| 1 | Chase | 3035 | 52 | 171,254 | 0.0008 | 3.87 | 2.0 | 10.0 |
+| 1 | Rear 3/4 | 3418 | 52 | 92,253 | 0.0016 | 4.08 | 3.0 | 12.0 |
+
+The largest visible differences in the five unobstructed views are the
+driver, background through glass, exhaust particles and silhouette edges.
+In 2588 a concrete barrier hides the lower car in the VM. The renderer
+has no barrier. Keep the affected pixels in the score. Without the road
+depth buffer the isolated model can also show below-ground parts.
+
+A second render of 3317 without the reference images and a run with
+`--palette 0` each produced byte-identical HDR arrays, masks and PNGs
+to the original. In 3105, with another vehicle present, the F40 covered
+171,315 pixels and screen MAE was 3.93. The paint-only F40 under 2356
+covered 69,147 pixels in one draw. It has no ground truth in that frame.
+
+For a local smoke test after the merged archive has been removed, use
+the unmodified vanilla archive. Its 126 mesh, programs, textures and
+palette were identical to those in this run. With the capture directory
+in `$capture`, run
+
+~~~powershell
+uv run dsff headless --archive out/vanilla/Install/dngvehicles.sp --sid 126 --capture $capture --frame 2356 --out out/check --compare --allow-partial
+~~~
+
+The frame numbers apply to this run only. On this shared PC the F40
+repeat took 3.55 seconds including archive loading, D3D9 setup, GPU
+submission and file output, excluding time in the job queue. This is
+an offline check. Interactive use would need resource reuse.
