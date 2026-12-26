@@ -582,11 +582,29 @@ def _load_popup_pivots(car) -> dict[str, tuple[float, float, float]]:
     return out
 
 
-def _resolve_popup_panels(car, cf: CockpitFit, place) -> dict[str, PopupPanel]:
+def _transform_section_lod(section: carbin.Section, matrix, *, lod: int = 0) -> carbin.Section:
+    """Shallow copy of `section` with `lod` vertex positions and normals transformed by 4x4 `matrix`."""
+    import copy
+
+    if lod == 0:
+        return transform_section_lod0(section, matrix)
+    out = copy.copy(section)
+    pool = section.lod_vertices
+    if not pool:
+        return out
+    pos, nrm, uv0, uv1, ao = carbin.pool_arrays(pool)
+    rot = matrix[:3, :3]
+    trans = matrix[:3, 3]
+    out.lod_vertices = carbin._VertexPool(None, ((pos @ rot.T) + trans, nrm @ rot.T, uv0, uv1, ao))
+    return out
+
+
+def _resolve_popup_panels(car, cf: CockpitFit, place, shell_names=frozenset()) -> dict[str, PopupPanel]:
     """Match UPVH POPUP_HEADLAMP panels (`cf.popup_panels`) to their cockpit carbin
-    section names in `cf.static`. Prefers exact GR2 pivot matching from car.folder/animation
-    (float32 hinge roundtrip < 1e-6 m), falling back to a strict 1-to-1 LIGHT_SECTIONS
-    vertex-proximity match only when no animation folder is present (unit tests)."""
+    section names in `cf.static` (or shell-resident main-carbin names in `shell_names`).
+    Prefers explicit `panel.section` bindings, then exact GR2 pivot matching from
+    car.folder/animation (float32 hinge roundtrip < 1e-6 m), falling back to a strict
+    1-to-1 LIGHT_SECTIONS vertex-proximity match only when no animation folder is present."""
     import math
 
     import numpy as np
@@ -597,7 +615,7 @@ def _resolve_popup_panels(car, cf: CockpitFit, place) -> dict[str, PopupPanel]:
     pending: list[PopupPanel] = []
     for panel in cf.popup_panels:
         if panel.section is not None:
-            if panel.section in cf.static:
+            if panel.section in cf.static or panel.section in shell_names:
                 resolved[panel.section] = panel
         else:
             pending.append(panel)
@@ -854,37 +872,64 @@ def _cull_shell(
     swap_down_set: frozenset[str],
     eyes: list[tuple],
     resolution: int,
+    *,
+    shell_popup_poses: dict[str, tuple] | None = None,
 ) -> list[carbin.Section]:
     """Visibility-cull the exterior shell at `lod` against stationary cockpit occluders
     (excluding animated pop-up headlamp lids and stowed FM4 `0x4C53` `swap_down_set` lids
-    so shell geometry behind opening/stowed lids stays visible) plus the shell itself."""
+    so shell geometry behind opening/stowed lids stays visible) plus the shell itself.
+
+    When `shell_popup_poses` is non-empty (shell-resident `0x4C48` FM4 hinged pods),
+    stationary shell sections are culled with moving pods excluded and moving pods are
+    sweep-culled across all frames in `shell_popup_poses` (`POPUP_CULL_FRACS`)."""
     from dsfforza.convert.cockpit.visibility import visible_triangles
 
     occ = [s for s in uncropped_sections if s.name not in popup_names and s.name not in swap_down_set]
     base = len(occ)
-    if not swap_down_set or not any(s.name in swap_down_set for s in shell):
+    moving_names = set(shell_popup_poses) if shell_popup_poses else set()
+    has_down = bool(swap_down_set and any(s.name in swap_down_set for s in shell))
+    has_moving = bool(moving_names and any(s.name in moving_names for s in shell))
+    if not has_down and not has_moving:
         vis = visible_triangles([*occ, *shell], eyes, resolution, lods=[0] * base + [lod] * len(shell))
         kept = {(si - base, ui): tris for (si, ui), tris in vis.items() if si >= base}
         culled = cull_sections(shell, kept, lod=lod)
         return [s for s in culled if any(sub.lod == lod and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
 
-    stationary = [s for s in shell if s.name not in swap_down_set]
+    stationary = [s for s in shell if s.name not in swap_down_set and s.name not in moving_names]
     down = [s for s in shell if s.name in swap_down_set]
-    # Stationary shell sections are culled without stowed DOWN lids in the occluder set.
+    moving = [s for s in shell if s.name in moving_names]
+    # Stationary shell sections are culled without stowed/moving lids in the occluder set.
     vis_stat = visible_triangles([*occ, *stationary], eyes, resolution, lods=[0] * base + [lod] * len(stationary))
     kept_stat = {(si - base, ui): tris for (si, ui), tris in vis_stat.items() if si >= base}
-    culled_stat = dict(zip((id(s) for s in stationary), cull_sections(stationary, kept_stat, lod=lod), strict=True))
-    # Stowed DOWN lids are culled against stationary cockpit + stationary shell + DOWN lids.
-    down_base = base + len(stationary)
-    vis_down = visible_triangles(
-        [*occ, *stationary, *down],
-        eyes,
-        resolution,
-        lods=[0] * base + [lod] * (len(stationary) + len(down)),
-    )
-    kept_down = {(si - down_base, ui): tris for (si, ui), tris in vis_down.items() if si >= down_base}
-    culled_down = dict(zip((id(s) for s in down), cull_sections(down, kept_down, lod=lod), strict=True))
-    merged = [culled_stat[id(s)] if id(s) in culled_stat else culled_down[id(s)] for s in shell]
+    culled_by_id = dict(zip((id(s) for s in stationary), cull_sections(stationary, kept_stat, lod=lod), strict=True))
+    if down:
+        down_base = base + len(stationary)
+        vis_down = visible_triangles(
+            [*occ, *stationary, *down],
+            eyes,
+            resolution,
+            lods=[0] * base + [lod] * (len(stationary) + len(down)),
+        )
+        kept_down = {(si - down_base, ui): tris for (si, ui), tris in vis_down.items() if si >= down_base}
+        culled_by_id.update(zip((id(s) for s in down), cull_sections(down, kept_down, lod=lod), strict=True))
+    if moving and shell_popup_poses:
+        mov_base = base + len(stationary)
+        n_frames = len(next(iter(shell_popup_poses.values())))
+        kept_mov: dict[tuple[int, int], set[int]] = {}
+        mov_lods = [0] * base + [lod] * (len(stationary) + len(moving))
+        for frame in range(n_frames):
+            posed = [_transform_section_lod(s, shell_popup_poses[s.name][frame], lod=lod) for s in moving]
+            vis_mov = visible_triangles([*occ, *stationary, *posed], eyes, resolution, lods=mov_lods)
+            for (si, ui), tris in vis_mov.items():
+                if si < mov_base:
+                    continue
+                key = (si - mov_base, ui)
+                if key in kept_mov:
+                    kept_mov[key].update(tris)
+                else:
+                    kept_mov[key] = set(tris)
+        culled_by_id.update(zip((id(s) for s in moving), cull_sections(moving, kept_mov, lod=lod), strict=True))
+    merged = [culled_by_id[id(s)] for s in shell]
     return [s for s in merged if any(sub.lod == lod and len(carbin.sub_tri_array(sub)) for sub in s.subsections)]
 
 
@@ -971,7 +1016,10 @@ def _cockpit_occluder_sets(
     )
     popup_open_occluders = (
         (
-            *(s for s in body_occ if s.name not in popup_open_mats),
+            *(
+                _transform_section_lod(s, popup_open_mats[s.name], lod=1) if s.name in popup_open_mats else s
+                for s in body_occ
+            ),
             *(
                 transform_section_lod0(s, popup_open_mats[s.name]) if s.name in popup_open_mats else s
                 for s in uncropped_sections
@@ -1013,30 +1061,45 @@ def _trace_cockpit_skies(
     if apillar_cur:
         cur_sky.update(forza2dsf.body_skies(apillar_cur, 0, occluders=apillar_occluders))
     if popup_open_mats:
-        _merge_popup_open_sky(cur_sky, current, popup_open_mats, popup_open_occluders)
+        _merge_popup_open_sky(cur_sky, current, popup_open_mats, popup_open_occluders, lod=0)
     if kept_swap_up:
         _merge_swap_up_sky(cur_sky, current, kept_swap_up, swap_up_occluders)
-    shell_sky = skies_all[1] if shell else {}
+    shell_sky = dict(skies_all[1]) if shell else {}
+    if popup_open_mats and shell:
+        _merge_popup_open_sky(shell_sky, shell, popup_open_mats, popup_open_occluders, lod=shell_lod)
     chase_sky = skies_all[-1] if (want_chase and chase_current) else None
     return cur_sky, shell_sky, chase_sky
 
 
-def _merge_popup_open_sky(cur_sky: dict, current: list, open_mats: dict, open_occluders: tuple) -> None:
+def _merge_popup_open_sky(
+    cur_sky: dict,
+    current: list,
+    open_mats: dict,
+    open_occluders: tuple,
+    *,
+    lod: int = 0,
+) -> None:
     """Pop-up pods stowed inside the nose have near-zero closed-pose sky AO; combine with
     their raised open-pose sky AO so pods lifted above the bonnet match outdoor lighting."""
     import numpy as np
 
     from dsfforza.convert import forza2dsf
 
-    paired = [
-        (s, transform_section_lod0(s, open_mats[s.name])) for s in current if s.name in open_mats and s.lod0_vertices
-    ]
+    paired = []
+    for s in current:
+        if s.name not in open_mats:
+            continue
+        pool = s.lod0_vertices if lod == 0 else s.lod_vertices
+        if not pool:
+            continue
+        paired.append((pool, _transform_section_lod(s, open_mats[s.name], lod=lod)))
     if not paired:
         return
-    open_sky = forza2dsf.body_skies([o for _, o in paired], 0, occluders=open_occluders)
-    for orig, posed in paired:
-        orig_id = id(orig.lod0_vertices)
-        posed_id = id(posed.lod0_vertices)
+    open_sky = forza2dsf.body_skies([o for _, o in paired], lod, occluders=open_occluders)
+    for orig_pool, posed in paired:
+        posed_pool = posed.lod0_vertices if lod == 0 else posed.lod_vertices
+        orig_id = id(orig_pool)
+        posed_id = id(posed_pool)
         if orig_id in cur_sky and posed_id in open_sky:
             cur_sky[orig_id] = np.maximum(cur_sky[orig_id], open_sky[posed_id])
 
@@ -1447,8 +1510,9 @@ def convert_interior(
     host_modl = dm.current(stream, modl)
 
     replaced_displays = getattr(cf.digital_plan, "replaced_subsections", None)
-    popup_map = _resolve_popup_panels(car, cf, place)
-    popup_names = set(popup_map)
+    body_names = {s.name for s in getattr(car, "body", ())}
+    popup_map = _resolve_popup_panels(car, cf, place, shell_names=body_names)
+    popup_names = {n for n in popup_map if n in cf.static}
     swap_down_names, _swap_up_names, swap_up_raw = _resolve_popup_swap(car, cf)
     swap_down_set = frozenset(swap_down_names)
     static = _restore_unrendered_displays(
@@ -1471,7 +1535,6 @@ def convert_interior(
     names = list(static)
     uncropped_sections = [static[n] for n in names]
     sections = list(uncropped_sections)
-    popup_open_mats = {n: popup_forza_matrix(p, place, 1.0) for n, p in popup_map.items()}
     shell, shell_lods, shell_ids, shell_lod = _shell_plan(car, cf, opts, log)
     target_shell_lod = max((l for l in shell_lods if l <= shell_lod), default=shell_lods[0] if shell_lods else 0)
     if not target_shell_lod:
@@ -1480,6 +1543,10 @@ def convert_interior(
         shell, shell_ids = _prepare_shell(
             car, shell, shell_ids, target_shell_lod, native_trim_lods, lod0_atlases=cf.lod0_atlases
         )
+    shell_popup_names = {s.name for s in shell if s.name in popup_map and s.name not in popup_names}
+    popup_open_mats = {
+        n: popup_forza_matrix(p, place, 1.0) for n, p in popup_map.items() if n in popup_names or n in shell_popup_names
+    }
     culled_report = None
     if opts.cull:
         # From the head camera (cf.camera if overridden, else cf.eye) and a
@@ -1488,7 +1555,10 @@ def convert_interior(
         e = cf.camera or cf.eye
         eyes = [_add(e, o) for o in cull_offsets(vo3d_data)] + ([cf.eye] if cf.camera else [])
         popup_poses = {
-            n: tuple(popup_forza_matrix(p, place, f) for f in POPUP_CULL_FRACS) for n, p in popup_map.items()
+            n: tuple(popup_forza_matrix(popup_map[n], place, f) for f in POPUP_CULL_FRACS) for n in popup_names
+        }
+        shell_popup_poses = {
+            n: tuple(popup_forza_matrix(popup_map[n], place, f) for f in POPUP_CULL_FRACS) for n in shell_popup_names
         }
         before = sum(
             len(carbin.sub_tri_array(sub)) for s in (*sections, *swap_up_raw) for sub in s.subsections if sub.lod == 0
@@ -1508,7 +1578,14 @@ def convert_interior(
                 len(carbin.sub_tri_array(sub)) for s in shell for sub in s.subsections if sub.lod == target_shell_lod
             )
             shell = _cull_shell(
-                shell, target_shell_lod, uncropped_sections, popup_names, swap_down_set, eyes, opts.cull_resolution
+                shell,
+                target_shell_lod,
+                uncropped_sections,
+                popup_names,
+                swap_down_set,
+                eyes,
+                opts.cull_resolution,
+                shell_popup_poses=shell_popup_poses,
             )
             shell_ids = {id(s) for s in shell}
             sh_after = sum(
@@ -1581,13 +1658,14 @@ def convert_interior(
         swap_up_raw=swap_up_raw,
         popup_open_mats=popup_open_mats,
     )
-    popup_skin = {n: p.skin for n, p in popup_map.items()}
+    popup_skin = {n: popup_map[n].skin for n in popup_names}
     if cf.popup_swap is not None:
         for n in kept_swap_up:
             popup_skin[n] = cf.popup_swap.up_skin
     shell_skin = {
         **(glass_skin or {}),
         **(dict.fromkeys(swap_down_names, cf.popup_swap.down_skin) if cf.popup_swap else {}),
+        **{n: popup_map[n].skin for n in shell_popup_names},
     }
 
     active_shell_ids = set(shell_ids)
@@ -2052,8 +2130,15 @@ def convert_interior(
             "triangles": sum(len(sub.triangles()) for sub in s.subsections if sub.lod == 0),
         }
         for s in current
-        if s.name in popup_map
+        if s.name in popup_names
     }
+    for s in cur_shell:
+        if s.name in shell_popup_names:
+            popup_report[s.name] = {
+                "slot": popup_map[s.name].slot,
+                "model": popup_map[s.name].model,
+                "triangles": sum(len(sub.triangles()) for sub in s.subsections if sub.lod == lod),
+            }
     swap_report = _popup_swap_report(cf, current, swap_down_names, kept_swap_up)
     return {
         "glass_windows": glass_windows,

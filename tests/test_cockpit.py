@@ -5481,3 +5481,118 @@ def test_culled_chase_multi_rect_decal_preserves_uv1_and_slow_path_parity():
         got_uv1 = np.frombuffer(raw_slow, "<f2", count=2, offset=vi * 32 + 12)
         np.testing.assert_allclose(got_uv1, [0.8, 0.9], atol=1e-3)
     assert subs_slow and dm is not None and drsp is not None
+
+
+def test_shell_resident_popup_panel_resolve_cull_and_open_sky():
+    """Shell-resident FM4 0x4C48 pods (not in cf.static) resolve via PopupPanel.section,
+    sweep-cull across POPUP_CULL_FRACS without occluding stationary shell behind them,
+    and merge raised open-pose sky AO into shell_sky."""
+    import math
+    from types import SimpleNamespace
+
+    from dsfforza.convert import forza2dsf
+    from dsfforza.convert.cockpit import interior as ci
+    from dsfforza.convert.cockpit.visibility import POPUP_CULL_FRACS, popup_forza_matrix
+    from dsfforza.convert.forza2dsf.conversion import _bind_cockpit_popup_sections
+    from dsfforza.formats import panel_animation
+
+    place = forza2dsf.Placement(0.0, 0.0)
+    pivot_forza = (-0.5, 0.45, -1.6)
+    pivot_dsf = place.point(pivot_forza)
+    # Pure +X rotation (54 deg) raises a stowed pod from behind the bonnet lip into view.
+    rv_dsf = (-math.radians(54.0), 0.0, 0.0)
+    track = panel_animation.Track(
+        panel_animation.POPUP_HEADLAMP,
+        (panel_animation.Key(0.0, 0.0, 0.0, 0.0), panel_animation.Key(0.0, 0.0, 0.0, 1.0)),
+        (panel_animation.Key(0.0, 0.0, 0.0, 0.0), panel_animation.Key(*rv_dsf, 1.0)),
+        b"\x00" * 6,
+    )
+    panel = cockpit.PopupPanel(slot=18, model=20, pivot=pivot_dsf, track=track)
+
+    # _bind_cockpit_popup_sections wires section name from dmg.independent onto PopupPanel.
+    cf = cockpit.CockpitFit(None, {}, (0, 0, 0), (0, 0, 0), "", {}, {}, {}, popup_panels=(panel,))
+    fake_dmg = SimpleNamespace(
+        independent=SimpleNamespace(groups={(18, 20): SimpleNamespace(sections=("headlightLdown",))})
+    )
+    _bind_cockpit_popup_sections(cf, fake_dmg)
+    assert cf.popup_panels[0].section == "headlightLdown"
+
+    # _resolve_popup_panels skips shell sections if shell_names is empty, resolves when passed.
+    dummy_car = SimpleNamespace(folder=None, body=[])
+    assert ci._resolve_popup_panels(dummy_car, cf, place) == {}
+    resolved = ci._resolve_popup_panels(dummy_car, cf, place, shell_names={"headlightLdown"})
+    assert resolved == {"headlightLdown": cf.popup_panels[0]}
+
+    def _v(p, n=(0.0, 1.0, 0.0)):
+        return carbin.Vertex(p, (0.5, 0.5), (0.0, 0.0), n)
+
+    # Bonnet cowl blocking the eye from seeing below y = 0.45 at z = -1.8.
+    hood = carbin.Section(
+        "hooda",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[
+            _v((-1.2, 0.45, -0.5)),
+            _v((1.2, 0.45, -0.5)),
+            _v((1.2, 0.45, -1.55)),
+            _v((-1.2, 0.45, -1.55)),
+        ],
+        subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2, 0, 2, 3])],
+    )
+    # Pod tucked below the hood at rest (y = 0.30, z = -1.85), swinging above y = 0.45 when rotated +54 deg about +X.
+    pod = carbin.Section(
+        "headlightLdown",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[
+            _v((-0.65, 0.30, -1.85)),
+            _v((-0.35, 0.30, -1.85)),
+            _v((-0.50, 0.30, -1.98)),
+        ],
+        subsections=[carbin.SubSection("body", 1, 4, (0, 1, 0, 1, 0, 1, 0, 1), [0, 1, 2])],
+    )
+    eyes = [(0.0, 0.52, -0.4)]
+    # Without sweep poses, the tucked pod is occluded by the hood and culled away.
+    rest_only = ci._cull_shell([hood, pod], 1, [], set(), frozenset(), eyes, 128)
+    assert [s.name for s in rest_only] == ["hooda"]
+    # With POPUP_CULL_FRACS sweep poses, the raised pod survives culling!
+    poses = {"headlightLdown": tuple(popup_forza_matrix(cf.popup_panels[0], place, f) for f in POPUP_CULL_FRACS)}
+    swept = ci._cull_shell([hood, pod], 1, [], set(), frozenset(), eyes, 128, shell_popup_poses=poses)
+    assert [s.name for s in swept] == ["hooda", "headlightLdown"]
+
+    # Open-pose sky AO merge at lod=1 lifts an occluded stowed pod's sky visibility.
+    # Solid bonnet slab (y = 0.42 entry face + y = 0.44 exit face) occludes the stowed pod (y = 0.30).
+    roof = carbin.Section(
+        "body",
+        (0, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+        lod_vertices=[
+            _v((-1.2, 0.42, -1.5)),
+            _v((1.2, 0.42, -1.5)),
+            _v((1.2, 0.42, -2.2)),
+            _v((-1.2, 0.42, -2.2)),
+            _v((-1.2, 0.44, -1.5)),
+            _v((1.2, 0.44, -1.5)),
+            _v((1.2, 0.44, -2.2)),
+            _v((-1.2, 0.44, -2.2)),
+        ],
+        subsections=[
+            carbin.SubSection(
+                "body",
+                1,
+                4,
+                (0, 1, 0, 1, 0, 1, 0, 1),
+                [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7],
+            )
+        ],
+    )
+    open_mat = {"headlightLdown": popup_forza_matrix(cf.popup_panels[0], place, 1.0)}
+    closed_sky = forza2dsf.body_skies([pod], 1, occluders=(roof, pod))
+    merged_sky = dict(closed_sky)
+    open_occ = (roof, ci._transform_section_lod(pod, open_mat["headlightLdown"], lod=1))
+    ci._merge_popup_open_sky(merged_sky, [pod], open_mat, open_occ, lod=1)
+    pid = id(pod.lod_vertices)
+    assert float(merged_sky[pid].mean()) > float(closed_sky[pid].mean()) + 0.25

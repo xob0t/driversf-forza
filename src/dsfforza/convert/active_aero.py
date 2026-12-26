@@ -29,6 +29,10 @@ _ZERO_TAIL = b"\x00" * 6
 _ORTHO_TOL = 1e-4
 # Carbin-to-DSF linear map A = diag(-1, 1, -1) (Placement negates x and z).
 _AXES = np.diag((-1.0, 1.0, -1.0))
+# 16/16 FH1 in-race CarAnimationEvents.xml `headlight` triggers specify 1.0 s
+# (120 ticks at DSF's 120 Hz clock; research/pop-up-headlamps.md). FM4 ships no
+# headlamp event timing and stock DSF uses static chassis variants.
+_POPUP_PAIR_DURATION = 1.0
 
 _SPEED_OPEN = frozenset({("SpeedMPH", "GreaterOrEqual")})
 _SPEED_CLOSE = frozenset({("SpeedMPH", "StrictlyLess")})
@@ -610,6 +614,235 @@ def groups(source, body, place: Placement, donor: bytes) -> tuple[PanelGroup, ..
         result.append(
             PanelGroup((section,), place.point(pivot), tuple(tracks), owner_role=owner_role, reuse_owner=reuse_owner)
         )
+    return tuple(result)
+
+
+def _lod_subsections(sec, lod: int) -> list:
+    return [sub for sub in sec.subsections if sub.lod == lod and len(carbin.sub_tri_array(sub))]
+
+
+def _pair_lod_subsections(down_subs: list, up_subs: list) -> list[tuple] | None:
+    """Match LOD subsections by exact order or unique (material, triangle count)."""
+    if not down_subs or len(down_subs) != len(up_subs):
+        return None
+    if all(
+        a.material == b.material and len(carbin.sub_tri_array(a)) == len(carbin.sub_tri_array(b))
+        for a, b in zip(down_subs, up_subs, strict=True)
+    ):
+        return list(zip(down_subs, up_subs, strict=True))
+    down_by_mat: dict[str, list] = {}
+    up_by_mat: dict[str, list] = {}
+    for sub in down_subs:
+        down_by_mat.setdefault(sub.material, []).append(sub)
+    for sub in up_subs:
+        up_by_mat.setdefault(sub.material, []).append(sub)
+    if set(down_by_mat) != set(up_by_mat):
+        return None
+    paired: list[tuple] = []
+    for mat in sorted(down_by_mat):
+        ds, us = down_by_mat[mat], up_by_mat[mat]
+        if len(ds) != len(us):
+            return None
+        if len(ds) == 1:
+            if len(carbin.sub_tri_array(ds[0])) != len(carbin.sub_tri_array(us[0])):
+                return None
+            paired.append((ds[0], us[0]))
+            continue
+        ds_sorted = sorted(ds, key=lambda s: len(carbin.sub_tri_array(s)))
+        us_sorted = sorted(us, key=lambda s: len(carbin.sub_tri_array(s)))
+        d_counts = [len(carbin.sub_tri_array(s)) for s in ds_sorted]
+        u_counts = [len(carbin.sub_tri_array(s)) for s in us_sorted]
+        if d_counts != u_counts or len(set(d_counts)) != len(d_counts):
+            return None
+        paired.extend(zip(ds_sorted, us_sorted, strict=True))
+    return paired
+
+
+def _uv0_quant_bound(sa, sb) -> float:
+    """Upper bound on UV0 difference from carbin's uint16/65535 encoding and uv_transform."""
+    if len(sa.uv_transform) >= 4 and len(sb.uv_transform) >= 4:
+        return (
+            math.hypot(sa.uv_transform[1], sa.uv_transform[3]) + math.hypot(sb.uv_transform[1], sb.uv_transform[3])
+        ) / 65535.0
+    return 1e-9
+
+
+def _transformed_uv0(uv0: np.ndarray, uv_transform) -> np.ndarray:
+    if len(uv_transform) >= 4:
+        xo, xs, yo, ys = uv_transform[:4]
+        return np.column_stack((uv0[:, 0] * xs + xo, uv0[:, 1] * ys + yo))
+    return uv0
+
+
+def _lod1_correspondence(down_sec, up_sec) -> tuple[np.ndarray, np.ndarray] | None:
+    """Exact LOD-1 bijective vertex correspondence with matching materials and UV0."""
+    paired = _pair_lod_subsections(_lod_subsections(down_sec, 1), _lod_subsections(up_sec, 1))
+    if paired is None:
+        return None
+    pos_d, _, uv0_d, _, _ = carbin.pool_arrays(down_sec.lod_vertices)
+    pos_u, _, uv0_u, _, _ = carbin.pool_arrays(up_sec.lod_vertices)
+    vmap: dict[int, int] = {}
+    for sa, sb in paired:
+        ta = carbin.sub_tri_array(sa).ravel()
+        tb = carbin.sub_tri_array(sb).ravel()
+        uva = _transformed_uv0(uv0_d, sa.uv_transform)
+        uvb = _transformed_uv0(uv0_u, sb.uv_transform)
+        if float(np.linalg.norm(uva[ta] - uvb[tb], axis=1).max()) > _uv0_quant_bound(sa, sb):
+            return None
+        for ia, ib in zip(ta.tolist(), tb.tolist(), strict=True):
+            prev = vmap.get(ia)
+            if prev is None:
+                vmap[ia] = ib
+            elif prev != ib:
+                return None
+    if len(vmap) < 3 or len(set(vmap.values())) != len(vmap):
+        return None
+    ia_arr = np.fromiter(sorted(vmap), dtype=np.int64, count=len(vmap))
+    ib_arr = np.fromiter((vmap[int(i)] for i in ia_arr), dtype=np.int64, count=len(vmap))
+    return pos_d[ia_arr].astype(np.float64), pos_u[ib_arr].astype(np.float64)
+
+
+def _solve_pure_hinge(
+    p_down: np.ndarray, p_up: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Closed-form Kabsch SVD -> Mozzi-Chasles pure-hinge `(R, t_perp, pivot_forza, rv_dsf)`."""
+    cp = p_down.mean(axis=0)
+    cq = p_up.mean(axis=0)
+    x = p_down - cp
+    y = p_up - cq
+    _, sv, _ = np.linalg.svd(x, full_matrices=False)
+    if len(sv) < 2 or float(sv[1]) <= 1e-9:
+        return None
+    u, _, vt = np.linalg.svd(x.T @ y)
+    det = float(np.linalg.det(vt.T @ u.T))
+    rot = vt.T @ np.diag((1.0, 1.0, 1.0 if det >= 0.0 else -1.0)) @ u.T
+    trans = cq - rot @ cp
+    rv_dsf = _rotvec(rot)
+    if rv_dsf is None:
+        return None
+    rv_forza = _AXES @ rv_dsf
+    theta = float(np.linalg.norm(rv_forza))
+    if not math.isfinite(theta) or theta <= panel_animation._MIN_ANGLE:
+        return None
+    axis = rv_forza / theta
+    pitch = float(np.dot(axis, trans))
+    t_perp = trans - pitch * axis
+    cot_half = math.cos(theta * 0.5) / math.sin(theta * 0.5)
+    p0 = 0.5 * (t_perp + cot_half * np.cross(axis, t_perp))
+    pivot = p0 + axis * float(np.dot(axis, cp - p0))
+    if not np.isfinite(pivot).all():
+        return None
+    return rot, t_perp, pivot, rv_dsf
+
+
+def _position_quant_bound(down_sec, up_sec) -> float:
+    """Sum of 16-bit carbin position quantization step norms `||step_down|| + ||step_up||`."""
+    sd = getattr(down_sec.lod_vertices, "position_step", None)
+    su = getattr(up_sec.lod_vertices, "position_step", None)
+    if sd is not None and su is not None:
+        return float(np.linalg.norm(sd) + np.linalg.norm(su))
+    return 1e-9
+
+
+def _bidir_max_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """Exact bidirectional Hausdorff nearest-vertex distance between two (N, 3) point sets."""
+    if not len(a) or not len(b):
+        return math.inf
+    min_a = np.full(len(a), math.inf, dtype=np.float64)
+    min_b = np.full(len(b), math.inf, dtype=np.float64)
+    step = max(1, 65536 // max(len(b), 1))
+    for i in range(0, len(a), step):
+        diff = a[i : i + step, None, :] - b[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        min_a[i : i + step] = d2.min(axis=1)
+        np.minimum(min_b, d2.min(axis=0), out=min_b)
+    return math.sqrt(max(float(min_a.max()), float(min_b.max())))
+
+
+def _lod_material_geometry(sec, lod: int) -> tuple[dict[str, int], dict[str, np.ndarray]]:
+    pos = carbin.pool_arrays(sec.lod_vertices)[0]
+    counts: dict[str, int] = {}
+    idxs: dict[str, list[np.ndarray]] = {}
+    for sub in _lod_subsections(sec, lod):
+        tri = carbin.sub_tri_array(sub)
+        counts[sub.material] = counts.get(sub.material, 0) + len(tri)
+        idxs.setdefault(sub.material, []).append(np.unique(tri.ravel()))
+    pts = {m: np.unique(pos[np.unique(np.concatenate(arrs))], axis=0) for m, arrs in idxs.items()}
+    return counts, pts
+
+
+def _verify_pure_hinge_all_lods(
+    down_sec,
+    up_sec,
+    rot: np.ndarray,
+    t_perp: np.ndarray,
+    q_bound: float,
+) -> bool:
+    lods_d = sorted({sub.lod for sub in down_sec.subsections if sub.lod > 0 and len(carbin.sub_tri_array(sub))})
+    lods_u = sorted({sub.lod for sub in up_sec.subsections if sub.lod > 0 and len(carbin.sub_tri_array(sub))})
+    if lods_d != lods_u or 1 not in lods_d:
+        return False
+    for lod in lods_d:
+        d_counts, d_pts = _lod_material_geometry(down_sec, lod)
+        u_counts, u_pts = _lod_material_geometry(up_sec, lod)
+        if d_counts != u_counts:
+            return False
+        for mat, pts_d in d_pts.items():
+            if _bidir_max_distance(pts_d @ rot.T + t_perp, u_pts[mat]) > q_bound:
+                return False
+    return True
+
+
+def popup_mesh_pair_groups(
+    sections,
+    body,
+    place: Placement,
+    donor: bytes,
+    folder=None,
+) -> tuple[PanelGroup, ...]:
+    """Derive exact pure-hinge POPUP_HEADLAMP (0x4C48) groups from FM4 (<base>down, <base>up) pairs.
+
+    Requires every paired section on the car to have exact LOD-1 topology, material,
+    and UV0 bijection, a closed-form Kabsch + Mozzi-Chasles pure rotation (zero axial
+    screw ambiguity), and every positive LOD (1..5) matching under that pure rotation
+    within Forza's 16-bit carbin position quantization bound `||step_down|| + ||step_up||`.
+    Returns `()` when any pair fails so the car falls back cleanly to `0x4C53` swap.
+    """
+    down_names, up_names = popup_swap_pairs(sections, body, folder)
+    if not down_names or not up_names:
+        return ()
+    front = [r for r in upvh.parse(donor).records if r.type == 1 and r.role == 37]
+    if len(front) != 1:
+        return ()
+    body_by_name = {s.name: s for s in body}
+    up_by_base = {s.name[:-2].lower(): s for s in sections if s.name in up_names}
+    result: list[PanelGroup] = []
+    zero = panel_animation.Key(0.0, 0.0, 0.0, 0.0)
+    for down_name in down_names:
+        down_sec = body_by_name.get(down_name)
+        up_sec = up_by_base.get(down_name[:-4].lower())
+        if down_sec is None or up_sec is None or not down_sec.lod_vertices or not up_sec.lod_vertices:
+            return ()
+        corr = _lod1_correspondence(down_sec, up_sec)
+        if corr is None:
+            return ()
+        p_down, p_up = corr
+        solved = _solve_pure_hinge(p_down, p_up)
+        if solved is None:
+            return ()
+        rot, t_perp, pivot, rv_dsf = solved
+        q_bound = _position_quant_bound(down_sec, up_sec)
+        if float(np.linalg.norm((p_down @ rot.T + t_perp) - p_up, axis=1).max()) > q_bound:
+            return ()
+        if not _verify_pure_hinge_all_lods(down_sec, up_sec, rot, t_perp, q_bound):
+            return ()
+        track = panel_animation.Track(
+            panel_animation.POPUP_HEADLAMP,
+            (zero, panel_animation.Key(0.0, 0.0, 0.0, _POPUP_PAIR_DURATION)),
+            (zero, panel_animation.Key(float(rv_dsf[0]), float(rv_dsf[1]), float(rv_dsf[2]), _POPUP_PAIR_DURATION)),
+            _ZERO_TAIL,
+        )
+        result.append(PanelGroup((down_sec.name,), place.point(pivot), (track,), owner_role=37, reuse_owner=False))
     return tuple(result)
 
 

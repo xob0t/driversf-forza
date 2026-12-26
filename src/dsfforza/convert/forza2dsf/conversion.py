@@ -205,6 +205,62 @@ def _part_arch(arches, axles, sides, kind, part):
     return replace(arch, hubs=(arch.hubs[1 if (kind, part) in sides else 0],))
 
 
+def _plan_fm4_popups(car, place, donor_upvh: bytes, log):
+    """Try exact pure-hinge 0x4C48 recovery for FM4 (<base>down, <base>up) pairs first;
+    fall back to static 0x4C53 mesh-pair swap (attaching <base>up to car.body) otherwise."""
+    from dsfforza.convert import active_aero
+    from dsfforza.formats import upvh as _upvh
+
+    donor_h = _upvh.parse(donor_upvh)
+    has_front = sum(1 for r in donor_h.records if r.type == 1 and r.role == 37) == 1
+    if not has_front:
+        return car, (), (), ()
+    max_slot = max((r.slot for r in donor_h.records), default=-1)
+    max_vis_model = max(
+        (r.model for r in donor_h.records if r.type == 1 and struct.unpack_from("<H", r.raw, 0x32)[0] != 0),
+        default=-1,
+    )
+    max_model = max((r.model for r in donor_h.records), default=-1)
+    cand_hinges = active_aero.popup_mesh_pair_groups(car.sections, car.body, place, donor_upvh, car.folder)
+    if (
+        cand_hinges
+        and max_slot + len(cand_hinges) < 32
+        and max_vis_model + 1 < 32
+        and max_model + 1 < 64
+        and donor_h.counts["hinges"] + len(cand_hinges) <= 32
+    ):
+        log(
+            "pop-up hinge: derived pure-hinge 0x4C48 tracks for "
+            + ", ".join(s for g in cand_hinges for s in g.sections)
+        )
+        return car, cand_hinges, (), ()
+    cand_down, cand_up = active_aero.popup_swap_pairs(car.sections, car.body, car.folder)
+    if cand_down and cand_up and max_slot + 2 < 32 and max_vis_model + 1 < 32:
+        up_by_name = {s.name: s for s in car.sections if s.name in cand_up}
+        up_secs = [up_by_name[n] for n in cand_up if n in up_by_name]
+        if len(up_secs) == len(cand_up):
+            car = replace(car, body=[*car.body, *up_secs])
+            log(f"pop-up swap: paired {list(cand_down)} <-> {list(cand_up)}")
+            return car, (), cand_down, cand_up
+    return car, (), (), ()
+
+
+def _bind_cockpit_popup_sections(cf, dmg) -> None:
+    """Populate `PopupPanel.section` from `dmg.independent` so kind-1 cockpit conversion
+    resolves both cockpit-carbin and shell-resident 0x4C48 pop-up pods by exact section name."""
+    if dmg is None or dmg.independent is None or not cf.popup_panels:
+        return
+    pair_to_sec = {
+        pair: group.sections[0] for pair, group in dmg.independent.groups.items() if len(group.sections) == 1
+    }
+    cf.popup_panels = tuple(
+        replace(p, section=pair_to_sec[(p.slot, p.model)])
+        if p.section is None and (p.slot, p.model) in pair_to_sec
+        else p
+        for p in cf.popup_panels
+    )
+
+
 def convert(
     stream,
     full: Entry,
@@ -492,33 +548,16 @@ def convert(
     if brakes:
         report["brake_calipers"] = brakes.report()
 
-    # Static FM4 mesh-pair pop-up headlamps (<base>down / <base>up, #122):
-    # attach the raised <base>up sections before texture/material planning so
-    # their textures and native lamp shaders are built alongside the rest of
-    # the car, while keeping plates, exposed undersides, collision hull,
-    # shadows, cameras, and stowed AO strictly on the stowed geometry.
+    # FM4 mesh-pair pop-up headlamps (<base>down / <base>up, #122, #940):
+    # try exact pure-hinge 0x4C48 recovery from the raw meshes first; only fall
+    # back to static 0x4C53 swap (attaching <base>up before texture/material
+    # planning) when pure-hinge derivation returns empty.
+    popup_hinge_groups: tuple = ()
     swap_down_names: tuple[str, ...] = ()
     swap_up_names: tuple[str, ...] = ()
     if opts.damage and not opts.skip_full and car.body:
-        from dsfforza.convert import active_aero
-        from dsfforza.formats import upvh as _upvh
-
-        cand_down, cand_up = active_aero.popup_swap_pairs(car.sections, car.body, car.folder)
-        if cand_down and cand_up:
-            donor_h = _upvh.parse(payload(stream, child(child(full, "NONR"), "UPVH")))
-            has_front = sum(1 for r in donor_h.records if r.type == 1 and r.role == 37) == 1
-            max_slot = max((r.slot for r in donor_h.records), default=-1)
-            max_vis_model = max(
-                (r.model for r in donor_h.records if r.type == 1 and struct.unpack_from("<H", r.raw, 0x32)[0] != 0),
-                default=-1,
-            )
-            if has_front and max_slot + 2 < 32 and max_vis_model + 1 < 32:
-                up_by_name = {s.name: s for s in car.sections if s.name in cand_up}
-                up_secs = [up_by_name[n] for n in cand_up if n in up_by_name]
-                if len(up_secs) == len(cand_up):
-                    swap_down_names, swap_up_names = cand_down, cand_up
-                    car = replace(car, body=[*car.body, *up_secs])
-                    log(f"pop-up swap: paired {list(swap_down_names)} <-> {list(swap_up_names)}")
+        donor_upvh = payload(stream, child(child(full, "NONR"), "UPVH"))
+        car, popup_hinge_groups, swap_down_names, swap_up_names = _plan_fm4_popups(car, place, donor_upvh, log)
     swap_down_set = frozenset(swap_down_names)
     swap_up_set = frozenset(swap_up_names)
 
@@ -860,7 +899,9 @@ def convert(
         )
         if not opts.skip_full:
             groups = opts.active_aero(car.body, place, dmg.upvh) if opts.active_aero is not None else ()
-            if swap_up_names:
+            if popup_hinge_groups and not any(g.owner_role == 37 for g in groups):
+                groups = tuple(groups) + popup_hinge_groups
+            elif swap_up_names:
                 from dsfforza.convert import active_aero
 
                 groups = tuple(groups) + active_aero.popup_swap_groups(swap_down_names, swap_up_names, dmg.upvh)
@@ -1372,6 +1413,7 @@ def convert(
         if unturned:
             log(f"cockpit: no {', '.join(unturned)} needle: the host has no gauge record to turn it")
         upvh.payload, hier = cockpit.patch_hierarchy(host_upvh, host_cp, place, cf)
+        _bind_cockpit_popup_sections(cf, dmg)
         if gauges_added:
             hier["gauges_added"] = gauges_added
         eye = place.point(cf.eye)
@@ -1529,7 +1571,7 @@ def convert(
                 g_skin.update(door_links)
             g_skin_key = tuple(sorted(g_skin.items())) if g_skin else ()
             popup_key = (
-                tuple((p.slot, p.model) for p in cf.popup_panels),
+                tuple((p.slot, p.model, p.section) for p in cf.popup_panels),
                 (cf.popup_swap.down_skin, cf.popup_swap.up_skin) if cf.popup_swap is not None else None,
             )
             int_key = (
