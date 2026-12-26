@@ -1086,8 +1086,14 @@ def convert(
         if brakes:
             # One upright bake for both entries, using the sharpest fitted wheel.
             lod = min(opts.lods[min(opts.lods)], opts.exterior_lod)
+            baked_axles: set[str] = set()
             for part in hw.full_parts:
+                if (0, part) in right_parts:
+                    continue
                 axle = hw.axles.get((0, part), "both")
+                if axle in baked_axles:
+                    continue
+                baked_axles.add(axle)
                 sections = wheel_sections(0, part, lod, record=False)
                 calipers.bake(brakes, axle, arches[axle], sections, lod, part_fit(0, part))
             calipers.add_parts(builder, part_lods, min(opts.lods), tex_full, brakes, exterior=False)

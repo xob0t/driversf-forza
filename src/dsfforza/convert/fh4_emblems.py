@@ -81,14 +81,19 @@ SYMBOL_SHEETS = {
 DIFFUSE_FOLDERS = BADGE_FOLDERS.keys() | SYMBOL_SHEETS.keys()
 
 
+# Additional type-0 vector F0 parameters shared with FH4 brake calipers.
+SIMPLE_METAL_F0 = 2475239088  # ext_simplemetal [1], simplediffuse [1]
+AMBIENT_F0_SCALE = 3222774398  # ambakes_genericmaterials [2]
+
+
 def bind(ns):
-    """Retain the two colour vectors skipped by the pinned reader."""
+    """Retain the type-0 colour/F0 vectors skipped by the pinned reader."""
     parameter = ns["ShaderParameter"]
     original = parameter.deserialize
 
     def deserialize(self, stream):
         original(self, stream)
-        if self.type == 0 and self.hash in (FIRST, MULTIPLIER):
+        if self.type == 0 and self.hash in (FIRST, MULTIPLIER, SIMPLE_METAL_F0, AMBIENT_F0_SCALE):
             end = stream.tell()
             self.value = struct.unpack("<4f", stream[end - 16 : end])
 

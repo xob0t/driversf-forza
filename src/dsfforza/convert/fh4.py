@@ -23,6 +23,7 @@ from dsfforza import REPO
 from dsfforza.convert import (
     active_aero,
     fh4_backing,
+    fh4_calipers,
     fh4_doors,
     fh4_emblems,
     fh4_gauges,
@@ -75,6 +76,7 @@ def reader():
     fh4_lamps.bind(ns)
     fh4_emblems.bind(ns)
     fh4_paint.bind(ns)
+    fh4_calipers.bind(ns)
     return ns
 
 
@@ -2437,7 +2439,7 @@ def _bind_rear(inputs, spec, front, rear, *, separate_tyres, shared):
             inputs.tyres[axle] = ((rim * 25.4 + 2 * width * aspect / 100) / 1000, width / 1000)
 
 
-def read_car(cars, folder, spec, *, layout=None):
+def read_car(cars, folder, spec, *, layout=None, database=None):
     from dsfforza.convert import fh4_spinners
 
     ns = reader()
@@ -2450,7 +2452,8 @@ def read_car(cars, folder, spec, *, layout=None):
         scene = scene_file(ns, z, spec.media)
         if scene.ordinal != spec.ordinal:
             raise ValueError("FH4 ordinal disagrees with specifications")
-        colours = palette(z.read(member(z, "ManufacturerColors.bin")))
+        mfr_data = z.read(member(z, "ManufacturerColors.bin"))
+        colours = palette(mfr_data)
         has_clips = any(
             n.lower() in ("animations/headlightl_open.gr2", "animations/headlightr_open.gr2") for n in z.namelist()
         )
@@ -2482,6 +2485,25 @@ def read_car(cars, folder, spec, *, layout=None):
         door_hinges = fh4_doors.door_hinges(z, door_bones)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
         locators = plate_locators(lib, scene)
+
+        def _tc(name: str, fallback: tuple[float, float, float]) -> tuple[float, float, float]:
+            sec = sections.get(name)
+            if sec is None or not any(sub.material == "tire" and sub.indices for sub in sec.subsections):
+                return fallback
+            return tyre_centre([sec])
+
+        front_tc = _tc("wheel", (0.0, 0.0, 0.0))
+        rear_tc = _tc("rear_wheel", front_tc)
+        scene_calipers = fh4_calipers.read(
+            lib,
+            scene,
+            spec,
+            hidden=hidden,
+            mfr_data=mfr_data,
+            front_tyre_centre=front_tc,
+            rear_tyre_centre=rear_tc,
+            database=database,
+        )
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
         inputs, pivots, cabin = fh4_needles.corrected_dials(
@@ -2527,6 +2549,7 @@ def read_car(cars, folder, spec, *, layout=None):
         right_spinners=right_spinners,
         rake_pose=rake_pose,
         plate_locators=tuple(locators),
+        calipers=scene_calipers,
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:
