@@ -594,23 +594,80 @@ class Wheel:
     radius: float
 
 
+# TODO(fit, #507): RIM_RADIUS_FRAC (0.75) selects rim-tube vertices from the
+# wheel's radial profile. Tested on 709 cached FM4/FH1 cockpits against radial-gap
+# (< 2 mm gap on 191/709 cars due to continuous spokes, max -37.4 mm drift), Otsu
+# (max -34.3 mm), and histogram peak/valley (up to 74.4 mm / +22.3 mm regressions).
+RIM_RADIUS_FRAC = 0.75
+
+
+def header_wheel(
+    section: carbin.Section,
+    position: tuple[float, float, float] | None,
+    axis: tuple[float, float, float] | None,
+) -> Wheel:
+    """Steering wheel centre, column axis and rim radius from Forza's authored
+    CDriverControls::SteeringWheelPositionLOD0 and SteeringWheelAxisLOD0 (carbin
+    header 0x228/0x238 FM4, 0x22C/0x23C FH1; present on 709/709 non-stub cached
+    cockpits). Falls back to fit_wheel only when the header pair is absent (FH4,
+    stub/missing cockpits, or synthetic header-less sections).
+
+    `position` lies on Forza's exact rotation axis (zero eccentricity on flat-bottom
+    and butterfly wheels and immune to 1 m columns such as FOR_5_FGFalcon_11), while
+    its axial offset along `axis` can sit at the column boss (up to ~83 mm ahead of
+    the rim on CHE_CamaroSS_10 / NIS_370Z_10). Placing `centre = position + depth * axis`
+    preserves the exact rotation line while putting `centre` in the rim plane where
+    DSF's hand rig (`hand_shift`, `grip_params`) grips the wheel."""
+    if position is None or axis is None:
+        return fit_wheel(section)
+    if not (all(math.isfinite(c) for c in position) and all(math.isfinite(c) for c in axis)):
+        return fit_wheel(section)
+    ax_len = math.sqrt(_dot(axis, axis))
+    if ax_len <= 1e-6:
+        return fit_wheel(section)
+    pts = list(set(section_points(section)))
+    if not pts:
+        return fit_wheel(section)
+    import numpy as np
+
+    ax = _scale(axis, 1.0 / ax_len)
+    if ax[2] < 0:
+        ax = _scale(ax, -1)
+    arr = np.asarray(pts, dtype=np.float64)
+    pos = np.asarray(position, dtype=np.float64)
+    ax_arr = np.asarray(ax, dtype=np.float64)
+    d = arr - pos
+    along = d @ ax_arr
+    rad = np.sqrt(np.maximum(0.0, (d * d).sum(axis=1) - along * along))
+    r_max = float(rad.max())
+    if r_max <= 1e-6:
+        return fit_wheel(section)
+    keep = rad >= RIM_RADIUS_FRAC * r_max
+    depth = float(along[keep].mean())
+    radius = float(rad[keep].mean())
+    return Wheel(_add(position, _scale(ax, depth)), ax, radius)
+
+
 def fit_wheel(section: carbin.Section) -> Wheel:
-    """Steering wheel centre and column axis. The axis is the direction of
-    least spread (PCA). The rim is every point at 75% of the largest radius
-    from the centroid or more; the centre is the middle of the rim's extent
-    in the wheel plane (a vertex mean is biased by uneven tessellation), at
-    the rim's mean depth along the axis. The axis is then refitted to the rim
-    alone (fit_wheel_points)."""
+    """Steering wheel centre and column axis from geometry alone (PCA fallback for
+    FH4, stub/missing cockpit carbins, host interiors, and header-less sections;
+    real FM4/FH1 cockpits use header_wheel directly). The axis is the direction of
+    least spread (PCA). The rim is every point at RIM_RADIUS_FRAC of the largest
+    radius from the centroid or more; the centre is the middle of the rim's extent
+    in the wheel plane (a vertex mean is biased by uneven tessellation), at the
+    rim's mean depth along the axis. The axis is then refitted to the rim alone
+    (fit_wheel_points)."""
     return fit_wheel_points(list(set(section_points(section))))
 
 
+# Fallback column-slice guards for fit_wheel_points ONLY (FH4, stubs, header-less
+# meshes; retired from all 709 real FM4/FH1 cockpits by header_wheel).
 # Some Forza wheels are modelled with their column (the FM4 FG Falcon racers: a
 # 1 m shaft to the bulkhead) or a deep quick-release spacer (FM4 TT-R): the
 # column pulls the least-spread direction off the wheel's own (the Falcons'
 # came out 74 deg up, radius 6 cm) and the vanilla hand grips missed by 9 cm.
-# TODO(fit, #507): COLUMN_DEPTH / WHEEL_DEPTH (driver-end slice wins on 15/703 cars
-# where column span is 0.34..0.97 m vs rim axial span 0.02..0.10 m) and the 0.75
-# rim-radius threshold are continuous-distribution guards selected by rim_scatter.
+# TODO(fit, #507): COLUMN_DEPTH / WHEEL_DEPTH remain only in the header-less
+# fit_wheel_points fallback (FH4 / stubs / host_wheel / steering_axle).
 COLUMN_DEPTH = 0.30  # m along Forza z: a deeper section carries its column
 WHEEL_DEPTH = 0.22  # m kept at the driver's end then (a 0.2 m rim at 30 deg spans 0.13)
 RIM_REFITS = 3
@@ -618,7 +675,7 @@ RIM_REFITS = 3
 
 def _fit_rim(pts: list[tuple], axis, about) -> tuple[tuple, tuple, float, list]:
     """(centre, axis, radius, rim points) for a given axis: the rim is every
-    point at 75% of the largest radius about `about` or more."""
+    point at RIM_RADIUS_FRAC of the largest radius about `about` or more."""
     import numpy as np
 
     from dsfforza.formats.carbin import _neumaier3
@@ -631,7 +688,7 @@ def _fit_rim(pts: list[tuple], axis, about) -> tuple[tuple, tuple, float, list]:
     d0_sq = _neumaier3(d0[:, 0] * d0[:, 0], d0[:, 1] * d0[:, 1], d0[:, 2] * d0[:, 2])
     r0 = np.sqrt(np.maximum(0.0, d0_sq - along0 * along0))
     r_max = float(r0.max())
-    keep = r0 >= 0.75 * r_max
+    keep = r0 >= RIM_RADIUS_FRAC * r_max
     rim_arr = arr[keep]
     rim = [pts[i] for i in np.flatnonzero(keep).tolist()]
     us = _neumaier3(rim_arr[:, 0] * u[0], rim_arr[:, 1] * u[1], rim_arr[:, 2] * u[2])
@@ -701,9 +758,9 @@ def fit_wheel_points(pts: list[tuple]) -> Wheel:
     return min(((rim_scatter(w, rim), n, w) for n, (_, w, rim) in enumerate(_wheel_candidates(pts))))[2]
 
 
-# TODO(fit, #507): main-wheel plausibility bounds (703-car roster: main radii 0.101..0.232 m,
-# moves max 0.349 m, 0/703 rejected) and the 1.3 * r + 0.05 retry window in fit_main_wheel.
-MAIN_WHEEL_RADIUS = (0.08, 0.30)  # a plausible main-carbin wheel fit (FH1 Mustang Boss 429's: 0.013)
+# TODO(fit, #507): align_main_wheel plausibility guard (709-car roster: main radii
+# 0.101..0.232 m, moves max 0.352 m, 0/709 rejected; guards synthetic/broken far wheels).
+MAIN_WHEEL_RADIUS = (0.08, 0.30)
 MAIN_WHEEL_MAX_MOVE = 0.5
 CIRCLE_REFITS = 10  # rim picked again about the new circle; it settles in 2 to 4 on the roster
 CIRCLE_SETTLED = 1e-4  # m: the centre moved less than this
@@ -758,7 +815,7 @@ def fit_rim_circle(pts: list[tuple], axis) -> Wheel:
         along = rel @ ax_arr
         radial = np.sqrt(np.maximum(0.0, (rel * rel).sum(axis=1) - along * along))
         r_max = float(radial.max())
-        keep = radial >= 0.75 * r_max
+        keep = radial >= RIM_RADIUS_FRAC * r_max
         if int(keep.sum()) < 3:
             break
         rim_arr = rel[keep]
@@ -798,18 +855,13 @@ def main_wheel_points(section: carbin.Section) -> list[tuple]:
 def fit_main_wheel(section: carbin.Section, near: Wheel) -> Wheel | None:
     """The rim of a main-carbin steering wheel at its finest LOD (main_wheel_points,
     fit_rim_circle from the cockpit wheel's axis, `near`: the same wheel, modelled
-    apart). A column or boss modelled with it can still spoil the fit (FH1 Mustang
-    Boss 429: radius 0.013 m); then only the points around the cockpit's wheel are
-    fitted."""
+    apart). Seeding Kasa's circle fit with `near.axis` excludes any modelled column
+    on iteration 0 (0/709 cached cars need a neighbourhood retry, including FH1
+    Mustang Boss 429 at r = 0.1638 m)."""
     pts = main_wheel_points(section)
     if len(pts) < 3:
         return None
-    main = fit_rim_circle(pts, near.axis)
-    if not MAIN_WHEEL_RADIUS[0] <= main.radius <= MAIN_WHEEL_RADIUS[1]:
-        close = [p for p in pts if math.dist(p, near.centre) < 1.3 * near.radius + 0.05]
-        if len(close) >= 12:
-            main = fit_rim_circle(close, near.axis)
-    return main
+    return fit_rim_circle(pts, near.axis)
 
 
 def align_main_wheel(section: carbin.Section, target: Wheel) -> tuple[carbin.Section | None, dict]:

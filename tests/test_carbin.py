@@ -355,3 +355,95 @@ def test_vertex_pool_unpickle_legacy_state_tuples():
             assert legacy._items is None and len(legacy) == 3
             assert legacy[0].position == (1.0, 2.0, 3.0)
             assert legacy._reads == 1
+
+
+def test_read_header_wheel_axis_fm4_and_fh1():
+    for version, o_ax in ((2, 0x238), (3, 0x23C)):
+        buf = bytearray(0x260)
+        struct.pack_into(">4f", buf, o_ax, 0.0, 0.277227, 0.960804, 0.0)
+        ax = carbin.read_header_wheel_axis(bytes(buf), version)
+        assert ax is not None
+        assert abs(math.sqrt(sum(c * c for c in ax)) - 1.0) < 1e-12
+        assert math.dist(ax, (0.0, 0.277227, 0.960804)) < 1e-5
+
+        # Slightly unnormalized (~1.01) is accepted and normalized to unit length.
+        buf_s = bytearray(0x260)
+        struct.pack_into(">4f", buf_s, o_ax, 0.0, 0.277227 * 1.02, 0.960804 * 1.02, 0.0)
+        ax_s = carbin.read_header_wheel_axis(bytes(buf_s), version)
+        assert ax_s is not None and abs(math.sqrt(sum(c * c for c in ax_s)) - 1.0) < 1e-12
+
+        # Reject zero vector, non-unit length, non-zero w, NaN/Inf, wrong version, short header.
+        for bad in (
+            (0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.3, 0.4, 0.0),
+            (0.0, 1.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0, 1.0),
+            (float("nan"), 0.0, 1.0, 0.0),
+            (0.0, float("inf"), 1.0, 0.0),
+        ):
+            b = bytearray(0x260)
+            struct.pack_into(">4f", b, o_ax, *bad)
+            assert carbin.read_header_wheel_axis(bytes(b), version) is None, bad
+
+        assert carbin.read_header_wheel_axis(bytes(buf), version, header_end=o_ax + 12) is None
+        assert carbin.read_header_wheel_axis(bytes(buf), 1) is None
+
+    def _section_v2(name: str, bounds: tuple) -> bytes:
+        """Minimal FM4 (section version 2) section with 0 vertices."""
+        out = _u32(5) + struct.pack(">9f", 0.0, 0.0, 0.0, *bounds)
+        out += b"\0" * 28 + _u32(0) + b"\0" * 4 + _u32(0) + b"\0" * 12
+        out += bytes([len(name)]) + name.encode() + _u32(2)
+        out += _u32(0, 0) + b"\0" * 4 + _u32(0) + b"\0" * 4 + struct.pack(">iI", 0, 0)
+        return out + b"\0" * 9 + _u32(0, 0) + b"\0" * 4 + _u32(0, 0)
+
+    def _make_sec(name: str, ver: int) -> bytes:
+        return _section_v2(name, BOX) if ver == 2 else _section(name, 3, 0, BOX)
+
+    # parse_full populates steering_wheel_position and steering_wheel_axis from a >=0x260 header
+    # for cockpit-capable TypeIds (2 FM4, 5 FH1) when both fields are valid.
+    for type_id, ver, o_pos, o_ax in ((2, 2, 0x228, 0x238), (5, 3, 0x22C, 0x23C)):
+        hdr = bytearray(0x260)
+        struct.pack_into(">I", hdr, 0, type_id)
+        struct.pack_into(">4f", hdr, o_pos, 0.2496, 0.7465, -0.1853, 0.0)
+        struct.pack_into(">4f", hdr, o_ax, 0.0, 0.277227, 0.960804, 0.0)
+        data = bytes(hdr) + _u32(1) + _make_sec("steering_wheel", ver) + _u32(1, 0, 1, 0, 1, 0)
+        res = carbin.parse_full(data)
+        assert res.complete
+        assert res.steering_wheel_position is not None
+        assert math.dist(res.steering_wheel_position, (0.2496, 0.7465, -0.1853)) < 1e-4
+        assert res.steering_wheel_axis is not None
+        assert math.dist(res.steering_wheel_axis, (0.0, 0.277227, 0.960804)) < 1e-5
+
+    # TypeId 1 (caliper/rotor) and TypeId 3 (wheel) must never leak wheel header fields.
+    for bad_type, ver, o_pos, o_ax in ((1, 2, 0x228, 0x238), (1, 3, 0x22C, 0x23C), (3, 2, 0x228, 0x238)):
+        hdr = bytearray(0x260)
+        struct.pack_into(">I", hdr, 0, bad_type)
+        struct.pack_into(">4f", hdr, o_pos, 0.2496, 0.7465, -0.1853, 0.0)
+        struct.pack_into(">4f", hdr, o_ax, 0.0, 0.277227, 0.960804, 0.0)
+        data = bytes(hdr) + _u32(1) + _make_sec("caliperLF", ver) + _u32(1, 0, 1, 0, 1, 0)
+        res = carbin.parse_full(data)
+        assert res.complete
+        assert res.steering_wheel_position is None and res.steering_wheel_axis is None
+
+    # Stub cockpit headers (zero pos + default unit axis) and half-populated headers return (None, None).
+    for o_pos_val, o_ax_val in (
+        ((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0)),
+        ((0.0, 0.0, 0.0, 0.0), (-1.0, 0.0, 0.0, 0.0)),
+        ((0.2496, 0.7465, -0.1853, 0.0), (0.0, 0.0, 0.0, 0.0)),
+    ):
+        hdr = bytearray(0x260)
+        struct.pack_into(">I", hdr, 0, 5)
+        struct.pack_into(">4f", hdr, 0x22C, *o_pos_val)
+        struct.pack_into(">4f", hdr, 0x23C, *o_ax_val)
+        data = bytes(hdr) + _u32(1) + _section("steering_wheel", 3, 0, BOX) + _u32(1, 0, 1, 0, 1, 0)
+        res = carbin.parse_full(data)
+        assert res.complete
+        assert res.steering_wheel_position is None and res.steering_wheel_axis is None
+
+    # Short header (start < 0x248) returns (None, None).
+    short_hdr = bytearray(0x200)
+    struct.pack_into(">I", short_hdr, 0, 2)
+    short_data = bytes(short_hdr) + _u32(1) + _section_v2("body", BOX) + _u32(1, 0, 1, 0, 1, 0)
+    res_short = carbin.parse_full(short_data)
+    assert res_short.complete
+    assert res_short.steering_wheel_position is None and res_short.steering_wheel_axis is None

@@ -4945,3 +4945,109 @@ def test_previews_vb_needle_ignores_digital_dash_and_2comp_uv_submodels():
     # Digital dash and 2-component UV submodels must stay untouched at (1, 0, 0).
     assert abs(tris[1][0][1][0] - 1.0) < 1e-5 and abs(tris[1][0][1][1]) < 1e-5
     assert abs(tris[2][0][1][0] - 1.0) < 1e-5 and abs(tris[2][0][1][1]) < 1e-5
+
+
+def test_header_wheel_uses_authored_position_and_axis():
+    from dsfforza.convert.cockpit import geometry as cg
+
+    # 1. Modelled 1 m steering column (FOR_5_FGFalcon_11-like): authored (pos, axis) ignores
+    #    the column without PCA or COLUMN_DEPTH/WHEEL_DEPTH slicing.
+    centre, tilt = (0.25, 0.75, -0.19), 16.1
+    t = math.radians(tilt)
+    axis = (0.0, math.sin(t), math.cos(t))
+    rim = _ring(centre, 0.165, tilt)
+    column = [
+        (0.25 + dx, 0.75 - s * math.sin(t), -0.19 - s * math.cos(t))
+        for s in [i * 0.01 for i in range(100)]
+        for dx in (-0.015, 0.015)
+    ]
+    sec = _point_section("steering_wheel", rim + column, lod=0)
+    sec.lod0_vertices = sec.lod_vertices
+    w = cg.header_wheel(sec, centre, axis)
+    assert math.dist(w.centre, centre) < 1e-3, w
+    assert abs(w.radius - 0.165) < 1e-3, w
+    assert math.dist(w.axis, axis) < 1e-12, w
+
+    # 2. Boss-offset pivot (CHE_CamaroSS_10 / NIS_370Z_10-like): SteeringWheelPositionLOD0 sits
+    #    80 mm forward down the column, while centre lands on the axis line in the rim plane.
+    boss_pos = cockpit._sub(centre, cockpit._scale(axis, 0.080))
+    w_boss = cg.header_wheel(sec, boss_pos, axis)
+    assert math.dist(w_boss.centre, centre) < 1e-3, w_boss
+    assert math.dist(w_boss.axis, axis) < 1e-12, w_boss
+
+    # 3. Butterfly / open-bottom yoke wheel (AUD_2_A4_11 / AUD_8_TTR_04-like): missing bottom
+    #    arc shifts PCA/extent fit_wheel upward, while header_wheel stays on the exact rotation line.
+    yoke_pts = [p for p in rim if p[1] >= centre[1] - 0.04]
+    yoke = _point_section("steering_wheel", yoke_pts, lod=0)
+    yoke.lod0_vertices = yoke.lod_vertices
+    w_yoke = cg.header_wheel(yoke, centre, axis)
+    d_yoke = cockpit._sub(w_yoke.centre, centre)
+    along_y = cockpit._dot(d_yoke, axis)
+    perp_y = math.sqrt(max(0.0, cockpit._dot(d_yoke, d_yoke) - along_y * along_y))
+    assert perp_y < 1e-12, perp_y
+    assert math.dist(w_yoke.axis, axis) < 1e-12
+
+    # 4. Negative-z axis flips to driver-facing +z while keeping centre identical.
+    w_neg = cg.header_wheel(sec, boss_pos, cockpit._scale(axis, -1.0))
+    assert w_neg.axis[2] > 0 and math.dist(w_neg.axis, axis) < 1e-12
+    assert math.dist(w_neg.centre, w_boss.centre) < 1e-12
+
+    # 5. Missing, zero, or non-finite header pair falls back cleanly to fit_wheel.
+    for bad_pos, bad_ax in (
+        (None, axis),
+        (centre, None),
+        (centre, (0.0, 0.0, 0.0)),
+        ((float("nan"), 0.0, 0.0), axis),
+        (centre, (0.0, float("inf"), 1.0)),
+    ):
+        w_fb = cg.header_wheel(sec, bad_pos, bad_ax)
+        assert math.dist(w_fb.centre, centre) < 0.01 and abs(w_fb.radius - 0.165) < 0.01
+
+
+def test_fit_cockpit_wheel_preserves_header_axis_across_overrides():
+    from dsfforza.convert.cockpit.fit import _fit_cockpit_wheel
+
+    # MCL_F1_93-like override: rotation (+0.1 rad XMMatrixRotationX) about SteeringWheelPositionLOD0
+    # plus translation (+0.01 y, +0.05 Forza +z forward -> -0.05 carbin z).
+    hpos = (0.0006, 0.579, -0.460)
+    hax = cockpit._norm((0.0, 0.2775, 0.9607))
+    # Rim sits 30 mm driver-ward along hax from hpos (boss offset), with an asymmetric yoke so
+    # PCA would NOT agree with the authored axis/pivot.
+    rim_c = cockpit._add(hpos, cockpit._scale(hax, 0.03))
+    pts = [p for p in _ring(rim_c, 0.15, math.degrees(math.asin(hax[1]))) if p[1] >= rim_c[1] - 0.03]
+    sw = _point_section("steering_wheel", pts, lod=0)
+    sw.lod0_vertices = sw.lod_vertices
+    static = {"steering_wheel": sw}
+    ov = cockpit.CockpitOverrides((0.0, 0.18, -0.51), (0.0, 0.01, 0.05), 0.1, "test")
+
+    raw_w, moved_w = _fit_cockpit_wheel(static, "cockpit", hpos, hax, ov)
+    assert static["steering_wheel"] is not sw
+    assert math.dist(raw_w.axis, hax) < 1e-12
+    c, s = math.cos(0.1), math.sin(0.1)
+    expected_ax = (0.0, hax[1] * c + hax[2] * s, -hax[1] * s + hax[2] * c)
+    assert math.dist(moved_w.axis, expected_ax) < 1e-12, (moved_w.axis, expected_ax)
+    expected_c = cockpit._add(
+        cockpit.geometry.rotate_about(raw_w.centre, hpos, (1.0, 0.0, 0.0), -math.degrees(0.1)),
+        (0.0, 0.01, -0.05),
+    )
+    assert math.dist(moved_w.centre, expected_c) < 1e-4, (moved_w.centre, expected_c)
+    assert abs(moved_w.radius - raw_w.radius) < 1e-4
+
+
+def test_fit_main_wheel_handles_modelled_column_without_retry():
+    # FH1 Mustang Boss 429-like main-carbin wheel with a 0.45 m modelled column:
+    # seeding Kasa's fit_rim_circle with near.axis excludes the column on iteration 0.
+    centre, tilt = (-0.427, 0.610, -0.374), 20.0
+    t = math.radians(tilt)
+    pts, axis = _coarse_wheel(centre, 0.164, tilt)
+    col = [
+        (centre[0] + dx, centre[1] - s * math.sin(t), centre[2] - s * math.cos(t))
+        for s in [i * 0.015 for i in range(1, 32)]
+        for dx in (-0.012, 0.012)
+    ]
+    near = cockpit.Wheel((-0.385, 0.634, -0.366), cockpit._norm((0.0, 0.378, 0.926)), 0.160)
+    bare = cockpit.fit_main_wheel(_point_section("steering_wheel", pts), near)
+    w = cockpit.fit_main_wheel(_point_section("steering_wheel", pts + col), near)
+    assert w is not None and bare is not None
+    assert math.dist(w.centre, bare.centre) < 1e-9 and abs(w.radius - bare.radius) < 1e-9, (w, bare)
+    assert math.dist(w.centre, centre) < 0.005 and cockpit._dot(w.axis, axis) > 0.999, w

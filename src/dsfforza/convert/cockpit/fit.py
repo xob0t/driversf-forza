@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +19,8 @@ from dsfforza.convert.cockpit.geometry import (
     STUB_EXTENT,
     STUB_TRIANGLES,
     CockpitFit,
+    CockpitOverrides,
+    Wheel,
     _mean,
     calibrate_gauge,
     cockpit_overrides,
@@ -27,8 +31,10 @@ from dsfforza.convert.cockpit.geometry import (
     forza_dial_limits,
     gauge_ticks,
     header_gauge,
+    header_wheel,
     parked_gauge_param,
     promote_lod,
+    rotate_about,
     section_points,
     transform_cockpit_wheel,
     with_display_faces,
@@ -38,24 +44,75 @@ from dsfforza.formats import carbin
 
 def _cockpit_header_data(
     folder: Path | None, name: str, version: int
-) -> tuple[dict[str, carbin.HeaderGauge], tuple[float, float, float] | None, tuple[float, float, float] | None]:
-    """Read the 15-entry Gauges table, CDriverControls hand midpoint, and
-    SteeringWheelPositionLOD0 from <folder>/<name>_cockpit.carbin's header."""
+) -> tuple[
+    dict[str, carbin.HeaderGauge],
+    tuple[float, float, float] | None,
+    tuple[float, float, float] | None,
+    tuple[float, float, float] | None,
+]:
+    """Read the 15-entry Gauges table, CDriverControls hand midpoint,
+    SteeringWheelPositionLOD0, and SteeringWheelAxisLOD0 from
+    <folder>/<name>_cockpit.carbin's header."""
     if folder is None:
-        return {}, None, None
+        return {}, None, None, None
     from dsfforza.convert import forza2dsf
 
     path = forza2dsf.find_file(folder, f"{name}_cockpit.carbin")
     if path is None:
-        return {}, None, None
-    # Read just the header prefix (all 15 gauge entries end by 0x490; hands 0x1C8..0x1EC; wheel pos 0x228..0x23C).
+        return {}, None, None, None
+    # Read just the header prefix (all 15 gauge entries end by 0x490; hands 0x1C8..0x1EC;
+    # wheel pos 0x228..0x23C; wheel axis 0x238..0x24C).
     with path.open("rb") as fh:
         head = fh.read(0x500)
+    if len(head) >= 4 and struct.unpack_from(">I", head)[0] in (2, 5):
+        wheel_pos = carbin.read_header_wheel_position(head, version)
+        wheel_axis = carbin.read_header_wheel_axis(head, version)
+        if wheel_pos is None or wheel_axis is None:
+            wheel_pos = wheel_axis = None
+    else:
+        wheel_pos = wheel_axis = None
     return (
         carbin.read_header_gauges(head, version),
         carbin.read_header_hand_midpoint(head, version),
-        carbin.read_header_wheel_position(head, version),
+        wheel_pos,
+        wheel_axis,
     )
+
+
+def _fit_cockpit_wheel(
+    static: dict[str, carbin.Section],
+    wheel_source: str,
+    hdr_wheel_pos: tuple[float, float, float] | None,
+    hdr_wheel_axis: tuple[float, float, float] | None,
+    ov: CockpitOverrides,
+) -> tuple[Wheel, Wheel]:
+    """Return `(raw_wheel, wheel)` for `static['steering_wheel']`, applying Forza's
+    CockpitWheelPosition/RotationOffset when `wheel_source == 'cockpit'` and keeping
+    the authored `(SteeringWheelPositionLOD0, SteeringWheelAxisLOD0)` pair across the
+    override transform (falling back to PCA `fit_wheel` only when header data is absent)."""
+    sw = static["steering_wheel"]
+    raw_wheel = header_wheel(sw, hdr_wheel_pos, hdr_wheel_axis) if wheel_source == "cockpit" else fit_wheel(sw)
+    wheel = raw_wheel
+    if wheel_source == "cockpit":
+        pivot = hdr_wheel_pos if hdr_wheel_pos is not None else raw_wheel.centre
+        moved = transform_cockpit_wheel(sw, pivot, ov.wheel_pos, ov.wheel_rot)
+        if moved is not sw:
+            static["steering_wheel"] = moved
+            if hdr_wheel_pos is not None and hdr_wheel_axis is not None:
+                moved_pos = (
+                    hdr_wheel_pos[0] + ov.wheel_pos[0],
+                    hdr_wheel_pos[1] + ov.wheel_pos[1],
+                    hdr_wheel_pos[2] - ov.wheel_pos[2],
+                )
+                moved_axis = (
+                    rotate_about(hdr_wheel_axis, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), -math.degrees(ov.wheel_rot))
+                    if ov.wheel_rot != 0.0
+                    else hdr_wheel_axis
+                )
+                wheel = header_wheel(moved, moved_pos, moved_axis)
+            else:
+                wheel = fit_wheel(moved)
+    return raw_wheel, wheel
 
 
 def _resolve_gamedbs(gamedbs: list[Path], folder: Path | None) -> list[Path]:
@@ -177,17 +234,12 @@ def fit(
         wheel_source = "cockpit" if lod0 else "main carbin"
     # Forza's wheel keeps its size in every view: dsfcars.asi [hands] moves the driver's
     # hands onto its rim (grip_params), the cockpit arms and the chase views' driver alike.
-    raw_wheel = fit_wheel(static["steering_wheel"])
     version = next((s.version for s in static.values()), 3)
-    hdr_gauges, hdr_hand_mid, hdr_wheel_pos = _cockpit_header_data(folder, name, version) if lod0 else ({}, None, None)
+    hdr_gauges, hdr_hand_mid, hdr_wheel_pos, hdr_wheel_axis = (
+        _cockpit_header_data(folder, name, version) if lod0 else ({}, None, None, None)
+    )
     ov = cockpit_overrides(name, valid_dbs)
-    wheel = raw_wheel
-    if wheel_source == "cockpit":
-        pivot = hdr_wheel_pos if hdr_wheel_pos is not None else raw_wheel.centre
-        moved = transform_cockpit_wheel(static["steering_wheel"], pivot, ov.wheel_pos, ov.wheel_rot)
-        if moved is not static["steering_wheel"]:
-            static["steering_wheel"] = moved
-            wheel = fit_wheel(moved)
+    raw_wheel, wheel = _fit_cockpit_wheel(static, wheel_source, hdr_wheel_pos, hdr_wheel_axis, ov)
     anchor, anchor_source = eye_anchor(name, valid_dbs, hdr_hand_mid, raw_wheel, rake_pose=rake_pose)
     eye = eye_point(anchor, ov.eye_offset)
     gauges = {}

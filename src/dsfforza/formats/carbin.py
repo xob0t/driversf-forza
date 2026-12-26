@@ -82,6 +82,11 @@ DRIVER_HAND_OFFSETS = {2: (0x1C8, 0x1D8), 3: (0x1CC, 0x1DC)}
 # FH1 +4 header delta at 0x22C): exact pivot for ICarPresentation::SetSteeringWheelAngle
 # (FM4 0x82314794..0x823147ac).
 WHEEL_POS_HEADER_OFFSETS = {2: 0x228, 3: 0x22C}
+# CDriverControls::SteeringWheelAxisLOD0 (4 x f32 BE; FM4 at 0x238, FH1 +4 header
+# delta at 0x23C, immediately after SteeringWheelPositionLOD0): unit steering-column
+# axis pointing towards the driver (+z in carbin space; confirmed across 709/709
+# non-stub cached FM4/FH1 cockpit carbins: ||a|| in 0.9999999..1.0000001, w == 0.0).
+WHEEL_AXIS_HEADER_OFFSETS = {2: 0x238, 3: 0x23C}
 
 
 def read_header_hand_midpoint(
@@ -108,7 +113,9 @@ def read_header_wheel_position(
     data: bytes, version: int, header_end: int | None = None
 ) -> tuple[float, float, float] | None:
     """CDriverControls::SteeringWheelPositionLOD0 from a cockpit carbin header
-    (carbin space, front -z), or None on stubs/zero/short headers."""
+    (TypeId 2/5, carbin space, front -z), or None on stubs/zero/short headers.
+    Low-level reader: callers should invoke only on cockpit carbins (parse_full
+    gates on TypeId in (2, 5) and pairs this with SteeringWheelAxisLOD0)."""
     offset = WHEEL_POS_HEADER_OFFSETS.get(version)
     limit = len(data) if header_end is None else min(len(data), header_end)
     if offset is None or limit < offset + 16:
@@ -119,6 +126,27 @@ def read_header_wheel_position(
     if abs(w) > 1e-4 or (x == 0.0 and y == 0.0 and z == 0.0):
         return None
     return (x, y, z)
+
+
+def read_header_wheel_axis(
+    data: bytes, version: int, header_end: int | None = None
+) -> tuple[float, float, float] | None:
+    """CDriverControls::SteeringWheelAxisLOD0 from a cockpit carbin header
+    (TypeId 2/5, unit vector in carbin space pointing from the wheel towards
+    the driver, +z), or None on zero/non-unit/non-finite/short headers.
+    Low-level reader: callers should invoke only on cockpit carbins (parse_full
+    gates on TypeId in (2, 5) and pairs this with SteeringWheelPositionLOD0)."""
+    offset = WHEEL_AXIS_HEADER_OFFSETS.get(version)
+    limit = len(data) if header_end is None else min(len(data), header_end)
+    if offset is None or limit < offset + 16:
+        return None
+    ax, ay, az, aw = struct.unpack_from(">4f", data, offset)
+    if not all(math.isfinite(v) for v in (ax, ay, az, aw)) or abs(aw) > 1e-4:
+        return None
+    length = math.sqrt(ax * ax + ay * ay + az * az)
+    if not 0.9 < length < 1.1:
+        return None
+    return (ax / length, ay / length, az / length)
 
 
 @dataclass(slots=True)
@@ -899,6 +927,8 @@ class ParseResult:
     declared: int  # part_count
     end: int  # offset just past the last parsed section
     gauges: dict[str, HeaderGauge] = field(default_factory=dict)
+    steering_wheel_position: tuple[float, float, float] | None = None
+    steering_wheel_axis: tuple[float, float, float] | None = None
 
     @property
     def complete(self) -> bool:
@@ -928,8 +958,16 @@ def parse_full(data: bytes) -> ParseResult:
                 sections.append(_parse_section(r))
         except (CarbinError, struct.error):
             pass
-        gauges = read_header_gauges(data, sections[0].version, pos) if sections else {}
-        result = ParseResult(sections, pos, count, r.pos, gauges)
+        ver = sections[0].version if sections else 0
+        gauges = read_header_gauges(data, ver, pos) if sections else {}
+        if sections and type_id in (2, 5):
+            wheel_pos = read_header_wheel_position(data, ver, pos)
+            wheel_axis = read_header_wheel_axis(data, ver, pos)
+            if wheel_pos is None or wheel_axis is None:
+                wheel_pos = wheel_axis = None
+        else:
+            wheel_pos = wheel_axis = None
+        result = ParseResult(sections, pos, count, r.pos, gauges, wheel_pos, wheel_axis)
         if result.complete:
             return result
         if best is None or len(sections) > len(best.sections):
