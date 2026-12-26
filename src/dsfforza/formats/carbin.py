@@ -113,7 +113,9 @@ def read_header_wheel_position(
     data: bytes, version: int, header_end: int | None = None
 ) -> tuple[float, float, float] | None:
     """CDriverControls::SteeringWheelPositionLOD0 from a cockpit carbin header
-    (carbin space, front -z), or None on stubs/zero/short headers."""
+    (TypeId 2/5, carbin space, front -z), or None on stubs/zero/short headers.
+    Low-level reader: callers should invoke only on cockpit carbins (parse_full
+    gates on TypeId in (2, 5) and pairs this with SteeringWheelAxisLOD0)."""
     offset = WHEEL_POS_HEADER_OFFSETS.get(version)
     limit = len(data) if header_end is None else min(len(data), header_end)
     if offset is None or limit < offset + 16:
@@ -130,8 +132,10 @@ def read_header_wheel_axis(
     data: bytes, version: int, header_end: int | None = None
 ) -> tuple[float, float, float] | None:
     """CDriverControls::SteeringWheelAxisLOD0 from a cockpit carbin header
-    (unit vector in carbin space pointing from the wheel towards the driver, +z),
-    or None on zero/non-unit/non-finite/short headers."""
+    (TypeId 2/5, unit vector in carbin space pointing from the wheel towards
+    the driver, +z), or None on zero/non-unit/non-finite/short headers.
+    Low-level reader: callers should invoke only on cockpit carbins (parse_full
+    gates on TypeId in (2, 5) and pairs this with SteeringWheelPositionLOD0)."""
     offset = WHEEL_AXIS_HEADER_OFFSETS.get(version)
     limit = len(data) if header_end is None else min(len(data), header_end)
     if offset is None or limit < offset + 16:
@@ -956,8 +960,13 @@ def parse_full(data: bytes) -> ParseResult:
             pass
         ver = sections[0].version if sections else 0
         gauges = read_header_gauges(data, ver, pos) if sections else {}
-        wheel_pos = read_header_wheel_position(data, ver, pos) if sections else None
-        wheel_axis = read_header_wheel_axis(data, ver, pos) if sections else None
+        if sections and type_id in (2, 5):
+            wheel_pos = read_header_wheel_position(data, ver, pos)
+            wheel_axis = read_header_wheel_axis(data, ver, pos)
+            if wheel_pos is None or wheel_axis is None:
+                wheel_pos = wheel_axis = None
+        else:
+            wheel_pos = wheel_axis = None
         result = ParseResult(sections, pos, count, r.pos, gauges, wheel_pos, wheel_axis)
         if result.complete:
             return result

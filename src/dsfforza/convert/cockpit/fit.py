@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,11 +64,18 @@ def _cockpit_header_data(
     # wheel pos 0x228..0x23C; wheel axis 0x238..0x24C).
     with path.open("rb") as fh:
         head = fh.read(0x500)
+    if len(head) >= 4 and struct.unpack_from(">I", head)[0] in (2, 5):
+        wheel_pos = carbin.read_header_wheel_position(head, version)
+        wheel_axis = carbin.read_header_wheel_axis(head, version)
+        if wheel_pos is None or wheel_axis is None:
+            wheel_pos = wheel_axis = None
+    else:
+        wheel_pos = wheel_axis = None
     return (
         carbin.read_header_gauges(head, version),
         carbin.read_header_hand_midpoint(head, version),
-        carbin.read_header_wheel_position(head, version),
-        carbin.read_header_wheel_axis(head, version),
+        wheel_pos,
+        wheel_axis,
     )
 
 

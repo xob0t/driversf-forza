@@ -388,15 +388,62 @@ def test_read_header_wheel_axis_fm4_and_fh1():
         assert carbin.read_header_wheel_axis(bytes(buf), version, header_end=o_ax + 12) is None
         assert carbin.read_header_wheel_axis(bytes(buf), 1) is None
 
-    # parse_full populates steering_wheel_position and steering_wheel_axis from a >=0x260 header.
-    hdr = bytearray(0x260)
-    struct.pack_into(">I", hdr, 0, 5)
-    struct.pack_into(">4f", hdr, 0x22C, 0.2496, 0.7465, -0.1853, 0.0)
-    struct.pack_into(">4f", hdr, 0x23C, 0.0, 0.277227, 0.960804, 0.0)
-    data = bytes(hdr) + _u32(1) + _section("steering_wheel", 3, 0, BOX) + _u32(1, 0, 1, 0, 1, 0)
-    res = carbin.parse_full(data)
-    assert res.complete
-    assert res.steering_wheel_position is not None
-    assert math.dist(res.steering_wheel_position, (0.2496, 0.7465, -0.1853)) < 1e-4
-    assert res.steering_wheel_axis is not None
-    assert math.dist(res.steering_wheel_axis, (0.0, 0.277227, 0.960804)) < 1e-5
+    def _section_v2(name: str, bounds: tuple) -> bytes:
+        """Minimal FM4 (section version 2) section with 0 vertices."""
+        out = _u32(5) + struct.pack(">9f", 0.0, 0.0, 0.0, *bounds)
+        out += b"\0" * 28 + _u32(0) + b"\0" * 4 + _u32(0) + b"\0" * 12
+        out += bytes([len(name)]) + name.encode() + _u32(2)
+        out += _u32(0, 0) + b"\0" * 4 + _u32(0) + b"\0" * 4 + struct.pack(">iI", 0, 0)
+        return out + b"\0" * 9 + _u32(0, 0) + b"\0" * 4 + _u32(0, 0)
+
+    def _make_sec(name: str, ver: int) -> bytes:
+        return _section_v2(name, BOX) if ver == 2 else _section(name, 3, 0, BOX)
+
+    # parse_full populates steering_wheel_position and steering_wheel_axis from a >=0x260 header
+    # for cockpit-capable TypeIds (2 FM4, 5 FH1) when both fields are valid.
+    for type_id, ver, o_pos, o_ax in ((2, 2, 0x228, 0x238), (5, 3, 0x22C, 0x23C)):
+        hdr = bytearray(0x260)
+        struct.pack_into(">I", hdr, 0, type_id)
+        struct.pack_into(">4f", hdr, o_pos, 0.2496, 0.7465, -0.1853, 0.0)
+        struct.pack_into(">4f", hdr, o_ax, 0.0, 0.277227, 0.960804, 0.0)
+        data = bytes(hdr) + _u32(1) + _make_sec("steering_wheel", ver) + _u32(1, 0, 1, 0, 1, 0)
+        res = carbin.parse_full(data)
+        assert res.complete
+        assert res.steering_wheel_position is not None
+        assert math.dist(res.steering_wheel_position, (0.2496, 0.7465, -0.1853)) < 1e-4
+        assert res.steering_wheel_axis is not None
+        assert math.dist(res.steering_wheel_axis, (0.0, 0.277227, 0.960804)) < 1e-5
+
+    # TypeId 1 (caliper/rotor) and TypeId 3 (wheel) must never leak wheel header fields.
+    for bad_type, ver, o_pos, o_ax in ((1, 2, 0x228, 0x238), (1, 3, 0x22C, 0x23C), (3, 2, 0x228, 0x238)):
+        hdr = bytearray(0x260)
+        struct.pack_into(">I", hdr, 0, bad_type)
+        struct.pack_into(">4f", hdr, o_pos, 0.2496, 0.7465, -0.1853, 0.0)
+        struct.pack_into(">4f", hdr, o_ax, 0.0, 0.277227, 0.960804, 0.0)
+        data = bytes(hdr) + _u32(1) + _make_sec("caliperLF", ver) + _u32(1, 0, 1, 0, 1, 0)
+        res = carbin.parse_full(data)
+        assert res.complete
+        assert res.steering_wheel_position is None and res.steering_wheel_axis is None
+
+    # Stub cockpit headers (zero pos + default unit axis) and half-populated headers return (None, None).
+    for o_pos_val, o_ax_val in (
+        ((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0)),
+        ((0.0, 0.0, 0.0, 0.0), (-1.0, 0.0, 0.0, 0.0)),
+        ((0.2496, 0.7465, -0.1853, 0.0), (0.0, 0.0, 0.0, 0.0)),
+    ):
+        hdr = bytearray(0x260)
+        struct.pack_into(">I", hdr, 0, 5)
+        struct.pack_into(">4f", hdr, 0x22C, *o_pos_val)
+        struct.pack_into(">4f", hdr, 0x23C, *o_ax_val)
+        data = bytes(hdr) + _u32(1) + _section("steering_wheel", 3, 0, BOX) + _u32(1, 0, 1, 0, 1, 0)
+        res = carbin.parse_full(data)
+        assert res.complete
+        assert res.steering_wheel_position is None and res.steering_wheel_axis is None
+
+    # Short header (start < 0x248) returns (None, None).
+    short_hdr = bytearray(0x200)
+    struct.pack_into(">I", short_hdr, 0, 2)
+    short_data = bytes(short_hdr) + _u32(1) + _section_v2("body", BOX) + _u32(1, 0, 1, 0, 1, 0)
+    res_short = carbin.parse_full(short_data)
+    assert res_short.complete
+    assert res_short.steering_wheel_position is None and res_short.steering_wheel_axis is None
