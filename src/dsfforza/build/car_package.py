@@ -47,7 +47,11 @@ _VSCT_CACHE: dict[tuple[str, int, int], dict[int, bytes]] = {}
 
 def car_id(stream, vehc: Entry) -> int:
     """The model ID the full VEHC holds (its VO3D's first u32, clone_vehicle.ID_FIELDS)."""
-    for _, entry in walk(vehc.children or []):
+    return _model_id(stream, vehc.children or [])
+
+
+def _model_id(stream, entries: list[Entry]) -> int:
+    for _, entry in walk(entries):
         if entry.tag == "VO3D" and entry.children is None:
             return struct.unpack_from("<I", read_leaf(stream, entry), ID_FIELDS["VO3D"])[0]
     raise ValueError("no VO3D in the full VEHC")
@@ -405,7 +409,7 @@ def show(package: Path) -> None:
             if i == 0:
                 payload = car_compression.inflate_entry(raw, e)
                 with io.BytesIO(payload) as ps:
-                    note = f"id {car_id(ps, read_chunk(ps, 0))}"
+                    note = f"id {_model_id(ps, read_chunk(ps, 0).entries)}"
             print(
                 f"{i}: {e.tag} stored {e.stored_size:#x}@{e.stored_offset:#x} "
                 f"unpacked {e.size:#x} (span {e.unpacked_size:#x}) align {1 << e.align_log2} {note}"
