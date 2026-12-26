@@ -1992,6 +1992,26 @@ assert.equal(readStoredZipMember(zipBytes, "missing.dds"), null);
 import assert from "node:assert/strict";
 import {{ WarmWorkerPool, buildMountSignature }} from {json.dumps(fs_bridge_url)};
 
+// Browser timers reject the worker pool as their receiver. Exercise the
+// defaults used at the end of discovery and on the next acquire.
+const originalTimers = {{ setTimeout, clearTimeout }};
+let cancelled = false;
+try {{
+  globalThis.setTimeout = function () {{ assert.equal(this, globalThis); return 42; }};
+  globalThis.clearTimeout = function (id) {{
+    assert.equal(this, globalThis);
+    assert.equal(id, 42);
+    cancelled = true;
+  }};
+  const warm = new WarmWorkerPool({{ createWorker: () => ({{}}) }});
+  warm.acquire(1);
+  warm.release();
+  warm.acquire(1);
+  assert(cancelled);
+}} finally {{
+  Object.assign(globalThis, originalTimers);
+}}
+
 // Fake timer harness for deterministic idle-reaper testing
 let nextTimerId = 1;
 const timers = new Map();
