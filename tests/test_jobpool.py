@@ -7,6 +7,7 @@ uv run python -m tests jobpool
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import subprocess
@@ -30,8 +31,10 @@ def _pool_directory():
             try:
                 tmp.cleanup()
                 break
-            except PermissionError:
-                if os.name != "nt" or time.monotonic() >= deadline:
+            except OSError as error:
+                # Deleting a child can still be pending when rmtree removes its parent (WinError 145).
+                retryable = isinstance(error, PermissionError) or error.errno == errno.ENOTEMPTY
+                if os.name != "nt" or not retryable or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
 
