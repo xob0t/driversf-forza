@@ -838,6 +838,33 @@ def test_pool_worker_yields_after_shrink_without_a_hold():
             assert jobpool.held() == 2
 
 
+def test_executor_does_not_replace_workers_above_a_reduced_limit():
+    """Deliver yield messages to the manager with work still queued."""
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(jobpool, "size", return_value=4) as limit:
+        ctx = mock.Mock()
+        ctx.Pipe.return_value = (mock.Mock(), mock.Mock())
+        pool = jobpool.PoolExecutor(4, "test", folder=Path(tmp), mp_context=ctx)
+        pool._pending.extend(range(8))
+        pool._maybe_spawn()
+        assert ctx.Process.call_count == 4
+        for wid in range(4):
+            pool._handle_message(("ready", wid))
+        pool._ready_idle = 0  # all four workers have an item in flight
+
+        limit.return_value = 2
+        for wid in (3, 2):
+            pool._handle_message(("result", wid, True, None, True, wid))
+            pool._maybe_spawn()
+        assert len(pool._workers) == 2 and not pool._starting
+        assert ctx.Process.call_count == 4
+
+        limit.return_value = 4
+        pool._maybe_spawn()
+        assert ctx.Process.call_count == 6 and len(pool._starting) == 2
+
+
 def test_executor_zero_respawns_when_no_hold_blocks():
     """With no blocking hold, PoolExecutor keeps workers persistent (zero respawns), runs the
     initializer once per worker, and supports multi-iterable map() with chunksize."""

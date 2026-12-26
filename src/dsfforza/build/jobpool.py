@@ -1330,6 +1330,10 @@ class PoolExecutor:
             need = len(self._pending) - self._ready_idle - len(self._starting)
             room = self._max_workers - len(self._workers)
             want = min(need, room)
+        # Don't replace workers that just yielded an out-of-range slot with
+        # processes that would sit in acquire() until the pool grows again.
+        if want > 0 and self._folder is not None:
+            want = min(want, size() - len(self._workers))
         if want <= 0:
             return False
         if self._folder is not None and _has_hold_files(self._folder):
