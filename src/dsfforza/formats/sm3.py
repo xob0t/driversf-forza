@@ -36,7 +36,7 @@ def fnv(code: bytes) -> str:
     return f"{h:08X}"
 
 
-def samplers(shader: bytes) -> dict[int, str]:
+def registers(shader: bytes, register_set: int) -> dict[str, int]:
     """D3DXSHADER_CONSTANTTABLE is relative to the byte after CTAB, little endian on PC."""
     result = {}
     pos = 4
@@ -51,7 +51,11 @@ def samplers(shader: bytes) -> dict[int, str]:
         count, info = struct.unpack_from("<II", shader, start + 12)
         for n in range(count):
             name, kind, index = struct.unpack_from("<IHH", shader, start + info + 20 * n)
-            if kind == 3:  # D3DXRS_SAMPLER
-                result[index] = shader[start + name : shader.index(b"\0", start + name)].decode("ascii")
+            if kind == register_set:
+                result[shader[start + name : shader.index(b"\0", start + name)].decode("ascii")] = index
         return result
     raise ValueError("missing SM3 constant table")
+
+
+def samplers(shader: bytes) -> dict[int, str]:
+    return {index: name for name, index in registers(shader, 3).items()}  # D3DXRS_SAMPLER

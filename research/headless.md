@@ -25,7 +25,10 @@ the archive's vertex and pixel programs even when DSF Enhanced replaced a
 vertex shader at runtime. Check the shader IDs, submitted submodels and
 unmatched IDs in the JSON report. The images are a model on black,
 its stencil coverage, and (with comparison) the VM crop, model and absolute
-sRGB difference left to right. The NumPy array holds scene-linear RGB.
+sRGB difference left to right. The full sheet preserves the uncropped
+VM and model views. Comparison refuses unmatched archive ranges unless
+you explicitly request a diagnostic score with `--allow-partial`. The
+report also lists captured scene draws outside the match, including traffic. The NumPy array holds scene-linear RGB.
 
 For the same vehicle with changed textures, vertex data or index data,
 rerun the same command with another archive. Draw ranges and declarations
@@ -52,12 +55,15 @@ paint surfaces and has no corresponding VM score.
   map and shadow map come from the recorded GPCH 26 inputs. These are
   bound by name because GPCH 41 takes light and shadow at s1 and s2 where
   GPCH 26 takes them at s2 and s3.
-* Match PS hash, first index and triangle count within the player paint
+* Collapse duplicate chassis aliases with identical buffers, ranges and
+  material as in chassis_variants.fill. Match PS hash, base vertex, first index and triangle count within the player paint
   target. Preserve the observed submission order and every instance of a
   matching range. Each draw uses its own transform registers, declaration,
   render states and sampler settings. The optional paint change writes
   GPCH 26 c14–18, c21 and c42–44 from the palette, including c17 = Tint3
   minus Tint2 and c43 = 1 minus bias ([registers](paint-re.md#1-the-paint-shaders)).
+  Resolve these fields by name through CTAB for both the body and live
+  decals. FORZA_Decal_LOD1 uses c31 and c32 for those tints.
 * The HDR surface uses A16B16G16R16F. A D24S8 stencil records fragments
   that pass depth. ClearDay uses the frame's adapted luminance, the
   [Reinhard curve and colour grade](paint-re.md#3-colour-space-and-the-screen-confirmed-runtime)
@@ -80,4 +86,3 @@ car changes. No spatial bloom, temporal antialiasing or HUD is applied.
 This tests draw data and shading in one captured pose. LOD selection,
 streaming, changes to the set of submitted draws, damage, animated state
 and live material parameter updates still need engine tests.
-

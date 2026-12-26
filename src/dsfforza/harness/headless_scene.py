@@ -161,15 +161,26 @@ def geometry(mesh: vm.Mesh, sub: vm.SubModel) -> tuple[int, bytes, bytes]:
     return vb.stride, vb.data[sub.base_vertex * vb.stride : end * vb.stride], idx
 
 
-def recolour(constants: bytes, p: cr.Paint) -> bytes:
-    """GPCH 26 register table and preshader derived values (research/paint-re.md section 1)."""
+def recolour(constants: bytes, p: cr.Paint, registers: dict[str, int]) -> bytes:
+    """GPCH 26 and FORZA_Decal share palette names, but use different register ranges."""
+    if "g_vec3TintColour2" not in registers:
+        return constants
     data = bytearray(constants)
     ps = np.frombuffer(data, "<f4", offset=256 * 16).reshape(224, 4)
-    ps[14, 0], ps[15, 0] = p.sheen, p.sheen_power
-    ps[16, :3] = p.c2
-    ps[17, :3] = np.asarray(p.c3) - p.c2
-    ps[18, 0], ps[21, 0] = p.reflection_power, p.reflection
-    ps[42:45, 0] = p.bias, 1 - p.bias, p.power
+    # research/paint-re.md section 1, convert/decal_shaders.py's live paint path.
+    values = {
+        "g_vec3TintColour2": p.c2,
+        "g_vec3TintColour3MinusTintColour2": np.asarray(p.c3) - p.c2,
+        "g_hCustomFresnelPower": (p.reflection_power,),
+        "g_hCustomReflectionAmount": (p.reflection,),
+        "g_hSecondSpecularIntensity": (p.sheen,),
+        "g_hSecondSpecularPower": (p.sheen_power,),
+        "g_fresnelbias": (p.bias,),
+        "g_OneMinusFresnelbias": (1 - p.bias,),
+        "g_fresnelpower": (p.power,),
+    }
+    for name, value in values.items():
+        ps[registers[name], : len(value)] = value
     return bytes(data)
 
 
@@ -203,19 +214,29 @@ def _bindings(program, car, anchor, cache):
     return slots
 
 
+def _unique(mesh):
+    # chassis_variants.fill gives aliases new UIDs without copying either buffer.
+    seen = set()
+    for sub in vm.lod_submodels(mesh, 2):
+        key = (sub.vertex_buffer, sub.index_buffer, sub.first_index, sub.index_count, sub.base_vertex, sub.material)
+        if key not in seen:
+            seen.add(key)
+            yield sub
+
+
 def _key(sub, program):
-    return program.hash, sub.first_index, sub.index_count // 3
+    return program.hash, sub.base_vertex, sub.first_index, sub.index_count // 3
 
 
 def _matched(car, captures):
     """The IB range separates materials sharing a shader. Keep repeated wheel instances in draw order."""
     by_key = {}
-    for sub in vm.lod_submodels(car.mesh, 2):
+    for sub in _unique(car.mesh):
         key = _key(sub, car.programs[sub.material])
         if by_key.setdefault(key, sub) != sub:
             raise ValueError(f"ambiguous exterior range {key}")
     for c in captures:
-        sub = by_key.get((c.ps, *c.dip[4:]))
+        sub = by_key.get((c.ps, c.dip[1], *c.dip[4:]))
         if sub is not None:
             yield c, sub
 
@@ -223,7 +244,7 @@ def _matched(car, captures):
 def _paint_only(car, anchor):
     # Reuse the body transform and shader inputs on a different clean exterior.
     # This is a controlled paint test. Moving panel poses are specific to the donor.
-    for sub in vm.lod_submodels(car.mesh, 2):
+    for sub in _unique(car.mesh):
         if car.programs[sub.material].hash == PAINT_PS:
             yield anchor, sub
 
@@ -245,8 +266,8 @@ def submit(car: Exterior, captures: list[Capture], palette: int | None, *, paint
         program = car.programs[sub.material]
         stride, vertices, indices = geometry(car.mesh, sub)
         constants, decl = c.binary()
-        if palette is not None and c.ps == PAINT_PS:
-            constants = recolour(constants, car.palette[palette])
+        if palette is not None:
+            constants = recolour(constants, car.palette[palette], sm3.registers(program.ps, 2))  # D3DXRS_FLOAT4
         slots = _bindings(program, car, anchor, cache)
         draws.append(
             gpu.Draw(stride, vertices, indices, decl, program.vs, program.ps, constants, slots, c.render, c.samplers)
@@ -264,10 +285,12 @@ def submit(car: Exterior, captures: list[Capture], palette: int | None, *, paint
     if not any(r["draw"] == anchor.index for r in records):
         raise ValueError("paint range does not match the captured car")
     used = {r["submodel"] for r in records}
-    missing = sorted({s.uid.hex() for s in vm.lod_submodels(car.mesh, 2)} - used)
+    missing = sorted({s.uid.hex() for s in _unique(car.mesh)} - used)
+    submitted = {r["draw"] for r in records}
+    ignored = [{"draw": c.index, "ps": c.ps, "dip": c.dip} for c in captures if c.index not in submitted]
     return (
         tuple(map(int, anchor.viewport[2:4])),
         list(cache.values()),
         draws,
-        {"submitted": records, "unmatched": missing},
+        {"submitted": records, "unmatched": missing, "other_scene_draws": ignored},
     )

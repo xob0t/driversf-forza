@@ -2,6 +2,7 @@
 
 import struct
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase
 
@@ -48,7 +49,24 @@ def test_pitch_padding():
 def test_palette_preserves_other_registers():
     constants = np.ones((256 + 224, 4), "<f4")
     p = cr.Paint((0.25, 0.5, 0.75), (1, 1, 1), power=8, bias=0.25)
-    output = scene.recolour(constants.tobytes(), p)
+    names = (
+        "g_hSecondSpecularIntensity",
+        "g_hSecondSpecularPower",
+        "g_vec3TintColour2",
+        "g_vec3TintColour3MinusTintColour2",
+        "g_hCustomFresnelPower",
+        "g_hCustomReflectionAmount",
+        "g_fresnelbias",
+        "g_OneMinusFresnelbias",
+        "g_fresnelpower",
+    )
+    gp26 = dict(zip(names, (14, 15, 16, 17, 18, 21, 42, 43, 44)))
+    decal = dict(zip(names, (36, 37, 31, 32, 33, 34, 39, 40, 38)))
+    output = scene.recolour(constants.tobytes(), p, gp26)
+    shifted = np.frombuffer(scene.recolour(constants.tobytes(), p, decal), "<f4").reshape(-1, 4)[256:]
+    assert tuple(shifted[31]) == (*p.c2, 1)
+    assert tuple(shifted[38:41, 0]) == (8, 0.25, 0.75)
+    assert np.all(shifted[16] == 1)
     vs_ps = np.frombuffer(output, "<f4").reshape(-1, 4)
     assert np.all(vs_ps[:256] == 1)
     ps = vs_ps[256:]
@@ -63,8 +81,8 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
     mesh.vertex_buffers[b"v"] = vm.VertexBuffer(b"v", 4, 4, [], b"skipAAAABBBBCCCC")
     mesh.index_buffers[b"i"] = struct.pack("<6H", 0, 0, 0, 2, 0, 1)
     sub = vm.SubModel(b"sub", b"mat", b"v", 1, b"i", 3, 3)
-    mesh.submodels = [sub]
-    mesh.parts = [vm.Part(b"p", (), [vm.Lod(2, [0], [5])], 0)]
+    mesh.submodels = [sub, replace(sub, uid=b"variant")]
+    mesh.parts = [vm.Part(b"p", (), [vm.Lod(2, [0, 1], [5, 5])], 0)]
     program = scene.Program(b"vs", b"ps", {}, {}, scene.PAINT_PS)
     car = scene.Exterior(mesh, {b"mat": program}, {}, [])
     with tempfile.TemporaryDirectory() as tmp:
@@ -88,6 +106,11 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
         assert packets[0].vertices == b"AAAABBBBCCCC"
         assert packets[0].indices == struct.pack("<3H", 2, 0, 1)
         assert packets[0].encode().startswith(gpu.words(4, 2, 12) + b"AAAABBBBCCCC")
+        assert len(list(scene._paint_only(car, draws[0]))) == 1
+        shifted = replace(draws[0], index=2, dip=(4, 2, 0, 3, 3, 1))
+        assert not list(scene._matched(car, [shifted]))
+        mesh.submodels.pop()
+        mesh.parts[0].lods[0].submodels.pop()
         sub.first_index = 0
         with TestCase().assertRaisesRegex(ValueError, "paint range"):
             scene.submit(car, draws, None)

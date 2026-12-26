@@ -58,6 +58,8 @@ def compare(out, folder, frame, hdr, rgb, mask):
     diff[mask] = np.abs(rgb[mask].astype(np.int16) - shot[mask])
     sheet = np.hstack([im[crop] for im in (shot, rgb, diff)])
     Image.fromarray(sheet).save(out / "comparison.jpg", quality=92)
+    # Preserve the full field of view so a missing outlying part stays visible.
+    Image.fromarray(np.hstack([shot, rgb])).save(out / "full.jpg", quality=92)
     return {"hdr": errors(hdr, game, mask), "srgb_255": errors(rgb, shot, mask)}
 
 
@@ -67,6 +69,10 @@ def run(args):
     captures, la = scene.scenario(args.log or args.capture / "paintprobe.log", args.capture, args.frame)
     car = scene.exterior(args.archive, args.sid)
     size, textures, draws, report = scene.submit(car, captures, args.palette, paint_only=args.paint_only)
+    if args.compare and report["unmatched"] and not args.allow_partial:
+        raise ValueError(
+            f"unmatched exterior submodels {report['unmatched']}, use --allow-partial for a diagnostic score"
+        )
     hdr, mask = gpu.render(args.renderer, out, size, textures, draws)
     rgb = np.zeros(hdr.shape, np.uint8)
     rgb[mask] = np.rint(paint.screen(hdr[mask], la) * 255).astype(np.uint8)
@@ -88,6 +94,14 @@ def run(args):
     (out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(f"{len(draws)} draws, {len(report['unmatched'])} unmatched submodels, {mask.sum()} covered pixels")
     if args.compare:
+        replacements = sum(d["runtime_vs"] != d["archive_vs"] for d in report["submitted"])
+        print(
+            f"{len(report['other_scene_draws'])} other scene draws, {replacements} runtime vertex shader replacements, grade={report['grade']}"
+        )
+        if report["unmatched"]:
+            print("WARNING: partial submission. Missing geometry outside coverage is not scored.")
+        if report["grade"] != "game":
+            print("WARNING: approximate colour grade. Set DSF_GAME_DIR for ClearDay's LUT.")
         print(json.dumps(report["comparison"], indent=2))
 
 
@@ -98,13 +112,14 @@ def main(argv=None):
     ap.add_argument("--capture", type=Path, required=True)
     ap.add_argument("--log", type=Path, help="default: paintprobe.log in capture directory")
     ap.add_argument("--frame", type=int, required=True)
-    ap.add_argument("--palette", type=int, help="override GPCH 26 paint from the archive (zero based)")
+    ap.add_argument("--palette", type=int, help="override live body and decal paint from the archive (zero based)")
     ap.add_argument(
         "--paint-only",
         action="store_true",
         help="transfer the captured GPCH 26 pose to another car (requires --palette)",
     )
     ap.add_argument("--compare", action="store_true", help="score against this frame's VM HDR and screenshot")
+    ap.add_argument("--allow-partial", action="store_true", help="also score frames with unmatched exterior ranges")
     ap.add_argument("--renderer", type=Path, default=REPO / "out/headless/render.exe")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
