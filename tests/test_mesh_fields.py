@@ -228,6 +228,14 @@ class TestSynthesizeDecalUv1(unittest.TestCase):
         self.assertEqual(uv.shape, (0, 2))
         with self.assertRaises(ValueError):
             MF.synthesize_decal_uv1(
+                np.empty((0, 3)), None, np.empty((0,), dtype=np.int32), STD_BOX, is_plate=np.zeros(1, bool)
+            )
+        with self.assertRaises(ValueError):
+            MF.synthesize_decal_uv1(
+                np.empty((0, 3)), None, np.empty((0,), dtype=np.int32), STD_BOX, is_lit_lamp=np.zeros(1, bool)
+            )
+        with self.assertRaises(ValueError):
+            MF.synthesize_decal_uv1(
                 np.zeros((2, 3)), None, np.zeros(2, dtype=np.int32), STD_BOX, is_plate=np.zeros(3, bool)
             )
 
@@ -312,24 +320,36 @@ class TestSynthesizeDecalUv1(unittest.TestCase):
         self.assertLessEqual(uv[6, 1], MF.CHASSIS_SIDE_V_RIGHT[1] + 1e-9)
 
     def test_lit_lamps_plates_and_glass_routing(self) -> None:
+        # All 4 corner lamps (FL, FR, RL, RR), each 20 cm wide x 15 cm tall, plus plate, glass, and unlit bezel.
         pos = np.array(
             [
-                [0.5, 0.5, 2.2],  # lit headlight
-                [0.8, 0.7, 2.2],  # lit headlight
+                [0.55, 0.50, 2.20],  # FL lit headlight (x > 0, z > 0)
+                [0.75, 0.65, 2.20],
+                [-0.75, 0.50, 2.20],  # FR lit headlight (x < 0, z > 0)
+                [-0.55, 0.65, 2.20],
+                [0.55, 0.55, -2.20],  # RL lit taillight (x > 0, z < 0)
+                [0.75, 0.70, -2.20],
+                [-0.75, 0.55, -2.20],  # RR lit taillight (x < 0, z < 0)
+                [-0.55, 0.70, -2.20],
                 [0.0, 0.3, 2.25],  # front plate on role 35
                 [0.0, 0.9, 1.0],  # glass role 8 (even if lit flag set!)
                 [0.5, 0.5, 2.2],  # unlit bezel on role 50
             ]
         )
-        roles = np.array([50, 50, 35, 8, 50], dtype=np.int32)
-        lit = np.array([True, True, False, True, False], dtype=bool)
-        plate = np.array([False, False, True, False, False], dtype=bool)
+        roles = np.array([50, 50, 51, 51, 38, 38, 38, 38, 35, 8, 50], dtype=np.int32)
+        lit = np.array([True, True, True, True, True, True, True, True, False, True, False], dtype=bool)
+        plate = np.array([False, False, False, False, False, False, False, False, True, False, False], dtype=bool)
         uv = MF.synthesize_decal_uv1(pos, None, roles, STD_BOX, is_lit_lamp=lit, is_plate=plate)
-        self.assertTrue(MF.in_lamp_shatter_tile(uv[:2]).all())
-        np.testing.assert_allclose(uv[2], MF.DECAL_CLEAN_UV1, atol=1e-9)
-        np.testing.assert_allclose(uv[3], MF.DECAL_CLEAN_UV1, atol=1e-9)
-        np.testing.assert_allclose(uv[4], MF.DECAL_CLEAN_UV1, atol=1e-9)
-        self.assertFalse(MF.in_lamp_shatter_tile(uv[2:]).any())
+        self.assertTrue(MF.in_lamp_shatter_tile(uv[:8]).all())
+        tile_u_span = MF.LAMP_SHATTER_UV_U[1] - MF.LAMP_SHATTER_UV_U[0]
+        tile_v_span = MF.LAMP_SHATTER_UV_V[1] - MF.LAMP_SHATTER_UV_V[0]
+        for start in (0, 2, 4, 6):
+            corner = uv[start : start + 2]
+            self.assertAlmostEqual(float(corner[:, 0].max() - corner[:, 0].min()), tile_u_span, places=9)
+            self.assertAlmostEqual(float(corner[:, 1].max() - corner[:, 1].min()), tile_v_span, places=9)
+        for idx in (8, 9, 10):
+            np.testing.assert_allclose(uv[idx], MF.DECAL_CLEAN_UV1, atol=1e-9)
+        self.assertFalse(MF.in_lamp_shatter_tile(uv[8:]).any())
 
 
 class TestFittingAndLoo(unittest.TestCase):

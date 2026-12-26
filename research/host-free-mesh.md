@@ -328,8 +328,10 @@ crushable vanilla vehicles (`146` non-`266` crushable cars and all `48`
 vanilla/Forza pairs in `handling_dsf.PAIRS`). We additionally evaluate:
 - **Strict LMFO (leave-one-model-family-out):** excludes all cop/civ/taxi
   variants sharing the same vanilla model name from the training fold.
-- **Strict 48-pair holdout:** fits exclusively on the `99` non-pair crushable
-  vanilla cars and evaluates on all `48` vanilla/Forza pairs (zero overlap).
+- **Strict family-disjoint 48-pair holdout:** excludes all 48 pair vehicles
+  *and* all 10 non-pair sibling variants sharing a pair's vanilla model family,
+  fitting exclusively on the remaining `89` crushable vanilla cars and
+  evaluating on all `48` vanilla/Forza pairs (zero car or model-family overlap).
 
 | Method | All 146 non-266 crushable vanilla cars (median / mean 3D RMSE) | 48 vanilla/Forza pairs (median / mean 3D RMSE) | Beats Desanne `266` |
 | --- | ---: | ---: | ---: |
@@ -337,7 +339,7 @@ vanilla/Forza pairs in `handling_dsf.PAIRS`). We additionally evaluate:
 | **Desanne `266` role-NN** (old `--host-free`) | 114.7 mm / 142.4 mm | 108.9 mm / 110.8 mm | baseline |
 | **Strict LOO (`fit_crush_params`, N-1 cars)** | **90.1 mm / 114.4 mm (-21.4%)** | **79.8 mm / 89.7 mm (-26.7%)** | **114/146 (78.1%), 40/48 (83.3%)** |
 | **Strict LMFO (leave-one-model-family-out)** | **90.1 mm / 114.4 mm** | **79.8 mm / 89.8 mm** | — |
-| **Strict 48-pair holdout (99 non-pair train -> 48 pairs)** | — | **79.2 mm / 89.9 mm** | — |
+| **Strict 48-pair holdout (89 family-disjoint train -> 48 pairs)** | — | **79.4 mm / 89.9 mm** | — |
 
 Per-role strict LOO median 3D RMSE (`Desanne 266 role-NN` -> `strict LOO` on 146
 cars and 48 pairs):
@@ -354,10 +356,11 @@ cars and 48 pairs):
 - Mirrors `40/41`: `48.3 -> 0.6 mm` (`-47.8 mm`) | 48 pairs: `45.7 -> 0.5 mm` (`-45.2 mm`)
 - Glass `8`: `0.4 -> 0.6 mm` | 48 pairs: `0.3 -> 0.5 mm`
 
-All 11 full-fleet `DEFAULT_CRUSH_PARAMS` coefficients (exact output of
-`fit_crush_params` on the 147 crushable vanilla cars) vary by `< 1.5%` across
-all 146 LOO folds (except near-zero `chassis_front_z`, where front structure
-`role 37` owns the front crumple zone):
+All 10 active full-fleet `DEFAULT_CRUSH_PARAMS` coefficients (exact output of
+`fit_crush_params` on the 147 crushable vanilla cars) vary by `< 2%` across all
+146 LOO folds (the near-zero `chassis_front_z = -0.00301`, where front structure
+`role 37` owns the front crumple zone, varies by `22.4%` relative / `<= 0.0007`
+absolute):
 
 | Coefficient | Roles | Full-fleet value | LOO fold `min .. max` | Basis |
 | --- | --- | ---: | ---: | --- |
@@ -512,6 +515,12 @@ non-266 crushable vanilla vehicles**, all **48 vanilla/Forza pairs**, and all
   - Boot `5`: `|du| = 0.044, |dv| = 0.015` (`0.050, 0.014`)
   - Front wings `33/34`: `|du| = 0.024 / 0.023, |dv| = 0.031 / 0.028` (`0.024 / 0.025, 0.032 / 0.032`)
   - Front doors `31/32`: `|du| = 0.014 / 0.014, |dv| = 0.016 / 0.017` (`0.015 / 0.017, 0.015 / 0.013`)
+  - Rear doors `54/55`: `|du| = 0.155 / 0.175, |dv| = 0.165 / 0.128` (`0.154 / 0.121, 0.159 / 0.116`) —
+    higher because vanilla artists place rear doors across all three side strips
+    (`54`: 13 top / 15 middle / 17 bottom; `55`: 22 top / 17 middle / 6 bottom);
+    each strip is a valid side-profile dirt/scratch strip, so fixing `54` to the
+    middle strip (`-y`) and `55` to the top strip (`+y`) keeps sill dirt
+    continuous on both sides.
 - **721-car cached FH1+FM4 roster sweep (`36,131,477` vertices across `721 / 721` cars):**
   - `0` errors, `0` NaNs/Infs, `0` `UV1` out of `[0, 1]`, `0` bad `s12.w` (`1.0`),
     `0` non-lit shatter-tile leaks (`0 / 35,190,676`), glass rigid & clean,
@@ -526,8 +535,12 @@ non-266 crushable vanilla vehicles**, all **48 vanilla/Forza pairs**, and all
    tile.
 2. Every vertex routes strictly by `(is_plate, is_lit_lamp, role, normal, y_rel)`:
    - If `is_plate` or `role == 8` (glass): `DECAL_CLEAN_UV1 = (0.9836, 0.0119)`.
-   - Else if `is_lit_lamp` (`s9.byte2 > 0`): project `(+x, -y)` onto the
-     bordered broken-lamp shatter tile `u ∈ [0.626, 0.669], v ∈ [0.264, 0.423]`.
+   - Else if `is_lit_lamp` (`s9.byte2 > 0`): partition by corner quadrant
+     `(x >= mid_x, z >= mid_z)` and project each corner lamp `(+x, -y)` onto the
+     shatter region `u ∈ [0.626, 0.669], v ∈ [0.264, 0.423]` (`x=641..685,
+     y=270..433` inside the bordered `x=631..694, y=201..445` shatter tile) so
+     every corner lamp spans the shatter blobs rather than compressing into an
+     edge sliver.
    - Else if `role in DECAL_ROLE_TILES`: project linearly onto that role's atlas
      tile (with beltline clamping at `lo_y + 0.65 * H` on side-strip roles so
      door window frames never compress lower door paint).

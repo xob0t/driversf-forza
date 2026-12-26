@@ -39,8 +39,8 @@ vanilla vehicle fleet (`research/host-free-mesh.md`, Parts B and C):
       for zero crush.
     - 48 vanilla/Forza pairs (strict LOO): `79.8 / 89.7 mm` vs `108.9 / 110.8 mm`
       for Desanne `266` (`-26.7%` median, beats `266` on `40 / 48` pairs) and
-      `168.3 / 169.4 mm` for zero crush; strict 48-pair holdout (fitted only on
-      the 99 non-pair vanilla cars): `79.2 / 89.9 mm`.
+      `168.3 / 169.4 mm` for zero crush; strict family-disjoint 48-pair holdout
+      (fitted only on the 89 non-pair-family vanilla cars): `79.4 / 89.9 mm`.
 
 Run strict held-out LOO verification directly:
 
@@ -95,7 +95,8 @@ GLASS_ROLE = 8
 # (research/host-free-mesh.md, Part A & Part C.2).
 DECAL_CLEAN_UV1 = PLATE_CLEAN_UV1
 
-# Bordered broken-lamp shatter tile inside 00122b6db3fa1227 (x=631..694, y=201..445; Part C.3).
+# Lit-lamp projection region (x=641..685, y=270..433) inside 00122b6db3fa1227's
+# bordered broken-lamp shatter tile (x=631..694, y=201..445; Part C.3).
 LAMP_SHATTER_UV_U = (0.626, 0.669)
 LAMP_SHATTER_UV_V = (0.264, 0.423)
 
@@ -151,8 +152,8 @@ class CrushParams:
       3D RMSE vs 114.7 / 142.4 mm for Desanne 266 role-NN (-21.4% median, beats 266 on
       114/146 cars) and 165.0 / 167.6 mm for zero crush.
     - Strict LOO across 48 vanilla/Forza pairs: 79.8 / 89.7 mm vs 108.9 / 110.8 mm for
-      Desanne 266 (-26.7% median, beats 266 on 40/48 pairs); strict 48-pair holdout
-      (trained only on the 99 non-pair vanilla cars): 79.2 / 89.9 mm.
+      Desanne 266 (-26.7% median, beats 266 on 40/48 pairs); strict family-disjoint
+      48-pair holdout (trained only on the 89 non-pair-family vanilla cars): 79.4 / 89.9 mm.
     - Strict leave-one-model-family-out (excluding cop/civ/taxi variants): 90.1 / 114.4 mm
       (146 cars) and 79.8 / 89.8 mm (48 pairs).
     """
@@ -172,7 +173,8 @@ class CrushParams:
 
 # Exact output of `fit_crush_params` on all 147 crushable vanilla vehicles in
 # out/vanilla/Install/dngvehicles.sp (research/host-free-mesh.md, Part B.5).
-# Every coefficient varies by < 1.5% across all 146 strict LOO folds:
+# All 10 active coefficients vary by < 2% across all 146 strict LOO folds
+# (near-zero chassis_front_z varies by 22.4% relative, <= 0.0007 absolute):
 # front_z [-0.06051..-0.06043], front_struct_z [-0.07101..-0.07053],
 # bonnet_y [+0.15150..+0.15372], bonnet_z [-0.07263..-0.07236],
 # wing_z [-0.06101..-0.05985], wing_x [+0.01920..+0.01990],
@@ -422,12 +424,34 @@ def _project_role_tile(
     v_hi = float(pbox.hi[iv]) if pbox is not None else float(p[:, iv].max())
     if iv == 1 and role in SIDE_STRIP_ROLES:
         # Keep lower door/wing skin filling the strip height even when a door includes upper window frames.
-        v_lo = max(v_lo, lo_y) if v_lo < lo_y else v_lo
+        v_lo = max(v_lo, lo_y)
         v_hi = min(v_hi, waist_y) if waist_y > v_lo + _MIN_UV_SPAN else v_hi
     fu = _axis_frac(p[:, iu], u_lo, u_hi, su)
     fv = _axis_frac(p[:, iv], v_lo, v_hi, sv)
     uv[mask, 0] = u0 + fu * (u1 - u0)
     uv[mask, 1] = v0 + fv * (v1 - v0)
+
+
+def _project_lit_lamps(
+    pos: np.ndarray,
+    uv: np.ndarray,
+    eligible_lit: np.ndarray,
+    mid_x: float,
+    mid_z: float,
+) -> None:
+    """Project each corner lamp quadrant `(x >= mid_x, z >= mid_z)` across `LAMP_SHATTER_UV_U/V`."""
+    lit_idx = np.flatnonzero(eligible_lit)
+    p_all = pos[lit_idx]
+    quad = (p_all[:, 0] >= mid_x).astype(np.int8) * 2 + (p_all[:, 2] >= mid_z).astype(np.int8)
+    for q in range(4):
+        sel = lit_idx[quad == q]
+        if not len(sel):
+            continue
+        p = pos[sel]
+        fu = _axis_frac(p[:, 0], float(p[:, 0].min()), float(p[:, 0].max()), +1)
+        fv = _axis_frac(p[:, 1], float(p[:, 1].min()), float(p[:, 1].max()), -1)
+        uv[sel, 0] = LAMP_SHATTER_UV_U[0] + fu * (LAMP_SHATTER_UV_U[1] - LAMP_SHATTER_UV_U[0])
+        uv[sel, 1] = LAMP_SHATTER_UV_V[0] + fv * (LAMP_SHATTER_UV_V[1] - LAMP_SHATTER_UV_V[0])
 
 
 def synthesize_decal_uv1(
@@ -469,16 +493,16 @@ def synthesize_decal_uv1(
         if nrm.shape != (n, 3):
             raise ValueError(f"normals must have shape ({n}, 3), got {nrm.shape}")
 
+    plate_mask = np.zeros(n, dtype=bool) if is_plate is None else np.asarray(is_plate, dtype=bool).reshape(-1)
+    lit_mask = np.zeros(n, dtype=bool) if is_lit_lamp is None else np.asarray(is_lit_lamp, dtype=bool).reshape(-1)
+    if len(plate_mask) != n or len(lit_mask) != n:
+        raise ValueError("is_plate and is_lit_lamp masks must match positions length")
+
     uv = np.empty((n, 2), dtype=np.float64)
     if n == 0:
         return uv
     uv[:, 0] = DECAL_CLEAN_UV1[0]
     uv[:, 1] = DECAL_CLEAN_UV1[1]
-
-    plate_mask = np.zeros(n, dtype=bool) if is_plate is None else np.asarray(is_plate, dtype=bool).reshape(-1)
-    lit_mask = np.zeros(n, dtype=bool) if is_lit_lamp is None else np.asarray(is_lit_lamp, dtype=bool).reshape(-1)
-    if len(plate_mask) != n or len(lit_mask) != n:
-        raise ValueError("is_plate and is_lit_lamp masks must match positions length")
 
     # Glass (role 8) uses stride-28 without UV1 in DSF; if passed here, keep it on clean corner.
     eligible_lit = lit_mask & (~plate_mask) & (rol != GLASS_ROLE)
@@ -509,13 +533,12 @@ def synthesize_decal_uv1(
             v_right = CHASSIS_SIDE_V_RIGHT[0] + yr * (CHASSIS_SIDE_V_RIGHT[1] - CHASSIS_SIDE_V_RIGHT[0])
             uv[idx38, 1] = np.where(nx[side] > 0.0, v_left, v_right)
 
-    # Lit lamps map onto the dedicated bordered broken-lamp shatter tile (+x, -y).
+    # Lit lamps map per corner quadrant onto the broken-lamp shatter tile (+x, -y) so each
+    # corner lamp spans the shatter-blob region rather than compressing into an edge sliver.
     if eligible_lit.any():
-        p_lit = pos[eligible_lit]
-        fu = _axis_frac(p_lit[:, 0], float(p_lit[:, 0].min()), float(p_lit[:, 0].max()), +1)
-        fv = _axis_frac(p_lit[:, 1], float(p_lit[:, 1].min()), float(p_lit[:, 1].max()), -1)
-        uv[eligible_lit, 0] = LAMP_SHATTER_UV_U[0] + fu * (LAMP_SHATTER_UV_U[1] - LAMP_SHATTER_UV_U[0])
-        uv[eligible_lit, 1] = LAMP_SHATTER_UV_V[0] + fv * (LAMP_SHATTER_UV_V[1] - LAMP_SHATTER_UV_V[0])
+        mid_x = 0.5 * float(lo[0] + hi[0])
+        mid_z = 0.5 * float(lo[2] + hi[2])
+        _project_lit_lamps(pos, uv, eligible_lit, mid_x, mid_z)
 
     return np.clip(uv, 0.0, 1.0)
 
@@ -802,8 +825,9 @@ def run_loo(
 
     For every held-out car `i`, `fit_crush_params` fits strictly on the remaining
     `N - 1` crushable vehicles (and in LMFO mode, excluding all variants with the
-    same model name) with zero leakage from `i`. Also evaluates a strict 48-pair
-    holdout trained exclusively on the 99 non-pair crushable vanilla cars.
+    same model name) with zero leakage from `i`. Also evaluates a strict
+    family-disjoint 48-pair holdout trained exclusively on the 89 crushable
+    vanilla cars outside every pair's model family.
     """
     from dsfforza.build.handling_dsf import PAIRS
 
@@ -816,7 +840,11 @@ def run_loo(
 
     slopes = {c.spool_id: _sample_basis_slopes(c) for c in crushable}
     full_params = fit_crush_params(crushable, _precomputed=slopes)
-    nonpair_params = fit_crush_params([c for c in crushable if c.spool_id not in pair_sids], _precomputed=slopes)
+    pair_models = {c.model for c in crushable if c.spool_id in pair_sids}
+    nonpair_params = fit_crush_params(
+        [c for c in crushable if c.spool_id not in pair_sids and c.model not in pair_models],
+        _precomputed=slopes,
+    )
 
     fold_vals: dict[str, list[float]] = defaultdict(list)
     zero_146, zero_48, loo_146, loo_48, lmfo_146, lmfo_48, hold_48 = [], [], [], [], [], [], []
