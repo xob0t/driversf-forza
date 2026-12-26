@@ -23,8 +23,8 @@ Normal rendering needs the log, draw binaries and world textures for the
 frame. Only `--compare` opens the scene PFM and final BMP. The render uses
 the archive's vertex and pixel programs even when DSF Enhanced replaced a
 vertex shader at runtime with the known GPCH 26 jitter variant. Unknown
-vertex shader substitutions stop the replay. Check shader IDs, passes, submitted submodels and
-unmatched IDs in the JSON report. The images are a model on black,
+vertex shader substitutions stop the replay. Check shader IDs, passes,
+submitted submodels and unmatched IDs in the JSON report. The images are a model on black,
 its stencil coverage, and (with comparison) the VM crop, model and absolute
 sRGB difference left to right. The full sheet preserves the uncropped
 VM and model views. Comparison refuses unmatched archive ranges unless
@@ -37,8 +37,7 @@ must remain compatible. Shader constants, including the current palette,
 are frozen by default. Supply `--palette 0` to read the first paint from
 the new archive. `--paint-only --palette 0` uses the captured body pose
 and world inputs on another car's GPCH 26 geometry. It fixes the recipient's
-panels to the donor chassis. That mode draws only
-paint surfaces and has no corresponding VM score.
+panels to the donor chassis. That mode draws only paint surfaces and has no corresponding VM score.
 
 ## How archive data reach the GPU
 
@@ -102,7 +101,7 @@ following PC 1.04 functions. Checked against the executable.
   explaining the [observed limit](fh4-import.md#draw-count-confirmed-runtime).
 * D3D9Device_DrawIndexedBatch (0x00BAF850) multiplies each offset by
   its stride at 0x00BAF872 and calls SetStreamSource at 0x00BAF885.
-  At 0x00BAF8A6?CA it passes a literal zero for BaseVertexIndex,
+  At 0x00BAF8A6 through 0x00BAF8CA it passes a literal zero for BaseVertexIndex,
   the low word of SBBH +0x40 for MinVertexIndex (zero on all 57
   exterior SBBHs here) and the first vertex buffer's count for
   NumVertices. The archive slice already incorporates the stream offset.
