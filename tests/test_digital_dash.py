@@ -1456,3 +1456,421 @@ def test_semitransparent_texture_without_zero_alpha_still_squares_on_fm4():
     cv_op = ds.Canvas(64, ss=1, cache=ds.QuadCache(), square_mesh_alpha=True)
     cv_op.quad(m, (1.0, 1.0, 1.0, 1.0), 1.0, opaque_tex)
     assert abs(float(cv_op.alpha.max()) - 1.0) < 1e-5
+
+
+def _synthetic_dash(elems, objs, tracks, slides, contract, behaviours, *, is_fm4=True):
+    """Build a minimal Dash instance with quad meshes for dash_tracks unit tests."""
+    dash = object.__new__(ds.Dash)
+    dash.is_fm4 = is_fm4
+    dash.E = elems
+    dash.S = []
+    dash.objs = objs
+    dash.nodes = {}
+    dash.quad_cache = ds.QuadCache()
+    dash.assets = ds.Assets(ds.Path("."), ds.Path("."))
+    dash.fbf = {"objects": list(objs.values()), "meshes": {"heads": [{"a": 18}]}}
+    dash.bgf = {
+        "elems": elems,
+        "strings": dash.S,
+        "tracks": tracks,
+        "slides": [s for sl in slides.values() for s in sl],
+    }
+    dash.children = {}
+    for e in elems:
+        if e.parent >= 0:
+            dash.children.setdefault(e.parent, []).append(e.index)
+    dash.slides = slides
+    dash.contract = {}
+    for key, path in contract.items():
+        if isinstance(path, tuple):
+            dash.contract[ds.F[key]] = path
+        else:
+            s_idx = len(dash.S)
+            dash.S.append(path)
+            dash.contract[ds.F[key]] = (0xA8, s_idx.to_bytes(4, "big"))
+    dash.behaviours = behaviours
+    dash.comp_state = {ci: (1 if len(sl) > 1 else 0, 0.0) for ci, sl in slides.items()}
+    dash.text_override = {}
+    dash.log = []
+    dash._build_eval_caches()
+    return dash
+
+
+def _pack_prop(name: str, value: float) -> tuple[int, bytes]:
+    import struct
+
+    return (ds.P[name], struct.pack(">f", value))
+
+
+def test_bgf_slide_action_kind_separation_and_guard():
+    import struct
+
+    # Build a minimal slide section with 1 event (2 actions) and 1 slide entry referencing
+    # kind=0 (track 0 enabled) and kind=1 (actions 6 and 7, both >= len(tracks)).
+    ev_body = struct.pack(">IIII", 1, 1, 0x12345678, 2) + struct.pack(">IIIII", 1, 2, 3, 4, 5) * 2
+    slide_name = b"OFF".ljust(16, b"\0")
+    entry = (
+        struct.pack(">IBII", 1, 1, 0, 3)
+        + struct.pack(">BBH", 0, 1, 0)  # kind=0, enabled=1, track 0
+        + struct.pack(">BBH", 1, 0, 6)  # kind=1, enabled=0 (0x0100), action 6
+        + struct.pack(">BBH", 1, 1, 7)  # kind=1, enabled=1 (0x0101), action 7
+    )
+    slide = slide_name + struct.pack(">IBIII", 1, 9, 0, 1000, 1) + entry
+    blob = struct.pack(">I", len(ev_body)) + ev_body + struct.pack(">II", 0, len(slide)) + slide
+    _head, events, slides, end = anark.parse_slides(blob, 0)
+    assert end == len(blob) and len(events) == 1
+    assert slides[0]["entries"][0]["tracks"] == [(1, 0)]
+    assert slides[0]["entries"][0]["actions"] == [(0, 6), (1, 7)]
+
+    # Direct raw 0x0100/0x0101 tuples in dash_scene._build_slide_index never index tracks OOB.
+    elems = [anark.Elem(0, 0, 0, -1, 0, 7, 0), anark.Elem(1, 0, 0, 0, 1, 1, 0)]
+    objs = {0: anark.Obj(0, 0, "Scene", 0, {}), 1: anark.Obj(4, 1, "M", 0, {"mesh": 0})}
+    slides_raw = {
+        0: [
+            {
+                "name": "Master Slide",
+                "comp": 0,
+                "mode": 9,
+                "start": 0,
+                "dur": 100,
+                "entries": [{"elem": 1, "active": 1, "props": [], "tracks": [(0x0100, 99), (0x0101, 99)]}],
+            }
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, [], slides_raw, {}, {})
+    assert dash._slide_elem[0][0][1][0][2] == ()
+
+
+def test_shift_lights_inactive_on_progress_uses_flash_geometry_and_zero_progress():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Model 2 active on PROGRESS+FLASH at x=0; Model 4 inactive on PROGRESS, active on FLASH at x=200.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),  # METER_SHIFT_LIGHTS
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # LED1
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),  # Mat1
+        anark.Elem(4, 0, 0, 1, 4, 1, 0),  # FlashOnly (like SUZ_1_SX4_11 Rectangle_RED2)
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),  # Mat2
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "SHIFT", 0, {}),
+        2: anark.Obj(4, 2, "LED1", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "Mat1", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+        4: anark.Obj(4, 4, "RED2", 0, {"mesh": 0}),
+        5: anark.Obj(5, 5, "Mat2", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": [(0, 0.0, 0, 0.0, 0, 100.0), (1000, 100.0, 0, -1.0, 0, -1.0)]},
+        {"elem": 4, "prop": ds.P["opacity"], "keys": [(0, 0.0, 0, 0.0, 0, 100.0), (200, 100.0, 0, -1.0, 0, -1.0)]},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]},
+                    {"elem": 4, "active": 0, "props": [], "tracks": []},
+                ],
+            },
+            {
+                "name": "FLASH",
+                "comp": 1,
+                "mode": 0,
+                "start": 0,
+                "dur": 200,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 100.0)], "tracks": []},
+                    {
+                        "elem": 4,
+                        "active": 1,
+                        "props": [_pack_prop("position.x", 200.0)],
+                        "tracks": [(1, 1)],
+                    },
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_SHIFT_LIGHTS" in layers.meters
+    assert len(layers.boxes) == 2
+    boxes = sorted(b for b, _ in layers.boxes)
+    # LED1 centred at x=640 (590..690), RED2 centred at x=840 (790..890) from FLASH position.x=200.
+    assert boxes[0] == (590, 690, 310, 410)
+    assert boxes[1] == (790, 890, 310, 410)
+    red2_track = layers.tracks[next(ti for b, ti in layers.boxes if b == boxes[1])]
+    assert red2_track.opacity(7200, 8000, 0) == 0.0
+    assert red2_track.opacity(7201, 8000, 199) > 0.99
+
+
+def test_synchronized_opacity_and_rgb_ramp_with_static_flash_hold():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Core model 2 ramps opacity 20->70 and RGB (238,9,30)->(255,228,9) over [976..1000];
+    # overlapping glow model 4 ramps opacity 0->50 on the same curve; FLASH holds via static props.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+        anark.Elem(4, 0, 0, 1, 4, 1, 0),
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "SHIFT", 0, {}),
+        2: anark.Obj(4, 2, "Core", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MatCore", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+        4: anark.Obj(4, 4, "Glow", 0, {"mesh": 0}),
+        5: anark.Obj(5, 5, "MatGlow", 0, {"ambient": [1.0, 0.9, 0.0, 1.0]}),
+    }
+
+    def lin(v0, v1):
+        d = v1 - v0
+        return [(976, v0, 0, v0 + d / 3, 0, v0 + 2 * d / 3), (1000, v1, 0, -1.0, 0, -1.0)]
+
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": lin(20.0, 70.0)},
+        {"elem": 3, "prop": ds.P["diffuse.r"], "keys": lin(238.0, 255.0)},
+        {"elem": 3, "prop": ds.P["diffuse.g"], "keys": lin(9.0, 228.0)},
+        {"elem": 3, "prop": ds.P["diffuse.b"], "keys": lin(30.0, 9.0)},
+        {"elem": 4, "prop": ds.P["opacity"], "keys": lin(0.0, 50.0)},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 20.0)], "tracks": [(1, 0)]},
+                    {"elem": 3, "active": 1, "props": [], "tracks": [(1, 1), (1, 2), (1, 3)]},
+                    {
+                        "elem": 4,
+                        "active": 1,
+                        "props": [_pack_prop("scale.x", 1.2), _pack_prop("scale.y", 1.2)],
+                        "tracks": [(1, 4)],
+                    },
+                ],
+            },
+            {
+                "name": "FLASH",
+                "comp": 1,
+                "mode": 0,
+                "start": 0,
+                "dur": 500,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("opacity", 70.0)], "tracks": []},
+                    {
+                        "elem": 3,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("diffuse.r", 255.0),
+                            _pack_prop("diffuse.g", 228.0),
+                            _pack_prop("diffuse.b", 9.0),
+                        ],
+                        "tracks": [],
+                    },
+                    {
+                        "elem": 4,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("scale.x", 1.2),
+                            _pack_prop("scale.y", 1.2),
+                            _pack_prop("opacity", 50.0),
+                        ],
+                        "tracks": [],
+                    },
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_SHIFT_LIGHTS" in layers.meters
+    # Overlapping Core + Glow share one normalized curve -> merged into 1 disjoint layer.
+    assert len(layers.boxes) == 1 and layers.boxes[0][0] == (580, 700, 300, 420)
+    tr = layers.tracks[0]
+    assert tr.square_alpha is False
+    assert tr.opacity(0, 8000, 0) == 0.0 and tr.opacity(7200, 8000, 0) == 1.0 and tr.opacity(7201, 8000, 100) == 1.0
+
+    # Changing FLASH static opacity breaks the endpoint hold check.
+    slides[1][2]["entries"][0]["props"] = [_pack_prop("opacity", 65.0)]
+    dash_bad = _synthetic_dash(elems, objs, tracks, slides, {"METER_SHIFT_LIGHTS": "parent.SHIFT"}, {1: "SHIFT_LIGHTS"})
+    assert dt._colour_tracks(dash_bad, 1, 0) == {}
+
+
+def test_nested_type7_flash_and_static_subcomponents():
+    from dsfforza.convert import dash_tracks as dt
+
+    # METER_TACH with: LED (elem 2), static nested comp (elem 4 -> model 5 at 80%),
+    # and looping mode=0 nested flash comp (elem 7 -> group 8 animated 0->100->0 -> model 9 at 90%).
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),  # METER_TACH
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # LED
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+        anark.Elem(4, 0, 0, 1, 4, 7, 0),  # StaticNested
+        anark.Elem(5, 0, 0, 4, 5, 1, 0),  # StaticModel
+        anark.Elem(6, 0, 0, 5, 6, 5, 0),
+        anark.Elem(7, 0, 0, 1, 7, 7, 0),  # LoopingFlash
+        anark.Elem(8, 0, 0, 7, 8, 1, 0),  # FlashGroup
+        anark.Elem(9, 0, 0, 8, 9, 1, 0),  # ShutterModel
+        anark.Elem(10, 0, 0, 9, 10, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "LED", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "M1", 0, {"ambient": [0.0, 1.0, 0.0, 1.0]}),
+        4: anark.Obj(0, 4, "StaticNested", 0, {}),
+        5: anark.Obj(4, 5, "StaticModel", 0, {"mesh": 0}),
+        6: anark.Obj(5, 6, "M2", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+        7: anark.Obj(0, 7, "LoopingFlash", 0, {}),
+        8: anark.Obj(0, 8, "FlashGroup", 0, {}),
+        9: anark.Obj(4, 9, "Shutter", 0, {"mesh": 0}),
+        10: anark.Obj(5, 10, "M3", 0, {"ambient": [0.0, 0.0, 0.0, 1.0]}),
+    }
+    tracks = [
+        {"elem": 2, "prop": ds.P["opacity"], "keys": [(500, 0.0, 0, 0.0, 0, 100.0), (510, 100.0, 0, -1.0, 0, -1.0)]},
+        {"elem": 4, "prop": ds.P["opacity"], "keys": [(800, 0.0, 0, 0.0, 0, 100.0), (810, 100.0, 0, -1.0, 0, -1.0)]},
+        {"elem": 7, "prop": ds.P["opacity"], "keys": [(900, 0.0, 0, 0.0, 0, 100.0), (910, 100.0, 0, -1.0, 0, -1.0)]},
+        {
+            "elem": 8,
+            "prop": ds.P["opacity"],
+            "keys": [(0, 0.0, 0, 33.3, 0, 66.7), (125, 100.0, 0, 66.7, 0, 33.3), (250, 0.0, 0, -1.0, 0, -1.0)],
+        },
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]},
+                    {"elem": 4, "active": 1, "props": [_pack_prop("position.x", 200.0)], "tracks": [(1, 1)]},
+                    {"elem": 7, "active": 1, "props": [], "tracks": [(1, 2)]},
+                ],
+            },
+        ],
+        4: [
+            {"name": "Master Slide", "comp": 4, "mode": 9, "start": 0, "dur": 500, "entries": []},
+            {
+                "name": "Slide1",
+                "comp": 4,
+                "mode": 0,
+                "start": 0,
+                "dur": 500,
+                "entries": [{"elem": 5, "active": 1, "props": [_pack_prop("opacity", 80.0)], "tracks": []}],
+            },
+        ],
+        7: [
+            {"name": "Master Slide", "comp": 7, "mode": 9, "start": 0, "dur": 500, "entries": []},
+            {
+                "name": "Slide1",
+                "comp": 7,
+                "mode": 0,
+                "start": 0,
+                "dur": 250,
+                "entries": [
+                    {"elem": 8, "active": 1, "props": [], "tracks": [(1, 3)]},
+                    {"elem": 9, "active": 1, "props": [_pack_prop("opacity", 90.0)], "tracks": []},
+                ],
+            },
+        ],
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_TACH": "parent.TACH"}, {1: "PROGRESS_BAR"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_TACH" in layers.meters
+    assert layers.elements == {2, 5, 9}
+    assert len(layers.boxes) == 3
+    by_box = {box: layers.tracks[ti] for box, ti in layers.boxes}
+    static_tr = by_box[(790, 890, 310, 410)]
+    assert static_tr.tach_max == 8000 and abs(static_tr.opacity(7000, 8000, 0) - 0.8) < 1e-6
+    shutter_tr = next(tr for tr in layers.tracks if tr.tach_max == 0)
+    assert shutter_tr.opacity(7000, 8000, 125) == 0.0
+    assert abs(shutter_tr.opacity(7500, 8000, 125) - 0.9) < 1e-6
+    # apply_state advances mode=0 nested sub-components by flash_ms % dur.
+    dash.apply_state(rpm=8000, redline=8000, flash_ms=375.0)
+    assert dash.comp_state[7] == (1, 125.0)
+
+
+def test_mixed_meter_extracts_disjoint_leds_and_skips_overlapping():
+    from dsfforza.convert import dash_tracks as dt
+
+    # METER_TACH has a sliding bar at y=-150 (elem 2), an overlapping opacity glow at y=-150 (elem 4),
+    # and a disjoint shift LED at y=+150 (elem 6). Only elem 6 is extracted; METER_TACH stays off
+    # layers.meters so fallback drives the sliding bar + overlapping glow with zero double-draw.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # SlidingBar
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+        anark.Elem(4, 0, 0, 1, 4, 1, 0),  # OverlappingGlow
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+        anark.Elem(6, 0, 0, 1, 6, 1, 0),  # DisjointLED
+        anark.Elem(7, 0, 0, 6, 7, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "Bar", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MB", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+        4: anark.Obj(4, 4, "Glow", 0, {"mesh": 0}),
+        5: anark.Obj(5, 5, "MG", 0, {"ambient": [1.0, 0.0, 0.0, 1.0]}),
+        6: anark.Obj(4, 6, "LED", 0, {"mesh": 0}),
+        7: anark.Obj(5, 7, "ML", 0, {"ambient": [0.0, 1.0, 0.0, 1.0]}),
+    }
+    tracks = [
+        {"elem": 2, "prop": ds.P["position.x"], "keys": [(0, -100.0, 0, -33.3, 0, 33.3), (1000, 100.0, 0, -1, 0, -1)]},
+        {"elem": 4, "prop": ds.P["opacity"], "keys": [(800, 0.0, 0, 0.0, 0, 100.0), (850, 100.0, 0, -1, 0, -1)]},
+        {"elem": 6, "prop": ds.P["opacity"], "keys": [(600, 0.0, 0, 0.0, 0, 100.0), (650, 100.0, 0, -1, 0, -1)]},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [_pack_prop("position.y", -150.0)], "tracks": [(1, 0)]},
+                    {"elem": 4, "active": 1, "props": [_pack_prop("position.y", -150.0)], "tracks": [(1, 1)]},
+                    {"elem": 6, "active": 1, "props": [_pack_prop("position.y", 150.0)], "tracks": [(1, 2)]},
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_TACH": "parent.TACH"}, {1: "PROGRESS_BAR"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_TACH" not in layers.meters
+    assert layers.elements == {6}
+    assert len(layers.boxes) == 1 and layers.boxes[0][0] == (590, 690, 160, 260)
+    # Confirm zero overlap between extracted layer box and fallback bar motion.
+    xf = dt._fallback_changed_mask(dash, 1, view, layers.elements)
+    x0, x1, y0, y1 = layers.boxes[0][0]
+    assert not xf[y0:y1, x0:x1].any()
