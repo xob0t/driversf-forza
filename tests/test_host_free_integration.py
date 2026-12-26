@@ -297,21 +297,148 @@ class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
         self.assertIsNone(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": "²"}}, {}))
         self.assertIsNone(dsfcar._manifest_year({}, {}))
 
-    def test_fh4_build_keeps_donor_host_mode(self) -> None:
+    def test_fh4_host_free_default_and_cli_combinations(self) -> None:
         from dsfforza.build import fh4
 
-        spec = SimpleNamespace(media="MAZ_RX7_97", host=227)
-        args_phys = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec, physics=object())
-        self.assertEqual(args_phys.host, 227)
-        self.assertFalse(args_phys.host_free)
-        self.assertEqual(args_phys.handling, "fh4")
-        self.assertFalse(args_phys.no_handling)
+        # 1. _port_car_args honors spec.host_free and explicit host_free override (e.g. 6-wheel guard).
+        spec_hf = fh4.Spec(
+            "MAZ_RX7_97", 424, "Mazda", "RX-7", 1997, 266, [225, 50, 16], "a", "db", None, None, host_free=True
+        )
+        args_hf = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec_hf, physics=object())
+        self.assertEqual(args_hf.host, 266)
+        self.assertTrue(args_hf.host_free)
+        self.assertEqual(args_hf.handling, "fh4")
+        self.assertFalse(args_hf.no_handling)
 
-        args_nophys = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec, physics=None)
-        self.assertEqual(args_nophys.host, 227)
-        self.assertFalse(args_nophys.host_free)
-        self.assertTrue(args_nophys.no_handling)
-        self.assertTrue(args_nophys.no_forza_sound)
+        args_hf_nophys = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec_hf, physics=None)
+        self.assertEqual(args_hf_nophys.host, 266)
+        self.assertTrue(args_hf_nophys.host_free)
+        self.assertTrue(args_hf_nophys.no_handling)
+        self.assertTrue(args_hf_nophys.no_forza_sound)
+
+        spec_legacy = fh4.Spec(
+            "MAZ_RX7_97", 424, "Mazda", "RX-7", 1997, 227, [225, 50, 16], "a", "db", None, None, host_free=False
+        )
+        args_legacy = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec_legacy, physics=object())
+        self.assertEqual(args_legacy.host, 227)
+        self.assertFalse(args_legacy.host_free)
+        self.assertEqual(args_legacy.handling, "fh4")
+
+        # Explicit host_free=False overrides even a host_free=True spec (6-wheeler runtime guard).
+        args_override = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec_hf, physics=object(), host_free=False)
+        self.assertFalse(args_override.host_free)
+
+        # Backward compatibility: SimpleNamespace / legacy Spec without host_free defaults to donor mode.
+        args_compat = fh4._port_car_args(
+            Path("v.sp"), Path("o.sp"), SimpleNamespace(media="MAZ_RX7_97", host=227), physics=object()
+        )
+        self.assertFalse(args_compat.host_free)
+
+        # 2. CLI parser parity for build, stock, and fleet.
+        p = fh4.parser()
+        for subcmd in (
+            ["build", "cars", "--car", "MAZ_RX7_97", "--db", "db.slt", "--out", "o"],
+            ["stock", "cars", "--car", "MAZ_RX7_97", "--db", "db.slt", "--out", "o"],
+            ["fleet", "cars", "--car", "MAZ_RX7_97", "--db", "db.slt", "--out", "o"],
+        ):
+            self.assertIsNone(fh4._cli_host_free(p.parse_args(subcmd)))
+            self.assertTrue(fh4._cli_host_free(p.parse_args([*subcmd, "--host-free"])))
+            self.assertFalse(fh4._cli_host_free(p.parse_args([*subcmd, "--legacy-host"])))
+            with self.assertRaises(SystemExit):
+                p.parse_args([*subcmd, "--host-free", "--legacy-host"])
+
+        # 3. fleet_specs backward compatibility with manifests lacking host_free + validation of host_free type.
+        legacy_row = {
+            "media": "MAZ_RX7_97",
+            "ordinal": 424,
+            "make": "Mazda",
+            "model": "RX-7",
+            "year": 1997,
+            "host": 278,
+            "tyre": [225, 50, 16],
+            "tyre_model": "a",
+            "provenance": "db",
+            "speed_kmh": None,
+            "tach_rpm": None,
+            "rear_tyre": [225, 50, 16],
+        }
+        (parsed_legacy,) = fh4.fleet_specs([legacy_row])
+        self.assertFalse(parsed_legacy.host_free)
+        (parsed_hf,) = fh4.fleet_specs([legacy_row | {"host": 266, "host_free": True}])
+        self.assertTrue(parsed_hf.host_free)
+        with self.assertRaisesRegex(ValueError, "host_free"):
+            fh4.fleet_specs([legacy_row | {"host_free": "yes"}])
+
+        # 4. fleet --manifest rejects --host-free / --legacy-host flags.
+        with self.assertRaisesRegex(ValueError, "--manifest"):
+            fh4._fleet_command(
+                p.parse_args(["fleet", "cars", "--manifest", "specs.json", "--out", "o", "--legacy-host"])
+            )
+        with self.assertRaisesRegex(ValueError, "--manifest"):
+            fh4._fleet_command(p.parse_args(["fleet", "cars", "--manifest", "specs.json", "--out", "o", "--host-free"]))
+
+    def test_fh4_car_buckets_body_and_vehiclestats(self) -> None:
+        import sqlite3
+
+        from dsfforza.build import host_select as hs
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "fh4_buckets.slt"
+            con = sqlite3.connect(db)
+            con.executescript(
+                """
+                CREATE TABLE Data_Car (
+                    Id INTEGER, MediaName TEXT, Year INTEGER, ClassID INTEGER, CarTypeID INTEGER,
+                    FamilyBodyID INTEGER, EnginePlacementID INTEGER, RegionID INTEGER,
+                    CurbWeight REAL, BaseCost REAL, SimPeakPower REAL, SimPeakTorque REAL,
+                    "TopSpeed-mph" REAL, DriveTypeID INTEGER, EngineConfigID INTEGER,
+                    CylinderID INTEGER, AspirationTypeId INTEGER
+                );
+                CREATE TABLE Data_Car_Buckets (CarId INTEGER, CarBucket INTEGER, BucketHero INTEGER);
+                CREATE TABLE List_DriveType (ID INTEGER, DriveType TEXT);
+                CREATE TABLE List_EngineConfig (ConfigID INTEGER, EngineConfig TEXT);
+                CREATE TABLE List_Cylinders (CylinderID INTEGER, Number INTEGER, Rotors INTEGER);
+                CREATE TABLE List_Aspiration (AspirationID INTEGER, Aspiration TEXT);
+                INSERT INTO List_DriveType VALUES (1, 'FWD'), (2, 'RWD'), (3, 'AWD');
+                INSERT INTO List_EngineConfig VALUES (1, 'V'), (3, 'I'), (5, 'F'), (6, 'E');
+                INSERT INTO List_Cylinders VALUES (1, 4, 0), (3, 6, 0), (4, 8, 0), (6, 12, 0), (10, 0, 0);
+                INSERT INTO List_Aspiration VALUES (1, 'Natural'), (8, 'None');
+                -- FH4 FamilyBodyID=44 (Ultimate GT) would misclassify as SPECIALITY/race without Data_Car_Buckets.
+                INSERT INTO Data_Car VALUES (1, 'LAM_LP6704SV_10', 2010, 5, 1, 44, 2, 2, 16.6, 500000, 4930, 6.6, 212, 3, 1, 6, 1);
+                INSERT INTO Data_Car_Buckets VALUES (1, 11, 0);
+                -- FH4 FamilyBodyID=1 (None) EV SUV in bucket 39 (Sports Utility Heroes).
+                INSERT INTO Data_Car VALUES (2, 'JAG_IPACE_18', 2018, 3, 1, 1, 1, 2, 22.1, 250000, 2940, 6.96, 124, 3, 6, 10, 8);
+                INSERT INTO Data_Car_Buckets VALUES (2, 39, 0);
+                -- Classic muscle in bucket 28 with FH4 FamilyBodyID=15.
+                INSERT INTO Data_Car VALUES (3, 'CHE_CamaroSS_69', 1969, 1, 1, 15, 1, 3, 16.2, 110000, 2800, 5.7, 130, 2, 1, 4, 1);
+                INSERT INTO Data_Car_Buckets VALUES (3, 28, 0);
+                -- CarBucket=0 E3 Senna must not fall back to sedan.
+                INSERT INTO Data_Car VALUES (4, 'MCL_WellingtonAE3_18', 2018, 5, 1, 1, 2, 2, 13.0, 1800000, 5883, 8.0, 208, 2, 1, 4, 1);
+                INSERT INTO Data_Car_Buckets VALUES (4, 0, 0);
+                """
+            )
+            con.commit()
+            con.close()
+
+            lam_info = hs.forza_info("LAM_LP6704SV_10", {"FH4": db}, "FH4")
+            self.assertEqual(lam_info.body, "supercar")
+            lam_meta = vehiclestats_meta.derive("LAM_LP6704SV_10", [db], game="FH4")
+            self.assertEqual(lam_meta.online_group, vehiclestats_meta.ONLINE_GROUPS["EXOTIC"])
+            self.assertEqual(lam_meta.cylinders, "V12")
+
+            ipace_info = hs.forza_info("JAG_IPACE_18", {"FH4": db}, "FH4")
+            self.assertEqual(ipace_info.body, "suv")
+            ipace_meta = vehiclestats_meta.derive("JAG_IPACE_18", [db], game="FH4")
+            self.assertEqual(ipace_meta.online_group, vehiclestats_meta.ONLINE_GROUPS["LARGE"])
+            self.assertEqual(ipace_meta.cylinders, "Electric")
+
+            cam_info = hs.forza_info("CHE_CamaroSS_69", {"FH4": db}, "FH4")
+            self.assertEqual(cam_info.body, "muscle")
+            cam_meta = vehiclestats_meta.derive("CHE_CamaroSS_69", [db], game="FH4")
+            self.assertEqual(cam_meta.online_group, vehiclestats_meta.ONLINE_GROUPS["MUSCLE"])
+
+            e3_info = hs.forza_info("MCL_WellingtonAE3_18", {"FH4": db}, "FH4")
+            self.assertEqual(e3_info.body, "coupe")
 
     def test_lua_snippet_and_manager_default_unchanged_without_vehicle_stats(self) -> None:
         entry = {
