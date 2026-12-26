@@ -471,7 +471,7 @@ class Dash:
                     t_list = tuple(
                         (nm, tracks[ti]["keys"])
                         for on, ti in en["tracks"]
-                        if on and (nm := HP.get(tracks[ti]["prop"] & 0xFFFFFF))
+                        if on == 1 and (nm := HP.get(tracks[ti]["prop"] & 0xFFFFFF))
                     )
                     by_elem.setdefault(en["elem"], []).append((en["active"], p_list, t_list))
                 per_slide.append(by_elem)

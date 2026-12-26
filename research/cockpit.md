@@ -3125,3 +3125,68 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
 8. **Open issues:**
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
    #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
+
+## Digital dash tracks: BGF action flags, shift lights, static nested sub-components, and mixed meters (#506 PR A)
+
+Confirmed-static across all **416/416** cached FM4 + FH1 `.bgf` scenes (zero
+shader ABI change to `FORZA_Dashboard` / `FORZA_Dashboard2K`):
+
+1. **BGF slide reference `(u8 kind, u8 enabled, u16 index)` (`anark.parse_slides`, `dash_scene._build_slide_index`):**
+   Each 4-byte entry in a BGF slide entry's reference list is big-endian `>BBH`
+   `(kind, enabled, index)`, not `(u16 on, u16 track_index)`. Across all 19,124
+   slide references in 416 cached `.bgf` files:
+   - `kind == 0` (`0x0000`: 9,992; `0x0001`: 6,800): **16,792/16,792** index
+     `bgf["tracks"][index]` with `tracks[index]["elem"] == entry["elem"]` (0
+     mismatches, 0 OOB).
+   - `kind == 1` (`0x0100`: 1,166; `0x0101`: 1,166): **2,332/2,332** index the
+     flat action list of `bgf["events"]` (`events_elem == entry["elem"]` or
+     `elems[events_elem].parent == entry["elem"]`, 0 mismatches, 0 OOB).
+   Previously, `if on` treated `0x0100`/`0x0101` as enabled track indices,
+   causing `IndexError` crashes on `fm4/NIS_32_R390GT1_98` and
+   `fm4/POR_17_962C_87` (where `len(tracks) == 6` and event action indices reach
+   `11`) and binding unrelated tracks on 100 scenes with events. Separating
+   `kind == 0` into `entry["tracks"]` and `kind == 1` into `entry["actions"]`
+   (raising `ValueError` on unexpected kinds, plus guarding `on == 1`) brings
+   loadable scenes from **414/416 -> 416/416** (0 crashes).
+2. **`METER_SHIFT_LIGHTS` exact native coverage `116 -> 117/119`:**
+   - **Inactive slide entry (`fm4/SUZ_1_SX4_11`):** `Rectangle_RED2` has
+     `active == 0` on `PROGRESS` and `active == 1` (with its transform) only on
+     `FLASH`. Treating `active == 0` as constant `opacity = 0` on that slide and
+     extracting its layer and foreground on its active slide (`FLASH`), while
+     verifying non-opacity properties agree across active slides, moves
+     `SUZ_1_SX4_11` onto native `FORZA_Dashboard` (`<= 1.60/255` max EDRAM diff
+     across `0%..100%`, mid-ramp windows, and `flash_ms = 50, 125, 150`).
+   - **Deferred (`fm4/WIE_GTMF5_10`, `fm4/WIE_GTMF5_11`):** Both animate
+     `opacity` (`20 -> 70`, `0 -> 50`) alongside `diffuse.r/g/b` under FM4's
+     squared-alpha EDRAM (`oC0.w = (tex.a * op)^2`), which is non-affine in
+     linear EDRAM interpolation (`33.5..34.5/255` mid-ramp error). Both remain
+     cleanly on fallback rather than shipping an approximation.
+3. **Static-child nested `e.type == 7` sub-components & fixpoint partial extraction on mixed meters:**
+   - **Static-child nested `e.type == 7` (`fm4/CHE_4_CorvetteZR1_11`,
+     `fm4/POR_26_GT1_98`):** When a nested `e.type == 7` sub-component has 0
+     active tracks on its active slide, scaling its parent `PROGRESS` curve by
+     the descendant chain's constant static opacity preserves `parent_slide` and
+     `tach_max` exactly (`<= 1.32/255` max EDRAM diff including mid-ramps),
+     raising full-native `METER_TACH` from **13/115 -> 15/115**.
+   - **Looping `mode == 0` nested `e.type == 7` flash shutters:** Rejected in
+     `dash_tracks.py` rather than reusing `SHIFT_LIGHTS`'s `0.9 * redline`
+     threshold (which differs from Forza's `METER_TACH` `parent_slide` RPM gate
+     by `352..1,770 RPM`). Left for a future shader ABI carrying the parent RPM
+     gate.
+   - **Fixpoint partial LED extraction on mixed meters:** Opacity LEDs whose
+     layer boxes have zero overlap with the remaining fallback's changed pixels
+     across `digital_dash.RPM_STEPS` (iterated to a fixpoint so a dropped
+     candidate can never overlap a kept layer) are extracted onto native
+     `FORZA_Dashboard` while keeping `METER_TACH` off `layers.meters`. This
+     moves **16 scenes** (`fm4/AUD_3_R18TDI_11`, `fm4/MCL_59_MP412C_11`,
+     `fm4/MER_35_SLSAMG_11` [6 LEDs], `fm4/AST_009_AMROne_11`,
+     `fm4/FER_62_F458_11`, 10 MFD cars, and `fh1/AST_V12Zagato_12`) onto exact
+     native LEDs with **0 `bar_layer_overlaps`**, while leaving overlapping
+     overlays (`HON_S2000_03`, `LEX_LFA_10`, `VIP_Viper_13`) on fallback.
+   - **Dense EDRAM verification across all 19/19 newly moved/extracted scenes:**
+     `<= 1.60/255` max EDRAM diff across `[0%, 25%, 50%, 75%, 90%, 95%, 100%]`,
+     exact mid-ramp timestamps, and `flash_ms = 0, 125`.
+   - **Remaining under `#506`:** looping `mode == 0` nested `e.type == 7` flash
+     shutters (parent-RPM-gated shader ABI), FM4 squared-alpha `opacity + RGB`
+     ramps (`WIE_GTMF5_10`/`11`), continuous-wipe transform/mask tachometers,
+     2D `GEARED_RPM_PROGRESS_BAR`, and `TEXT_CLOCK`.

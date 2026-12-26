@@ -1,4 +1,4 @@
-"""Anark PROGRESS / FLASH opacity tracks consumed by FORZA_Dashboard."""
+"""Anark PROGRESS / FLASH opacity and colour tracks consumed by FORZA_Dashboard."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ HALF = ROW // 2
 # duration (u16), key count (u8), then (time, value, outgoing, incoming) u16.
 # The last word of the first half-row is TACH_MAX, zero for shift lights.
 KEYS = (HALF - 3 - 8 - 2) // 8
+_COLOUR_CHANNELS = ("diffuse.r", "diffuse.g", "diffuse.b")
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,27 @@ def _full(slide):
     return len(slide.keys) == 1 and slide.keys[0][1] == 100
 
 
+def _valid_opacity_keys(keys) -> bool:
+    if not 1 <= len(keys) <= KEYS:
+        return False
+    if any(not (0 <= k[0] < 65536 and 0 <= k[1] <= 100) for k in keys):
+        return False
+    return all(0 <= k[3] <= 100 and 0 <= k[5] <= 100 for k in keys[:-1])
+
+
+def _scale_slide(slide: Slide, factor: float) -> Slide:
+    if factor == 1.0:
+        return slide
+    scaled = []
+    last = len(slide.keys) - 1
+    for j, (t, v, a0, h1, b0, h2) in enumerate(slide.keys):
+        if j == last:
+            scaled.append((t, v * factor, a0, h1, b0, h2))
+        else:
+            scaled.append((t, v * factor, a0, h1 * factor, b0, h2 * factor))
+    return Slide(slide.duration, tuple(scaled))
+
+
 def _flatten_groups(dash, curves):
     """Anark multiplies parent and child opacity. Keep one cubic per slide
     only when one of the factors is identically one on that slide."""
@@ -82,60 +104,240 @@ def _flatten_groups(dash, curves):
     return curves
 
 
-def _tracks(dash, key, tach_max):
-    """Only opacity-only components with the same visible model on both slides."""
-    comp = dash.bound(key)
-    shift = key == "METER_SHIFT_LIGHTS"
-    if comp is None or (shift and dash.behaviours.get(comp) != "SHIFT_LIGHTS"):
-        return {}
-    if not shift and not (0 < tach_max < 65536 and int(tach_max) == tach_max):
-        return {}
-    names = ("PROGRESS", "FLASH") if shift else ("PROGRESS",)
-    slides = {s["name"].upper(): s for s in dash.slides.get(comp, [])}
-    curves = {}
+def _has_ancestor(dash, elem: int, stop: int, blocked: set[int]) -> bool:
+    cur = elem
+    while cur >= 0 and cur != stop:
+        if cur in blocked:
+            return True
+        cur = dash.E[cur].parent
+    return False
+
+
+def _subtree_models(dash, root: int) -> tuple[list[int], bool]:
+    """Return (descendant Model elements under root, has_nested_comp)."""
+    models: list[int] = []
+    stack = list(dash.children.get(root, []))
+    while stack:
+        cur = stack.pop(0)
+        e = dash.E[cur]
+        if e.type == 7:
+            return [], True
+        obj = dash.objs.get(e.id)
+        if obj is not None and obj.type == 4 and e.type == 1:
+            models.append(cur)
+        stack.extend(dash.children.get(cur, []))
+    return models, False
+
+
+def _chain_to_ancestor(dash, elem: int, root: int) -> list[int]:
+    """Nodes on the path from root (exclusive) down to elem (inclusive)."""
+    chain = []
+    cur = elem
+    while cur >= 0 and cur != root:
+        chain.append(cur)
+        cur = dash.E[cur].parent
+    chain.reverse()
+    return chain
+
+
+def _expand_nested_comp(
+    dash,
+    comp_elem: int,
+    parent_slide: Slide,
+    *,
+    tach_max: int,
+    square_alpha: bool,
+) -> tuple[dict[int, Track], dict[int, set[int]]] | None:
+    """Expand a static-child nested type-7 sub-component into per-model Tracks.
+
+    Only static-child sub-components (0 active tracks on the active slide) map
+    exactly onto FORZA_Dashboard's tach_max PROGRESS curve without a shader ABI
+    change. Looping mode=0 flash sub-components gated by an arbitrary METER_TACH
+    RPM threshold are rejected here (left for a future shader ABI that carries
+    the parent RPM gate instead of reusing SHIFT_LIGHTS' 0.9 * redline).
+    """
+    sls = None if comp_elem in dash.behaviours else dash.slides.get(comp_elem)
+    if not sls:
+        return None
+    si = 1 if len(sls) > 1 else 0
+    sl = sls[si]
+    models, has_nested = _subtree_models(dash, comp_elem)
+    if has_nested or not models:
+        return None
+    if any(on == 1 for en in sl["entries"] for on, _ in en["tracks"]):
+        return None
+
+    saved = dash.comp_state.get(comp_elem)
+    tracks: dict[int, Track] = {}
+    ancestors: dict[int, set[int]] = {}
+    try:
+        dash.comp_state[comp_elem] = (si, 0.0)
+        for m in models:
+            chain = _chain_to_ancestor(dash, m, comp_elem)
+            factor = 1.0
+            active = True
+            for n in chain:
+                props, is_act = dash.props(n)
+                if not is_act:
+                    active = False
+                    break
+                factor *= max(0.0, min(100.0, props.get("opacity", 100.0))) / 100.0
+            if not active or factor <= 0.0:
+                continue
+            tracks[m] = Track(_scale_slide(parent_slide, factor), None, tach_max, square_alpha=square_alpha)
+            ancestors[m] = {comp_elem, *chain}
+    finally:
+        if saved is not None:
+            dash.comp_state[comp_elem] = saved
+    return tracks, ancestors
+
+
+def _static_signature(dash, elem: int) -> tuple:
+    props, _ = dash.props(elem)
+    sig = tuple(sorted((k, v) for k, v in props.items() if k != "opacity"))
+    mat = dash._mat_child.get(elem)
+    if mat is not None:
+        mprops, _ = dash.props(mat.index)
+        msig = tuple(sorted(mprops.items()))
+        return (sig, msig)
+    return (sig, ())
+
+
+def _classify_meter_tracks(dash, comp: int, slides: dict, names: tuple[str, ...]):
+    """Inspect all active tracks on `names` for component `comp`."""
+    op_curves: dict[int, dict[str, Slide]] = {}
+    nested_curves: dict[int, Slide] = {}
+    colour_models: set[int] = set()
+    unsupported: set[int] = set()
     for name in names:
         slide = slides.get(name)
         if not slide or not 0 < slide["dur"] < 65536:
-            return {}
+            return None
         for entry in slide["entries"]:
             for on, index in entry["tracks"]:
-                if not on:
+                if on != 1:
                     continue
                 tr = dash.bgf["tracks"][index]
                 i = tr["elem"]
-                obj = dash.objs.get(dash.E[i].id)
-                if (
-                    (tr["prop"] & 0xFFFFFF) != ds.P["opacity"]
-                    or obj is None
-                    or obj.type not in (0, 4)
-                    or dash.E[i].type != 1
+                prop_name = ds.HP.get(tr["prop"] & 0xFFFFFF)
+                e = dash.E[i]
+                obj = dash.objs.get(e.id)
+                if prop_name in _COLOUR_CHANNELS and e.type == 5:
+                    colour_models.add(e.parent)
+                elif prop_name == "opacity" and e.type == 7 and name == "PROGRESS" and _valid_opacity_keys(tr["keys"]):
+                    nested_curves[i] = Slide(slide["dur"], tuple(tr["keys"]))
+                elif (
+                    prop_name == "opacity"
+                    and obj is not None
+                    and obj.type in (0, 4)
+                    and e.type == 1
+                    and _valid_opacity_keys(tr["keys"])
                 ):
-                    return {}
-                keys = tr["keys"]
-                if not 1 <= len(keys) <= KEYS or any(k[0] >= 65536 or not 0 <= k[1] <= 100 for k in keys):
-                    return {}
-                if any(not (0 <= k[3] <= 100 and 0 <= k[5] <= 100) for k in keys[:-1]):
-                    return {}
-                curves.setdefault(i, {})[name] = Slide(slide["dur"], tuple(keys))
+                    op_curves.setdefault(i, {})[name] = Slide(slide["dur"], tuple(tr["keys"]))
+                else:
+                    owner = i
+                    while owner >= 0 and dash.E[owner].type != 1 and owner != comp:
+                        owner = dash.E[owner].parent
+                    unsupported.add(owner if owner >= 0 else i)
+    return op_curves, nested_curves, colour_models, unsupported
+
+
+def _resolve_opacity_slides(dash, comp: int, slides: dict, names: tuple[str, ...], op_curves: dict):
+    """Fill missing slide curves (treating active==0 as constant 0 opacity) and track alternate slides."""
+    alt_slide: dict[int, tuple[int, str]] = {}
     saved = dash.comp_state[comp]
     try:
-        for name in names:
-            dash.set_slide(comp, name)
-            for i, pair in curves.items():
+        for i, pair in list(op_curves.items()):
+            active_names: list[str] = []
+            sigs: list[tuple] = []
+            for name in names:
+                dash.set_slide(comp, name)
                 props, active = dash.props(i)
                 if not active:
-                    return {}
-                if name not in pair:
-                    value = props.get("opacity", 100.0)
-                    pair[name] = Slide(slides[name]["dur"], ((0, value, 0, 0, 0, 0),))
+                    if name in pair:
+                        return None
+                    pair[name] = Slide(slides[name]["dur"], ((0, 0.0, 0, 0, 0, 0),))
+                else:
+                    active_names.append(name)
+                    sigs.append(_static_signature(dash, i))
+                    if name not in pair:
+                        value = props.get("opacity", 100.0)
+                        pair[name] = Slide(slides[name]["dur"], ((0, value, 0, 0, 0, 0),))
+            if not active_names:
+                op_curves.pop(i)
+                continue
+            if any(s != sigs[0] for s in sigs[1:]):
+                return None
+            if "PROGRESS" not in active_names:
+                alt_slide[i] = (comp, active_names[0])
     finally:
         dash.comp_state[comp] = saved
-    curves = _flatten_groups(dash, curves)
+    return alt_slide
+
+
+def _extract_opacity_meter(dash, key: str, tach_max: float):
+    """Extract opacity and static-child nested type-7 tracks for `key`.
+
+    Returns `(tracks, alt_slides, opaque_ancestors, full_meter, has_unsupported, has_colour)`
+    where `full_meter` is True iff every animated track on `comp` is accounted for by `tracks`.
+    """
+    empty = ({}, {}, {}, False, False, False)
+    comp = dash.bound(key)
+    shift = key == "METER_SHIFT_LIGHTS"
+    if comp is None or (shift and dash.behaviours.get(comp) != "SHIFT_LIGHTS"):
+        return empty
+    if not shift and not (0 < tach_max < 65536 and int(tach_max) == tach_max):
+        return empty
+    names = ("PROGRESS", "FLASH") if shift else ("PROGRESS",)
+    slides = {s["name"].upper(): s for s in dash.slides.get(comp, [])}
+    classified = _classify_meter_tracks(dash, comp, slides, names)
+    if classified is None:
+        return empty
+    op_curves, nested_curves, colour_models, unsupported = classified
+    if shift and (colour_models or unsupported or nested_curves):
+        return empty
+
+    blocked = unsupported | colour_models
+    op_curves = {i: pair for i, pair in op_curves.items() if not _has_ancestor(dash, i, comp, blocked)}
+    nested_curves = {c: sl for c, sl in nested_curves.items() if not _has_ancestor(dash, c, comp, blocked)}
+    if not op_curves and not nested_curves:
+        return ({}, {}, {}, False, bool(unsupported), bool(colour_models))
+
+    alt_slides = _resolve_opacity_slides(dash, comp, slides, names, op_curves)
+    if alt_slides is None:
+        return ({}, {}, {}, False, True, bool(colour_models))
+    op_curves = _flatten_groups(dash, op_curves)
+    if not op_curves and not nested_curves:
+        return ({}, {}, {}, False, True, bool(colour_models))
+
     sq = bool(getattr(dash, "is_fm4", False))
-    return {
+    tracks: dict[int, Track] = {
         i: Track(pair["PROGRESS"], pair.get("FLASH"), 0 if shift else int(tach_max), square_alpha=sq)
-        for i, pair in curves.items()
+        for i, pair in op_curves.items()
     }
+    ancestors: dict[int, set[int]] = {}
+    nested_failed = False
+    for c, parent_slide in nested_curves.items():
+        expanded = _expand_nested_comp(dash, c, parent_slide, tach_max=int(tach_max), square_alpha=sq)
+        if expanded is None:
+            nested_failed = True
+            continue
+        sub_tracks, sub_anc = expanded
+        if any(m in tracks for m in sub_tracks):
+            nested_failed = True
+            continue
+        tracks.update(sub_tracks)
+        ancestors.update(sub_anc)
+
+    has_unsupported = bool(unsupported) or nested_failed
+    full_meter = not has_unsupported and not colour_models
+    return tracks, alt_slides, ancestors, full_meter, has_unsupported, bool(colour_models)
+
+
+def _tracks(dash, key, tach_max):
+    """Only opacity-only components with the same visible model on both slides."""
+    tracks, _alt, _anc, full_meter, _unsup, _col = _extract_opacity_meter(dash, key, tach_max)
+    return tracks if full_meter else {}
 
 
 def _layer(dash, item, view):
@@ -316,34 +518,47 @@ def _ramp_slide(slide, channels):
     return common
 
 
-def _channels(dash, slide):
+def _channels(dash, slide, *, skip_models=()):
+    """Collect pure-RGB (diffuse.r/g/b) tracks on `slide`, skipping already-extracted opacity models."""
     channels = {}
     for entry in slide["entries"]:
         for on, index in entry["tracks"]:
-            if not on:
+            if on != 1:
                 continue
             tr = dash.bgf["tracks"][index]
             channel = ds.HP.get(tr["prop"] & 0xFFFFFF)
-            if channel not in ("diffuse.r", "diffuse.g", "diffuse.b"):
+            if channel in _COLOUR_CHANNELS:
+                model = dash.E[tr["elem"]].parent
+                if model in skip_models:
+                    return {}
+                channels.setdefault(model, {})[channel] = tr["keys"]
+            elif channel == "opacity" and dash.E[tr["elem"]].type == 1 and tr["elem"] in skip_models:
+                continue
+            elif channel == "opacity" and dash.E[tr["elem"]].type == 7:
+                sub_models, has_nested = _subtree_models(dash, tr["elem"])
+                if not has_nested and sub_models and all(m in skip_models for m in sub_models):
+                    continue
                 return {}
-            model = dash.E[tr["elem"]].parent
-            channels.setdefault(model, {})[channel] = tr["keys"]
+            else:
+                return {}
     return channels
 
 
-def _colour_tracks(dash, comp, tach_max):
-    """An RGB ramp can also end in a FLASH slide holding its endpoint."""
+def _colour_tracks(dash, comp, tach_max, *, skip_models=()):
+    """A pure-RGB ramp (fixed opacity) can also end in a FLASH slide holding its endpoint."""
     slides = {s["name"].upper(): s for s in dash.slides[comp]}
     slide = slides.get("PROGRESS")
     if not slide or not 0 <= tach_max < 65536 or int(tach_max) != tach_max:
         return {}
-    channels = _channels(dash, slide)
+    channels = _channels(dash, slide, skip_models=skip_models)
+    if not channels:
+        return {}
     flash = None
     if not tach_max:
         hold = slides.get("FLASH")
         if not hold or not 0 < hold["dur"] < 65536:
             return {}
-        constants = _channels(dash, hold)
+        constants = _channels(dash, hold, skip_models=skip_models)
         if constants.keys() != channels.keys():
             return {}
         for model, rgb in channels.items():
@@ -363,6 +578,14 @@ def _colour_tracks(dash, comp, tach_max):
     return result
 
 
+def _boxes_overlap_existing(pieces: list, existing: list) -> bool:
+    return any(
+        u0 < x1 and u1 > x0 and v0 < y1 and v1 > y0
+        for (x0, x1, y0, y1), _, _ in pieces
+        for (u0, u1, v0, v1), _ in existing
+    )
+
+
 def _colour_layers(dash, view, tach_max, shown, layers, key):
     """Preserve the scene at rest, including black ticks. For a colour ramp the
     full-composite endpoint includes the static overlays above each tick.
@@ -377,7 +600,7 @@ def _colour_layers(dash, view, tach_max, shown, layers, key):
         tach_max = 0
     elif tach_max <= 0:
         return
-    curves = _colour_tracks(dash, comp, tach_max)
+    curves = _colour_tracks(dash, comp, tach_max, skip_models=layers.elements)
     if not curves or len(layers.boxes) + len(curves) > ROW:
         return
     saved = dash.comp_state[comp]
@@ -413,7 +636,12 @@ def _colour_layers(dash, view, tach_max, shown, layers, key):
             image[:, :, :3] = full[rect][:, :, :3]
             image[:, :, 3] = hit * 255
             pieces.append(((x0, x1, y0, y1), curves[model], image))
-        if not pieces or len(layers.boxes) + len(pieces) > ROW or not np.array_equal(used, support):
+        if (
+            not pieces
+            or len(layers.boxes) + len(pieces) > ROW
+            or not np.array_equal(used, support)
+            or _boxes_overlap_existing(pieces, layers.boxes)
+        ):
             return
         layers.meters.add(key)
         for box, track, image in pieces:
@@ -422,8 +650,63 @@ def _colour_layers(dash, view, tach_max, shown, layers, key):
         dash.comp_state[comp] = saved
 
 
-def _visible_models(dash, view, shown, curves):
-    for item in dash.drawables(opaque=curves):
+def _fallback_changed_mask(dash, view: tuple, excluded: set[int], native_meters: set[str]) -> np.ndarray:
+    """Pixels changed by all remaining non-native RPM_METERS across digital_dash.RPM_STEPS."""
+    from dsfforza.convert import digital_dash as dd
+
+    comps = [c for k in dd.RPM_METERS if k not in native_meters and (c := dash.bound(k)) is not None]
+    w, h = view[1] - view[0], view[3] - view[2]
+    changed = np.zeros((h, w), bool)
+    if not comps:
+        return changed
+    saved = {c: dash.comp_state[c] for c in comps}
+
+    def keep(i: int) -> bool:
+        return i not in excluded and dash.E[i].type != 4
+
+    try:
+        for c in comps:
+            dash.set_slide(c, "PROGRESS", frac=0.0)
+        frames = [[d for d in dash.drawables() if keep(d[-2])]]
+        for k in range(1, dd.RPM_STEPS + 1):
+            frac = k / dd.RPM_STEPS
+            for c in comps:
+                dash.set_slide(c, "PROGRESS", frac=frac)
+            frames.append([d for d in dash.drawables() if keep(d[-2])])
+    finally:
+        for c, st in saved.items():
+            dash.comp_state[c] = st
+    it = ds.iter_frame_diffs_rgb(dash, frames, ds.PRES_W, view=view)
+    _, base_u8 = next(it)
+    for dirty, crop_u8 in it:
+        if crop_u8 is None:
+            continue
+        x0, x1, y0, y1 = dirty
+        changed[y0:y1, x0:x1] |= np.any(crop_u8 != base_u8[y0:y1, x0:x1], axis=2)
+    return changed
+
+
+def _filter_disjoint_partial(
+    dash, view: tuple, visible: dict, base_excluded: set[int], native_meters: set[str]
+) -> dict:
+    """Drop any partial-extraction candidate overlapping remaining fallback pixels, iterating to a fixpoint."""
+    kept = dict(visible)
+    while kept:
+        xf_mask = _fallback_changed_mask(dash, view, base_excluded | set(kept), native_meters)
+        nxt = {
+            i: v
+            for i, v in kept.items()
+            if not xf_mask[v[0][2] - view[2] : v[0][3] - view[2], v[0][0] - view[0] : v[0][1] - view[0]].any()
+        }
+        if len(nxt) == len(kept):
+            return kept
+        kept = nxt
+    return {}
+
+
+def _visible_models_pass(dash, view, shown, curves, opaque_set):
+    out = {}
+    for item in dash.drawables(opaque=opaque_set):
         i = item[-2]
         if i not in curves:
             continue
@@ -434,15 +717,31 @@ def _visible_models(dash, view, shown, curves):
         x0, x1, y0, y1 = box
         rect = np.s_[y0 - view[2] : y1 - view[2], x0 - view[0] : x1 - view[0]]
         if shown[rect].any():
-            yield i, (box, curves[i], image, rect)
+            out[i] = (box, curves[i], image, rect)
+    return out
 
 
-def _opacity_layers(dash, view, layers, models, exclude):
-    if not models:
-        return
-    items = dash.drawables(opaque=layers.elements)
-    # Consecutive models share the same foreground. Rebuild only when a
-    # static drawable intervenes. Draw the suffix in original scene order.
+def _visible_models(dash, view, shown, curves, *, alt_slides=None, opaque_ancestors=()):
+    alt_slides = alt_slides or {}
+    opaque_set = set(curves) | set(opaque_ancestors)
+    default_curves = {i: tr for i, tr in curves.items() if i not in alt_slides}
+    visible = _visible_models_pass(dash, view, shown, default_curves, opaque_set) if default_curves else {}
+    by_slide: dict[tuple[int, str], dict[int, Track]] = {}
+    for i, target in alt_slides.items():
+        if i in curves:
+            by_slide.setdefault(target, {})[i] = curves[i]
+    for (comp, slide_name), sub_curves in by_slide.items():
+        saved = dash.comp_state[comp]
+        try:
+            dash.set_slide(comp, slide_name)
+            visible.update(_visible_models_pass(dash, view, shown, sub_curves, opaque_set))
+        finally:
+            dash.comp_state[comp] = saved
+    return visible
+
+
+def _apply_foreground_for_items(dash, view, layers, items, subset_models, exclude) -> list:
+    """Fold static foreground onto models in `subset_models` and return sorted layer entries."""
     foreground = None
     for j in reversed(range(len(items))):
         i = items[j][-2]
@@ -450,7 +749,7 @@ def _opacity_layers(dash, view, layers, models, exclude):
             continue
         if i not in layers.elements:
             foreground = None
-        elif i in models:
+        elif i in subset_models:
             if foreground is None:
                 foreground = ds.Canvas(
                     ds.PRES_W,
@@ -461,27 +760,78 @@ def _opacity_layers(dash, view, layers, models, exclude):
                 )
                 above = [d for d in items[j + 1 :] if d[-2] not in layers.elements and d[-2] not in exclude]
                 ds._draw_list(foreground, dash, above)
-            _, _, image, rect = models[i]
+            _, _, image, rect = subset_models[i]
             _under_foreground(image, foreground, rect)
+    out = []
     for item in items:
-        if item[-2] in models:
-            box, track, image, _ = models[item[-2]]
-            layers.add(box, track, image)
+        i = item[-2]
+        if i in subset_models:
+            box, track, image, _ = subset_models[i]
+            out.append(((-float(item[1][3, 2]), item[-1]), box, track, image))
+    return out
+
+
+def _opacity_layers(dash, view, layers, models, exclude, *, alt_slides=None, opaque_ancestors=()):
+    if not models:
+        return
+    alt_slides = alt_slides or {}
+    opaque_set = layers.elements | set(opaque_ancestors)
+    default_models = {i: v for i, v in models.items() if i not in alt_slides}
+    entries = []
+    if default_models:
+        items = dash.drawables(opaque=opaque_set)
+        entries.extend(_apply_foreground_for_items(dash, view, layers, items, default_models, exclude))
+    by_slide: dict[tuple[int, str], dict] = {}
+    for i, target in alt_slides.items():
+        if i in models:
+            by_slide.setdefault(target, {})[i] = models[i]
+    for (comp, slide_name), sub_models in by_slide.items():
+        saved = dash.comp_state[comp]
+        try:
+            dash.set_slide(comp, slide_name)
+            items = dash.drawables(opaque=opaque_set)
+            entries.extend(_apply_foreground_for_items(dash, view, layers, items, sub_models, exclude))
+        finally:
+            dash.comp_state[comp] = saved
+    entries.sort(key=lambda e: e[0])
+    for _, box, track, image in entries:
+        layers.add(box, track, image)
 
 
 def collect(dash, view, tach_max, shown, *, exclude=()):
     layers = Layers()
     models = {}
+    alt_slides: dict[int, tuple[int, str]] = {}
+    opaque_ancestors: set[int] = set()
+    exclude_set = set(exclude)
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
-        curves = _tracks(dash, key, tach_max)
+        curves, comp_alt, comp_anc, full_meter, has_unsupported, has_colour = _extract_opacity_meter(
+            dash, key, tach_max
+        )
         if not curves:
             continue
-        visible = dict(_visible_models(dash, view, shown, curves))
-        if visible and len(models) + len(visible) <= ROW:
-            layers.meters.add(key)
-            layers.elements.update(curves)
+        curves = {i: tr for i, tr in curves.items() if i not in exclude_set}
+        if not curves:
+            continue
+        all_anc = {a for i in curves for a in comp_anc.get(i, ())}
+        visible = _visible_models(dash, view, shown, curves, alt_slides=comp_alt, opaque_ancestors=all_anc)
+        if not visible:
+            continue
+        if has_unsupported or has_colour:
+            visible = _filter_disjoint_partial(dash, view, visible, layers.elements | exclude_set, layers.meters)
+            if not visible:
+                continue
+        if len(models) + len(visible) <= ROW:
+            if full_meter:
+                layers.meters.add(key)
+                layers.elements.update(curves)
+            else:
+                layers.elements.update(visible)
             models.update(visible)
-    _opacity_layers(dash, view, layers, models, exclude)
+            alt_slides.update({i: comp_alt[i] for i in visible if i in comp_alt})
+            for i in visible:
+                opaque_ancestors.update(comp_anc.get(i, ()))
+    _opacity_layers(dash, view, layers, models, exclude_set, alt_slides=alt_slides, opaque_ancestors=opaque_ancestors)
     for key in ("METER_SHIFT_LIGHTS", "METER_TACH"):
         _colour_layers(dash, view, tach_max, shown, layers, key)
     return layers
