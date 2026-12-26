@@ -109,7 +109,7 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
         captures = []
         for d in range(2):
             captures.append(
-                f" draw f=7 paint ps=761B0520 vs=12345678 rt=0001 d={d}\n"
+                f" draw f=7 paint ps=761B0520 vs={sm3.fnv(program.vs)} rt=0001 d={d}\n"
                 f" state f=7 d={d} dip=4,0,0,4,3,1 vp=0,0,4,5,0,1 rs=22:2 {states}\n"
             )
             (folder / f"f000007-d{d:04d}.bin").write_bytes(
@@ -126,6 +126,14 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
         assert packets[0].indices == struct.pack("<3H", 2, 0, 1)
         assert packets[0].encode().startswith(gpu.words(4, 2, 12) + b"AAAABBBBCCCC")
         assert len(list(scene._paint_only(car, draws[0]))) == 1
+        alternate = replace(program, vs=b"pass4", pass_index=4, variants={})
+        program.variants[sm3.fnv(alternate.vs)] = alternate
+        selected = [draws[0], replace(draws[1], vs=sm3.fnv(alternate.vs))]
+        _, _, packets, report = scene.submit(car, selected, None)
+        assert [packet.vs for packet in packets] == [b"vs", b"pass4"]
+        assert [r["pass"] for r in report["submitted"]] == [0, 4]
+        with TestCase().assertRaisesRegex(ValueError, "unknown vertex shader"):
+            scene.submit(car, [replace(draws[0], vs="unknown")], None)
         shifted = replace(draws[0], index=2, dip=(4, 1, 0, 4, 3, 1))
         short = replace(draws[0], index=3, dip=(4, 0, 0, 3, 3, 1))
         assert not list(scene._matched(car, [shifted, short]))
@@ -154,3 +162,11 @@ def test_reference_orientation_and_scoring():
         screen[1, 1] = 0
         metrics = headless.errors(screen, hdr, np.array([[False, False], [False, True]]))
         assert metrics["mae_rgb"] == [9, 10, 11]
+
+
+def test_transfer_applies_chassis_pose_to_hidden_and_moving_panels():
+    registers = np.arange((256 + 224) * 4, dtype="<f4").reshape(-1, 4)
+    registers[33:36] = 0
+    rigid = np.frombuffer(scene.rigid_pose(registers.tobytes()), "<f4").reshape(-1, 4)
+    assert np.array_equal(rigid[:96], np.tile(registers[:3], (32, 1)))
+    assert np.array_equal(rigid[96:], registers[96:])

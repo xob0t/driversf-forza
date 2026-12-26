@@ -16,13 +16,14 @@ in PowerShell variables, run
 
 ~~~powershell
 .\tools\headless\build.ps1 -Test
-uv run dsff headless --archive $archive --sid 126 --capture $capture --frame $frame --out out/check --compare
+uv run dsff headless --archive $archive --sid 1 --capture $capture --frame $frame --out out/check --compare
 ~~~
 
 Normal rendering needs the log, draw binaries and world textures for the
 frame. Only `--compare` opens the scene PFM and final BMP. The render uses
 the archive's vertex and pixel programs even when DSF Enhanced replaced a
-vertex shader at runtime. Check the shader IDs, submitted submodels and
+vertex shader at runtime with the known GPCH 26 jitter variant. Unknown
+vertex shader substitutions stop the replay. Check shader IDs, passes, submitted submodels and
 unmatched IDs in the JSON report. The images are a model on black,
 its stencil coverage, and (with comparison) the VM crop, model and absolute
 sRGB difference left to right. The full sheet preserves the uncropped
@@ -35,7 +36,8 @@ rerun the same command with another archive. Draw ranges and declarations
 must remain compatible. Shader constants, including the current palette,
 are frozen by default. Supply `--palette 0` to read the first paint from
 the new archive. `--paint-only --palette 0` uses the captured body pose
-and world inputs on another car's GPCH 26 geometry. That mode draws only
+and world inputs on another car's GPCH 26 geometry. It fixes the recipient's
+panels to the donor chassis. That mode draws only
 paint surfaces and has no corresponding VM score.
 
 ## How archive data reach the GPU
@@ -47,7 +49,9 @@ paint surfaces and has no corresponding VM score.
   offset VXDT by base_vertex times stride. The original declaration and
   shader decode packed data directly.
 * **Confirmed-static.** Follow the first colour pass MARH +16 to GPCI and
-  read the two SM3 token streams in GPUS ([program layout](lights-re.md#1-the-shaders)).
+  read both SM3 token streams in GPUS ([program layout](lights-re.md#1-the-shaders)).
+  For passes with the same pixel program, select the matching vertex
+  program by its captured hash and use that pass's MARPs.
   Each pixel program's D3DX constant table gives sampler registers.
   Type 9 MARPs bind the material texture UIDs. A sampler named g_samDiffuseMap
   reads g_texDiffuseMap, for example. Upload the original DDS mip chains,
@@ -89,6 +93,20 @@ and live material parameter updates still need engine tests.
 
 ## VM validation
 
+**Confirmed-static.** The dsf-re TU-35 symbol map identifies the
+following PC 1.04 functions. Checked against the executable.
+
+* SubmodelHeader_ParseV4 (0x00BB9A60) copies SBBH +0x20/+0x24 as
+  per-stream vertex offsets. SubmodelGeometry_Initialize (0x00BB87F0)
+  keeps these and narrows the triangle count to 16 bits at 0x00BB8818,
+  explaining the [observed limit](fh4-import.md#draw-count-confirmed-runtime).
+* D3D9Device_DrawIndexedBatch (0x00BAF850) multiplies each offset by
+  its stride at 0x00BAF872 and calls SetStreamSource at 0x00BAF885.
+  At 0x00BAF8A6?CA it passes a literal zero for BaseVertexIndex,
+  the low word of SBBH +0x40 for MinVertexIndex (zero on all 57
+  exterior SBBHs here) and the first vertex buffer's count for
+  NumVertices. The archive slice already incorporates the stream offset.
+
 **Confirmed-runtime.** In VM1 series `vm1-20261226-222859`,
 capture `headless-20261226-223000`, compare the probe's `state` lines
 with SBBH and VXHD in the merged archive. All 20 matched draws in frame
@@ -104,6 +122,28 @@ The vanilla Alfa (126) has one more mask-2 range than the VM submitted.
 It is part 3, UPVH record 18 role 185 (gauge cluster, see
 [vehicle-model.md](vehicle-model.md)), submodel `4012159054da582d`,
 first index 36534, two triangles. Use `--allow-partial` for this
-diagnostic comparison. Draws 3 and 4 use VS 8ADD2815 in the VM and
-7C522009 in the archive. The converted FH1 FER_F40_87 (remapped to 1)
+diagnostic comparison. Draws 3 and 4 (332 triangles) use material
+10122b9753b14e2a pass 4, VS 8ADD2815. It shares PS 00CC7511 with
+pass 0, VS 7C522009. The VS constant tables put the screen matrix at
+c160 instead of c96 because pass 4 has 64 additional panel registers.
+The VM recorded zeros at c96..99 and the matrix at c160..163 in both
+draws. Choosing by PS alone would clip both draws.
+
+The converted FH1 FER_F40_87 (remapped to 1)
 has all 42 distinct ranges and matching VS bytecode hashes.
+In F40 frame 3105 only 52 of 70 logged draws match. The other 18
+stay outside the replay. In 1988, 2356, 2588, 3035, 3105, 3317, 3357
+and 3418, every matched draw's world sampler pointers agree with
+GPCH 26 after resolving the CTAB names, including the reversed
+light and shadow slots on F40 trim. In both front views, the archive's
+level-zero compressed dirt texture and all six level-zero tyre cube faces
+match the VM readbacks byte for byte.
+
+**Rigid paint preview.** GPCH 26 indexes the 32 three-row transforms
+at c0..95 by semantic 9 byte 0. Slot zero is the chassis
+([damage.md](damage.md)). The Alfa donor in frame 2356 has zero
+transforms in slots 7 and 11. The F40 in frame 3317 has zeros at 6 and
+21. The F40 paint uses slot 11 and the Alfa uses slot 6. For a rigid
+cross-car preview, repeat c0..2 across all slots. This removes the
+donor's moving and hidden parts from the pose. Same-car replays retain
+the original registers.

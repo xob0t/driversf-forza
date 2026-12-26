@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +24,18 @@ class Program:
     samplers: dict[int, str]
     sources: dict[str, bytes]
     hash: str
+    pass_index: int = 0
+    variants: dict[str, Program] = field(default_factory=dict)
+
+    def for_vertex_shader(self, vs: str) -> Program:
+        if vs in self.variants:
+            return self.variants[vs]
+        original = sm3.fnv(self.vs)
+        # The GPCH 26 jitter replacement preserves the constant layout
+        # (research/paint-re.md section 1). Other substitutions are unverified.
+        if vs == original or (original, vs) == ("905B712A", "8E0B446E"):
+            return self
+        raise ValueError(f"unknown vertex shader {vs} for PS {self.hash}")
 
 
 @dataclass
@@ -34,16 +46,30 @@ class Exterior:
     palette: list[cr.Paint]
 
 
-def _program(stream, mac, programs):
-    # Clean colour pass 0, MARH +16 -> GPCI, research/lights-re.md section 1.
-    marc = child(mac, "MARC")
+def _pass(stream, marc, programs, index):
     uid = leaf_bytes(stream, child(marc, "MARH"))[16:24]
-    params = [dsf_materials.parse_marp(leaf_bytes(stream, e)) for e in marc.children if e.tag == "MARP"]
-    sources = {p.name: p.value[:8] for p in params if p.type == 9}
     code = leaf_bytes(stream, child(programs[uid], "GPUS"))
     shaders = {kind: b for kind, _, b in sm3.shaders(code)}
     ps = shaders["ps"]
-    return Program(shaders["vs"], ps, sm3.samplers(ps), sources, sm3.fnv(ps))
+    params = [dsf_materials.parse_marp(leaf_bytes(stream, e)) for e in marc.children if e.tag == "MARP"]
+    sources = {p.name: p.value[:8] for p in params if p.type == 9}
+    return Program(shaders["vs"], ps, sm3.samplers(ps), sources, sm3.fnv(ps), index)
+
+
+def _program(stream, mac, programs):
+    # MARH +16 -> GPCI, research/lights-re.md section 1. Pass 4 can
+    # share pass 0's PS but read the camera 64 registers later.
+    first, *others = (e for e in mac.children if e.tag == "MARC")
+    base = _pass(stream, first, programs, 0)
+    for i, marc in enumerate(others, 1):
+        uid = leaf_bytes(stream, child(marc, "MARH"))[16:24]
+        if uid not in programs:
+            continue
+        code = leaf_bytes(stream, child(programs[uid], "GPUS"))
+        shaders = {kind: b for kind, _, b in sm3.shaders(code)}
+        if shaders.get("ps") == base.ps and shaders.get("vs") and shaders["vs"] != base.vs:
+            base.variants.setdefault(sm3.fnv(shaders["vs"]), _pass(stream, marc, programs, i))
+    return base
 
 
 def exterior(archive: Path, sid: int) -> Exterior:
@@ -65,7 +91,8 @@ def exterior(archive: Path, sid: int) -> Exterior:
         textures = index("TEXC", "UIDC")
         used = {sub.material for sub in vm.lod_submodels(mesh, 2)}
         programs = {uid: _program(stream, materials[uid], effects) for uid in used}
-        needed = {key for program in programs.values() for key in program.sources.values()}
+        passes = (p for base in programs.values() for p in (base, *base.variants.values()))
+        needed = {key for program in passes for key in program.sources.values()}
         data = {uid: leaf_bytes(stream, child(textures[uid], "DXTC")) for uid in needed if uid in textures}
         palette = paint.palette_set(stream, entries[0])
         colours = [cr.Paint.entry(paint.spsp_params(stream, p)) for p in palette.children] if palette else []
@@ -253,10 +280,18 @@ def _matched(car, captures):
 
 def _paint_only(car, anchor):
     # Reuse the body transform and shader inputs on a different clean exterior.
-    # This is a controlled paint test. Moving panel poses are specific to the donor.
+    # Each recipient panel is fixed to the chassis by rigid_pose().
     for sub in _unique(car.mesh):
         if car.programs[sub.material].hash == PAINT_PS:
             yield anchor, sub
+
+
+def rigid_pose(constants: bytes) -> bytes:
+    # GPCH 26 g_PanelTransforms c0..95, 32 three-row transforms. Slot
+    # zero is the chassis (research/damage.md). Other slots may be hidden
+    # or moving and their part assignments are specific to the donor.
+    row_bytes = 3 * 16
+    return constants[:row_bytes] * 32 + constants[32 * row_bytes :]
 
 
 def submit(car: Exterior, captures: list[Capture], palette: int | None, *, paint_only: bool = False):
@@ -273,9 +308,11 @@ def submit(car: Exterior, captures: list[Capture], palette: int | None, *, paint
     for c, sub in pairs:
         if c.viewport != anchor.viewport:
             raise ValueError("mixed viewports")
-        program = car.programs[sub.material]
+        program = car.programs[sub.material].for_vertex_shader(c.vs)
         stride, vertices, indices = geometry(car.mesh, sub)
         constants, decl = c.binary()
+        if paint_only:
+            constants = rigid_pose(constants)
         if palette is not None:
             constants = recolour(constants, car.palette[palette], sm3.registers(program.ps, 2))  # D3DXRS_FLOAT4
         slots = _bindings(program, car, anchor, cache)
@@ -286,6 +323,7 @@ def submit(car: Exterior, captures: list[Capture], palette: int | None, *, paint
             {
                 "draw": c.index,
                 "ps": c.ps,
+                "pass": program.pass_index,
                 "archive_vs": sm3.fnv(program.vs),
                 "runtime_vs": c.vs,
                 "submodel": sub.uid.hex(),
