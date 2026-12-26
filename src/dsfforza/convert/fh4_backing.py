@@ -28,6 +28,11 @@ class Backing:
     required_role: int | None = None
 
     def owner(self, assign):
+        """Require one original (slot, model) pair, including paint already drawn.
+
+        DamagePlan.bound can give the wings, chassis and front structure the
+        same slot. Their crush targets can still differ (fh4-views.md, #966).
+        """
         owners = {assign.get((id(sub), k)) for sub, k in self.contacts}
         return owners.pop() if len(owners) == 1 else None
 

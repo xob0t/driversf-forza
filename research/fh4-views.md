@@ -228,6 +228,70 @@ triangles touch only the chassis. The 458 at mask 8 has seven and
 ten free edges as well as mixed contacts. Leave both open. See
 `stock.log`, `loss.log` and #966 for the host seam and side views.
 
+### Front structure ownership after the host-free default (#966)
+
+The ten groups and 427 triangles above are the **historical gain of
+#1008** (`eb12915e`) on the listed donors. They are already in
+`ef2947f8`. In particular, the host column describes the original
+experiment. Four of those six cars now select different donors even
+with `--legacy-host`.
+
+Repeating the stock scan at `ef2947f8` (`out/roster.jsonl`) gave 759
+player scenes. The default selected template 266 for 757 and donor
+152 for both six-wheelers. Neither six-wheeler has a candidate.
+At output LODs 1, 3, 4 and 5, `fh4_backing.collect` returned 31
+role-37 candidates on 12 cars before assignment. Of these, 27 have
+direct contacts on every piece (896 triangles after excluding the
+paint-only pieces). The four others are the 188 triangles on the
+E30, F355 and Elise GT1 from the seam-enclosed bridges of #1132.
+The Elise's two extra-incidence groups still fail the source check.
+
+`DamagePlan._geometry` passes the original assignment to
+`fh4_backing.draw`. `Backing.owner` checks the full (slot, model)
+pair for **every** contact, including paint already drawn. Only a
+unanimous pair present in the drawn panel map with role 37 can
+receive these missing triangles. `DamagePlan._finish` calls
+`bound` afterwards. A shared transform slot or a shared role alone
+does not establish a common owner.
+
+With template 266, **zero** of the 31 groups qualify. There are
+24 mixed groups (923 triangles) and seven unanimous chassis groups
+(161 triangles, role 38). `hierarchy_gen.detect_layout` gives the
+front structure a box enclosing the front panels but leaves it out
+of `panel_tris`. `plan._build_host_free_field` represents role 37
+by the box surface with `is_paint=False`. The generated body and
+wing surfaces therefore offer different assignment evidence from a
+donor's mesh. On the E30 at masks 4 and 8 the votes split 20 / 7 / 7
+and 17 / 7 / 7 between chassis and wings. On the Silvia all 100
+contacts are chassis. Neither case proves attachment to the front
+structure. See `out/default/*.edges` and `out/before/*.edges` for
+the pre-binding pairs, source triangle positions on the DSF grid
+and original neighbours.
+
+On `--legacy-host`, 20 groups (574 triangles) on eight cars have a
+single role-37 owner. This includes the two F355 bridges (22
+triangles). Counting each group once per driving mask excludes a
+second visit to LOD3 for the shadow. These are existing assignments,
+not a change in output. See `out/owners.log` and `out/legacy/*.edges`.
+
+| Car | Current donor | Groups | Triangles at masks 2 / 4 / 8 / 16 |
+| --- | ---: | ---: | --- |
+| BUG_EB110SS_92 | 211 | 1 | 92 / 0 / 0 / 0 |
+| FER_355Berlinetta_94 | 213 | 4 | 62 / 10 / 11 / 11 |
+| FUN_F9_18 | 150 | 2 | 0 / 12 / 11 / 0 |
+| LOT_Esprit_02 | 225 | 3 | 22 / 7 / 6 / 0 |
+| MAZ_RX7_85 | 171 | 4 | 0 / 12 / 12 / 0 |
+| MG_MGA_58 | 129 | 3 | 71 / 24 / 16 / 0 |
+| NIS_SilviaSpecR_00 | 229 | 1 | 119 / 0 / 0 / 0 |
+| VAU_VX220_04 | 278 | 2 | 0 / 42 / 34 / 0 |
+
+The RX-7 entries are two six-triangle pieces per coarse level.
+Neither clean 96-triangle arch qualifies. The E30 now selects 179.
+At mask 4 its 34 original votes split 26 / 4 / 4 between the front
+structure and the two wings. At mask 8 they split 24 / 3 / 4.
+Replaying donor 205 gives 34 and 31 votes on (0,12) respectively.
+The historical E30 measurements therefore apply to that donor.
+
 ## Platform backing (confirmed static, #966)
 
 The stock `Platform` attachment also separates its inner returns from
