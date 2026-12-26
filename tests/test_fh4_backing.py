@@ -516,6 +516,34 @@ class BackingTests(unittest.TestCase):
         for role in (33, 34, 38):
             self.check_damage_hook(piece, pair, Obj(role=role, records=[]), votes=votes, accepted=False)
 
+    def test_fender_draw_keeps_paint_once_before_slot_collapse(self):
+        # Exercise the two outputs of collect together. The paint-only piece
+        # votes on the closed return even when it still draws on another panel.
+        paint, trim = self.front_return(kind="Fenders", cap="undercarriage_001")
+        front, chassis, wing = (0, 12), (0, 0), (0, 16)
+        roles = {front: 37, chassis: 38, wing: 33}
+        votes = {(id(sub), k): front for sub, k in trim.contacts}
+        paint_keys = [(id(sub), k) for sub, k in paint.contacts]
+
+        def counts(assign, panels):
+            builder = Builder(b"test", layout={b"material": (32, 0)})
+            draws = ff.draw(
+                [paint, trim], 1, [self.body], assign, builder, Placement(0, 0), self.backing_textures(), panels
+            )
+            return [(pair, sub.index_count) for pair, sub in draws]
+
+        self.assertEqual(counts(votes, roles), [(front, 6)])
+        self.assertEqual(counts(votes, {chassis: 38}), [])
+        for other in (chassis, wing):
+            with self.subTest(other=other):
+                self.assertEqual(counts(votes | dict.fromkeys(paint_keys, other), roles), [(other, 3)])
+                self.assertEqual(counts(dict.fromkeys(votes, other), roles), [(other, 3)])
+                for key in votes.keys() - set(paint_keys):
+                    self.assertEqual(counts(votes | {key: other}, roles), [(front, 3)])
+        # Even two drawn front structures cannot share a return across models.
+        second = (0, 13)
+        self.assertEqual(counts(votes | dict.fromkeys(paint_keys, second), roles | {second: 37}), [(second, 3)])
+
     def test_front_return_needs_a_whole_edge_between_paint_and_frame(self):
         for kind, expected_role in (("BumperF", 35), ("BumperR", 36)):
             with self.subTest(kind=kind):
@@ -625,6 +653,12 @@ class BackingTests(unittest.TestCase):
                 piece, pair, panel, accepted=False, votes={k: v for k, v in votes.items() if k != key}
             )
 
+    @staticmethod
+    def backing_textures():
+        atlas = object.__new__(dsf_materials.Texturing)
+        atlas.lift, atlas.tone, atlas.solids, atlas.size = {}, {}, {("swatch", 15, 15, 15, 0): (8, 8)}, (256, 256)
+        return Obj(texturing=atlas, installed=Obj(materials={dsf_materials.CHASSIS: b"material"}))
+
     def check_damage_hook(self, trim, pair, panel, *, accepted=True, independent=None, drawn=True, votes=None):
         sections = [self.body]
         plan = object.__new__(DamagePlan)
@@ -644,11 +678,8 @@ class BackingTests(unittest.TestCase):
         plan.f2d = Obj(add_geometry=Mock(return_value=[original] if drawn else []))
         plan._finish = Mock(return_value="original points")
         plan._record_box = Mock()
-        mat = b"material"
-        builder = Builder(b"test", layout={mat: (32, 0)})
-        atlas = object.__new__(dsf_materials.Texturing)
-        atlas.lift, atlas.tone, atlas.solids, atlas.size = {}, {}, {("swatch", 15, 15, 15, 0): (8, 8)}, (256, 256)
-        textures = Obj(texturing=atlas, installed=Obj(materials={dsf_materials.CHASSIS: mat}))
+        builder = Builder(b"test", layout={b"material": (32, 0)})
+        textures = self.backing_textures()
         result = plan._geometry(builder, sections, 1, None, record_box=True, textures=textures, glass_rect=None)
         plan._record_box.assert_called_once_with(pair, "original points")
         if not accepted:
