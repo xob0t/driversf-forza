@@ -58,14 +58,8 @@ from dsfforza.game import game_paths
 
 
 def vanilla_file(relative: str) -> Path:
-    """A vanilla game file: tools/install.ps1's backup copy when the game folder
-    holds an installed (patched) one, else the game's own."""
-    game = game_paths.game_dir()  # $DSF_GAME_DIR (src/dsfforza/build/port_batch.py, tools/install.ps1 set it)
-    for folder in game_paths.BACKUPS:
-        backup = game / folder / relative
-        if backup.exists():
-            return backup
-    return game / relative
+    """Use the same original files as the rest of the build after an install."""
+    return game_paths.vanilla(game_paths.game_dir() / relative, quiet=True)
 
 
 PICTURE_SIZE = (512, 256)

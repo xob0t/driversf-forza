@@ -35,6 +35,16 @@ OLD_BOOTSTRAP = (
 )
 
 
+def test_game_running_matches_the_game_directory_not_a_name_prefix():
+    with tempfile.TemporaryDirectory() as tmp:
+        game = Path(tmp) / "DSF"
+        sibling = game.with_name("DSF Test")
+        assert not install_ops.game_running(game, lambda _: [])
+        assert not install_ops.game_running(game, lambda _: [sibling / "Driver.exe"])
+        assert install_ops.game_running(game, lambda _: [game / "Driver.exe"])
+        assert install_ops.game_running(game, lambda _: [None])
+
+
 def _tree(root: Path) -> dict[str, str]:
     return {str(p.relative_to(root)): install_ops.sha256(p) for p in sorted(root.rglob("*")) if p.is_file()}
 
