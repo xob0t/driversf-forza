@@ -816,6 +816,34 @@ vanilla 199. Its minimum scale is therefore
 `max(0.226 / w, 0.101 / h)`. If the opening already requires a smaller
 scale, the algorithm skips that extra shrink.
 
+**Host-free comparison.** Replanned all 722 Xbox records and the nine
+FH4 player cars with rear pocket candidates. The other 44 non-locator
+players had no rear pocket candidate. Their windows use the same scale
+expression as before. The 706 locator cars bypass the rear search.
+See `out/527/{angles,scenes,roster,fit}.jsonl`. The body survey used the
+plate tool's wheel radius for placement. A build's tyre fit translates
+the ground, body and plate together, so compare positions relative to
+ground between the two workflows.
+
+Eight 100 mm pockets now hold a 181.208 × 85.000 mm plate in place of
+182.210 × 85.470 mm. Centres, angles, surfaces, presence and the
+LOD 1 survey's gap, corner, opening, badge and lamp measurements were
+identical. `lod_depths` rasterizes again from the rectangle's new origin,
+so the per-LOD push can change. No plate moved over 5 mm or turned over
+2°. No front or FH4 plate changed. All eight rear and oblique pairs in
+`out/527/fit-sheet.jpg` retained the same mount, with no visible misses.
+
+| Source | Car | Largest absolute depth change across LODs (mm) |
+| --- | --- | ---: |
+| FH1 | BUG_EB110SS_92 | 0.011 |
+| FM4 | CHE_BelAir_57 | 0.088 |
+| FM4 | FOR_Fairlane_64 | 0.089 |
+| FM4 | FOR_MustangMach1_71 | 0.151 |
+| FM4 | NIS_SkylineGTR_93 | 4.038 |
+| FM4 | NIS_SkylineMinesR32_93 | 4.038 |
+| FM4 | POR_31_911GT3RSR_05 | 0.968 |
+| FM4 | SUB_77_Impreza_03 | 0.043 |
+
 ### Left fitted or unknown, with their issues
 
 | Rule | Value | Class | Why it stays | Issue |

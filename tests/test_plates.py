@@ -627,6 +627,21 @@ def test_pocket_size_respects_both_wall_pairs_even_for_large_host_plates():
         assert abs(plate.depth - (-2.0 + 0.015 - P.PROUD)) < 1e-9
 
 
+def test_window_walk_stopped_by_seams_keeps_its_scale_floor():
+    # Two short seams leave ten cells between them on the centre column.
+    # The walk sees the same 85 mm of room as the pocket above, but the
+    # rest of this flat face continues above and below the window.
+    base = P.STANDARD_PLATE_SIZE["rear"]
+    tris = rear_quad(-0.8, 0.8, 0.3, 1.1, -2.0)
+    dm = P.depth_map(tris, "rear", (-0.9, 0.9), (0.0, 1.2))
+    j = int(dm.col(0.0))
+    for y in (0.645, 0.755):
+        dm.cls[round(dm.row(y)), j : j + 2] = 0
+    source, _, _, size, _ = P.window_search(dm, base, 0.70, 0.0, P.FACE_DOWN)
+    assert source == "flat"
+    assert size == (base[0] * 0.7, base[1] * 0.7)
+
+
 def test_pocket_badge_clearance_uses_vanilla_dimensions_for_a_large_host():
     # A badge across the top of the floor can only be cleared below 70% of
     # the bus plate. The resulting plate still exceeds both vanilla minima.
