@@ -5519,22 +5519,25 @@ def _edge_tjunction_vertex(
 ) -> tuple[int, int] | None:
     """Return (edge_idx, vid) if a candidate vertex lies strictly inside edge (a,b), (b,c), or (c,a)."""
     eps2 = _BACKING_TJUNC_EPS * _BACKING_TJUNC_EPS
+    min_end_dist = 2.0 * _BACKING_TJUNC_EPS
     edges = ((a, b), (b, c), (c, a))
     for ei, (e0, e1) in enumerate(edges):
         p0, p1 = weld.vpos(e0), weld.vpos(e1)
         ab = p1 - p0
         ab2 = float(np.dot(ab, ab))
-        if ab2 < 1e-12:
+        if ab2 < (2.0 * min_end_dist) ** 2:
             continue
+        ab_len = math.sqrt(ab2)
         u0 = weld.vuv0(e0)
         u1 = weld.vuv0(e1)
         for vid in candidates:
             if vid in (a, b, c):
                 continue
             pv = weld.vpos(vid)
-            t = float(np.dot(pv - p0, ab)) / ab2
-            if not (1e-5 < t < 1.0 - 1e-5):
+            proj = float(np.dot(pv - p0, ab)) / ab_len
+            if not (min_end_dist < proj < ab_len - min_end_dist):
                 continue
+            t = proj / ab_len
             diff = (pv - p0) - t * ab
             if float(np.dot(diff, diff)) >= eps2:
                 continue
