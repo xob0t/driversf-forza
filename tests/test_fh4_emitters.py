@@ -164,7 +164,7 @@ class Controller(unittest.TestCase):
             ("taillightr", "Plate_light"),
         ):
             with self.subTest(part=part, name=name):
-                self.assertEqual(fh4.role("SecondaryLights", part, material(name, shader, 13)), "dsf_trim_art")
+                self.assertEqual(fh4.role("SecondaryLights", part, material(name, shader, 13)), "dsf_trim_art~numplate")
         for name in ("Chrome", "lights_smooth_CH1_custom_br"):
             self.assertEqual(fh4.role("SecondaryLights", "taillightchmsl", material(name, shader, 0)), "tail_light")
         side = material("sidemarkerbrake", shader, 13)

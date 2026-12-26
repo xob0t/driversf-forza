@@ -789,3 +789,234 @@ def test_vanilla_plate_ground_rejects_low_diffuser_pocket_and_low_nose_window():
     low_nose = quad(-0.5, 0.5, 0.07, 0.22, 2.0)
     dm_front = P.depth_map(low_nose, "front", (-0.6, 0.6), (0.05, 1.60))
     assert P.window_search(dm_front, SIZE, 0.15, 0.0, P.FACE_DOWN) is None
+
+
+# --- FH4 CarScene Plate locators & plate-lamp wiring --------------------------------------
+
+
+def _forza_plate_slab(
+    *,
+    width: float,
+    height: float,
+    z_forza: float,
+    y_centre: float = 0.40,
+    x_centre: float = 0.0,
+    tilt_dsf: float = 0.0,
+    bend: float = 0.0,
+    thickness: float = 0.010,
+    front: bool = False,
+    bone: str = "root",
+):
+    """Build a synthetic Forza-space 3D PlateLocator slab matching FH4 US/EU_Plate_base."""
+    from dsfforza.convert.forza2dsf.car import PlateLocator
+
+    # Rear outward is +z_forza (DSF -z); front outward is -z_forza (DSF +z).
+    # In view_coords (place dy=0, dz=0):
+    #   rear:  d = -z_forza, so d = d0 + tilt*dy + bend*|ds| => z_forza = z0 - tilt*dy - bend*|dx|
+    #   front: d = +z_forza, so d = d0 + tilt*dy + bend*|ds| => z_forza = z0 + tilt*dy + bend*|dx|
+    out_z = -1.0 if front else 1.0
+    xs = np.linspace(-width / 2, width / 2, 13)
+    ys = np.linspace(-height / 2, height / 2, 7)
+    pts = []
+    nrms = []
+    for face_sign, off in ((1.0, 0.0), (-1.0, -thickness * out_z)):
+        for dx in xs:
+            for dy in ys:
+                dz_plane = (-out_z) * (tilt_dsf * dy + bend * abs(dx))
+                pts.append((x_centre + dx, y_centre + dy, z_forza + dz_plane + off))
+                ny = tilt_dsf * face_sign
+                nz = out_z * face_sign
+                inv = 1.0 / np.hypot(ny, nz)
+                nrms.append((0.0, ny * inv, nz * inv))
+    return PlateLocator(np.array(pts, dtype=np.float64), np.array(nrms, dtype=np.float64), bone)
+
+
+def _body_section(name: str, z_forza: float, *, x0=-0.6, x1=0.6, y0=0.1, y1=0.9, material="body"):
+    """Minimal Forza-space LOD-1 carbin.Section quad at z = z_forza."""
+    from dsfforza.formats import carbin
+
+    pts = [(x0, y0, z_forza), (x1, y0, z_forza), (x1, y1, z_forza), (x0, y1, z_forza)]
+    verts = [carbin.Vertex(p, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), b"\x00\x00\x00\x00") for p in pts]
+    sub = carbin.SubSection(material, 1, 4, (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0), [0, 1, 2, 0, 2, 3])
+    return carbin.Section(name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, verts, [sub], 3)
+
+
+def test_fh4_locator_us_slab_keeps_size_and_snaps_to_body():
+    # US 305 x 152 mm slab (aspect 2.00:1) standing 15 mm proud of a flat rear bumper
+    # (10 mm slab thickness + 5 mm mounting offset): keeps US dimensions and snaps flush
+    # to the LOD-1 bumper at min(body_d) - PROUD with bumperRa panel ownership.
+    from types import SimpleNamespace
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    body_rear = rear_quad(-0.6, 0.6, 0.1, 0.8, -2.000, cls=1, name="bumperRa")
+    # Locator front face at z_forza = 2.015 (DSF z = -2.015), back face at z_forza = 2.005 (DSF z = -2.005)
+    loc = _forza_plate_slab(width=0.305, height=0.152, z_forza=2.015, y_centre=0.35, tilt_dsf=0.10, thickness=0.010)
+    sl = P._scene_locator([loc], "rear", place, z_mid=0.0)
+    assert sl is not None
+    host = P.HostPlate("rear", (0.0, 0.45, -2.0), SIZE, (0, 0), 2)
+    plate = P.plan_end(body_rear, "rear", host, 0.45, 0.0, 0.9, scene_locator=sl)
+    assert plate.source == "forza-locator" and plate.surface == "bumperRa", plate
+    assert abs(plate.size[0] - 0.305) < 1e-3 and abs(plate.size[1] - 0.152) < 1e-3, plate
+    assert abs(plate.centre[1] - 0.35) < 1e-3 and abs(plate.tilt - 0.10) < 0.01, plate
+    assert plate.bend == 0.0, plate
+    # Snapped to the bumper at d = -2.000 (not floating at -2.015) with tilt clearance.
+    expected_d = -2.000 - 0.10 * (0.152 / 2) - P.PROUD
+    assert abs(plate.depth - expected_d) < 0.003, (plate.depth, expected_d)
+
+
+def test_fh4_locator_eu_wide_slab_preserves_host_aspect_inside_recess_height():
+    # EU 520 x 110 mm slab (aspect 4.73:1) on a 0.26 x 0.12 m host: scales host.size by
+    # k = min(1.0, 0.52/0.26, 0.11/0.12) = 0.9167 -> 0.2383 x 0.110 m, avoiding 2.5x stretch.
+    from types import SimpleNamespace
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    body_rear = rear_quad(-0.6, 0.6, 0.1, 0.8, -2.200, cls=1, name="bumperRa")
+    loc = _forza_plate_slab(width=0.520, height=0.110, z_forza=2.203, y_centre=0.43, tilt_dsf=0.0, thickness=0.002)
+    sl = P._scene_locator([loc], "rear", place, z_mid=0.0)
+    host = P.HostPlate("rear", (0.0, 0.50, -2.2), SIZE, (0, 0), 2)
+    plate = P.plan_end(body_rear, "rear", host, 0.50, 0.0, 0.9, scene_locator=sl)
+    assert plate.source == "forza-locator" and plate.surface == "bumperRa", plate
+    k = 0.110 / SIZE[1]
+    assert abs(plate.size[0] - SIZE[0] * k) < 1e-3 and abs(plate.size[1] - 0.110) < 1e-3, plate
+    assert abs((plate.size[0] / plate.size[1]) - (SIZE[0] / SIZE[1])) < 1e-3, plate
+    assert abs(plate.depth - (-2.200 - P.PROUD)) < 0.002, plate
+
+
+def test_fh4_locator_curved_eu_slab_recovers_tilt_and_clamped_bend():
+    # Curved EU slab (like AST_One77_10 / TVR_Sagaris_05) recovers tilt and convex bend,
+    # clamped to [0, BEND_MAX].
+    from types import SimpleNamespace
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    body_rear = rear_quad(-0.6, 0.6, 0.1, 0.8, -2.250, cls=1, name="body")
+    loc = _forza_plate_slab(
+        width=0.518, height=0.110, z_forza=2.270, y_centre=0.44, tilt_dsf=0.28, bend=0.09, thickness=0.002
+    )
+    sl = P._scene_locator([loc], "rear", place, z_mid=0.0)
+    host = P.HostPlate("rear", (0.0, 0.44, -2.25), SIZE, (0, 0), 2)
+    plate = P.plan_end(body_rear, "rear", host, 0.44, 0.0, 0.9, scene_locator=sl)
+    assert plate.source == "forza-locator" and abs(plate.tilt - 0.28) < 0.01, plate
+    assert abs(plate.bend - 0.09) < 0.01, plate
+
+    # Extreme curvature is clamped to BEND_MAX.
+    steep = _forza_plate_slab(width=0.518, height=0.110, z_forza=2.270, y_centre=0.44, bend=0.40, thickness=0.002)
+    sl_steep = P._scene_locator([steep], "rear", place, z_mid=0.0)
+    plate_steep = P.plan_end(body_rear, "rear", host, 0.44, 0.0, 0.9, scene_locator=sl_steep)
+    assert abs(plate_steep.bend - P.BEND_MAX) < 1e-6, plate_steep
+
+
+def test_fh4_locator_unbacked_falls_back_to_locator_plane_and_bone_section():
+    # Open-frame rear (like AC_Class10_15: chassis 0.35 m behind plate, > OPENING) keeps
+    # the locator's rear plane and maps bone names to damage panel sections.
+    from types import SimpleNamespace
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    far_body = rear_quad(-0.6, 0.6, 0.1, 0.8, -2.15, cls=1, name="body")
+    for bone, expected_sec in (
+        ("boneTrunk", "trunk"),
+        ("boneTrunk_license", "trunk"),
+        ("trunkSlaveTop", "trunk"),
+        ("BumperR_002", "bumperRa"),
+        ("boneBumperF_license", "bumperFa"),
+        ("root", "body"),
+    ):
+        loc = _forza_plate_slab(width=0.305, height=0.152, z_forza=2.530, y_centre=0.30, thickness=0.010, bone=bone)
+        sl = P._scene_locator([loc], "rear", place, z_mid=0.0)
+        host = P.HostPlate("rear", (0.0, 0.30, -2.5), SIZE, (0, 0), 2)
+        plate = P.plan_end(far_body, "rear", host, 0.30, 0.0, 0.9, scene_locator=sl)
+        assert plate.source == "forza-locator" and plate.surface == expected_sec, (bone, plate)
+        # Back face is at z_forza = 2.520 (DSF d = -2.520), minus PROUD.
+        assert abs(plate.depth - (-2.520 - P.PROUD)) < 0.002, (bone, plate.depth)
+
+
+def test_fh4_locator_end_classification_and_zero_leak():
+    # Geometry centroid classifies front vs rear (never filename), both ends work on
+    # AST_DB5Bond_64-style cars, and plateless hosts / no-plate calls leak zero geometry.
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from dsfforza.convert.forza2dsf.car import ForzaCar, SceneInputs
+
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    rear_loc = _forza_plate_slab(width=0.520, height=0.110, z_forza=2.11, y_centre=0.40, front=False, bone="boneTrunk")
+    front_loc = _forza_plate_slab(
+        width=0.520, height=0.110, z_forza=-2.31, y_centre=0.20, front=True, bone="boneBumperF_license"
+    )
+    body = [_body_section("trunk", 2.10), _body_section("bumperFa", -2.30)]
+    scene = SceneInputs([], {}, [], plate_locators=(rear_loc, front_loc))
+    car = ForzaCar("TEST", Path(), body, body, [], scene=scene)
+
+    # Plateless host: zero plate sections added, original body untouched.
+    no_host = P.HostPlates({}, (0.0, 1.0))
+    out_none, pp_none = P.apply(car, place, 0.0, no_host, log=lambda *_: None)
+    assert pp_none.plates == [] and len(out_none) == len(body)
+    assert all(P.SECTION_SUFFIX not in s.name for s in out_none)
+
+    # Host with both ends: both front and rear resolve via forza-locator to their own panels.
+    both_host = P.HostPlates(
+        {
+            "rear": P.HostPlate("rear", (0.0, 0.40, -2.1), SIZE, (0, 0), 2),
+            "front": P.HostPlate("front", (0.0, 0.20, 2.3), SIZE, (0, 0), 2),
+        },
+        (0.0, 1.0),
+    )
+    out_both, pp_both = P.apply(car, place, 0.0, both_host, log=lambda *_: None)
+    by_end = {p.end: p for p in pp_both.plates}
+    assert set(by_end) == {"rear", "front"}
+    assert by_end["rear"].source == "forza-locator" and by_end["rear"].surface == "trunk"
+    assert by_end["front"].source == "forza-locator" and by_end["front"].surface == "bumperFa"
+    assert len(out_both) == len(body) + 2
+
+
+def test_fh4_rake_pitch_transforms_plate_locators_like_body():
+    import math
+
+    from dsfforza.convert import fh4
+
+    loc = _forza_plate_slab(width=0.305, height=0.152, z_forza=2.20, y_centre=0.35, tilt_dsf=0.15)
+    orig_pts = loc.positions.copy()
+    orig_nrm = loc.normals.copy()
+    locs = [loc]
+    y_pivot, mid_z, theta = 0.25, -0.10, 0.04
+    fh4._apply_rake_pitch([], [], [], {}, {}, y_pivot, mid_z, theta, plate_locators=locs)
+    c, s = math.cos(theta), math.sin(theta)
+    expected_pts = np.array([fh4._pitch_point(tuple(p), y_pivot, mid_z, c, s) for p in orig_pts])
+    expected_nrm = np.array([fh4._pitch_vector(tuple(n), c, s) for n in orig_nrm])
+    assert np.allclose(locs[0].positions, expected_pts, atol=1e-12)
+    assert np.allclose(locs[0].normals, expected_nrm, atol=1e-12)
+
+
+def test_fh4_plate_base_material_filter_and_numplate_lamp_wiring():
+    from types import SimpleNamespace
+
+    from dsfforza.convert import fh4
+    from dsfforza.convert import forza_materials as fm
+
+    def fake_mat(name, shader):
+        return SimpleNamespace(name=name, params=SimpleNamespace(shader_name=shader))
+
+    assert fh4._is_plate_base_material(fake_mat("US_Plate_base", "retro_licenseplate_base"))
+    assert fh4._is_plate_base_material(fake_mat("EU_Plate_base", "retro_licenseplate_base"))
+    assert fh4._is_plate_base_material(fake_mat("EU_Plate_base", "badge_clc_diffusemetallerpch1masknorm"))
+    assert fh4._is_plate_base_material(fake_mat("US_Plate_base|0", "badge_clc_diffusemetallerpch1masknorm"))
+    for bad in (
+        ("US_Plate_Atlas", "retro_licenseplate_atlas"),
+        ("EU_Plate_Atlas", "licenseplate_atlas"),
+        ("EU_Plate_Shadow", "licenseplate_shadow"),
+        ("Screw", "ch1diffnormglossalphaemissive"),
+        ("Plate_Light", "gls_ch1glossopacityemissive"),
+        ("blkPlastic_SGL", "ch2diffnormglossalphaemissive"),
+        ("frame", "simplediffuse"),
+    ):
+        assert not fh4._is_plate_base_material(fake_mat(*bad)), bad
+
+    # dsf_trim_art~numplate preserves dsf_trim_art material rendering while activating plates.py lamps.
+    tech = "dsf_trim_art~numplate"
+    assert fm.technique_scale(tech) == ("dsf_trim_art", 1.0)
+    assert fm.technique_source(tech) == "numplate"
+    assert fm.classify(tech) == (fm.TEXTURED, fm.NODAMAGE)
+    place = SimpleNamespace(dy=0.0, dz=0.0, point=lambda p: (-p[0], p[1], -p[2]))
+    lamp_sec = _lamp_section([[(-0.15, 0.5, 2.0), (0.15, 0.5, 2.0), (0.0, 0.5, 1.95)]], (0.0, -1.0, 0.0))
+    lamp_sec.subsections[0].material = tech
+    assert len(P.plate_lamps([lamp_sec], "rear", place, 0.0)) == 1
+    assert P.lamp_aim([lamp_sec], "rear", place, 0.0) == "down"

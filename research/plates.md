@@ -1,6 +1,6 @@
 # Licence plates
 
-Updated: 2026-12-21
+Updated: 2026-12-26
 
 How vanilla DSF cars draw licence plates, what Forza cars carry, and how
 `src/dsfforza/convert/plates.py` places plates on converted cars
@@ -40,6 +40,84 @@ entry masks 4, 8 and 16 for the misplaced type-2 faces near the axle
 midpoint. The close exterior already lacked them. See `out/belair-qa`
 for the source records and `out/plate-fix/{identity,replay}.log` for
 the assembly and selection checks.
+
+## FH4 stock `Plate` CarScene locators and plate-lamp wiring (confirmed-static)
+
+Confirmed-static across all 761 non-traffic FH4 stock scenes (759 player scenes):
+
+- **Coverage (707/761 non-traffic, 706/759 player cars; 709 draws: 707 rear, 2 front):**
+  `709/761` non-traffic scenes carry stock `Plate` exterior attachments (`part_type` maps
+  `Plate`/`plate`/`Plates`/`plates` -> `"Plate"`, `draw_groups & EXTERIOR`, `1 in
+  exterior_lods(mesh.levels_of_detail & md.levels_of_detail)`, `render_pass & 16`,
+  `material_id >= 0`, all 1,004 attachment records on `bone_name == "<root>"` with identity
+  transforms). Of those:
+  - **682 cars (684 draws: 682 rear + 2 front)** use shader `retro_licenseplate_base`
+    (`US_Plate_base` 321, `EU_Plate_base` 363);
+  - **25 Horizon Edition / special-edition cars** (`*_HE_*`, `MCL_P1Owen_13`) use shader
+    `badge_clc_diffusemetallerpch1masknorm` on the identical `US_Plate_base` (6) /
+    `EU_Plate_base` (19) 3D slab mesh;
+  - The remaining 2 attachments are `HOL_530_MalooFD_16` (custom Formula Drift `Plate`
+    material) and `VW_94_IDR_18` (a broken flat horizontal `EU_Plate_Atlas` quad with
+    `dy = 0.3 mm`), both excluded.
+  - All auxiliary hardware (`platelight*`, `platebracket*`, `platemanu*`,
+    `retro_licenseplate_atlas`, `licenseplate_atlas`, `licenseplate_shadow`, `Screw`,
+    `Shadow`) is skipped.
+- **Zero-leak invariant (`SceneInputs.plate_locators`):** Extracted `PlateLocator` records
+  (Forza-space unique vertices, normals, skeleton bone name) are stored strictly on
+  `SceneInputs.plate_locators` — never in `car.body`, `cabin`, `sheets`, or `dsf_materials`
+  — so `--no-plates` and plateless hosts never draw raw 528–550-tri FH4 plate slabs.
+  `fh4._apply_rake_pitch` pitches `plate_locators` with the exact same rigid transform
+  (`rot_forza`, `pivot_arr`) applied to `body` and `backing`.
+- **End classification (geometry, never filename):** 22 player cars ship their rear plate
+  under `fplateeu_a.modelbin` / `fplateus_a.modelbin` (`AST_DBSSuperleggera_19`,
+  `AH_3000_65`, etc.), while only 2 non-traffic cars carry a genuine front plate
+  (`AST_DB5Bond_64` and `pg_flatbedtruck_stories_19`). `_scene_locator` classifies strictly
+  by DSF geometry centroid (`cz > z_mid` front vs `<= z_mid` rear) and requires outward
+  front-face normals (`nd < -0.5`), classifying all 22/22 `fplate*` rear cars cleanly.
+- **Bimodal US vs EU aspect fitting (`EU_PLATE_ASPECT = 3.0`, derived):** Across all 707
+  cars / 709 draws (including 19 US-geometry slabs whose material slot is named
+  `EU_Plate_base`), front-face 3D aspect ratio `w / (hy * hypot(1, tilt))` splits cleanly
+  into two disjoint clusters with an empty gap from `2.021` to `4.063`:
+  - **348 US slabs** (`12 × 6 in`, `~305 × 152 mm`): aspect `1.937..2.021`. Kept at Forza's
+    exact `(w, hy)` dimensions (matching FM4/FH1 `numberplate` quads, `1.832..2.109`).
+  - **361 EU slabs** (`520 × 110 mm`): aspect `4.063..5.165`. Scaled from `host.size`
+    preserving its 3D aspect inside `(w, h_slant)`: `k = min(1.0, w / base_w, h_slant /
+    base_h)`, `size = (base_w * k, (base_h * k) / hypot(1, tilt))` (~`0.238 × 0.110 m`
+    centred at `(cs, cy)`), avoiding 2.5× horizontal stretch of DSF's San Francisco plate
+    while staying strictly inside the EU recess height.
+- **Curvature (`bend`), depth snap, and damage panel ownership:** Front-face vertices
+  (`nd < -0.5`) recover `tilt` (clamped to `±MAX_TILT`) and convex `bend` over the placed
+  DSF width (clamped to `[0, BEND_MAX]`, zeroed when half-plate deflection `< 1 mm`,
+  `LOCATOR_FLAT_DEFLECTION`; 558/684 flat slabs measure `<= 0.002`, curved EU slabs reach
+  `0.030` on `AST_One77_10` and `0.058` on `TVR_Sagaris_05`). Depth snaps to the LOD-1
+  body depth map over the exact plate rectangle (`min(body_rel[backed]) - PROUD`, pulling
+  `~9.3 mm` thick US slabs flush onto the panel) and reads `surface` from majority `dm.sec`
+  when majority-backed within `OPENING`; unbacked open-frame plates (`AC_Class10_15`) fall
+  back to the locator's rear plane (`d_back - PROUD`, clamped against any nearer bar) and
+  skeleton-bone section mapping (`*trunk*` -> `trunk`, `*bumperr*` -> `bumperRa`,
+  `*bumperf*` -> `bumperFa`, else `body`).
+- **Plate-lamp cue wiring (`dsf_trim_art~numplate`):** `fh4.lamp_role` returns
+  `"dsf_trim_art~numplate"` when `fh4_lamps.plate_light` matches (`CIT_DS23_75`, etc.),
+  keeping `fm.technique_scale(...)[0] == "dsf_trim_art"` (`dsf_materials` rendering
+  byte-identical) while exposing `fm.technique_source(...) == "numplate"` to
+  `plates.plate_lamps()` and `plates.lamp_aim()`.
+- **Verification:**
+  - *761-car offline survey:* 707 cars (706 player) / 709 locators (707 rear, 2 front),
+    0 errors, 0 invalid locators, 22/22 `fplate*` classified rear. Notable before/after
+    fixes: `JAG_IPACE_18` (`recess` on `trunk` `y = +0.365` -> `forza-locator` on `bumperRa`
+    `y = +0.216`, `-15.0 cm`), `CHE_BelAir_57` (`pocket` over Chevrolet trunk emblem
+    `y = +0.140` -> `forza-locator` on `trunk` recess `y = -0.140`, `-28.0 cm`),
+    `MAZ_MX5_16` (`y = -0.331` -> `-0.291`, `+4.0 cm`), `FOR_Coupe_40` (`y = -0.245` ->
+    `+0.083`, `+32.8 cm`), `AST_DBSSuperleggera_19` (`trunk` `+0.353` -> `bumperRa`
+    `+0.160`), `AST_DB5Bond_64` (front + rear `forza-locator`), `AC_Class10_15` (unbacked
+    `body`), `ALF_Giulia_HE_16` (Horizon Edition EU `forza-locator`).
+  - *Paired 6-car `fh4 fleet` build (`out/fh4-before` on `origin/master` vs `out/fh4-after`,
+    `out/rc/fh4-plate-locators`):* 6/6 pass `port_car.run_lint` (`0 problem(s)`). All 5
+    plated cars (`POR_911GT3RS_16`, `JAG_IPACE_18`, `MAZ_MX5_16`, `AST_One77_10`,
+    `CHE_BelAir_57`) differ strictly inside the rear plate region (`0` changed pixels outside
+    the plate union, `front_max_diff == 0`); plateless control `TOY_1_BajaTruck_93` is
+    visually byte-identical (`vehc_digest` unchanged). FM4/FH1 (`car.scene is None`) bypass
+    the locator path completely.
 
 ## Vanilla plates
 
@@ -643,6 +721,9 @@ visually reviewed on 3D before/after contact sheets
   `PROUD` (3 mm), `PLATE_AO` (~0.5), `FACE_DOWN` and `MAX_TILT` (vanilla tilts; host tilt
   where lower), `BEND_MAX` (0.21, vanilla 158's per-half bend).
 - **Forza data:** `numberplate` quads and their exact size (`FORZA_PLATE_TECHNIQUES`),
+  FH4 stock `Plate` base-slab locators (`SceneInputs.plate_locators`, `EU_PLATE_ASPECT = 3.0`
+  empty `2.021..4.063` gap, `LOCATOR_FLAT_DEFLECTION = 1 mm`, LOD-1 body depth snap + bone
+  fallback, `dsf_trim_art~numplate` lamp cue wiring),
   `numplate` plate lamps (`plate_lamps`, `lamp_aim`, `lamp_height`, `LAMP_AIM_MIN = 0.2`),
   technique classes (`CLASS`, `feature`), `pocket_ray()` preserving 3D `dsf_trim_art` walls
   and gaps while keeping `dsf_trim_art` out of `SURFACE_CLASSES` (#527).

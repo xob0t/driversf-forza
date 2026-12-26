@@ -37,7 +37,7 @@ from dsfforza.convert import (
 )
 from dsfforza.convert.cockpit import geometry as instruments
 from dsfforza.convert.fh4_dials import DialSection, GaugeCover, PrivateGauge
-from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, SceneInputs, tyre_centre, tyre_size
+from dsfforza.convert.forza2dsf.car import CarDims, ForzaCar, PlateLocator, SceneInputs, tyre_centre, tyre_size
 from dsfforza.formats import carbin, fh4_gsf, panel_animation
 from dsfforza.formats import forza_gr2 as gr
 
@@ -430,8 +430,9 @@ def lamp_role(kind, part, name, shader, *, fields=None):
     if kind != "SecondaryLights":
         return None
     if fh4_lamps.plate_light(part, name, shader, fields):
-        # Like disc numplate, retain the surface without a DSF light slot.
-        return "dsf_trim_art"
+        # Like disc numplate, retain the surface without a DSF light slot while
+        # preserving technique_source(...) == "numplate" for plates.py's lamp cues.
+        return "dsf_trim_art~numplate"
     if "bulbs" in part:
         if name.endswith("_custom_tail"):
             return "drlred"
@@ -1671,6 +1672,47 @@ def _shared_rim(scene, tyres):
     return tyres[1] is None and not _distinct_rims(scene)
 
 
+# Stock FH4 licence-plate base slab identifiers across all 761 non-traffic scenes:
+# 682 cars use shader retro_licenseplate_base (US_Plate_base / EU_Plate_base), and
+# 25 Horizon Edition / special-edition cars use badge_clc_diffusemetallerpch1masknorm
+# on the same US_Plate_base / EU_Plate_base slab mesh (707 cars / 709 draws total).
+PLATE_BASE_MATERIALS = frozenset({"us_plate_base", "eu_plate_base"})
+
+
+def _is_plate_base_material(mat) -> bool:
+    shader = (getattr(mat.params, "shader_name", None) or "").lower()
+    if shader == "retro_licenseplate_base":
+        return True
+    mat_name = mat.name.lower().split("|")[0]
+    return shader == "badge_clc_diffusemetallerpch1masknorm" and mat_name in PLATE_BASE_MATERIALS
+
+
+def plate_locators(lib, scene) -> list[PlateLocator]:
+    """Extract exterior stock Plate base slabs in Forza space without adding them to car.body."""
+    locators: list[PlateLocator] = []
+    for md in stock(scene):
+        if part_type(md.type) != "Plate" or not md.draw_groups & EXTERIOR:
+            continue
+        if md.bone_name != "<root>":
+            raise ValueError(md.bone_name)
+        model = lib.model(lib.read(md.path))
+        bones = model.skeleton.bones
+        for mesh in model.meshes:
+            if (
+                mesh.material_id < 0
+                or not mesh.render_pass & 16
+                or 1 not in exterior_lods(mesh.levels_of_detail & md.levels_of_detail)
+            ):
+                continue
+            if not _is_plate_base_material(model.materials[mesh.material_id]):
+                continue
+            xyz, nrm, _, indices = decode(model, mesh)
+            used = np.unique(indices)
+            bone = bones[mesh.bone_index].name if 0 <= mesh.bone_index < len(bones) else ""
+            locators.append(PlateLocator(xyz[used].copy(), nrm[used].copy(), bone))
+    return locators
+
+
 def models(lib, scene, tyres, spec, *, hidden=()):
     for attachment, md in enumerate(stock(scene)):
         kind = part_type(md.type)
@@ -1768,8 +1810,10 @@ def _pitch_sections(sections, y_pivot, mid_z, c, s, seen):
                 sub.vertices = tuple(pool[sub.offset : sub.offset + len(sub.vertices)])
 
 
-def _apply_rake_pitch(body, cabin, backing, dials, tracks, y_pivot, mid_z, theta, *, door_hinges=None):
-    """Rigidly pitch all non-wheel body-frame geometry, gauges, backing, popup tracks and door hinges."""
+def _apply_rake_pitch(
+    body, cabin, backing, dials, tracks, y_pivot, mid_z, theta, *, door_hinges=None, plate_locators=None
+):
+    """Rigidly pitch all non-wheel body-frame geometry, gauges, backing, popup tracks, door hinges and plate locators."""
     if abs(theta) <= 1e-6:
         return
     c, s = math.cos(theta), math.sin(theta)
@@ -1781,6 +1825,13 @@ def _apply_rake_pitch(body, cabin, backing, dials, tracks, y_pivot, mid_z, theta
     for item in backing:
         item.positions = (item.positions - pivot_arr) @ rot_forza.T + pivot_arr
         item.normals = item.normals @ rot_forza.T
+    if plate_locators:
+        for i, loc in enumerate(plate_locators):
+            plate_locators[i] = replace(
+                loc,
+                positions=(loc.positions - pivot_arr) @ rot_forza.T + pivot_arr,
+                normals=loc.normals @ rot_forza.T,
+            )
     for gauge, _ in dials.values():
         gauge.pivot = _pitch_point(gauge.pivot, y_pivot, mid_z, c, s)
         gauge.normal = _pitch_vector(gauge.normal, c, s)
@@ -2430,6 +2481,7 @@ def read_car(cars, folder, spec, *, layout=None):
         )
         door_hinges = fh4_doors.door_hinges(z, door_bones)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
+        locators = plate_locators(lib, scene)
         panel = fh4_gauges.find(ns, z, spec.media, displays)
         tracks = popups(z, pivots) if has_clips else {}
         inputs, pivots, cabin = fh4_needles.corrected_dials(
@@ -2449,7 +2501,18 @@ def read_car(cars, folder, spec, *, layout=None):
     rake = _rake_pose(layout, r_f, r_r)
     rake_pose = None
     if rake is not None and abs(rake[2]) > 1e-6:
-        _apply_rake_pitch(body, cabin_list, backing, dials, tracks, rake[0], rake[1], rake[2], door_hinges=door_hinges)
+        _apply_rake_pitch(
+            body,
+            cabin_list,
+            backing,
+            dials,
+            tracks,
+            rake[0],
+            rake[1],
+            rake[2],
+            door_hinges=door_hinges,
+            plate_locators=locators,
+        )
         rake_pose = (rake[0], rake[1], rake[2])
     inputs = SceneInputs(
         cabin_list,
@@ -2463,6 +2526,7 @@ def read_car(cars, folder, spec, *, layout=None):
         door_hinges=door_hinges,
         right_spinners=right_spinners,
         rake_pose=rake_pose,
+        plate_locators=tuple(locators),
     )
     separate_tyres = tyres[1] is not None
     if rear is not None:
