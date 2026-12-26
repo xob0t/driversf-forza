@@ -104,12 +104,13 @@ queue was blocked, so `port_batch.merge` registered the existing FH1
 archive. Its three VEHC entries are 450–452, followed by SSIC. The resulting
 archive SHA-256 is
 `754362DAC14D736424C51EE9322F0962B4AB1580BE78BEB0872C305AE7A7540A`.
-47 distinct pass-0 hashes came from the merged materials.
+47 distinct pass-0 hashes came from the merged materials. Spool ID 126 is
+the 1965 Alfa Romeo Giulia TZ2 (VEHC 18, see hosts.tsv and vehicles.tsv).
 
 | Car | View | Frame | Draws | Paint d | La | Harness PNG | RGB MAE |
 | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
-| 126 Corvette | front3q | 2356 | 20 | 1 | 0.196506515 | observe-07 | 3.07 |
-| 126 Corvette | rear3q | 2588 | 20 | 1 | 0.305381477 | observe-11 | 3.81 |
+| 126 Giulia TZ2 | front3q | 2356 | 20 | 1 | 0.196506515 | observe-07 | 3.07 |
+| 126 Giulia TZ2 | rear3q | 2588 | 20 | 1 | 0.305381477 | observe-11 | 3.81 |
 | 1 F40 | front3q | 3317 | 52 | 2 | 0.253409237 | observe-52 | 3.46 |
 | 1 F40 | rear3q | 3418 | 52 | 2 | 0.254972577 | observe-56 | 3.50 |
 
@@ -124,7 +125,7 @@ The four frames give the expected ClearDay sun colour in GPCH 26 PS c5
 All 144 draws have consecutive indices per frame, 103 render states,
 16 × 13 sampler states, matching draw arguments and a declaration ending
 at the end of the binary. The shader dumps rehash to the logged values.
-The Corvette uses eight pixel shaders, the F40 fourteen. In frame 3317
+The Giulia TZ2 uses eight pixel shaders, the F40 fourteen. In frame 3317
 trim PS 2E73B320 binds s6, reads the shadow map at s2 and the light map
 at s3, opposite to GPCH 26's slot order.
 
@@ -133,4 +134,4 @@ map, a 3072² A8R8G8B8 shadow map, a 1024² DXT5 dirt texture and a 256²
 six-face DXT1 tyre cube. The world maps plus draw binaries and images
 cost 56.3–56.6 MB per frame, dominated by the 37.7 MB shadow readback.
 The same PS can appear on nearby cars. For example the F40's chase
-frame 3105 also shows the Corvette, with 70 draws in total.
+frame 3105 also shows the Giulia TZ2, with 70 draws in total.
