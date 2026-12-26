@@ -140,6 +140,7 @@ class ConvertOptions:
     # Opt-in host-free UPVH + MODL skeleton generation from Forza geometry + 266 Desanne
     # structural schema (src/dsfforza/convert/damage/hierarchy_gen.py, #903).
     host_free_hierarchy: bool = False
+    pod_camera_db: Path | None = None  # host-free handling replaces the template VO3D after cockpit fitting
 
 
 def parse_lods(text: str) -> dict[int, int]:
@@ -669,7 +670,7 @@ def convert(
             import dataclasses as _dc
 
             hd_dash = opts.cockpit_opts is not None and opts.cockpit_opts.atlas_size == HD_ATLAS_SIZE
-            fit_key = ("cockpit_fit", hd_dash)
+            fit_key = ("cockpit_fit", hd_dash, opts.pod_camera_db)
             try:
                 if rcache is not None and fit_key in rcache:
                     cached_fit = rcache[fit_key]
@@ -690,6 +691,7 @@ def convert(
                         folder=car.folder,
                         main_sections=car.sections,
                         hd_dash=hd_dash,
+                        pod_source=opts.pod_camera_db or payload(stream, child(child(full, "NONR"), "VO3D")),
                         rake_pose=car.scene.rake_pose if car.scene is not None else None,
                     )
                     if car.scene is not None:

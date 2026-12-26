@@ -34,6 +34,7 @@ from dsfforza.convert.cockpit.geometry import (
 from dsfforza.convert.cockpit.hierarchy import ARMS_GRIPS
 from dsfforza.convert.cockpit.visibility import _raster, _ray_hit, _screen_parts
 from dsfforza.formats import carbin
+from dsfforza.formats.vo3d import VO3D, exe_default
 
 
 @dataclass
@@ -123,18 +124,12 @@ def _dial_section(name: str, version: int, parts: dict[str, list]) -> carbin.Sec
 
 
 # DSF cockpit camera projection (Driver.exe 1.04, confirmed-static; research/cockpit.md):
-# - 0x005b7a57..0x005b89eb: cockpit hFOV interpolates VO3D p436 (70.0 deg on all 150/150
-#   vanilla cars) to p540 (100.0 deg on 149/150) with speed; widening scales screen offsets
-#   from centre (0.5, 0.5) by s = tan(p436/2) / tan(hFOV/2) in [_SPEED_FOV_SCALE, 1.0].
-#   Evaluating HUD keep-out over the full swept homothety hull ensures pods never cross
-#   the bounded interior brand badge while accelerating.
-# - 0x005aba3e..0x005abab3: P[0][0] = 1 / tan(hFOV / 2), P[1][1] = aspect / tan(hFOV / 2),
-#   with 16:9 aspect 0x00de50b0 (16/9, via 0x005ac2a0); 4:3 vanilla (0x00de408c) keeps the
-#   same 70.0..100.0 deg hFOV and widens vFOV (55.41..81.20 deg vs 42.99..67.54 deg),
-#   while Menus Master (0x008105cb..0x0081064a, 0x0081259c..0x00812638) normalises the
-#   1280 x 720 HUD by 1/1280 ([0x00e1a8fc]) and 1/720 ([0x00dd6560]) onto [0, 1] x [0, 1],
-#   so any pod below the horizon (v >= 0.5) that clears HUD_RECTS over [70, 100] deg at
-#   16:9 also clears the viewport and HUD_RECTS at vanilla 4:3.
+# - 0x005b6660..0x005b6792, 0x005b8927..0x005b895f smooth speed into +0x4c8.
+#   0x005b89bc..0x005b89eb lerps horizontal FOV p436 -> p540 by that fraction.
+#   0x005b8a3e..0x005b8b06 advances the straight-ahead eye by the same fraction of p542.
+# - 0x005aba3e..0x005abab3: P[0][0] = cot(H/2), P[1][1] = aspect * cot(H/2).
+#   Vanilla 16:9 (0x00de50b0) and 4:3 (0x00de408c) share H and the normalised
+#   1280 x 720 HUD (0x008105cb..0x0081064a, 0x0081259c..0x00812638). Only v changes.
 # - Active cockpit near plane: 0x005b8b0c..0x005b8b38 calls 0x0049a2d0(1) -> 0.0035
 #   ([0x00dda8c8]), blends toward 0.0026 ([0x00dda8c4]) by 0.5 * xmm7, and writes camera
 #   +0x1d8 via 0x005ab680; 0x005aba02..0x005aba31 scales +0x1d8 by 56.0 / hFOV_radians
@@ -145,14 +140,14 @@ def _dial_section(name: str, version: int, parts: dict[str, list]) -> carbin.Sec
 #   and DSF cockpit look-at (0x005b6324..0x005b63a0, p434 = eye.y) look horizontally
 #   (0.0 deg pitch, eye-relative y = 0, screen v = 0.5); keeping every bezel corner at
 #   y <= 0 guarantees pods stay below the horizon and off the roof/windscreen header.
-DSF_HFOV_DEG = 70.0
-DSF_SPEED_HFOV_DEG = 100.0
+DSF_HFOV_DEG = exe_default(436)
+DSF_SPEED_HFOV_DEG = exe_default(540)
 DSF_ASPECT = 16.0 / 9.0
+VANILLA_ASPECTS = (DSF_ASPECT, 4.0 / 3.0)
 DSF_NEAR_BASE = 0.0035
 DSF_NEAR_FOV_SCALE = 56.0
 DSF_NEAR_CLIP = DSF_NEAR_BASE * (DSF_NEAR_FOV_SCALE / math.radians(DSF_HFOV_DEG))
 _TAN_HFOV_HALF = math.tan(math.radians(DSF_HFOV_DEG / 2.0))
-_TAN_VFOV_HALF = _TAN_HFOV_HALF / DSF_ASPECT
 _SPEED_FOV_SCALE = _TAN_HFOV_HALF / math.tan(math.radians(DSF_SPEED_HFOV_DEG / 2.0))
 
 # DSF's single-player driving HUD rectangles on the 1280 x 720 canvas, normalised to
@@ -211,22 +206,74 @@ POD_COWL_BASE_FRAC = 0.25  # TODO(fit, #505): bottom fraction of an open-cockpit
 COWL_SECTIONS = re.compile(r"^(hood|a_pillar)", re.I)
 
 
-def project_uv(rays):
-    """Project Forza-space eye-relative vectors/rays (N, 3) into DSF's rest 16:9 screen
-    coordinates (u, v) in [0, 1] x [0, 1] (Forza looks along -z, +x right, +y up)."""
+@dataclass(frozen=True)
+class PodCamera:
+    """Straight-ahead DriverEye. Angles in radians, travel in Forza metres."""
+
+    rest: float = math.radians(DSF_HFOV_DEG)
+    speed: float = math.radians(DSF_SPEED_HFOV_DEG)
+    advance: float = exe_default(542)
+
+    @classmethod
+    def from_vo3d(cls, data: bytes) -> PodCamera:
+        v = VO3D.parse(data)
+        return cls(math.radians(v.get(436)), math.radians(v.get(540)), v.get(542))
+
+    def max_half_width(self, depth: float) -> float:
+        """Upper bound on D(s) tan(H(s)/2), tight to roundoff. See research/cockpit.md."""
+        delta = self.speed - self.rest
+        travel = self.advance
+
+        def slope(s):
+            # Sign of the derivative. This numerator has derivative -travel * delta * (1 + cos H).
+            return delta * (depth - travel * s) - travel * math.sin(self.rest + delta * s)
+
+        if slope(0) <= 0:
+            return depth * math.tan(self.rest / 2)
+        if slope(1) >= 0:
+            return (depth - travel) * math.tan(self.speed / 2)
+        lo, hi = 0.0, 1.0
+        while lo < (mid := (lo + hi) / 2) < hi:
+            if slope(mid) > 0:
+                lo = mid
+            else:
+                hi = mid
+        # Bracket the peak from above with the larger of each factor on [lo, hi].
+        return (depth - travel * lo) * math.tan((self.rest + delta * hi) / 2)
+
+
+_DEFAULT_CAMERA = PodCamera()
+
+
+def _pod_camera(source: bytes | Path | None, name: str) -> PodCamera:
+    """Evaluate only for wheel displays. Host-free ports replace the template's
+    camera during post-conversion handling. Use that same synthesis here. Hub
+    offsets only re-anchor the chassis and never enter p436/p540/p542."""
+    if source is None:
+        return _DEFAULT_CAMERA
+    if isinstance(source, Path):
+        from dsfforza.build import handling_dsf
+
+        params, _ = handling_dsf.synthesize_vo3d(name, [source], hub_y=0, axle_mid=0, log=lambda _: None)
+        source = VO3D(0, params).build()
+    return PodCamera.from_vo3d(source)
+
+
+def project_uv(rays, *, aspect=DSF_ASPECT, hfov=_DEFAULT_CAMERA.rest, advance=0.0):
+    """Forza eye-relative points (N, 3) to normalised screen coordinates (-z forward)."""
     import numpy as np
 
     arr = np.asarray(rays, dtype=np.float64)
-    fwd = -arr[:, 2]
-    ok = fwd > 1e-6
-    safe_fwd = np.where(ok, fwd, 1.0)
-    u = np.where(ok, 0.5 + 0.5 * (arr[:, 0] / safe_fwd) / _TAN_HFOV_HALF, -1.0)
-    v = np.where(ok, 0.5 - 0.5 * (arr[:, 1] / safe_fwd) / _TAN_VFOV_HALF, -1.0)
+    depth = -arr[:, 2] - advance
+    ok = depth > 0
+    width = 2 * np.where(ok, depth, 1.0) * math.tan(hfov / 2)
+    u = np.where(ok, 0.5 + arr[:, 0] / width, -1.0)
+    v = np.where(ok, 0.5 - aspect * arr[:, 1] / width, -1.0)
     return u, v
 
 
 def in_hud(u, v):
-    """True where normalised 16:9 screen coordinates (u, v) fall inside any HUD_RECTS box."""
+    """True where normalised screen coordinates (u, v) fall inside any HUD_RECTS box."""
     import numpy as np
 
     u_arr = np.asarray(u, dtype=np.float64)
@@ -238,7 +285,7 @@ def in_hud(u, v):
 
 
 def in_hud_swept(u, v):
-    """True where rest-FOV coordinates `(u, v)` sweep through any HUD_RECTS box as DSF's
+    """Fixed-eye diagnostic only. True where rest-FOV coordinates `(u, v)` sweep through any HUD_RECTS box as DSF's
     cockpit hFOV widens from DSF_HFOV_DEG (70 deg) to DSF_SPEED_HFOV_DEG (100 deg) with
     speed (exact 1D slab test over scale s in [_SPEED_FOV_SCALE, 1.0])."""
     import numpy as np
@@ -317,15 +364,32 @@ def _quad_hits_hud(cu, cv) -> bool:
     return _poly_hits_hud(np.stack((cu, cv), axis=-1))
 
 
-def _quad_hits_hud_swept(cu, cv) -> bool:
-    """True if the projected bezel quad `(cu, cv)` intersects any HUD_RECTS box at any
-    cockpit hFOV in [DSF_HFOV_DEG, DSF_SPEED_HFOV_DEG] (70..100 deg). Because homothety
-    about (0.5, 0.5) over a closed scale interval is convex, the exact swept region is the
-    convex hull of the 70-deg and 100-deg quad corners."""
-    pts = [(cu[i], cv[i]) for i in range(4)] + [
-        (0.5 + _SPEED_FOV_SCALE * (cu[i] - 0.5), 0.5 + _SPEED_FOV_SCALE * (cv[i] - 0.5)) for i in range(4)
-    ]
-    return _poly_hits_hud(_convex_hull_2d(pts))
+def _camera_clear(corners, camera: PodCamera, *, hud: bool) -> bool:
+    """Test a bezel over the whole speed interval. D*H is concave and D*tan(H/2)
+    has no interior minimum (PodCamera.max_half_width), so endpoint tests suffice
+    for near and viewport. 16:9 is tighter vertically, with identical horizontal bounds."""
+    import numpy as np
+
+    depth = -corners[:, 2]
+    end = depth - camera.advance
+    if (np.minimum(depth * camera.rest, end * camera.speed) < DSF_NEAR_BASE * DSF_NEAR_FOV_SCALE).any():
+        return False
+    outer = np.minimum(depth * math.tan(camera.rest / 2), end * math.tan(camera.speed / 2))
+    if (np.maximum(abs(corners[:, 0]), DSF_ASPECT * abs(corners[:, 1])) > outer).any():
+        return False
+    if not hud:
+        return True
+
+    # The top edge of the highest HUD rectangle is the same in either aspect.
+    if np.all(-DSF_ASPECT * corners[:, 1] < (2 * min(r[2] for r in HUD_RECTS) - 1) * outer):
+        return True
+    # Each corner stays on its own radial segment, including any interior
+    # turnaround. Their hull contains every projected quad by convexity. It
+    # can conservatively include points reached at different times on a tilted face.
+    inner = np.array([camera.max_half_width(float(d)) for d in depth])
+    offsets = corners[:, :2] / (2 * np.stack((outer, inner))[:, :, None])
+    hull = _convex_hull_2d(offsets.reshape(-1, 2))
+    return not any(_poly_hits_hud(0.5 + hull * (1, -aspect)) for aspect in VANILLA_ASPECTS)
 
 
 def rim_grips(wheel: Wheel) -> list[tuple]:
@@ -394,6 +458,7 @@ def _is_open_cockpit(static: dict, eye) -> bool:
 
 @dataclass
 class _PodView:
+    camera: PodCamera
     rays: object  # (res*res, 3) unit rays
     hit: object  # (res, res) bool
     bad: object  # (res, res) bool
@@ -603,6 +668,7 @@ def _prepare_pod_view(
     cowl: bool = False,
     hud: bool = True,
     hands: bool = True,
+    camera: PodCamera = _DEFAULT_CAMERA,
 ) -> _PodView | None:
     import numpy as np
 
@@ -630,19 +696,21 @@ def _prepare_pod_view(
     # Open-cockpit candidate centres stay at or aft of the cabin tub's own front bulkhead
     # (-hits[:, 2] <= z_cap), separating the cowl from the outer nose; closed cockpits
     # already flag exterior sections as bad so every non-bad surface is cabin geometry.
-    centre_far = (-hits[:, 2] > z_cap) if cowl else np.zeros(res * res, dtype=bool)
+    excluded_centres = (-hits[:, 2] > z_cap) if cowl else np.zeros(res * res, dtype=bool)
     bad = (~hit & (not cowl)) | (hit & ((ids < 0) | flags[np.maximum(ids, 0)]))
     bad |= _disc_mask(rays, eye, wheel.centre, wheel.axis, wheel.radius + POD_WHEEL_CLEAR)
-    u_pix, v_pix = project_uv(rays)
+    u_pix, v_pix = project_uv(rays, hfov=camera.rest)
     bad |= (u_pix < 0.0) | (u_pix > 1.0) | (v_pix < 0.0) | (v_pix > 1.0)
+    # Rays have no placement depth. Only reject centres at rest here, then
+    # test the entire finite bezel at its actual depth in _camera_clear.
     if hud:
-        bad |= in_hud_swept(u_pix, v_pix)
+        excluded_centres |= in_hud(u_pix, v_pix) | in_hud(u_pix, 0.5 + (v_pix - 0.5) * VANILLA_ASPECTS[1] / DSF_ASPECT)
     for g in gauges.values():
         reach = max((math.dist(p, g.pivot) for p in section_points(g.rest)), default=0.0)
         bad |= _disc_mask(rays, eye, g.pivot, g.normal, reach)
     bad_2d = bad.reshape(res, res)
     hit_2d = hit.reshape(res, res)
-    centre_far_2d = centre_far.reshape(res, res)
+    excluded_centres_2d = excluded_centres.reshape(res, res)
     hits_3d = hits.reshape(res, res, 3)
     ids_2d = ids.reshape(res, res)
 
@@ -663,10 +731,10 @@ def _prepare_pod_view(
                 (float(score[y, x]), int(x), int(y))
                 for y in pix
                 for x in pix
-                if hit_2d[y, x] and not centre_far_2d[y, x] and not bad_2d[y, x] and not low[y, x]
+                if hit_2d[y, x] and not excluded_centres_2d[y, x] and not bad_2d[y, x] and not low[y, x]
             )
         )
-    return _PodView(rays, hit_2d, bad_2d, hits_3d, ids_2d, tris_rel, tile_grid, z_cap, candidates)
+    return _PodView(camera, rays, hit_2d, bad_2d, hits_3d, ids_2d, tris_rel, tile_grid, z_cap, candidates)
 
 
 def _pod_quad_support(view: _PodView, n_vec, px, py, s: float, *, cowl: bool):
@@ -715,13 +783,12 @@ def _pod_quad_support(view: _PodView, n_vec, px, py, s: float, *, cowl: bool):
 def _fits_pod(view: _PodView, n, s: float, size_fn, *, cowl: bool, hud: bool):
     """Test whether a pod centred on unit ray `n` at distance `s` (with display size
     `size_fn(s) -> (w, h)`) fits inside DSF's 16:9 frustum, below the level eye horizon
-    (y <= 0), past DSF_NEAR_CLIP, clear of all `view.bad` pixels and HUD_RECTS across the
-    full 70..100 deg speed-FOV range (exact swept convex-hull SAT), and clears all exact
-    frustum-clipped support triangles by POD_SCREEN_LIFT within POD_DEPTH. Returns
+    (y <= 0), clear of all `view.bad` pixels and both vanilla HUDs across the
+    translated speed sweep, and clear of exact frustum-clipped support triangles by POD_SCREEN_LIFT within POD_DEPTH. Returns
     `(front, back, w, h)` or None."""
     import numpy as np
 
-    if s < DSF_NEAR_CLIP:
+    if s < DSF_NEAR_BASE * DSF_NEAR_FOV_SCALE / view.camera.rest:
         return None
     half = POD_RESOLUTION / 2
     n_vec = np.array(n, dtype=np.float64)
@@ -729,7 +796,7 @@ def _fits_pod(view: _PodView, n, s: float, size_fn, *, cowl: bool, hud: bool):
     right = np.array(_cross(tuple(n_vec), up_t), dtype=np.float64)
     up = np.array(up_t, dtype=np.float64)
     for _ in range(5):
-        if s < DSF_NEAR_CLIP or (cowl and -(n_vec[2] * s) > view.z_cap):
+        if cowl and -(n_vec[2] * s) > view.z_cap:
             return None
         w, h = size_fn(s)
         hw, hh = w / 2 + POD_BEZEL, h / 2 + POD_BEZEL
@@ -739,12 +806,7 @@ def _fits_pod(view: _PodView, n, s: float, size_fn, *, cowl: bool, hud: bool):
         if (corners[:, 1] > 0.0).any():
             return None
         pz = -corners[:, 2]
-        if (pz < DSF_NEAR_CLIP).any():
-            return None
-        cu, cv = project_uv(corners)
-        if (cu < 0.0).any() or (cu > 1.0).any() or (cv < 0.0).any() or (cv > 1.0).any():
-            return None
-        if hud and _quad_hits_hud_swept(cu, cv):
+        if not _camera_clear(corners, view.camera, hud=hud):
             return None
         px = half + half * corners[:, 0] / pz
         py = half - half * corners[:, 1] / pz
@@ -843,6 +905,7 @@ def pod_display(
     name: str = "dsf_dial_panel",
     hud: bool = True,
     hands: bool = True,
+    camera: PodCamera = _DEFAULT_CAMERA,
 ):
     """A virtual display for a moved steering-wheel display, nearest the point just above
     the steering wheel's rim, in front of the dashboard and facing the eye.
@@ -852,8 +915,8 @@ def pod_display(
     or descending over `alpha = k / POD_ALPHA_STEPS` so non-monotonic feasible islands
     are not skipped; a tilted source display has slightly smaller true foreshortened
     angular extent) or by explicit `sizes` ((width, height) in m, largest first). Every
-    bezel corner must stay inside DSF's 70-deg 16:9 camera frustum and past
-    DSF_NEAR_CLIP (0.1604 m), and every pixel/quad must clear the wheel rim + fist
+    bezel corner must stay inside both vanilla frusta including the active near
+    plane throughout the speed sweep. The pod must clear the wheel rim + fist
     overhang (POD_WHEEL_CLEAR), Forza's own gauges/displays, DSF's posed 3D cockpit arms
     (`hands`), and DSF's HUD (`hud`, HUD_RECTS).
 
@@ -863,7 +926,16 @@ def pod_display(
     Returns (Display, housing section, report) or (None, None, report)."""
     _validate_pod_inputs(eye, wheel, sizes, angular_size)
     view = _prepare_pod_view(
-        static, eye, wheel, gauges, sight_sections=sight_sections, avoid=avoid, cowl=cowl, hud=hud, hands=hands
+        static,
+        eye,
+        wheel,
+        gauges,
+        sight_sections=sight_sections,
+        avoid=avoid,
+        cowl=cowl,
+        hud=hud,
+        hands=hands,
+        camera=camera,
     )
     if view is None:
         return None, None, {"virtual_display": "nothing in view"}
@@ -976,7 +1048,17 @@ WHEEL_DISPLAY_LIFT = POD_QUANT_GUARD  # m: 4/4096 m DSF vertex quantisation guar
 DASH_PANEL = "dsf_dash_panel"  # the housing of a moved wheel display (pod_display name)
 
 
-def wheel_display_pod(static: dict, eye, wheel: Wheel, gauges: dict, version: int, sight_sections=None) -> tuple:
+def wheel_display_pod(
+    static: dict,
+    eye,
+    wheel: Wheel,
+    gauges: dict,
+    version: int,
+    sight_sections=None,
+    *,
+    pod_source: bytes | Path | None = None,
+    name: str = "",
+) -> tuple:
     """The steering wheel's digital displays (display_patches(on_wheel=True)) moved onto a
     virtual display in view (pod_display: on the dashboard, or on an open cockpit's cowl),
     so the dash scene can be drawn on them live. DSF's digital dials can't follow the
@@ -1013,6 +1095,7 @@ def wheel_display_pod(static: dict, eye, wheel: Wheel, gauges: dict, version: in
         sight_sections,
         angular_size=(w, h, d0),
         name=DASH_PANEL,
+        camera=_pod_camera(pod_source, name),
     )
     if d is None:
         return [], None, report
@@ -1049,6 +1132,7 @@ def digital_displays(
     sight_sections=None,
     *,
     hd_dash: bool = False,
+    pod_source: bytes | Path | None = None,
 ) -> tuple:
     """The car's dash scene (folder/digitalgauge, formats/anark.py; shared textures and
     fonts in <cache>/<game>/dash_media) drawn live on its digital displays
@@ -1075,7 +1159,9 @@ def digital_displays(
     patches = display_patches(static, eye)
     extra, moved = {}, {}
     if not patches and wheel is not None and not {"speed", "tach"} <= set(gauges or {}):
-        patches, housing, moved = wheel_display_pod(static, eye, wheel, gauges or {}, version, sight_sections)
+        patches, housing, moved = wheel_display_pod(
+            static, eye, wheel, gauges or {}, version, sight_sections, pod_source=pod_source, name=folder.name
+        )
         if housing is not None:
             extra[housing.name] = housing
     if not patches:

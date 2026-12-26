@@ -1974,49 +1974,58 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
    eye_point(anchor, ov.eye_offset)`) to `digital_displays` -> `wheel_display_pod`,
    matching VO3D `p430..p435`. Dead `POD_SIZES` (left over from removed virtual
    dials, #633) is removed.
-2. **Camera projection, frustum, speed-FOV sweep, vanilla 4:3, and active cockpit
-   near clip (`DSF_HFOV_DEG`, `DSF_SPEED_HFOV_DEG`, `DSF_ASPECT`, `DSF_NEAR_CLIP`,
-   `project_uv`):**
-   - `Driver.exe` `0x005b7a57..0x005b89eb` interpolates cockpit hFOV from VO3D
-     `p436` (`70.0°` on 150/150 vanilla cars) to `p540` (`100.0°` on 149/150)
-     with speed; widening contracts `(u - 0.5, v - 0.5)` linearly toward
-     `(0.5, 0.5)` by `tan(35°) / tan(hFOV / 2) ∈ [0.587547, 1.0]`. Because a
-     right-dash pod sits outboard/above the bounded interior
-     `vehicle_brand_driving` badge at `70°`, widening previously pulled 7/31
-     pods (`AST_009_AMROne_11`, `MAZ_Furai_08`, `HON_33_Lola_11`, and the four
-     `NIS_*_GTR` racers) straight through the badge at `72–76°`.
-     `in_hud_swept` / `_quad_hits_hud_swept` (`_convex_hull_2d` + exact 2D SAT)
-     tests the exact swept trajectory of every candidate pixel and 4-corner
-     bezel quad over `s ∈ [tan(35°) / tan(50°), 1.0]`, cutting dynamic
-     speed-FOV (`70..100°`) HUD bezel crossings from `7/31 -> 0/31`.
-   - `0x005aba3e..0x005abab3` sets `P[0][0] = 1 / tan(hFOV / 2)` and
-     `P[1][1] = aspect / tan(hFOV / 2)` with 16:9 `0x00de50b0 = 16/9`
-     (`0x005ac2a0`); vanilla 4:3 (`0x00de408c = 4/3`) keeps the identical
-     `70.0..100.0°` hFOV and widens vFOV (`42.99..67.54° -> 55.41..81.20°`).
-     Omegame Menus Master (`0x008105cb..0x0081064a` & `0x0081259c..0x00812638`)
-     normalises the `1280×720` HUD by `1/1280` (`[0x00e1a8fc] = 0.00078125`)
-     and `1/720` (`[0x00dd6560] = 0.0013888889`) onto `[0, 1] × [0, 1]`.
-     Because `u_4:3 = u_16:9` and `v_4:3 = 0.5 + 0.75 * (v_16:9 - 0.5)` strictly
-     moves lower-half points (`v >= 0.5`) upward onto the same swept segment
-     `0.75 ∈ [0.587547, 1.0]`, any pod clearing `HUD_RECTS` across `70..100°`
-     at 16:9 mathematically clears both viewport and `HUD_RECTS` at vanilla 4:3
-     across `70..100°` (`0/31` crossings; verified across all 31 cars). Under
-     DSF Enhanced `[Ultrawide] FOVScaling=1` at 4:3 (`52.5°` / `60°` hFOV),
-     `19/31` and `13/31` faces still cross the narrowed viewport (down from
-     `21/31` and `17/31`; remains open under #505).
-   - Active cockpit near clip (`0x005b8b0c..0x005b8b38` + `0x005aba02..0x005aba31`):
-     calls `0x0049a2d0(1)` -> `0.0035` (`[0x00dda8c8]`), blends toward `0.0026`
-     (`[0x00dda8c4]`) by `0.5 * xmm7`, and writes camera `+0x1d8` via `0x005ab680`;
-     when `+0x205` is enabled (set by constructor `0x005abf31`), projection scales
-     `+0x1d8` by `56.0 / hFOV_radians` (`[0x00dda920]`). At rest (`70.0°`, zero
-     blend), `DSF_NEAR_CLIP = 0.0035 * (56.0 / radians(70)) = 0.160428 m`
-     (strictly furthest/worst-case; positive blend and higher-speed hFOV pull the
-     near plane closer, down to `~0.098 m`).
-   - Checking all 4 bezel corners in `[0, 1] × [0, 1]` and `-z >= 0.160428 m`
-     replaces `POD_SIDE_DEG` (`35°`), `POD_MAX_DEG` (`40°`), `POD_RANGE[0]`
-     (`0.3 m`), and `pz <= 0.05` (eliminating all 9 face / 9 bezel 16:9 viewport
-     crossings, including off-screen `PAN_11_LMP_03`, while recovering full
-     `1.00×` planar ratio on both `MAZ_16_B09_09` and `MAZ_16_B09_10`).
+2. **Straight-ahead camera and finite speed sweep (#505, confirmed-static).**
+   - In `Driver.exe` 1.04, `0x005b6660..0x005b6792` computes the clamped speed
+     fraction using `p541 × [0x00de37a0]` (0.44701925). `0x005b8927..0x005b895f`
+     smooths it into camera `+0x4c8` using `+0x4d0/+0x4d4`. `0x005b89bc` loads that same value `s`
+     into `xmm5` for both the FOV interpolation (`0x005b89d4..0x005b89eb`) and
+     the eye displacement (`0x005b8a3e..0x005b8b06`). The latter subtracts the
+     camera back axis (`+0x128`) times `[esi+0x34e8]` (`p542`), `xmm5` and
+     `1 − |look|` from the eye at `+0x138`. At zero look this advances the
+     eye along Forza −Z. The sign also agrees with the parked probes in the
+     speed-forward culling section above. This sweep covers straight-ahead
+     steady driving, excluding look, collision sway and transient camera effects.
+   - For rest-eye coordinates `(x,y,z)`, `0 ≤ s ≤ 1`, set `a = p542`,
+     `D = −z − a s`, `H = radians(p436) + s Δ`, `Δ = radians(p540 − p436)`,
+     `F = D tan(H/2)`. Projection (`0x005aba3e..0x005abab3`) gives
+     `u = 0.5 + x/(2F)`, `v = 0.5 − A y/(2F)`. All 150 vanilla VO3Ds have
+     `p436 = 70°`. Only Ford GT 189 has `p540 = 90°`, the other 149 have
+     `100°`. Travel is 125, 150, 175, 190, 200, 225, 250 or 275 mm
+     (4, 26, 40, 1, 67, 2, 9, 1 cars). Omitted fields take the executable
+     defaults 70°, 100°, 200 mm. Host-free handling replaces the template
+     after fitting. For wheel-only pods we run the same `synthesize_vo3d`
+     selection early (`cockpit_look` includes `p542`). Hub re-anchoring and
+     later Forza camera overlays do not change these three fields. Legacy
+     ports use the host VO3D.
+   - **Near and viewport.** Straight ahead, `0x005b8b0c..0x005b8b38` calls
+     `0x0049a2d0(1)` for `0.0035` (`0x00dda8c8`), with zero blend toward
+     `0.0026` (`0x00dda8c4`). `0x005ab680` writes camera `+0x1d8`.
+     With `+0x205` enabled (`0x005abf31`), `0x005aba02..0x005aba31` scales
+     by `56/H` (`0x00dda920`). Thus `D H ≥ 0.0035 × 56` (near 160.428 mm
+     at 70°, 112.300 mm at 100°). This product has second derivative
+     `−2aΔ ≤ 0`. For the viewport require `max(|x|, A|y|) ≤ F`.
+     `2 cos²(H/2) F′ = ΔD − a sin H`, whose right side has derivative
+     `−aΔ(1 + cos H) ≤ 0`. Both minima are at endpoints, even if a corner
+     reverses direction. Checking 16:9 bounds also contains 4:3.
+   - **HUD.** Vanilla `A = 16/9` (`0x00de50b0`) or `4/3` (`0x00de408c`) has
+     identical horizontal FOV. For 70° to 100°, vertical FOV widens from
+     42.995661° to 67.672748° or 55.412927° to 83.581657°. Menus Master
+     (`0x008105cb..0x0081064a`, `0x0081259c..0x00812638`) scales the canvas
+     by `1/1280` and `1/720` (`0x00e1a8fc`, `0x00dd6560`). At 4:3, u stays
+     fixed while `v = 0.5 + 0.75(v₁₆:₉ − 0.5)`. A clear (977, 600) at 16:9
+     becomes (977, 540) inside the badge. This differs from a fixed-eye FOV
+     change, which scales **both** offsets by as little as
+     `tan(35°)/tan(50°) = 0.587543887`.
+   - Each corner stays on a radial segment with its own depth. Its innermost
+     projection can occur **between** two clear endpoints. For a sign change
+     of `ΔD − a sin H`, bisect to adjacent floats and bound the maximum F
+     from above by `D(lo) tan(H(hi)/2)`. Otherwise the maximum is at an endpoint.
+     The convex hull of the four finite segments contains every instantaneous
+     projected quad, since all depths are positive. This is conservative on
+     tilted faces where neighbouring corners can reach extrema at different
+     speeds. `_camera_clear` tests this hull against the HUD at **each** aspect.
+     The search raster can reject a centre at rest, but a unit ray alone has
+     no placement depth and cannot veto a moving pod.
 3. **Exact driving HUD keep-out (`HUD_RECTS`, `in_hud`, `_quad_hits_hud`):**
    Decoded from `media/GUI_SinglePlayer.fchunk` `SDFF[0]` `SDF4` payload at `+0x20`
    (pointer base `SDFF[0]+0x34 = SDF4+0x14`, `1280×720` Omegame Menus Master
@@ -2042,12 +2051,8 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
      extended to right/bottom edges: `u ∈ [977.5/1280, 1]`, `v ∈ [576/720, 1]`.
    - Top-centre minimap (`2d_MiniMap_front` `@SDF4+0x380928`, `v < 0.27`) never
      intersects the lower dashboard (`v > 0.5`).
-   - `_quad_hits_hud` / `_quad_hits_hud_swept` run an exact 2D SAT intersection
-     test between the 4-corner bezel quad (and its swept `70..100°` convex hull
-     `_convex_hull_2d`) and every box in `HUD_RECTS` (eliminating sub-pixel
-     raster-centre misses), cutting rest-FOV HUD intersections (`18/19 -> 0/0`),
-     dynamic speed-FOV `70..100°` bezel intersections (`7 -> 0`), and vanilla
-     4:3 `70..100°` bezel intersections (`7 -> 0`).
+   - `_poly_hits_hud` uses the separating axis theorem on the finite
+     projected hull and each closed rectangle. Contact counts as overlap.
 4. **3D posed cockpit-arms keep-out & fist overhang (`cockpit/arms.py`,
    `POD_WHEEL_CLEAR = 0.0506 m`):** Measured from `skel_ica` (`UPCB+0x7e10`, 46
    joints, inverse-bind quaternion at `0x7e40 + j * 0x70 + 0x50` and translation
@@ -2127,7 +2132,57 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
      and marked `TODO(fit, #505)`: `POD_BEZEL` (`0.006`), `POD_DEPTH` (`0.15`),
      `POD_COWL_SUPPORT` (`0.5`), and `POD_COWL_BASE_FRAC` (`0.25`).
 
-**703-car non-stub cockpit roster survey (production merged FM4/DLC DB; 44 with
+**Translated camera survey (#505, `a2281db8`, offline).** Scanned the 719
+cached cockpit carbins (552 FM4 including DLC and 167 FH1) with the merged
+FM4 database. Of 44 steering-wheel displays, 13 also have dash displays.
+All 31 wheel-only cars placed without the under-HUD fallback before and
+after. Across the 719, default host-free handling gives 125/150/175/190/200/225
+mm of travel on 5/111/344/4/254/1 cars respectively (including the host
+fallback for Leaf and Roadster S without a stock combustion engine).
+The 31 pods use 150/175/200 mm on 13/16/2 cars. All 31 have 70° to 100° FOV.
+
+Reprojecting all four solver bezel corners at the parked and full-speed
+eyes gives the following signed minimum viewport margins on the 1280×720
+canvas. These five cars are limited horizontally at both aspects.
+
+| FM4 car | Travel mm | Rest px, before → after | Speed px, before → after |
+| --- | ---: | ---: | ---: |
+| `AST_007_AMRLola_09` | 150 | 4.55 → 42.12 | −37.07 → 34.71 |
+| `AST_6_AMRLola_11` | 150 | 0.20 → 40.28 | −45.72 → 31.56 |
+| `HON_33_Lola_11` | 150 | 18.92 → 68.15 | −143.34 → 4.36 |
+| `MAZ_16_B09_09` | 175 | 45.51 → 139.03 | −200.43 → 22.36 |
+| `MAZ_16_B09_10` | 175 | 97.08 → 163.10 | −87.99 → 28.39 |
+
+All five screens shrink. The other 26 placements including `PAN_11_LMP_03`
+are identical. At both vanilla aspects, viewport crossings drop from 5 to
+0 at speed and stay at 0 at rest. Minimum near clearance across the 31
+rises from 12.16 to 35.66 mm. At 16:9 both old Mazda bezels hit the HUD
+(2009 at `s = 1`, 2010 at `s = 0.9` despite two clear endpoints).
+Both aspect sweeps now clear every HUD rectangle, with no 4:3 hit before.
+The separate Enhanced 4:3 mod scales horizontal FOV to 52.5° through 75°
+(213.904 mm near at rest). In both sets of placements it clips 19 screen
+faces at rest and 15 at full speed. Re-solving with that extra projection
+reduced the angular size on 23 cars and forced `AUD_2_R10_08` into the
+under-HUD fallback, overlapping the vanilla 16:9 HUD at **both** endpoints.
+The shipped solver therefore checks only the two vanilla projections.
+
+**Cache-only build check.** `port_batch.common` calls `fm4_dlc.disable()`
+in this mode. The merged database still supplies DLC car data, but
+`handling_dsf.ranked_hosts` sees the disc-only default database. Travel
+changes for 56/719 cars, including two pods. `AUD_2_R15_11` (200 → 175 mm)
+keeps its placement. `HON_33_Lola_11` (150 → 175 mm) now needs a 20.2 × 19.8 mm
+screen. At speed the solver bezel clears by 0.14 px (was −328.40 px),
+the packed inset rim by 1.61 px and the live display by 28 px. The near
+margin goes from −6.48 to +58.23 mm. The same five placements change and
+all 31 clear both vanilla HUDs with either donor ranking.
+
+**Confirmed-runtime, 16:9.** `AST_6_AMRLola_11` in DriverEye with HUD,
+Ocean runs `ocean-20261226-222746` and `ocean-20261226-223507`, held at
+0, 85 and 165 mph by the probe. At the highest setting the right edge of
+the original readout runs off screen. The revised readout and both banks
+of shift lights fit. At rest the smaller screen is visible in the same view.
+
+**Earlier fixed-eye projection survey, 703 non-stub cockpits (production merged FM4/DLC DB; 44 with
 `digital_gauge` on `steering_wheel`, 31 wheel-only requiring pods — including DLC
 `AUD_2_R15_11` with its 5,500 rpm redline and speed+tach):**
 
@@ -2139,7 +2194,7 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
 | Active near-plane crossings (`-z < 0.1604 m`) | 0 | **0** | **0** |
 | Rest `70°` HUD intersections vs `HUD_RECTS` (face / bezel) | 18 / 19 | **0 / 0** | **0 / 0** |
 | Dynamic speed-FOV (`70–100°`) HUD bezel crossings | 18 | 7 | **0** |
-| Vanilla 4:3 (`70–100°` hFOV, `55.41–81.20°` vFOV) viewport / HUD crossings | 9 | 0 / 7 | **0 / 0** |
+| Vanilla 4:3 (`70–100°` hFOV, `55.41–83.58°` vFOV) viewport / HUD crossings | 9 | 0 / 7 | **0 / 0** |
 | Upper bezel above level eye horizon (`y > 0`) | 2 | 2 | **0** |
 | Dash/cowl triangles clipping in front of bezel (`clear < 0`) | — | 11 (max `17.7 mm`) | **0** (`+0.95..+1.39 mm`) |
 | DSF Enhanced 4:3 face crossings (`52.5°` / `60°` hFOV; open under #505) | 20 / 13 | 21 / 17 | **19 / 13** |
