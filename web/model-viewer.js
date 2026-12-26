@@ -1,20 +1,23 @@
-import { createRenderer } from "./model-renderer.js";
+import { createRenderer, garageView } from "./model-renderer.js";
 
 const presets = {
-  reset: [Math.PI / 4, Math.PI / 10],
-  front: [0, 0],
-  side: [Math.PI / 2, 0],
-  rear: [Math.PI, 0],
-  top: [0, Math.PI / 2],
+  reset: garageView,
+  front: { yaw: 0, pitch: 0 },
+  side: { yaw: Math.PI / 2, pitch: 0 },
+  rear: { yaw: Math.PI, pitch: 0 },
+  top: { yaw: 0, pitch: Math.PI / 2 },
 };
 const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
 
 function controls(canvas, dialog, renderer, signal) {
-  const view = { wire: false, colour: 0 };
+  const view = { wire: false, unlit: false, colour: 0 };
   let frame = 0;
   const pointers = new Map();
-  const wire = dialog.querySelector("[data-camera=wire]");
-  wire.setAttribute("aria-pressed", "false");
+  const toggles = {
+    wire: dialog.querySelector("[data-camera=wire]"),
+    unlit: dialog.querySelector("[data-camera=unlit]"),
+  };
+  for (const button of Object.values(toggles)) button.setAttribute("aria-pressed", "false");
   function redraw() {
     if (frame) return;
     frame = requestAnimationFrame(() => {
@@ -79,11 +82,11 @@ function controls(canvas, dialog, renderer, signal) {
   function action(name) {
     if (name === "in") return zoom(1.25);
     if (name === "out") return zoom(1 / 1.25);
-    if (name === "wire") {
-      view.wire = !view.wire;
-      wire.setAttribute("aria-pressed", String(view.wire));
+    if (Object.hasOwn(toggles, name)) {
+      view[name] = !view[name];
+      toggles[name].setAttribute("aria-pressed", String(view[name]));
     } else {
-      [view.yaw, view.pitch] = presets[name];
+      Object.assign(view, { lengths: undefined }, presets[name]);
       view.zoom = 1;
       view.pan = [0, 0];
     }
@@ -93,6 +96,14 @@ function controls(canvas, dialog, renderer, signal) {
     button.addEventListener("click", () => action(button.dataset.camera), { signal });
   });
   canvas.addEventListener("keydown", event => {
+    // Some layouts type brackets using AltGr or Option.
+    const bracket = event.key === "[" || event.key === "]";
+    if (event.metaKey || ((event.ctrlKey || event.altKey) && !(bracket && event.altKey))) return;
+    if (event.key.toLowerCase() === "u") {
+      event.preventDefault();
+      if (!event.repeat) action("unlit");
+      return;
+    }
     const step = Math.PI / 12;
     const keys = {
       ArrowLeft: () => orbit(-step, 0), ArrowRight: () => orbit(step, 0),

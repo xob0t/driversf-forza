@@ -355,7 +355,7 @@
     <dialog id="model-viewer" aria-labelledby="model-title">
       <header>
         <div>
-          <div class="model-label">Studio preview <span class="model-stats"></span></div>
+          <div class="model-label">3D preview <span class="model-stats"></span></div>
           <h2 id="model-title"></h2>
         </div>
         <form method="dialog"><button autofocus aria-label="Close model viewer">&times;</button></form>
@@ -376,6 +376,8 @@
           <button data-camera="top">Top</button>
         </div>
         <div role="group" aria-label="Inspection tools">
+          <button data-camera="unlit" aria-pressed="false" aria-keyshortcuts="U"
+                  title="Show base colours and textures without studio lighting (U)">Unlit</button>
           <button data-camera="wire" aria-pressed="false">Wireframe</button>
           <button data-camera="out" aria-label="Zoom out">&minus;</button>
           <button data-camera="in" aria-label="Zoom in">+</button>

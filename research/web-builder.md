@@ -522,9 +522,14 @@ studio paint/metallic response unless the decal specifies its own. No
 geometry or texture upload is needed. Cars without a palette retain the
 existing garage fallback.
 
-The screen camera uses a 30 degree vertical field of view and projects
-the eight bounding-box corners to fit the canvas. These are inspection
-controls. Nothing is written to the package or game camera. The WebGL
+Opening the viewer or resetting it uses the same front-right camera as
+`gui_assets.render_car` (`car_render.VANILLA_CAMERA`). The viewer's yaw
+increases towards +X, so it negates the garage yaw. The eye stays 1.3
+car lengths from the bounds centre. Fit the eight corners to the canvas
+by adjusting focal length, preserving the eye direction and perspective
+on narrow displays. The front, side, rear and top inspection presets use
+a 30 degree vertical field of view and fit by distance. Nothing is
+written to the package or game camera. The WebGL
 shader uses the garage rig and material responses from
 `car_render.GARAGE_STUDIO`, `_environment`, `Paint.at` and `_shade_studio`.
 See [the studio validation](gui-assets.md#studio-search). The viewer
@@ -535,3 +540,13 @@ the Alfa 8C and Viper). There is no live
 lighting state, vehicle damage, driver, separate cockpit model or world
 reflection capture. Use [the Windows replay](headless.md) for a
 same-frame comparison with the game.
+
+**Unlit inspection.** Show the shader's decoded linear base through the
+sRGB transfer function alone. For paint use the swatch pigment `c2` at
+all angles. Keep the packed texture masks, decal blending, alpha tests
+and trim opacity. Exclude the sky term, lighting, highlights, studio
+grade and lens reflection pass. Glass keeps the same transmission as
+face-on studio glass (`Shading.f0` and the green channel of `GLASS_TINT`).
+Lens multiplication keeps the sRGB power approximation without studio
+gamma. This is a viewer diagnostic. Shading baked into texture pixels
+remains visible.
