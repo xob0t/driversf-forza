@@ -355,3 +355,48 @@ def test_vertex_pool_unpickle_legacy_state_tuples():
             assert legacy._items is None and len(legacy) == 3
             assert legacy[0].position == (1.0, 2.0, 3.0)
             assert legacy._reads == 1
+
+
+def test_read_header_wheel_axis_fm4_and_fh1():
+    for version, o_ax in ((2, 0x238), (3, 0x23C)):
+        buf = bytearray(0x260)
+        struct.pack_into(">4f", buf, o_ax, 0.0, 0.277227, 0.960804, 0.0)
+        ax = carbin.read_header_wheel_axis(bytes(buf), version)
+        assert ax is not None
+        assert abs(math.sqrt(sum(c * c for c in ax)) - 1.0) < 1e-12
+        assert math.dist(ax, (0.0, 0.277227, 0.960804)) < 1e-5
+
+        # Slightly unnormalized (~1.01) is accepted and normalized to unit length.
+        buf_s = bytearray(0x260)
+        struct.pack_into(">4f", buf_s, o_ax, 0.0, 0.277227 * 1.02, 0.960804 * 1.02, 0.0)
+        ax_s = carbin.read_header_wheel_axis(bytes(buf_s), version)
+        assert ax_s is not None and abs(math.sqrt(sum(c * c for c in ax_s)) - 1.0) < 1e-12
+
+        # Reject zero vector, non-unit length, non-zero w, NaN/Inf, wrong version, short header.
+        for bad in (
+            (0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.3, 0.4, 0.0),
+            (0.0, 1.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0, 1.0),
+            (float("nan"), 0.0, 1.0, 0.0),
+            (0.0, float("inf"), 1.0, 0.0),
+        ):
+            b = bytearray(0x260)
+            struct.pack_into(">4f", b, o_ax, *bad)
+            assert carbin.read_header_wheel_axis(bytes(b), version) is None, bad
+
+        assert carbin.read_header_wheel_axis(bytes(buf), version, header_end=o_ax + 12) is None
+        assert carbin.read_header_wheel_axis(bytes(buf), 1) is None
+
+    # parse_full populates steering_wheel_position and steering_wheel_axis from a >=0x260 header.
+    hdr = bytearray(0x260)
+    struct.pack_into(">I", hdr, 0, 5)
+    struct.pack_into(">4f", hdr, 0x22C, 0.2496, 0.7465, -0.1853, 0.0)
+    struct.pack_into(">4f", hdr, 0x23C, 0.0, 0.277227, 0.960804, 0.0)
+    data = bytes(hdr) + _u32(1) + _section("steering_wheel", 3, 0, BOX) + _u32(1, 0, 1, 0, 1, 0)
+    res = carbin.parse_full(data)
+    assert res.complete
+    assert res.steering_wheel_position is not None
+    assert math.dist(res.steering_wheel_position, (0.2496, 0.7465, -0.1853)) < 1e-4
+    assert res.steering_wheel_axis is not None
+    assert math.dist(res.steering_wheel_axis, (0.0, 0.277227, 0.960804)) < 1e-5
