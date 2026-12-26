@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import struct
 import zipfile
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from PIL import Image
@@ -31,13 +31,18 @@ from dsfforza.build import (
 from dsfforza.convert import fh4 as scene_data
 from dsfforza.convert import fh4_sound
 from dsfforza.convert import forza_materials as fm
-from dsfforza.convert.fh4 import SIZE, Spec, member, palette, read_car, reader, scene_file
+from dsfforza.convert.fh4 import SIZE, member, palette, read_car, reader, scene_file
 from dsfforza.formats import fh4_db
 from dsfforza.formats.chnk import read_chunk, write_chunk
 from dsfforza.game import game_paths
 from dsfforza.game import gui_assets as gui
 
 SPOOL = 1  # single new model in the standalone merged archive
+
+
+@dataclass(frozen=True)
+class Spec(scene_data.Spec):
+    host_free: bool = False
 
 
 def _stock_inputs(database, spec):
@@ -61,8 +66,9 @@ def powertrain(database, spec):
     return _stock_inputs(database, spec)[0]
 
 
-def _port_car_args(dsf: Path, dest: Path, spec, *, physics) -> object:
-    """Build `port_car` args for FH4's donor-host pipeline (`spec.host`, `host_free=False`)."""
+def _port_car_args(dsf: Path, dest: Path, spec, *, physics, host_free: bool | None = None) -> object:
+    """Build `port_car` args for FH4 (`host_free` defaults to `spec.host_free`)."""
+    use_host_free = bool(getattr(spec, "host_free", False)) if host_free is None else bool(host_free)
     args = port_car.build_parser().parse_args(
         [
             "--dsf",
@@ -73,6 +79,7 @@ def _port_car_args(dsf: Path, dest: Path, spec, *, physics) -> object:
             spec.media,
             "--host",
             str(spec.host),
+            *(["--host-free"] if use_host_free else ["--legacy-host"]),
             "--vehicle-buffer",
             *([] if physics else ["--no-handling", "--no-forza-sound"]),
             "--damage",
@@ -85,6 +92,34 @@ def _port_car_args(dsf: Path, dest: Path, spec, *, physics) -> object:
     if physics:
         args.handling = "fh4"
     return args
+
+
+def _write_lua(out: Path, spec, report: dict) -> None:
+    car_entry = {
+        "host": spec.host,
+        "spool_id": SPOOL,
+        "media": spec.media,
+        "name": spec.display,
+        "make": spec.make,
+        "model": spec.model,
+        "year": spec.year,
+        "game": "FH4",
+        "handling": report.get("handling"),
+        **({"vehicle_stats": report["vehicle_stats"]} if report.get("vehicle_stats") else {}),
+    }
+    (out / "dngvehicles.lua").write_text(
+        port_car.lua_snippet({"archive": "dngvehicles.sp", "cars": [car_entry]}),
+        encoding="utf-8",
+    )
+
+
+def _host_free_info(spec, database, car, dims):
+    info = host_select.forza_info(
+        spec.media, {"FH4": database} if database else {}, "FH4", car=car if dims is not None else None, dims=dims
+    )
+    if info.year is None:
+        info.year = spec.year
+    return info
 
 
 def run(cars, out, spec, database=None, *, previews=True):
@@ -100,7 +135,8 @@ def run(cars, out, spec, database=None, *, previews=True):
     print({s.name: sum(len(m.indices) // 3 for m in s.subsections if m.lod == 1) for s in car.sections})
     dsf = game_paths.vanilla(None)
     dest = out / "dngvehicles.sp"
-    args = _port_car_args(dsf, dest, spec, physics=physics)
+    effective_host_free = bool(getattr(spec, "host_free", False)) and getattr(dims, "middle_axle", None) is None
+    args = _port_car_args(dsf, dest, spec, physics=physics, host_free=effective_host_free)
     if physics:
         args.forza_sound_dir = out / "sound" if previews else None
     chunk = work / (spec.media + ".chnk")
@@ -108,6 +144,7 @@ def run(cars, out, spec, database=None, *, previews=True):
         root = read_chunk(stream, 0)
         entries = root.entries
         limits = port_car.build_limits(stream, entries, args)
+        info = _host_free_info(spec, database, car, dims) if effective_host_free else None
         plan, reason = (
             fh4_sound.plan(stream, entries, dsf, cars, database, spec.media, physics.redline)
             if physics
@@ -128,6 +165,7 @@ def run(cars, out, spec, database=None, *, previews=True):
                 forza_sound=plan,
                 forza_sound_report=reason,
                 game="FH4",
+                info=info,
             )
         if sheets.private_gauge is not None:
             from dsfforza.build import fh4_dial_art
@@ -151,7 +189,8 @@ def run(cars, out, spec, database=None, *, previews=True):
         (out / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
         if missing:
             print("Incomplete FH4 lamp mapping:", ", ".join(missing))
-        if physics and report.get("handling", {}).get("source") != "dsf":
+        expected_handling = "dsf-synth" if effective_host_free else "dsf"
+        if physics and report.get("handling", {}).get("source") != expected_handling:
             raise ValueError(f"{spec.media}: could not apply FH4 handling. See report.json")
         if not lamps or not report.get("cockpit", {}).get("interior"):
             raise ValueError("No mapped lamps or driver interior. See report.json")
@@ -163,7 +202,8 @@ def run(cars, out, spec, database=None, *, previews=True):
             raise ValueError("No manufacturer palette installed")
         with chunk.open("wb") as handle:
             write_chunk(handle, stream, clones, root.version)
-        port_car.clone_vehicle.register_clones(stream, entries, clones, spec.host, SPOOL)
+        vsct = port_car.vsct_spec_from_dict(report.get("vsct"))
+        port_car.clone_vehicle.register_clones(stream, entries, clones, spec.host, SPOOL, vsct=vsct)
         memo = {}
         version = port_car.vehicle_spool.output_version(entries, memo, merged=True)
         with dest.open("wb") as handle:
@@ -172,27 +212,7 @@ def run(cars, out, spec, database=None, *, previews=True):
     print(text)
     if not ok:
         raise ValueError("Archive lint failed")
-    (out / "dngvehicles.lua").write_text(
-        port_car.lua_snippet(
-            {
-                "archive": "dngvehicles.sp",
-                "cars": [
-                    {
-                        "host": spec.host,
-                        "spool_id": SPOOL,
-                        "media": spec.media,
-                        "name": spec.display,
-                        "make": spec.make,
-                        "model": spec.model,
-                        "year": spec.year,
-                        "game": "FH4",
-                        "handling": report.get("handling"),
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_lua(out, spec, report)
     return chunk, dsf, report.get("handling", {}).get("bars", {})
 
 
@@ -347,8 +367,8 @@ def images(out, backdrop, spec, game_emblem):
     return images
 
 
-def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off"):
-    model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf)
+def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off", vsct=None, vehicle_stats=None):
+    model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf, vsct_override=vsct)
     # build_package() already holds an outer jobpool slot; nested parallel compression would
     # acquire extra slots and deadlock full fleet runs (#1070).
     raw = car_compression.compress_car_sp(raw, compression, parallel=False)
@@ -369,8 +389,9 @@ def package(chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="
         },
         "requires": [*dsfcar.PIPELINE_REQUIRES, "hud.multi_emblem", *dsfcar.shader_requirements(raw)],
     }
-    if bars:
-        manifest["garage"] = {k.lower(): v for k, v in bars.items() if k.lower() in dsfcar.GARAGE_KEYS}
+    garage = dsfcar._garage_manifest_fields({"handling": {"bars": bars}, "vehicle_stats": vehicle_stats})
+    if garage:
+        manifest["garage"] = garage
     path = out / "packages" / (key + ".dsfcar")
     dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem))
     errors = dsfcar.validate(path)
@@ -466,34 +487,63 @@ def _metadata(args, media, ordinal):
         return make, model, year, tyre, rear, compound, provenance
 
 
-def _host(scene, media, database, requested):
+def _scene_spindles(scene, media) -> set[str] | None:
+    if scene is None or not hasattr(scene, "part_wheels"):
+        return None
+    spindles = {scene_data.spindle(m.bone_name) for m in scene.part_wheels.models}
+    ends = {"spindleLF", "spindleRF", "spindleLR", "spindleRR"}
+    if spindles not in (ends, ends | {"spindleLM", "spindleRM"}):
+        raise ValueError(f"{media}: unsupported spindles {sorted(spindles)}")
+    return spindles
+
+
+def _host(scene, media, database, requested, *, host_free: bool | None = None) -> tuple[int, bool]:
+    """Resolve `(host_id, use_host_free)` for one FH4 scene.
+
+    Matches `port_car` / `port_batch` semantics:
+    - 4-wheel scenes default to host-free pinned to `HOST_FREE_TEMPLATE_ID` (`266`).
+    - Explicit `requested` host without `host_free=True` uses legacy donor mode (`host_free=False`);
+      with `host_free=True` uses host-free against template `requested`.
+    - `host_free=False` (`--legacy-host`) runs per-car `host_select.rank(...)`.
+    - 6-wheel scenes (`len(spindles) == 6`) always fall back to legacy 6-wheel donor selection
+      because `hierarchy_gen.py` supports 4-wheel cars only.
+    """
+    if requested is not None and (type(requested) is not int or requested <= 0):
+        raise ValueError(f"{media}: expected a positive host ID")
+    if host_free is not None and type(host_free) is not bool:
+        raise ValueError(f"{media}: host_free must be a boolean")
+    spindles = _scene_spindles(scene, media)
+    is_six_wheel = spindles is not None and len(spindles) == 6
+    if is_six_wheel:
+        use_host_free = False
+    elif host_free is not None:
+        use_host_free = host_free
+    else:
+        use_host_free = requested is None
     if requested is not None:
-        if type(requested) is not int or requested <= 0:
-            raise ValueError(f"{media}: expected a positive host ID")
-        return requested
+        return requested, use_host_free
+    if use_host_free:
+        return port_car.HOST_FREE_TEMPLATE_ID, True
     if database is None:
         raise ValueError("Supply --host with manual tyre sizes")
     with fh4_db.connect(database) as db:
         if not fh4_db.has_powertrain(db):
             raise ValueError("Automatic host selection needs a full FH4 export or an explicit --host")
-    spindles = {scene_data.spindle(m.bone_name) for m in scene.part_wheels.models}
-    ends = {"spindleLF", "spindleRF", "spindleLR", "spindleRR"}
-    if spindles not in (ends, ends | {"spindleLM", "spindleRM"}):
-        raise ValueError(f"{media}: unsupported spindles {sorted(spindles)}")
+    wheel_count = len(spindles) if spindles is not None else 4
     # The disc host survey lists a six-wheel hierarchy as a problem for
     # four-wheel ports. FH4 has the matching middle axle (entry.patch_hubs).
     hosts = []
     for host in host_select.survey():
-        if host.get("wheels") != len(spindles):
+        if host.get("wheels") != wheel_count:
             continue
-        if len(spindles) == 6 and host["problems"] == ["6 wheels"]:
+        if wheel_count == 6 and host["problems"] == ["6 wheels"]:
             host = host | {"problems": []}
         hosts.append(host)
     info = host_select.forza_info(media, {"FH4": database}, "FH4")
     ranked = host_select.rank(info, hosts)
     if not ranked or ranked[0].excluded:
-        raise ValueError(f"{media}: no compatible host with {len(spindles)} wheel positions")
-    return ranked[0].id
+        raise ValueError(f"{media}: no compatible host with {wheel_count} wheel positions")
+    return ranked[0].id, False
 
 
 def _player_scene(scene):
@@ -513,6 +563,14 @@ def _selections(args):
     return [{"media": p.stem} for p in sorted(args.cars.glob("*.zip")) if p.stem.casefold() != "shared"]
 
 
+def _cli_host_free(args) -> bool | None:
+    if getattr(args, "legacy_host", False):
+        return False
+    if getattr(args, "_host_free_explicit", None) is True:
+        return True
+    return None
+
+
 def specification(args):
     path = _archive(args.cars, args.car)
     with zipfile.ZipFile(path) as z:
@@ -530,19 +588,21 @@ def specification(args):
         model, _ = _compound(args.cars, model, path.stem)
     if any(x is not None and (not math.isfinite(x) or x <= 0) for x in (args.speed_kmh, args.tach_rpm)):
         raise ValueError("Dial endpoints must be finite and positive")
+    host, use_host_free = _host(scene, path.stem, args.db, args.host, host_free=_cli_host_free(args))
     return Spec(
         path.stem,
         ordinal,
         make,
         display,
         year,
-        _host(scene, path.stem, args.db, args.host),
+        host,
         tyre,
         model,
         provenance,
         args.speed_kmh,
         args.tach_rpm,
         rear_tyre,
+        host_free=use_host_free,
     )
 
 
@@ -568,6 +628,8 @@ def fleet_specs(rows):
                 raise ValueError(f"Invalid tyre size for {spec.media}")
         if not all(type(v) is int and v > 0 for v in (spec.year, spec.ordinal, spec.host)):
             raise ValueError(f"Invalid year, ordinal or host for {spec.media}")
+        if type(spec.host_free) is not bool:
+            raise ValueError(f"Invalid host_free flag for {spec.media}")
         if not all(isinstance(v, str) and v.strip() for v in (spec.make, spec.model, spec.provenance)):
             raise ValueError(f"Missing name or provenance for {spec.media}")
         for v in (spec.speed_kmh, spec.tach_rpm):
@@ -577,7 +639,7 @@ def fleet_specs(rows):
     return specs
 
 
-def _stock_car(cars, ns, db, strings, database, row, *, skip_split_tyres, players_only):
+def _stock_car(cars, ns, db, strings, database, row, *, skip_split_tyres, players_only, host_free=None):
     path = _archive(cars, row.get("media"))
     with zipfile.ZipFile(path) as z, contextlib.redirect_stdout(io.StringIO()) as warnings:
         scene = scene_file(ns, z, path.stem)
@@ -591,19 +653,22 @@ def _stock_car(cars, ns, db, strings, database, row, *, skip_split_tyres, player
     make, model, short = strings.names(car)
     year, front, rear, compound = fh4_db.dimensions(db, car)
     model_name, split = _compound(cars, compound, path.stem)
+    requested_hf = host_free if host_free is not None else row.get("host_free")
+    host, use_host_free = _host(scene, path.stem, database, row.get("host"), host_free=requested_hf)
     spec = Spec(
         path.stem,
         ordinal,
         make,
         model,
         year,
-        _host(scene, path.stem, database, row.get("host")),
+        host,
         list(front),
         model_name,
         database.name + " + EN.zip",
         row.get("speed_kmh"),
         row.get("tach_rpm"),
         list(rear),
+        host_free=use_host_free,
     )
     report = {"media": path.stem, "model_short": short, "rows": fh4_db.source_rows(db, car)}
     if warnings.getvalue():
@@ -613,7 +678,7 @@ def _stock_car(cars, ns, db, strings, database, row, *, skip_split_tyres, player
     return asdict(spec), report
 
 
-def stock(cars, database, rows, out, *, skip_split_tyres=False, players_only=False):
+def stock(cars, database, rows, out, *, skip_split_tyres=False, players_only=False, host_free=None):
     """Refresh source metadata, retaining only the selected hosts and measured dial endpoints."""
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         raise ValueError("Supply a nonempty list of FH4 selections with media names")
@@ -622,7 +687,15 @@ def stock(cars, database, rows, out, *, skip_split_tyres=False, players_only=Fal
     with fh4_db.connect(database) as db:
         pairs = [
             _stock_car(
-                cars, ns, db, strings, database, row, skip_split_tyres=skip_split_tyres, players_only=players_only
+                cars,
+                ns,
+                db,
+                strings,
+                database,
+                row,
+                skip_split_tyres=skip_split_tyres,
+                players_only=players_only,
+                host_free=host_free,
             )
             for row in rows
         ]
@@ -718,7 +791,39 @@ def build_package(cars, out, spec, database=None, *, previews=True, compression=
     with jobpool.acquire("FH4 " + spec.media, 1400 << 20):
         game_emblem = emblem(cars)
         chunk, dsf, bars = run(cars, out, spec, database, previews=previews)
-        package(chunk, dsf, out, backdrop, spec, game_emblem, bars, compression=compression)
+        report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        vsct = port_car.vsct_spec_from_dict(report.get("vsct"))
+        package(
+            chunk,
+            dsf,
+            out,
+            backdrop,
+            spec,
+            game_emblem,
+            bars,
+            compression=compression,
+            vsct=vsct,
+            vehicle_stats=report.get("vehicle_stats"),
+        )
+
+
+def _add_host_free_args(cmd: argparse.ArgumentParser) -> None:
+    hf_group = cmd.add_mutually_exclusive_group()
+    hf_group.add_argument(
+        "--host-free",
+        dest="_host_free_explicit",
+        action="store_true",
+        default=None,
+        help=f"single-template host-free build against {port_car.HOST_FREE_TEMPLATE_ID} Desanne with "
+        f"fallback VSRT {port_car.HOST_FREE_SOUND_FALLBACK_ID} (default for 4-wheel cars; pass alongside "
+        "--host ID to run host-free against template ID; #903)",
+    )
+    hf_group.add_argument(
+        "--legacy-host",
+        action="store_true",
+        help="opt out of host-free mode and use per-car vanilla host selection (host_select.py) "
+        "with donor hierarchy, plates, crush/UV1, VSCT, vehicleStats, and VO3D",
+    )
 
 
 def parser():
@@ -745,6 +850,8 @@ def parser():
         selection.add_argument("--manifest", type=Path, help="JSON selection for stock, full specifications for fleet")
         selection.add_argument("--all", action="store_true", help="Discover local player scenes with --db")
         selection.add_argument("--car", action="append", help="Archive stem to build with --db, repeatable")
+    for cmd in (build, batch, refresh):
+        _add_host_free_args(cmd)
     refresh.add_argument("--db", type=Path, required=True)
     refresh.add_argument(
         "--skip-split-tyres",
@@ -758,7 +865,13 @@ def parser():
         cmd.add_argument("cars", type=Path, help="FH4 media/cars folder")
     build.add_argument("--car", required=True, help="Archive stem, as listed")
     build.add_argument("--out", type=Path, required=True, help="Fresh local output directory")
-    build.add_argument("--host", type=int, help="DSF base vehicle, automatic with a full FH4 export")
+    build.add_argument(
+        "--host",
+        type=int,
+        help=f"DSF base vehicle (default: host-free template {port_car.HOST_FREE_TEMPLATE_ID} for 4-wheel cars, "
+        "or per-car host_select.py with --legacy-host / 6-wheel cars; explicit --host implies donor mode unless "
+        "paired with --host-free)",
+    )
     build.add_argument("--make", help="Required with --tyre. Overrides the localized FH4 name with --db")
     build.add_argument("--model", help="Required with --tyre. Overrides the localized FH4 name with --db")
     build.add_argument("--year", type=int, help="Required with --tyre")
@@ -785,11 +898,21 @@ def parser():
 def _fleet_command(args):
     if args.jobs < 1 or args.out.exists():
         raise ValueError("Supply a positive job count and a fresh fleet output directory")
+    cli_hf = _cli_host_free(args)
     if args.manifest:
+        if cli_hf is not None:
+            raise ValueError("--host-free and --legacy-host cannot be combined with --manifest")
         specs = fleet_specs(_selections(args))
     else:
         with jobpool.acquire("FH4 stock"):
-            specs = stock(args.cars, args.db, _selections(args), args.out / "stock", players_only=args.all)
+            specs = stock(
+                args.cars,
+                args.db,
+                _selections(args),
+                args.out / "stock",
+                players_only=args.all,
+                host_free=cli_hf,
+            )
     fleet(args.cars, args.out, specs, args.jobs, args.db, prepared=not args.manifest)
 
 
@@ -816,6 +939,7 @@ def main(argv=None):
                     args.out,
                     skip_split_tyres=args.skip_split_tyres,
                     players_only=args.all,
+                    host_free=_cli_host_free(args),
                 )
             return
         if args.command == "fleet":

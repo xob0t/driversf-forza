@@ -139,6 +139,48 @@ _LOG_PRICE_MAX = math.log(PRICE_GRID[-1])
 _CONFIG_PREFIX = {"I": "L", "F": "H", "V": "V", "W": "W"}
 _HYBRID_CONFIGS = frozenset({"SH", "PH", "SPH"})
 
+# FH4 repurposed Data_Car.FamilyBodyID into 46 Horizon divisions (418 cars set to 1="None")
+# and stores car divisions in CarBuckets / Data_Car_Buckets. Map each FH4 CarBucket to the
+# FM4/FH1 FamilyBodyID equivalent used by classify_online_group() (5=hatch, 6=utility/large,
+# 7=sedan, 10=coupe/sport/muscle/classic, 11=supercar/exotic, 12=race/rally/speciality).
+# Cross-checked against the 28 DSF vanilla pairs present in FH4 (26/28 = 92.9% exact vs
+# 4/28 = 14.3% with raw FamilyBodyID) and 220 overlapping FH4/FH1/FM4 cars (81.4% vs 15.5%).
+FH4_BUCKET_TO_FAMILY: dict[int, int] = {
+    11: 11,  # Modern Supercars
+    12: 11,  # Retro Supercars
+    13: 11,  # Hypercars
+    14: 7,  # Retro Saloons
+    16: 6,  # Vans and Utility
+    17: 10,  # Retro Sports Cars
+    18: 10,  # Modern Sports Cars
+    19: 7,  # Super Saloons
+    20: 10,  # Classic Racers (CarTypeID=3 race cars still route to SPECIALITY)
+    21: 5,  # Cult Cars
+    22: 10,  # Rare Classics
+    23: 5,  # Hot Hatch
+    24: 5,  # Retro Hot Hatch
+    25: 5,  # Super Hot Hatch
+    26: 12,  # Extreme Track Toys
+    28: 10,  # Classic Muscle
+    29: 10,  # Rods and Customs
+    30: 10,  # Retro Muscle
+    31: 10,  # Modern Muscle
+    32: 12,  # Retro Rally
+    33: 12,  # Classic Rally
+    34: 12,  # Rally Monsters
+    35: 7,  # Modern Rally
+    36: 10,  # GT Cars
+    37: 11,  # Super GT
+    38: 6,  # Extreme Offroad
+    39: 6,  # Sports Utility Heroes
+    40: 6,  # Offroad
+    41: 6,  # Offroad Buggies
+    42: 10,  # Classic Sports Cars
+    43: 11,  # Track Toys
+    44: 10,  # Vintage Racers
+    45: 6,  # Trucks
+}
+
 
 @dataclass(frozen=True)
 class ForzaCarRecord:
@@ -379,6 +421,7 @@ def _query_db_record(con: sqlite3.Connection, media: str) -> tuple[ForzaCarRecor
     has_ec = "list_engineconfig" in tables
     has_cy = "list_cylinders" in tables
     has_asp = "list_aspiration" in tables
+    has_buckets = "data_car_buckets" in tables
 
     eng_cols = _table_columns(con, "Data_Engine") if has_engine else set()
     select_parts = [
@@ -388,6 +431,7 @@ def _query_db_record(con: sqlite3.Connection, media: str) -> tuple[ForzaCarRecor
         f"{opt('ClassID', '0')} AS ClassID",
         f"{opt('CarTypeID', '1')} AS CarTypeID",
         f"{opt('FamilyBodyID', '0')} AS FamilyBodyID",
+        "cb.CarBucket AS CarBucket" if has_buckets else "NULL AS CarBucket",
         f"{opt('EnginePlacementID', '1')} AS EnginePlacementID",
         f"{opt('RegionID', '0')} AS RegionID",
         f"{opt('CurbWeight', '0')} AS CurbWeight",
@@ -428,6 +472,8 @@ def _query_db_record(con: sqlite3.Connection, media: str) -> tuple[ForzaCarRecor
         asp_col = "c.AspirationTypeId" if "aspirationtypeid" in car_cols else "NULL"
         asp_expr = f"COALESCE(e.AspirationID_Stock, {asp_col})" if has_engine else asp_col
         joins.append(f"LEFT JOIN List_Aspiration asp ON asp.AspirationID = {asp_expr}")
+    if has_buckets:
+        joins.append("LEFT JOIN Data_Car_Buckets cb ON cb.CarId = c.Id")
 
     sql = f"SELECT {', '.join(select_parts)} FROM Data_Car c {' '.join(joins)} WHERE c.MediaName = ? COLLATE NOCASE LIMIT 1"
     row = con.execute(sql, (media,)).fetchone()
@@ -460,7 +506,9 @@ def _query_db_record(con: sqlite3.Connection, media: str) -> tuple[ForzaCarRecor
         rotors=bool(row["Rotary"] or row["IsRotors"]),
         aspiration=row["AspStr"],
         diesel=bool(row["Diesel"]),
-        family_body_id=int(row["FamilyBodyID"] or 0),
+        family_body_id=(
+            FH4_BUCKET_TO_FAMILY.get(int(row["CarBucket"] or 0), 1) if has_buckets else int(row["FamilyBodyID"] or 0)
+        ),
         car_type_id=int(row["CarTypeID"] or 1),
         engine_placement_id=int(row["EnginePlacementID"] or 1),
         region_id=int(row["RegionID"] or 0),

@@ -555,6 +555,53 @@ skipping per-car `host_select` for vehicle cloning:
   `LAM_LP7004_12` (`0x56E00` / `0x50CB0`, 11/11 colours in both modes) confirmed
   full palette preservation alongside Forza engine audio.
 
+**FH4 host-free pipeline migration & 759-car sweep (2026-12-26):**
+- `dsff fh4` (`build`, `fleet`, `stock`, including manual `--tyre` builds) now
+  defaults 4-wheel FH4 cars to host-free mode pinned to `HOST_FREE_TEMPLATE_ID = 266`
+  (`--legacy-host` opts out to per-car `host_select`; `--host-free` is kept for
+  compatibility; explicit `--host <id>` without `--host-free` uses donor `<id>`,
+  while `--host <id> --host-free` runs host-free against template `<id>`).
+  Existing `specifications.json` manifests without `host_free` deserialize as
+  `host_free=False` for backward compatibility, and 6-wheel FH4 vehicles
+  (`len(spindles) == 6`: `MER_G63AMG6x6_14`, `HEN_Velociraptor6x6_18`) always
+  keep legacy 6-wheel donor selection (`152`, `host_free=False`).
+- Full 5-pillar wiring in `build/fh4.py`: passes FH4 `ForzaInfo` (using
+  `Data_Car_Buckets` via `host_select.FH4_CAR_BUCKETS`, since FH4 repurposed
+  `Data_Car.FamilyBodyID` into Horizon divisions with 418 cars set to `1 = None`)
+  into `port_car.build_car` so `derive_host_free_vsct` receives the car's real
+  body class, year, and `List_UpgradeDrivetrainTransmission` CVT/EV flag; passes
+  derived `VSCT` into both `clone_vehicle.register_clones` and
+  `car_package.make_bytes`; wires `vehiclestats_meta` (using
+  `FH4_BUCKET_TO_FAMILY`, `26/28 = 92.9%` on vanilla pairs in FH4 vs `4/28 = 14.3%`
+  raw) into both `dngvehicles.lua` and `.dsfcar` `manifest["garage"]`; verifies
+  `handling_dsf.synthesize_vo3d(..., fh4=True)` (`source="dsf-synth"`) and
+  `plates.plan(..., host=None)` alongside FH4 `Plate` locators (`#1135`).
+- **Full 759-car offline DB/metadata sweep (`fh4_gamedb.slt` + all 759 player
+  archives):** `759/759` passed with `0` errors across `_host()` (`757` default
+  `(266, True)`, `2` 6-wheelers `(152, False)` vs `96` legacy donors),
+  `host_select.forza_info`, `_transmission_info` (`6` CVT/single-gear EVs),
+  `derive_vsct_spec`, `vehiclestats_meta.derive`, and
+  `handling_dsf.synthesize_vo3d(..., fh4=True)` (`1` car with `TopSpeed-mph = 0`,
+  `LAM_Bellissima_17`, handled via `host_speed_limit=True`).
+- **Paired 6-car fleet verification & confirmed-runtime VM probe (`vm2-20261226-094513`):**
+  Built paired `--legacy-host` vs default host-free across 5 diverse 4-wheel
+  archetypes (`POR_911GT3RS_16` `240->266`, `JAG_IPACE_18` EV `250->266`,
+  `FOR_RangerRaptor_19` RHD pickup `203->266`, `MAZ_MX5_16` open-top roadster
+  `126->266`, `LR_Defender_97` `239->266`) plus 6-wheel control
+  `MER_G63AMG6x6_14` (`152->152`, byte-identical `car.sp` and exact `0.0` pixel
+  diff). All `12/12` pass `upvh lint` (`0` problems) and `dsfcar.validate` (`0`
+  errors); all `5/5` host-free cars confirm `handling.source="dsf-synth"`,
+  `damage.host_free_mesh=True`, exact derived `VSCT` bytes in `car.sp`, derived
+  `vehicleStats` in `dngvehicles.lua` and `manifest["garage"]`, FH4 rear
+  `forza-locator` + standard host-free plates, and `NONR` `0x51070..0x5C2E0`
+  (`+77..+122 KiB` headroom under `0x6D000`). Headless VM probe
+  `vm2-20261226-094513` (`-Vm -Asi out\asi\dsfcars.asi -ProbeIds '1,2,3,4,5'
+  -ShotSeconds 3 -WaitSeconds 480 -DriveSeconds 4 -Damage -DamagePanels -Views
+  'left,front,nose+lit'`) passed `5/5` with `stage=finished crashed=False`: clean
+  `vehicleStats` registration, spool/spawn, driving (top `69.5 mph`),
+  `fullVisualDamage`/`forceOpenPanels`/`removeAllPanels`, lit lamps, rear/front
+  plates, and LHD/RHD cockpit/driver rig.
+
 **Confirmed-runtime validation (2026-12-26, full 5-pillar `--host-free`):**
 7 diverse archetypes built paired (`default` per-car hosts `227/147/211/252/248/250/135`
 vs `--host-free` single-template `266` Desanne with `--packages --gui`):
@@ -664,9 +711,11 @@ paired builds, VM tests and remaining ownership conflicts.
    wired into `hierarchy_gen.py`):** `panel_box_from_points`, `panel_body_mass`
    (`max(5 kg, 20 kg/m³ * V)`), `panel_box_inertia`, and `hinge_defaults`.
 7. Remaining host-free follow-ups after the production default switchover:
-   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks — currently auto-falling
-   back to legacy `host_select`), template `266` `MACO` shader slots, and
-   fallback-only `VSRT` (`236`) / interior `N+1000` (`266`) paths. (UPVH/MODL
-   generation, root collision hull, `s12`/`UV1` mesh fields, host-free licence
-   plates, SSIC `VSCT`, `vehicleStats` metadata, VO3D synthesis, and full
-   `721/721` roster validation are complete and enabled by default.)
+   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks `MER_G63AMG6x6_14`
+   and `HEN_Velociraptor6x6_18` — currently auto-falling back to legacy
+   `host_select`), template `266` `MACO` shader slots, and fallback-only
+   `VSRT` (`236`) / interior `N+1000` (`266`) paths. (UPVH/MODL generation,
+   root collision hull, `s12`/`UV1` mesh fields, host-free licence plates, SSIC
+   `VSCT`, `vehicleStats` metadata, VO3D synthesis, full `721/721` FH1+FM4
+   roster validation, and FH4 4-wheel pipeline migration across `759` player
+   cars are complete and enabled by default.)

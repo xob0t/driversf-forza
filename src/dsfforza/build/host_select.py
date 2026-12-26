@@ -298,6 +298,46 @@ FORZA_FAMILY = {
     22: "race",
 }
 
+# FH4 repurposed Data_Car.FamilyBodyID into 46 Horizon division IDs (with 418 cars set to
+# 1 = "None") and moved car classification into CarBuckets / Data_Car_Buckets (757/759
+# player cars; the remaining 2 are E3 McLaren Senna variants with CarBucket=0).
+# Values read directly from fh4_gamedb.slt CarBuckets (Id -> Name).
+FH4_CAR_BUCKETS = {
+    11: "supercar",  # Modern Supercars
+    12: "supercar",  # Retro Supercars
+    13: "supercar",  # Hypercars
+    14: "sedan",  # Retro Saloons
+    16: "van",  # Vans and Utility (pickup/van names override first in _forza_body)
+    17: "coupe",  # Retro Sports Cars
+    18: "coupe",  # Modern Sports Cars
+    19: "sedan",  # Super Saloons
+    20: "race",  # Classic Racers
+    21: "hatch",  # Cult Cars
+    22: "coupe",  # Rare Classics
+    23: "hatch",  # Hot Hatch
+    24: "hatch",  # Retro Hot Hatch
+    25: "hatch",  # Super Hot Hatch
+    26: "race",  # Extreme Track Toys
+    28: "muscle",  # Classic Muscle
+    29: "coupe",  # Rods and Customs
+    30: "muscle",  # Retro Muscle
+    31: "muscle",  # Modern Muscle
+    32: "coupe",  # Retro Rally
+    33: "coupe",  # Classic Rally
+    34: "race",  # Rally Monsters
+    35: "sedan",  # Modern Rally
+    36: "coupe",  # GT Cars
+    37: "supercar",  # Super GT
+    38: "suv",  # Extreme Offroad
+    39: "suv",  # Sports Utility Heroes
+    40: "suv",  # Offroad
+    41: "suv",  # Offroad Buggies
+    42: "coupe",  # Classic Sports Cars
+    43: "supercar",  # Track Toys
+    44: "race",  # Vintage Racers
+    45: "truck",  # Trucks
+}
+
 # Body class similarity (symmetric; 1 on the diagonal).
 BODY_SIMILAR = {
     ("coupe", "muscle"): 0.6,
@@ -753,25 +793,39 @@ def _gamedb_tables(path: Path) -> tuple[dict[str, dict], dict[int, dict]]:
         return hit
     con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
+        tables = {r[0].lower() for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         have_car = {r[1] for r in con.execute("PRAGMA table_info(Data_Car)")}
         car_cols = [c for c in _GAMEDB_CAR_COLS if c in have_car]
-        car_keys = [*car_cols, "CylNumber"]
+        has_cyl = "list_cylinders" in tables and "CylinderID" in have_car
+        has_buckets = "data_car_buckets" in tables and "Id" in have_car
+        car_keys = [*car_cols, "CylNumber", *(["CarBucket"] if has_buckets else [])]
         media_idx = car_cols.index("MediaName")
-        car_select = ", ".join(f"c.{c}" for c in car_cols) + ", cy.Number"
+        select_exprs = [f"c.{c}" for c in car_cols]
+        joins = []
+        if has_cyl:
+            select_exprs.append("cy.Number")
+            joins.append("LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID")
+        else:
+            select_exprs.append("NULL")
+        if has_buckets:
+            select_exprs.append("cb.CarBucket")
+            joins.append("LEFT JOIN Data_Car_Buckets cb ON cb.CarId = c.Id")
         cars: dict[str, dict] = {}
-        for r in con.execute(
-            f"SELECT {car_select} FROM Data_Car c LEFT JOIN List_Cylinders cy ON cy.CylinderID = c.CylinderID"
-        ):
+        for r in con.execute(f"SELECT {', '.join(select_exprs)} FROM Data_Car c {' '.join(joins)}"):
             m = r[media_idx]
             if m:
                 cars.setdefault(m.lower(), dict(zip(car_keys, r)))
-        have_body = {r[1] for r in con.execute("PRAGMA table_info(Data_CarBody)")}
-        body_cols = [c for c in _GAMEDB_BODY_COLS if c in have_body]
-        body_id_idx = body_cols.index("Id")
-        body_select = ", ".join(body_cols)
-        bodies = {
-            r[body_id_idx]: dict(zip(body_cols, r)) for r in con.execute(f"SELECT {body_select} FROM Data_CarBody")
-        }
+        bodies: dict[int, dict] = {}
+        if "data_carbody" in tables:
+            have_body = {r[1] for r in con.execute("PRAGMA table_info(Data_CarBody)")}
+            body_cols = [c for c in _GAMEDB_BODY_COLS if c in have_body]
+            if "Id" in body_cols:
+                body_id_idx = body_cols.index("Id")
+                body_select = ", ".join(body_cols)
+                bodies = {
+                    r[body_id_idx]: dict(zip(body_cols, r))
+                    for r in con.execute(f"SELECT {body_select} FROM Data_CarBody")
+                }
     finally:
         con.close()
     if len(_GAMEDB_ROWS) >= 8:
@@ -856,8 +910,8 @@ def forza_info(
         if body.get("PristineBoundingBoxMaxZ") is not None:
             length = body["PristineBoundingBoxMaxZ"] - body["PristineBoundingBoxMinZ"]
             height = body["PristineBoundingBoxMaxY"] - body["PristineBoundingBoxMinY"]
-    fb = row.get("FamilyBodyID")
-    b = _forza_body(fb, model, make_code=make_code, mass=mass, length=length)
+    fb = None if "CarBucket" in row else row.get("FamilyBodyID")
+    b = _forza_body(fb, model, make_code=make_code, mass=mass, length=length, fh4_bucket=row.get("CarBucket"))
     if b in ("bus", "truck") and engine.aspiration == "turbo":  # Forza has no fuel field; trucks and buses are diesel
         engine.aspiration = "diesel"
     doors = None
@@ -887,9 +941,11 @@ def _forza_body(
     make_code: str = "",
     mass: float | None = None,
     length: float | None = None,
+    *,
+    fh4_bucket: int | None = None,
 ) -> str:
-    """Body class from the media name, gamedb FamilyBodyID and the body's size (Data_Car
-    CurbWeight, Data_CarBody pristine bounding box)."""
+    """Body class from the media name, gamedb FamilyBodyID (or FH4 Data_Car_Buckets) and the
+    body's size (Data_Car CurbWeight, Data_CarBody pristine bounding box)."""
     if make_code in HEAVY_MAKES or (mass and mass >= 4500) or (length and length >= 7.0):
         return "bus" if make_code == "BUS" or "bus" in model else "truck"
     if (
@@ -906,7 +962,7 @@ def _forza_body(
         return "pickup"
     if any(w in model for w in SUV_WORDS) or model.startswith(SUV_CODES.get(make_code, ("\0",))):
         return "suv"
-    body = FORZA_FAMILY.get(family)
+    body = FH4_CAR_BUCKETS.get(fh4_bucket) if fh4_bucket is not None else FORZA_FAMILY.get(family)
     if body is None:  # FH1 family 1 and unknown: by name. The pristine bounding box is no
         # help: its height is 2.0 m on the Focus ZX4 and 1.8 m on the Corolla.
         if any(w in model for w in WAGON_WORDS):

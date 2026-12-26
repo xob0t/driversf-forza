@@ -1924,7 +1924,7 @@ def build_car(
         import dataclasses as _dc
 
         report["vsct"] = _dc.asdict(vsct_spec)
-    if host_free:
+    if host_free and (gamedb is not None or game != "FH4"):
         from dsfforza.build import vehiclestats_meta
 
         try:
