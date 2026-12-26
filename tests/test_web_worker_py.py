@@ -139,6 +139,8 @@ class ReadInstalledStateTest(unittest.TestCase):
 
 class DiscoverTest(unittest.TestCase):
     def setUp(self) -> None:
+        # configure_runtime redirects cache writes into the fixture. Restore the paths after the test.
+        self.enterContext(mock.patch.dict("os.environ"))
         self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-disc-"))
         self.game = self.tmp / "game"
         self.cache = self.tmp / "out" / "cache"
@@ -253,6 +255,7 @@ class DiscoverTest(unittest.TestCase):
 
 class ApplyManagerTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(mock.patch.dict("os.environ"))
         self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-mgr-"))
         self.game = self.tmp / "game"
         archive(self.game / "Install" / "dngvehicles.sp", [1, 2, 62])
@@ -620,6 +623,7 @@ class ApplyManagerTest(unittest.TestCase):
 
 class BuildCarTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(mock.patch.dict("os.environ"))
         self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-build-"))
         self.game = self.tmp / "game"
         self.cache = self.tmp / "out" / "cache"
@@ -1090,6 +1094,7 @@ class RenderCacheTest(unittest.TestCase):
 
 class PerformanceAndParityTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(mock.patch.dict("os.environ"))
         self.tmp = Path(tempfile.mkdtemp(prefix="dsff-web-perf-"))
         self.game = self.tmp / "game"
         self.cache = self.tmp / "out" / "cache"
@@ -1104,20 +1109,10 @@ class PerformanceAndParityTest(unittest.TestCase):
     def test_configure_runtime_sets_both_glass_donor_and_damage_cache_envs(self) -> None:
         import os
 
-        saved = {
-            k: os.environ.get(k) for k in ("DSFF_GLASS_DONOR_CACHE", "DSFFORZA_GLASS_DONOR_CACHE", "DSFF_DAMAGE_CACHE")
-        }
-        try:
-            worker_py.configure_runtime(self.game, self.cache)
-            self.assertEqual(os.environ.get("DSFF_GLASS_DONOR_CACHE"), str(self.cache / "glass-donors"))
-            self.assertEqual(os.environ.get("DSFFORZA_GLASS_DONOR_CACHE"), str(self.cache / "glass-donors"))
-            self.assertEqual(os.environ.get("DSFF_DAMAGE_CACHE"), str(self.cache / "damage-host"))
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        worker_py.configure_runtime(self.game, self.cache)
+        self.assertEqual(os.environ.get("DSFF_GLASS_DONOR_CACHE"), str(self.cache / "glass-donors"))
+        self.assertEqual(os.environ.get("DSFFORZA_GLASS_DONOR_CACHE"), str(self.cache / "glass-donors"))
+        self.assertEqual(os.environ.get("DSFF_DAMAGE_CACHE"), str(self.cache / "damage-host"))
 
     def test_threadpoolctl_noop_stub_supports_one_blas_thread(self) -> None:
         import sys

@@ -17,6 +17,25 @@ from pathlib import Path
 
 from dsfforza.build import jobpool
 
+
+@contextlib.contextmanager
+def _pool_directory():
+    """Windows can keep slot and queue files locked briefly after a child exits."""
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        yield tmp.name
+    finally:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                tmp.cleanup()
+                break
+            except PermissionError:
+                if os.name != "nt" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+
 HOLDER = """
 import sys, time
 from pathlib import Path
@@ -120,7 +139,7 @@ def _ram_check():
 
 
 def test_every_slot_waits_for_ram_the_first_of_a_process_too():
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         kw = {"folder": Path(tmp), "total": 4, "vm_holds": [], "procs": dict}
         other = _child(Path(tmp), 4, 1)  # another process's job runs (it reserves nothing)
         try:
@@ -144,7 +163,7 @@ def test_one_job_goes_ahead_when_nothing_runs_and_no_vm_is_held():
     """#654: on an 8 GB PC SPARE and a conversion worker's peak never fit in the available
     RAM. With no slot busy nothing of the pool's will free any, so one job goes ahead; the
     next waits for it, and a RAM hold or an earlier waiter keeps the budget as it was."""
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         folder = Path(tmp)
         free_low = lambda: int(3.5 * GB)  # noqa: E731
         kw = {"folder": folder, "total": 4, "procs": dict, "queue": False, "free": free_low}
@@ -198,7 +217,7 @@ def test_a_slot_past_a_shrunk_pool_still_counts():
     """out/gentle shrinks size() while a job holds a slot past the new size: that slot is
     still busy and still reserves its RAM, so the next job neither goes ahead past the budget
     (#654's exception is for nothing busy) nor takes a slot the held ones already fill."""
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         folder = Path(tmp)
         kw = {"folder": folder, "procs": dict, "vm_holds": []}
         slots = [jobpool.try_acquire(f"car{i}", ram=3 * GB, total=3, free=lambda: 100 * GB, **kw) for i in range(3)]
@@ -220,7 +239,7 @@ def test_a_slot_past_a_shrunk_pool_still_counts():
 
 
 def test_acquire_says_why_it_waits():
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         folder = Path(tmp)
         other = _child(folder, 1, 1)  # the pool's one slot is another process's
         said: list[str] = []
@@ -510,7 +529,7 @@ time.sleep(60)
 
 
 def test_a_later_smaller_job_leaves_the_ram_an_earlier_waiter_wants():
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         folder = Path(tmp)
         (folder / "queue").mkdir()
         waiter = subprocess.Popen([sys.executable, "-c", TICKET, str(folder)], stdout=subprocess.PIPE, text=True)
@@ -665,7 +684,7 @@ def test_one_task_processes_take_slots_per_task_and_shut_down_under_a_hold():
     """render_compare diff's executor (max_tasks_per_child=1) starts a process after the last
     task too; it takes no slot, so the executor shuts down while a hold refuses every grant
     (#619). A slot taken in the process's initializer would wait there until the hold ends."""
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _pool_directory() as tmp:
         script = Path(tmp) / "last_task.py"
         script.write_text(LAST_TASK, encoding="utf-8")
         pool = Path(tmp) / "pool"
@@ -775,7 +794,7 @@ def _write_cpu_hold_task(folder_str: str, owner_pid: int, trigger: bool) -> int:
 def test_should_yield_only_when_a_hold_is_blocked():
     """should_yield() is False when holds/ is empty or all holds pass their gates, and True
     only when an active VM RAM hold fails vm_gate or a CPU hold puts capacity below busy slots."""
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         folder = Path(tmp)
         assert not jobpool.should_yield(folder, free=lambda: 1 * GB, procs=dict, total=4)
         # Active RAM hold with plenty of headroom: vm_gate passes, workers stay warm.
@@ -870,7 +889,7 @@ def test_executor_zero_respawns_when_no_hold_blocks():
     initializer once per worker, and supports multi-iterable map() with chunksize."""
     from tests import test_jobpool as m
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _pool_directory() as tmp:
         folder = Path(tmp)
         with jobpool.executor(2, "test", folder=folder, initializer=m._init_counter, initargs=(42,)) as pool:
             rows = list(pool.map(m._pid_and_state, range(16)))
@@ -896,7 +915,7 @@ def test_executor_yields_slot_and_ram_on_blocked_ram_hold_and_resumes():
     # Pick SPARE so 2 * 1 GB workers easily fit with no hold (~4 GB headroom), while adding an
     # off-VM RAM hold (VM_RAM = 7.7 GB) pushes headroom well below 0 (~-3.7 GB).
     spare_gb = max(0.0, (avail - 4 * GB) / GB)
-    with _ram_check(), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _ram_check(), _pool_directory() as tmp:
         folder = Path(tmp)
         os.environ[jobpool.SPARE_ENV] = f"{spare_gb:.3f}"
         with jobpool.executor(
@@ -952,7 +971,7 @@ def test_executor_shuts_down_cleanly_after_last_task_under_hold():
     PoolExecutor does not spawn an extra replacement worker and shuts down immediately."""
     from tests import test_jobpool as m
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _pool_directory() as tmp:
         folder = Path(tmp)
         with jobpool.executor(2, "test", folder=folder, poll=0.05) as pool:
             res = list(pool.map(m._write_cpu_hold_task, [str(folder)] * 3, [os.getpid()] * 3, [False, False, True]))
@@ -965,7 +984,7 @@ def test_executor_cancel_futures_while_paused_behind_hold():
     tasks are paused behind an active hold."""
     from tests import test_jobpool as m
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _pool_directory() as tmp:
         folder = Path(tmp)
         pool = jobpool.executor(1, "test", folder=folder, poll=0.05)
         first = pool.submit(m._write_cpu_hold_task, str(folder), os.getpid(), True)
@@ -987,7 +1006,7 @@ def test_executor_propagates_task_and_initializer_errors():
 
     from tests import test_jobpool as m
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _pool_directory() as tmp:
         folder = Path(tmp)
         with jobpool.executor(1, "test", folder=folder, poll=0.05) as pool:
             bad = pool.submit(m._raise_on_zero, 0)
@@ -1068,7 +1087,7 @@ def test_concurrent_threads_acquire_and_queue_safely():
     import concurrent.futures
     import threading
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _pool_directory() as tmp:
         folder = Path(tmp)
         barrier = threading.Barrier(6)
 
