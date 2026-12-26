@@ -290,6 +290,14 @@ class DsfcarTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.write(m)
 
+    def test_plate_source_validation(self):
+        for source in ("vanilla", "emblem", "text"):
+            self.assertEqual(dsfcar.manifest_problems(manifest(source={"plate_source": source})), [])
+        for bad in ("", "stock", "Vanilla", None, 1, True, [], {}):
+            with self.subTest(source=bad):
+                problems = dsfcar.manifest_problems(manifest(source={"plate_source": bad}))
+                self.assertTrue(any("source.plate_source" in problem for problem in problems))
+
 
 class PackBuilderVersionTest(unittest.TestCase):
     """dsfcar.pack / car_package pack populate source.builder without altering car.sp bytes."""
@@ -332,6 +340,7 @@ class PackBuilderVersionTest(unittest.TestCase):
         gui = mock.MagicMock()
         gui.Image = Image
         gui.car_texts.return_value = {"TEST_Car_10": {"make": "TEST", "model": "CAR", "family": None, "year": 2010}}
+        self.enterContext(mock.patch("dsfforza.game.gui_assets.car_texts", gui.car_texts))
         gui.dsf_make.return_value = "TEST"
         gui.logo_image.return_value = None
         gui.maker_badge.return_value = Image(32, 32, bytearray(32 * 32 * 4))
@@ -444,6 +453,33 @@ def _synthetic_gui_sp(path: Path, pictures: dict[str, bytes]) -> None:
 
 class PackNoPackReusePicturesTest(PackBuilderVersionTest):
     """dsfcar.pack gets picture.dds (512x256 DXT5), badge.png, plate.png, emblem.dds without pack/pack.json."""
+
+    def test_pre_lint_snapshot_survives_final_manifest(self):
+        from dsfforza.game import gui_assets as g
+
+        media = "TEST_Car_10"
+        gui = self.fake_gui()
+        texts = gui.car_texts.return_value
+        plate = g.Nameplate("emblem", g.Image(6, 4, bytes(range(96))))
+        cars = self.dng["cars"]
+        g.write_nameplates(self.build / "gui", cars, texts, {media: plate}, {})
+        # port_batch overlaps GUI and lint, then rewrites the manifest after lint.
+        cars[0]["lint"] = "ok"
+        (self.build / "dngvehicles.json").write_text(json.dumps(self.dng), encoding="utf-8")
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(g, "car_texts", side_effect=AssertionError("unexpected name lookup")),
+            mock.patch.object(g, "standalone_nameplates", side_effect=AssertionError("unexpected re-extraction")),
+        ):
+            [pkg] = dsfcar.pack(self.build, [media], self.tmp / "packages", jobs=1, log=lambda *_: None)
+            manifest, _, images = dsfcar.read(pkg)
+        self.assertEqual(manifest["source"]["plate_source"], "emblem")
+        self.assertEqual(images["plate.png"], dsfcar._png_bytes(plate.image))
+        # Serial builds see the final manifest before the GUI step.
+        g.write_nameplates(self.tmp / "serial", cars, texts, {media: plate}, {})
+        self.assertEqual(
+            (self.build / "gui/nameplates.zip").read_bytes(), (self.tmp / "serial/nameplates.zip").read_bytes()
+        )
 
     def test_nameplate_round_trip(self):
         """The very same pixels go to the picture, the HUD, the ZIP and both installer paths."""

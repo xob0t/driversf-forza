@@ -4545,7 +4545,10 @@ def standalone_nameplates(cars, texts, overrides, logos, *, pool=None) -> dict[s
 
 def plate_car_key(car: dict) -> str:
     """Bind each snapshot entry to the car from dngvehicles.json, independently of build order."""
-    return hashlib.sha256(json.dumps(car, sort_keys=True).encode()).hexdigest()
+    # port_batch writes the lint result after an overlapping GUI build, but
+    # before a serial one. It has no bearing on the car's names or artwork.
+    inputs = {k: v for k, v in car.items() if k != "lint"}
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
 def write_nameplates(out_dir, cars, texts, resolved, overrides):

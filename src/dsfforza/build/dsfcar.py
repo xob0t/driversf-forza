@@ -861,8 +861,11 @@ def _head_problems(m: dict) -> list[str]:
         src = m["source"]
         if not isinstance(src, dict):
             out.append("source must be an object")
-        elif "builder" in src and (not isinstance(src["builder"], str) or not src["builder"].strip()):
-            out.append("source.builder must be a non-empty string")
+        else:
+            if "builder" in src and (not isinstance(src["builder"], str) or not src["builder"].strip()):
+                out.append("source.builder must be a non-empty string")
+            if "plate_source" in src and src["plate_source"] not in ("vanilla", "emblem", "text"):
+                out.append("source.plate_source must be vanilla, emblem or text")
     return out
 
 
@@ -1741,7 +1744,7 @@ def _package_plates(build, chosen, texts, logo, pool, *, isos=None):
     if missing:
         unnamed = [car for car in missing if car["media"] not in texts]
         if unnamed:
-            texts.update(_gui().car_texts(unnamed, isos))
+            texts.update(gui.car_texts(unnamed, isos))
         fresh = gui.standalone_nameplates(missing, texts, overrides, logo, pool=pool)
         plates.update({m: (plate.source, _png_bytes(plate.image)) for m, plate in fresh.items()})
     return plates
