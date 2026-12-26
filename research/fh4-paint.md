@@ -803,3 +803,33 @@ confirmed:
   centre-lock ring, Jaguar silver-metallic/red growler badge, Ford hubcap script,
   Mercedes-Benz chrome star (inverted F0 endpoints), Porsche 356A gold/crimson
   crest (inverted F0 endpoints), and 1997 Civic Type R red H (dielectric `t16.a = 0`).
+
+## Specular mapping and `#796` blockers (confirmed-static)
+
+The DSF vehicle pixel shaders targeted by FH4 ports (`tools/re/gpch.py dis 133 155
+159 161 104 124`, `forza-materials.md`, "Specular units") all use Phong highlights
+against ClearDay `s_LightSpecularColour` (`D_spec = 38.66621` vs directional sun
+`D_sun = 2.91273`, ratio `D_sun / D_spec = 0.07533`):
+
+- `GPCH 133` / `GPCH 159` (`Chassis` / `Chassis_LOD1`): `0.03 * tex.a * (R·V)^24`
+  where linear DXT5 `tex.a` currently uses `CHASSIS_ALPHA_LUM = 45,
+  CHASSIS_ALPHA_GAIN = 0.55` (`TODO(fit, #796)`).
+- `GPCH 161` / `GPCH 155` (`Lights` / `Lights_LOD1`, cloned by `GlossMaterial`):
+  unmasked `g_hSpecularIntensity * (R·V)^g_hSpecularPower`.
+- `GPCH 104` / `GPCH 124` (`GLOBAL_Tyre_LOD1` / `GLOBAL_Wheel_Blur_LOD1`):
+  `tex.g * (R·V)^g_hSpecularPower` (sRGB-decoded linear `tex.g`).
+
+PR 1 of `#796` linearises `SpecularColor` in `forza_materials.gloss_params()`
+matching FH1 `0x82c44740` / FM4 `0x8285cfd0`. FH4 `wheel_emblem` decals
+(`decals.spec("wheel_emblem", {})`) and other empty-parameter callers use the
+default white `(1, 1, 1)` `SpecularColor` and are invariant (`linear(1.0) = 1.0`).
+
+Deriving the full FH4 PBR rim and trim specular conversion onto DSF's Phong
+parameters remains blocked under `#796`: FH4's PC `CarLightScenario` PBR shaders
+(`carpaint_standard`, `m_ch1normglossalphaemissive`, `m_ch2normglossalphaemissive`,
+`ch1diffnormglossalphaemissive`, `badge_simplemetal`, `badge_ch1difnormglossao`)
+evaluate GGX microfacet specular using runtime scene constant-buffer values
+**`CB2[3][107]` (`GGXRemapping`)** and **`CB2[3][1145].w`**. Closing FH4 PBR
+rim/trim specular requires a PC RenderDoc frame capture logging those `CB2`
+constants alongside the Xbox `c42` / tone-map exposure log needed for
+`GLOSS_SPECULAR_SCALE` and `CHASSIS_ALPHA_LUM`/`CHASSIS_ALPHA_GAIN`.

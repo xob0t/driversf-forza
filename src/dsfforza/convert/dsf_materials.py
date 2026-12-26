@@ -81,8 +81,9 @@ def fm4_car(car_dir) -> bool:
 
 
 DEFAULT_PLAIN = (74, 72, 74, 15)
-# Chassis texels (not lamps): alpha follows luminance, as on vanilla chassis
-# textures (module docstring): (lum - CHASSIS_ALPHA_LUM) x CHASSIS_ALPHA_GAIN.
+# TODO(fit, #796): fitted to vanilla chassis textures; replace
+# clamp((lum - 45) * 0.55, 0, 255) with a derived linear specular mask for
+# GPCH 133/159 (0.03 * tex.a) once Xbox c42 and tone-map exposure are logged.
 CHASSIS_ALPHA_LUM, CHASSIS_ALPHA_GAIN = 45, 0.55
 # nodamage texels this transparent and this bright are the paint-through body
 # area (white, alpha 0): they get the plain texel, and no cockpit tone.

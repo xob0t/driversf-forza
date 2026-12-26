@@ -99,8 +99,10 @@ class DsfGloss(unittest.TestCase):
         # Forza's specular is Phong like DSF's, (R.L)^SpecularPower, so the power carries
         # over as is (#176): the Camaro ZL1 12's plastic2 (SpecularAmount 2.478, power
         # 23.55) was (R.V)^5.66, a lobe broad enough to light its splitter end to end.
+        # With sRGB-linearised SpecularColor (0.4 -> 0.1329, #796), test power transfer
+        # above GLOSS_MIN.
         zl1 = dm.gloss_material(
-            fm.gloss_params({"plastic2": {"SpecularAmount": 2.478, "SpecularPower": 23.55}}, "plastic2"), 13
+            fm.gloss_params({"plastic2": {"SpecularAmount": 4.0, "SpecularPower": 23.55}}, "plastic2"), 13
         )
         self.assertGreaterEqual(zl1.power, 23.55 / 2**0.25)
         self.assertLessEqual(zl1.power, 23.55 * 2**0.25)
@@ -111,19 +113,90 @@ class DsfGloss(unittest.TestCase):
         self.assertEqual(dm.gloss_material(fm.Gloss(1.0, 1.5, 0.0, 1.0), 13).power, dm.GLOSS_POWER_RANGE[0])
 
     def test_specular_colour(self):
-        # Forza's specular is SpecularAmount x SpecularColor; Normal.xml gives plastic2 0.4
-        self.assertAlmostEqual(fm.gloss_params({}, "plastic2").specular, 2.0 * 0.4)
+        from dsfforza.convert import decals
+
+        def lin(c: float) -> float:
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+        # Forza linearises float4 SpecularColor from sRGB before multiplying SpecularAmount
+        # (FH1 0x82c44740 -> 0x8244d220, FM4 0x8285cfd0 -> 0x82346b90; #796).
+        self.assertAlmostEqual(fm.gloss_params({}, "plastic2").specular, 2.0 * lin(0.4))
+        self.assertAlmostEqual(fm.gloss_params({}, "rubber_trim").specular, 1.0 * lin(0.5))
+        self.assertAlmostEqual(fm.gloss_params({}, "rubber_trim").specular, 0.21404114, places=6)
         self.assertAlmostEqual(fm.gloss_params({}, "misc").specular, 0.2)
-        # a car's own colour (the Syclone's plastic2, 0.3) as its RGB mean
+        # Edge values: exact parity with fm.srgb_to_linear on [0, 1.5], plus non-finite/negative/empty.
+        for c in (0.0, 0.01, 0.04045, 0.05, 0.3, 0.4, 0.5, 0.78, 0.95, 1.0, 1.5):
+            self.assertAlmostEqual(
+                fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": c}}, "misc").specular,
+                float(fm.srgb_to_linear(c)),
+                places=12,
+            )
+        self.assertEqual(fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": 0.0}}, "misc").specular, 0.0)
+        self.assertAlmostEqual(
+            fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": 0.04}}, "misc").specular, 0.04 / 12.92
+        )
+        self.assertAlmostEqual(
+            fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": 0.5}}, "misc").specular,
+            0.21404114,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": 1.0}}, "misc").specular, 1.0
+        )
+        self.assertAlmostEqual(
+            fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": 1.5}}, "misc").specular, lin(1.5)
+        )
+        for bad in (-0.5, float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(
+                fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": bad}}, "misc").specular, 0.0
+            )
+        for empty in (None, ()):
+            self.assertAlmostEqual(
+                fm.gloss_params({"plastic2": {"SpecularAmount": 2.0, "SpecularColor": empty}}, "plastic2").specular,
+                2.0 * lin(0.4),
+            )
+        # Rotor default (1.0, 0.95, 0.8) linearises per channel before Rec. 709 luminance.
+        self.assertAlmostEqual(
+            fm.gloss_params({}, "rotor").specular,
+            2.0 * (0.2126 * lin(1.0) + 0.7152 * lin(0.95) + 0.0722 * lin(0.8)),
+        )
+        # Later achromatic <SpecularColor> clears earlier chromatic .r/.g/.b keys.
+        override_xml = (
+            '<ShaderSettings><misc><SpecularColor r="0.9" g="0.5" b="0.2" a="1"/>'
+            '<SpecularColor r="0.5" g="0.5" b="0.5" a="1"/></misc></ShaderSettings>'
+        )
+        override_settings = fm.parse_shader_settings(override_xml)
+        self.assertAlmostEqual(fm.gloss_params(override_settings, "misc").specular, 0.2 * lin(0.5))
+        # A car's own achromatic colour (the Syclone's plastic2, 0.3 sRGB -> 0.0732 linear)
         settings = fm.parse_shader_settings(
             '<ShaderSettings><plastic2><SpecularPower value="3"/>'
             '<SpecularColor r="0.3" g="0.3" b="0.3" a="0"/></plastic2></ShaderSettings>'
         )
         self.assertAlmostEqual(settings["plastic2"]["SpecularColor"], 0.3)
-        self.assertAlmostEqual(fm.gloss_params(settings, "dsf_trim_gloss~plastic2").specular, 2.0 * 0.3)
-        # the Camaro ZL1 12's splitter: a quarter of the intensity it had (#176)
+        self.assertAlmostEqual(fm.gloss_params(settings, "dsf_trim_gloss~plastic2").specular, 2.0 * lin(0.3))
+        # Coloured SpecularColor: per-channel sRGB->linear then Rec. 709 luminance
+        # (e.g. MAZ_55_787B_91 gold rim_v2 (0.85, 0.71, 0.35), not srgb_to_linear(mean)).
+        gold_xml = (
+            '<ShaderSettings><rim_V2><SpecularAmount value="4"/>'
+            '<SpecularColor r="0.85" g="0.71" b="0.35" a="1"/></rim_V2></ShaderSettings>'
+        )
+        gold_settings = fm.parse_shader_settings(gold_xml)
+        expected_gold = 4.0 * (0.2126 * lin(0.85) + 0.7152 * lin(0.71) + 0.0722 * lin(0.35))
+        self.assertAlmostEqual(fm.gloss_params(gold_settings, "rim_v2").specular, expected_gold)
+        self.assertAlmostEqual(
+            fm.gloss_params({"misc": {"SpecularAmount": 1.0, "SpecularColor": (1.0, 0.0, 0.0)}}, "misc").specular,
+            0.2126,
+        )
+        # Empty-param default invariance for FH4 wheel_emblem (SpecularColor default = 1.0 -> 1.0).
+        self.assertEqual(fm.gloss_params({}, "wheel_emblem").specular, 4.0)
+        self.assertEqual(
+            decals.spec("wheel_emblem", {}).gloss,
+            (4.0 * dm.GLOSS_SPECULAR_SCALE, 128.0, ((1.65 - 1.0) / (1.65 + 1.0)) ** 2, 1.0),
+        )
+        # The Camaro ZL1 12's splitter (SpecularAmount 2.478, default plastic2 SpecularColor 0.4 sRGB):
+        # linearised specular intensity 0.00329 falls below GLOSS_MIN (0.005).
         zl1 = {"plastic2": {"SpecularAmount": 2.478, "SpecularPower": 23.55}}
-        self.assertLessEqual(dm.gloss_material(fm.gloss_params(zl1, "plastic2"), 13).intensity, 0.008)
+        self.assertIsNone(dm.gloss_material(fm.gloss_params(zl1, "plastic2"), 13))
 
     def test_merge(self):
         a = dm.GlossMaterial(0.5, 2.0, 0.0, 5.0, 0.06)
@@ -257,7 +330,7 @@ class TexturingGloss(unittest.TestCase):
         self.patches = [
             mock.patch.object(fm, "AtlasCache", FakeAtlases),
             mock.patch.object(dm.Texturing, "wheel_texture", lambda _self: True),
-            mock.patch.object(fm, "shader_settings", lambda _car_dir: {}),
+            mock.patch.object(fm, "shader_settings", lambda _car_dir: {"plastic2": {"SpecularAmount": 4.0}}),
         ]
         for p in self.patches:
             p.start()
@@ -375,8 +448,9 @@ class TrimArtGloss(unittest.TestCase):
         plastic2 = carbin.SubSection("plastic2", 1, 4, swatch, quad(0.0, 0.1, 0.3, (0.0, 0.0)))
         frame = carbin.SubSection("frame", 1, 4, swatch, quad(0.0, 0.35, 0.45, (0.0, 0.0)))
         section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], [misc, plastic2, frame])
-        # PaintScale 1: drawn at the shared trim's colour (Normal.xml's 0.25 and 0.75 would draw them darker)
-        settings = {"misc": {"PaintScale": 1.0}, "plastic2": {"PaintScale": 1.0}}
+        # PaintScale 1: drawn at the shared trim's colour (Normal.xml's 0.25 and 0.75 would draw them darker).
+        # SpecularAmount 4.0 on plastic2 keeps linearised specular (4 * 0.1329 * 0.01 = 0.00531) above GLOSS_MIN.
+        settings = {"misc": {"PaintScale": 1.0}, "plastic2": {"PaintScale": 1.0, "SpecularAmount": 4.0}}
         (out,), report = trim_art.split_trim_art([section], FakeAtlases(), settings=settings)
         names = [s.material for s in out.subsections]
         self.assertEqual(
