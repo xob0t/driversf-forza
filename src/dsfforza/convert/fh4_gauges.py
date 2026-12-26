@@ -1394,6 +1394,18 @@ def _text_outside_crop(
     return align == "Left" and bx0 - pad_x >= nx1
 
 
+def _font_overhang_em(font: _Font) -> float:
+    """Exact max horizontal glyph overhang past [0, advance] in em, derived directly from `.vfont` vertices."""
+    if not font.glyphs:
+        return _DG_MAX_OVERHANG_EM
+    over = 0.0
+    for g in font.glyphs.values():
+        if g.triangles.size:
+            gx = np.abs(g.triangles[..., 0]) - 0.5
+            over = max(over, float(-gx.min()), float(gx.max() - g.advance))
+    return min(_DG_MAX_OVERHANG_EM, max(0.0, over))
+
+
 def _bounded_text_outside_crop(
     text: str,
     font: _Font | None,
@@ -1422,8 +1434,9 @@ def _bounded_text_outside_crop(
             return False
         span = (sum(font.glyphs[ch].advance for ch in text) + max(0, len(text) - 1) * font.max_pos_kern) * sz
     mid_x = left + w / 2.0
-    # Overhang + local round() pen shift (<= 0.5 * sx) + 1-px AA margin + skew shear.
-    pad_x = _DG_MAX_OVERHANG_EM * sz * sx + 0.5 * sx + 1.0 + abs(math.tan(math.radians(skew_x))) * vert_extent
+    # Derived .vfont overhang + local round() pen shift (<= 0.5 * sx) + 1-px AA margin + skew shear.
+    over_em = _font_overhang_em(font)
+    pad_x = over_em * sz * sx + 0.5 * sx + 1.0 + abs(math.tan(math.radians(skew_x))) * vert_extent
     if align == "Right":
         lo_x, hi_x = mid_x + sx * (w / 2.0 - span) - pad_x, mid_x + sx * (w / 2.0) + pad_x
     elif align == "Center":
@@ -1467,8 +1480,9 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
     if w == 0.0:
         _, ny0, _, ny1 = st.box_n
         return ff in _DG_ALL_FAMILIES and sy == 1.0 and skew_x == 0.0 and (top >= ny1 or top + g_max <= ny0)
+    rto_c = _is_centre_origin(rto)
     if sy != 1.0:
-        if ff not in _DG_ALL_FAMILIES or skew_x != 0.0:
+        if ff not in _DG_ALL_FAMILIES:
             return False
         rto_pt = _parse_rto_str(rto)
         if rto_pt is None or not (0.0 <= rto_pt[1] <= 1.0):
@@ -1477,8 +1491,21 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
         y_lo = top - (sy - 1.0) * h_max if sy > 1.0 else top
         y_hi = top + sy * g_max if sy > 1.0 else top + h_max
         _, ny0, _, ny1 = st.box_n
-        return y_lo >= ny1 or y_hi <= ny0
-    rto_c = _is_centre_origin(rto)
+        if y_lo >= ny1 or y_hi <= ny0:
+            return True
+        return _bounded_text_outside_crop(
+            node.get("Text", ""),
+            st.all_fonts.get(ff or ""),
+            left,
+            w,
+            sz,
+            align,
+            sx,
+            skew_x,
+            st.box_n,
+            rto_centre=rto_c,
+            vert_extent=y_hi - y_lo,
+        )
     if _text_outside_crop(ff, left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_c, vert_extent=h_max):
         return True
     return _bounded_text_outside_crop(
@@ -1523,7 +1550,17 @@ def _rect_or_image_outside(node: ET.Element, tag: str, px: float, py: float, nam
             return False
         stroke_pad = sw / 2.0
     if tag == "Image" and (rw <= 0 or rh <= 0):
-        return False
+        src = node.get("Source", "")
+        if not src or ("Width" in node.attrib and "Height" in node.attrib):
+            return False
+        try:
+            img = st.resolve(src)
+        except (KeyError, ValueError):
+            return False
+        dims = _image_resolved_dims(node, img.shape[1], img.shape[0])
+        if dims is None:
+            return False
+        rw, rh = dims
     rto = _parse_rto(node)
     tg = _element_transform(node, tag)
     if rto is None or tg is None:
@@ -1546,7 +1583,7 @@ def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalS
             or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS
         ):
             return False
-        if any("." in c.tag.split("}")[-1] and not c.tag.endswith("VisualStateGroups") for c in node):
+        if not _canvas_children_ok(node, name, st):
             return False
         cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
         if not (math.isfinite(cx) and math.isfinite(cy)):
@@ -1558,7 +1595,11 @@ def _subtree_outside_crop(node: ET.Element, px: float, py: float, st: _GearEvalS
                 px + cx < nx1 and px + cx + cw > nx0 and py + cy < ny1 and py + cy + ch > ny0
             ):
                 return False
-        return all(_subtree_outside_crop(child, px + cx, py + cy, st) for child in node)
+        return all(
+            _subtree_outside_crop(child, px + cx, py + cy, st)
+            for child in node
+            if child.tag != f"{_UI}Canvas.RenderTransform"
+        )
     if tag in ("Rectangle", "Image"):
         return _rect_or_image_outside(node, tag, px, py, name, st)
     return tag == "FastTextBlock" and _text_node_outside_crop(node, px, py, st)
@@ -2029,12 +2070,16 @@ def _eval_canvas(node: ET.Element, root: ET.Element, px: float, py: float, name:
             return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if any("." in c.tag.split("}")[-1] and not c.tag.endswith("VisualStateGroups") for c in node):
+    if not _canvas_children_ok(node, name, st):
         return False
     cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
     if not (math.isfinite(cx) and math.isfinite(cy)) or not _eval_canvas_bg(node, root, px, py, cx, cy, st):
         return False
-    return all(_eval_node(child, root, px + cx, py + cy, st) for child in _sort_children_zindex(node))
+    return all(
+        _eval_node(child, root, px + cx, py + cy, st)
+        for child in _sort_children_zindex(node)
+        if child.tag != f"{_UI}Canvas.RenderTransform"
+    )
 
 
 def _gear_island(
@@ -3302,8 +3347,26 @@ class _TachEvalState:
 
 
 def _tach_static_skip(name: str, vis: str, op: float, st: _GearEvalState) -> bool:
-    """True when an un-animated element is a harmless startup opacity=0 mask."""
-    return vis == "Visible" and op == 0.0 and name not in st.controlled_targets
+    """True when an un-animated element is a harmless startup opacity=0 mask or static hidden node."""
+    if op == 0.0 and name not in st.controlled_targets:
+        return True
+    return vis != "Visible" and name not in st.all_targets
+
+
+def _image_resolved_dims(node: ET.Element, sw: int, sh: int) -> tuple[float, float] | None:
+    """Resolve WPF Image (width, height), supporting Auto omitted Width or Height from native aspect."""
+    has_w, has_h = "Width" in node.attrib, "Height" in node.attrib
+    if not has_w and not has_h:
+        return (float(sw), float(sh))
+    rw = float(node.get("Width", 0)) if has_w else 0.0
+    rh = float(node.get("Height", 0)) if has_h else 0.0
+    if not (math.isfinite(rw) and math.isfinite(rh)):
+        return None
+    if has_w and not has_h and rw > 0:
+        rh = rw * (sh / sw)
+    elif has_h and not has_w and rh > 0:
+        rw = rh * (sw / sh)
+    return (rw, rh) if (rw > 0 and rh > 0) else None
 
 
 def _eval_tach_rect_live(
@@ -3439,9 +3502,16 @@ def _eval_tach_image(
     if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
         return False
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
-    rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
-    if not all(math.isfinite(v) for v in (rx, ry, rw, rh)) or rw <= 0 or rh <= 0 or not tst.has_base:
+    if not (math.isfinite(rx) and math.isfinite(ry)) or not tst.has_base:
         return False
+    img = st.resolve(node.attrib["Source"])
+    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 4:
+        return False
+    sh, sw = img.shape[:2]
+    dims = _image_resolved_dims(node, sw, sh)
+    if dims is None:
+        return False
+    rw, rh = dims
     bounds = _elem_transformed_bounds(node, "Image", rx, ry, rw, rh)
     if bounds is None:
         return False
@@ -3451,10 +3521,6 @@ def _eval_tach_image(
         return False
     if bx1 <= nx0 or bx0 >= nx1 or by1 <= ny0 or by0 >= ny1:
         return True
-    img = st.resolve(node.attrib["Source"])
-    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 4:
-        return False
-    sh, sw = img.shape[:2]
     if not _valid_image_stretch(node, rw, rh, sw, sh):
         return False
     if not is_live:
@@ -3552,6 +3618,23 @@ def _eval_tach_canvas_bg(
     return True
 
 
+def _canvas_children_ok(node: ET.Element, name: str, st: _GearEvalState) -> bool:
+    """Allow VisualStateGroups and exact identity Canvas.RenderTransform (Blend boilerplate) when not geom-animated."""
+    rt_tag = f"{_UI}Canvas.RenderTransform"
+    saw_rt = False
+    for c in node:
+        ctag = c.tag.split("}")[-1]
+        if "." not in ctag or c.tag.endswith("VisualStateGroups"):
+            continue
+        if c.tag == rt_tag and not saw_rt and name not in st.geom_targets:
+            saw_rt = True
+            if _parse_transform_group(c) != (1.0, 1.0, 0.0, 0.0, False):
+                return False
+            continue
+        return False
+    return True
+
+
 def _eval_tach_canvas(
     node: ET.Element,
     root: ET.Element,
@@ -3576,7 +3659,7 @@ def _eval_tach_canvas(
             return name not in st.geom_targets and _subtree_outside_crop(node, px, py, st)
     if node.get("ClipToBounds", "False") == "True" or node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if any("." in c.tag.split("}")[-1] and not c.tag.endswith("VisualStateGroups") for c in node):
+    if not _canvas_children_ok(node, name, st):
         return False
     cx, cy = float(node.get("Canvas.Left", 0)), float(node.get("Canvas.Top", 0))
     if not (math.isfinite(cx) and math.isfinite(cy)):
@@ -3584,7 +3667,11 @@ def _eval_tach_canvas(
     if not _eval_tach_canvas_bg(node, root, px, py, cx, cy, is_tach_canvas=is_tach_canvas, tst=tst):
         return False
     next_chain = (*anc_chain, (name, vis, op)) if is_tach_canvas else anc_chain
-    return all(_eval_tach_node(child, root, px + cx, py + cy, next_chain, tst) for child in _sort_children_zindex(node))
+    return all(
+        _eval_tach_node(child, root, px + cx, py + cy, next_chain, tst)
+        for child in _sort_children_zindex(node)
+        if child.tag != f"{_UI}Canvas.RenderTransform"
+    )
 
 
 def _eval_tach_node(
@@ -3705,7 +3792,7 @@ def _static_op_edram_rgba(
 
 
 def _merge_identical_live_ops(ops: list[_TachOp]) -> list[_TachOp]:
-    """Collapse matching `*_On` + `*_Flashing` pairs with identical box & RGBA and no intervening overlap."""
+    """Collapse matching `*_On` + `*_Flashing` pairs with identical box & RGBA across time-disjoint live ops."""
     out = list(ops)
     i = 0
     while i < len(out):
@@ -3721,15 +3808,24 @@ def _merge_identical_live_ops(ops: list[_TachOp]) -> list[_TachOp]:
             qy0, qy1, qx0, qx1, rgba_b, curve_b = out[j].payload
             same_box = (py0, py1, px0, px1) == (qy0, qy1, qx0, qx1)
             if same_box and rgba_a.shape == rgba_b.shape and np.allclose(rgba_a, rgba_b, atol=1e-6):
-                summed = _sum_curves(curve_a, curve_b)
+                # Commuting j backward past intervening live ops k in (i, j) is exact when every
+                # spatially overlapping k has strictly disjoint non-zero time support with j.
+                can_commute = all(
+                    not (
+                        out[k].payload[0] < qy1
+                        and out[k].payload[1] > qy0
+                        and out[k].payload[2] < qx1
+                        and out[k].payload[3] > qx0
+                    )
+                    or _sum_curves(out[k].payload[5], curve_b) is not None
+                    for k in range(i + 1, j)
+                )
+                summed = _sum_curves(curve_a, curve_b) if can_commute else None
                 if summed is not None and _curve_to_slide(summed) is not None:
                     out[i] = _TachOp("live", (py0, py1, px0, px1, rgba_a, summed))
                     out.pop(j)
                     merged = True
                     break
-            elif qy0 < py1 and qy1 > py0 and qx0 < px1 and qx1 > px0:
-                # An overlapping distinct live layer between i and j prevents commuting j past it.
-                break
         if not merged:
             i += 1
     return out

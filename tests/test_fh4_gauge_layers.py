@@ -2711,3 +2711,104 @@ class Part5bLiveTachLedTests(unittest.TestCase):
         ramp_down = ((0.0, 0.0, 0.0), (0.4, 0.0, 1.0), (0.6, 0.0, 0.0), (1.0, 0.0, 0.0))
         ramp_up = ((0.0, 0.0, 0.0), (0.4, 0.0, 0.0), (0.6, 1.0, 1.0), (1.0, 1.0, 1.0))
         self.assertIsNone(gauges._sum_curves(ramp_down, ramp_up))
+
+    def test_tach_disjoint_commutation_identity_canvas_auto_image_and_scaled_offcrop(self):
+        # Exercises all Part 5B follow-up derivations together:
+        # 1. Identity <Canvas.RenderTransform> accepted on Shift_Lights (non-identity rejected);
+        # 2. WPF Auto single-dimension <Image> (Width="64", omitted Height on 64x64 sprite);
+        # 3. Static un-animated Visibility="Hidden" overlay skipped without blocking island;
+        # 4. Time-disjoint Led_On + Led_Flash commutes past intervening Low_On into 1 layer (2 total);
+        # 5. Exact .vfont overhang + ScaleY=1.2 + SkewTransform off-crop text culled safely;
+        # 6. Coexistence with live {Binding Gear} on island 1 with 0 BC3 bleed & 0 control errors.
+        xy = np.array(
+            [
+                [564.0, 172.0],
+                [604.0, 172.0],
+                [604.0, 196.0],
+                [564.0, 196.0],
+                [802.0, 386.0],
+                [878.0, 386.0],
+                [878.0, 462.0],
+                [802.0, 462.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        sec, sub, uv = self._make_sub(xy, ix)
+        on_img = np.zeros((64, 64, 4), np.uint8)
+        on_img[:, :] = (40, 240, 60, 255)
+        low_img = np.zeros((64, 64, 4), np.uint8)
+        low_img[:, :] = (30, 80, 240, 255)
+
+        def build_page(canvas_rt: str):
+            res = """
+                <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Config" MaxRpm="8500.0"/>
+                <Storyboard x:Key="Shift_Progress">
+                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Led_On" Storyboard.TargetProperty="(UIElement.Visibility)">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.7" Value="{x:Static Visibility.Visible}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.87" Value="{x:Static Visibility.Hidden}"/>
+                    </ObjectAnimationUsingKeyFrames>
+                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Low_On" Storyboard.TargetProperty="(UIElement.Visibility)">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.5" Value="{x:Static Visibility.Hidden}"/>
+                    </ObjectAnimationUsingKeyFrames>
+                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="FLASHING" Storyboard.TargetProperty="(UIElement.Visibility)">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.9" Value="{x:Static Visibility.Visible}"/>
+                    </ObjectAnimationUsingKeyFrames>
+                </Storyboard>
+                <Storyboard x:Key="Shift_Flash" RepeatBehavior="Forever">
+                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Led_Flash" Storyboard.TargetProperty="(UIElement.Visibility)">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.1" Value="{x:Static Visibility.Hidden}"/>
+                    </ObjectAnimationUsingKeyFrames>
+                </Storyboard>
+            """
+            children = f"""
+                <Canvas x:Name="Shift_Lights" Canvas.Left="552" Canvas.Top="152" Width="64" Height="64">
+                    {canvas_rt}
+                    <Rectangle x:Name="StaticHidden" Fill="#FFFF0000" Canvas.Left="0" Canvas.Top="0" Width="64" Height="64" Visibility="Hidden"/>
+                    <Image x:Name="Led_On" Source="game:/media/cars/TEST/UI/On.png" Stretch="Fill" Width="64" Canvas.Left="0" Canvas.Top="0" Visibility="Hidden"/>
+                    <Image x:Name="Low_On" Source="game:/media/cars/TEST/UI/Low.png" Stretch="Fill" Width="64" Height="64" Canvas.Left="0" Canvas.Top="0" Visibility="Visible"/>
+                    <Canvas x:Name="FLASHING" Visibility="Hidden">
+                        <Image x:Name="Led_Flash" Source="game:/media/cars/TEST/UI/On.png" Stretch="Fill" Width="64" Canvas.Left="0" Canvas.Top="0"/>
+                    </Canvas>
+                </Canvas>
+                <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" Text="{{Binding Gear}}"
+                    FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                    Canvas.Left="800" Canvas.Top="392" Width="80" FontSize="56"/>
+                <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="OffCropScaled" Text="{{Binding Speed}}"
+                    FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                    Canvas.Left="100" Canvas.Top="170" Width="80" Height="60" FontSize="40" RenderTransformOrigin="0.5,0.5">
+                    <f:FastTextBlock.RenderTransform><TransformGroup><ScaleTransform ScaleY="1.2"/><SkewTransform AngleX="-5"/></TransformGroup></f:FastTextBlock.RenderTransform>
+                </f:FastTextBlock>
+            """
+            return ElementTree.fromstring(
+                '<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+                'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:f="clr-namespace:ForzaUI">'
+                f"<Page.Resources>{res}</Page.Resources>"
+                '<Page.Triggers><EventTrigger RoutedEvent="FrameworkElement.Loaded">'
+                '<BeginStoryboard Storyboard="{StaticResource Shift_Flash}"/></EventTrigger></Page.Triggers>'
+                '<f:StoryboardController Target="{StaticResource Shift_Progress}" SeekPct="{Binding Tach}"/>'
+                f'<Canvas Width="1280" Height="720" Background="Black">{children}</Canvas></Page>'
+            )
+
+        id_rt = "<Canvas.RenderTransform><TransformGroup><ScaleTransform/><SkewTransform/><RotateTransform/><TranslateTransform/></TransformGroup></Canvas.RenderTransform>"
+        panel = self._find_archive(build_page(id_rt), sub, uv, ix, {"on": on_img, "low": low_img})
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.tach)
+        self.assertEqual(len(panel.gears), 1)
+        # Led_On + Led_Flash commute past time-disjoint Low_On into 1 layer -> 2 layers total.
+        self.assertEqual(len(panel.tach.layers), 2)
+        fit = panel.bind(
+            CockpitFit(None, {}, (), (), "", {}, {}, {}),
+            cull_sections([sec], {(0, 0): {0, 1, 2, 3}}),
+            vo3d_data=_fake_vo3d(6),
+        )
+        self.assertEqual(fit.digital_displays["tach_layers"], 2)
+        self.assertEqual(fit.digital_displays["gear"], 1)
+
+        # Non-identity Canvas.RenderTransform must still be rejected.
+        bad_rt = '<Canvas.RenderTransform><TransformGroup><TranslateTransform X="12"/></TransformGroup></Canvas.RenderTransform>'
+        self.assertIsNone(self._find_archive(build_page(bad_rt), sub, uv, ix, {"on": on_img, "low": low_img}))
