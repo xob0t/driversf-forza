@@ -237,6 +237,18 @@ def test_chassis_variant_copies_keep_driving_ids_when_part_zero_changes():
     assert copies(-1) == copies(0) == copies(2)
 
 
+def test_variant_draw_count_matches_primitive_splits_and_reflection_twins():
+    builder = Builder(b"test")
+    mat = b"material"
+    builder.layout[mat] = (28, 5)
+    draw = builder.add_flat(mat, bytes(3 * 28), [0, 1, 2] * 65536)
+    parts = {0: {4: [draw], 8: [draw]}, 1: {4: [draw]}}
+    textures = SimpleNamespace(mul_to_refl={mat: b"reflect0"})
+    count = vista.merged_count(parts, textures)
+    builder.split_scene_draws(parts)
+    assert count == 2 * len(parts[0][4]) == 4
+
+
 def test_disc_full_lod_keeps_the_original_individual_and_merged_draws():
     pair = (0, 0)
     plan = SimpleNamespace(

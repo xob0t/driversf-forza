@@ -1024,7 +1024,6 @@ def convert(
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
-        original_count = None
         part_lods: dict[int, dict[int, list[NewSub]]] = {0: {}}
         for mask, lod in opts.lods.items():
             if dmg is not None:  # per-panel parts plus the merged part 0
@@ -1041,9 +1040,11 @@ def convert(
                     "sky_map": full_sky,
                     "host_free_plates": hf_plates,
                 }
-                if vista:
-                    original_count = vista.original_draw_count(dmg, builder, lod, panel_options)
+                original_count = vista.original_draw_count(dmg, builder, lod, panel_options) if vista else None
                 dmg.full_lod(builder, part_lods, mask, lod, vista=vista, **panel_options)
+                if original_count is not None:
+                    # Compare both merges before the calipers append their own body draws.
+                    variant_delta = fh4_forzavista.merged_count(part_lods, tex_full) - original_count
             else:
                 part_lods[0][mask] = add_geometry(
                     builder,
@@ -1105,8 +1106,6 @@ def convert(
             calipers.add_parts(builder, part_lods, min(opts.lods), tex_full, brakes, exterior=False)
         if car.scene is not None:
             builder.split_scene_draws(part_lods)
-            if original_count is not None:
-                variant_delta = fh4_forzavista.merged_count(part_lods, tex_full) - original_count
         full_twins = rebuild_drsp(
             stream,
             child(child(full, "MDXN"), "DRSP"),

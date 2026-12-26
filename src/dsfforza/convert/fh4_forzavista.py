@@ -276,7 +276,6 @@ class Replacement:
         probe = Builder(builder.uid_prefix, layout=builder.layout)
         parts = {}
         plan.full_lod(probe, parts, 4, lod, **kwargs)
-        probe.split_scene_draws(parts)
         return merged_count(parts, kwargs["textures"])
 
     def separate(self, sections, triangles):
@@ -309,8 +308,11 @@ class Replacement:
 
 
 def merged_count(parts, textures):
-    # rebuild_modl also lists the reflection twin for each multiply draw.
-    return sum(1 + (s.material in textures.mul_to_refl) for s in parts[0][4])
+    # Builder.split_scene_draws splits at 65,535 primitives, then
+    # rebuild_modl lists the reflection twin for each multiply draw.
+    return sum(
+        math.ceil(s.index_count / (3 * 0xFFFF)) * (1 + (s.material in textures.mul_to_refl)) for s in parts[0][4]
+    )
 
 
 def replacement(damage, mask, textures):
