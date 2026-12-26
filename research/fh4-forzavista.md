@@ -214,20 +214,25 @@ and peak at 5,248 per car. Only paired builds measure net archive cost.
 
 ## Paired builds
 
-Local `out/before` and `out/after` used the same SQLite export and
-stock specifications. Each fleet worker ran archive lint. In the table,
+The paired archives in `out/final-before` and `out/final-after` use
+the same SQLite export and stock specifications. Baseline 66a6c507
+includes stock brake calipers. The next upstream change only affects
+the plugin. The two batches in `out/rebase-*` and `out/fresh-*` used
+one worker. All 14 archive lints reported zero problems. The six
+cars with calipers retained identical caliper reports. All seven
+kept their factory palette counts. In the table,
 bytes are uncompressed VEHC payload lengths. Triangle counts are new
 individual SLOD triangles before subtracting replaced driving draws.
 
 | FH4 media | Kind 0 before | Kind 0 after | Delta | New triangles | DDS bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 343_Warthog_15 | 6,873,088 | 7,004,160 | 131,072 | 3,533 | 448 |
+| BMW_M4_14 | 7,254,016 | 9,183,232 | 1,929,216 | 57,718 | 5,248 |
 | CHE_BelAir_57 | 6,721,536 | 8,863,744 | 2,142,208 | 61,393 | 1,408 |
-| FER_F142_10 | 6,799,360 | 7,262,208 | 462,848 | 12,672 | 1,408 |
-| FOR_MustangGT_18 | 6,909,952 | 8,552,448 | 1,642,496 | 51,379 | 5,248 |
-| MAZ_RX7_97 | 7,307,264 | 8,384,512 | 1,077,248 | 36,566 | 1,408 |
-| NIS_370Z_10 | 6,946,816 | 6,967,296 | 20,480 | 386 | 448 |
-| POR_911GT3RS_16 | 7,254,016 | 8,331,264 | 1,077,248 | 39,809 | 5,248 |
+| FER_F142_10 | 6,889,472 | 7,352,320 | 462,848 | 12,672 | 1,408 |
+| FOR_MustangGT_18 | 7,032,832 | 8,675,328 | 1,642,496 | 51,379 | 5,248 |
+| MAZ_RX7_97 | 7,532,544 | 8,613,888 | 1,081,344 | 36,566 | 1,408 |
+| NIS_370Z_10 | 7,176,192 | 7,196,672 | 20,480 | 386 | 448 |
+| POR_911GT3RS_16 | 7,389,184 | 8,466,432 | 1,077,248 | 39,809 | 5,248 |
 
 All seven have byte-identical kind 1, kind 2 and picture.dds. For
 each new MACO, resolving every MODL → SBMC → index → vertex showed
@@ -241,17 +246,17 @@ draws. The net change in triangles is the index delta divided by three.
 
 | Car | Vertex bytes before → after | Indices before → after | Net triangles |
 | --- | ---: | ---: | ---: |
-| Warthog | 682,260 → 779,336 | 87,660 → 98,019 | +3,453 |
-| Bel Air | 456,920 → 2,219,240 | 67,383 → 251,286 | +61,301 |
-| 458 Italia | 525,504 → 901,292 | 75,678 → 113,385 | +12,569 |
-| Mustang | 641,556 → 1,961,980 | 94,482 → 247,917 | +51,145 |
-| RX-7 | 638,892 → 1,487,096 | 100,167 → 209,337 | +36,390 |
-| 370Z | 627,940 → 637,656 | 91,254 → 92,262 | +336 |
-| 911 GT3 RS | 568,044 → 1,392,448 | 87,186 → 206,175 | +39,663 |
+| BMW_M4_14 | 797,996 → 2,367,536 | 102,660 → 274,884 | +57,408 |
+| CHE_BelAir_57 | 456,920 → 2,219,240 | 67,383 → 251,196 | +61,271 |
+| FER_F142_10 | 552,000 → 927,788 | 77,550 → 115,257 | +12,569 |
+| FOR_MustangGT_18 | 694,132 → 2,014,556 | 98,046 → 251,481 | +51,145 |
+| MAZ_RX7_97 | 670,380 → 1,518,584 | 102,363 → 211,533 | +36,390 |
+| NIS_370Z_10 | 660,580 → 670,296 | 93,582 → 94,590 | +336 |
+| POR_911GT3RS_16 | 596,076 → 1,420,480 | 89,334 → 208,323 | +39,663 |
 
-The largest full payload was the Bel Air's 8,863,744 bytes before
-read rounding. The largest NONR was 379,184 bytes on the 458,
-leaving 67,280 bytes of 0x6d000. In `out/rc/fh4`, render_compare
+The largest full payload was the BMW's 9,183,232 bytes before
+read rounding. The largest NONR was 379,920 bytes on the 458,
+leaving 66,544 bytes of 0x6d000. In `out/rc/final`, render_compare
 found seven changed archives and zero cars drawn differently across
 front three-quarter, rear three-quarter, side, front and rear views.
 The local adapter supplied FH4 reports, the decoded scene and its atlas

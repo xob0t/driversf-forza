@@ -244,7 +244,19 @@ def test_full_entry_retry_precedes_any_driving_detail_reduction():
     car = _car(_draw("engine"))
     car.body.append(SimpleNamespace(subsections=[SimpleNamespace(lod=i) for i in (1, 3, 4, 5)]))
     args = port_car.build_parser().parse_args(
-        ["--dsf", "vanilla.sp", "--car", "test", "--out", "unused.sp", "--vehicle-buffer", "--damage", "hull"]
+        [
+            "--dsf",
+            "vanilla.sp",
+            "--car",
+            "test",
+            "--host",
+            "1",
+            "--out",
+            "unused.sp",
+            "--vehicle-buffer",
+            "--damage",
+            "hull",
+        ]
     )
     args.share_host_uids = True
     calls = []
