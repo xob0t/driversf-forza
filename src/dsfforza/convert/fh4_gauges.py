@@ -5239,8 +5239,30 @@ def _backing_camera_eyes(eye_or_fit, vo3d_data: bytes | None) -> tuple[np.ndarra
     return eye, tuple(extras)
 
 
+def _slab_extra_pad(
+    verts: tuple[np.ndarray, ...],
+    dn: np.ndarray,
+    inward: np.ndarray,
+    eye: np.ndarray,
+    extra_eyes: tuple[np.ndarray, ...],
+    floor: float = 0.0,
+) -> float:
+    pad = floor
+    for ek in extra_eyes:
+        for dv in verts:
+            if float(np.dot(dn, ek - dv)) <= _BACKING_F32_TOL:
+                continue
+            ray = dv - ek
+            rl = float(np.linalg.norm(ray))
+            if rl > _BACKING_F32_TOL:
+                p_back = dv + (_BACKING_SLAB_DEPTH / rl) * ray
+                pad = max(pad, -float(np.dot(p_back - eye, inward)))
+    return pad
+
+
 def _slab_bevel_planes(
     corners: tuple[np.ndarray, np.ndarray, np.ndarray],
+    dn: np.ndarray,
     side_normals: list[np.ndarray],
     side_pads: list[float],
     eye: np.ndarray,
@@ -5259,23 +5281,15 @@ def _slab_bevel_planes(
         if p_prev <= 0.0 and p_next <= 0.0:
             continue
         sn_prev, sn_next = side_normals[prev_i], side_normals[k]
-        dot_sn = float(np.dot(sn_prev, sn_next))
         limit = 0.0 if (p_prev > 0.0 and p_next > 0.0) else -_BACKING_FACE_COS_MIN
-        if dot_sn >= limit:
+        if float(np.dot(sn_prev, sn_next)) >= limit:
             continue
         b = sn_prev + sn_next
         bl = float(np.linalg.norm(b))
         if bl <= _BACKING_MIN_AREA_M2:
             continue
         b /= bl
-        b_pad = max(p_prev, p_next)
-        dv = corners[k]
-        for ek in extra_eyes:
-            ray = dv - ek
-            rl = float(np.linalg.norm(ray))
-            if rl > _BACKING_F32_TOL:
-                p_back = dv + (_BACKING_SLAB_DEPTH / rl) * ray
-                b_pad = max(b_pad, -float(np.dot(p_back - eye, b)))
+        b_pad = _slab_extra_pad((corners[k],), dn, b, eye, extra_eyes, floor=max(p_prev, p_next))
         bevel_origins.append(eye - b_pad * b)
         bevel_normals.append(b)
     return bevel_origins, bevel_normals
@@ -5329,40 +5343,33 @@ def _tri_backing_slab(
         if nl <= _BACKING_MIN_AREA_M2:
             return None
         sn /= nl
-        pad = 0.0
-        if expand:
-            cam_pad = 0.0
-            for ek in extra_eyes:
-                for dv in (va, vb):
-                    ray = dv - ek
-                    rl = float(np.linalg.norm(ray))
-                    if rl > _BACKING_F32_TOL:
-                        p_back = dv + (_BACKING_SLAB_DEPTH / rl) * ray
-                        cam_pad = max(cam_pad, -float(np.dot(p_back - eye, sn)))
-            pad = q_side_pad + cam_pad
-            max_pad = max(max_pad, pad)
+        pad = q_side_pad + _slab_extra_pad((va, vb), dn, sn, eye, extra_eyes) if expand else 0.0
+        max_pad = max(max_pad, pad)
         side_origins.append(eye - pad * sn)
         side_normals.append(sn)
         side_pads.append(pad)
-    bevel_origins, bevel_normals = _slab_bevel_planes((d0, d1, d2), side_normals, side_pads, eye, extra_eyes)
+    bevel_origins, bevel_normals = _slab_bevel_planes((d0, d1, d2), dn, side_normals, side_pads, eye, extra_eyes)
     o_front = d0 + (_BACKING_F32_TOL * cos_max) * dn
     o_back = d0 - (_BACKING_SLAB_DEPTH * cos_max) * dn
     origins = np.array((*side_origins, *bevel_origins, o_front, o_back), dtype=np.float64)
     normals = np.array((*side_normals, *bevel_normals, -dn, dn), dtype=np.float64)
-    box_pts = [d0, d1, d2]
-    for ek in (eye, *extra_eyes):
-        for dv in (d0, d1, d2):
-            ray = dv - ek
-            rl = float(np.linalg.norm(ray))
-            if rl > _BACKING_F32_TOL:
-                box_pts.append(dv + (_BACKING_SLAB_DEPTH / rl) * ray)
+    front_eyes = [ek for ek in (eye, *extra_eyes) if float(np.dot(dn, ek - d0)) > _BACKING_F32_TOL]
+    box_pts = [d0, d1, d2] + [
+        dv + (_BACKING_SLAB_DEPTH / max(float(np.linalg.norm(dv - ek)), _BACKING_F32_TOL)) * (dv - ek)
+        for ek in front_eyes
+        for dv in (d0, d1, d2)
+    ]
     all_pts = np.array(box_pts, dtype=np.float64)
     aabb_pad = max_pad + _DSF_QUANT_PAIR
     return _BackingSlab(origins, normals, all_pts.min(axis=0) - aabb_pad, all_pts.max(axis=0) + aabb_pad, quad_normal)
 
 
 def _quad_backing_slabs(quads: list, eye: np.ndarray, extra_eyes: tuple[np.ndarray, ...] = ()) -> list[_BackingSlab]:
-    slabs: list[_BackingSlab] = []
+    # Detect internal shared edges geometrically across all quads (unwelded multi-segment
+    # displays like MAZ_RX8R3_11 duplicate corner vertices across segments and across quads).
+    geom = _GeomPointRegistry()
+    raw_tris: list[tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int, np.ndarray]] = []
+    edge_counts: dict[tuple[int, int], int] = {}
     for quad in quads:
         q_tris = quad.triangles()
         if not q_tris:
@@ -5376,20 +5383,25 @@ def _quad_backing_slabs(quads: list, eye: np.ndarray, extra_eyes: tuple[np.ndarr
         q_n = nsum / nlen
         if float(np.dot(q_n, eye - pts.mean(axis=0))) < 0.0:
             q_n = -q_n
-        edge_counts: dict[tuple[int, int], int] = {}
+        gids = [geom.intern(p) for p in pts]
         for i, j, k in q_tris:
-            for u, v in ((i, j), (j, k), (k, i)):
-                ek = (u, v) if u < v else (v, u)
+            gi, gj, gk = gids[i], gids[j], gids[k]
+            if len({gi, gj, gk}) < 3:
+                continue
+            raw_tris.append((pts[i], pts[j], pts[k], gi, gj, gk, q_n))
+            for gu, gv in ((gi, gj), (gj, gk), (gk, gi)):
+                ek = (gu, gv) if gu < gv else (gv, gu)
                 edge_counts[ek] = edge_counts.get(ek, 0) + 1
-        for i, j, k in q_tris:
-            exp = (
-                edge_counts[(i, j) if i < j else (j, i)] == 1,
-                edge_counts[(j, k) if j < k else (k, j)] == 1,
-                edge_counts[(k, i) if k < i else (i, k)] == 1,
-            )
-            slab = _tri_backing_slab(pts[i], pts[j], pts[k], eye, q_n, extra_eyes, expand_edges=exp)
-            if slab is not None:
-                slabs.append(slab)
+    slabs: list[_BackingSlab] = []
+    for d0, d1, d2, gi, gj, gk, q_n in raw_tris:
+        exp = (
+            edge_counts[(gi, gj) if gi < gj else (gj, gi)] == 1,
+            edge_counts[(gj, gk) if gj < gk else (gk, gj)] == 1,
+            edge_counts[(gk, gi) if gk < gi else (gi, gk)] == 1,
+        )
+        slab = _tri_backing_slab(d0, d1, d2, eye, q_n, extra_eyes, expand_edges=exp)
+        if slab is not None:
+            slabs.append(slab)
     return slabs
 
 
@@ -5783,7 +5795,7 @@ class _BackingSectionPool:
 
 
 def _backing_sub_changes(
-    c_xyz: np.ndarray, c_n: np.ndarray, slabs: list[_BackingSlab]
+    c_xyz: np.ndarray, c_n: np.ndarray, c_area: np.ndarray, slabs: list[_BackingSlab]
 ) -> dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]]:
     """Partition each hit backing triangle into (outside_polys, inside_polys)."""
     changes: dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]] = {}
@@ -5815,15 +5827,18 @@ def _backing_sub_changes(
             out_polys, in_polys = changes.get(ci, ([unit_tri], []))
             if not out_polys:
                 continue
+            tri_area = float(c_area[ci])
             planes = dists[li].T
             next_out: list[list[np.ndarray]] = []
             did_cut = False
             for poly in out_polys:
                 o_pieces, i_piece = _split_bary_poly(poly, planes)
-                if i_piece is not None:
+                if i_piece is not None and _bary_poly_area(i_piece, tri_area) > _BACKING_MIN_AREA_M2:
                     did_cut = True
                     in_polys.append(i_piece)
-                next_out.extend(o_pieces)
+                    next_out.extend(p for p in o_pieces if _bary_poly_area(p, tri_area) > _BACKING_MIN_AREA_M2)
+                else:
+                    next_out.append(poly)
             if did_cut:
                 changes[ci] = (next_out, in_polys)
     return changes
@@ -5991,15 +6006,8 @@ def _find_sub_backing_changes(
     c_xyz = c_xyz[valid]
     c_n = c_cross[valid] / c_len[valid, None]
     c_area = 0.5 * c_len[valid]
-    changes = _backing_sub_changes(c_xyz, c_n, slabs)
-    real_changes: dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]] = {}
-    for ci, (out_polys, in_polys) in changes.items():
-        tri_area = float(c_area[ci])
-        kept_out = [p for p in out_polys if _bary_poly_area(p, tri_area) > _BACKING_MIN_AREA_M2]
-        kept_in = [p for p in in_polys if _bary_poly_area(p, tri_area) > _BACKING_MIN_AREA_M2]
-        if sum(_bary_poly_area(p, tri_area) for p in kept_in) > _BACKING_MIN_AREA_M2:
-            real_changes[int(c_idx[ci])] = (kept_out, kept_in)
-    return t_arr, real_changes
+    changes = _backing_sub_changes(c_xyz, c_n, c_area, slabs)
+    return t_arr, {int(c_idx[ci]): pair for ci, pair in changes.items()}
 
 
 def _filter_quantized_nondegenerate(tris: list[tuple[int, int, int]], qpos: np.ndarray) -> list[tuple[int, int, int]]:

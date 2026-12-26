@@ -4020,3 +4020,52 @@ class TestBackingSubtraction(unittest.TestCase):
         # All recessed points must stay strictly within 1 mm of the 6.6 mm sliver (x in [-0.0033, +0.0033]).
         self.assertLessEqual(float(recess_pts[:, 0].max()), 0.0043)
         self.assertGreaterEqual(float(recess_pts[:, 0].min()), -0.0043)
+
+    def test_multi_quad_unwelded_grid_avoids_fragmentation_blowup(self):
+        # Unwelded multi-quad display (like MAZ_RX8R3_11: 80+ triangles across 4 touching quads
+        # with duplicate corner vertices per cell) must detect shared internal edges geometrically
+        # across quads and prune zero-area fragments between slabs so clipping stays bounded and
+        # leaves zero non-recessed backing behind the display.
+        eye = (0.0, 0.0, 0.75)
+        quads = []
+        # 4 touching quads, each a 4x3 grid of 12 unwelded 2-triangle cells (96 tris total, 384 corners).
+        for q_col in range(4):
+            corners = []
+            uvs = []
+            tris = []
+            for row in range(3):
+                for col in range(4):
+                    x0 = -0.04 + (q_col * 4 + col) * 0.005
+                    x1 = x0 + 0.005
+                    y0 = -0.0075 + row * 0.005
+                    y1 = y0 + 0.005
+                    base = len(corners)
+                    corners.extend([(x0, y0, 0.0), (x1, y0, 0.0), (x1, y1, 0.0), (x0, y1, 0.0)])
+                    uvs.extend([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+                    tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]])
+            quads.append(digital_dash.Quad(corners, uvs, digital_dash.STATIC, tris, single_sided=True))
+
+        z_back = -0.00025
+        verts = [
+            carbin.Vertex((-0.08, -0.05, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.08, -0.05, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.08, 0.05, z_back), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.08, 0.05, z_back), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, quads, eye)
+
+        tris_out = sections[0].subsections[0].tri_array()
+        pos_out = gauges._pool_positions(sections[0].lod0_vertices)
+        # No exponential blowup (well under a few thousand triangles for 96 display tris).
+        self.assertLess(len(tris_out), 1500)
+        # All interior display area is recessed beyond SHEET_SAFE_DEPTH (no surface tri overlaps [-0.04, 0.04] x [-0.0075, 0.0075]).
+        surf = pos_out[tris_out][:, :, 2].mean(axis=1) > z_back - 0.001
+        centers = pos_out[tris_out[surf]].mean(axis=1)
+        inside_box = (
+            (centers[:, 0] > -0.039) & (centers[:, 0] < 0.039) & (centers[:, 1] > -0.0065) & (centers[:, 1] < 0.0065)
+        )
+        self.assertFalse(bool(inside_box.any()))
