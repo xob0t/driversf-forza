@@ -1627,7 +1627,167 @@ Matched 6-car paired builds (`out/part5c-935/before-merged` from `93694f4d` vs
 Remaining open in #935: `Dash`-kind `fh4.py:2084` / `SteeringWheel` broadening
 (unlocking steering-wheel Ferrari shift lights and `CAT_R500_13`), true
 wall-clock flashing at arbitrary `MaxRpm`-scaled thresholds (requires a
-`FORZA_Dashboard` ABI extension), `DG1_Arial` runtime RE, `#1140`
-(`FER_812Superfast_18` depth jitter), centered / non-monospace `{Binding Speed}`,
-and non-channel readouts (odometer/trip/fuel/temp/clock — including
-`Text_Clock` on `FER_458Speciale_15` / `FER_488Pista_19`'s right-pod speedo).
+`FORZA_Dashboard` ABI extension), `DG1_Arial` runtime RE, centered /
+non-monospace `{Binding Speed}`, and non-channel readouts
+(odometer/trip/fuel/temp/clock — including `Text_Clock` on `FER_458Speciale_15`
+/ `FER_488Pista_19`'s right-pod speedo).
+
+## Behind-display backing Z-fighting (`#1140`, confirmed-static & confirmed-runtime)
+
+### Root cause (confirmed-static)
+
+- **Transform mismatch between `_Interior` and `Digital_Dials` /
+  `FORZA_Dashboard`**: vanilla `_Interior` colour pass (`GPCH
+  136de89864000000`) transforms vertices with camera-relative
+  `g_mtxWorldRotationToScreen`, whereas `Digital_Dials` (`GPCH
+  d1a1ec7a64000000`) and `FORZA_Dashboard` (`dash_shader.py`) transform through
+  raw world coordinates (`g_ObjectToWorld` + `s_WorldToScreen`). At San
+  Francisco world coordinates (`|W| = 2..4 km`), `float32` cancellation adds up
+  to ~`2.9 mm` per-vertex depth jitter plus `sqrt(3)/4096 = 0.423 mm` `int16`
+  position quantization (`digital_dash.SHEET_SAFE_DEPTH = 3.5 mm`;
+  `research/cockpit.md` #195).
+- **Double-sided `_Interior` backing**: `147 / 147` vanilla kind-1 `_Interior`
+  MACOs set `rs_cullmode = 0` (`D3DCULL_NONE`), so both front- and back-facing
+  backing triangles behind an opaque digital display draw and Z-fight (e.g.
+  `MAZ_RX7_97` has both 10 back-facing `interior` tris at `0.000 mm` and 10
+  front-facing `gauge_emissive` tris at `-0.421 mm`).
+- **Why neither D3D9 depth bias nor forward display lift works**:
+  - `Driver.exe 0x00BBC420` does not restore `rs_zbias` or `rs_zslopebias`
+    (`research/forza-decal-re.md`, `research/fh4-paint.md`), so MACO depth bias
+    is forbidden.
+  - Across the 64 unlocked FH4 digital-panel cars, 3D needles sweep as close as
+    `+0.07 mm` (`POR_911TurboS_14`), `+0.10 mm` (`POR_CarreraGT_03`), `+1.73 mm`
+    (`POR_MecanTurbo_15`), `+2.2 mm` (`FER_F12tdf_15`), 2D speedo needles sit
+    at `+2.5 mm` (`FER_812Superfast_18`, `FER_F12_13`, `FER_F12tdf_15`), and
+    front bezel rims sit at `+0.04..+1.11 mm`. Lifting the digital display by
+    `3.5 mm` would pierce needles and bezels.
+
+### 64-car FH4 digital-panel geometry survey
+
+Surveying all 64 unlocked FH4 digital-panel cars (`Panel.bind` on kind-1 static
+sections) finds **35 / 64** cars have opaque backing triangles parallel to a
+digital display (`|dot(n_back, n_island)| >= cos(45°) = sqrt(1/2)`) within
+`SHEET_SAFE_DEPTH = 3.5 mm` along the driver's line of sight (`29 / 64` have
+`0` behind-display backing overlap, including `POR_911GT3RS_16`,
+`FER_458Speciale_15`, `FER_488Pista_19`, `FER_CaliforniaT_15`, `AST_DBS_09`):
+
+- **Exact coplanar / sub-millimetre severe Z-fighters**:
+  `MAZ_RX7_97` (`0.000` & `-0.421 mm`, `1079.5 mm²`),
+  `POR_911TurboS_14` (`-0.003` & `-0.103 mm`, `112.5 mm²`),
+  `POR_356CEmory_64` (`-0.089 mm`, `24.3 mm²`),
+  `FOR_HooniganF150_77` (`-0.095..-0.152 mm`, `304.2 mm²`),
+  `POR_MecanTurbo_15` (`-0.169 mm`, `108.8 mm²`),
+  `FOR_RangerRaptor_19` (`-0.180 mm`, `960.0 mm²`),
+  `NIS_GTR_12` (`-0.181 mm`, `460.3 mm²`),
+  `CHE_DebertiDriftTruck_18` (`-0.215..-0.576 mm`, `93.3 mm²`),
+  `CAD_Escalade_12` (`-0.309 mm`, `42.9 mm²`),
+  `POR_CaymanGTS_15` (`-0.363 mm`, `86.4 mm²`),
+  `FOR_HooniganEscortCosworth_91` (`-0.377 mm`, `795.6 mm²`),
+  `ARM_GurkhaFF_14` (`-0.463 mm`, `1253.4 mm²`),
+  `POR_918Spyder_14` (`-0.462..-0.857 mm`, `182.8 mm²`, 69 LEDs tilted `39°`),
+  `FER_812Superfast_18` (`-0.477 mm`, `989.6 mm²` — 3 large `861 mm²`
+  `gauge_emissive` triangles behind the 14-tri `Moire` gear shield plus
+  straddling right-pod bezel tails),
+  `POR_CarreraGT_03` (`-0.484 mm`, `276.4 mm²`),
+  `POR_906_66` (`-0.486..-0.578 mm`, `90.8 mm²`),
+  `TOY_GT86_13` (`-0.555 mm`, `327.0 mm²`),
+  `FOR_HooniganEscort_78` (`-0.121..-0.473 mm`, `461.5 mm²`),
+  `MIN_JCWBuggy_18` (`-0.665..-1.208 mm`, `129.9 mm²`),
+  `NIS_R390_98` (`-0.682..-1.020 mm`, `25.0 mm²`),
+  `LAM_LP6704SV_10` (`-0.764..-1.526 mm`, `325.4 mm²`),
+  `FER_F12_13` (`-1.044 mm`, `37.2 mm²`),
+  `FER_F12tdf_15` (`-1.044 mm`, `22.1 mm²`),
+  `FIA_124Spider_17` (`-1.121..-2.122 mm`, `992.9 mm²`),
+  `FOR_14_FiestaGRC_17` (`-1.558 mm`, `60.9 mm²`),
+  `FOR_FiestaSTRX43_15` (`-1.558 mm`, `60.6 mm²`),
+  `FOR_HooniganFiestaWRC_17` / `FOR_MSportFiesta_17` (`552.2 mm²`),
+  `NIS_GTR_17` / `NIS_GTR_RETAIL_17` (`-1.740 mm`, `512.6 mm²`),
+  `MCL_650SSpider_14` / `MCL_650S_15` (`-0.665..-3.42 mm`, `171.9` / `49.6 mm²`),
+  `REN_Clio197_07` (`10.8 mm²` straddling bezel tails), plus sub-mm²
+  behind-perimeter trim tails on `FER_355Berlinetta_94` (`0.25 mm²`) and
+  `MAZ_MX5_16` (`0.06 mm²`).
+
+### Derived fix: watertight conforming eye-frustum backing recess (`_clip_backing_faces`)
+
+In `fh4_gauges.Panel.bind`, directly after `_strip_moved_faces(sections, removed)`
+(operating only on visibility-culled kind-1 `sections`; `cf.static`, sky-AO
+`uncropped_sections`, kind-2 chase cabin, and kind-0 full entry stay untouched):
+
+1. **5-plane eye-frustum slab per emitted digital triangle** (`_tri_backing_slab`):
+   - 3 side planes through `eye = fit.camera or fit.eye` and the triangle's 3
+     edges (oriented inward) — matches the display's exact screen silhouette from
+     `eye` even on `39°`-tilted dials (`POR_918Spyder_14`).
+   - Front plane at `+COPLANAR_EPS * cos_view` (`1 µm`) so exact-coplanar
+     backing (`0.000 mm`) is captured while every front bezel, recess, or needle
+     stays 100% untouched.
+   - Back plane at `-SHEET_SAFE_DEPTH * cos_view` (`-3.5 mm` ray depth).
+2. **Exact 45° face-vs-wall partition**: candidate opaque (`role not in
+   (fm.GLASS, fm.SKIP)`) backing triangles satisfy
+   `|dot(n_back, n_island)| >= sqrt(1/2)`, excluding perpendicular recess/tube
+   walls.
+3. **Barycentric polygon partition, vertex welding, and conforming T-junction
+   splitting** (`_split_bary_poly`, `_BackingWeldPool`, `_split_tjunctions`):
+   - Each hit backing triangle is partitioned into exact disjoint `outside` and
+     `inside` convex polygons in barycentric coordinates (interpolating `pos`,
+     `uv0`, `uv1`, normalized `normal`, `extra[0]` vertex AO, and
+     hemisphere-aligned `_VertexPool.quaternions` lazily without dropping native
+     carbon/trim decal eligibility).
+   - Coincident surface vertices are welded (`1 µm` position, `1e-4` UV0), and
+     every T-junction created on clipped or adjacent untouched triangles is
+     split conformingly (requiring `> 2 * 10 µm` endpoint clearance so nearby
+     unwelded vertices cannot ping-pong). Eliminating T-junctions prevents
+     DSF's `1/4096 m` `int16` vertex quantization from snapping cut midpoints
+     off straight edges and opening 1-pixel sky pinholes across flat dials.
+4. **Watertight ray-recessed pocket + shared-edge skirt**:
+   - Every `inside` polygon vertex is shifted away from `eye` along its view ray
+     by `_BACKING_RECESS_DEPTH = SHEET_SAFE_DEPTH + COPLANAR_EPS` (`3.501 mm`),
+     and every shared boundary edge `(u, v)` between `surface_tris` and
+     `recess_base` is sealed by a 2-triangle skirt `(u, v, deep[v]), (u,
+     deep[v], deep[u])` sharing exact vertex indices with the surrounding dial.
+   - The skirt lies edge-on to `eye` (`|dot(n, u_ray)| < 0.05`, 0 screen pixels)
+     and seals the `±0.122 mm` `int16` perimeter quantization seam against
+     behind-dashboard sky leaks while every non-skirt backing face sits strictly
+     at `>= 3.501 mm` ray depth behind the display.
+   - Digital display vertices move `0.000 mm` (`dig_shift == 0.0` across all 64
+     cars), preserving all front needle and bezel clearances.
+
+### Verification (64-car audit, paired 5-car build, `render_compare diff`, headless VM)
+
+- **64-car production `Panel.bind` audit**: `35 / 64` modified, `29 / 64`
+  untouched (`0` tris changed), `64 / 64` `dig_shift == 0.0`, `64 / 64`
+  `quats_ok == True` and `cf.static` unmutated, and every non-skirt backing
+  face behind every digital display lies strictly at `>= 3.501 mm` ray depth
+  (`MAZ_RX7_97` `3.501 mm`, `FOR_HooniganEscort_78` `3.501 mm`,
+  `POR_911TurboS_14` `3.503 mm`, `FER_812Superfast_18` `3.503 mm`).
+- **Paired 5-car host-free build** (`ef2947f8` before vs `43810bff` after:
+  `FER_812Superfast_18` 304, `POR_911TurboS_14` 305, `POR_918Spyder_14` 306,
+  `POR_911GT3RS_16` 307, `MAZ_MX5_16` 308):
+  - `port_car.run_lint`: `0 problem(s)` on all 5 cars before and after.
+  - VEHC byte-identity: kinds `0` and `2` 100% byte-identical on all 5 cars;
+    `POR_911GT3RS_16` 100% byte-identical across all 3 kinds (`0 px` offline
+    diff); kind-1 index deltas: `FER_812Superfast_18` `+205` tris (`+4 KiB`),
+    `POR_911TurboS_14` `+209` tris (`+4 KiB`), `POR_918Spyder_14` `+3,890` tris
+    (`+68 KiB`), `MAZ_MX5_16` `+264` tris (`+4 KiB`).
+  - `render_compare diff` (`out/rc/fh4-zfight-1140`): `4 changed, 1 unchanged`
+    (`POR_911GT3RS_16` unchanged; the 4 changed cars are FH4-only without
+    FM4/FH1 reference cache).
+  - Offline 1280 × 720 DriverEye renders (rest `55°`/`22°` and swayed `±10 cm`):
+    `POR_911GT3RS_16` `0 px` diff; `POR_911TurboS_14` `0 px` `diff > 15` at
+    rest (`max_d = 10`); `FER_812Superfast_18` zero T-junction hairlines and
+    zero black/sky cracks across the yellow tach dial and right-pod speedo.
+- **Paired headless VM verification (`VM 1: dsfforza-test`)**:
+  `-ProbeIds '304,305,306' -HoldMph '0,40,80' -BurstShots 2 -ShotSeconds 3`
+  (`vm1-20261226-192625` & `vm1-20261226-201900` before vs
+  `vm1-20261226-202214` after, `stage=finished`, `crashed=False`, `48` speed
+  samples up to `80 mph`):
+  - `FER_812Superfast_18` (304): before reproduces `#1140` (diagonal yellow
+    backing bands cutting across orange `3`); after shows **0 Z-fighting
+    frames**, **0 T-junction cracks**, and **0 white sky pinholes** across all
+    captured frames, with clean orange `Moire` `1`/`2`/`3`, live rotating 2D
+    speedo needle, and intact 3D tach needle.
+  - `POR_911TurboS_14` (305): before has severe Z-fighting wiping out the
+    digital gear digit across moving frames; after shows **0 Z-fighting
+    frames** and **0 sky pinholes** with the 3D red tach needle (`+0.07 mm` in
+    front) sweeping cleanly in front.
+  - `POR_918Spyder_14` (306): before shows speckled Z-fighting around the 69
+    tilted tach LEDs; after shows **0 Z-fighting** with clean RPM LEDs.
