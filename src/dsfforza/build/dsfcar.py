@@ -1479,8 +1479,10 @@ def _manifest_year(car: dict, t: dict) -> int | None:
         raw = vs.get("year")
         if _is_int(raw):
             return raw
-        if isinstance(raw, str) and raw.strip().isdigit():
-            return int(raw.strip())
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.isascii() and text.isdigit():
+                return int(text)
     return None
 
 

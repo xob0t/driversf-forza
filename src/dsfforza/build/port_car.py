@@ -2274,27 +2274,28 @@ def _pick_hosts(
         )
     elif host_free and host == "auto":
         host = HOST_FREE_TEMPLATE_ID
-        if sound is None:
+        used_fallback_sound = sound is None
+        if used_fallback_sound:
             sound = HOST_FREE_SOUND_FALLBACK_ID
         choice = {
             "mode": "host-free",
+            "host_free": True,
             "template": HOST_FREE_TEMPLATE_ID,
-            **({"sound_fallback": HOST_FREE_SOUND_FALLBACK_ID} if sound == HOST_FREE_SOUND_FALLBACK_ID else {}),
+            **({"sound_fallback": HOST_FREE_SOUND_FALLBACK_ID} if used_fallback_sound else {}),
         }
         log(
             f"{media}: host-free template {HOST_FREE_TEMPLATE_ID} "
-            f"(fallback VSRT {sound}, skipping per-car host selection)"
+            + (f"(fallback VSRT {sound}, " if used_fallback_sound else "(")
+            + "skipping per-car host selection)"
         )
     else:
-        if host_free and sound is None:
+        used_fallback_sound = host_free and sound is None
+        if used_fallback_sound:
             sound = HOST_FREE_SOUND_FALLBACK_ID
         choice = {
             "mode": "forced" if host != "auto" else "auto",
-            **(
-                {"host_free": True, "sound_fallback": HOST_FREE_SOUND_FALLBACK_ID}
-                if host_free and sound == HOST_FREE_SOUND_FALLBACK_ID
-                else {}
-            ),
+            **({"host_free": True} if host_free else {}),
+            **({"sound_fallback": HOST_FREE_SOUND_FALLBACK_ID} if used_fallback_sound else {}),
         }
     db = gamedb or extract_gamedb([] if getattr(args, "cache_only", False) else isos, game, args.cache)
     dbs = {game: db} if db else None

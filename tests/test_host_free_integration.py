@@ -161,6 +161,10 @@ class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
         base = ["--dsf", "x.sp", "--out", "y.sp", "--car", "NIS_370Z_10"]
         pc_default = port_car.build_parser().parse_args(base)
         pc_sound = port_car.build_parser().parse_args([*base, "--sound-host", "205"])
+        pc_sound_236 = port_car.build_parser().parse_args([*base, "--sound-host", "236"])
+        pc_forced_hf_sound = port_car.build_parser().parse_args(
+            [*base, "--host", "227", "--host-free", "--sound-host", "205"]
+        )
         pc_legacy = port_car.build_parser().parse_args([*base, "--legacy-host"])
         fake_hosts = [
             {"id": 266, "model": "ASYM_Desanne_2007_Civ"},
@@ -180,13 +184,33 @@ class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
                 pc_default, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
             )
             self.assertEqual((host, sound), (266, 236))
+            self.assertTrue(choice.get("host_free"))
             self.assertEqual(choice["sound_fallback"], 236)
 
-            # Explicit --sound-host overrides fallback 236.
-            host_s, sound_s, _, _ = port_car._pick_hosts(
+            # Explicit --sound-host overrides fallback 236 and omits sound_fallback metadata.
+            host_s, sound_s, choice_s, _ = port_car._pick_hosts(
                 pc_sound, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
             )
             self.assertEqual((host_s, sound_s), (266, 205))
+            self.assertTrue(choice_s.get("host_free"))
+            self.assertNotIn("sound_fallback", choice_s)
+
+            # Explicit --sound-host 236 does not masquerade as sound_fallback.
+            host_s236, sound_s236, choice_s236, _ = port_car._pick_hosts(
+                pc_sound_236, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+            self.assertEqual((host_s236, sound_s236), (266, 236))
+            self.assertTrue(choice_s236.get("host_free"))
+            self.assertNotIn("sound_fallback", choice_s236)
+
+            # Explicit --host 227 --host-free --sound-host 205 records host_free=True without sound_fallback.
+            host_f, sound_f, choice_f, _ = port_car._pick_hosts(
+                pc_forced_hf_sound, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+            self.assertEqual((host_f, sound_f), (227, 205))
+            self.assertEqual(choice_f["mode"], "forced")
+            self.assertTrue(choice_f.get("host_free"))
+            self.assertNotIn("sound_fallback", choice_f)
 
         # --legacy-host runs host_select.rank and leaves sound None.
         with (
@@ -270,7 +294,24 @@ class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
         self.assertEqual(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": "2010"}}, {"year": None}), 2010)
         self.assertEqual(dsfcar._manifest_year({"vehicle_stats": {"year": 2011}}, {}), 2011)
         self.assertIsNone(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": ""}}, {}))
+        self.assertIsNone(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": "²"}}, {}))
         self.assertIsNone(dsfcar._manifest_year({}, {}))
+
+    def test_fh4_build_keeps_donor_host_mode(self) -> None:
+        from dsfforza.build import fh4
+
+        spec = SimpleNamespace(media="MAZ_RX7_97", host=227)
+        args_phys = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec, physics=object())
+        self.assertEqual(args_phys.host, 227)
+        self.assertFalse(args_phys.host_free)
+        self.assertEqual(args_phys.handling, "fh4")
+        self.assertFalse(args_phys.no_handling)
+
+        args_nophys = fh4._port_car_args(Path("v.sp"), Path("o.sp"), spec, physics=None)
+        self.assertEqual(args_nophys.host, 227)
+        self.assertFalse(args_nophys.host_free)
+        self.assertTrue(args_nophys.no_handling)
+        self.assertTrue(args_nophys.no_forza_sound)
 
     def test_lua_snippet_and_manager_default_unchanged_without_vehicle_stats(self) -> None:
         entry = {
