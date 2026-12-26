@@ -512,6 +512,16 @@ ranges and materials. The vertex buffer contains position, normal, UV0
 and the baked sky term. Textures are decoded RGBA8, with the first row
 at v=0 as in `car_render._sample_raw`.
 
+**Paint.** Read the full entry's NONR / SPSR / SPSS via
+`paint.palette_set`, preserving SPSP order as in
+[Paint colour](gui-assets.md#paint-colour). Each entry carries
+`Paint.entry`'s two pigment tints, Fresnel terms and metallic flag. The
+swatch shows the face tint (`c2`) converted to sRGB. Selecting another
+entry changes uniforms for paint and paint-linked decals, including the
+studio paint/metallic response unless the decal specifies its own. No
+geometry or texture upload is needed. Cars without a palette retain the
+existing garage fallback.
+
 The screen camera uses a 30 degree vertical field of view and projects
 the eight bounding-box corners to fit the canvas. These are inspection
 controls. Nothing is written to the package or game camera. The WebGL

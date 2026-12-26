@@ -10,7 +10,7 @@ const presets = {
 const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
 
 function controls(canvas, dialog, renderer, signal) {
-  const view = { wire: false };
+  const view = { wire: false, colour: 0 };
   let frame = 0;
   const pointers = new Map();
   const wire = dialog.querySelector("[data-camera=wire]");
@@ -38,6 +38,21 @@ function controls(canvas, dialog, renderer, signal) {
     view.zoom = clamp(view.zoom * factor, 0.5, 8);
     redraw();
   }
+  const colours = dialog.querySelector(".model-colours");
+  const { swatches } = renderer;
+  colours.hidden = swatches.length < 2;
+  function cycle(delta) {
+    const count = swatches.length;
+    if (count < 2) return;
+    view.colour = (view.colour + count + delta) % count;
+    colours.querySelector(".model-swatch").style.backgroundColor = `rgb(${swatches[view.colour].join(",")})`;
+    colours.querySelector(".model-colour").textContent = `Colour ${view.colour + 1} / ${count}`;
+    redraw();
+  }
+  colours.querySelectorAll("[data-colour]").forEach(button => {
+    button.addEventListener("click", () => cycle(Number(button.dataset.colour)), { signal });
+  });
+  cycle(0);
   function action(name) {
     if (name === "in") return zoom(1.25);
     if (name === "out") return zoom(1 / 1.25);
@@ -61,6 +76,7 @@ function controls(canvas, dialog, renderer, signal) {
       ArrowUp: () => orbit(0, step), ArrowDown: () => orbit(0, -step),
       "+": () => action("in"), "=": () => action("in"), "-": () => action("out"),
       Home: () => action("reset"),
+      "[": () => cycle(-1), "]": () => cycle(1),
     };
     if (Object.hasOwn(keys, event.key)) {
       event.preventDefault();

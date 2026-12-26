@@ -3,7 +3,7 @@
 export function unpackModel(bytes) {
   const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
   const start = 4 + length;
-  const { bounds, vertexCount, materials } = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
+  const { bounds, vertexCount, materials, palette = [] } = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
   const payload = bytes.subarray(start);
   const vertexBytes = vertexCount * 9 * 4;
   if (!vertexCount || vertexBytes > payload.length || !bounds.flat().every(Number.isFinite)) {
@@ -18,7 +18,7 @@ export function unpackModel(bytes) {
       throw new Error("Incomplete model texture.");
     }
   }
-  return { bounds, vertexCount, materials, vertices: payload.subarray(0, vertexBytes), payload };
+  return { bounds, vertexCount, materials, palette, vertices: payload.subarray(0, vertexBytes), payload };
 }
 
 // DSF coordinates are +Y up, +Z forward. Fit every corner of the bounding
@@ -220,7 +220,7 @@ export function createRenderer(canvas, bytes) {
     gl.deleteProgram(program);
     releaseContext(gl);
   }
-  const { bounds, vertexCount, materials } = model;
+  const { bounds, vertexCount, materials, palette } = model;
   try {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, model.vertices, gl.STATIC_DRAW);
@@ -251,8 +251,12 @@ export function createRenderer(canvas, bytes) {
   const opaque = materials.filter(m => !Object.hasOwn(rank, m.kind));
   const transparent = materials.filter(m => Object.hasOwn(rank, m.kind)).sort((a,b) => rank[a.kind] - rank[b.kind]);
   const u = uniforms;
-  function draw(m) {
-    const { shading: sh, paint, texture, trim, decal, optics } = m;
+  function draw(m, entry) {
+    const { texture, trim, decal, optics } = m;
+    // Only the body and paint-linked decals reference the car palette.
+    // A decal with its own clear coat retains that material response.
+    const paint = m.paint && entry ? entry.paint : m.paint;
+    const sh = m.paletteShading && entry ? entry.shading : m.shading;
     gl.bindTexture(gl.TEXTURE_2D, textures.get(texture?.offset));
     gl.uniform1i(u.textured, Boolean(texture && (!trim || trim.mode[0])));
     gl.uniform1i(u.chassis, m.kind === "paint" || m.kind === "metallic");
@@ -296,17 +300,18 @@ export function createRenderer(canvas, bytes) {
     gl.uniform4fv(u.projection, cam.projection);
     gl.uniform2fv(u.pan, view.pan);
     gl.uniform1i(u.wire, view.wire);
-    for (const m of opaque) draw(m);
+    const entry = palette[view.colour];
+    for (const m of opaque) draw(m, entry);
     gl.enable(gl.BLEND);
     gl.depthMask(false);
     for (const m of transparent) {
       if (m.kind === "optics_mul") gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
       else if (m.kind === "optics_refl") gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
       else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      draw(m);
+      draw(m, entry);
     }
     gl.depthMask(true);
     gl.disable(gl.BLEND);
   }
-  return { render, dispose, triangles: vertexCount / 3 };
+  return { render, dispose, triangles: vertexCount / 3, swatches: palette.map(entry => entry.swatch) };
 }

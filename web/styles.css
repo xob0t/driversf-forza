@@ -842,6 +842,10 @@ progress::-moz-progress-bar { background: var(--gold); }
 .model-stage p { max-width: 60ch; overflow-wrap: anywhere; padding: 16px; color: var(--text); }
 .model-toolbar { flex-wrap: wrap; }
 .model-toolbar [role=group] { display: flex; gap: 5px; flex-wrap: wrap; }
+.model-toolbar .model-colours { align-items: center; font-variant-numeric: tabular-nums; font-size: 13px; }
+.model-swatch { width: 18px; height: 18px; border-radius: 50%; border: 1px solid #ffffff70; margin-left: 6px; }
+.model-colour { margin-right: 6px; }
+.model-colours button { font: 24px/1 Arial, sans-serif; width: 36px; padding: 0; }
 .model-toolbar [aria-pressed=true] { color: var(--gold); border-color: var(--gold); }
 #model-help { flex-basis: 100%; font-size: 12px; }
 @media (max-width: 720px) {

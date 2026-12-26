@@ -31,6 +31,11 @@ camera buttons for orthogonal directions, **Wireframe** to see triangle
 edges and **Reset view** to return to the starting angle. With the canvas
 focused, use arrow keys, +, - and Home. Escape closes the viewer.
 
+For cars with multiple paint colours, use the arrows beside the swatch
+or press **[** and **]** with the canvas focused. The colours wrap in
+package order. Changing paint leaves the camera and wireframe in place.
+Reopening starts at the first colour. Nothing is saved to the car.
+
 The WebGL 2 preview runs locally and shows the packaged exterior at rest
 under studio lighting. It needs neither a VM nor a capture. Use the
 [headless renderer](../research/headless.md) to check actual D3D9 shader
