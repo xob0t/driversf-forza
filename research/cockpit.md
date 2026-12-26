@@ -1,6 +1,6 @@
 # Cockpit view: interior entry, steering wheel, gauges, head camera
 
-Updated: 2026-12-25
+Updated: 2026-12-26
 
 How DSF draws the cockpit view, where Forza keeps the same data, and what
 `src/dsfforza/convert/cockpit/` (`--cockpit` in `forza2dsf.py`, on by default in
@@ -79,9 +79,13 @@ How DSF draws the cockpit view, where Forza keeps the same data, and what
   match Forza's `0°` cockpit pitch, and `CockpitWheelPosition/RotationOffset`
   applied to the cockpit `steering_wheel` (#503).
 - **Steering wheel & hands:** Skinned to the host's steering record at Forza's
-  size in both views. Hinge and all host steering markers sit on the Forza hub
-  shifted along the column only, so the wheel turns about its hub and every
-  steering marker moves (host 132 has two, #318). `p538`/`p559` = 0; `p95`/`p87`
+  size in both views. Real FM4/FH1 cockpits read Forza's authored rotation pivot
+  and axis (`SteeringWheelPositionLOD0` at `0x228`/`0x22C` and
+  `SteeringWheelAxisLOD0` at `0x238`/`0x23C`, `header_wheel`, #507), falling
+  back to geometry PCA (`fit_wheel_points`) only when header data is absent
+  (FH4, stubs, host interiors). Hinge and all host steering markers sit on the
+  Forza hub shifted along the column only, so the wheel turns about its hub and
+  every steering marker moves (host 132 has two, #318). `p538`/`p559` = 0; `p95`/`p87`
   pass the rim to `dsfcars.asi [hands]`, which places cockpit arms and chase/AI
   drivers' hands on it (#99, #117). The driver seat follows DSF's own
   `seat_for_marker` relation (`VANILLA_MARKER_FROM_SEAT`) on the steering
@@ -344,6 +348,53 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
   from `0.423 -> 0.827` (`AUD_RS6_03`), `0.750 -> 1.000` (`AUD_S4_04`),
   `0.500 -> 1.000` (`LAM_DiabloGTR_99`), and `0.692 -> 1.000` (`HON_NSXR_05`),
   and fixes the negative rim drop on `NIS_3_GTR_08` (`PosY = -0.05`).
+- **Steering wheel rotation axis (`SteeringWheelPositionLOD0` & `SteeringWheelAxisLOD0`, confirmed-static, #507):**
+  Immediately following `SteeringWheelPositionLOD0` (`0x228` FM4 v2 / `0x22C` FH1 v3),
+  the cockpit carbin header stores `CDriverControls::SteeringWheelAxisLOD0` (`4 x f32` BE
+  at `0x238` FM4 v2 / `0x23C` FH1 v3; `carbin.read_header_wheel_axis`): a unit steering-column
+  axis pointing toward the driver (`+z`) directly in carbin space. Across all **729** cached
+  FM4/FH1 car folders (**709** real non-stub cockpits, 10 stubs, 10 missing):
+  - **709/709** real cockpits carry valid `(position, axis)` pairs (`||a||` in
+    `0.99999988..1.00000010`, `max |w| = 0.0`, `az > 0` on 709/709). Direct carbin-space
+    `ax` sign is confirmed on all 13 `|ax| > 0.005` cars (`fh1/JAG_DType_56` `0.00°` vs
+    `10.92°` negated, `fh1/AUS_MiniCooperS_65` `0.02°` vs `10.00°` negated).
+  - `header_wheel` preserves Forza's exact rotation line `(position, axis)` and places
+    `centre = position + depth * axis` in the rim plane (`rad >= RIM_RADIUS_FRAC * r_max`;
+    boss axial offset spans `-51.44..+118.72 mm`, median `+0.44 mm`, e.g. `CHE_CamaroSS_10`
+    `+83 mm`), retiring PCA, `COLUMN_DEPTH = 0.30`, and `WHEEL_DEPTH = 0.22` from all 709
+    real FM4/FH1 cockpits (kept only in the header-less `fit_wheel_points` fallback for
+    FH4, stubs, host interiors, and `steering_axle`). `_fit_cockpit_wheel` transforms
+    `(position, axis)` identically through `CockpitWheelPosition/RotationOffset` on all
+    118 override cars (incl. `MCL_F1_93` `+0.1 rad`: `0.17°` / `1.13 mm` vs post-move PCA).
+  - **709-car before (`fit_wheel`) vs after (`header_wheel`) deltas:**
+    - Axis angle: median `0.34°`, p90 `1.42°`, p99 `3.65°`, max `10.91°` (`AUD_2_R8_06`,
+      vertical LMP1 butterfly yoke `(0, 0, 1)` where PCA tilted `10.9°`), `37 > 2°`.
+    - Centre distance: median `0.61 mm` (perp `0.26 mm`), p90 `12.41 mm`, p99 `38.98 mm`,
+      max `54.65 mm` (`MIT_GTO_97`, `rim_scatter 66.13 -> 26.61 mm`; `VW_Corrado_95`
+      `49.18 mm`, `65.81 -> 23.71 mm`; `FOR_5_FGFalcon_11` 1 m column `0.986 m` handled
+      without slicing), `140 > 5 mm`.
+    - Radius `|diff|`: median `1.38 mm`, p90 `5.88 mm`, max `17.84 mm` (`LOT_EVORAS_11`,
+      eccentric flat-bottom wheel); `rim_scatter` median `23.90 -> 23.56 mm`, max
+      `66.13 -> 50.66 mm`.
+    - Main-carbin `fit_main_wheel` seeded by `header_wheel.axis`: `709/709` fit cleanly
+      (`r = 0.1014..0.2315 m`, max move `0.3522 m`, `0/709` rejected, `0/709` retries,
+      including `FOR_MustangBOSS429_70` at `r = 0.1638 m`), retiring the fitted
+      `1.3 * r + 0.05` retry window.
+  - **Paired 6-car build verification (`out/before` `6d02ea2d` vs `out/after` `0d88904f`:**
+    `FOR_5_FGFalcon_11`, `AUD_2_R8_06`, `MIT_GTO_97`, `VW_Corrado_95`, `MCL_F1_93`,
+    `DOD_Durango_99` control):
+    - `6/6` pass batch archive lint (`0` failures); `DOD_Durango_99` (stub cockpit) is
+      byte-identical across all three entries (`k0`/`k1`/`k2`); all 5 real-cockpit cars
+      keep `k1` (interior) byte-identical at rest, updating only `k0` (`UPVH`/`VO3D`/`VXDT`)
+      and `k2` (`VXDT`).
+    - `render_compare diff` (`out/rc/wheel-axis-507`): `5 changed (0 drawn differently,
+      5 alike), 1 unchanged` (`FOR_5_FGFalcon_11` `2.729 -> 2.729`, `AUD_2_R8_06`
+      `1.585 -> 1.585`, `MIT_GTO_97` `1.4 -> 1.4`, `VW_Corrado_95` `0.59 -> 0.59`,
+      `MCL_F1_93` `0 -> 0`).
+    - `dsff steering_axle` cockpit `ring_error` (rim eccentricity around the hinge axis):
+      drops from median `0.99 cm` / max `2.65 cm` (`MIT_GTO_97` `2.65 -> 0.45 cm`,
+      `VW_Corrado_95` `1.93 -> 0.43 cm`, `AUD_2_R8_06` `1.0 -> 0.3 cm`, `3 > 0.5 cm`) to
+      median `0.30 cm` / max `0.45 cm` (`0/6 > 0.5 cm`).
 - **Why `RIM_DROP_DEG = 7.9°` was removed:** Using the wrong `wheel.centre`
   anchor placed the raw Forza eye 5.77 cm too low (703-car rim drop median
   `+3.69°`, min `-11.01°`, 667/703 below `7.9°`). With `PartId=9`,
@@ -355,9 +406,12 @@ centre, not a pivot. The main carbin's `interior`, `seatL/R`, `steering_wheel`
 
 ## What the converter does
 
-`cockpit.fit()` measures the wheel (`fit_wheel_points`, picking lowest
-`rim_scatter` across full-point PCA, refitted rim plane, and driver-end 0.22 m
-slice for wheels carrying a column > 0.30 m deep, PR #69), needles (from the
+`cockpit.fit()` measures the wheel (`header_wheel` from the cockpit carbin
+header's `SteeringWheelPositionLOD0` / `SteeringWheelAxisLOD0` on real FM4/FH1
+cockpits, falling back to `fit_wheel_points` — picking lowest `rim_scatter`
+across full-point PCA, refitted rim plane, and driver-end 0.22 m slice for
+wheels carrying a column > 0.30 m deep, PR #69 — only when header data is
+absent), needles (from the
 cockpit carbin header's `Gauges` table via `header_gauge`, falling back to
 `fit_gauge` pose rotation only when absent or inconsistent with the meshes),
 side mirror centres, eye, digital displays, and shell LOD.
@@ -2198,9 +2252,11 @@ at `(0, 0.469, 0.428)` in seat frame). Forza's `CarAttribs.xml`
 
 1. `p538`/`p559` are always zeroed (`hand_params`) so the wheel draws at Forza's
    position.
-2. `fit_wheel_points` (PR #69) evaluates full-point PCA, refitted rim plane, and
-   driver-end 0.22 m slice (for sections >0.30 m deep carrying a column: 5 FG
-   Falcon racers, TT-R 2004), keeping lowest `rim_scatter`.
+2. `header_wheel` (#507) reads `SteeringWheelPositionLOD0` and
+   `SteeringWheelAxisLOD0` directly from the cockpit carbin header on all 709
+   real FM4/FH1 cockpits; `fit_wheel_points` (PR #69: full-point PCA, refitted
+   rim plane, and driver-end 0.22 m slice for sections >0.30 m deep) stays only
+   as the header-less fallback (FH4, stubs, host interiors).
 3. Early in-plane `hand_shift` (capped 6 cm) and `hand_wheel_scale` were
    superseded by hub-centric rotation + `dsfcars.asi [hands]` below.
 4. User reports not reproduced: WRX "upside down" wheel (upright offline and in
@@ -2684,7 +2740,7 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
 | `FLAT_COCKPIT` wood fallback (`wood.xds` absent from cache), `dsf_dial_bezel`, `FLAT_DEFAULT`, `DISPLAY_COLOUR`, `cutout_colour` `(34, 34, 36)` | | fitted (TODO) | mirror glass (`GLOBAL_Chassis_Chrome` 147/147 vanilla interiors), tiling chrome (`GLOBAL_LOD_Chrome` 99/147), Forza procedural/shared trims (`Normal.xml` + `ShaderSettings.xml` + `Shared.zip`), and car-atlas flat trims (`mottled`, `stitching`, `bump_stitching`, tiling `metal`/`plastic`/`leather` via `interior_LOD0`/`nodamage_LOD0`) derived (#507); `wood.xds` not yet extracted by `port_car.py`, `cockpit_digital_gauge` has no off-state texture, `cutout_colour` needs per-region backing in `dsf_materials` | #507 |
 | `visibility.visible_triangles` `near_keep` 0.25 m, `tiny_slack` 3%, chase cull `tiny_slack` 0.5%, `CHASE_AZIMUTHS` 12 | | fitted (TODO) | rasteriser visibility guards. `CULL_OFFSETS` / `HEAD_OFFSETS` retain the sway and rearward samples (#507). Host-aware `cull_offsets` also samples parked right look (`0x005b8252..0x005b82a7`, #937) and steady-state speed advance `p542` (`0x005b6660..0x005b6792`, `0x005b8a3e..0x005b8b06`, #937). Per-host chase camera `chase_camera` (`p302`, `p301 + p304`) derived from `Driver.exe` `0x005b2c2f` / `0x005af51b` (#507) | #507 |
 | DXT1 atlas, interior weight 4, `COCKPIT_GLOSS_MATERIALS` 6, `headlights` off | | budget (TODO) | MDXN/resolution budgets toward `INTERIOR_MDXN_LIMIT` (`0x12D000`); `shell_lod` moved to visibility-culled LOD 1 (#1035); 147/147 vanilla `_Interior` textures are 512² DXT5 and GPCH 169 masks specular (`0.03`, power 24) by diffuse alpha (9 kind-1 DXT1s are small digital-dial textures); 0/703 cars exceed 6 outside cockpit gloss materials; 147 FH1 cars carry `headlight*` in `cockpit.carbin` (28 with non-glass tris visible from the eye) and stay skipped by default (#507) | #507 |
-| `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `1.3 r + 5 cm`, rim >=75% radius, `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | 722-car survey measured continuous distributions (main radii `0.101..0.232 m`, moves max `0.349 m`, 0/703 rejected; driver-end slice wins on 15/703 cars with `0.34..0.97 m` columns); main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
+| `MAIN_WHEEL_RADIUS`, `MAIN_WHEEL_MAX_MOVE`, `RIM_RADIUS_FRAC` (0.75), header-less fallback `COLUMN_DEPTH` / `WHEEL_DEPTH` | | fitted (TODO) | `SteeringWheelPositionLOD0` + `SteeringWheelAxisLOD0` (`0x228`/`0x238` FM4, `0x22C`/`0x23C` FH1) retire PCA and `COLUMN_DEPTH` / `WHEEL_DEPTH` from all 709/709 real FM4/FH1 cockpits (`header_wheel`), and `fit_main_wheel`'s `1.3 r + 5 cm` retry window is removed (0/709 retries; main radii `0.1014..0.2315 m`, moves max `0.3522 m`, 0/709 rejected); `RIM_RADIUS_FRAC` (`0.75`) beat radial-gap/Otsu/histogram alternatives on 709 cockpits and stays `TODO(fit, #507)` alongside `MAIN_WHEEL_*` and the header-less fallback guards; main wheel `blur*` workaround removed in #431 (derived from `CCarBodyModel` -> `missing` in `forza_materials.py`) | #507 |
 | `steering_axle` `NEAR` 0.3, `TURN_DEG` 105 | | tooling | survey bounds only (chase grips now use `BODY_GRIPS`/`BODY_GRIP_OUT` and head uses `OCCUPANT_HEAD_ABOVE_SEAT`/`OCCUPANT_CROWN_CAP`, #509) | — |
 | `trim_art` ART/GREY/DETAIL/METAL thresholds, `METAL_WORDS`, `ART_MIN_OPAQUE`, `KEEP_TRIM*`, seen-test views | | fitted / unknown | exterior-wide; depends on `dsf_materials` & shader RE | #508 |
 
@@ -2786,10 +2842,12 @@ fitting"; 570 cockpit reports from 2026-11-01 build).
   (`CCamDriver::vt[28]`), `CarPartPositions[PartId=9]` anchor
   (`CCamDriver::vt[27]`) / `CDriverControls` hand midpoint,
   `CockpitWheelPosition/RotationOffset` (`SetSteeringWheelAngle` `0x823143f8` /
-  `XMMatrixRotationX` `0x82363db0`), level `p433..435` look-at (`Driver.exe`
-  `0x005b6324` / Forza `CCamCockpit::vt[29]`).
-- **Choices among Forza evidence:** `fit_wheel_points` (`rim_scatter`,
-  `COLUMN_DEPTH`), main wheel without `ALPHA_TESTED` decals (#86), `is_stub`
+  `XMMatrixRotationX` `0x82363db0`), `SteeringWheelPositionLOD0` (`0x228`/`0x22C`)
+  and `SteeringWheelAxisLOD0` (`0x238`/`0x23C`, `carbin.read_header_wheel_axis`,
+  `header_wheel`, 709/709 non-stub cached cockpits, #507), level `p433..435`
+  look-at (`Driver.exe` `0x005b6324` / Forza `CCamCockpit::vt[29]`).
+- **Choices among Forza evidence:** header-less fallback `fit_wheel_points`
+  (`rim_scatter`, `COLUMN_DEPTH`), main wheel without `ALPHA_TESTED` decals (#86), `is_stub`
   (`STUB_EXTENT`, `STUB_TRIANGLES`), shell windscreen/lid ray tests (`LID_RAYS`:
   0 vs >=6), `FACE_MAX_ANISOTROPY`/`FACE_MIN_DENSITY`, `COWL_SECTIONS` (#147),
   `NEEDLE_ASPECT` 4.0 (13/13 plain needles `>= 4.91` vs 159/159 covers/fans
