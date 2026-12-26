@@ -18,23 +18,47 @@ from pathlib import Path
 import numpy as np
 
 from dsfforza.build import car_compression
+from dsfforza.convert import paint
+from dsfforza.formats import chnk
 from dsfforza.game import car_render
 
 
-def _load(vanilla: Path, car_sp: Path) -> car_render.Scene:
+def _palette(chunk: Path) -> list[dict]:
+    # Same kind-0 NONR / SPSR / SPSS as car_render.paint_colour. Preserve
+    # SPSP order (Forza Combo_Colors.Sequence, research/gui-assets.md,
+    # "Paint colour"). Only the small NONR subtree needs a second read.
+    with chunk.open("rb") as stream:
+        root = chnk.read_chunk(stream, 0, depth=0)
+        full = car_render._parse_vehc_nonr(stream, root.entries[0])
+        palette = paint.palette_set(stream, full)
+        entries = []
+        for entry in palette.children if palette else ():
+            colour = car_render.Paint.entry(paint.spsp_params(stream, entry))
+            shading = car_render.SHADING["metallic" if colour.metallic else "paint"]
+            entries.append(
+                {
+                    "paint": asdict(colour),
+                    "shading": asdict(shading),
+                    "swatch": [round(255 * paint.linear_to_srgb(c)) for c in colour.c2],
+                }
+            )
+        return entries
+
+
+def _load(vanilla: Path, car_sp: Path) -> tuple[car_render.Scene, list[dict]]:
     # Like the garage picture, the direct loader reads VEHC kinds 0..2 in
     # order (spool_id unused), ignoring the package's trailing VSCT. Kind 2
     # includes the cabin. load_scene also instances the wheels at rest.
     with car_sp.open("rb") as stream:
         compressed = car_compression.is_compressed(stream.read(4))
     if not compressed:
-        return car_render.load_scene((vanilla, car_sp), 0, interior=False, physical=False)
+        return car_render.load_scene((vanilla, car_sp), 0, interior=False, physical=False), _palette(car_sp)
     # vehicle_mesh.load reopens the chunk by path. In Pyodide the temporary
     # directory is on MEMFS, independent of the player's read-only mount.
     with tempfile.TemporaryDirectory() as folder:
         chunk = Path(folder) / "car.sp"
         chunk.write_bytes(car_compression.decompress_car_sp(car_sp.read_bytes()))
-        return car_render.load_scene((vanilla, chunk), 0, interior=False, physical=False)
+        return car_render.load_scene((vanilla, chunk), 0, interior=False, physical=False), _palette(chunk)
 
 
 def _material(mat: car_render.Material) -> dict:
@@ -55,6 +79,7 @@ def _material(mat: car_render.Material) -> dict:
         "colour": mat.colour.tolist(),
         "packed": mat.packed,
         "paint": asdict(mat.paint) if mat.paint is not None else None,
+        "paletteShading": mat.paint is not None and mat.shading is None,
         "alphaTest": mat.alpha_test,
         "texture": None,
         "shading": asdict(shading),
@@ -76,7 +101,7 @@ def _material(mat: car_render.Material) -> dict:
 
 def pack(vanilla: Path, car_sp: Path) -> bytes:
     """Resolve a raw or DSFZ car.sp against the player's vanilla dngvehicles.sp."""
-    scene = _load(vanilla, car_sp)
+    scene, palette = _load(vanilla, car_sp)
     order = np.argsort(scene.mat, kind="stable")
     vertices = np.empty((len(order), 3, 9), dtype="<f4")
     vertices[:, :, :3] = scene.pos[order]
@@ -108,7 +133,12 @@ def pack(vanilla: Path, car_sp: Path) -> bytes:
             draw["texture"] = textures[id(tex)]
         materials.append(draw)
 
-    header = {"bounds": [p.tolist() for p in scene.bounds()], "vertexCount": first, "materials": materials}
+    header = {
+        "bounds": [p.tolist() for p in scene.bounds()],
+        "vertexCount": first,
+        "materials": materials,
+        "palette": palette,
+    }
     data = json.dumps(header, separators=(",", ":"), allow_nan=False).encode()
     data += b" " * (-len(data) % 4)
     # Join the contiguous NumPy buffers directly, avoiding another full

@@ -463,10 +463,15 @@ export async function checkGameRuntime(gameSource, manifest, onProgress = null) 
   });
 
   const gameValid = spFile !== null && legacyPaths.length === 0;
-  const allReady = items.every((i) => i.status === "ok" || i.status === "info");
+  const problems = items.filter(i => i.status !== "ok" && i.status !== "info");
+  // A plugin capability mismatch blocks new installs. The garage and
+  // model viewer can still read installed cars. Keep the inline warning.
+  const pluginUpdateOnly = gameValid && problems.length === 1 &&
+    problems[0].id === "dsfcars_asi" && problems[0].missingCaps?.length > 0;
 
   return {
-    ok: allReady,
+    ok: problems.length === 0,
+    promptSetup: problems.length > 0 && !pluginUpdateOnly,
     gameValid,
     hasExe,
     legacyPaths,
