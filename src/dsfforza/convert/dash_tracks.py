@@ -491,24 +491,8 @@ def _filtered_wipe_tile(
     t_res = np.asarray(Image.fromarray(t_smooth, mode="F").resize((tw, th), Image.BILINEAR), np.float32)
     pad_t = _pad_edge_block(t_res, cw, ch)
 
-    # Active mask at tile resolution (BOX keeps any sub-pixel changed contribution nonzero).
-    ch_u8 = changed.astype(np.uint8) * 255
-    ch_res = np.asarray(Image.fromarray(ch_u8, mode="L").resize((tw, th), Image.BOX), np.uint8) > 0
-    pad_ch = np.zeros((ch, cw), bool)
-    pad_ch[1 : 1 + th, 1 : 1 + tw] = ch_res
-    # Dilate by 1 texel for bilinear tap safety, then expand to whole 4x4 BC3 blocks.
-    dil = pad_ch.copy()
-    dil[1:] |= pad_ch[:-1]
-    dil[:-1] |= pad_ch[1:]
-    dil[:, 1:] |= pad_ch[:, :-1]
-    dil[:, :-1] |= pad_ch[:, 1:]
-    blk_active = dil.reshape(ch // 4, 4, cw // 4, 4).any(axis=(1, 3))
-    tex_active = np.repeat(np.repeat(blk_active, 4, axis=0), 4, axis=1)
-
-    t_byte = np.clip(np.rint(pad_t * WIPE_LEVELS + 0.5), 1, WIPE_LEVELS).astype(np.uint8)
-    pad_a = np.where(tex_active, t_byte, np.uint8(255))
-
-    # Protect any live digit/gear cell or sibling layer rect inside the wipe bbox so w == 0 there.
+    # Build protected mask for live digit/gear cells and sibling layer rects inside the wipe bbox.
+    prot = np.zeros((ch, cw), bool)
     x0, x1, y0, y1 = box
     dx, dy = max(1e-9, float(x1 - x0)), max(1e-9, float(y1 - y0))
     for rx0, rx1, ry0, ry1 in protect_rects:
@@ -519,7 +503,27 @@ def _filtered_wipe_tile(
         v0 = max(0, int(np.floor((ry0 - y0) * th / dy)))
         v1 = min(ch, int(np.ceil((ry1 - y0) * th / dy)) + 2)
         if u1 > u0 and v1 > v0:
-            pad_a[v0:v1, u0:u1] = 255
+            prot[v0:v1, u0:u1] = True
+
+    # Active mask at tile resolution (BOX keeps any sub-pixel changed contribution nonzero).
+    ch_u8 = changed.astype(np.uint8) * 255
+    ch_res = np.asarray(Image.fromarray(ch_u8, mode="L").resize((tw, th), Image.BOX), np.uint8) > 0
+    pad_ch = np.zeros((ch, cw), bool)
+    pad_ch[1 : 1 + th, 1 : 1 + tw] = ch_res
+    # Dilate by 1 texel for bilinear tap safety, then expand only blocks that contain at least one
+    # unprotected active texel to whole 4x4 BC3 blocks (blocks shared with protected rects keep
+    # protected texels at 255 so w == 0 there; unprotected wipe neighbors inside those shared blocks
+    # incur 8-level BC3 alpha quantization against 255).
+    dil = pad_ch.copy()
+    dil[1:] |= pad_ch[:-1]
+    dil[:-1] |= pad_ch[1:]
+    dil[:, 1:] |= pad_ch[:, :-1]
+    dil[:, :-1] |= pad_ch[:, 1:]
+    blk_active = (dil & ~prot).reshape(ch // 4, 4, cw // 4, 4).any(axis=(1, 3))
+    tex_active = np.repeat(np.repeat(blk_active, 4, axis=0), 4, axis=1)
+
+    t_byte = np.clip(np.rint(pad_t * WIPE_LEVELS + 0.5), 1, WIPE_LEVELS).astype(np.uint8)
+    pad_a = np.where(tex_active & ~prot, t_byte, np.uint8(255))
     return np.concatenate((pad_rgb, pad_a[..., None]), axis=-1)
 
 
@@ -1039,7 +1043,65 @@ def _coarse_wipe_bins(
 
     if err_sum / max(1, ever_count * n_coarse) >= EDRAM_LSB:
         return None
-    return (bx0, bx1, by0, by1), ch_crop, b_crop, d_crop, inv_d2, bin_idx
+    return (bx0, bx1, by0, by1), ch_crop, b_crop, d_crop, inv_d2, bin_idx, ever
+
+
+def _validate_wipe_thresholds(
+    crops: list,
+    base_u8: np.ndarray,
+    full_u8: np.ndarray,
+    box_rel: tuple[int, int, int, int],
+    ch_crop: np.ndarray,
+    t_act: np.ndarray,
+    ever: np.ndarray,
+) -> bool:
+    """Validate the actual quantized shader step w = saturate((p - q/255)*255 + 1) against `crops`.
+
+    Rejects unless:
+    - Mean quantized EDRAM error across all ever-changing shown pixels & coarse frames < EDRAM_LSB (1/255
+      of Xbox 360 COLOR_FORMAT_8_8_8_8 EDRAM 0x18280186) — rejects gradual fades and non-step ramps.
+    - Every frame's mean off-edge error (outside the shader's 1-LSB quantization ramp |p - q| <= 1/255,
+      including all returning pixels) is < EDRAM_LSB and no off-edge pixel exceeds the 8-bit step
+      half-scale bound (255 / 2 = 127.5) — rejects single-frame pulses and non-monotonic spikes.
+    """
+    n_coarse = len(crops)
+    bx0, bx1, by0, by1 = box_rel
+    b_f = base_u8.astype(np.float32)
+    d_crop = full_u8[by0:by1, bx0:bx1].astype(np.float32) - b_f[by0:by1, bx0:bx1]
+    q = np.clip(np.rint(t_act * WIPE_LEVELS + 0.5), 1, WIPE_LEVELS).astype(np.float32) / 255.0
+    ever_count = int(ever.sum())
+    if ever_count <= 0:
+        return False
+
+    err_sum = 0.0
+    half_scale = 255.0 / 2.0
+    for k, (dirty, crop_u8) in enumerate(crops, start=1):
+        if crop_u8 is None:
+            continue
+        p = (k / n_coarse) * (WIPE_LEVELS / 255.0)
+        w = np.clip((p - q) * 255.0 + 1.0, 0.0, 1.0)
+        near_edge = np.abs(p - q) <= (1.0 / 255.0)
+        cx0, cx1, cy0, cy1 = dirty
+        sub_c = crop_u8.astype(np.float32)
+        recon = b_f[cy0:cy1, cx0:cx1].copy()
+        ev_sub = ever[cy0:cy1, cx0:cx1]
+        off_edge = ev_sub.copy()
+        ix0, ix1 = max(cx0, bx0), min(cx1, bx1)
+        iy0, iy1 = max(cy0, by0), min(cy1, by1)
+        if ix1 > ix0 and iy1 > iy0:
+            oy0, oy1, ox0, ox1 = iy0 - by0, iy1 - by0, ix0 - bx0, ix1 - bx0
+            sub_ch = ch_crop[oy0:oy1, ox0:ox1]
+            sub_w = np.where(sub_ch, w[oy0:oy1, ox0:ox1], 0.0)
+            recon[iy0 - cy0 : iy1 - cy0, ix0 - cx0 : ix1 - cx0] += sub_w[..., None] * d_crop[oy0:oy1, ox0:ox1]
+            off_edge[iy0 - cy0 : iy1 - cy0, ix0 - cx0 : ix1 - cx0] &= ~(sub_ch & near_edge[oy0:oy1, ox0:ox1])
+        err = np.max(np.abs(sub_c - recon), axis=-1)
+        if ev_sub.any():
+            err_sum += float(err[ev_sub].sum())
+        if off_edge.any():
+            off_vals = err[off_edge]
+            if float(off_vals.max()) > half_scale or float(off_vals.sum()) / ever_count >= EDRAM_LSB:
+                return False
+    return err_sum / (ever_count * n_coarse) < EDRAM_LSB
 
 
 def _refine_wipe_thresholds(
@@ -1161,7 +1223,7 @@ def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers,
         coarse = _coarse_wipe_bins(crops, base_u8, full_u8, shown)
         if coarse is None:
             return
-        (bx0, bx1, by0, by1), ch_crop, b_crop, d_crop, inv_d2, bin_idx = coarse
+        (bx0, bx1, by0, by1), ch_crop, b_crop, d_crop, inv_d2, bin_idx, ever = coarse
         # Changed wipe pixels must not overlap any existing native layer box.
         for (lx0, lx1, ly0, ly1), _ in layers.boxes:
             ox0, ox1 = max(lx0 - view[0], bx0), min(lx1 - view[0], bx1)
@@ -1174,6 +1236,8 @@ def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers,
         t_act = _refine_wipe_thresholds(
             dash, comp, sub_view, coarse_fr[0], pref, suff, keep, ch_crop, b_crop, d_crop, inv_d2, bin_idx
         )
+        if not _validate_wipe_thresholds(crops, base_u8, full_u8, (bx0, bx1, by0, by1), ch_crop, t_act, ever):
+            return
         full_rgba = np.empty((by1 - by0, bx1 - bx0, 4), np.uint8)
         full_rgba[:, :, :3] = full_u8[by0:by1, bx0:bx1]
         full_rgba[:, :, 3] = 255

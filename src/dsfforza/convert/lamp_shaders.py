@@ -842,6 +842,8 @@ HLSL_SOURCES: dict[str, str] = {
     **wheel_shaders.sources(_env_snippets),
     dash_shader.NAME: dash_shader.source(dash_shader.SIZE),
     dash_shader.HD_NAME: dash_shader.source(dash_shader.HD_SIZE),
+    dash_shader.WIPE_NAME: dash_shader.source(dash_shader.SIZE, wipe=True),
+    dash_shader.WIPE_HD_NAME: dash_shader.source(dash_shader.HD_SIZE, wipe=True),
 }
 
 

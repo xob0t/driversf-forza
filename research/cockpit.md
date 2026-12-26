@@ -3206,47 +3206,64 @@ Confirmed-static across all **416/416** cached FM4 + FH1 `.bgf` scenes and
 confirmed-runtime across 5 newly converted archetypes in headless VM runs
 (`vm1-20261226-162817` before vs `vm1-20261226-163109` after):
 
-1. **Backward-compatible `FORZA_Dashboard` / `FORZA_Dashboard2K` reveal-threshold
-   wipe mode (`dash_shader.py`, byte 61 = `128`):**
-   - Extends control-row byte 61 (`field(a, 61)`) on existing
-     `FORZA_Dashboard` (`0xF024A060`, `archive.dash_shaders_v1`, 7,992 B) and
-     `FORZA_Dashboard2K` (`0xF024A061`, `archive.dash_shaders_v2`, 9,488 B)
-     without changing shader UIDs, vertex formats, or existing `0` (FH1 /
-     colour-ramp / FH4 linear opacity) and `255` (FM4 squared opacity) modes:
-     - `mode = field(a, 61)`: `< 0.25` -> linear opacity, `0.25..0.75` (`128`)
-       -> monotonic reveal-threshold wipe, `> 0.75` (`255`) -> FM4 squared
-       opacity.
+1. **Distinct `FORZA_DashboardWipe` / `FORZA_DashboardWipe2K` shaders &
+   capability `archive.dash_shaders_v3` (`dash_shader.py`, `patch.h`, `dsfcar.py`):**
+   - Existing `FORZA_Dashboard` (`0xF024A060`, `archive.dash_shaders_v1`) and
+     `FORZA_Dashboard2K` (`0xF024A061`, `archive.dash_shaders_v2`) remain
+     byte-for-byte unchanged for all non-wipe FM4/FH1/FH4 dashboards.
+   - Cars with a `Track.wipe` layer bind distinct wipe shader variants
+     `FORZA_DashboardWipe` (`0xF024A062`, 7,992 B) or `FORZA_DashboardWipe2K`
+     (`0xF024A063`, 9,488 B), gated by capability `archive.dash_shaders_v3`
+     so older ASIs (`v1`/`v2` only) reject wipe packages and SSIC injection
+     cleanly appends the new UIDs into pre-v3 archives.
+   - Control-row byte 61 (`field(a, 61)`) selects the blend mode on wipe
+     shaders: `< 0.25` (`0`) -> linear opacity, `0.25..0.75` (`128`) ->
+     monotonic reveal-threshold wipe, `> 0.75` (`255`) -> FM4 squared opacity.
    - In wipe mode (`128`), `on.rgb` stores `sRGB(E_full^2)` (identical encoding
-     to `base`, matching static pixels exactly and reducing bright-end BC3
-     error), and `on.a` stores the 8-bit reveal threshold `t_act` in
-     `[1..253] / 255` (`255 / 255` = static/never-lit, leaving a 2-step float32
-     safety margin so `w == 0` at `frac == 1.0`):
+     to `base`, matching static pixels and reducing bright-end BC3 error), and
+     `on.a` stores the 8-bit reveal threshold `t_act` in `[1..253] / 255`
+     (`255 / 255` = static/never-lit, leaving a 2-step float32 safety margin so
+     `w == 0` at `frac == 1.0`):
      `p = saturate(rpm / max(1, tach_max)) * (253.0 / 255.0)`,
      `w = saturate((p - on.a) * 255.0 + 1.0)`,
      `rgb += (sqrt(max(on.rgb, 0)) - rgb) * w`.
-   - `digital_dash._live_rgb()` mirrors the exact byte-61 wipe math for offline
+   - `digital_dash._live_rgb()` mirrors the byte-61 wipe math for offline
      previews, and `dash_tracks._guard_boxes()` disables guard expansion
      (`byte 60 = 0`) on wipe layers.
-2. **Exact `O(log N)` spatial-bisection extractor & hardware-LSB monotonicity
-   criterion (`dash_tracks._wipe_layers`):**
+2. **`O(log N)` spatial-bisection extractor & quantized threshold validation
+   (`dash_tracks._wipe_layers`, `_validate_wipe_thresholds`):**
    - Evaluates the unextracted `METER_TACH` elements (keeping static foreground
      and text matching `base_img`, excluding already-extracted DSF needles and
      opacity/colour layers) across `16` coarse intervals followed by `4`
-     bisection levels (`16 * 16 = 256` exact thresholds quantized to
-     `[1..253]`, ~`32 RPM` resolution on an `8,000 RPM` tach).
-   - **Hardware-derived acceptance criterion (`EDRAM_LSB = 1.0`):** accepts a
-     continuous wipe iff changed pixels exist on `shown`, zero changed pixels
-     overlap existing native `layers.boxes`, and the mean monotonic EDRAM
-     reconstruction error across all ever-changing shown pixels (including
-     returning/transient pixels) is `< 1.0` quantization unit of Xbox 360
-     `COLOR_FORMAT_8_8_8_8` (`0x18280186`, #813).
+     bisection levels (`256` bisection bins quantized to 8-bit `q in [1..253]`,
+     ~`32 RPM` step on an `8,000 RPM` tach).
+   - **Post-refinement quantized shader validation (`_validate_wipe_thresholds`):**
+     evaluates the actual quantized shader step
+     `w = saturate((p - q/255) * 255 + 1)` across all 16 coarse frames and all
+     ever-changing shown pixels (including returning pixels), accepting iff:
+     (a) overall mean quantized EDRAM error `< EDRAM_LSB` (`1.0`, 1 unit of
+     Xbox 360 `COLOR_FORMAT_8_8_8_8` `0x18280186`, #813) — rejects gradual
+     fades (`63.75` on uniform 0..1 fade); (b) every frame's off-edge mean
+     error (strictly outside the shader's 1-LSB quantization ramp
+     `|p - q| <= 1/255`, plus all returning pixels) is `< EDRAM_LSB` and no
+     off-edge pixel exceeds the 8-bit step half-scale bound `127.5` (`255 / 2`)
+     — rejects single-frame 255-level pulses and non-monotonic spikes.
+   - **Pre-BC3 quantized threshold reconstruction across all 87 wipe scenes:**
+     overall mean error **`0.1569`** (median `0.1415`, max `0.7097` on
+     `HON_S2000_03`); max single-pixel error at the 1-LSB transition ramp
+     **`127.5`** (median `75.0`, inherent half-scale quantization at the
+     transition edge); off-edge mean **`0.0304`** (max mean `0.1117`, max
+     single-pixel `107.0`; `41/87` scenes `<= 1.0` max off-edge).
    - **BC3 alpha-block encoding (`_filtered_wipe_tile`):** resizes `E_full` via
      Lanczos in `edram_to_srgb_u8` space, extends `t_act` smoothly across the
      tile via Jump Flooding Voronoi fill (`_voronoi_fill`) + bilinear resize,
-     activates whole 4×4 BC3 blocks touching the 1-texel-dilated changed mask
-     (preventing 8-level BC3 alpha interpolation between `[1..253]` and `255`),
-     and sets protected live digit/gear rects (`digs`) and sibling layer boxes
-     to `255` (`w == 0`).
+     activates whole 4×4 BC3 blocks containing at least one unprotected
+     1-texel-dilated changed texel, and clamps protected live digit/gear rects
+     (`digs`) and sibling layer boxes to `255` (`w == 0`). Where a protected
+     rect shares a 4×4 BC3 block with adjacent wipe texels (e.g.
+     `MAZ_55_787B_91`: 1 shared block at 512, 3 at 2K), protected texels remain
+     `255` (zero bleed) while adjacent wipe texels inside those shared blocks
+     incur 8-level BC3 alpha quantization against `255`.
 3. **Scene-needle exclusion & `METER_TACH_MEMORY` cleanup (`dash_tracks.py`,
    `digital_dash.py`):**
    - Passing extracted DSF scene-needle element indices (`exclude`) into

@@ -2194,3 +2194,67 @@ def test_wipe_tile_protects_enclosed_digit_and_sibling_layer_rects():
     assert (padded[31:51, 31:51, 3] == 255).all()
     assert (padded[5:17, 5:77, 3] >= 1).all() and (padded[5:17, 5:77, 3] <= dt.WIPE_LEVELS).all()
     assert (padded[65:77, 5:77, 3] >= 1).all() and (padded[65:77, 5:77, 3] <= dt.WIPE_LEVELS).all()
+
+
+def test_wipe_rejects_uniform_gradual_fade():
+    from dsfforza.convert import dash_tracks as dt
+
+    # A uniform gradual fade (0 -> 255 linearly over 16 frames) passes continuous monotonic
+    # projection (mono == alpha) but fails actual quantized shader step validation.
+    h, w = 8, 8
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.full((h, w, 3), 255, np.uint8)
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = [((0, w, 0, h), np.full((h, w, 3), round(255 * k / n), np.uint8)) for k in range(1, n + 1)]
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, _, ever = coarse
+    t_act = np.full((h, w), 0.5, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever)
+
+
+def test_wipe_rejects_single_frame_pulse_among_32_pixels():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 31 crisp step-wiping pixels + 1 returning pixel pulsing to 255 on a single frame:
+    # global 16-frame mean (255 / (32 * 16) = 0.498) is < 1.0, yet per-frame off-edge error
+    # (255 / 32 = 7.97) and max off-edge error (255 > 127.5) must both reject it.
+    h, w = 4, 8  # 32 pixels
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.zeros((h, w, 3), np.uint8)
+    full[:, :7] = 255
+    full[:3, 7] = 255  # 31 pixels change to 255; pixel (3, 7) returns to 0
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = []
+    for k in range(1, n + 1):
+        img = full.copy() if k >= 8 else base.copy()
+        if k == 4:
+            img[3, 7] = 255  # 1-frame 255-level transient pulse on returning pixel
+        crops.append(((0, w, 0, h), img))
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, _, ever = coarse
+    t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever)
+
+
+def test_dash_shader_bind_selects_v1_v2_vs_v3_wipe_uid():
+    import io
+
+    from dsfforza.convert import dash_shader
+    from dsfforza.formats import chnk
+
+    for size, wipe, expected_uid in (
+        (dash_shader.SIZE, False, dash_shader.UID),
+        (dash_shader.HD_SIZE, False, dash_shader.HD_UID),
+        (dash_shader.SIZE, True, dash_shader.WIPE_UID),
+        (dash_shader.HD_SIZE, True, dash_shader.WIPE_HD_UID),
+    ):
+        marh_payload = bytes(16) + dash_shader.VOLT + bytes(16)
+        marh = chnk.Entry("MARH", 0, len(marh_payload), 0, 0, 0, payload=marh_payload)
+        marc = chnk.Entry("MARC", 0, 0, 0, 0, 0, children=[marh])
+        mat = chnk.Entry("MACO", 0, 0, 0, 0, 0, children=[marc])
+        dash_shader.bind(io.BytesIO(), mat, size, wipe=wipe)
+        assert marh.payload[16:24] == expected_uid
