@@ -6,9 +6,9 @@ with zero blind-copied header or record template bytes.
 
 Physical panel properties (pure-X tilted OBBs / car-aligned AABBs, 20 kg/m^3 mass with
 5 kg floor, exact solid-cuboid / cylinder inertia, and confirmed-static hinge defaults)
-are derived directly via ``damage.tree`` (PR #1110). ``ROLE_TEMPLATES_266`` holds only
-the per-role structural schema, while ``ROOT_HULL_266_PRIMS`` / ``ROOT_HULL_266_BOX``
-supply the compound root hull until Item 4c lands.
+are derived directly via ``damage.tree`` (PR #1110), and the compound root collision
+hull is derived directly from Forza's structural exterior shell via ``damage.hull``
+(#903 Item 4c). ``ROLE_TEMPLATES_266`` holds only the per-role structural schema.
 
 See ``research/host-free.md``, ``research/hierarchy.md``, ``research/upvh.md``,
 ``research/marker-roles.md``, and ``research/pdl.md``.
@@ -35,6 +35,16 @@ from dsfforza.convert.cockpit.hierarchy import (
     seat_for_marker,
 )
 from dsfforza.convert.damage.core import MOUNT_REACH, MOUNT_TOUCH, NOT_MOVED, Box, load_mesh
+from dsfforza.convert.damage.hull import (
+    RootHullSpec,
+    build_root_hull,
+    build_root_hull_from_box,
+    build_root_hull_from_shell,
+    extract_structural_shell,
+    pack_root_hull_pdl,
+    replace_root_hull_in_upvh,
+    y_ground_from_upvh,
+)
 from dsfforza.convert.damage.markers import (
     FRONT_BUMPER_ROLE,
     _glass_pose,
@@ -46,16 +56,12 @@ from dsfforza.convert.damage.tree import (
     PDL_SHAPE_BOX,
     PDL_SHAPE_CYLINDER,
     TILTED_PANEL_ROLES,
-    _collision_bottom,
-    _floor_collision,
-    _map_collision,
     hinge_defaults,
     panel_body_mass,
     panel_box_from_points,
     panel_box_inertia,
     rebuild_pdl_bounds,
     robust_box,
-    trimmed_box,
 )
 from dsfforza.formats import upvh
 from dsfforza.formats.carbin import pool_arrays
@@ -131,50 +137,6 @@ MAX_EXHAUSTS = 4
 # Vanilla 266 (Saloon 15 / Desanne) attachment+0x18..+0x1F trailer for role 85
 # (ETrailType=0, 290/296 vanilla role-85 rows).
 _ROLE85_ATTACH_TAIL = b"\x00" + b"\xff" * 7
-
-# Vanilla 266 (Desanne) body trimmed box (HULL_TRIM = 0.002 on full-entry part 0)
-# and the 4 active box primitives of its 5-box compound root hull (prim 0 is rebuilt
-# by rebuild_pdl_bounds via Driver.exe 00BD5200).
-ROOT_HULL_266_BOX = Box(
-    lo=(-1.021484375, -0.54052734375, -2.5544052734375),
-    hi=(1.021484375, 0.738037109375, 2.546465820312501),
-)
-# Each tuple: (4x4 row-major matrix, (ex, ey, ez)).
-ROOT_HULL_266_PRIMS: tuple[tuple[tuple[float, ...], Vec3], ...] = (
-    (
-        (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.117546, 0.000093, 1.0),
-        (1.043579, 0.409540, 2.501398),
-    ),
-    (
-        (
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.953145,
-            -0.302513,
-            0.0,
-            0.0,
-            0.302513,
-            0.953145,
-            0.0,
-            0.0,
-            0.382193,
-            -1.744934,
-            1.0,
-        ),
-        (0.803500, 0.172032, 0.702899),
-    ),
-    (
-        (1.0, 0.0, 0.0, 0.0, 0.0, 0.869837, 0.493340, 0.0, 0.0, -0.493340, 0.869837, 0.0, 0.0, 0.396034, 0.682365, 1.0),
-        (0.803500, 0.148050, 0.474293),
-    ),
-    (
-        (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.526086, -0.392083, 1.0),
-        (0.803500, 0.232715, 0.734929),
-    ),
-)
 
 # Default vanilla 266 Desanne gauge sweeps (degrees per 80 mph / 5000 rpm) and steering column.
 _DEFAULT_GAUGE_SWEEP = {2: 95, 1: 137}
@@ -436,6 +398,7 @@ class CarLayout:
     panel_points: dict[int, np.ndarray] = field(default_factory=dict)
     windscreen_points: np.ndarray | None = None
     rear_glass_points: np.ndarray | None = None
+    root_hull: RootHullSpec | None = None
 
 
 @dataclass
@@ -518,19 +481,22 @@ def make_cylinder_pdl(radius: float, width: float) -> bytes:
     return bytes(buf)
 
 
-def make_root_hull_pdl(forza_box: Box) -> bytes:
-    """Build the 5-box compound root hull PDL by mapping vanilla 266 Desanne's compound
-    silhouette onto ``forza_box`` with ``_map_collision`` + ``_floor_collision`` and
-    rebuilding exact 00BD5200 aggregate prim 0 + bounding radius."""
-    n = 1 + len(ROOT_HULL_266_PRIMS)
-    prim0 = pack_pdl_primitive(_IDENT_4X4, PDL_SHAPE_BOX, (1.0, 1.0, 1.0), active=False)
-    active = b"".join(pack_pdl_primitive(mat, PDL_SHAPE_BOX, ext, active=True) for mat, ext in ROOT_HULL_266_PRIMS)
-    buf = bytearray(struct.pack("<IIfI", 0x10 + n * 0x60, n * 0x60, 0.0, n) + prim0 + active)
-    rebuild_pdl_bounds(buf, 0)
-    floor = _collision_bottom(buf, 0)
-    _map_collision(buf, 0, ROOT_HULL_266_BOX, forza_box)
-    _floor_collision(buf, 0, floor)
-    return bytes(buf)
+def make_root_hull_pdl(source: CarLayout | RootHullSpec | Box, *, y_ground: float | None = None) -> bytes:
+    """Build a host-free compound root collision hull PDL via ``damage.hull`` with
+    exact ``Driver.exe 00BD5200`` aggregate ``prim 0`` and bounding radius."""
+    if isinstance(source, RootHullSpec):
+        return pack_root_hull_pdl(source)
+    if isinstance(source, CarLayout):
+        if source.root_hull is not None:
+            return pack_root_hull_pdl(source.root_hull)
+        yg = y_ground
+        if yg is None and source.wheel_hubs:
+            yg = min(
+                source.wheel_hubs[27][1] - source.front_tyre[0],
+                source.wheel_hubs[29][1] - source.rear_tyre[0],
+            )
+        return pack_root_hull_pdl(build_root_hull_from_box(source.body_box, y_ground=yg))
+    return pack_root_hull_pdl(build_root_hull_from_box(source, y_ground=y_ground))
 
 
 def pack_hinge(pivot: Vec3, axis: Vec3, limit: float, param: float) -> bytes:
@@ -1191,12 +1157,14 @@ def detect_layout(
     if not exterior_chunks:
         raise ValueError(f"{car.name}: no exterior body geometry found")
     ext_tris = exterior_chunks[0] if len(exterior_chunks) == 1 else np.concatenate(exterior_chunks, axis=0)
-    body_box = trimmed_box(ext_tris.reshape(-1, 3)) or _box_from_tris(ext_tris)
-    assert body_box is not None
-
     wheel_hubs, front_tyre, rear_tyre, split_rear, front_z, rear_z = _detect_wheel_geometry(
         car, dims, place, db, split_rear_wheel=split_rear_wheel, tyres=tyres
     )
+    y_ground = min(wheel_hubs[27][1] - front_tyre[0], wheel_hubs[29][1] - rear_tyre[0])
+    shell_tris, shell_roles = extract_structural_shell(car, place, exclude_sections=exclude_sections)
+    root_hull = build_root_hull_from_shell(shell_tris, shell_roles, y_ground=y_ground, ride_height=dims.ride_height)
+    body_box = root_hull.body_box if root_hull is not None else _box_from_tris(ext_tris)
+    assert body_box is not None
     body_class = info.body or "coupe"
     doors = info.doors if info.doors is not None else (4 if body_class in ("sedan", "suv", "wagon") else 2)
     has_side_doors = body_class == "van"
@@ -1226,9 +1194,10 @@ def detect_layout(
     }
     windscreen, rear_glass, door_glass = _detect_glass(sec_tris)
     door_glass = {k: v for k, v in door_glass.items() if (31 if k == 65 else 32) in panels}
-    # Chassis rigid-body box uses the complete exterior cloud (panel_pts[38] kept chassis-only
-    # above so mirror mounting could distinguish chassis from door/wing shut-line skins).
-    panel_pts[38] = ext_tris.reshape(-1, 3)
+    # Chassis rigid-body box uses the clean structural exterior shell when available
+    # (antenna/mirror-free; panel_pts[38] kept chassis-only above so mirror mounting
+    # could distinguish chassis from door/wing shut-line skins).
+    panel_pts[38] = shell_tris.reshape(-1, 3) if len(shell_tris) else ext_tris.reshape(-1, 3)
 
     steer_piv, steer_ax, cluster_piv, gauges = _detect_steering(car, place, body_box, cockpit_fit)
     drv_seat = seat_for_marker(steer_piv, _IDENT_QUAT)
@@ -1275,6 +1244,7 @@ def detect_layout(
         rear_glass_points=sec_tris["glassr"].reshape(-1, 3)
         if rear_glass is not None and "glassr" in sec_tris
         else None,
+        root_hull=root_hull,
     )
 
 
@@ -1765,8 +1735,8 @@ def generate_hierarchy(
     ov_map = overrides if overrides is not None else {}
     b = _TreeBuilder(layout, uid_prefix=uid_prefix, templates=templates, overrides=ov_map)
 
-    # Record 0: root (type 4) with compound root hull PDL.
-    hull = root_pdl if root_pdl is not None else make_root_hull_pdl(layout.body_box)
+    # Record 0: root (type 4) with host-free compound root hull PDL.
+    hull = root_pdl if root_pdl is not None else make_root_hull_pdl(layout)
     root = Node(make_record(4, 0), collision=hull)
 
     # Record 1: chassis (type 5, role 256) — MODL part 0 (model_uid) + LOD link to int/ext part 0.
@@ -1808,6 +1778,7 @@ def generate_hierarchy(
         "full_parts": len(b.full_uids),
         "interior_parts": len(b.int_uids),
         "exterior_parts": len(b.ext_uids),
+        "root_hull_boxes": len(layout.root_hull.boxes) if layout.root_hull is not None else max(1, hull[12] - 1),
     }
     return GeneratedHierarchy(
         upvh=data,
@@ -2581,10 +2552,11 @@ def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> b
     """Restore direct Forza-space poses on a generated hierarchy after ``DamagePlan.patch_upvh``.
 
     ``DamagePlan.patch_upvh`` applies donor-to-Forza box mapping ``hb.to(fb, old)`` to
-    panel hinges, the root hull PDL (``opts.hull``), and the role-46 coupling marker.
-    Because ``hierarchy_gen`` already placed those in Forza space, recompute them directly
-    from the final Forza geometry (leaving ``independent`` aero/pop-up pivots and FH4
-    door hinges untouched)."""
+    panel hinges and the role-46 coupling marker (while ``_patch_root_hull`` already
+    builds the root hull directly from Forza geometry on standard ``0x900`` roots).
+    Recompute hinges, the role-46 marker, and the root hull directly from the final
+    Forza geometry (leaving ``independent`` aero/pop-up pivots and FH4 door hinges
+    untouched)."""
     h = upvh.parse(upvh_data)
     out = bytearray(upvh_data)
     ind_groups = dmg.independent.groups if dmg.independent is not None else {}
@@ -2607,13 +2579,28 @@ def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> b
         struct.pack_into("<3f", out, hat, *piv)
         struct.pack_into("<3f", out, hat + 0x10, *ax)
 
-    # 2. Root hull PDL mapped once from 266 Desanne onto final Forza hull box.
+    # 2. Root hull PDL directly from Forza geometry (handles any 3-box <-> 4-box count cleanly).
     if dmg.opts.hull and h.records and h.records[0].collision >= 0:
-        target_box = dmg.forza_hull_box or gen.layout.body_box
-        fresh_hull = make_root_hull_pdl(target_box)
-        coll_at = h.pdl_offset + 0x10 + h.records[0].collision
-        if struct.unpack_from("<I", out, coll_at)[0] == len(fresh_hull):
-            out[coll_at : coll_at + len(fresh_hull)] = fresh_hull
+        y_g = y_ground_from_upvh(bytes(out))
+        car = getattr(dmg, "car", None)
+        place = getattr(dmg, "place", None)
+        spec = (
+            build_root_hull(
+                car,
+                place,
+                y_ground=y_g,
+                exclude_sections=getattr(dmg, "_exclude_box_sections", frozenset()),
+            )
+            if (car is not None and place is not None and y_g is not None)
+            else None
+        )
+        if spec is not None:
+            fresh_hull = pack_root_hull_pdl(spec)
+        elif gen.layout.root_hull is not None:
+            fresh_hull = pack_root_hull_pdl(gen.layout.root_hull)
+        else:
+            fresh_hull = make_root_hull_pdl(dmg.forza_hull_box or gen.layout.body_box, y_ground=y_g)
+        out = bytearray(replace_root_hull_in_upvh(bytes(out), fresh_hull))
 
     # 3. Role-46 front coupling marker directly on final front bumper (or body front).
     fb_box = None

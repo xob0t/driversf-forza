@@ -57,6 +57,13 @@ from dsfforza.convert.damage.host import (
     wing_articulated,
 )
 from dsfforza.convert.damage.host_cache import DamageOptions, host_setup
+from dsfforza.convert.damage.hull import (
+    build_root_hull,
+    can_replace_root_hull,
+    pack_root_hull_pdl,
+    replace_root_hull_in_upvh,
+    y_ground_from_upvh,
+)
 from dsfforza.convert.damage.markers import FRONT_BUMPER_ROLE, patch_markers
 from dsfforza.convert.damage.parts import (
     CARD_DEPTH,
@@ -940,7 +947,7 @@ class DamagePlan:
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
-        self._host_cache = host_cache
+        self._host_cache, self._exclude_box_sections = host_cache, frozenset(exclude_box_sections)
         box_body = [s for s in car.body if s.name not in exclude_box_sections] if exclude_box_sections else car.body
         if host_cache is not None:
             box_key = ("dmg_boxes", tuple(id(s) for s in box_body), place.dy, place.dz, engine)
@@ -4398,11 +4405,12 @@ class DamagePlan:
     def patch_upvh(self, data: bytes) -> tuple[bytes, dict]:
         """Build host-free single-box panel bodies/PDLs directly from Forza panel
         vertices (with donor-box scaling fallback for compounds/cylinders/shared
-        models), and map panel hinge pivots. With opts.hull, scale the root hull too."""
+        models), and map panel hinge pivots. With opts.hull, build the host-free
+        root collision hull directly from Forza geometry (with donor-box fallback
+        only on non-standard trailer/ramp/cylinder donor roots)."""
         h = upvh_mod.parse(data)
         out = bytearray(data)
         report = {}
-        pdl = h.pdl_offset
         for pair, pts in sorted(self.boxes.items()):
             panel = self.panels.get(pair)
             hb, fb = self._host_box(pair), robust_box(pts)
@@ -4421,19 +4429,7 @@ class DamagePlan:
         report["mirrors"] = mirrors
         out = bytearray(out)
         if self.opts.hull:
-            root = h.records[0]
-            if root.collision >= 0:
-                host_box, forza_box = trimmed_box(self.full_field.points), self.forza_hull_box
-                at = pdl + 0x10 + root.collision
-                floor = _collision_bottom(out, at)
-                _map_collision(out, at, host_box, forza_box)
-                raised = _floor_collision(out, at, floor)
-                report["hull"] = {
-                    k: [[round(c, 3) for c in b.lo], [round(c, 3) for c in b.hi]]
-                    for k, b in (("host", host_box), ("forza", forza_box))
-                }
-                if raised:
-                    report["hull"]["bottom_raised"] = round(raised, 3)
+            out = self._patch_root_hull(out, report)
         data = bytes(out)
         data = self.independent.finish(data) if self.independent else data
         out = bytearray(data)
@@ -4442,6 +4438,56 @@ class DamagePlan:
         data = self._patch_markers(data, report)
         self.report["upvh"] = report
         return data, report
+
+    def _patch_root_hull(self, out: bytearray, report: dict) -> bytearray:
+        """Build a host-free compound root collision hull directly from Forza geometry
+        on all standard ``0x900`` car box roots, falling back to donor-box mapping only
+        for special non-box / ramp / trailer-guard / linked-primitive roots."""
+        raw = bytes(out)
+        h = upvh_mod.parse(raw)
+        if not h.records or h.records[0].collision < 0:
+            return out
+        car = getattr(self, "car", None)
+        place = getattr(self, "place", None)
+        if car is not None and place is not None and can_replace_root_hull(h, raw):
+            y_g = y_ground_from_upvh(raw)
+            if y_g is not None:
+                spec = build_root_hull(
+                    car,
+                    place,
+                    y_ground=y_g,
+                    exclude_sections=getattr(self, "_exclude_box_sections", frozenset()),
+                )
+                if spec is not None:
+                    pdl = pack_root_hull_pdl(spec)
+                    report["hull"] = {
+                        "source": "forza_silhouette",
+                        "boxes": len(spec.boxes),
+                        "clearance": round(spec.clearance, 4),
+                        "y_floor": round(spec.y_floor, 4),
+                        "y_belt": round(spec.y_belt, 4),
+                        "y_roof": round(spec.y_roof, 4),
+                        "forza": [
+                            [round(c, 3) for c in spec.body_box.lo],
+                            [round(c, 3) for c in spec.body_box.hi],
+                        ],
+                    }
+                    return bytearray(replace_root_hull_in_upvh(raw, pdl))
+        host_box, forza_box = trimmed_box(self.full_field.points), self.forza_hull_box
+        at = h.pdl_offset + 0x10 + h.records[0].collision
+        floor = _collision_bottom(out, at)
+        _map_collision(out, at, host_box, forza_box)
+        raised = _floor_collision(out, at, floor)
+        report["hull"] = {
+            "source": "donor_map",
+            **{
+                k: [[round(c, 3) for c in b.lo], [round(c, 3) for c in b.hi]]
+                for k, b in (("host", host_box), ("forza", forza_box))
+            },
+        }
+        if raised:
+            report["hull"]["bottom_raised"] = round(raised, 3)
+        return out
 
     def _patch_markers(self, data: bytes, report: dict) -> bytes:
         car = getattr(self, "car", None)
