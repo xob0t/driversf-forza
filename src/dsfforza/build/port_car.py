@@ -128,10 +128,19 @@ def write_atomic(path: Path | str, data: bytes | str) -> None:
 
 
 GAME_PREFERENCE = ("FH1", "FM4")
-# Single-template host for opt-in --host-free mode: 266 = ASYM Desanne, the best-documented
+# Single-template host for host-free mode (default): 266 = ASYM Desanne, the best-documented
 # four-door vanilla vehicle with all standard panel roles and no animation or marker quirks
 # (research/host-free.md, #903).
 HOST_FREE_TEMPLATE_ID = 266
+# Fallback VSRT for host-free builds when --sound-host is not explicitly set:
+# 236 = Pontiac Trans Am 1980 (284,384 bytes = 0x456E0, VSVH+SBAK only, no GRBK; measured in
+# vanilla Install/dngvehicles.sp). Template 266 (ASYM Desanne) carries a 408,592-byte (0x63C10,
+# VSVH+SBAK+GRBK) VSRT — the 2nd largest in all 150 vanilla vehicles — leaving only 37,872 bytes
+# (36,848 before paint's 0x400 margin) under the 0x6D000 (446,464 B) SSLP NONR buffer, which
+# truncates factory paint palettes before fit_forza_sound runs and overflows active-spoiler cars
+# when Forza sound is unavailable. Swapping to 236's VSRT before forza2dsf.convert frees
+# 124,208 bytes (~162 KB headroom) while keeping VSVH+0 matching the clone spool ID.
+HOST_FREE_SOUND_FALLBACK_ID = 236
 FULL_LADDER = ("4:3,8:4,16:5", "4:4,8:4,16:5", "4:4,8:5,16:5", "4:5,8:5,16:5")
 EXTERIOR_LADDER = (1, 2, 3, 4)
 SHADOW_LOD = 5
@@ -1268,6 +1277,8 @@ def _apply_post_convert(
     log,
     report: dict,
     retry_cache: dict,
+    *,
+    host_free: bool | None = None,
 ) -> dict:
     """Run handling, wheel settle, and forza sound on `full`, reusing cached NONR payloads
     across LOD/rotor retries when VO3D/UPVH/NONR inputs are byte-identical."""
@@ -1276,7 +1287,7 @@ def _apply_post_convert(
     nonr = child(full, "NONR")
     vo3d_e, upvh_e = child(nonr, "VO3D"), child(nonr, "UPVH")
     vsrt_idx = next((i for i, c in enumerate(nonr.children) if c.tag == "VSRT"), None)
-    host_free = bool(getattr(args, "host_free", False))
+    use_host_free = bool(getattr(args, "host_free", False)) if host_free is None else host_free
     key = (
         "_post_convert",
         payload(stream, vo3d_e),
@@ -1284,7 +1295,7 @@ def _apply_post_convert(
         entry_size(nonr),
         not args.no_handling,
         args.handling,
-        host_free,
+        use_host_free,
         not getattr(args, "no_settle", False),
         forza_sound is not None,
     )
@@ -1311,7 +1322,7 @@ def _apply_post_convert(
             log,
             host=host,
             mode=args.handling,
-            host_free=host_free,
+            host_free=use_host_free,
             report=report,
         )
         report["handling"] = handling_rep
@@ -1574,7 +1585,17 @@ def build_car(
             _drop_caliper_retry_entries(retry_cache)
 
     blur_materials, glass_materials = _shared_build_materials(stream, entries)
-    host_free = bool(getattr(args, "host_free", False))
+    has_middle_axle = getattr(dims, "middle_axle", None) is not None
+    raw_host_free = bool(getattr(args, "host_free", False))
+    raw_hf_hierarchy = bool(getattr(args, "host_free_hierarchy", False))
+    if has_middle_axle and (raw_host_free or raw_hf_hierarchy):
+        log(
+            f"{car.name}: 6-wheel vehicle (dims.middle_axle is set); disabling host-free mode "
+            "(host-free hierarchy supports 4-wheel cars only)"
+        )
+    host_free = raw_host_free and not has_middle_axle
+    if host_free and sound is None:
+        sound = HOST_FREE_SOUND_FALLBACK_ID
     vsct_spec = None
     if host_free:
         vsct_spec = derive_host_free_vsct(
@@ -1595,7 +1616,7 @@ def build_car(
     else:
         host_rig = cockpit.vsct_rig(stream, entries, host)
     uid_key = f"{game.lower()}:{car.name}" if game else car.name
-    host_free_hierarchy = bool(getattr(args, "host_free_hierarchy", False) or getattr(args, "host_free", False))
+    host_free_hierarchy = (raw_hf_hierarchy or host_free) and not has_middle_axle
     fh4_engine = None
     if game == "FH4" and gamedb and (args.damage or host_free_hierarchy):
         from dsfforza.convert import damage
@@ -1690,6 +1711,7 @@ def build_car(
                 log,
                 report,
                 retry_cache,
+                host_free=host_free,
             )
         caliper_blob = None
         if not early_over and "brake_calipers" in report:
@@ -2242,12 +2264,39 @@ def _pick_hosts(
 
     host_free = bool(getattr(args, "host_free", False))
     host, sound = args.host, args.sound_host
-    if host_free and host == "auto":
+    choice: dict
+    if host_free and getattr(dims, "middle_axle", None) is not None:
+        host_free = False
+        choice = {"mode": "forced" if host != "auto" else "auto", "host_free_fallback": "6-wheel vehicle (middle_axle)"}
+        log(
+            f"{media}: 6-wheel vehicle (dims.middle_axle is set); falling back to legacy host selection "
+            "(host-free hierarchy supports 4-wheel cars only)"
+        )
+    elif host_free and host == "auto":
         host = HOST_FREE_TEMPLATE_ID
-        choice: dict = {"mode": "host-free", "template": HOST_FREE_TEMPLATE_ID}
-        log(f"{media}: host-free template {HOST_FREE_TEMPLATE_ID} (skipping per-car host selection)")
+        used_fallback_sound = sound is None
+        if used_fallback_sound:
+            sound = HOST_FREE_SOUND_FALLBACK_ID
+        choice = {
+            "mode": "host-free",
+            "host_free": True,
+            "template": HOST_FREE_TEMPLATE_ID,
+            **({"sound_fallback": HOST_FREE_SOUND_FALLBACK_ID} if used_fallback_sound else {}),
+        }
+        log(
+            f"{media}: host-free template {HOST_FREE_TEMPLATE_ID} "
+            + (f"(fallback VSRT {sound}, " if used_fallback_sound else "(")
+            + "skipping per-car host selection)"
+        )
     else:
-        choice = {"mode": "forced" if host != "auto" else "auto"}
+        used_fallback_sound = host_free and sound is None
+        if used_fallback_sound:
+            sound = HOST_FREE_SOUND_FALLBACK_ID
+        choice = {
+            "mode": "forced" if host != "auto" else "auto",
+            **({"host_free": True} if host_free else {}),
+            **({"sound_fallback": HOST_FREE_SOUND_FALLBACK_ID} if used_fallback_sound else {}),
+        }
     db = gamedb or extract_gamedb([] if getattr(args, "cache_only", False) else isos, game, args.cache)
     dbs = {game: db} if db else None
     hosts = host_select.survey(args.dsf)
@@ -2446,9 +2495,36 @@ def convert_car(
     return clones, report
 
 
+def _resolve_host_free(args: argparse.Namespace) -> None:
+    """Resolve `args.host_free` from `--host-free`, `--legacy-host`, and `--host`.
+
+    Default is host-free (`True`). `--legacy-host` disables it (`False`). An explicit
+    `--host <id>` (not `"auto"`) implies legacy donor mode (`False`) unless `--host-free`
+    was also passed explicitly (`True`, running host-free against template `<id>`).
+    """
+    explicit_hf = getattr(args, "_host_free_explicit", None)
+    if getattr(args, "legacy_host", False):
+        args.host_free = False
+    elif explicit_hf is True:
+        args.host_free = True
+    elif getattr(args, "host", "auto") != "auto":
+        args.host_free = False
+    else:
+        args.host_free = True
+
+
+class _PortCarParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that resolves `host_free` from `--host-free`/`--legacy-host`/`--host`."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        ns, rest = super().parse_known_args(args, namespace)
+        _resolve_host_free(ns)
+        return ns, rest
+
+
 def build_parser() -> argparse.ArgumentParser:
     """port_car's options (port_batch parses its --port options with it too)."""
-    parser = argparse.ArgumentParser(
+    parser = _PortCarParser(
         description=__doc__.splitlines()[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Details: this file's docstring and docs/DEVELOPMENT.md.",
@@ -2466,8 +2542,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--host",
         type=host_arg,
         default="auto",
-        help="vanilla vehicle to build on: auto (default: the most similar vanilla car per Forza "
-        "car, src/dsfforza/build/host_select.py) or a base spool ID (266 = ASYM Desanne)",
+        help=f"vanilla vehicle to build on: auto (default: host-free template {HOST_FREE_TEMPLATE_ID} "
+        "Desanne, or per-car host_select.py with --legacy-host) or a base spool ID (implies legacy "
+        "donor mode unless paired with --host-free)",
     )
     parser.add_argument(
         "--sound-host",
@@ -2633,20 +2710,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host-free-hierarchy",
         action="store_true",
-        help="opt-in: generate the UPVH and MODL skeleton from Forza geometry + 266 Desanne schema "
-        "(src/dsfforza/convert/damage/hierarchy_gen.py, #903) instead of keeping the donor's hierarchy",
+        help="generate the UPVH and MODL skeleton from Forza geometry + 266 Desanne schema "
+        "(src/dsfforza/convert/damage/hierarchy_gen.py, #903); enabled automatically by default "
+        "host-free mode, or opt-in on top of --legacy-host",
     )
     parser.add_argument(
         "--cache-only",
         action="store_true",
         help="build strictly from already-extracted out/cache and out/db without reading Forza disc images or DLC packs",
     )
-    parser.add_argument(
+    hf_group = parser.add_mutually_exclusive_group()
+    hf_group.add_argument(
         "--host-free",
+        dest="_host_free_explicit",
         action="store_true",
-        help=f"opt-in: single-template host-free build against {HOST_FREE_TEMPLATE_ID} Desanne "
-        "(unless --host overrides it), enabling --host-free-hierarchy and synthesizing VO3D from "
-        "FUN_0088AC20 defaults via handling_dsf.synthesize_vo3d (#903)",
+        default=None,
+        help=f"single-template host-free build against {HOST_FREE_TEMPLATE_ID} Desanne with "
+        f"fallback VSRT {HOST_FREE_SOUND_FALLBACK_ID} (default when --host is auto; pass alongside "
+        "--host ID to run host-free against template ID; #903)",
+    )
+    hf_group.add_argument(
+        "--legacy-host",
+        action="store_true",
+        help="opt out of host-free mode and use per-car vanilla host selection (host_select.py) "
+        "with donor hierarchy, plates, crush/UV1, VSCT, vehicleStats, and VO3D",
     )
     return parser
 

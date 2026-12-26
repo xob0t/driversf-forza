@@ -61,6 +61,32 @@ def powertrain(database, spec):
     return _stock_inputs(database, spec)[0]
 
 
+def _port_car_args(dsf: Path, dest: Path, spec, *, physics) -> object:
+    """Build `port_car` args for FH4's donor-host pipeline (`spec.host`, `host_free=False`)."""
+    args = port_car.build_parser().parse_args(
+        [
+            "--dsf",
+            str(dsf),
+            "--out",
+            str(dest),
+            "--car",
+            spec.media,
+            "--host",
+            str(spec.host),
+            "--vehicle-buffer",
+            *([] if physics else ["--no-handling", "--no-forza-sound"]),
+            "--damage",
+            "hull",
+            "--glass-links",
+            # FH4 exterior LOD0 already includes its own outward-facing cabin.
+            "--no-chase-cabin",
+        ]
+    )
+    if physics:
+        args.handling = "fh4"
+    return args
+
+
 def run(cars, out, spec, database=None, *, previews=True):
     out.mkdir(parents=True, exist_ok=False)
     work = out / "work"
@@ -74,25 +100,8 @@ def run(cars, out, spec, database=None, *, previews=True):
     print({s.name: sum(len(m.indices) // 3 for m in s.subsections if m.lod == 1) for s in car.sections})
     dsf = game_paths.vanilla(None)
     dest = out / "dngvehicles.sp"
-    args = port_car.build_parser().parse_args(
-        [
-            "--dsf",
-            str(dsf),
-            "--out",
-            str(dest),
-            "--car",
-            spec.media,
-            "--vehicle-buffer",
-            *([] if physics else ["--no-handling", "--no-forza-sound"]),
-            "--damage",
-            "hull",
-            "--glass-links",
-            # FH4 exterior LOD0 already includes its own outward-facing cabin.
-            "--no-chase-cabin",
-        ]
-    )
+    args = _port_car_args(dsf, dest, spec, physics=physics)
     if physics:
-        args.handling = "fh4"
         args.forza_sound_dir = out / "sound" if previews else None
     chunk = work / (spec.media + ".chnk")
     with dsf.open("rb") as stream:
