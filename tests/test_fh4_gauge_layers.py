@@ -3751,3 +3751,20 @@ class TestBackingSubtraction(unittest.TestCase):
         # Original cf.static section is completely untouched (chase cabin & sky AO safe).
         self.assertEqual(len(sec.subsections), 2)
         self.assertEqual(len(sec.subsections[1].indices), 6)
+
+    def test_split_tjunctions_terminates_cleanly_with_nearby_unwelded_vertices(self):
+        # Two distinct vertices separated by 2 um (< _BACKING_TJUNC_EPS = 10 um) on the midpoint of an edge
+        # must split the triangle ONCE (2 tris), never ping-pong into 2^16 triangles (MAZ_MX5_16 regression).
+        pos = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.01, 0.0, 0.0],
+                [0.005, 0.01, 0.0],
+                [0.005, 0.0, 0.0],
+                [0.005 + 2e-6, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        weld = gauges._BackingWeldPool(pos, None)
+        out = gauges._split_tjunctions([(0, 1, 2)], [3, 4], weld)
+        self.assertEqual(len(out), 2)
