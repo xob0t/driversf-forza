@@ -1178,7 +1178,7 @@ class Manager:
                 self.state["cars"][key] = old
                 self._restore_id_caches(key, id_snap)
             elif op == "reassign":
-                _, key, old_id, _new_id = item
+                _, key, old_id = item
                 if key in self.state["cars"]:
                     self.state["cars"][key]["id"] = old_id
                 self.state["ids"][key] = old_id
@@ -1631,13 +1631,10 @@ class Manager:
         if enabled:
             self.require_plugin(self.requires(key), key)
         car = self._car(key)
-        old_enabled = car["enabled"]
-        car["enabled"] = enabled
-        if self.defer_gui:
+        with self.batch(atomic=True):
+            self._batch_pending.append(("enabled", key, car["enabled"]))
+            car["enabled"] = enabled
             self._dirty = True
-            self._batch_pending.append(("enabled", key, old_enabled))
-        else:
-            self.save()
         self.log(f"{key}: {'enabled' if enabled else 'disabled'} (ID {car['id']})")
 
     def _set_aside(self, key: str, suffix: str = ".removed") -> Path | None:
@@ -1758,18 +1755,12 @@ class Manager:
         old = car["id"]
         if old not in archive_ids(self.archive):
             raise SystemExit(f"{key}: ID {old} doesn't clash with {self.archive}; nothing to do")
-        del self.state["ids"][key]
-        try:
+        with self.batch(atomic=True):
+            self._batch_pending.append(("reassign", key, old))
+            del self.state["ids"][key]
             new = self.allocate(key)
-        except BaseException:
-            self.state["ids"][key] = old
-            raise
-        car["id"] = new
-        if self.defer_gui:
+            car["id"] = new
             self._dirty = True
-            self._batch_pending.append(("reassign", key, old, new))
-        else:
-            self.save()
         self.log(f"{key}: ID {old} -> {new} (another archive has {old}; its save flags stay with {old})")
         return new
 
