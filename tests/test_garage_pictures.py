@@ -24,11 +24,12 @@ def test_gui_files_use_the_same_vanilla_sources_as_the_build():
     from dsfforza.game import game_paths
 
     with tempfile.TemporaryDirectory() as tmp:
-        game = Path(tmp) / "game"
+        root = Path(tmp).resolve()  # Windows TEMP may use an 8.3 alias.
+        game = root / "game"
         (game / "media").mkdir(parents=True)
         relative = "Install/gui.sp"
         live = game / relative
-        repo = Path(tmp) / "vanilla"
+        repo = root / "vanilla"
         current, legacy = (game / name / relative for name in game_paths.BACKUPS)
         for path in (live, repo / relative, current, legacy):
             path.parent.mkdir(parents=True)
