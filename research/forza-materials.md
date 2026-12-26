@@ -202,7 +202,7 @@ UV1 damage decal):
 | exterior (kind 2) | `GLOBAL_LOD_Chrome` | 8 | 12k | stride 32, flag 5 |
 
 - **Converter rule:** `forza_materials.CHROME` (`chrome`, `chrome_2`, `chrome_3`, `chrome_bump`,
-  `lights_chrome`, plus `chrome*` prefix after blur/badge rules) maps to `GLOBAL_LOD_Chrome`
+  `lights_chrome`, `badge_chrome`, plus `chrome*` prefix after blur/badge rules) maps to `GLOBAL_LOD_Chrome`
   (full) and `GLOBAL_Chassis_Chrome` (exterior) at `forza2dsf.CHROME_UV` `(0.9536, 0.8135)`,
   UV1 replaced by `damage.DamagePlan`, untouched by `damage.split_exposed`. Present on 571/572
   cached cars (478 >= 0.1 m², median 0.26 m², max 14.8 m²). Cockpit exterior chrome also uses
@@ -225,8 +225,108 @@ fetch a stripe mask from alpha. `engine` and `cage` qualify. `bottom*`, `underca
 neither plate shader qualifies. There is no substring filter. Unknown bindings stay on
 shared trim. A shader that uses a different sampler still needs its own material mapping.
 
+**Binding audit (#508, base `ef2947f8`).** For each cached main carbin, use
+`forza2dsf.load_car` with its adjacent game database, retaining stock body
+subsections at LODs 1–5. Count the two versions of `LAM_MiuraP400_67`
+separately. There are 170 FH1 and 552 FM4 records, 721 unique names,
+260,222 subsections and 33,319,025 triangles. Compare each technique with
+the first colour pass in its game's `shaders_v16.fxobj`, the defaults in
+`Shared.zip` and the car's `ShaderSettings.xml`.
+
+- The four exterior chrome techniques present are `chrome` (17,183
+  subsections), `chrome_2` (2,696), `chrome_3` (16) and `badge_chrome`
+  (29). All 19,924 already resolve to chrome on 720 records. Only 861
+  subsections override both chrome constants, 728 only `CubeScale`,
+  199 only `ChromeDiffuseScale` and 18,136 neither. The shader declares
+  both even when the default diffuse scale is zero. `SpecularColor` also
+  occurs on plastics and matte surfaces. No stock body technique contains
+  `metal`, `alum` or `steel`. The effect's `smooth_metal` reads the cockpit map.
+- `plates.FORZA_PLATE_TECHNIQUES` matches 122 `numberplate` subsections
+  on 13 FH1 cars. A substring test also matches 211 `numplate` subsections
+  (3,509 triangles on 70 FH1 cars), all lamp draws. There are no other
+  matches. In FH1 PS `0xcb9f4`, `tfetch r2.zxyw, r0.xyx, tf1` reads
+  `LightsSampler` and `dynamicLights2.x` multiplies `r2.w`. This alpha
+  controls light emission. Neither plate technique samples body artwork.
+  FH4 supplies a textured `dsf_trim_art~numplate` lamp cue directly in
+  `fh4.lamp_role`. It retains its source tag for the plate planner.
+- The two caches supply all 20 techniques in `trims.settings` for every
+  record. Together with `decals.TRIMS` and `decals.CUTOUT`, these leave
+  three subsections to resolve in the exterior trim pass when the
+  binding check runs first (previously 151,484 across LODs 1–5).
+  Only two are eligible in `prepare_body`,
+  both FH1 `ALF_8C_08` at LOD 5 (`taillightL/rotor`, 10 triangles,
+  and `taillightR/rotor`, 8). The FM4 `POR_911Turbo_82` LOD 2
+  `undercarriagea/rotor` uses tiling UVs. The plate planner and cockpit
+  shell still call `classified_body` for the native techniques.
+- The old exclusions are independent of visibility. At LOD 1, take
+  `bottom`, `undercarriage`, black and mirror triangles together as the
+  probes for `seen_from_outside`, with the intact stock body as occluder.
+  It accepts 11,565 of 19,176 `bottom` triangles on 330 records and
+  613,430 of 1,397,344 `undercarriage` triangles on 713. They still need
+  `BottomColor` and `UndercarriageSampler`. No stock body draw at any
+  LOD uses `bottom_2`, `engine` or `cage`. The last two take the paint
+  blend in `decals.TRIMS` when present.
+
+**Chart identity (confirmed-static, #508).** In `carbin._decode_pool`,
+the first eight vertex bytes are four signed 16-bit position components
+including the scale. The next four are unsigned UV0 components divided
+by 65535. Each subsection has one vertex pool and one UV transform.
+Copies split for a normal or UV1 seam give identical decoded position
+and UV0, the two inputs for locating a sample on the body. Compare those
+five values directly within the subsection. Rounding to 0.0001 merged
+different positions and up to seven distinct UV codes per axis into a
+single corner. This joined otherwise separate charts in 361 textured
+subsections on 156 records across all five LODs, all on techniques that
+bypass the exterior split. The shared-index case and the split-normal
+case still keep the whole picture together (#307).
+
+**Replay against `ef2947f8`.** Check all 722 stock bodies for unequal
+corners sharing an old grid cell and compare chart membership. Only
+the 361 subsection splits above can affect classes. Of these, 354 are
+on native trims that `decals.classified_body` can revisit. Replay the
+affected car/LOD pairs (309 on 153 records), comparing the multiset
+of section, source technique, triangle indices and output material
+after visibility. There are 277 changed triangle tags in 24 subsections
+on 17 cars. None moves to or from shared trim or chrome. The other
+seven splits are on `decals.TRIMS`, which both passes skip.
+
+The table gives the zero-based subsection index within the stock
+section at each LOD, then the number of changed triangles. Unless
+marked otherwise, a picture becomes a single RGB565 colour cell.
+
+| Car | Section / technique | LOD [index] and triangles |
+| --- | --- | --- |
+| FH1 `CHE_CamaroSS_69` | body / plastic2 | 1 [4] and 2 [24], 48 detail to art each |
+| FH1 `FER_F40_87` | hooda / frame | 2 [12], 2 |
+| FH1 `FOR_MustangBOSS429_70` | body / plastic2 | 2 [24], 4 |
+| FH1 `LOT_Exige240_06` | body / matte_colors | 1 [1] and 2 [21], 4 each |
+| FM4 `AUD_3_R18TDI_11` | body / misc | 2 [14], 1 |
+| FM4 `BEN_7_Speed8_03` | body / matte_colors | 1 [1], 12 detail to art and 1 detail to grey |
+| FM4 `CHE_89_FLM09_10` | body / frame | 5 [53], 3 |
+| FM4 `CHE_99_FLM09_10` | body / frame | 5 [54], 3 |
+| FM4 `DOD_ChargerSRT8_06` | body / matte_colors | 4 [31], 4 |
+| FM4 `DOD_ShelbyOmniGLHS_86` | mirrorL and mirrorR / matte_colors | 4 [11], 5 per mirror |
+| FM4 `DOD_ViperCC_03` | skirtLa and skirtRa / misc | 1 [2], 4 per skirt |
+| FM4 `HON_CivicTypeR_07` | body / plastic2 | 5 [57], 6 |
+| FM4 `NIS_Sentra_07` | bumperFa / matte_colors | 4 [26], 2 |
+| FM4 `OPE_Speedster_04` | body / misc | 1 [2], 4 · 2 [18], 2 · 3 [37], 2 |
+| FM4 `PON_FieroGT_88` | body / plastic2 | 2 [12], 55 · 3 [22], 47 |
+| FM4 `POR_Panamera_10` | body / frame | 1 [3], 4 |
+| FM4 `VAU_InsigniaVXR_10` | bumperFa / misc | 3 [19], 3 |
+
+These are the classes when each level is requested. The standard
+1/3/4/5 selection accounts for 161 of the 277 triangles. The plate
+planner reads these tags at LOD 1 only. Host-free plate reports match
+for all six cars with changed LOD 1 tags, plus `DOD_SuperBee_70` where
+visibility rejects both changed hood triangles. Reviewed the source
+footprints of all 24 subsections and both ends of each plate plan.
+In paired host-free builds of the Camaro, Exige, #89 FLM09, Civic and
+`ALF_8C_08`, archive lint found no problems and `render_compare diff`
+found identical drawn data on all five, including their cockpit entries.
+
 **Deferred diffuse inputs (`TODO(fit, #508)`).** Keep `rubber_trim`, `rubber_trim_2`
-and `bumper_frame` on the existing mean-colour swatch path so the host can draw their gloss.
+and `bumper_frame` on the existing mean-colour swatch path where legacy
+classes are needed. Native exterior materials already use the diffuse inputs below.
 In FH1 0x89034 / 0x897a8 and FM4 0x1c1a0 the rubber shaders blend `DiffuseColor`
 with dirt. FH1 0xd9050 and FM4 0x3ad10 fetch `BumperFrameSampler`. All read
 `SpecularAmount`, `SpecularColor` and `SpecularPower`. The shared trim material
@@ -239,18 +339,24 @@ swatches, the combined LOD 1/3/4/5 plan keeps all the pictures, including the
 exhaust. The rear trim contrast flag in the comparison disappears.
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
-Two sampling choices and one alpha approximation remain `TODO(fit, #508)`:
+Visibility sampling and the alpha approximation remain `TODO(fit, #508)`:
 
 - Orthographic depth buffers with 2 cm pixels, 8 level views, 8 at 35 degrees and one overhead.
   Glass does not occlude. The centroid or a corner pulled 25% towards it must be within
   2 cm of the surface, filling holes from a 3x3 neighbourhood. This pass, shared with
   `damage.exposed`, leaves hidden trim for projection when panels detach.
-- UV charts join at shared vertices or positions and UV0 rounded on a 0.0001 grid (#307).
 - At least half of a triangle's samples must have alpha >= 128. Only those samples count.
   Samples are interior texel centres, falling back to corners and centroid for subpixel
   triangles. The race shaders have different alpha modes (below). Dropping this filter
   alone would leave `Texturing._art_swatch` averaging opaque samples and
   `_convert_texels_batch` replacing light paint-through filler with plain grey.
+  On the 722 records above, the LOD 1 legacy pass rejects 44,326 of
+  1,748,513 triangles on the RGB-only `misc`, `plastic*` and `matte_colors*`
+  bindings and 12,978 of 425,133 on `frame` by the half-coverage test.
+  The two LOD 5 `rotor` draws sample only alpha 255. No cutoff follows
+  from ignoring alpha, multiplying by alpha or blending live paint. A
+  change here needs the swatch and atlas consumers to use the same
+  per-shader operations and a separate check of plate mounting classes.
 
 **One decision per UV chart.** Scale the RGB samples with the same lookup as
 `fm.AtlasCache.get`. Both use the four significant digits stored in material and atlas
@@ -417,15 +523,16 @@ microcode:
   | `grille1/2(_alpha)`, `carbon_fiber*` | — | no | — | their own tiling textures |
   | `smooth_metal`, `rubber` | `0xa6c88`, `0xaa124` / `0x2a8bc`, `0x27ec0` | no | — | `CockpitInteriorHiSampler` (the cockpit atlas) |
   | `numplate` / `numberplate` | FH1 `0xcb9f4` and `0x7dad8` | no | — | `LightsSampler` (the Lights atlas) / `NumplateSampler` |
-  | `chrome*`, `lights_chrome` | `0x96898`... / `0x206a4`... | no | — | `ChromeDiffuseScale`, `CubeScale` (cube map at every angle) |
+  | `chrome*`, `lights_chrome`, `badge_chrome` | `0x96898`... / `0x206a4`... | no | — | `ChromeDiffuseScale`, `CubeScale` (cube map at every angle) |
   | `mirrorLeft/Middle/Right` | `0x9fc44`... | no | — | `mirrorSamplerDefault` (render target) |
 
   - In both games, `misc`, `race_kit_red`, `cage`, `weatherstrip` and `frame` have
     `FresnelScalar` and `SpecularAmount` in the pixel shader. Of the other 16 body
     sampler trim techniques, 13 have only `SpecularAmount` of these two and `mottled`,
     `cloth`, `cloth2` have neither. The car's constants can turn these terms down to
-    zero. None of these 21 shaders has `CubeScale` or `ChromeDiffuseScale`. The five
-    body chrome techniques have both. `CubeScale` alone does not imply chrome
+    zero. None of these 21 shaders has `CubeScale` or `ChromeDiffuseScale`. The six
+    exterior chrome techniques have both, including `badge_chrome` (FH1
+    `0xdd300`, FM4 `0x206a4`). `CubeScale` alone does not imply chrome
     (FH1 `numplate` has it too).
   - `forza_materials.texel_scale` follows the shader: `PaintScale` for `TEXEL_PAINT_SCALE`
     (`misc`, `plastic*`, `embossed_plastic*`, `matte*`; a car's `PristinePaintScale` on them, e.g.

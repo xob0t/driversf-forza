@@ -74,8 +74,6 @@ GREY_TECHNIQUE = "dsf_trim_grey"
 # A flat match still needs a gloss cell if the source technique adds specular
 # or reflection. The shared material has no reflection (see "Gloss").
 GLOSS_TECHNIQUE = "dsf_trim_gloss"
-# TODO(fit, #508): rounding grid for welding UV0 and position (m) across split vertices.
-CHART_WELD = 1e-4
 
 # seen_from_outside: views around the car (azimuth step VIEW_AZIMUTH_STEP degrees)
 # level and from VIEW_ELEVATION above, plus one from straight above; none from below.
@@ -168,8 +166,7 @@ def classify_texels(rgb, *, flat: bool = False):
 
 
 def uv_charts(pool, tris) -> list[list[int]]:
-    """The triangles (indices into tris) of a subsection's UV charts: joined where they
-    share a vertex, or a corner with position and UV0 in the same CHART_WELD grid cell."""
+    """Group triangle indices by connected corners with identical position and UV0."""
     import numpy as np
 
     index = np.array(tris, dtype=np.int64).reshape(-1, 3)
@@ -177,8 +174,11 @@ def uv_charts(pool, tris) -> list[list[int]]:
         return []
     used, inverse = np.unique(index, return_inverse=True)
     pos_arr, _, uv0_arr, *_ = carbin.pool_arrays(pool)
+    # One subsection uses one position decode and one UV transform. Split
+    # normals can duplicate a corner, but adjacent u16 UV codes are distinct
+    # sampler inputs (carbin._decode_pool, research/forza-materials.md, "Trim artwork").
     corners = np.column_stack((pos_arr[used], uv0_arr[used]))
-    _, weld = np.unique(np.round(corners / CHART_WELD).astype(np.int64), axis=0, return_inverse=True)
+    _, weld = np.unique(corners, axis=0, return_inverse=True)
     vid = weld.reshape(-1)[inverse].reshape(-1, 3)
     parent = list(range(int(vid.max()) + 1))
 
@@ -900,12 +900,12 @@ def split_trim_art(sections, atlases: fm.AtlasCache, lods=None, settings: dict |
         for ui, sub in enumerate(section.subsections):
             if lods is not None and sub.lod not in lods:
                 continue
-            if sub.material.lower() in native:
+            # Test the shader binding before resolving UV footprints. Chrome,
+            # plate faces and lamp strips never sample the body atlas here.
+            if sub.material.lower() in native or keeps_trim(sub.material):
                 continue
             m = fm.resolve(section, sub)
             if m.role != fm.TRIM or m.kind not in ("textured", "swatch") or m.family != fm.NODAMAGE:
-                continue
-            if keeps_trim(sub.material):
                 continue
             if m.family not in images:
                 try:
