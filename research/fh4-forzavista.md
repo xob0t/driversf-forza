@@ -378,11 +378,71 @@ parts only), panel removal still exposed the coarse surfaces. In
 vm2-20261226-084952 the same geometry also went into the merged part
 0 indices. Shots 03, 11, 19 and 27 then show the Bel Air, Mustang GT,
 RX-7 and M4 engines on the chassis with the bonnets off. This is why
-the replacement runs before the merge. The yellow M4 still shows
-fixed red bay paint (#1153). Opacity-mapped symbols (#1147) and the
+the replacement runs before the merge. In that build the yellow M4 still showed
+fixed red bay paint (#1153, resolved below). Opacity-mapped symbols (#1147) and the
 two-ended struts (#1148) are separate work.
 
 After the variant UID fix, vm2-20261226-092942 repeated the first
 three cars in the same order. Frame 29 shows the RX-7 engine again
 with both driving entries unloaded. The earlier single-car check
 vm2-20261226-092617 requested traffic model 1 and was discarded.
+
+## Paired paint builds (#1153)
+
+The one-worker stock fleets in `out/before` and `out/after` used
+the same seven specifications and SQLite export at c596222c,
+changing only the Forzavista module. The table gives uncompressed
+kind 0 bytes. Seam copies are the increase in `damage.seam_vertices`.
+The 370Z has only carpet and plastic in the selected trunkbay.
+The RX-7 has a flag-zero hood liner and a chassis variant. The
+458's hood liner uses the interior shader.
+
+| Car | Kind 0 before | Kind 0 after | Delta | Live triangles | Extra seam copies |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BMW_M4_14 | 9,531,392 | 9,580,544 | +49,152 | 8,175 | 438 |
+| CHE_BelAir_57 | 9,232,384 | 9,400,320 | +167,936 | 20,007 | 2,050 |
+| FER_F142_10 | 7,430,144 | 7,430,144 | 0 | 0 | 0 |
+| FOR_MustangGT_18 | 8,982,528 | 9,015,296 | +32,768 | 5,630 | 514 |
+| MAZ_RX7_97 | 8,830,976 | 8,830,976 | 0 | 0 | 0 |
+| NIS_370Z_10 | 7,196,672 | 7,196,672 | 0 | 0 | 0 |
+| POR_911GT3RS_16 | 8,704,000 | 8,724,480 | +20,480 | 4,096 | 103 |
+
+The net kind 0 increase is 270,336 bytes. At mask 4 the largest
+local index on paint after seam splitting is 30,556 on the Bel Air.
+No seam was skipped. Part 0 has the same multiset of paint vertex
+references as the individual panels. Its triangle increase on the
+paint material equals the sum of the new per-assembly
+`paint_triangles` counts. The three controls kept all three VEHC
+payloads byte-identical.
+
+With roles 4 and 5 removed, the offline comparisons in
+`out/BMW_M4_14.jpg` and `out/FOR_MustangGT_18.jpg` use the same
+camera for both builds and both palette entries. The M4 wheel
+housings now follow yellow and blue (entries 0 and 1) and the
+Mustang towers follow red and blue (0 and 4). For both cars, resolve
+the original bay index ranges by candidate order and compare the
+position and sky bytes to the new paint draw. They agree on every
+corner. The new UV0 is the shared paint texel throughout. The M4
+has 377 distinct UV1 values and the Mustang 276. The Mustang's
+900 flag-zero `ID21_carPaint` triangles still use the same private
+28-byte material and decoded DXT5 RGBA (139, 28, 0, 0). The brace
+stays red in both selections.
+
+### Panel-off palette check (confirmed runtime)
+
+The parked-copy test above used `out/merged-before` and
+`out/merged-after` with the same fixed copybay view. The player
+IDs 5, 6, 7, 5 kept the parked models out of the player spool.
+The probe spawned model 4 twice with ShaderParams[0] set to 0 and
+1, then model 2 with 0 and 4. Driver.log recorded successful
+`removeAllPanels` calls and both driving entries unloaded on all
+four parked cars.
+
+In vm2-20261226-113458 (baseline), frames 14 and 25 show red M4
+wheel housings with either factory colour. In vm2-20261226-112641
+(after), frames 06 and 17 show yellow and blue respectively. In
+frames 26 and 35 the Mustang towers change colour and the brace
+stays red. The last baseline Mustang frame (43) caught the camera
+transition, so use the offline pair for that comparison. Discard
+vm2-20261226-110827, where the initial local probe exceeded Lua
+5.1's upvalue limit and never ran.
