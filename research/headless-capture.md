@@ -94,3 +94,43 @@ starts again after writing the frame. The vtable hooks can miss calls
 including missing state or exposure, failed files, unexpected file lengths
 or draws reaching the configured cap. The generated INI requests at most
 80 frames with a 1.5 s interval and 512 draws per frame.
+
+## ClearDay check (confirmed-runtime, PC 1.04)
+
+Run `vm1-20261226-222859`, dump directory `headless-20261226-223000`.
+The run used the command above with VM 1 and a 120 s RAM gate. The conversion
+queue was blocked, so `port_batch.merge` registered the existing FH1
+`FER_F40_87` conversion from build 1425322e (373 → 1) in a fresh vanilla
+archive. Its three VEHC entries are 450–452, followed by SSIC. The resulting
+archive SHA-256 is
+`754362DAC14D736424C51EE9322F0962B4AB1580BE78BEB0872C305AE7A7540A`.
+47 distinct pass-0 hashes came from the merged materials.
+
+| Car | View | Frame | Draws | Paint d | La | Harness PNG | RGB MAE |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| 126 Corvette | front3q | 2356 | 20 | 1 | 0.196506515 | observe-07 | 3.07 |
+| 126 Corvette | rear3q | 2588 | 20 | 1 | 0.305381477 | observe-11 | 3.81 |
+| 1 F40 | front3q | 3317 | 52 | 2 | 0.253409237 | observe-52 | 3.46 |
+| 1 F40 | rear3q | 3418 | 52 | 2 | 0.254972577 | observe-56 | 3.50 |
+
+MAE compares the BMP to a nearby desktop screenshot, per RGB channel
+in byte units over the active 1280×720 rectangle at (160, 90) in both
+images. This checks the view and framing independently of the renderer.
+A barrier occludes part of 126 in rear3q. The front views show the whole car.
+
+The four frames give the expected ClearDay sun colour in GPCH 26 PS c5
+(3, 2.922901, 2.553755, see paint-re.md section 2), PS 761B0520 and VS
+905B712A. Paint drew 5,765 triangles on 126 and 12,176 on the F40.
+All 144 draws have consecutive indices per frame, 103 render states,
+16 × 13 sampler states, matching draw arguments and a declaration ending
+at the end of the binary. The shader dumps rehash to the logged values.
+The Corvette uses eight pixel shaders, the F40 fourteen. In frame 3317
+trim PS 2E73B320 binds s6, reads the shadow map at s2 and the light map
+at s3, opposite to GPCH 26's slot order.
+
+Each selected frame has a 640×352 half-float environment, a 4×1 light
+map, a 3072² A8R8G8B8 shadow map, a 1024² DXT5 dirt texture and a 256²
+six-face DXT1 tyre cube. The world maps plus draw binaries and images
+cost 56.3–56.6 MB per frame, dominated by the 37.7 MB shadow readback.
+The same PS can appear on nearby cars. For example the F40's chase
+frame 3105 also shows the Corvette, with 70 draws in total.
