@@ -202,7 +202,7 @@ UV1 damage decal):
 | exterior (kind 2) | `GLOBAL_LOD_Chrome` | 8 | 12k | stride 32, flag 5 |
 
 - **Converter rule:** `forza_materials.CHROME` (`chrome`, `chrome_2`, `chrome_3`, `chrome_bump`,
-  `lights_chrome`, plus `chrome*` prefix after blur/badge rules) maps to `GLOBAL_LOD_Chrome`
+  `lights_chrome`, `badge_chrome`, plus `chrome*` prefix after blur/badge rules) maps to `GLOBAL_LOD_Chrome`
   (full) and `GLOBAL_Chassis_Chrome` (exterior) at `forza2dsf.CHROME_UV` `(0.9536, 0.8135)`,
   UV1 replaced by `damage.DamagePlan`, untouched by `damage.split_exposed`. Present on 571/572
   cached cars (478 >= 0.1 m², median 0.26 m², max 14.8 m²). Cockpit exterior chrome also uses
@@ -225,6 +225,51 @@ fetch a stripe mask from alpha. `engine` and `cage` qualify. `bottom*`, `underca
 neither plate shader qualifies. There is no substring filter. Unknown bindings stay on
 shared trim. A shader that uses a different sampler still needs its own material mapping.
 
+**Binding audit (#508, base `ef2947f8`).** For each cached main carbin, use
+`forza2dsf.load_car` with its adjacent game database, retaining stock body
+subsections at LODs 1–5. Count the two versions of `LAM_MiuraP400_67`
+separately. There are 170 FH1 and 552 FM4 records, 721 unique names,
+260,222 subsections and 33,319,025 triangles. Compare each technique with
+the first colour pass in its game's `shaders_v16.fxobj`, the defaults in
+`Shared.zip` and the car's `ShaderSettings.xml`.
+
+- The four exterior chrome techniques present are `chrome` (17,183
+  subsections), `chrome_2` (2,696), `chrome_3` (16) and `badge_chrome`
+  (29). All 19,924 already resolve to chrome on 720 records. Only 861
+  subsections override both chrome constants, 728 only `CubeScale`,
+  199 only `ChromeDiffuseScale` and 18,136 neither. The shader declares
+  both even when the default diffuse scale is zero. `SpecularColor` also
+  occurs on plastics and matte surfaces. No stock body technique contains
+  `metal`, `alum` or `steel`. The effect's `smooth_metal` reads the cockpit map.
+- `plates.FORZA_PLATE_TECHNIQUES` matches 122 `numberplate` subsections
+  on 13 FH1 cars. A substring test also matches 211 `numplate` subsections
+  (3,509 triangles on 70 FH1 cars), all lamp draws. There are no other
+  matches. In FH1 PS `0xcb9f4`, `tfetch r2.zxyw, r0.xyx, tf1` reads
+  `LightsSampler` and `dynamicLights2.x` multiplies `r2.w`. This alpha
+  controls light emission. Neither plate technique samples body artwork.
+  FH4 supplies a textured `dsf_trim_art~numplate` lamp cue directly in
+  `fh4.lamp_role`. It retains its source tag for the plate planner.
+- The two caches supply all 20 techniques in `trims.settings` for every
+  record. Together with `decals.TRIMS` and `decals.CUTOUT`, these leave
+  just two textured or swatch subsections eligible in `prepare_body`,
+  both FH1 `ALF_8C_08` at LOD 5 (`taillightL/rotor`, 10 triangles,
+  and `taillightR/rotor`, 8). The FM4 `POR_911Turbo_82` LOD 2
+  `undercarriagea/rotor` uses tiling UVs. The plate planner and cockpit
+  shell still call `classified_body` for the native techniques.
+
+**Chart identity (confirmed-static, #508).** In `carbin._decode_pool`,
+the first eight vertex bytes are four signed 16-bit position components
+including the scale. The next four are unsigned UV0 components divided
+by 65535. Each subsection has one vertex pool and one UV transform.
+Copies split for a normal or UV1 seam give identical decoded position
+and UV0, the two inputs for locating a sample on the body. Compare those
+five values directly within the subsection. Rounding to 0.0001 merged
+different positions and up to seven distinct UV codes per axis into a
+single corner. This joined otherwise separate charts in 361 textured
+subsections on 156 records across all five LODs, all on techniques that
+bypass the exterior split. The shared-index case and the split-normal
+case still keep the whole picture together (#307).
+
 **Deferred diffuse inputs (`TODO(fit, #508)`).** Keep `rubber_trim`, `rubber_trim_2`
 and `bumper_frame` on the existing mean-colour swatch path so the host can draw their gloss.
 In FH1 0x89034 / 0x897a8 and FM4 0x1c1a0 the rubber shaders blend `DiffuseColor`
@@ -239,13 +284,12 @@ swatches, the combined LOD 1/3/4/5 plan keeps all the pictures, including the
 exhaust. The rear trim contrast flag in the comparison disappears.
 
 `trim_art.split_trim_art` visits textured and swatch subsections before atlas planning.
-Two sampling choices and one alpha approximation remain `TODO(fit, #508)`:
+Visibility sampling and the alpha approximation remain `TODO(fit, #508)`:
 
 - Orthographic depth buffers with 2 cm pixels, 8 level views, 8 at 35 degrees and one overhead.
   Glass does not occlude. The centroid or a corner pulled 25% towards it must be within
   2 cm of the surface, filling holes from a 3x3 neighbourhood. This pass, shared with
   `damage.exposed`, leaves hidden trim for projection when panels detach.
-- UV charts join at shared vertices or positions and UV0 rounded on a 0.0001 grid (#307).
 - At least half of a triangle's samples must have alpha >= 128. Only those samples count.
   Samples are interior texel centres, falling back to corners and centroid for subpixel
   triangles. The race shaders have different alpha modes (below). Dropping this filter
@@ -424,8 +468,9 @@ microcode:
     `FresnelScalar` and `SpecularAmount` in the pixel shader. Of the other 16 body
     sampler trim techniques, 13 have only `SpecularAmount` of these two and `mottled`,
     `cloth`, `cloth2` have neither. The car's constants can turn these terms down to
-    zero. None of these 21 shaders has `CubeScale` or `ChromeDiffuseScale`. The five
-    body chrome techniques have both. `CubeScale` alone does not imply chrome
+  zero. None of these 21 shaders has `CubeScale` or `ChromeDiffuseScale`. The six
+  exterior chrome techniques have both, including `badge_chrome` (FH1
+  `0xdd300`, FM4 `0x206a4`). `CubeScale` alone does not imply chrome
     (FH1 `numplate` has it too).
   - `forza_materials.texel_scale` follows the shader: `PaintScale` for `TEXEL_PAINT_SCALE`
     (`misc`, `plastic*`, `embossed_plastic*`, `matte*`; a car's `PristinePaintScale` on them, e.g.

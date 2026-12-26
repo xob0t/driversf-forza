@@ -156,6 +156,26 @@ def test_base_sampler_techniques_keep_or_judge():
         assert not trim_art.keeps_trim(name), name
 
 
+def test_non_body_samplers_skip_trim_uv_analysis():
+    from unittest.mock import patch
+
+    from dsfforza.convert import plates
+
+    # Both shader tables have six exterior chrome techniques, including badge_chrome.
+    # FH1 numplate also has CubeScale but fetches LightsSampler. Only numberplate
+    # is the plate geometry that plates.apply replaces.
+    chrome = ("chrome", "chrome_2", "chrome_3", "chrome_bump", "lights_chrome", "badge_chrome")
+    assert all(fm.classify(name)[0] == fm.CHROME for name in chrome)
+    assert "numberplate" in plates.FORZA_PLATE_TECHNIQUES
+    assert "numplate" not in plates.FORZA_PLATE_TECHNIQUES
+    names = (*chrome, *plates.FORZA_PLATE_TECHNIQUES, "numplate", "smooth_metal", "dsf_trim_art~numplate")
+    subs = [carbin.SubSection(name, 1, 4, (0, 1, 0, 1), [0, 1, 2]) for name in names]
+    section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), [], [], subs)
+    with patch.object(fm, "resolve", side_effect=AssertionError("unrelated UVs")):
+        out, report = trim_art.split_trim_art([section], None, settings={})
+    assert out[0] is section and not report
+
+
 def test_cells_match_dxt_encoder():
     from dsfforza.formats import dds
 
@@ -334,6 +354,23 @@ def test_two_solid_charts_and_a_non_glossy_swatch():
     with patch.object(fm, "AtlasCache", return_value=cache):
         plan = dm.Texturing(Path()).plan([out], {1})
     assert [plan.submaterial(out, sub).colour[0] for sub in out.subsections] == [73, 177, 177]
+
+
+def test_chart_weld_respects_source_position_and_uv_codes():
+    # Four copies of a corner. A normal or UV1 seam alone doesn't split body
+    # artwork. A one-code delta in either UV0 or position does, even near zero.
+    pool = []
+    for i, (x, u) in enumerate(((0, 0), (0, 0), (0, 1 / 65535), (1 / 32767, 0))):
+        pool.append(carbin.Vertex((x, 0, 0), (u, 0), (i / 4, 0), (0, 1 - i % 2, i % 2)))
+        for z in (0, 1):
+            pool.append(carbin.Vertex((i + 1, 0, z), (1, z), (0, 0), (0, 1, 0)))
+    charts = trim_art.uv_charts(pool, np.arange(12).reshape(-1, 3))
+    assert charts == [[0, 1], [2], [3]]
+    # Two colours on the split normal form one picture. The two independent
+    # flat charts must not inherit that picture's atlas allocation.
+    rows = np.concatenate([_rows(1, (level,) * 3) for level in (24, 120, 24, 120)])
+    classes = trim_art.classify_charts(charts, rows, np.arange(5), 1.0)
+    assert classes == [(trim_art.ART, None)] * 2 + [None, (trim_art.GREY, trim_art.dxt_cell((120,) * 3))]
 
 
 def test_a_picture_split_over_triangles_goes_whole():
