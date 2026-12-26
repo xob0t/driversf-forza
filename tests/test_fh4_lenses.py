@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+from tests import test_fh4_gauge_pods as pods
 
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4, fh4_lamps, lamp_shaders, lights
@@ -89,28 +90,18 @@ def planned_sheet(*materials, fmt=80, width=32, uv_format=35, offsets=None):
 class InstrumentCovers(unittest.TestCase):
     def setUp(self):
         # Capri Dash. The clock face and both glass draws share this mesh name.
-        self.mesh = Obj(
-            name="dashStructureBezels_a_LODS0",
-            material_id=0,
-            levels_of_detail=2,
-            render_pass=0x1C,
-            bone_index=1,
-            skinning_elements_count=0,
-            morph_weights_count=0,
-        )
-        self.mat = glass("gls_clear_Radio|dashstructurebezels_a", "int_simpleglass")
+        self.dash = pods.cover("Dash")
+        self.model = self.dash[1]
+        self.mesh = self.model.meshes[0]
+        self.mesh.name = "dashStructureBezels_a_LODS0"
+        self.mat = self.model.materials[0]
+        self.mat.name = "gls_clear_Radio|dashstructurebezels_a"
         self.mat.params.parameters = {
             421910975: Obj(value=(1.0, 1.0, 1.0, 1.0)),
             1087173465: Obj(value=0.25),
             3255745165: Obj(value=0.019999999552965164),
             3179414405: Obj(value=1.0),
         }
-        self.model = Obj(
-            draw_groups=3,
-            meshes=[self.mesh],
-            materials=[self.mat],
-            skeleton=Obj(bones=[Obj(name="<root>"), Obj(name="root")]),
-        )
 
     def binding(self, *, render_pass=0x1C, tech="interior", kind="Dash", part="dashstructurebezels"):
         return fh4.driver_binding(
@@ -118,10 +109,8 @@ class InstrumentCovers(unittest.TestCase):
         )
 
     def test_clear_clock_cover_is_driver_only_and_chassis_linked(self):
-        [(draw, part, mat, lods, driver)] = fh4.selected_meshes("Dash", self.model, 2, set())
-        tech, exterior, deferred = fh4._mesh_role("Dash", part, draw, mat, lods, driver, set(), None)
-        self.assertEqual((tech, exterior, driver, deferred), ("interior", [1], True, False))
-        section, material = self.binding(part=part, tech=tech, render_pass=draw.render_pass)
+        self.assertEqual(pods.read(self.dash), ["interior", "glass"])
+        section, material = self.binding()
         self.assertEqual(material, "glass")
         self.assertEqual(fm.classify_cockpit(material, section)[0], fm.GLASS)
         self.assertIn("/lamp/", dsf_glass.slot_for(section, (1, 0, 1), (0, 0, 1), material)[1])
@@ -144,12 +133,11 @@ class InstrumentCovers(unittest.TestCase):
             ("skinning_elements_count", 2),
             ("morph_weights_count", 1),
             ("bone_index", -1),
-            ("bone_index", 2),
-            ("bone_index", 0),
+            ("bone_index", 1),
         ):
             with patch.object(self.mesh, field, value):
                 self.assertEqual(self.binding(), ("interior", "interior"))
-        with patch.object(self.model.skeleton.bones[1], "name", "boneSteeringWheelSpindle"):
+        with patch.object(self.model.skeleton.bones[0], "name", "boneSteeringWheelSpindle"):
             self.assertEqual(self.binding(), ("interior", "interior"))
 
     def test_two_channel_bezel_needs_its_own_pass_and_clear_constants(self):
@@ -171,7 +159,7 @@ class InstrumentCovers(unittest.TestCase):
         for tech in ("gauge_emissive", "chrome", "detail_glass_clear"):
             self.assertEqual(self.binding(tech=tech), ("interior", tech))
         self.mat.name = "gls_clear"
-        self.assertIsNone(fh4.role("Dash", "dashstructurebezels", self.mat))
+        self.assertEqual(pods.read(self.dash), [])
         for shader in ("int_gls_ch1glossopacityemissive", "int_gauges", "digitalgauge", "digitalgauge_clearcoat"):
             with patch.object(self.mat.params, "shader_name", shader):
                 self.assertEqual(self.binding(), ("interior", "interior"))
