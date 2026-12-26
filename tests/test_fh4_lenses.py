@@ -8,10 +8,13 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+from tests import test_fh4_gauge_pods as pods
 
 from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4, fh4_lamps, lamp_shaders, lights
 from dsfforza.convert import forza_materials as fm
+from dsfforza.convert import glass as dsf_glass
+from dsfforza.convert.forza2dsf.vertices import glass_link
 
 
 def glass(name, shader="glm_ch1bumpglass"):
@@ -82,6 +85,84 @@ def planned_sheet(*materials, fmt=80, width=32, uv_format=35, offsets=None):
     model = Obj(meshes=meshes, materials=materials, vertex_layouts=[layout])
     sheets.plan([("SecondaryLights", model, 2)], {})
     return sheets
+
+
+class InstrumentCovers(unittest.TestCase):
+    def setUp(self):
+        # Capri Dash. The clock face and both glass draws share this mesh name.
+        self.dash = pods.cover("Dash")
+        self.model = self.dash[1]
+        self.mesh = self.model.meshes[0]
+        self.mesh.name = "dashStructureBezels_a_LODS0"
+        self.mat = self.model.materials[0]
+        self.mat.name = "gls_clear_Radio|dashstructurebezels_a"
+        self.mat.params.parameters = {
+            421910975: Obj(value=(1.0, 1.0, 1.0, 1.0)),
+            1087173465: Obj(value=0.25),
+            3255745165: Obj(value=0.019999999552965164),
+            3179414405: Obj(value=1.0),
+        }
+
+    def binding(self, *, render_pass=0x1C, tech="interior", kind="Dash", part="dashstructurebezels"):
+        return fh4.driver_binding(
+            kind, part, self.mat, "interior", tech, render_pass=render_pass, source=(self.model, self.mesh)
+        )
+
+    def test_clear_clock_cover_is_driver_only_and_chassis_linked(self):
+        self.assertEqual(pods.read(self.dash), ["interior", "glass"])
+        section, material = self.binding()
+        self.assertEqual(material, "glass")
+        self.assertEqual(fm.classify_cockpit(material, section)[0], fm.GLASS)
+        self.assertIn("/lamp/", dsf_glass.slot_for(section, (1, 0, 1), (0, 0, 1), material)[1])
+        self.assertEqual(glass_link({"front": b"wind"}, section, [(1, 0, 1)], [(0, 0, 1)], b"body"), b"body")
+        self.mat.name = "unrelated_slot"
+        self.assertEqual(self.binding(), (section, material))
+
+    def test_fixed_instruments_only(self):
+        for kind, part in (
+            ("CenterStack", "centerstackbezels"),
+            ("CenterConsole", "centerconsolestructure"),
+            ("Gauges", "gaugecluster"),
+            ("Dash", "gaugepod"),
+        ):
+            self.assertEqual(self.binding(kind=kind, part=part)[1], "glass")
+        self.assertEqual(self.binding(kind="Windows", part="glasslf"), ("glassLF", "window"))
+        for kind in ("Doors", "Pillar", "Floor", "PrimaryLights"):
+            self.assertEqual(self.binding(kind=kind), ("interior", "interior"))
+        for field, value in (
+            ("skinning_elements_count", 2),
+            ("morph_weights_count", 1),
+            ("bone_index", -1),
+            ("bone_index", 1),
+        ):
+            with patch.object(self.mesh, field, value):
+                self.assertEqual(self.binding(), ("interior", "interior"))
+        with patch.object(self.model.skeleton.bones[0], "name", "boneSteeringWheelSpindle"):
+            self.assertEqual(self.binding(), ("interior", "interior"))
+
+    def test_two_channel_bezel_needs_its_own_pass_and_clear_constants(self):
+        # MGA dashStructureBezels, despite the slot name.
+        self.mat.name = "plastic123"
+        self.mat.params.shader_name = "gls_ch2glossopacityemissive"
+        self.mat.params.parameters = {k: Obj(value=v) for k, v in fh4.CLEAR_GAUGE_GLASS_CH2.items()}
+        self.assertEqual(self.binding(render_pass=0x3C)[1], "glass")
+        self.assertEqual(self.binding(), ("interior", "interior"))
+        del self.mat.params.parameters[4193360806]
+        self.assertEqual(self.binding(render_pass=0x3C), ("interior", "interior"))
+
+    def test_bezel_requires_the_clear_pass_and_opaque_fallback(self):
+        for render_pass in (None, 0x11, 0x38, 0x3C):
+            self.assertEqual(self.binding(render_pass=render_pass), ("interior", "interior"))
+        for key in self.mat.params.parameters:
+            with patch.dict(self.mat.params.parameters, {key: Obj(value=0)}):
+                self.assertEqual(self.binding(), ("interior", "interior"))
+        for tech in ("gauge_emissive", "chrome", "detail_glass_clear"):
+            self.assertEqual(self.binding(tech=tech), ("interior", tech))
+        self.mat.name = "gls_clear"
+        self.assertEqual(pods.read(self.dash), [])
+        for shader in ("int_gls_ch1glossopacityemissive", "int_gauges", "digitalgauge", "digitalgauge_clearcoat"):
+            with patch.object(self.mat.params, "shader_name", shader):
+                self.assertEqual(self.binding(), ("interior", "interior"))
 
 
 class LampLenses(unittest.TestCase):
