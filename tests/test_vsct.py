@@ -95,7 +95,7 @@ class TestVsctDerivation(unittest.TestCase):
                 clone_vehicle.derive_occupant_rig(body, sport_roof_clearance=-0.013),
                 occupant.RIG_SPORT_LOW,
             )
-        # Roof clearance only upgrades sport-family bodies, not sedans or trucks.
+        # Roof clearance only upgrades sport-family bodies, not sedans, trucks, or unknown bodies.
         self.assertEqual(
             clone_vehicle.derive_occupant_rig("sedan", sport_roof_clearance=-0.02),
             occupant.RIG_SALOON,
@@ -103,6 +103,11 @@ class TestVsctDerivation(unittest.TestCase):
         self.assertEqual(
             clone_vehicle.derive_occupant_rig("bus", sport_roof_clearance=-0.02),
             occupant.RIG_TRUCK,
+        )
+        self.assertEqual(clone_vehicle.derive_occupant_rig("unknown_body"), occupant.RIG_SALOON)
+        self.assertEqual(
+            clone_vehicle.derive_occupant_rig("unknown_body", sport_roof_clearance=-0.02),
+            occupant.RIG_SALOON,
         )
 
     def test_derive_vsct_category(self) -> None:
@@ -118,6 +123,8 @@ class TestVsctDerivation(unittest.TestCase):
             ("hatch", 1968, 0x16),
             ("muscle", 1969, 0x0C),
             ("muscle", 1986, 0x0C),
+            ("muscle", 1990, 0x0C),
+            ("muscle", 2000, 0x0D),
             ("muscle", 2009, 0x0D),
             ("supercar", 2011, 0x12),
             ("race", 2003, 0x12),
@@ -228,6 +235,13 @@ class TestRegisterClonesAndCarPackageVsct(unittest.TestCase):
         self.assertEqual(parsed[305], ("MCL_MP412C_11", (0, 0, 0, 0, 1, 0, 0, 0, 0x12)))
         self.assertEqual(parsed[306], ("BUS_TOUR_12", (0, 3, 0, 0, 1, 0, 0, 0, 0x0A)))
 
+        # Unexpected non-None type for vsct raises TypeError rather than falling back to source_id.
+        clones_bad = clone_vehicle.make_clones(stream, entries, 266, 307, None)
+        with self.assertRaises(TypeError):
+            clone_vehicle.register_clones(stream, entries, clones_bad, 266, 307, vsct=84)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            clone_vehicle.register_clones(stream, entries, clones_bad, 266, 307, vsct="bad")  # type: ignore[arg-type]
+
     def test_car_package_make_bytes_vsct_override_fast_and_rewrite(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             chnk = Path(td) / "car.chnk"
@@ -242,6 +256,15 @@ class TestRegisterClonesAndCarPackageVsct(unittest.TestCase):
                 vsct_blob = leaf_bytes(s, find(root.entries, "VSCT"))
             self.assertEqual(vsct_blob, clone_vehicle.build_vsct_records(310, spec))
 
+            # Fast path (new_id=None) with raw 84-byte override patches record IDs to old_id (310).
+            raw_override = clone_vehicle.build_vsct_records(1, spec)
+            old_id_raw, sp_fast_raw = car_package.make_bytes(chnk, None, vsct_override=raw_override)
+            self.assertEqual(old_id_raw, 310)
+            with io.BytesIO(sp_fast_raw) as s:
+                root_raw = read_chunk(s, 0)
+                vsct_blob_raw = leaf_bytes(s, find(root_raw.entries, "VSCT"))
+            self.assertEqual(vsct_blob_raw, clone_vehicle.build_vsct_records(310, spec))
+
             # Rewrite path (new_id=700) with VsctSpec.
             old_id2, sp_rew = car_package.make_bytes(chnk, 700, vsct_override=spec)
             self.assertEqual(old_id2, 310)
@@ -253,12 +276,19 @@ class TestRegisterClonesAndCarPackageVsct(unittest.TestCase):
 
             # Raw 84-byte override via car_package.make().
             out_sp = Path(td) / "pkg.sp"
-            raw_override = clone_vehicle.build_vsct_records(1, spec)
             self.assertEqual(car_package.make(chnk, 701, None, None, out_sp, vsct_override=raw_override), 310)
             with out_sp.open("rb") as s:
                 root3 = read_chunk(s, 0)
                 vsct_blob3 = leaf_bytes(s, find(root3.entries, "VSCT"))
             self.assertEqual(vsct_blob3, clone_vehicle.build_vsct_records(701, spec))
+
+            # Invalid vsct_override length (28 bytes) raises ValueError; invalid type (int) raises TypeError.
+            with self.assertRaises(ValueError):
+                car_package.make_bytes(chnk, None, vsct_override=b"\x00" * 28)
+            with self.assertRaises(TypeError):
+                car_package.make_bytes(chnk, None, vsct_override=84)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                car_package.make_bytes(chnk, 702, vsct_override=84)  # type: ignore[arg-type]
 
             # Missing archive/host without override raises ValueError.
             with self.assertRaises(ValueError):

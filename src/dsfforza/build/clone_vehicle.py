@@ -64,19 +64,26 @@ VSCT_CATEGORY_MAX = 24
 VSCT_RESERVED_NAMES = frozenset({"unknown", "antillivo3", "landroamer"})
 _RE_VSCT_BAD_CHARS = re.compile(r"[\s/\\:*?\"<>|]+")
 
-# Occupant rig body-class sets (research/vsct.md, 48-pair + 150-vanilla audit):
-# bus/truck -> DriverTruck (3); sedan/wagon/hatch/suv/pickup/van -> DriverSaloon (1);
-# coupe/convertible/muscle/supercar/race -> DriverSport (0), or DriverSport_t (4) when
-# DriverSport's posed head hull physically penetrates Forza's outer roof (clearance < 0).
+# Authored-domain occupant rig body-class sets (research/vsct.md, held-out LOO over 48
+# vanilla/Forza pairs: 40/48 exact, 43/48 sport-family vs saloon):
+#   bus/truck -> DriverTruck (3)
+#   coupe/convertible/muscle/supercar/race -> DriverSport (0), or DriverSport_t (4) when
+#     DriverSport's posed head hull physically penetrates Forza's outer roof (clearance < 0)
+#   sedan/wagon/hatch/suv/pickup/van (and unknown bodies) -> DriverSaloon (1)
 VSCT_TRUCK_RIG_BODIES = frozenset({"bus", "truck"})
 VSCT_SALOON_RIG_BODIES = frozenset({"sedan", "wagon", "hatch", "suv", "pickup", "van"})
 VSCT_SPORT_RIG_BODIES = frozenset({"coupe", "convertible", "muscle", "supercar", "race"})
 
-# Civilian VSCT +0x1B categories (never emergency/special 0x00..0x06, 0x08, 0x18;
-# era cutoffs from all 150 vanilla vehicles in research/vsct.md: classic <= 1980,
-# 70s muscle 1966..1986 vs modern muscle 2009..2010).
+# Authored-domain civilian VSCT +0x1B categories (never emergency/special 0x00..0x06,
+# 0x08, 0x18; held-out LOO over 48 pairs trained on ~112 non-special vanilla cars:
+# 37/48 exact, 44/48 getAIEvadeType exact; see research/vsct.md).
+# Classic upper bound = exact max year of vanilla 0x16 classic cars (1951..1980, 12/12).
 VSCT_CLASSIC_MAX_YEAR = 1980
-VSCT_MODERN_MUSCLE_MIN_YEAR = 1990
+# TODO(fit, #903): vanilla 0x0C (70s muscle, 1966..1986) and 0x0D (modern muscle,
+# 2009..2010) have no cars in 1987..2008; use the midpoint ceil((1986 + 2009) / 2) = 1998
+# so 3rd-gen F-bodies (1987 Trans Am GTA, 1990 Camaro IROC-Z) stay in 0x0C with vanilla's
+# 1986 Camaro Z28 until a Forza/DSF data source resolves the 1987..2008 gap.
+VSCT_MODERN_MUSCLE_MIN_YEAR = 1998
 _VSCT_FIXED_CATEGORY = {
     "bus": 0x0A,
     "truck": 0x07,
@@ -117,15 +124,18 @@ def sanitize_vsct_name(name: str) -> str:
 
 def derive_occupant_rig(body: str, *, sport_roof_clearance: float | None = None) -> int:
     """Derive VSCT byte +3 (occupant animation rig) from Forza body class and optional
-    physical head-to-roof clearance under DriverSport (research/vsct.md)."""
+    physical head-to-roof clearance under DriverSport (research/vsct.md). Unknown body
+    classes default to RIG_SALOON (matching derive_vsct_category's 0x10 saloon default)."""
     key = body.strip().lower()
     if key in VSCT_TRUCK_RIG_BODIES:
         return RIG_TRUCK
+    if key in VSCT_SPORT_RIG_BODIES:
+        if sport_roof_clearance is not None and sport_roof_clearance < 0.0:
+            return RIG_SPORT_LOW
+        return RIG_SPORT
     if key in VSCT_SALOON_RIG_BODIES:
         return RIG_SALOON
-    if sport_roof_clearance is not None and sport_roof_clearance < 0.0:
-        return RIG_SPORT_LOW
-    return RIG_SPORT
+    return RIG_SALOON
 
 
 def derive_vsct_category(body: str, year: int | None = None) -> int:
@@ -489,11 +499,7 @@ def register_clones(
 
     # VSCT: derived/overridden records if supplied, else three copies of source_id's records.
     version, vsct_count = struct.unpack_from("<HH", vsct_data, 4)
-    if isinstance(vsct, VsctSpec):
-        added = build_vsct_records(new_id, vsct)
-    elif isinstance(vsct, (bytes, bytearray)):
-        added = patch_vsct_ids(bytes(vsct), new_id)
-    else:
+    if vsct is None:
         source_records = [
             vsct_data[8 + i * VSCT_RECORD.size : 8 + (i + 1) * VSCT_RECORD.size]
             for i in range(vsct_count)
@@ -502,6 +508,12 @@ def register_clones(
         if len(source_records) != 3:
             raise ValueError(f"expected 3 VSCT records for {source_id}, found {len(source_records)}")
         added = b"".join(struct.pack("<H", new_id) + record[2:] for record in source_records)
+    elif isinstance(vsct, VsctSpec):
+        added = build_vsct_records(new_id, vsct)
+    elif isinstance(vsct, (bytes, bytearray, memoryview)):
+        added = patch_vsct_ids(bytes(vsct), new_id)
+    else:
+        raise TypeError(f"vsct must be VsctSpec, 84-byte bytes-like, or None; got {type(vsct).__name__}")
     vsct_entry.payload = vsct_data[:4] + struct.pack("<HH", version, vsct_count + 3) + vsct_data[8:] + added
     return new_indices
 

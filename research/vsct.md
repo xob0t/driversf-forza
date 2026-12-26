@@ -183,21 +183,15 @@ roster (`Part of #903`).
 
 ## Host-free derivation rules (`clone_vehicle.derive_vsct_spec`)
 
-Every byte is derived directly from `Driver.exe 1.04` readers and Forza's
-`Data_Car` / `Data_CarBody` / `List_UpgradeDrivetrainTransmission` / cabin
-geometry (no fitted constants, no per-car exceptions):
+The record splits cleanly into **decodable engine/physical fields** and
+**authored Reflections per-car labels** (`AGENTS.md`):
 
-- `+0x02` (`vehicle_type`): **`0`** (`VSCT_VEHICLE_TYPE_NORMAL`). Ordinary cars
-  never trigger the `5` (semi cab), `6` (trailer), or `12` (tow truck) branches.
-- `+0x03` (`occupant_rig`):
-  - `bus`, `truck` -> **`3`** (`DriverTruck`, matches 3/3 vanilla buses and heavy trucks)
-  - `sedan`, `wagon`, `hatch`, `suv`, `pickup`, `van` -> **`1`** (`DriverSaloon`,
-    matches vanilla sedans, wagons, SUVs, pickups incl. F-350/Ram, and automotive-cab vans)
-  - `coupe`, `convertible`, `muscle`, `supercar`, `race` -> **`0`** (`DriverSport`),
-    or **`4`** (`DriverSport_t`) when `sport_roof_clearance < 0.0` (exact physical
-    intersection of `OCCUPANT_RIGS["DriverSport"].crown_hull` with Forza's outer
-    roof at `seat_for_marker`, eliminating the roof drop on `LAM_DiabloSV_97`,
-    `BEN_7_Speed8_03`, `AUD_3_R18TDI_11`, `KOE_CC8_02`).
+### Decodable fields (from `Driver.exe 1.04` static RE & Forza data/geometry)
+
+- `+0x00..+0x01` (`spool_id`): base model ID (`id & 0xFFF` in `FUN_0086C5B0`).
+- `+0x02` (`vehicle_type`): **`0`** (`VSCT_VEHICLE_TYPE_NORMAL`). Exhaustive
+  RE confirms ordinary cars never trigger the `5` (semi cab), `6` (trailer),
+  or `12` (tow truck) branches.
 - `+0x04..+0x05`: **`0x0000`** (unread, 150/150 vanilla).
 - `+0x06..+0x15` & `+0x16`: sanitized printable ASCII Forza `media` name
   truncated to 16 bytes, zero-padded, avoiding the 3 reserved literals
@@ -208,27 +202,73 @@ geometry (no fitted constants, no per-car exceptions):
   (`NumGears <= 1`), else `0`. (`List_ShiftSystem` in Forza's `gamedb.slt` is
   unreferenced by `Data_Car`/`Data_Drivetrain`, so multi-gear cars use DSF's
   standard floor-shift default `(0, 0, 0)`.)
+- `+0x03` physical low-roof upgrade (`DriverSport_t`, `4`): on sport-family
+  cars, when `sport_roof_clearance < 0.0` (exact physical intersection of
+  `OCCUPANT_RIGS["DriverSport"].crown_hull` with Forza's outer roof at
+  `seat_for_marker`, zero margin), promotes `0` -> **`4`** (`DriverSport_t`),
+  eliminating roof drops on `LAM_DiabloSV_97`, `BEN_7_Speed8_03`,
+  `AUD_3_R18TDI_11`, and `KOE_CC8_02`.
+
+### Authored per-car labels (`+0x03` rig family and `+0x1B` category)
+
+Positive evidence that Reflections assigned `+0x03` (Sport vs Saloon) and
+`+0x1B` (25-value category enum) per car by hand rather than from a formula:
+
+- **Same-dimension vehicles assigned opposite `+0x03` rigs in vanilla:**
+  `135 Aston_Martin_V12` (`height 1.13 m`, `seat_y - hub_y = -0.047 m`) is
+  `DriverSaloon` (`1`) while `139 Audi_R8_V10` (`height 1.19 m`,
+  `seat_y - hub_y = -0.047 m`) and 4-door `134 Aston_Martin_Rapide` (`1.29 m`)
+  are `DriverSport` (`0`); `241 RUF_CTR_YellowBird` (`1.20 m`) is `DriverSaloon`
+  (`1`) while `243 RUF_RT12` (`1.26 m`) is `DriverSport` (`0`).
+- **Overlapping `+0x1B` category labels on peers:** `139 Audi_R8_V10` (`0x13`
+  sports car) vs `189 Ford_GT` (`0x12` super car); `210 Lamborghini_Countach`
+  (`0x12` super car) vs `215 Lamborghini_Miura` (`0x13` sports car);
+  `248 Shelby_Cobra` (`0x0C` 70s muscle) vs `161 Corvette_60` (`0x16` classic).
+
+Roster-wide authored mappings (no per-car exceptions; held-out LOO validated below):
+
+- `+0x03` (`occupant_rig` family):
+  - `bus`, `truck` -> **`3`** (`DriverTruck`, matches 3/3 vanilla buses and heavy trucks)
+  - `coupe`, `convertible`, `muscle`, `supercar`, `race` -> **`0`** (`DriverSport`,
+    or **`4`** `DriverSport_t` on physical roof intersection above)
+  - `sedan`, `wagon`, `hatch`, `suv`, `pickup`, `van`, and unknown body classes
+    -> **`1`** (`DriverSaloon`, matching `derive_vsct_category`'s `0x10` saloon default)
 - `+0x1B` (`category`): civilian-only map from Forza `body` + `year` (`bus -> 0x0A`,
   `truck -> 0x07`, `van -> 0x0E`, `pickup -> 0x0B`, `suv -> 0x0F`,
-  `sedan/wagon -> 0x10`, `supercar/race -> 0x12`, `hatch -> 0x16 if year <= 1980 else 0x11`,
-  `muscle -> 0x0C if year < 1990 else 0x0D`,
+  `sedan/wagon/unknown -> 0x10`, `supercar/race -> 0x12`,
+  `hatch -> 0x16 if year <= 1980 else 0x11`,
+  `muscle -> 0x0C if year < 1998 else 0x0D`,
   `coupe/convertible -> 0x16 if year <= 1980 else 0x13`). Guaranteed in `0..24`
   and never in `SPECIAL_CATEGORIES`.
+  - Classic upper bound `1980` is the exact observed `max(year)` of all 12
+    vanilla `0x16` classic vehicles (`1951..1980`).
+  - Muscle boundary `1998` (`TODO(fit, #903)`): vanilla `0x0C` (`1966..1986`,
+    including `1986 Camaro Z28`) and `0x0D` (`2009..2010`) have no cars in
+    `1987..2008`. The midpoint `ceil((1986 + 2009) / 2) = 1998` keeps 3rd-gen
+    F-bodies (`1987 PON_TransAmGTA_87`, `1990 CHE_CamaroIROCZ_90`) together in
+    `0x0C` alongside vanilla's `1986 Camaro Z28` while placing 2000s+ modern
+    muscle cars in `0x0D`.
 
 ## Validation (`offline-checked`)
 
-### 48 vanilla/Forza pairs (`handling_dsf.PAIRS`, Derived vs Template `266` Desanne)
+### Held-out LOO validation on all 48 vanilla/Forza pairs (`handling_dsf.PAIRS`)
 
-| Metric | Derived `derive_vsct_spec` | Template `266` Desanne |
-| --- | ---: | ---: |
-| `occupant_rig` (`+0x03`) exact | **40 / 48 (83.3%)** | 13 / 48 (27.1%) |
-| `occupant_rig` Sport-family `{0,4}` vs Saloon `1` | **43 / 48 (89.6%)** | 13 / 48 (27.1%) |
-| `vehicle_category` (`+0x1B`) exact | **37 / 48 (77.1%)** | 5 / 48 (10.4%) |
-| `getAIEvadeType` (`DAT_00F3EDD0[+0x1B]`) exact | **44 / 48 (91.7%)** | 7 / 48 (14.6%) |
-| Heavy/light switch (`0x0048074E`/`0x00482761`) exact | **48 / 48 (100.0%)** | 48 / 48 (100.0%) |
-| `getEmergencyType` (`0x0088CF90`) exact | **48 / 48 (100.0%)** | 48 / 48 (100.0%) |
-| `vehicle_type` (`+0x02`) branch equivalence | **48 / 48 (100.0%)** | 48 / 48 (100.0%) |
-| `is_automatic` (`+0x1A`) exact | **39 / 48 (81.2%)** | 10 / 48 (20.8%) |
+Per-body majority rig, per-body majority category, and era cutoffs (`classic_cut`,
+`muscle_cut = (max(0x0C) + min(0x0D)) / 2`) were learned strictly on the training
+split in each of the 48 leave-one-out folds (both on the ~112 non-special vanilla
+vehicles excluding the held-out `sid` — learning `classic_cut = 1980` and
+`muscle_cut = 1997.5` in 48/48 folds — and strictly on the 47 other pairs alone):
+
+| Metric | LOO (112 vanilla excl. `sid`) | LOO (47 other pairs) | Template `266` Desanne |
+| --- | ---: | ---: | ---: |
+| `occupant_rig` (`+0x03`) exact | **40 / 48 (83.3%)** | **40 / 48 (83.3%)** | 13 / 48 (27.1%) |
+| `occupant_rig` Sport-family `{0,4}` vs Saloon `1` | **43 / 48 (89.6%)** | **43 / 48 (89.6%)** | 13 / 48 (27.1%) |
+| `vehicle_category` (`+0x1B`) exact | **37 / 48 (77.1%)** | **34 / 48 (70.8%)** | 5 / 48 (10.4%) |
+| `getAIEvadeType` (`DAT_00F3EDD0[+0x1B]`) exact | **44 / 48 (91.7%)** | **43 / 48 (89.6%)** | 7 / 48 (14.6%) |
+| Heavy/light switch (`0x0048074E`/`0x00482761`) exact | **48 / 48 (100.0%)** | **48 / 48 (100.0%)** | 48 / 48 (100.0%) |
+| `getEmergencyType` (`0x0088CF90`) exact | **48 / 48 (100.0%)** | **48 / 48 (100.0%)** | 48 / 48 (100.0%) |
+| `vehicle_type` (`+0x02`) branch equivalence | **48 / 48 (100.0%)** | **48 / 48 (100.0%)** | 48 / 48 (100.0%) |
+| `is_automatic` (`+0x1A`) exact | **39 / 48 (81.2%)** | **39 / 48 (81.2%)** | 10 / 48 (20.8%) |
 
 The 5 Sport-vs-Saloon rig misses are borderline GT/coupe/hot-hatch models
 (`AUD_S5_DLC`, `AST_V12VANTAGE_10`, `RUF_YELLOWBIRD_87`, `AST_RAPIDE_10`,
@@ -247,10 +287,10 @@ vanilla `DriverSport_t` (`4`) cars (`LAM_MIURAP400_67`, `LAN_STRATOS_74`,
   `KOE_CC8_02` `-4.3 cm` — automatically promote to `DriverSport_t` (`4`) and
   gain `+0.4..+3.6 cm` clearance with zero seat drop.)
 - `category`: `0x12` super car (210), `0x13` sports car (197), `0x11` mini car
-  (102), `0x16` classic (77), `0x10` saloon (70), `0x0C` 70s muscle (25),
-  `0x0F` SUV (18), `0x0D` modern muscle (14), `0x0B` pickup (7), `0x0E` van (3),
+  (102), `0x16` classic (77), `0x10` saloon (70), `0x0C` 70s muscle (28),
+  `0x0F` SUV (18), `0x0D` modern muscle (11), `0x0B` pickup (7), `0x0E` van (3),
   `0x0A` bus (1), `0x07` truck (1). **0** special/emergency/out-of-range values.
-- `getAIEvadeType`: `0` civilian (193), `1` heavy/classic (111), `2` fast (421).
+- `getAIEvadeType`: `0` civilian (193), `1` heavy/classic (114), `2` fast (418).
 - `is_automatic`: `0` (720), `1` (5: `TES_RoadsterS_11`, `TOY_Prius_11`,
   `NIS_Leaf_11`, `LEX_CT200h_11`, `CHE_Volt_11`).
 - `name`: 201 / 725 media names truncate cleanly to 16 ASCII bytes with `+0x16 = 0x00`.
