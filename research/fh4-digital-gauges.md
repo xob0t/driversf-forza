@@ -1246,8 +1246,142 @@ Matched 6-car paired builds (`out/part5a-935/before-merged` at `68c995ca` vs
   outside), `POR_911TurboS_14` 84 px (48 digital + 36 needle AA edge in front
   of gear window), `MAZ_MX5_16` 0 px.
 
-Remaining open in #935: Part 5B `{Binding Tach}` LED bars / shift lights, Part
-5C `AnalogSpeed` 2D rotating needles, `Dash`-kind `fh4.py:2084` broadening,
+Remaining open in #935 (as of Part 5A): Part 5B `{Binding Tach}` LED bars /
+shift lights, Part 5C `AnalogSpeed` 2D rotating needles, `Dash`-kind
+`fh4.py:2084` broadening, `DG1_Arial` runtime RE, `#1140` (`FER_812Superfast_18`
+depth jitter), centered / non-monospace `{Binding Speed}`, and non-channel
+readouts (odometer/trip/fuel/temp).
+
+## Live `{Binding Tach}` opacity/visibility LED bars and shift lights (Part 5B, confirmed-runtime)
+
+`convert.fh4_gauges` extends the island finder to drive FH4 `{Binding Tach}`
+`Opacity` and `Visibility` LED bars and shift-light indicators live through
+DSF's existing `FORZA_Dashboard` shader (`dash_shader.UID`,
+`archive.dash_shaders_v1`, `g_fDigiData[19]` needle RPM from `mod_dash.cpp`),
+sharing the same 512 × 512 sRGB BC3 digital atlas alongside any static markings,
+live gear, or live speed displays.
+
+### Derived rules and capture verification (zero fitting)
+
+1. **`{Binding Tach}` SeekPct = `clamp(rpm / MaxRpm, 0, 1)` (confirmed-static)**:
+   - Survey across all 784 FH4 player archives finds `271` `{Binding Tach}`
+     `StoryboardController`s (`0` `AnalogTach` controllers; `4` `{Binding TachMem}`
+     ignored). `ForzaHorizon4.exe` registers `DigitalGaugeConfig.MaxRpm`
+     (`rva 0x50607ac`) alongside `Tach` (`rva 0x5060837`). Comparing all 87
+     `FLASHING` onset keyframes against FH4 `gamedb` engine redlines confirms
+     `KeyTime * MaxRpm == Redline` directly (`FIA_695Abarth_16`: `0.751 * 8000
+     = 6008` vs `6000`; `FER_812Superfast_18`: `0.890 * 10000 = 8900` vs `8900`;
+     `FER_LaFerrari_13`: `0.900 * 10000 = 9000` vs `9000`; `FER_FXXK_16`:
+     `0.930 * 10000 = 9300` vs `9300`).
+   - `_page_max_rpm` reads integer `MaxRpm` in `[1, 65535]` from the sole
+     `<local:DigitalGaugeConfig/>` and stores it in `FORZA_Dashboard`'s
+     `tachMax` word (byte 62 of each layer control block), where `dash_shader.py`
+     evaluates `saturate(track.w / max(1, tachMax)) * dur` (`dur = 10000` for
+     `0.0001` SeekPct precision, `<= 1` RPM on a 10,000 RPM tach).
+2. **Exact ancestor-to-leaf opacity curves, `Loaded` flash gating, and affine
+   foreground fold (`_chain_opacity_curve`, `_curve_to_slide`,
+   `_merge_identical_live_ops`, `_build_tach_island_layers`)**:
+   - Evaluates exact piecewise-linear / step effective opacity `(t, v_left,
+     v_right)` along ancestor `Canvas` -> leaf `Rectangle`/`Image` chains for
+     `ObjectAnimationUsingKeyFrames` (`Visibility`) and
+     `DoubleAnimationUsingKeyFrames` (`Opacity`), rejecting simultaneous
+     non-constant linear ramps (quadratic product), non-unit `KeyTime`,
+     `AutoReverse`/`RepeatBehavior`, conflicting controlled storyboards, or
+     curves exceeding `FORZA_Dashboard`'s 6-key `dash_tracks.KEYS` limit.
+   - For `<EventTrigger RoutedEvent="FrameworkElement.Loaded">`
+     `RepeatBehavior="Forever"` shift-light flash storyboards (e.g.
+     `FOR_FiestaSTRX43_15`, `HON_CivicTypeR_07`, `TVR_Sagaris_05`), requires a
+     `{Binding Tach}` ancestor `Canvas` hidden at `t = 0` (`FLASHING`), evaluates
+     the authored `t = 0` steady-on state (since `FORZA_Dashboard`'s shader ABI
+     gates `FLASH` only on `tachMax == 0 && rpm > 0.9 * redline`, not arbitrary
+     `MaxRpm` thresholds), and collapses spatially/visually identical adjacent
+     `*_On` + `*_FLASHING` pairs when no intervening static or overlapping live
+     layer alters painter order.
+   - Encodes each live layer tile in `FORZA_Dashboard`'s premultiplied EDRAM
+     space (`E = sqrt(srgb_to_linear(c))`, `on_E = E * a <= a`, stored via
+     `linear_to_srgb(on_E)` so hardware sRGB decode recovers `on_E` and squaring
+     at shader exit recovers linear light) using the exact DX11 UI compositor
+     (`VS 0x5a688c0` AA + `PS 0x56f9cf0` bilinear border clamp, tight-bbox
+     cropped). Any static overlays above a live layer are folded exactly via the
+     affine identity `e_premul_folded = a * f_r + (1 - f_a) * e_premul <= a`.
+3. **512 × 512 BC3 block isolation and coexistence (`_pack_tach_group`,
+   `_bind_tach`)**:
+   - Control blocks (`128` bytes per layer, up to `128` layers) occupy the top
+     `4 * ceil(N / 2)` rows of the alpha channel only (`2` texels × `4` rows per
+     byte -> exact DXT5 alpha endpoints, independent of DXT5 RGB blocks used by
+     gear/speed/static tiles).
+   - Deduplicates identical base crops and layer sequences and shelf-packs all
+     base RGB tiles and live RGBA tiles at `y >= max(ctrl_h, reserved_y)` and
+     `x < right_limit` (strictly clear of static/speed crops and right-side
+     gear/speed columns), each in its own 4 × 4 BC3-aligned rectangle with
+     `>= 1`-texel edge padding on all four sides (`0` cross-tile or cross-cell
+     BC3 bleed).
+   - If all tach faces are culled by driver-eye visibility, `_bind_tach` leaves
+     `plan.tracks` and `plan.layers` empty so the stock Volt shader remains
+     untouched.
+
+### 784-archive roster survey and capture verification (Part 5B)
+
+Across all 784 FH4 player archives (`0` errors), all **44** existing Part 5A
+digital-panel cars remain intact (`0` regressions: `3` static, `36` gear, `8`
+speed), **9** new cars unlock, and **1** existing car (`FOR_FiestaSTRX43_15`)
+upgrades with live shift lights alongside its dual live `DG5_QuartzMS` gears
+(**44 -> 53** total FH4 digital-panel cars; **10** live tach cars). All 10
+tach cars pass DXT5 control-block lossless verification (`ctrl_bad = 0`), atlas
+block-overlap verification (`overlap_px = 0`), and `digitalGaugeCapture.swatchbin`
+checks:
+
+| Car | `MaxRpm` | Onset RPM | Islands / Layers / Tris | Scale | Coexists with | Capture check (`rpm = 0`, red plane) |
+| --- | ---: | --- | ---: | ---: | --- | --- |
+| `FOR_FiestaSTRX43_15` | 8000 | 5224–7192 | 8 / 44 / 1,792 | 1.0 | 2× `DG5_QuartzMS` Gear | 640 × 360: 655 / 656 w1 (max 2) |
+| `POR_918Spyder_14` | 9000 | 180–8460 | 46 / 51 / 16,698 | 1.0 | — | 1280 × 720: 4,420 / 4,420 w1 on dark bars (4 idle bars lit at 244 in capture) |
+| `HON_CivicTypeR_07` | 9000 | 6912–8253 | 1 / 12 / 98 | 0.5 | — | 1280 × 720: 19,988 / 20,000 w1 at 1.0× (max 3, mean 0.010) |
+| `TVR_Sagaris_05` | 9000 | 5382–7515 | 3 / 14 / 213 | 1.0 | — | 640 × 360: 33 / 33 w1 (max 1) |
+| `TVR_Sagaris_HE_05` | 9000 | 5382–7515 | 3 / 14 / 213 | 1.0 | — | 640 × 360: 33 / 33 w1 (max 1) |
+| `MIN_JCWBuggy_18` | 5000 | 3520–4495 | 10 / 10 / 1,120 | 1.0 | — | 1280 × 720: 7,925 / 7,925 w1 (max 1) |
+| `CHE_DebertiDriftTruck_18` | 10000 | 6000–8130 | 7 / 38 / 2,226 | 1.0 | — | 1280 × 720: 4,452 / 4,580 w1 at studio `16..235` endpoints |
+| `POR_906_66` | 10000 | 6000–8440 | 2 / 4 / 72 | 1.0 | — | 640 × 360: 308 / 315 w1 (max 4) |
+| `MER_CLKGTR_98` | 8000 | 6008 | 1 / 1 / 69 | 1.0 | — | 640 × 360: 368 / 368 w1 (max 1) |
+| `POR_356CEmory_64` | 8000 | 6832 | 1 / 1 / 16 | 1.0 | — | 1280 × 720: 622 / 622 w1 (max 1) |
+
+### Paired build, `render_compare`, and headless VM verification (Part 5B)
+
+Matched 6-car paired builds (`out/part5b-935/before-merged` from `5843223c` vs
+`out/part5b-935/after-merged` from `44119eae`) covering `FOR_FiestaSTRX43_15`
+(sid 304), `POR_918Spyder_14` (sid 305), `HON_CivicTypeR_07` (sid 306),
+`TVR_Sagaris_05` (sid 307), `MIN_JCWBuggy_18` (sid 308), and untouched control
+`MAZ_MX5_16` (sid 309):
+
+- `port_car.run_lint`: `0 problem(s)` on all 6 cars before and after.
+- VEHC kind 0/1/2 diff & capabilities: `MAZ_MX5_16` byte-identical across all 3
+  kinds (`requires` unchanged); all 5 tach cars change only VEHC kind 1 and add
+  `archive.dash_shaders_v1` (`FOR_FiestaSTRX43_15` `+0 B` reusing its existing
+  512 × 512 atlas, `120` surviving tach tris + `22` gear tris; `POR_918Spyder_14`
+  `+262,144 B`, `92` tris; `HON_CivicTypeR_07` `+266,240 B`, `34` tris;
+  `TVR_Sagaris_05` `+262,144 B`, `55` tris; `MIN_JCWBuggy_18` `+262,144 B`,
+  `100` tris).
+- `render_compare diff` (`out/rc/part5b-935`): `5 changed (0 drawn differently,
+  2 alike), 1 unchanged` (`MAZ_MX5_16` unchanged; `HON_CivicTypeR_07`
+  `20.912 -> 20.912`, `TVR_Sagaris_05` `15.213 -> 15.213`; the other three
+  FH4-only cars have no FM4/FH1 reference cache).
+- Offline 1280 × 720 DriverEye cockpit render diff: `FOR_FiestaSTRX43_15` 74 px,
+  `POR_918Spyder_14` 143 px, `HON_CivicTypeR_07` 133 px, `TVR_Sagaris_05` 158
+  px, `MIN_JCWBuggy_18` 153 px (all strictly inside the tach LED / shift-light
+  bars), and `MAZ_MX5_16` 0 px.
+- Paired headless VM `-DriveSeconds 8 -ShotSeconds 2 -BurstShots 2` series on
+  `VM 2: dsfforza-test2` (`vm2-20261226-102237` before vs `vm2-20261226-103135`
+  after, both `stage=finished`, `crashed=False`): confirmed live in-game LED
+  illumination and dimming with RPM on `FOR_FiestaSTRX43_15` (`3/5` LEDs lit
+  `G G R _ _` coasting at 102 mph -> `5/5` LEDs lit `G G R R R` under full
+  throttle at 109 mph alongside both live `DG5_QuartzMS` `4 -> 6` gears) and
+  `POR_918Spyder_14` (46-segment white tach LED ring tracking the needle live up
+  to `~9,000 RPM` at 134 mph and dimming back down to `~7,500 RPM` when coasting
+  at 87 mph).
+
+Remaining open in #935: Part 5C `AnalogSpeed` 2D rotating needles, `Dash`-kind
+`fh4.py:2084` / `SteeringWheel` broadening (unlocking steering-wheel Ferrari
+shift lights and `CAT_R500_13`), true wall-clock flashing at arbitrary
+`MaxRpm`-scaled thresholds (requires a `FORZA_Dashboard` ABI extension),
 `DG1_Arial` runtime RE, `#1140` (`FER_812Superfast_18` depth jitter), centered /
 non-monospace `{Binding Speed}`, and non-channel readouts
 (odometer/trip/fuel/temp).

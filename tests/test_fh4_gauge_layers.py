@@ -2166,3 +2166,369 @@ class Part5aBoundedCullFracRectAndCoarseDerivTests(unittest.TestCase):
         self.assertEqual(fit.digital_displays["gear"], 2)
         self.assertEqual(len(fit.digital_displays["gear_islands"]), 2)
         self.assertEqual([q.slot for q in fit.digital_plan.quads], [digital_dash.GEAR, digital_dash.GEAR])
+
+
+class Part5bLiveTachLedTests(unittest.TestCase):
+    def setUp(self):
+        self.font = _dg2_synthetic_font()
+
+    def _make_sub(self, xy: np.ndarray, ix: np.ndarray):
+        zero = (0.0, 0.0, 0.0)
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex((float(x) * 1e-3, float(y) * 1e-3, 0.5), (), (), zero) for x, y in xy]
+        sub = carbin.SubSection("interior", 0, 4, (), ix.ravel().tolist())
+        sec.subsections.append(sub)
+        uv = (xy - (0, 720)) / (1280, -720)
+        return sec, sub, uv
+
+    def _find_archive(self, page: ElementTree.Element, sub, uv, ix, swatches: dict[str, np.ndarray]):
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            for rel in swatches:
+                archive.writestr(f"UI/{rel}.swatchbin", rel.encode())
+            data = {rel.encode(): img for rel, img in swatches.items()}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, _fmt: data[blob]):
+                return gauges.find({}, archive, "Test", [("dash", sub, uv, ix)], font=self.font)
+
+    @staticmethod
+    def _eval_decoded_tach_op(dec_rgba: np.ndarray, layer_idx: int, rpm: float) -> float:
+        """Evaluate FORZA_Dashboard opacity(track, address) directly from DXT5-decoded alpha bytes."""
+        xx, yy = (layer_idx % 2) * 256, (layer_idx // 2) * 4
+
+        def field(i: int) -> float:
+            return float(dec_rgba[yy + 1, xx + 2 * i, 3]) / 255.0
+
+        def word(i: int) -> float:
+            return round(255.0 * (field(i) + 256.0 * field(i + 1)))
+
+        tach_max = word(62)
+        dur = word(0)
+        t = min(1.0, max(0.0, rpm / max(1.0, tach_max))) * dur
+        count = int(round(255.0 * field(2)))
+        t0 = word(3)
+        v0 = word(5) / 65535.0
+        for idx in range(1, count):
+            k = 3 + 8 * idx
+            t1 = word(k)
+            v1 = word(k + 2) / 65535.0
+            if t <= t1:
+                s = min(1.0, max(0.0, (t - t0) / (t1 - t0))) if t1 > t0 else (1.0 if t > t0 else 0.0)
+                r = 1.0 - s
+                h1 = word(k - 4) / 65535.0
+                h2 = word(k - 2) / 65535.0
+                return r * r * r * v0 + 3 * r * r * s * h1 + 3 * r * s * s * h2 + s * s * s * v1
+            t0, v0 = t1, v1
+        return v0
+
+    def test_tach_visibility_opacity_and_dxt5_control_roundtrip(self):
+        from PIL import Image
+
+        xy = np.array([[100.0, 200.0], [220.0, 200.0], [220.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        sec, sub, uv = self._make_sub(xy, ix)
+        led_img = np.zeros((16, 16, 4), dtype=np.uint8)
+        led_img[:, :, :] = (240, 40, 20, 255)
+        resources = """
+            <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MaxRpm="8000"/>
+            <Storyboard x:Key="Tach">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Bar1">
+                    <EasingDoubleKeyFrame KeyTime="0:0:0.5" Value="0"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:0.6" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Led2">
+                    <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+                    <DiscreteObjectKeyFrame KeyTime="0:0:0.75" Value="{x:Static Visibility.Visible}"/>
+                </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        children = """
+            <Rectangle x:Name="Bar1" Fill="#FF00FF40" Canvas.Left="110" Canvas.Top="210" Width="20" Height="20" Opacity="0"/>
+            <Image x:Name="Led2" Source="game:/media/cars/TEST/UI/led.png" Stretch="Fill"
+                Canvas.Left="150" Canvas.Top="210" Width="16" Height="16" Visibility="Hidden"/>
+            <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>
+        """
+        page = _page(children, resources=resources, background="Black")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        panel = self._find_archive(page, sub, uv, ix, {"led": led_img})
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.tach)
+        self.assertEqual(panel.tach.max_rpm, 8000)
+        self.assertEqual(len(panel.tach.layers), 2)
+
+        fit = panel.bind(CockpitFit(None, {}, (), (), "", {}, {}, {}), cull_sections([sec], {(0, 0): {0, 1}}))
+        self.assertEqual(fit.digital, 2)
+        self.assertEqual(fit.digital_displays["source"], "FH4 live tach LEDs")
+        self.assertEqual(fit.digital_displays["tach_layers"], 2)
+        self.assertEqual(len(fit.digital_plan.tracks), 2)
+        self.assertEqual(len(fit.digital_plan.layers), 2)
+        # FORZA_Dashboard negative slot code = -(1 + first + 128 * last) = -(1 + 0 + 128 * 1) = -129
+        self.assertEqual(fit.digital_plan.quads[0].slot, (-129, 0))
+
+        # Encode to DXT5 and decode back: verify control bytes survive lossless and shader curves evaluate accurately.
+        dds = digital_dash.dxt5_dds(512, 512, fit.digital_plan.rgba)
+        dec = np.asarray(Image.open(BytesIO(dds)).convert("RGBA"), dtype=np.uint8)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 0, 0.0), 0.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 0, 4400.0), 0.5, places=2)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 0, 5000.0), 1.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 1, 5900.0), 0.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 1, 6100.0), 1.0, places=3)
+
+    def test_tach_loaded_flash_merge_and_ungated_rejection(self):
+        from PIL import Image
+
+        xy = np.array([[100.0, 200.0], [200.0, 200.0], [200.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        sec, sub, uv = self._make_sub(xy, ix)
+        led_img = np.full((16, 16, 4), (0, 220, 40, 255), dtype=np.uint8)
+
+        def build_page(*, gate_hidden_at_zero: bool) -> ElementTree.Element:
+            v0 = "Hidden" if gate_hidden_at_zero else "Visible"
+            return ElementTree.fromstring(f"""
+                <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                      xmlns:f="clr-namespace:ForzaUI">
+                  <Page.Resources>
+                    <f:DigitalGaugeConfig x:Key="Cfg" MaxRpm="8000"/>
+                    <Storyboard x:Key="Shift Lights Progress">
+                      <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_On">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{{x:Static Visibility.Hidden}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.65" Value="{{x:Static Visibility.Visible}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.9" Value="{{x:Static Visibility.Hidden}}"/>
+                      </ObjectAnimationUsingKeyFrames>
+                      <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="FLASHING">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{{x:Static Visibility.{v0}}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.9" Value="{{x:Static Visibility.Visible}}"/>
+                      </ObjectAnimationUsingKeyFrames>
+                    </Storyboard>
+                    <Storyboard x:Key="Shift Lights Flash" RepeatBehavior="Forever">
+                      <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_Flashing">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{{x:Static Visibility.Visible}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.25" Value="{{x:Static Visibility.Hidden}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.5" Value="{{x:Static Visibility.Visible}}"/>
+                      </ObjectAnimationUsingKeyFrames>
+                    </Storyboard>
+                  </Page.Resources>
+                  <Page.Triggers>
+                    <EventTrigger RoutedEvent="FrameworkElement.Loaded">
+                      <BeginStoryboard Storyboard="{{StaticResource Shift Lights Flash}}"/>
+                    </EventTrigger>
+                  </Page.Triggers>
+                  <Canvas Width="1280" Height="720" Background="Black">
+                    <Image x:Name="L1_On" Source="game:/media/cars/TEST/UI/led.png" Stretch="Fill"
+                        Canvas.Left="120" Canvas.Top="210" Width="16" Height="16" Visibility="Hidden"/>
+                    <Canvas x:Name="FLASHING" Visibility="{v0}">
+                      <Image x:Name="L1_Flashing" Source="game:/media/cars/TEST/UI/led.png" Stretch="Fill"
+                          Canvas.Left="120" Canvas.Top="210" Width="16" Height="16"/>
+                    </Canvas>
+                    <f:StoryboardController SeekPct="{{Binding Tach}}" Target="{{StaticResource Shift Lights Progress}}"/>
+                  </Canvas>
+                </Page>
+            """)
+
+        # Properly gated FLASHING merges L1_On [0.65, 0.90) + L1_Flashing [0.90, 1.0] into 1 steady layer [0.65, 1.0].
+        panel = self._find_archive(build_page(gate_hidden_at_zero=True), sub, uv, ix, {"led": led_img})
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.tach)
+        self.assertEqual(len(panel.tach.layers), 1)
+        fit = panel.bind(CockpitFit(None, {}, (), (), "", {}, {}, {}), cull_sections([sec], {(0, 0): {0, 1}}))
+        dec = np.asarray(Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, fit.digital_plan.rgba))).convert("RGBA"))
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 0, 5000.0), 0.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 0, 5300.0), 1.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec, 0, 7900.0), 1.0, places=3)
+
+        # Ungated (ancestor already Visible at t=0) is rejected.
+        self.assertIsNone(self._find_archive(build_page(gate_hidden_at_zero=False), sub, uv, ix, {"led": led_img}))
+
+    def test_tach_static_foreground_fold_exact_affine(self):
+        from dsfforza.convert import forza_materials as fm
+
+        xy = np.array([[100.0, 200.0], [160.0, 200.0], [160.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_sub(xy, ix)
+        resources = """
+            <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MaxRpm="8000"/>
+            <Storyboard x:Key="Tach">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Led">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="0"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:1" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        # Red LED beneath a 0.5-opacity blue static veil over a grey base.
+        children = """
+            <Rectangle x:Name="Led" Fill="#FFFF0000" Canvas.Left="110" Canvas.Top="210" Width="20" Height="20" Opacity="0"/>
+            <Rectangle x:Name="Veil" Fill="#FF0000FF" Canvas.Left="100" Canvas.Top="200" Width="60" Height="40" Opacity="0.5"/>
+            <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>
+        """
+        page = _page(children, resources=resources, background="#FF404040")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        panel = self._find_archive(page, sub, uv, ix, {})
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.tach)
+        tile = panel.tach.layers[0].tile
+        # Interior pixel (10, 10) of folded tile: L=(1,0,0) a=1 under F=(0,0,1) f_a=0.5
+        # => e_premul_folded = 1.0 * (0,0,0.5) + 0.5 * (1,0,0) = (0.5, 0, 0.5) in EDRAM.
+        e_decoded = fm.srgb_to_linear(tile[10, 10, :3].astype(np.float32) / 255.0)
+        np.testing.assert_allclose(e_decoded, [0.5, 0.0, 0.5], atol=0.01)
+        self.assertEqual(int(tile[10, 10, 3]), 255)
+
+    def test_tach_coexists_with_dual_live_gear_and_zero_bc3_bleed(self):
+        from PIL import Image
+
+        # Two disjoint {Binding Gear} islands + one {Binding Tach} LED island (like FOR_FiestaSTRX43_15).
+        xy = np.array(
+            [
+                # Gear 0
+                [414.0, 154.0],
+                [488.0, 154.0],
+                [488.0, 246.0],
+                [414.0, 246.0],
+                # Gear 1
+                [1146.0, 38.0],
+                [1210.0, 38.0],
+                [1210.0, 128.0],
+                [1146.0, 128.0],
+                # Tach LED island
+                [520.0, 150.0],
+                [640.0, 150.0],
+                [640.0, 210.0],
+                [520.0, 210.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7], [8, 9, 10], [8, 10, 11]], dtype=int)
+        sec, sub, uv = self._make_sub(xy, ix)
+        resources = """
+            <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MaxRpm="8000"/>
+            <Storyboard x:Key="Tach">
+                <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Led1">
+                    <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+                    <DiscreteObjectKeyFrame KeyTime="0:0:0.7" Value="{x:Static Visibility.Visible}"/>
+                </ObjectAnimationUsingKeyFrames>
+                <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Led2">
+                    <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Hidden}"/>
+                    <DiscreteObjectKeyFrame KeyTime="0:0:0.85" Value="{x:Static Visibility.Visible}"/>
+                </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        children = """
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" Text="{Binding Gear}"
+                FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                Canvas.Left="410" Canvas.Top="162" Width="80" FontSize="60"/>
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear_2" Text="{Binding Gear}"
+                FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                Canvas.Left="1140" Canvas.Top="46" Width="76" FontSize="60"/>
+            <Rectangle x:Name="Led1" Fill="#FF00FF00" Canvas.Left="535" Canvas.Top="165" Width="24" Height="24" Visibility="Hidden"/>
+            <Rectangle x:Name="Led2" Fill="#FFFF0000" Canvas.Left="590" Canvas.Top="165" Width="24" Height="24" Visibility="Hidden"/>
+            <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Tach}" Target="{StaticResource Tach}"/>
+        """
+        page = _page(children, resources=resources, background="Black")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        panel = self._find_archive(page, sub, uv, ix, {})
+        self.assertIsNotNone(panel)
+        self.assertEqual(len(panel.gears), 2)
+        self.assertIsNotNone(panel.tach)
+        self.assertEqual(len(panel.tach.layers), 2)
+
+        # Full bind: both gear columns and tach layers share 512x512 atlas with zero BC3 bleed.
+        fit = panel.bind(
+            CockpitFit(None, {}, (), (), "", {}, {}, {}),
+            cull_sections([sec], {(0, 0): {0, 1, 2, 3, 4, 5}}),
+            vo3d_data=_fake_vo3d(6),
+        )
+        self.assertEqual(fit.digital_displays["gear"], 2)
+        self.assertEqual(fit.digital_displays["tach_layers"], 2)
+        self.assertEqual(len(fit.digital_plan.tracks), 2)
+        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        dec1 = np.asarray(
+            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes())))).convert("RGBA")
+        )
+        # Gear cells survive intact even with tach control bytes in alpha row 0..4!
+        for g_isl in panel.gears:
+            rgba2 = rgba1.copy()
+            occ = np.zeros(512, bool)
+            for _, b0, b1 in g_isl.cells:
+                occ[b0:b1] = True
+            rgba2[~occ, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3] = (0, 255, 255)
+            dec2 = np.asarray(
+                Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes())))).convert("RGBA")
+            )
+            for _, b0, b1 in g_isl.cells:
+                np.testing.assert_array_equal(
+                    dec1[b0:b1, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3],
+                    dec2[b0:b1, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3],
+                )
+        # Control bytes decode accurately for both layers.
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec1, 0, 5000.0), 0.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec1, 0, 6000.0), 1.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec1, 1, 6000.0), 0.0, places=3)
+        self.assertAlmostEqual(self._eval_decoded_tach_op(dec1, 1, 7200.0), 1.0, places=3)
+
+        # If all tach faces are culled, tracks/layers stay empty (Volt shader remains untouched).
+        fit_culled = panel.bind(
+            CockpitFit(None, {}, (), (), "", {}, {}, {}),
+            cull_sections([sec], {(0, 0): {0, 1, 2, 3}}),
+            vo3d_data=_fake_vo3d(6),
+        )
+        self.assertEqual(fit_culled.digital_plan.tracks, [])
+        self.assertEqual(fit_culled.digital_plan.layers, [])
+        self.assertNotIn("tach_layers", fit_culled.digital_displays)
+
+    def test_tach_rejects_invalid_config_conflicts_and_quadratic_chain(self):
+        xy = np.array([[100.0, 200.0], [180.0, 200.0], [180.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_sub(xy, ix)
+
+        def build(max_rpm='MaxRpm="8000"', sb_extra="", extra_tracks="", extra_sb="", extra_child=""):
+            res = f"""
+                <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" {max_rpm}/>
+                <Storyboard x:Key="Tach" {sb_extra}>
+                    <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Led">
+                        <EasingDoubleKeyFrame KeyTime="0:0:0.2" Value="0"/>
+                        <EasingDoubleKeyFrame KeyTime="0:0:0.8" Value="1"/>
+                    </DoubleAnimationUsingKeyFrames>
+                    {extra_tracks}
+                </Storyboard>
+                {extra_sb}
+            """
+            ch = f"""
+                <Canvas x:Name="Group">
+                    <Rectangle x:Name="Led" Fill="White" Canvas.Left="110" Canvas.Top="210" Width="20" Height="20" Opacity="0"/>
+                </Canvas>
+                {extra_child}
+                <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{{Binding Tach}}" Target="{{StaticResource Tach}}"/>
+            """
+            p = _page(ch, resources=res, background="Black")
+            p.find("{*}Canvas").set("Width", "1280")
+            p.find("{*}Canvas").set("Height", "720")
+            return p
+
+        # Baseline valid.
+        self.assertIsNotNone(self._find_archive(build(), sub, uv, ix, {}))
+        # Invalid MaxRpm.
+        for bad in ('MaxRpm="0"', 'MaxRpm="0.0"', 'MaxRpm="-1000"', 'MaxRpm="8000.5"', 'MaxRpm="70000"', ""):
+            self.assertIsNone(self._find_archive(build(max_rpm=bad), sub, uv, ix, {}), bad)
+        # Repeating / AutoReverse / Duration storyboard rejected.
+        for bad_sb in ('RepeatBehavior="Forever"', 'AutoReverse="True"', 'Duration="0:0:2"'):
+            self.assertIsNone(self._find_archive(build(sb_extra=bad_sb), sub, uv, ix, {}), bad_sb)
+        # Simultaneous linear opacity ramps on ancestor Group + child Led produce quadratic opacity -> rejected.
+        quad = """
+            <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Group">
+                <EasingDoubleKeyFrame KeyTime="0:0:0.2" Value="0"/>
+                <EasingDoubleKeyFrame KeyTime="0:0:0.8" Value="1"/>
+            </DoubleAnimationUsingKeyFrames>
+        """
+        self.assertIsNone(self._find_archive(build(extra_tracks=quad), sub, uv, ix, {}))
+        # Conflicting controlled storyboard targeting Led -> rejected.
+        conflict = """
+            <Storyboard x:Key="Other">
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Led">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        ctrl2 = '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" Target="{StaticResource Other}"/>'
+        self.assertIsNone(self._find_archive(build(extra_sb=conflict, extra_child=ctrl2), sub, uv, ix, {}))
