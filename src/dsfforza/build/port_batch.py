@@ -1775,10 +1775,20 @@ def register_cars(
                     }
                 )
                 continue
+            vsct_d = (r.get("entry") or {}).get("vsct")
+            vsct_spec = port_car.vsct_spec_from_dict(vsct_d)
             all_clones.extend(clones)
-            car_specs.append((r["host"], r["spool_id"], len(clones)))
+            car_specs.append((r["host"], r["spool_id"], len(clones), vsct_spec))
             cars.append(r["entry"])
-            plan.append({"chunk": str(chunk_path), "chunk_id": chunk_id, "spool_id": r["spool_id"], "host": r["host"]})
+            plan.append(
+                {
+                    "chunk": str(chunk_path),
+                    "chunk_id": chunk_id,
+                    "spool_id": r["spool_id"],
+                    "host": r["host"],
+                    **({"vsct": vsct_d} if isinstance(vsct_d, dict) else {}),
+                }
+            )
         if all_clones:
             _register_clones_bulk(stream, entries, ssic, orig_records, all_clones, car_specs)
         records = {s: i for s, i, _ in clone_vehicle.sslp_records(stream, entries)}
@@ -1867,7 +1877,7 @@ SHARDS = "shards"  # <build>/shards/: the garage renders' archives then (removed
 
 def _register_clones_bulk(stream, entries: list, ssic, records: list, all_clones: list, car_specs: list) -> None:
     """Insert `all_clones` after the last VEHC and rebuild SSLP and VSCT in one O(N) pass."""
-    from dsfforza.build.clone_vehicle import KIND_OFFSETS, read_leaf
+    from dsfforza.build.clone_vehicle import KIND_OFFSETS, build_vsct_records, read_leaf
     from dsfforza.convert import lamp_shaders
     from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD, find
 
@@ -1890,7 +1900,8 @@ def _register_clones_bulk(stream, entries: list, ssic, records: list, all_clones
     for sid, index, kind in records:
         body += SSLP_RECORD.pack(sid, index + total_added if index >= insert_at else index, kind)
     cur = insert_at
-    for _host, new_id, n_clones in car_specs:
+    for spec in car_specs:
+        _host, new_id, n_clones = spec[0], spec[1], spec[2]
         for k in range(min(3, n_clones)):
             body += SSLP_RECORD.pack(new_id + KIND_OFFSETS[k], cur + k, k)
         cur += n_clones
@@ -1902,7 +1913,12 @@ def _register_clones_bulk(stream, entries: list, ssic, records: list, all_clones
         rec = vsct_data[8 + i * VSCT_RECORD.size : 8 + (i + 1) * VSCT_RECORD.size]
         by_source.setdefault(struct.unpack_from("<H", rec, 0)[0], []).append(rec)
     added_vsct = bytearray()
-    for source_id, new_id, _n_clones in car_specs:
+    for spec in car_specs:
+        source_id, new_id = spec[0], spec[1]
+        vsct_spec = spec[3] if len(spec) > 3 else None
+        if vsct_spec is not None:
+            added_vsct += build_vsct_records(new_id, vsct_spec)
+            continue
         src_recs = by_source.get(source_id, [])
         if len(src_recs) != 3:
             raise ValueError(f"expected 3 VSCT records for {source_id}, found {len(src_recs)}")
@@ -1919,6 +1935,7 @@ def merged_view_shallow(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list,
     `children=None`) and registers all cars into SSLP/VSCT in one O(N) pass. Returns
     `(stream, entries, patches)` where `patches` maps `id(kind0_vehc)` -> `(chunk_id, spool_id)`
     for cars whose chunk ID differs from their assigned spool ID."""
+    from dsfforza.build import port_car
     from dsfforza.formats.chnk import read_chunk
     from dsfforza.formats.vehicles import open_shallow
 
@@ -1930,7 +1947,7 @@ def merged_view_shallow(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list,
                 entries[i] = ssic
                 break
         all_clones: list = []
-        car_specs: list[tuple[int, int, int]] = []
+        car_specs: list = []
         patches: dict[int, tuple[int, int]] = {}
         for car in plan:
             base = stream.add(Path(car["chunk"]))
@@ -1938,7 +1955,7 @@ def merged_view_shallow(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list,
             if car["chunk_id"] != car["spool_id"]:
                 patches[id(clones[0])] = (car["chunk_id"], car["spool_id"])
             all_clones.extend(clones)
-            car_specs.append((car["host"], car["spool_id"], len(clones)))
+            car_specs.append((car["host"], car["spool_id"], len(clones), port_car.vsct_spec_from_dict(car.get("vsct"))))
         _register_clones_bulk(stream, entries, ssic, records, all_clones, car_specs)
     except BaseException:
         stream.close()
@@ -1954,7 +1971,7 @@ def merged_view(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list]:
     clone_vehicle.read_leaf or vehicle_mesh.payload (upvh lint) see what the archive
     would hold; nothing is written, so there is no size limit. The caller closes the
     stream."""
-    from dsfforza.build import clone_vehicle
+    from dsfforza.build import clone_vehicle, port_car
     from dsfforza.formats.chnk import read_chunk
 
     stream = MultiStream(dsf)
@@ -1965,7 +1982,14 @@ def merged_view(dsf: Path, plan: list[dict]) -> tuple[MultiStream, list]:
             clones = read_chunk(stream, base).entries
             if car["chunk_id"] != car["spool_id"]:
                 clone_vehicle.patch_ids(stream, clones[0], car["chunk_id"], car["spool_id"])
-            clone_vehicle.register_clones(stream, entries, clones, car["host"], car["spool_id"])
+            clone_vehicle.register_clones(
+                stream,
+                entries,
+                clones,
+                car["host"],
+                car["spool_id"],
+                vsct=port_car.vsct_spec_from_dict(car.get("vsct")),
+            )
     except BaseException:
         stream.close()
         raise

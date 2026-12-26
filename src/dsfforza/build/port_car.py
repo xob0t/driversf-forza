@@ -1359,6 +1359,160 @@ def _shared_build_materials(stream, entries) -> tuple[dict, dict]:
     return blur, glass
 
 
+def _transmission_info(gamedb: Path | None, media: str) -> tuple[bool, int | None]:
+    """Read `(is_cvt, num_forward_gears)` from Forza's `List_UpgradeDrivetrainTransmission`."""
+    if gamedb is None or not Path(gamedb).is_file():
+        return False, None
+    con = sqlite3.connect(f"{Path(gamedb).resolve().as_uri()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        cols = {r[1].lower() for r in con.execute("PRAGMA table_info(List_UpgradeDrivetrainTransmission)")}
+        if not cols:
+            return False, None
+        row = con.execute(
+            "SELECT t.* FROM Data_Car c "
+            "JOIN List_UpgradeDrivetrain d ON d.Ordinal = c.Id AND d.IsStock = 1 "
+            "JOIN List_UpgradeDrivetrainTransmission t ON t.DrivetrainID = d.DrivetrainID AND t.IsStock = 1 "
+            "WHERE c.MediaName = ? COLLATE NOCASE LIMIT 1",
+            (media,),
+        ).fetchone()
+        if row is None:
+            return False, None
+        is_cvt = "cvtshifttime" in cols and row["CVTShiftTime"] is not None and float(row["CVTShiftTime"]) > 0.0
+        n_total = int(row["NumGears"] or 0) if "numgears" in cols else 0
+        fwd = sum(
+            1
+            for i in range(1, n_total)
+            if f"gearratio{i}" in cols and row[f"GearRatio{i}"] is not None and float(row[f"GearRatio{i}"]) > 0.0
+        )
+    except sqlite3.Error:
+        return False, None
+    else:
+        return is_cvt, (fwd if n_total > 0 else None)
+    finally:
+        con.close()
+
+
+def _sport_roof_clearance(
+    car: forza2dsf.ForzaCar,
+    gamedb: Path | None,
+    *,
+    exterior_lod: int = 1,
+    retry_cache: dict | None = None,
+    hd_dash: bool = False,
+    game: str = "",
+) -> float | None:
+    """Physical head-to-roof clearance (m) under `DriverSport` (RIG_SPORT) against Forza's
+    outer exterior roof (translation-invariant in dy/dz; negative promotes to `DriverSport_t`)."""
+    from dsfforza.convert import vehicle_cameras
+    from dsfforza.convert.cockpit import occupant
+
+    wheel_centre = wheel_axis = wheel_radius = None
+    sections = car.scene.cockpit if car.scene is not None else cockpit.load_cockpit(car.folder, car.name) or []
+    fit_key = ("cockpit_fit", hd_dash)
+    cf = None
+    if retry_cache is not None and fit_key in retry_cache:
+        cached_fit = retry_cache[fit_key]
+        if not isinstance(cached_fit, ValueError):
+            cf = cached_fit
+    else:
+        try:
+            cf = cockpit.fit(
+                sections,
+                car.name,
+                [gamedb] if gamedb and game != "FH4" else [],
+                folder=car.folder,
+                main_sections=car.sections,
+                hd_dash=hd_dash,
+                rake_pose=car.scene.rake_pose if car.scene is not None else None,
+            )
+            if car.scene is not None:
+                for family, (gauge, calibration) in car.scene.gauges.items():
+                    cf.gauges[family] = gauge
+                    cf.calibration[family] = calibration
+            if retry_cache is not None:
+                import dataclasses as _dc
+
+                retry_cache[fit_key] = _dc.replace(
+                    cf,
+                    gauges=dict(cf.gauges),
+                    needles=dict(cf.needles),
+                    calibration=dict(cf.calibration),
+                    unturned=list(cf.unturned),
+                )
+        except ValueError as error:
+            if retry_cache is not None:
+                retry_cache[fit_key] = error
+            cf = None
+    if cf is not None and getattr(cf, "wheel", None) is not None:
+        wheel_centre = cf.wheel.centre
+        wheel_axis = cf.wheel.axis
+        wheel_radius = cf.wheel.radius
+    if wheel_centre is None or wheel_axis is None or wheel_radius is None:
+        return None
+    place0 = forza2dsf.Placement(0.0, 0.0)
+    centre = place0.point(wheel_centre)
+    axis = cockpit.geometry._norm(place0.normal(wheel_axis))
+    if axis[2] > 0.0:
+        axis = (-axis[0], -axis[1], -axis[2])
+    shift = cockpit.hand_shift(centre, axis, wheel_radius)
+    pivot = cockpit.geometry._add(centre, shift)
+    ident_q = (0.0, 0.0, 0.0, 1.0)
+    seat = cockpit.seat_for_marker(pivot, ident_q)
+    cabin = {n.lower() for n in cockpit.geometry.MAIN_CABIN}
+    avail = {sub.lod for s in car.body for sub in s.subsections if sub.lod > 0}
+    lod = exterior_lod if exterior_lod in avail else (min(avail) if avail else exterior_lod)
+    roof_tris = vehicle_cameras.section_triangles([s for s in car.body if s.name.lower() not in cabin], place0, lod)
+    _, clearance = cockpit.roof_drop(seat, ident_q, roof_tris, rig=occupant.RIG_SPORT)
+    return clearance
+
+
+def derive_host_free_vsct(
+    car: forza2dsf.ForzaCar,
+    info,
+    gamedb: Path | None,
+    *,
+    exterior_lod: int = 1,
+    retry_cache: dict | None = None,
+    hd_dash: bool = False,
+    game: str = "",
+) -> clone_vehicle.VsctSpec:
+    """Derive host-free SSIC VSCT specification from Forza metadata and cabin roof geometry."""
+    body = (getattr(info, "body", None) or "sedan") if info is not None else "sedan"
+    year = getattr(info, "year", None) if info is not None else None
+    is_cvt, num_gears = _transmission_info(gamedb, car.name)
+    clearance = (
+        _sport_roof_clearance(
+            car, gamedb, exterior_lod=exterior_lod, retry_cache=retry_cache, hd_dash=hd_dash, game=game
+        )
+        if body.strip().lower() in clone_vehicle.VSCT_SPORT_RIG_BODIES
+        else None
+    )
+    return clone_vehicle.derive_vsct_spec(
+        car.name,
+        body=body,
+        year=year,
+        is_cvt=is_cvt,
+        num_gears=num_gears,
+        sport_roof_clearance=clearance,
+    )
+
+
+def vsct_spec_from_dict(data: dict | None) -> clone_vehicle.VsctSpec | None:
+    """Deserialize a `VsctSpec` dict from a build report / manifest / merge plan."""
+    if not isinstance(data, dict) or "name" not in data or "occupant_rig" not in data or "category" not in data:
+        return None
+    return clone_vehicle.VsctSpec(
+        name=str(data["name"]),
+        occupant_rig=int(data["occupant_rig"]),
+        category=int(data["category"]),
+        vehicle_type=int(data.get("vehicle_type", clone_vehicle.VSCT_VEHICLE_TYPE_NORMAL)),
+        shift_up=int(data.get("shift_up", 0)),
+        shift_down=int(data.get("shift_down", 0)),
+        is_automatic=int(data.get("is_automatic", 0)),
+    )
+
+
 def build_car(
     stream,
     entries,
@@ -1377,6 +1531,7 @@ def build_car(
     same_vehicle: str | None = None,
     animation: forza_animation.Source | None = None,
     game: str = "",
+    info=None,
 ) -> tuple[list, dict]:
     """Clone + convert, stepping down LODs until every entry fits. Returns the
     three VEHC entries (not yet registered) and a report. forza_sound (an
@@ -1419,7 +1574,26 @@ def build_car(
             _drop_caliper_retry_entries(retry_cache)
 
     blur_materials, glass_materials = _shared_build_materials(stream, entries)
-    host_rig = cockpit.vsct_rig(stream, entries, host)
+    host_free = bool(getattr(args, "host_free", False))
+    vsct_spec = None
+    if host_free:
+        vsct_spec = derive_host_free_vsct(
+            car,
+            info,
+            gamedb,
+            exterior_lod=ext_ladder[0],
+            retry_cache=retry_cache,
+            hd_dash=(atlas_size == HD_ATLAS_SIZE),
+            game=game,
+        )
+        host_rig = cockpit.vsct_rig(stream, entries, host, rig=vsct_spec.occupant_rig)
+        log(
+            f"  host-free VSCT: name={vsct_spec.name!r} rig={vsct_spec.occupant_rig} "
+            f"({cockpit.occupant.VSCT_RIG_MAP[vsct_spec.occupant_rig]}) "
+            f"cat={vsct_spec.category:#04x} auto={vsct_spec.is_automatic}"
+        )
+    else:
+        host_rig = cockpit.vsct_rig(stream, entries, host)
     uid_key = f"{game.lower()}:{car.name}" if game else car.name
     host_free_hierarchy = bool(getattr(args, "host_free_hierarchy", False) or getattr(args, "host_free", False))
     fh4_engine = None
@@ -1656,6 +1830,29 @@ def build_car(
         if out:
             chosen.write(Path(out) / car.name)
             forza_report["previews"] = str(Path(out) / car.name)
+    if vsct_spec is not None:
+        import dataclasses as _dc
+
+        report["vsct"] = _dc.asdict(vsct_spec)
+    if host_free:
+        from dsfforza.build import vehiclestats_meta
+
+        try:
+            vs_meta = vehiclestats_meta.derive(
+                car.name,
+                [gamedb] if gamedb else None,
+                game=game or None,
+                bars=(report.get("handling") or {}).get("bars"),
+            )
+        except (KeyError, ValueError, sqlite3.Error) as error:
+            log(f"  host-free vehicleStats: {car.name} not derived ({error})")
+        else:
+            report["vehicle_stats"] = vs_meta.to_lua_fields()
+            log(
+                f"  host-free vehicleStats: {vs_meta.year} {vs_meta.cylinders} {vs_meta.drivetrain} "
+                f"{vs_meta.power_metric}kW/{vs_meta.weight_metric}kg "
+                f"tier={vs_meta.tier} price={vs_meta.price} group={vs_meta.online_group}"
+            )
     report.update(
         {
             "lods": {"full": {str(m): v for m, v in lods.items()}, "shadow": shadow, "exterior": exterior_lod},
@@ -1925,11 +2122,35 @@ def lua_snippet(manifest: dict) -> str:
     for c in manifest["cars"]:
         make, model = _entry_make(c)
         bars = (c.get("handling") or {}).get("bars") or {}  # handling_dsf.stat_bars: HUD bars
-        extra = "".join(f", {k.lower()} = {v}" for k, v in bars.items())
+        vs = c.get("vehicle_stats") if isinstance(c.get("vehicle_stats"), dict) else None
+        extra_parts = [f"{k.lower()} = {v}" for k, v in bars.items()]
+        if vs is not None:
+            for k in (
+                "cylinders",
+                "drivetrain",
+                "powerImperial",
+                "powerMetric",
+                "torqueImperial",
+                "torqueMetric",
+                "weightImperial",
+                "weightMetric",
+                "onlineGroup",
+            ):
+                if vs.get(k) not in (None, ""):
+                    extra_parts.append(f"{k} = {q(vs[k])}")
+            for k in ("tier", "price"):
+                if isinstance(vs.get(k), int) and not isinstance(vs.get(k), bool):
+                    extra_parts.append(f"{k} = {vs[k]}")
+            bar_keys = {k.lower() for k in bars}
+            for k in ("speed", "strength", "drift"):
+                if k not in bar_keys and isinstance(vs.get(k), (int, float)) and not isinstance(vs.get(k), bool):
+                    extra_parts.append(f"{k} = {vs[k]}")
+        extra = "".join(f", {part}" for part in extra_parts)
+        year_val = (vs.get("year") if vs and vs.get("year") else None) or c.get("year") or ""
         lines.append(
             f"\t\t[{c['spool_id']}] = {{ host = {c['host']}, media = {q(c['media'])}, "
             f"name = {q(c['name'])}, make = {q(make)}, model = {q(model)}, "
-            f"year = {q(c.get('year') or '')}, game = {q(c['game'])}{extra} }},"
+            f"year = {q(year_val)}, game = {q(c['game'])}{extra} }},"
         )
     lines += [
         "\t},",
@@ -1949,6 +2170,18 @@ def lua_snippet(manifest: dict) -> str:
         "\t\t\tend",
         "\t\t\tentry.dsfforzaMedia = car.media",
         "\t\t\tentry.dsfforzaName = car.name",
+        '\t\t\tif car.year and car.year ~= "" then entry.Year = car.year end',
+        "\t\t\tif car.cylinders then entry.Cylinders = car.cylinders end",
+        "\t\t\tif car.drivetrain then entry.Drivetrain = car.drivetrain end",
+        "\t\t\tif car.powerImperial then entry.PowerImperial = car.powerImperial end",
+        "\t\t\tif car.powerMetric then entry.PowerMetric = car.powerMetric end",
+        "\t\t\tif car.torqueImperial then entry.TorqueImperial = car.torqueImperial end",
+        "\t\t\tif car.torqueMetric then entry.TorqueMetric = car.torqueMetric end",
+        "\t\t\tif car.weightImperial then entry.WeightImperial = car.weightImperial end",
+        "\t\t\tif car.weightMetric then entry.WeightMetric = car.weightMetric end",
+        "\t\t\tif car.onlineGroup then entry.OnlineGroup = car.onlineGroup end",
+        "\t\t\tif car.tier then entry.Tier = car.tier end",
+        "\t\t\tif car.price then entry.Price = car.price end",
         "\t\t\tif car.speed then entry.Speed = car.speed end",
         "\t\t\tif car.strength then entry.Strength = car.strength end",
         "\t\t\tif car.drift then entry.Drift = car.drift end",
@@ -2207,6 +2440,7 @@ def convert_car(
         same_vehicle=prep.choice.get("same_vehicle"),
         animation=prep.animation,
         game=prep.source.game,
+        info=prep.info,
     )
     report["host_choice"] = prep.choice
     return clones, report
@@ -2502,7 +2736,14 @@ def main(argv: list[str] | None = None) -> None:
             clones, report = convert_car(stream, entries, prep, spool_id, args, nonr_limit, mdxn_max, names, isos, log)
             built.append((rcar, prep, spool_id, clones, report))
         for rcar, prep, spool_id, clones, report in built:
-            clone_vehicle.register_clones(stream, entries, clones, prep.host, spool_id)
+            clone_vehicle.register_clones(
+                stream,
+                entries,
+                clones,
+                prep.host,
+                spool_id,
+                vsct=vsct_spec_from_dict(report.get("vsct")),
+            )
             manifest["cars"].append(
                 car_entry(
                     rcar.name,

@@ -632,13 +632,13 @@ class VanillaAndCacheValidation(unittest.TestCase):
             self.assertEqual(lay_rs3.rear_tyre, lay_rs3.front_tyre)
             self.assertAlmostEqual(lay_rs3.wheel_hubs[27][1], lay_rs3.wheel_hubs[29][1], places=6)
 
-    def test_install_host_free_hierarchy_remaps_s9_and_seeds_missing_role_124(self):
+    def test_install_host_free_hierarchy_builds_clean_skeleton_and_role_124_field(self):
         vanilla = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
         car_dir = REPO / "out" / "cache" / "fh1" / "MCL_MP412C_11"
         if not vanilla.exists() or not car_dir.is_dir():
             self.skipTest("vanilla archive or cached MCL_MP412C_11 not present")
         from dsfforza.build import clone_vehicle
-        from dsfforza.convert.damage.host import host_field
+        from dsfforza.convert.damage.plan import DamagePlan
         from dsfforza.convert.forza2dsf import Placement, car_dims, load_car
         from dsfforza.formats.chnk import read_chunk
         from dsfforza.formats.vehicle_mesh import child, payload
@@ -666,9 +666,18 @@ class VanillaAndCacheValidation(unittest.TestCase):
             im = payload(stream, child(child(interior, "NONR"), "MODL"))
             em = payload(stream, child(child(exterior, "NONR"), "MODL"))
             self.assertEqual(hg.validate_invariants(u, full_modl=fm, int_modl=im, ext_modl=em, strict_modl=True), [])
-            # Role 124 (absent on 266 Desanne) must be seeded in full_field.by_pair so
-            # DamagePlan / active_aero can bind it cleanly against single template 266.
+            # Full/exterior MODL skeletons carry zero donor LOD geometry; DamagePlan builds
+            # its assignment field directly from gen.layout (including active-aero role 124).
             self.assertIn(124, gen.role_to_pair)
-            field_full = host_field(stream, full, 4)
-            self.assertIn(gen.role_to_pair[124], field_full.by_pair)
-            self.assertIn((0, 0), field_full.by_pair)
+            dmg = DamagePlan(
+                stream,
+                full,
+                exterior,
+                car,
+                place,
+                interior=interior,
+                host_free_layout=gen.layout,
+                log=lambda *_a: None,
+            )
+            self.assertIn(gen.role_to_pair[124], dmg.full_field.by_pair)
+            self.assertIn((0, 0), dmg.full_field.by_pair)

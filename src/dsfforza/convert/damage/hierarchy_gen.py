@@ -33,7 +33,7 @@ from dsfforza.convert.cockpit.hierarchy import (
     roof_drop,
     seat_for_marker,
 )
-from dsfforza.convert.damage.core import MOUNT_REACH, MOUNT_TOUCH, NOT_MOVED, Box, load_mesh
+from dsfforza.convert.damage.core import MOUNT_REACH, MOUNT_TOUCH, NOT_MOVED, Box
 from dsfforza.convert.damage.exposed import engine_placement
 from dsfforza.convert.damage.hull import (
     RootHullSpec,
@@ -397,6 +397,7 @@ class CarLayout:
     lights: list[LightSpec] = field(default_factory=list)
     has_side_doors: bool = False
     panel_points: dict[int, np.ndarray] = field(default_factory=dict)
+    panel_tris: dict[int, np.ndarray] = field(default_factory=dict)
     windscreen_points: np.ndarray | None = None
     rear_glass_points: np.ndarray | None = None
     root_hull: RootHullSpec | None = None
@@ -1178,6 +1179,9 @@ def detect_layout(
         for m_role, sign in ((40, 1.0), (41, -1.0))
         if m_role in panels
     }
+    panel_tris = {
+        role: pts.reshape(-1, 3, 3) for role, pts in panel_pts.items() if role != 37 and len(pts) and len(pts) % 3 == 0
+    }
     windscreen, rear_glass, door_glass = _detect_glass(sec_tris)
     door_glass = {k: v for k, v in door_glass.items() if (31 if k == 65 else 32) in panels}
     # Chassis rigid-body box uses the clean structural exterior shell when available
@@ -1224,6 +1228,7 @@ def detect_layout(
         tail_trails=_detect_tail_trails(sec_tris, body_box, lamps),
         has_side_doors=has_side_doors,
         panel_points=panel_pts,
+        panel_tris=panel_tris,
         windscreen_points=sec_tris["glassf"].reshape(-1, 3)
         if windscreen is not None and "glassf" in sec_tris
         else None,
@@ -2268,191 +2273,6 @@ def _glass_side(h: upvh.Hierarchy, rec: upvh.Record) -> str:
     return "front"
 
 
-def _role_pair_table(h: upvh.Hierarchy) -> tuple[dict[int, tuple[int, int]], dict[str, tuple[int, int]]]:
-    """Map ``role -> (slot, model)`` and ``'front'/'rear' -> (slot, model)`` for role-8 glass."""
-    by_role: dict[int, tuple[int, int]] = {}
-    glass: dict[str, tuple[int, int]] = {}
-    for r in h.records:
-        if r.type != 1 or r.model < 0:
-            continue
-        pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
-        if r.role == 8:
-            glass.setdefault(_glass_side(h, r), pair)
-        else:
-            by_role.setdefault(r.role, pair)
-    return by_role, glass
-
-
-def _build_donor_to_gen_pair_lut(donor_h: upvh.Hierarchy, gen_h: upvh.Hierarchy) -> np.ndarray:
-    """Build a ``(256, 256, 2)`` uint8 LUT mapping donor ``(slot, model)`` -> generated ``(slot, model)``."""
-    gen_by_role, gen_glass = _role_pair_table(gen_h)
-    chassis = gen_by_role.get(38, (0, 0))
-    lut = np.zeros((256, 256, 2), dtype=np.uint8)
-    lut[:, :, 0] = chassis[0]
-    lut[:, :, 1] = chassis[1]
-    for r in donor_h.records:
-        if r.type != 1 or r.model < 0:
-            continue
-        d_pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
-        if r.role == 8:
-            side = _glass_side(donor_h, r)
-            target = gen_glass.get(side) or chassis
-        elif r.role in gen_by_role:
-            target = gen_by_role[r.role]
-        else:
-            target = next(
-                (gen_by_role[fb] for fb in _DONOR_ROLE_FALLBACK.get(r.role, ()) if fb in gen_by_role), chassis
-            )
-        lut[d_pair[0], d_pair[1], 0] = target[0]
-        lut[d_pair[0], d_pair[1], 1] = target[1]
-    return lut
-
-
-def _generated_panel_boxes(gen: GeneratedHierarchy, gen_h: upvh.Hierarchy) -> list[tuple[tuple[int, int], Box]]:
-    """List of ``((slot, model), forza_box)`` for every generated damageable body/glass panel."""
-    out: list[tuple[tuple[int, int], Box]] = []
-    seen: set[tuple[int, int]] = set()
-    for r in gen_h.records:
-        if r.type != 1 or r.model < 0 or r.role in _NON_BODY_ROLES or r.role == 38:
-            continue
-        pair = (max(r.slot, 0) & 0xFF, r.model & 0xFF)
-        if pair in seen:
-            continue
-        if r.role == 8:
-            side = _glass_side(gen_h, r)
-            glass_spec = gen.layout.windscreen if side == "front" else gen.layout.rear_glass
-            box = glass_spec[0] if glass_spec is not None else None
-        else:
-            box = gen.layout.panels.get(r.role)
-        if box is not None:
-            seen.add(pair)
-            out.append((pair, box))
-    return out
-
-
-def _part0_s9_buffers(
-    stream,
-    vehc,
-    mask: int,
-) -> tuple[list[tuple[object, bytearray, np.ndarray, np.ndarray, np.ndarray]], set[tuple[int, int]]]:
-    """Collect ``(vxdt_entry, raw_bytes, s9_view, vert_indices, positions)`` for every
-    part-0 ``mask`` vertex buffer carrying both semantic 9 and semantic 12."""
-    from dsfforza.formats import vehicle_mesh as vm
-    from dsfforza.formats.chnk import child as chnk_child
-
-    mesh = load_mesh(stream, vehc)
-    vb_vidx: dict[bytes, set[int]] = defaultdict(set)
-    for lod in mesh.parts[0].lods:
-        if lod.mask != mask:
-            continue
-        for sub_idx in lod.submodels:
-            sub = mesh.submodels[sub_idx]
-            vb = mesh.vertex_buffers[sub.vertex_buffer]
-            if vb.element(9) is None or vb.element(12) is None:
-                continue
-            tris = vm.submodel_tris(mesh, sub)
-            if len(tris):
-                vb_vidx[vb.uid].update(int(i) for i in np.unique(tris))
-    if not vb_vidx:
-        return [], set()
-
-    drsp = chnk_child(chnk_child(vehc, "MDXN"), "DRSP")
-    vxck_by_uid = {vm.payload(stream, chnk_child(e, "VXHD"))[:8]: e for e in drsp.children if e.tag == "VXCK"}
-    buf_state: list[tuple[object, bytearray, np.ndarray, np.ndarray, np.ndarray]] = []
-    present: set[tuple[int, int]] = set()
-    for uid, vset in vb_vidx.items():
-        e = vxck_by_uid.get(uid)
-        vb = mesh.vertex_buffers[uid]
-        e9 = vb.element(9)
-        if e is None or e9 is None or e9.components != 4 or e9.type not in (2, 6):
-            continue
-        idxs = np.array(sorted(vset), dtype=np.int64)
-        pos = vm.element_array(vb, vb.elements[0])[idxs, :3].astype(np.float64) * vm.POSITION_SCALE
-        target = chnk_child(e, "VXDT")
-        raw = bytearray(vm.payload(stream, target))
-        s9 = np.ndarray((vb.count, 2), np.uint8, raw, e9.offset, (vb.stride, 1))
-        for p0, p1 in np.unique(s9[idxs], axis=0).tolist():
-            present.add((int(p0), int(p1)))
-        buf_state.append((target, raw, s9, idxs, pos))
-    return buf_state, present
-
-
-def _seed_missing_pairs_in_vehc(
-    stream,
-    vehc,
-    mask: int,
-    gen: GeneratedHierarchy,
-    gen_panels: list[tuple[tuple[int, int], Box]],
-) -> None:
-    """Retag spatially corresponding donor part-0 chassis/body vertices to any generated
-    panel pair that currently has 0 donor vertices (e.g. role 124 spoiler or 4-door rear
-    doors on a 2-door donor), preserving donor crush s12 and decal UV1 fields."""
-    buf_state, present = _part0_s9_buffers(stream, vehc, mask)
-    missing = [(pair, box) for pair, box in gen_panels if pair not in present]
-    if not missing or not buf_state:
-        return
-
-    pts_cat = np.concatenate([st[4] for st in buf_state], axis=0)
-    lo_d, hi_d = pts_cat.min(axis=0), pts_cat.max(axis=0)
-    donor_box = Box((float(lo_d[0]), float(lo_d[1]), float(lo_d[2])), (float(hi_d[0]), float(hi_d[1]), float(hi_d[2])))
-    g_buf = np.concatenate([np.full(len(st[3]), bi, dtype=np.int64) for bi, st in enumerate(buf_state)])
-    g_vtx = np.concatenate([st[3] for st in buf_state])
-    g_s9 = np.concatenate([st[2][st[3]] for st in buf_state], axis=0)
-    taken = np.zeros(len(pts_cat), dtype=bool)
-    dirty_bufs: set[int] = set()
-
-    for pair, fbox in missing:
-        d_lo = np.array(gen.layout.body_box.to(donor_box, fbox.lo), dtype=np.float64)
-        d_hi = np.array(gen.layout.body_box.to(donor_box, fbox.hi), dtype=np.float64)
-        d_lo, d_hi = np.minimum(d_lo, d_hi), np.maximum(d_lo, d_hi)
-        d_c = 0.5 * (d_lo + d_hi)
-        # Prefer chassis (0, 0) vertices not already retagged; keep at least 16 on chassis.
-        avail = (~taken) & (g_s9[:, 0] == 0) & (g_s9[:, 1] == 0)
-        if int(avail.sum()) <= 16:
-            avail = ~taken
-        cand = np.flatnonzero(avail)
-        if not len(cand):
-            break
-        in_box = cand[((pts_cat[cand] >= d_lo) & (pts_cat[cand] <= d_hi)).all(axis=1)]
-        if len(in_box) >= 4:
-            chosen = in_box
-        else:
-            d2 = ((pts_cat[cand] - d_c) ** 2).sum(axis=1)
-            chosen = cand[np.argsort(d2)[: min(8, max(1, len(cand) - 8))]]
-        chosen = chosen[: max(1, len(cand) - 16)]
-        taken[chosen] = True
-        for gi in chosen.tolist():
-            bi = int(g_buf[gi])
-            buf_state[bi][2][int(g_vtx[gi]), 0] = pair[0]
-            buf_state[bi][2][int(g_vtx[gi]), 1] = pair[1]
-            dirty_bufs.add(bi)
-
-    for bi in dirty_bufs:
-        buf_state[bi][0].payload = bytes(buf_state[bi][1])
-
-
-def _remap_donor_s9_by_role(stream, donor_upvh_data: bytes, gen: GeneratedHierarchy, full, exterior, interior) -> None:
-    """Remap donor vertex ``s9[0:2]`` in ``(full, exterior, interior)`` from donor UPVH
-    roles to ``gen``'s roles and seed any generated panel missing from the donor."""
-    from dsfforza.convert.forza2dsf import hubs
-
-    donor_h = upvh.parse(donor_upvh_data)
-    gen_h = upvh.parse(gen.upvh)
-    lut = _build_donor_to_gen_pair_lut(donor_h, gen_h)
-    for vehc in (full, exterior, interior):
-        if vehc is None:
-            continue
-        for target, data, panel, _ in hubs._buffers(stream, vehc):
-            mapped = lut[panel[:, 0], panel[:, 1]]
-            panel[:, 0] = mapped[:, 0]
-            panel[:, 1] = mapped[:, 1]
-            target.payload = bytes(data)
-
-    gen_panels = _generated_panel_boxes(gen, gen_h)
-    _seed_missing_pairs_in_vehc(stream, full, 4, gen, gen_panels)
-    _seed_missing_pairs_in_vehc(stream, exterior, 2, gen, gen_panels)
-
-
 def install_host_free_hierarchy(
     stream,
     full,
@@ -2473,9 +2293,11 @@ def install_host_free_hierarchy(
     log=print,
 ) -> GeneratedHierarchy:
     """Replace the cloned donor's UPVH and full/exterior/interior MODL skeletons with a
-    host-free generated hierarchy from Forza geometry + 266 Desanne structural schema,
-    remapping donor vertex ``s9`` pairs by role so ``DamagePlan`` reads crush ``s12`` and
-    decal ``UV1`` cleanly on every generated panel."""
+    host-free generated hierarchy from Forza geometry + 266 Desanne structural schema.
+
+    Full and exterior MODLs receive clean empty skeletons with zero donor LODs and zero
+    donor vertex-buffer (`s9`/`s12`/`UV1`) reads; `DamagePlan(..., host_free_layout=...)`
+    synthesizes crush (`s12`) and planar decal (`UV1`) directly from Forza geometry."""
     from dsfforza.formats.vehicle_mesh import child as vm_child
     from dsfforza.formats.vehicle_mesh import payload as vm_payload
 
@@ -2484,8 +2306,6 @@ def install_host_free_hierarchy(
     full_modl_e = vm_child(full_nonr, "MODL")
     ext_modl_e = vm_child(vm_child(exterior, "NONR"), "MODL")
     donor_upvh = vm_payload(stream, upvh_e)
-    donor_full_modl = vm_payload(stream, full_modl_e)
-    donor_ext_modl = vm_payload(stream, ext_modl_e)
     spool_id = struct.unpack_from("<I", donor_upvh, 0x14)[0]
 
     cache_key = (
@@ -2498,6 +2318,7 @@ def install_host_free_hierarchy(
         uid_prefix,
         exclude_sections,
         engine,
+        occupant_rig,
     )
     gen = retry_cache.get(cache_key) if retry_cache is not None else None
     if gen is None:
@@ -2518,8 +2339,8 @@ def install_host_free_hierarchy(
             retry_cache[cache_key] = gen
 
     upvh_e.payload = gen.upvh
-    full_modl_e.payload = _skeleton_with_donor_lods(gen, donor_full_modl, kind=0)
-    ext_modl_e.payload = _skeleton_with_donor_lods(gen, donor_ext_modl, kind=2)
+    full_modl_e.payload = build_modl_skeleton(gen, kind=0)
+    ext_modl_e.payload = build_modl_skeleton(gen, kind=2)
     if interior is not None:
         int_modl_e = vm_child(vm_child(interior, "NONR"), "MODL")
         donor_int_modl = vm_payload(stream, int_modl_e)
@@ -2527,7 +2348,6 @@ def install_host_free_hierarchy(
         extra = {1: needle_part} if needle_part is not None and needle_part > 0 else None
         int_modl_e.payload = _skeleton_with_donor_lods(gen, donor_int_modl, kind=1, extra_parts=extra)
 
-    _remap_donor_s9_by_role(stream, donor_upvh, gen, full, exterior, interior)
     r = gen.report
     log(
         f"host-free hierarchy: {r['records']} records ({r['body_class']}, {r['doors']} doors, "
