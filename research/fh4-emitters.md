@@ -457,28 +457,28 @@ In-game captures confirm:
 
 ### Remaining open items for `#926`
 
-* **Same-GUID `2019041490` turn controllers (PR 2)**: 19 additional cars
-  bind `Offset_RightTurnLightAmount` (`20`) / `Offset_LeftTurnLightAmount`
-  (`21`) through parameter hash `2019041490` rather than `423718142` /
-  `1227912096`.
 * **Active emitting rear/front glass (`R5`, PR 3)** (`glm_ch1_illuminatingglass*`
   and `gls_ch1glossopacityemissive` on `glass*`/`lens*` covers with nonzero
   emission, e.g. `ALF_GTA_65`, `ALF_4C_14`, `FER_F40Competizione_89`,
   `ASC_KZ1R_12`, Woody, Commodore, Hornet; plus `AUD_RS5_11` `lenslhl/rhl`
   `hl_hb` on `lighting_ch1normlite_ch1mask_wrad`): requires an independent
   transmissive + emissive cover pass and runtime FH4 blend/constant capture.
-* **Unbound `Offset_Null` (70) turn-signal ceiling (confirmed static)**:
-  after PR 1, `407` of `759` stock player cars lack an indicator assignment
-  (`0` bind `20`/`21` in `423718142` or `1227912096`; `323` bind `70`
-  [`Offset_Null`] on at least one exterior lamp/attachment draw, `292` on
-  an active `LIGHTING`/`EMISSIVE`/`GLASS_EMISSIVE_SHADERS` surface).
-  Excluding the `19` PR 2 `2019041490` cars leaves the **388-car** hard
-  ceiling where FH4 itself supplies no active turn-signal controller —
-  including `MAZ_RX7_90` (`68` draws at `70`, `0` at `20`/`21`),
+* **Unbound `Offset_Null` (70) turn-signal ceiling (confirmed static,
+  reconciled post-PR-2)**: after PR 2, `401` of `759` stock player cars lack
+  an indicator assignment (`0` bind an active `20`/`21` turn controller in
+  `423718142`, `1227912096` or same-GUID `2019041490`). Of those `401` cars,
+  `399` have no `20`/`21` binding anywhere on exterior lamp/attachment draws
+  (`318` bind `70` [`Offset_Null`] on at least one exterior draw, `316` on
+  `LIGHTING`/`EMISSIVE`/`GLASS_EMISSIVE_SHADERS`/`GLASS_TURN_SHADERS`; the
+  remaining `81` include pure track cars such as `VW_94_IDR_18`), and `2`
+  have `20`/`21` only with `EMISSIVE_ENABLED=False` (`MIN_CooperS_65` on
+  live `1227912096` `lighting_ch1normlitertint`, and `BEN_ContinentalSS_17` on
+  same-GUID `2019041490` `m_ch2normglossalphaemissive` 3-channel branch).
+  Example ceiling cars: `MAZ_RX7_90` (`68` draws at `70`, `0` at `20`/`21`),
   `SUB_Impreza22b_98` (`48` draws at `70`, `0` at `20`/`21`),
   `JAG_IPACE_18` (`14` draws at `70`, `0` at `20`/`21`),
   `CHE_BelAir_57` (`2` draws at `70`, `0` at `20`/`21`), and
-  `VW_94_IDR_18` (`0` draws at `70`, `0` at `20`/`21`, pure track car).
+  `VW_94_IDR_18` (`0` draws at `70`, `0` at `20`/`21`).
   Because `Offset_Null` (`70`) evaluates to `0` in FH4 and cannot identify
   a turn or side on its own, these cars cannot receive turn signals without
   inventing data outside Forza.
@@ -551,9 +551,9 @@ produces identically zero emission regardless of part name.
   active emitters on `POR_718CaymanGTS_18` (`taillightl/r` `gls_windsheild`
   at `1` and `blackGlass` at `0`) resolve to `reverse_light` and `tail_light`
   without per-car exceptions. Enforcing the same zero-emission proof on
-  `"bulb"` parts also removes `46` false-positive black `(0, 0, 0)` bulb
-  draws across `25` cars (e.g. `unlit`, `unl_incandescent_1`, and
-  `MER_190E_90` `gls_lightbulb_c`).
+  `"bulb"` parts also removes `46` unique (`137` LOD) false-positive black
+  `(0, 0, 0)` bulb draws across `25` cars (e.g. `unlit`,
+  `unl_incandescent_1`, and `MER_190E_90` `gls_lightbulb_c`).
 * **`R3` LEGO `gls_ch1glossopacityemissive_lego` (`fh4_lamps.py`)**:
   enable `gls_ch1glossopacityemissive_lego` under the identical
   `_glass_emissive_active` and non-cover checks, recovering `LEG_Senna_19`
@@ -617,3 +617,141 @@ In-game captures confirm:
 * `POR_718CaymanGTS_18` (`n3reverse` night reverse): white reverse strips inside both left and right taillights (`gls_windsheild`, controller `1`) now illuminate and cast white reverse light behind the car.
 * `BMW_Z4_19` (`n3reverse` night reverse): the centre lower diffuser lamp (`taillightchmsl`, controller `1`) now illuminates white in reverse gear instead of behaving as a stop lamp.
 * `ACU_NSX_16` (`12b` dark running vs `11b` dark headlights on the facing copy): only the lower DRL blade (`15` -> `drlwhite`) illuminates in running (`12b`), while the six Jewel-Eye main headlamp pods light independently in headlights (`11b`).
+
+## Same-GUID `2019041490` turn controllers and passive patterned sidemarker glass (#926 PR 2, confirmed static & runtime)
+
+### CBMP GUID identity & shader disassembly (`Shaders.zip`)
+
+Inspecting all `.shaderbin` `CBMP` tables in `media/_library/Shaders.zip`
+confirms that hash `2019041490` never appears as a CBMP hash itself (`0/49`
+lamp shaderbins). Instead, across all `759` FH4 stock player scenes, all
+`3,378` exterior draws carrying parameter `2019041490` store it as a `type == 4`
+uint32 in child `MaterialInstance` `MTPR` blobs with the **exact same 16-byte
+GUID** as `EMISSIVE_OFFSET` (`1227912096`) in the shader's `CBMP` table
+(`3,378/3,378` match `1227912096`, `0` match `423718142`):
+
+| Shader | CBMP `1227912096` reg | Shared 16-byte GUID | `200487307` (enable) | `2614023278` (colour) | `1866843633`, `325377669` (gains) |
+| --- | --- | --- | --- | --- | --- |
+| `m_ch2normglossalphaemissive` | `[12].x` | `3516e70c236a71439a087080b12fae74` | `[14].y` | `[3].rgb` | `[9].w`, `[10].x` |
+| `gls_ch1glossopacityemissive` | `[10].x` | `099da0c6c12e1b46986179f5815ad1ec` | `[12].z` | `[1].rgb` | `[8].w`, `[9].x` |
+| `glm_ch1_illuminatingglass` | `[9].x` | `f6ea70beeed40a48aca877c0da5f4f10` | `[10].w` | `[1].rgb` | `[7].w`, `[8].x` |
+
+In `m_ch2normglossalphaemissiveCarLightScenario.pc.pso` (lines 824–832):
+
+```text
+if_nz r8.y                                    ; 200487307 == True
+  mul r3.w, CB0[0][9].w, CB0[0][10].x         ; 1866843633 * 325377669
+  sample r4.w, r6.yzyy, T9[19].yzwx, S1[1]
+  mul r7.yzw, r4.wwww, CB0[0][3].xxyz         ; 2614023278
+  ushr r4.w, CB0[0][12].x, l(2)               ; 1227912096
+  and r5.w, l(3), CB0[0][12].x
+  dp4 r4.w, CB3[4][r4.w + 0].xyzw, icb[r5.w + 0].xyzw
+  mul r7.yzw, r4.wwww, r7.yyzw
+  mul r7.yzw, r3.wwww, r7.yyzw
+```
+
+When FH4 silenced exterior side-repeater/sidemarker indicators by writing `70`
+(`Offset_Null`) into `1227912096`, the original authored turn controller
+(`20` = `RightTurnLightAmount`, `21` = `LeftTurnLightAmount`) remained in the
+same-GUID `2019041490` entry.
+
+### Derived rules (`R4a`, `R4b`)
+
+* **`R4a` Same-GUID `2019041490` turn controllers (`fh4_lamps.py`)**:
+  unpack `type == 4` for `EMISSIVE_OFFSET_ALT = 2019041490` in `bind(ns)`.
+  On verified exterior turn assemblies (`EXTERIOR_TURN_KINDS` and
+  `GLASS_TURN_PARTS`), when live `EMISSIVE_OFFSET` (`1227912096`) is `70`
+  (`Offset_Null`), `EMISSIVE_OFFSET_ALT` is in `(20, 21)` with the **exact same
+  16-byte `guid`**, `EMISSIVE_ENABLED` is `True`, and scalar/glass emission is
+  strictly positive (matching `_glass_turn`, `_glass_emissive_active`, and
+  lines 824–832 of `m_ch2normglossalphaemissiveCarLightScenario.pc.pso`),
+  resolve the turn controller with strict side-suffix agreement (`21 -> l`,
+  `20 -> r`). Extend `EXTERIOR_SIDE` to match `wingmirrorsidemarker[lr]`
+  (`HON_CivicTypeR_07`, `CAD_XTSLimo_13`; `0` live-controller draws affected
+  across all `759` cars) and add `("fenders", "glassbumperfsidemarkerl/r")`
+  to `GLASS_TURN_PARTS` (`BMW_850CSi_96`). Artist-swapped bulbs
+  (`BMW_MCoupe_02` `bumperfsidemarkerl/rbulbs`), `EMISSIVE_ENABLED=False`
+  3-channel materials (`BEN_ContinentalSS_17`, `HOL_HSVGTS_11`,
+  `HON_CivicTypeR_07` `BumperR` bucket), black bulbs (`HON_CivicTypeR_07`
+  `BumperR` `(0, 0, 0)`), unsided `fenders` (`AST_DBS_09`), and passive
+  `gls_ch1glossopacityemissive` covers (`VW_GTIVR6_98`) all fail closed.
+* **`R4b` Passive patterned sidemarker glass (`fh4.py`)**:
+  extend `passive_pattern_lens()` from `lamp_cover(kind, part)` to
+  `lamp_cover(kind, part) or sidemarker_cover(kind, part)` while keeping both
+  switches (`PATTERN_MASK_ENABLED`, `EMISSIVE_ENABLED`) explicitly `False` and
+  `PATTERN_TINT` present. This converts opaque `dsf_trim_art` patterned
+  sidemarker covers (including `BMW_M5E39_03` `Fenders/glassfenderssidemarkerl`,
+  which directly sits over `R4a`'s newly bound fender repeaters) to
+  `detail_glass_fh4` without touching `Sheets.plan` or `ROLES` overrides.
+
+### 759-car roster replay (`81856feb` -> PR 2)
+
+Replaying all `759` stock player scenes across exterior `PrimaryLights`,
+`SecondaryLights`, `BumperF`, `BumperR`, `Fenders`, `Doors`, and `Platform`
+draws changes `189` draws across `20` cars (`0` draws on any other exterior
+part kind):
+
+* **`R4a`**: `122` draws on `10` cars — `6` newly unlocked L&R indicator cars
+  (`BMW_850CSi_96`, `BMW_M5E39_03`, `CIT_DS3Racing_11`, `HON_CivicTypeR_07`,
+  `MAZ_RX3_73`, `TOY_2000GT_69`, all `6` also entering "All four") plus `4`
+  cars that already had indicators gaining exterior side repeaters
+  (`BMW_MCoupe_02`, `CAD_XTSLimo_13`, `MIT_GTO_97`, `REN_Clio_03`). Every
+  changed triangle has strictly positive FH4 X on `l` (`21`) and strictly
+  negative FH4 X on `r` (`20`) (`0` side violations).
+* **`R4b`**: `67` opaque `dsf_trim_art` draws (`render_pass == 0x3c`) on `12`
+  cars (`BMW_M5E39_03`, `CHE_CorvetteZR1_70`, `HOL_HSVGTSR_96`,
+  `HOL_MonaroGTS_73`, `HOL_SandmanHQ_74`, `JEE_Cherokee_14`,
+  `JEE_Trackhawk_18`, `MCL_720S_18`, `MCL_720S_RETAIL_18`, `MCL_F1_93`,
+  `MIT_GTO_97`, `VW_GolfGTi16vMk2_92`). Regressions: `0`; passive-lens
+  conflicts: `0`.
+
+| Function on at least one source mesh | Before (`81856feb`) | After (PR 2) | Delta |
+| --- | ---: | ---: | ---: |
+| Head | 756 | 756 | 0 |
+| Tail | 753 | 753 | 0 |
+| Reverse | 595 | 595 | 0 |
+| Indicator (any indicator / DRL+ind) | 352 | 358 | +6 |
+| Both indicator sides (L and R) | 333 | 339 | +6 |
+| DRL + indicator (`slinlorange`/`slinrorange`) | 3 | 3 | 0 |
+| All four (head, tail, reverse, indicator) | 313 | 319 | +6 |
+| Fog | 223 | 223 | 0 |
+| Position (DRL) | 301 | 301 | 0 |
+| Passive lens | 748 | 748 | 0 (0 conflicts) |
+
+### Paired 6-car build, lint and offline render verification
+
+Paired host-free builds (`out/verify-926-pr2/{before,after}`, merged archives
+at `out/verify-926-pr2/merged/{before,after}/dngvehicles.sp`, all `12` spools
+passing `port_car.run_lint` with `0` problems):
+
+| Car | Spool | `vehc_digest` | Lamps before -> after | Missing functions before -> after | Offline `car_render.DARK` indicator px (L / R) |
+| --- | ---: | --- | --- | --- | --- |
+| `BMW_M5E39_03` | 1 | changed | 9 -> 11 | `['indicator']` -> `[]` | side: 0 -> 17 (L), 0 -> 16 (R); R4b clear glass |
+| `HON_CivicTypeR_07` | 2 | changed | 13 -> 15 | `['indicator']` -> `[]` | front3q: 0 -> 47 (L), 0 -> 47 (R) |
+| `TOY_2000GT_69` | 3 | changed | 10 -> 14 | `['indicator']` -> `[]` | front3q: 0 -> 243 (L), 0 -> 243 (R) |
+| `BMW_850CSi_96` | 4 | changed | 11 -> 13 | `['indicator']` -> `[]` | front3q: 0 -> 235 (L), 0 -> 235 (R) |
+| `CIT_DS3Racing_11` | 5 | changed | 11 -> 13 | `['indicator']` -> `[]` | front3q: 0 -> 1 (L), 0 -> 1 (R) (tiny bulb) |
+| `MAZ_MX5_16` (control) | 6 | identical | 13 -> 13 | `[]` -> `[]` | front/rear `max_pixel_diff = 0`; side 7 -> 7 |
+
+### Headless VM runtime verification (`confirmed runtime`)
+
+Run `.\tools\wsb\run-series.ps1 -Vm -Asi out\asi\dsfcars.asi -Lights -ProbeIds '1,2,3,4,5' -Palette 0 -ShotSeconds 3 -WaitSeconds 600` on `out/verify-926-pr2/merged/{before,after}/dngvehicles.sp`:
+
+* Before (`81856feb`): `vm1-20261226-155005` (`stage=finished`, `crashed=False`)
+* After (PR 2): `vm1-20261226-160229` (`stage=finished`, `crashed=False`)
+
+In-game captures confirm:
+* `TOY_2000GT_69` (facing copy, `16a`, `17b`, `18b`): lower front platform turn
+  markers remain dark before and illuminate strictly on the commanded left
+  (`16a`), right (`17b`), or both (`18b`) sides after.
+* `BMW_850CSi_96` (facing copy, `16b`, `17b`, `18b`): front fender bumper
+  `glassbumperfsidemarkerl/r` strips remain dark before and illuminate strictly
+  on the commanded left (`16b`), right (`17b`), or both (`18b`) sides after.
+* `HON_CivicTypeR_07` (facing copy, `16b`, `17b`, `18a`): wingmirror repeaters
+  (`Doors/wingmirrorsidemarkerl/r`) remain dark before and illuminate strictly
+  on the commanded left (`16b`), right (`17b`), or both (`18a`) sides after,
+  while inactive `BumperR` surfaces remain dark.
+* `BMW_M5E39_03`: `Fenders/glassfenderssidemarkerl` switches from opaque white
+  trim to clear transmissive glass (`R4b`), allowing the newly bound
+  `fenderssidemarkerl/r` repeaters (`R4a`) to illuminate cleanly through the
+  lens on the commanded side.

@@ -8,6 +8,10 @@ import struct
 LIGHT_OFFSET = 423718142
 LIGHT_MASK_ENABLED = 145932671  # normlite PS sets its indexed contribution to zero without the mask
 EMISSIVE_OFFSET = 1227912096
+# Alternate MTPR hash sharing the exact 16-byte CBMP GUID of EMISSIVE_OFFSET on
+# 3,378 exterior draws across the 759 FH4 player scenes (research/fh4-emitters.md,
+# #926 PR 2). Retains 20/21 turn controllers when EMISSIVE_OFFSET is set to 70.
+EMISSIVE_OFFSET_ALT = 2019041490
 EMISSIVE_ENABLED = 200487307
 # glm_ch1_illuminatingglass* and gls_ch1glossopacityemissive(_lego) CBMP.
 # See research/fh4-emitters.md.
@@ -72,7 +76,9 @@ SIDED = re.compile(r"(?:headlight|taillight|foglight)([lr])(?:bulbs?\d*)?")
 # Non-light exterior attachments that carry dedicated turn or reverse housings.
 EXTERIOR_TURN_KINDS = frozenset({"bumperf", "fenders", "doors", "platform"})
 EXTERIOR_REVERSE_KINDS = frozenset({"bumperr", "platform"})
-EXTERIOR_SIDE = re.compile(r"(?:(?:bumperf|fenders|body)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$")
+EXTERIOR_SIDE = re.compile(
+    r"(?:(?:bumperf|fenders|body|wingmirror)?sidemarker(?:custom)?|wingmirror)([lr])(?:bulbs?\d*)?$"
+)
 EXTERIOR_TURNS = {
     (21, "l"): "indicator_left",
     (20, "r"): "indicator_right",
@@ -85,6 +91,8 @@ GLASS_TURN_PARTS = {
     ("secondarylights", "glassrtl", 20): "indicator_right",
     ("platform", "glassbodysidemarkerl", 21): "indicator_left",
     ("platform", "glassbodysidemarkerr", 20): "indicator_right",
+    ("fenders", "glassbumperfsidemarkerl", 21): "indicator_left",
+    ("fenders", "glassbumperfsidemarkerr", 20): "indicator_right",
 }
 
 
@@ -95,7 +103,7 @@ def bind(ns):
 
     def deserialize(self, stream):
         original(self, stream)
-        if self.type == 4 and self.hash in (LIGHT_OFFSET, EMISSIVE_OFFSET):
+        if self.type == 4 and self.hash in (LIGHT_OFFSET, EMISSIVE_OFFSET, EMISSIVE_OFFSET_ALT):
             end = stream.tell()
             (self.value,) = struct.unpack("<I", stream[end - 4 : end])
 
@@ -120,24 +128,51 @@ def plate_light(part, name, shader, fields):
     )
 
 
+def _scalar_emission_positive(fields):
+    colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
+    return bool(
+        colour
+        and any(channel > 0 for channel in colour[:3])
+        and all((getattr(fields.get(key), "value", None) or 0) > 0 for key in GLASS_EMISSION_GAINS)
+    )
+
+
+def _emissive_offset(fields, *, allow_alt_turn=False, require_scalar_emission=False):
+    field = fields.get(EMISSIVE_OFFSET)
+    if getattr(field, "type", None) != 4:
+        return None
+    if allow_alt_turn and field.value == 70:
+        alt = fields.get(EMISSIVE_OFFSET_ALT)
+        guid = getattr(field, "guid", None)
+        if (
+            getattr(alt, "type", None) == 4
+            and alt.value in (20, 21)
+            and isinstance(guid, (bytes, bytearray))
+            and len(guid) == 16
+            and guid == getattr(alt, "guid", None)
+            and (not require_scalar_emission or _scalar_emission_positive(fields))
+        ):
+            return alt.value
+    return field.value
+
+
 def _glass_turn(kind, part, fields):
     # CarLightScenario PS multiplies T13.r (optionally times T8.r) on
     # glm_ch1_illuminatingglass_ch1mask, or T12[22] (no optional T8.r) on
     # glm_ch1_illuminatingglass, by [1].rgb, both gains and controller
-    # [10].x/[9].x on the scalar path. On the Isetta and 1953 Corvette these
-    # covers bind verified turn slots. Never infer from tint or 70 (Offset_Null).
-    index = fields.get(EMISSIVE_OFFSET)
-    colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
+    # [10].x/[9].x on the scalar path. On the Isetta, 1953 Corvette, 2000GT
+    # and 850CSi these covers bind verified turn slots (including same-GUID
+    # EMISSIVE_OFFSET_ALT when EMISSIVE_OFFSET is 70). Never infer from tint
+    # or 70 (Offset_Null) alone.
+    offset = _emissive_offset(fields, allow_alt_turn=True)
     if (
-        getattr(index, "type", None) != 4
+        offset is None
         or getattr(fields.get(EMISSIVE_ENABLED), "value", None) is not True
         or getattr(fields.get(GLASS_EMISSION_RGB_MAP), "value", None) is not False
-        or not colour
-        or not any(channel > 0 for channel in colour[:3])
-        or not all((getattr(fields.get(key), "value", None) or 0) > 0 for key in GLASS_EMISSION_GAINS)
+        or not _scalar_emission_positive(fields)
     ):
         return None
-    return GLASS_TURN_PARTS.get((kind.casefold(), part, index.value))
+    return GLASS_TURN_PARTS.get((kind.casefold(), part, offset))
 
 
 def _glass_emissive_active(fields):
@@ -162,21 +197,26 @@ def _glass_emissive_active(fields):
     return bool(colour and any(channel > 0 for channel in colour[:3]))
 
 
-def _active_offset(part, params):
+def _active_offset(part, params, *, allow_alt_turn=False):
     shader, fields = params.shader_name, params.parameters
     if shader in LIGHTING:
         if "normlite_" in shader and not getattr(fields.get(LIGHT_MASK_ENABLED), "value", False):
             return None
         field = fields.get(LIGHT_OFFSET)
-    elif shader in GLASS_EMISSIVE_SHADERS:
+        return field.value if field is not None and field.type == 4 else None
+    if shader in GLASS_EMISSIVE_SHADERS:
         if part.endswith(("glass", "covers")) or not _glass_emissive_active(fields):
             return None
-        field = fields.get(EMISSIVE_OFFSET)
-    elif shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
-        field = fields.get(EMISSIVE_OFFSET)
-    else:
-        return None
-    return field.value if field is not None and field.type == 4 else None
+        return _emissive_offset(fields, allow_alt_turn=allow_alt_turn)
+    if shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
+        # m_ch2normglossalphaemissiveCarLightScenario.pc.pso (L824-832) gates its
+        # [12].x branch by 200487307 and multiplies by [9].w * [10].x * [3].rgb.
+        return _emissive_offset(
+            fields,
+            allow_alt_turn=allow_alt_turn,
+            require_scalar_emission=shader == "m_ch2normglossalphaemissive",
+        )
+    return None
 
 
 def emitter(kind, part, name, params):
@@ -185,7 +225,8 @@ def emitter(kind, part, name, params):
         return turn
     if part.startswith(("glass", "lens", "damage")):
         return None
-    offset = _active_offset(part, params)
+    klow = kind.casefold()
+    offset = _active_offset(part, params, allow_alt_turn=klow in EXTERIOR_TURN_KINDS)
     if offset is None:
         return None
     if kind in ("PrimaryLights", "SecondaryLights"):
@@ -195,9 +236,8 @@ def emitter(kind, part, name, params):
         if (side := SIDED.fullmatch(part)) and (offset in (20, 21) or (offset == 70 and TURN.search(name))):
             return "indicator_left" if side[1] == "l" else "indicator_right"
         return (FRONT if kind == "PrimaryLights" else REAR).get(offset)
-    klow = kind.casefold()
     # Require controller side and part side suffix to agree (rejects
-    # artist-swapped fenders such as DOD_ChargerRT_69).
+    # artist-swapped fenders such as DOD_ChargerRT_69 and BMW_MCoupe_02).
     if (
         klow in EXTERIOR_TURN_KINDS
         and (side := EXTERIOR_SIDE.fullmatch(part))
