@@ -153,6 +153,23 @@ def test_split_exposed_keeps_source_but_leaves_unrelated_trim():
     assert tris == {id(other): 2}
 
 
+def test_bundled_engine_bay_replaces_the_low_engine_surface():
+    source = _model("engine")
+    source[1].materials = [SimpleNamespace(name="frame|enginebay_a")]
+    xyz = np.eye(3)
+    draws = []
+    with (
+        patch.object(fh4, "decode", return_value=(xyz, xyz, 0, np.arange(3))),
+        patch.object(vista, "swatch", return_value=(40, 20, 10)),
+    ):
+        vista.collect(SimpleNamespace(ns={}), [source], draws)
+    bay = SimpleNamespace(assembly="enginebay")
+    sections = [SimpleNamespace(subsections=[bay])]
+    owners = {"engine": (0, 0)}
+    assert vista.Replacement(owners, draws).separate(sections, {id(bay): 1}) == {id(bay): 1}
+    assert not vista.Replacement(owners, [_draw("engine")]).separate(sections, {id(bay): 1})
+
+
 def test_individual_panel_replaces_coarse_draw_after_intact_merge():
     builder = Builder(b"test")
     mat = b"material"

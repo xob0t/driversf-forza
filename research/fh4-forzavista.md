@@ -159,8 +159,17 @@ preserves the source marker through dataclass replacement. It creates
 no extra floor. Keep the coarse draws in the intact merge and remove
 their individual ranges only for replaced assemblies. Thus the
 Mustang's coarse enginebay and SLOD enginebay are mutually exclusive.
-A separately supplied engine can coexist with a different source
-assembly. Existing panel records and `DamagePlan._finish` supply
+
+On 60 cars the selected engine has no separate selected enginebay.
+All 60 have opaque root engine materials ending in `|enginebay_a`
+(803 draws). The Bel Air has `frame|enginebay_a` and
+`radiator|enginebay_a` among others. These are the bay bundled with
+the engine. Without this distinction the 15 LOD3 enginelow triangles
+in the separate driving enginebay hide all but the top of its air
+cleaner in a panel-off render. Replace the driving bay on this
+explicit suffix too. Preserve it on an engine without that evidence.
+
+Existing panel records and `DamagePlan._finish` supply
 s9, s12 and damage normals without adding box points. The exposed
 bay, boot and inner facing terms light the new vertices. They are
 never in body AO, hull, plate, backing or light planning, the distant
@@ -174,6 +183,34 @@ primitive limit. See [spool limits](spool-limits.md). FH4 uses the
 read size. On overflow retry once with the original driving geometry
 and exactly the same cockpit, calipers, rotors and LOD ladder position
 before any reduction. There is no fitted triangle cap.
+
+## Extraction dry run
+
+The local `out/dry.jsonl` has one row per player ZIP. Using the stock
+models above, decode positions, normals and indices, compact referenced
+vertices, resolve the material swatches and batch by assembly. All 759
+completed without an exception. 711 have eligible SLOD detail, 696
+have fixed draws, 539 have an engine or enginebay and 48 have no
+eligible draws. The 60 bundled bays count under engine. Counts overlap.
+No numbered LOD is added.
+
+| Selected assembly | Cars | Triangles | Vertices | Geometry bytes |
+| --- | ---: | ---: | ---: | ---: |
+| engine | 419 | 10,501,762 | 10,221,700 | 349,218,172 |
+| enginebay | 479 | 9,017,054 | 8,757,418 | 299,310,028 |
+| trunkbay | 584 | 3,925,153 | 3,662,173 | 126,091,762 |
+| hoodliner | 535 | 2,477,651 | 2,232,893 | 77,386,910 |
+| trunkliner | 485 | 1,460,029 | 1,346,598 | 46,464,918 |
+
+These are gross inputs to kind 0 before host availability, removal of
+driving draws, resource headers, alignment and budget retries. At 28
+bytes per vertex and six per triangle the total is 898,471,790 bytes
+for 27,381,649 triangles. Among the 711 cars the medians are 43,506
+triangles and 1,473,866 geometry bytes. POR_356RSREmory_60 has both
+maxima at 139,826 triangles and 4,664,624 bytes. Two assemblies needed
+two index batches and 2,500 fit one. The largest single source mesh
+uses 27,296 vertices. The private DDS payloads total 2,455,248 bytes
+and peak at 5,248 per car. Only paired builds measure net archive cost.
 
 ## Paired builds
 
@@ -220,4 +257,3 @@ front three-quarter, rear three-quarter, side, front and rear views.
 The local adapter supplied FH4 reports, the decoded scene and its atlas
 in place of the disc cache. The ordinary disc comparison in
 `out/rc/disc` reported one unchanged car.
-

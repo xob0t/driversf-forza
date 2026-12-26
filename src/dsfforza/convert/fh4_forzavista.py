@@ -41,6 +41,7 @@ class Draw:
     normals: np.ndarray
     indices: np.ndarray
     rgb: tuple[int, int, int]
+    bundled_bay: bool = False
 
 
 def model_assembly(model):
@@ -147,7 +148,10 @@ def collect(lib, parts, draws):
             continue
         xyz, nrm, _, indices = fh4.decode(model, mesh)
         used, local = np.unique(indices, return_inverse=True)
-        draws.append(Draw(name, xyz[used], nrm[used], local, swatch(lib.ns, mat)))
+        # Older SLOD engines include the bay in the same model. The material
+        # suffix identifies the source assembly, e.g. frame|enginebay_a.
+        bundled_bay = name == "engine" and mat.name.lower().endswith("|enginebay_a")
+        draws.append(Draw(name, xyz[used], nrm[used], local, swatch(lib.ns, mat), bundled_bay))
 
 
 def _split(draw):
@@ -159,7 +163,7 @@ def _split(draw):
     # handles DSF's separate 16-bit triangle count (split_scene_draws).
     for start in range(0, draw.indices.size, 0xFFFF):
         ids, local = np.unique(draw.indices[start : start + 0xFFFF], return_inverse=True)
-        yield Draw(draw.assembly, draw.positions[ids], draw.normals[ids], local, draw.rgb)
+        yield replace(draw, positions=draw.positions[ids], normals=draw.normals[ids], indices=local)
 
 
 def batches(draws):
@@ -251,7 +255,10 @@ class Replacement:
     coarse: set = field(default_factory=set)
 
     def separate(self, sections, triangles):
-        old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in self.owners}
+        replaced = set(self.owners)
+        if any(d.bundled_bay for d in self.draws):
+            replaced.add("enginebay")
+        old = {id(s) for sec in sections for s in sec.subsections if getattr(s, "assembly", None) in replaced}
         return {sid: triangles.pop(sid) for sid in old.intersection(triangles)}
 
     def install(self, damage, builder, panels, textures):
