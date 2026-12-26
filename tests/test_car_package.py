@@ -33,7 +33,7 @@ def vsct_record(car: int, name: bytes) -> bytes:
 
 class CarPackageTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.chnk = self.tmp / "car.chnk"
         with self.chnk.open("wb") as f:
             write_chunk(f, None, [vehc(1), vehc(None), vehc(None)])

@@ -12,6 +12,7 @@ uv run python -m tests sevenzip
 from __future__ import annotations
 
 import base64
+import contextlib
 import struct
 import tempfile
 import zlib
@@ -174,9 +175,8 @@ def test_the_pinned_driverng_hook_archive():
         assert len(list((Path(tmp) / "plugins" / "DriverNGHook").glob("*.lua"))) == 9
 
 
-def test_dsff_install_hands_install_ps1_a_folder():
-    """--hook-archive X.7z reaches install.ps1 unpacked, so its tar.exe never sees the .7z; a
-    folder holding plugins/DriverNGHook.asi is passed on as it is (and passes preflight)."""
+def test_install_cleans_up_only_the_hook_folder_it_unpacked():
+    """The extracted files live through installation. A supplied folder stays intact."""
     import io
 
     from dsfforza.build import install, install_display
@@ -194,15 +194,18 @@ def test_dsff_install_hands_install_ps1_a_folder():
             loader=lambda _game: "x.dll",
         )
 
-        def hook_files(given: Path):
+        def hook_files(given: Path, stack: contextlib.ExitStack):
             args = install.build_parser().parse_args(["--hook-archive", str(given), "--out", str(root / "b")])
             run = install.Run(args, install_display.PlainReporter(io.StringIO()), probes)
             run.game, run.record = root / "game", None
-            return run.hook_files()
+            return run.hook_files(stack)
 
-        hook, loader = hook_files(archive)
-        assert hook.is_dir() and loader is None
-        _assert_unpacked(hook)
-        assert hook_files(hook_dir) == (hook_dir, None)
+        with contextlib.ExitStack() as stack:
+            hook, loader = hook_files(archive, stack)
+            assert hook.is_dir() and loader is None
+            _assert_unpacked(hook)
+        assert not hook.exists()
+        with contextlib.ExitStack() as stack:
+            assert hook_files(hook_dir, stack) == (hook_dir, None)
         assert install.hook_source(hook_dir) and install.hook_source(archive)
         assert not install.hook_source(root) and not install.hook_source(root / "none.7z")

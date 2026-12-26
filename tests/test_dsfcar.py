@@ -89,7 +89,7 @@ def manifest(**over) -> dict:
 
 class DsfcarTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.sp = car_sp(self.tmp / "car.sp")
         self.images = {dsfcar.PICTURE: dds(), dsfcar.BADGE: png(58, 58), dsfcar.PLATE: png(98, 34)}
 
@@ -303,7 +303,7 @@ class PackBuilderVersionTest(unittest.TestCase):
     """dsfcar.pack / car_package pack populate source.builder without altering car.sp bytes."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.build = self.tmp / "build"
         (self.build / "work").mkdir(parents=True)
         # Synthetic vanilla archive with host 205's 3 VSCT records.

@@ -101,7 +101,7 @@ class PngTest(unittest.TestCase):
 
 class PlanTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         # A maker and a model DSF has; vanilla strings up to 700001, one of ours ("BMW").
         self.makes = {"NISSAN": (54, "ID:242768")}
         self.models = {("NISSAN", "370Z"): (10, "ID:240000")}
@@ -244,7 +244,7 @@ class EmblemTest(unittest.TestCase):
     def setUp(self):
         from dsfforza.build import dsfcar
 
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.game = self.tmp / "game"
         (self.game / "media").mkdir(parents=True)
         (self.game / car_gui.FONTS).write_bytes(b"fonts")
@@ -337,7 +337,7 @@ class VanillaFontEmblemTest(unittest.TestCase):
         emblem = gui_assets.picture_dds(gui_assets.forza_emblem_image(gui_assets.maker_badge("FORZA")))
         self.assertEqual(dsfcar.emblem_problems(emblem), [])
         self.assertIsNone(gui_assets.font_texture(VANILLA_FONTS, gui_assets.FORZA_LOGO_UID))
-        out = Path(tempfile.mkdtemp()) / "Fonts.fchunk"
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "Fonts.fchunk"
         gui_assets.add_glyphs(VANILLA_FONTS, out, {}, {gui_assets.FORZA_LOGO_UID: emblem})
         self.assertEqual(gui_assets.font_texture(out, gui_assets.FORZA_LOGO_UID), emblem)
         codes, has = car_gui.font_state(out)
@@ -350,7 +350,7 @@ class PictureRootLimitTest(unittest.TestCase):
     SPOI crashed the garage)."""
 
     def test_generate_passes_the_plugin_limit(self):
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         game = tmp / "game"
         (game / "media").mkdir(parents=True)
 
@@ -374,7 +374,7 @@ class MissingVehicleStatsTest(unittest.TestCase):
     (issue #544: every vanilla maker and model was taken for a new one)."""
 
     def test_generate_refuses(self):
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         game = tmp / "game"
         (game / "media").mkdir(parents=True)
         with (
@@ -401,8 +401,7 @@ class PictureSpoiTest(unittest.TestCase):
 
         with VANILLA_GUI.open("rb") as stream:
             self.vanilla = len(chnk.read_chunk(stream, 0).entries)
-        self.out = Path(tempfile.mkdtemp()) / "gui.sp"
-        self.addCleanup(lambda: self.out.unlink(missing_ok=True))
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gui.sp"
 
     def pictures(self, n):
         return {f"dsfforza_test_{i}": b"DDS " + bytes([i]) * 16 for i in range(n)}
@@ -436,7 +435,7 @@ class RuntimeGuiInjectionTest(unittest.TestCase):
     copying gui.sp, Fonts.fchunk and Locale/*/global.fchunk under dsfcars/generated/."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.game = self.tmp / "game"
         (self.game / "Install").mkdir(parents=True)
         (self.game / "media").mkdir(parents=True)
@@ -566,7 +565,7 @@ class MultiEmblemTest(unittest.TestCase):
     def setUp(self):
         from dsfforza.build import dsfcar
 
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.game = self.tmp / "game"
         (self.game / "media").mkdir(parents=True)
         (self.game / car_gui.FONTS).write_bytes(b"fonts")

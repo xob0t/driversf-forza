@@ -132,7 +132,7 @@ def plugin(game: Path, capabilities: str | None = "archive.packages archive.ids 
 
 class ManagerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.game = self.tmp / "game"
         env_patch = mock.patch.dict(
             os.environ, {car_manager.ARCHIVE_UID_CACHE_ENV: str(self.tmp / "archive-uids.json")}
