@@ -1,0 +1,120 @@
+"""The WebGL packet contract, using only synthetic geometry and car packages."""
+
+import json
+import struct
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from tests.test_car_compression import _make_plain_car_sp
+
+from dsfforza.build import car_compression
+from dsfforza.convert import trims
+from dsfforza.game import car_render as cr
+from dsfforza.game import model_preview
+
+
+def _scene() -> cr.Scene:
+    shared = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+    wheel = np.array([[[32, 64, 128, 255]]], dtype=np.uint8)
+    paint = cr.Paint((0.5, 0.25, 0.0), (0.125, 0.0, 0.25), power=7, bias=0.125, metallic=True)
+    materials = [
+        cr.Material("metallic", shared, np.array(paint.c2), packed=True, paint=paint),
+        cr.Material("trim", shared, np.ones(3), packed=True),
+        cr.Material("glass", None, np.zeros(3)),
+        cr.Material("lights", wheel, np.ones(3)),  # unused after visibility filtering
+        cr.Material("wheel", wheel, np.ones(3), alpha_test=True),
+    ]
+    mat = np.array([4, 0, 2, 1, 0], dtype=np.int32)
+    pos = np.arange(45, dtype=np.float32).reshape(-1, 3, 3) - 25
+    return cr.Scene(pos, -pos, pos[:, :, :2] / 4, pos[:, :, 2] / 64 + 0.5, mat, materials)
+
+
+def _unpack(packet: bytes) -> tuple[dict, bytes]:
+    (size,) = struct.unpack_from("<I", packet)
+    assert size % 4 == 0
+    header = packet[4 : 4 + size]
+    assert header.rstrip(b" ").endswith(b"}")
+    assert len(header) - len(header.rstrip(b" ")) < 4
+    return json.loads(header), packet[4 + size :]
+
+
+def test_model_preview_draw_ranges_and_texture_offsets():
+    scene = _scene()
+    with mock.patch.object(model_preview, "_load", return_value=scene):
+        header, payload = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    assert header["bounds"] == [[-25, -24, -23], [17, 18, 19]]
+    assert header["vertexCount"] == 15
+    draws = header["materials"]
+    assert [(m["kind"], m["first"], m["count"]) for m in draws] == [
+        ("metallic", 0, 6),
+        ("trim", 6, 3),
+        ("glass", 9, 3),
+        ("wheel", 12, 3),
+    ]
+    vertices = np.frombuffer(payload, "<f4", count=15 * 9).reshape(5, 3, 9)
+    for group, source in enumerate([1, 4, 3, 2, 0]):
+        np.testing.assert_array_equal(vertices[group, :, :3], scene.pos[source])
+        np.testing.assert_array_equal(vertices[group, :, 3:6], scene.nrm[source])
+        np.testing.assert_array_equal(vertices[group, :, 6:8], scene.uv[source])
+        np.testing.assert_array_equal(vertices[group, :, 8], scene.ao[source])
+    paint, trim, glass, wheel = draws
+    assert paint["colour"] == paint["paint"]["c2"] == [0.5, 0.25, 0.0]
+    assert paint["paint"]["c3"] == [0.125, 0.0, 0.25]
+    assert (paint["paint"]["power"], paint["paint"]["bias"]) == (7, 0.125)
+    assert paint["shading"] == asdict(cr.SHADING["metallic"])
+    assert paint["packed"] and trim["packed"] and not wheel["packed"]
+    assert wheel["alphaTest"] and not paint["alphaTest"]
+    assert trim["paint"] is None and glass["texture"] is None
+    end = vertices.nbytes
+    assert paint["texture"] == trim["texture"] == {"offset": end, "width": 3, "height": 2}
+    assert wheel["texture"] == {"offset": end + 24, "width": 1, "height": 1}
+    assert payload[end:] == bytes(range(24)) + bytes([32, 64, 128, 255])
+
+
+def test_model_preview_keeps_special_material_parameters():
+    scene = _scene()
+    paint, trim, glass, _, wheel = scene.materials
+    trim.kind = "trim_alpha"
+    trim.trim = trims.Surface(0, (1, 0, 0, 0), (1, 0.5, 0, 0), (0, 0, 0, 1), (0, 0, 0, 0), 1, 1)
+    glass.kind = "optics_refl"
+    glass.optics = cr.Optics("refl", fresnel_power=8)
+    wheel.kind = "textured"
+    wheel.decal = wheel.paint_blend = True
+    wheel.paint, wheel.program = paint.paint, "paint"
+    wheel.paint_scale = 0.75
+    with mock.patch.object(model_preview, "_load", return_value=scene):
+        header, _ = _unpack(model_preview.pack(Path("vanilla.sp"), Path("car.sp")))
+    _, grille, lens, decal = header["materials"]
+    assert grille["kind"] == "trim_alpha" and grille["trim"]["tint"] == [1, 0.5, 0, 0]
+    assert lens["kind"] == "optics_refl" and lens["optics"]["fresnel_power"] == 8
+    assert decal["decal"]["paint_blend"] and decal["decal"]["paint_scale"] == 0.75
+    assert decal["shading"] == asdict(cr.SHADING["metallic"])
+    wheel.shading = cr.Shading(1, 0.3, 0.75, 1, 0.5, 50, phong=True)
+    assert model_preview._material(wheel)["shading"] == asdict(wheel.shading)
+
+
+def test_model_preview_raw_and_dsfz_use_the_same_garage_scene():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        plain, _, vanilla = _make_plain_car_sp(root, model_id=413, with_names=True)
+        car = root / "car.sp"
+        packets = []
+        for source in (plain, car_compression.compress_car_sp(plain)):
+            car.write_bytes(source)
+
+            def load(archive, spool_id, *, interior, physical):
+                shared, chunk = archive
+                assert shared == vanilla and chunk.read_bytes() == plain
+                assert spool_id == 0 and not interior and not physical
+                return _scene()
+
+            with mock.patch.object(cr, "load_scene", side_effect=load) as loader:
+                packets.append(model_preview.pack(vanilla, car))
+            loader.assert_called_once()
+            chunk = loader.call_args.args[0][1]
+            assert chunk == car or not chunk.exists()
+            assert car.read_bytes() == source
+        assert packets[0] == packets[1]
