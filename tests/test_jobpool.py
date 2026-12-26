@@ -812,6 +812,59 @@ def test_should_yield_only_when_a_hold_is_blocked():
             cpu_hold.unlink()
 
 
+def test_pool_worker_yields_after_shrink_without_a_hold():
+    """Run the worker loop synchronously so the first task can switch on gentle mode."""
+    from queue import SimpleQueue
+    from unittest import mock
+
+    from dsfforza.build import gentle
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        _ram_check(),
+        mock.patch.object(os, "cpu_count", return_value=4),
+        mock.patch.object(gentle, "enabled", return_value=False) as enabled,
+    ):
+        folder = Path(tmp)
+        with jobpool.acquire("a", folder=folder), jobpool.acquire("b", folder=folder):
+            calls, results = SimpleQueue(), SimpleQueue()
+            calls.put((1, setattr, (enabled, "return_value", True), {}))
+            calls.put((2, jobpool.held, (), {}))
+            calls.put(None)
+            jobpool._pool_worker(0, "c", 0, folder, 0, None, (), calls, results, None)
+            assert results.get_nowait() == ("ready", 0)
+            assert results.get_nowait() == ("result", 1, True, None, True, 0)
+            assert calls.get_nowait()[0] == 2
+            assert jobpool.held() == 2
+
+
+def test_executor_does_not_replace_workers_above_a_reduced_limit():
+    """Deliver yield messages to the manager with work still queued."""
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(jobpool, "size", return_value=4) as limit:
+        ctx = mock.Mock()
+        ctx.Pipe.return_value = (mock.Mock(), mock.Mock())
+        pool = jobpool.PoolExecutor(4, "test", folder=Path(tmp), mp_context=ctx)
+        pool._pending.extend(range(8))
+        pool._maybe_spawn()
+        assert ctx.Process.call_count == 4
+        for wid in range(4):
+            pool._handle_message(("ready", wid))
+        pool._ready_idle = 0  # all four workers have an item in flight
+
+        limit.return_value = 2
+        for wid in (3, 2):
+            pool._handle_message(("result", wid, True, None, True, wid))
+            pool._maybe_spawn()
+        assert len(pool._workers) == 2 and not pool._starting
+        assert ctx.Process.call_count == 4
+
+        limit.return_value = 4
+        pool._maybe_spawn()
+        assert ctx.Process.call_count == 6 and len(pool._starting) == 2
+
+
 def test_executor_zero_respawns_when_no_hold_blocks():
     """With no blocking hold, PoolExecutor keeps workers persistent (zero respawns), runs the
     initializer once per worker, and supports multi-iterable map() with chunksize."""
@@ -957,6 +1010,23 @@ def test_executor_propagates_task_and_initializer_errors():
                 raise AssertionError("expected BrokenProcessPool")
 
 
+def test_can_reuse_obeys_gentle_limit_across_builds():
+    """One build holds slot 0. The other has only two workers but must give up slot 2."""
+    from unittest import mock
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        _ram_check(),
+        mock.patch.object(os, "cpu_count", return_value=4),
+        jobpool.acquire("other build", folder=Path(tmp), total=4),
+        jobpool.acquire("a", folder=Path(tmp), total=4) as low,
+        jobpool.acquire("b", folder=Path(tmp), total=4) as high,
+        mock.patch.dict(os.environ, {"DSFFORZA_GENTLE": "1"}),
+    ):
+        assert jobpool.can_reuse(low, "next")
+        assert not jobpool.can_reuse(high, "extra")
+
+
 def test_can_reuse_yields_when_another_pid_waits_in_queue():
     """#1071: _has_queue_waiters checks queue/*.lock (not .json) so persistent workers yield
     their slot to waiting processes."""
@@ -965,18 +1035,18 @@ def test_can_reuse_yields_when_another_pid_waits_in_queue():
         slot = jobpool.try_acquire("car1", folder=folder, total=2)
         assert slot is not None
         try:
-            assert jobpool.can_reuse(slot, "car2", running_count=1)
+            assert jobpool.can_reuse(slot, "car2")
             queue = folder / "queue"
             queue.mkdir(exist_ok=True)
             # Our own process's ticket (main or thread) and stray .json files do not force a yield.
             (queue / f"{os.getpid()}.lock").write_text("{}", encoding="utf-8")
             (queue / f"{os.getpid()}-12345.lock").write_text("{}", encoding="utf-8")
             (queue / "999999.json").write_text("{}", encoding="utf-8")
-            assert jobpool.can_reuse(slot, "car3", running_count=1)
+            assert jobpool.can_reuse(slot, "car3")
             # Another process's .lock ticket makes can_reuse() return False immediately.
             stale = queue / "999999.lock"
             stale.write_text("{}", encoding="utf-8")
-            assert not jobpool.can_reuse(slot, "car4", running_count=1)
+            assert not jobpool.can_reuse(slot, "car4")
         finally:
             slot.release()
         # A stale unlocked queue ticket is unlinked on try_acquire() so can_reuse() recovers,
@@ -987,7 +1057,7 @@ def test_can_reuse_yields_when_another_pid_waits_in_queue():
             assert not stale.exists()
             assert not jobpool._slot_busy(stale)
             assert not stale.exists()
-            assert jobpool.can_reuse(reacquired, "car5", running_count=1)
+            assert jobpool.can_reuse(reacquired, "car5")
         finally:
             reacquired.release()
 

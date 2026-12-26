@@ -548,6 +548,11 @@ class Slot:
     def __init__(self, path: Path | None, fd: int | None, label: str):
         self.path, self.fd, self.label = path, fd, label
 
+    def outside_pool(self) -> bool:
+        """After a shrink, only slot numbers below size() may start another item.
+        These numbers are shared across builds, unlike each build's worker count."""
+        return self.path is not None and int(self.path.stem.removeprefix("slot-")) >= size()
+
     def attach(self, pid: int, timeout: float = 30.0) -> bool:
         """Name the process that holds this slot's job's memory, when it is a child the holder
         started (port_batch's conversion workers and lint processes): budget() counts that
@@ -947,19 +952,17 @@ def _has_queue_waiters(folder: Path) -> bool:
         return False
 
 
-def can_reuse(slot: Slot, label: str, running_count: int) -> bool:
+def can_reuse(slot: Slot, label: str) -> bool:
     """Fast path for persistent workers reusing their already-attached slot on the next item.
 
     Returns False immediately whenever any hold exists, another process is waiting in queue/,
-    or pool capacity shrank (e.g. out/gentle enabled), falling back to release + try_acquire.
+    or the slot is outside the current pool size, falling back to release + try_acquire.
     """
     if slot.fd is None or slot.path is None:
         slot.label = label
         return True
     folder = slot.path.parent
-    if _has_hold_files(folder) or _has_queue_waiters(folder):
-        return False
-    if running_count > size():
+    if _has_hold_files(folder) or _has_queue_waiters(folder) or slot.outside_pool():
         return False
     return slot.relabel(label)
 
@@ -1085,8 +1088,8 @@ def _pool_worker(
     stop_event,
 ) -> None:
     """Worker process for PoolExecutor: takes a pool slot, runs `init(*initargs)` once, then
-    handles tasks until sentinel (None) or `should_yield(folder)` returns True (releasing its
-    slot and exiting cleanly so the OS reclaims its RAM for a waiting VM RAM hold, #618)."""
+    handles tasks until sentinel (None), the pool shrinks past its slot or a hold blocks
+    (releasing its slot and exiting so the OS reclaims its RAM for a waiting VM, #618)."""
     slot = acquire(label, ram, poll=poll, folder=folder, stop=stop_event)
     if slot is None:
         result_queue.put(("stopped", wid))
@@ -1117,7 +1120,7 @@ def _pool_worker(
             else:
                 ok, payload = True, res
             del item, fn, args, kwargs
-            yielding = should_yield(folder)
+            yielding = slot.outside_pool() or should_yield(folder)
             if yielding:
                 slot.release()
             _send_result(result_queue, work_id, ok=ok, payload=payload, yielding=yielding, wid=wid)
@@ -1129,9 +1132,8 @@ def _pool_worker(
 
 
 class PoolExecutor:
-    """Process pool whose workers hold a jobpool slot and stay persistent when no hold blocks
-    them (zero respawn overhead), but release their slot and exit between items whenever
-    `should_yield()` is True (a waiting VM RAM hold or excess CPU hold, #618).
+    """Process pool whose workers keep their slot between items unless the pool shrinks past
+    it or `should_yield()` is True (a waiting VM RAM hold or excess CPU hold, #618).
 
     Replacement workers are only spawned when pending tasks remain and `_can_grant()` allows
     them (never spawning idle workers against a blocking hold and never deadlocking on shutdown
@@ -1328,6 +1330,10 @@ class PoolExecutor:
             need = len(self._pending) - self._ready_idle - len(self._starting)
             room = self._max_workers - len(self._workers)
             want = min(need, room)
+        # Don't replace workers that just yielded an out-of-range slot with
+        # processes that would sit in acquire() until the pool grows again.
+        if want > 0 and self._folder is not None:
+            want = min(want, size() - len(self._workers))
         if want <= 0:
             return False
         if self._folder is not None and _has_hold_files(self._folder):
@@ -1474,9 +1480,8 @@ def executor(
     **kwargs,
 ) -> PoolExecutor:
     """A process pool of up to `jobs` processes, each holding a pool slot while active:
-    processes stay persistent with zero respawn overhead when no hold blocks them, and
-    release their slot and exit between items when `should_yield()` is True (a waiting VM
-    RAM hold or excess CPU hold, #618). Not with max_tasks_per_child (on_slot instead)."""
+    workers release their slot and exit between items if the pool shrinks past their slot
+    or a VM hold blocks (#618). Not with max_tasks_per_child (on_slot instead)."""
     if kwargs.get("max_tasks_per_child"):
         raise ValueError("jobpool.executor: a slot per process; with max_tasks_per_child use on_slot")
     if kwargs:
