@@ -2166,6 +2166,16 @@ reduced the angular size on 23 cars and forced `AUD_2_R10_08` into the
 under-HUD fallback, overlapping the vanilla 16:9 HUD at **both** endpoints.
 The shipped solver therefore checks only the two vanilla projections.
 
+**Cache-only build check.** `port_batch.common` calls `fm4_dlc.disable()`
+in this mode. The merged database still supplies DLC car data, but
+`handling_dsf.ranked_hosts` sees the disc-only default database. Travel
+changes for 56/719 cars, including two pods. `AUD_2_R15_11` (200 → 175 mm)
+keeps its placement. `HON_33_Lola_11` (150 → 175 mm) now needs a 20.2 × 19.8 mm
+screen. At speed the solver bezel clears by 0.14 px (was −328.40 px),
+the packed inset rim by 1.61 px and the live display by 28 px. The near
+margin goes from −6.48 to +58.23 mm. The same five placements change and
+all 31 clear both vanilla HUDs with either donor ranking.
+
 **Confirmed-runtime, 16:9.** `AST_6_AMRLola_11` in DriverEye with HUD,
 Ocean runs `ocean-20261226-222746` and `ocean-20261226-223507`, held at
 0, 85 and 165 mph by the probe. At the highest setting the right edge of
