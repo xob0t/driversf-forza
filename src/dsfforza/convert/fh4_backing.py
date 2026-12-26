@@ -53,7 +53,7 @@ def _pieces(xyz, indices):
             yield np.asarray(tris), [(a, b) for a, b in edges if (b, a) not in unique]
 
 
-def _contacts(body, subs, lod, pieces, *, keep_open):
+def _contacts(body, subs, lod, pieces):
     allowed = {"body_fh4", "dsf_trim_art", "chrome"}
     wanted = {(a, b) for _, edges in pieces for a, b in edges}
     wanted |= {(b, a) for a, b in wanted}
@@ -73,40 +73,50 @@ def _contacts(body, subs, lod, pieces, *, keep_open):
             other = links.get((b, a), ())
             if (a, b) in links or len(other) > 1 or (other and other[0][0].material not in allowed):
                 break
-            if other:
-                hits.extend(other)
-            elif keep_open:
-                hits.append(None)
+            hits.append(other[0] if other else None)
         else:
             if hits:
                 yield i, hits
 
 
 def _closed_trim(pieces, contacts, painted):
-    """Each index component needs its own trim and painted-return contacts.
-    Test adjacent trim pieces together so an unowned seam vetoes both."""
+    """Build watertight seam-connected groups over all non-painted components
+    (including 0-contact seam-only bridges and multi-hop chains) anchored to at
+    least one painted return along whole reversed edges."""
     from dsfforza.convert.damage.parts import part_components
 
     trim = [i for i in contacts if i not in painted]
     if not trim:
         return
-    neighbours = {edge: i for i, (_, edges) in enumerate(pieces) for edge in edges}
+    seams = {i: [e for e, hit in zip(pieces[i][1], contacts[i], strict=True) if hit is None] for i in trim}
+    painted_open = Counter()
+    painted_owner = {}
+    for i in painted:
+        for e, hit in zip(pieces[i][1], contacts[i], strict=True):
+            if hit is None:
+                painted_open[e] += 1
+                painted_owner[e] = i
+
     # Only share a vote along a whole edge, never at a common point.
-    keys = [[frozenset(edge) for edge in pieces[i][1]] for i in trim]
+    keys = [[frozenset(edge) for edge in seams[i]] for i in trim]
     groups = defaultdict(list)
     for i, group in zip(trim, part_components(keys), strict=True):
         groups[group].append(i)
     for group in groups.values():
+        counts = Counter(e for i in group for e in seams[i])
         anchors = set()
-        for i in group:
-            edges = pieces[i][1]
-            adjacent = [neighbours[b, a] for a, b in edges if (b, a) in neighbours]
-            returns = painted.intersection(adjacent)
-            if not returns or len(edges) != len(contacts[i]) + len(adjacent) or set(adjacent).difference(contacts):
+        for (a, b), n in counts.items():
+            if n != 1:
                 break
-            anchors.update(returns)
+            if counts[b, a] == 1 and not painted_open[b, a]:
+                continue
+            if counts[b, a] == 0 and painted_open[b, a] == 1:
+                anchors.add(painted_owner[b, a])
+            else:
+                break
         else:
-            yield group, anchors
+            if anchors:
+                yield group, anchors
 
 
 def _source_edges(model, meshes, lod, wanted):
@@ -128,23 +138,32 @@ def _source_edges(model, meshes, lod, wanted):
                     yield edge, part, mat, mesh.render_pass
 
 
-def _platform_trim(model, meshes, lod, pieces, contacts, painted):
+def _platform_trim(model, meshes, lod, xyz, pieces, contacts, painted):
     groups = list(_closed_trim(pieces, contacts, painted))
     if not groups:
         return
     needed = {i for group, anchors in groups for i in (*group, *anchors)}
-    wanted = {e for i in needed for e in pieces[i][1]}
+    group_pieces = {i for group, _ in groups for i in group}
+    all_edges = {
+        i: [edge for tri in xyz[pieces[i][0]].tolist() for edge in _edges(tuple(map(tuple, tri)))] for i in group_pieces
+    }
+    wanted = {e for i in needed for e in pieces[i][1]} | {e for es in all_edges.values() for e in es}
     wanted |= {(b, a) for a, b in wanted}
     counts = Counter(edge for edge, _, _, _ in _source_edges(model, meshes, lod, wanted))
     borders = {e for _, edges in pieces for e in edges}
     valid = set()
     for i in needed:
+        if i in group_pieces:
+            if all(counts[a, b] == 1 and counts[b, a] == 1 for a, b in all_edges[i]):
+                valid.add(i)
+            continue
         edges = pieces[i][1]
         # A paint return can have free edges. No extra face may meet
         # even those edges if we use the return as a trim anchor.
         if any(counts[a, b] != 1 or counts[b, a] > 1 for a, b in edges):
             continue
-        expected = len(contacts[i]) + sum((b, a) in borders for a, b in edges)
+        direct = sum(hit is not None for hit in contacts[i])
+        expected = direct + sum((b, a) in borders for a, b in edges)
         if sum(counts[b, a] for a, b in edges) == expected:
             valid.add(i)
     for group, anchors in groups:
@@ -152,20 +171,106 @@ def _platform_trim(model, meshes, lod, pieces, contacts, painted):
             continue
         # All original trim and paint neighbours must vote for the same
         # chassis panel. Keep the split vertices and the original winding.
-        hits = [hit for i in (*group, *anchors) for hit in contacts[i]]
+        hits = [hit for i in (*group, *anchors) for hit in contacts[i] if hit is not None]
         yield np.vstack([pieces[i][0] for i in group]), hits
 
 
-def _return_groups(pieces, contacts):
+def _attachment_unpaired(model, meshes, lod):
+    """Count all directed edges across selected meshes of this attachment at lod
+    and return unpaired adjacency (counts[u, v] == 1 and counts[v, u] == 0)."""
+    from dsfforza.convert import fh4
+
+    counts = Counter()
+    for mesh, _, _, lods, _ in meshes:
+        if lod not in lods:
+            continue
+        xyz, _, _, indices = fh4.decode(model, mesh)
+        points = list(map(tuple, xyz.tolist()))
+        for tri in indices.reshape(-1, 3).tolist():
+            for a, b in _edges(tri):
+                counts[points[a], points[b]] += 1
+    out_edges = defaultdict(list)
+    in_edges = defaultdict(list)
+    for (u, v), n in counts.items():
+        if n == 1 and counts[v, u] == 0:
+            out_edges[u].append(v)
+            in_edges[v].append(u)
+    return counts, out_edges, in_edges
+
+
+def _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts):
+    """Resolve unpaired backing edges (a, b) with a unique 2-hop unpaired skin path
+    (b -> mid -> a) where unpaired_deg(mid) == (1, 1)."""
+    open_edges = {e for i, hits in contacts.items() for e, hit in zip(pieces[i][1], hits, strict=True) if hit is None}
+    candidates = {(a, b) for a, b in open_edges if (b, a) not in open_edges}
+    if not candidates:
+        return {}
+    all_counts, out_edges, in_edges = _attachment_unpaired(model, meshes, lod)
+    raw = {}
+    for a, b in candidates:
+        if all_counts[a, b] != 1 or all_counts[b, a] != 0:
+            continue
+        mids = [
+            mid
+            for mid in out_edges.get(b, ())
+            if a in out_edges.get(mid, ()) and len(in_edges[mid]) == 1 and len(out_edges[mid]) == 1
+        ]
+        if len(mids) == 1:
+            raw[a, b] = mids[0]
+    if not raw:
+        return {}
+
+    needed = {edge for (a, b), mid in raw.items() for edge in ((b, mid), (mid, a))}
+    links = defaultdict(list)
+    pool = body.lod_vertices
+    for sub in body.subsections[first:]:
+        if sub.lod != lod:
+            continue
+        for k, tri in enumerate(sub.tri_array().tolist()):
+            for u, v in _edges(tri):
+                edge = pool[u].position, pool[v].position
+                if edge in needed:
+                    links[edge].append((sub, k))
+    _, source = _return_source(kind, model, meshes, lod, needed | {(v, u) for u, v in needed})
+    bridges = {}
+    for (a, b), mid in raw.items():
+        e1, e2 = (b, mid), (mid, a)
+        h1, h2 = links.get(e1, ()), links.get(e2, ())
+        s1, s2 = source.get(e1), source.get(e2)
+        if (
+            len(h1) == 1
+            and len(h2) == 1
+            and s1
+            and s2
+            and s1[0] == h1[0][0].material in RETURN_MATERIALS
+            and s2[0] == h2[0][0].material in RETURN_MATERIALS
+        ):
+            bridges[a, b] = (h1[0], h2[0], s1, s2)
+    return bridges
+
+
+def _return_groups(pieces, contacts, bridges=None):
     """Close whole groups across split edges of one lining draw."""
     from dsfforza.convert.damage.parts import part_components
 
+    bridges = bridges or {}
     seams = {}
+    piece_mats = {}
     for i, hits in contacts.items():
-        materials = {hit[0].material for hit in hits if hit}
-        if not materials or not materials <= RETURN_MATERIALS:
+        mats = set()
+        piece_seams = []
+        for edge, hit in zip(pieces[i][1], hits, strict=True):
+            if hit is not None:
+                mats.add(hit[0].material)
+            elif edge in bridges:
+                h1, h2, _, _ = bridges[edge]
+                mats.update((h1[0].material, h2[0].material))
+            else:
+                piece_seams.append(edge)
+        if not mats <= RETURN_MATERIALS:
             continue
-        seams[i] = [e for e, hit in zip(pieces[i][1], hits, strict=True) if hit is None]
+        seams[i] = piece_seams
+        piece_mats[i] = mats
 
     # Connect across a whole edge, then check direction and multiplicity
     # before accepting any member. A free or repeated edge vetoes the group.
@@ -175,7 +280,7 @@ def _return_groups(pieces, contacts):
         groups[group].append(i)
     # Keep the draw order of closed pieces and previously supported pairs.
     for group in sorted(groups.values(), key=lambda members: members[-1]):
-        if {hit[0].material for i in group for hit in contacts[i] if hit} != RETURN_MATERIALS:
+        if {mat for i in group for mat in piece_mats[i]} != RETURN_MATERIALS:
             continue
         counts = Counter(edge for i in group for edge in seams[i])
         if all(n == 1 and counts[b, a] == 1 for (a, b), n in counts.items()):
@@ -195,8 +300,11 @@ def _anchored_islands(edges, anchors, required=None):
     for tri, group in zip(triangles, part_components(keys), strict=True):
         votes = materials[group]
         for edge in tri:
-            if edge in anchors:
-                votes.add(anchors[edge])
+            if (val := anchors.get(edge)) is not None:
+                if isinstance(val, str):
+                    votes.add(val)
+                else:
+                    votes.update(val)
     return all(votes == required if required else bool(votes) for votes in materials.values())
 
 
@@ -231,12 +339,37 @@ def _return_source(kind, model, meshes, lod, wanted):
     return counts, source
 
 
-def _closed_returns(kind, model, meshes, lod, xyz, pieces, contacts, painted):
+def _group_boundary(group, pieces, contacts, source, bridges):
+    """Collect verified boundary votes, per-edge anchors and pieces with external contacts."""
+    anchors = {}
+    votes = []
+    has_external = set()
+    for i in group:
+        for edge, hit in zip(pieces[i][1], contacts[i], strict=True):
+            if hit is not None:
+                has_external.add(i)
+                rev = edge[::-1]
+                if rev not in source or source[rev][0] != hit[0].material:
+                    return None
+                votes.append(hit)
+                if name := source[rev][1]:
+                    anchors[edge] = name
+            elif edge in bridges:
+                has_external.add(i)
+                h1, h2, s1, s2 = bridges[edge]
+                votes.extend((h1, h2))
+                if names := {name for name in (s1[1], s2[1]) if name}:
+                    anchors[edge] = names
+    return anchors, votes, has_external
+
+
+def _closed_returns(kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted):
     """Close the whole return before adding any still missing pieces."""
     required = {"paint", "frame"}
     if kind.casefold() == "fenders":
         required.add("undercarriage")
-    groups = list(_return_groups(pieces, contacts))
+    bridges = _t_junction_bridges(kind, model, meshes, body, first, lod, pieces, contacts)
+    groups = list(_return_groups(pieces, contacts, bridges))
     if not groups:
         return
     # Check every split and internal edge. An extra incidence anywhere
@@ -250,24 +383,23 @@ def _closed_returns(kind, model, meshes, lod, xyz, pieces, contacts, painted):
     wanted |= {(b, a) for a, b in wanted}
     counts, source = _return_source(kind, model, meshes, lod, wanted)
     for group in groups:
-        if any(counts[a, b] != 1 or counts[b, a] != 1 for i in group for a, b in edges[i]):
+        if any(
+            counts[a, b] != 1 or counts[b, a] != (0 if (a, b) in bridges else 1) for i in group for a, b in edges[i]
+        ):
             continue
-        # Only the verified seams lack contacts. Source incidence above
-        # guarantees that each directed boundary edge occurs exactly once.
-        boundary = {
-            edge: hit for i in group for edge, hit in zip(pieces[i][1], contacts[i], strict=True) if hit is not None
-        }
-        if not all((b, a) in source and source[b, a][0] == sub.material for (a, b), (sub, _) in boundary.items()):
+        resolved = _group_boundary(group, pieces, contacts, source, bridges)
+        if resolved is None:
             continue
-        # Every island has direct anchor contacts. Split returns can separate
-        # across materials, so check the full perimeter again after joining.
-        anchors = {e: name for e in boundary if (name := source[e[::-1]][1])}
-        if not all(_anchored_islands(edges[i], anchors) for i in group):
+        anchors, votes, has_external = resolved
+        # Every piece with external boundary edges anchors every island directly;
+        # seam-enclosed 0-external-edge bridges rely on the full-group closure below.
+        if not all(_anchored_islands(edges[i], anchors) for i in group if i in has_external):
             continue
         if not _anchored_islands([e for i in group for e in edges[i]], anchors, required):
             continue
         # Existing paint-only pieces still vote on the owner. Never draw them twice.
-        yield np.vstack([pieces[i][0] for i in group if i not in painted]), list(boundary.values())
+        if missing := [pieces[i][0] for i in group if i not in painted]:
+            yield np.vstack(missing), votes
 
 
 def bumper_panel(panels, role):
@@ -331,7 +463,7 @@ def collect(kind, model, mask, body, first):
         xyz, normals, _, indices = fh4.decode(model, mesh)
         pieces = list(_pieces(xyz, indices))
         for lod in lods:
-            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces, keep_open=not platform))
+            contacts = dict(_contacts(body, body.subsections[first:], lod, pieces))
             painted = set()
             if not bumper:
                 for i, hits in contacts.items():
@@ -341,11 +473,13 @@ def collect(kind, model, mask, body, first):
                         painted.add(i)
                         yield Backing(lod, xyz, normals, pieces[i][0], colour, direct, CHASSIS if platform else None)
             if platform:
-                for tris, hits in _platform_trim(model, meshes, lod, pieces, contacts, painted):
+                for tris, hits in _platform_trim(model, meshes, lod, xyz, pieces, contacts, painted):
                     yield Backing(lod, xyz, normals, tris, colour, hits, CHASSIS)
             else:
                 role = BUMPER_ROLES.get(kind, FRONT_STRUCTURE)
-                for tris, hits in _closed_returns(kind, model, meshes, lod, xyz, pieces, contacts, painted):
+                for tris, hits in _closed_returns(
+                    kind, model, meshes, body, first, lod, xyz, pieces, contacts, painted
+                ):
                     yield Backing(lod, xyz, normals, tris, colour, hits, role)
 
 
