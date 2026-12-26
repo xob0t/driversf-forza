@@ -362,17 +362,18 @@
       </header>
       <div class="model-stage"><p role="status"></p></div>
       <div class="model-toolbar" hidden>
+        <section class="model-colours" aria-label="Paint palette" hidden>
+          <div class="model-paint-info">
+            <strong>Paint colour</strong>
+            <span class="model-colour" aria-live="polite"></span>
+          </div>
+          <div class="model-swatches" role="radiogroup" aria-label="Paint colour"></div>
+        </section>
         <div role="group" aria-label="Camera position">
           <button data-camera="front">Front</button>
           <button data-camera="side">Side</button>
           <button data-camera="rear">Rear</button>
           <button data-camera="top">Top</button>
-        </div>
-        <div role="group" class="model-colours" aria-label="Paint colour" hidden>
-          <button data-colour="-1" aria-label="Previous colour" title="Previous colour ([)">&lsaquo;</button>
-          <span class="model-swatch" aria-hidden="true"></span>
-          <span class="model-colour" aria-live="polite"></span>
-          <button data-colour="1" aria-label="Next colour" title="Next colour (])">&rsaquo;</button>
         </div>
         <div role="group" aria-label="Inspection tools">
           <button data-camera="wire" aria-pressed="false">Wireframe</button>

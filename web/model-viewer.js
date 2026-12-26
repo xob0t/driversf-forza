@@ -39,20 +39,41 @@ function controls(canvas, dialog, renderer, signal) {
     redraw();
   }
   const colours = dialog.querySelector(".model-colours");
+  const panel = colours.querySelector(".model-swatches");
   const { swatches } = renderer;
-  colours.hidden = swatches.length < 2;
-  function cycle(delta) {
-    const count = swatches.length;
-    if (count < 2) return;
-    view.colour = (view.colour + count + delta) % count;
-    colours.querySelector(".model-swatch").style.backgroundColor = `rgb(${swatches[view.colour].join(",")})`;
-    colours.querySelector(".model-colour").textContent = `Colour ${view.colour + 1} / ${count}`;
+  colours.hidden = !swatches.length;
+  panel.replaceChildren();
+  panel.scrollTop = 0;
+  const finish = i => swatches[i].metallic ? "Metallic" : "Solid";
+  function selectColour(i) {
+    view.colour = i;
+    const input = panel.children[i];
+    input.checked = true;
+    // Keep keyboard selection visible within a large palette, without
+    // scrolling the dialog or moving focus off the canvas.
+    if (input.offsetTop < panel.scrollTop) panel.scrollTop = input.offsetTop;
+    const bottom = input.offsetTop + input.offsetHeight;
+    if (bottom > panel.scrollTop + panel.clientHeight) panel.scrollTop = bottom - panel.clientHeight;
+    colours.querySelector(".model-colour").textContent = `${i + 1} / ${swatches.length} · ${finish(i)}`;
     redraw();
   }
-  colours.querySelectorAll("[data-colour]").forEach(button => {
-    button.addEventListener("click", () => cycle(Number(button.dataset.colour)), { signal });
+  swatches.forEach(({ rgb, metallic }, i) => {
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "model-paint";
+    input.value = String(i);
+    input.title = `Colour ${i + 1} · ${finish(i)}`;
+    input.setAttribute("aria-label", input.title);
+    input.classList.toggle("metallic", metallic);
+    input.style.backgroundColor = `rgb(${rgb.join(",")})`;
+    input.addEventListener("change", () => selectColour(i), { signal });
+    panel.append(input);
   });
-  cycle(0);
+  if (swatches.length) selectColour(0);
+  function cycle(delta) {
+    const count = swatches.length;
+    if (count > 1) selectColour((view.colour + count + delta) % count);
+  }
   function action(name) {
     if (name === "in") return zoom(1.25);
     if (name === "out") return zoom(1 / 1.25);
