@@ -535,3 +535,13 @@ the Alfa 8C and Viper). There is no live
 lighting state, vehicle damage, driver, separate cockpit model or world
 reflection capture. Use [the Windows replay](headless.md) for a
 same-frame comparison with the game.
+
+**Unlit inspection.** Show the shader's decoded linear base through the
+sRGB transfer function alone. For paint use the swatch pigment `c2` at
+all angles. Keep the packed texture masks, decal blending, alpha tests
+and trim opacity. Exclude the sky term, lighting, highlights, studio
+grade and lens reflection pass. Glass keeps the same transmission as
+face-on studio glass (`Shading.f0` and the green channel of `GLASS_TINT`).
+Lens multiplication keeps the sRGB power approximation without studio
+gamma. This is a viewer diagnostic. Shading baked into texture pixels
+remains visible.

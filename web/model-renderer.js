@@ -82,7 +82,7 @@ uniform vec3 right, eye, colour, tint2, tint3, inkTint;
 uniform vec4 response; // diffuse, f0, reflection, gloss
 uniform vec2 specular, pigment, decalScale;
 uniform bool textured, chassis, packedMap, chrome, decal, blendPaint, glass, wire;
-uniform bool trimAlpha, tintByAlpha;
+uniform bool trimAlpha, tintByAlpha, unlit;
 uniform int lens;
 uniform vec3 lensScale, lensBias;
 uniform vec4 lensFresnel;
@@ -93,9 +93,11 @@ out vec4 pixel;
 vec3 linearRGB(vec3 s) {
   return mix(pow((s+0.055)/1.055,vec3(2.4)),s/12.92,lessThanEqual(s,vec3(0.04045)));
 }
-vec3 display(vec3 rgb) {
-  vec3 x = pow(clamp(rgb * vec3(1.3175,1,0.68),0.0,1.0),vec3(1.25));
+vec3 srgb(vec3 x) {
   return mix(1.055*pow(x,vec3(1.0/2.4))-0.055,12.92*x,lessThanEqual(x,vec3(0.0031308)));
+}
+vec3 display(vec3 rgb) {
+  return srgb(pow(clamp(rgb * vec3(1.3175,1,0.68),0.0,1.0),vec3(1.25)));
 }
 // NumPy evaluates the constant term x**0 as 1 even at x=0. GLSL
 // leaves pow(0,0) undefined for materials with a zero exponent.
@@ -114,7 +116,8 @@ void main() {
   vec3 n = normalize(N), r = normalize(ray);
   if (dot(n,r)>0.0) n = -n;
   float grazing = clamp(1.0+dot(n,r),0.0,1.0);
-  vec3 paint = mix(tint2,tint3,mix(pigment.y,1.0,materialPower(grazing,pigment.x)));
+  // Unlit inspection uses the same fixed pigment as the palette swatch.
+  vec3 paint = unlit ? tint2 : mix(tint2,tint3,mix(pigment.y,1.0,materialPower(grazing,pigment.x)));
   vec3 base = colour;
   if (chassis) base = paint;
   if (textured) {
@@ -128,7 +131,7 @@ void main() {
   }
   vec3 key = normalize(-0.5*right + vec3(0,0.55,0) + 0.55*eye);
   float occ = clamp(ao,0.0,1.0), direct = 1.0 + 0.66*(occ-1.0);
-  float f = mix(response.y,1.0,pow(grazing,5.0));
+  float f = unlit ? response.y : mix(response.y,1.0,pow(grazing,5.0));
   float spec = 1.6562 * specular.x * materialPower(max(dot(n,normalize(key-r)),0.0),specular.y);
   vec3 diffuse = base * (0.4*(1.0+n.y)*0.5*occ + 1.15*max(dot(n,key),0.0)*direct);
   vec3 env = environment(normalize(mix(n,reflect(r,n),response.w)));
@@ -142,14 +145,21 @@ void main() {
   if (trimAlpha) alpha = t.a;
   // The glass reflection is additive. Dividing by alpha here would
   // clip highlights before blending on the fixed-point canvas.
-  vec3 rgb = glass ? display(env*refl+spec) : display(light);
+  vec3 rgb;
+  if (unlit) {
+    // Show the decoded linear base in sRGB, without the studio grade,
+    // light, AO or highlights. Glass still transmits at face-on opacity.
+    rgb = glass ? vec3(0) : srgb(clamp(base,0.0,1.0));
+  } else {
+    rgb = glass ? display(env*refl+spec) : display(light);
+  }
   // FORZA_LensMultiply and LensReflect use the existing colour buffer.
   // See car_render._shade_optics_mul and _shade_optics_refl.
   if (lens == 1) {
     vec3 filterRGB = clamp(linearRGB(t.rgb)*lensScale + lensBias,0.0,1.0);
     // DST_COLOR already includes the studio tint. Approximate the ratio
     // display(dst*filter)/display(dst) using the garage and sRGB powers.
-    rgb = pow(filterRGB,vec3(1.25/2.4));
+    rgb = pow(filterRGB,vec3((unlit ? 1.0 : 1.25)/2.4));
   }
   if (lens == 2) {
     float power = materialPower(1.0-grazing,lensFresnel.y);
@@ -300,11 +310,13 @@ export function createRenderer(canvas, bytes) {
     gl.uniform4fv(u.projection, cam.projection);
     gl.uniform2fv(u.pan, view.pan);
     gl.uniform1i(u.wire, view.wire);
+    gl.uniform1i(u.unlit, view.unlit);
     const entry = palette[view.colour];
     for (const m of opaque) draw(m, entry);
     gl.enable(gl.BLEND);
     gl.depthMask(false);
     for (const m of transparent) {
+      if (view.unlit && m.kind === "optics_refl") continue;
       if (m.kind === "optics_mul") gl.blendFuncSeparate(gl.DST_COLOR, gl.ZERO, gl.ZERO, gl.ONE);
       else if (m.kind === "optics_refl") gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
       else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);

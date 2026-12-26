@@ -33,6 +33,11 @@ camera buttons for orthogonal directions, **Wireframe** to see triangle
 edges and **Reset view** to return to the starting angle. With the canvas
 focused, use arrow keys, +, - and Home. Escape closes the viewer.
 
+Choose **Unlit** or press **U** with the canvas focused to inspect base
+colours and textures without studio shading or reflections. Toggle it
+again to restore studio lighting. The camera, paint and wireframe setting
+stay in place. Each car opens with studio lighting.
+
 Select a swatch in **Paint colour**. The panel shows the selected entry
 and its finish. Use arrow keys on the swatches or press **[** and **]**
 with the canvas focused to cycle through the palette. The colours wrap in

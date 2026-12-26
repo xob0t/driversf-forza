@@ -10,11 +10,14 @@ const presets = {
 const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
 
 function controls(canvas, dialog, renderer, signal) {
-  const view = { wire: false, colour: 0 };
+  const view = { wire: false, unlit: false, colour: 0 };
   let frame = 0;
   const pointers = new Map();
-  const wire = dialog.querySelector("[data-camera=wire]");
-  wire.setAttribute("aria-pressed", "false");
+  const toggles = {
+    wire: dialog.querySelector("[data-camera=wire]"),
+    unlit: dialog.querySelector("[data-camera=unlit]"),
+  };
+  for (const button of Object.values(toggles)) button.setAttribute("aria-pressed", "false");
   function redraw() {
     if (frame) return;
     frame = requestAnimationFrame(() => {
@@ -79,9 +82,9 @@ function controls(canvas, dialog, renderer, signal) {
   function action(name) {
     if (name === "in") return zoom(1.25);
     if (name === "out") return zoom(1 / 1.25);
-    if (name === "wire") {
-      view.wire = !view.wire;
-      wire.setAttribute("aria-pressed", String(view.wire));
+    if (Object.hasOwn(toggles, name)) {
+      view[name] = !view[name];
+      toggles[name].setAttribute("aria-pressed", String(view[name]));
     } else {
       [view.yaw, view.pitch] = presets[name];
       view.zoom = 1;
@@ -93,12 +96,14 @@ function controls(canvas, dialog, renderer, signal) {
     button.addEventListener("click", () => action(button.dataset.camera), { signal });
   });
   canvas.addEventListener("keydown", event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     const step = Math.PI / 12;
     const keys = {
       ArrowLeft: () => orbit(-step, 0), ArrowRight: () => orbit(step, 0),
       ArrowUp: () => orbit(0, step), ArrowDown: () => orbit(0, -step),
       "+": () => action("in"), "=": () => action("in"), "-": () => action("out"),
       Home: () => action("reset"),
+      u: () => action("unlit"), U: () => action("unlit"),
       "[": () => cycle(-1), "]": () => cycle(1),
     };
     if (Object.hasOwn(keys, event.key)) {
