@@ -234,6 +234,24 @@ def setup(root: Path) -> dict[str, dict]:
     return make_cars(root / "work")
 
 
+def test_whole_pack_replaces_the_previous_archive_or_plan():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        results = setup(root)
+        with Patched(Stand(root / "work")):
+            pack(root, "archive", results)
+            pack(root, "plan", results, no_archive=True)
+            pack(root, "destination", results)
+            for name, stale in (("plan", "dngvehicles.sp"), ("archive", port_batch.MERGE_PLAN)):
+                p = pack(root, "destination", results, sources=[name], no_archive=name == "plan")
+                assert p.stats["whole"] == str(root / name)
+                dst = root / "destination"
+                assert not (dst / stale).exists()
+                record = json.loads((dst / pack_reuse.FOLDER / pack_reuse.RECORD).read_text())
+                assert stale not in record["outputs"]
+                assert files_of(dst) == files_of(root / name)
+
+
 def test_an_unchanged_pack_is_taken_whole():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

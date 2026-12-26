@@ -1454,6 +1454,19 @@ def status() -> AccelStatus:
     return _STATUS[0]
 
 
+def reuse_safe() -> bool:
+    """Check the loaded accelerator and what fresh workers could load, without
+    loading or locking a library just to read the builder version."""
+    if os.environ.get("DSFFORZA_NO_ACCEL") == "1" or not _is_supported_platform():
+        return True
+    if _STATUS and _STATUS[0].state in ("loaded", "stale") and _STATUS[0].stamp != "current":
+        return False
+    try:
+        return all(stamp_state(path, repo=REPO) in ("missing", "current") for path in _dll_candidates())
+    except OSError:
+        return False
+
+
 def _guidance(repo: Path | None, *, verb: str = "Build") -> str:
     if _is_emscripten():
         if is_checkout(repo):

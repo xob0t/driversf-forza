@@ -46,6 +46,7 @@ DIRTY = "+dirty"
 # version dirty. Not the docs, the tests or the car lists (they choose cars, not their bytes).
 DIRTY_PATHS = (
     "src",
+    "tools/accel",
     "research/vehicles.tsv",
     "research/forza-roster.tsv",
     "pyproject.toml",
@@ -74,6 +75,13 @@ def _git_version(repo: Path) -> str | None:
     changed = _git(repo, "status", "--porcelain", "--untracked-files=normal", "--", *DIRTY_PATHS)
     if changed is None:
         return None
+    # A rebuilt DLL can outlive the source edit after git restore. _accel still
+    # runs a stale library, so it cannot share the checkout's clean version.
+    if not changed and repo.resolve() == dsfforza.REPO:
+        from dsfforza import _accel
+
+        if not _accel.reuse_safe():
+            return f"git {head}{DIRTY}"
     return f"git {head}" + (DIRTY if changed else "")
 
 

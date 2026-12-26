@@ -1162,6 +1162,8 @@ class Run:
             argv += ["--car", car]
         for iso in self.isos:
             argv += ["--iso", str(iso)]
+        if args.no_reuse:
+            argv.append("--no-store")
         for source in sources:
             argv += ["--reuse", str(source)]
         argv += ["--jobs", str(args.jobs), "--verify-reuse", str(args.verify_reuse if sources else 0)]

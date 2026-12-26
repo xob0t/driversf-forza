@@ -967,6 +967,10 @@ def test_port_batch_argv():
         assert "--verify-pack" not in argv
         # port_batch's own parser takes it
         parsed = port_batch.build_parser().parse_args(argv)
+        assert not parsed.no_store
+        listed.args.no_reuse = True
+        fresh = port_batch.build_parser().parse_args(listed.port_batch_argv(root / "build.new", []))
+        assert fresh.no_store and not fresh.reuse
         assert parsed.no_archive is True
 
 
