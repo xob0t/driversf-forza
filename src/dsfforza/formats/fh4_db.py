@@ -135,6 +135,17 @@ def car_row(db, media, ordinal):
     return rows[0]
 
 
+def maker_icons(db, media: str, ordinal: int) -> tuple[str, ...]:
+    """The car's UI artwork, large first. Partial exports may omit the maker table."""
+    columns = _columns(db, "List_CarMake")
+    icons = [field for field in ("IconPathLarge", "IconPath") if field.lower() in columns]
+    if not icons or "id" not in columns or "makeid" not in _columns(db, "Data_Car"):
+        return ()
+    car = car_row(db, media, ordinal)
+    row = db.execute(f"SELECT {', '.join(icons)} FROM List_CarMake WHERE ID=?", (car["MakeID"],)).fetchone()
+    return tuple(path for path in row or () if isinstance(path, str) and path)
+
+
 @dataclass(frozen=True)
 class AxleLayout:
     """Stock tyre face spans, axle locations, body origin Y and stock ride heights in metres."""

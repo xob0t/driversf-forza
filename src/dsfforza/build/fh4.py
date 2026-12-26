@@ -34,7 +34,7 @@ from dsfforza.convert import forza_materials as fm
 from dsfforza.convert.fh4 import SIZE, member, palette, read_car, reader, scene_file
 from dsfforza.formats import fh4_db
 from dsfforza.formats.chnk import read_chunk, write_chunk
-from dsfforza.game import game_paths
+from dsfforza.game import fh4_badges, game_paths
 from dsfforza.game import gui_assets as gui
 
 SPOOL = 1  # single new model in the standalone merged archive
@@ -353,12 +353,10 @@ def stage(base, packages, out, *, roster_state=None):
     print(f"{len(rows)} packages staged in {out}, including {len(additions)} supplied FH4 cars")
 
 
-def images(out, backdrop, spec, game_emblem, *, fonts=None):
+def images(out, backdrop, spec, game_emblem, *, fonts=None, logo=None):
     from dsfforza.game import plate_fonts
 
-    # A wheel centre can identify a sub-brand. Use the DSF maker fallback
-    # consistently across the group until we have FH4 manufacturer artwork.
-    badge = gui.badge_glyph(gui.maker_badge(gui.dsf_make(spec.make, spec.model)))
+    badge = gui.badge_glyph(logo or gui.maker_badge(gui.dsf_make(spec.make, spec.model)))
     images = {dsfcar.BADGE: dsfcar._png_bytes(badge)}
     images[dsfcar.EMBLEM] = game_emblem
     plate = gui.nameplate(spec.model, face=plate_fonts.fh4_face(fonts) if fonts else None)
@@ -370,7 +368,19 @@ def images(out, backdrop, spec, game_emblem, *, fonts=None):
 
 
 def package(
-    chunk, dsf, out, backdrop, spec, game_emblem, bars, *, compression="off", vsct=None, vehicle_stats=None, fonts=None
+    chunk,
+    dsf,
+    out,
+    backdrop,
+    spec,
+    game_emblem,
+    bars,
+    *,
+    compression="off",
+    vsct=None,
+    vehicle_stats=None,
+    fonts=None,
+    logo=None,
 ):
     model_id, raw = car_package.make_bytes(chunk, None, spec.host, dsf, vsct_override=vsct)
     # build_package() already holds an outer jobpool slot; nested parallel compression would
@@ -397,7 +407,7 @@ def package(
     if garage:
         manifest["garage"] = garage
     path = out / "packages" / (key + ".dsfcar")
-    dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem, fonts=fonts))
+    dsfcar.write(path, manifest, raw, images(out, backdrop, spec, game_emblem, fonts=fonts, logo=logo))
     errors = dsfcar.validate(path)
     if errors:
         raise ValueError(errors)
@@ -797,6 +807,10 @@ def build_package(cars, out, spec, database=None, *, previews=True, compression=
         chunk, dsf, bars = run(cars, out, spec, database, previews=previews)
         report = json.loads((out / "report.json").read_text(encoding="utf-8"))
         vsct = port_car.vsct_spec_from_dict(report.get("vsct"))
+        icons = ()
+        if database is not None:
+            with fh4_db.connect(database) as db:
+                icons = fh4_db.maker_icons(db, spec.media, spec.ordinal)
         package(
             chunk,
             dsf,
@@ -809,6 +823,7 @@ def build_package(cars, out, spec, database=None, *, previews=True, compression=
             vsct=vsct,
             vehicle_stats=report.get("vehicle_stats"),
             fonts=cars.parent / "ui/Fonts.zip",
+            logo=fh4_badges.maker_logo(cars, icons),
         )
 
 
