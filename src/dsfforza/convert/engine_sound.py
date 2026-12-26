@@ -1376,6 +1376,14 @@ def _apply_ht_handoffs(slots: list[Slot], chosen: list[ForzaLoop], curves: dict[
     return len(windows)
 
 
+def _apply_layer_fades(curves, slots, chosen, slot0_sounds, slot0_min, counts):
+    # Resolve the existing cutoffs first so an HT handoff cannot displace them.
+    for sid, pts in curves.items():
+        counts["slot0_rpm_min"] += _apply_slot0_rpm_min(pts, sid, slot0_sounds, slot0_min)
+    if chosen:
+        counts["ht_handoffs"] += _apply_ht_handoffs(slots, chosen, curves)
+
+
 def retune(
     bank: wb.Bank,
     vsvh: bytes,
@@ -1433,10 +1441,7 @@ def retune(
         for layer in (lay for lay in o.info.get("layers", []) if lay["xfade_rtpc"] == RPM):
             group = {}
             curves = {sid: warped(m, pts) for sid, pts, _ in layer["assoc"]}
-            for sid, pts in curves.items():
-                counts["slot0_rpm_min"] += _apply_slot0_rpm_min(pts, sid, slot0_sounds, slot0_min)
-            if selected and name in selected:
-                counts["ht_handoffs"] += _apply_ht_handoffs(sets[name], selected[name], curves)
+            _apply_layer_fades(curves, sets.get(name), (selected or {}).get(name), slot0_sounds, slot0_min, counts)
             for child, points, at in layer["assoc"]:
                 wpts = curves[child]
                 if len(wpts) == len(points):
