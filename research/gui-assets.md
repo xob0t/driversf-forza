@@ -1076,6 +1076,42 @@ The stroke fallback's original 34 px cap and 18 px two-line
 threshold stay fitted (`TODO(fit, #139)`). Source UI labels use the existing
 package bounds without splitting the line.
 
+### FH4 maker badges (#139, confirmed-static)
+
+Use the player's `Data_Car` row (scene ordinal and media name) in the
+supplied SQLite export. Its `MakeID` selects `List_CarMake.ID`. The UI
+references are `IconPathLarge` and `IconPath`, independent of the localized
+display name, media prefix and DSF grouping. For example, Acura's large
+mark is `game:\Media\Stripped\RC0\L_Manu_Logo_ACU.swatchbin`. Resolve the
+member case-insensitively at the root of `media/stripped/RC0HiRes.zip`
+or `RC0.zip`, using the archive number in each reference. Prefer the
+large artwork, then the regular artwork, with HiRes first for each.
+The separate FH4 title emblem still comes from `Anthem.zip`.
+
+The Grub 1.1 bundle contains one TXCB blob. Its metadata offset, payload
+offset and size are the little-endian u32s at +28, +32 and +36. TXCH's
+u16 at +6 points from the record to its header. In that header, width
+and height are at +24 and +28, mip count at +38, transcoding at +40,
+colour profile at +48, encoding at +64 and level size at +76. The pinned
+reader's `Texture.deserialize` maps encoding 9, transcoding 0 and profile
+0 to DXGI 98 (`BC7_UNORM`, no sRGB conversion). A single level takes
+`16 × ceil(width/4) × ceil(height/4)` bytes.
+
+The UI supplies premultiplied RGB in byte space. On the white Acura
+mark, edge texels include (16,16,16,16) and (48,48,48,48). Treating
+those bytes as straight would multiply white coverage twice in
+`Image.resize` and `Image.paste`. Convert Pillow `RGBa` to straight
+`RGBA` before the common Xbox `trim_logo` (alpha > 12) and `badge_glyph`
+steps. Keep the source colours, including outlines and dark ink.
+
+`fh4.images` passes the same bottom-aligned glyph to the garage compositor
+and the package's `badge.png`. Without the database fields or a usable
+maker archive, the package retains the DSF group text fallback. As for
+Xbox packages, `car_gui._plan_entries` keeps vanilla `Manufacturer` codes
+and shares the first installed `badge.png` per other maker group through
+`ManufacturerGlyph`. This leaves stock HUD matches intact even when their
+garage pictures carry FH4 artwork.
+
 ### Backdrop recovery (`#552`)
 
 Confirmed-static across all 142 vanilla garage pictures in `Install/gui.sp` (`uv run dsff gui_assets backdrop --rebuild`):
