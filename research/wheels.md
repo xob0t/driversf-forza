@@ -792,7 +792,7 @@ Paired `port_batch` verification against `e64770a0`:
 
 Confirmed-static across all 761 non-traffic FH4 cars (759 player scenes) and
 confirmed-runtime in-game. Implemented in `src/dsfforza/convert/fh4_calipers.py`,
-wired through `fh4.py`, `fh4_emblems.py`, `forza2dsf/car.py` (`SceneCalipers`),
+wired through `fh4.py`, `build/fh4.py`, `forza2dsf/car.py` (`SceneCalipers`),
 `forza2dsf/calipers.py`, and `forza2dsf/conversion.py`.
 
 **Filtering and pairing (`fh4_calipers.read`, `calipers.prepare`).**
@@ -807,8 +807,8 @@ marked `"Drum"` in stock `List_UpgradeBrakes` / `List_BrakeType` (16 corners on
 8 cars: `AMC_Rebel_70`, `CHE_ElCaminoSS_70`, `DOD_ChallengerHemi_70`,
 `FOR_FalconXAStreet_72`, `FOR_FalconXAStreet_HE_72`, `NIS_Skyline2000GTR_71`,
 `OLD_442_69`, `TRI_TR7_79`), and 12-triangle drum-placeholder cubes
-(`tri_count <= 12`, dropping `TRI_TR7_79` `LF` `tri_caliperlr_003.modelbin`
-where the DB marks front `Rotor_Steel`). Drops `nodraw` and true cavity-backing
+(`tri_count <= 12`, defensive guard alongside `"drum"` rotor filename rejection
+which already drops `TRI_TR7_79` front spindles). Drops `nodraw` and true cavity-backing
 `backfacinggeo` (`shader in ("simplediffuse", "zeroblack")` or `parent_stem in
 ("backfacinggeo", "zeroblack", "frame")`) while keeping real caliper geometry
 whose slot happens to be named `backfacinggeo` (`CHE_CorvetteStingray_67`, 560
@@ -820,8 +820,9 @@ Reads `rc = bone.transform[3][0]` from the paired rotor's `skeleton.bones` in
 priority order `rotor{corner}_center` -> `rotor_center` -> `rotorLF_center` ->
 any `rotor*_center` -> `0.0` (recovering 20 corners such as `BMW_M5E39_03`,
 `LAN_Delta_92`, `MAS_Ghibli_14`, and `VOL_850_97`). Applies the full 3x3 linear
-part `cal_T[:3, :3]` (automatically handling 47 non-unit uniform scales
-`0.81..1.32` and reversing triangle winding when `det < 0`, as on
+part `cal_T[:3, :3]` (automatically handling 47 non-unit scales `0.81..1.32`,
+including 3 cars with non-uniform `cal_T[:3, :3]` scales via `mat_3x3` +
+`inv(mat_3x3).T`, and reversing triangle winding when `det < 0`, as on
 `JEE_Gladiator_20` `hubRF`), hub-relative translation
 `x_off = (spindle_x + rc + hs - width_m / 2) * (-1 if is_right else 1)`,
 `dy = cal_T[3][1] - rot_T[3][1]`, `dz = cal_T[3][2] - rot_T[3][2]`, converts to

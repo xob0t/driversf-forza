@@ -304,7 +304,10 @@ def _decode_dds_rgba(data: bytes) -> tuple[np.ndarray, int | None] | None:
         if fmt == 81:  # DXGI_FORMAT_BC4_SNORM (e.g. POR_911TurboS_14)
             from dsfforza.convert.fh4 import signed_mask
 
-            return np.asarray(signed_mask(data).convert("RGBA"), dtype=np.uint8), fmt
+            try:
+                return np.asarray(signed_mask(data).convert("RGBA"), dtype=np.uint8), fmt
+            except (ValueError, struct.error):
+                return None
         if fmt in (72, 75, 78):  # BC1/2/3_UNORM_SRGB -> UNORM tag for Pillow
             arr = bytearray(data)
             struct.pack_into("<I", arr, dds.DDS_HEADER_SIZE, fmt - 1)
@@ -494,8 +497,10 @@ def evaluate_opaque_swatch(
     return (128, 128, 128)
 
 
-def _compose_rgba_tile(rgb_lin: np.ndarray, f0: tuple[float, float, float], alpha: np.ndarray) -> np.ndarray:
-    """Combine linear diffuse RGB, constant F0 and uint8 alpha into sRGB RGBA uint8."""
+def _compose_rgba_tile(
+    rgb_lin: np.ndarray, f0: tuple[float, float, float] | np.ndarray, alpha: np.ndarray
+) -> np.ndarray:
+    """Combine linear diffuse RGB, constant or per-pixel F0, and uint8 alpha into sRGB RGBA uint8."""
     h, w = alpha.shape
     if rgb_lin.shape[:2] != (h, w):
         pil = Image.fromarray(np.rint(np.clip(rgb_lin, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB").resize(
@@ -611,16 +616,39 @@ def _cutout_badge_nrml(ns, shader: str, fields: dict, finish, cache: dict):
     if alpha is None:
         return None
     if shader == "badge_ch1difnormglossao":
-        f0 = _mul3(_vec3(fields, _F0_COLOR, (1.0, 1.0, 1.0)), _vec3(fields, _F0_SCALE, (0.04, 0.04, 0.04)))
-        if finish is None and getattr(fields.get(_SW_BASE_MAP), "value", False) is True:
+        f0_hi = _mul3(_vec3(fields, _F0_COLOR, (1.0, 1.0, 1.0)), _vec3(fields, _F0_SCALE, (0.04, 0.04, 0.04)))
+        lerp_on = getattr(fields.get(_SW_CH1_LERP), "value", False) is True
+        f0_lo = _vec3(fields, _F0_FIRST, (0.04, 0.04, 0.04)) if lerp_on else None
+        base_on = getattr(fields.get(_SW_BASE_MAP), "value", False) is True
+        if finish is None and (base_on or lerp_on):
             diff_path = getattr(fields.get(_TEX_DIFF), "path", None)
             if (dec := _decode_diffuse_lin(ns, diff_path, cache)) is not None:
-                return (
-                    ("cutout_badge_diff", nrml_path.casefold(), diff_path.casefold(), f0),
-                    _compose_rgba_tile(np.clip(dec[0], 0.02, 0.75), f0, alpha),
-                    tiling,
+                h, w = alpha.shape
+                const_diff = None if base_on else _vec3(fields, _DIFF_CH1)
+                if base_on:
+                    diff_lin = np.clip(dec[0], 0.02, 0.75)
+                else:
+                    diff_lin = np.broadcast_to(np.clip(np.asarray(const_diff, dtype=np.float64), 0.02, 0.75), (h, w, 3))
+                if lerp_on and f0_lo is not None:
+                    w_u8 = dec[1]
+                    if w_u8.shape != (h, w):
+                        w_u8 = np.asarray(Image.fromarray(w_u8, mode="L").resize((w, h), Image.Resampling.BILINEAR))
+                    wt = w_u8.astype(np.float64)[:, :, None] / 255.0
+                    f0 = np.asarray(f0_lo, dtype=np.float64) * (1.0 - wt) + np.asarray(f0_hi, dtype=np.float64) * wt
+                else:
+                    f0 = f0_hi
+                key = (
+                    "cutout_badge_diff",
+                    nrml_path.casefold(),
+                    diff_path.casefold(),
+                    base_on,
+                    const_diff,
+                    lerp_on,
+                    f0_lo,
+                    f0_hi,
                 )
-        rgb = finish or _reflectance_to_srgb(_vec3(fields, _DIFF_CH1), f0)
+                return key, _compose_rgba_tile(diff_lin, f0, alpha), tiling
+        rgb = finish or _reflectance_to_srgb(_vec3(fields, _DIFF_CH1), f0_hi)
         return ("cutout_nrml", rgb, nrml_path.casefold()), _solid_mask_tile(rgb, alpha), tiling
     if finish is not None:
         rgb = finish
@@ -1022,6 +1050,8 @@ def _hub_spindle_x_correction(
             continue
         if not (mesh.levels_of_detail & md.levels_of_detail & 2):
             continue
+        if _is_skipped_material(cal_model.materials[mesh.material_id]):
+            continue
         xyz, _, _, idx = fh4.decode(cal_model, mesh)
         if len(idx):
             p_nat = xyz[np.unique(idx)] * np.array([1.0, 1.0, -1.0])
@@ -1152,7 +1182,7 @@ def _build_sections(
 
 
 def _resolve_spindle_x(
-    lib, scene, hidden, wheel_by_bone, rot_md, width_m: float, cache: dict, *, is_rear: bool
+    lib, scene, hidden, wheel_by_bone, rot_md, width_m: float, cache: dict, *, is_rear: bool, is_right: bool
 ) -> float | None:
     from dsfforza.convert import fh4
 
@@ -1161,12 +1191,12 @@ def _resolve_spindle_x(
     if cache[is_rear] is not None:
         return cache[is_rear]
     bone, single = fh4._axle_binding(hidden, "R" if is_rear else "F")
-    wheel_md = wheel_by_bone.get(bone)
+    wheel_md = wheel_by_bone.get(bone if single else rot_md.bone_name)
     if wheel_md is None:
         return None
     if single:
         return float(rot_md.transform[3][0] * wheel_md.transform[0][0]) + width_m / 2.0
-    return float(rot_md.transform[3][0] - wheel_md.transform[3][0])
+    return float(rot_md.transform[3][0] - wheel_md.transform[3][0]) * (-1.0 if is_right else 1.0)
 
 
 def read(
@@ -1216,7 +1246,7 @@ def read(
             continue
         width_m = ((spec.rear_tyre or spec.tyre)[0] if is_rear else spec.tyre[0]) / 1000.0
         spindle_x = _resolve_spindle_x(
-            lib, scene, hidden, wheel_by_bone, rot_md, width_m, spindle_x_cache, is_rear=is_rear
+            lib, scene, hidden, wheel_by_bone, rot_md, width_m, spindle_x_cache, is_rear=is_rear, is_right=is_right
         )
         if spindle_x is None:
             continue

@@ -686,6 +686,98 @@ class FH4CaliperReadAndPipelineTests(unittest.TestCase):
         )
         self.assertEqual(hs2, 0.0)
 
+    def test_badge_ch1difnormglossao_f0_lerp_and_build_forwards_database(self):
+        nrml_dds = _rgba8_dds(4, 4, (255, 255, 255, 255))
+        # 4x4 RGBA8 diffuse map: dark diffuse (0.02 linear), top half alpha=0 (chrome f0_lo), bottom half alpha=255 (dielectric f0_hi).
+        diff_rgba = np.zeros((4, 4, 4), dtype=np.uint8)
+        diff_rgba[:, :, :3] = 5  # ~0.02 linear
+        diff_rgba[:2, :, 3] = 0
+        diff_rgba[2:, :, 3] = 255
+        diff_dds = dds.dds_header(4, 4, 1, fourcc=b"DX10") + struct.pack("<5I", 28, 3, 0, 1, 0) + diff_rgba.tobytes()
+        tex_map = {"nrml.swatchbin": nrml_dds, "diff.swatchbin": diff_dds}
+        ns = {"Texture": Obj(from_path=lambda p: Obj(buffer=tex_map[p]))}
+
+        # Case 1: BASE_MAP=True, LERP=True (AUD_S1_15 / MIN_* chrome-vs-paint badge).
+        f_base = _mat(
+            "s1",
+            "badge_ch1difnormglossao",
+            {
+                fh4_calipers._TEX_NRML: "nrml.swatchbin",
+                fh4_calipers._TEX_DIFF: "diff.swatchbin",
+                fh4_calipers._SW_BASE_MAP: True,
+                fh4_calipers._SW_CH1_LERP: True,
+                fh4_calipers._F0_FIRST: (0.43, 0.436, 0.434, 1.0),
+                fh4_calipers._F0_COLOR: (1.0, 1.0, 1.0, 1.0),
+                fh4_calipers._F0_SCALE: (0.04, 0.04, 0.04, 1.0),
+            },
+        ).params.parameters
+        res1 = fh4_calipers.decode_cutout_tile(ns, "badge_ch1difnormglossao", f_base)
+        self.assertIsNotNone(res1)
+        _key1, tile1, _t1 = res1
+        # Top half (t16.a=0 -> F0=0.43, R~0.44 -> sRGB ~178) much brighter than bottom half (t16.a=255 -> F0=0.04, R~0.06 -> sRGB ~69).
+        self.assertGreater(int(tile1[0, 0, 0]), 165)
+        self.assertLess(int(tile1[3, 0, 0]), 85)
+
+        # Case 2: BASE_MAP=False, LERP=True (KOE_Jesko_20 constant diffuse with per-pixel F0 lerp).
+        f_const = _mat(
+            "jesko",
+            "badge_ch1difnormglossao",
+            {
+                fh4_calipers._TEX_NRML: "nrml.swatchbin",
+                fh4_calipers._TEX_DIFF: "diff.swatchbin",
+                fh4_calipers._SW_BASE_MAP: False,
+                fh4_calipers._SW_CH1_LERP: True,
+                fh4_calipers._DIFF_CH1: (0.716, 0.716, 0.716, 1.0),
+                fh4_calipers._F0_FIRST: (0.5, 0.5, 0.5, 1.0),
+                fh4_calipers._F0_COLOR: (1.0, 1.0, 1.0, 1.0),
+                fh4_calipers._F0_SCALE: (0.02, 0.02, 0.02, 1.0),
+            },
+        ).params.parameters
+        res2 = fh4_calipers.decode_cutout_tile(ns, "badge_ch1difnormglossao", f_const)
+        self.assertIsNotNone(res2)
+        _key2, tile2, _t2 = res2
+        # Top half (F0=0.5 -> R=0.716*0.5+0.5=0.858 -> sRGB ~238) > bottom half (F0=0.02 -> R=0.722 -> sRGB ~220).
+        self.assertGreater(int(tile2[0, 0, 0]), int(tile2[3, 0, 0]) + 10)
+
+        # Case 3: _resolve_spindle_x Right-side fallback pairs spindleRF and negates delta.
+        w_lf = Obj(bone_name="spindleLF", transform=_identity_mat4(tx=-0.90), draw_groups=1)
+        w_rf = Obj(bone_name="spindleRF", transform=_identity_mat4(tx=0.90), draw_groups=1)
+        r_rf = Obj(bone_name="spindleRF", transform=_identity_mat4(tx=0.78))
+        sx_rf = fh4_calipers._resolve_spindle_x(
+            None,
+            None,
+            set(),
+            {"spindleLF": w_lf, "spindleRF": w_rf},
+            r_rf,
+            0.25,
+            {False: None},
+            is_rear=False,
+            is_right=True,
+        )
+        self.assertAlmostEqual(sx_rf, 0.12, places=5)
+
+        # Case 4: build/fh4.py run() forwards database=database to read_car().
+        from unittest import mock
+
+        from dsfforza.build import fh4 as fh4_build
+
+        sentinel_db = Path("dummy_fh4.slt")
+        seen = {}
+
+        def _fake_read_car(*_args, **kwargs):
+            seen.update(kwargs)
+            raise RuntimeError("stop-after-read-car")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(fh4_build, "_stock_inputs", return_value=(None, None)),
+            mock.patch.object(fh4_build, "read_car", side_effect=_fake_read_car),
+        ):
+            spec = Obj(media="TEST_CAR")
+            with self.assertRaisesRegex(RuntimeError, "stop-after-read-car"):
+                fh4_build.run(Path(tmp), Path(tmp) / "out", spec, database=sentinel_db)
+        self.assertEqual(seen.get("database"), sentinel_db)
+
 
 if __name__ == "__main__":
     unittest.main()

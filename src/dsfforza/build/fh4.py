@@ -68,7 +68,7 @@ def run(cars, out, spec, database=None, *, previews=True):
     folder = out / spec.media
     folder.mkdir()
     physics, layout = _stock_inputs(database, spec)
-    car, dims, sheets, tracks = read_car(cars, folder, spec, layout=layout)
+    car, dims, sheets, tracks = read_car(cars, folder, spec, layout=layout, database=database)
     colours, dials = car.scene.colours, car.scene.gauges
     print(dims, colours)
     print({s.name: sum(len(m.indices) // 3 for m in s.subsections if m.lod == 1) for s in car.sections})
