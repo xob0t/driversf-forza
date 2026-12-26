@@ -41,8 +41,12 @@ class Draw:
     positions: np.ndarray
     normals: np.ndarray
     indices: np.ndarray
-    rgb: tuple[int, int, int]
+    rgb: tuple[int, int, int] | None  # None uses the full entry's selectable body paint.
     bundled_bay: bool = False
+
+    @property
+    def primary_paint(self):
+        return self.rgb is None
 
 
 def model_assembly(model):
@@ -152,18 +156,28 @@ def collect(lib, parts, draws):
         # Older SLOD engines include the bay in the same model. The material
         # suffix identifies the source assembly, e.g. frame|enginebay_a.
         bundled_bay = name == "engine" and mat.name.lower().endswith("|enginebay_a")
-        draws.append(Draw(name, xyz[used], nrm[used], local, swatch(lib.ns, mat), bundled_bay))
+        # fh4_paint.apply already checked the complete slot, group 29 bit and
+        # constant carpaint_standard switches. Even a named carpaint can be fixed.
+        rgb = None if getattr(mat, "primary_paint", False) else swatch(lib.ns, mat)
+        draws.append(Draw(name, xyz[used], nrm[used], local, rgb, bundled_bay))
+
+
+def _span(draw):
+    # DamagePlan._collect_panel_seams picks one corner's UV1 chart. At
+    # most the other two corners get copies appended by _apply_split_seams_arr.
+    return len(draw.positions) + (2 * (draw.indices.size // 3) if draw.primary_paint else 0)
 
 
 def _split(draw):
     """Split even a single oversized source draw on triangle boundaries."""
-    if len(draw.positions) <= 0x10000:
+    if _span(draw) <= 0x10000:
         yield draw
         return
-    # Three distinct vertices per triangle is the worst case. The builder
-    # handles DSF's separate 16-bit triangle count (split_scene_draws).
-    for start in range(0, draw.indices.size, 0xFFFF):
-        ids, local = np.unique(draw.indices[start : start + 0xFFFF], return_inverse=True)
+    # Three distinct vertices plus any chart copies per triangle. The
+    # builder handles the separate primitive count (split_scene_draws).
+    step = 3 * (0x10000 // (5 if draw.primary_paint else 3))
+    for start in range(0, draw.indices.size, step):
+        ids, local = np.unique(draw.indices[start : start + step], return_inverse=True)
         yield replace(draw, positions=draw.positions[ids], normals=draw.normals[ids], indices=local)
 
 
@@ -172,13 +186,13 @@ def batches(draws):
     batch = []
     count = 0
     for draw in (part for source in draws for part in _split(source)):
-        if count + len(draw.positions) > 0x10000:
+        if count + _span(draw) > 0x10000:
             if batch:
                 yield batch
             batch = []
             count = 0
         batch.append(draw)
-        count += len(draw.positions)
+        count += _span(draw)
     if batch:
         yield batch
 
@@ -287,21 +301,29 @@ class Replacement:
 
     def install(self, damage, builder, panels, textures):
         from dsfforza.convert.damage.tree import compact
+        from dsfforza.convert.dsf_common import PAINT
 
         # DSF still draws part 0 after panel removal. Replace the coarse
         # ranges before merging so both paths use the same s9-bound vertices.
         for subs in panels.values():
             subs[:] = [s for s in subs if s.uid not in self.coarse]
         compact(builder, [s for s in builder.subs if s.uid not in self.coarse])
-        material, cells, size = _palette(builder, damage, textures, self.draws)
+        fixed = [d for d in self.draws if not d.primary_paint]
+        material, cells, size = _palette(builder, damage, textures, fixed) if fixed else (None, {}, 0)
+        if len(fixed) != len(self.draws):
+            # Same plain UV0 as the outer skin. _finish supplies UV1, s9,
+            # s12 and damage normals before the panel and part 0 share indices.
+            cells[None] = textures.paint_uv
         report = {"texture_bytes": size, "parts": {}}
         for name, pair in self.owners.items():
             draws = [d for d in self.draws if d.assembly == name]
-            for batch in batches(draws):
-                panels.setdefault(pair, []).append(_emit(builder, damage, material, cells, batch, pair))
+            for primary, uid in ((False, material), (True, PAINT)):
+                for batch in batches(d for d in draws if d.primary_paint == primary):
+                    panels.setdefault(pair, []).append(_emit(builder, damage, uid, cells, batch, pair))
             report["parts"][name] = {
                 "pair": pair,
                 "triangles": sum(d.indices.size // 3 for d in draws),
+                "paint_triangles": sum(d.indices.size // 3 for d in draws if d.primary_paint),
                 "vertices": sum(len(d.positions) for d in draws),
             }
         damage.report["forzavista"] = report

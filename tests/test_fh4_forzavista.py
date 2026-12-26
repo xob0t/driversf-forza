@@ -7,10 +7,13 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from dsfforza.convert import fh4, fh4_emblems
+from dsfforza.convert import fh4, fh4_emblems, fh4_paint, forza2dsf
 from dsfforza.convert import fh4_forzavista as vista
+from dsfforza.convert.damage.core import Box
+from dsfforza.convert.damage.mesh_fields import DECAL_CLEAN_UV1
 from dsfforza.convert.damage.plan import DamagePlan
-from dsfforza.convert.dsf_common import Placement
+from dsfforza.convert.dsf_common import PAINT, Placement
+from dsfforza.convert.dsf_materials import PAINT_TEXEL_UV
 from dsfforza.convert.forza2dsf.builder import Builder
 from dsfforza.convert.forza2dsf.car import ForzaCar, SceneInputs
 
@@ -97,6 +100,104 @@ def test_rake_matches_body_space_without_translation_of_normals():
     cs = (np.cos(theta), np.sin(theta))
     np.testing.assert_allclose(item.positions[0], fh4._pitch_point((0, 1, 0), *pivot, *cs))
     np.testing.assert_allclose(item.normals[0], fh4._pitch_vector((0, 1, 0), *cs))
+
+
+def test_collect_uses_resolved_binding_even_for_similarly_named_paint():
+    part = _model("enginebay")
+    model = part[1]
+    keys = SimpleNamespace(
+        UniqueBaseColorSwitchBool=1, CH1DiffuseTextureSwitchBool=2, ColorGroupSwitchBool=3, PaintColorColorParam=4
+    )
+    fields = dict.fromkeys(range(1, 5), SimpleNamespace(value=False))
+    names = ["ID01_carPaint", "ID21_carPaint", "carpaint|enginebay_a", "carpaint_interior", "unbound"]
+    model.materials = [
+        SimpleNamespace(name=name, params=SimpleNamespace(shader_name="carpaint_standard", parameters=fields))
+        for name in names
+    ]
+    model.materials[3].params.shader_name = "int_carpaint"
+    model.meshes = [SimpleNamespace(**dict(vars(model.meshes[0]), material_id=i)) for i in range(len(names))]
+    attachment = SimpleNamespace(path="bay", paint_flags=dict(zip(names[:4], [1, 0, 1, 1], strict=True)))
+    lib = SimpleNamespace(ns={"ShaderParameterName": keys}, read=Mock(), model=Mock(return_value=model))
+    fh4_paint.apply(lib, attachment)
+    draws = []
+    xyz = np.eye(3)
+    fixed = (140, 43, 14)
+    with (
+        patch.object(fh4, "decode", return_value=(xyz, xyz, 0, np.arange(3))),
+        patch.object(vista, "swatch", return_value=fixed),
+    ):
+        vista.collect(lib, [part], draws)
+    assert [d.rgb for d in draws] == [None, fixed, None, fixed, fixed]
+
+
+def _paint_plan(pair, *, host_free):
+    plan = object.__new__(DamagePlan)
+    plan.f2d = forza2dsf
+    plan.car = _car()
+    plan.place = Placement(0, 0)
+    plan.panels = {pair: SimpleNamespace(part=1, role=38)}
+    plan.chassis = pair
+    plan.swinging = set()
+    plan.independent = None
+    plan._host_free_mesh = host_free
+    plan._hf_panel_boxes = {}
+    plan.forza_box = Box((-1, -1, -1), (1, 1, 1))
+    plan._pin_near = {}
+    plan._disp_array = lambda _field, _pair, pos, _codes: np.full_like(pos, 0.25)
+    plan.report = {}
+    # Three charts on a single triangle, two copies on the first corner's chart.
+    charts = Mock(groups={}, tris=[])
+    charts.lookup_group_arrays.side_effect = [
+        (np.full((3, 2), 0.5), np.arange(3), np.ones(3, bool)),
+        (np.full((2, 2), 0.75), np.zeros(2, int), np.ones(2, bool)),
+    ]
+    plan.full_field = SimpleNamespace(local=set(), uv1=None if host_free else charts)
+    return plan
+
+
+def test_paint_and_fixed_share_an_owner_but_only_paint_gets_uv1_and_seam_copies():
+    pair = (2, 3)
+    fixed = _draw("enginebay")
+    live = replace(fixed, positions=np.eye(3), rgb=None)
+    textures = SimpleNamespace(paint_uv=PAINT_TEXEL_UV, mul_to_refl={})
+    for host_free in (False, True):
+        plan = _paint_plan(pair, host_free=host_free)
+        builder = Builder(b"test")
+        private = b"material"
+        builder.layout[private] = (28, 5)
+        panels = {}
+        detail = vista.Replacement({"enginebay": pair}, [live, fixed])
+        with patch.object(vista, "_palette", return_value=(private, {fixed.rgb: (0.5, 0.5)}, 128)) as palette:
+            detail.install(plan, builder, panels, textures)
+        assert palette.call_args.args[-1] == [fixed]
+        assert [(s.material, s.stride) for s in panels[pair]] == [(private, 28), (PAINT, 32)]
+        assert plan.report["forzavista"]["parts"]["enginebay"]["paint_triangles"] == 1
+        merged = plan._merge(builder, panels)
+        assert vista.merged_count({0: {4: merged}}, textures) == 2
+        assert builder.indices[:6] == builder.indices[6:]
+        assert builder.indices[3:6] == ([0, 1, 2] if host_free else [0, 3, 4])
+        buf = builder.buffers[32]
+        assert len(buf) == (3 if host_free else 5) * 32
+        for i in builder.indices[3:6]:
+            offset = i * 32
+            uv = np.frombuffer(buf, "<f2", 4, offset + 8)
+            np.testing.assert_array_equal(uv[:2], np.float16(PAINT_TEXEL_UV))
+            expected = DECAL_CLEAN_UV1 if host_free else (0.5 if i == 0 else 0.75)
+            np.testing.assert_array_equal(uv[2:], np.float16(expected))
+            assert tuple(buf[offset + 16 : offset + 18]) == pair
+            pos = np.frombuffer(buf, "<i2", 3, offset) / 4096
+            np.testing.assert_array_equal(np.frombuffer(buf, "<f2", 3, offset + 24), pos + 0.25)
+
+
+def test_all_paint_needs_no_private_texture():
+    pair = (0, 0)
+    plan = _paint_plan(pair, host_free=True)
+    live = replace(_draw("enginebay"), rgb=None)
+    detail = vista.Replacement({"enginebay": pair}, [live])
+    with patch.object(vista, "_palette") as palette:
+        detail.install(plan, Builder(b"test"), {}, SimpleNamespace(paint_uv=PAINT_TEXEL_UV))
+    palette.assert_not_called()
+    assert plan.report["forzavista"]["texture_bytes"] == 0
 
 
 def test_normal_incidence_swatches_use_linear_rgb_and_f0():
@@ -280,10 +381,19 @@ def test_local_indices_fit_and_split_without_losing_faces():
     assert all(d.indices.max() < len(d.positions) for batch in batches for d in batch)
 
 
+def test_paint_batches_leave_room_for_every_possible_seam_copy():
+    live = replace(_draw("enginebay", 65535), rgb=None)
+    batches = list(vista.batches([live, live]))
+    assert sum(d.indices.size for batch in batches for d in batch) == 2 * 65535
+    for batch in batches:
+        assert sum(len(d.positions) + 2 * (d.indices.size // 3) for d in batch) <= 65536
+        assert all(d.primary_paint and d.indices.max() < len(d.positions) for d in batch)
+
+
 def test_full_entry_retry_precedes_any_driving_detail_reduction():
     from dsfforza.build import port_car
 
-    car = _car(_draw("engine"))
+    car = _car(_draw("engine"), replace(_draw("enginebay"), rgb=None))
     car.body.append(SimpleNamespace(subsections=[SimpleNamespace(lod=i) for i in (1, 3, 4, 5)]))
     args = port_car.build_parser().parse_args(
         [
@@ -305,6 +415,13 @@ def test_full_entry_retry_precedes_any_driving_detail_reduction():
 
     def convert(_stream, full, _ext, source, _dims, opts, **_kwargs):
         full["extra"] = bool(source.scene.forzavista)
+        assert opts.host_free_hierarchy == args.host_free_hierarchy
+        assert opts.retry_cache.setdefault("original_body", source.body) is car.body
+        if full["extra"]:
+            assert source.scene.forzavista[1].primary_paint
+            opts.retry_cache["attempted_detail"] = True
+        else:
+            assert opts.retry_cache["attempted_detail"]
         calls.append((full["extra"], opts.cockpit, opts.brake_rotors, opts.brake_calipers, opts.lods))
         return {"damage": {"forzavista": {"parts": {"engine": 1}}} if full["extra"] else {}}
 
@@ -319,5 +436,7 @@ def test_full_entry_retry_precedes_any_driving_detail_reduction():
         patch.object(port_car, "_apply_post_convert", return_value={}),
         patch.object(port_car, "check_entry", check),
     ):
-        port_car.build_car(None, [], 1, 2, car, None, args, {}, {0: 1, 1: 1}, Mock(), game="FH4")
-    assert calls == [(detail, True, True, True, {4: 3, 8: 4, 16: 5}) for detail in (True, False)]
+        for args.host_free_hierarchy in (False, True):
+            calls.clear()
+            port_car.build_car(None, [], 1, 2, car, None, args, {}, {0: 1, 1: 1}, Mock(), game="FH4")
+            assert calls == [(detail, True, True, True, {4: 3, 8: 4, 16: 5}) for detail in (True, False)]
