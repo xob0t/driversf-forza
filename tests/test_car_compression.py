@@ -197,6 +197,7 @@ class TestDsfzCodec(unittest.TestCase):
         args_default = install.build_parser().parse_args([])
         self.assertEqual(args_default.car_compression, "deflate")
 
+    @mock.patch.dict("os.environ")
     def test_web_builder_supports_deflate_and_off(self):
         import importlib.util
 
