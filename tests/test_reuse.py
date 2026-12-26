@@ -457,20 +457,33 @@ def test_memo_keeps_a_result_per_builder_version():
             builder_version.read = real
 
 
-def test_restored_sources_with_a_stale_native_accelerator_are_not_reusable():
+def test_restored_sources_require_a_verified_accelerator_for_reuse():
+    import os
     from unittest import mock
 
     import dsfforza
     from dsfforza import _accel
 
     with (
-        mock.patch.object(builder_version, "_git", side_effect=["head", "", "head", ""]),
-        mock.patch.object(_accel, "status") as status,
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.dict(os.environ, {"DSFFORZA_NO_ACCEL": "0", "DSFFORZA_ACCEL_PATH": str(Path(tmp) / "test.dll")}),
+        mock.patch.object(_accel, "_is_supported_platform", return_value=True),
+        mock.patch.object(_accel, "_STATUS", []) as statuses,
+        mock.patch.object(_accel, "_resolve", side_effect=AssertionError("version check loaded a DLL")),
+        mock.patch.object(builder_version, "_git", side_effect=["head", ""] * 6),
     ):
-        status.return_value.state = "stale"
-        assert not builder_version.reusable(builder_version._git_version(dsfforza.REPO))
-        status.return_value.state = "disabled"
-        assert builder_version._git_version(dsfforza.REPO) == "git head"
+        repo = Path(os.path.relpath(dsfforza.REPO))
+        assert builder_version._git_version(repo) == "git head"  # no accelerator
+        (Path(tmp) / "test.dll").touch()  # unstamped
+        assert not builder_version.reusable(builder_version._git_version(repo))
+        with mock.patch.object(_accel, "stamp_state", side_effect=["current", "stale"]):
+            assert builder_version._git_version(repo) == "git head"
+            assert not builder_version.reusable(builder_version._git_version(repo))
+        (Path(tmp) / "test.dll").unlink()
+        statuses.append(_accel.AccelStatus(state="loaded", stamp="unverified"))
+        assert not builder_version.reusable(builder_version._git_version(repo))
+        os.environ["DSFFORZA_NO_ACCEL"] = "1"
+        assert builder_version._git_version(repo) == "git head"
 
 
 def test_git_version_fails_closed_when_git_status_fails():

@@ -77,10 +77,11 @@ def _git_version(repo: Path) -> str | None:
         return None
     # A rebuilt DLL can outlive the source edit after git restore. _accel still
     # runs a stale library, so it cannot share the checkout's clean version.
-    if not changed and repo == dsfforza.REPO:
+    if not changed and repo.resolve() == dsfforza.REPO:
         from dsfforza import _accel
 
-        changed = _accel.status().state == "stale"
+        if not _accel.reuse_safe():
+            return f"git {head}{DIRTY}"
     return f"git {head}" + (DIRTY if changed else "")
 
 
