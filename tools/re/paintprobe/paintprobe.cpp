@@ -19,6 +19,7 @@
 //     (environment map, light map) as raw level-0 files (`.tex`: a text header, then the rows).
 // Set bloom=1 to also capture the post draws from bright pass through tone map in each
 // dump frame. This adds readbacks and can slow the game down considerably.
+// Set scenario=1 to record replay state and per-frame textures (research/headless-capture.md).
 // For rebuilt FORZA_Decal shaders set decal_full and decal_exterior to their PS FNV-1a
 // values (0x... from gpch.shaders) in the same [probe] section.
 // The log goes to [probe] log= in paintprobe.ini beside the .asi ("%s" = start time), dumps to
@@ -48,6 +49,15 @@ struct LockedRect {
     INT Pitch;
     void* pBits;
 };
+struct Viewport {
+    DWORD x, y, width, height;
+    float minZ, maxZ;
+};
+struct VertexElement {
+    WORD stream, offset;
+    BYTE type, method, usage, usageIndex;
+};
+static_assert(sizeof(VertexElement) == 8, "D3DVERTEXELEMENT9");
 
 const UINT FMT_A16B16G16R16F = 113, FMT_A32B32G32R32F = 116, FMT_X8R8G8B8 = 22, FMT_A8R8G8B8 = 21;
 const UINT POOL_DEFAULT = 0, POOL_MANAGED = 1, POOL_SYSTEMMEM = 2;
@@ -61,7 +71,8 @@ const DWORD CREATE_PUREDEVICE = 0x10;
 enum {
     DEV_Present = 17, DEV_GetBackBuffer = 18, DEV_CreateRenderTarget = 28, DEV_GetRenderTargetData = 32,
     DEV_StretchRect = 34, DEV_CreateOffscreenPlainSurface = 36, DEV_SetRenderTarget = 37, DEV_GetRenderTarget = 38,
-    DEV_GetRenderState = 58, DEV_GetTexture = 64, DEV_GetSamplerState = 68, DEV_DrawIndexedPrimitive = 82,
+    DEV_GetViewport = 48, DEV_GetRenderState = 58, DEV_GetTexture = 64, DEV_GetSamplerState = 68,
+    DEV_GetScissorRect = 76, DEV_DrawIndexedPrimitive = 82, DEV_GetVertexDeclaration = 88,
     DEV_GetVertexShader = 93, DEV_GetVertexShaderConstantF = 95, DEV_GetPixelShader = 108,
     DEV_GetPixelShaderConstantF = 110,
 };
@@ -88,6 +99,9 @@ typedef HRESULT(__stdcall* StretchRectFn)(IFace, IFace, const RECT*, IFace, cons
 typedef HRESULT(__stdcall* CreateOffscreenFn)(IFace, UINT, UINT, UINT, UINT, IFace*, HANDLE*);
 typedef HRESULT(__stdcall* SetRenderTargetFn)(IFace, DWORD, IFace);
 typedef HRESULT(__stdcall* GetRenderTargetFn)(IFace, DWORD, IFace*);
+typedef HRESULT(__stdcall* GetViewportFn)(IFace, Viewport*);
+typedef HRESULT(__stdcall* GetScissorRectFn)(IFace, RECT*);
+typedef HRESULT(__stdcall* GetDeclarationFn)(IFace, VertexElement*, UINT*);
 typedef HRESULT(__stdcall* GetRenderStateFn)(IFace, DWORD, DWORD*);
 typedef HRESULT(__stdcall* GetTextureFn)(IFace, DWORD, IFace*);
 typedef HRESULT(__stdcall* GetSamplerStateFn)(IFace, DWORD, DWORD, DWORD*);
@@ -117,6 +131,11 @@ Program g_programs[] = {
     {0xB06E4029, "decal_full", true}, {0x02637AEB, "decal_exterior", true},
 };
 const int kNumPrograms = sizeof(g_programs) / sizeof(g_programs[0]);
+// Extra colour passes from scenario.py. Keep the original watch list and summaries
+// untouched unless the run asks for them.
+Program g_extra[128];
+int g_nextra = 0;
+const Program& program(int i) { return i < kNumPrograms ? g_programs[i] : g_extra[i - kNumPrograms]; }
 const int kPaintPrograms = 10;  // the first ten: paint (they get the env/lightmap dumps)
 
 uint32_t fnv(const uint8_t* p, size_t n)
@@ -132,6 +151,7 @@ struct ShaderId {
     IFace ptr;
     uint32_t hash;
     int program;  // index into g_programs, -1 none
+    bool saved = false;
 };
 ShaderId g_ids[4096];
 int g_nids = 0;
@@ -151,7 +171,7 @@ uint32_t shader_hash(IFace sh)
     return h;
 }
 
-const ShaderId* identify(IFace sh)
+ShaderId* identify(IFace sh)
 {
     for (int i = 0; i < g_nids; ++i) {
         if (g_ids[i].ptr == sh) {
@@ -159,9 +179,10 @@ const ShaderId* identify(IFace sh)
         }
     }
     ShaderId id = {sh, shader_hash(sh), -1};
-    for (int k = 0; k < kNumPrograms; ++k) {
-        if (g_programs[k].hash == id.hash) {
+    for (int k = 0; k < kNumPrograms + g_nextra; ++k) {
+        if (program(k).hash == id.hash) {
             id.program = k;
+            break;
         }
     }
     if (g_nids < 4096) {
@@ -179,12 +200,13 @@ char g_dir[MAX_PATH];
 ULONGLONG g_start = 0;  // first Present
 DWORD g_summary_ms = 1000, g_dump_ms = 3000, g_dump_start_s = 60, g_dump_count = 100, g_draw_cap = 96;
 long g_lines_left = 400000;
-ULONGLONG g_last_summary[32];
+ULONGLONG g_last_summary[kNumPrograms + _countof(g_extra)];
 ULONGLONG g_last_dump = 0;
 DWORD g_dumps = 0;
 DWORD g_frame = 0;
 DWORD g_draws_since = 0;
 bool g_dump_frame = false;
+bool g_scenario = false;
 bool g_bloom = false;
 bool g_bloom_visible = false;
 int g_post_draw = 0;
@@ -426,7 +448,7 @@ void write_texture(IFace dev, IFace tex, const char* path)
         IFace src = nullptr;
         if (d.Pool == POOL_DEFAULT && (d.Usage & USAGE_RENDERTARGET)) {
             src = readback(dev, surf, &d);
-        } else if (d.Pool != POOL_DEFAULT) {
+        } else if (d.Pool != POOL_DEFAULT || g_scenario) {
             src = surf;
             reinterpret_cast<ULONG(__stdcall*)(IFace)>(vt(surf)[1])(surf);  // AddRef
         }
@@ -459,6 +481,132 @@ void write_texture(IFace dev, IFace tex, const char* path)
     if (f) {
         fclose(f);
     }
+}
+
+// --- replay captures -----------------------------------------------------------------------
+
+// Enhanced can replace the archive VS. Keep the actual bytecode once per shader.
+void save_shader(IFace sh, ShaderId* id, const char* stage)
+{
+    if (!id->hash || id->saved) {
+        return;
+    }
+    auto get = slot<GetFunctionFn>(sh, 4);
+    UINT n = 0;
+    if (FAILED(get(sh, nullptr, &n))) {
+        return;
+    }
+    uint8_t* bytes = static_cast<uint8_t*>(malloc(n));
+    if (bytes && SUCCEEDED(get(sh, bytes, &n)) && fnv(bytes, n) == id->hash) {
+        char path[MAX_PATH];
+        sprintf_s(path, "%s\\%s-%08X.bin", g_dir, stage, id->hash);
+        FILE* file = nullptr;
+        if (!fopen_s(&file, path, "wb")) {
+            id->saved = fwrite(bytes, 1, n, file) == n;
+            if (fclose(file)) {
+                id->saved = false;
+            }
+        }
+    }
+    free(bytes);
+    if (!id->saved) {
+        logf("  FAILED shader %s-%08X", stage, id->hash);
+    }
+}
+
+bool save_constants(IFace dev, int draw)
+{
+    IFace decl = nullptr;
+    if (FAILED(slot<GetShaderFn>(dev, DEV_GetVertexDeclaration)(dev, &decl)) || !decl) {
+        return false;
+    }
+    // D3D9 MAXD3DDECLLENGTH elements plus D3DDECL_END. GetDeclaration includes END.
+    VertexElement elements[64 + 1];
+    UINT count = _countof(elements);
+    HRESULT hr = slot<GetDeclarationFn>(decl, 4)(decl, elements, &count);
+    release(decl);
+    float vs[256 * 4], ps[224 * 4];  // vs_3_0 and ps_3_0 float register files
+    if (FAILED(hr) || !count || count > _countof(elements) || elements[count - 1].stream != 0xff ||
+        FAILED(slot<GetConstFn>(dev, DEV_GetVertexShaderConstantF)(dev, 0, vs, 256)) ||
+        FAILED(slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, ps, 224))) {
+        return false;
+    }
+    char path[MAX_PATH];
+    sprintf_s(path, "%s\\f%06lu-d%04d.bin", g_dir, g_frame, draw);
+    FILE* file = nullptr;
+    if (fopen_s(&file, path, "wb")) {
+        return false;
+    }
+    bool ok = fwrite(vs, sizeof(vs), 1, file) == 1 && fwrite(ps, sizeof(ps), 1, file) == 1 &&
+        fwrite(elements, sizeof(VertexElement), count, file) == count;
+    return fclose(file) == 0 && ok;
+}
+
+void log_state(IFace dev, int draw, UINT type, INT base, UINT minv, UINT nverts, UINT start, UINT prims)
+{
+    Viewport vp = {};
+    RECT rect = {};
+    if (!save_constants(dev, draw) || FAILED(slot<GetViewportFn>(dev, DEV_GetViewport)(dev, &vp)) ||
+        FAILED(slot<GetScissorRectFn>(dev, DEV_GetScissorRect)(dev, &rect))) {
+        logf("  FAILED state f=%lu d=%d", g_frame, draw);
+        return;
+    }
+    // D3DRENDERSTATETYPE values (skip reserved holes). Preserve the DWORD bits,
+    // including float-encoded states such as depth bias, without decimal conversion.
+    static const DWORD states[] = {
+        7, 8, 9, 14, 15, 16, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 34, 35, 36, 37, 38,
+        48, 52, 53, 54, 55, 56, 57, 58, 59, 60, 128, 129, 130, 131, 132, 133, 134, 135,
+        136, 137, 139, 140, 141, 142, 143, 145, 146, 147, 148, 151, 152, 154, 155, 156,
+        157, 158, 159, 160, 161, 162, 163, 165, 166, 167, 168, 170, 171, 172, 173, 174,
+        175, 176, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+        192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209};
+    char line[8192];  // <16 chars per RS, <12 per sampler state
+    int at = sprintf_s(line, " state f=%lu d=%d dip=%u,%d,%u,%u,%u,%u vp=%lu,%lu,%lu,%lu,%.9g,%.9g "
+        "scissor=%ld,%ld,%ld,%ld rs=", g_frame, draw, type, base, minv, nverts, start, prims,
+        vp.x, vp.y, vp.width, vp.height, vp.minZ, vp.maxZ, rect.left, rect.top, rect.right, rect.bottom);
+    const char* sep = "";
+    for (DWORD state : states) {
+        DWORD value;
+        if (SUCCEEDED(slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, state, &value))) {
+            at += sprintf_s(line + at, sizeof(line) - at, "%s%lu:%lu", sep, state, value);
+            sep = ",";
+        }
+    }
+    for (DWORD s = 0; s < 16; ++s) {  // ps_3_0 samplers, D3DSAMP_ADDRESSU through D3DSAMP_DMAPOFFSET
+        at += sprintf_s(line + at, sizeof(line) - at, " s%lu=", s);
+        for (DWORD state = 1; state <= 13; ++state) {
+            DWORD value;
+            if (FAILED(slot<GetSamplerStateFn>(dev, DEV_GetSamplerState)(dev, s, state, &value))) {
+                logf("  FAILED state f=%lu d=%d sampler=%lu state=%lu", g_frame, draw, s, state);
+                return;
+            }
+            at += sprintf_s(line + at, sizeof(line) - at, "%s%lu", state == 1 ? "" : ",", value);
+        }
+    }
+    logf("%s", line);
+}
+
+// Bright pass 0CFF7616 samples the frame's adapted luminance in s1 (paint-re.md §9).
+void log_exposure(IFace dev)
+{
+    IFace tex = nullptr, surf = nullptr, sys = nullptr;
+    slot<GetTextureFn>(dev, DEV_GetTexture)(dev, 1, &tex);
+    SurfaceDesc d = {};
+    if (tex && slot<GetTypeFn>(tex, 10)(tex) == RTYPE_TEXTURE &&
+        SUCCEEDED(slot<GetSurfaceLevelFn>(tex, 18)(tex, 0, &surf))) {
+        sys = readback(dev, surf, &d);
+    }
+    LockedRect lr;
+    if (sys && d.Width == 1 && d.Height == 1 && d.Format == 114 &&  // D3DFMT_R32F
+        SUCCEEDED(slot<LockRectFn>(sys, 13)(sys, &lr, nullptr, 0x10))) {
+        logf(" exposure f=%lu La=%.9g", g_frame, *static_cast<float*>(lr.pBits));
+        slot<UnlockRectFn>(sys, 14)(sys);
+    } else {
+        logf("  FAILED exposure f=%lu fmt=%u %ux%u", g_frame, d.Format, d.Width, d.Height);
+    }
+    release(sys);
+    release(surf);
+    release(tex);
 }
 
 // --- hooks --------------------------------------------------------------------------------
@@ -577,19 +725,27 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
     IFace ps = nullptr;
     slot<GetShaderFn>(dev, DEV_GetPixelShader)(dev, &ps);
     if (ps) {
-        const ShaderId* id = identify(ps);
+        ShaderId* id = identify(ps);
+        if (g_scenario && g_dump_frame) {
+            if (id->program >= 0 && g_frame_draws < static_cast<int>(g_draw_cap)) {
+                save_shader(ps, id, "ps");
+            }
+            if (g_scene_rt && id->hash == 0x0CFF7616) {
+                log_exposure(dev);
+            }
+        }
         release(ps);
         if (g_bloom && g_dump_frame && g_scene_rt) {
             trace_bloom(dev, id->hash);
         }
-        if (g_bloom && id->hash == 0x2F0359F4) {
+        if ((g_bloom || g_scenario) && id->hash == 0x2F0359F4) {
             // Shift's overview disables bloom. Avoid blocking its descent with
             // readbacks before the car and the gameplay mood have loaded.
             float tint[4] = {};
             slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, tint, 1);
             g_bloom_visible = tint[0] > 0 || tint[1] > 0 || tint[2] > 0;
         }
-        if (!g_bloom && id->hash == 0x2F0359F4 && g_tone_dumps < 3 && g_start && GetTickCount64() - g_start > 60000ull * (g_tone_dumps + 1)) {
+        if (!g_bloom && !g_scenario && id->hash == 0x2F0359F4 && g_tone_dumps < 3 && g_start && GetTickCount64() - g_start > 60000ull * (g_tone_dumps + 1)) {
             // the post chain's tone map (research/lights-re.md): its samplers (the colour-grading
             // LUTs g_samColourGradingFrom/To among them) and constants
             ++g_tone_dumps;
@@ -621,10 +777,14 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
             ULONGLONG t = GetTickCount64();
             float c[56 * 4];
             if (g_dump_frame && g_frame_draws < static_cast<int>(g_draw_cap)) {
-                ++g_frame_draws;
+                int draw = g_frame_draws++;
                 IFace vs = nullptr;
                 slot<GetShaderFn>(dev, DEV_GetVertexShader)(dev, &vs);
-                uint32_t vh = vs ? identify(vs)->hash : 0;
+                ShaderId* vid = vs ? identify(vs) : nullptr;
+                uint32_t vh = vid ? vid->hash : 0;
+                if (g_scenario && vid) {
+                    save_shader(vs, vid, "vs");
+                }
                 release(vs);
                 DWORD srgbw = 0, blend = 0, sb = 0, db = 0;
                 slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, RS_SRGBWRITEENABLE, &srgbw);
@@ -635,9 +795,16 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 slot<GetRenderTargetFn>(dev, DEV_GetRenderTarget)(dev, 0, &rt);
                 char samp[1024];
                 describe_samplers(dev, samp, sizeof(samp));
-                logf(" draw f=%lu %s ps=%08X vs=%08X prims=%u verts=%u start=%u rt=%p srgbwrite=%lu blend=%lu/%lu/%lu%s",
-                    g_frame, g_programs[id->program].name, id->hash, vh, prims, nverts, start, rt, srgbw, blend, sb, db,
-                    samp);
+                char suffix[32] = {};
+                if (g_scenario) {
+                    sprintf_s(suffix, " d=%d", draw);
+                }
+                logf(" draw f=%lu %s ps=%08X vs=%08X prims=%u verts=%u start=%u rt=%p srgbwrite=%lu blend=%lu/%lu/%lu%s%s",
+                    g_frame, program(id->program).name, id->hash, vh, prims, nverts, start, rt, srgbw, blend, sb, db,
+                    samp, suffix);
+                if (g_scenario) {
+                    log_state(dev, draw, type, base, minv, nverts, start, prims);
+                }
                 slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, c, 56);
                 log_consts("ps", c, 0, 56);
                 float v[16 * 4];
@@ -645,15 +812,19 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 log_consts("vs", v, 96, 16);
                 slot<GetConstFn>(dev, DEV_GetVertexShaderConstantF)(dev, 0, v, 12);
                 log_consts("panels", v, 0, 12);
-                const bool decal = g_programs[id->program].decal;
-                if ((id->program < kPaintPrograms || decal) && rt) {
-                    if (!g_scene_rt) {
+                const bool decal = program(id->program).decal;
+                const bool tyre = g_scenario && id->hash == 0x1D96E99D;  // GPCH 104
+                if ((id->program < kPaintPrograms || decal || tyre) && rt) {
+                    if (!g_scene_rt && !tyre) {
                         g_scene_rt = rt;
                         reinterpret_cast<ULONG(__stdcall*)(IFace)>(vt(rt)[1])(rt);
                     }
                     // For artwork keep s0 (ink and blend mask) and s1 (environment).
                     // Decal_LOD1 s2 is the shadow map, unlike GPCH 26's light map.
-                    for (DWORD s = decal ? 0 : 1; s <= (decal ? 1u : 2u); ++s) {
+                    // GPCH 26 also samples the PSSM at s3 and dirt at s4. Tyres
+                    // sample a cube in s1, unlike the spherical map on paint.
+                    DWORD last = g_scenario && id->hash == 0x761B0520 ? 4 : (decal ? 1 : 2);
+                    for (DWORD s = decal ? 0 : 1; s <= last; ++s) {
                         IFace tex = nullptr;
                         slot<GetTextureFn>(dev, DEV_GetTexture)(dev, s, &tex);
                         if (!tex) {
@@ -668,7 +839,7 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                         }
                         // A car can bind the same spherical map many times. Each
                         // synchronous readback would overwrite the same file.
-                        if (dynamic && s == 1 ? tex != g_frame_env : !seen) {
+                        if (dynamic && s == 1 && !g_scenario ? tex != g_frame_env : !seen) {
                             char path[MAX_PATH];
                             sprintf_s(path, "%s\\f%06lu-s%lu-%p.tex", g_dir, g_frame, s, tex);
                             write_texture(dev, tex, path);
@@ -688,7 +859,7 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 slot<GetConstFn>(dev, DEV_GetPixelShaderConstantF)(dev, 0, c, 56);
                 char ts[16];
                 stamp(ts, sizeof(ts));
-                logf("sum t=%.2f %s f=%lu %s prims=%u", now_s(), ts, g_frame, g_programs[id->program].name, prims);
+                logf("sum t=%.2f %s f=%lu %s prims=%u", now_s(), ts, g_frame, program(id->program).name, prims);
                 log_consts("ps", c, 0, 56);
             }
         }
@@ -770,7 +941,7 @@ void end_frame(IFace dev)
         g_scene_rt = nullptr;
         logf("end dump f=%lu draws=%d", g_frame, g_frame_draws);
         fflush(g_log);
-        if (g_bloom) {
+        if (g_bloom || g_scenario) {
             // A post readback on a VM can outlast the interval. Leave the
             // requested time for gameplay between completed captures.
             t = g_last_dump = GetTickCount64();
@@ -779,13 +950,16 @@ void end_frame(IFace dev)
     ++g_frame;
     g_post_draw = 0;
     g_dump_frame = false;
-    if ((!g_bloom || g_bloom_visible) && g_dumps < g_dump_count && t - g_start >= g_dump_start_s * 1000ull &&
+    if ((!(g_bloom || g_scenario) || g_bloom_visible) && g_dumps < g_dump_count && t - g_start >= g_dump_start_s * 1000ull &&
         t - g_last_dump >= g_dump_ms) {
         g_dump_frame = true;
         g_last_dump = t;
         ++g_dumps;
         g_scene_written = false;
         g_frame_env = nullptr;
+        if (g_scenario) {
+            g_ntex_seen = 0;  // include even managed light maps in every frame
+        }
         g_frame_draws = 0;
         char ts[16];
         stamp(ts, sizeof(ts));
@@ -1030,6 +1204,21 @@ void start(HMODULE self)
     g_dump_start_s = GetPrivateProfileIntA("probe", "dump_start_s", 60, ini);
     g_dump_count = GetPrivateProfileIntA("probe", "dump_count", 100, ini);
     g_bloom = GetPrivateProfileIntA("probe", "bloom", 0, ini) != 0;
+    g_scenario = GetPrivateProfileIntA("probe", "scenario", 0, ini) != 0;
+    if (g_scenario) {
+        static char section[8192];
+        GetPrivateProfileSectionA("scenario_ps", section, sizeof(section), ini);
+        for (char* p = section; *p && g_nextra < _countof(g_extra);) {
+            char* next = p + strlen(p) + 1;
+            if (char* value = strchr(p, '=')) {
+                *value++ = '\0';
+                if (uint32_t hash = strtoul(value, nullptr, 16)) {
+                    g_extra[g_nextra++] = {hash, p};
+                }
+            }
+            p = next;
+        }
+    }
     for (Program& program : g_programs) {
         if (program.decal) {
             program.hash = GetPrivateProfileIntA("probe", program.name, static_cast<int>(program.hash), ini);
