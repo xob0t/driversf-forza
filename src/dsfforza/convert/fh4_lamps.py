@@ -9,10 +9,11 @@ LIGHT_OFFSET = 423718142
 LIGHT_MASK_ENABLED = 145932671  # normlite PS sets its indexed contribution to zero without the mask
 EMISSIVE_OFFSET = 1227912096
 EMISSIVE_ENABLED = 200487307
-# glm_ch1_illuminatingglass_ch1mask CBMP. See fh4-emitters.md, "Rear turn glass".
-GLASS_EMISSION_RGB_MAP = 4285001346  # [11].w
+# glm_ch1_illuminatingglass* and gls_ch1glossopacityemissive(_lego) CBMP.
+# See research/fh4-emitters.md.
+GLASS_EMISSION_RGB_MAP = 4285001346  # [11].w / [12].y / [10].w
 GLASS_EMISSION_COLOUR = 2614023278  # [1].rgb
-GLASS_EMISSION_GAINS = (1866843633, 325377669)  # [8].w, [9].x
+GLASS_EMISSION_GAINS = (1866843633, 325377669)  # [8].w,[9].x or [8].z,[8].w
 LIGHTING = {
     "lighting_ch1normlite_ch1mask",
     "lighting_ch1normlite_ch1mask_ch1opacity",
@@ -30,8 +31,16 @@ EMISSIVE = {
     "int_m_ch1normglossalphaemissive",
     "m_ch1normglossalphaemissive",
     "m_ch2normglossalphaemissive",
-    "gls_ch1glossopacityemissive",
 }
+# Emissive glass shaders whose CarLightScenario.pc.pso gates emission by
+# EMISSIVE_ENABLED, both GLASS_EMISSION_GAINS, and (when RGB_MAP is False)
+# GLASS_EMISSION_COLOUR.
+GLASS_EMISSIVE_SHADERS = frozenset(
+    {
+        "gls_ch1glossopacityemissive",
+        "gls_ch1glossopacityemissive_lego",
+    }
+)
 
 # Controller outputs in cars/_library/DefaultLightControllers.xml and the
 # 64-entry enum table in ForzaHorizon4.exe (VA 0x145501640; index 70 is
@@ -131,15 +140,39 @@ def _glass_turn(kind, part, fields):
     return GLASS_TURN_PARTS.get((kind.casefold(), part, index.value))
 
 
+def _glass_emissive_active(fields):
+    """Require positive gains and nonzero scalar emission (or RGB emission map).
+
+    Matches gls_ch1glossopacityemissiveCarLightScenario.pc.pso (CBMP 0x766) and
+    gls_ch1glossopacityemissive_legoCarLightScenario.pc.pso (CBMP 0xa1a):
+    when EMISSIVE_ENABLED is True, the shader multiplies T10[22]/T9[20] (scaled
+    by CB0[0][1].rgb when GLASS_EMISSION_RGB_MAP is False) by the indexed
+    controller and the product of both GLASS_EMISSION_GAINS.
+    """
+    if getattr(fields.get(EMISSIVE_ENABLED), "value", None) is not True:
+        return False
+    if not all((getattr(fields.get(key), "value", None) or 0) > 0 for key in GLASS_EMISSION_GAINS):
+        return False
+    rgb_map = getattr(fields.get(GLASS_EMISSION_RGB_MAP), "value", None)
+    if rgb_map is True:
+        return True
+    if rgb_map is not False:
+        return False
+    colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
+    return bool(colour and any(channel > 0 for channel in colour[:3]))
+
+
 def _active_offset(part, params):
     shader, fields = params.shader_name, params.parameters
     if shader in LIGHTING:
         if "normlite_" in shader and not getattr(fields.get(LIGHT_MASK_ENABLED), "value", False):
             return None
         field = fields.get(LIGHT_OFFSET)
-    elif shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
-        if shader == "gls_ch1glossopacityemissive" and "bulb" not in part:
+    elif shader in GLASS_EMISSIVE_SHADERS:
+        if part.endswith(("glass", "covers")) or not _glass_emissive_active(fields):
             return None
+        field = fields.get(EMISSIVE_OFFSET)
+    elif shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
         field = fields.get(EMISSIVE_OFFSET)
     else:
         return None

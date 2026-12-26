@@ -409,7 +409,7 @@ def labelled_lamp(kind, part, name, shader):
             return "drlred"
         if "turn" in name and part.endswith(("l", "r")):
             return "indicator_right" if part.endswith("r") else "indicator_left"
-        if kind == "PrimaryLights" and part.startswith("headlight") and "drl" not in name:
+        if kind == "PrimaryLights" and part.startswith("headlight") and "head" in name:
             return "oldhead"
         if kind == "SecondaryLights":
             if "reverse" in name:
@@ -421,14 +421,21 @@ def labelled_lamp(kind, part, name, shader):
     return None
 
 
-def lamp_role(kind, part, name, shader, *, fields=None):
+def lamp_role(kind, part, name, shader, *, fields=None, controller=None):
     if labelled := labelled_lamp(kind, part, name, shader):
         return labelled
     if kind == "PrimaryLights":
         if name == "gls_sealedbeam_014":
             return "oldhead"
         if shader.startswith("lighting_") and (
-            part in {"headlightlbulbs", "headlightrbulbs"} or name.endswith(("_head", "(headlight)"))
+            name.endswith(("_head", "(headlight)"))
+            or (
+                controller not in ("drlwhite", "fogwhite")
+                and (
+                    (part.startswith("headlight") and "drl" not in name)
+                    or part in {"headlightlbulbs", "headlightrbulbs"}
+                )
+            )
         ):
             return "oldhead"
     if kind != "SecondaryLights":
@@ -445,7 +452,7 @@ def lamp_role(kind, part, name, shader, *, fields=None):
         if name.endswith("_custom_reverse"):
             return "reverse_light"
     if shader.startswith("lighting_"):
-        if part == "taillightchmsl":
+        if part == "taillightchmsl" and controller not in ("reverse_light", "fogred"):
             return "tail_light"
         return next((role for suffix, role in REAR_FUNCTIONS.items() if name.endswith(suffix)), None)
     return None
@@ -611,10 +618,10 @@ def emitter_role(kind, part, name, params):
     # The generic headlight and unsided turn defaults below lose that detail.
     if controller in ("indicator_left", "indicator_right", "slinlorange", "slinrorange"):
         return controller
-    if lamp := lamp_role(kind, part, name, params.shader_name, fields=params.parameters):
-        # A red running surface can carry an indexed running or combined
-        # tail/brake signal. Keep other explicit model roles on conflicts.
-        if lamp == "drlred" and controller in ("taillightst", "taillight2S"):
+    if lamp := lamp_role(kind, part, name, params.shader_name, fields=params.parameters, controller=controller):
+        # A generic red running/tail fallback yields to an indexed running,
+        # tail/brake, reverse or rear-fog controller. Keep explicit named roles.
+        if lamp == "drlred" and controller in ("taillightst", "taillight2S", "reverse_light", "fogred"):
             return controller
         return lamp
     if name == "turn_signal" and part.endswith("r"):
