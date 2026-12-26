@@ -10,7 +10,7 @@ root:
 
 Collects unittest.TestCase classes and plain module-level test_* functions
 (assert-based; pytest collects the same files too). A test file whose import
-needs a package that isn't installed (lupa for the register.lua test, in the
+needs an optional package that isn't installed (lupa for the register.lua test, in the
 `test` dependency group) is reported as skipped, not passed. The PowerShell
 test tools/wsb/test-host-session.ps1 and the plugin's offline test
 (tools/asi/build.ps1 -Test) are run on their own; tools/install.ps1 is run by
@@ -60,9 +60,11 @@ def load(path: Path) -> unittest.TestSuite:
     try:
         spec.loader.exec_module(module)
     except ModuleNotFoundError as error:
-        if (error.name or "").split(".")[0] == "dsfforza":
-            raise  # a repo module: a real failure
-        reason = f"{path.name}: needs {error.name} (uv sync --group test)"
+        # Only optional dependencies may skip a file. A missing test helper or
+        # a broken import in an installed dependency must fail collection.
+        if error.name not in {"lupa", "capstone", "tkinter", "_tkinter"}:
+            raise
+        reason = f"{path.name}: needs {error.name}"
 
         class Skipped(unittest.TestCase):
             def test_file(self):
