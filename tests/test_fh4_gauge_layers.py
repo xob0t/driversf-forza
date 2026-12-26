@@ -3405,7 +3405,7 @@ class TestBackingSubtraction(unittest.TestCase):
         return digital_dash.Quad(corners, uv, digital_dash.GEAR, [[0, 1, 2], [0, 2, 3]], single_sided=True)
 
     @staticmethod
-    def _section_area(sec: carbin.Section, mat: str | None = None) -> float:
+    def _surface_area(sec: carbin.Section, z_surface: float, mat: str | None = None) -> float:
         pos = gauges._pool_positions(sec.lod0_vertices)
         total = 0.0
         for sub in sec.subsections:
@@ -3415,10 +3415,38 @@ class TestBackingSubtraction(unittest.TestCase):
             if not len(tris):
                 continue
             p = pos[tris]
-            total += 0.5 * float(np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1).sum())
+            on_surf = np.all(np.abs(p[:, :, 2] - z_surface) < 1e-6, axis=1)
+            if not on_surf.any():
+                continue
+            ps = p[on_surf]
+            total += 0.5 * float(np.linalg.norm(np.cross(ps[:, 1] - ps[:, 0], ps[:, 2] - ps[:, 0]), axis=1).sum())
         return total
 
-    def test_partial_behind_backing_punches_exact_frustum_hole_and_interpolates_attrs(self):
+    @staticmethod
+    def _unmatched_interior_edges(sec: carbin.Section, outer_bounds: tuple[float, float, float, float]) -> list:
+        """Return any directed edge (u, v) whose reverse (v, u) is missing and which is not on the outer square."""
+        pos = gauges._pool_positions(sec.lod0_vertices)
+        x0, x1, y0, y1 = outer_bounds
+        directed: set[tuple[int, int]] = set()
+        for sub in sec.subsections:
+            for a, b, c in sub.tri_array().tolist():
+                directed.update(((a, b), (b, c), (c, a)))
+        bad = []
+        for u, v in directed:
+            if (v, u) in directed:
+                continue
+            pu, pv = pos[u], pos[v]
+            on_outer = (
+                (abs(pu[0] - x0) < 1e-6 and abs(pv[0] - x0) < 1e-6)
+                or (abs(pu[0] - x1) < 1e-6 and abs(pv[0] - x1) < 1e-6)
+                or (abs(pu[1] - y0) < 1e-6 and abs(pv[1] - y0) < 1e-6)
+                or (abs(pu[1] - y1) < 1e-6 and abs(pv[1] - y1) < 1e-6)
+            )
+            if not on_outer:
+                bad.append((u, v))
+        return bad
+
+    def test_partial_behind_backing_recesses_watertight_pocket_and_interpolates_attrs(self):
         # Digital display 20x20 mm at z = 0.0; eye at (0, 0, 0.5) (distance 500 mm).
         # Backing plane at z = -0.0005 (0.5 mm behind, like FER_812Superfast_18's -0.477 mm yellow dial).
         eye = (0.0, 0.0, 0.5)
@@ -3448,37 +3476,46 @@ class TestBackingSubtraction(unittest.TestCase):
         scale = (0.5 - z_back) / 0.5
         expected_cut = (0.02 * scale) ** 2
         expected_rem = 0.10 * 0.10 - expected_cut
-        self.assertAlmostEqual(self._section_area(clipped, "gauge_emissive"), expected_rem, places=8)
+        self.assertAlmostEqual(self._surface_area(clipped, z_back, "gauge_emissive"), expected_rem, places=8)
 
-        # Every surviving triangle preserves +Z winding, stays at z = z_back, and linearly interpolates UV0/UV1/AO.
+        # Zero unmatched interior edges: conforming T-junction splits + watertight recessed skirt!
+        self.assertEqual(self._unmatched_interior_edges(clipped, (-0.05, 0.05, -0.05, 0.05)), [])
+
+        # Every surface triangle preserves +Z winding and linearly interpolates UV0/UV1/AO;
+        # every recessed floor triangle sits strictly past -SHEET_SAFE_DEPTH from the display.
         pos = carbin.pool_arrays(clipped.lod0_vertices)[0]
         out_tris = clipped.subsections[0].tri_array()
         self.assertGreater(len(out_tris), 2)
+        n_recess = 0
         for tri in out_tris:
             p = pos[tri]
-            self.assertGreater(float(np.cross(p[1] - p[0], p[2] - p[0])[2]), 0.0)
-            np.testing.assert_allclose(p[:, 2], z_back, atol=1e-9)
+            if np.all(np.abs(p[:, 2] - z_back) < 1e-6):
+                self.assertGreater(float(np.cross(p[1] - p[0], p[2] - p[0])[2]), 0.0)
+            elif np.all(p[:, 2] < z_back - digital_dash.SHEET_SAFE_DEPTH + 1e-4):
+                n_recess += 1
+                self.assertGreater(float(np.cross(p[1] - p[0], p[2] - p[0])[2]), 0.0)
+        self.assertGreater(n_recess, 0)
         for v in clipped.lod0_vertices[4:]:
             x, y, z = v.position
-            self.assertAlmostEqual(z, z_back, places=9)
-            u_exp = (x + 0.05) / 0.10
-            v_exp = (y + 0.05) / 0.10
-            self.assertAlmostEqual(v.uv0[0], u_exp, places=7)
-            self.assertAlmostEqual(v.uv0[1], v_exp, places=7)
-            self.assertAlmostEqual(v.uv1[0], 2.0 * u_exp, places=7)
-            self.assertAlmostEqual(v.uv1[1], 2.0 * v_exp, places=7)
-            self.assertAlmostEqual(v.normal[2], 1.0, places=7)
-            self.assertLessEqual(abs(v.extra[0] - round(100.0 + 100.0 * u_exp)), 1)
-            self.assertEqual(v.extra[1:], bytes([1, 2, 3]))
+            if abs(z - z_back) < 1e-6:
+                u_exp = (x + 0.05) / 0.10
+                v_exp = (y + 0.05) / 0.10
+                self.assertAlmostEqual(v.uv0[0], u_exp, places=7)
+                self.assertAlmostEqual(v.uv0[1], v_exp, places=7)
+                self.assertAlmostEqual(v.uv1[0], 2.0 * u_exp, places=7)
+                self.assertAlmostEqual(v.uv1[1], 2.0 * v_exp, places=7)
+                self.assertAlmostEqual(v.normal[2], 1.0, places=7)
+                self.assertLessEqual(abs(v.extra[0] - round(100.0 + 100.0 * u_exp)), 1)
+                self.assertEqual(v.extra[1:], bytes([1, 2, 3]))
         # Original untouched corners 0..3 are reused directly (no duplicate corner vertices).
         self.assertTrue({0, 1, 2, 3}.issubset(set(out_tris.ravel().tolist())))
 
-        # Re-running subtraction is a no-op (zero remaining overlap behind the display).
+        # Re-running is a no-op (zero remaining overlap behind the display within SHEET_SAFE_DEPTH).
         before_sec = sections[0]
         gauges._clip_backing_faces(sections, [quad], eye)
         self.assertIs(sections[0], before_sec)
 
-    def test_coplanar_both_windings_dropped_while_front_walls_far_and_glass_untouched(self):
+    def test_coplanar_both_windings_recessed_while_front_walls_far_and_glass_untouched(self):
         eye = (0.0, 0.0, 0.5)
         quad = self._make_rect_quad(-0.02, 0.02, -0.02, 0.02, 0.0)
         z0 = 0.0
@@ -3521,20 +3558,28 @@ class TestBackingSubtraction(unittest.TestCase):
         sections = [sec]
 
         gauges._clip_backing_faces(sections, [quad], eye)
-        # Coplanar subsection completely dropped; all 4 protected subsections survive untouched.
         kept_subs = sections[0].subsections
-        self.assertEqual(len(kept_subs), 4)
-        self.assertIs(kept_subs[0], sub_front)
-        self.assertIs(kept_subs[1], sub_wall)
-        self.assertIs(kept_subs[2], sub_far)
-        self.assertIs(kept_subs[3], sub_glass)
+        # Coplanar subsection recessed past -SHEET_SAFE_DEPTH (both windings); all 4 protected subsections untouched.
+        self.assertEqual(len(kept_subs), 5)
+        pos = gauges._pool_positions(sections[0].lod0_vertices)
+        copl_z = pos[kept_subs[0].tri_array()][:, :, 2]
+        self.assertLessEqual(float(copl_z.max()), -digital_dash.SHEET_SAFE_DEPTH)
+        self.assertIs(kept_subs[1], sub_front)
+        self.assertIs(kept_subs[2], sub_wall)
+        self.assertIs(kept_subs[3], sub_far)
+        self.assertIs(kept_subs[4], sub_glass)
+
+        # Re-running is a no-op now that both coplanar windings sit past -SHEET_SAFE_DEPTH.
+        prev = sections[0]
+        gauges._clip_backing_faces(sections, [quad], eye)
+        self.assertIs(sections[0], prev)
 
         # Missing/empty eye cleanly skips without mutating anything.
         sections2 = [sec]
         gauges._clip_backing_faces(sections2, [quad], ())
         self.assertIs(sections2[0], sec)
 
-    def test_straddling_bezel_preserves_front_portion_and_trims_only_hidden_tail(self):
+    def test_straddling_bezel_preserves_front_portion_and_recesses_hidden_tail(self):
         # Straddling trim triangle (like REN_Clio197_07 / FER_812Superfast_18 right pod):
         # tilts from z = -0.5 mm (behind) to z = +1.5 mm (in front), angle ~5.7 deg (cos ~ 0.995).
         eye = (0.0, 0.0, 0.5)
@@ -3553,16 +3598,19 @@ class TestBackingSubtraction(unittest.TestCase):
         gauges._clip_backing_faces(sections, [quad], eye)
         pos = gauges._pool_positions(sections[0].lod0_vertices)
         tris = sections[0].subsections[0].tri_array()
-        # Only the front portion (z >= 0) survives: z_min is at the display plane (z == +COPLANAR_EPS),
-        # and the apex at z = +1.5 mm is intact.
-        surv_z = pos[tris][:, :, 2]
-        self.assertGreaterEqual(float(surv_z.min()), -1e-7)
-        self.assertAlmostEqual(float(surv_z.max()), 0.0015, places=7)
+        # Front apex at z = +1.5 mm is intact; no parallel face remains in [-SHEET_SAFE_DEPTH, 0).
+        all_z = pos[tris][:, :, 2]
+        self.assertAlmostEqual(float(all_z.max()), 0.0015, places=7)
+        self.assertLessEqual(float(all_z.min()), -digital_dash.SHEET_SAFE_DEPTH)
+        # Re-running is a no-op (zero remaining Z-fighting behind the display).
+        prev = sections[0]
+        gauges._clip_backing_faces(sections, [quad], eye)
+        self.assertIs(sections[0], prev)
 
     def test_oblique_display_frustum_aligns_with_eye_silhouette_zero_crack(self):
         # Display tilted ~39 deg around X (like POR_918Spyder_14): eye-frustum projection shifts the
-        # cutout along Y on the backing plane; rays from eye inside the display miss the backing,
-        # while rays just outside hit the backing cleanly.
+        # cutout along Y on the backing plane; rays from eye inside the display hit only the recessed
+        # floor (past -SHEET_SAFE_DEPTH), while rays just outside hit the original backing cleanly.
         eye = np.array((0.0, 0.4, 0.5), dtype=float)  # ~39 deg above center
         quad = self._make_rect_quad(-0.01, 0.01, -0.01, 0.01, 0.0)
         z_back = -0.001  # 1.0 mm behind
@@ -3578,20 +3626,20 @@ class TestBackingSubtraction(unittest.TestCase):
         sections = [sec]
 
         gauges._clip_backing_faces(sections, [quad], tuple(eye))
-        # Ray from eye through (x, y, 0) intersects z = z_back at:
-        # P(x, y) = eye + ((z_back - eye.z) / (0 - eye.z)) * ((x, y, 0) - eye).
-        # At y = +0.01, P_y = 0.4 + 1.002 * (-0.39) = +0.00922 (shifted -0.78 mm below +0.01!).
-        # At y = -0.01, P_y = 0.4 + 1.002 * (-0.41) = -0.01082 (shifted -0.82 mm below -0.01!).
+        self.assertEqual(self._unmatched_interior_edges(sections[0], (-0.05, 0.05, -0.05, 0.05)), [])
         t_ray = (z_back - eye[2]) / (0.0 - eye[2])
         p_hi = eye + t_ray * (np.array((0.0, 0.01, 0.0)) - eye)
         p_lo = eye + t_ray * (np.array((0.0, -0.01, 0.0)) - eye)
         pos = gauges._pool_positions(sections[0].lod0_vertices)
         tris = sections[0].subsections[0].tri_array()
 
-        def hit_backing(pt_xy: tuple[float, float]) -> bool:
+        def hit_surface_backing(pt_xy: tuple[float, float]) -> bool:
             px, py = pt_xy
             for tri in tris:
-                a, b, c = pos[tri, :2]
+                p = pos[tri]
+                if not np.all(np.abs(p[:, 2] - z_back) < 1e-6):
+                    continue
+                a, b, c = p[:, :2]
                 v0, v1, v2 = b - a, c - a, np.array((px, py)) - a
                 d00, d01, d11 = v0 @ v0, v0 @ v1, v1 @ v1
                 d20, d21 = v2 @ v0, v2 @ v1
@@ -3604,12 +3652,12 @@ class TestBackingSubtraction(unittest.TestCase):
                     return True
             return False
 
-        # Just inside the shifted eye shadow -> hole (no backing to Z-fight).
-        self.assertFalse(hit_backing((0.0, float(p_hi[1]) - 0.0002)))
-        self.assertFalse(hit_backing((0.0, float(p_lo[1]) + 0.0002)))
-        # Just outside the shifted eye shadow (including y=+0.0098 where orthogonal clip would have left a crack!) -> intact backing.
-        self.assertTrue(hit_backing((0.0, float(p_hi[1]) + 0.0002)))
-        self.assertTrue(hit_backing((0.0, float(p_lo[1]) - 0.0002)))
+        # Just inside the shifted eye shadow -> recessed (no surface backing at z_back to Z-fight).
+        self.assertFalse(hit_surface_backing((0.0, float(p_hi[1]) - 0.0002)))
+        self.assertFalse(hit_surface_backing((0.0, float(p_lo[1]) + 0.0002)))
+        # Just outside the shifted eye shadow -> intact surface backing at z_back.
+        self.assertTrue(hit_surface_backing((0.0, float(p_hi[1]) + 0.0002)))
+        self.assertTrue(hit_surface_backing((0.0, float(p_lo[1]) - 0.0002)))
 
     def test_lazy_vertex_pool_preserves_quaternions_and_arrays(self):
         eye = (0.0, 0.0, 0.5)
@@ -3655,9 +3703,9 @@ class TestBackingSubtraction(unittest.TestCase):
         self.assertEqual(len(pool), 4)
         self.assertEqual(len(pool.quaternions), 4)
 
-    def test_panel_bind_clips_backing_without_moving_digital_vertices(self):
+    def test_panel_bind_recesses_backing_without_moving_digital_vertices(self):
         # End-to-end Panel.bind: digital gear quad stays at z = 0.0 (preserving front needle clearance),
-        # while a behind-plane gauge_emissive backing face at z = -0.477 mm gets an exact cutout.
+        # while a behind-plane gauge_emissive backing face at z = -0.477 mm gets a watertight recessed pocket.
         eye = (0.0, 0.0, 0.6)
         z_back = -0.000477
         # Vertices 0..3: digital gear quad at z = 0.0; 4..7: large backing dial at z = -0.477 mm.
@@ -3694,11 +3742,12 @@ class TestBackingSubtraction(unittest.TestCase):
         # Digital vertices did NOT shift along Z (preserves front needle clearance!).
         dig_pts = np.asarray(bound.digital_plan.quads[0].corners, dtype=float)
         np.testing.assert_allclose(dig_pts[:, 2], 0.0, atol=1e-12)
-        # Digital subsection stripped; backing subsection clipped to exact remaining area.
+        # Digital subsection stripped; backing subsection has exact surface area and zero T-junctions.
         self.assertEqual([s.material for s in sections[0].subsections], ["gauge_emissive"])
         scale = (0.6 - z_back) / 0.6
         expected_rem = 0.08 * 0.08 - (0.02 * scale) ** 2
-        self.assertAlmostEqual(self._section_area(sections[0], "gauge_emissive"), expected_rem, places=8)
+        self.assertAlmostEqual(self._surface_area(sections[0], z_back, "gauge_emissive"), expected_rem, places=8)
+        self.assertEqual(self._unmatched_interior_edges(sections[0], (-0.04, 0.04, -0.04, 0.04)), [])
         # Original cf.static section is completely untouched (chase cabin & sky AO safe).
         self.assertEqual(len(sec.subsections), 2)
         self.assertEqual(len(sec.subsections[1].indices), 6)

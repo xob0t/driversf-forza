@@ -84,6 +84,9 @@ _BACKING_FACE_COS_MIN = math.sqrt(0.5)
 _BACKING_CLIP_EPS = 1e-10
 _BACKING_MIN_AREA_M2 = 1e-10
 _BACKING_CORNER_EPS = 1e-9
+_BACKING_WELD_EPS = 1e-6  # 1 um coincident-vertex welding tolerance (exact Euclidean seam)
+_BACKING_TJUNC_EPS = 1e-5  # 0.01 mm collinearity tolerance for conforming T-junction splits
+_BACKING_RECESS_DEPTH = _BACKING_SAFE_DEPTH + _BACKING_COPLANAR_EPS  # strictly past SHEET_SAFE_DEPTH
 # Capture-verified FH4 digital-gauge .vfont families (media/ui/Fonts.zip).
 # DG1_ArialBold is loaded solely for off-crop literal text advance bounds; it is
 # never rendered on-crop because of its unsolved vertical offset (research/fh4-digital-gauges.md).
@@ -5250,8 +5253,11 @@ def _quad_backing_slabs(quads: list, eye: np.ndarray) -> list[_BackingSlab]:
     return slabs
 
 
-def _subtract_bary_poly(poly: list[np.ndarray], planes: np.ndarray) -> list[list[np.ndarray]]:
-    """Convex polygon minus a 5-plane slab in barycentric coordinates on one backing triangle."""
+def _split_bary_poly(
+    poly: list[np.ndarray], planes: np.ndarray
+) -> tuple[list[list[np.ndarray]], list[np.ndarray] | None]:
+    """Partition a convex polygon against a 5-plane slab in barycentric coordinates:
+    returns (outside_pieces, inside_piece_or_None). Leaves a miss untouched."""
     eps = _BACKING_CLIP_EPS
     inside = poly
     pieces: list[list[np.ndarray]] = []
@@ -5271,11 +5277,11 @@ def _subtract_bary_poly(poly: list[np.ndarray], planes: np.ndarray) -> list[list
             if b >= -eps:
                 rest.append(end)
         if len(rest) < 3 or not any(float(v @ plane) > eps for v in rest):
-            return [poly]
+            return [poly], None
         if len(outside) >= 3 and any(float(v @ plane) < -eps for v in outside):
             pieces.append(outside)
         inside = rest
-    return pieces
+    return pieces, inside
 
 
 def _bary_poly_area(poly: list[np.ndarray], tri_area: float) -> float:
@@ -5305,11 +5311,19 @@ def _interpolate_quats(quats: np.ndarray, src_tris: np.ndarray, weights: np.ndar
     return unit.astype(quats.dtype)
 
 
-def _extend_vertex_pool(pool, src_tris: np.ndarray, weights: np.ndarray):
-    """Append barycentrically interpolated vertices while preserving _VertexPool arrays and quaternions."""
+def _apply_ray_shifts(new_pos: np.ndarray, shifts: np.ndarray, eye: np.ndarray) -> np.ndarray:
+    if not np.any(shifts > 0.0):
+        return new_pos
+    ray = new_pos - eye
+    rlen = np.linalg.norm(ray, axis=1, keepdims=True)
+    return new_pos + (shifts[:, None] / np.where(rlen > 1e-9, rlen, 1.0)) * ray
+
+
+def _extend_vertex_pool(pool, src_tris: np.ndarray, weights: np.ndarray, shifts: np.ndarray, eye: np.ndarray):
+    """Append barycentrically interpolated (optionally ray-recessed) vertices preserving arrays and quaternions."""
     if isinstance(pool, carbin._VertexPool) and pool._items is None and pool._arrays is not None:
         pos_a, nrm_a, uv0_a, uv1_a, ao_a = pool._arrays
-        new_pos = np.einsum("mv,mvc->mc", weights, pos_a[src_tris])
+        new_pos = _apply_ray_shifts(np.einsum("mv,mvc->mc", weights, pos_a[src_tris]), shifts, eye)
         raw_nrm = np.einsum("mv,mvc->mc", weights, nrm_a[src_tris])
         nl = np.linalg.norm(raw_nrm, axis=1, keepdims=True)
         new_nrm = np.where(nl > 1e-12, raw_nrm / np.where(nl > 1e-12, nl, 1.0), nrm_a[src_tris[:, 0]])
@@ -5345,9 +5359,15 @@ def _extend_vertex_pool(pool, src_tris: np.ndarray, weights: np.ndarray):
             quaternions=new_quats,
         )
     added: list[carbin.Vertex] = []
-    for tri_idx, w in zip(src_tris.tolist(), weights, strict=True):
+    for tri_idx, w, shift in zip(src_tris.tolist(), weights, shifts.tolist(), strict=True):
         verts = [pool[i] for i in tri_idx]
-        pos_v = tuple(float(c) for c in (w @ np.array([v.position for v in verts], dtype=np.float64)))
+        p = w @ np.array([v.position for v in verts], dtype=np.float64)
+        if shift > 0.0:
+            ray = p - eye
+            rl = float(np.linalg.norm(ray))
+            if rl > 1e-9:
+                p = p + (shift / rl) * ray
+        pos_v = tuple(float(c) for c in p)
         nrm_v = w @ np.array([v.normal for v in verts], dtype=np.float64)
         nl = float(np.linalg.norm(nrm_v))
         nrm_t = tuple(float(c) for c in (nrm_v / nl)) if nl > 1e-12 else verts[0].normal
@@ -5370,8 +5390,9 @@ def _extend_vertex_pool(pool, src_tris: np.ndarray, weights: np.ndarray):
 
 def _backing_sub_changes(
     c_xyz: np.ndarray, c_n: np.ndarray, slabs: list[_BackingSlab]
-) -> dict[int, list[list[np.ndarray]]]:
-    changes: dict[int, list[list[np.ndarray]]] = {}
+) -> dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]]:
+    """Partition each hit backing triangle into (outside_polys, inside_polys)."""
+    changes: dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]] = {}
     unit_tri = [
         np.array((1.0, 0.0, 0.0), dtype=np.float64),
         np.array((0.0, 1.0, 0.0), dtype=np.float64),
@@ -5397,36 +5418,257 @@ def _backing_sub_changes(
         active = (dists.max(axis=1) >= 0.0).all(axis=1)
         for li in np.flatnonzero(active):
             ci = int(hit_local[li])
-            polys = changes.get(ci, [unit_tri])
-            if not polys:
+            out_polys, in_polys = changes.get(ci, ([unit_tri], []))
+            if not out_polys:
                 continue
             planes = dists[li].T
-            new_polys: list[list[np.ndarray]] = []
+            next_out: list[list[np.ndarray]] = []
             did_cut = False
-            for poly in polys:
-                res = _subtract_bary_poly(poly, planes)
-                if len(res) != 1 or res[0] is not poly:
+            for poly in out_polys:
+                o_pieces, i_piece = _split_bary_poly(poly, planes)
+                if i_piece is not None:
                     did_cut = True
-                new_polys.extend(res)
+                    in_polys.append(i_piece)
+                next_out.extend(o_pieces)
             if did_cut:
-                changes[ci] = new_polys
+                changes[ci] = (next_out, in_polys)
     return changes
 
 
-def _poly_vertex_index(
+class _BackingWeldPool:
+    """Spatial-hash vertex welder + recessed-vertex allocator for one section."""
+
+    def __init__(self, pos: np.ndarray, uv0: np.ndarray | None) -> None:
+        self.base_vcount = len(pos)
+        self.base_pos = pos
+        self.base_uv0 = uv0
+        self.added_tris: list[tuple[int, int, int]] = []
+        self.added_weights: list[np.ndarray] = []
+        self.added_shifts: list[float] = []
+        self.added_pos: list[np.ndarray] = []
+        self.added_uv0: list[np.ndarray] = []
+
+    def vpos(self, vid: int) -> np.ndarray:
+        return self.base_pos[vid] if vid < self.base_vcount else self.added_pos[vid - self.base_vcount]
+
+    def vuv0(self, vid: int) -> np.ndarray | None:
+        if self.base_uv0 is None:
+            return None
+        return self.base_uv0[vid] if vid < self.base_vcount else self.added_uv0[vid - self.base_vcount]
+
+    def surface_vertex(
+        self, tri_idx: tuple[int, int, int], w: np.ndarray, grid: dict[tuple[int, int, int], list[int]]
+    ) -> int:
+        for corner in range(3):
+            if w[corner] >= 1.0 - _BACKING_CORNER_EPS:
+                vid = tri_idx[corner]
+                self._register(vid, grid)
+                return vid
+        p = w @ self.base_pos[list(tri_idx)]
+        u = w @ self.base_uv0[list(tri_idx)] if self.base_uv0 is not None else None
+        cell = (math.floor(p[0] / 1e-5), math.floor(p[1] / 1e-5), math.floor(p[2] / 1e-5))
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for existing in grid.get((cell[0] + dx, cell[1] + dy, cell[2] + dz), ()):
+                        if float(np.linalg.norm(self.vpos(existing) - p)) < _BACKING_WELD_EPS and (
+                            u is None or float(np.linalg.norm(self.vuv0(existing) - u)) < 1e-4
+                        ):
+                            return existing
+        vid = self.base_vcount + len(self.added_tris)
+        self.added_tris.append(tri_idx)
+        self.added_weights.append(w)
+        self.added_shifts.append(0.0)
+        self.added_pos.append(p)
+        if u is not None:
+            self.added_uv0.append(u)
+        grid.setdefault(cell, []).append(vid)
+        return vid
+
+    def _register(self, vid: int, grid: dict[tuple[int, int, int], list[int]]) -> None:
+        p = self.vpos(vid)
+        cell = (math.floor(p[0] / 1e-5), math.floor(p[1] / 1e-5), math.floor(p[2] / 1e-5))
+        bucket = grid.setdefault(cell, [])
+        if vid not in bucket:
+            bucket.append(vid)
+
+    def deep_vertex(self, vid: int, deep_map: dict[int, int]) -> int:
+        cached = deep_map.get(vid)
+        if cached is not None:
+            return cached
+        if vid < self.base_vcount:
+            tri_idx = (vid, vid, vid)
+            w = np.array((1.0, 0.0, 0.0), dtype=np.float64)
+        else:
+            idx = vid - self.base_vcount
+            tri_idx = self.added_tris[idx]
+            w = self.added_weights[idx]
+        dvid = self.base_vcount + len(self.added_tris)
+        self.added_tris.append(tri_idx)
+        self.added_weights.append(w)
+        self.added_shifts.append(_BACKING_RECESS_DEPTH)
+        self.added_pos.append(self.vpos(vid))
+        if self.base_uv0 is not None:
+            self.added_uv0.append(self.vuv0(vid))
+        deep_map[vid] = dvid
+        return dvid
+
+
+def _edge_tjunction_vertex(
+    a: int, b: int, c: int, candidates: list[int], weld: _BackingWeldPool
+) -> tuple[int, int] | None:
+    """Return (edge_idx, vid) if a candidate vertex lies strictly inside edge (a,b), (b,c), or (c,a)."""
+    eps2 = _BACKING_TJUNC_EPS * _BACKING_TJUNC_EPS
+    edges = ((a, b), (b, c), (c, a))
+    for ei, (e0, e1) in enumerate(edges):
+        p0, p1 = weld.vpos(e0), weld.vpos(e1)
+        ab = p1 - p0
+        ab2 = float(np.dot(ab, ab))
+        if ab2 < 1e-12:
+            continue
+        u0 = weld.vuv0(e0)
+        u1 = weld.vuv0(e1)
+        for vid in candidates:
+            if vid in (a, b, c):
+                continue
+            pv = weld.vpos(vid)
+            t = float(np.dot(pv - p0, ab)) / ab2
+            if not (1e-5 < t < 1.0 - 1e-5):
+                continue
+            diff = (pv - p0) - t * ab
+            if float(np.dot(diff, diff)) >= eps2:
+                continue
+            if (
+                u0 is not None
+                and u1 is not None
+                and float(np.linalg.norm(weld.vuv0(vid) - ((1.0 - t) * u0 + t * u1))) >= 1e-3
+            ):
+                continue
+            return ei, vid
+    return None
+
+
+def _split_tjunctions(
+    tris: list[tuple[int, int, int]], cut_vids: list[int], weld: _BackingWeldPool
+) -> list[tuple[int, int, int]]:
+    """Eliminate all T-junctions on `tris` caused by `cut_vids` so edges stay watertight under int16 quantization."""
+    if not tris or not cut_vids:
+        return tris
+    cut_pos = np.array([weld.vpos(v) for v in cut_vids], dtype=np.float64)
+    current = tris
+    pad = _BACKING_TJUNC_EPS
+    for _ in range(16):
+        nxt: list[tuple[int, int, int]] = []
+        did_split = False
+        for a, b, c in current:
+            pts = np.array((weld.vpos(a), weld.vpos(b), weld.vpos(c)), dtype=np.float64)
+            lo = pts.min(axis=0) - pad
+            hi = pts.max(axis=0) + pad
+            in_box = np.flatnonzero(
+                (cut_pos[:, 0] >= lo[0])
+                & (cut_pos[:, 0] <= hi[0])
+                & (cut_pos[:, 1] >= lo[1])
+                & (cut_pos[:, 1] <= hi[1])
+                & (cut_pos[:, 2] >= lo[2])
+                & (cut_pos[:, 2] <= hi[2])
+            )
+            hit = _edge_tjunction_vertex(a, b, c, [cut_vids[i] for i in in_box.tolist()], weld) if len(in_box) else None
+            if hit is None:
+                nxt.append((a, b, c))
+                continue
+            ei, vid = hit
+            did_split = True
+            if ei == 0:
+                nxt.extend(((a, vid, c), (vid, b, c)))
+            elif ei == 1:
+                nxt.extend(((a, b, vid), (a, vid, c)))
+            else:
+                nxt.extend(((a, b, vid), (vid, b, c)))
+        current = nxt
+        if not did_split:
+            break
+    return current
+
+
+def _fan_polys(
+    polys: list[list[np.ndarray]],
     tri_idx: tuple[int, int, int],
-    w: np.ndarray,
-    base_vcount: int,
-    added_tris: list[tuple[int, int, int]],
-    added_weights: list[np.ndarray],
-) -> int:
-    for corner in range(3):
-        if w[corner] >= 1.0 - _BACKING_CORNER_EPS:
-            return tri_idx[corner]
-    vid = base_vcount + len(added_tris)
-    added_tris.append(tri_idx)
-    added_weights.append(w)
-    return vid
+    weld: _BackingWeldPool,
+    grid: dict[tuple[int, int, int], list[int]],
+    cut_vids: set[int],
+) -> list[tuple[int, int, int]]:
+    tris: list[tuple[int, int, int]] = []
+    for poly in polys:
+        vids = [weld.surface_vertex(tri_idx, w, grid) for w in poly]
+        cut_vids.update(vids)
+        for i in range(1, len(vids) - 1):
+            a, b, c = vids[0], vids[i], vids[i + 1]
+            if len({a, b, c}) == 3:
+                tris.append((a, b, c))
+    return tris
+
+
+def _assemble_recessed_tris(
+    t_arr: np.ndarray,
+    pos: np.ndarray,
+    real_changes: dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]],
+    weld: _BackingWeldPool,
+) -> list[int]:
+    """Emit conforming surface triangles, ray-recessed floor triangles, and watertight boundary skirts."""
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    cut_vids: set[int] = set()
+    out_tris: list[tuple[int, int, int]] = []
+    in_tris: list[tuple[int, int, int]] = []
+    for ti, (kept_out, kept_in) in real_changes.items():
+        tri_idx = (int(t_arr[ti, 0]), int(t_arr[ti, 1]), int(t_arr[ti, 2]))
+        out_tris.extend(_fan_polys(kept_out, tri_idx, weld, grid, cut_vids))
+        in_tris.extend(_fan_polys(kept_in, tri_idx, weld, grid, cut_vids))
+
+    # Split T-junctions across clipped polygons AND neighboring untouched triangles so the mesh stays
+    # strictly conforming (watertight) after DSF int16 vertex quantization.
+    untouched = np.delete(t_arr, sorted(real_changes), axis=0)
+    cut_list = sorted(cut_vids)
+    cut_pts = np.array([weld.vpos(v) for v in cut_list], dtype=np.float64)
+    c_lo = cut_pts.min(axis=0) - _BACKING_TJUNC_EPS
+    c_hi = cut_pts.max(axis=0) + _BACKING_TJUNC_EPS
+    if len(untouched):
+        up = pos[untouched]
+        near_mask = (
+            (up[:, :, 0].max(axis=1) >= c_lo[0])
+            & (up[:, :, 0].min(axis=1) <= c_hi[0])
+            & (up[:, :, 1].max(axis=1) >= c_lo[1])
+            & (up[:, :, 1].min(axis=1) <= c_hi[1])
+            & (up[:, :, 2].max(axis=1) >= c_lo[2])
+            & (up[:, :, 2].min(axis=1) <= c_hi[2])
+        )
+        far_tris = untouched[~near_mask]
+        near_tris = [(int(a), int(b), int(c)) for a, b, c in untouched[near_mask].tolist()]
+    else:
+        far_tris = untouched
+        near_tris = []
+
+    surface_tris = _split_tjunctions(out_tris + near_tris, cut_list, weld)
+    recess_base = _split_tjunctions(in_tris, cut_list, weld)
+    surface_edges: set[tuple[int, int]] = set()
+    for a, b, c in surface_tris:
+        surface_edges.add((a, b))
+        surface_edges.add((b, c))
+        surface_edges.add((c, a))
+
+    deep_map: dict[int, int] = {}
+    recess_tris: list[tuple[int, int, int]] = []
+    skirt_tris: list[tuple[int, int, int]] = []
+    for a, b, c in recess_base:
+        da, db, dc = (weld.deep_vertex(v, deep_map) for v in (a, b, c))
+        recess_tris.append((da, db, dc))
+        for u, v, du, dv in ((a, b, da, db), (b, c, db, dc), (c, a, dc, da)):
+            if (v, u) in surface_edges:
+                skirt_tris.extend(((u, v, dv), (u, dv, du)))
+
+    out_indices = far_tris.ravel().tolist() if len(far_tris) else []
+    for a, b, c in (*surface_tris, *recess_tris, *skirt_tris):
+        out_indices.extend((a, b, c))
+    return out_indices
 
 
 def _clip_backing_subsection(
@@ -5435,9 +5677,7 @@ def _clip_backing_subsection(
     slabs: list[_BackingSlab],
     g_bmin: np.ndarray,
     g_bmax: np.ndarray,
-    base_vcount: int,
-    added_tris: list[tuple[int, int, int]],
-    added_weights: list[np.ndarray],
+    weld: _BackingWeldPool,
 ) -> tuple[carbin.SubSection | None, bool]:
     t_arr = carbin.sub_tri_array(sub)
     if not len(t_arr):
@@ -5468,25 +5708,17 @@ def _clip_backing_subsection(
     if not changes:
         return sub, False
 
-    real_changes: dict[int, list[list[np.ndarray]]] = {}
-    for ci, polys in changes.items():
+    real_changes: dict[int, tuple[list[list[np.ndarray]], list[list[np.ndarray]]]] = {}
+    for ci, (out_polys, in_polys) in changes.items():
         tri_area = float(c_area[ci])
-        kept = [p for p in polys if _bary_poly_area(p, tri_area) > _BACKING_MIN_AREA_M2]
-        rem_area = sum(_bary_poly_area(p, tri_area) for p in kept)
-        if tri_area - rem_area > _BACKING_MIN_AREA_M2:
-            real_changes[int(c_idx[ci])] = kept
+        kept_out = [p for p in out_polys if _bary_poly_area(p, tri_area) > _BACKING_MIN_AREA_M2]
+        kept_in = [p for p in in_polys if _bary_poly_area(p, tri_area) > _BACKING_MIN_AREA_M2]
+        if sum(_bary_poly_area(p, tri_area) for p in kept_in) > _BACKING_MIN_AREA_M2:
+            real_changes[int(c_idx[ci])] = (kept_out, kept_in)
     if not real_changes:
         return sub, False
 
-    out_indices = np.delete(t_arr, sorted(real_changes), axis=0).ravel().tolist()
-    for ti, polys in real_changes.items():
-        tri_idx = (int(t_arr[ti, 0]), int(t_arr[ti, 1]), int(t_arr[ti, 2]))
-        for poly in polys:
-            vids = [_poly_vertex_index(tri_idx, w, base_vcount, added_tris, added_weights) for w in poly]
-            for i in range(1, len(vids) - 1):
-                a, b, c = vids[0], vids[i], vids[i + 1]
-                if len({a, b, c}) == 3:
-                    out_indices.extend((a, b, c))
+    out_indices = _assemble_recessed_tris(t_arr, pos, real_changes, weld)
     if not out_indices:
         return None, True
     out = copy.copy(sub)
@@ -5503,8 +5735,17 @@ def _pool_positions(pool) -> np.ndarray:
     return np.array([v.position for v in pool], dtype=np.float64)
 
 
+def _pool_uv0(pool) -> np.ndarray | None:
+    arrays = getattr(pool, "_arrays", None)
+    if arrays is not None and len(arrays[2]) == len(pool):
+        return arrays[2]
+    if pool and pool[0].uv0:
+        return np.array([v.uv0 for v in pool], dtype=np.float64)
+    return None
+
+
 def _clip_backing_faces(sections: list, quads: list, raw_eye) -> None:
-    """Subtract behind-display eye-frustum slabs from opaque cockpit backing faces."""
+    """Recess behind-display eye-frustum slabs past SHEET_SAFE_DEPTH with watertight conforming skirts."""
     if not raw_eye or len(raw_eye) != 3:
         return
     eye = np.asarray(raw_eye, dtype=np.float64)
@@ -5520,17 +5761,14 @@ def _clip_backing_faces(sections: list, quads: list, raw_eye) -> None:
         if not pool:
             continue
         pos = _pool_positions(pool)
-        added_tris: list[tuple[int, int, int]] = []
-        added_weights: list[np.ndarray] = []
+        weld = _BackingWeldPool(pos, _pool_uv0(pool))
         new_subs: list[carbin.SubSection] = []
         dirty = False
         for sub in section.subsections:
             if sub.lod != 0 or fm.classify_cockpit(sub.material, section.name)[0] in (fm.GLASS, fm.SKIP):
                 new_subs.append(sub)
                 continue
-            clipped, changed = _clip_backing_subsection(
-                sub, pos, slabs, g_bmin, g_bmax, len(pool), added_tris, added_weights
-            )
+            clipped, changed = _clip_backing_subsection(sub, pos, slabs, g_bmin, g_bmax, weld)
             if changed:
                 dirty = True
             if clipped is not None:
@@ -5538,9 +5776,13 @@ def _clip_backing_faces(sections: list, quads: list, raw_eye) -> None:
         if dirty:
             updated = copy.copy(section)
             updated.subsections = new_subs
-            if added_tris:
+            if weld.added_tris:
                 updated.lod0_vertices = _extend_vertex_pool(
-                    pool, np.asarray(added_tris, dtype=np.intp), np.asarray(added_weights, dtype=np.float64)
+                    pool,
+                    np.asarray(weld.added_tris, dtype=np.intp),
+                    np.asarray(weld.added_weights, dtype=np.float64),
+                    np.asarray(weld.added_shifts, dtype=np.float64),
+                    eye,
                 )
             sections[si] = updated
 
