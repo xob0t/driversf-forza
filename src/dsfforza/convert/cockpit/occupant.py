@@ -34,12 +34,17 @@ class OccupantRig:
 
 
 # Driver.exe 0x00567FB9 switch (jump table 0x00568164): VSCT byte +3 -> anim set.
+RIG_SPORT = 0
+RIG_SALOON = 1
+RIG_TRUCK = 3
+RIG_SPORT_LOW = 4
+
 VSCT_RIG_MAP: dict[int, str] = {
-    0: "DriverSport",
-    1: "DriverSaloon",
+    RIG_SPORT: "DriverSport",
+    RIG_SALOON: "DriverSaloon",
     2: "DriverSaloon",
-    3: "DriverTruck",
-    4: "DriverSport_t",
+    RIG_TRUCK: "DriverTruck",
+    RIG_SPORT_LOW: "DriverSport_t",
 }
 
 OCCUPANT_RIGS: dict[str, OccupantRig] = {
@@ -914,6 +919,13 @@ def vsct_rigs(stream, entries) -> dict[int, int]:
     return out
 
 
-def vsct_rig(stream, entries, spool_id: int) -> int:
-    """VSCT byte +3 occupant rig selector for `spool_id` (0 = DriverSport if absent)."""
+def vsct_rig(stream, entries, spool_id: int, *, rig: int | None = None) -> int:
+    """VSCT byte +3 occupant rig selector for `spool_id` (0 = DriverSport if absent).
+
+    When an explicit `rig` override is supplied (e.g. from host-free VSCT derivation),
+    validates and returns it directly without reading the archive's SSIC/VSCT table."""
+    if rig is not None:
+        if rig not in VSCT_RIG_MAP:
+            raise ValueError(f"invalid VSCT occupant rig {rig!r}; expected one of {sorted(VSCT_RIG_MAP)}")
+        return int(rig)
     return vsct_rigs(stream, entries).get(spool_id, 0)

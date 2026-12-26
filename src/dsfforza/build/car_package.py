@@ -29,7 +29,14 @@ import sys
 from pathlib import Path
 
 from dsfforza.build import _fs, car_compression, dsfcar
-from dsfforza.build.clone_vehicle import ID_FIELDS, patch_ids, read_leaf
+from dsfforza.build.clone_vehicle import (
+    ID_FIELDS,
+    VsctSpec,
+    build_vsct_records,
+    patch_ids,
+    patch_vsct_ids,
+    read_leaf,
+)
 from dsfforza.formats import vehicle_spool
 from dsfforza.formats.chnk import ENTRY, FILL, HEADER, MAGIC, Entry, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import VSCT_RECORD, find
@@ -187,7 +194,12 @@ def _layout_raw_parts(parts: list[tuple[bytes, int, int, int, int, bytes, int]])
 
 
 def _make_bytes_fast(
-    chnk: Path, vsct: bytes, *, as_bytearray: bool = False, raw_sha256_out: list[str] | None = None
+    chnk: Path,
+    vsct_or_spec: bytes | VsctSpec,
+    *,
+    patch_override_id: bool = False,
+    as_bytearray: bool = False,
+    raw_sha256_out: list[str] | None = None,
 ) -> tuple[int, bytes | bytearray] | None:
     """Zero-copy single-allocation fast path for `make_bytes(chnk, None, host, archive)`.
 
@@ -203,6 +215,12 @@ def _make_bytes_fast(
         old_id = _read_vo3d_id_fast(mv, specs[0][1], specs[0][6])
         if old_id is None:
             return None
+        if isinstance(vsct_or_spec, VsctSpec):
+            vsct = build_vsct_records(old_id, vsct_or_spec)
+        elif patch_override_id:
+            vsct = patch_vsct_ids(vsct_or_spec, old_id)
+        else:
+            vsct = vsct_or_spec
         all_parts = [*specs, (b"VSCT", 0, 0, 4, 0, b"", len(vsct))]
         version = vehicle_spool.root_version(peak)
         total, dst_offsets = _layout_raw_parts(all_parts)
@@ -252,21 +270,58 @@ def _check_vehc_entries(chnk: Path, entries: list[Entry]) -> None:
             )
 
 
+def _validate_vsct_override(vsct_override: VsctSpec | bytes) -> VsctSpec | bytes:
+    """Validate `vsct_override` type and length before any file IO."""
+    if isinstance(vsct_override, VsctSpec):
+        return vsct_override
+    if isinstance(vsct_override, (bytes, bytearray, memoryview)):
+        raw_vsct = bytes(vsct_override)
+        if len(raw_vsct) != KINDS * VSCT_RECORD.size:
+            raise ValueError(f"expected {KINDS * VSCT_RECORD.size} bytes (3 VSCT records), got {len(raw_vsct)}")
+        return raw_vsct
+    raise TypeError(f"vsct_override must be VsctSpec, 84-byte bytes-like, or None; got {type(vsct_override).__name__}")
+
+
+def _resolve_vsct_override(vsct_override: VsctSpec | bytes, spool_id: int) -> bytes:
+    """Resolve a validated VsctSpec or 84-byte VSCT payload for `spool_id`."""
+    if isinstance(vsct_override, VsctSpec):
+        return build_vsct_records(spool_id, vsct_override)
+    return patch_vsct_ids(vsct_override, spool_id)
+
+
 def make_bytes(
     chnk: Path,
     new_id: int | None,
-    host: int,
-    archive: Path,
+    host: int | None = None,
+    archive: Path | None = None,
     *,
     as_bytearray: bool = False,
     raw_sha256_out: list[str] | None = None,
+    vsct_override: VsctSpec | bytes | None = None,
 ) -> tuple[int, bytes | bytearray]:
-    """Build the package .sp bytes in memory; returns (old_id, sp_bytes)."""
+    """Build the package .sp bytes in memory; returns (old_id, sp_bytes).
+
+    When `vsct_override` (a VsctSpec or 84-byte triple of VSCT records) is provided,
+    the package's VSCT entry is built from it directly without reading `archive`, and
+    its 3 record IDs are written to `new_id` (or `old_id` when `new_id is None`)."""
     if new_id is not None and not 1 <= new_id <= 999:
         raise ValueError("a base model ID is 1..999 (the LOD request adds 1000 and 2000)")
-    vsct = host_vsct(archive, host)
+    vsct_fast: bytes | VsctSpec
+    if vsct_override is not None:
+        validated = _validate_vsct_override(vsct_override)
+        vsct_fast = _resolve_vsct_override(validated, new_id) if new_id is not None else validated
+    else:
+        if host is None or archive is None:
+            raise ValueError("host and archive are required when vsct_override is None")
+        vsct_fast = host_vsct(archive, host)
     if new_id is None:
-        fast = _make_bytes_fast(chnk, vsct, as_bytearray=as_bytearray, raw_sha256_out=raw_sha256_out)
+        fast = _make_bytes_fast(
+            chnk,
+            vsct_fast,
+            patch_override_id=vsct_override is not None,
+            as_bytearray=as_bytearray,
+            raw_sha256_out=raw_sha256_out,
+        )
         if fast is not None:
             return fast
     with chnk.open("rb") as stream:
@@ -281,6 +336,7 @@ def make_bytes(
             nonr = find(vehc0.entries, "NONR")
             vo3d = find(nonr.children or [], "VO3D")
             old_id = struct.unpack_from("<I", read_leaf(stream, vo3d), ID_FIELDS["VO3D"])[0]
+            vsct = _resolve_vsct_override(vsct_fast, old_id) if vsct_override is not None else vsct_fast
         else:
             root = read_chunk(stream, 0)
             entries = root.entries
@@ -290,6 +346,7 @@ def make_bytes(
             old_id = car_id(stream, entries[0])
             if old_id != new_id:
                 patch_ids(stream, entries[0], old_id, new_id)
+            vsct = vsct_fast
         table = Entry(tag="VSCT", offset=0, size=len(vsct), version=0, align_log2=4, name=None, payload=vsct)
         buf = io.BytesIO()
         parts = [*entries, table]
@@ -300,10 +357,19 @@ def make_bytes(
         return old_id, (bytearray(data) if as_bytearray else data)
 
 
-def make(chnk: Path, new_id: int | None, host: int, archive: Path, out: Path, *, compression: str = "off") -> int:
+def make(
+    chnk: Path,
+    new_id: int | None,
+    host: int | None,
+    archive: Path | None,
+    out: Path,
+    *,
+    compression: str = "off",
+    vsct_override: VsctSpec | bytes | None = None,
+) -> int:
     """Write the package; returns the ID the car had in chnk. new_id None keeps that ID
     (a distributed package: dsfcars.asi writes the listed ID in memory)."""
-    old_id, data = make_bytes(chnk, new_id, host, archive)
+    old_id, data = make_bytes(chnk, new_id, host, archive, vsct_override=vsct_override)
     if car_compression.normalize_mode(compression) != "off":
         data = car_compression.compress_car_sp(data, compression)
     _fs.write_atomic(out, data)
