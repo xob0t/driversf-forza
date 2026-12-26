@@ -16,13 +16,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import re
-import struct
 import sys
 from pathlib import Path
 
 from dsfforza import REPO
 from dsfforza.convert.dsf_materials import current, material_info
 from dsfforza.formats.chnk import read_root
+from dsfforza.formats.sm3 import fnv, shaders
 from dsfforza.formats.vehicle_mesh import child, payload
 
 ARCHIVE = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
@@ -50,38 +50,6 @@ def disassemble(code: bytes) -> str:
     ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(vt[3])(blob)
     size = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p)(vt[4])(blob)
     return ctypes.string_at(ptr, size).decode(errors="replace").replace(chr(0), "")
-
-
-def shader_length(code: bytes, start: int) -> int | None:
-    """Bytes of the SM3 token stream at `start` (comments skipped by length, END 0x0000FFFF)."""
-    p = start + 4
-    while p + 4 <= len(code):
-        (tok,) = struct.unpack_from("<I", code, p)
-        if tok == 0x0000FFFF:
-            return p + 4 - start
-        if tok & 0xFFFF == 0xFFFE:
-            p += 4 + (tok >> 16) * 4
-            continue
-        p += 4 + ((tok >> 24) & 0xF) * 4
-    return None
-
-
-def shaders(code: bytes):
-    """(kind 'vs'/'ps', offset, bytecode) of every SM3 shader in an fx_2_0 effect."""
-    for m in re.finditer(rb"\x00\x03(\xfe|\xff)\xff\xfe\xff", code):
-        start = m.start()
-        n = shader_length(code, start)
-        if n:
-            yield ("vs" if code[start + 2] == 0xFE else "ps"), start, code[start : start + n]
-
-
-def fnv(code: bytes) -> str:
-    """DSF Enhanced's shader hash (D5HashBytecode: FNV-1a over the bytes, end token included),
-    the vs=/ps= names in its Trace log."""
-    h = 2166136261
-    for b in code:
-        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
-    return f"{h:08X}"
 
 
 def cmd_materials(args) -> None:
