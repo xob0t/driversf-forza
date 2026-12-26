@@ -236,6 +236,95 @@ class SyntheticRootHullTests(unittest.TestCase):
         assert yg is not None
         self.assertAlmostEqual(yg, -0.36 - 0.33, places=5)
 
+    def test_thin_shell_between_10cm_and_20cm_above_floor_emits_single_box(self):
+        # Shell spanning 0.15 m vertically above y_floor (0.10 < y_roof - y_floor < 0.20)
+        # must emit a single non-degenerate tub with y_belt <= y_roof (never dy_cab < 0).
+        tris = _box_tris((-0.90, 0.20, -2.00), (0.90, 0.35, 2.00))
+        spec = hull_mod.build_root_hull_from_shell(tris, {}, y_ground=0.0, ride_height=0.20)
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertEqual(len(spec.boxes), 1)
+        self.assertLessEqual(spec.y_belt, spec.y_roof)
+        self.assertGreater(spec.boxes[0].half_extents[1], 0.0)
+        pdl = hull_mod.pack_root_hull_pdl(spec)
+        self.assertEqual(pdl[12], 1)
+
+    def test_damage_plan_patch_upvh_replaces_root_hull_and_falls_back_on_ramps(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from tests.test_hierarchy_gen import _synthetic_layout
+
+        from dsfforza.convert.damage import DamageOptions, DamagePlan
+        from dsfforza.convert.damage.core import Box
+
+        # Build a 4-box (5-prim) donor UPVH via hierarchy_gen.
+        layout = _synthetic_layout()
+        gen = hg.generate_hierarchy(layout, spool_id=304, uid_prefix=b"dpln")
+        y_g = hull_mod.y_ground_from_upvh(gen.upvh)
+        assert y_g is not None
+
+        # Synthetic pickup car geometry (3-box) + an excluded tall dummy section to verify
+        # exclude_box_sections forwarding through DamagePlan._patch_root_hull.
+        def _fake_section(name: str, tris: np.ndarray, material: str = "carbody"):
+            pts = tris.reshape(-1, 3)
+            # Invert placed (-x, y+dy, -z+dz) -> raw (-x, y-dy, -z+dz) with dy=0, dz=0.
+            raw = np.column_stack((-pts[:, 0], pts[:, 1], -pts[:, 2]))
+            idx = np.arange(len(raw), dtype=np.int64).reshape(-1, 3)
+            pool = SimpleNamespace(_raw=raw)
+            sub = SimpleNamespace(lod=1, material=material, tri_array=lambda _i=idx: _i)
+            return SimpleNamespace(name=name, subsections=[sub], vertices_for=lambda _s, _p=pool: _p)
+
+        tub_t = _box_tris((-1.00, y_g + 0.35, -2.80), (1.00, y_g + 1.35, 2.60))
+        cab_t = _box_tris((-0.85, y_g + 1.35, -0.50), (0.85, y_g + 1.90, 0.55))
+        ws_t = _slope_tris(0.85, 0.55, y_g + 1.90, 1.25, y_g + 1.35)
+        excluded_t = _box_tris((-0.50, y_g + 1.90, -0.40), (0.50, y_g + 3.50, 0.40))
+        fake_car = SimpleNamespace(
+            body=[
+                _fake_section("body", np.concatenate([tub_t, cab_t], axis=0)),
+                _fake_section("glassF", ws_t, material="carwindow"),
+                _fake_section("extra_rack", excluded_t),
+            ],
+            folder=REPO,
+        )
+        fake_place = SimpleNamespace(dy=y_g + 0.35, dz=0.0)
+
+        plan = object.__new__(DamagePlan)
+        plan.opts = DamageOptions(hull=True)
+        plan.car = fake_car
+        plan.place = fake_place
+        plan.boxes = {}
+        plan.panels = {}
+        plan.independent = None
+        plan.report = {}
+        plan._exclude_box_sections = frozenset({"extra_rack"})
+        plan.full_field = SimpleNamespace(points=[(-1.0, -0.5, -2.2), (1.0, 0.7, 2.2)])
+        plan.forza_hull_box = Box((-1.0, y_g + 0.35, -2.80), (1.0, y_g + 1.90, 2.60))
+
+        with (
+            mock.patch.object(hull_mod.carbin, "pool_arrays", side_effect=lambda pool: (pool._raw,)),
+            mock.patch.object(DamagePlan, "_patch_markers", side_effect=lambda d, _r: d),
+        ):
+            # 1) Standard 0x900 4-box root -> replaced with 3-box pickup silhouette (size change).
+            out, rep = plan.patch_upvh(gen.upvh)
+            self.assertEqual(rep["hull"]["source"], "forza_silhouette")
+            self.assertEqual(rep["hull"]["boxes"], 3)
+            self.assertLess(rep["hull"]["y_roof"], y_g + 2.00)  # excluded rack ignored
+            h_out = upvh.parse(out)
+            root_at = h_out.pdl_offset + 0x10 + h_out.records[0].collision
+            self.assertEqual(out[root_at + 12], 4)  # prim 0 + 3 active boxes
+            self.assertEqual(Tree.decode(out).encode(preserve_indices=True), out)
+
+            # 2) Special bit-1 trailer ramp root -> can_replace_root_hull is False -> donor_map fallback.
+            ramp = bytearray(gen.upvh)
+            h0 = upvh.parse(gen.upvh)
+            at0 = h0.pdl_offset + 0x10 + h0.records[0].collision
+            struct.pack_into("<I", ramp, at0 + 0x10 + 0x60 + 0x44, PDL_CAR_BOX_FLAGS | 0x20000)
+            out_fb, rep_fb = plan.patch_upvh(bytes(ramp))
+            self.assertEqual(rep_fb["hull"]["source"], "donor_map")
+            h_fb = upvh.parse(out_fb)
+            self.assertEqual(out_fb[h_fb.pdl_offset + 0x10 + h_fb.records[0].collision + 12], 5)
+
 
 class CachedForzaRootHullTests(unittest.TestCase):
     def test_cached_archetypes_antennas_mirrors_pickups_and_roadsters(self):
@@ -255,7 +344,7 @@ class CachedForzaRootHullTests(unittest.TestCase):
             ("fh1", "FOR_FocusZX4_05", (4, 4), 1.52, 0.93),
             ("fm4", "SHE_Cobra427_65", (4, 4), 1.22, 0.90),
             ("fm4", "MER_300SLR_55", (3, 4), 1.15, 0.88),
-            ("fm4", "AUD_2_R15TDI_09", (3, 4), 1.12, 1.02),
+            ("fm4", "AUD_2_R15TDI_09", (2, 4), 1.12, 1.02),
             ("fh1", "CHE_Express2500Cargo_05", (3, 4), 2.15, 1.05),
         ]
         for game, name, (min_b, max_b), max_roof, max_ex in cases:

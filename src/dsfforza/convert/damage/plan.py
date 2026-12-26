@@ -947,7 +947,7 @@ class DamagePlan:
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
-        self._host_cache = host_cache
+        self._host_cache, self._exclude_box_sections = host_cache, frozenset(exclude_box_sections)
         box_body = [s for s in car.body if s.name not in exclude_box_sections] if exclude_box_sections else car.body
         if host_cache is not None:
             box_key = ("dmg_boxes", tuple(id(s) for s in box_body), place.dy, place.dz, engine)
@@ -4452,7 +4452,12 @@ class DamagePlan:
         if car is not None and place is not None and can_replace_root_hull(h, raw):
             y_g = y_ground_from_upvh(raw)
             if y_g is not None:
-                spec = build_root_hull(car, place, y_ground=y_g)
+                spec = build_root_hull(
+                    car,
+                    place,
+                    y_ground=y_g,
+                    exclude_sections=getattr(self, "_exclude_box_sections", frozenset()),
+                )
                 if spec is not None:
                     pdl = pack_root_hull_pdl(spec)
                     report["hull"] = {

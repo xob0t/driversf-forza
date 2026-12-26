@@ -61,15 +61,36 @@ MIN_STRUCTURAL_AREA = 0.03  # m^2
 # wheel arch / tyre diameter (>= 0.50 m).
 MIN_FLANK_Z_SPAN = 0.35  # m
 
-# Minimum non-degenerate slope/roof horizontal run (m) and maximum slope pitch (rad):
-# across all 150 vanilla car box compounds (excluding trailers/open-wheel cylinders),
-# every sloped windscreen/rear box has |pitch| <= 65 deg (steepest car: -64.8 deg on
-# sid=150); steeper faces (e.g. pickup cab backs at 75 deg, flat-back vans at 71 deg,
-# bus windscreens at 79 deg) are vertical walls, automatically yielding 3-box / 2-box
-# compounds without razor-thin slivers.
+# Minimum non-degenerate slope/roof horizontal run (m), maximum slope pitch (rad),
+# and minimum tilted-box half-thickness (m):
+# - MIN_SLOPE_RUN (0.08 m): discretization guard (> 1.5x the 0.05 m Z-envelope step;
+#   well below the 104-car vanilla 4-box minimum sloped-face run of 0.209 m) so a
+#   single-bin grid step cannot emit a degenerate sliver ramp.
+# - MAX_SLOPE_PITCH (65 deg): steepest passenger-car/SUV sloped box across the 150
+#   vanilla vehicles is -64.77 deg (sid=150 SUV 02); the only steeper standard 0x900
+#   compound is sid=170 (Van 02: -77.80 deg / +72.84 deg). Steeper faces (pickup cab
+#   backs e.g. DOD_RamSRT10_06 -75.3 deg, flat-back vans CHE_Express2500Cargo_05 -71 deg,
+#   bus windscreens BUS_TOUR_12 +79 deg) are vertical walls, yielding automatic 3-box /
+#   2-box compounds matching vanilla pickups/vans (181, 252, 200, 259).
+# - MIN_SLOPE_THICKNESS (0.04 m): non-degenerate box half-thickness guard (well below
+#   the 104-car vanilla 4-box minimum tilted half-thickness of 0.076 m).
 MIN_SLOPE_RUN = 0.08  # m
 MAX_SLOPE_PITCH = math.radians(65.0)
 MIN_SLOPE_THICKNESS = 0.04  # m
+
+# Measured medians across the 104 vanilla (2 AA, 2 tilted) 4-box car root hulls in
+# dngvehicles.sp (research/pdl.md): used only for geometry-less synthetic Box fallbacks
+# (build_root_hull_from_box) and 0-glass / 0-hood / sparse-cabin edge fallbacks.
+_VANILLA_4BOX_BELT_FRAC = 0.641  # median (y_belt - y_floor) / (y_roof - y_floor)
+_VANILLA_4BOX_CABIN_WIDTH_RATIO = 0.708  # median ex_cab / ex_tub
+_VANILLA_4BOX_Z_FRACS = (0.006, 0.301, 0.551, 0.716)  # median outer-face (z_rb, z_rt, z_ft, z_fb) / L
+
+# Peak-height fraction for bimodal open-cockpit rollover bridging: genuine open-top
+# roadsters with both a windscreen and a rear rollbar/headrest fairing have both peaks
+# at >= 0.89 * height (SHE_Cobra427_65 windscreen 0.91*H / rollbar 1.00*H; MER_300SLR_55
+# windscreen 0.89*H / headrest fairing 1.00*H), whereas pickup bed rails (< 0.10*H) and
+# LMP1 wind deflectors (AUD_2_R15TDI_09 < 0.30*H) sit far below 0.75 * height (0% fill).
+_ROLLOVER_PEAK_FRAC = 0.75
 
 # Non-structural Forza section roles excluded from the collision silhouette:
 # interior, underbody trays, breakable mirrors/aero wings, exhaust stacks, and
@@ -296,7 +317,7 @@ def _bridge_rollover_valley(h: np.ndarray, height: float) -> np.ndarray:
     (e.g. ``SHE_Cobra427_65``, ``MER_300SLR_55``), bridges the open cockpit along the
     physical rollover plane matching vanilla ``sid=248 Shelby_Cobra_427_1966``.
     """
-    high = np.flatnonzero(h >= 0.75 * height)
+    high = np.flatnonzero(h >= _ROLLOVER_PEAK_FRAC * height)
     if len(high) < 2:
         return h
     i0, i1 = int(high[0]), int(high[-1])
@@ -395,7 +416,9 @@ def _beltline_height(roles: dict[str, np.ndarray], y_floor: float, y_roof: float
             for k, p in roles.items()
             if k in ("glasslf", "glassrf", "glasslm", "glassrm") and len(p)
         ]
-        y_belt = min(side_bots) if side_bots else (y_floor + 0.55 * (y_roof - y_floor))
+        y_belt = min(side_bots) if side_bots else (y_floor + _VANILLA_4BOX_BELT_FRAC * (y_roof - y_floor))
+    if y_roof - y_floor < 0.20:
+        return y_roof
     return max(y_floor + 0.15, min(y_belt, y_roof - 0.05))
 
 
@@ -422,7 +445,9 @@ def _make_slope_box(
     c, s = math.cos(theta), math.sin(theta)
     ez = 0.5 * math.hypot(dy, dz)
     ey = 0.5 * dy * c
-    max_ey = 0.45 * (y_belt - y_floor) / max(c, 1e-6)
+    # Exact geometric floor bound: lowest corner of the recessed tilted box is
+    # y_min = y_belt - 2 * ey * cos(theta) >= y_floor <=> ey <= 0.5 * (y_belt - y_floor) / cos(theta).
+    max_ey = 0.5 * (y_belt - y_floor) / max(c, 1e-6)
     ey = max(MIN_SLOPE_THICKNESS, min(ey, max_ey))
     my = 0.5 * (y_belt + y_roof)
     mz = 0.5 * (z_bot + z_top)
@@ -471,8 +496,24 @@ def build_root_hull_from_shell(
     z_grid = np.linspace(z_min, z_max, n_grid)
     y_env = _rasterize_yz_upper_envelope(tris, z_grid)
     y_roof = float(y_env.max())
-    if y_roof <= y_floor + 0.10:
-        y_roof = y_floor + 0.50
+    if y_roof <= y_floor + 0.20:
+        # Shell is too flat above y_floor to split into a >= 0.15 m tub plus a
+        # non-degenerate >= 0.05 m greenhouse: emit a single solid lower-tub box.
+        y_top = max(y_roof, y_floor + 0.15)
+        ex_tub = max(0.25, _solid_tub_half_width(pts_all, y_top))
+        tub = HullBox(
+            0.0,
+            (0.0, 0.5 * (y_floor + y_top), 0.5 * (z_min + z_max)),
+            (ex_tub, 0.5 * (y_top - y_floor), 0.5 * (z_max - z_min)),
+        )
+        return RootHullSpec(
+            boxes=_enforce_tub_primary_invariant([tub]),
+            y_floor=y_floor,
+            y_belt=y_top,
+            y_roof=y_top,
+            body_box=Box((-ex_tub, y_shell_min, z_min), (ex_tub, y_top, z_max)),
+            clearance=y_floor - y_ground,
+        )
 
     y_belt = _beltline_height(roles, y_floor, y_roof)
     ex_tub = max(0.25, _solid_tub_half_width(pts_all, y_belt))
@@ -488,12 +529,18 @@ def build_root_hull_from_shell(
     if dy_cab >= MIN_SLOPE_RUN:
         h = _bridge_rollover_valley(np.clip(y_env - y_belt, 0.0, dy_cab), dy_cab)
         z_rb, z_rt, z_ft, z_fb = _fit_trapezoid_l1(z_grid, h, dy_cab)
+        # Mid-cabin half-width (within one Z-grid step of mid-height y_belt + 0.5*dy_cab)
+        # gives the volume-matched width of a linearly tapered greenhouse.
         above = pts_all[
             (pts_all[:, 1] >= y_belt + 0.5 * dy_cab - 0.05) & (pts_all[:, 2] >= z_rb) & (pts_all[:, 2] <= z_fb)
         ]
         if len(above) < 4:
             above = pts_all[pts_all[:, 1] >= y_belt]
-        ex_cab = min(ex_tub, max(0.20, float(np.abs(above[:, 0]).max()))) if len(above) else ex_tub * 0.7
+        ex_cab = (
+            min(ex_tub, max(0.20, float(np.abs(above[:, 0]).max())))
+            if len(above)
+            else ex_tub * _VANILLA_4BOX_CABIN_WIDTH_RATIO
+        )
 
         rear_box = _make_slope_box(z_rb, z_rt, y_floor, y_belt, y_roof, ex_cab, -1.0)
         front_box = _make_slope_box(z_fb, z_ft, y_floor, y_belt, y_roof, ex_cab, +1.0)
@@ -556,17 +603,18 @@ def build_root_hull_from_box(body_box: Box, *, y_ground: float | None = None) ->
         y_floor = y_lo
     height = max(0.40, y_roof - y_floor)
     y_roof = y_floor + height
-    y_belt = y_floor + 0.58 * height
+    y_belt = y_floor + _VANILLA_4BOX_BELT_FRAC * height
     dy_cab = y_roof - y_belt
-    ex_cab = max(0.20, min(ex_tub, 0.72 * ex_tub))
+    ex_cab = max(0.20, min(ex_tub, _VANILLA_4BOX_CABIN_WIDTH_RATIO * ex_tub))
 
     tub = HullBox(
         0.0, (0.0, 0.5 * (y_floor + y_belt), 0.5 * (z_min + z_max)), (ex_tub, 0.5 * (y_belt - y_floor), 0.5 * length)
     )
-    z_rb = z_min + 0.14 * length
-    z_rt = z_min + 0.34 * length
-    z_ft = z_min + 0.62 * length
-    z_fb = z_min + 0.78 * length
+    f_rb, f_rt, f_ft, f_fb = _VANILLA_4BOX_Z_FRACS
+    z_rb = z_min + f_rb * length
+    z_rt = z_min + f_rt * length
+    z_ft = z_min + f_ft * length
+    z_fb = z_min + f_fb * length
     boxes: list[HullBox] = [
         tub,
         HullBox(0.0, (0.0, 0.5 * (y_belt + y_roof), 0.5 * (z_rt + z_ft)), (ex_cab, 0.5 * dy_cab, 0.5 * (z_ft - z_rt))),

@@ -519,19 +519,28 @@ and `+0x36` linked-primitive donor roots):
    - Beltline `y_belt` from Forza cowl (`glassF` bottom) and `hood*` top
      (falling back to side glass bottom).
    - Rasterizes the exact triangle-edge upper envelope `y_env(z)` along Z,
-     bridges bimodal open-cockpit rollover peaks (`>= 75%` cabin height,
-     matching vanilla `sid=248 Shelby_Cobra_427_1966` on `SHE_Cobra427_65` and
-     `MER_300SLR_55`), and solves the exact global L1-optimal trapezoid
+     bridges bimodal open-cockpit rollover peaks (`>= 75%` cabin height; open-top
+     roadsters `SHE_Cobra427_65` / `MER_300SLR_55` have peaks at `0.89–1.00 * H`
+     with `86–97%` valley fill, matching vanilla `sid=248`, whereas pickup bed
+     rails `< 0.10 * H` and LMP1 wind deflectors `< 0.30 * H` produce `0%`
+     fill), and solves the exact global L1-optimal trapezoid
      `(z_rb, z_rt, z_ft, z_fb)` via separable prefix sums.
-   - Slopes steeper than `65°` (vanilla 150-car car-compound maximum `64.8°` on
-     `sid=150`) or shorter than `8 cm` horizontal run are treated as vertical
-     walls, emitting automatic 3-box pickups/vans (`FOR_F350SuperDuty_08`,
-     `DOD_RamSRT10_06`, `CHE_Express2500Cargo_05`) and 2-box vertical-front
-     buses/trucks (`BUS_TOUR_12`, `HUM_H1Alpha_06`).
+   - Slopes steeper than `65°` (steepest passenger-car/SUV sloped box across all
+     150 vanilla vehicles is `-64.77°` on `sid=150` SUV 02; the only steeper
+     standard `0x900` compound is `sid=170` Van 02 at `-77.80°` / `+72.84°`) or
+     shorter than `8 cm` horizontal run (`> 1.5x` the `5 cm` Z-envelope step;
+     vanilla 4-box minimum `0.209 m`) are treated as vertical walls, emitting
+     automatic 3-box pickups/vans (`FOR_F350SuperDuty_08`, `DOD_RamSRT10_06`,
+     `CHE_Express2500Cargo_05`) and 2-box vertical-front buses/trucks
+     (`BUS_TOUR_12`, `HUM_H1Alpha_06`).
    - Tilted box thickness equals the exact inscribed right-triangle altitude
-     `0.5 * dy_cab * cos(theta)` (capped above `y_floor`), and Box 0 (lower
-     tub) enforces `Driver.exe 008905C3..0089074B` (strictly largest
-     half-diagonal, longest axis Z).
+     `0.5 * dy_cab * cos(theta)` (capped at the exact geometric floor bound
+     `0.5 * (y_belt - y_floor) / cos(theta)` so `y_min >= y_floor`), and Box 0
+     (lower tub) enforces `Driver.exe 008905C3..0089074B` (strictly largest
+     half-diagonal, longest axis Z). Geometry-less synthetic `Box` and empty
+     edge fallbacks use the measured 104-car vanilla 4-box medians
+     (`belt_frac = 0.641`, `ex_cab / ex_tub = 0.708`, outer-face Z fractions
+     `(0.006, 0.301, 0.551, 0.716)`).
    - Aggregate `prim 0` and car-space radius are written via `rebuild_pdl_bounds`
      (`00BD5200`); size changes (e.g. 4-box <-> 3-box) rewrite cleanly via
      `upvh_writer.Tree.encode(preserve_indices=True)`, shifting any trailing

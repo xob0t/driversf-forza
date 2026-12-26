@@ -2552,10 +2552,11 @@ def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> b
     """Restore direct Forza-space poses on a generated hierarchy after ``DamagePlan.patch_upvh``.
 
     ``DamagePlan.patch_upvh`` applies donor-to-Forza box mapping ``hb.to(fb, old)`` to
-    panel hinges, the root hull PDL (``opts.hull``), and the role-46 coupling marker.
-    Because ``hierarchy_gen`` already placed those in Forza space, recompute them directly
-    from the final Forza geometry (leaving ``independent`` aero/pop-up pivots and FH4
-    door hinges untouched)."""
+    panel hinges and the role-46 coupling marker (while ``_patch_root_hull`` already
+    builds the root hull directly from Forza geometry on standard ``0x900`` roots).
+    Recompute hinges, the role-46 marker, and the root hull directly from the final
+    Forza geometry (leaving ``independent`` aero/pop-up pivots and FH4 door hinges
+    untouched)."""
     h = upvh.parse(upvh_data)
     out = bytearray(upvh_data)
     ind_groups = dmg.independent.groups if dmg.independent is not None else {}
@@ -2584,7 +2585,12 @@ def finalize_host_free_upvh(upvh_data: bytes, dmg, gen: GeneratedHierarchy) -> b
         car = getattr(dmg, "car", None)
         place = getattr(dmg, "place", None)
         spec = (
-            build_root_hull(car, place, y_ground=y_g)
+            build_root_hull(
+                car,
+                place,
+                y_ground=y_g,
+                exclude_sections=getattr(dmg, "_exclude_box_sections", frozenset()),
+            )
             if (car is not None and place is not None and y_g is not None)
             else None
         )
