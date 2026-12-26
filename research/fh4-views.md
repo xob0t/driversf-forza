@@ -1244,6 +1244,36 @@ constant in `swatch()`, e.g. `PLY_AtomicPunkBJ_59` exposed engine
 cockpit drop paths (`gls_clear` opaque `0x11` slots, window overlays and
 cockpit damage).
 
+## Rigid bonnet and boot accessories (#1161, confirmed static)
+
+The stock CarScene attachment can be on `<root>` while an individual
+exterior mesh moves with a lid. On POR_911GT3RS_16 attachment 57
+(`Trunk`), `trunkvent_a.modelbin` mesh `trunkVent_a_LOD3` has bone
+index 50, `boneTrunk`. The pinned reader (d126767b,
+`scripts/carbin_importer.py` lines 527 and 535) reads the signed mesh
+bone index and skinning count. Its skeleton reader (1086–1111)
+multiplies the local 4×4 matrix by the accumulated parent transform.
+The vent and boot skin have identical names on their bones and match
+in all 16 accumulated elements, including rotation and translation.
+
+`section_name` sends the vent to `body`. Its ordinary nearest-surface
+vote uses `damage.core.BODY`, which excludes both lids. Keep that vote
+through shut-line detection and door assignment. Before recording
+membership, give a generic exterior draw the existing host pair of
+the unique emitted skin or liner sharing the rigid bind. Match names
+case-insensitively and matrices exactly across driving LODs. Require
+the attachment kind to agree with the destination. `hood` and
+`hoodliner` emit `hooda` (UPVH 4), `trunk` and `trunkliner` emit
+`trunk` (5). LAM_LP6704SV_10 reverses the usual bone names.
+Keeping all section names preserves the input to
+`hierarchy_gen._detect_exterior_panels`, including which lids exist.
+
+This rule covers only direct `boneHood` and `boneTrunk` binds, with
+no skinning. It leaves other bones, lamp techniques, independent
+sections and missing host pairs on their original routes. A rear
+glass draw still has its own glass link. A liner keeps its assembly
+identifier for the mask 4 Forzavista replacement.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular

@@ -12,7 +12,7 @@ import struct
 import zipfile
 import zlib
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from uuid import UUID
 
 import numpy as np
@@ -1578,7 +1578,57 @@ def indicator_faces(xyz, indices):
             yield "indicator_" + side, used, local
 
 
-def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None, assembly=None):
+# UPVH roles of the canonical PANELS sections above (damage/host.py).
+_LID_ROLES = {"hooda": 4, "trunk": 5}
+
+
+@dataclass
+class LidSection(carbin.SubSection):
+    """Keep the stock bind and any Forzavista identity through split_exposed."""
+
+    lid_bind: tuple = field(compare=False)
+    assembly: str | None = field(compare=False)
+
+
+def _lid_bind(kind, name, tech, model, mesh):
+    """Direct rigid bind only. Bone spelling does not tell us which lid opens (#1161)."""
+    kind = kind.casefold()
+    if kind not in ("hood", "trunk") or name not in ("body", "hooda", "trunk"):
+        return None
+    if fm.classify(tech)[1] == fm.LIGHTS or mesh.skinning_elements_count:
+        return None
+    bones = model.skeleton.bones
+    if not 0 <= mesh.bone_index < len(bones):
+        return None
+    bone = bones[mesh.bone_index]
+    key = bone.name.casefold()
+    if key not in ("bonehood", "bonetrunk"):
+        return None
+    return kind, key, tuple(map(tuple, bone.transform))
+
+
+def lid_accessories(body, sections, lod):
+    """Match across emitted exterior LODs, independent of attachment order and host."""
+    owners = defaultdict(set)
+    for section in body:
+        if section.name in _LID_ROLES:
+            for sub in section.subsections:
+                if isinstance(sub, LidSection):
+                    owners[sub.lid_bind[1:]].add(_LID_ROLES[section.name])
+    for section in sections:
+        if section.name != "body":
+            continue
+        for sub in section.subsections:
+            if sub.lod == lod and isinstance(sub, LidSection):
+                kind, bone, transform = sub.lid_bind
+                role = _LID_ROLES[PANELS[kind]]
+                if owners.get((bone, transform)) == {role}:
+                    yield sub, role
+
+
+def add(
+    sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None, assembly=None, lid_bind=None
+):
     zero = (0.0, 0.0, 0.0)
     sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
     pool = sec.lod_vertices if lod else sec.lod0_vertices
@@ -1587,6 +1637,8 @@ def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=Non
         sub = fh4_glass.DoorSection(*args, origin)
     elif dial is not None:
         sub = DialSection(*args, tuple(vertices), len(pool), dial)
+    elif lid_bind is not None:
+        sub = LidSection(*args, lid_bind, assembly)
     elif assembly:
         sub = fh4_forzavista.DrivingSection(*args, assembly)
     else:
@@ -2397,6 +2449,7 @@ def read_parts(
                     for lod in lods:
                         add(sections, ext_name, lod, side, subset, local, origin=origin)
                 continue
+            lid_bind = _lid_bind(kind, ext_name, tech, model, mesh) if lods else None
             for lod in lods:
                 add(
                     sections,
@@ -2407,6 +2460,7 @@ def read_parts(
                     indices,
                     emblem=getattr(mat, "wheel_emblem", None),
                     assembly=assembly,
+                    lid_bind=lid_bind,
                     origin=origin,
                     dial=dial,
                 )

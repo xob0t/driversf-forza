@@ -161,6 +161,22 @@ class _AssignMap(Mapping):
         self._arrays[sid] = (pair_ids, pair_table)
         self._len = None
 
+    def reassign_sub(self, sub, pair, counts: Counter) -> None:
+        """Replace all previous votes, including individual slow-path entries."""
+        sid, n = id(sub), len(sub.tri_array())
+        previous = self.sub_pairs_ks(sid, n)
+        if not previous:
+            return
+        for old, indices in previous.items():
+            counts[old] -= len(indices)
+            if not counts[old]:
+                del counts[old]
+        if sid not in self._uniform and sid not in self._arrays:
+            for k in range(n):
+                self._extra.pop((sid, k), None)
+        self.set_sub_uniform(sid, pair, n)
+        counts[pair] += n
+
     def set_sub_labels(self, sid: int, labels: list[tuple], start: int, count: int) -> None:
         if count <= 0:
             return
@@ -2754,6 +2770,15 @@ class DamagePlan:
                 per_section.setdefault(name, Counter()).update(out[(sid, k)] for sid, k, *_ in picks)
         if mixed_front:
             self._assign_mixed_front(mixed_front, mixed_lamps, lod, sections, out, per_section)
+        # Keep the original body votes for shut lines, door spans and majorities.
+        # Only an existing lid can take its rigid accessories (#1161). Never use
+        # the skin's fallback role or change the sections that define the hinges.
+        if getattr(self.car, "scene", None) is not None:
+            from dsfforza.convert import fh4
+
+            for sub, role in fh4.lid_accessories(self.car.body, sections, lod):
+                if (pair := self._first((role,))) is not None:
+                    out.reassign_sub(sub, pair, per_section["body"])
         self._assign[key] = out
         sub_owner = {id(sub): id(section) for section in sections for sub in section.subsections}
         members = out.members_by_owner(sub_owner)
