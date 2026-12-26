@@ -47,6 +47,7 @@ class Draw:
     bundled_bay: bool = False
     uv: np.ndarray | None = None
     tile: np.ndarray | None = None
+    repeat: bool = False
 
     @property
     def primary_paint(self):
@@ -70,7 +71,7 @@ def bind(ns):
 
     def deserialize(self, stream):
         original(self, stream)
-        if self.type == 0 and self.hash in (2475239088, 2916885314):
+        if self.type == 0 and self.hash in (2475239088, 2916885314, 2764571043):
             end = stream.tell()
             self.value = struct.unpack("<4f", stream[end - 16 : end])
 
@@ -261,7 +262,7 @@ def _dual_sheet(ns, fields, cache):
 
 def _art_path(path):
     # The same bindings carry grille mesh, fasteners and tiling perforations.
-    # Restrict this pass to Forza's own marking and manufacturer libraries.
+    # Restrict the Part 1 programs to marking and manufacturer libraries.
     if not path:
         return False
     source = PureWindowsPath(path)
@@ -284,10 +285,224 @@ def _art_path(path):
     )
 
 
+# CarLightScenario PS material paths. See "Additional pass 0x38 programs"
+# for the offsets, switches and clean-material (no weather) equations.
+_GRILLES = ("int_grille", "ext_grille")
+_CH2 = (*_GRILLES, "int_ch2diffnormglossalpha")
+_CLC = "badge_clc_diffusemetallerpch1masknorm"
+_TWO_METALS = "badge_clc_2metaldiffuselerpch1"
+_RTINT = "badge_ch1difnormglossao_rtint"
+_DNU = "dnu_badge_ch1difnormglossao"
+_LOCAL_AO = "badge_metal_ch1normalglossopacitylocalao"
+_SIMPLE = "int_ch1_dualsurface_simple"
+_NORM = "int_ch1_normopacity"
+_CH1 = "ch1diffnormglossalpha"
+_EXTRA = (*_CH2, _CLC, _TWO_METALS, _RTINT, _DNU, _LOCAL_AO, _SIMPLE, _NORM, _CH1)
+
+
+def _rgb(fields, key):
+    return np.asarray(fields[key].value[:3], dtype=float)
+
+
+def _mask(ns, fields, cache, key, scale, *, alpha: bool = False):
+    path = fields[key].path
+    mask = cal._decode_mask_channel(ns, path, channel=3 if alpha else 0, cache=cache)
+    if mask is None:
+        return None
+    return mask, fields[scale].value
+
+
+def _weight(ns, fields, cache, key, scale, coverage):
+    # Secondary red sample on the coverage grid, as for _dual_sheet.
+    mask = _mask(ns, fields, cache, key, scale)
+    if mask is None or mask[1] != coverage[1]:
+        return None
+    samples = mask[0]
+    if samples.shape != coverage[0].shape:
+        samples = np.asarray(Image.fromarray(samples).resize(coverage[0].shape[::-1], Image.Resampling.BILINEAR))
+    return samples[:, :, None] / 255
+
+
+def _tile(diffuse, specular, coverage):
+    alpha, scale = coverage
+    if np.ndim(diffuse) < 3 and np.ndim(specular) < 3:
+        return cal._solid_mask_tile(reflectance(diffuse, specular), alpha), scale
+    return cal._compose_rgba_tile(np.broadcast_to(diffuse, (*alpha.shape, 3)), specular, alpha), scale
+
+
+def _grille(ns, shader, fields, cache):
+    if shader == "ext_grille" and fields[1230746363].value % 360:
+        return None  # PS 136-143 rotates UV1 about (0.5, 0.5) before tiling.
+    coverage = _mask(ns, fields, cache, em.BADGE_NORMAL_MAP, em.BADGE_NORMAL_TILING, alpha=True)
+    if coverage is None:
+        return None
+    if fields[em.BADGE_METAL_SWITCH].value:
+        diffuse, f0 = np.zeros(3), _rgb(fields, 2475239088)
+    else:
+        diffuse, f0 = _rgb(fields, em.BASE_COLOUR), np.full(3, 0.04)
+    if shader == "ext_grille":
+        # PS 196-200. With no weather the metal path also caps F0 at A.
+        a = coverage[0][:, :, None] / 255
+        diffuse, f0 = np.minimum(diffuse * a, a), np.minimum(f0, a)
+    return _tile(diffuse, f0, coverage)
+
+
+def _diffuse_alpha(ns, shader, fields, cache):
+    f0 = _rgb(fields, em.COLOUR) * _rgb(fields, em.MULTIPLIER)
+    if shader == _CH1:
+        # PS 169-180, 191-195, 208-220, 861-876, 889-893.
+        if any(fields[k].value is not False for k in (em.OVERLAY, em.DIFFUSE_MAP, em.LERP)):
+            return None
+        emission = fields[em.EMISSION_MAP].path
+        if not emission or not PureWindowsPath(emission).match(
+            "globaltextures/swatches/flatcolor_maskonechnblack_*.swatchbin"
+        ):
+            return None
+        if fields[em.BASE_MAP].value:
+            decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
+            if decoded is None:
+                return None
+            rgb, alpha = decoded
+            return _tile(
+                np.clip(rgb, 0.02, 0.75) * _rgb(fields, 524203945), f0, (alpha, fields[em.BADGE_DIFFUSE_TILING].value)
+            )
+        coverage = _mask(ns, fields, cache, em.OPACITY, em.TILING)
+        diffuse = _rgb(fields, em.BASE_COLOUR)
+    else:
+        # CH2 PS 118-126, 153-162, 200-206. No diffuse/F0 lerps or tint map.
+        if any(fields[k].value is not False for k in (1873099624, 1870714593, 582772019)):
+            return None
+        alpha = cal._decode_mask_channel(ns, fields[em.OPACITY].path, channel=0, cache=cache)
+        if alpha is None:
+            return None
+        coverage = alpha, (fields[2964886654].value, fields[3436818853].value)
+        diffuse = _rgb(fields, 4015836681)
+    return _tile(diffuse, f0, coverage) if coverage else None
+
+
+def _simple_sheet(ns, fields, cache):
+    coverage = _mask(ns, fields, cache, em.OPACITY, em.TILING)
+    if coverage is None:
+        return None
+    weight = _weight(ns, fields, cache, 1362743256, 574333161, coverage)
+    if weight is None:
+        return None
+    diffuse = _rgb(fields, 4015836681)
+    if fields[1457362472].value:
+        base = _rgb(fields, 1992206344)
+        diffuse = base + weight * (diffuse - base)
+    f0 = _rgb(fields, em.MULTIPLIER) * _rgb(fields, 3222774398)
+    if fields[em.LERP].value:
+        low = _rgb(fields, em.FIRST)
+        f0 = low + weight * (f0 - low)
+    return _tile(diffuse, f0, coverage)
+
+
+def _layered_badge(ns, shader, fields, cache, coverage):
+    # PS 137-152 / 138-155. The mask is a diffuse multiplier AND
+    # the F0 interpolation weight. Normal alpha controls coverage separately.
+    if shader == _CLC and fields[145932671].value is not True:
+        return None
+    if fields[_NDO_DIFFUSE].value:
+        if shader != _CLC or coverage[1] != (1, 1):
+            return None
+        decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
+        if decoded is None or decoded[1].shape != coverage[0].shape:
+            return None
+        rgb = np.minimum(decoded[0], 0.75)
+        weight = decoded[1][:, :, None] / 255
+    else:
+        rgb = _rgb(fields, 1661209993)
+        weight = _weight(ns, fields, cache, 70589296, 734603102, coverage)
+        if weight is None:
+            return None
+    low = _rgb(fields, em.MULTIPLIER)
+    f0 = low + weight * (_rgb(fields, em.FIRST) - low)
+    if shader == _TWO_METALS:
+        second = _weight(ns, fields, cache, 1944199385, 4223801439, coverage)
+        if second is None:
+            return None
+        metal = _rgb(fields, 2764571043)
+        f0 = metal + second * (f0 - metal)
+        weight = weight * second
+    # Both PSs expand normal.a from [0.3, 0.7] before output.
+    alpha = np.rint(np.clip((coverage[0].astype(float) - 0.3 * 255) * 2.5, 0, 255)).astype(np.uint8)
+    return _tile(rgb * weight, f0, (alpha, coverage[1]))
+
+
+def _normal_sheet(ns, shader, fields, cache):
+    coverage = _mask(ns, fields, cache, em.BADGE_NORMAL_MAP, em.BADGE_NORMAL_TILING, alpha=True)
+    if coverage is None:
+        return None
+    if shader == _NORM:
+        return _tile(_rgb(fields, 1472405926), _rgb(fields, em.COLOUR) * _rgb(fields, 2475239088), coverage)
+    if shader in (_CLC, _TWO_METALS):
+        return _layered_badge(ns, shader, fields, cache, coverage)
+    return _tinted_badge(ns, shader, fields, cache, coverage)
+
+
+def _tinted_badge(ns, shader, fields, cache, coverage):
+    # RTint multiplies the low F0 endpoint. DNU and local AO tint the high one.
+    if fields[em.DIFFUSE_MAP].value is not False:
+        return None
+    high = _rgb(fields, em.MULTIPLIER)
+    low = _rgb(fields, em.FIRST)
+    tint = _rgb(fields, em.COLOUR)
+    if shader == _RTINT:
+        low *= tint
+    else:
+        high *= tint
+    if shader == _LOCAL_AO and fields[em.LERP].value is False:
+        return _tile(np.zeros(3), high, coverage)
+    if fields[em.LERP].value is not True:
+        return None
+    if shader == _RTINT and fields[em.BASE_MAP].value:
+        decoded = cal._decode_diffuse_lin(ns, fields[em.BADGE_DIFFUSE_MAP].path, cache)
+        if (
+            decoded is None
+            or decoded[1].shape != coverage[0].shape
+            or fields[em.BADGE_DIFFUSE_TILING].value != coverage[1]
+        ):
+            return None
+        diffuse = np.clip(decoded[0], 0.02, 0.75)
+        weight = decoded[1][:, :, None] / 255
+    else:
+        if shader != _LOCAL_AO and fields[em.BASE_MAP].value is not False:
+            return None
+        weight = _weight(ns, fields, cache, em.GLOSS, 1711498804, coverage)
+        if weight is None:
+            return None
+        diffuse = np.zeros(3) if shader == _LOCAL_AO else _rgb(fields, em.BASE_COLOUR)
+        if shader == _RTINT:
+            diffuse = diffuse * weight
+    return _tile(diffuse, low + weight * (high - low), coverage)
+
+
+def _extra_sheet(ns, shader, fields, cache):
+    switch = em.USE_OPACITY
+    if shader in _GRILLES:
+        switch = 1955064695
+    elif shader in (_CLC, _TWO_METALS):
+        switch = 3417561480
+    elif shader == "int_ch2diffnormglossalpha":
+        switch = 2680666280
+    if fields[switch].value is not True:
+        return None
+    if shader in _GRILLES:
+        return _grille(ns, shader, fields, cache)
+    if shader in (_CH1, "int_ch2diffnormglossalpha"):
+        return _diffuse_alpha(ns, shader, fields, cache)
+    if shader == _SIMPLE:
+        return _simple_sheet(ns, fields, cache)
+    return _normal_sheet(ns, shader, fields, cache)
+
+
 def artwork(ns, mat, cache):
     shader = mat.params.shader_name
     fields = mat.params.parameters
     try:
+        if shader in _EXTRA:
+            return _extra_sheet(ns, shader, fields, cache)
         if shader not in ("int_symbols", "w_int_symbols") and fields[em.USE_OPACITY].value is not True:
             return None
         if shader in ("int_symbols", "w_int_symbols", "int_ch1diffusemap") or (
@@ -307,7 +522,7 @@ def artwork(ns, mat, cache):
         return None
 
 
-def _art_draws(name, model, mesh, sheet):
+def _art_draws(name, model, mesh, sheet, *, channel=0, tiled: bool = False):
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.convert import fh4
     from dsfforza.formats import dds
@@ -317,9 +532,9 @@ def _art_draws(name, model, mesh, sheet):
         return
     xyz, nrm, start, indices = fh4.decode(model, mesh)
     tris = indices.reshape(-1, 3)
-    if not len(model.uvs) or not len(tris):
+    if len(model.uvs) <= channel or not len(tris):
         return
-    uv = np.asarray(model.uvs[0][start : start + len(xyz)], dtype=float)
+    uv = np.asarray(model.uvs[channel][start : start + len(xyz)], dtype=float)
     if uv.shape != (len(xyz), 2) or not np.isfinite(uv).all():
         return
     # process_mesh applies the VS transform, then flips V for Blender.
@@ -338,7 +553,15 @@ def _art_draws(name, model, mesh, sheet):
     hi = np.ceil((pixels.max(axis=1) + last / 2) / block).astype(int) * block
     rects, owners = dm._find_regions_np_arr(np.column_stack((lo, hi)))
     # Keep the same half-texel binary16 precision limit as the FH4 atlas.
-    if any(x1 - x > fh4.SIZE or y1 - y > fh4.SIZE for x, y, x1, y1 in rects):
+    oversized = any(x1 - x > fh4.SIZE or y1 - y > fh4.SIZE for x, y, x1, y1 in rects)
+    # Full sheets need no copied border. The DSF decal sampler wraps both
+    # axes. Prefer a single source period to replicating a tiled grille.
+    if oversized or (channel == 1 and sum((x1 - x) * (y1 - y) for x, y, x1, y1 in rects) >= w * h):
+        if not tiled and np.any(np.ptp(uv, axis=1) > 1):
+            return
+        if max(w, h) > fh4.SIZE or any(n < block or n & (n - 1) for n in (w, h)):
+            return
+        yield _periodic(name, xyz, nrm, tris, uv, rgba)
         return
     for i, (x, y, x1, y1) in enumerate(rects):
         tile = rgba[np.arange(y, y1)[:, None] % h, np.arange(x, x1) % w]
@@ -349,6 +572,31 @@ def _art_draws(name, model, mesh, sheet):
         used = tris[selected].ravel()[first]
         coords = pixels[selected].reshape(-1, 2)[first] - (x, y)
         yield Draw(name, xyz[used], nrm[used], local, None, uv=coords, tile=tile)
+
+
+def _periodic(name, xyz, nrm, tris, uv, rgba):
+    """Store one whole period and translate faces by integral UV repeats."""
+    from dsfforza.convert import fh4
+
+    size = np.array(rgba.shape[1::-1])
+    shifts = np.rint((uv.min(axis=1) + uv.max(axis=1)) / 2)
+    coords = uv - shifts[:, None, :]
+    # Binary16 spacing below 1 is 1/2048. For a W-wide sheet, the
+    # symmetric interval [-2048/W, 2048/W] has at most half-texel error.
+    # Clip a wider mesh into those intervals by barycentric interpolation.
+    if np.any(np.abs(coords) > np.finfo(np.float16).max) or np.any(
+        np.abs(coords - coords.astype(np.float16)) * size > 0.5
+    ):
+        periods = 2 * fh4.SIZE // size
+        ids = tris.ravel()
+        pos, normals, indices, local = fh4.tiled_uv(
+            xyz[ids], nrm[ids], np.arange(ids.size), uv.reshape(-1, 2) / periods
+        )
+        return Draw(name, pos, normals, indices, None, uv=(local - 0.5) * periods, tile=rgba, repeat=True)
+    corners = np.column_stack((tris.ravel(), np.repeat(shifts, 3, axis=0)))
+    _, first, local = np.unique(corners, axis=0, return_index=True, return_inverse=True)
+    used = tris.ravel()[first]
+    return Draw(name, xyz[used], nrm[used], local, None, uv=coords.reshape(-1, 2)[first], tile=rgba, repeat=True)
 
 
 def _atlas(draws):
@@ -372,16 +620,34 @@ def _atlas(draws):
     return [], None
 
 
+def _pages(draws):
+    """Preserve every complete source if the combined crops no longer fit."""
+    crops = [d for d in draws if not d.repeat]
+    if crops:
+        mapped, image = _atlas(crops)
+        if mapped:
+            yield mapped, image
+        elif len(crops) > 1:
+            # Each crop fits on its own. Split only the overflowing page.
+            mid = len(crops) // 2
+            yield from _pages(crops[:mid])
+            yield from _pages(crops[mid:])
+    for draw in draws:
+        if draw.repeat:
+            yield [replace(draw, tile=None)], draw.tile
+
+
 def _install_art(builder, damage, textures, draws):
+    if not draws or textures._lights_template is None:
+        return []
+    return [(mapped, *_install_page(builder, damage, textures, image)) for mapped, image in _pages(draws)]
+
+
+def _install_page(builder, damage, textures, image):
     from dsfforza.convert import decals
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.formats.vehicle_mesh import child
 
-    if not draws or textures._lights_template is None:
-        return [], None, 0
-    mapped, image = _atlas(draws)
-    if not mapped:
-        return [], None, 0
     stream, full, _, _ = damage._entries
     drsp = child(child(full, "MDXN"), "DRSP")
     tex, uid = builder.new_uid(), builder.new_uid()
@@ -393,7 +659,7 @@ def _install_art(builder, damage, textures, draws):
     maco = decals._maco(stream, textures._lights_template, uid, "badge.bay", tex, spec, False)
     drsp.children.extend((dm.texture_entry(child(drsp, "TEXC"), blob, tex), maco))
     builder.layout[uid] = (32, 5)  # decals.install GPVD_STANDARD, opaque MODL
-    return mapped, uid, len(blob)
+    return uid, len(blob)
 
 
 def candidates(parts, *, render_pass=0x11):
@@ -455,7 +721,8 @@ def collect(lib, parts, draws):
             continue
         sheet = artwork(lib.ns, mat, cache)
         if sheet is not None:
-            regions = list(_art_draws(name, model, mesh, sheet))
+            shader = mat.params.shader_name
+            regions = list(_art_draws(name, model, mesh, sheet, channel=int(shader in _CH2), tiled=shader in _EXTRA))
             # Neither bilinear filtering nor box mips can lift an entire
             # source draw below decals.spec's 0.5 cutout past that threshold.
             if any(d.tile[:, :, 3].max() >= 128 for d in regions):
@@ -616,16 +883,18 @@ class Replacement:
         compact(builder, [s for s in builder.subs if s.uid not in self.coarse])
         fixed = [d for d in self.draws if d.rgb is not None]
         live = [d for d in self.draws if d.primary_paint]
-        art, cutout, art_size = _install_art(builder, damage, textures, [d for d in self.draws if d.uv is not None])
+        pages = _install_art(builder, damage, textures, [d for d in self.draws if d.uv is not None])
+        art_size = sum(size for _, _, size in pages)
         material, cells, size = _palette(builder, damage, textures, fixed) if fixed else (None, {}, 0)
         if live:
             # Same plain UV0 as the outer skin. _finish supplies UV1, s9,
             # s12 and damage normals before the panel and part 0 share indices.
             cells[None] = textures.paint_uv
         report = {"texture_bytes": size + art_size, "artwork_bytes": art_size, "parts": {}}
+        groups = [(fixed, material), (live, PAINT)] + [(art, uid) for art, uid, _ in pages]
         for name, pair in self.owners.items():
             draws = []
-            for group, uid in ((fixed, material), (live, PAINT), (art, cutout)):
+            for group, uid in groups:
                 selected = [d for d in group if d.assembly == name]
                 draws.extend(selected)
                 for batch in batches(selected):

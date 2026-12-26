@@ -712,3 +712,169 @@ shots. No visible halo or alternating patches in these views.
 Glare washes out the Mustang strut brace GT lettering. The rear
 Porsche view still has the fixed vent. Use the offline pairs
 for those details.
+
+## Additional pass 0x38 programs (#1147, confirmed static)
+
+Read the 12 program directories in media/_library/Shaders.zip again.
+The local `out/shaders.py` extracts the shaderbin and disassembles
+CarLightScenario.pc.pso and .vso with `fxc /dumpbin`. In `out/dxbc.py`,
+follow the PMBC and PMXT directory pointers at +12, then read the
+16-bit count and the leading hash and offset from each 22-byte record.
+`out/bindings.txt` lists the results. As above, [i] is material
+CB0[0][i], D is diffuse, F is F0, and A is coverage before the shared
+scene multiplier. Bake D times (1 minus F) plus F for the clean
+material. Keep the existing DSF 0.5 cutout in both colour and depth.
+Lighting, local AO, weather and the view-dependent lobes are outside
+this calculation.
+
+The vertex programs write the transformed first UV to o0.xy and
+second to o0.zw. See e.g. badge_clc_diffusemetallerpch1masknorm
+VS 366-367, ext_grille VS 369 and int_grille VS 358. The grille and
+interior CH2 programs only export the second set, zeroing o0.xy.
+The pinned reader applies each corresponding mesh.uv_transforms pair
+in process_mesh, lines 1291-1297. Undo its V flip on the selected
+channel before multiplying by the PS scale. No material name, vehicle
+ID or image statistics take part in choosing a program.
+
+### Badges
+
+For the two CLC programs the opacity switch is 3417561480. The
+normal texture (4192733069) uses scale 2485952580. Both output
+saturate((normal.a - 0.3) * 2.5) with the switch on. This remap
+is specific to these PSs. The other three badge programs use
+normal.a directly under switch 2797540840. Require a shared sampling
+grid for linked maps. As in Part 1, secondary single-channel masks
+are sampled bilinearly on the primary grid when their scales match.
+
+| Program and PS lines | Inputs and computation |
+| --- | --- |
+| badge_clc_diffusemetallerpch1masknorm 137-152, 709-710, 771-776 | Require [7].y (145932671). When [7].x (94634471) is on, sample t17 (2165207588) at UV0, use its alpha as w and min(rgb, 0.75) as C. Otherwise w is t16.r (70589296) at [4].xy (734603102), C is [0] (1661209993). D = C w, F = lerp([1], [2], w), A from t22.a. |
+| badge_clc_2metaldiffuselerpch1 138-155, 717-718, 789-794 | [9].x off. w as in the separate-mask path above, v from t17.r (1944199385) at [5].zw (4223801439). D = [0] w v, F = lerp([1], lerp([2], [3], w), v), A from t23.a. The reader skips the type-0 float4 at [1] (2764571043), so retain it as for the other F0 vectors. |
+| badge_ch1difnormglossao_rtint 135-159, 723, 802-814 | [9].y off, [9].z on. With [9].x on use t16 RGB clamped to [0.02, 0.75] and w = t16.a. Otherwise w = t17.r and D = [0] w. F = lerp([1] times [2], [3], w). A from t23.a. |
+| dnu_badge_ch1difnormglossao 134-156, 799-811 | [9].xy off, [9].z on. w = t17.r, D = [0], F = lerp([1], [2] times [3], w). A from t23.a. |
+| badge_metal_ch1normalglossopacitylocalao 134-149, 712-713, 790-794 | [7].x off. D = 0, F = [1] times [2]. When [7].y is set interpolate from [0] to F with t16.r. A from t22.a. |
+
+The last three use 2837404023 for the red mask, 1711498804 for its
+scale, 259058124 for the tint map switch and 1898331831 for the F0
+lerp switch. The two CLC F0 endpoints are 530277512 and 2434032491.
+RTint multiplies the low endpoint by tint 237580586, while DNU and
+local AO multiply the high one.
+
+### Grilles, stitching, fasteners and labels
+
+| Program and PS lines | Inputs and computation |
+| --- | --- |
+| int_grille 110-111, 131-147 | [4].x (1955064695) on, t16.a at [2].xy. This sets the RGB ceiling to one. With [4].y (2560295535) on use D = 0, F = [1]. Otherwise D = [0], F = 0.04. |
+| ext_grille 136-144, 187-200, 795-800 | Same switches in reverse order, t20.a. [3].x (1230746363) rotates UV1 around (0.5, 0.5) before tiling. All 46 angles are -360 degrees. Accept only whole turns. Before weather, cap F at A and use min(D A, A). Both grille programs use 4111874494 and 2475239088 for the two colours, 4192733069 and 2485952580 for normal and scale. |
+| int_ch1_normopacity 116-117, 137-139, 155-157, 1071-1072 | [5].y on. A = t16.a at [3].xy. D = [0] (1472405926), F = [1] times [2] (237580586, 2475239088). |
+| int_ch1_dualsurface_simple 121-130, 182-186, 193-194, 218-223 | [9].w on. A = t16.r at [6].zw, w = t18.r (1362743256) at [5].xy (574333161). D = [1], or lerp([0], [1], w) with [8].x (1457362472). F = [3] times [4] (530277512, 3222774398), interpolated from [2] with w if [8].z. |
+| ch1diffnormglossalpha 169-180, 191-195, 208-220, 861-876, 889-893 | [17].x on, [15].yzw off and black t27. [15].x on selects t17 at [8].xy. D = clamp(rgb, 0.02, 0.75) times [0] (524203945), A = t17.a. Otherwise D = [1], A = t16.r at [8].zw. F = [3] times [4]. |
+| int_ch2diffnormglossalpha 118-126, 153-162, 200-206 | [9].x (2680666280) on, [7].xzw (1873099624, 1870714593, 582772019) off. A = t16.r at [5].xy (2964886654, 3436818853). D = [0] (4015836681), F = [3] times [4]. |
+
+Both diffnormglossalpha programs have the same F0 inputs 237580586
+and 530277512. The separate red opacity texture is 1770825295.
+On HON_TrophyTruck_15, clc_metalch2normalch1mask PS 892-896
+does establish t16.r at UV0. Its second specular lobe, however,
+uses UV1 local AO, scene state and a separate tint and mix
+(803-804, 820-832, 1850-1862). Leave it out pending a derivation
+of the combined base response. Neither paint program nor rotatingfan
+enters this route.
+
+### Native sheets and UV precision
+
+The CRX Mugen's symbols|enginebay_a has one triangle spanning
+0.99583252 periods in U, or 2,039.46 texels. Adding the two
+fourth-mip filter taps and rounding out to complete 32-texel blocks
+exceeds 2,048 for this placement even before merging islands. So
+splitting the list into smaller groups does not fix it. Instead use
+one unscaled 2,048-square period. The 36 triangles need 66 local
+vertices. The existing hood liner and embossed symbols keep their
+own atlas. This adds 5,570,688 DDS bytes on this car.
+
+The colour and depth samplers both take the regular 2D address
+settings in decal_shaders._parameters and lamp_shaders._ss_recs. This is
+the same wrap addressing used by decals._find_wrapped_regions.
+For oversized crops and for repeated UV1 crops whose area reaches
+a full source period, use the source sheet directly if power-of-two,
+large enough for the last mip block and within fh4.SIZE. Subtract
+the nearest integer to each triangle's box centre on each axis.
+Include those integer translations in the vertex key.
+
+Check each translated corner's actual float16 error in texels.
+If any error exceeds half a texel, use fh4.tiled_uv on the mesh
+with one clipping cell spanning 2 times 2048 divided by the sheet
+dimension in each axis. This number is an even integer. Recentring
+each cell therefore only translates samples by whole periods. For
+width W, the final U range is [-2048/W, 2048/W]. Float16 spacing
+just below 1 is 1/2048, so each sample rounds by at most 0.5/W.
+V follows the same rule. The helper interpolates positions and
+normals barycentrically and triangulates each clipped polygon.
+For example, the Sport Quattro's 256 by 128 meshes use scales
+60 and 50. Its 20 bay and 55 liner triangles become 40 and 155.
+
+If a combined crop atlas no longer fits, halve its draw list
+recursively and pack each half. Only full periods use their own
+wrapping pages. Every page uses the same private full-entry MACO,
+s9 and s12 binding rules and cutout programs. It goes through the
+existing seam and local-index reservation and the same entry retry.
+
+### Paired roster inventory
+
+Use stock player ZIPs at ef2947f8. The local baseline in
+`out/before.jsonl` and the paired extraction in `out/final.jsonl`
+both cover 759 cars and 7,482 eligible source draws. Check each
+previously accepted source by assembly, material, shader, source
+triangles, compact vertices, crop count and peak alpha. No losses
+or count differences on the original 466 cars. 154 cars gain
+artwork, 15 for the first time. Counts precede donor availability
+and entry budget checks.
+
+Each car can have several shaders sharing one DDS. To make the byte
+columns additive, `out/vfinal.py` packs the car with each successive
+alphabetical prefix of its accepted programs, retaining original draw
+order. Charge the difference from the preceding prefix to that
+program. These marginal costs include packing and padding and can
+move between rows when another shader joins an atlas. The All row
+is the actual sum of the final packed DDS sizes including headers.
+T counts source triangles and emitted T includes UV splits.
+
+| Program | Before cars | Draws | T | DDS bytes | After cars | Draws | T | Emitted T | DDS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | 466 | 1,842 | 35,631 | 510,478,528 | 481 | 2,068 | 55,443 | 58,777 | 552,558,976 |
+| badge_ch1difgloss | 26 | 36 | 635 | 13,255,168 | 26 | 36 | 635 | 635 | 13,255,168 |
+| badge_ch1difnormglossao | 15 | 17 | 550 | 5,137,280 | 15 | 17 | 550 | 550 | 5,137,280 |
+| badge_ch1difnormglossao_rtint | 0 | 0 | 0 | 0 | 2 | 2 | 86 | 86 | 435,456 |
+| badge_clc_2metaldiffuselerpch1 | 0 | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 696,448 |
+| badge_clc_diffusemetallerpch1masknorm | 0 | 0 | 0 | 0 | 13 | 14 | 560 | 560 | 6,050,816 |
+| badge_metal_ch1normalglossopacitylocalao | 0 | 0 | 0 | 0 | 2 | 2 | 22 | 22 | 522,496 |
+| badge_simplemetal | 24 | 26 | 359 | 13,711,360 | 24 | 26 | 359 | 359 | 13,014,784 |
+| ch1diffnormglossalpha | 0 | 0 | 0 | 0 | 58 | 99 | 3,595 | 3,595 | 18,937,600 |
+| ch1diffnormglossalphaemissive | 51 | 96 | 1,685 | 17,593,408 | 51 | 96 | 1,685 | 1,685 | 17,918,016 |
+| dnu_badge_ch1difnormglossao | 0 | 0 | 0 | 0 | 1 | 2 | 12 | 12 | 696,448 |
+| ext_grille | 0 | 0 | 0 | 0 | 43 | 46 | 8,939 | 10,051 | 2,486,528 |
+| int_ch1_dualsurface_diffuse | 89 | 163 | 3,351 | 30,320,384 | 89 | 163 | 3,351 | 3,351 | 28,861,056 |
+| int_ch1_dualsurface_simple | 0 | 0 | 0 | 0 | 7 | 8 | 188 | 188 | 4,439,424 |
+| int_ch1_normdiffuseopacity | 296 | 737 | 12,901 | 145,235,136 | 296 | 737 | 12,901 | 12,901 | 145,057,600 |
+| int_ch1_normopacity | 0 | 0 | 0 | 0 | 10 | 11 | 746 | 866 | 1,246,656 |
+| int_ch1diffnormglossalpha | 77 | 109 | 1,720 | 52,380,416 | 77 | 109 | 1,720 | 1,720 | 50,965,504 |
+| int_ch1diffusemap | 36 | 48 | 574 | 15,994,112 | 36 | 48 | 574 | 574 | 15,558,784 |
+| int_ch2diffnormglossalpha | 0 | 0 | 0 | 0 | 5 | 5 | 28 | 28 | 435,840 |
+| int_grille | 0 | 0 | 0 | 0 | 31 | 35 | 5,598 | 7,700 | 2,354,560 |
+| int_m_ch1normglossalphaemissive | 7 | 10 | 194 | 435,328 | 7 | 10 | 194 | 194 | 435,328 |
+| int_symbols | 307 | 530 | 11,770 | 205,458,752 | 307 | 531 | 11,806 | 11,806 | 211,942,976 |
+| m_ch1normglossalphaemissive | 42 | 68 | 1,780 | 10,609,024 | 42 | 68 | 1,780 | 1,780 | 11,762,048 |
+| w_int_symbols | 1 | 2 | 112 | 348,160 | 1 | 2 | 112 | 112 | 348,160 |
+
+The 226 new draws have 19,812 source triangles. Splitting 17
+draws adds 3,334 triangles. The 23,146 emitted triangles include
+8,559 enginebay, 6,462 trunkliner, 3,271 hoodliner, 2,627 trunkbay
+and 2,227 engine. The net DDS increase is 42,080,448 bytes. 45,091
+new vertices at 32 bytes plus both index lists add 1,720,664 bytes
+before seams, variants, resource headers and alignment.
+
+All 81 grille sources and all 21 badge sources in the requested
+programs are present. Apart from the Honda layered shader above,
+the Jeep DeBerti Wrangler's four trunkbay blackHole triangles do
+not yield an eligible sheet. On the Jarama both screw_015_tarnished
+crops (four engine and eight trunkliner triangles) have maximum
+alpha zero and stay out.
