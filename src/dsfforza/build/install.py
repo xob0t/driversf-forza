@@ -1237,10 +1237,9 @@ class Run:
         name = self.probes.loader(self.game)
         return bool(name) and name.lower() not in self.ours()
 
-    def hook_files(self) -> tuple[Path | None, Path | None]:
-        """(DNGHook folder, ASI loader) for install.ps1: given, else the pinned downloads
-        (src/dsfforza/build/thirdparty.py) when the game doesn't have them yet. The hook's
-        .7z is unpacked here, not by install.ps1's tar.exe (no LZMA in some Windows builds)."""
+    def hook_files(self, stack: contextlib.ExitStack) -> tuple[Path | None, Path | None]:
+        """Keep a supplied hook archive unpacked until installation finishes.
+        Caller-owned folders and the shared download cache stay in place."""
         from dsfforza.build import thirdparty
 
         args = self.args
@@ -1251,7 +1250,8 @@ class Run:
         try:
             if not has_bootstrap:
                 if hook and Path(hook).is_file():
-                    hook = thirdparty.unpack(Path(hook), Path(tempfile.mkdtemp(prefix="dsfforza-hook-")))
+                    folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="dsfforza-hook-"))
+                    hook = thirdparty.unpack(Path(hook), Path(folder))
                 if not hook and not self.game_has_hook():
                     self.reporter.stage("install", "running", "DriverNGHook")
                     hook = thirdparty.fetch("dnghook", log=log)
@@ -1318,19 +1318,22 @@ class Run:
         if not dry_run:
             self.reporter.stage("install", "running", "backing up the save")
             self.summary.save_backup = None if args.no_save_backup else self.backup_save()
-        hook, loader = self.hook_files()
-        self.reporter.stage("install", "running", "installing the plugin, Lua and car packages")
-        options = self.install_options(build, hook, loader)
-        log(f"install: {build} -> {game} (plugin={options.asi_path}, force={options.force}, dry_run={options.dry_run})")
-        try:
-            record = install_ops.install_build(
-                options,
-                vc_check=self.probes.vc_runtime,
-                loader_check=self.probes.loader,
-                log=print,
+        with contextlib.ExitStack() as stack:
+            hook, loader = self.hook_files(stack)
+            self.reporter.stage("install", "running", "installing the plugin, Lua and car packages")
+            options = self.install_options(build, hook, loader)
+            log(
+                f"install: {build} -> {game} (plugin={options.asi_path}, force={options.force}, dry_run={options.dry_run})"
             )
-        except InstallError as error:
-            raise StageError(f"install failed: {error}", f"The full output is in {self.summary.log}.") from error
+            try:
+                record = install_ops.install_build(
+                    options,
+                    vc_check=self.probes.vc_runtime,
+                    loader_check=self.probes.loader,
+                    log=print,
+                )
+            except InstallError as error:
+                raise StageError(f"install failed: {error}", f"The full output is in {self.summary.log}.") from error
         if dry_run:
             return f"dry-run ({len(self.installed_cars())} cars for {game})"
         record = record or read_install_record(game) or {}
