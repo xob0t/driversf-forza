@@ -510,7 +510,7 @@ def passive_pattern_lens(kind, part, mat):
     fields = mat.params.parameters
     return (
         mat.params.shader_name == PATTERN_GLASS
-        and lamp_cover(kind, part)
+        and (lamp_cover(kind, part) or sidemarker_cover(kind, part))
         and PATTERN_TINT in fields
         and getattr(fields.get(PATTERN_MASK_ENABLED), "value", None) is False
         and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is False

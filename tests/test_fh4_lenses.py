@@ -233,8 +233,23 @@ class LampLenses(unittest.TestCase):
         self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "detail_glass_fh4")
         mat.name = "unlabelled"
         self.assertEqual(fh4.role("PrimaryLights", "lenslhl", mat), "detail_glass_fh4")
+        # R4b: passive patterned sidemarker glass covers (BMW_M5E39_03, MCL_720S_18, etc.).
+        for kind, part in (
+            ("Fenders", "glassfenderssidemarkerl"),
+            ("BumperF", "glassbumperfsidemarkerl"),
+            ("BumperR", "glassbumperrsidemarkerl"),
+            ("Platform", "glassbodysidemarkerl"),
+        ):
+            self.assertEqual(fh4.role(kind, part, mat), "detail_glass_fh4")
         self.assertEqual(fh4.role("PrimaryLights", "headlightlbulbs", mat), "dsf_trim_art")
         self.assertEqual(fh4.role("Platform", "glassrtl", mat), "dsf_trim_art")
+        # Masked or emitting patterned sidemarker covers stay excluded.
+        masked = patterned_glass()
+        masked.params.parameters[1037986871].value = True
+        self.assertEqual(fh4.role("Fenders", "glassfenderssidemarkerl", masked), "dsf_trim_art")
+        emitting = patterned_glass()
+        emitting.params.parameters[fh4_lamps.EMISSIVE_ENABLED].value = True
+        self.assertEqual(fh4.role("Fenders", "glassfenderssidemarkerl", emitting), "dsf_trim_art")
         sheet = fh4.Sheets(None)
         sheet.uv(mat, None, 0, 3, lamp_lens=True)
         self.assertEqual(list(sheet.cells), [(255, 162, 0)])
@@ -242,6 +257,8 @@ class LampLenses(unittest.TestCase):
         self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "reverse_light")
         mat.name = "gls_patternch1_003"
         self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), "glass")
+        mat.name = "gls_ridgesch1_003"
+        self.assertEqual(fh4.role("Platform", "glassbodysidemarkerl", mat), "glass")
 
     def test_pattern_requires_both_switches_off_and_a_tint(self):
         for key in (1037986871, fh4_lamps.EMISSIVE_ENABLED, 1833211687):
