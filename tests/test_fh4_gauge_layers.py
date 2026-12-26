@@ -2532,3 +2532,182 @@ class Part5bLiveTachLedTests(unittest.TestCase):
         """
         ctrl2 = '<f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{Binding Fuel}" Target="{StaticResource Other}"/>'
         self.assertIsNone(self._find_archive(build(extra_sb=conflict, extra_child=ctrl2), sub, uv, ix, {}))
+
+    def test_tach_rejects_non_tach_target_inside_tach_canvas(self):
+        # A Rectangle or Image targeted by an unrelated storyboard ({Binding Fuel}) inside a Canvas
+        # targeted by {Binding Tach} must be rejected instead of silently frozen as a tach layer.
+        xy = np.array([[100.0, 200.0], [200.0, 200.0], [200.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_sub(xy, ix)
+        img = np.full((16, 16, 4), (200, 100, 0, 255), dtype=np.uint8)
+        for leaf_xml, leaf_name in (
+            (
+                '<Rectangle x:Name="FuelRect" Fill="White" Canvas.Left="110" Canvas.Top="210" Width="20" Height="20" Opacity="0"/>',
+                "FuelRect",
+            ),
+            (
+                '<Image x:Name="FuelImg" Source="game:/media/cars/TEST/UI/led.png" Stretch="Fill" '
+                'Canvas.Left="110" Canvas.Top="210" Width="16" Height="16" Opacity="0"/>',
+                "FuelImg",
+            ),
+        ):
+            resources = f"""
+                <f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" MaxRpm="8000"/>
+                <Storyboard x:Key="Tach">
+                    <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="TachGroup">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{{x:Static Visibility.Hidden}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.7" Value="{{x:Static Visibility.Visible}}"/>
+                    </ObjectAnimationUsingKeyFrames>
+                </Storyboard>
+                <Storyboard x:Key="FuelAnim">
+                    <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="{leaf_name}">
+                        <EasingDoubleKeyFrame KeyTime="0" Value="0"/>
+                        <EasingDoubleKeyFrame KeyTime="0:0:1" Value="1"/>
+                    </DoubleAnimationUsingKeyFrames>
+                </Storyboard>
+            """
+            children = f"""
+                <Canvas x:Name="TachGroup" Visibility="Hidden">
+                    {leaf_xml}
+                </Canvas>
+                <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{{Binding Tach}}" Target="{{StaticResource Tach}}"/>
+                <f:StoryboardController xmlns:f="clr-namespace:ForzaUI" SeekPct="{{Binding Fuel}}" Target="{{StaticResource FuelAnim}}"/>
+            """
+            page = _page(children, resources=resources, background="Black")
+            page.find("{*}Canvas").set("Width", "1280")
+            page.find("{*}Canvas").set("Height", "720")
+            self.assertIsNone(self._find_archive(page, sub, uv, ix, {"led": img}), leaf_name)
+
+    def test_tach_loaded_flash_strict_repeat_t0_and_conflict_checks(self):
+        xy = np.array([[100.0, 200.0], [200.0, 200.0], [200.0, 240.0], [100.0, 240.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_sub(xy, ix)
+        led_img = np.full((16, 16, 4), (0, 220, 40, 255), dtype=np.uint8)
+
+        def make_flash_page(sb_xml: str, extra_triggers: str = "") -> ElementTree.Element:
+            return ElementTree.fromstring(f"""
+                <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                      xmlns:f="clr-namespace:ForzaUI">
+                  <Page.Resources>
+                    <f:DigitalGaugeConfig x:Key="Cfg" MaxRpm="8000"/>
+                    <Storyboard x:Key="Shift Lights Progress">
+                      <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="FLASHING">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{{x:Static Visibility.Hidden}}"/>
+                        <DiscreteObjectKeyFrame KeyTime="0:0:0.9" Value="{{x:Static Visibility.Visible}}"/>
+                      </ObjectAnimationUsingKeyFrames>
+                    </Storyboard>
+                    {sb_xml}
+                  </Page.Resources>
+                  <Page.Triggers>
+                    <EventTrigger RoutedEvent="FrameworkElement.Loaded">
+                      <BeginStoryboard Storyboard="{{StaticResource Shift Lights Flash}}"/>
+                      {extra_triggers}
+                    </EventTrigger>
+                  </Page.Triggers>
+                  <Canvas Width="1280" Height="720" Background="Black">
+                    <Canvas x:Name="FLASHING" Visibility="Hidden">
+                      <Image x:Name="L1_Flashing" Source="game:/media/cars/TEST/UI/led.png" Stretch="Fill"
+                          Canvas.Left="120" Canvas.Top="210" Width="16" Height="16"/>
+                    </Canvas>
+                    <f:StoryboardController SeekPct="{{Binding Tach}}" Target="{{StaticResource Shift Lights Progress}}"/>
+                  </Canvas>
+                </Page>
+            """)
+
+        # (a) Single-play Loaded startup storyboard (RepeatBehavior omitted, like CAD_ATSV_16) must NOT enter flash_t0.
+        single_play = """
+            <Storyboard x:Key="Shift Lights Flash">
+              <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="L1_Flashing">
+                <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
+                <EasingDoubleKeyFrame KeyTime="0:0:1" Value="0"/>
+              </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        p_single = make_flash_page(single_play)
+        plan_single = gauges._parse_tach_plan(p_single)
+        self.assertIsNotNone(plan_single)
+        self.assertEqual(plan_single.flash_t0, {})
+        self.assertIsNone(self._find_archive(p_single, sub, uv, ix, {"led": led_img}))
+
+        # (b) Track-level RepeatBehavior="2x" rejected even when Storyboard has RepeatBehavior="Forever".
+        bad_repeat = """
+            <Storyboard x:Key="Shift Lights Flash" RepeatBehavior="Forever">
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_Flashing" RepeatBehavior="2x">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.25" Value="{x:Static Visibility.Hidden}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        self.assertIsNone(self._find_archive(make_flash_page(bad_repeat), sub, uv, ix, {"led": led_img}))
+
+        # (c) First keyframe kfs[0][0] > 0, or t=0 Hidden/Collapsed/Opacity=0 rejected (and not swallowed into flash_sbs).
+        for bad_kfs in (
+            """
+            <Storyboard x:Key="Shift Lights Flash" RepeatBehavior="Forever">
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_Flashing">
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.25" Value="{x:Static Visibility.Visible}"/>
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.5" Value="{x:Static Visibility.Hidden}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+            """,
+            """
+            <Storyboard x:Key="Shift Lights Flash" RepeatBehavior="Forever">
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_Flashing">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Collapsed}"/>
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.25" Value="{x:Static Visibility.Visible}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+            """,
+            """
+            <Storyboard x:Key="Shift Lights Flash" RepeatBehavior="Forever">
+              <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="L1_Flashing">
+                <EasingDoubleKeyFrame KeyTime="0" Value="0"/>
+                <EasingDoubleKeyFrame KeyTime="0:0:0.25" Value="1"/>
+              </DoubleAnimationUsingKeyFrames>
+            </Storyboard>
+            """,
+        ):
+            p_bad = make_flash_page(bad_kfs)
+            plan_bad = gauges._parse_tach_plan(p_bad)
+            self.assertIsNotNone(plan_bad)
+            self.assertEqual(plan_bad.flash_sb_keys, frozenset())
+            self.assertEqual(plan_bad.flash_t0, {})
+            self.assertIsNone(self._find_archive(p_bad, sub, uv, ix, {"led": led_img}))
+
+        # (d) Duplicate conflicting (target, prop) across two Loaded Forever storyboards rejected.
+        dup_flash = """
+            <Storyboard x:Key="Shift Lights Flash" RepeatBehavior="Forever">
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_Flashing">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.25" Value="{x:Static Visibility.Hidden}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+            <Storyboard x:Key="Shift Lights Flash 2" RepeatBehavior="Forever">
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="L1_Flashing">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>
+                <DiscreteObjectKeyFrame KeyTime="0:0:0.5" Value="{x:Static Visibility.Hidden}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+        """
+        p_dup = make_flash_page(dup_flash, '<BeginStoryboard Storyboard="{StaticResource Shift Lights Flash 2}"/>')
+        plan_dup = gauges._parse_tach_plan(p_dup)
+        self.assertIsNotNone(plan_dup)
+        self.assertIn("L1_Flashing", plan_dup.unsupported)
+        self.assertIsNone(self._find_archive(p_dup, sub, uv, ix, {"led": led_img}))
+
+    def test_sum_curves_requires_disjoint_support(self):
+        # Strictly disjoint steps [0.65, 0.90) + [0.90, 1.0] merge cleanly to [0.65, 1.0].
+        ca = ((0.0, 0.0, 0.0), (0.65, 0.0, 1.0), (0.9, 1.0, 0.0), (1.0, 0.0, 0.0))
+        cb = ((0.0, 0.0, 0.0), (0.9, 0.0, 1.0), (1.0, 1.0, 1.0))
+        merged = gauges._sum_curves(ca, cb)
+        self.assertEqual(merged, ((0.0, 0.0, 0.0), (0.65, 0.0, 1.0), (1.0, 1.0, 1.0)))
+
+        # Overlapping constant 0.5 + 0.5 must NOT merge (exact source-over is 0.5 + 0.5 - 0.25*a != 1.0).
+        half = ((0.0, 0.5, 0.5), (1.0, 0.5, 0.5))
+        self.assertIsNone(gauges._sum_curves(half, half))
+
+        # Crossing ramps on (0.4, 0.6): zero at endpoints of the other, but both positive on the open interior.
+        ramp_down = ((0.0, 0.0, 0.0), (0.4, 0.0, 1.0), (0.6, 0.0, 0.0), (1.0, 0.0, 0.0))
+        ramp_up = ((0.0, 0.0, 0.0), (0.4, 0.0, 0.0), (0.6, 1.0, 1.0), (1.0, 1.0, 1.0))
+        self.assertIsNone(gauges._sum_curves(ramp_down, ramp_up))

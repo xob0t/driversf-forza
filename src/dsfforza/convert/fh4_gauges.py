@@ -833,8 +833,9 @@ def _page_max_rpm(page: ET.Element) -> int | None:
 def _parse_vis_op_track(
     track: ET.Element, *, allow_repeat: bool = False, any_time: bool = False
 ) -> tuple[str, str, tuple[tuple[float, str | float, bool], ...]] | None:
+    valid_repeat = track.get("RepeatBehavior") in {None, "Forever"} if allow_repeat else _is_single_play(track)
     if (
-        (not allow_repeat and not _is_single_play(track))
+        not valid_repeat
         or track.get("AutoReverse", "False") != "False"
         or not _has_default_timing(track)
         or "Duration" in track.attrib
@@ -865,12 +866,44 @@ def _parse_vis_op_track(
     return target, prop_key, kfs
 
 
+def _parse_flash_storyboard(sb: ET.Element) -> list[tuple[str, str, str | float]] | None:
+    """Validate one Loaded RepeatBehavior='Forever' flash storyboard; return `(target, prop, t0_val)` list."""
+    if (
+        not len(sb)
+        or sb.get("AutoReverse", "False") != "False"
+        or not _has_default_timing(sb)
+        or "Duration" in sb.attrib
+    ):
+        return None
+    sb_rep = sb.get("RepeatBehavior")
+    if sb_rep not in {None, "Forever"}:
+        return None
+    seen: set[tuple[str, str]] = set()
+    entries: list[tuple[str, str, str | float]] = []
+    for tr in sb:
+        if sb_rep != "Forever" and tr.get("RepeatBehavior") != "Forever":
+            return None
+        parsed = _parse_vis_op_track(tr, allow_repeat=True, any_time=True)
+        if parsed is None:
+            return None
+        tn, pk, kfs = parsed
+        if kfs[0][0] != 0.0 or (tn, pk) in seen:
+            return None
+        v0 = kfs[0][1]
+        if (pk == "vis" and v0 != "Visible") or (pk == "op" and float(v0) <= 0.0):
+            return None
+        seen.add((tn, pk))
+        entries.append((tn, pk, v0))
+    return entries
+
+
 def _parse_loaded_flash(
-    page: ET.Element, sbs: dict[str, ET.Element], controlled_sbs: set[str]
-) -> tuple[set[str], dict[str, dict[str, str | float]]]:
+    page: ET.Element, sbs: dict[str, ET.Element], dup_keys: set[str], controlled_sbs: set[str]
+) -> tuple[set[str], dict[str, dict[str, str | float]], set[str]]:
     """Parse FrameworkElement.Loaded RepeatBehavior='Forever' Shift Lights Flash vis/op tracks."""
     flash_sbs: set[str] = set()
     flash_t0: dict[str, dict[str, str | float]] = {}
+    conflicts: set[str] = set()
     for trig in page.findall(f".//{_UI}EventTrigger"):
         if trig.get("RoutedEvent") != "FrameworkElement.Loaded":
             continue
@@ -879,31 +912,20 @@ def _parse_loaded_flash(
             if m is None:
                 continue
             sk = m.group(1).strip()
-            if sk in controlled_sbs or sk in flash_sbs:
+            if sk in dup_keys or sk in controlled_sbs or sk in flash_sbs:
                 continue
             sb = sbs.get(sk)
-            if sb is None or not len(sb) or sb.get("AutoReverse", "False") != "False":
-                continue
-            if not _has_default_timing(sb) or "Duration" in sb.attrib:
-                continue
-            rep = sb.get("RepeatBehavior")
-            if rep not in {None, "1x", "1", "Forever"}:
-                continue
-            parsed_tracks: list[tuple[str, str, tuple[tuple[float, str | float, bool], ...]]] = []
-            ok = True
-            for tr in sb:
-                p = _parse_vis_op_track(tr, allow_repeat=True, any_time=True)
-                if p is None:
-                    ok = False
-                    break
-                parsed_tracks.append(p)
-            if not ok:
+            entries = _parse_flash_storyboard(sb) if sb is not None else None
+            if entries is None:
                 continue
             flash_sbs.add(sk)
-            for tn, pk, kfs in parsed_tracks:
-                if kfs[0][0] == 0.0:
-                    flash_t0.setdefault(tn, {})[pk] = kfs[0][1]
-    return flash_sbs, flash_t0
+            for tn, pk, v0 in entries:
+                dst = flash_t0.setdefault(tn, {})
+                if pk in dst:
+                    conflicts.add(tn)
+                else:
+                    dst[pk] = v0
+    return flash_sbs, flash_t0, conflicts
 
 
 def _tach_other_sbs_compatible(
@@ -989,7 +1011,8 @@ def _parse_tach_plan(page: ET.Element) -> _TachPlan | None:
         for c in page.findall(f".//{_LOCAL}StoryboardController")
         if (m := _TARGET_REF.search(c.get("Target", ""))) is not None
     }
-    flash_sbs, flash_t0 = _parse_loaded_flash(page, sbs, controlled_sbs)
+    flash_sbs, flash_t0, flash_conflicts = _parse_loaded_flash(page, sbs, dup_keys, controlled_sbs)
+    unsupported.update(flash_conflicts)
     for tn in list(flash_t0):
         if tn in tracks or tn in unsupported:
             unsupported.add(tn)
@@ -3098,7 +3121,7 @@ def _simplify_curve(pts: tuple[tuple[float, float, float], ...]) -> tuple[tuple[
 def _sum_curves(
     ca: tuple[tuple[float, float, float], ...], cb: tuple[tuple[float, float, float], ...]
 ) -> tuple[tuple[float, float, float], ...] | None:
-    """Exact pointwise sum of two piecewise-linear/step curves, returning None if sum exceeds 1.0."""
+    """Exact pointwise sum of two piecewise-linear/step curves with strictly disjoint non-zero support."""
 
     def eval_curve(c: tuple[tuple[float, float, float], ...], t: float, *, left: bool) -> float:
         for i, (ti, vl, vr) in enumerate(c):
@@ -3110,13 +3133,19 @@ def _sum_curves(
         return c[-1][2]
 
     ts = sorted({t for t, _, _ in ca} | {t for t, _, _ in cb})
-    pts: list[tuple[float, float, float]] = []
+    samples: list[tuple[float, float, float, float, float]] = []
     for i, t in enumerate(ts):
-        vl = eval_curve(ca, t, left=i > 0) + eval_curve(cb, t, left=i > 0)
-        vr = eval_curve(ca, t, left=False) + eval_curve(cb, t, left=False)
-        if vl > 1.0 + 1e-6 or vr > 1.0 + 1e-6:
+        vla = eval_curve(ca, t, left=i > 0)
+        vlb = eval_curve(cb, t, left=i > 0)
+        vra = eval_curve(ca, t, left=False)
+        vrb = eval_curve(cb, t, left=False)
+        if (vla > 1e-6 and vlb > 1e-6) or (vra > 1e-6 and vrb > 1e-6):
             return None
-        pts.append((t, min(1.0, max(0.0, vl)), min(1.0, max(0.0, vr))))
+        samples.append((t, vla, vlb, vra, vrb))
+    for (_, _, _, vra, vrb), (_, vla_n, vlb_n, _, _) in itertools.pairwise(samples):
+        if (vra + vla_n) > 1e-6 and (vrb + vlb_n) > 1e-6:
+            return None
+    pts = [(t, min(1.0, max(0.0, vla + vlb)), min(1.0, max(0.0, vra + vrb))) for t, vla, vlb, vra, vrb in samples]
     return _simplify_curve(tuple(pts))
 
 
@@ -3315,12 +3344,13 @@ def _eval_tach_rect(
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
     chain = (*anc_chain, (name, vis, op))
-    is_live = any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in chain)
-    if not is_live and _tach_static_skip(name, vis, op, st):
+    self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
+    is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
+    if not self_managed and _tach_static_skip(name, vis, op, st):
         return True
     if _rect_or_image_outside(node, "Rectangle", px, py, name, st):
         return True
-    if name in tst.plan.unsupported or (name in st.all_targets and not is_live):
+    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
         return False
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
@@ -3400,12 +3430,13 @@ def _eval_tach_image(
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
     chain = (*anc_chain, (name, vis, op))
-    is_live = any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in chain)
-    if not is_live and _tach_static_skip(name, vis, op, st):
+    self_managed = name in tst.plan.tracks or name in tst.plan.flash_t0
+    is_live = self_managed or any(nm in tst.plan.tracks or nm in tst.plan.flash_t0 for nm, _, _ in anc_chain)
+    if not self_managed and _tach_static_skip(name, vis, op, st):
         return True
     if _rect_or_image_outside(node, "Image", px, py, name, st):
         return True
-    if name in tst.plan.unsupported or (name in st.all_targets and not is_live):
+    if name in tst.plan.unsupported or (name in st.all_targets and not self_managed):
         return False
     rx, ry = px + float(node.get("Canvas.Left", 0)), py + float(node.get("Canvas.Top", 0))
     rw, rh = float(node.get("Width", 0)), float(node.get("Height", 0))
