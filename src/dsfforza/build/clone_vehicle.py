@@ -31,15 +31,189 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import re
 import struct
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
+from dsfforza.convert.cockpit.occupant import RIG_SALOON, RIG_SPORT, RIG_SPORT_LOW, RIG_TRUCK, VSCT_RIG_MAP
 from dsfforza.formats.chnk import ENTRY_LIMIT, Entry, leaf_bytes, read_chunk, walk, write_chunk
 from dsfforza.formats.vehicles import SSLP_RECORD, VSCT_RECORD, find, parse_sslp
 
 ID_FIELDS = {"VSVH": 0x00, "VO3D": 0x00, "SPID": 0x00, "UPVH": 0x14}
 KIND_OFFSETS = (0, 1000, 2000)
+
+# VSCT 28-byte record constants (Driver.exe 1.04 static RE, research/vsct.md):
+#   +0x00 u16 spool_id          matched against id & 0xFFF in FUN_0086C5B0
+#   +0x02 u8  vehicle_type      0 for ordinary cars (only 5=rig, 6=trailer, 12=tow are branched on)
+#   +0x03 u8  occupant_rig      0=DriverSport, 1/2=DriverSaloon, 3=DriverTruck, 4=DriverSport_t
+#   +0x04 u16 reserved          0x0000 (unread; 150/150 vanilla)
+#   +0x06 16s name              ASCII C-string up to 16 chars, zero-padded
+#   +0x16 u8  name_nul          mandatory 0x00 NUL terminator (FUN_0048AF10/0048C580 read uncapped)
+#   +0x17 u8  const_17          0x01 (unread; 150/150 vanilla)
+#   +0x18 u8  shift_up          0..7 -> DAT_00F08024 (FUN_005743E0)
+#   +0x19 u8  shift_down        0..7 -> DAT_00F08024 (FUN_005743E0)
+#   +0x1A u8  is_automatic      1 suppresses forward gear-shift hand anims (FUN_00575150)
+#   +0x1B u8  category          0..24 (FUN_00809370 indexes 25 buckets without bounds check)
+VSCT_VEHICLE_TYPE_NORMAL = 0
+VSCT_NAME_LEN = 16
+VSCT_CONST_17 = 1
+VSCT_SHIFT_MAX = 7
+VSCT_CATEGORY_MAX = 24
+VSCT_RESERVED_NAMES = frozenset({"unknown", "antillivo3", "landroamer"})
+_RE_VSCT_BAD_CHARS = re.compile(r"[\s/\\:*?\"<>|]+")
+
+# Occupant rig body-class sets (research/vsct.md, 48-pair + 150-vanilla audit):
+# bus/truck -> DriverTruck (3); sedan/wagon/hatch/suv/pickup/van -> DriverSaloon (1);
+# coupe/convertible/muscle/supercar/race -> DriverSport (0), or DriverSport_t (4) when
+# DriverSport's posed head hull physically penetrates Forza's outer roof (clearance < 0).
+VSCT_TRUCK_RIG_BODIES = frozenset({"bus", "truck"})
+VSCT_SALOON_RIG_BODIES = frozenset({"sedan", "wagon", "hatch", "suv", "pickup", "van"})
+VSCT_SPORT_RIG_BODIES = frozenset({"coupe", "convertible", "muscle", "supercar", "race"})
+
+# Civilian VSCT +0x1B categories (never emergency/special 0x00..0x06, 0x08, 0x18;
+# era cutoffs from all 150 vanilla vehicles in research/vsct.md: classic <= 1980,
+# 70s muscle 1966..1986 vs modern muscle 2009..2010).
+VSCT_CLASSIC_MAX_YEAR = 1980
+VSCT_MODERN_MUSCLE_MIN_YEAR = 1990
+_VSCT_FIXED_CATEGORY = {
+    "bus": 0x0A,
+    "truck": 0x07,
+    "van": 0x0E,
+    "pickup": 0x0B,
+    "suv": 0x0F,
+    "sedan": 0x10,
+    "wagon": 0x10,
+    "supercar": 0x12,
+    "race": 0x12,
+}
+
+
+@dataclass(frozen=True)
+class VsctSpec:
+    """Host-free VSCT metadata for one vehicle (packed into 3 identical 28-byte records)."""
+
+    name: str
+    occupant_rig: int
+    category: int
+    vehicle_type: int = VSCT_VEHICLE_TYPE_NORMAL
+    shift_up: int = 0
+    shift_down: int = 0
+    is_automatic: int = 0
+
+
+def sanitize_vsct_name(name: str) -> str:
+    """Sanitize a Forza media name for VSCT's 16-byte ASCII C-string slot (+0x06..+0x15).
+
+    FUN_0088D020 formats `Vehicles\\Configs\\<name>.VO3` from this field and FUN_005604B5
+    compares it against three legacy literals (`unknown`, `antillivo3`, `landroamer`)."""
+    ascii_only = "".join(ch for ch in name if 0x20 <= ord(ch) <= 0x7E)
+    cleaned = _RE_VSCT_BAD_CHARS.sub("_", ascii_only).strip("_")[:VSCT_NAME_LEN]
+    if not cleaned or cleaned.lower() in VSCT_RESERVED_NAMES:
+        return "Forza_Vehicle"
+    return cleaned
+
+
+def derive_occupant_rig(body: str, *, sport_roof_clearance: float | None = None) -> int:
+    """Derive VSCT byte +3 (occupant animation rig) from Forza body class and optional
+    physical head-to-roof clearance under DriverSport (research/vsct.md)."""
+    key = body.strip().lower()
+    if key in VSCT_TRUCK_RIG_BODIES:
+        return RIG_TRUCK
+    if key in VSCT_SALOON_RIG_BODIES:
+        return RIG_SALOON
+    if sport_roof_clearance is not None and sport_roof_clearance < 0.0:
+        return RIG_SPORT_LOW
+    return RIG_SPORT
+
+
+def derive_vsct_category(body: str, year: int | None = None) -> int:
+    """Derive VSCT byte +0x1B (civilian vehicle category, 0..24) from Forza body class
+    and model year (research/vsct.md). Never returns an emergency/special category."""
+    key = body.strip().lower()
+    fixed = _VSCT_FIXED_CATEGORY.get(key)
+    if fixed is not None:
+        return fixed
+    if key == "hatch":
+        return 0x16 if (year is not None and year <= VSCT_CLASSIC_MAX_YEAR) else 0x11
+    if key == "muscle":
+        return 0x0C if (year is not None and year < VSCT_MODERN_MUSCLE_MIN_YEAR) else 0x0D
+    if key in ("coupe", "convertible"):
+        return 0x16 if (year is not None and year <= VSCT_CLASSIC_MAX_YEAR) else 0x13
+    return 0x10
+
+
+def derive_vsct_spec(
+    media: str,
+    *,
+    body: str,
+    year: int | None = None,
+    is_cvt: bool = False,
+    num_gears: int | None = None,
+    sport_roof_clearance: float | None = None,
+    vehicle_type: int = VSCT_VEHICLE_TYPE_NORMAL,
+) -> VsctSpec:
+    """Derive a complete host-free VsctSpec from Forza vehicle metadata and optional
+    cabin geometry (research/vsct.md)."""
+    is_auto = 1 if (is_cvt or (num_gears is not None and num_gears <= 1)) else 0
+    return VsctSpec(
+        name=sanitize_vsct_name(media),
+        occupant_rig=derive_occupant_rig(body, sport_roof_clearance=sport_roof_clearance),
+        category=derive_vsct_category(body, year),
+        vehicle_type=vehicle_type,
+        shift_up=0,
+        shift_down=0,
+        is_automatic=is_auto,
+    )
+
+
+def build_vsct_record(spool_id: int, spec: VsctSpec) -> bytes:
+    """Pack one 28-byte VSCT record from `spool_id` and `spec`."""
+    if not 0 <= spool_id <= 0xFFFF:
+        raise ValueError(f"VSCT spool_id out of u16 range: {spool_id}")
+    if not 0 <= spec.vehicle_type <= 0xFF:
+        raise ValueError(f"VSCT vehicle_type out of u8 range: {spec.vehicle_type}")
+    if spec.occupant_rig not in VSCT_RIG_MAP:
+        raise ValueError(f"invalid VSCT occupant_rig {spec.occupant_rig!r}; expected {sorted(VSCT_RIG_MAP)}")
+    if not 0 <= spec.shift_up <= VSCT_SHIFT_MAX or not 0 <= spec.shift_down <= VSCT_SHIFT_MAX:
+        raise ValueError(f"VSCT shift anim indices out of 0..{VSCT_SHIFT_MAX}: ({spec.shift_up}, {spec.shift_down})")
+    if spec.is_automatic not in (0, 1):
+        raise ValueError(f"VSCT is_automatic must be 0 or 1, got {spec.is_automatic}")
+    if not 0 <= spec.category <= VSCT_CATEGORY_MAX:
+        raise ValueError(f"VSCT category out of 0..{VSCT_CATEGORY_MAX}: {spec.category}")
+    name_bytes = sanitize_vsct_name(spec.name).encode("ascii").ljust(VSCT_NAME_LEN, b"\0")
+    return VSCT_RECORD.pack(
+        spool_id,
+        spec.vehicle_type,
+        spec.occupant_rig,
+        0,
+        name_bytes,
+        0,  # +0x16: mandatory NUL terminator for 16-char C-string at +0x06
+        VSCT_CONST_17,
+        spec.shift_up,
+        spec.shift_down,
+        spec.is_automatic,
+        spec.category,
+    )
+
+
+def build_vsct_records(spool_id: int, spec: VsctSpec) -> bytes:
+    """Pack the 3 identical 28-byte VSCT records (84 bytes) for one vehicle."""
+    return build_vsct_record(spool_id, spec) * 3
+
+
+def patch_vsct_ids(vsct_bytes: bytes, spool_id: int) -> bytes:
+    """Rewrite the u16 spool_id at offset +0 of each of the 3 VSCT records (84 bytes)."""
+    expected = 3 * VSCT_RECORD.size
+    if len(vsct_bytes) != expected:
+        raise ValueError(f"expected {expected} bytes (3 VSCT records), got {len(vsct_bytes)}")
+    if not 0 <= spool_id <= 0xFFFF:
+        raise ValueError(f"VSCT spool_id out of u16 range: {spool_id}")
+    sid = struct.pack("<H", spool_id)
+    size = VSCT_RECORD.size
+    return b"".join(sid + vsct_bytes[i * size + 2 : (i + 1) * size] for i in range(3))
+
 
 # DRSP leaves that define or reference resource UIDs, plus the MODL submodel
 # lists. A scan of the Desanne's three entries found its 285 DRSP-defined UIDs
@@ -271,10 +445,20 @@ def copy_sound(stream, entries: list[Entry], full_clone: Entry, sound_id: int, n
     return {"sound_host": sound_id, "vsrt_size": source.size, "replaced_vsrt_size": old_size}
 
 
-def register_clones(stream, entries: list[Entry], clones: list[Entry], source_id: int, new_id: int) -> range:
+def register_clones(
+    stream,
+    entries: list[Entry],
+    clones: list[Entry],
+    source_id: int,
+    new_id: int,
+    *,
+    vsct: VsctSpec | bytes | None = None,
+) -> range:
     """Insert three cloned VEHC entries after the last VEHC and add their SSLP
     and VSCT records. Also idempotently ensures the shared native lamp-optics
-    GPCH entries are present in SSIC. Returns the root indices of the new entries."""
+    GPCH entries are present in SSIC. When `vsct` is given (a VsctSpec or 84 raw
+    bytes of 3 records), writes it under `new_id` instead of copying `source_id`'s
+    VSCT records. Returns the root indices of the new entries."""
     from dsfforza.convert import lamp_shaders
 
     ssic = find(entries, "SSIC")
@@ -303,16 +487,21 @@ def register_clones(stream, entries: list[Entry], clones: list[Entry], source_id
         body += SSLP_RECORD.pack(new_id + KIND_OFFSETS[k], index, k)
     sslp_entry.payload = bytes(header + body)
 
-    # VSCT: three copies of the source record under the new ID.
+    # VSCT: derived/overridden records if supplied, else three copies of source_id's records.
     version, vsct_count = struct.unpack_from("<HH", vsct_data, 4)
-    source_records = [
-        vsct_data[8 + i * VSCT_RECORD.size : 8 + (i + 1) * VSCT_RECORD.size]
-        for i in range(vsct_count)
-        if struct.unpack_from("<H", vsct_data, 8 + i * VSCT_RECORD.size)[0] == source_id
-    ]
-    if len(source_records) != 3:
-        raise ValueError(f"expected 3 VSCT records for {source_id}, found {len(source_records)}")
-    added = b"".join(struct.pack("<H", new_id) + record[2:] for record in source_records)
+    if isinstance(vsct, VsctSpec):
+        added = build_vsct_records(new_id, vsct)
+    elif isinstance(vsct, (bytes, bytearray)):
+        added = patch_vsct_ids(bytes(vsct), new_id)
+    else:
+        source_records = [
+            vsct_data[8 + i * VSCT_RECORD.size : 8 + (i + 1) * VSCT_RECORD.size]
+            for i in range(vsct_count)
+            if struct.unpack_from("<H", vsct_data, 8 + i * VSCT_RECORD.size)[0] == source_id
+        ]
+        if len(source_records) != 3:
+            raise ValueError(f"expected 3 VSCT records for {source_id}, found {len(source_records)}")
+        added = b"".join(struct.pack("<H", new_id) + record[2:] for record in source_records)
     vsct_entry.payload = vsct_data[:4] + struct.pack("<HH", version, vsct_count + 3) + vsct_data[8:] + added
     return new_indices
 
