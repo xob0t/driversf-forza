@@ -1300,7 +1300,7 @@ class PerformanceAndParityTest(unittest.TestCase):
             mock.patch.object(gui_assets, "_multi_maker_dxt5_ref", return_value=(ref_rgb, ref_known)),
             mock.patch.object(gui_assets, "_vanilla_glyph_masks", return_value=(glyph_masks, 6, 6)),
             mock.patch.object(gui_assets, "_fit_backdrop_car", side_effect=fake_fit),
-            mock.patch.object(gui_assets.game_paths, "vanilla", return_value=self.game / "Install" / "dngvehicles.sp"),
+            mock.patch.dict("os.environ", DSF_GAME_DIR=str(self.game)),
         ):
             with worker_py._with_out_paths(out_a / "cache"):
                 gui_assets.vanilla_backdrop(gui_sp, jobs=1, rebuild=True)
@@ -1405,7 +1405,7 @@ class PerformanceAndParityTest(unittest.TestCase):
             ),
             mock.patch.object(gui_assets, "_vanilla_glyph_masks", return_value=(glyph_masks, 4, 4)),
             mock.patch.object(gui_assets, "_fit_backdrop_car_obs", side_effect=fake_fit_obs),
-            mock.patch.object(gui_assets.game_paths, "vanilla", return_value=self.game / "Install" / "dngvehicles.sp"),
+            mock.patch.dict("os.environ", DSF_GAME_DIR=str(self.game)),
         ):
             prep = worker_py.backdrop_prepare(self.game, out_c / "cache", include_dds=False)
             self.assertNotIn("dds_blob", prep)
