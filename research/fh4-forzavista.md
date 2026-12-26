@@ -415,6 +415,24 @@ paint material equals the sum of the new per-assembly
 `paint_triangles` counts. The three controls kept all three VEHC
 payloads byte-identical.
 
+The other four cars kept kind 1, kind 2, garage pictures and paint
+palettes byte-identical. All 14 archive lints found zero problems.
+For the clean views, `out/compare_final.py` supplied FH4 reports
+and scenes to `render_compare diff` over `out/merged-before` and
+`out/merged-after` with one worker. In `out/rc/paint/diff.json`
+three cars were unchanged and the other four rendered alike, with
+zero changed regions or errors. Comparing the raw arrays before
+scoring found zero differing RGB or alpha pixels across 64 pairs
+of exterior and cockpit images (`out/rc.log`).
+
+The stock `--host-free` pairs in `out/native-before` and
+`out/native-after` passed all four lints. Kind 0 grew by 36,864
+bytes on the M4 and 16,384 on the Mustang. The same 8,175 and
+5,630 triangles use paint respectively. The planar path makes no
+seam copies. The engine bays have 983 and 1,671 distinct UV1
+values. Both driving entries, pictures and palettes stayed
+byte-identical (`out/final-check.log`).
+
 With roles 4 and 5 removed, the offline comparisons in
 `out/BMW_M4_14.jpg` and `out/FOR_MustangGT_18.jpg` use the same
 camera for both builds and both palette entries. The M4 wheel
