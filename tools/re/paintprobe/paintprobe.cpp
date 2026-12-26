@@ -156,22 +156,27 @@ struct ShaderId {
 ShaderId g_ids[4096];
 int g_nids = 0;
 
+void logf(const char* fmt, ...);
+
 uint32_t shader_hash(IFace sh)
 {
     UINT size = 0;
     if (FAILED(slot<GetFunctionFn>(sh, 4)(sh, nullptr, &size)) || size == 0 || size > (1u << 20)) {
+        logf("  FAILED shader size sh=%p size=%u", sh, size);
         return 0;
     }
     uint8_t* buf = static_cast<uint8_t*>(malloc(size));
     uint32_t h = 0;
-    if (SUCCEEDED(slot<GetFunctionFn>(sh, 4)(sh, buf, &size))) {
+    if (buf && SUCCEEDED(slot<GetFunctionFn>(sh, 4)(sh, buf, &size))) {
         h = fnv(buf, size);
+    } else {
+        logf("  FAILED shader bytecode sh=%p", sh);
     }
     free(buf);
     return h;
 }
 
-ShaderId* identify(IFace sh)
+ShaderId* identify(IFace sh, ShaderId& uncached)
 {
     for (int i = 0; i < g_nids; ++i) {
         if (g_ids[i].ptr == sh) {
@@ -185,12 +190,13 @@ ShaderId* identify(IFace sh)
             break;
         }
     }
-    if (g_nids < 4096) {
+    if (id.hash && g_nids < _countof(g_ids)) {
         g_ids[g_nids] = id;
         return &g_ids[g_nids++];
     }
-    g_ids[4095] = id;
-    return &g_ids[4095];
+    // A VS lookup must never overwrite the current draw's PS on cache saturation.
+    uncached = id;
+    return &uncached;
 }
 
 // --- state --------------------------------------------------------------------------------
@@ -212,7 +218,7 @@ bool g_bloom_visible = false;
 int g_post_draw = 0;
 IFace g_scene_rt = nullptr;  // AddRef'd: the target the paint went into this dump frame
 bool g_scene_written = false;
-int g_frame_draws = 0;
+DWORD g_frame_draws = 0;
 IFace g_tex_seen[64];
 int g_ntex_seen = 0;
 IFace g_frame_env = nullptr;
@@ -443,8 +449,12 @@ void write_texture(IFace dev, IFace tex, const char* path)
         if (FAILED(hr)) {
             break;
         }
-        SurfaceDesc d;
-        slot<GetDescFn>(surf, 12)(surf, &d);
+        SurfaceDesc d = {};
+        if (FAILED(slot<GetDescFn>(surf, 12)(surf, &d))) {
+            logf("  dump %s face %d FAILED GetDesc", path, face);
+            release(surf);
+            break;
+        }
         IFace src = nullptr;
         if (d.Pool == POOL_DEFAULT && (d.Usage & USAGE_RENDERTARGET)) {
             src = readback(dev, surf, &d);
@@ -493,7 +503,8 @@ void save_shader(IFace sh, ShaderId* id, const char* stage)
     }
     auto get = slot<GetFunctionFn>(sh, 4);
     UINT n = 0;
-    if (FAILED(get(sh, nullptr, &n))) {
+    if (FAILED(get(sh, nullptr, &n)) || !n) {
+        logf("  FAILED shader size %s-%08X", stage, id->hash);
         return;
     }
     uint8_t* bytes = static_cast<uint8_t*>(malloc(n));
@@ -514,7 +525,7 @@ void save_shader(IFace sh, ShaderId* id, const char* stage)
     }
 }
 
-bool save_constants(IFace dev, int draw)
+bool save_constants(IFace dev, DWORD draw)
 {
     IFace decl = nullptr;
     if (FAILED(slot<GetShaderFn>(dev, DEV_GetVertexDeclaration)(dev, &decl)) || !decl) {
@@ -532,7 +543,7 @@ bool save_constants(IFace dev, int draw)
         return false;
     }
     char path[MAX_PATH];
-    sprintf_s(path, "%s\\f%06lu-d%04d.bin", g_dir, g_frame, draw);
+    sprintf_s(path, "%s\\f%06lu-d%04lu.bin", g_dir, g_frame, draw);
     FILE* file = nullptr;
     if (fopen_s(&file, path, "wb")) {
         return false;
@@ -542,13 +553,13 @@ bool save_constants(IFace dev, int draw)
     return fclose(file) == 0 && ok;
 }
 
-void log_state(IFace dev, int draw, UINT type, INT base, UINT minv, UINT nverts, UINT start, UINT prims)
+void log_state(IFace dev, DWORD draw, UINT type, INT base, UINT minv, UINT nverts, UINT start, UINT prims)
 {
     Viewport vp = {};
     RECT rect = {};
     if (!save_constants(dev, draw) || FAILED(slot<GetViewportFn>(dev, DEV_GetViewport)(dev, &vp)) ||
         FAILED(slot<GetScissorRectFn>(dev, DEV_GetScissorRect)(dev, &rect))) {
-        logf("  FAILED state f=%lu d=%d", g_frame, draw);
+        logf("  FAILED state f=%lu d=%lu", g_frame, draw);
         return;
     }
     // D3DRENDERSTATETYPE values (skip reserved holes). Preserve the DWORD bits,
@@ -561,7 +572,7 @@ void log_state(IFace dev, int draw, UINT type, INT base, UINT minv, UINT nverts,
         175, 176, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
         192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209};
     char line[8192];  // <16 chars per RS, <12 per sampler state
-    int at = sprintf_s(line, " state f=%lu d=%d dip=%u,%d,%u,%u,%u,%u vp=%lu,%lu,%lu,%lu,%.9g,%.9g "
+    int at = sprintf_s(line, " state f=%lu d=%lu dip=%u,%d,%u,%u,%u,%u vp=%lu,%lu,%lu,%lu,%.9g,%.9g "
         "scissor=%ld,%ld,%ld,%ld rs=", g_frame, draw, type, base, minv, nverts, start, prims,
         vp.x, vp.y, vp.width, vp.height, vp.minZ, vp.maxZ, rect.left, rect.top, rect.right, rect.bottom);
     const char* sep = "";
@@ -577,7 +588,7 @@ void log_state(IFace dev, int draw, UINT type, INT base, UINT minv, UINT nverts,
         for (DWORD state = 1; state <= 13; ++state) {
             DWORD value;
             if (FAILED(slot<GetSamplerStateFn>(dev, DEV_GetSamplerState)(dev, s, state, &value))) {
-                logf("  FAILED state f=%lu d=%d sampler=%lu state=%lu", g_frame, draw, s, state);
+                logf("  FAILED state f=%lu d=%lu sampler=%lu state=%lu", g_frame, draw, s, state);
                 return;
             }
             at += sprintf_s(line + at, sizeof(line) - at, "%s%lu", state == 1 ? "" : ",", value);
@@ -614,7 +625,7 @@ void log_exposure(IFace dev)
 void describe_samplers(IFace dev, char* out, size_t n)
 {
     int at = 0;
-    for (DWORD s = 0; s < 6; ++s) {
+    for (DWORD s = 0; s < (g_scenario ? 16u : 6u); ++s) {
         DWORD srgb = 0;
         slot<GetSamplerStateFn>(dev, DEV_GetSamplerState)(dev, s, SAMP_SRGBTEXTURE, &srgb);
         IFace tex = nullptr;
@@ -625,7 +636,9 @@ void describe_samplers(IFace dev, char* out, size_t n)
         }
         UINT type = slot<GetTypeFn>(tex, 10)(tex);
         SurfaceDesc d = {};
-        slot<GetLevelDescFn>(tex, 17)(tex, 0, &d);
+        if (FAILED(slot<GetLevelDescFn>(tex, 17)(tex, 0, &d))) {
+            logf("  FAILED GetLevelDesc f=%lu s%lu=%p", g_frame, s, tex);
+        }
         at += sprintf_s(out + at, n - at, " s%lu=%p:t%u:f%u:%ux%u:p%u:u%lu srgb=%lu", s, tex, type, d.Format, d.Width,
             d.Height, d.Pool, d.Usage, srgb);
         release(tex);
@@ -723,11 +736,15 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
 {
     ++g_draws_since;
     IFace ps = nullptr;
-    slot<GetShaderFn>(dev, DEV_GetPixelShader)(dev, &ps);
+    HRESULT ps_hr = slot<GetShaderFn>(dev, DEV_GetPixelShader)(dev, &ps);
+    if (g_scenario && g_dump_frame && FAILED(ps_hr)) {
+        logf("  FAILED GetPixelShader f=%lu hr=%08lX", g_frame, ps_hr);
+    }
     if (ps) {
-        ShaderId* id = identify(ps);
+        ShaderId ps_tmp;
+        ShaderId* id = identify(ps, ps_tmp);
         if (g_scenario && g_dump_frame) {
-            if (id->program >= 0 && g_frame_draws < static_cast<int>(g_draw_cap)) {
+            if (id->program >= 0 && g_frame_draws < g_draw_cap) {
                 save_shader(ps, id, "ps");
             }
             if (g_scene_rt && id->hash == 0x0CFF7616) {
@@ -776,11 +793,15 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
         if (id->program >= 0) {
             ULONGLONG t = GetTickCount64();
             float c[56 * 4];
-            if (g_dump_frame && g_frame_draws < static_cast<int>(g_draw_cap)) {
-                int draw = g_frame_draws++;
+            if (g_dump_frame && g_frame_draws < g_draw_cap) {
+                DWORD draw = g_frame_draws++;
                 IFace vs = nullptr;
-                slot<GetShaderFn>(dev, DEV_GetVertexShader)(dev, &vs);
-                ShaderId* vid = vs ? identify(vs) : nullptr;
+                HRESULT vs_hr = slot<GetShaderFn>(dev, DEV_GetVertexShader)(dev, &vs);
+                if (g_scenario && (FAILED(vs_hr) || !vs)) {
+                    logf("  FAILED GetVertexShader f=%lu d=%lu hr=%08lX", g_frame, draw, vs_hr);
+                }
+                ShaderId vs_tmp;
+                ShaderId* vid = vs ? identify(vs, vs_tmp) : nullptr;
                 uint32_t vh = vid ? vid->hash : 0;
                 if (g_scenario && vid) {
                     save_shader(vs, vid, "vs");
@@ -793,11 +814,11 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 slot<GetRenderStateFn>(dev, DEV_GetRenderState)(dev, RS_DESTBLEND, &db);
                 IFace rt = nullptr;
                 slot<GetRenderTargetFn>(dev, DEV_GetRenderTarget)(dev, 0, &rt);
-                char samp[1024];
+                char samp[2048];  // 16 pixel samplers including the port trim's s6
                 describe_samplers(dev, samp, sizeof(samp));
                 char suffix[32] = {};
                 if (g_scenario) {
-                    sprintf_s(suffix, " d=%d", draw);
+                    sprintf_s(suffix, " d=%lu", draw);
                 }
                 logf(" draw f=%lu %s ps=%08X vs=%08X prims=%u verts=%u start=%u rt=%p srgbwrite=%lu blend=%lu/%lu/%lu%s%s",
                     g_frame, program(id->program).name, id->hash, vh, prims, nverts, start, rt, srgbw, blend, sb, db,
@@ -814,8 +835,10 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                 log_consts("panels", v, 0, 12);
                 const bool decal = program(id->program).decal;
                 const bool tyre = g_scenario && id->hash == 0x1D96E99D;  // GPCH 104
-                if ((id->program < kPaintPrograms || decal || tyre) && rt) {
-                    if (!g_scene_rt && !tyre) {
+                // Only player paint (GPCH 26) can select a scenario's HDR target.
+                const bool scene = g_scenario ? id->hash == 0x761B0520 : (id->program < kPaintPrograms || decal);
+                if ((scene || tyre) && rt) {
+                    if (!g_scene_rt && scene) {
                         g_scene_rt = rt;
                         reinterpret_cast<ULONG(__stdcall*)(IFace)>(vt(rt)[1])(rt);
                     }
@@ -823,7 +846,7 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                     // Decal_LOD1 s2 is the shadow map, unlike GPCH 26's light map.
                     // GPCH 26 also samples the PSSM at s3 and dirt at s4. Tyres
                     // sample a cube in s1, unlike the spherical map on paint.
-                    DWORD last = g_scenario && id->hash == 0x761B0520 ? 4 : (decal ? 1 : 2);
+                    DWORD last = g_scenario && scene ? 4 : (decal ? 1 : 2);
                     for (DWORD s = decal ? 0 : 1; s <= last; ++s) {
                         IFace tex = nullptr;
                         slot<GetTextureFn>(dev, DEV_GetTexture)(dev, s, &tex);
@@ -831,7 +854,11 @@ HRESULT __stdcall draw_indexed_body(IFace dev, UINT type, INT base, UINT minv, U
                             continue;
                         }
                         SurfaceDesc d = {};
-                        slot<GetLevelDescFn>(tex, 17)(tex, 0, &d);
+                        if (FAILED(slot<GetLevelDescFn>(tex, 17)(tex, 0, &d))) {
+                            logf("  FAILED texture f=%lu s%lu=%p GetLevelDesc", g_frame, s, tex);
+                            release(tex);
+                            continue;
+                        }
                         bool dynamic = (d.Usage & USAGE_RENDERTARGET) != 0;
                         bool seen = false;
                         for (int i = 0; i < g_ntex_seen; ++i) {
@@ -937,12 +964,15 @@ void end_frame(IFace dev)
             write_bmp(dev, bb, path);
             release(bb);
         }
+        if (g_scenario && !g_scene_rt) {
+            logf("  incomplete f=%lu no GPCH26 target for scene or exposure", g_frame);
+        }
         release(g_scene_rt);
         g_scene_rt = nullptr;
         if (g_scenario) {
-            logf("end dump f=%lu draws=%d cap=%lu", g_frame, g_frame_draws, g_draw_cap);
+            logf("end dump f=%lu draws=%lu cap=%lu", g_frame, g_frame_draws, g_draw_cap);
         } else {
-            logf("end dump f=%lu draws=%d", g_frame, g_frame_draws);
+            logf("end dump f=%lu draws=%lu", g_frame, g_frame_draws);
         }
         fflush(g_log);
         if (g_bloom || g_scenario) {

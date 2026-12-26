@@ -5,6 +5,11 @@ the test VM. Set `scenario=1` in its `[probe]` section. The normal paint and
 bloom modes still work without scenario capture. The game archives and all
 dumps stay local.
 
+Use clean player exteriors with GPCH 26 (PS `761B0520`). This draw selects
+the HDR target. Traffic paint, decals, glass and tyres cannot select it.
+Frames without that draw are marked `incomplete` and have no scene or
+exposure. In particular a decal-only car is outside the scope of this mode.
+
 ## Reproduce
 
 From a prepared worktree, with a small merged archive in `out/scenario`
@@ -43,7 +48,8 @@ Each record starts with a word after leading whitespace. Split fields on
 spaces, then on the first equals sign. The existing draw line also contains
 a bare program name and repeated srgb fields after sampler pointers.
 
-- `draw f=F NAME ps=HEX vs=HEX ... d=N` retains the original fields.
+- `draw f=F NAME ps=HEX vs=HEX ... d=N` retains the original fields and
+  extends texture descriptions through s15, including the trim shader's s6.
   F is the probe's decimal frame number. N starts at zero in each frame
   and counts watched indexed draws in submission order, including other
   vehicles. The RT pointer distinguishes targets. Match player draws by
@@ -69,11 +75,14 @@ a bare program name and repeated srgb fields after sampler pointers.
   level zero only, D3D9 face order. Paint GPCH 26 uses s1 spherical
   environment, s2 light map, s3 PSSM shadow and s4 dirt. Tyre GPCH 104
   uses s1 cube. Repeated texture pointers are saved once per frame.
+  N is the first slot that triggered a readback of that pointer. Look up
+  a texture by frame and pointer, even if a later draw uses another slot.
+  The probe describes all bindings but only dumps the listed world maps.
 - `exposure f=F La=FLOAT` reads the bright pass (PS 0CFF7616) s1
   1×1 R32F adapted luminance. See [paint-re.md](paint-re.md), sections
   3 and 9 for the exposure formula and the measured pass sequence.
 - `f%06d-scene.pfm` holds linear HDR RGB in little-endian float32,
-  bottom row first, from the first paint or decal target at its first
+  bottom row first, from the first GPCH 26 target at its first
   switch away. `f%06d-final.bmp` is the 24-bit backbuffer immediately
   before Present. `end dump f=F draws=K cap=C` closes the frame, with
   the configured maximum number of watched draws C.
