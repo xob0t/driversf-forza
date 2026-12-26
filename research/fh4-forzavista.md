@@ -1,0 +1,315 @@
+# FH4 damage panels and showroom meshes
+
+## Stock scene survey (confirmed static)
+
+The 759 player ZIPs selected by `build.fh4._player_scene` have exterior
+Dash and Floor. I enumerated `stock(scene)`, including fixed parts and
+stock upgrades with stock parents. The local tables in `out/groups.jsonl`,
+`out/meshes.jsonl` and `out/materials.jsonl` list attachment, mesh and
+shader fields. The three inventories cover all 759 cars. They contain
+game data and stay outside the repository.
+
+The attachment filter in `fh4.models` is not what drops the RX-7's
+engine. Its engine has draw groups 5 and LOD mask 1. The first numbered
+LOD starts at **2**. The pinned reader d126767b
+`scripts/carbin_importer.py` lines 72–73, 1472, 2082 and 2304–2319
+separates the two masks. See [driving views](fh4-views.md).
+The first five names below are from that reader. The executable
+contains `CarDrawAutovista` at file offset 89583240,
+`WindshieldReflectionQualityId` at 86043296 and
+`DrawGroupData@Scene@CarScene` RTTI at 131703296. These names do
+not establish a sixth enum value. Homespace enables CarDrawAutovista
+in renderscenarios.zip. No selection here depends on an assumed
+Autovista draw-group flag.
+
+| Draw bit | Reader meaning | Cars | Frequent attachments |
+| --- | --- | ---: | --- |
+| 0x01 | Exterior | 759 | SecondaryLights, PrimaryLights, Doors |
+| 0x02 | Cockpit | 759 | Doors, InteriorWindows, Dash |
+| 0x04 | Shadow | 759 | SecondaryLights, PrimaryLights, Doors |
+| 0x08 | Hood | 755 | Hood, PrimaryLights, Fenders |
+| 0x10 | WindshieldReflection | 754 | Dash, Pillar, CenterStack |
+| 0x20 | Unnamed in this reader | 759 | Doors, InteriorWindows, Platform |
+
+No higher bit occurred. All stock attachments without either driving
+bit have attachment bone `<root>`. By exact mask and part type, the
+counts in cars are 0x04 InteriorWindows 21, Engine 9, Doors 1, Plate 1
+and Floor 1, 0x08 Platform 2, 0x0c Fenders 1, 0x20 InteriorWindows 2,
+0x24 InteriorWindows 3 and Platform 1. In particular none of those nine
+Engine attachments proves an independent opening-panel view. Keep
+shadow-only draws out.
+
+Bit 0x20 is also distinct from Cockpit. All 759 cars have at least
+one Dash with Cockpit and without 0x20. In the other direction 19 cars
+have a BumperF and 17 have Doors with 0x20 and without Cockpit.
+
+### Source LODs
+
+For each stock attachment with one of these filename stems, intersect
+the attachment and mesh LOD masks. Count material-bearing meshes on
+render pass bit 0x10, before the driving group, bone or opaque-pass
+filters. Each cell gives cars with geometry and total triangles.
+A shared LODS0 mesh contributes to both columns. Never render both
+levels together.
+
+| Assembly | SLOD | LOD0 | LOD1 | LOD2 | LOD3 | LOD4 | LOD5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| engine | 619 / 16,591,780 | 192 / 1,298,532 | 174 / 183,901 | 170 / 80,383 | 167 / 40,115 | 135 / 18,673 | 85 / 3,243 |
+| enginebay | 597 / 11,645,808 | 650 / 1,441,698 | 635 / 229,558 | 636 / 114,352 | 635 / 73,388 | 624 / 43,670 | 338 / 8,044 |
+| trunkbay | 634 / 4,071,940 | 641 / 961,241 | 604 / 150,038 | 602 / 79,019 | 598 / 53,169 | 575 / 34,489 | 207 / 5,063 |
+| hoodliner | 705 / 2,982,330 | 705 / 473,993 | 690 / 86,960 | 689 / 57,118 | 684 / 42,830 | 619 / 27,354 | 73 / 1,635 |
+| trunkliner | 646 / 1,837,947 | 653 / 487,365 | 621 / 100,285 | 613 / 62,576 | 608 / 46,247 | 572 / 33,166 | 96 / 2,327 |
+
+430 cars have an SLOD engine and no LOD0 engine. There are also 12
+such engine bays, 12 hood liners and 5 trunk liners. A missing engine
+file does not imply an empty engine compartment. The 911 GT3 RS has
+26,386 SLOD triangles in enginebay and 36 at LOD3. Conversely the
+458 Italia has an exterior engine at numbered levels and a distinct
+SLOD engine. Keep its driving engine and leave both engine assemblies
+alone when a stock exterior engine attachment has numbered LODs.
+
+### Bones and ownership
+
+Use the assembly stem, not the CarScene part type. Trunkbay is on
+BumperR for 503 cars and BumperF for 122, with other examples on
+Fenders, Platform and Trunk. The modelbin bone in `Mesh.bone_index`
+governs ownership. Counts overlap when a model has several bones.
+
+| SLOD draw | Rigid bone sought | Cars with that bone before filtering | DSF role |
+| --- | --- | ---: | --- |
+| engine | root | 608 | 38 chassis |
+| enginebay | root | 597 | 38 |
+| trunkbay | root | 633 | 38 |
+| hoodliner | boneHood | 556 | 4 bonnet |
+| trunkliner | boneTrunk | 505 | 5 boot |
+
+There are 12 engine models with boneEngine, 159 hood liners and 142
+trunk liners with root draws, and many distinct articulated struts.
+Require direct case-insensitive matches, no skinning, an exterior
+attachment and pass 0x11. Skip backfacingGeo as in the body reader.
+Omit a moving liner if its DSF host lacks the matching role and part.
+Do not bind a strut end to a guessed parent. The pinned reader applies
+the bone matrix in process_mesh. The resulting arrays go through
+`fh4.decode` and the same rake rotation around the axle pivot as the
+body, before DSF placement.
+
+## Materials (confirmed static)
+
+The SLOD inventories have 93 engine, 94 enginebay, 86 trunkbay,
+55 hoodliner and 65 trunkliner shader names. The seven largest engine
+programs by triangle count are int_ch2_simplenormalao_glossvar
+(3,990,027), int_ch2_simple_glossvar_001 (2,439,419),
+m_ch2normglossalphaemissive (2,047,053), ch2diffnormglossalphaemissive
+(1,883,794), int_simplediffuse (1,814,450),
+int_ch2_simplenormalao_glossvar_001 (734,374) and ext_simplemetal
+(388,941).
+
+For each named program in media/_library/Shaders.zip, read its
+shaderbin CBMP entries as hash and byte offset, then disassemble
+`*CarLightScenario.pc.pso` with fxc /dumpbin. The following are
+16-byte registers of CB0[0]. The interior programs multiply diffuse
+by one minus the specular term, e.g. lines 1088–1089 of the
+simplenormalao_glossvar_001 dump. The RGB base swatch stores the
+normal-incidence sum `diffuse * (1 - F0) + F0` in sRGB as in
+[wheel artwork](fh4-paint.md). A pure metal has only the F0 term.
+
+| Program | Diffuse | F0 constant path |
+| --- | --- | --- |
+| int_ch2_simplenormalao_glossvar | [0] 1472405926 | [1] 2475239088 × [2] 3222774398 |
+| int_ch2_simplenormalao_glossvar_001 | [0] 1472405926 | [1] 2475239088 |
+| int_ch2_simple_glossvar_001 | [0] 1940513503 | [1] 2916885314 |
+| int_simplediffuse | [0] 1472405926 | [1] 2475239088 × [2] 237580586 |
+| ext_simplemetal | none | [0] 237580586 × [1] 2475239088 |
+| ch2diffnormglossalphaemissive | [0] 4015836681 | [3] 237580586 × [4] 530277512 |
+| m_ch1/2normglossalphaemissive | none | [1] 237580586 × [2] 530277512 |
+
+This is a constant-input approximation on mapped paths. It retains
+the base endpoints, without sampling gloss interpolation, overlay
+artwork or weather. Other programs use the existing FH4 colour
+lookup and its unresolved swatch fallback. The material survey found
+95 distinct texture parameter hashes. For example 14,262 of 18,207
+bindings of 1284940182 are defaultshaderb_diff, 2,840 are
+rtint_colors_001_diff. 2165207588 has 6,849 bindings, including 2,730
+ch1_normao_diffopac_diff. Opacity 1770825295 includes screws, and
+3719701651 includes rivets. A binding alone does not establish
+whether the texture switch is on. Decal and transparent passes are
+excluded. No livery, labels, normal maps or ambient bakes are copied.
+
+Among exterior SLOD assemblies, pass 0x38 occurs on 565 cars with
+engine draws, 448 with enginebay, 372 with trunkbay, 338 with
+hoodliner and 304 with trunkliner. The Bel Air's 38 triangles of
+int_symbols and four of Chevy_symbol are examples. These need an
+opacity-aware material and their own UVs. The Mustang also has
+separate constraint and aim bones for the boot struts. SLOD bones
+containing “strut” occur on 212 cars for each liner category.
+
+The full entry gets one private copy of the existing Chassis MACO
+and a DXT5 sRGB texture with the converter's SOLID_CELL per colour.
+The last mip has one DXT block per cell. UVs point at cell centres.
+The alpha plane is zero, with no extra specular mask on the baked
+colour. This avoids changing the shared driving atlas or any of its
+UVs.
+
+## DSF assembly and budget
+
+The individual parts at mask 4 receive the replacement before the
+part 0 merge. The existing body goes through normal panel assignment,
+seam and box recording. `split_exposed` retags existing triangles and
+preserves the source marker through dataclass replacement. It creates
+no extra floor. Remove coarse ranges only for replaced assemblies.
+The merged draw and the panel draw then index the same vertices, as
+on the Desanne in [damage](damage.md). Thus the
+Mustang's coarse enginebay and SLOD enginebay are mutually exclusive.
+
+On 60 cars the selected engine has no separate selected enginebay.
+All 60 have opaque root engine materials ending in `|enginebay_a`
+(803 draws). The Bel Air has `frame|enginebay_a` and
+`radiator|enginebay_a` among others. These are the bay bundled with
+the engine. Without this distinction the 15 LOD3 enginelow triangles
+in the separate driving enginebay hide all but the top of its air
+cleaner in a panel-off render. Replace the driving bay on this
+explicit suffix too. Preserve it on an engine without that evidence.
+
+Existing panel records and `DamagePlan._finish` supply
+s9, s12 and damage normals without adding box points. The exposed
+bay, boot and inner facing terms light the new vertices. They are
+never in body AO, hull, plate, backing or light planning, the distant
+masks, the shadow hull, kind 1 or kind 2.
+
+The limiting index is relative to each draw. Split by 16-bit index
+span, then let split_scene_draws handle the independent 65,535
+primitive limit. See [spool limits](spool-limits.md). FH4 uses the
+32 MiB plugin read limit. The completed entry goes through
+`port_car.check_entry` including DRSP count, NONR, MDXN and rounded
+read size. On overflow retry once with the original driving geometry
+and exactly the same cockpit, calipers, rotors and LOD ladder position
+before any reduction. There is no fitted triangle cap.
+
+## Extraction dry run
+
+The local `out/dry.jsonl` has one row per player ZIP. Using the stock
+models above, decode positions, normals and indices, compact referenced
+vertices, resolve the material swatches and batch by assembly. All 759
+completed without an exception. 711 have eligible SLOD detail, 696
+have fixed draws, 539 have an engine or enginebay and 48 have no
+eligible draws. The 60 bundled bays count under engine. Counts overlap.
+No numbered LOD is added.
+
+| Selected assembly | Cars | Triangles | Vertices | Geometry bytes |
+| --- | ---: | ---: | ---: | ---: |
+| engine | 419 | 10,501,762 | 10,221,700 | 349,218,172 |
+| enginebay | 479 | 9,017,054 | 8,757,418 | 299,310,028 |
+| trunkbay | 584 | 3,925,153 | 3,662,173 | 126,091,762 |
+| hoodliner | 535 | 2,477,651 | 2,232,893 | 77,386,910 |
+| trunkliner | 485 | 1,460,029 | 1,346,598 | 46,464,918 |
+
+These are gross inputs to kind 0 before host availability, removal of
+driving draws, resource headers, alignment and budget retries. At 28
+bytes per vertex and six per triangle the total is 898,471,790 bytes
+for 27,381,649 triangles. Among the 711 cars the medians are 43,506
+triangles and 1,473,866 geometry bytes. POR_356RSREmory_60 has both
+maxima at 139,826 triangles and 4,664,624 bytes. The additional merged
+index ranges cost six more bytes per triangle (164,289,894 bytes
+across the roster, 1,062,761,684 with the geometry). Two assemblies needed
+two index batches and 2,500 fit one. The largest single source mesh
+uses 27,296 vertices. The private DDS payloads total 2,455,248 bytes
+and peak at 5,248 per car. Only paired builds measure net archive cost.
+
+### Chassis variants
+
+A second chassis record can alias the merged draw. The RX-7 has a
+variant in part 1. Its copy of part 0 grew from 54 to 55 SBMCs.
+The original chassis_variants.fill assigned consecutive IDs across
+all three entries. That moved the four cockpit and 33 exterior copy
+IDs by one, changing 20 and 175 bytes respectively in SBBH, VXDP,
+IXDP, MDID and MODL. No vertex, index, material or picture changed.
+
+For hosts with variant parts, build the original mask 4 on a scratch
+builder to count its merged draws, including primitive splits and
+reflection twins. Reserve that original count per variant when
+assigning IDs. Additional full copies count down from the end of the
+same 12-bit UID space. The two ranges must remain disjoint. This
+preserves the byte representation of both driving entries, including
+on a host where a replacement reduces the number of merged draws.
+
+## Paired builds
+
+The paired archives in `out/final-before` and `out/verified-after`
+use the same SQLite export and stock specifications. Baseline
+66a6c507 includes stock brake calipers. The one-worker batches
+used `out/rebase-before`, `out/merged-work` and the RX-7 UID
+recheck in `out/stable-work`. All 14 paired archive lints reported
+zero problems. The six cars with calipers retained identical caliper
+reports. All seven kept their factory palette counts. In the table,
+bytes are uncompressed VEHC payload lengths. Triangle counts are new
+individual SLOD triangles before subtracting replaced driving draws.
+
+| FH4 media | Kind 0 before | Kind 0 after | Delta | New triangles | DDS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BMW_M4_14 | 7,254,016 | 9,531,392 | 2,277,376 | 57,718 | 5,248 |
+| CHE_BelAir_57 | 6,721,536 | 9,232,384 | 2,510,848 | 61,393 | 1,408 |
+| FER_F142_10 | 6,889,472 | 7,430,144 | 540,672 | 12,672 | 1,408 |
+| FOR_MustangGT_18 | 7,032,832 | 8,982,528 | 1,949,696 | 51,379 | 5,248 |
+| MAZ_RX7_97 | 7,532,544 | 8,830,976 | 1,298,432 | 36,566 | 1,408 |
+| NIS_370Z_10 | 7,176,192 | 7,196,672 | 20,480 | 386 | 448 |
+| POR_911GT3RS_16 | 7,389,184 | 8,704,000 | 1,314,816 | 39,809 | 5,248 |
+
+The total increase was 9,912,320 bytes. All seven have byte-identical
+kind 1, kind 2 and picture.dds. Resolving each new MACO through
+MODL → SBMC → index → vertex showed only mask 4. Each individual
+draw had the s9 pair for its role (38, 4 or 5). The merged part 0
+referenced the same vertices, with the same multiplicity. The 370Z
+has no SLOD engine and gained only its trunk well. The 458 kept its
+driving engine. The FH1 MAZ_Miata_94 control in `out/disc-before`
+and `out/disc-after` has identical full three-entry CHNK bytes.
+
+The builder counts below include both index lists. Net serialized
+triangles are the index delta divided by three. One copy is drawn
+at a time.
+
+| Car | Vertex bytes before → after | Indices before → after | Net serialized triangles |
+| --- | ---: | ---: | ---: |
+| BMW_M4_14 | 797,996 → 2,367,536 | 102,660 → 447,108 | +114,816 |
+| CHE_BelAir_57 | 456,920 → 2,219,240 | 67,383 → 435,009 | +122,542 |
+| FER_F142_10 | 552,000 → 927,788 | 77,550 → 152,964 | +25,138 |
+| FOR_MustangGT_18 | 694,132 → 2,014,556 | 98,046 → 404,916 | +102,290 |
+| MAZ_RX7_97 | 670,380 → 1,518,584 | 102,363 → 320,703 | +72,780 |
+| NIS_370Z_10 | 660,580 → 670,296 | 93,582 → 95,598 | +672 |
+| POR_911GT3RS_16 | 596,076 → 1,420,480 | 89,334 → 327,312 | +79,326 |
+
+The largest full payload was the BMW's 9,531,392 bytes before
+read rounding. The largest NONR was 379,936 bytes on the 458,
+leaving 66,528 bytes of 0x6d000. In `out/rc/merged`, render_compare
+found seven changed archives and zero cars drawn differently across
+front three-quarter, rear three-quarter, side, front and rear views.
+The local adapter supplied FH4 reports, the decoded scene and its atlas
+in place of the disc cache. A second diff in `out/rc/verified` compared
+`out/merged-after` with `out/verified-after` after the UID fix. Six
+archives were unchanged and the RX-7 drew identically. Its full entry
+matched byte for byte after substituting the one variant UID in five
+places. The ordinary disc comparison in
+`out/rc/disc` reported one unchanged car.
+
+## Panel removal (confirmed runtime)
+
+The active player's exterior stays on the driving path. To isolate
+kind 0 the local clonetest probe spawned a different stationary car
+beside the player and aimed the copybay and copyboot cameras at it.
+The player IDs 5, 6, 7, 5 kept the test models out of the player
+spool. Driver.log recorded parked models 1–4 with both interior and
+exterior unloaded. The sequence used Damage, DamagePanels and
+DamageSide on VM 2 with three-second shots.
+
+In vm2-20261226-082447 (baseline) and vm2-20261226-082812 (individual
+parts only), panel removal still exposed the coarse surfaces. In
+vm2-20261226-084952 the same geometry also went into the merged part
+0 indices. Shots 03, 11, 19 and 27 then show the Bel Air, Mustang GT,
+RX-7 and M4 engines on the chassis with the bonnets off. This is why
+the replacement runs before the merge. The yellow M4 still shows
+fixed red bay paint (#1153). Opacity-mapped symbols (#1147) and the
+two-ended struts (#1148) are separate work.
+
+After the variant UID fix, vm2-20261226-092942 repeated the first
+three cars in the same order. Frame 29 shows the RX-7 engine again
+with both driving entries unloaded. The earlier single-car check
+vm2-20261226-092617 requested traffic model 1 and was discarded.

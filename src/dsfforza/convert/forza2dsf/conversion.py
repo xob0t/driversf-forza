@@ -1020,24 +1020,31 @@ def convert(
             added.append(target_builder.add_flat(pm.material, pm.vertices, idx_list))
         return added
 
+    variant_delta = 0
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
         part_lods: dict[int, dict[int, list[NewSub]]] = {0: {}}
         for mask, lod in opts.lods.items():
             if dmg is not None:  # per-panel parts plus the merged part 0
-                dmg.full_lod(
-                    builder,
-                    part_lods,
-                    mask,
-                    lod,
-                    textures=tex_full,
-                    merge=opts.merge_submodels,
-                    skin=skin,
-                    lamps=lamps,
-                    sky_map=full_sky,
-                    host_free_plates=hf_plates,
-                )
+                vista = None
+                if car.scene is not None:
+                    from dsfforza.convert import fh4_forzavista
+
+                    vista = fh4_forzavista.replacement(dmg, mask, tex_full)
+                panel_options = {
+                    "textures": tex_full,
+                    "merge": opts.merge_submodels,
+                    "skin": skin,
+                    "lamps": lamps,
+                    "sky_map": full_sky,
+                    "host_free_plates": hf_plates,
+                }
+                original_count = vista.original_draw_count(dmg, builder, lod, panel_options) if vista else None
+                dmg.full_lod(builder, part_lods, mask, lod, vista=vista, **panel_options)
+                if original_count is not None:
+                    # Compare both merges before the calipers append their own body draws.
+                    variant_delta = fh4_forzavista.merged_count(part_lods, tex_full) - original_count
             else:
                 part_lods[0][mask] = add_geometry(
                     builder,
@@ -1475,7 +1482,13 @@ def convert(
         report["paint"] = paint.install(stream, full, colours, nonr_limit=NONR_LIMIT[0] - 0x400)
         log(f"paint: {report['paint'].get('installed')} factory colours (host had {report['paint'].get('host_count')})")
 
-    if opts.full_check is not None and opts.textures and not opts.skip_full:
+    # port_car first retries without optional damage geometry at the same detail.
+    if (
+        opts.full_check is not None
+        and opts.textures
+        and not opts.skip_full
+        and not report.get("damage", {}).get("forzavista")
+    ):
         decals.fit(full, report["decals"], opts.full_check, log)
     full_already_over = (
         not opts.full_only and not opts.skip_full and opts.full_check is not None and bool(opts.full_check(full))
@@ -1617,6 +1630,7 @@ def convert(
         seed,
         log=log,
         full_rebuilt=not opts.skip_full,
+        full_draw_delta=variant_delta,
     )
     tint = (
         wheel_blur_tint

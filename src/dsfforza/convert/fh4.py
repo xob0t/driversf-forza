@@ -26,6 +26,7 @@ from dsfforza.convert import (
     fh4_calipers,
     fh4_doors,
     fh4_emblems,
+    fh4_forzavista,
     fh4_gauges,
     fh4_glass,
     fh4_lamps,
@@ -75,6 +76,7 @@ def reader():
     ns["BinaryStream"].__getitem__ = lambda self, key: memoryview(self._stream.getvalue())[key]
     fh4_lamps.bind(ns)
     fh4_emblems.bind(ns)
+    fh4_forzavista.bind(ns)
     fh4_paint.bind(ns)
     fh4_calipers.bind(ns)
     return ns
@@ -1553,7 +1555,7 @@ def indicator_faces(xyz, indices):
             yield "indicator_" + side, used, local
 
 
-def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None):
+def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=None, dial=None, assembly=None):
     zero = (0.0, 0.0, 0.0)
     sec = sections.setdefault(name, carbin.Section(name, zero, zero, zero))
     pool = sec.lod_vertices if lod else sec.lod0_vertices
@@ -1562,6 +1564,8 @@ def add(sections, name, lod, tech, vertices, indices, *, emblem=None, origin=Non
         sub = fh4_glass.DoorSection(*args, origin)
     elif dial is not None:
         sub = DialSection(*args, tuple(vertices), len(pool), dial)
+    elif assembly:
+        sub = fh4_forzavista.DrivingSection(*args, assembly)
     else:
         sub = carbin.SubSection(*args) if emblem is None else fh4_emblems.Emblem(*args, emblem)
     pool.extend(vertices)
@@ -2288,6 +2292,7 @@ def read_parts(
     archive=None,
     door_panes=None,
     door_bones=None,
+    forzavista=None,
 ):
     displays = []
     driver_meshes = _DriverMeshes(cabin)
@@ -2295,6 +2300,7 @@ def read_parts(
     backing = [] if backing is None else backing
     hubs = [(m.transform[3][0], 0, -m.transform[3][2]) for m in scene.part_wheels.models]
     parts = list(models(lib, scene, tyres, spec, hidden=hidden))
+    fh4_forzavista.collect(lib, parts, forzavista)
     panes = inner_panes(parts)
     panels, inserts, bindings = _window_panels(parts, panes, archive, door_panes, door_bones)
     pivots.update(dial_bindings(parts, inputs))
@@ -2303,6 +2309,7 @@ def read_parts(
     parts.reverse()
     while parts:
         kind, model, mask, shift, rear = parts.pop()
+        assembly = fh4_forzavista.model_assembly(model)
         backing_section = PANELS[kind.casefold()] if kind in fh4_backing.BUMPER_ROLES else "body"
         first = len(getattr(sections.get(backing_section), "subsections", ()))
         _fork_rear_wheel(sections, shared=shared, kind=kind)
@@ -2361,6 +2368,7 @@ def read_parts(
                     vertices,
                     indices,
                     emblem=getattr(mat, "wheel_emblem", None),
+                    assembly=assembly,
                     origin=origin,
                     dial=dial,
                 )
@@ -2463,6 +2471,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         clips = {}
         inputs = dial_inputs(z, spec.speed_kmh, spec.tach_rpm, clips=clips)
         backing = []
+        forzavista = []
         door_panes = set()
         door_bones = set()
         displays = read_parts(
@@ -2481,6 +2490,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
             archive=z,
             door_panes=door_panes,
             door_bones=door_bones,
+            forzavista=forzavista,
         )
         door_hinges = fh4_doors.door_hinges(z, door_bones)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
@@ -2526,7 +2536,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         _apply_rake_pitch(
             body,
             cabin_list,
-            backing,
+            [*backing, *forzavista],
             dials,
             tracks,
             rake[0],
@@ -2543,6 +2553,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         partial(groups, tracks) if tracks else None,
         digital_panel=panel,
         exterior_backing=backing,
+        forzavista=forzavista,
         door_panes=frozenset(door_panes),
         door_bones=frozenset(door_bones),
         door_hinges=door_hinges,

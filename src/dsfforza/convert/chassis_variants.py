@@ -171,6 +171,8 @@ def fill(
     seed: bytes,
     log=print,
     full_rebuilt: bool = True,
+    *,
+    full_draw_delta: int = 0,
 ) -> dict:
     """Fill the extra chassis parts of the full, interior and exterior entries
     (call after they are rebuilt; pass None for an entry that kept the host's
@@ -185,16 +187,37 @@ def fill(
         return {}
     todo = variant_parts(_leaf(stream, child(nonr, "UPVH")), modl)
     counter = [0]
+    limit = 0xFFF  # vanilla_like_uid uses a 12-bit counter
     prefix = bytes([seed[0] ^ 0x5A, seed[1], seed[2], seed[3] ^ 0x33])
 
     def new_uid() -> bytes:
         counter[0] += 1
+        if counter[0] > limit:
+            raise ValueError("too many chassis variant UIDs")
         return vanilla_like_uid(prefix, counter[0])
+
+    def full_uid() -> bytes:
+        nonlocal limit
+        if counter[0] < reserved:
+            return new_uid()
+        if limit <= reserved:
+            raise ValueError("too many chassis variant UIDs")
+        limit -= 1
+        return vanilla_like_uid(prefix, limit + 1)
 
     report = {}
     for kind, parts in todo.items():
         if parts and entries.get(kind) is not None:
-            n = fill_entry(stream, entries[kind], parts, new_uid)
+            if kind == 0 and full_draw_delta:
+                # Optional full-only draws must not renumber the following
+                # cockpit/exterior copies. Reserve the original range and
+                # allocate any excess from the other end of the UID space.
+                count = sum(len(ids) for _, ids, _ in _parts_lods(modl[0])[0])
+                reserved = (count - full_draw_delta) * len(parts)
+                n = fill_entry(stream, entries[kind], parts, full_uid)
+                counter[0] = reserved
+            else:
+                n = fill_entry(stream, entries[kind], parts, new_uid)
             report[str(kind)] = {"parts": parts, "submodels": n}
     if report:
         log(f"chassis variants: body copied into {report}")
