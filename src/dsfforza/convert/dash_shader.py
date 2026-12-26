@@ -14,8 +14,19 @@ SIZE = 512
 HD_SIZE = HD_ATLAS_SIZE[0]
 HD_NAME = "FORZA_Dashboard2K"
 HD_UID = struct.pack("<II", 0xF024A061, 100)
-CAPABILITIES = {UID: "archive.dash_shaders_v1", HD_UID: "archive.dash_shaders_v2"}
-SHADERS = {NAME: UID, HD_NAME: HD_UID}
+# Distinct UIDs for monotonic reveal-threshold wipe layers (byte 61 == 128) so
+# older ASIs and pre-existing archives never misinterpret wipe layers as v1/v2.
+WIPE_NAME = "FORZA_DashboardWipe"
+WIPE_UID = struct.pack("<II", 0xF024A062, 100)
+WIPE_HD_NAME = "FORZA_DashboardWipe2K"
+WIPE_HD_UID = struct.pack("<II", 0xF024A063, 100)
+CAPABILITIES = {
+    UID: "archive.dash_shaders_v1",
+    HD_UID: "archive.dash_shaders_v2",
+    WIPE_UID: "archive.dash_shaders_v3",
+    WIPE_HD_UID: "archive.dash_shaders_v3",
+}
+SHADERS = {NAME: UID, HD_NAME: HD_UID, WIPE_NAME: WIPE_UID, WIPE_HD_NAME: WIPE_HD_UID}
 # Volt GPCH 163 (colour). Both it and GPCH 157 (depth) use position.xyz only.
 VOLT = bytes.fromhex("d1a1ec7a64000000")
 GPVD = struct.pack("<9I", 2, 0, 4, 1, 0x814ED7A2, 8, 4, 8, 0x75FAD367)
@@ -184,11 +195,37 @@ technique Tech {
 """
 
 
-def source(size: int) -> str:
+_BASE_BLEND = """                // Byte 61 flags FM4 opacity tracks: FM4 FixedFunction PS (0x820db328)
+                // squares oC0.w = (tex.a * op)^2; tex.a^2 is baked into on.a.
+                float op = opacity(i.track, a);
+                if (field(a, 61) > 0) op *= op;
+                // Premultiplied before BC3 encoding and bilinear filtering.
+                rgb += (min(on.rgb, on.a) - rgb * on.a) * op;"""
+
+_WIPE_BLEND = """                // Byte 61 selects the layer blend mode:
+                //   0   (< 0.25): linear opacity / colour-ramp (FH1, colour ramps, FH4).
+                //   128 (0.25..0.75): monotonic reveal-threshold wipe; on.rgb stores
+                //     sRGB(E_full^2) matching base and on.a stores threshold in 1..253/255
+                //     (255/255 = static/never-lit).
+                //   255 (> 0.75): FM4 opacity tracks; FM4 FixedFunction PS (0x820db328)
+                //     squares oC0.w = (tex.a * op)^2 (tex.a^2 is baked into on.a).
+                float mode = field(a, 61);
+                [branch] if (mode > 0.25 && mode < 0.75) {
+                    float p = saturate(i.track.w / max(1, word(a, 62))) * (253.0 / 255.0);
+                    float w = saturate((p - on.a) * 255.0 + 1.0);
+                    rgb += (sqrt(max(on.rgb, 0)) - rgb) * w;
+                } else {
+                    float op = opacity(i.track, a);
+                    if (mode > 0.75) op *= op;
+                    // Premultiplied before BC3 encoding and bilinear filtering.
+                    rgb += (min(on.rgb, on.a) - rgb * on.a) * op;
+                }"""
+
+
+def source(size: int, *, wipe: bool = False) -> str:
+    src = _SOURCE.replace(_BASE_BLEND, _WIPE_BLEND, 1) if wipe else _SOURCE
     return (
-        _SOURCE.replace("@HALF_WIDTH@", str(size // 2))
-        .replace("@BLOCK_ROWS@", str(size // 4))
-        .replace("@SIZE@", str(size))
+        src.replace("@HALF_WIDTH@", str(size // 2)).replace("@BLOCK_ROWS@", str(size // 4)).replace("@SIZE@", str(size))
     )
 
 
@@ -210,11 +247,11 @@ def gpch(shaders_dir, name):
     )
 
 
-def bind(stream, material, size):
+def bind(stream, material, size, *, wipe: bool = False):
     """Change only the two Volt colour passes on the port's private material."""
     from dsfforza.formats import chnk
 
-    uid = {SIZE: UID, HD_SIZE: HD_UID}[size]
+    uid = ({SIZE: WIPE_UID, HD_SIZE: WIPE_HD_UID} if wipe else {SIZE: UID, HD_SIZE: HD_UID})[size]
     for marc in material.children:
         if marc.tag == "MARC":
             header = chnk.child(marc, "MARH")

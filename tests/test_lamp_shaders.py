@@ -81,7 +81,7 @@ class TestManifestAndBytecode(unittest.TestCase):
         )
 
     def test_all_fxb_blobs_exist_and_have_fx_2_0_magic(self) -> None:
-        self.assertEqual(len(ls.SHADER_UIDS), 20)
+        self.assertEqual(len(ls.SHADER_UIDS), 22)
         for name in ls.SHADER_UIDS:
             blob = ls.load_gpus(name)
             self.assertGreater(len(blob), 256, name)
@@ -271,7 +271,7 @@ class TestGpchAndSsicInjection(unittest.TestCase):
     def test_build_gpch_entries_structure(self) -> None:
         entries = ls.build_gpch_entries()
         self.assertEqual(set(entries), set(ls.SHADER_UIDS))
-        self.assertEqual(len(entries), 20)
+        self.assertEqual(len(entries), 22)
         for name, (uid, gpch) in entries.items():
             self.assertEqual(len(uid), 8)
             self.assertEqual(gpch.tag, "GPCH")
@@ -280,22 +280,40 @@ class TestGpchAndSsicInjection(unittest.TestCase):
             self.assertEqual(gpch.children[0].payload[:8], uid)
             self.assertEqual(struct.unpack_from("<I", gpch.children[4].payload, 0)[0], 0xFEFF0901)
 
-    def test_inject_ssic_gpchs_is_idempotent(self) -> None:
+    def test_inject_ssic_gpchs_is_idempotent_and_upgrades_v1_v2_archive(self) -> None:
+        from dsfforza.convert import dash_shader
+
         stream, ssic = _synthetic_ssic()
         added1 = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added1, 20)
+        self.assertEqual(added1, 22)
         drsp0 = ssic.children[0].children[0]
         drsp4 = ssic.children[0].children[4]
         mdid = drsp4.children[0].payload
-        self.assertEqual(len(drsp0.children), 20)
-        self.assertEqual(len(mdid), 21 * 8)  # 1 original + 20 active custom GPCHs
+        self.assertEqual(len(drsp0.children), 22)
+        self.assertEqual(len(mdid), 23 * 8)  # 1 original + 22 active custom GPCHs
         uids = {mdid[i : i + 8] for i in range(0, len(mdid), 8)}
         self.assertTrue(uids >= ls.ALL_GPCH_UIDS)
 
         added2 = ls.inject_ssic_gpchs(stream, ssic)
         self.assertEqual(added2, 0)
+        self.assertEqual(len(drsp0.children), 22)
+        self.assertEqual(len(drsp4.children[0].payload), 23 * 8)
+
+        # Upgrading a pre-v3 archive that already contains v1/v2 (all 20 prior GPCHs)
+        # appends only the two new wipe shader UIDs without duplicating existing entries.
+        wipe_uids = {dash_shader.WIPE_UID, dash_shader.WIPE_HD_UID}
+        drsp0.children = [e for e in drsp0.children if e.children[0].payload[:8] not in wipe_uids]
+        kept_mdid = b"".join(mdid[i : i + 8] for i in range(0, len(mdid), 8) if mdid[i : i + 8] not in wipe_uids)
+        drsp4.children[0].payload = kept_mdid
         self.assertEqual(len(drsp0.children), 20)
         self.assertEqual(len(drsp4.children[0].payload), 21 * 8)
+
+        added_upgrade = ls.inject_ssic_gpchs(stream, ssic)
+        self.assertEqual(added_upgrade, 2)
+        self.assertEqual(len(drsp0.children), 22)
+        self.assertEqual(len(drsp4.children[0].payload), 23 * 8)
+        upgraded_uids = {drsp4.children[0].payload[i : i + 8] for i in range(0, len(drsp4.children[0].payload), 8)}
+        self.assertTrue(wipe_uids <= upgraded_uids)
 
 
 class TestModlOrderingAndTwins(unittest.TestCase):
@@ -661,18 +679,34 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(dsfcar.shader_requirements(hd), ["archive.dash_shaders_v2"])
         self.assertTrue(dsfcar._shader_problems(hd, ["archive.dash_shaders_v1"]))
         self.assertFalse(dsfcar._shader_problems(hd, ["archive.dash_shaders_v2"]))
+        for wipe_name in ("FORZA_DashboardWipe", "FORZA_DashboardWipe2K"):
+            wp = make_car_sp(ls.SHADER_UIDS[wipe_name])
+            self.assertEqual(dsfcar.shader_requirements(wp), ["archive.dash_shaders_v3"])
+            self.assertTrue(dsfcar._shader_problems(wp, ["archive.dash_shaders_v1", "archive.dash_shaders_v2"]))
+            self.assertEqual(dsfcar._shader_problems(wp, ["archive.dash_shaders_v3"]), [])
         for uid in ls.LAMP_GPCH_UIDS:
             self.assertEqual(dsfcar.shader_requirements(make_car_sp(uid)), ["archive.lamp_shaders_v4"])
         self.assertEqual(dsfcar.shader_requirements(make_car_sp(b"\x01\x02\x03\x04\x05\x06\x07\x08")), [])
 
         with tempfile.TemporaryDirectory() as tmp:
             old_asi = Path(tmp) / "old.asi"
-            old_asi.write_bytes(b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages\0")
+            old_asi.write_bytes(
+                b"DSFCARS-CAPABILITIES: archive.packages archive.ids lua.packages"
+                b" archive.dash_shaders_v1 archive.dash_shaders_v2\0"
+            )
             with self.assertRaises(SystemExit) as ctx:
                 car_manager.check_plugin(
                     old_asi, ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"], "test"
                 )
             self.assertIn("archive.lamp_shaders_v4", str(ctx.exception))
+            with self.assertRaises(SystemExit) as ctx_v3:
+                car_manager.check_plugin(
+                    old_asi, ["archive.packages", "archive.ids", "archive.dash_shaders_v3"], "test"
+                )
+            self.assertIn("archive.dash_shaders_v3", str(ctx_v3.exception))
+            car_manager.check_plugin(
+                old_asi, ["archive.packages", "archive.ids", "archive.dash_shaders_v1", "archive.dash_shaders_v2"], "ok"
+            )
 
             v3_asi = Path(tmp) / "v3.asi"
             v3_asi.write_bytes(
@@ -1118,7 +1152,7 @@ class TestLampOpticsReflAndDamage(unittest.TestCase):
         mdid.payload = mdid.payload + b"".join(sorted(retired))
 
         added = ls.inject_ssic_gpchs(stream, ssic)
-        self.assertEqual(added, 20)
+        self.assertEqual(added, 22)
         gpci_all = {c.children[0].payload for c in drsp0.children if c.tag == "GPCH"}
         self.assertTrue(v4_uids.issubset(gpci_all))
         self.assertEqual(ls.inject_ssic_gpchs(stream, ssic), 0)
@@ -1740,7 +1774,11 @@ class TestLampCoverEmissionAndEnvDampner(unittest.TestCase):
         self.assertNotIn("archive.lamp_shaders_v3", dsfcar.CAPABILITIES)
         self.assertIn("archive.lamp_shaders_v4", dsfcar.CAPABILITIES)
         asi_hdr = (REPO / "tools/asi/src/lamp_shaders_data.h").read_text(encoding="utf-8")
-        self.assertIn("kLampGpchCount = 20", asi_hdr)
+        self.assertIn("kLampGpchCount = 22", asi_hdr)
+        self.assertIn("archive.dash_shaders_v3", patch_h)
+        self.assertIn("archive.dash_shaders_v3", dsfcar.CAPABILITIES)
+        self.assertIn("0x00000064F024A062ULL", asi_hdr)
+        self.assertIn("0x00000064F024A063ULL", asi_hdr)
         self.assertNotIn("0x00000064F024A024ULL", asi_hdr)
         self.assertNotIn("0x00000064F024A025ULL", asi_hdr)
         for h in (0xF024A034, 0xF024A035, 0xF024A036, 0xF024A037, 0xF024A038, 0xF024A039):

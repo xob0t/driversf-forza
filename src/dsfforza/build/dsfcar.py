@@ -121,6 +121,7 @@ CAPABILITIES = {
     "archive.wheel_shaders_v1",
     "archive.dash_shaders_v1",
     "archive.dash_shaders_v2",
+    "archive.dash_shaders_v3",
 }
 PIPELINE_REQUIRES = ["archive.packages", "archive.ids"]
 
@@ -1309,7 +1310,9 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
         requires.append(decal_shaders.TRIM_CAPABILITY)
     if uids.intersection(wheel_shaders.UIDS.values()):
         requires.append(wheel_shaders.CAPABILITY)
-    requires.extend(cap for uid, cap in dash_shader.CAPABILITIES.items() if uid in uids)
+    for uid, cap in dash_shader.CAPABILITIES.items():
+        if uid in uids and cap not in requires:
+            requires.append(cap)
     if info.needs_rear_hubs:
         requires.append(hubs.CAPABILITY)
     if info.parse_error is not None:

@@ -118,5 +118,17 @@
     "hlsl_sha256": "250166c152c2e1bbb62e20b6e2a819dd2ec199ab7dfbd5d9aba599a1ced2a548",
     "fxb_sha256": "9234e33d13715bd10d0590ebf8d8a5922e2a002a31c359328eba0a8086f62458",
     "bytes": 17076
+  },
+  "FORZA_DashboardWipe": {
+    "uid": "62a024f064000000",
+    "hlsl_sha256": "83c7dc377ac54eb9ed7bbc422bec3d352d6c0f36fb75da28f98caa685aa84286",
+    "fxb_sha256": "6899d26173f29c73c0b1ce52334509796951b570818bd3381c9688a568ae8644",
+    "bytes": 7992
+  },
+  "FORZA_DashboardWipe2K": {
+    "uid": "63a024f064000000",
+    "hlsl_sha256": "59bdf0b03950dcc1d8f97eecd842d9b2144b70816c16c7957bf6c3603b2bf55c",
+    "fxb_sha256": "6b46f86a61256909ecc95a2e483613327941f995692530bf17c355f0afa2efc6",
+    "bytes": 9488
   }
 }

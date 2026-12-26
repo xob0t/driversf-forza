@@ -1926,3 +1926,420 @@ def test_mixed_meter_extracts_disjoint_leds_and_fixpoint_drops_chain_overlap():
     xf = dt._fallback_changed_mask(dash, view, layers.elements, set())
     x0, x1, y0, y1 = layers.boxes[0][0]
     assert not xf[y0:y1, x0:x1].any()
+
+
+def test_wipe_track_pack_bc3_roundtrip_and_modes():
+    from dsfforza.convert import dash_tracks as dt
+    from dsfforza.formats import xds
+
+    slide = dt.Slide(1000, ((0, 0.0, 0, 0.0, 0, 100.0), (1000, 100.0, 0, -1.0, 0, -1.0)))
+    t_lin = dt.Track(slide, None, 8000, square_alpha=False, wipe=False)
+    t_fm4 = dt.Track(slide, None, 8000, square_alpha=True, wipe=False)
+    t_wipe = dt.Track(slide, None, 8000, wipe=True)
+    assert t_lin.pack()[61] == 0
+    assert t_fm4.pack()[61] == 255
+    raw = t_wipe.pack()
+    assert raw[61] == dt.WIPE_MODE == 128
+    assert int.from_bytes(raw[62:64], "little") == 8000
+
+    # Verify BC3 alpha block round-trip on both 512 and 2048 atlases.
+    for size in (512, 2048):
+        plan = dd.DigitalPlan(size, size, bytearray(size * size * 4))
+        alpha = np.frombuffer(plan.rgba, np.uint8).reshape(size, size, 4)[:, :, 3]
+        alpha[0:4, 0:256] = np.repeat(np.frombuffer(raw, np.uint8), 2)
+        blob = dd.dxt5_dds(size, size, plan.rgba)
+        dec = np.frombuffer(xds.decode_rgba(blob[128:], size, size, b"DXT5"), np.uint8).reshape(size, size, 4)
+        for byte_i in (61, 62, 63):
+            taps = dec[1:3, 2 * byte_i : 2 * byte_i + 2, 3]
+            assert (taps == raw[byte_i]).all(), (size, byte_i, taps)
+
+
+def test_exclude_needles_unlocks_opacity_and_needle_only_meter_tach():
+    from dsfforza.convert import dash_tracks as dt
+
+    # LEX_LFA_10 pattern: rotating Pivot (extracted as DSF needle) + static-child nested type-7 overlay.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),  # METER_TACH
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),  # Pivot (needle)
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+        anark.Elem(4, 0, 0, 1, 4, 7, 0),  # Green nested comp
+        anark.Elem(5, 0, 0, 4, 5, 1, 0),  # Ring model
+        anark.Elem(6, 0, 0, 5, 6, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "Pivot", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MN", 0, {"ambient": [1.0, 1.0, 1.0, 1.0]}),
+        4: anark.Obj(0, 4, "Green", 0, {}),
+        5: anark.Obj(4, 5, "Ring", 0, {"mesh": 0}),
+        6: anark.Obj(5, 6, "MR", 0, {"ambient": [0.0, 1.0, 0.0, 1.0]}),
+    }
+    tracks = [
+        {"elem": 2, "prop": ds.P["rotation.z"], "keys": [(0, 0.0, 0, -1.0, 0, -2.0), (1000, -3.0, 0, -1.0, 0, -1.0)]},
+        {"elem": 4, "prop": ds.P["opacity"], "keys": [(700, 0.0, 0, 0.0, 0, 100.0), (720, 100.0, 0, -1.0, 0, -1.0)]},
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]},
+                    {"elem": 4, "active": 1, "props": [], "tracks": [(1, 1)]},
+                ],
+            },
+        ],
+        4: [
+            {"name": "Master Slide", "comp": 4, "mode": 9, "start": 0, "dur": 500, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 4,
+                "mode": 9,
+                "start": 0,
+                "dur": 500,
+                "entries": [{"elem": 5, "active": 1, "props": [], "tracks": []}],
+            },
+        ],
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_TACH": "parent.TACH"}, {1: "PROGRESS_BAR"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 9000, shown, exclude={2})
+    assert "METER_TACH" in layers.meters
+    assert layers.elements == {5} and len(layers.boxes) == 1 and not layers.wipes
+
+    # Pure needle-only METER_TACH (LR_RangeRover_12 / DOD_ShelbyOmniGLHS_86 pattern): 0 layers, METER_TACH native.
+    slides_only = {
+        1: [
+            slides[1][0],
+            {**slides[1][1], "entries": [{"elem": 2, "active": 1, "props": [], "tracks": [(1, 0)]}]},
+        ]
+    }
+    dash_only = _synthetic_dash(
+        elems[:4],
+        {k: objs[k] for k in range(4)},
+        tracks[:1],
+        slides_only,
+        {"METER_TACH": "parent.TACH"},
+        {1: "PROGRESS_BAR"},
+    )
+    layers_only = dt.collect(dash_only, view, 8000, shown, exclude={2})
+    assert "METER_TACH" in layers_only.meters and not layers_only.boxes
+
+
+def test_continuous_wipe_scale_bar_bc3_preview_and_guard_disabled():
+    from dsfforza.convert import dash_tracks as dt
+    from dsfforza.formats import xds
+
+    # Solid green bar growing horizontally from x=440..840 (scale.x 0 -> 4 anchored at pivot.x=-50)
+    # over a dark grey background, plus a sibling shift-light LED outside the bar.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 1, 0),  # Background quad
+        anark.Elem(2, 0, 0, 1, 2, 5, 0),
+        anark.Elem(3, 0, 0, 0, 3, 7, 0),  # METER_TACH
+        anark.Elem(4, 0, 0, 3, 4, 1, 0),  # Fill bar (100x100 scaled 0..4 in x from left edge)
+        anark.Elem(5, 0, 0, 4, 5, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(4, 1, "BG", 0, {"mesh": 0}),
+        2: anark.Obj(5, 2, "MBG", 0, {"ambient": [0.1, 0.1, 0.15, 1.0]}),
+        3: anark.Obj(0, 3, "TACH", 0, {}),
+        4: anark.Obj(4, 4, "Fill", 0, {"mesh": 0}),
+        5: anark.Obj(5, 5, "MFill", 0, {"ambient": [0.1, 0.9, 0.2, 1.0]}),
+    }
+    tracks = [
+        {"elem": 4, "prop": ds.P["scale.x"], "keys": [(0, 0.0, 0, 4.0 / 3, 0, 8.0 / 3), (1000, 4.0, 0, -1.0, 0, -1.0)]},
+    ]
+    slides = {
+        3: [
+            {"name": "Master Slide", "comp": 3, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 3,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [
+                    {
+                        "elem": 4,
+                        "active": 1,
+                        "props": [
+                            _pack_prop("position.x", -200.0),
+                            _pack_prop("pivot.x", -50.0),
+                            _pack_prop("scale.y", 0.5),
+                        ],
+                        "tracks": [(1, 0)],
+                    }
+                ],
+            },
+        ]
+    }
+    dash = _synthetic_dash(
+        elems,
+        objs,
+        tracks,
+        slides,
+        {"METER_TACH": "parent.TACH", "TACH_MAX": 8000.0},
+        {3: "PROGRESS_BAR"},
+    )
+    # Give BG a 600x200 footprint so it covers the display patch.
+    dash._base_props[1]["scale.x"] = 6.0
+    dash._base_props[1]["scale.y"] = 2.0
+    patch = _patch()  # RT window 100..900 x 200..600
+
+    for hd in (False, True):
+        plan = dd.build_plan(dash, [patch], 8000.0, hd_dash=hd)
+        assert plan is not None
+        assert "METER_TACH" in plan.report["live_meters"]
+        assert "bar_pieces" not in plan.report
+        assert "bar_layer_overlaps" not in plan.report
+        assert len(plan.tracks) == 1 and plan.tracks[0].wipe is True
+        # Wipe layers must never set guard flag byte 60 (even in 2K).
+        alpha = np.frombuffer(plan.rgba, np.uint8).reshape(plan.height, plan.width, 4)[:, :, 3]
+        assert alpha[1, 2 * 60] == 0
+        assert alpha[1, 2 * 61] == dt.WIPE_MODE
+
+        # Round-trip through actual DXT5 BC3 compression and verify preview at 0 / 4000 / 8000 RPM.
+        blob = dd.dxt5_dds(plan.width, plan.height, plan.rgba)
+        dec_plan = dd.DigitalPlan(
+            plan.width,
+            plan.height,
+            bytearray(xds.decode_rgba(blob[128:], plan.width, plan.height, b"DXT5")),
+            quads=plan.quads,
+            tracks=plan.tracks,
+            layers=plan.layers,
+            filter_cells=plan.filter_cells,
+        )
+        # Bar spans x=440..840, y=335..385 in RT coords (centre y=360).
+        im0 = np.asarray(dd.preview(dec_plan, 0, 0, 1, 8000, window=(400, 880, 320, 400), label=False))
+        im50 = np.asarray(dd.preview(dec_plan, 0, 4000, 1, 8000, window=(400, 880, 320, 400), label=False))
+        im100 = np.asarray(dd.preview(dec_plan, 0, 8000, 1, 8000, window=(400, 880, 320, 400), label=False))
+        # Left quarter (x=540 -> local x=140, y=40): off at 0, bright green at 4000 & 8000.
+        assert im0[40, 140, 1] < 45
+        assert im50[40, 140, 1] > 180
+        assert im100[40, 140, 1] > 180
+        # Right quarter (x=740 -> local x=340, y=40): off at 0 & 4000, bright green at 8000.
+        assert im0[40, 340, 1] < 45
+        assert im50[40, 340, 1] < 45
+        assert im100[40, 340, 1] > 180
+        # Static background above bar (local y=5, x=140): unchanged across all RPMs.
+        assert np.allclose(im0[5, 140], im100[5, 140], atol=4)
+
+
+def test_non_monotonic_passing_bar_rejected_by_wipe_extractor():
+    from dsfforza.convert import dash_tracks as dt
+
+    # A 40px block translating 200px horizontally returns every passed pixel back to base -> rejected.
+    elems = [
+        anark.Elem(0, 0, 0, -1, 0, 7, 0),
+        anark.Elem(1, 0, 0, 0, 1, 7, 0),
+        anark.Elem(2, 0, 0, 1, 2, 1, 0),
+        anark.Elem(3, 0, 0, 2, 3, 5, 0),
+    ]
+    objs = {
+        0: anark.Obj(0, 0, "Scene", 0, {}),
+        1: anark.Obj(0, 1, "TACH", 0, {}),
+        2: anark.Obj(4, 2, "Cursor", 0, {"mesh": 0}),
+        3: anark.Obj(5, 3, "MC", 0, {"ambient": [1.0, 0.2, 0.0, 1.0]}),
+    }
+    tracks = [
+        {
+            "elem": 2,
+            "prop": ds.P["position.x"],
+            "keys": [(0, -100.0, 0, -33.3, 0, 33.3), (1000, 100.0, 0, -1.0, 0, -1.0)],
+        },
+    ]
+    slides = {
+        1: [
+            {"name": "Master Slide", "comp": 1, "mode": 9, "start": 0, "dur": 1000, "entries": []},
+            {
+                "name": "PROGRESS",
+                "comp": 1,
+                "mode": 9,
+                "start": 0,
+                "dur": 1000,
+                "entries": [{"elem": 2, "active": 1, "props": [_pack_prop("scale.x", 0.4)], "tracks": [(1, 0)]}],
+            },
+        ]
+    }
+    dash = _synthetic_dash(elems, objs, tracks, slides, {"METER_TACH": "parent.TACH"}, {1: "PROGRESS_BAR"})
+    view = (0, ds.PRES_W, 0, ds.PRES_H)
+    shown = np.ones((ds.PRES_H, ds.PRES_W), bool)
+    layers = dt.collect(dash, view, 8000, shown)
+    assert "METER_TACH" not in layers.meters and not layers.wipes
+
+
+def test_wipe_tile_protects_enclosed_digit_and_sibling_layer_rects():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 80x80 wipe bbox containing a U-shaped changed bar around a central 20x20 protected digit rect.
+    full = np.full((80, 80, 3), 200, np.uint8)
+    changed = np.zeros((80, 80), bool)
+    changed[4:16, 4:76] = True  # top bar
+    changed[64:76, 4:76] = True  # bottom bar
+    t_act = np.broadcast_to(np.linspace(0.05, 0.95, 80, dtype=np.float32)[None, :], (80, 80)).copy()
+    box = (100, 180, 200, 280)
+    tile_rect = (1, 81, 1, 81)
+    digit_rect = (130.0, 150.0, 230.0, 250.0)  # local (30..50, 30..50)
+    padded = dt._filtered_wipe_tile(full, t_act, changed, box, tile_rect, [digit_rect])
+    # Protected digit rect must have alpha == 255 (never-lit), while top/bottom bars have 1..253.
+    assert (padded[31:51, 31:51, 3] == 255).all()
+    assert (padded[5:17, 5:77, 3] >= 1).all() and (padded[5:17, 5:77, 3] <= dt.WIPE_LEVELS).all()
+    assert (padded[65:77, 5:77, 3] >= 1).all() and (padded[65:77, 5:77, 3] <= dt.WIPE_LEVELS).all()
+
+
+def test_wipe_rejects_uniform_gradual_fade():
+    from dsfforza.convert import dash_tracks as dt
+
+    # A uniform gradual fade (0 -> 255 linearly over 16 frames) passes continuous monotonic
+    # projection (mono == alpha) but fails actual quantized shader step validation.
+    h, w = 8, 8
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.full((h, w, 3), 255, np.uint8)
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = [((0, w, 0, h), np.full((h, w, 3), round(255 * k / n), np.uint8)) for k in range(1, n + 1)]
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, _, ever = coarse
+    t_act = np.full((h, w), 0.5, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever)
+
+
+def test_wipe_rejects_single_frame_pulse_among_32_pixels():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 31 crisp step-wiping pixels + 1 returning pixel pulsing to 255 on a single frame:
+    # global 16-frame mean (255 / (32 * 16) = 0.498) is < EDRAM_LSB, yet per-frame off-edge
+    # validation (mean 7.97 and max 255 > EDRAM_LSB) must reject it.
+    h, w = 4, 8  # 32 pixels
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.zeros((h, w, 3), np.uint8)
+    full[:, :7] = 255
+    full[:3, 7] = 255  # 31 pixels change to 255; pixel (3, 7) returns to 0
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = []
+    for k in range(1, n + 1):
+        img = full.copy() if k >= 8 else base.copy()
+        if k == 4:
+            img[3, 7] = 255  # 1-frame 255-level transient pulse on returning pixel
+        crops.append(((0, w, 0, h), img))
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
+    t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
+
+
+def test_wipe_rejects_returning_flash_among_transitioning_pixels():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 127 transitioning pixels + 1 returning pixel flashing by 107 levels at frame 8.
+    # The true off-edge mean (denominator = off-edge pixel count = 1) is 107.0, not 107/128.
+    h, w = 8, 16  # 128 pixels
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.full((h, w, 3), 255, np.uint8)
+    full[7, 15] = 0  # 1 returning pixel; 127 changing pixels
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = []
+    for k in range(1, n + 1):
+        img = full.copy() if k >= 8 else base.copy()
+        if k == 8:
+            img[7, 15] = 107
+        crops.append(((0, w, 0, h), img))
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
+    t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
+
+
+def test_wipe_rejects_127_level_transient_among_128_pixels():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 127 step-wiping pixels (transition at frame 8) + 1 returning pixel flashing by 127 levels
+    # at frame 4 (all 128 pixels off-edge at frame 4 -> L1 mean 127/128 = 0.992 < 1.0, yet
+    # strict EDRAM_LSB off-edge bound rejects the 127-level non-monotonic transient).
+    h, w = 8, 16  # 128 pixels
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.full((h, w, 3), 255, np.uint8)
+    full[7, 15] = 0
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = []
+    for k in range(1, n + 1):
+        img = full.copy() if k >= 8 else base.copy()
+        if k == 4:
+            img[7, 15] = 127
+        crops.append(((0, w, 0, h), img))
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
+    t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
+
+
+def test_wipe_rejects_changed_pixel_overshoot_and_dip():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Two non-monotonic changed-pixel counterexamples among 127 ordinary wiping pixels that
+    # previously escaped via the transition-edge exemption:
+    # 1) 0 -> 255 -> 64 (overshoots final value at frame 8, max error 191);
+    # 2) 128 -> 0 -> 255 (dips backward before revealing at frame 7, max error 128).
+    h, w = 8, 16  # 128 pixels
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+
+    # Case 1: 0 -> 255 -> 64 overshoot on pixel (7, 15)
+    base1 = np.zeros((h, w, 3), np.uint8)
+    full1 = np.full((h, w, 3), 255, np.uint8)
+    full1[7, 15] = 64
+    crops1 = []
+    for k in range(1, n + 1):
+        img = full1.copy() if k >= 8 else base1.copy()
+        if k == 8:
+            img[7, 15] = 255
+        crops1.append(((0, w, 0, h), img))
+    assert dt._coarse_wipe_bins(crops1, base1, full1, shown) is None
+
+    # Case 2: 128 -> 0 -> 255 backward dip on pixel (7, 15)
+    base2 = np.zeros((h, w, 3), np.uint8)
+    base2[7, 15] = 128
+    full2 = np.full((h, w, 3), 255, np.uint8)
+    crops2 = []
+    for k in range(1, n + 1):
+        img = full2.copy() if k >= 8 else base2.copy()
+        if k == 7:
+            img[7, 15] = 0
+        crops2.append(((0, w, 0, h), img))
+    assert dt._coarse_wipe_bins(crops2, base2, full2, shown) is None
+
+
+def test_dash_shader_bind_selects_v1_v2_vs_v3_wipe_uid():
+    import io
+
+    from dsfforza.convert import dash_shader
+    from dsfforza.formats import chnk
+
+    for size, wipe, expected_uid in (
+        (dash_shader.SIZE, False, dash_shader.UID),
+        (dash_shader.HD_SIZE, False, dash_shader.HD_UID),
+        (dash_shader.SIZE, True, dash_shader.WIPE_UID),
+        (dash_shader.HD_SIZE, True, dash_shader.WIPE_HD_UID),
+    ):
+        marh_payload = bytes(16) + dash_shader.VOLT + bytes(16)
+        marh = chnk.Entry("MARH", 0, len(marh_payload), 0, 0, 0, payload=marh_payload)
+        marc = chnk.Entry("MARC", 0, 0, 0, 0, 0, children=[marh])
+        mat = chnk.Entry("MACO", 0, 0, 0, 0, 0, children=[marc])
+        dash_shader.bind(io.BytesIO(), mat, size, wipe=wipe)
+        assert marh.payload[16:24] == expected_uid
