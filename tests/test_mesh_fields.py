@@ -1,0 +1,401 @@
+"""Unit and strict held-out LOO parity tests for host-free crush (s12) and planar UV1
+synthesizers (`src/dsfforza/convert/damage/mesh_fields.py`, Part of #903).
+
+    uv run python -m tests mesh_fields
+"""
+
+from __future__ import annotations
+
+import math
+import unittest
+
+import numpy as np
+
+from dsfforza import REPO
+from dsfforza.convert.damage import mesh_fields as MF
+from dsfforza.convert.damage.core import Box
+
+VANILLA_SP = REPO / "out" / "vanilla" / "Install" / "dngvehicles.sp"
+STD_BOX = Box((-0.95, 0.0, -2.25), (0.95, 1.40, 2.25))  # W=1.90, H=1.40, L=4.50
+
+
+def _synthetic_car(
+    spool_id: int,
+    model: str,
+    size: tuple[float, float, float],
+    params: MF.CrushParams,
+    *,
+    scale_override: float = 1.0,
+) -> MF.VanillaCarSample:
+    """Build a synthetic multi-role vehicle whose ground-truth `disp` follows `params`."""
+    w, h, length = size
+    lo = (-w / 2.0, 0.0, -length / 2.0)
+    hi = (w / 2.0, h, length / 2.0)
+    box = Box(lo, hi)
+
+    pts: list[tuple[float, float, float]] = []
+    nrms: list[tuple[float, float, float]] = []
+    roles: list[int] = []
+    lit: list[bool] = []
+
+    def add(role: int, xs, ys, zs, nrm=(0.0, 1.0, 0.0), *, is_lit: bool = False) -> None:
+        for x, y, z in zip(xs, ys, zs, strict=True):
+            pts.append((float(x), float(y), float(z)))
+            nrms.append(nrm)
+            roles.append(role)
+            lit.append(is_lit)
+
+    # Front bumper (35), front structure (37), rear bumper (36), headlights (50/51)
+    t = np.linspace(-0.4, 0.4, 12)
+    add(35, t * w, np.full_like(t, 0.25 * h), np.full_like(t, 0.5 * length), (0.0, 0.0, 1.0))
+    add(37, t * w, np.full_like(t, 0.35 * h), np.linspace(0.2, 0.48, 12) * length, (0.0, 0.0, 1.0))
+    add(36, t * w, np.full_like(t, 0.25 * h), np.full_like(t, -0.5 * length), (0.0, 0.0, -1.0))
+    add(
+        50,
+        np.linspace(0.25, 0.45, 6) * w,
+        np.full(6, 0.45 * h),
+        np.full(6, 0.48 * length),
+        (0.0, 0.0, 1.0),
+        is_lit=True,
+    )
+    add(
+        51,
+        np.linspace(-0.45, -0.25, 6) * w,
+        np.full(6, 0.45 * h),
+        np.full(6, 0.48 * length),
+        (0.0, 0.0, 1.0),
+        is_lit=True,
+    )
+
+    # Bonnet (4), boot (5), front wings (33/34), doors (31/32), chassis (38), glass (8), suspension (188/190)
+    zb = np.linspace(0.10, 0.48, 15) * length
+    add(4, np.linspace(-0.35, 0.35, 15) * w, np.full_like(zb, 0.62 * h), zb, (0.0, 1.0, 0.0))
+    zr = np.linspace(-0.48, -0.20, 15) * length
+    add(5, np.linspace(-0.35, 0.35, 15) * w, np.full_like(zr, 0.65 * h), zr, (0.0, 1.0, 0.0))
+    add(33, np.full_like(zb, 0.49 * w), np.linspace(0.15, 0.55, 15) * h, zb, (1.0, 0.0, 0.0))
+    add(34, np.full_like(zb, -0.49 * w), np.linspace(0.15, 0.55, 15) * h, zb, (-1.0, 0.0, 0.0))
+    zd = np.linspace(-0.20, 0.15, 12) * length
+    add(31, np.full_like(zd, 0.49 * w), np.linspace(0.10, 0.58, 12) * h, zd, (1.0, 0.0, 0.0))
+    add(32, np.full_like(zd, -0.49 * w), np.linspace(0.10, 0.58, 12) * h, zd, (-1.0, 0.0, 0.0))
+    zc = np.linspace(-0.48, 0.48, 20) * length
+    add(38, np.full_like(zc, 0.48 * w), np.full_like(zc, 0.25 * h), zc, (1.0, 0.0, 0.0))
+    add(38, np.full_like(zc, -0.48 * w), np.full_like(zc, 0.25 * h), zc, (-1.0, 0.0, 0.0))
+    add(38, np.linspace(-0.3, 0.3, 8) * w, np.full(8, 0.95 * h), np.linspace(-0.2, 0.2, 8) * length, (0.0, 1.0, 0.0))
+    add(8, np.linspace(-0.3, 0.3, 6) * w, np.full(6, 0.80 * h), np.full(6, 0.10 * length), (0.0, 0.6, 0.8))
+    add(188, [0.35 * w, -0.35 * w], [0.15 * h, 0.15 * h], [0.30 * length, 0.30 * length], (0.0, 1.0, 0.0))
+    add(190, [0.35 * w, -0.35 * w], [0.15 * h, 0.15 * h], [-0.30 * length, -0.30 * length], (0.0, 1.0, 0.0))
+
+    pos_arr = np.asarray(pts, dtype=np.float64)
+    nrm_arr = np.asarray(nrms, dtype=np.float64)
+    rol_arr = np.asarray(roles, dtype=np.int32)
+    lit_arr = np.asarray(lit, dtype=bool)
+    s12, _ = MF.synthesize_crush(pos_arr, nrm_arr, rol_arr, box, params=params)
+    disp = (s12 - pos_arr) * scale_override
+    uv1 = MF.synthesize_decal_uv1(pos_arr, nrm_arr, rol_arr, box, is_lit_lamp=lit_arr)
+    return MF.VanillaCarSample(
+        spool_id=spool_id,
+        model=model,
+        positions=pos_arr,
+        disp=disp,
+        roles=rol_arr,
+        normals=nrm_arr,
+        uv1=uv1,
+        is_lit_lamp=lit_arr,
+        box=box,
+    )
+
+
+class TestSynthesizeCrush(unittest.TestCase):
+    def test_empty_and_validation(self) -> None:
+        s12, w = MF.synthesize_crush(np.empty((0, 3)), None, np.empty((0,), dtype=np.int32), STD_BOX)
+        self.assertEqual(s12.shape, (0, 3))
+        self.assertEqual(w.shape, (0,))
+        with self.assertRaises(ValueError):
+            MF.synthesize_crush(np.zeros((4, 2)), None, np.zeros(4, dtype=np.int32), STD_BOX)
+        with self.assertRaises(ValueError):
+            MF.synthesize_crush(np.zeros((4, 3)), None, np.zeros(3, dtype=np.int32), STD_BOX)
+        with self.assertRaises(ValueError):
+            MF.synthesize_crush(np.zeros((4, 3)), np.zeros((3, 3)), np.zeros(4, dtype=np.int32), STD_BOX)
+
+    def test_s12_w_always_one(self) -> None:
+        pos = np.array([[0.0, 0.3, 2.0], [0.5, 0.5, 0.0], [0.0, 0.3, -2.0], [0.6, 0.2, 1.3]])
+        roles = np.array([35, 38, 36, 188], dtype=np.int32)
+        _, s12_w = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        self.assertTrue(np.all(s12_w == 1.0))
+
+    def test_suspension_exact_inverse_scale(self) -> None:
+        pos = np.array([[0.7, 0.25, 1.35], [-0.7, 0.25, 1.35], [0.7, 0.22, -1.35], [-0.7, 0.22, -1.35]])
+        roles = np.array([188, 189, 190, 191], dtype=np.int32)
+        s12_pos, s12_w = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        delta = s12_pos - pos
+        np.testing.assert_allclose(delta[:, 0], 0.0, atol=1e-12)
+        np.testing.assert_allclose(delta[:, 1], 0.1, atol=1e-12)
+        np.testing.assert_allclose(delta[:, 2], 0.0, atol=1e-12)
+        # Verify exact 1:1 travel when scaled by Driver.exe 0x008A3746's 10.0f multiplier
+        compression = 0.075
+        traveled_y = pos[:, 1] + (MF.SUSPENSION_SCALE_ENGINE * compression) * delta[:, 1]
+        np.testing.assert_allclose(traveled_y, pos[:, 1] + compression, atol=1e-12)
+        # Verify float16 quantization sits right at vanilla's +0.1000..+0.1001 m
+        f16_dy = np.float16(s12_pos[:, 1]).astype(np.float64) - pos[:, 1]
+        self.assertTrue(np.all(np.abs(f16_dy - 0.1) < 2e-4))
+        self.assertTrue(np.all(s12_w == 1.0))
+
+    def test_zero_crush_roles_stay_rigid(self) -> None:
+        roles = np.array(sorted(MF.ZERO_CRUSH_ROLES), dtype=np.int32)
+        pos = np.column_stack(
+            [np.linspace(-0.8, 0.8, len(roles)), np.full(len(roles), 0.6), np.linspace(-1.5, 1.5, len(roles))]
+        )
+        s12_pos, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        np.testing.assert_array_equal(s12_pos, pos)
+
+    def test_front_and_rear_directions(self) -> None:
+        pos = np.array(
+            [
+                [0.0, 0.3, 2.25],  # 35 front bumper
+                [0.6, 0.6, 2.15],  # 50 headlight +x
+                [-0.6, 0.6, 2.15],  # 51 headlight -x
+                [0.0, 0.4, 2.10],  # 37 front structure (pn.z > 0.35)
+                [0.0, 0.3, -2.25],  # 36 rear bumper
+                [0.4, 0.2, -2.20],  # 15 exhaust +x
+                [-0.4, 0.2, -2.20],  # 136 exhaust -x
+            ]
+        )
+        roles = np.array([35, 50, 51, 37, 36, 15, 136], dtype=np.int32)
+        s12_pos, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        dz = s12_pos[:, 2] - pos[:, 2]
+        self.assertTrue(np.all(dz[:4] < -0.1))
+        self.assertTrue(np.all(dz[4:] > 0.05))
+
+    def test_bonnet_arch_and_lip(self) -> None:
+        # Hinge at z=0.8, midpoint at z=1.4, nose lip at z=2.0
+        pos = np.array([[0.0, 0.9, 0.8], [0.0, 0.85, 1.4], [0.0, 0.8, 2.0]])
+        roles = np.array([4, 4, 4], dtype=np.int32)
+        s12_pos, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        d = s12_pos - pos
+        np.testing.assert_allclose(d[0], [0.0, 0.0, 0.0], atol=1e-12)
+        self.assertAlmostEqual(d[1, 1], MF.DEFAULT_CRUSH_PARAMS.bonnet_y * 1.40, places=9)
+        self.assertAlmostEqual(d[2, 2], MF.DEFAULT_CRUSH_PARAMS.bonnet_z * 4.50, places=9)
+        self.assertAlmostEqual(d[2, 1], 0.0, places=9)
+
+    def test_front_wings_outward_flare(self) -> None:
+        pos = np.array(
+            [[0.9, 0.5, 0.8], [0.9, 0.5, 1.4], [0.9, 0.5, 2.0], [-0.9, 0.5, 0.8], [-0.9, 0.5, 1.4], [-0.9, 0.5, 2.0]]
+        )
+        roles = np.array([33, 33, 33, 34, 34, 34], dtype=np.int32)
+        s12_pos, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        d = s12_pos - pos
+        # Left (+x) flares +x, right (-x) flares -x at midpoint; both push -z at nose
+        self.assertGreater(d[1, 0], 0.02)
+        self.assertAlmostEqual(d[1, 0], -d[4, 0], places=12)
+        self.assertLess(d[2, 2], -0.20)
+        self.assertAlmostEqual(d[2, 2], d[5, 2], places=12)
+
+    def test_boot_and_hatch_rear_lip(self) -> None:
+        # Front hinge at z=-1.0, rear lip at z=-2.2
+        pos = np.array([[0.0, 0.9, -1.0], [0.0, 0.85, -2.2], [0.0, 0.9, -1.0], [0.0, 0.85, -2.2]])
+        roles = np.array([5, 5, 124, 124], dtype=np.int32)
+        s12_pos, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        d = s12_pos - pos
+        np.testing.assert_allclose(d[0], [0.0, 0.0, 0.0], atol=1e-12)
+        self.assertGreater(d[1, 1], 0.04)
+        self.assertGreater(d[1, 2], 0.08)
+        np.testing.assert_allclose(d[1], d[3], atol=1e-12)
+
+    def test_chassis_waist_and_end_gating(self) -> None:
+        # Roof (pn.y > 0.35), mid-sill (|pn.z| < 0.5), lower rear (pn.z = -1, pn.y = -1)
+        pos = np.array([[0.0, 1.35, -2.20], [0.9, 0.2, 0.0], [0.9, 0.1, -2.25]])
+        roles = np.array([38, 38, 38], dtype=np.int32)
+        s12_pos, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        d = s12_pos - pos
+        np.testing.assert_allclose(d[0], [0.0, 0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(d[1], [0.0, 0.0, 0.0], atol=1e-12)
+        self.assertGreater(d[2, 2], 0.10)
+
+    def test_degenerate_flat_panel_and_panel_boxes(self) -> None:
+        pos = np.array([[0.0, 0.8, 1.5]])
+        roles = np.array([4], dtype=np.int32)
+        s12_a, _ = MF.synthesize_crush(pos, None, roles, STD_BOX)
+        self.assertTrue(np.isfinite(s12_a).all())
+        pbox = {4: Box((-0.7, 0.7, 0.9), (0.7, 0.9, 2.1))}
+        s12_b, _ = MF.synthesize_crush(pos, None, roles, STD_BOX, panel_boxes=pbox)
+        # z=1.5 is midpoint of [0.9, 2.1] -> peak upward arch
+        self.assertAlmostEqual(s12_b[0, 1] - pos[0, 1], MF.DEFAULT_CRUSH_PARAMS.bonnet_y * 1.40, places=9)
+
+
+class TestSynthesizeDecalUv1(unittest.TestCase):
+    def test_empty_and_validation(self) -> None:
+        uv = MF.synthesize_decal_uv1(np.empty((0, 3)), None, np.empty((0,), dtype=np.int32), STD_BOX)
+        self.assertEqual(uv.shape, (0, 2))
+        with self.assertRaises(ValueError):
+            MF.synthesize_decal_uv1(
+                np.zeros((2, 3)), None, np.zeros(2, dtype=np.int32), STD_BOX, is_plate=np.zeros(3, bool)
+            )
+
+    def test_all_nonlit_roles_disjoint_from_shatter_tile(self) -> None:
+        all_roles = sorted(
+            set(MF.DECAL_ROLE_TILES) | {38, 37, 40, 41, 50, 51, 15, 136, 14, 1, 8, 155, 156, 188, 190, 0}
+        )
+        pts, nrms, roles = [], [], []
+        rng = np.random.default_rng(42)
+        for r in all_roles:
+            p = rng.uniform(STD_BOX.lo, STD_BOX.hi, size=(32, 3))
+            n = rng.normal(size=(32, 3))
+            n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-6)
+            pts.append(p)
+            nrms.append(n)
+            roles.append(np.full(32, r, dtype=np.int32))
+        pos = np.concatenate(pts, axis=0)
+        nrm = np.concatenate(nrms, axis=0)
+        rol = np.concatenate(roles, axis=0)
+        uv = MF.synthesize_decal_uv1(pos, nrm, rol, STD_BOX)
+        self.assertTrue(np.isfinite(uv).all())
+        self.assertTrue((uv >= 0.0).all() and (uv <= 1.0).all())
+        self.assertEqual(int(MF.in_lamp_shatter_tile(uv).sum()), 0)
+
+    def test_left_vs_right_opposite_vertical_sign(self) -> None:
+        # Left (+x) panels use -y (low y -> higher v on bottom/middle strips);
+        # Right (-x) panels use +y (low y -> lower v on top strip).
+        for left_role, right_role in ((33, 34), (31, 32), (54, 55), (52, 53)):
+            pos = np.array(
+                [
+                    [0.9, 0.15, 0.5],
+                    [0.9, 0.80, 0.5],
+                    [-0.9, 0.15, 0.5],
+                    [-0.9, 0.80, 0.5],
+                ]
+            )
+            roles = np.array([left_role, left_role, right_role, right_role], dtype=np.int32)
+            uv = MF.synthesize_decal_uv1(pos, None, roles, STD_BOX)
+            self.assertGreater(uv[0, 1], uv[1, 1], f"left role {left_role} must have dv/dy < 0")
+            self.assertLess(uv[2, 1], uv[3, 1], f"right role {right_role} must have dv/dy > 0")
+
+    def test_door_waist_clamp(self) -> None:
+        # Door with lower sill at y=0.1, beltline at y=0.91 (=0.65*1.4), and window frame at y=1.35.
+        pos = np.array([[0.9, 0.10, 0.0], [0.9, 0.91, 0.0], [0.9, 1.35, 0.0]])
+        roles = np.array([31, 31, 31], dtype=np.int32)
+        uv = MF.synthesize_decal_uv1(pos, None, roles, STD_BOX)
+        v_lo, v_hi = MF.DECAL_ROLE_TILES[31][1]
+        self.assertAlmostEqual(uv[0, 1], v_hi, places=6)
+        self.assertAlmostEqual(uv[1, 1], v_lo, places=6)
+        self.assertAlmostEqual(uv[2, 1], v_lo, places=6)
+
+    def test_chassis_waist_and_normal_gating(self) -> None:
+        pos = np.array(
+            [
+                [0.0, 1.30, 0.0],  # roof (y_rel > 0.65) -> clean
+                [0.9, 1.10, -1.0],  # upper pillar (y_rel > 0.65) -> clean
+                [0.5, 0.20, -1.0],  # floor/underbody (|nx| <= 0.4) -> clean
+                [0.9, 0.15, -1.5],  # lower left rear quarter -> bottom strip
+                [0.9, 0.70, -1.5],  # upper-lower left rear quarter -> bottom strip (smaller v)
+                [-0.9, 0.15, -1.5],  # lower right rear quarter -> top strip
+                [-0.9, 0.70, -1.5],  # upper-lower right rear quarter -> top strip (larger v)
+            ]
+        )
+        nrm = np.array(
+            [
+                [0.0, 1.0, 0.0],
+                [0.9, 0.4, 0.0],
+                [0.1, -0.99, 0.0],
+                [0.95, 0.0, 0.0],
+                [0.95, 0.0, 0.0],
+                [-0.95, 0.0, 0.0],
+                [-0.95, 0.0, 0.0],
+            ]
+        )
+        roles = np.full(len(pos), 38, dtype=np.int32)
+        uv = MF.synthesize_decal_uv1(pos, nrm, roles, STD_BOX)
+        for i in range(3):
+            np.testing.assert_allclose(uv[i], MF.DECAL_CLEAN_UV1, atol=1e-9)
+        self.assertGreater(uv[3, 1], uv[4, 1])  # left: -y
+        self.assertGreaterEqual(uv[4, 1], MF.CHASSIS_SIDE_V_LEFT[0] - 1e-9)
+        self.assertLess(uv[5, 1], uv[6, 1])  # right: +y
+        self.assertLessEqual(uv[6, 1], MF.CHASSIS_SIDE_V_RIGHT[1] + 1e-9)
+
+    def test_lit_lamps_plates_and_glass_routing(self) -> None:
+        pos = np.array(
+            [
+                [0.5, 0.5, 2.2],  # lit headlight
+                [0.8, 0.7, 2.2],  # lit headlight
+                [0.0, 0.3, 2.25],  # front plate on role 35
+                [0.0, 0.9, 1.0],  # glass role 8 (even if lit flag set!)
+                [0.5, 0.5, 2.2],  # unlit bezel on role 50
+            ]
+        )
+        roles = np.array([50, 50, 35, 8, 50], dtype=np.int32)
+        lit = np.array([True, True, False, True, False], dtype=bool)
+        plate = np.array([False, False, True, False, False], dtype=bool)
+        uv = MF.synthesize_decal_uv1(pos, None, roles, STD_BOX, is_lit_lamp=lit, is_plate=plate)
+        self.assertTrue(MF.in_lamp_shatter_tile(uv[:2]).all())
+        np.testing.assert_allclose(uv[2], MF.DECAL_CLEAN_UV1, atol=1e-9)
+        np.testing.assert_allclose(uv[3], MF.DECAL_CLEAN_UV1, atol=1e-9)
+        np.testing.assert_allclose(uv[4], MF.DECAL_CLEAN_UV1, atol=1e-9)
+        self.assertFalse(MF.in_lamp_shatter_tile(uv[2:]).any())
+
+
+class TestFittingAndLoo(unittest.TestCase):
+    def test_synthetic_fit_and_loo_exact_recovery(self) -> None:
+        truth = MF.DEFAULT_CRUSH_PARAMS
+        sizes = [
+            (1.75, 1.25, 4.10),
+            (1.85, 1.35, 4.45),
+            (1.95, 1.45, 4.80),
+            (2.05, 1.65, 5.10),
+            (1.80, 1.30, 4.30),
+            (1.90, 1.40, 4.60),
+            (2.00, 1.50, 4.95),
+            (1.70, 1.20, 3.90),
+        ]
+        # Include 2 pair spool IDs (227, 125) so pair metrics are exercised too
+        sids = [227, 125, 1001, 1002, 1003, 1004, 1005, 1006]
+        samples = [
+            _synthetic_car(sid, f"Car_{i}", sz, truth) for i, (sid, sz) in enumerate(zip(sids, sizes, strict=True))
+        ]
+        fitted = MF.fit_crush_params(samples)
+        for field_name, _ in MF._CRUSH_TERM_AXIS:
+            self.assertAlmostEqual(getattr(fitted, field_name), getattr(truth, field_name), places=10)
+
+        report = MF.run_loo(samples=samples, include_desanne_nn=False)
+        self.assertEqual(report.n_crushable, 8)
+        self.assertEqual(report.n_eval, 8)
+        self.assertEqual(report.n_pairs, 2)
+        self.assertLess(report.loo_146[0], 1e-6)
+        self.assertLess(report.loo_48[0], 1e-6)
+        self.assertLess(report.holdout_48[0], 1e-6)
+        self.assertEqual(report.uv1_shatter_leaks, 0)
+
+    def test_median_fitter_ignores_outlier_car(self) -> None:
+        truth = MF.DEFAULT_CRUSH_PARAMS
+        samples = [_synthetic_car(i, f"Car_{i}", (1.9, 1.4, 4.5), truth) for i in range(1, 10)]
+        samples.append(_synthetic_car(99, "Outlier", (1.9, 1.4, 4.5), truth, scale_override=10.0))
+        fitted = MF.fit_crush_params(samples)
+        for field_name, _ in MF._CRUSH_TERM_AXIS:
+            self.assertAlmostEqual(getattr(fitted, field_name), getattr(truth, field_name), places=10)
+
+    @unittest.skipUnless(VANILLA_SP.is_file(), "requires out/vanilla/Install/dngvehicles.sp")
+    def test_vanilla_strict_loo_and_uv1_parity(self) -> None:
+        report = MF.run_loo(VANILLA_SP, include_desanne_nn=False)
+        self.assertEqual(report.n_crushable, 147)
+        self.assertEqual(report.n_eval, 146)
+        self.assertEqual(report.n_pairs, 48)
+        for field_name, _ in MF._CRUSH_TERM_AXIS:
+            self.assertAlmostEqual(
+                getattr(MF.DEFAULT_CRUSH_PARAMS, field_name),
+                getattr(report.full_params, field_name),
+                places=4,
+                msg=f"DEFAULT_CRUSH_PARAMS.{field_name} drifted from vanilla fleet fit",
+            )
+        # Strict LOO must beat Desanne 266 baseline (114.7 mm on 146, 108.9 mm on 48) by > 20%
+        self.assertLess(report.loo_146[0], 92.0)
+        self.assertLess(report.loo_48[0], 82.0)
+        self.assertLess(report.lmfo_146[0], 92.0)
+        self.assertLess(report.holdout_48[0], 82.0)
+        self.assertEqual(report.uv1_shatter_leaks, 0)
+        self.assertGreater(report.uv1_total_nonlit, 700_000)
+        self.assertLess(report.uv1_role_mae_48[4][0], 0.025)
+        self.assertLess(report.uv1_role_mae_48[35][0], 0.045)
+        self.assertLess(report.uv1_role_mae_48[31][1], 0.025)
+        self.assertTrue(math.isfinite(report.loo_146[1]))
+
+
+if __name__ == "__main__":
+    unittest.main()

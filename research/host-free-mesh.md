@@ -13,10 +13,11 @@ Together, these findings eliminate the two remaining mesh-level donor
 dependencies in `--host-free` mode (`research/host-free.md`):
 
 1. **Licence plate donor geometry (`src/dsfforza/convert/plates.py`):**
-   implemented in this PR (`standard_plates()`, `synthesize_plate_mesh()`,
+   implemented in PR #1130 (`standard_plates()`, `synthesize_plate_mesh()`,
    `plan(..., host=None)`, `apply(..., host=None)`, and `plates plan --host-free`).
-2. **Crush displacement (`s12`) & decal (`UV1`) fields:** exact confirmed-static
-   shader/engine formulas and zero-donor derivation designs ready for the next PR.
+2. **Crush displacement (`s12`) & decal (`UV1`) fields (`src/dsfforza/convert/damage/mesh_fields.py`):**
+   standalone NumPy-vectorized `synthesize_crush()`, `synthesize_decal_uv1()`,
+   `fit_crush_params()`, and strict held-out `run_loo()` verification helper.
 
 ---
 
@@ -234,14 +235,50 @@ float3 vNormalL   = mul((float3x3)g_PanelTransforms[3 * s9.byte0 .. +2], n_crush
      **`+0.1001 m`** median (`p10 = +0.0996`, `p90 = +0.1006`, inboard chassis
      mounts at `0.000 m`).
 
-### 3. Forza source check (confirmed-static)
+### 3. Forza source check & authored-domain evidence for body `s12` (confirmed-static)
 
-FH1 and FM4 vehicle archives (`*.carbin`, `nodamage.xds`) ship **intact geometry
-only**: there is no damaged carbin or per-vertex crush morph stream (section
-tails in `carbin.py` hold packed 10:10:10 tangent/bitangent vectors). Forza
-computes mesh deformation procedurally on the Xbox 360 at impact time. Therefore
-DSF's `s12` target positions are an authored/procedural DSF visual-deformation
-field, not a field readable from Forza files.
+Two sub-fields of `s12` are **100% decodable** from engine/shader maths:
+- **`s12.w = 1.0`:** unread across `0 / 198` `SSIC` `GPCH` vertex shaders
+  (`D3DDECLTYPE_FLOAT16_4` padding; `1,355,704 / 1,355,774 = 99.995%` of vanilla
+  vertices store `1.0`).
+- **Suspension `s12.y` (roles `188..191`):** exact `+1 / 10.0 = +0.10 m` inverse
+  of `Driver.exe 0x008A3746`'s `10.0f` wheel-compression multiplier
+  (`[0x00DD6588]`), quantizing in float16 to `+0.1000..+0.1001 m` (vanilla
+  median `+0.1001 m`).
+
+By contrast, **body panel `s12.xyz` crush targets are an authored domain**
+(`AGENTS.md`, "Authored domains"), backed by positive evidence from both games:
+
+1. **No damaged geometry in Forza:** FH1 and FM4 vehicle archives (`*.carbin`,
+   `nodamage.xds`) ship **intact geometry only** — there is no damaged carbin or
+   per-vertex crush morph stream (section tails in `carbin.py` hold packed
+   10:10:10 tangent/bitangent vectors). Forza computes impact deformation
+   procedurally on the Xbox 360 at runtime.
+2. **No crush-target formula in DSF:** `Driver.exe` and all 55 `GPCH` vertex
+   shaders declaring `dcl_texcoord4` never compute `s12.xyz`; they only evaluate
+   `lerp(p, s12.xyz, fDamage)` from static target positions sculpted offline in
+   3ds Max / Maya and baked into `VXDT`.
+3. **Large artist-sculpted inter-car spread and hand-creased asymmetry:**
+   Even after normalizing by each car's body dimensions `(W, H, L)` across all
+   147 crushable vanilla vehicles (`150` minus the 3 non-crushable trailers
+   `123`, `131`, `289`), per-car crush magnitudes show `CV = 0.45..0.83`:
+   - Front bumper (`35`) `-dz / L`: median `0.0652`, IQR `0.0461..0.0808`,
+     p05..p95 `0.0095..0.1052` (`CV = 0.45`).
+   - Rear bumper (`36`) `+dz / L`: median `0.0253`, IQR `0.0076..0.0383`,
+     p05..p95 `-0.0022..0.0569` (`CV = 0.76`).
+   - Bonnet (`4`) `p90(dy) / H`: median `0.1569`, IQR `0.1135..0.2195`,
+     p05..p95 `0.0318..0.2935` (`CV = 0.48`).
+   - Boot (`5`) `p90(dy) / H`: median `0.0621`, IQR `0.0213..0.1138`,
+     p05..p95 `0.0011..0.1912` (`CV = 0.83`).
+   - Within a **single symmetric panel** on a single vanilla car, left (`+x`) vs
+     right (`-x`) halves have median **`61.2 mm`** (`p90 = 123.8 mm`) mean crush
+     asymmetry on front bumpers and **`28.7 mm`** (`p90 = 67.8 mm`) on bonnets —
+     pure hand-sculpted creases that no formula over intact Forza geometry can
+     produce.
+   - Single-donor transfer inherits that donor's hand-sculpted quirks: Desanne
+     `266`'s boot lid (`role 5`) buckles upward by median `+0.297 m` (`8.5x` the
+     fleet median `+0.035 m`), and its front wings (`33` vs `34`) are sculpted
+     asymmetrically (`p90 |d| = 0.237 m` left vs `0.330 m` right).
 
 ### 4. 150-car vanilla `s12` crush anatomy (confirmed-static)
 
@@ -278,50 +315,70 @@ length `L`, width `W`):
 | `[0.6 .. 0.8]` | `+0.1295`, `-0.0414` | `+0.0290`, `+0.0104` | `-0.0241`, `-0.0424` |
 | `[0.8 .. 1.0]` (nose/tail lip) | `+0.0560`, **`-0.0662`** | **`+0.0422`**, **`+0.0267`** | `-0.0158`, **`-0.0518`** |
 
-### 5. Held-out validation & host-free `s12` derivation design
+### 5. Strict held-out LOO validation & host-free `s12` implementation (`mesh_fields.py`)
 
-Testing a compact zero-donor role-aware analytical crush field directly against
-Desanne `266` role-NN (what `--host-free` uses today via `_remap_donor_s9_by_role`)
-and zero crush across **all 146 held-out crushable vanilla vehicles** and **all
-48 vanilla/Forza pair vehicles**:
+`src/dsfforza/convert/damage/mesh_fields.py` implements the roster-wide
+11-parameter per-role crush model (`CrushParams`, `DEFAULT_CRUSH_PARAMS`,
+`synthesize_crush`, `fit_crush_params`, `run_loo`) with zero per-car exceptions.
 
-| Method | All 146 held-out vanilla cars (median / mean 3D RMSE) | 48 vanilla/Forza pairs (median / mean 3D RMSE) |
-| --- | ---: | ---: |
-| Zero crush (`s12 = pos`) | 165.0 mm / 166.6 mm | 168.3 mm / 169.4 mm |
-| **Desanne `266` role-NN** (current `--host-free`) | 117.4 mm / 145.2 mm | 111.0 mm / 113.3 mm |
-| **Role-aware analytical (0-donor)** | **90.3 mm / 113.8 mm (-23.1%)** | **80.1 mm / 92.3 mm (-27.8%)** |
+To satisfy `AGENTS.md`'s held-out validation rule with **zero leakage**,
+`run_loo()` refits all 11 coefficients from scratch on every fold via per-car
+median closed-form OLS (`fit_crush_params`) strictly on the remaining `N - 1`
+crushable vanilla vehicles (`146` non-`266` crushable cars and all `48`
+vanilla/Forza pairs in `handling_dsf.PAIRS`). We additionally evaluate:
+- **Strict LMFO (leave-one-model-family-out):** excludes all cop/civ/taxi
+  variants sharing the same vanilla model name from the training fold.
+- **Strict 48-pair holdout:** fits exclusively on the `99` non-pair crushable
+  vanilla cars and evaluates on all `48` vanilla/Forza pairs (zero overlap).
 
-Per-role median 3D RMSE on the 48 vanilla/Forza pairs (`Desanne 266` -> `0-donor analytical`):
-- Front bumper `35`: `138.0 -> 111.1 mm` (`-26.9 mm`)
-- Rear bumper `36`: `118.7 -> 104.4 mm` (`-14.3 mm`)
-- Bonnet `4`: `149.6 -> 98.2 mm` (`-51.5 mm`)
-- Boot `5`: `172.6 -> 68.9 mm` (`-103.7 mm`)
-- Hatch/spoiler `124`: `161.0 -> 80.1 mm` (`-80.9 mm`)
-- Front wings `33/34`: `118.9 / 103.4 -> 85.9 / 81.2 mm` (`-32.9 / -22.2 mm`)
-- Headlights `50/51`: `133.3 / 123.3 -> 106.3 / 83.7 mm` (`-27.0 / -39.6 mm`)
-- Front structure `37`: `96.7 -> 77.4 mm` (`-19.3 mm`)
-- Chassis `38`: `55.4 -> 41.8 mm` (`-13.6 mm`)
-- Doors `31/32/54/55`: `22.1 / 19.1 / 38.9 / 28.3 -> 12.9 / 12.1 / 12.3 / 8.6 mm`
-- Glass `8`: `0.4 -> 0.5 mm`
+| Method | All 146 non-266 crushable vanilla cars (median / mean 3D RMSE) | 48 vanilla/Forza pairs (median / mean 3D RMSE) | Beats Desanne `266` |
+| --- | ---: | ---: | ---: |
+| Zero crush (`s12 = pos`) | 165.0 mm / 167.6 mm | 168.3 mm / 169.4 mm | — |
+| **Desanne `266` role-NN** (old `--host-free`) | 114.7 mm / 142.4 mm | 108.9 mm / 110.8 mm | baseline |
+| **Strict LOO (`fit_crush_params`, N-1 cars)** | **90.1 mm / 114.4 mm (-21.4%)** | **79.8 mm / 89.7 mm (-26.7%)** | **114/146 (78.1%), 40/48 (83.3%)** |
+| **Strict LMFO (leave-one-model-family-out)** | **90.1 mm / 114.4 mm** | **79.8 mm / 89.8 mm** | — |
+| **Strict 48-pair holdout (99 non-pair train -> 48 pairs)** | — | **79.2 mm / 89.9 mm** | — |
 
-**Implementation blueprint for the next PR (`damage/crush.py` or `damage/core.py`):**
-1. Compute the car's AABB `(lo, hi)` (`size = (W, H, L)`, normalized `pn ∈ [-1, 1]^3`)
-   directly from the Forza body vertices (zero donor reads).
-2. Evaluate the per-role displacement `delta(pos, role)`:
-   - `35, 50, 51, 14`: `dz = -0.064 * L`
-   - `37`: `dz = -0.060 * L * clamp((pn.z - 0.35) / 0.65, 0, 1)`
-   - `4` (bonnet, local `zf = (z - z_min) / (z_max - z_min)`): `dy = +0.160 * H * sin(pi * zf)`, `dz = -0.066 * L * zf^1.5`
-   - `33, 34` (front wings, local `zf`): `dz = -0.052 * L * zf^1.5`, `dx = +sign(x) * 0.020 * W * sin(pi * zf)`
-   - `36, 15, 136`: `dz = +0.028 * L`
-   - `5, 124` (boot/hatch, local `zf = (z_max - z) / (z_max - z_min)`): `dy = +0.042 * H * zf^1.2`, `dz = +0.027 * L * zf^1.5`
-   - `38` (chassis): `dz = (-0.045 * L * clamp((pn.z - 0.55) / 0.45, 0, 1)^1.5 + 0.024 * L * clamp((-pn.z - 0.60) / 0.40, 0, 1)^1.5) * clamp((0.35 - pn.y) / 0.65, 0, 1)`
-   - `188, 190` (suspension, if present): `dy = +0.10` (`1 / 10.0` canceling `0x008A3746`)
-   - `8, 1, 40, 41, 155, 156, 31, 32, 54, 55`: `delta = (0, 0, 0)` (zero crush on glass, mirrors, hubs, steering; doors keep `0` or optional 4 mm inward dent)
-3. Pass the synthesized `delta` through the existing rigid-panel seam pinning
-   (`_seam_map`, `_pin_map`, `_pin_weight`) so paint seams stay shut under uneven
-   impact gradients, write `s12 = (pos + delta, 1.0)`, and compute `s5[2:4]`
-   normal deltas directly from area-weighted face normal rotation between intact
-   and crushed triangles (already implemented in `damage/core.py`).
+Per-role strict LOO median 3D RMSE (`Desanne 266 role-NN` -> `strict LOO` on 146
+cars and 48 pairs):
+- Front bumper `35`: `146.4 -> 124.6 mm` (`-21.8 mm`) | 48 pairs: `130.8 -> 108.6 mm` (`-22.1 mm`)
+- Rear bumper `36`: `126.6 -> 109.2 mm` (`-17.3 mm`) | 48 pairs: `116.7 -> 109.4 mm` (`-7.3 mm`)
+- Bonnet `4`: `145.8 -> 108.7 mm` (`-37.1 mm`) | 48 pairs: `144.5 -> 99.6 mm` (`-44.9 mm`)
+- Boot `5`: `194.7 -> 80.2 mm` (`-114.5 mm`) | 48 pairs: `172.8 -> 71.4 mm` (`-101.4 mm`)
+- Hatch/spoiler `124`: `136.8 -> 86.1 mm` (`-50.6 mm`) | 48 pairs: `140.1 -> 85.6 mm` (`-54.5 mm`)
+- Front wings `33/34`: `110.4 -> 88.4 mm` (`-22.0 mm`) | 48 pairs: `104.4 -> 82.9 mm` (`-21.5 mm`)
+- Headlights `50/51`: `148.2 -> 106.0 mm` (`-42.2 mm`) | 48 pairs: `127.5 -> 95.3 mm` (`-32.2 mm`)
+- Front structure `37`: `106.7 -> 93.7 mm` (`-13.0 mm`) | 48 pairs: `96.8 -> 75.6 mm` (`-21.2 mm`)
+- Chassis `38`: `58.2 -> 47.2 mm` (`-10.9 mm`) | 48 pairs: `53.6 -> 38.8 mm` (`-14.8 mm`)
+- Doors `31/32/54/55`: `22.6 -> 14.1 mm` (`-8.5 mm`) | 48 pairs: `19.6 -> 13.4 mm` (`-6.1 mm`)
+- Mirrors `40/41`: `48.3 -> 0.6 mm` (`-47.8 mm`) | 48 pairs: `45.7 -> 0.5 mm` (`-45.2 mm`)
+- Glass `8`: `0.4 -> 0.6 mm` | 48 pairs: `0.3 -> 0.5 mm`
+
+All 11 full-fleet `DEFAULT_CRUSH_PARAMS` coefficients (exact output of
+`fit_crush_params` on the 147 crushable vanilla cars) vary by `< 1.5%` across
+all 146 LOO folds (except near-zero `chassis_front_z`, where front structure
+`role 37` owns the front crumple zone):
+
+| Coefficient | Roles | Full-fleet value | LOO fold `min .. max` | Basis |
+| --- | --- | ---: | ---: | --- |
+| `front_z` | `35, 50, 51, 14` | `-0.06046` | `-0.06051 .. -0.06043` | `L` |
+| `front_struct_z` | `37` | `-0.07082` | `-0.07101 .. -0.07053` | `L * clip((pn.z - 0.35) / 0.65, 0, 1)` |
+| `bonnet_y` | `4` | `+0.15261` | `+0.15150 .. +0.15372` | `H * sin(pi * zf)` |
+| `bonnet_z` | `4` | `-0.07249` | `-0.07263 .. -0.07236` | `L * zf^1.5` |
+| `wing_z` | `33, 34` | `-0.06043` | `-0.06101 .. -0.05985` | `L * zf^1.5` |
+| `wing_x` | `33, 34` | `+0.01955` | `+0.01920 .. +0.01990` | `sign(x) * W * sin(pi * zf)` |
+| `rear_z` | `36, 15, 136` | `+0.02154` | `+0.02129 .. +0.02179` | `L` |
+| `boot_y` | `5, 124` | `+0.04413` | `+0.04351 .. +0.04426` | `H * zf^1.2` |
+| `boot_z` | `5, 124` | `+0.02827` | `+0.02776 .. +0.02859` | `L * zf^1.5` |
+| `chassis_front_z` | `38` | `-0.00301` | `-0.00369 .. -0.00285` | `L * clip((pn.z - 0.55) / 0.45, 0, 1)^1.5 * wy` |
+| `chassis_rear_z` | `38` | `+0.04311` | `+0.04307 .. +0.04323` | `L * clip((-pn.z - 0.60) / 0.40, 0, 1)^1.5 * wy` |
+
+Plus the two decodable constants: `188..191` suspension `dy = +1/10 = +0.10 m`
+(`Driver.exe 0x008A3746`) and `s12.w = 1.0` (`0/198` shaders read `.w`). Rigid
+roles (`8, 1, 40, 41, 155, 156, 31, 32, 54, 55, 52, 53`) receive exact zero
+displacement (`delta = 0`). When wired into `damage/plan.py` in the next
+integration PR, `s12` passes through the existing seam pinning (`_seam_map`,
+`_pin_map`, `_pin_weight`) and area-weighted `s5[2:4]` normal-delta rotation.
 
 ---
 
@@ -433,37 +490,53 @@ middle panels with `-y` (low `y` -> `v = 0.96` / `0.79`) puts heavy road dirt
 (`A ≈ 54..67`) along the lower sills/rockers near the ground on **both** sides
 of the car and keeps the upper beltline clean (`A ≈ 12..16`).
 
-### 4. Held-out validation & host-free `UV1` synthesis blueprint
+### 4. Held-out validation & host-free `UV1` implementation (`mesh_fields.py`)
 
-Validating the pure zero-donor per-role planar projector across all **146
-held-out vanilla vehicles** and **48 vanilla/Forza pairs**:
+`synthesize_decal_uv1()` in `src/dsfforza/convert/damage/mesh_fields.py`
+implements the pure zero-donor per-role planar projector across all **146
+non-266 crushable vanilla vehicles**, all **48 vanilla/Forza pairs**, and all
+**721 / 721 cached FH1 + FM4 cars**:
 
-- **Broken-lamp shatter-tile leaks on non-lit vertices:** **`0 / 415,514 (0.000%)`**
-  (structurally impossible by construction — resolves #916 completely in host-free
-  mode without even needing a bitmap filter!).
-- **Per-role UV1 MAE across all 146 vanilla cars (48 pairs in parentheses):**
+- **Broken-lamp shatter-tile leaks on non-lit vertices:**
+  - Vanilla 146 cars: **`0 / 749,540 (0.000%)`**
+  - Cached 721 FH1+FM4 cars: **`0 / 35,190,676 (0.000%)`**
+  (structurally impossible by construction — every non-lit tile in
+  `DECAL_ROLE_TILES`, the waist-gated chassis strips, and `DECAL_CLEAN_UV1` are
+  mathematically disjoint from `_LAMP_SHATTER_TILE_U/V`, resolving #916
+  completely in host-free mode without a bitmap filter!).
+- **Per-role median `UV1` MAE across all 146 vanilla cars (48 pairs in parentheses),
+  with beltline clamping on side doors (`y_hi = min(panel_y_max, lo_y + 0.65 * H)`):**
   - Bonnet `4`: `|du| = 0.017, |dv| = 0.012` (`0.019, 0.013`)
   - Front bumper `35`: `|du| = 0.038, |dv| = 0.033` (`0.034, 0.031`)
-  - Rear bumper `36`: `|du| = 0.051, |dv| = 0.017` (`0.040, 0.015`)
-  - Boot `5`: `|du| = 0.042, |dv| = 0.016` (`0.042, 0.016`)
-  - Front wings `33/34`: `|du| = 0.035 / 0.034, |dv| = 0.051 / 0.049`
-  - Front doors `31/32`: `|du| = 0.028 / 0.030, |dv| = 0.057 / 0.061`
+  - Rear bumper `36`: `|du| = 0.051, |dv| = 0.018` (`0.040, 0.018`)
+  - Boot `5`: `|du| = 0.044, |dv| = 0.015` (`0.050, 0.014`)
+  - Front wings `33/34`: `|du| = 0.024 / 0.023, |dv| = 0.031 / 0.028` (`0.024 / 0.025, 0.032 / 0.032`)
+  - Front doors `31/32`: `|du| = 0.014 / 0.014, |dv| = 0.016 / 0.017` (`0.015 / 0.017, 0.015 / 0.013`)
+- **721-car cached FH1+FM4 roster sweep (`36,131,477` vertices across `721 / 721` cars):**
+  - `0` errors, `0` NaNs/Infs, `0` `UV1` out of `[0, 1]`, `0` bad `s12.w` (`1.0`),
+    `0` non-lit shatter-tile leaks (`0 / 35,190,676`), glass rigid & clean,
+    licence plates clean (`(0.9836, 0.0119)`), suspension exact `+0.10 m`
+    (`+0.1000..+0.1001 m` in float16).
+  - Vectorized NumPy runtime: **`14.58 ms/car`** (`synthesize_crush`) and
+    **`10.38 ms/car`** (`synthesize_decal_uv1`).
 
-**Implementation blueprint for the next PR (`damage/uv_synth.py`):**
-1. No donor `Uv1Field` lookup, no `Grid` nearest-triangle queries, and no
-   `_split_seams` chart-repair hacks needed (each panel role maps smoothly and
-   continuously inside its own single atlas tile, so triangles never straddle
-   two charts!).
-2. Route every stride-32 vertex strictly by `(is_lit_lamp, role, normal, y_rel)`:
-   - If `s9.byte2 > 0` (lit lamp): project onto the bordered broken-lamp shatter
-     tile `u ∈ [0.626, 0.669], v ∈ [0.264, 0.423]`.
-   - Else if `role in (37, 40, 41, 1, 155, 156)` or `is_plate` or
-     (`role == 38` and (`y_rel > 0.65` or `|nx| <= 0.4`)): assign
-     `PLATE_CLEAN_UV1 = (0.9836, 0.0119)` (roof, pillars, upper cabin, underbody,
-     front structure, mirrors, plates stay unscratched!).
-   - Else project linearly from the panel's bounding box (or car's longitudinal
-     `z_rel` for role-38 lower sides) into that role's exact atlas tile from the
-     table above.
-3. Combine with Part B's zero-donor `s12` + `s5` synthesis to remove
-   `_remap_donor_s9_by_role` and all donor `MODL` vertex-buffer reads from
-   `--host-free` mode completely.
+**Routing rules implemented in `synthesize_decal_uv1()`:**
+1. No donor `Uv1Field` lookup and no `Grid` nearest-triangle queries; each
+   primary panel role maps smoothly and continuously inside its own single atlas
+   tile.
+2. Every vertex routes strictly by `(is_plate, is_lit_lamp, role, normal, y_rel)`:
+   - If `is_plate` or `role == 8` (glass): `DECAL_CLEAN_UV1 = (0.9836, 0.0119)`.
+   - Else if `is_lit_lamp` (`s9.byte2 > 0`): project `(+x, -y)` onto the
+     bordered broken-lamp shatter tile `u ∈ [0.626, 0.669], v ∈ [0.264, 0.423]`.
+   - Else if `role in DECAL_ROLE_TILES`: project linearly onto that role's atlas
+     tile (with beltline clamping at `lo_y + 0.65 * H` on side-strip roles so
+     door window frames never compress lower door paint).
+   - Else if `role == 38` and `y_rel <= 0.65` and `|nx| > 0.4`: project onto the
+     left (`v = 0.807..0.955`, `-y`) or right (`v = 0.461..0.614`, `+y`) side
+     strip along `z_rel` (`u = 0.045..0.940`).
+   - Else (roof, pillars, upper cabin, underbody, front structure `37`, mirrors
+     `40/41`, unlit bezels `50/51`, exhausts `15/136`, hubs `155/156`, steering
+     `1`, suspension `188..191`): `DECAL_CLEAN_UV1 = (0.9836, 0.0119)`.
+3. Ready for the next integration PR to wire `synthesize_crush` and
+   `synthesize_decal_uv1` into `damage/hierarchy_gen.py` + `damage/plan.py` +
+   `conversion.py` and remove `_remap_donor_s9_by_role` from `--host-free` mode.
