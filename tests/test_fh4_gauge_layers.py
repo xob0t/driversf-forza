@@ -1,5 +1,6 @@
 """Literal gauge-layer controls with synthetic premultiplied swatches."""
 
+import math
 import unittest
 from io import BytesIO
 from unittest.mock import patch
@@ -1882,3 +1883,286 @@ class Part4Dx11AndAnalogGearTests(unittest.TestCase):
             rows = set(range(b0, b1))
             self.assertFalse(occ & rows)
             occ |= rows
+
+
+class Part5aBoundedCullFracRectAndCoarseDerivTests(unittest.TestCase):
+    def setUp(self):
+        self.font = _dg2_synthetic_font()
+        self.mono = _slanted_mono_font("DG5_QuartzMS", slant=0.0, advance=0.625)
+
+    def _make_sub(self, xy: np.ndarray, ix: np.ndarray):
+        zero = (0.0, 0.0, 0.0)
+        sec = carbin.Section("dash", zero, zero, zero)
+        sec.lod0_vertices = [carbin.Vertex((float(x) * 1e-3, float(y) * 1e-3, 0.5), (), (), zero) for x, y in xy]
+        sub = carbin.SubSection("interior", 0, 4, (), ix.ravel().tolist())
+        sec.subsections.append(sub)
+        uv = (xy - (0, 720)) / (1280, -720)
+        return sec, sub, uv
+
+    def _find_gear_page(self, extra_children: str, *, fonts=None):
+        xy = np.array([[590.0, 334.0], [690.0, 334.0], [690.0, 422.0], [590.0, 422.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_sub(xy, ix)
+        children = f"""
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" Text="{{Binding Gear}}"
+                FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                Canvas.Left="610" Canvas.Top="346" Width="60" FontSize="56"/>
+            {extra_children}
+        """
+        page = _page(children, background="Black")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            return gauges.find({}, archive, "Test", [("dash", sub, uv, ix)], font=self.font if fonts is None else fonts)
+
+    def test_bounded_off_crop_right_and_center_text_culling(self):
+        # Crop x is roughly [588, 692], y is [332, 424].
+        # 1. Right-aligned bounded bindings strictly to the RIGHT of the crop are safely culled:
+        #    max_adv = 0.525, sz = 40, sx = 1.0 -> Speed (4 chars) span = 84, pad_x = 21.5 -> lo_x = 1000+100-84-21.5 = 994.5 >= 692.
+        for binding in (
+            "{Binding Speed}",
+            "{Binding Time}",
+            "{Binding BoostText}",
+            "{Binding ExternalTemp}",
+            "{Binding TripMeter}",
+            "{Binding Odometer}",
+            "{Binding Gear}",
+        ):
+            tb = (
+                f'<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{binding}" FontFamily="DG2_LCD" '
+                'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" Width="100" FontSize="40"/>'
+            )
+            self.assertIsNotNone(self._find_gear_page(tb), binding)
+
+        # 2. Center-aligned bounded binding strictly to the left or right of the crop is safely culled.
+        for cx in (200, 1000):
+            tb = (
+                f'<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{{Binding Speed}}" FontFamily="DG2_LCD" '
+                f'TextAlignment="Center" Canvas.Left="{cx}" Canvas.Top="350" Width="80" FontSize="40"/>'
+            )
+            self.assertIsNotNone(self._find_gear_page(tb), f"Center cx={cx}")
+
+        # 3. Conservative non-cull: Right-aligned text with bx0 > nx1 (720 > 692) whose worst-case span
+        #    overflows LEFT past Canvas.Left into the crop must NOT be culled!
+        #    Odometer (11 chars) * 0.525 * 40 = 231; bx1 = 720 + 60 = 780 -> lo_x = 780 - 231 - 21.5 = 527.5 < 692.
+        overflow_right = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Odometer}" FontFamily="DG2_LCD" '
+            'TextAlignment="Right" Canvas.Left="720" Canvas.Top="350" Width="60" FontSize="40"/>'
+        )
+        self.assertIsNone(self._find_gear_page(overflow_right))
+
+        # 4. Conservative non-cull: Center-aligned text whose worst-case half-span enters the crop must NOT be culled.
+        #    mid_x = 730, Speed (4 chars) * 0.525 * 40 = 84 -> half=42, pad_x=21.5 -> lo_x = 730 - 63.5 = 666.5 < 692.
+        center_overlap = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG2_LCD" '
+            'TextAlignment="Center" Canvas.Left="700" Canvas.Top="350" Width="60" FontSize="40"/>'
+        )
+        self.assertIsNone(self._find_gear_page(center_overlap))
+
+        # 5. Conservative non-cull: unknown/unbounded binding, unloaded font, or omitted Width (w==0).
+        unknown_binding = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding CurLapTime}" FontFamily="DG2_LCD" '
+            'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" Width="100" FontSize="40"/>'
+        )
+        self.assertIsNone(self._find_gear_page(unknown_binding))
+
+        unloaded_font = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG1_Arial" '
+            'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" Width="100" FontSize="40"/>'
+        )
+        self.assertIsNone(self._find_gear_page(unloaded_font, fonts={"DG2_LCD": self.font}))
+
+        no_width = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG2_LCD" '
+            'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" FontSize="40"/>'
+        )
+        self.assertIsNone(self._find_gear_page(no_width))
+
+        # 6. Positive kerning widens worst-case span and prevents false culling when it enters crop.
+        #    Right-aligned Speed (4 chars) at Left=800, W=80 (bx1=880), sz=40:
+        #    Without pos kern: span=84, pad_x=21.5 -> lo_x=774.5 >= 692 (culled).
+        #    With max_pos_kern=1.0: span=(4*0.525 + 3*1.0)*40 = 204 -> lo_x=654.5 < 692 (NOT culled).
+        kern_font = gauges._Font("DG2_LCD", self.font.ascent, self.font.glyphs, set(), max_pos_kern=1.0)
+        near_right = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG2_LCD" '
+            'TextAlignment="Right" Canvas.Left="800" Canvas.Top="350" Width="80" FontSize="40"/>'
+        )
+        self.assertIsNotNone(self._find_gear_page(near_right, fonts={"DG2_LCD": self.font}))
+        self.assertIsNone(self._find_gear_page(near_right, fonts={"DG2_LCD": kern_font}))
+
+    def test_fractional_rectangle_enabled_for_gear_and_speed_islands(self):
+        # 1. {Binding Gear} island with fractional Rectangle top edge (like MCL_650S_15 y=236.667).
+        #    Root bg is #FF2F2F2F (47); Black rect starts at Canvas.Top=335.667 -> at 0.5x scale y=167.8335.
+        xy = np.array([[590.0, 334.0], [690.0, 334.0], [690.0, 422.0], [590.0, 422.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_sub(xy, ix)
+        children = """
+            <Rectangle x:Name="Gear_BG" Fill="Black" Canvas.Left="580" Canvas.Top="335.667" Width="120" Height="100"/>
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" Text="{Binding Gear}"
+                FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                Canvas.Left="610" Canvas.Top="346" Width="60" FontSize="56"/>
+        """
+        page = _page(children, background="#FF2F2F2F")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            panel = gauges.find({}, archive, "Test", [("dash", sub, uv, ix)], font=self.font)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.gear)
+        # Verify fractional AA blend on the top edge row (neither pure 47 nor pure 0).
+        col0 = panel.gear.tiles[0][:, 0, 0]
+        self.assertTrue(((col0 > 0) & (col0 < 47)).any())
+
+        # 2. {Binding Speed} island with fractional Rectangle inside crop (like POR_CarreraGT_03).
+        s_xy = np.array([[258.0, 486.0], [498.0, 486.0], [498.0, 558.0], [258.0, 558.0]], dtype=float)
+        s_sec, s_sub, s_uv = self._make_sub(s_xy, ix)
+        s_res = '<f:DigitalGaugeConfig xmlns:f="clr-namespace:ForzaUI" x:Key="Cfg" UseMPH="False"/>'
+        s_children = """
+            <Rectangle x:Name="BG_Speed" Fill="Black" Canvas.Left="269.75" Canvas.Top="476.671" Width="215" Height="90"/>
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Speed" Text="{Binding Speed}"
+                FontFamily="DG5_QuartzMS" Foreground="White" TextAlignment="Right"
+                Canvas.Left="265" Canvas.Top="488" Width="210" FontSize="64"/>
+        """
+        s_page = _page(s_children, resources=s_res, background="#FF3B3B3B")
+        s_page.find("{*}Canvas").set("Width", "1280")
+        s_page.find("{*}Canvas").set("Height", "720")
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(s_page))
+            s_panel = gauges.find({}, archive, "Test", [("dash", s_sub, s_uv, ix)], font=self.mono)
+        self.assertIsNotNone(s_panel)
+        self.assertIsNotNone(s_panel.speed)
+        self.assertFalse(s_panel.speed.use_mph)
+        self.assertEqual(s_panel.provides({"dash": s_sec}), ("speed",))
+        # Left edge at x=269.75 produces fractional AA pixel between 0 and 59 on complement buffer.
+        row_mid = s_panel.speed.comp_pixels[s_panel.speed.comp_pixels.shape[0] // 2, :, 0]
+        self.assertTrue(((row_mid > 0) & (row_mid < 59)).any())
+
+    def test_loop_blinn_coarse_2x2_pixel_quad_derivatives(self):
+        # Curved Loop-Blinn triangle (u in [0, 1], v in [0, 1], sign = -1) where d = -(v - u^2) is quadratic.
+        # On a quadratic field, DX11 deriv_rtx_coarse / deriv_rty_coarse (PS 0x56c9970 / 0x576a950)
+        # evaluate 2x2 finite differences anchored at render-target (x_rt & ~1, y_rt & ~1),
+        # differing from analytic point gradients and remaining invariant to crop origin (x0, y0).
+        tri = np.array(
+            [
+                [-0.5, 0.0, 0.0, 0.0],
+                [-1.5, 0.0, 1.0, 0.0],
+                [-1.5, 1.0, 1.0, 1.0],
+            ],
+            dtype=float,
+        )
+        font = gauges._Font("Moire", 1.0, {"0": gauges._Glyph(1.0, tri[None, ...])}, set())
+        cov_a = gauges._vfont_coverage(
+            font,
+            "0",
+            (10, 10, 30, 30),
+            left=10.0,
+            top=10.0,
+            width=20.0,
+            size=16.0,
+            align="Center",
+            scale_x=1.0,
+            opacity=1.0,
+            scale=1.0,
+        )
+        # Shifted crop origin by an ODD offset (11, 11) must give bit-identical coverage on overlapping
+        # render-target coordinates [12..28) x [12..28) because quads align to render-target (x_rt & ~1, y_rt & ~1).
+        cov_b = gauges._vfont_coverage(
+            font,
+            "0",
+            (11, 11, 29, 29),
+            left=10.0,
+            top=10.0,
+            width=20.0,
+            size=16.0,
+            align="Center",
+            scale_x=1.0,
+            opacity=1.0,
+            scale=1.0,
+        )
+        np.testing.assert_array_equal(cov_a[2:18, 2:18], cov_b[1:17, 1:17])
+
+        # Verify exact match against manual 2x2 coarse finite differences on an interior partial pixel,
+        # and confirm it differs from analytic point gradient on the quadratic curve.
+        canvas_x, canvas_y, u, v, sign = gauges._vfont_glyph_xy(
+            font, "0", left=10.0, top=10.0, width=20.0, size=16.0, align="Center", scale_x=1.0
+        )
+        xy = np.stack((canvas_x[0], canvas_y[0]), axis=-1)
+        inv = np.linalg.inv(xy[:2] - xy[2])
+        du, dv, ds = u[0, :2] - u[0, 2], v[0, :2] - v[0, 2], sign[0, :2] - sign[0, 2]
+
+        def eval_d(x_rt: int, y_rt: int) -> float:
+            w = (np.array([x_rt + 0.5, y_rt + 0.5]) - xy[2]) @ inv
+            return float(((w @ dv + v[0, 2]) - (w @ du + u[0, 2]) ** 2) * (w @ ds + sign[0, 2]))
+
+        found_diff_from_analytic = False
+        for y_rt in range(12, 28):
+            for x_rt in range(12, 28):
+                val = cov_a[y_rt - 10, x_rt - 10]
+                if not (0.05 < val < 0.95):
+                    continue
+                qx, qy = x_rt & ~1, y_rt & ~1
+                d_cur = eval_d(x_rt, y_rt)
+                ddx_c = eval_d(qx + 1, qy) - eval_d(qx, qy)
+                ddy_c = eval_d(qx, qy + 1) - eval_d(qx, qy)
+                expected = float(np.clip(0.5 + d_cur / math.hypot(ddx_c, ddy_c), 0.0, 1.0))
+                self.assertAlmostEqual(val, expected, places=12)
+                # Analytic gradient at (x_rt, y_rt)
+                w = (np.array([x_rt + 0.5, y_rt + 0.5]) - xy[2]) @ inv
+                uu = float(w @ du + u[0, 2])
+                gu, gv = inv @ du, inv @ dv
+                gd_ana = (gv - 2.0 * uu * gu) * (-1.0)
+                ana = float(np.clip(0.5 + d_cur / float(np.linalg.norm(gd_ana)), 0.0, 1.0))
+                if abs(val - ana) > 1e-3:
+                    found_diff_from_analytic = True
+        self.assertTrue(found_diff_from_analytic)
+
+    def test_dual_binding_gear_islands_pack_into_disjoint_bc3_columns(self):
+        # Two disjoint {Binding Gear} islands on the same page (like FOR_FiestaSTRX43_15)
+        # must both be packed right-to-left into disjoint BC3 columns instead of dropping as ambiguous.
+        xy = np.array(
+            [
+                # Island 0: x in [414, 488], y in [154, 246]
+                [414.0, 154.0],
+                [488.0, 154.0],
+                [488.0, 246.0],
+                [414.0, 246.0],
+                # Island 1: x in [1146, 1210], y in [38, 128]
+                [1146.0, 38.0],
+                [1210.0, 38.0],
+                [1210.0, 128.0],
+                [1146.0, 128.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        sec, sub, uv = self._make_sub(xy, ix)
+        children = """
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear" Text="{Binding Gear}"
+                FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                Canvas.Left="410" Canvas.Top="162" Width="80" FontSize="60"/>
+            <f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" x:Name="Text_Gear_2" Text="{Binding Gear}"
+                FontFamily="DG2_LCD" Foreground="White" TextAlignment="Center"
+                Canvas.Left="1140" Canvas.Top="46" Width="76" FontSize="60"/>
+        """
+        page = _page(children, background="Black")
+        page.find("{*}Canvas").set("Width", "1280")
+        page.find("{*}Canvas").set("Height", "720")
+        with ZipFile(BytesIO(), "w") as archive:
+            archive.writestr("UI/Test.xaml", ElementTree.tostring(page))
+            panel = gauges.find({}, archive, "Test", [("dash", sub, uv, ix)], font=self.font)
+        self.assertIsNotNone(panel)
+        self.assertEqual(len(panel.gears), 2)
+        g0, g1 = panel.gears
+        # Strictly disjoint atlas columns packed right-to-left.
+        self.assertEqual(g0.col_x + g0.col_w, 512)
+        self.assertEqual(g1.col_x + g1.col_w, g0.col_x)
+        fit = panel.bind(
+            CockpitFit(None, {}, (), (), "", {}, {}, {}),
+            cull_sections([sec], {(0, 0): {0, 1, 2, 3}}),
+            vo3d_data=_fake_vo3d(6),
+        )
+        self.assertEqual(fit.digital_displays["gear"], 2)
+        self.assertEqual(len(fit.digital_displays["gear_islands"]), 2)
+        self.assertEqual([q.slot for q in fit.digital_plan.quads], [digital_dash.GEAR, digital_dash.GEAR])

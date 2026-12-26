@@ -64,7 +64,26 @@ _DG_ALL_FAMILIES = frozenset(_ALL_DG_VFONTS)
 # Max vertical glyph extent below Canvas.Top across all 5 FH4 DG .vfont files
 # (DG4_PF_Ronda_Seven.vfont: ascent 1.375 - min_y -0.253 = 1.628 em; min top is +0.011 em).
 _DG_MAX_BOT_EM = 1.63
-_DG_MAX_OVERHANG_EM = 0.5  # max |x| - 0.5 - advance across DG1..DG5 glyphs
+_DG_MAX_OVERHANG_EM = 0.5  # max |x| - 0.5 - advance across DG1..DG5 glyphs (measured <= 0.060 em)
+# Provable worst-case character counts for bounded FH4 DigitalGaugeViewModel bindings,
+# derived from DigitalGaugeConfig ranges across all 485 FH4 XAMLs, ForzaHorizon4.exe
+# 0x505fc28 ("{0}:{1}"), and the 23-glyph DG1..DG5 .vfont charset (no AM/PM letters):
+#   Gear: MaxGear <= 10 across all XAMLs -> 2 chars (R/N/P/D/1..10)
+#   Speed: integer mph or km/h -> 4 chars (<= 9999)
+#   Time: "{0}:{1}" HH:MM -> 5 chars
+#   BoostText: MinBoost/MaxBoost in [-11, 60] -> 6 chars (e.g. "-99.99")
+#   ExternalTemp: "-99.9°" -> 6 chars
+#   TripMeter: "000.0" (MAZ_RX7_97) -> 9 chars (<= 999,999.9)
+#   Odometer: "000,663.7" (MAZ_RX7_97) -> 11 chars (<= 9,999,999.9)
+_BINDING_MAX_CHARS = {
+    "{Binding Gear}": 2,
+    "{Binding Speed}": 4,
+    "{Binding Time}": 5,
+    "{Binding BoostText}": 6,
+    "{Binding ExternalTemp}": 6,
+    "{Binding TripMeter}": 9,
+    "{Binding Odometer}": 11,
+}
 _STYLE_REF = re.compile(r"StaticResource\s+([^}]+)")
 _TARGET_REF = re.compile(r"StaticResource\s+([^}]+)")
 
@@ -81,6 +100,7 @@ class _Font:
     ascent: float
     glyphs: dict[str, _Glyph]
     pairs: set[str]
+    max_pos_kern: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -272,8 +292,12 @@ def read_vfont(header: bytes, page: bytes) -> _Font:
         glyphs[chr(code)] = _Glyph(advance, triangles)
     if cursor != len(page):
         raise ValueError("Unexpected glyph page tail")
-    kern = {chr(a) + chr(b) for a, b, _ in struct.iter_unpack("<IIf", header[end:-12])}
-    return _Font(family, ascent, glyphs, kern)
+    kern_records = list(struct.iter_unpack("<IIf", header[end:-12]))
+    if any(not math.isfinite(val) for _, _, val in kern_records):
+        raise ValueError("Invalid kerning value")
+    kern = {chr(a) + chr(b) for a, b, _ in kern_records}
+    max_pos_kern = max((val for _, _, val in kern_records if val > 0.0), default=0.0)
+    return _Font(family, ascent, glyphs, kern, max_pos_kern)
 
 
 @functools.lru_cache(maxsize=4)
@@ -384,15 +408,22 @@ def _vfont_coverage(
         uu = weights @ du + u[ti, 2]
         vv = weights @ dv + v[ti, 2]
         ss = weights @ ds + sign[ti, 2]
-        # PS 0x56c9970 / 0x576a950: d = (v - u^2) * s, alpha = saturate(0.5 + d / |grad(d)|).
+        # PS 0x56c9970 / 0x5769a00 / 0x576a950: Loop-Blinn distance (v - u^2) * s with
+        # DX11 2x2 hardware pixel-quad coarse finite differences at (x_rt & ~1, y_rt & ~1).
         gu = inv @ du
         gv = inv @ dv
         gs = inv @ ds
-        gd = (gv[None, None, :] - 2.0 * uu[..., None] * gu[None, None, :]) * ss[..., None] + (vv - uu * uu)[
-            ..., None
-        ] * gs[None, None, :]
-        length = np.linalg.norm(gd, axis=-1)
         dist = (vv - uu * uu) * ss
+        qx = ((xx + x0) & ~1) - x0
+        qy = ((yy + y0) & ~1) - y0
+        w00 = (np.stack((qx, qy), axis=-1) + 0.5 - xy[2]) @ inv
+        u00 = w00 @ du + u[ti, 2]
+        v00 = w00 @ dv + v[ti, 2]
+        s00 = w00 @ ds + sign[ti, 2]
+        d00 = (v00 - u00 * u00) * s00
+        d10 = ((v00 + gv[0]) - (u00 + gu[0]) ** 2) * (s00 + gs[0])
+        d01 = ((v00 + gv[1]) - (u00 + gu[1]) ** 2) * (s00 + gs[1])
+        length = np.hypot(d10 - d00, d01 - d00)
         alpha = np.where(
             length > 0, np.clip(0.5 + dist / np.where(length > 0, length, 1.0), 0.0, 1.0), (dist > 0).astype(float)
         )
@@ -1121,7 +1152,7 @@ def _text_outside_crop(
     return align == "Left" and bx0 - pad_x >= nx1
 
 
-def _literal_text_outside_crop(
+def _bounded_text_outside_crop(
     text: str,
     font: _Font | None,
     left: float,
@@ -1135,19 +1166,22 @@ def _literal_text_outside_crop(
     rto_centre: bool,
     vert_extent: float,
 ) -> bool:
-    """Exact horizontal bound for a literal (non-binding) string using `.vfont` glyph advances."""
-    if (
-        font is None
-        or text.startswith("{Binding ")
-        or abs(skew_x) >= 89.0
-        or ((sx != 1.0 or skew_x != 0.0) and not rto_centre)
-    ):
+    """Provable horizontal bound for literal or bounded-binding text using `.vfont` glyph advances."""
+    if font is None or abs(skew_x) >= 89.0 or ((sx != 1.0 or skew_x != 0.0) and not rto_centre):
         return False
-    if not all(ch in font.glyphs for ch in text):
-        return False
-    span = sum(font.glyphs[ch].advance for ch in text) * sz
+    if text.startswith("{Binding "):
+        max_chars = _BINDING_MAX_CHARS.get(text)
+        if max_chars is None or not font.glyphs:
+            return False
+        max_adv = max(g.advance for g in font.glyphs.values())
+        span = (max_chars * max_adv + max(0, max_chars - 1) * font.max_pos_kern) * sz
+    else:
+        if not all(ch in font.glyphs for ch in text):
+            return False
+        span = (sum(font.glyphs[ch].advance for ch in text) + max(0, len(text) - 1) * font.max_pos_kern) * sz
     mid_x = left + w / 2.0
-    pad_x = _DG_MAX_OVERHANG_EM * sz * sx + abs(math.tan(math.radians(skew_x))) * vert_extent
+    # Overhang + local round() pen shift (<= 0.5 * sx) + 1-px AA margin + skew shear.
+    pad_x = _DG_MAX_OVERHANG_EM * sz * sx + 0.5 * sx + 1.0 + abs(math.tan(math.radians(skew_x))) * vert_extent
     if align == "Right":
         lo_x, hi_x = mid_x + sx * (w / 2.0 - span) - pad_x, mid_x + sx * (w / 2.0) + pad_x
     elif align == "Center":
@@ -1205,7 +1239,7 @@ def _text_node_outside_crop(node: ET.Element, px: float, py: float, st: _GearEva
     rto_c = _is_centre_origin(rto)
     if _text_outside_crop(ff, left, top, w, sz, align, sx, skew_x, st.box_n, rto_centre=rto_c, vert_extent=h_max):
         return True
-    return _literal_text_outside_crop(
+    return _bounded_text_outside_crop(
         node.get("Text", ""),
         st.all_fonts.get(ff or ""),
         left,
@@ -1422,8 +1456,6 @@ def _fill_rect_pixels(
     bounds: tuple[float, float, float, float],
     clipped: tuple[float, float, float, float],
     op: float,
-    *,
-    is_ag: bool,
 ) -> bool:
     ox, oy, x_end, y_end = st.crop_s
     ex0, ey0, ex1, ey1 = clipped
@@ -1434,8 +1466,6 @@ def _fill_rect_pixels(
         return False
     se = [v * st.scale for v in (ex0, ey0, ex1, ey1)]
     if any(abs(v - round(v)) > 1e-6 for v in se):
-        if not is_ag:
-            return False
         _composite_dx11_rect(st.rgb, col, bounds, st.crop_s, st.scale, op)
         return True
     ix0, iy0, ix1, iy1 = (int(round(v)) for v in se)
@@ -1484,7 +1514,7 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
         return True
     if has_stroke and (not math.isfinite(sw := float(node.get("StrokeThickness", 1.0))) or sw != 0.0):
         return False
-    return _fill_rect_pixels(st, col, bounds, clipped, op, is_ag=is_ag)
+    return _fill_rect_pixels(st, col, bounds, clipped, op)
 
 
 def _composite_dx11_image(
@@ -2915,6 +2945,24 @@ def _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, r
     return speed_hit
 
 
+def _pack_gear_islands(matched: list, other: list, min_x: int) -> tuple[list[_GearIsland], list]:
+    right_x = _SIZE
+    hits: list[_GearIsland] = []
+    remaining = list(other)
+    for item, gdata in matched:
+        section, sub, selected, xy, sel_tris = item
+        font_family, scale, (ox, oy, col_w), cells, tiles = gdata
+        col_x = right_x - col_w
+        if col_x < min_x:
+            remaining.append(item)
+            continue
+        used = np.unique(sel_tris)
+        g_uv = np.column_stack(((xy[used, 0] * scale - ox + col_x) / _SIZE, (xy[used, 1] * scale - oy) / _SIZE))
+        hits.append(_GearIsland(section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family))
+        right_x = col_x
+    return hits, remaining
+
+
 def _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static_hit) -> tuple[list[_GearIsland], list]:
     analog_gear = _parse_analog_gear(page)
     if analog_gear is None:
@@ -2939,21 +2987,7 @@ def _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static
             alt = _analog_gear_island(page, resolve, fonts, all_fonts, analog_gear, xy, sel_tris, max_scale=0.5)
             rescaled.append((item, alt if alt is not None else gdata))
         matched = rescaled
-    right_x = _SIZE
-    hits: list[_GearIsland] = []
-    remaining = list(other)
-    for item, gdata in matched:
-        section, sub, selected, xy, sel_tris = item
-        font_family, scale, (ox, oy, col_w), cells, tiles = gdata
-        col_x = right_x - col_w
-        if col_x < min_x:
-            remaining.append(item)
-            continue
-        used = np.unique(sel_tris)
-        g_uv = np.column_stack(((xy[used, 0] * scale - ox + col_x) / _SIZE, (xy[used, 1] * scale - oy) / _SIZE))
-        hits.append(_GearIsland(section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family))
-        right_x = col_x
-    return hits, remaining
+    return _pack_gear_islands(matched, other, min_x)
 
 
 def _safe_panel(page, resolve, capture, xy, sel_tris):
@@ -2965,10 +2999,9 @@ def _safe_panel(page, resolve, capture, xy, sel_tris):
 
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     static_hit: _StaticIsland | None = None
-    gear_hit: _GearIsland | None = None
     ambiguous_static = False
-    ambiguous_gear = False
     width, height = _PAGE
+    matched_gears: list[tuple[tuple, tuple]] = []
     unclaimed: list[tuple[str, carbin.SubSection, np.ndarray, np.ndarray, np.ndarray]] = []
     for section, sub, uv, indices in meshes:
         xy = uv * (width, -height) + (0, height)
@@ -2988,27 +3021,16 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
                         pixels, lo, name = data
                         static_hit = _StaticIsland(section, sub, selected, (xy[used] - lo) / _SIZE, pixels, name)
                         continue
-            if fonts and not ambiguous_gear:
+            item = (section, sub, selected, xy, sel_tris)
+            if fonts:
                 gdata = _gear_island(page, resolve, fonts, all_fonts, xy, sel_tris)
                 if gdata is not None:
-                    if gear_hit is not None:
-                        ambiguous_gear = True
-                        gear_hit = None
-                    else:
-                        font_family, scale, (ox, oy, col_w), cells, tiles = gdata
-                        col_x = _SIZE - col_w
-                        g_uv = np.column_stack(
-                            ((xy[used, 0] * scale - ox + col_x) / _SIZE, (xy[used, 1] * scale - oy) / _SIZE)
-                        )
-                        gear_hit = _GearIsland(
-                            section, sub, selected, g_uv, col_x, col_w, scale, cells, tiles, font_family
-                        )
-                        continue
-            unclaimed.append((section, sub, selected, xy, sel_tris))
-    if static_hit is not None and gear_hit is not None and static_hit.pixels.shape[1] > gear_hit.col_x:
-        gear_hit = None  # Never overlap static markings' BC3 blocks.
-    gear_hits: list[_GearIsland] = [gear_hit] if gear_hit is not None else []
-    if not gear_hits and not ambiguous_gear:
+                    matched_gears.append((item, gdata))
+                    continue
+            unclaimed.append(item)
+    min_x = static_hit.pixels.shape[1] if static_hit is not None else 0
+    gear_hits, unclaimed = _pack_gear_islands(matched_gears, unclaimed, min_x)
+    if not gear_hits:
         gear_hits, unclaimed = _find_analog_gear_islands(page, resolve, fonts, all_fonts, unclaimed, static_hit)
     right_limit = min((g.col_x for g in gear_hits), default=_SIZE)
     speed_hit = _find_speed_island(page, resolve, fonts, all_fonts, unclaimed, static_hit, right_limit)
