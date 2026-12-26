@@ -1274,7 +1274,7 @@ def _reap_workers(running, slots, idle, pending, jobs_by_media, results, work, l
                 and pending
                 and not pw.should_recycle()
                 and (parallel <= 0 or len(running) < parallel)
-                and jobpool.can_reuse(slot, pending[0]["media"], len(running) + 1)
+                and jobpool.can_reuse(slot, pending[0]["media"])
             ):
                 nxt = pending.pop(0)
                 try:
