@@ -1756,9 +1756,7 @@ class PlatePlan:
         return [plate_section(p, template_version, lods) for p in self.plates]
 
 
-def plan(
-    car_body, place, ground: float, host: HostPlates | None, lods, log=print, *, plate_locators=()
-) -> PlatePlan:
+def plan(car_body, place, ground: float, host: HostPlates | None, lods, log=print, *, plate_locators=()) -> PlatePlan:
     """Plates for the converted car: one per end in `host` (or standard DSF front+rear
     plates from `standard_plates()` when `host` is None — zero donor MODL reads)."""
     host_is_standard = host is None
