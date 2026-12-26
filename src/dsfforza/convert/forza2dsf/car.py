@@ -46,6 +46,21 @@ class PlateLocator:
     bone: str = ""  # skeleton bone name (e.g. "boneTrunk", "boneBumperF_license")
 
 
+@dataclass(frozen=True)
+class SceneCalipers:
+    """Pre-transformed stock brake calipers from an FH4 scene (hub-relative Forza space).
+
+    Each corner section carries FH4 LOD0 (`lod=0`, in `lod0_vertices`) for the
+    exterior entry and FH4 LOD1 (`lod=1`, in `lod_vertices`, falling back to
+    LOD0 on corners lacking LOD1) for the full entry. UVs are pre-packed into
+    the sRGB DXT5 `atlas` DDS (`dwCaps |= 0x8000`).
+    """
+
+    sections: dict[str, carbin.Section]
+    atlas: bytes
+    axles: frozenset[str] = frozenset({"front", "rear"})
+
+
 @dataclass
 class SceneInputs:
     """Decoded stock scene data supplied in lieu of disc sidecars."""
@@ -65,6 +80,7 @@ class SceneInputs:
     right_spinners: dict[str, carbin.Section] = field(default_factory=dict)  # RF/RR, only the handed CH2 draws
     rake_pose: tuple[float, float, float] | None = None  # (y_pivot, mid_z, theta) applied by fh4._apply_rake_pitch
     plate_locators: tuple[PlateLocator, ...] = ()  # FH4 stock Plate base slabs (never in car.body)
+    calipers: SceneCalipers | None = None  # FH4 stock non-spinning brake calipers
 
 
 @dataclass

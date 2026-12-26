@@ -50,13 +50,31 @@ def _stock(name: str, gamedb: Path) -> tuple | None:
         ).fetchone()
 
 
-def _drawn_subsections(section: carbin.Section):
+def _stock_brake_types(name: str, gamedb: Path) -> tuple[str, str] | None:
+    """Front and rear stock brake PartName ('Drum' vs 'Rotor_*') across FH4/FH1/FM4."""
+    try:
+        with closing(sqlite3.connect(gamedb.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute(
+                """SELECT f.PartName, r.PartName
+                     FROM Data_Car c
+                     JOIN List_UpgradeBrakes b ON b.Ordinal=c.Id AND b.IsStock=1
+                     JOIN List_BrakeType f ON f.BrakeTypeID=b.FrontBrakeTypeID
+                     JOIN List_BrakeType r ON r.BrakeTypeID=b.RearBrakeTypeID
+                    WHERE c.MediaName=? COLLATE NOCASE""",
+                (name,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    return (row[0], row[1]) if row is not None else None
+
+
+def _drawn_subsections(section: carbin.Section, *, lod: int | None = 0):
     # The source shadow passes do not produce a colour draw. Check the
     # same set before allocating an upright and before binding materials.
     for sub in section.subsections:
         if sub.material in {"ghost", "geoShadowBrake", "shadowMap", "SMask", "dropShadowBrake"}:
             continue
-        if sub.lod == 0 and len(sub.tri_array()):
+        if (lod is None or sub.lod == lod) and len(sub.tri_array()):
             yield sub
 
 
@@ -139,6 +157,7 @@ class Brakes:
     rgb: int | None
     skies: dict[int, np.ndarray] = field(default_factory=dict)
     clips: dict[int, ClippedMesh] = field(default_factory=dict)
+    atlas: bytes | None = None
 
     def report(self):
         return {key: {**asdict(mount), "centre": self.centres[key]} for key, mount in self.mounts.items()}
@@ -150,6 +169,31 @@ def prepare(stream, full, exterior, interior, car, opts, seed, front, rear, tyre
 
     if not opts.textures or not opts.brake_calipers or opts.brake_rotors in (False, "none") or opts.skip_full:
         return None
+    scene_cal = getattr(getattr(car, "scene", None), "calipers", None)
+    if scene_cal is not None:
+        db = next((Path(g) for g in opts.gamedbs if g and Path(g).is_file()), None)
+        drums: set[str] = set()
+        if db is not None and (bt := _stock_brake_types(car.name, db)) is not None:
+            if bt[0] == "Drum":
+                drums.add("front")
+            if bt[1] == "Drum":
+                drums.add("rear")
+        axles = scene_cal.axles - drums
+        sections = {
+            k: v
+            for k, v in scene_cal.sections.items()
+            if ("front" if k[1] == "F" else "rear") in axles and _has_geometry(v)
+        }
+        if not sections:
+            return None
+        mounts = hubs.install(stream, full, exterior, interior, sections, seed[:3] + bytes([seed[3] ^ 0x46]))
+        if not mounts:
+            return None
+        centres = {}
+        for corner in mounts:
+            x, y, z = front if corner[1] == "F" else rear
+            centres[corner] = (x if corner[0] == "L" else -x, y, z)
+        return Brakes(sections, mounts, centres, 0.0, 0xFFFFFF, atlas=scene_cal.atlas)
     db = next((Path(g) for g in opts.gamedbs if g and Path(g).is_file()), None) or cached_gamedb(car.folder)
     if db is None:
         return None
@@ -437,6 +481,28 @@ def plan(artwork, folder: Path, brakes: Brakes) -> None:
     """
     from dsfforza.convert import decals
 
+    if brakes.atlas is not None:
+        # Pre-packed FH4 caliper atlas (sRGB DXT5) with identity UV0 coordinates on
+        # LOD0 (exterior) and LOD1 (full) subsections.
+        routes = {}
+        brakes.clips.clear()
+        for section in brakes.sections.values():
+            for sub in _drawn_subsections(section, lod=None):
+                tech = "brake_badge" if sub.material == "brake_badge" else "caliper"
+                uv = decals.source_uv(section, sub)
+                name = "brake_badge.caliper" if tech == "brake_badge" else tech
+                routes[id(sub)] = decals.Route(name, uv, np.ones(len(uv), dtype=bool), lod=sub.lod)
+                spec = decals.spec(tech, {})
+                if tech == "caliper":
+                    spec = decals.Spec(
+                        -1.0, (1.0, 0.0, 0.0, 0.0), (*spec.gloss[:2], 0.0, 0.0), (*tint(brakes.rgb), 0.0)
+                    )
+                artwork.materials[name] = (FAMILY, spec)
+        if routes:
+            artwork.textures[FAMILY] = brakes.atlas
+            artwork.routes.update(routes)
+        return
+
     path = fm.texture_path(folder, fm.NODAMAGE, lod0=True)
     w, h, rgba = fm.AtlasCache(folder, lod0=True).get(fm.NODAMAGE)
     settings = fm.shader_settings(folder)
@@ -622,12 +688,14 @@ def _bake_corner_shared(brakes, corner, hub, side, body_bvh, spinning, spinning_
     sign = -1 if corner[0] == "L" else 1
     turn = (sign, 1, sign)
     pools, cal_parts = {}, []
-    for sub in _drawn_subsections(section):
+    lod_filter = None if brakes.atlas is not None else 0
+    for sub in _drawn_subsections(section, lod=lod_filter):
         pool = section.vertices_for(sub)
         if id(pool) not in pools:
             pos, nrm, *_ = carbin.pool_arrays(pool)
             pools[id(pool)] = (pos * turn + (brakes.tyre_x, 0, 0), nrm * turn)
-        cal_parts.append(pools[id(pool)][0][sub.tri_array()])
+        if sub.lod == 0:
+            cal_parts.append(pools[id(pool)][0][sub.tri_array()])
     cal_tris = np.concatenate(cal_parts) if cal_parts else np.empty((0, 3, 3), dtype=np.float64)
     cal_bvh = _accel.body_sky_bvh_create(cal_tris) if len(cal_tris) else None
     try:
@@ -671,12 +739,14 @@ def bake(brakes, axle, arches, sections, lod, fit):
                 sign = -1 if corner[0] == "L" else 1
                 turn = (sign, 1, sign)
                 pools, fixed = {}, [arch]
-                for sub in _drawn_subsections(section):
+                lod_filter = None if brakes.atlas is not None else 0
+                for sub in _drawn_subsections(section, lod=lod_filter):
                     pool = section.vertices_for(sub)
                     if id(pool) not in pools:
                         pos, nrm, *_ = carbin.pool_arrays(pool)
                         pools[id(pool)] = (pos * turn + (brakes.tyre_x, 0, 0), nrm * turn)
-                    fixed.append(pools[id(pool)][0][sub.tri_array()])
+                    if sub.lod == 0:
+                        fixed.append(pools[id(pool)][0][sub.tri_array()])
                 triangles = np.concatenate(fixed)
                 for key, (points, normals) in pools.items():
                     brakes.skies[key] = _sky(points, normals, triangles, spinning, spinning_bvh=spinning_bvh)
@@ -697,7 +767,17 @@ def add_parts(builder, lods, mask, binding, brakes: Brakes, *, exterior):
         centre = np.asarray(brakes.centres[corner], dtype=float)
         centre[0] += brakes.tyre_x if corner[0] == "L" else -brakes.tyre_x
         part = hub.exterior if exterior else hub.full
+        if brakes.atlas is not None:
+            want_lod = (
+                0
+                if exterior
+                else (1 if any(s.lod == 1 and id(s) in binding.decals for s in section.subsections) else 0)
+            )
+        else:
+            want_lod = None
         for sub in section.subsections:
+            if want_lod is not None and sub.lod != want_lod:
+                continue
             route = binding.decals.get(id(sub))
             if route is None:
                 continue

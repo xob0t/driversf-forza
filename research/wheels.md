@@ -1,6 +1,6 @@
 # Wheels: the Forza wheel model in DSF
 
-Updated: 2026-12-25
+Updated: 2026-12-26
 
 How vanilla DSF wheels work, how Forza wheels map onto them, and every conversion rule in
 `src/dsfforza/convert/forza2dsf/wheels.py`, `car.py`, `wheel_clearance.py`, and `wheel_fit.py`.
@@ -787,6 +787,140 @@ Paired `port_batch` verification against `e64770a0`:
   confirmed crisp calipers across all five cars, including `DOD_ChargerRT_69`
   and `PON_TransAm_73` at `128x32` (5 KiB), `ACU_NSX_97` at `256x512` (170 KiB),
   and `BUG_Veyron_09` with its 16 out-of-tile triangles clamped cleanly.
+
+### FH4 stock non-spinning calipers
+
+Confirmed-static across all 761 non-traffic FH4 cars (759 player scenes) and
+confirmed-runtime in-game. Implemented in `src/dsfforza/convert/fh4_calipers.py`,
+wired through `fh4.py`, `build/fh4.py`, `forza2dsf/car.py` (`SceneCalipers`),
+`forza2dsf/calipers.py`, and `forza2dsf/conversion.py`.
+
+**Filtering and pairing (`fh4_calipers.read`, `calipers.prepare`).**
+Selects `scene.part_brakes.models` with `bone_name in ("hubLF", "hubRF", "hubLR",
+"hubRR")` and `draw_groups & EXTERIOR` (excluding 6-wheel middle axles
+`hubLM`/`hubRM` on `HEN_Velociraptor6x6_18` and `MER_G63AMG6x6_14`, and
+chassis-mounted `inboardCaliper*` on 3 inboard-brake cars). Each corner pairs
+with its stock rotor on raw `m.bone_name == "spindle" + corner` (`"rotor" in
+m.path.lower()`; `fh4.spindle("hubLF")` maps to `"spindleLF"` and is not used
+here). Rejects corners whose paired rotor filename contains `"drum"`, axles
+marked `"Drum"` in stock `List_UpgradeBrakes` / `List_BrakeType` (16 corners on
+8 cars: `AMC_Rebel_70`, `CHE_ElCaminoSS_70`, `DOD_ChallengerHemi_70`,
+`FOR_FalconXAStreet_72`, `FOR_FalconXAStreet_HE_72`, `NIS_Skyline2000GTR_71`,
+`OLD_442_69`, `TRI_TR7_79`), and 12-triangle drum-placeholder cubes
+(`tri_count <= 12`, defensive guard alongside `"drum"` rotor filename rejection
+which already drops `TRI_TR7_79` front spindles). Drops `nodraw` and true cavity-backing
+`backfacinggeo` (`shader in ("simplediffuse", "zeroblack")` or `parent_stem in
+("backfacinggeo", "zeroblack", "frame")`) while keeping real caliper geometry
+whose slot happens to be named `backfacinggeo` (`CHE_CorvetteStingray_67`, 560
+tris per corner on `ch1ch2normlerpch1glossdiff`).
+
+**Hub-relative 3D transform (`CarScene::BrakePart::InitLocalTransforms`
+`0x14250F5B8`, `CarPresentation::SetWheelAndTireTransforms` `0x142A57058`).**
+Reads `rc = bone.transform[3][0]` from the paired rotor's `skeleton.bones` in
+priority order `rotor{corner}_center` -> `rotor_center` -> `rotorLF_center` ->
+any `rotor*_center` -> `0.0` (recovering 20 corners such as `BMW_M5E39_03`,
+`LAN_Delta_92`, `MAS_Ghibli_14`, and `VOL_850_97`). Applies the full 3x3 linear
+part `cal_T[:3, :3]` (automatically handling 47 non-unit scales `0.81..1.32`,
+including 3 cars with non-uniform `cal_T[:3, :3]` scales via `mat_3x3` +
+`inv(mat_3x3).T`, and reversing triangle winding when `det < 0`, as on
+`JEE_Gladiator_20` `hubRF`), hub-relative translation
+`x_off = (spindle_x + rc + hs - width_m / 2) * (-1 if is_right else 1)`,
+`dy = cal_T[3][1] - rot_T[3][1]`, `dz = cal_T[3][2] - rot_T[3][2]`, converts to
+Forza space `(x, y, -z)` (never pitched by `_apply_rake_pitch`), and bakes
+per-axle `tyre_centre` alignment so both front and rear calipers align to
+sub-millimetre precision with `fh4.py`'s embedded rotors.
+
+- **Skeleton `hub -> spindle` offset choice (`_hub_spindle_x_correction`):**
+  `MCL_Speedtail_19` is the sole car in the 761-car roster whose stationary
+  front aero covers (`suspension_a.modelbin`) bind to `hubLF`/`hubRF` and whose
+  `*_skeleton.modelbin` offsets `hubLF`/`hubRF` inboard of child
+  `spindleLF`/`spindleRF` by `±0.1500 m`, matching `mcl_caliperlf_099.modelbin`
+  / `mcl_caliperrf_099.modelbin`'s `translate.x = -0.1500 m` to four decimals.
+  When a caliper misses its paired rotor disc without the skeleton offset,
+  applying `*_skeleton.modelbin`'s exact `hub - spindle` inboard offset (when
+  `spindle.parent == hub` and `|dy|, |dz| < 1 mm`) restores rotor straddle
+  (`MCL_Speedtail_19` `LF`/`RF`: `mid = -0.0402` vs `disc_mid = -0.0407`,
+  0.5 mm error, tucked cleanly behind the front aero cover cutout) while leaving
+  all already-straddling cars (including stale-skeleton `MAS_Ghibli_14` and
+  `MER_CLKGTR_98`) untouched.
+
+**Materials, overrides, cutout atlas, and dual-LOD (`CarLightScenario.pc.pso`
+DXBC, confirmed-static).**
+- Applies CarRenderModel11 v16 `material_overrides` (122 overrides across 24
+  cars, e.g. `BMW_M4GTS_16`, `CHE_Camaro1LE_18`, `HYU_VelosterN_19`,
+  `BUG_Divo_19`, `DOD_ViperACR_16`) and `ManufacturerColors.bin` `seq=0` finish
+  groups when `paint_flags` is nonzero (9 cars, e.g. `BUG_Chiron_17`,
+  `KOE_Jesko_20`, `MER_CLKGTR_98`).
+- Opaque shaders (`render_pass == 0x11`, 20 shaders): evaluates normal-incidence
+  linear reflectance `R_fh4 = diff_lin * (1 - F0) + F0` -> sRGB swatch,
+  including `ch1ch2normlerpch1glossdiff` unconditional `F0 = lerp([3]*[4], 0.04,
+  0.5)` (`MER_AMGGTR_17` satin gold `(184, 143, 73)`), `ext_simplemetal` type-0
+  vector `2475239088`, `ambakes_genericmaterials` type-0 vector `3222774398`,
+  and `carpaint_standard` `PaintColorColorParam [2]` (`CHE_CorvetteZ06_15`
+  yellow). Active opaque diffuse textures (`BASE_MAP` / `carpaint_standard`
+  `[14].w`, 6 draws across the roster including `CIT_DS3Racing_11` and
+  `MER_CLKGTR_98`) are preserved as textured tiles.
+- Alpha-tested logos & badges (`opac_on` / `render_pass & 0x20`, 14 shaders):
+  decodes opacity masks (including `DXGI_FORMAT_BC4_SNORM` via `fh4.signed_mask`
+  for `POR_911TurboS_14`) and optional `BASE_MAP` diffuse into RGBA tiles
+  emitted on `brake_badge` (`clip=0.5`). Undecodable/missing cutout draws (2
+  across 761 cars) are skipped cleanly and never emitted on opaque swatches.
+- Packs `16x16` swatches + 4-texel wrap-padded tiles (0 horizontal guard pad on
+  full-width tiles, which wrap into themselves under `D3DTADDRESS_WRAP` at every
+  mip) into one smallest power-of-two sRGB DXT5 DDS (`dwCaps |= 0x8000`).
+- Emits dual LOD: FH4 LOD0 (`bit 1`, `lod=0`) for exterior and FH4 LOD1 (`bit 2`,
+  `lod=1`, falling back to LOD0 on `FIA_131AbarthStradale_80`'s 4 corners) for
+  full, cutting median triangles per corner from `1,370` to `305` in kind-0
+  entries. `calipers.bake` builds its self-occlusion BVH from `lod == 0` only
+  and bakes sky onto both `lod0_vertices` and `lod_vertices`.
+
+**761-car offline roster survey:**
+- **761** non-traffic FH4 cars (**759** player scenes): **664** cars emit
+  calipers (**573** both axles + **91** front-only = **2,474** corners), **0**
+  crashes, **0** invalid UVs.
+- Draws: **6,124** opaque (including **6** textured opaque), **1,829** cutout
+  logos decoded, **2** missing-texture cutouts skipped, **4** LOD1 fallbacks.
+- Geometry & atlas: median `1,370` tris/corner LOD0 (max `8,473`), `305`
+  tris/corner LOD1 (max `3,890`); atlas median `43,648` B (~43 KiB; 275 cars at
+  `64x64` = 5.4 KiB, p90 `348,288` B, max `696,448` B).
+- Rotor straddle: **2,473 / 2,474 corners (99.96%)** straddle their paired rotor
+  disc within 15 mm; the sole remaining miss is `MIT_LancerEvoVIGSR_99` `RF`
+  (authored defect: `rotorRF` names its `0.0463` bone `controlArm` instead of
+  `rotorRF_center`).
+
+**Paired builds, control checks, and in-game verification (confirmed-runtime):**
+- **FM4/FH1 non-regression (`NIS_370Z_10`, `72f73142` vs `feat/fh4-brake-calipers`,
+  `out/rc/fm4-control`):** `render_compare diff` reports `0 changed, 1 unchanged`
+  (100% byte-identical drawn data).
+- **6-car FH4 paired builds (`out/before-fh4` vs `out/after-fh4`, `out/rc/fh4-brake-calipers`):**
+  `POR_911GT3RS_16`, `MER_AMGGTR_17`, `CHE_CorvetteZ06_15`, `BMW_M4GTS_16`,
+  `MCL_Speedtail_19` (+376..+968 KiB/package, all 5 gain `archive.rear_hubs_v1`
+  and `archive.decal_shaders_v1`, 0 lint problems) and 0-caliper control
+  `PEE_P50_62` (byte-identical `18,138,472` B, no `rear_hubs_v1`, 0 changed
+  pixels across exterior and full).
+- **In-game verification (`-Remote ocean` Wine/DXVK + `dsfcars.asi`, all 5 runs
+  `stage=finished`, `crashed=False`):**
+  - `POR_911GT3RS_16` (ID 304) and `MER_AMGGTR_17` (ID 305): paired `before`
+    (`ocean-20261226-061613`) vs `after` (`ocean-20261226-062800`,
+    `wheel,wheels,wheel+mph50`) and steering lock (`ocean-20261226-063948`,
+    `lock` + `Left`) confirm sharp front & rear calipers with crisp alpha-cutout
+    `PORSCHE` and `AMG CARBON CERAMIC` lettering, stationary under 50 mph wheel
+    blur and turning cleanly with full front steering lock.
+  - `CHE_CorvetteZ06_15` (ID 306) and `MCL_Speedtail_19` (ID 307): paired
+    `before` (`ocean-20261226-064336`) vs `after` (`ocean-20261226-065344`,
+    `wheel,wheels,wheel+mph50`) confirm bright yellow `CORVETTE` calipers
+    stationary under 50 mph blur and `MCL_Speedtail_19`'s silver `McLaren`
+    caliper sitting cleanly behind the front aero cover cutout with zero
+    blur-disc clipping.
+
+**Documented scope / follow-ups:**
+- 19 authored-defect caliper corners across FH4 (including `MIT_LancerEvoVIGSR_99`
+  `RF` missing `rotorRF_center`), 3 inboard-brake cars (`inboardCaliper*`), and
+  2 6-wheelers (`HEN_Velociraptor6x6_18`, `MER_G63AMG6x6_14`, outside the
+  4-wheel hub table).
+- `MCL_Speedtail_19`'s front aero covers live in `suspension_a.modelbin` (bound
+  to `hubLF`/`hubRF` in FH4, currently static on `body` in `fh4.py`), separate
+  from `part_brakes` calipers.
 
 ### Caliper sky (#819)
 
