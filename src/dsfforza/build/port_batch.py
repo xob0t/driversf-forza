@@ -490,6 +490,11 @@ def select(args, cars: dict, dsf: Path, dbs: dict[str, Path]) -> list[Pick]:
     named ones in their order, else the roster cars the filters keep; then --exclude,
     --diverse and --max, each car once."""
     requests, named = selection_requests(args, cars)
+    dlc_start = len(requests)
+    if getattr(args, "fm4_dlc_cars", False):
+        requests.extend(dlc_requests(cars))
+    if named and not requests:
+        raise SystemExit("no cars in the requested lists or available FM4 DLC packs")
     picks = describe_cars(
         cars,
         requests,
@@ -499,9 +504,8 @@ def select(args, cars: dict, dsf: Path, dbs: dict[str, Path]) -> list[Pick]:
         host_free=bool(getattr(args, "host_free", False)),
         template_host=getattr(args, "_plan_host", None),
     )
-    if getattr(args, "fm4_dlc_cars", False):  # the DLC cars come last (selection_requests)
-        head = len(picks) - len(dlc_requests(cars))
-        picks = picks[:head] + dlc_slots(picks[head:])
+    if len(requests) > dlc_start:
+        picks[dlc_start:] = dlc_slots(picks[dlc_start:])
     excluded = {e.lower() for e in args.exclude or []}
     keep = (lambda _: True) if named else roster_filter(args)  # a named list is taken as given
     out = [p for p in picks if p.media.lower() not in excluded and keep(p)]
@@ -514,13 +518,12 @@ def select(args, cars: dict, dsf: Path, dbs: dict[str, Path]) -> list[Pick]:
 
 def selection_requests(args, cars: dict) -> tuple[list[tuple[str, str | None]], bool]:
     """(the (media, game or None) requests of a selection, whether they were named): --car,
-    --list and --fm4-dlc-cars in that order, else every roster car (of --game) by name."""
+    --list, else every roster car (of --game) by name. select appends DLC separately
+    so it knows which picks need placeholders for missing packs."""
     named = [(m, g.upper() or None) for m, _, g in (c.partition("@") for c in args.car or [])]
     for path in args.list or []:
         named += read_list(path)
-    if getattr(args, "fm4_dlc_cars", False):
-        named += dlc_requests(cars)
-    if named:
+    if args.car or args.list or getattr(args, "fm4_dlc_cars", False):
         return named, True
     game = args.game.upper() if args.game else None
     roster_cars = sorted(cars.values(), key=lambda c: c.name.lower())
