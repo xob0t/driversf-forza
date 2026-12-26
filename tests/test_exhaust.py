@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import math
 import struct
+from dataclasses import replace
+from unittest.mock import patch
+
+import numpy as np
 
 from dsfforza.convert import exhaust
 from dsfforza.convert.forza2dsf import Placement
@@ -385,6 +389,53 @@ def test_vertical_90deg_downturned_pipe_keeps_outward_sign_and_single_size():
     assert abs(tip.centre[1] - 0.05) < 1e-3 and abs(tip.centre[2] + 1.90) < 1e-3, tip
     assert tip.direction[1] < -0.999 and abs(tip.direction[2]) < 1e-3, tip
     assert abs(tip.size[0] - 0.08) < 0.01 and abs(tip.size[1] - 0.08) < 0.01, tip
+
+
+def test_downturned_cavity_does_not_need_a_box_cut():
+    # The vertical mouth has no height from behind. Neither the 40 mm
+    # connectivity cut nor the 120 mm corner limit should decide its size.
+    pipe = _bent_downturned_pipe(-0.45, pitch_deg=90.0)
+    body = [_body(), _section("exhausta", pipe)]
+    with patch.object(exhaust, "DEPTH", 0.0), patch.object(exhaust, "BOX_DEPTH", 0.0):
+        (tip,) = exhaust.find_tips(body, Placement(0, 0))
+    np.testing.assert_allclose(tip.centre, (0.45, 0.05, -1.90), atol=1e-9)
+    np.testing.assert_allclose(tip.direction, (0, -1, 0), atol=1e-9)
+    np.testing.assert_allclose(tip.size, (0.06, 0.06), atol=1e-9)
+
+
+def test_direct_mouth_requires_a_unique_clear_end_rim():
+    pipe = _bent_downturned_pipe(-0.45, pitch_deg=85.0)
+    tris = exhaust._triangles([_section("exhausta", pipe)], Placement(0, 0))
+    vid = exhaust._welded(tris)
+    (piece,) = exhaust._pieces(vid)
+    loops = exhaust._rim_loops(tris, vid, piece)
+    d = np.asarray(exhaust.BACK)
+    ends = vid[tris @ d == (tris @ d).max()]
+    rim = exhaust._downturned_mouth(loops, d, ends)
+    assert rim is not None
+    assert exhaust._downturned_mouth([rim], d, np.append(ends, vid.max() + 1)) is None
+    assert exhaust._downturned_mouth([rim, replace(rim, centre=-rim.centre)], d, ends) is None
+    for rejected in (
+        replace(rim, blocked=True),
+        replace(rim, depth=0.0),
+        replace(rim, kind="open"),
+        replace(rim, normal=d),
+        replace(rim, planarity=1.0),
+    ):
+        assert exhaust._downturned_mouth([rejected], d, ends) is None
+
+
+def test_direct_mouth_retains_only_incident_source_triangles():
+    pipe = _bent_downturned_pipe(-0.45, pitch_deg=85.0)
+    tris = exhaust._triangles([_section("exhausta", pipe)], Placement(0, 0))
+    vid = exhaust._welded(tris)
+    (piece,) = exhaust._pieces(vid)
+    loops = exhaust._rim_loops(tris, vid, piece)
+    (rim,) = [lp for lp in loops if exhaust._is_mouth(lp, np.asarray(exhaust.BACK))]
+    ((tip, part),) = exhaust._tip_parts(tris, np.empty((0, 3)))
+    np.testing.assert_allclose(tip.centre, rim.centre)
+    assert set(part) == {i for i, row in enumerate(vid) if rim.vids.intersection(row)}
+    assert len(part) < len(tris)
 
 
 def test_straight_capped_pipe_keeps_straight_back_flow():

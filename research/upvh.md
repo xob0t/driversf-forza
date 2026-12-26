@@ -708,7 +708,99 @@ Across all 723 cached models (`exhaust_mounts._bands` matches `find_tips` on 723
 | `fm4/REN_MeganeRS250_10` | `1` tip (`2 → 1` markers) | Single centre trapezoid outlet (`1.993`) no longer split |
 | `fm4/SEA_LeonCupra_07` | `1` tip (`2 → 1` markers) | Single oval tailpipe (`1.839`) no longer split |
 
-**Fitted-rule audit (2026-11-05, updated 2026-12-21).** Classes as in
+**Downturned cavities at the end of a piece (#529, 2026-12-26, confirmed-static).**
+
+The 40 mm triangle cut and 120 mm corner cut act before rim refinement.
+In a rear view a downward-facing circle projects to an ellipse of height
+`diameter * abs(normal.z)` when its tilt is about x. A vertical outlet can
+therefore fail the 10 mm thickness test even if the bore is wide open.
+On FM4 `CHE_ImpalaSS_96` at `Placement(0, 0)`, the two old boxes are
+26.0 and 3.7 mm high. The two cavity rims span 47 by 87 mm each, face
+approximately (0, -0.996, -0.084) and have 30.7 and 34.3 mm of recess.
+The second outlet should give a marker at (+0.6396, +0.0807, -2.6166) m
+in addition to the existing one at (-0.6551, +0.0867, -2.6284).
+
+For each nominal flow, identify physically eligible loops on the connected
+piece before cutting it. Apply the #684 direction, ray, size and depth
+tests in the rim plane. Require exactly one candidate including any open
+or nonplanar competitors. Take it directly only if it is a planar concave
+cavity and down is its closest cardinal direction
+(`-ny > max(abs(nx), abs(nz))`). Every vertex maximising the nominal
+projection on the whole piece must belong to that rim by welded ID.
+This last check stops a recess behind a protruding bend or fitting from
+claiming the end. Use the actual lip for overlap and its incident triangles
+for damage ownership. Keep the nominal end for stagger and the existing
+Stokes centroid, normal and in-plane dimensions for the marker. Neither
+fitted distance participates in this path. The earlier sweep still gives
+no separation for ambiguous branches and boxes, so those keep both cuts.
+
+**Source checks.** `CarPartPositions` contains only IDs 0–9 on FH1 (1,760
+rows), merged FM4 (6,790) and FH4 (3,543). The paired lights, steering,
+wheel positions and driver anchor are described in [marker roles](marker-roles.md)
+and [cockpit](cockpit.md). The ten rows of ordinal 424 agree across the
+three databases. `List_UpgradeEngineExhaust` describes upgrades and
+`BackfireLevels.ExhaustLevel` describes a level. Neither supplies an outlet
+coordinate. On FH4 `MAZ_RX7_97` an identity-transform Chassis attachment
+on `<root>` selects `exhaust_a.modelbin`. One `boneExhaustR_001` carries
+both mouths, with centres 82 mm apart. A part or bone count would lose one.
+
+**Roster replay against `38461568`.** Local runs `out/xbfinal.jsonl`,
+`out/pcfinal.jsonl`, `out/positions.log` and `out/binds.log`. Use the main
+carbin in each cached directory (170 FH1, 552 FM4, including both copies of
+the 370Z), `load_car` stock sections and `Placement(0, 0)`. For FH4 use
+the 759 scenes with exterior-group Dash and Floor, stock exterior modelbin
+positions, indices, attachment and bone transforms, material roles, the
+finest exterior LOD per section and stock axle rake. This is a geometry
+replay, without texture baking, cockpit-only draws or the final build's
+translation. Compare centres in x order at full precision and count the
+first four per car as in `hierarchy_gen._detect_exhausts`. These are static
+marker targets. No in-game effects were sampled.
+
+| Source | Cars by tip count 0 / 1 / 2 / 3 / 4 / >4 | Tips | Marker targets | Direct mouths / cars |
+| --- | --- | ---: | ---: | ---: |
+| FH1 + FM4 before | 18 / 181 / 413 / 6 / 104 / 0 | 1,441 | 1,441 | 0 / 0 |
+| FH1 + FM4 after | 18 / 180 / 414 / 6 / 104 / 0 | 1,442 | 1,442 | 13 / 9 |
+| FH4 before and after | 109 / 164 / 337 / 8 / 132 / 9 | 1,459 | 1,426 | 0 / 0 → 1 / 1 |
+
+All 1,481 replays completed without errors. Only the Impala changes count.
+No retained marker moves over 5 mm. Its overlay from below
+(`out/fm4_CHE_ImpalaSS_96.jpg`) shows each marker centred on a different
+recess. The other direct cases are the FH1 Mustang BOSS 429, FM4 Cygnet,
+Nova SS, Fairlane, Pinto, CR-Z, Hornet and Fox, and FH4 Hilux Arctic.
+Reading all 150 vanilla UPVHs again gives 13 / 33 / 80 / 0 / 24 cars
+with 0 / 1 / 2 / 3 / 4 role-77 markers, 289 in total.
+
+* Across detected openings after the change, width and height in mm
+  (minimum / median / maximum, rounded from the tip report) are
+  22 / 74 / 423 and 19 / 70 / 202 on Xbox, 17 / 74 / 432 and
+  13 / 70 / 338 on FH4. Dominant absolute normal components z / x / y
+  number 1,215 / 163 / 64 and 1,225 / 170 / 64 respectively. These
+  counts include fallback boxes and do not establish correctness of
+  every detected outlet.
+* For planar cavity candidates passing the physical tests and touching
+  selected source triangles, maximum inward depth per cavity along its
+  normal is 10.0 / 82.9 / 456.1 mm (1,371 Xbox observations) and
+  10.0 / 81.6 / 486.3 mm (1,256 FH4). Compare incident triangles by
+  sign of face normal dotted with radial offset from the bore axis.
+  Mean [vertex AO](forza-materials.md) is lower on the inward-facing
+  triangles in 919 of 1,136 comparable Xbox pairs and higher in 217.
+  For FH4, mean RGB of available constant material swatches is lower
+  inside in 72 of 211 comparable pairs, equal in 129 and higher in 10.
+  Swatches omit texture samples. Neither measurement reliably identifies
+  a mouth, so no darkness cutoff is used.
+* 767 FH4 exterior attachments with exhaust in the path or kind on 741
+  cars bind to `<root>` with zero translation. 727 cars have scene
+  `boneExhaust*` bones in the [GR2 skeleton](fh4-skeleton.md). Applying
+  stock rake to their bind origins and measuring to the nearest reported
+  outlet on the 636 cars with both gives a median 289 mm (1,557 bones).
+  Only two origins are within 5 mm. No car has both a matching nonzero
+  count and every origin within 5 mm. Named `exhaustHole` slots occur on
+  216 cars and identify surfaces. On 20 cars a centre bore is named but
+  no tip is detected because `exhaustc` reaches the body section. See
+  [#1179](https://github.com/xob0t/driversf-forza/issues/1179). The
+  importer and the broader box and multi-branch problem remain open.
+
+**Fitted-rule audit (2026-11-05, updated 2026-12-26).** Classes as in
 `wheels.md`, with the roster evidence above for #529 and #684.
 
 | Rule | Class | Note | Issue |
@@ -717,7 +809,8 @@ Across all 723 cached models (`exhaust_mounts._bands` matches `find_tips` on 723
 | `SECTION` (`exhaus*`) | derived | Forza's section names | |
 | Nominal flow back or sideways (`BACK`, `_outward`), then open-rim plane centroid and Stokes outward normal (`_rim_loops`, `_refine_tip`) | derived / choice | Stokes vector area on concave-cavity / open-tube rim loops + ray-clear visibility; lower-half body-triangle profile (window-free); roster gaps for `SIDE_GAP`, `RIM_OUTWARD`, `RIM_DEPTH_RATIO`, `RIM_PLANARITY`, `RIM_TWIN_SHARE`; numeric `RIM_DIHEDRAL`, `RIM_RAY_CLEAR`, `RIM_DOT_FLOOR` | #529, #684 |
 | Opening size, thickness, relative / absolute body inset, rear stagger, `SIDE_GAP` | choice | Roster gaps above. Recheck mixed flows from the rear and use the piece edges for side eligibility. | #529 |
-| `DEPTH`, `BOX_DEPTH` | fitted | Continuous trade-off on the 99 unrefined box tips and muffler Y-junctions | #529 |
+| Downturned end cavity | derived / choice | Unique physical bore, closest cardinal axis down, rim owns all extreme vertices. Measured in the rim plane. | #529 |
+| `DEPTH`, `BOX_DEPTH` | fitted | Fallback for other pieces. No separation for box tips and muffler Y-junctions. | #529 |
 | `TWIN_ASPECT` (2.0) | derived | Geometric packing of two tangent circles of diameter `h` side by side (`w >= 2h`) | #529 |
 | Trim tube dimensions, wall majority, `PIPE_WALL` (`cos 45°`), `PIPE_MEAN_WALL`, `PIPE_MAX_GAP`, height and rear/side position, lamp containment, `PIPE_SKIP_*` | derived / choice | 45° radial/axial wall boundary, roster gaps for cylindrical mean (`0.426–0.504`) and angular enclosure (`36.5–46.4°`), containment in the piece itself and Forza part names | #529 |
 | Markers per tip, the twin split at the quarter widths, neighbour merging, outside-in doubling (`targets`, `set_count`) | choice | geometric definitions over Forza's tips and the host's records | |
