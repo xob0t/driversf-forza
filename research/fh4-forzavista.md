@@ -215,53 +215,101 @@ two index batches and 2,500 fit one. The largest single source mesh
 uses 27,296 vertices. The private DDS payloads total 2,455,248 bytes
 and peak at 5,248 per car. Only paired builds measure net archive cost.
 
+### Chassis variants
+
+A second chassis record can alias the merged draw. The RX-7 has a
+variant in part 1. Its copy of part 0 grew from 54 to 55 SBMCs.
+The original chassis_variants.fill assigned consecutive IDs across
+all three entries. That moved the four cockpit and 33 exterior copy
+IDs by one, changing 20 and 175 bytes respectively in SBBH, VXDP,
+IXDP, MDID and MODL. No vertex, index, material or picture changed.
+
+For hosts with variant parts, build the original mask 4 on a scratch
+builder to count its merged draws, including primitive splits and
+reflection twins. Reserve that original count per variant when
+assigning IDs. Additional full copies count down from the end of the
+same 12-bit UID space. The two ranges must remain disjoint. This
+preserves the byte representation of both driving entries, including
+on a host where a replacement reduces the number of merged draws.
+
 ## Paired builds
 
-The paired archives in `out/final-before` and `out/final-after` use
-the same SQLite export and stock specifications. Baseline 66a6c507
-includes stock brake calipers. The next upstream change only affects
-the plugin. The two batches in `out/rebase-*` and `out/fresh-*` used
-one worker. All 14 archive lints reported zero problems. The six
-cars with calipers retained identical caliper reports. All seven
-kept their factory palette counts. In the table,
+The paired archives in `out/final-before` and `out/verified-after`
+use the same SQLite export and stock specifications. Baseline
+66a6c507 includes stock brake calipers. The one-worker batches
+used `out/rebase-before`, `out/merged-work` and the RX-7 UID
+recheck in `out/stable-work`. All 14 paired archive lints reported
+zero problems. The six cars with calipers retained identical caliper
+reports. All seven kept their factory palette counts. In the table,
 bytes are uncompressed VEHC payload lengths. Triangle counts are new
 individual SLOD triangles before subtracting replaced driving draws.
 
 | FH4 media | Kind 0 before | Kind 0 after | Delta | New triangles | DDS bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BMW_M4_14 | 7,254,016 | 9,183,232 | 1,929,216 | 57,718 | 5,248 |
-| CHE_BelAir_57 | 6,721,536 | 8,863,744 | 2,142,208 | 61,393 | 1,408 |
-| FER_F142_10 | 6,889,472 | 7,352,320 | 462,848 | 12,672 | 1,408 |
-| FOR_MustangGT_18 | 7,032,832 | 8,675,328 | 1,642,496 | 51,379 | 5,248 |
-| MAZ_RX7_97 | 7,532,544 | 8,613,888 | 1,081,344 | 36,566 | 1,408 |
+| BMW_M4_14 | 7,254,016 | 9,531,392 | 2,277,376 | 57,718 | 5,248 |
+| CHE_BelAir_57 | 6,721,536 | 9,232,384 | 2,510,848 | 61,393 | 1,408 |
+| FER_F142_10 | 6,889,472 | 7,430,144 | 540,672 | 12,672 | 1,408 |
+| FOR_MustangGT_18 | 7,032,832 | 8,982,528 | 1,949,696 | 51,379 | 5,248 |
+| MAZ_RX7_97 | 7,532,544 | 8,830,976 | 1,298,432 | 36,566 | 1,408 |
 | NIS_370Z_10 | 7,176,192 | 7,196,672 | 20,480 | 386 | 448 |
-| POR_911GT3RS_16 | 7,389,184 | 8,466,432 | 1,077,248 | 39,809 | 5,248 |
+| POR_911GT3RS_16 | 7,389,184 | 8,704,000 | 1,314,816 | 39,809 | 5,248 |
 
-All seven have byte-identical kind 1, kind 2 and picture.dds. For
-each new MACO, resolving every MODL → SBMC → index → vertex showed
-only mask 4 on nonzero parts and matching s9 pairs for roles 38, 4
-and 5. The 370Z has no SLOD engine and gained only its trunk well.
-The FH1 MAZ_Miata_94 control in `out/disc-before` and
-`out/disc-after` has identical full three-entry CHNK bytes.
+The total increase was 9,912,320 bytes. All seven have byte-identical
+kind 1, kind 2 and picture.dds. Resolving each new MACO through
+MODL → SBMC → index → vertex showed only mask 4. Each individual
+draw had the s9 pair for its role (38, 4 or 5). The merged part 0
+referenced the same vertices, with the same multiplicity. The 370Z
+has no SLOD engine and gained only its trunk well. The 458 kept its
+driving engine. The FH1 MAZ_Miata_94 control in `out/disc-before`
+and `out/disc-after` has identical full three-entry CHNK bytes.
 
-The corresponding full builder counts include both intact and individual
-draws. The net change in triangles is the index delta divided by three.
+The builder counts below include both index lists. Net serialized
+triangles are the index delta divided by three. One copy is drawn
+at a time.
 
-| Car | Vertex bytes before → after | Indices before → after | Net triangles |
+| Car | Vertex bytes before → after | Indices before → after | Net serialized triangles |
 | --- | ---: | ---: | ---: |
-| BMW_M4_14 | 797,996 → 2,367,536 | 102,660 → 274,884 | +57,408 |
-| CHE_BelAir_57 | 456,920 → 2,219,240 | 67,383 → 251,196 | +61,271 |
-| FER_F142_10 | 552,000 → 927,788 | 77,550 → 115,257 | +12,569 |
-| FOR_MustangGT_18 | 694,132 → 2,014,556 | 98,046 → 251,481 | +51,145 |
-| MAZ_RX7_97 | 670,380 → 1,518,584 | 102,363 → 211,533 | +36,390 |
-| NIS_370Z_10 | 660,580 → 670,296 | 93,582 → 94,590 | +336 |
-| POR_911GT3RS_16 | 596,076 → 1,420,480 | 89,334 → 208,323 | +39,663 |
+| BMW_M4_14 | 797,996 → 2,367,536 | 102,660 → 447,108 | +114,816 |
+| CHE_BelAir_57 | 456,920 → 2,219,240 | 67,383 → 435,009 | +122,542 |
+| FER_F142_10 | 552,000 → 927,788 | 77,550 → 152,964 | +25,138 |
+| FOR_MustangGT_18 | 694,132 → 2,014,556 | 98,046 → 404,916 | +102,290 |
+| MAZ_RX7_97 | 670,380 → 1,518,584 | 102,363 → 320,703 | +72,780 |
+| NIS_370Z_10 | 660,580 → 670,296 | 93,582 → 95,598 | +672 |
+| POR_911GT3RS_16 | 596,076 → 1,420,480 | 89,334 → 327,312 | +79,326 |
 
-The largest full payload was the BMW's 9,183,232 bytes before
-read rounding. The largest NONR was 379,920 bytes on the 458,
-leaving 66,544 bytes of 0x6d000. In `out/rc/final`, render_compare
+The largest full payload was the BMW's 9,531,392 bytes before
+read rounding. The largest NONR was 379,936 bytes on the 458,
+leaving 66,528 bytes of 0x6d000. In `out/rc/merged`, render_compare
 found seven changed archives and zero cars drawn differently across
 front three-quarter, rear three-quarter, side, front and rear views.
 The local adapter supplied FH4 reports, the decoded scene and its atlas
-in place of the disc cache. The ordinary disc comparison in
+in place of the disc cache. A second diff in `out/rc/verified` compared
+`out/merged-after` with `out/verified-after` after the UID fix. Six
+archives were unchanged and the RX-7 drew identically. Its full entry
+matched byte for byte after substituting the one variant UID in five
+places. The ordinary disc comparison in
 `out/rc/disc` reported one unchanged car.
+
+## Panel removal (confirmed runtime)
+
+The active player's exterior stays on the driving path. To isolate
+kind 0 the local clonetest probe spawned a different stationary car
+beside the player and aimed the copybay and copyboot cameras at it.
+The player IDs 5, 6, 7, 5 kept the test models out of the player
+spool. Driver.log recorded parked models 1–4 with both interior and
+exterior unloaded. The sequence used Damage, DamagePanels and
+DamageSide on VM 2 with three-second shots.
+
+In vm2-20261226-082447 (baseline) and vm2-20261226-082812 (individual
+parts only), panel removal still exposed the coarse surfaces. In
+vm2-20261226-084952 the same geometry also went into the merged part
+0 indices. Shots 03, 11, 19 and 27 then show the Bel Air, Mustang GT,
+RX-7 and M4 engines on the chassis with the bonnets off. This is why
+the replacement runs before the merge. The yellow M4 still shows
+fixed red bay paint (#1153). Opacity-mapped symbols (#1147) and the
+two-ended struts (#1148) are separate work.
+
+After the variant UID fix, vm2-20261226-092942 repeated the first
+three cars in the same order. Frame 29 shows the RX-7 engine again
+with both driving entries unloaded. The earlier single-car check
+vm2-20261226-092617 requested traffic model 1 and was discarded.
