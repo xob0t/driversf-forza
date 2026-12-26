@@ -128,7 +128,20 @@ KEY = re.compile(r"^[a-z0-9]+\.[a-z0-9]+\.[A-Za-z0-9_\-]+$")
 TOP_KEYS = {"format", "format_version", "key", "version", "car", "names", "garage", "images", "requires", "source"}
 CAR_KEYS = {"file", "sha256", "model_id", "host", "sound_host"}
 NAME_KEYS = {"display", "make", "model", "family", "year", "maker_group"}
-GARAGE_KEYS = {"speed", "strength", "drift"}  # vehicleStats Speed/Strength/Drift: the garage stat bars, 0..1
+GARAGE_BAR_KEYS = {"speed", "strength", "drift"}  # vehicleStats Speed/Strength/Drift: HUD/garage stat bars, 0..1
+GARAGE_STR_KEYS = (
+    "cylinders",
+    "drivetrain",
+    "powerImperial",
+    "powerMetric",
+    "torqueImperial",
+    "torqueMetric",
+    "weightImperial",
+    "weightMetric",
+    "onlineGroup",
+)
+GARAGE_INT_KEYS = ("tier", "price")
+GARAGE_KEYS = GARAGE_BAR_KEYS | set(GARAGE_STR_KEYS) | set(GARAGE_INT_KEYS)
 
 # Limits from the game's data and the plugin:
 VANILLA_IDS = 304  # vehicleStats IDs 0..303 are the game's (dsfcars.asi [garage]: added cars start at 304)
@@ -187,7 +200,14 @@ def _extract_vsct_hosts(data: bytes | bytearray | memoryview, vsct) -> tuple[int
     return tuple(struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3))
 
 
-def _vsct_problems(data: bytes, vsct, host: int | None, *, vsct_hosts: tuple[int, ...] | None = None) -> list[str]:
+def _vsct_problems(
+    data: bytes,
+    vsct,
+    host: int | None,
+    *,
+    model_id: int | None = None,
+    vsct_hosts: tuple[int, ...] | None = None,
+) -> list[str]:
     if vsct.size != VSCT_SIZE:
         return [f"{CAR}: VSCT is {vsct.size} bytes, not {VSCT_SIZE} (three records)"]
     if host is None:
@@ -196,7 +216,12 @@ def _vsct_problems(data: bytes, vsct, host: int | None, *, vsct_hosts: tuple[int
         ids = set(vsct_hosts)
     else:
         ids = {struct.unpack_from("<H", data, vsct.offset + k * VSCT_RECORD.size)[0] for k in range(3)}
-    return [] if ids == {host} else [f"{CAR}: VSCT records are for {sorted(ids)}, not the host {host}"]
+    allowed = {host} if model_id is None else {host, model_id}
+    return (
+        []
+        if (len(ids) == 1 and ids <= allowed)
+        else [f"{CAR}: VSCT records are for {sorted(ids)}, not the host {host}"]
+    )
 
 
 @dataclass(frozen=True)
@@ -795,7 +820,7 @@ def car_sp_problems(
     tags = [e.tag for e in root.entries]
     if tags != ["VEHC", "VEHC", "VEHC", "VSCT"]:
         return [*out, f"{CAR}: entries {tags}, not VEHC, VEHC, VEHC, VSCT"]
-    out += _vsct_problems(data, root.entries[3], host, vsct_hosts=info.vsct_hosts)
+    out += _vsct_problems(data, root.entries[3], host, model_id=model_id, vsct_hosts=info.vsct_hosts)
     for k, e in enumerate(root.entries[:3]):
         kids = info.vehc_children[k] if k < len(info.vehc_children) else None
         out += _vehc_problems(k, e, kids)
@@ -879,10 +904,18 @@ def _garage_images_problems(m: dict) -> list[str]:
     if not isinstance(garage, dict) or set(garage) - GARAGE_KEYS:
         out.append(f"garage holds only {sorted(GARAGE_KEYS)}")
     else:
-        bad = [
-            k for k, v in garage.items() if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1
-        ]
-        out += [f"garage.{k} must be a number from 0 to 1" for k in bad]
+        for k, v in garage.items():
+            if k in GARAGE_BAR_KEYS:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+                    out.append(f"garage.{k} must be a number from 0 to 1")
+            elif k in GARAGE_STR_KEYS:
+                if not isinstance(v, str) or not v.strip():
+                    out.append(f"garage.{k} must be a non-empty string")
+            elif k == "tier":
+                if not _is_int(v) or not 1 <= v <= 5:
+                    out.append("garage.tier must be an integer from 1 to 5")
+            elif k == "price" and (not _is_int(v) or v < 0):
+                out.append("garage.price must be a non-negative integer")
     images = m.get("images", {})
     want = IMAGE_MEMBERS
     if not isinstance(images, dict) or any(images.get(k) != want.get(k) for k in images):
@@ -1415,6 +1448,26 @@ def _load_package_reuse_candidates(
     return candidates
 
 
+def _garage_manifest_fields(car: dict) -> dict[str, object]:
+    """Assemble `manifest["garage"]`: stat bars plus optional host-free `vehicleStats` metadata."""
+    bars = (car.get("handling") or {}).get("bars") or {}
+    garage: dict[str, object] = {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_BAR_KEYS}
+    vs = car.get("vehicle_stats")
+    if isinstance(vs, dict):
+        for k in GARAGE_STR_KEYS:
+            val = vs.get(k)
+            if isinstance(val, str) and val.strip():
+                garage[k] = val
+        for k in GARAGE_INT_KEYS:
+            val = vs.get(k)
+            if _is_int(val):
+                garage[k] = val
+        for k in GARAGE_BAR_KEYS:
+            if k not in garage and isinstance(vs.get(k), (int, float)) and not isinstance(vs.get(k), bool):
+                garage[k] = vs[k]
+    return garage
+
+
 def _package_input_fp(
     *,
     chunk_sha256: str,
@@ -1430,7 +1483,6 @@ def _package_input_fp(
     emblem_sha256: str,
     compression: str = car_compression.DEFAULT,
 ) -> str:
-    bars = (car.get("handling") or {}).get("bars") or {}
     payload = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
@@ -1447,7 +1499,7 @@ def _package_input_fp(
         "model": t["model"],
         "family": t["family"],
         "group": group,
-        "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
+        "garage": _garage_manifest_fields(car),
         "version": version,
         "builder": car_builder,
         "picture": picture_sha256,
@@ -1483,7 +1535,7 @@ def _pack_one_car(
     parallel_compression: bool = True,
     compression_workers: int | None = None,
 ) -> tuple[Path, int, list[str], dict | None]:
-    from dsfforza.build import car_package
+    from dsfforza.build import car_package, clone_vehicle, port_car
 
     comp_mode = car_compression.normalize_mode(compression)
     key = key_of(car["game"], car["media"])
@@ -1492,9 +1544,14 @@ def _pack_one_car(
     picture_path = build / "pack" / "pictures" / f"dsfforza_{car['media'].lower()}.dds"
     pic_bytes = picture_path.read_bytes() if picture_path.exists() else fallback_picture
     chnk_path = build / "work" / f"{car['media']}.chnk"
+    vsct_spec = port_car.vsct_spec_from_dict(car.get("vsct"))
 
     def package_fingerprint(c_digest: str) -> str:
-        vsct_bytes = car_package.host_vsct(vanilla, car["host"])
+        vsct_bytes = (
+            clone_vehicle.build_vsct_records(0, vsct_spec)
+            if vsct_spec is not None
+            else car_package.host_vsct(vanilla, car["host"])
+        )
         return _package_input_fp(
             chunk_sha256=c_digest,
             vsct_sha256=sha256(vsct_bytes),
@@ -1540,7 +1597,13 @@ def _pack_one_car(
     images[EMBLEM] = emblem
     raw_sha_box: list[str] | None = [] if (record_index and fp is None and chunk_digest is None) else None
     model_id, car_sp = car_package.make_bytes(
-        chnk_path, None, car["host"], vanilla, as_bytearray=True, raw_sha256_out=raw_sha_box
+        chnk_path,
+        None,
+        car["host"],
+        vanilla,
+        as_bytearray=True,
+        raw_sha256_out=raw_sha_box,
+        vsct_override=vsct_spec,
     )
     if record_index and fp is None:
         c_digest = (
@@ -1555,7 +1618,6 @@ def _pack_one_car(
             car_sp, comp_mode, parallel=parallel_compression, max_workers=compression_workers
         )
         summary = compressed_summary_from_plain(summary, car_sp)
-    bars = (car.get("handling") or {}).get("bars") or {}
     requires = list(PIPELINE_REQUIRES)
     requires.extend(shader_requirements(car_sp, summary=summary))
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
@@ -1575,7 +1637,7 @@ def _pack_one_car(
             "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
             "maker_group": group,
         },
-        "garage": {k.lower(): v for k, v in bars.items() if k.lower() in GARAGE_KEYS},
+        "garage": _garage_manifest_fields(car),
         "requires": requires,
         "source": source,
     }

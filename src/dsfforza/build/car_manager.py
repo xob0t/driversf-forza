@@ -1331,16 +1331,21 @@ class Manager:
         for i, key in enabled:
             m = self.manifest(key)
             n, g, src = m["names"], m.get("garage", {}), m.get("source", {})
-            fields = [
-                f"host = {m['car']['host']}",
-                f"key = {_lua_string(key)}",
-                f"media = {_lua_string(src.get('media') or key)}",
-                f"name = {_lua_string(n['display'])}",
-                f"make = {_lua_string(n['make'])}",
-                f"model = {_lua_string(n['model'])}",
-                f"year = {_lua_string(n.get('year') or '')}",
-                f"game = {_lua_string(src.get('game') or '')}",
-            ] + [f"{k} = {g[k]}" for k in ("speed", "strength", "drift") if k in g]
+            fields = (
+                [
+                    f"host = {m['car']['host']}",
+                    f"key = {_lua_string(key)}",
+                    f"media = {_lua_string(src.get('media') or key)}",
+                    f"name = {_lua_string(n['display'])}",
+                    f"make = {_lua_string(n['make'])}",
+                    f"model = {_lua_string(n['model'])}",
+                    f"year = {_lua_string(n.get('year') or '')}",
+                    f"game = {_lua_string(src.get('game') or '')}",
+                ]
+                + [f"{k} = {g[k]}" for k in ("speed", "strength", "drift") if k in g]
+                + [f"{k} = {_lua_string(g[k])}" for k in dsfcar.GARAGE_STR_KEYS if k in g]
+                + [f"{k} = {g[k]}" for k in dsfcar.GARAGE_INT_KEYS if k in g]
+            )
             rows.append(f"\t\t[{i}] = {{ " + ", ".join(fields) + " },")
         return "\n".join(
             [

@@ -889,11 +889,146 @@ def _body_boxes(body, place, engine: str | None) -> tuple[Box | None, Box | None
     return forza_box, forza_hull_box, _exposed_boxes_from_secs(sec_boxes, engine)
 
 
+def _box_corners(box: Box) -> list[tuple[float, float, float]]:
+    lo, hi = box.lo, box.hi
+    return [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+
+
+def _box_surface_tris(box: Box) -> np.ndarray:
+    """12 outward-facing surface triangles (12, 3, 3) of an axis-aligned Box."""
+    x0, y0, z0 = box.lo
+    x1, y1, z1 = box.hi
+    return np.array(
+        [
+            ((x1, y0, z0), (x1, y1, z0), (x1, y1, z1)),
+            ((x1, y0, z0), (x1, y1, z1), (x1, y0, z1)),
+            ((x0, y0, z1), (x0, y1, z1), (x0, y1, z0)),
+            ((x0, y0, z1), (x0, y1, z0), (x0, y0, z0)),
+            ((x0, y1, z0), (x0, y1, z1), (x1, y1, z1)),
+            ((x0, y1, z0), (x1, y1, z1), (x1, y1, z0)),
+            ((x0, y0, z1), (x0, y0, z0), (x1, y0, z0)),
+            ((x0, y0, z1), (x1, y0, z0), (x1, y0, z1)),
+            ((x0, y0, z1), (x1, y0, z1), (x1, y1, z1)),
+            ((x0, y0, z1), (x1, y1, z1), (x0, y1, z1)),
+            ((x1, y0, z0), (x0, y0, z0), (x0, y1, z0)),
+            ((x1, y0, z0), (x0, y1, z0), (x1, y1, z0)),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _build_host_free_field(panels: dict[tuple, Panel], layout, upvh_data: bytes) -> HostField:
+    """Build a donor-free HostField purely from Forza panel boxes and shut-line triangles
+    (zero reads of any donor MODL vertex/index buffer, s12, or UV1)."""
+    from dsfforza.convert.damage.hierarchy_gen import _glass_side
+
+    h = upvh_mod.parse(upvh_data)
+    body_box = layout.body_box
+    centre = np.asarray(body_box.centre, dtype=np.float64)
+    half_size = np.maximum(np.asarray(body_box.size, dtype=np.float64) * 0.5, 1e-3)
+
+    points: list[tuple[float, float, float]] = []
+    disp: list[tuple[float, float, float]] = []
+    pairs_out: list[tuple[int, int]] = []
+    by_pair: dict[tuple[int, int], Grid] = {}
+    pair_box_cache: dict[tuple[int, int], Box] = {}
+    all_norm: list[tuple[float, float, float]] = []
+    tris: list[tuple] = []
+
+    for pair, panel in sorted(panels.items()):
+        if panel.role == 8:
+            side = _glass_side(h, panel.record)
+            spec = layout.windscreen if side == "front" else layout.rear_glass
+            box = spec[0] if spec is not None else None
+        else:
+            box = layout.panels.get(panel.role)
+        if box is None:
+            continue
+        pair_box_cache[pair] = box
+        corners = _box_corners(box)
+        base_idx = len(points)
+        norm_c = [tuple(((corners[i][a] - centre[a]) / half_size[a]) for a in range(3)) for i in range(len(corners))]
+        points.extend(corners)
+        disp.extend([(0.0, 0.0, 0.0)] * len(corners))
+        pairs_out.extend([pair] * len(corners))
+        all_norm.extend(norm_c)
+        by_pair[pair] = Grid(norm_c, list(range(base_idx, base_idx + len(corners))))
+
+        if panel.role not in BODY:
+            continue
+        is_paint = panel.role != 37
+        raw_tris = None if panel.role == 37 else layout.panel_tris.get(panel.role)
+        tri_arr = raw_tris if (raw_tris is not None and len(raw_tris)) else _box_surface_tris(box)
+        e1 = tri_arr[:, 1] - tri_arr[:, 0]
+        e2 = tri_arr[:, 2] - tri_arr[:, 0]
+        cr = np.cross(e1, e2)
+        clen = np.sqrt((cr * cr).sum(axis=1))
+        valid = clen > 1e-12
+        if not valid.any():
+            continue
+        t_ok = tri_arr[valid]
+        n_ok = cr[valid] / clen[valid, None]
+        nt = (t_ok - centre) / half_size
+        nt_list = nt.tolist()
+        nm_list = n_ok.tolist()
+        for tri_c, nm in zip(nt_list, nm_list, strict=True):
+            tris.append(
+                (
+                    (
+                        (tri_c[0][0], tri_c[0][1], tri_c[0][2]),
+                        (tri_c[1][0], tri_c[1][1], tri_c[1][2]),
+                        (tri_c[2][0], tri_c[2][1], tri_c[2][2]),
+                    ),
+                    pair,
+                    (nm[0], nm[1], nm[2]),
+                    is_paint,
+                )
+            )
+
+    f = HostField(
+        points=points,
+        disp=disp,
+        pairs=pairs_out,
+        box=body_box,
+        by_pair=by_pair,
+        all_grid=Grid(all_norm, list(range(len(all_norm)))) if all_norm else None,
+        uv1=None,
+        local=set(),
+        tris=tris,
+    )
+    f._pair_box_cache = pair_box_cache
+    return f
+
+
+def _remap_host_free_field(f: HostField, moved: np.ndarray) -> HostField:
+    """Remap all panel pair keys in a host-free HostField after UPVH renumbering."""
+
+    def mp(pair: tuple[int, int]) -> tuple[int, int]:
+        return (int(moved[0, pair[0]]), int(moved[1, pair[1]]))
+
+    out = HostField(
+        points=f.points,
+        disp=f.disp,
+        pairs=[mp(p) for p in f.pairs],
+        box=f.box,
+        by_pair={mp(k): v for k, v in f.by_pair.items()},
+        all_grid=f.all_grid,
+        uv1=None,
+        local=set(),
+        tris=[(corners, mp(pair), nrm, is_paint) for corners, pair, nrm, is_paint in f.tris],
+    )
+    old_cache = f.__dict__.get("_pair_box_cache")
+    if old_cache is not None:
+        out._pair_box_cache = {mp(k): v for k, v in old_cache.items()}
+    return out
+
+
 class DamagePlan:
     """Everything the damage conversion needs from the host, read before the
     converter replaces the host's geometry."""
 
     independent: panel_binding.Allocation | None = None
+    _host_free_mesh: bool = False
 
     def __init__(
         self,
@@ -909,6 +1044,7 @@ class DamagePlan:
         *,
         host_cache: dict | None = None,
         exclude_box_sections: frozenset[str] = frozenset(),
+        host_free_layout=None,
     ):
         from dsfforza.convert import forza2dsf
 
@@ -920,32 +1056,12 @@ class DamagePlan:
         # _patch_markers only; an explicit `engine` argument always wins.
         self.engine = engine or self.opts.engine
         self.log = log
+        self._host_free_mesh = host_free_layout is not None
+        self._hf_panel_boxes: dict[int, Box] = dict(host_free_layout.panels) if host_free_layout is not None else {}
         nonr = child(full, "NONR")
         self._entries = stream, full, exterior, interior
         self.upvh = payload(stream, child(nonr, "UPVH"))
-        cache_key = None
-        if host_cache is not None:
-            cache_key = (
-                "damage_host",
-                frozenset(local_materials(stream, full)),
-                frozenset(local_materials(stream, exterior)),
-                interior is not None,
-            )
-            cached = host_cache.get(cache_key)
-        else:
-            cached = None
-        if cached is not None:
-            self.panels, self.full_field, self.ext_field, self.int_uv1, int_local = cached
-            if int_local is not None:
-                self.int_local = int_local
-        else:
-            self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
-            self.full_field, self.ext_field, self.int_uv1 = host_setup(stream, full, exterior, interior)
-            int_local = local_materials(stream, interior) if interior is not None else None
-            if int_local is not None:
-                self.int_local = int_local
-            if host_cache is not None and cache_key is not None:
-                host_cache[cache_key] = (self.panels, self.full_field, self.ext_field, self.int_uv1, int_local)
+        self._init_host_fields(stream, full, exterior, interior, nonr, host_cache, host_free_layout)
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         # The Forza car's box (placed), over its finest body LOD, plus projection boxes for
         # exposed inner geometry (split_exposed, _expose).
@@ -985,6 +1101,37 @@ class DamagePlan:
         self.report: dict = {"panels": {}}
         self._mirror_plan_report: dict = {}
 
+    def _init_host_fields(self, stream, full, exterior, interior, nonr, host_cache, host_free_layout) -> None:
+        """Initialise panel map and crush/UV1 fields from either Forza layout (host-free) or the donor."""
+        if self._host_free_mesh:
+            self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
+            self.full_field = self.ext_field = _build_host_free_field(self.panels, host_free_layout, self.upvh)
+            self.int_uv1 = None
+            return
+        cache_key = None
+        if host_cache is not None:
+            cache_key = (
+                "damage_host",
+                frozenset(local_materials(stream, full)),
+                frozenset(local_materials(stream, exterior)),
+                interior is not None,
+            )
+            cached = host_cache.get(cache_key)
+        else:
+            cached = None
+        if cached is not None:
+            self.panels, self.full_field, self.ext_field, self.int_uv1, int_local = cached
+            if int_local is not None:
+                self.int_local = int_local
+            return
+        self.panels = host_panels(self.upvh, payload(stream, child(nonr, "MODL")))
+        self.full_field, self.ext_field, self.int_uv1 = host_setup(stream, full, exterior, interior)
+        int_local = local_materials(stream, interior) if interior is not None else None
+        if int_local is not None:
+            self.int_local = int_local
+        if host_cache is not None and cache_key is not None:
+            host_cache[cache_key] = (self.panels, self.full_field, self.ext_field, self.int_uv1, int_local)
+
     def bind_panels(self, groups: tuple[panel_binding.PanelGroup, ...], *, seed: bytes) -> bool:
         """Install the complete plan before the first lighting or geometry assignment."""
         if not groups:
@@ -999,8 +1146,11 @@ class DamagePlan:
             panels = host_panels(allocation.hierarchy, allocation.modl)
             identity = np.tile(np.arange(256, dtype=np.uint8), (2, 1))
             if not np.array_equal(allocation.moved, identity):
-                fields = panel_binding.rebind_fields(stream, (full, exterior, interior), allocation.moved)
-                self.full_field, self.ext_field, self.int_uv1 = fields
+                if self._host_free_mesh:
+                    self.full_field = self.ext_field = _remap_host_free_field(self.full_field, allocation.moved)
+                else:
+                    fields = panel_binding.rebind_fields(stream, (full, exterior, interior), allocation.moved)
+                    self.full_field, self.ext_field, self.int_uv1 = fields
         except (ValueError, OverflowError) as exc:
             self.report["independent_panels"] = {"fallback": str(exc)}
             return False
@@ -3009,6 +3159,9 @@ class DamagePlan:
     def _border_motion(self, f: HostField) -> dict:
         """{frozenset of the two roles: median crush (m) of the host's vertices
         where panels of those roles meet} over the host's rigid panels."""
+        if self._host_free_mesh:
+            self.report["host_free_mesh"] = True
+            return {}
         key = _field_token(f)
         if key in self._motion:
             out = self._motion[key]
@@ -3179,6 +3332,23 @@ class DamagePlan:
             w[sel] = t * t * (3.0 - 2.0 * t)
         return w
 
+    def _synth_disp_for_pair(self, pair, pos_v: np.ndarray) -> np.ndarray:
+        """Synthesize host-free crush displacement `(N, 3)` via `mesh_fields.synthesize_crush`."""
+        from dsfforza.convert.damage import mesh_fields
+
+        if not len(pos_v):
+            return np.empty((0, 3), dtype=np.float64)
+        role = self.panels[pair].role if pair in self.panels else mesh_fields.CHASSIS_ROLE
+        roles = np.full(len(pos_v), role, dtype=np.int32)
+        s12_pos, _ = mesh_fields.synthesize_crush(
+            pos_v,
+            None,
+            roles,
+            self.forza_box,
+            panel_boxes=self._hf_panel_boxes,
+        )
+        return s12_pos - pos_v
+
     def _disp(self, f: HostField, pair, p) -> tuple:
         """Crush displacement (s12 - position) at placed point p: the host
         panel's, inverse-distance weighted over its nearest vertices in
@@ -3186,11 +3356,15 @@ class DamagePlan:
         cache = self.__dict__.setdefault("_disp_cache", {})
         key = (_field_token(f), pair, p)
         if key not in cache:
-            src, flip = self._source(f, pair)
-            grid = f.by_pair[src] if src is not None else f.all_grid
-            q = self._forza_norm(p)
-            hits = grid.nearest((-q[0], q[1], q[2]) if flip else q, self.opts.k)
-            cache[key] = self._weighted_disp(f, grid, flip, hits, f.box.scale_to(self.forza_box))
+            if self._host_free_mesh:
+                d = self._synth_disp_for_pair(pair, np.asarray([p], dtype=np.float64))[0]
+                cache[key] = (float(d[0]), float(d[1]), float(d[2]))
+            else:
+                src, flip = self._source(f, pair)
+                grid = f.by_pair[src] if src is not None else f.all_grid
+                q = self._forza_norm(p)
+                hits = grid.nearest((-q[0], q[1], q[2]) if flip else q, self.opts.k)
+                cache[key] = self._weighted_disp(f, grid, flip, hits, f.box.scale_to(self.forza_box))
         return cache[key]
 
     @staticmethod
@@ -3251,6 +3425,8 @@ class DamagePlan:
         n = len(pos_v)
         if not n:
             return np.empty((0, 3), dtype=np.float64)
+        if self._host_free_mesh:
+            return self._synth_disp_for_pair(pair, pos_v)
         _, first, inv = np.unique(raw_codes, return_index=True, return_inverse=True)
         pos_u = pos_v[first]
         src, flip = self._source(f, pair)
@@ -3301,11 +3477,27 @@ class DamagePlan:
             qs = [(-q[0], q[1], q[2]) for q in qs]
         return qs, qs
 
+    def _disp_prefetch_host_free(self, cache: dict, fid: int, keys) -> None:
+        by_pair: dict[tuple, list] = defaultdict(list)
+        seen_k: set[tuple] = set()
+        for pair, p in keys:
+            ck = (fid, pair, p)
+            if ck not in cache and ck not in seen_k:
+                seen_k.add(ck)
+                by_pair[pair].append(p)
+        for pair, pts_list in by_pair.items():
+            disp_arr = self._synth_disp_for_pair(pair, np.asarray(pts_list, dtype=np.float64).reshape(-1, 3))
+            for p, row in zip(pts_list, disp_arr.tolist(), strict=True):
+                cache[(fid, pair, p)] = (row[0], row[1], row[2])
+
     def _disp_prefetch(self, f: HostField, keys) -> None:
         """_disp for many (pair, p) at once into its cache (Grid.nearest_arrays per
         host grid; exact math.dist on the k winners matches _disp bit-for-bit)."""
         cache = self.__dict__.setdefault("_disp_cache", {})
         fid = _field_token(f)
+        if self._host_free_mesh:
+            self._disp_prefetch_host_free(cache, fid, keys)
+            return
         groups = defaultdict(dict)  # (source panel, flip) -> {p: [pairs]}
         for pair, p in keys:
             if (fid, pair, p) not in cache:
@@ -3597,8 +3789,56 @@ class DamagePlan:
                 groups[(mat, False)].append((si, ni, pos_v[ni], raw_codes[ni], b0[ni], b1[ni]))
         return groups, sub_sizes
 
+    def _finish_uv1_host_free(self, builder, parsed_subs: list, pair) -> dict[int, tuple]:
+        """Synthesize host-free planar decal UV1 arrays for all 32-byte subs of one panel."""
+        from dsfforza.convert.damage import mesh_fields
+        from dsfforza.convert.plates import PLATE_UV
+
+        buf = builder.buffers.get(32)
+        if buf is None:
+            return {}
+        role = self.panels[pair].role if pair in self.panels else mesh_fields.CHASSIS_ROLE
+        o9, o5, _ = LAYOUT[32]
+        u8 = np.frombuffer(buf, dtype=np.uint8)
+        n_buf = len(buf) // 32
+        uv0_all = np.ndarray((n_buf, 2), dtype="<f2", buffer=buf, offset=8, strides=(32, 2))
+        u0, v0, u1, v1 = PLATE_UV
+        plate_mats = {self.f2d.PAINT, self.f2d.SHARED_EXTERIOR["paint"]}
+        results: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for si, (sub, _idx, v_arr, _raw_codes, pos_v, _seam_pos) in enumerate(parsed_subs):
+            if sub.stride != 32 or not len(v_arr):
+                continue
+            offs = v_arr * 32
+            is_lit = u8[offs + (o9 + 2)] > 0
+            nrm = _stored_normals_arr(u8[offs + o5], u8[offs + (o5 + 1)])
+            roles = np.full(len(v_arr), role, dtype=np.int32)
+            if sub.material in plate_mats:
+                sub_uv0 = uv0_all[v_arr].astype(np.float64)
+                is_plate = (
+                    (sub_uv0[:, 0] >= u0 - 1e-3)
+                    & (sub_uv0[:, 0] <= u1 + 1e-3)
+                    & (sub_uv0[:, 1] >= v0 - 1e-3)
+                    & (sub_uv0[:, 1] <= v1 + 1e-3)
+                )
+            else:
+                is_plate = None
+            uv_arr = mesh_fields.synthesize_decal_uv1(
+                pos_v,
+                nrm,
+                roles,
+                self.forza_box,
+                is_lit_lamp=is_lit,
+                is_plate=is_plate,
+                panel_boxes=self._hf_panel_boxes,
+            )
+            results[si] = (uv_arr, np.zeros(len(v_arr), dtype=np.int32), np.ones(len(v_arr), dtype=bool))
+        del u8, uv0_all
+        return results
+
     def _finish_uv1_batch(self, builder, parsed_subs: list, pair, f: HostField) -> dict[int, tuple]:
         """Compute UV1 and host chart arrays for all 32-byte subs of one panel in coalesced batches."""
+        if self._host_free_mesh:
+            return self._finish_uv1_host_free(builder, parsed_subs, pair)
         if f.uv1 is None:
             return {}
         groups, sub_sizes = self._group_uv1_subs(builder, parsed_subs, f)
@@ -3716,7 +3956,7 @@ class DamagePlan:
         f: HostField,
     ) -> tuple[dict[int, tuple], dict[tuple[int, int, int], tuple | None]]:
         """Coalesce UV1 seam queries across all 32-byte submodels of one panel."""
-        if f.uv1 is None or not uv1_results:
+        if self._host_free_mesh or f.uv1 is None or not uv1_results:
             return {}, {}
         sub_seams, by_grp = self._collect_panel_seams(builder, parsed_subs, uv1_results, f)
         panel_hits: dict[tuple[int, int, int], tuple | None] = {}
@@ -4129,11 +4369,102 @@ class DamagePlan:
                     sources.append((new, group))
         return merged
 
+    def plate_panel(self, plate, lod: int) -> tuple[int, int]:
+        """Resolve the damage panel pair `(slot, model)` for a host-free `Plate`."""
+        from dsfforza.convert import plates as plates_mod
+
+        kind, roles = section_rule(f"{plate.surface}{plates_mod.SECTION_SUFFIX}{plate.end}")
+        centre = plate.point(0.0, 0.0, lod)
+        if kind == "fixed":
+            return self._first(roles) or self.chassis
+        if kind == "side":
+            return self._side_panel(roles, centre) or self.chassis
+        if kind == "majority":
+            cands = [p for p in self.panels_with(roles) if self._host_box(p.pair) is not None]
+            if cands:
+
+                def _box_dist2(panel: Panel) -> float:
+                    box = self._host_box(panel.pair)
+                    assert box is not None
+                    return sum(
+                        (
+                            (box.lo[a] - centre[a]) ** 2
+                            if centre[a] < box.lo[a]
+                            else ((centre[a] - box.hi[a]) ** 2 if centre[a] > box.hi[a] else 0.0)
+                        )
+                        for a in range(3)
+                    )
+
+                return min(cands, key=_box_dist2).pair
+        return self._first(roles) or self.chassis
+
+    def append_host_free_plates(
+        self,
+        builder,
+        panel_subs: dict[tuple, list],
+        plates_list: list,
+        lod: int,
+        *,
+        exterior: bool,
+    ) -> None:
+        """Synthesize host-free stride-32 plate submodels via `plates.synthesize_plate_mesh`
+        with panel-matched `s9`, synthesized `s12` crush targets, and `PLATE_CLEAN_UV1`."""
+        from dsfforza.convert import plates as plates_mod
+        from dsfforza.convert.damage import mesh_fields
+
+        if not plates_list:
+            return
+        for plate in plates_list:
+            pair = self.plate_panel(plate, lod)
+            b0, b1 = self.bound(pair)
+            s9 = (b0, b1, 0, 1)
+            base_pm = plates_mod.synthesize_plate_mesh(
+                plate, lod=lod, exterior=exterior, s9=s9, uv1=plates_mod.PLATE_CLEAN_UV1
+            )
+            pos_arr = np.asarray(base_pm.positions, dtype=np.float64)
+            nrm_arr = np.asarray(base_pm.normals, dtype=np.float64)
+            role = self.panels[pair].role if pair in self.panels else mesh_fields.CHASSIS_ROLE
+            roles = np.full(len(pos_arr), role, dtype=np.int32)
+            s12_pos, _ = mesh_fields.synthesize_crush(
+                pos_arr,
+                nrm_arr,
+                roles,
+                self.forza_box,
+                panel_boxes=self._hf_panel_boxes,
+            )
+            pm = plates_mod.synthesize_plate_mesh(
+                plate,
+                lod=lod,
+                exterior=exterior,
+                s9=s9,
+                uv1=plates_mod.PLATE_CLEAN_UV1,
+                crush_positions=[tuple(row) for row in s12_pos.tolist()],
+            )
+            idx_list = list(struct.unpack(f"<{len(pm.indices) // 2}H", pm.indices))
+            sub = builder.add_flat(pm.material, pm.vertices, idx_list)
+            if not np.allclose(s12_pos, pos_arr, atol=1e-6):
+                verts = list(range(sub.base_vertex, sub.base_vertex + pm.vertex_count))
+                _write_normal_deltas(
+                    builder.buffers[sub.stride],
+                    sub.stride,
+                    LAYOUT[sub.stride][1],
+                    sub.base_vertex,
+                    idx_list,
+                    verts,
+                    pos_arr,
+                    s12_pos,
+                )
+            panel_subs.setdefault(pair, []).append(sub)
+            self.drawn.add(pair)
+
     def full_lod(self, builder, part_lods: dict, mask: int, lod: int, **kwargs) -> None:
         """Full entry, one detail mask: per-panel MODL parts plus the merged part 0."""
+        hf_plates = kwargs.pop("host_free_plates", None)
         if kwargs.get("lamps") is not None:
             self._lamps = kwargs["lamps"]
         panel_subs = self._geometry(builder, self.car.body, lod, self.full_field, record_box=True, **kwargs)
+        if hf_plates:
+            self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=False)
         for pair, subs in panel_subs.items():
             part = self.panels[pair].part if pair in self.panels else None
             if part is not None and part != 0:
@@ -4146,9 +4477,12 @@ class DamagePlan:
     def exterior(self, builder, lod: int, sections=None, **kwargs) -> list:
         """Exterior entry: the merged body only (vanilla exteriors have no panel parts).
         sections: the body's sections to draw (default all; cockpit.chase leaves out the LOD-1 cabin)."""
+        hf_plates = kwargs.pop("host_free_plates", None)
         panel_subs = self._geometry(
             builder, self.car.body if sections is None else sections, lod, self.ext_field, **kwargs
         )
+        if hf_plates:
+            self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=True)
         sources = [] if builder.dial_trace else None
         merged = self._merge(builder, panel_subs, sources=sources)
         drop = {id(s) for subs in panel_subs.values() for s in subs}
@@ -4196,11 +4530,55 @@ class DamagePlan:
                 u_map[v] = mat
         return buffers, users
 
+    def _interior_uv1_host_free(self, stream, interior) -> int:
+        """Synthesize host-free planar decal UV1 on the rebuilt interior entry's 32-byte vertices."""
+        from dsfforza.convert.damage import mesh_fields
+
+        buffers, users = self._collect_interior_uv1_buffers(stream, interior)
+        written = 0
+        bonnet_box = self._hf_panel_boxes.get(mesh_fields.BONNET_ROLE)
+        for uid, (vxdt, stride, o_uv1, o5) in buffers.items():
+            u_map = users[uid]
+            if not u_map:
+                continue
+            buf = bytearray(payload(stream, vxdt))
+            n_buf = len(buf) // stride
+            v_arr = np.asarray(sorted(u_map), dtype=np.int64)
+            raw_all = np.ndarray((n_buf, 3), dtype="<i2", buffer=buf, offset=0, strides=(stride, 2))
+            pos_v = raw_all[v_arr].astype(np.float64) / POSITION_UNITS
+            u8 = np.frombuffer(buf, dtype=np.uint8)
+            if o5 is not None:
+                nrm_arr = _stored_normals_arr(u8[v_arr * stride + o5], u8[v_arr * stride + o5 + 1])
+            else:
+                nrm_arr = np.zeros((len(v_arr), 3), dtype=np.float64)
+            roles = np.full(len(v_arr), mesh_fields.CHASSIS_ROLE, dtype=np.int32)
+            if bonnet_box is not None:
+                lo_b = np.asarray(bonnet_box.lo, dtype=np.float64) - 0.02
+                hi_b = np.asarray(bonnet_box.hi, dtype=np.float64) + 0.02
+                roles[((pos_v >= lo_b) & (pos_v <= hi_b)).all(axis=1)] = mesh_fields.BONNET_ROLE
+            uv_arr = mesh_fields.synthesize_decal_uv1(
+                pos_v,
+                nrm_arr,
+                roles,
+                self.forza_box,
+                panel_boxes=self._hf_panel_boxes,
+            )
+            np.ndarray((n_buf, 2), dtype="<f2", buffer=buf, offset=o_uv1, strides=(stride, 2))[v_arr] = uv_arr.astype(
+                "<f2"
+            )
+            written += len(v_arr)
+            del raw_all, u8
+            vxdt.payload = bytes(buf)
+        self.report["interior_uv1"] = written
+        return written
+
     def interior_uv1(self, stream, interior) -> int:
         """Decal-atlas UV1 for the rebuilt interior entry's 32-byte vertices (its
         outer shell's paint: the bonnet seen from the cockpit), from the host
         interior's shell by nearest triangle of the same material class, any
         panel. Call after the interior is rebuilt. Returns vertices written."""
+        if self._host_free_mesh:
+            return self._interior_uv1_host_free(stream, interior)
         if self.int_uv1 is None:
             return 0
         f = self.__dict__.get("_int_field")
@@ -4647,10 +5025,14 @@ class DamagePlan:
         nonr = child(full, "NONR")
         modl_data = payload(stream, child(nonr, "MODL"))
         new_panels = host_panels(new_upvh, modl_data)
-        fields = panel_binding.rebind_fields(stream, (full, exterior, interior), moved)
         self.upvh = child(nonr, "UPVH").payload = new_upvh
         self.panels = new_panels
-        self.full_field, self.ext_field, self.int_uv1 = fields
+        if self._host_free_mesh:
+            self.full_field = self.ext_field = _remap_host_free_field(self.full_field, moved)
+            self.int_uv1 = None
+        else:
+            fields = panel_binding.rebind_fields(stream, (full, exterior, interior), moved)
+            self.full_field, self.ext_field, self.int_uv1 = fields
         self.chassis = (0, 0) if (0, 0) in self.panels else min(self.panels)
         self._host_cache = None
         self._assign.clear()

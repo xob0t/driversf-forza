@@ -429,85 +429,113 @@ box, as today's host field does, but always from the same well-understood car.
     (`006C0690`/`006C0DE0` read only `+0x48`/`+0x4C`; `008C7430` uses vehicle
     bounds; `006A52B0` only checks finite/non-degenerate axes at load).
 - **Still remaining before a single-template UPVH generator can replace host selection:**
-  - **Root hull collision (`#903` Item 4c):** single-box panel OBBs, `20 kg/m³`
-    mass (`5 kg` floor), exact cuboid inertia, and confirmed-static hinge
-    defaults (PR #1110) are now wired directly into `hierarchy_gen.py`; only
-    the 5-box compound root hull (`ROOT_HULL_266_PRIMS`) still maps from `266`
-    Desanne until Item 4c lands.
-  - **Crush displacement field (`s12`) and decal `UV1`** per panel role:
-    per-vertex data with no Forza counterpart (remapped by role in
-    `install_host_free_hierarchy`, with spatial vertex seeding for roles absent
-    from the donor such as active-aero role `124` or 4-door rear doors on a
-    2-door donor).
   - **6-wheel vehicles (`dims.middle_axle`):** FH4 6x6 trucks are not yet
     supported by `hierarchy_gen.py` (guarded with a clear `ValueError`; 0 of
     721 FH1/FM4 cars are 6-wheelers).
-  - **Materials (`MACO`), chassis texture slot, `SSIC` `VSCT` metadata,
-    `vehicleStats` base row, `VSRT` fallback, and plate donor geometry:**
-    detailed in [Single-template `--host-free` mode](#single-template---host-free-mode)
-    below.
+  - **Base materials (`MACO`) & chassis texture slot, plus fallback-only
+    `VSRT`/interior:** detailed in [Single-template `--host-free`
+    mode](#single-template---host-free-mode) below.
   - Start with no inherited animation; add tracks only for verified moving parts.
 
 ### Single-template `--host-free` mode
 
 Opt-in `--host-free` (`port_car.py` and `port_batch.py`, default `False`,
-isolated in `builder_version.car_key` / `carstore`) combines the single-template
-UPVH/MODL generator (`--host-free-hierarchy`, PR #1117) with host-free VO3D
-synthesis (`handling_dsf.synthesize_vo3d`, PR #1116) against fixed template
-**`266` ASYM Desanne** (`HOST_FREE_TEMPLATE_ID = 266`, unless an explicit
-`--host` overrides it), skipping per-car `host_select` for vehicle cloning:
+isolated in `builder_version.car_key` / `carstore`) combines all five
+host-free pillars against fixed template **`266` ASYM Desanne**
+(`HOST_FREE_TEMPLATE_ID = 266`, unless an explicit `--host` overrides it),
+skipping per-car `host_select` for vehicle cloning:
 
 - **Decoupled from host `266`:**
-  - **UPVH + MODL skeleton:** generated from Forza geometry + the `266`
+  - **UPVH + MODL skeleton (`#1117`):** generated from Forza geometry + the `266`
     structural schema (`hierarchy_gen.py`), with zero blind header/record bytes,
-    zero dead `kind=0` MODL shadow parts, PR #1110 panel OBBs/masses/inertias/hinges,
-    direct mirror mounting, generated lights (`generated_lights`), active markers
-    only, and FH4 directional wheel spinner splitting (`entry.split_wheel_hubs`
-    with `allow_empty=True` on generated skeletons).
+    zero dead `kind=0` MODL shadow parts, clean empty `full`/`exterior` MODL
+    skeletons (zero donor LOD geometry copied), PR #1110 panel
+    OBBs/masses/inertias/hinges, direct mirror mounting, generated lights
+    (`generated_lights`), active markers only, and FH4 directional wheel spinner
+    splitting (`entry.split_wheel_hubs` with `allow_empty=True` on generated
+    skeletons).
+  - **Root collision hull PDL (`#1137`):** derived directly from the Forza
+    body's silhouette and wheel arches (`hull.derive_root_hull`: 2-box sedan/coupe
+    or 3-box pickup/open-bed compound OBB hull + `DamagePlan._patch_root_hull`),
+    zero root hull boxes copied from `266`.
+  - **Crush displacement (`s12`) & planar decal (`UV1`) fields (`#1138`):**
+    synthesized directly from Forza panel geometry via `mesh_fields.py`
+    (`synthesize_crush` and `synthesize_decal_uv1`) inside `DamagePlan`
+    (`host_free_layout` path, skipping `host_setup` completely). Zero donor
+    `s12`/`UV1` bytes are copied from template `266`'s mesh; lit-lamp shatter
+    tiles and glass crack/shatter tiles are assigned directly with zero
+    non-lit body leakage into the lamp shatter tile.
+  - **Licence plates (`#1130`):** planned with `plates.plan(..., host=None)`
+    using `plates.standard_plates()` (canonical `0.360 × 0.135 m` front/rear
+    standard plates) and synthesized directly via `plates.synthesize_plate_mesh()`
+    (stride-32 VDCL, `PLATE_MATERIAL_FULL`/`PLATE_MATERIAL_EXTERIOR`, panel-bound
+    `s9`, synthesized `s12`, and `PLATE_CLEAN_UV1`), with zero reads of `266`'s
+    plate submodels.
+  - **SSIC `VSCT` metadata & occupant rig (`#1136`):** derived from Forza data
+    via `clone_vehicle.derive_vsct_spec` (`port_car.derive_host_free_vsct`,
+    including `sport_roof_clearance` for `DriverSport` -> `DriverSport_t`
+    promotion and `List_UpgradeDrivetrainTransmission` CVT / single-gear EV
+    `is_automatic` detection). Written into `dngvehicles.sp` (single-car and
+    bulk batch merge), `.dsfcar` packages (`car_package.make_bytes(...,
+    vsct_override=...)`), and passed to `cockpit.vsct_rig(..., rig=...)` so
+    `patch_seats` aligns the driver to the derived rig.
+  - **`vehicleStats` metadata (`#1131`):** derived from Forza `gamedb.slt` via
+    `vehiclestats_meta.derive` (`year`, `cylinders`, `drivetrain`,
+    `powerImperial`/`powerMetric`, `torqueImperial`/`torqueMetric`,
+    `weightImperial`/`weightMetric`, `onlineGroup`, `tier`, `price`) alongside
+    `handling_dsf.stat_bars` (`speed`/`strength`/`drift`), emitted into
+    `dngvehicles.lua`, `.dsfcar` `car.json`, and `packages.lua` for
+    `register.lua`.
   - **VO3D handling, cameras, mirrors, visual wheel kinematics, and damage
-    parameters:** synthesized from `FUN_0088AC20` defaults via
+    parameters (`#1116`):** synthesized from `FUN_0088AC20` defaults via
     `handling_dsf.synthesize_vo3d` using the car's own wheel hubs (`hub_y`,
     `axle_mid`), Forza physics, pre-handling Forza overlays (`p430..p435`
     cockpit eye, `p87`/`p95` rim grip, `p538`/`p559` hands, `p605`/`p606`
     speedometer dial, `p535..p537` windscreen bonnet camera), and offline
-    5-neighbor catalog medoids (including `p452/453/455`, `p458`, and
-    `p535..537` fallback on open-top cars without `glassF`). `settle_wheels`
-    and `fit_forza_sound` (`p596 = 0`) run afterward on the synthesized VO3D.
-  - **Engine sound (`VSRT`) primary path:** `forza_sound_plan` still selects
-    the car's Wwise template bank independently by Forza engine match
-    (`721/721` cars; `6/6` in the paired build below).
+    5-neighbor catalog medoids. `settle_wheels` and `fit_forza_sound`
+    (`p596 = 0`) run afterward on the synthesized VO3D.
+  - **Engine sound (`VSRT`) primary path:** `forza_sound_plan` selects the
+    car's Wwise template bank independently by Forza engine match (`721/721`
+    cars).
   - **Paint (`SPSR`), cockpit (`N+1000`), and HUD stat bars:** built from Forza
     (`paint.install`, `cockpit.convert_interior`, `handling_dsf.stat_bars`).
-- **Exact remaining items still copied from template `266` Desanne on `--host-free`:**
-  1. **Root collision hull PDL (`#903` Item 4c):** 5-box compound root hull
-     (`ROOT_HULL_266_PRIMS`) mapped from `266` Desanne onto the Forza body box.
-  2. **Crush displacement (`s12`) and decal (`UV1`) fields:** per-vertex data
-     remapped by role from template `266`'s mesh (`_remap_donor_s9_by_role`,
-     with spatial seeding for roles absent on `266` such as active-aero `124`).
-  3. **SSIC `VSCT` records (`clone_vehicle.register_clones`):** copies `266`'s
-     3 `VSCT` records verbatim except for `spool_id` — specifically `266`'s
-     category/class byte `+2 = 1`, occupant rig byte `+3 = 1` (`DriverSaloon`
-     rather than `0` `DriverSport` used by sports/supercars; `cockpit.patch_seats`
-     reads `vsct_rig` so the driver seat still fits `DriverSaloon` cleanly),
-     name `"ASYM_Desanne_200"`, and trailing flags `(0, 1, 0, 0, 1, 16)`.
-  4. **`vehicleStats` base row (`ported.lua` / `register.lua`):** copies
-     `vehicleStats[266]` as its base before overriding `Speed`/`Strength`/`Drift`
-     stat bars (from `handling_dsf.stat_bars`), `Year`, `dsfforzaMedia`/
-     `dsfforzaName`, and (`--gui` `hud.lua`) `ManufacturerName`/`ModelName`/
-     glyphs/`Picture1`/`GarageEmblem`; garage card `Tier`, `Price`, class, and
-     display-only spec text still borrow `vehicleStats[266]`.
-  5. **Base materials (`MACO`) & chassis texture slot (`dsf_materials`):**
+- **Exact remaining items still using template `266` Desanne on `--host-free`:**
+  1. **Base materials (`MACO`) & chassis texture slot (`dsf_materials`):**
      template `266`'s material definitions (paint/chrome/glass/trim/wheel slots
      and interior material lighting) plus shared SSIC `GPCH` shaders.
-  6. **Licence plate donor geometry (`plates.host_plates`):** `266` Desanne's
-     front (`0.355 × 0.134 m`) and rear (`0.360 × 0.141 m`) DSF plate donors.
-  7. **Fallback-only paths:** `VSRT` engine sound fallback (only if Forza audio
+  2. **Fallback-only paths:** `VSRT` engine sound fallback (only if Forza audio
      fails or `--no-forza-sound`, unless `--sound-host` is given) and interior
-     `N+1000` fallback (only if `--no-cockpit` or cockpit conversion fails).
-  8. **6-wheel vehicles (`dims.middle_axle`):** not yet supported by
+     `N+1000` fallback (only if `--no-cockpit` or cockpit conversion fails;
+     template `266`'s interior MODL LODs are kept only for `host_interior`
+     material layout discovery and that fallback).
+  3. **6-wheel vehicles (`dims.middle_axle`):** not yet supported by
      `hierarchy_gen.py` (raises `ValueError`; `0/721` FH1/FM4 cars).
 
-**Confirmed-runtime validation (2026-12-26):** 6 diverse archetypes built
+**Confirmed-runtime validation (2026-12-26, full 5-pillar `--host-free`):**
+7 diverse archetypes built paired (`default` per-car hosts `227/147/211/252/248/250/135`
+vs `--host-free` single-template `266` Desanne with `--packages --gui`):
+`NIS_370Z_10` (coupe, `rig=0` `DriverSport`), `BMW_M5_12` (sedan, `rig=1`
+`DriverSaloon`), `LAM_DiabloSV_97` (low supercar, `rig=4` `DriverSport_t` via
+roof-clearance promotion), `FOR_F350SuperDuty_08` (heavy pickup, 4-primitive
+3-box hull, `LARGE`, 16-char sanitized VSCT name, `cat=0x0b`), `MER_300SLR_55`
+(open-top classic roadster, `rig=0`, `cat=0x16`), `NIS_Leaf_11` (EV, `Electric`,
+`is_automatic=1`), and `FER_512TR_91` (mid-engine pop-up headlamps, `rig=0`).
+All `7/7` pass `upvh lint` (`0` problems), `7/7` `dsfcar.validate` (`0`
+problems), `7/7` `host_free_mesh=True` with `0` non-lit body shatter-tile
+leaks, `7/7` standard synthesized front/rear plates (`spec="standard"`), exact
+derived `VSCT` bytes in both `dngvehicles.sp` and `.dsfcar`, and full derived
+`vehicleStats` fields in `dngvehicles.lua` and `car.json` (with `0` extra fields
+in `default` builds). Paired `ocean` in-game probes (`-Packages -Damage
+-DamagePanels -DamageSide -Views 'left,front,nose+lit' -DriveSeconds 4`, runs
+`ocean-20261226-053952-r0`/`053952`, `ocean-20261226-060258`/`060237-r0`,
+`ocean-20261226-060237`/`060315`) passed `7/7` with `0` crashes: exact `0.0 mm`
+`DriverEye` X/Y parity on `NIS_370Z_10`, `LAM_DiabloSV_97`, and `FER_512TR_91`,
+matching `DriverSport_t` head clearance under the Diablo roof, synthesized
+front/rear plates moving cleanly with detached bumpers, clean synthesized `s12`
+crush and `UV1` scratches/scuffs, and raised lit pop-up headlamps on
+`FER_512TR_91`.
+
+**Earlier confirmed-runtime validation (2026-12-26, UPVH + VO3D):** 6 diverse archetypes built
 paired (`default` per-car hosts `227/147/248/135/274/225` vs `--host-free`
 single-template `266` Desanne): `NIS_370Z_10` (2-door RWD coupe, same-model),
 `BMW_M5_12` (4-door RWD sedan), `MER_300SLR_55` (open-top classic roadster),
@@ -594,9 +622,8 @@ paired builds, VM tests and remaining ownership conflicts.
    wired into `hierarchy_gen.py`):** `panel_box_from_points`, `panel_body_mass`
    (`max(5 kg, 20 kg/m³ * V)`), `panel_box_inertia`, and `hinge_defaults`.
 7. Remaining items before `--host-free` can become the production default:
-   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks), single-template
-   root hull derivation (Item 4c), per-role crush/decal template decoupling,
-   `SSIC` `VSCT` class/occupant-rig derivation (currently copied from `266`
-   `DriverSaloon`), `vehicleStats` garage tier/price/spec fields, and template
-   `MACO` / plate decoupling. (UPVH/MODL generation and VO3D synthesis are now
-   wired end-to-end under opt-in `--host-free` and confirmed-runtime.)
+   6-wheel vehicles (`dims.middle_axle`, e.g. FH4 6x6 trucks), fallback-only
+   `VSRT`/interior paths, template `266` `MACO` shader slots, and full 721-car
+   roster validation. (UPVH/MODL generation, root collision hull, `s12`/`UV1`
+   mesh fields, host-free licence plates, SSIC `VSCT`, `vehicleStats` metadata,
+   and VO3D synthesis are all wired end-to-end under opt-in `--host-free`.)

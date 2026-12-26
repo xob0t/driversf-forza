@@ -717,6 +717,7 @@ def convert(
         bool(cf),
         bool(skin),
         bool(opts.textures),
+        bool(opts.host_free_hierarchy),
         swap_up_set,
     )
     pe_hit = None
@@ -725,11 +726,13 @@ def convert(
             if exp_lods <= prev_lods:
                 pe_hit = val
                 break
+    hf_plates: list = []
     if pe_hit is not None:
         import dataclasses
 
-        cached_body, plate_rep, exposed_rep = pe_hit
+        cached_body, cached_hf_plates, plate_rep, exposed_rep = pe_hit
         car = dataclasses.replace(car, body=cached_body)
+        hf_plates = list(cached_hf_plates)
         if plate_rep is not None:
             report["plates"] = plate_rep
         if exposed_rep is not None:
@@ -739,19 +742,44 @@ def convert(
         up_tail = [s for s in car.body if s.name in swap_up_set] if swap_up_set else []
         stowed_now = [s for s in car.body if s.name not in swap_up_set] if swap_up_set else car.body
         if opts.plates and stowed_now:
-            # Read the host's plates before its geometry is replaced; the plates
-            # join the body as synthetic sections, so damage, LODs and the shadow
-            # treat them like Forza geometry.
             import dataclasses
 
             from dsfforza.convert import plates
 
-            host = plates.host_plates(stream, full)
             stowed_car = dataclasses.replace(car, body=stowed_now) if up_tail else car
             planning_body = decals.plate_body(stowed_now, car.folder, lods) if opts.textures else None
-            stowed_now, plate_plan = plates.apply(
-                stowed_car, place, hw.hub_y - front_radius, host, log=log, planning_body=planning_body
-            )
+            if opts.host_free_hierarchy:
+                # Host-free plates: standard DSF San Francisco sizes/priors (zero reads of
+                # template 266's plate submodels), synthesized directly via synthesize_plate_mesh().
+                plate_lods = sorted({sub.lod for s in stowed_car.body for sub in s.subsections if sub.lod > 0})
+                locators = getattr(getattr(stowed_car, "scene", None), "plate_locators", ())
+                plate_plan = plates.plan(
+                    stowed_car.body if planning_body is None else planning_body,
+                    place,
+                    hw.hub_y - front_radius,
+                    None,
+                    plate_lods,
+                    log=log,
+                    plate_locators=locators,
+                )
+                hf_plates = list(plate_plan.plates)
+                if hf_plates:
+                    stowed_now = plates.without_forza_plates(stowed_now)
+                for p in hf_plates:
+                    log(
+                        f"plates: {p.end} {p.source} on {p.surface}, {p.size[0]:.3f} x {p.size[1]:.3f} m at "
+                        f"s {p.centre[0]:+.3f} y {p.centre[1]:+.3f}, tilt {p.tilt:+.2f}"
+                        + (f", bend {p.bend:.2f}" if p.bend else "")
+                        + (f" ({p.note})" if p.note else "")
+                    )
+            else:
+                # Read the host's plates before its geometry is replaced; the plates
+                # join the body as synthetic sections, so damage, LODs and the shadow
+                # treat them like Forza geometry.
+                host = plates.host_plates(stream, full)
+                stowed_now, plate_plan = plates.apply(
+                    stowed_car, place, hw.hub_y - front_radius, host, log=log, planning_body=planning_body
+                )
             car = dataclasses.replace(car, body=[*stowed_now, *up_tail])
             plate_rep = plate_plan.report
             report["plates"] = plate_rep
@@ -776,7 +804,9 @@ def convert(
 
             _trim_art._OCCLUDER_CACHE.clear()
         if rcache is not None:
-            rcache.setdefault(("_pe_sets", pe_base_key), []).append((exp_lods, (car.body, plate_rep, exposed_rep)))
+            rcache.setdefault(("_pe_sets", pe_base_key), []).append(
+                (exp_lods, (car.body, tuple(hf_plates), plate_rep, exposed_rep))
+            )
 
     if opts.textures:
         # Plates and damage can replace subsections. Resolve the final UVs and triangle IDs.
@@ -826,6 +856,7 @@ def convert(
             engine=damage.engine_placement(car.name, opts.gamedbs, car.folder),
             host_cache=rcache,
             exclude_box_sections=swap_up_set,
+            host_free_layout=hf_gen.layout if hf_gen is not None else None,
         )
         if not opts.skip_full:
             groups = opts.active_aero(car.body, place, dmg.upvh) if opts.active_aero is not None else ()
@@ -970,6 +1001,25 @@ def convert(
 
     sky_body = _bake_skies(car.body, (*opts.lods.values(), opts.shadow_lod, opts.exterior_lod))
     full_sky = sky_body if full_body is car.body else _bake_skies(full_body, tuple(opts.lods.values()))
+
+    def _synth_rigid_plates(target_builder: Builder, target_lod: int, *, exterior_flag: bool) -> list[NewSub]:
+        if not hf_plates:
+            return []
+        from dsfforza.convert import plates as _plates
+
+        added: list[NewSub] = []
+        for plate in hf_plates:
+            pm = _plates.synthesize_plate_mesh(
+                plate,
+                lod=target_lod,
+                exterior=exterior_flag,
+                s9=(0, 0, 0, 1),
+                uv1=_plates.PLATE_CLEAN_UV1,
+            )
+            idx_list = list(struct.unpack(f"<{len(pm.indices) // 2}H", pm.indices))
+            added.append(target_builder.add_flat(pm.material, pm.vertices, idx_list))
+        return added
+
     if not opts.skip_full:
         # Full entry: part 0 gets the body per LOD, the wheel part gets the wheel.
         builder = Builder(seed, layout=layout)
@@ -986,6 +1036,7 @@ def convert(
                     skin=skin,
                     lamps=lamps,
                     sky_map=full_sky,
+                    host_free_plates=hf_plates,
                 )
             else:
                 part_lods[0][mask] = add_geometry(
@@ -1000,7 +1051,7 @@ def convert(
                     glass_links=links,
                     lamps=lamps,
                     sky_map=full_sky,
-                )
+                ) + _synth_rigid_plates(builder, lod, exterior_flag=False)
             for wheel_part in hw.full_parts:  # Desanne: part 31; 33 hosts split front/rear
                 part_lods.setdefault(wheel_part, {})[mask] = add_geometry(
                     builder,
@@ -1028,7 +1079,7 @@ def convert(
             glass_links=links,
             lamps=lamps,
             sky_map=sky_body,
-        )
+        ) + _synth_rigid_plates(builder, opts.shadow_lod, exterior_flag=False)
         nonr = child(full, "NONR")
         modl = child(nonr, "MODL")
         host_modl = payload(stream, modl)
@@ -1148,6 +1199,7 @@ def convert(
                     lamps=lamps,
                     shared=SHARED_EXTERIOR,
                     sky_map=sky_body,
+                    host_free_plates=hf_plates,
                 )
             else:
                 ext_body = add_geometry(
@@ -1163,7 +1215,7 @@ def convert(
                     lamps=lamps,
                     shared=SHARED_EXTERIOR,
                     sky_map=sky_body,
-                )
+                ) + _synth_rigid_plates(ext_builder, opts.exterior_lod, exterior_flag=True)
             if cabin_sections and body_cache is not None:
                 body_cache["snap"] = (
                     ext_builder.counter,
