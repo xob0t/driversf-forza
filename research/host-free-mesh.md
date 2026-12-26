@@ -198,9 +198,9 @@ float3 vNormalL   = mul((float3x3)g_PanelTransforms[3 * s9.byte0 .. +2], n_crush
 
 ### 2. CPU `g_v4PerPanelData[64]` construction (`Driver.exe` 1.04, confirmed-static)
 
-`g_v4PerPanelData` (parameter hash `[0x00F40108]`, uploaded at `0x00594E9A`,
-`0x008A5A78`, `0x008A6325`, `0x008A8236`, `0x008A86FF`, `0x008AA2DF`,
-`0x008AA620`) is built each frame by **`0x008A3410`**:
+`g_v4PerPanelData` (parameter hash `[0x00F40108]`, uploaded at `0x00594E99`,
+`0x008A5A77`, `0x008A6324`, `0x008A8235`, `0x008A86FE`, `0x008AA2DE`,
+`0x008AA61F`) is built each frame by **`0x008A3410`**:
 
 1. **Damageable panels (`0x008A3517..0x008A367D`, `type != 2, 7`, `record+0x1E >= 0`):**
    - Computes global progression `t = (byte[state+0x600] & 3) * 0.25 + vehicle_damage * 0.25`
@@ -340,9 +340,9 @@ and instead shift `UV0.y` by `0.25 * floor(data.y)`) sample two 1024×1024 DXT5
    ```hlsl
    float4 dec = tex2D(g_samDecalNormalMap, UV1);
    // v3.z = 2.0 * (1.0 - fScratch) in [0..2]:
-   float fScratchDamageInv = (v3.z >= 1.0) ? (v3.z - 1.0) : 0.0;
+   float fScratchDamageInv = (v3.z >= 1.0) ? v3.z : 1.0;
    float fAlphaTintMask    = (v3.z >= 1.0) ? 1.0 : saturate(dec.a + v3.z);
-   float fBlueTintMask     = saturate(dec.b + fScratchDamageInv - 1.0);
+   float fBlueTintMask     = saturate(dec.b + fScratchDamageInv - 1.0); // = saturate(dec.b + max(v3.z - 1.0, 0.0))
    float fDecalTintMask    = min(fBlueTintMask, fAlphaTintMask);
    // Light scratches (fScratch in 0..0.5) reveal where dec.b < 2*fScratch;
    // deep scratches / broken-lamp shatter (fScratch in 0.5..1) reveal where dec.a < 2*fScratch - 1.
@@ -372,7 +372,7 @@ and instead shift `UV0.y` by `0.25 * floor(data.y)`) sample two 1024×1024 DXT5
 ### 2. CPU `g_vecDirtinessDecalControl` construction (`Driver.exe` 1.04, confirmed-static)
 
 At **`0x008AAAEA..0x008AAB66`** (parameter hash `[0x00F40118] = 0xD2C46D9F`,
-uploaded at `0x00594C44`, `0x008A5B15`, `0x008A61F7`, `0x008A83E4`, `0x008AAB62`),
+uploaded at `0x00594C43`, `0x008A5B13`, `0x008A61F6`, `0x008A83E3`, `0x008AAB61`),
 from per-vehicle dirt scalar `dirt = [eax+0]` (`0..2`) and burn/char scalar
 `burn = [eax+4]` (`0..1`):
 

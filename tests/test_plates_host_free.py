@@ -198,12 +198,16 @@ def test_synthesize_plate_mesh_flat_and_bent_encoding_and_winding():
 
 def test_synthesize_plate_mesh_custom_crush_and_errors():
     plate = P.Plate("front", (0.0, 0.35), P.STANDARD_PLATE_SIZE["front"], 0.0, -2.0, "flat", "bumperFa")
-    crushed = [(x, y + 0.05, z - 0.25) for x, y, z in plate.corners()]
+    # Row-major order [TL, TR, BL, BR] matching PlateMesh.positions (not Plate.corners()).
+    base_positions = P.synthesize_plate_mesh(plate).positions
+    crushed = [(x, y + 0.05, z - 0.25) for x, y, z in base_positions]
     mesh = P.synthesize_plate_mesh(plate, crush_positions=crushed, sky=0.55)
     verts = _unpack_stride32(mesh.vertices)
     for v, cp in zip(verts, crushed, strict=True):
+        expected = (v["pos"][0], v["pos"][1] + 0.05, v["pos"][2] - 0.25)
         for a in range(3):
             assert abs(v["s12"][a] - cp[a]) <= 2e-3
+            assert abs(v["s12"][a] - expected[a]) <= 2e-3
         assert v["s12"][3] == 1.0
         assert abs(v["sky"] - 0.55) <= 1 / 4096 + 1e-6
 
@@ -220,3 +224,95 @@ def test_synthesize_plate_mesh_custom_crush_and_errors():
         pass
     else:
         raise AssertionError("accepted mismatched crush_positions length")
+
+
+def test_host_plates_fallback_standard():
+    from unittest import mock
+
+    from dsfforza.convert import damage as damage_mod
+
+    # Minimal synthetic stride-32 VB holding body y in [-0.5, +1.5] and one rear plate quad only.
+    u0, v0, u1, v1 = P.PLATE_UV
+    body_pts = [(-0.8, -0.5, -2.0), (0.8, -0.5, -2.0), (0.0, 1.5, 2.0)]
+    plate_pts = [(0.13, 0.20, -2.0), (-0.13, 0.20, -2.0), (-0.13, 0.08, -2.0), (0.13, 0.08, -2.0)]
+    plate_uvs = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+
+    def pack_v(pt, uv):
+        return struct.pack(
+            "<4h4e4B4B4e",
+            int(round(pt[0] * 4096)),
+            int(round(pt[1] * 4096)),
+            int(round(pt[2] * 4096)),
+            2048,
+            uv[0],
+            uv[1],
+            0.98,
+            0.01,
+            20,
+            24,
+            0,
+            1,
+            128,
+            128,
+            128,
+            128,
+            pt[0],
+            pt[1],
+            pt[2],
+            1.0,
+        )
+
+    elems = [
+        vm.VertexElement(0, 4, 1, 0, 0),
+        vm.VertexElement(8, 4, 8, 0, 8),
+        vm.VertexElement(9, 4, 2, 0, 16),
+        vm.VertexElement(5, 4, 6, 0, 20),
+        vm.VertexElement(12, 4, 8, 0, 24),
+    ]
+
+    def make_mesh(*, include_rear_plate: bool):
+        verts = [pack_v(p, (0.1, 0.1)) for p in body_pts]
+        idx = [0, 1, 2]
+        if include_rear_plate:
+            verts.extend(pack_v(p, uv) for p, uv in zip(plate_pts, plate_uvs, strict=True))
+            idx.extend([3, 4, 5, 3, 5, 6])
+        vb = vm.VertexBuffer(b"\x00" * 8, len(verts), 32, elems, b"".join(verts))
+        ib = struct.pack(f"<{len(idx)}H", *idx)
+        sub = SimpleNamespace(
+            vertex_buffer=0,
+            index_buffer=0,
+            first_index=0,
+            index_count=len(idx),
+            base_vertex=0,
+            material=P.PLATE_MATERIAL_FULL,
+        )
+        part0 = SimpleNamespace(lods=[SimpleNamespace(mask=4, submodels=[0])])
+        return SimpleNamespace(parts=[part0], submodels=[sub], vertex_buffers=[vb], index_buffers=[ib])
+
+    # 1. Rear-only host: fallback_standard=False keeps rear only; True fills front scaled to body_y (-0.5..1.5).
+    with mock.patch.object(damage_mod, "load_mesh", return_value=make_mesh(include_rear_plate=True)):
+        hp_legacy = P.host_plates(None, None)
+        assert set(hp_legacy.plates) == {"rear"}
+        hp_filled = P.host_plates(None, None, fallback_standard=True)
+        assert set(hp_filled.plates) == {"front", "rear"}
+        assert hp_filled.plates["rear"] == hp_legacy.plates["rear"]
+        assert hp_filled.plates["front"].size == P.STANDARD_PLATE_SIZE["front"]
+        expected_y = -0.5 + P.STANDARD_PLATE_REL_Y["front"] * 2.0
+        assert abs(hp_filled.plates["front"].centre[1] - expected_y) < 1e-4
+
+    # 2. No-plate host: fallback_standard=False stays empty; True fills both ends.
+    with mock.patch.object(damage_mod, "load_mesh", return_value=make_mesh(include_rear_plate=False)):
+        assert P.host_plates(None, None).plates == {}
+        hp_both = P.host_plates(None, None, fallback_standard=True)
+        assert set(hp_both.plates) == {"front", "rear"}
+        assert hp_both.plates["front"].size == P.STANDARD_PLATE_SIZE["front"]
+        assert hp_both.plates["rear"].size == P.STANDARD_PLATE_SIZE["rear"]
+
+
+def test_cli_plan_host_and_host_free_mutually_exclusive():
+    try:
+        P.main(["plan", "dummy_car", "--host", "227", "--host-free"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("CLI accepted both --host and --host-free")

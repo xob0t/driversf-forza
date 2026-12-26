@@ -73,7 +73,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dsfforza.convert.dsf_common import SHARED_ATLAS_MATERIALS
+from dsfforza.convert.dsf_common import PAINT, PAINT_LOD1, SHARED_ATLAS_MATERIALS
 from dsfforza.formats import carbin
 
 PLATE_TECHNIQUE = "dsf_plate"
@@ -85,8 +85,8 @@ PLATE_UV = (0.4929, 0.8867, 0.5986, 0.9971)
 # - Full entry: GLOBAL_Chassis (139/153 plate submodels; GPCH passes [14, 15, 2, 16..19, 7]).
 # - Exterior entry: GLOBAL_Chassis_LOD1 (140/148 plate submodels; GPCH [26, 27, 10, 28..32]).
 # - Shared 1024x512 DXT1 chassis atlas holding the "SAN FRANCISCO / DRV SF" plate at PLATE_UV.
-PLATE_MATERIAL_FULL = bytes.fromhex("001283358afd1027")
-PLATE_MATERIAL_EXTERIOR = bytes.fromhex("10122b9653b14e2a")
+PLATE_MATERIAL_FULL = PAINT
+PLATE_MATERIAL_EXTERIOR = PAINT_LOD1
 PLATE_ATLAS_TEXTURE = bytes.fromhex("00122b73d1fa1227")
 # Vanilla stride-32 plate vertex declaration (148/153 full, 142/148 exterior submodels):
 # (semantic, components, type): s0 int16x4 pos+sky, s8 f16x4 UV0+UV1, s9 u8x4, s5 u8x4 normal, s12 f16x4 crush.
@@ -1767,7 +1767,12 @@ def synthesize_plate_mesh(
 ) -> PlateMesh:
     """Synthesize a DSF-native stride-32 plate vertex/index buffer directly from `Plate`
     using vanilla's exact shared paint material UID, PLATE_UV mapping, outward normals,
-    and VDCL layout — with zero reads from any donor host MODL."""
+    and VDCL layout — with zero reads from any donor host MODL.
+
+    Vertices are emitted in row-major viewer order ``[TL, (TM,) TR, BL, (BM,) BR]``
+    (matching ``PlateMesh.positions``, not ``Plate.corners()`` which uses perimeter
+    order ``[TL, TR, BR, BL]``). When ``crush_positions`` is supplied, it must use
+    that same row-major vertex order."""
     import struct
 
     from dsfforza.convert.forza2dsf.vertices import encode_vertices_batch
@@ -1895,8 +1900,9 @@ def main(argv: list[str] | None = None) -> None:
     h.add_argument("--id", type=int, action="append", required=True)
     p = sub.add_parser("plan", help="where a Forza car's plates go on a host or host-free")
     p.add_argument("car", type=Path, help="extracted car folder (out/cache/<game>/<media>)")
-    p.add_argument("--host", type=int, default=None)
-    p.add_argument("--host-free", action="store_true", help="use standard DSF plates with zero donor MODL reads")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--host", type=int, default=None)
+    mode.add_argument("--host-free", action="store_true", help="use standard DSF plates with zero donor MODL reads")
     p.add_argument("--dsf", type=Path, default=None, help="vanilla dngvehicles.sp (default: from $DSF_GAME_DIR)")
     p.add_argument("--png", type=Path, help="depth maps of both ends with the plates")
     p.add_argument("--raw", action="store_true", help="the Forza sections as loaded (no cut-outs, no trim artwork)")
@@ -1941,9 +1947,7 @@ def main(argv: list[str] | None = None) -> None:
         lods = set(opts.lods.values()) | {opts.shadow_lod, opts.exterior_lod}
         body, _, _ = decals.prepare_body(car, lods, for_plates=True)
         car = dataclasses.replace(car, body=body)
-    if args.host_free or args.host is None:
-        if not args.host_free:
-            parser.error("plan requires --host ID or --host-free")
+    if args.host_free:
         place = forza2dsf.Placement(dy=dims.ride_height, dz=dims.mid_z)
         ground = 0.0
         hp = None
