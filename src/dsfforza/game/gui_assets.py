@@ -4490,17 +4490,15 @@ class Nameplate:
     source: str
     image: Image
 
-    def cache_key(self) -> str:
+    def cache_key(self) -> tuple:
         img = self.image
-        return json.dumps(["nameplate", self.source, img.w, img.h, hashlib.sha256(img.px).hexdigest()])
+        return self.source, img.w, img.h, hashlib.sha256(img.px).hexdigest()
 
 
-def resolve_nameplates(texts, models, font, emblems, *, pool=None) -> dict[str, Nameplate]:
-    """Use the wide HUD policy for both pictures and packages. Only fallback
-    text is interchangeable by model name. Stock art keeps its FNTD offsets."""
+def _plate_artwork(texts, models, font, emblems) -> dict[str, Nameplate]:
+    """Stock art keeps its FNTD offsets. Only the full model can match here."""
     norm = normalized_models(models)
     resolved = {}
-    fallback = {}
     for media, t in texts.items():
         maker = t.get("dsf_make") or dsf_make(t["make"], t["model"])
         stock = stock_model(models, maker, t["model"], norm)
@@ -4509,13 +4507,25 @@ def resolve_nameplates(texts, models, font, emblems, *, pool=None) -> dict[str, 
             resolved[media] = Nameplate("vanilla", vanilla)
         elif media in emblems:
             resolved[media] = Nameplate("emblem", emblems[media])
-        else:
+    return resolved
+
+
+def _fill_text_plates(texts, resolved, *, pool=None):
+    """Render once per missing name, after the GUI workers have prefetched text."""
+    fallback = {}
+    for media, t in texts.items():
+        if media not in resolved:
             fallback.setdefault(t["model"], []).append(media)
     images = pool.map(nameplate, fallback) if pool else map(nameplate, fallback)
     for medias, image in zip(fallback.values(), images, strict=True):
         image.kind = "plate"
         for media in medias:
             resolved[media] = Nameplate("text", image)
+
+
+def resolve_nameplates(texts, models, font, emblems, *, pool=None) -> dict[str, Nameplate]:
+    resolved = _plate_artwork(texts, models, font, emblems)
+    _fill_text_plates(texts, resolved, pool=pool)
     return resolved
 
 
@@ -4533,6 +4543,11 @@ def standalone_nameplates(cars, texts, overrides, logos, *, pool=None) -> dict[s
     return resolve_nameplates(subset, models, font, emblems, pool=pool)
 
 
+def plate_car_key(car: dict) -> str:
+    """Bind each snapshot entry to the car from dngvehicles.json, independently of build order."""
+    return hashlib.sha256(json.dumps(car, sort_keys=True).encode()).hexdigest()
+
+
 def write_nameplates(out_dir, cars, texts, resolved, overrides):
     """One deterministic snapshot of the final PNGs for dsfcar.pack, including
     --no-pack-reuse builds. Write before the pipelined packer starts. Neither
@@ -4548,9 +4563,8 @@ def write_nameplates(out_dir, cars, texts, resolved, overrides):
             img = plate.image
             png = xds.png_bytes(img.w, img.h, img.px)
             index[m] = {
-                "game": car.get("game"),
-                "spool_id": car["spool_id"],
-                "model": texts[m]["model"],
+                "car": plate_car_key(car),
+                "names": texts[m],
                 "override": m in overrides,
                 "source": plate.source,
                 "sha256": hashlib.sha256(png).hexdigest(),
@@ -4584,8 +4598,8 @@ def plan_glyphs(
     (cars without an entry fall back to `nameplate()`).
 
     Vanilla badges and plates are reused where DSF has the maker or the model
-    (or its family) under that maker. New badges are one per maker, new
-    plates one per name. When the codes don't cover every new badge and
+    under that maker. New badges are one per maker, new plates one per
+    name and image. When the codes don't cover every new badge and
     plate: plates fall back to family names (Forza List_FamilyModel) where
     that merges cars, then badges and plates are chosen by the number of cars
     they cover, and two codes become a blank badge and a blank plate for the
@@ -5070,7 +5084,8 @@ def _build(
     font_sheet, font_records = glyph_images(fonts)
     norm_models = normalized_models(models)
     emblem_plates = _collect_emblem_plates(data["cars"], texts, models, norm_models, names, logos, jobs=jobs)
-    plate_digests = {m: Nameplate("emblem", img).cache_key() for m, img in emblem_plates.items()}
+    resolved = _plate_artwork(texts, models, (font_sheet, font_records), emblem_plates)
+    plate_digests = {m: plate.cache_key() for m, plate in resolved.items()}
 
     def _cache_inputs(media: str) -> dict:
         return {"text": texts[media], "thumbnails": thumbnails, "plate": plate_digests.get(media, "text")}
@@ -5108,8 +5123,7 @@ def _build(
         wanted = [
             k
             for media, t in texts.items()
-            if media not in emblem_plates
-            if stock_model(models, t["dsf_make"], t["model"], norm_models) is None
+            if media not in resolved
             for k in picture_plate_keys(t["model"])
             if k not in _TEXT_PLATES
         ]
@@ -5117,7 +5131,7 @@ def _build(
         plates, found = renders.prefetch(wanted, logo_makes, isos)
         _TEXT_PLATES.update(plates)
         logo_cache.update(found)
-        resolved = resolve_nameplates(texts, models, (font_sheet, font_records), emblem_plates)
+        _fill_text_plates(texts, resolved)
         out_dir.mkdir(parents=True, exist_ok=True)
         renders.submit(parts, preview_path)  # they render while the plates below are drawn
         planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos, resolved=resolved)

@@ -1713,7 +1713,7 @@ def _leased_thread_pool(label: str, wanted: int):
 _PACK_PARALLEL_MIN = 12  # below this, serial avoids ~0.5 s jobpool.lease startup overhead
 
 
-def _package_plates(build, chosen, texts, logo, pool):
+def _package_plates(build, chosen, texts, logo, pool, *, isos=None):
     """Use the final PNGs of this GUI build, or resolve from source when
     packaging a legacy or GUI-less build. Never select by display text."""
     from dsfforza.game import gui_assets as gui
@@ -1727,17 +1727,21 @@ def _package_plates(build, chosen, texts, logo, pool):
             index = json.loads(archive.read("index.json"))
             for m, car in cars.items():
                 info = index.get(m)
-                if not info or (info["game"], info["spool_id"]) != (car["game"], car["spool_id"]):
+                if not info or info["car"] != gui.plate_car_key(car):
                     continue
+                # Preserve the GUI's names too, even if the disc with the
+                # string table is no longer available at packaging time.
+                texts[m] = info["names"]
                 if info["override"]:
-                    texts[m]["model"] = overrides[m] = info["model"]
-                if info["model"] != texts[m]["model"]:
-                    continue
+                    overrides[m] = texts[m]["model"]
                 png = archive.read(f"{m}.png")
                 if sha256(png) == info["sha256"]:
                     plates[m] = info["source"], png
     missing = [car for m, car in cars.items() if m not in plates]
     if missing:
+        unnamed = [car for car in missing if car["media"] not in texts]
+        if unnamed:
+            texts.update(_gui().car_texts(unnamed, isos))
         fresh = gui.standalone_nameplates(missing, texts, overrides, logo, pool=pool)
         plates.update({m: (plate.source, _png_bytes(plate.image)) for m, plate in fresh.items()})
     return plates
@@ -1747,7 +1751,6 @@ def _prepare_pack_tasks(
     build: Path,
     gui,
     chosen: list[dict],
-    texts: dict,
     img_index: dict[str, Path],
     isos,
     *,
@@ -1787,8 +1790,9 @@ def _prepare_pack_tasks(
 
     badge_pngs: dict[tuple[str, str], bytes] = {}
     tasks: list[tuple] = []
+    texts = {}
     try:
-        plates = _package_plates(build, chosen, texts, logo, pool)
+        plates = _package_plates(build, chosen, texts, logo, pool, isos=isos)
         for car in chosen:
             media = car["media"]
             source, png = plates[media]
@@ -1876,7 +1880,6 @@ def pack(
     if missing:
         raise ValueError(f"not in {build / 'dngvehicles.json'}: {', '.join(missing)}")
     chosen = [cars[m] for m in media]
-    texts = gui.car_texts(chosen, isos)
     vanilla = Path(data.get("vanilla") or "out/vanilla/Install/dngvehicles.sp")
     emblems_by_game: dict[str, bytes] = {}
     for gname in dict.fromkeys((c.get("game") or "FM4").upper() for c in chosen):
@@ -1907,7 +1910,7 @@ def pack(
 
     n_unique_media = len(dict.fromkeys(media))
     with _pack_pool_ctx(n_unique_media, jobs) as pool:
-        tasks = _prepare_pack_tasks(build, gui, chosen, texts, img_index, isos, image_cache=image_cache, pool=pool)
+        tasks = _prepare_pack_tasks(build, gui, chosen, img_index, isos, image_cache=image_cache, pool=pool)
         unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
         use_pkg_pool = pool is not None and len(unique_tasks) > 1
 

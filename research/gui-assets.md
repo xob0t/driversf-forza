@@ -579,6 +579,47 @@ extracted scripts was visually reviewed on contact sheets (`~268/286` clean auth
 `ALF_Montreal_70`, `FIA_Coupe_00`, `GMC_Typhoon_93`, `HUM_H1Alpha_06`, `JOS_JT1_10`,
 `KEN_T440_12`, `NIS_Fairlady432Z_69`, `NIS_Micra_11`, `TOY_CelicaSSI_03`, `SUB_WRXSTi_05`).
 
+### Nameplate transport (#139, confirmed-static)
+
+The [follow-up inventory](https://github.com/xob0t/driversf-forza/issues/139#issuecomment-8099268103)
+counts the 141 distinct `vehicleStats.Model` codes, including artwork lost by grouping
+on 128 maker/model names. For example, Camaro SS codes 108 and 109 measure 98 × 31 and
+98 × 19. Of those 141 FNTD rectangles, 28 exceed 98 px wide and 18 exceed 34 px high.
+The maxima are 100 × 47. Their top thirds are brighter than their bottoms on 83 plates,
+equal on 20 and darker on 38. These measurements give no universal chrome ramp.
+
+In the 721-car build at `1425322e`, every one of the 289 selected scripts had a
+`plate.png` byte-identical to generated text. Even the dimensions differed on 283.
+`dsfcar` re-rendered unique model strings. Then `car_gui` shared one glyph per string.
+Among the 289 selections, 63 cars share 25 model names (22 groups with differing
+dimensions), including GTO and INTEGRA TYPE-R across makers.
+
+Resolve each full model under its DSF maker (including unambiguous normalized matches),
+then use the existing extracted script or text. A name override skips extraction.
+The picture and HUD take the same RGBA image. Before parallel packaging starts,
+`gui/nameplates.zip` records the final PNG, source and SHA-256 per car, including on
+picture cache hits and builds without pack reuse. Old builds without this snapshot
+resolve from available source data. The package fingerprint includes source and PNG
+digest. Format 1 adds optional `source.plate_source` (`vanilla`, `emblem`, `text`).
+Only vanilla copies may use the original 100 × 47 bounds. The installer retains their
+stock codes and offsets. Other plates share a `ModelGlyph` only for identical model
+text and PNG bytes, while `ModelName` can still share a string ID. Family-only stock
+matches (nine Corvettes) no longer displace resolved plates. Legacy archives keep
+their family fallback. The one-byte HUD can still use families under code pressure.
+
+### Model artwork sources still to verify (#139)
+
+No complete raster model-logo set surfaced in the UI inventories. FM4
+`245_c_cal_giftcar.fbf` object 10 (`TECT_CAR_MODEL`, BGF `0x851`) uses face D at 40,
+and FH1 `104_c_car_details.fbf` object 27 (`Text_CAR_MODEL`, BGF `0x1acc`) uses
+`Horizon_A` at 16. The respective vector faces cover 721/721 Xbox model strings.
+FH4 `Shared_CarSelect.xaml` binds uppercase `DisplayName` to `Horizon_A` at 34
+(759/759 player cars). Physical badge swatches bind `mfr_model` on 415 FH4 cars
+and `mfr_trimlevel` on 304. These are leads for extraction and fallback lettering.
+Review of all 289 Xbox selections identified 181 recognizable models, 86 partial
+or ambiguous and 22 non-identifying, plus at least 65 recognizable scripts among
+the 383 text fallbacks. Transport preserves these existing choices.
+
 ### Names from Forza's string tables (confirmed-static)
 
 `src/dsfforza/formats/forza_strings.py` decodes `media/stringtables/EN.zip` (`LSB2`) and
@@ -615,8 +656,8 @@ the cap (`asi.md`, "Spool item lists").
 
 Without `dsfcars.asi [hud]`, `Manufacturer`/`Model` format via `"%c"` into 2-byte buffers
 (`FUN_006C40C0`), capping the code space at 44 usable codes (or 72 with `--control-codes`).
-`plan_glyphs` reuses vanilla maker badges (`dsf_make`) and model/family plates, shares
-identical names, falls back to `List_FamilyModel`, ranks by car count, and assigns blank
+`plan_glyphs` reuses vanilla maker badges (`dsf_make`) and model plates, shares identical
+art for a name, falls back to `List_FamilyModel`, ranks by car count, and assigns blank
 glyphs (or space 32) to the rest. On 453 cars, 44 codes leave 49 blank badges and 293 blank
 plates — hence `--wide-glyphs` + `[hud]` below.
 

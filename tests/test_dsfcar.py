@@ -477,6 +477,7 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
                     self.assertIs(direct, small[narrow[media]["Model"]])
                     self.assertIs(direct, resolved[media].image)
                 g.write_nameplates(self.build / "gui", cars, texts, resolved, {media} if override else set())
+                gui.car_texts.side_effect = AssertionError("GUI names must survive missing source discs")
                 with (
                     mock.patch.object(dsfcar, "_gui", return_value=gui),
                     mock.patch.object(g, "standalone_nameplates", side_effect=AssertionError("already resolved")),
@@ -497,6 +498,40 @@ class PackNoPackReusePicturesTest(PackBuilderVersionTest):
                 else:
                     image = installed[hud[1]["ModelGlyph"]]
                 self.assertEqual((image.w, image.h, image.px), (direct.w, direct.h, direct.px))
+
+    def test_plate_snapshot_and_package_invalidation(self):
+        from dsfforza.game import gui_assets as g
+
+        media = "TEST_Car_10"
+        cars = self.dng["cars"]
+        gui = self.fake_gui()
+        texts = gui.car_texts.return_value
+        picture = g.nameplate("CAR")
+        old = self.tmp / "first" / "packages"
+        index = old.parent / "pack" / dsfcar.PACKAGE_INDEX
+        with mock.patch.object(dsfcar, "_gui", return_value=gui):
+            # Even identical PNG bytes must not reuse a package with the wrong provenance.
+            for n, (source, image) in enumerate(
+                [("text", picture), ("emblem", picture), ("emblem", g.Image(4, 3, fill=(40, 50, 60, 255)))]
+            ):
+                g.write_nameplates(self.build / "gui", cars, texts, {media: g.Nameplate(source, image)}, {})
+                [pkg] = dsfcar.pack(
+                    self.build,
+                    [media],
+                    old if not n else self.tmp / f"next{n}",
+                    jobs=1,
+                    reuse_dirs=[old] if n else None,
+                    reuse_index_path=None if n else index,
+                    log=lambda *_: None,
+                )
+                manifest, _, images = dsfcar.read(pkg)
+                self.assertEqual(manifest["source"]["plate_source"], source)
+                self.assertEqual(images["plate.png"], dsfcar._png_bytes(image))
+            # A new manifest can reuse a media name and still have different inputs.
+            changed = [dict(cars[0], spool_id=3)]
+            with mock.patch.object(g, "_forza_car_cache_dir", return_value=None):
+                result = dsfcar._package_plates(self.build, changed, {}, None, None)
+            self.assertEqual(result[media], ("text", dsfcar._png_bytes(picture)))
 
     def test_old_build_resolves_again_despite_cached_text(self):
         from dsfforza.game import gui_assets as g
