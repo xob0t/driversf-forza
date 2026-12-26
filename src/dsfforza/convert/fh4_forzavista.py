@@ -4,6 +4,7 @@ draws. See research/fh4-forzavista.md.
 
 from __future__ import annotations
 
+import copy
 import math
 import struct
 from collections import defaultdict
@@ -254,6 +255,30 @@ class Replacement:
     draws: list
     coarse: set = field(default_factory=set)
 
+    @staticmethod
+    def original_draw_count(damage, builder, lod, kwargs):
+        """Only chassis variants allocate driving UIDs after part 0 copies."""
+        from dsfforza.convert import chassis_variants
+        from dsfforza.convert.forza2dsf.builder import Builder
+        from dsfforza.formats.vehicle_mesh import child, payload
+
+        stream, full, _, _ = damage._entries
+        modl = payload(stream, child(child(full, "NONR"), "MODL"))
+        if not chassis_variants.variant_parts(damage.upvh, {0: modl})[0]:
+            return None
+        # Run the unmodified mask through the same merge and primitive splits.
+        # Keep the probe's panel and seam bookkeeping out of the actual car.
+        plan = copy.copy(damage)
+        plan.boxes = defaultdict(list)
+        plan.drawn = set(damage.drawn)
+        plan._seam_written = set(damage._seam_written)
+        plan.report = {"panels": {}}
+        probe = Builder(builder.uid_prefix, layout=builder.layout)
+        parts = {}
+        plan.full_lod(probe, parts, 4, lod, **kwargs)
+        probe.split_scene_draws(parts)
+        return merged_count(parts, kwargs["textures"])
+
     def separate(self, sections, triangles):
         replaced = set(self.owners)
         if any(d.bundled_bay for d in self.draws):
@@ -281,6 +306,11 @@ class Replacement:
                 "vertices": sum(len(d.positions) for d in draws),
             }
         damage.report["forzavista"] = report
+
+
+def merged_count(parts, textures):
+    # rebuild_modl also lists the reflection twin for each multiply draw.
+    return sum(1 + (s.material in textures.mul_to_refl) for s in parts[0][4])
 
 
 def replacement(damage, mask, textures):

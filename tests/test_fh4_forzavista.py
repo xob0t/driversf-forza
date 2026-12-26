@@ -209,6 +209,34 @@ def test_budget_fallback_preserves_scene_and_driving_lods():
     assert reduced.scene.exterior_backing is car.scene.exterior_backing
 
 
+def test_chassis_variant_copies_keep_driving_ids_when_part_zero_changes():
+    from dsfforza.convert import chassis_variants as variants
+
+    def copies(delta):
+        entries = [object() for _ in range(3)]
+        counts = [2 + delta, 1, 3]
+        allocated = []
+
+        def fill(_stream, entry, parts, new_uid):
+            draws = counts[entries.index(entry)] * len(parts)
+            allocated.append([new_uid() for _ in range(draws)])
+            return draws
+
+        with (
+            patch.object(variants, "child"),
+            patch.object(variants, "_leaf"),
+            patch.object(variants, "variant_parts", return_value={0: [1, 2], 1: [1], 2: [1]}),
+            patch.object(variants, "_parts_lods", return_value=[[(4, range(counts[0]), [])]]),
+            patch.object(variants, "fill_entry", side_effect=fill),
+        ):
+            variants.fill(None, *entries, b"test", log=Mock(), full_draw_delta=delta)
+        ids = [uid for group in allocated for uid in group]
+        assert len(set(ids)) == len(ids)
+        return allocated[1:]
+
+    assert copies(-1) == copies(0) == copies(2)
+
+
 def test_disc_full_lod_keeps_the_original_individual_and_merged_draws():
     pair = (0, 0)
     plan = SimpleNamespace(
