@@ -119,7 +119,7 @@ void main() {
       base = blendPaint ? mix(paint * decalScale.y, ink, t.a) : ink;
     } else if (chassis) base = texel.rrr * mix(vec3(1),paint,t.b);
     else if (packedMap) base = texel.rrr;
-    else if (!chrome) base *= texel * (tintByAlpha ? t.a : 1.0);
+    else if (!chrome) base = colour * texel * (tintByAlpha ? t.a : 1.0);
   }
   vec3 key = normalize(-0.5*right + vec3(0,0.55,0) + 0.55*eye);
   float occ = clamp(ao,0.0,1.0), direct = 1.0 + 0.66*(occ-1.0);
@@ -199,6 +199,9 @@ export function createRenderer(canvas, bytes) {
     for (const texture of textures.values()) gl.deleteTexture(texture);
     gl.deleteBuffer(buffer);
     gl.deleteProgram(program);
+    // Each opening owns its canvas. Retire the context before a later
+    // opening can hit the browser's per-page WebGL context limit.
+    if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
   const { bounds, vertexCount, materials } = model;
   try {
@@ -252,7 +255,10 @@ export function createRenderer(canvas, bytes) {
     gl.uniform1i(u.decal, Boolean(decal));
     gl.uniform1i(u.blendPaint, Boolean(decal?.paint_blend));
     gl.uniform1f(u.clipAlpha, m.alphaTest ? 0.5 : trim?.clip ?? -1);
-    gl.uniform3fv(u.colour, trim ? trim.tint.slice(0,3) : m.colour);
+    // _base uses ordinary textures directly. Only _shade_trim multiplies
+    // by the trim tint. Chrome keeps its base even with a texture bound.
+    const colour = texture && m.kind !== "chrome" ? [1,1,1] : m.colour;
+    gl.uniform3fv(u.colour, trim ? trim.tint.slice(0,3) : colour);
     gl.uniform3fv(u.tint2, paint?.c2 ?? m.colour);
     gl.uniform3fv(u.tint3, paint?.c3 ?? m.colour);
     gl.uniform2f(u.pigment, paint?.power ?? 1, paint?.bias ?? 0);

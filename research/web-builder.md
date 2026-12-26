@@ -485,3 +485,43 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
     - Cold `prewarm(include_backdrop=False)`: **9.49 s (9.20) -> 3.04 s (2.91) CPU (3.12x)** / **9.76 s (9.55) -> 3.24 s (3.20) wall (3.01x)**
       (`glass_donors` `8.40 s -> 0.82 s`, **10.19x**).
     - `backdrop_chunk` (8 cars): **0.938 s (0.938) -> 0.578 s (0.562) CPU (1.62x)** / **0.951 s (0.931) -> 0.588 s (0.584) wall (1.62x)** (exact recalls, max diff `0.0`).
+
+## Interactive model viewer
+
+**Data path.** The browser requests a model only on demand. For an
+installed car it opens `dsfcars/cars/<key>/car.sp` at click time. Direct
+builds wait for the staging commit before exposing the preview. ZIP builds
+reuse the downloadable Blob, which survives the transfer of the original
+package bytes to the manager worker. The file picker also accepts a local
+car or package. The existing stored ZIP reader extracts just `car.sp`.
+
+The discovery worker mounts two files read-only under `/preview` through
+WORKERFS. The existing game and Forza mounts stay in place. The browser
+does not read the full vanilla archive into memory. The worker unmounts
+the pair on success or error. The model packet is transferred to the
+page and used for one WebGL 2 vertex buffer and one texture per unique
+payload offset. Only a camera change, a resize or a mode change triggers
+a redraw. Closing the dialog removes input handlers and releases the GPU
+objects.
+
+**Geometry and appearance.** `game.model_preview.pack` reuses
+`game.car_render.load_scene` with the player's vanilla resources and the
+package's three VEHC entries. It selects the clean exterior and instances
+the wheels at the UPVH hubs. The packet header holds the bounds, draw
+ranges and materials. The vertex buffer contains position, normal, UV0
+and the baked sky term. Textures are decoded RGBA8, with the first row
+at v=0 as in `car_render._sample_raw`.
+
+The screen camera uses a 30 degree vertical field of view and projects
+the eight bounding-box corners to fit the canvas. These are inspection
+controls. Nothing is written to the package or game camera. The WebGL
+shader uses the garage rig and material responses from
+`car_render.GARAGE_STUDIO`, `_environment`, `Paint.at` and `_shade_studio`.
+See [the studio validation](gui-assets.md#studio-search). The viewer
+uses texture mipmaps and browser blending. Glass transmission, lamp
+optics, trims and decal coats are approximations. The packet omits the
+extra fibre direction and weave map used on carbon trim (for example,
+the Alfa 8C and Viper). There is no live
+lighting state, vehicle damage, driver, separate cockpit model or world
+reflection capture. Use [the Windows replay](headless.md) for a
+same-frame comparison with the game.

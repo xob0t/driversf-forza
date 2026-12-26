@@ -18,6 +18,25 @@ Zero-build-step static browser app that converts Xbox 360 Forza (FH1 / FM4 / FM4
 
 3. Open `http://localhost:8080` in Chromium (Chrome, Edge, or Brave for direct game-folder installs via File System Access API; Firefox and Safari work in read-only mode with ZIP overlay downloads).
 
+## View a car in 3D
+
+Choose your DSF game folder. Select **3D view** on an installed car in
+the garage or on a successful build in the build report. To preview a
+local `.dsfcar` or `car.sp` without installing it, open the game folder
+menu and choose **View local car in 3D**. Shared textures and materials
+come from the original `Install/dngvehicles.sp` in that folder.
+
+Drag to orbit, scroll or pinch to zoom, and Shift-drag to pan. Use the
+camera buttons for orthogonal directions, **Wireframe** to see triangle
+edges and **Reset view** to return to the starting angle. With the canvas
+focused, use arrow keys, +, - and Home. Escape closes the viewer.
+
+The WebGL 2 preview runs locally and shows the packaged exterior at rest
+under studio lighting. It needs neither a VM nor a capture. Use the
+[headless renderer](../research/headless.md) to check actual D3D9 shader
+output at a recorded camera. See [viewer details](../research/web-builder.md#interactive-model-viewer)
+for differences.
+
 ## Car compression
 
 Built `car.sp` files use lossless format-level `DSFZ` (DEFLATE) compression by
