@@ -1960,7 +1960,7 @@ class Part5aBoundedCullFracRectAndCoarseDerivTests(unittest.TestCase):
         )
         self.assertIsNone(self._find_gear_page(center_overlap))
 
-        # 5. Conservative non-cull: unknown/unbounded binding, unloaded font, or omitted Width (w==0).
+        # 5. Conservative non-cull: unknown/unbounded binding, unloaded font, or auto-width (w==0) near crop.
         unknown_binding = (
             '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding CurLapTime}" FontFamily="DG2_LCD" '
             'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" Width="100" FontSize="40"/>'
@@ -1973,11 +1973,18 @@ class Part5aBoundedCullFracRectAndCoarseDerivTests(unittest.TestCase):
         )
         self.assertIsNone(self._find_gear_page(unloaded_font, fonts={"DG2_LCD": self.font}))
 
-        no_width = (
+        # Auto-width (w==0): far Left=1000 stays outside via [left-(1+sx)*span-pad, left+(1+sx)*span+pad];
+        # closer Left=800 (lo_x = 800 - 2*84 - 21.5 = 610.5 < 692) is conservatively NOT culled.
+        far_no_width = (
             '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG2_LCD" '
             'TextAlignment="Right" Canvas.Left="1000" Canvas.Top="350" FontSize="40"/>'
         )
-        self.assertIsNone(self._find_gear_page(no_width))
+        self.assertIsNotNone(self._find_gear_page(far_no_width))
+        near_no_width = (
+            '<f:FastTextBlock xmlns:f="clr-namespace:ForzaUI" Text="{Binding Speed}" FontFamily="DG2_LCD" '
+            'TextAlignment="Right" Canvas.Left="800" Canvas.Top="350" FontSize="40"/>'
+        )
+        self.assertIsNone(self._find_gear_page(near_no_width))
 
         # 6. Positive kerning widens worst-case span and prevents false culling when it enters crop.
         #    Right-aligned Speed (4 chars) at Left=800, W=80 (bx1=880), sz=40:
@@ -2912,3 +2919,414 @@ class Part5bLiveTachLedTests(unittest.TestCase):
         self.assertIsNone(
             self._find_archive(tach_page(extra_res=named_sb, canvas_rt=named_rt), sub, uv, ix, {"on": on_img})
         )
+
+
+class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
+    """Part 5C: triggered startup steady-state mask skip + live 2D AnalogSpeed needles."""
+
+    def setUp(self):
+        self.font = _dg2_synthetic_font()
+
+    @staticmethod
+    def _make_needle_sprite() -> np.ndarray:
+        """Build a 32x128 synthetic Ferrari-style needle sprite (dark hub, silver rim, red spear)."""
+        spr = np.zeros((128, 32, 4), dtype=np.uint8)
+        for y in range(16, 121):
+            half_w = 5 if y < 60 else max(1, round(5 - (y - 60) * 4 / 60))
+            spr[y, 16 - half_w : 16 + half_w, :3] = (210, 210, 210)
+            spr[y, 16 - half_w : 16 + half_w, 3] = 255
+            if y >= 50:
+                spr[y, 15:17, :3] = (230, 30, 20)
+        yy, xx = np.mgrid[0:128, 0:32]
+        r2 = (xx - 15.5) ** 2 + (yy - 35.0) ** 2
+        spr[r2 <= 13**2] = (150, 150, 155, 255)
+        spr[r2 <= 10**2] = (25, 25, 28, 255)
+        return spr
+
+    @staticmethod
+    def _make_planar_mesh(xy: np.ndarray, ix: np.ndarray, *, z_bump: float = 0.0, mirror_x: bool = False):
+        """Build a 3D planar (or bumped) carbin.Section matching canvas `xy` (1280x720)."""
+        uv = np.column_stack((xy[:, 0] / 1280.0, 1.0 - xy[:, 1] / 720.0))
+        verts = []
+        for idx_v, (cx, cy) in enumerate(xy):
+            x3 = (-0.0005 if mirror_x else 0.0005) * (cx - 640.0)
+            y3 = 0.8 - 0.0005 * (cy - 360.0)
+            z3 = 0.5 + (z_bump if idx_v == len(xy) - 1 else 0.0)
+            verts.append(carbin.Vertex((x3, y3, z3), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), bytes(8)))
+        sub = carbin.SubSection("interior", 0, 4, (0.0, 1.0, 0.0, 1.0) * 2, ix.ravel().tolist())
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), verts, verts, [sub], 1)
+        return sec, sub, uv
+
+    def _find_archive(self, page: ElementTree.Element, sub, uv, ix, images: dict[str, np.ndarray]):
+        with ZipFile(BytesIO(), "w") as z:
+            z.writestr("UI/TEST.xaml", ElementTree.tostring(page, encoding="utf-8"))
+            for name in images:
+                z.writestr(f"UI/{name}.swatchbin", name.encode())
+            data = {name.encode(): rgba for name, rgba in images.items()}
+            with patch.object(gauges, "_swatch", side_effect=lambda _, blob, _fmt: data[blob]):
+                return gauges.find({}, z, "TEST", [("interior", sub, uv, ix.ravel())], font=self.font)
+
+    def test_startup_steady_state_mask_skip_and_negative_controls(self):
+        xy = np.array([[520.0, 300.0], [680.0, 300.0], [680.0, 440.0], [520.0, 440.0]], dtype=float)
+        ix = np.array([[0, 1, 2], [0, 2, 3]], dtype=int)
+        _sec, sub, uv = self._make_planar_mesh(xy, ix)
+
+        def make_page(
+            *,
+            trigger_kind: str = "startup",
+            sb_extra: str = "",
+            mask_kfs: str = '<EasingDoubleKeyFrame KeyTime="0" Value="1"/><EasingDoubleKeyFrame KeyTime="0:0:2" Value="0"/>',
+            mask_prop: str = "(UIElement.Opacity)",
+            mask_anim: str = "DoubleAnimationUsingKeyFrames",
+            extra_sb: str = "",
+            extra_ctrl: str = "",
+        ) -> ElementTree.Element:
+            trig_xml = ""
+            if trigger_kind == "startup":
+                trig_xml = (
+                    "<f:EventFire.FzTriggers>"
+                    '<f:EventFireTrigger Event="StartUp" Storyboard="{StaticResource StartUp}"/>'
+                    "</f:EventFire.FzTriggers>"
+                )
+            elif trigger_kind == "loaded":
+                trig_xml = (
+                    '<Page.Triggers><EventTrigger RoutedEvent="FrameworkElement.Loaded">'
+                    '<BeginStoryboard Storyboard="{StaticResource StartUp}"/>'
+                    "</EventTrigger></Page.Triggers>"
+                )
+            return ElementTree.fromstring(f"""
+                <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                      xmlns:f="clr-namespace:ForzaUI">
+                  <Page.Resources>
+                    <Storyboard x:Key="StartUp" {sb_extra}>
+                      <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Visibility)" Storyboard.TargetName="Start_Up_Graphics">
+                        <DiscreteObjectKeyFrame KeyTime="0" Value="{{x:Static Visibility.Visible}}"/>
+                      </ObjectAnimationUsingKeyFrames>
+                      <{mask_anim} Storyboard.TargetProperty="{mask_prop}" Storyboard.TargetName="Mask_Gear">
+                        {mask_kfs}
+                      </{mask_anim}>
+                    </Storyboard>
+                    {extra_sb}
+                  </Page.Resources>
+                  {trig_xml}
+                  <Canvas Width="1280" Height="720" Background="Black">
+                    <f:FastTextBlock x:Name="Text_Gear" Text="{{Binding Gear}}" FontFamily="DG2_LCD"
+                        Foreground="White" TextAlignment="Center" Canvas.Left="560" Canvas.Top="320" Width="72" FontSize="72"/>
+                    <Canvas x:Name="Start_Up_Graphics" Width="1280" Height="720" Visibility="Hidden">
+                      <Rectangle x:Name="Mask_Gear" Fill="Black" Canvas.Left="500" Canvas.Top="290" Width="200" Height="180"/>
+                    </Canvas>
+                    {extra_ctrl}
+                  </Canvas>
+                </Page>
+            """)
+
+        # Triggered via EventFireTrigger StartUp -> Opacity ends 0 -> skipped -> gear unlocks!
+        p_ok = self._find_archive(make_page(trigger_kind="startup"), sub, uv, ix, {})
+        self.assertIsNotNone(p_ok)
+        self.assertEqual(len(p_ok.gears), 1)
+
+        # Triggered via FrameworkElement.Loaded -> Visibility ends Hidden -> skipped!
+        vis_kfs = (
+            '<DiscreteObjectKeyFrame KeyTime="0" Value="{x:Static Visibility.Visible}"/>'
+            '<DiscreteObjectKeyFrame KeyTime="0:0:2" Value="{x:Static Visibility.Hidden}"/>'
+        )
+        p_vis = self._find_archive(
+            make_page(
+                trigger_kind="loaded",
+                mask_prop="(UIElement.Visibility)",
+                mask_anim="ObjectAnimationUsingKeyFrames",
+                mask_kfs=vis_kfs,
+            ),
+            sub,
+            uv,
+            ix,
+            {},
+        )
+        self.assertIsNotNone(p_vis)
+        self.assertEqual(len(p_vis.gears), 1)
+
+        # Negative controls: untriggered orphan SB, RepeatBehavior="Forever", AutoReverse="True",
+        # FillBehavior="Stop", non-zero final opacity (0.5), or conflicting controlled SB MUST NOT skip!
+        self.assertIsNone(self._find_archive(make_page(trigger_kind="none"), sub, uv, ix, {}))
+        self.assertIsNone(self._find_archive(make_page(sb_extra='RepeatBehavior="Forever"'), sub, uv, ix, {}))
+        self.assertIsNone(self._find_archive(make_page(sb_extra='AutoReverse="True"'), sub, uv, ix, {}))
+        self.assertIsNone(self._find_archive(make_page(sb_extra='FillBehavior="Stop"'), sub, uv, ix, {}))
+        self.assertIsNone(
+            self._find_archive(
+                make_page(
+                    mask_kfs='<EasingDoubleKeyFrame KeyTime="0" Value="1"/><EasingDoubleKeyFrame KeyTime="0:0:2" Value="0.5"/>'
+                ),
+                sub,
+                uv,
+                ix,
+                {},
+            )
+        )
+        extra_sb = (
+            '<Storyboard x:Key="Other">'
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Mask_Gear">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="0"/><EasingDoubleKeyFrame KeyTime="0:0:1" Value="1"/>'
+            "</DoubleAnimationUsingKeyFrames></Storyboard>"
+        )
+        extra_ctrl = '<f:StoryboardController SeekPct="{Binding Fuel}" Target="{StaticResource Other}"/>'
+        self.assertIsNone(self._find_archive(make_page(extra_sb=extra_sb, extra_ctrl=extra_ctrl), sub, uv, ix, {}))
+
+    def test_analog_speed_parse_linearity_and_invalid_configs(self):
+        def make_sb(max_speed: str = 'MaxSpeed="100"', kfs: str = "", extra_track: str = "") -> ElementTree.Element:
+            if not kfs:
+                kfs = (
+                    '<EasingDoubleKeyFrame KeyTime="0" Value="-136"/>'
+                    '<EasingDoubleKeyFrame KeyTime="0:0:0.5" Value="-0.5"/>'
+                    '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="135"/>'
+                )
+            return ElementTree.fromstring(f"""
+                <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                      xmlns:f="clr-namespace:ForzaUI">
+                  <Page.Resources>
+                    <f:DigitalGaugeConfig x:Key="Cfg" {max_speed}/>
+                    <Storyboard x:Key="Speedo Analog">
+                      <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[2].(RotateTransform.Angle)" Storyboard.TargetName="Speedo_Needle">
+                        {kfs}
+                      </DoubleAnimationUsingKeyFrames>
+                      {extra_track}
+                    </Storyboard>
+                  </Page.Resources>
+                  <Canvas Width="1280" Height="720">
+                    <f:StoryboardController SeekPct="{{Binding AnalogSpeed}}" Target="{{StaticResource Speedo Analog}}"/>
+                  </Canvas>
+                </Page>
+            """)
+
+        # Valid collinear 3-keyframe linear sweep (-136 -> -0.5 -> +135).
+        plan = gauges._parse_analog_speed(make_sb())
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.target_name, "Speedo_Needle")
+        self.assertEqual(plan.max_speed_ms, 100.0)
+        self.assertEqual((plan.a0, plan.a1), (-136.0, 135.0))
+
+        # Non-linear intermediate keyframe (+10 deg off line) rejected.
+        nonlin = (
+            '<EasingDoubleKeyFrame KeyTime="0" Value="-136"/>'
+            '<EasingDoubleKeyFrame KeyTime="0:0:0.5" Value="10"/>'
+            '<EasingDoubleKeyFrame KeyTime="0:0:1" Value="135"/>'
+        )
+        self.assertIsNone(gauges._parse_analog_speed(make_sb(kfs=nonlin)))
+        # Invalid / missing MaxSpeed rejected.
+        for bad_ms in ("", 'MaxSpeed="0"', 'MaxSpeed="-10"', 'MaxSpeed="nan"'):
+            self.assertIsNone(gauges._parse_analog_speed(make_sb(max_speed=bad_ms)), bad_ms)
+        # Zero sweep rejected.
+        zero_sw = '<EasingDoubleKeyFrame KeyTime="0" Value="10"/><EasingDoubleKeyFrame KeyTime="0:0:1" Value="10"/>'
+        self.assertIsNone(gauges._parse_analog_speed(make_sb(kfs=zero_sw)))
+        # Extra track on same storyboard rejected.
+        extra = (
+            '<DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Speedo_Needle">'
+            '<EasingDoubleKeyFrame KeyTime="0" Value="1"/></DoubleAnimationUsingKeyFrames>'
+        )
+        self.assertIsNone(gauges._parse_analog_speed(make_sb(extra_track=extra)))
+
+    @staticmethod
+    def _make_ferrari_page(
+        *, post_overlay: str = "", auto_clock_x: float = 74.2, boost_sx: float = 1.2, boost_sy: float = 0.95
+    ):
+        return ElementTree.fromstring(f"""
+            <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:f="clr-namespace:ForzaUI">
+              <Page.Resources>
+                <f:DigitalGaugeConfig x:Key="Cfg" MaxSpeed="100"/>
+                <Style x:Key="TextBlockStyle" TargetType="TextBlock">
+                  <Setter Property="FontFamily" Value="DG2_LCD"/>
+                  <Setter Property="Foreground" Value="White"/>
+                  <Setter Property="TextAlignment" Value="Right"/>
+                </Style>
+                <Storyboard x:Key="Speedo Analog">
+                  <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[2].(RotateTransform.Angle)" Storyboard.TargetName="Speedo_Needle">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="-136"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:1" Value="135"/>
+                  </DoubleAnimationUsingKeyFrames>
+                </Storyboard>
+                <Storyboard x:Key="StartUp">
+                  <DoubleAnimationUsingKeyFrames Storyboard.TargetProperty="(UIElement.Opacity)" Storyboard.TargetName="Mask_Speedo">
+                    <EasingDoubleKeyFrame KeyTime="0" Value="1"/>
+                    <EasingDoubleKeyFrame KeyTime="0:0:2" Value="0"/>
+                  </DoubleAnimationUsingKeyFrames>
+                </Storyboard>
+              </Page.Resources>
+              <f:EventFire.FzTriggers>
+                <f:EventFireTrigger Event="StartUp" Storyboard="{{StaticResource StartUp}}"/>
+              </f:EventFire.FzTriggers>
+              <Canvas Width="1280" Height="720" Background="Black">
+                <f:StoryboardController SeekPct="{{Binding AnalogSpeed}}" Target="{{StaticResource Speedo Analog}}"/>
+                <Canvas x:Name="Speedo_Canvas" Canvas.Left="804" Canvas.Top="140" Width="384" Height="384">
+                  <Image x:Name="Speedo_Dial" Source="game:/media/cars/TEST/UI/dial.png" Stretch="Fill"
+                      Canvas.Left="0" Canvas.Top="0" Width="384" Height="384"/>
+                  <Image x:Name="Speedo_Needle" Source="game:/media/cars/TEST/UI/needle.png" Stretch="Fill"
+                      Canvas.Left="168" Canvas.Top="168" Width="48" Height="192" RenderTransformOrigin="0.484,0.276">
+                    <Image.RenderTransform>
+                      <TransformGroup>
+                        <ScaleTransform ScaleX="-1" ScaleY="-1"/>
+                        <SkewTransform/>
+                        <RotateTransform/>
+                        <TranslateTransform/>
+                      </TransformGroup>
+                    </Image.RenderTransform>
+                  </Image>
+                  {post_overlay}
+                </Canvas>
+                <Canvas x:Name="Text" Canvas.Left="12" Width="1280" Height="720">
+                  <f:FastTextBlock x:Name="Text_Gear" Text="{{Binding Gear}}" FontFamily="DG2_LCD"
+                      Foreground="#FFFE912A" TextAlignment="Center" Canvas.Left="559" Canvas.Top="318" Width="72" FontSize="72"/>
+                  <f:FastTextBlock x:Name="Text_Clock" Text="{{Binding Time}}" Style="{{StaticResource TextBlockStyle}}"
+                      Canvas.Left="{auto_clock_x}" Canvas.Top="226" FontSize="29.333" RenderTransformOrigin="0.5,0.5">
+                    <f:FastTextBlock.RenderTransform>
+                      <TransformGroup><ScaleTransform ScaleX="1.1"/><SkewTransform/><RotateTransform/><TranslateTransform/></TransformGroup>
+                    </f:FastTextBlock.RenderTransform>
+                  </f:FastTextBlock>
+                  <f:FastTextBlock x:Name="Text_Boost" Text="{{Binding BoostText}}" Style="{{StaticResource TextBlockStyle}}"
+                      FontFamily="DG2_LCD" TextAlignment="Center" Canvas.Left="166.667" Canvas.Top="338.893" Width="120" FontSize="37.333" RenderTransformOrigin="0.5,0.5">
+                    <f:FastTextBlock.RenderTransform>
+                      <TransformGroup><ScaleTransform ScaleX="{boost_sx}" ScaleY="{boost_sy}"/><SkewTransform/><RotateTransform/><TranslateTransform/></TransformGroup>
+                    </f:FastTextBlock.RenderTransform>
+                  </f:FastTextBlock>
+                </Canvas>
+                <Rectangle x:Name="Mask_Speedo" Fill="Black" Canvas.Left="740" Canvas.Top="170" Width="530" Height="380"/>
+              </Canvas>
+            </Page>
+        """)
+
+    def test_analog_speed_needle_end_to_end_coexistence_and_bc3(self):
+        from PIL import Image
+
+        xy = np.array(
+            [
+                [520.0, 300.0],
+                [680.0, 300.0],
+                [680.0, 440.0],
+                [520.0, 440.0],
+                [770.0, 185.0],
+                [1230.0, 185.0],
+                [1230.0, 539.0],
+                [770.0, 539.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        dial_img = np.full((256, 256, 4), (30, 40, 50, 255), dtype=np.uint8)
+        dial_img[10:20, :, :3] = (240, 240, 240)
+        needle_spr = self._make_needle_sprite()
+        sec, sub, uv = self._make_planar_mesh(xy, ix)
+        panel = self._find_archive(self._make_ferrari_page(), sub, uv, ix, {"dial": dial_img, "needle": needle_spr})
+        self.assertIsNotNone(panel)
+        self.assertEqual(len(panel.gears), 1)
+        self.assertIsNotNone(panel.speed_needle)
+        self.assertEqual(panel.provides({"interior": sec}), ("speed",))
+        cols = {c for c, _ in panel.speed_needle.contour_quads}
+        self.assertGreaterEqual(len(cols), 3)
+        self.assertGreater(len(panel.speed_needle.contour_quads), 10)
+
+        fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit)
+        self.assertIn("speed", fit.gauges)
+        cal = fit.calibration["speed"]
+        self.assertAlmostEqual(cal.dial_max, round(100.0 * 3.6 / digital_dash.KMH_PER_MPH, 1), places=1)
+        self.assertEqual(cal.sweep, round(271.0 / (100.0 * 3.6 / digital_dash.KMH_PER_MPH) * 80))
+        self.assertFalse(cal.reverse)
+        self.assertIn("speed", fit.needles)
+        needle_sec = fit.gauges["speed"].rest
+        self.assertGreaterEqual(len(needle_sec.subsections), 3)
+        for v in needle_sec.lod0_vertices:
+            self.assertAlmostEqual(v.position[2], 0.5 + digital_dash.NEEDLE_LIFT, places=5)
+
+        sections = cull_sections([sec], {(0, 0): {0, 1, 2, 3}})
+        fit = panel.bind(fit, sections, vo3d_data=_fake_vo3d(6))
+        self.assertEqual(fit.digital_displays["gear"], 1)
+        self.assertEqual(fit.digital_displays["speed_needle_island"]["target"], "Speedo_Needle")
+        self.assertEqual(fit.digital_displays["needles"], ["speed"])
+        self.assertIn("speed", fit.digital_displays["provides"])
+        self.assertEqual([q.slot for q in fit.digital_plan.quads], [digital_dash.GEAR, digital_dash.STATIC])
+        self.assertFalse(np.any((panel.speed_needle.pixels[..., 0] > 200) & (panel.speed_needle.pixels[..., 1] < 80)))
+
+        rgba1 = np.frombuffer(fit.digital_plan.rgba, np.uint8).reshape(512, 512, 4).copy()
+        dec1 = np.asarray(
+            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba1.tobytes())))).convert("RGBA")
+        )
+        sn = panel.speed_needle
+        nh, nw = sn.pixels.shape[:2]
+        rgba2 = rgba1.copy()
+        rgba2[sn.dst_y : sn.dst_y + nh, sn.dst_x : sn.dst_x + nw, :3] = (0, 255, 0)
+        dec2 = np.asarray(
+            Image.open(BytesIO(digital_dash.dxt5_dds(512, 512, bytearray(rgba2.tobytes())))).convert("RGBA")
+        )
+        g_isl = panel.gears[0]
+        for _, b0, b1 in g_isl.cells:
+            np.testing.assert_array_equal(
+                dec1[b0:b1, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3],
+                dec2[b0:b1, g_isl.col_x : g_isl.col_x + g_isl.col_w, :3],
+            )
+
+    def test_analog_speed_needle_guards_planarity_winding_and_overlays(self):
+        xy = np.array(
+            [
+                [520.0, 300.0],
+                [680.0, 300.0],
+                [680.0, 440.0],
+                [520.0, 440.0],
+                [770.0, 185.0],
+                [1230.0, 185.0],
+                [1230.0, 539.0],
+                [770.0, 539.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        dial_img = np.full((256, 256, 4), (30, 40, 50, 255), dtype=np.uint8)
+        needle_spr = self._make_needle_sprite()
+        imgs = {"dial": dial_img, "needle": needle_spr}
+
+        # Mirrored X winding flips Gauge.reverse cleanly.
+        sec, sub, uv = self._make_planar_mesh(xy, ix)
+        panel = self._find_archive(self._make_ferrari_page(), sub, uv, ix, imgs)
+        fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit)
+        sec_m, sub_m, uv_m = self._make_planar_mesh(xy, ix, mirror_x=True)
+        panel_m = self._find_archive(self._make_ferrari_page(), sub_m, uv_m, ix, imgs)
+        fit_m = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec_m}, {})
+        panel_m.bind_gauges(fit_m)
+        # Mirrored X winding flips cal.reverse cleanly (normal=False CW vs mirrored=True CCW).
+        self.assertFalse(fit.calibration["speed"].reverse)
+        self.assertTrue(fit_m.calibration["speed"].reverse)
+
+        # Non-planar 3D speedo island (> 0.1 mm bump) is rejected by provides() and bind_gauges().
+        sec_curved, sub_c, uv_c = self._make_planar_mesh(xy, ix, z_bump=0.001)
+        panel_c = self._find_archive(self._make_ferrari_page(), sub_c, uv_c, ix, imgs)
+        self.assertIsNotNone(panel_c)
+        self.assertEqual(panel_c.provides({"interior": sec_curved}), ())
+        fit_c = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec_curved}, {})
+        panel_c.bind_gauges(fit_c)
+        self.assertNotIn("speed", fit_c.gauges)
+
+        # Existing 3D speedo needle in fit.gauges is preserved untouched and 2D speedo face is skipped.
+        sentinel = object()
+        fit_3d = CockpitFit(None, {"speed": sentinel}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit_3d)
+        self.assertIs(fit_3d.gauges["speed"], sentinel)
+        fit_3d = panel.bind(fit_3d, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
+        self.assertNotIn("speed_needle_island", fit_3d.digital_displays)
+
+        # If host drops speed into unturned, dial face is skipped cleanly.
+        fit_unturned = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {}, unturned=["speed"])
+        fit_unturned = panel.bind(fit_unturned, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
+        self.assertNotIn("speed_needle_island", fit_unturned.digital_displays)
+
+        # Post-needle overlay inside swept disk is rejected.
+        overlay = '<Rectangle x:Name="Cap" Fill="#FFFF0000" Canvas.Left="180" Canvas.Top="180" Width="20" Height="20"/>'
+        panel_ov = self._find_archive(self._make_ferrari_page(post_overlay=overlay), sub, uv, ix, imgs)
+        self.assertIsNotNone(panel_ov)
+        self.assertIsNone(panel_ov.speed_needle)
+
+        # Auto-width Text_Clock placed near the speedo island (x=720) must NOT be falsely culled -> rejects speedo.
+        panel_clk = self._find_archive(self._make_ferrari_page(auto_clock_x=720.0), sub, uv, ix, imgs)
+        self.assertIsNotNone(panel_clk)
+        self.assertIsNone(panel_clk.speed_needle)

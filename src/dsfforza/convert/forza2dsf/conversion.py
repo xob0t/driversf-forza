@@ -665,6 +665,10 @@ def convert(
                             calibration=dict(cf.calibration),
                             unturned=list(cf.unturned),
                         )
+                if car.scene is not None and cf.digital_plan is None:
+                    panel = getattr(car.scene, "digital_panel", None)
+                    if panel is not None:
+                        panel.bind_gauges(cf)
             except ValueError as error:
                 if rcache is not None and fit_key not in rcache:
                     rcache[fit_key] = error
