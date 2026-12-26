@@ -1971,6 +1971,23 @@ def _ints(text: str) -> list[int]:
     return [int(x) for x in text.replace(";", ",").split(",") if x.strip()]
 
 
+def parse_regions(text: str) -> list[int]:
+    try:
+        regions = _ints(text)
+    except ValueError as error:
+        raise ValueError("Regions are numbers 1 to 17, separated by commas.") from error
+    if not regions:
+        raise ValueError("Enter at least one region to pin.")
+    return regions
+
+
+def _regions(text: str) -> list[int]:
+    try:
+        return parse_regions(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def add_traffic_parser(sub, common) -> None:
     t = sub.add_parser(
         "traffic",
@@ -1985,7 +2002,7 @@ def add_traffic_parser(sub, common) -> None:
         )
     pin = ts.add_parser("pin", help="these cars always in these interesting-vehicle regions (1 to 17)")
     pin.add_argument("selectors", nargs="+")
-    pin.add_argument("--regions", required=True, type=_ints)
+    pin.add_argument("--regions", required=True, type=_regions)
     ts.add_parser("unpin", help="these cars back to automatic regions").add_argument("selectors", nargs="+")
     a = ts.add_parser(
         "ambient",

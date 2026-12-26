@@ -3,14 +3,17 @@ manager's files, and register.lua's interesting-vehicle settings. A synthetic
 san_franciscoAI.fchunk with the game's container and sections (research/traffic.md 1b); no
 game data."""
 
+import io
 import json
 import struct
 import unittest
+from contextlib import redirect_stderr
+from unittest import mock
 
 from tests import test_car_manager as tcm
 from tests import test_register_asi as reg
 
-from dsfforza.build import car_gui, traffic
+from dsfforza.build import car_gui, car_manager, traffic
 from dsfforza.game import traffic_ai as ta
 from dsfforza.game import traffic_sets
 
@@ -267,6 +270,42 @@ class TrafficControlTest(unittest.TestCase):
         self.assertFalse((self.game / traffic.AI_COPY).exists())
         self.assertFalse((self.game / traffic.AI_SLOTS).exists())
         self.assertFalse((self.game / car_gui.GENERATED / car_gui.REDIRECT).exists())
+
+    def test_empty_pin_preserves_all_cars_until_explicit_unpin(self):
+        tc = self.control(self.manager())
+        tc.pin(["a", "b"], [9, 6, 9])
+        tc.set_traffic(["b"], on=False)
+        with self.assertRaisesRegex(SystemExit, "at least one region"):
+            tc.pin(["a", "b"], [])
+        self.assertEqual(tc.t["cars"], {"a": {"regions": [6, 9]}, "b": {"regions": [6, 9], "traffic": False}})
+        tc.pin(["a", "b"], None)
+        self.assertEqual(tc.t["cars"], {"b": {"traffic": False}})
+
+    def test_gui_rejects_empty_pin_before_queuing_save(self):
+        from dsfforza.build import car_manager_gui
+
+        app = mock.Mock()
+        app.selected_keys.return_value = ["a"]
+        app.ready.return_value = True
+        for text in ("", "  ", ",", " ; , "):
+            with self.subTest(text=text), mock.patch.object(car_manager_gui.messagebox, "showerror") as error:
+                app.regions.get.return_value = text
+                car_manager_gui.App.pin(app, unpin=False)
+                error.assert_called_once()
+                app.run.assert_not_called()
+
+    def test_cli_requires_regions_only_for_pin(self):
+        parser = car_manager.build_parser()
+        pin = ["traffic", "pin", "all", "--regions"]
+        for text in ("", "  ", ",", " ; , "):
+            with self.subTest(text=text), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exit_info:
+                    parser.parse_args([*pin, text])
+                self.assertEqual(exit_info.exception.code, 2)
+                self.assertIn("at least one region", err.getvalue())
+        self.assertEqual(parser.parse_args([*pin, "6, ;9"]).regions, [6, 9])
+        ambient = parser.parse_args(["traffic", "ambient", "--extra", "", "--vanilla-off", ","])
+        self.assertEqual((ambient.extra, ambient.vanilla_off), ([], []))
 
     def test_sets_unchanged_until_a_setting(self):
         # a fresh install leaves the traffic sets as the game has them (#586); `traffic ambient`
