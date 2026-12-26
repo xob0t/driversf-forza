@@ -15,6 +15,34 @@ import numpy as np
 from dsfforza.game import car_render as cr
 from dsfforza.game import gui_assets as g
 
+
+def test_gui_files_use_the_same_vanilla_sources_as_the_build():
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from dsfforza.game import game_paths
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()  # Windows TEMP may use an 8.3 alias.
+        game = root / "game"
+        (game / "media").mkdir(parents=True)
+        relative = "Install/gui.sp"
+        live = game / relative
+        repo = root / "vanilla"
+        current, legacy = (game / name / relative for name in game_paths.BACKUPS)
+        for path in (live, repo / relative, current, legacy):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        with (
+            mock.patch.object(game_paths, "game_dir", return_value=game),
+            mock.patch.object(game_paths, "REPO_VANILLA", repo),
+        ):
+            for expected in (repo / relative, current, legacy, live):
+                assert g.vanilla_file(relative) == expected
+                expected.unlink()
+
+
 # --- gui_assets.Image: the original loops ------------------------------------------------
 
 

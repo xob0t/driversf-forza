@@ -169,8 +169,8 @@ def running_processes(name: str) -> list[Path | None]:
 
 def game_running(game: Path, processes=running_processes) -> bool:
     """Driver.exe runs from this game folder (one whose path Windows won't give counts too)."""
-    folder = str(Path(game).resolve()).lower()
-    return any(path is None or str(path).lower().startswith(folder) for path in processes("Driver.exe"))
+    folder = Path(game).resolve()
+    return any(path is None or path.parent.resolve() == folder for path in processes("Driver.exe"))
 
 
 def vc_runtime_x86() -> bool:
