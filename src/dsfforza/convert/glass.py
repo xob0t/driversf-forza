@@ -269,6 +269,12 @@ WINDSCREEN_OPEN_AREA = 0.3  # m2: smaller windscreens keep their whole surface
 CELL = 0.01  # occupancy grid of a window in its own plane (m)
 LIFT = 0.002  # cracks and shards sit this far inside the glass (m)
 MIN_WINDOW_AREA = 0.02  # smaller panes (and lamp covers) get the surface only
+# Smallest vanilla front windscreen in dngvehicles.sp (all 150 hosts): car=161
+# (Classic 10, s9=(2, 2), 0.910 x 0.320 m, 0.2774 m2, itself overlay-free; the
+# smallest overlay-bearing front donor is car=183 Mini Car 04 at 0.3587 m2).
+# Smaller front panes (Brooklands/GP aeroscreens, e.g. NAP_Railton_33 at 0.043 m2)
+# keep their surface intact without grafting a full-size windscreen overlay.
+MIN_WINDSCREEN_AREA = 0.2774
 RIM_BINS = 180  # directions round a window's centre in which its rim is measured (2 degrees each)
 SIDE_SPLIT = 0.2  # m: a vanilla side-glass record with triangles this far out on both sides holds two panes
 # Host crack and shard triangles that share a vertex move as one piece. Interior
@@ -1927,7 +1933,13 @@ class InteriorGlass:
         behind the driver's eye (on its exterior slot, _window)."""
         panes = self.panes()
         donors = self._match(
-            {g: pane for g, pane in panes.items() if "/lamp/" not in g and pane.area >= MIN_WINDOW_AREA and pane.rim}
+            {
+                g: pane
+                for g, pane in panes.items()
+                if "/lamp/" not in g
+                and pane.area >= (MIN_WINDSCREEN_AREA if self.frames.slot(g) == "windscreen" else MIN_WINDOW_AREA)
+                and pane.rim
+            }
         )
         out = []
         for group in sorted(self.items):
@@ -2637,8 +2649,8 @@ def check(stream, kinds: dict, host: tuple | None = None, window_cracks: bool | 
                 (
                     True,
                     f"kind 1: no interior window took cracks and shards (cockpit report: lamp covers, panes "
-                    f"under {MIN_WINDOW_AREA} m2, or none on the host's interior), so its glass is surface only "
-                    f"(surface {regions['surface']})",
+                    f"under {MIN_WINDOW_AREA} m2, windscreens under {MIN_WINDSCREEN_AREA} m2, or none on the "
+                    f"host's interior), so its glass is surface only (surface {regions['surface']})",
                 )
             )
         elif regions.get("surface"):
