@@ -969,6 +969,43 @@ def _split_dynamic_span(frames_drawables: list[list]) -> tuple[int, int]:
     return pref, suff
 
 
+def _update_channel_monotonic(
+    cur_sub: np.ndarray,
+    b_sub: np.ndarray,
+    d_sub: np.ndarray,
+    sgn_sub: np.ndarray,
+    abs_d_sub: np.ndarray,
+    prev_s_sub: np.ndarray,
+    sub_ch: np.ndarray,
+) -> bool:
+    """Verify per-pixel, per-channel monotonicity along `base -> full` within EDRAM_LSB and update `prev_s_sub`."""
+    if not sub_ch.any():
+        return True
+    # 8-bit EDRAM rounding of a monotonic blend stays in [-0.5, |d| + 0.5] and drops by <= 1 LSB.
+    delta = cur_sub - b_sub
+    prog = delta * sgn_sub
+    bad_ch = (
+        ((d_sub == 0) & (np.abs(delta) > EDRAM_LSB))
+        | (prog < -EDRAM_LSB)
+        | (prog > abs_d_sub + EDRAM_LSB)
+        | (prev_s_sub - prog > EDRAM_LSB)
+    )
+    if bad_ch[sub_ch].any():
+        return False
+    np.maximum(prev_s_sub, prog, out=prev_s_sub)
+    return True
+
+
+def _dropped_outside_dirty(ch_crop: np.ndarray, prev_s: np.ndarray, oy0: int, oy1: int, ox0: int, ox1: int) -> bool:
+    """Return True if any changed pixel outside the current dirty slice previously progressed past EDRAM_LSB."""
+    bh, bw = ch_crop.shape
+    if oy0 == 0 and oy1 == bh and ox0 == 0 and ox1 == bw:
+        return False
+    out_ch = ch_crop.copy()
+    out_ch[oy0:oy1, ox0:ox1] = False
+    return bool(out_ch.any() and (prev_s[out_ch] > EDRAM_LSB).any())
+
+
 def _coarse_wipe_bins(
     crops: list[tuple],
     base_u8: np.ndarray,
@@ -977,9 +1014,10 @@ def _coarse_wipe_bins(
 ) -> tuple | None:
     """Verify monotonic reveal fidelity over the coarse sweep and return per-pixel coarse bins.
 
-    Accepts iff changed pixels exist on `shown` and the mean EDRAM reconstruction error across
-    all ever-changing shown pixels (including transient/returning pixels) is < EDRAM_LSB (1/255
-    of Xbox 360 COLOR_FORMAT_8_8_8_8 EDRAM 0x18280186).
+    Accepts iff changed pixels exist on `shown`, every changed pixel progresses monotonically
+    per channel from `base` toward `full` within `EDRAM_LSB`, and the mean EDRAM reconstruction
+    error across all ever-changing shown pixels (including transient/returning pixels) is <
+    `EDRAM_LSB` (1/255 of Xbox 360 COLOR_FORMAT_8_8_8_8 EDRAM 0x18280186).
     """
     n_coarse = len(crops)
     b_f = base_u8.astype(np.float32)
@@ -1009,11 +1047,15 @@ def _coarse_wipe_bins(
     bin_idx = np.full((bh, bw), n_coarse - 1, np.int32)
     prev_hi = np.zeros((bh, bw), bool)
     prev_a = np.zeros((bh, bw), np.float32)
+    prev_s = np.zeros((bh, bw, 3), np.float32)
+    sgn, abs_d = np.sign(d_crop), np.abs(d_crop)
     err_sum = 0.0
     ever_count = int(ever.sum())
 
     for k, (dirty, crop_u8) in enumerate(crops, start=1):
         if crop_u8 is None:
+            if (prev_s[ch_crop] > EDRAM_LSB).any():
+                return None
             continue
         cx0, cx1, cy0, cy1 = dirty
         sub_c = crop_u8.astype(np.float32)
@@ -1024,10 +1066,24 @@ def _coarse_wipe_bins(
         ix0, ix1 = max(cx0, bx0), min(cx1, bx1)
         iy0, iy1 = max(cy0, by0), min(cy1, by1)
         if ix1 <= ix0 or iy1 <= iy0:
+            if (prev_s[ch_crop] > EDRAM_LSB).any():
+                return None
             continue
         oy0, oy1, ox0, ox1 = iy0 - by0, iy1 - by0, ix0 - bx0, ix1 - bx0
+        if _dropped_outside_dirty(ch_crop, prev_s, oy0, oy1, ox0, ox1):
+            return None
         cur_sub = sub_c[iy0 - cy0 : iy1 - cy0, ix0 - cx0 : ix1 - cx0]
         sub_ch = ch_crop[oy0:oy1, ox0:ox1]
+        if not _update_channel_monotonic(
+            cur_sub,
+            b_crop[oy0:oy1, ox0:ox1],
+            d_crop[oy0:oy1, ox0:ox1],
+            sgn[oy0:oy1, ox0:ox1],
+            abs_d[oy0:oy1, ox0:ox1],
+            prev_s[oy0:oy1, ox0:ox1],
+            sub_ch,
+        ):
+            return None
         proj = (
             np.sum((cur_sub - b_crop[oy0:oy1, ox0:ox1]) * d_crop[oy0:oy1, ox0:ox1], axis=-1) * inv_d2[oy0:oy1, ox0:ox1]
         )

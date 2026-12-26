@@ -2218,8 +2218,8 @@ def test_wipe_rejects_single_frame_pulse_among_32_pixels():
     from dsfforza.convert import dash_tracks as dt
 
     # 31 crisp step-wiping pixels + 1 returning pixel pulsing to 255 on a single frame:
-    # global 16-frame mean (255 / (32 * 16) = 0.498) is < 1.0, yet per-frame off-edge error
-    # (255 / 32 = 7.97) and max off-edge error (255 > 127.5) must both reject it.
+    # global 16-frame mean (255 / (32 * 16) = 0.498) is < EDRAM_LSB, yet per-frame off-edge
+    # validation (mean 7.97 and max 255 > EDRAM_LSB) must reject it.
     h, w = 4, 8  # 32 pixels
     base = np.zeros((h, w, 3), np.uint8)
     full = np.zeros((h, w, 3), np.uint8)
@@ -2287,6 +2287,42 @@ def test_wipe_rejects_127_level_transient_among_128_pixels():
     box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
     t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
     assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
+
+
+def test_wipe_rejects_changed_pixel_overshoot_and_dip():
+    from dsfforza.convert import dash_tracks as dt
+
+    # Two non-monotonic changed-pixel counterexamples among 127 ordinary wiping pixels that
+    # previously escaped via the transition-edge exemption:
+    # 1) 0 -> 255 -> 64 (overshoots final value at frame 8, max error 191);
+    # 2) 128 -> 0 -> 255 (dips backward before revealing at frame 7, max error 128).
+    h, w = 8, 16  # 128 pixels
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+
+    # Case 1: 0 -> 255 -> 64 overshoot on pixel (7, 15)
+    base1 = np.zeros((h, w, 3), np.uint8)
+    full1 = np.full((h, w, 3), 255, np.uint8)
+    full1[7, 15] = 64
+    crops1 = []
+    for k in range(1, n + 1):
+        img = full1.copy() if k >= 8 else base1.copy()
+        if k == 8:
+            img[7, 15] = 255
+        crops1.append(((0, w, 0, h), img))
+    assert dt._coarse_wipe_bins(crops1, base1, full1, shown) is None
+
+    # Case 2: 128 -> 0 -> 255 backward dip on pixel (7, 15)
+    base2 = np.zeros((h, w, 3), np.uint8)
+    base2[7, 15] = 128
+    full2 = np.full((h, w, 3), 255, np.uint8)
+    crops2 = []
+    for k in range(1, n + 1):
+        img = full2.copy() if k >= 8 else base2.copy()
+        if k == 7:
+            img[7, 15] = 0
+        crops2.append(((0, w, 0, h), img))
+    assert dt._coarse_wipe_bins(crops2, base2, full2, shown) is None
 
 
 def test_dash_shader_bind_selects_v1_v2_vs_v3_wipe_uid():
