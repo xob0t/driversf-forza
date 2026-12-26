@@ -60,6 +60,8 @@ def test_format_cylinders_covers_all_engine_layouts_and_length_cap():
         (_rec(engine_config="I", cylinders=6, aspiration="Natural", diesel=True), "L6 Diesel"),
         (_rec(car_engine_config="E", engine_config=None, cylinders=0, aspiration="None"), "Electric"),
         (_rec(car_engine_config="SPH", engine_config="I", cylinders=4, aspiration="Natural"), "L4 Hybrid"),
+        (_rec(car_engine_config="SPH", engine_config=None, cylinders=4, aspiration="Natural"), "4-Cyl Hybrid"),
+        (_rec(car_engine_config="PH", engine_config=None, cylinders=0, aspiration="Natural"), "Hybrid"),
         (_rec(engine_config="Rotary", cylinders=2, rotors=True, aspiration="Twin Turbo"), "2-Rotor BiTurbo"),
         (_rec(engine_config="Rotary", cylinders=4, rotors=True, aspiration="Natural"), "4-Rotor"),
         (_rec(engine_config="I", cylinders=4, aspiration="Both Turbo/SC"), "L4 Turbo/SC"),
@@ -98,6 +100,11 @@ def test_price_and_tier_progression_and_fallback():
     assert fb_p in vm.PRICE_GRID and 500 <= fb_p <= 10000
     assert 1 <= fb_t <= 3
 
+    # Extreme synthetic inputs clamp log_price before math.exp (never OverflowError)
+    assert vm.predict_price(1e30, 1e12, 500.0, 2020, "RWD") == 1_000_000
+    assert vm.predict_price(0.0, 1e12, 500.0, 2020, "AWD") == 1_000_000
+    assert vm.predict_price(1.0, 1.0, 50000.0, 1950, "FWD") == 500
+
 
 def test_classify_online_group_all_categories():
     assert (
@@ -110,6 +117,19 @@ def test_classify_online_group_all_categories():
     assert vm.classify_online_group(_rec(family_body_id=6, mass_kg=2400, year=2008)) == vm.ONLINE_GROUPS["LARGE"]
     assert vm.classify_online_group(_rec(family_body_id=10, region_id=1, year=2010)) == vm.ONLINE_GROUPS["SPORT"]
     assert vm.classify_online_group(_rec(family_body_id=11, year=2011)) == vm.ONLINE_GROUPS["EXOTIC"]
+
+    # FamilyBodyID=1 uncategorized traffic: light compacts/sedans -> SALOON, classic -> CLASSIC,
+    # heavy commercial trucks/buses (even with CarTypeID=3 like BUS_TOUR_12) -> LARGE.
+    assert vm.classify_online_group(_rec(family_body_id=1, mass_kg=1223, year=2005)) == vm.ONLINE_GROUPS["SALOON"]
+    assert vm.classify_online_group(_rec(family_body_id=1, mass_kg=1595, year=2004)) == vm.ONLINE_GROUPS["SALOON"]
+    assert vm.classify_online_group(_rec(family_body_id=1, mass_kg=798, year=1963)) == vm.ONLINE_GROUPS["CLASSIC"]
+    assert (
+        vm.classify_online_group(_rec(family_body_id=1, car_type_id=3, mass_kg=5000, year=2012))
+        == vm.ONLINE_GROUPS["LARGE"]
+    )
+    # Full-size vans in FamilyBodyID=5 (GMC_Vandura_83) and FamilyBodyID=6 (FOR_TransitSSV_11) -> LARGE.
+    assert vm.classify_online_group(_rec(family_body_id=5, mass_kg=2532, year=1983)) == vm.ONLINE_GROUPS["LARGE"]
+    assert vm.classify_online_group(_rec(family_body_id=6, mass_kg=2038, year=2011)) == vm.ONLINE_GROUPS["LARGE"]
 
 
 def test_derive_from_record_units_and_exports():
@@ -195,6 +215,55 @@ def test_load_forza_record_synthetic_sqlite():
             raise AssertionError("expected KeyError")
         except KeyError:
             pass
+
+
+def test_load_forza_record_prefers_playable_over_non_selectable_stub():
+    """FH1 AI-traffic stubs (IsSelectable=0) must not shadow playable rows in another DB."""
+    schema = """
+        CREATE TABLE Data_Car (
+            Id INTEGER, MediaName TEXT, Year INTEGER, CurbWeight REAL, BaseCost REAL,
+            SimPeakPower REAL, SimPeakTorque REAL, "TopSpeed-mph" REAL, DriveTypeID INTEGER,
+            EngineConfigID INTEGER, CylinderID INTEGER, AspirationTypeId INTEGER,
+            IsDrivable INTEGER, IsSelectable INTEGER
+        );
+        CREATE TABLE List_DriveType (ID INTEGER, DriveType TEXT);
+        CREATE TABLE List_EngineConfig (ConfigID INTEGER, EngineConfig TEXT);
+        CREATE TABLE List_Cylinders (CylinderID INTEGER, Number INTEGER, Rotors INTEGER);
+        CREATE TABLE List_Aspiration (AspirationID INTEGER, Aspiration TEXT);
+        INSERT INTO List_DriveType VALUES (1, 'FWD'), (2, 'RWD'), (3, 'AWD');
+        INSERT INTO List_EngineConfig VALUES (3, 'I'), (6, 'E');
+        INSERT INTO List_Cylinders VALUES (10, 0, 0), (11, 3, 0);
+        INSERT INTO List_Aspiration VALUES (1, 'Natural'), (8, 'None');
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        fh1 = Path(tmp) / "fh1.slt"
+        fm4 = Path(tmp) / "fm4.slt"
+        for path, sql in (
+            (
+                fh1,
+                """
+                INSERT INTO Data_Car VALUES (1, 'NIS_Leaf_11', 2011, 15.24, 30000, 800, 2.8, 90, 1, 3, 11, 1, 1, 0);
+                INSERT INTO Data_Car VALUES (2, 'FH1_Traffic_05', 2005, 14.0, 0, 1000, 1.8, 110, 1, 3, 11, 1, 1, 0);
+                """,
+            ),
+            (
+                fm4,
+                """
+                INSERT INTO Data_Car VALUES (1, 'NIS_Leaf_11', 2011, 15.24, 30000, 800, 2.8, 90, 1, 6, 10, 8, 1, 1);
+                """,
+            ),
+        ):
+            con = sqlite3.connect(path)
+            con.executescript(schema + sql)
+            con.commit()
+            con.close()
+
+        # Playable FM4 row beats FH1 IsSelectable=0 stub even when FH1 is listed first.
+        leaf = vm.derive("NIS_Leaf_11", [fh1, fm4])
+        assert leaf.cylinders == "Electric"
+        # Traffic-only car with no playable row anywhere still resolves via fallback.
+        traffic = vm.derive("FH1_Traffic_05", [fh1, fm4])
+        assert traffic.cylinders == "L3"
 
 
 def _run_register_lua(ported_lua: str, hud_lua: str | None = None):
@@ -311,6 +380,11 @@ def test_register_lua_overrides_all_host_free_metadata_fields():
         weightImperial = "3267", weightMetric = "1482",
         onlineGroup = "231207", tier = 3, price = 15000,
       },
+      [308] = {
+        -- Imperial-only metadata still triggers hasHostFreeMeta; non-numeric tier/price ignored safely
+        host = 266, media = "NIS_370Z_10", make = "Nissan", model = "370Z",
+        year = "2010", powerImperial = "333", tier = "bad", price = false,
+      },
     } }
     """
     hud = """
@@ -354,14 +428,40 @@ def test_register_lua_overrides_all_host_free_metadata_fields():
     assert s307.WeightMetric == "1482"
     assert s307.Tier == 3 and s307.Price == 15000
 
+    # 308: imperial-only override keeps Forza year; non-numeric tier/price do not overwrite source ints
+    s308 = stats[308]
+    assert s308.Year == "2010" and s308.PowerImperial == "333"
+    assert s308.Tier == 3 and s308.Price == 15000
 
-def test_real_gamedb_loo_and_roster_if_present():
-    """Verify held-out 48-pair LOO accuracy and 721-car roster invariants when local DBs exist."""
+
+def test_real_gamedb_loo_fits_and_regressions_if_present():
+    """Verify held-out 48-pair LOO, shipped fit parity, and real-DB edge cases when local DBs exist."""
     lua_path = REPO / "out" / "lua-src" / "LuaScripts" / "vehiclestats" / "vehiclestats.lua"
     fh1_db = REPO / "out" / "db" / "fh1_gamedb.slt"
     fm4_db = REPO / "out" / "db" / "fm4_gamedb.slt"
     if not (lua_path.exists() and fh1_db.exists() and fm4_db.exists()):
         return
+
+    # All 4 shipped fit tuples match live _fit_linear through _specs_vector.
+    refit = vm.fit_coefficients(lua_path=lua_path)
+    for shipped, live, label in (
+        (vm.PRICE_OLS_FIT, refit["price_ols"], "PRICE_OLS_FIT"),
+        (vm.TIER_OLS_FIT, refit["tier_ols"], "TIER_OLS_FIT"),
+        (vm.PRICE_SPECS_FALLBACK_FIT, refit["price_fallback"], "PRICE_SPECS_FALLBACK_FIT"),
+        (vm.TIER_SPECS_FALLBACK_FIT, refit["tier_fallback"], "TIER_SPECS_FALLBACK_FIT"),
+    ):
+        assert len(shipped) == len(live), label
+        for a, b in zip(shipped, live, strict=True):
+            assert abs(a - b) < 1e-5, (label, shipped, live)
+
+    # Playable-first DB lookup regressions: FH1 IsSelectable=0 stubs must not shadow FM4 playable rows.
+    assert vm.derive("NIS_Leaf_11").cylinders == "Electric"
+    assert vm.derive("TOY_Prius_11").cylinders == "L4 Hybrid"
+    # FamilyBodyID=1 commercial vs passenger traffic regressions.
+    assert vm.derive("BUS_TOUR_12").online_group == vm.ONLINE_GROUPS["LARGE"]
+    assert vm.derive("FOR_FocusZX4_05").online_group == vm.ONLINE_GROUPS["SALOON"]
+    assert vm.derive("TOY_Camry_07").online_group == vm.ONLINE_GROUPS["SALOON"]
+    assert vm.derive("VW_Beetle_66").online_group == vm.ONLINE_GROUPS["CLASSIC"]
 
     res = vm.run_loo(lua_path=lua_path)
     assert res["n"] == 48.0

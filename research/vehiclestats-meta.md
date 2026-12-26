@@ -127,7 +127,7 @@ Note: the separate `Price` / `Tier` / `UnlockedInChapter` strings at
 | `TorqueImperial` | 146 str | lb-ft integer string (vanilla `TI/TM` median `0.73758` vs exact `0.73756`) | `FUN_006C63D0`, `FUN_006F07D0`, `FUN_006F3BC0` | **Decodable**: `str(round(nm * 0.737562149))` lb-ft |
 | `WeightMetric` | 146 str | kg integer string | `FUN_006C63D0`, `FUN_006F07D0`, `FUN_006F3BC0` | **Decodable**: `str(round(Mass))` kg (`List_UpgradeCarBodyWeight.Mass`, fallback `CurbWeight * 100`) |
 | `WeightImperial` | 146 str | lb integer string (vanilla `WI/WM` median `2.20462` vs exact `2.20462`) | `FUN_006C63D0`, `FUN_006F07D0`, `FUN_006F3BC0` | **Decodable**: `str(round(kg * 2.20462262))` lb |
-| `OnlineGroup` | 146 str | 9 oasis IDs from `Locale/English/loc.sp`: `231202` MUSCLE (23), `231203` SALOON (22), `231204` CLASSIC (18), `231205` SPECIALITY (11), `231206` LARGE (32), `231207` SPORT (16), `231208` EXOTIC (14), `231209` TAXI (4), `231210` COP (6) | `FUN_006F07D0`, `FUN_006F3BC0` (online lobby only) | **Forza category mapping**: `CarTypeID`, `FamilyBodyID`, `RegionID`, `EnginePlacementID`, `Year`, `Mass`, `Cylinders` (38/48 = 79.2% on pairs vs 8/48 = 16.7% for template `266`) |
+| `OnlineGroup` | 146 str | 9 oasis IDs from `Locale/English/loc.sp`: `231202` MUSCLE (23), `231203` SALOON (22), `231204` CLASSIC (18), `231205` SPECIALITY (11), `231206` LARGE (32), `231207` SPORT (16), `231208` EXOTIC (14), `231209` TAXI (4), `231210` COP (6) | `FUN_006F07D0`, `FUN_006F3BC0` (online lobby only) | **Authored display-only domain** (see below): Forza category mapping (`FamilyBodyID`, `CarTypeID`, `RegionID`, `EnginePlacementID`, `Cylinders`) + held-out-validated era/mass thresholds (`LARGE_UTILITY_MASS_KG = 2100`, `MUSCLE_MIN_YEAR = 1964`, `CLASSIC_MAX_YEAR = 1980`): nested LOO `38/48` (`79.2%`) vs `8/48` (`16.7%`) for template `266` |
 | `Price` | 146 int | 29 round Willpower steps `500..1,000,000` (139 selectable), `1` (Tanner `62`), `0` (6 non-selectable) | `FUN_006C63D0`, `FUN_006C57D0` (`g_sortkey`), `FUN_007113A0`, `0x006C9A22` | **Authored progression domain** (see below): held-out LOO validated log-linear OLS on `(BaseCost, kW/t)` snapped to DSF's 29-step Willpower grid, with vanilla-139 specs fallback when `BaseCost <= 0` |
 | `Tier` | 146 int | `1..5` (35, 26, 33, 26, 26; `1` on all 6 non-selectable) | `FUN_006C63D0` -> `VehicleInfo+0x9C` | **Authored progression domain** (see below): held-out LOO validated linear OLS on `(BaseCost, kW/t)` clamped `1..5`, with vanilla-139 specs fallback when `BaseCost <= 0` |
 | `Speed`, `Strength`, `Drift` | 146 float | `0.07..1.00` (15ths on Drift and 125/146 Speed) | `FUN_006C63D0`, `FUN_006F3BC0`, `FUN_007113A0`, HUDs | **Authored display domain** (already in `AGENTS.md`): `handling_dsf.stat_bars` |
@@ -152,18 +152,18 @@ Comparing Forza `gamedb.slt` (FH1 preferred, then FM4) against vanilla
 | `WeightMetric` (kg) | `2.33%` median rel err (IQR `0.06..6.02%`, `32/48` within 5%) | `List_UpgradeCarBodyWeight.Mass`; fallback `CurbWeight * 100` |
 | `WeightImperial` (lb) | `2.34%` median rel err (IQR `0.03..5.90%`, `33/48` within 5%) | `kg * 2.20462262` |
 | `Drivetrain` | `44/48` exact (`91.7%`) | 4 diffs: 3× DSF `"4WD"` vs Forza `"AWD"` (`F-350`, `Sport Quattro`, `RS200`), 1× trim diff (DSF Diablo VT AWD vs Forza Diablo SV RWD) |
-| `Cylinders` | `43/48` exact case-insensitive (`89.6%`) | 5 diffs are actual Forza trim/naming diffs: `AUD_Q7_09` (Forza V12 TDI vs DSF V8), `FOR_F350SUPERDUTY_08` (Forza V8 TD vs DSF V8), `FOR_TAURUSSHO_10` (`V6 BiTurbo` vs `V6 Turbo`), `CHE_VOLT_11` (`L4 Hybrid` vs `Electric`), `DOD_CHALLENGERSRT8_09` (`V8` vs trademark `"V8 Hemi"`). Max length across all 721 cars: **15 chars** (`"2-Rotor BiTurbo"`), within `VehicleInfo+0x70`'s 15-char limit |
-| `OnlineGroup` | `38/48` exact (`79.2%`) vs `8/48` (`16.7%`) for template `266` | Pure Forza category rules (`CarTypeID`, `FamilyBodyID`, `RegionID`, `EnginePlacementID`, `Year`, `Mass`, `Cylinders`); zero fitted constants |
+| `Cylinders` | `43/48` exact case-insensitive (`89.6%`) | 5 diffs are actual Forza trim/naming diffs: `AUD_Q7_09` (Forza V12 TDI vs DSF V8), `FOR_F350SUPERDUTY_08` (Forza V8 TD vs DSF V8), `FOR_TAURUSSHO_10` (`V6 BiTurbo` vs `V6 Turbo`), `CHE_VOLT_11` (`L4 Hybrid` vs `Electric`), `DOD_CHALLENGERSRT8_09` (`V8` vs trademark `"V8 Hemi"`). Playable-first DB lookup ensures FH1 `IsSelectable = 0` stubs do not shadow playable FM4 rows (`NIS_Leaf_11` -> `"Electric"`, `TOY_Prius_11` -> `"L4 Hybrid"`). Max length across all 721 cars: **15 chars** (`"2-Rotor BiTurbo"`), within `VehicleInfo+0x70`'s 15-char limit |
 
-## Positive evidence: `Price` and `Tier` are an authored domain
+## Positive evidence: `Price`, `Tier`, and `OnlineGroup` are authored domains
 
-Per `AGENTS.md` ("Authored domains"), `Price` and `Tier` qualify as an authored
-progression/display domain with all three forms of positive evidence:
+Per `AGENTS.md` ("Authored domains"), `Price`, `Tier`, and `OnlineGroup`
+qualify as authored display/progression domains with positive evidence:
 
 1. **No game code computes them:** static RE of `Driver.exe 1.04` and all 2,096
-   decompiled Lua scripts shows `Price` and `Tier` are only read as static
-   table entries in `FUN_006C63D0` (`0x006C672F`, `0x006C674A`).
-2. **Hand-authored round steps and rating buckets:**
+   decompiled Lua scripts shows `Price`, `Tier`, and `OnlineGroup` are only
+   read as static table entries (`FUN_006C63D0` for `Price`/`Tier`,
+   `FUN_006F07D0`/`FUN_006F3BC0` for `OnlineGroup`).
+2. **Hand-authored round steps and rating/category buckets:**
    - All 139 selectable priced vanilla cars (excluding Tanner's story car `[62]`
      at `Price = 1` and the 6 non-selectable cars at `Price = 0`) sit on **29
      round Willpower steps**:
@@ -173,6 +173,8 @@ progression/display domain with all three forms of positive evidence:
    - `Tier` divides the 140 selectable vanilla cars into 5 roughly equal hand
      quintiles (`29, 26, 33, 26, 26`), with clear manual outliers such as `[240]`
      RUF CTR3 (`Price = 500000`, `Speed = 1.0`, `Tier = 1`).
+   - `OnlineGroup` is a display-only online browser category (9 hand-tagged
+     buckets in `vehiclestats.lua`, unused offline).
 3. **Pair study: raw Forza `BaseCost` diverges systematically from DSF
    Willpower:** over the 47 priced vanilla/Forza pairs, raw Forza `BaseCost`
    misses DSF's `Price` by a median factor of **2.25×** (`med |log10| = 0.352`,
@@ -180,6 +182,32 @@ progression/display domain with all three forms of positive evidence:
    `FOR_TAURUSSHO_10`: `36,000 Cr` vs `500 WP`; `PON_SOLSTICEGXP_09`: `18,000 Cr`
    vs `1,000 WP`; `CAD_CTSV_09`: `58,000 Cr` vs `5,000 WP`), and is `0` on
    traffic cars (`FOR_F350SUPERDUTY_08` and 6 other FH1 traffic cars).
+
+### `OnlineGroup` authored-domain classification (held-out LOO)
+
+`classify_online_group` maps Forza's `FamilyBodyID`, `CarTypeID`, `RegionID`,
+`EnginePlacementID`, and cylinder count together with three roster-wide
+thresholds:
+
+- `LARGE_UTILITY_MASS_KG = 2100.0`: Forza `FamilyBodyID = 1` is an
+  uncategorized/traffic bucket mixing light passenger cars (`VW_Beetle_66` 798
+  kg, `TOY_CorollaDX_95` 1,045 kg, `FOR_FocusZX4_05` 1,223 kg,
+  `TOY_RAV4Sport_04` 1,385 kg, `TOY_Camry_07` 1,479 kg, `AUD_A4Avant_04`
+  1,595 kg) with heavy commercial vans/trucks/buses
+  (`CHE_Express2500Cargo_05` 2,666 kg, `FOR_F350SuperDuty_08` 2,976 kg,
+  `KEN_T440_12` 5,000 kg, and `BUS_TOUR_12` 5,000 kg which also carries
+  `CarTypeID = 3`), and `FamilyBodyID = 5` mixes station wagons (`<= 1,837 kg`)
+  with `GMC_Vandura_83` (`2,532 kg`). Checking `FamilyBodyID == 6` (SUV/pickup/
+  van) or `(FamilyBodyID in (1, 5) and mass_kg >= 2100.0)` before
+  `CarTypeID in (2, 3)` sits inside the `1,837..2,532 kg` (`695 kg`) natural
+  gap: heavy buses/trucks/vans land in `LARGE`, while light `FamilyBodyID = 1`
+  traffic sedans/compacts fall through to `SALOON` (and `1963` `VW_Beetle_66`
+  to `CLASSIC`).
+- `MUSCLE_MIN_YEAR = 1964` / `CLASSIC_MAX_YEAR = 1980`: strictly nested
+  leave-one-model-out grid selection across the 48 pairs over
+  `{1961, 1962, 1964, 1966, 1968} × {1975, 1978, 1980, 1982, 1985}` chooses
+  `(1964, 1980)` in **48/48 folds**, achieving held-out accuracy **`38/48`
+  (`79.2%`)** vs `8/48` (`16.7%`) for template `266` (`SALOON`).
 
 ## Held-out LOO validation (`Price` and `Tier`, 48 pairs)
 
@@ -229,25 +257,29 @@ Tier      = -7.486633 + 0.370498 * ln(BaseCost) + 1.351253 * ln(kW/t)
 ```
 
 Fallback (`BaseCost <= 0`, ridge `lam = 1.0` on 139 selectable priced vanilla
-cars with `x = [1, ln(kW), ln(kg), (Year - 2000) / 10, is_FWD, is_AWD]`):
+cars through `_specs_vector`, `x = [1, ln(kW), ln(max(200, kg)), (Year - 2000) / 10, is_FWD, is_AWD]`;
+note `[148]` Cadillac DTS has a vanilla Lua typo `WeightMetric = "181"`, clamped
+to `200 kg` by `_specs_vector` identically during fitting and inference):
 
 ```text
-ln(Price) = 4.764741 + 1.961907*ln(kW) - 0.788099*ln(kg) - 0.124262*yr - 0.869588*FWD + 0.409449*AWD
-Tier      = -0.865694 + 1.605197*ln(kW) - 0.658456*ln(kg) - 0.272912*yr - 0.004741*FWD + 0.265342*AWD
+ln(Price) = 4.818346 + 1.962429*ln(kW) - 0.795356*ln(kg) - 0.123287*yr - 0.869609*FWD + 0.407404*AWD
+Tier      = -0.817279 + 1.605600*ln(kW) - 0.664962*ln(kg) - 0.272030*yr - 0.005082*FWD + 0.263516*AWD
 ```
 
 ## 721-car FH1 + FM4 roster survey
 
 Running `vehiclestats_meta.derive` across all **721 cached FH1 (170) + FM4
-(551) cars** (`0` missing DB rows, `0` missing power/torque/weight/year, `0`
-buffer overflows):
+(551) cars** using each car's cached source game (`0` missing DB rows, `0`
+missing power/torque/weight/year, `0` buffer overflows; playable-first DB lookup
+prevents FH1 `IsSelectable = 0` stubs from shadowing FM4-playable cars like
+`NIS_Leaf_11` -> `"Electric"` and `TOY_Prius_11` -> `"L4 Hybrid"`):
 
-- **Overall Tier distribution:** `T1: 19`, `T2: 125`, `T3: 213`, `T4: 138`,
+- **Overall Tier distribution:** `T1: 18`, `T2: 126`, `T3: 213`, `T4: 138`,
   `T5: 226` (FM4 includes 149 race/track cars and 96 exotics).
 - **Overall Price distribution:** min `500`, p10 `2,000`, median `20,000`,
   p90 `1,000,000`, max `1,000,000`.
-- **Overall `OnlineGroup` distribution:** `SPORT` 168, `SALOON` 158,
-  `SPECIALITY` 149, `EXOTIC` 83, `MUSCLE` 68, `CLASSIC` 65, `LARGE` 30.
+- **Overall `OnlineGroup` distribution:** `SPORT` 168, `SALOON` 162,
+  `SPECIALITY` 148, `EXOTIC` 83, `MUSCLE` 68, `CLASSIC` 64, `LARGE` 28.
 - **Overall `Cylinders`:** 41 distinct strings, max length `15`
   (`"2-Rotor BiTurbo"`), within `VehicleInfo+0x70`'s 15-char limit.
 

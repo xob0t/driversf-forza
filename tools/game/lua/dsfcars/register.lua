@@ -345,8 +345,10 @@ local state = _G.dsfcarsRegister
 local UNLOCK_FIELDS = { "UnlockedInChapter", "UnlockedInGarage", "UnlockByActivity" }
 
 local function hasHostFreeMeta(car)
-	return car.cylinders ~= nil or car.drivetrain ~= nil or car.powerMetric ~= nil
-		or car.torqueMetric ~= nil or car.weightMetric ~= nil
+	return car.cylinders ~= nil or car.drivetrain ~= nil
+		or car.powerMetric ~= nil or car.powerImperial ~= nil
+		or car.torqueMetric ~= nil or car.torqueImperial ~= nil
+		or car.weightMetric ~= nil or car.weightImperial ~= nil
 		or car.tier ~= nil or car.price ~= nil or car.onlineGroup ~= nil
 end
 
@@ -440,8 +442,8 @@ local function buildStats(id, car)
 	end
 	if car.manufacturerName then entry.ManufacturerName = car.manufacturerName end
 	if car.modelName then entry.ModelName = car.modelName end
-	if car.manufacturer ~= nil then entry.Manufacturer = car.manufacturer end
-	if car.modelIndex ~= nil then entry.Model = car.modelIndex end
+	if type(car.manufacturer) == "number" then entry.Manufacturer = car.manufacturer end
+	if type(car.modelIndex) == "number" then entry.Model = car.modelIndex end
 	if car.year and car.year ~= "" then entry.Year = car.year end
 	if car.cylinders and car.cylinders ~= "" then entry.Cylinders = car.cylinders end
 	if car.drivetrain and car.drivetrain ~= "" then entry.Drivetrain = car.drivetrain end
@@ -455,11 +457,11 @@ local function buildStats(id, car)
 	if car.picture1 and car.picture1 ~= "" then entry.Picture1 = car.picture1 end
 	if car.picture2 and car.picture2 ~= "" then entry.Picture2 = car.picture2 end
 	if car.picture3 and car.picture3 ~= "" then entry.Picture3 = car.picture3 end
-	if car.speed ~= nil then entry.Speed = car.speed end
-	if car.strength ~= nil then entry.Strength = car.strength end
-	if car.drift ~= nil then entry.Drift = car.drift end
-	if car.tier ~= nil then entry.Tier = car.tier end
-	if car.price ~= nil then entry.Price = car.price end
+	if type(car.speed) == "number" then entry.Speed = car.speed end
+	if type(car.strength) == "number" then entry.Strength = car.strength end
+	if type(car.drift) == "number" then entry.Drift = car.drift end
+	if type(car.tier) == "number" then entry.Tier = car.tier end
+	if type(car.price) == "number" then entry.Price = car.price end
 	-- Garage picture, HUD badge and model glyph made by src/dsfforza/game/gui_assets.py
 	-- (dsfcars\hud.lua; needs its gui.sp and Fonts.fchunk copies installed).
 	local hud = hudEntry(id, car)
