@@ -616,3 +616,99 @@ The median is 696,448 bytes and 13 cars reach the maximum of
 and merged indices at 12 bytes per triangle add 1,837,940 bytes
 before seam copies, variant copies, resource headers and alignment.
 The other 293 cars get no artwork resources.
+
+### Paired builds
+
+Baseline e3629372. Use `fh4 fleet --jobs 1` with stock specifications
+and the same database in both directions. The local host-free results
+are in `out/before` and `out/verified`. The latter collects five
+packages from `out/after` and two from `out/retry` (Bel Air and
+Mustang). Discard the first two attempts in `out/after`. Their
+initial MACO name failed the cutout validator. For `--legacy-host`
+use `out/legacy-before` and `out/legacy-after`.
+
+| Car | Template | Kind 0 before | Kind 0 after | Added bytes | Added triangles | DDS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CHE_BelAir_57 | 266 | 9,314,304 | 9,670,656 | 356,352 | 42 | 348,288 |
+| FOR_MustangGT_18 | 266 | 8,978,432 | 10,383,360 | 1,404,928 | 59 | 1,392,768 |
+| MAZ_RX7_97 | 266 | 8,798,208 | 8,798,208 | 0 | 0 | 0 |
+| BMW_M4_14 | 266 | 9,539,584 | 10,948,608 | 1,409,024 | 114 | 1,392,768 |
+| FER_F142_10 | 266 | 7,401,472 | 7,401,472 | 0 | 0 | 0 |
+| POR_911GT3RS_16 | 266 | 8,704,000 | 9,408,512 | 704,512 | 49 | 696,448 |
+| NIS_370Z_10 | 266 | 7,176,192 | 7,176,192 | 0 | 0 | 0 |
+| CHE_BelAir_57 | 153 | 9,400,320 | 9,756,672 | 356,352 | 42 | 348,288 |
+| MAZ_RX7_97 | 278 | 8,830,976 | 8,830,976 | 0 | 0 | 0 |
+| POR_911GT3RS_16 | 240 | 8,728,576 | 9,437,184 | 708,608 | 49 | 696,448 |
+
+`port_car.run_lint` reported zero problems and `dsfcar.validate`
+zero errors in all 20 packages. The local `out/check.log` compares
+the three VEHC payloads, paint colours and packaged picture.dds.
+Only the four artwork cars change, only kind 0. Resolve the private
+material through every MODL part and SBMC. All six affected builds
+use the six full colour and two depth programs above, only on mask
+4. The merged and individual index ranges select identical vertices
+with the expected s9 pairs, 32-byte stride and in-bounds UV0.
+The largest local index is 8,917. The Bel Air's two source draws
+give four Chevy_symbol and 38 symbols triangles. The GT3 RS has 33
+enginebay triangles including two for ID24_sticker, 14 trunkbay and
+two hoodliner triangles.
+
+Run `render_compare diff --jobs 1` on the two merged pairs with the
+FH4 source reader and scene atlas as above. `out/rc/art` has four
+changed but drawn alike and three unchanged. `out/rc/legacy` has
+two drawn alike and one unchanged. Comparing the render_view
+arrays directly in `out/rc.log` and `out/legacy-rc.log` gives zero
+changed colour or alpha pixels in 64 and 32 comparisons respectively.
+This checks intact driving views. It does not establish visibility
+with the panels removed.
+
+### Open bays and the Porsche vent
+
+Render the individual kind 0 panels at mask 4 with roles 4 and 5
+omitted, palette zero, using the same camera for each pair. At
+1200 × 850 the Bel Air changes 3,194 RGB pixels (Chevrolet script
+and the oval label), Mustang 5,643 (5.0 and GT plaques, Powered
+by Ford lettering, cap and warning labels), M4 3,352 (small
+markings including the warning label next to the headlamp).
+The M4's large M Power lettering was already there. See the local
+`out/engine.jpg` and `out/stickers.jpg` crops.
+
+On the 911 GT3 RS, trace a vertical ray through DSF x = 0.338,
+z = −1.740. The support and sticker hit at y = 0.09283 and
+0.09538 respectively. The stock engineBay_a_LODS ID09_painted_metal_rgh
+and engineBay_label_a_LODS ID24_sticker predict 0.09273 and
+0.09537 after rake and placement. A camera at (0.338, 0.153, −1.747)
+shows the oil-level label with its original border and lettering.
+From outside, a surface at 0.16310 obscures it even with the boot
+removed. This is trunkVent_a_LOD3 plastic_smooth on boneTrunk,
+still on chassis part 1, s9 (0,0), in both archives. See #1161 and
+`out/allcover.log`, `out/ownership.log`, `out/trace.log`. The
+close-up checks the artwork under the vent only.
+
+### Game check (confirmed runtime)
+
+Use `run-series.ps1 -Vm` on the seven-car merged archives in the
+table order above. The local probe requests player models 5, 7,
+5, 7 and parks copies of 1, 2, 4, 6 alongside them with palette
+zero. Apply forceOpenPanels and removeAllPanels to both vehicles.
+Only the player takes fullVisualDamage, keeping the parked panels
+repeatable. Driver.log for vm1-20261226-140118 (before) and
+vm1-20261226-140632 (after) records eight successful removals in
+each run and interior=false, exterior=false on all 12 parked views
+in each. These are full-entry draws.
+
+The copybay camera shows the Chevrolet script on the valve cover
+(frame 4 in each) and the Mustang warning sticker on the front
+crossmember (19 and 17). The two closer cameras clip through the
+vehicle in this series, so discard those views.
+
+With the cameras farther back, vm1-20261226-141146 and
+vm1-20261226-141600 repeat the four parked models. Eight removals
+and eight unloaded parked views per archive. Compare frames 7
+(both Chevrolet scripts and the oval), 18 (Mustang 5.0 plaque
+and side lettering) and 26 (M4 labels inside both headlamps).
+The script edges and the mask holes stay clear in successive
+shots. No visible halo or alternating patches in these views.
+Glare washes out the Mustang strut brace GT lettering. The rear
+Porsche view still has the fixed vent. Use the offline pairs
+for those details.
