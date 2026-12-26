@@ -98,9 +98,11 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
             (folder / f"f000007-d{d:04d}.bin").write_bytes(
                 bytes([d]) * 7680 + bytes(8) + bytes.fromhex("ff00000011000000")
             )
-        log.write_text("".join(captures) + " exposure f=7 La=0.25\nend dump f=7 draws=2 cap=3\n")
+        other_rt = captures[0].replace("rt=0001", "rt=0002").replace("d=0", "d=2").replace("761B0520", "00000000")
+        log.write_text("".join(captures) + other_rt + " exposure f=7 La=0.25\nend dump f=7 draws=3 cap=4\n")
         draws, la = scene.scenario(log, folder, 7)
         size, textures, packets, report = scene.submit(car, draws, None)
+        assert [c.index for c in draws] == [0, 1]
         assert la == 0.25 and size == (4, 5) and not textures and not report["unmatched"]
         assert [d.constants[0] for d in packets] == [0, 1]
         assert packets[0].vertices == b"AAAABBBBCCCC"
@@ -116,7 +118,7 @@ def test_submission_uses_archive_geometry_and_keeps_instances():
             scene.submit(car, draws, None)
         with TestCase().assertRaisesRegex(ValueError, "incomplete scenario"):
             scene.scenario(log, folder, 8)
-        log.write_text(log.read_text().replace("cap=3", "cap=2"))
+        log.write_text(log.read_text().replace("cap=4", "cap=3"))
         with TestCase().assertRaisesRegex(ValueError, "draw cap"):
             scene.scenario(log, folder, 7)
 
