@@ -46,6 +46,18 @@ def test_pitch_padding():
         assert gpu.captured_texture(path) == gpu.words(1, 2, 21, 1, 8) + b"abcdefgh"
 
 
+def test_world_texture_identified_by_frame_and_pointer():
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        capture = scene.Capture(1, scene.PAINT_PS, "", (), (), {}, {}, {3: "AABB"}, folder / "f000004-d0001.bin")
+        (folder / "f000003-s3-AABB.tex").touch()
+        with TestCase().assertRaisesRegex(ValueError, "found 0"):
+            scene.world_texture(capture, 3)
+        shared = folder / "f000004-s2-AABB.tex"
+        shared.touch()
+        assert scene.world_texture(capture, 3) == shared
+
+
 def test_palette_preserves_other_registers():
     constants = np.ones((256 + 224, 4), "<f4")
     p = cr.Paint((0.25, 0.5, 0.75), (1, 1, 1), power=8, bias=0.25)

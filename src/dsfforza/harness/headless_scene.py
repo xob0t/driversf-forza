@@ -110,7 +110,7 @@ def _capture(folder, frame, index, draw, state):
     # D3DRS_SCISSORTESTENABLE. The offscreen target only supports the full viewport.
     if rs.get(174) and tuple(map(int, state["scissor"].split(","))) != (0, 0, *vp[2:4]):
         raise ValueError(f"unsupported scissor rectangle for draw {index}")
-    refs = {i: draw[f"s{i}"].split(":")[0] for i in range(6) if f"s{i}" in draw}
+    refs = {i: draw[f"s{i}"].split(":")[0] for i in range(16) if f"s{i}" in draw}
     return Capture(
         index, draw["ps"], draw["vs"], dip, vp, rs, samplers, refs, folder / f"f{frame:06d}-d{index:04d}.bin"
     )
@@ -194,8 +194,12 @@ def world_texture(draw: Capture, slot: int) -> Path:
     if not ptr.isalnum():
         raise ValueError(f"missing GPCH 26 input s{slot}")
     prefix = draw.path.name.split("-")[0]
-    path = draw.path.with_name(f"{prefix}-s{slot}-{ptr}.tex")
-    return path
+    # The probe saves each pointer once per frame, under its first sampler
+    # number. A world texture can be used at different slots across shaders.
+    matches = list(draw.path.parent.glob(f"{prefix}-s*-{ptr}.tex"))
+    if len(matches) != 1:
+        raise ValueError(f"expected one texture for {prefix} s{slot} pointer {ptr}, found {len(matches)}")
+    return matches[0]
 
 
 def _bindings(program, car, anchor, cache):
