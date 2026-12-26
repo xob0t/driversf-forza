@@ -24,9 +24,23 @@ _FULL = 0xFFFF  # RemapPoints.x and .y are normalized unsigned 16-bit codes.
 
 
 @dataclass(frozen=True)
+class AeroStage:
+    """One DSF-compatible active-aero stage decoded from an FH4 GSF state machine."""
+
+    kind: int  # 1 = speed, 0 = speed-gated air brake
+    clip: str  # Animations/<clip>.gr2 stem
+
+
+@dataclass(frozen=True)
 class _Identity:
     maximum: float
     codes: tuple[int, ...]
+
+
+_AERO_SM = frozenset({"activeaero", "active aero"})
+_OP_LT, _OP_GT, _OP_LE, _OP_GE = 0, 1, 2, 3
+_SPEED_PARAM = ("dynamics", "speedmphlongitudinal")
+_BRAKE_PARAM = ("dynamics", "brakeinput")
 
 
 class _Graph:
@@ -140,6 +154,265 @@ class _Graph:
 
     def payload(self, node):
         return self.ptr(node + 4 + self.width)
+
+    def _opt_ptr(self, field):
+        if field not in self.links:
+            return None
+        return self.ptr(field)
+
+    def _variant_ptr(self, field):
+        return self._opt_ptr(field + self.width)
+
+    def _node_name(self, node):
+        return self.name(self.ptr(node + 4))
+
+    def _children(self, node):
+        # state_machine and blend_graph store containerToken at +4 + width,
+        # whose first member is ChildTokens (array of VariantReference, stride 2 * width).
+        container = self.ptr(node + 4 + self.width)
+        return [ch for pos in self.array(container, 2 * self.width) if (ch := self._variant_ptr(pos)) is not None]
+
+    def _transitions(self, node):
+        # nodeToken: Name(w), NameIsDefault(4), X(4), Y(4), InputEdges(4+w), OutputEdges(4+w), Transitions(4+w).
+        header = self.ptr(node + 4)
+        base = header + 3 * self.width + 20
+        return [tr for pos in self.array(base, 2 * self.width) if (tr := self._variant_ptr(pos)) is not None]
+
+    def _start_state(self, state_machine):
+        # state_machineToken sits after containerToken at +4 + 2 * width; +0 is StartState u32.
+        token = self.ptr(state_machine + 4 + 2 * self.width)
+        return self.u32(token)
+
+    def _param_ref(self, node, out_idx):
+        seen = set()
+        while node is not None and (node, out_idx) not in seen:
+            seen.add((node, out_idx))
+            kind = self.nodes.get(node)
+            if kind == "parameters":
+                outputs = self.edges(node, outputs=True)
+                if out_idx < len(outputs):
+                    return self._node_name(node).casefold(), self.name(outputs[out_idx]).casefold()
+                return None
+            if kind not in ("blend_graph", "state_machine"):
+                return None
+            inputs = self.edges(node)
+            if out_idx >= len(inputs):
+                return None
+            node, out_idx = self.other(inputs[out_idx])
+        return None
+
+    def _parse_compare(self, cond, *, invert=False):
+        if self.nodes.get(cond) != "scalar_compare":
+            return None
+        token = self.ptr(cond + 4 + self.width)
+        p = self.width
+        and_cond = bool(self.u32(token + 4 + p))
+        clauses = []
+        for pos in self.array(token, 2 * p + 12):
+            onode = self._variant_ptr(pos)
+            oidx, op, value = struct.unpack_from("<IIf", self.data, pos + 2 * p)
+            if onode is None or op not in (0, 1, 2, 3) or not math.isfinite(value):
+                return None
+            param = self._param_ref(onode, oidx)
+            if param is None:
+                return None
+            clauses.append((param, op ^ 3 if invert else op, value))
+        if not clauses:
+            return None
+        return (not and_cond if invert else and_cond), tuple(clauses)
+
+    def _parse_transition(self, tr):
+        kind = self.nodes.get(tr)
+        if kind not in ("tr_onconditional", "tr_onloop"):
+            return None
+        token = self.ptr(tr + 4)
+        p = self.width
+        end_node = self._variant_ptr(token + 3 * p + 8)
+        and_cond = bool(self.u32(token + 5 * p + 20))
+        conds = [self._variant_ptr(pos) for pos in self.array(token + 5 * p + 24, 2 * p)]
+        invs = [bool(self.data[pos]) for pos in self.array(token + 6 * p + 28, 1)]
+        if kind == "tr_onloop":
+            return kind, end_node, ()
+        if not conds or (invs and len(invs) != len(conds)):
+            return None
+        parsed = []
+        for idx, cond in enumerate(conds):
+            if cond is None:
+                return None
+            item = self._parse_compare(cond, invert=invs[idx] if invs else False)
+            if item is None:
+                return None
+            parsed.append(item)
+        # Normalise: if the transition ANDs multiple scalar_compare blocks that are each ANDs,
+        # flatten them into a single AND block; otherwise treat each block as an OR branch.
+        if and_cond and len(parsed) > 1:
+            if not all(is_and or len(cs) == 1 for is_and, cs in parsed):
+                return None
+            combined = tuple(c for _, cs in parsed for c in cs)
+            return kind, end_node, ((True, combined),)
+        return kind, end_node, tuple(parsed)
+
+    def _has_linear_remap(self, node, seen=None):
+        if seen is None:
+            seen = set()
+        if node in seen:
+            return False
+        seen.add(node)
+        kind = self.nodes.get(node)
+        if kind == "linear_remap":
+            return True
+        if kind in ("blend_graph", "state_machine"):
+            return any(self._has_linear_remap(ch, seen) for ch in self._children(node))
+        return False
+
+    def _state_clip(self, node, seen=None):
+        """Unique anim_source clip stem inside a state node, None if empty, False if ambiguous."""
+        if seen is None:
+            seen = set()
+        if node in seen:
+            return None
+        seen.add(node)
+        kind = self.nodes.get(node)
+        if kind == "anim_source":
+            payload = self.payload(node)
+            return self.name(self.ptr(payload)) if payload in self.links else False
+        if kind == "blend_graph":
+            clips = set()
+            for ch in self._children(node):
+                ck = self.nodes.get(ch)
+                if ck == "linear_remap":
+                    return False
+                if ck in ("anim_source", "blend_graph"):
+                    found = self._state_clip(ch, seen)
+                    if found is False:
+                        return False
+                    if found is not None:
+                        clips.add(found)
+            if len(clips) > 1:
+                return False
+            return next(iter(clips)) if clips else None
+        return None
+
+    def _hold_state(self, state, clips):
+        """Follow a single unconditional tr_onloop from a transient engage state to its hold state."""
+        trs = [self._parse_transition(tr) for tr in self._transitions(state)]
+        if len(trs) == 1 and trs[0] is not None and trs[0][0] == "tr_onloop":
+            nxt = trs[0][1]
+            if nxt in clips and clips[nxt] == clips[state]:
+                return nxt
+        return state
+
+    def _aero_state_machine(self):
+        found = []
+        for node, kind in self.nodes.items():
+            if kind != "state_machine" or self._node_name(node).casefold() != "lodselect":
+                continue
+            for lod in self._children(node):
+                if self._node_name(lod).casefold() != "inrace_focus":
+                    continue
+                for child in self._children(lod):
+                    if self.nodes.get(child) == "state_machine" and self._node_name(child).casefold() in _AERO_SM:
+                        found.append(child)
+        return found[0] if len(found) == 1 else None
+
+    def _parsed_out(self, state, clips):
+        out = []
+        for tr in self._transitions(state):
+            info = self._parse_transition(tr)
+            if info is not None and info[1] in clips:
+                out.append(info)
+        return out
+
+    def _staged_brake_stage(self, deploy, rest, close_state, open_clip, close_clip, clips) -> AeroStage | None:
+        brake_targets = [
+            target
+            for kind, target, blocks in self._parsed_out(deploy, clips)
+            if kind == "tr_onconditional" and target not in (deploy, rest, close_state) and _is_brake_open(blocks)
+        ]
+        if len(brake_targets) != 1:
+            return None
+        brake_state = self._hold_state(brake_targets[0], clips)
+        brake_clip = clips[brake_state]
+        if not _valid_wing_clip(brake_clip) or brake_clip in (open_clip, close_clip):
+            return None
+        if any(
+            kind == "tr_onconditional" and target in (deploy, rest, close_state) and _is_brake_release(blocks)
+            for kind, target, blocks in self._parsed_out(brake_state, clips)
+        ):
+            return AeroStage(0, brake_clip)
+        return None
+
+    def _speed_stages(self, rest, clips) -> tuple[AeroStage, ...] | None:
+        """Match reversible speed stage (kind 1) + optional air brake (kind 0).
+
+        Returns `None` if no speed-open transition leaves `rest` (allowing pure air-brake
+        fallback), or `()` if a speed stage was rejected (e.g. speed-window retractor).
+        """
+        speed_targets = [
+            target
+            for kind, target, blocks in self._parsed_out(rest, clips)
+            if kind == "tr_onconditional" and target != rest and _is_speed_open(blocks)
+        ]
+        if len(speed_targets) != 1:
+            return None
+        deploy = self._hold_state(speed_targets[0], clips)
+        open_clip = clips[deploy]
+        if not _valid_wing_clip(open_clip):
+            return ()
+        close_targets = [
+            target
+            for kind, target, blocks in self._parsed_out(deploy, clips)
+            if kind == "tr_onconditional" and target != deploy and _is_speed_close(blocks)
+        ]
+        if len(close_targets) != 1:
+            return None
+        close_state = close_targets[0]
+        close_clip = clips[close_state]
+        if not (isinstance(close_clip, str) and close_clip != open_clip and _valid_wing_clip(close_clip)):
+            return ()
+        # Reject speed-window retractors (FER_Enzo_02 parity): any high-speed
+        # transition leaving deploy to a state that plays close_clip (or rest).
+        for kind, target, blocks in self._parsed_out(deploy, clips):
+            if kind == "tr_onconditional" and target not in (deploy, close_state) and _is_speed_open(blocks):
+                high_clip = clips[self._hold_state(target, clips)]
+                if high_clip is None or high_clip == close_clip:
+                    return ()
+        brake = self._staged_brake_stage(deploy, rest, close_state, open_clip, close_clip, clips)
+        return (AeroStage(1, open_clip), brake) if brake is not None else (AeroStage(1, open_clip),)
+
+    def aero_stages(self) -> tuple[AeroStage, ...]:
+        """Extract DSF-compatible speed (kind 1) and/or air-brake (kind 0) rear-wing clips."""
+        sm = self._aero_state_machine()
+        if sm is None or self._has_linear_remap(sm):
+            return ()
+        states = self._children(sm)
+        start_idx = self._start_state(sm)
+        if not states or start_idx >= len(states):
+            return ()
+        rest = states[start_idx]
+        clips = {st: self._state_clip(st) for st in states}
+        if clips[rest] is not None:
+            return ()
+
+        speed = self._speed_stages(rest, clips)
+        if speed is not None:
+            return speed
+
+        # Pure speed-gated air brake (kind 0 only, including MCL_P1_13 ignoring >135 mph DRS).
+        brake_targets = [
+            target
+            for kind, target, blocks in self._parsed_out(rest, clips)
+            if kind == "tr_onconditional" and target != rest and _is_brake_open(blocks)
+        ]
+        if len(brake_targets) == 1:
+            brake_state = self._hold_state(brake_targets[0], clips)
+            brake_clip = clips[brake_state]
+            if _valid_wing_clip(brake_clip) and any(
+                kind == "tr_onconditional" and target != brake_state and _is_brake_release(blocks)
+                for kind, target, blocks in self._parsed_out(brake_state, clips)
+            ):
+                return (AeroStage(0, brake_clip),)
+        return ()
 
     def _parameter(self, node, index, family):
         # Public output names run parallel to the 36-byte records.
@@ -296,6 +569,79 @@ def _matches_clip(archive, family, remap):
     # must also agree to half a word at its own input (fh4-gauges.md).
     marks = list(remap.codes[1:])
     return np.all(error < span / 2) and np.all(error[marks] < t[marks] * span / 2)
+
+
+def _valid_wing_clip(clip) -> bool:
+    return isinstance(clip, str) and bool(clip) and not clip.casefold().startswith(("vent", "bodyvent"))
+
+
+def _speed_brake_only(clauses) -> bool:
+    return bool(clauses) and all(param in (_SPEED_PARAM, _BRAKE_PARAM) for param, _, _ in clauses)
+
+
+def _is_speed_open_block(clauses, *, is_and: bool) -> bool:
+    if not _speed_brake_only(clauses) or (not is_and and len(clauses) > 1):
+        return False
+    has_speed_hi = any(p == _SPEED_PARAM and op in (_OP_GT, _OP_GE) and v > 0 for p, op, v in clauses)
+    has_brake_hi = any(p == _BRAKE_PARAM and op in (_OP_GT, _OP_GE) for p, op, _ in clauses)
+    return has_speed_hi and not has_brake_hi
+
+
+def _is_speed_open(blocks) -> bool:
+    return bool(blocks) and all(_is_speed_open_block(cs, is_and=is_and) for is_and, cs in blocks)
+
+
+def _is_speed_close(blocks) -> bool:
+    return bool(blocks) and all(
+        cs and all(p == _SPEED_PARAM and op in (_OP_LT, _OP_LE) and v > 0 for p, op, v in cs) for _, cs in blocks
+    )
+
+
+def _is_brake_open(blocks) -> bool:
+    if not blocks:
+        return False
+    for is_and, cs in blocks:
+        if not _speed_brake_only(cs) or (not is_and and len(cs) > 1):
+            return False
+        has_speed_hi = any(p == _SPEED_PARAM and op in (_OP_GT, _OP_GE) and v > 0 for p, op, v in cs)
+        has_brake_hi = any(p == _BRAKE_PARAM and op in (_OP_GT, _OP_GE) and v > 0 for p, op, v in cs)
+        if not (has_speed_hi and has_brake_hi):
+            return False
+    return True
+
+
+def _is_brake_release(blocks) -> bool:
+    if not blocks:
+        return False
+    saw_brake_lo = False
+    for _, cs in blocks:
+        if not _speed_brake_only(cs):
+            return False
+        if any(p == _BRAKE_PARAM and op in (_OP_GT, _OP_GE) for p, op, _ in cs):
+            return False
+        if any(p == _BRAKE_PARAM and op in (_OP_LT, _OP_LE) for p, op, _ in cs):
+            saw_brake_lo = True
+    return saw_brake_lo
+
+
+def read_aero(blob: bytes) -> tuple[AeroStage, ...]:
+    """Read DSF-compatible active-aero stages from one GSF blob."""
+    try:
+        return _Graph(blob).aero_stages()
+    except (struct.error, ValueError):
+        return ()
+
+
+def read_aero_stages(archive) -> tuple[AeroStage, ...]:
+    """Read DSF-compatible active-aero rear-wing stages from the archive's sole Animations/*.gsf."""
+    files = [
+        name
+        for name in archive.namelist()
+        if name.casefold().startswith("animations/") and name.casefold().endswith(".gsf")
+    ]
+    if len(files) != 1:
+        return ()
+    return read_aero(archive.read(files[0]))
 
 
 def read_archive(archive):

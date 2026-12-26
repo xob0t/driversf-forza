@@ -13,7 +13,6 @@ import zipfile
 import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
-from functools import partial
 from uuid import UUID
 
 import numpy as np
@@ -22,6 +21,7 @@ from PIL import Image
 from dsfforza import REPO
 from dsfforza.convert import (
     active_aero,
+    fh4_aero,
     fh4_backing,
     fh4_calipers,
     fh4_doors,
@@ -2020,6 +2020,15 @@ def groups(tracks, _body, place, _donor):
     )
 
 
+def _panel_groups_fn(tracks, aero, rake_pose):
+    if not tracks and not (aero and aero.drawn_bones):
+        return None
+    return lambda body, place, donor: (
+        (groups(tracks, body, place, donor) if tracks else ())
+        + (fh4_aero.groups(aero, rake_pose, body, place, donor) if aero else ())
+    )
+
+
 def needle_arc(first, last, basis):
     # Rotation in the parent frame is last * conjugate(first). A reflected
     # frame transforms a rotation axis as an axial vector, det(B) B axis.
@@ -2293,6 +2302,7 @@ def read_parts(
     door_panes=None,
     door_bones=None,
     forzavista=None,
+    aero=None,
 ):
     displays = []
     driver_meshes = _DriverMeshes(cabin)
@@ -2353,16 +2363,21 @@ def read_parts(
                 else None
             )
             origin = _door_origin(bindings, door_bones, kind, model, mesh, part, mat, dial=dial)
+            ext_name = (
+                fh4_aero.section_for_bone(aero, model, mesh) or name
+                if lods and not rear and kind not in ("Wheels", "TireCompound", "Brakes")
+                else name
+            )
             if tech.startswith("indicator_") and "|" in mesh.name:
                 for side, used, local in indicator_faces(xyz, indices):
                     subset = [vertices[i] for i in used]
                     for lod in lods:
-                        add(sections, name, lod, side, subset, local, origin=origin)
+                        add(sections, ext_name, lod, side, subset, local, origin=origin)
                 continue
             for lod in lods:
                 add(
                     sections,
-                    name,
+                    ext_name,
                     lod,
                     tech,
                     vertices,
@@ -2474,6 +2489,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         forzavista = []
         door_panes = set()
         door_bones = set()
+        aero = fh4_aero.prepare(z)
         displays = read_parts(
             lib,
             scene,
@@ -2491,6 +2507,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
             door_panes=door_panes,
             door_bones=door_bones,
             forzavista=forzavista,
+            aero=aero,
         )
         door_hinges = fh4_doors.door_hinges(z, door_bones)
         right_spinners = fh4_spinners.read(lib, scene, spec, sections, hidden)
@@ -2550,7 +2567,7 @@ def read_car(cars, folder, spec, *, layout=None, database=None):
         cabin_list,
         dials,
         colours,
-        partial(groups, tracks) if tracks else None,
+        _panel_groups_fn(tracks, aero, rake_pose),
         digital_panel=panel,
         exterior_backing=backing,
         forzavista=forzavista,

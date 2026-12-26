@@ -377,3 +377,136 @@ bodyless-child path to support `owner_role=37` (front structure,
 `Tree.encode(preserve_indices=True)`, keeping all existing hinge indices
 (gauges, hubs, doors, spoilers) unchanged. See `research/lights.md`,
 "Production pop-up / hidden headlamp animation".
+
+## FH4 stock active rear wings and air brakes (confirmed-static & confirmed-runtime)
+
+### GSF state-machine extraction (`fh4_gsf.read_aero_stages`, confirmed-static)
+
+Unlike FM4/FH1 (`CarAnimationEvents.xml` + `CarAttribs.xml`), FH4 stores its
+in-race active-aero controller inside each car's Granny State Machine
+(`animations/*.gsf`, both LE32 and LE64 variants; 1-section headers such as
+`DON_D8GTO_13` and `NUL_Car_00` return `()`). `fh4_gsf.read_aero_stages`
+reuses `_Graph` and walks `LODSelect/InRace_Focus` to its unique `ActiveAero`
+(or `active aero`) child `state_machine`, ignoring sibling `vent` and
+`frontActiveAero` state machines:
+
+* Parses `containerToken.ChildTokens`, `nodeToken.Transitions`,
+  `tr_onconditional` / `tr_onloop`, `scalar_compare` (`0:<, 1:>, 2:<=, 3:>=`,
+  with transition-level negation `op ^ 3`), `anim_source`, and `blend_graph`.
+* Rejects `linear_remap` steering/lateral-G sliders (`PAG_Huayra_12`,
+  `PAG_HuayraBC_16`, `ZEN_TSRS_19`, `LOT_EspritBond_77`), non-speed/brake
+  parameters (`throttleinput`, `weather`, `enginestart`), and speed-window
+  retractors (`highSpeed -> wing_close`, matching FM4/FH1's `FER_Enzo_02`
+  rule). Non-retracting top-speed trim states (`highSpeed_open` on
+  `POR_918Spyder_14`, `BUG_Chiron_17`, `BUG_VeyronSS_11`) stay outside DSF's
+  single speed bit (`+C50`), matching FM4/FH1's `DownforceThree` treatment.
+* **Reversible speed (`kind 1`) + optional staged air brake (`kind 0`)**: from
+  the `StartState` rest node, requires a unique speed-open transition to a
+  deployed wing clip (following a single `tr_onloop` into its hold state when
+  present) with a unique speed-close return transition, plus an optional
+  `speed & brake` transition from the deployed state to a distinct air-brake
+  clip with a brake-release return.
+* **Pure speed-gated air brake (`kind 0` only)**: when no speed-open stage
+  leaves `StartState`, matches a unique `speed & brake` transition from rest to
+  a wing air-brake clip with a brake-release return (covering pure air brakes
+  such as `MCL_Wellington_18`, `BUG_Divo_19`, `LEG_Senna_19`, `ATS_GT_18`,
+  `RAE_Tachyon_19`, as well as `MCL_P1_13` / `MCL_P1Owen_13`'s `rest_pose ->
+  wing_airBrake` 0.333 s stage while ignoring their `> 135 mph` DRS state).
+
+### Multi-level skeleton chains, exterior routing, and rake pitch (`fh4_aero.py`, confirmed-static)
+
+`fh4_aero.prepare` reads `scene/*_skeleton.gr2` via `fh4_skeleton.read_skeleton`
+and loads only the selected stage `.gr2` clips via `fh4.ClipData` +
+`forza_gr2._curve`. For each affected bone `b` (all moving bones plus their
+skeleton descendants, verifying constant unit scale along every ancestor chain
+and rejecting front-only assemblies where every moving bone origin lies at
+Forza `z < 0`, such as `ALF_Giulia_16`, `ALF_Giulia_16_FE`, `TOY_SupraRZ_98`):
+
+* **Multi-level bone composition**: composes full ancestor chains from
+  `scene/*_skeleton.gr2` (covering 2–4 level parent-child linkages such as
+  `BUG_Chiron_17`, `BUG_VeyronSS_11`, `POR_Panamera_17`, `MER_AMGGT_15`):
+  `M_forza(b, t) = B @ W(b, t) @ I_b @ B^-1` with `B = diag(1, 1, -1, 1)`.
+* **Exterior-only rigid routing (`section_for_bone`)**: in exterior `lods` only
+  (never `driver` cockpit routing), non-skinned meshes
+  (`skinning_elements_count == 0`) whose `modelbin` bone matches an affected
+  skeleton bone's name and bind origin route to `wing_fh4_<bone>`. Flexible
+  skinned ailerons (`MCL_Speedtail_19`, `skinning_elements_count > 0`) are
+  cleanly skipped. Embedded `SecondaryLights` CHMSL meshes bound to a moving
+  wing bone route onto the same `wing_fh4_<bone>` section, so
+  `generated_lights.py` automatically parents their `type=17` light leaves onto
+  that moving wing record (9 FH4 cars).
+* **Rake-pitch conjugation and owner selection (`fh4_aero.groups`)**: reuses
+  `active_aero._wing_owner` (native `124`/`224`, structural `role=5` boot vs
+  `role=38` chassis via exact 2 cm spatial-hash `_contact_score`, and Option B
+  slot reclamation when `max_slot + N == 32`). Conjugates each bind-to-pose
+  transform by the FH4 rake pitch `M_pitched = P_rake @ M_forza @ P_rake^-1`
+  and rotates the hinge pivot by `P_rake`, then samples via
+  `active_aero._rotvec` + `_align_rotvec` (handling LookAt flips on
+  `AUD_RS7_13` and `POR_992_19`).
+* **Exact 2 cm spatial hash (`active_aero._contact_score`)**: replaces the
+  `O(N * M)` brute-force broadcast with an exact `2 cm` 3D voxel hash
+  (`dict[tuple[int, int, int], np.ndarray]`), preserving bit-for-bit identical
+  contact scores across all 29 FM4/FH1 active-aero sources (`0` mismatches)
+  while eliminating the ~60 s stall on high-poly FH4 cars such as
+  `LEG_Senna_19`.
+
+### 761-car FH4 offline survey (`out/fh4-aero-survey.json`)
+
+Running `fh4_aero.prepare`, `fh4_aero.groups`, `independent.allocate`, and
+`upvh.lint_vehicle` across all 761 FH4 archives enables **45 active-aero cars**
+(`111` moving panels across `134` tracks; `MCL_Speedtail_19` prepares a GSF
+stage but emits `0` rigid groups because its carbon ailerons are skinned):
+
+* **Stage breakdown**: `7` staged speed + air brake (`kind 1` + `kind 0`:
+  `BUG_Chiron_17`, `BUG_VeyronSS_11`, `fer_fxxk_16`, `FOR_Phoenix_16`,
+  `FOR_PhoenixWP_16`, `MCL_720Spider_19`, `POR_Cayenne_18`), `29` pure speed
+  (`kind 1`), `9` pure speed-gated air brake (`kind 0`: `ATS_GT_18`,
+  `BUG_Divo_19`, `LEG_Senna_19`, `MCL_P1_13`, `MCL_P1Owen_13`,
+  `MCL_Wellington_18`, `MCL_WellingtonAE3_18`, `MCL_WellingtonSE3_18`,
+  `RAE_Tachyon_19`).
+* **Owner roles**: `17` native `role=124`, `20` chassis `role=38`, `8` boot
+  `role=5`; `9` cars carry moving `type=17` CHMSL light children on the wing
+  (`FOR_Phoenix_16`, `FOR_PhoenixWP_16`, `LAM_Urus_12`, `MCL_720S_18`,
+  `MCL_720S_RETAIL_18`, `MCL_720Spider_19`, `POR_918Spyder_14`,
+  `POR_CarreraGT_03`, `RIM_Concept2_19`).
+* **Precision & lint**: max orthogonality error `max |R^T R - I| = 1.03e-5`
+  (`AUD_RS7_13`, well below `1e-4`); worst per-tick and deployed vertex error
+  `0.000333 mm` (`0.33 um`, `AUD_RS7_13`); `0` non-glass `upvh.lint_vehicle`
+  errors across all `45/45` enabled cars; `0` regressions across all `29`
+  FM4/FH1 active-aero sources.
+
+### Paired FH4 build and headless VM playback (confirmed-runtime)
+
+Paired 6-car FH4 fleet builds at `5843223c` (`out/before-aero`) and
+`bd118d98` (`out/after-aero`) covering `BUG_Chiron_17` (host 196, `role=124`,
+staged `1+0`, 3 panels), `FOR_Phoenix_16` (host 228, `role=124`, staged `1+0` +
+CHMSL, 3 panels), `MCL_720S_18` (host 147, `role=38`, speed `1` + CHMSL, 5
+panels), `POR_918Spyder_14` (host 148, `role=5` boot, speed `1` + CHMSL, 4
+panels), `MCL_Wellington_18` (host 147, `role=38`, pure air-brake `0`, 2
+panels), and fixed-wing control `aud_r8v10plus_16`:
+
+* All `6/6` packages and all `6/6` merged archive IDs pass `port_car.run_lint`
+  with `0 problem(s)`.
+* Fixed-wing control `aud_r8v10plus_16` is SHA-256 byte-identical (`car.sp`
+  and VEHC visual digest unchanged).
+* All `5/5` active-aero cars match their `before` exterior scenes triangle-for-triangle
+  at rest (`only_before = 0, only_after = 0` across all `1,478,938` exterior
+  triangles: `BUG_Chiron_17` `280,216`, `FOR_Phoenix_16` `328,160`,
+  `MCL_720S_18` `281,221`, `POR_918Spyder_14` `236,249`, `MCL_Wellington_18`
+  `353,092`).
+* Headless VM playback (`vm2-20261226-095720`, `panel_playback.lua`, IDs
+  `1..5`, `crashed=False`) verified all 5 active-aero cars in-game:
+  * `BUG_Chiron_17` (ID 1): flush at `20 m/s` braking (`d2brake`), raised on
+    both telescoping pistons at `30 m/s` idle (`n0idle`), pitched steeply into
+    air-brake at `30 m/s` braking (`n2brake`), and returned to speed pose on
+    brake release (`n5idle`).
+  * `FOR_Phoenix_16` (ID 2): flush in `d2brake`, raised in `n0idle`, pitched
+    into steep air-brake in `n2brake` with its red CHMSL bar lit on the raised
+    wing, and returned to speed pose in `n5idle`.
+  * `MCL_720S_18` (ID 3, `role=38`, 5 panels) and `POR_918Spyder_14` (ID 4,
+    `role=5` boot, 4 panels): flush in `d2brake`, cleanly raised with all
+    support arms attached in `n0idle`, holding speed pose with their CHMSL
+    bars lit under `30 m/s` braking in `n2brake`.
+  * `MCL_Wellington_18` (ID 5, pure `kind 0`): flat cruise trim in `d2brake`
+    and `n0idle`, steeply pitched into air-brake in `n2brake`, and returned
+    flat in `n5idle`.
