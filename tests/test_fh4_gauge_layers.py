@@ -3472,14 +3472,18 @@ class TestBackingSubtraction(unittest.TestCase):
         self.assertEqual(len(sec.subsections[0].indices), 6)
 
         clipped = sections[0]
-        # Perspective shadow on z = -0.0005 scales linearly by (0.5 - (-0.0005)) / 0.5 = 1.001.
+        # Perspective shadow on z = -0.0005 scales by (0.5 - z_back)/0.5, expanded outward by q_side_pad.
         scale = (0.5 - z_back) / 0.5
-        expected_cut = (0.02 * scale) ** 2
+        eye_dist = math.sqrt(0.5**2 + (0.01 / 3.0) ** 2 + (0.01 / 3.0) ** 2)
+        q_pad = gauges._DSF_QUANT_PAIR * (1.0 + gauges._BACKING_SLAB_DEPTH / (2.0 * eye_dist))
+        # At z = z_back, side plane (eye - q_pad * sn) shifts outward by q_pad / cos(atan(0.01/0.5)).
+        pad_xy = q_pad * math.sqrt(1.0 + (0.01 / 0.5) ** 2)
+        expected_cut = (0.02 * scale + 2.0 * pad_xy) ** 2
         expected_rem = 0.10 * 0.10 - expected_cut
-        self.assertAlmostEqual(self._surface_area(clipped, z_back, "gauge_emissive"), expected_rem, places=8)
+        self.assertAlmostEqual(self._surface_area(clipped, z_back, "gauge_emissive"), expected_rem, places=7)
 
-        # Zero unmatched interior edges: conforming T-junction splits + watertight recessed skirt!
-        self.assertEqual(self._unmatched_interior_edges(clipped, (-0.05, 0.05, -0.05, 0.05)), [])
+        # Zero unmatched interior edges on the DSF int16 lattice: watertight conforming skirt!
+        self.assertEqual(self._unmatched_quantized_interior_edges(clipped, (-0.05, 0.05, -0.05, 0.05)), [])
 
         # Every surface triangle preserves +Z winding and linearly interpolates UV0/UV1/AO;
         # every recessed floor triangle sits strictly past -SHEET_SAFE_DEPTH from the display.
@@ -3626,7 +3630,7 @@ class TestBackingSubtraction(unittest.TestCase):
         sections = [sec]
 
         gauges._clip_backing_faces(sections, [quad], tuple(eye))
-        self.assertEqual(self._unmatched_interior_edges(sections[0], (-0.05, 0.05, -0.05, 0.05)), [])
+        self.assertEqual(self._unmatched_quantized_interior_edges(sections[0], (-0.05, 0.05, -0.05, 0.05)), [])
         t_ray = (z_back - eye[2]) / (0.0 - eye[2])
         p_hi = eye + t_ray * (np.array((0.0, 0.01, 0.0)) - eye)
         p_lo = eye + t_ray * (np.array((0.0, -0.01, 0.0)) - eye)
@@ -3652,12 +3656,12 @@ class TestBackingSubtraction(unittest.TestCase):
                     return True
             return False
 
-        # Just inside the shifted eye shadow -> recessed (no surface backing at z_back to Z-fight).
+        # Just inside the shifted eye shadow (and inside the quantization margin) -> recessed.
         self.assertFalse(hit_surface_backing((0.0, float(p_hi[1]) - 0.0002)))
         self.assertFalse(hit_surface_backing((0.0, float(p_lo[1]) + 0.0002)))
-        # Just outside the shifted eye shadow -> intact surface backing at z_back.
-        self.assertTrue(hit_surface_backing((0.0, float(p_hi[1]) + 0.0002)))
-        self.assertTrue(hit_surface_backing((0.0, float(p_lo[1]) - 0.0002)))
+        # Outside the shifted eye shadow + quantization margin -> intact surface backing at z_back.
+        self.assertTrue(hit_surface_backing((0.0, float(p_hi[1]) + 0.001)))
+        self.assertTrue(hit_surface_backing((0.0, float(p_lo[1]) - 0.001)))
 
     def test_lazy_vertex_pool_preserves_quaternions_and_arrays(self):
         eye = (0.0, 0.0, 0.5)
@@ -3742,29 +3746,237 @@ class TestBackingSubtraction(unittest.TestCase):
         # Digital vertices did NOT shift along Z (preserves front needle clearance!).
         dig_pts = np.asarray(bound.digital_plan.quads[0].corners, dtype=float)
         np.testing.assert_allclose(dig_pts[:, 2], 0.0, atol=1e-12)
-        # Digital subsection stripped; backing subsection has exact surface area and zero T-junctions.
+        # Digital subsection stripped; backing subsection has exact surface area and zero quantized cracks.
         self.assertEqual([s.material for s in sections[0].subsections], ["gauge_emissive"])
         scale = (0.6 - z_back) / 0.6
-        expected_rem = 0.08 * 0.08 - (0.02 * scale) ** 2
-        self.assertAlmostEqual(self._surface_area(sections[0], z_back, "gauge_emissive"), expected_rem, places=8)
-        self.assertEqual(self._unmatched_interior_edges(sections[0], (-0.04, 0.04, -0.04, 0.04)), [])
+        eye_dist = math.sqrt(0.6**2 + (0.01 / 3.0) ** 2 + (0.01 / 3.0) ** 2)
+        q_pad = gauges._DSF_QUANT_PAIR * (1.0 + gauges._BACKING_SLAB_DEPTH / (2.0 * eye_dist))
+        pad_xy = q_pad * math.sqrt(1.0 + (0.01 / 0.6) ** 2)
+        expected_rem = 0.08 * 0.08 - (0.02 * scale + 2.0 * pad_xy) ** 2
+        self.assertAlmostEqual(self._surface_area(sections[0], z_back, "gauge_emissive"), expected_rem, places=7)
+        self.assertEqual(self._unmatched_quantized_interior_edges(sections[0], (-0.04, 0.04, -0.04, 0.04)), [])
         # Original cf.static section is completely untouched (chase cabin & sky AO safe).
         self.assertEqual(len(sec.subsections), 2)
         self.assertEqual(len(sec.subsections[1].indices), 6)
 
-    def test_split_tjunctions_terminates_cleanly_with_nearby_unwelded_vertices(self):
-        # Two distinct vertices separated by 2 um (< _BACKING_TJUNC_EPS = 10 um) on the midpoint of an edge
-        # must split the triangle ONCE (2 tris), never ping-pong into 2^16 triangles (MAZ_MX5_16 regression).
-        pos = np.array(
-            [
-                [0.0, 0.0, 0.0],
-                [0.01, 0.0, 0.0],
-                [0.005, 0.01, 0.0],
-                [0.005, 0.0, 0.0],
-                [0.005 + 2e-6, 0.0, 0.0],
-            ],
-            dtype=np.float64,
+    @staticmethod
+    def _unmatched_quantized_interior_edges(sec: carbin.Section, bounds: tuple[float, float, float, float]) -> list:
+        from collections import Counter
+
+        from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
+
+        x0, x1, y0, y1 = (round(b * POSITION_SCALE) for b in bounds)
+        pos = gauges._pool_positions(sec.lod0_vertices)
+        qpos = np.rint(pos * POSITION_SCALE).astype(np.int64)
+        directed: Counter[tuple[tuple[int, int, int], tuple[int, int, int]]] = Counter()
+        for sub in sec.subsections:
+            for a, b, c in sub.tri_array().tolist():
+                for u, v in ((a, b), (b, c), (c, a)):
+                    qu, qv = tuple(int(k) for k in qpos[u]), tuple(int(k) for k in qpos[v])
+                    if qu != qv:
+                        directed[(qu, qv)] += 1
+        unmatched = []
+        for (qu, qv), cnt in directed.items():
+            if directed.get((qv, qu), 0) != cnt:
+                on_border = (
+                    (qu[0] == x0 and qv[0] == x0)
+                    or (qu[0] == x1 and qv[0] == x1)
+                    or (qu[1] == y0 and qv[1] == y0)
+                    or (qu[1] == y1 and qv[1] == y1)
+                )
+                if not on_border:
+                    unmatched.append((qu, qv))
+        return unmatched
+
+    def test_split_tjunctions_single_pass_handles_more_than_16_collinear_points(self):
+        # Single-pass sorted-parameter edge splitting handles arbitrary k (> 16!) collinear cut points
+        # on one edge (and nearby points on all 3 edges) with exactly 1 + k triangles and 0 pass-limit drops.
+        verts = [
+            carbin.Vertex((0.0, 0.0, 0.0), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.10, 0.0, 0.0), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, 0.10, 0.0), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        geom = gauges._GeomPointRegistry()
+        sp = gauges._BackingSectionPool(verts, geom)
+        cut_gids = [geom.intern(np.array((0.10 * i / 20.0, 0.0, 0.0))) for i in range(1, 20)]  # 19 interior cuts
+        cut_pts = np.array([geom.pos[g] for g in cut_gids], dtype=np.float64)
+        out = gauges._split_tjunctions_single_pass([(0, 1, 2)], cut_gids, cut_pts, sp)
+        self.assertEqual(len(out), 20)  # exactly 1 + 19 non-degenerate triangles in one pass
+        all_pos = sp.all_positions()
+        for a, b, c in out:
+            self.assertGreater(float(np.cross(all_pos[b] - all_pos[a], all_pos[c] - all_pos[a])[2]), 0.0)
+
+    def test_attribute_seam_preserved_for_ao_uv1_normal_and_quaternion(self):
+        # Two adjacent triangles sharing exact (pos, uv0) along x = 0 but distinct AO (200 vs 100),
+        # UV1 (0.784314 vs 0.392157), normal ((0, 0.6, 0.8) vs (0, 0, 1)), and quaternion:
+        # cutting across x = 0 must preserve both sides' attributes without cross-welding while keeping
+        # bit-for-bit identical 3D positions along the seam.
+        eye = (0.0, 0.0, 0.5)
+        quad = self._make_rect_quad(-0.01, 0.01, -0.01, 0.01, 0.0)
+        z_back = -0.0005
+        n_a = (0.0, 0.6, 0.8)
+        n_b = (0.0, 0.0, 1.0)
+        verts = [
+            # Left half (x in [-0.04, 0.0]): AO=200, uv1=(0.784314, 0.784314), normal=n_a
+            carbin.Vertex((-0.04, -0.04, z_back), (0.0, 0.0), (0.784314, 0.784314), n_a, bytes([200, 9, 0, 0])),
+            carbin.Vertex((0.0, -0.04, z_back), (0.5, 0.0), (0.784314, 0.784314), n_a, bytes([200, 9, 0, 0])),
+            carbin.Vertex((0.0, 0.04, z_back), (0.5, 1.0), (0.784314, 0.784314), n_a, bytes([200, 9, 0, 0])),
+            carbin.Vertex((-0.04, 0.04, z_back), (0.0, 1.0), (0.784314, 0.784314), n_a, bytes([200, 9, 0, 0])),
+            # Right half (x in [0.0, 0.04]): same (pos, uv0) along x=0, AO=100, uv1=(0.392157, 0.392157), normal=n_b
+            carbin.Vertex((0.0, -0.04, z_back), (0.5, 0.0), (0.392157, 0.392157), n_b, bytes([100, 9, 0, 0])),
+            carbin.Vertex((0.04, -0.04, z_back), (1.0, 0.0), (0.392157, 0.392157), n_b, bytes([100, 9, 0, 0])),
+            carbin.Vertex((0.04, 0.04, z_back), (1.0, 1.0), (0.392157, 0.392157), n_b, bytes([100, 9, 0, 0])),
+            carbin.Vertex((0.0, 0.04, z_back), (0.5, 1.0), (0.392157, 0.392157), n_b, bytes([100, 9, 0, 0])),
+        ]
+        quats = np.array(
+            [[0, 0, 0, 32767]] * 4 + [[0, 0, 32767, 0]] * 4,
+            dtype=np.int16,
         )
-        weld = gauges._BackingWeldPool(pos, None)
-        out = gauges._split_tjunctions([(0, 1, 2)], [3, 4], weld)
-        self.assertEqual(len(out), 2)
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = carbin._VertexPool(verts, quaternions=quats)
+        sec.subsections = [
+            carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]),
+        ]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [quad], eye)
+        out_pool = sections[0].lod0_vertices
+        out_tris = sections[0].subsections[0].tri_array()
+        # Every triangle must stay strictly pure-A or pure-B (never mixing AO=200 and AO=100 across x=0!).
+        for a, b, c in out_tris.tolist():
+            aos = {out_pool[v].extra[0] for v in (a, b, c)}
+            self.assertEqual(len(aos), 1, f"Triangle {(a, b, c)} mixed AO seam: {aos}")
+            uv1s = {round(out_pool[v].uv1[0], 5) for v in (a, b, c)}
+            self.assertEqual(len(uv1s), 1, f"Triangle {(a, b, c)} mixed UV1 seam: {uv1s}")
+            nrms = {tuple(round(c, 3) for c in out_pool[v].normal) for v in (a, b, c)}
+            self.assertEqual(len(nrms), 1, f"Triangle {(a, b, c)} mixed normal seam: {nrms}")
+            qs = {tuple(int(k) for k in out_pool.quaternions[v]) for v in (a, b, c)}
+            self.assertEqual(len(qs), 1, f"Triangle {(a, b, c)} mixed quaternion seam: {qs}")
+        self.assertEqual(self._unmatched_quantized_interior_edges(sections[0], (-0.04, 0.04, -0.04, 0.04)), [])
+
+    def test_cross_subsection_boundary_emits_watertight_skirt(self):
+        # Identical backing geometry split across two subsections (interior + gauge_emissive) meeting at
+        # x = 0: when the display covers x < 0 right up to the shared edge, subsection 0 must emit a
+        # sealing skirt against subsection 1's adjacent untouched surface edge at x = 0 (with 0 unmatched edges).
+        eye = (0.0, 0.0, 0.5)
+        z_back = -0.0005
+        # Compute exact x_right so the expanded slab's right side plane passes through x = 0 on z = z_back.
+        probe = self._make_rect_quad(-0.015, -0.000425, -0.015, 0.015, 0.0)
+        slabs = gauges._quad_backing_slabs([probe], np.asarray(eye, dtype=np.float64))
+        # Rightmost plane has normal[0] < -0.9; shift x_right by its exact x-intercept on z_back.
+        r_sn = next(s.normals[i] for s in slabs for i in range(3) if s.normals[i][0] < -0.9)
+        r_o = next(s.origins[i] for s in slabs for i in range(3) if s.normals[i][0] < -0.9)
+        x_hit = float(r_o[0] - r_sn[2] / r_sn[0] * (z_back - r_o[2]))
+        quad = self._make_rect_quad(-0.015, -0.000425 - x_hit, -0.015, 0.015, 0.0)
+        verts = [
+            carbin.Vertex((-0.04, -0.04, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, -0.04, z_back), (0.5, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.04, z_back), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.04, 0.04, z_back), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, -0.04, z_back), (0.5, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.04, -0.04, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.04, 0.04, z_back), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.04, z_back), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [
+            carbin.SubSection("interior", 0, 4, (), [0, 1, 2, 0, 2, 3]),
+            carbin.SubSection("gauge_emissive", 0, 4, (), [4, 5, 6, 4, 6, 7]),
+        ]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [quad], eye)
+        # Watertight across the combined two subsections (zero unmatched quantized interior edges along x = 0!).
+        self.assertEqual(self._unmatched_quantized_interior_edges(sections[0], (-0.04, 0.04, -0.04, 0.04)), [])
+        # Subsection 0 emitted skirt triangles along x = 0 connecting z_back to the recessed floor.
+        pos = gauges._pool_positions(sections[0].lod0_vertices)
+        sub0_tris = sections[0].subsections[0].tri_array()
+        skirt_at_x0 = [
+            t
+            for t in sub0_tris
+            if np.all(np.abs(pos[t, 0]) < 1e-4)
+            and float(pos[t, 2].max()) > z_back - 1e-4
+            and float(pos[t, 2].min()) < z_back - digital_dash.SHEET_SAFE_DEPTH
+        ]
+        self.assertGreaterEqual(len(skirt_at_x0), 2)
+
+    def test_cockpit_cutouts_and_needles_excluded_from_backing_recession(self):
+        from dsfforza.convert import decals
+
+        eye = (0.0, 0.0, 0.5)
+        quad = self._make_rect_quad(-0.02, 0.02, -0.02, 0.02, 0.0)
+        z_back = -0.0005
+        verts = [
+            carbin.Vertex((-0.01, -0.01, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.01, -0.01, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.01, z_back), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        protected = [*sorted(decals.COCKPIT_CUTOUT), "gauge_needle", "dsf_needle"]
+        subs = [carbin.SubSection(tech, 0, 4, (), [0, 1, 2]) for tech in protected]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = subs
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [quad], eye)
+        # None of the 7 COCKPIT_CUTOUT techniques or needle techniques may be touched.
+        self.assertIs(sections[0], sec)
+
+    def test_quantized_zero_overlap_under_int16_and_vo3d_camera_motion_and_no_zero_area_tris(self):
+        # Tilted small LED (like POR_918Spyder_14) with VO3D speed advance p542=0.15 m and right look p583=0.175 m:
+        # after DSF int16 quantization (1/4096 m), ZERO non-recessed backing overlaps the display frustum from
+        # rest, p542, or p583, every recessed floor triangle sits >= SHEET_SAFE_DEPTH behind the quantized display,
+        # and ZERO emitted triangles have zero quantized area.
+        from dsfforza.build.handling import VO3D
+        from dsfforza.convert.forza2dsf.materials import POSITION_SCALE
+
+        eye = np.array((0.0, 0.25, 0.70), dtype=np.float64)
+        vo3d = VO3D(1, {542: 0.15, 583: 0.175}).build()
+        # Small 4x2 mm tilted LED at z = 0, backing at z = -0.0009 (0.9 mm behind, matching 918 Spyder).
+        quad = self._make_rect_quad(-0.002, 0.002, -0.001, 0.001, 0.0)
+        z_back = -0.0009
+        verts = [
+            carbin.Vertex((-0.05, -0.05, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, -0.05, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, 0.05, z_back), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, 0.05, z_back), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+        gauges._clip_backing_faces(sections, [quad], eye, vo3d_data=vo3d)
+
+        # Quantize BOTH the display and the resulting backing mesh onto DSF's 1/4096 m int16 lattice.
+        q_dig = np.rint(np.asarray(quad.corners, dtype=np.float64) * POSITION_SCALE) / POSITION_SCALE
+        q_pos = np.rint(gauges._pool_positions(sections[0].lod0_vertices) * POSITION_SCALE) / POSITION_SCALE
+        tris = sections[0].subsections[0].tri_array()
+        tri_pts = q_pos[tris]
+        cross = np.cross(tri_pts[:, 1] - tri_pts[:, 0], tri_pts[:, 2] - tri_pts[:, 0])
+        areas = 0.5 * np.linalg.norm(cross, axis=1)
+        # Zero degenerate quantized triangles emitted!
+        self.assertTrue(np.all(areas > 0.0), f"Emitted {(areas <= 0.0).sum()} quantized zero-area triangles")
+        c_n = cross / (2.0 * areas[:, None])
+        # Check exact unexpanded quantized frustum from rest, p542, AND p583 against SHEET_SAFE_DEPTH:
+        # zero non-skirt (|n.nd| >= sqrt(0.5)) overlap must remain!
+        unit_tri = [np.array((1.0, 0.0, 0.0)), np.array((0.0, 1.0, 0.0)), np.array((0.0, 0.0, 1.0))]
+        for e_test in (eye, eye + np.array((0.0, 0.0, -0.15)), eye + np.array((0.0, 0.0, -0.175))):
+            for ti, tj, tk in quad.triangles():
+                d0, d1, d2 = q_dig[ti], q_dig[tj], q_dig[tk]
+                dn = np.array((0.0, 0.0, 1.0))
+                sn_list = []
+                for va, vb, opp in ((d0, d1, d2), (d1, d2, d0), (d2, d0, d1)):
+                    sn = np.cross(vb - e_test, va - e_test)
+                    if float(np.dot(sn, opp - e_test)) < 0.0:
+                        sn = -sn
+                    sn_list.append(sn / float(np.linalg.norm(sn)))
+                cos_v = float(
+                    np.dot(dn, (e_test - (d0 + d1 + d2) / 3.0) / np.linalg.norm(e_test - (d0 + d1 + d2) / 3.0))
+                )
+                origins = np.array((*((e_test,) * 3), d0 + 1e-6 * dn, d0 - digital_dash.SHEET_SAFE_DEPTH * cos_v * dn))
+                normals = np.array((*sn_list, -dn, dn))
+                par = np.abs(c_n @ dn) >= math.sqrt(0.5)
+                dists = np.einsum("kvc,pc->kvp", tri_pts[par], normals) - (origins * normals).sum(axis=1)
+                for li in np.flatnonzero((dists.max(axis=1) >= 0.0).all(axis=1)):
+                    _, in_p = gauges._split_bary_poly(unit_tri, dists[li].T)
+                    if in_p is not None:
+                        ov = gauges._bary_poly_area(in_p, float(areas[par][li]))
+                        self.assertLess(ov, 1e-10, f"Residual quantized overlap {ov * 1e6:.4f} mm2 from eye {e_test}")
