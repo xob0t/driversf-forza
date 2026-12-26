@@ -3386,3 +3386,319 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         panel_mask = self._find_archive(page_mask, sub, uv, ix, imgs)
         self.assertIsNotNone(panel_mask)
         self.assertIsNone(panel_mask.speed_needle)
+
+
+class TestBackingSubtraction(unittest.TestCase):
+    """Exact 5-plane eye-frustum backing subtraction behind FH4 digital displays (#1140)."""
+
+    @staticmethod
+    def _make_rect_quad(
+        x0: float, x1: float, y0: float, y1: float, z: float, *, tilt_y: float = 0.0
+    ) -> digital_dash.Quad:
+        corners = [
+            (x0, y0, z),
+            (x1, y0, z),
+            (x1, y1, z + tilt_y),
+            (x0, y1, z + tilt_y),
+        ]
+        uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=float)
+        return digital_dash.Quad(corners, uv, digital_dash.GEAR, [[0, 1, 2], [0, 2, 3]], single_sided=True)
+
+    @staticmethod
+    def _section_area(sec: carbin.Section, mat: str | None = None) -> float:
+        pos = gauges._pool_positions(sec.lod0_vertices)
+        total = 0.0
+        for sub in sec.subsections:
+            if mat is not None and sub.material != mat:
+                continue
+            tris = sub.tri_array()
+            if not len(tris):
+                continue
+            p = pos[tris]
+            total += 0.5 * float(np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1).sum())
+        return total
+
+    def test_partial_behind_backing_punches_exact_frustum_hole_and_interpolates_attrs(self):
+        # Digital display 20x20 mm at z = 0.0; eye at (0, 0, 0.5) (distance 500 mm).
+        # Backing plane at z = -0.0005 (0.5 mm behind, like FER_812Superfast_18's -0.477 mm yellow dial).
+        eye = (0.0, 0.0, 0.5)
+        quad = self._make_rect_quad(-0.01, 0.01, -0.01, 0.01, 0.0)
+        z_back = -0.0005
+        # Large 100x100 mm backing square (2 tris) spanning [-0.05, 0.05]^2 with linear UVs and vertex AO.
+        verts = [
+            carbin.Vertex((-0.05, -0.05, z_back), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), bytes([100, 1, 2, 3])),
+            carbin.Vertex((0.05, -0.05, z_back), (1.0, 0.0), (2.0, 0.0), (0.0, 0.0, 1.0), bytes([200, 1, 2, 3])),
+            carbin.Vertex((0.05, 0.05, z_back), (1.0, 1.0), (2.0, 2.0), (0.0, 0.0, 1.0), bytes([200, 1, 2, 3])),
+            carbin.Vertex((-0.05, 0.05, z_back), (0.0, 1.0), (0.0, 2.0), (0.0, 0.0, 1.0), bytes([100, 1, 2, 3])),
+        ]
+        sub = carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = list(verts)
+        sec.subsections = [sub]
+        sections = [sec]
+
+        gauges._clip_backing_faces(sections, [quad], eye)
+        # Original section object and its vertices/subsections must remain unmutated.
+        self.assertIsNot(sections[0], sec)
+        self.assertEqual(len(sec.lod0_vertices), 4)
+        self.assertEqual(len(sec.subsections[0].indices), 6)
+
+        clipped = sections[0]
+        # Perspective shadow on z = -0.0005 scales linearly by (0.5 - (-0.0005)) / 0.5 = 1.001.
+        scale = (0.5 - z_back) / 0.5
+        expected_cut = (0.02 * scale) ** 2
+        expected_rem = 0.10 * 0.10 - expected_cut
+        self.assertAlmostEqual(self._section_area(clipped, "gauge_emissive"), expected_rem, places=8)
+
+        # Every surviving triangle preserves +Z winding, stays at z = z_back, and linearly interpolates UV0/UV1/AO.
+        pos = carbin.pool_arrays(clipped.lod0_vertices)[0]
+        out_tris = clipped.subsections[0].tri_array()
+        self.assertGreater(len(out_tris), 2)
+        for tri in out_tris:
+            p = pos[tri]
+            self.assertGreater(float(np.cross(p[1] - p[0], p[2] - p[0])[2]), 0.0)
+            np.testing.assert_allclose(p[:, 2], z_back, atol=1e-9)
+        for v in clipped.lod0_vertices[4:]:
+            x, y, z = v.position
+            self.assertAlmostEqual(z, z_back, places=9)
+            u_exp = (x + 0.05) / 0.10
+            v_exp = (y + 0.05) / 0.10
+            self.assertAlmostEqual(v.uv0[0], u_exp, places=7)
+            self.assertAlmostEqual(v.uv0[1], v_exp, places=7)
+            self.assertAlmostEqual(v.uv1[0], 2.0 * u_exp, places=7)
+            self.assertAlmostEqual(v.uv1[1], 2.0 * v_exp, places=7)
+            self.assertAlmostEqual(v.normal[2], 1.0, places=7)
+            self.assertLessEqual(abs(v.extra[0] - round(100.0 + 100.0 * u_exp)), 1)
+            self.assertEqual(v.extra[1:], bytes([1, 2, 3]))
+        # Original untouched corners 0..3 are reused directly (no duplicate corner vertices).
+        self.assertTrue({0, 1, 2, 3}.issubset(set(out_tris.ravel().tolist())))
+
+        # Re-running subtraction is a no-op (zero remaining overlap behind the display).
+        before_sec = sections[0]
+        gauges._clip_backing_faces(sections, [quad], eye)
+        self.assertIs(sections[0], before_sec)
+
+    def test_coplanar_both_windings_dropped_while_front_walls_far_and_glass_untouched(self):
+        eye = (0.0, 0.0, 0.5)
+        quad = self._make_rect_quad(-0.02, 0.02, -0.02, 0.02, 0.0)
+        z0 = 0.0
+        # 1) Exact coplanar front-facing AND back-facing backing (MAZ_RX7_97 case, rs_cullmode = 0).
+        # 2) Strictly front bezel at +0.05 mm (+5e-5 m > COPLANAR_EPS = 1e-6 m).
+        # 3) Perpendicular recess wall (cos = 0 < sqrt(0.5)) extending behind z = 0.
+        # 4) Far backing at -4.0 mm (> SHEET_SAFE_DEPTH = 3.5 mm).
+        # 5) Glass subsection at -0.5 mm (fm.GLASS -> skipped).
+        verts = [
+            # 0..3: coplanar 10x10 mm inside the 40x40 mm display (front & back winding)
+            carbin.Vertex((-0.005, -0.005, z0), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.005, -0.005, z0), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.005, 0.005, z0), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.005, 0.005, z0), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+            # 4..6: strictly front bezel at +0.05 mm
+            carbin.Vertex((-0.01, -0.01, 5e-5), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.01, -0.01, 5e-5), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.01, 5e-5), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+            # 7..9: perpendicular wall (normal +X, cos = 0) at x = 0, z in [-0.002, 0]
+            carbin.Vertex((0.0, -0.01, 0.0), (0.0, 0.0), (), (1.0, 0.0, 0.0)),
+            carbin.Vertex((0.0, 0.01, 0.0), (1.0, 0.0), (), (1.0, 0.0, 0.0)),
+            carbin.Vertex((0.0, 0.0, -0.002), (0.5, 1.0), (), (1.0, 0.0, 0.0)),
+            # 10..12: far backing at -4.0 mm (> 3.5 mm SHEET_SAFE_DEPTH)
+            carbin.Vertex((-0.01, -0.01, -0.004), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.01, -0.01, -0.004), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.01, -0.004), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+            # 13..15: glass at -0.5 mm
+            carbin.Vertex((-0.01, -0.01, -0.0005), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.01, -0.01, -0.0005), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.0, 0.01, -0.0005), (0.5, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sub_copl = carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 3, 2])  # one front, one back-facing
+        sub_front = carbin.SubSection("interior", 0, 4, (), [4, 5, 6])
+        sub_wall = carbin.SubSection("interior", 0, 4, (), [7, 8, 9])
+        sub_far = carbin.SubSection("interior", 0, 4, (), [10, 11, 12])
+        sub_glass = carbin.SubSection("gls_window_interior", 0, 4, (), [13, 14, 15])
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [sub_copl, sub_front, sub_wall, sub_far, sub_glass]
+        sections = [sec]
+
+        gauges._clip_backing_faces(sections, [quad], eye)
+        # Coplanar subsection completely dropped; all 4 protected subsections survive untouched.
+        kept_subs = sections[0].subsections
+        self.assertEqual(len(kept_subs), 4)
+        self.assertIs(kept_subs[0], sub_front)
+        self.assertIs(kept_subs[1], sub_wall)
+        self.assertIs(kept_subs[2], sub_far)
+        self.assertIs(kept_subs[3], sub_glass)
+
+        # Missing/empty eye cleanly skips without mutating anything.
+        sections2 = [sec]
+        gauges._clip_backing_faces(sections2, [quad], ())
+        self.assertIs(sections2[0], sec)
+
+    def test_straddling_bezel_preserves_front_portion_and_trims_only_hidden_tail(self):
+        # Straddling trim triangle (like REN_Clio197_07 / FER_812Superfast_18 right pod):
+        # tilts from z = -0.5 mm (behind) to z = +1.5 mm (in front), angle ~5.7 deg (cos ~ 0.995).
+        eye = (0.0, 0.0, 0.5)
+        quad = self._make_rect_quad(-0.02, 0.02, -0.02, 0.02, 0.0)
+        verts = [
+            carbin.Vertex((-0.01, -0.005, -0.0005), (0.0, 0.0), (), (0.0, -0.1, 0.995)),
+            carbin.Vertex((0.01, -0.005, -0.0005), (1.0, 0.0), (), (0.0, -0.1, 0.995)),
+            carbin.Vertex((0.0, 0.015, 0.0015), (0.5, 1.0), (), (0.0, -0.1, 0.995)),
+        ]
+        sub = carbin.SubSection("interior", 0, 4, (), [0, 1, 2])
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [sub]
+        sections = [sec]
+
+        gauges._clip_backing_faces(sections, [quad], eye)
+        pos = gauges._pool_positions(sections[0].lod0_vertices)
+        tris = sections[0].subsections[0].tri_array()
+        # Only the front portion (z >= 0) survives: z_min is at the display plane (z == +COPLANAR_EPS),
+        # and the apex at z = +1.5 mm is intact.
+        surv_z = pos[tris][:, :, 2]
+        self.assertGreaterEqual(float(surv_z.min()), -1e-7)
+        self.assertAlmostEqual(float(surv_z.max()), 0.0015, places=7)
+
+    def test_oblique_display_frustum_aligns_with_eye_silhouette_zero_crack(self):
+        # Display tilted ~39 deg around X (like POR_918Spyder_14): eye-frustum projection shifts the
+        # cutout along Y on the backing plane; rays from eye inside the display miss the backing,
+        # while rays just outside hit the backing cleanly.
+        eye = np.array((0.0, 0.4, 0.5), dtype=float)  # ~39 deg above center
+        quad = self._make_rect_quad(-0.01, 0.01, -0.01, 0.01, 0.0)
+        z_back = -0.001  # 1.0 mm behind
+        verts = [
+            carbin.Vertex((-0.05, -0.05, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, -0.05, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.05, 0.05, z_back), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.05, 0.05, z_back), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+
+        gauges._clip_backing_faces(sections, [quad], tuple(eye))
+        # Ray from eye through (x, y, 0) intersects z = z_back at:
+        # P(x, y) = eye + ((z_back - eye.z) / (0 - eye.z)) * ((x, y, 0) - eye).
+        # At y = +0.01, P_y = 0.4 + 1.002 * (-0.39) = +0.00922 (shifted -0.78 mm below +0.01!).
+        # At y = -0.01, P_y = 0.4 + 1.002 * (-0.41) = -0.01082 (shifted -0.82 mm below -0.01!).
+        t_ray = (z_back - eye[2]) / (0.0 - eye[2])
+        p_hi = eye + t_ray * (np.array((0.0, 0.01, 0.0)) - eye)
+        p_lo = eye + t_ray * (np.array((0.0, -0.01, 0.0)) - eye)
+        pos = gauges._pool_positions(sections[0].lod0_vertices)
+        tris = sections[0].subsections[0].tri_array()
+
+        def hit_backing(pt_xy: tuple[float, float]) -> bool:
+            px, py = pt_xy
+            for tri in tris:
+                a, b, c = pos[tri, :2]
+                v0, v1, v2 = b - a, c - a, np.array((px, py)) - a
+                d00, d01, d11 = v0 @ v0, v0 @ v1, v1 @ v1
+                d20, d21 = v2 @ v0, v2 @ v1
+                denom = d00 * d11 - d01 * d01
+                if abs(denom) < 1e-18:
+                    continue
+                u = (d11 * d20 - d01 * d21) / denom
+                v = (d00 * d21 - d01 * d20) / denom
+                if u >= -1e-7 and v >= -1e-7 and u + v <= 1.0 + 1e-7:
+                    return True
+            return False
+
+        # Just inside the shifted eye shadow -> hole (no backing to Z-fight).
+        self.assertFalse(hit_backing((0.0, float(p_hi[1]) - 0.0002)))
+        self.assertFalse(hit_backing((0.0, float(p_lo[1]) + 0.0002)))
+        # Just outside the shifted eye shadow (including y=+0.0098 where orthogonal clip would have left a crack!) -> intact backing.
+        self.assertTrue(hit_backing((0.0, float(p_hi[1]) + 0.0002)))
+        self.assertTrue(hit_backing((0.0, float(p_lo[1]) - 0.0002)))
+
+    def test_lazy_vertex_pool_preserves_quaternions_and_arrays(self):
+        eye = (0.0, 0.0, 0.5)
+        quad = self._make_rect_quad(-0.01, 0.01, -0.01, 0.01, 0.0)
+        z_back = -0.0004
+        pos_a = np.array(
+            [[-0.05, -0.05, z_back], [0.05, -0.05, z_back], [0.05, 0.05, z_back], [-0.05, 0.05, z_back]],
+            dtype=np.float64,
+        )
+        nrm_a = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (4, 1))
+        uv0_a = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+        uv1_a = uv0_a * 2.0
+        ao_a = np.array([100, 200, 200, 100], dtype=np.uint8)
+        extra_a = np.column_stack((ao_a, np.full((4, 3), 7, dtype=np.uint8)))
+        # Antipodal quaternion on vertex 1 (sign-flipped) tests hemisphere alignment during interpolation.
+        quats = np.array(
+            [[0, 0, 0, 32767], [0, 0, 0, -32767], [0, 0, 0, 32767], [0, 0, 0, 32767]],
+            dtype=np.int16,
+        )
+        pool = carbin._VertexPool(
+            None,
+            (pos_a, nrm_a, uv0_a, uv1_a, ao_a),
+            extra_arr=extra_a,
+            position_step=(1e-5, 1e-5, 1e-5),
+            quaternions=quats,
+        )
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = pool
+        sec.subsections = [carbin.SubSection("gauge_emissive", 0, 4, (), [0, 1, 2, 0, 2, 3])]
+        sections = [sec]
+
+        gauges._clip_backing_faces(sections, [quad], eye)
+        out_pool = sections[0].lod0_vertices
+        self.assertIsInstance(out_pool, carbin._VertexPool)
+        self.assertIsNone(out_pool._items)  # stays lazy (never materialized!)
+        self.assertEqual(out_pool.position_step, (1e-5, 1e-5, 1e-5))
+        self.assertIsNotNone(out_pool.quaternions)
+        self.assertEqual(out_pool.quaternions.dtype, np.int16)
+        self.assertEqual(len(out_pool.quaternions), len(out_pool))
+        # Interpolated quaternions stayed unit-length (|w| == 32767) despite antipodal vertex 1!
+        self.assertTrue(np.all(np.abs(out_pool.quaternions[4:, 3]) == 32767))
+        # Original pool untouched.
+        self.assertEqual(len(pool), 4)
+        self.assertEqual(len(pool.quaternions), 4)
+
+    def test_panel_bind_clips_backing_without_moving_digital_vertices(self):
+        # End-to-end Panel.bind: digital gear quad stays at z = 0.0 (preserving front needle clearance),
+        # while a behind-plane gauge_emissive backing face at z = -0.477 mm gets an exact cutout.
+        eye = (0.0, 0.0, 0.6)
+        z_back = -0.000477
+        # Vertices 0..3: digital gear quad at z = 0.0; 4..7: large backing dial at z = -0.477 mm.
+        verts = [
+            carbin.Vertex((-0.01, -0.01, 0.0), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.01, -0.01, 0.0), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.01, 0.01, 0.0), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.01, 0.01, 0.0), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.04, -0.04, z_back), (0.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.04, -0.04, z_back), (1.0, 0.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((0.04, 0.04, z_back), (1.0, 1.0), (), (0.0, 0.0, 1.0)),
+            carbin.Vertex((-0.04, 0.04, z_back), (0.0, 1.0), (), (0.0, 0.0, 1.0)),
+        ]
+        sub_dig = carbin.SubSection("digitalgauge", 0, 4, (), [0, 1, 2, 0, 2, 3])
+        sub_back = carbin.SubSection("gauge_emissive", 0, 4, (), [4, 5, 6, 4, 6, 7])
+        sec = carbin.Section("interior", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        sec.lod0_vertices = verts
+        sec.subsections = [sub_dig, sub_back]
+
+        static = gauges._StaticIsland(
+            section="interior",
+            subsection=sub_dig,
+            selected=np.array([True, True]),
+            uv=np.array([[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]], dtype=float),
+            pixels=np.full((8, 8, 3), 200, dtype=np.uint8),
+            image="Test",
+        )
+        panel = gauges.Panel(static=static)
+        fit = CockpitFit(None, {}, eye, (), "", {}, {"interior": sec}, {})
+        sections = cull_sections([sec], {(0, 0): {0, 1}, (0, 1): {0, 1}})
+
+        bound = panel.bind(fit, sections)
+        self.assertIsNotNone(bound.digital_plan)
+        # Digital vertices did NOT shift along Z (preserves front needle clearance!).
+        dig_pts = np.asarray(bound.digital_plan.quads[0].corners, dtype=float)
+        np.testing.assert_allclose(dig_pts[:, 2], 0.0, atol=1e-12)
+        # Digital subsection stripped; backing subsection clipped to exact remaining area.
+        self.assertEqual([s.material for s in sections[0].subsections], ["gauge_emissive"])
+        scale = (0.6 - z_back) / 0.6
+        expected_rem = 0.08 * 0.08 - (0.02 * scale) ** 2
+        self.assertAlmostEqual(self._section_area(sections[0], "gauge_emissive"), expected_rem, places=8)
+        # Original cf.static section is completely untouched (chase cabin & sky AO safe).
+        self.assertEqual(len(sec.subsections), 2)
+        self.assertEqual(len(sec.subsections[1].indices), 6)
