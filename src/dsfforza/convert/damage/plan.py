@@ -916,6 +916,8 @@ class DamagePlan:
         self.opts = opts or DamageOptions()
         self.place = place
         self.car = car
+        # Fallback to self.opts.engine (e.g. FH4 where opts.gamedbs is withheld) drives
+        # _patch_markers only; an explicit `engine` argument always wins.
         self.engine = engine or self.opts.engine
         self.log = log
         nonr = child(full, "NONR")
@@ -949,6 +951,10 @@ class DamagePlan:
         # exposed inner geometry (split_exposed, _expose).
         self._host_cache, self._exclude_box_sections = host_cache, frozenset(exclude_box_sections)
         box_body = [s for s in car.body if s.name not in exclude_box_sections] if exclude_box_sections else car.body
+        # Intentionally pass the explicit `engine` argument (not `self.engine`) to
+        # _body_boxes so exposed-bay projection boxes stay matched with
+        # forza2dsf/conversion.py's damage.split_exposed(..., engine=...) until FH4
+        # exposed-bay wiring lands in a separate PR.
         if host_cache is not None:
             box_key = ("dmg_boxes", tuple(id(s) for s in box_body), place.dy, place.dz, engine)
             boxes_hit = host_cache.get(box_key)

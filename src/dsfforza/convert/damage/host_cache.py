@@ -354,4 +354,6 @@ def _set_idle_priority() -> None:
 class DamageOptions:
     hull: bool = False  # also map the root collision hull (PDL) onto the Forza body (port_car --damage hull)
     k: int = K_NEAREST
-    engine: str | None = None  # optional 'front'/'mid'/'rear' override when gamedbs is withheld (FH4)
+    # Fallback 'front'/'mid'/'rear' for role-81 engine markers when explicit `engine` is not passed
+    # (e.g. FH4 where opts.gamedbs is withheld); an explicit `engine` argument always wins.
+    engine: str | None = None

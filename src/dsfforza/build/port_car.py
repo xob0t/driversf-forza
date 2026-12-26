@@ -1421,6 +1421,12 @@ def build_car(
     blur_materials, glass_materials = _shared_build_materials(stream, entries)
     host_rig = cockpit.vsct_rig(stream, entries, host)
     uid_key = f"{game.lower()}:{car.name}" if game else car.name
+    host_free_hierarchy = bool(getattr(args, "host_free_hierarchy", False) or getattr(args, "host_free", False))
+    fh4_engine = None
+    if game == "FH4" and gamedb and (args.damage or host_free_hierarchy):
+        from dsfforza.convert import damage
+
+        fh4_engine = damage.engine_placement(car.name, (gamedb,))
     while True:
         probe = len(attempts) < probes  # the full entry alone (see above)
         lods = clamp_lods(full_ladder[fi], available)
@@ -1474,22 +1480,23 @@ def build_car(
             full_only=probe,
             retry_cache=retry_cache,
             occupant_rig=host_rig,
-            host_free_hierarchy=bool(getattr(args, "host_free_hierarchy", False) or getattr(args, "host_free", False)),
+            host_free_hierarchy=host_free_hierarchy,
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
 
             opts.damage = True
-            opts.damage_opts = damage.DamageOptions(
-                hull=args.damage == "hull",
-                engine=damage.engine_placement(car.name, (gamedb,)) if game == "FH4" and gamedb else None,
-            )
+            opts.damage_opts = damage.DamageOptions(hull=args.damage == "hull", engine=fh4_engine)
             if getattr(car, "scene", None) is not None:
                 opts.active_aero = car.scene.panel_groups
             elif animation is not None:
                 from dsfforza.convert import active_aero
 
                 opts.active_aero = lambda body, place, donor: active_aero.all_groups(animation, body, place, donor)
+        elif host_free_hierarchy and fh4_engine is not None:
+            from dsfforza.convert import damage
+
+            opts.damage_opts = damage.DamageOptions(engine=fh4_engine)
         report = forza2dsf.convert(stream, clones[0], clones[2], car, dims, opts, log=log, interior=clones[1])
         early_over = bool(report.pop("full_already_over", False))
         forza_report = dict(forza_sound_report or {"ok": False, "reason": "disabled (--no-forza-sound)"})

@@ -365,9 +365,11 @@ def _merge_section_boxes(sec_boxes: dict[str, Box], pred) -> Box | None:
     return Box.of(pts) if pts else None
 
 
-def _placement_sign_ok(placement: str, z: float) -> bool:
-    """Verify a candidate engine z-coordinate matches Forza's front (+z) vs mid/rear (-z) placement."""
-    return z > 0.0 if placement == "front" else z < 0.0
+def _placement_sign_ok(placement: str, z: float, mid_z: float = 0.0) -> bool:
+    """Verify a placed DSF z-coordinate (`+z` forward/front, `-z` rear/mid, NOT raw
+    Forza mesh space) lies on the side of the car's longitudinal midpoint `mid_z`
+    matching Forza's front (`z > mid_z`) vs mid/rear (`z < mid_z`) placement."""
+    return z > mid_z if placement == "front" else z < mid_z
 
 
 def _engine_fallback_z(
@@ -402,15 +404,21 @@ def engine_marker_target(
     """Centreline `(0.0, y, z)` for engine marker role 81 from Forza's engine placement
     (`Data_Car.EnginePlacementID`: `'front'`, `'mid'`, `'rear'`) and Forza body geometry.
 
+    All spatial inputs (`engine_box`, placed cover/body boxes, `axles`, and the returned
+    coordinates) are in **placed DSF coordinates** (`+z` forward/front, `-z` rear/mid),
+    NOT raw Forza mesh space. Sign guards compare against the car's longitudinal midpoint
+    `mid_z = 0.5 * (rear_z + front_z)` when axles are available (else `body_box.centre[2]`,
+    else `0.0`), so vanilla hosts with large `axle_mid` offsets stay shift-invariant.
+
     Zero fitted constants (shared between donor `patch_markers` and host-free `hierarchy_gen`):
-    - Tier 1 (optional `engine_box` hook, e.g. FH4 `Engine` attachment): placed box
-      centre `(0.0, cy, cz)` when its `z`-sign matches `engine`.
-    - Tier 2 (engine-bay cover, sign-guarded):
-      - Front: `hood*` section box centre with `cz > 0` (514/525 FM4/FH1 cars).
-      - Mid: `trunk*` engine-cover box centre with `cz < 0` whose forward edge reaches
+    - Tier 1 (optional `engine_box` hook, e.g. FH4 `Engine` attachment, in placed DSF coords):
+      box centre `(0.0, cy, cz)` when its `z` relative to `mid_z` matches `engine`.
+    - Tier 2 (engine-bay cover, midpoint-relative sign-guarded):
+      - Front: `hood*` section box centre with `cz > mid_z` (514/525 FM4/FH1 cars).
+      - Mid: `trunk*` engine-cover box centre with `cz < mid_z` whose forward edge reaches
         ahead of the rear axle (`trunk.hi.z > rear_z`, excluding rear luggage boots behind
         the axle such as Miura/XJ220/Boxster/Clio V6/MR2; 144/165 cars).
-      - Rear: `trunk*` engine-lid box centre with `cz < 0` (20/31 cars).
+      - Rear: `trunk*` engine-lid box centre with `cz < mid_z` (20/31 cars).
     - Tier 3 (geometric fallback at windscreen cowl height `glassF.lo.y`, or `body_box.centre[1]`):
       - Front: midpoint between `glassF.hi.z` and `body.hi.z` (else `front_z`).
       - Mid: `rear_z`.
@@ -419,27 +427,35 @@ def engine_marker_target(
     placement = (engine or "").strip().lower()
     if placement not in ("front", "mid", "rear"):
         return None
-    if engine_box is not None and _placement_sign_ok(placement, engine_box.centre[2]):
+    resolved_axles = axles if axles is not None else (_wheel_axle_z(h) if h is not None else None)
+    sec_boxes: dict[str, Box] | None = None
+    body_box: Box | None = None
+    if resolved_axles is not None:
+        mid_z = 0.5 * (resolved_axles[0] + resolved_axles[1])
+    else:
+        sec_boxes, body_box = _section_boxes(car, place)
+        mid_z = body_box.centre[2] if body_box is not None else 0.0
+    if engine_box is not None and _placement_sign_ok(placement, engine_box.centre[2], mid_z):
         return (0.0, engine_box.centre[1], engine_box.centre[2])
-    sec_boxes, body_box = _section_boxes(car, place)
+    if sec_boxes is None:
+        sec_boxes, body_box = _section_boxes(car, place)
     if body_box is None:
         return None
     hood_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("hood"))
     trunk_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("trunk"))
     glass_f_box = _merge_section_boxes(sec_boxes, lambda n: fm.glass_name(n) == "glassf")
-    resolved_axles = axles if axles is not None else (_wheel_axle_z(h) if h is not None else None)
     rear_z = resolved_axles[0] if resolved_axles is not None else None
 
-    if placement == "front" and hood_box is not None and _placement_sign_ok(placement, hood_box.centre[2]):
+    if placement == "front" and hood_box is not None and _placement_sign_ok(placement, hood_box.centre[2], mid_z):
         return (0.0, hood_box.centre[1], hood_box.centre[2])
     if (
         placement == "mid"
         and trunk_box is not None
-        and _placement_sign_ok(placement, trunk_box.centre[2])
+        and _placement_sign_ok(placement, trunk_box.centre[2], mid_z)
         and (rear_z is None or trunk_box.hi[2] > rear_z)
     ):
         return (0.0, trunk_box.centre[1], trunk_box.centre[2])
-    if placement == "rear" and trunk_box is not None and _placement_sign_ok(placement, trunk_box.centre[2]):
+    if placement == "rear" and trunk_box is not None and _placement_sign_ok(placement, trunk_box.centre[2], mid_z):
         return (0.0, trunk_box.centre[1], trunk_box.centre[2])
 
     fallback_y = glass_f_box.lo[1] if glass_f_box is not None else body_box.centre[1]

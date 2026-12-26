@@ -1114,6 +1114,7 @@ def detect_layout(
     place,
     *,
     gamedb: Path | None = None,
+    engine: str | None = None,
     info=None,
     cockpit_fit=None,
     lamps=None,
@@ -1191,8 +1192,10 @@ def detect_layout(
     if drop > 0.0:
         drv_seat = (drv_seat[0], drv_seat[1] - drop, drv_seat[2])
 
-    engine = engine_placement(car.name, [db] if db is not None else (), car.folder)
-    engine_pos = engine_marker_target(car, place, None, engine or "front", axles=(rear_z, front_z))
+    resolved_engine = (
+        engine_placement(car.name, [db] if db is not None else (), car.folder) if engine is None else engine
+    )
+    engine_pos = engine_marker_target(car, place, None, resolved_engine or "front", axles=(rear_z, front_z))
     if engine_pos is None:
         engine_pos = (0.0, body_box.centre[1], front_z)
     return CarLayout(
@@ -2461,6 +2464,7 @@ def install_host_free_hierarchy(
     *,
     uid_prefix: bytes,
     gamedb: Path | None = None,
+    engine: str | None = None,
     split_rear_wheel: bool | None = None,
     tyres: dict | None = None,
     occupant_rig: int | str | None = None,
@@ -2493,6 +2497,7 @@ def install_host_free_hierarchy(
         spool_id,
         uid_prefix,
         exclude_sections,
+        engine,
     )
     gen = retry_cache.get(cache_key) if retry_cache is not None else None
     if gen is None:
@@ -2501,6 +2506,7 @@ def install_host_free_hierarchy(
             dims,
             place,
             gamedb=gamedb,
+            engine=engine,
             occupant_rig=occupant_rig,
             split_rear_wheel=split_rear_wheel,
             tyres=tyres,
