@@ -892,6 +892,40 @@ def test_paint_grade_lives_in_package_data_and_is_packaged():
     assert "tools/re" not in builder_version.DIRTY_PATHS
 
 
+def test_build_only_log_requires_a_completed_build():
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from dsfforza.build import report
+
+    with _tmp() as tmp:
+        root = Path(tmp)
+        path = root / "install-20261220-100000.log"
+        for error in (None, RuntimeError("conversion failed")):
+            run = _run(_args("--build-only", out=root / "build"))
+            with (
+                mock.patch.object(run, "preflight", return_value="ready"),
+                mock.patch.object(run, "prepare", return_value="ready"),
+                mock.patch.object(run, "plugin_stage", return_value="ready"),
+                mock.patch.object(run, "build", side_effect=error),
+                path.open("w", encoding="utf-8") as log,
+                redirect_stdout(log),
+                redirect_stderr(log),
+            ):
+                install.log("dsff install --build-only")
+                code = install.execute(run)
+            outcome = report.log_run(path)["outcome"]
+            if error:
+                assert code == 1 and outcome.startswith("FAILED in build:")
+            else:
+                assert code == 0 and outcome == "finished"
+                assert "installed_at" not in report.log_run(path)
+
+        path.write_text(
+            "[dsff install 10:00:00] dsff install --build-only\n[dsff install 10:00:01] stage plugin: done ready\n"
+        )
+        assert report.log_run(path)["outcome"] == "unfinished or interrupted"
+
+
 def test_port_batch_argv():
     with _tmp() as tmp:
         root = Path(tmp)

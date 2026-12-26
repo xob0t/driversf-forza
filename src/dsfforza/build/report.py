@@ -274,11 +274,10 @@ def log_run(path: Path) -> dict:
             out["outcome"] = body
         elif body == "interrupted":
             out["outcome"] = "interrupted (Ctrl+C)"
-    stages = out.get("stages", {})
-    if out["outcome"] == "unfinished or interrupted" and stages:
-        last = list(stages)[-1]
-        if last == "install" or (last == "plugin" and "--build-only" in out.get("arguments", "")):
-            out["outcome"] = "finished"
+    # The plugin stage precedes conversion, even on a build-only run.
+    final = out.get("stages", {}).get("install", "")
+    if out["outcome"] == "unfinished or interrupted" and (final.startswith("done") or final == "skipped --build-only"):
+        out["outcome"] = "finished"
     if "--status" in out.get("arguments", "") or "--uninstall" in out.get("arguments", ""):
         out["outcome"] = "status/uninstall"
     return out
