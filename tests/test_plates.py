@@ -604,6 +604,43 @@ def test_pocket_shrinks_above_vanilla_min_to_clear_protruding_upper_badge():
     assert abs(plate.depth - (-1.95 - P.PROUD)) < 0.005, plate
 
 
+def test_pocket_size_respects_both_wall_pairs_even_for_large_host_plates():
+    # 100 mm is the lowest accepted height on the 10 mm grid. The old 70%
+    # floor exceeded the remaining 85 mm even for the standard rear plate.
+    standard = P.STANDARD_PLATE_SIZE["rear"]
+    bus = (0.46044921875, 0.230224609375)  # vanilla 246, mask 4
+    for base, width, height in (
+        (standard, 0.40, 0.10),
+        (bus, 0.40, 0.10),
+        (bus, 0.22, 0.18),
+        (standard, 0.54, 0.18),
+    ):
+        tris = boot_lid_pocket(width=width, y1=0.70 + height)
+        host = P.HostPlate("rear", (0.0, 0.45, -2.1), base, (0, 0), 2)
+        plate = P.plan_end(tris, "rear", host, 0.45, 0.0, 0.9)
+        assert plate.source == "pocket"
+        room_w, room_h = width - P.POCKET_ROOM[0], height - P.POCKET_ROOM[1]
+        w, h = plate.size
+        assert w <= room_w + 1e-12 and h <= room_h + 1e-12
+        assert abs(w / h - base[0] / base[1]) < 1e-12
+        assert plate.size == base or min(abs(w - room_w), abs(h - room_h)) < 1e-12
+        assert abs(plate.depth - (-2.0 + 0.015 - P.PROUD)) < 1e-9
+
+
+def test_pocket_badge_clearance_uses_vanilla_dimensions_for_a_large_host():
+    # A badge across the top of the floor can only be cleared below 70% of
+    # the bus plate. The resulting plate still exceeds both vanilla minima.
+    tris = boot_lid_pocket(width=0.54, y1=0.90)
+    tris += rear_quad(-0.06, 0.06, 0.84, 0.90, -1.99, cls=4, feat=P.FEAT_BADGE)
+    dm = P.depth_map(tris, "rear", (-0.9, 0.9), (0.0, 1.2))
+    (pocket,) = P.pockets(dm, 0.0)
+    base = (0.46044921875, 0.230224609375)  # vanilla 246
+    _, (w, h), hidden = P._fit_in_pocket(dm, pocket, base, P._pocket_hidden(dm))
+    assert hidden == 0.0
+    assert w >= P.VANILLA_MIN_PLATE[0] and h >= P.VANILLA_MIN_PLATE[1]
+    assert h < P.WINDOW_MIN_FIT * base[1]
+
+
 def test_pocket_exact_cells_ignore_protruding_side_walls_outside_plate():
     # Narrow deep pocket (0.22 x 0.14 m, walls 12 cm deep; PAG_ZondaCinque_09): the
     # 0.20 m plate fits inside the walls, so cells just outside the plate rectangle must

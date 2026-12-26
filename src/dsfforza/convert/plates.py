@@ -105,7 +105,7 @@ STANDARD_PLATE_SKY = 0.477
 FORZA_PLATE_TECHNIQUES = ("numberplate",)
 PX = 0.01  # depth-map cell (m)
 # TODO(fit, #527): the search's remaining thresholds, bands and costs below (FLAT_RMS, COPLANAR,
-# RECESS_STEP, BRACKET_TILT, OPENING, PRIOR_BAND..FLAT_BAND, MIN_FIT, fallback costs and margins,
+# RECESS_STEP, BRACKET_TILT, OPENING, PRIOR_BAND..FLAT_BAND, WINDOW_MIN_FIT, fallback costs and margins,
 # LOD_PUSH_LIMIT, POCKET_RISE/GAP/WALL/ROOM, upper bounds of POCKET_WIDTH/HEIGHT, the window
 # search's score and walks, face_cells' 0.3 m) were set on named cars and show continuous
 # distributions across the 721-car roster without clean physical gaps. FACE_DOWN, MAX_TILT,
@@ -136,7 +136,7 @@ OPENING = 0.1  # a cell this far behind the plate is a hole (grille, gap), not i
 PRIOR_BAND = 0.3  # recesses searched within this of the host's plate height (m)
 WIDE_BAND = 0.5  # ... and within this when there is none nearer
 FLAT_BAND = 0.15  # plain flat faces (no recess walls) only within this
-MIN_FIT = 0.7  # smallest plate scale when fitting a small recess
+WINDOW_MIN_FIT = 0.7  # window walks can stop early at a seam, even on a large face
 # Fallback plates (fallback_height): cost per share of the plate over a badge, lamp or
 # glass, and per share over other sections than its main one, against the gap (m)
 # between plate and face.
@@ -890,16 +890,19 @@ def place_in_pocket(dm: DepthMap, pocket: Pocket, size: tuple[float, float]) -> 
 def _fit_in_pocket(
     dm: DepthMap, pocket: Pocket, base: tuple[float, float], hidden: np.ndarray
 ) -> tuple[tuple[float, float], tuple[float, float], float]:
-    """((s, y), size, hidden_share) of a plate in `pocket`. Shrinks (never below
-    VANILLA_MIN_PLATE or MIN_FIT) only when doing so clears an edge emblem/lamp
-    completely, stopping a protruding upper badge from pushing the plate out of the
-    pocket while keeping plates over flush internal bezels/keyholes full-sized."""
-    size0 = _fit_size(base, (pocket.size[0] - POCKET_ROOM[0], pocket.size[1] - POCKET_ROOM[1]))
+    """Fit inside the measured walls, then optionally shrink to clear a badge or lamp.
+
+    The window search's scale floor can exceed the available room here. Take
+    the largest aspect-preserving plate that clears both pairs of walls.
+    VANILLA_MIN_PLATE limits only the extra shrink for emblem clearance.
+    """
+    room = (pocket.size[0] - POCKET_ROOM[0], pocket.size[1] - POCKET_ROOM[1])
+    k0 = _fit_scale(base, room)
+    size0 = (base[0] * k0, base[1] * k0)
     s, cy0, hid0 = _slide_in_pocket(dm, pocket, size0, hidden)
     if hid0 == 0.0:
         return (s, cy0), size0, 0.0
-    k0 = size0[0] / base[0]
-    k_min = max(MIN_FIT, VANILLA_MIN_PLATE[0] / base[0], VANILLA_MIN_PLATE[1] / base[1])
+    k_min = max(VANILLA_MIN_PLATE[0] / base[0], VANILLA_MIN_PLATE[1] / base[1])
     if k0 > k_min:
         scales = []
         k = k0 - 0.05
@@ -1080,8 +1083,8 @@ class Plate:
         }
 
 
-def _fit_size(base: tuple[float, float], room: tuple[float | None, float | None]):
-    """Host plate size scaled (aspect kept) to fit `room` (None = unbounded)."""
+def _fit_scale(base: tuple[float, float], room: tuple[float | None, float | None]) -> float:
+    """Largest uniform scale up to 1 that fits both dimensions (None = unbounded)."""
     w, h = base
     if not (math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0):
         raise ValueError(f"invalid plate size {base!r}")
@@ -1094,7 +1097,7 @@ def _fit_size(base: tuple[float, float], room: tuple[float | None, float | None]
         if not math.isfinite(room[1]) or room[1] <= 0:
             raise ValueError(f"invalid plate height room {room[1]!r}")
         k = min(k, room[1] / h)
-    return (w * max(MIN_FIT, k), h * max(MIN_FIT, k))
+    return k
 
 
 def _forza_mesh(sections, end: str, place, z_mid: float):
@@ -1423,7 +1426,8 @@ def window_search(dm: DepthMap, base: tuple[float, float], prior_y: float, groun
         cs = float(dm.s_of(cj + (right - left) / 2))
     if room_h is not None:
         cy = float(dm.y_of(ci + (down - up) / 2))
-    size = _fit_size(base, (room_w, room_h))
+    k = max(WINDOW_MIN_FIT, _fit_scale(base, (room_w, room_h)))
+    size = (base[0] * k, base[1] * k)
     note = (
         f"window rms {rms * 1000:.1f} mm, recess border {proud:.2f}, room "
         f"{'-' if room_w is None else f'{room_w:.2f}'} x {'-' if room_h is None else f'{room_h:.2f}'}"
