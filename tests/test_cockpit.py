@@ -1059,7 +1059,6 @@ def test_pod_swept_speed_fov_hud_keepout():
     # (100 deg) with speed, pulling screen coordinates toward (0.5, 0.5). A pod sitting
     # right of the interior vehicle_brand_driving badge at rest sweeps through that badge
     # at ~73 deg: static in_hud/_quad_hits_hud miss it, swept checks catch it.
-    import numpy as np
 
     assert cockpit.DSF_SPEED_HFOV_DEG == 100.0
     # Point right of brand badge at rest (u=0.86, v=0.79): clear at 70 deg, hits badge at ~74 deg.
@@ -1068,18 +1067,146 @@ def test_pod_swept_speed_fov_hud_keepout():
     # Point well above the badge trajectory (u=0.90, v=0.66): clear across 70..100 deg.
     assert not bool(cockpit.in_hud_swept([0.90], [0.66])[0])
 
-    # Quad right of brand badge: misses static SAT, caught by swept SAT.
-    cu_sweep = np.array([0.85, 0.94, 0.94, 0.85])
-    cv_sweep = np.array([0.74, 0.74, 0.79, 0.79])
-    assert not displays._quad_hits_hud(cu_sweep, cv_sweep)
-    assert displays._quad_hits_hud_swept(cu_sweep, cv_sweep)
+    # With a fixed eye, the finite sweep reduces to the old scale interval.
+    camera = displays.PodCamera(advance=0)
+    quad = _pod_at_pixels(1100, 557, 1.0, half=6)
+    assert not displays._quad_hits_hud(*displays.project_uv(quad))
+    assert not displays._camera_clear(quad, camera, hud=True)
+    assert displays._camera_clear(_pod_at_pixels(1100, 450, 1.0, half=6), camera, hud=True)
 
-    # Quad high on right dash: clear across 70..100 deg at both 16:9 and vanilla 4:3.
-    cu_hi = np.array([0.85, 0.95, 0.95, 0.85])
-    cv_hi = np.array([0.60, 0.60, 0.68, 0.68])
-    assert not displays._quad_hits_hud_swept(cu_hi, cv_hi)
-    cv_43 = 0.5 + 0.75 * (cv_hi - 0.5)
-    assert not displays._quad_hits_hud_swept(cu_hi, cv_43)
+
+def _pod_at_pixels(x, y, depth, half=0.25):
+    """A small bezel specified on the 1280 x 720 rest canvas."""
+    import numpy as np
+
+    metres = depth * math.tan(math.radians(35)) / 640
+    return np.array(
+        [
+            ((x + dx - 640) * metres, (360 - y - dy) * metres, -depth)
+            for dx, dy in ((-half, -half), (half, -half), (half, half), (-half, half))
+        ]
+    )
+
+
+def test_pod_speed_viewport_and_near():
+    from dsfforza.formats.vo3d import VO3D
+
+    camera = displays.PodCamera.from_vo3d(VO3D(1, {436: 70, 540: 90, 542: 0.125}).build())
+    assert camera.speed == math.pi / 2 and camera.advance == 0.125
+    # At depth .35 the right edge clears tan(35)*.35 but not tan(45)*.225.
+    quad = _pod_at_pixels(1250, 380, 0.35)
+    assert displays._camera_clear(quad, displays.PodCamera(advance=0), hud=False)
+    assert not displays._camera_clear(quad, camera, hud=False)
+    assert displays._camera_clear(quad, displays.PodCamera(advance=0.125), hud=False)
+    # A point past the rest plane can cross the nearer full-speed plane as the eye advances.
+    near = displays.DSF_NEAR_BASE * displays.DSF_NEAR_FOV_SCALE / camera.speed
+    for offset in (-1e-6, 1e-6):
+        depth = near + camera.advance + offset
+        assert depth > cockpit.DSF_NEAR_CLIP
+        assert displays._camera_clear(_pod_at_pixels(640, 370, depth), camera, hud=False) == (offset > 0)
+    # Rest can also be the limiting endpoint. A narrower p436 moves the near plane out.
+    wide = displays.PodCamera(rest=math.radians(60), advance=0)
+    assert not displays._camera_clear(_pod_at_pixels(640, 370, 0.17), wide, hud=False)
+
+
+def test_pod_interior_speed_turnaround():
+    # Both endpoints are to the right of the badge. At s=.5 the corner turns
+    # around within the badge. A hull of just the two endpoint quads misses it.
+    camera = displays.PodCamera(advance=0.175)
+    quad = _pod_at_pixels(1070, 544, 0.42)
+    for s in (0, 0.5, 1):
+        u, v = displays.project_uv(
+            quad, hfov=camera.rest + s * (camera.speed - camera.rest), advance=s * camera.advance
+        )
+        assert displays._quad_hits_hud(u, v) == (s == 0.5)
+    assert not displays._camera_clear(quad, camera, hud=True)
+    assert displays._camera_clear(_pod_at_pixels(1090, 544, 0.42), camera, hud=True)
+
+
+def test_pod_four_three_badge():
+    quad = _pod_at_pixels(977, 600, 0.8)
+    u, v = displays.project_uv(quad)
+    assert not displays._quad_hits_hud(u, v)
+    u43, v43 = displays.project_uv(quad, aspect=4 / 3)
+    assert abs(u43.mean() * 1280 - 977) < 1e-10 and abs(v43.mean() * 720 - 540) < 1e-10
+    assert displays._quad_hits_hud(u43, v43)
+    assert not displays._camera_clear(quad, displays.PodCamera(), hud=True)
+
+
+def test_pod_speed_extrema_bound_all_intermediate_depths():
+    import numpy as np
+
+    s = np.linspace(0, 1, 1001)
+    for camera in (displays.PodCamera(), displays.PodCamera(speed=math.pi / 2, advance=0.125)):
+        for depth in (0.33, 0.42, 0.5, 0.9):
+            h = camera.rest + s * (camera.speed - camera.rest)
+            d = depth - s * camera.advance
+            widths = d * np.tan(h / 2)
+            assert min(widths[0], widths[-1]) == widths.min()
+            assert min((h * d)[0], (h * d)[-1]) == (h * d).min()
+            assert widths.max() <= camera.max_half_width(depth) + 1e-15
+            assert math.isclose(widths.max(), camera.max_half_width(depth), rel_tol=1e-6)
+
+
+def test_pod_lmp_speed_regressions():
+    # #505 merged FM4 survey in research/cockpit.md. Rest-eye centre xyz
+    # and screen width/height in mm, before and after, plus unchanged Panoz.
+    import numpy as np
+
+    def bezel(measurement):
+        x, y, z, w, h = np.array(measurement) / 1000
+        centre = np.array((x, y, z))
+        n = centre / np.linalg.norm(centre)
+        right = np.cross(n, (0, 1, 0))
+        right /= np.linalg.norm(right)
+        up = np.cross(right, n)
+        dx = right * (w / 2 + displays.POD_BEZEL)
+        dy = up * (h / 2 + displays.POD_BEZEL)
+        return np.array([centre + i * dx + j * dy for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+
+    cases = [
+        ("AST_007_AMRLola_09", 0.15, (211.68, -55.99, -349.62, 39.35, 21.17), (215.73, -68.05, -370.65, 32.55, 17.51)),
+        ("AST_6_AMRLola_11", 0.15, (210.63, -55.71, -347.87, 41.69, 21.91), (215.29, -67.91, -369.89, 33.65, 17.69)),
+        ("HON_33_Lola_11", 0.15, (171.51, -33.38, -294.68, 35.32, 34.60), (183.88, -45.00, -329.18, 25.26, 24.74)),
+        ("MAZ_16_B09_09", 0.175, (168.99, -28.37, -315.78, 48.86, 44.52), (161.16, -31.15, -346.70, 38.48, 35.07)),
+        ("MAZ_16_B09_10", 0.175, (159.40, -29.33, -326.46, 47.18, 42.99), (147.33, -22.16, -333.78, 35.49, 32.34)),
+    ]
+    fixed = displays.PodCamera(advance=0)
+    for car, advance, before, after in cases:
+        camera = displays.PodCamera(advance=advance)
+        assert displays._camera_clear(bezel(before), fixed, hud=True), car
+        assert not displays._camera_clear(bezel(before), camera, hud=False), car
+        assert displays._camera_clear(bezel(after), camera, hud=True), car
+    panoz = bezel((287.08, -130.49, -954.46, 96.86, 47.08))
+    assert displays._camera_clear(panoz, fixed, hud=True)
+    assert displays._camera_clear(panoz, displays.PodCamera(advance=0.175), hud=True)
+
+
+def test_pod_camera_from_host_or_synthesized_handling():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from dsfforza.build import handling_dsf, port_car
+    from dsfforza.formats.vo3d import VO3D
+
+    db = Path("merged.slt")
+    source = VO3D(1, {436: 70, 540: 90, 542: 0.125}).build()
+    with patch.object(handling_dsf, "synthesize_vo3d", return_value=({542: 0.15}, {})) as synth:
+        host = displays._pod_camera(source, "car")
+        assert host.advance == 0.125 and host.speed == math.pi / 2
+        synth.assert_not_called()
+        assert displays._pod_camera(db, "car") == displays.PodCamera.from_vo3d(VO3D(1, {542: 0.15}).build())
+        assert synth.call_args.args == ("car", [db])
+    # The host-free sports rig measures the cockpit before conversion. Reusing
+    # this cached fit must keep the same camera source, including on retries.
+    car = types.SimpleNamespace(name="car", scene=None, folder=Path("car"), sections=[])
+    fit = types.SimpleNamespace(wheel=None)
+    with (
+        patch.object(cockpit, "load_cockpit", return_value=[]),
+        patch.object(cockpit, "fit", return_value=fit) as measure,
+    ):
+        assert port_car._sport_roof_clearance(car, db) is None
+        assert measure.call_args.kwargs["pod_source"] == db
 
 
 def test_pod_horizon_bulkhead_and_exact_frustum_clearance():

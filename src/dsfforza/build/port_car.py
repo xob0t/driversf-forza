@@ -1480,7 +1480,7 @@ def _sport_roof_clearance(
 
     wheel_centre = wheel_axis = wheel_radius = None
     sections = car.scene.cockpit if car.scene is not None else cockpit.load_cockpit(car.folder, car.name) or []
-    fit_key = ("cockpit_fit", hd_dash)
+    fit_key = ("cockpit_fit", hd_dash, gamedb)
     cf = None
     if retry_cache is not None and fit_key in retry_cache:
         cached_fit = retry_cache[fit_key]
@@ -1495,6 +1495,7 @@ def _sport_roof_clearance(
                 folder=car.folder,
                 main_sections=car.sections,
                 hd_dash=hd_dash,
+                pod_source=gamedb,
                 rake_pose=car.scene.rake_pose if car.scene is not None else None,
             )
             if car.scene is not None:
@@ -1736,6 +1737,7 @@ def build_car(
             retry_cache=retry_cache,
             occupant_rig=host_rig,
             host_free_hierarchy=host_free_hierarchy,
+            pod_camera_db=gamedb if host_free and not args.no_handling and args.handling == "dsf" else None,
         )
         if args.damage:  # src/dsfforza/convert/damage/
             from dsfforza.convert import damage
