@@ -1976,8 +1976,8 @@ in `convert/cockpit/displays.py` (with new `convert/cockpit/arms.py`):
    dials, #633) is removed.
 2. **Straight-ahead camera and finite speed sweep (#505, confirmed-static).**
    - In `Driver.exe` 1.04, `0x005b6660..0x005b6792` computes the clamped speed
-     fraction using `p541 × [0x00de37a0]` (0.44701925). `0x005b8927..0x005b895f` smooths it into camera
-     `+0x4c8` using `+0x4d0/+0x4d4`. `0x005b89bc` loads that same value `s`
+     fraction using `p541 × [0x00de37a0]` (0.44701925). `0x005b8927..0x005b895f`
+     smooths it into camera `+0x4c8` using `+0x4d0/+0x4d4`. `0x005b89bc` loads that same value `s`
      into `xmm5` for both the FOV interpolation (`0x005b89d4..0x005b89eb`) and
      the eye displacement (`0x005b8a3e..0x005b8b06`). The latter subtracts the
      camera back axis (`+0x128`) times `[esi+0x34e8]` (`p542`), `xmm5` and
@@ -2161,7 +2161,16 @@ rises from 12.16 to 35.66 mm. At 16:9 both old Mazda bezels hit the HUD
 Both aspect sweeps now clear every HUD rectangle, with no 4:3 hit before.
 The separate Enhanced 4:3 mod scales horizontal FOV to 52.5° through 75°
 (213.904 mm near at rest). In both sets of placements it clips 19 screen
-faces at rest and 15 at full speed. It is outside the vanilla constraints.
+faces at rest and 15 at full speed. Re-solving with that extra projection
+reduced the angular size on 23 cars and forced `AUD_2_R10_08` into the
+under-HUD fallback, overlapping the vanilla 16:9 HUD at **both** endpoints.
+The shipped solver therefore checks only the two vanilla projections.
+
+**Confirmed-runtime, 16:9.** `AST_6_AMRLola_11` in DriverEye with HUD,
+Ocean runs `ocean-20261226-222746` and `ocean-20261226-223507`, held at
+0, 85 and 165 mph by the probe. At the highest setting the right edge of
+the original readout runs off screen. The revised readout and both banks
+of shift lights fit. At rest the smaller screen is visible in the same view.
 
 **Earlier fixed-eye projection survey, 703 non-stub cockpits (production merged FM4/DLC DB; 44 with
 `digital_gauge` on `steering_wheel`, 31 wheel-only requiring pods — including DLC
