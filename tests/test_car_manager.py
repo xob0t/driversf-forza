@@ -457,6 +457,68 @@ class ManagerTest(unittest.TestCase):
         self.assertIn(a, on_disk["cars"])
         self.assertEqual(m.verify(), [])
 
+    def test_failed_standalone_toggle_is_not_saved_by_the_next_edit(self):
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10"))
+        b = m.install(self.package("CAR_B_10"))
+        before = self.state_on_disk()
+        real_write = car_manager._write_text
+
+        def fail_lua(path, text):
+            if path == self.game / car_manager.LUA:
+                raise OSError("cannot write packages.lua")
+            real_write(path, text)
+
+        with mock.patch.object(car_manager, "_write_text", fail_lua), self.assertRaisesRegex(OSError, "packages.lua"):
+            m.set_enabled(a, enabled=False)
+
+        self.assertEqual(self.state_on_disk(), before)
+        self.assertEqual(m.state, before)
+        m.set_enabled(b, enabled=False)
+        self.assertTrue(self.state_on_disk()["cars"][a]["enabled"])
+        self.assertEqual(set(self.listed()), {before["ids"][a]})
+
+    def test_failed_standalone_reassign_is_not_saved_by_the_next_edit(self):
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10"))
+        b = m.install(self.package("CAR_B_10"))
+        before = self.state_on_disk()
+        archive(m.archive, [1, 2, 3, 4, 62])  # another mod now owns A's ID
+        with (
+            mock.patch.object(car_manager, "_write_text", side_effect=OSError("save failed")),
+            self.assertRaises(OSError),
+        ):
+            m.reassign(a)
+
+        self.assertEqual(self.state_on_disk(), before)
+        self.assertEqual(m.state, before)
+        m.set_enabled(b, enabled=False)
+        saved = self.state_on_disk()
+        self.assertEqual(saved["ids"], before["ids"])
+        self.assertEqual(saved["cars"][a], before["cars"][a])
+        self.assertEqual(set(self.listed()), {before["ids"][a]})
+
+    def test_failed_reassign_keeps_earlier_edits_in_default_batch(self):
+        m = self.manager()
+        a = m.install(self.package("CAR_A_10"))
+        b = m.install(self.package("CAR_B_10"))
+        before = self.state_on_disk()
+        archive(m.archive, [1, 2, 3, 4, 62])
+        with (
+            mock.patch.object(car_manager, "id_order", return_value=[]),
+            self.assertRaisesRegex(SystemExit, "no free model ID"),
+            m.batch(),
+        ):
+            m.set_enabled(b, enabled=False)
+            self.assertEqual(self.state_on_disk(), before)
+            m.reassign(a)
+
+        saved = self.state_on_disk()
+        self.assertEqual(saved["ids"], before["ids"])
+        self.assertEqual(saved["cars"][a], before["cars"][a])
+        self.assertFalse(saved["cars"][b]["enabled"])
+        self.assertEqual(m.state, saved)
+
     def test_interrupted_swap_is_recovered(self):
         """A swap that stopped after the installed folder went to <key>.old: the next install
         puts it back before staging, so a failing one leaves the car installed."""
