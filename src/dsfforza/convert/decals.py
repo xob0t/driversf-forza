@@ -23,6 +23,9 @@ _TEXC_OVERHEAD_BYTES = 80
 BODY = frozenset({"body", "body_2", "body_3"})
 TRIMS = frozenset({"weatherstrip", "race_kit_red", "cage", "engine", "dullplastic"})
 CUTOUT = frozenset({"badge", "badge2", "emblem", "stripe_badge", "brake_badge", "defrost_lines"})
+COCKPIT_CUTOUT = frozenset(
+    {"badge", "badge2", "cockpit_badge", "emblem", "stripe_badge", "brake_badge", "z_gauge_emissive_alpha"}
+)
 WHEEL = frozenset({"wheel_emblem", "wheel_emblem_v2"})
 EXTERIOR = BODY | TRIMS | CUTOUT
 PREFIX = "FORZA_Decal_"
@@ -73,6 +76,46 @@ def spec(tech: str, settings: dict) -> Spec:
     return Spec(
         0.5 if tech in CUTOUT | WHEEL else -1.0, (ink, paint, float(blend), float(finish)), gloss, (*tint, cube)
     )
+
+
+def cockpit_spec(tech: str, settings: dict, *, outside: bool) -> Spec:
+    """Shader parameters for alpha-tested cutouts in kind 1 (interior).
+
+    Outside sections (`hooda`, `a_pillar`, `mirrorL`/`R`, ...) reuse `spec(tech, settings)`
+    so emblems, badges, and stripes match kind 0/2 and pick up live garage paint.
+    Cabin sections (`interior`, `steering_wheel`, `seatL`/`R`) and FH4 `cockpit_badge`
+    layers sit alongside `_Interior` (GPCH 169, whose diffuse baseline is Forza's
+    `CABIN_BASE_PAINT_SCALE = 0.50`, `research/cockpit.md`):
+    - `cockpit_badge` / cabin `badge` (FH1 0xDB13C / FM4 0x3D050): `PaintScale = 0.5`,
+      `SpecularAmount = 0.17`, `SpecularPower = 20.0`, `FresnelScalar = 0.0`.
+    - `z_gauge_emissive_alpha` (`cockpit_gauge_emissive_alpha`, Normal.xml):
+      `CockpitPlasticPaintScale = 1.0`, `CockpitSpecularAmount2 = 0.13`,
+      `CockpitSpecularPower2 = 38.0`, `FresnelScalar = 0.0`.
+    """
+    if outside and tech in CUTOUT:
+        return spec(tech, settings)
+    from dsfforza.convert.cockpit.geometry import CABIN_BASE_PAINT_SCALE
+    from dsfforza.convert.dsf_materials import GLOSS_SPECULAR_SCALE
+
+    if tech == "z_gauge_emissive_alpha":
+        p = settings.get("cockpit_gauge_emissive_alpha", settings.get(tech, {}))
+        ink = float(p.get("CockpitPlasticPaintScale", 1.0))
+        gloss = (
+            float(p.get("CockpitSpecularAmount2", 0.13)) * GLOSS_SPECULAR_SCALE,
+            float(p.get("CockpitSpecularPower2", 38.0)),
+            0.0,
+            0.0,
+        )
+        return Spec(0.5, (ink, 1.0, 0.0, 0.0), gloss, (1.0, 1.0, 1.0, 0.0))
+    p = settings.get("cockpit_badge", settings.get(tech, {}))
+    ink = float(p.get("PaintScale", CABIN_BASE_PAINT_SCALE)) / CABIN_BASE_PAINT_SCALE
+    gloss = (
+        float(p.get("SpecularAmount", 0.17)) * GLOSS_SPECULAR_SCALE,
+        float(p.get("SpecularPower", 20.0)),
+        0.0,
+        0.0,
+    )
+    return Spec(0.5, (ink, 1.0, 0.0, 0.0), gloss, (1.0, 1.0, 1.0, 0.0))
 
 
 def source_uv(section, sub):
@@ -945,3 +988,376 @@ def _restore_mips(textures, stacks, overflow):
             stacks[name].pop()
             if not stacks[name]:
                 candidates.remove(name)
+
+
+# --- kind 1 (interior) alpha-tested decals ----------------------------------------------
+
+
+@dataclass
+class CockpitAtlasLayout:
+    """1:1 block-aligned UV layout for one kind-1 decal family, supporting both unculled
+    and lazily-culled ChaseCabin subsections without pre-indexed triangle tables."""
+
+    src_size: tuple[int, int]
+    dst_size: tuple[int, int]
+    rects: list | None  # [(orig, sz, pos), ...] or None for full-atlas identity
+    summed_128: np.ndarray | None = None
+    alpha_128: np.ndarray | None = None
+    wrapped: bool = False
+    _core: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
+    _pad: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
+    _delta: np.ndarray | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.rects:
+            return
+        orig = np.array([r[0] for r in self.rects], dtype=np.float64)
+        sz = np.array([r[1] for r in self.rects], dtype=np.float64)
+        pos = np.array([r[2] for r in self.rects], dtype=np.float64)
+        self._core = (orig[:, 0] + 4.0, orig[:, 1] + 4.0, orig[:, 0] + sz[:, 0] - 4.0, orig[:, 1] + sz[:, 1] - 4.0)
+        self._pad = (orig[:, 0], orig[:, 1], orig[:, 0] + sz[:, 0], orig[:, 1] + sz[:, 1])
+        self._delta = pos - orig
+
+    def _map_kept_uvs(self, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray | None, tuple]:
+        if not self.rects or self._core is None or self._pad is None or self._delta is None:
+            return uv, None, ("decal",)
+        w, h = self.src_size
+        dst_w, dst_h = self.dst_size
+        if self.wrapped:
+            lo, hi = uv.min(axis=1), uv.max(axis=1)
+            uv_s = uv - np.floor(0.5 * (lo + hi))[:, None, :]
+        else:
+            uv_s = uv
+        u_px, v_px = uv_s[:, :, 0] * w, uv_s[:, :, 1] * h
+        u_lo, u_hi = u_px.min(axis=1), u_px.max(axis=1)
+        v_lo, v_hi = v_px.min(axis=1), v_px.max(axis=1)
+        cx0, cy0, cx1, cy1 = self._core
+        eps = 1e-4
+        hits = (
+            (u_lo[:, None] >= cx0 - eps)
+            & (u_hi[:, None] <= cx1 + eps)
+            & (v_lo[:, None] >= cy0 - eps)
+            & (v_hi[:, None] <= cy1 + eps)
+        )
+        matched = hits.any(axis=1)
+        idx = hits.argmax(axis=1)
+        if not matched.all():
+            px0, py0, px1, py1 = self._pad
+            miss = np.flatnonzero(~matched)
+            phits = (
+                (u_lo[miss, None] >= px0 - eps)
+                & (u_hi[miss, None] <= px1 + eps)
+                & (v_lo[miss, None] >= py0 - eps)
+                & (v_hi[miss, None] <= py1 + eps)
+            )
+            idx[miss] = phits.argmax(axis=1)
+        deltas = self._delta[idx]
+        mapped = (uv_s * (w, h) + deltas[:, None, :]) / (dst_w, dst_h)
+        offsets = np.rint(mapped[:, 0] * (dst_w, dst_h) - uv[:, 0] * (w, h)).astype(np.int32)
+        if (offsets == offsets[0]).all():
+            if len(self.rects) == 1 and not self.wrapped:
+                return mapped, None, ("decal",)
+            return mapped, None, ((int(offsets[0, 0]), int(offsets[0, 1])),)
+        uniq, inv = np.unique(offsets, axis=0, return_inverse=True)
+        return mapped, inv.reshape(-1).astype(np.int32), tuple(map(tuple, uniq.tolist()))
+
+    def map_batch(
+        self, raw_uv0: np.ndarray, uv_transform: tuple
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, tuple]:
+        xo, xs, yo, ys = uv_transform[:4]
+        uv = raw_uv0 * (xs, ys) + (xo, yo)
+        keep_mask = None
+        if self.summed_128 is not None:
+            keep = paint_mask(uv, self.summed_128, self.alpha_128)
+            if not keep.any():
+                return keep, None, None, ("decal",)
+            if not keep.all():
+                keep_mask = keep
+                uv = uv[keep]
+        mapped, tag_ids, tags = self._map_kept_uvs(uv)
+        return keep_mask, mapped, tag_ids, tags
+
+    def map_single(self, raw_uvs, uv_transform: tuple) -> tuple[list[tuple[float, float]] | None, object]:
+        raw = np.asarray(raw_uvs, dtype=np.float64).reshape(1, -1, 2)
+        keep, mapped, tag_ids, tags = self.map_batch(raw, uv_transform)
+        if keep is not None and not keep[0]:
+            return None, "drop"
+        tag = tags[0] if tag_ids is None else tags[int(tag_ids[0])]
+        return [tuple(p) for p in mapped[0].tolist()], tag
+
+
+@dataclass
+class CockpitDecalPlan:
+    routes: dict[int, Route] = field(default_factory=dict)
+    sub_info: dict[int, tuple[str, str]] = field(default_factory=dict)  # id(sub) -> (mat_name, family)
+    empty_subs: set[int] = field(default_factory=set)
+    routed_keys: set[tuple[str, str]] = field(default_factory=set)  # (section.name, tech_lower)
+    textures: dict[str, bytes] = field(default_factory=dict)
+    min_bytes: dict[str, int] = field(default_factory=dict)
+    layouts: dict[str, CockpitAtlasLayout] = field(default_factory=dict)
+    materials: dict[str, tuple[str, Spec]] = field(default_factory=dict)
+    triangles: dict[str, int] = field(default_factory=dict)
+
+    def report(self, mips_skipped: dict[str, int] | None = None, final_bytes: dict[str, int] | None = None) -> dict:
+        out: dict = {
+            "materials": sorted(self.materials),
+            "triangles": dict(self.triangles),
+            "bytes": dict(final_bytes) if final_bytes is not None else {k: len(v) for k, v in self.textures.items()},
+        }
+        if mips_skipped:
+            out["mips_skipped"] = dict(mips_skipped)
+        return out
+
+
+def _cockpit_source_path(folder, family: str, *, lod0: bool, main_nodamage_family: str | None):
+    if fm.decoded_atlas(folder) is not None:
+        return None, True
+    use_lod0 = lod0 and family != main_nodamage_family
+    base_fam = fm.base_family(family)
+    try:
+        return fm.texture_path(folder, base_fam, lod0=use_lod0), False
+    except FileNotFoundError:
+        return None, False
+
+
+def _pack_cockpit_family(
+    folder,
+    family: str,
+    image: np.ndarray,
+    uvs: np.ndarray,
+    summed_128: np.ndarray,
+    alpha_128: np.ndarray,
+    *,
+    lod0: bool,
+    main_nodamage_family: str | None,
+) -> tuple[bytes, int, CockpitAtlasLayout]:
+    """Pack one kind-1 decal family into 1:1 block-aligned DXT5 with sRGB dwCaps 0x8000.
+
+    FM4/FH1 `.xds` sources convert Xenos PWL RGB to DSF sRGB and copy the original BC3
+    alpha blocks verbatim at mip zero. FH4 `scene_atlas` buffers are already sRGB.
+    """
+    path, is_srgb = _cockpit_source_path(folder, family, lod0=lod0, main_nodamage_family=main_nodamage_family)
+    h, w = image.shape[:2]
+    layout = None
+    if w & (w - 1) or h & (h - 1):
+        width, height = 1 << (w - 1).bit_length(), 1 << (h - 1).bit_length()
+        x = ((np.arange(width) + 0.5) * w / width).astype(int)
+        y = ((np.arange(height) + 0.5) * h / height).astype(int)
+        image = image[y[:, None], x]
+        w, h = width, height
+    else:
+        layout = _layout(uvs, w, h)
+    if layout is None:
+        width, height, rects, layout_rects = w, h, [((0, 0), (w, h), (0, 0))], None
+    else:
+        width, height, _, rects = layout
+        layout_rects = rects
+    rgba = np.zeros((height, width, 4), np.uint8)
+    src = None
+    if path is not None:
+        blocks, sw, sh, fmt = _untiled(path)
+        if fmt == b"DXT5" and (sw, sh) == (w, h):
+            src = np.frombuffer(blocks, np.uint8).reshape(h // 4, w // 4, 16)
+    for (x, y), (dx, dy), (u, v) in rects:
+        if x >= 0 and x + dx <= w and y >= 0 and y + dy <= h:
+            rgba[v : v + dy, u : u + dx] = image[y : y + dy, x : x + dx]
+        else:
+            rgba[v : v + dy, u : u + dx] = image[np.arange(y, y + dy)[:, None] % h, np.arange(x, x + dx) % w]
+    if not is_srgb:
+        rgba[:, :, :3] = ls.PWL_TO_SRGB_LUT[rgba[:, :, :3]]
+    overwrite_mip0_alpha = src is not None
+    data = bytearray(dds.dds_file(rgba, width, height, fourcc=b"DXT5", skip_mip0_alpha=overwrite_mip0_alpha))
+    struct.pack_into("<I", data, 108, struct.unpack_from("<I", data, 108)[0] | 0x8000)
+    if src is not None:
+        dst = np.frombuffer(data, np.uint8, width * height, 128).reshape(height // 4, width // 4, 16)
+        for (x, y), (dx, dy), (u, v) in rects:
+            dst[v // 4 : (v + dy) // 4, u // 4 : (u + dx) // 4, :8] = src[
+                np.arange(y // 4, (y + dy) // 4)[:, None] % (h // 4),
+                np.arange(x // 4, (x + dx) // 4) % (w // 4),
+                :8,
+            ]
+    _, min_sz = _dds_sizes(width, height, opaque=False)
+    wrapped = bool(layout_rects is not None and not ((uvs >= 0.0).all() and (uvs <= 1.0).all()))
+    atlas_layout = CockpitAtlasLayout(
+        (w, h), (width, height), layout_rects, summed_128=summed_128, alpha_128=alpha_128, wrapped=wrapped
+    )
+    return bytes(data), min_sz, atlas_layout
+
+
+def _classify_cockpit_sub(classifier, name: str, section_name: str):
+    if getattr(classifier, "section_aware", False):
+        return classifier(name, section_name)
+    return classifier(name)
+
+
+def _cockpit_mat_name(tech: str, family: str, *, is_out: bool, main_nodamage_family: str | None) -> str:
+    if is_out and tech in CUTOUT and family != fm.INTERIOR:
+        name = tech
+    elif family == fm.INTERIOR:
+        name = f"cabin_{tech}"
+    else:
+        name = f"ext_{tech}"
+    return f"main_{name}" if family == main_nodamage_family else name
+
+
+def _cockpit_family_image(atlases, images: dict, family: str):
+    cached = images.get(family)
+    if cached is not None:
+        return cached
+    try:
+        w, h, raw = atlases.get(family)
+    except FileNotFoundError:
+        return None
+    img = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+    alpha_128 = img[:, :, 3] >= 128
+    summed_128 = np.pad(alpha_128, ((1, 0), (1, 0))).cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+    cached = (img, summed_128, alpha_128)
+    images[family] = cached
+    return cached
+
+
+def _iter_cockpit_cutouts(sections, *, classifier, outside):
+    from dsfforza.convert.cockpit.geometry import FORCE_FLAT
+
+    seen: set[int] = set()
+    for section in sections:
+        if getattr(section, "flat", False):
+            continue
+        is_out = bool(outside(section))
+        for sub in section.subsections:
+            sid = id(sub)
+            if sub.lod != 0 or sid in seen:
+                continue
+            seen.add(sid)
+            tech = sub.material.lower()
+            if tech not in COCKPIT_CUTOUT or FORCE_FLAT.match(sub.material):
+                continue
+            role, family = _classify_cockpit_sub(classifier, sub.material, section.name)
+            if role == fm.SKIP or family is None or not len(carbin.sub_tri_array(sub)):
+                continue
+            uv = source_uv(section, sub)
+            if np.isfinite(uv).all():
+                yield section, sub, sid, tech, family, is_out, uv
+
+
+def plan_cockpit(
+    folder,
+    sections,
+    *,
+    atlases,
+    classifier,
+    outside,
+    settings: dict,
+    lod0: bool = True,
+    main_nodamage_family: str | None = None,
+    encode: bool = True,
+) -> CockpitDecalPlan:
+    """Plan `FORZA_Decal_LOD1` (`clip(t.a - 0.5)`) routes and 1:1 DXT5 textures for
+    alpha-tested cockpit and outside-in-cockpit subsections (kind 1 + chase cabin)."""
+    result = CockpitDecalPlan()
+    images: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    fam_uvs: dict[str, list[np.ndarray]] = {}
+    for section, _sub, sid, tech, family, is_out, uv in _iter_cockpit_cutouts(
+        sections, classifier=classifier, outside=outside
+    ):
+        cached = _cockpit_family_image(atlases, images, family)
+        if cached is None:
+            continue
+        _img, summed_128, alpha_128 = cached
+        keep = paint_mask(uv, summed_128, alpha_128)
+        result.routed_keys.add((section.name, tech))
+        if not keep.any():
+            result.empty_subs.add(sid)
+            continue
+        mat_name = _cockpit_mat_name(tech, family, is_out=is_out, main_nodamage_family=main_nodamage_family)
+        if mat_name not in result.materials:
+            result.materials[mat_name] = (family, cockpit_spec(tech, settings, outside=is_out))
+        fam_uvs.setdefault(family, []).append(uv[keep])
+        result.routes[sid] = Route(mat_name, uv, keep, lod=0)
+        result.sub_info[sid] = (mat_name, family)
+        result.triangles[mat_name] = result.triangles.get(mat_name, 0) + int(keep.sum())
+    if encode:
+        for family, chunks in fam_uvs.items():
+            img, summed_128, alpha_128 = images[family]
+            blob, min_sz, atlas_layout = _pack_cockpit_family(
+                folder,
+                family,
+                img,
+                np.concatenate(chunks, axis=0),
+                summed_128,
+                alpha_128,
+                lod0=lod0,
+                main_nodamage_family=main_nodamage_family,
+            )
+            result.textures[family] = blob
+            result.min_bytes[family] = min_sz
+            result.layouts[family] = atlas_layout
+    return result
+
+
+def install_cockpit(
+    stream,
+    drsp,
+    template,
+    data: CockpitDecalPlan,
+    seed: bytes,
+    *,
+    tex_template=None,
+) -> tuple[dict[str, bytes], dict[str, bytes], dict[bytes, tuple[int, int]]]:
+    """Install kind-1 decal TEXC (`seed[3] ^ 0x74`) and `FORZA_Decal_LOD1` MACO
+    (`seed[3] ^ 0x75`, stride 32, MODL flag 5) entries into kind 1's DRSP."""
+    from dsfforza.convert import dsf_materials as dm
+
+    if not data.materials:
+        return {}, {}, {}
+
+    def uid(namespace: int, index: int) -> bytes:
+        return dm.gloss_uid(seed[:3] + bytes([seed[3] ^ namespace]), index)
+
+    tex_tpl = tex_template if tex_template is not None else child(drsp, "TEXC")
+    tex_uids: dict[str, bytes] = {}
+    for i, (family, blob) in enumerate(data.textures.items()):
+        t_uid = tex_uids[family] = uid(0x74, i)
+        dm._upsert_drsp_entry(drsp, stream, "TEXC", "UIDC", t_uid, dm.texture_entry(tex_tpl, blob, t_uid))
+    mat_uids: dict[str, bytes] = {}
+    mat_layout: dict[bytes, tuple[int, int]] = {}
+    for i, (name, (family, s)) in enumerate(data.materials.items()):
+        m_uid = mat_uids[name] = uid(0x75, i)
+        maco = _maco(stream, template, m_uid, name, tex_uids[family], s, True)
+        dm._upsert_drsp_entry(drsp, stream, "MACO", "MAHE", m_uid, maco)
+        mat_layout[m_uid] = (32, 5)
+    return mat_uids, tex_uids, mat_layout
+
+
+def fit_cockpit(drsp, tex_uids: dict[str, bytes], is_over, log) -> tuple[dict[str, int], dict[str, int]]:
+    """Shed top mips on kind-1 decal textures before decimating cockpit geometry when
+    kind 1 exceeds `mdxn_limit` or `read_limit`. Keeps at least one mip level."""
+    if not tex_uids or not is_over():
+        return {}, {}
+    names = {uid: fam for fam, uid in tex_uids.items()}
+    textures = {
+        names[e.payload]: child(t, "DXTC")
+        for t in drsp.children
+        if t.tag == "TEXC" and (e := child(t, "UIDC")).payload in names
+    }
+    stacks: dict[str, list[bytes]] = {name: [] for name in textures}
+    while is_over():
+        choices = [
+            (len(t.payload), name) for name, t in textures.items() if struct.unpack_from("<I", t.payload, 28)[0] > 1
+        ]
+        if not choices:
+            break
+        _, name = max(choices)
+        tex = textures[name]
+        stacks[name].append(tex.payload)
+        tex.payload = _next_mip(tex.payload)
+    _restore_mips(textures, stacks, is_over)
+    skipped: dict[str, int] = {}
+    for name, history in stacks.items():
+        if not history:
+            continue
+        h, w = struct.unpack_from("<II", history[0], 12)
+        height, width = struct.unpack_from("<II", textures[name].payload, 12)
+        skipped[name] = len(history)
+        log(f"interior decals: {name} {w}x{h} -> {width}x{height} to fit interior spool")
+    return skipped, {name: len(t.payload) for name, t in textures.items()}
