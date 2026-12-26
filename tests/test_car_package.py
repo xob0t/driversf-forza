@@ -1,8 +1,10 @@
 """car_package: a per-car package for dsfcars.asi [archive] packages (synthetic files, no game data)."""
 
+import io
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from dsfforza.build import car_package
@@ -53,6 +55,16 @@ class CarPackageTest(unittest.TestCase):
             vsct = f.read(root.entries[3].size)
         self.assertEqual(len(vsct), 3 * VSCT_RECORD.size)
         self.assertEqual({struct.unpack_from("<H", vsct, i * VSCT_RECORD.size)[0] for i in range(3)}, {205})
+
+    def test_show_reports_id_and_vsct_for_both_package_formats(self):
+        out = self.tmp / "car.sp"
+        for mode in ("off", "deflate"):
+            with self.subTest(mode=mode):
+                car_package.make(self.chnk, 700, 205, self.dsf, out, compression=mode)
+                with redirect_stdout(io.StringIO()) as output:
+                    car_package.show(out)
+                self.assertIn("id 700", output.getvalue())
+                self.assertIn("3: VSCT", output.getvalue())
 
     def test_list(self):
         cars = self.tmp / "game" / "dsfcars" / "cars"
