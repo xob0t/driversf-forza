@@ -1007,7 +1007,7 @@ def _coarse_wipe_bins(
     inv_d2 = np.where(ch_crop, 1.0 / np.maximum(d2_crop, 1e-6), 0.0)
 
     bin_idx = np.full((bh, bw), n_coarse - 1, np.int32)
-    crossed = np.zeros((bh, bw), bool)
+    prev_hi = np.zeros((bh, bw), bool)
     prev_a = np.zeros((bh, bw), np.float32)
     err_sum = 0.0
     ever_count = int(ever.sum())
@@ -1036,10 +1036,11 @@ def _coarse_wipe_bins(
         prev_a[oy0:oy1, ox0:ox1] = mono
         recon = b_crop[oy0:oy1, ox0:ox1] + mono[..., None] * d_crop[oy0:oy1, ox0:ox1]
         err_sum += float(np.max(np.abs(cur_sub - recon), axis=-1)[sub_ch].sum())
-        newly = sub_ch & (~crossed[oy0:oy1, ox0:ox1]) & (alpha >= 0.5)
-        if newly.any():
-            bin_idx[oy0:oy1, ox0:ox1][newly] = k - 1
-            crossed[oy0:oy1, ox0:ox1] |= newly
+        hi = sub_ch & (alpha >= 0.5)
+        rise = hi & (~prev_hi[oy0:oy1, ox0:ox1])
+        if rise.any():
+            bin_idx[oy0:oy1, ox0:ox1][rise] = k - 1
+        prev_hi[oy0:oy1, ox0:ox1] = hi
 
     if err_sum / max(1, ever_count * n_coarse) >= EDRAM_LSB:
         return None
@@ -1054,15 +1055,18 @@ def _validate_wipe_thresholds(
     ch_crop: np.ndarray,
     t_act: np.ndarray,
     ever: np.ndarray,
+    bin_idx: np.ndarray | None = None,
 ) -> bool:
     """Validate the actual quantized shader step w = saturate((p - q/255)*255 + 1) against `crops`.
 
-    Rejects unless:
-    - Mean quantized EDRAM error across all ever-changing shown pixels & coarse frames < EDRAM_LSB (1/255
-      of Xbox 360 COLOR_FORMAT_8_8_8_8 EDRAM 0x18280186) — rejects gradual fades and non-step ramps.
-    - Every frame's mean off-edge error (outside the shader's 1-LSB quantization ramp |p - q| <= 1/255,
-      including all returning pixels) is < EDRAM_LSB and no off-edge pixel exceeds the 8-bit step
-      half-scale bound (255 / 2 = 127.5) — rejects single-frame pulses and non-monotonic spikes.
+    Uses only the hardware quantization unit `EDRAM_LSB = 1.0` (1 LSB of Xbox 360
+    COLOR_FORMAT_8_8_8_8 EDRAM 0x18280186, #813) and the shader's exact transition window:
+    - Overall mean quantized EDRAM error across all ever-changing shown pixels and coarse frames
+      must be < EDRAM_LSB (rejects gradual fades and non-step ramps).
+    - Every off-edge pixel (strictly outside its own coarse transition step `k == bin_idx + 1` and
+      the shader's ramp + quantization window `|p - (q - 0.5/255)| <= 1.5/255`, including all
+      returning pixels in `ever & ~changed`) must match the shader within `<= EDRAM_LSB` (rejects
+      any non-monotonic transient or flash regardless of image size).
     """
     n_coarse = len(crops)
     bx0, bx1, by0, by1 = box_rel
@@ -1074,13 +1078,16 @@ def _validate_wipe_thresholds(
         return False
 
     err_sum = 0.0
-    half_scale = 255.0 / 2.0
     for k, (dirty, crop_u8) in enumerate(crops, start=1):
         if crop_u8 is None:
             continue
         p = (k / n_coarse) * (WIPE_LEVELS / 255.0)
         w = np.clip((p - q) * 255.0 + 1.0, 0.0, 1.0)
-        near_edge = np.abs(p - q) <= (1.0 / 255.0)
+        # Shader ramp [q-1, q] has half-width 0.5/255 around q-0.5/255; add 0.5/255 for q
+        # rounding and 0.5/256 for 256-bin bisection -> 1.5/255 total half-width.
+        near_edge = np.abs(p - (q - 0.5 / 255.0)) <= (1.5 / 255.0)
+        if bin_idx is not None:
+            near_edge |= bin_idx == (k - 1)
         cx0, cx1, cy0, cy1 = dirty
         sub_c = crop_u8.astype(np.float32)
         recon = b_f[cy0:cy1, cx0:cx1].copy()
@@ -1099,7 +1106,7 @@ def _validate_wipe_thresholds(
             err_sum += float(err[ev_sub].sum())
         if off_edge.any():
             off_vals = err[off_edge]
-            if float(off_vals.max()) > half_scale or float(off_vals.sum()) / ever_count >= EDRAM_LSB:
+            if float(off_vals.max()) > EDRAM_LSB or float(off_vals.mean()) >= EDRAM_LSB:
                 return False
     return err_sum / (ever_count * n_coarse) < EDRAM_LSB
 
@@ -1236,7 +1243,7 @@ def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers,
         t_act = _refine_wipe_thresholds(
             dash, comp, sub_view, coarse_fr[0], pref, suff, keep, ch_crop, b_crop, d_crop, inv_d2, bin_idx
         )
-        if not _validate_wipe_thresholds(crops, base_u8, full_u8, (bx0, bx1, by0, by1), ch_crop, t_act, ever):
+        if not _validate_wipe_thresholds(crops, base_u8, full_u8, (bx0, bx1, by0, by1), ch_crop, t_act, ever, bin_idx):
             return
         full_rgba = np.empty((by1 - by0, bx1 - bx0, 4), np.uint8)
         full_rgba[:, :, :3] = full_u8[by0:by1, bx0:bx1]

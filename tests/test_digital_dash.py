@@ -2235,9 +2235,58 @@ def test_wipe_rejects_single_frame_pulse_among_32_pixels():
         crops.append(((0, w, 0, h), img))
     coarse = dt._coarse_wipe_bins(crops, base, full, shown)
     assert coarse is not None
-    box_rel, ch_crop, _, _, _, _, ever = coarse
+    box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
     t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
-    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
+
+
+def test_wipe_rejects_returning_flash_among_transitioning_pixels():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 127 transitioning pixels + 1 returning pixel flashing by 107 levels at frame 8.
+    # The true off-edge mean (denominator = off-edge pixel count = 1) is 107.0, not 107/128.
+    h, w = 8, 16  # 128 pixels
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.full((h, w, 3), 255, np.uint8)
+    full[7, 15] = 0  # 1 returning pixel; 127 changing pixels
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = []
+    for k in range(1, n + 1):
+        img = full.copy() if k >= 8 else base.copy()
+        if k == 8:
+            img[7, 15] = 107
+        crops.append(((0, w, 0, h), img))
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
+    t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
+
+
+def test_wipe_rejects_127_level_transient_among_128_pixels():
+    from dsfforza.convert import dash_tracks as dt
+
+    # 127 step-wiping pixels (transition at frame 8) + 1 returning pixel flashing by 127 levels
+    # at frame 4 (all 128 pixels off-edge at frame 4 -> L1 mean 127/128 = 0.992 < 1.0, yet
+    # strict EDRAM_LSB off-edge bound rejects the 127-level non-monotonic transient).
+    h, w = 8, 16  # 128 pixels
+    base = np.zeros((h, w, 3), np.uint8)
+    full = np.full((h, w, 3), 255, np.uint8)
+    full[7, 15] = 0
+    shown = np.ones((h, w), bool)
+    n = dt.WIPE_COARSE_STEPS
+    crops = []
+    for k in range(1, n + 1):
+        img = full.copy() if k >= 8 else base.copy()
+        if k == 4:
+            img[7, 15] = 127
+        crops.append(((0, w, 0, h), img))
+    coarse = dt._coarse_wipe_bins(crops, base, full, shown)
+    assert coarse is not None
+    box_rel, ch_crop, _, _, _, bin_idx, ever = coarse
+    t_act = np.full(ch_crop.shape, 7.5 / n, np.float32)
+    assert not dt._validate_wipe_thresholds(crops, base, full, box_rel, ch_crop, t_act, ever, bin_idx)
 
 
 def test_dash_shader_bind_selects_v1_v2_vs_v3_wipe_uid():
