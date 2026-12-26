@@ -744,13 +744,6 @@ class Dash:
         for c, kind in self.behaviours.items():
             if kind == "COCKPIT_LIGHT":
                 self.set_slide(c, "ON" if lights else "OFF")
-        for ci, sls in self.slides.items():
-            if ci in self.behaviours or ci == 0:
-                continue
-            si = 1 if len(sls) > 1 else 0
-            s = sls[si]
-            if s["mode"] == 0 and s["dur"] > 0:
-                self.comp_state[ci] = (si, flash_ms % s["dur"])
         sl = self.bound("METER_SHIFT_LIGHTS")
         if sl is not None and self.behaviours.get(sl) == "SHIFT_LIGHTS":
             # Confirmed-static (FM4 CDigitalGauge::Update 0x82369a38..0x82369a88 + CShiftLights::SetProgress

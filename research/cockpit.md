@@ -3126,7 +3126,7 @@ stubs, 11 missing tick tables) and confirmed-runtime on VM 2
    #287 (HUD/pod sizing & Panoz LMP), #431 (Taurus SHO `blur_lip` chase wheel),
    #505–#508 (fitted-rule audit items), #547 (DSF Enhanced FOV scalar).
 
-## Digital dash tracks: BGF action flags, shift lights, nested flash, and mixed meters (#506 PR A)
+## Digital dash tracks: BGF action flags, shift lights, static nested sub-components, and mixed meters (#506 PR A)
 
 Confirmed-static across all **416/416** cached FM4 + FH1 `.bgf` scenes (zero
 shader ABI change to `FORZA_Dashboard` / `FORZA_Dashboard2K`):
@@ -3146,55 +3146,47 @@ shader ABI change to `FORZA_Dashboard` / `FORZA_Dashboard2K`):
    `fm4/POR_17_962C_87` (where `len(tracks) == 6` and event action indices reach
    `11`) and binding unrelated tracks on 100 scenes with events. Separating
    `kind == 0` into `entry["tracks"]` and `kind == 1` into `entry["actions"]`
-   (plus guarding `on == 1`) brings loadable scenes from **414/416 -> 416/416**
-   (0 crashes).
-2. **`METER_SHIFT_LIGHTS` native coverage `116 -> 119/119` (100%):**
+   (raising `ValueError` on unexpected kinds, plus guarding `on == 1`) brings
+   loadable scenes from **414/416 -> 416/416** (0 crashes).
+2. **`METER_SHIFT_LIGHTS` exact native coverage `116 -> 117/119`:**
    - **Inactive slide entry (`fm4/SUZ_1_SX4_11`):** `Rectangle_RED2` has
      `active == 0` on `PROGRESS` and `active == 1` (with its transform) only on
      `FLASH`. Treating `active == 0` as constant `opacity = 0` on that slide and
-     extracting its layer and foreground on its active slide (`FLASH`) moves
-     `SUZ_1_SX4_11` onto native `FORZA_Dashboard` (`max EDRAM diff <= 1.60/255`
-     across `0%..100%` + `flash`).
-   - **Synchronized `opacity` + `diffuse.r/g/b` ramps with static `FLASH` hold
-     (`fm4/WIE_GTMF5_10`, `fm4/WIE_GTMF5_11`):** `PROGRESS` ramps core lights
-     (`opacity` `20 -> 70`, `diffuse` `(238,9,30) -> (255,228,9)`) and paired
-     overlapping bottom-glow quads (`opacity` `0 -> 50`) on the identical 2-key
-     linear ramp per light; `FLASH` holds the final values via static slide
-     properties (0 tracks). Allowing `_colour_tracks` to match synchronized
-     `opacity` + `diffuse.r/g/b` ramps and static `FLASH` holds, and merging
-     overlapping models that share the byte-identical packed `Track` curve into
-     one disjoint composite layer per light (6 layers), moves both cars to
-     native `FORZA_Dashboard` with **`0.00/255` max EDRAM diff** across
-     `[0%, 25%, 50%, 75%, 90%, 95%, 100%, flash]`.
-3. **Nested `e.type == 7` sub-components & per-element extraction on mixed meters:**
-   - Nested `e.type == 7` sub-components inside `METER_TACH` fall into two
-     data-derived cases: static-child opacity gates (`CHE_4_CorvetteZR1_11`,
-     `POR_26_GT1_98`: parent `PROGRESS` curve scaled by descendant static
-     opacity -> exact `tach_max` `Track`) and looping `mode == 0` flash shutters
-     (`AUD_3_R18TDI_11`, `MCL_59_MP412C_11`, `MER_35_SLSAMG_11`,
-     `AST_009_AMROne_11`, `FER_62_F458_11`, and the 10 MFD cars: parent `0 -> 100`
-     gate + `Slide1` `mode == 0` looping opacity -> `Track(progress=0,
-     flash=scaled_loop, tach_max=0)`). Combined with allowing opacity + colour
-     models in the same meter (`MER_35_SLSAMG_11`: 74 colour ticks + 6 opacity
-     LEDs + 1 `Flashing` shutter = 81 layers), full-native `METER_TACH` rises
-     from **13/115 -> 18/115**.
-   - On mixed meters that retain transform-animated bars, per-element extraction
-     moves opacity and nested-flash LEDs whose layer boxes have zero overlap
-     with the fallback bar's changed pixels (`_fallback_changed_mask`) into
-     `layers.elements` without adding `METER_TACH` to `layers.meters`, moving
-     **13 mixed meters** (`fm4/AST_009_AMROne_11`, `fm4/FER_62_F458_11`, 10 MFD
-     cars, and `fh1/AST_V12Zagato_12`) onto native LEDs with **0
-     `bar_layer_overlaps`** while automatically leaving overlapping overlays
-     (`HON_S2000_03`, `LEX_LFA_10`, `VIP_Viper_13`) on the fallback path.
-   - Offline EDRAM pixel verification across all **21/21** newly moved or
-     partially extracted scenes confirms `<= 1.60/255` max EDRAM diff across
-     `[0%, 25%, 50%, 75%, 90%, 95%, 100%]` and `<= 1.00/255` at mid-flash.
-   - Paired 7-car build (`out/before` at `07382dc4` vs `out/after`, `--jobs 1`)
-     and `render_compare diff` (`out/rc/dash-tracks-506`): 7/7 lint ok;
-     control `FER_458Challenge_11` unchanged; `NIS_32_R390GT1_98` recovered from
-     `IndexError` crash to full live digital dash (`1.498 -> 1.368`);
-     `POR_26_GT1_98` moved from 24 sampled bars to 32 native tracks (`0.12 -> 0`);
-     `SUZ_1_SX4_11`, `WIE_GTMF5_10`, `MER_35_SLSAMG_11`, `POR_17_911GT3RSR_11`
-     unchanged at rest with `0` `bar_layer_overlaps`.
-   - Remaining under `#506`: continuous-wipe transform/mask tachometers (90
-     scenes), 2D `GEARED_RPM_PROGRESS_BAR`, and `TEXT_CLOCK`.
+     extracting its layer and foreground on its active slide (`FLASH`), while
+     verifying non-opacity properties agree across active slides, moves
+     `SUZ_1_SX4_11` onto native `FORZA_Dashboard` (`<= 1.60/255` max EDRAM diff
+     across `0%..100%`, mid-ramp windows, and `flash_ms = 50, 125, 150`).
+   - **Deferred (`fm4/WIE_GTMF5_10`, `fm4/WIE_GTMF5_11`):** Both animate
+     `opacity` (`20 -> 70`, `0 -> 50`) alongside `diffuse.r/g/b` under FM4's
+     squared-alpha EDRAM (`oC0.w = (tex.a * op)^2`), which is non-affine in
+     linear EDRAM interpolation (`33.5..34.5/255` mid-ramp error). Both remain
+     cleanly on fallback rather than shipping an approximation.
+3. **Static-child nested `e.type == 7` sub-components & fixpoint partial extraction on mixed meters:**
+   - **Static-child nested `e.type == 7` (`fm4/CHE_4_CorvetteZR1_11`,
+     `fm4/POR_26_GT1_98`):** When a nested `e.type == 7` sub-component has 0
+     active tracks on its active slide, scaling its parent `PROGRESS` curve by
+     the descendant chain's constant static opacity preserves `parent_slide` and
+     `tach_max` exactly (`<= 1.32/255` max EDRAM diff including mid-ramps),
+     raising full-native `METER_TACH` from **13/115 -> 15/115**.
+   - **Looping `mode == 0` nested `e.type == 7` flash shutters:** Rejected in
+     `dash_tracks.py` rather than reusing `SHIFT_LIGHTS`'s `0.9 * redline`
+     threshold (which differs from Forza's `METER_TACH` `parent_slide` RPM gate
+     by `352..1,770 RPM`). Left for a future shader ABI carrying the parent RPM
+     gate.
+   - **Fixpoint partial LED extraction on mixed meters:** Opacity LEDs whose
+     layer boxes have zero overlap with the remaining fallback's changed pixels
+     across `digital_dash.RPM_STEPS` (iterated to a fixpoint so a dropped
+     candidate can never overlap a kept layer) are extracted onto native
+     `FORZA_Dashboard` while keeping `METER_TACH` off `layers.meters`. This
+     moves **16 scenes** (`fm4/AUD_3_R18TDI_11`, `fm4/MCL_59_MP412C_11`,
+     `fm4/MER_35_SLSAMG_11` [6 LEDs], `fm4/AST_009_AMROne_11`,
+     `fm4/FER_62_F458_11`, 10 MFD cars, and `fh1/AST_V12Zagato_12`) onto exact
+     native LEDs with **0 `bar_layer_overlaps`**, while leaving overlapping
+     overlays (`HON_S2000_03`, `LEX_LFA_10`, `VIP_Viper_13`) on fallback.
+   - **Dense EDRAM verification across all 19/19 newly moved/extracted scenes:**
+     `<= 1.60/255` max EDRAM diff across `[0%, 25%, 50%, 75%, 90%, 95%, 100%]`,
+     exact mid-ramp timestamps, and `flash_ms = 0, 125`.
+   - **Remaining under `#506`:** looping `mode == 0` nested `e.type == 7` flash
+     shutters (parent-RPM-gated shader ABI), FM4 squared-alpha `opacity + RGB`
+     ramps (`WIE_GTMF5_10`/`11`), continuous-wipe transform/mask tachometers,
+     2D `GEARED_RPM_PROGRESS_BAR`, and `TEXT_CLOCK`.

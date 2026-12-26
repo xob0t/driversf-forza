@@ -506,6 +506,8 @@ def parse_slides(d: bytes, p: int):
                     trk.append((enabled, idx))
                 elif kind == 1:
                     act.append((enabled, idx))
+                else:
+                    raise ValueError(f"unexpected BGF slide ref kind {kind} at {q + 4 * i:#x}")
             q += 4 * nt
             entries.append({"elem": elem, "active": active, "props": props, "tracks": trk, "actions": act})
         slides.append(
