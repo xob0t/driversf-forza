@@ -624,16 +624,61 @@ the chase ring because the complete exterior reads 0x29b000 (#578).
 
 ### Specular units
 
-#796 remains open. FH1 frame PS clauses 16-18 and plastic2 7-9 use
-`c42.w * SpecularAmount * linear(SpecularColor)` for the highlight,
-while carbon PS 17-18 uses c42.rgb. DSF ClearDay c5=(3,2.923,2.554)
-and c6=(40,39.125,30.194) (`paint-re.md`, measured constants). The
-channel ratios c5/c6 are 0.0750, 0.0747 and 0.0846. These are two
-different DSF lights with different directions. They give no absolute
-Forza exposure or directional luminance. The replay validates the source
-lobe in unit light. Offline comparisons share the material conversion
-and cannot determine its absolute strength. Retain the existing
-`GLOSS_SPECULAR_SCALE` (0.01) pending a matched radiometric measurement.
+Confirmed-static shader equations (`tools/re/gpch.py dis 133 155 159 161 104 124`,
+`forza-lenses-re.md` §7, `paint-re.md`); `#796` remains partially open for absolute
+intensity scaling.
+
+**DSF specular and alpha equations (disassembled SSIC `GPCH` pixel shaders):**
+
+| Program | Material | Specular term (times `s_LightSpecularColour * directionallightamount`) | `tex.a` / `tex.g` role |
+| --- | --- | --- | --- |
+| `GPCH 133` (`7c33df1a`, PS `4EA39621`) / `GPCH 159` (+PSSM) | `<car>_Chassis` / `_LOD1` | `pow(max(R·V, 1e-4), g_hSpecularPower) * (tex.a * g_hSpecularIntensity)` (`0.03`, power `24`; no reflection) | DXT5 `tex.a` is linear (only RGB is sRGB-decoded by `D3DSAMP_SRGBTEXTURE = 1`) and directly masks `g_hSpecularIntensity` |
+| `GPCH 161` (`d3f06377`, PS `B3695D8B`) / `GPCH 155` (`ef85326d`, +PSSM) | `<car>_Lights` / `_LOD1` (cloned by `GlossMaterial`) | `pow(max(R·V, 1e-4), g_hSpecularPower) * g_hSpecularIntensity` (unmasked by `tex.a`) | `tex.a` is the lamp glow mask (zero when `s9.byte2 == 0`); sRGB-decoded linear `tex.g` masks reflection (`g_hReflectionAmount`) |
+| `GPCH 104` / `GPCH 124` | `GLOBAL_Tyre_LOD1` / `GLOBAL_Wheel_Blur_LOD1` | `pow(max(R·V, 1e-4), g_hSpecularPower) * tex.g` (no `g_hSpecularIntensity` uniform) | sRGB-decoded linear `tex.g` masks both specular and reflection |
+
+DSF ClearDay lighting (`paint-re.md`, measured constants): `s_LightDirectionalColour`
+`c5 = (3.0, 2.923, 2.554)` (Rec. 709 luma `D_sun = 2.91273`) and
+`s_LightSpecularColour` `c6 = (40.0, 39.125, 30.194)` (Rec. 709 luma
+`D_spec = 38.66621`), giving **`D_sun / D_spec = 0.07533`** (per-channel ratios
+`0.0750, 0.0747, 0.0846`). These are two separate DSF lights with different
+directions and do not determine Forza's absolute directional luminance or exposure.
+
+**Forza `SpecularColor` sRGB linearisation (`#796` PR 1, confirmed-static):**
+FH1 `frame` PS `0x8afd8` clauses 16–18 and `plastic2` PS `0xb4b30` clauses 7–9 use
+`c42.w * SpecularAmount * linear(SpecularColor)` for the highlight, while `carbon` PS
+`0x991c8` clauses 17–18 uses `c42.rgb * linear(CarbonFiberSpecularColor2)`. Forza's
+CPU float4 upload routine (`FH1 0x82c44740 -> 0x8244d220`,
+`FM4 0x8285cfd0 -> 0x82346b90`; `forza-lenses-re.md` §7) applies the exact piecewise
+IEC sRGB-to-linear transfer per RGB channel (unclamped above `1.0`) before upload.
+`trims.surface()` already linearised `SpecularColor` per channel via
+`fm.srgb_to_linear`; `forza_materials.gloss_params()` now applies the same per-channel
+transfer (and Rec. 709 linear luminance `(0.2126, 0.7152, 0.0722)` for chromatic
+colours such as `Normal.xml`'s `rotor (1.0, 0.95, 0.8)` and `fm4/MAZ_55_787B_91`'s
+gold `rim_V2 (0.85, 0.71, 0.35)`). White `(1, 1, 1)` and empty-parameter defaults
+(including FH4 `wheel_emblem` / `decals.spec("wheel_emblem", {})`) are unchanged
+(`linear(1.0) = 1.0`).
+
+Across all 722 cached FH1/FM4 carbins (LOD 0/1 main + wheel sections and 138
+`wheel_shadersettings.xml` files): `gloss_params` specular changes on **722/722 cars**
+(`2,059` `(car, technique)` pairs; new/old ratio `min 0.0774`, `p10 0.2441`,
+`median 0.3322`, `p90 0.4281`, `max 1.6914` for unclamped HDR `SpecularColor = 1.5`),
+dominated by matte/dark body trims (`rubber_trim` 690 cars `0.428x`, `matte_colors`
+675 cars `0.244x`, `plastic2` 666 cars `0.332x`; 703/722 cars change quantized
+intensity on cockpit exterior trims). On wheels, **15 cars** carry non-white
+`wheel_shadersettings.xml` `SpecularColor` overrides (`11` change quantized DSF
+`g_hSpecularIntensity`, ratios `0.3322` on `fm4/MAS_300S_57` and `0.3792` on
+`fm4/POR_911GT2_95` up to `0.7619` on `fm4/MAZ_55_787B_91` and `1.6914` capped at
+`GLOSS_INTENSITY_MAX = 0.0625` on `fm4/HOL_HSVGTS_11`), while bright silver/white
+(`1, 1, 1`) and `chrome_rim` wheels are unaffected.
+
+**Remaining `#796` blockers:**
+- `GLOSS_SPECULAR_SCALE` (`0.01` in `dsf_materials.py`, `trims.py`, `decals.py`) and
+  `CHASSIS_ALPHA_LUM = 45, CHASSIS_ALPHA_GAIN = 0.55` (`TODO(fit, #796)` in
+  `dsf_materials.py`, driving `GPCH 133/159` `0.03 * tex.a`) remain retained pending
+  an Xbox 360 runtime frame log capturing `c42` (`shDirectionalColourAndLum`), light
+  direction, and tone-map exposure in a matched Forza race scene.
+- FH4 PC PBR rim/trim specular (`fh4-paint.md`) remains blocked on a PC RenderDoc
+  capture logging `CB2[3][107]` (`GGXRemapping`) and `CB2[3][1145].w`.
 
 ### Coverage and checks
 
@@ -833,8 +878,9 @@ UIDs, up to `GLOSS_MAX_MATERIALS = 12` per car; median 8, ~11–12 KB/MACO, stri
 exterior parts take up to 6 copies since #232, `cockpit.md`). Applies to visible flat near-black
 trims (`dsf_trim_gloss~<tech>`, colour cell), atlas trims (`dsf_trim_detail`/`grey`/`art`),
 badges/emblems, and rims (`chrome_rim` scales texels by `ChromeDiffuseScale`). Parameters:
-- **Specular intensity:** `GLOSS_SPECULAR_SCALE (0.01) * SpecularAmount * SpecularColor`, capped
-  at `GLOSS_INTENSITY_MAX (0.0625)`, dropped below `GLOSS_MIN (0.005)`.
+- **Specular intensity:** `GLOSS_SPECULAR_SCALE (0.01) * SpecularAmount * linear(SpecularColor)`
+  (per-channel IEC sRGB-to-linear transfer matching `FH1 0x82c44740` / `FM4 0x8285cfd0`, Rec. 709
+  luminance; `#796`), capped at `GLOSS_INTENSITY_MAX (0.0625)`, dropped below `GLOSS_MIN (0.005)`.
 - **Specular power:** `SpecularPower * GLOSS_POWER_RATIO (1)` clamped to `4..150` (#176 fixed the
   initial `/4` Blinn assumption and added `SpecularColor` RGB mean).
 - **Reflection:** Schlick Fresnel (power 5, bias `F0(FresnelIndex)`; chrome: power 16, bias 1),
@@ -1009,5 +1055,6 @@ flat-colour path derives `(3, 3, 3, 255)` from `missing`'s linear `BlackColor = 
    media and unverified techniques. Visibility tests are shared with exposed geometry.
    See **Native exterior trims** for the race techniques that bypass these tests.
 5. **Gloss limits:** On atlas regions DSF masks reflection by texel green (grille bars reflect more
-   than gaps, unlike Forza); `GLOSS_SPECULAR_SCALE` / `GLOSS_REFLECTION_SCALE` were calibrated on
-   5 cars by day.
+   than gaps, unlike Forza); `GLOSS_SPECULAR_SCALE`, `GLOSS_REFLECTION_SCALE`, and
+   `CHASSIS_ALPHA_LUM`/`CHASSIS_ALPHA_GAIN` (`TODO(fit, #796)`) await Xbox `c42`/exposure
+   measurements ("Specular units").

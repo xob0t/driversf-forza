@@ -233,7 +233,10 @@ def _planned_trim(image, names, uvs, settings=None):
         subs.append(carbin.SubSection(name, 1, 4, (0, 1, 0, 1), list(range(start, len(verts)))))
     section = carbin.Section("body", (0, 0, 0), (0, 0, 0), (1, 1, 1), verts, [], subs)
     (out,), _ = trim_art.split_trim_art([section], cache, settings=settings or {})
-    with patch.object(fm, "AtlasCache", return_value=cache):
+    with (
+        patch.object(fm, "AtlasCache", return_value=cache),
+        patch.object(fm, "shader_settings", return_value=settings or {}),
+    ):
         plan = dm.Texturing(Path()).plan([out], {1})
     return out, plan
 
@@ -244,7 +247,9 @@ def test_specular_fallback_keeps_source_gloss():
     image[..., :3] = 24
     # Body artwork under these UVs must not compete for picture space.
     image[8:, :, :3] = 128
-    section, plan = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)])
+    # Override SpecularAmount above GLOSS_MIN after sRGB->linear SpecularColor (0.5 -> 0.214, #796).
+    settings = {"rubber_trim": {"SpecularAmount": 3.0}, "rubber_trim_2": {"SpecularAmount": 3.0}}
+    section, plan = _planned_trim(image, names, [(0.1, 0.1), (0.8, 0.1), (0.1, 0.8)], settings=settings)
     assert set(plan.gloss_report) == set(names)
     for name, sub in zip(names, section.subsections, strict=True):
         assert name not in trim_art.BASE_RGB_TRIMS
@@ -285,7 +290,7 @@ def test_small_flat_charts_sample_triangles_not_bbox():
     uvs = [(u / 1024, v / 1024) for u, v in pts]
     cases = (
         ("frame", "dsf_trim_grey", 8, {}),
-        ("plastic2", "dsf_trim_gloss", 24, {"plastic2": {"PaintScale": 1.0}}),
+        ("plastic2", "dsf_trim_gloss", 24, {"plastic2": {"PaintScale": 1.0, "SpecularAmount": 4.0}}),
     )
     for technique, prefix, level, settings in cases:
         image = np.full((1024, 1024, 4), 255, np.uint8)

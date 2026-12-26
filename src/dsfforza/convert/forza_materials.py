@@ -630,14 +630,22 @@ def _shader_parameters(text: str):
 def parse_shader_settings(text: str, *, colours=False) -> dict[str, dict[str, float]]:
     """A ShaderSettings XML (a car's, or the shared Normal.xml) as {technique (lower
     case): {parameter: value}}: scalar `value` parameters, and SpecularColor as the mean
-    of its RGB (colours=True also keeps individual RGB components)."""
+    of its RGB (colours=True also keeps individual RGB components; chromatic SpecularColor
+    entries also keep .r/.g/.b so gloss_params linearises each channel independently)."""
     out: dict[str, dict[str, float]] = {}
     for technique, name, values in _shader_parameters(text):
         if colours or (name == "TintColor" and technique.startswith("wheel_emblem")):
             _rgb_settings(out, technique, name, values)
         try:
             if name in SCALAR_COLOURS and all(c in values for c in "rgb"):
-                value = sum(float(values[c]) for c in "rgb") / 3
+                rgb = tuple(float(values[c]) for c in "rgb")
+                value = sum(rgb) / 3
+                if not colours and all(math.isfinite(c) for c in rgb):
+                    if len(set(rgb)) > 1:
+                        _rgb_settings(out, technique, name, values)
+                    elif technique in out:
+                        for ch in "rgb":
+                            out[technique].pop(f"{name}.{ch}", None)
             elif "value" in values:
                 value = float(values["value"])
             else:
@@ -943,10 +951,11 @@ CHROME_GLOSS_DEFAULTS = {
     "chrome_rim": (0.75, 0.1),
     "chrome_rim_v2": (0.75, 0.1),
 }
-# SpecularColor (the mean of its RGB) of the techniques Normal.xml doesn't give white;
-# the shaders multiply the specular by it. Ignored, the large black trims
-# (plastic2, matte_colors, rubber_trim) drew two to three times Forza's specular.
-SPECULAR_COLOUR_DEFAULTS = {
+# SpecularColor (sRGB, linearised per channel in gloss_params) of the techniques
+# Normal.xml / Tire/Normal.xml don't give white (1, 1, 1); Forza's float4 upload
+# routine (FH1 0x82c44740 -> 0x8244d220, FM4 0x8285cfd0 -> 0x82346b90) applies IEC
+# sRGB-to-linear per channel before the pixel shader multiplies SpecularAmount by it.
+SPECULAR_COLOUR_DEFAULTS: dict[str, float | tuple[float, float, float]] = {
     "plastic": 0.4,
     "plastic2": 0.4,
     "plastic_simple": 0.4,
@@ -955,12 +964,37 @@ SPECULAR_COLOUR_DEFAULTS = {
     "rubber_trim": 0.5,
     "rubber_trim_2": 0.5,
     "frame": 0.04,
-    "rotor": 0.917,
+    "rotor": (1.0, 0.95, 0.8),
     "rim": 1.0,  # Tire/Normal.xml's rim_V2 (Normal.xml's rim: 0)
     "inner_rim": 0.78,
     "inner_rim_v2": 0.78,
     "outer_rim": 0.78,
 }
+# Rec. 709 linear-light luminance weights (matching wheels._ROTOR_LUMA, dsf_materials._LUMA, paint.REC709).
+_REC709_LUMA = (0.2126, 0.7152, 0.0722)
+
+
+def _srgb_scalar_to_linear(c: float) -> float:
+    """CPU sRGB-to-linear transfer Forza applies to float4 ShaderSettings RGB before upload
+    (FH1 0x82c44740 -> 0x8244d220, FM4 0x8285cfd0 -> 0x82346b90; unclamped above 1)."""
+    c = float(c)
+    if not math.isfinite(c) or c <= 0.0:
+        return 0.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _specular_colour_linear(own: dict[str, float], technique: str) -> float:
+    """Linear Rec. 709 luminance of Forza's sRGB SpecularColor (per-channel upload)."""
+    if all(f"SpecularColor.{ch}" in own for ch in "rgb"):
+        return sum(w * _srgb_scalar_to_linear(own[f"SpecularColor.{ch}"]) for w, ch in zip(_REC709_LUMA, "rgb"))
+    colour = own.get("SpecularColor")
+    if colour is None or (isinstance(colour, (tuple, list)) and len(colour) == 0):
+        colour = SPECULAR_COLOUR_DEFAULTS.get(technique, 1.0)
+    if isinstance(colour, (tuple, list)):
+        if len(colour) == 3:
+            return sum(w * _srgb_scalar_to_linear(ch) for w, ch in zip(_REC709_LUMA, colour))
+        return sum(_srgb_scalar_to_linear(ch) for ch in colour) / len(colour)
+    return _srgb_scalar_to_linear(colour)
 
 
 @dataclass(frozen=True)
@@ -990,8 +1024,8 @@ def gloss_params(settings: dict[str, dict[str, float]], technique: str) -> Gloss
     """The Forza specular and reflection of a technique (its source technique for
     trim_art's subsections, technique_source), the car's ShaderSettings (shader_settings)
     over GLOSS_DEFAULTS and SPECULAR_COLOUR_DEFAULTS (the specular is SpecularAmount x
-    SpecularColor); None for a technique without either (black, wheel_black, the
-    cockpit and lamp techniques: not handled here)."""
+    linear(SpecularColor), matching FH1 0x82c44740 / FM4 0x8285cfd0); None for a technique
+    without either (black, wheel_black, the cockpit and lamp techniques: not handled here)."""
     n = technique_source(technique).lower()
     own = settings.get(n, {})
     if n in CHROME_GLOSS_DEFAULTS:
@@ -1000,7 +1034,7 @@ def gloss_params(settings: dict[str, dict[str, float]], technique: str) -> Gloss
     if n not in GLOSS_DEFAULTS:
         return None
     spec, power, scalar, cube, index = GLOSS_DEFAULTS[n]
-    colour = own.get("SpecularColor", SPECULAR_COLOUR_DEFAULTS.get(n, 1.0))
+    colour = _specular_colour_linear(own, n)
     return Gloss(
         max(0.0, own.get("SpecularAmount", spec) * colour),
         max(0.0, own.get("SpecularPower", power)),
