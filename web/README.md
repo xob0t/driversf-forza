@@ -25,6 +25,8 @@ the garage or on a successful build in the build report. To preview a
 local `.dsfcar` or `car.sp` without installing it, open the game folder
 menu and choose **View local car in 3D**. Shared textures and materials
 come from the original `Install/dngvehicles.sp` in that folder.
+An outdated car plugin can block installation. You can still use the
+viewer without updating the plugin.
 
 Drag to orbit, scroll or pinch to zoom, and Shift-drag to pan. Use the
 camera buttons for orthogonal directions, **Wireframe** to see triangle

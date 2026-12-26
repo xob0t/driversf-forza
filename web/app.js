@@ -691,7 +691,7 @@ async function runRuntimeChecklist({ force = false } = {}) {
       }
       state.checklist = res;
       renderChecklist(res);
-      if (firstCheck && !res.ok) dom.sectionChecklist.showModal();
+      if (firstCheck && res.promptSetup) dom.sectionChecklist.showModal();
       return res;
     } catch (err) {
       if (gen !== state.checklistGeneration || state.gameSource !== gs) {
@@ -747,9 +747,9 @@ function checklistRowMeta(item, res, writable) {
           : (/Missing required capabilities:\s*(.+?)\.\s+Update\b/i.exec(item.detail || "")?.[1] || "").trim();
         return {
           name,
-          note: missing
-            ? `Missing ${missing} — download and replace plugins/dsfcars.asi.`
-            : "Installed plugin is outdated — download and replace plugins/dsfcars.asi.",
+          note: (res.gameValid ? "3D view is available. " : "") +
+            "Update plugins/dsfcars.asi before installing new cars." +
+            (missing ? ` Missing ${missing}.` : ""),
           actionLabel: "Update",
         };
       }

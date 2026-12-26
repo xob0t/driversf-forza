@@ -446,6 +446,7 @@ const baseFiles = {{
 // 1. Clean install: no DriverNGHook.asi, no VC++ x86 row.
 const clean = await checkGameRuntime(makeSource(baseFiles), manifest);
 assert.equal(clean.ok, true);
+assert.equal(clean.promptSetup, false);
 assert.deepEqual(clean.asiRequiredCapabilities, manifest.runtime.dsfcars_asi.required_capabilities);
 assert.deepEqual(clean.items.map((i) => i.id), ["vanilla_archive", "dsfcars_asi", "asi_loader", "text_runtime"]);
 
@@ -461,6 +462,7 @@ const outdated = await checkGameRuntime(makeSource({{
   "plugins/dsfcars.asi": oldAsi,
 }}), {{ vanilla: manifest.vanilla, runtime: {{}} }});
 assert.equal(outdated.ok, false);
+assert.equal(outdated.promptSetup, true); // Also missing the loader and text runtime.
 assert.equal(outdated.items.some((i) => i.id === "dnghook" || i.id === "vc_redist"), false);
 assert.equal(outdated.items.find((i) => i.id === "dsfcars_asi").status, "warn");
 assert.match(outdated.items.find((i) => i.id === "dsfcars_asi").detail, /lua\\.bootstrap/);
@@ -475,6 +477,9 @@ assert.equal(v3Check.asiPresent, true);
 assert.equal(v3Check.dsfcarsAsiReady, false);
 const v4Members = new Map([["car.json", new TextEncoder().encode(JSON.stringify({{ requires: ["archive.packages", "archive.ids", "archive.lamp_shaders_v4"] }}))]]);
 const v3Pre = checkPluginCapabilitiesForRequires(v3Check, manifest.runtime.dsfcars_asi.required_capabilities);
+assert.equal(v3Check.gameValid, true);
+assert.equal(v3Check.ok, false);
+assert.equal(v3Check.promptSetup, false); // Garage preview remains available without updating.
 assert.equal(v3Pre.ok, false);
 assert.deepEqual(v3Pre.missing, ["archive.lamp_shaders_v4"]);
 const v3Write = canWriteUnpackedPackage(v3Check, v4Members);
