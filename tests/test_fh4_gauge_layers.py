@@ -3199,6 +3199,9 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
     def test_analog_speed_needle_end_to_end_coexistence_and_bc3(self):
         from PIL import Image
 
+        from dsfforza.convert import cockpit
+        from dsfforza.convert import forza_materials as fm
+
         xy = np.array(
             [
                 [520.0, 300.0],
@@ -3221,21 +3224,29 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         self.assertIsNotNone(panel)
         self.assertEqual(len(panel.gears), 1)
         self.assertIsNotNone(panel.speed_needle)
-        self.assertEqual(panel.provides({"interior": sec}), ("speed",))
-        cols = {c for c, _ in panel.speed_needle.contour_quads}
-        self.assertGreaterEqual(len(cols), 3)
-        self.assertGreater(len(panel.speed_needle.contour_quads), 10)
+        # Panel.provides() is only for digital {Binding Speed} digits; AnalogSpeed sets fit.calibration["speed"].
+        self.assertEqual(panel.provides({"interior": sec}), ())
+        self.assertGreater(len(panel.speed_needle.contour_quads), 5)
+        # Single alpha-weighted linear mean colour over opaque (alpha >= 128) sprite pixels.
+        mask = needle_spr[..., 3] >= gauges._NEEDLE_ALPHA_CUTOFF
+        a = needle_spr[mask, 3:4].astype(float) / 255.0
+        rgb_srgb = np.clip(needle_spr[mask, :3].astype(float) / needle_spr[mask, 3:4].astype(float), 0.0, 1.0)
+        exp_srgb = fm.linear_to_srgb((fm.srgb_to_linear(rgb_srgb) * a).sum(axis=0) / a.sum())
+        exp_rgba = (*tuple(int(round(float(v) * 255.0)) for v in exp_srgb), 255)
+        self.assertEqual(panel.speed_needle.main_colour, exp_rgba)
 
         fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
         panel.bind_gauges(fit)
         self.assertIn("speed", fit.gauges)
+        self.assertNotIn("speed", fit.needles)
         cal = fit.calibration["speed"]
         self.assertAlmostEqual(cal.dial_max, round(100.0 * 3.6 / digital_dash.KMH_PER_MPH, 1), places=1)
         self.assertEqual(cal.sweep, round(271.0 / (100.0 * 3.6 / digital_dash.KMH_PER_MPH) * 80))
         self.assertFalse(cal.reverse)
-        self.assertIn("speed", fit.needles)
+        self.assertEqual(cockpit.gauge_params(fit, provides=panel.provides(fit.static)), {605: cal.dial_max, 606: 0.0})
         needle_sec = fit.gauges["speed"].rest
-        self.assertGreaterEqual(len(needle_sec.subsections), 3)
+        self.assertEqual(len(needle_sec.subsections), 1)
+        self.assertEqual(needle_sec.subsections[0].needle_rgba, exp_rgba)
         for v in needle_sec.lod0_vertices:
             self.assertAlmostEqual(v.position[2], 0.5 + digital_dash.NEEDLE_LIFT, places=5)
 
@@ -3330,3 +3341,48 @@ class Fh4AnalogSpeedNeedleTests(unittest.TestCase):
         panel_clk = self._find_archive(self._make_ferrari_page(auto_clock_x=720.0), sub, uv, ix, imgs)
         self.assertIsNotNone(panel_clk)
         self.assertIsNone(panel_clk.speed_needle)
+
+    def test_analog_speed_needle_drop_unturned_and_opacity_mask(self):
+        from dsfforza.convert import cockpit
+
+        xy = np.array(
+            [
+                [520.0, 300.0],
+                [680.0, 300.0],
+                [680.0, 440.0],
+                [520.0, 440.0],
+                [770.0, 185.0],
+                [1230.0, 185.0],
+                [1230.0, 539.0],
+                [770.0, 539.0],
+            ],
+            dtype=float,
+        )
+        ix = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=int)
+        imgs = {
+            "dial": np.full((256, 256, 4), (30, 40, 50, 255), dtype=np.uint8),
+            "needle": self._make_needle_sprite(),
+        }
+        sec, sub, uv = self._make_planar_mesh(xy, ix)
+        panel = self._find_archive(self._make_ferrari_page(), sub, uv, ix, imgs)
+        self.assertIsNotNone(panel)
+        self.assertIsNotNone(panel.speed_needle)
+
+        # On a host without a speed gauge slot (e.g. vanilla 250 Volt), drop_unturned removes
+        # speed from fit.gauges/calibration; gauge_params must NOT emit spurious {605: 255.0}.
+        fit = CockpitFit(None, {}, (0.0, 0.8, 1.5), (), "", {}, {"interior": sec}, {})
+        panel.bind_gauges(fit)
+        cockpit.drop_unturned(fit, {})
+        self.assertEqual(cockpit.gauge_params(fit, provides=panel.provides(fit.static)), {})
+        fit = panel.bind(fit, cull_sections([sec], {(0, 0): {0, 1, 2, 3}}), vo3d_data=_fake_vo3d(6))
+        self.assertNotIn("speed_needle_island", fit.digital_displays)
+
+        # Image.OpacityMask child on Speedo_Needle must be rejected defensively.
+        page_mask = self._make_ferrari_page()
+        needle_el = next(el for el in page_mask.iter() if el.get(f"{gauges._X}Name") == "Speedo_Needle")
+        mask_el = ElementTree.Element(f"{gauges._UI}Image.OpacityMask")
+        ElementTree.SubElement(mask_el, f"{gauges._UI}SolidColorBrush", Color="White")
+        needle_el.append(mask_el)
+        panel_mask = self._find_archive(page_mask, sub, uv, ix, imgs)
+        self.assertIsNotNone(panel_mask)
+        self.assertIsNone(panel_mask.speed_needle)

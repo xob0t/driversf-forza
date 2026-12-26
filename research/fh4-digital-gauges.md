@@ -1479,10 +1479,10 @@ Matched 6-car paired builds (`out/part5b-935/before-merged` from `5843223c` vs
 
 ## Live `AnalogSpeed` 2D rotating speedo needles and startup steady-state mask skip (Part 5C, confirmed-runtime)
 
-`convert.fh4_gauges` (plus a 3-line `panel.bind_gauges(cf)` call in
+`convert.fh4_gauges` (plus a 4-line `panel.bind_gauges(cf)` call in
 `convert.forza2dsf.conversion` after `CockpitFit` resolution so both cached
 host-free and uncached legacy fits register 2D needles before `add_gauge_records`
-and `patch_hierarchy`) adds two derived rules extending FH4 digital-gauge
+and `patch_hierarchy`) adds three derived rules extending FH4 digital-gauge
 coverage from **60 -> 64** cars (**+4** newly unlocked, **+2** upgraded, **0**
 regressions across all 60 prior cars):
 
@@ -1532,25 +1532,38 @@ regressions across all 60 prior cars):
      Converted via exact `_MPH_PER_MS = 3.6 / digital_dash.KMH_PER_MPH`
      (`= 1 / 0.44704`). `_parse_analog_speed` requires a single `AnalogSpeed`
      storyboard targeting one `<Image>`'s `RotateTransform.Angle` from `t = 0`
-     (`a0`) to `t = 1` (`a1`) with collinear intermediate keyframes (`<= 0.05°`
-     deviation; non-linear speed curves rejected).
+     (`a0`) to `t = 1` (`a1`) with collinear intermediate keyframes (`<= 0.001°`
+     deviation via `_NEEDLE_LINEAR_TOL_DEG = 1e-3`; all 22 linear `AnalogSpeed`
+     cars have 2 keyframes = `0.0°`, while the 5 non-linear multi-keyframe cars
+     deviate `>= 0.514°`).
    - **Exact 2D WPF pivot & sprite contour geometry**: `_needle_canvas_mapper`
      applies `piv + R(a0) * (S * (local - C))` (including `ScaleX="-1"
      ScaleY="-1"` and `RenderTransformOrigin="0.484,0.276"`), verified against
      `digitalGaugeCapture.swatchbin` at `speed = 0`. `_extract_needle_sprite_quads`
-     quantizes the opaque sprite pixels (`alpha >= 128`) and builds a tapered
-     multi-colour polygon contour (`63` coplanar quads, `3` colour subsections:
-     dark hub, silver rim/shaft, red spear stripe) so the 3D needle matches the
-     actual sprite silhouette rather than a rectangular card. Post-needle
-     overlays inside the swept disk are rejected (`_swept_disk_unchanged`).
+     thresholds the sprite at the exact D3D9/WPF half-alpha (`0.5`) coverage
+     boundary (`alpha >= 128`, `_NEEDLE_ALPHA_CUTOFF`), simplifies the opaque
+     row-run silhouette with Ramer-Douglas-Peucker at the exact half-texel
+     pixel-grid quantization bound (`_NEEDLE_CONTOUR_TOL_PX = 0.5`), and
+     computes a single alpha-weighted linear mean RGB colour via
+     `forza_materials.srgb_to_linear` / `linear_to_srgb` (`(187, 181, 185)` on
+     `FER_F12_13_Gauge_Needle.swatchbin`, producing `19` coplanar quads / `76`
+     double-sided triangles in `1` subsection), matching `digital_dash._needles`'s
+     single-colour `mats.needles` contract without any colour-clustering
+     heuristics. Post-needle overlays inside the swept disk are rejected
+     (`_swept_disk_unchanged`), and `<Image.OpacityMask>` / non-`RenderTransform`
+     children on the needle `<Image>` are rejected defensively.
    - **Strict 3D planarity & existing `dash_needles` pipeline**:
      `_speed_needle_plane` enforces `_is_planar_3d` and UV->3D affine residual
      `<= 0.1 mm` (`0.0022–0.0041 mm` on the three unlocked Ferraris).
      `Panel.bind_gauges(fit)` feeds the needle into `cockpit.displays.dash_needles`
-     (`GAUGE_IDS["speed"] = 2`, engine-verified `digital_dash.NEEDLE_LIFT =
-     0.0025 m`, `reverse` derived from `dot(e_x × e_y, -towards_eye) * (a1 - a0)`),
+     (`GAUGE_IDS["speed"] = 2`, existing `digital_dash.NEEDLE_LIFT = 0.0025 m`
+     dash-needle lift constant tracked in `research/cockpit.md` / #506,
+     `reverse` derived from `dot(e_x × e_y, -towards_eye) * (a1 - a0)`),
      populating `UPVH` gauge record `id = 2`, `VO3D p605 = 223.7 mph`, and
-     `mats.needles` while preserving any existing 3D speedo needle.
+     `mats.needles` while preserving any existing 3D speedo needle and omitting
+     `fit.needles["speed"]` so needle-less hosts never promote a stray parked
+     needle. `Panel.provides()` stays scoped to `{Binding Speed}` digital digits
+     so `cockpit.drop_unturned` cleanly drops `VO3D p605` on needle-less hosts.
    - `Panel.bind` renders the static needle-free dial face onto `STATIC (5, 0)`
      (4-px BC3-aligned box with `>= 1 px` margin), coexisting with live `{Binding
      Gear}` on the same 512 × 512 atlas (`0 px` BC3 cross-cell bleed), and skips
@@ -1564,9 +1577,9 @@ cars; `0 px` BC3 cross-cell bleed on all 6 changed cars):
 
 | Car | Delta | Source | 3D residual | `MaxSpeed` / Sweep | Capture check (`speed = 0`, red plane) |
 | --- | --- | --- | ---: | --- | --- |
-| `FER_F12_13` | New | `Moire` live gear + `AnalogSpeed` needle | `0.0041 mm` | `100 m/s` (`223.7 mph`) / `271°` CW | `640 × 360`: dial non-needle MAE `0.05` (`99.91%` w2); needle area MAE `140.81 -> 48.35` |
-| `FER_F12tdf_15` | Upgraded | `Moire` live gear + `AnalogSpeed` needle | `0.0041 mm` | `100 m/s` (`223.7 mph`) / `271°` CW | `640 × 360`: dial non-needle MAE `0.05` (`99.91%` w2); needle area MAE `140.81 -> 48.35` |
-| `FER_812Superfast_18` | Upgraded | `Moire` live gear + `AnalogSpeed` needle | `0.0022 mm` | `100 m/s` (`223.7 mph`) / `271°` CW | `640 × 360` studio `16..235`: dial non-needle MAE `0.14` (`99.90%` w2); needle MAE `136.47 -> 47.13` |
+| `FER_F12_13` | New | `Moire` live gear + `AnalogSpeed` needle | `0.0041 mm` | `100 m/s` (`223.7 mph`) / `271°` CW | `640 × 360`: dial non-needle MAE `0.04` (`99.92%` w2); needle area MAE `139.70 -> 76.19` |
+| `FER_F12tdf_15` | Upgraded | `Moire` live gear + `AnalogSpeed` needle | `0.0041 mm` | `100 m/s` (`223.7 mph`) / `271°` CW | `640 × 360`: dial non-needle MAE `0.04` (`99.92%` w2); needle area MAE `139.70 -> 76.19` |
+| `FER_812Superfast_18` | Upgraded | `Moire` live gear + `AnalogSpeed` needle | `0.0022 mm` | `100 m/s` (`223.7 mph`) / `271°` CW | `640 × 360` studio `16..235`: dial non-needle MAE `0.14` (`99.90%` w2); needle area raw MAE `135.52 -> 68.34` |
 | `FER_458Speciale_15` | New | `Moire` live gear (startup mask skip) | — | — | `640 × 360`, `0 px` BC3 bleed (`AnalogSpeed` island has `{Binding Time}` `Text_Clock` at `(1059, 192)`) |
 | `FER_488Pista_19` | New | `Moire` live gear (startup mask skip) | — | — | `1280 × 720`, `0 px` BC3 bleed (`AnalogSpeed` island has `{Binding Time}` `Text_Clock` at `(1059, 192)`) |
 | `FER_CaliforniaT_15` | New | `Moire` live gear (startup mask skip) | — | — | `640 × 360`, `0 px` BC3 bleed |
@@ -1584,16 +1597,17 @@ Matched 6-car paired builds (`out/part5c-935/before-merged` from `93694f4d` vs
   - `FER_F12_13`, `FER_F12tdf_15`, `FER_812Superfast_18`: VEHC kind 2
     byte-identical; kind 0 updates `UPVH` gauge record `id = 2` (`sweep = 97`,
     `reverse = False`, `normal = [0, 0, 1]`) and `VO3D p605 = 223.7` (`None ->
-    223.7`); kind 1 adds the static dial face + 3-subsection contoured `speed`
-    needle (`needles`: `['tach'] -> ['speed', 'tach']` on `FER_F12_13` /
-    `FER_F12tdf_15`, `[] -> ['speed']` on `FER_812Superfast_18`).
+    223.7`); kind 1 adds the static dial face + single-subsection contoured
+    `speed` needle (`19` quads / `76` tris, `needles`: `['tach'] -> ['speed',
+    'tach']` on `FER_F12_13` / `FER_F12tdf_15`, `[] -> ['speed']` on
+    `FER_812Superfast_18`).
   - `FER_458Speciale_15`, `FER_488Pista_19`: VEHC kinds 0 and 2 byte-identical;
     kind 1 adds the 512 × 512 `Moire` live gear atlas (`+262,144 B`).
 - `render_compare diff` (`out/rc/part5c-935`): `5 changed, 1 unchanged`
   (`MAZ_MX5_16` unchanged; the 5 Ferraris are FH4-only without FM4/FH1
   reference cache).
 - Offline 1280 × 720 DriverEye interior pixel diff (`entry="interior"`,
-  `physical=True`): `FER_F12_13` `14,515 px`, `FER_F12tdf_15` `12,830 px`,
+  `physical=True`): `FER_F12_13` `17,059 px`, `FER_F12tdf_15` `12,830 px`,
   `FER_812Superfast_18` `15,665 px`, `FER_458Speciale_15` `1,925 px`,
   `FER_488Pista_19` `1,768 px`, and `MAZ_MX5_16` `0 px`.
 - Paired headless VM `-ProbeIds '304,305,306,307' -HoldMph '0,40,80' -ShotSeconds 3`
