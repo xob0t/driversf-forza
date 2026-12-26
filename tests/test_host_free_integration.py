@@ -84,14 +84,193 @@ def _make_minimal_archive(source_id: int, source_vsct: bytes) -> tuple[io.BytesI
 
 
 class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
-    def test_host_free_flags_default_false(self) -> None:
+    def test_host_free_defaults_and_cli_combinations(self) -> None:
         self.assertFalse(ConvertOptions().host_free_hierarchy)
-        p_car = port_car.build_parser().parse_args(["--dsf", "x.sp", "--out", "y.sp", "--car", "NIS_370Z_10"])
-        self.assertFalse(p_car.host_free)
-        self.assertFalse(p_car.host_free_hierarchy)
-        p_batch = port_batch.build_parser().parse_args(["build", "--out", "out/tmp"])
-        self.assertFalse(p_batch.host_free)
-        self.assertFalse(p_batch.host_free_hierarchy)
+        self.assertEqual(port_car.HOST_FREE_TEMPLATE_ID, 266)
+        self.assertEqual(port_car.HOST_FREE_SOUND_FALLBACK_ID, 236)
+
+        pc_parser = port_car.build_parser()
+        base = ["--dsf", "x.sp", "--out", "y.sp", "--car", "NIS_370Z_10"]
+        p_default = pc_parser.parse_args(base)
+        self.assertTrue(p_default.host_free)
+        self.assertFalse(p_default.legacy_host)
+        self.assertFalse(p_default.host_free_hierarchy)
+
+        p_hf = pc_parser.parse_args([*base, "--host-free"])
+        self.assertTrue(p_hf.host_free)
+        self.assertFalse(p_hf.legacy_host)
+
+        p_legacy = pc_parser.parse_args([*base, "--legacy-host"])
+        self.assertFalse(p_legacy.host_free)
+        self.assertTrue(p_legacy.legacy_host)
+
+        p_explicit_host = pc_parser.parse_args([*base, "--host", "227"])
+        self.assertEqual(p_explicit_host.host, 227)
+        self.assertFalse(p_explicit_host.host_free)
+
+        p_explicit_host_hf = pc_parser.parse_args([*base, "--host", "227", "--host-free"])
+        self.assertEqual(p_explicit_host_hf.host, 227)
+        self.assertTrue(p_explicit_host_hf.host_free)
+
+        with self.assertRaises(SystemExit):
+            pc_parser.parse_args([*base, "--host-free", "--legacy-host"])
+
+        pb_parser = port_batch.build_parser()
+        b_default = pb_parser.parse_args(["build", "--out", "out/tmp"])
+        self.assertTrue(b_default.host_free)
+        self.assertFalse(b_default.legacy_host)
+        self.assertFalse(b_default.host_free_hierarchy)
+
+        b_hf = pb_parser.parse_args(["build", "--out", "out/tmp", "--host-free"])
+        self.assertTrue(b_hf.host_free)
+
+        b_legacy = pb_parser.parse_args(["build", "--out", "out/tmp", "--legacy-host"])
+        self.assertFalse(b_legacy.host_free)
+        self.assertTrue(b_legacy.legacy_host)
+
+        pl_default = pb_parser.parse_args(["plan"])
+        self.assertTrue(pl_default.host_free)
+        pl_legacy = pb_parser.parse_args(["plan", "--legacy-host"])
+        self.assertFalse(pl_legacy.host_free)
+
+        with self.assertRaises(SystemExit):
+            pb_parser.parse_args(["build", "--out", "out/tmp", "--host-free", "--legacy-host"])
+
+        # port_batch port_options resolution: default and --host-free share keys, never colliding with --legacy-host
+        # or explicit donor --host <id>.
+        default_opts = port_batch._resolve_batch_port_options(b_default, ["--vehicle-buffer", "--damage"])
+        hf_opts = port_batch._resolve_batch_port_options(b_hf, ["--vehicle-buffer", "--damage"])
+        legacy_opts = port_batch._resolve_batch_port_options(b_legacy, ["--vehicle-buffer", "--damage"])
+        donor_opts = port_batch._resolve_batch_port_options(
+            b_default, ["--vehicle-buffer", "--damage", "--host", "227"]
+        )
+        donor_hf_opts = port_batch._resolve_batch_port_options(b_hf, ["--vehicle-buffer", "--damage", "--host", "227"])
+        self.assertEqual(default_opts, ["--vehicle-buffer", "--damage", "--host-free"])
+        self.assertEqual(hf_opts, default_opts)
+        self.assertEqual(legacy_opts, ["--vehicle-buffer", "--damage", "--legacy-host"])
+        self.assertEqual(donor_opts, ["--vehicle-buffer", "--damage", "--host", "227"])
+        self.assertEqual(donor_hf_opts, ["--vehicle-buffer", "--damage", "--host", "227", "--host-free"])
+        self.assertFalse(port_batch.port_car_args([*base, *donor_opts]).host_free)
+        self.assertTrue(port_batch.port_car_args([*base, *donor_hf_opts]).host_free)
+        with self.assertRaises(SystemExit):
+            port_batch._resolve_batch_port_options(b_legacy, ["--vehicle-buffer", "--host-free"])
+
+    def test_host_free_sound_fallback_and_six_wheeler_guard(self) -> None:
+        from dsfforza.build import host_select as hs
+
+        base = ["--dsf", "x.sp", "--out", "y.sp", "--car", "NIS_370Z_10"]
+        pc_default = port_car.build_parser().parse_args(base)
+        pc_sound = port_car.build_parser().parse_args([*base, "--sound-host", "205"])
+        pc_legacy = port_car.build_parser().parse_args([*base, "--legacy-host"])
+        fake_hosts = [
+            {"id": 266, "model": "ASYM_Desanne_2007_Civ"},
+            {"id": 227, "model": "Nissan_370Z_2009_Civ"},
+            {"id": 236, "model": "Pontiac_Trans_Am_1980"},
+        ]
+        ranked_227 = [SimpleNamespace(id=227, host=fake_hosts[1], score=95.0, reasons=["same model"], excluded=None)]
+
+        # Default host-free pins template 266 and fallback VSRT 236.
+        with (
+            mock.patch.object(hs, "survey", return_value=fake_hosts),
+            mock.patch.object(hs, "forza_info", return_value=SimpleNamespace(media="NIS_370Z_10")),
+            mock.patch.object(hs, "same_vehicle", return_value=None),
+            mock.patch.object(hs, "rank", side_effect=AssertionError("rank must be skipped in host-free mode")),
+        ):
+            host, sound, choice, _ = port_car._pick_hosts(
+                pc_default, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+            self.assertEqual((host, sound), (266, 236))
+            self.assertEqual(choice["sound_fallback"], 236)
+
+            # Explicit --sound-host overrides fallback 236.
+            host_s, sound_s, _, _ = port_car._pick_hosts(
+                pc_sound, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+            self.assertEqual((host_s, sound_s), (266, 205))
+
+        # --legacy-host runs host_select.rank and leaves sound None.
+        with (
+            mock.patch.object(hs, "survey", return_value=fake_hosts),
+            mock.patch.object(hs, "forza_info", return_value=SimpleNamespace(media="NIS_370Z_10")),
+            mock.patch.object(hs, "same_vehicle", return_value=None),
+            mock.patch.object(hs, "describe", return_value="desc"),
+            mock.patch.object(hs, "rank", return_value=ranked_227),
+        ):
+            host_l, sound_l, choice_l, _ = port_car._pick_hosts(
+                pc_legacy, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
+            )
+            self.assertEqual((host_l, sound_l), (227, None))
+            self.assertEqual(choice_l["mode"], "auto")
+
+        # 6-wheeler (dims.middle_axle is not None) automatically falls back to legacy host_select.
+        logs: list[str] = []
+        dims_6x6 = SimpleNamespace(middle_axle=-0.65)
+        with (
+            mock.patch.object(hs, "survey", return_value=fake_hosts),
+            mock.patch.object(hs, "forza_info", return_value=SimpleNamespace(media="MER_G63_6x6_14")),
+            mock.patch.object(hs, "same_vehicle", return_value=None),
+            mock.patch.object(hs, "describe", return_value="6x6 truck"),
+            mock.patch.object(hs, "rank", return_value=ranked_227) as mock_rank,
+        ):
+            host_6, sound_6, choice_6, _ = port_car._pick_hosts(
+                pc_default, "MER_G63_6x6_14", "FH4", Path(), Path("fake.slt"), [], logs.append, dims=dims_6x6
+            )
+        mock_rank.assert_called_once()
+        self.assertEqual((host_6, sound_6), (227, None))
+        self.assertIn("6-wheel", choice_6.get("host_free_fallback", ""))
+        self.assertTrue(any("6-wheel" in line and "middle_axle" in line for line in logs))
+
+        # build_car also forces host_free=False / host_free_hierarchy=False when dims.middle_axle is set.
+        seen_opts: list[ConvertOptions] = []
+        fake_car = SimpleNamespace(name="MER_G63_6x6_14", body=[SimpleNamespace(subsections=[SimpleNamespace(lod=1)])])
+        fake_clones = [SimpleNamespace(children=[]), SimpleNamespace(children=[]), SimpleNamespace(children=[])]
+
+        def fake_convert(_s, _f, _e, _c, _d, opts, **_kw):
+            seen_opts.append(opts)
+            return {"placement": {}}
+
+        build_logs: list[str] = []
+        with (
+            mock.patch.object(port_car, "_shared_build_materials", return_value=({}, {})),
+            mock.patch.object(
+                port_car, "derive_host_free_vsct", side_effect=AssertionError("must not derive host-free VSCT for 6x6")
+            ),
+            mock.patch.object(port_car.cockpit, "vsct_rig", return_value=1),
+            mock.patch.object(port_car.clone_vehicle, "make_clones", return_value=fake_clones),
+            mock.patch.object(
+                port_car.clone_vehicle, "copy_sound", side_effect=AssertionError("must not copy fallback 236 for 6x6")
+            ),
+            mock.patch.object(port_car.clone_vehicle, "renew_uids", return_value=[]),
+            mock.patch.object(port_car.forza2dsf, "convert", side_effect=fake_convert),
+            mock.patch.object(port_car, "_apply_post_convert", return_value={"ok": False}) as mock_post,
+            mock.patch.object(port_car, "check_entry", return_value=({"VEHC": 1}, [])),
+        ):
+            _, rep = port_car.build_car(
+                io.BytesIO(),
+                [],
+                227,
+                304,
+                fake_car,
+                dims_6x6,
+                pc_default,
+                {0: 0x6D000, 1: 0x1000, 2: 0x1000},
+                {0: 1 << 24, 1: 1 << 24, 2: 1 << 24},
+                build_logs.append,
+            )
+        self.assertEqual(len(seen_opts), 1)
+        self.assertFalse(seen_opts[0].host_free_hierarchy)
+        self.assertIs(mock_post.call_args.kwargs["host_free"], False)
+        self.assertNotIn("vsct", rep)
+        self.assertNotIn("vehicle_stats", rep)
+        self.assertTrue(any("6-wheel" in line for line in build_logs))
+
+    def test_dsfcar_manifest_year_fallback_to_vehicle_stats(self) -> None:
+        self.assertEqual(dsfcar._manifest_year({"year": 2009, "vehicle_stats": {"year": "2010"}}, {"year": 2008}), 2009)
+        self.assertEqual(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": "2010"}}, {"year": 2008}), 2008)
+        self.assertEqual(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": "2010"}}, {"year": None}), 2010)
+        self.assertEqual(dsfcar._manifest_year({"vehicle_stats": {"year": 2011}}, {}), 2011)
+        self.assertIsNone(dsfcar._manifest_year({"year": None, "vehicle_stats": {"year": ""}}, {}))
+        self.assertIsNone(dsfcar._manifest_year({}, {}))
 
     def test_lua_snippet_and_manager_default_unchanged_without_vehicle_stats(self) -> None:
         entry = {
@@ -130,12 +309,12 @@ class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
             "year": "2010",
             "cylinders": "V6",
             "drivetrain": "RWD",
-            "powerImperial": "332 BHP",
-            "powerMetric": "337 PS",
-            "torqueImperial": "270 lb-ft",
-            "torqueMetric": "366 N·m",
-            "weightImperial": "3,232 lb",
-            "weightMetric": "1,466 kg",
+            "powerImperial": "332",
+            "powerMetric": "248",
+            "torqueImperial": "270",
+            "torqueMetric": "366",
+            "weightImperial": "3232",
+            "weightMetric": "1466",
             "onlineGroup": "231207",
             "tier": 2,
             "price": 30000,
@@ -190,7 +369,7 @@ class TestHostFreeDefaultsAndMetadata(unittest.TestCase):
                 pkg_lua = mgr.lua([(304, "forza.fh1.NIS_370Z_10")])
             for key in (k for k in vs_fields if k != "year"):
                 self.assertIn(f"{key} =", pkg_lua)
-            self.assertIn('powerImperial = "332 BHP"', pkg_lua)
+            self.assertIn('powerImperial = "332"', pkg_lua)
             self.assertIn("price = 30000", pkg_lua)
 
 

@@ -230,6 +230,7 @@ class Pick:
     notes: list[str] = field(default_factory=list)
     notes_soft: str = ""  # informational (e.g. why no garage ID)
     placeholder: bool = False
+    host_free: bool = False
 
 
 def _without_dlc(cars: dict) -> dict:
@@ -317,15 +318,24 @@ def gamedbs(
 
 
 def describe_cars(
-    cars: dict, requests: list[tuple[str, str | None]], dsf: Path, dbs: dict[str, Path], cache: Path | None = None
+    cars: dict,
+    requests: list[tuple[str, str | None]],
+    dsf: Path,
+    dbs: dict[str, Path],
+    cache: Path | None = None,
+    *,
+    host_free: bool = False,
+    template_host: int | None = None,
 ) -> list[Pick]:
-    """A Pick per (media, game or None) with body class, best host and the vanilla
-    counterpart; unknown names become picks with a note. The host is picked as
-    port_car.pick_hosts picks it: the source game's gamedb and the car's extracted
-    folder under `cache` (its carbin's door count)."""
+    """A Pick per (media, game or None) with body class, host and the vanilla counterpart;
+    unknown names become picks with a note. In host-free mode (`host_free=True`), pins every
+    car to `template_host` (default `port_car.HOST_FREE_TEMPLATE_ID`) without per-car door
+    counts or ranking; otherwise picks the host as `port_car.pick_hosts` picks it."""
     from dsfforza.build import host_select as hs
 
     hosts = hs.survey(dsf)
+    if host_free:
+        return _describe(cars, requests, dbs, cache, hosts, None, host_free=True, template_host=template_host)
     memo = hs.door_memo()
     try:
         _fill_doors(cars, requests, dbs, cache, memo)
@@ -370,9 +380,23 @@ def _fill_doors(cars: dict, requests, dbs: dict[str, Path], cache: Path | None, 
         memo.fill(tasks, gentle.jobs(os.cpu_count() or 2))
 
 
-def _describe(cars: dict, requests, dbs: dict[str, Path], cache: Path | None, hosts: list, memo) -> list[Pick]:
+def _describe(
+    cars: dict,
+    requests,
+    dbs: dict[str, Path],
+    cache: Path | None,
+    hosts: list,
+    memo,
+    *,
+    host_free: bool = False,
+    template_host: int | None = None,
+) -> list[Pick]:
     from dsfforza.build import host_select as hs
-    from dsfforza.build.port_car import CarRequest, car_folder, pick_source
+    from dsfforza.build.port_car import HOST_FREE_TEMPLATE_ID, CarRequest, car_folder, pick_source
+
+    tid = template_host if isinstance(template_host, int) else HOST_FREE_TEMPLATE_ID
+    template_rec = next((h for h in hosts if h["id"] == tid), None) if host_free else None
+    template_model = template_rec["model"] if template_rec is not None else str(tid)
 
     picks = []
     for media, game in requests:
@@ -389,16 +413,43 @@ def _describe(cars: dict, requests, dbs: dict[str, Path], cache: Path | None, ho
         extracted = folder is not None and folder.is_dir()
         db = dbs.get(source.game)
         info = hs.forza_info(
-            rcar.name, {source.game: db} if db else None, source.game, folder if extracted else None, memo
+            rcar.name,
+            {source.game: db} if db else None,
+            source.game,
+            None if host_free else (folder if extracted else None),
+            None if host_free else memo,
         )
-        ranking = hs.rank(info, hosts)
-        best = ranking[0]
         counterpart = None
         for h in hosts:
             score, _ = hs.identity_score(h, info)
             if score >= 60 and not h["problems"]:
                 counterpart = h
                 break
+        if host_free:
+            picks.append(
+                Pick(
+                    rcar.name,
+                    source.game,
+                    rcar.year,
+                    rcar.games,
+                    asdict(source),
+                    make=info.make,
+                    body=info.body,
+                    drive=info.drive,
+                    power_kw=info.engine.power_kw,
+                    host=tid,
+                    host_model=template_model,
+                    host_score=0.0,
+                    counterpart=counterpart["id"] if counterpart else None,
+                    counterpart_model=counterpart["model"] if counterpart else "",
+                    host_guess=False,
+                    notes=[],
+                    host_free=True,
+                )
+            )
+            continue
+        ranking = hs.rank(info, hosts)
+        best = ranking[0]
         picks.append(
             Pick(
                 rcar.name,
@@ -439,7 +490,15 @@ def select(args, cars: dict, dsf: Path, dbs: dict[str, Path]) -> list[Pick]:
     named ones in their order, else the roster cars the filters keep; then --exclude,
     --diverse and --max, each car once."""
     requests, named = selection_requests(args, cars)
-    picks = describe_cars(cars, requests, dsf, dbs, args.cache)
+    picks = describe_cars(
+        cars,
+        requests,
+        dsf,
+        dbs,
+        args.cache,
+        host_free=bool(getattr(args, "host_free", False)),
+        template_host=getattr(args, "_plan_host", None),
+    )
     if getattr(args, "fm4_dlc_cars", False):  # the DLC cars come last (selection_requests)
         head = len(picks) - len(dlc_requests(cars))
         picks = picks[:head] + dlc_slots(picks[head:])
@@ -2610,7 +2669,12 @@ def print_plan(picks: list[Pick]) -> None:
     for p in picks:
         cp = f"   vanilla {p.counterpart} {p.counterpart_model}" if p.counterpart else ""
         guess = "?" if p.host_guess else ""
-        host = f"{p.host} {p.host_model[:26]} ({p.host_score:.0f}{guess})" if p.host else "-"
+        if p.host_free and p.host:
+            host = f"{p.host} {p.host_model[:26]} (host-free)"
+        elif p.host:
+            host = f"{p.host} {p.host_model[:26]} ({p.host_score:.0f}{guess})"
+        else:
+            host = "-"
         print(
             f"{p.spool_id or '':>4}  {p.media:30} {p.game:4} {p.year or '':4}  {p.body:11} {p.drive or '':5} "
             f"{p.power_kw or 0:5.0f}  {host}{cp}"
@@ -2988,6 +3052,34 @@ def refresh_entry(report: dict, job: dict) -> dict:
     return out
 
 
+def _resolve_batch_port_options(args, port_options: list[str]) -> list[str]:
+    """Normalize `port_options` for host-free / `--legacy-host` / `--cache-only` so default
+    and explicit `--host-free` share carstore keys while `--legacy-host` and explicit
+    `--host <id>` never collide with host-free builds."""
+    opts = list(port_options)
+    if getattr(args, "host_free_hierarchy", False) and "--host-free-hierarchy" not in opts:
+        opts.append("--host-free-hierarchy")
+    legacy_flag = bool(getattr(args, "legacy_host", False))
+    explicit_hf = getattr(args, "_host_free_explicit", None) is True
+    if legacy_flag:
+        if "--host-free" in opts:
+            raise SystemExit("--legacy-host cannot be combined with --host-free in --port")
+        if "--legacy-host" not in opts:
+            opts.append("--legacy-host")
+    elif explicit_hf:
+        if "--legacy-host" in opts:
+            raise SystemExit("--host-free cannot be combined with --legacy-host in --port")
+        if "--host-free" not in opts:
+            opts.append("--host-free")
+    elif getattr(args, "host_free", False):
+        probe = port_car_args(["--dsf", "x.sp", "--out", "y.sp", "--car", "X"] + opts)
+        if getattr(probe, "host_free", True) and "--host-free" not in opts:
+            opts.append("--host-free")
+    if getattr(args, "cache_only", False) and "--cache-only" not in opts:
+        opts.append("--cache-only")
+    return opts
+
+
 def cmd_build(args) -> None:
     """port_batch build: plan the selection, take what earlier builds and the car store
     have, convert the rest, then merge, lint and pack every car (finish)."""
@@ -3001,14 +3093,14 @@ def cmd_build(args) -> None:
         raise SystemExit("refusing to overwrite the vanilla archive")
     work = out_dir / "work"
     work.mkdir(exist_ok=True)
-    port_options = shlex.split(args.port if args.port is not None else DEFAULT_PORT_OPTIONS, posix=True)
-    if getattr(args, "host_free_hierarchy", False) and "--host-free-hierarchy" not in port_options:
-        port_options.append("--host-free-hierarchy")
-    if getattr(args, "host_free", False) and "--host-free" not in port_options:
-        port_options.append("--host-free")
-    if getattr(args, "cache_only", False) and "--cache-only" not in port_options:
-        port_options.append("--cache-only")
+    port_options = _resolve_batch_port_options(
+        args, shlex.split(args.port if args.port is not None else DEFAULT_PORT_OPTIONS, posix=True)
+    )
     port_args = port_car_args(["--dsf", str(dsf), "--out", str(archive), "--car", "X"] + port_options)
+    if hasattr(port_args, "host_free"):
+        args.host_free = port_args.host_free
+    if hasattr(port_args, "host") and port_args.host != "auto":
+        args._plan_host = port_args.host
     progress = getattr(args, "progress", None)
 
     picks, skipped, root_limit = plan_build(args, dsf, isos, cars, dbs)
@@ -4196,10 +4288,20 @@ def _roster_argument(p: argparse.ArgumentParser) -> None:
     )
 
 
+class _PortBatchParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that resolves `host_free` on `plan` and `build` subcommands."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        ns, rest = super().parse_known_args(args, namespace)
+        if getattr(ns, "cmd", None) in ("plan", "build"):
+            ns.host_free = not getattr(ns, "legacy_host", False)
+        return ns, rest
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The plan / build / remerge command line (src/dsfforza/build/install.py builds its
     port_batch arguments with it too)."""
-    parser = argparse.ArgumentParser(
+    parser = _PortBatchParser(
         description=__doc__.splitlines()[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -4259,6 +4361,19 @@ def build_parser() -> argparse.ArgumentParser:
             "more needs dsfcars.asi [archive], e.g. 3003 for every base ID below 1000",
         )
         _roster_argument(p)
+        hf_group = p.add_mutually_exclusive_group()
+        hf_group.add_argument(
+            "--host-free",
+            dest="_host_free_explicit",
+            action="store_true",
+            default=None,
+            help="single-template host-free build against 266 Desanne (default; #903)",
+        )
+        hf_group.add_argument(
+            "--legacy-host",
+            action="store_true",
+            help="opt out of host-free mode and use per-car vanilla host selection (host_select.py)",
+        )
         if name == "plan":
             p.add_argument("--tsv", type=Path)
         elif name == "build":
@@ -4276,14 +4391,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--host-free-hierarchy",
                 action="store_true",
-                help="opt-in: pass --host-free-hierarchy to port_car (generate UPVH + MODL skeleton from "
-                "Forza geometry + 266 Desanne schema; isolated in carstore/reuse keys)",
-            )
-            p.add_argument(
-                "--host-free",
-                action="store_true",
-                help="opt-in: pass --host-free to port_car (single-template 266 Desanne + host-free "
-                "hierarchy + synthesized VO3D; isolated in carstore/reuse keys)",
+                help="pass --host-free-hierarchy to port_car (enabled automatically by default host-free "
+                "mode, or opt-in on top of --legacy-host; isolated in carstore/reuse keys)",
             )
             p.add_argument("--gui", action="store_true", help="also build gui.sp, Fonts.fchunk and hud.lua")
             p.add_argument(

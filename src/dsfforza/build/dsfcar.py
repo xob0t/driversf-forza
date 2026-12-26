@@ -1468,6 +1468,22 @@ def _garage_manifest_fields(car: dict) -> dict[str, object]:
     return garage
 
 
+def _manifest_year(car: dict, t: dict) -> int | None:
+    """Resolve `names.year`: car manifest year, else string-table year, else `vehicle_stats.year`."""
+    if _is_int(car.get("year")):
+        return car["year"]
+    if _is_int(t.get("year")):
+        return t["year"]
+    vs = car.get("vehicle_stats")
+    if isinstance(vs, dict):
+        raw = vs.get("year")
+        if _is_int(raw):
+            return raw
+        if isinstance(raw, str) and raw.strip().isdigit():
+            return int(raw.strip())
+    return None
+
+
 def _package_input_fp(
     *,
     chunk_sha256: str,
@@ -1494,7 +1510,7 @@ def _package_input_fp(
         "name": car["name"],
         "host": car["host"],
         "sound_host": (car.get("sound") or {}).get("sound_host"),
-        "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
+        "year": _manifest_year(car, t),
         "make": t["make"],
         "model": t["model"],
         "family": t["family"],
@@ -1634,7 +1650,7 @@ def _pack_one_car(
             "make": t["make"],
             "model": t["model"],
             "family": t["family"],
-            "year": car.get("year") if _is_int(car.get("year")) else t.get("year"),
+            "year": _manifest_year(car, t),
             "maker_group": group,
         },
         "garage": _garage_manifest_fields(car),

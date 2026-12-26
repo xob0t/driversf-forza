@@ -316,14 +316,24 @@ class SyntheticHierarchyGen(unittest.TestCase):
         self.assertNotEqual(store.folder(base_job), store.folder(full_hf_job))
         self.assertNotEqual(store.folder(hf_job), store.folder(full_hf_job))
 
-        # --host-free CLI parsing and template 266 pinning (with explicit --host override kept).
+        # Host-free is now the default for port_car/port_batch; --legacy-host opts out;
+        # explicit --host <id> implies legacy donor mode unless paired with --host-free.
         self.assertEqual(port_car.HOST_FREE_TEMPLATE_ID, 266)
-        self.assertFalse(pc_default.host_free)
+        self.assertEqual(port_car.HOST_FREE_SOUND_FALLBACK_ID, 236)
+        self.assertTrue(pc_default.host_free)
+        pc_legacy = port_car.build_parser().parse_args(
+            ["--dsf", "v.sp", "--out", "o.sp", "--car", "NIS_370Z_10", "--legacy-host"]
+        )
+        self.assertFalse(pc_legacy.host_free)
         pc_full_hf = port_car.build_parser().parse_args(
             ["--dsf", "v.sp", "--out", "o.sp", "--car", "NIS_370Z_10", "--host-free"]
         )
         self.assertTrue(pc_full_hf.host_free)
-        self.assertFalse(pb_default.host_free)
+        self.assertTrue(pb_default.host_free)
+        pb_legacy = port_batch.build_parser().parse_args(
+            ["build", "--out", "out/b", "--car", "NIS_370Z_10", "--legacy-host"]
+        )
+        self.assertFalse(pb_legacy.host_free)
         pb_full_hf = port_batch.build_parser().parse_args(
             ["build", "--out", "out/b", "--car", "NIS_370Z_10", "--host-free"]
         )
@@ -343,23 +353,25 @@ class SyntheticHierarchyGen(unittest.TestCase):
                 pc_full_hf, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
             )
         self.assertEqual(host, 266)
-        self.assertIsNone(sound)
+        self.assertEqual(sound, port_car.HOST_FREE_SOUND_FALLBACK_ID)
         self.assertEqual(choice["mode"], "host-free")
         self.assertEqual(choice["template"], 266)
 
         pc_override = port_car.build_parser().parse_args(
             ["--dsf", "v.sp", "--out", "o.sp", "--car", "NIS_370Z_10", "--host-free", "--host", "227"]
         )
+        self.assertTrue(pc_override.host_free)
         with (
             mock.patch.object(hs, "survey", return_value=[{"id": 227, "model": "Nissan_370Z_2009_Civ"}]),
             mock.patch.object(hs, "forza_info", return_value={"media": "NIS_370Z_10"}),
             mock.patch.object(hs, "same_vehicle", return_value=None),
             mock.patch.object(hs, "rank", side_effect=AssertionError("rank must be skipped for forced --host")),
         ):
-            host_ov, _, choice_ov, _ = port_car._pick_hosts(
+            host_ov, sound_ov, choice_ov, _ = port_car._pick_hosts(
                 pc_override, "NIS_370Z_10", "FH1", Path(), Path("fake.slt"), [], lambda *_: None
             )
         self.assertEqual(host_ov, 227)
+        self.assertEqual(sound_ov, port_car.HOST_FREE_SOUND_FALLBACK_ID)
         self.assertEqual(choice_ov["mode"], "forced")
 
     def test_split_wheel_hubs_allow_empty_on_generated_skeleton(self):

@@ -466,8 +466,9 @@ skipping per-car `host_select` for vehicle cloning:
     tiles and glass crack/shatter tiles are assigned directly with zero
     non-lit body leakage into the lamp shatter tile.
   - **Licence plates (`#1130`):** planned with `plates.plan(..., host=None)`
-    using `plates.standard_plates()` (canonical `0.360 × 0.135 m` front/rear
-    standard plates) and synthesized directly via `plates.synthesize_plate_mesh()`
+    using `plates.standard_plates()` (canonical `0.2598 × 0.1230 m` front /
+    `0.2603 × 0.1221 m` rear standard plates) and synthesized directly via
+    `plates.synthesize_plate_mesh()`
     (stride-32 VDCL, `PLATE_MATERIAL_FULL`/`PLATE_MATERIAL_EXTERIOR`, panel-bound
     `s9`, synthesized `s12`, and `PLATE_CLEAN_UV1`), with zero reads of `266`'s
     plate submodels.
@@ -503,13 +504,19 @@ skipping per-car `host_select` for vehicle cloning:
   1. **Base materials (`MACO`) & chassis texture slot (`dsf_materials`):**
      template `266`'s material definitions (paint/chrome/glass/trim/wheel slots
      and interior material lighting) plus shared SSIC `GPCH` shaders.
-  2. **Fallback-only paths:** `VSRT` engine sound fallback (only if Forza audio
-     fails or `--no-forza-sound`, unless `--sound-host` is given) and interior
-     `N+1000` fallback (only if `--no-cockpit` or cockpit conversion fails;
-     template `266`'s interior MODL LODs are kept only for `host_interior`
-     material layout discovery and that fallback).
+  2. **Fallback-only paths:** `VSRT` engine sound fallback uses
+     `HOST_FREE_SOUND_FALLBACK_ID = 236` (`Pontiac Trans Am 1980`, `284,384` B =
+     `0x456E0`, `VSVH+SBAK` only) instead of template `266`'s `408,592` B
+     (`0x63C10`, `VSVH+SBAK+GRBK`, 2nd largest in vanilla), freeing `124,208` B
+     of `NONR` headroom so full factory paint palettes and active-spoiler `UPVH`s
+     fit under the `0x6D000` SSLP buffer even without Forza engine audio (unless
+     `--sound-host` overrides it). Interior `N+1000` fallback (only if
+     `--no-cockpit` or cockpit conversion fails) keeps template `266`'s interior
+     MODL LODs for `host_interior` material layout discovery and that fallback.
   3. **6-wheel vehicles (`dims.middle_axle`):** not yet supported by
-     `hierarchy_gen.py` (raises `ValueError`; `0/721` FH1/FM4 cars).
+     `hierarchy_gen.py` (`0/721` FH1/FM4 cars); `port_car` automatically detects
+     `dims.middle_axle is not None` and falls back to legacy `host_select` with
+     `host_free=False` / `host_free_hierarchy=False`.
 
 **Confirmed-runtime validation (2026-12-26, full 5-pillar `--host-free`):**
 7 diverse archetypes built paired (`default` per-car hosts `227/147/211/252/248/250/135`
@@ -574,9 +581,7 @@ lights), `render_compare diff` across 8 diverse archetypes (`0 drawn
 differently, 8 alike`), and confirmed-runtime in paired headless VM runs `vm1-20261225-213755` (`default`) vs `vm1-20261225-214135`
 (`--host-free-hierarchy`) across 5 diverse archetypes (`BMW_M5_12`,
 `MER_300SLR_55`, `CHE_Express2500Cargo_05`, `FER_512TR_91`, `MCL_MP412C_11`;
-see `hierarchy.md`, "Single-template host-free generator"). Only root hull
-derivation (Item 4c), crush/decal template decoupling, 6-wheelers, and VO3D
-handling (Item 6) remain before production switchover.
+see `hierarchy.md`, "Single-template host-free generator").
 
 ## Validation before replacing a donor
 
