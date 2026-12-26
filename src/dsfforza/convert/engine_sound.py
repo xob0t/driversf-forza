@@ -1546,14 +1546,24 @@ def curve_at_many(points, xs: np.ndarray) -> np.ndarray:
     # 0x00c659a8..65a72: stop at the first knot >= x. Only strictly
     # interior samples use the lower knot's type, even for Constant (9).
     xs = np.asarray(xs, dtype=np.float32)
+    if np.any(xs[1:] < xs[:-1]):
+        grid, sample = np.unique(xs, return_inverse=True)
+        return curve_at_many(points, grid)[sample]
+    # The sweep grid is sorted. Slice each interval once instead of
+    # scanning the whole grid for every pitch knot.
     knots, values, kinds = np.asarray(points, dtype=np.float32).T
-    right = np.searchsorted(knots, xs)
-    out = values[np.minimum(right, len(values) - 1)]
+    left = np.searchsorted(xs, knots)
+    right = np.searchsorted(xs, knots, side="right")
+    out = np.empty_like(xs)
+    start = right[0]
+    out[:start] = values[0]
     for i, kind in enumerate(kinds[:-1]):
-        at = (right == i + 1) & (xs < knots[i + 1])
-        if not at.any():
+        if right[i + 1] <= start:
             continue
         a, b = values[i : i + 2]
+        at = slice(start, left[i + 1])
+        start = right[i + 1]
+        out[at.stop : start] = b
         if kind >= 9 or a == b:  # 9 holds, higher IDs fall through with weight 0 at 0x00c678bd.
             out[at] = a
             continue
@@ -1562,6 +1572,7 @@ def curve_at_many(points, xs: np.ndarray) -> np.ndarray:
             out[at] = a + t * (b - a)
         else:
             out[at] = float(a) + _weight(int(kind), t) * (float(b) - float(a))
+    out[start:] = values[-1]
     return out.astype(np.float64)
 
 
@@ -1689,11 +1700,17 @@ def render_sweep(bank: wb.Bank, vsvh: bytes, seconds=(1.0, 6.0, 1.0, 4.0, 1.0)) 
         for s, pitch, xf in rows:
             snd = exterior_sound(bank, s, objs)
             anc_vol = sum(o.info.get("volume", 0.0) for o in _ancestor_chain(objs, snd.id)[1:])
-            db = np.full_like(grid, snd.info["volume"] + anc_vol, dtype=np.float64)
+            fade = curve_at_many(xf, grid) if xf else np.full(len(grid), _FADE_MAX, dtype=np.float64)
+            live = fade > 0
+            if not live.any():
+                continue
+            # Silent samples still advance phase but need no volume lookups.
+            active = grid[live]
+            db = np.full(len(active), snd.info["volume"] + anc_vol, dtype=np.float64)
             for rt in _layer_vol_rtpcs(objs, snd):
-                db += _volume_curve(rt, grid)
-            fade = curve_at_many(xf, grid) if xf else np.full_like(grid, _FADE_MAX, dtype=np.float64)
-            gain = _voice_gain(db, fade)
+                db += _volume_curve(rt, active)
+            gain = np.zeros(len(grid))
+            gain[live] = _voice_gain(db, fade[live])
             cents = curve_at_many(pitch, grid)
             src = media[s.media]
             if _accel.sound_sweep_loop(positions, indices, None, gain, 2 ** (cents / 1200), src, out):
