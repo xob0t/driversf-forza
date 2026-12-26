@@ -41,11 +41,16 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import io
 import itertools
+import json
 import math
+import os
 import struct
 import sys
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -4478,6 +4483,90 @@ def car_texts(cars: list[dict], isos: list[Path] | None = None) -> dict[str, dic
     return out
 
 
+@dataclass(frozen=True)
+class Nameplate:
+    """The selected HUD artwork, before the font atlas's lossy DXT5 encoding."""
+
+    source: str
+    image: Image
+
+    def cache_key(self) -> str:
+        img = self.image
+        return json.dumps(["nameplate", self.source, img.w, img.h, hashlib.sha256(img.px).hexdigest()])
+
+
+def resolve_nameplates(texts, models, font, emblems, *, pool=None) -> dict[str, Nameplate]:
+    """Use the wide HUD policy for both pictures and packages. Only fallback
+    text is interchangeable by model name. Stock art keeps its FNTD offsets."""
+    norm = normalized_models(models)
+    resolved = {}
+    fallback = {}
+    for media, t in texts.items():
+        maker = t.get("dsf_make") or dsf_make(t["make"], t["model"])
+        stock = stock_model(models, maker, t["model"], norm)
+        vanilla = vanilla_glyph(*font, stock[0], "plate") if stock and font else None
+        if vanilla is not None:
+            resolved[media] = Nameplate("vanilla", vanilla)
+        elif media in emblems:
+            resolved[media] = Nameplate("emblem", emblems[media])
+        else:
+            fallback.setdefault(t["model"], []).append(media)
+    images = pool.map(nameplate, fallback) if pool else map(nameplate, fallback)
+    for medias, image in zip(fallback.values(), images, strict=True):
+        image.kind = "plate"
+        for media in medias:
+            resolved[media] = Nameplate("text", image)
+    return resolved
+
+
+def standalone_nameplates(cars, texts, overrides, logos, *, pool=None) -> dict[str, Nameplate]:
+    """Package an old or GUI-less build. Source files are optional offline."""
+    models, font = {}, None
+    if os.environ.get("DSF_GAME_DIR") and VEHICLE_STATS_LUA.is_file():
+        try:
+            _, models = vanilla_codes(read_strings())
+            font = glyph_images()
+        except FileNotFoundError:
+            pass
+    subset = {car["media"]: texts[car["media"]] for car in cars}
+    emblems = _collect_emblem_plates(cars, subset, models, normalized_models(models), overrides, logos)
+    return resolve_nameplates(subset, models, font, emblems, pool=pool)
+
+
+def write_nameplates(out_dir, cars, texts, resolved, overrides):
+    """One deterministic snapshot of the final PNGs for dsfcar.pack, including
+    --no-pack-reuse builds. Write before the pipelined packer starts. Neither
+    the lossy font atlas nor earlier builds' text caches can supply these."""
+    from dsfforza.build import _fs
+
+    index = {}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for car in cars:
+            m = car["media"]
+            plate = resolved[m]
+            img = plate.image
+            png = xds.png_bytes(img.w, img.h, img.px)
+            index[m] = {
+                "game": car.get("game"),
+                "spool_id": car["spool_id"],
+                "model": texts[m]["model"],
+                "override": m in overrides,
+                "source": plate.source,
+                "sha256": hashlib.sha256(png).hexdigest(),
+            }
+            # ZipInfo's fixed timestamp keeps --verify-pack reproducible.
+            archive.writestr(zipfile.ZipInfo(f"{m}.png"), png)
+        archive.writestr(zipfile.ZipInfo("index.json"), json.dumps(index))
+    _fs.write_atomic(out_dir / "nameplates.zip", buf.getvalue())
+
+
+def _plate_keys(plates, resolved):
+    """Model-script identity for both code budgets, including the image shape."""
+    emblems = {m: p.image for m, p in resolved.items() if p.source == "emblem"} if resolved else (plates or {})
+    return emblems, {m: (img.w, img.h, bytes(img.px)) for m, img in emblems.items()}
+
+
 def plan_glyphs(
     cars: list[dict],
     texts: dict[str, dict],
@@ -4487,6 +4576,7 @@ def plan_glyphs(
     logos,
     *,
     plates: dict[str, Image] | None = None,
+    resolved: dict[str, Nameplate] | None = None,
 ) -> tuple[dict, dict, dict]:
     """Assign Manufacturer/Model codes. Returns ({media: entry fields},
     {code: Image}, notes). `logos(make)` gives the Forza logo Image or None.
@@ -4511,7 +4601,7 @@ def plan_glyphs(
         "blank_badge": [],
         "no_logo": [],
     }
-    emblem_map = plates or {}
+    emblem_map, signatures = _plate_keys(plates, resolved)
     free = list(free)
     new_makes: dict[str, list[str]] = {}
     for car in cars:
@@ -4534,18 +4624,29 @@ def plan_glyphs(
     for car in cars:
         media, t = car["media"], texts[car["media"]]
         entries[media]["ModelName"] = t["model"]
-        for text in (t["model"], t["family"]):
-            hit = stock_model(models, t["dsf_make"], text, norm_models)
-            if hit is not None:
-                entries[media]["Model"], entries[media]["ModelName"] = hit
-                break
+        hit = stock_model(models, t["dsf_make"], t["model"], norm_models)
+        if hit is not None:
+            entries[media]["Model"], entries[media]["ModelName"] = hit
         else:
             want[media] = t["model"]
 
+    def plate_key(media, text):
+        # The same model can have several scripts, even under the same maker.
+        return text, signatures.get(media, ()) if text == texts[media]["model"] else ()
+
     def need():
-        return len(badge_logos) + len(set(want.values()))
+        return len(badge_logos) + len({plate_key(m, text) for m, text in want.items()})
 
     if need() > len(free):
+        # Only the one-byte fallback has a code budget. Keep the full ModelName
+        # for the wide HUD even if its one-byte Model must use a family code.
+        for media in list(want):
+            t = texts[media]
+            hit = stock_model(models, t["dsf_make"], t["family"], norm_models)
+            if hit is not None:
+                entries[media]["Model"] = hit[0]
+                del want[media]
+                notes["family_plates"].append(media)
         # Family names where several cars share one (most shared first).
         fam_count: dict[str, int] = {}
         for media in want:
@@ -4559,9 +4660,9 @@ def plan_glyphs(
             if fam and fam_count.get(fam, 0) > 1 and want[media] != fam:
                 want[media] = fam
                 notes["family_plates"].append(media)
-    plate_cars: dict[str, list[str]] = {}
+    plate_cars: dict[tuple, list[str]] = {}
     for media, text in want.items():
-        plate_cars.setdefault(text, []).append(media)
+        plate_cars.setdefault(plate_key(media, text), []).append(media)
     items = [(len(new_makes[k]), "badge", k) for k in badge_logos] + [
         (len(m), "plate", t) for t, m in plate_cars.items()
     ]
@@ -4580,13 +4681,15 @@ def plan_glyphs(
             for media in new_makes[key]:
                 entries[media]["Manufacturer"] = code
         else:
-            emblem_hit = next(
-                (emblem_map[m] for m in plate_cars[key] if m in emblem_map and texts[m]["model"] == key), None
-            )
-            glyphs[code] = emblem_hit if emblem_hit is not None else nameplate(key)
+            text, signature = key
+            media = plate_cars[key][0]
+            if resolved and text == texts[media]["model"]:
+                glyphs[code] = resolved[media].image
+            else:
+                glyphs[code] = emblem_map[media] if signature else nameplate(text)
             glyphs[code].kind = "plate"
-            notes["plates"][key] = code
-            if emblem_hit is not None:
+            notes["plates"][text if text not in notes["plates"] else f"{text} ({media})"] = code
+            if signature:
                 notes["emblem_plates"].extend(plate_cars[key])
             for media in plate_cars[key]:
                 entries[media]["Model"] = code
@@ -4616,6 +4719,7 @@ def plan_wide_glyphs(
     first: int = WIDE_FIRST,
     *,
     plates: dict[str, Image] | None = None,
+    resolved: dict[str, Nameplate] | None = None,
 ) -> tuple[dict, dict, dict]:
     """16-bit codes for dsfcars.asi [hud]: {media: {ManufacturerGlyph,
     ModelGlyph}}, {code: Image}, notes. Run after plan_glyphs (which sets
@@ -4629,9 +4733,9 @@ def plan_wide_glyphs(
     entries: dict[str, dict] = {car["media"]: {} for car in cars}
     glyphs: dict[int, Image] = {}
     notes = {"badges": {}, "plates": {}, "emblem_plates": [], "no_logo": [], "first": first}
-    emblem_map = plates or {}
+    emblem_map, signatures = _plate_keys(plates, resolved)
     badge_cars: dict[str, list[str]] = {}
-    plate_groups: dict[tuple[str, bytes | None], tuple[Image | None, list[str]]] = {}
+    plate_groups: dict[tuple, tuple[Image | None, list[str]]] = {}
     norm_models = normalized_models(models)
     for car in cars:
         media, t = car["media"], texts[car["media"]]
@@ -4640,7 +4744,7 @@ def plan_wide_glyphs(
             badge_cars.setdefault(key, []).append(media)
         if stock_model(models, key, t["model"], norm_models) is None:
             emblem = emblem_map.get(media)
-            pkey = (t["model"], bytes(emblem.px) if emblem is not None else None)
+            pkey = (t["model"], signatures.get(media, ()))
             if pkey not in plate_groups:
                 plate_groups[pkey] = (emblem, [])
             plate_groups[pkey][1].append(media)
@@ -4656,7 +4760,7 @@ def plan_wide_glyphs(
             entries[media]["ManufacturerGlyph"] = code
         code += 1
     for (text, _sig), (emblem, medias) in sorted(plate_groups.items(), key=lambda kv: (kv[0][0], kv[1][1][0])):
-        glyphs[code] = emblem if emblem is not None else nameplate(text)
+        glyphs[code] = resolved[medias[0]].image if resolved else (emblem or nameplate(text))
         glyphs[code].kind = "plate"
         note_key = text if text not in notes["plates"] else f"{text} ({medias[0]})"
         notes["plates"][note_key] = code
@@ -4966,9 +5070,7 @@ def _build(
     font_sheet, font_records = glyph_images(fonts)
     norm_models = normalized_models(models)
     emblem_plates = _collect_emblem_plates(data["cars"], texts, models, norm_models, names, logos, jobs=jobs)
-    import hashlib
-
-    plate_digests = {m: hashlib.sha256(bytes(img.px)).hexdigest() for m, img in emblem_plates.items()}
+    plate_digests = {m: Nameplate("emblem", img).cache_key() for m, img in emblem_plates.items()}
 
     def _cache_inputs(media: str) -> dict:
         return {"text": texts[media], "thumbnails": thumbnails, "plate": plate_digests.get(media, "text")}
@@ -4991,12 +5093,7 @@ def _build(
         badge = vanilla_glyph(font_sheet, font_records, makes[key][0], "badge") if key in makes else None
         if badge is None:
             badge = badge_glyph(logos(key) or logos(t["make"]) or maker_badge(key))
-        stock = stock_model(models, key, t["model"], norm_models)
-        plate = vanilla_glyph(font_sheet, font_records, stock[0], "plate") if stock else None
-        if plate is None:
-            plate = emblem_plates.get(media) or nameplate(t["model"])
-            plate.kind = "plate"
-        return badge, plate
+        return badge, resolved[media].image
 
     def preview_path(car: dict) -> Path:
         return out_dir / f"dsfforza_{car['media'].lower()}.png"
@@ -5012,6 +5109,7 @@ def _build(
             k
             for media, t in texts.items()
             if media not in emblem_plates
+            if stock_model(models, t["dsf_make"], t["model"], norm_models) is None
             for k in picture_plate_keys(t["model"])
             if k not in _TEXT_PLATES
         ]
@@ -5019,9 +5117,10 @@ def _build(
         plates, found = renders.prefetch(wanted, logo_makes, isos)
         _TEXT_PLATES.update(plates)
         logo_cache.update(found)
+        resolved = resolve_nameplates(texts, models, (font_sheet, font_records), emblem_plates)
         out_dir.mkdir(parents=True, exist_ok=True)
         renders.submit(parts, preview_path)  # they render while the plates below are drawn
-        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos, plates=emblem_plates)
+        planned, glyphs, notes = plan_glyphs(data["cars"], texts, makes, models, free, logos, resolved=resolved)
         pictures, hud, report = {}, {}, {"_codes": notes}
         # Names whose nameplate would lose characters (glyph_strokes has no strokes for them).
         undrawn = {
@@ -5035,7 +5134,7 @@ def _build(
             log(f"warning: the nameplate font has no strokes for {''.join(sorted(set(''.join(undrawn.values()))))!r}")
         if wide_glyphs:
             wide, wide_glyph_images, report["_wide_codes"] = plan_wide_glyphs(
-                data["cars"], texts, makes, models, logos, plates=emblem_plates
+                data["cars"], texts, makes, models, logos, resolved=resolved
             )
             for media, fields in wide.items():
                 planned[media].update(fields)
@@ -5053,6 +5152,7 @@ def _build(
             model_text = t["model"]
             entry = dict(planned[media])
             name = f"dsfforza_{media.lower()}"
+            plate_source = resolved[media].source
             if sid in cached:  # the same picture as an earlier build's (pack_reuse.PictureCache)
                 dds, preview, source = cached[sid]
                 pictures[name] = dds
@@ -5063,7 +5163,13 @@ def _build(
                 target = out_dir / f"{name}.png"
                 target.unlink(missing_ok=True)  # maybe a hard link to an earlier build's
                 target.write_bytes(preview)
-                report[media] = {"spool_id": sid, "picture": name, "picture_source": source, **entry}
+                report[media] = {
+                    "spool_id": sid,
+                    "picture": name,
+                    "picture_source": source,
+                    "plate_source": plate_source,
+                    **entry,
+                }
                 wide_text = "".join(f", {k} {entry[k]:#x}" for k in ("ManufacturerGlyph", "ModelGlyph") if k in entry)
                 log(
                     f"{sid} {media}: picture {name} ({source}, unchanged), Manufacturer {entry.get('Manufacturer')}, "
@@ -5085,11 +5191,6 @@ def _build(
             hud[sid] = entry
             if cache is not None:
                 cache.put(car, _cache_inputs(media), pictures[name], source)
-            plate_source = (
-                "vanilla"
-                if stock_model(models, t["dsf_make"], t["model"], norm_models) is not None
-                else ("emblem" if media in emblem_plates else "text")
-            )
             report[media] = {
                 "spool_id": sid,
                 "picture": name,
@@ -5102,6 +5203,7 @@ def _build(
                 f"{sid} {media}: picture {name} ({source}), Manufacturer {entry.get('Manufacturer')}, "
                 f"Model {entry.get('Model')} ({model_text}){wide_text}"
             )
+    write_nameplates(out_dir, data["cars"], texts, resolved, names)
     images: dict[str, object] | None = None
     if cache is not None or on_pictures_ready is not None:
         images = {json.dumps(["plate", *key]): image for key, image in _TEXT_PLATES.items()}

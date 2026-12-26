@@ -445,6 +445,80 @@ def _synthetic_gui_sp(path: Path, pictures: dict[str, bytes]) -> None:
 class PackNoPackReusePicturesTest(PackBuilderVersionTest):
     """dsfcar.pack gets picture.dds (512x256 DXT5), badge.png, plate.png, emblem.dds without pack/pack.json."""
 
+    def test_nameplate_round_trip(self):
+        """The very same pixels go to the picture, the HUD, the ZIP and both installer paths."""
+        from dsfforza.build import car_gui
+        from dsfforza.game import gui_assets as g
+
+        models = {("TEST", "STOCK"): (91, "ID:10"), ("TEST", "CORVETTE"): (92, "ID:11")}
+        makes = {"TEST": (33, "ID:1")}
+        sheet = g.Image(100, 47, fill=(20, 35, 50, 255))
+        font = sheet, {91: [91, 0, 0, 100, 47, 0, 1, 99, 99, 0]}
+        media = "TEST_Car_10"
+        cars = self.dng["cars"]
+        for model, source in (("STOCK", "vanilla"), ("CORVETTE SPORT", "emblem"), ("CUSTOM", "text")):
+            with self.subTest(model=model):
+                gui = self.fake_gui()
+                override = source == "text"
+                if not override:
+                    gui.car_texts.return_value[media]["model"] = model
+                gui.car_texts.return_value[media]["family"] = "CORVETTE"
+                texts = {media: dict(gui.car_texts.return_value[media], model=model)}
+                emblems = {media: g.Image(6, 4, bytes(range(96)))} if source == "emblem" else {}
+                resolved = g.resolve_nameplates(texts, models, font, emblems)
+                self.assertEqual(resolved[media].source, source)
+                narrow, small, _ = g.plan_glyphs(cars, texts, makes, models, [212], None, resolved=resolved)
+                wide, glyphs, _ = g.plan_wide_glyphs(cars, texts, makes, models, None, resolved=resolved)
+                if source == "vanilla":
+                    self.assertNotIn("ModelGlyph", wide[media])
+                    direct = g.vanilla_glyph(*font, narrow[media]["Model"], "plate")
+                else:
+                    direct = glyphs[wide[media]["ModelGlyph"]]
+                    self.assertIs(direct, small[narrow[media]["Model"]])
+                    self.assertIs(direct, resolved[media].image)
+                g.write_nameplates(self.build / "gui", cars, texts, resolved, {media} if override else set())
+                with (
+                    mock.patch.object(dsfcar, "_gui", return_value=gui),
+                    mock.patch.object(g, "standalone_nameplates", side_effect=AssertionError("already resolved")),
+                ):
+                    [pkg] = dsfcar.pack(self.build, [media], self.tmp / "packages", jobs=1, log=lambda *_: None)
+                    manifest, _, images = dsfcar.read(pkg)
+                self.assertEqual(manifest["source"]["plate_source"], source)
+                self.assertEqual(manifest["names"]["model"], model)
+                self.assertEqual(xds.png_rgba(images["plate.png"]), (direct.w, direct.h, direct.px))
+                (self.tmp / "plate.png").write_bytes(images["plate.png"])
+                car = {"id": 1, "folder": self.tmp, "manifest": manifest}
+                with mock.patch.object(g, "vanilla_codes", return_value=(makes, models)):
+                    hud, installed, *_ = car_gui.plan([car], {}, set(), set(), emblem=set())
+                if source == "vanilla":
+                    self.assertEqual(hud[1]["ModelName"], "ID:10")
+                    self.assertNotIn("ModelGlyph", hud[1])
+                    image = g.vanilla_glyph(*font, hud[1]["Model"], "plate")
+                else:
+                    image = installed[hud[1]["ModelGlyph"]]
+                self.assertEqual((image.w, image.h, image.px), (direct.w, direct.h, direct.px))
+
+    def test_old_build_resolves_again_despite_cached_text(self):
+        from dsfforza.game import gui_assets as g
+
+        media = "TEST_Car_10"
+        gui = self.fake_gui()
+        stale = {json.dumps(["plate", *k]): g.Image(2, 2) for k in g.picture_plate_keys("CAR")}
+        emblem = g.Image(7, 4, fill=(40, 100, 220, 255))
+        with (
+            mock.patch.object(dsfcar, "_gui", return_value=gui),
+            mock.patch.object(g, "_forza_car_cache_dir", return_value=None),
+        ):
+            [old] = dsfcar.pack(self.build, [media], self.tmp / "old", image_cache=stale, jobs=1)
+            manifest, _, images = dsfcar.read(old)
+            self.assertEqual(manifest["source"]["plate_source"], "text")
+            self.assertEqual(images["plate.png"], dsfcar._png_bytes(g.nameplate("CAR")))
+            with mock.patch.object(g, "_collect_emblem_plates", return_value={media: emblem}):
+                [new] = dsfcar.pack(self.build, [media], self.tmp / "new", image_cache=stale, jobs=1)
+            manifest, _, images = dsfcar.read(new)
+            self.assertEqual(manifest["source"]["plate_source"], "emblem")
+            self.assertEqual(images["plate.png"], dsfcar._png_bytes(emblem))
+
     def test_pack_reads_picture_from_pack_pictures_without_pack_json(self):
         pic = dds(512, 256, b"DXT5")
         pic_path = self.build / "pack" / "pictures" / "dsfforza_test_car_10.dds"
