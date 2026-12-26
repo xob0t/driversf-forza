@@ -409,7 +409,7 @@ and 0 masked sidemarkers exist across all 759 stock scenes).
 
 ## Fixed instrument covers (#1122, confirmed static)
 
-Both 1974 Capris have three draws named `Dash/dashStructureBezels_a_LODS0`.
+Both Capri archives have three relevant draws named `Dash/dashStructureBezels_a_LODS0`.
 The printed clock uses 168 triangles of `int_gauges` in pass 0x38
 ([printed faces](fh4-dials.md)). The two amber patterned triangles
 use `int_gls_ch1glossopacityemissive` with opacity 0.30, an opacity
@@ -451,6 +451,88 @@ Keep the named pod and cluster paths for [coincident covers](fh4-dials.md#one-su
 The new `glass_<part>_fh4` sections get the same DSF `glass` material,
 surface-only `/lamp/` UV group and chassis link. This leaves the
 exterior role, window crack records, skipped draws and digital UVs alone.
+
+### Stock player survey
+
+Against 38461568, enumerate `stock` player attachments in the cockpit
+draw group, apply scene material overrides and run `selected_meshes`
+at LOD0. Replay `driver_binding` on 11,291 glass, window, gauge and
+glass-slot draws in 759 player scenes (zero read errors). Of the two
+clear signatures on the four instrument assemblies, 548 draws were
+skipped, 143 already used cockpit glass and 11 had other non-interior
+roles. Of 76 opaque fallbacks, 18 bind to the steering spindle and
+three shifters are skinned. The other 55 draws on 47 cars change
+from opaque to glass, 4,409 source triangles before head visibility.
+No exterior role, selected LOD or window binding changes. The table
+counts source draws once, including a combined mesh as a single draw.
+
+Replaying `fh4_gauges.find` with the original UV0 and local indices
+of 380 Gauges digital draws on 376 cars finds 64 supported panels.
+All 380 driver bindings are identical. Five supported cars change
+cover geometry classification only, the two Fiestas, A45 AMG, 718
+Cayman and 918 Spyder. The display section, source subsection reference
+and local indices passed to `find` are independent of the cover's
+section. This checks panel selection, not pixel visibility in every
+cockpit. Local evidence under `out/` includes `survey.jsonl`,
+`fixed.jsonl`, `panels.jsonl`, `check.log` and `changed.json`.
+
+| Car | Assembly and mesh | Shader | Triangles |
+| --- | --- | --- | ---: |
+| AST_DB11_17 | CenterStack/centerStackBezels_a_LODS0 | int_simpleglass | 266 |
+| AST_DB11_RETAIL_17 | CenterStack/centerStackBezels_a_LODS0 | int_simpleglass | 266 |
+| AST_DB5Bond_64 | CenterStack/nav_a_LODS0 | int_simpleglass | 2 |
+| BMW_MCoupe_02 | Dash/gaugePod_a_LODS0&#124;glassGaugePod_a_LODS0 | int_simpleglass | 43 |
+| BUI_GSX_70 | CenterStack/centerStackStructure_a_LODS0 | int_simpleglass | 14 |
+| BUI_GSX_70 | Dash/glassGaugeCluster_a_LODS0 | int_simpleglass | 26 |
+| CHE_150UtilitySedan_55 | Dash/dashStructureBezels_label_a_LODS0 | int_simpleglass | 2 |
+| FOR_Anglia_59 | Dash/dashStructureBezels_label_a_LODS0 | int_simpleglass | 68 |
+| FOR_Capri_74 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 24 |
+| FOR_Capri_HE_74 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 24 |
+| FOR_DuallyHotRod_49 | CenterStack/centerStackStructure_a_LODS0 | int_simpleglass | 4 |
+| FOR_HooniganFiestaWRC_17 | Dash/dashPad_a_LODS0 | int_simpleglass | 48 |
+| FOR_HooniganFiestaWRC_17 | Gauges/gaugeCluster_a_LODS0 | int_simpleglass | 236 |
+| FOR_HooniganRS200_86 | Dash/glassGaugeCluster_a_LODS0 | int_simpleglass | 160 |
+| FOR_MSportFiesta_17 | Dash/dashPad_a_LODS0 | int_simpleglass | 48 |
+| FOR_MSportFiesta_17 | Gauges/gaugeCluster_a_LODS0 | int_simpleglass | 236 |
+| for_pursuitute_15 | CenterConsole/glassCenterConsoleStructure_a_LODS0&#124;glassShifterAssy_a_LODS0 | int_simpleglass | 94 |
+| for_pursuitute_15 | Dash/gaugePod_a_LODS0&#124;glassGaugePod_a_LODS0 | int_simpleglass | 101 |
+| FOR_RS200Evolution_87 | Dash/glassGaugeCluster_a_LODS0 | int_simpleglass | 160 |
+| GTA_Spano_16 | CenterConsole/centerConsoleStructure_label_a_LODS0 | int_simpleglass | 2 |
+| GTA_Spano_16 | CenterStack/centerStackStructure_label_a_LODS0 | int_simpleglass | 104 |
+| HOL_CommodoreVK_85 | Dash/dashStructure_a_LODS0 | int_simpleglass | 378 |
+| HON_CivicRS_74 | Dash/dashStructure_a_LODS0&#124;glassGaugePod_a_LODS0 | int_simpleglass | 52 |
+| INT_Scout800A_70 | CenterStack/centerStackStructure_a_LODS0 | int_simpleglass | 10 |
+| JAG_CX75_10 | CenterStack/centerStackBezels_a_LODS0 | int_simpleglass | 244 |
+| JAG_FTypeProject7_16 | CenterConsole/centerConsoleStructure_label_a_LODS0 | int_simpleglass | 8 |
+| JAG_MkII38_59 | Dash/dashStructure_a_LODS0 | int_simpleglass | 86 |
+| JAG_MkII38_59 | Dash/steeringColumn_a_LODS0 | int_simpleglass | 28 |
+| LOT_Cortina_66 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 8 |
+| LOT_EspritBond_77 | CenterConsole/centerConsoleBezels_a_LODS0 | int_simpleglass | 2 |
+| LR_Defender_97 | Dash/dashPad_a_LODS0 | int_simpleglass | 2 |
+| LR_RangeRover_70 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 2 |
+| MAS_A6GCS53_53 | Dash/glassSteeringWheel_a_LODS0 | int_simpleglass | 145 |
+| MAZ_RX7SpiritR_02 | CenterStack/centerStackBezels_label_a_LODS0 | int_simpleglass | 82 |
+| MCL_Speedtail_19 | Dash/dashPad_a_LODS0 | int_simpleglass | 16 |
+| MER_A45AMG_13 | Gauges/gaugeCluster_a_LODS0&#124;glassGaugeCluster_a_LODS0 | int_simpleglass | 71 |
+| MER_AMGHammer_87 | Gauges/gaugeCluster_a_LODS0&#124;glassGaugeCluster_a_LODS0 | int_simpleglass | 23 |
+| MER_C63AMGCoupe_16 | CenterStack/glassGaugeCenterStack_a_LODS0 | int_simpleglass | 14 |
+| MG_MGA_58 | Dash/dashStructureBezels_a_LODS0 | gls_ch2glossopacityemissive | 98 |
+| MIN_Traveller_65 | Dash/steeringColumn_a_LODS0 | int_simpleglass | 70 |
+| MOR_AeroSS_10 | CenterStack/centerStackStructure_a_LODS0 | int_simpleglass | 2 |
+| MOR_AeroSS_10 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 42 |
+| MRC_Coupe_49 | CenterStack/centerStackStructure_a_LODS0 | int_simpleglass | 40 |
+| MRS_MinorIITraveler_53 | Dash/dashPad_label_a_LODS0 | int_simpleglass | 134 |
+| NIS_510_70 | Dash/gaugePod_a_LODS0&#124;glassGaugePod_a_LODS0 | int_simpleglass | 97 |
+| NIS_Skyline2000GTR_71 | CenterStack/centerStackBezels_a_LODS0 | int_simpleglass | 2 |
+| PON_GTOJudge_69 | CenterStack/centerStackBezels_a_LODS0 | int_simpleglass | 2 |
+| POR_718CaymanGTS_18 | CenterStack/nav_a_LODS0 | int_simpleglass | 34 |
+| POR_718CaymanGTS_18 | Dash/dashStructure_a_LODS0 | int_simpleglass | 66 |
+| POR_918Spyder_14 | CenterConsole/centerConsoleStructure_label_a_LODS0 | int_simpleglass | 246 |
+| RAM_RebelTRX_17 | CenterStack/centerStackStructure_a_LODS0 | int_simpleglass | 12 |
+| SHE_1000_12 | Gauges/glassGaugeClusterCustom_a_LODS0&#124;glassGaugeCluster_a_LODS0 | int_simpleglass | 249 |
+| VAU_MonaroVXR_05 | CenterStack/centerStackStructure_label_a_LODS0 | int_simpleglass | 6 |
+| VW_Baja_70 | Dash/dashStructure_a_LODS0 | int_simpleglass | 192 |
+| VW_KarmannGhia_67 | Dash/dashStructureBezels_a_LODS0 | int_simpleglass | 18 |
 
 ## Remaining work
 
