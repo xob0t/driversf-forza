@@ -81,6 +81,7 @@ class SceneInputs:
     rake_pose: tuple[float, float, float] | None = None  # (y_pivot, mid_z, theta) applied by fh4._apply_rake_pitch
     plate_locators: tuple[PlateLocator, ...] = ()  # FH4 stock Plate base slabs (never in car.body)
     calipers: SceneCalipers | None = None  # FH4 stock non-spinning brake calipers
+    forzavista: list = field(default_factory=list)  # FH4 SLOD, only for individual damage panels
 
 
 @dataclass

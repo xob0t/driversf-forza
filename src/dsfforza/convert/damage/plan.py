@@ -2784,7 +2784,9 @@ class DamagePlan:
         return pair_sub_tris, sub_pair_ks
 
     # -- geometry --
-    def _geometry(self, builder, sections, lod, f: HostField, record_box: bool = False, **kwargs) -> dict[tuple, list]:
+    def _geometry(
+        self, builder, sections, lod, f: HostField, record_box: bool = False, vista=None, **kwargs
+    ) -> dict[tuple, list]:
         """Per panel: add_geometry over that panel's triangles, then s9, s12 and
         normal deltas written into the new vertices."""
         assign = self.assignment(sections, lod)
@@ -2814,16 +2816,24 @@ class DamagePlan:
             )
         for pair in sorted(by_pair):
             secs = [s for s in sections if id(s) in by_pair[pair]]
+            triangles = pair_sub_tris.get(pair, {})
+            coarse = vista.separate(secs, triangles) if vista else None
             subs = self.f2d.add_geometry(
                 builder,
                 secs,
                 lod,
                 self.place,
                 wheel=False,
-                sub_tris=pair_sub_tris.get(pair, {}),
+                sub_tris=triangles,
                 glass_slots=glass_slots,
                 **kwargs,
             )
+            if coarse:
+                original = self.f2d.add_geometry(
+                    builder, secs, lod, self.place, wheel=False, sub_tris=coarse, glass_slots=glass_slots, **kwargs
+                )
+                vista.coarse.update(s.uid for s in original)
+                subs.extend(original)
             pts = self._finish(builder, subs, pair, f, record_box=record_box)
             if record_box:
                 self._record_box(pair, pts)
@@ -4462,14 +4472,19 @@ class DamagePlan:
         hf_plates = kwargs.pop("host_free_plates", None)
         if kwargs.get("lamps") is not None:
             self._lamps = kwargs["lamps"]
-        panel_subs = self._geometry(builder, self.car.body, lod, self.full_field, record_box=True, **kwargs)
+        vista = kwargs.pop("vista", None)
+        panel_subs = self._geometry(
+            builder, self.car.body, lod, self.full_field, record_box=True, vista=vista, **kwargs
+        )
         if hf_plates:
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=False)
+        part_lods.setdefault(0, {})[mask] = self._merge(builder, panel_subs)
+        if vista:
+            vista.install(self, builder, panel_subs, kwargs["textures"])
         for pair, subs in panel_subs.items():
             part = self.panels[pair].part if pair in self.panels else None
             if part is not None and part != 0:
                 part_lods.setdefault(part, {}).setdefault(mask, []).extend(subs)
-        part_lods.setdefault(0, {})[mask] = self._merge(builder, panel_subs)
         self.report["panels"].setdefault(
             str(mask), {self.label(p): sum(s.index_count // 3 for s in subs) for p, subs in panel_subs.items()}
         )

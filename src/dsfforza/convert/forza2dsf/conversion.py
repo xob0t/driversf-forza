@@ -1026,6 +1026,11 @@ def convert(
         part_lods: dict[int, dict[int, list[NewSub]]] = {0: {}}
         for mask, lod in opts.lods.items():
             if dmg is not None:  # per-panel parts plus the merged part 0
+                vista = None
+                if car.scene is not None:
+                    from dsfforza.convert import fh4_forzavista
+
+                    vista = fh4_forzavista.replacement(dmg, mask, tex_full)
                 dmg.full_lod(
                     builder,
                     part_lods,
@@ -1036,6 +1041,7 @@ def convert(
                     skin=skin,
                     lamps=lamps,
                     sky_map=full_sky,
+                    vista=vista,
                     host_free_plates=hf_plates,
                 )
             else:
@@ -1475,7 +1481,13 @@ def convert(
         report["paint"] = paint.install(stream, full, colours, nonr_limit=NONR_LIMIT[0] - 0x400)
         log(f"paint: {report['paint'].get('installed')} factory colours (host had {report['paint'].get('host_count')})")
 
-    if opts.full_check is not None and opts.textures and not opts.skip_full:
+    # port_car first retries without optional damage geometry at the same detail.
+    if (
+        opts.full_check is not None
+        and opts.textures
+        and not opts.skip_full
+        and not report.get("damage", {}).get("forzavista")
+    ):
         decals.fit(full, report["decals"], opts.full_check, log)
     full_already_over = (
         not opts.full_only and not opts.skip_full and opts.full_check is not None and bool(opts.full_check(full))

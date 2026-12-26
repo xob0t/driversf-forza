@@ -1773,6 +1773,14 @@ def build_car(
                 retry_cache,
                 host_free=host_free,
             )
+        # Test the finished entry including sound and handling before reducing
+        # artwork, calipers, the cabin, rotors or any driving LOD.
+        if game == "FH4" and report.get("damage", {}).get("forzavista") and (early_over or check(clones[0], 0)[1]):
+            from dsfforza.convert import fh4_forzavista
+
+            log(f"{car.name}: retrying the same LODs without Forzavista detail")
+            car = fh4_forzavista.without_detail(car)
+            continue
         caliper_blob = None
         if not early_over and "brake_calipers" in report:
             calipers.settle(stream, clones[0], None if probe else clones[2], report["brake_calipers"])
