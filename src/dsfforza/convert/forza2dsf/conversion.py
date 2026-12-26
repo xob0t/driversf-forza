@@ -287,6 +287,7 @@ def convert(
             hf_place,
             uid_prefix=hf_prefix,
             gamedb=hf_db,
+            engine=getattr(opts.damage_opts, "engine", None),
             split_rear_wheel=want_rear_split,
             tyres=tyres,
             occupant_rig=opts.occupant_rig,

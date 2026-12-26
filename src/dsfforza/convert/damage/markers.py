@@ -365,63 +365,101 @@ def _merge_section_boxes(sec_boxes: dict[str, Box], pred) -> Box | None:
     return Box.of(pts) if pts else None
 
 
+def _placement_sign_ok(placement: str, z: float, mid_z: float = 0.0) -> bool:
+    """Verify a placed DSF z-coordinate (`+z` forward/front, `-z` rear/mid, NOT raw
+    Forza mesh space) lies on the side of the car's longitudinal midpoint `mid_z`
+    matching Forza's front (`z > mid_z`) vs mid/rear (`z < mid_z`) placement."""
+    return z > mid_z if placement == "front" else z < mid_z
+
+
+def _engine_fallback_z(
+    placement: str,
+    body_box: Box,
+    glass_f_box: Box | None,
+    axles: tuple[float, float] | None,
+) -> float:
+    """Zero-constant geometric fallback z when no matching engine-cover section exists."""
+    if placement == "front":
+        if glass_f_box is not None:
+            return 0.5 * (glass_f_box.hi[2] + body_box.hi[2])
+        if axles is not None:
+            return axles[1]
+        return 0.5 * (body_box.centre[2] + body_box.hi[2])
+    if placement == "mid":
+        return axles[0] if axles is not None else 0.5 * (body_box.lo[2] + body_box.centre[2])
+    if axles is not None:
+        return 0.5 * (axles[0] + body_box.lo[2])
+    return 0.5 * (body_box.lo[2] + body_box.centre[2])
+
+
 def engine_marker_target(
     car,
     place,
-    h: upvh_mod.Hierarchy,
+    h: upvh_mod.Hierarchy | None,
     engine: str | None,
+    *,
+    axles: tuple[float, float] | None = None,
+    engine_box: Box | None = None,
 ) -> tuple[float, float, float] | None:
     """Centreline `(0.0, y, z)` for engine marker role 81 from Forza's engine placement
     (`Data_Car.EnginePlacementID`: `'front'`, `'mid'`, `'rear'`) and Forza body geometry.
 
-    Zero fitted constants:
-    - Front: `hood*` section box centre (514/525 cars); fallback midpoint between
-      `glassF` front edge and body nose (or front axle) at windscreen cowl height `glassF.lo.y`.
-    - Mid: `trunk*` engine-cover box centre when its forward edge reaches ahead of
-      the rear axle (`trunk.hi.z > rear_z`, excluding rear luggage boots behind the
-      axle such as Miura/XJ220/Boxster/Clio V6/MR2; 144/165 cars); fallback rear
-      axle `rear_z` at `glassF.lo.y` (or body centre y).
-    - Rear: `trunk*` engine-lid box centre (20/31 cars); fallback midpoint of the
-      rear overhang between `rear_z` and body tail at `glassF.lo.y` (or body centre y).
+    All spatial inputs (`engine_box`, placed cover/body boxes, `axles`, and the returned
+    coordinates) are in **placed DSF coordinates** (`+z` forward/front, `-z` rear/mid),
+    NOT raw Forza mesh space. Sign guards compare against the car's longitudinal midpoint
+    `mid_z = 0.5 * (rear_z + front_z)` when axles are available (else `body_box.centre[2]`,
+    else `0.0`), so vanilla hosts with large `axle_mid` offsets stay shift-invariant.
+
+    Zero fitted constants (shared between donor `patch_markers` and host-free `hierarchy_gen`):
+    - Tier 1 (optional `engine_box` hook, e.g. FH4 `Engine` attachment, in placed DSF coords):
+      box centre `(0.0, cy, cz)` when its `z` relative to `mid_z` matches `engine`.
+    - Tier 2 (engine-bay cover, midpoint-relative sign-guarded):
+      - Front: `hood*` section box centre with `cz > mid_z` (514/525 FM4/FH1 cars).
+      - Mid: `trunk*` engine-cover box centre with `cz < mid_z` whose forward edge reaches
+        ahead of the rear axle (`trunk.hi.z > rear_z`, excluding rear luggage boots behind
+        the axle such as Miura/XJ220/Boxster/Clio V6/MR2; 144/165 cars).
+      - Rear: `trunk*` engine-lid box centre with `cz < mid_z` (20/31 cars).
+    - Tier 3 (geometric fallback at windscreen cowl height `glassF.lo.y`, or `body_box.centre[1]`):
+      - Front: midpoint between `glassF.hi.z` and `body.hi.z` (else `front_z`).
+      - Mid: `rear_z`.
+      - Rear: midpoint of the rear overhang `0.5 * (rear_z + body.lo.z)`.
     """
     placement = (engine or "").strip().lower()
     if placement not in ("front", "mid", "rear"):
         return None
-    sec_boxes, body_box = _section_boxes(car, place)
+    resolved_axles = axles if axles is not None else (_wheel_axle_z(h) if h is not None else None)
+    sec_boxes: dict[str, Box] | None = None
+    body_box: Box | None = None
+    if resolved_axles is not None:
+        mid_z = 0.5 * (resolved_axles[0] + resolved_axles[1])
+    else:
+        sec_boxes, body_box = _section_boxes(car, place)
+        mid_z = body_box.centre[2] if body_box is not None else 0.0
+    if engine_box is not None and _placement_sign_ok(placement, engine_box.centre[2], mid_z):
+        return (0.0, engine_box.centre[1], engine_box.centre[2])
+    if sec_boxes is None:
+        sec_boxes, body_box = _section_boxes(car, place)
     if body_box is None:
         return None
     hood_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("hood"))
     trunk_box = _merge_section_boxes(sec_boxes, lambda n: n.startswith("trunk"))
     glass_f_box = _merge_section_boxes(sec_boxes, lambda n: fm.glass_name(n) == "glassf")
-    axles = _wheel_axle_z(h)
-    fallback_y = glass_f_box.lo[1] if glass_f_box is not None else body_box.centre[1]
+    rear_z = resolved_axles[0] if resolved_axles is not None else None
 
-    if placement == "front":
-        if hood_box is not None:
-            return (0.0, hood_box.centre[1], hood_box.centre[2])
-        if glass_f_box is not None:
-            z = 0.5 * (glass_f_box.hi[2] + body_box.hi[2])
-        elif axles is not None:
-            z = axles[1]
-        else:
-            z = 0.5 * (body_box.centre[2] + body_box.hi[2])
-        return (0.0, fallback_y, z)
-
-    if placement == "mid":
-        rear_z = axles[0] if axles is not None else None
-        if trunk_box is not None and (rear_z is None or trunk_box.hi[2] > rear_z):
-            return (0.0, trunk_box.centre[1], trunk_box.centre[2])
-        z = rear_z if rear_z is not None else 0.5 * (body_box.lo[2] + body_box.centre[2])
-        return (0.0, fallback_y, z)
-
-    # Rear engine placement.
-    if trunk_box is not None:
+    if placement == "front" and hood_box is not None and _placement_sign_ok(placement, hood_box.centre[2], mid_z):
+        return (0.0, hood_box.centre[1], hood_box.centre[2])
+    if (
+        placement == "mid"
+        and trunk_box is not None
+        and _placement_sign_ok(placement, trunk_box.centre[2], mid_z)
+        and (rear_z is None or trunk_box.hi[2] > rear_z)
+    ):
         return (0.0, trunk_box.centre[1], trunk_box.centre[2])
-    if axles is not None:
-        z = 0.5 * (axles[0] + body_box.lo[2])
-    else:
-        z = 0.5 * (body_box.lo[2] + body_box.centre[2])
-    return (0.0, fallback_y, z)
+    if placement == "rear" and trunk_box is not None and _placement_sign_ok(placement, trunk_box.centre[2], mid_z):
+        return (0.0, trunk_box.centre[1], trunk_box.centre[2])
+
+    fallback_y = glass_f_box.lo[1] if glass_f_box is not None else body_box.centre[1]
+    return (0.0, fallback_y, _engine_fallback_z(placement, body_box, glass_f_box, resolved_axles))
 
 
 def _insert_engine_marker(data: bytes, target: tuple[float, float, float]) -> tuple[bytes, int] | None:
@@ -482,9 +520,11 @@ def _patch_engine_marker(
     place,
     engine: str | None,
     report: dict,
+    *,
+    engine_box: Box | None = None,
 ) -> bytes:
     h = upvh_mod.parse(data)
-    target = engine_marker_target(car, place, h, engine)
+    target = engine_marker_target(car, place, h, engine, engine_box=engine_box)
     if target is None:
         return data
     recs = [r for r in h.records if r.type == 3 and r.role == ENGINE_MARKER_ROLE and r.marker >= 0]
@@ -495,6 +535,7 @@ def _patch_engine_marker(
             at = base + r.marker * 0x20
             old = struct.unpack_from("<3f", out, at)
             struct.pack_into("<3f", out, at, *target)
+            struct.pack_into("<4f", out, at + 0x10, *ENGINE_MARKER_QUAT)
             report[f"role {ENGINE_MARKER_ROLE} (rec {r.index})"] = {
                 "pos": [round(c, 3) for c in target],
                 "moved": round(math.dist(old, target), 3),
@@ -520,6 +561,7 @@ def patch_markers(
     bumper_boxes: tuple[Box, Box] | None = None,
     lamps=None,
     engine: str | None = None,
+    engine_box: Box | None = None,
 ) -> tuple[bytes, dict]:
     """Relocate active glass (63/64/65/67), front coupling (46), engine (81) and
     light-trail (85) markers/attachments onto the ported Forza geometry."""
@@ -529,5 +571,5 @@ def patch_markers(
     _patch_glass_markers(out, h, car, place, report)
     _patch_coupling_marker(out, h, bumper_boxes, report)
     _patch_trail_attachments(out, h, report, lamps=lamps)
-    patched = _patch_engine_marker(bytes(out), car, place, engine, report)
+    patched = _patch_engine_marker(bytes(out), car, place, engine, report, engine_box=engine_box)
     return patched, report

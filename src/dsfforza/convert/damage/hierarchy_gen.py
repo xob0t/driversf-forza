@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import itertools
 import math
-import sqlite3
 import struct
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -35,6 +34,7 @@ from dsfforza.convert.cockpit.hierarchy import (
     seat_for_marker,
 )
 from dsfforza.convert.damage.core import MOUNT_REACH, MOUNT_TOUCH, NOT_MOVED, Box, load_mesh
+from dsfforza.convert.damage.exposed import engine_placement
 from dsfforza.convert.damage.hull import (
     RootHullSpec,
     build_root_hull,
@@ -48,6 +48,7 @@ from dsfforza.convert.damage.hull import (
 from dsfforza.convert.damage.markers import (
     FRONT_BUMPER_ROLE,
     _glass_pose,
+    engine_marker_target,
     tail_trail_targets,
 )
 from dsfforza.convert.damage.parts import part_components_arrays
@@ -903,22 +904,6 @@ def _detect_steering(car, place, body_box: Box, cockpit_fit) -> tuple[Vec3, Vec3
     return pivot, _DEFAULT_STEERING_AXIS, cluster, gauges
 
 
-def _engine_placement_id(gamedb: Path | None, media: str) -> int | None:
-    if gamedb is None or not Path(gamedb).exists():
-        return None
-    con = sqlite3.connect(f"file:{Path(gamedb).as_posix()}?mode=ro", uri=True)
-    try:
-        row = con.execute(
-            "SELECT EnginePlacementID FROM Data_Car WHERE lower(MediaName) = lower(?)",
-            (media,),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    return int(row[0]) if row and row[0] is not None else None
-
-
 def _detect_exhausts(car, place, panels: dict[int, Box], exhaust_tips) -> list[ExhaustSpec]:
     """Resolve up to 4 role-77 exhaust tips from Forza geometry."""
     from dsfforza.convert import exhaust as exh_mod
@@ -1129,6 +1114,7 @@ def detect_layout(
     place,
     *,
     gamedb: Path | None = None,
+    engine: str | None = None,
     info=None,
     cockpit_fit=None,
     lamps=None,
@@ -1206,12 +1192,12 @@ def detect_layout(
     if drop > 0.0:
         drv_seat = (drv_seat[0], drv_seat[1] - drop, drv_seat[2])
 
-    eng_id = _engine_placement_id(db, car.name)
-    eng_z = (
-        (panels[5].centre[2] if 5 in panels else rear_z + 0.25 * dims.wheelbase)
-        if eng_id in (2, 3)
-        else (panels[4].centre[2] if 4 in panels else front_z)
+    resolved_engine = (
+        engine_placement(car.name, [db] if db is not None else (), car.folder) if engine is None else engine
     )
+    engine_pos = engine_marker_target(car, place, None, resolved_engine or "front", axles=(rear_z, front_z))
+    if engine_pos is None:
+        engine_pos = (0.0, body_box.centre[1], front_z)
     return CarLayout(
         body_box=body_box,
         body_class=body_class,
@@ -1234,7 +1220,7 @@ def detect_layout(
         cluster_pivot=cluster_piv,
         gauges=gauges,
         exhausts=_detect_exhausts(car, place, panels, exhaust_tips),
-        engine_pos=(0.0, body_box.centre[1], eng_z),
+        engine_pos=engine_pos,
         tail_trails=_detect_tail_trails(sec_tris, body_box, lamps),
         has_side_doors=has_side_doors,
         panel_points=panel_pts,
@@ -2478,6 +2464,7 @@ def install_host_free_hierarchy(
     *,
     uid_prefix: bytes,
     gamedb: Path | None = None,
+    engine: str | None = None,
     split_rear_wheel: bool | None = None,
     tyres: dict | None = None,
     occupant_rig: int | str | None = None,
@@ -2510,6 +2497,7 @@ def install_host_free_hierarchy(
         spool_id,
         uid_prefix,
         exclude_sections,
+        engine,
     )
     gen = retry_cache.get(cache_key) if retry_cache is not None else None
     if gen is None:
@@ -2518,6 +2506,7 @@ def install_host_free_hierarchy(
             dims,
             place,
             gamedb=gamedb,
+            engine=engine,
             occupant_rig=occupant_rig,
             split_rear_wheel=split_rear_wheel,
             tyres=tyres,
