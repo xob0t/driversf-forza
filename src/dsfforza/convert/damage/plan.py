@@ -4478,13 +4478,13 @@ class DamagePlan:
         )
         if hf_plates:
             self.append_host_free_plates(builder, panel_subs, hf_plates, lod, exterior=False)
-        part_lods.setdefault(0, {})[mask] = self._merge(builder, panel_subs)
         if vista:
             vista.install(self, builder, panel_subs, kwargs["textures"])
         for pair, subs in panel_subs.items():
             part = self.panels[pair].part if pair in self.panels else None
             if part is not None and part != 0:
                 part_lods.setdefault(part, {}).setdefault(mask, []).extend(subs)
+        part_lods.setdefault(0, {})[mask] = self._merge(builder, panel_subs)
         self.report["panels"].setdefault(
             str(mask), {self.label(p): sum(s.index_count // 3 for s in subs) for p, subs in panel_subs.items()}
         )

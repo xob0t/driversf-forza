@@ -1,5 +1,5 @@
-"""FH4 opening-panel detail. Only the individual damaged parts at mask 4
-receive SLOD replacements. See research/fh4-forzavista.md.
+"""FH4 opening-panel detail in the full entry's mask 4 panel and merged
+draws. See research/fh4-forzavista.md.
 """
 
 from __future__ import annotations
@@ -264,7 +264,8 @@ class Replacement:
     def install(self, damage, builder, panels, textures):
         from dsfforza.convert.damage.tree import compact
 
-        # The merged intact car has already taken its own index ranges.
+        # DSF still draws part 0 after panel removal. Replace the coarse
+        # ranges before merging so both paths use the same s9-bound vertices.
         for subs in panels.values():
             subs[:] = [s for s in subs if s.uid not in self.coarse]
         compact(builder, [s for s in builder.subs if s.uid not in self.coarse])

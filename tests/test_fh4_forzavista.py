@@ -170,7 +170,7 @@ def test_bundled_engine_bay_replaces_the_low_engine_surface():
     assert not vista.Replacement(owners, [_draw("engine")]).separate(sections, {id(bay): 1})
 
 
-def test_individual_panel_replaces_coarse_draw_after_intact_merge():
+def test_panel_and_merged_body_both_replace_the_coarse_draw():
     builder = Builder(b"test")
     mat = b"material"
     builder.layout[mat] = (28, 5)
@@ -186,13 +186,15 @@ def test_individual_panel_replaces_coarse_draw_after_intact_merge():
         _finish=Mock(),
     )
     plan._geometry = Mock(return_value={pair: [coarse]})
-    plan._merge = lambda b, p: [b.add_flat(mat, bytes(3 * 28), [0, 1, 2])] if p[pair] == [coarse] else []
+    plan.f2d = SimpleNamespace(NewSub=type(coarse))
+    plan._merge = lambda b, p: DamagePlan._merge(plan, b, p)
     detail = vista.Replacement({"engine": pair}, [_draw("engine")], {coarse.uid})
     lods = {}
     with patch.object(vista, "_palette", return_value=(mat, {(20, 40, 60): (0.5, 0.5)}, 128)):
         DamagePlan.full_lod(plan, builder, lods, 4, 3, vista=detail, textures=object())
-    assert lods[0][4] == [builder.subs[0]]
-    assert lods[1][4] == [builder.subs[1]]
+    assert lods[0][4] == [builder.subs[1]]
+    assert lods[1][4] == [builder.subs[0]]
+    assert builder.subs[0].base_vertex == builder.subs[1].base_vertex == 3
     assert coarse not in builder.subs
     assert plan._finish.call_args.kwargs == {"record_box": False}
     assert plan._finish.call_args.args[2] == pair

@@ -152,12 +152,13 @@ UVs.
 
 ## DSF assembly and budget
 
-The individual parts at mask 4 receive the replacement after the intact
+The individual parts at mask 4 receive the replacement before the
 part 0 merge. The existing body goes through normal panel assignment,
 seam and box recording. `split_exposed` retags existing triangles and
 preserves the source marker through dataclass replacement. It creates
-no extra floor. Keep the coarse draws in the intact merge and remove
-their individual ranges only for replaced assemblies. Thus the
+no extra floor. Remove coarse ranges only for replaced assemblies.
+The merged draw and the panel draw then index the same vertices, as
+on the Desanne in [damage](damage.md). Thus the
 Mustang's coarse enginebay and SLOD enginebay are mutually exclusive.
 
 On 60 cars the selected engine has no separate selected enginebay.
@@ -207,7 +208,9 @@ driving draws, resource headers, alignment and budget retries. At 28
 bytes per vertex and six per triangle the total is 898,471,790 bytes
 for 27,381,649 triangles. Among the 711 cars the medians are 43,506
 triangles and 1,473,866 geometry bytes. POR_356RSREmory_60 has both
-maxima at 139,826 triangles and 4,664,624 bytes. Two assemblies needed
+maxima at 139,826 triangles and 4,664,624 bytes. The additional merged
+index ranges cost six more bytes per triangle (164,289,894 bytes
+across the roster, 1,062,761,684 with the geometry). Two assemblies needed
 two index batches and 2,500 fit one. The largest single source mesh
 uses 27,296 vertices. The private DDS payloads total 2,455,248 bytes
 and peak at 5,248 per car. Only paired builds measure net archive cost.
