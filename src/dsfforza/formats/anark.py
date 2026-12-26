@@ -73,7 +73,8 @@ events  u32 bytes | per element: u32 elem, u32 n | (u32 event hash, u32 n | n x 
 slides  u32 0 | u32 bytes | slides: char name[16] ("Master Slide", "Slide1", "PROGRESS", "FLASH",
         "ON", "OFF") | u32 component element index | u8 mode (0 = plays/loops, 9 = held) | u32 start |
         u32 duration ms | u32 n | entries: u32 elem | u8 in-slide | u32 n props + (hash, value) |
-        u32 n tracks + (u16 enabled, u16 track index).
+        u32 n refs + (u8 kind, u8 enabled, u16 index), where kind 0 indexes tracks and kind 1
+        indexes the flat events action list (confirmed across all 416/416 cached FM4+FH1 BGFs).
 Name hashes (h32, h24): h = (h + c) * 65599 over the bytes; property keys keep the low 24 bits
 (top byte = a type tag).
 
@@ -458,9 +459,10 @@ def parse_tracks(d: bytes, p: int):
 
 
 def parse_slides(d: bytes, p: int):
-    """Slide section: u32 a, u32 b (lists, empty so far), u32 nbytes, then slides back to back:
+    """Slide section: u32 evbytes + events, u32 b (0), u32 nbytes, then slides back to back:
     name[16], u32 component elem index, u8 mode, u32 start, u32 duration, u32 n entries,
-    entry = u32 elem, u8 active, u32 nprops, props (hash, raw4), u32 ntracks, (u16 on, u16 track)."""
+    entry = u32 elem, u8 active, u32 nprops, props (hash, raw4), u32 nrefs,
+    (u8 kind, u8 enabled, u16 index) where kind 0 indexes tracks and kind 1 indexes events actions."""
     (nev,) = struct.unpack_from(">I", d, p)
     p += 4
     evend = p + nev
@@ -496,9 +498,16 @@ def parse_slides(d: bytes, p: int):
                 q += 8
             (nt,) = struct.unpack_from(">I", d, q)
             q += 4
-            trk = [struct.unpack_from(">HH", d, q + 4 * i) for i in range(nt)]
+            trk = []
+            act = []
+            for i in range(nt):
+                kind, enabled, idx = struct.unpack_from(">BBH", d, q + 4 * i)
+                if kind == 0:
+                    trk.append((enabled, idx))
+                elif kind == 1:
+                    act.append((enabled, idx))
             q += 4 * nt
-            entries.append({"elem": elem, "active": active, "props": props, "tracks": trk})
+            entries.append({"elem": elem, "active": active, "props": props, "tracks": trk, "actions": act})
         slides.append(
             {"name": name, "comp": comp, "mode": mode, "start": start, "dur": dur, "entries": entries, "off": p}
         )
@@ -510,8 +519,8 @@ def parse_slides(d: bytes, p: int):
 def parse_bgf(d: bytes):
     r = _parse_elements(d)
     beh, tracks, p = parse_tracks(d, r["rest"])
-    head, _events, slides, p = parse_slides(d, p)
-    r.update(behaviours=beh, tracks=tracks, slides=slides, slide_head=head, end=p, size=len(d))
+    head, events, slides, p = parse_slides(d, p)
+    r.update(behaviours=beh, tracks=tracks, events=events, slides=slides, slide_head=head, end=p, size=len(d))
     return r
 
 
