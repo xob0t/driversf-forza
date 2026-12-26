@@ -861,8 +861,11 @@ def _head_problems(m: dict) -> list[str]:
         src = m["source"]
         if not isinstance(src, dict):
             out.append("source must be an object")
-        elif "builder" in src and (not isinstance(src["builder"], str) or not src["builder"].strip()):
-            out.append("source.builder must be a non-empty string")
+        else:
+            if "builder" in src and (not isinstance(src["builder"], str) or not src["builder"].strip()):
+                out.append("source.builder must be a non-empty string")
+            if "plate_source" in src and src["plate_source"] not in ("vanilla", "emblem", "text"):
+                out.append("source.plate_source must be vanilla, emblem or text")
     return out
 
 
@@ -983,7 +986,7 @@ def write(
     return out
 
 
-def _glyph_problems(member: str, data: bytes) -> list[str]:
+def _glyph_problems(member: str, data: bytes, *, vanilla: bool = False) -> list[str]:
     try:
         w, h, depth, colour = png_size(data)
     except (ValueError, struct.error) as error:
@@ -992,6 +995,10 @@ def _glyph_problems(member: str, data: bytes) -> list[str]:
     if depth != 8 or colour != 6:
         out.append(f"{member}: 8-bit RGBA expected (depth {depth}, colour type {colour})")
     mw, mh = image_limits()[member]
+    if vanilla and member == PLATE:
+        # vehicles_font's 141 original FNTD rectangles (research/gui-assets.md,
+        # "Nameplate transport"). These use the stock code, never a new cell.
+        mw, mh = 100, 47
     if not (0 < w <= mw and 0 < h <= mh):
         out.append(f"{member}: {w} x {h}, larger than the glyph's {mw} x {mh}")
     return out
@@ -1068,7 +1075,9 @@ def _member_problems(
             raw = z.read(member)
             if loaded_images is not None and member in listed:
                 loaded_images[member] = raw
-            out += _glyph_problems(member, raw)
+            source = manifest.get("source")
+            vanilla = isinstance(source, dict) and source.get("plate_source") == "vanilla"
+            out += _glyph_problems(member, raw, vanilla=vanilla)
     if PICTURE in names:
         raw = z.read(PICTURE)
         if loaded_images is not None and PICTURE in listed:
@@ -1523,6 +1532,7 @@ def _package_input_fp(
         "picture": picture_sha256,
         "badge": badge_sha256,
         "plate": plate_sha256,
+        "plate_source": t["plate_source"],
         "emblem": emblem_sha256,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -1639,6 +1649,7 @@ def _pack_one_car(
     requires = list(PIPELINE_REQUIRES)
     requires.extend(shader_requirements(car_sp, summary=summary))
     source = {"pipeline": "dsfforza", "game": car["game"], "media": car["media"]}
+    source["plate_source"] = t["plate_source"]
     if car_builder is not None:
         source["builder"] = car_builder
     manifest = {
@@ -1705,44 +1716,44 @@ def _leased_thread_pool(label: str, wanted: int):
 _PACK_PARALLEL_MIN = 12  # below this, serial avoids ~0.5 s jobpool.lease startup overhead
 
 
-def _preload_and_render_plates(
-    gui,
-    unique_models: list[str],
-    img_index: dict[str, Path],
-    *,
-    image_cache: dict[str, object] | None = None,
-    pool=None,
-) -> dict[str, bytes]:
-    """Load cached plates from `image_cache` or `img_index` on the main thread, then render all unique plate PNGs."""
-    loaded_plates: set[tuple] = set()
-    for model in unique_models:
-        for pkey in gui.picture_plate_keys(model):
-            if pkey in loaded_plates:
-                continue
-            loaded_plates.add(pkey)
-            ckey = json.dumps(["plate", *pkey])
-            if image_cache is not None:
-                img = image_cache.get(ckey)
-                if img is not None:
-                    gui._TEXT_PLATES[pkey] = img
-            elif ckey in img_index:
-                img = _load_cached_image(gui, img_index[ckey])
-                if img is not None:
-                    gui._TEXT_PLATES[pkey] = img
+def _package_plates(build, chosen, texts, logo, pool, *, isos=None):
+    """Use the final PNGs of this GUI build, or resolve from source when
+    packaging a legacy or GUI-less build. Never select by display text."""
+    from dsfforza.game import gui_assets as gui
 
-    def _render_plate_png(model: str) -> bytes:
-        return _png_bytes(gui.nameplate(model))
-
-    if pool is not None and len(unique_models) > 4:
-        rendered = list(pool.map(_render_plate_png, unique_models))
-        return dict(zip(unique_models, rendered, strict=True))
-    return {m: _render_plate_png(m) for m in unique_models}
+    plates = {}
+    overrides = {}
+    cars = {car["media"]: car for car in chosen}
+    path = build / "gui" / "nameplates.zip"
+    if path.is_file():
+        with zipfile.ZipFile(path) as archive:
+            index = json.loads(archive.read("index.json"))
+            for m, car in cars.items():
+                info = index.get(m)
+                if not info or info["car"] != gui.plate_car_key(car):
+                    continue
+                # Preserve the GUI's names too, even if the disc with the
+                # string table is no longer available at packaging time.
+                texts[m] = info["names"]
+                if info["override"]:
+                    overrides[m] = texts[m]["model"]
+                png = archive.read(f"{m}.png")
+                if sha256(png) == info["sha256"]:
+                    plates[m] = info["source"], png
+    missing = [car for m, car in cars.items() if m not in plates]
+    if missing:
+        unnamed = [car for car in missing if car["media"] not in texts]
+        if unnamed:
+            texts.update(gui.car_texts(unnamed, isos))
+        fresh = gui.standalone_nameplates(missing, texts, overrides, logo, pool=pool)
+        plates.update({m: (plate.source, _png_bytes(plate.image)) for m, plate in fresh.items()})
+    return plates
 
 
 def _prepare_pack_tasks(
+    build: Path,
     gui,
     chosen: list[dict],
-    texts: dict,
     img_index: dict[str, Path],
     isos,
     *,
@@ -1780,24 +1791,23 @@ def _prepare_pack_tasks(
         logo_cache[make] = img
         return img
 
-    car_meta = [
-        (car, texts[car["media"]], gui.dsf_make(texts[car["media"]]["make"], texts[car["media"]]["model"]))
-        for car in chosen
-    ]
-    unique_models = list(dict.fromkeys(t["model"] for _car, t, _group in car_meta))
-    plate_pngs = _preload_and_render_plates(gui, unique_models, img_index, image_cache=image_cache, pool=pool)
-
     badge_pngs: dict[tuple[str, str], bytes] = {}
     tasks: list[tuple] = []
+    texts = {}
     try:
-        for car, t, group in car_meta:
+        plates = _package_plates(build, chosen, texts, logo, pool, isos=isos)
+        for car in chosen:
+            media = car["media"]
+            source, png = plates[media]
+            t = dict(texts[media], plate_source=source)
+            group = gui.dsf_make(t["make"], t["model"])
             bkey = (group, t["make"])
             badge_png = badge_pngs.get(bkey)
             if badge_png is None:
                 art = logo(group) or logo(t["make"]) or gui.maker_badge(group)
                 badge_png = _png_bytes(gui.badge_glyph(art))
                 badge_pngs[bkey] = badge_png
-            tasks.append((car, t, group, badge_png, plate_pngs[t["model"]]))
+            tasks.append((car, t, group, badge_png, png))
         return tasks
     finally:
         if ui is not None:
@@ -1873,7 +1883,6 @@ def pack(
     if missing:
         raise ValueError(f"not in {build / 'dngvehicles.json'}: {', '.join(missing)}")
     chosen = [cars[m] for m in media]
-    texts = gui.car_texts(chosen, isos)
     vanilla = Path(data.get("vanilla") or "out/vanilla/Install/dngvehicles.sp")
     emblems_by_game: dict[str, bytes] = {}
     for gname in dict.fromkeys((c.get("game") or "FM4").upper() for c in chosen):
@@ -1904,7 +1913,7 @@ def pack(
 
     n_unique_media = len(dict.fromkeys(media))
     with _pack_pool_ctx(n_unique_media, jobs) as pool:
-        tasks = _prepare_pack_tasks(gui, chosen, texts, img_index, isos, image_cache=image_cache, pool=pool)
+        tasks = _prepare_pack_tasks(build, gui, chosen, img_index, isos, image_cache=image_cache, pool=pool)
         unique_tasks, order_idx, badge_shas, plate_shas = _dedupe_pack_tasks(tasks, need_hashes=need_hashes)
         use_pkg_pool = pool is not None and len(unique_tasks) > 1
 

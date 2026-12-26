@@ -12,7 +12,7 @@ with --wide-glyphs.
   (Manufacturer, ManufacturerName); else a 16-bit badge glyph from badge.png
   (ManufacturerGlyph, one per maker group) and a ManufacturerName string;
 - a model DSF has under that maker: its vanilla plate (Model, ModelName); else a 16-bit
-  plate glyph from plate.png (ModelGlyph, one per text) and a ModelName string;
+  plate glyph from plate.png (ModelGlyph, shared by name and artwork) and a ModelName string;
 - the garage picture from picture.dds (Picture1 "dsfforza_<media>", the name register.lua
   checks a hud entry against);
 - GarageEmblem = 1..MAX_EMBLEMS when the car's package carries a garage card emblem
@@ -170,7 +170,7 @@ def _plan_entries(
     names = Strings(strings, used_strings)
     code = max([g.WIDE_FIRST - 1, *(c for c in used_codes if c >= g.WIDE_FIRST)]) + 1
     badge_codes: dict[str, int] = {}
-    plate_codes: dict[str, int] = {}
+    plate_codes: dict[tuple[str, bytes], int] = {}
     glyph_paths: dict[int, tuple[str, Path]] = {}
     picture_paths: dict[str, Path] = {}
     hud: dict[int, dict] = {}
@@ -189,20 +189,23 @@ def _plan_entries(
                 glyph_paths[badge_codes[group]] = ("badge", folder / "badge.png")
             if group in badge_codes:
                 entry["ManufacturerGlyph"] = badge_codes[group]
-        family = (n.get("family") or "").upper()
-        vanilla = next(
-            (hit for t in (model, family) if (hit := g.stock_model(models, group, t, norm_models)) is not None),
-            None,
-        )
+        vanilla = g.stock_model(models, group, model, norm_models)
+        path = folder / "plate.png"
+        # Legacy packages supplied generic text even for a stock family.
+        # Keep that fallback only when no resolved full-model plate is supplied.
+        source = car["manifest"].get("source", {}).get("plate_source")
+        if vanilla is None and (not source or not path.is_file()):
+            vanilla = g.stock_model(models, group, (n.get("family") or "").upper(), norm_models)
         if vanilla:
             entry["Model"], entry["ModelName"] = vanilla
         else:
             entry["ModelName"] = names.id_of(model)
-            if model not in plate_codes and (folder / "plate.png").exists():
-                plate_codes[model], code = code, code + 1
-                glyph_paths[plate_codes[model]] = ("plate", folder / "plate.png")
-            if model in plate_codes:
-                entry["ModelGlyph"] = plate_codes[model]
+            if path.is_file():
+                key = (model, path.read_bytes())
+                if key not in plate_codes:
+                    plate_codes[key], code = code, code + 1
+                    glyph_paths[plate_codes[key]] = ("plate", path)
+                entry["ModelGlyph"] = plate_codes[key]
         if (folder / "picture.dds").exists():
             name = f"dsfforza_{media.lower()}"
             picture_paths[name] = folder / "picture.dds"

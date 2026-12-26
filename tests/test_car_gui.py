@@ -174,11 +174,33 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn(gui_assets.EMBLEM_FIELD, hud[3])
 
     def test_family_plate(self):
+        """Format 1 archives predating source.plate_source keep the old family fallback."""
         self.models[("NISSAN", "SKYLINE")] = (11, "ID:240001")
         car = self.car(5, "NIS_SkylineX_99", "NISSAN", "SKYLINE GT-R X")
         car["manifest"]["names"]["family"] = "Skyline"
         hud, *_ = car_gui.plan([car], self.strings, set(), set(self.strings), emblem=set())
         self.assertEqual((hud[5]["Model"], hud[5]["ModelName"]), (11, "ID:240001"))
+
+    def test_same_model_distinct_artwork(self):
+        cars = [
+            self.car(1, "PON_A", "PONTIAC", "GTO"),
+            self.car(2, "MIT_B", "MITSUBISHI", "GTO"),
+            self.car(3, "PON_C", "PONTIAC", "GTO"),
+            self.car(4, "PON_D", "PONTIAC", "GTO", images=False),
+        ]
+        # Same size and label, different pixels. The third is a copy of the first.
+        (cars[1]["folder"] / "plate.png").write_bytes(xds.png_bytes(5, 2, bytearray(range(40))))
+        hud, paths, *_ = car_gui._plan_entries(cars[::-1], {}, set(), set(), emblem=set())
+        a, b = hud[1]["ModelGlyph"], hud[2]["ModelGlyph"]
+        self.assertEqual(hud[1]["ModelName"], hud[2]["ModelName"])
+        self.assertNotEqual(a, b)
+        self.assertEqual(hud[3]["ModelGlyph"], a)
+        self.assertNotIn("ModelGlyph", hud[4])
+        self.assertEqual(paths[a], ("plate", cars[0]["folder"] / "plate.png"))
+        self.assertEqual(paths[b], ("plate", cars[1]["folder"] / "plate.png"))
+        _, glyphs, *_ = car_gui.plan(cars, {}, set(), set(), emblem=set())
+        self.assertEqual(glyphs[a].px, bytearray(40))
+        self.assertEqual(glyphs[b].px, bytearray(range(40)))
 
     def test_normalized_stock_plate_and_cross_maker_isolation(self):
         self.makes["LAMBORGHINI"] = (49, "ID:242764")
