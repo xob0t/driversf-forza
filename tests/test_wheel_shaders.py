@@ -273,6 +273,9 @@ class TestFadingSharpRimS9(unittest.TestCase):
             def triangle_uvs(self, _s, _u, _k, raw):
                 return raw, None
 
+            def sub_uv_fn(self, section, sub):
+                return lambda k, raw: self.triangle_uvs(section, sub, k, raw)
+
             def sub_uv_batch(self, _s, _u, _k_arr, _raw):
                 return None, None, None, (None,)
 
