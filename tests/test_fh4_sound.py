@@ -2,6 +2,7 @@
 
 import io
 import struct
+import threading
 import unittest
 import wave
 from dataclasses import replace
@@ -170,6 +171,45 @@ class TestBank(unittest.TestCase):
 
 
 class TestConversion(unittest.TestCase):
+    def test_recordings_decode_overlapping_layers_once_in_rpm_order(self):
+        higher = replace(LAYER, rpm=2000, stream=5)
+        later = replace(LAYER, start=1400, end=1800)
+        groups = {"Exhaust": ("ex", [higher]), "EngineAmbient": ("en", [higher, later, LAYER])}
+        completed = threading.Event()
+        order = []
+
+        def decode(layer, executable):
+            self.assertEqual(executable, Path(__file__).resolve())
+            if layer.stream == LAYER.stream:
+                self.assertTrue(completed.wait(timeout=5))
+            order.append(layer.stream)
+            completed.set()
+            return layer
+
+        with (
+            patch.object(fev, "sources", return_value=("bank", groups)),
+            patch.object(fh4_sound.forza_audio, "DEFAULT_VGMSTREAM", Path(__file__)),
+            patch.object(fh4_sound, "decode", decode),
+        ):
+            data = fh4_sound.recordings(None, "test", 15000)
+        self.assertEqual(order, [5, 4, 5])
+        self.assertEqual(list(data["emissions"]), ["EngineAmbient", "Exhaust"])
+        self.assertEqual(data["emissions"]["EngineAmbient"]["loops"], [replace(LAYER, end=1800), higher])
+        self.assertEqual((data["idle"], data["redline"]), (LAYER.rpm, higher.rpm))
+
+    def test_recordings_propagate_decode_error_to_donor_fallback(self):
+        groups = {"Exhaust": ("ex", [LAYER, replace(LAYER, rpm=2000, stream=5)])}
+        with (
+            patch.object(fev, "sources", return_value=("bank", groups)),
+            patch.object(fh4_sound.forza_audio, "DEFAULT_VGMSTREAM", Path(__file__)),
+            patch.object(fh4_sound, "decode", side_effect=ValueError("bad wave")),
+        ):
+            with self.assertRaisesRegex(ValueError, "bad wave"):
+                fh4_sound.recordings(None, "test", 7000)
+            plan, report = fh4_sound.plan(None, [], None, Path("cars"), None, "test", 7000, log=lambda *_: None)
+        self.assertIsNone(plan)
+        self.assertEqual(report, {"ok": False, "reason": "bad wave"})
+
     def test_motor_only_templates_drop_combustion_events(self):
         sound = fh4_sound.sound
         hosts = fh4_sound.host_select

@@ -133,9 +133,10 @@ class _PackageInputs:
 
     @cached_property
     def backdrop(self):
-        return gui.vanilla_backdrop_with_coverage(jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True)[
-            0
-        ]
+        backdrop, _ = gui.vanilla_backdrop_with_coverage(
+            jobs=1, cache_dir=REPO / "out" / "fh4-gui-cache", fill_unknown=True
+        )
+        return backdrop
 
     @cached_property
     def game_emblem(self):
@@ -800,6 +801,19 @@ def stock(cars, database, rows, out, *, skip_split_tyres=False, players_only=Fal
     return checked
 
 
+def _release_car():
+    from dsfforza.convert import trim_art
+    from dsfforza.convert.forza2dsf import wheels
+
+    port_batch._clear_car_caches()
+    # These retry caches hold strong references to the car's sections, including
+    # all FH4 LOD0 vertices, long after the final LOD attempt.
+    wheels._ARCH_BODY_CACHE.clear()
+    wheels._ARCH_TREE_CACHE.clear()
+    trim_art._SPLIT_TRIM_CACHE.clear()
+    gc.collect()
+
+
 def _fleet_worker(task):
     import traceback
 
@@ -819,8 +833,7 @@ def _fleet_worker(task):
             traceback.print_exc()
             return spec.media, f"{type(exc).__name__}: {exc}"
         finally:
-            port_batch._clear_car_caches()
-            gc.collect()
+            _release_car()
     return spec.media, None
 
 
