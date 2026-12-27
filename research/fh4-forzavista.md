@@ -1490,9 +1490,10 @@ across five tiers without fitting:
    by assembly stem (`name`) instead of `(name, id(model))` so split
    `*_a__slod.modelbin` / `*_a.modelbin` pairs (`BUG_Chiron_17`,
    `BUG_Divo_19`, `DOD_ViperGTSACR_99`, `AUD_RS7_13`, `FOR_Coupe_40`,
-   `NIS_232_240SXFD_96`, `fer_250lm_65`) retain their pass `0x38`
-   decals while isolated art on an assembly without an opaque draw
-   remains excluded.
+   `NIS_232_240SXFD_96`, `fer_250lm_65`, and `JEE_DebertiWrangler_13`
+   with its 4-tri `blackHole` detail on `trunkbay_a__slod.modelbin`)
+   retain their pass `0x38` decals while isolated art on an assembly
+   without an opaque draw remains excluded.
 2. **`int_symbols` / `w_int_symbols` static unlit branch**: PS 111–131
    (`int_symbols`) and 117–137 (`w_int_symbols`) evaluate `[6].x`
    (`623365166`) by substituting `[0].rgb` (`3877557170`, unclamped)
@@ -1514,7 +1515,7 @@ across five tiers without fitting:
 4. **Expanded `_art_path` libraries**: admit `mfr_sponsorlogos`,
    `amw_badges` and `mfr_fabric` alongside the existing manufacturer
    swatch libraries.
-5. **DXBC-confirmed Part 1 switch and pass `0x11` sticker extensions**:
+5. **DXBC-confirmed Part 1 switch, sampling and pass `0x11` extensions**:
    - `m_ch1normglossalphaemissive` (PS 186–198, 869–879) and
      `int_m_ch1normglossalphaemissive` (PS 152–164, 214–227): reflection
      tint map `1284940182` (`t28`/`t21`) at `977636089` when
@@ -1536,23 +1537,49 @@ across five tiers without fitting:
      with `_NDO_DIFFUSE` (`[7].x`) on, `BADGE_METAL_SWITCH` (`[7].y`)
      off, `USE_OPACITY` (`[8].y`) off and `_art_path` on `t17`
      (`3165326196`), output `alpha=255` into the bay atlas.
+   - **Format-aware linear red and wrapped bilinear mask/gloss sampling**:
+     DXBC samples sRGB DXGI formats (`29`, `72`, `75`, `78`, `99`) to
+     linear float on `.r` (keeping `.a` linear) and uses linear-wrap
+     filtering across mismatched-resolution gloss/mask textures. Decoding
+     red through `_SRGB_TO_LINEAR` for sRGB DDS formats (e.g.
+     `por_944turbo_89` attachment 20 mesh 6, DXGI 99 `BC7_UNORM_SRGB`:
+     2,098 fewer falsely surviving cutout texels, crop `(65, 153)`
+     encoded `156 -> linear 85`) and resampling secondary gloss/mask
+     channels via floating-point wrapped bilinear (`fh4_badge_bake._sample(..., clamp=False)`)
+     eliminates the 8-bit clamped resize mismatch on `HON_CivicTypeR_18`
+     and the other mismatched-resolution gloss cars.
 
 ### Paired roster survey and builds
 
 Comparing baseline `d30849dd` against the changes across all 759 stock
 FH4 player cars:
 
-- **Roster coverage**: 137 cars gain artwork (+10 first-time artwork
-  cars, `567 -> 577`: `AUD_RS4_06`, `BMW_M3GTR_05`, `BMW_Z4_11`,
+- **Roster coverage**: 137 cars gain draws (+10 first-time artwork cars,
+  `567 -> 577`: `AUD_RS4_06`, `BMW_M3GTR_05`, `BMW_Z4_11`,
   `BUG_Chiron_17`, `BUG_Divo_19`, `LEX_LFA_10`, `MAS_A6GCS53_53`,
   `POR_46_356SL_51`, `WM_LykanHyperSport_16`, `por_928gts_93`), adding
   200 source draws / 6,200 triangles (0 regressions; 4 non-art stitch /
   diamond draws on `badge_ch1difnormglossao`, including 140 stitch
-  triangles on `RIM_Concept2_19`, stay excluded).
-- **DDS budget**: total bay DDS grows from 615,935,232 to 688,343,168
-  bytes (+72,407,936); peak DDS among the 137 changed cars is
-  5,679,744 bytes (5.42 MiB on `FER_GTC4Lusso_17`), well under the
-  32 MiB read cap.
+  triangles on `RIM_Concept2_19`, stay excluded). In addition to those
+  137 cars, 23 existing artwork cars receive pixel-only DXBC fixes with
+  unchanged draw/triangle counts (160 cars with changed artwork total):
+  2 existing `badge_ch1difgloss` cars (`MRS_Minor_53`: `122,634 ->
+  119,568` covered texels; `MRS_MinorIITraveler_53`: `55,753 -> 53,306`
+  covered texels) from sharing `bake_badge`'s sRGB linear-red coverage,
+  4 existing cars with DXGI 99 sRGB opacity/gloss masks
+  (`CHE_Corvette_20`, `FOR_MustangGT390_68`, `JAG_EtypeLightweight_64`,
+  `for_superdeluxewoody_46`), and 17 existing dual-surface/CH1 cars
+  with mismatched gloss/mask resolutions upgraded from 8-bit clamped
+  resize to floating-point wrapped bilinear sampling.
+- **Shader and atlas-page budget**: opaque pass `0x11` draws share the
+  existing `FORZA_Decal_badge.bay` shader type without introducing a
+  new shader. Across the roster, 12 cars gain an additional atlas page
+  (each page installs a texture + MACO: the 10 first-time artwork cars,
+  including `por_928gts_93`'s first 348,288-byte page, plus
+  `TVR_Griffith_18` and `fer_250lm_65` moving from 1 to 2 pages). Total
+  bay DDS grows from 615,935,232 to 688,343,168 bytes (+72,407,936);
+  peak DDS among changed cars is 5,679,744 bytes (5.42 MiB on
+  `FER_GTC4Lusso_17`), well under the 32 MiB read cap.
 - **Closed-lid check**: 0 newly added artwork draws protrude > 1 mm
   above closed bonnet/boot surfaces; `fh4_ext_badges` exterior badge
   textures remain SHA-256 byte-identical.

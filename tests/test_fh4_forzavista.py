@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+from tests.test_fh4_emblems import bc7
 
 from dsfforza.convert import fh4, fh4_aero, fh4_badge_bake, fh4_emblems, fh4_needles, fh4_paint, forza2dsf
 from dsfforza.convert import fh4_forzavista as vista
@@ -517,11 +518,18 @@ def _art_material(shader, values, paths):
     return SimpleNamespace(name="unrelated_slot_name", params=params)
 
 
-def _rgba_dds(pixels):
+def _rgba_dds(pixels, fmt=fh4_emblems.RGBA8_UNORM):
     arr = np.asarray(pixels, np.uint8)
     h, w = arr.shape[:2]
-    header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", fh4_emblems.RGBA8_UNORM, 3, 0, 1, 0)
+    header = dds.dds_header(w, h, 1, fourcc=b"DX10") + struct.pack("<5I", fmt, 3, 0, 1, 0)
     return header + arr.tobytes()
+
+
+def _channel_dds(values, *, alpha=False, fmt=fh4_emblems.RGBA8_UNORM):
+    arr = np.asarray(values, np.uint8)
+    rgba = np.zeros((*arr.shape, 4), np.uint8)
+    rgba[:, :, 3 if alpha else 0] = arr
+    return _rgba_dds(rgba, fmt=fmt)
 
 
 def test_symbol_alpha_and_linear_clamp_including_static_unlit_branch():
@@ -596,13 +604,13 @@ def test_normal_alpha_badge_and_separate_red_mask():
     with patch.object(vista.cal, "_load_dds_bytes", return_value=_rgba_dds(nrml)):
         rgba, _ = vista.artwork({}, mat, {})
         np.testing.assert_array_equal(rgba[0, [0, 2]], [[188, 188, 0, 255], [188, 188, 0, 0]])
-    mask = np.array([[255, 0]], np.uint8)
-    with patch.object(vista.cal, "_decode_mask_channel", return_value=mask) as read:
+    mask = _channel_dds([[255, 0]])
+    with patch.object(vista.cal, "_load_dds_bytes", return_value=mask):
         values.update({vista._NDO_DIFFUSE: False, em.TILING: (1, 1), 1559741323: (1, 1, 1), 2395847380: (0, 0, 1)})
         mat = _art_material("int_ch1_normdiffuseopacity", values, {em.OPACITY: "symbols"})
         rgba, _ = vista.artwork({}, mat, {})
-        assert read.call_args.kwargs["channel"] == 0
         assert tuple(rgba[0, 0]) == (0, 0, 255, 255)
+        assert tuple(rgba[0, 1]) == (0, 0, 255, 0)
         mat.params.parameters[vista._NDO_DIFFUSE].value = True
         assert vista.artwork({}, mat, {}) is None
         mat.params.parameters[vista._NDO_DIFFUSE].value = False
@@ -710,7 +718,7 @@ def test_dual_surface_uses_diffuse_alpha_gloss_red_and_tint_map():
     mat = _art_material("int_ch1_dualsurface_diffuse", values, paths)
     with (
         patch.object(vista.cal, "_decode_diffuse_lin", return_value=(np.full((1, 2, 3), 0.5), np.array([[243, 1]]))),
-        patch.object(vista.cal, "_decode_mask_channel", return_value=np.array([[0, 255]], np.uint8)),
+        patch.object(vista.cal, "_load_dds_bytes", return_value=_channel_dds([[0, 255]])),
     ):
         rgba, _ = vista.artwork({}, mat, {})
         np.testing.assert_array_equal(rgba[0], [[0, 0, 255, 243], [255, 188, 188, 1]])
@@ -839,8 +847,8 @@ def test_grilles_use_their_own_alpha_switch_and_clean_metal_path():
         2475239088: (1, 0, 0),
         em.BASE_COLOUR: (0, 0.5, 0),
     }
-    alpha = np.array([[0, 255]], np.uint8)
-    with patch.object(vista.cal, "_decode_mask_channel", return_value=alpha):
+    alpha = _channel_dds([[0, 255]], alpha=True)
+    with patch.object(vista.cal, "_load_dds_bytes", return_value=alpha):
         for shader in vista._GRILLES:
             mat = _art_material(shader, values, {em.BADGE_NORMAL_MAP: "grilles"})
             tile, scale = vista.artwork({}, mat, {})
@@ -892,9 +900,8 @@ def test_ch1_map_and_ch2_separate_opacity_use_distinct_switches():
         }
     )
     mat = _art_material("int_ch2diffnormglossalpha", values, {em.OPACITY: "nets"})
-    with patch.object(vista.cal, "_decode_mask_channel", return_value=mask) as read:
+    with patch.object(vista.cal, "_load_dds_bytes", return_value=_channel_dds([[170]])):
         tile, scale = vista.artwork({}, mat, {})
-        assert read.call_args.kwargs["channel"] == 0
         assert scale == (5, 6) and tuple(tile[0, 0]) == (0, 0, 255, 170)
         mat.params.parameters[1873099624].value = True
         assert vista.artwork({}, mat, {}) is None
@@ -915,12 +922,15 @@ def test_simple_surface_uses_separate_mask_and_red_coverage():
         3222774398: (0.5, 1, 1),
     }
     mat = _art_material(vista._SIMPLE, fields, {em.OPACITY: "screws", 1362743256: "mask"})
-    masks = np.array([[[7, 200]], [[0, 255]]], np.uint8)
-    with patch.object(vista.cal, "_decode_mask_channel", side_effect=masks):
+    blobs = {
+        mat.params.parameters[em.OPACITY].path: _channel_dds([[7, 200]]),
+        mat.params.parameters[1362743256].path: _channel_dds([[0, 255]]),
+    }
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
         tile, _ = vista.artwork({}, mat, {})
         np.testing.assert_array_equal(tile[0], [[255, 0, 255, 7], [188, 255, 0, 200]])
     mat.params.parameters[574333161].value = (1, 2)
-    with patch.object(vista.cal, "_decode_mask_channel", side_effect=masks):
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
         assert vista.artwork({}, mat, {}) is None
 
 
@@ -1144,9 +1154,8 @@ def test_normal_opacity_uses_alpha_and_constant_specular_product():
         },
         {em.BADGE_NORMAL_MAP: "stitch"},
     )
-    with patch.object(vista.cal, "_decode_mask_channel", return_value=np.array([[123]], np.uint8)) as read:
+    with patch.object(vista.cal, "_load_dds_bytes", return_value=_channel_dds([[123]], alpha=True)):
         tile, scale = vista.artwork({}, mat, {})
-        assert read.call_args.kwargs["channel"] == 3
         assert scale == (1, 2) and tuple(tile[0, 0]) == (188, 0, 255, 123)
         del mat.params.parameters[2475239088]
         assert vista.artwork({}, mat, {}) is None
@@ -1237,11 +1246,13 @@ def test_t2a_metal_ch1_tint_map_and_lerp_on_pass_0x38():
         if shader == "m_ch1normglossalphaemissive":
             values[em.OVERLAY] = False
         mat = _art_material(shader, values, {em.OPACITY: "symbols", fh4_badge_bake.TINT: "mfr", em.GLOSS: "mfr"})
-        opac = np.array([[200, 200]], np.uint8)
-        gloss = np.array([[0, 255]], np.uint8)
+        blobs = {
+            mat.params.parameters[em.OPACITY].path: _channel_dds([[200, 200]]),
+            mat.params.parameters[em.GLOSS].path: _channel_dds([[0, 255]]),
+        }
         tint = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         with (
-            patch.object(vista.cal, "_decode_mask_channel", side_effect=[opac, gloss]),
+            patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c, b=blobs: b[p]),
             patch.object(vista.cal, "_decode_diffuse_lin", return_value=(tint, np.full((1, 2), 255, np.uint8))),
         ):
             rgba, scale = vista.artwork({}, mat, {})
@@ -1280,11 +1291,13 @@ def test_t2a_diff_ch1_base_map_clamp_order_and_lerp():
             mat.params.parameters[
                 em.EMISSION_MAP
             ].path = "globaltextures/swatches/flatcolor_maskonechnblack_x.swatchbin"
-        opac = np.array([[180, 180]], np.uint8)
-        gloss = np.array([[0, 255]], np.uint8)
+        blobs = {
+            mat.params.parameters[em.OPACITY].path: _channel_dds([[180, 180]]),
+            mat.params.parameters[em.GLOSS].path: _channel_dds([[0, 255]]),
+        }
         diff = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         with (
-            patch.object(vista.cal, "_decode_mask_channel", side_effect=[opac, gloss]),
+            patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c, b=blobs: b[p]),
             patch.object(vista.cal, "_decode_diffuse_lin", return_value=(diff, np.full((1, 2), 255, np.uint8))),
         ):
             rgba, _ = vista.artwork({}, mat, {})
@@ -1357,3 +1370,79 @@ def test_t2b_pass_0x11_opaque_ndo_and_diff_ch1_emit_alpha_255():
     # Non-art pass 0x11 texture falls back to solid swatch, not textured artwork.
     ndo.params.parameters[em.PAINT_DIFFUSE].path = "Game:/Media/cars/_library/textures/screws/swatches/x.swatchbin"
     assert vista._opaque_art({}, ndo, {}) is None
+
+
+def test_srgb_opacity_mask_decodes_linear_red():
+    """DXGI 99 (BC7_UNORM_SRGB) and DXGI 29 (RGBA8_UNORM_SRGB) opacity masks decode red to linear before cutout."""
+    em = fh4_emblems
+    values = {
+        em.USE_OPACITY: True,
+        em.BASE_MAP: False,
+        em.DIFFUSE_MAP: False,
+        em.LERP: False,
+        em.TILING: (1, 1),
+        em.BASE_COLOUR: (0.5, 0.5, 0.5),
+        em.COLOUR: (1, 1, 1),
+        em.MULTIPLIER: (0, 0, 0),
+    }
+    mat = _art_material("int_ch1diffnormglossalpha", values, {em.OPACITY: "symbols"})
+    expected_lin = round(fh4_emblems._SRGB_TO_LINEAR[156] * 255.0)
+    assert expected_lin == 85  # Below DSF's 128 cutout threshold (e.g. por_944turbo_89 att 20 mesh 6).
+    # Real BC7_UNORM_SRGB (DXGI 99) vs BC7_UNORM (DXGI 98) and RGBA8_UNORM_SRGB (DXGI 29).
+    for payload, expected_alpha in (
+        (bc7(99, rgb=(156, 0, 0)), expected_lin),
+        (bc7(98, rgb=(156, 0, 0)), 156),
+        (_channel_dds(np.full((4, 4), 156, np.uint8), fmt=fh4_badge_bake._RGBA_SRGB), expected_lin),
+    ):
+        with patch.object(vista.cal, "_load_dds_bytes", return_value=payload):
+            rgba, _ = vista.artwork({}, mat, {})
+            assert int(rgba[0, 0, 3]) == expected_alpha
+    # Also check _solid_sheet (int_ch1_normdiffuseopacity) honors BC7_UNORM_SRGB linear red.
+    ndo = _art_material(
+        "int_ch1_normdiffuseopacity",
+        {
+            vista._NDO_DIFFUSE: False,
+            em.USE_OPACITY: True,
+            em.BADGE_METAL_SWITCH: False,
+            em.TILING: (1, 1),
+            em.BASE_COLOUR: (0.5, 0.5, 0.5),
+            707099360: (0, 0, 0),
+        },
+        {em.OPACITY: "symbols"},
+    )
+    with patch.object(vista.cal, "_load_dds_bytes", return_value=bc7(99, rgb=(156, 0, 0))):
+        rgba, _ = vista.artwork({}, ndo, {})
+        assert int(rgba[0, 0, 3]) == expected_lin
+
+
+def test_mismatched_resolution_gloss_uses_wrapped_bilinear_sampling():
+    """Mismatched gloss resolution upsamples with wrapped float bilinear taps matching DXBC, not clamped 8-bit resize."""
+    em = fh4_emblems
+    values = {
+        em.USE_OPACITY: True,
+        em.EMISSION: False,
+        em.DIFFUSE_MAP: False,
+        em.LERP: True,
+        em.TILING: (1, 1),
+        em.BADGE_GLOSS_TILING: (1, 1),
+        em.FIRST: (0, 0, 0),
+        em.COLOUR: (1, 1, 1),
+        em.MULTIPLIER: (1, 0, 0),
+    }
+    mat = _art_material("int_m_ch1normglossalphaemissive", values, {em.OPACITY: "symbols", em.GLOSS: "mfr"})
+    opac = np.full((8, 8), 255, np.uint8)
+    gloss = np.zeros((4, 4), np.uint8)
+    gloss[:, 3] = 255  # Sharp edge on the right border wraps into x=0 and x=7 on an 8-wide grid.
+    blobs = {
+        mat.params.parameters[em.OPACITY].path: _channel_dds(opac),
+        mat.params.parameters[em.GLOSS].path: _channel_dds(gloss),
+    }
+    with patch.object(vista.cal, "_load_dds_bytes", side_effect=lambda _ns, p, _c: blobs[p]):
+        rgba, _ = vista.artwork({}, mat, {})
+    # At x=0, coord = (0.5)*(4/8) - 0.5 = -0.25 -> 0.75 * gloss[0] + 0.25 * gloss[3] = 0.25.
+    # At x=7, coord = (7.5)*(4/8) - 0.5 = 3.25 -> 0.75 * gloss[3] + 0.25 * gloss[0] = 0.75.
+    # Clamped Pillow resize would produce 0.0 at x=0 and 1.0 at x=7 instead.
+    assert tuple(rgba[0, 0]) == (*vista.reflectance((0, 0, 0), (0.25, 0, 0)), 255)
+    assert tuple(rgba[0, 7]) == (*vista.reflectance((0, 0, 0), (0.75, 0, 0)), 255)
+    assert tuple(rgba[0, 5]) == (*vista.reflectance((0, 0, 0), (0.25, 0, 0)), 255)
+    assert tuple(rgba[0, 6]) == (*vista.reflectance((0, 0, 0), (0.75, 0, 0)), 255)

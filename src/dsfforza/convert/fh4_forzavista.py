@@ -21,7 +21,7 @@ from dsfforza.convert import fh4_badge_bake as bake
 from dsfforza.convert import fh4_calipers as cal
 from dsfforza.convert import fh4_emblems as em
 from dsfforza.convert import paint
-from dsfforza.formats import carbin
+from dsfforza.formats import carbin, dds
 
 SLOD = 1  # CarRenderModel11 and Mesh LOD masks, before numbered LOD0
 # Rigid modelbin bones, mapped to UPVH roles (research/damage.md).
@@ -311,22 +311,54 @@ def _bake_badge_sheet(ns, mat, cache, *, cutout: bool):
     return tile.rgba, tile.tiling
 
 
-def _solid_sheet(ns, shader, fields, cache):
-    # Validate every constant the caliper path consumes. Its fallback
-    # endpoints for incomplete materials do not establish an artwork colour.
-    # int_ch1_normdiffuseopacity PS 126 metal [1]*[2], or 123/129 dielectric [0] and [3].
-    keys = (1559741323, 2395847380) if fields[em.BADGE_METAL_SWITCH].value else (em.BASE_COLOUR, 707099360)
+_SRGB_FMTS = frozenset((bake._RGBA_SRGB, bake._BC1_SRGB, 75, 78, em.BC7_SRGB))
+
+
+def _decode_channel_lin(ns, path, *, alpha: bool = False, cache: dict) -> np.ndarray | None:
+    """Decode one DDS channel to linear float64 in [0, 1]. Red honors sRGB DXGI formats; alpha stays linear."""
+    data = cal._load_dds_bytes(ns, path, cache)
+    if data is None:
+        return None
+    if len(data) >= em.BLOCK_START and data[:4] == b"DDS " and data[84:88] == b"DX10":
+        fmt = struct.unpack_from("<I", data, dds.DDS_HEADER_SIZE)[0]
+        if fmt == bake._RGBA_SRGB:
+            h, w = struct.unpack_from("<II", data, 12)
+            if len(data) < em.BLOCK_START + w * h * 4:
+                return None
+            rgba = np.frombuffer(data, np.uint8, w * h * 4, em.BLOCK_START).reshape(h, w, 4)
+            return rgba[:, :, 3].astype(np.float64) / 255.0 if alpha else em._SRGB_TO_LINEAR[rgba[:, :, 0]]
+    decoded = cal._decode_dds_rgba(data)
+    if decoded is None:
+        return None
+    rgba, fmt = decoded
+    if alpha:
+        return rgba[:, :, 3].astype(np.float64) / 255.0
+    if fmt in _SRGB_FMTS:
+        return em._SRGB_TO_LINEAR[rgba[:, :, 0]]
+    return rgba[:, :, 0].astype(np.float64) / 255.0
+
+
+def _solid_sheet(ns, fields, cache):
+    # int_ch1_normdiffuseopacity PS 122-127: metal [1]*[2] or dielectric [0] and [3].
+    metal = fields[em.BADGE_METAL_SWITCH].value
+    keys = (1559741323, 2395847380) if metal else (em.BASE_COLOUR, 707099360)
     if not all(len(fields[k].value) >= 3 for k in keys):
         return None
-    tiling = fields[em.TILING].value
-    decoded = cal.decode_cutout_tile(ns, shader, fields, tex_cache=cache)
-    return (decoded[1], tiling) if decoded is not None else None
+    coverage = _mask(ns, fields, cache, em.OPACITY, em.TILING)
+    if coverage is None:
+        return None
+    diffuse, f0 = (
+        (np.zeros(3), _rgb(fields, keys[0]) * _rgb(fields, keys[1]))
+        if metal
+        else (_rgb(fields, keys[0]), _rgb(fields, keys[1]))
+    )
+    return _tile(diffuse, f0, coverage)
 
 
 def _fit_mask(mask, shape):
     if mask.shape == shape:
         return mask
-    return np.asarray(Image.fromarray(mask).resize(shape[::-1], Image.Resampling.BILINEAR))
+    return np.rint(bake._sample(mask[:, :, None].astype(np.float64), shape, clamp=False)[:, :, 0]).astype(np.uint8)
 
 
 def _tint_rgb(ns, fields, cache, scale, shape):
@@ -447,14 +479,15 @@ def _dual_sheet(ns, fields, cache):
         rgb, alpha = decoded
         rgb = np.clip(rgb, 0.005, 0.75)
     else:
-        alpha = cal._decode_mask_channel(ns, path, channel=0, cache=cache)
-        if alpha is None:
+        alpha_lin = _decode_channel_lin(ns, path, cache=cache)
+        if alpha_lin is None:
             return None
+        alpha = np.rint(alpha_lin * 255.0).astype(np.uint8)
         rgb = np.asarray(fields[1472405926].value[:3])
-    mask = cal._decode_mask_channel(ns, fields[em.GLOSS].path, channel=0, cache=cache)
-    if mask is None:
+    gloss = _decode_channel_lin(ns, fields[em.GLOSS].path, cache=cache)
+    if gloss is None:
         return None
-    weight = _fit_mask(mask, alpha.shape)[:, :, None] / 255
+    weight = bake._sample(gloss[:, :, None], alpha.shape, clamp=False)
     tint = _tint_rgb(ns, fields, cache, scale, alpha.shape)
     if tint is None:
         return None
@@ -510,22 +543,20 @@ def _rgb(fields, key):
 
 
 def _mask(ns, fields, cache, key, scale, *, alpha: bool = False):
-    path = fields[key].path
-    mask = cal._decode_mask_channel(ns, path, channel=3 if alpha else 0, cache=cache)
-    if mask is None:
+    values = _decode_channel_lin(ns, fields[key].path, alpha=alpha, cache=cache)
+    if values is None:
         return None
-    return mask, fields[scale].value
+    return np.rint(values * 255.0).astype(np.uint8), fields[scale].value
 
 
 def _weight(ns, fields, cache, key, scale, coverage):
-    # Secondary red sample on the coverage grid, as for _dual_sheet.
-    mask = _mask(ns, fields, cache, key, scale)
-    if mask is None or mask[1] != coverage[1]:
+    # Secondary linear red sample on the coverage grid with wrapped bilinear filtering.
+    if fields[scale].value != coverage[1]:
         return None
-    samples = mask[0]
-    if samples.shape != coverage[0].shape:
-        samples = np.asarray(Image.fromarray(samples).resize(coverage[0].shape[::-1], Image.Resampling.BILINEAR))
-    return samples[:, :, None] / 255
+    values = _decode_channel_lin(ns, fields[key].path, cache=cache)
+    if values is None:
+        return None
+    return bake._sample(values[:, :, None], coverage[0].shape, clamp=False)
 
 
 def _tile(diffuse, specular, coverage):
@@ -577,10 +608,10 @@ def _diffuse_alpha(ns, shader, fields, cache):
         # CH2 PS 118-126, 153-162, 200-206. No diffuse/F0 lerps or tint map.
         if any(fields[k].value is not False for k in (1873099624, 1870714593, 582772019)):
             return None
-        alpha = cal._decode_mask_channel(ns, fields[em.OPACITY].path, channel=0, cache=cache)
-        if alpha is None:
+        alpha_lin = _decode_channel_lin(ns, fields[em.OPACITY].path, cache=cache)
+        if alpha_lin is None:
             return None
-        coverage = alpha, (fields[2964886654].value, fields[3436818853].value)
+        coverage = np.rint(alpha_lin * 255.0).astype(np.uint8), (fields[2964886654].value, fields[3436818853].value)
         diffuse = _rgb(fields, 4015836681)
     return _tile(diffuse, f0, coverage) if coverage else None
 
@@ -648,7 +679,7 @@ def artwork(ns, mat, cache):
         if shader in _DIFF_CH1:
             return _diff_ch1_sheet(ns, shader, fields, cache, cutout=True)
         if shader == "int_ch1_normdiffuseopacity" and _art_path(fields[em.OPACITY].path):
-            return _solid_sheet(ns, shader, fields, cache)
+            return _solid_sheet(ns, fields, cache)
     except (KeyError, AttributeError):
         # Missing CBMP value or TXMP path. Never substitute a default sheet.
         return None
@@ -683,7 +714,6 @@ def _opaque_art(ns, mat, cache):
 def _art_draws(name, model, mesh, sheet, *, channel=0, tiled: bool = False):
     from dsfforza.convert import dsf_materials as dm
     from dsfforza.convert import fh4
-    from dsfforza.formats import dds
 
     rgba, tiling = sheet
     if tiling is None or np.shape(tiling) != (2,) or not np.isfinite(tiling).all():
