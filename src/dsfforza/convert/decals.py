@@ -556,6 +556,28 @@ def _eligible(section, sub, tech, native):
     return len(carbin.sub_tri_array(sub)) > 0
 
 
+def shared_trim_ids(sections, lods, native):
+    """Subsections whose race shader binds a dedicated Shared.zip texture.
+
+    Match plan's requirements before damage can replace their UV0. In
+    particular, missing shared media or a missing carbon tangent still
+    needs the existing fallback. See forza-materials.md, "Engine pictures
+    and storage".
+    """
+    shared = trims.SHARED.keys() & native
+    if not shared:
+        return set()
+    return {
+        id(sub)
+        for section in sections
+        for sub in section.subsections
+        if sub.lod in lods
+        and (tech := sub.material.lower()) in shared
+        and _eligible(section, sub, tech, native)
+        and np.isfinite(source_uv(section, sub)).all()
+    }
+
+
 def _inside_rects(uv: np.ndarray, rects: list, w: int, h: int) -> np.ndarray:
     """Boolean mask of triangles whose tile-shifted UVs lie inside any packed rect's core."""
     lo, hi = uv.min(axis=1), uv.max(axis=1)

@@ -883,9 +883,16 @@ def convert(
             from dsfforza.convert import damage, trims
 
             engine = damage.engine_placement(car.name, opts.gamedbs, car.folder)
-            native_bay = trims.RGB & trims.settings(car.folder).keys() if opts.textures else ()
+            native = trims.settings(car.folder).keys() if opts.textures else set()
             stowed_now, exposed = damage.split_exposed(
-                stowed_now, place, log=log, engine=engine, lods=set(exp_lods), native_bay=native_bay
+                stowed_now,
+                place,
+                log=log,
+                engine=engine,
+                lods=set(exp_lods),
+                native_bay=trims.RGB & native,
+                native_floor=(trims.RGB | trims.CONSTANT.keys()) & native,
+                shared_trim_ids=decals.shared_trim_ids(stowed_now, exp_lods, native) if native else frozenset(),
             )
             car = dataclasses.replace(car, body=[*stowed_now, *up_tail])
             exposed_rep = exposed

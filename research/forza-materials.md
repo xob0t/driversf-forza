@@ -658,8 +658,9 @@ For the body the texture is determined by the race technique. The
 `engine` technique itself already uses #797. The engine pictures in #315
 use `frame` on the body mesh of the Ford and both Lamborghinis.
 The Zonda R has separate `misc` charts on winga and exhausta. Give these native nodamage techniques their
-own source UVs even in the bay under a removable cover. Other hidden
-surfaces retain the existing DSF projection. Pack each technique's
+own source UVs even in the bay under a removable cover. Shared maps
+and trim visible from below are handled separately as described below.
+Other hidden surfaces retain the existing DSF projection. Pack each technique's
 rectangles as block-aligned translations with real border texels, storing
 RGB-only maps as BC1 and frame as BC3. Include the translation in the
 vertex key. When the nearest LOD fits a smaller map, reuse that map for
@@ -728,6 +729,71 @@ the old classes only for its selected shell levels before building its
 atlas. The local cockpit, lamp, plate and LOD reports match 742db851
 on all 13 test cars. The Venom GT's chase view separately falls back to
 the chase ring because the complete exterior reads 0x29b000 (#578).
+
+#### Shared texture coordinates across damage zones
+
+Confirmed-static on FH1 and FM4. The undercarriage programs at
+`0x831e8` and `0x18340` read `UndercarriageSampler` (see the table above).
+Shared.zip binds it to `undercarriage.xds`. The section name alone does
+not identify the material. On the FH1 BMW M1, LOD 1 uses it for 1,423
+triangles in `undercarriagea` and another 40 in `bumperFa`.
+
+The exposure pass previously split the first chart at the boundaries of
+the boot, engine bay and bumpers. Those submeshes received a sentinel
+for a planar projection onto the DSF chassis sheet. `decals.plan` then
+rejected them because the projection had claimed UV0. The M1 lost 123
+triangles to the bay, 55 to the boot, six to the front bumper and 15 to
+the rear. This explains the abrupt changes of artwork across adjacent
+triangles in an unlit view from below.
+
+Preserve UV0 on a subsection when its race shader has a dedicated shared
+texture and the native route accepts its vertex data. This includes the
+bumper frame, grilles and carbon maps listed above. Check the same LOD,
+media, finite UV and tangent requirements as the material planner.
+These triangles still occlude other faces and receive the normal damage
+binding, crush positions and UV1. Missing maps, unsupported vertex data
+and untextured conversions keep the projection fallback.
+
+The remaining bright bands beside the M1 wheels came from `body/black`.
+The visibility pass checked the top view but skipped downward-facing
+projection tags in its ray pass. For native solid and body trims with a
+`-y` projection, cast the existing seven probe rays down the vertical
+axis. This tests the opposite view to the existing top view. A miss
+shows that the surface is visible from underneath the intact car and
+must retain its source material. Covered faces keep the existing
+projection. The probes and ray tolerance are unchanged. The test does
+not establish visibility from every oblique direction.
+
+The Web Builder's unlit bottom view of the five cache-only conversions
+gave the following LOD 1 triangle counts on the shared undercarriage
+material. The vertex count of each scene and the total bytes of native
+textures in each converter report stayed unchanged.
+
+| Car | Before | After |
+| --- | ---: | ---: |
+| FH1 BMW M1 | 1,264 | 1,463 |
+| FM4 Lotus Esprit Turbo | 2,054 | 2,837 |
+| FH1 Ferrari F40 | 497 | 716 |
+| FM4 VW Beetle | 1,161 | 1,241 |
+| FH1 Peugeot 205 T16 | 1,799 | 3,082 |
+
+The paired stock-body survey ran `split_exposed` with and without the
+new guards on the same source sections. Use `load_car`, `car_dims`,
+`axle_fits` and the host-free template placement from the M1 report
+(hub Y -0.3984 m and axle midpoint Z 0.1148 m, rounded to four places),
+with the car's own front radius, ride height and midpoint. Use the
+gamedb engine placement and `trims.settings` for each car. Count native
+triangles without an exposure sentinel, before packing. Deduplicate the
+Miura on FH1 and FM4 by media name. This measures material routing on
+721 cars, independent of spool retries and final LOD selection.
+
+At LOD 1, 716 cars regained 221,797 triangles on native materials.
+The undercarriage map alone went from 1,192,214 to 1,395,761 triangles
+on the roster, with 709 cars changing. Across LODs 1, 3, 4 and 5, 718
+cars regained 266,567 triangles. No native material lost triangles.
+The unchanged cars were `FOR_FocusZX4_05`, `GMC_YukonXL_01` and
+`KEN_T440_12`. `TOY_RAV4Sport_04` and `TOY_CorollaDX_95` also stayed
+unchanged at LOD 1.
 
 ### Specular units
 
