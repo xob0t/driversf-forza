@@ -626,3 +626,92 @@ combined `Gauges` + `Dash` from **102 → 117** (**+15** new, **+4** upgraded,
     `_PLANAR_MAX_DEV_M`) and `MIN_Convertible_18` (`0/2` gear tris visible
     from driver eye) are cleanly skipped by existing 3D planarity and
     visibility-culling guards in `Panel.bind`.
+
+## Digital gauges Part 8C: single-track linear 2D `{Binding Tach}` rotating needles (#935, confirmed-static)
+
+`convert/fh4_gauges/needle.py` (`_NeedlePlan`, `_NeedleIsland`,
+`_parse_tach_needle`, `_find_tach_needle_island`, `_build_needle_dict`,
+`_bind_needle_face`), `canvas.py`, and `__init__.py` (`Panel.tach_needle`,
+`Panel.bind_gauges`, `Panel.bind`) generalize the Part 5C `AnalogSpeed` 2D
+rotating needle pipeline to single-track linear 2D `<Image>`
+`RotateTransform.Angle` needles driven by `{Binding Tach}` on DSF's existing
+`dash_needles` tachometer channel (`GAUGE_IDS["tach"] = 1`,
+`GAUGE_UNITS["tach"] = 5000.0`), with zero fitting and zero new DSF channels:
+
+1. **Derived RPM-to-angle mapping (`_parse_tach_needle`, `_build_needle_dict`)**:
+   - FH4 drives `{Binding Tach}` `StoryboardController`s with
+     `SeekPct = clamp(rpm / MaxRpm, 0, 1)` where `MaxRpm` is the integer in
+     `[1, 65535]` from `<local:DigitalGaugeConfig MaxRpm="..."/>`
+     (`_page_max_rpm`, confirmed-static in `research/fh4-digital-gauges.md`).
+   - `_parse_needle_track` requires single-play default timing, no `Duration`,
+     `By`, `EasingFunction`, `KeySpline`, `IsAdditive`, or `IsCumulative`,
+     non-discrete `DoubleAnimationUsingKeyFrames` spanning `KeyTime` `[0, 1]`
+     strictly monotonically, `|a1 - a0| > 1e-3`, and collinearity within
+     `_NEEDLE_LINEAR_TOL_DEG = 1e-3` deg. Wrapped negative rest angles (e.g.
+     `aud_r8v10plus_16`: `-472.047° -> -247.99°`, sweep `+224.057°`) wrap
+     modulo `360°` at rest and sweep cleanly by `a1 - a0`.
+   - `_parse_tach_needle` permits coexisting pure `Visibility`/`Opacity`
+     `{Binding Tach}` storyboards (such as `Shift Lights Progress`) on separate
+     islands while failing closed if any other `{Binding Tach}` storyboard
+     contains a transform/geometry track (e.g. `ATS_GT_18`) or if any other
+     storyboard targets the needle.
+   - `Panel.bind_gauges` feeds `family = "tach"`, `top = float(MaxRpm)`,
+     `per_unit = |a1 - a0| / MaxRpm` into `cockpit.displays.dash_needles`,
+     producing `GAUGE_IDS["tach"] = 1`, `sweep = round(|a1 - a0| / MaxRpm * 5000)`,
+     and preserving any existing 3D Forza tachometer needle first. Both
+     `speed_needle` and `tach_needle` can coexist simultaneously on disjoint
+     BC3-aligned atlas tiles alongside `Shift Lights Progress` (`_TachGroup`).
+
+### 784-archive / 485-XAML roster audit and blocker breakdown (Part 8C)
+
+Scanning all 784 FH4 archives (`485` XAMLs) on `61614324` before vs after:
+
+- **Zero regressions and zero hash drift**: `Gauges`-only (`77 -> 77`, `0`
+  errors, `77/77` SHA-256 identical) and combined `Gauges` + `Dash`
+  (`120 -> 120`, `0` errors, `120/120` SHA-256 identical). Paired `fh4 fleet`
+  builds (`FER_F12_13`, `POR_Panamera_17`, `MAZ_MX5_16`, `POR_911GT3RS_16`)
+  produce `6/6` byte-identical `.dsfcar` members per car (`0` diffs).
+- **`_parse_tach_needle` matches all 20 linear single-track `{Binding Tach}`
+  XAMLs** (`0` false positives across all `8` non-linear/clamped single-track
+  tach XAMLs — `AST_DB11_17`, `AST_DB11_RETAIL_17`, `AST_DBSSuperleggera_19`,
+  `AST_Vantage_18`, `ATS_GT_18`, `CHE_CorvetteZR1_19`, `REN_MeganeRS_18`,
+  `VUH_05_17` — and all `16` multi-track composite tach XAMLs):
+  - **11 single-controller XAMLs**: `aud_r8v10plus_16`, `AUD_TTS_15`,
+    `DOD_Durango_18`, `ITA_Zerouno_18`, `JEE_Trackhawk_18`, `LEX_RCF_15`,
+    `LR_Velar_18`, `MER_ProjectEAT_17`, `QUA_Regalia_23`,
+    `QUA_RegaliaTypeD_23`, `REN_AlpineA110_17`.
+  - **9 dual-controller (`Tach` + `Shift Lights Progress`) XAMLs**:
+    `AC_Class10_15`, `AC_Class10_HE_15`, `CHE_CorvetteZ06_15`,
+    `FER_LaFerrari_13`, `FOR_FocusRSRX_16`, `FOR_FocusRSRXG10_16`,
+    `FOR_FocusRSRXWP_16`, `FOR_HooniganEscort_78`, plus `SAL_S1_18` (whose
+    `<Canvas>` target `Needle_Pivot_GRP` is cleanly rejected at `_eval_node`).
+- **Why 0 cars bind a standalone `{Binding Tach}` island before Part 8A/9A/9B**:
+  unlike `AnalogSpeed` (where 5 Ferrari/Porsche cars isolate the speedo dial on
+  its own `<= 512 px` island), every single one of the 19 `<Image>` tach needle
+  cars is currently gated by downstream roadmap items:
+  - `QUA_Regalia_23`, `QUA_RegaliaTypeD_23` (2): physical 3D
+    `Animations/tachometer.gr2` needles; `digitalgauge` mesh (`28 × 185`) covers
+    only a fuel strip.
+  - `aud_r8v10plus_16`, `AUD_TTS_15`, `ITA_Zerouno_18`, `LR_Velar_18`,
+    `MER_ProjectEAT_17`, `REN_AlpineA110_17`, `FER_LaFerrari_13` (7):
+    monolithic full-cluster islands `1034..1324 px` wide (`524..664 px > 512`
+    even at `scale = 0.5`) with composite live features (Part 9A; 4 also exceed
+    `_PLANAR_MAX_DEV_M` and 2 have OOB UVs).
+  - `LEX_RCF_15`, `DOD_Durango_18`, `JEE_Trackhawk_18`, `CHE_CorvetteZ06_15`,
+    `FOR_FocusRSRX_16` (x3), `FOR_HooniganEscort_78` (8): fit `<= 512 px` at
+    `1.0` or `0.5` (`0.000..0.064 mm` planar except `JEE_Trackhawk_18` at
+    `0.212 mm`), but combine the tach needle with live `{Binding Gear}`,
+    centered `{Binding Speed}`, `{Binding AnalogSpeed}`, or static rotated side
+    needles on the same island (Part 9A/9B; `DOD_Durango_18` also on `Dash`
+    Part 8A).
+  - `AC_Class10_15`, `AC_Class10_HE_15` (2): `Dash` (`578 × 352`, `292 × 180`
+    at `0.5`, `0.000 mm` planar, single-feature tach island) gated by Part 8A
+    (`Dash` collection) and 5 static multi-character skewed literal
+    `FastTextBlock`s (`SkewTransform AngleX="-10"`).
+- **Capture verification of `_needle_canvas_mapper(a0)`**: across real FH4
+  `digitalGaugeCapture.swatchbin` red planes, `a0` matches the rest needle peak
+  over mid-sweep background (`FOR_FocusRSRX_16` `239.5` vs `40.0`,
+  `DOD_Durango_18` `124.6` vs `16.0`, `JEE_Trackhawk_18` `118.9` vs `26.0`,
+  `CHE_CorvetteZ06_15` `117.4` vs `53.0`, `aud_r8v10plus_16` `167.8` vs
+  `135.7`, `AUD_TTS_15` `129.2` vs `105.3`, `AC_Class10_15` `184.7` vs
+  `170.6`), and `base_ang == a0` to `0.1°` on all 16 tested cars.

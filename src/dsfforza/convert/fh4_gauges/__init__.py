@@ -58,16 +58,18 @@ from dsfforza.convert.fh4_gauges.geometry import (
     _strip_moved_faces,
 )
 from dsfforza.convert.fh4_gauges.needle import (
-    _bind_speed_needle_face,
-    _build_speed_needle_dict,
+    _NEEDLE_SOURCES,
+    _bind_needle_face,
+    _build_needle_dict,
     _find_speed_needle_island,
+    _find_tach_needle_island,
+    _NeedleIsland,
     _parse_analog_speed,
-    _SpeedNeedleIsland,
+    _parse_tach_needle,
 )
 from dsfforza.convert.fh4_gauges.resources import (
     _GEAR_MAX_CELL_PX,
     _MPH_PER_MS,
-    _NEEDLE_SOURCE,
     _PAGE,
     _RENDER_VFONTS,
     _SIZE,
@@ -114,6 +116,7 @@ __all__ = [
     "_image_resolved_dims",
     "_pack_speed_comp",
     "_parse_analog_speed",
+    "_parse_tach_needle",
     "_parse_tach_plan",
     "_poly_area_2d",
     "_pool_positions",
@@ -133,7 +136,7 @@ __all__ = [
 
 
 def _find_tach_group(
-    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, tach_needle_hit, right_limit
 ) -> _TachGroup | None:
     tach_plan = _parse_tach_plan(page)
     if tach_plan is None or not unclaimed:
@@ -143,8 +146,9 @@ def _find_tach_group(
         reserved_y = max(reserved_y, ((static_hit.pixels.shape[0] + 3) // 4) * 4)
     if speed_hit is not None:
         reserved_y = max(reserved_y, ((speed_hit.comp_dst_y + speed_hit.comp_pixels.shape[0] + 3) // 4) * 4)
-    if speed_needle_hit is not None:
-        reserved_y = max(reserved_y, ((speed_needle_hit.dst_y + speed_needle_hit.pixels.shape[0] + 3) // 4) * 4)
+    for nhit in (speed_needle_hit, tach_needle_hit):
+        if nhit is not None:
+            reserved_y = max(reserved_y, ((nhit.dst_y + nhit.pixels.shape[0] + 3) // 4) * 4)
     for max_scale in (1.0, 0.5):
         matched = []
         for item in unclaimed:
@@ -165,7 +169,8 @@ class Panel:
     static: _StaticIsland | None = None
     gears: tuple[_GearIsland, ...] = ()
     speed: _SpeedIsland | None = None
-    speed_needle: _SpeedNeedleIsland | None = None
+    speed_needle: _NeedleIsland | None = None
+    tach_needle: _NeedleIsland | None = None
     tach: _TachGroup | None = None
 
     @property
@@ -189,36 +194,48 @@ class Panel:
         return ()
 
     def bind_gauges(self, fit) -> None:
-        """Bind any live 2D AnalogSpeed needle into `fit.gauges` / `fit.calibration` via `dash_needles`."""
-        if self.speed_needle is None or "speed" in fit.gauges:
-            return
-        section = fit.static.get(self.speed_needle.section)
-        if section is None:
-            return
-        needle_dict = _build_speed_needle_dict(section, self.speed_needle, fit.eye)
-        if needle_dict is None:
-            return
+        """Bind any live 2D AnalogSpeed/Tach needles into `fit.gauges` / `fit.calibration` via `dash_needles`."""
         from dsfforza.convert.cockpit.displays import dash_needles
 
-        (g, cal) = dash_needles(SimpleNamespace(needles=[needle_dict]), section.version)[0]
-        cal.source = _NEEDLE_SOURCE
-        fit.gauges["speed"] = g
-        fit.calibration["speed"] = cal
+        for isl in (self.speed_needle, self.tach_needle):
+            if isl is None or isl.family in fit.gauges:
+                continue
+            section = fit.static.get(isl.section)
+            if section is None:
+                continue
+            needle_dict = _build_needle_dict(section, isl, fit.eye)
+            if needle_dict is None:
+                continue
+            (g, cal) = dash_needles(SimpleNamespace(needles=[needle_dict]), section.version)[0]
+            cal.source = _NEEDLE_SOURCES[isl.family]
+            fit.gauges[isl.family] = g
+            fit.calibration[isl.family] = cal
 
-    def _speed_needle_active(self, fit) -> bool:
-        if self.speed_needle is None or "speed" in getattr(fit, "unturned", ()):
+    @staticmethod
+    def _needle_active(fit, isl: _NeedleIsland | None) -> bool:
+        if isl is None or isl.family in getattr(fit, "unturned", ()):
             return False
-        return "speed" in fit.gauges and getattr(fit.calibration.get("speed"), "source", None) == _NEEDLE_SOURCE
+        return (
+            isl.family in fit.gauges
+            and getattr(fit.calibration.get(isl.family), "source", None) == _NEEDLE_SOURCES[isl.family]
+        )
 
     def bind(self, fit, sections, *, vo3d_data: bytes | None = None, place=None):
         """Move only surviving faces of verified islands to the digital draw."""
         active_gears = self.gears if (self.gears and _valid_dsf_gearbox(vo3d_data)) else ()
-        active_needle = self.speed_needle if self._speed_needle_active(fit) else None
+        active_speed_needle = self.speed_needle if self._needle_active(fit, self.speed_needle) else None
+        active_tach_needle = self.tach_needle if self._needle_active(fit, self.tach_needle) else None
         islands: list[_StaticIsland | _GearIsland] = [
             *([self.static] if self.static is not None else []),
             *active_gears,
         ]
-        if not islands and self.speed is None and active_needle is None and self.tach is None:
+        if (
+            not islands
+            and self.speed is None
+            and active_speed_needle is None
+            and active_tach_needle is None
+            and self.tach is None
+        ):
             return fit
         rgba = np.full((_SIZE, _SIZE, 4), 255, np.uint8)
         quads = []
@@ -263,16 +280,18 @@ class Panel:
                 gear_tris += len(chosen)
                 bound_gears.append((isl, len(chosen)))
         speed_tris = _bind_speed(sections, self.speed, rgba, quads, removed) if self.speed is not None else 0
-        needle_tris, needle_sec = (
-            _bind_speed_needle_face(sections, active_needle, rgba, quads, removed)
-            if active_needle is not None
-            else (0, None)
-        )
         plan_needles: list[dict] = []
-        if needle_tris and active_needle is not None and needle_sec is not None:
-            built = _build_speed_needle_dict(needle_sec, active_needle, fit.eye)
-            if built is not None:
-                plan_needles.append(built)
+        bound_needles: dict[str, tuple[_NeedleIsland, int]] = {}
+        for active_needle in (active_speed_needle, active_tach_needle):
+            if active_needle is None:
+                continue
+            ntris, nsec = _bind_needle_face(sections, active_needle, rgba, quads, removed)
+            if ntris and nsec is not None:
+                built = _build_needle_dict(nsec, active_needle, fit.eye)
+                if built is not None:
+                    plan_needles.append(built)
+                bound_needles[active_needle.family] = (active_needle, ntris)
+        needle_tris = sum(nt for _, nt in bound_needles.values())
         tach_tris, bound_tach_islands, tach_tracks, tach_layers = (
             _bind_tach(sections, self.tach, rgba, quads, removed) if self.tach is not None else (0, 0, [], [])
         )
@@ -293,12 +312,11 @@ class Panel:
             self.static,
             bound_gears,
             self.speed,
-            active_needle if needle_tris else None,
+            bound_needles,
             self.tach,
             static_tris,
             gear_tris,
             speed_tris,
-            needle_tris,
             tach_tris,
             bound_tach_islands,
         )
@@ -314,17 +332,17 @@ def _build_report(
     static: _StaticIsland | None,
     bound_gears: list[tuple[_GearIsland, int]],
     speed: _SpeedIsland | None,
-    speed_needle: _SpeedNeedleIsland | None,
+    bound_needles: dict[str, tuple[_NeedleIsland, int]],
     tach: _TachGroup | None,
     static_tris: int,
     gear_tris: int,
     speed_tris: int,
-    needle_tris: int,
     tach_tris: int,
     bound_tach_islands: int,
 ) -> dict:
     parts = []
     provides: list[str] = []
+    needle_tris = sum(nt for _, nt in bound_needles.values())
     report: dict = {"triangles": static_tris + gear_tris + speed_tris + needle_tris + tach_tris, "provides": provides}
     if static_tris and static is not None:
         parts.append("FH4 static markings")
@@ -351,9 +369,11 @@ def _build_report(
             "slant_em": round(speed.slant_em, 5),
             "triangles": speed_tris,
         }
-    if needle_tris and speed_needle is not None:
+    needles: list[str] = []
+    if "speed" in bound_needles:
+        speed_needle, sn_tris = bound_needles["speed"]
         parts.append("FH4 AnalogSpeed live needle")
-        report["needles"] = ["speed"]
+        needles.append("speed")
         if "speed" not in provides:
             provides.append("speed")
         report["speed_needle_island"] = {
@@ -361,8 +381,23 @@ def _build_report(
             "scale": speed_needle.scale,
             "max_speed_mph": round(speed_needle.max_speed_ms * _MPH_PER_MS, 2),
             "sweep_deg": round(speed_needle.a1 - speed_needle.a0, 2),
-            "triangles": needle_tris,
+            "triangles": sn_tris,
         }
+    if "tach" in bound_needles:
+        tach_needle, tn_tris = bound_needles["tach"]
+        parts.append("FH4 Tach live needle")
+        needles.append("tach")
+        if "tach" not in provides:
+            provides.append("tach")
+        report["tach_needle_island"] = {
+            "target": tach_needle.target_name,
+            "scale": tach_needle.scale,
+            "max_rpm": tach_needle.max_rpm,
+            "sweep_deg": round(tach_needle.a1 - tach_needle.a0, 2),
+            "triangles": tn_tris,
+        }
+    if needles:
+        report["needles"] = needles
     if tach_tris and tach is not None:
         parts.append("FH4 live tach LEDs")
         report["tach_layers"] = len(tach.layers)
@@ -461,6 +496,80 @@ def _drop_claimed(unclaimed: list, hit) -> list:
     ]
 
 
+def _tach_coverage(group: _TachGroup | None) -> dict[tuple[str, int, bytes], int]:
+    if group is None:
+        return {}
+    return {
+        (isl.section, id(isl.subsection), isl.selected.tobytes()): isl.last_layer - isl.first_layer + 1
+        for isl in group.islands
+    }
+
+
+def _tach_group_preserves(cand: _TachGroup | None, base: _TachGroup | None) -> bool:
+    """True when `cand` retains every live LED island and layer count present in `base`."""
+    if base is None:
+        return True
+    if cand is None:
+        return False
+    cand_cov = _tach_coverage(cand)
+    return all(cand_cov.get(k, 0) >= n for k, n in _tach_coverage(base).items())
+
+
+def _resolve_tach_features(
+    page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+) -> tuple[_NeedleIsland | None, _TachGroup | None]:
+    """Pack `{Binding Tach}` 2D needle and LED shift-light group without letting a needle drop any LED."""
+    tach_needle_hit = _find_tach_needle_island(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
+    )
+    if tach_needle_hit is None:
+        tach_group = _find_tach_group(
+            page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
+        )
+        return None, tach_group
+    base_group = _find_tach_group(
+        page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, None, right_limit
+    )
+    rem = _drop_claimed(unclaimed, tach_needle_hit)
+    tach_group = _find_tach_group(
+        page, resolve, fonts, all_fonts, rem, static_hit, speed_hit, speed_needle_hit, tach_needle_hit, right_limit
+    )
+    if _tach_group_preserves(tach_group, base_group):
+        return tach_needle_hit, tach_group
+    # Full-scale tach needle reduced or dropped a live shift-light group: retry needle at half scale so
+    # all LEDs still fit, and fall back to preserving the full shift-light group alone if not.
+    if tach_needle_hit.scale > 0.5:
+        half_needle = _find_tach_needle_island(
+            page,
+            resolve,
+            fonts,
+            all_fonts,
+            unclaimed,
+            static_hit,
+            speed_hit,
+            speed_needle_hit,
+            right_limit,
+            max_scale=0.5,
+        )
+        if half_needle is not None:
+            half_rem = _drop_claimed(unclaimed, half_needle)
+            half_group = _find_tach_group(
+                page,
+                resolve,
+                fonts,
+                all_fonts,
+                half_rem,
+                static_hit,
+                speed_hit,
+                speed_needle_hit,
+                half_needle,
+                right_limit,
+            )
+            if _tach_group_preserves(half_group, base_group):
+                return half_needle, half_group
+    return None, base_group
+
+
 def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     static_hit: _StaticIsland | None = None
     ambiguous_static = False
@@ -506,10 +615,10 @@ def _find_islands(page, resolve, capture, fonts, all_fonts, meshes):
     )
     if speed_needle_hit is not None:
         unclaimed = _drop_claimed(unclaimed, speed_needle_hit)
-    tach_group = _find_tach_group(
+    tach_needle_hit, tach_group = _resolve_tach_features(
         page, resolve, fonts, all_fonts, unclaimed, static_hit, speed_hit, speed_needle_hit, right_limit
     )
-    return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_group
+    return static_hit, tuple(gear_hits), speed_hit, speed_needle_hit, tach_needle_hit, tach_group
 
 
 def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
@@ -547,17 +656,25 @@ def find(ns, z, media, meshes, *, font: _Font | dict[str, _Font] | None = None):
             raw_cap = _swatch(ns, z.read(cap_key), 19)[:, :, 0]
             if raw_cap.shape in ((720, 1280), (360, 640)):
                 capture = raw_cap
-        static_hit, gear_hits, speed_hit, speed_needle_hit, tach_group = _find_islands(
+        static_hit, gear_hits, speed_hit, speed_needle_hit, tach_needle_hit, tach_group = _find_islands(
             page, resolve, capture, fonts, all_fonts, meshes
         )
     except (ValueError, KeyError, OverflowError, IndexError, ET.ParseError, struct.error):
         return None
-    if static_hit is None and not gear_hits and speed_hit is None and speed_needle_hit is None and tach_group is None:
+    if (
+        static_hit is None
+        and not gear_hits
+        and speed_hit is None
+        and speed_needle_hit is None
+        and tach_needle_hit is None
+        and tach_group is None
+    ):
         return None
     return Panel(
         static=static_hit,
         gears=gear_hits,
         speed=speed_hit,
         speed_needle=speed_needle_hit,
+        tach_needle=tach_needle_hit,
         tach=tach_group,
     )

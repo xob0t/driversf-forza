@@ -620,15 +620,15 @@ class _GearEvalState:
     analog_hits: int = 0
     startup_hidden: frozenset[str] = frozenset()
     startup_visible: frozenset[str] = frozenset()
-    analog_speed_target: str | None = None
-    speed_needle_hits: list | None = None
+    needle_target: str | None = None
+    needle_hits: list | None = None
     post_needle_rgb: np.ndarray | None = None
     skipped_texts: list[tuple[ET.Element, float, float]] | None = None
 
     def __post_init__(self):
         self.gear_blocks = []
         self.speed_blocks = []
-        self.speed_needle_hits = []
+        self.needle_hits = []
         self.skipped_texts = []
 
     def is_analog_target(self, name: str) -> bool:
@@ -738,9 +738,9 @@ def _eval_rect(node: ET.Element, px: float, py: float, name: str, op: float, st:
     return _fill_rect_pixels(st, col, bounds, clipped, op)
 
 
-def _eval_speed_needle_image(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
-    """Validate and record a live AnalogSpeed rotating Image needle without baking it into st.rgb."""
-    if op != 1.0 or st.rgb is None or st.speed_needle_hits is None:
+def _eval_needle_image(node: ET.Element, px: float, py: float, op: float, st: _GearEvalState) -> bool:
+    """Validate and record a live AnalogSpeed/Tach rotating Image needle without baking it into st.rgb."""
+    if op != 1.0 or st.rgb is None or st.needle_hits is None:
         return False
     # Reject OpacityMask or any non-RenderTransform property-element child on the needle Image.
     if any(child.tag != f"{_UI}Image.RenderTransform" for child in node):
@@ -760,7 +760,7 @@ def _eval_speed_needle_image(node: ET.Element, px: float, py: float, op: float, 
     sh, sw = img.shape[:2]
     if not _valid_image_stretch(node, rw, rh, sw, sh):
         return False
-    st.speed_needle_hits.append((rx, ry, rw, rh, rto[0], rto[1], sx, sy, tx, ty, img))
+    st.needle_hits.append((rx, ry, rw, rh, rto[0], rto[1], sx, sy, tx, ty, img))
     st.post_needle_rgb = st.rgb.copy()
     return True
 
@@ -768,8 +768,8 @@ def _eval_speed_needle_image(node: ET.Element, px: float, py: float, op: float, 
 def _eval_image(node: ET.Element, px: float, py: float, name: str, op: float, st: _GearEvalState) -> bool:
     if node.attrib.keys() & _UNSUPPORTED_ELEM_ATTRS:
         return False
-    if st.analog_speed_target is not None and name == st.analog_speed_target:
-        return _eval_speed_needle_image(node, px, py, op, st)
+    if st.needle_target is not None and name == st.needle_target:
+        return _eval_needle_image(node, px, py, op, st)
     if _rect_or_image_outside(node, "Image", px, py, name, st):
         return True
     is_ag = st.is_analog_target(name)
@@ -994,7 +994,7 @@ def _speed_block_box(
 
 
 def _needle_swept_annulus(hit: tuple) -> tuple[float, float, float, float] | None:
-    """Return `(piv_x, piv_y, r_min, r_max)` for the covered texels of an AnalogSpeed needle sprite."""
+    """Return `(piv_x, piv_y, r_min, r_max)` for the covered texels of a rotating needle sprite."""
     rx, ry, rw, rh, rto_x, rto_y, sx, sy, tx, ty, sprite = hit
     ys, xs = np.nonzero(digital_dash.needle_mask(sprite))
     if not len(xs):
@@ -1062,7 +1062,7 @@ def _skipped_texts_clear_live(st: _GearEvalState) -> bool:
                 for tn, tpx, tpy in st.skipped_texts
             ):
                 return False
-    for hit in st.speed_needle_hits or ():
+    for hit in st.needle_hits or ():
         if not all(_text_clear_of_needle(tn, tpx, tpy, st, hit) for tn, tpx, tpy in st.skipped_texts):
             return False
     return True
