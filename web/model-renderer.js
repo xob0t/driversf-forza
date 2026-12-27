@@ -110,6 +110,7 @@ in float ao;
 uniform sampler2D atlas, weaveMap;
 uniform bool trim, carbon, ambientOnly, glassTexkill, glassFilter;
 uniform bool paintInk, physicalInk;
+uniform vec4 stripe; // optional linear palette RGB, w = present (#1202)
 uniform vec2 coat;
 uniform float cubeTint, paintReflection;
 uniform vec4 thread, gloss;
@@ -165,6 +166,7 @@ float diffuseScale(vec3 ink) {
 // Unlit retains the raw ink and face pigment for texture inspection.
 vec3 decalBase(vec4 t, vec3 paint, float grazing) {
   vec3 ink = linearRGB(t.rgb)*decalScale.x*mix(inkTint,vec3(1),t.a);
+  if (paintInk && stripe.w != 0.0) ink = stripe.rgb;
   if (!unlit && paintInk) {
     float edge = pow(grazing,5.0);
     if (clipAlpha >= 0.0) {
@@ -545,6 +547,8 @@ export function createRenderer(canvas, bytes) {
     gl.uniform1i(u.paintInk, decal?.program === "paint");
     gl.uniform1i(u.physicalInk, Boolean(decal && !m.paletteShading));
     if (decal) {
+      if (paint.stripe) gl.uniform4f(u.stripe, ...paint.stripe, 1);
+      else gl.uniform4f(u.stripe, 0, 0, 0, 0);
       gl.uniform2fv(u.coat, decal.decal_coat);
       gl.uniform1f(u.cubeTint, decal.cube_tint);
       gl.uniform1f(u.paintReflection, paint.reflection);

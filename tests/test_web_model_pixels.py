@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +17,8 @@ from dsfforza import REPO
 from dsfforza.convert import trims
 from dsfforza.game import car_render as cr
 from dsfforza.game import model_preview
+
+_STRIPE_RGB = (200, 159, 80)  # FM4 LOT_EspritTurbo_80 second ColorStripe (#1202)
 
 
 def _materials():
@@ -29,6 +31,7 @@ def _materials():
     yield "wheel", cr.Material("wheel", tex, white)
     decal = cr.Material("textured", tex, white, paint=paint, decal=True, paint_blend=True, program="paint")
     yield "paint decal", decal
+    yield "gold artwork", replace(decal, texture=np.array([[[*_STRIPE_RGB, 144]]], np.uint8))
     yield "stripe", replace(decal, alpha_test=True, decal_coat=(0.3, 0.8))
     yield (
         "decal",
@@ -79,7 +82,18 @@ def _case(name, mat):
     frame = cr.rasterize(scene, cr._View(scene, cr.Camera(0, 0, 2), 11, 11))
     rgb, a = cr.shade(scene, frame, cr.GARAGE_STUDIO, shadow=False)
     pixel = cr.to_rgba(rgb, a, 11, 11, cr.GARAGE_STUDIO)[5, 5]
-    with patch.object(model_preview, "_load", return_value=(scene, [])):
+    palette = []
+    if mat.decal:
+        gold = cr._srgb_to_linear(np.array(_STRIPE_RGB) / 255).tolist()
+        for stripe in (gold, None):
+            palette.append(
+                {
+                    "paint": {**asdict(mat.paint), "stripe": stripe},
+                    "shading": asdict(cr.SHADING["paint"]),
+                    "swatch": [0, 0, 0],
+                }
+            )
+    with patch.object(model_preview, "_load", return_value=(scene, palette)):
         packet = model_preview.pack(Path("vanilla.sp"), Path("car.sp"))
     return name, base64.b64encode(packet).decode(), pixel.tolist()
 
@@ -96,8 +110,8 @@ const results = cases.map(([name, data]) => {
   const renderer = createRenderer(canvas, Uint8Array.from(atob(data), c=>c.charCodeAt(0)));
   const gl = canvas.getContext("webgl2");
   const pixels = [];
-  for (const unlit of [false,true]) {
-    renderer.render({yaw:0,pitch:0,lengths:2,pan:[0,0],zoom:1,unlit});
+  for (const colour of [undefined,...renderer.swatches.keys()]) for (const unlit of [false,true]) {
+    renderer.render({yaw:0,pitch:0,lengths:2,pan:[0,0],zoom:1,unlit,colour});
     const pixel = new Uint8Array(4);
     gl.readPixels(5,5,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
     if (gl.getError()) throw Error(name);
@@ -134,8 +148,15 @@ document.body.textContent = JSON.stringify(results);
         self.assertIsNotNone(body, result.stderr[-1000:])
         self.assertTrue(body[1].startswith("["), body[1][:1000])
         pixels = json.loads(body[1])
-        for (name, _, expected), (lit, unlit) in zip(cases, pixels, strict=True):
+        for (name, _, expected), (lit, unlit, *variants) in zip(cases, pixels, strict=True):
             with self.subTest(name=name):
                 np.testing.assert_allclose(lit, expected, atol=1)
                 if name.startswith("carbon"):
                     np.testing.assert_allclose(unlit, [89, 170, 124, 255], atol=1)
+                if variants:
+                    self.assertEqual(variants[2:], [lit, unlit])  # switching back clears the stripe
+        by_name = {case[0]: values for case, values in zip(cases, pixels, strict=True)}
+        # Same atlas alpha over paint, same diffuse budget and transmission.
+        np.testing.assert_allclose(by_name["paint decal"][2:4], by_name["gold artwork"][:2], atol=1)
+        self.assertNotEqual(by_name["paint decal"][1], by_name["paint decal"][3])
+        self.assertEqual(by_name["decal"][2:4], by_name["decal"][:2])  # badges keep their own ink

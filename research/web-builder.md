@@ -523,8 +523,9 @@ The strand selector and weave share the same texture cache. Both use
 swatch shows the face tint (`c2`) converted to sRGB. Selecting another
 entry changes uniforms for paint and paint-linked decals, including the
 studio paint/metallic response unless the decal specifies its own. No
-geometry or texture upload is needed. Cars without a palette retain the
-existing garage fallback.
+geometry or texture upload is needed. For paint decals only, an optional
+linear RGB `paint.stripe` replaces the ink before coat attenuation and
+keeps the atlas alpha. Cars without a palette retain the garage fallback.
 
 Opening the viewer or resetting it uses the same front-right camera as
 `gui_assets.render_car` (`car_render.VANILLA_CAMERA`). The viewer's yaw
@@ -565,7 +566,7 @@ some dark precision.
 and run `uv run python -m tests web_model_pixels` to compare synthetic
 WebGL 2 pixels with `car_render.shade` and `to_rgba`. The centre samples
 use constant maps to isolate material and blending maths from filtering.
-The 23 cases include the carbon selector boundary, packed channels,
+The 24 cases include the carbon selector boundary, packed channels,
 coats, glass transmission and FH1 and FM4 lamp paths.
 
 There is no live
