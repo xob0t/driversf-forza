@@ -10,11 +10,12 @@ from collections import defaultdict
 import numpy as np
 from PIL import Image
 
-from dsfforza.convert import fh4_forzavista, paint
+from dsfforza.convert import fh4_forzavista, fh4_lamps, paint
 from dsfforza.convert.fh4_dials import PrivateGauge, joint_gauge_window
 
 from .materials import (
     ART,
+    CHECK_LENS,
     DIFFUSE,
     GLASS_TINT,
     LENS_CELL,
@@ -24,6 +25,8 @@ from .materials import (
     PATTERN_GLASS,
     PATTERN_TINT,
     SIZE,
+    _pre_lens_role,
+    _slot_role,
     atlas_uv,
     gauge_art,
     inset_lens_uv,
@@ -31,7 +34,6 @@ from .materials import (
     lens_filter,
     lens_key,
     masked_lens,
-    role,
     swatch,
     zero_emission_cover,
 )
@@ -129,6 +131,37 @@ def signed_mask(data):
     return Image.fromarray(np.rint(np.clip(pixels[:height, :width] / 127, 0, 1) * 255).astype(np.uint8))
 
 
+def _collect_lens(kind, part, mat, model, mesh, existing, candidates, trim_filters, black_filters):
+    fields = mat.params.parameters
+    name = mat.name.lower().split("|")[0]
+    tech = _pre_lens_role(kind, part, name, mat)
+    if tech == "detail_glass_fh4":
+        existing.add(lens_key(fields))
+    elif tech is CHECK_LENS and zero_emission_cover(kind, part, mat):
+        # Every draw promoted by this key must pass the UV checks, even
+        # when its unplanned slot has a named glass or window fallback.
+        key = lens_key(fields)
+        candidates[key].append((model, mesh, fields[LENS_MASK].path))
+        fallback = _slot_role(kind, part, name, mat)
+        if fallback in ("dsf_trim_art", None):
+            trim_filters.add(key)
+        if (
+            fallback == "dsf_trim_art"
+            and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is True
+            and fh4_lamps.black_scalar_emission(fields)
+        ):
+            black_filters.add(key)
+
+
+def _lens_strip(existing, fits, wrapped):
+    # Even an unused source cell can move existing filters in the packed
+    # DSF atlas. Only use an empty strip for periodic masks (fh4-lenses.md).
+    capacity = (SIZE - LENS_STRIP_X) // LENS_CELL
+    if not existing and not fits and len(wrapped) <= capacity:
+        return wrapped, wrapped
+    return (fits if len(existing | fits) <= capacity else set()), set()
+
+
 class Sheets:
     """In-memory diffuse textures, kept out of the disc cache."""
 
@@ -158,6 +191,8 @@ class Sheets:
         # its ART rectangle, divided into independent cells when needed.
         paths = defaultdict(set)
         existing = set()
+        trim_filters = set()
+        black_filters = set()
         candidates = defaultdict(list)
         gauges = []
         dash_gauges = []
@@ -178,12 +213,7 @@ class Sheets:
                 else:
                     other_mats.add(id(mat))
                 if lamp_cover(kind, part) and masked_lens(mat):
-                    fields = mat.params.parameters
-                    tech = role(kind, part, mat)
-                    if tech == "detail_glass_fh4":
-                        existing.add(lens_key(fields))
-                    elif tech == "dsf_trim_art" and zero_emission_cover(kind, part, mat):
-                        candidates[lens_key(fields)].append((model, mesh, fields[LENS_MASK].path))
+                    _collect_lens(kind, part, mat, model, mesh, existing, candidates, trim_filters, black_filters)
                 slot_name = mat.name.lower().split("|")[0]
                 name = "gayge_001" if gauge_art(mat) else slot_name
                 if name == "gayge_001" and (
@@ -207,7 +237,7 @@ class Sheets:
         self.plan_shift_patterns(patterns, paths)
         self.plan_surfaces(surfaces, paths)
         self.counts.update({name: len(group) for name, group in paths.items()})
-        self.plan_lenses(existing, candidates)
+        self.plan_lenses(existing, candidates, trim_filters, black_filters)
 
     def plan_surfaces(self, surfaces, paths):
         cells = _surface_cells(paths, len(surfaces))
@@ -354,7 +384,7 @@ class Sheets:
         self.images[x, y] = image if window is None else window.repeat(image)
         paths["gayge_001"] = {chosen_path.casefold()}
 
-    def plan_lenses(self, existing, candidates):
+    def plan_lenses(self, existing, candidates, trim_filters, black_filters):
         fits = set()
         wrapped = set()
         for key, draws in candidates.items():
@@ -369,12 +399,15 @@ class Sheets:
                 and all(inset_lens_uv(model, mesh, size, wrapped=True) for model, mesh, _ in draws)
             ):
                 wrapped.add(key)
-        # Even an unused source cell can move existing filters in the
-        # packed DSF atlas (fh4-lenses.md). Only use an empty strip.
-        capacity = (SIZE - LENS_STRIP_X) // LENS_CELL
-        self.variable_lenses = fits if len(existing | fits) <= capacity else set()
-        self.wrapped_lenses = wrapped if not existing and not fits and len(wrapped) <= capacity else set()
-        self.variable_lenses.update(self.wrapped_lenses)
+        # Check all UVs first. Then preserve the original black filters and
+        # trim/omitted bindings when named slots compete for the three cells
+        # or displace periodic masks (fh4-lenses.md, Periodic borders).
+        admitted, periodic = _lens_strip(existing, fits & black_filters, wrapped & black_filters)
+        for keys in (trim_filters, candidates.keys()):
+            proposed, borders = _lens_strip(existing, fits & keys, wrapped & keys)
+            if admitted <= proposed:
+                admitted, periodic = proposed, borders
+        self.variable_lenses, self.wrapped_lenses = admitted, periodic
 
     def bc4_size(self, path):
         try:
