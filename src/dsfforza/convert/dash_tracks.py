@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import struct
 from dataclasses import dataclass, field
 
@@ -569,8 +570,10 @@ def _cubic_bezier_extrema(keys: tuple) -> list[float]:
     return out
 
 
-def _dual_verification_samples(dur: int, all_tracks: tuple, fitted_slides: tuple[Slide, Slide]) -> list[float]:
-    """Dense per-segment samples across every merged knot interval plus exact cubic extrema."""
+def _dual_verification_samples(
+    dur: int, t0: int, t1: int, all_tracks: tuple, fitted_slides: tuple[Slide, Slide]
+) -> list[float]:
+    """Dense global + per-segment + endpoint-clustered samples plus exact cubic extrema."""
     knots = {0.0, float(dur)}
     extrema: list[float] = []
     for ks in (*all_tracks, *(sl.keys for sl in fitted_slides)):
@@ -580,11 +583,57 @@ def _dual_verification_samples(dur: int, all_tracks: tuple, fitted_slides: tuple
                 knots.add(t)
         extrema.extend(t for t in _cubic_bezier_extrema(ks) if 0.0 <= t <= dur)
     ordered = sorted(knots)
-    samples = set(ordered) | set(extrema)
+    samples = set(ordered) | set(extrema) | {float(t) for t in np.linspace(float(t0), float(t1), 1001)}
+    seg_s = (
+        *(k / 16.0 for k in range(1, 16)),
+        *((k / 16.0) ** 2 for k in range(1, 5)),
+        *(1.0 - (k / 16.0) ** 2 for k in range(1, 5)),
+    )
     for ta, tb in itertools.pairwise(ordered):
-        for s in np.linspace(0.0, 1.0, 17)[1:-1]:
-            samples.add(float(ta + s * (tb - ta)))
+        span = tb - ta
+        for s in seg_s:
+            samples.add(ta + s * span)
     return sorted(samples)
+
+
+def _verify_two_layer_progress(
+    dur: int,
+    t0: int,
+    t1: int,
+    all_tracks: tuple,
+    prog1: Slide,
+    prog2: Slide,
+    eval_true,
+    c0_q: np.ndarray,
+    c1_q: np.ndarray,
+) -> bool:
+    """Verify u16-quantized 2-layer error < EDRAM_LSB across dense samples + local bracket refinement."""
+    raw1, raw2 = prog1.pack(), prog2.pack()
+
+    def err_at(tc: float) -> float:
+        a_t, ce = eval_true(tc)
+        return _max_two_layer_error(a_t, ce, _eval_packed_slide(raw1, tc), _eval_packed_slide(raw2, tc), c0_q, c1_q)
+
+    samples = _dual_verification_samples(dur, t0, t1, all_tracks, (prog1, prog2))
+    errs = [err_at(tc) for tc in samples]
+    if max(errs) >= EDRAM_LSB:
+        return False
+    # Two-level bracketed local refinement around the highest-error samples to catch sharp endpoint spikes.
+    ranked = sorted(range(len(errs)), key=lambda idx: errs[idx], reverse=True)[:8]
+    brackets = [(samples[max(0, idx - 1)], samples[min(len(samples) - 1, idx + 1)]) for idx in ranked]
+    for _ in range(2):
+        next_brackets = []
+        for lo, hi in brackets:
+            if hi <= lo:
+                continue
+            grid = np.linspace(lo, hi, 33)
+            g_errs = [err_at(float(tc)) for tc in grid]
+            best = int(np.argmax(g_errs))
+            if g_errs[best] >= EDRAM_LSB:
+                return False
+            next_brackets.append((float(grid[max(0, best - 1)]), float(grid[min(len(grid) - 1, best + 1)])))
+        brackets = next_brackets
+    return True
 
 
 def _decompose_opacity_rgb_model(
@@ -638,14 +687,8 @@ def _decompose_opacity_rgb_model(
     prog2 = _fit_cubic_slide(dur, t0, t1, lambda t: _chord_weights(*eval_true(t), c0_e, dc, dc2)[1])
     if prog1 is None or prog2 is None:
         return None
-    raw1, raw2 = prog1.pack(), prog2.pack()
-    for tc in _dual_verification_samples(dur, all_tracks, (prog1, prog2)):
-        a_t, ce = eval_true(tc)
-        if (
-            _max_two_layer_error(a_t, ce, _eval_packed_slide(raw1, tc), _eval_packed_slide(raw2, tc), c0_q, c1_q)
-            >= EDRAM_LSB
-        ):
-            return None
+    if not _verify_two_layer_progress(dur, t0, t1, all_tracks, prog1, prog2, eval_true, c0_q, c1_q):
+        return None
 
     flash1 = flash2 = None
     shift = "FLASH" in names
@@ -684,6 +727,8 @@ def _resolve_dual_models(
     dual: dict[int, tuple[Track, Track, np.ndarray, np.ndarray]] = {}
     animated_ancestors = unsupported | set(op_curves) | set(nested_curves)
     for m in sorted(set(op_curves) & colour_models):
+        if m in unsupported:
+            continue
         parent = dash.E[m].parent
         if parent >= 0 and _has_ancestor(dash, parent, -1, animated_ancestors):
             continue
@@ -1752,85 +1797,279 @@ def _has_shown_change(crops: list[tuple], base_u8: np.ndarray, shown: np.ndarray
     return False
 
 
-def _off_patch_probe_fracs(dash, prog: dict) -> list[float]:
-    """All normalized PROGRESS fractions to probe before declaring a meter off-patch.
+_OFF_PATCH_PROPS = frozenset(
+    {
+        "opacity",
+        "diffuse.r",
+        "diffuse.g",
+        "diffuse.b",
+        "diffuse.a",
+        "position.x",
+        "position.y",
+        "position.z",
+        "rotation.x",
+        "rotation.y",
+        "rotation.z",
+        "scale.x",
+        "scale.y",
+        "scale.z",
+        "pivot.x",
+        "pivot.y",
+        "pivot.z",
+        "positionu",
+        "positionv",
+    }
+)
 
-    Includes every active track's keyframe timestamps, quartiles of every consecutive
-    knot interval, a 64-step uniform grid, and digital_dash.RPM_STEPS fallback steps.
-    """
-    from dsfforza.convert import digital_dash as dd
 
+def _iv_add(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    return (a[0] + b[0], a[1] + b[1])
+
+
+def _iv_sub(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    return (a[0] - b[1], a[1] - b[0])
+
+
+def _iv_mul(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    p = (a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1])
+    return (min(p), max(p))
+
+
+def _iv_cos(lo: float, hi: float) -> tuple[float, float]:
+    if hi - lo >= 2.0 * math.pi:
+        return (-1.0, 1.0)
+    vals = [math.cos(lo), math.cos(hi)]
+    for k in range(math.ceil(lo / math.pi), math.floor(hi / math.pi) + 1):
+        vals.append(1.0 if k % 2 == 0 else -1.0)
+    return (min(vals), max(vals))
+
+
+def _iv_rot2d(u: tuple[float, float], v: tuple[float, float], ang: tuple[float, float]):
+    if ang[0] == 0.0 and ang[1] == 0.0:
+        return u, v
+    c = _iv_cos(ang[0], ang[1])
+    s = _iv_cos(ang[0] - math.pi / 2.0, ang[1] - math.pi / 2.0)
+    return _iv_sub(_iv_mul(u, c), _iv_mul(v, s)), _iv_add(_iv_mul(u, s), _iv_mul(v, c))
+
+
+def _bezier_sub_bounds(keys: tuple, ta: float, tb: float) -> tuple[float, float]:
+    """Exact cubic Bezier convex-hull enclosure over `[ta, tb]` via de Casteljau subdivision."""
+    if not keys:
+        return (0.0, 0.0)
+    lo, hi = math.inf, -math.inf
+    if ta <= keys[0][0]:
+        v = float(keys[0][1])
+        lo, hi = min(lo, v), max(hi, v)
+    if tb >= keys[-1][0]:
+        v = float(keys[-1][1])
+        lo, hi = min(lo, v), max(hi, v)
+    for k in keys:
+        if ta <= k[0] <= tb:
+            v = float(k[1])
+            lo, hi = min(lo, v), max(hi, v)
+    for k0, k1 in itertools.pairwise(keys):
+        t0, v0, _, h1, _, h2 = k0
+        t1, v1 = k1[0], k1[1]
+        if t1 <= t0 or tb < t0 or ta > t1:
+            continue
+        u0 = max(0.0, (ta - t0) / (t1 - t0))
+        u1 = min(1.0, (tb - t0) / (t1 - t0))
+        p0, p1, p2, p3 = float(v0), float(h1), float(h2), float(v1)
+        q0 = p0
+        q1 = p0 + (p1 - p0) * u1
+        p12 = p1 + (p2 - p1) * u1
+        p23 = p2 + (p3 - p2) * u1
+        q2 = q1 + (p12 - q1) * u1
+        q3 = q2 + (p12 + (p23 - p12) * u1 - q2) * u1
+        r = 0.0 if u1 <= 0.0 else u0 / u1
+        r3 = q3
+        r2 = q2 + (q3 - q2) * r
+        q12 = q1 + (q2 - q1) * r
+        q01 = q0 + (q1 - q0) * r
+        r1 = q12 + (r2 - q12) * r
+        r0 = (q01 + (q12 - q01) * r) + (r1 - (q01 + (q12 - q01) * r)) * r
+        lo = min(lo, r0, r1, r2, r3)
+        hi = max(hi, r0, r1, r2, r3)
+    return (lo, hi)
+
+
+def _mesh_local_aabb(dash, model: int):
+    obj = dash.objs.get(dash.E[model].id)
+    if obj is None or obj.type != 4:
+        return None
+    mi = obj.props.get("mesh")
+    heads = dash.fbf["meshes"]["heads"]
+    if mi is None or mi >= len(heads):
+        return None
+    mesh = heads[mi]
+    if mesh["a"] == 18:
+        return ((-50.0, 50.0), (-50.0, 50.0), (0.0, 0.0))
+    verts = mesh.get("verts")
+    if not verts:
+        return None
+    v = np.asarray(verts, dtype=np.float64)
+    return (
+        (float(v[:, 0].min()), float(v[:, 0].max())),
+        (float(v[:, 1].min()), float(v[:, 1].max())),
+        (float(v[:, 2].min()), float(v[:, 2].max())),
+    )
+
+
+def _collect_prog_anim_state(dash, comp: int, prog: dict, exclude_set: set[int], extracted: set[int]):
+    """Collect active track dict, merged knots, and animated element set on `prog`, or `None` if unknown."""
     dur = float(prog["dur"])
+    tracks_by_elem: dict[int, dict[str, tuple]] = {}
     knots = {0.0, dur}
     for entry in prog["entries"]:
         for on, index in entry["tracks"]:
             if on != 1:
                 continue
-            for key in dash.bgf["tracks"][index]["keys"]:
-                t = float(key[0])
-                if 0.0 <= t <= dur:
-                    knots.add(t)
-    ordered = sorted(knots)
-    fracs = {t / dur for t in ordered}
-    for ta, tb in itertools.pairwise(ordered):
-        for w in (0.25, 0.5, 0.75):
-            fracs.add((ta + (tb - ta) * w) / dur)
-    for n in (64, dd.RPM_STEPS):
-        for k in range(1, n):
-            fracs.add(k / n)
-    return sorted(fracs)
-
-
-def _has_sweep_jump(dash, frames: list[list], view: tuple[int, int, int, int], shown: np.ndarray) -> bool:
-    """True if any moving drawable jumps completely across `shown` between consecutive frames."""
-    vx0, vx1, vy0, vy1 = view
-
-    def elem_boxes(fr):
-        out = {}
-        for d in fr:
-            box = ds._item_bbox_canvas(1, 0, 0, ds.PRES_W, ds.PRES_H, dash, d)
-            if box is not None:
-                out[d[-2]] = (ds._drawable_key(d), box)
-        return out
-
-    def overlaps_shown(box: tuple[int, int, int, int]) -> bool:
-        x0, x1 = max(vx0, box[0]), min(vx1, box[1])
-        y0, y1 = max(vy0, box[2]), min(vy1, box[3])
-        return x1 > x0 and y1 > y0 and bool(shown[y0 - vy0 : y1 - vy0, x0 - vx0 : x1 - vx0].any())
-
-    prev = elem_boxes(frames[0])
-    for fr in frames[1:]:
-        cur = elem_boxes(fr)
-        for el, (k_cur, b_cur) in cur.items():
-            if el not in prev or prev[el][0] == k_cur:
+            tr = dash.bgf["tracks"][index]
+            el = tr["elem"]
+            pname = ds.HP.get(tr["prop"] & 0xFFFFFF)
+            if el in extracted or _is_excluded_track(dash, el, pname, comp, exclude_set):
                 continue
-            b_prev = prev[el][1]
-            if overlaps_shown(b_prev) or overlaps_shown(b_cur):
-                continue
-            union = (
-                min(b_prev[0], b_cur[0]),
-                max(b_prev[1], b_cur[1]),
-                min(b_prev[2], b_cur[2]),
-                max(b_prev[3], b_cur[3]),
-            )
-            if overlaps_shown(union):
-                return True
-        prev = cur
-    return False
+            if pname not in _OFF_PATCH_PROPS:
+                return None
+            tracks_by_elem.setdefault(el, {})[pname] = tuple(tr["keys"])
+            for k in tr["keys"]:
+                if 0.0 <= k[0] <= dur:
+                    knots.add(float(k[0]))
+    anim_roots = set()
+    for el in tracks_by_elem:
+        owner = el
+        while owner >= 0 and dash.E[owner].type not in (1, 4, 7) and owner != comp:
+            owner = dash.E[owner].parent
+        anim_roots.add(owner if owner >= 0 else el)
+    anim_all = set(anim_roots)
+    stack = list(anim_roots)
+    while stack:
+        cur = stack.pop()
+        for ch in dash.children.get(cur, []):
+            if ch not in anim_all:
+                anim_all.add(ch)
+                stack.append(ch)
+    return tracks_by_elem, sorted(knots), anim_all
 
 
-def _confirm_off_patch(dash, comp: int, prog: dict, view, shown: np.ndarray, keep) -> bool:
-    """Verify that no keyframe, sub-interval, fallback step, or inter-frame sweep touches `shown`."""
-    fracs = _off_patch_probe_fracs(dash, prog)
-    frames = []
-    for frac in fracs:
-        dash.set_slide(comp, "PROGRESS", frac=frac)
-        frames.append([d for d in dash.drawables() if keep(d[-2])])
-    if _has_sweep_jump(dash, frames, view, shown):
+def _interval_world_box(local_box, chain: list[int], node_static: dict, tracks_by_elem: dict, ta: float, tb: float):
+    """Conservative interval world-space AABB for a model over `[ta, tb]` matching `Dash.local_matrix`."""
+    bx, by, bz = local_box
+    for n in chain:
+        sp = node_static[n]
+        nt = tracks_by_elem.get(n, {})
+
+        def piv(name: str, default: float = 0.0, _sp=sp, _nt=nt) -> tuple[float, float]:
+            if name in _nt:
+                return _bezier_sub_bounds(_nt[name], ta, tb)
+            v = float(_sp.get(name, default))
+            return (v, v)
+
+        bx = _iv_mul(_iv_sub(bx, piv("pivot.x")), piv("scale.x", 1.0))
+        by = _iv_mul(_iv_sub(by, piv("pivot.y")), piv("scale.y", 1.0))
+        bz = _iv_mul(_iv_sub(bz, piv("pivot.z")), piv("scale.z", 1.0))
+        by, bz = _iv_rot2d(by, bz, piv("rotation.x"))
+        bz, bx = _iv_rot2d(bz, bx, piv("rotation.y"))
+        bx, by = _iv_rot2d(bx, by, piv("rotation.z"))
+        bx = _iv_add(bx, piv("position.x"))
+        by = _iv_add(by, piv("position.y"))
+        bz = _iv_add(bz, piv("position.z"))
+    return bx, by, bz
+
+
+def _anim_models_possibly_visible(
+    dash, anim_all: set[int], tracks_by_elem: dict, exclude_set: set[int], extracted: set[int]
+) -> list[int] | None:
+    """Return animated Model elements not statically hidden on `PROGRESS`, or `None` if an animated text exists."""
+    models = []
+    for el in sorted(anim_all):
+        if el in exclude_set or el in extracted:
+            continue
+        e = dash.E[el]
+        if e.type == 4:
+            return None
+        obj = dash.objs.get(e.id)
+        if e.type != 1 or obj is None or obj.type != 4:
+            continue
+        cur = el
+        visible = True
+        while cur >= 0:
+            props, active = dash.props(cur)
+            if not active or ("opacity" not in tracks_by_elem.get(cur, {}) and props.get("opacity", 100.0) <= 0.0):
+                visible = False
+                break
+            cur = dash.E[cur].parent
+        if visible:
+            models.append(el)
+    return models
+
+
+def _confirm_off_patch(
+    dash,
+    comp: int,
+    prog: dict,
+    view: tuple[int, int, int, int],
+    shown: np.ndarray,
+    exclude_set: set[int],
+    extracted: set[int],
+) -> bool:
+    """Prove via interval Bezier convex-hull enclosure that no animated model can touch unoccluded `shown`."""
+    state = _collect_prog_anim_state(dash, comp, prog, exclude_set, extracted)
+    if state is None:
         return False
-    it = ds.iter_frame_diffs_rgb(dash, frames, ds.PRES_W, view=view, edram=True)
-    _, base_u8 = next(it)
-    return not _has_shown_change(list(it), base_u8, shown)
+    tracks_by_elem, ordered, anim_all = state
+    dash.set_slide(comp, "PROGRESS", frac=0.0)
+    anim_models = _anim_models_possibly_visible(dash, anim_all, tracks_by_elem, exclude_set, extracted)
+    if anim_models is None:
+        return False
+    if not anim_models:
+        return True
+
+    static_d = [
+        d for d in dash.drawables() if d[-2] not in anim_all and d[-2] not in exclude_set and d[-2] not in extracted
+    ]
+    vx0, vx1, vy0, vy1 = view
+    unocc_cache: dict[float, np.ndarray] = {}
+
+    def get_unocc(z_min: float) -> np.ndarray:
+        key = round(z_min, 3)
+        if key not in unocc_cache:
+            above = [d for d in static_d if float(d[1][3, 2]) < z_min - 1e-4]
+            if not above:
+                unocc_cache[key] = shown
+            else:
+                cv = ds.Canvas(ds.PRES_W, ss=1, view=view, square_mesh_alpha=bool(getattr(dash, "is_fm4", False)))
+                ds._draw_list(cv, dash, above)
+                unocc_cache[key] = shown & (cv.alpha < 1.0)
+        return unocc_cache[key]
+
+    node_static = {}
+    for m in anim_models:
+        local_box = _mesh_local_aabb(dash, m)
+        if local_box is None:
+            return False
+        chain = []
+        cur = m
+        while cur >= 0:
+            chain.append(cur)
+            if cur not in node_static:
+                node_static[cur] = dash.props(cur)[0]
+            cur = dash.E[cur].parent
+        for ta, tb in itertools.pairwise(ordered):
+            if any(
+                "opacity" in tracks_by_elem.get(n, {})
+                and _bezier_sub_bounds(tracks_by_elem[n]["opacity"], ta, tb)[1] <= 0.0
+                for n in chain
+            ):
+                continue
+            bx, by, bz = _interval_world_box(local_box, chain, node_static, tracks_by_elem, ta, tb)
+            rx0 = max(vx0, math.floor(ds.PRES_W / 2.0 + bx[0]) - 1)
+            rx1 = min(vx1, math.ceil(ds.PRES_W / 2.0 + bx[1]) + 1)
+            ry0 = max(vy0, math.floor(ds.PRES_H / 2.0 - by[1]) - 1)
+            ry1 = min(vy1, math.ceil(ds.PRES_H / 2.0 - by[0]) + 1)
+            if rx1 > rx0 and ry1 > ry0 and get_unocc(bz[0])[ry0 - vy0 : ry1 - vy0, rx0 - vx0 : rx1 - vx0].any():
+                return False
+    return True
 
 
 def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers, exclude_set: set[int]) -> None:
@@ -1864,8 +2103,8 @@ def _wipe_layers(dash, view, tach_max: float, shown: np.ndarray, layers: Layers,
         _, base_u8 = next(it)
         crops = list(it)
         if not _has_shown_change(crops, base_u8, shown):
-            if _confirm_off_patch(dash, comp, prog, view, shown, keep):
-                # Off-patch / zero-pixel meter: every shown pixel is identical to rest across PROGRESS.
+            if _confirm_off_patch(dash, comp, prog, view, shown, exclude_set, layers.elements):
+                # Off-patch / zero-pixel meter: proved disjoint from unoccluded `shown` across all PROGRESS t.
                 layers.meters.add(key)
             return
         full_u8 = base_u8.copy()
