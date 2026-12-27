@@ -41,6 +41,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from dsfforza.convert import fh4_lamps
 from dsfforza.convert.forza_materials import glass_name
 from dsfforza.game import game_paths
 
@@ -181,6 +182,8 @@ _add(FOG, "fogwhite fogred")
 # Lenses take their function from their colour and position (legacy non-native path only): red at
 # the rear is a tail lamp, amber an indicator, clear the nearest lamp of its cluster.
 _add(LENS, "detail_glass_red detail_glass_amber detail_glass_clear detail_glass_fh4")
+for _lamp in sorted({*fh4_lamps.FRONT.values(), *fh4_lamps.REAR.values(), "indicator_left", "indicator_right"}):
+    TECHNIQUE_FUNCTION[fh4_lamps.EMITTING_LENS + _lamp] = TECHNIQUE_FUNCTION[_lamp]
 
 # FH1 emitting low-beam headlamp techniques (`dynamicLights2.x`, research/forza-lenses-re.md §2).
 # When an FH1 car has any of these, `head_light`/`head_light2` has no shader glow and is passive.
@@ -842,7 +845,11 @@ def _brake_only(records) -> None:
     stop lamp, DSF type 0x02 (Brakes), whatever its side; one Forza lights while running stays a
     tail lamp (0x18). Replaces the height rule (HIGH_BRAKE_RISE) on FH1 cars."""
     for r in records:
-        if not r.front and r.function == TAIL and r.sub.material in FH1_BRAKE_ONLY:
+        if (
+            not r.front
+            and r.function == TAIL
+            and r.sub.material.removeprefix(fh4_lamps.EMITTING_LENS) in FH1_BRAKE_ONLY
+        ):
             r.function = BRAKE
 
 
@@ -1067,7 +1074,9 @@ class LampPlan:
         """
         plan = cls()
         has_fh1_head_emitter = fh1 and any(
-            sub.material.lower() in FH1_HEAD_EMITTERS for s in sections for sub in s.subsections
+            sub.material.removeprefix(fh4_lamps.EMITTING_LENS).lower() in FH1_HEAD_EMITTERS
+            for s in sections
+            for sub in s.subsections
         )
         records: list[Tri] = []
         reach: dict = {}
@@ -1075,7 +1084,7 @@ class LampPlan:
 
         for section in sections:
             for sub in section.subsections:
-                mat = sub.material
+                mat = sub.material.removeprefix(fh4_lamps.EMITTING_LENS)
                 if fh1 and (mat == "fullbeam" or (has_fh1_head_emitter and mat in ("head_light", "head_light2"))):
                     continue
                 entry = TECHNIQUE_FUNCTION.get(mat)

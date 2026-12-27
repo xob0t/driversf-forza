@@ -112,6 +112,7 @@ CAPABILITIES = {
     "hud.multi_emblem",
     "hud.hires_emblem",
     "archive.lamp_shaders_v4",
+    "archive.lamp_shaders_v5",
     "archive.decal_shaders_v1",
     "archive.rear_hubs_v1",
     vehicle_spool.CAPABILITY,
@@ -1285,6 +1286,12 @@ def _shader_problems(
         req = set(requires) if isinstance(requires, list) else set()
         if "archive.lamp_shaders_v4" not in req:
             out.append(f"{CAR}: uses lamp-optics GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v4'")
+    if (
+        requires is not None
+        and (uids & lamp_shaders.FH4_GPCH_UIDS)
+        and (not isinstance(requires, list) or "archive.lamp_shaders_v5" not in requires)
+    ):
+        out.append(f"{CAR}: uses FH4 lamp GPCH shaders but manifest.requires lacks 'archive.lamp_shaders_v5'")
     return out
 
 
@@ -1304,6 +1311,8 @@ def shader_requirements(car_sp: bytes, *, summary: CarSpSummary | None = None) -
     requires = []
     if uids & lamp_shaders.LAMP_GPCH_UIDS:
         requires.append("archive.lamp_shaders_v4")
+    if uids & lamp_shaders.FH4_GPCH_UIDS:
+        requires.append("archive.lamp_shaders_v5")
     if uids.intersection(decal_shaders.UIDS.values()):
         requires.append(decal_shaders.CAPABILITY)
     if uids.intersection(decal_shaders.TRIM_UIDS.values()):

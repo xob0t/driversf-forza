@@ -105,8 +105,14 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
         return "optics_mul", Optics("mul", scale=(s[0], s[1], s[2]), bias=(b[0], b[1], b[2]))
     if "g_v4LensFresnel" in params:
         fr = vec4s.get("g_v4LensFresnel", (0.1, 0.4, 1.0, 5.0))
+        glow = vec4s.get("g_v4GlowColor", (0.0,) * 4)
+        run = vec4s.get("g_v4GlowRunColor", (0.0,) * 4)
         return "optics_refl", Optics(
             "refl",
+            glow_color=glow[:3],
+            inv_slot_scale=glow[3],
+            glow_run_color=run[:3],
+            run_lvl=run[3],
             direct=fr[0],
             glancing=fr[1],
             fresnel_scale=fr[2],
@@ -114,6 +120,7 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
             fresnel_bias_a=floats.get("g_fLensFresnelBiasA", 0.0),
         )
     if "g_v4BackingGlass" in params:
+        pbr = vec4s.get("g_v4FH4Backing")
         bg = vec4s.get("g_v4BackingGlass", (1.0, 1.0, 1.0, 0.3))
         ba = vec4s.get("g_v4BackingAmbient", (0.1, 0.1, 0.1, 0.9))
         bf = vec4s.get("g_v4BackingFresnel", (0.06, 1.0, 0.3, 0.0))
@@ -135,6 +142,7 @@ def _optics_from_info(info: dict) -> tuple[str, Optics] | None:
             is_lamp_glass=bf[3] >= 0.5,
             ambient_color=(float(ba[0]), float(ba[1]), float(ba[2])),
             cube_scale=float(ba[3]),
+            fh4_pbr=(bool(pbr[0]), pbr[1]) if pbr is not None else None,
             is_fm4=fl[0] >= 0.5,
             mask_mode=int(round(float(fl[1]))),
             inv_slot_scale=float(fl[2]),

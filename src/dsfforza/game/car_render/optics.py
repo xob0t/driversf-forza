@@ -22,8 +22,36 @@ def _shade_optics_mul(mat: Material, uv: np.ndarray) -> np.ndarray:
     return np.maximum(lin * scale + bias, 0.0).astype(np.float32)
 
 
+def _glow(opt, lvl):
+    full = np.asarray(opt.glow_color, np.float32)
+    if opt.run_lvl <= 0:
+        return full * lvl[:, None]
+    run = np.asarray(opt.glow_run_color, np.float32)
+    run_t = np.clip(lvl / opt.run_lvl, 0.0, 1.0)[:, None]
+    brk_t = np.clip((lvl - opt.run_lvl) / max(1.0 - opt.run_lvl, 1e-4), 0.0, 1.0)[:, None]
+    return (run + (full - run) * brk_t) * run_t
+
+
+def _fh4_unlit(tex, ndv, pbr, diffuse, env):
+    """lighting_ch1normlite_ch1mask CarLightScenario lines 1228-1235."""
+    metal, gloss = pbr
+    grazing = np.minimum(np.exp2(-9.28 * ndv), 0.475 * gloss)
+    t = (1.04166663 * gloss * grazing + (0.018229166 * gloss - 0.015625))[:, None]
+    f0 = tex if metal else 0.04
+    ibl = np.clip(f0 * ((0.25 * gloss + 0.75) - t) + t, 0.0, 1.0)
+    return ibl * env if metal else tex * diffuse + ibl * env
+
+
 def _shade_optics_refl(
-    mat: Material, n: np.ndarray, ray: np.ndarray, occlusion: np.ndarray, lighting: Lighting
+    mat: Material,
+    n: np.ndarray,
+    ray: np.ndarray,
+    occlusion: np.ndarray,
+    lighting: Lighting,
+    *,
+    uv=None,
+    lamp=None,
+    lamp_rgb=None,
 ) -> np.ndarray:
     """FORZA_LensReflect (ONE, ONE): Forza detail_glass_* pass 1 Fresnel clearcoat.
     Forza writes E^2 * k into its sqrt(linear) RT without sqrt(), so linear energy (at B=0)
@@ -39,7 +67,13 @@ def _shade_optics_refl(
     lit = np.clip(occlusion * 1.6, 0.0, 1.0)[:, None]
     env_ldr = np.clip(_environment(refl) * lighting.env, 0.0, 1.0)
     refl_term = env_ldr * k[:, None]
-    return np.maximum((refl_term * refl_term) * lit, 0.0).astype(np.float32)
+    result = (refl_term * refl_term) * lit
+    if opt.inv_slot_scale > 0 and lamp is not None and lamp_rgb is not None and mat.texture is not None:
+        on = lamp >= 0
+        if on.any():
+            lvl = np.clip(lamp_rgb[lamp[on]].max(axis=1) * opt.inv_slot_scale, 0.0, 1.0)
+            result[on] += _sample(mat.texture, uv[on])[:, 3:4] * _glow(opt, lvl)
+    return np.maximum(result, 0.0).astype(np.float32)
 
 
 def _eval_backing_rgb(
@@ -92,13 +126,7 @@ def _eval_backing_rgb(
                     idx_on = np.flatnonzero(on)[brake_on]
                     brake_tint[idx_on] = glow_c
             else:
-                if opt.run_lvl > 0.0:
-                    run_c = np.asarray(opt.glow_run_color, np.float32)[None, :]
-                    run_t = np.clip(lvl / opt.run_lvl, 0.0, 1.0)[:, None]
-                    brk_t = np.clip((lvl - opt.run_lvl) / max(1.0 - opt.run_lvl, 1e-4), 0.0, 1.0)[:, None]
-                    g_col = (run_c + (glow_c - run_c) * brk_t) * run_t
-                else:
-                    g_col = glow_c * lvl[:, None]
+                g_col = _glow(opt, lvl)
                 if opt.mask_mode >= 2:
                     emission[on] = g_col
                 elif opt.mask_mode == 1:
@@ -107,7 +135,9 @@ def _eval_backing_rgb(
                     emission[on] = tex_a[on, None] * g_col
 
     dir_term = gc * opt.paint_scale * dir_light
-    if opt.is_lamp_glass:
+    if opt.fh4_pbr is not None:
+        unlit = _fh4_unlit(tex_lin, cos_v, opt.fh4_pbr, dir_light + amb, env_lit)
+    elif opt.is_lamp_glass:
         unlit = tex_lin * (gc * amb_c * amb + dir_term + (env_lit - dir_term) * fr[:, None])
     elif opt.is_fm4:
         unlit = amb_c * amb + tex_lin * (dir_term * brake_tint + opt.cube_scale * env_lit)

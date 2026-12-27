@@ -966,3 +966,108 @@ In a 1000 by 460 left rear view of the Carrera GT, target (.677, .003,
 build shows 16,349 brake and 7,801 left indicator pixels. Master and
 the corrected build both show zero. Proper repeat support remains open
 in #1243. See `out/lamps/review` for the replay and packed comparisons.
+
+## Native FH4 lamp programs v5 (#1243, #1244)
+
+### Confirmed-static material and blend rules
+
+In the illuminating glass pass above, let D be the colour behind the
+lens, T its RGB transmission and S the reflected plus emitted light.
+D3D11 ONE, SRC1_COLOR writes S + T ? D. D3D9 can first write T ? D
+with DESTCOLOR, ZERO and then add S with ONE, ONE. The two MODL draws
+share the same stride-32 vertex and index ranges. The first uses
+`FORZA_LensMultiply`. The second uses `FORZA_EmissiveLensReflect`
+(0xF024A03A/B), adding mask ? glow ? decal alpha before fog attenuation.
+Use the existing FH4 lens tint and Fresnel convention. The separate
+controller supplies light and breakage through s9.z. Controller eligibility
+uses the switches, gains, scalar colour and offsets above on glass/lens
+prefixes and glass suffixes in the two light groups. This includes
+`reverselightglass`. Passive filters still get only a shatter binding.
+
+In `lighting_ch1normlite_ch1maskCarLightScenario.pc.pso` lines 110?118,
+[9].x selects zero diffuse and [1].rgb for metal, or [0].rgb diffuse
+and 0.04 F0 for dielectric. Lines 1228?1235 give the Karis/Lazarov
+environment term. DXBC `exp` takes a base-two exponent. The two constants
+printed as 1.041667 and 0.018229 are binary32 values 1.0416666269302368
+and 0.01822916604578495 in the instruction stream.
+
+```
+ndv = saturate(dot(N, V))
+r = gloss * (1.04166663, 0.475, 0.018229166, 0.25) + (0, 0, -0.015625, 0.75)
+t = r.x * min(exp2(-9.28 * ndv), r.y) + r.z
+Fibl = saturate(F0 * (r.w - t) + t)
+```
+
+`FORZA_FH4LampBacking` (0xF024A03C/D) multiplies this by the DSF
+environment and adds diffuse ? (direct + ambient) only on dielectrics.
+`g_v4FH4Backing.xy` holds the material's metal switch and gloss
+(1610174055 or 1391041955). Resolve these by material cell bounds in
+the current scene's Lights sheet. Equal F0 colours can have different
+gloss. The 2048 ? 1024 rectangle used by cabin instruments is available
+on the separate Lights copy. Neither the gauge sheet nor disc PWL
+conversion changes. The new passes use the same DSF slot normalization,
+run/brake interpolation and lamp defaults as the existing backing.
+The offline path decodes those MARPs and evaluates the same terms on
+undamaged models under the renderer's own lighting.
+
+### Texture bindings and limits
+
+The TXMP and CBMP pairs below are texture and tiling hashes. Sample at
+unflipped UVs with periodic bilinear filtering, decoding sRGB before
+interpolation. Encode the colour in sRGB and the product of the enabled
+red-channel emission samples in linear alpha. A uniform cell uses alpha
+one. Keep the earlier transmission mask minimum for active glass too.
+
+| Input | Texture / tiling | Switch or use |
+| --- | --- | --- |
+| Glass T13, T12 or T10 and rtint T5 | 1156339763 / 763429556 | CH2 glass uses TEXCOORD1 |
+| Glass T8 | 3714532035 / 2949269687 | 3589082118 |
+| Lighting CH1 lite | 2408123936 / 694459652 | 2088924629 on normlite, simple takes T5.r on its scalar branch or T5.rgb with 3755275132 |
+| Lighting CH2 lite | 3692254628 / 11282934 | 2088924629, TEXCOORD1 |
+| Normlite CH1 mask | 70589296 / 734603102 | 145932671 |
+| rtint T7 or LBK T8 | 1284940182 / 977636089 | 259058124 selects textured F0, apply LBK scales above |
+
+A single atlas UV requires rasterizing CH2 into the CH1 domain. This
+cannot preserve multiple CH2 samples at one CH1 position. Source domains
+that exceed their cell lose resolution. The two AST_VantageGT12_16
+headlight bulb draws span 152.586 ? 834.483 UV repeats and use the
+uniform fallback even at one texel per repeat. LBK's view-dependent T9
+projection and projected illumination terms still need their own inputs.
+The single emission mask carries red intensity even on RGB bindings.
+The optional FH4 runtime exposure scalar CB2[3][1141].z is unmeasured.
+
+### Roster replay and packed model check
+
+Using the stock selection above and planning the sheets before role
+resolution, compare 759 player scenes against master. Count a selected
+exterior mesh once across its active LODs, before UPVH allocation.
+Both new shader families start at zero.
+
+| v5 route | Meshes | Cars |
+| --- | ---: | ---: |
+| Emitting outer lens | 9,522 | 521 |
+| Previously opaque dsf_trim_art | 4,071 | 248 |
+| Reverse cover (1) | 953 | 110 |
+| Combined running and brake cover (69) | 2,256 | 192 |
+| PBR backing | 50,366 | 755 |
+| Metallic | 48,222 | 755 |
+| Inner illuminating glass | 879 | 86 |
+| Offset 72, unchanged role | 774 | 66 |
+
+In 1024 ? 480 physical rear views of paired fleet builds with 12 layers,
+compare displayed RGB against DARK with mask zero. Camera targets and
+offsets are DSF metres. The same five vehicle chunks retained their SHA-256
+after rebasing from d1c9b5b6 to 61614324.
+
+| Car and state | Target | Eye offset | FOV | Before | v5 |
+| --- | --- | --- | ---: | ---: | ---: |
+| FOR_MustangGT_18 reverse (32) | 0, -.365, -2.3 | .08, .03, -.92 | 30? | 2,377 | 41,339 |
+| ALF_GTA_65 running (4) | .51, -.08, -1.95 | .17, .07, -.83 | 28? | 0 | 40,523 |
+| ALF_GTA_65 braking (2) | .51, -.08, -1.95 | .17, .07, -.83 | 28? | 0 | 41,876 |
+| ALF_GTA_65 reverse (32) | 0, -.32, -1.96 | .08, -.02, -.71 | 29? | 12 | 47,731 |
+
+The Giulia and Civic retain running, brake and reverse responses. All four
+FH4 packages validate with v5. The FH1 M3 E30 keeps only v4 for lamps,
+with identical vehicle chunk, car.sp and images. The ZIPs match after
+holding the builder string and member timestamps constant. No in-game
+capture in this round.

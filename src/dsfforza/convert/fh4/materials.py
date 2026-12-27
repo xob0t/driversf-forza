@@ -460,10 +460,12 @@ def _pre_lens_role(kind, part, name, mat, sheets=None):
         return "gauge_emissive"
     if (name in ART and name != "gayge_001" and ART[name][0] in mat.params.parameters) or symbol_art(mat, sheets):
         return "cockpit_badge"
-    if lamp := emitter_role(kind, part, name, mat.params):
-        return lamp
     if name == "backfacinggeo":
         return None
+    if GLASS_TINT in mat.params.parameters and (function := fh4_lamps.cover_function(kind, part, mat.params)):
+        return fh4_lamps.EMITTING_LENS + function
+    if lamp := emitter_role(kind, part, name, mat.params):
+        return lamp
     if (
         shader in LENS_SHADERS
         and (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
@@ -531,7 +533,14 @@ def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
         tech = cockpit_backfacing_role(kind, part, mesh, mat, sheets=sheets)
         if tech:
             return tech, [], True
-    return tech, lods, False
+    return backing_technique(tech, mat.params), lods, False
+
+
+def backing_technique(tech, params):
+    # Unassigned housings still reflect, with no UPVH emitter.
+    if tech in ("dsf_trim_art", "chrome") and params.shader_name not in ILLUMINATING_GLASS and backing_pbr(params):
+        return "fh4_reflector"
+    return tech
 
 
 def fallback_role(kind, part, mat):
@@ -559,6 +568,31 @@ LBK_SCALES = {
     "lbk_ch1normal_ch1illumination": LIGHTING_METAL_F0,
     "lbk_ch1normal_ch3illumination": LBK_CH3_F0,
 }
+
+
+def backing_pbr(params):
+    """CarLightScenario material constants, independent of the lamp function."""
+    shader = getattr(params, "shader_name", None)
+    fields = getattr(params, "parameters", None)
+    if not shader or not fields:
+        return None
+    if any(
+        getattr(fields.get(key), "value", None) == 72 for key in (fh4_lamps.LIGHT_OFFSET, fh4_lamps.EMISSIVE_OFFSET)
+    ):
+        return None  # Offset_MarkerLight is unresolved (#1243).
+    if shader in METAL_LIGHTING:
+        metal = getattr(fields.get(LIGHTING_IS_METAL), "value", None)
+    elif shader in LBK_SCALES or shader in ("lighting_ch1normlitertint", "lighting_flashinglights_001"):
+        metal = True
+    elif shader in ILLUMINATING_GLASS:
+        metal = False
+    else:
+        return None
+    # CBMP gloss for lighting/lbk CH1 and rtint/lbk CH3/glass respectively.
+    gloss = fields.get(1610174055) or fields.get(1391041955)
+    if metal is None or getattr(gloss, "value", None) is None:
+        return None
+    return metal, gloss.value
 
 
 def reflector_f0(shader, params):
