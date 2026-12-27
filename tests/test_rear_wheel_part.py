@@ -162,8 +162,8 @@ def test_render_only_instances_record_named_parts():
         mesh.submodels.append(vm.SubModel(uid, material, uid, 0, b"i", 0, 3))
     with (
         patch.object(vm, "load", return_value=(None, mesh)),
-        patch.object(car_render, "paint_colour", return_value=car_render.Paint.flat((0, 0, 0))),
-        patch.object(car_render, "_rest_hubs", side_effect=lambda _stream, _full, hubs: hubs),
+        patch.object(car_render.scene, "paint_colour", return_value=car_render.Paint.flat((0, 0, 0))),
+        patch.object(car_render.scene, "_rest_hubs", side_effect=lambda _stream, _full, hubs: hubs),
     ):
         for kind, entry in [(0, "full"), (2, "exterior")]:
             mesh.parts = vm.parse_modl(_payload(kinds[kind], "MODL"), mesh.submodels)
