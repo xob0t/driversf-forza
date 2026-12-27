@@ -816,6 +816,20 @@ class DecalTests(unittest.TestCase):
         uv1_lit = np.frombuffer(bytes(b_slow.buffers[32]), "<f2", count=2, offset=12)
         np.testing.assert_allclose(uv1_lit, [0.25, 0.25], atol=1e-3)
 
+    def test_cockpit_badge_ignores_xml_phong(self):
+        from dsfforza.convert import forza_materials as fm
+
+        settings = fm.parse_shader_settings(
+            '<ShaderSettings><cockpit_badge><SpecularAmount value="0.2"/><SpecularPower value="24"/>'
+            "</cockpit_badge></ShaderSettings>"
+        )
+        self.assertEqual(settings["cockpit_badge"], {"SpecularAmount": 0.2, "SpecularPower": 24.0})
+        no_gloss = (0.0, 1.0, 0.0, 0.0)
+        self.assertEqual(decals.spec("cockpit_badge", settings).gloss, no_gloss)
+        for tech in ("badge", "cockpit_badge"):
+            self.assertEqual(decals.cockpit_spec(tech, settings, outside=False).gloss, no_gloss)
+        self.assertEqual(decals.cockpit_spec("badge", settings, outside=True), decals.spec("badge", settings))
+
     def test_cockpit_spec_outside_cabin_and_fh4_cutout(self):
         from dsfforza.convert.dsf_materials import GLOSS_SPECULAR_SCALE
 
@@ -838,10 +852,11 @@ class DecalTests(unittest.TestCase):
         self.assertEqual(cb.clip, 0.5)
         self.assertAlmostEqual(cb.mode[0], 1.2)
         self.assertEqual(cb.mode[2:], (0.0, 0.0))
-        self.assertAlmostEqual(cb.gloss[0], 0.2 * GLOSS_SPECULAR_SCALE)
-        self.assertEqual(cb.gloss[1:], (24.0, 0.0, 0.0))
+        self.assertEqual(cb.gloss, (0.0, 1.0, 0.0, 0.0))
+        fallback = decals.cockpit_spec("badge", settings, outside=False, xbox_lod0=False)
+        self.assertEqual(fallback.gloss, (0.2 * GLOSS_SPECULAR_SCALE, 24.0, 0.0, 0.0))
         # Default cabin badge & FH4 rear-window cockpit_badge (outside=True) still clip at 0.5 with ink=1.0.
-        fh4_heater = decals.cockpit_spec("cockpit_badge", {}, outside=True)
+        fh4_heater = decals.cockpit_spec("cockpit_badge", {}, outside=True, xbox_lod0=False)
         self.assertEqual(fh4_heater.clip, 0.5)
         self.assertEqual(fh4_heater.mode, (1.0, 1.0, 0.0, 0.0))
         # z_gauge_emissive_alpha reads cockpit_gauge_emissive_alpha settings.
@@ -856,6 +871,7 @@ class DecalTests(unittest.TestCase):
         from pathlib import Path
 
         from dsfforza.convert import forza_materials as fm
+        from dsfforza.convert.dsf_materials import GLOSS_SPECULAR_SCALE
         from dsfforza.formats import carbin, dds
 
         xform = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
@@ -899,6 +915,7 @@ class DecalTests(unittest.TestCase):
                 lod0=True,
             )
             self.assertIn("cabin_badge", plan_pwl.materials)
+            self.assertEqual(plan_pwl.materials["cabin_badge"][1].gloss, (0.0, 1.0, 0.0, 0.0))
             self.assertIn(id(sub_empty), plan_pwl.empty_subs)
             self.assertIn(("hooda", "stripe_badge"), plan_pwl.routed_keys)
             blob_pwl = plan_pwl.textures[fm.INTERIOR]
@@ -933,6 +950,9 @@ class DecalTests(unittest.TestCase):
                 )
             self.assertIn("cabin_badge", plan_fh4.materials)
             self.assertIn("ext_cockpit_badge", plan_fh4.materials)
+            fh4_gloss = (0.17 * GLOSS_SPECULAR_SCALE, 20.0, 0.0, 0.0)
+            for name in ("cabin_badge", "ext_cockpit_badge"):
+                self.assertEqual(plan_fh4.materials[name][1].gloss, fh4_gloss)
             self.assertEqual(plan_fh4.materials["cabin_badge"][0], fm.INTERIOR)
             self.assertEqual(plan_fh4.materials["ext_cockpit_badge"][0], fm.NODAMAGE)
             blob_fh4 = plan_fh4.textures[fm.INTERIOR]
