@@ -842,3 +842,100 @@ looks for FH1/FM4 reference caches, unavailable for the Civic and AMG.
 Use the packed DSF views for those comparisons. Offline evidence in
 `out/926` includes `replay.log`, `plan.log`, `regions.log`, `lit.log`,
 `angles.log` and `indicators.jpg`. No runtime test in this round.
+
+## Reflector colour and illuminating glass (#1244 and #1243, confirmed static)
+
+### Unlit reflectance
+
+The PC `CarLightScenario.pc.pso` disassembly in
+[#1244](https://github.com/xob0t/driversf-forza/issues/1244) separates
+emission from normal-incidence reflectance (F0). On the eight `LIGHTING`
+programs and the two rainlight variants, IsMetal (2560295535) zeroes
+diffuse and selects CB0[0][1].rgb (2475239088) for F0. Reading
+ColorColorParam (1472405926) instead gave the Giulia's reflector trim
+(5, 5, 5). The F0 vector gives (179, 180, 180) in the sRGB sheet.
+The flashing-lights shader uses the same vector unconditionally.
+
+With the texture switch 259058124 off, use 237580586 for
+`lighting_ch1normlitertint`. The two `lbk_ch1normal` programs multiply
+it component by component by 2475239088 (CH1) or 530277512 (CH3).
+Do the product in linear RGB before encoding. The emission colour
+3272132913 does not enter that product. The reader keeps type 1 colours,
+type 2 gloss (1610174055) and type 3 switches. The Forzavista and emblem
+bindings respectively retain the two type 0 vectors. No missing values
+for any of these six hashes in the selected draws carrying them.
+
+Native backing and translucent lamp glass read the decoded scene sheet
+as `LIGHTS_FH4`, like the existing FH4 lens filter. The disc reader keeps
+`LIGHTS_RAW` and the Xenos PWL conversion. The shared swatch table keys
+on RGB alone, so it cannot recover metalness or gloss per subsection.
+The metallic `BackingSpec` still needs those inputs to remove diffuse
+and ambient and set cube scale to 0.75 + 0.25 times gloss (#1244).
+
+### Transmission and switching
+
+In pass 0x3c, the illuminating-glass shaders blend ONE, SRC1_COLOR.
+The second target multiplies the background by the two Fresnel
+transmission factors, (1 - opacity) and tint. The first adds reflection
+and the masked emission term, which includes both gains, the controller
+and CB2[3][1141].z. See the indexed multiply above and
+[#1243](https://github.com/xob0t/driversf-forza/issues/1243).
+An explicit disable, a nonpositive gain or black RGB on the scalar
+branch makes the filter passive. So does Offset_Null (70 in the enum
+at VA 0x145501640), subject to the same-GUID turn binding above.
+Offset_MarkerLight (72) stays unresolved.
+
+Check the filter after emitter bindings and before slot defaults, even
+for `gls_clear`. Retain the [mask restrictions](fh4-lenses.md), including
+the three-cell strip and the UV footprint check. In the first replay,
+new inset candidates displaced 18 periodic draws on MAZ_Twerkstallion_92
+and NIS_SkylineGTSR_87. Keep the original black-emission allocation if
+the combined plan would lose a filter. Active inner surfaces use existing
+DSF backing functions. Exclude glass/lens prefixes and glass/covers
+suffixes from that new path. Active outer covers still need an additive
+emitter alongside transmission.
+
+### Stock replay and packed views
+
+Against 5898dc41, enumerate stock exterior attachments of 759 player
+scenes, skipping wheels, tyres, brakes, control arms, plates and interior
+windows. Count each selected mesh once across its active exterior LODs.
+Compare `swatch` and `role` after `Sheets.plan`. Counts include separate
+LOD meshes and attachments outside the two light groups.
+
+| Measurement | Before (draws / cars) | After (draws / cars) |
+| --- | ---: | ---: |
+| Reflector swatches changed to F0 | 0 | 44,902 / 755 |
+| Of these, IsMetal true | 0 | 40,266 / 752 |
+| Illuminating covers at 70 passing the zero-emission test | 903 / 53 | 5,072 / 227 |
+| Of these, assigned to the passive filter | 519 / 39 | 3,211 / 186 |
+| All passive illuminating-glass filters | 605 / 48 | 3,302 / 193 |
+| Non-cover illuminating glass with a live controller and emitter role | 36 / 4 | 747 / 71 |
+
+2,697 draws on 154 cars gain a passive filter, including 102 omitted
+`gls_clear` draws. Five are black at index 0 on ALF_155_92. The rest
+use 70. No previous passive filter is lost. 711 draws on 68 cars gain
+an emitter, including a BumperR reverse on AST_One77_10. No outer cover
+gains one. All 288 index-72 roles in the surveyed shader families stay
+unchanged, including 54 illuminating-glass draws. Independently, the F0
+rule changes 29 LBK/rtint swatches carrying that index on four cars.
+
+Build paired `fh4 fleet` packages and compare physical exterior renders
+with `car_render.DARK`. Count displayed RGB pixels differing from mask 0
+in the same 1120 by 510 left rear crop, before downsampling. The camera
+looks at the target from the listed offset in DSF metres.
+
+| Car | Target | Eye offset | Horizontal FOV | Lua mask | Before | After |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| ALF_Giulia_16 | .622, .135, -2.085 | .34, .1, -1.05 | 34° | 4 | 0 | 52,492 |
+| ALF_GTA_65 | .515, -.077, -1.936 | .17, .07, -.83 | 28° | 8 | 237 | 61,498 |
+| HON_CivicTypeR_18 | .658, .222, -1.825 | .4, .12, -1.08 | 38° | 2 | 32,565 | 61,157 |
+| FOR_MustangGT_18 | .62, .122, -2.11 | .29, .11, -1.04 | 34° | 2 | 105,242 | 105,242 |
+
+The GTA remains dark under brake and reverse in this crop. The four
+cars keep their lamp counts. The Civic's main tail assignments grow from
+285 to 1,643 triangles per side. The FH1 BMW_M3E30_91 control's merged
+archive and vehicle chunk are byte-identical. The disc reference for
+the GTA flags bright front lamps (L* 5.6 to 51.3 against 26.7). It is
+a different source model. The other three lack disc caches. Direct
+packed comparisons cover all four. No runtime capture in this round.

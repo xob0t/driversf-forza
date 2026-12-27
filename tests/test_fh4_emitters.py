@@ -196,11 +196,33 @@ class Controller(unittest.TestCase):
             self.assertEqual(fh4.role("SecondaryLights", part, mat), "indicator_" + side)
             for other in (0, 1, 13, 69, 70, 20 if index == 21 else 21):
                 self.assertIsNone(lamps.emitter("SecondaryLights", part, "turn", emitting_glass(other).params))
-            for other in ("taillightchmsl", "platelightus", "damage", "lensrtl", "taillightr"):
+            for other in ("taillightchmsl", "platelightus", "damage", "lensrtl"):
                 self.assertIsNone(lamps.emitter("SecondaryLights", other, "turn", mat.params))
             self.assertIsNone(lamps.emitter("PrimaryLights", part, "turn", mat.params))
             mat.params.shader_name = "glm_ch2_illuminatingglass_ch1mask"
             self.assertIsNone(lamps.emitter("SecondaryLights", part, "turn", mat.params))
+
+    def test_inner_glass_diffusers_need_active_controllers(self):
+        for shader in fh4.ILLUMINATING_GLASS:
+            with self.subTest(shader=shader):
+                for part, index, expected in (
+                    ("taillightl", 32, "taillightst"),
+                    ("taillightr", 69, "taillight2S"),
+                    ("taillightchmsl", 32, "taillightst"),
+                    ("taillightr", 20, "indicator_right"),
+                ):
+                    mat = material("diffuser", shader, index)
+                    self.assertEqual(fh4.role("SecondaryLights", part, mat), expected)
+                    for cover in ("glassctl", "lenschmsl", "reverselightglass", "lightcovers", "damage"):
+                        self.assertIsNone(lamps.emitter("SecondaryLights", cover, "diffuser", mat.params))
+                for mat in (
+                    material("diffuser", shader, 32, enabled=False),
+                    material("diffuser", shader, 32, gains=(0.0, 1.0)),
+                    material("diffuser", shader, 32, colour=(0.0,) * 4),
+                    material("turn", shader, 70),
+                    material("diffuser", shader, 72),
+                ):
+                    self.assertEqual(fh4.role("SecondaryLights", "taillightr", mat), "dsf_trim_art")
 
     def test_black_turn_glass_keeps_passive_transmission(self):
         for part, index in (("glassltl", 21), ("glassrtl", 20)):

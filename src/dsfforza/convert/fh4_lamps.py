@@ -39,10 +39,17 @@ EMISSIVE = {
     "m_ch1normglossalphaemissive",
     "m_ch2normglossalphaemissive",
 }
+ILLUMINATING_GLASS = frozenset(
+    {
+        "glm_ch1_illuminatingglass",
+        "glm_ch1_illuminatingglass_ch1mask",
+        "glm_ch2_illuminatingglass_ch1mask",
+    }
+)
 # Emissive glass shaders whose CarLightScenario.pc.pso gates emission by
 # EMISSIVE_ENABLED, both GLASS_EMISSION_GAINS, and (when RGB_MAP is False)
 # GLASS_EMISSION_COLOUR.
-GLASS_EMISSIVE_SHADERS = frozenset(
+GLASS_EMISSIVE_SHADERS = ILLUMINATING_GLASS | frozenset(
     {
         "gls_ch1glossopacityemissive",
         "gls_ch1glossopacityemissive_lego",
@@ -166,6 +173,29 @@ def _emissive_offset(fields, *, allow_alt_turn=False, require_scalar_emission=Fa
     return field.value
 
 
+def black_scalar_emission(fields):
+    colour = getattr(fields.get(GLASS_EMISSION_COLOUR), "value", None)
+    return (
+        getattr(fields.get(GLASS_EMISSION_RGB_MAP), "value", None) is False
+        and colour is not None
+        and colour[:3] == (0.0, 0.0, 0.0)
+    )
+
+
+def glass_emission_zero(fields):
+    """Prove a passive filter independently of its transmission mask (#1243)."""
+    offset = _emissive_offset(fields, allow_alt_turn=True)
+    if offset == 72:  # Offset_MarkerLight is unresolved, unlike Offset_Null (70).
+        return False
+    if offset == 70 or getattr(fields.get(EMISSIVE_ENABLED), "value", None) is False:
+        return True
+    for key in GLASS_EMISSION_GAINS:
+        gain = getattr(fields.get(key), "value", None)
+        if gain is not None and gain <= 0:
+            return True
+    return black_scalar_emission(fields)
+
+
 def _glass_turn(kind, part, fields):
     # CarLightScenario PS multiplies T13.r (optionally times T8.r) on
     # glm_ch1_illuminatingglass_ch1mask, or T12[22] (no optional T8.r) on
@@ -217,7 +247,10 @@ def _active_offset(part, params, *, allow_alt_turn=False):
     if shader in GLASS_EMISSIVE_SHADERS:
         if part.endswith(("glass", "covers")) or not _glass_emissive_active(fields):
             return None
-        return _emissive_offset(fields, allow_alt_turn=allow_alt_turn)
+        offset = _emissive_offset(fields, allow_alt_turn=allow_alt_turn)
+        # Only active inner diffusers. A name alone would enable the separate
+        # Offset_Null turn fallback on otherwise passive illuminating glass.
+        return None if shader in ILLUMINATING_GLASS and offset == 70 else offset
     if shader in EMISSIVE and getattr(fields.get(EMISSIVE_ENABLED), "value", False):
         if shader == INT_CH2:
             # CarLightScenario PS gates [7].y by [9].z and scales [3].rgb

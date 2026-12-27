@@ -217,20 +217,14 @@ PATTERN_GLASS = "gls_ch1normmaskglossch2norm"
 PATTERN_TINT = 1833211687
 PATTERN_MASK_ENABLED = 1037986871
 # glm_ch1_illuminatingglass_ch1mask CB0[0][1] and [11].w (fh4-lenses.md).
-EMISSION_COLOUR = 2614023278
-EMISSION_RGB_MAP = 4285001346
+EMISSION_COLOUR = fh4_lamps.GLASS_EMISSION_COLOUR
+EMISSION_RGB_MAP = fh4_lamps.GLASS_EMISSION_RGB_MAP
 # Also used by gls_ch1glossopacityemissive (CBMP/TXMP, fh4-lenses.md).
 LENS_MASK_ENABLED = 3570293091
 LENS_MASK = 3243737750
 LENS_MIN = 4148941383
 LENS_TILING = 4083908582
-ILLUMINATING_GLASS = frozenset(
-    {
-        "glm_ch1_illuminatingglass",
-        "glm_ch1_illuminatingglass_ch1mask",
-        "glm_ch2_illuminatingglass_ch1mask",
-    }
-)
+ILLUMINATING_GLASS = fh4_lamps.ILLUMINATING_GLASS
 # Free strip below the rivet and heater masks, above the solid swatches
 # (research/fh4-lenses.md). Each binding keeps its source resolution.
 LENS_STRIP_X = 1280
@@ -280,19 +274,10 @@ def constant_transmission(fields, sheets):
 
 
 def zero_emission_cover(kind, part, mat):
-    # In the scalar branch the shader multiplies the mask by this RGB
-    # before the controller and angle terms. See fh4-lenses.md.
     if mat.params.shader_name not in ILLUMINATING_GLASS or not lamp_cover(kind, part):
         return False
     fields = mat.params.parameters
-    colour = getattr(fields.get(EMISSION_COLOUR), "value", None)
-    return (
-        getattr(fields.get(GLASS_TINT), "value", None) is not None
-        and getattr(fields.get(fh4_lamps.EMISSIVE_ENABLED), "value", None) is True
-        and getattr(fields.get(EMISSION_RGB_MAP), "value", None) is False
-        and colour is not None
-        and colour[:3] == (0.0, 0.0, 0.0)
-    )
+    return getattr(fields.get(GLASS_TINT), "value", None) is not None and fh4_lamps.glass_emission_zero(fields)
 
 
 def lens_key(fields):
@@ -475,9 +460,9 @@ def role(kind, part, mat, *, sheets=None):
         return "cockpit_badge"
     if lamp := emitter_role(kind, part, name, mat.params):
         return lamp
-    if (
-        (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
-        and shader in LENS_SHADERS
+    if zero_emission_lens(kind, part, mat, sheets) or (
+        shader in LENS_SHADERS
+        and (lamp_cover(kind, part) or (sidemarker_cover(kind, part) and not masked_lens(mat)))
         and GLASS_TINT in mat.params.parameters
     ):
         return "detail_glass_fh4"
@@ -485,7 +470,7 @@ def role(kind, part, mat, *, sheets=None):
         return None
     if name == "gls_winddow" and part == "glassf":
         return "frontwindow"
-    return ROLES.get(name) or fallback_role(kind, part, mat, sheets)
+    return ROLES.get(name) or fallback_role(kind, part, mat)
 
 
 # FH4 specificuse/ and interior_donotuse/ cavity-backing library materials
@@ -516,7 +501,7 @@ def cockpit_backfacing_role(kind, part, mesh, mat, *, sheets=None):
         return None
     if stem in ("blackglass", "gls_limotint"):
         return "black_glass"
-    return fallback_role(kind, part, mat, sheets)
+    return fallback_role(kind, part, mat)
 
 
 def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
@@ -530,7 +515,7 @@ def _mesh_role(kind, part, mesh, mat, lods, driver, inserts, sheets):
     return tech, lods, False
 
 
-def fallback_role(kind, part, mat, sheets):
+def fallback_role(kind, part, mat):
     if section_name(kind, part) in ("interior", "steering_wheel"):
         return "interior"
     if getattr(mat, "primary_paint", False):
@@ -539,9 +524,41 @@ def fallback_role(kind, part, mat, sheets):
     # named gls_limotint technique for unnamed exterior trim (fh4-glass.md).
     if mat.params.shader_name == "car_limotintglass":
         return "black_glass"
-    if passive_pattern_lens(kind, part, mat) or zero_emission_lens(kind, part, mat, sheets):
+    if passive_pattern_lens(kind, part, mat):
         return "detail_glass_fh4"
     return "dsf_trim_art"
+
+
+# CarLightScenario.pc.pso material constants. See fh4-emitters.md, #1244.
+LIGHTING_METAL_F0 = 2475239088
+LIGHTING_IS_METAL = 2560295535
+LIGHTING_GLOSS = 1610174055
+RTNT_F0 = 237580586
+RTNT_SW = 259058124
+LBK_CH3_F0 = 530277512
+METAL_LIGHTING = fh4_lamps.LIGHTING | {"lighting_rainlightch1", "lighting_rainlightch1_nofade"}
+LBK_SCALES = {
+    "lbk_ch1normal_ch1illumination": LIGHTING_METAL_F0,
+    "lbk_ch1normal_ch3illumination": LBK_CH3_F0,
+}
+
+
+def reflector_f0(shader, params):
+    """Linear normal-incidence reflectance, before the sheet's sRGB encode."""
+    if shader == "lighting_flashinglights_001" or (
+        shader in METAL_LIGHTING and getattr(params.get(LIGHTING_IS_METAL), "value", None) is True
+    ):
+        return getattr(params.get(LIGHTING_METAL_F0), "value", None)
+    if shader != "lighting_ch1normlitertint" and shader not in LBK_SCALES:
+        return None
+    if getattr(params.get(RTNT_SW), "value", None) is not False or RTNT_F0 not in params:
+        return None
+    colour = params[RTNT_F0].value
+    if shader == "lighting_ch1normlitertint":
+        return colour
+    if (scale := LBK_SCALES[shader]) in params:
+        return tuple(c * s for c, s in zip(colour[:3], params[scale].value[:3], strict=True))
+    return None
 
 
 def swatch(ns, mat):
@@ -553,8 +570,10 @@ def swatch(ns, mat):
         return (0, 0, 0)
     if (rgb := fh4_forzavista.surface_swatch(ns, mat)) is not None:
         return rgb
-    keys = ns["ShaderParameterName"]
     params = mat.params.parameters
+    if (f0 := reflector_f0(mat.params.shader_name, params)) is not None:
+        return tuple(round(paint.linear_to_srgb(x) * 255) for x in f0[:3])
+    keys = ns["ShaderParameterName"]
     # carpaint_standard [14].y selects [1]. [14].w replaces it with
     # CH1, [15].x keeps the unique base. See fh4-paint.md, Wheel paint source.
     if (

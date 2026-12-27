@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from dsfforza.convert import dsf_materials as dm
 from dsfforza.convert import fh4, fh4_lamps, lamp_shaders, lights
 from dsfforza.convert import forza_materials as fm
 from dsfforza.convert import glass as dsf_glass
+from dsfforza.convert.fh4 import materials
 from dsfforza.convert.forza2dsf.vertices import glass_link
 
 
@@ -39,7 +41,7 @@ def black_emission_glass():
     mat.params.parameters.update(
         {
             200487307: Obj(value=True),
-            1227912096: Obj(value=70),
+            1227912096: Obj(type=4, value=21),  # Active index isolates the scalar colour test.
             4285001346: Obj(value=False),
             2614023278: Obj(value=(0.0, 0.0, 0.0, 1.0)),
             3570293091: Obj(value=False),
@@ -165,8 +167,72 @@ class InstrumentCovers(unittest.TestCase):
                 self.assertEqual(self.binding(), ("interior", "interior"))
 
 
+class Reflectors(unittest.TestCase):
+    def test_metal_uses_f0_on_both_backing_and_trim(self):
+        for shader in materials.METAL_LIGHTING | {"lighting_flashinglights_001"}:
+            with self.subTest(shader=shader):
+                mat = glass("lights", shader)
+                fields = mat.params.parameters
+                fields[2475239088] = Obj(value=(0.5, 0.25, 0.0, 1.0))
+                fields[1472405926] = Obj(value=(0.0, 0.0, 0.0, 1.0))
+                if shader != "lighting_flashinglights_001":
+                    fields[2560295535] = Obj(value=True)
+                fields[fh4_lamps.LIGHT_MASK_ENABLED] = Obj(value=True)
+                for offset, tech in ((32, "taillightst"), (70, "dsf_trim_art")):
+                    fields[fh4_lamps.LIGHT_OFFSET] = Obj(type=4, value=offset)
+                    if shader in fh4_lamps.LIGHTING:
+                        self.assertEqual(fh4.role("SecondaryLights", "taillightl", mat), tech)
+                    self.assertEqual(fh4.swatch({}, mat), (188, 137, 0))
+                if shader != "lighting_flashinglights_001":
+                    fields[2560295535].value = False
+                    self.assertIsNone(materials.reflector_f0(shader, fields))
+                    del fields[2560295535]
+                    self.assertIsNone(materials.reflector_f0(shader, fields))
+
+    def test_rtint_and_lbk_multiply_in_linear_space(self):
+        for shader, expected in (
+            ("lighting_ch1normlitertint", (188, 255, 0)),
+            ("lbk_ch1normal_ch1illumination", (137, 188, 0)),
+            ("lbk_ch1normal_ch3illumination", (99, 137, 0)),
+        ):
+            with self.subTest(shader=shader):
+                mat = glass("lbk", shader)
+                fields = mat.params.parameters = {
+                    259058124: Obj(value=False),
+                    237580586: Obj(value=(0.5, 1.0, 0.0, 1.0)),
+                    2475239088: Obj(value=(0.5,) * 4),
+                    530277512: Obj(value=(0.25,) * 4),
+                    3272132913: Obj(value=(1.0, 0.0, 0.0, 1.0)),
+                }
+                self.assertEqual(fh4.swatch({}, mat), expected)
+                fields[259058124].value = True
+                self.assertIsNone(materials.reflector_f0(shader, fields))
+                del fields[259058124]
+                self.assertIsNone(materials.reflector_f0(shader, fields))
+
+    def test_pc_and_disc_backing_and_glass_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for family, atlas in (
+                (fm.LIGHTS_FH4, fm.scene_atlas(folder, 1, 1, bytes((188, 30, 10, 255)))),
+                (fm.LIGHTS_RAW, nullcontext()),
+            ):
+                tex = dm.Texturing(folder)
+                sec = Obj(name="taillight", subsections=[Obj(material=t) for t in ("taillightst", "reflector")])
+                for sub in sec.subsections:
+                    tex.resolved[id(sec), id(sub)] = fm.SubMaterial(
+                        sub.material, fm.TEXTURED, fm.LIGHTS, "swatch", (0, 1, 0, 1), (0, 0, 0, 0)
+                    )
+                settings = {"reflector": {"glassmaxopacity": 0.5}}
+                with atlas, patch.object(lamp_shaders, "parse_lamp_settings", return_value=settings):
+                    tex._collect_native_optics([sec])
+                self.assertIn(id(sec.subsections[0]), tex.optics_backing_subs)
+                self.assertIn(id(sec.subsections[1]), tex.optics_glass_subs)
+                self.assertEqual({m.family for m in tex.resolved.values()}, {family})
+
+
 class LampLenses(unittest.TestCase):
-    def test_black_emission_only_replaces_opaque_lamp_trim(self):
+    def test_black_emission_precedes_slot_names_but_not_emitters(self):
         mat = black_emission_glass()
         self.assertEqual(fh4.role("SecondaryLights", "lensrtl", mat), "detail_glass_fh4")
         self.assertEqual(fh4.role("PrimaryLights", "glasslhl", mat), "detail_glass_fh4")
@@ -175,18 +241,21 @@ class LampLenses(unittest.TestCase):
         sheet = fh4.Sheets(None)
         sheet.uv(mat, None, 0, 3, lamp_lens=True)
         self.assertEqual(list(sheet.cells), [(255, 30, 10)])
-        for name, expected in (("gls_clear", None), ("reverse", "reverse_light"), ("gls_patternch1_003", "glass")):
+        for name, expected in (
+            ("gls_clear", "detail_glass_fh4"),
+            ("reverse", "reverse_light"),
+            ("gls_patternch1_003", "detail_glass_fh4"),
+        ):
             mat.name = name
             self.assertEqual(fh4.role("SecondaryLights", "glassrtl", mat), expected)
 
     def test_black_emission_requires_explicit_scalar_colour_and_switches(self):
-        for key in (200487307, 4285001346, 2614023278, 3570293091, fh4.GLASS_TINT):
+        for key in (4285001346, 2614023278, 3570293091, fh4.GLASS_TINT):
             with self.subTest(key=key):
                 mat = black_emission_glass()
                 del mat.params.parameters[key]
                 self.assertEqual(fh4.role("PrimaryLights", "glassrhl", mat), "dsf_trim_art")
         for key, value in (
-            (200487307, False),
             (4285001346, True),
             (2614023278, (0.6239604, 0.1778884, 0.0, 1.0)),  # Ascari turn cover at the same index
             (2614023278, (0.0, 0.0, 1e-8, 1.0)),
@@ -195,6 +264,45 @@ class LampLenses(unittest.TestCase):
                 mat = black_emission_glass()
                 mat.params.parameters[key].value = value
                 self.assertEqual(fh4.role("PrimaryLights", "glassrhl", mat), "dsf_trim_art")
+
+    def test_independent_zero_terms_and_marker_guard(self):
+        mat = black_emission_glass()
+        fields = mat.params.parameters
+        fields[2614023278].value = (1.0,) * 4
+        fields[4285001346].value = True
+        for key, value in ((200487307, False), (1866843633, 0.0), (325377669, -1.0)):
+            with self.subTest(key=key), patch.dict(fields, {key: Obj(value=value)}):
+                self.assertTrue(fh4.zero_emission_cover("SecondaryLights", "glassctl", mat))
+        self.assertFalse(fh4.zero_emission_cover("SecondaryLights", "glassctl", mat))
+        fields[1227912096].value = 72
+        fields[200487307].value = False
+        self.assertFalse(fh4.zero_emission_cover("SecondaryLights", "glassctl", mat))
+
+    def test_null_cover_respects_same_guid_turn_and_transmission(self):
+        mat = variable_glass()
+        mat.name = "gls_clear"
+        fields = mat.params.parameters
+        fields[2614023278].value = (1.0,) * 4
+        fields[1227912096] = Obj(type=4, value=70, guid=bytes(16))
+        for turn in (20, 21):
+            fields[2019041490] = Obj(type=4, value=turn, guid=bytes(16))
+            self.assertFalse(fh4.zero_emission_cover("SecondaryLights", "glassctl", mat))
+        fields[2019041490].guid = b"x" * 16
+        self.assertIsNone(fh4.role("SecondaryLights", "glassctl", mat))
+        self.assertEqual(fh4.role("SecondaryLights", "glassctl", mat, sheets=planned_sheet(mat)), "detail_glass_fh4")
+        self.assertIsNone(fh4.role("SecondaryLights", "glassctl", mat, sheets=planned_sheet(mat, width=512)))
+        fields[3570293091].value = False
+        self.assertEqual(fh4.role("SecondaryLights", "glassctl", mat), "detail_glass_fh4")
+        del fields[fh4.GLASS_TINT]
+        self.assertIsNone(fh4.role("SecondaryLights", "glassctl", mat))
+
+    def test_null_inset_cannot_displace_a_periodic_filter(self):
+        periodic, inset = variable_glass(), variable_glass("new")
+        inset.params.parameters[1227912096].value = 70
+        inset.params.parameters[2614023278].value = (1.0,) * 4
+        sheet = planned_sheet(periodic, inset, offsets=[0, 0.5 / 32])
+        self.assertEqual(sheet.wrapped_lenses, {fh4.lens_key(periodic.params.parameters)})
+        self.assertEqual(sheet.variable_lenses, sheet.wrapped_lenses)
 
     def test_unplanned_black_emission_mask_must_be_constant(self):
         mat = black_emission_glass()

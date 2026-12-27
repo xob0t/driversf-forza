@@ -51,6 +51,8 @@ class _OpticsMixin:
         from dsfforza.convert import lamp_shaders, lenses
 
         full_settings = lamp_shaders.parse_lamp_settings(self.car_dir)
+        # The PC sheet already encodes sRGB. Only the disc atlas needs Xenos PWL.
+        backing_family = fm.LIGHTS_FH4 if fm.decoded_atlas(self.car_dir) is not None else fm.LIGHTS_RAW
         self._reset_native_optics_state()
         mul_by_spec: dict = {}
         cov_by_spec: dict = {}
@@ -111,8 +113,8 @@ class _OpticsMixin:
                     else:
                         self.optics_backing_subs[id(sub)] = t
                     self.optics_sub_info[id(sub)] = (section.name, sub.material)
-                    self.resolved[(id(section), id(sub))] = dataclasses.replace(m, family=fm.LIGHTS_RAW)
-                    raw_families.add(fm.LIGHTS_RAW)
+                    self.resolved[(id(section), id(sub))] = dataclasses.replace(m, family=backing_family)
+                    raw_families.add(backing_family)
         for family in sorted(raw_families.difference(self.families)):
             self.families = tuple(self.families) + (family,)
             self.weights.setdefault(family, self.weights.get(fm.LIGHTS, 1.0))
