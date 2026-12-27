@@ -1299,6 +1299,24 @@ triangles going to the bonnet. On MER_C63AMG_12 the 5,866 hood vent
 triangles keep role 38 because there is no bonnet panel. The boot
 accessories on that car can still move.
 
+In the paired Porsche builds the vent's quantised triangle positions
+match 112, 108 and 4 triangles at masks 4, 8 and 16 respectively, in
+both merged part 0 and the separate panel. All move from (0,0) to
+(19,22) on template 266 and (21,23) on host 240, leaving no matching
+chassis triangle. The mask 4 removal render exposes the oil label.
+The six host-free builds and legacy Porsche keep their panel lists
+and hinge records. The intact exterior and cockpit views compare
+pixel-for-pixel equal.
+
+In `ocean-20261227-054556` and `ocean-20261227-061724`, compare
+observe-15 for the vent and observe-39/38 for the Mustang bonnet
+carrying its two vent inserts. The Porsche bay is too bright in these
+captures to read the label. After observe-12 shows a wing leaving
+with the boot, a second wing remains (#1218). Trunk attachment 75
+has rigid `boneTrunk` meshes only at LOD3/4/5. LODS0 and LOD2 have
+two skinning elements and index 0 (`<root>`). A rigid owner cannot
+be inferred from those fields.
+
 ## Verification
 
 In `vm2-20261222-231310` observe-10 the I-PACE lacks the triangular
