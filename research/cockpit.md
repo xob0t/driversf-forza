@@ -3625,8 +3625,8 @@ Confirmed-static and confirmed-runtime (`vm1-20261226-134348` vs `vm1-20261226-1
        preserving live garage paint blend and clear-coat optics.
      - Cabin `badge` / `cockpit_badge` (`FH1 0xDB13C` / `FM4 0x3D050`): `PaintScale = 0.5`
        relative to `_Interior`'s `CABIN_BASE_PAINT_SCALE = 0.50` (`ink = PaintScale / 0.50`,
-       default `1.0`), `SpecularAmount = 0.17`, `SpecularPower = 20.0`, `FresnelScalar = 0.0`,
-       `clip = 0.5`.
+       default `1.0`), `clip = 0.5`. The Xbox pixel programs ignore the XML Phong
+       fields (see "Cabin badge lighting" below).
      - Cabin `z_gauge_emissive_alpha` (`cockpit_gauge_emissive_alpha`, `Normal.xml`):
        `CockpitPlasticPaintScale = 1.0`, `CockpitSpecularAmount2 = 0.13`,
        `CockpitSpecularPower2 = 38.0`, `FresnelScalar = 0.0`, `clip = 0.5`.
@@ -3670,3 +3670,33 @@ Confirmed-static and confirmed-runtime (`vm1-20261226-134348` vs `vm1-20261226-1
      alpha-test over live yellow hood paint (`AMC_Gremlin_73`), clean stalk/dash/hazard
      labels (`TOY_6_Supra_05`, `FOR_SVTRaptor_12`, `AUD_2_R10_08`), and clean `s9`
      steering-wheel rotation with zero z-fighting or skinning artifacts.
+
+### Cabin badge lighting (#796, confirmed-static)
+
+The LOD0 remapper (FH1 `0x82da03d0`, FM4 `0x828f9c30`) turns a cabin
+`badge` into `cockpit_badge`. In the two `shaders_v16.fxobj` pixel programs
+(FH1 `0xdb13c`, FM4 `0x3d050`), neither constant table binds
+`SpecularAmount` or `SpecularPower`. The final lighting clauses (FH1
+addresses 52 and 58, FM4 69 and 75 in `dsff fxobj --shader`) multiply
+the interior texel by `PaintScale` and diffuse light, blend toward the
+environment and apply fog. There is no Phong term. The powers earlier in
+the programs use `LightmapPower` (FH1) or `ShadowDarkeningRamp` (FM4).
+This corrects the `+ spec` in the `cockpit_badge` row of `forza-decal-re.md` §3.3.
+
+Both programs fetch a static or dynamic cube (tf3 or tf2). The Fresnel
+weight includes `reflectionScaler * FresnelScalar` (FH1 clause 31,
+`c52.x * c124.x`, FM4 clause 9, `c52.x * c85.x`). Both games' car
+`Shared.zip/ShaderSettings/Normal.xml` sets `FresnelScalar` to zero.
+Two FM4 cars override it with nonzero values, `AMC_Gremlin_73` (0.251)
+and `CHE_99_FLM09_10` (1.0). The converter still leaves reflection off.
+The Phong result is independent of these overrides.
+
+Against `8f6a99e9`, running `plan_cockpit(encode=False)` on the 721 Xbox
+cars' LOD0 source sections, excluding the 13 main-carbin fallbacks from
+the remap, changes 1,876 badge subsections on 691 cars after alpha culling.
+1,874 on 690 cars lose a nonzero intensity. The two on `TOY_MR2SC_89`
+already had zero intensity. In paired builds of `BMW_M5_12`,
+`FOR_SVTRaptor_12` and `AMC_Gremlin_73`, all six kind-1 colour passes
+per car changed only `g_v4DecalGloss` from `(0.0017, 20, 0, 0)` to
+`(0, 1, 0, 0)`. Its first two components drive `intensity * pow(s, power)`.
+The exterior mirror badge on control `BMW_M5E28_88` kept its highlight.

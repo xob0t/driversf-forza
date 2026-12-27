@@ -88,7 +88,7 @@ def spec(tech: str, settings: dict, *, factory_livery=False) -> Spec:
     )
 
 
-def cockpit_spec(tech: str, settings: dict, *, outside: bool) -> Spec:
+def cockpit_spec(tech: str, settings: dict, *, outside: bool, xbox_lod0: bool = True) -> Spec:
     """Shader parameters for alpha-tested cutouts in kind 1 (interior).
 
     Outside sections (`hooda`, `a_pillar`, `mirrorL`/`R`, ...) reuse `spec(tech, settings)`
@@ -96,8 +96,7 @@ def cockpit_spec(tech: str, settings: dict, *, outside: bool) -> Spec:
     Cabin sections (`interior`, `steering_wheel`, `seatL`/`R`) and FH4 `cockpit_badge`
     layers sit alongside `_Interior` (GPCH 169, whose diffuse baseline is Forza's
     `CABIN_BASE_PAINT_SCALE = 0.50`, `research/cockpit.md`):
-    - `cockpit_badge` / cabin `badge` (FH1 0xDB13C / FM4 0x3D050): `PaintScale = 0.5`,
-      `SpecularAmount = 0.17`, `SpecularPower = 20.0`, `FresnelScalar = 0.0`.
+    - Xbox LOD0 cabin `badge` maps to `cockpit_badge` (`PaintScale = 0.5`, no Phong).
     - `z_gauge_emissive_alpha` (`cockpit_gauge_emissive_alpha`, Normal.xml):
       `CockpitPlasticPaintScale = 1.0`, `CockpitSpecularAmount2 = 0.13`,
       `CockpitSpecularPower2 = 38.0`, `FresnelScalar = 0.0`.
@@ -119,12 +118,17 @@ def cockpit_spec(tech: str, settings: dict, *, outside: bool) -> Spec:
         return Spec(0.5, (ink, 1.0, 0.0, 0.0), gloss, (1.0, 1.0, 1.0, 0.0))
     p = settings.get("cockpit_badge", settings.get(tech, {}))
     ink = float(p.get("PaintScale", CABIN_BASE_PAINT_SCALE)) / CABIN_BASE_PAINT_SCALE
-    gloss = (
-        float(p.get("SpecularAmount", 0.17)) * GLOSS_SPECULAR_SCALE,
-        float(p.get("SpecularPower", 20.0)),
-        0.0,
-        0.0,
-    )
+    if xbox_lod0 and tech in {"badge", "cockpit_badge"}:
+        # FH1 PS 0xDB13C / FM4 0x3D050 ignore both XML specular fields.
+        # Keep the existing zero reflection (Normal.xml FresnelScalar = 0).
+        gloss = (0.0, 1.0, 0.0, 0.0)
+    else:
+        gloss = (
+            float(p.get("SpecularAmount", 0.17)) * GLOSS_SPECULAR_SCALE,
+            float(p.get("SpecularPower", 20.0)),
+            0.0,
+            0.0,
+        )
     return Spec(0.5, (ink, 1.0, 0.0, 0.0), gloss, (1.0, 1.0, 1.0, 0.0))
 
 
@@ -1337,6 +1341,7 @@ def plan_cockpit(
     result = CockpitDecalPlan()
     images: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     fam_uvs: dict[str, list[np.ndarray]] = {}
+    xbox_lod0 = lod0 and fm.decoded_atlas(folder) is None
     cabin = _iter_cockpit_decals(sections, classifier=classifier, outside=outside, factory_livery=factory_livery)
     exterior = _iter_stock_shell(shell, shell_lod, lod0=lod0) if factory_livery else ()
     for section, sub, tech, family, is_out, stock, uv in chain(cabin, exterior):
@@ -1345,7 +1350,11 @@ def plan_cockpit(
         if cached is None:
             continue
         _img, summed_128, alpha_128 = cached
-        material = spec(tech, settings, factory_livery=True) if stock else cockpit_spec(tech, settings, outside=is_out)
+        material = (
+            spec(tech, settings, factory_livery=True)
+            if stock
+            else cockpit_spec(tech, settings, outside=is_out, xbox_lod0=xbox_lod0)
+        )
         keep = paint_mask(uv, summed_128, alpha_128) if material.clip >= 0 else np.ones(len(uv), bool)
         if sub.lod == 0:  # Only the LOD0 atlas planner skips these section/technique keys.
             result.routed_keys.add((section.name, tech))
