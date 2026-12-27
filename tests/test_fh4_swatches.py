@@ -63,6 +63,7 @@ def test_active_ch1_lamp_retains_emission_input():
         {em.COLOUR: (1, 0, 0), em.MULTIPLIER: (1, 1, 1), em.EMISSION: True, 3272132913: (0, 1, 0)},
     )
     assert vista.surface_swatch({}, mat) is None
+    assert vista.swatch({}, mat) == (255, 0, 0)
     mat.params.parameters[em.EMISSION].value = False
     assert vista.surface_swatch({}, mat) == (255, 0, 0)
 
@@ -215,3 +216,26 @@ def test_undercarriage_uses_raw_colour_for_f0_and_clamped_diffuse():
     assert scale == (1, 1)
     assert tuple(rgba[0, 0]) == (39, 39, 39, 255)
     assert tuple(rgba[0, -1]) == (*vista.reflectance((0.8, 0.02, 0.02), (0.04,) * 3), 255)
+
+
+def test_undercarriage_overflow_keeps_bounded_draws_and_averages_in_linear_light():
+    mat = _material(
+        "undercarriage",
+        {em.FIRST: (0, 0, 0), em.MULTIPLIER: (1, 1, 1), 3118343840: 0, 1391041955: 1},
+        {fh4.DIFFUSE: "base", em.GLOSS: "gloss"},
+    )
+    regular, huge = _part(mat), _part(mat)
+    huge[1].meshes[0].uv_transforms = [((0, 6980), (0, 1))]
+    huge[1].uvs = [[(0, 0), (6980, 1)]]
+    rgba = np.zeros((4, 4, 4), np.uint8)
+    rgba[:, :2, 0] = 255
+    rgba[:, :, 3] = 255
+    for parts in ([huge], [regular, huge]):
+        atlas = fh4.Sheets({})
+        with patch.object(vista, "driving_sheet", return_value=(rgba, (1, 1))):
+            atlas.plan(parts, set())
+        assert atlas.uv(mat, huge[1], 0, 2) == atlas.solid((188, 0, 0), 2)
+        if regular in parts:
+            a, b = atlas.uv(mat, regular[1], 0, 2)
+            assert a != b
+        assert not atlas.unresolved

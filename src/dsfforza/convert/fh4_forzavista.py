@@ -119,7 +119,7 @@ def _map_average(ns, field, *, mask=False):
     return averages[key]
 
 
-def surface_swatch(ns, mat):
+def surface_swatch(ns, mat, *, driving=True):
     """Shared opaque base inputs for the driving and SLOD palettes (fh4-paint.md)."""
     shader = mat.params.shader_name
     fields = mat.params.parameters
@@ -137,7 +137,7 @@ def surface_swatch(ns, mat):
     if shader not in _METALS:
         return None
     ch1 = shader == "int_m_ch1normglossalphaemissive"
-    if ch1 and value(em.EMISSION) is True:
+    if driving and ch1 and value(em.EMISSION) is True:
         # Preserve the enabled [3] lamp colour (e.g. MX-5 turn signals).
         return None
     colour, multiplier = value(em.COLOUR), value(em.MULTIPLIER)
@@ -174,6 +174,11 @@ def swatch(ns, mat):
         d, f, scale = _INTERIOR[shader]
         if value(d) and value(f) and (scale is None or value(scale)):
             return reflectance(value(d), product(f, scale) if scale else value(f))
+    elif shader == "int_m_ch1normglossalphaemissive":
+        # The private chassis palette is unlit. [3] only contributes
+        # through an indexed lamp controller (PS 189-213).
+        if (base := surface_swatch(ns, mat, driving=False)) is not None:
+            return base
     elif shader in ("ch2diffnormglossalphaemissive", "m_ch2normglossalphaemissive", "m_ch1normglossalphaemissive"):
         if value(em.COLOUR) and value(em.MULTIPLIER):
             diffuse = value(4015836681) if shader.startswith("ch2") else (0, 0, 0)

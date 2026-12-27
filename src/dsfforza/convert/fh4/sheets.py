@@ -93,6 +93,15 @@ def _surface_window(draws, size, tiling, capacity):
         scale = reduced
 
 
+def _surface_fit(cells, draws, size, tiling):
+    options = []
+    for cell in cells:
+        if fit := _surface_window(draws, size, tiling, cell[2:]):
+            window, scale = fit
+            options.append((math.prod(scale), -math.prod(cell[2:]), cell, window, scale))
+    return max(options)[2:] if options else None
+
+
 def gauge_face(ns, path, size, *, draws=None, cache=None):
     """int_gauges t16 with the t17 light controller off (research/fh4-dials.md)."""
     from dsfforza.convert.fh4_dials import decode_face
@@ -136,6 +145,7 @@ class Sheets:
         self.printed_gauges = {}
         self.shift_patterns = {}
         self.surfaces = {}
+        self.surface_solids = {}
         self.gauge_window = None
         self.private_gauge = None
 
@@ -211,14 +221,21 @@ class Sheets:
             rgba, tiling = sheet
             image = Image.fromarray(rgba)
             draws = [(model, mesh) for model, mesh, _ in group]
-            options = []
-            for cell in cells:
-                if fit := _surface_window(draws, image.size, tiling, cell[2:]):
-                    window, size = fit
-                    options.append((math.prod(size), -math.prod(cell[2:]), cell, window, size))
-            if not options:
+            fit = _surface_fit(cells, draws, image.size, tiling)
+            if fit is None and binding[0] == "undercarriage":
+                # Some LODs span thousands of periods, even at one texel
+                # per repeat. Keep a window for the other draws sharing the
+                # binding and use the linear 1x1 mip outside it.
+                linear = np.array([paint.srgb_to_linear(i / 255) for i in range(256)])
+                mean = linear[rgba[:, :, :3]].mean(axis=(0, 1))
+                rgb = tuple(round(paint.linear_to_srgb(c) * 255) for c in mean)
+                for _, _, mat in group:
+                    self.surface_solids[id(mat)] = rgb
+                bounded = [d for d in draws if any(joint_gauge_window([d], tiling, c[2:]) for c in cells)]
+                fit = _surface_fit(cells, bounded, image.size, tiling)
+            if fit is None:
                 continue
-            _, _, cell, window, size = max(options)
+            cell, window, size = fit
             cells.remove(cell)
             pos = cell[:2]
             self.images[pos] = window.repeat(image.resize(size, Image.Resampling.LANCZOS))
@@ -424,10 +441,15 @@ class Sheets:
             if self.gauge_window is not None:
                 return [tuple(p) for p in (self.gauge_window.pixels(uv) + (x, y)) / SIZE]
             return atlas_uv(uv, x, y, *self.images[x, y].size)
+        fallback = None if heater else self.surface_solids.get(id(mat))
         if not heater and id(mat) in self.surfaces:
             window, pos = self.surfaces[id(mat)]
             uv = np.asarray(model.uvs[0][start : start + count], dtype=float)
-            return [tuple(p) for p in (window.pixels(uv) + pos) / SIZE]
+            pixels = window.pixels(uv)
+            if fallback is None or ((pixels >= 1) & (pixels + 1 <= window.size)).all():
+                return [tuple(p) for p in (pixels + pos) / SIZE]
+        if fallback is not None:
+            return self.solid(fallback, count)
         name = "heater_mask" if heater else mat.name.lower().split("|")[0]
         params = mat.params.parameters
         if gauge_art(mat, self):

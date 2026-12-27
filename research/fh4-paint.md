@@ -873,8 +873,11 @@ endif
 CH2 switch hashes are 1870714593 and 582772019. CH1 uses 259058124
 and 1898331831. In the last row [3] 3272132913 is emission, so the
 old generic swatch could return white without reporting an unresolved
-slot. Preserve that CH1 colour when [11].w 200487307 is on, including
-the MX-5's orange indicators. As in the caliper swatches, collapse each enabled map to one
+slot. Preserve that CH1 colour on driving lamps when [11].w 200487307
+is on, including the MX-5's orange indicators. PS 189–213 multiplies
+emission by the indexed light controller. The unlit SLOD chassis
+palette has no such controller, so it takes the base F0 even there.
+As in the caliper swatches, collapse each enabled map to one
 linear texel by area averaging before evaluating the expression.
 This loses spatial variation and correlations between maps. The
 previously decoded SLOD exterior metal keeps its existing constant
@@ -934,6 +937,13 @@ that name can still bind t16 without the opacity map. A shared SLOD
 photo (MX-5) or underbody uses the full entry's
 existing artwork pages, retaining opaque ownership.
 
+On 12 cars the joint undercarriage UV range exceeds every available
+cell even at one texel per period (e.g. about 6,980 periods on the
+Mustang). Plan the other draws sharing that texture separately. Where
+the decoded UVs fall outside the resulting window, use the 1 × 1 mip
+of the baked opaque reflectance, averaged in linear light. This loses
+detail on those draws while retaining the source colour.
+
 ### Group paint
 
 Extend the [wheel paint branch](#wheel-paint-source-confirmed-static)
@@ -942,3 +952,51 @@ false before using [1] instead of the inherited unique base. Leave
 wheel artwork, primary body selection and texture branches alone. The
 Mustang rim has [1] (0.038204368, 0.045186199, 0.045186199) and
 predicts (55, 60, 60) in place of (140, 28, 4).
+
+### Stock binding check and render predictions
+
+For #1238 and #1241, replayed the stock material bindings of 759
+player scenes. Count one selected mesh once across its numbered
+LODs and driver flags, before triangle culling and the host budget.
+Exclude existing artwork, glass filters and other paths that bypass
+swatches. Unresolved driving car/slot pairs fell from 20,918 to 7,927
+on the same inputs, fewer on 755 cars. The corresponding draw counts
+fell from 111,950 to 33,767. Two further cars changed already-resolved
+colours. The only unchanged sets were LEG_Chiron_19 and LEG_Cooper_67.
+
+| Driving shader | Cars with changed bindings | Unresolved draws before | After |
+| --- | ---: | ---: | ---: |
+| ext_simplemetal | 751 | 34,748 | 0 |
+| m_ch2normglossalphaemissive | 755 | 26,688 | 0 |
+| int_m_ch2normglossalphaemissive | 167 | 591 | 0 |
+| int_ch2_dualmetal_rtintmap | 97 | 186 | 0 |
+| fabric_alcantara | 189 | 559 | 0 |
+| fabric_suede_custom | 168 | 537 | 0 |
+| undercarriage | 735 | 8,182 | 0 |
+| int_ch1diffusemap | 540 | 2,313 | 0 |
+| int_symbols | 590 | 4,386 | 7 |
+| int_m_ch1normglossalphaemissive | 238 | 0 | 0 |
+| carpaint_standard | 91 | 0 | 0 |
+
+The last two rows changed 784 and 859 already-resolved inputs
+respectively. Checking TEXCOORD0 transforms against source dimensions
+confirmed windows for all 2,313 photo and 4,379 sourced symbol draws.
+Seven symbol draws (70 triangles) have empty t16 paths in KOE_AgeraRS_17,
+koe_one_15 and POR_MecanTurbo_15. No replacement image is inferred.
+
+For opaque SLOD candidates, exclude primary paint and backfacingGeo.
+White RGB inputs fell from 1,161 to 451 draws across all shaders.
+The reductions by shader were 153 CH1 and 175 CH2 interior metals,
+190 dual metals, 35 Alcantara, 40 suede, 110 diffuse maps and seven
+undercarriages. White here counts the actual RGB, including any
+authored whites. The targeted inputs account for 5,220 formerly white
+triangles on the M4, 9,915 on the F40, 354 on the Mustang and 14 on
+the MX-5.
+
+Paired host-free builds against d12e7c03 confirmed the predicted
+unresolved slot counts in all five reports. Mustang 24 → 10, M4
+28 → 11, F40 24 → 9, 911 GT3 RS 26 → 10 and MX-5 20 → 10.
+In the physical offline viewer the Mustang's wheel and button panels
+lose their solid white areas and its red rims become grey. Hiding the
+M4 hood (UPVH role 4, model 17) exposes engine artwork on the former
+white plane in kind 2. The kind 0 view still has the detailed engine.
