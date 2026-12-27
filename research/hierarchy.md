@@ -1,11 +1,9 @@
 # Assembling vehicle hierarchies
 
-December 2026, confirmed-static. [UPVH](upvh.md) describes the format,
-[damage](damage.md) the transform stack and panel bindings, and
-[host-free](host-free.md) the broader plan. The writer lives in
-`formats/upvh_writer.py`. The converter still selects a donor.
-The optional independent-panel path uses the writer before lighting and
-geometry assignment.
+[UPVH](upvh.md) describes the format and [damage](damage.md) covers
+the transform stack and panel bindings. The [default build](host-free.md)
+uses the single-template generator below. The earlier donor replays test
+individual parts of the writer in `formats/upvh_writer.py`.
 
 ## Reproduce
 
@@ -201,16 +199,9 @@ On `NIS_GTR_12`, `bumperFa` uses (16,18) and `headlightL` (13,15).
 These are independent checks on ambiguity in the lamp worker's examples.
 A successful binary round trip cannot establish a lamp's physical parent.
 
-## Before integrating the marker experiments
-
-Run paired builds and damage tests in the VMs before changing conversion.
-Check exhaust smoke and backfire, emitter B, detachment on both sides,
-forced opening and removal, and the four-slot case. Confirm sound and
-propulsion separately for hybrids. These experiments check data and
-serialization only. They do not establish runtime use of exporter words,
-the unidentified marker and attachment roles (#394), or panel playback.
-GR2 mesh ownership, animation playback and the type-17 planner remain
-separate work. No new game or converter behaviour is enabled here.
+The marker experiments above check serialization. See
+[exhaust mounts](exhaust-mounts.md) and [marker readers](marker-roles.md)
+for the consumer analysis and runtime checks.
 
 ## Independent panels (#823)
 
@@ -385,9 +376,8 @@ and **zero** unread donor markers (`69–76`, `92`).
   `damage.tree` (PR #1110): `panel_box_from_points` (pure-X tilted OBBs for
   roles `4`/`5`/`8`, car-aligned AABBs otherwise), `panel_body_mass`
   (`max(5 kg, 20 kg/m³ * V)`), `panel_box_inertia` (exact solid-cuboid
-  inertia), and confirmed-static `hinge_defaults`. `ROOT_HULL_266_PRIMS` /
-  `ROOT_HULL_266_BOX` supply the compound root hull until Item 4c lands, and
-  per-role `PanelOverride` / `root_pdl` hooks remain available.
+  inertia), and confirmed-static `hinge_defaults`. For the generated
+  compound root hull see [PDL](pdl.md) (#1137).
 - **Direct geometry-driven topology:** Door counts (`2` vs `4`, plus van side
   doors) come from `host_select.forza_info` / `_carbin_doors_from_car`; door
   and wing boxes come from vertex-index shut-line components (`part_components_arrays`)
@@ -423,10 +413,9 @@ and **zero** unread donor markers (`69–76`, `92`).
   - Direct mirror mounts (`1,335` exterior wing mirrors; 3 centreline interior/cowl
     mirrors spanning `x = 0` rejected): `280` (+x door `31`), `264` (-x door `32`),
     `751` chassis (`38`), `38` bonnet (`4`), `2` front wings (`33`/`34`).
-- **End-to-end opt-in pipeline wiring (`--host-free-hierarchy`, confirmed-runtime):**
-  Wired behind `--host-free-hierarchy` (default `False`, zero change to default
-  production output) across `forza2dsf`, `port_car`, and `port_batch`, isolated
-  in `builder_version.car_key` / `carstore` via `requested_options`:
+- **Generator checks.** These runs isolated `--host-free-hierarchy` on the
+  then-default legacy path. The current command-line default includes
+  hierarchy generation. To isolate it use `--legacy-host --host-free-hierarchy`.
   - `install_host_free_hierarchy` replaces the cloned donor's UPVH and
     full/interior/exterior MODL skeletons (carrying donor part-0 and needle-part
     LODs temporarily for pre-rebuild readers), preserves donor `host_hub_y` so

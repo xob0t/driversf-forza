@@ -185,24 +185,12 @@ shows the rear panel with the lamp elements visible in day and night
 captures. The stationary idle and brake shots can look alike. These checks
 do not validate every emitter or its switching behaviour.
 
-### Reproducing the earlier pilot builds
+### Manual overrides and staging
 
-Single builds still accept explicit `--make`, `--model` and `--tyre-model`
-overrides, recorded in the specification. With manual `--tyre`, provide
-names and year and use `--rear-tyre` for staggered sizes. The following
-commands reproduce the earlier test inputs. They use compound c even
-though the six FH4 stock rows all specify a.
-
-```powershell
-uv run dsff fh4 build $cars --car MAZ_RX7_97 --db out/db/fh1_gamedb.slt --make Mazda --model RX-7 --speed-kmh 180 --tach-rpm 9000 --tyre-model c --host 278 --out out/crx
-uv run dsff fh4 build $cars --car MAZ_Miata_94 --db out/db/fh1_gamedb.slt --make Mazda --model Miata --tyre-model c --host 278 --out out/cmi
-uv run dsff fh4 build $cars --car MAZ_RX7_90 --db out/db/fm4_gamedb.slt --make Mazda --model RX-7 --tyre-model c --host 278 --out out/cfc
-uv run dsff fh4 build $cars --car MAZ_MX5_16 --tyre 205 45 17 --year 2016 --make Mazda --model MX-5 --tyre-model c --host 278 --out out/cnd
-uv run dsff fh4 build $cars --car HON_CivicR_04 --db out/db/fh1_gamedb.slt --make Honda --model Civic --tyre-model c --host 278 --out out/cho
-uv run dsff fh4 build $cars --car SUB_Impreza22b_98 --db out/db/fh1_gamedb.slt --make Subaru --model Impreza --tyre-model c --host 278 --out out/csub
-$packages = Get-ChildItem out/c*/packages/forza.fh4.*.dsfcar | ForEach-Object FullName
-uv run dsff fh4 stage --base out/build --out out/mixed @packages
-```
+Single builds accept explicit `--make`, `--model` and `--tyre-model`.
+With manual `--tyre`, provide names and year and use `--rear-tyre` for
+staggered sizes. The six pilot builds forced compound c. Their stock
+rows specify a, so leave compound selection automatic for stock builds.
 
 Stage takes a complete earlier package build and produces a separate
 packages directory and install manifest. For each supplied FH4 media name

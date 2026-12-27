@@ -1615,26 +1615,6 @@ source. Whole sweeps sound much closer than the isolated errors do.
 Whether these changes resolve the driving report needs unmuted in-game
 listening. The 99 large slot-level differences remain open under #571.
 
-## Routes, ranked
-
-1. **(a) Media swap into a host bank, with curve retune.** Done, offline, and in the build (below).
-   - Keep a vanilla sample bank's HIRC. Put Forza EngAmb loops into set A and Exh loops into set B: 8 loops each, chosen to minimise the largest rpm step (at most about 1.4×).
-   - Re-encode to IMA ADPCM with our own encoder (38 dB SNR re-encoding vanilla media; 0.25 s per loop).
-   - Recompute the pitch curves for the Forza rpms on x points shared by the loops of each crossfade layer; warp the crossfades and the other `vehicle_rpm` curves from the template's recording rpms onto the new ones ("Pitch and crossfades").
-   - Set VSVH+94/98 to the Forza idle/redline, so bank rpm equals Forza rpm.
-   - Give the bank, all 177 objects, the layers and the media fresh FNV IDs, and patch the VSVH event IDs to match.
-   - Size: SBAK changes by -0x3700..+0x2F5C against its host (RX7 and 370Z +0x1C4B / +0x2F5C on 227, the FM4 RX7 -0x36E4 on 147), with a 1.1 s loop cap (`--max-seconds` trades size against seam crossfades).
-   - Risks:
-     - nothing heard in game yet;
-     - Forza has no off-load loops (DSF's sets don't need one);
-     - shared global layers (whine) stay the template's; the engine-type switch now follows the Forza engine.
-   - Integrated into `port_car`/`port_batch`; what is left is in-game listening verification (#202, #571).
-2. **(b) Programmatic bank.** The parser handles every object type the vehicle banks use and rebuilds all 150 byte-identically. The practical version is to extend the template by cloning Sounds and layer entries, which would allow all 13–17 Forza points or a third (intake) set.
-   - About 1–2 days; worth it only if (a)'s 8 loops per set sound too coarse.
-3. **(d) Granular (GRBK).** The format is known, but grains would have to be cut per combustion cycle from the Forza loops, it only plays for the local player, and only 19 vanilla cars use it.
-   - Research effort of days, and a lower payoff. For ports on granular hosts, use (a) with a sample-bank sound host. `engine_sound.py apply` drops the GRBK.
-4. **(c) Wwise authoring tool of the matching version (2010.x/2011.1).** Not offered by the current Launcher; it would need Audiokinetic to supply a legacy build, a licence for modding use, and a re-created DSF project (state, switch and RTPC names are now known by FNV). Not needed given (a).
-
 ## In the build (offline-checked)
 
 `port_car.py` step 5 and every `port_batch.py` worker, on by default
@@ -1722,108 +1702,29 @@ Build-time checks on top: `same_structure` against the template under the
 ID map, `Bank.validate`, and the event check above, before a candidate is
 accepted.
 
-### The 40-car test build (offline-checked)
+### Offline controls
 
-`uv run dsff port_batch build --dsf out/vanilla/Install/dngvehicles.sp
---list tools/batches/testdrive.txt --gui --out out/testdrive8 --jobs 10`
-(30 min; one car rebuilt with `--resume` after the idle-grain rule, below):
+The original 40-car build (`out/testdrive8`) passed archive lint using
+28 templates, including 18 from the visual host. The M3 E30 previously
+failed on bank 126's seven extra idle grains. The template filter above
+excludes all five such banks. On the RX-7 and 370Z sweeps the harmonics
+continued across crossfades at two and three orders per revolution,
+respectively.
 
-- All 40 cars got their Forza sound, none fell back; all 40 pass lint,
-  including the archive-wide ID check.
-- 28 different templates; on 18 cars the template is the visual host's own
-  bank. The 1.1 s loop cap fits everywhere: NONR 0x4DBC0..0x5D570 (limit
-  0x6D000), SBAK 0x4648C..0x54FE0.
-- The lint did its job once: the M3 E30's first build used template 126,
-  whose set B also holds seven 0.13 s idle grains; the "no media but the rpm
-  loops" check failed it, which led to excluding such templates (5 banks).
-- The loudest loop at each rpm is pitched 0.65..1.5× on most cars. Outliers
-  come from gaps in Forza's own loop tables: 0.41× near idle on the cars
-  using `8N3_PanozGTLM_EngAmb` (Cuda, Charger Daytona, S5S Raptor, Agera:
-  its lowest loop is far above idle), 0.45× with `8N3_PanozGTLM_Exh` (300C,
-  Jeep), 0.36× on the M5 (`5T3_TurboHeavyAmb`), up to 1.97× on the TT RS
-  and Focus RS500 (`10N2_SRT10_EngAmb` jumps from 529 to 1633 rpm). Worth a
-  listen first.
-- Per car: `batch-report.json` → `ok[].sound`; previews in
-  `out/testdrive8/sound/<media>/`.
+## Verifying in game
 
-### Option: mixing the intake loops
+Use the current build's `batch-report.json` to identify the port and
+template. The original test used the 370Z, RX-7, LFA and Durango to cover
+a same-model bank, rotary on an I4 template, V10 and sparse loop table.
 
-Not done; documented as an option. Forza plays three loop sets at once
-(EngAmb, Int, Exh); DSF has two emitters, and the build drops Int unless a
-car lacks EngAmb or Exh. In `testdrive.txt` the Int bank is often another
-engine's or a generic turbo intake (`5T3_TurboHeavyInt` on the Supra, 205
-T16, Huayra, Focus RS500; `5T3_Turbo` on the RX-7), so for turbo cars the
-intake carries much of the character, at HT volumes of 0.8–1.0 like the
-other emissions.
+- Spawn both vehicles in both orders. Each must keep its own engine
+  sound. Silence can indicate bank load failure (`FUN_0048F780`).
+  Hearing the template's media on the port suggests an ID collision.
+- Compare idle, a second-gear pull to redline, lift and return to idle
+  with the two sweep previews above. Check both camera positions and
+  the AI traffic subset. Listen for seam clicks, phasing at handoffs,
+  level changes and the VSVH+4C rumble.
 
-How it would work (`build_sound`, set A): for each chosen EngAmb loop at rpm
-r take the Int loop with the nearest rpm r_i, resample it periodically by
-r_i / r (so it plays at r), cut it to the EngAmb loop's length with a
-crossfaded seam (as `seamless` does), and add it at its HT volume relative
-to the EngAmb loop before encoding. About 30 lines and no extra bank size.
-Costs: a second seam per loop and two independently periodic signals in one
-loop (a beat at the seam). Worth trying as `--forza-sound-intake` once the
-plain swap has been heard in game; comparing `sweep_new.wav` with and
-without it offline is the first step.
-
-## Proof of concept (offline-checked)
-
-```sh
-uv run dsff engine_sound convert --car MAZ_RX7_97 --game fh1 --host 227 --out out/sound/MAZ_RX7_97
-uv run dsff port_batch build --dsf out/vanilla/Install/dngvehicles.sp --car MAZ_RX7_97 --out out/sound/build \
-    --jobs 1 --port "--mdxn-limit 0x2C0000 --damage --sound-host 227"
-uv run dsff engine_sound apply out/sound/build/dngvehicles.sp out/sound/build/dngvehicles.forza-sound.sp \
-    --spool 1 --sound out/sound/MAZ_RX7_97
-```
-
-Converted so far:
-- `out/sound/MAZ_RX7_97`: FH1, onto the 370Z bank 227.
-- `out/sound/NIS_370Z_10`: FH1, onto 227 itself.
-- `out/sound/fm4_MAZ_RX7_97`: FM4, onto the CTS-V bank 147.
-
-(These used the first ID scheme, plain FNV hashes; the build now uses the spool-ID namespace below.)
-
-Each folder has `SBAK.bin`, `VSVH.bin`, `report.json`, `tree.txt` (RX7), `wav/` (every loop as the game will decode it), `sweep_host.wav` / `sweep_new.wav` (an offline render of idle → redline → idle through both sets' own pitch and crossfade curves) and `sweeps.png` (their spectrograms).
-
-Checks (offline-checked):
-- `wwise_bank.py check` parses every object to its exact size and rebuilds byte-identically. Every Sound's offset and size point at its media, and the media are whole ADPCM blocks. This passes on all 150 vanilla banks and the three new ones.
-- `engine_sound.same_structure` confirms the new bank is the host's hierarchy under the ID map: same objects, order, sizes and fields; only curve points, media and IDs differ. A corrupted child reference is caught.
-- The sweeps show unbroken harmonics through every crossfade. The RX7 has 2 orders per revolution (rotary), the 370Z 3 (V6).
-
-Test archive (offline-checked): `out/sound/build/dngvehicles.forza-sound.sp`. It holds the RX7 as ID 1 on the Solstice GXP 278, with the Forza sound. The same build without the sound step is `dngvehicles.sp` (the RX7 with the vanilla 370Z sound), the A/B control. Both use the same `dngvehicles.lua`.
-- NONR is 0x57D80 against the 0x6D000 limit.
-- The VSVH has +0 = 1 and rpm range 800/8000, and its 19 event fields resolve in the new bank.
-- SBAK is 16-byte aligned.
-- `upvh.py lint` reports 0 problems.
-- The batch build took 43 min at Idle priority; `apply` takes 3 s.
-
-## Verifying in game (needs the user: no audio capture)
-
-With a build of `tools/batches/testdrive.txt` (IDs 1..40 in its order;
-`out/testdrive8` was the first) or of the full roster, whose list starts
-with the same 40 cars at the same IDs (checked on `out/build`). Tracked in
-#202:
-
-1. **Does it load?** Spawn a few ports in free roam or the test drive: ID 32
-   (370Z, template 227, its own model's bank), 3 (RX-7: rotary on an I4
-   template), 30 (LFA: V10) and 19 (Durango: only 5 Forza loops). Silence
-   means the bank load failed (`FUN_0048f780`); a vanilla-sounding engine means
-   the template's media won (an ID problem).
-2. **Fresh IDs.** In one session spawn a port and its template's vanilla car
-   (370Z 32 next to vanilla 227; RX-7 3 next to vanilla 274 Scirocco): each must
-   sound like itself, whichever loads first.
-3. **Follows rpm and load?** Idle, a slow full-throttle pull to the redline
-   in second, lift, idle. Compare by ear with
-   `out/testdrive8/sound/<media>/sweep_new.wav` (and `sweep_template.wav` for
-   what the template sounds like); check interior and exterior cameras
-   (emitters A and B), and AI traffic using the port (the AI subset of loops).
-4. **Things to listen for:** clicks at loop seams (loops over 1.1 s are cut
-   with a 60 ms crossfade), a chorus or phasing in crossfades between loops,
-   levels against vanilla cars (set gains match the template's loudest loop by
-   RMS), and the low rumble tone of VSVH+4C (rotary/I4 vs V6 vs V8).
-5. Earlier single-car test: the port (ID 1) of `out/sound/build/dngvehicles.forza-sound.sp`. Silence means the bank load failed (`FUN_0048f780`). Also spawn the vanilla 370Z (227) in the same session: each must sound like itself, which tests the fresh IDs.
-6. **Objective check (proposal):** add WASAPI loopback capture to the host harness (e.g. Python `soundcard` or ffmpeg). Record a scripted rev and compare spectrograms against `sweeps.png`: the rotary's 2nd-order harmonic structure versus the V6's 3rd order tells the swapped sound from the host's without anyone listening. Without audio capture, nothing in the repo can yet confirm that the bank ID (0x27B29A12 for the RX7) is resident: `src/dsfforza/formats/minidump.py` only reads a .dmp file written earlier (`minidump.py crash.dmp [--stack N]`) and can't inspect a running game; that would need a memory read of the running process.
-7. Then tune levels: the set gains are matched to the template's loudest loop by RMS, and Forza's per-loop HT volumes are kept.
 
 ## Open
 
@@ -1835,6 +1736,8 @@ with the same 40 cars at the same IDs (checked on `out/build`). Tracked in
   are now resolved: `AKPLUGINID_PARAMETRICEQ` `0x690003` Bands 1/2/3 Gain; "Volume mixing (#571)".
   Forza's physics-to-audio RPM mapping is now confirmed-static; #548.)
 - VSVH+4C is now set from the Forza engine; what the tone adds is not heard yet.
-- Intake mixing (option above) and the right exhaust channel (ExhaustR, the right half of stereo subsongs) are not used.
+- DSF has two emitters. Intake loops can substitute for a missing emission,
+  but mixing a third set into the other two remains untested. The right
+  channel of stereo exhaust recordings (`ExhaustR`) is unused.
 - Templates come from the sound ranking. Their gear events stay. The template backfire pop
   (0.2 s of its engine) is disabled on motor-only cars.

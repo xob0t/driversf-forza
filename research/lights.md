@@ -1052,10 +1052,10 @@ for `FER_F50_95`, `CHE_CorvetteStingray_67`, `FOR_RS200Evolution_87`, `PEU_207RC
 
 ### Generated light entries
 
-The converter builds the table from the current LampPlan when the source
-groups identify unique damage parents. This replaces the historical role
-experiment in [host-free.md](host-free.md). The priority-based flare
-sharing experiment in #832 remains outside the converter.
+The converter builds the table from the current LampPlan. The original
+role-based experiment gave way to parent-aware allocation.
+See [mixed lights](mixed-lights.md) for groups with multiple parents.
+The priority-based flare sharing experiment in #832 remains separate.
 
 **Confirmed-static.** One object per type-17 leaf (Driver 1.04
 `0x008E82B0`), one switch/colour/variant per object (`0x008E7AD0`), one
@@ -1614,58 +1614,27 @@ as stored ("The DMC-12 came out black").
 
 ### The converter (`src/dsfforza/convert/paint.py`)
 
-Since #345, every palette parameter is computed directly from DSF's paint
-formulas (`paint-re.md`, replacing vanilla template matching, `SHOWN_GAIN` 0.3,
-`brightness_cap` and `FINISH_PRESETS`):
+Forza lists finishes in `Combo_Colors.Sequence` order. The converter
+keeps the first occurrence of each (RGB, metallic) pair. Fourteen is
+the largest vanilla palette. The reader at `0x88C1E0` accepts **16**
+entries, and `paint.install` trims the tail if NONR space runs out.
+See [the palette reader](paint-re.md#the-first-16-distinct-finishes-confirmed-static).
 
-| Parameter | Value |
-| --- | --- |
-| `g_vec3TintColour2`, `g_vec3TintColour3` | `albedo_for(S)`: albedo whose median sunlit panel `screen(2.13 × A)` (ClearDay exposure `La 0.2`, Reinhard luminance `W = 5`, `media/SfxMisc.fchunk` grade LUT, sRGB) reproduces swatch `S`, capped at knee (`0.3` saturated, `0.5` grey) |
-| `g_fresnelpower`, `g_fresnelbias` | `10 / 0.01` (flat, no effect when colour 2 = colour 3) |
-| `g_hCustomReflectionAmount` | `1.0 × FresnelScalar / 0.9` (`reflectionScaler = 1` in both games, #379) |
-| `g_hCustomFresnelPower` | `1.0` |
-| `g_hSecondSpecularIntensity`, `Power` | Without lobes `0.1 / 5`; with Forza lobes `0.3 × (SpecularAmount2 + 3) / 13 × 0.5 / PaintScale` at amount-weighted power (`Metallic.xml` -> `0.3 / 5.08`) |
-| `g_vec4TintColour1_Alpha` | `(0, 1, 0, 1)` metallic, `(0, 0, 0, 1)` solid |
-
-Without `DSF_GAME_DIR` (CI), `grade_lut` falls back to
-`src/dsfforza/data/paint_grade.json` (within 10/255 on grey axis).
-`forza_colours` deduplicates `(RGB, metallic)` rows, `pick_colours` keeps up to
-14 most distinct colours, and `install` trims from the end if full-entry NONR
-would exceed `0x6D000 - 0x400`.
-
-**Per-colour settings (#380):** `ColorShaderSettings<Sequence>.xml` layered
-over `Normal.xml`/`Metallic.xml` (`body_settings`; 129 entries on 56 cars):
-- `FresnelScalar`: 9 satin finishes (`0`: Focus RS500, LP700-4, Reventon, Sesto
-  Elemento, GranTurismo S, C63 AMG), 19 partial (`0.03..1.11`).
-- Specular lobes & `PaintScale`: updates second specular on 82 entries (median
-  `0.3 -> 0.18`, up to `1.85` at power `5.3`).
-- Two-tone (`TwoToneScale > 0`: TVR Sagaris #1/#8, Tuscan S #1): Forza mixes
-  toward `TwoToneColor` by `TwoToneScale × sat(N.E + TwoToneBias)^TwoTonePower`
-  (verified in `tools/re/xenos.py` `Forza.run("body", ...)`: `0.755` at
-  `N.E = 0.98`, `0.071` at `0.9` for 28/0.01). Mapped to colour 2 (facing mix),
-  colour 3 (swatch), and fitted `g_fresnelpower` (`two_tone_power`, `0.098` for
-  28/0.01). `MetalColor`/`MetalScale` unmapped (DSF has one second colour).
+`ColorShaderSettings<Sequence>.xml` overrides the base paint settings.
+For the derivations and checks see [paint-re.md](paint-re.md), sections
+7–9. These cover the broad specular lobe, diffuse transmission, bloom
+and the grazing reflection curve. In particular, #733 replaced the
+constant `g_hCustomFresnelPower = 1` and extended transmission to
+`MetalScale > 0` when `TwoToneScale == 0`.
 
 **DMC-12:** No special preset; Forza's `#999999` maps to `A (0.144, 0.162, 0.165)`
 flat, reflection `1.0`, measuring dE 6.1 in game (vs 16.8 with old preset and
 12.7 on vanilla 171).
 
-**Roster survey (`dsff paint survey`, 3,230 entries on 572 cars, old #289 vs #345):**
-
-| Group | Entries | dE median | dE p90 | dE > 10 | L* median vs swatch | Flat |
-| --- | ---: | --- | --- | --- | --- | --- |
-| all | 3,230 | 16.0 -> 8.6 | 36.4 -> 31.6 | 3,001 -> 1,493 | -8.3 -> 0.0 | 514 -> 554 |
-| grey | 673 | 15.2 -> 0.0 | 16.1 -> 0.0 | 622 -> 0 | -14.2 -> 0.0 | 0 -> 0 |
-| blue | 535 | 15.0 -> 6.3 | 24.4 -> 16.4 | 478 -> 118 | -3.2 -> 1.5 | 41 -> 39 |
-| red | 585 | 32.0 -> 28.9 | 39.4 -> 39.1 | 584 -> 562 | 4.9 -> 6.5 | 43 -> 69 |
-| white | 429 | 15.8 -> 8.4 | 17.1 -> 11.3 | 429 -> 163 | -15.2 -> -8.4 | 0 -> 0 |
-| black | 488 | 14.2 -> 13.7 | 17.0 -> 15.4 | 370 -> 342 | 13.2 -> 12.3 | 405 -> 427 |
-| yellow | 236 | 34.9 -> 24.8 | 42.1 -> 35.0 | 236 -> 170 | -14.0 -> -6.5 | 0 -> 0 |
-| orange | 113 | 34.2 -> 29.7 | 41.9 -> 37.9 | 112 -> 86 | -5.6 -> 0.0 | 2 -> 5 |
-| green | 162 | 18.6 -> 4.8 | 34.1 -> 20.9 | 161 -> 48 | -12.4 -> 0.2 | 22 -> 13 |
-
-Residual dE on reds/oranges/yellows/blacks is DSF's colour grade gamut limit
-(purest screen red `(233, 91, 97)`, black floor `(34, 38, 46)`, `paint-re.md`).
+In the original #345 comparison (3,230 entries, 572 cars), median
+swatch error fell from 16.0 to 8.6 dE and the number above 10 dE from
+3,001 to 1,493. Grey improved from 15.2 to 0.0 median dE. Red stayed
+high at 28.9 dE because DSF's colour grade limits its gamut.
 
 ### The DMC-12 came out black
 
@@ -1685,18 +1654,9 @@ Confirmed-runtime A/B diagnosis that established DSF's literal Fresnel curve
   bumper, showing only 0.86 m² of grazing flanks at mean `n.v = 0.25`, which
   mixed straight into colour 3 (`0.004`).
 
-**Earlier resolved paint issues (now superseded by #345):**
-- *Black ports:* Paint UV0 pointed at the vehicle atlas's plain cell instead of
-  the shared paint atlas block; fixed permanently by `PAINT_TEXEL_UV`
-  `(0.8481, 0.7119)`.
-- *S5S Raptor bloom:* Uncapped linear `#ffbf19` exceeded vanilla's max luminance
-  (`0.388`); now capped by #345's knee.
-- *Dark maroon paints (#289, F50 GT / M3 E30):* Old `apparent` inverted
-  low-power Fresnel templates; fixed first by `SHOWN_GAIN = 0.3`, then by #345.
-
 **Paint open items:**
 1. Spawn colour selection & whether garage lists all palette entries.
 2. `g_vec4WheelBlurColour` (set 3) from Forza rim colour.
 3. Brushed grain cannot be drawn by `GLOBAL_Chassis` (no detail/normal map on
    paint UV0).
-4. `MetalColor` / `MetalScale` unmapped (DSF has one second colour).
+4. The separate `MetalColor` blend has no dedicated DSF palette slot.

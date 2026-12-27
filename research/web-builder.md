@@ -1,37 +1,12 @@
 # Web builder: the converter in the player's browser (Pyodide)
 
-Updated: 2026-12-22
+The browser runs the converter locally on the player's discs and game
+files. The Node harness in `tools/web-builder/` tested Pyodide 314.0.8
+(Python 3.14.2, NumPy 2.4.6, Pillow 12.2.0). The single-threaded WASM
+modules work on GitHub Pages without COOP/COEP or SharedArrayBuffer.
 
-Can the converter run in a static web page, in Pyodide, on the player's own files (the
-Forza discs and the DSF game folder), so players don't have to install uv and Python
-and their files stay on their PC? This note covers the inputs, the dependencies, the
-execution model, the outputs, the static bundle and runtime checklist design, the Node/Pyodide
-prototype with measurements, and an estimate. The scripts live in `tools/web-builder/`,
-`tools/xma-wasm/`, and `tools/accel/`.
+## Results
 
-## Answer
-
-**Yes — every converter blocker is resolved.** Full per-car conversion (including `--damage`,
-digital dashes, live Forza XMA2 engine sound directly from the discs, and `--gui` garage
-pictures) runs end to end in Pyodide 314.0.8 (Python 3.14.2, numpy 2.4.6, Pillow 12.2.0)
-with **zero numpy shims**, **zero native subprocesses**, and **no `out/tools-dl` mount**,
-accelerated by the compiled C++17 WASM side module (`dsff_accel.so`) and single-threaded
-FFmpeg XMA2 WASM decoder (`xma_wasm.wasm`) — neither requiring COOP/COEP headers or
-`SharedArrayBuffer`, so the site runs on plain GitHub Pages.
-
-### Milestone status (`#621`)
-
-| Piece | PR / Location | Status | Key result |
-| --- | --- | --- | --- |
-| Seek-mode CHNK / AKPK I/O (no whole-file `mmap`) | #718 (`formats/chnk.py`, `convert/engine_sound.py`) | Done | `WWiseDefault.pck` 1.19 GB -> 2.25 MB; wasm heap 1.84 GB -> 338 MB (`VW_Beetle_04`) / 584 MB (`VIP_Viper_13`) |
-| `.dsfcar` builder version tracking | #722 (`build/dsfcar.py`, `build/car_manager.py`) | Done | Records `source.builder` in `car.json`; `car_manager` reports builder version |
-| Zero-shim `wasm32` NumPy + cached-WAV-first sound | #723 (`convert/`, `game/car_render.py`, `tests/test_wasm32_intp.py`) | Done | `--damage`, digital dashes, and `--gui` run with zero numpy shims; native x64 byte-identical |
-| WASM XMA1/XMA2 (FSB4) decoder + Pyodide bridge | #724 (`tools/xma-wasm/`, `tools/web-builder/web_worker.py`) | Done | 306.2 KiB `xma_wasm.wasm` (FFmpeg `n5.1.6`); **12,170 / 12,170** exact SHA-256 parity across 881 banks (0 sample diffs) |
-| WASM C++17 accelerator (`dsff_accel.so`) | #725 (`tools/accel/build-wasm.{ps1,sh}`, `src/dsfforza/_accel.py`) | Done | 140.6 KiB `SIDE_MODULE=1` (`emscripten_5_0_3`); **12.4 s** `VW_Beetle_04` (1.87x) / **26.5 s** `VIP_Viper_13` (4.09x); bit-exact vs pure Python |
-| Static bundle + CI Pages workflow + `run-car.mjs` XMA wiring | `tools/web-builder/bundle.py`, `.github/workflows/web-builder.yml`, `run-car.mjs` | Done | Packages `web/`, `manifest.json`, `assets/dsfforza.zip`, `dsff_accel.so`, `xma_wasm.{mjs,wasm}`, `dsfcars.asi`, Lua/INI |
-| Static browser UI & Web Worker orchestration | `web/` (sibling PR) | In progress | Single-directory game-folder UX, runtime checklist, OPFS cache, worker pool |
-
-Summary of key points:
 
 - **Disc reads are no problem.** The ISO, STFS and Forza zip readers already read by
   seek and read. Emscripten mounts the user's files lazily (WORKERFS in a browser, NODEFS
@@ -282,19 +257,6 @@ uv run python tools/web-builder/pool_run.py --label web-full -- node tools/web-b
 uv run python tools/web-builder/chnk_diff.py out/native-bench/work/VW_Beetle_04.chnk out/web-builder/run-cold/work/VW_Beetle_04.chnk
 ```
 
-### Shims
-
-`web_worker.py` changes nothing in the converter and carries **no numpy shims**. It wraps
-only:
-
-1. `port_batch.lower_priority`: there is no `os.nice` in Emscripten, and a Web Worker has
-   no priority.
-
-The earlier 2026-11-14 prototype shimmed `np.repeat` and `ufunc.reduceat` for int64 count
-and index arrays and failed on `--damage` in `damage.uv.lookup_many`. Both are fixed in
-the converter and renderer (`np.intp` counts/indices, `int64` chunk prefix sums, and
-32-bit `intp` unit tests in `tests/test_wasm32_intp.py`).
-
 ### Harness setup found on the way
 
 - `out/lua-src` (`vehiclestats.lua`) has to be there, or `host_select.survey` knows no
@@ -374,32 +336,14 @@ chunk and gui files byte for byte. The small leaf differences between wasm32 and
 x64 therefore come from wasm (musl libm versus the MSVC runtime, or numpy's non-SIMD
 float paths), not from package versions, `dsff_accel.so`, or `xma_wasm.wasm`.
 
-## 6. Estimate
+## Browser limits
 
-**Time per car and per roster (with `dsff_accel.so` + `xma_wasm.wasm`).**
-With the WASM C++17 accelerator (#725), warm per-car `--damage` conversion takes **12.4 s**
-on `VW_Beetle_04` and **26.5 s** on `VIP_Viper_13` (a heavy digital-dash car; 4.09x speedup
-over pure-Python Pyodide). Live XMA2 audio decoding adds ~40 ms per car. A typical car
-takes ~15 to 30 s per worker; a 20-car pack converts in **2 to 4 minutes** across 2 to 4
-Web Workers (plus ~6 minutes one-time for the cold `backdrop-v3` vanilla survey, cached
-in OPFS thereafter, or ~4 s per car once warm). Full-roster conversion (721 cars) is
-roughly 4 to 6 worker-hours (~1.5 to 3 hours wall time on 2 to 4 workers).
-
-**Remaining work for `#621`:**
-
-1. Finish and merge the static browser UI + Web Worker pool under `web/` (single-directory
-   game-folder UX, runtime checklist, OPFS caching, progress reporting, Chromium direct
-   write + Firefox/Safari zip export).
-2. Verify File System Access API writes under `C:\Program Files (x86)`, Safe Browsing
-   behavior on `.asi`/`.dll` writes, and GitHub Release CORS behavior in real browsers
-   (Chrome/Edge/Firefox).
-3. Decide whether web-built cars are accepted as their own platform (checked visually with
-   `render_compare`, distinguished via `source.builder`) or whether the small wasm float
-   differences vs native x64 warrant further isolation.
-
-**Must stay native:** building `dsfcars.asi` (MSVC; CI ships the binary in `assets/`),
-detecting a running `Driver.exe` process, checking the VC++ 2015-2022 x86 runtime in the
-Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the game folder.
+Building `dsfcars.asi` still requires MSVC. The static bundle includes
+the binary. Checking for a running game and inspecting the Windows registry
+remain native operations. Browser checks include protected-directory writes,
+Safe Browsing treatment of plugin binaries and GitHub Release CORS.
+For native comparisons, record `source.builder` and account for the
+small floating-point differences measured above.
 
 ## Completed converter & WASM changes
 
@@ -427,64 +371,10 @@ Windows registry, and in Firefox/Safari, unpacking the downloaded zip into the g
   static site (`manifest.json`, `assets/dsfforza.zip`, rewritten `assets/decode.mjs`,
   runtime binaries/scripts, and `web/`), and `.github/workflows/web-builder.yml` builds
   and deploys it.
-- **ABI v15 WASM kernels & Web Worker pipeline optimizations (2026-12-21).**
-  - All new ABI v15 C++17 kernels (`dsff_emblem_cluster_3d`, `dsff_emblem_rasterize`,
-    `dsff_car_render_shade_studio`, `dsff_car_render_opaque[_alpha]` scanline/early-z,
-    `dsff_paint_solve`, `dsff_gr2_deltas`, `dsff_dash_edram_to_srgb_u8`,
-    `dsff_dash_downsample_2x2`, 8-slot `TurnBvh` + SSE2 `TurnQNode`/`TurnLeaf`, `LeafQuad`
-    `any_hit_ray`, `trim_art` `DIV_TBL`, `visibility` SSE2) use portable C++17 + SSE2
-    intrinsics compiled to WASM SIMD128 (`-msimd128 -msse2 -fno-fast-math -ffp-contract=off`)
-    by `tools/accel/build-wasm.{sh,ps1}` (MSVC x64 AVX2 TUs are guarded out on Emscripten).
-  - `web/worker_py.py`: `_build_and_compress_car_sp()` inspects plain `car.sp` before
-    `compress_car_sp()` and derives compressed `CarSpSummary` via
-    `dsfcar.compressed_summary_from_plain()` (0 zlib inflates per web car); `gc.collect()`
-    throttled to every 4 cars while `_clear_car_caches()` still runs after every car.
-  - `web/worker.js` & `web/app.js`: `damageHostGen` generation counter skips redundant
-    OPFS `damage-host` directory walks when no sibling wrote a new entry; `AsyncWritePipeline`
-    raised to `concurrency: 4` / `maxPending: max(4, poolSize * 2)`; multi-car queue stably
-    grouped by game (`FH1`/`FM4`) for per-worker cache locality.
-  - Native CPython `worker_py.build_car` end-to-end warm timings (convert + compress `car.sp`
-    + garage picture/emblem/badge + `.dsfcar` zip): `VW_Beetle_04` **3.82 s** (`1,161 KiB`),
-    `POR_Panamera_10` **9.68 s** (`3,509 KiB`), `VIP_Viper_13` **11.34 s** (`3,764 KiB`);
-    single-thread GUI rendering across 8 cars dropped **19.87 s -> 4.71 s (4.22x)**.
-    (`emcc` / Pyodide are not installed locally on this machine; CI builds `dsff_accel.so`
-    via `tools/accel/build-wasm.sh`.)
-- **ABI v16 WASM SIMD128 kernels & Web Builder pipeline optimizations (2026-12-22).**
-  - All 22 C++17 `.cpp` files (20 portable SSE2/WASM-SIMD128 TUs plus 2 MSVC x64-guarded
-    `*_avx2.cpp` TUs; 119 exported ABI v16 `_SIGNATURES`, including new SSE2/WASM-SIMD128
-    kernels for `body_sky` packet traversal, Wave 1 `damage`/`exposed`, `geom`,
-    `carbin_oodle`, `materials`, `dds`, `sound`, `glass`, `car_render`
-    `dsff_car_render_to_rgba`/`dsff_fit_vanilla_silhouette`, and `gui` `dsff_image_resize`;
-    low-ROI kernels pruned per `research/batch.md`, "Accelerator ROI and complexity")
-    syntax-check cleanly with 0 warnings under
-    `g++ -std=c++17 -fsyntax-only -Wall -fno-exceptions -fno-rtti -msse2 -fno-fast-math -ffp-contract=off`.
-  - `web/worker.js`, `web/app.js`, `web/runtime-check.js`, `web/worker_py.py`, and
-    `tools/web-builder/bundle.py`:
-    - Removed `cache/damage-host` from `PACKED_CACHE_DIRS` (individual lazy per-host OPFS
-      files with LRU pruning instead of rewriting a monolithic ~128 MB bundle), parallelized
-      OPFS writes (`OPFS_WRITE_CONCURRENCY = 8`), and skipped duplicate `syncFromOpfs`
-      immediately after `initPyodide`.
-    - Pre-booted workers `1..N-1` after `discover`, lazy-loaded `xma_wasm` on first
-      `buildCar`, switched `assets/dsfforza.zip` to `ZIP_STORED` with a direct JS
-      `unpackStoredZipToFs` extractor (Python `zipfile` fallback if compressed), and split
-      `/game` static base mounts from `/game/dsfcars/cars` mounts.
-    - Eliminated double DDS decode in parallel `backdrop-v3` via bit-packed
-      `obs_car_bits`/`obs_valid_bits` + dynamic `4 -> 2 -> 1` work-stealing chunks; added
-      eager download `Blob` preservation before `Transferable` `applyManager` transfers,
-      transactional staging for writable car upgrades, and digest-bound `CarSpSummary`
-      validation; offloaded full-file SHA-256 verification to an inline Blob JS Worker
-      (with in-memory `WeakMap` snapshot memoization) in `runtime-check.js`; fixed
-      explicit `lua=`/`cache=` paths in `prewarm`/`prewarm_task`; used `compress_level=1`
-      for UI-only `preview_png`.
-  - Interleaved A/B native CPython `web/worker_py.py` benchmarks (ABI v15 `3e97354f` vs ABI v16,
-    2 rounds, isolated warm caches + fresh-subprocess cold `prewarm`, means with bests in parens):
-    - Warm `build_car` 3-car sum (`VW_Beetle_04`, `VIP_Viper_13`, `POR_Panamera_10`):
-      **20.88 s (20.83) -> 15.67 s (15.52) CPU (1.33x)** / **21.38 s (21.28) -> 15.69 s (15.24) wall (1.36x)**
-      (`VIP_Viper_13` **1.40x CPU / 1.46x wall**, `POR_Panamera_10` **1.37x / 1.36x**, `VW_Beetle_04` **1.14x / 1.19x**).
-    - Warm `discover` (721 cars): **0.359 s (0.344) -> 0.156 s (0.109) CPU (2.30x)** / **0.524 s (0.509) -> 0.171 s (0.123) wall (3.06x)**.
-    - Cold `prewarm(include_backdrop=False)`: **9.49 s (9.20) -> 3.04 s (2.91) CPU (3.12x)** / **9.76 s (9.55) -> 3.24 s (3.20) wall (3.01x)**
-      (`glass_donors` `8.40 s -> 0.82 s`, **10.19x**).
-    - `backdrop_chunk` (8 cars): **0.938 s (0.938) -> 0.578 s (0.562) CPU (1.62x)** / **0.951 s (0.931) -> 0.588 s (0.584) wall (1.62x)** (exact recalls, max diff `0.0`).
+- For ABI v15 and v16 benchmark inputs, timings, parity checks and the
+  accelerator maintenance criteria, see [batch.md](batch.md). These
+  measurements cover the native build. Use the Pyodide measurements
+  above for browser estimates.
 
 ## Interactive model viewer
 

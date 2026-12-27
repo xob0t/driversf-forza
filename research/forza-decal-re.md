@@ -1,8 +1,8 @@
 # Forza decals, badges, emblems and paint-through shaders
 
-Sections 1 through 5 are the Stage 1 investigation and proposed design (#794).
-**Section 6 records the implementation, corrected bindings and tests.**
-The pseudocode and proposed retirements in section 5 are historical.
+Sections 1–4 record the original investigation (#794). For the shipped
+shader bindings, atlas choices and tests, start with section 6. Later
+sections cover clear coats and grilles.
 
 ---
 
@@ -182,10 +182,8 @@ low byte `0xFE` (`sign_x = sign_y = sign_z = 3` = hardware `PWLGammaToLinear`,
 | `wheel.xds` | `0x820000FE` | `PWLGammaToLinear` | Linear |
 | `interior_LOD0.xds` | `0x840000FE` | `PWLGammaToLinear` | Linear |
 
-Notice that DSF's PC D3D9 pipeline does **not** set `D3DSAMP_SRGBTEXTURE` on
-vehicle samplers; `FORZA_Decal` therefore decodes `tex.rgb` with the exact
-Xenos PWL curve in HLSL (or pre-linearizes into `A8R8G8B8`/DXT5 with matching
-precision, see §5.4), while keeping `tex.a` untouched linear `[0, 1]`.
+The DSF decal path converts PWL RGB to sRGB bytes at build time. DDS
+`dwCaps` bit 15 selects sRGB sampling. Alpha remains linear (section 6.2).
 
 ### 3.2 `default.xex` Alpha-Test, Draw Buckets & Shadow Substitution
 
@@ -373,154 +371,12 @@ Forza-oracle vs current-DSF Lab ΔE (`out/decal-audit/worst-decals.jpg`):
 
 ---
 
-## 5. Stage 2 Implementation Blueprint — Native GPCH `FORZA_Decal` Architecture
+## 5. From survey to implementation
 
-Following the proven `FORZA_Lamp` v4 pattern (`src/dsfforza/convert/lamp_shaders.py`
-and `tools/asi/src/mod_ssic.cpp`), Stage 2 replaces `cutout.py` polygon chopping
-and restores live garage paint + exact Forza badge/emblem shading using **6 tiny
-`fx_2_0` GPCH shaders** (stride-32 `GPVD_STANDARD`, zero `d3dx9_36.dll` runtime
-dependency, embedded in SSIC and mirrored to `tools/asi/src/decal_shaders_data.h`).
-
-### 5.1 Shader Roster & GPCI UIDs (`0xF024A040`–`0xF024A045`)
-
-| Shader Name | GPCI UID (`<II`) | Passes Assigned | Vertex Decl | Blend / Depth State | Purpose & Forza Techniques Covered |
-|---|---|---|---|---|---|
-| `FORZA_DecalCutout_Full` | `0xF024A040, 100` | Colour passes (`COLOUR_PASSES`, 6 passes) | `GPVD_STANDARD` (32 B) | Opaque (`extra = 0x5`, `rs_alphablendenable = 0`, `rs_zwriteenable = 1`, PS `clip(a - 0.5)`) | Clean exterior (`FULL`, cubemap `s1` = `SHARED_CUBEMAP_UID`) for `badge`, `emblem`, `cockpit_badge`, `wheel_emblem`, `wheel_emblem_V2`, `defrost_lines`, `grille1_alpha`, `grille2_alpha` |
-| `FORZA_DecalCutout_LOD1` | `0xF024A041, 100` | Colour passes (`COLOUR_PASSES`, 6 passes) | `GPVD_STANDARD` (32 B) | Opaque (`extra = 0x5`, `zwrite = 1`, PS `clip(a - 0.5)`) | Full-entry LODs 3/4/5 & interior (`LOD1`, spherical env `s1`) for the same alpha-tested cutout techniques |
-| `FORZA_DecalPaint_Full` | `0xF024A042, 100` | Colour passes (`COLOUR_PASSES`, 6 passes) | `GPVD_STANDARD` (32 B) | Opaque (`extra = 0x5`, `zwrite = 1`, optional PS `clip(a - g_fAlphaClip)`) | Live-paint-blending decals (`FULL`, cubemap): `body`/`body_2`/`body_3` mixed-alpha decal patches, `stripe_badge`, `badge2`, `emblem` (with `PaintColor` blend), `weatherstrip`, `race_kit_red`, `cage`, `engine`, `dullplastic` |
-| `FORZA_DecalPaint_LOD1` | `0xF024A043, 100` | Colour passes (`COLOUR_PASSES`, 6 passes) | `GPVD_STANDARD` (32 B) | Opaque (`extra = 0x5`, `zwrite = 1`, optional PS `clip(a - g_fAlphaClip)`) | Same live-paint-blending shader for LODs 3/4/5 (spherical env) |
-| `FORZA_DecalDepth_Dam` | `0xF024A044, 100` | Pass 2 (`0xC41D2DA4`) | `GPVD_STANDARD` (32 B) | Opaque (`zwrite = 1`, PS `clip(a - 0.5)`) | Damaged/crushed PSSM shadow-map depth pass (`g_v4PerPanelData` + `s12` crush morph + `g_samDiffuseMap` alpha clip + `Encode_R8G8B8A8`) |
-| `FORZA_DecalDepth_Undam` | `0xF024A045, 100` | Pass 7 (`0x55B3FEFD`) | `GPVD_STANDARD` (32 B) | Opaque (`zwrite = 1`, PS `clip(a - 0.5)`) | Undamaged PSSM shadow-map depth pass (`g_samDiffuseMap` alpha clip + `Encode_R8G8B8A8`) |
-
-*(Note: `FORZA_DecalCutout_*` and `FORZA_DecalPaint_*` can alternatively be
-collapsed into a single 2-variant `FORZA_Decal_Full`/`FORZA_Decal_LOD1` pair
-controlled by per-material `MARP` parameters `g_v4DecalParams` and
-`g_v4DecalSpec`, cutting the total GPCH count from 6 to **4**:
-`FORZA_Decal_Full`, `FORZA_Decal_LOD1`, `FORZA_DecalDepth_Dam`,
-`FORZA_DecalDepth_Undam`. Keeping them unified into 4 GPCHs minimizes SSIC size
-and `D3DXCreateEffect` compile cost with zero runtime branching cost!)*
-
-### 5.2 Exact HLSL Equations & Uniform Bindings (Zero Guesswork)
-
-Using the unified 4-GPCH design (`FORZA_Decal_Full` / `FORZA_Decal_LOD1` +
-`FORZA_DecalDepth_Dam` / `FORZA_DecalDepth_Undam`):
-
-#### Per-Vehicle Engine-Uploaded Uniforms (bound automatically by `0x00BC2F60`)
-- Standard transforms/lighting/damage (identical to `FORZA_LampBacking_*` and `GPCH 14/26`):
-  `g_matWorldViewProj`, `g_matWorld`, `g_matWorldInvTranspose`, `g_vec3EyePos`,
-  `g_v4LightDir`, `g_v4LightCol`, `g_v4AmbientCol`, `g_v4SkyCol`,
-  `g_PanelTransforms`, `g_v4PerPanelData`, `g_vecDirtinessDecalControl`.
-- **Live vehicle paint uniforms (§1.4, automatically populated in Garage, Free Roam, Traffic & Shift)**:
-  - `g_vec3TintColour2` (`0x7B61CDE7`)
-  - `g_vec3TintColour3MinusTintColour2` (`0x0AF8E7CA`)
-  - `g_fresnelpower` (`0xA9A5C2FB`)
-  - `g_fresnelbias` (`0x00D73B98`)
-  - `g_OneMinusFresnelbias` (`0xCF4083FF`)
-  - `g_hCustomReflectionAmount` (`0x125C46C9`)
-  - `g_hCustomFresnelPower` (`0x5FF45556`, LOD1)
-  - `g_hSecondSpecularIntensity` (`0x67AF386F`)
-  - `g_hSecondSpecularPower` (`0xBB969B86`)
-
-#### Per-Material `MARP` Uniforms (set by converter per material copy)
-- `g_v4DecalMode` (`float4`):
-  - `.x` = `alphaClip` (`0.5` for alpha-tested `badge`/`emblem`/`stripe_badge`/`badge2`/`wheel_emblem*`/`cockpit_badge`/`grille*_alpha`/`defrost_lines`; `-1.0` for opaque paint-through `body*`/`weatherstrip`/`race_kit_red`/`cage`/`engine`/`dullplastic`)
-  - `.y` = `paintBlend` (`1.0` for `body*`/`stripe_badge`/`badge2`/`emblem`/`weatherstrip`/`race_kit_red`/`cage`/`engine`/`dullplastic`; `0.0` for `badge`/`cockpit_badge`/`brake_badge`/`defrost_lines`/`grille*_alpha`)
-  - `.z` = `texelScale` (`PaintScale` / `PristinePaintScale`: `0.5` for `badge`/`cockpit_badge`, `0.13` for `emblem`, `1.0` for `stripe_badge`/`badge2`/`body*`, car `ShaderSettings.xml` override when present)
-  - `.w` = `cubeTintScale` (`CubeScale`: `0.8` for `emblem` metallic chrome reflection, `0.0` for non-metallic decals)
-- `g_v4DecalFresnel` (`float4`):
-  - `.x` = `fresnelF0` (`((FresnelIndex - 1)/(FresnelIndex + 1))^2`: `0.06019` for `1.65`, `0.04654` for `1.55`, or live `g_fresnelbias` when `.w > 0.5`)
-  - `.y` = `fresnelScalar` (`1.0` for `badge`/`emblem`/`stripe_badge`/`badge2`/`wheel_emblem*`/`race_kit_red`/`cage`; `0.0` for `cockpit_badge`/`brake_badge`/`weatherstrip`/`engine`/`dullplastic`/`grille*_alpha`/`defrost_lines`)
-  - `.z` = `specIntensity` (`SpecularAmount` mapped to DSF light scale: `0.0` for `emblem`, `4.0 * DSF_SPEC` for `badge`/`badge2`/`wheel_emblem_V2`, etc.)
-  - `.w` = `useLivePaintFinish` (`1.0` for `body*`/`stripe_badge` to inherit live `SPSP` metallic flop `g_vec3TintColour3MinusTintColour2`, `g_fresnelbias`, `g_hSecondSpecular*`, `g_hCustomReflectionAmount`; `0.0` for fixed Forza clearcoat/matte)
-
-#### Pixel Shader Core (`FORZA_Decal_Full` / `FORZA_Decal_LOD1`)
-```hlsl
-float4 texRaw = tex2D(g_samDiffuseMap, IN.uv0);
-clip(texRaw.a - g_v4DecalMode.x);                 // -1.0 -> never clips; 0.5 -> Forza alpha test
-
-// Exact Xenos PWLGammaToLinear (or pre-linearized atlas; alpha stays linear)
-float3 texLin = pwl_to_linear(texRaw.rgb);
-
-// Live DSF vehicle paint (matches GPCH 14/26 metallic flop)
-float  ndotv = saturate(dot(N, V));
-float3 livePaint = g_vec3TintColour2 + g_vec3TintColour3MinusTintColour2 * pow(ndotv, g_fresnelpower);
-
-// Forza albedo composition (confirmed-static §3.3):
-//   badge:       texLin * 0.5
-//   emblem:      lerp(livePaint * 0.13, texLin, texRaw.a) * 0.13
-//   stripe/body: lerp(livePaint, texLin, texRaw.a)
-float3 paintTerm = livePaint * g_v4DecalMode.z;
-float3 baseCol   = lerp(texLin, lerp(paintTerm, texLin, texRaw.a), g_v4DecalMode.y);
-float3 albedo    = baseCol * lerp(g_v4DecalMode.z, 1.0, g_v4DecalMode.y * step(0.5, g_v4DecalMode.z));
-
-// Diffuse + specular + emblem metallic chrome reflection + Fresnel clearcoat
-float3 envCol    = sample_env(R);                 // cubemap on Full, spherical env on LOD1
-float3 lit       = albedo * (ambient + sun * ndotl) * ao + specTerm + g_v4DecalMode.w * envCol * texLin;
-float  f0        = lerp(g_v4DecalFresnel.x, g_fresnelbias, g_v4DecalFresnel.w);
-float  fPow      = lerp(5.0, g_fresnelpower, g_v4DecalFresnel.w);
-float  fr        = saturate(g_v4DecalFresnel.y * (f0 + (1.0 - f0) * pow(1.0 - ndotv, fPow)));
-float3 finalRgb  = lerp(lit, envCol * reflScale, fr);
-```
-
-### 5.3 Dedicated Decal/Badge Atlas vs Crowded `512x512` `Chassis` Atlas (`#315`)
-
-- Because `FORZA_Decal` binds its own `g_samDiffuseMap` sampler per `MACO`,
-  Stage 2 does **not** have to squeeze badges and decals into the crowded
-  `512x512` `Chassis` atlas alongside engine bays and interior trims!
-- Options in Stage 2:
-  1. **Direct native `nodamage` DXT5 (`1024x1024`)**: 703/721 cars have native
-     `1024x1024` `nodamage.xds` (`1.0x` native scale, 1 MiB DXT5 with mips ->
-     zero repacking blur, zero UV chart splitting, and **4x–25x higher badge
-     pixel density** than today's `0.20x–0.44x` repacked `512x512` `Chassis`
-     atlas, directly fixing `#315`!).
-  2. Or a dedicated `512x512` / `1024x1024` `FORZA_Decal` DXT5 atlas holding
-     only decal/badge/emblem regions at `1.0x` native texel density (typically
-     `< 256 KiB` DXT5 per car because badges occupy a small fraction of
-     `nodamage.xds`, while freeing the main `Chassis` atlas for sharper engine
-     bays and trim artwork!).
-- **Recommended for Stage 2**: Dedicated `FORZA_Decal` DXT5 atlas packed at
-  `1.0x` native texel density (capped at `1024x1024`, keeping exact original
-  DXT5 RGBA alpha without `fill_transparent` clobbering `a < 16` texels!).
-  `wheel_emblem` / `wheel_emblem_V2` sample the wheel texture directly (`1.0x`).
-
-### 5.4 `MODL` Submodel Ordering, `extra` Flags & `dsfcars.asi` Integration
-
-- **Opaque `extra = 0x5`**: All `FORZA_Decal` submodels stay opaque (`extra = 0x5`,
-  `rs_alphablendenable = 0`, `rs_zwriteenable = 1`). This uses **0** transparent
-  submodel slots (preserving `T <= 11 < 16` across all 721 cars) and writes exact
-  clipped depth/shadows via `FORZA_DecalDepth_Dam` (`0xC41D2DA4`) and
-  `FORZA_DecalDepth_Undam` (`0x55B3FEFD`).
-- **Two-sided grilles (`grille1_alpha`, `grille2_alpha`)**: Set `rs_cullmode = 0`
-  (`D3DCULL_NONE`) in `MARP` if needed (restored automatically by `0x00BBC420`).
-- **Never emit `rs_zbias` / `rs_zslopebias`**: Confirmed unrestored by
-  `0x00BBC420` (§2.1); Forza's badge meshes already stand 1–3 mm proud of body
-  panels in model space.
-- **`dsfcars.asi` runtime injection**: Mirror the 4 compiled `GPCH` blobs into
-  `tools/asi/src/decal_shaders_data.h` and register them in `mod_ssic.cpp`
-  under capability `archive.decal_shaders_v1` (identical to
-  `lamp_shaders_data.h` / `archive.lamp_shaders_v4`).
-
-### 5.5 Exact Converter Retirements & Cleanups Unlocked by Stage 2
-
-Once Stage 2 (`FORZA_Decal`) ships and is verified across the 721-car roster:
-1. **Retire `src/dsfforza/convert/cutout.py` completely** (699 lines):
-   eliminates **2.24M synthetic cutout triangles** across the roster, eliminates
-   all marching-squares fallback artifacts, and saves **> 2.5 minutes** of CPU
-   time on full-roster builds.
-2. **Fix `badge_chrome` classification**: remove `badge_chrome` from
-   `fm.ALPHA_TESTED` and route it to `CHROME` (`ChromeDiffuseScale = 0.5`,
-   `CubeScale = 0.45`, opaque `oC0.w = 1.0`).
-3. **Fix `badge` `PaintScale = 0.5` and `emblem` `PaintScale = 0.13` / `CubeScale = 0.8`**:
-   handled natively by `FORZA_Decal` `g_v4DecalMode` on 721 `badge` cars and 648
-   `emblem` cars.
-4. **Restore live garage paint on non-`body` `PAINT_TECHNIQUES`**:
-   `emblem`, `stripe_badge`, `badge2`, `weatherstrip`, `race_kit_red`, `cage`,
-   `engine`, `dullplastic`, and mixed-alpha `body`/`body_2`/`body_3` patches all
-   route to `FORZA_Decal` with `paintBlend = 1.0`, retiring the
-   `TODO(fit, #508)` `ART_MIN_OPAQUE = 0.5` workaround in `trim_art.py` for
-   paint-blending techniques!
-5. **Fix `wheel_emblem` / `wheel_emblem_V2`** (114 cars): route wheel centre
-   emblems to `FORZA_Decal` with `clip(a - 0.5)` instead of unclipped quads.
+The initial proposal (#794) assumed six shader variants and proposed
+retiring all polygon cutouts. Section 6 records the actual pass layout
+and the cases that still need geometry. Use those bindings when reading
+the shader equations in section 3.
 
 ## 6. Stage 2 implementation and verification
 
@@ -596,8 +452,7 @@ POR_550ASpyder_56 and WIE_GTMF5_11 exercise that distinction.
   `tools/re/gpch.py dump`, GPCH 14 PS 1B046073, GPCH 26 PS 761B0520,
   PixelShader.hlsl line 337. GPCH 14 uses c19, c20, c21 for
   `bias + (1-bias) * pow(1-sat(N·E), power)`. The result multiplies the
-  **delta** c12 before adding c11. The metallic equation shown in §5
-  omits the bias and reverses the angle. Palette binding is by the names
+  **delta** c12 before adding c11. Palette binding uses the names
   in §1. The paint block green is sRGB 198, linear 0.5647115. DDS dwCaps
   bit 0x8000 enables sRGB, so convert Xenos PWL RGB to sRGB bytes once
   and leave alpha linear.
